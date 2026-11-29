@@ -117,8 +117,12 @@ const STATUS = {
   Pass: ['pass', '通过', 'check'],
   Fail: ['fail', '失败', 'x'],
 };
+export function statusAppearance(status) {
+  return STATUS[status] || ['idle', '—', 'info'];
+}
+
 export function statusPill(status) {
-  const [cls, text, glyph] = STATUS[status] || ['idle', '—', 'info'];
+  const [cls, text, glyph] = statusAppearance(status);
   return h('span', { class: 'status ' + cls }, icon(glyph), text);
 }
 export const CATEGORY = {

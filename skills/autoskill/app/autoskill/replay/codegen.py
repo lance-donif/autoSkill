@@ -261,6 +261,8 @@ def _function(case: dict, engine: str) -> tuple[str, str]:
     flows = [*[stage["automation"] for stage in automation.get("setup_cases", [])], automation]
     body = [f"def {name}({arg}):", *["    # " + line for line in f"{case['id']} {case['title']}".splitlines()],
             f"    tabs = {factory}({arg})", f"    {opener}({url_expr(flows[0]['start_url'])})"]
+    if engine == "playwright":
+        body.append("    page.bring_to_front()")
     for step in (step for flow in flows for step in [*flow.get("actions", []), *flow.get("assertions", [])]):
         body.extend("    # " + line for line in ir.describe(step).splitlines())
         if engine == "playwright" and step.get("action") and step.get("tabs", {}).get("closed"):
