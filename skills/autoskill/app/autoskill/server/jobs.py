@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import uuid
+from datetime import datetime
 
 from .. import db, deletion, execution_inputs, paths, runner, sync_import
 from ..locking import named_lock
@@ -141,6 +142,7 @@ def _dispatch(token: str) -> None:
         try:
             initialized = False
             idle_since = time.monotonic()
+            stamp, deadline = None, 0.0
             while True:
                 if not database.is_file():
                     return
@@ -148,8 +150,8 @@ def _dispatch(token: str) -> None:
                     if not initialized:
                         db.init()
                         initialized = True
-                    _queue_pass()
-                    if _pending():
+                    stamp, deadline = _service_queue(stamp, deadline)
+                    if deadline < float("inf"):
                         idle_since = time.monotonic()
                     elif time.monotonic() - idle_since >= _idle_seconds():
                         # Enqueue commits before ensure_worker takes this same lock. Recheck while
@@ -199,13 +201,14 @@ def _checkpoint_if_large(now: float) -> None:
                 connection.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
 
 
-def _queue_pass() -> None:
+def _queue_pass() -> float:
     # A pass keeps the shared maintenance gate but each transaction commits independently.
     with db.batch():
         scheduler.tick()
         activity = db.one("SELECT EXISTS(SELECT 1 FROM runs WHERE status = 'Running') AS running,"
                           "EXISTS(SELECT 1 FROM runs WHERE status = 'Queued') AS queued,"
-                          "EXISTS(SELECT 1 FROM runs WHERE delete_requested = 1) AS deleting "
+                          "EXISTS(SELECT 1 FROM runs WHERE delete_requested = 1) AS deleting,"
+                          "(SELECT min(next_due) FROM tasks WHERE enabled = 1 AND kind != 'maintenance') AS next_due "
                           "FROM state_revision WHERE id=1")
         _reap_recorders_and_dispatchers()
         if activity["running"]:
@@ -219,6 +222,20 @@ def _queue_pass() -> None:
         elif not (activity["running"] or activity["deleting"]):
             _checkpoint_if_large(time.monotonic())
     sync_import.autoscan()
+    if activity["running"] or activity["queued"] or activity["deleting"]:
+        return 0.0
+    next_due = activity["next_due"]
+    return datetime.fromisoformat(next_due).timestamp() if next_due else float("inf")
+
+
+def _service_queue(stamp: tuple | None, deadline: float) -> tuple[tuple, float]:
+    observed = db.change_stamp(paths.workspace())
+    if observed != stamp or time.time() >= deadline:
+        return observed, _queue_pass()
+    _reap_recorders_and_dispatchers()
+    runner.reap_children()
+    sync_import.autoscan()
+    return stamp, deadline
 
 
 def start_queued() -> None:
@@ -282,7 +299,6 @@ class Worker:
         self.thread.start()
 
     def close(self) -> None:
-
         self.stop.set()
         if self.thread.ident is None:
             return
@@ -290,9 +306,10 @@ class Worker:
             self.thread.join(timeout=5)
 
     def loop(self) -> None:
+        stamp, deadline = None, 0.0
         while not self.stop.is_set():
             with contextlib.suppress(Exception):  # Durable state lets the next pass retry independently.
-                _queue_pass()
+                stamp, deadline = _service_queue(stamp, deadline)
             self.stop.wait(0.2)
 
 

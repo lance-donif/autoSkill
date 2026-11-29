@@ -542,14 +542,26 @@ def _workflow(summary: dict, connection) -> dict:
                   checks=checks, evidence=evidence, report=receipt["status"], delivery=delivery, reason=summary.get("reason", ""))
 
 
-def revision() -> str:
-    """Read a tiny database version and metadata of artifacts already observed."""
+def artifact_stamps(root: Path) -> list[tuple] | int:
+    """Observe known evidence files without reading their bodies or opening SQLite."""
+    with _lock:
+        watched = _watched.get(root, ())
+        files = None if watched is None else tuple(watched)
+    return time.monotonic_ns() // 500_000_000 if files is None else sorted(_stamp(file) for file in files)
+
+
+def database_revision() -> list[dict]:
+    """Read the committed workspace counter in a read-only snapshot."""
     from . import host_bindings
 
     with host_bindings.snapshot() as connection:
-        version = _rows(connection, "SELECT revision FROM state_revision WHERE id = 1") if _has(connection, "state_revision") else []
-    with _lock:
-        watched = _watched.get(paths.workspace(), ())
-        files = None if watched is None else tuple(watched)
-    metadata = time.monotonic_ns() // 500_000_000 if files is None else sorted(_stamp(file) for file in files)
+        return _rows(connection, "SELECT revision FROM state_revision WHERE id = 1") if _has(connection, "state_revision") else []
+
+
+def revision_for(version: list[dict], metadata: list[tuple] | int) -> str:
     return hashlib.sha256(json.dumps([version, metadata], separators=(",", ":")).encode()).hexdigest()
+
+
+def revision() -> str:
+    """Read a tiny database version and metadata of artifacts already observed."""
+    return revision_for(database_revision(), artifact_stamps(paths.workspace()))

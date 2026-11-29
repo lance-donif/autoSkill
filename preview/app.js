@@ -158,6 +158,7 @@ async function start() {
   startSession(fixtures);
   localReceipts();
   window.fetch = previewFetch;
+  document.documentElement.dataset.autoskillPreview = 'true';
   downloadFiles();
   if (!location.hash.startsWith('#/')) history.replaceState(null, '', '#/' + (document.body.dataset.route || 'dashboard'));
   await import('../skills/autoskill/app/ui/js/main.js');

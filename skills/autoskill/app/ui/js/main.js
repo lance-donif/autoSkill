@@ -94,9 +94,13 @@ await firstView;
 
 // A late baseline stays unknown, forcing a fresh snapshot for writes during startup.
 let knownRevision = initialRevision;
+let latestEvent = null;
+const demo = document.documentElement.dataset.autoskillPreview === 'true';
 const polling = revisionPoll({
   initialRevision,
+  interval: demo ? 250 : null,
   read: async (signal) => {
+    if (!demo) return latestEvent;
     const value = await api('/state-revision', { knownRevision, signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) });
     knownRevision = value.revision;
     return value;
@@ -111,9 +115,15 @@ const polling = revisionPoll({
 });
 const pollingLifetime = new AbortController();
 const listeners = { signal: pollingLifetime.signal };
+const events = demo ? null : new EventSource('/api/events');
+events?.addEventListener('revision', ({ data }) => {
+  latestEvent = JSON.parse(data);
+  void polling.check();
+}, listeners);
+events?.addEventListener('error', () => { latestEvent = null; polling.failure(); }, listeners);
 document.addEventListener('visibilitychange', polling.visibilityChanged, listeners);
 window.addEventListener('focus', () => { void polling.check(); }, listeners);
 window.addEventListener('pageshow', polling.visibilityChanged, listeners);
 window.addEventListener('pagehide', (event) => {
-  if (!event.persisted) { polling.close(); pollingLifetime.abort(); }
+  if (!event.persisted) { events?.close(); polling.close(); pollingLifetime.abort(); }
 }, listeners);

@@ -49,7 +49,7 @@ class MaintenanceProbe:
         self.ready, self.resume, self.blocked, self.retried, self.finished, self.stopping = (threading.Event() for _ in range(6))
         self.failures = []
         self.intercepted = False
-        self.original_pending, self.original_lock = jobs._pending, jobs.named_lock
+        self.original_pass, self.original_lock = jobs._queue_pass, jobs.named_lock
         self.original_init, self.original_tick = db.init, scheduler.tick
         self.worker = threading.Thread(target=self.dispatch, daemon=True)
 
@@ -62,10 +62,10 @@ class MaintenanceProbe:
             raise AssertionError("Maintenance probe did not release its controlled barrier")
         return True
 
-    def pending(self):
-        probing = self.barrier("pending")
+    def queue_pass(self):
+        probing = self.barrier("queue_pass")
         try:
-            return self.original_pending()
+            return self.original_pass()
         except ValueError:
             if probing:
                 self.blocked.set()
@@ -112,7 +112,7 @@ class MaintenanceProbe:
 
     @contextlib.contextmanager
     def running(self):
-        with patch.object(jobs, "_pending", self.pending), patch.object(jobs, "named_lock", self.idle_lock), \
+        with patch.object(jobs, "_queue_pass", self.queue_pass), patch.object(jobs, "named_lock", self.idle_lock), \
                 patch.object(db, "init", self.initialize), patch.object(scheduler, "tick", self.tick):
             try:
                 self.worker.start()
@@ -376,8 +376,8 @@ class DispatcherTests(unittest.TestCase):
             if task:
                 scheduler.set_enabled(task["id"], False)
 
-    def test_maintenance_during_pending_check_retries_and_keeps_future_schedule(self):
-        self._maintenance_window("pending")
+    def test_maintenance_during_queue_check_retries_and_keeps_future_schedule(self):
+        self._maintenance_window("queue_pass")
 
     def test_maintenance_before_idle_lock_rechecks_new_schedule_instead_of_exiting(self):
         self._maintenance_window("idle_lock")

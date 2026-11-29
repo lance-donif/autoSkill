@@ -9,6 +9,16 @@ MENU = ["总览", "测试用例", "执行记录", "定时任务", "数据管理"
 
 
 class NavigationDashboardTests(DashboardWorkspace):
+    def test_idle_dashboard_uses_events_and_no_revision_polling(self):
+        with self.page.expect_request(lambda request: request.url.endswith("/api/events")):
+            self.open("dashboard?range=all")
+        self.page.wait_for_function("window.dashboardRevisions.length > 0")
+        requests = []
+        self.page.on("request", lambda request: requests.append(request.url))
+        self.page.wait_for_timeout(1250)
+        self.assertFalse(any("/api/state-revision" in url for url in requests), requests)
+        change_project_and_wait_for_ui(self, self.pid)
+
     def test_navigation_reserves_its_loaded_position_before_startup(self):
         held = []
 

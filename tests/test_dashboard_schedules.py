@@ -13,6 +13,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import httpx
+from dashboard_revision_fixture import capture_event_revisions
 from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -106,6 +107,7 @@ class DashboardScheduleTests(unittest.TestCase):
 
     def new_page(self):
         page = self.context.new_page()
+        capture_event_revisions(page)
         page.on("pageerror", lambda error: self.errors.append(str(error)))
         page.goto(self.origin + "/#/schedules")
         expect(page.locator("#view h1")).to_have_text("定时任务")

@@ -15,7 +15,7 @@ from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import maintenance, paths, runtime_identity
+from . import file_changes, maintenance, paths, runtime_identity
 from .locking import named_lock
 
 WORKFLOW_RUN_INDEX = ("CREATE INDEX IF NOT EXISTS workflow_items_by_run ON workflow_items(run_id, sequence DESC) "
@@ -141,13 +141,19 @@ def connect():
 
 
 @lru_cache(maxsize=64)
-def _database_path(root: Path) -> Path:
-    return root / ".local" / "autoskill.db"
+def _database_files(root: Path) -> tuple[Path, Path]:
+    database = root / ".local" / "autoskill.db"
+    return database, database.with_name(database.name + "-wal")
+
+
+def change_stamp(root: Path) -> tuple:
+    """Observe commits and WAL checkpoints without opening a connection."""
+    return tuple(file_changes.file_stamp(file) for file in _database_files(root))
 
 
 @contextlib.contextmanager
 def _connection(root: Path):
-    database = _database_path(root)
+    database, _wal = _database_files(root)
     database.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(database, timeout=30)
     try:
@@ -187,7 +193,7 @@ def install_state_triggers(connection) -> None:
 
 
 def _initialize() -> None:
-    fresh = not _database_path(paths.workspace()).exists()
+    fresh = not _database_files(paths.workspace())[0].exists()
     with connect() as conn:
         conn.executescript(SCHEMA)
         conn.execute("BEGIN IMMEDIATE")  # Concurrent CLI/worker startups must not migrate the same column twice.

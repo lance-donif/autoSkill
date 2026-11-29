@@ -49,6 +49,7 @@ from .native_tools import register as register_native_tools
 from .project_materials import register as register_project_materials
 from .project_settings import register as register_project_settings
 from .project_settings import session_summary_for_project
+from .state_events import register as register_state_events
 from .sync import register as register_sync
 from .ui_assets import mount_ui
 
@@ -260,6 +261,7 @@ def create_app(port: int = 8787, start_worker: bool = True, *, role: str = "dev"
 
     _register_http_handlers(app, port)
     _register_overview_routes(app)
+    register_state_events(app)
     _register_project_routes(app, state)
     _register_download_routes(app)
     _register_settings_routes(app)
@@ -1029,7 +1031,7 @@ def serve(port: int | None = None, *, role: str | None = None, host: str | None 
     address = f"[{host}]" if ":" in host else host
     print(f"autoSkill 仪表盘：http://{address}:{port}  （Ctrl+C 停止）", flush=True)  # noqa: T201  # The interactive server prints its startup address.
     if os.environ.get("AUTOSKILL_HOST_PIPE") != "1":
-        uvicorn.run(app, host=host, port=port, log_level="warning", proxy_headers=False)
+        uvicorn.run(app, host=host, port=port, log_level="warning", timeout_graceful_shutdown=5, proxy_headers=False)
         return
     server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning", timeout_graceful_shutdown=5, proxy_headers=False))
 

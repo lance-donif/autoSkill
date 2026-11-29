@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from dashboard_revision_fixture import static_preview_body
 from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -81,7 +82,7 @@ class DashboardPaletteTests(unittest.TestCase):
         else:
             file = UI / (url.path.lstrip("/") or "index.html")
             if file.is_file():
-                route.fulfill(body=file.read_bytes(), content_type=mimetypes.guess_type(file)[0] or "text/plain")
+                route.fulfill(body=static_preview_body(file), content_type=mimetypes.guess_type(file)[0] or "text/plain")
             else:
                 route.fulfill(status=404)
 

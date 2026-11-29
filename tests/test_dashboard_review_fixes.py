@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from dashboard_revision_fixture import static_preview_body
 from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -93,7 +94,7 @@ class DashboardReviewTests(unittest.TestCase):
         file = UI / (url.path.lstrip("/") or "index.html")
         if file.is_file():
             media_type = "text/javascript" if file.suffix == ".js" else mimetypes.guess_type(str(file))[0] or "text/plain"
-            route.fulfill(status=200, content_type=media_type, body=file.read_bytes())
+            route.fulfill(status=200, content_type=media_type, body=static_preview_body(file))
         else:
             route.fulfill(status=404, body="Not found")
 

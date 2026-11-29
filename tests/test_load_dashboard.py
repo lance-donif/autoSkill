@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import openpyxl
+from dashboard_revision_fixture import capture_event_revisions
 from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -149,6 +150,7 @@ class DashboardWorkspace(unittest.TestCase):
         self.context = self.browser.new_context(viewport={"width": 1440, "height": 1100}, accept_downloads=True)
         self.addCleanup(self.context.close)
         self.page = self.context.new_page()
+        capture_event_revisions(self.page)
         self.errors = []
         self.page.on("pageerror", lambda error: self.errors.append(str(error)))
 

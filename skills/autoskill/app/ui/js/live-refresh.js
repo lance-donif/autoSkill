@@ -160,10 +160,10 @@ export function revisionPoll({ read, changed, unavailable, visible = () => !docu
 
   function visibilityChanged() {
     if (disposed || !visible()) { pause(); return; }
-    timer ??= setInterval(check, interval);
+    if (interval !== null) timer ??= setInterval(check, interval);
     void check();
   }
 
-  if (visible()) timer = setInterval(check, interval);
-  return { check, visibilityChanged, close: () => { disposed = true; pending = null; pause(); lifetime.abort(); } };
+  if (interval !== null && visible()) timer = setInterval(check, interval);
+  return { check, visibilityChanged, failure, close: () => { disposed = true; pending = null; pause(); lifetime.abort(); } };
 }
