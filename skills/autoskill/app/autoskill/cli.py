@@ -182,7 +182,10 @@ def _reader_commands(sub) -> None:
     reader.add_argument("--length", type=int, default=12000)
     reader.add_argument("--revision", help="上一段返回的 content_revision；变化时明确报错")
     reader.add_argument("--all", action="store_true", dest="all_items")
-    _knowledge_commands(knowledge_sub)
+    search = knowledge_sub.add_parser("search", help="搜索项目 Markdown 知识")
+    search.add_argument("project")
+    search.add_argument("keyword")
+    search.add_argument("--limit", type=int, default=50)
     writer = knowledge_sub.add_parser("write", help="保存项目 Markdown 知识")
     writer.add_argument("project")
     writer.add_argument("path")
@@ -193,34 +196,6 @@ def _reader_commands(sub) -> None:
     failure.add_argument("--run", required=True)
     failure.add_argument("--execution-attempt", required=True)
     failure.add_argument("--case", required=True, dest="case_id")
-
-
-def _knowledge_commands(sub) -> None:
-    settings = sub.add_parser("settings", help="读取或条件更新团队与业务范围")
-    settings.add_argument("project")
-    settings.add_argument("--from-file", dest="file", help="包含 expected_hash、team_id 和 business_scope 的 JSON；- 表示标准输入")
-    search = sub.add_parser("search", help="搜索规范知识及旧知识文件")
-    search.add_argument("project")
-    search.add_argument("keyword", nargs="?", help="Markdown 搜索关键词")
-    search.add_argument("--query")
-    search.add_argument("--team", action="store_true", help="按项目配置的相同团队及业务范围查询")
-    search.add_argument("--limit", type=int, default=50)
-    search.add_argument("--cursor")
-    reader = sub.add_parser("get", help="读取指定知识修订与当前状态")
-    reader.add_argument("project")
-    reader.add_argument("entry_id")
-    reader.add_argument("--revision", type=int, required=True)
-    exporter = sub.add_parser("export", help="导出所选知识及完整修订链到新 JSON 文件")
-    exporter.add_argument("project")
-    selection = exporter.add_mutually_exclusive_group(required=True)
-    selection.add_argument("--entry", action="append", help="知识 id@修订号；可重复指定")
-    selection.add_argument("--all", action="store_true", dest="all_items", help="导出本项目当前有效的全部规范知识")
-    exporter.add_argument("--output", required=True, help="新的 JSON 文件；已有文件不会被覆盖")
-    importer = sub.add_parser("import", help="原子导入知识包；来源执行结论不作为本机验证")
-    importer.add_argument("project")
-    importer.add_argument("--file", required=True, help="知识包 JSON；- 表示标准输入")
-    importer.add_argument("--idempotency-key", required=True)
-    importer.add_argument("--as-new", action="store_true", help="在来源修订分叉时明确创建独立知识条目")
 
 
 def _workflow_commands(sub) -> None:
@@ -719,7 +694,7 @@ def _dispatch_delete(args) -> tuple[dict, int]:
 
 
 def _dispatch_knowledge(args) -> tuple[dict, int]:
-    from . import context_service, knowledge_entries, knowledge_transfer
+    from . import context_service
     from . import knowledge as knowledge_files
 
     if args.action == "read":
@@ -735,43 +710,7 @@ def _dispatch_knowledge(args) -> tuple[dict, int]:
         if revision is None and knowledge_files.file_path(args.project, path).is_file():
             revision = context_service.read_knowledge(args.project, "knowledge/" + path, length=1)["content_revision"]
         return knowledge_files.write(args.project, path, content, revision), 0
-    if args.action == "settings":
-        if args.file is None:
-            return knowledge_entries.settings(args.project), 0
-        payload = _input_json(args)
-        if not isinstance(payload, dict):
-            raise ValueError("知识设置需要是 JSON 对象")
-        return knowledge_entries.settings(args.project, payload), 0
-    if args.action == "search":
-        if args.query is None:
-            return knowledge_files.search(args.project, args.keyword or "", limit=args.limit), 0
-        return knowledge_entries.search(args.project, query=args.query, team=args.team, limit=args.limit, cursor=args.cursor), 0
-    if args.action == "get":
-        return knowledge_entries.get(args.project, args.entry_id, revision=args.revision), 0
-    if args.action == "import":
-        return knowledge_transfer.import_package(args.project, _input_json(args), idempotency_key=args.idempotency_key, as_new=args.as_new), 0
-    return _export_knowledge(args), 0
-
-
-def _export_knowledge(args) -> dict:
-    from . import knowledge_transfer
-
-    entries = []
-    for selector in args.entry or []:
-        entry_id, separator, revision = selector.rpartition("@")
-        if not separator or not entry_id or not revision.isdecimal() or int(revision) < 1:
-            raise ValueError("--entry 需要采用知识 id@正整数修订号格式")
-        entries.append({"id": entry_id, "revision": int(revision)})
-    package = knowledge_transfer.export_package(args.project, entries=entries or None, all_items=args.all_items)
-    output = Path(args.output).expanduser()
-    output = (output if output.is_absolute() else command_input.base_directory(args) / output).absolute()
-    try:
-        with output.open("x", encoding="utf-8") as stream:
-            json.dump(package, stream, ensure_ascii=False, indent=2, allow_nan=False)
-            stream.write("\n")
-    except FileExistsError as error:
-        raise ValueError("输出文件已存在，不能覆盖：" + str(output)) from error
-    return {"path": str(output), "package_hash": package["package_hash"], "entry_count": len(package["entries"])}
+    return knowledge_files.search(args.project, args.keyword, limit=args.limit), 0
 
 
 def _dispatch_failure_context(args) -> tuple[dict, int]:

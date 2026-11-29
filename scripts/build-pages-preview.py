@@ -271,7 +271,7 @@ def project_fixtures(project: dict, read, file, report_files) -> None:
     for path in (source, source + "/folders", "/case-definitions/" + pid,
                  "/assets/" + pid, "/assets/" + pid + "?all=1", "/conversations/" + pid,
                  "/case-plans/" + pid + "/deliveries",
-                 "/knowledge/" + pid + "/settings", "/knowledge/" + pid + "/search"):
+                 source + "/knowledge"):
         read(path)
     design = read("/case-plans/" + pid)
     if design.get("exists"):

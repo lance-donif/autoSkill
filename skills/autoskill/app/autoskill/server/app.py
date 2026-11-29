@@ -44,7 +44,6 @@ from .data import register as register_data
 from .execution_requests import register as register_execution_requests
 from .host_context import register as register_host_context
 from .http_cache import etag_matches
-from .knowledge_entries import register as register_knowledge_entries
 from .load_testing import register as register_load_testing
 from .native_tools import register as register_native_tools
 from .project_materials import register as register_project_materials
@@ -277,7 +276,6 @@ def create_app(port: int = 8787, start_worker: bool = True, *, role: str = "dev"
     _register_judge_routes(app)
     _register_host_routes(app)
     register_host_context(app)
-    register_knowledge_entries(app)
     register_project_settings(app)
     register_sync(app)
     register_execution_requests(app)
@@ -345,9 +343,7 @@ def _register_http_handlers(app: FastAPI, port: int) -> None:
         code = getattr(error, "code", "validation_error")
         status = 400
         path = request.url.path
-        knowledge_route = path.startswith("/api/knowledge/") and (
-            path.rsplit("/", 1)[-1] in ("settings", "search", "export", "import") or "/entries/" in path)
-        structured_route = knowledge_route or path.startswith("/api/failure-context/") or path.endswith("/diagnostic-context")
+        structured_route = path.startswith("/api/failure-context/") or path.endswith("/diagnostic-context")
         if structured_route and code in ("revision_conflict", "idempotency_conflict", "source_revision_conflict", "cursor_expired"):
             status = 409
         elif structured_route and code in ("not_found", "knowledge_not_found"):
@@ -836,7 +832,6 @@ def _register_context_routes(app: FastAPI) -> None:
         return case_editing.get(project_id, case_id)
 
     @app.get("/api/projects/{project_id}/knowledge")
-    @app.get("/api/knowledge/{project_id}")
     def knowledge(project_id: str, request: Request):
         return context_service.knowledge(project_id, **_reader_options(request), query=request.query_params.get("query", ""))
 
@@ -854,12 +849,6 @@ def _register_context_routes(app: FastAPI) -> None:
     @app.put("/api/projects/{project_id}/knowledge/{path:path}")
     def write_knowledge(project_id: str, path: str, body: dict):
         return knowledge_files.write(project_id, path, body.get("content"), body.get("expected_hash"))
-
-    @app.get("/api/knowledge/{project_id}/read")
-    def read(project_id: str, request: Request):
-        query = request.query_params
-        return context_service.read_knowledge(project_id, query.get("file", ""), offset=int(query.get("offset", 0)),
-                                              length=int(query.get("length", 12000)), content_revision=query.get("revision"), all_items=query.get("all") == "1")
 
 
 def _workflow_action(workflow_id: str, action: str, body: dict) -> dict:

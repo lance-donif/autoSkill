@@ -105,7 +105,7 @@ autoskill --session "库存任务-乙" browser snapshot
 4. 用 `workflow submit` 提交结构化来源/需求/场景/判定条件/候选用例/诊断，录制返回的 `candidates` 作为 materialize 的 `cases`，同时保留 `candidate_auth`，带上领取得到的 item、attempt、lease 和稳定提交标识。候选修改通过服务条件提交，不直接覆盖当前用例文件。字段、关联、覆盖遗漏和实际结果由代码检查；有遗漏会继续派发补全任务。
 5. 内核安排真实执行。等待期间继续处理独立工作和 `judge next`，再读取状态。网络响应丢失时用原幂等标识重试同一请求；不要为了补回执重新录制或再次发起同一业务写操作。发现 `recovering` 时按返回证据调查，再 `workflow recover`；外部操作结果未知时保留 `incomplete`，不能凭一般成功文案自动续跑或重放。
 6. 进入诊断时，先读当前任务的 `diagnostic_targets` 和 `manifest_hash`，再按明确的 project/run/execution-attempt/case 读取 `failure-context`。提交 `diagnoses[]` 必须逐项覆盖清单全部目标；多个用例、轮次、失败断言及证据缺口不能只挑最后一次。证据不足仅提交 `incomplete`；租约 `attempt_id` 不等于执行回执 `execution_attempt_id`。
-7. 真实缺陷可以让本批工作完成而结论为 `violated`，失败候选仍不入库；部分发布以 `publication_receipt.published_ids` 与 `unpublished` 为准。预期保持原需求；不能把期望改成错误现状来获得绿色。知识保存使用带版本条件的工作流 `schema_version:2` 提交；`knowledge_used` 独立记录实际引用版本。知识的“待验证 / 已有事实记录 / 执行已复现（3次）”、当前适用性、证据可用性与撤回状态分开判断；原因假设、旧格式转换与刚导入条目不自动成为已验证知识。跨项目仅在 `knowledge settings` 已明确配置团队及业务范围时使用 `--team`，来源验证不能替代当前项目验证。后续维护继续使用原 workflow 和新的来源/目标版本。
+7. 真实缺陷可以让本批工作完成而结论为 `violated`，失败候选仍不入库；部分发布以 `publication_receipt.published_ids` 与 `unpublished` 为准。预期保持原需求；不能把期望改成错误现状来获得绿色。已核实的新发现写回项目 Markdown。后续维护继续使用原 workflow 和新的来源/目标版本。
 
 阶段说明按需阅读：[需求与设计](references/workflow/design.md)、[执行与恢复](references/workflow/execution.md)、[诊断与知识闭环](references/diagnosis-knowledge.md)、[对话评估](references/workflow/conversation.md)。只在进入对应阶段时加载相应参考，不为每个任务强制增加子智能体。完整命令见 [命令参考](references/commands.md)。`session_id` 是浏览器任务环境，workflow/item/attempt 是持久流程身份；两者不能混用。
 

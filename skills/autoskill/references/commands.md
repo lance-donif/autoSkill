@@ -28,16 +28,10 @@
 | `knowledge read <项目> <knowledge/文件> [--offset 字符偏移] [--length 12000] [--revision 内容版本] [--all]` | 按 Unicode 字符读取正文，返回 `next_offset/total_length/has_more`；传 revision 可防止混读新旧版本 |
 | `knowledge search <项目> <关键词> [--limit 50]` | 离线搜索当前项目的 Markdown 文件，返回路径、标题和摘要 |
 | `knowledge write <项目> <相对路径> --file <Markdown文件> [--revision 内容版本]` | 新建或更新 Markdown。使用 `--file -` 从标准输入读取 |
-| `knowledge search <项目> --query <文字> [--team] [--limit 50] [--cursor 游标]` | 按标题/正文检索知识条目及旧文件；返回 `entries/page/pagination/scope_note`，四类状态分别判断，正文按需读取 |
-| `knowledge get <项目> <条目ID> --revision <版本>` | 读取指定不可变版本和当前证据、适用性投影；跨项目命中使用结果中的 `owner_project_id` |
-| `knowledge settings <项目> [--from-file <JSON>]` | 读取或条件更新团队/业务范围；写入 `{expected_hash,team_id,business_scope}`，二者同时非空或同时为 null |
-| `knowledge export <项目> --entry <ID>@<版本> [--entry <ID>@<版本> ...] --output <新JSON文件>` | 导出当前项目选定条目的完整版本链；不覆盖已有输出文件 |
-| `knowledge export <项目> --all --output <新JSON文件>` | 导出当前项目所有有效 canonical 条目的当前版本；`--all` 与 `--entry` 互斥，不包含旧文件或团队项目 |
-| `knowledge import <项目> --file <知识包JSON> --idempotency-key <标识> [--as-new]` | 原子校验并导入；同一请求重试沿用标识，`--as-new` 创建独立谱系，导入后仍需本地验证 |
 
 分页没有项目或用例总数量上限。`--all` 读取全部条目，不能与 cursor 同用；知识正文的 `--all` 从指定 offset 读到末尾。原 Python `cli.context(project)` 仍返回全量，`cli.knowledge(project, limit=2400)` 仍表示每个文件的字符数。
 
-`context` 保留旧 `knowledge`，另提供 `knowledge_entries`。搜索页绑定参与项目的版本、知识设置与旧文件内容；变化后 `cursor_expired`，从首页重读。`--team` 只查询配置了完全相同非空 `team_id/business_scope` 的项目；未配置时返回当前项目及 `scope_note: project_only_unconfigured`，条目标签不能代替项目设置。搜索命中不表示适用或事实已证实。新知识接口错误返回 `code/error/details`，退出 2；完整提交、状态和导入语义见 [诊断与知识闭环](diagnosis-knowledge.md)。
+`context` 提供项目 Markdown 知识的索引和短预览。全文搜索结果来自当前项目，正文可按内容版本分段读取。
 
 提供 `--source-doc` 时，同一会话对同一文档版本和相同用例内容再次写表会返回 `duplicate: true` 的原任务和正式 Excel；不带该参数时保持原有的新任务语义。用户目标明确了可独立验收的用例数时，先按该目标确定数量，再将它传给 `plan write --expected-cases`。只需完成一个连续流程时传 `--expected-cases 1`，把过程写进同一行的 `steps` 和 `expected`。数量不符会在写初版前返回期望数与实际数。
 
