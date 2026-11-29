@@ -1,0 +1,229 @@
+[
+  {
+    "release": {
+      "entries": 9099,
+      "unpacked_bytes": 762164543,
+      "tag": "v2.7.0",
+      "archive_sha256": "cb31f3861a8512590a36c854c86254bdcffaad45d674b8dfd6ec78357609381b",
+      "zip_bytes": 322755858,
+      "zip_crc_ok": true,
+      "uv_lock_sha256": "b7432c9d5b5a7db67428e5e9b191a2447707bd5e0d08d594d4bc9c4ab8b2b100"
+    },
+    "captcha": "1234",
+    "load": {
+      "run_id": "run-e99d83572983",
+      "requests": 2
+    },
+    "target": "windows-x64",
+    "system": "Windows-2025Server-10.0.26100-SP0",
+    "runtime_files_verified": 8805,
+    "python": "3.12.10",
+    "center": {
+      "role": "center",
+      "version": "2.7.0"
+    },
+    "knowledge": {
+      "file": "验收/工单.md",
+      "sha256": "a2308fcd98bca2a104c399466831e204b671a4c6cf20ce19a4084fac5c6bf5b7"
+    },
+    "tools_in_bundle": {
+      "chrome": "windows-x64/chrome/chrome-win64/chrome.exe",
+      "agent_browser": "windows-x64/agent-browser/agent-browser.exe"
+    },
+    "browser_launch": {
+      "playwright": "ok"
+    },
+    "playwright": {
+      "run_id": "run-8c951ab8f929",
+      "title": "回放创建的工单",
+      "displayed_priority": "高"
+    },
+    "required_field": {
+      "run_id": "run-3b622dbb2fc9",
+      "empty_title_message": "请填写标题"
+    },
+    "api": {
+      "run_id": "run-82bfb5489624",
+      "title": "接口回放工单",
+      "priority": "high",
+      "status": 201
+    },
+    "retry": {
+      "report_id": "run_run-82bfb5489624",
+      "missing_status": "failed",
+      "restored_status": "ready",
+      "snapshot_sha256": "231f2bc70f2a9dee0deb5f956fb276ac5fa7b8d9f37ae1cfb2df493d5df8ea7c",
+      "source_hash": "231f2bc70f2a9dee0deb5f956fb276ac5fa7b8d9f37ae1cfb2df493d5df8ea7c",
+      "runs_and_results": [
+        3,
+        6
+      ],
+      "files": {
+        "excel": "46c17c1924613c24f6aa0fdcc6a7315e7ef36f926a1bba742b9693fe52ef88ec",
+        "markdown": "56305f548ab94c366e0025a941e1270a7d9e88dd7e36b9460d2c600b75658aec",
+        "bugs": "e990a13afa6650939a42ecaba7c2b42a1156f34d1adceac7898a3f01435fcf6f",
+        "case_sheet_sha256": "b47ac0e3d8ae902cb9295fb34bea9a32c363de616717f3d755857f8b83ae685e"
+      },
+      "api_requests_before_and_after": [
+        13,
+        13
+      ]
+    }
+  },
+  {
+    "release": {
+      "entries": 10079,
+      "unpacked_bytes": 957401939,
+      "tag": "v2.7.0",
+      "archive_sha256": "1d47a66a75866cff307391af86b108bee99535b8947c74057806782d4be2533f",
+      "zip_bytes": 380128377,
+      "zip_crc_ok": true,
+      "uv_lock_sha256": "b7432c9d5b5a7db67428e5e9b191a2447707bd5e0d08d594d4bc9c4ab8b2b100"
+    },
+    "captcha": "1234",
+    "load": {
+      "run_id": "run-654a604ca2d9",
+      "requests": 2
+    },
+    "target": "linux-x64",
+    "system": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.39",
+    "runtime_files_verified": 9784,
+    "python": "3.12.10",
+    "center": {
+      "role": "center",
+      "version": "2.7.0"
+    },
+    "knowledge": {
+      "file": "验收/工单.md",
+      "sha256": "73c44a41d53816a48ca23f9065061668b46c38f3def785401f8f6ceeea18e4c3"
+    },
+    "tools_in_bundle": {
+      "chrome": "linux-x64/chrome/chrome-linux64/chrome",
+      "agent_browser": "linux-x64/agent-browser/agent-browser"
+    },
+    "browser_launch": {
+      "playwright": "ok"
+    },
+    "playwright": {
+      "run_id": "run-4693a0808cf0",
+      "title": "回放创建的工单",
+      "displayed_priority": "高"
+    },
+    "required_field": {
+      "run_id": "run-aee00cfa4ab4",
+      "empty_title_message": "请填写标题"
+    },
+    "api": {
+      "run_id": "run-8e8cf05e538d",
+      "title": "接口回放工单",
+      "priority": "high",
+      "status": 201
+    },
+    "retry": {
+      "report_id": "run_run-8e8cf05e538d",
+      "missing_status": "failed",
+      "restored_status": "ready",
+      "snapshot_sha256": "5c29d547af9665d4818d37f33454042e1460f831e568a4043169519a74adbe9d",
+      "source_hash": "5c29d547af9665d4818d37f33454042e1460f831e568a4043169519a74adbe9d",
+      "runs_and_results": [
+        3,
+        6
+      ],
+      "files": {
+        "excel": "4c88919e077ae8c4521082030729a11a2c7b7cfe81870cd72b7c2203002c01e8",
+        "markdown": "0016567afd4c23b77f44cc849355d04669ef555fca97acbe0c8638e417506a40",
+        "bugs": "4bdd3198ebc462ce7a2645334189f9c765b89c46eb6e1bfff833a06cc38b661d",
+        "case_sheet_sha256": "742cc42343a4f8859ff404df3703910f14f326ddcdd46e0fffcef03c70c5e265"
+      },
+      "api_requests_before_and_after": [
+        13,
+        13
+      ]
+    },
+    "setup": {
+      "platform": "linux-x64",
+      "machine": "x86_64",
+      "distribution": "Ubuntu 24.04.5 LTS",
+      "chrome": "Google Chrome for Testing 157.0.8103.78",
+      "display": ":99"
+    }
+  },
+  {
+    "release": {
+      "entries": 10077,
+      "unpacked_bytes": 878382186,
+      "tag": "v2.7.0",
+      "archive_sha256": "0f0ac60ef739a6c51d884b2d64158df33f235adac109ddb777fa9b7d56caed5b",
+      "zip_bytes": 354737817,
+      "zip_crc_ok": true,
+      "uv_lock_sha256": "b7432c9d5b5a7db67428e5e9b191a2447707bd5e0d08d594d4bc9c4ab8b2b100"
+    },
+    "captcha": "1234",
+    "load": {
+      "run_id": "run-65e70176051c",
+      "requests": 2
+    },
+    "target": "linux-arm64",
+    "system": "Linux-7.0.0-1020-azure-aarch64-with-glibc2.39",
+    "runtime_files_verified": 9782,
+    "python": "3.12.10",
+    "center": {
+      "role": "center",
+      "version": "2.7.0"
+    },
+    "knowledge": {
+      "file": "验收/工单.md",
+      "sha256": "73c44a41d53816a48ca23f9065061668b46c38f3def785401f8f6ceeea18e4c3"
+    },
+    "tools_in_bundle": {
+      "chrome": "linux-arm64/chrome/chrome-linux-arm64/chrome",
+      "agent_browser": "linux-arm64/agent-browser/agent-browser"
+    },
+    "browser_launch": {
+      "playwright": "ok"
+    },
+    "playwright": {
+      "run_id": "run-489246ab7515",
+      "title": "回放创建的工单",
+      "displayed_priority": "高"
+    },
+    "required_field": {
+      "run_id": "run-8cefa08f6afe",
+      "empty_title_message": "请填写标题"
+    },
+    "api": {
+      "run_id": "run-5386c92b32d0",
+      "title": "接口回放工单",
+      "priority": "high",
+      "status": 201
+    },
+    "retry": {
+      "report_id": "run_run-5386c92b32d0",
+      "missing_status": "failed",
+      "restored_status": "ready",
+      "snapshot_sha256": "85c31cd829f8d5eb704555b7800a19e0bd9c7ae62d1138c25a113209cef6e86c",
+      "source_hash": "85c31cd829f8d5eb704555b7800a19e0bd9c7ae62d1138c25a113209cef6e86c",
+      "runs_and_results": [
+        3,
+        6
+      ],
+      "files": {
+        "excel": "935e1011526f7c57b79f753a2db2740a48f99ed0d8ceb431f5df0d76e6203714",
+        "markdown": "e729f753da335e5c6ae4964b7cc4281a47c261aa71534cc8713b886de6ad8a40",
+        "bugs": "3c3d8c43ef206771abf9fd554177b09c030c024090bb507d7e436f3e80e280d4",
+        "case_sheet_sha256": "ee09f629f7b963ddfafa141d2335495a6991cc641e94f5c42b79d3dc702cd2c8"
+      },
+      "api_requests_before_and_after": [
+        13,
+        13
+      ]
+    },
+    "setup": {
+      "platform": "linux-arm64",
+      "machine": "aarch64",
+      "distribution": "Ubuntu 24.04.5 LTS",
+      "chrome": "Google Chrome for Testing 157.0.8103.78",
+      "display": ":99"
+    }
+  }
+]
