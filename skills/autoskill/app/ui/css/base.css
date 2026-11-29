@@ -88,6 +88,7 @@ button:disabled { cursor: not-allowed; }
   padding: var(--s-3) var(--s-8); background: color-mix(in srgb, var(--plane) 88%, transparent);
   backdrop-filter: saturate(180%) blur(20px); border-bottom: 1px solid var(--line);
 }
+.scope-control { display: contents; }
 .scope-label { font-size: var(--t-xs); color: var(--ink-3); }
 .scope-text { font-size: var(--t-sm); color: var(--ink-2); }
 .scope-text b { color: var(--ink); font-weight: 600; }

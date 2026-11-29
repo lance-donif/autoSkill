@@ -1,8 +1,9 @@
 // Schedules: run chosen cases at fixed times. Create, edit, pause, delete, run now.
+import { Component, h as v } from '../../vendor/preact-10.29.1.js';
 import { projectIndex } from '../shell.js';
 import { ensurePreferences } from '../preferences.js';
-import { h, icon, replace, api, deleteSelection, scope, scopeQuery, go, href, route, attempt, toast, fmtTime, fmtUntil, ENGINE, refresh } from '../core.js';
-import { empty, errorState, drawer, closeOverlay, confirm, preferredHeaded } from '../ui.js';
+import { h, iconShape, replace, api, deleteSelection, scope, scopeQuery, go, href, route, attempt, toast, fmtTime, fmtUntil, ENGINE, refresh } from '../core.js';
+import { drawer, closeOverlay, confirm, preferredHeaded } from '../ui.js';
 import { targetEditor } from '../schedule-target.js';
 import { activeState, stateResults } from '../status-view.js';
 
@@ -13,61 +14,115 @@ function calendarZone(rule) {
   return ['daily', 'weekly'].includes(rule.kind) ? rule.timezone || 'Asia/Shanghai' : null;
 }
 
-export async function render(view) {
-  let tasks, projects;
-  try { [tasks, projects] = await Promise.all([api('/tasks' + scopeQuery()), projectIndex()]); } catch (error) {
-    replace(view, h('div', { class: 'card' }, errorState(error, () => refresh())));
-    return;
+export async function readView() {
+  const query = scopeQuery();
+  const emptyProject = scope().projects.length > 0;
+  const requestedNew = route().params.has('new');
+  const [tasks, projects] = await Promise.all([api('/tasks' + query), projectIndex()]);
+  return { tasks, projects, emptyProject, requestedNew };
+}
+
+function Glyph({ name }) {
+  const { attributes, path } = iconShape(name);
+  return v('svg', attributes, v('path', { d: path }));
+}
+
+async function setEnabled(event, task) {
+  event.stopPropagation();
+  const body = { enabled: !task.enabled, expected_revision: task.revision };
+  const done = await attempt(() => api('/tasks/' + task.id, { method: 'PATCH', body }), event.currentTarget);
+  if (done) { toast(done.enabled ? `已启用，下次执行：${fmtUntil(done.next_due)}` : '已暂停'); refresh(); }
+}
+
+async function runNow(event, task) {
+  event.stopPropagation();
+  const run = await attempt(() => api(`/tasks/${task.id}/run`, { method: 'POST', body: {} }), event.currentTarget);
+  if (run) go((task.kind === 'native' ? 'native-runs/' : 'runs/') + run.id);
+}
+
+async function removeTask(event, task) {
+  event.stopPropagation();
+  if (!(await confirm({ title: `删除「${task.title}」？`, text: '任务会被删除，已经产生的执行记录会保留。', action: '删除', danger: true }))) return;
+  if (await attempt(() => deleteSelection('/tasks/' + task.id, [task]))) { toast('已删除'); refresh(); }
+}
+
+class RunPills extends Component {
+  mount = (host) => {
+    this.host = host;
+    if (host) this.draw();
+  };
+
+  componentDidUpdate(previous) {
+    if (JSON.stringify(previous.state) !== JSON.stringify(this.props.state)) this.draw();
   }
-  const create = h('button', { class: 'btn primary', disabled: !projects.length, onClick: () => editor(null, refresh, projects) }, icon('plus'), '新建定时任务');
-  let body;
-  if (!tasks.length) {
-    body = empty({ glyph: 'clock', title: scope().projects.length ? '所选项目还没有定时任务' : '还没有定时任务',
-      actions: projects.length ? h('button', { class: 'btn primary', onClick: () => editor(null, refresh, projects) }, icon('plus'), '新建定时任务')
-        : h('a', { class: 'btn', href: href('cases') }, '先创建一个项目') });
-  } else {
-    body = h('table', { class: 'table' },
-      h('thead', {}, h('tr', {}, ['启用', '任务', '执行规则', '下次执行', '上次结果', ''].map((t, i) => h('th', { class: i === 5 ? 'actions' : '' }, t)))),
-      h('tbody', {}, tasks.map((task) => {
-        const zone = calendarZone(task.rule);
-        const toggle = h('button', { class: 'switch', role: 'switch', 'aria-checked': String(task.enabled), 'aria-label': `${task.enabled ? '暂停' : '启用'}「${task.title}」` });
-        toggle.addEventListener('click', async (event) => {
-          event.stopPropagation();
-          const done = await attempt(() => api('/tasks/' + task.id, { method: 'PATCH', body: { enabled: !task.enabled, expected_revision: task.revision } }));
-          if (done) { toast(done.enabled ? `已启用，下次执行：${fmtUntil(done.next_due)}` : '已暂停'); refresh(); }
-        });
-        const now = h('button', { class: 'btn sm', title: '不等到计划时间，现在就执行一次' }, icon('play'), '立即运行');
-        now.addEventListener('click', async (event) => {
-          event.stopPropagation();
-          const run = await attempt(() => api(`/tasks/${task.id}/run`, { method: 'POST', body: {} }), now);
-          if (run) go((task.kind === 'native' ? 'native-runs/' : 'runs/') + run.id);
-        });
-        const remove = h('button', { class: 'btn sm icon danger', 'aria-label': `删除「${task.title}」`, title: '删除' }, icon('trash'));
-        remove.addEventListener('click', async (event) => {
-          event.stopPropagation();
-          if (!(await confirm({ title: `删除「${task.title}」？`, text: '任务会被删除，已经产生的执行记录会保留。', action: '删除', danger: true }))) return;
-          if (await attempt(() => deleteSelection('/tasks/' + task.id, [task]))) { toast('已删除'); refresh(); }
-        });
-        return h('tr', { class: 'click', onClick: () => editor(task, refresh, projects) },
-          h('td', { style: 'width:56px' }, toggle),
-          h('td', {}, h('div', { class: 'title' }, task.title),
-            h('div', { class: 'sub' }, taskDescription(task))),
-          h('td', {}, task.rule_text, zone && zone !== ZONE && h('div', { class: 'sub' }, zone)),
-          h('td', { class: 'sub num' }, task.enabled ? [fmtUntil(task.next_due), h('div', { class: 'muted' }, fmtTime(task.next_due))] : '已暂停'),
-          h('td', {}, task.last_status
-            ? h('a', { href: href('runs/' + task.last_run_id), onClick: (event) => event.stopPropagation(), class: 'stack' },
-              activeState({ state: task.last_run_state }), stateResults({ state: task.last_run_state }), h('span', { class: 'sub num' }, fmtTime(task.last_finished)))
-            : h('span', { class: 'sub' }, '未执行')),
-          h('td', { class: 'actions' }, h('div', { class: 'row', style: 'justify-content:flex-end' }, now, remove)));
-      })));
+
+  draw() {
+    const value = { state: this.props.state };
+    replace(this.host, activeState(value), stateResults(value));
   }
-  replace(view,
-    h('div', { class: 'page-head' },
-      h('div', { class: 'grow' }, h('h1', {}, '定时任务'),
-        tasks.length > 0 && h('p', { class: 'sub' }, `${tasks.filter((t) => t.enabled).length} 个启用 · ${tasks.filter((t) => !t.enabled).length} 个暂停`)),
-      tasks.length > 0 && create),
-    h('section', { class: 'card' }, body));
-  if (route().params.get('new') && projects.length) { editor(null, refresh, projects); }
+
+  render() { return v('span', { class: 'stack', ref: this.mount }); }
+}
+
+function TaskRow({ task, projects }) {
+  const zone = calendarZone(task.rule);
+  const edit = () => editor(task, refresh, projects);
+  return v('tr', { class: 'click', onClick: edit },
+    v('td', { style: 'width:56px' }, v('button', {
+      type: 'button', class: 'switch', role: 'switch', 'aria-checked': String(task.enabled),
+      'aria-label': `${task.enabled ? '暂停' : '启用'}「${task.title}」`, onClick: (event) => setEnabled(event, task),
+    })),
+    v('td', null, v('div', { class: 'title' }, task.title), v('div', { class: 'sub' }, taskDescription(task))),
+    v('td', null, task.rule_text, zone && zone !== ZONE && v('div', { class: 'sub' }, zone)),
+    v('td', { class: 'sub num' }, task.enabled
+      ? [fmtUntil(task.next_due), v('div', { class: 'muted' }, fmtTime(task.next_due))] : '已暂停'),
+    v('td', null, task.last_status
+      ? v('a', { href: href('runs/' + task.last_run_id), onClick: (event) => event.stopPropagation(), class: 'stack' },
+        v(RunPills, { state: task.last_run_state }), v('span', { class: 'sub num' }, fmtTime(task.last_finished)))
+      : v('span', { class: 'sub' }, '未执行')),
+    v('td', { class: 'actions' }, v('div', { class: 'row', style: 'justify-content:flex-end' },
+      v('button', { type: 'button', class: 'btn sm', title: '不等到计划时间，现在就执行一次', onClick: (event) => runNow(event, task) },
+        v(Glyph, { name: 'play' }), '立即运行'),
+      v('button', { type: 'button', class: 'btn sm icon danger', 'aria-label': `删除「${task.title}」`, title: '删除', onClick: (event) => removeTask(event, task) },
+        v(Glyph, { name: 'trash' })))));
+}
+
+function ScheduleTable({ tasks, projects }) {
+  const columns = ['启用', '任务', '执行规则', '下次执行', '上次结果', ''];
+  return v('table', { class: 'table' }, v('thead', null, v('tr', null, columns.map((title) =>
+    v('th', { key: title, class: title ? '' : 'actions' }, title)))),
+  v('tbody', null, tasks.map((task) => v(TaskRow, { key: task.id, task, projects }))));
+}
+
+export class View extends Component {
+  componentDidMount() { this.openRequestedEditor(); }
+
+  componentDidUpdate(previous) {
+    if (!previous.requestedNew || !previous.projects.length) this.openRequestedEditor();
+  }
+
+  openRequestedEditor() {
+    if (this.props.requestedNew && this.props.projects.length) this.create();
+  }
+
+  create = () => editor(null, refresh, this.props.projects);
+
+  render({ tasks, projects, emptyProject }) {
+    const enabled = tasks.filter((task) => task.enabled).length;
+    const create = () => v('button', { type: 'button', class: 'btn primary', disabled: !projects.length, onClick: this.create },
+      v(Glyph, { name: 'plus' }), '新建定时任务');
+    return [
+      v('div', { class: 'page-head' }, v('div', { class: 'grow' }, v('h1', null, '定时任务'),
+        tasks.length > 0 && v('p', { class: 'sub' }, `${enabled} 个启用 · ${tasks.length - enabled} 个暂停`)),
+      tasks.length > 0 && create()),
+      v('section', { class: 'card' }, tasks.length
+        ? v(ScheduleTable, { tasks, projects })
+        : v('div', { class: 'empty' }, v('div', { class: 'art' }, v(Glyph, { name: 'clock' })),
+          v('h3', null, emptyProject ? '所选项目还没有定时任务' : '还没有定时任务'),
+          v('div', { class: 'row wrap' }, projects.length ? create()
+            : v('a', { class: 'btn', href: href('cases') }, '先创建一个项目')))),
+    ];
+  }
 }
 
 function taskDescription(task) {

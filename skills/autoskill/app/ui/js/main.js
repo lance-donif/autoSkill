@@ -1,4 +1,5 @@
 // Entry point: routing, the shared frame, and a quiet refresh while runs are in progress.
+import { h as component, render as reconcile } from '../vendor/preact-10.29.1.js';
 import { route, scope, onChange, h, replace, api, toast } from './core.js';
 import { refreshShell, renderSide, renderScope, applyTheme, state } from './shell.js';
 import { revisionPoll, updateLiveView } from './live-refresh.js';
@@ -37,6 +38,29 @@ function disposeCurrentView() {
   disposeView = null;
 }
 
+async function applyView(module, { id, quiet, isCurrent, fresh }) {
+  if (module.View) {
+    const props = await module.readView({ id, quiet });
+    if (!isCurrent()) return false;
+    if (!disposeView) {
+      view.replaceChildren();
+      disposeView = () => reconcile(null, view);
+    }
+    reconcile(component(module.View, props), view);
+    return true;
+  }
+  const holder = document.createElement('div');
+  const disposer = await module.render(holder, { id, quiet, isCurrent });
+  const cleanup = typeof disposer === 'function' ? disposer : null;
+  if (!isCurrent()) { cleanup?.(); return false; }
+  disposeCurrentView();
+  disposeView = cleanup;
+  if (!fresh && module.commit) module.commit(view, holder, { id, quiet });
+  else if (quiet && !fresh && !disposeView) updateLiveView(view, holder);
+  else view.replaceChildren(...holder.childNodes);
+  return true;
+}
+
 async function show({ quiet = false } = {}) {
   const { page, id } = route();
   const mine = ++token;
@@ -64,17 +88,9 @@ async function show({ quiet = false } = {}) {
   try {
     const module = await PAGES[page]();
     if (!isCurrent()) return;
-    const holder = document.createElement('div');
     snapshotStarted = true;
-    const disposer = await module.render(holder, { id, quiet, isCurrent });
-    const cleanup = typeof disposer === 'function' ? disposer : null;
-    if (!isCurrent()) { cleanup?.(); return; }
-    disposeCurrentView();
-    disposeView = cleanup;
-    if (!fresh && module.commit) module.commit(view, holder, { id, quiet });
-    else if (quiet && !fresh && !disposeView) updateLiveView(view, holder);
-    else view.replaceChildren(...holder.childNodes);
-    if (fresh) window.scrollTo(0, 0);
+    const applied = await applyView(module, { id, quiet, isCurrent, fresh });
+    if (applied && fresh) window.scrollTo(0, 0);
   } catch (error) {
     if (!isCurrent()) return;
     disposeCurrentView();

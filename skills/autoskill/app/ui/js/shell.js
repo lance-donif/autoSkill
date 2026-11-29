@@ -1,9 +1,9 @@
 // The frame around every page: navigation, and the scope bar that says what the numbers below cover.
-import { h, icon, api, attempt, route, scope, setScope, isDefaultScope, rangeText, RANGES, DEFAULT_RANGE, ENGINE } from './core.js';
+import { Component, h as v, render } from '../vendor/preact-10.29.1.js';
+import { h, icon, iconShape, api, attempt, route, scope, setScope, isDefaultScope, rangeText, RANGES, DEFAULT_RANGE, ENGINE } from './core.js';
 import { menuButton, menuItem, preferredEngine, setEngine, preferredHeaded, setHeaded } from './ui.js';
 import { preferenceDataId } from './preferences.js';
 import { renderNavigation } from './navigation.js';
-import { updateLiveView } from './live-refresh.js';
 
 export const state = { projects: [], allProjects: [], status: null, active: 0, online: true };
 
@@ -106,8 +106,22 @@ export function runSettings() {
   }, true);
 }
 
-function replaceScope(bar, ...nodes) {
-  updateLiveView(bar, h('div', {}, nodes));
+class ScopeMenu extends Component {
+  mount = (host) => {
+    if (!host) return;
+    const { name, glyph, label } = this.props;
+    this.label = h('span', {}, label);
+    const button = h('button', { class: 'btn', 'aria-label': name }, icon(glyph), this.label, icon('chevron'));
+    host.append(menuButton(button, (menu, close) => this.props.build(menu, close)));
+  };
+
+  componentDidUpdate() { this.label.textContent = this.props.label; }
+
+  render() { return v('div', { class: 'scope-control', ref: this.mount }); }
+}
+
+function mountSettings(host) {
+  if (host) host.append(runSettings());
 }
 
 function pageScopeNote(page, id) {
@@ -125,62 +139,69 @@ function pageScopeNote(page, id) {
   return notes[page];
 }
 
+function projectMenu(menu, close, selection, projects) {
+  const choose = (ids) => { close(); setScope({ projects: ids }); };
+  menu.append(menuItem('全部项目', { checked: !selection.length, meta: projects.length, onPick: () => choose([]) }));
+  if (projects.length) menu.append(h('div', { class: 'menu-sep' }));
+  for (const project of projects) {
+    const checked = selection.includes(project.id);
+    menu.append(menuItem(project.name, {
+      checked,
+      onPick: () => choose(checked ? selection.filter((id) => id !== project.id) : [...selection, project.id]),
+    }));
+  }
+  if (!projects.length) menu.append(h('div', { class: 'menu-title' }, '还没有项目'));
+}
+
+function rangeMenu(menu, close, selection) {
+  const choose = (range, from = '', to = '') => { close(); setScope({ range, from, to }); };
+  for (const range of RANGES) {
+    menu.append(menuItem(range.label, { checked: selection.range === range.id, onPick: () => choose(range.id) }));
+  }
+  const today = new Date().toISOString().slice(0, 10);
+  const from = h('input', { class: 'input', type: 'date', value: selection.from || today, max: today, 'aria-label': '开始日期' });
+  const to = h('input', { class: 'input', type: 'date', value: selection.to || today, max: today, 'aria-label': '结束日期' });
+  menu.append(h('div', { class: 'menu-sep' }), h('div', { class: 'menu-foot' },
+    h('div', { class: 'menu-title', style: 'padding:0' }, '自定义范围'),
+    h('div', { class: 'row' }, from, h('span', { class: 'muted' }, '至'), to),
+    h('button', { class: 'btn primary sm',
+      onClick: () => { if (from.value && to.value && from.value <= to.value) choose('custom', from.value, to.value); },
+    }, '应用')));
+}
+
+function ResetScope({ timeless }) {
+  const { attributes, path } = iconShape('reset');
+  return v('button', {
+    class: 'btn ghost sm', title: timeless ? '回到全部项目' : '回到「全部项目 · 近 7 天」',
+    onClick: () => setScope(timeless ? { projects: [] } : { projects: [], range: DEFAULT_RANGE, from: '', to: '' }),
+  }, v('svg', attributes, v('path', { d: path })), '重置');
+}
+
+function ScopeBar({ page, note, selection, projects }) {
+  const spacer = v('span', { key: 'spacer', class: 'grow' });
+  const settings = v('div', { key: 'settings', class: 'scope-control', ref: mountSettings });
+  if (note !== undefined) return [note && v('span', { key: 'note', class: 'scope-text' }, note), spacer, settings];
+  const timeless = page === 'schedules';
+  const reset = timeless ? selection.projects.length > 0 : !isDefaultScope(selection);
+  return [
+    v('span', { key: 'label', class: 'scope-label' }, '当前范围'),
+    v(ScopeMenu, {
+      key: 'projects', name: '筛选项目', glyph: 'folder', label: projectText(selection),
+      build: (menu, close) => projectMenu(menu, close, selection.projects, projects),
+    }),
+    !timeless && v(ScopeMenu, {
+      key: 'range', name: '筛选时间范围', glyph: 'clock', label: rangeText(selection),
+      build: (menu, close) => rangeMenu(menu, close, selection),
+    }),
+    reset && v(ResetScope, { key: 'reset', timeless }), spacer, page !== 'load-tests' && settings,
+  ];
+}
+
 export function renderScope() {
-  const s = scope();
   const bar = document.getElementById('scope');
   const { page, id } = route();
-  // The case sheet and load reports render their own controls.
   bar.hidden = page === 'case-plans' || (page === 'load-tests' && !!id);
-  if (bar.hidden) { replaceScope(bar); return; }
-  // Background state changes must not dismiss an open scope picker or its date draft.
-  if (bar.querySelector('.menu')) return;
-  const note = pageScopeNote(page, id);
-  if (note !== undefined) {
-    replaceScope(bar, note && h('span', { class: 'scope-text' }, note), h('span', { class: 'grow' }), runSettings());
-    return;
-  }
-  const timeless = ['schedules', 'case-plans'].includes(page);
-  const projects = page === 'case-plans' ? state.allProjects : state.projects;
-
-  const projectButton = h('button', { class: 'btn', 'aria-label': '筛选项目' }, icon('folder'), projectText(s), icon('chevron'));
-  const projectPicker = menuButton(projectButton, (menu, close) => {
-    menu.append(menuItem('全部项目', { checked: !s.projects.length, meta: projects.length, onPick: () => { close(); setScope({ projects: [] }); } }));
-    if (projects.length) menu.append(h('div', { class: 'menu-sep' }));
-    for (const project of projects) {
-      const on = s.projects.includes(project.id);
-      menu.append(menuItem(project.name, {
-        checked: on,
-        onPick: () => { close(); setScope({ projects: on ? s.projects.filter((id) => id !== project.id) : [...s.projects, project.id] }); },
-      }));
-    }
-    if (!projects.length) menu.append(h('div', { class: 'menu-title' }, '还没有项目'));
-  });
-
-  const rangeButton = h('button', { class: 'btn', 'aria-label': '筛选时间范围' },
-    icon('clock'), timeless ? '不限时间' : rangeText(s), icon('chevron'));
-  const rangePicker = menuButton(rangeButton, (menu, close) => {
-    for (const range of RANGES) {
-      menu.append(menuItem(range.label, { checked: s.range === range.id, onPick: () => { close(); setScope({ range: range.id, from: '', to: '' }); } }));
-    }
-    const today = new Date().toISOString().slice(0, 10);
-    const from = h('input', { class: 'input', type: 'date', value: s.from || today, max: today, 'aria-label': '开始日期' });
-    const to = h('input', { class: 'input', type: 'date', value: s.to || today, max: today, 'aria-label': '结束日期' });
-    menu.append(h('div', { class: 'menu-sep' }), h('div', { class: 'menu-foot' },
-      h('div', { class: 'menu-title', style: 'padding:0' }, '自定义范围'),
-      h('div', { class: 'row' }, from, h('span', { class: 'muted' }, '至'), to),
-      h('button', {
-        class: 'btn primary sm',
-        onClick: () => { if (from.value && to.value && from.value <= to.value) { close(); setScope({ range: 'custom', from: from.value, to: to.value }); } },
-      }, '应用')));
-  });
-
-  replaceScope(bar,
-    h('span', { class: 'scope-label' }, '当前范围'),
-    projectPicker, !timeless && rangePicker,
-    (timeless ? s.projects.length > 0 : !isDefaultScope(s)) && h('button', {
-      class: 'btn ghost sm', title: timeless ? '回到全部项目' : '回到「全部项目 · 近 7 天」',
-      onClick: () => setScope(timeless ? { projects: [] } : { projects: [], range: DEFAULT_RANGE, from: '', to: '' }),
-    }, icon('reset'), '重置'),
-    h('span', { class: 'grow' }),
-    page !== 'load-tests' && runSettings());
+  render(bar.hidden ? null : v(ScopeBar, {
+    key: page + '/' + (id || ''), page, note: pageScopeNote(page, id), selection: scope(), projects: state.projects,
+  }), bar);
 }

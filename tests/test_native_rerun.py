@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
 
 from test_data_dashboard import DataServer
 
-from autoskill import db, native_assets, native_run, paths, projects
+from autoskill import db, native_assets, native_run, paths, projects, runtime_identity
 
 
 class NativeRerunTests(unittest.TestCase):
@@ -47,9 +47,13 @@ class NativeRerunTests(unittest.TestCase):
     def wait_dispatcher(self):
         state = self.root / "workspace" / ".local" / "queue-worker.json"
         deadline = time.monotonic() + 15
-        while state.exists() and time.monotonic() < deadline:
+        while time.monotonic() < deadline:
+            active = any(row["pid"] != os.getpid() and runtime_identity.owns(row["pid"], row["owner_identity"])
+                         for row in db.rows("SELECT pid, owner_identity FROM runs WHERE pid IS NOT NULL"))
+            if not active and not state.exists():
+                return
             time.sleep(0.02)
-        self.assertFalse(state.exists(), "The isolated queue must finish reporting before fixture cleanup")
+        self.fail("The isolated queue and run must finish reporting before fixture cleanup")
 
     def fingerprint(self, folder):
         return {str(file.relative_to(folder)): hashlib.sha256(file.read_bytes()).hexdigest()

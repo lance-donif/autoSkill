@@ -228,6 +228,15 @@ class DashboardScheduleTests(unittest.TestCase):
         self.page.reload()
         expect(self.page.get_by_role("switch", name="启用「Updated in another session」", exact=True)).to_have_attribute("aria-checked", "false")
 
+    def test_external_schedule_update_keeps_the_focused_button_connected(self):
+        button = self.page.get_by_role("row").filter(has_text="Original task").get_by_role("button", name="立即运行", exact=True)
+        button.focus()
+        original = button.element_handle()
+        updated = self.other_session_update()
+        row = self.page.get_by_role("row").filter(has_text=updated["title"])
+        expect(row.get_by_role("button", name="立即运行", exact=True)).to_be_focused()
+        self.assertTrue(original.evaluate("node => node.isConnected && node === document.activeElement"))
+
     def test_task_browser_choice_defaults_to_preference_and_survives_edit_and_reload(self):
         self.page.locator("#scope").get_by_role("button", name="回放设置", exact=True).click()
         switch = self.page.get_by_role("switch", name="显示浏览器窗口", exact=True)
