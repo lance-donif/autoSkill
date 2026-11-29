@@ -1,15 +1,16 @@
 """Data management routes operate on complete roots and do not replace the running program."""
 from __future__ import annotations
 
-from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse
 
 from .. import data_store
+from .http import DashboardApp
 
 
-def register(app: FastAPI) -> None:
+def register(app: DashboardApp) -> None:
     @app.exception_handler(data_store.DataError)
-    async def data_error(request: Request, error: data_store.DataError):  # noqa: ARG001  # FastAPI supplies the request to exception handlers.
+    async def data_error(request: Request, error: data_store.DataError):  # noqa: ARG001  # Starlette supplies the request to exception handlers.
         status = 409 if error.code in ("data_changed", "data_busy", "target_not_empty") else 400
         return JSONResponse({"detail": str(error), "error": str(error), "code": error.code, "details": error.details}, status_code=status)
 

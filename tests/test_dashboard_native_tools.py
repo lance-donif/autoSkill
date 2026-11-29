@@ -4,7 +4,7 @@ import threading
 import time
 from unittest.mock import patch
 
-from fastapi.testclient import TestClient
+from starlette.testclient import TestClient
 from test_native_engines import Workspace
 
 from autoskill import domain, native_assets, native_run
@@ -61,7 +61,7 @@ class NativeDashboardTests(Workspace):
             raise ValueError("真实浏览器不可用的测试原因")
 
         client = self.client()
-        with patch("autoskill.server.native_tools.cli.doctor", side_effect=delayed_doctor):
+        with patch("autoskill.cli.doctor", side_effect=delayed_doctor):
             response = client.post("/api/diagnostics", json={"kind": "doctor", "launch": True})
             self.assertEqual(response.status_code, 200, response.text)
             self.assertEqual(response.json()["status"], "Running")

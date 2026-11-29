@@ -11,9 +11,8 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
 from playwright.sync_api import sync_playwright
+from starlette.testclient import TestClient
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
@@ -21,6 +20,7 @@ sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
 from autoskill import builder, db, paths, projects, runner, task_context
 from autoskill.recorder import agent, capture, session
 from autoskill.server import project_settings
+from autoskill.server.http import DashboardApp
 
 LOGIN = b"""<!doctype html><title>Manual login fixture</title>
 <label>Fixture password<input id="password" type="password"></label>
@@ -226,7 +226,7 @@ class ManualLoginPreferenceContract(IsolatedContract):
         evidence(self._testMethodName, {"scope": "launch argument contract only", "mapped_window_verified": False})
 
     def test_login_endpoint_explicit_environment_overrides_saved_preference(self):
-        app = FastAPI()
+        app = DashboardApp()
         project_settings.register(app)
         for saved in (False, True):
             self.save_preference(saved)

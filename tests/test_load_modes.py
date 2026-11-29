@@ -9,7 +9,7 @@ from textwrap import dedent
 from unittest.mock import patch
 
 import test_load_testing
-from fastapi.testclient import TestClient
+from starlette.testclient import TestClient
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
@@ -252,7 +252,11 @@ class LocustModes(unittest.TestCase):
         ui = builder.ui_case("UI", "页面", {"start_url": "/", "actions": [], "assertions": [{"assertion": "url_contains", "expected": "/"}]})
         mixed = builder.api_case("MIX", "混合", "GET", "/target", {"status": 200}, depends_on=["UI"])
         projects.save_cases("load", [ui, mixed])
-        with TestClient(create_app(start_worker=False), base_url="http://127.0.0.1:8787") as client, patch.object(jobs, "ensure_worker"):
+        dispatcher = {"status": "started", "pid": 123, "reason": ""}
+        with (
+            TestClient(create_app(start_worker=False), base_url="http://127.0.0.1:8787") as client,
+            patch.object(jobs, "ensure_worker", return_value=dispatcher),
+        ):
             base = {"items": [{"project_id": "load", "case_ids": ["TARGET"]}]}
             api = "/api/load-tests"
             options = client.get(api + "/options").json()["items"]
@@ -267,7 +271,9 @@ class LocustModes(unittest.TestCase):
             self.assertFalse(db.rows("SELECT id FROM runs"))
             for spec in ({"concurrency": 1, "iterations": 2}, {"mode": "stress", "initial_concurrency": 1,
                         "step_concurrency": 1, "max_concurrency": 2, "step_duration_seconds": 1}):
-                self.assertEqual(client.post(api, json={**base, **spec}).status_code, 200)
+                response = client.post(api, json={**base, **spec})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["queue_dispatcher"], dispatcher)
             for mode in ("stress", "performance"):
                 result = client.get(api, params={"mode": mode, "limit": 1}).json()
                 self.assertEqual((result["total"], result["items"][0]["load"]["mode"]), (1, mode))

@@ -14,13 +14,13 @@ ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "skills/autoskill/app"
 sys.path.insert(0, str(APP))
 
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
+from starlette.testclient import TestClient
 
 from autoskill import db, paths, projects, task_context
 from autoskill.recorder import agent, session
 from autoskill.recorder.context import AttachedPage
 from autoskill.server import project_settings
+from autoskill.server.http import DashboardApp
 
 
 class RecordingVisibilityContracts(unittest.TestCase):
@@ -37,7 +37,7 @@ class RecordingVisibilityContracts(unittest.TestCase):
         paths.save_settings(dashboard={"headed": False})
 
     def test_login_service_explicit_environment_overrides_saved_hidden_choice(self):
-        app = FastAPI()
+        app = DashboardApp()
         project_settings.register(app)
         with patch.dict(os.environ, {"AUTOSKILL_HEADED": "1"}), \
                 patch.object(projects, "auth", return_value={"ui_case": "LOGIN"}), \

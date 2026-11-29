@@ -6,10 +6,11 @@ import base64
 import tempfile
 from pathlib import Path
 
-from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse
+from starlette.requests import Request
+from starlette.responses import FileResponse
 
-from .. import context_service, data_store, paths, project_materials, projects, share
+from .. import data_store, paths, project_materials, projects, share
+from .http import DashboardApp
 
 
 def _selected(request: Request) -> list[dict]:
@@ -28,7 +29,7 @@ def _import(spec: dict) -> dict:
     return share.import_pack(str(Path(source).expanduser()), passphrase=passphrase or None, overwrite=overwrite)
 
 
-def register(app: FastAPI) -> None:
+def register(app: DashboardApp) -> None:
     @app.get("/api/project-materials")
     def index(request: Request):
         return {"projects": _selected(request), "data_root": str(paths.workspace()),
@@ -55,6 +56,8 @@ def register(app: FastAPI) -> None:
 
     @app.get("/api/project-materials/{project_id}/knowledge")
     def read(project_id: str, request: Request):
+        from .. import context_service
+
         query = request.query_params
         file = query.get("file", "")
         project_materials._knowledge_path(project_id, file)

@@ -46,6 +46,7 @@ PRs, `main` pushes, and manual dispatches run `.github/workflows/lint.yml` (`ruf
 
 ### CLI, bridge & state projection
 - `cli.py` emits one JSON object per invocation (exit 0: query/queued/pass; 1: failed sync run/assertion/`doctor`/`verify`; 2: command error/blocked run).
+- `cli_arguments.py` declares command arguments. The dashboard uses Starlette and standard-library request validation, with replay and report routes in `server/runs.py`.
 - Restricted host sandboxes forward commands via `bridge.py` → `/api/bridge` with separate workspace, host session, browser session, and host session identity.
 - `task_state.py` projects lifecycle, phase, `case_outcome` (`pass` / `fail` / `not_run`), evidence validity, reports, and delivery consistently for CLI and dashboard (dashboard uses server-sent events; the dispatcher checks scheduled deadlines and workspace changes). Never turn a declared failure green by loosening its oracle.
 

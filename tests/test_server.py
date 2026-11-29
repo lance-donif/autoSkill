@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
-from fastapi.testclient import TestClient
+from starlette.testclient import TestClient
 
 from autoskill import db, demo, paths, projects, reporting, runner, secrets, share
 from autoskill.server import jobs, metrics, scheduler
@@ -158,6 +158,24 @@ class SchedulerTests(Workspace):
 
 
 class ApiGuardTests(Workspace):
+    def test_http_validation_preserves_status_locations_and_typed_query_inputs(self):
+        with TestClient(create_app(8787, start_worker=False), base_url="http://127.0.0.1:8787") as client:
+            for body, error_type in ((["title"], "dict_type"), (None, "missing")):
+                response = client.post("/api/data/export", json=body)
+                self.assertEqual(response.status_code, 422, response.text)
+                issue = response.json()["detail"][0]
+                self.assertEqual((issue["type"], issue["loc"]), (error_type, ["body"]))
+            response = client.post("/api/data/export", content="{", headers={"content-type": "application/json"})
+            self.assertEqual(response.status_code, 422, response.text)
+            issue = response.json()["detail"][0]
+            self.assertEqual((issue["type"], issue["loc"]), ("json_invalid", ["body", 1]))
+            for name, issue_type in (("limit", "int_parsing"), ("include_metrics", "bool_parsing")):
+                response = client.get("/api/load-tests", params={name: "bad"})
+                self.assertEqual(response.status_code, 422, response.text)
+                issue = response.json()["detail"][0]
+                self.assertEqual((issue["type"], issue["loc"]), (issue_type, ["query", name]))
+            self.assertEqual(client.get("/api/load-tests?limit=1.0&include_metrics=yes").status_code, 200)
+
     def test_loopback_only_and_no_cross_site_writes(self):
         with TestClient(create_app(8787, start_worker=False), base_url="http://127.0.0.1:8787") as client:
             self.assertEqual(client.get("/api/status").status_code, 200)

@@ -7,14 +7,17 @@ import threading
 import uuid
 from pathlib import PurePosixPath
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from starlette.exceptions import HTTPException
+from starlette.responses import FileResponse
 
-from .. import cli, db, engines, native_run
+from .. import db
 from . import jobs
+from .http import DashboardApp
 
 
 def _native_file(run_id: str, name: str):
+    from .. import native_run
+
     result = native_run.get(run_id)
     folder = native_run._evidence_folder(result)
     relative = PurePosixPath(name.replace("\\", "/"))
@@ -35,14 +38,16 @@ def _native_file(run_id: str, name: str):
 
 
 def _diagnose(body: dict) -> dict:
-    if body["kind"] == "doctor":
-        return cli.doctor(body.get("launch", False))
-    if body["kind"] == "verify":
-        return cli.verify()
-    return {"engines": engines.probe(body.get("engine"))}
+    if body["kind"] == "engines":
+        from .. import engines
+
+        return {"engines": engines.probe(body.get("engine"))}
+    from .. import cli
+
+    return cli.doctor(body.get("launch", False)) if body["kind"] == "doctor" else cli.verify()
 
 
-def register(app: FastAPI) -> None:
+def register(app: DashboardApp) -> None:
     diagnostics: dict[str, dict] = {}
     diagnostic_lock = threading.Lock()
 
@@ -87,6 +92,8 @@ def register(app: FastAPI) -> None:
 
     @app.post("/api/native-runs/{run_id}/rerun")
     def rerun(run_id: str, body: dict):
+        from .. import native_run
+
         if body:
             raise ValueError("原生重跑沿用原资产版本和参数；调整参数请从资产页创建新运行")
         original = native_run.get(run_id)

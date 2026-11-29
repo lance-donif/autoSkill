@@ -8,8 +8,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import test_public_reuse_flow as reuse
-from fastapi.testclient import TestClient
 from openpyxl import load_workbook
+from starlette.testclient import TestClient
 
 from autoskill import builder, case_plans, db, projects, runner, task_reports
 from autoskill.server.app import create_app

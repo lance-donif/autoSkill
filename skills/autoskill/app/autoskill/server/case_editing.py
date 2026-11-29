@@ -1,15 +1,17 @@
 """Conditional saves for complete editable UI and API definitions."""
 from __future__ import annotations
 
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
-from .. import case_editing
+from .http import DashboardApp
 
 
-def register(app: FastAPI) -> None:
+def register(app: DashboardApp) -> None:
     @app.put("/api/projects/{project_id}/cases/{case_id}")
     async def save(project_id: str, case_id: str, request: Request):
+        from .. import case_editing
+
         body = await request.json()
         if not isinstance(body, dict):
             raise ValueError("保存参数需要是对象")

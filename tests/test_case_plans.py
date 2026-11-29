@@ -15,7 +15,7 @@ from openpyxl import load_workbook
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
-from fastapi.testclient import TestClient
+from starlette.testclient import TestClient
 
 from autoskill import builder, candidate_publication, case_plans, db, execution_inputs, plan, project_materials, projects, runner, task_context, task_workbook
 from autoskill.recorder import session

@@ -14,8 +14,8 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
 
-from fastapi.testclient import TestClient
 from openpyxl import load_workbook
+from starlette.testclient import TestClient
 
 from autoskill import builder, case_folders, db, execution_inputs, projects, reporting, runner, share
 from autoskill.server.app import create_app

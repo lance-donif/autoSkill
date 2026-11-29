@@ -5,7 +5,7 @@ import contextlib
 import json
 import sqlite3
 
-from . import db, execution_inputs, maintenance, native_run, paths, runner
+from . import db, execution_inputs, maintenance, paths, runner
 from .locking import named_lock
 
 _COMMON = {"family", "project_id", "session_id", "trigger", "task_id"}
@@ -132,7 +132,11 @@ def lookup(scope: str, idempotency_key: str) -> dict:
 def _prepare(request: dict) -> dict:
     options = {key: value for key, value in request.items() if key != "family"}
     try:
-        return (runner.prepare if request["family"] == "replay" else native_run.prepare)(**options)
+        if request["family"] == "replay":
+            return runner.prepare(**options)
+        from . import native_run
+
+        return native_run.prepare(**options)
     except ValueError as error:
         raise ExecutionRequestError("validation_error", str(error)) from error
 

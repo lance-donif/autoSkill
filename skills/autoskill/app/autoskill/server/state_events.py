@@ -7,10 +7,10 @@ import json
 import sqlite3
 from collections.abc import AsyncIterator
 
-from fastapi import FastAPI
-from fastapi.responses import StreamingResponse
+from starlette.responses import StreamingResponse
 
 from .. import db, paths, task_state
+from .http import DashboardApp
 
 
 def _stamp() -> tuple:
@@ -75,7 +75,7 @@ class StateEvents:
                     await watcher
 
 
-def register(app: FastAPI) -> None:
+def register(app: DashboardApp) -> None:
     stream = StateEvents()
 
     @app.get("/api/events")

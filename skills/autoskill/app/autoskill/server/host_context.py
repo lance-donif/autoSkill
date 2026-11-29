@@ -1,12 +1,11 @@
 """HTTP transport for shared host binding references and read-only context."""
 from __future__ import annotations
 
-from fastapi import FastAPI
-
 from .. import host_bindings, host_context
+from .http import DashboardApp
 
 
-def register(app: FastAPI) -> None:
+def register(app: DashboardApp) -> None:
     @app.get("/api/host/bindings")
     def bindings(host: str, host_session_id: str, limit: int = 20, cursor: str | None = None):
         return host_bindings.list_bindings(host, host_session_id, limit=limit, cursor=cursor)

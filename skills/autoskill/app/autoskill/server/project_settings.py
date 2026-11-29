@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import asyncio
 
-from fastapi import FastAPI, Request
+from starlette.requests import Request
 
 from .. import execution_inputs, paths, platform_accounts, projects, runner, secrets, sessions
 from ..replay import ir
 from . import jobs
+from .http import DashboardApp
 
 
 def _preflight_check(project_id: str, body: dict) -> dict:
@@ -77,7 +78,7 @@ def _preflight_check(project_id: str, body: dict) -> dict:
     }
 
 
-def _register_environment_routes(app: FastAPI) -> None:
+def _register_environment_routes(app: DashboardApp) -> None:
     @app.put("/api/projects/{project_id}/environments")
     def put_environments(project_id: str, body: dict):
         """Replace the project's environment list and active selections without triggering a run."""
@@ -116,7 +117,7 @@ def _register_environment_routes(app: FastAPI) -> None:
         return await asyncio.to_thread(_preflight_check, project_id, body)
 
 
-def _register_platform_routes(app: FastAPI) -> None:
+def _register_platform_routes(app: DashboardApp) -> None:
     @app.get("/api/platform-accounts")
     def list_platform_accounts():
         """Return shared platforms and accounts with plain-text passwords for project settings."""
@@ -143,7 +144,7 @@ def _register_platform_routes(app: FastAPI) -> None:
         return platform_accounts.upsert_platform(platform_id, body)
 
 
-def register(app: FastAPI) -> None:
+def register(app: DashboardApp) -> None:
     @app.get("/api/secrets")
     def credentials():
         return {"items": [{"name": name, "value": secrets.get_secret(name)} for name in secrets.names()]}

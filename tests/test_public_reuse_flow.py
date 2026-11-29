@@ -11,8 +11,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from fastapi.testclient import TestClient
 from openpyxl import load_workbook
+from starlette.testclient import TestClient
 
 from autoskill import builder, candidate_publication, case_plans, db, execution_inputs, plan_execution, projects, runner
 from autoskill.server.app import create_app

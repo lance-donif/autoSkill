@@ -1,17 +1,18 @@
 """Read-only evidence and editable design rows over project/session case sheets."""
 from __future__ import annotations
 
-from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse
+from starlette.requests import Request
+from starlette.responses import FileResponse
 
 from .. import case_plans
+from .http import DashboardApp
 
 
 def _session(request: Request) -> str:
     return request.query_params.get("session", "")
 
 
-def register(app: FastAPI) -> None:
+def register(app: DashboardApp) -> None:
     @app.get("/api/case-plans/{project_id}")
     def get(project_id: str, request: Request):
         return case_plans.get(project_id, _session(request))

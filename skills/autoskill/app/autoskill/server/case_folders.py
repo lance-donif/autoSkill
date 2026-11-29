@@ -1,16 +1,17 @@
 """Folder routes expose project organization with explicit concurrent modification checks."""
 from __future__ import annotations
 
-from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse
 
 from .. import case_folders, reporting
 from ..locking import project_lock
+from .http import DashboardApp
 
 
-def register(app: FastAPI) -> None:
+def register(app: DashboardApp) -> None:
     @app.exception_handler(case_folders.FolderConflictError)
-    async def conflict(request: Request, error: case_folders.FolderConflictError):  # noqa: ARG001  # FastAPI supplies the request to exception handlers.
+    async def conflict(request: Request, error: case_folders.FolderConflictError):  # noqa: ARG001  # Starlette supplies the request to exception handlers.
         return JSONResponse({"detail": str(error), "error": str(error), "code": error.code, "details": error.details}, status_code=409)
 
     @app.get("/api/projects/{project_id}/folders")

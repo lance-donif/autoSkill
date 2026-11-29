@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
 
 import test_task_reports as delivery_fixtures
-from fastapi.testclient import TestClient
+from starlette.testclient import TestClient
 
 from autoskill import builder, cli, db, execution_inputs, paths, projects, runner, secrets, share, task_reports
 from autoskill.server.app import create_app

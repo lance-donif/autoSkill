@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import asyncio
 
-from fastapi import FastAPI, Request
+from starlette.requests import Request
 
 from .. import db, load_testing, projects, runner
 from . import jobs, metrics
+from .http import DashboardApp
 
 
-def register(app: FastAPI) -> None:
+def register(app: DashboardApp) -> None:
     @app.get("/api/load-tests/options")
     def options(request: Request):
         scope = metrics.Scope.parse(request.query_params.get("projects"), None, None)

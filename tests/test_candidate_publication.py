@@ -13,7 +13,7 @@ from typing import ClassVar
 from unittest.mock import patch
 
 import httpx
-from fastapi.testclient import TestClient
+from starlette.testclient import TestClient
 
 from autoskill import builder, candidate_publication, cli, db, execution_inputs, projects, runner, secrets, sessions
 from autoskill.recorder import compile as compiler

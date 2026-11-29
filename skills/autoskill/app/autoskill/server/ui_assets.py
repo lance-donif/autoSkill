@@ -5,10 +5,11 @@ import hashlib
 from pathlib import Path
 
 from anyio import to_thread
-from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, HTMLResponse, Response
-from fastapi.staticfiles import StaticFiles
+from starlette.requests import Request
+from starlette.responses import FileResponse, HTMLResponse, Response
+from starlette.staticfiles import StaticFiles
 
+from .http import DashboardApp
 from .http_cache import etag_matches
 
 
@@ -69,7 +70,7 @@ def ui_revision(directory: Path) -> str:
     return _inventory(directory)[0]
 
 
-def mount_ui(app: FastAPI, directory: Path) -> str | None:
+def mount_ui(app: DashboardApp, directory: Path) -> str | None:
     """Version the whole relative-import namespace without changing source or user storage."""
     if not directory.is_dir():
         return None

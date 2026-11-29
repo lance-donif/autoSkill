@@ -17,7 +17,7 @@ from unittest.mock import patch
 from urllib.parse import quote
 
 import httpx
-from fastapi.testclient import TestClient
+from starlette.testclient import TestClient
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills/autoskill/app"))

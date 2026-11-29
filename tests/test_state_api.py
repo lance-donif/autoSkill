@@ -16,7 +16,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
 
-from fastapi.testclient import TestClient
+from starlette.testclient import TestClient
 
 from autoskill import builder, data_refs, db, file_changes, load_testing, projects, report_locations, runner, task_report_data, task_reports, task_state
 from autoskill.server import metrics

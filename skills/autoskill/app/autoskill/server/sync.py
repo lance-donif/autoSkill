@@ -8,10 +8,12 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import FileResponse
 
 from .. import db, execution_inputs, failure_archive, paths, share, sync_conflicts, sync_import
+from .http import DashboardApp
 
 EXPORT_ID = re.compile(r"^[a-f0-9]{32}$")
 
@@ -109,7 +111,7 @@ async def _import_json_request(request: Request) -> dict:
     return await asyncio.to_thread(sync_import.import_file, source.strip())
 
 
-def _register_sync_routes(app: FastAPI) -> None:
+def _register_sync_routes(app: DashboardApp) -> None:
     @app.get("/api/sync")
     def sync_status():
         return sync_import.status()
@@ -142,7 +144,7 @@ def _register_sync_routes(app: FastAPI) -> None:
         return await _import_json_request(request)
 
 
-def _register_conflict_and_error_routes(app: FastAPI) -> None:
+def _register_conflict_and_error_routes(app: DashboardApp) -> None:
     @app.get("/api/sync/conflicts")
     def sync_conflict_list(request: Request):
         return {"items": sync_conflicts.list_conflicts(status=request.query_params.get("status"))}
@@ -178,6 +180,6 @@ def _register_conflict_and_error_routes(app: FastAPI) -> None:
         return FileResponse(file, filename=file.name, media_type="application/zip")
 
 
-def register(app: FastAPI) -> None:
+def register(app: DashboardApp) -> None:
     _register_sync_routes(app)
     _register_conflict_and_error_routes(app)
