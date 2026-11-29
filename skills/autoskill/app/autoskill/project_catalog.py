@@ -61,12 +61,18 @@ def read(project_id: str, connection=None) -> Documents:
         return _read(connection, project_id)
 
 
-def exists(project_id: str) -> bool:
+def _exists(connection, project_id: str) -> bool:
+    return connection.execute("SELECT 1 FROM project_documents WHERE project_id=?", (project_id,)).fetchone() is not None
+
+
+def exists(project_id: str, connection=None) -> bool:
     check_id(project_id)
+    if connection is not None:
+        return _exists(connection, project_id)
     if not _has_data_root():
         return False
     with db.storage(DATABASE_VERSION) as connection:
-        return connection.execute("SELECT 1 FROM project_documents WHERE project_id=?", (project_id,)).fetchone() is not None
+        return _exists(connection, project_id)
 
 
 def _summaries(connection) -> list[dict]:

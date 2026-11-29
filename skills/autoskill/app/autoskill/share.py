@@ -23,7 +23,7 @@ import zipfile
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from . import __version__, db, domain, paths, platform_accounts, project_catalog, projects, report_locations, secrets
+from . import __version__, case_catalog, db, domain, paths, platform_accounts, project_catalog, projects, report_locations, secrets
 from .locking import named_lock, project_lock
 
 MANIFEST = "autoskill-pack.json"
@@ -31,6 +31,7 @@ SECRETS = "secrets.sealed.json"
 PLATFORM_ACCOUNTS = "platform-accounts.json"
 PASS_STATUSES = {"", "pass", "passed", "通过"}
 SKIP_DIRS = {"execution", "output", "staging", "__pycache__"}
+DERIVED_DOCUMENTS = {*project_catalog.FILES, *case_catalog.EXPORTS, case_catalog.RESERVED}
 PACK_TEMP = re.compile(r"\.autoskill-pack-[0-9a-f]{32}\.tmp")
 ROUNDS = 240_000
 
@@ -156,7 +157,7 @@ def _files(folder: Path, target: Path):
     root = folder.resolve()
     for file in sorted(folder.rglob("*")):
         relative = file.relative_to(folder)
-        if relative.as_posix() not in project_catalog.FILES and file.is_file() and relative.parts[0] not in SKIP_DIRS:
+        if relative.as_posix() not in DERIVED_DOCUMENTS and file.is_file() and relative.parts[0] not in SKIP_DIRS:
             resolved = file.resolve()
             if not resolved.is_relative_to(root):
                 raise ValueError(f"项目附件指向项目目录以外：{relative.as_posix()}")
@@ -179,9 +180,11 @@ def _archive_file(archive: zipfile.ZipFile, file: Path, name: str) -> dict:
 
 def _archive_project_documents(archive: zipfile.ZipFile, project_id: str, prefix: str) -> dict:
     entries = {}
-    for name, value in zip(project_catalog.FILES, project_catalog.read(project_id), strict=True):
+    settings = dict(zip(project_catalog.FILES, project_catalog.read(project_id), strict=True))
+    cases = case_catalog.documents(projects.cases(project_id, active_only=False), case_catalog.reserved(project_id))
+    for name, value in {**settings, **cases}.items():
         member = f"{prefix}/{name}"
-        entries[member] = _write_archive_json(archive, member, value)
+        entries[member] = _write_archive_json(archive, member, value, sort_keys=True)
     return entries
 
 
@@ -360,8 +363,10 @@ def _workspace_seed_prefix() -> str:
     return str(root)
 
 
-def _write_archive_json(archive: zipfile.ZipFile, name: str, payload) -> dict:
-    raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+def _write_archive_json(archive: zipfile.ZipFile, name: str, payload, *, sort_keys: bool = False) -> dict:
+    from .core import store
+
+    raw = store.json_bytes(payload, sort_keys=sort_keys)
     archive.writestr(name, raw)
     return {"sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw)}
 
@@ -713,16 +718,18 @@ def _install_import(project_id: str, staging: Path, backup: Path) -> dict:
     """Install the project folder and commit its documents and case index together."""
     target = paths.projects_dir() / project_id
     documents = project_catalog.from_folder(staging)
+    cases, identities = case_catalog.from_folder(staging)
     installed, committed = False, False
     try:
-        with db.storage(project_catalog.DATABASE_VERSION) as connection:
+        with db.storage(case_catalog.DATABASE_VERSION) as connection:
             connection.execute("BEGIN IMMEDIATE")
             if target.exists():
                 target.replace(backup)
             staging.replace(target)
             installed = True
             project_catalog.put(connection, project_id, documents)
-            projects.reindex(project_id, connection=connection)
+            case_catalog.replace(connection, project_id, cases)
+            case_catalog.reserve(connection, project_id, identities)
             info = projects.get(project_id, connection=connection)
         committed = True
     finally:

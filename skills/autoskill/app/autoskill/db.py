@@ -1,7 +1,6 @@
 """Machine-local workspace state in SQLite.
 
-Case JSON files in each project stay the single source of truth; the `cases`
-table is an index rebuilt from them, so an imported project shows up at once.
+Case definitions and the compact case index are committed together.
 """
 from __future__ import annotations
 
@@ -20,7 +19,7 @@ from .locking import named_lock
 
 WORKFLOW_RUN_INDEX = ("CREATE INDEX IF NOT EXISTS workflow_items_by_run ON workflow_items(run_id, sequence DESC) "
                       "WHERE run_id IS NOT NULL")
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS state_revision (
@@ -41,6 +40,11 @@ CREATE TABLE IF NOT EXISTS cases (
   replayable INTEGER NOT NULL DEFAULT 0, depends_on TEXT NOT NULL DEFAULT '[]',
   created_at TEXT NOT NULL, archived_at TEXT,
   PRIMARY KEY (project_id, case_id));
+CREATE TABLE IF NOT EXISTS case_definitions (
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  case_id TEXT NOT NULL, kind TEXT NOT NULL, position INTEGER NOT NULL, payload TEXT NOT NULL,
+  PRIMARY KEY(project_id,case_id));
+CREATE INDEX IF NOT EXISTS case_definitions_order ON case_definitions(project_id,kind,position);
 CREATE TABLE IF NOT EXISTS runs (
   id TEXT PRIMARY KEY, batch_id TEXT, project_id TEXT NOT NULL, engine TEXT NOT NULL,
   trigger TEXT NOT NULL DEFAULT 'manual', task_id TEXT, status TEXT NOT NULL,
@@ -223,7 +227,7 @@ def install_state_triggers(connection) -> None:
 
 
 def _initialize() -> None:
-    from . import platform_accounts, project_catalog
+    from . import case_catalog, platform_accounts, project_catalog
 
     fresh = not database_path().exists()
     with connect() as conn:
@@ -271,6 +275,9 @@ def _initialize() -> None:
         if version < 2:
             project_catalog.migrate(conn)
             conn.execute("PRAGMA user_version = 2")
+        if version < 3:
+            case_catalog.migrate(conn)
+            conn.execute("PRAGMA user_version = 3")
     if fresh:
         runtime_identity.note_new_database(paths.workspace())
 

@@ -15,7 +15,7 @@ from contextvars import ContextVar
 from functools import partial, wraps
 from pathlib import Path
 
-from . import data_refs, db, execution_inputs, file_changes, paging, paths, project_catalog
+from . import case_catalog, data_refs, db, execution_inputs, file_changes, paging, paths, project_catalog
 from .file_changes import file_stamp as _stamp
 
 CASE_STATUS = {"pass": "Pass", "fail": "Fail", "not_run": "NotRun"}
@@ -171,10 +171,11 @@ def watch_current(project_id: str) -> None:
     for file in (folder, folder / "testcases", folder / "domain" / "HEAD.json"):
         _watch(file)
     for file in folder.glob("*.json"):
-        if file.name not in project_catalog.FILES:
+        if file.name not in project_catalog.FILES and file.name != case_catalog.RESERVED:
             _watch(file)
     for file in (folder / "testcases").glob("*.json"):
-        _watch(file)
+        if file.relative_to(folder).as_posix() not in case_catalog.EXPORTS:
+            _watch(file)
     for directory in (folder / "analysis", folder / "sources", folder / "inputs"):
         _watch(directory)
         if directory.is_dir():

@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
 
 from fastapi.testclient import TestClient
 
-from autoskill import builder, db, projects, share
+from autoskill import builder, db, execution_inputs, projects, share
 from autoskill.server.app import create_app
 
 
@@ -83,27 +83,32 @@ class ProjectStateRevisionTests(unittest.TestCase):
         self.assertEqual(self.facts(), before)
         self.assertEqual(projects.get(self.pid), saved)
 
-    def test_external_assertion_edit_changes_public_revision_without_rewriting_index_facts(self):
+    def test_case_export_edits_are_ignored_and_committed_assertions_change_public_revision(self):
         before, revision = self.facts(), self.revision()
         stored_revision = db.one("SELECT revision FROM state_revision WHERE id=1")["revision"]
-        for file in (projects.path(self.pid) / "testcases").glob("*.json"):
-            value = json.loads(file.read_text())
-            definitions = value if isinstance(value, list) else [value]
-            case = next((item for item in definitions if item.get("id") == "TC-API-001"), None)
-            if case:
-                case["assertions"]["json_equals"]["/accepted"] = False
-                file.write_text(json.dumps(value, ensure_ascii=False))
-                break
-        else:
-            self.fail("The fixture case must have an authoritative file to edit")
+        file = projects.path(self.pid) / "testcases/api-cases.json"
+        value = json.loads(file.read_text(encoding="utf-8"))
+        case = value[0]
+        expected = {case["id"]: execution_inputs.content_hash(case)}
+        case["assertions"]["json_equals"]["/accepted"] = False
+        file.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
         self.assertEqual(self.client.get("/api/projects").status_code, 200)
         self.assertEqual(self.facts(), before)
         self.assertEqual(db.one("SELECT revision FROM state_revision WHERE id=1")["revision"], stored_revision)
+        self.assertEqual(self.revision(), revision)
+        self.assertTrue(projects.case(self.pid, "TC-API-001")["assertions"]["json_equals"]["/accepted"])
+        with tempfile.TemporaryDirectory() as temporary:
+            packed = share.pack([self.pid], str(Path(temporary) / "cases.zip"))
+            with zipfile.ZipFile(packed["file"]) as archive:
+                restored = json.loads(archive.read(f"projects/{self.pid}/testcases/api-cases.json"))
+                self.assertTrue(restored[0]["assertions"]["json_equals"]["/accepted"])
+        projects.save_cases(self.pid, [case], expected_hashes=expected)
+        self.assertEqual(self.facts(), before)
         self.assertNotEqual(self.revision(), revision)
         self.assertFalse(projects.case(self.pid, "TC-API-001")["assertions"]["json_equals"]["/accepted"])
         self.assert_stable_reads()
 
-    def test_reindex_keeps_archive_time_and_detects_actual_case_edits_and_removal(self):
+    def test_cases_keep_archive_time_and_remove_definitions_and_index_together(self):
         first = self.revision()
         case = projects.case(self.pid, "TC-API-001")
         case["title"] = "新用例标题"
@@ -119,17 +124,10 @@ class ProjectStateRevisionTests(unittest.TestCase):
         self.assertIsNotNone(archived["archived_at"])
         self.assert_stable_reads()
         revision = self.revision()
-        files = (projects.path(self.pid) / "testcases").glob("*.json")
-        for file in files:
-            value = json.loads(file.read_text())
-            definitions = value if isinstance(value, list) else [value]
-            if any(item.get("id") == "TC-API-001" for item in definitions):
-                remaining = [item for item in definitions if item.get("id") != "TC-API-001"]
-                file.write_text(json.dumps(remaining))
-                break
-        else:
-            self.fail("The fixture case must have an authoritative file to remove")
+        self.assertFalse(projects.delete_case(self.pid, "TC-API-001")["already_deleted"])
         self.assertEqual(self.client.get("/api/projects").status_code, 200)
         self.assertNotEqual(self.revision(), revision)
         self.assertEqual(db.rows("SELECT * FROM cases WHERE project_id=?", (self.pid,)), [])
+        self.assertEqual(projects.cases(self.pid, active_only=False), [])
+        self.assertEqual(projects.next_case_id(self.pid, "api"), "TC-API-002")
         self.assert_stable_reads()

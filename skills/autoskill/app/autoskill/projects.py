@@ -2,16 +2,15 @@
 from __future__ import annotations
 
 import copy
-import json
 import math
 import re
 import shutil
 import uuid
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from functools import wraps
 from pathlib import Path
 
-from . import db, paths, platform_accounts, project_catalog, secrets
+from . import case_catalog, db, paths, platform_accounts, project_catalog, secrets
 from .core import store
 from .locking import named_lock, project_lock
 from .replay import ir
@@ -350,7 +349,7 @@ def _create_project(project_id: str, name: str, base_url: str, category: str, or
         documents.config.update(mode="auto", execution_authorized=True, base_url=origin, allowed_origins=[origin] if origin else [])
         for junk in ("staging", "testcase-skill", "execution", "output", "input", "versions"):
             shutil.rmtree(folder / junk, ignore_errors=True)
-        with db.storage(project_catalog.DATABASE_VERSION) as connection:
+        with db.storage(case_catalog.DATABASE_VERSION) as connection:
             connection.execute("BEGIN IMMEDIATE")
             _save_documents(connection, folder, documents)
     except Exception:
@@ -374,19 +373,23 @@ def auth(project_id: str) -> dict:
 def _save_documents(connection, folder: Path, documents: project_catalog.Documents) -> None:
     project_catalog.put(connection, folder.name, documents)
     _write_document_exports(folder, documents)
-    store.sync_skills(folder)
+    store.sync_skills(folder, documents=documents, definitions=case_catalog.read(folder.name, connection))
 
 
 def _write_document_exports(folder: Path, documents: project_catalog.Documents) -> None:
-    for name, value in zip(project_catalog.FILES, documents, strict=True):
+    _write_json_exports(folder, dict(zip(project_catalog.FILES, documents, strict=True)))
+
+
+def _write_json_exports(folder: Path, documents: dict) -> None:
+    for name, value in documents.items():
         file = folder / name
-        raw = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        raw = store.json_bytes(value, sort_keys=True)
         try:
             if file.read_bytes() == raw:
                 continue
         except FileNotFoundError:
             pass
-        store.write(file, value)
+        store.write_bytes(file, raw)
 
 
 @_project_locked
@@ -402,7 +405,7 @@ def set_config(project_id: str, value: dict) -> None:
 
 def _replace_documents(project_id: str, *, config_value: dict | None = None, auth_value: dict | None = None) -> None:
     folder = path(project_id)
-    with db.storage(project_catalog.DATABASE_VERSION) as connection:
+    with db.storage(case_catalog.DATABASE_VERSION) as connection:
         connection.execute("BEGIN IMMEDIATE")
         metadata, cfg, login = project_catalog.read(project_id, connection)
         documents = project_catalog.Documents(metadata, cfg if config_value is None else config_value, login if auth_value is None else auth_value)
@@ -470,7 +473,7 @@ def _set_active_account(cfg: dict, value) -> None:
 def update(project_id: str, **fields) -> dict:
     """Change name, category, target address, environments, active account, extra allowed origins or timeout."""
     folder = path(project_id)
-    with db.storage(project_catalog.DATABASE_VERSION) as connection:
+    with db.storage(case_catalog.DATABASE_VERSION) as connection:
         connection.execute("BEGIN IMMEDIATE")
         documents = project_catalog.read(project_id, connection)
         _update_documents(project_id, documents, fields, connection)
@@ -509,27 +512,17 @@ def _update_documents(project_id: str, documents: project_catalog.Documents, fie
             cfg[key] = value
 
 
-@_project_locked
 def cases(project_id: str, active_only: bool = True) -> list[dict]:
-    folder = path(project_id)
-    try:
-        found = store.load_cases(folder)
-    except FileNotFoundError:
-        if folder.is_dir():
-            raise
-        raise ValueError(f"项目 {project_id} 的用例目录不存在") from None
-    return [c for c in found if c["lifecycle"] == "active"] if active_only else found
+    found = case_catalog.read(project_id)
+    return [item for item in found if item["lifecycle"] == "active"] if active_only else found
 
 
 def case(project_id: str, case_id: str) -> dict:
-    for item in cases(project_id, active_only=False):
-        if item["id"] == case_id:
-            return item
-    raise ValueError(f"用例 {case_id} 不存在")
+    return case_catalog.case(project_id, case_id)
 
 
 def depends_on(item: dict) -> list[str]:
-    return list(item.get("extensions", {}).get("depends_on", []))
+    return case_catalog.depends_on(item)
 
 
 def missing_secrets(project_id: str) -> list[str]:
@@ -550,51 +543,11 @@ def _case_credentials(items: list[dict]) -> dict:
 
 
 @_project_locked
-def reindex(project_id: str, *, connection=None) -> None:
-    """Refresh the case index from definitions without replacing project settings."""
-    from . import task_state
-
-    task_state.watch_current(project_id)
-    if connection is not None:
-        _index_cases(connection, project_id, store.load_cases(paths.workspace() / "projects" / project_id))
-        return
-    items = cases(project_id, active_only=False)
-    with db.storage(project_catalog.DATABASE_VERSION) as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        _index_cases(connection, project_id, items)
-
-
-def _index_cases(conn, project_id: str, items: list[dict]) -> None:
-    stamp = db.now()
-    known = {r["case_id"]: r for r in conn.execute("SELECT * FROM cases WHERE project_id = ?", (project_id,))}
-    seen = set()
-    for item in items:
-        seen.add(item["id"])
-        old = known.get(item["id"])
-        archived = item["lifecycle"] != "active"
-        conn.execute(
-            "INSERT INTO cases (project_id, case_id, kind, title, module, priority, category, revision, "
-            "lifecycle, replayable, depends_on, created_at, archived_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(project_id,case_id) DO UPDATE SET kind=excluded.kind,title=excluded.title,module=excluded.module,"
-            "priority=excluded.priority,category=excluded.category,revision=excluded.revision,lifecycle=excluded.lifecycle,"
-            "replayable=excluded.replayable,depends_on=excluded.depends_on,archived_at=excluded.archived_at "
-            "WHERE cases.kind IS NOT excluded.kind OR cases.title IS NOT excluded.title OR cases.module IS NOT excluded.module "
-            "OR cases.priority IS NOT excluded.priority OR cases.category IS NOT excluded.category OR cases.revision IS NOT excluded.revision "
-            "OR cases.lifecycle IS NOT excluded.lifecycle OR cases.replayable IS NOT excluded.replayable OR cases.depends_on IS NOT excluded.depends_on "
-            "OR cases.archived_at IS NOT excluded.archived_at",
-            (project_id, item["id"], item["kind"], item["title"], item["module"], item["priority"],
-             item.get("extensions", {}).get("category", ""), item["revision"], item["lifecycle"],
-             int(ir.is_replayable(item)), json.dumps(depends_on(item)),
-             old["created_at"] if old else stamp,
-             (old["archived_at"] if old and old["archived_at"] else stamp) if archived else None),
-        )
-    for gone in set(known) - seen:
-        conn.execute("DELETE FROM cases WHERE project_id = ? AND case_id = ?", (project_id, gone))
-
-@_project_locked
 def get(project_id: str, *, include_passwords: bool = False, include_shared: bool = False, connection=None) -> dict:
-    info, cfg, login = project_catalog.read(project_id, connection)
-    active = [item for item in store.load_cases(paths.workspace() / "projects" / project_id) if item["lifecycle"] == "active"]
+    access = db.storage(case_catalog.DATABASE_VERSION) if connection is None else nullcontext(connection)
+    with access as stored:
+        info, cfg, login = project_catalog.read(project_id, stored)
+        active = [item for item in case_catalog.read(project_id, stored) if item["lifecycle"] == "active"]
     known = _case_credentials(active)
     raw_environments = [item for item in cfg.get("environments") or [] if isinstance(item, dict) and item.get("id")]
     environments = [environment_view(item, include_passwords=include_passwords, include_shared=include_shared) for item in raw_environments]
@@ -627,16 +580,14 @@ def count() -> int:
 
 
 def list_all() -> list[dict]:
-    """Read every registered project, including those with missing or broken case exports."""
+    """Read all registered projects from the committed catalog."""
     found = []
     for entry in project_catalog.summaries():
         project_id = entry["id"]
-        with project_lock(project_id):
-            try:
-                reindex(project_id)
-                found.append(get(project_id))
-            except (ValueError, KeyError, OSError) as error:
-                found.append({"id": project_id, "name": entry["name"], "broken": str(error)[:200]})
+        try:
+            found.append(get(project_id))
+        except (ValueError, KeyError, OSError) as error:
+            found.append({"id": project_id, "name": entry["name"], "broken": str(error)[:200]})
     return found
 
 
@@ -701,10 +652,12 @@ def save_cases(project_id: str, incoming: list[dict], *, expected_hashes: dict[s
                requirement_records: list[dict] | None = None, case_order: list[str] | None = None) -> list[dict]:
     """Add or replace cases by id (others are kept), then refresh the index."""
     folder = path(project_id)
-    merged = {c["id"]: c for c in cases(project_id, active_only=False)}
+    current = cases(project_id, active_only=False)
+    merged = {item["id"]: item for item in current}
     if expected_hashes is not None:
         _check_case_hashes(merged, incoming, expected_hashes)
-    requirements = _merge_requirement_records(store.read(folder / "analysis/requirements.json"), requirement_records, incoming)
+    prior_requirements = store.read(folder / "analysis/requirements.json")
+    requirements = _merge_requirement_records(prior_requirements, requirement_records, incoming)
     for incoming_item in incoming:
         item = dict(incoming_item)
         if not item.get("requirement_ids"):
@@ -721,8 +674,8 @@ def save_cases(project_id: str, incoming: list[dict], *, expected_hashes: dict[s
         merged[item["id"]] = item
     ids = set(merged)
     incoming_ids = {item["id"] for item in incoming}
-    reserved_file = folder / "deleted-case-ids.json"
-    removed_ids = set(store.read(reserved_file)) if reserved_file.is_file() else set()
+    identities = case_catalog.reserved(project_id)
+    removed_ids = set(identities)
     for item in merged.values():
         unknown = [d for d in depends_on(item) if d not in ids]
         if unknown and (item["id"] in incoming_ids or not set(unknown).issubset(removed_ids)):
@@ -738,20 +691,30 @@ def save_cases(project_id: str, incoming: list[dict], *, expected_hashes: dict[s
         selected = set(case_order) & ids
         replacements = iter(merged[identity] for identity in dict.fromkeys(case_order) if identity in selected)
         ordered = [next(replacements) if item["id"] in selected else item for item in ordered]
-    saved = store.save_cases(folder, ordered, preserve_revisions=expected_hashes is not None, requirements=requirements)
-    reindex(project_id)
+    saved = store.prepare_cases(current, ordered, requirements, preserve_revisions=expected_hashes is not None)
+    with db.storage(case_catalog.DATABASE_VERSION) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        documents = project_catalog.read(project_id, connection)
+        if current != saved or prior_requirements != requirements:
+            _snapshot_case_exports(folder, documents, current, prior_requirements)
+        case_catalog.replace(connection, project_id, saved)
+        _write_json_exports(folder, case_catalog.documents(saved, identities))
+        if requirements != prior_requirements:
+            store.write(folder / "analysis/requirements.json", requirements)
+        store.sync_skills(folder, documents=documents, definitions=saved)
     return saved
+
+
+def _snapshot_case_exports(folder: Path, documents: project_catalog.Documents, items: list[dict], requirements: list[dict]) -> None:
+    snapshot = folder / "versions" / ("SNAPSHOT-" + uuid.uuid4().hex)
+    versions = {"project.json": documents.metadata, "analysis/requirements.json": requirements, **case_catalog.documents(items, [])}
+    _write_json_exports(snapshot, versions)
 
 
 @_project_locked
 def next_case_id(project_id: str, kind: str) -> str:
     prefix = "TC-UI-" if kind == "ui" else "TC-API-"
-    db.init()
-    identities = [c["id"] for c in cases(project_id, active_only=False)]
-    identities += [row["case_id"] for row in db.rows("SELECT case_id FROM deleted_cases WHERE project_id = ?", (project_id,))]
-    reserved = path(project_id) / "deleted-case-ids.json"
-    if reserved.is_file():
-        identities += store.read(reserved)
+    identities = [item["id"] for item in cases(project_id, active_only=False)] + case_catalog.reserved(project_id)
     numbers = [int(identity[len(prefix):]) for identity in identities
                if identity.startswith(prefix) and identity[len(prefix):].isdigit()]
     return f"{prefix}{max(numbers, default=0) + 1:03d}"
@@ -759,37 +722,31 @@ def next_case_id(project_id: str, kind: str) -> str:
 
 @_project_locked
 def delete_case(project_id: str, case_id: str) -> dict:
-    """Remove one current definition, retaining history and explicit dependent-case contracts."""
+    """Remove a case definition, keeping its historical evidence and held identity."""
     if not isinstance(case_id, str) or not case_id:
         raise ValueError("用例标识不能为空")
     folder = path(project_id)
-    current = cases(project_id, active_only=False)
-    found = any(item["id"] == case_id for item in current)
-    db.init()
-    # Reserve the identity before touching files, so a failed/retried deletion cannot recycle it.
-    if found:
-        reserved = folder / "deleted-case-ids.json"
-        reserved_ids = store.read(reserved) if reserved.is_file() else []
-        store.write(reserved, sorted(set(reserved_ids) | {case_id}))
-        db.execute("INSERT OR IGNORE INTO deleted_cases(project_id,case_id,deleted_at) VALUES(?,?,?)", (project_id, case_id, db.now()))
-        snapshot = folder / "versions" / ("SNAPSHOT-" + uuid.uuid4().hex)
-        for filename in store.FILES.values():
-            file = folder / "testcases" / filename
-            items = store.read(file)
-            if any(item["id"] == case_id for item in items):
-                destination = snapshot / "testcases" / filename
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(file, destination)
-                store.write(file, [item for item in items if item["id"] != case_id])
-    login = auth(project_id)
-    kept = {key: value for key, value in login.items() if key not in ("ui_case", "api_case", "api_check_case") or value != case_id}
-    if kept != login:
-        set_auth(project_id, kept)
-    else:
-        store.sync_skills(folder)
-    reindex(project_id)
+    with db.storage(case_catalog.DATABASE_VERSION) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        documents = project_catalog.read(project_id, connection)
+        current = case_catalog.read(project_id, connection)
+        remaining = [item for item in current if item["id"] != case_id]
+        found = len(remaining) != len(current)
+        if found:
+            requirements = store.read(folder / "analysis/requirements.json")
+            _snapshot_case_exports(folder, documents, current, requirements)
+            case_catalog.reserve(connection, project_id, [case_id])
+            case_catalog.replace(connection, project_id, remaining)
+        login = documents.auth
+        kept = {key: value for key, value in login.items() if key not in ("ui_case", "api_case", "api_check_case") or value != case_id}
+        if kept != login:
+            documents = project_catalog.Documents(documents.metadata, documents.config, kept)
+            project_catalog.put(connection, project_id, documents)
+            _write_document_exports(folder, documents)
+        _write_json_exports(folder, case_catalog.documents(remaining, case_catalog.reserved(project_id, connection)))
+        store.sync_skills(folder, documents=documents, definitions=remaining)
     return {"project_id": project_id, "case_id": case_id, "already_deleted": not found,
-            "dependent_cases": [item["id"] for item in current if item["id"] != case_id and case_id in depends_on(item)]}
+            "dependent_cases": [item["id"] for item in remaining if case_id in depends_on(item)]}
 
 
 @_project_locked

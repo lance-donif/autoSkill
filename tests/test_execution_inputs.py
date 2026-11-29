@@ -14,8 +14,7 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
 
-from autoskill import builder, data_refs, db, domain, execution_inputs, paths, plan, projects, reporting, runner, secrets
-from autoskill.core import store
+from autoskill import builder, case_catalog, data_refs, db, domain, execution_inputs, paths, plan, projects, reporting, runner, secrets
 from autoskill.server.app import result_view
 
 
@@ -82,8 +81,9 @@ class ExecutionInputTests(unittest.TestCase):
         return final, results
 
     def overwrite(self, cases):
-        for kind, filename in store.FILES.items():
-            store.write(projects.path(self.pid) / "testcases" / filename, [case for case in cases if case["kind"] == kind])
+        with db.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            case_catalog.replace(connection, self.pid, cases)
 
     def test_receipt_retries_a_transient_windows_sharing_violation(self):
         destination = self.folder / "candidate.json"

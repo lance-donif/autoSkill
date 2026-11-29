@@ -85,7 +85,6 @@ def _start(body: dict) -> dict:
         if item["project_id"] in seen:
             raise ValueError("同一项目的用例请放在同一组")
         seen.add(item["project_id"])
-        projects.reindex(item["project_id"])
         prepared.append(load_testing.prepare(item["project_id"], item.get("case_ids"), **load, engine=engine, headed=body.get("headed"), inputs=item.get("inputs", body.get("inputs"))))
     with db.connect() as connection:
         runs = [runner.enqueue(run, connection=connection) for run in prepared]

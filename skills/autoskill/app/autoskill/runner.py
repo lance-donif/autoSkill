@@ -135,7 +135,6 @@ def create(project_id: str, case_ids: list[str] | None = None, engine: str = "pl
            environment_id: str | None = None, account_id: str | None = None,
            strict_variables: bool = False, use_active_context: bool = True) -> dict:
     """Validate, freeze and queue a run through the same API used by transactional schedules."""
-    projects.reindex(project_id)
     return enqueue(prepare(project_id, case_ids, engine, trigger, task_id, batch_id, headed, force_login, session_id,
                            candidate_cases=candidate_cases, plan_path=plan_path, candidate_auth=candidate_auth,
                            api_only=api_only, inputs=inputs, environment_id=environment_id, account_id=account_id,

@@ -1,7 +1,6 @@
 """QA canonical store, independent API executor and export adapters."""
 
 import argparse
-import collections
 import copy
 import datetime as dt
 import hashlib
@@ -69,12 +68,20 @@ def read(p):
     return json.loads(Path(p).read_text(encoding="utf-8"))
 
 
-def write(p, obj):
+def json_bytes(obj, *, sort_keys=False):
+    return (json.dumps(obj, ensure_ascii=False, indent=2, sort_keys=sort_keys) + "\n").encode("utf-8")
+
+
+def write_bytes(p, raw):
     p = Path(p)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.write_bytes(raw)
     tmp.replace(p)
+
+
+def write(p, obj):
+    write_bytes(p, json_bytes(obj))
 
 
 def load_cases(p):
@@ -532,162 +539,10 @@ def case_fingerprint(case):
     ).hexdigest()
 
 
-def _api_basic_checks(assertions, response):
-    """Judge text, headers and timing without persisting response or credential values."""
-    checks = [
-        {"name": "HTTP 状态码", "passed": response.status_code == assertions["status"]}
-    ]
-    for name, wanted in assertions.get("header_contains", {}).items():
-        checks.append({"name": "响应头包含预期值 " + name,
-                       "passed": resolved(wanted).lower() in response.headers.get(name, "").lower()})
-    for index, wanted in enumerate(assertions.get("body_contains", []), 1):
-        checks.append({"name": f"响应内容包含预期文本 {index}", "passed": resolved(wanted) in response.text})
-    if "max_ms" in assertions:
-        checks.append({"name": "响应时间不超过预期毫秒数",
-                       "passed": response.elapsed.total_seconds() * 1000 <= assertions["max_ms"]})
-    return checks
-
-
-def _api_response_checks(c, response, jsonschema):
-    checks = _api_basic_checks(c["assertions"], response)
-    a = c["assertions"]
-    extras = c.get("extensions", {}).get("extra_assertions", {})
-    blocked_reason = None
-    if a.get("json_equals") or "schema" in a or extras:
-        try:
-            body = response.json()
-            for ptr, want in a.get("json_equals", {}).items():
-                try:
-                    got = pointer(body, ptr)
-                    passed = json.dumps(got, sort_keys=True, ensure_ascii=False) == json.dumps(
-                        resolved(want), sort_keys=True, ensure_ascii=False
-                    )
-                except (KeyError, IndexError, TypeError, ValueError):
-                    passed = False
-                checks.append({"name": "JSON 字段断言 " + ptr, "passed": passed})
-            if "schema" in a:
-                checks.append(
-                    {
-                        "name": "JSON Schema",
-                        "passed": not list(
-                            jsonschema.Draft202012Validator(a["schema"]).iter_errors(body)
-                        ),
-                    }
-                )
-            if extras:
-                paths = (
-                    {item.get("path") for item in body.get("tree", []) if isinstance(item, dict)}
-                    if isinstance(body, dict)
-                    else set()
-                )
-                for wanted in extras.get("required_paths", []):
-                    if (
-                        wanted not in paths
-                        and isinstance(body, dict)
-                        and body.get("truncated") is True
-                    ):
-                        blocked_reason = "目录响应截断，不能确认完整路径"
-                    checks.append({"name": "目录包含 " + wanted, "passed": wanted in paths})
-                if extras.get("no_nested_paths"):
-                    checks.append(
-                        {
-                            "name": "非递归目录没有嵌套路径",
-                            "passed": not any("/" in x for x in paths if isinstance(x, str)),
-                        }
-                    )
-        except ValueError:
-            checks.append({"name": "响应是有效 JSON", "passed": False})
-    return checks, blocked_reason
-
-
 def run_api(p):
-    import httpx
-    import jsonschema
+    from .project_replay import run_api as execute
 
-    from .. import paths
-
-    paths.configure_http_environment()
-
-    require_valid(p, check_results=False)
-    cfg = read(p / "qa-config.json")
-    run = "RUN-" + uuid.uuid4().hex
-    archive_channel(p, "api")
-    results = []
-    write(p / "execution/api-results.json", [])
-    # Each case is independently gated. Never follow redirects or retry writes.
-    with httpx.Client(
-        timeout=float(cfg.get("timeout_seconds", 20)), follow_redirects=False, trust_env=True
-    ) as client:
-        for c in read(p / "testcases/api-cases.json"):
-            if c["lifecycle"] != "active":
-                continue
-            r = {
-                "case_id": c["id"],
-                "case_revision": c["revision"],
-                "case_content_sha256": case_fingerprint(c),
-                "run_id": run,
-                "started_at": now(),
-                "status": "Blocked",
-                "actual": "",
-                "assertions": [],
-                "evidence": [],
-                "reason": "",
-            }
-            try:
-                if cfg.get("mode") not in ["review", "auto"] or cfg.get("execution_authorized") is not True:
-                    raise ValueError("未获得执行授权")
-                if c["api_source"] == "inferred":
-                    raise ValueError("推导接口尚未确认")
-                risk = c["risk"]
-                if c["method"] not in ["GET", "HEAD", "OPTIONS"] and risk == "read":
-                    risk = "write"
-                if risk != "read" and risk not in cfg.get("approvals", []):
-                    raise ValueError("缺少专门风险授权: " + risk)
-                url = request_url(cfg, c)
-                kwargs = {k: resolved(c[k]) for k in ["headers", "params", "json"] if k in c}
-                try:
-                    response = client.request(c["method"], url, **kwargs)
-                except httpx.HTTPError as e:
-                    raise ValueError("网络执行受阻: " + type(e).__name__) from None
-                checks, blocked_reason = _api_response_checks(c, response, jsonschema)
-                if blocked_reason:
-                    raise ValueError(blocked_reason)
-                r.update(
-                    status="Pass" if all(x["passed"] for x in checks) else "Fail",
-                    actual=f"HTTP {response.status_code}; {response.elapsed.total_seconds():.3f}s; 响应正文未持久化",
-                    assertions=checks,
-                    reason="" if all(x["passed"] for x in checks) else "实际响应不符合预期断言",
-                )
-                # Randomized filenames avoid untrusted IDs being used as filesystem paths.
-                rel = f"execution/logs/{run}-{uuid.uuid4().hex[:12]}.json"
-                evidence = {
-                    "case_id": c["id"],
-                    "case_revision": c["revision"],
-                    "case_content_sha256": case_fingerprint(c),
-                    "run_id": run,
-                    "http_status": response.status_code,
-                    "elapsed_seconds": response.elapsed.total_seconds(),
-                    "assertions": checks,
-                    "timestamp": now(),
-                }
-                write(p / rel, evidence)
-                r["evidence"] = [rel]
-            except ValueError as e:
-                r.update(status="Blocked", actual="", reason=str(e), assertions=[], evidence=[])
-            except Exception as e:  # noqa: BLE001  # Record unexpected executor failures without losing run results.
-                r.update(
-                    status="Blocked",
-                    actual="",
-                    reason="执行器错误: " + type(e).__name__,
-                    assertions=[],
-                    evidence=[],
-                )
-            results.append(r)
-            write(p / "execution/api-results.json", results)
-    write(p / "execution/api-results.json", results)
-    require_valid(p)
-    print(json.dumps(dict(collections.Counter(r["status"] for r in results)), ensure_ascii=False))  # noqa: T201  # Preserve the legacy command output.
-    return results
+    return execute(p)
 
 
 def merged(p):
@@ -730,178 +585,15 @@ def cell_text(v):
 
 
 def export(p):
-    from openpyxl import Workbook, load_workbook
-    from openpyxl.styles import Alignment, Font, PatternFill
+    from .project_exports import export as render
 
-    require_valid(p)
-    cov = coverage(p)
-    rows = merged(p)
-    artifacts = []
-    mappings = {}
-
-    def sheet(wb, name, cols, data):
-        ws = wb.create_sheet(name)
-        ws.append([label for key, label in cols])
-        ws.freeze_panes = "A2"
-        for obj in data:
-            ws.append([cell_text(obj.get(key, "")) for key, label in cols])
-            for cell in ws[ws.max_row]:
-                cell.data_type = "s"
-        ws.auto_filter.ref = ws.dimensions
-        for i, (key, _label) in enumerate(cols, 1):
-            ws.column_dimensions[ws.cell(1, i).column_letter].width = (
-                46 if key in ["steps", "expected", "actual", "extensions", "json", "assertions"] else 24
-            )
-        for cell in ws[1]:
-            cell.font = Font(color="FFFFFF", bold=True)
-            cell.fill = PatternFill("solid", fgColor="214A66")
-        for row in ws.iter_rows(min_row=2):
-            for cell in row:
-                cell.alignment = Alignment(vertical="top", wrap_text=True)
-            if "status" in [x[0] for x in cols]:
-                idx = [x[0] for x in cols].index("status")
-                value = row[idx].value
-                color = {"Pass": "E2F0D9", "Fail": "FCE4D6", "Blocked": "FFF2CC", "Not Run": "E7E6E6"}.get(
-                    value, "FFFFFF"
-                )
-                row[idx].fill = PatternFill("solid", fgColor=color)
-        return ws
-
-    for kind, title in [("ui", "功能测试用例"), ("api", "接口测试用例")]:
-        selected = [r for r in rows if r["kind"] == kind]
-        wb = Workbook()
-        wb.remove(wb.active)
-        cols = COMMON + (API_COLS if kind == "api" else []) + RESULT_COLS
-        sheet(wb, "测试用例", cols, selected)
-        sheet(
-            wb,
-            "需求覆盖",
-            [
-                ("requirement_id", "需求编号"),
-                ("module", "模块"),
-                ("title", "需求"),
-                ("case_ids", "关联用例"),
-                ("covered", "已关联用例"),
-            ],
-            cov["rows"],
-        )
-        sheet(
-            wb,
-            "执行统计",
-            [("status", "状态"), ("count", "数量")],
-            [{"status": s, "count": n} for s, n in summary(selected).items()],
-        )
-        f = p / "output" / f"{title}.xlsx"
-        wb.save(f)
-        check = load_workbook(f, read_only=True)
-        if check["测试用例"].max_row != len(selected) + 1:
-            raise ValueError("导出用例数量不一致")
-        check.close()
-        artifacts.append("output/" + f.name)
-        mappings[kind] = dict(cols)
-    wb = Workbook()
-    wb.remove(wb.active)
-    sheet(
-        wb,
-        "需求追踪矩阵",
-        [
-            ("requirement_id", "需求编号"),
-            ("module", "模块"),
-            ("title", "需求"),
-            ("case_ids", "关联用例"),
-            ("covered", "已关联用例"),
-        ],
-        cov["rows"],
-    )
-    wb.save(p / "analysis/traceability-matrix.xlsx")
-    artifacts.append("analysis/traceability-matrix.xlsx")
-    sources = [
-        "project.json",
-        "analysis/requirements.json",
-        "testcases/functional-cases.json",
-        "testcases/api-cases.json",
-        "execution/ui-results.json",
-        "execution/api-results.json",
-    ]
-    write(
-        p / "output/export-manifest.json",
-        {
-            "schema_version": VERSION,
-            "mapping_version": VERSION,
-            "generated_at": now(),
-            "source_sha256": {x: hashlib.sha256((p / x).read_bytes()).hexdigest() for x in sources},
-            "artifacts": artifacts,
-            "columns": mappings,
-            "limitations": [
-                "Excel 单元格长度受限，JSON 为权威源",
-                "敏感凭据不得写入源 JSON；导出前由操作者核查",
-            ],
-        },
-    )
-    print("Excel 和导出清单已生成")  # noqa: T201  # Preserve the legacy command output.
+    return render(p)
 
 
 def report(p):
-    require_valid(p)
-    cov = coverage(p)
-    rows = merged(p)
-    stats = summary(rows)
+    from .project_exports import report as render
 
-    def md(s):
-        return str(s).replace("|", "\\|").replace("\n", " ")
-
-    text = [
-        "# 测试执行报告",
-        "",
-        f"生成时间：{now()}",
-        "",
-        f"用例格式版本：{VERSION}",
-        "",
-        "需求关联覆盖："
-        + (
-            f"{cov['covered']}/{cov['requirements']}"
-            if cov["requirements"]
-            else "无需求，无法计算；不是 100%"
-        ),
-        "需求关联不代表场景充分或测试通过。",
-        "",
-        "| 状态 | 数量 |",
-        "| --- | --- |",
-    ]
-    text += [f"| {s} | {stats[s]} |" for s in STATES]
-    text += ["", "| 用例 | 修订 | 状态 | 实际结果/原因 | 证据 |", "| --- | --- | --- | --- | --- |"]
-    text += [
-        "| "
-        + " | ".join(
-            md(x)
-            for x in [
-                r["id"],
-                r["revision"],
-                r.get("status", "Not Run"),
-                r.get("reason") or r.get("actual", "尚未执行"),
-                ", ".join(r.get("evidence", [])),
-            ]
-        )
-        + " |"
-        for r in rows
-        if r["lifecycle"] == "active"
-    ]
-    text += ["", "## 未覆盖需求"] + [
-        f"- {r['requirement_id']}：{r['title']}" for r in cov["rows"] if not r["covered"]
-    ]
-    if all(r["covered"] for r in cov["rows"]):
-        text.append("无已登记的未关联需求。文档遗漏与场景充分性仍需分析核对。")
-    text += [
-        "",
-        "## 缺陷与限制",
-        "逐项失败见上表；没有实际执行证据的用例不得视为通过。",
-        "本引擎不自动实施项目数据初始化与清理；业务场景需项目适配。",
-        "",
-        "## 测试数据清理",
-        read(p / "qa-config.json").get("cleanup_status", "未提供清理状态"),
-    ]
-    (p / "output/测试执行报告.md").write_text("\n".join(text) + "\n", encoding="utf-8")
-    print("报告已生成")  # noqa: T201  # Preserve the legacy command output.
+    return render(p)
 
 
 def import_openapi(p, f):
@@ -945,16 +637,17 @@ def search(p, query):
                     print(f"{f.relative_to(p)}:{i}: {line}")  # noqa: T201  # Preserve the legacy command output.
 
 
-def sync_skills(p):
-    """Write the project's own SKILL.md: what it covers and how to replay it with autoskill."""
-    require_valid(p, check_results=False)
-    project = read(p / "project.json")
-    config = read(p / "qa-config.json")
-    auth = read(p / "auth.json") if (p / "auth.json").is_file() else {}
+def sync_skills(p, *, documents=None, definitions=None):
+    """Write the project's own SKILL.md from committed or standalone definitions."""
+    if documents is None:
+        require_valid(p, check_results=False)
+        documents = (read(p / "project.json"), read(p / "qa-config.json"),
+                     read(p / "auth.json") if (p / "auth.json").is_file() else {})
+    project, config, auth = documents
     pid = str(project["id"])
     name = project.get("name") or pid
     slug = re.sub(r"[^a-z0-9-]+", "-", pid.lower()).strip("-")[:40] or "project"
-    cases = [c for c in load_cases(p) if c["lifecycle"] == "active"]
+    cases = [c for c in (load_cases(p) if definitions is None else definitions) if c["lifecycle"] == "active"]
     ui = sum(c["kind"] == "ui" for c in cases)
     login = [auth[k] for k in ("ui_case", "api_case") if auth.get(k)]
     lines = [
@@ -1025,21 +718,18 @@ def _saved_case_revision(case, previous, preserve_revisions):
         case["revision"] = 1
 
 
-def save_cases(p, incoming, *, preserve_revisions=False, requirements=None):
-    """Replace a complete case catalog with snapshots and automatic revisions."""
+def prepare_cases(old, incoming, requirements, *, preserve_revisions=False):
+    """Validate a complete case catalog and calculate its revisions without writing."""
     import jsonschema
 
-    require_valid(p, check_results=False)
     if not isinstance(incoming, list) or any(not isinstance(c, dict) for c in incoming):
         raise ValueError("用例输入必须是对象数组")
     schema = read(ROOT / "references/case.schema.json")
-    old = load_cases(p)
     byid = {c["id"]: c for c in old}
     proposed = []
     seen = set()
-    reqs = read(p / "analysis/requirements.json") if requirements is None else requirements
     requirement_errors = []
-    req_ids = _validation_requirement_ids(reqs, requirement_errors)
+    req_ids = _validation_requirement_ids(requirements, requirement_errors)
     if requirement_errors:
         raise ValueError("；".join(requirement_errors))
     for raw in incoming:
@@ -1065,6 +755,14 @@ def save_cases(p, incoming, *, preserve_revisions=False, requirements=None):
             if archived["lifecycle"] != "archived":
                 archived.update(lifecycle="archived", revision=c["revision"] + 1)
             proposed.append(archived)
+    return proposed
+
+
+def save_cases(p, incoming, *, preserve_revisions=False, requirements=None):
+    """Replace a standalone project folder's catalog and retain file snapshots."""
+    require_valid(p, check_results=False)
+    reqs = read(p / "analysis/requirements.json") if requirements is None else requirements
+    proposed = prepare_cases(load_cases(p), incoming, reqs, preserve_revisions=preserve_revisions)
     snapshot = p / "versions" / ("SNAPSHOT-" + uuid.uuid4().hex)
     for rel in ["project.json", "analysis/requirements.json", *[f"testcases/{f}" for f in FILES.values()]]:
         dest = snapshot / rel

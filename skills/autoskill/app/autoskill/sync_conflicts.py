@@ -9,8 +9,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-from . import db, execution_inputs, paths, platform_accounts, projects
-from .core import store
+from . import case_catalog, db, execution_inputs, paths, platform_accounts, projects
 from .locking import named_lock, project_lock
 
 CONFLICT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
@@ -175,13 +174,7 @@ def diff_fields(local: dict, incoming: dict) -> list[str]:
 
 
 def _reserved_case_ids(project_id: str, local_cases: list[dict]) -> set[str]:
-    reserved = {item["id"] for item in local_cases}
-    db.init()
-    reserved.update(row["case_id"] for row in db.rows("SELECT case_id FROM deleted_cases WHERE project_id = ?", (project_id,)))
-    deleted_file = projects.path(project_id) / "deleted-case-ids.json"
-    if deleted_file.is_file():
-        reserved.update(store.read(deleted_file))
-    return reserved
+    return {*(item["id"] for item in local_cases), *case_catalog.reserved(project_id)}
 
 
 def _allocate_case_id(kind: str, reserved: set[str]) -> str:

@@ -113,7 +113,7 @@ class DeletionTests(unittest.TestCase):
             runner.prepare(self.pid, [dependent["id"]])
         deletion.delete_cases([{"project_id": self.pid, "case_id": dependent["id"]}])
         self.assertEqual(projects.next_case_id(self.pid, "api"), "TC-API-003")
-        db.execute("DELETE FROM deleted_cases")
+        (projects.path(self.pid) / "deleted-case-ids.json").unlink()
         self.assertEqual(projects.next_case_id(self.pid, "api"), "TC-API-003")
         projects.save_cases(self.pid, [self.case])
         self.assertEqual(projects.case(self.pid, self.case["id"])["id"], self.case["id"])

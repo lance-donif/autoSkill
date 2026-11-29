@@ -11,7 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import db, execution_inputs, load_report, paths, projects, runner, task_context
+from . import db, execution_inputs, load_report, paths, runner, task_context
 from .replay import ir
 
 
@@ -86,7 +86,6 @@ def prepare(project_id: str, case_ids: list[str] | None = None, *, engine: str =
 
 
 def enqueue(project_id: str, case_ids: list[str] | None = None, **options) -> dict:
-    projects.reindex(project_id)
     return runner.enqueue(prepare(project_id, case_ids, **options))
 
 
