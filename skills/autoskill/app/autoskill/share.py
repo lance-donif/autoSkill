@@ -23,7 +23,7 @@ import zipfile
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from . import __version__, db, domain, paths, projects, report_locations, secrets
+from . import __version__, db, domain, paths, platform_accounts, projects, report_locations, secrets
 from .locking import named_lock, project_lock
 
 MANIFEST = "autoskill-pack.json"
@@ -786,18 +786,17 @@ def _import_project(archive: zipfile.ZipFile, project_id: str, members: list[zip
 def _restore_pack_platform_accounts(archive: zipfile.ZipFile, manifest: dict, overwrite: bool) -> None:
     if manifest.get("format") != 3 or PLATFORM_ACCOUNTS not in archive.namelist():
         return
-    from . import sync_conflicts
 
     platform_data = json.loads(archive.read(PLATFORM_ACCOUNTS).decode("utf-8"))
     if not isinstance(platform_data, dict):
         return
-    local_store = sync_conflicts.load_platform_store()
-    for pid, plat in (platform_data.get("platforms") or {}).items():
-        if isinstance(plat, dict) and (overwrite or pid not in local_store["platforms"]):
-            sync_conflicts.save_platform_entry(pid, plat)
-    for aid, acc in (platform_data.get("accounts") or {}).items():
-        if isinstance(acc, dict) and (overwrite or aid not in local_store["accounts"]):
-            sync_conflicts.save_account_entry(aid, acc)
+    with platform_accounts.edit() as catalog:
+        for pid, plat in (platform_data.get("platforms") or {}).items():
+            if isinstance(plat, dict) and (overwrite or pid not in catalog["platforms"]):
+                platform_accounts.put_platform(catalog, pid, plat)
+        for aid, acc in (platform_data.get("accounts") or {}).items():
+            if isinstance(acc, dict) and (overwrite or aid not in catalog["accounts"]):
+                platform_accounts.put_account(catalog, aid, acc)
 
 
 def import_pack(file: str, passphrase: str | None = None, overwrite: bool = False) -> dict:

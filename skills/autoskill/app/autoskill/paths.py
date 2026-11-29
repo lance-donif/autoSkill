@@ -92,7 +92,7 @@ def runtime_settings_file() -> Path:
 
 
 def platform_accounts_file() -> Path:
-    """Plain-text shared platform and account store inside the local data directory."""
+    """Legacy account catalog, read once during workspace database migration."""
     return workspace() / ".local" / "platform-accounts.json"
 
 

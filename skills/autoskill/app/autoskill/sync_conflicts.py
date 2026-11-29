@@ -3,14 +3,13 @@ from __future__ import annotations
 
 import copy
 import datetime
-import importlib
 import json
 import re
 import uuid
 import zipfile
 from pathlib import Path
 
-from . import db, execution_inputs, paths, projects
+from . import db, execution_inputs, paths, platform_accounts, projects
 from .core import store
 from .locking import named_lock, project_lock
 
@@ -26,81 +25,17 @@ class ConflictNotFoundError(ValueError):
         self.code = "not_found"
 
 
-def _platform_accounts_module():
-    try:
-        return importlib.import_module(".platform_accounts", __package__)
-    except ModuleNotFoundError:
-        return None
-
-
-def _platform_accounts_file() -> Path:
-    return paths.local() / "platform-accounts.json"
-
-
 def load_platform_store() -> dict:
-    """Read shared platforms and accounts, preferring platform_accounts when installed."""
-    module = _platform_accounts_module()
-    if module is not None:
-        loader = getattr(module, "load", None)
-        if callable(loader):
-            loaded = loader()
-            if isinstance(loaded, dict) and isinstance(loaded.get("platforms"), dict) and isinstance(loaded.get("accounts"), dict):
-                return copy.deepcopy(loaded)
-        lister = getattr(module, "list_all", None)
-        if callable(lister):
-            listed = lister()
-            if isinstance(listed, dict):
-                raw_platforms = listed.get("platforms")
-                raw_accounts = listed.get("accounts")
-                platforms = ({item["id"]: item for item in raw_platforms if isinstance(item, dict) and item.get("id")}
-                             if isinstance(raw_platforms, list) else raw_platforms)
-                accounts = ({item["id"]: item for item in raw_accounts if isinstance(item, dict) and item.get("id")}
-                            if isinstance(raw_accounts, list) else raw_accounts)
-                if isinstance(platforms, dict) and isinstance(accounts, dict):
-                    return {"schema": 1, "platforms": copy.deepcopy(platforms), "accounts": copy.deepcopy(accounts)}
-    try:
-        raw = json.loads(_platform_accounts_file().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {"schema": 1, "platforms": {}, "accounts": {}}
-    if not isinstance(raw, dict):
-        return {"schema": 1, "platforms": {}, "accounts": {}}
-    return {
-        "schema": raw.get("schema", 1),
-        "platforms": dict(raw.get("platforms") or {}) if isinstance(raw.get("platforms"), dict) else {},
-        "accounts": dict(raw.get("accounts") or {}) if isinstance(raw.get("accounts"), dict) else {},
-    }
+    """Read shared platforms and accounts from the workspace catalog."""
+    return platform_accounts.load()
 
 
 def save_platform_entry(platform_id: str, entry: dict) -> dict:
-    """Create or update a platform definition in the shared store."""
-    record = copy.deepcopy(entry)
-    record["id"] = platform_id
-    record.setdefault("updated_at", db.now())
-    module = _platform_accounts_module()
-    updater = getattr(module, "upsert_platform", None) if module is not None else None
-    if callable(updater):
-        return updater(platform_id, record)
-    with named_lock("platform-accounts", "store"):
-        data = load_platform_store()
-        data["platforms"][platform_id] = record
-        store.write(_platform_accounts_file(), data)
-    return record
+    return platform_accounts.upsert_platform(platform_id, entry)
 
 
 def save_account_entry(account_id: str, entry: dict) -> dict:
-    """Create or update a shared platform account in plaintext."""
-    record = copy.deepcopy(entry)
-    record["id"] = account_id
-    record.setdefault("updated_at", db.now())
-    module = _platform_accounts_module()
-    updater = getattr(module, "upsert_account", None) if module is not None else None
-    if callable(updater):
-        return updater(account_id, record)
-    with named_lock("platform-accounts", "store"):
-        data = load_platform_store()
-        data["accounts"][account_id] = record
-        store.write(_platform_accounts_file(), data)
-    return record
+    return platform_accounts.upsert_account(account_id, entry)
 
 
 def strip_passwords(value):
@@ -486,7 +421,6 @@ def merge_platform_accounts(
     inc_accounts = incoming_store.get("accounts") if isinstance(incoming_store.get("accounts"), dict) else {}
     if not inc_platforms and not inc_accounts:
         return [], [], {}
-    local_store = load_platform_store()
     selected_accounts = ({aid: acc for aid, acc in inc_accounts.items() if aid in referenced_accounts}
                          if referenced_accounts else dict(inc_accounts))
     needed_platforms = set(referenced_platforms or ())
@@ -496,27 +430,33 @@ def merge_platform_accounts(
     selected_platforms = ({pid: plat for pid, plat in inc_platforms.items() if pid in needed_platforms}
                           if needed_platforms else dict(inc_platforms))
 
-    for pid, plat in selected_platforms.items():
-        if isinstance(plat, dict) and (overwrite or pid not in local_store["platforms"]):
-            save_platform_entry(pid, plat)
+    with platform_accounts.edit() as catalog:
+        for pid, plat in selected_platforms.items():
+            if isinstance(plat, dict) and (overwrite or pid not in catalog["platforms"]):
+                platform_accounts.put_platform(catalog, pid, plat)
+        added, conflicts = _merge_account_entries(catalog, selected_accounts, overwrite)
+    return added, conflicts, selected_platforms
 
+
+def _merge_account_entries(catalog: dict, incoming: dict, overwrite: bool) -> tuple[list[str], list[dict]]:
+    local_accounts = catalog["accounts"].copy()
     added: list[str] = []
     conflicts: list[dict] = []
-    for aid, inc_acc in selected_accounts.items():
+    for aid, inc_acc in incoming.items():
         if not isinstance(inc_acc, dict):
             continue
         record = copy.deepcopy(inc_acc)
         record.setdefault("id", aid)
-        matched = _find_matching_account(local_store["accounts"], record)
+        matched = _find_matching_account(local_accounts, record)
         if matched is None:
-            save_account_entry(record["id"], record)
+            platform_accounts.put_account(catalog, record["id"], record)
             added.append(record["id"])
             continue
         if _comparable_account(matched) != _comparable_account(record):
             if overwrite:
                 replacement = copy.deepcopy(record)
                 replacement["id"] = matched["id"]
-                save_account_entry(matched["id"], replacement)
+                platform_accounts.put_account(catalog, matched["id"], replacement)
                 added.append(matched["id"])
             else:
                 conflicts.append({
@@ -528,7 +468,7 @@ def merge_platform_accounts(
                     "incoming": copy.deepcopy(record),
                     "diff_fields": diff_fields(_comparable_account(matched), _comparable_account(record)),
                 })
-    return added, conflicts, selected_platforms
+    return added, conflicts
 
 
 def _collect_prerequisite_closure(seeds: list[dict], pool: dict[str, dict]) -> list[dict]:
@@ -710,17 +650,17 @@ def _apply_account_resolution(conflict: dict, decision: dict) -> list[str]:
         return []
     applied: list[str] = []
     incoming_platforms = conflict.get("incoming_platforms") or {}
-    local_store = load_platform_store()
-    for entry in conflict.get("accounts") or []:
-        if mode != "use_incoming" and entry["id"] not in ids and entry.get("incoming_id") not in ids:
-            continue
-        replacement = copy.deepcopy(entry["incoming"])
-        replacement["id"] = entry["id"]
-        platform_id = replacement.get("platform_id")
-        if platform_id and platform_id not in local_store["platforms"] and platform_id in incoming_platforms:
-            save_platform_entry(platform_id, incoming_platforms[platform_id])
-        save_account_entry(entry["id"], replacement)
-        applied.append(entry["id"])
+    with platform_accounts.edit() as catalog:
+        for entry in conflict.get("accounts") or []:
+            if mode != "use_incoming" and entry["id"] not in ids and entry.get("incoming_id") not in ids:
+                continue
+            replacement = copy.deepcopy(entry["incoming"])
+            replacement["id"] = entry["id"]
+            platform_id = replacement.get("platform_id")
+            if platform_id and platform_id not in catalog["platforms"] and platform_id in incoming_platforms:
+                platform_accounts.put_platform(catalog, platform_id, incoming_platforms[platform_id])
+            platform_accounts.put_account(catalog, entry["id"], replacement)
+            applied.append(entry["id"])
     return applied
 
 

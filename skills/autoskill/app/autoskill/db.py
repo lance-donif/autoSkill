@@ -1,4 +1,4 @@
-"""Machine-local run history and case index (SQLite, in workspace/.local).
+"""Machine-local workspace state in SQLite.
 
 Case JSON files in each project stay the single source of truth; the `cases`
 table is an index rebuilt from them, so an imported project shows up at once.
@@ -20,11 +20,14 @@ from .locking import named_lock
 
 WORKFLOW_RUN_INDEX = ("CREATE INDEX IF NOT EXISTS workflow_items_by_run ON workflow_items(run_id, sequence DESC) "
                       "WHERE run_id IS NOT NULL")
+SCHEMA_VERSION = 1
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS state_revision (
   id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL DEFAULT 0);
 INSERT OR IGNORE INTO state_revision(id,revision) VALUES(1,0);
+CREATE TABLE IF NOT EXISTS platform_account_catalog (
+  id INTEGER PRIMARY KEY CHECK(id = 1), payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL DEFAULT '',
   base_url TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
@@ -146,6 +149,10 @@ def _database_files(root: Path) -> tuple[Path, Path]:
     return database, database.with_name(database.name + "-wal")
 
 
+def database_path() -> Path:
+    return _database_files(paths.workspace())[0]
+
+
 def change_stamp(root: Path) -> tuple:
     """Observe commits and WAL checkpoints without opening a connection."""
     return tuple(file_changes.file_stamp(file) for file in _database_files(root))
@@ -172,6 +179,13 @@ def init() -> None:
         _initialize()
 
 
+def schema_version(connection: sqlite3.Connection) -> int:
+    version = connection.execute("PRAGMA user_version").fetchone()[0]
+    if version > SCHEMA_VERSION:
+        raise ValueError("数据目录使用更新的数据库版本，请先升级 autoSkill")
+    return version
+
+
 def install_state_triggers(connection) -> None:
     """Increment one committed workspace revision only for real business-row changes."""
     tables = [row[0] for row in connection.execute(
@@ -193,10 +207,12 @@ def install_state_triggers(connection) -> None:
 
 
 def _initialize() -> None:
-    fresh = not _database_files(paths.workspace())[0].exists()
+    from . import platform_accounts
+
+    fresh = not database_path().exists()
     with connect() as conn:
-        conn.executescript(SCHEMA)
-        conn.execute("BEGIN IMMEDIATE")  # Concurrent CLI/worker startups must not migrate the same column twice.
+        conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
+        version = schema_version(conn)
         columns = {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
         for name, definition in (("headed", "INTEGER NOT NULL DEFAULT 0"), ("claim_token", "TEXT NOT NULL DEFAULT ''"),
                                  ("force_login", "INTEGER NOT NULL DEFAULT 0"), ("session_id", "TEXT NOT NULL DEFAULT ''"),
@@ -233,6 +249,9 @@ def _initialize() -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS host_outbox_due ON host_outbox(lease_until) WHERE state = 'dispatching'")
         conn.execute("CREATE INDEX IF NOT EXISTS host_outbox_live ON host_outbox(host,created_at,id) WHERE state != 'delivered'")
         install_state_triggers(conn)
+        if version < 1:
+            platform_accounts.migrate(conn)
+            conn.execute("PRAGMA user_version = 1")
     if fresh:
         runtime_identity.note_new_database(paths.workspace())
 

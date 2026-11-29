@@ -1,16 +1,15 @@
-"""Plain-text shared platform and multi-account store under workspace/.local."""
+"""Shared platform and multi-account catalog in the workspace database."""
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import re
-from pathlib import Path
 
 from . import db, paths
-from .core import store
-from .locking import named_lock
 
 SCHEMA = 1
+DATABASE_VERSION = 1
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 AUTH_MODES = ("none", "account_password")
@@ -112,24 +111,67 @@ def _normalize_account(account_id: str, data: dict, platforms: dict, existing: d
     }
 
 
-def _read_raw(file: Path) -> dict:
-    if not file.is_file():
-        return _empty()
+def migrate(connection) -> None:
+    """Import the legacy catalog in the same transaction as its schema version."""
+    file = paths.platform_accounts_file()
     try:
         raw = json.loads(file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return _empty()
-    if not isinstance(raw, dict):
-        return _empty()
-    platforms = raw.get("platforms") if isinstance(raw.get("platforms"), dict) else {}
-    accounts = raw.get("accounts") if isinstance(raw.get("accounts"), dict) else {}
-    return {"schema": int(raw.get("schema") or SCHEMA), "platforms": platforms, "accounts": accounts}
+        if not isinstance(raw, dict):
+            raise ValueError
+        data = {**_empty(), **{key: raw[key] for key in ("schema", "platforms", "accounts") if key in raw}}
+        if not isinstance(data["platforms"], dict) or not isinstance(data["accounts"], dict):
+            raise ValueError
+        data["schema"] = int(data["schema"] or SCHEMA)
+    except FileNotFoundError:
+        return
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"无法迁移旧平台账号库，请检查文件：{file}") from None
+    _write(connection, data)
+
+
+@contextlib.contextmanager
+def _connection():
+    if db.database_path().is_file():
+        with db.connect() as connection:
+            if db.schema_version(connection) >= DATABASE_VERSION:
+                yield connection
+                return
+    db.init()
+    with db.connect() as connection:
+        yield connection
+
+
+def _read(connection) -> dict:
+    row = connection.execute("SELECT payload FROM platform_account_catalog WHERE id=1").fetchone()
+    return json.loads(row["payload"]) if row else _empty()
+
+
+def _write(connection, data: dict) -> None:
+    payload = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    connection.execute(
+        "INSERT INTO platform_account_catalog(id,payload) VALUES(1,?) "
+        "ON CONFLICT(id) DO UPDATE SET payload=excluded.payload WHERE payload != excluded.payload",
+        (payload,),
+    )
+
+
+@contextlib.contextmanager
+def edit():
+    """Keep each read, merge and write in one transaction across CLI and dashboard processes."""
+    with _connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        data = _read(connection)
+        yield data
+        if data != _empty() or connection.execute("SELECT 1 FROM platform_account_catalog WHERE id=1").fetchone():
+            _write(connection, data)
 
 
 def load() -> dict:
-    """Read the plain-text platform and account catalog without creating files."""
-    with named_lock("platform-accounts", "workspace"):
-        return copy.deepcopy(_read_raw(paths.platform_accounts_file()))
+    """Read shared accounts without initializing an unused workspace."""
+    if not db.database_path().is_file() and not paths.platform_accounts_file().is_file():
+        return _empty()
+    with _connection() as connection:
+        return _read(connection)
 
 
 def save(data: dict) -> dict:
@@ -141,9 +183,9 @@ def save(data: dict) -> dict:
         "platforms": copy.deepcopy(data.get("platforms") if isinstance(data.get("platforms"), dict) else {}),
         "accounts": copy.deepcopy(data.get("accounts") if isinstance(data.get("accounts"), dict) else {}),
     }
-    with named_lock("platform-accounts", "workspace"):
-        target = paths.local() / "platform-accounts.json"
-        store.write(target, normalized)
+    with _connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        _write(connection, normalized)
     return normalized
 
 
@@ -212,19 +254,20 @@ def list_platforms() -> list[dict]:
 
 
 def upsert_platform(platform_id: str, payload: dict) -> dict:
+    with edit() as data:
+        return put_platform(data, platform_id, payload)
+
+
+def put_platform(data: dict, platform_id: str, payload: dict) -> dict:
     identity = _validate_id(platform_id, "平台")
-    with named_lock("platform-accounts", "workspace"):
-        file = paths.local() / "platform-accounts.json"
-        data = _read_raw(file)
-        existing = data["platforms"].get(identity)
-        record = _normalize_platform(identity, payload, existing)
-        data["platforms"][identity] = record
-        # Keep cached platform_name synchronized on accounts belonging to this platform.
-        for account in data["accounts"].values():
-            if isinstance(account, dict) and account.get("platform_id") == identity:
-                account["platform_name"] = record["name"]
-        store.write(file, data)
-        return copy.deepcopy(record)
+    existing = data["platforms"].get(identity)
+    record = _normalize_platform(identity, payload, existing)
+    data["platforms"][identity] = record
+    # Keep cached platform_name synchronized on accounts belonging to this platform.
+    for account in data["accounts"].values():
+        if isinstance(account, dict) and account.get("platform_id") == identity:
+            account["platform_name"] = record["name"]
+    return copy.deepcopy(record)
 
 
 def get_account(account_id: str, *, include_password: bool = True) -> dict | None:
@@ -262,34 +305,32 @@ def list_accounts(*, include_password: bool = True, include_shared: bool = True)
 
 
 def upsert_account(account_id: str, payload: dict) -> dict:
+    with edit() as data:
+        return put_account(data, account_id, payload)
+
+
+def put_account(data: dict, account_id: str, payload: dict) -> dict:
     identity = _validate_id(account_id, "账号")
-    with named_lock("platform-accounts", "workspace"):
-        file = paths.local() / "platform-accounts.json"
-        data = _read_raw(file)
-        existing = data["accounts"].get(identity)
-        record = _normalize_account(identity, payload, data["platforms"], existing)
-        # Auto-register minimal platform stub when a new platform_id is supplied with platform_name.
-        pid = record.get("platform_id")
-        if pid and pid not in data["platforms"]:
-            data["platforms"][pid] = _normalize_platform(
-                pid,
-                {"name": record.get("platform_name") or pid, "auth_mode": "account_password"},
-            )
-        data["accounts"][identity] = record
-        store.write(file, data)
+    existing = data["accounts"].get(identity)
+    record = _normalize_account(identity, payload, data["platforms"], existing)
+    # Auto-register minimal platform stub when a new platform_id is supplied with platform_name.
+    pid = record.get("platform_id")
+    if pid and pid not in data["platforms"]:
+        data["platforms"][pid] = _normalize_platform(
+            pid,
+            {"name": record.get("platform_name") or pid, "auth_mode": "account_password"},
+        )
+    data["accounts"][identity] = record
     return copy.deepcopy(record)
 
 
 def delete_account(account_id: str) -> bool:
     identity = _validate_id(account_id, "账号")
-    with named_lock("platform-accounts", "workspace"):
-        file = paths.local() / "platform-accounts.json"
-        data = _read_raw(file)
-        existed = identity in data["accounts"]
-        if existed:
-            del data["accounts"][identity]
-            store.write(file, data)
-        return existed
+    with edit() as data:
+        if identity not in data["accounts"]:
+            return False
+        del data["accounts"][identity]
+        return True
 
 
 def resolve_accounts(account_ids: list[str], *, include_password: bool = False, include_shared: bool = False,

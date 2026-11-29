@@ -9,12 +9,13 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills/autoskill/app"))
 
-from autoskill import command_input, data_refs, data_runtime, data_store, data_transfer, db, paths, runtime_identity
+from autoskill import command_input, data_refs, data_runtime, data_store, data_transfer, db, paths, platform_accounts, runtime_identity
 
 
 class DataStoreTests(unittest.TestCase):
@@ -69,6 +70,56 @@ class DataStoreTests(unittest.TestCase):
         status = data_store.status()
         self.assertFalse(status["initialized"])
         self.assertFalse(self.root.exists())
+
+    def test_legacy_account_migration_rolls_back_then_imports_the_original_catalog_once(self):
+        with contextlib.closing(self.database(self.root)) as connection, connection:
+            connection.execute("CREATE TABLE old_history (id TEXT PRIMARY KEY)")
+            connection.execute("INSERT INTO old_history VALUES ('old-report')")
+        legacy = self.put(self.root, ".local/platform-accounts.json", b'{"accounts": [}')
+        with self.assertRaisesRegex(ValueError, "平台账号库"):
+            db.init()
+        self.assertEqual(db.one("PRAGMA user_version")["user_version"], 0)
+        self.assertIsNone(db.one("SELECT name FROM sqlite_master WHERE name='platform_account_catalog'"))
+        self.assertEqual(db.one("SELECT id FROM old_history")["id"], "old-report")
+
+        original = {"schema": 1, "platforms": {"sample": {"id": "sample", "name": "旧平台"}},
+                    "accounts": {"account": {"id": "account", "platform_id": "sample", "password": "fixture"}}}
+        legacy.write_text(json.dumps(original, ensure_ascii=False), encoding="utf-8")
+        before = legacy.read_bytes()
+        self.assertEqual(platform_accounts.load(), original)
+        self.assertEqual(db.one("PRAGMA user_version")["user_version"], db.SCHEMA_VERSION)
+        self.assertTrue(platform_accounts.delete_account("account"))
+        db.init()
+        self.assertIsNone(platform_accounts.get_account("account"))
+        self.assertEqual(legacy.read_bytes(), before)
+        self.assertEqual(db.one("SELECT id FROM old_history")["id"], "old-report")
+
+    def test_account_edits_are_atomic_and_restore_from_the_sqlite_backup(self):
+        self.assertEqual(platform_accounts.load()["accounts"], {})
+        self.assertFalse(self.root.exists())
+        platform_accounts.upsert_platform("shared", {"name": "共享"})
+
+        def create_account(index):
+            return platform_accounts.upsert_account(f"account-{index}", {"platform_id": "shared", "username": str(index)})["id"]
+
+        with ThreadPoolExecutor(max_workers=6) as workers:
+            ids = set(workers.map(create_account, range(12)))
+        prior = platform_accounts.load()
+        self.assertEqual(set(prior["accounts"]), ids)
+        revision = db.one("SELECT revision FROM state_revision")["revision"]
+        with self.assertRaisesRegex(ValueError, "rollback"), platform_accounts.edit() as edited:
+            platform_accounts.put_account(edited, "incomplete", {"username": "pending"})
+            raise ValueError("rollback")
+        self.assertEqual(platform_accounts.load(), prior)
+        self.assertEqual(db.one("SELECT revision FROM state_revision")["revision"], revision)
+        self.assertFalse(paths.platform_accounts_file().exists())
+
+        package = data_store.export_data(self.folder / "accounts.zip")
+        restored = self.folder / "restored"
+        data_store.import_data(package["archive"], restored)
+        with patch.dict(os.environ, {"AUTOSKILL_WORKSPACE": str(restored)}):
+            self.assertEqual(platform_accounts.load(), prior)
+            self.assertFalse(paths.platform_accounts_file().exists())
 
     def test_complete_copy_and_export_keep_history_and_map_to_this_copy(self):
         source = self.source()
