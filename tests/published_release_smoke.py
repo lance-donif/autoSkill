@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import io
 import json
 import os
 import platform
@@ -19,8 +20,10 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 REPOSITORY = "lance-donif/autoSkill"
+ROOT = Path(__file__).resolve().parents[1]
 TARGETS = {
     "windows-x64": ("autoSkill-Windows-x64-Offline.zip", "python/python.exe"),
+    "linux-x64": ("autoSkill-Linux-x64-Offline.zip", "python/bin/python3"),
     "linux-arm64": ("autoSkill-Linux-arm64-Offline.zip", "python/bin/python3"),
 }
 
@@ -38,6 +41,32 @@ def log(message):
 def digest(path):
     with path.open("rb") as reader:
         return hashlib.file_digest(reader, "sha256").hexdigest()
+
+
+def unpack(archive, root, target):
+    install = root / ("程序 (Offline)" if target == "windows-x64" else "bundle")
+    with zipfile.ZipFile(archive) as bundle:
+        entries = bundle.infolist()
+        for entry in entries:
+            require((install / entry.filename).resolve().is_relative_to(install), "ZIP contains a path outside the install directory")
+        bundle.extractall(install)
+        if os.name != "nt":
+            for entry in entries:
+                mode = (entry.external_attr >> 16) & 0o777
+                if mode:
+                    (install / entry.filename).chmod(mode)
+    return install, {"entries": len(entries), "unpacked_bytes": sum(entry.file_size for entry in entries)}
+
+
+def candidate(archive, root, target):
+    require(archive.name == TARGETS[target][0], "Archive filename does not match the requested target")
+    sources = runpy.run_path(str(ROOT / "scripts/publish-release.py"))
+    version = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["version"]
+    metadata = sources["describe_archive"](archive, version)
+    require(metadata["uv_lock_sha256"] == digest(ROOT / "uv.lock"), "The package was not built from this dependency lock")
+    install, contents = unpack(archive, root, target)
+    return install, {**contents, "tag": "v" + version, "archive_sha256": metadata["sha256"], "zip_bytes": metadata["bytes"],
+                     "zip_crc_ok": metadata["verification"]["zip_crc_ok"], "uv_lock_sha256": metadata["uv_lock_sha256"]}
 
 
 def download(root, target, requested_tag=None):
@@ -59,14 +88,10 @@ def download(root, target, requested_tag=None):
     with urlopen(archive["browser_download_url"], timeout=120) as response, path.open("xb") as output:
         shutil.copyfileobj(response, output, length=1024 * 1024)
     require(path.stat().st_size == archive["size"] and digest(path) == expected, "Downloaded archive differs from the published asset")
-    install = root / ("程序 (Offline)" if target == "windows-x64" else "bundle")
-    with zipfile.ZipFile(path) as bundle:
-        entries = bundle.infolist()
-        bundle.extractall(install)
+    install, contents = unpack(path, root, target)
     meta = json.loads((install / "package.json").read_text(encoding="utf-8"))
     require("v" + meta["version"] == tag, "Extracted package version differs from its release")
-    return install, {"tag": tag, "asset_id": archive["id"], "asset_sha256": expected, "zip_bytes": archive["size"],
-                     "entries": len(entries), "unpacked_bytes": sum(entry.file_size for entry in entries)}
+    return install, {**contents, "tag": tag, "asset_id": archive["id"], "asset_sha256": expected, "zip_bytes": archive["size"]}
 
 
 def workspace_env(data):
@@ -172,7 +197,28 @@ def verify_recovery(skill, data, database, receipt):
             "snapshot_sha256": frozen, "source_hash": recovered["source_hash"], "runs_and_results": before, "files": restored}
 
 
-def exercise(install, root, target):
+def verify_captcha_and_load(calls):
+    from PIL import Image, ImageDraw
+
+    from autoskill import captcha, load_testing, runner
+
+    image = Image.new("RGB", (120, 45), "white")
+    ImageDraw.Draw(image).text((8, 3), "1234", fill="black", font_size=24)
+    buffer = io.BytesIO()
+    image.save(buffer, "PNG")
+    require(captcha.solve(buffer.getvalue()) == "1234", "Packaged ONNX did not read the known image")
+
+    before = len(calls)
+    run = load_testing.enqueue("ticket-desk", ["TC-API-002"], mode="performance", concurrency=2, target_requests=2)
+    verdict = runner.execute(run["id"])
+    result = load_testing.get(run["id"])
+    require(verdict["status"] == "Pass" and result["engine"] == "locust" and result["metrics"]["request_count"] == 2,
+            f"Packaged Locust did not complete both requests: {verdict}")
+    require(calls[before:].count(("GET", "/api/me", 200)) == 2, "The local service did not receive exactly two passing load requests")
+    return {"captcha": "1234", "load": {"run_id": run["id"], "requests": 2}}
+
+
+def exercise(install, root, target, candidate_bundle=False):
     skill = install / "autoskill"
     data = root / "本地数据 (new)"
     require(Path(sys.executable).resolve() == (skill / "vendor" / target / TARGETS[target][1]).resolve(), "Expected the package's Python")
@@ -195,7 +241,7 @@ def exercise(install, root, target):
             empty_id, _ = completed(skill, data, "TC-UI-003", "--engine", "selenium")
             api_id, receipt = completed(skill, data, "TC-API-003", "--api-only")
             with contextlib.closing(sqlite3.connect(data / ".local" / "autoskill.db")) as database:
-                if target == "linux-arm64":
+                if target.startswith("linux"):
                     modes = database.execute("SELECT engine, headed FROM runs WHERE id IN (?,?)", (ui_id, empty_id))
                     require(set(modes) == {("playwright", 1), ("selenium", 1)}, "Both native UI runs must use the X display")
                 ui = execution_detail(database, ui_id, "TC-UI-002")
@@ -219,28 +265,29 @@ def exercise(install, root, target):
                 retry["api_requests_before_and_after"] = [requests_before, len(calls)]
                 with state.lock:
                     require(tickets == [(t["title"], t["priority"]) for t in state.tickets], "Report retry changed the fixture")
+            extra = verify_captcha_and_load(calls) if candidate_bundle else {}
         finally:
             site.shutdown()
             thread.join(timeout=5)
-    return {"system": platform.platform(), "runtime_files_verified": inventory["files"], "python": doctor["python"],
+    return {**extra, "system": platform.platform(), "runtime_files_verified": inventory["files"], "python": doctor["python"],
             "tools_in_bundle": {k: Path(doctor[k]).resolve().relative_to(vendor).as_posix() for k in ("chrome", "chromedriver", "agent_browser")},
             "browser_launch": doctor["browser_launch"], "playwright": {"run_id": ui_id, "title": "回放创建的工单", "displayed_priority": "高"},
             "selenium": {"run_id": empty_id, "empty_title_message": "请填写标题"},
             "api": {"run_id": api_id, "title": sent["title"], "priority": body["priority"], "status": response["status"]}, "retry": retry}
 
 
-def setup_arm64(install, data):
-    log("Configuring the extracted ARM64 package with setup-linux.sh")
+def setup_linux(install, data, target):
+    log("Configuring the extracted Linux package with setup-linux.sh")
     result = subprocess.run(["sh", str(install / "setup-linux.sh")], cwd=install, env=workspace_env(data), check=False,
                             capture_output=True, text=True, encoding="utf-8", timeout=60)
     require(result.returncode == 0, "ARM64 package setup failed: " + (result.stderr or result.stdout)[-2500:])
     setup = json.loads(result.stdout)
-    require(setup["ok"] and setup["platform"]["target"] == "linux-arm64", "Installer did not configure a native ARM64 runtime")
+    require(setup["ok"] and setup["platform"]["target"] == target, "Installer did not configure the expected native runtime")
     require(Path(setup["settings"]).resolve().is_relative_to(data), "Installer wrote settings outside the fresh workspace")
     pair = setup["browser_pair"]
-    vendor = (install / "autoskill/vendor/linux-arm64").resolve()
+    vendor = (install / "autoskill/vendor" / target).resolve()
     require(pair["ok"] and all(Path(pair[k]["path"]).resolve().is_relative_to(vendor) for k in ("chrome", "chromedriver")),
-            "Installer did not select the bundled ARM64 browser and driver")
+            "Installer did not select the bundled Linux browser and driver")
     return {"platform": setup["platform"]["target"], "machine": setup["platform"]["machine"], "distribution": setup["platform"]["distribution"],
             "chrome": pair["chrome"]["version"], "driver": pair["chromedriver"]["version"], "display": os.environ["DISPLAY"]}
 
@@ -248,18 +295,21 @@ def setup_arm64(install, data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", choices=TARGETS, default="windows-x64")
-    parser.add_argument("--release-tag", help="Install this published tag; the default uses the latest public release")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--release-tag", help="Install this published tag; the default uses the latest public release")
+    source.add_argument("--archive", type=Path, help="Install and verify a locally built offline ZIP")
     parser.add_argument("--work-dir", type=Path, help="Existing empty temporary directory owned by the runner")
     parser.add_argument("--exercise", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--receipt", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.exercise:
-        result = exercise(args.exercise.resolve(), args.receipt.resolve().parent, args.target)
+        result = exercise(args.exercise.resolve(), args.receipt.resolve().parent, args.target, candidate_bundle=args.archive is not None)
         args.receipt.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
         return
-    if args.target == "linux-arm64":
-        require(sys.platform == "linux" and platform.machine().lower() in ("aarch64", "arm64") and os.environ.get("DISPLAY"),
-                "The Linux ARM64 bundle requires its native runner and an X display")
+    if args.target.startswith("linux"):
+        machine = "aarch64" if args.target == "linux-arm64" else "x86_64"
+        require(sys.platform == "linux" and platform.machine().lower() == machine and os.environ.get("DISPLAY"),
+                "The Linux bundle requires its native runner and an X display")
     else:
         require(os.name == "nt" and platform.machine().lower() in ("amd64", "x86_64"), "The Windows x64 bundle requires its native runner")
     with contextlib.ExitStack() as stack:
@@ -267,12 +317,16 @@ def main():
                                                                                 ignore_cleanup_errors=True))
         root = Path(temp).resolve()
         require(root.is_dir() and not any(root.iterdir()), "The installation must start in an empty temporary directory")
-        install, artifact = download(root, args.target, args.release_tag)
-        setup = setup_arm64(install, root / "本地数据 (new)") if args.target == "linux-arm64" else None
+        install, artifact = candidate(args.archive, root, args.target) if args.archive else download(root, args.target, args.release_tag)
+        data = root / "本地数据 (new)"
+        setup = setup_linux(install, data, args.target) if args.target.startswith("linux") else None
         python = install / "autoskill/vendor" / args.target / TARGETS[args.target][1]
         receipt = root / "receipt.json"
-        subprocess.run([str(python), str(Path(__file__).resolve()), "--target", args.target, "--exercise", str(install), "--receipt", str(receipt)],
-                       cwd=root, check=True, timeout=600)
+        command = [str(python), str(Path(__file__).resolve()), "--target", args.target, "--exercise", str(install), "--receipt", str(receipt)]
+        if args.archive:
+            command.extend(("--archive", str(args.archive.resolve())))
+        env = {**workspace_env(data), "PYTHONPATH": str(install / "autoskill/app"), "PYTHONDONTWRITEBYTECODE": "1"}
+        subprocess.run(command, cwd=root, env=env, check=True, timeout=600)
         result = {"release": artifact, **json.loads(receipt.read_text(encoding="utf-8"))}
         if setup:
             result["setup"] = setup
@@ -280,8 +334,7 @@ def main():
         log(rendered)
         if os.environ.get("GITHUB_STEP_SUMMARY"):
             with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
-                title = "Linux ARM64" if args.target == "linux-arm64" else "Windows"
-                summary.write(f"## Published {title} ZIP acceptance\n\n```json\n" + rendered + "\n```\n")
+                summary.write(f"## {args.target} ZIP acceptance\n\n```json\n" + rendered + "\n```\n")
 
 
 if __name__ == "__main__":

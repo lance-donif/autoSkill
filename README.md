@@ -75,7 +75,7 @@ autoskill --session "订单测试" run-status <run_id> --brief
 
 ## 开发与验证
 
-需要 Python 3.12+、`requirements.txt`（Linux 为 `requirements-linux.txt`）、Node 22+ 以及 Chromium/ChromeDriver（通过 `AUTOSKILL_CHROMIUM`、`AUTOSKILL_CHROMEDRIVER`、`AUTOSKILL_AGENT_BROWSER` 指定）。维护约定与架构契约见仓库根目录 `CLAUDE.md` 与 `AGENTS.md`。
+需要 Python 3.12、uv、Node 22+ 以及 Chromium/ChromeDriver（通过 `AUTOSKILL_CHROMIUM`、`AUTOSKILL_CHROMEDRIVER`、`AUTOSKILL_AGENT_BROWSER` 指定）。运行 `uv sync --locked` 按 `uv.lock` 安装依赖，然后激活 `.venv`。维护约定与架构契约见仓库根目录 `CLAUDE.md` 与 `AGENTS.md`。
 
 ```bash
 python -m unittest discover -s tests -p "test_*.py"             # Python 回归测试

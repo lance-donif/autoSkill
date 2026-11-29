@@ -24,7 +24,7 @@ LOCALES = ("en-US.pak", "zh-CN.pak")
 CHROME_DROP = ("setup.exe", "elevation_service.exe", "elevated_tracing_service.exe", "notification_helper.exe",
                "chrome_proxy.exe", "chrome_pwa_launcher.exe", "chrome_wer.dll", "PrivacySandboxAttestationsPreloaded",
                "MEIPreload", "first_party_sets.db")
-SKIP_NAMES = {"__pycache__", "vendor", "workspace", ".local"}
+SKIP_NAMES = {"__pycache__", "workspace", ".local"}
 SKIP_SUFFIXES = {".pyc", ".pyo"}
 
 
@@ -47,7 +47,8 @@ def unzip(archive: Path, destination: Path) -> None:
 
 def copy_tree(source: Path, destination: Path) -> None:
     def ignore(folder, names):
-        return [n for n in names if n in SKIP_NAMES or Path(n).suffix in SKIP_SUFFIXES or (Path(folder) == source and n == "data")]
+        skipped = SKIP_NAMES | {"data", "vendor"} if Path(folder) == source else SKIP_NAMES
+        return [n for n in names if n in skipped or Path(n).suffix in SKIP_SUFFIXES]
 
     shutil.copytree(source, destination, ignore=ignore)
 
@@ -77,6 +78,8 @@ def write_package_manifest(output: Path) -> None:
 def check_sources(assets: Path) -> dict:
     """Every downloaded archive must still match the hash recorded when it was fetched."""
     recorded = json.loads((assets / "download-sources.json").read_text(encoding="utf-8"))
+    if recorded.get("uv_lock_sha256") != sha256(ROOT / "uv.lock"):
+        raise ValueError("Assets do not match uv.lock; fetch the wheels again")
     folders = {"python": "python", "chrome": "chrome", "chromedriver": "chromedriver", "agent_browser": "agent-browser"}
     if "agent_browser_native" in recorded["sources"]:
         folders["agent_browser_native"] = "agent-browser"
@@ -183,17 +186,18 @@ def plugin_check(output: Path) -> None:
         raise ValueError("Packaged DSH plugin cannot find the packaged runtime: " + (done.stderr.strip() or done.stdout.strip())[-400:])
 
 
-def _install_wheels(assets: Path, site: Path) -> list[dict]:
+def _install_wheels(assets: Path, site: Path, recorded_wheels: list[dict]) -> list[dict]:
     """Install sorted wheels before assembling browser assets."""
     wheels = []
-    for wheel in sorted((assets / "wheels").glob("*.whl")):
+    for entry in recorded_wheels:
+        wheel = assets / "wheels" / entry["file"]
         with zipfile.ZipFile(wheel) as archive:
             meta_name = next(n for n in archive.namelist() if n.endswith(".dist-info/METADATA"))
             meta = Parser().parsestr(archive.read(meta_name).decode("utf-8"))
         if "telemetry" in meta["Name"].lower():
             raise ValueError("Telemetry dependency found: " + meta["Name"])
         wheels.append({"name": meta["Name"], "version": meta["Version"], "license": meta.get("License-Expression") or meta.get("License", "")[:60],
-                       "file": wheel.name, "sha256": sha256(wheel)})
+                       "file": wheel.name, "sha256": entry["sha256"]})
         unzip(wheel, site)
     return wheels
 
@@ -251,6 +255,8 @@ def build(assets: Path, output: Path) -> dict:
     if output.is_relative_to(ROOT) or assets.is_relative_to(output):
         raise ValueError("Build outside the repository and outside the assets folder")
     recorded = check_sources(assets)
+    if recorded.get("target") != "windows-x64":
+        raise ValueError("Assets target does not match Windows x64")
     package = output / "autoskill"
     output.mkdir(parents=True)
     copy_tree(SKILL, package)
@@ -266,15 +272,14 @@ def build(assets: Path, output: Path) -> dict:
     vendor = package / "vendor" / "windows-x64"
     vendor.mkdir(parents=True)
 
-    # Python: the official embeddable build, pointed at our site-packages only.
-    unzip(assets / "python" / recorded["sources"]["python"]["file"], vendor / "python")
-    site = vendor / "python" / "Lib" / "site-packages"
-    site.mkdir(parents=True)
-    pth = next((vendor / "python").glob("python3*._pth"))
-    # The embeddable build ignores PYTHONPATH once a ._pth file exists, so the app folder is listed here,
-    # relative to python.exe: vendor/windows-x64/python -> ../../../app.
-    pth.write_text(f"{pth.stem}.zip\n.\nLib/site-packages\n../../../app\nimport site\n", encoding="ascii")
-    wheels = _install_wheels(assets, site)
+    with tarfile.open(assets / "python" / recorded["sources"]["python"]["file"]) as archive:
+        archive.extractall(vendor, filter="data")
+    python = vendor / "python"
+    site = python / "Lib" / "site-packages"
+    site.mkdir(parents=True, exist_ok=True)
+    # Keep the Windows runtime isolated from registry, user packages and PYTHONPATH.
+    (python / "python312._pth").write_text(".\nLib\nDLLs\nLib/site-packages\n../../../app\nimport site\n", encoding="ascii")
+    wheels = _install_wheels(assets, site, recorded["wheels"])
     prune_site_packages(site, "windows-x64")
     # Chrome for Testing and its matching driver.
     unzip(assets / "chrome" / recorded["sources"]["chrome"]["file"], vendor / "chrome")
@@ -302,7 +307,9 @@ def build(assets: Path, output: Path) -> dict:
     (vendor / "runtime-manifest.json").write_text(json.dumps({"files": files}, indent=1), encoding="utf-8")
     manifest = {
         "target": "Windows 10/11 x64", "autoskill": json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["version"],
-        "python": recorded["python_version"], "chrome_for_testing": recorded["chrome_version"],
+        "python": recorded["python_version"], "python_build": recorded["python_build"],
+        "python_distribution": "astral-sh/python-build-standalone", "uv_lock_sha256": recorded["uv_lock_sha256"],
+        "chrome_for_testing": recorded["chrome_version"],
         "chromedriver": recorded["chrome_version"], "agent_browser": recorded["agent_browser_version"],
         "wheels": wheels, "sources": recorded["sources"], "network_install": False, "telemetry": False, "auto_update": False,
         "runtime_files": len(files),

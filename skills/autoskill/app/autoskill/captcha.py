@@ -21,7 +21,7 @@ def _model():
         try:
             import onnxruntime
         except ImportError:
-            raise ValueError("验证码识别需要 onnxruntime、numpy、pillow（见 requirements.txt）；当前运行时里没有，请使用新版完整离线包") from None
+            raise ValueError("验证码识别需要 onnxruntime、numpy、pillow。请使用完整离线包") from None
         meta = json.loads((FOLDER / "captcha-ctc.json").read_text(encoding="utf-8"))
         options = onnxruntime.SessionOptions()
         options.log_severity_level = 3

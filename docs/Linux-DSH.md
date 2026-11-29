@@ -112,11 +112,10 @@ Restart=on-failure
 
 ## 从源码部署
 
-需要 Python 3.12+、Node >= 24.9、系统 Chromium 和匹配驱动。下面命令在联网准备阶段执行，日常技能命令不安装依赖：
+需要 Python 3.12、uv、Node >= 24.9、系统 Chromium 和匹配驱动。下面命令在联网准备阶段执行，日常技能命令直接使用已准备好的运行时。
 
 ```sh
-python3.12 -m venv .venv
-.venv/bin/python -m pip install -r requirements-linux.txt
+uv sync --locked --python python3.12
 npm install --prefix ../autoskill-linux-tools --offline=false @deepseek-ai/dsh@0.2.2-rc.1 pnpm@12.18.0 agent-browser@0.43.0
 ```
 

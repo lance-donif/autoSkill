@@ -232,7 +232,7 @@ def doctor(launch: bool = False) -> dict:
 
     from . import platforms
 
-    modules = ("playwright", "selenium", "httpx", "jsonschema", "openpyxl", "fastapi", "uvicorn")
+    modules = ("playwright", "selenium", "httpx", "jsonschema", "openpyxl", "starlette", "uvicorn")
     report = {
         "platform": platforms.system_info(),
         "bundled_runtime": paths.VENDOR.is_dir(),

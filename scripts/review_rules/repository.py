@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import json
 import re
+import tomllib
 from pathlib import Path
 
 
@@ -76,7 +77,7 @@ def _javascript_imports(root: Path) -> list[dict]:
     return findings
 
 
-def _versions_and_exports(root: Path) -> list[dict]:
+def _versions_and_exports(root: Path, project_version: str) -> list[dict]:
     package = json.loads((root / "package.json").read_text(encoding="utf-8"))
     path = "skills/autoskill/app/autoskill/__init__.py"
     tree = ast.parse((root / path).read_text(encoding="utf-8"))
@@ -85,6 +86,8 @@ def _versions_and_exports(root: Path) -> list[dict]:
     findings = []
     if len(versions) != 1 or ast.literal_eval(versions[0].value) != package.get("version"):
         findings.append(finding(path, versions[0].lineno if versions else 1, "Python 与插件包的发布版本不一致"))
+    if project_version != package.get("version"):
+        findings.append(finding("pyproject.toml", 1, "依赖锁与插件包的发布版本不一致"))
     for name, value in package.get("exports", {}).items():
         if isinstance(value, str) and not (root / value).is_file():
             findings.append(finding("package.json", 1, "包导出目标缺失：" + name + " → " + value))
@@ -132,23 +135,20 @@ def _validation_selections(root: Path) -> list[dict]:
     return findings
 
 
-def _dependency_pins(root: Path) -> list[dict]:
-    path = ".github/workflows/lint.yml"
-    source = (root / path).read_text(encoding="utf-8")
-    match = re.search(r"^\s*names\s*=\s*(\{[^\n]+\})", source, re.MULTILINE)
-    if match is None:
-        return []
-    names = ast.literal_eval(match[1])
-    lines = "\n".join(file.read_text(encoding="utf-8") for file in (root / "requirements.txt", root / "requirements-linux.txt")).splitlines()
+def _dependency_pins(dependencies: list[str]) -> list[dict]:
     findings = []
-    for name in sorted(names):
-        pins = [line for line in lines if re.match(re.escape(name) + r"(?:\[[^]]+\])?==[^\s;]+(?:\s*;.*)?$", line)]
-        if len(pins) != 1:
-            findings.append(finding(path, source.count("\n", 0, match.start()) + 1, "CI 契约依赖需要唯一项目版本锁定：" + name))
+    seen = set()
+    for dependency in dependencies:
+        pin = re.fullmatch(r"([\w.-]+)(?:\[[^]]+\])?==[^\s;*,<>=!~]+(?:\s*;.+)?", dependency)
+        name = re.sub(r"[-_.]+", "-", pin[1]).lower() if pin else ""
+        if not name or name in seen:
+            findings.append(finding("pyproject.toml", 1, "运行时依赖需要唯一的固定版本：" + dependency))
+        seen.add(name)
     return findings
 
 
 def run(root: Path) -> list[dict]:
     root = root.resolve()
-    return [*_python_imports(root), *_javascript_imports(root), *_versions_and_exports(root),
-            *_workflow_references(root), *_validation_selections(root), *_dependency_pins(root)]
+    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    return [*_python_imports(root), *_javascript_imports(root), *_versions_and_exports(root, project["version"]),
+            *_workflow_references(root), *_validation_selections(root), *_dependency_pins(project["dependencies"])]

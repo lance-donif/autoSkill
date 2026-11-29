@@ -61,6 +61,8 @@ class BrowserSelectionTests(unittest.TestCase):
             report = cli.doctor(launch=True)
         self.assertEqual(report["chrome"], self.system)
         pair.assert_called_once_with(self.bundled, self.driver)
+        self.assertTrue(report["modules"]["starlette"])
+        self.assertNotIn("fastapi", report["modules"])
         self.assertTrue(report["ok"], report)
 
     def test_explicit_setup_choice_survives_system_mode_and_repeated_setup(self):

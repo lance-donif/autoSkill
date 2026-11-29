@@ -4,7 +4,7 @@ Development and delivery guidance for agents working in this repository. You are
 
 ## Commands
 
-Run from checkout root. Development requires Python 3.12+ (CI and offline bundles pin Python 3.12), Node 22+ for the DSH plugin, and pinned dependencies (`requirements.txt` on Windows, `requirements-linux.txt` on Linux).
+Run from checkout root. Development requires Python 3.12, uv, and Node 22+ for the DSH plugin. Run `uv sync --locked` and activate `.venv` before testing. Native offline builds use the same `uv.lock` and pinned python-build-standalone 3.12.10 archives for all three targets.
 
 ```bash
 python -m unittest discover -s tests -p "test_*.py"
@@ -88,4 +88,4 @@ PRs, `main` pushes, and manual dispatches run `.github/workflows/lint.yml` (`ruf
 
 ## Releases
 
-Pushing a `v*` tag or dispatching `.github/workflows/release.yml` on `main` builds Windows x64, Linux x64, and Linux ARM64 offline archives, verifies ZIP/CRC/inventories, executes required Linux x64 browser/recorder/knowledge/native/load tests without skips, publishes all 3 ZIPs + validation log, and commits release evidence back to `main` (always `git pull --rebase` before pushing afterwards). Keep `package.json` and `skills/autoskill/app/autoskill/__init__.py` at the same version.
+Pushing a `v*` tag or dispatching `.github/workflows/release.yml` on `main` builds Windows x64, Linux x64, and Linux ARM64 offline archives, verifies ZIP/CRC/inventories, executes required Linux x64 browser/recorder/knowledge/native/load tests without skips, publishes all 3 ZIPs + validation log, and commits release evidence back to `main` (always `git pull --rebase` before pushing afterwards). Keep `package.json`, `pyproject.toml`, and `skills/autoskill/app/autoskill/__init__.py` at the same version and update `uv.lock`.

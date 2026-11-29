@@ -7,46 +7,13 @@ Every archive lands in its own directory and its SHA-256 is recorded.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import subprocess
-import sys
 import urllib.request
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-PYTHON = "3.12.10"
-AGENT_BROWSER = "0.43.0"
+from offline_assets import AGENT_BROWSER, PYTHON, PYTHON_BUILD, ROOT, fetch, fetch_locked_wheels, fetch_python
+
 CFT_INDEX = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json"
-
-
-def sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def fetch(url: str, target: Path) -> dict:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    source = target.with_name(target.name + ".source.json")
-    try:
-        cached = json.loads(source.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        cached = None
-    if isinstance(cached, dict) and cached.get("url") == url and target.is_file() and cached.get("sha256") == sha256(target):
-        return {"file": target.name, "url": url, "bytes": target.stat().st_size, "sha256": cached["sha256"]}
-    partial = target.with_name(target.name + ".part")
-    with urllib.request.urlopen(url, timeout=120) as response, partial.open("wb") as out:
-        while block := response.read(1 << 20):
-            out.write(block)
-    result = {"file": target.name, "url": url, "bytes": partial.stat().st_size, "sha256": sha256(partial)}
-    partial.replace(target)
-    source_partial = source.with_name(source.name + ".part")
-    source_partial.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    source_partial.replace(source)
-    return result
 
 
 def main() -> None:
@@ -59,15 +26,13 @@ def main() -> None:
         raise SystemExit("Keep assets outside the repository")
     assets.mkdir(parents=True, exist_ok=True)
 
-    with urllib.request.urlopen(CFT_INDEX, timeout=60) as response:
-        stable = json.load(response)["channels"]["Stable"]
-    version = args.chrome_version or stable["version"]
+    version = args.chrome_version
+    if not version:
+        with urllib.request.urlopen(CFT_INDEX, timeout=60) as response:
+            version = json.load(response)["channels"]["Stable"]["version"]
     base = f"https://storage.googleapis.com/chrome-for-testing-public/{version}/win64"
     sources = {
-        "python": fetch(
-            f"https://www.python.org/ftp/python/{PYTHON}/python-{PYTHON}-embed-amd64.zip",
-            assets / "python" / "python-embed.zip",
-        ),
+        "python": fetch_python(assets, "x86_64-pc-windows-msvc"),
         "chrome": fetch(f"{base}/chrome-win64.zip", assets / "chrome" / "chrome.zip"),
         "chromedriver": fetch(f"{base}/chromedriver-win64.zip", assets / "chromedriver" / "chromedriver.zip"),
         "agent_browser": fetch(
@@ -79,20 +44,16 @@ def main() -> None:
             assets / "agent-browser" / "agent-browser-native.tgz",
         ),
     }
-    wheels = assets / "wheels"
-    wheels.mkdir(exist_ok=True)
-    subprocess.run(
-        [sys.executable, "-m", "pip", "download", "--disable-pip-version-check", "--quiet",
-         "--dest", str(wheels), "--platform", "win_amd64", "--python-version", "3.12",
-         "--implementation", "cp", "--only-binary=:all:", "-r", str(ROOT / "requirements.txt")],
-        check=True,
-    )
+    lock_sha, wheels = fetch_locked_wheels(assets, "win32", "amd64", ("win_amd64",))
     manifest = {
+        "target": "windows-x64",
         "python_version": PYTHON,
+        "python_build": PYTHON_BUILD,
         "chrome_version": version,
         "agent_browser_version": AGENT_BROWSER,
         "sources": sources,
-        "wheels": [{"file": w.name, "bytes": w.stat().st_size, "sha256": sha256(w)} for w in sorted(wheels.glob("*.whl"))],
+        "uv_lock_sha256": lock_sha,
+        "wheels": wheels,
     }
     (assets / "download-sources.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     total = sum(s["bytes"] for s in sources.values()) + sum(w["bytes"] for w in manifest["wheels"])

@@ -104,7 +104,8 @@ class AgentPackageTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(name.encode())
             sources[name] = {"file": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
-        (self.assets / "download-sources.json").write_text(json.dumps({"sources": sources, "wheels": []}))
+        manifest = {"sources": sources, "wheels": [], "uv_lock_sha256": bundle.sha256(ROOT / "uv.lock")}
+        (self.assets / "download-sources.json").write_text(json.dumps(manifest))
         self.assertEqual(bundle.check_sources(self.assets)["sources"], sources)
         (self.assets / "agent-browser/agent_browser_native.tgz").write_bytes(b"changed native archive")
         with self.assertRaisesRegex(ValueError, "changed"):

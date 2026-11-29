@@ -1,0 +1,36 @@
+[project]
+name = "autoskill-runtime"
+version = "2.6.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "colorama==0.4.6",
+    "cryptography==50.0.0; sys_platform == 'linux'",
+    "h11==0.16.0",
+    "httpx[socks]==0.28.1",
+    "jsonschema==4.26.0",
+    "locust==2.47.0",
+    "numpy==2.0.2",
+    "onnxruntime==1.19.2",
+    "openpyxl==3.1.5",
+    "pillow==11.3.0",
+    "playwright==1.62.0",
+    "python-multipart==0.0.34",
+    "selenium==4.38.0",
+    "starlette==1.6.0",
+    "tzdata==2026.6",
+    "uvicorn==0.52.1",
+    "websockets==16.0",
+]
+
+[tool.uv]
+package = false
+environments = [
+    "sys_platform == 'win32' and platform_machine == 'AMD64'",
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "sys_platform == 'linux' and platform_machine == 'aarch64'",
+]
+required-environments = [
+    "sys_platform == 'win32' and platform_machine == 'AMD64'",
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "sys_platform == 'linux' and platform_machine == 'aarch64'",
+]

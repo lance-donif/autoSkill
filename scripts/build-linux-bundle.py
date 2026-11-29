@@ -38,16 +38,17 @@ def elf_check(path: Path, arch: str):
     path.chmod(path.stat().st_mode | 0o111)
 
 
-def _install_wheels(assets: Path, site: Path) -> list[dict]:
+def _install_wheels(assets: Path, site: Path, recorded_wheels: list[dict]) -> list[dict]:
     """Install sorted wheels before assembling browser assets."""
     wheels = []
-    for wheel in sorted((assets / "wheels").glob("*.whl")):
+    for entry in recorded_wheels:
+        wheel = assets / "wheels" / entry["file"]
         with zipfile.ZipFile(wheel) as archive:
             meta = Parser().parsestr(archive.read(next(n for n in archive.namelist() if n.endswith(".dist-info/METADATA"))).decode())
         if "telemetry" in meta["Name"].lower():
             raise ValueError("Telemetry dependency: " + meta["Name"])
         unzip(wheel, site)
-        wheels.append({"name": meta["Name"], "version": meta["Version"], "file": wheel.name, "sha256": common.sha256(wheel)})
+        wheels.append({"name": meta["Name"], "version": meta["Version"], "file": wheel.name, "sha256": entry["sha256"]})
     # pip wheel .data/purelib and .data/platlib trees belong in site-packages, not beside them.
     for data in list(site.glob("*.data")):
         for kind in ("purelib", "platlib"):
@@ -81,7 +82,7 @@ def build(assets: Path, output: Path, arch: str) -> dict:
         archive.extractall(vendor, filter="data")
     site = vendor / "python/lib/python3.12/site-packages"
     site.mkdir(parents=True, exist_ok=True)
-    wheels = _install_wheels(assets, site)
+    wheels = _install_wheels(assets, site, recorded["wheels"])
     common.prune_site_packages(site, target)
     cft = "linux-arm64" if arch == "arm64" else "linux64"
     for key in ("chrome", "chromedriver"):
@@ -105,7 +106,8 @@ def build(assets: Path, output: Path, arch: str) -> dict:
     files = {p.relative_to(vendor).as_posix(): common.sha256(p) for p in sorted(vendor.rglob("*")) if p.is_file()}
     (vendor / "runtime-manifest.json").write_text(json.dumps({"files": files}, indent=1) + "\n", encoding="utf-8")
     manifest = {"target": target, "autoskill": config["version"], "python": recorded["python_version"],
-                "python_distribution": "astral-sh/python-build-standalone", "chrome_for_testing": recorded["chrome_version"],
+                "python_build": recorded["python_build"], "python_distribution": "astral-sh/python-build-standalone",
+                "uv_lock_sha256": recorded["uv_lock_sha256"], "chrome_for_testing": recorded["chrome_version"],
                 "chromedriver": recorded["chrome_version"], "agent_browser": recorded["agent_browser_version"],
                 "wheels": wheels, "sources": recorded["sources"], "network_install": False, "telemetry": False, "auto_update": False,
                 "runtime_files": len(files), "system_dependencies_bundled": False, "glibc_minimum_runtime": "2.28",

@@ -114,10 +114,9 @@ class RepositoryRuleTests(unittest.TestCase):
             "skills/autoskill/app/autoskill/__init__.py": '__version__ = "1.2.3"\n',
             "skills/autoskill/app/autoskill/service.py": 'from . import support\n',
             "skills/autoskill/app/autoskill/support.py": 'VALUE = 1\n',
-            ".github/workflows/lint.yml": 'run: python tests/test_contract.py\nnames = {"httpx"}\n',
+            ".github/workflows/lint.yml": 'run: python tests/test_contract.py\n',
             "tests/test_contract.py": '"""Contract fixture."""\n',
-            "requirements.txt": 'httpx[socks]==0.28.1\n',
-            "requirements-linux.txt": '',
+            "pyproject.toml": '[project]\nversion = "1.2.3"\ndependencies = ["httpx[socks]==0.28.1"]\n',
         }
         for name, source in self.files.items():
             self.write(name, source)
@@ -135,15 +134,16 @@ class RepositoryRuleTests(unittest.TestCase):
         (self.root / "skills/autoskill/app/autoskill/support.py").unlink()
         self.write("package.json", '{"version":"9.9.9","exports":{".":"./plugin/index.mjs"}}')
         findings = repository.run(self.root)
-        self.assertEqual({item["path"] for item in findings}, {"plugin/index.mjs", "skills/autoskill/app/autoskill/service.py", "skills/autoskill/app/autoskill/__init__.py"})
+        self.assertEqual({item["path"] for item in findings}, {"plugin/index.mjs", "pyproject.toml",
+                         "skills/autoskill/app/autoskill/service.py", "skills/autoskill/app/autoskill/__init__.py"})
         self.assertTrue(all(item["line"] >= 1 for item in findings))
 
     def test_ci_references_and_unique_project_pins_are_checked(self):
         (self.root / "tests/test_contract.py").unlink()
-        self.write("requirements-linux.txt", 'httpx[socks]==0.28.1\n')
+        self.write("pyproject.toml", '[project]\nversion = "1.2.3"\ndependencies = ["httpx[socks]==0.28.1", "httpx==0.28.1"]\n')
         findings = repository.run(self.root)
         self.assertEqual(len(findings), 2)
-        self.assertTrue(all(item["path"] == ".github/workflows/lint.yml" for item in findings))
+        self.assertEqual({item["path"] for item in findings}, {".github/workflows/lint.yml", "pyproject.toml"})
 
     def test_named_ci_suite_must_resolve_to_present_tests(self):
         self.write("scripts/validate_review.py", 'PYTHON_SUITES = {"workflow": ["test_missing.py"]}\nNODE_SUITES = {}\n')

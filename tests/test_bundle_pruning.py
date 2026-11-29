@@ -21,6 +21,18 @@ class BundlePruning(unittest.TestCase):
         target.write_text(content, encoding="utf-8")
         return target
 
+    def test_skill_copy_keeps_dashboard_dependencies_separate_from_machine_vendor(self):
+        preact = self.file("source/app/ui/vendor/preact.js", "export const h = () => {}")
+        notice = self.file("source/app/ui/vendor/preact-LICENSE.txt", "MIT license")
+        self.file("source/vendor/windows-x64/python/python.exe")
+        self.file("source/data/private.json")
+        package = self.root / "package"
+        builder.copy_tree(self.root / "source", package)
+        self.assertEqual((package / "app/ui/vendor/preact.js").read_bytes(), preact.read_bytes())
+        self.assertEqual((package / "app/ui/vendor/preact-LICENSE.txt").read_bytes(), notice.read_bytes())
+        self.assertFalse((package / "vendor").exists())
+        self.assertFalse((package / "data").exists())
+
     def test_chrome_retains_chinese_english_browser_and_media_assets(self):
         self.file("locales/en-US.pak")
         self.file("locales/zh-CN.pak")

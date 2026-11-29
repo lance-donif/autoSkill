@@ -2,6 +2,7 @@
 import importlib.util
 import io
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,7 +15,8 @@ def fetchers():
     for platform in ("windows", "linux"):
         spec = importlib.util.spec_from_file_location("fetch_" + platform, ROOT / f"scripts/fetch-{platform}-assets.py")
         module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        with patch.object(sys, "path", [str(ROOT / "scripts"), *sys.path]):
+            spec.loader.exec_module(module)
         yield platform, module
 
 
@@ -23,7 +25,7 @@ class AssetCacheTests(unittest.TestCase):
         for platform, module in fetchers():
             with self.subTest(platform=platform), tempfile.TemporaryDirectory() as folder:
                 target = Path(folder) / "chrome.zip"
-                with patch.object(module.urllib.request, "urlopen", side_effect=[io.BytesIO(b"version one"), io.BytesIO(b"version two")]) as network:
+                with patch("urllib.request.urlopen", side_effect=[io.BytesIO(b"version one"), io.BytesIO(b"version two")]) as network:
                     first = module.fetch("https://example.invalid/v1/chrome.zip", target)
                     self.assertEqual(module.fetch(first["url"], target), first)
                     self.assertEqual(network.call_count, 1)
@@ -38,7 +40,7 @@ class AssetCacheTests(unittest.TestCase):
             with self.subTest(platform=platform), tempfile.TemporaryDirectory() as folder:
                 target = Path(folder) / "chrome.zip"
                 target.write_bytes(b"old untracked archive")
-                with patch.object(module.urllib.request, "urlopen", side_effect=[io.BytesIO(b"current"), io.BytesIO(b"current")]) as network:
+                with patch("urllib.request.urlopen", side_effect=[io.BytesIO(b"current"), io.BytesIO(b"current")]) as network:
                     expected = module.fetch("https://example.invalid/current/chrome.zip", target)
                     target.write_bytes(b"damaged")
                     repaired = module.fetch(expected["url"], target)
@@ -50,9 +52,9 @@ class AssetCacheTests(unittest.TestCase):
         for platform, module in fetchers():
             with self.subTest(platform=platform), tempfile.TemporaryDirectory() as folder:
                 target = Path(folder) / "chrome.zip"
-                with patch.object(module.urllib.request, "urlopen", return_value=io.BytesIO(b"old")):
+                with patch("urllib.request.urlopen", return_value=io.BytesIO(b"old")):
                     previous = module.fetch("https://example.invalid/old/chrome.zip", target)
-                with patch.object(module.urllib.request, "urlopen", side_effect=OSError("connection interrupted")):
+                with patch("urllib.request.urlopen", side_effect=OSError("connection interrupted")):
                     with self.assertRaises(OSError):
                         module.fetch("https://example.invalid/new/chrome.zip", target)
                     self.assertEqual(module.fetch(previous["url"], target), previous)
@@ -65,7 +67,7 @@ class AssetCacheTests(unittest.TestCase):
                 target = Path(folder) / "chrome.zip"
                 target.write_bytes(b"unknown")
                 target.with_name("chrome.zip.source.json").write_text("not json", encoding="utf-8")
-                with patch.object(module.urllib.request, "urlopen", return_value=io.BytesIO(b"current")) as network:
+                with patch("urllib.request.urlopen", return_value=io.BytesIO(b"current")) as network:
                     module.fetch("https://example.invalid/current/chrome.zip", target)
                 network.assert_called_once()
                 self.assertEqual(target.read_bytes(), b"current")
