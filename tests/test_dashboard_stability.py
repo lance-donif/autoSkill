@@ -230,7 +230,9 @@ class DashboardStabilityTests(unittest.TestCase):
     def test_static_preview_case_edit_folders_settings_and_overview(self):
         sample = self.open_static_preview("#/dashboard?range=all")
         nav = self.page.get_by_role("navigation", name="主导航", exact=True)
-        expect(nav.locator("a .label")).to_have_text(["总览", "测试用例", "执行记录", "定时任务", "数据管理"])
+        expect(nav.locator("a .label")).to_have_text(
+            ["总览", "用例与设计表", "知识库", "执行与压测", "定时巡检", "同步与数据"]
+        )
         cards = self.page.locator(".kpis .kpi")
         expect(cards).to_have_count(4)
         self.assertEqual(cards.locator(".kpi-label").evaluate_all("nodes => nodes.map(node => node.firstChild.textContent)"),
@@ -247,7 +249,7 @@ class DashboardStabilityTests(unittest.TestCase):
         expect(recent).to_be_visible()
         for phase in ("已结束", "阻塞"):
             expect(recent.get_by_text(phase, exact=True)).to_have_count(0)
-        nav.get_by_role("link", name="测试用例", exact=True).click()
+        nav.get_by_role("link", name="用例与设计表", exact=True).click()
         for case in sample["/cases"]["items"]:
             tree = sample["/projects/" + case["project_id"] + "/folders"]
             by_id = {item["id"]: item for item in tree["folders"]}
@@ -287,9 +289,10 @@ class DashboardStabilityTests(unittest.TestCase):
         settings.get_by_label("项目名称").fill(renamed)
         settings.get_by_role("button", name="保存", exact=True).click()
         expect(settings).to_be_hidden()
-        for name in ("执行记录", "定时任务", "数据管理", "测试用例"):
+        for name, heading in (("执行与压测", "执行记录"), ("定时巡检", "定时任务"),
+                              ("同步与数据", "数据管理"), ("用例与设计表", "测试用例")):
             nav.get_by_role("link", name=name, exact=True).click()
-            expect(self.page.locator("#view h1")).to_have_text(name)
+            expect(self.page.locator("#view h1")).to_have_text(heading)
         expect(self.page.get_by_role("button", name=edited, exact=True)).to_be_visible()
         expect(self.page.get_by_role("heading", name=renamed, exact=True)).to_be_visible()
         self.page.reload()

@@ -94,6 +94,8 @@ class LoadTarget(BaseHTTPRequestHandler):
 
 
 class DashboardWorkspace(unittest.TestCase):
+    role = "dev"
+
     @classmethod
     def setUpClass(cls):
         executable = paths.chrome()
@@ -139,7 +141,7 @@ class DashboardWorkspace(unittest.TestCase):
         self.origin = f"http://127.0.0.1:{port}"
         self.log = self.folder / "dashboard.log"
         with self.log.open("wb") as output:
-            self.process = subprocess.Popen([sys.executable, "-m", "autoskill", "dashboard", "--port", str(port), "--headless"],
+            self.process = subprocess.Popen([sys.executable, "-m", "autoskill", "dashboard", "--port", str(port), "--headless", "--role", self.role, "--host", "127.0.0.1"],
                                             env=os.environ.copy(), stdout=output, stderr=output)
         self.addCleanup(self.stop_process)
         self.client = httpx.Client(base_url=self.origin, trust_env=False, timeout=10)

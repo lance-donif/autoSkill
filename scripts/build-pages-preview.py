@@ -357,6 +357,7 @@ def render(root: Path, pages: dict, observed: dict | None) -> None:
     (output / "fixtures.json").write_text(bundle + "\n", encoding="utf-8")
 
     template = (ROOT / "skills/autoskill/app/ui/index.html").read_text(encoding="utf-8")
+    template = template.replace('<html ', '<html data-role="center" ', 1)
     template = template.replace('href="/css/', 'href="../skills/autoskill/app/ui/css/')
     importmap = json.dumps({"imports": {"../skills/autoskill/app/ui/js/pages/data.js": "./data-page.js",
                                          "../skills/autoskill/app/ui/js/pages/project-materials.js": "./materials-page.js"}}, separators=(",", ":"))

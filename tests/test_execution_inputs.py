@@ -70,6 +70,25 @@ class ExecutionInputTests(unittest.TestCase):
         for kind, filename in store.FILES.items():
             store.write(projects.path(self.pid) / "testcases" / filename, [case for case in cases if case["kind"] == kind])
 
+    def test_receipt_retries_a_transient_windows_sharing_violation(self):
+        destination = self.folder / "candidate.json"
+        execution_inputs.write_json(destination, {"revision": 1})
+        replace = Path.replace
+        error = PermissionError("receipt open in another reader")
+        error.winerror = 32
+
+        def replace_after_read_closes(temporary, file):
+            self.assertEqual(json.loads(destination.read_bytes()), {"revision": 1})
+            if attempt.call_count == 1:
+                raise error
+            return replace(temporary, file)
+
+        with patch.object(Path, "replace", autospec=True, side_effect=replace_after_read_closes) as attempt:
+            execution_inputs.write_json(destination, {"revision": 2})
+        self.assertEqual(attempt.call_count, 2)
+        self.assertEqual(json.loads(destination.read_bytes()), {"revision": 2})
+        self.assertEqual(list(self.folder.glob(".candidate.json.*.tmp")), [])
+
     def test_prepare_has_no_database_writes_and_enqueue_joins_callers_transaction(self):
         before = db.rows("SELECT * FROM projects")
         with patch.object(db, "connect", side_effect=AssertionError("Preparation must not touch SQLite")):

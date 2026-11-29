@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sys
+import time
 import uuid
 from contextvars import ContextVar
 from functools import lru_cache
@@ -60,9 +61,22 @@ def write_json(file: Path, value) -> None:
             stream.write(canonical(value))
             stream.flush()
             os.fsync(stream.fileno())
-        temporary.replace(file)
+        _replace_receipt(temporary, file)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _replace_receipt(temporary: Path, destination: Path) -> None:
+    deadline = time.monotonic() + 0.3
+    while True:
+        try:
+            temporary.replace(destination)
+            return
+        except PermissionError as error:
+            # An independent Windows reader may still have the previous receipt open.
+            if getattr(error, "winerror", None) not in (5, 32, 33) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.025)
 
 
 def _object(data: bytes) -> dict:

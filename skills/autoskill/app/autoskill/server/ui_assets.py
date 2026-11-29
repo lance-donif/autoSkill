@@ -77,6 +77,8 @@ def mount_ui(app: FastAPI, directory: Path) -> str | None:
     prefix = "/_ui/" + revision
     html = (directory / "index.html").read_text(encoding="utf-8")
     html = html.replace('href="/css/', f'href="{prefix}/css/').replace('src="/js/', f'src="{prefix}/js/')
+    if app.state.role == "center":
+        html = html.replace("<html ", '<html data-role="center" ', 1)
     embedded_html = html.replace("<html ", '<html data-embed="true" ', 1)
 
     @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)

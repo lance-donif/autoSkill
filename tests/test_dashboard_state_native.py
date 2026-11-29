@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT / 'skills/autoskill/app'))
 
 from test_data_dashboard import DataServer
 
-from autoskill import native_assets, native_run, paths, projects
+from autoskill import db, native_assets, native_run, paths, projects, runtime_identity
 
 
 class NativeStateDashboardTests(unittest.TestCase):
@@ -53,8 +53,8 @@ class NativeStateDashboardTests(unittest.TestCase):
         self.assertEqual(native_run.get(run['id'])['status'], expected)
         self.assertEqual(projects.cases(project['id']), [])
         service = DataServer(workspace)
-        self.addCleanup(service.close)
         self.addCleanup(self.wait_for_queue, workspace)
+        self.addCleanup(service.close)
         self.assertEqual(service.api('/summary?cycle=current')['runs']['total'], 1)
         context = self.browser.new_context(viewport={'width': 1440, 'height': 1000})
         self.addCleanup(context.close)
@@ -63,10 +63,13 @@ class NativeStateDashboardTests(unittest.TestCase):
 
     def wait_for_queue(self, workspace):
         deadline = time.monotonic() + 15
-        while (workspace / '.local/queue-worker.json').exists():
-            if time.monotonic() >= deadline:
-                self.fail('Isolated native queue did not finish before workspace cleanup')
+        while time.monotonic() < deadline:
+            active = any(run["pid"] != os.getpid() and runtime_identity.owns(run["pid"], run["owner_identity"])
+                         for run in db.rows("SELECT pid, owner_identity FROM runs WHERE pid IS NOT NULL"))
+            if not active and not (workspace / '.local/queue-worker.json').exists():
+                return
             time.sleep(0.05)
+        self.fail('Isolated native queue and report writers did not finish before workspace cleanup')
 
     def test_native_history_is_visible_without_any_ir_cases(self):
         service, page, run = self.native_fixture('import unittest\nclass Original(unittest.TestCase):\n def test_ok(self): self.assertTrue(True)\n', 'Pass')

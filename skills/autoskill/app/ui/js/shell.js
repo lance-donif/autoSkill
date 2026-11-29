@@ -1,25 +1,10 @@
 // The frame around every page: navigation, and the scope bar that says what the numbers below cover.
-import { h, icon, replace, api, attempt, route, scope, setScope, isDefaultScope, rangeText, href, RANGES, DEFAULT_RANGE, ENGINE } from './core.js';
+import { h, icon, api, attempt, route, scope, setScope, isDefaultScope, rangeText, RANGES, DEFAULT_RANGE, ENGINE } from './core.js';
 import { menuButton, menuItem, preferredEngine, setEngine, preferredHeaded, setHeaded } from './ui.js';
-import { preferenceDataId, setTheme } from './preferences.js';
+import { preferenceDataId } from './preferences.js';
+import { renderNavigation } from './navigation.js';
 import { updateLiveView } from './live-refresh.js';
 
-const NAV = [
-  ['dashboard', '总览', 'dashboard'],
-  ['cases', '测试用例', 'cases'],
-  ['runs', '执行记录', 'runs'],
-  ['schedules', '定时任务', 'clock'],
-  ['data', '数据管理', 'folder'],
-];
-const PAGE_LABELS = {
-  ...Object.fromEntries(NAV),
-  'project-materials': '项目资料',
-  'native-assets': '原生资产',
-  conversations: '多轮对话',
-  'load-tests': '压测',
-  diagnostics: '运行诊断',
-  'case-plans': '测试用例表',
-};
 export const state = { projects: [], allProjects: [], status: null, active: 0, online: true };
 
 let frameVersion = 0;
@@ -65,79 +50,14 @@ export async function refreshShell() {
   }
 }
 
-function theme() { return document.documentElement.dataset.theme || 'light'; }
 export function applyTheme(name) {
   document.documentElement.dataset.theme = name;
 }
 
-function closeNavigation(restoreFocus = false) {
-  const side = document.getElementById('side');
-  side.dataset.navOpen = 'false';
-  const toggle = side.querySelector('.nav-toggle');
-  toggle?.setAttribute('aria-expanded', 'false');
-  if (restoreFocus && toggle?.getClientRects().length) toggle.focus({ preventScroll: true });
-}
-
-function navigationLink([page, label, glyph]) {
-  return h('a', { href: href(page), title: label, 'aria-label': label, dataset: { page },
-    onClick: () => closeNavigation(true) }, icon(glyph), h('span', { class: 'label' }, label),
-  page === 'runs' && h('span', { class: 'count', title: '正在执行', hidden: true }));
-}
-
-function buildSide(side) {
-  const toggle = h('button', { class: 'nav-toggle btn', 'aria-expanded': 'false', 'aria-controls': 'side-panel',
-    onClick: () => {
-      const open = side.dataset.navOpen !== 'true';
-      side.dataset.navOpen = String(open);
-      toggle.setAttribute('aria-expanded', String(open));
-    } }, '功能导航', icon('chevron'));
-  replace(side,
-    h('div', { class: 'side-heading' },
-      h('a', { class: 'brand', href: href('dashboard'), 'aria-label': 'autoSkill 总览', onClick: () => closeNavigation(true) },
-        h('span', { class: 'brand-mark' }, icon('spark')),
-        h('span', { class: 'brand-name' }, 'autoSkill')),
-      toggle, h('span', { class: 'nav-location', 'aria-live': 'polite' })),
-    h('div', { class: 'side-panel', id: 'side-panel' },
-      h('nav', { class: 'nav', 'aria-label': '主导航' }, NAV.map(navigationLink)),
-      h('div', { class: 'side-foot' },
-        h('div', { class: 'line service-status', title: '连不上本机服务', hidden: true }, h('i', { class: 'dot off' }), h('span', { class: 'text' }, '服务已断开')),
-        h('button', { class: 'theme-toggle', title: '切换深浅色', onClick: async (event) => {
-          await attempt(() => setTheme(theme() === 'dark' ? 'light' : 'dark'), event.currentTarget);
-        } }))));
-  side.dataset.navOpen = 'false';
-  document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && side.dataset.navOpen === 'true') {
-      event.preventDefault();
-      closeNavigation(true);
-    }
-  });
-  document.addEventListener('pointerdown', (event) => {
-    if (side.dataset.navOpen === 'true' && !side.contains(event.target)) closeNavigation();
-  }, true);
-}
-
 export function renderSide() {
-  const side = document.getElementById('side');
-  if (!side.childElementCount) buildSide(side);
-  const { page } = route();
-  const current = ['native-runs', 'load-tests'].includes(page) ? 'runs' : page;
-  for (const link of side.querySelectorAll('nav a')) {
-    link.href = href(link.dataset.page);
-    if (link.dataset.page === current) link.setAttribute('aria-current', 'page');
-    else link.removeAttribute('aria-current');
-  }
-  side.querySelector('.brand').href = href('dashboard');
-  side.querySelector('.nav-location').textContent = '当前位置：' + (PAGE_LABELS[page === 'load-tests' ? page : current] || '总览');
-  const count = side.querySelector('.count');
-  count.hidden = !state.active;
-  count.textContent = String(state.active);
-  side.querySelector('.service-status').hidden = state.online;
-  const themeButton = side.querySelector('.theme-toggle');
-  const label = theme() === 'dark' ? '浅色' : '深色';
-  if (themeButton.getAttribute('aria-label') !== label) {
-    themeButton.setAttribute('aria-label', label);
-    replace(themeButton, icon(theme() === 'dark' ? 'sun' : 'moon'), h('span', { class: 'text' }, label));
-  }
+  const { page, id } = route();
+  const role = state.status?.role ?? document.documentElement.dataset.role;
+  renderNavigation({ page, id, center: role === 'center', active: state.active, online: state.online });
 }
 
 function projectText(s) {

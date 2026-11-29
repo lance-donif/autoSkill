@@ -47,7 +47,7 @@ PRs, `main` pushes, and manual dispatches run `.github/workflows/lint.yml` (`ruf
 ### CLI, bridge & state projection
 - `cli.py` emits one JSON object per invocation (exit 0: query/queued/pass; 1: failed sync run/assertion/`doctor`/`verify`; 2: command error/blocked run).
 - Restricted host sandboxes forward commands via `bridge.py` → `/api/bridge` with separate workspace, host session, browser session, and host session identity.
-- `task_state.py` projects lifecycle, phase, `case_outcome` (`pass` / `fail` / `not_run`), evidence validity, reports, and delivery consistently for CLI and dashboard (dispatcher loop 200 ms, dashboard poll 250 ms). Never turn a declared failure green by loosening its oracle.
+- `task_state.py` projects lifecycle, phase, `case_outcome` (`pass` / `fail` / `not_run`), evidence validity, reports, and delivery consistently for CLI and dashboard (dashboard uses server-sent events; the dispatcher checks scheduled deadlines and workspace changes). Never turn a declared failure green by loosening its oracle.
 
 ### Requirement design and delivery
 - **14-column Excel & `autoSkill交付/`**: `plan write` generates the 11-column internal sheet, public `delivery_excel` (`功能测试用例.xlsx` with risk priorities `P0`/`P1`/`P2`), and preserved `initial_excel` under `paths.case_skill()` (`.local/case-plans/...`). `deliverables.py` and `delivery_layout.py` deliver only finished workbooks and reports to `autoSkill交付/` (single-requirement at root; multiple requirements migrate into per-requirement subdirs), retain latest-only Excel, append `-2`/`-3` suffixes for same-minute `测试报告-` / `Bug清单-` collisions, detect Windows open locks (`code="file_in_use"`), and compare human edits (`manual_edit_conflict`) rather than silently overwriting.

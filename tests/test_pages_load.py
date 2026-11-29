@@ -142,7 +142,7 @@ class PagesLoadTests(PagesWorkspace):
                 run_id = "load-demo-" + mode
                 with self.subTest(width=width, mode=mode), self.session(width, mode):
                     self.open("runs?range=all")
-                    self.page.get_by_role("link", name="压测记录", exact=True).click()
+                    self.page.get_by_role("link", name="接口压测记录", exact=True).click()
                     tab_name = "压力测试" if mode == "stress" else "性能测试"
                     self.page.get_by_role("tab", name=tab_name, exact=True).click()
                     row = self.page.get_by_role("row").filter(has_text=run_id)

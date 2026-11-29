@@ -13,7 +13,8 @@ from playwright.sync_api import expect, sync_playwright
 ROOT = Path(__file__).resolve().parents[1]
 UI = ROOT / "skills/autoskill/app/ui"
 ORIGIN = "http://dashboard.test"
-MENUS = ("总览", "测试用例", "执行记录", "定时任务", "数据管理")
+MENUS = {"总览": "总览", "用例与设计表": "测试用例", "执行与压测": "执行记录",
+         "定时巡检": "定时任务", "同步与数据": "数据管理"}
 # Approved light and dark colours from e0b26b0, independent of the styles under test.
 PALETTES = {
     "light": {
@@ -75,6 +76,8 @@ class DashboardPaletteTests(unittest.TestCase):
             entry = self.fixtures.get(key + "?" + url.query, self.fixtures.get(key))
             if entry is None:
                 self.fail(f"Missing dashboard fixture: {url.path}")
+            if key == "/status":
+                entry = {**entry, "role": "center"}
             if key == "/projects":
                 # Exercise the real missing-credential banner without modifying the shared sample data.
                 entry = [{**entry[0], "missing_secrets": ["EXAMPLE_TOKEN"]}, *entry[1:]]
@@ -94,14 +97,14 @@ class DashboardPaletteTests(unittest.TestCase):
 
     def check_menus(self, page, palette, width):
         nav = page.get_by_role("navigation", name="主导航")
-        for label in MENUS:
+        for label, heading in MENUS.items():
             if width == 390:
                 toggle = page.get_by_role("button", name="功能导航")
                 expect(toggle).to_have_css("color", rgb("#e9e8e4"))
                 toggle.click()
             link = nav.get_by_role("link", name=label, exact=True)
             link.click()
-            expect(page.locator("#view h1")).to_have_text(label)
+            expect(page.locator("#view h1")).to_have_text(heading)
             active_link = page.locator(".nav a[aria-current=page]")
             expect(active_link).to_have_attribute("aria-label", label)
             expect(active_link).to_have_css("color", rgb("#ffffff"))
@@ -118,10 +121,10 @@ class DashboardPaletteTests(unittest.TestCase):
                 bars = page.locator(".chart-svg .col path").evaluate_all(
                     "(bars) => [...new Set(bars.map(bar => getComputedStyle(bar).fill))]")
                 self.assertCountEqual(bars, [rgb(colour) for colour in SERIES.values()])
-            elif label == "测试用例":
+            elif heading == "测试用例":
                 self.check_text(page.locator(".folder-item.selected").first, palette["active"], palette["selected"])
                 self.check_text(page.locator("#view .banner").filter(has_text="EXAMPLE_TOKEN"), *palette["warning"])
-            elif label == "执行记录":
+            elif heading == "执行记录":
                 for kind in ("pass", "fail", "idle"):
                     self.check_text(page.locator(f"#view .status.{kind}").first, *palette[kind])
             else:

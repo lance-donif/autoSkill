@@ -54,19 +54,25 @@ const ICONS = {
   api: 'M8 8l-4 4 4 4M16 8l4 4-4 4M13.5 5l-3 14',
   sliders: 'M4 6h10M18 6h2M4 12h2M10 12h10M4 18h8M16 18h4M14 4v4M6 10v4M12 16v4',
 };
-export function icon(name, cls = 'icon-svg') {
+export function iconShape(name, cls = 'icon-svg') {
+  const solid = ['play', 'runs', 'stop'].includes(name);
+  return {
+    attributes: {
+      viewBox: '0 0 24 24', fill: solid ? 'currentColor' : 'none', stroke: 'currentColor',
+      'stroke-width': solid ? '0' : '1.8', 'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+      'aria-hidden': 'true', class: cls,
+    },
+    path: ICONS[name] || ICONS.info,
+  };
+}
+
+export function icon(name, cls) {
+  const { attributes, path } = iconShape(name, cls);
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('fill', name === 'play' || name === 'runs' || name === 'stop' ? 'currentColor' : 'none');
-  svg.setAttribute('stroke', 'currentColor');
-  svg.setAttribute('stroke-width', name === 'play' || name === 'runs' || name === 'stop' ? '0' : '1.8');
-  svg.setAttribute('stroke-linecap', 'round');
-  svg.setAttribute('stroke-linejoin', 'round');
-  svg.setAttribute('aria-hidden', 'true');
-  svg.setAttribute('class', cls);
-  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-  path.setAttribute('d', ICONS[name] || ICONS.info);
-  svg.append(path);
+  for (const [key, value] of Object.entries(attributes)) svg.setAttribute(key, value);
+  const stroke = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  stroke.setAttribute('d', path);
+  svg.append(stroke);
   return svg;
 }
 

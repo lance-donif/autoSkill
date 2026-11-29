@@ -5,7 +5,7 @@ from test_load_dashboard import DashboardWorkspace
 
 from autoskill import builder, projects, runner
 
-MENU = ["总览", "测试用例", "执行记录", "定时任务", "数据管理"]
+MENU = {"总览": "总览", "用例与设计表": "测试用例", "知识库": "项目资料", "执行记录": "执行记录"}
 
 
 class NavigationDashboardTests(DashboardWorkspace):
@@ -76,9 +76,9 @@ class NavigationDashboardTests(DashboardWorkspace):
                 original = self.page.evaluate(measure)
                 self.assertGreater(original[1], 0)
                 nav = self.page.get_by_role("navigation", name="主导航")
-                for page_name in MENU[1:]:
+                for page_name, heading in list(MENU.items())[1:]:
                     nav.get_by_role("link", name=page_name, exact=True).click()
-                    expect(self.page.locator("#view h1")).to_have_text(page_name)
+                    expect(self.page.locator("#view h1")).to_have_text(heading)
                     self.assertEqual(self.page.evaluate(measure), [original[0], 0])
                     toggle.click()
                     self.assertEqual(self.page.evaluate(measure), original)
@@ -87,6 +87,7 @@ class NavigationDashboardTests(DashboardWorkspace):
         for width, embedded in ((390, False), (620, False), (390, True)):
             with self.subTest(width=width, embedded=embedded):
                 self.page.set_viewport_size({"width": width, "height": 500})
+                self.page.goto("about:blank")
                 self.page.goto(self.origin + ("/?embed=1" if embedded else "/") + "#/diagnostics")
                 expect(self.page.locator("#view h1")).to_have_text("运行诊断")
                 toggle = self.page.get_by_role("button", name="功能导航", exact=True)
@@ -105,18 +106,25 @@ class NavigationDashboardTests(DashboardWorkspace):
                     self.assertGreaterEqual(bounds["x"], 0)
                     self.assertLessEqual(bounds["x"] + bounds["width"], width)
                     self.assertLessEqual(bounds["y"] + bounds["height"], 500)
-                focused = nav.get_by_role("link", name="数据管理", exact=True).element_handle()
+                self.page.keyboard.press("Tab")
+                more = self.page.locator(".side-more > summary")
+                expect(more).to_be_focused()
+                more.press("Enter")
+                self.page.keyboard.press("Tab")
+                data = self.page.get_by_role("link", name="数据与同步", exact=True)
+                expect(data).to_be_focused()
+                focused = data.element_handle()
                 change_project_and_wait_for_ui(self, self.pid)
                 self.assertTrue(focused.evaluate("node => node.isConnected && node === document.activeElement"))
                 self.page.keyboard.press("Escape")
                 expect(toggle).to_be_focused()
                 expect(toggle).to_have_attribute("aria-expanded", "false")
                 toggle.press("Enter")
-                self.page.get_by_role("link", name="测试用例", exact=True).click()
+                self.page.get_by_role("link", name="用例与设计表", exact=True).click()
                 expect(self.page.locator("#view h1")).to_have_text("测试用例")
                 expect(toggle).to_be_focused()
                 expect(toggle).to_have_attribute("aria-expanded", "false")
-                expect(self.page.locator(".nav-location")).to_have_text("当前位置：测试用例")
+                expect(self.page.locator(".nav-location")).to_have_text("当前位置：用例与设计表")
                 self.assertLessEqual(self.page.evaluate("document.documentElement.scrollWidth"), width)
 
     def test_bookmarks_keep_parameters_and_only_offer_effective_scope_controls(self):
@@ -127,8 +135,8 @@ class NavigationDashboardTests(DashboardWorkspace):
                 expect(self.page.locator("#scope").get_by_role("button", name="筛选项目", exact=True)).to_have_count(0)
                 expect(self.page.locator("#scope").get_by_role("button", name="筛选时间范围", exact=True)).to_have_count(0)
                 self.assertEqual(self.page.evaluate("location.hash"), "#/" + route + "?" + query)
-                active = self.page.locator("nav a[aria-current='page']")
-                if route == "data":
+                active = self.page.locator("#side nav a[aria-current='page']")
+                if route in ("data", "project-materials"):
                     expect(active).to_have_attribute("data-page", route)
                 else:
                     expect(active).to_have_count(0)
@@ -147,7 +155,7 @@ class NavigationDashboardTests(DashboardWorkspace):
         expect(self.page.get_by_role("button", name="功能导航", exact=True)).not_to_be_visible()
         expect(self.page.get_by_role("button", name="筛选时间范围", exact=True)).to_be_visible()
         links = self.page.get_by_role("navigation", name="主导航").get_by_role("link")
-        self.assertEqual(links.evaluate_all("nodes => nodes.map(node => node.getAttribute('aria-label'))"), MENU)
+        self.assertEqual(links.evaluate_all("nodes => nodes.map(node => node.getAttribute('aria-label'))"), list(MENU))
 
     def test_scope_focus_and_date_draft_survive_external_revision(self):
         self.open("cases?range=all")
@@ -206,3 +214,31 @@ class NavigationDashboardTests(DashboardWorkspace):
                 self.assertLessEqual(geometry['document'], geometry['width'], geometry)
                 request.press("Enter")
                 self.assertTrue(request.locator('..').evaluate('node => node.open'))
+
+
+class CenterNavigationTests(DashboardWorkspace):
+    role = "center"
+
+    def test_center_navigation_works_before_status_and_keeps_equal_sections(self):
+        def hold_status(route):
+            self.addCleanup(route.abort)
+
+        self.page.route("**/api/status", hold_status)
+        self.open("dashboard?range=all")
+        main = self.page.get_by_role("navigation", name="主导航")
+        expect(main.get_by_role("link")).to_have_text(
+            ["总览", "用例与设计表", "知识库", "执行与压测", "定时巡检", "同步与数据"]
+        )
+        expect(self.page.locator(".side-more")).to_have_count(0)
+        main.get_by_role("link", name="用例与设计表", exact=True).click()
+        sections = self.page.get_by_role("navigation", name="子页面")
+        expect(sections.get_by_role("link", name="用例库", exact=True)).to_have_attribute("aria-current", "page")
+        sections.get_by_role("link", name="设计表", exact=True).click()
+        expect(self.page.locator("#view h1")).to_have_text("测试用例表")
+        expect(main.get_by_role("link", name="用例与设计表", exact=True)).to_have_attribute("aria-current", "page")
+        main.get_by_role("link", name="执行与压测", exact=True).click()
+        expect(sections.get_by_role("link", name="功能回归记录", exact=True)).to_have_attribute("aria-current", "page")
+        sections.get_by_role("link", name="接口压测记录", exact=True).click()
+        expect(self.page.locator("#view h1")).to_have_text("压测记录")
+        expect(sections.get_by_role("link", name="接口压测记录", exact=True)).to_have_attribute("aria-current", "page")
+        expect(main.get_by_role("link", name="执行与压测", exact=True)).to_have_attribute("aria-current", "page")
