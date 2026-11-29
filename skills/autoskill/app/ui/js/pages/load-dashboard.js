@@ -277,7 +277,7 @@ function createLoadRenderer(aggregate) {
       node.append(mark);
     }
   }
-  function chart(id, model) {
+  function chart(id, model, expanded) {
     const [name, xTitle, yTitle] = charts[id];
     const series = model.graphs[id];
     const panel = section(name, null);
@@ -291,12 +291,17 @@ function createLoadRenderer(aggregate) {
       return element('li', {}, swatch, seriesLabel(id, group.label));
     }));
     const details = element('details', { class: 'more' }, element('summary', {}, '查看图表数据'));
-    details.addEventListener('toggle', function showData() {
-      if (!details.open) return;
+    let populated = false;
+    const showData = () => {
+      if (!details.open) { expanded?.delete(id); return; }
+      expanded?.add(id);
+      if (populated) return;
       const rows = series.flatMap((group) => group.data.map(([x, y]) => [seriesLabel(id, group.label), frame.formatX(x), format(y)]));
       details.append(table(name + '数据', ['系列', xTitle, yTitle], rows));
-      details.removeEventListener('toggle', showData);
-    });
+      populated = true;
+    };
+    details.addEventListener('toggle', showData);
+    if (expanded?.has(id)) { details.open = true; showData(); }
     panel.append(frame.node, legend, details);
     return panel;
   }
@@ -304,7 +309,7 @@ function createLoadRenderer(aggregate) {
     const model = aggregate(run, options);
     const stress = run.load?.mode === 'stress';
     const order = stress ? ['threads', 'tps', 'codes', 'percentiles', 'scatter'] : ['mean', 'percentiles', 'tps', 'threads', 'distribution'];
-    const graphs = element('div', { class: 'load-chart-panels' }, order.map((id) => chart(id, model)));
+    const graphs = element('div', { class: 'load-chart-panels' }, order.map((id) => chart(id, model, options.expanded)));
     const tables = summaries(model);
     const report = run.load_report;
     const partial = report?.samples_partial ? element('p', { class: 'banner' },

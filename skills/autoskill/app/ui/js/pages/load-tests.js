@@ -1,10 +1,11 @@
 // Configure concurrent runs of existing cases, then inspect each retained execution and its metrics.
+import { Component, h as v } from '../../vendor/preact-10.29.1.js';
 import { h, icon, replace, api, scope, scopeQuery, go, href, route, attempt, toast,
   fmtTime, fmtNumber, refresh, live } from '../core.js';
-import { drawer, closeOverlay, empty, errorState } from '../ui.js';
-import { updateLiveView } from '../live-refresh.js';
+import { drawer, closeOverlay, empty } from '../ui.js';
+import { Glyph, NativeRegion } from '../ui-components.js';
 import { returnToRuns } from './run-actions.js';
-import { reportControls, reportVerdict } from './report-controls.js';
+import { reportDownloadNotice, reportVerdict } from './report-controls.js';
 import { downloadRunHtml } from './run-export.js';
 import { renderLoadDashboard, loadDashboardScript } from './load-dashboard.js';
 
@@ -183,19 +184,6 @@ function casePicker(options, picked, update) {
   return box;
 }
 
-export async function render(view, { id }) {
-  if (id) await report(view, id);
-  else await history(view);
-}
-
-export function commit(view, fresh, { quiet }) {
-  if (quiet) return updateLiveView(view, fresh);
-  const focus = document.activeElement;
-  const keepFocus = view.contains(focus) && focus.matches('[role="tab"], [data-load-stage]');
-  view.replaceChildren(...fresh.childNodes);
-  if (keepFocus) document.getElementById(focus.id)?.focus({ preventScroll: true });
-}
-
 function loadConfig(config = {}) {
   if (modeOf(config.mode) === 'stress') {
     return [`并发 ${config.initial_concurrency} → ${config.max_concurrency}`, `每阶段增加 ${config.step_concurrency}`, `每阶段 ${config.step_duration_seconds} 秒`].join(' · ');
@@ -204,86 +192,187 @@ function loadConfig(config = {}) {
     config.target_requests && `目标 ${fmtNumber(config.target_requests)} 次`].filter(Boolean).join(' · ');
 }
 
-async function history(view) {
-  const mode = modeOf(route().params.get('mode'));
-  const offset = Math.max(0, Number(route().params.get('offset')) || 0);
-  let data;
-  try { data = await api('/load-tests' + scopeQuery({ mode, limit: PAGE, offset, include_metrics: 'false' })); }
-  catch (error) { replace(view, h('section', { class: 'card' }, errorState(error, refresh))); return; }
-  const start = () => openLoadTest([], { mode });
-  const tabs = modeTabs('load-history', mode, (next) => go('load-tests', { mode: next }));
+export async function readView({ id }) {
+  const { params } = route();
+  if (id) {
+    const run = await api('/load-tests/' + encodeURIComponent(id));
+    if (active(run)) live.until = Date.now() + 8000;
+    return { run, params, chartVersion: JSON.stringify([run.load?.mode, run.load_report]) };
+  }
+  const mode = modeOf(params.get('mode'));
+  const offset = Math.max(0, Number(params.get('offset')) || 0);
+  const data = await api('/load-tests' + scopeQuery({ mode, limit: PAGE, offset, include_metrics: 'false' }));
+  return { data, mode, offset };
+}
+
+function Verdict({ run }) {
+  const version = JSON.stringify([run.status, run.state?.outcome, run.failed, run.blocked,
+    run.total, run.passed, run.not_run]);
+  return v(NativeRegion, { tag: 'span', class: 'native-inline', version, build: () => reportVerdict(run) });
+}
+
+function HistoryTabs({ current }) {
+  const modes = Object.keys(MODES);
+  const choose = (mode) => { if (mode !== current) go('load-tests', { mode }); };
+  const keyPress = (event) => {
+    const index = modes.indexOf(event.currentTarget.value);
+    const next = { ArrowLeft: 1 - index, ArrowRight: 1 - index, Home: 0, End: 1 }[event.key];
+    if (next == null) return;
+    event.preventDefault();
+    event.currentTarget.parentElement.children[next].focus();
+    choose(modes[next]);
+  };
+  return v('div', { class: 'seg load-mode-tabs', role: 'tablist', 'aria-label': '测试模式' },
+    modes.map((mode) => v('button', {
+      key: mode, type: 'button', role: 'tab', id: 'load-history-' + mode, value: mode, 'aria-controls': 'load-history-panel',
+      'aria-selected': String(mode === current), tabIndex: mode === current ? 0 : -1,
+      onClick: () => choose(mode), onKeyDown: keyPress,
+    }, MODES[mode])));
+}
+
+function HistoryRows({ items, mode, offset }) {
   const name = MODES[mode] + '记录';
-  const rows = data.items.map((run) => {
+  if (!items.length) return v(NativeRegion, { version: name, build: () => empty({ glyph: 'sliders', title: '还没有' + name }) });
+  const rows = items.map((run) => {
     const link = href('load-tests/' + run.id, { offset: offset || null });
-    return h('tr', {}, h('td', {}, reportVerdict(run)),
-      h('td', {}, h('a', { class: 'title', href: link }, run.project_name), h('div', { class: 'sub mono' }, run.id)),
-      h('td', {}, loadConfig(run.load)), h('td', { class: 'num' }, fmtTime(run.created_at)),
-      h('td', { class: 'actions' }, h('a', { class: 'btn sm', href: link }, '查看结果')));
+    return v('tr', { key: run.id }, v('td', null, v(Verdict, { run })),
+      v('td', null, v('a', { class: 'title', href: link }, run.project_name), v('div', { class: 'sub mono' }, run.id)),
+      v('td', null, loadConfig(run.load)), v('td', { class: 'num' }, fmtTime(run.created_at)),
+      v('td', { class: 'actions' }, v('a', { class: 'btn sm', href: link }, '查看结果')));
   });
-  const body = rows.length ? h('div', { class: 'load-table-wrap' }, h('table', { class: 'table', 'aria-label': name },
-    h('thead', {}, h('tr', {}, ['状态', '项目', '配置', '创建时间', ''].map((text) => h('th', {}, text)))), h('tbody', {}, rows)))
-    : empty({ glyph: 'sliders', title: '还没有' + name });
+  return v('div', { class: 'load-table-wrap' }, v('table', { class: 'table', 'aria-label': name },
+    v('thead', null, v('tr', null, ['状态', '项目', '配置', '创建时间', ''].map((text) => v('th', { key: text }, text)))),
+    v('tbody', null, rows)));
+}
+
+function LoadHistory({ data, mode, offset }) {
   const page = (target) => go('load-tests', { mode, offset: target || null });
-  replace(view, h('div', { class: 'page-head' }, h('h1', { class: 'grow' }, '压测记录'),
-    h('button', { class: 'btn primary', onClick: start }, icon('plus'), '新建压测')),
-  tabs, h('section', { class: 'card', role: 'tabpanel', id: 'load-history-panel', 'aria-labelledby': 'load-history-' + mode }, body,
-    data.total > PAGE && h('div', { class: 'row pager' }, h('span', { class: 'sub num' }, `${offset + 1}–${Math.min(offset + PAGE, data.total)} / ${data.total}`),
-      h('button', { class: 'btn sm', disabled: offset === 0, onClick: () => page(Math.max(0, offset - PAGE)) }, '上一页'),
-      h('button', { class: 'btn sm', disabled: offset + PAGE >= data.total, onClick: () => page(offset + PAGE) }, '下一页'))));
+  return [
+    v('div', { class: 'page-head' }, v('h1', { class: 'grow' }, '压测记录'),
+      v('button', { class: 'btn primary', onClick: () => openLoadTest([], { mode }) }, v(Glyph, { name: 'plus' }), '新建压测')),
+    v(HistoryTabs, { current: mode }),
+    v('section', { class: 'card', role: 'tabpanel', id: 'load-history-panel', 'aria-labelledby': 'load-history-' + mode },
+      v(HistoryRows, { items: data.items, mode, offset }),
+      data.total > PAGE && v('div', { class: 'row pager' }, v('span', { class: 'sub num' }, `${offset + 1}–${Math.min(offset + PAGE, data.total)} / ${data.total}`),
+        v('button', { class: 'btn sm', disabled: offset === 0, onClick: () => page(Math.max(0, offset - PAGE)) }, '上一页'),
+        v('button', { class: 'btn sm', disabled: offset + PAGE >= data.total, onClick: () => page(offset + PAGE) }, '下一页'))),
+  ];
 }
 
-function stageControl(run, current, change) {
-  const stages = run.load_report?.stages || [];
-  const selected = stages.some((entry) => String(entry.index) === current) ? current : '';
-  const select = h('select', { class: 'select', id: 'load-report-stage', 'data-load-stage': '', onChange: (event) => change(event.currentTarget.value) },
-    h('option', { value: '' }, '全部阶段'), stages.map((stage) =>
-      h('option', { value: String(stage.index), selected: String(stage.index) === selected }, `第 ${stage.index} 阶段`)));
-  select.value = selected;
-  select.selectedOptions[0].defaultSelected = true;
-  return { selected, control: h('div', { class: 'field load-stage-field' }, h('label', { for: select.id }, '阶段'), select) };
-}
-
-function reportBody(run, { offline = false, cancel } = {}) {
+function reportInfo(run, params) {
   const config = run.load || {};
   const mode = modeOf(config.mode);
-  const params = route().params;
-  const stage = mode === 'stress' ? stageControl(run, params.get('stage'), (value) => {
-    go('load-tests/' + run.id, { ...Object.fromEntries(params), stage: value || null });
-  }) : null;
-  const restart = () => openLoadTest([{ project_id: run.project_id, case_ids: run.case_ids }], config);
   const project = (run.project_name || run.project_id).replace(/ · 浏览器模拟$/, '');
-  const title = `${project} · ${MODES[mode]}`;
   const driver = config.driver === 'locust' || run.engine === 'locust' ? 'Locust' : '';
   const source = run.simulated || run.load_report?.simulated ? '浏览器模拟' : driver;
-  const charts = h('div', { 'data-load-dashboard': '' });
-  if (!offline) charts.append(renderLoadDashboard(run, { stage: stage?.selected }));
-  return h(offline ? 'main' : 'div', { class: 'stack report-document load-report' },
-    h('div', { class: 'page-head' }, h('div', { class: 'grow report-heading' }, h('h1', {}, title),
-      h('div', { class: 'row wrap' }, reportVerdict(run),
-        h('p', { class: 'sub', title: run.load_report?.clock }, [loadConfig(config), fmtTime(run.created_at), source].filter(Boolean).join(' · ')))),
-    !offline && (active(run) ? cancel : h('button', { class: 'btn', onClick: restart }, icon('reset'), '再次压测')),
-    !offline && reportControls(() => downloadRunHtml(run, reportBody(run, { offline: true }), {
-      loadDashboard: { script: loadDashboardScript(), data: { load: { mode }, load_report: run.load_report } },
-    }))),
-    run.reason && h('p', { class: 'banner', role: 'status' }, run.reason),
-    run.done > 0 && !run.load_report?.samples?.length && h('p', { class: 'sub' },
-      `已完成 ${fmtNumber(run.done)} 条执行记录，本次未留存可用于统计的目标样本。`),
-    stage?.control, charts);
+  const context = [loadConfig(config), fmtTime(run.created_at), source].filter(Boolean).join(' · ');
+  const stageOptions = mode === 'stress' ? run.load_report?.stages || [] : [];
+  const value = params.get('stage') || '';
+  const stage = stageOptions.some((item) => String(item.index) === value) ? value : '';
+  return { mode, stage, stageOptions, context, title: `${project} · ${MODES[mode]}` };
 }
 
-async function report(view, id) {
-  let run;
-  try { run = await api('/load-tests/' + encodeURIComponent(id)); }
-  catch (error) { replace(view, h('section', { class: 'card' }, errorState(error, refresh))); return; }
-  if (active(run)) live.until = Date.now() + 8000;
-  const cancel = h('button', { class: 'btn danger', disabled: !!run.cancel, onClick: async () => {
-    if (await attempt(() => api(`/load-tests/${encodeURIComponent(id)}/cancel`, { method: 'POST', body: {} }), cancel)) {
-      live.until = Date.now() + 8000;
-      refresh();
-    }
-  } }, icon('stop'), run.cancel ? '正在停止' : '停止压测');
-  const params = route().params;
-  const fromHistory = /^#\/runs(?:\?|$)/.test(params.get('return') || '');
-  const back = fromHistory ? returnToRuns() : href('load-tests', { mode: modeOf(run.load?.mode), offset: params.get('offset') || null });
-  replace(view, h('a', { class: 'back', href: back }, icon('right'), fromHistory ? '返回执行记录' : '压测记录'), reportBody(run, { cancel }));
+const noSamples = (run) => run.done > 0 && !run.load_report?.samples?.length
+  ? `已完成 ${fmtNumber(run.done)} 条执行记录，本次未留存可用于统计的目标样本。` : null;
+
+function offlineReport(run, info) {
+  const stage = h('select', { class: 'select', id: 'load-report-stage', 'data-load-stage': '' },
+    h('option', { value: '', selected: !info.stage }, '全部阶段'), info.stageOptions.map((item) =>
+      h('option', { value: String(item.index), selected: String(item.index) === info.stage }, `第 ${item.index} 阶段`)));
+  stage.value = info.stage;
+  stage.selectedOptions[0].defaultSelected = true;
+  return h('main', { class: 'stack report-document load-report' },
+    h('div', { class: 'page-head' }, h('div', { class: 'grow report-heading' }, h('h1', {}, info.title),
+      h('div', { class: 'row wrap' }, reportVerdict(run), h('p', { class: 'sub', title: run.load_report?.clock }, info.context)))),
+    run.reason && h('p', { class: 'banner', role: 'status' }, run.reason),
+    noSamples(run) && h('p', { class: 'sub' }, noSamples(run)),
+    info.mode === 'stress' && h('div', { class: 'field load-stage-field' }, h('label', { for: stage.id }, '阶段'), stage),
+    h('div', { 'data-load-dashboard': '' }));
+}
+
+class LoadCharts extends Component {
+  expanded = new Set();
+
+  mount = (host) => {
+    this.host = host;
+    if (host) this.draw();
+  };
+
+  componentDidUpdate(previous) {
+    if (previous.version !== this.props.version) this.draw();
+  }
+
+  draw() {
+    const { run, stage } = this.props;
+    replace(this.host, renderLoadDashboard(run, { stage, expanded: this.expanded }));
+  }
+
+  render() { return v('div', { 'data-load-dashboard': '', ref: this.mount }); }
+}
+
+function chooseStage(run, params, event) {
+  go('load-tests/' + run.id, { ...Object.fromEntries(params), stage: event.currentTarget.value || null });
+}
+
+class LoadReport extends Component {
+  state = { stopping: false, exporting: false };
+
+  stop = async () => {
+    const { run } = this.props;
+    if (this.state.stopping || run.cancel) return;
+    this.setState({ stopping: true });
+    try {
+      if (await attempt(() => api(`/load-tests/${encodeURIComponent(run.id)}/cancel`, { method: 'POST', body: {} }))) {
+        live.until = Date.now() + 8000;
+        refresh();
+      }
+    } finally { this.setState({ stopping: false }); }
+  };
+
+  export = async () => {
+    if (this.state.exporting) return;
+    const { run, params } = this.props;
+    const info = reportInfo(run, params);
+    this.setState({ exporting: true });
+    try {
+      const result = await attempt(() => downloadRunHtml(run, offlineReport(run, info), {
+        loadDashboard: { script: loadDashboardScript(), data: { load: { mode: info.mode }, load_report: run.load_report } },
+      }));
+      reportDownloadNotice(result);
+    } finally { this.setState({ exporting: false }); }
+  };
+
+  render({ run, params, chartVersion }, { stopping, exporting }) {
+    const info = reportInfo(run, params);
+    const fromHistory = /^#\/runs(?:\?|$)/.test(params.get('return') || '');
+    const back = fromHistory ? returnToRuns() : href('load-tests', { mode: info.mode, offset: params.get('offset') || null });
+    const restart = () => openLoadTest([{ project_id: run.project_id, case_ids: run.case_ids }], run.load || {});
+    const missingSamples = noSamples(run);
+    return [
+      v('a', { class: 'back', href: back }, v(Glyph, { name: 'right' }), fromHistory ? '返回执行记录' : '压测记录'),
+      v('div', { class: 'stack report-document load-report' },
+        v('div', { class: 'page-head' },
+          v('div', { class: 'grow report-heading' }, v('h1', null, info.title),
+            v('div', { class: 'row wrap' }, v(Verdict, { run }),
+              v('p', { class: 'sub', title: run.load_report?.clock }, info.context))),
+          active(run) ? v('button', { class: 'btn danger', disabled: !!run.cancel || stopping, onClick: this.stop },
+            v(Glyph, { name: 'stop' }), run.cancel ? '正在停止' : '停止压测')
+            : v('button', { class: 'btn', onClick: restart }, v(Glyph, { name: 'reset' }), '再次压测'),
+          v('section', { class: 'row wrap', 'aria-label': '本次报告' },
+            v('button', { class: 'btn', disabled: exporting, onClick: this.export }, v(Glyph, { name: 'globe' }), '下载 HTML 报告'))),
+        run.reason && v('p', { class: 'banner', role: 'status' }, run.reason),
+        missingSamples && v('p', { class: 'sub' }, missingSamples),
+        info.mode === 'stress' && v('div', { class: 'field load-stage-field' },
+          v('label', { for: 'load-report-stage' }, '阶段'),
+          v('select', { class: 'select', id: 'load-report-stage', 'data-load-stage': '', value: info.stage,
+            onChange: (event) => chooseStage(run, params, event),
+          }, v('option', { value: '' }, '全部阶段'), info.stageOptions.map((item) =>
+            v('option', { key: item.index, value: String(item.index) }, `第 ${item.index} 阶段`)))),
+        v(LoadCharts, { key: info.stage, run, stage: info.stage, version: chartVersion })),
+    ];
+  }
+}
+
+export function View(props) {
+  return props.run ? v(LoadReport, props) : v(LoadHistory, props);
 }

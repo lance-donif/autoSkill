@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import openpyxl
-from dashboard_revision_fixture import capture_event_revisions
+from dashboard_revision_fixture import capture_event_revisions, change_project_and_wait_for_ui
 from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -303,6 +303,15 @@ class LoadDashboardTests(DashboardWorkspace):
             self.assertGreater(count, 0)
             selector.select_option(value=str(stage))
             expect(self.statistic_cells(self.page).nth(1)).to_have_text(str(count))
+        percentiles = self.page.locator('[data-chart="percentiles"] details')
+        percentiles.locator('summary').click()
+        expect(percentiles.get_by_role('table')).to_be_visible()
+        selector.focus()
+        original = selector.element_handle()
+        change_project_and_wait_for_ui(self, self.pid)
+        self.assertTrue(original.evaluate('node => node.isConnected && node === document.activeElement'))
+        expect(selector).to_have_value('2')
+        expect(percentiles.get_by_role('table')).to_be_visible()
 
     def test_ui_case_keeps_normal_browser_replay_and_cannot_start_a_load_test(self):
         self.open("cases?range=all")

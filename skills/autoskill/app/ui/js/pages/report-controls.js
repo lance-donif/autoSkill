@@ -33,10 +33,17 @@ export function reportStats(run, duration) {
     stat('总耗时', fmtDuration(duration)));
 }
 
+export function reportDownloadNotice(result) {
+  if (!result) return;
+  const warnings = result.warnings.length;
+  toast(warnings ? `HTML 已生成，${warnings} 张截图未能嵌入，原因已写入报告` : 'HTML 报告已生成，可离线查看全部明细',
+    { bad: warnings > 0 });
+}
+
 export function reportControls(download, { errorPackUrl = '' } = {}) {
   const button = h('button', { class: 'btn', onClick: async () => {
     const result = await attempt(download, button);
-    if (result) toast(result.warnings.length ? `HTML 已生成，${result.warnings.length} 张截图未能嵌入，原因已写入报告` : 'HTML 报告已生成，可离线查看全部明细', { bad: result.warnings.length > 0 });
+    reportDownloadNotice(result);
   } }, icon('globe'), '下载 HTML 报告');
   const errorPack = errorPackUrl ? h('a', { class: 'btn', href: errorPackUrl, download: '' }, icon('folder'), '下载错误包 ZIP') : null;
   return h('section', { class: 'row wrap', 'aria-label': '本次报告' }, button, errorPack);
