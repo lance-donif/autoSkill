@@ -40,7 +40,7 @@ function disposeCurrentView() {
 
 async function applyView(module, { id, quiet, isCurrent, fresh }) {
   if (module.View) {
-    const props = await module.readView({ id, quiet });
+    const props = await module.readView({ id, quiet, isCurrent });
     if (!isCurrent()) return false;
     if (!disposeView) {
       view.replaceChildren();

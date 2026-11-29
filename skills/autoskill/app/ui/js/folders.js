@@ -1,5 +1,7 @@
 // Project-local folder trees organize cases without rewriting their business module or identity.
-import { h, icon, api, toast, refresh } from './core.js';
+import { Component, Fragment, h as v } from '../vendor/preact-10.29.1.js';
+import { h, api, toast, refresh } from './core.js';
+import { Glyph } from './ui-components.js';
 import { drawer, closeOverlay } from './ui.js';
 
 export const folderSelection = new Map();
@@ -26,46 +28,53 @@ export function folderSelect(tree, selectedId, label, emptyLabel = '不放入文
     tree.folders.map((item) => h('option', { value: item.id, selected: item.id === selectedId }, folderPath(tree, item.id))));
 }
 
-export function folderTree(project, tree, selectedId, choose) {
-  if (!expandedByProject.has(project.id)) expandedByProject.set(project.id, new Set([ALL_FOLDERS]));
-  const expanded = expandedByProject.get(project.id);
-  const children = new Map();
-  for (const folder of tree.folders) {
-    const parent = folder.parent_id ?? ALL_FOLDERS;
-    if (!children.has(parent)) children.set(parent, []);
-    children.get(parent).push(folder);
+export class FolderTree extends Component {
+  get expanded() {
+    const id = this.props.project.id;
+    if (!expandedByProject.has(id)) expandedByProject.set(id, new Set([ALL_FOLDERS]));
+    return expandedByProject.get(id);
   }
-  const counts = new Map();
-  for (const id of Object.values(tree.assignments)) counts.set(id, (counts.get(id) || 0) + 1);
 
-  function branch(id, title, depth, total) {
+  branch(id, title, depth, total, children, counts) {
+    const { project, selectedId, choose } = this.props;
     const nested = children.get(id);
-    const key = `folder-${project.id}-${id}`;
-    const item = h('button', { class: 'folder-item' + (selectedId === id ? ' selected' : ''), id: key,
-      dataset: { folderId: id }, 'aria-pressed': String(selectedId === id), 'aria-label': `${title}，${total} 条用例`,
+    const open = this.expanded.has(id);
+    const identity = `folder-${project.id}-${id}`;
+    const item = v('button', { class: 'folder-item' + (selectedId === id ? ' selected' : ''), id: identity,
+      'data-folder-id': id, 'aria-pressed': String(selectedId === id), 'aria-label': `${title}，${total} 条用例`,
       onClick: () => {
-        if (nested) expanded.add(id);
+        if (nested) this.expanded.add(id);
         choose(id);
-      } }, icon('folder'), h('span', { class: 'grow ellipsis' }, title), h('span', { class: 'sub num' }, total));
-    const row = h('div', { class: 'folder-row', style: `padding-inline-start:${Math.min(depth, 6) * 10}px` }, item);
-    if (!nested) return row;
-    const group = h('div', { class: 'folder-children', id: key + '-children', hidden: !expanded.has(id) },
-      nested.map((folder) => branch(folder.id, folder.name, depth + 1, counts.get(folder.id) || 0)));
-    const verb = () => expanded.has(id) ? '收起' : '展开';
-    const toggle = h('button', { class: 'folder-toggle', id: key + '-toggle', 'aria-expanded': String(expanded.has(id)),
-      'aria-controls': group.id, 'aria-label': verb() + title, onClick: () => {
-        if (expanded.has(id)) expanded.delete(id);
-        else expanded.add(id);
-        group.hidden = !expanded.has(id);
-        toggle.setAttribute('aria-expanded', String(expanded.has(id)));
-        toggle.setAttribute('aria-label', verb() + title);
-      } }, icon('right'));
-    row.append(toggle);
-    return [row, group];
+        this.forceUpdate();
+      },
+    }, v(Glyph, { name: 'folder' }), v('span', { class: 'grow ellipsis' }, title), v('span', { class: 'sub num' }, total));
+    const toggle = nested && v('button', { class: 'folder-toggle', id: identity + '-toggle', 'aria-expanded': String(open),
+      'aria-controls': identity + '-children', 'aria-label': (open ? '收起' : '展开') + title,
+      onClick: () => {
+        if (open) this.expanded.delete(id);
+        else this.expanded.add(id);
+        this.forceUpdate();
+      },
+    }, v(Glyph, { name: 'right' }));
+    return v(Fragment, { key: id },
+      v('div', { class: 'folder-row', style: `padding-inline-start:${Math.min(depth, 6) * 10}px` }, item, toggle),
+      nested && v('div', { class: 'folder-children', id: identity + '-children', hidden: !open },
+        nested.map((folder) => this.branch(folder.id, folder.name, depth + 1, counts.get(folder.id) || 0, children, counts))));
   }
 
-  return h('nav', { class: 'folder-tree', 'aria-label': `${project.name}文件夹` },
-    branch(ALL_FOLDERS, '全部用例', 0, Object.keys(tree.assignments).length));
+  render({ project, tree }) {
+    const children = new Map();
+    for (const folder of tree.folders) {
+      const parent = folder.parent_id ?? ALL_FOLDERS;
+      if (!children.has(parent)) children.set(parent, []);
+      children.get(parent).push(folder);
+    }
+    const assignments = Object.values(tree.assignments);
+    const counts = new Map();
+    for (const id of assignments) counts.set(id, (counts.get(id) || 0) + 1);
+    return v('nav', { class: 'folder-tree', 'aria-label': `${project.name}文件夹` },
+      this.branch(ALL_FOLDERS, '全部用例', 0, assignments.length, children, counts));
+  }
 }
 
 export function folderEditor(project, tree, parentId, folder = null) {

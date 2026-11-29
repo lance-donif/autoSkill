@@ -28,7 +28,7 @@ class DashboardStartupTests(unittest.TestCase):
             return {'runs': [{'id': 'run-1', 'project_id': 'review'}], 'skipped': []}
         return fixtures.DashboardReviewTests.api_response(self, request, path, query)
 
-    def hold_request(self, path, **query):
+    def hold_request(self, path, *, ignore_abort=False, **query):
         self.page.add_init_script("""((target) => {
             const original = window.fetch.bind(window);
             const gate = new Promise(resolve => { window.releaseRequest = resolve; });
@@ -36,9 +36,10 @@ class DashboardStartupTests(unittest.TestCase):
                 const address = new URL(url, location.href);
                 const held = address.pathname === target.path && Object.entries(target.query)
                     .every(([key, value]) => address.searchParams.get(key) === value);
-                return held ? gate.then(() => original(url, options)) : original(url, options);
+                if (!held) return original(url, options);
+                return gate.then(() => original(url, target.ignoreAbort ? { ...options, signal: undefined } : options));
             };
-        })(TARGET);""".replace('TARGET', json.dumps({'path': path, 'query': query})))
+        })(TARGET);""".replace('TARGET', json.dumps({'path': path, 'query': query, 'ignoreAbort': ignore_abort})))
 
     def open_cases(self):
         self.page.goto('http://127.0.0.1:8787/#/cases?range=all', wait_until='domcontentloaded')
@@ -60,7 +61,7 @@ class DashboardStartupTests(unittest.TestCase):
         expect(self.page.locator('#view .table tbody')).to_contain_text('Example case')
 
     def test_slow_folder_allows_search_and_late_response_cannot_repaint_history(self):
-        self.hold_request('/api/projects/review/folders')
+        self.hold_request('/api/projects/review/folders', ignore_abort=True)
         self.open_cases()
         search = self.page.get_by_role('searchbox', name='搜索用例')
         search.fill('Example')

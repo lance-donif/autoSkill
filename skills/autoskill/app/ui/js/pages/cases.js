@@ -1,11 +1,12 @@
 // Projects and cases: see what exists, run one case or a batch, open a case to read its steps.
-import { h, icon, replace, api, deleteSelection, scope, scopeQuery, attempt, toast, fmtTime, route, refresh, onChange } from '../core.js';
-import { empty, errorState, runButton, startRun, drawer, closeOverlay, confirm, menuButton, menuItem } from '../ui.js';
+import { Component, Fragment, h as v } from '../../vendor/preact-10.29.1.js';
+import { h, icon, api, deleteSelection, scope, scopeQuery, attempt, toast, fmtTime, route, refresh, onChange } from '../core.js';
+import { runButton, startRun, drawer, closeOverlay, confirm, menuButton, menuItem } from '../ui.js';
 import { runtimeFields, projectSettingsTabs, credentialControls } from '../project-settings.js';
 import { state, caseProjects, refreshShell } from '../shell.js';
 import { loadTestButton } from './load-tests.js';
-import { ALL_FOLDERS, folderSelection, folderTree, folderPath, folderEditor, moveCases } from '../folders.js';
-import { updateLiveView } from '../live-refresh.js';
+import { ALL_FOLDERS, folderSelection, FolderTree, folderPath, folderEditor, moveCases } from '../folders.js';
+import { Glyph, NativeRegion } from '../ui-components.js';
 import { editCase } from '../case-editor.js';
 import { stateResults } from '../status-view.js';
 
@@ -127,270 +128,280 @@ function projectAccountPicker(project, activeEnv) {
   });
 }
 
-export async function render(view, { isCurrent }) {
+export async function readView({ isCurrent }) {
   const scopeIds = scope().projects;
-  const trees = new Map();
-  const cards = new Map();
+  const { params } = route();
+  const [data, allProjects] = await Promise.all([api('/cases' + scopeQuery()), caseProjects()]);
+  if (isCurrent() && [...selected.values()].some((item) => item.workspace_identity !== data.workspace_identity)) {
+    selected.clear();
+    folderSelection.clear();
+  }
+  const projects = scopeIds.length ? allProjects.filter((project) => scopeIds.includes(project.id)) : allProjects;
   const byProject = new Map();
-  let data, projects;
+  for (const item of data.items) {
+    if (!byProject.has(item.project_id)) byProject.set(item.project_id, []);
+    byProject.get(item.project_id).push({ ...item, workspace_identity: data.workspace_identity });
+  }
+  return { data, projects, byProject, hasProjects: !!allProjects.length, settings: params.get('settings') };
+}
 
-  async function loadTree(project) {
-    trees.set(project.id, {});
-    if (cards.has(project.id)) paintProject(project);
+function picked(items, on) {
+  for (const item of items) {
+    const key = keyOf(item);
+    if (on) selected.set(key, item);
+    else selected.delete(key);
+  }
+}
+
+function targets(items, make) {
+  const groups = new Map();
+  for (const { project_id, case_id } of items) {
+    if (!groups.has(project_id)) groups.set(project_id, []);
+    groups.get(project_id).push(case_id);
+  }
+  return [...groups].map(([project, ids]) => make(project, ids));
+}
+
+function EmptyCases({ title, text, glyph = 'folder' }) {
+  return v('div', { class: 'empty' }, v('div', { class: 'art' }, v(Glyph, { name: glyph })),
+    v('h3', null, title), v('p', null, text));
+}
+
+function Filters({ current, typed, setKind, setQuery }) {
+  return v('div', { class: 'toolbar case-filters' },
+    v('div', { class: 'seg', role: 'group', 'aria-label': '用例类型' },
+      [['', '全部'], ['ui', '页面'], ['api', '接口']].map(([value, label]) =>
+        v('button', { key: value, 'aria-pressed': String(current === value), onClick: () => setKind(value) }, label))),
+    v('input', { class: 'input', type: 'search', placeholder: '搜索编号、标题、菜单名或目录', value: typed,
+      'aria-label': '搜索用例', style: 'width:280px', onInput: (event) => setQuery(event.currentTarget.value) }));
+}
+
+function clearSelection(items, update, control) {
+  if (items) picked(items, false);
+  else selected.clear();
+  update();
+  const next = selected.size ? control.nextElementSibling : document.querySelector('.case-filters [aria-pressed="true"]');
+  next?.focus({ preventScroll: true });
+}
+
+function CaseSelection({ visibleKeys, trees, scopedProjects, update }) {
+  const items = [...selected.values()];
+  if (!items.length) return null;
+  const grouped = targets(items, runTargetFor);
+  const apiTargets = targets(items.filter((item) => item.kind === 'api'), (project_id, case_ids) => ({ project_id, case_ids }));
+  const hidden = items.filter((item) => !visibleKeys.has(keyOf(item)));
+  const scopeReady = items.every((item) => !scopedProjects.has(item.project_id) || !!trees.get(item.project_id)?.data);
+  const version = JSON.stringify([items.map(keyOf), scopeReady]);
+  return v('div', { class: 'select-bar' },
+    v('span', { class: 'grow' }, v('b', null, `已选 ${items.length} 条用例`), grouped.length > 1 ? ` · ${grouped.length} 个项目` : '',
+      hidden.length > 0 && v('span', { class: 'muted' }, `　其中 ${hidden.length} 条不在当前显示范围，运行所选仍会包含它们。`)),
+    hidden.length > 0 && v('button', { class: 'btn', onClick: (event) => clearSelection(hidden, update, event.currentTarget) }, `清除隐藏的 ${hidden.length} 条`),
+    v('button', { class: 'btn ghost', onClick: (event) => clearSelection(null, update, event.currentTarget) }, '清除'),
+    v(DeleteCases, { items, bulk: true }),
+    v('button', { class: 'btn', disabled: !scopeReady, onClick: () => moveCases(items) }, v(Glyph, { name: 'folder' }), '移动到文件夹'),
+    apiTargets.length > 0 && v(NativeRegion, { class: 'native-inline', version, build: () => loadTestButton('压测所选', () => apiTargets) }),
+    v(NativeRegion, { class: 'native-inline', version, build: () =>
+      runButton(`运行所选 ${items.length} 条`, () => targets(items, runTargetFor),
+        { disabled: !scopeReady, title: scopeReady ? '运行所有勾选的用例，包含当前筛选隐藏的用例' : '文件夹范围尚未加载，请刷新后再运行' }) }));
+}
+
+export class View extends Component {
+  state = { trees: new Map(), query, kind };
+  requests = new Map();
+
+  componentDidMount() { this.updateWorkspace(null); }
+  componentDidUpdate(previous) { this.updateWorkspace(previous); }
+  componentWillUnmount() { for (const request of this.requests.values()) request.abort(); }
+
+  updateWorkspace(previous) {
+    const { data, projects, settings } = this.props;
+    if (previous?.data !== data) {
+      for (const request of this.requests.values()) request.abort();
+      this.requests.clear();
+      const activeProjects = new Set(projects.map((project) => project.id));
+      this.setState(({ trees }) => ({ trees: previous?.data.workspace_identity === data.workspace_identity
+        ? new Map([...trees].filter(([id]) => activeProjects.has(id))) : new Map() }));
+      for (const project of projects) void this.loadTree(project);
+    }
+    const entry = settings ? 'settings:' + settings : '';
+    if (entry !== handledEntry) {
+      handledEntry = entry;
+      if (settings && !document.querySelector('#layer [role="dialog"]')) void projectSettings(settings);
+    }
+  }
+
+  async loadTree(project) {
+    this.requests.get(project.id)?.abort();
+    const request = new AbortController();
+    this.requests.set(project.id, request);
     let result;
-    try { result = { data: await api(`/projects/${encodeURIComponent(project.id)}/folders`) }; }
+    try { result = { data: await api(`/projects/${encodeURIComponent(project.id)}/folders`, { signal: request.signal }) }; }
     catch (error) { result = { error }; }
-    if (!isCurrent()) return;
-    const selectedFolder = folderSelection.get(project.id);
-    if (result.data && selectedFolder && selectedFolder !== ALL_FOLDERS && !result.data.folders.some((folder) => folder.id === selectedFolder)) {
+    if (request.signal.aborted) return;
+    this.requests.delete(project.id);
+    const selection = folderSelection.get(project.id);
+    if (result.data && selection && selection !== ALL_FOLDERS && !result.data.folders.some((folder) => folder.id === selection)) {
       folderSelection.delete(project.id);
     }
-    trees.set(project.id, result);
-    if (cards.has(project.id)) {
-      paintProject(project);
-      paintBar();
-    }
+    this.setState(({ trees }) => ({ trees: new Map(trees).set(project.id, result) }));
   }
 
-  try {
-    [data, projects] = await Promise.all([api('/cases' + scopeQuery()), caseProjects().then((all) => {
-      const scoped = scopeIds.length ? all.filter((project) => scopeIds.includes(project.id)) : all;
-      if (isCurrent()) for (const project of scoped) void loadTree(project);
-      return scoped;
-    })]);
-  } catch (error) {
-    replace(view, h('div', { class: 'card' }, errorState(error, () => refresh())));
-    return;
-  }
-  if (!isCurrent()) return;
-  if ([...selected.values()].some((item) => item.workspace_identity !== data.workspace_identity)) selected.clear();
-  for (const item of data.items) {
-    item.workspace_identity = data.workspace_identity;
-    if (!byProject.has(item.project_id)) byProject.set(item.project_id, []);
-    byProject.get(item.project_id).push(item);
-  }
-  const list = h('div', { class: 'stack' });
-  const bar = h('div', { class: 'select-bar', hidden: true });
-  const search = h('input', { class: 'input', type: 'search', placeholder: '搜索编号、标题、菜单名或目录', value: query, 'aria-label': '搜索用例', style: 'width:280px',
-    onInput: (event) => { query = event.currentTarget.value; paint(); } });
-  const kinds = h('div', { class: 'seg', role: 'group', 'aria-label': '用例类型' },
-    [['', '全部'], ['ui', '页面'], ['api', '接口']].map(([value, label]) => h('button', {
-      'aria-pressed': String(kind === value),
-      onClick: (event) => { kind = value; for (const b of kinds.children) b.setAttribute('aria-pressed', String(b === event.currentTarget)); paint(); },
-    }, label)));
+  setQuery = (value) => {
+    query = value;
+    this.setState({ query: value });
+  };
 
-  function visible(project) {
-    const text = searchText(query);
-    return (byProject.get(project.id) || []).filter((item) => (!kind || item.kind === kind)
-      && (!text || searchText([item.case_id, item.title, item.module, item.folder_path].join(' ')).includes(text)));
-  }
+  setKind = (value) => {
+    kind = value;
+    this.setState({ kind: value });
+  };
 
-  function displayed(project) {
-    const folder = folderSelection.get(project.id) ?? ALL_FOLDERS;
-    const tree = trees.get(project.id)?.data;
-    if (folder === ALL_FOLDERS) return visible(project);
-    return tree ? visible(project).filter((item) => (tree.assignments[item.case_id] || '') === folder) : [];
-  }
+  updateSelection = () => this.forceUpdate();
 
-  function byProjectIds(items) {
-    const groups = new Map();
-    for (const item of items) {
-      if (!groups.has(item.project_id)) groups.set(item.project_id, []);
-      groups.get(item.project_id).push(item.case_id);
-    }
-    return groups;
-  }
-
-  function paintBar() {
-    const previousFocus = bar.contains(document.activeElement) ? document.activeElement.textContent : null;
-    const items = [...selected.values()];
-    bar.hidden = !items.length;
-    if (!items.length) {
-      if (previousFocus !== null) kinds.querySelector('[aria-pressed="true"]').focus({ preventScroll: true });
-      return;
-    }
-    const grouped = byProjectIds(items);
-    const apiCases = byProjectIds(items.filter((item) => item.kind === 'api'));
-    const visibleKeys = new Set(projects.flatMap(displayed).map(keyOf));
-    const hidden = items.filter((item) => !visibleKeys.has(keyOf(item)));
-    const scopeReady = items.every((item) => !trees.has(item.project_id) || trees.get(item.project_id).data);
-    const clear = h('button', { class: 'btn ghost', onClick: () => {
-      selected.clear();
-      for (const box of list.querySelectorAll('tbody .check:checked')) markCaseRow(box, false);
-      for (const master of list.querySelectorAll('thead .check')) {
-        master.checked = false;
-        master.indeterminate = false;
-      }
-      paintBar();
-    } }, '清除');
-    replace(bar,
-      h('span', { class: 'grow' }, h('b', {}, `已选 ${items.length} 条用例`), grouped.size > 1 ? ` · ${grouped.size} 个项目` : '',
-        hidden.length > 0 && h('span', { class: 'muted' }, `　其中 ${hidden.length} 条不在当前显示范围，运行所选仍会包含它们。`)),
-      hidden.length > 0 && h('button', { class: 'btn', onClick: () => { for (const item of hidden) selected.delete(keyOf(item)); paintBar(); } }, `清除隐藏的 ${hidden.length} 条`),
-      clear,
-      caseDeleteButton(items, { bulk: true }),
-      h('button', { class: 'btn', disabled: !scopeReady, onClick: () => moveCases(items) }, icon('folder'), '移动到文件夹'),
-      apiCases.size > 0 && loadTestButton('压测所选', () => [...apiCases].map(([project_id, case_ids]) => ({ project_id, case_ids }))),
-      runButton(`运行所选 ${items.length} 条`, () => [...grouped].map(([project_id, case_ids]) => runTargetFor(project_id, case_ids)),
-        { disabled: !scopeReady, title: scopeReady ? '运行所有勾选的用例，包含当前筛选隐藏的用例' : '文件夹范围尚未加载，请刷新后再运行' }));
-    if (previousFocus !== null) {
-      const matching = [...bar.querySelectorAll('button:not(:disabled)')].find((button) => button.textContent === previousFocus);
-      (matching || clear).focus({ preventScroll: true });
-    }
-  }
-
-  function paintProject(project) {
-    const items = byProject.get(project.id) || [];
-    const result = trees.get(project.id);
-    for (const item of items) item.folder_path = caseFolder(result?.data, item.case_id);
-    const card = projectCard(project, displayed(project), result, {
-      retry: () => loadTree(project),
-      chooseFolder: (id) => { folderSelection.set(project.id, id); paintProject(project); paintBar(); },
-      selectionChanged: paintBar,
+  render({ data, projects, byProject, hasProjects }, { trees, query: typed, kind: current }) {
+    const search = searchText(typed);
+    const visibleKeys = new Set();
+    const cards = projects.map((project) => {
+      const result = trees.get(project.id);
+      const tree = result?.data;
+      const folderId = folderSelection.get(project.id) ?? ALL_FOLDERS;
+      const items = (byProject.get(project.id) || []).filter((item) => {
+        const place = caseFolder(tree, item.case_id);
+        const folder = tree?.assignments[item.case_id] || '';
+        return (folderId === ALL_FOLDERS || (tree && folderId === folder)) && (!current || item.kind === current)
+          && (!search || searchText([item.case_id, item.title, item.module, place].join(' ')).includes(search));
+      });
+      for (const item of items) visibleKeys.add(keyOf(item));
+      return v(ProjectCard, { key: project.id, project, items, result, folderId, update: this.updateSelection,
+        retry: () => this.loadTree(project),
+        choose: (id) => { folderSelection.set(project.id, id); this.forceUpdate(); } });
     });
-    const current = cards.get(project.id);
-    if (current) updateLiveView(current, card);
-    else { cards.set(project.id, card); list.append(card); }
-  }
-
-  function paint() {
-    for (const project of projects) paintProject(project);
-    if (!projects.length) {
-      replace(list, h('div', { class: 'card' }, empty({ glyph: 'folder', title: '没有符合筛选的项目', text: '换一个项目筛选查看已有用例。' })));
-    }
-    paintBar();
-  }
-
-  replace(view,
-    h('div', { class: 'page-head' },
-      h('div', { class: 'grow' }, h('h1', {}, '测试用例'),
-        h('p', { class: 'sub' }, `${projects.length} 个项目 · ${data.total} 条用例`))),
-    state.projects.length ? h('div', { class: 'toolbar case-filters' }, kinds, search) : null,
-    caseDeletionNotice(), list, bar);
-  if (!state.projects.length) {
-    replace(list, h('div', { class: 'card' }, empty({
-      glyph: 'spark', title: '还没有测试用例', text: '在 DSH 对话中告诉 AI 测试地址与目标，验证通过的用例会自动显示在这里。',
-    })));
-  } else {
-    paint();
-  }
-  const params = route().params;
-  const entry = params.get('settings') ? 'settings:' + params.get('settings') : '';
-  if (entry !== handledEntry) {
-    handledEntry = entry;
-    if (!document.querySelector('#layer [role="dialog"]') && params.get('settings')) {
-      await projectSettings(params.get('settings'));
-    }
+    const card = hasProjects ? { title: '没有符合筛选的项目', text: '换一个项目筛选查看已有用例。' }
+      : { glyph: 'spark', title: '还没有测试用例', text: '在 DSH 对话中告诉 AI 测试地址与目标，验证通过的用例会自动显示在这里。' };
+    return [
+      v('div', { class: 'page-head' }, v('div', { class: 'grow' }, v('h1', null, '测试用例'),
+        v('p', { class: 'sub' }, `${projects.length} 个项目 · ${data.total} 条用例`))),
+      hasProjects && v(Filters, { current, typed, setKind: this.setKind, setQuery: this.setQuery }),
+      v(NativeRegion, { class: 'native-inline', version: JSON.stringify([deletionWarnings, deletionErrors]), build: caseDeletionNotice }),
+      v('div', { class: 'stack' }, cards.length ? cards : v('div', { class: 'card' }, v(EmptyCases, card))),
+      v(CaseSelection, { visibleKeys, trees, scopedProjects: new Set(projects.map((project) => project.id)), update: this.updateSelection }),
+    ];
   }
 }
 
-function markCaseRow(box, checked) {
-  box.checked = checked;
-  box.closest('tr').classList.toggle('selected', checked);
+function ProjectHeader({ project }) {
+  const environment = activeEnvOf(project);
+  const settings = () => projectSettings(project.id);
+  const base = environment?.base_url || project.base_url || '';
+  return v('div', { class: 'card-head project-head' },
+    v('div', { class: 'grow' },
+      v('div', { class: 'row wrap project-title-row' }, v('h2', null, project.name),
+        v(NativeRegion, { class: 'native-inline', version: JSON.stringify([environment?.id, project.environments]),
+          build: () => projectEnvPicker(project, environment) }),
+        v(NativeRegion, { class: 'native-inline', version: JSON.stringify([environment, project.accounts, activeAccountOf(project, environment)?.id]),
+          build: () => projectAccountPicker(project, environment) })),
+      v('p', { class: 'sub ellipsis' }, `${base} · 页面 ${project.cases.ui} · 接口 ${project.cases.api}`)),
+    project.cases.api > 0 && v(NativeRegion, { class: 'native-inline',
+      build: () => loadTestButton('压测', () => [{ project_id: project.id }], { small: true }) }),
+    v('a', { class: 'btn sm', href: `/api/projects/${encodeURIComponent(project.id)}/folders/export`, download: '' },
+      v(Glyph, { name: 'table' }), '导出测试用例'),
+    v('button', { class: 'btn sm icon', 'aria-label': `「${project.name}」设置`, title: '项目设置', onClick: settings }, v(Glyph, { name: 'edit' })));
 }
 
-function projectCard(project, items, folderResult, { retry, chooseFolder, selectionChanged }) {
-  const tree = folderResult?.data;
-  const folderId = folderSelection.get(project.id) ?? ALL_FOLDERS;
-  const allKeys = items.map(keyOf);
-  const master = h('input', { class: 'check', type: 'checkbox', 'aria-label': `选择「${project.name}」当前显示的 ${items.length} 条用例` });
-  function updateMaster() {
-    master.checked = allKeys.length > 0 && allKeys.every((key) => selected.has(key));
-    master.indeterminate = !master.checked && allKeys.some((key) => selected.has(key));
+function CaseActions({ item, tree }) {
+  const choose = (action) => (event) => { event.stopPropagation(); action(); };
+  return v('td', { class: 'actions' },
+    v('button', { class: 'btn sm icon', title: '编辑用例', 'aria-label': `编辑用例 ${item.case_id}`,
+      onClick: choose(() => editCase(item.project_id, item.case_id)) }, v(Glyph, { name: 'edit' })),
+    v('button', { class: 'btn sm icon', title: '移动到文件夹', 'aria-label': `移动用例 ${item.case_id}`,
+      disabled: !tree, onClick: choose(() => moveCases([item])) }, v(Glyph, { name: 'folder' })),
+    item.kind === 'api' && v(NativeRegion, { class: 'native-inline',
+      build: () => loadTestButton('压测', () => [{ project_id: item.project_id, case_ids: [item.case_id] }], { small: true }) }),
+    v('button', { class: 'btn sm', title: '只运行这一条', onClick: (event) => {
+      event.stopPropagation();
+      startRun([runTargetFor(item.project_id, [item.case_id])], event.currentTarget);
+    } }, v(Glyph, { name: 'play' }), '运行'),
+    v(DeleteCases, { items: [item], small: true }));
+}
+
+function CaseRow({ item, tree, update }) {
+  const key = keyOf(item);
+  const checked = selected.has(key);
+  const deps = JSON.parse(item.depends_on || '[]');
+  const openDetail = () => caseDrawer(item.project_id, item.case_id);
+  return v('tr', { class: 'click' + (checked ? ' selected' : ''), 'data-case': key, onClick: openDetail },
+    v('td', null, v('input', { class: 'check', type: 'checkbox', checked, 'aria-label': `选择 ${item.case_id}`,
+      onClick: (event) => event.stopPropagation(),
+      onChange: (event) => { picked([item], event.currentTarget.checked); update(); },
+    })),
+    v('td', null, v('button', { class: 'title case-title', type: 'button', 'aria-haspopup': 'dialog',
+      onClick: (event) => { event.stopPropagation(); openDetail(); } }, item.title),
+    v('div', { class: 'sub mono' }, item.case_id, deps.length ? `　前置 ${deps.join('、')}` : '')),
+    v('td', null, v(NativeRegion, { class: 'native-inline', version: item.kind, build: () => kindTag(item.kind) })),
+    v('td', { class: 'sub' }, item.module),
+    v('td', null, v(NativeRegion, { class: 'native-inline', version: JSON.stringify(item.state), build: () => stateResults(item) })),
+    v('td', { class: 'sub num' }, fmtTime(item.last_run_at)),
+    v(CaseActions, { item, tree }));
+}
+
+function ProjectTable({ project, items, tree, update }) {
+  if (!items.length) return tree && v(EmptyCases, { glyph: 'cases', title: '没有符合条件的用例', text: '换一个类型、搜索词或文件夹试试。' });
+  const groups = new Map();
+  for (const item of items) {
+    if (!groups.has(item.module)) groups.set(item.module, []);
+    groups.get(item.module).push(item);
   }
-  updateMaster();
-  master.addEventListener('change', () => {
-    for (const item of items) { if (master.checked) selected.set(keyOf(item), item); else selected.delete(keyOf(item)); }
-    for (const box of master.closest('table').querySelectorAll('tbody .check')) markCaseRow(box, master.checked);
-    selectionChanged();
-  });
+  const checked = items.every((item) => selected.has(keyOf(item)));
+  const indeterminate = !checked && items.some((item) => selected.has(keyOf(item)));
+  return v('table', { class: 'table' },
+    v('thead', null, v('tr', null, v('th', { style: 'width:36px' }, v('input', {
+      class: 'check', type: 'checkbox', checked, indeterminate,
+      'aria-label': `选择「${project.name}」当前显示的 ${items.length} 条用例`,
+      onChange: (event) => { picked(items, event.currentTarget.checked); update(); },
+    })), ['用例', '类型', '菜单名', '当前结果', '最近执行'].map((text) => v('th', { key: text }, text)),
+    v('th', { class: 'actions' }))),
+    v('tbody', null, [...groups].map(([module, rows]) => v(Fragment, { key: module },
+      groups.size > 1 && v('tr', { class: 'group' }, v('td', { colSpan: 7 }, `菜单名：${module}`, v('span', { class: 'muted' }, `　${rows.length} 条`))),
+      rows.map((item) => v(CaseRow, { key: keyOf(item), item, tree, update }))))));
+}
+
+function ProjectCard({ project, items, result, folderId, update, retry, choose }) {
+  const { error, data: tree } = result || {};
   const missing = project.missing_secrets || [];
-  const activeEnv = activeEnvOf(project);
-  const activeUrl = activeEnv?.base_url || project.base_url || '';
-  const head = h('div', { class: 'card-head project-head' },
-    h('div', { class: 'grow' },
-      h('div', { class: 'row wrap project-title-row' },
-        h('h2', {}, project.name),
-        projectEnvPicker(project, activeEnv),
-        projectAccountPicker(project, activeEnv)),
-      h('p', { class: 'sub ellipsis' }, `${activeUrl} · 页面 ${project.cases.ui} · 接口 ${project.cases.api}`)),
-    project.cases.api > 0 && loadTestButton('压测', () => [{ project_id: project.id }], { small: true }),
-    h('a', { class: 'btn sm', href: `/api/projects/${encodeURIComponent(project.id)}/folders/export`, download: '' }, icon('table'), '导出测试用例'),
-    h('button', { class: 'btn sm icon', 'aria-label': `「${project.name}」设置`, title: '项目设置', onClick: () => projectSettings(project.id) }, icon('edit')));
-
-  const banner = missing.length ? h('div', { class: 'card-body', style: 'padding-bottom:0' }, h('div', { class: 'banner' }, icon('lock'),
-    h('span', {}, `缺少凭据 ${missing.join('、')}：依赖它的用例会被阻塞。`),
-    h('button', { class: 'btn sm', onClick: () => projectSettings(project.id) }, '去填写'))) : null;
-
-  const modules = [...new Set(items.map((item) => item.module))];
-  const groupRow = (module) => modules.length > 1 && h('tr', { class: 'group' }, h('td', { colSpan: 7 },
-    `菜单名：${module}`, h('span', { class: 'muted' }, `　${items.filter((item) => item.module === module).length} 条`)));
-  let body;
-  if (!items.length) {
-    body = tree && empty({ glyph: 'cases', title: '没有符合条件的用例', text: '换一个类型、搜索词或文件夹试试。' });
-  } else {
-    body = h('table', { class: 'table' },
-      h('thead', {}, h('tr', {}, h('th', { style: 'width:36px' }, master), h('th', {}, '用例'), h('th', {}, '类型'), h('th', {}, '菜单名'),
-        h('th', {}, '当前结果'), h('th', {}, '最近执行'), h('th', { class: 'actions' }, ''))),
-      h('tbody', {}, modules.map((module) => [groupRow(module), items.filter((item) => item.module === module).map((item) => {
-        const key = keyOf(item);
-        const box = h('input', { class: 'check', type: 'checkbox', checked: selected.has(key), 'aria-label': `选择 ${item.case_id}` });
-        box.addEventListener('click', (event) => event.stopPropagation());
-        box.addEventListener('change', () => {
-          if (box.checked) selected.set(key, item); else selected.delete(key);
-          markCaseRow(box, box.checked);
-          updateMaster();
-          selectionChanged();
-        });
-        const deps = JSON.parse(item.depends_on || '[]');
-        const run = h('button', { class: 'btn sm', title: '只运行这一条', onClick: (event) => { event.stopPropagation(); startRun([runTargetFor(item.project_id, [item.case_id])], run); } }, icon('play'), '运行');
-        const openDetail = () => caseDrawer(item.project_id, item.case_id);
-        return h('tr', { class: 'click' + (selected.has(key) ? ' selected' : ''), dataset: { case: key }, onClick: openDetail },
-          h('td', {}, box),
-          h('td', {}, h('button', { class: 'title case-title', type: 'button', 'aria-haspopup': 'dialog',
-            onClick: (event) => { event.stopPropagation(); openDetail(); } }, item.title),
-          h('div', { class: 'sub mono' }, item.case_id, deps.length ? `　前置 ${deps.join('、')}` : '')),
-          h('td', {}, kindTag(item.kind)),
-          h('td', { class: 'sub' }, item.module),
-          h('td', {}, caseStatus(item)),
-          h('td', { class: 'sub num' }, fmtTime(item.last_run_at)),
-          h('td', { class: 'actions' }, h('button', { class: 'btn sm icon', title: '编辑用例', 'aria-label': `编辑用例 ${item.case_id}`,
-            onClick: (event) => { event.stopPropagation(); editCase(item.project_id, item.case_id); } }, icon('edit')),
-          h('button', { class: 'btn sm icon', title: '移动到文件夹', 'aria-label': `移动用例 ${item.case_id}`, disabled: !tree, onClick: (event) => { event.stopPropagation(); moveCases([item]); } }, icon('folder')),
-          item.kind === 'api' && loadTestButton('压测', () => [{ project_id: item.project_id, case_ids: [item.case_id] }], { small: true }),
-          run, caseDeleteButton([item], { small: true })));
-      })])));
-  }
-  const error = folderResult?.error;
-  return h('section', { class: 'card', dataset: { projectCard: project.id } }, head, banner,
-    error && h('div', { class: 'card-body' }, h('div', { class: 'banner bad', role: 'alert' }, icon('warn'), `文件夹加载失败：${error.message}`,
-      h('button', { class: 'btn sm', onClick: retry }, '重试文件夹'))),
-    h('div', { class: error ? '' : 'project-folders' },
-      tree ? folderTree(project, tree, folderId, chooseFolder)
-        : !error && h('div', { class: 'folder-tree' }, h('p', { class: 'sub', role: 'status' }, '正在加载文件夹…')),
-      h('div', { class: 'folder-content' }, !error && (tree || folderId === ALL_FOLDERS) && projectFolderTools(project, tree, folderId, items.length),
-        h('div', { class: 'table-scroll', role: 'region', tabindex: '0', 'aria-label': `${project.name}用例表格` }, body))));
+  return v('section', { class: 'card', 'data-project-card': project.id },
+    v(ProjectHeader, { project }),
+    missing.length > 0 && v('div', { class: 'card-body', style: 'padding-bottom:0' },
+      v('div', { class: 'banner' }, v(Glyph, { name: 'lock' }), v('span', null, `缺少凭据 ${missing.join('、')}：依赖它的用例会被阻塞。`),
+        v('button', { class: 'btn sm', onClick: () => projectSettings(project.id) }, '去填写'))),
+    error && v('div', { class: 'card-body' }, v('div', { class: 'banner bad', role: 'alert' }, v(Glyph, { name: 'warn' }),
+      `文件夹加载失败：${error.message}`, v('button', { class: 'btn sm', onClick: retry }, '重试文件夹'))),
+    v('div', { class: error ? '' : 'project-folders' },
+      tree ? v(FolderTree, { project, tree, selectedId: folderId, choose })
+        : !error && v('div', { class: 'folder-tree' }, v('p', { class: 'sub', role: 'status' }, '正在加载文件夹…')),
+      v('div', { class: 'folder-content' }, !error && (tree || folderId === ALL_FOLDERS) &&
+        v(ProjectFolderTools, { project, tree, folderId, count: items.length }),
+      v('div', { class: 'table-scroll', role: 'region', tabIndex: 0, 'aria-label': `${project.name}用例表格` },
+        v(ProjectTable, { project, items, tree, update })))));
 }
 
-function projectFolderTools(project, tree, folderId, count) {
+function ProjectFolderTools({ project, tree, folderId, count }) {
   const folder = tree?.folders.find((item) => item.id === folderId);
-  return h('div', { class: 'folder-toolbar row wrap' }, h('div', { class: 'grow' },
-    h('h3', {}, folderId === ALL_FOLDERS ? '全部用例' : folderPath(tree, folderId)),
-    h('p', { class: 'sub' }, `${count} 条用例`)),
-  folder && h('button', { class: 'btn sm', onClick: () => folderEditor(project, tree, folder.parent_id, folder) }, icon('edit'), '编辑文件夹'),
-  folderId !== ALL_FOLDERS && h('a', { class: 'btn sm', download: '', title: '包含当前文件夹及全部子文件夹的用例',
+  return v('div', { class: 'folder-toolbar row wrap' }, v('div', { class: 'grow' },
+    v('h3', {}, folderId === ALL_FOLDERS ? '全部用例' : folderPath(tree, folderId)),
+    v('p', { class: 'sub' }, `${count} 条用例`)),
+  folder && v('button', { class: 'btn sm', onClick: () => folderEditor(project, tree, folder.parent_id, folder) }, v(Glyph, { name: 'edit' }), '编辑文件夹'),
+  folderId !== ALL_FOLDERS && v('a', { class: 'btn sm', download: '', title: '包含当前文件夹及全部子文件夹的用例',
     href: `/api/projects/${encodeURIComponent(project.id)}/folders/export?folder_id=${encodeURIComponent(folderId || 'root')}&recursive=true&expected_revision=${encodeURIComponent(tree.revision)}` },
-  icon('table'), '导出文件夹 Excel'),
-  h('button', { class: 'btn sm', disabled: !tree, onClick: () => folderEditor(project, tree, folderId === ALL_FOLDERS ? null : folderId) }, icon('plus'), '新建文件夹'));
+  v(Glyph, { name: 'table' }), '导出文件夹 Excel'),
+  v('button', { class: 'btn sm', disabled: !tree, onClick: () => folderEditor(project, tree, folderId === ALL_FOLDERS ? null : folderId) }, v(Glyph, { name: 'plus' }), '新建文件夹'));
 }
 
-function caseDeleteButton(items, { bulk = false, small = false } = {}) {
+function DeleteCases({ items, bulk = false, small = false }) {
   const label = bulk ? '删除所选' : '删除用例';
-  const button = h('button', { class: 'btn danger' + (small ? ' sm icon' : ''),
+  return v('button', { class: 'btn danger' + (small ? ' sm icon' : ''),
     title: label, 'aria-label': small ? `删除用例 ${items[0].case_id}` : label,
-    onClick: (event) => { event.stopPropagation(); deleteCases(items, button, bulk); },
-  }, icon('trash'), !small && label);
-  return button;
+    onClick: (event) => { event.stopPropagation(); deleteCases(items, event.currentTarget, bulk); },
+  }, v(Glyph, { name: 'trash' }), !small && label);
 }
 
 async function deleteCases(items, button, bulk) {
@@ -515,10 +526,6 @@ async function caseDrawer(projectId, caseId) {
   const subtitle = `${item.id} · ${item.kind === 'ui' ? '页面用例' : '接口用例'} · 菜单名 ${item.module} · 第 ${item.revision} 版`;
   drawer({ title: item.title, subtitle, body, wide: true,
     foot: [h('button', { class: 'btn', onClick: () => closeOverlay() }, '关闭'), item.replayable && run] });
-}
-
-function caseStatus(item) {
-  return stateResults(item);
 }
 
 function hasRequestValue(value) {
