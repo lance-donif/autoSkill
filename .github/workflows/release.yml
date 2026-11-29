@@ -130,7 +130,7 @@ jobs:
           if [[ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns && "$(< /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" == 1 ]]; then
             sudo apparmor_parser -r <<PROFILE
           abi <abi/4.0>,
-          include <tunables/global>,
+          include <tunables/global>
           profile autoskill-release-chrome "$build/fresh/bundle/autoskill/vendor/linux-$ARCH/chrome/$browser/chrome" flags=(unconfined) {
             userns,
           }
