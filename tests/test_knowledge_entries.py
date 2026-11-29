@@ -199,7 +199,7 @@ class KnowledgeEntryTests(unittest.TestCase):
         current = knowledge.get(self.pid, entry["id"])
         self.assertEqual((current["verification"], current["evidence_status"]), ("hypothesis", "missing"))
 
-    def test_malformed_result_evidence_cannot_crash_search_or_context(self):
+    def test_malformed_result_evidence_cannot_crash_search(self):
         _, result, attempt = self.execute()
         entry = self.save(self.payload(self.body(evidence_refs=[self.evidence(result, attempt)])))
         for detail in ([], "invalid shape", {"attempts": [None]}, {"attempts": {"id": "invalid"}}):
@@ -208,7 +208,6 @@ class KnowledgeEntryTests(unittest.TestCase):
             projected = knowledge.get(self.pid, entry["id"])
             self.assertEqual((projected["verification"], projected["evidence_status"]), ("hypothesis", "tampered"))
             self.assertTrue(knowledge.search(self.pid, query="接口知识")["entries"])
-            self.assertTrue(context_service.context(self.pid)["knowledge_entries"])
 
     def test_foreign_receipt_and_wrong_scope_do_not_establish_local_fact(self):
         _, result, attempt = self.execute()

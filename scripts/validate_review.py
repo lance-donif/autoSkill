@@ -18,7 +18,7 @@ PYTHON_SUITES = {
     "conventions": ["test_conventions.py"],
     "workflow": ["test_workflow.py", "test_cli_workflow_loop.py", "test_host_context.py", "test_native_evidence.py"],
     "knowledge": ["test_failure_context.py", "test_knowledge_entries.py", "test_knowledge_workflow.py",
-                  "test_knowledge_transfer.py", "test_knowledge_transport.py"],
+                  "test_context_cli_inputs.py", "test_knowledge_transport.py", "test_sync_conflicts_and_packs.py"],
     "review-tools": ["test_code_review.py"],
     "environments": ["test_environments_delivery.py", "test_sync_error_archive.py"],
 }
