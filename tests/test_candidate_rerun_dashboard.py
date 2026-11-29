@@ -79,8 +79,9 @@ class CandidateRerunDashboardTests(unittest.TestCase):
         self.assertEqual(self.original['status'], 'Fail')
         self.assertEqual(projects.cases(self.pid), [])
         self.service = DataServer(self.workspace)
-        self.addCleanup(self.service.close)
+        # Stop the server before waiting for its last dispatcher.
         self.addCleanup(self.wait_for_worker)
+        self.addCleanup(self.service.close)
         context = self.browser.new_context(viewport={'width': 1440, 'height': 1000})
         self.addCleanup(context.close)
         self.page = context.new_page()

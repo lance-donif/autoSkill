@@ -92,7 +92,7 @@ class BrowserVisibilityTests(unittest.TestCase):
                 "assertions": [{"assertion": "title", "expected": "Ready"}]})
             projects.save_cases(pid, [case])
             projects.set_auth(pid, {"ui_case": case["id"]})
-            for command in (["run", pid], ["run", pid, "--engine", "selenium"], ["login", pid, "--force"]):
+            for command in (["run", pid], ["run", pid, "--engine", "playwright"], ["login", pid, "--force"]):
                 with self.subTest(command=command):
                     completed = subprocess.run([sys.executable, "-m", "autoskill", *command], capture_output=True, text=True,
                                                timeout=30, check=False)

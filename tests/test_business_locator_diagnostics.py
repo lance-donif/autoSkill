@@ -11,7 +11,7 @@ from test_business_locators import BusinessSite
 from autoskill import paths
 from autoskill.replay import codegen, ui
 from autoskill.replay.playwright_driver import DOM_JS, PlaywrightDriver
-from autoskill.replay.selenium_driver import SeleniumDriver
+from autoskill.replay.selenium_export import SeleniumDriver
 
 
 class BusinessLocatorDiagnostics(unittest.TestCase):
@@ -51,7 +51,7 @@ class BusinessLocatorDiagnostics(unittest.TestCase):
         case = {'id': 'UI-AMBIGUOUS', 'kind': 'ui', 'title': '操作指定商品', 'extensions': {'automation': {
             'start_url': '/', 'actions': [{'action': 'click', 'locators': locators}], 'assertions': []}}}
         with tempfile.TemporaryDirectory() as directory:
-            for engine in ('playwright', 'selenium'):
+            for engine in (('playwright', 'selenium') if paths.chromedriver() else ('playwright',)):
                 file = Path(directory) / (engine + '.py')
                 file.write_text(codegen.script([case], site.url, engine), encoding='utf-8')
                 environment = {**os.environ, 'PYTHONPATH': '', 'HEADED': '0', 'TIMEOUT': '0',

@@ -1,6 +1,6 @@
 ---
 name: autoskill
-description: 在 DSH/AI 对话中一次完成测试：先交付完整14列用例Excel，按表实际执行并回填，只有真实通过的UI/API候选才发布为可复用案例；失败留在Excel、报告与证据。自动化测试与持续需求维护。宿主 AI 拆解需求、补齐遗漏、关联用例并维护变更；页面实操录制后用 Playwright/Selenium/HTTP 回放，保留原生 Selenium、Postman 和 Apifox 资产；AI 问数按一条多轮用例验证答案、反问与流式负载。设计表、执行证据和定时任务可在仪表盘查看。用户提到系统测试、需求用例、遗漏审查、变更维护、回归、接口测试、原生测试导入、AI 对话评估、问数压测、定时巡检或 autoSkill 时使用。
+description: 在 DSH/AI 对话中一次完成测试：先交付完整14列用例Excel，按表实际执行并回填，只有真实通过的UI/API候选才发布为可复用案例；失败留在Excel、报告与证据。自动化测试与持续需求维护。宿主 AI 拆解需求、补齐遗漏、关联用例并维护变更；页面实操录制后用 Playwright/HTTP 回放，保留原生 Selenium、Postman 和 Apifox 资产；AI 问数按一条多轮用例验证答案、反问与流式负载。设计表、执行证据和定时任务可在仪表盘查看。用户提到系统测试、需求用例、遗漏审查、变更维护、回归、接口测试、原生测试导入、AI 对话评估、问数压测、定时巡检或 autoSkill 时使用。
 ---
 
 # autoSkill
@@ -240,7 +240,7 @@ Linux 部署用 `AUTOSKILL_SYNC_DIR` 收集开发同步来的通过状态用例�
 ## 边界
 
 - 浏览器与接口执行不限制站点：导航、刷新、跨站跳转和资源请求走正常网络，不需要 `--allow-origin`。旧的 `allowed_origins` 仅保留兼容，不再控制访问。
-- 浏览器：默认使用本机已安装的 Chrome，找不到或启动不了时自动改用随包浏览器；`autoskill settings --browser bundled` 改为只用随包浏览器（`system` 改回）。Selenium 回放始终使用随包浏览器。
+- 浏览器：默认使用本机已安装的 Chrome，找不到或启动不了时自动改用随包浏览器；`autoskill settings --browser bundled` 改为只用随包浏览器（`system` 改回）。导出仍提供独立 Selenium 脚本。
 - 内网自签名证书：`autoskill project update <项目> --insecure-tls on`。
 - 页面很慢：打开页面最多等 90 秒，单步找元素最多等 20 秒；分别用 `--page-load <秒>` 和 `--timeout <秒>` 调整。
 - 用例里的操作（包括删除）都会照常回放，没有额外的开关：执行什么由用户的用例决定。

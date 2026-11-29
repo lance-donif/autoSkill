@@ -23,7 +23,6 @@ def main():
     sources = {
         "python": fetch_python(assets, f"{machine}-unknown-linux-gnu"),
         "chrome": fetch(base + f"/chrome-{cft}.zip", assets / "chrome" / "chrome.zip"),
-        "chromedriver": fetch(base + f"/chromedriver-{cft}.zip", assets / "chromedriver" / "chromedriver.zip"),
         "agent_browser": fetch(f"https://registry.npmjs.org/agent-browser/-/agent-browser-{AGENT_BROWSER}.tgz",
                                assets / "agent-browser" / "agent-browser.tgz"),
         "agent_browser_native": fetch(

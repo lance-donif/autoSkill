@@ -44,15 +44,12 @@ class BundlePruning(unittest.TestCase):
         self.assertTrue(media.exists())
 
     def test_trim_preserves_runtime_targets_and_updates_original_wheel_records(self):
-        manager = self.file("selenium/webdriver/common/windows/selenium-manager.exe")
-        linux = self.file("selenium/webdriver/common/linux/selenium-manager")
-        mac = self.file("selenium/webdriver/common/macos/selenium-manager")
         fixture = self.file("numpy/_core/tests/data/fixture.npy")
         runtime = self.file("numpy/testing/_private/utils.py")
         unrelated = self.file("native_extension/test/runtime.py")
         license_file = self.file("numpy-2.dist-info/licenses/LICENSE")
         record = self.file("numpy-2.dist-info/RECORD", "numpy/_core/tests/data/fixture.npy,sha256=demo,10\nnumpy/testing/_private/utils.py,,\n")
-        builder.prune_site_packages(self.root, "windows-x64")
-        self.assertTrue(all(p.exists() for p in (manager, runtime, unrelated, license_file)))
-        self.assertFalse(any(p.exists() for p in (linux, mac, fixture)))
+        builder.prune_site_packages(self.root)
+        self.assertTrue(all(p.exists() for p in (runtime, unrelated, license_file)))
+        self.assertFalse(fixture.exists())
         self.assertEqual(record.read_text(), "numpy/testing/_private/utils.py,,\n")

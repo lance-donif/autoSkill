@@ -199,8 +199,6 @@ async function editor(task, done, projects) {
   const title = h('input', { class: 'input', id: 'tk-title', value: task ? task.title : '', placeholder: '例如：每日回归', autofocus: !task });
   const project = h('select', { class: 'select', id: 'tk-project', disabled: !!task },
     projects.map((p) => h('option', { value: p.id, selected: task ? task.project_id === p.id : scope().projects[0] === p.id }, p.name)));
-  const engine = h('select', { class: 'select', id: 'tk-engine' },
-    ['playwright', 'selenium'].map((e) => h('option', { value: e, selected: (task ? task.engine : 'playwright') === e }, ENGINE[e])));
   const headed = h('input', { class: 'check', type: 'checkbox', id: 'tk-headed', checked: task ? (task.headed ?? task.effective_headed ?? preferredHeaded()) : preferredHeaded() });
   const kind = h('div', { class: 'seg', role: 'group', 'aria-label': '执行规则' });
   const detail = h('div', { class: 'stack', style: 'gap:12px' });
@@ -217,7 +215,6 @@ async function editor(task, done, projects) {
     h('div', { class: 'field' }, h('span', { class: 'label' }, '执行哪些用例'),
       h('label', { class: 'row', for: 'tk-all' }, allCases, '全部用例（以后新增的用例也会包含）'), caseBox,
       h('span', { class: 'hint' }, '前置用例（如登录）会自动先执行，不需要单独选。')),
-    h('div', { class: 'field' }, h('label', { for: 'tk-engine' }, '回放引擎'), engine),
     h('div', { class: 'field' }, h('label', { class: 'row', for: 'tk-headed' }, headed, '显示浏览器窗口'),
       h('span', { class: 'hint' }, '此任务单独保存这个选择，立即运行、定时执行和重启后都沿用。')));
   const target = targetEditor(task, project, (value) => { replayFields.hidden = value !== 'replay'; });
@@ -269,7 +266,7 @@ async function editor(task, done, projects) {
     const isReplay = selected.kind === 'replay';
     return {
       title: title.value, project_id: project.value, ...selected,
-      engine: isReplay ? engine.value : 'native',
+      engine: isReplay ? 'playwright' : 'native',
       case_ids: isReplay && !allCases.checked ? [...picked] : [],
       headed: headed.checked,
       ...(isReplay ? contextEditor.values() : {}),

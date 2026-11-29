@@ -232,11 +232,11 @@ def doctor(launch: bool = False) -> dict:
 
     from . import platforms
 
-    modules = ("playwright", "selenium", "httpx", "jsonschema", "openpyxl", "starlette", "uvicorn")
+    modules = ("playwright", "httpx", "jsonschema", "openpyxl", "starlette", "uvicorn", "onnxruntime", "locust")
     report = {
         "platform": platforms.system_info(),
         "bundled_runtime": paths.VENDOR.is_dir(),
-        "chrome": paths.chrome(), "chromedriver": paths.chromedriver(), "agent_browser": paths.agent_browser(),
+        "chrome": paths.chrome(), "agent_browser": paths.agent_browser(),
         "python": sys.version.split()[0],
         "modules": {name: importlib.util.find_spec(name) is not None for name in modules},
         "workspace": str(paths.workspace()), "network": "不联网、不下载、不检查更新",
@@ -247,12 +247,12 @@ def doctor(launch: bool = False) -> dict:
     problems += [name for name, ok in report["modules"].items() if not ok]
     if sys.platform == "linux" and importlib.util.find_spec("cryptography") is None:
         problems.append("cryptography（Linux 本机凭据加密）")
-    problems += [name for name in ("chrome", "chromedriver", "agent_browser") if not report[name]]
+    problems += [name for name in ("chrome", "agent_browser") if not report[name]]
     if launch and not problems:
-        report["browser_versions"] = platforms.browser_pair(paths.chrome(bundled=True), report["chromedriver"])
+        report["browser_versions"] = platforms.binary_status(report["chrome"])
         report["agent_browser_version"] = platforms.binary_status(report["agent_browser"])
         if not report["browser_versions"]["ok"] or not report["agent_browser_version"]["ok"]:
-            problems.append("浏览器 / 驱动版本或运行时系统库，请查看 browser_versions 和 agent_browser_version")
+            problems.append("请查看 browser_versions 和 agent_browser_version")
     if launch and not problems:
         report["browser_launch"] = launch_check()
         problems += [f"{engine} 浏览器" for engine, result in report["browser_launch"].items() if result != "ok"]

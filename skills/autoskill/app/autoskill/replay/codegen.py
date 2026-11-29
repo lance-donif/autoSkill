@@ -195,9 +195,9 @@ def _standalone_source(value) -> str:
 
 def _runtime_support(engine: str) -> str:
     """Embed the same locators, actions and checks without requiring an autoSkill installation."""
-    from . import playwright_driver, selenium_driver
+    from . import playwright_driver, selenium_export
 
-    module = playwright_driver if engine == "playwright" else selenium_driver
+    module = playwright_driver if engine == "playwright" else selenium_export
     driver = module.PlaywrightDriver if engine == "playwright" else module.SeleniumDriver
     field = "page" if engine == "playwright" else "wd"
     support = '''
@@ -279,6 +279,9 @@ def _function(case: dict, engine: str) -> tuple[str, str]:
     return name, "\n".join(body)
 
 
+EXPORT_ENGINES = ("playwright", "selenium")
+
+
 def script(chain: list[dict], base_url: str, engine: str) -> str:
     """A complete standalone script: prerequisites first, then the case itself."""
     header, main, arg, pad = (PW_HEADER, PW_MAIN, "page", " " * 12) if engine == "playwright" else (SE_HEADER, SE_MAIN, "driver", " " * 8)
@@ -315,7 +318,7 @@ def export(project_id: str, out: str | None = None) -> dict:
         if any(c["kind"] != "ui" for c in chain):
             notes.append(f"{case['id']} 的前置里有接口用例，独立脚本只包含页面步骤")
             chain = [c for c in chain if c["kind"] == "ui"]
-        for engine in ("playwright", "selenium"):
+        for engine in EXPORT_ENGINES:
             try:
                 source = script(chain, base_url, engine)
             except ValueError as error:

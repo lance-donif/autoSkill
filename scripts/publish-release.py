@@ -99,6 +99,22 @@ def verify_ui_source(verified: dict[str, str]) -> dict:
     return digests
 
 
+def checked_smoke(proof: Path, package: dict, version: str) -> dict:
+    receipt = json.loads((proof / (package["target"] + "-smoke.json")).read_text(encoding="utf-8"))
+    archive = receipt["release"]
+    if (receipt["target"] != package["target"] or archive["archive_sha256"] != package["sha256"]
+            or archive["zip_bytes"] != package["bytes"] or archive["tag"] != "v" + version
+            or archive["uv_lock_sha256"] != package["uv_lock_sha256"]):
+        raise ValueError("Native smoke receipt refers to a different ZIP: " + package["file"])
+    if (archive["zip_crc_ok"] is not True or receipt["runtime_files_verified"] != package["runtime_files"]
+            or receipt["python"] != package["python"] or receipt["browser_launch"] != {"playwright": "ok"}
+            or receipt["captcha"] != "1234" or receipt["load"]["requests"] != 2
+            or receipt["center"] != {"role": "center", "version": version} or not receipt["playwright"]["run_id"]
+            or not receipt["knowledge"]["sha256"]):
+        raise ValueError("Incomplete native package verification: " + package["target"])
+    return receipt
+
+
 def publish(files: list[tuple[Path, dict]], notes: str, tag: str, commit: str) -> tuple[dict, list[dict]]:
     releases = api("GET", "/releases?per_page=100")
     release = next((r for r in releases if r["tag_name"] == tag), None)
@@ -141,30 +157,41 @@ def main():
     archives.sort(key=lambda p: list(TARGETS).index(p.name))
     packages = [describe_archive(p, version) for p in archives]
     args.proof.mkdir(parents=True, exist_ok=True)
+    lock_digest = hashlib.sha256((ROOT / "uv.lock").read_bytes()).hexdigest()
+    for package in packages:
+        if package.get("uv_lock_sha256") != lock_digest or any(wheel["name"].lower() == "selenium" for wheel in package["wheels"]):
+            raise ValueError("Unexpected wheel inventory: " + package["file"])
+    receipts = [checked_smoke(args.proof, package, version) for package in packages]
+    for package, receipt in zip(packages, receipts):
+        package["verification"].update(mode="native-offline-smoke", functional_tests_run=True,
+                                       runtime_files_verified=receipt["runtime_files_verified"])
+    proof_file = args.proof / "offline-verification.json"
+    proof_file.write_text(json.dumps(receipts, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    proof_data = {"file": proof_file.name, "bytes": proof_file.stat().st_size,
+                  "sha256": hashlib.sha256(proof_file.read_bytes()).hexdigest()}
     checksum = args.proof / "SHA256SUMS.txt"
     checksum.write_text("".join(p["sha256"] + "  " + p["file"] + "\n" for p in packages), encoding="ascii")
     checksum_data = {"file": checksum.name, "bytes": checksum.stat().st_size, "sha256": hashlib.sha256(checksum.read_bytes()).hexdigest()}
-    files = [*zip(archives, packages), (checksum, checksum_data)]
+    files = [*zip(archives, packages), (proof_file, proof_data), (checksum, checksum_data)]
     (args.proof / "archive-check.json").write_text(json.dumps(packages, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     notes_file = ROOT / "docs" / "releases" / f"{tag}.md"
     highlights = notes_file.read_text(encoding="utf-8").strip() + "\n\n" if notes_file.is_file() else ""
-    notes = (f"## autoSkill {tag}\n\n提供 3 个按操作系统和 CPU 划分的安装包，另附 SHA256SUMS.txt。\n\n"
+    notes = (f"## autoSkill {tag}\n\n提供 3 个按操作系统和 CPU 划分的安装包，另附校验清单和三平台验收记录。\n\n"
              "| 安装包 | 用途 |\n| --- | --- |\n"
              "| autoSkill-Windows-x64-Offline.zip | Windows 10/11 Intel/AMD x64 |\n"
              "| autoSkill-Linux-x64-Offline.zip | Linux x86_64 |\n"
              "| autoSkill-Linux-arm64-Offline.zip | Linux ARM64 / 统信 UOS ARM64（鲲鹏、飞腾等） |\n\n"
-             "各包均包含原生 Python、Chrome for Testing、匹配的 chromedriver、agent-browser、Playwright / Selenium 库。"
+             "各包均包含原生 Python、Chrome for Testing、agent-browser、Playwright、ONNX 验证码和 Locust 压测运行时。"
              "解压根目录可作为 DSH 的本地插件目录。Linux / UOS 先运行 `sh setup-linux.sh`，详见包内 docs/Linux-DSH.md。\n\n"
-             "Linux / UOS 需要 glibc >= 2.28 和浏览器依赖的系统共享库，包不替换系统库。旧版 UOS 的系统库可能无法运行包内 Chrome；"
-             "可在 setup-linux.sh 中指定系统 Chromium 和匹配驱动。UOS 不在 Playwright 官方支持的发行版列表内，"
-             "尚未在 UOS ARM64 真机验证，不承诺所有 UOS 版本开箱即用。DSH 宿主需 Node >= 24.9。\n\n"
+             "Linux / UOS 需要 glibc >= 2.28 和浏览器依赖的系统共享库。旧版 UOS 可通过 setup-linux.sh 指定系统 Chromium。"
+             "本次 ARM64 验收使用 Ubuntu 24.04 原生运行器，统信 UOS 真机待验收。DSH 宿主需 Node >= 24.9。\n\n"
              f"{highlights}"
              "## 数据与更新\n\n"
              "程序与数据目录分离：升级只替换程序并重新加载 DSH 插件，继续使用原外置数据目录；本发布包不包含用户数据或模型密钥。"
              "知识、用例、报告及版本来源按项目归档，旧证据保留原字节。项目分享包携带项目报告附件，完整运行历史、截图、凭据和登录态使用 `autoskill data export` 备份。"
              "首次从旧 workspace 迁入时使用内置数据管理或 `data import` 复制到空目录，不覆盖或合并已有目录。\n\n"
              "## 发布校验\n\n"
-             "三个包均检查 ZIP 结构与 CRC、逐文件 SHA-256 和包内界面源码。Linux x64 使用包内运行时执行浏览器与中断恢复用例。"
+             "三个包均检查 ZIP CRC、逐文件 SHA-256 和界面源码。解包后实测 Playwright 回放、报告恢复、ONNX 验证码、Locust 压测和执行中心启动。"
              "可用附件 `SHA256SUMS.txt` 核对下载内容。\n\n"
              f"源码提交：`{commit}`\n\n| 附件 | 字节 | SHA-256 |\n| --- | ---: | --- |\n" +
              "".join(f"| {p['file']} | {p['bytes']:,} | `{p['sha256']}` |\n" for p in packages))
@@ -172,10 +199,11 @@ def main():
     for package, uploaded in zip(packages, finals):
         package.update(asset_id=uploaded["id"], download_url=uploaded["browser_download_url"])
         package["verification"]["uploaded_digest_verified"] = True
-    verification = {"mode": "archive-only", "functional_tests_run": False, "zip_crc_ok": True, "uploaded_digest_verified": True}
+    verification = {"mode": "native-offline-smoke", "functional_tests_run": True, "zip_crc_ok": True, "uploaded_digest_verified": True}
     result = {**packages[0], "packages": packages, "package_count": len(packages), "tag": tag, "built_from_commit": commit,
               "release_id": release["id"], "release_url": release["html_url"], "verification": verification,
               "checksum_asset": {**checksum_data, "asset_id": finals[-1]["id"], "download_url": finals[-1]["browser_download_url"]},
+              "verification_asset": {**proof_data, "asset_id": finals[-2]["id"], "download_url": finals[-2]["browser_download_url"]},
               "real_dsh_agent_sandbox_verified": False, "uos_hardware_verified": False}
     (args.proof / "upload-check.json").write_text(json.dumps(finals, indent=2) + "\n", encoding="utf-8")
     args.result.mkdir(parents=True, exist_ok=True)

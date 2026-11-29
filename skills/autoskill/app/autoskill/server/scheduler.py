@@ -148,8 +148,8 @@ def _clean(spec: dict, *, previous: dict | None = None) -> dict:
     if kind not in ("replay", "native"):
         raise ValueError("任务类型需要是 replay 或 native")
     engine = spec.get("engine") or ("playwright" if kind == "replay" else "native")
-    if kind == "replay" and engine not in runner.ENGINES:
-        raise ValueError("回放引擎只能是 playwright 或 selenium")
+    if kind == "replay":
+        engine = runner.replay_engine(engine)
     projects.path(spec["project_id"])
     case_ids = list(spec.get("case_ids") or [])
     if kind == "replay":

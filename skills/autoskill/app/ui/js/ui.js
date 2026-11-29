@@ -1,7 +1,7 @@
 // Shared interface pieces: overlays, menus, empty states, the run launcher.
 import { h, icon } from './core.js';
 import { launchRuns } from './run-launcher.js';
-export { preferredEngine, setEngine, preferredHeaded, setHeaded } from './preferences.js';
+export { preferredEngine, preferredHeaded, setHeaded } from './preferences.js';
 
 const layer = () => document.getElementById('layer');
 let closeCurrent = null;

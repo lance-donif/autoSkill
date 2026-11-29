@@ -21,7 +21,7 @@ PYTHONPATH=skills/autoskill/app python -m autoskill dashboard --port 8787
 
 Browser and host test env vars:
 - `AUTOSKILL_CHROMIUM`: Chromium binary for dashboard E2E (`paths.chrome()`).
-- `AUTOSKILL_CHROMEDRIVER` / `AUTOSKILL_AGENT_BROWSER`: matching driver and native recorder binary for Selenium/recording suites.
+- `AUTOSKILL_AGENT_BROWSER`: native recorder binary. Standalone Selenium export checks require separately installed Selenium and ChromeDriver.
 - Linux visible-window tests require X11 (`xwininfo`, `xprop`). `AUTOSKILL_DSH_SDK_ROOT` enables Node SDK integration checks. Always inspect skip counts when reporting coverage.
 
 ## Static checks
@@ -57,7 +57,7 @@ PRs, `main` pushes, and manual dispatches run `.github/workflows/lint.yml` (`ruf
 ### Recording, case model & replay engines
 - `recorder/session.py` drives `agent-browser`; `--session` or `AUTOSKILL_SESSION` isolates browser windows and recordings. `record start --reuse` replays a fixed UI prerequisite before capturing new steps. `recorder/capture.py` keeps raw CDP/HAR payloads for conversation assets (`conversation build`).
 - `core/store.py` validates cases against `references/case.schema.json`. Adding an IR action or assertion requires updating `replay/ir.py`, `replay/ui.py`, drivers, `replay/codegen.py`, `recorder/session.py`, and `SKILL.md`.
-- `runner.py` & `execution_inputs.py` freeze definitions, dependencies, environment inputs, and engine identity at enqueue. `replay/ui.py` and `replay/api.py` execute UI (Playwright/Selenium) and HTTP steps; `codegen.py` embeds shared locator/context/assertion logic plus `MISSING_VARIABLE` / `_require_resolved` for standalone scripts.
+- `runner.py` & `execution_inputs.py` freeze definitions, dependencies, environment inputs, and engine identity at enqueue. `replay/ui.py` and `replay/api.py` execute UI (Playwright) and HTTP steps; `codegen.py` embeds shared locator/context/assertion logic plus `MISSING_VARIABLE` / `_require_resolved` for standalone scripts.
 - `native_assets.py` & `native_run.py` manage Selenium pytest/unittest, Postman/Newman, Apifox, Locust load/pressure runs, and `ai_eval` multi-turn/audio tests (with `dialogue_judge.py` host judging). Missing third-party CLIs report `Blocked`.
 
 ### Environments, platform accounts, queueing & variables
@@ -76,7 +76,7 @@ PRs, `main` pushes, and manual dispatches run `.github/workflows/lint.yml` (`ruf
 
 - **No approval gates**: Users run their own cases as written (`test_conventions.py` forbids `approvals` in dashboard JS and `replay/api.py`).
 - **Plain-text credentials**: Store and display credentials in plain text inside Project Settings (`/api/platform-accounts`, sync ZIPs); forbid `type: 'password'` in UI JS; never leak passwords into reports, run history, `/api/projects`, or error ZIPs.
-- **Browser lifecycle & preference**: `paths.headed()` resolves saved `dashboard.headed` (visible & maximized by default), overridden per-call by `--headed`/`--headless` or `AUTOSKILL_HEADED=1/0`. Scheduled runs preserve per-task browser mode. Playwright prefers installed Chrome with bundled fallback (`AUTOSKILL_BROWSER`); Selenium uses the configured Chrome/ChromeDriver pair.
+- **Browser lifecycle & preference**: `paths.headed()` resolves saved `dashboard.headed` (visible & maximized by default), overridden per-call by `--headed`/`--headless` or `AUTOSKILL_HEADED=1/0`. Scheduled runs preserve per-task browser mode. Playwright prefers installed Chrome with bundled fallback (`AUTOSKILL_BROWSER`).
 - **One site = one project**: `project create --name` supports requirement-stage projects without an address (`--url` added later before execution). Re-writing the identical `--source-doc` content in one session returns `duplicate: true` without creating a second delivery.
 - **Apple-style UI & minimal copy**: Single accent color from `ui/css/tokens.css`, translucent bars, compact alignment rules ([Dashboard alignment](docs/仪表盘对齐线.md)), and no intro paragraphs, redundant tooltips, or extra management pages.
 - **Dashboard structure**:
@@ -88,4 +88,4 @@ PRs, `main` pushes, and manual dispatches run `.github/workflows/lint.yml` (`ruf
 
 ## Releases
 
-Pushing a `v*` tag or dispatching `.github/workflows/release.yml` on `main` builds Windows x64, Linux x64, and Linux ARM64 offline archives, verifies ZIP/CRC/inventories, executes required Linux x64 browser/recorder/knowledge/native/load tests without skips, publishes all 3 ZIPs + validation log, and commits release evidence back to `main` (always `git pull --rebase` before pushing afterwards). Keep `package.json`, `pyproject.toml`, and `skills/autoskill/app/autoskill/__init__.py` at the same version and update `uv.lock`.
+Pushing a `v*` tag or dispatching `.github/workflows/release.yml` on `main` builds Windows x64, Linux x64, and Linux ARM64 offline archives, verifies ZIP/CRC/inventories, runs Playwright replay, ONNX, Locust, Markdown and center smoke checks from each extracted ZIP, publishes the 3 ZIPs, SHA256SUMS and verification receipts, and commits release evidence back to `main` (always `git pull --rebase` before pushing afterwards). Keep `package.json`, `pyproject.toml`, and `skills/autoskill/app/autoskill/__init__.py` at the same version and update `uv.lock`.

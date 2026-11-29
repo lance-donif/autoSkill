@@ -129,7 +129,7 @@ class DashboardStartupTests(unittest.TestCase):
         expect(self.page).to_have_url('http://127.0.0.1:8787/#/runs/run-1?range=all')
         self.assertEqual(self.preflights, [{'case_ids': ['TC-UI-001']}])
         self.assertEqual(self.started, [{'items': [{'project_id': 'review', 'case_ids': ['TC-UI-001']}],
-                                       'engine': 'selenium', 'headed': False}])
+                                       'engine': 'playwright', 'headed': False}])
 
     def test_slow_initial_revision_does_not_hide_results_or_lose_startup_changes(self):
         self.hold_request('/api/state-revision')

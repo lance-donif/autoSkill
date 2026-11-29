@@ -141,7 +141,7 @@ class PlatformArchiveIntegrityTests(unittest.TestCase):
             readme = (output / "README.md").read_text(encoding="utf-8")
             inventory = json.loads((output / "package-manifest.json").read_bytes())["files"]
             links = re.findall(r"\]\(([^)]+)\)", readme)
-            self.assertIn("autoskill/references/commands.md#原生资产会话捕获与宿主判定", links)
+            self.assertIn("autoskill/references/commands.md", links)
             self.assertIn("autoskill/examples/ticket-desk/ACCEPTANCE.md", links)
             self.assertIn(f"https://github.com/lance-donif/autoSkill/blob/v{version}/reports/交付验证报告.md", links)
             for link in links:

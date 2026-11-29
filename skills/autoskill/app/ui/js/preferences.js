@@ -6,7 +6,7 @@ const LEGACY_KEYS = { theme: 'autoskill.theme', engine: 'autoskill.engine', head
 const listeners = new Set();
 const valid = {
   theme: (value) => value === 'light' || value === 'dark',
-  engine: (value) => value === 'playwright' || value === 'selenium',
+  engine: (value) => value === 'playwright',
   headed: (value) => typeof value === 'boolean',
 };
 const defaults = () => ({ theme: matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light', engine: 'playwright', headed: true });
@@ -88,5 +88,4 @@ function savePreference(key, value) {
 }
 
 export const setTheme = (theme) => savePreference('theme', theme);
-export const setEngine = (engine) => savePreference('engine', engine);
 export const setHeaded = (headed) => savePreference('headed', headed);

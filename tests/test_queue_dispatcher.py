@@ -11,7 +11,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
@@ -148,6 +148,17 @@ class DispatcherTests(unittest.TestCase):
         for site in self.sites:
             site.reset()
         db.init()
+
+    def test_idle_dispatcher_waits_for_the_executor_to_finish_writing(self):
+        child = Mock()
+        child.poll.side_effect = [None, 0]
+        with (patch.dict(runner._children, {123: child}, clear=True),
+              patch.object(jobs, "_service_queue", return_value=(None, float("inf"))),
+              patch.object(jobs, "_idle_seconds", return_value=0)):
+            jobs._dispatch("reap-proof")
+            self.assertEqual(child.poll.call_count, 2)
+            self.assertFalse(runner._children)
+        self.assertFalse(jobs._state_file().exists())
 
     def tearDown(self):
         for site in self.sites:

@@ -19,7 +19,7 @@ from autoskill import conversation_capture, paths, projects
 from autoskill.recorder import session
 from autoskill.replay import codegen, ir, ui
 from autoskill.replay.playwright_driver import PlaywrightDriver
-from autoskill.replay.selenium_driver import SeleniumDriver
+from autoskill.replay.selenium_export import SeleniumDriver
 from autoskill.replay.tabs import Tabs
 
 
@@ -62,7 +62,7 @@ class BrowserSiteServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
-@unittest.skipUnless(paths.agent_browser() and paths.chrome() and paths.chromedriver(), 'complete browser runtime required')
+@unittest.skipUnless(paths.agent_browser() and paths.chrome(), 'complete browser runtime required')
 class TabsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -99,7 +99,10 @@ class TabsTests(unittest.TestCase):
 
     def replay(self, case, exports=False, repeat=False):
         config = {**projects.config('tabs'), 'page_load_seconds': 5, 'timeout_seconds': 2}
-        for engine, cls in [('playwright', PlaywrightDriver), ('selenium', SeleniumDriver)]:
+        drivers = [('playwright', PlaywrightDriver)]
+        if paths.chromedriver():
+            drivers.append(('selenium', SeleniumDriver))
+        for engine, cls in drivers:
             with self.subTest(engine=engine):
                 driver = cls(config)
                 try:
@@ -114,7 +117,7 @@ class TabsTests(unittest.TestCase):
                     self.assertNotIn('from autoskill', source)
                     file = Path(self.tmp.name) / (engine + '_standalone.py')
                     file.write_text(source)
-                    env = {**paths.child_env(), 'CHROME_BINARY': paths.chrome(), 'CHROMEDRIVER': paths.chromedriver(),
+                    env = {**paths.child_env(), 'CHROME_BINARY': paths.chrome(), 'CHROMEDRIVER': paths.chromedriver() or '',
                            'NO_PROXY': 'localhost,127.0.0.1,::1', 'no_proxy': 'localhost,127.0.0.1,::1', 'TIMEOUT': '5'}
                     run = subprocess.run([sys.executable, str(file)], env=env, capture_output=True, text=True, timeout=45, check=False)
                     self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
@@ -202,7 +205,8 @@ class TabsTests(unittest.TestCase):
                        'tabs': {'opened': [{'id': 't2', 'url': '/child'}], 'closed': [], 'active': 't2'}}],
                       'assertions': [{'assertion': 'url_contains', 'expected': '/child'}]}
         case = {'id': 'MISSING', 'kind': 'ui', 'extensions': {'automation': automation}}
-        for cls in (PlaywrightDriver, SeleniumDriver):
+        drivers = (PlaywrightDriver, SeleniumDriver) if paths.chromedriver() else (PlaywrightDriver,)
+        for cls in drivers:
             # This tests a missing popup, not a sub-second initial navigation.
             config = {'base_url': self.base, 'page_load_seconds': 5, 'timeout_seconds': 1}
             driver = cls(config)
@@ -229,7 +233,7 @@ class TabValidationTests(unittest.TestCase):
                 ir.validate({'start_url': '/', 'actions': [step]})
 
 
-@unittest.skipUnless(paths.agent_browser() and paths.chrome() and paths.chromedriver(), 'complete browser runtime required')
+@unittest.skipUnless(paths.agent_browser() and paths.chrome(), 'complete browser runtime required')
 class TabBridgeTests(Sandbox):
     setUpClass = classmethod(TabsTests.setUpClass.__func__)
     tearDownClass = classmethod(TabsTests.tearDownClass.__func__)
@@ -258,6 +262,6 @@ class TabBridgeTests(Sandbox):
             run = completed_recording_run(lambda identity: command('run-status', identity, '--brief'), run_id)
             self.assertEqual(run['status'], 'Pass', run)
             self.assertIn(ui_id, run['publication']['published_ids'])
-        for engine in ('playwright', 'selenium'):
-            run = command('run', 'bridge-tabs', '--case', ui_id, '--engine', engine)
+        for options in ((), ('--engine', 'playwright')):
+            run = command('run', 'bridge-tabs', '--case', ui_id, *options)
             self.assertEqual(run['status'], 'Pass', run)

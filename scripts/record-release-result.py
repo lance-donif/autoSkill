@@ -27,8 +27,9 @@ def main():
         check_text = ('ZIP 结构、CRC、全文件清单、大小与 SHA-256 校验通过；CI 打包阶段未重复运行功能测试，本地功能实测另见专项报告'
                       if data.get('verification', {}).get('mode') == 'archive-only'
                       else 'Windows CI verify、doctor --launch 和回归通过')
-        if (args.proof / 'autoskill-linux-browser-validation.log').is_file():
-            check_text = 'ZIP 结构、CRC、全文件清单、大小和 SHA-256 校验通过。Linux x64 包内运行时的浏览器与中断回归记录随本次发布存档'
+        native_verified = data.get('verification', {}).get('mode') == 'native-offline-smoke'
+        if native_verified:
+            check_text = 'ZIP CRC、全文件 SHA-256、Playwright 回放、报告恢复、ONNX、Locust 及执行中心启动均通过原生 CI 验证'
         shutil.copyfile(source, 'reports/offline-package.json')
         report.update({k: data[k] for k in ('bytes', 'sha256', 'release_url', 'download_url', 'asset_id')})
         report['verification'] = data.get('verification')
@@ -44,7 +45,7 @@ def main():
                 lines[index] = f"| 源码 | `main` / `{tag}`（构建提交 `{data['built_from_commit']}`） | Skill 本体在 `skills/autoskill/`，DSH 插件在 `plugin/` |"
             if line.startswith('| Windows x64 完整离线包 |'):
                 lines[index] = (f"| Windows x64 完整离线包 | `{data['file']}`（Release {tag}） | {data['bytes']:,} 字节。"
-                                f"SHA-256：`{data['sha256']}`；{check_text}；Windows 真机功能本轮未验证 |")
+                                f"SHA-256 `{data['sha256']}`。{check_text} |")
         text = '\n'.join(lines) + '\n'
         if data.get('packages'):
             lines = text.splitlines()
@@ -52,11 +53,11 @@ def main():
             position = next(i for i, line in enumerate(lines) if line.startswith('| Windows x64 完整离线包 |')) + 1
             for package in reversed(data['packages'][1:]):
                 label = 'Linux ARM64 / UOS 离线包' if package['target'] == 'linux-arm64' else 'Linux x64 离线包'
-                lines.insert(position, f"| {label} | `{package['file']}`（Release {tag}） | {package['bytes']:,} 字节；SHA-256：`{package['sha256']}`；需要系统共享库，UOS 真机未验证 |")
+                platform_note = '。统信 UOS 真机待验收' if package['target'] == 'linux-arm64' else ''
+                lines.insert(position, f"| {label} | `{package['file']}`（Release {tag}） | {package['bytes']:,} 字节。SHA-256 `{package['sha256']}`。{check_text}{platform_note} |")
             text = '\n'.join(lines) + '\n'
         note = (f"\n最新发布 {tag}：构建自 `{data['built_from_commit']}`，大小 {data['bytes']:,} 字节，SHA-256 `{data['sha256']}`。"
-                f'{check_text}；流水线结果不代替源码功能或平台真机验收。'
-                'Windows/UOS 真机功能本轮未验证，历史结果保留其原有边界。\n')
+                f'{check_text}。统信 UOS 真机待验收。\n')
         text = text.replace('## 6. 未验证', note + '\n## 6. 未验证', 1)
         path.write_text(text, encoding='utf-8')
     Path('reports/release-status.json').write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')

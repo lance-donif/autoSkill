@@ -133,13 +133,11 @@ def engine_identity(engine: str, browser: bool) -> dict:
     libraries = ["httpx", "jsonschema"]
     runtime = {}
     if browser:
-        implementations += ["replay/ui.py", "replay/tabs.py", f"replay/{engine}_driver.py"]
-        libraries.append(engine)
-        runtime = {"browser": _binary(_playwright_browser() if engine == "playwright" else paths.chrome(bundled=True)),
-                   "fallback_browser": _binary(paths.chrome(bundled=True)) if engine == "playwright" else None,
-                   "chromedriver": _binary(paths.chromedriver()) if engine == "selenium" else None}
-        if engine == "selenium":
-            implementations.append("replay/dom.js")
+        if engine != "playwright":
+            raise ValueError("旧执行器已下线，请用 Playwright 重新运行")
+        implementations += ["replay/ui.py", "replay/tabs.py", "replay/playwright_driver.py"]
+        libraries.append("playwright")
+        runtime = {"browser": _binary(_playwright_browser()), "fallback_browser": _binary(paths.chrome(bundled=True))}
     versions = {}
     for name in libraries:
         try:

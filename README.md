@@ -1,6 +1,6 @@
 # autoSkill
 
-**从需求到回归，测试过程有据可查。** autoSkill 通过技能引导宿主 AI 理解需求、设计带风险优先级的用例、真实执行并维护测试资产；确定性回放（Playwright、Selenium、HTTP）与定时巡检无需调用 AI 模型。
+**从需求到回归，测试过程有据可查。** autoSkill 通过技能引导宿主 AI 理解需求、设计带风险优先级的用例、真实执行并维护测试资产；确定性回放（Playwright、HTTP）与定时巡检无需调用 AI 模型。
 
 它是一个不绑定宿主的通用 Skill：任何能读文件、执行命令的 AI 智能体均可使用，并提供 Windows x64、Linux x64、Linux ARM64（统信 UOS ARM64）三个离线运行时包。Linux 需浏览器系统共享库，UOS 真机尚未验收，见 [平台与第三方支持](docs/平台与第三方支持.md)。
 
@@ -18,7 +18,7 @@
 | 原生资产、AI 问数与接口压测 | `asset import` / `native run` 复用现有 pytest/unittest、Postman/Newman、Apifox 资产；`conversation` 支持 HTTP/SSE/WebSocket 多轮对话与宿主判定；内置 Locust 固定并发/阶梯压测与 JMeter 5.6.3 指标图表 |
 | 定时巡检与多会话并行 | `schedule` 按任务独立保存目标环境、账号与浏览器显示模式并持久化调度；多个 AI 任务通过 `--session` 完全隔离浏览器与录制现场 |
 
-完整离线包自带 Python 3.12、Chrome for Testing、chromedriver、agent-browser 及回放依赖；第三方 CLI（pytest、Newman、Apifox）实际可用状态以 `autoskill engine probe` 为准，见 [原生资产命令](skills/autoskill/references/commands.md#原生资产会话捕获与宿主判定)。
+完整离线包自带 Python 3.12、Chrome for Testing、agent-browser、Playwright、ONNX 验证码和 Locust 压测运行时。
 
 ## 源码目录
 
@@ -75,7 +75,7 @@ autoskill --session "订单测试" run-status <run_id> --brief
 
 ## 开发与验证
 
-需要 Python 3.12、uv、Node 22+ 以及 Chromium/ChromeDriver（通过 `AUTOSKILL_CHROMIUM`、`AUTOSKILL_CHROMEDRIVER`、`AUTOSKILL_AGENT_BROWSER` 指定）。运行 `uv sync --locked` 按 `uv.lock` 安装依赖，然后激活 `.venv`。维护约定与架构契约见仓库根目录 `CLAUDE.md` 与 `AGENTS.md`。
+需要 Python 3.12、uv、Node 22+ 以及 Chromium 和 agent-browser（通过 `AUTOSKILL_CHROMIUM` 和 `AUTOSKILL_AGENT_BROWSER` 指定）。运行 `uv sync --locked` 按 `uv.lock` 安装依赖，然后激活 `.venv`。维护约定与架构契约见仓库根目录 `CLAUDE.md` 与 `AGENTS.md`。
 
 ```bash
 python -m unittest discover -s tests -p "test_*.py"             # Python 回归测试
@@ -87,4 +87,4 @@ python -m unittest discover -s tests -p test_conventions.py     # 项目约定�
 python scripts/code_review.py check --rule repository           # 仓库闭环与 CI 引用检查
 ```
 
-离线包由 `.github/workflows/release.yml` 在 Windows x64、Linux x64、Linux ARM64 原生环境构建并校验 ZIP/CRC/SHA-256，Linux x64 同时在虚拟桌面下跑通包内运行时浏览器与回归验证。历史边界与验证记录见 [`reports/交付验证报告.md`](reports/交付验证报告.md)，构建状态见 `reports/release-status.json`。[最新 Release](https://github.com/lance-donif/autoSkill/releases/latest)
+离线包由 `.github/workflows/release.yml` 在 Windows x64、Linux x64、Linux ARM64 原生环境构建并校验 ZIP/CRC/SHA-256。每个平台都将 ZIP 解包，在随包运行时验证文件清单、实际回放、报告恢复、ONNX 验证码、Locust 压测、Markdown 知识和执行中心。历史边界与验证记录见 [`reports/交付验证报告.md`](reports/交付验证报告.md)，构建状态见 `reports/release-status.json`。[最新 Release](https://github.com/lance-donif/autoSkill/releases/latest)

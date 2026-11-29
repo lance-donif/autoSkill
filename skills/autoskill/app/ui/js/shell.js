@@ -1,7 +1,7 @@
 // The frame around every page: navigation, and the scope bar that says what the numbers below cover.
 import { Component, h as v, render } from '../vendor/preact-10.29.1.js';
-import { h, icon, api, attempt, route, scope, setScope, isDefaultScope, rangeText, RANGES, DEFAULT_RANGE, ENGINE } from './core.js';
-import { menuButton, menuItem, preferredEngine, setEngine, preferredHeaded, setHeaded } from './ui.js';
+import { h, icon, api, attempt, route, scope, setScope, isDefaultScope, rangeText, RANGES, DEFAULT_RANGE } from './core.js';
+import { menuButton, menuItem, preferredHeaded, setHeaded } from './ui.js';
 import { preferenceDataId } from './preferences.js';
 import { Glyph } from './ui-components.js';
 import { renderNavigation } from './navigation.js';
@@ -67,21 +67,11 @@ function projectText(s) {
   return names.length === 1 ? names[0] : `${names[0]} 等 ${names.length} 个项目`;
 }
 
-/** One place for how cases are replayed: engine, visible window, which browser. */
+/** One place for how cases are replayed: visible window and browser. */
 export function runSettings() {
-  const trigger = h('button', { class: 'btn', title: '回放设置：引擎、浏览器窗口、使用哪个浏览器' }, icon('sliders'), '回放设置');
+  const trigger = h('button', { class: 'btn', title: '回放设置' }, icon('sliders'), '回放设置');
   return menuButton(trigger, (menu) => {
     const browser = state.status?.browser ?? {};
-    const engines = h('div', { class: 'seg', role: 'group', 'aria-label': '页面用例的回放引擎' },
-      ['playwright', 'selenium'].map((engine) => h('button', {
-        'aria-pressed': String(preferredEngine() === engine),
-        onClick: async (event) => {
-          const button = event.currentTarget;
-          if (await attempt(() => setEngine(engine), button)) {
-            for (const other of engines.children) other.setAttribute('aria-pressed', String(other === button));
-          }
-        },
-      }, ENGINE[engine])));
     const toggle = (label, on, onChange) => {
       const button = h('button', { class: 'switch', role: 'switch', 'aria-checked': String(on), 'aria-label': label });
       button.addEventListener('click', async () => {
@@ -94,10 +84,8 @@ export function runSettings() {
       h('div', { class: 'grow' }, h('div', { class: 'setting-title' }, title), note && h('div', { class: 'setting-note' }, note)), control);
     menu.classList.add('settings');
     menu.append(
-      row('回放引擎', '只影响页面用例；接口用例始终走 HTTP', engines),
-      h('div', { class: 'menu-sep' }),
       row('显示浏览器窗口', null, toggle('显示浏览器窗口', preferredHeaded(), (on) => setHeaded(on))),
-      row('使用本机 Chrome', browser.system ? '启动不了时改用随包浏览器；Selenium 始终用随包浏览器' : '没有找到本机 Chrome，正在使用随包浏览器',
+      row('使用本机 Chrome', browser.system ? '启动失败时使用随包浏览器' : '没有找到本机 Chrome，正在使用随包浏览器',
         toggle('使用本机 Chrome', browser.mode !== 'bundled', async (on) => {
           const mode = on ? 'system' : 'bundled';
           const saved = await api('/settings', { method: 'PUT', body: { browser: mode, expected_data_id: preferenceDataId() } });

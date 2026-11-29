@@ -59,60 +59,41 @@ def binary_status(binary: str | None) -> dict:
         return {"ok": False, "path": binary, "error": str(error)[:500]}
 
 
-def browser_pair(chrome: str | None, driver: str | None) -> dict:
-    result = {"chrome": binary_status(chrome), "chromedriver": binary_status(driver)}
-    result["ok"] = all(item["ok"] for item in result.values())
-    if result["ok"] and (not result["chrome"].get("major") or
-                          result["chrome"].get("major") != result["chromedriver"].get("major")):
-        result.update(ok=False, error="Chromium / Chrome 与 chromedriver 主版本不匹配，或无法识别版本")
-    return result
-
-
-def configure(chrome: str | None = None, driver: str | None = None) -> dict:
-    """Prefer the shipped pair; older UOS can explicitly use its own matching Chromium pair."""
+def configure(chrome: str | None = None) -> dict:
+    """Select a compatible local Chromium for Playwright without installing anything."""
     info = system_info()
     problems = runtime_problems(info)
     if problems:
         return {"ok": False, "platform": info, "problems": problems}
     explicit_chrome = chrome or os.environ.get("AUTOSKILL_CHROMIUM")
-    explicit_driver = driver or os.environ.get("AUTOSKILL_CHROMEDRIVER")
     previous_explicit, _ = paths._configured_binary("chrome", "AUTOSKILL_CHROMIUM", explicit_only=True)
-    pairs = [(explicit_chrome or paths.chrome(bundled=True), explicit_driver or paths.chromedriver())]
-    if not explicit_chrome and not explicit_driver:
-        pairs.extend((shutil.which(name), shutil.which("chromedriver"))
-                     for name in ("chromium", "chromium-browser", "google-chrome")
-                     if shutil.which(name) and shutil.which("chromedriver"))
+    candidates = [explicit_chrome or paths.chrome(bundled=True)]
+    if not explicit_chrome:
+        candidates.extend(shutil.which(name) for name in ("chromium", "chromium-browser", "google-chrome"))
     attempted = []
-    for index, (browser, driver_path) in enumerate(pairs):
-        check = browser_pair(browser, driver_path)
+    for index, browser in enumerate(dict.fromkeys(candidates)):
+        check = binary_status(browser)
         attempted.append(check)
         if not check["ok"]:
             continue
-        def portable(value):
-            path = Path(value).absolute()
-            return path.relative_to(paths.VENDOR).as_posix() if path.is_relative_to(paths.VENDOR) else str(path)
+        path = Path(check["path"]).absolute()
+        value = path.relative_to(paths.VENDOR).as_posix() if path.is_relative_to(paths.VENDOR) else str(path)
         file = paths.runtime_settings_file()
-        explicit = index == 0 and (explicit_chrome or explicit_driver or previous_explicit)
-        settings = {"chrome": portable(browser), "chromedriver": portable(driver_path),
-                    "browser_selection": "explicit" if explicit else "detected"}
+        settings = {"chrome": value, "browser_selection": "explicit" if index == 0 and (explicit_chrome or previous_explicit) else "detected"}
         with maintenance.access(paths.workspace()), named_lock("runtime-settings", paths.runtime_target()):
             store.write(file, settings)
-        return {"ok": True, "platform": info, "browser_pair": check,
-                "settings": str(file),
-                "next": "autoskill/autoskill doctor --launch，然后在 DSH 安装解压根目录"}
+        return {"ok": True, "platform": info, "browser": check,
+                "settings": str(file), "next": "autoskill/autoskill doctor --launch，然后在 DSH 安装解压根目录"}
     return {"ok": False, "platform": info, "attempts": attempted,
-            "hint": "包内浏览器缺少系统库时，请由管理员安装系统 Chromium 和匹配的 chromedriver。"
-                    "UOS 可运行 sh setup-linux.sh --chromium /绝对路径/chromium --chromedriver /绝对路径/chromedriver。"
-                    "具体缺失库见 attempts；不自动下载、不修改系统库。"}
+            "hint": "UOS 可运行 sh setup-linux.sh --chromium /绝对路径/chromium。具体缺失库见 attempts。"}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--chromium")
-    parser.add_argument("--chromedriver")
-    parser.add_argument("--launch", action="store_true", help="also launch both browsers on a local fixture")
+    parser.add_argument("--launch", action="store_true", help="also launch Playwright on a local fixture")
     args = parser.parse_args()
-    result = configure(args.chromium, args.chromedriver)
+    result = configure(args.chromium)
     if args.launch and result["ok"]:
         from .cli import doctor
         result["doctor"] = doctor(True)

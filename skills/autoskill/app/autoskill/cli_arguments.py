@@ -326,7 +326,7 @@ def parser(*, include_run_engines: bool = True) -> argparse.ArgumentParser:
     dash.add_argument("--port", type=int, help="监听端口")
     dash.add_argument("--headed", action="store_true", help="显示浏览器窗口（默认就是显示）")
     doc = sub.add_parser("doctor", help="检查运行时是否齐全；不联网")
-    doc.add_argument("--launch", action="store_true", help="同时真实启动一次浏览器（Playwright 与 Selenium）")
+    doc.add_argument("--launch", action="store_true", help="用 Playwright 真实启动一次浏览器")
     sub.add_parser("verify", help="按清单校验随包运行时文件的完整性（SHA-256）")
     prefs = sub.add_parser("settings", help="本机设置：用哪个浏览器；不带参数时显示当前设置")
     prefs.add_argument("--browser", choices=("system", "bundled"),

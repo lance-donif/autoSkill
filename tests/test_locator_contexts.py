@@ -17,7 +17,7 @@ from locator_acceptance_fixture import LocatorSite
 from autoskill import paths
 from autoskill.replay import ir, ui
 from autoskill.replay.playwright_driver import DOM_JS, PlaywrightDriver
-from autoskill.replay.selenium_driver import SeleniumDriver
+from autoskill.replay.selenium_export import SeleniumDriver
 
 
 class LocatorModelTests(unittest.TestCase):

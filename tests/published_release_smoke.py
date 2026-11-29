@@ -10,13 +10,16 @@ import os
 import platform
 import runpy
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import zipfile
 from pathlib import Path
+from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 REPOSITORY = "lance-donif/autoSkill"
@@ -218,7 +221,51 @@ def verify_captcha_and_load(calls):
     return {"captcha": "1234", "load": {"run_id": run["id"], "requests": 2}}
 
 
-def exercise(install, root, target, candidate_bundle=False):
+def verify_knowledge(skill, data):
+    file = data.parent / "知识样例.md"
+    content = "# 工单核对\n发布后查看高优先级工单。\n"
+    file.write_text(content, encoding="utf-8")
+    name = "验收/工单.md"
+    cli(skill, data, "knowledge", "write", "ticket-desk", name, "--file", str(file))
+    read = cli(skill, data, "knowledge", "read", "ticket-desk", name)
+    search = cli(skill, data, "knowledge", "search", "ticket-desk", "高优先级")
+    require(read["content"] == content and [item["path"] for item in search["matches"]] == [name],
+            "The packaged Markdown workspace lost the file or its search entry")
+    return {"file": name, "sha256": digest(file)}
+
+
+def verify_center(skill, data):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    env = {**workspace_env(data), "PYTHONPATH": str(skill / "app"), "AUTOSKILL_QUEUE_IDLE_SECONDS": "0.5"}
+    command = [sys.executable, "-m", "autoskill", "dashboard", "--role", "center", "--host", "127.0.0.1", "--port", str(port)]
+    with tempfile.TemporaryFile() as log_file, subprocess.Popen(command, cwd=data.parent, env=env, stdout=log_file, stderr=subprocess.STDOUT) as process:
+        try:
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline and process.poll() is None:
+                try:
+                    with urlopen(f"http://127.0.0.1:{port}/api/status", timeout=2) as response:
+                        state = json.load(response)
+                    require(state["role"] == "center" and Path(state["workspace"]).resolve() == data and state["runtime"]["bundled"],
+                            "The server did not start in the packaged execution center")
+                    return {"role": state["role"], "version": state["version"]}
+                except (TimeoutError, URLError):
+                    time.sleep(.15)
+            log_file.seek(0)
+            raise RuntimeError("The packaged execution center did not start: " + log_file.read().decode("utf-8", errors="replace")[-2000:])
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+
+
+def exercise(install, root, target):
+    from importlib.util import find_spec
+
     skill = install / "autoskill"
     data = root / "本地数据 (new)"
     require(Path(sys.executable).resolve() == (skill / "vendor" / target / TARGETS[target][1]).resolve(), "Expected the package's Python")
@@ -227,8 +274,9 @@ def exercise(install, root, target, candidate_bundle=False):
     doctor = cli(skill, data, "doctor", "--launch")
     vendor = (skill / "vendor").resolve()
     require(doctor["ok"] and doctor["bundled_runtime"] and Path(doctor["workspace"]).resolve() == data, "Doctor selected another workspace or runtime")
-    require(all(Path(doctor[k]).resolve().is_relative_to(vendor) for k in ("chrome", "chromedriver", "agent_browser")), "Doctor selected a system tool")
-    require(doctor["browser_launch"] == {"playwright": "ok", "selenium": "ok"}, "Both packaged browser engines must launch")
+    require(all(Path(doctor[k]).resolve().is_relative_to(vendor) for k in ("chrome", "agent_browser")), "Doctor selected a system tool")
+    require(doctor["browser_launch"] == {"playwright": "ok"}, "The bundled Playwright browser must launch")
+    require(find_spec("selenium") is None and not (vendor / target / "chromedriver").exists(), "An obsolete browser runtime was bundled")
     fixture = runpy.run_path(str(skill / "examples" / "ticket-desk" / "server.py"))
     with fixture["make_server"](port=0) as site:
         calls = observe_api(site)
@@ -238,12 +286,12 @@ def exercise(install, root, target, candidate_bundle=False):
             url = f"http://127.0.0.1:{site.server_port}"
             require(cli(skill, data, "demo", "--url", url)["installed"]["id"] == "ticket-desk", "The packaged demo did not install")
             ui_id, _ = completed(skill, data, "TC-UI-002", "--engine", "playwright")
-            empty_id, _ = completed(skill, data, "TC-UI-003", "--engine", "selenium")
+            empty_id, _ = completed(skill, data, "TC-UI-003", "--engine", "playwright")
             api_id, receipt = completed(skill, data, "TC-API-003", "--api-only")
             with contextlib.closing(sqlite3.connect(data / ".local" / "autoskill.db")) as database:
                 if target.startswith("linux"):
                     modes = database.execute("SELECT engine, headed FROM runs WHERE id IN (?,?)", (ui_id, empty_id))
-                    require(set(modes) == {("playwright", 1), ("selenium", 1)}, "Both native UI runs must use the X display")
+                    require(list(modes) == [("playwright", 1), ("playwright", 1)], "Both UI runs must use the X display")
                 ui = execution_detail(database, ui_id, "TC-UI-002")
                 empty = execution_detail(database, empty_id, "TC-UI-003")
                 api = execution_detail(database, api_id, "TC-API-003")
@@ -265,14 +313,15 @@ def exercise(install, root, target, candidate_bundle=False):
                 retry["api_requests_before_and_after"] = [requests_before, len(calls)]
                 with state.lock:
                     require(tickets == [(t["title"], t["priority"]) for t in state.tickets], "Report retry changed the fixture")
-            extra = verify_captcha_and_load(calls) if candidate_bundle else {}
+            extra = verify_captcha_and_load(calls)
         finally:
             site.shutdown()
             thread.join(timeout=5)
-    return {**extra, "system": platform.platform(), "runtime_files_verified": inventory["files"], "python": doctor["python"],
-            "tools_in_bundle": {k: Path(doctor[k]).resolve().relative_to(vendor).as_posix() for k in ("chrome", "chromedriver", "agent_browser")},
+    return {**extra, "target": target, "system": platform.platform(), "runtime_files_verified": inventory["files"], "python": doctor["python"],
+            "center": verify_center(skill, data), "knowledge": verify_knowledge(skill, data),
+            "tools_in_bundle": {k: Path(doctor[k]).resolve().relative_to(vendor).as_posix() for k in ("chrome", "agent_browser")},
             "browser_launch": doctor["browser_launch"], "playwright": {"run_id": ui_id, "title": "回放创建的工单", "displayed_priority": "高"},
-            "selenium": {"run_id": empty_id, "empty_title_message": "请填写标题"},
+            "required_field": {"run_id": empty_id, "empty_title_message": "请填写标题"},
             "api": {"run_id": api_id, "title": sent["title"], "priority": body["priority"], "status": response["status"]}, "retry": retry}
 
 
@@ -284,12 +333,12 @@ def setup_linux(install, data, target):
     setup = json.loads(result.stdout)
     require(setup["ok"] and setup["platform"]["target"] == target, "Installer did not configure the expected native runtime")
     require(Path(setup["settings"]).resolve().is_relative_to(data), "Installer wrote settings outside the fresh workspace")
-    pair = setup["browser_pair"]
+    browser = setup["browser"]
     vendor = (install / "autoskill/vendor" / target).resolve()
-    require(pair["ok"] and all(Path(pair[k]["path"]).resolve().is_relative_to(vendor) for k in ("chrome", "chromedriver")),
+    require(browser["ok"] and Path(browser["path"]).resolve().is_relative_to(vendor),
             "Installer did not select the bundled Linux browser and driver")
     return {"platform": setup["platform"]["target"], "machine": setup["platform"]["machine"], "distribution": setup["platform"]["distribution"],
-            "chrome": pair["chrome"]["version"], "driver": pair["chromedriver"]["version"], "display": os.environ["DISPLAY"]}
+            "chrome": browser["version"], "display": os.environ["DISPLAY"]}
 
 
 def main():
@@ -299,11 +348,12 @@ def main():
     source.add_argument("--release-tag", help="Install this published tag; the default uses the latest public release")
     source.add_argument("--archive", type=Path, help="Install and verify a locally built offline ZIP")
     parser.add_argument("--work-dir", type=Path, help="Existing empty temporary directory owned by the runner")
+    parser.add_argument("--proof-output", type=Path, help="Write the verified package receipt to this JSON file")
     parser.add_argument("--exercise", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--receipt", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.exercise:
-        result = exercise(args.exercise.resolve(), args.receipt.resolve().parent, args.target, candidate_bundle=args.archive is not None)
+        result = exercise(args.exercise.resolve(), args.receipt.resolve().parent, args.target)
         args.receipt.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
         return
     if args.target.startswith("linux"):
@@ -323,14 +373,14 @@ def main():
         python = install / "autoskill/vendor" / args.target / TARGETS[args.target][1]
         receipt = root / "receipt.json"
         command = [str(python), str(Path(__file__).resolve()), "--target", args.target, "--exercise", str(install), "--receipt", str(receipt)]
-        if args.archive:
-            command.extend(("--archive", str(args.archive.resolve())))
         env = {**workspace_env(data), "PYTHONPATH": str(install / "autoskill/app"), "PYTHONDONTWRITEBYTECODE": "1"}
         subprocess.run(command, cwd=root, env=env, check=True, timeout=600)
         result = {"release": artifact, **json.loads(receipt.read_text(encoding="utf-8"))}
         if setup:
             result["setup"] = setup
         rendered = json.dumps(result, ensure_ascii=False, indent=2)
+        if args.proof_output:
+            args.proof_output.write_text(rendered + "\n", encoding="utf-8")
         log(rendered)
         if os.environ.get("GITHUB_STEP_SUMMARY"):
             with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:

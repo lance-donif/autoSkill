@@ -112,8 +112,10 @@ class ExportLocatorContractTests(unittest.TestCase):
                 self.assertTrue(checked["passed"])
 
 
-@unittest.skipUnless(paths.chrome() and paths.chromedriver(), "matching Chromium and chromedriver required")
+@unittest.skipUnless(paths.chrome(), "local Chromium required")
 class ExportLocatorBrowserTests(unittest.TestCase):
+    engines = ("playwright", "selenium") if paths.chromedriver() else ("playwright",)
+
     def run_export(self, site, automation, engine):
         case = make_case(automation.get("actions", []), automation.get("assertions", []))
         case["extensions"]["automation"]["start_url"] = automation["start_url"]
@@ -122,14 +124,14 @@ class ExportLocatorBrowserTests(unittest.TestCase):
             file = Path(directory) / (engine + ".py")
             file.write_text(source, encoding="utf-8")
             env = {**os.environ, "PYTHONPATH": "", "HEADED": "0", "TIMEOUT": "3", "CHROME_BINARY": paths.chrome(),
-                   "CHROMEDRIVER": paths.chromedriver(), "NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1"}
+                   "CHROMEDRIVER": paths.chromedriver() or "", "NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1"}
             return subprocess.run([sys.executable, "-I", str(file)], cwd=directory, env=env,
                                   capture_output=True, text=True, timeout=60, check=False)
 
-    def test_both_standalone_scripts_really_use_xpath_after_primary_failure_in_mixed_context(self):
+    def test_standalone_script_uses_xpath_after_primary_failure_in_mixed_context(self):
         with LocatorSite() as site:
             site.other_url = site.other_url.replace("127.0.0.1", "localhost")
-            for engine in ("playwright", "selenium"):
+            for engine in self.engines:
                 with self.subTest(engine=engine):
                     value = "导出修改后的名称-" + engine
                     before = len(site.hits)
@@ -140,7 +142,7 @@ class ExportLocatorBrowserTests(unittest.TestCase):
 
     def test_document_xpath_and_legacy_selector_keep_working_after_navigation(self):
         with LocatorSite() as site:
-            for engine in ("playwright", "selenium"):
+            for engine in self.engines:
                 with self.subTest(engine=engine):
                     before = len(site.hits)
                     automation = {"start_url": "/plain", "actions": [
@@ -155,7 +157,7 @@ class ExportLocatorBrowserTests(unittest.TestCase):
 
     def test_missing_context_never_passes_hidden_or_zero_count(self):
         with LocatorSite() as site:
-            for engine in ("playwright", "selenium"):
+            for engine in self.engines:
                 for assertion in ("hidden", "count"):
                     with self.subTest(engine=engine, assertion=assertion):
                         context = site.context
@@ -171,7 +173,7 @@ class ExportLocatorBrowserTests(unittest.TestCase):
 
     def test_closed_shadow_reports_unsupported_in_each_standalone_script(self):
         with LocatorSite() as site:
-            for engine in ("playwright", "selenium"):
+            for engine in self.engines:
                 with self.subTest(engine=engine):
                     automation = {"start_url": "/mixed", "actions": [], "assertions": [{
                         "assertion": "hidden", "context": [{"kind": "shadow", "locators": [{"by": "css", "value": "#closed-shell"}]}],

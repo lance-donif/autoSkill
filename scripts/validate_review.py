@@ -16,7 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON_SUITES = {
     "conventions": ["test_conventions.py"],
-    "execution": ["test_schema_credentials.py", "test_plan_postconditions.py", "test_host_context.py", "test_native_evidence.py"],
+    "execution": ["test_schema_credentials.py", "test_plan_postconditions.py", "test_host_context.py"],
     "knowledge": ["test_failure_context.py", "test_context_cli_inputs.py", "test_knowledge_transport.py", "test_sync_conflicts_and_packs.py"],
     "review-tools": ["test_code_review.py"],
     "environments": ["test_environments_delivery.py", "test_sync_error_archive.py"],

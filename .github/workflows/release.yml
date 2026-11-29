@@ -34,6 +34,7 @@ jobs:
       - name: Pin every build to the release source
         id: source
         run: |
+          python scripts/code_review.py check --rule repository
           test "$RELEASE_TAG" = "v$(jq -r .version package.json)"
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Prepare a private draft for native package transfer
@@ -65,7 +66,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - name: Build Windows x64 package (no functional regression)
+      - name: Build and verify the extracted Windows x64 package
         shell: pwsh
         run: |
           python scripts/record-release-progress.py --stage building
@@ -74,11 +75,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Asset fetch failed' }
           python scripts/build-windows-bundle.py --assets "$build/assets" --output "$build/package" --zip
           if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+          New-Item -ItemType Directory -Path "$build/fresh" | Out-Null
+          python tests/published_release_smoke.py --target windows-x64 --archive "$build/autoSkill-Windows-x64-Offline.zip" --work-dir "$build/fresh" --proof-output "$build/windows-x64-smoke.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Package verification failed' }
       - name: Stage Windows package
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$STAGING_TAG" "$RUNNER_TEMP"/autoskill-windows/autoSkill-*.zip --clobber
+        run: gh release upload "$STAGING_TAG" "$RUNNER_TEMP"/autoskill-windows/autoSkill-*.zip "$RUNNER_TEMP"/autoskill-windows/windows-x64-smoke.json --clobber
   linux:
     needs: staging
     strategy:
@@ -108,70 +112,35 @@ jobs:
         run: |
           python scripts/fetch-linux-assets.py --assets "$RUNNER_TEMP/autoskill-linux/assets" --arch '${{ matrix.arch }}'
           python scripts/build-linux-bundle.py --assets "$RUNNER_TEMP/autoskill-linux/assets" --output "$RUNNER_TEMP/autoskill-linux/package" --arch '${{ matrix.arch }}' --zip
-      - name: Verify Linux package configuration with the bundled browser and driver
-        run: AUTOSKILL_WORKSPACE="$RUNNER_TEMP/autoskill-linux-config-check" sh "$RUNNER_TEMP/autoskill-linux/package/setup-linux.sh"
-      - name: Require real Linux x64 browser and knowledge validation
-        if: matrix.arch == 'x64'
+      - name: Verify the extracted native Linux package
         shell: bash
-        timeout-minutes: 15
+        timeout-minutes: 12
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
-          runtime="$RUNNER_TEMP/autoskill-linux/package/autoskill/vendor/linux-x64"
-          export AUTOSKILL_CHROMIUM="$runtime/chrome/chrome-linux64/chrome"
-          export AUTOSKILL_CHROMEDRIVER="$runtime/chromedriver/chromedriver-linux64/chromedriver"
-          export AUTOSKILL_AGENT_BROWSER="$runtime/agent-browser/agent-browser"
-          export AUTOSKILL_BRIDGE=off
-          if ! command -v xwininfo || ! command -v xprop; then
+          set -euo pipefail
+          build="$RUNNER_TEMP/autoskill-linux"
+          mkdir "$build/fresh"
+          if ! command -v xvfb-run || ! command -v xauth || ! command -v xwininfo; then
             sudo apt-get -o Acquire::Retries=3 update -qq
-            sudo apt-get -y install --no-install-recommends x11-utils
+            sudo apt-get install -y --no-install-recommends xvfb xauth x11-utils
           fi
-          # Ubuntu 24.04 requires an AppArmor userns permission for a portable Chrome binary.
+          browser=chrome-linux64
+          if [[ "$ARCH" == arm64 ]]; then browser=chrome-linux-arm64; fi
           if [[ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns && "$(< /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" == 1 ]]; then
             sudo apparmor_parser -r <<PROFILE
           abi <abi/4.0>,
-          include <tunables/global>
-          profile autoskill-release-chrome "$AUTOSKILL_CHROMIUM" flags=(unconfined) {
+          include <tunables/global>,
+          profile autoskill-release-chrome "$build/fresh/bundle/autoskill/vendor/linux-$ARCH/chrome/$browser/chrome" flags=(unconfined) {
             userns,
           }
           PROFILE
           fi
-          xvfb-run -a -s '-screen 0 1600x900x24' "$runtime/python/bin/python3" - <<'PY' 2>&1 | tee "$RUNNER_TEMP/autoskill-linux-browser-validation.log"
-          import os
-          import subprocess
-          import sys
-          import unittest
-          from pathlib import Path
-
-          for name in ("AUTOSKILL_CHROMIUM", "AUTOSKILL_CHROMEDRIVER", "AUTOSKILL_AGENT_BROWSER"):
-              executable = Path(os.environ[name])
-              if not executable.is_file() or not os.access(executable, os.X_OK):
-                  raise SystemExit("Required bundled runtime missing: " + name)
-              subprocess.run([str(executable), "--version"], check=True, timeout=15)
-          suite = unittest.TestSuite()
-          for pattern in ("test_knowledge_browser.py", "test_native_evidence.py", "test_load_modes.py"):
-              if not (Path("tests") / pattern).is_file():
-                  raise SystemExit("Missing release validation suite: " + pattern)
-              found = unittest.defaultTestLoader.discover("tests", pattern=pattern)
-              if not found.countTestCases():
-                  raise SystemExit("Empty release validation suite: " + pattern)
-              suite.addTests(found)
-          recorder = "test_recorder_browser_compatibility.RecorderBrowserCompatibilityTests."
-          suite.addTests(unittest.defaultTestLoader.loadTestsFromNames([
-              recorder + "test_snapshot_hints_distinguish_same_name_buttons_and_preserve_replay",
-              recorder + "test_saved_setup_stays_on_the_page_and_preserves_the_selected_source_revision",
-              recorder + "test_default_and_explicit_recording_create_mapped_owned_windows",
-          ]))
-          result = unittest.TextTestRunner(verbosity=2).run(suite)
-          if result.skipped:
-              raise SystemExit("Release browser validation must execute, not skip")
-          sys.exit(0 if result.wasSuccessful() else 1)
-          PY
-      - name: Stage Linux package and validation evidence
+          xvfb-run -a -s '-screen 0 1600x900x24' python tests/published_release_smoke.py --target "linux-$ARCH" --archive "$build/autoSkill-Linux-$ARCH-Offline.zip" --work-dir "$build/fresh" --proof-output "$build/linux-$ARCH-smoke.json"
+      - name: Stage the Linux package and verification receipt
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          files=("$RUNNER_TEMP"/autoskill-linux/autoSkill-*.zip)
-          if [[ "${{ matrix.arch }}" == x64 ]]; then files+=("$RUNNER_TEMP/autoskill-linux-browser-validation.log"); fi
-          gh release upload "$STAGING_TAG" "${files[@]}" --clobber
+        run: gh release upload "$STAGING_TAG" "$RUNNER_TEMP"/autoskill-linux/autoSkill-*.zip "$RUNNER_TEMP"/autoskill-linux/linux-*-smoke.json --clobber
   publish:
     needs: [staging, windows, linux]
     if: always() && needs.staging.result == 'success'
@@ -192,12 +161,12 @@ jobs:
           WINDOWS_RESULT: ${{ needs.windows.result }}
           LINUX_RESULT: ${{ needs.linux.result }}
         run: test "$WINDOWS_RESULT" = success && test "$LINUX_RESULT" = success
-      - name: Download native packages and the Linux browser validation log
+      - name: Download the three packages and verification receipts
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download "$STAGING_TAG" --pattern 'autoSkill-*.zip' --dir "$RUNNER_TEMP/autoskill-bundles"
-          gh release download "$STAGING_TAG" --pattern 'autoskill-linux-browser-validation.log' --dir "$RUNNER_TEMP/autoskill-release-proof"
+          gh release download "$STAGING_TAG" --pattern '*-smoke.json' --dir "$RUNNER_TEMP/autoskill-release-proof"
       - name: Verify all uploads before replacement and publish
         env:
           GH_TOKEN: ${{ github.token }}

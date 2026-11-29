@@ -243,7 +243,7 @@ def system_chrome() -> str | None:
 
 
 def chrome(bundled: bool = False) -> str | None:
-    """The browser to drive. `bundled=True` asks for ours, which is the one that matches the bundled chromedriver."""
+    """Choose the browser for Playwright, honoring an explicit local override."""
     prefer_system = not bundled and browser_mode() == "system"
     configured, value = _configured_binary("chrome", "AUTOSKILL_CHROMIUM", explicit_only=prefer_system)
     if configured:
@@ -263,12 +263,11 @@ def browser_info() -> dict:
 
 
 def chromedriver() -> str | None:
-    configured, value = _configured_binary("chromedriver", "AUTOSKILL_CHROMEDRIVER")
-    if configured:
-        return value
-    folder = "chromedriver-linux-arm64" if runtime_target() == "linux-arm64" else "chromedriver-linux64"
-    relative = folder + "/chromedriver" if sys.platform == "linux" else "chromedriver-win64/chromedriver.exe"
-    return _first(VENDOR / "chromedriver" / relative, shutil.which("chromedriver") if sys.platform == "linux" else None)
+    """Locate an explicitly provisioned driver for standalone export checks."""
+    from importlib.util import find_spec
+
+    _, value = _configured_binary("chromedriver", "AUTOSKILL_CHROMEDRIVER", explicit_only=True)
+    return value if value and find_spec("selenium") else None
 
 
 def _native_agent_browser(file: Path) -> str | None:

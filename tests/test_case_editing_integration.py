@@ -132,6 +132,7 @@ class CaseEditingIntegrationTests(DashboardWorkspace):
             with self.subTest(engine=engine):
                 completed = self.manual_run(project_id, identity, engine)
                 self.assertEqual(completed["status"], "Pass", completed)
+                self.assertEqual(completed["engine"], "playwright")
                 result = db.one("SELECT * FROM results WHERE run_id = ?", (completed["id"],))
                 detail = json.loads(result["detail"])
                 self.assertGreaterEqual(detail["fallbacks"], 3)

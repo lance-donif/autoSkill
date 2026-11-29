@@ -94,32 +94,31 @@ class LinuxPlatformTests(unittest.TestCase):
                     self.assertEqual(paths.chrome(), "selected")
                     first.assert_called_once_with(Path("/usr/local/uos/chromium"))
 
-    def test_mismatched_driver_is_not_accepted(self):
-        with patch.object(platforms, "binary_status", side_effect=[{"ok": True, "major": 156}, {"ok": True, "major": 157}]):
-            self.assertFalse(platforms.browser_pair("chrome", "driver")["ok"])
-
-    def test_packaged_chrome_for_testing_matches_the_packaged_driver(self):
+    def test_chromium_version_and_native_linker_errors(self):
         versions = [
             subprocess.CompletedProcess(["chrome", "--version"], 0, "Google Chrome for Testing 157.0.8103.78\n", ""),
-            subprocess.CompletedProcess(["driver", "--version"], 0, "ChromeDriver 157.0.8103.78 (release)\n", ""),
+            subprocess.CompletedProcess(["chrome", "--version"], 1, "", "GLIBC_2.35 not found"),
         ]
         with patch.object(platforms.subprocess, "run", side_effect=versions):
-            pair = platforms.browser_pair("chrome", "driver")
-        self.assertTrue(pair["ok"], pair)
-        self.assertEqual((pair["chrome"]["major"], pair["chromedriver"]["major"]), (157, 157))
+            good = platforms.binary_status("chrome")
+            bad = platforms.binary_status("chrome")
+        self.assertTrue(good["ok"], good)
+        self.assertEqual(good["major"], 157)
+        self.assertFalse(bad["ok"], bad)
+        self.assertIn("GLIBC_2.35 not found", bad["error"])
 
     def test_old_uos_can_select_system_browser_and_persist_it(self):
         with tempfile.TemporaryDirectory() as folder:
             vendor = Path(folder)
             with patch.object(paths, "VENDOR", vendor), patch.object(platforms, "runtime_problems", return_value=[]), \
-                    patch.object(paths, "chrome", return_value="bundled/chrome"), patch.object(paths, "chromedriver", return_value="bundled/driver"), \
-                    patch.object(platforms.shutil, "which", side_effect=lambda n: "/usr/bin/" + n if n in ("chromium", "chromedriver") else None), \
-                    patch.object(platforms, "browser_pair", side_effect=[{"ok": False, "error": "GLIBC_2.35 not found"}, {"ok": True}]), \
+                    patch.object(paths, "chrome", return_value="bundled/chrome"), \
+                    patch.object(platforms.shutil, "which", side_effect=lambda n: "/usr/bin/chromium" if n == "chromium" else None), \
+                    patch.object(platforms, "binary_status", side_effect=[{"ok": False, "error": "GLIBC_2.35 not found"}, {"ok": True, "path": "/usr/bin/chromium"}]), \
                     patch.dict(os.environ, {"AUTOSKILL_WORKSPACE": str(vendor / "data")}, clear=True):
                 result = platforms.configure()
                 self.assertTrue(result["ok"])
                 self.assertEqual(json.loads(paths.runtime_settings_file().read_text()),
-                                 {"chrome": "/usr/bin/chromium", "chromedriver": "/usr/bin/chromedriver", "browser_selection": "detected"})
+                                 {"chrome": "/usr/bin/chromium", "browser_selection": "detected"})
                 self.assertFalse((vendor / "runtime-settings.json").exists())
 
     def test_builder_rejects_x64_binary_for_arm_package(self):

@@ -83,14 +83,13 @@ def build(assets: Path, output: Path, arch: str) -> dict:
     site = vendor / "python/lib/python3.12/site-packages"
     site.mkdir(parents=True, exist_ok=True)
     wheels = _install_wheels(assets, site, recorded["wheels"])
-    common.prune_site_packages(site, target)
+    common.prune_site_packages(site)
     cft = "linux-arm64" if arch == "arm64" else "linux64"
-    for key in ("chrome", "chromedriver"):
-        unzip(assets / key / recorded["sources"][key]["file"], vendor / key)
+    unzip(assets / "chrome" / recorded["sources"]["chrome"]["file"], vendor / "chrome")
     common.prune_chrome_locales(vendor / "chrome" / f"chrome-{cft}")
     common.install_agent_browser(assets, recorded, package, target)
     for file in (vendor / "python/bin/python3", vendor / f"chrome/chrome-{cft}/chrome",
-                 vendor / f"chromedriver/chromedriver-{cft}/chromedriver", vendor / "agent-browser/agent-browser", site / "playwright/driver/node"):
+                 vendor / "agent-browser/agent-browser", site / "playwright/driver/node"):
         elf_check(file, arch)
     for cache in list(vendor.rglob("__pycache__")):
         shutil.rmtree(cache)
@@ -99,7 +98,7 @@ def build(assets: Path, output: Path, arch: str) -> dict:
     # Import-only assembly checks; no website access, browser regression or UOS acceptance claim.
     environment = {**os.environ, "PYTHONPATH": str(package / "app"), "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1",
                    "LOCUST_SKIP_MONKEY_PATCH": "1"}
-    imports = ("import autoskill, playwright, selenium, cryptography, httpx, starlette, uvicorn, "
+    imports = ("import autoskill, playwright, cryptography, httpx, starlette, uvicorn, "
                "openpyxl, jsonschema, locust, numpy, PIL, onnxruntime, python_multipart")
     subprocess.run([str(vendor / "python/bin/python3"), "-c", imports], check=True, env=environment, cwd=output)
     common.plugin_check(output)
@@ -108,10 +107,10 @@ def build(assets: Path, output: Path, arch: str) -> dict:
     manifest = {"target": target, "autoskill": config["version"], "python": recorded["python_version"],
                 "python_build": recorded["python_build"], "python_distribution": "astral-sh/python-build-standalone",
                 "uv_lock_sha256": recorded["uv_lock_sha256"], "chrome_for_testing": recorded["chrome_version"],
-                "chromedriver": recorded["chrome_version"], "agent_browser": recorded["agent_browser_version"],
+                "agent_browser": recorded["agent_browser_version"],
                 "wheels": wheels, "sources": recorded["sources"], "network_install": False, "telemetry": False, "auto_update": False,
                 "runtime_files": len(files), "system_dependencies_bundled": False, "glibc_minimum_runtime": "2.28",
-                "uos_hardware_verified": False, "browser_compatibility": "Chrome requires system shared libraries; older UOS may need its own matched Chromium/driver pair"}
+                "uos_hardware_verified": False, "browser_compatibility": "Chrome requires system shared libraries; older UOS may need its own Chromium"}
     (package / "offline-manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     common.write_package_manifest(output)
     return manifest

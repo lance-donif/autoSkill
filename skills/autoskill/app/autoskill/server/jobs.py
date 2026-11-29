@@ -157,7 +157,7 @@ def _dispatch(token: str) -> None:
                         # Enqueue commits before ensure_worker takes this same lock. Recheck while
                         # holding it, so a caller cannot be told an exiting worker will drain its run.
                         with named_lock("queue-dispatcher", "startup"):
-                            if not _pending():
+                            if not _pending() and not runner.reap_children():
                                 _state_file().unlink(missing_ok=True)
                                 return
                 except Exception:  # noqa: BLE001  # Transient queue or filesystem errors must not abandon already committed work.

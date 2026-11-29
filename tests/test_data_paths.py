@@ -91,7 +91,7 @@ class DataPathTests(unittest.TestCase):
         original = legacy.read_bytes()
         with patch.object(paths, "VENDOR", vendor), patch.object(paths, "runtime_target", return_value="linux-x64"), \
                 patch.object(platforms, "runtime_problems", return_value=[]), \
-                patch.object(platforms, "browser_pair", return_value={"ok": True}):
+                patch.object(platforms, "binary_status", return_value={"ok": True, "path": str(browser)}):
             self.assertEqual(paths.chrome(), str(browser))
             self.assertFalse(paths.workspace().exists())
             result = platforms.configure()
@@ -154,9 +154,9 @@ class DataPathTests(unittest.TestCase):
         file.write_text('{"browser_selection":"detected"}\n', encoding="utf-8")
         before = file.read_bytes()
         with patch.object(maintenance, "gate_path", return_value=self.root / "snapshot.lock"), \
-                patch.object(paths, "chrome", return_value="/browser"), patch.object(paths, "chromedriver", return_value="/driver"), \
+                patch.object(paths, "chrome", return_value="/browser"), \
                 patch.object(platforms, "runtime_problems", return_value=[]), \
-                patch.object(platforms, "browser_pair", return_value={"ok": True}), \
+                patch.object(platforms, "binary_status", return_value={"ok": True, "path": "/browser"}), \
                 (self.root / "snapshot.lock").open("a+b") as gate:
             fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:

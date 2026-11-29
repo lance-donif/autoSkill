@@ -1,6 +1,6 @@
 [project]
 name = "autoskill-runtime"
-version = "2.6.0"
+version = "2.7.0"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "colorama==0.4.6",
@@ -15,7 +15,6 @@ dependencies = [
     "pillow==11.3.0",
     "playwright==1.62.0",
     "python-multipart==0.0.34",
-    "selenium==4.38.0",
     "starlette==1.6.0",
     "tzdata==2026.6",
     "uvicorn==0.52.1",

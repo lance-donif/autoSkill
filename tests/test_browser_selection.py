@@ -1,4 +1,4 @@
-"""Linux setup detects a working pair without overriding the user's browser preference."""
+"""Linux setup detects a working browser without overriding the user's browser preference."""
 import json
 import os
 import sys
@@ -26,7 +26,7 @@ class BrowserSelectionTests(unittest.TestCase):
                         patch.object(paths, "VENDOR", self.vendor), patch.object(paths, "runtime_target", return_value="linux-x64"),
                         patch.object(paths, "system_chrome", return_value=self.system),
                         patch.object(platforms, "runtime_problems", return_value=[]),
-                        patch.object(platforms, "browser_pair", return_value={"ok": True})):
+                        patch.object(platforms, "binary_status", side_effect=lambda path: {"ok": True, "path": path})):
             self.enterContext(context)
 
     def binary(self, name):
@@ -36,37 +36,35 @@ class BrowserSelectionTests(unittest.TestCase):
         file.chmod(0o755)
         return str(file)
 
-    def test_default_setup_keeps_system_preference_and_matching_selenium_pair(self):
+    def test_default_setup_keeps_system_preference_and_bundled_browser(self):
         self.assertTrue(platforms.configure()["ok"])
         self.assertEqual(paths.chrome(), self.system)
         self.assertEqual(paths.chrome(bundled=True), self.bundled)
-        self.assertEqual(paths.chromedriver(), self.driver)
         paths.save_settings(browser="bundled")
         self.assertEqual(paths.chrome(), self.bundled)
         paths.save_settings(browser="system")
         self.assertEqual(paths.chrome(), self.system)
 
-    def test_detected_pair_is_still_the_fallback_when_system_chrome_is_missing(self):
+    def test_detected_browser_is_still_the_fallback_when_system_chrome_is_missing(self):
         self.assertTrue(platforms.configure()["ok"])
         with patch.object(paths, "system_chrome", return_value=None):
             self.assertEqual(paths.chrome(), self.bundled)
 
-    def test_doctor_checks_the_selenium_pair_when_playwright_prefers_system_chrome(self):
+    def test_doctor_checks_the_selected_browser_when_playwright_prefers_system_chrome(self):
         self.assertTrue(platforms.configure()["ok"])
         with (patch("importlib.util.find_spec", return_value=True),
               patch.object(paths, "agent_browser", return_value="agent-browser"),
-              patch.object(platforms, "binary_status", return_value={"ok": True}),
-              patch.object(platforms, "browser_pair", return_value={"ok": True}) as pair,
-              patch.object(cli, "launch_check", return_value={"playwright": "ok", "selenium": "ok"})):
+              patch.object(platforms, "binary_status", return_value={"ok": True}) as probe,
+              patch.object(cli, "launch_check", return_value={"playwright": "ok"})):
             report = cli.doctor(launch=True)
         self.assertEqual(report["chrome"], self.system)
-        pair.assert_called_once_with(self.bundled, self.driver)
+        self.assertEqual([call.args for call in probe.call_args_list], [(self.system,), ("agent-browser",)])
         self.assertTrue(report["modules"]["starlette"])
         self.assertNotIn("fastapi", report["modules"])
         self.assertTrue(report["ok"], report)
 
     def test_explicit_setup_choice_survives_system_mode_and_repeated_setup(self):
-        self.assertTrue(platforms.configure(self.bundled, self.driver)["ok"])
+        self.assertTrue(platforms.configure(self.bundled)["ok"])
         paths.save_settings(browser="system")
         self.assertEqual(paths.chrome(), self.bundled)
         self.assertTrue(platforms.configure()["ok"])

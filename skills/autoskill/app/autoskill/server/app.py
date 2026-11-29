@@ -256,7 +256,6 @@ def _register_overview_routes(app: DashboardApp) -> None:
         browser = paths.browser_info()
         return {"name": "autoSkill", "version": __version__, "ui_revision": app.state.ui_revision, "projects": projects.count(),
                 "runtime": {"bundled": paths.VENDOR.is_dir(), "chrome": bool(browser["using"]),
-                            "selenium": bool(browser["bundled"] and paths.chromedriver()),
                             "recorder": bool(paths.agent_browser())},
                 "browser": browser,
                 "skill_path": str(paths.SKILL), "workspace": str(paths.workspace()), "case_skill": str(paths.case_skill()), "bridge": bridge.enabled(),
@@ -398,7 +397,7 @@ def _register_download_routes(app: DashboardApp) -> None:
         """Download one UI case as a standalone script, prerequisites included."""
         from ..replay import codegen
 
-        if engine not in runner.ENGINES:
+        if engine not in codegen.EXPORT_ENGINES:
             raise ValueError("引擎只能是 playwright 或 selenium")
         cases = {c["id"]: c for c in projects.cases(project_id)}
         if case_id not in cases or cases[case_id]["kind"] != "ui" or not ir.is_replayable(cases[case_id]):

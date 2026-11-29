@@ -14,11 +14,14 @@ on:
         type: boolean
         default: false
       linux_arm64_release_smoke:
-        description: Install the published Linux ARM64 ZIP and verify both browsers, the local API and report recovery
+        description: Install the published Linux ARM64 ZIP and verify Playwright, the local API and report recovery
         type: boolean
         default: false
 permissions:
   contents: read
+concurrency:
+  group: static-checks-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   landmines:
     name: Landmines
@@ -55,11 +58,15 @@ jobs:
         uses: astral-sh/setup-uv@v7
         with:
           version: '0.13.9'
+          enable-cache: true
+          cache-dependency-glob: uv.lock
       - name: Check the Python dependency lock
         run: uv lock --check --no-python-downloads
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: npm
+          cache-dependency-path: .github/landmines/package-lock.json
       - name: Provision pinned linters for CI
         env:
           npm_config_offline: 'false'
@@ -67,10 +74,9 @@ jobs:
           python - <<'PY'
           import os
           import subprocess
-          import sys
           from pathlib import Path
 
-          subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "ruff==0.17.4"], check=True)
+          subprocess.run(["uv", "pip", "install", "--system", "ruff==0.17.4"], check=True)
           prefix = str(Path(os.environ["RUNNER_TEMP"]) / "review-tools")
           subprocess.run(["npm", "install", "--prefix", prefix, "--no-audit", "--no-fund", "@biomejs/biome@2.6.7"], check=True)
           PY
@@ -183,7 +189,7 @@ jobs:
         timeout-minutes: 15
         run: |
           $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
-          python tests/windows_release_smoke.py --release-tag "v$version"
+          python tests/published_release_smoke.py --target windows-x64 --release-tag "v$version"
   linux-arm64-release:
     name: Published Linux ARM64 ZIP
     if: github.event_name == 'workflow_dispatch' && inputs.linux_arm64_release_smoke
@@ -239,6 +245,11 @@ jobs:
           python-version: '3.12'
       - *setup-uv
       - *locked-dependencies
+      - &browser-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('uv.lock') }}
       - &dashboard-browser
         name: Install the pinned Chromium for dashboard E2E
         run: |
@@ -275,6 +286,7 @@ jobs:
           python-version: '3.12'
       - *setup-uv
       - *locked-dependencies
+      - *browser-cache
       - *dashboard-browser
       - name: Measure three dashboard and Pages flows at desktop and phone widths
         id: measure

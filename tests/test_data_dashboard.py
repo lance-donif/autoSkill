@@ -144,14 +144,15 @@ class DataDashboardTests(unittest.TestCase):
         self.page.locator("#side").get_by_role("button", name="深色", exact=True).click()
         expect(self.page.locator("html")).to_have_attribute("data-theme", "dark")
         self.page.get_by_role("button", name="回放设置", exact=True).click()
-        self.page.get_by_role("button", name="Selenium", exact=True).click()
-        expect(self.page.get_by_role("button", name="Selenium", exact=True)).to_have_attribute("aria-pressed", "true")
+        self.page.get_by_role("switch", name="使用本机 Chrome", exact=True).click()
+        expect(self.page.get_by_role("switch", name="使用本机 Chrome", exact=True)).to_have_attribute("aria-checked", "false")
         self.page.get_by_role("switch", name="显示浏览器窗口", exact=True).click()
         expect(self.page.get_by_role("switch", name="显示浏览器窗口", exact=True)).to_have_attribute("aria-checked", "false")
-        expected = {"theme": "dark", "engine": "selenium", "headed": False}
+        expected = {"theme": "dark", "headed": False}
         self.assertEqual(server.api("/settings")["dashboard"], expected)
         saved = json.loads((server.root / ".local/settings.json").read_text())
         self.assertEqual(saved["dashboard"], expected)
+        self.assertEqual(saved["browser"], "bundled")
         self.assertEqual(self.page.evaluate("Object.keys(localStorage).filter(key => ['autoskill.theme','autoskill.engine','autoskill.headed'].includes(key))"), [])
         isolated = self.browser.new_context(color_scheme="light")
         self.addCleanup(isolated.close)
@@ -161,7 +162,7 @@ class DataDashboardTests(unittest.TestCase):
         expect(page.get_by_role("heading", name="数据管理", exact=True)).to_be_visible()
         expect(page.locator("html")).to_have_attribute("data-theme", "dark")
         page.get_by_role("button", name="回放设置", exact=True).click()
-        expect(page.get_by_role("button", name="Selenium", exact=True)).to_have_attribute("aria-pressed", "true")
+        expect(page.get_by_role("switch", name="使用本机 Chrome", exact=True)).to_have_attribute("aria-checked", "false")
         expect(page.get_by_role("switch", name="显示浏览器窗口", exact=True)).to_have_attribute("aria-checked", "false")
         self.assertEqual(self.page_errors, [])
 
@@ -173,7 +174,7 @@ class DataDashboardTests(unittest.TestCase):
         server = self.server("legacy")
         self.assertTrue(server.api("/settings")["legacy_dashboard_import_eligible"])
         self.open(server)
-        expected = {"theme": "light", "engine": "selenium", "headed": False}
+        expected = {"theme": "light", "headed": False}
         self.assertEqual(server.api("/settings")["dashboard"], expected)
         self.assertFalse(server.api("/settings")["legacy_dashboard_import_eligible"])
         first_id = server.api("/settings")["data_id"]
@@ -187,7 +188,7 @@ class DataDashboardTests(unittest.TestCase):
         self.assertEqual(second.api("/settings")["dashboard"], {})
         expect(self.page.locator("html")).to_have_attribute("data-theme", "light")
         self.page.get_by_role("button", name="回放设置", exact=True).click()
-        expect(self.page.get_by_role("button", name="Playwright", exact=True)).to_have_attribute("aria-pressed", "true")
+        expect(self.page.get_by_role("button", name="Selenium", exact=True)).to_have_count(0)
         expect(self.page.get_by_role("switch", name="显示浏览器窗口", exact=True)).to_have_attribute("aria-checked", "false")
         second.close()
         self.servers.remove(second)

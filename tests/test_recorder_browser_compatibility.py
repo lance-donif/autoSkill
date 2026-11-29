@@ -88,9 +88,7 @@ class ReuseTarget(RecordingTarget):
 @unittest.skipUnless(paths.agent_browser() and paths.chrome(), "requires the actual recording browser")
 class RecorderBrowserCompatibilityTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "linux", "Linux Chromium temporary socket locations")
-    def test_long_tmpdir_keeps_real_recording_and_both_replay_engines_operational(self):
-        if not paths.chromedriver():
-            self.skipTest("requires matching ChromeDriver")
+    def test_long_tmpdir_keeps_real_recording_and_playwright_operational(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             temporary = root / ("测试 临时" * 12)
@@ -114,11 +112,9 @@ class RecorderBrowserCompatibilityTests(unittest.TestCase):
             case = builder.ui_case("TC-UI-001", "提交订单", {"start_url": "/", "actions": [{"action": "click", "selector": "#prepare"}],
                                    "assertions": [{"assertion": "text", "selector": "#result", "expected": "prepared"}]})
             projects.save_cases(project, [case])
-            for engine in ("playwright", "selenium"):
-                with self.subTest(engine=engine):
-                    result = runner.execute(runner.create(project, [case["id"]], engine=engine)["id"])
-                    self.assertEqual(result["status"], "Pass", result)
-            self.assertEqual(site.preparation_clicks, 3)
+            result = runner.execute(runner.create(project, [case["id"]])["id"])
+            self.assertEqual(result["status"], "Pass", result)
+            self.assertEqual(site.preparation_clicks, 2)
             self.assertEqual(os.environ["TMPDIR"], str(temporary))
 
     def test_saved_setup_stays_on_the_page_and_preserves_the_selected_source_revision(self):

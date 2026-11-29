@@ -19,7 +19,7 @@ from autoskill import paths, projects, runner, task_context
 from autoskill.recorder import session
 from autoskill.replay import codegen, ir, ui
 from autoskill.replay.playwright_driver import DOM_JS, PlaywrightDriver
-from autoskill.replay.selenium_driver import SeleniumDriver
+from autoskill.replay.selenium_export import SeleniumDriver
 
 
 class BusinessSite:
@@ -250,7 +250,7 @@ class BusinessLocatorMixin:
             case = {'id': 'UI-LITERAL', 'kind': 'ui', 'title': '字面标记商品', 'extensions': {'automation': {
                 'start_url': '/', 'actions': [{'action': 'click', 'locators': described['locators']}],
                 'assertions': [{'assertion': 'contains', 'selector': '#result', 'expected': '字面'}]}}}
-            for engine in ('playwright', 'selenium'):
+            for engine in (('playwright', 'selenium') if paths.chromedriver() else ('playwright',)):
                 file = Path(self.temp.name) / (engine + '-literal.py')
                 file.write_text(codegen.script([case], self.site.url, engine), encoding='utf-8')
                 environment = {**os.environ, 'PYTHONPATH': '', 'HEADED': '0', 'TIMEOUT': '4',
@@ -311,7 +311,7 @@ class BusinessRecordingTests(unittest.TestCase):
                     run = runner.execute(saved['run_id'])
                     self.assertEqual(run['status'], 'Pass', run)
                     self.assertEqual(site.hits, [{'id': 'wanted', 'name': '指定商品'}])
-                    for engine in ('playwright', 'selenium'):
+                    for engine in (('playwright', 'selenium') if paths.chromedriver() else ('playwright',)):
                         exported = codegen.script([candidate], site.url, engine)
                         file = Path(folder) / (engine + '.py')
                         file.write_text(exported, encoding='utf-8')

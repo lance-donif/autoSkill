@@ -161,7 +161,7 @@ class PlaywrightLoadBudgetTests(ReplayLoadBudgetMixin, unittest.TestCase):
 class SeleniumLoadBudgetTests(ReplayLoadBudgetMixin, unittest.TestCase):
     @staticmethod
     def make_driver(config):
-        from autoskill.replay.selenium_driver import SeleniumDriver
+        from autoskill.replay.selenium_export import SeleniumDriver
 
         return SeleniumDriver(config)
 
@@ -235,7 +235,7 @@ class RecordingStartTests(unittest.TestCase):
                 result = session.stop("跨站导航与刷新")
             self.assertEqual(result["ui_case"]["assertions"], 1)
             case = next(c for c in result["candidates"] if c["kind"] == "ui")
-            for engine in ("playwright", "selenium"):
+            for engine in (("playwright", "selenium") if paths.chromedriver() else ("playwright",)):
                 driver = (PlaywrightLoadBudgetTests if engine == "playwright" else SeleniumLoadBudgetTests).make_driver(projects.config("slow"))
                 try:
                     driver.reset()

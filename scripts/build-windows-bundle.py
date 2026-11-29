@@ -1,7 +1,7 @@
 """Maintainer-only: assemble the Windows x64 offline package from assets fetched by fetch-windows-assets.py.
 
 No network access. The result is a folder (and a zip) that runs on a machine
-with nothing installed: its own Python, Chrome, chromedriver, agent-browser and
+with nothing installed: its own Python, Chrome, agent-browser and
 libraries. End users never run this script.
 """
 from __future__ import annotations
@@ -80,7 +80,7 @@ def check_sources(assets: Path) -> dict:
     recorded = json.loads((assets / "download-sources.json").read_text(encoding="utf-8"))
     if recorded.get("uv_lock_sha256") != sha256(ROOT / "uv.lock"):
         raise ValueError("Assets do not match uv.lock; fetch the wheels again")
-    folders = {"python": "python", "chrome": "chrome", "chromedriver": "chromedriver", "agent_browser": "agent-browser"}
+    folders = {"python": "python", "chrome": "chrome", "agent_browser": "agent-browser"}
     if "agent_browser_native" in recorded["sources"]:
         folders["agent_browser_native"] = "agent-browser"
     for key, folder in folders.items():
@@ -162,7 +162,7 @@ def smoke_test(package: Path) -> None:
         "SystemRoot": os.environ.get("SystemRoot", "C:/WINDOWS"),  # noqa: SIM112  # Preserve the canonical Windows key on case-sensitive hosts.
         "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUTF8": "1", "LOCUST_SKIP_MONKEY_PATCH": "1",
     }
-    code = "import autoskill, playwright, selenium, httpx, starlette, uvicorn, openpyxl, jsonschema, locust, numpy, PIL, onnxruntime, python_multipart; print(autoskill.__file__)"
+    code = "import autoskill, playwright, httpx, starlette, uvicorn, openpyxl, jsonschema, locust, numpy, PIL, onnxruntime, python_multipart; print(autoskill.__file__)"
     done = subprocess.run([str(python), "-c", code], env=env, capture_output=True, text=True, cwd=str(package.parent), check=False)
     located = done.stdout.strip()
     if done.returncode or not Path(located).resolve().is_relative_to(package.resolve()):
@@ -212,13 +212,9 @@ def prune_chrome_locales(chrome: Path) -> None:
             pak.unlink()
 
 
-def prune_site_packages(site: Path, target: str) -> None:
+def prune_site_packages(site: Path) -> None:
     """Trim non-runtime wheel files without removing imports, data, or licenses."""
-    selenium_os = "windows" if target.startswith("windows-") else "linux"
-    selenium = site / "selenium" / "webdriver" / "common"
-    candidates = [selenium / platform / ("selenium-manager.exe" if platform == "windows" else "selenium-manager")
-                  for platform in ("linux", "macos", "windows") if platform != selenium_os]
-    candidates.extend(site.rglob("*.pyi"))
+    candidates = list(site.rglob("*.pyi"))
     for name in ("gevent", "mpmath", "numpy", "onnxruntime", "sympy"):
         candidates.extend((site / name).rglob("tests"))
     candidates.append(site / "PyWin32.chm")
@@ -280,8 +276,7 @@ def build(assets: Path, output: Path) -> dict:
     # Keep the Windows runtime isolated from registry, user packages and PYTHONPATH.
     (python / "python312._pth").write_text(".\nLib\nDLLs\nLib/site-packages\n../../../app\nimport site\n", encoding="ascii")
     wheels = _install_wheels(assets, site, recorded["wheels"])
-    prune_site_packages(site, "windows-x64")
-    # Chrome for Testing and its matching driver.
+    prune_site_packages(site)
     unzip(assets / "chrome" / recorded["sources"]["chrome"]["file"], vendor / "chrome")
     chrome = vendor / "chrome" / "chrome-win64"
     prune_chrome_locales(chrome)
@@ -291,12 +286,10 @@ def build(assets: Path, output: Path) -> dict:
             shutil.rmtree(target)
         elif target.exists():
             target.unlink()
-    unzip(assets / "chromedriver" / recorded["sources"]["chromedriver"]["file"], vendor / "chromedriver")
-
     install_agent_browser(assets, recorded, package, "windows-x64")
 
-    for binary in ("python/python.exe", "chrome/chrome-win64/chrome.exe", "chromedriver/chromedriver-win64/chromedriver.exe",
-                   "agent-browser/agent-browser.exe"):
+    for binary in ("python/python.exe", "chrome/chrome-win64/chrome.exe", "agent-browser/agent-browser.exe",
+                   "python/Lib/site-packages/playwright/driver/node.exe"):
         with (vendor / binary).open("rb") as stream:
             if stream.read(2) != b"MZ":
                 raise ValueError("Not a Windows executable: " + binary)
@@ -310,7 +303,7 @@ def build(assets: Path, output: Path) -> dict:
         "python": recorded["python_version"], "python_build": recorded["python_build"],
         "python_distribution": "astral-sh/python-build-standalone", "uv_lock_sha256": recorded["uv_lock_sha256"],
         "chrome_for_testing": recorded["chrome_version"],
-        "chromedriver": recorded["chrome_version"], "agent_browser": recorded["agent_browser_version"],
+        "agent_browser": recorded["agent_browser_version"],
         "wheels": wheels, "sources": recorded["sources"], "network_install": False, "telemetry": False, "auto_update": False,
         "runtime_files": len(files),
     }

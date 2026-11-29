@@ -290,14 +290,15 @@ class TicketDeskAcceptanceTests(unittest.TestCase):
         self.assertEqual(single['asset_version'], wrong['asset_version'])
         self.assertEqual(single['asset_version'], repaired['asset_version'])
 
-    @unittest.skipUnless(paths.chrome() and paths.chromedriver(), 'requires local Chromium and chromedriver')
-    def test_both_browser_drivers_prove_real_crud_fail_and_repair(self):
+    @unittest.skipUnless(paths.chrome(), 'requires local Chromium')
+    def test_browser_proves_real_crud_fail_and_repair(self):
         from autoskill.replay.playwright_driver import PlaywrightDriver
-        from autoskill.replay.selenium_driver import SeleniumDriver
+        from autoskill.replay.selenium_export import SeleniumDriver
 
         case = crud_ui_case()
         original = copy.deepcopy(case)
-        for driver_type in (PlaywrightDriver, SeleniumDriver):
+        drivers = (PlaywrightDriver, SeleniumDriver) if paths.chromedriver() else (PlaywrightDriver,)
+        for driver_type in drivers:
             driver = driver_type(self.config)
             try:
                 for bug, expected in ((False, 'Pass'), (True, 'Fail'), (False, 'Pass')):
@@ -319,9 +320,10 @@ class TicketDeskAcceptanceTests(unittest.TestCase):
                 driver.close()
         self.assertEqual(case, original)
 
-    @unittest.skipUnless(paths.chrome() and paths.chromedriver(), 'requires local Chromium and chromedriver')
+    @unittest.skipUnless(paths.chrome(), 'requires local Chromium')
     def test_exported_scripts_use_real_checks_including_zero_minimum(self):
-        for engine in ('playwright', 'selenium'):
+        engines = ('playwright', 'selenium') if paths.chromedriver() else ('playwright',)
+        for engine in engines:
             case = crud_ui_case()
             file = Path(self.tmp.name) / ('crud_' + engine + '.py')
             file.write_text(codegen.script([case], self.base, engine), encoding='utf-8')
@@ -329,7 +331,7 @@ class TicketDeskAcceptanceTests(unittest.TestCase):
                 with self.subTest(engine=engine, bug=bug):
                     self.client.post('/api/test/reset')
                     self.client.post('/api/test/bug', json={'on': bug})
-                    env = {**os.environ, 'CHROME_BINARY': paths.chrome(), 'CHROMEDRIVER': paths.chromedriver(), 'TIMEOUT': '2', 'HEADED': '0'}
+                    env = {**os.environ, 'CHROME_BINARY': paths.chrome(), 'CHROMEDRIVER': paths.chromedriver() or '', 'TIMEOUT': '2', 'HEADED': '0'}
                     result = subprocess.run([sys.executable, str(file)], env=env, capture_output=True, text=True, timeout=45, check=False)
                     if bug:
                         self.assertNotEqual(result.returncode, 0)

@@ -34,7 +34,6 @@ def main() -> None:
     sources = {
         "python": fetch_python(assets, "x86_64-pc-windows-msvc"),
         "chrome": fetch(f"{base}/chrome-win64.zip", assets / "chrome" / "chrome.zip"),
-        "chromedriver": fetch(f"{base}/chromedriver-win64.zip", assets / "chromedriver" / "chromedriver.zip"),
         "agent_browser": fetch(
             f"https://registry.npmjs.org/agent-browser/-/agent-browser-{AGENT_BROWSER}.tgz",
             assets / "agent-browser" / "agent-browser.tgz",

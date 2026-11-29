@@ -21,7 +21,7 @@ fi
 # Some graphical ZIP extractors drop Unix executable bits. All paths are inside this bundle.
 chmod u+x "$skill/autoskill" "$vendor/python/bin/"python* "$vendor/agent-browser/agent-browser"
 for binary in "$vendor"/chrome/chrome-*/chrome "$vendor"/chrome/chrome-*/chrome_crashpad_handler \
-  "$vendor"/chrome/chrome-*/chrome_sandbox "$vendor"/chromedriver/chromedriver-*/chromedriver \
+  "$vendor"/chrome/chrome-*/chrome_sandbox \
   "$vendor/python/lib/python3.12/site-packages/playwright/driver/node"; do
   if [ -f "$binary" ]; then chmod u+x "$binary"; fi
 done

@@ -148,7 +148,7 @@ class SeleniumReplayTests(BrowserReplayMixin, unittest.TestCase):
 
     @classmethod
     def make_driver(cls):
-        from autoskill.replay.selenium_driver import SeleniumDriver
+        from autoskill.replay.selenium_export import SeleniumDriver
 
         return SeleniumDriver(cls.config)
 

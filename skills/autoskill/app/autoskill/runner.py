@@ -22,10 +22,17 @@ from . import data_refs, db, execution_inputs, paths, platform_accounts, project
 from .core import store
 from .replay import api, ir, ui
 
-ENGINES = ("playwright", "selenium")
+ENGINES = ("playwright",)
 MAX_PARALLEL = 2
 _children: dict[int, subprocess.Popen] = {}
 _children_lock = threading.Lock()
+
+
+def replay_engine(engine: str) -> str:
+    """Resolve the old preference when creating a new run from a saved task or receipt."""
+    if engine not in ("playwright", "selenium"):
+        raise ValueError("页面回放引擎为 Playwright")
+    return "playwright"
 
 
 def prepare(project_id: str, case_ids: list[str] | None = None, engine: str = "playwright",
@@ -36,8 +43,7 @@ def prepare(project_id: str, case_ids: list[str] | None = None, engine: str = "p
             environment_id: str | None = None, account_id: str | None = None,
             strict_variables: bool = False, use_active_context: bool = True) -> dict:
     """Validate and freeze execution inputs without writing any database row."""
-    if engine not in ENGINES:
-        raise ValueError("回放引擎只能是 playwright 或 selenium")
+    engine = replay_engine(engine)
     frozen, manifest = execution_inputs.freeze(project_id, case_ids, engine, candidate_cases=candidate_cases,
                                                candidate_auth=candidate_auth, api_only=api_only, inputs=inputs,
                                                environment_id=environment_id, account_id=account_id,
@@ -146,10 +152,8 @@ def evidence_dir(run_id: str) -> Path:
 
 
 def make_driver(engine: str, config: dict):
-    if engine == "selenium":
-        from .replay.selenium_driver import SeleniumDriver
-
-        return SeleniumDriver(config, headless=not paths.headed())
+    if engine not in ENGINES:
+        raise ValueError("旧执行器已下线，请用 Playwright 重新运行")
     from .replay.playwright_driver import PlaywrightDriver
 
     return PlaywrightDriver(config, headless=not paths.headed())
@@ -850,12 +854,13 @@ def parallel_limit() -> int:
         return MAX_PARALLEL
 
 
-def reap_children() -> None:
-    """Poll every owned process, including successful runs, so exited children never accumulate."""
+def reap_children() -> bool:
+    """Reap finished processes and report whether any owned run is still active."""
     with _children_lock:
         for pid, child in list(_children.items()):
             if child.poll() is not None:
                 del _children[pid]
+        return bool(_children)
 
 
 def process_alive(pid: int | None) -> bool:

@@ -12,9 +12,9 @@
 
 共 3 个包，UOS ARM64 与其他 glibc Linux ARM64 共用原生包。龙芯、申威、32 位 ARM、musl Linux 不属于这三个包的运行架构。第三方支持依据见 [平台与第三方支持.md](平台与第三方支持.md)。
 
-当前源码构建的 Linux 包包含 Python 3.12.10（python-build-standalone）、agent-browser 0.43.0、Chrome for Testing 157.0.8103.78、同版本 chromedriver，以及 Playwright 1.62.0、Selenium 4.38.0 等 Python 库。运行时不联网安装或更新，不需要系统 Python。DSH 宿主单独安装，需 Node >= 24.9。已下载的旧离线包不会随源码更新，需要使用包含本次变更的新包。
+当前源码构建的 Linux 包包含 Python 3.12.10（python-build-standalone）、agent-browser 0.43.0、Chrome for Testing 157.0.8103.78以及 Playwright 1.62.0、ONNX 验证码和 Locust 压测运行时。运行时不联网安装或更新，不需要系统 Python。DSH 宿主单独安装，需 Node >= 24.9。已下载的旧离线包不会随源码更新，需要使用包含本次变更的新包。
 
-**系统前提：glibc >= 2.28，以及浏览器需要的系统共享库。** Python 库按 manylinux2014 / manylinux_2_28 获取，未把 Ubuntu 系统库塞进 UOS。包内新版 Chrome 可能需要高于 2.28 的 glibc 或其他库；旧版 UOS 可配置本机 Chromium 和匹配的 chromedriver，不能用新版驱动控制旧版浏览器。UOS 不在 Playwright 官方支持发行版名单内，当前没有 UOS ARM64 真机验收结果。
+**系统前提：glibc >= 2.28，以及浏览器需要的系统共享库。** Python 库按 manylinux2014 / manylinux_2_28 获取，未把 Ubuntu 系统库塞进 UOS。包内新版 Chrome 可能需要高于 2.28 的 glibc 或其他库；旧版 UOS 可配置本机 Chromium。ARM64 离线包在 Ubuntu 原生运行器上验收，UOS ARM64 真机待验证。
 
 ## 安装离线包
 
@@ -33,24 +33,24 @@ autoskill/autoskill doctor --launch
 autoskill/autoskill dashboard
 ```
 
-`setup-linux.sh` 修复解压丢失的执行权限、识别 CPU、检查浏览器与驱动主版本，并保存本机浏览器配置。`verify` 检查包内运行时 SHA-256；`doctor --launch` 在本机示例页实际启动 Playwright、Selenium，同时检查 agent-browser 能否运行。这些命令的真实结果才是目标电脑的验收结果。仪表盘：<http://127.0.0.1:8787>。如果文件系统以 `noexec` 挂载，请把目录放到允许执行程序的位置。
+`setup-linux.sh` 修复解压丢失的执行权限、识别 CPU、检查浏览器，并保存本机浏览器配置。`verify` 检查包内运行时 SHA-256；`doctor --launch` 在本机示例页实际启动 Playwright，同时检查 agent-browser 能否运行。这些命令的真实结果才是目标电脑的验收结果。仪表盘在 <http://127.0.0.1:8787>。如果文件系统以 `noexec` 挂载，请把目录放到允许执行程序的位置。
 
 若旧包的 Chrome 报 `Socket path too long`，给启动仪表盘或命令的进程设置较短的可写 `TMPDIR` 后重试。新版在 Linux 套接字地址超长时，为浏览器子进程创建仅当前用户可访问的短路径。临时文件仍存放在选定的目录，录制关闭或回放结束后清理短路径。
 
 ## UOS / 老系统的浏览器
 
-如果包内 Chrome 报 `GLIBC_* not found` 或缺少 `.so`，安装脚本尝试 PATH 中的系统 Chromium 与 chromedriver。也可以显式指定：
+如果包内 Chrome 报 `GLIBC_* not found` 或缺少 `.so`，安装脚本尝试 PATH 中的系统 Chromium。也可以显式指定：
 
 ```sh
-sh setup-linux.sh --chromium /usr/bin/chromium --chromedriver /usr/bin/chromedriver
+sh setup-linux.sh --chromium /usr/bin/chromium
 autoskill/autoskill doctor --launch
 ```
 
-路径以实际位置为准，浏览器和驱动的 `--version` 主版本必须相同。配置保存在数据根的 `.local/runtime-settings/linux-<架构>.json`；替换程序后仍保留，旧版 vendor 配置首次迁入时收纳。临时覆盖可设置 `AUTOSKILL_CHROMIUM` / `AUTOSKILL_CHROMEDRIVER`，启动 DSH 的进程也需继承这些环境。
+配置保存在数据根的 `.local/runtime-settings/linux-<架构>.json`；替换程序后仍保留，旧版 vendor 配置首次迁入时收纳。临时覆盖可设置 `AUTOSKILL_CHROMIUM`，启动 DSH 的进程也需继承这些环境。
 
-缺少系统浏览器或驱动时，请管理员从适用于当前 UOS 版本和 CPU 的官方软件源准备 Chromium 及匹配驱动。常见共享库包括 NSS、ATK、GTK、GBM、X11、ALSA、字体库；具体缺失项看安装输出或 `ldd <浏览器实际二进制路径>`。Debian / Ubuntu 与统信软件源的包名可能不同，不在 UOS 上直接执行 `playwright install-deps` 或硬装其他发行版系统库。
+缺少系统浏览器时，从适用于当前 UOS 版本和 CPU 的官方软件源准备 Chromium。常见共享库包括 NSS、ATK、GTK、GBM、X11、ALSA、字体库；具体缺失项看安装输出或 `ldd <浏览器实际二进制路径>`。Debian / Ubuntu 与统信软件源的包名可能不同，不在 UOS 上直接执行 `playwright install-deps` 或硬装其他发行版系统库。
 
-Selenium 4.38.0 的 Selenium Manager 不支持 Linux ARM64；autoSkill 显式使用包内或配置的 chromedriver，不调用 Manager 下载驱动。导出的独立 Selenium 脚本在 ARM64 上运行时也应设置 `CHROME_BINARY`、`CHROMEDRIVER`。
+在另一套环境运行导出的 Selenium 脚本时，可设置 `CHROME_BINARY` 和 `CHROMEDRIVER` 指向该环境的浏览器和驱动。
 
 ## 接入 DSH
 
@@ -112,14 +112,14 @@ Restart=on-failure
 
 ## 从源码部署
 
-需要 Python 3.12、uv、Node >= 24.9、系统 Chromium 和匹配驱动。下面命令在联网准备阶段执行，日常技能命令直接使用已准备好的运行时。
+需要 Python 3.12、uv、Node >= 24.9、系统 Chromium。下面命令在联网准备阶段执行，日常技能命令直接使用已准备好的运行时。
 
 ```sh
 uv sync --locked --python python3.12
 npm install --prefix ../autoskill-linux-tools --offline=false @deepseek-ai/dsh@0.2.2-rc.1 pnpm@12.18.0 agent-browser@0.43.0
 ```
 
-0.43.0 的原生程序来自 `@agent-browser/cli-linux-x64-gnu` 或 `@agent-browser/cli-linux-arm64-gnu`，文件为该包的 `bin/agent-browser`。从 `node_modules/@agent-browser/cli-linux-<架构>-gnu/bin/agent-browser` 复制到 `skills/autoskill/vendor/linux-<架构>/agent-browser/agent-browser`，赋执行权限；也可用 `AUTOSKILL_AGENT_BROWSER` 指向原生程序。npm 全局安装可能把平台包放在 `agent-browser/node_modules/@agent-browser/`，程序也能识别这一布局。设置浏览器和驱动环境变量后执行 `skills/autoskill/autoskill doctor --launch`。源码部署无完整包清单，`verify` 不适用。通过 `sh scripts/run-dsh-linux.sh` 启动预装的 DSH Web。
+0.43.0 的原生程序来自 `@agent-browser/cli-linux-x64-gnu` 或 `@agent-browser/cli-linux-arm64-gnu`，文件为该包的 `bin/agent-browser`。从 `node_modules/@agent-browser/cli-linux-<架构>-gnu/bin/agent-browser` 复制到 `skills/autoskill/vendor/linux-<架构>/agent-browser/agent-browser`，赋执行权限；也可用 `AUTOSKILL_AGENT_BROWSER` 指向原生程序。npm 全局安装可能把平台包放在 `agent-browser/node_modules/@agent-browser/`，程序也能识别这一布局。设置浏览器环境变量后执行 `skills/autoskill/autoskill doctor --launch`。源码部署无完整包清单，`verify` 不适用。通过 `sh scripts/run-dsh-linux.sh` 启动预装的 DSH Web。
 
 维护者的资源下载脚本分别获取核心资料包和目标 CPU 的原生包；组装时校验两者版本与平台，并用核心包重新生成离线技能文件和哈希。不会把 npm 安装器放进运行流程。
 
