@@ -4,9 +4,9 @@ from __future__ import annotations
 import json
 
 from . import db, task_context
-from . import workflow_state as state
+from . import request_receipts as state
 from .core import store
-from .workflow_state import WorkflowError
+from .request_receipts import WorkflowError
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS dialogue_judgements (
@@ -25,9 +25,9 @@ FACT_ROOTS = ("/case/context", "/case/userfacts", "/frozen_reference")
 
 
 def init() -> None:
-    state.init()
+    db.init()
     with db.connect() as connection:
-        connection.executescript(SCHEMA)
+        connection.executescript(state.SCHEMA + SCHEMA)
         db.install_state_triggers(connection)
 
 

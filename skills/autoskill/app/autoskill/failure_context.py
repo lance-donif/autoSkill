@@ -11,7 +11,7 @@ import json
 from pathlib import PurePosixPath
 
 from . import data_refs, db, execution_inputs, paths
-from . import workflow_state as state
+from . import request_receipts as state
 
 DISPOSITIONS = ("incomplete", "business_defect", "repair", "retry")
 RECEIPT_TYPES = ("assertion", "execution_error", "incomplete_attempt")
