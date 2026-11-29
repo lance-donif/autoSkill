@@ -2,7 +2,7 @@
 import { h as component, render as reconcile } from '../vendor/preact-10.29.1.js';
 import { route, scope, onChange, h, replace, api, toast } from './core.js';
 import { refreshShell, renderSide, renderScope, applyTheme, state } from './shell.js';
-import { revisionPoll, updateLiveView } from './live-refresh.js';
+import { revisionPoll } from './workspace-events.js';
 import { skeletonRows, errorState } from './ui.js';
 import { loadPreferences, onPreferences, preferredTheme } from './preferences.js';
 
@@ -20,6 +20,7 @@ const PAGES = {
   schedules: () => import('./pages/schedules.js'),
   data: () => import('./pages/data.js'),
 };
+const EVENT_VIEWS = new Set(['dashboard', 'cases', 'runs', 'case-plans', 'schedules', 'load-tests', 'native-runs']);
 const view = document.getElementById('view');
 const loadingText = '正在加载页面…';
 // Keep the announcement outside the busy view so assistive technology can announce it immediately.
@@ -38,10 +39,10 @@ function disposeCurrentView() {
   disposeView = null;
 }
 
-async function applyView(module, { id, quiet, isCurrent, fresh }) {
+async function applyView(module, { id, quiet, isCurrent }) {
   if (module.View) {
     const props = await module.readView({ id, quiet, isCurrent });
-    if (!isCurrent()) return false;
+    if (!isCurrent() || props === null) return false;
     if (!disposeView) {
       view.replaceChildren();
       disposeView = () => reconcile(null, view);
@@ -55,9 +56,7 @@ async function applyView(module, { id, quiet, isCurrent, fresh }) {
   if (!isCurrent()) { cleanup?.(); return false; }
   disposeCurrentView();
   disposeView = cleanup;
-  if (!fresh && module.commit) module.commit(view, holder, { id, quiet });
-  else if (quiet && !fresh && !disposeView) updateLiveView(view, holder);
-  else view.replaceChildren(...holder.childNodes);
+  view.replaceChildren(...holder.childNodes);
   return true;
 }
 
@@ -89,7 +88,7 @@ async function show({ quiet = false } = {}) {
     const module = await PAGES[page]();
     if (!isCurrent()) return;
     snapshotStarted = true;
-    const applied = await applyView(module, { id, quiet, isCurrent, fresh });
+    const applied = await applyView(module, { id, quiet, isCurrent });
     if (applied && fresh) window.scrollTo(0, 0);
   } catch (error) {
     if (!isCurrent()) return;
@@ -136,7 +135,7 @@ const polling = revisionPoll({
     // Request-owned screens keep drafts and receipts until an explicit refresh.
     // Start independent reads together so pages that need the project list can share it.
     void refreshShell();
-    if (!['data', 'diagnostics', 'conversations', 'project-materials'].includes(route().page)) await show({ quiet: true });
+    if (EVENT_VIEWS.has(route().page)) await show({ quiet: true });
   },
   unavailable: () => { state.online = false; renderSide(); },
 });

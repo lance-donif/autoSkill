@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -14,7 +15,7 @@ sys.path.insert(0, str(ROOT / 'skills/autoskill/app'))
 
 from test_ticket_desk_acceptance import ticket_desk
 
-from autoskill import conversation_capture, paths, projects, task_context
+from autoskill import conversation_capture, db, paths, projects, runtime_identity, task_context
 from autoskill.recorder import capture, session
 
 
@@ -120,10 +121,22 @@ class CaptureBrowserTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        env = patch.dict(os.environ, {'AUTOSKILL_WORKSPACE': self.tmp.name, 'AUTOSKILL_HEADED': '0', 'AUTOSKILL_SESSION': ''})
+        env = patch.dict(os.environ, {'AUTOSKILL_WORKSPACE': self.tmp.name, 'AUTOSKILL_HEADED': '0', 'AUTOSKILL_SESSION': '',
+                                      'AUTOSKILL_QUEUE_IDLE_SECONDS': '0.1'})
         env.start()
         self.addCleanup(env.stop)
         self.pid = projects.create('CDP实际来源验收', self.base)['id']
+        self.addCleanup(self.wait_for_recording_runs)
+
+    def wait_for_recording_runs(self):
+        worker = Path(self.tmp.name) / '.local/queue-worker.json'
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            writers = db.rows('SELECT pid, owner_identity FROM runs WHERE pid IS NOT NULL')
+            if not worker.exists() and not any(runtime_identity.owns(row['pid'], row['owner_identity']) for row in writers):
+                return
+            time.sleep(0.05)
+        self.fail('The recording validation queue must finish writing before workspace cleanup')
 
     def login(self):
         session.start(self.pid, login=False)

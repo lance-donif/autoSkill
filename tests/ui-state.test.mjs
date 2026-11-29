@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
-import { revisionPoll } from '../skills/autoskill/app/ui/js/live-refresh.js';
+import { revisionPoll } from '../skills/autoskill/app/ui/js/workspace-events.js';
 
 class TextNode {
   constructor(value) { this.value = value; this.children = []; }

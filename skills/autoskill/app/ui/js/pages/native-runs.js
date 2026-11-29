@@ -1,15 +1,15 @@
 // Native reports keep business quality, performance and each conversation turn visible.
+import { h as v } from '../../vendor/preact-10.29.1.js';
 import { h, icon, replace, api, go, href, route, live, refresh, statusPill, fmtTime, fmtDuration, fmtPercent, fmtNumber } from '../core.js';
 import { empty, errorState } from '../ui.js';
 import { stateResults } from '../status-view.js';
 import { downloadRunHtml } from './run-export.js';
-import { updateLiveView } from '../live-refresh.js';
+import { Glyph, NativeRegion } from '../ui-components.js';
 
 import { returnToRuns } from './run-actions.js';
 import { reportControls, reportStats, reportVerdict } from './report-controls.js';
 
 const expanded = new Map();
-const pendingDetails = new WeakMap();
 const evidenceFiles = new Map();
 const show = (value) => value == null ? '—' : typeof value === 'object' ? JSON.stringify(value, null, 2) : String(value);
 const names = {
@@ -97,36 +97,49 @@ async function downloadNativeReport(id) {
   return downloadRunHtml(run, content);
 }
 
-export async function render(view, { id }) {
-  if (!id) { go('runs'); return; }
-  const params = route().params;
+export async function readView({ id }) {
+  if (!id) { go('runs'); return null; }
+  const { params } = route();
   const cursor = params.get('cursor');
   const focus = params.get('case');
-  let run;
-  let target;
-  try {
-    [run, target] = await Promise.all([api(`/native-runs/${encodeURIComponent(id)}?limit=50${cursor ? '&cursor=' + encodeURIComponent(cursor) : ''}`),
-      focus ? focusedResult(id, focus) : null]);
-  } catch (error) { replace(view, errorState(error, refresh)); return; }
-  const running = ['Queued', 'Running'].includes(run.status);
-  if (running) live.until = Date.now() + 8000;
-  const rows = run.results || [];
-  replace(view,
-    h('a', { class: 'back', href: returnToRuns() }, icon('right'), '返回执行记录'),
-    nativeSummary(run),
-    focusedPanel(run, focus, target),
-    h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('div', { class: 'grow' }, h('h2', {}, '用例与多轮结果'),
-      h('p', { class: 'sub' }, '展开用例核对问题、实际回答、断言和耗时。'))),
-    rows.length ? h('div', { class: 'result-list' }, rows.map((row) => caseRow(run, row)))
-      : empty({ glyph: running ? 'clock' : 'runs', title: running ? '等待执行器产生结果' : '没有用例结果' }),
-    run.page?.has_more && h('div', { class: 'card-body row' }, h('a', { class: 'btn', href: href('native-runs/' + id, { ...Object.fromEntries(params), case: '', cursor: run.page.next_cursor }) }, '下一页')),
-    cursor && h('div', { class: 'card-body' }, h('a', { class: 'btn', href: href('native-runs/' + id, Object.fromEntries([...params].filter(([key]) => !['cursor', 'case'].includes(key)))) }, '回到第一页'))),
-    evidencePanel(run));
-  // The refresh must see the complete expanded bodies before restoring their reading state.
-  await Promise.all([...view.querySelectorAll('.result-body')].map((body) => pendingDetails.get(body)));
+  const [run, target] = await Promise.all([api(`/native-runs/${encodeURIComponent(id)}?limit=50${cursor ? '&cursor=' + encodeURIComponent(cursor) : ''}`),
+    focus ? focusedResult(id, focus) : null]);
+  if (['Queued', 'Running'].includes(run.status)) live.until = Date.now() + 8000;
+  return { run, target, params, cursor, focus };
 }
 
-export function commit(view, next) { updateLiveView(view, next); }
+function NativeSummary({ run }) {
+  const version = JSON.stringify([run.id, run.project_name, run.created_at, run.state, run.status, run.reason, run.done,
+    run.total, run.passed, run.failed, run.blocked, run.not_run, run.executed, run.planned_unknown,
+    run.started_at, run.finished_at, run.outcome?.reason, run.outcome?.metrics]);
+  return v(NativeRegion, { class: 'native-inline', version, build: () => nativeSummary(run) });
+}
+
+export function View({ run, target, params, cursor, focus }) {
+  if (!run) return null;
+  const id = run.id;
+  const running = ['Queued', 'Running'].includes(run.status);
+  const rows = run.results || [];
+  const emptyRows = () => empty({ glyph: running ? 'clock' : 'runs', title: running ? '等待执行器产生结果' : '没有用例结果' });
+  return [
+    v('a', { class: 'back', href: returnToRuns() }, v(Glyph, { name: 'right' }), '返回执行记录'),
+    v(NativeSummary, { run }),
+    target && v(NativeRegion, { class: 'native-inline', version: JSON.stringify([focus, target.data, target.error?.message, target.matches]),
+      build: () => focusedPanel(run, focus, target) }),
+    v('section', { class: 'card' },
+      v('div', { class: 'card-head' }, v('div', { class: 'grow' }, v('h2', null, '用例与多轮结果'),
+        v('p', { class: 'sub' }, '展开用例核对问题、实际回答、断言和耗时。'))),
+      rows.length ? v('div', { class: 'result-list' }, rows.map((row) =>
+        v(NativeRegion, { key: row.id, class: 'native-inline', version: JSON.stringify(row), build: () => caseRow(run, row) })))
+        : v(NativeRegion, { version: running, build: emptyRows }),
+      run.page?.has_more && v('div', { class: 'card-body row' },
+        v('a', { class: 'btn', href: href('native-runs/' + id, { ...Object.fromEntries(params), case: '', cursor: run.page.next_cursor }) }, '下一页')),
+      cursor && v('div', { class: 'card-body' },
+        v('a', { class: 'btn', href: href('native-runs/' + id, Object.fromEntries([...params].filter(([key]) => !['cursor', 'case'].includes(key)))) }, '回到第一页'))),
+    v(NativeRegion, { class: 'native-inline', version: JSON.stringify([run.report?.available, evidenceFiles.get(id)]),
+      build: () => evidencePanel(run) }),
+  ];
+}
 
 function metricsTable(metrics) {
   const entries = Object.entries(metrics).filter(([, value]) => value == null || typeof value !== 'object');
@@ -187,7 +200,7 @@ function caseRow(run, row, initial = null, offline = false) {
   h('span', { class: 'grow' }, h('b', {}, row.case_title), h('span', { class: 'sub mono' }, '　' + row.case_id),
     stateResults(row), row.state?.outcome !== 'pass' && row.state?.reason && h('span', { class: 'sub' }, row.state.reason)),
   h('span', { class: 'sub' }, `${row.turn_count ?? initial?.turns?.length ?? 0} 轮 · ${fmtDuration(row.duration_ms)}`));
-  if (open && !loaded) pendingDetails.set(body, load());
+  if (open && !loaded) void load();
   return h('div', { class: 'result', dataset: { result: String(row.id) } }, button, body);
 }
 

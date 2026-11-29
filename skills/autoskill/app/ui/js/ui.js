@@ -1,6 +1,5 @@
 // Shared interface pieces: overlays, menus, empty states, the run launcher.
 import { h, icon } from './core.js';
-import { captureFocus } from './live-refresh.js';
 import { launchRuns } from './run-launcher.js';
 export { preferredEngine, setEngine, preferredHeaded, setHeaded } from './preferences.js';
 
@@ -10,7 +9,7 @@ let closeMenu = null;
 
 function open(panel, onClose, beforeClose) {
   if (closeCurrent && closeCurrent() === false) return null;
-  const restoreFocus = captureFocus(document.getElementById('view'));
+  const opener = new WeakRef(document.activeElement ?? document.body);
   const scrim = h('div', { class: 'scrim', onClick: () => close() });
   const onKey = (event) => { if (event.key === 'Escape') close(); };
   function close() {
@@ -19,7 +18,8 @@ function open(panel, onClose, beforeClose) {
     scrim.remove();
     panel.remove();
     closeCurrent = null;
-    restoreFocus();
+    const previous = opener.deref();
+    (previous?.isConnected ? previous : document.getElementById('view'))?.focus({ preventScroll: true });
     if (onClose) onClose();
     return true;
   }

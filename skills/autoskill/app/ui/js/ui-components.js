@@ -1,8 +1,8 @@
 import { Component, h } from '../vendor/preact-10.29.1.js';
 import { iconShape, replace } from './core.js';
 
-export function Glyph({ name }) {
-  const { attributes, path } = iconShape(name);
+export function Glyph({ name, className }) {
+  const { attributes, path } = iconShape(name, className);
   return h('svg', attributes, h('path', { d: path }));
 }
 

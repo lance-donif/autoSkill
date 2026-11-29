@@ -33,6 +33,12 @@ export function recoveryActions(run, row) {
     action && h('div', { class: 'row wrap' }, action));
 }
 
+export function runActionVersion(id, caseId) {
+  return caseId ? receipts.get(id + ':rerun:case:' + caseId) : JSON.stringify([
+    notices.get(id), [...receipts].filter(([key]) => key.startsWith(id + ':')),
+  ]);
+}
+
 export function runActionFeedback(run) {
   const entries = [...receipts].filter(([key]) => key.startsWith(run.id + ':')).map(([, value]) => value);
   const created = notices.get(run.id);

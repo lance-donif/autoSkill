@@ -1,14 +1,15 @@
 // Run history and the run report: what ran, what each case checked, and why something failed.
-import { h, icon, replace, api, deleteSelection, scopeQuery, go, href, route, attempt, toast,
+import { Component, h as v } from '../../vendor/preact-10.29.1.js';
+import { h, icon, api, deleteSelection, scopeQuery, go, href, route, attempt, toast,
   fmtTime, fmtDuration, CATEGORY, ENGINE, TRIGGER, refresh, live } from '../core.js';
-import { empty, errorState, confirm } from '../ui.js';
+import { empty, confirm } from '../ui.js';
 import { splitBar } from '../charts.js';
 import { refreshShell } from '../shell.js';
 import { downloadRunHtml } from './run-export.js';
 import { primaryState, stateResults, statePill, stateLabel } from '../status-view.js';
-import { updateLiveView } from '../live-refresh.js';
-import { rerunCaseButton, runActionFeedback, recoveryActions, returnToRuns } from './run-actions.js';
-import { reportControls, reportStats, reportVerdict } from './report-controls.js';
+import { Glyph, NativeRegion } from '../ui-components.js';
+import { rerunCaseButton, runActionFeedback, runActionVersion, recoveryActions, returnToRuns } from './run-actions.js';
+import { reportDownloadNotice, reportStats, reportVerdict } from './report-controls.js';
 
 const PAGE = 50;
 const HISTORY_STATUSES = { NotRun: 'not_run', Pass: 'pass', Fail: 'fail' };
@@ -26,12 +27,13 @@ const changeHistory = (patch) => go('runs', { ...Object.fromEntries(route().para
 const stateAxes = { phase: '执行阶段', outcome: '综合结果', business: '业务验证', performance: '性能目标',
   quality: '质量', evidence: '证据', report: '报告交付', delivery: '投递' };
 const historyPositions = new Map();
-let focusedResult = '';
 
-function historyLink(label, destination, identity) {
-  return h('a', { class: 'title card-link', href: destination, dataset: { historyId: identity }, onClick: (event) => {
+function HistoryLink({ label, destination, identity }) {
+  return v('a', { class: 'title card-link', href: destination, 'data-history-id': identity, onClick: (event) => {
     if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button !== 0) return;
+    historyPositions.delete(location.hash);
     historyPositions.set(location.hash, { y: window.scrollY, identity });
+    if (historyPositions.size > 16) historyPositions.delete(historyPositions.keys().next().value);
   } }, label);
 }
 
@@ -45,94 +47,97 @@ function restoreHistoryPosition() {
   });
 }
 
-// biome-ignore lint/suspicious/useAwait: Preserve the asynchronous render contract and its existing promise adoption.
-export async function render(view, { id, isCurrent }) {
-  if (id) return report(view, id, isCurrent);
-  return history(view, isCurrent);
+async function readRun(id, params, isCurrent) {
+  let run;
+  try { run = await api('/runs/' + encodeURIComponent(id)); }
+  catch (error) {
+    if (pendingDeletions.has(id)) return { deletingReport: true };
+    throw error;
+  }
+  if (!isCurrent()) return null;
+  const page = ({ load: 'load-tests', native: 'native-runs' })[run.family];
+  if (page) { go(page + '/' + id, Object.fromEntries(params)); return null; }
+  watchDeletion(run);
+  if (active(run)) live.until = Date.now() + 8000;
+  return { run, focus: params.get('case') };
 }
 
-/** Keep the history controls mounted when only their result list changes. */
-export function commit(view, next, { id }) {
-  const current = view.querySelector('[data-history-region="content"]');
-  const incoming = next.querySelector('[data-history-region="content"]');
-  if (id || !current || !incoming) { updateLiveView(view, next); return; }
-  const filters = view.querySelector('[data-history-region="filters"]');
-  const removingFilter = filters.contains(document.activeElement);
-  const oldToolbar = view.querySelector('[data-history-region="toolbar"]');
-  const newToolbar = next.querySelector('[data-history-region="toolbar"]');
-  if (oldToolbar.dataset.historyMode === newToolbar.dataset.historyMode) {
-    for (const button of oldToolbar.querySelectorAll('[data-history-status]')) {
-      button.setAttribute('aria-pressed', String(button.dataset.historyStatus === newToolbar.dataset.selectedStatus));
-    }
-    oldToolbar.dataset.selectedStatus = newToolbar.dataset.selectedStatus;
-  } else {
-    const focused = oldToolbar.contains(document.activeElement) ? document.activeElement : null;
-    oldToolbar.replaceWith(newToolbar);
-    if (focused?.dataset.historyStatus) newToolbar.querySelector(`[data-history-status="${focused.dataset.historyStatus}"]`).focus({ preventScroll: true });
-    else if (focused) newToolbar.querySelector('[data-history-view][aria-pressed="true"]').focus({ preventScroll: true });
-  }
-  view.querySelector('.page-head p').replaceChildren(...next.querySelector('.page-head p').childNodes);
-  for (const name of ['filters', 'notices', 'content', 'selection']) {
-    updateLiveView(view.querySelector(`[data-history-region="${name}"]`), next.querySelector(`[data-history-region="${name}"]`));
-  }
-  if (removingFilter && !filters.contains(document.activeElement)) {
-    (filters.querySelector('button') || view.querySelector('[data-history-status]')).focus({ preventScroll: true });
-  }
-}
-
-// ---- lists: runs, or individual case results (the drill-down behind the dashboard figures) ----
-async function history(view, isCurrent) {
+export async function readView({ id, isCurrent }) {
   const { params } = route();
+  if (id) return readRun(id, params, isCurrent);
   const mode = params.get('view') === 'results' ? 'results' : 'runs';
   const bookmarked = params.get('status');
   const status = bookmarked === 'NotPassed' ? 'Fail' : bookmarked || '';
-  const stateFilters = Object.fromEntries(Object.keys(stateAxes).filter((key) => params.get(key)).map((key) => [key, params.get(key)]));
+  const filters = Object.fromEntries(Object.keys(stateAxes).filter((key) => params.get(key)).map((key) => [key, params.get(key)]));
   const offset = Number(params.get('offset') || 0);
-  let data;
-  try {
-    data = await api((mode === 'results' ? '/results' : '/runs') + scopeQuery({ status, cycle: params.get('cycle'), ...stateFilters, limit: PAGE, offset }));
-  } catch (error) {
-    replace(view, h('div', { class: 'card' }, errorState(error, () => refresh())));
-    return;
-  }
-  if (!isCurrent()) return;
+  const data = await api((mode === 'results' ? '/results' : '/runs') + scopeQuery({
+    status, cycle: params.get('cycle'), ...filters, limit: PAGE, offset,
+  }));
+  if (!isCurrent()) return null;
   if (offset > 0 && offset >= data.total) {
     go('runs', { ...Object.fromEntries(params), offset: Math.max(0, Math.floor((data.total - 1) / PAGE) * PAGE) || null });
-    return;
+    return null;
   }
   updateSelection(data, params, mode);
-  const chips = appliedFilters(stateFilters);
-  if (status && !isHistoryStatus(status)) {
-    const label = '状态：' + stateLabel(status.toLowerCase());
-    chips.push(h('button', { class: 'btn sm', 'aria-label': '清除' + label, onClick: () => changeHistory({ status: null }) }, label, icon('x')));
-  }
-  let body;
-  let selectionBar;
-  if (!data.items.length) {
-    body = emptyHistory(status || chips.length);
-  } else if (mode === 'runs') {
-    const list = runList(data.items, params);
-    body = list.table;
-    selectionBar = list.bar;
-  } else {
-    body = resultTable(data.items, params);
-  }
-  const pager = data.total > PAGE && h('div', { class: 'card-body row', style: 'justify-content:flex-end' },
-    h('span', { class: 'sub num' }, `${offset + 1}–${Math.min(offset + PAGE, data.total)} / ${data.total}`),
-    h('button', { class: 'btn sm', disabled: offset === 0, onClick: () => go('runs', { ...Object.fromEntries(params), offset: Math.max(0, offset - PAGE) || null }) }, '上一页'),
-    h('button', { class: 'btn sm', disabled: offset + PAGE >= data.total, onClick: () => go('runs', { ...Object.fromEntries(params), offset: offset + PAGE }) }, '下一页'));
+  return { data, params, mode, status, filters, offset };
+}
 
-  replace(view,
-    h('div', { class: 'page-head' }, h('div', { class: 'grow' }, h('h1', {}, '执行记录'),
-      h('p', { class: 'sub', 'aria-live': 'polite' }, '共 ', h('span', { dataset: { historyCount: '' } }, data.total),
-        mode === 'results' ? ' 条用例结果（不含自动执行的前置）' : ' 次运行'))),
-    historyToolbar(mode, status),
-    h('div', { dataset: { historyRegion: 'filters' } }, chips.length > 0 && h('div', { class: 'toolbar', role: 'group', 'aria-label': '已应用的筛选' }, chips)),
-    h('div', { dataset: { historyRegion: 'notices' } }, deletionNotice()),
-    h('section', { class: 'card', dataset: { historyRegion: 'content' } },
-      h('div', { class: 'table-scroll', role: 'region', tabindex: '0', 'aria-label': '执行记录表格' }, body), pager),
-    h('div', { dataset: { historyRegion: 'selection' } }, selectionBar));
-  restoreHistoryPosition();
+function DeletionNotices() {
+  const version = JSON.stringify([[...pendingDeletions], deletionErrors]);
+  return v(NativeRegion, { class: 'native-inline', version, build: deletionNotice });
+}
+
+function removeFilter(event, name) {
+  const target = event.currentTarget;
+  const fallback = target.nextElementSibling || target.previousElementSibling || document.querySelector('[data-history-status]');
+  fallback?.focus({ preventScroll: true });
+  changeHistory({ [name]: null });
+}
+
+function HistoryFilters({ filters, status }) {
+  const chips = Object.entries(filters).map(([key, value]) => [key, stateAxes[key] + '：' + stateLabel(value)]);
+  if (status && !isHistoryStatus(status)) chips.push(['status', '状态：' + stateLabel(status.toLowerCase())]);
+  return chips.length > 0 && v('div', { class: 'toolbar', role: 'group', 'aria-label': '已应用的筛选' },
+    chips.map(([key, label]) => v('button', { key, class: 'btn sm', 'aria-label': '清除' + label,
+      onClick: (event) => removeFilter(event, key),
+    }, label, v(Glyph, { name: 'x' }))));
+}
+
+class HistoryView extends Component {
+  componentDidMount() { restoreHistoryPosition(); }
+  componentDidUpdate(previous) {
+    if (previous.params.toString() !== this.props.params.toString()) restoreHistoryPosition();
+  }
+
+  selectionChanged = () => this.forceUpdate();
+
+  render({ data, params, mode, status, filters, offset }) {
+    const filtered = !!(status || Object.keys(filters).length);
+    const regular = mode === 'runs';
+    const move = (page) => go('runs', { ...Object.fromEntries(params), offset: page || null });
+    const chosen = [...selected.values()];
+    return [
+      v('div', { class: 'page-head' }, v('div', { class: 'grow' }, v('h1', null, '执行记录'),
+        v('p', { class: 'sub', 'aria-live': 'polite' }, '共 ', v('span', { 'data-history-count': '' }, data.total),
+          regular ? ' 次运行' : ' 条用例结果（不含自动执行的前置）'))),
+      v(HistoryToolbar, { mode, status }),
+      v('div', { 'data-history-region': 'filters' }, v(HistoryFilters, { filters, status })),
+      v('div', { 'data-history-region': 'notices' }, v(DeletionNotices)),
+      v('section', { class: 'card', 'data-history-region': 'content' },
+        v('div', { class: 'table-scroll', role: 'region', tabIndex: 0, 'aria-label': '执行记录表格' },
+          data.items.length > 0
+            ? (regular ? v(RunTable, { items: data.items, params, update: this.selectionChanged }) : v(ResultTable, { items: data.items, params }))
+            : v(NativeRegion, { version: filtered, build: () => emptyHistory(filtered) })),
+        data.total > PAGE && v('div', { class: 'card-body row', style: 'justify-content:flex-end' },
+          v('span', { class: 'sub num' }, `${offset + 1}–${Math.min(offset + PAGE, data.total)} / ${data.total}`),
+          v('button', { class: 'btn sm', disabled: offset === 0, onClick: () => move(Math.max(0, offset - PAGE)) }, '上一页'),
+          v('button', { class: 'btn sm', disabled: offset + PAGE >= data.total, onClick: () => move(offset + PAGE) }, '下一页'))),
+      v('div', { 'data-history-region': 'selection' }, chosen.length > 0 && v('div', { class: 'select-bar' },
+        v('b', { class: 'grow' }, `已选 ${chosen.length} 次运行`),
+        v('button', { class: 'btn ghost', onClick: () => { selected.clear(); this.selectionChanged(); } }, '清除'),
+        v(DeleteRun, { runs: chosen, bulk: true }))),
+    ];
+  }
 }
 
 function emptyHistory(filtered) {
@@ -155,40 +160,33 @@ function resultDestination(item, params) {
   return href(page + item.run_id, { ...Object.fromEntries(params), case: focus, return: location.hash });
 }
 
-function resultTable(items, params) {
-  return h('table', { class: 'table' },
-      h('thead', {}, h('tr', {}, ['结果', '用例', '类型', '项目', '原因', '时间', '耗时'].map((t) => h('th', {}, t)))),
-      h('tbody', {}, items.map((item) => h('tr', { dataset: { historyVerdict: item.history_status || '', historyRawStatus: item.status } },
-        h('td', {}, historyVerdict(item)),
-        h('td', {}, historyLink(item.case_title, resultDestination(item, params), 'result:' + item.id), h('div', { class: 'sub mono' }, item.case_id)),
-        h('td', {}, kindTag(item.kind)),
-        h('td', { class: 'sub' }, item.project_name),
-        h('td', { class: 'sub', style: 'max-width:340px' }, item.state?.outcome === 'pass' || (!item.category && !item.reason) ? '—'
-          : h('div', { class: 'ellipsis', title: item.reason }, h('b', {}, categoryText(item.category, '未分类')), item.reason ? '：' + item.reason : '')),
-        h('td', { class: 'sub num' }, fmtTime(item.started_at)),
-        h('td', { class: 'sub num' }, fmtDuration(item.duration_ms))))));
+function ResultTable({ items, params }) {
+  return v('table', { class: 'table' },
+      v('thead', {}, v('tr', {}, ['结果', '用例', '类型', '项目', '原因', '时间', '耗时'].map((t) => v('th', {}, t)))),
+      v('tbody', {}, items.map((item) => v('tr', { key: item.id, 'data-history-verdict': item.history_status || '', 'data-history-raw-status': item.status },
+        v('td', {}, v(NativeRegion, { class: 'native-inline', version: JSON.stringify([item.history_status, item.state]), build: () => historyVerdict(item) })),
+        v('td', {}, v(HistoryLink, { label: item.case_title, destination: resultDestination(item, params), identity: 'result:' + item.id }), v('div', { class: 'sub mono' }, item.case_id)),
+        v('td', {}, v(NativeRegion, { class: 'native-inline', version: item.kind, build: () => kindTag(item.kind) })),
+        v('td', { class: 'sub' }, item.project_name),
+        v('td', { class: 'sub', style: 'max-width:340px' }, item.state?.outcome === 'pass' || (!item.category && !item.reason) ? '—'
+          : v('div', { class: 'ellipsis', title: item.reason }, v('b', {}, categoryText(item.category, '未分类')), item.reason ? '：' + item.reason : '')),
+        v('td', { class: 'sub num' }, fmtTime(item.started_at)),
+        v('td', { class: 'sub num' }, fmtDuration(item.duration_ms))))));
 }
 
-function historyToolbar(mode, status) {
-  const tabs = h('div', { class: 'seg', role: 'group', 'aria-label': '查看方式' },
-    [['runs', '按运行'], ['results', '按用例结果']].map(([value, label]) => h('button', {
-      dataset: { historyView: value }, 'aria-pressed': String(mode === value),
+function HistoryToolbar({ mode, status }) {
+  const tabs = v('div', { class: 'seg', role: 'group', 'aria-label': '查看方式' },
+    [['runs', '按运行'], ['results', '按用例结果']].map(([value, label]) => v('button', {
+      key: value, 'data-history-view': value, 'aria-pressed': String(mode === value),
       onClick: () => changeHistory({ view: value === 'runs' ? null : value }),
     }, label)));
   const label = mode === 'runs' ? '运行状态' : '用例结果';
-  const choices = h('div', { class: 'seg', role: 'group', 'aria-label': label }, Object.entries(HISTORY_STATUSES).map(([value, outcome]) => h('button', {
-    dataset: { historyStatus: value }, 'aria-pressed': String(status === value), title: '再次点击可清除筛选',
+  const choices = v('div', { class: 'seg', role: 'group', 'aria-label': label }, Object.entries(HISTORY_STATUSES).map(([value, outcome]) => v('button', {
+    key: value, 'data-history-status': value, 'aria-pressed': String(status === value), title: '再次点击可清除筛选',
     onClick: (event) => changeHistory({ status: event.currentTarget.getAttribute('aria-pressed') === 'true' ? null : value }),
   }, stateLabel(outcome))));
-  return h('div', { class: 'toolbar', dataset: { historyRegion: 'toolbar', historyMode: mode, selectedStatus: status } },
-    tabs, h('div', { class: 'filter-field' }, h('span', { class: 'sub' }, label), choices));
-}
-
-function appliedFilters(stateFilters) {
-  return Object.entries(stateFilters).map(([key, value]) => {
-    const label = stateAxes[key] + '：' + stateLabel(value);
-    return h('button', { class: 'btn sm', 'aria-label': '清除' + label, onClick: () => changeHistory({ [key]: null }) }, label, icon('x'));
-  });
+  return v('div', { class: 'toolbar', 'data-history-region': 'toolbar', 'data-history-mode': mode, 'data-selected-status': status },
+    tabs, v('div', { class: 'filter-field' }, v('span', { class: 'sub' }, label), choices));
 }
 
 function updateSelection({ items, workspace_identity }, params, mode) {
@@ -206,30 +204,22 @@ function updateSelection({ items, workspace_identity }, params, mode) {
   }
 }
 
-function runList(items, params) {
-  const table = h('div');
-  const bar = h('div', { class: 'select-bar', hidden: true });
+function RunTable({ items, params, update }) {
   const eligible = items.filter((run) => !deleting(run));
-  function paint() {
-    const all = eligible.length > 0 && eligible.every((run) => selected.has(run.id));
-    const master = h('input', { class: 'check', type: 'checkbox', checked: all, disabled: !eligible.length,
-      'aria-label': '选择本页全部运行', onChange: () => {
-        for (const run of eligible) { if (master.checked) selected.set(run.id, run); else selected.delete(run.id); }
-        paint();
-      } });
-    master.indeterminate = !all && eligible.some((run) => selected.has(run.id));
-    replace(table, h('table', { class: 'table' },
-      h('thead', {}, h('tr', {}, h('th', { style: 'width:36px' }, master),
-        ['状态', '项目', '结果', '触发', '引擎', '开始时间', '耗时'].map((text) => h('th', {}, text)), h('th', { class: 'actions' }, ''))),
-      h('tbody', {}, items.map((run) => historyRow(run, params, paint)))));
-    const chosen = [...selected.values()];
-    bar.hidden = !chosen.length;
-    replace(bar, h('b', { class: 'grow' }, `已选 ${chosen.length} 次运行`),
-      h('button', { class: 'btn ghost', onClick: () => { selected.clear(); paint(); } }, '清除'),
-      runDeleteButton(chosen, { bulk: true }));
-  }
-  paint();
-  return { table, bar };
+  const all = eligible.length > 0 && eligible.every((run) => selected.has(run.id));
+  const toggle = (event) => {
+    for (const run of eligible) {
+      if (event.currentTarget.checked) selected.set(run.id, run);
+      else selected.delete(run.id);
+    }
+    update();
+  };
+  return v('table', { class: 'table' },
+    v('thead', null, v('tr', null, v('th', { style: 'width:36px' }, v('input', {
+      class: 'check', type: 'checkbox', checked: all, disabled: !eligible.length,
+      indeterminate: !all && eligible.some((run) => selected.has(run.id)), 'aria-label': '选择本页全部运行', onChange: toggle,
+    })), ['状态', '项目', '结果', '触发', '引擎', '开始时间', '耗时'].map((text) => v('th', { key: text }, text)), v('th', { class: 'actions' }))),
+    v('tbody', null, items.map((run) => v(HistoryRow, { key: run.id, run, params, update }))));
 }
 
 function hasErrorPack(run) {
@@ -276,40 +266,51 @@ function runProgress(run) {
     h('span', { class: 'sub num' }, `总 ${total} · 执行 ${executed} · ${notRun} 未执行 · ${passed} 通过 · ${failed} 失败 · ${blocked} 受阻`));
 }
 
-function historyRow(run, params, repaint) {
-  const box = h('input', { class: 'check', type: 'checkbox', checked: selected.has(run.id), disabled: deleting(run),
-    'aria-label': `选择运行 ${run.id}`, onClick: (event) => event.stopPropagation(), onChange: () => {
-      if (box.checked) selected.set(run.id, run); else selected.delete(run.id);
-      repaint();
-    } });
+function HistoryRow({ run, params, update }) {
+  const checked = selected.has(run.id);
+  const toggle = (event) => {
+    if (event.currentTarget.checked) selected.set(run.id, run);
+    else selected.delete(run.id);
+    update();
+  };
   const note = run.deletion_error || (active(run) ? (run.current || '准备中') : (run.reason || `${run.total} 条用例`));
-  const destination = ({ load: 'load-tests', native: 'native-runs' })[run.family] || 'runs';
-  const errorPack = hasErrorPack(run) ? h('a', { class: 'btn sm', href: `/api/runs/${encodeURIComponent(run.id)}/error-pack`, download: '',
-    title: '下载错误包 ZIP', onClick: (event) => event.stopPropagation() }, '下载错误包') : null;
-  return h('tr', { class: selected.has(run.id) ? 'selected' : '', dataset: { historyVerdict: run.history_status || '', historyRawStatus: run.status } },
-    h('td', {}, box), h('td', {}, active(run) ? primaryState(run) : historyVerdict(run)),
-    h('td', {}, historyLink([run.project_name, run.family === 'load' && h('span', { class: 'tag' }, '压测')], href(destination + '/' + run.id, { ...Object.fromEntries(params), return: location.hash }), 'run:' + run.id),
-      runContextTags(run),
-      h('div', { class: 'sub ellipsis', style: 'max-width:360px', title: note }, note)),
-    h('td', { style: 'min-width:170px' }, runProgress(run)),
-    h('td', { class: 'sub' }, TRIGGER[run.trigger] || run.trigger), h('td', { class: 'sub' }, ENGINE[run.engine] || run.engine || '未记录'),
-    h('td', { class: 'sub num' }, fmtTime(run.created_at)),
-    h('td', { class: 'sub num' }, run.finished_at && run.started_at ? fmtDuration(new Date(run.finished_at) - new Date(run.started_at)) : '—'),
-    h('td', { class: 'actions' }, errorPack, runDeleteButton([run], { small: true })));
+  const page = ({ load: 'load-tests', native: 'native-runs' })[run.family] || 'runs';
+  const destination = href(page + '/' + run.id, { ...Object.fromEntries(params), return: location.hash });
+  const label = [run.project_name, run.family === 'load' && v('span', { class: 'tag' }, '压测')];
+  return v('tr', {
+    class: checked ? 'selected' : '', 'data-history-verdict': run.history_status || '', 'data-history-raw-status': run.status,
+  },
+  v('td', null, v('input', { class: 'check', type: 'checkbox', checked, disabled: deleting(run),
+    'aria-label': `选择运行 ${run.id}`, onChange: toggle })),
+  v('td', null, v(NativeRegion, { class: 'native-inline', version: JSON.stringify([run.status, run.state, run.delete_requested, run.history_status]),
+    build: () => active(run) ? primaryState(run) : historyVerdict(run) })),
+  v('td', null, v(HistoryLink, { label, destination, identity: 'run:' + run.id }),
+    v(NativeRegion, { class: 'native-inline', version: JSON.stringify([run.environment_name, run.account_label, run.environment, run.account, run.environment_id, run.account_id]),
+      build: () => runContextTags(run) }),
+    v('div', { class: 'sub ellipsis', style: 'max-width:360px', title: note }, note)),
+  v('td', { style: 'min-width:170px' }, v(NativeRegion, {
+    class: 'native-inline', version: JSON.stringify([run.status, run.done, run.executed, run.total, run.not_run, run.passed, run.failed, run.blocked]),
+    build: () => runProgress(run),
+  })),
+  v('td', { class: 'sub' }, TRIGGER[run.trigger] || run.trigger), v('td', { class: 'sub' }, ENGINE[run.engine] || run.engine || '未记录'),
+  v('td', { class: 'sub num' }, fmtTime(run.created_at)),
+  v('td', { class: 'sub num' }, run.finished_at && run.started_at ? fmtDuration(new Date(run.finished_at) - new Date(run.started_at)) : '—'),
+  v('td', { class: 'actions' },
+    hasErrorPack(run) && v('a', { class: 'btn sm', href: `/api/runs/${encodeURIComponent(run.id)}/error-pack`, download: '',
+      title: '下载错误包 ZIP' }, '下载错误包'),
+    v(DeleteRun, { runs: [run], small: true })));
 }
 
-function runDeleteButton(runs, { bulk = false, small = false } = {}) {
+function DeleteRun({ runs, bulk, small }) {
   const first = runs[0];
   let label = bulk ? '删除所选' : '删除运行';
   if (runs.some(active)) label = bulk ? '取消并删除所选' : '取消并删除';
   if (!bulk && first?.deletion_error) label = '重试删除';
   if (!bulk && first && deleting(first)) label = '正在取消并删除';
-  const button = h('button', { class: 'btn danger' + (small ? ' sm' : ''),
-    disabled: !runs.length || (!bulk && deleting(first)), title: label,
-    'aria-label': small ? `${label} ${first.id}` : label,
-    onClick: (event) => { event.stopPropagation(); deleteRuns(runs, button, bulk); },
-  }, icon('trash'), label);
-  return button;
+  return v('button', { class: 'btn danger' + (small ? ' sm' : ''), disabled: !runs.length || (!bulk && deleting(first)),
+    title: label, 'aria-label': small ? `${label} ${first.id}` : label,
+    onClick: (event) => deleteRuns(runs, event.currentTarget, bulk),
+  }, v(Glyph, { name: 'trash' }), label);
 }
 
 async function deleteRuns(runs, button, bulk) {
@@ -409,46 +410,111 @@ function deletionNotice() {
 }
 
 // ---- one run ----
-const rowVisibility = new Map();
-let reportFor = null;
+function focusRunResult(run, focus) {
+  if (!focus) return false;
+  const byResult = focus.startsWith('result:');
+  const id = focus.replace(/^result:/, '');
+  const matches = run.results.filter((row) => (byResult ? resultKey(row) : row.case_id) === id);
+  if (matches.length !== 1) return false;
+  requestAnimationFrame(() => {
+    const current = route();
+    if (current.id !== run.id || current.params.get('case') !== focus) return;
+    const attribute = byResult ? 'result' : 'case';
+    const target = document.querySelector(`#view [data-${attribute}="${CSS.escape(id)}"]`);
+    target?.querySelector('.result-head')?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: 'center' });
+  });
+  return true;
+}
 
-async function report(view, runId, isCurrent) {
-  let run;
-  try { run = await api('/runs/' + runId); } catch (error) {
-    if (pendingDeletions.has(runId)) {
-      replace(view, deletionNotice());
-      return;
-    }
-    replace(view, h('div', { class: 'card' }, errorState(error, () => refresh())));
-    return;
+class RunView extends Component {
+  componentDidMount() { this.focusSelection(); }
+  componentDidUpdate(previous) {
+    if (previous.focus !== this.props.focus) this.focused = null;
+    this.focusSelection();
   }
-  if (!isCurrent()) return;
-  if (run.family === 'load') { go('load-tests/' + runId, Object.fromEntries(route().params)); return; }
-  if (run.family === 'native') { go('native-runs/' + runId, Object.fromEntries(route().params)); return; }
-  watchDeletion(run);
-  const focus = route().params.get('case');
-  const reportKey = runId + '/' + focus;
-  if (reportFor !== reportKey) {
-    reportFor = reportKey;
-    rowVisibility.clear();
-  }
-  const running = active(run);
-  if (running) live.until = Date.now() + 8000;
-  const rows = reportRows(run, false, focus);
 
-  replace(view,
-    h('a', { class: 'back', href: returnToRuns() }, icon('right'), '返回执行记录'),
-    deletionNotice(),
-    run.deletion_error && !deletionErrors.some((error) => error.run_id === run.id) && h('div', { class: 'banner bad', role: 'alert' }, icon('warn'), `删除未完成：${run.deletion_error}。可以重试删除。`),
-    runSummary(run), runActionFeedback(run), focusNotice(run, focus), rows);
-  if (focus && focusedResult !== runId + '/' + focus && (focus.startsWith('result:') || run.results.filter((row) => row.case_id === focus).length === 1)) {
-    focusedResult = runId + '/' + focus;
-    requestAnimationFrame(() => {
-      const target = document.querySelector(`#view [data-${focus.startsWith('result:') ? 'result' : 'case'}="${CSS.escape(focus.replace(/^result:/, ''))}"]`);
-      target?.querySelector('.result-head')?.focus({ preventScroll: true });
-      target?.scrollIntoView({ block: 'center' });
-    });
+  focusSelection() {
+    const { run, focus } = this.props;
+    if (focus && this.focused !== focus && focusRunResult(run, focus)) this.focused = focus;
   }
+
+  render({ run, focus }) {
+    const running = active(run);
+    return [
+      v('a', { class: 'back', href: returnToRuns() }, v(Glyph, { name: 'right' }), '返回执行记录'),
+      v(DeletionNotices),
+      run.deletion_error && !deletionErrors.some((error) => error.run_id === run.id) &&
+        v('div', { class: 'banner bad', role: 'alert' }, v(Glyph, { name: 'warn' }), `删除未完成：${run.deletion_error}。可以重试删除。`),
+      v(Summary, { run }),
+      v(NativeRegion, { class: 'native-inline', version: runActionVersion(run.id), build: () => runActionFeedback(run) }),
+      v(NativeRegion, { class: 'native-inline', version: JSON.stringify([focus, run.results.map((row) => [row.id, row.case_id, row.state?.outcome])]),
+        build: () => focusNotice(run, focus) }),
+      v('section', { class: 'card' },
+        v('div', { class: 'card-head' }, v('div', { class: 'grow' }, v('h2', null, '用例结果'),
+          run.results.some((row) => row.prerequisite) && v('p', { class: 'sub' }, '自动执行的前置用例不计入统计。'))),
+        run.results.length ? v('div', { class: 'result-list' }, run.results.map((row) =>
+          v(Result, { key: resultKey(row) + '/' + focus, run, row, focus })))
+          : v(NativeRegion, { version: running, build: () => empty({ glyph: 'clock', title: running ? '正在准备' : '没有结果',
+            text: running ? null : '这次运行没有产生结果。' }) })),
+    ];
+  }
+}
+
+class Summary extends Component {
+  state = { exporting: false };
+
+  export = async () => {
+    if (this.state.exporting) return;
+    const { run } = this.props;
+    this.setState({ exporting: true });
+    try { reportDownloadNotice(await attempt(() => downloadRunHtml(run, offlineReport(run)))); }
+    finally { this.setState({ exporting: false }); }
+  };
+
+  render({ run }, { exporting }) {
+    const { spent, meta } = summaryFacts(run);
+    const errorPack = hasErrorPack(run) ? `/api/runs/${encodeURIComponent(run.id)}/error-pack` : '';
+    const statsVersion = JSON.stringify([spent, run.total, run.done, run.executed, run.passed, run.failed, run.blocked, run.not_run]);
+    return v('section', { class: 'card run-summary' },
+      v('div', { class: 'card-body stack report-summary' },
+        v('div', { class: 'row wrap', style: 'gap:16px' },
+          v('div', { class: 'grow report-heading' }, v('h1', null, run.project_name), v('p', { class: 'sub' }, meta)),
+          v(NativeRegion, { class: 'native-inline', version: statsVersion + run.status + run.state?.outcome, build: () => reportVerdict(run) })),
+        v(NativeRegion, { class: 'native-inline', version: JSON.stringify(run.publication), build: () => publicationSummary(run, false) }),
+        active(run) && v('div', { class: 'stack', style: 'gap:8px' },
+          v('div', { class: 'progress' }, v('i', { style: `width:${run.total ? (run.done / run.total) * 100 : 0}%` })),
+          v('div', { class: 'row sub' }, v('i', { class: 'spin' }), run.status === 'Queued' ? '排队中，等待前一个运行结束' : run.current && `正在执行：${run.current}`,
+            v('span', { class: 'grow' }), v('span', { class: 'num' }, `${run.done} / ${run.total}`))),
+        run.reason && v('div', { class: 'banner bad' }, v(Glyph, { name: 'warn' }), run.reason),
+        v(NativeRegion, { class: 'native-inline', version: statsVersion, build: () => reportStats(run, spent) }),
+        v('section', { class: 'row wrap', 'aria-label': '本次报告' },
+          v('button', { class: 'btn', disabled: exporting, onClick: this.export }, v(Glyph, { name: 'globe' }), '下载 HTML 报告'),
+          errorPack && v('a', { class: 'btn', href: errorPack, download: '' }, v(Glyph, { name: 'folder' }), '下载错误包 ZIP'))));
+  }
+}
+
+class Result extends Component {
+  state = { expanded: null };
+
+  render({ run, row, focus }, { expanded }) {
+    const key = resultKey(row);
+    const selected = focus === (focus?.startsWith('result:') ? 'result:' + key : row.case_id);
+    const open = expanded ?? (focus ? selected : !row.prerequisite && row.state?.outcome !== 'pass');
+    const summaryVersion = JSON.stringify([row.case_title, row.case_id, row.prerequisite, row.detail?.reused,
+      row.detail?.relogin, row.detail?.fallbacks, row.detail?.account, row.state, row.kind, row.duration_ms]);
+    const detailVersion = JSON.stringify([row, runActionVersion(run.id, row.case_id)]);
+    return v('div', { class: 'result' + (open ? ' open' : ''), 'data-case': row.case_id, 'data-result': key },
+      v('button', { class: 'result-head', 'aria-expanded': String(open), onClick: () => this.setState({ expanded: !open }) },
+        v(NativeRegion, { tag: 'span', class: 'native-inline', version: summaryVersion, build: () => resultHeading(row) })),
+      open && v(NativeRegion, { class: 'native-inline', version: detailVersion, build: () => resultBody(run, row) }));
+  }
+}
+
+export function View(props) {
+  if (!props) return null;
+  if (props.deletingReport) return v(DeletionNotices);
+  return props.run ? v(RunView, props) : v(HistoryView, props);
 }
 
 function reportRows(run, offline = false, focus = null) {
@@ -478,12 +544,16 @@ function offlineReport(run) {
   return h('main', { class: 'view report-document', id: 'view' }, runSummary(run, true), reportRows(run, true));
 }
 
-function runSummary(run, offline = false) {
+function summaryFacts(run) {
   const spent = run.results.reduce((sum, row) => sum + (row.duration_ms || 0), 0);
   const envLabel = run.environment_name || run.environment?.name || run.environment_id || '';
   const accLabel = run.account_label || run.account?.label || run.account?.username || run.account_id || '';
   const meta = [fmtTime(run.created_at), envLabel && `环境：${envLabel}`, accLabel && `账号：${accLabel}`, `${run.total} 条用例`].filter(Boolean).join(' · ');
-  const errorPackUrl = hasErrorPack(run) ? `/api/runs/${encodeURIComponent(run.id)}/error-pack` : '';
+  return { spent, meta };
+}
+
+function runSummary(run, offline) {
+  const { spent, meta } = summaryFacts(run);
   return h('section', { class: 'card run-summary' },
     h('div', { class: 'card-body stack report-summary' },
       h('div', { class: 'row wrap', style: 'gap:16px' },
@@ -495,8 +565,7 @@ function runSummary(run, offline = false) {
           h('div', { class: 'row sub' }, h('i', { class: 'spin' }), run.status === 'Queued' ? '排队中，等待前一个运行结束' : run.current && `正在执行：${run.current}`,
             h('span', { class: 'grow' }), h('span', { class: 'num' }, `${run.done} / ${run.total}`))),
       run.reason && h('div', { class: 'banner bad' }, icon('warn'), run.reason),
-      reportStats(run, spent),
-      !offline && reportControls(() => downloadRunHtml(run, offlineReport(run)), { errorPackUrl })));
+      reportStats(run, spent)));
 }
 
 function publicationSummary(run, offline) {
@@ -513,12 +582,8 @@ function publicationSummary(run, offline) {
       unpublished.map(([id, reason]) => h('p', { class: 'sub' }, `${id}：${reason}`))));
 }
 
-function resultRow(run, row, offline, focus) {
-  const key = resultKey(row);
-  const selected = focus === (focus?.startsWith('result:') ? 'result:' + key : row.case_id);
-  const open = offline || (rowVisibility.get(key) ?? (focus ? selected : !row.prerequisite && row.state?.outcome !== 'pass'));
-  const head = h('button', { class: 'result-head', 'aria-expanded': String(open) },
-  icon('right', 'icon-svg caret'),
+function resultHeading(row) {
+  return [icon('right', 'icon-svg caret'),
   h('span', { class: 'grow' }, h('span', { class: 'title' }, row.case_title),
     h('span', { class: 'sub' }, `　${row.case_id}`),
     row.prerequisite ? h('span', { class: 'tag accent', style: 'margin-left:8px' }, '前置') : null,
@@ -527,16 +592,12 @@ function resultRow(run, row, offline, focus) {
     row.detail.fallbacks ? h('span', { class: 'tag', style: 'margin-left:6px', title: '首选定位没有匹配，用了备选定位' }, '定位已降级') : null,
     caseAccountTag(row),
     stateResults(row)),
-  kindTag(row.kind), h('span', { class: 'sub num', style: 'min-width:72px;text-align:right' }, fmtDuration(row.duration_ms)));
-  const result = h('div', { class: 'result' + (open ? ' open' : ''), dataset: { case: row.case_id, result: key } }, head, open && resultBody(run, row, offline));
-  if (!offline) head.addEventListener('click', () => {
-    const expanded = result.classList.toggle('open');
-    head.setAttribute('aria-expanded', String(expanded));
-    rowVisibility.set(key, expanded);
-    if (expanded) result.append(resultBody(run, row));
-    else result.querySelector('.result-body').remove();
-  });
-  return result;
+  kindTag(row.kind), h('span', { class: 'sub num', style: 'min-width:72px;text-align:right' }, fmtDuration(row.duration_ms))];
+}
+
+function resultRow(run, row, offline) {
+  const head = h('button', { class: 'result-head', 'aria-expanded': 'true' }, resultHeading(row));
+  return h('div', { class: 'result open', dataset: { case: row.case_id, result: resultKey(row) } }, head, resultBody(run, row, offline));
 }
 
 function resultBody(run, row, offline = false) {
