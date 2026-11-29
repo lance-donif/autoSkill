@@ -19,6 +19,18 @@ class NavigationDashboardTests(DashboardWorkspace):
         self.assertFalse(any("/api/state-revision" in url for url in requests), requests)
         change_project_and_wait_for_ui(self, self.pid)
 
+    def test_overview_updates_without_remounting_the_focused_trend_control(self):
+        run = runner.create(self.pid, ["TC-BEGIN"], headed=False)
+        self.assertEqual(runner.execute(run["id"])["status"], "Pass")
+        self.open("dashboard?range=all")
+        chart = self.page.locator(".chart-svg").element_handle()
+        control = self.page.get_by_role("button", name="图表", exact=True)
+        control.focus()
+        original = control.element_handle()
+        change_project_and_wait_for_ui(self, self.pid)
+        self.assertTrue(original.evaluate("node => node.isConnected && node === document.activeElement"))
+        self.assertTrue(chart.evaluate("node => node.isConnected"))
+
     def test_navigation_reserves_its_loaded_position_before_startup(self):
         held = []
 

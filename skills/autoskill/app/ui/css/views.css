@@ -2,6 +2,8 @@
 
 .knowledge-preview th, .knowledge-preview td { padding: var(--s-1) var(--s-2); border: 1px solid var(--line); }
 
+.native-inline { display: contents; }
+
 /* ---- charts ---- */
 .chart-wrap { position: relative; }
 .chart-svg { display: block; width: 100%; height: auto; overflow: visible; }

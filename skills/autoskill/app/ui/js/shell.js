@@ -1,8 +1,9 @@
 // The frame around every page: navigation, and the scope bar that says what the numbers below cover.
 import { Component, h as v, render } from '../vendor/preact-10.29.1.js';
-import { h, icon, iconShape, api, attempt, route, scope, setScope, isDefaultScope, rangeText, RANGES, DEFAULT_RANGE, ENGINE } from './core.js';
+import { h, icon, api, attempt, route, scope, setScope, isDefaultScope, rangeText, RANGES, DEFAULT_RANGE, ENGINE } from './core.js';
 import { menuButton, menuItem, preferredEngine, setEngine, preferredHeaded, setHeaded } from './ui.js';
 import { preferenceDataId } from './preferences.js';
+import { Glyph } from './ui-components.js';
 import { renderNavigation } from './navigation.js';
 
 export const state = { projects: [], allProjects: [], status: null, active: 0, online: true };
@@ -170,11 +171,10 @@ function rangeMenu(menu, close, selection) {
 }
 
 function ResetScope({ timeless }) {
-  const { attributes, path } = iconShape('reset');
   return v('button', {
     class: 'btn ghost sm', title: timeless ? '回到全部项目' : '回到「全部项目 · 近 7 天」',
     onClick: () => setScope(timeless ? { projects: [] } : { projects: [], range: DEFAULT_RANGE, from: '', to: '' }),
-  }, v('svg', attributes, v('path', { d: path })), '重置');
+  }, v(Glyph, { name: 'reset' }), '重置');
 }
 
 function ScopeBar({ page, note, selection, projects }) {

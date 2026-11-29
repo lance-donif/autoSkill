@@ -1,9 +1,11 @@
-// Dashboard: every figure, chart and list below is computed from the same scope (projects x time range).
-import { h, icon, replace, api, scope, scopeQuery, bounds, go, href, setScope,
-  fmtNumber, fmtPercent, fmtTime, fmtUntil, fmtDuration, CATEGORY, ENGINE, TRIGGER, DEFAULT_RANGE, isDefaultScope, refresh } from '../core.js';
-import { definition, empty, errorState } from '../ui.js';
+// Dashboard: every figure, chart and list is computed from the same scope.
+import { Component, h } from '../../vendor/preact-10.29.1.js';
+import { api, scope, scopeQuery, bounds, go, href, setScope,
+  fmtNumber, fmtPercent, fmtTime, fmtUntil, fmtDuration, CATEGORY, ENGINE, TRIGGER, DEFAULT_RANGE, isDefaultScope } from '../core.js';
+import { errorState } from '../ui.js';
 import { trendChart, trendTable, legend, fillBuckets, splitBar } from '../charts.js';
 import { activeState, stateResults } from '../status-view.js';
+import { Glyph, NativeRegion } from '../ui-components.js';
 
 const DEFINITIONS = {
   rate: '最近一批运行通过的目标用例数 ÷ 该批目标用例数。',
@@ -15,154 +17,170 @@ const DEFINITIONS = {
 let showTable = false;
 let currentOnly = false;
 
-function kpi({ label, value, note, def, to, bar }) {
-  return h('a', { class: 'kpi' + (bar ? ' hero' : ''), href: to },
-    h('span', { class: 'kpi-label' }, label, definition(def)),
+function Empty({ glyph, title, text, actions }) {
+  return h('div', { class: 'empty' }, h('div', { class: 'art' }, h(Glyph, { name: glyph })),
+    h('h3', null, title), text && h('p', null, text), actions && h('div', { class: 'row wrap' }, actions));
+}
+
+function Definition({ text }) {
+  return h('span', { class: 'def', tabIndex: 0, role: 'note', 'aria-label': '统计口径：' + text },
+    h(Glyph, { name: 'info' }), h('span', { class: 'def-text' }, text));
+}
+
+function Kpi({ label, value, note, def, to, batch }) {
+  return h('a', { class: 'kpi' + (batch ? ' hero' : ''), href: to },
+    h('span', { class: 'kpi-label' }, label, h(Definition, { text: def })),
     h('span', { class: 'kpi-value' }, value),
-    bar,
+    batch && h(NativeRegion, { tag: 'span', class: 'native-inline', version: JSON.stringify(batch), build: () => splitBar(batch) }),
     note && h('span', { class: 'kpi-note' }, note),
-    h('span', { class: 'kpi-go' }, icon('right')));
+    h('span', { class: 'kpi-go' }, h(Glyph, { name: 'right' })));
 }
 
-function firstUse() {
-  return h('div', { class: 'card' }, empty({
-    glyph: 'spark', title: '还没有测试记录',
-    text: '在 DSH 对话中告诉 AI 测试地址与目标，执行后这里会自动显示进度和结果。',
-  }));
+export async function readView() {
+  const selection = scope();
+  const current = currentOnly;
+  const query = scopeQuery();
+  const data = await api('/dashboard' + scopeQuery({ current, limit: 6 }));
+  return { ...data, selection, current, query };
 }
 
-export async function render(view) {
-  let summary, failures, recent;
-  try {
-    ({ summary, failures, recent } = await api('/dashboard' + scopeQuery({ current: currentOnly, limit: 6 })));
-  } catch (error) {
-    replace(view, pageHead(), h('div', { class: 'card' }, errorState(error, () => refresh())));
-    return;
+export function View({ summary, failures, recent, selection, current, query }) {
+  const { results, cases, runs } = summary;
+  if (isDefaultScope(selection) && !cases.total && !runs.total && !results.executions) {
+    return [h(PageHead), h('div', { class: 'card' }, h(Empty, {
+      glyph: 'spark', title: '还没有测试记录',
+      text: '在 DSH 对话中告诉 AI 测试地址与目标，执行后这里会自动显示进度和结果。',
+    }))];
   }
-  const r = summary.results, c = summary.cases, u = summary.runs;
-  if (isDefaultScope() && !c.total && !u.total && !r.executions) { replace(view, pageHead(), firstUse()); return; }
-  const s = scope();
-  const { start, end } = bounds(s);
-  const points = fillBuckets(summary.trend.points, summary.trend.unit, start, end);
-  const none = r.executions === 0;
+  const hasRecent = recent.items.length > 0;
+  return [
+    h(PageHead),
+    summaryKpis(results, cases, runs.latest_batch, selection),
+    h('div', { class: 'dash-grid' }, h(TrendCard, { trend: summary.trend, selection, hasRuns: results.executions > 0 }),
+      h(TasksCard, { tasks: summary.tasks })),
+    h('div', { class: 'dash-grid' + (hasRecent ? ' even' : ''), style: hasRecent ? undefined : 'grid-template-columns:minmax(0, 1fr)' },
+      h(FailuresCard, { key: query, failures, current }), hasRecent && h(RecentCard, { recent })),
+  ];
+}
 
-  const kpis = summaryKpis(r, c, u.latest_batch, s);
+class TrendCard extends Component {
+  state = { table: showTable };
 
-  const toggle = h('div', { class: 'seg', role: 'group', 'aria-label': '趋势展示方式' },
-    h('button', { 'aria-pressed': String(!showTable), onClick: () => changeTrend(false) }, '图表'),
-    h('button', { 'aria-pressed': String(showTable), onClick: () => changeTrend(true) }, '表格'));
-  const pickDay = (point) => {
-    const day = point.bucket.slice(0, 10);
-    go('runs', { view: 'results', range: 'custom', from: day, to: day });
-  };
-  const chartBody = h('div', { class: 'card-body' }, showTable ? trendTable(points, summary.trend.unit) : trendChart(points, summary.trend.unit, pickDay));
-  function changeTrend(table) {
+  choose(table) {
     showTable = table;
-    for (const [index, button] of [...toggle.children].entries()) button.setAttribute('aria-pressed', String(table === (index === 1)));
-    replace(chartBody, table ? trendTable(points, summary.trend.unit) : trendChart(points, summary.trend.unit, pickDay));
+    this.setState({ table });
   }
-  const trend = h('section', { class: 'card' },
-    h('div', { class: 'card-head' },
-      h('h2', { class: 'grow row' }, '执行趋势', definition(DEFINITIONS.trend)),
-      !none && legend(), !none && toggle),
-    none
-      ? empty({ glyph: 'runs', title: '暂无执行记录',
-        text: isDefaultScope(s) ? '运行一次用例，这里就会出现趋势。' : '换一个时间范围或项目，或者现在运行一次。',
-        actions: [h('a', { class: 'btn primary', href: href('cases') }, icon('play'), '选择用例重新运行'),
-          !isDefaultScope(s) && h('button', { class: 'btn', onClick: () => setScope({ projects: [], range: DEFAULT_RANGE, from: '', to: '' }) }, icon('reset'), '重置筛选')] })
-      : chartBody);
 
-  replace(view, pageHead(), kpis,
-    h('div', { class: 'dash-grid' }, trend, tasksCard(summary.tasks)),
-    // The trend card already reports an empty history, so the recent list appears only once it has runs.
-    recent.items.length
-      ? h('div', { class: 'dash-grid even' }, failuresCard(failures), recentCard(recent))
-      : h('div', { class: 'dash-grid', style: 'grid-template-columns:minmax(0, 1fr)' }, failuresCard(failures)));
+  render({ trend, selection, hasRuns }, { table }) {
+    const { start, end } = bounds(selection);
+    const points = fillBuckets(trend.points, trend.unit, start, end);
+    const open = (point) => {
+      const day = point.bucket.slice(0, 10);
+      go('runs', { view: 'results', range: 'custom', from: day, to: day });
+    };
+    return h('section', { class: 'card' },
+      h('div', { class: 'card-head' },
+        h('h2', { class: 'grow row' }, '执行趋势', h(Definition, { text: DEFINITIONS.trend })),
+        hasRuns && h(NativeRegion, { class: 'native-inline', build: legend }),
+        hasRuns && h('div', { class: 'seg', role: 'group', 'aria-label': '趋势展示方式' },
+          h('button', { 'aria-pressed': String(!table), onClick: () => this.choose(false) }, '图表'),
+          h('button', { 'aria-pressed': String(table), onClick: () => this.choose(true) }, '表格'))),
+      hasRuns
+        ? h(NativeRegion, { class: 'card-body', version: JSON.stringify([points, trend.unit, table]),
+          build: () => table ? trendTable(points, trend.unit) : trendChart(points, trend.unit, open) })
+        : h(Empty, { glyph: 'runs', title: '暂无执行记录',
+          text: isDefaultScope(selection) ? '运行一次用例，这里就会出现趋势。' : '换一个时间范围或项目，或者现在运行一次。',
+          actions: [h('a', { class: 'btn primary', href: href('cases') }, h(Glyph, { name: 'play' }), '选择用例重新运行'),
+            !isDefaultScope(selection) && h('button', { class: 'btn', onClick: () => setScope({ projects: [], range: DEFAULT_RANGE, from: '', to: '' }) },
+              h(Glyph, { name: 'reset' }), '重置筛选')] }));
+  }
 }
 
 function summaryKpis(r, c, batch, s) {
   return h('section', { class: 'kpis', 'aria-label': '汇总指标' },
-    kpi({ label: '最近一批通过率', value: fmtPercent(batch?.pass_rate), def: DEFINITIONS.rate,
-      bar: splitBar(batch || {}), to: href('runs') }),
-    kpi({ label: '用例总数', value: fmtNumber(c.total), def: DEFINITIONS.cases,
+    h(Kpi, { label: '最近一批通过率', value: fmtPercent(batch?.pass_rate), def: DEFINITIONS.rate,
+      batch: batch || {}, to: href('runs') }),
+    h(Kpi, { label: '用例总数', value: fmtNumber(c.total), def: DEFINITIONS.cases,
       note: [`页面 ${c.ui} · 接口 ${c.api}`, s.range !== 'all' && c.added ? ` · 新增 ${c.added}` : ''], to: href('cases') }),
-    kpi({ label: '通过', value: fmtNumber(r.passed), def: DEFINITIONS.passed,
+    h(Kpi, { label: '通过', value: fmtNumber(r.passed), def: DEFINITIONS.passed,
       to: href('runs', { view: 'results', status: 'Pass' }) }),
-    kpi({ label: '失败', value: fmtNumber(r.failed), def: DEFINITIONS.failed,
+    h(Kpi, { label: '失败', value: fmtNumber(r.failed), def: DEFINITIONS.failed,
       to: href('runs', { view: 'results', status: 'Fail' }) }));
 }
 
-function pageHead() {
+function PageHead() {
   return h('div', { class: 'page-head' }, h('h1', {}, '总览'));
 }
 
-function tasksCard(tasks) {
+function TasksCard({ tasks }) {
   const body = tasks.total
-    ? h('div', { class: 'list' }, tasks.tasks.map((task) => h('a', { class: 'list-row', href: href('schedules') },
+    ? h('div', { class: 'list' }, tasks.tasks.map((task) => h('a', { key: task.id, class: 'list-row', href: href('schedules') },
       h('span', { class: 'grow' },
         h('div', { class: 'primary-text ellipsis' }, task.title),
         h('div', { class: 'secondary-text ellipsis' }, `${task.project_name} · ${task.enabled ? '下次 ' + fmtUntil(task.next_due) : '已暂停'}`)),
-      h('div', { class: 'stack' }, task.last_status && activeState({ state: task.last_run_state }), stateResults({ state: task.last_run_state })))))
-    : empty({ glyph: 'clock', title: '还没有定时任务',
-      actions: h('a', { class: 'btn', href: href('schedules', { new: 1 }) }, icon('plus'), '新建定时任务') });
+      h(NativeRegion, { class: 'stack', version: JSON.stringify([task.last_status, task.last_run_state]),
+        build: () => [task.last_status && activeState({ state: task.last_run_state }), stateResults({ state: task.last_run_state })] }))))
+    : h(Empty, { glyph: 'clock', title: '还没有定时任务',
+      actions: h('a', { class: 'btn', href: href('schedules', { new: 1 }) }, h(Glyph, { name: 'plus' }), '新建定时任务') });
   return h('section', { class: 'card' },
     h('div', { class: 'card-head' },
       h('div', { class: 'grow' }, h('h2', {}, '定时任务'),
         tasks.total > 0 && h('p', { class: 'sub' }, `启用 ${tasks.enabled} · 暂停 ${tasks.paused}`)),
-      tasks.total > 0 && h('a', { class: 'card-link', href: href('schedules') }, '全部', icon('right'))),
+      tasks.total > 0 && h('a', { class: 'card-link', href: href('schedules') }, '全部', h(Glyph, { name: 'right' }))),
     body);
-}
-
-async function loadFailures(current) {
-  const snapshot = await api('/dashboard' + scopeQuery({ current, limit: 6 }));
-  return snapshot.failures;
 }
 
 function failuresBody(failures, current) {
   return [failures.items.length
-    ? h('div', { class: 'list' }, failures.items.map((item) => h('a', { class: 'list-row', href: href('runs/' + item.run_id, { case: item.case_id }) },
-      h('div', { class: 'stack', style: 'gap:4px' }, stateResults(item)),
+    ? h('div', { class: 'list' }, failures.items.map((item) => h('a', { key: item.run_id + '/' + item.case_id, class: 'list-row', href: href('runs/' + item.run_id, { case: item.case_id }) },
+      h(NativeRegion, { class: 'stack', style: 'gap:4px', version: JSON.stringify(item.state), build: () => stateResults(item) }),
       h('span', { class: 'grow' },
         h('div', { class: 'primary-text ellipsis' }, item.case_title),
         h('div', { class: 'secondary-text ellipsis' }, `${item.project_name} · ${CATEGORY[item.category] || '未分类'} · ${item.reason || item.actual}`)),
       h('span', { class: 'secondary-text num' }, fmtTime(item.started_at)))))
-    : empty({ glyph: 'check', title: current ? '没有仍在失败的用例' : '没有失败' }),
+    : h(Empty, { glyph: 'check', title: current ? '没有仍在失败的用例' : '没有失败' }),
   failures.total > failures.items.length && h('div', { class: 'card-body', style: 'padding-top:8px' },
-    h('a', { class: 'card-link', href: href('runs', { view: 'results', status: 'Fail' }) }, '查看全部', icon('right')))];
+    h('a', { class: 'card-link', href: href('runs', { view: 'results', status: 'Fail' }) }, '查看全部', h(Glyph, { name: 'right' })))];
 }
 
-function failuresCard(failures) {
-  let request = 0;
-  const initialScope = scopeQuery();
-  const content = h('div', { dataset: { dashboardFailures: '' } }, failuresBody(failures, currentOnly));
-  async function choose(current) {
-    currentOnly = current;
-    const mine = ++request;
-    for (const [index, button] of [...toggle.children].entries()) button.setAttribute('aria-pressed', String(current === (index === 1)));
-    content.setAttribute('aria-busy', 'true');
+class FailuresCard extends Component {
+  state = { active: currentOnly, busy: false, override: null, error: null };
+  request = 0;
+
+  componentWillUnmount() { this.request += 1; }
+
+  async choose(active) {
+    currentOnly = active;
+    const source = this.props.failures;
+    const mine = ++this.request;
+    this.setState({ active, busy: true, error: null });
     try {
-      const data = await loadFailures(current);
-      if (mine !== request || !content.isConnected || initialScope !== scopeQuery()) return;
-      replace(content, failuresBody(data, current));
+      const data = await api('/dashboard' + scopeQuery({ current: active, limit: 6 }));
+      if (mine === this.request) this.setState({ override: { data: data.failures, source } });
     } catch (error) {
-      if (mine === request && content.isConnected) replace(content, errorState(error, () => choose(current)));
+      if (mine === this.request) this.setState({ error });
     } finally {
-      if (mine === request) content.removeAttribute('aria-busy');
+      if (mine === this.request) this.setState({ busy: false });
     }
   }
-  const toggle = h('div', { class: 'seg', role: 'group', 'aria-label': '失败列表范围' },
-    h('button', { 'aria-pressed': String(!currentOnly), onClick: () => choose(false) }, '全部'),
-    h('button', { 'aria-pressed': String(currentOnly), onClick: () => choose(true) }, '当前仍失败'));
-  return h('section', { class: 'card' },
-    h('div', { class: 'card-head' },
-      h('h2', { class: 'grow' }, '失败用例'),
-      toggle),
-    content);
+
+  render({ failures, current }, { active, busy, override, error }) {
+    const data = override && (current !== active || failures === override.source) ? override.data : failures;
+    return h('section', { class: 'card' },
+      h('div', { class: 'card-head' }, h('h2', { class: 'grow' }, '失败用例'),
+        h('div', { class: 'seg', role: 'group', 'aria-label': '失败列表范围' },
+          h('button', { 'aria-pressed': String(!active), onClick: () => this.choose(false) }, '全部'),
+          h('button', { 'aria-pressed': String(active), onClick: () => this.choose(true) }, '当前仍失败'))),
+      h('div', { 'data-dashboard-failures': '', 'aria-busy': busy ? 'true' : undefined },
+        error ? h(NativeRegion, { version: error, build: () => errorState(error, () => this.choose(active)) })
+          : failuresBody(data, active)));
+  }
 }
 
-function recentCard(recent) {
-  const body = h('div', { class: 'list' }, recent.items.map((run) => h('a', { class: 'list-row', href: href('runs/' + run.id) },
-      h('div', { class: 'stack', style: 'gap:4px' }, activeState(run), stateResults(run)),
+function RecentCard({ recent }) {
+  const body = h('div', { class: 'list' }, recent.items.map((run) => h('a', { key: run.id, class: 'list-row', href: href('runs/' + run.id) },
+      h(NativeRegion, { class: 'stack', style: 'gap:4px', version: JSON.stringify([run.state, run.delete_requested]),
+        build: () => [activeState(run), stateResults(run)] }),
       h('span', { class: 'grow' },
         h('div', { class: 'primary-text ellipsis' }, run.project_name),
         h('div', { class: 'secondary-text ellipsis' }, ['Queued', 'Running'].includes(run.status)
@@ -172,6 +190,6 @@ function recentCard(recent) {
   return h('section', { class: 'card' },
     h('div', { class: 'card-head' },
       h('h2', { class: 'grow' }, '最近执行'),
-      recent.total > 0 && h('a', { class: 'card-link', href: href('runs') }, '全部', icon('right'))),
+      recent.total > 0 && h('a', { class: 'card-link', href: href('runs') }, '全部', h(Glyph, { name: 'right' }))),
     body);
 }

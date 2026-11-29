@@ -1,5 +1,6 @@
 import { h, render } from '../vendor/preact-10.29.1.js';
-import { attempt, href, iconShape } from './core.js';
+import { Glyph } from './ui-components.js';
+import { attempt, href } from './core.js';
 import { setTheme } from './preferences.js';
 
 const SHARED = [
@@ -28,11 +29,6 @@ const PAGE_LABELS = {
   'native-assets': '原生资产', 'native-runs': '原生执行记录',
   conversations: '多轮对话', diagnostics: '运行诊断',
 };
-
-function Glyph({ name }) {
-  const { attributes, path } = iconShape(name);
-  return h('svg', attributes, h('path', { d: path }));
-}
 
 function SectionNav({ page, sections }) {
   return h('nav', { class: 'section-nav', 'aria-label': '子页面' }, sections.map(([id, label]) =>

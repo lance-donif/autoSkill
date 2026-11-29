@@ -1,8 +1,9 @@
 // Schedules: run chosen cases at fixed times. Create, edit, pause, delete, run now.
 import { Component, h as v } from '../../vendor/preact-10.29.1.js';
+import { Glyph, NativeRegion } from '../ui-components.js';
 import { projectIndex } from '../shell.js';
 import { ensurePreferences } from '../preferences.js';
-import { h, iconShape, replace, api, deleteSelection, scope, scopeQuery, go, href, route, attempt, toast, fmtTime, fmtUntil, ENGINE, refresh } from '../core.js';
+import { h, replace, api, deleteSelection, scope, scopeQuery, go, href, route, attempt, toast, fmtTime, fmtUntil, ENGINE, refresh } from '../core.js';
 import { drawer, closeOverlay, confirm, preferredHeaded } from '../ui.js';
 import { targetEditor } from '../schedule-target.js';
 import { activeState, stateResults } from '../status-view.js';
@@ -20,11 +21,6 @@ export async function readView() {
   const requestedNew = route().params.has('new');
   const [tasks, projects] = await Promise.all([api('/tasks' + query), projectIndex()]);
   return { tasks, projects, emptyProject, requestedNew };
-}
-
-function Glyph({ name }) {
-  const { attributes, path } = iconShape(name);
-  return v('svg', attributes, v('path', { d: path }));
 }
 
 async function setEnabled(event, task) {
@@ -46,24 +42,6 @@ async function removeTask(event, task) {
   if (await attempt(() => deleteSelection('/tasks/' + task.id, [task]))) { toast('已删除'); refresh(); }
 }
 
-class RunPills extends Component {
-  mount = (host) => {
-    this.host = host;
-    if (host) this.draw();
-  };
-
-  componentDidUpdate(previous) {
-    if (JSON.stringify(previous.state) !== JSON.stringify(this.props.state)) this.draw();
-  }
-
-  draw() {
-    const value = { state: this.props.state };
-    replace(this.host, activeState(value), stateResults(value));
-  }
-
-  render() { return v('span', { class: 'stack', ref: this.mount }); }
-}
-
 function TaskRow({ task, projects }) {
   const zone = calendarZone(task.rule);
   const edit = () => editor(task, refresh, projects);
@@ -78,7 +56,8 @@ function TaskRow({ task, projects }) {
       ? [fmtUntil(task.next_due), v('div', { class: 'muted' }, fmtTime(task.next_due))] : '已暂停'),
     v('td', null, task.last_status
       ? v('a', { href: href('runs/' + task.last_run_id), onClick: (event) => event.stopPropagation(), class: 'stack' },
-        v(RunPills, { state: task.last_run_state }), v('span', { class: 'sub num' }, fmtTime(task.last_finished)))
+        v(NativeRegion, { tag: 'span', class: 'stack', version: JSON.stringify(task.last_run_state),
+          build: () => [activeState({ state: task.last_run_state }), stateResults({ state: task.last_run_state })] }), v('span', { class: 'sub num' }, fmtTime(task.last_finished)))
       : v('span', { class: 'sub' }, '未执行')),
     v('td', { class: 'actions' }, v('div', { class: 'row', style: 'justify-content:flex-end' },
       v('button', { type: 'button', class: 'btn sm', title: '不等到计划时间，现在就执行一次', onClick: (event) => runNow(event, task) },
