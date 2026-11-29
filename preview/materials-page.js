@@ -2,14 +2,14 @@
 import { render as renderMaterials } from '../skills/autoskill/app/ui/js/pages/project-materials.js?live';
 
 export async function render(view, options) {
-  await renderMaterials(view, options);
+  const dispose = await renderMaterials(view, options);
   const directory = view.querySelector('.card-body > code');
   if (directory) {
     directory.previousElementSibling.textContent = '示例项目目录';
     directory.textContent = 'projects/' + directory.textContent.split('/').at(-1);
   }
   const formats = view.querySelector('#share-format');
-  if (!formats) return;
+  if (!formats) return dispose;
   formats.options[0].textContent = '预览项目分享包';
   formats.options[1].textContent = '预览项目和执行历史';
   formats.closest('section').querySelector('p.sub').textContent = '将当前项目下载为 ZIP，可在其他浏览器打开本预览后导入。';

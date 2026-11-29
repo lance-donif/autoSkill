@@ -183,6 +183,23 @@ class PagesBrowserTests(PagesWorkspace):
             self.page.reload()
             self.assertEqual(self.download_case_materials("stock-room"), before)
 
+    def test_pages_knowledge_saves_and_searches_markdown_offline(self):
+        with self.session(390):
+            self.open("project-materials?project=runoob")
+            self.page.get_by_role("button", name="新建知识", exact=True).click()
+            reader = self.page.get_by_role("region", name="知识文件")
+            reader.get_by_role("textbox", name="文件名", exact=True).fill("巡检/订单.md")
+            reader.get_by_role("textbox", name="内容", exact=True).fill("# 订单巡检\n\n离线核对订单状态。")
+            reader.get_by_role("button", name="保存", exact=True).click()
+            expect(reader.get_by_role("heading", name="订单巡检", exact=True)).to_be_visible()
+            search = self.page.get_by_role("searchbox", name="搜索知识")
+            search.fill("核对订单状态")
+            tree = self.page.get_by_role("navigation", name="知识目录")
+            expect(tree.get_by_role("button")).to_have_text(["订单.md"])
+            self.open("dashboard")
+            self.open("project-materials?project=runoob&file=%E5%B7%A1%E6%A3%80%2F%E8%AE%A2%E5%8D%95.md")
+            expect(reader.get_by_role("heading", name="订单巡检", exact=True)).to_be_visible()
+
     def test_material_archive_includes_empty_sources_and_rejects_missing_ones(self):
         with self.session(1360):
             missing = False

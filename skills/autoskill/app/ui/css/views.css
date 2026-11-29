@@ -1,5 +1,7 @@
 @import url('./load-dashboard.css');
 
+.knowledge-preview th, .knowledge-preview td { padding: var(--s-1) var(--s-2); border: 1px solid var(--line); }
+
 /* ---- charts ---- */
 .chart-wrap { position: relative; }
 .chart-svg { display: block; width: 100%; height: auto; overflow: visible; }
@@ -234,4 +236,32 @@ button.list-row:hover, a.list-row:hover { background: var(--surface-2); }
   .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .case-plan-overview, .case-plan-facts { grid-template-columns: minmax(0, 1fr); }
   .case-plan-overview { gap: var(--s-3); }
+}
+
+.knowledge-workspace { display: grid; gap: var(--s-3); margin-top: var(--s-4); }
+.knowledge-toolbar input { min-width: min(12rem, 100%); }
+.knowledge-columns { display: grid; grid-template-columns: minmax(10rem, 1fr) minmax(0, 3fr); gap: var(--s-4); align-items: start; }
+.knowledge-tree { max-block-size: 65vh; overflow: auto; }
+.knowledge-tree ul { display: grid; gap: var(--s-1); margin: 0; padding: 0; list-style: none; }
+.knowledge-tree details ul { padding-inline-start: var(--s-3); }
+.knowledge-tree button, .knowledge-tree summary { padding: var(--s-1) var(--s-2); border-radius: var(--r-sm); overflow-wrap: anywhere; }
+.knowledge-tree button { width: 100%; text-align: start; }
+.knowledge-tree summary { cursor: pointer; }
+.knowledge-tree button:hover, .knowledge-tree summary:hover { background: var(--fill); }
+.knowledge-tree button[aria-current="true"] { color: var(--accent-strong); background: var(--accent-wash); }
+.knowledge-reader { min-width: 0; }
+.knowledge-reader > * + * { margin-top: var(--s-3); }
+.knowledge-heading h2 { overflow-wrap: anywhere; }
+.knowledge-preview { white-space: normal; line-height: 1.65; }
+.knowledge-preview > * + * { margin-block-start: var(--s-3); }
+.knowledge-preview a { text-decoration: underline; color: var(--accent-strong); }
+.knowledge-preview code { font-family: var(--mono); overflow-wrap: anywhere; }
+.knowledge-preview pre { padding: var(--s-3); background: var(--surface-2); }
+.knowledge-preview pre, pre.knowledge-preview { white-space: pre-wrap; overflow-wrap: anywhere; }
+.knowledge-preview blockquote { margin: 0; padding-inline-start: var(--s-3); border-inline-start: 3px solid var(--line-strong); }
+.knowledge-preview table { border-collapse: collapse; }
+.knowledge-editor textarea { min-height: 18rem; resize: vertical; }
+@media (max-width: 700px) {
+  .knowledge-columns { grid-template-columns: minmax(0, 1fr); }
+  .knowledge-tree { max-block-size: 34vh; }
 }

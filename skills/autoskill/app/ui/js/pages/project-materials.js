@@ -1,6 +1,6 @@
 // Authoritative project knowledge, case files, reports and portable share packages.
-import { h, icon, replace, api, deleteSelection, scope, go, route, refresh, attempt, toast, fmtNumber } from '../core.js';
-import { drawer, closeOverlay, confirm, filterSelect, empty, errorState } from '../ui.js';
+import { h, icon, replace, api, scope, go, route, refresh, attempt, fmtNumber } from '../core.js';
+import { filterSelect, empty, errorState } from '../ui.js';
 import { refreshShell } from '../shell.js';
 
 const TABS = [['knowledge', '知识库'], ['testcases', '用例文件'], ['reports', '报告'], ['share', '分享与导入']];
@@ -26,96 +26,34 @@ export async function render(view) {
     const result = await attempt(() => api(`/project-materials/${encodeURIComponent(projectId)}/export`, { method: 'POST', body: {} }), exportButton);
     if (result) replace(exporting, exportReceipt(result, '下载项目资料 ZIP'));
   } }, icon('folder'), '导出全部项目资料');
-  const content = tab === 'share' ? sharePanel(projectId) : data ? materialsPanel(data, tab)
+  const knowledge = tab === 'knowledge';
+  const host = data && knowledge ? h('div') : null;
+  const content = tab === 'share' ? sharePanel(projectId) : data ? (host || fileList(data, tab))
     : h('section', { class: 'card' }, empty({ glyph: 'folder', title: '还没有项目资料', text: '新建项目后，知识库、用例和报告会集中显示在这里。' }));
-  replace(view, h('div', { class: 'page-head' }, h('div', { class: 'grow' }, h('h1', {}, '项目资料')), exportButton),
+  replace(view, h('div', { class: 'page-head' }, h('div', { class: 'grow' }, h('h1', {}, knowledge ? '知识库' : '项目资料')), exportButton),
   h('div', { class: 'toolbar wrap' }, index.projects.length > 0 && project, tabs),
-  data && h('div', { class: 'card card-body' }, h('div', { class: 'sub' }, '本机项目目录'), h('code', {}, data.root)),
+  data && !knowledge && h('div', { class: 'card card-body' }, h('div', { class: 'sub' }, '本机项目目录'), h('code', {}, data.root)),
   exporting, content);
+  if (host) {
+    const { mountKnowledge } = await import('./knowledge-panel.js');
+    return mountKnowledge(host, data, params.get('file'));
+  }
 }
 
-function materialsPanel(data, tab) {
-  if (tab !== 'knowledge') return fileList(data, tab);
-  const results = h('div', { 'aria-live': 'polite' }, fileList(data, tab));
-  const query = h('input', { class: 'input', type: 'search', 'aria-label': '搜索知识', placeholder: '搜索标题或正文' });
-  const search = h('button', { class: 'btn sm', type: 'submit' }, '搜索');
-  const form = h('form', { class: 'row', onSubmit: async (event) => {
-    event.preventDefault();
-    const keyword = query.value.trim();
-    if (!keyword) {
-      replace(results, fileList(data, tab));
-      return;
-    }
-    search.disabled = true;
-    try {
-      const result = await api(`/projects/${encodeURIComponent(data.project.id)}/knowledge-search?q=${encodeURIComponent(keyword)}`);
-      const matches = new Set(result.matches.map((item) => item.path));
-      replace(results, fileList(data, tab, matches));
-    } catch (error) {
-      replace(results, errorState(error, () => form.requestSubmit()));
-    } finally {
-      search.disabled = false;
-    }
-  } }, query, search);
-  return h('div', {}, form, results);
-}
-
-const rawKnowledge = (item) => item.name.split('/')[0].toLowerCase() === 'raw';
-const markdownKnowledge = (item) => item.name.toLowerCase().endsWith('.md');
-
-function fileList(data, category, matches = null) {
-  const files = data.items.filter((item) => item.category === category && (!matches || matches.has(item.name)));
+function fileList(data, category) {
+  const files = data.items.filter((item) => item.category === category);
   const title = TABS.find(([key]) => key === category)[1];
-  const add = category === 'knowledge' && h('button', { class: 'btn primary sm', onClick: () => editKnowledge(data.project.id) }, icon('plus'), '新建知识');
   const table = files.length ? h('table', { class: 'table' },
     h('thead', {}, h('tr', {}, ['文件', '大小', '内容校验', '操作'].map((label) => h('th', {}, label)))),
     h('tbody', {}, files.map((item) => h('tr', {},
       h('td', {}, h('div', { class: 'title' }, item.name), item.historical && h('span', { class: 'tag' }, '历史原件')),
       h('td', { class: 'sub num' }, size(item.bytes)),
       h('td', { class: 'sub mono', title: item.sha256 }, item.sha256.slice(0, 12)),
-      h('td', { class: 'actions' }, category === 'knowledge' && item.text && h('button', { class: 'btn sm', onClick: () => editKnowledge(data.project.id, item) },
-        rawKnowledge(item) || !markdownKnowledge(item) ? '查看' : '查看 / 编辑'),
-        h('a', { class: 'btn sm', href: item.download_url, download: '' }, '下载'),
-        category === 'knowledge' && !rawKnowledge(item) && h('button', { class: 'btn sm danger', onClick: (event) => removeKnowledge(data, item, event.currentTarget) }, '删除'))))))
-    : empty({ glyph: 'folder', title: matches ? '没有匹配的知识' : '还没有' + title, actions: add });
+      h('td', { class: 'actions' }, h('a', { class: 'btn sm', href: item.download_url, download: '' }, '下载'))))))
+    : empty({ glyph: 'folder', title: '还没有' + title });
   return h('section', { class: 'card', style: 'margin-top:16px;overflow-x:auto' },
-    h('div', { class: 'card-head' }, h('div', { class: 'grow' }, h('h2', {}, title), files.length > 0 && h('p', { class: 'sub' }, fmtNumber(files.length) + ' 个文件')), files.length > 0 && add), table);
-}
-
-async function editKnowledge(projectId, item) {
-  let saved;
-  if (item) {
-    try { saved = await api(`/project-materials/${encodeURIComponent(projectId)}/knowledge?file=${encodeURIComponent(item.name)}&all=1`); }
-    catch (error) { toast(error.message, { bad: true }); return; }
-  }
-  const readOnly = item && (rawKnowledge(item) || !markdownKnowledge(item));
-  const name = h('input', { class: 'input', id: 'knowledge-name', value: item?.name || '', disabled: !!item, placeholder: '例如：订单/退款规则.md' });
-  const content = h('textarea', { class: 'input mono', id: 'knowledge-content', readOnly, rows: 20, value: saved?.content || '', style: 'min-height:320px;resize:vertical' });
-  const error = h('p', { class: 'error', role: 'alert', hidden: true });
-  const save = h('button', { class: 'btn primary', onClick: async () => {
-    save.disabled = true;
-    error.hidden = true;
-    try {
-      if (!markdownKnowledge({ name: name.value })) throw new Error('知识文件名需要以 .md 结尾');
-      await api(`/project-materials/${encodeURIComponent(projectId)}/knowledge`, { method: 'PUT', body: {
-        file: name.value, content: content.value, expected_hash: saved?.content_revision || null,
-      } });
-      closeOverlay();
-      toast('知识已保存到项目原文件');
-      refresh();
-    } catch (problem) { error.textContent = problem.message; error.hidden = false; }
-    finally { save.disabled = false; }
-  } }, '保存');
-  drawer({ title: readOnly ? '查看知识' : item ? '查看与编辑知识' : '新建知识', wide: true,
-    body: [h('div', { class: 'field' }, h('label', { for: 'knowledge-name' }, '文件名'), name),
-      h('div', { class: 'field' }, h('label', { for: 'knowledge-content' }, '内容'), content), error],
-    foot: [h('button', { class: 'btn', onClick: () => closeOverlay() }, readOnly ? '关闭' : '取消'), !readOnly && save] });
-}
-
-async function removeKnowledge(data, item, button) {
-  if (!(await confirm({ title: '删除这份知识？', text: item.name, action: '删除', danger: true }))) return;
-  if (await attempt(() => deleteSelection(`/project-materials/${encodeURIComponent(data.project.id)}/knowledge`, [data], {
-    body: { file: item.name, expected_hash: item.sha256 } }), button)) { toast('已删除'); refresh(); }
+    h('div', { class: 'card-head' }, h('div', { class: 'grow' }, h('h2', {}, title),
+      files.length > 0 && h('p', { class: 'sub' }, fmtNumber(files.length) + ' 个文件'))), table);
 }
 
 function exportReceipt(result, label) {

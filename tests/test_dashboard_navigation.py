@@ -5,7 +5,7 @@ from test_load_dashboard import DashboardWorkspace
 
 from autoskill import builder, projects, runner
 
-MENU = {"总览": "总览", "用例与设计表": "测试用例", "知识库": "项目资料", "执行记录": "执行记录"}
+MENU = {"总览": "总览", "用例与设计表": "测试用例", "知识库": "知识库", "执行记录": "执行记录"}
 
 
 class NavigationDashboardTests(DashboardWorkspace):

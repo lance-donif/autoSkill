@@ -1,7 +1,7 @@
 {
   "$schema": "https://biomejs.dev/schemas/2.6.7/schema.json",
   "files": {
-    "includes": ["skills/autoskill/app/ui/**", "!skills/autoskill/app/ui/vendor/preact-10.29.1.js", "plugin/**", "tests/*.mjs"]
+    "includes": ["skills/autoskill/app/ui/**", "!skills/autoskill/app/ui/vendor/preact-10.29.1.js", "!skills/autoskill/app/ui/vendor/markdown-it-15.0.3.mjs", "plugin/**", "tests/*.mjs"]
   },
   "formatter": { "enabled": false },
   "assist": { "enabled": false },

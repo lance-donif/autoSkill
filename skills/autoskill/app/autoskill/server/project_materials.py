@@ -62,8 +62,9 @@ def register(app: FastAPI) -> None:
                                               content_revision=query.get("revision"), all_items=query.get("all") == "1")
 
     @app.put("/api/project-materials/{project_id}/knowledge")
-    def write(project_id: str, body: dict):
-        return project_materials.write_knowledge(project_id, body.get("file"), body.get("content"), body.get("expected_hash"))
+    def write(project_id: str, body: dict, expected_workspace: str | None = None):
+        with data_store.selected_workspace(expected_workspace):
+            return project_materials.write_knowledge(project_id, body.get("file"), body.get("content"), body.get("expected_hash"))
 
     @app.delete("/api/project-materials/{project_id}/knowledge")
     def remove(project_id: str, body: dict, expected_workspace: str | None = None):

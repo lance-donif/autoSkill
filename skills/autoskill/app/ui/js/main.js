@@ -30,6 +30,12 @@ let lastScope = '';
 let loadingPage = false;
 let initialRevision = null;
 let snapshotStarted = false;
+let disposeView = null;
+
+function disposeCurrentView() {
+  disposeView?.();
+  disposeView = null;
+}
 
 async function show({ quiet = false } = {}) {
   const { page, id } = route();
@@ -46,6 +52,7 @@ async function show({ quiet = false } = {}) {
     lastScope = currentScope;
   }
   if (changedPage) {
+    disposeCurrentView();
     viewKey = key;
     loadingPage = true;
     loadingStatus.textContent = loadingText;
@@ -59,14 +66,18 @@ async function show({ quiet = false } = {}) {
     if (!isCurrent()) return;
     const holder = document.createElement('div');
     snapshotStarted = true;
-    await module.render(holder, { id, quiet, isCurrent });
-    if (!isCurrent()) return;
+    const disposer = await module.render(holder, { id, quiet, isCurrent });
+    const cleanup = typeof disposer === 'function' ? disposer : null;
+    if (!isCurrent()) { cleanup?.(); return; }
+    disposeCurrentView();
+    disposeView = cleanup;
     if (!fresh && module.commit) module.commit(view, holder, { id, quiet });
-    else if (quiet && !fresh) updateLiveView(view, holder);
+    else if (quiet && !fresh && !disposeView) updateLiveView(view, holder);
     else view.replaceChildren(...holder.childNodes);
     if (fresh) window.scrollTo(0, 0);
   } catch (error) {
     if (!isCurrent()) return;
+    disposeCurrentView();
     replace(view, h('div', { class: 'card' }, errorState(error, () => show())));
   } finally {
     if (mine === token) {

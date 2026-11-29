@@ -511,7 +511,7 @@ async function materialsApi(ctx) {
     return archiveLink(previewZip(entries), pid + '-materials.zip', '项目资料包含当前浏览器保存的知识文件和用例。');
   }
   if (section === 'knowledge') {
-    if (method === 'DELETE') {
+    if (method === 'DELETE' || (method === 'PUT' && params.has('expected_workspace'))) {
       const changed = workspaceConflict(ctx);
       if (changed) return changed;
     }
@@ -528,7 +528,8 @@ async function materialsApi(ctx) {
     if (method === 'PUT') {
       if (typeof body.content !== 'string') throw new Error('缺少知识文件内容');
       knowledge[name] = { content: body.content, hash: await digest(bytesOf(body.content)) };
-      return { file: name, content_revision: knowledge[name].hash };
+      const updated = await materialIndex(ctx, pid);
+      return updated.index.items.find((entry) => entry.category === 'knowledge' && entry.name === name);
     }
     if (method === 'DELETE' && item) { knowledge[name] = null; return { deleted: name }; }
     return notFound('知识文件不存在');
