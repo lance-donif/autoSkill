@@ -380,8 +380,8 @@ def _register_overview_routes(app: FastAPI) -> None:
 
     @app.get("/api/state-revision")
     def state_revision(request: Request):
-        revision = task_state.revision()
-        headers = {"ETag": f'"{revision}"'}
+        revision, sequence = task_state.revision_snapshot()
+        headers = {"ETag": f'"{revision}"', "X-AutoSkill-State-Sequence": str(sequence)}
         if etag_matches(request.headers.get("if-none-match", ""), headers["ETag"]):
             return Response(status_code=304, headers=headers)
         return JSONResponse({"revision": revision}, headers=headers)

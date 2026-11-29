@@ -1,4 +1,4 @@
-"""Projects: one shareable folder each (cases, knowledge, login definition) plus a local index."""
+"""Project state, case definitions and the associated folders for shareable files."""
 from __future__ import annotations
 
 import copy
@@ -7,15 +7,16 @@ import math
 import re
 import shutil
 import uuid
+from contextlib import suppress
 from functools import wraps
 from pathlib import Path
 
-from . import db, maintenance, paths, platform_accounts, secrets
+from . import db, paths, platform_accounts, project_catalog, secrets
 from .core import store
 from .locking import named_lock, project_lock
 from .replay import ir
 
-ID = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
+ID = project_catalog.ID
 ENV_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
 VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 AUTH_MODES = ("none", "account_password")
@@ -259,21 +260,13 @@ def with_environment(cfg: dict, environment: dict | None) -> dict:
     return frozen
 
 
-def site_owner(url: str, exclude: str = "") -> str | None:
-    """Another project already covering this site, read without taking its lock."""
+def site_owner(url: str, exclude: str = "", *, connection=None) -> str | None:
+    """Find the registered owner of a site using its committed configuration."""
     target = site_of(url)
     if not target:
         return None
-    for folder in sorted(paths.projects_dir().iterdir()):
-        if not ID.fullmatch(folder.name) or folder.name == exclude:
-            continue
-        try:
-            cfg = json.loads((folder / "qa-config.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if site_of(cfg.get("base_url", "")) == target:
-            return folder.name
-    return None
+    available = project_catalog.summaries(connection)
+    return next((item["id"] for item in available if item["id"] != exclude and site_of(item["base_url"]) == target), None)
 
 
 def _project_locked(operation):
@@ -287,12 +280,9 @@ def _project_locked(operation):
 
 
 def path(project_id: str) -> Path:
-    if not ID.fullmatch(project_id or ""):
-        raise ValueError("项目标识只能使用小写字母、数字和短横线")
-    folder = paths.projects_dir() / project_id
-    if not (folder / "project.json").is_file():
+    if not project_catalog.exists(project_id):
         raise ValueError(f"项目 {project_id} 不存在")
-    return folder
+    return paths.workspace() / "projects" / project_id
 
 
 def slug(name: str, base_url: str = "") -> str:
@@ -303,7 +293,7 @@ def slug(name: str, base_url: str = "") -> str:
 
         base = re.sub(r"[^a-z0-9]+", "-", (urlsplit(base_url).hostname or "").lower()).strip("-")[:40] or "project"
     candidate, n = base, 2
-    while (paths.projects_dir() / candidate).exists():
+    while (paths.projects_dir() / candidate).exists() or project_catalog.exists(candidate):
         candidate, n = f"{base}-{n}", n + 1
     return candidate
 
@@ -317,13 +307,11 @@ def site_of(url: str) -> str:
 def same_site(url: str) -> str | None:
     """The project that already covers this site (host and port, with or without www); the one with most cases wins."""
     found = []
-    for folder in sorted(paths.projects_dir().iterdir()):
-        if not ID.fullmatch(folder.name):
+    for entry in project_catalog.summaries():
+        if site_of(entry["base_url"]) != site_of(url):
             continue
         try:
-            with project_lock(folder.name):
-                if site_of(store.read(folder / "qa-config.json").get("base_url", "")) == site_of(url):
-                    found.append((len(cases(folder.name)), folder.name))
+            found.append((len(cases(entry["id"])), entry["id"]))
         except (OSError, ValueError, KeyError):
             continue
     return max(found)[1] if found else None
@@ -353,52 +341,77 @@ def create(name: str, base_url: str = "", category: str = "", project_id: str | 
 @_project_locked
 def _create_project(project_id: str, name: str, base_url: str, category: str, origin: str) -> dict:
     folder = paths.projects_dir() / project_id
-    if folder.exists():
+    if folder.exists() or project_catalog.exists(project_id):
         raise ValueError(f"项目 {project_id} 已存在")
     store.init(folder)
     try:
-        meta = store.read(folder / "project.json")
-        meta.update(id=project_id, name=name, category=category.strip(), start_url=base_url)
-        store.write(folder / "project.json", meta)
-        config = store.read(folder / "qa-config.json")
-        config.update(mode="auto", execution_authorized=True, base_url=origin, allowed_origins=[origin] if origin else [])
-        store.write(folder / "qa-config.json", config)
-        store.write(folder / "auth.json", {})
+        documents = project_catalog.from_folder(folder)
+        documents.metadata.update(id=project_id, name=name, category=category.strip(), start_url=base_url)
+        documents.config.update(mode="auto", execution_authorized=True, base_url=origin, allowed_origins=[origin] if origin else [])
         for junk in ("staging", "testcase-skill", "execution", "output", "input", "versions"):
             shutil.rmtree(folder / junk, ignore_errors=True)
-        store.sync_skills(folder)
+        with db.storage(project_catalog.DATABASE_VERSION) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            _save_documents(connection, folder, documents)
     except Exception:
         shutil.rmtree(folder, ignore_errors=True)
         raise
-    reindex(project_id)
     return get(project_id)
 
 
-@_project_locked
 def meta(project_id: str) -> dict:
-    return store.read(path(project_id) / "project.json")
+    return project_catalog.read(project_id).metadata
 
 
-@_project_locked
 def config(project_id: str) -> dict:
-    return store.read(path(project_id) / "qa-config.json")
+    return project_catalog.read(project_id).config
 
 
-@_project_locked
 def auth(project_id: str) -> dict:
-    file = path(project_id) / "auth.json"
-    return store.read(file) if file.is_file() else {}
+    return project_catalog.read(project_id).auth
+
+
+def _save_documents(connection, folder: Path, documents: project_catalog.Documents) -> None:
+    project_catalog.put(connection, folder.name, documents)
+    _write_document_exports(folder, documents)
+    store.sync_skills(folder)
+
+
+def _write_document_exports(folder: Path, documents: project_catalog.Documents) -> None:
+    for name, value in zip(project_catalog.FILES, documents, strict=True):
+        file = folder / name
+        raw = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        try:
+            if file.read_bytes() == raw:
+                continue
+        except FileNotFoundError:
+            pass
+        store.write(file, value)
 
 
 @_project_locked
 def set_auth(project_id: str, value: dict) -> None:
-    store.write(path(project_id) / "auth.json", value)
-    store.sync_skills(path(project_id))
+    _replace_documents(project_id, auth_value=value)
 
 
-def _set_base_url(cfg: dict, project_id: str, value) -> None:
+@_project_locked
+def set_config(project_id: str, value: dict) -> None:
+    """Apply a complete configuration already validated by the calling operation."""
+    _replace_documents(project_id, config_value=value)
+
+
+def _replace_documents(project_id: str, *, config_value: dict | None = None, auth_value: dict | None = None) -> None:
+    folder = path(project_id)
+    with db.storage(project_catalog.DATABASE_VERSION) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        metadata, cfg, login = project_catalog.read(project_id, connection)
+        documents = project_catalog.Documents(metadata, cfg if config_value is None else config_value, login if auth_value is None else auth_value)
+        _save_documents(connection, folder, documents)
+
+
+def _set_base_url(cfg: dict, project_id: str, value, connection) -> None:
     origin = origin_address(str(value).strip()) if str(value).strip() else ""
-    owner = site_owner(origin, exclude=project_id) if origin else None
+    owner = site_owner(origin, exclude=project_id, connection=connection) if origin else None
     if owner:
         raise ValueError(f"该地址已属于项目 {owner}；一个站点对应一个项目")
     cfg["base_url"] = origin
@@ -457,14 +470,23 @@ def _set_active_account(cfg: dict, value) -> None:
 def update(project_id: str, **fields) -> dict:
     """Change name, category, target address, environments, active account, extra allowed origins or timeout."""
     folder = path(project_id)
-    info, cfg = meta(project_id), config(project_id)
+    with db.storage(project_catalog.DATABASE_VERSION) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        documents = project_catalog.read(project_id, connection)
+        _update_documents(project_id, documents, fields, connection)
+        _save_documents(connection, folder, documents)
+    return get(project_id)
+
+
+def _update_documents(project_id: str, documents: project_catalog.Documents, fields: dict, connection) -> None:
+    info, cfg, _login = documents
     for key in ("name", "category"):
         if fields.get(key) is not None:
             info[key] = str(fields[key]).strip()
     if not info.get("name"):
         raise ValueError("请填写项目名称")
     if fields.get("base_url") is not None:
-        _set_base_url(cfg, project_id, fields["base_url"])
+        _set_base_url(cfg, project_id, fields["base_url"], connection)
     if fields.get("environments") is not None:
         _set_environments(cfg, fields["environments"])
     if fields.get("active_environment_id") is not None:
@@ -485,16 +507,17 @@ def update(project_id: str, **fields) -> dict:
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
                 raise ValueError(label + "需要是大于零的秒数")
             cfg[key] = value
-    store.write(folder / "project.json", info)
-    store.write(folder / "qa-config.json", cfg)
-    store.sync_skills(folder)
-    reindex(project_id)
-    return get(project_id)
 
 
 @_project_locked
 def cases(project_id: str, active_only: bool = True) -> list[dict]:
-    found = store.load_cases(path(project_id))
+    folder = path(project_id)
+    try:
+        found = store.load_cases(folder)
+    except FileNotFoundError:
+        if folder.is_dir():
+            raise
+        raise ValueError(f"项目 {project_id} 的用例目录不存在") from None
     return [c for c in found if c["lifecycle"] == "active"] if active_only else found
 
 
@@ -516,59 +539,63 @@ def missing_secrets(project_id: str) -> list[str]:
 
 def credentials(project_id: str) -> dict:
     """Every credential the project's cases refer to, with the value stored on this machine (None when not set)."""
+    return _case_credentials(cases(project_id))
+
+
+def _case_credentials(items: list[dict]) -> dict:
     wanted = set()
-    for item in cases(project_id):
+    for item in items:
         wanted |= secrets.references(item)
     return {name: secrets.get_secret(name) for name in sorted(wanted)}
 
 
 @_project_locked
-def reindex(project_id: str) -> None:
-    """Rebuild the local index of one project from its files."""
+def reindex(project_id: str, *, connection=None) -> None:
+    """Refresh the case index from definitions without replacing project settings."""
     from . import task_state
 
-    db.init()
-    info, cfg, stamp = meta(project_id), config(project_id), db.now()
     task_state.watch_current(project_id)
-    with db.connect() as conn:
-        conn.execute(
-            "INSERT INTO projects (id, name, category, base_url, created_at, updated_at) VALUES (?,?,?,?,?,?) "
-            "ON CONFLICT(id) DO UPDATE SET name=excluded.name, category=excluded.category, "
-            "base_url=excluded.base_url, updated_at=excluded.updated_at "
-            "WHERE projects.name IS NOT excluded.name OR projects.category IS NOT excluded.category OR projects.base_url IS NOT excluded.base_url",
-            (project_id, info.get("name") or project_id, info.get("category", ""), cfg.get("base_url", ""),
-             info.get("created_at") or stamp, stamp),
-        )
-        known = {r["case_id"]: r for r in conn.execute("SELECT * FROM cases WHERE project_id = ?", (project_id,))}
-        seen = set()
-        for item in cases(project_id, active_only=False):
-            seen.add(item["id"])
-            old = known.get(item["id"])
-            archived = item["lifecycle"] != "active"
-            conn.execute(
-                "INSERT INTO cases (project_id, case_id, kind, title, module, priority, category, revision, "
-                "lifecycle, replayable, depends_on, created_at, archived_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
-                "ON CONFLICT(project_id,case_id) DO UPDATE SET kind=excluded.kind,title=excluded.title,module=excluded.module,"
-                "priority=excluded.priority,category=excluded.category,revision=excluded.revision,lifecycle=excluded.lifecycle,"
-                "replayable=excluded.replayable,depends_on=excluded.depends_on,archived_at=excluded.archived_at "
-                "WHERE cases.kind IS NOT excluded.kind OR cases.title IS NOT excluded.title OR cases.module IS NOT excluded.module "
-                "OR cases.priority IS NOT excluded.priority OR cases.category IS NOT excluded.category OR cases.revision IS NOT excluded.revision "
-                "OR cases.lifecycle IS NOT excluded.lifecycle OR cases.replayable IS NOT excluded.replayable OR cases.depends_on IS NOT excluded.depends_on "
-                "OR cases.archived_at IS NOT excluded.archived_at",
-                (project_id, item["id"], item["kind"], item["title"], item["module"], item["priority"],
-                 item.get("extensions", {}).get("category", ""), item["revision"], item["lifecycle"],
-                 int(ir.is_replayable(item)), json.dumps(depends_on(item)),
-                 old["created_at"] if old else stamp,
-                 (old["archived_at"] if old and old["archived_at"] else stamp) if archived else None),
-            )
-        for gone in set(known) - seen:
-            conn.execute("DELETE FROM cases WHERE project_id = ? AND case_id = ?", (project_id, gone))
+    if connection is not None:
+        _index_cases(connection, project_id, store.load_cases(paths.workspace() / "projects" / project_id))
+        return
+    items = cases(project_id, active_only=False)
+    with db.storage(project_catalog.DATABASE_VERSION) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        _index_cases(connection, project_id, items)
 
+
+def _index_cases(conn, project_id: str, items: list[dict]) -> None:
+    stamp = db.now()
+    known = {r["case_id"]: r for r in conn.execute("SELECT * FROM cases WHERE project_id = ?", (project_id,))}
+    seen = set()
+    for item in items:
+        seen.add(item["id"])
+        old = known.get(item["id"])
+        archived = item["lifecycle"] != "active"
+        conn.execute(
+            "INSERT INTO cases (project_id, case_id, kind, title, module, priority, category, revision, "
+            "lifecycle, replayable, depends_on, created_at, archived_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(project_id,case_id) DO UPDATE SET kind=excluded.kind,title=excluded.title,module=excluded.module,"
+            "priority=excluded.priority,category=excluded.category,revision=excluded.revision,lifecycle=excluded.lifecycle,"
+            "replayable=excluded.replayable,depends_on=excluded.depends_on,archived_at=excluded.archived_at "
+            "WHERE cases.kind IS NOT excluded.kind OR cases.title IS NOT excluded.title OR cases.module IS NOT excluded.module "
+            "OR cases.priority IS NOT excluded.priority OR cases.category IS NOT excluded.category OR cases.revision IS NOT excluded.revision "
+            "OR cases.lifecycle IS NOT excluded.lifecycle OR cases.replayable IS NOT excluded.replayable OR cases.depends_on IS NOT excluded.depends_on "
+            "OR cases.archived_at IS NOT excluded.archived_at",
+            (project_id, item["id"], item["kind"], item["title"], item["module"], item["priority"],
+             item.get("extensions", {}).get("category", ""), item["revision"], item["lifecycle"],
+             int(ir.is_replayable(item)), json.dumps(depends_on(item)),
+             old["created_at"] if old else stamp,
+             (old["archived_at"] if old and old["archived_at"] else stamp) if archived else None),
+        )
+    for gone in set(known) - seen:
+        conn.execute("DELETE FROM cases WHERE project_id = ? AND case_id = ?", (project_id, gone))
 
 @_project_locked
-def get(project_id: str, *, include_passwords: bool = False, include_shared: bool = False) -> dict:
-    info, cfg, login = meta(project_id), config(project_id), auth(project_id)
-    active, known = cases(project_id), credentials(project_id)
+def get(project_id: str, *, include_passwords: bool = False, include_shared: bool = False, connection=None) -> dict:
+    info, cfg, login = project_catalog.read(project_id, connection)
+    active = [item for item in store.load_cases(paths.workspace() / "projects" / project_id) if item["lifecycle"] == "active"]
+    known = _case_credentials(active)
     raw_environments = [item for item in cfg.get("environments") or [] if isinstance(item, dict) and item.get("id")]
     environments = [environment_view(item, include_passwords=include_passwords, include_shared=include_shared) for item in raw_environments]
     selected_env = environment_of(cfg)
@@ -596,40 +623,20 @@ def get(project_id: str, *, include_passwords: bool = False, include_shared: boo
 
 
 def count() -> int:
-    """Count the same on-disk project entries, including broken definitions."""
-    root = paths.workspace()
-    try:
-        with maintenance.access(root):
-            return sum(1 for item in (root / "projects").iterdir() if ID.fullmatch(item.name) and (item / "project.json").is_file())
-    except FileNotFoundError:
-        return 0
+    return project_catalog.count()
 
 
 def list_all() -> list[dict]:
-    """Every project found on disk; the index is refreshed on the way."""
-    db.init()
+    """Read every registered project, including those with missing or broken case exports."""
     found = []
-    for folder in sorted(paths.projects_dir().iterdir()):
-        if not ID.fullmatch(folder.name):
-            continue
-        with project_lock(folder.name):
-            if not (folder / "project.json").is_file():
-                continue
+    for entry in project_catalog.summaries():
+        project_id = entry["id"]
+        with project_lock(project_id):
             try:
-                reindex(folder.name)
-                found.append(get(folder.name))
+                reindex(project_id)
+                found.append(get(project_id))
             except (ValueError, KeyError, OSError) as error:
-                found.append({"id": folder.name, "name": folder.name, "broken": str(error)[:200]})
-    on_disk = {p["id"] for p in found}
-    for row in db.rows("SELECT id FROM projects"):
-        if row["id"] not in on_disk:  # folder removed by hand: drop its index, keep run history
-            with project_lock(row["id"]):
-                if (paths.projects_dir() / row["id"] / "project.json").is_file():
-                    found.append(get(row["id"]))  # a concurrent import or creation finished after the directory listing
-                    continue
-                with db.connect() as conn:
-                    conn.execute("DELETE FROM cases WHERE project_id = ?", (row["id"],))
-                    conn.execute("DELETE FROM projects WHERE id = ?", (row["id"],))
+                found.append({"id": project_id, "name": entry["name"], "broken": str(error)[:200]})
     return found
 
 
@@ -777,8 +784,9 @@ def delete_case(project_id: str, case_id: str) -> dict:
     login = auth(project_id)
     kept = {key: value for key, value in login.items() if key not in ("ui_case", "api_case", "api_check_case") or value != case_id}
     if kept != login:
-        store.write(folder / "auth.json", kept)
-    store.sync_skills(folder)
+        set_auth(project_id, kept)
+    else:
+        store.sync_skills(folder)
     reindex(project_id)
     return {"project_id": project_id, "case_id": case_id, "already_deleted": not found,
             "dependent_cases": [item["id"] for item in current if item["id"] != case_id and case_id in depends_on(item)]}
@@ -787,8 +795,10 @@ def delete_case(project_id: str, case_id: str) -> dict:
 @_project_locked
 def delete(project_id: str) -> None:
     folder = path(project_id)
-    shutil.rmtree(folder)
+    with suppress(FileNotFoundError):
+        shutil.rmtree(folder)
     with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute("DELETE FROM cases WHERE project_id = ?", (project_id,))
         conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
         conn.execute("DELETE FROM tasks WHERE project_id = ?", (project_id,))

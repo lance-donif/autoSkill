@@ -23,7 +23,7 @@ import zipfile
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from . import __version__, db, domain, paths, platform_accounts, projects, report_locations, secrets
+from . import __version__, db, domain, paths, platform_accounts, project_catalog, projects, report_locations, secrets
 from .locking import named_lock, project_lock
 
 MANIFEST = "autoskill-pack.json"
@@ -156,7 +156,7 @@ def _files(folder: Path, target: Path):
     root = folder.resolve()
     for file in sorted(folder.rglob("*")):
         relative = file.relative_to(folder)
-        if file.is_file() and relative.parts[0] not in SKIP_DIRS:
+        if relative.as_posix() not in project_catalog.FILES and file.is_file() and relative.parts[0] not in SKIP_DIRS:
             resolved = file.resolve()
             if not resolved.is_relative_to(root):
                 raise ValueError(f"项目附件指向项目目录以外：{relative.as_posix()}")
@@ -177,13 +177,23 @@ def _archive_file(archive: zipfile.ZipFile, file: Path, name: str) -> dict:
     return {"sha256": digest.hexdigest(), "size": size, "mode": file.stat().st_mode & 0o777}
 
 
+def _archive_project_documents(archive: zipfile.ZipFile, project_id: str, prefix: str) -> dict:
+    entries = {}
+    for name, value in zip(project_catalog.FILES, project_catalog.read(project_id), strict=True):
+        member = f"{prefix}/{name}"
+        entries[member] = _write_archive_json(archive, member, value)
+    return entries
+
+
 def _archive_project(archive: zipfile.ZipFile, project_id: str, entries: dict, needed: set, target: Path) -> dict:
     with project_lock(project_id):
         folder, info = projects.path(project_id), projects.get(project_id)
         domain.validate_project(folder)
+        prefix = f"projects/{project_id}"
         for relative, file in _files(folder, target):
-            name = f"projects/{project_id}/{relative.as_posix()}"
+            name = f"{prefix}/{relative.as_posix()}"
             entries[name] = _archive_file(archive, file, name)
+        entries.update(_archive_project_documents(archive, project_id, prefix))
         for case in projects.cases(project_id):
             needed.update(secrets.references(case))
         return {"id": project_id, "name": info["name"], "category": info["category"], "cases": info["cases"]}
@@ -267,9 +277,11 @@ def pack_full(out: str | None = None) -> dict:
                 with project_lock(project["id"]):
                     folder = projects.path(project["id"])
                     domain.validate_project(folder)
+                    prefix = f"autoskill/workspace/projects/{project['id']}"
                     for relative, file in _files(folder, destination):
-                        archive.write(file, f"autoskill/workspace/projects/{project['id']}/{relative.as_posix()}")
+                        archive.write(file, f"{prefix}/{relative.as_posix()}")
                         count += 1
+                    count += len(_archive_project_documents(archive, project["id"], prefix))
             archive.writestr("autoskill/workspace/.local/credentials.json", json.dumps(values, ensure_ascii=False, indent=2) + "\n")
             count += 1
             for project_id, state in saved.items():
@@ -698,16 +710,20 @@ def _rollback_import(target: Path, backup: Path, installed: bool) -> None:
 
 
 def _install_import(project_id: str, staging: Path, backup: Path) -> dict:
-    """Replace files reversibly; reindex commits its own transaction only after every row succeeds."""
+    """Install the project folder and commit its documents and case index together."""
     target = paths.projects_dir() / project_id
+    documents = project_catalog.from_folder(staging)
     installed, committed = False, False
     try:
-        if target.exists():
-            target.replace(backup)
-        staging.replace(target)
-        installed = True
-        info = projects.get(project_id)
-        projects.reindex(project_id)
+        with db.storage(project_catalog.DATABASE_VERSION) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if target.exists():
+                target.replace(backup)
+            staging.replace(target)
+            installed = True
+            project_catalog.put(connection, project_id, documents)
+            projects.reindex(project_id, connection=connection)
+            info = projects.get(project_id, connection=connection)
         committed = True
     finally:
         if not committed:
@@ -756,7 +772,7 @@ def _import_project(archive: zipfile.ZipFile, project_id: str, members: list[zip
 
     target = paths.projects_dir() / project_id
     with project_lock(project_id):
-        if target.exists() and not overwrite:
+        if not overwrite and (target.exists() or project_catalog.exists(project_id)):
             return None
     folder = paths.local() / "import"
     folder.mkdir(parents=True, exist_ok=True)
@@ -774,7 +790,7 @@ def _import_project(archive: zipfile.ZipFile, project_id: str, members: list[zip
         _validate_import(staging)
         (staging / "knowledge").mkdir(exist_ok=True)
         with project_lock(project_id):
-            if target.exists() and not overwrite:
+            if not overwrite and (target.exists() or project_catalog.exists(project_id)):
                 return None
             with _keep_local_reports(target, staging):
                 return _install_import(project_id, staging, backup)

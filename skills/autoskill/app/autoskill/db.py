@@ -20,7 +20,7 @@ from .locking import named_lock
 
 WORKFLOW_RUN_INDEX = ("CREATE INDEX IF NOT EXISTS workflow_items_by_run ON workflow_items(run_id, sequence DESC) "
                       "WHERE run_id IS NOT NULL")
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS state_revision (
@@ -31,6 +31,9 @@ CREATE TABLE IF NOT EXISTS platform_account_catalog (
 CREATE TABLE IF NOT EXISTS projects (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL DEFAULT '',
   base_url TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS project_documents (
+  project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+  metadata TEXT NOT NULL, config TEXT NOT NULL, auth TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS cases (
   project_id TEXT NOT NULL, case_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL,
   module TEXT NOT NULL DEFAULT '', priority TEXT NOT NULL DEFAULT 'P1', category TEXT NOT NULL DEFAULT '',
@@ -186,6 +189,19 @@ def schema_version(connection: sqlite3.Connection) -> int:
     return version
 
 
+@contextlib.contextmanager
+def storage(minimum: int):
+    """Open workspace storage, upgrading a legacy database only when needed."""
+    if database_path().is_file():
+        with connect() as connection:
+            if schema_version(connection) >= minimum:
+                yield connection
+                return
+    init()
+    with connect() as connection:
+        yield connection
+
+
 def install_state_triggers(connection) -> None:
     """Increment one committed workspace revision only for real business-row changes."""
     tables = [row[0] for row in connection.execute(
@@ -207,7 +223,7 @@ def install_state_triggers(connection) -> None:
 
 
 def _initialize() -> None:
-    from . import platform_accounts
+    from . import platform_accounts, project_catalog
 
     fresh = not database_path().exists()
     with connect() as conn:
@@ -252,6 +268,9 @@ def _initialize() -> None:
         if version < 1:
             platform_accounts.migrate(conn)
             conn.execute("PRAGMA user_version = 1")
+        if version < 2:
+            project_catalog.migrate(conn)
+            conn.execute("PRAGMA user_version = 2")
     if fresh:
         runtime_identity.note_new_database(paths.workspace())
 

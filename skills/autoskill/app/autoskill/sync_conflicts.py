@@ -292,11 +292,7 @@ def _classify_cases(
 
 
 def _write_project_config(project_id: str, cfg: dict) -> None:
-    """Persist qa-config.json preserving extended environment fields and refreshing the index."""
-    folder = projects.path(project_id)
-    store.write(folder / "qa-config.json", cfg)
-    store.sync_skills(folder)
-    projects.reindex(project_id)
+    projects.set_config(project_id, cfg)
 
 
 def _find_matching_env(envs: list[dict], incoming: dict) -> tuple[int, dict] | None:

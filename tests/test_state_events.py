@@ -35,6 +35,7 @@ class StateEventTests(unittest.IsolatedAsyncioTestCase):
                 changed = [event(message) for message in await asyncio.gather(anext(first), anext(second))]
                 self.assertEqual(changed[0], changed[1])
                 self.assertNotEqual(changed[0]["revision"], startup[0]["revision"])
+                self.assertGreater(changed[0]["sequence"], startup[0]["sequence"])
                 self.assertIs(stream._watcher, watcher)
         self.assertIsNone(stream._watcher)
         self.assertTrue(watcher.cancelled())

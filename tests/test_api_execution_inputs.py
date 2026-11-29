@@ -13,6 +13,8 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
 
+from test_execution_inputs import read_only_database
+
 from autoskill import builder, db, execution_inputs, paths, projects, runner, secrets, sessions
 
 
@@ -61,7 +63,7 @@ class ApiExecutionInputTests(unittest.TestCase):
         secrets.set_secret("COLD_INPUT_KEY", "synthetic-frozen-key")
         with patch.object(sessions, "load", side_effect=AssertionError("Cold HTTP must not read saved sessions")), \
                 patch.object(execution_inputs, "_playwright_browser", side_effect=AssertionError("HTTP must not probe browsers")), \
-                patch.object(db, "connect", side_effect=AssertionError("Freezing must not write runtime state")):
+                read_only_database():
             receipt, frozen = execution_inputs.freeze(self.pid, [self.case["id"]], "playwright", candidate_auth=candidate_auth,
                                                       api_only=True, inputs=supplied)
         self.assertEqual(frozen["saved_session"], {})
@@ -184,7 +186,7 @@ class ApiExecutionInputTests(unittest.TestCase):
         config = projects.config(self.pid)
         config["base_url"] = f"http://127.0.0.1:{target.server_port}"
         config["allowed_origins"] = [config["base_url"]]
-        execution_inputs.write_json(projects.path(self.pid) / "qa-config.json", config)
+        projects.set_config(self.pid, config)
         self.case["extensions"]["execution"] = {"api_only": True}
         projects.save_cases(self.pid, [self.case])
         projects.set_auth(self.pid, {**self.live_auth, "api_case": self.login["id"]})

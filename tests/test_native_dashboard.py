@@ -10,7 +10,7 @@ from playwright.sync_api import expect
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_dashboard_schedules as fixtures
 
-from autoskill import native_assets
+from autoskill import db, native_assets
 
 
 class NativeDashboardTests(unittest.TestCase):
@@ -97,7 +97,8 @@ class NativeDashboardTests(unittest.TestCase):
         reader = self.page.frame(name="host")
         expect(reader.locator("#view h1")).to_have_text("执行报告")
         expect(reader.locator("#view section").first.locator(".status").first).to_have_text("不通过", timeout=30000)
-        failing = reader.locator(".result").filter(has_text=long_name)
+        result_id = reader.locator(".result").filter(has_text=long_name).get_attribute("data-result")
+        failing = reader.locator(f'.result[data-result="{result_id}"]')
         failing.locator(".result-head").click()
         complete = failing.locator("summary").filter(has_text="完整用例结果")
         expect(complete).to_be_visible()
@@ -105,12 +106,17 @@ class NativeDashboardTests(unittest.TestCase):
         complete.press("Tab")
         self.page.keyboard.press("Shift+Tab")
         expect(complete).to_be_focused()
+        original = complete.element_handle()
         position = reader.evaluate("scrollY")
         with self.page.expect_response(lambda reply: reply.url.split('?')[0] == self.origin + '/api/native-runs/' + run_id):
             updated = self.client.patch('/api/projects/' + self.project_id, json={'category': '来自宿主的真实更新'})
             self.assertEqual(updated.status_code, 200, updated.text)
+            db.execute("UPDATE results SET case_title=REPLACE(case_title, ?, ?) WHERE run_id=? AND id=?",
+                       ("test_000_", "test_999_", run_id, result_id))
+        expect(failing.locator(".result-head")).to_contain_text("test_999_")
         expect(reader.locator('#view')).not_to_have_attribute('aria-busy', 'true')
         expect(complete).to_be_focused()
+        self.assertTrue(original.evaluate("node => node.isConnected && node === document.activeElement"))
         self.assertTrue(complete.locator('..').evaluate('node => node.open'))
         self.assertEqual(reader.evaluate("scrollY"), position)
         with self.page.expect_download() as event:

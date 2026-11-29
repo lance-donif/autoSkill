@@ -23,7 +23,7 @@ class StateEvents:
         self._clients = 0
         self._watcher: asyncio.Task | None = None
         self._changed = asyncio.Event()
-        self._revision: str | None = None
+        self._revision: tuple[str, int] | None = None
 
     async def _watch(self) -> None:
         last_database, last_artifacts = None, None
@@ -36,8 +36,9 @@ class StateEvents:
                         version = await asyncio.to_thread(task_state.database_revision)
                     last_database, last_artifacts = database, artifacts
                     revision = task_state.revision_for(version, artifacts)
-                    if self._revision != revision:
-                        self._revision = revision
+                    sequence = int(version[0]["revision"]) if version else 0
+                    if self._revision != (revision, sequence):
+                        self._revision = revision, sequence
                         changed, self._changed = self._changed, asyncio.Event()
                         changed.set()
             except (OSError, sqlite3.Error, ValueError):
@@ -52,10 +53,11 @@ class StateEvents:
         sent = None
         try:
             while True:
-                revision, changed = self._revision, self._changed
-                if revision is not None and revision != sent:
-                    sent = revision
-                    data = json.dumps({"revision": revision, "scope": "workspace"}, separators=(",", ":"))
+                update, changed = self._revision, self._changed
+                if update is not None and update != sent:
+                    sent = update
+                    revision, sequence = update
+                    data = json.dumps({"revision": revision, "scope": "workspace", "sequence": sequence}, separators=(",", ":"))
                     yield f"id: {revision}\nevent: revision\ndata: {data}\n\n"
                     continue
                 try:

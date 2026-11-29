@@ -6,7 +6,6 @@ import unittest
 import test_execution_inputs as fixture
 
 from autoskill import builder, data_refs, domain, execution_inputs, projects, runner
-from autoskill.core import store
 
 
 class CaptureScopeTests(unittest.TestCase):
@@ -83,9 +82,9 @@ class CaptureScopeTests(unittest.TestCase):
         self.assertFalse(execution_inputs.result_current(self.pid, changed, rows[0]))
         self.overwrite([self.case])
         config = projects.config(self.pid)
-        store.write(projects.path(self.pid) / "qa-config.json", {**config, "timeout_seconds": config["timeout_seconds"] + 1})
+        projects.update(self.pid, timeout_seconds=config["timeout_seconds"] + 1)
         self.assertFalse(execution_inputs.result_current(self.pid, self.case, rows[0]))
-        store.write(projects.path(self.pid) / "qa-config.json", config)
+        projects.set_config(self.pid, config)
         self.assertTrue(execution_inputs.result_current(self.pid, self.case, rows[0]))
         self.change({"workflows/w/requirements.json": {"rule": "changed"}})
         self.assertFalse(execution_inputs.result_current(self.pid, self.case, rows[0]))

@@ -1,4 +1,5 @@
 """Real HTTP executions qualify only retained, immutable inputs and independent attempts."""
+import contextlib
 import copy
 import json
 import os
@@ -16,6 +17,20 @@ sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
 from autoskill import builder, data_refs, db, domain, execution_inputs, paths, plan, projects, reporting, runner, secrets
 from autoskill.core import store
 from autoskill.server.app import result_view
+
+
+@contextlib.contextmanager
+def read_only_database():
+    connect = db.connect
+
+    @contextlib.contextmanager
+    def read_only():
+        with connect() as connection:
+            connection.execute("PRAGMA query_only=ON")
+            yield connection
+
+    with patch.object(db, "connect", read_only):
+        yield
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -91,7 +106,7 @@ class ExecutionInputTests(unittest.TestCase):
 
     def test_prepare_has_no_database_writes_and_enqueue_joins_callers_transaction(self):
         before = db.rows("SELECT * FROM projects")
-        with patch.object(db, "connect", side_effect=AssertionError("Preparation must not touch SQLite")):
+        with read_only_database():
             prepared = runner.prepare(self.pid)
         self.assertEqual(db.rows("SELECT * FROM projects"), before)
         self.assertEqual(db.rows("SELECT * FROM runs"), [])
@@ -118,7 +133,7 @@ class ExecutionInputTests(unittest.TestCase):
         self.overwrite(list(changed.values()))
         config = projects.config(self.pid)
         config["base_url"] = "http://127.0.0.1:1"
-        store.write(projects.path(self.pid) / "qa-config.json", config)
+        projects.set_config(self.pid, config)
         secrets.set_secret("SNAPSHOT_TEST", "changed-synthetic")
         final, results = self.execute(prepared)
         self.assertEqual(final["status"], "Pass")

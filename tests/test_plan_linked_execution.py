@@ -43,7 +43,7 @@ class LinkedExecutionTests(unittest.TestCase):
         projects.save_cases(self.pid, [self.case, other])
         plan.link("DESIGN-2", self.pid, other["id"], 1)
         original = Path(self.written["delivery_excel"]).read_bytes()
-        with patch.object(db, "connect", side_effect=AssertionError("Preparation must not use SQLite")), \
+        with inputs.read_only_database(), \
                 patch.object(task_reports, "for_design", side_effect=AssertionError("Preparation must not render")):
             prepared = runner.prepare(self.pid, [self.case["id"]])
         bindings = plan_execution._read()["bindings"]

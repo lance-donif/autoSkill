@@ -5,6 +5,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,7 +14,7 @@ sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
 
 from fastapi.testclient import TestClient
 
-from autoskill import builder, db, projects
+from autoskill import builder, db, projects, share
 from autoskill.server.app import create_app
 
 
@@ -53,6 +54,34 @@ class ProjectStateRevisionTests(unittest.TestCase):
         self.assertNotEqual(self.revision(), original)
         self.assertEqual(db.one("SELECT name FROM projects WHERE id=?", (self.pid,))["name"], "真实变更")
         self.assert_stable_reads()
+
+    def test_project_documents_keep_the_same_settings_after_editing_an_export(self):
+        projects.set_auth(self.pid, {"api_case": "TC-API-001"})
+        projects.update(self.pid, name="保存的项目名称", base_url="http://stored-settings.example", timeout_seconds=27)
+        committed = self.revision()
+        folder = projects.path(self.pid)
+        config = projects.config(self.pid)
+        (folder / "project.json").write_text('{"name":"旧副本"}', encoding="utf-8")
+        (folder / "qa-config.json").write_text('{"base_url":"http://stale-export.example"}', encoding="utf-8")
+        (folder / "auth.json").write_text("{}", encoding="utf-8")
+        self.assertEqual(projects.get(self.pid)["name"], "保存的项目名称")
+        self.assertEqual(projects.config(self.pid), config)
+        self.assertEqual(projects.auth(self.pid), {"api_case": "TC-API-001"})
+        self.assertEqual(self.revision(), committed)
+        with tempfile.TemporaryDirectory() as temporary:
+            packed = share.pack([self.pid], str(Path(temporary) / "project.zip"))
+            with zipfile.ZipFile(packed["file"]) as archive:
+                self.assertEqual(json.loads(archive.read(f"projects/{self.pid}/qa-config.json")), config)
+                self.assertEqual(json.loads(archive.read(f"projects/{self.pid}/auth.json")), projects.auth(self.pid))
+
+    def test_project_setting_update_rolls_back_metadata_config_and_index_together(self):
+        before = self.facts()
+        saved = projects.get(self.pid)
+        with (patch("autoskill.projects._write_document_exports", side_effect=OSError("fixture export error")),
+              self.assertRaisesRegex(OSError, "fixture export error")):
+            projects.update(self.pid, name="未完成的项目名称", base_url="http://rollback-settings.example")
+        self.assertEqual(self.facts(), before)
+        self.assertEqual(projects.get(self.pid), saved)
 
     def test_external_assertion_edit_changes_public_revision_without_rewriting_index_facts(self):
         before, revision = self.facts(), self.revision()

@@ -129,18 +129,6 @@ def migrate(connection) -> None:
     _write(connection, data)
 
 
-@contextlib.contextmanager
-def _connection():
-    if db.database_path().is_file():
-        with db.connect() as connection:
-            if db.schema_version(connection) >= DATABASE_VERSION:
-                yield connection
-                return
-    db.init()
-    with db.connect() as connection:
-        yield connection
-
-
 def _read(connection) -> dict:
     row = connection.execute("SELECT payload FROM platform_account_catalog WHERE id=1").fetchone()
     return json.loads(row["payload"]) if row else _empty()
@@ -158,7 +146,7 @@ def _write(connection, data: dict) -> None:
 @contextlib.contextmanager
 def edit():
     """Keep each read, merge and write in one transaction across CLI and dashboard processes."""
-    with _connection() as connection:
+    with db.storage(DATABASE_VERSION) as connection:
         connection.execute("BEGIN IMMEDIATE")
         data = _read(connection)
         yield data
@@ -170,7 +158,7 @@ def load() -> dict:
     """Read shared accounts without initializing an unused workspace."""
     if not db.database_path().is_file() and not paths.platform_accounts_file().is_file():
         return _empty()
-    with _connection() as connection:
+    with db.storage(DATABASE_VERSION) as connection:
         return _read(connection)
 
 
@@ -183,7 +171,7 @@ def save(data: dict) -> dict:
         "platforms": copy.deepcopy(data.get("platforms") if isinstance(data.get("platforms"), dict) else {}),
         "accounts": copy.deepcopy(data.get("accounts") if isinstance(data.get("accounts"), dict) else {}),
     }
-    with _connection() as connection:
+    with db.storage(DATABASE_VERSION) as connection:
         connection.execute("BEGIN IMMEDIATE")
         _write(connection, normalized)
     return normalized
@@ -200,24 +188,12 @@ def redact_account(account: dict | None) -> dict | None:
 
 def find_shared_projects() -> dict[str, list[dict]]:
     """Map each account_id to the projects referencing it across environments."""
+    from . import project_catalog
+
     refs: dict[str, dict[str, dict]] = {}
-    root = paths.workspace() / "projects"
-    if not root.is_dir():
-        return {}
-    for folder in sorted(root.iterdir()):
-        if not folder.is_dir():
-            continue
-        meta_file = folder / "project.json"
-        cfg_file = folder / "qa-config.json"
-        if not meta_file.is_file() or not cfg_file.is_file():
-            continue
-        try:
-            meta = json.loads(meta_file.read_text(encoding="utf-8"))
-            cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        project_id = folder.name
-        project_name = str(meta.get("name") or project_id)
+    for project in project_catalog.summaries():
+        project_id, project_name = project["id"], project["name"]
+        cfg = json.loads(project["config"])
         for env in cfg.get("environments") or []:
             if not isinstance(env, dict):
                 continue

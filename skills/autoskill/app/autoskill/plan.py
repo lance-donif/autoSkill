@@ -580,7 +580,8 @@ def capture_linked_execution(prepared: dict, manifest: dict) -> None:
 def _current_cases(project_id: str) -> dict[str, dict]:
     """A removed project invalidates its old verdicts without interrupting other rows."""
     try:
-        projects.path(project_id)
+        if not projects.path(project_id).is_dir():
+            return {}
     except ValueError:
         return {}
     return {case["id"]: case for case in projects.cases(project_id)}

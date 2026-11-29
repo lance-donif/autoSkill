@@ -15,7 +15,7 @@ from contextvars import ContextVar
 from functools import partial, wraps
 from pathlib import Path
 
-from . import data_refs, db, execution_inputs, file_changes, paging, paths
+from . import data_refs, db, execution_inputs, file_changes, paging, paths, project_catalog
 from .file_changes import file_stamp as _stamp
 
 CASE_STATUS = {"pass": "Pass", "fail": "Fail", "not_run": "NotRun"}
@@ -168,10 +168,11 @@ def watch_current(project_id: str) -> None:
         current["current_projects"].add(project_id)
     folder = paths.projects_dir() / project_id
     _watch(paths.local() / "credentials.json")
-    for file in (folder, folder / "project.json", folder / "qa-config.json", folder / "auth.json", folder / "testcases", folder / "domain" / "HEAD.json"):
+    for file in (folder, folder / "testcases", folder / "domain" / "HEAD.json"):
         _watch(file)
     for file in folder.glob("*.json"):
-        _watch(file)
+        if file.name not in project_catalog.FILES:
+            _watch(file)
     for file in (folder / "testcases").glob("*.json"):
         _watch(file)
     for directory in (folder / "analysis", folder / "sources", folder / "inputs"):
@@ -562,6 +563,12 @@ def revision_for(version: list[dict], metadata: list[tuple] | int) -> str:
     return hashlib.sha256(json.dumps([version, metadata], separators=(",", ":")).encode()).hexdigest()
 
 
+def revision_snapshot() -> tuple[str, int]:
+    """Read the committed counter together with the opaque revision used for caching."""
+    version = database_revision()
+    return revision_for(version, artifact_stamps(paths.workspace())), int(version[0]["revision"]) if version else 0
+
+
 def revision() -> str:
     """Read a tiny database version and metadata of artifacts already observed."""
-    return revision_for(database_revision(), artifact_stamps(paths.workspace()))
+    return revision_snapshot()[0]

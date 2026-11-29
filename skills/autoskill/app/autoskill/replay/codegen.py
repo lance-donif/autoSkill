@@ -12,7 +12,7 @@ import re
 import textwrap
 from pathlib import Path
 
-from .. import projects, runner
+from .. import paths, projects, runner
 from . import ir, ui
 from .playwright_driver import PlaywrightAction
 from .tabs import Tabs, playwright_tabs, selenium_tabs
@@ -119,11 +119,13 @@ PW_MAIN = '''
 
 def main():
     with sync_playwright() as p:
-        options = {"headless": os.environ.get("HEADED") == "0"}
+        headless = os.environ.get("HEADED") == "0"
+        options = {"headless": headless, "args": [*@@CHROME_ARGS@@, *([] if headless else ["--start-maximized"])]}
         if os.environ.get("CHROME_BINARY"):
             options["executable_path"] = os.environ["CHROME_BINARY"]
         browser = p.chromium.launch(**options)
-        context = browser.new_context(viewport={"width": 1920, "height": 1080})
+        size = {"viewport": {"width": 1920, "height": 1080}} if headless else {"no_viewport": True}
+        context = browser.new_context(**size)
         context.on("dialog", lambda dialog: dialog.accept())
         context.set_default_timeout(TIMEOUT * 1000)
         page = context.new_page()
@@ -297,7 +299,7 @@ def script(chain: list[dict], base_url: str, engine: str) -> str:
         tab_support += "\n\n" + inspect.getsource(PlaywrightAction)
     return (repr("\n".join(notes)) + "\n" + header.replace("@@BASE@@", json.dumps(base_url)) + "\n\n"
             + tab_support + "\n\n" + _runtime_support(engine) + "\n\n" + "\n\n\n".join(source for _, source in functions)
-            + main.replace("@@CALLS@@", calls).replace("@@ID@@", chain[-1]["id"]))
+            + main.replace("@@CALLS@@", calls).replace("@@ID@@", chain[-1]["id"]).replace("@@CHROME_ARGS@@", repr(paths.QUIET_CHROME_ARGS)))
 
 
 def export(project_id: str, out: str | None = None) -> dict:

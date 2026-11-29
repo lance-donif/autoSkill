@@ -17,7 +17,7 @@ import time
 import zipfile
 from pathlib import Path
 
-from . import db, execution_inputs, file_changes, knowledge, paths, projects, runtime_identity, share, sync_conflicts
+from . import db, execution_inputs, file_changes, knowledge, paths, project_catalog, projects, runtime_identity, share, sync_conflicts
 from .core import store
 from .locking import named_lock, project_lock
 
@@ -341,7 +341,7 @@ def _import_one_zip_project(
     include_accounts: bool,
     overwrite: bool = False,
 ) -> tuple[bool, list[str], dict[str, str], dict | None, list[str]]:
-    exists = (paths.projects_dir() / project_id / "project.json").is_file()
+    exists = project_catalog.exists(project_id)
     if not exists:
         share._import_project(archive, project_id, members, overwrite=False)
         case_ids = _stamp_new_project_cases(project_id, relative, digest)

@@ -1,5 +1,5 @@
 // Native reports keep business quality, performance and each conversation turn visible.
-import { h as v } from '../../vendor/preact-10.29.1.js';
+import { Component, h as v } from '../../vendor/preact-10.29.1.js';
 import { h, icon, replace, api, go, href, route, live, refresh, statusPill, fmtTime, fmtDuration, fmtPercent, fmtNumber } from '../core.js';
 import { empty, errorState } from '../ui.js';
 import { stateResults } from '../status-view.js';
@@ -130,7 +130,7 @@ export function View({ run, target, params, cursor, focus }) {
       v('div', { class: 'card-head' }, v('div', { class: 'grow' }, v('h2', null, '用例与多轮结果'),
         v('p', { class: 'sub' }, '展开用例核对问题、实际回答、断言和耗时。'))),
       rows.length ? v('div', { class: 'result-list' }, rows.map((row) =>
-        v(NativeRegion, { key: row.id, class: 'native-inline', version: JSON.stringify(row), build: () => caseRow(run, row) })))
+        v(NativeCase, { key: id + '/' + row.id, runId: id, row })))
         : v(NativeRegion, { version: running, build: emptyRows }),
       run.page?.has_more && v('div', { class: 'card-body row' },
         v('a', { class: 'btn', href: href('native-runs/' + id, { ...Object.fromEntries(params), case: '', cursor: run.page.next_cursor }) }, '下一页')),
@@ -171,10 +171,76 @@ function turnBody(turn) {
       h('pre', { class: 'code' }, show(turn.judgement))));
 }
 
-function caseDetails(detail) {
+function caseDetailChecks(detail) {
   return [detail.reason && h('p', { class: 'error' }, detail.reason),
-    detail.turns?.length ? detail.turns.map(turnBody) : checksTable(detail.assertions, '原生断言'),
+    detail.turns?.length ? detail.turns.map(turnBody) : checksTable(detail.assertions, '原生断言')];
+}
+
+function caseDetails(detail) {
+  return [...caseDetailChecks(detail),
     h('details', { class: 'more' }, h('summary', {}, '完整用例结果'), h('pre', { class: 'code' }, show(detail)))];
+}
+
+function caseHeading(row, detail) {
+  return [icon('right', 'icon-svg caret'),
+    h('span', { class: 'grow' }, h('b', {}, row.case_title), h('span', { class: 'sub mono' }, '　' + row.case_id),
+      stateResults(row), row.state?.outcome !== 'pass' && row.state?.reason && h('span', { class: 'sub' }, row.state.reason)),
+    h('span', { class: 'sub' }, `${row.turn_count ?? detail?.turns?.length ?? 0} 轮 · ${fmtDuration(row.duration_ms)}`)];
+}
+
+class NativeCase extends Component {
+  constructor(props) {
+    super(props);
+    this.key = props.runId + '/' + props.row.id;
+    this.state = { open: !!expanded.get(this.key), saved: null, error: null };
+  }
+
+  componentDidMount() { if (this.state.open) void this.load(); }
+
+  componentDidUpdate(previous, previousState) {
+    const revision = this.props.row.detail_ref?.content_revision;
+    if (!this.state.open) this.request?.abort();
+    else if (!previousState.open || revision !== previous.row.detail_ref?.content_revision) void this.load();
+  }
+
+  componentWillUnmount() { this.request?.abort(); }
+
+  load = async () => {
+    const { runId, row } = this.props;
+    const revision = row.detail_ref?.content_revision;
+    if (this.state.saved && this.state.saved.revision === revision) return;
+    this.request?.abort();
+    const request = new AbortController();
+    this.request = request;
+    if (this.state.error) this.setState({ error: null });
+    try {
+      const { case: detail } = await api('/native-runs/' + encodeURIComponent(runId) + '?case=' + encodeURIComponent('result:' + row.id),
+        { signal: request.signal });
+      if (!request.signal.aborted) this.setState({ saved: { detail, revision }, error: null });
+    } catch (error) {
+      if (!request.signal.aborted) this.setState({ error });
+    }
+  };
+
+  toggle = () => {
+    const open = !this.state.open;
+    expanded.set(this.key, open);
+    this.setState({ open });
+  };
+
+  render({ row }, { open, saved, error }) {
+    const detail = saved?.detail;
+    return v('div', { class: 'result', 'data-result': String(row.id) },
+      v('button', { class: 'result-head', 'aria-expanded': String(open), onClick: this.toggle },
+        v(NativeRegion, { tag: 'span', class: 'native-inline', version: JSON.stringify(row), build: () => caseHeading(row, detail) })),
+      v('div', { class: 'result-body', hidden: !open },
+        error && v(NativeRegion, { version: error, build: () => errorState(error, this.load) }),
+        open && !detail && !error && v('p', { class: 'sub' }, '正在读取完整结果…'),
+        detail && [
+          v(NativeRegion, { class: 'native-inline', version: saved.revision, build: () => caseDetailChecks(detail) }),
+          v('details', { class: 'more' }, v('summary', null, '完整用例结果'), v('pre', { class: 'code' }, show(detail))),
+        ]));
+  }
 }
 
 function caseRow(run, row, initial = null, offline = false) {
@@ -196,10 +262,7 @@ function caseRow(run, row, initial = null, offline = false) {
     body.hidden = !open;
     button.setAttribute('aria-expanded', String(open));
     if (open && !loaded) load();
-  } }, icon('right', 'icon-svg caret'),
-  h('span', { class: 'grow' }, h('b', {}, row.case_title), h('span', { class: 'sub mono' }, '　' + row.case_id),
-    stateResults(row), row.state?.outcome !== 'pass' && row.state?.reason && h('span', { class: 'sub' }, row.state.reason)),
-  h('span', { class: 'sub' }, `${row.turn_count ?? initial?.turns?.length ?? 0} 轮 · ${fmtDuration(row.duration_ms)}`));
+  } }, caseHeading(row, initial));
   if (open && !loaded) void load();
   return h('div', { class: 'result', dataset: { result: String(row.id) } }, button, body);
 }

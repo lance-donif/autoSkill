@@ -18,7 +18,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
 
 from autoskill import builder, cli, db, failure_archive, knowledge, paths, projects, runner, share, sync_conflicts, sync_import
-from autoskill.core import store
 from autoskill.server.app import create_app
 
 
@@ -37,14 +36,13 @@ class _StatusHandler(BaseHTTPRequestHandler):
 
 
 def _write_env_config(project_id: str, environments: list[dict], *, active_environment_id: str = "", active_account_id: str = "") -> None:
-    folder = projects.path(project_id)
     cfg = projects.config(project_id)
     cfg["environments"] = environments
     if active_environment_id:
         cfg["active_environment_id"] = active_environment_id
     if active_account_id:
         cfg["active_account_id"] = active_account_id
-    store.write(folder / "qa-config.json", cfg)
+    projects.set_config(project_id, cfg)
 
 
 class SyncPackAndDeferralTests(unittest.TestCase):
