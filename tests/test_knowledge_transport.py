@@ -7,7 +7,6 @@ import tempfile
 import threading
 import time
 import unittest
-import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -18,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "skills/autoskill/app"
 sys.path.insert(0, str(APP))
 
-from autoskill import builder, db, domain, knowledge_entries, paths, projects, runner, workflow
+from autoskill import builder, db, paths, projects, runner
 from autoskill.server import jobs
 from autoskill.server.app import create_app
 
@@ -71,18 +70,6 @@ class KnowledgeTransportTests(unittest.TestCase):
         self.assertTrue(result.stdout, result.stderr)
         return result.returncode, json.loads(result.stdout)
 
-    def seed(self, project=None, title="业务知识"):
-        project = project or self.pid
-        prepared = knowledge_entries.prepare_mutations(project, "wf-fixture", "cycle-fixture", {"schema_version": 2, "mutations": [{
-            "op": "create", "client_key": uuid.uuid4().hex, "entry": {
-                "title": title, "text": "需要保留事实，仍待本机验证。", "kind": "observation",
-                "scope": {"project_id": project, "team_id": None, "business_scope": None, "source_version_hashes": {}},
-                "evidence_refs": [], "validation_refs": [],
-            },
-        }]})
-        domain.commit(project, prepared["changes"], domain.read(project)["head"])
-        return prepared["entries"][0]
-
     def test_failure_context_cli_http_preserve_real_failed_receipt(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), FailedBusinessSite)
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -110,27 +97,6 @@ class KnowledgeTransportTests(unittest.TestCase):
         self.assertEqual(db.one("SELECT * FROM results WHERE id = ?", (row["id"],)), row)
         mismatch = self.client.get(f"/api/failure-context/{self.pid}", params=params)
         self.assertEqual((mismatch.status_code, mismatch.json()["code"]), (400, "evidence_scope_mismatch"))
-
-    def test_workflow_submit_optional_envelope_matches_http_idempotency(self):
-        entry = self.seed()
-        created = workflow.create(self.pid, {"title": "知识引用", "sources": [{"id": "source-1", "text": "批准结果必须为 true"}]}, idempotency_key="workflow")
-        before = db.rows("SELECT * FROM workflow_items WHERE workflow_id = ?", (created["workflow_id"],))
-        diagnostic = self.client.get(f"/api/workflows/{created['workflow_id']}/diagnostic-context")
-        self.assertEqual((diagnostic.status_code, diagnostic.json()["code"]), (404, "not_found"))
-        self.assertEqual(db.rows("SELECT * FROM workflow_items WHERE workflow_id = ?", (created["workflow_id"],)), before)
-        task = workflow.next_task(created["workflow_id"], idempotency_key="next")["task"]
-        payload = {"requirements": [{"id": "r1", "text": "批准结果必须为 true", "source_ids": ["source-1"]}]}
-        used = [{**{key: entry[key] for key in ("owner_project_id", "id", "revision", "content_hash")}, "purpose": "核对需求语义"}]
-        code, receipt = self.command("workflow", "submit", created["workflow_id"], task["id"], "--attempt-id", task["attempt_id"],
-                                     "--lease-token", task["lease_token"], "--idempotency-key", "submitted", "--file", "-",
-                                     payload={"payload": payload, "knowledge_used": used})
-        self.assertEqual(code, 0, receipt)
-        body = {"item_id": task["id"], "attempt_id": task["attempt_id"], "lease_token": task["lease_token"], "idempotency_key": "submitted",
-                "payload": payload, "knowledge_used": used}
-        response = self.client.post(f"/api/workflows/{created['workflow_id']}/submit", json=body)
-        self.assertEqual((response.status_code, response.json()), (200, receipt))
-        conflict = self.client.post(f"/api/workflows/{created['workflow_id']}/submit", json={**body, "knowledge_used": []})
-        self.assertEqual((conflict.status_code, conflict.json()["code"]), (400, "idempotency_conflict"))
 
 
 if __name__ == "__main__":

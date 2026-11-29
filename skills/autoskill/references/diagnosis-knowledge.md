@@ -56,41 +56,6 @@
 
 将已核实的规则、入口或排查步骤写回 Markdown。可在正文标明观察条件和对应证据编号。原始资料放入 `knowledge/raw/`，由看板只读展示。
 
-## 通过现有工作流保存知识
-
-canonical 条目由既有工作流知识阶段或显式导入发布，保存在领域数据的不可变版本中；UI 只读查看列表、详情和状态。旧文件编辑器及原有 `knowledge list/read` 保持兼容，旧工作流 `knowledge.json` 仅保留历史引用，不成为第二份可编辑索引。
-
-知识阶段 payload 为 `{schema_version:2,mutations:[...]}`。每个 `client_key` 在批次中唯一，同一条目每批只允许一次修改；整批验证后一次发布，任一失败不留下部分版本。
-
-| 操作 | 字段 |
-| --- | --- |
-| `create` | `op,client_key,entry`；ID、版本、内容哈希和状态由内核生成 |
-| `revise` | `op,client_key,entry_id,expected_revision,expected_content_hash,entry`；提供完整新正文 |
-| `withdraw` | `op,client_key,entry_id,expected_revision,expected_content_hash,reason`；reason 非空，不提供 entry |
-
-`entry` 包含非空 `title/text`、`kind`、`scope:{team_id,business_scope,project_id,source_version_hashes}`、`evidence_refs/validation_refs`，可带 `supersedes`。`creation_mode`、ID、revision、parent/content hash 与状态不可由调用方伪造。修订父哈希连接上一版本，旧正文不覆盖。
-
-任意阶段可在 `workflow submit` 的**外层信封**提交：
-
-```json
-{
-  "payload": {"schema_version":2,"mutations":[]},
-  "knowledge_used": [
-    {
-      "owner_project_id":"从检索结果读取",
-      "id":"从检索结果读取",
-      "revision":1,
-      "content_hash":"从指定版本读取",
-      "purpose":"记录本次参考它处理的具体问题"
-    }
-  ]
-}
-```
-
-以上仅展示两部分的位置；提交时仍需实际 item、lease、attempt、幂等标识及非空有效 mutations。`knowledge_used` 校验确实存在的版本，表示宿主声明使用，不证明因此改进了结果。CLI `--file` 默认仍接受原阶段 payload；需要声明引用时改用上面的 `{payload,knowledge_used}` 两字段信封，item/lease/attempt/幂等标识仍由原命令参数提供。HTTP 则将 knowledge_used 与 payload、item_id、租约字段放在同一请求外层。不能把 knowledge_used 塞进阶段 payload，也不能向 CLI 信封添加其他字段。
-
-旧 `{entries:[{id,text,...}]}` 仍可提交非空文本：旧 id 转为 create 的 client_key，首行前 80 字作标题，kind 为 observation，状态强制 hypothesis；只从真实当前来源解析 scope。其余字段留作 legacy_metadata，不当可信证据。只给 ID 无正文会拒绝；旧格式不能隐式修订或撤回既有条目。重试继续使用原幂等标识，不能生成重复知识。
-
 ## 同步文件
 
 项目 Markdown 和 `knowledge/raw/` 中的原始资料随单 ZIP 同步包发送。目标已有内容不同的同名文件时，同步会保留本地文件和单独的同步副本。

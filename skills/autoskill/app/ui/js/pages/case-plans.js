@@ -191,8 +191,7 @@ function caseRow(data, row) {
           entry.reason && entry.actual && entry.reason !== entry.actual && h('p', { class: 'sub case-plan-text' }, entry.reason)))),
       (row.requirement_ids || []).map((identity) => {
         const requirement = data.requirements?.find((item) => item.id === identity);
-        return h('p', { class: 'sub' }, '关联需求：', requirement?.workflow_id
-          ? h('a', { href: href('workflows/' + requirement.workflow_id) }, requirement.requirement_id) : identity);
+        return h('p', { class: 'sub' }, '关联需求：', requirement?.requirement_id || identity);
       }),
       authors && h('p', { class: 'sub' }, authors),
       evidence.materialized_case_id && h('p', { class: 'sub' }, '执行用例编号：' + evidence.materialized_case_id),

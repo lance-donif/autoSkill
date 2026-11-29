@@ -13,7 +13,7 @@ node --test tests/*.test.mjs
 python scripts/code_review.py check --rule repository
 python scripts/validate_review.py --list
 review_logs=$(mktemp -d)
-python scripts/validate_review.py --suite workflow --suite knowledge --suite host --suite environments --output-dir "$review_logs"
+python scripts/validate_review.py --suite execution --suite knowledge --suite host --suite environments --output-dir "$review_logs"
 
 PYTHONPATH=skills/autoskill/app python -m autoskill --help
 PYTHONPATH=skills/autoskill/app python -m autoskill dashboard --port 8787
@@ -26,7 +26,7 @@ Browser and host test env vars:
 
 ## Static checks
 
-PRs, `main` pushes, and manual dispatches run `.github/workflows/lint.yml` (`ruff`, `@biomejs/biome`, `test_conventions.py`, review tools, workflow/knowledge/host/environment contracts, report/load regressions, Landmines, Windows reports, Chromium dashboard E2E, and advisory CLS). See [Python code review and validation](docs/Python代码审查与验证.md).
+PRs, `main` pushes, and manual dispatches run `.github/workflows/lint.yml` (`ruff`, `@biomejs/biome`, `test_conventions.py`, review tools, execution/knowledge/host/environment contracts, report/load regressions, Landmines, Windows reports, Chromium dashboard E2E, and advisory CLS). See [Python code review and validation](docs/Python代码审查与验证.md).
 
 - Do not weaken `ruff.toml` or `biome.json`, or add blanket suppressions. When a single line legitimately needs a bypass, suppress that line with rule name + reason (`# noqa: T201  # JSON output`, `// biome-ignore lint/<group>/<rule>: <reason>`).
 - Never run `ruff format` or `biome format` over existing files.
@@ -46,11 +46,10 @@ PRs, `main` pushes, and manual dispatches run `.github/workflows/lint.yml` (`ruf
 
 ### CLI, bridge & state projection
 - `cli.py` emits one JSON object per invocation (exit 0: query/queued/pass; 1: failed sync run/assertion/`doctor`/`verify`; 2: command error/blocked run).
-- Restricted host sandboxes forward commands via `bridge.py` → `/api/bridge` with separate workspace, host session, browser session, and workflow binding.
+- Restricted host sandboxes forward commands via `bridge.py` → `/api/bridge` with separate workspace, host session, browser session, and host session identity.
 - `task_state.py` projects lifecycle, phase, `case_outcome` (`pass` / `fail` / `not_run`), evidence validity, reports, and delivery consistently for CLI and dashboard (dispatcher loop 200 ms, dashboard poll 250 ms). Never turn a declared failure green by loosening its oracle.
 
-### Workflow & requirement design delivery
-- `workflow.py` drives `sources → requirements → design → coverage/completion → materialize → execute → diagnose/maintain → knowledge`. Lease tokens fence stale submissions; idempotency keys guard requests; `revise` creates a new cycle without erasing prior failures; `projects.save_cases(expected_hashes=...)` publishes only verified passing candidates.
+### Requirement design and delivery
 - **14-column Excel & `autoSkill交付/`**: `plan write` generates the 11-column internal sheet, public `delivery_excel` (`功能测试用例.xlsx` with risk priorities `P0`/`P1`/`P2`), and preserved `initial_excel` under `paths.case_skill()` (`.local/case-plans/...`). `deliverables.py` and `delivery_layout.py` deliver only finished workbooks and reports to `autoSkill交付/` (single-requirement at root; multiple requirements migrate into per-requirement subdirs), retain latest-only Excel, append `-2`/`-3` suffixes for same-minute `测试报告-` / `Bug清单-` collisions, detect Windows open locks (`code="file_in_use"`), and compare human edits (`manual_edit_conflict`) rather than silently overwriting.
 - `task_reports.py` and `task_report_data.py` maintain frozen task snapshots (`ready` requires valid readback of Excel + concise Markdown + Bug Markdown) and full 6-status counts (`Pass`, `Fail`, `Blocked`, `NotRun`, `Flaky`, `Unverified`).
 

@@ -9,7 +9,6 @@ import sys
 import tempfile
 import threading
 import unittest
-import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -18,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "skills/autoskill/app"
 sys.path.insert(0, str(APP))
 
-from autoskill import builder, data_refs, data_runtime, data_transfer, db, dialogue_judge, execution_inputs, projects, runner, runtime_identity, workflow
+from autoskill import builder, data_refs, data_runtime, data_transfer, db, dialogue_judge, execution_inputs, projects, runner, runtime_identity
 from autoskill.server import jobs, scheduler
 
 CRASH = """
@@ -94,20 +93,19 @@ class RelocationTests(unittest.TestCase):
         self.now = datetime.datetime.now(datetime.UTC)
 
     def task(self, **extra):
-        return scheduler.create({"project_id": self.project, "title": "Preserve recurring work", "kind": "maintenance", "workflow_id": "flow-test",
+        return scheduler.create({"project_id": self.project, "title": "Preserve recurring work", "kind": "replay",
                                  "host": "dsh", "host_session_id": "old-host-session", "rule": {"kind": "interval", "minutes": 5}, **extra})
 
     def fixture(self):
         task = self.task()
-        delivery = scheduler.run_now(task["id"], "original-intent")
+        delivery = {"id": "delivery-old", "task_id": task["id"], "occurrence_id": "occurrence-old", "host": "dsh",
+                    "payload": {"judge_id": "judge-old", "parameters": {"host_session_id": "old-host-session"}},
+                    "created_at": db.now(), "updated_at": db.now()}
+        db.insert("host_outbox", delivery)
         claim = scheduler.claim_delivery(delivery["id"], "old-owner")
         run = {"id": db.new_id("run"), "project_id": self.project, "engine": "http", "status": "Running", "total": 2,
                "done": 1, "failed": 1, "pid": 99999999, "created_at": db.now(), "reason": "retained partial failure"}
         db.insert("runs", run)
-        flow = workflow.create(self.project, {"title": "Unresolved work", "sources": [{"id": "s1", "text": "Expected priority high"}]},
-                               idempotency_key="flow-create")["workflow_id"]
-        leased = workflow.next_task(flow, idempotency_key="flow-claim")["task"]
-        workflow.operation_intent("click", {"postcondition": {"text": "created"}}, side_effect=True, binding=leased, idempotency_key="issued-before-crash")
         dialogue_judge.init()
         db.insert("dialogue_judgements", {"id": "judge-old", "run_id": run["id"], "case_id": "case-old", "turn": 1, "input_hash": "original-hash",
                                          "frozen_input": {"answer": "original"}, "state": "leased", "attempt_id": "judge-attempt-old", "created_at": db.now()})
@@ -130,9 +128,6 @@ class RelocationTests(unittest.TestCase):
         original = event["original_rows"]
         self.assertEqual(original["runs"][0]["status"], "Running")
         self.assertEqual(original["host_outbox"][0]["token"], claim["token"])
-        self.assertEqual(original["workflow_attempts"][0]["state"], "leased")
-        self.assertEqual(original["workflow_items"][0]["state"], "leased")
-        self.assertEqual(original["workflow_operations"][0]["state"], "intended")
         self.assertEqual(original["dialogue_judgements"][0]["frozen_input"], json.dumps({"answer": "original"}))
         self.assertEqual(original["dialogue_judge_attempts"][0]["lease_token"], "old-judge-token")
         current = scheduler.get(task["id"])
@@ -183,10 +178,12 @@ class RelocationTests(unittest.TestCase):
 
     def test_journal_write_failure_changes_no_database_rows_or_runtime_files(self):
         _task, _claim, _run, runtime = self.fixture()
-        before = {table: db.rows("SELECT * FROM " + table) for table in data_runtime.TABLES}
+        present = {row["name"] for row in db.rows("SELECT name FROM sqlite_master WHERE type='table'")}
+        tables = present.intersection(data_runtime.TABLES)
+        before = {table: db.rows("SELECT * FROM " + table) for table in tables}
         with patch.object(data_runtime, "_durable_json", side_effect=OSError("injected full disk")), self.assertRaises(OSError):
             data_runtime.attach(self.root, force=True)
-        self.assertEqual({table: db.rows("SELECT * FROM " + table) for table in data_runtime.TABLES}, before)
+        self.assertEqual({table: db.rows("SELECT * FROM " + table) for table in tables}, before)
         for name, contents in runtime.items():
             self.assertEqual((self.root / ".local" / name).read_bytes(), contents)
 
@@ -240,59 +237,35 @@ class RelocationTests(unittest.TestCase):
         self.root.replace(target)
         self.assertEqual(data_runtime.attach(target), {"relocated": False})
 
-    def candidate(self):
-        flow = workflow.create(self.project, {"title": "Preserve real failure", "sources": [{"id": "s1", "text": "Priority must be high"}],
-                                              "validation": {"repetitions": 2}}, idempotency_key="candidate-create")["workflow_id"]
-
-        def submit(payload):
-            task = workflow.next_task(flow, idempotency_key=uuid.uuid4().hex)["task"]
-            workflow.submit(flow, task["id"], lease_token=task["lease_token"], attempt_id=task["attempt_id"], idempotency_key=uuid.uuid4().hex, payload=payload)
-
-        submit({"requirements": [{"id": "r1", "text": "Priority high", "source_ids": ["s1"]}]})
-        submit({"scenarios": [{"id": "sc1", "title": "Priority", "requirement_ids": ["r1"], "oracle_ids": ["o1"]}],
-                "oracles": [{"id": "o1", "kind": "api", "requirement_ids": ["r1"], "checks": {"status": 200, "json_equals": {"/priority": "high"}}}]})
-        cases = [builder.api_case(f"TC-API-00{number}", f"Priority {number}", "GET", "/priority", {"status": 200, "json_equals": {"/priority": "high"}})
-                 for number in (1, 2)]
-        submit({"cases": cases, "bindings": {"sc1": [case["id"] for case in cases]}})
-        workflow.next_task(flow, idempotency_key="queue-candidate")
-        return flow, db.one("SELECT * FROM workflow_items WHERE workflow_id=? AND phase='execute'", (flow,))
-
-    def test_partial_real_fail_enters_investigation_and_never_automatically_repeats(self):
+    def test_partial_real_fail_is_retained_without_automatically_replaying(self):
         class Crashed(BaseException):
             pass
 
-        with patch.object(runner, "spawn") as spawn, patch.object(jobs, "ensure_worker") as dispatch:
-            flow, item = self.candidate()
-            original = runner.Session.run_one
+        cases = [builder.api_case(f"TC-API-00{number}", f"Priority {number}", "GET", "/priority",
+                                  {"status": 200, "json_equals": {"/priority": "high"}}) for number in (1, 2)]
+        projects.save_cases(self.project, cases)
+        queued = runner.create(self.project, [case["id"] for case in cases])
+        original = runner.Session.run_one
 
-            def interrupted(session, case):
-                outcome = original(session, case)
-                if case["id"] == "TC-API-002":
-                    raise Crashed()
-                return outcome
+        def interrupted(session, case):
+            outcome = original(session, case)
+            if case["id"] == "TC-API-002":
+                raise Crashed()
+            return outcome
 
-            with patch.object(runner.Session, "run_one", interrupted), self.assertRaises(Crashed):
-                runner.execute(item["run_id"])
-            run = db.one("SELECT * FROM runs WHERE id=?", (item["run_id"],))
-            retained = db.one("SELECT * FROM results WHERE run_id=?", (run["id"],))
-            self.assertEqual((run["status"], run["done"], run["failed"]), ("Running", 1, 1))
-            self.assertTrue(execution_inputs.result_evidence(run, retained))
-            operation = db.one("SELECT * FROM workflow_operations WHERE item_id=?", (item["id"],))
-            spawn.reset_mock()
-            dispatch.reset_mock()
+        with patch.object(runner.Session, "run_one", interrupted), self.assertRaises(Crashed):
+            runner.execute(queued["id"])
+        run = db.one("SELECT * FROM runs WHERE id=?", (queued["id"],))
+        retained = db.one("SELECT * FROM results WHERE run_id=?", (run["id"],))
+        self.assertEqual((run["status"], run["done"], run["failed"]), ("Running", 1, 1))
+        self.assertTrue(execution_inputs.result_evidence(run, retained))
+        with patch.object(runner, "spawn") as spawn:
             data_runtime.attach(self.root, force=True)
-            investigation = workflow.next_task(flow, idempotency_key="after-relocation")["task"]
-            self.assertEqual(investigation["phase"], "investigate")
-            self.assertEqual(db.one("SELECT status FROM runs WHERE id=?", (run["id"],))["status"], "Fail")
-            self.assertEqual(db.rows("SELECT * FROM results WHERE run_id=?", (run["id"],)), [retained])
-            self.assertEqual(db.one("SELECT COUNT(*) n FROM runs")["n"], 1)
-            self.assertEqual(Handler.calls - self.before_calls, 2)
-            spawn.assert_not_called()
-            # The new host investigation lease is monitored, without replaying
-            # the original run or issuing another business request.
-            dispatch.assert_called_once()
-            with self.assertRaisesRegex(ValueError, "收据"):
-                workflow.operation_receipt({"operation_id": operation["id"], "receipt_token": operation["receipt_token"]}, {"stale": True})
+        self.assertEqual(db.one("SELECT status FROM runs WHERE id=?", (run["id"],))["status"], "Fail")
+        self.assertEqual(db.rows("SELECT * FROM results WHERE run_id=?", (run["id"],)), [retained])
+        self.assertEqual(db.one("SELECT COUNT(*) n FROM runs")["n"], 1)
+        self.assertEqual(Handler.calls - self.before_calls, 2)
+        spawn.assert_not_called()
 
     def test_schedule_paths_and_idempotent_receipts_project_the_current_data_copy(self):
         spec = {"host_session_id": "", "idempotency_key": "same-definition"}

@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
 ORIGIN = "http://127.0.0.1:8787"
 PAGES = {"runs?view=results": "results", **{name: name for name in (
-    "dashboard", "cases", "workflows", "native-assets", "conversations", "schedules",
+    "dashboard", "cases", "native-assets", "conversations", "schedules",
     "project-materials", "load-tests", "diagnostics", "data")}}
 
 def seed(root: Path) -> dict:
@@ -285,7 +285,7 @@ def project_fixtures(project: dict, read, file, report_files) -> None:
     if project["cases"]["api"]:
         for part in ("collection", "environment"):
             read(source + "/postman?part=" + part)
-    for listing in ("/cases", "/load-tests/options", "/workflows"):
+    for listing in ("/cases", "/load-tests/options"):
         read(listing + "?projects=" + pid)
 
 
@@ -308,7 +308,7 @@ def fixtures(client: TestClient) -> dict:
     for path in ("/status", "/state-revision", "/settings", "/data/status", "/summary", "/dashboard",
                  "/dashboard?current=true", "/projects", "/cases", "/runs", "/runs?limit=1&status=active",
                  "/results", "/tasks", "/engines", "/secrets", "/load-tests", "/load-tests/options",
-                 "/workflows", "/project-materials"):
+                 "/project-materials"):
         read(path)
     for task in data["/tasks"]:
         read("/tasks/" + task["id"])

@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
 
 import test_task_reports as fixtures
 
-from autoskill import db, deletion, execution_inputs, projects, reporting, runner, task_context, task_markdown, task_report_data, task_reports, workflow
+from autoskill import db, deletion, execution_inputs, projects, reporting, runner, task_context, task_markdown, task_report_data, task_reports
 from autoskill.server.app import create_app
 
 
@@ -239,27 +239,6 @@ class TaskMarkdownDeliveryTests(unittest.TestCase):
                         self.assertEqual(failed["status"], "failed")
                         self.assertEqual(failed["source_hash"], report["source_hash"])
                         self.assertNotIn("markdown", failed)
-
-    def test_a_previous_workflow_cycle_can_add_markdown_without_using_the_new_cycle(self):
-        created = workflow.create(self.pid, {"title": "Original cycle", "sources": [{"id": "source", "text": "Old expected priority"}]},
-                                  idempotency_key="create-cycle")
-        stopped = workflow.cancel(created["workflow_id"], idempotency_key="stop-cycle")
-        ready = task_reports.finish_workflow_report(stopped["test_report"]["report_id"])
-        self.assertEqual(ready["status"], "ready", ready)
-        legacy = self.legacy(ready)
-        frozen = json.loads((task_reports._folder(legacy["report_id"]) / "snapshot.json").read_bytes())
-        original = Path(legacy["excel"]).read_bytes()
-        workflow.revise(created["workflow_id"], {"title": "New cycle", "sources": [{"id": "source", "text": "New requirement"}]},
-                        idempotency_key="next-cycle")
-        with patch.object(task_report_data, "workflow_snapshot", side_effect=AssertionError("must not use the new cycle")) as capture:
-            ready = task_reports.retry(legacy["report_id"])
-        capture.assert_not_called()
-        self.assertEqual(ready["status"], "ready", ready)
-        self.assertEqual(Path(ready["excel"]).read_bytes(), original)
-        text = Path(ready["markdown"]).read_text(encoding="utf-8")
-        self.assertIn("Original cycle", text)
-        self.assertIn(frozen["cycle_id"], text)
-        self.assertNotIn("New cycle", text)
 
     def test_sessions_keep_distinct_summaries_and_deletion_removes_both_artifacts(self):
         with task_context.use_session("one"):

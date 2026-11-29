@@ -1,8 +1,7 @@
 // Map host gestures to existing application services; business state remains in Python.
-export const READ_RESOURCES = ['context', 'workflow', 'workflow.read', 'judge', 'judge.read', 'run', 'report', 'operation'];
-export const TASK_OPERATIONS = ['binding.put', 'binding.select', 'workflow.start', 'workflow.revise', 'workflow.next',
-  'workflow.submit', 'workflow.heartbeat', 'workflow.release', 'workflow.recover', 'workflow.cancel', 'workflow.resume',
-  'judge.next', 'judge.submit', 'judge.heartbeat', 'judge.release', 'run.start', 'run.cancel', 'report.retry'];
+export const READ_RESOURCES = ['context', 'judge', 'judge.read', 'run', 'report', 'operation'];
+export const TASK_OPERATIONS = ['binding.put', 'binding.select', 'judge.next', 'judge.submit', 'judge.heartbeat',
+  'judge.release', 'run.start', 'run.cancel', 'report.retry'];
 
 export function problem(code, message) {
   return Object.assign(new Error(message), { code });
@@ -36,9 +35,6 @@ const pick = (query, fields) => Object.fromEntries(fields.filter((field) => quer
 export function readRoute(resource, query, binding) {
   const pages = pick(query, ['limit', 'cursor', 'all', 'case']);
   const routes = {
-    workflow: () => queryPath('/api/workflows/' + encoded(query, binding, 'workflow_id'), pages),
-    'workflow.read': () => queryPath('/api/workflows/' + encoded(query, binding, 'workflow_id') + '/read',
-      pick(query, ['kind', 'offset', 'limit', 'head', 'text_offset', 'text_length'])),
     judge: () => '/api/judgements/' + encoded(query, binding, 'judge_id'),
     'judge.read': () => queryPath('/api/judgements/' + encoded(query, binding, 'judge_id') + '/read', pick(query, ['offset', 'length'])),
     run: () => queryPath('/api/native-runs/' + encoded(query, binding, 'run_id'), pages),
@@ -62,10 +58,6 @@ export function taskRoute(operation, payload, identity, requestId) {
   }
   if (operation === 'run.cancel') return { path: '/api/runs/' + encoded(payload, identity, 'run_id') + '/cancel', body: {} };
   if (operation === 'report.retry') return { path: '/api/task-reports/' + encoded(payload, identity, 'report_id') + '/retry', body: {} };
-  if (operation === 'workflow.start') return { path: '/api/workflows', body: { ...body, project_id: target(payload, identity, 'project_id') } };
-  if (operation.startsWith('workflow.')) {
-    return { path: '/api/workflows/' + encoded(payload, identity, 'workflow_id') + '/' + operation.split('.')[1], body };
-  }
   if (operation === 'judge.next') return { path: '/api/judgements/next', body };
   if (operation.startsWith('judge.')) return { path: '/api/judgements/' + encoded(payload, identity, 'judge_id') + '/' + operation.split('.')[1], body };
   throw problem('validation_error', '没有这个任务操作');
@@ -95,8 +87,6 @@ export function receiptQuery(saved) {
   const { operation, identity, payload, request_id: key } = saved;
   const base = { host: 'dsh', host_session_id: identity.host_session_id, key };
   if (operation.startsWith('binding.')) return { ...base, kind: 'binding' };
-  if (operation.startsWith('workflow.')) return { ...base, kind: 'workflow',
-    scope: operation === 'workflow.start' ? 'workflow-create:' + identity.project_id : identity.workflow_id };
   if (operation === 'judge.next') return { ...base, kind: 'judge', scope: 'judge-claim:' + (payload.owner || identity.task_session_id || 'local') };
   if (operation.startsWith('judge.')) return { ...base, kind: 'judge',
     scope: (operation === 'judge.submit' ? 'judge-submit:' : 'judge-control:') + target(payload, identity, 'judge_id') };

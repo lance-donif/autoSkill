@@ -51,7 +51,6 @@ SCENARIOS = (
     Scenario("project-materials", "项目资料", "project-materials"),
     Scenario("native-assets", "原生资产", "native-assets"),
     Scenario("native-runs", "原生执行记录", "native-runs?range=all"),
-    Scenario("workflows", "需求与工作流", "workflows?projects=stock-room"),
     Scenario("case-plans", "测试用例表", "case-plans?projects=stock-room"),
     Scenario("conversations", "多轮对话", "conversations"),
     Scenario("diagnostics", "运行诊断", "diagnostics"),

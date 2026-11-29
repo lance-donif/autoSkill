@@ -145,8 +145,8 @@ def _clean(spec: dict, *, previous: dict | None = None) -> dict:
     if not title:
         raise ValueError("任务名称不能为空")
     kind = spec.get("kind", "replay")
-    if kind not in ("replay", "native", "maintenance"):
-        raise ValueError("任务类型需要是 replay、native 或 maintenance")
+    if kind not in ("replay", "native"):
+        raise ValueError("任务类型需要是 replay 或 native")
     engine = spec.get("engine") or ("playwright" if kind == "replay" else "native")
     if kind == "replay" and engine not in runner.ENGINES:
         raise ValueError("回放引擎只能是 playwright 或 selenium")
@@ -159,8 +159,6 @@ def _clean(spec: dict, *, previous: dict | None = None) -> dict:
             raise ValueError("这些用例不存在或已归档：" + "、".join(missing))
     if kind == "native" and not spec.get("asset_id"):
         raise ValueError("原生任务需要 asset_id")
-    if kind == "maintenance" and not spec.get("workflow_id"):
-        raise ValueError("AI 维护任务需要 workflow_id")
     rule = spec.get("rule")
     if not isinstance(rule, dict):
         raise ValueError("缺少执行规则")
@@ -176,7 +174,7 @@ def _clean(spec: dict, *, previous: dict | None = None) -> dict:
     environment_id, account_id = _resolve_task_context(spec["project_id"], spec, previous=previous)
     return {"title": title, "engine": engine, "project_id": spec["project_id"], "case_ids": case_ids, "rule": rule,
             "kind": kind, "asset_id": spec.get("asset_id", ""), "parameters": parameters,
-            "workflow_id": spec.get("workflow_id", ""), "host": spec.get("host") or "generic", "host_session_id": spec.get("host_session_id") or "", "overlap": overlap,
+            "workflow_id": "", "host": spec.get("host") or "generic", "host_session_id": spec.get("host_session_id") or "", "overlap": overlap,
             "session_id": spec.get("session_id", task_context.session_id()) or "", "plan_path": _plan_path(spec),
             "headed": None if headed is None else int(headed),
             "environment_id": environment_id, "account_id": account_id}
@@ -393,22 +391,6 @@ def _prepare(task: dict, trigger: str) -> dict:
                 "created_at": stamp, "finished_at": stamp}
 
 
-def _maintenance(conn, task: dict, occurrence_id: str) -> dict:
-    stamp, delivery_id = db.now(), db.new_id("delivery")
-    cycle = None
-    if task["workflow_id"] and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_runtime'").fetchone():
-        flow = conn.execute("SELECT cycle_id FROM workflow_runtime WHERE id=?", (task["workflow_id"],)).fetchone()
-        cycle = flow["cycle_id"] if flow else None
-    payload = {"project_id": task["project_id"], "workflow_id": task["workflow_id"], "task_id": task["id"],
-               "cycle_id": cycle,
-               "occurrence_id": occurrence_id, "schedule_revision": task["revision"],
-               "session_id": task["session_id"] or occurrence_id, "parameters": {**task["parameters"], "host_session_id": task["host_session_id"]}}
-    delivery = {"id": delivery_id, "task_id": task["id"], "occurrence_id": occurrence_id,
-                "host": task["host"], "payload": payload, "state": "pending", "created_at": stamp, "updated_at": stamp}
-    _insert(conn, "host_outbox", delivery)
-    return {**delivery, "status": "awaiting_host"}
-
-
 def _check_revision(conn, task: dict) -> None:
     if not conn.execute("SELECT 1 FROM tasks WHERE id = ? AND revision = ?", (task["id"], task["revision"])).fetchone():
         raise ValueError("定时任务已被其他会话修改，请读取最新版本后重试")
@@ -416,6 +398,8 @@ def _check_revision(conn, task: dict) -> None:
 
 def fire(task: dict, trigger: str = "schedule", idempotency_key: str | None = None) -> dict:
     """Queue an immediate occurrence; retrying the same request returns its durable receipt."""
+    if task["kind"] == "maintenance":
+        raise ValueError("工作流定时任务已停用")
     key = idempotency_key or ""
     scope, digest = "fire:" + task["id"], _payload_hash({"trigger": trigger})
     with named_lock("schedule-occurrence", task["id"]), db.connect() as conn:
@@ -423,20 +407,18 @@ def fire(task: dict, trigger: str = "schedule", idempotency_key: str | None = No
         if receipt:
             return receipt
         _check_revision(conn, task)
-        prepared = None if task["kind"] == "maintenance" else _prepare(task, trigger)
+        prepared = _prepare(task, trigger)
         conn.execute("BEGIN IMMEDIATE")
         receipt = _receipt(conn, scope, key, digest)
         if receipt:
             return receipt
         _check_revision(conn, task)
         occurrence_id = db.new_id("occurrence")
-        result = _maintenance(conn, task, occurrence_id) if prepared is None else runner.enqueue(prepared, connection=conn)
-        maintenance = prepared is None
+        result = runner.enqueue(prepared, connection=conn)
         _insert(conn, "schedule_occurrences", {"id": occurrence_id, "task_id": task["id"], "revision": task["revision"],
-                "due_at": "manual:" + occurrence_id, "status": "awaiting_host" if maintenance else result["status"],
-                "run_id": None if maintenance else result["id"], "delivery_id": result["id"] if maintenance else None, "created_at": db.now()})
-        if not maintenance:
-            conn.execute("UPDATE tasks SET last_run_id = ? WHERE id = ?", (result["id"], task["id"]))
+                "due_at": "manual:" + occurrence_id, "status": result["status"],
+                "run_id": result["id"], "created_at": db.now()})
+        conn.execute("UPDATE tasks SET last_run_id = ? WHERE id = ?", (result["id"], task["id"]))
         _remember(conn, scope, key, digest, result)
     return result
 
@@ -448,8 +430,6 @@ def run_now(task_id: str, idempotency_key: str | None = None) -> dict:
 def _busy(conn, task: dict) -> bool:
     if task["overlap"] != "skip":
         return False
-    if task["kind"] == "maintenance":
-        return bool(conn.execute("SELECT 1 FROM host_outbox WHERE task_id = ? AND state != 'delivered'", (task["id"],)).fetchone())
     return bool(conn.execute("SELECT 1 FROM runs WHERE task_id = ? AND status IN ('Queued', 'Running')", (task["id"],)).fetchone())
 
 
@@ -460,7 +440,7 @@ def _claim_occurrence(task: dict, now: datetime.datetime) -> dict | None:
     with named_lock("schedule-occurrence", task["id"]), db.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         prepared = None
-        if task["kind"] != "maintenance" and not _busy(conn, task):
+        if not _busy(conn, task):
             # Another tick may have already advanced this occurrence while we waited.
             if not conn.execute("SELECT 1 FROM tasks WHERE id = ? AND next_due = ? AND revision = ? AND enabled = 1",
                                 (task["id"], task["next_due"], task["revision"])).fetchone():
@@ -477,10 +457,6 @@ def _claim_occurrence(task: dict, now: datetime.datetime) -> dict | None:
         if _busy(conn, task):
             _insert(conn, "schedule_occurrences", {**occurrence, "status": "skipped", "reason": "前次执行仍未结束，按重叠策略跳过"})
             return None
-        if task["kind"] == "maintenance":
-            result = _maintenance(conn, task, occurrence["id"])
-            _insert(conn, "schedule_occurrences", {**occurrence, "status": "awaiting_host", "delivery_id": result["id"]})
-            return None
         result = runner.enqueue(prepared, connection=conn)
         _insert(conn, "schedule_occurrences", {**occurrence, "status": result["status"], "run_id": result["id"]})
         conn.execute("UPDATE tasks SET last_run_id = ? WHERE id = ?", (result["id"], task["id"]))
@@ -491,7 +467,7 @@ def tick(now: datetime.datetime | None = None) -> list[dict]:
     """Freeze inputs outside SQLite, then enqueue and advance the clock in one transaction."""
     now = now or datetime.datetime.now(UTC)
     started = []
-    for row in db.rows("SELECT * FROM tasks WHERE enabled = 1 AND next_due IS NOT NULL AND next_due <= ?", (_stamp(now),)):
+    for row in db.rows("SELECT * FROM tasks WHERE enabled = 1 AND kind != 'maintenance' AND next_due <= ?", (_stamp(now),)):
         task = view(row, include_state=False)
         result = _claim_occurrence(task, now)
         if result and result["status"] == "Queued":

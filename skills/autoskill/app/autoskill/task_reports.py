@@ -33,14 +33,16 @@ def _base(kind: str, task_id: str, report_id: str, project_id: str | None = None
 
 def workflow_report_id(workflow_id: str, cycle_id: str, *, connection=None, generation: int | None = None) -> str:
     """Address the current report head, or a frozen generation independent of later resumes."""
-    from . import workflow_state
-
+    if generation is None and connection is None:
+        with db.connect() as current:
+            return workflow_report_id(workflow_id, cycle_id, connection=current)
     if generation is None:
-        if connection is None:
-            with db.connect() as current:
-                generation = workflow_state.report_generation(current, workflow_id, cycle_id)
-        else:
-            generation = workflow_state.report_generation(connection, workflow_id, cycle_id)
+        generation = 0
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_report_heads'").fetchone():
+            saved = connection.execute("SELECT generation FROM workflow_report_heads WHERE workflow_id=? AND cycle_id=?",
+                                       (workflow_id, cycle_id)).fetchone()
+            if saved:
+                generation = saved["generation"]
     if type(generation) is not int or generation < 0:
         raise ValueError("工作流报告代次必须为非负整数")
     identity = [workflow_id, cycle_id] if generation == 0 else [workflow_id, cycle_id, generation]
@@ -559,100 +561,6 @@ def for_run(run_id: str, *, retry: bool = False) -> dict:
         return result
 
 
-def _workflow_ready(flow: dict) -> bool:
-    tasks = db.rows("SELECT state, run_id FROM workflow_items WHERE workflow_id = ? AND cycle_id = ?", (flow["id"], flow["cycle_id"]))
-    if flow["lifecycle"] != "cancelled" and any(item["state"] in ("ready", "leased", "publishing", "waiting_execution", "recovering") for item in tasks):
-        return False
-    return all(not item["run_id"] or not db.one("SELECT id FROM runs WHERE id = ? AND status NOT IN ('Pass','Fail','Blocked','Cancelled')", (item["run_id"],)) for item in tasks)
-
-
-def prepare_workflow(workflow_id: str, *, cancelled_boundary: bool = False) -> dict:
-    """Freeze a completed cycle before returning to a caller or starting a new cycle."""
-    from . import workflow_state
-
-    flow = workflow_state.workflow(workflow_id)
-    with project_lock(flow["project_id"]):
-        flow = workflow_state.workflow(workflow_id)
-        with db.connect() as connection:
-            report_generation = workflow_state.report_generation(connection, workflow_id, flow["cycle_id"])
-        base = {**_base("workflow", workflow_id, workflow_report_id(workflow_id, flow["cycle_id"], generation=report_generation), flow["project_id"]),
-                "cycle_id": flow["cycle_id"], "report_generation": report_generation}
-        boundary = cancelled_boundary and flow["lifecycle"] == "cancelled"
-        if not boundary and not _workflow_ready(flow):
-            return {**base, "status": "pending", "reason": "本周期尚未结束，保留各次运行报告，周期完成后汇总", "retryable": False}
-        with named_lock("test-report", base["report_id"]):
-            report_locations.bind(base["report_id"], flow["project_id"])
-            saved = _saved(base["report_id"])
-            if saved:
-                return _validate(saved)
-            try:
-                snapshot = task_report_data.workflow_snapshot(flow, report_generation=report_generation, cancelled_boundary=boundary)
-                digest = execution_inputs.content_hash(snapshot)
-                execution_inputs.write_json(_folder(base["report_id"]) / "snapshot.json", snapshot)
-                receipt = {**base, "status": "generating", "generation": flow["revision"], "source_hash": digest,
-                           "snapshot_required": True, "updated_at": db.now(), "retryable": False}
-                execution_inputs.write_json(_folder(base["report_id"]) / "receipt.json", receipt)
-                return receipt
-            except Exception as error:  # noqa: BLE001  # Capture failures are durable and require an explicit user retry.
-                return _persist_failure(base, error, flow["revision"])
-
-
-def finish_workflow_report(report_id: str) -> dict:
-    """Render a prepared cycle once, outside the project lock; failures never auto-retry."""
-    with named_lock("test-report", report_id):
-        saved = _saved(report_id)
-        if not saved:
-            return peek(report_id)
-        if saved.get("status") != "generating":
-            return _validate(saved)
-        if saved.get("render_owner_identity"):
-            return fail_interrupted_export(report_id)
-        from . import runtime_identity
-
-        base = {**_base("workflow", saved["task_id"], report_id, saved.get("project_id")),
-                "render_owner_identity": runtime_identity.current(), "render_started_at": db.now()}
-        try:
-            execution_inputs.write_json(_folder(report_id) / "receipt.json", {**saved, **base})
-            snapshot = _snapshot(base, saved)
-            if snapshot is None:
-                raise ValueError("工作流报告冻结快照缺失，不能用当前周期替代")
-            return _validate(_render(base, snapshot, saved["generation"], _retained_artifacts(saved, saved.get("source_hash"))))
-        except Exception as error:  # noqa: BLE001  # Preserve failed first generation for manual retry.
-            return _persist_failure({**base, "source_hash": saved.get("source_hash"), "snapshot_required": True}, error, saved["generation"])
-
-
-def fail_interrupted_export(report_id: str) -> dict:
-    """An abandoned rendering attempt requires manual retry, including after worker restart."""
-    from . import runner, runtime_identity
-
-    def abandoned(receipt):
-        owner = (receipt or {}).get("render_owner_identity")
-        return bool(receipt and receipt.get("status") == "generating" and owner
-                    and not (runtime_identity.owns(owner.get("pid"), owner) and runner.process_alive(owner.get("pid"))))
-
-    saved = _saved(report_id)
-    if not abandoned(saved):
-        return _validate(saved) if saved else peek(report_id)
-    with named_lock("test-report", report_id):
-        saved = _saved(report_id)
-        if not abandoned(saved):
-            return _validate(saved) if saved else peek(report_id)
-        base = {**_base("workflow", saved["task_id"], report_id, saved.get("project_id")), "source_hash": saved.get("source_hash"),
-                "snapshot_required": True, "render_owner_identity": saved["render_owner_identity"], "render_started_at": saved.get("render_started_at")}
-        return _persist_failure(base, RuntimeError("报告导出进程已中断，请手动重试；原执行不会重跑"), saved["generation"])
-
-
-def for_workflow(workflow_id: str, *, retry: bool = False) -> dict:
-    receipt = prepare_workflow(workflow_id)
-    if receipt["status"] == "generating":
-        return finish_workflow_report(receipt["report_id"])
-    if retry and receipt["status"] not in ("pending", "skipped"):
-        saved = _saved(receipt["report_id"])
-        base = _base("workflow", workflow_id, receipt["report_id"], saved.get("project_id"))
-        return _ensure(base, saved["generation"], lambda: _snapshot(base, saved), True)
-    return receipt
-
-
 def for_recording(project_id: str, recording: dict, cases: list[dict]) -> dict:
     """Freeze the just-saved definitions, not another task's latest replay results."""
     identity = task_report_data.recording_identity(project_id, recording, cases)
@@ -678,16 +586,10 @@ def retry(report_id: str) -> dict:
                 **{key: saved[key] for key in ("delivery_excel", "delivery_head", "initial_excel", "requirement") if key in saved}}
         return _ensure(base, saved["generation"], lambda: _snapshot(base, saved), True)
     if saved["kind"] == "workflow":
-        from . import workflow_state
-
-        flow = workflow_state.workflow(saved["task_id"])
-        if (_folder(report_id) / "snapshot.json").is_file():
-            base = _base(saved["kind"], saved["task_id"], report_id, saved.get("project_id"))
-            return _ensure(base, saved["generation"], lambda: _snapshot(base, saved), True)
-        expected = workflow_report_id(flow["id"], flow["cycle_id"])
-        if expected != report_id:
-            raise ValueError("工作流已开始新报告代次或新周期；请读取当前报告，不能用当前数据补写已缺失的历史快照")
-        return for_workflow(saved["task_id"], retry=True)
+        if not (_folder(report_id) / "snapshot.json").is_file():
+            raise ValueError("缺少该工作流报告的原始快照")
+        base = _base(saved["kind"], saved["task_id"], report_id, saved.get("project_id"))
+        return _ensure(base, saved["generation"], lambda: _snapshot(base, saved), True)
     snapshot_file = _folder(report_id) / "snapshot.json"
     base = _base(saved["kind"], saved["task_id"], report_id, saved.get("project_id"))
     def capture():

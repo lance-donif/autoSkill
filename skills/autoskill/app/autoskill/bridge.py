@@ -84,15 +84,13 @@ def service() -> tuple[int | None, str]:
 
 def forward(port: int, argv: list[str], stdin_text: str | None = None, *, caller_cwd: str | None = None, attachments: list | None = None) -> dict:
     """Ask the service to run the command. Returns {exit, stdout, stderr}."""
-    from .workflow import selected_binding_token
-
     identity = current_session_id()
     # A dashboard started before the upgrade may ignore the new JSON field but still forward argv.
     forwarded = list(argv)
     while forwarded and (forwarded[0] == "--session" or forwarded[0].startswith("--session=")):
         forwarded = forwarded[2:] if forwarded[0] == "--session" else forwarded[1:]
     body = {"argv": ["--session=" + (identity or ""), *forwarded], "stdin": stdin_text, "msys_root": os.environ.get("AUTOSKILL_MSYS_ROOT"),
-            "headed": os.environ.get("AUTOSKILL_HEADED"), "session_id": identity, "workflow_binding": selected_binding_token()}
+            "headed": os.environ.get("AUTOSKILL_HEADED"), "session_id": identity}
     body.update(host=os.environ.get("AUTOSKILL_HOST") or "generic", host_session_id=os.environ.get("AUTOSKILL_HOST_SESSION_ID", ""))
     if caller_cwd is not None:
         body["caller_cwd"] = caller_cwd
@@ -147,16 +145,13 @@ def check(argv: list[str]) -> None:
 
 def execute(argv: list[str], stdin_text: str | None = None, msys_root: str | None = None, headed: str | bool | None = None,
             session_id: str | None = None, case_skill: str | None = None, caller_cwd: str | None = None, attachments: list | None = None,
-            workflow_binding: str | None = None, host: str = "generic", host_session_id: str = "") -> dict:
+            host: str = "generic", host_session_id: str = "") -> dict:
     """Server side: run one autoskill command in its own process and return what it printed."""
     check(argv)
     if session_id is not None and not isinstance(session_id, str):
         raise ValueError("会话标识需要是文字")
     extra = {"AUTOSKILL_BRIDGE": "off", "AUTOSKILL_WORKSPACE": str(paths.workspace()), "AUTOSKILL_SESSION": session_id or "",
              "AUTOSKILL_BRIDGE_OUTPUT_ROOT": str(paths.workspace().resolve())}
-    if workflow_binding is not None and not isinstance(workflow_binding, str):
-        raise ValueError("工作流绑定需要是文字")
-    extra["AUTOSKILL_WORKFLOW_BINDING"] = workflow_binding or ""
     if not isinstance(host, str) or not host or not isinstance(host_session_id, str):
         raise ValueError("宿主与宿主会话标识需要是文字")
     extra.update(AUTOSKILL_HOST=host, AUTOSKILL_HOST_SESSION_ID=host_session_id)

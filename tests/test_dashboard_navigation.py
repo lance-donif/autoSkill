@@ -122,10 +122,9 @@ class NavigationDashboardTests(DashboardWorkspace):
                     expect(active).to_have_attribute("data-page", route)
                 else:
                     expect(active).to_have_count(0)
-        for route in ("workflows", "schedules"):
-            self.open(route + "?" + query)
-            expect(self.page.get_by_role("button", name="筛选项目", exact=True)).to_be_visible()
-            expect(self.page.get_by_role("button", name="筛选时间范围", exact=True)).to_have_count(0)
+        self.open("schedules?" + query)
+        expect(self.page.get_by_role("button", name="筛选项目", exact=True)).to_be_visible()
+        expect(self.page.get_by_role("button", name="筛选时间范围", exact=True)).to_have_count(0)
         self.open('case-plans?' + query)
         expect(self.page.locator('#scope')).to_be_hidden()
         options = self.page.locator('.case-plan-options > summary')

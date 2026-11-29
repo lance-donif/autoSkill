@@ -32,14 +32,14 @@ function application(state, url, body) {
   if (url.pathname === '/api/host/requests') return state.receipt;
   if (url.pathname === '/api/execution-requests') return body ? { ...state.execution, scope: body.scope, idempotency_key: body.idempotency_key } : state.execution;
   if (url.pathname === '/api/host/bindings') return { binding: { id: 'new', ...body }, selection: { binding_id: null, revision: 0 } };
-  if (url.pathname.startsWith('/api/workflows/')) return state.workflow;
+  if (url.pathname === '/api/judgements/next') return state.judge;
   return { ok: true };
 }
 
 async function fixture(t, options = {}) {
   const workspace = await mkdtemp(join(tmpdir(), 'autoskill host backend-'));
   const state = { requests: [], receipt: { state: 'completed', response: { task: { id: 'leased-item' } } },
-    workflow: { task: { id: 'leased-item' } }, execution: { state: 'accepted', request_id: 'execution-1', run_id: 'run-1', run: { id: 'run-1', status: 'Queued' } } };
+    judge: { task: { id: 'leased-item' } }, execution: { state: 'accepted', request_id: 'execution-1', run_id: 'run-1', run: { id: 'run-1', status: 'Queued' } } };
   const server = createServer((request, response) => {
     void (async () => {
       const body = await bodyOf(request);
@@ -114,19 +114,19 @@ test('lost enqueue response is recovered by GET and never reenqueued', async (t)
   assert.equal(writes(state, '/api/execution-requests').length, 1);
 });
 
-test('unknown workflow claim queries its original receipt scope without another next', async (t) => {
+test('unknown judge claim queries its original receipt scope without another next', async (t) => {
   let lost = false;
   const { service, state } = await fixture(t, { fetch: async (url, options) => {
     const response = await fetch(url, options);
     if (!lost && options.method === 'POST') { lost = true; await response.arrayBuffer(); throw new Error('lost'); }
     return response;
   } });
-  const args = { operation: 'workflow.next', request_id: 'claim', payload: {} };
+  const args = { operation: 'judge.next', request_id: 'claim', payload: {} };
   assert.equal((await service.task(agent('A'), args)).request_state, 'unknown');
   assert.equal((await service.task(agent('A'), args)).data.task.id, 'leased-item');
   const lookup = state.requests.find((request) => request.path === '/api/host/requests');
-  assert.deepEqual(lookup.query, { host: 'dsh', host_session_id: 'A', key: 'claim', kind: 'workflow', scope: 'wf:A' });
-  assert.equal(writes(state, '/api/workflows/wf%3AA/next').length, 1);
+  assert.deepEqual(lookup.query, { host: 'dsh', host_session_id: 'A', key: 'claim', kind: 'judge', scope: 'judge-claim:任务:A' });
+  assert.equal(writes(state, '/api/judgements/next').length, 1);
 });
 
 test('a deleted or missing accepted run is reported without recreating its request', async (t) => {

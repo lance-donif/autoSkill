@@ -12,7 +12,6 @@ const PAGES = {
   'project-materials': () => import('./pages/project-materials.js'),
   'native-assets': () => import('./pages/native-assets.js'),
   'native-runs': () => import('./pages/native-runs.js'),
-  workflows: () => import('./pages/workflows.js'),
   'case-plans': () => import('./pages/case-plans.js'),
   conversations: () => import('./pages/conversations.js'),
   diagnostics: () => import('./pages/diagnostics.js'),

@@ -192,12 +192,3 @@ class ResultsUxTests(unittest.TestCase):
         expect(receipt).to_contain_text("API-1：缺少登录凭据")
         expect(self.page.get_by_role("button", name="按本次候选版本再次验证", exact=True)).to_have_count(0)
         self.assertEqual(self.post_count, 0)
-
-    def test_workflow_result_returns_to_its_task_without_detached_rerun(self):
-        self.run['workflow_id'] = 'workflow-original'
-        self.run['publication'] = {'candidate_id': 'candidate-local'}
-        self.open()
-        expect(self.failed_case().get_by_role('link', name='返回原测试任务', exact=True)).to_have_attribute('href', '#/workflows/workflow-original')
-        expect(self.page.get_by_role('button', name='按本次候选版本再次验证', exact=True)).to_have_count(0)
-        expect(self.page.get_by_role('button', name='按当前用例重新运行', exact=True)).to_have_count(0)
-        self.assertEqual(self.post_count, 0)

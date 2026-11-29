@@ -1,13 +1,18 @@
 """Response schema field definitions are not credential values or substitutes for business checks."""
 import copy
 import json
+import os
+import sys
+import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
 
-import test_workflow as fixture
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skills/autoskill/app'))
 
-from autoskill import builder, db, execution_inputs, projects, runner, secrets, workflow
+from autoskill import builder, candidate_publication, db, execution_inputs, projects, runner, secrets
 from autoskill.core import store
 
 TOKEN_SCHEMA = {"type": "object", "required": ["token"], "properties": {"token": {"type": "string", "minLength": 1}}}
@@ -49,13 +54,16 @@ class LoginChain(BaseHTTPRequestHandler):
 
 
 class SchemaCredentialTests(unittest.TestCase):
-    setUp = fixture.WorkflowTests.setUp
-    tearDownClass = classmethod(fixture.WorkflowTests.tearDownClass.__func__)
-    key = fixture.WorkflowTests.key
-    create = fixture.WorkflowTests.create
-    claim = fixture.WorkflowTests.claim
-    submit = fixture.WorkflowTests.submit
-    to_materialize = fixture.WorkflowTests.to_materialize
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, {"AUTOSKILL_WORKSPACE": directory, "AUTOSKILL_HEADED": "0"}))
+        self.project = projects.create("凭据和响应校验", f"http://127.0.0.1:{self.server.server_port}")["id"]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.server_thread.join(timeout=3)
 
     @classmethod
     def setUpClass(cls):
@@ -97,19 +105,12 @@ class SchemaCredentialTests(unittest.TestCase):
                                 {"status": 200, "json_equals": {"/value": "{{payload}}"}}, headers=auth, depends_on=[create["id"]])
         delete = builder.api_case("TC-API-005", "清理本次记录", "DELETE", "/items/{{id}}", {"status": 204}, headers=auth, depends_on=[read["id"]])
         cases = [login, create, price, read, delete]
-        identity = self.create(validation={"inputs": {"payload": payload}})
-        self.submit(identity, self.claim(identity), {"requirements": [{"id": "r1", "text": "登录可造数读回清理；记录计价应为100。", "source_ids": ["s1"]}]})
-        self.submit(identity, self.claim(identity), {
-            "scenarios": [{"id": "s" + case["id"], "title": case["title"], "requirement_ids": ["r1"], "oracle_ids": ["o" + case["id"]]} for case in cases],
-            "oracles": [{"id": "o" + case["id"], "kind": "api", "requirement_ids": ["r1"], "checks": case["assertions"]} for case in cases]})
-        self.submit(identity, self.claim(identity), {"cases": cases, "bindings": {"s" + case["id"]: [case["id"]] for case in cases}})
-        self.assertIsNone(self.claim(identity))
-        item = next(item for item in workflow.status(identity)["items"] if item["phase"] == "execute")
+        staged = candidate_publication.stage(self.project, cases, {}, {"origin": "fixture"})
         before = len(self.server.requests)
-        run = runner.execute(item["run_id"])
+        queued = candidate_publication.queue(staged["id"], inputs={"payload": payload}, api_only=True, start=False)
+        run = runner.execute(queued["run_id"])
         self.assertEqual((run["status"], run["passed"], run["failed"]), ("Fail", 4, 1))
-        task = self.claim(identity)
-        receipt = task["publication_receipt"]
+        receipt = candidate_publication.receipt(run["id"])
         self.assertTrue(receipt["complete"])
         self.assertEqual(set(receipt["published_ids"]), {case["id"] for case in (login, create, read, delete)})
         self.assertEqual(set(receipt["unpublished"]), {price["id"]})
@@ -123,23 +124,6 @@ class SchemaCredentialTests(unittest.TestCase):
         self.assertIn("100", failed["reason"])
         self.assertIn("101", failed["reason"])
         self.assertTrue(execution_inputs.result_evidence(run, failed, frozen[price["id"]]))
-
-    def test_invalid_api_oracles_are_rejected_at_materialize_with_case_location(self):
-        for assertions in ({"status": 200, "schema": True}, {"status": 200, "schema": {"type": "object"}}):
-            with self.subTest(assertions=assertions):
-                identity = self.create()
-                task = self.to_materialize(identity, rules=assertions)
-                case = builder.api_case("API-NEEDS-CHECK", "需要业务检查", "GET", "/items", assertions)
-                with self.assertRaises(workflow.WorkflowError) as caught:
-                    self.submit(identity, task, {"cases": [case], "bindings": {"sc1": [case["id"]]}})
-                self.assertEqual(caught.exception.details["case_id"], case["id"])
-                self.assertEqual(caught.exception.details["field"], "assertions")
-                self.assertIn(case["id"] + ".assertions", str(caught.exception))
-                self.assertIn("重新提交当前 materialize", str(caught.exception))
-                self.assertEqual(db.rows("SELECT id FROM runs WHERE session_id = ?", (identity,)), [])
-                current = workflow.status(identity)
-                self.assertFalse(any(item["phase"] == "execute" for item in current["items"]))
-                self.assertEqual(next(item for item in current["items"] if item["id"] == task["id"])["state"], "leased")
 
 
 if __name__ == "__main__":

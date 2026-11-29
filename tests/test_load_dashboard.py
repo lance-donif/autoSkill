@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "skills/autoskill/app"
 sys.path.insert(0, str(APP))
 
-from autoskill import builder, db, paths, projects, runtime_identity, sessions, task_report_data, workflow
+from autoskill import builder, db, paths, projects, runtime_identity, sessions, task_report_data
 from autoskill.server import jobs, scheduler
 
 
@@ -160,19 +160,10 @@ class DashboardWorkspace(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait(timeout=5)
-        # Release fixture-owned host leases so the independent worker can retire.
+        # Pause fixture-owned schedules so the independent worker can retire.
         for task in scheduler.list_all():
             if task["enabled"]:
                 scheduler.update(task["id"], {"enabled": False})
-        if db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_items'"):
-            leases = db.rows("SELECT i.id,i.workflow_id,a.id AS attempt_id,a.lease_token,a.checkpoint FROM workflow_items i "
-                             "JOIN workflow_attempts a ON a.id=i.attempt_id JOIN workflow_runtime f ON f.id=i.workflow_id "
-                             "WHERE i.state='leased' AND f.lifecycle='active'")
-            for lease in leases:
-                with contextlib.suppress(workflow.WorkflowError):
-                    workflow.release(lease["workflow_id"], lease["id"], lease_token=lease["lease_token"],
-                                     attempt_id=lease["attempt_id"], idempotency_key=uuid.uuid4().hex,
-                                     checkpoint=json.loads(lease["checkpoint"]))
         for run in db.rows("SELECT id FROM runs WHERE status IN ('Queued','Running')"):
             jobs.cancel(run["id"])
         deadline = time.monotonic() + 20

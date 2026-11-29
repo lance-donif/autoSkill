@@ -25,7 +25,8 @@ class ScheduleTransactions(unittest.TestCase):
         self.env = patch.dict(os.environ, {"AUTOSKILL_WORKSPACE": self.tmp.name, "AUTOSKILL_HEADED": "0"})
         self.env.start()
         self.pid = projects.create("定时任务验证", "http://127.0.0.1:9", project_id="scheduled")["id"]
-        self.spec = {"project_id": self.pid, "title": "每日维护", "kind": "maintenance", "workflow_id": "workflow-a", "host": "dsh",
+        projects.save_cases(self.pid, [builder.api_case("PING", "状态", "GET", "/status", {"status": 200})])
+        self.spec = {"project_id": self.pid, "title": "每日巡检", "kind": "replay", "case_ids": ["PING"], "host": "dsh",
                      "rule": {"kind": "interval", "minutes": 5}}
 
     def tearDown(self):
@@ -74,14 +75,15 @@ class ScheduleTransactions(unittest.TestCase):
                     self.assertEqual([row["due_at"] for row in db.rows("SELECT due_at FROM schedule_occurrences WHERE task_id=?", (task["id"],))], [task["next_due"]])
                     scheduler.set_enabled(task["id"], False)
 
-    def test_one_clock_creates_one_outbox_and_delivery_is_not_business_completion(self):
-        task = scheduler.create(self.spec)
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            list(pool.map(lambda _: scheduler.tick(self.later()), range(2)))
-        deliveries = scheduler.pending_deliveries()
-        self.assertEqual(deliveries["total"], 1)
-        item = deliveries["items"][0]
-        self.assertEqual(item["payload"]["workflow_id"], "workflow-a")
+    def outbox(self, *, host="dsh", host_session=""):
+        delivery = {"id": db.new_id("delivery"), "task_id": "judge-run", "occurrence_id": db.new_id("judge"),
+                    "host": host, "payload": {"judge_id": "review", "parameters": {"host_session_id": host_session}},
+                    "state": "pending", "created_at": db.now(), "updated_at": db.now()}
+        db.insert("host_outbox", delivery)
+        return delivery
+
+    def test_delivery_cannot_be_claimed_twice_and_has_no_business_result(self):
+        item = self.outbox()
         first = scheduler.claim_delivery(item["id"], "host-one")
         competitor = scheduler.claim_delivery(item["id"], "host-two")
         self.assertEqual(competitor["token"], "")
@@ -89,14 +91,10 @@ class ScheduleTransactions(unittest.TestCase):
         ack = scheduler.ack_delivery(item["id"], first["token"], receipt)
         self.assertEqual(ack["state"], "delivered")
         self.assertEqual(scheduler.ack_delivery(item["id"], first["token"], receipt), ack)
-        occurrence = db.one("SELECT * FROM schedule_occurrences WHERE task_id = ?", (task["id"],))
-        self.assertEqual(occurrence["status"], "host_delivered")
-        self.assertIsNone(occurrence["run_id"])
+        self.assertEqual(db.rows("SELECT * FROM runs"), [])
 
     def test_expired_side_effect_delivery_is_unknown_and_requires_recovery(self):
-        scheduler.create(self.spec)
-        scheduler.tick(self.later())
-        item = scheduler.pending_deliveries()["items"][0]
+        item = self.outbox()
         scheduler.claim_delivery(item["id"], "crashed-host")
         db.update("host_outbox", item["id"], {"lease_until": "2000-01-01T00:00:00+00:00"})
         uncertain = scheduler.claim_delivery(item["id"], "replacement-host")
@@ -109,9 +107,7 @@ class ScheduleTransactions(unittest.TestCase):
         self.assertEqual(scheduler.claim_delivery(item["id"], "replacement-host")["attempts"], 2)
 
     def test_pre_dispatch_failure_releases_only_the_current_claim(self):
-        scheduler.create(self.spec)
-        scheduler.tick(self.later())
-        item = scheduler.pending_deliveries()["items"][0]
+        item = self.outbox()
         claim = scheduler.claim_delivery(item["id"], "host-one")
         with self.assertRaises(ValueError):
             scheduler.release_delivery(item["id"], "wrong-token", "准备会话失败")
@@ -164,7 +160,7 @@ class ScheduleTransactions(unittest.TestCase):
         rows = db.rows("SELECT * FROM schedule_occurrences ORDER BY created_at")
         self.assertEqual(len(rows), 2)
         self.assertIn("skipped", {row["status"] for row in rows})
-        self.assertEqual(scheduler.pending_deliveries()["total"], 1)
+        self.assertEqual(db.one("SELECT COUNT(*) n FROM runs")["n"], 1)
 
     def test_competing_ticks_and_retried_manual_requests_freeze_only_enqueued_runs(self):
         case = builder.api_case("PING", "本机回放", "GET", "/ping", {"status": 200})
@@ -214,7 +210,7 @@ class ScheduleTransactions(unittest.TestCase):
 
     def test_generic_skill_does_not_assume_dsh_and_explicit_host_context_is_retained(self):
         task = scheduler.create({**self.spec, "host": "generic", "host_session_id": "host-session-b"})
-        scheduler.tick(self.later())
+        self.outbox(host="generic", host_session=task["host_session_id"])
         self.assertEqual(scheduler.pending_deliveries()["total"], 0)
         pending = scheduler.pending_deliveries("generic")["items"][0]
         self.assertEqual(pending["payload"]["parameters"]["host_session_id"], "host-session-b")

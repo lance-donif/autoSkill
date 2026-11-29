@@ -21,7 +21,6 @@ APP = ROOT / "skills/autoskill/app"
 sys.path.insert(0, str(APP))
 
 from autoskill import builder, db, deletion, dialogue_judge, domain, execution_inputs, native_assets, native_run, paths, projects, reporting, runner
-from autoskill import workflow_state as state
 from autoskill.server import jobs, metrics, scheduler
 from autoskill.server.app import create_app
 
@@ -307,12 +306,8 @@ class DeletionTests(unittest.TestCase):
         self.addCleanup(book.close)
         self.assertEqual(book.active.cell(2, 2).value, "未执行")
 
-    def test_judge_and_waiting_workflow_are_detached_without_erasing_domain_history(self):
+    def test_deleting_run_removes_its_judgement_and_outbox(self):
         run = self.finished()
-        state.init()
-        db.insert("workflow_runtime", {"id": "flow", "project_id": self.pid, "title": "流程", "cycle_id": "cycle", "created_at": db.now(), "updated_at": db.now()})
-        db.insert("workflow_items", {"id": "item", "workflow_id": "flow", "sequence": 1, "cycle_id": "cycle", "phase": "execute", "state": "waiting_execution",
-                                     "run_id": run["id"], "created_at": db.now()})
         request = dialogue_judge.submit_request({"run_id": run["id"]}, {"id": self.case["id"]}, 0, "问题", [], "回答", {}, {}, idempotency_key="request")
         dialogue_judge.next_judgement(idempotency_key="claim", owner="deletion-test", run_id=run["id"])
         response = deletion.delete_runs([run["id"]], start_worker=False)
@@ -321,10 +316,6 @@ class DeletionTests(unittest.TestCase):
         self.assertFalse(db.rows("SELECT * FROM dialogue_judge_attempts"))
         self.assertFalse(db.rows("SELECT * FROM host_outbox WHERE occurrence_id = ?", (request["judge_id"],)))
         self.assertFalse(db.rows("SELECT * FROM workflow_requests WHERE scope LIKE 'judge-%'"))
-        item = db.one("SELECT * FROM workflow_items WHERE id = 'item'")
-        self.assertEqual(item["state"], "cancelled")
-        self.assertTrue(json.loads(item["context"])["evidence_deleted"])
-        self.assertEqual(db.one("SELECT * FROM workflow_runtime WHERE id = 'flow'")["lifecycle"], "paused")
         with self.assertRaisesRegex(ValueError, "已删除"):
             dialogue_judge.submit_request({"run_id": run["id"]}, {"id": self.case["id"]}, 1, "迟到", [], "回答", {}, {}, idempotency_key="late")
 

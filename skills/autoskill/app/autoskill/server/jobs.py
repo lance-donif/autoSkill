@@ -17,8 +17,6 @@ from . import scheduler
 
 _dispatchers: dict[int, subprocess.Popen] = {}
 _dispatcher_lock = threading.Lock()
-_report_children: dict[str, tuple[subprocess.Popen, str]] = {}
-_report_lock = threading.RLock()
 _checkpoint_after = 0.0
 
 
@@ -119,75 +117,10 @@ def ensure_worker() -> dict:
 
 
 def _pending() -> bool:
-    from .. import workflow
 
     with db.batch():
         return bool(db.one("SELECT id FROM runs WHERE status IN ('Queued', 'Running') OR delete_requested = 1 LIMIT 1")
-                    or db.one("SELECT id FROM tasks WHERE enabled = 1 LIMIT 1") or workflow.needs_monitoring()
-                    or _reports_running())
-
-
-def _reports_running() -> bool:
-    from .. import task_reports
-
-    with _report_lock:
-        workspace = str(paths.workspace())
-        current = _report_children.get(workspace)
-        if current is None:
-            return False
-        child, report_id = current
-        code = child.poll()
-        if code is None:
-            return True
-        _report_children.pop(workspace, None)
-        saved = task_reports._saved(report_id)
-        if saved and saved.get("status") == "generating":
-            if saved.get("render_owner_identity"):
-                task_reports.fail_interrupted_export(report_id)
-            else:
-                task_reports._persist_failure(
-                    {**task_reports._base("workflow", saved["task_id"], report_id), "source_hash": saved.get("source_hash"), "snapshot_required": True},
-                    RuntimeError(f"报告生成进程提前退出（退出码 {code}），请手动重试"), saved.get("generation"))
-        return False
-
-
-def _start_workflow_report(report_ids: list[str]) -> None:
-    """Render frozen reports serially outside the state coordination loop."""
-    from .. import task_reports
-
-    with _report_lock:
-        if _reports_running():
-            return
-        pending = [report_id for report_id in report_ids if (saved := (task_reports._saved(report_id) or {})).get("status") == "generating"
-                   and not saved.get("render_owner_identity")]
-        if not pending:
-            return
-        report_id = pending[0]
-        flags = (getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)) if os.name == "nt" else 0
-        try:
-            child = subprocess.Popen(
-                [sys.executable, "-m", "autoskill.server.jobs", "--workflow-report", report_id], cwd=str(paths.APP),
-                env=paths.child_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                creationflags=flags, start_new_session=os.name != "nt")
-            _report_children[str(paths.workspace())] = (child, report_id)
-        except OSError as error:
-            saved = task_reports._saved(report_id)
-            if saved:
-                task_reports._persist_failure(
-                    {**task_reports._base("workflow", saved["task_id"], report_id), "source_hash": saved.get("source_hash"), "snapshot_required": True},
-                    error, saved.get("generation"))
-
-
-def reconcile_workflows() -> dict:
-    """Collect terminal execution into workflow state independently of host polling."""
-    from .. import task_reports, workflow
-
-    result = workflow.reconcile_pending()
-    pending = workflow.pending_reports()
-    for report_id in pending:
-        task_reports.fail_interrupted_export(report_id)
-    _start_workflow_report([*pending, *workflow.prepare_pending_reports()])
-    return result
+                    or db.one("SELECT id FROM tasks WHERE enabled = 1 AND kind != 'maintenance' LIMIT 1"))
 
 
 def _idle_seconds() -> float:
@@ -208,7 +141,6 @@ def _dispatch(token: str) -> None:
         try:
             initialized = False
             idle_since = time.monotonic()
-            next_review, observed = 0.0, None
             while True:
                 if not database.is_file():
                     return
@@ -216,7 +148,7 @@ def _dispatch(token: str) -> None:
                     if not initialized:
                         db.init()
                         initialized = True
-                    next_review, observed = _queue_pass(next_review, observed)
+                    _queue_pass()
                     if _pending():
                         idle_since = time.monotonic()
                     elif time.monotonic() - idle_since >= _idle_seconds():
@@ -267,12 +199,11 @@ def _checkpoint_if_large(now: float) -> None:
                 connection.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
 
 
-def _queue_pass(next_review: float, observed: int | None) -> tuple[float, int]:
+def _queue_pass() -> None:
     # A pass keeps the shared maintenance gate but each transaction commits independently.
     with db.batch():
         scheduler.tick()
-        activity = db.one("SELECT revision,"
-                          "EXISTS(SELECT 1 FROM runs WHERE status = 'Running') AS running,"
+        activity = db.one("SELECT EXISTS(SELECT 1 FROM runs WHERE status = 'Running') AS running,"
                           "EXISTS(SELECT 1 FROM runs WHERE status = 'Queued') AS queued,"
                           "EXISTS(SELECT 1 FROM runs WHERE delete_requested = 1) AS deleting "
                           "FROM state_revision WHERE id=1")
@@ -283,18 +214,11 @@ def _queue_pass(next_review: float, observed: int | None) -> tuple[float, int]:
             runner.reap_children()
         if activity["deleting"]:
             deletion.sweep()
-        now = time.monotonic()
-        review_due = activity["revision"] != observed or now >= next_review
-        if review_due:
-            reconcile_workflows()
-            next_review, observed = now + 0.4, activity["revision"]
-        # Reconciliation can enqueue work in this pass.
-        if activity["queued"] or (review_due and db.one("SELECT 1 FROM runs WHERE status = 'Queued' LIMIT 1")):
+        if activity["queued"]:
             start_queued()
         elif not (activity["running"] or activity["deleting"]):
-            _checkpoint_if_large(now)
+            _checkpoint_if_large(time.monotonic())
     sync_import.autoscan()
-    return next_review, observed
 
 
 def start_queued() -> None:
@@ -358,36 +282,19 @@ class Worker:
         self.thread.start()
 
     def close(self) -> None:
-        from .. import workflow
 
         self.stop.set()
         if self.thread.ident is None:
             return
         if self.thread.is_alive():
             self.thread.join(timeout=5)
-        current = _report_children.get(str(paths.workspace()))
-        if current is not None:
-            child, _report_id = current
-            try:
-                child.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                ensure_worker()
-        # Committed frozen receipts remain discoverable by the independent dispatcher.
-        if _reports_running() or workflow.pending_reports():
-            ensure_worker()
 
     def loop(self) -> None:
-        next_review, observed = 0.0, None
         while not self.stop.is_set():
             with contextlib.suppress(Exception):  # Durable state lets the next pass retry independently.
-                next_review, observed = _queue_pass(next_review, observed)
+                _queue_pass()
             self.stop.wait(0.2)
 
 
 if __name__ == "__main__":
-    if "--workflow-report" in sys.argv:
-        from .. import task_reports
-
-        task_reports.finish_workflow_report(sys.argv[sys.argv.index("--workflow-report") + 1])
-    else:
-        _dispatch(sys.argv[sys.argv.index("--token") + 1] if "--token" in sys.argv else uuid.uuid4().hex)
+    _dispatch(sys.argv[sys.argv.index("--token") + 1] if "--token" in sys.argv else uuid.uuid4().hex)

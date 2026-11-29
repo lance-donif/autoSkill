@@ -11,7 +11,6 @@ import tempfile
 import threading
 import time
 import unittest
-import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "skills/autoskill/app"
 sys.path.insert(0, str(APP))
 
-from autoskill import builder, data_refs, db, deletion, native_assets, native_reader, native_run, plan, projects, reporting, runner, runtime_identity, task_report_data, task_reports, workflow
+from autoskill import builder, data_refs, db, native_assets, native_reader, native_run, plan, projects, reporting, runner, runtime_identity, task_report_data, task_reports
 from autoskill.file_changes import file_stamp, reusable
 from autoskill.server import jobs
 from autoskill.server.app import create_app
@@ -599,61 +598,6 @@ with deletion.execution_guard(sys.argv[1]):
         finally:
             release.touch()
             child.communicate(timeout=5)
-
-    def claim(self, identity):
-        return workflow.next_task(identity, idempotency_key=uuid.uuid4().hex)["task"]
-
-    def submit(self, identity, task, payload):
-        return workflow.submit(identity, task["id"], lease_token=task["lease_token"], attempt_id=task["attempt_id"],
-                               idempotency_key=uuid.uuid4().hex, payload=payload)
-
-    def workflow_candidate(self):
-        identity = workflow.create(self.pid, {"title": "Only the priority requirement", "sources": [{"id": "source", "text": "priority must be high"}]},
-                                   idempotency_key=uuid.uuid4().hex)["workflow_id"]
-        self.submit(identity, self.claim(identity), {"requirements": [{"id": "req", "text": "priority high", "source_ids": ["source"]}]})
-        self.submit(identity, self.claim(identity), {"scenarios": [{"id": "scenario", "title": "Priority", "requirement_ids": ["req"], "oracle_ids": ["oracle"]}],
-                                                     "oracles": [{"id": "oracle", "kind": "api", "requirement_ids": ["req"], "checks": self.case["assertions"]}]})
-        self.submit(identity, self.claim(identity), {"cases": [self.case], "bindings": {"scenario": [self.case["id"]]}})
-        self.assertIsNone(self.claim(identity))
-        return identity
-
-    def test_workflow_report_keeps_its_sources_both_attempts_and_deleted_evidence_state(self):
-        with patch.object(runner, "spawn", return_value=None), patch.object(jobs, "ensure_worker", return_value={"status": "running"}):
-            identity = self.workflow_candidate()
-            first = next(item["run_id"] for item in workflow.status(identity)["items"] if item["phase"] == "execute")
-            runner.execute(first)
-            task = self.claim(identity)
-            context = workflow.diagnostic_context(identity)
-            self.assertEqual(context["manifest_hash"], task["manifest_hash"])
-            self.submit(identity, task, {"manifest_hash": context["manifest_hash"], "diagnoses": [
-                {"target_id": target["target_id"], "disposition": "retry", "reason": "Target fix is now available",
-                 "evidence_refs": target["evidence_refs"]} for target in context["target_contexts"]]})
-            self.assertIsNone(self.claim(identity))
-            second = [item["run_id"] for item in workflow.status(identity)["items"] if item["phase"] == "execute"][-1]
-            ReportHandler.priority = "high"
-            runner.execute(second)
-            self.submit(identity, self.claim(identity), {"entries": [{"id": "knowledge", "text": "Retain initial defect", "evidence_refs": [first, second]}]})
-            final = workflow.status(identity)
-            task_reports.finish_workflow_report(final["test_report"]["report_id"])
-            final = workflow.status(identity)
-        self.assertTrue(final["complete"])
-        self.assertEqual(final["conclusion"], "mixed")
-        book = self.workbook(final["test_report"])
-        rows = self.rows(book)
-        self.assertEqual([row["本次结果"] for row in rows], ["失败", "通过"])
-        self.assertEqual({row["用例编号"] for row in rows}, {self.case["id"]})
-        self.assertEqual({row["关联场景"] for row in rows}, {"scenario"})
-        source_text = json.dumps(self.rows(book, "来源与冻结定义"), ensure_ascii=False)
-        if "长文本" in book:
-            source_text += "".join(row["全文片段"] for row in self.rows(book, "长文本") if row["原单元格"].startswith("来源与冻结定义!"))
-        self.assertIn("priority must be high", source_text)
-        report_file = data_refs.resolve(final["test_report"]["excel"])
-        frozen_workbook = report_file.read_bytes()
-        deletion.delete_runs([second])
-        self.assertEqual(task_reports.get(final["test_report"]["report_id"])["status"], "failed")
-        refreshed = workflow.status(identity)["test_report"]
-        self.assertEqual(refreshed["status"], "failed")
-        self.assertEqual(report_file.read_bytes(), frozen_workbook)
 
     def test_http_download_and_run_deletion_remove_report_without_resurrection(self):
         result = self.execute()

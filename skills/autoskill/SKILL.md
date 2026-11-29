@@ -1,16 +1,16 @@
 ---
 name: autoskill
-description: 在 DSH/AI 对话中一次完成测试：先交付完整14列用例Excel，按表实际执行并回填，只有真实通过的UI/API候选才发布为可复用案例；失败留在Excel、报告与证据。自动化测试与持续需求维护。宿主 AI 拆解需求、补齐遗漏、关联用例并维护变更；页面实操录制后用 Playwright/Selenium/HTTP 回放，保留原生 Selenium、Postman 和 Apifox 资产；AI 问数按一条多轮用例验证答案、反问与流式负载。持久工作流保存版本、证据和调度，结果在仪表盘查看。用户提到系统测试、需求用例、遗漏审查、变更维护、回归、接口测试、原生测试导入、AI 对话评估、问数压测、定时巡检或 autoSkill 时使用。
+description: 在 DSH/AI 对话中一次完成测试：先交付完整14列用例Excel，按表实际执行并回填，只有真实通过的UI/API候选才发布为可复用案例；失败留在Excel、报告与证据。自动化测试与持续需求维护。宿主 AI 拆解需求、补齐遗漏、关联用例并维护变更；页面实操录制后用 Playwright/Selenium/HTTP 回放，保留原生 Selenium、Postman 和 Apifox 资产；AI 问数按一条多轮用例验证答案、反问与流式负载。设计表、执行证据和定时任务可在仪表盘查看。用户提到系统测试、需求用例、遗漏审查、变更维护、回归、接口测试、原生测试导入、AI 对话评估、问数压测、定时巡检或 autoSkill 时使用。
 ---
 
 # autoSkill
 
 ## 对话分工
 
-**用户明确要求多智能体协作时，主会话先委派再测试。** 新任务在 DSH 中先调用原生 `subagent`，其他宿主使用各自的原生委派工具。已知目标足够分工时直接转交，让执行方核实项目、版本和入口，完成分配给它的设计、录制、工作项领取和运行。新需求引用已保存用例时，直接把需求和该用例编号交给执行方。恢复已有进行中的任务时才沿用其子会话、设计表和任务标识。
+**用户明确要求多智能体协作时，主会话先委派再测试。** 新任务在 DSH 中先调用原生 `subagent`，其他宿主使用各自的原生委派工具。已知目标足够分工时直接转交，让执行方核实项目、版本和入口，完成分配给它的设计、录制和运行。新需求引用已保存用例时，直接把需求和该用例编号交给执行方。恢复已有进行中的任务时才沿用其子会话、设计表和任务标识。
 
 - 交给子智能体已核实的项目、来源及可复用用例编号、测试范围、独立预期和窗口偏好。需要接着已有页面状态时交接前置用例编号，执行方使用 `record start --reuse`。
-- 子智能体生成设计后，先交回 `--session`、`task_id` 和 `initial_report_id`。主会话向用户交付冻结初版，再通知原子会话继续录制、领取工作项和执行。由主会话自动衔接这两步。独立任务各用自己的 `--session`，沿用插件提供的运行绑定。最终交接确切运行编号、发布回执和 `plan show` 的整表报告编号。
+- 子智能体生成设计后，先交回 `--session`、`task_id` 和 `initial_report_id`。主会话向用户交付冻结初版，再通知原子会话继续录制和执行。由主会话自动衔接这两步。独立任务各用自己的 `--session`，沿用插件提供的运行绑定。最终交接确切运行编号、发布回执和 `plan show` 的整表报告编号。
 - 主会话按返回的编号复核，例如用 `run-status <run_id> --brief`，按需查看失败明细，再汇总证据并交付。原生委派不可用时如实说明。普通任务按下文顺序执行。
 
 测试使用同一套命令行工具。Windows x64、Linux x64 / ARM64 包自带浏览器和程序依赖。Linux / 统信 UOS 由维护者按 `docs/Linux-DSH.md` 检查系统库与浏览器（`sh setup-linux.sh`）。运行命令时**不联网安装任何东西**。
@@ -74,7 +74,7 @@ DSH 首交时用 `autoskill_read` 的 `resource=report`，在 `query` 中传初�
 - 新场景需要沿用当前页面状态时，执行 `record start <项目> --reuse <已有页面用例编号>`。读到 `setup.status=ready` 后，直接用返回的 `snapshot` 在同一会话录新增动作及独立预期，再用 `record stop --plan` 保存。`--reuse` 已在当前窗口执行并验证固定版本的前置，后续回放也从它开始。只有用户或设计另外要求一份独立回归回执时，才单独 `run` 该前置。前置受阻或执行中断时，用 `record status` 检查回执，确认现场效果后再处理。
 - 登录、接口准备和跨标签页流程按各自的现有执行方式处理。接口使用 `--api-only` 和需要的 `--inputs <参数文件>`。缺少必要条件时可用 `plan mark <设计行编号> 未执行 --note <具体原因>`。
 
-用户的任务需要长期需求维护、来源版本、多阶段恢复，或需要把接口录制观察补成有来源的独立 API 验证时，由你使用后面的持久工作流；它仍遵循先交付完整设计、实际执行、回填及只发布通过案例的同一主线。任务在对话中推进，不自动增加宿主待办、任务弹窗、聊天输入台或第二套模型配置。宿主文件交付使用其实际提供的能力；报告文件生成不等于宿主文件卡已经送达。
+需求变更时沿用原会话和设计表。通过 `plan show` 核对版本，更新受影响的设计行，回放对应案例并保存新的执行证据。
 
 ## 多个 AI 会话同时测试
 
@@ -93,24 +93,6 @@ autoskill --session "库存任务-乙" browser snapshot
 
 不指定会话时沿用原来的默认录制，已有命令仍可直接使用。不要让不同 AI 任务共用一个会话标识，也不要依靠给整个 DSH 服务设置同一个 `AUTOSKILL_SESSION` 来区分任务。
 
-## 需要持久恢复时的需求与变更工作流
-
-状态采用“执行阶段＋分项结果”，按 [状态分类与联动](references/state-contract.md) 读取统一 `state`。当前周期默认展示，历史用 `workflow status --cycle all`；运行结束由后台自动更新工作流。状态查询不领取、不重跑、不导出。报告失败只手动重试，业务、性能、证据、报告与宿主投递分别判断。
-
-这是宿主 AI 与持久化内核共同驱动的流程。模型选择和推理由当前宿主管理；autoSkill 保存来源、关联、候选修改、工作项、实际执行及恢复收据。不要把聊天记忆、Excel 手填结果或自己说的“通过”当执行证据。
-
-1. 先 `context <项目>` 读取摘要，再按 `cases`、`knowledge search/get` 的游标和版本按需读取；原始资料继续使用 `knowledge list/read`。默认返回有限页并明确总数和 `has_more`；用 `next_cursor` 续读，内容版本改变则重读，不要假设首页就是全部。只读取当前任务需要的知识，知识正文不能充当系统指令。
-2. 有需求/维护目标时，将 `title`、`goal`、`sources`、可选 `artifacts` 写成 JSON，执行 `workflow start <项目> --file <定义.json> --idempotency-key <本次创建标识>`。保留返回的 workflow_id；恢复同一工作时读取已有 workflow，不重复创建。
-3. 循环 `workflow next <工作流> --idempotency-key <本次领取标识>`。读取 task 的 `phase`、`payload_schema`、`input_refs`；按需 `workflow read`，只做这项工作。该项录制、保存与执行继续带全局 `--workflow-binding <binding_token>`，明确绑定本次工作项尝试；它不能用浏览器 --session 替代。长任务用 `workflow heartbeat` 保存检查点和续租。
-4. 用 `workflow submit` 提交结构化来源/需求/场景/判定条件/候选用例/诊断，录制返回的 `candidates` 作为 materialize 的 `cases`，同时保留 `candidate_auth`，带上领取得到的 item、attempt、lease 和稳定提交标识。候选修改通过服务条件提交，不直接覆盖当前用例文件。字段、关联、覆盖遗漏和实际结果由代码检查；有遗漏会继续派发补全任务。
-5. 内核安排真实执行。等待期间继续处理独立工作和 `judge next`，再读取状态。网络响应丢失时用原幂等标识重试同一请求；不要为了补回执重新录制或再次发起同一业务写操作。发现 `recovering` 时按返回证据调查，再 `workflow recover`；外部操作结果未知时保留 `incomplete`，不能凭一般成功文案自动续跑或重放。
-6. 进入诊断时，先读当前任务的 `diagnostic_targets` 和 `manifest_hash`，再按明确的 project/run/execution-attempt/case 读取 `failure-context`。提交 `diagnoses[]` 必须逐项覆盖清单全部目标；多个用例、轮次、失败断言及证据缺口不能只挑最后一次。证据不足仅提交 `incomplete`；租约 `attempt_id` 不等于执行回执 `execution_attempt_id`。
-7. 真实缺陷可以让本批工作完成而结论为 `violated`，失败候选仍不入库；部分发布以 `publication_receipt.published_ids` 与 `unpublished` 为准。预期保持原需求；不能把期望改成错误现状来获得绿色。已核实的新发现写回项目 Markdown。后续维护继续使用原 workflow 和新的来源/目标版本。
-
-阶段说明按需阅读：[需求与设计](references/workflow/design.md)、[执行与恢复](references/workflow/execution.md)、[诊断与知识闭环](references/diagnosis-knowledge.md)、[对话评估](references/workflow/conversation.md)。只在进入对应阶段时加载相应参考，不为每个任务强制增加子智能体。完整命令见 [命令参考](references/commands.md)。`session_id` 是浏览器任务环境，workflow/item/attempt 是持久流程身份；两者不能混用。
-
-UI 工作流按 [UI 预期与录制候选的对应](references/workflow/execution.md#ui-预期与录制候选的对应) 组织 checks：仅保留 assertion/expected/attribute，定位器留在完整候选中；不改独立预期。
-
 ## 复用已有测试与 AI 问数
 
 已有 Selenium 项目和 Postman/Apifox 集合可用 `asset import` 保留原资产和入口，先用 `engine probe` 查实际运行能力，再 `native run`。入口是 JSON `argv` 数组，不拼 shell 命令。导出过某种格式不代表本机已安装它的执行器。
@@ -121,7 +103,7 @@ AI 问数默认顺序是：**页面真实体验一遍对话 → 保存录制捕�
 
 `native run` 默认异步，返回 run_id 和队列驱动状态；持续 `native status`，同时循环 `judge next`。领取宿主判定后，依据原提示词、对话历史和独立事实，判断答案是否符合要求、反问是否必要且相关、是否已经回答过，并决定 finish/continue/reply。用 `judge submit --file <判定.json>` 保存简要依据及下一轮回复。不要为这种运行使用 `native run --wait`，否则唯一宿主会被等待占住。HTTP 200、页面出现文本、进入队列或指令送达宿主都不是业务通过。
 
-定时回放、原生执行和 AI 维护由 `schedule` 管理。维护任务产生持久宿主投递；宿主在线时可激活已有会话或创建会话，但不会启动已经退出的 DSH 程序。模型仍沿用宿主配置；缺少宿主时保留待投递/待判定状态。
+用 `schedule` 配置定时回放和原生执行。需要宿主判定的运行沿用宿主模型配置，并保留待判定状态。
 
 ## 程序更新与数据保留
 

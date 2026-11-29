@@ -12,7 +12,7 @@ from zipfile import ZipFile
 
 import test_task_workbook as fixture
 
-from autoskill import case_document, plan_execution, reporting, task_report_data, task_workbook_data, workflow_definition
+from autoskill import case_document, plan_execution, reporting, task_report_data, task_workbook_data
 
 
 class StateDeliveryContractTests(unittest.TestCase):
@@ -23,21 +23,8 @@ class StateDeliveryContractTests(unittest.TestCase):
         case_document.apply(case, document)
         self.assertEqual(case["expected"], document["expected"][0])
         self.assertEqual(case["extensions"]["test_case_document"], document)
-        original = copy.deepcopy(case)
-        altered = copy.deepcopy(case)
-        altered["extensions"]["test_case_document"]["steps"] = document["steps"][0]
-        altered["extensions"]["test_case_document"]["expected"] = document["expected"][0]
-        self.assertTrue(workflow_definition._binding_only(original, altered))
-        oracles = [{"id": "o1", "kind": "api", "checks": copy.deepcopy(case["assertions"]), "functional_expected": document["expected"][0]}]
-        workflow_definition._functional_mapping(case, None, oracles, [{"id": "s1"}], {"id": "w1"})
-        self.assertEqual(case["extensions"]["functional_design"]["state"], "compiled_from_workflow_oracles")
-        for text in ("1. 返回数量 3，且开关为 true。", "1. 返回数量 2，且开关为 true。 ", "2. 返回数量 2，且开关为 true。"):
-            altered["extensions"]["test_case_document"]["expected"] = text
-            self.assertFalse(workflow_definition._binding_only(original, altered))
-        altered = copy.deepcopy(original)
-        altered["assertions"]["json_equals"]["/count"] = "2"
-        self.assertFalse(workflow_definition._binding_only(original, altered))
-        self.assertEqual(document, original["extensions"]["test_case_document"])
+        self.assertIs(type(case["assertions"]["json_equals"]["/count"]), int)
+        self.assertIs(case["assertions"]["json_equals"]["/enabled"], True)
 
     def test_same_snapshot_workbook_bytes_do_not_depend_on_render_clock(self):
         data = fixture.snapshot([fixture.observation(fixture.definition())])

@@ -7,7 +7,6 @@ import tempfile
 import threading
 import time
 import unittest
-import uuid
 from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -16,11 +15,9 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
 
-from autoskill import builder, data_refs, db, execution_inputs, failure_context, projects, runner, workflow
-from autoskill import workflow_execution as execution
-from autoskill import workflow_state as state
+from autoskill import builder, data_refs, db, execution_inputs, failure_context, projects, runner, task_state
+from autoskill import request_receipts as state
 from autoskill.replay import api
-from autoskill.server import jobs
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -92,9 +89,11 @@ class FailureContextTests(unittest.TestCase):
         return run, result
 
     def summary(self, run, cases=None):
-        cases = cases or [self.case]
-        return execution._result_summary(run, {"case_ids": [case["id"] for case in cases],
-                                                "case_hashes": {case["id"]: execution_inputs.content_hash(case) for case in cases}})
+        identities = {case["id"] for case in cases or [self.case]}
+        results = db.rows("SELECT case_id, detail FROM results WHERE run_id=? AND prerequisite=0 ORDER BY id", (run["id"],))
+        return {"run_id": run["id"], "input_hash": run["input_hash"],
+                "results": [{"case_id": row["case_id"], "execution_attempts": json.loads(row["detail"])["attempts"]}
+                            for row in results if row["case_id"] in identities]}
 
     def context(self, run, result):
         reference = json.loads(result["detail"])["attempts"][0]
@@ -111,84 +110,6 @@ class FailureContextTests(unittest.TestCase):
         with self.assertRaises(state.WorkflowError) as caught:
             operation(*args, **kwargs)
         self.assertEqual(caught.exception.code, code)
-
-    def submit(self, workflow_id, task, payload):
-        return workflow.submit(workflow_id, task["id"], lease_token=task["lease_token"], attempt_id=task["attempt_id"],
-                               idempotency_key=uuid.uuid4().hex, payload=payload)
-
-    def queue_workflow(self, repetitions=2, *, method="GET", path="/round"):
-        identity = workflow.create(self.project, {"title": "重复验证", "sources": [{"id": "s1", "text": "优先级应为 high"}],
-                                                  "validation": {"repetitions": repetitions}}, idempotency_key=uuid.uuid4().hex)["workflow_id"]
-        task = workflow.next_task(identity, idempotency_key=uuid.uuid4().hex)["task"]
-        self.submit(identity, task, {"requirements": [{"id": "r1", "text": "优先级为 high", "source_ids": ["s1"]}]})
-        task = workflow.next_task(identity, idempotency_key=uuid.uuid4().hex)["task"]
-        rules = {"status": 200, "json_equals": {"/priority": "high"}}
-        self.submit(identity, task, {"scenarios": [{"id": "sc1", "title": "优先级", "requirement_ids": ["r1"], "oracle_ids": ["o1"]}],
-                                     "oracles": [{"id": "o1", "kind": "api", "requirement_ids": ["r1"], "checks": rules}]})
-        task = workflow.next_task(identity, idempotency_key=uuid.uuid4().hex)["task"]
-        candidate = builder.api_case("TC-API-002", "重复验证", method, path, rules)
-        self.submit(identity, task, {"cases": [candidate], "bindings": {"sc1": [candidate["id"]]}})
-        workflow.next_task(identity, idempotency_key=uuid.uuid4().hex)
-        run = db.one("SELECT run_id FROM workflow_items WHERE workflow_id = ? AND phase = 'execute'", (identity,))
-        return identity, run["run_id"]
-
-    def _lost_write_response(self, repetitions):
-        projects.update(self.project, timeout_seconds=0.04)
-        with patch.object(runner, "spawn", return_value=None), patch("autoskill.server.jobs.ensure_worker", return_value={}):
-            identity, run_id = self.queue_workflow(repetitions, method="POST", path="/commit")
-            self.assertEqual(runner.execute(run_id)["status"], "Blocked")
-            task = workflow.next_task(identity, idempotency_key=uuid.uuid4().hex)["task"]
-            self.assertEqual(task["phase"], "diagnose")
-            self.assertEqual(self.server.commits, 1)
-            manifest = task["context"]
-            self.assertTrue(manifest["diagnostic_targets"][0]["effects_unknown"])
-            self.assertTrue(workflow.diagnostic_context(identity)["target_contexts"][0]["effects_unknown"])
-            legacy = copy.deepcopy(manifest)
-            for target in legacy["diagnostic_targets"]:
-                target.pop("effects_unknown", None)
-                target["target_id"] = state.digest({key: value for key, value in target.items() if key != "target_id"})
-            legacy["manifest_hash"] = state.digest({"schema_version": 1, "diagnostic_targets": legacy["diagnostic_targets"]})
-            self.assert_error("evidence_unavailable", failure_context.validate_diagnoses, self.project, legacy, self.payload(legacy, "retry"))
-            self.assert_error("evidence_unavailable", self.submit, identity, task, self.payload(manifest, "retry"))
-            self.assert_error("evidence_unavailable", self.submit, identity, task, self.payload(manifest, "repair"))
-            self.submit(identity, task, self.payload(manifest, "incomplete"))
-            self.assertEqual(workflow.next_task(identity, idempotency_key=uuid.uuid4().hex)["task"]["phase"], "knowledge")
-            self.assertEqual(db.one("SELECT COUNT(*) n FROM workflow_items WHERE workflow_id = ? AND phase = 'execute'", (identity,))["n"], 1)
-            self.assertEqual(self.server.commits, 1)
-
-    def test_committed_write_with_lost_response_cannot_authorize_retry(self):
-        self._lost_write_response(1)
-
-    def test_committed_write_with_lost_response_stops_predeclared_repetitions(self):
-        self._lost_write_response(3)
-
-    def test_read_timeout_remains_eligible_for_evidence_bound_retry(self):
-        projects.update(self.project, timeout_seconds=0.04)
-        with patch.object(runner, "spawn", return_value=None), patch("autoskill.server.jobs.ensure_worker", return_value={}):
-            identity, run_id = self.queue_workflow(1, path="/read-timeout")
-            self.assertEqual(runner.execute(run_id)["status"], "Blocked")
-            task = workflow.next_task(identity, idempotency_key=uuid.uuid4().hex)["task"]
-            self.assertFalse(any(target.get("effects_unknown") for target in task["diagnostic_targets"]))
-            result = self.submit(identity, task, self.payload(task["context"], "retry"))
-            self.assertTrue(result["accepted"])
-            self.assertEqual(self.server.commits, 0)
-
-    def test_malformed_result_detail_still_produces_diagnosis_and_explicit_gap(self):
-        for corruption in ([], {"attempts": 1}, {"attempts": []}, {"attempts": [{}]},
-                           {"attempts": [None], "business_status": [], "performance_status": {}},
-                           {"attempts": [{"id": []}]}, {"attempts": [{"id": "retained-id", "path": [], "sha256": {}}]}):
-            with self.subTest(corruption=corruption), patch.object(runner, "spawn", return_value=None), \
-                    patch("autoskill.server.jobs.ensure_worker", return_value={}):
-                identity, run_id = self.queue_workflow(2)
-                runner.execute(run_id)
-                db.execute("UPDATE results SET detail = ? WHERE run_id = ?", (json.dumps(corruption), run_id))
-                task = workflow.next_task(identity, idempotency_key=uuid.uuid4().hex)["task"]
-                self.assertEqual(task["phase"], "diagnose")
-                self.assertIn("evidence_gap", {target["type"] for target in task["diagnostic_targets"]})
-                self.assertFalse(task["context"]["execution"]["evidence_valid"])
-                self.assertEqual(db.one("SELECT COUNT(*) n FROM workflow_items WHERE workflow_id = ? AND phase = 'execute'", (identity,))["n"], 1)
-                accepted = self.submit(identity, task, self.payload(task["context"], "incomplete"))
-                self.assertTrue(accepted["accepted"])
 
     def test_real_http_context_points_to_original_assertion_without_running_again(self):
         run, result = self.run_case()
@@ -256,7 +177,7 @@ class FailureContextTests(unittest.TestCase):
                 self.assert_error("evidence_unavailable", failure_context.validate_diagnoses, self.project, manifest, self.payload(manifest, "retry"))
                 accepted = failure_context.validate_diagnoses(self.project, manifest, self.payload(manifest, "incomplete"))
                 self.assertEqual(accepted["disposition"], "incomplete")
-                self.assertEqual(self.summary(run)["conclusion"], "violated")
+                self.assertEqual(task_state.result_verdict(result, run)["checks"]["business"], "fail")
 
     def test_lost_evidence_after_manifest_freeze_only_accepts_incomplete(self):
         run, result = self.run_case()
@@ -292,7 +213,7 @@ class FailureContextTests(unittest.TestCase):
         self.assertEqual({target["type"] for target in manifest["diagnostic_targets"]}, {"assertion"})
         self.assertEqual(failure_context.validate_diagnoses(self.project, manifest, self.payload(manifest))["disposition"], "business_defect")
         self.assertFalse(execution_inputs.result_evidence(run, result))
-        self.assertEqual(self.summary(run)["conclusion"], "violated")
+        self.assertEqual(task_state.result_verdict(result, run)["checks"]["business"], "fail")
 
     def test_failure_before_any_assertion_uses_real_outcome_pointer(self):
         case = copy.deepcopy(self.case)
@@ -362,42 +283,6 @@ class FailureContextTests(unittest.TestCase):
         self.assertEqual({target["case_id"] for target in manifest["diagnostic_targets"]}, {self.case["id"], second["id"]})
         payload = self.payload(manifest)
         self.assertEqual(len(failure_context.validate_diagnoses(self.project, manifest, payload)["diagnoses"]), 2)
-
-    def test_collect_freezes_earlier_round_failure_even_after_final_round_passes(self):
-        with patch.object(runner, "spawn", return_value=None), patch("autoskill.server.jobs.ensure_worker", return_value={}):
-            identity, first_run = self.queue_workflow()
-            runner.execute(first_run)
-            self.assertIsNone(workflow.next_task(identity, idempotency_key=uuid.uuid4().hex)["task"])
-            workflow.next_task(identity, idempotency_key=uuid.uuid4().hex)
-            second = db.one("SELECT run_id FROM workflow_items WHERE workflow_id = ? AND phase = 'execute' AND run_id != ?", (identity, first_run))
-            self.server.priority = "high"
-            self.assertEqual(runner.execute(second["run_id"])["status"], "Pass")
-            diagnosis = workflow.next_task(identity, idempotency_key=uuid.uuid4().hex)["task"]
-        context = diagnosis["context"]
-        self.assertEqual(diagnosis["phase"], "diagnose")
-        self.assertEqual(len(context["validation_results"]), 2)
-        self.assertEqual({target["run_id"] for target in context["diagnostic_targets"]}, {first_run})
-        self.assertEqual({target["type"] for target in context["diagnostic_targets"]}, {"assertion"})
-        self.assertEqual(workflow.diagnostic_context(identity)["manifest_hash"], context["manifest_hash"])
-
-    def test_collect_retains_prior_fail_when_its_receipt_disappears_between_rounds(self):
-        with patch.object(runner, "spawn", return_value=None), patch("autoskill.server.jobs.ensure_worker", return_value={}):
-            identity, first_run = self.queue_workflow()
-            runner.execute(first_run)
-            workflow.next_task(identity, idempotency_key=uuid.uuid4().hex)
-            result = db.one("SELECT * FROM results WHERE run_id = ?", (first_run,))
-            reference = json.loads(result["detail"])["attempts"][0]
-            data_refs.resolve(reference["path"]).unlink()
-            workflow.next_task(identity, idempotency_key=uuid.uuid4().hex)
-            second = db.one("SELECT run_id FROM workflow_items WHERE workflow_id = ? AND phase = 'execute' AND run_id != ?", (identity, first_run))
-            self.server.priority = "high"
-            runner.execute(second["run_id"])
-            diagnosis = workflow.next_task(identity, idempotency_key=uuid.uuid4().hex)["task"]
-        context = diagnosis["context"]
-        self.assertEqual(context["validation_results"][0]["conclusion"], "violated")
-        self.assertFalse(context["validation_results"][0]["evidence_valid"])
-        self.assertEqual({target["type"] for target in context["diagnostic_targets"]}, {"evidence_gap"})
-        self.assertEqual(context["diagnostic_targets"][0]["execution_attempt_id"], reference["id"])
 
     def test_frozen_input_tampering_is_primary_gap_even_when_receipt_exists(self):
         run, result = self.run_case()
@@ -475,44 +360,6 @@ class FailureContextTests(unittest.TestCase):
         damaged = copy.deepcopy(manifest)
         damaged["diagnostic_targets"][0]["pointer"] = "/outcome"
         self.assert_error("revision_conflict", failure_context.validate_diagnoses, self.project, damaged, payload)
-
-    def test_interruption_uses_original_operation_intent_without_execution_attempt(self):
-        # The outstanding investigation lease keeps its monitor writing to this temporary workspace.
-        previous = set(jobs._dispatchers)
-
-        def stop_monitors():
-            for pid in jobs._dispatchers.keys() - previous:
-                child = jobs._dispatchers.pop(pid)
-                if child.poll() is None:
-                    child.terminate()
-                child.wait(timeout=10)
-
-        self.addCleanup(stop_monitors)
-        identity = workflow.create(self.project, {"title": "未知影响", "sources": [{"id": "s1", "text": "业务约束"}]}, idempotency_key=uuid.uuid4().hex)["workflow_id"]
-        task = workflow.next_task(identity, idempotency_key=uuid.uuid4().hex)["task"]
-        binding = {"workflow_id": identity, "item_id": task["id"], "attempt_id": task["attempt_id"], "lease_token": task["lease_token"]}
-        intent = workflow.operation_intent("click", {"target": "submit"}, binding=binding, idempotency_key="external-once")
-        workflow.operation_receipt(intent, {"error": "返回结果未知"}, status="unknown")
-        workflow.release(identity, task["id"], lease_token=task["lease_token"], attempt_id=task["attempt_id"], idempotency_key=uuid.uuid4().hex)
-        investigation = workflow.next_task(identity, idempotency_key=uuid.uuid4().hex)["task"]
-        self.assertEqual(investigation["phase"], "investigate")
-        manifest = investigation["context"]
-        operation_id = intent["operation_id"]
-        target = manifest["diagnostic_targets"][0]
-        self.assertEqual((target["type"], target["item_id"], target["operation_id"]), ("interruption", task["id"], operation_id))
-        self.assertNotIn("execution_attempt_id", target)
-        self.assertNotIn("pointer", target)
-        self.assertEqual(self.payload(manifest, "incomplete")["diagnoses"][0]["evidence_refs"][0]["kind"], "operation")
-        self.assertEqual(workflow.diagnostic_context(identity)["manifest_hash"], manifest["manifest_hash"])
-        self.assert_error("evidence_unavailable", failure_context.validate_diagnoses, self.project, manifest, self.payload(manifest, "retry"))
-        db.execute("UPDATE workflow_operations SET payload = ? WHERE id = ?", (state.packed({"target": "changed"}), operation_id))
-        evidence = failure_context.workflow_context(self.project, manifest)["target_contexts"][0]
-        self.assertFalse(evidence["evidence_available"])
-        self.assertEqual(evidence["error"], "evidence_unavailable")
-        db.execute("UPDATE workflow_operations SET kind = 'execute' WHERE id = ?", (operation_id,))
-        evidence = failure_context.workflow_context(self.project, manifest)["target_contexts"][0]
-        self.assertFalse(evidence["evidence_available"])
-        self.assertEqual(evidence["error"], "evidence_unavailable")
 
 
 if __name__ == "__main__":

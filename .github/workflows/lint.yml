@@ -103,9 +103,9 @@ jobs:
               raise SystemExit("Required contract dependency pin missing or duplicated")
           subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", *requirements], check=True)
           PY
-      - name: Workflow, diagnosis, knowledge and host contracts
+      - name: Execution, diagnosis, knowledge and host contracts
         if: always()
-        run: python scripts/validate_review.py --suite workflow --suite knowledge --suite host --suite environments --output-dir "$RUNNER_TEMP/review-contracts" --show-logs
+        run: python scripts/validate_review.py --suite execution --suite knowledge --suite host --suite environments --output-dir "$RUNNER_TEMP/review-contracts" --show-logs
       - name: Verify design row counts through the CLI and host bridge
         run: |
           PYTHONPATH=tests python -m unittest -v \

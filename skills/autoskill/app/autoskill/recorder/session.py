@@ -76,36 +76,6 @@ def _retain_recording(rec: dict) -> str:
     return data_refs.store(file)
 
 
-def _intent(rec: dict, kind: str, payload: dict, *, side_effect: bool = True) -> dict | None:
-    from .. import workflow
-
-    binding = rec.get("workflow_binding")
-    if not binding:
-        return None
-    intent = workflow.operation_intent(kind, {"project_id": rec["project_id"], **payload}, binding=binding, side_effect=side_effect)
-    rec.setdefault("operations", []).append(intent["operation_id"])
-    _save(rec)
-    return intent
-
-
-def _receipt(intent: dict | None, observation: dict, *, status: str = "succeeded") -> None:
-    from .. import workflow
-
-    workflow.operation_receipt(intent, observation, status=status)
-
-
-def _operation(rec: dict, command: str, payload: dict, action):
-    """Journal the actual dispatch once; an uncertain outcome is never retried by this wrapper."""
-    intent = _intent(rec, command, payload)
-    try:
-        result = action()
-    except Exception as error:
-        _receipt(intent, {"error": type(error).__name__, "command_completed": False}, status="unknown")
-        raise
-    _receipt(intent, {"command_completed": True, "result": result})
-    return result
-
-
 def _observe_tabs(rec: dict, settle: float = 0) -> dict | None:
     """Map native handles to recording ids; never store a CDP target id in a case."""
     deadline = time.monotonic() + settle
@@ -147,11 +117,6 @@ def _sync_tabs(rec: dict) -> None:
         snapshot(rec)
 
 
-def _act(rec: dict, argv: list[str]) -> dict | None:
-    payload = {"command": argv[0], "target": argv[1] if len(argv) > 1 else None}
-    return _operation(rec, "browser_action", payload, lambda: _dispatch(rec, argv))
-
-
 def _dispatch(rec: dict, argv: list[str]) -> dict | None:
     active = rec["tab_map"][rec["active_tab"]]
     try:
@@ -176,11 +141,11 @@ def _tab_command(rec: dict, rest: list[str]) -> dict:
         config = projects.config(rec["project_id"])
         url = ir.absolute_url(rest[1], config["base_url"]) if len(rest) == 2 else "about:blank"
         ir.check_origin(url, config["allowed_origins"])
-        _operation(rec, "browser_tab", {"command": "new"}, lambda: agent.call(session_name(), ["tab", "new", "about:blank"]))
+        agent.call(session_name(), ["tab", "new", "about:blank"])
         _observe_tabs(rec)
         tab = rec["tab_map"][rec["active_tab"]]
         if url != "about:blank":
-            _operation(rec, "browser_open", {"url": url}, lambda: _open(url, float(config.get("page_load_seconds", 90))))
+            _open(url, float(config.get("page_load_seconds", 90)))
         step = {"action": "tab_new", "tab": tab, "url": relative(url, config["base_url"])}
         change = _observe_tabs(rec)
         if change:
@@ -194,8 +159,7 @@ def _tab_command(rec: dict, rest: list[str]) -> dict:
             raise RecordError(f"标签页 {tab} 不存在或已关闭；运行 browser tab list 查看当前页面")
         if closing and len(live) == 1:
             raise RecordError("不能关闭最后一个标签页；请结束或取消录制")
-        _operation(rec, "browser_tab", {"command": "close" if closing else "switch", "tab": tab},
-                   lambda: agent.call(session_name(), ["tab", *(["close"] if closing else []), live[tab]]))
+        agent.call(session_name(), ["tab", *(["close"] if closing else []), live[tab]])
         _observe_tabs(rec)
         step = {"action": "tab_close" if closing else "tab_switch", "tab": tab}
         if closing:
@@ -476,8 +440,6 @@ def _prepare_reuse(rec: dict, config: dict) -> dict:
     receipts_path = recording_dir() / "setups" / uuid.uuid4().hex
     rec.update(setup_status="running", setup_evidence=data_refs.store(receipts_path))
     _save(rec)
-    sources = [{key: item[key] for key in ("case_id", "revision", "content_hash")} for item in stages]
-    intent = _intent(rec, "browser_setup", {"cases": sources})
     with AttachedPage(session_name(), rec) as attached:
         driver = PlaywrightDriver.attached(attached.page, config)
         receipts = ui.run_setup(driver, stages, config, receipts_path, "recording.png")
@@ -487,12 +449,10 @@ def _prepare_reuse(rec: dict, config: dict) -> dict:
     rec["setup_results"] = [{key: item[key] for key in ("case_id", "revision", "content_hash", "status")} for item in receipts]
     last = receipts[-1]
     if last["status"] != "Pass":
-        _receipt(intent, {"status": last["status"], "evidence": rec["setup_evidence"]}, status="failed")
         _file().unlink(missing_ok=True)
         raise RecordError(f"前置用例 {last['case_id']} 未通过：{last['reason'] or last['status']}。执行证据：{rec['setup_evidence']}")
     rec["setup_status"] = "verified"
     _save(rec)
-    _receipt(intent, {"status": "Pass", "evidence": rec["setup_evidence"]})
     return {"url": PageProbe().url(), "slow": False, "seconds": 0}
 
 
@@ -532,9 +492,8 @@ def _open_recording(rec: dict, config: dict, start_url: str, state_file: Path | 
 
 def start(project_id: str, login: bool = True, as_login: bool = False, url: str | None = None, reuse: str | None = None) -> dict:
     """Open this task's browser on the project's address and record actions and traffic."""
-    from .. import plan, workflow
+    from .. import plan
 
-    binding = workflow.current_binding()
     try:
         sheet = plan.show(recording=True)
         plan_at_start = {key: sheet[key] for key in ("task_id", "draft_task_id", "design_version", "excel", "project", "cases") if key in sheet}
@@ -571,7 +530,7 @@ def start(project_id: str, login: bool = True, as_login: bool = False, url: str 
         used_login, note = True, f"已用登录用例 {managed_login} 自动登录"
     rec = {"project_id": project_id, "session_id": task_context.session_id(), "started_at": db.now(), "start_url": relative(start_url, config["base_url"]),
            "steps": [], "refs": {}, "secrets": [], "used_login": used_login, "as_login": as_login, "setup_cases": stages,
-           "rand": uuid.uuid4().hex[:6], "workflow_binding": binding, "plan_at_start": plan_at_start, "headed": paths.headed()}
+           "rand": uuid.uuid4().hex[:6], "plan_at_start": plan_at_start, "headed": paths.headed()}
     ir.set_rand(rec["rand"])
     page = _open_recording(rec, config, start_url, state_file)
     if stages:
@@ -687,8 +646,7 @@ def _scoped_act(rec: dict, command: str, locator: dict, value=None) -> dict | No
             return change
         return None
 
-    return _operation(rec, "browser_action", {"command": command, "locator": locator,
-                                             "context": rec.get("context", [])}, dispatch)
+    return dispatch()
 
 
 def _context_command(rec: dict, command: str, rest: list[str]) -> dict:
@@ -788,7 +746,7 @@ def _targeted_step(rec: dict, command: str, rest: list[str], argv: list[str]) ->
         send = [command, rest[0], typed]
     locator = found["locators"][0]
     early_change = (_scoped_act(rec, command, locator, send[2] if len(send) > 2 else None)
-                    if rec.get("context") or _rich_target(rest[0]) or locator.get("unique") else _act(rec, send))
+                    if rec.get("context") or _rich_target(rest[0]) or locator.get("unique") else _dispatch(rec, send))
     return step, early_change
 
 
@@ -801,12 +759,12 @@ def _browser_action(rec: dict, command: str, rest: list[str], argv: list[str], c
             raise RecordError("open 需要地址")
         url = ir.absolute_url(rest[0], config["base_url"])
         ir.check_origin(url, config["allowed_origins"])
-        _operation(rec, "browser_open", {"url": url}, lambda: _open(url, float(config.get("page_load_seconds", 90))))
+        _open(url, float(config.get("page_load_seconds", 90)))
         rec["context"] = []
         rec["refs"] = {}
         step = {"action": "goto", "url": relative(url, config["base_url"])}
     elif command == "reload":
-        _operation(rec, "browser_reload", {}, lambda: agent.call(session_name(), ["reload"], timeout=90))
+        agent.call(session_name(), ["reload"], timeout=90)
         _wait_ready(float(config.get("page_load_seconds", 90)))
         step = {"action": "reload"}
     elif command == "press":
@@ -817,7 +775,7 @@ def _browser_action(rec: dict, command: str, rest: list[str], argv: list[str], c
             observation = agent.call(session_name(), ["eval", "--stdin"], stdin_text=script, check=False, timeout=2)
         except agent.AgentError:  # An unavailable timing hint must not suppress the user's key.
             observation = None
-        early_change = _act(rec, ["press", rest[0]])
+        early_change = _dispatch(rec, ["press", rest[0]])
         step = {"action": "press", "key": rest[0], "key_target": "active"}
         if observation and observation.get("result"):
             step["focus_hint"] = observation["result"]
@@ -829,7 +787,7 @@ def _browser_action(rec: dict, command: str, rest: list[str], argv: list[str], c
         picture, field = _target(rec, rest[0], rich=True), _target(rec, rest[1], rich=True)
         recognized = captcha.solve(_element_png(picture["locators"][0], rec))
         early_change = (_scoped_act(rec, "fill", field["locators"][0], recognized)
-                        if rec.get("context") or _rich_target(rest[1]) else _act(rec, ["fill", rest[1], recognized]))
+                        if rec.get("context") or _rich_target(rest[1]) else _dispatch(rec, ["fill", rest[1], recognized]))
         step = {"action": "captcha", "locators": field["locators"], "image": picture["locators"]}
         if rec.get("context"):
             step["context"] = copy.deepcopy(rec["context"])
@@ -959,11 +917,9 @@ def check(kind: str, target: str | None, expected: str | None, attribute: str | 
     step["oracle"] = {"source": "explicit", "declared_at": db.now()}
     ir.validate({"start_url": "/", "actions": [], "assertions": [step]})
     timeout = float(projects.config(rec["project_id"]).get("timeout_seconds", 20))
-    intent = _intent(rec, "check", {"check": step}, side_effect=False)
     outcome = _check_live(rec, step, timeout)
     step["recording_result"] = {**outcome, "observed_at": db.now()}
     recorded = _record(rec, step)
-    _receipt(intent, {"check": step, **outcome, **recorded}, status="succeeded" if outcome["passed"] else "failed")
     return {**recorded, **outcome, "status": "Pass" if outcome["passed"] else "Fail",
             "note": "已保存期望和现场结果；回放仍使用声明的期望"}
 
@@ -1054,8 +1010,5 @@ def stop(title: str, module: str = "", category: str = "", plan_case: str | None
     summary["conversation_captures"] = captures
     if design_note:
         summary.setdefault("notes", []).append(design_note)
-    if rec.get("workflow_binding"):
-        summary["next"] = "候选已保留，请将 candidates 提交到当前工作流的 materialize；本次未额外启动执行"
-    else:
-        summary.update(candidate_publication.queue(summary["candidate_id"], headed=rec.get("headed", paths.headed())))
+    summary.update(candidate_publication.queue(summary["candidate_id"], headed=rec.get("headed", paths.headed())))
     return summary

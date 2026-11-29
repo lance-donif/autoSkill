@@ -567,7 +567,6 @@ function resultBody(run, row, offline = false) {
 
 function caseRetryControl(run, row) {
   if (run.family === 'native' || row.state?.outcome === 'pass' || row.prerequisite) return null;
-  if (run.workflow_id) return h('a', { class: 'btn sm', href: href('workflows/' + run.workflow_id) }, '返回原测试任务');
   if (run.publication?.candidate_id) return null;
   return h('div', { class: 'row' }, rerunCaseButton(run, row.case_id));
 }

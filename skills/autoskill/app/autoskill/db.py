@@ -11,6 +11,8 @@ import json
 import sqlite3
 import threading
 import uuid
+from functools import lru_cache
+from pathlib import Path
 from types import SimpleNamespace
 
 from . import maintenance, paths, runtime_identity
@@ -138,11 +140,16 @@ def connect():
         yield conn
 
 
+@lru_cache(maxsize=64)
+def _database_path(root: Path) -> Path:
+    return root / ".local" / "autoskill.db"
+
+
 @contextlib.contextmanager
-def _connection(root):
-    folder = root / ".local"
-    folder.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(folder / "autoskill.db", timeout=30)
+def _connection(root: Path):
+    database = _database_path(root)
+    database.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(database, timeout=30)
     try:
         conn.row_factory = sqlite3.Row
         if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
@@ -180,7 +187,7 @@ def install_state_triggers(connection) -> None:
 
 
 def _initialize() -> None:
-    fresh = not (paths.workspace() / ".local/autoskill.db").exists()
+    fresh = not _database_path(paths.workspace()).exists()
     with connect() as conn:
         conn.executescript(SCHEMA)
         conn.execute("BEGIN IMMEDIATE")  # Concurrent CLI/worker startups must not migrate the same column twice.

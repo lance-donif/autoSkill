@@ -174,19 +174,6 @@ assert.throws(() => vm.runInNewContext(script, {pm:{variables:{get:()=>undefined
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(case['assertions']['json_equals']['/id'], '{{ticket_id}}')
 
-    def test_workflow_operation_is_receipted_unknown_without_retry(self):
-        rec = {'project_id': 'project', 'workflow_binding': {'workflow_id': 'wf'}}
-        from autoskill import workflow
-
-        action = unittest.mock.Mock(side_effect=RuntimeError('connection ended after dispatch'))
-        with patch.object(workflow, 'operation_intent', return_value={'operation_id': 'op'}) as intent, \
-                patch.object(workflow, 'operation_receipt') as receipt, patch.object(session, '_save'), self.assertRaises(RuntimeError):
-            session._operation(rec, 'browser_action', {'command': 'click'}, action)
-        action.assert_called_once()
-        self.assertEqual(intent.call_args.kwargs['binding'], rec['workflow_binding'])
-        self.assertEqual(receipt.call_args.kwargs['status'], 'unknown')
-        self.assertEqual(rec['operations'], ['op'])
-
 
 if __name__ == '__main__':
     unittest.main()

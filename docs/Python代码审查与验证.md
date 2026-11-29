@@ -34,7 +34,7 @@ python scripts/code_review.py check --rule repository
 ```bash
 python scripts/validate_review.py --list
 python scripts/validate_review.py --suite lint --suite conventions --suite review-tools --biome <已有biome可执行文件> --output-dir <新日志目录>
-python scripts/validate_review.py --suite workflow --suite knowledge --suite host --output-dir <新日志目录>
+python scripts/validate_review.py --suite execution --suite knowledge --suite host --output-dir <新日志目录>
 python scripts/validate_review.py --python-test test_api_execution_inputs.py --node-test tests/host-backend.test.mjs --output-dir <新日志目录>
 ```
 

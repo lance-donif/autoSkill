@@ -16,9 +16,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON_SUITES = {
     "conventions": ["test_conventions.py"],
-    "workflow": ["test_workflow.py", "test_cli_workflow_loop.py", "test_host_context.py", "test_native_evidence.py"],
-    "knowledge": ["test_failure_context.py", "test_knowledge_entries.py", "test_knowledge_workflow.py",
-                  "test_context_cli_inputs.py", "test_knowledge_transport.py", "test_sync_conflicts_and_packs.py"],
+    "execution": ["test_schema_credentials.py", "test_plan_postconditions.py", "test_host_context.py", "test_native_evidence.py"],
+    "knowledge": ["test_failure_context.py", "test_context_cli_inputs.py", "test_knowledge_transport.py", "test_sync_conflicts_and_packs.py"],
     "review-tools": ["test_code_review.py"],
     "environments": ["test_environments_delivery.py", "test_sync_error_archive.py"],
 }
@@ -29,6 +28,7 @@ SUITES = ["lint", "ruff", "biome", *PYTHON_SUITES, *NODE_SUITES, "review-rules"]
 # Discovery must not turn an empty or misspelled test selection into a green result.
 UNITTEST_RUNNER = """import pathlib, sys, unittest
 root = pathlib.Path(sys.argv[1])
+sys.path.insert(0, str(root / 'skills' / 'autoskill' / 'app'))
 pattern = sys.argv[2]
 if not list((root / 'tests').glob(pattern)):
     raise SystemExit('Missing test selection: ' + pattern)

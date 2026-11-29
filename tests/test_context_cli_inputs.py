@@ -207,8 +207,8 @@ class AgentReadTests(unittest.TestCase):
         source = caller / "需求.bin"
         source.write_bytes(b"\x00\xfforiginal")
         spec = caller / "spec.json"
-        spec.write_text(json.dumps({"sources": [{"file": source.name}], "artifacts": [], "metadata": {"file": "not-a-path"}}), encoding="utf-8")
-        argv = ["workflow", "start", self.pid, "--file=" + str(spec), "--idempotency-key", "request"]
+        spec.write_text(json.dumps({"source": source.name, "metadata": {"file": "not-a-path"}}), encoding="utf-8")
+        argv = ["asset", "import", self.pid, "--file=" + str(spec)]
         args = cli.parser().parse_args(argv)
         forwarded, stdin_text, attachments = command_input.for_bridge(args, argv)
         source.unlink()
@@ -216,8 +216,8 @@ class AgentReadTests(unittest.TestCase):
         self.assertEqual(Path(mapping[str(source)]).read_bytes(), b"\x00\xfforiginal")
         self.assertIn("--file=-", forwarded)
         with patch.dict(os.environ, {"AUTOSKILL_INPUT_MAP": json.dumps(mapping)}), patch("sys.stdin", io.StringIO(stdin_text)):
-            decoded = command_input.read_json("-", command="workflow", action="start", base=caller)
-        self.assertEqual(decoded["sources"][0]["file"], mapping[str(source)])
+            decoded = command_input.read_json("-", command="asset", action="import", base=caller)
+        self.assertEqual(decoded["source"], mapping[str(source)])
         self.assertEqual(decoded["metadata"]["file"], "not-a-path")
 
     def test_runtime_context_selects_the_configured_workspace_and_usage_errors_are_json(self):
@@ -225,7 +225,7 @@ class AgentReadTests(unittest.TestCase):
         code, result = self.command("--runtime-context=" + token, "project", "show", self.pid,
                                     extra={"AUTOSKILL_WORKSPACE": str(self.root / "other")})
         self.assertEqual((code, result["id"]), (0, self.pid))
-        code, result = self.command("workflow", "submit")
+        code, result = self.command("run-status")
         self.assertEqual((code, result["code"]), (2, "validation_error"))
 
 

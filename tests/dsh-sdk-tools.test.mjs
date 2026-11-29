@@ -73,9 +73,8 @@ export async function sdkHost(t, cwd, sandboxMode = 'danger-full-access') {
 const KERNEL_FIXTURE = `
 import json, os, socket, subprocess, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from unittest.mock import patch
 import uvicorn
-from autoskill import builder, db, host_bindings, projects, runner, workflow
+from autoskill import builder, db, host_bindings, projects, runner
 from autoskill.server import jobs
 from autoskill.server.app import create_app
 class Business(BaseHTTPRequestHandler):
@@ -96,15 +95,9 @@ projects.save_cases(project, [case])
 run = runner.execute(runner.create(project, [case["id"]])["id"])
 assert run["status"] == "Fail", run
 assert run["test_report"]["status"] == "ready", run["test_report"]
-flows = {}
-for label in ("A", "B"):
-    flows[label] = workflow.create(project, {"title":"Session " + label, "sources":[{"id":"source-" + label,"text":"Priority must be high for " + label}]}, idempotency_key="fixture-" + label)
-with patch.object(jobs, "ensure_worker", return_value={"status":"fixture-quiescent"}):
-    lease = workflow.next_task(flows["A"]["workflow_id"], idempotency_key="fixture-expired-lease")["task"]
-db.execute("UPDATE workflow_attempts SET lease_until = '2000-01-01T00:00:00+00:00' WHERE id = ?", (lease["attempt_id"],))
 bindings = {}
 for label in ("A", "B"):
-    bindings[label] = host_bindings.upsert({"host":"dsh","host_session_id":"dsh-sdk-" + label,"task_session_id":"task-" + label,"workflow_id":flows[label]["workflow_id"],"label":"Session " + label,"idempotency_key":"fixture-bind-" + label})["binding"]
+    bindings[label] = host_bindings.upsert({"host":"dsh","host_session_id":"dsh-sdk-" + label,"task_session_id":"task-" + label,"project_id":project,"label":"Session " + label,"idempotency_key":"fixture-bind-" + label})["binding"]
 bindings["report"] = host_bindings.upsert({"host":"dsh","host_session_id":"dsh-sdk-A","task_session_id":"task-report","run_id":run["id"],"label":"Existing failed report","idempotency_key":"fixture-bind-report"})["binding"]
 host_bindings.select({"host":"dsh","host_session_id":"dsh-sdk-B","binding_id":bindings["B"]["id"],"expected_revision":0,"idempotency_key":"fixture-select-B"})
 listener = socket.socket()
@@ -112,7 +105,7 @@ listener.bind(("127.0.0.1",0))
 listener.listen(128)
 port = listener.getsockname()[1]
 app = create_app(port=port, start_worker=False)
-print(json.dumps({"origin":f"http://127.0.0.1:{port}","project":project,"run":run,"flows":flows,"bindings":bindings,"lease":lease}), flush=True)
+print(json.dumps({"origin":f"http://127.0.0.1:{port}","project":project,"run":run,"bindings":bindings}), flush=True)
 try:
     uvicorn.Server(uvicorn.Config(app, log_level="error")).run(sockets=[listener])
 finally:

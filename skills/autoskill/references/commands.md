@@ -28,6 +28,7 @@
 | `knowledge read <项目> <knowledge/文件> [--offset 字符偏移] [--length 12000] [--revision 内容版本] [--all]` | 按 Unicode 字符读取正文，返回 `next_offset/total_length/has_more`；传 revision 可防止混读新旧版本 |
 | `knowledge search <项目> <关键词> [--limit 50]` | 离线搜索当前项目的 Markdown 文件，返回路径、标题和摘要 |
 | `knowledge write <项目> <相对路径> --file <Markdown文件> [--revision 内容版本]` | 新建或更新 Markdown。使用 `--file -` 从标准输入读取 |
+| `failure-context <项目> --run <运行> --execution-attempt <执行回执编号> --case <用例>` | 读取本次失败的冻结结果、断言和证据 |
 
 分页没有项目或用例总数量上限。`--all` 读取全部条目，不能与 cursor 同用；知识正文的 `--all` 从指定 offset 读到末尾。原 Python `cli.context(project)` 仍返回全量，`cli.knowledge(project, limit=2400)` 仍表示每个文件的字符数。
 
@@ -47,41 +48,17 @@
 
 ## 输入文件、运行绑定与后台转交
 
-JSON 输入均支持 `--file 文件.json`、`--file=文件.json`、`--file -`；最后一种从标准输入读取完整 JSON（保留中文及换行），不是只读一行。文件路径相对发起命令的目录；JSON 内 `sources[*].file`、`artifacts[*].file`、资产定义的 `source` 相对该 JSON 文件目录，stdin 中的路径相对调用目录。`argv`、业务参数里的同名 `file` 字段不会被随意改写。
+JSON 输入均支持 `--file 文件.json`、`--file=文件.json`、`--file -`；最后一种从标准输入读取完整 JSON（保留中文及换行），不是只读一行。文件路径相对发起命令的目录。资产定义的 `source` 相对该 JSON 文件目录，stdin 中的路径相对调用目录。`argv`、业务参数里的同名 `file` 字段不会被随意改写。
 
 受限调用的 JSON、显式来源文件/目录经 bridge 转交，并校验附件内容 SHA-256；后台临时输入在命令结束后清理，来源由领域/资产服务快照保存。`import <分享包>` 的输入同样按调用目录处理。直接 HTTP 文件输入可显式带 `base_dir`，省略则以该服务 workspace 为基准；跨命名空间输入使用 CLI bridge 附件转交，或直接提交来源 `text`。
 
 DSH 注册命令中的 `--runtime-context <绑定值>` 同时固定 workspace 和后台端口，不含模型密钥。保留此全局前缀，也可通过 `AUTOSKILL_RUNTIME_CONTEXT` 传入；`--session` 仍独立选择任务。错误保留 `error` 文字，并可带 `code/details`；幂等冲突和过期版本需要读取现状后重新计划，不能盲目重复业务动作。
 
-`workflow next` 返回 `binding_token`；录制、保存和执行该工作项时，继续传全局 `--workflow-binding <token>`（或 `AUTOSKILL_WORKFLOW_BINDING`）。它关联具体工作项，与 `--session` 的浏览器隔离不同。同一任务会话有多个已领取工作项时必须明确绑定，不能猜选最新一项。
-
 通用 CLI 的宿主默认 `generic`；DSH 注册的运行绑定显式选择 `dsh`。宿主投递提供的全局 `--host-session <宿主会话>`（或 `AUTOSKILL_HOST_SESSION_ID`）让后续判定回到该宿主会话，不改变浏览器 `--session`。宿主的模型配置继续由宿主管理，autoSkill 不另建模型配置。
-
-## 工作流
-
-| 命令 | 说明 |
-| --- | --- |
-| `workflow start <项目> --file <定义.json> --idempotency-key <标识>` | 创建持久流程，定义包含 `title/goal/sources/artifacts/validation` |
-| `workflow revise <工作流> --file <定义.json> --idempotency-key <标识> [--expected-hash]` | 提交非空新 sources，开启新维护周期；可更新 title/goal/validation，保留旧版本与执行结果 |
-| `workflow status <工作流> [--limit] [--cursor] [--all]` | 纯读取状态及工作项；完成与业务通过是不同字段 |
-| `workflow read <工作流> [--kind definition] [--offset] [--limit] [--head] [--text-offset] [--text-length]` | 按需读取 sources/requirements/scenarios/oracles/materialization/knowledge；后续页保留 head，大文档按字符续读 |
-| `workflow next <工作流> --idempotency-key <标识> [--owner] [--lease-seconds 300]` | 领取一项任务，返回 item、attempt、lease、输入引用和提交字段 |
-| `workflow submit <工作流> <item> --lease-token <token> --attempt-id <attempt> --idempotency-key <标识> --file <结果.json>` | 提交候选定义或诊断；实际执行结论由内核读取证据 |
-| `workflow heartbeat <工作流> <item> --lease-token <token> --attempt-id <attempt> --idempotency-key <标识> [--lease-seconds] [--file <检查点.json>]` | 续租并持久保存检查点 |
-| `workflow release <工作流> <item> --lease-token <token> --attempt-id <attempt> --idempotency-key <标识> [--file <检查点.json>]` | 释放工作；未知副作用进入恢复，不自动重播 |
-| `workflow recover <工作流> --idempotency-key <标识>` | 调和已提交定义、实际执行与恢复日志 |
-| `workflow cancel <工作流> --idempotency-key <标识>` / `workflow resume <工作流> --idempotency-key <标识>` | 持久暂停/恢复流程；不会改写已有业务失败 |
-| `failure-context <项目> --run <运行ID> --execution-attempt <执行回执ID> --case <用例ID>` | 只读失败上下文与已核验的证据引用，不执行、不领取、不导出、不提交诊断；显式身份不能用最新结果代替 |
-
-同一逻辑请求重试使用同一幂等标识、相同输入；新的意图才生成新标识。已成功但响应丢失的提交返回原收据。`next` 是领取，会改变状态，不能当只读轮询。
-
-诊断提交使用 `{manifest_hash,diagnoses:[{target_id,disposition,reason,evidence_refs}]}`，逐项覆盖当前 `diagnostic_targets`；`disposition` 为 `business_defect/repair/retry/incomplete`。证据缺失、损坏或外部操作结果未知只能 `incomplete`；任一目标 incomplete 就停止该周期自动维护/重试，既有 Fail 保留。工作流租约 `attempt_id` 与真实执行 `execution_attempt_id` 分开。旧版无清单诊断仅保留 `incomplete` 兼容，其他结论需升级到逐目标提交。
-
-知识阶段使用 `{schema_version:2,mutations:[...]}`；支持带 `client_key` 的 create、带 `expected_revision/expected_content_hash` 的 revise/withdraw，完整合同见 [诊断与知识闭环](diagnosis-knowledge.md)。所有阶段都可在提交信封中用 `knowledge_used:[{owner_project_id,id,revision,content_hash,purpose}]` 声明实际引用；它不嵌入阶段 payload，也不证明知识带来提升。
 
 ## 原生资产、会话捕获与宿主判定
 
-运行、结果与宿主上下文的统一 `state`、当前/历史周期、1 秒内联动和报告手动重试，见 [状态分类与联动](state-contract.md)。`workflow status <工作流> --cycle current|all` 默认 current；状态读取不触发执行或报告生成。
+运行、结果与宿主上下文的统一 `state` 和报告重试见 [状态分类与联动](state-contract.md)。
 
 | 命令 | 说明 |
 | --- | --- |
@@ -110,10 +87,10 @@ DSH 注册命令中的 `--runtime-context <绑定值>` 同时固定 workspace �
 | --- | --- |
 | `schedule list [--project <项目>] [--offset] [--limit] [--all]` / `schedule show <任务>` | 分页查看持久调度 |
 | `schedule create --file <定义.json>` / `schedule update <任务> --file <定义.json>` | 共用 HTTP 调度服务；创建提供 idempotency_key，更新提供 expected_revision |
-| `schedule run <任务> [--idempotency-key]` | 创建一次即时 occurrence；维护任务返回 awaiting_host，不代表 AI 已执行 |
+| `schedule run <任务> [--idempotency-key]` | 提交一次即时执行，返回运行标识 |
 | `schedule pause <任务> [--expected-revision]` / `schedule resume <任务> [--expected-revision]` / `schedule delete <任务>` | 修改调度生命周期 |
 
-kind 为 replay/native/maintenance；replay 选项目及 case_ids，native 选 asset_id/parameters，maintenance 选 workflow_id/host/parameters。规则仍由 autoSkill 的 interval/at/daily/weekly 时钟负责，DSH 只接收已到期的单次投递，不再建立第二个重复时钟。投递回执只证明指令已进入宿主会话，不证明流程完成；宿主退出期间保留 outbox。
+回放任务使用 `kind: replay`，指定项目和用例。原生任务使用 `kind: native`，指定资产和参数。定时规则支持 `interval`、`at`、`daily` 和 `weekly`。
 
 回放任务定义可提供 `headed: false` 隐藏浏览器窗口，`true` 显示。这个选择保存在任务中，编辑、立即运行、到期执行和重启后继续使用。旧任务或省略该字段的 CLI 任务沿用当前数据目录保存的回放窗口偏好，默认显示窗口。仪表盘新建任务会将当前窗口偏好作为初始值。原生资产自己的浏览器启动方式由其原脚本控制。
 

@@ -23,7 +23,6 @@ export async function render(view) {
   let body;
   if (!tasks.length) {
     body = empty({ glyph: 'clock', title: scope().projects.length ? '所选项目还没有定时任务' : '还没有定时任务',
-      text: '安排用例回放、原生资产或 AI 维护工作流。自动回放和原生执行需要本机队列运行，AI 维护还需要在线宿主。',
       actions: projects.length ? h('button', { class: 'btn primary', onClick: () => editor(null, refresh, projects) }, icon('plus'), '新建定时任务')
         : h('a', { class: 'btn', href: href('cases') }, '先创建一个项目') });
   } else {
@@ -41,11 +40,7 @@ export async function render(view) {
         now.addEventListener('click', async (event) => {
           event.stopPropagation();
           const run = await attempt(() => api(`/tasks/${task.id}/run`, { method: 'POST', body: {} }), now);
-          if (!run) return;
-          if (run.status === 'awaiting_host') {
-            toast('维护任务已入队，等待宿主接续；送达不表示维护完成');
-            refresh();
-          } else go((task.kind === 'native' ? 'native-runs/' : 'runs/') + run.id);
+          if (run) go((task.kind === 'native' ? 'native-runs/' : 'runs/') + run.id);
         });
         const remove = h('button', { class: 'btn sm icon danger', 'aria-label': `删除「${task.title}」`, title: '删除' }, icon('trash'));
         remove.addEventListener('click', async (event) => {
@@ -77,7 +72,7 @@ export async function render(view) {
 
 function taskDescription(task) {
   if (task.kind === 'native') return `${task.project_name} · 原生资产 ${task.asset_id}`;
-  if (task.kind === 'maintenance') return `${task.project_name} · AI 维护 ${task.workflow_id} · 等待在线宿主接续`;
+  if (task.kind === 'maintenance') return `${task.project_name} · 旧工作流任务已停用`;
   const headed = task.headed ?? task.effective_headed ?? preferredHeaded();
   const context = [task.environment_name, task.account_label].filter(Boolean);
   return [task.project_name, ...context, task.case_ids.length ? task.case_ids.length + ' 条用例' : '全部用例',

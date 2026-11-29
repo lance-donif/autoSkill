@@ -51,7 +51,6 @@ from .project_settings import register as register_project_settings
 from .project_settings import session_summary_for_project
 from .sync import register as register_sync
 from .ui_assets import mount_ui
-from .workflows import register as register_workflows
 
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
 # Windows may map .js to text/plain in the registry; browsers then refuse ES modules.
@@ -270,7 +269,6 @@ def create_app(port: int = 8787, start_worker: bool = True, *, role: str = "dev"
     _register_task_report_routes(app)
     _register_schedule_routes(app)
     _register_context_routes(app)
-    _register_workflow_routes(app)
     _register_asset_routes(app)
     _register_conversation_routes(app)
     _register_judge_routes(app)
@@ -287,7 +285,6 @@ def create_app(port: int = 8787, start_worker: bool = True, *, role: str = "dev"
     register_load_testing(app)
     register_conversations(app)
     register_native_tools(app)
-    register_workflows(app)
     _register_unknown_route(app)
 
     app.state.ui_revision = mount_ui(app, paths.APP / "ui")
@@ -325,14 +322,13 @@ def _register_http_handlers(app: FastAPI, port: int) -> None:
             allowed = {request_origin} if app.state.role == "center" else {("http", host, port) for host in LOCAL_HOSTS}
             if (origin and _http_origin(origin) not in allowed) or request.headers.get("sec-fetch-site") == "cross-site":
                 return JSONResponse({"detail": "拒绝跨站请求"}, status_code=403)
-        from ..workflow import use_binding
 
         try:
             session_id = _identity_header(request, "x-autoskill-session")
             _identity_header(request, "x-autoskill-host-session")
         except ValueError as error:
             return JSONResponse({"detail": str(error), "code": "validation_error"}, status_code=400)
-        with task_context.use_session(session_id), use_binding(request.headers.get("x-autoskill-workflow-binding")):
+        with task_context.use_session(session_id):
             response = await call_next(request)
         if request.url.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
@@ -405,7 +401,7 @@ def _register_overview_routes(app: FastAPI) -> None:
         stdin_text = body.get("stdin") if isinstance(body.get("stdin"), str) else None
         msys_root = body.get("msys_root") if isinstance(body.get("msys_root"), str) else None
         return bridge.execute(argv, stdin_text, msys_root, body.get("headed"), body.get("session_id"), body.get("case_skill"),
-                              body.get("caller_cwd"), body.get("attachments"), body.get("workflow_binding"),
+                              body.get("caller_cwd"), body.get("attachments"),
                               body.get("host", "generic"), body.get("host_session_id", ""))
 
     @app.get("/api/summary")
@@ -831,6 +827,16 @@ def _register_context_routes(app: FastAPI) -> None:
     def case(project_id: str, case_id: str):
         return case_editing.get(project_id, case_id)
 
+    @app.get("/api/failure-context/{project_id}")
+    def failure(project_id: str, request: Request):
+        from .. import failure_context
+
+        query = request.query_params
+        identifiers = {key: query.get(key) for key in ("run_id", "execution_attempt_id", "case_id")}
+        if not all(identifiers.values()):
+            raise ValueError("读取失败上下文需要 run_id、execution_attempt_id 和 case_id")
+        return failure_context.read(project_id, **identifiers)
+
     @app.get("/api/projects/{project_id}/knowledge")
     def knowledge(project_id: str, request: Request):
         return context_service.knowledge(project_id, **_reader_options(request), query=request.query_params.get("query", ""))
@@ -849,64 +855,6 @@ def _register_context_routes(app: FastAPI) -> None:
     @app.put("/api/projects/{project_id}/knowledge/{path:path}")
     def write_knowledge(project_id: str, path: str, body: dict):
         return knowledge_files.write(project_id, path, body.get("content"), body.get("expected_hash"))
-
-
-def _workflow_action(workflow_id: str, action: str, body: dict) -> dict:
-    from .. import workflow
-
-    options = {"idempotency_key": body.get("idempotency_key", "")}
-    if action == "revise":
-        from pathlib import Path
-
-        spec = command_input.normalize_payload(body.get("spec", {}), "workflow", "revise", Path(body.get("base_dir") or paths.workspace()))
-        return workflow.revise(workflow_id, spec, **options, expected_hash=body.get("expected_hash"))
-    if action == "next":
-        return workflow.next_task(workflow_id, **options, owner=body.get("owner"), lease_seconds=body.get("lease_seconds", 300))
-    if action in ("recover", "cancel", "resume"):
-        return getattr(workflow, action)(workflow_id, **options)
-    if action not in ("submit", "heartbeat", "release"):
-        raise ValueError("没有这个工作流操作")
-    options.update(lease_token=body.get("lease_token", ""), attempt_id=body.get("attempt_id", ""))
-    if action == "submit":
-        options["payload"] = body.get("payload", {})
-        options["knowledge_used"] = body.get("knowledge_used")
-    else:
-        options["checkpoint"] = body.get("checkpoint")
-        if action == "heartbeat":
-            options["lease_seconds"] = body.get("lease_seconds", 300)
-    return getattr(workflow, action)(workflow_id, body.get("item_id", ""), **options)
-
-
-def _register_workflow_routes(app: FastAPI) -> None:
-    @app.post("/api/workflows")
-    async def create(request: Request):
-        from pathlib import Path
-
-        from .. import workflow
-
-        body = await request.json()
-        spec = command_input.normalize_payload(body.get("spec", {}), "workflow", "start", Path(body.get("base_dir") or paths.workspace()))
-        return workflow.create(body.get("project_id", ""), spec, idempotency_key=body.get("idempotency_key", ""))
-
-    @app.get("/api/workflows/{workflow_id}")
-    def status(workflow_id: str, request: Request):
-        from .. import workflow
-
-        return workflow.status(workflow_id, limit=int(request.query_params.get("limit", 50)), cursor=request.query_params.get("cursor"),
-                               cycle=request.query_params.get("cycle", "current"))
-
-    @app.get("/api/workflows/{workflow_id}/read")
-    def read(workflow_id: str, request: Request):
-        from .. import workflow
-
-        query = request.query_params
-        return workflow.read(workflow_id, kind=query.get("kind", "definition"), offset=int(query.get("offset", 0)), limit=int(query.get("limit", 50)),
-                             head=query.get("head"), text_offset=int(query["text_offset"]) if "text_offset" in query else None,
-                             text_length=int(query.get("text_length", 12000)))
-
-    @app.post("/api/workflows/{workflow_id}/{action}")
-    async def action(workflow_id: str, action: str, request: Request):
-        return _workflow_action(workflow_id, action, await request.json())
 
 
 def _register_asset_routes(app: FastAPI) -> None:

@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "skills/autoskill/app"
 sys.path.insert(0, str(APP))
 
-from autoskill import builder, db, host_bindings, host_context, native_run, paging, paths, projects, runner, task_context, task_reports, workflow
+from autoskill import builder, db, host_bindings, host_context, native_run, paging, paths, projects, runner, task_context, task_reports
 from autoskill.server import jobs, scheduler
 from autoskill.server.app import create_app
 
@@ -192,14 +192,10 @@ class HostContextTests(unittest.TestCase):
 
     def test_context_is_read_only_and_revision_is_stable_until_scoped_state_changes(self):
         project = self.project()
-        flow = workflow.create(project, {"title": "Workflow", "sources": [{"id": "source", "text": "Expected business output"}]}, idempotency_key="flow")
-        workflow.next_task(flow["workflow_id"], idempotency_key="claim")
-        binding = self.bind(project_id=project, workflow_id=flow["workflow_id"])
+        binding = self.bind(project_id=project)
         self.select(binding)
         before, files = self.logical_state(), self.files()
-        with patch.object(workflow, "status", side_effect=AssertionError("Must not reconcile")), \
-                patch.object(task_reports, "for_run", side_effect=AssertionError("Must not export")), \
-                patch.object(task_reports, "for_workflow", side_effect=AssertionError("Must not export")), \
+        with patch.object(task_reports, "for_run", side_effect=AssertionError("Must not export")), \
                 patch.object(native_run, "get", side_effect=AssertionError("Must not load execution")), \
                 patch.object(db, "init", side_effect=AssertionError("Must not migrate")):
             first, second = self.context(), self.context()
@@ -208,27 +204,8 @@ class HostContextTests(unittest.TestCase):
         self.assertEqual(self.files(), files)
         self.bind("task-other", session="host-B")
         self.assertEqual(self.context()["context_revision"], first["context_revision"])
-        self.assertEqual(first["pending"]["workflow_items"], 1)
+        self.assertEqual(first["pending"]["workflow_items"], 0)
         self.assertIsNone(first["cli_context"]["workflow_binding"])
-
-    def test_workflow_runs_follow_cycle_links_and_old_cycle_never_follows_revise(self):
-        project = self.project()
-        flow = workflow.create(project, {"title": "Workflow", "sources": [{"id": "source", "text": "Original requirement"}]}, idempotency_key="flow")
-        run = runner.create(project, session_id=flow["workflow_id"])
-        with db.connect() as connection:
-            connection.execute("UPDATE workflow_items SET run_id=? WHERE workflow_id=?", (run["id"], flow["workflow_id"]))
-        binding = self.bind(project_id=project, workflow_id=flow["workflow_id"])
-        self.select(binding)
-        first = self.context()
-        self.assertEqual(first["runs"]["items"][0]["id"], run["id"])
-        self.assertNotEqual(run["session_id"], binding["task_session_id"])
-        workflow.revise(flow["workflow_id"], {"sources": [{"id": "source2", "text": "New requirement"}]}, idempotency_key="revise")
-        later = self.context()
-        self.assertEqual(later["status"], "stale_cycle")
-        self.assertEqual(later["workflow"]["cycle_id"], first["workflow"]["cycle_id"])
-        self.assertNotEqual(later["workflow"]["cycle_id"], later["workflow"]["current_cycle_id"])
-        self.assertEqual(later["reports"][0]["report_id"], first["reports"][0]["report_id"])
-        self.assertIsNone(later["workflow"]["conclusion"])
 
     def test_legacy_session_does_not_claim_all_unnamed_runs_and_reports_remain_unverified(self):
         project = self.project()
@@ -325,30 +302,6 @@ class HostContextTests(unittest.TestCase):
         self.assertEqual((before["runs"]["items"][0]["status"], before["runs"]["items"][0]["done"]), ("Queued", 0))
         self.assertEqual((after["runs"]["items"][0]["status"], after["runs"]["items"][0]["done"]), ("Running", 1))
         self.assertNotEqual(before["context_revision"], after["context_revision"])
-
-    def test_http_contract_and_exact_request_lookup_do_not_renew_workflow_leases(self):
-        project = self.project()
-        flow = workflow.create(project, {"title": "HTTP workflow", "sources": [{"id": "source", "text": "Requirements"}]}, idempotency_key="flow")
-        claimed = workflow.next_task(flow["workflow_id"], idempotency_key="original")
-        with TestClient(create_app(start_worker=False), base_url="http://127.0.0.1:8787") as client:
-            body = {"host": "dsh", "host_session_id": "A/中文", "task_session_id": "task with spaces", "workflow_id": flow["workflow_id"], "idempotency_key": "bind"}
-            result = client.post("/api/host/bindings", json=body)
-            self.assertEqual(result.status_code, 200, result.text)
-            item = result.json()["binding"]
-            args = {"host": "dsh", "host_session_id": "A/中文"}
-            self.assertEqual(client.get("/api/host/context", params=args).json()["status"], "selection_required")
-            select = client.post("/api/host/bindings/select", json={**args, "binding_id": item["id"], "expected_revision": 0, "idempotency_key": "select"})
-            self.assertEqual(select.status_code, 200)
-            self.assertEqual(client.get("/api/host/context", params=args).json()["binding"]["id"], item["id"])
-            original = client.get("/api/host/requests", params={**args, "kind": "workflow", "scope": flow["workflow_id"], "key": "original"})
-            self.assertEqual(original.json()["response"], claimed)
-            self.assertEqual(original.json()["state"], "completed")
-            before = self.logical_state()
-            client.get("/api/host/requests", params={**args, "kind": "workflow", "scope": flow["workflow_id"], "key": "missing"})
-            client.get("/api/host/context", params=args)
-            self.assertEqual(self.logical_state(), before)
-            bad = client.post("/api/host/bindings/select", json={**args, "binding_id": item["id"], "expected_revision": 0, "idempotency_key": "stale"})
-            self.assertEqual((bad.status_code, bad.json()["code"]), (400, "revision_conflict"))
 
     def test_utf8_session_headers_override_plain_headers_and_keep_json_host_identity(self):
         app = create_app(start_worker=False)

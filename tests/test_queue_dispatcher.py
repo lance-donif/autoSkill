@@ -344,18 +344,6 @@ class DispatcherTests(unittest.TestCase):
         scheduler.set_enabled(task["id"], False)
         self.wait(lambda: not runner.process_alive(dispatcher["pid"]))
 
-    def test_future_maintenance_creates_one_durable_host_delivery(self):
-        setup = self.queued(0)
-        jobs.cancel(setup["id"])
-        due = datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=1.2)
-        task = scheduler.create({"project_id": setup["project_id"], "title": "Future maintenance", "kind": "maintenance",
-                                 "workflow_id": "synthetic-workflow", "rule": {"kind": "at", "at": due.isoformat()}})
-        self.ensure()
-        self.wait(lambda: bool(db.one("SELECT id FROM host_outbox WHERE task_id = ?", (task["id"],))))
-        self.assertEqual(len(db.rows("SELECT * FROM host_outbox WHERE task_id = ?", (task["id"],))), 1)
-        self.assertEqual(db.one("SELECT state FROM host_outbox WHERE task_id = ?", (task["id"],))["state"], "pending")
-        self.assertEqual(self.sites[0].requests, 0)
-
     def _maintenance_window(self, window):
         setup = self.queued(0)
         jobs.cancel(setup["id"])

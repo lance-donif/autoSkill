@@ -13,7 +13,6 @@ const NAV = [
 ];
 const PAGE_LABELS = {
   ...Object.fromEntries(NAV),
-  workflows: '需求与工作流',
   'project-materials': '项目资料',
   'native-assets': '原生资产',
   conversations: '多轮对话',
@@ -220,8 +219,8 @@ export function renderScope() {
     replaceScope(bar, note && h('span', { class: 'scope-text' }, note), h('span', { class: 'grow' }), runSettings());
     return;
   }
-  const timeless = ['schedules', 'workflows', 'case-plans'].includes(page);
-  const projects = ['workflows', 'case-plans'].includes(page) ? state.allProjects : state.projects;
+  const timeless = ['schedules', 'case-plans'].includes(page);
+  const projects = page === 'case-plans' ? state.allProjects : state.projects;
 
   const projectButton = h('button', { class: 'btn', 'aria-label': '筛选项目' }, icon('folder'), projectText(s), icon('chevron'));
   const projectPicker = menuButton(projectButton, (menu, close) => {

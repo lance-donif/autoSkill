@@ -306,7 +306,6 @@ export async function filesApi(ctx) {
   }
   if (['project-materials', 'shares'].includes(resource)) return materialsApi(ctx);
   if (resource === 'projects' && section === 'knowledge-search' && method === 'GET') return searchMaterials(ctx, pid);
-  if (resource === 'workflows' && method === 'GET' && !pid) return fixtures['/workflows'] || { items: [], total: 0 };
   if (resource === 'conversations' || resource === 'assets' || resource === 'knowledge') return fixtures[path];
   return undefined;
 }

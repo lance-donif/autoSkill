@@ -32,14 +32,14 @@ test('host context is read-only, explicitly selected and isolated between real D
   assert.deepEqual(unselected.reports, []);
   const selectedB = await service.context(ownerB);
   assert.equal(selectedB.binding.id, kernel.bindings.B.id);
-  assert.equal(selectedB.workflow.workflow_id, kernel.flows.B.workflow_id);
+  assert.equal(selectedB.binding.project_id, kernel.project);
   assert.equal(selectedB.cli_context.session_id, 'task-B');
-  assert.equal(JSON.stringify(selectedB).includes(kernel.flows.A.workflow_id), false);
+  assert.equal(JSON.stringify(selectedB).includes(kernel.bindings.A.task_session_id), false);
   assert.equal(JSON.stringify(selectedB).includes(kernel.bindings.report.id), false);
   await assert.rejects(service.context(ownerB, { binding_id: kernel.bindings.A.id }), { code: 'not_found' });
   const explicitA = await service.context(ownerA, { binding_id: kernel.bindings.A.id });
   assert.equal(explicitA.binding.id, kernel.bindings.A.id);
-  assert.equal(explicitA.workflow.counts.leased, 1, 'reading an expired lease must not expire or claim it');
+  assert.equal(explicitA.workflow, null);
   assert.equal(explicitA.cli_context.session_id, 'task-A');
   const report = await service.context(ownerA, { binding_id: kernel.bindings.report.id });
   assert.equal(report.runs.items.length, 1);
@@ -104,8 +104,8 @@ test('real DSH pre-step waterfall preserves peers and rejection, deduplicates co
   assert.equal(ownMessages(retained)[0], ownMessages(firstA)[0]);
   const firstB = await preStep(ownerB, 1);
   assert.equal(ownMessages(firstB).length, 1);
-  assert.match(textOf(ownMessages(firstB)[0]), new RegExp(kernel.flows.B.workflow_id));
-  assert.equal(textOf(ownMessages(firstB)[0]).includes(kernel.flows.A.workflow_id), false);
+  assert.match(textOf(ownMessages(firstB)[0]), new RegExp(kernel.bindings.B.task_session_id));
+  assert.equal(textOf(ownMessages(firstB)[0]).includes(kernel.bindings.A.task_session_id), false);
   admit(ownerB, firstB);
   assert.equal(ownMessages(await preStep(ownerB, 2)).length, 0);
   const callsBeforeReject = requests.length;
@@ -132,7 +132,7 @@ test('real DSH pre-step waterfall preserves peers and rejection, deduplicates co
   const afterSelection = await kernel.snapshot();
   const changed = await preStep(ownerA, 5);
   assert.equal(ownMessages(changed).length, 1, 'a changed selection must produce a fresh snapshot');
-  assert.match(textOf(ownMessages(changed)[0]), new RegExp(kernel.flows.A.workflow_id));
+  assert.match(textOf(ownMessages(changed)[0]), new RegExp(kernel.bindings.A.task_session_id));
   admit(ownerA, changed);
   assert.equal(ownMessages(await preStep(ownerA, 6)).length, 0);
   assert.deepEqual(await kernel.snapshot(), afterSelection, 'publishing the new snapshot remains read-only');

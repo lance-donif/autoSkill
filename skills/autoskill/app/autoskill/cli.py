@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import json
 import os
 import sys
@@ -198,44 +197,6 @@ def _reader_commands(sub) -> None:
     failure.add_argument("--case", required=True, dest="case_id")
 
 
-def _workflow_commands(sub) -> None:
-    workflow = sub.add_parser("workflow", help="持久化测试工作流").add_subparsers(dest="action", required=True)
-    start = workflow.add_parser("start")
-    start.add_argument("project")
-    start.add_argument("--file", required=True, help="工作流 JSON；- 表示完整标准输入")
-    start.add_argument("--idempotency-key", required=True)
-    revise = workflow.add_parser("revise")
-    revise.add_argument("workflow")
-    revise.add_argument("--file", required=True, help="新来源版本 JSON；候选定义由内核条件发布")
-    revise.add_argument("--idempotency-key", required=True)
-    revise.add_argument("--expected-hash")
-    status = workflow.add_parser("status")
-    status.add_argument("workflow")
-    status.add_argument("--cycle", choices=("current", "all"), default="current", help="默认当前周期；all 包含历史周期")
-    _page_options(status)
-    reader = workflow.add_parser("read")
-    reader.add_argument("workflow")
-    reader.add_argument("--kind", default="definition")
-    reader.add_argument("--offset", type=int, default=0)
-    reader.add_argument("--limit", type=int, default=50)
-    reader.add_argument("--head", help="固定 domain_head，跨页读取同一版本")
-    reader.add_argument("--text-offset", type=int, help="按字符读取较大的定义文档")
-    reader.add_argument("--text-length", type=int, default=12000)
-    for name in ("next", "submit", "heartbeat", "release", "recover", "cancel", "resume"):
-        operation = workflow.add_parser(name)
-        operation.add_argument("workflow")
-        operation.add_argument("--idempotency-key", required=True)
-        if name in ("submit", "heartbeat", "release"):
-            operation.add_argument("item")
-            operation.add_argument("--lease-token", required=True)
-            operation.add_argument("--attempt-id", required=True)
-            operation.add_argument("--file", required=name == "submit", help="提交或检查点 JSON；- 表示完整标准输入")
-        if name in ("next", "heartbeat"):
-            operation.add_argument("--lease-seconds", type=int, default=300)
-        if name == "next":
-            operation.add_argument("--owner")
-
-
 def _asset_commands(sub) -> None:
     assets = sub.add_parser("asset", help="导入与查看原生测试资产").add_subparsers(dest="action", required=True)
     importer = assets.add_parser("import")
@@ -317,7 +278,7 @@ def _conversation_commands(sub) -> None:
 
 
 def _schedule_commands(sub) -> None:
-    schedule = sub.add_parser("schedule", help="持久化回放、原生执行与 AI 维护调度").add_subparsers(dest="action", required=True)
+    schedule = sub.add_parser("schedule", help="定时回放与原生执行").add_subparsers(dest="action", required=True)
     listing = schedule.add_parser("list")
     listing.add_argument("--project", action="append", dest="projects")
     listing.add_argument("--offset", type=int, default=0)
@@ -375,7 +336,6 @@ def parser(*, include_run_engines: bool = True) -> argparse.ArgumentParser:
     top = CommandParser(prog="autoskill", description="录一次，到处回放：录制浏览器操作与接口，生成无需 AI 的回放用例。")
     top.add_argument("--session", help="AI 测试会话标识；同一任务每条命令使用同一个值，也可设 AUTOSKILL_SESSION")
     top.add_argument("--runtime-context", help="插件提供的工作区与服务绑定；沿用注册 Skill 中的前缀")
-    top.add_argument("--workflow-binding", help="workflow next 返回的 binding_token；把操作明确关联到该任务尝试")
     top.add_argument("--host-session", help="宿主提供的会话身份，供后续判定投递；不是浏览器任务身份")
     top.add_argument("--input-base", help=argparse.SUPPRESS)
     sub = top.add_subparsers(dest="command", required=True)
@@ -402,7 +362,6 @@ def parser(*, include_run_engines: bool = True) -> argparse.ArgumentParser:
     update.add_argument("--insecure-tls", choices=("on", "off"), help="内网自签名证书：on 表示不校验证书")
 
     _reader_commands(sub)
-    _workflow_commands(sub)
     _asset_commands(sub)
     _conversation_commands(sub)
     _judge_commands(sub)
@@ -721,48 +680,6 @@ def _dispatch_failure_context(args) -> tuple[dict, int]:
 
 def _input_json(args):
     return command_input.read_json(args.file, command=args.command, action=getattr(args, "action", None), base=command_input.base_directory(args))
-
-
-def _dispatch_workflow(args) -> tuple[dict, int]:
-    from . import workflow
-
-    if args.action == "start":
-        return workflow.create(args.project, _input_json(args), idempotency_key=args.idempotency_key), 0
-    if args.action == "revise":
-        return workflow.revise(args.workflow, _input_json(args), idempotency_key=args.idempotency_key, expected_hash=args.expected_hash), 0
-    if args.action == "read":
-        return workflow.read(args.workflow, kind=args.kind, offset=args.offset, limit=args.limit,
-                             head=args.head, text_offset=args.text_offset, text_length=args.text_length), 0
-    if args.action == "status":
-        value = workflow.status(args.workflow, limit=args.limit, cursor=args.cursor, cycle=args.cycle)
-        if args.all_items:
-            if args.cursor:
-                raise ValueError("--all 不能与 --cursor 同时使用")
-            items = list(value["items"])
-            while value.get("next_cursor"):
-                value = workflow.status(args.workflow, limit=args.limit, cursor=value["next_cursor"], cycle=args.cycle)
-                items.extend(value["items"])
-            value = {**value, "items": items, "cursor": None, "next_cursor": None}
-        return value, 0
-    options = {"idempotency_key": args.idempotency_key}
-    if args.action == "next":
-        return workflow.next_task(args.workflow, owner=args.owner, lease_seconds=args.lease_seconds, **options), 0
-    if args.action in ("submit", "heartbeat", "release"):
-        options.update(lease_token=args.lease_token, attempt_id=args.attempt_id)
-        if args.action == "submit":
-            payload = _input_json(args)
-            if isinstance(payload, dict) and "payload" in payload:
-                if set(payload) - {"payload", "knowledge_used"}:
-                    raise ValueError("提交信封只接受 payload 和 knowledge_used")
-                options.update(payload=payload["payload"], knowledge_used=payload.get("knowledge_used"))
-            else:
-                options["payload"] = payload
-        else:
-            options["checkpoint"] = _input_json(args) if args.file else None
-            if args.action == "heartbeat":
-                options["lease_seconds"] = args.lease_seconds
-        return getattr(workflow, args.action)(args.workflow, args.item, **options), 0
-    return getattr(workflow, args.action)(args.workflow, **options), 0
 
 
 def _dispatch_asset(args) -> tuple[dict, int]:
@@ -1147,7 +1064,6 @@ def dispatch(args) -> tuple[dict, int]:
         "delete": _dispatch_delete,
         "knowledge": _dispatch_knowledge,
         "failure-context": _dispatch_failure_context,
-        "workflow": _dispatch_workflow,
         "asset": _dispatch_asset,
         "engine": _dispatch_engine,
         "native": _dispatch_native,
@@ -1230,13 +1146,7 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as error:
         return emit({"error": str(error), "code": "validation_error"}, 2)
     identity = args.session if args.session is not None else task_context.session_id()
-    binding = args.workflow_binding or os.environ.get("AUTOSKILL_WORKFLOW_BINDING")
-    scope = contextlib.nullcontext()
-    if binding:
-        from . import workflow
-
-        scope = workflow.use_binding(binding)
-    with task_context.use_session(identity), scope:
+    with task_context.use_session(identity):
         return _main(args, argv)
 
 

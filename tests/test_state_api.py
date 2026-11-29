@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
 
 from fastapi.testclient import TestClient
 
-from autoskill import builder, data_refs, db, file_changes, load_testing, projects, report_locations, runner, task_report_data, task_reports, task_state, workflow_state
+from autoskill import builder, data_refs, db, file_changes, load_testing, projects, report_locations, runner, task_report_data, task_reports, task_state
 from autoskill.server import metrics
 from autoskill.server.app import create_app
 
@@ -92,27 +92,6 @@ class StateApiTests(unittest.TestCase):
         self.assertEqual(db.one("SELECT revision FROM state_revision WHERE id=1")["revision"], revision)
         db.update("runs", "evolving", {"future_value": "changed"})
         self.assertGreater(db.one("SELECT revision FROM state_revision WHERE id=1")["revision"], revision)
-
-    def test_current_cycle_is_shared_by_lists_and_counts_and_history_is_explicit(self):
-        workflow_state.init()
-        for identity in ("old", "current", "plain"):
-            self.queued(identity)
-        db.insert("workflow_runtime", {"id": "flow", "project_id": self.pid, "title": "周期", "cycle_id": "new", "created_at": db.now(), "updated_at": db.now()})
-        for sequence, (identity, cycle) in enumerate((("old", "old"), ("current", "new")), 1):
-            db.insert("workflow_items", {"id": "item-" + identity, "workflow_id": "flow", "sequence": sequence, "cycle_id": cycle,
-                                         "phase": "execute", "state": "waiting_execution", "run_id": identity, "created_at": db.now()})
-        current = self.client.get("/api/runs").json()
-        self.assertEqual({row["id"] for row in current["items"]}, {"current", "plain"})
-        self.assertEqual(self.client.get("/api/summary").json()["runs"]["total"], current["total"])
-        all_runs = self.client.get("/api/runs?cycle=all").json()
-        self.assertEqual(all_runs["total"], 3)
-        self.assertEqual(self.client.get("/api/summary?cycle=all").json()["runs"]["total"], 3)
-        self.assertEqual(self.client.get("/api/runs?cycle=invalid").status_code, 400)
-        for identity in ("current", "old"):
-            db.insert("results", {"run_id": identity, "project_id": self.pid, "case_id": "TC-API-001", "case_title": "周期结果",
-                                  "kind": "api", "engine": "http", "status": "Pass", "started_at": db.now()})
-        latest = metrics.results(metrics.Scope(), current_only=True)
-        self.assertEqual((latest["total"], latest["items"][0]["run_id"]), (1, "current"))
 
     def test_result_axes_filter_before_pagination_and_summary_uses_same_selection(self):
         run = self.measured()
