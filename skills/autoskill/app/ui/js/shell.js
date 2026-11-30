@@ -56,9 +56,9 @@ export function applyTheme(name) {
 }
 
 export function renderSide() {
-  const { page, id } = route();
+  const { page } = route();
   const role = state.status?.role ?? document.documentElement.dataset.role;
-  renderNavigation({ page, id, center: role === 'center', active: state.active, online: state.online });
+  renderNavigation({ page, center: role === 'center', active: state.active, online: state.online });
 }
 
 function projectText(s) {
@@ -69,7 +69,7 @@ function projectText(s) {
 
 /** One place for how cases are replayed: visible window and browser. */
 export function runSettings() {
-  const trigger = h('button', { class: 'btn', title: '回放设置' }, icon('sliders'), '回放设置');
+  const trigger = h('button', { class: 'btn sm', title: '回放设置' }, icon('sliders'), '回放设置');
   return menuButton(trigger, (menu) => {
     const browser = state.status?.browser ?? {};
     const toggle = (label, on, onChange) => {
@@ -100,7 +100,7 @@ class ScopeMenu extends Component {
     if (!host) return;
     const { name, glyph, label } = this.props;
     this.label = h('span', {}, label);
-    const button = h('button', { class: 'btn', 'aria-label': name }, icon(glyph), this.label, icon('chevron'));
+    const button = h('button', { class: 'btn sm', 'aria-label': name }, icon(glyph), this.label, icon('chevron'));
     host.append(menuButton(button, (menu, close) => this.props.build(menu, close)));
   };
 
@@ -113,20 +113,7 @@ function mountSettings(host) {
   if (host) host.append(runSettings());
 }
 
-function pageScopeNote(page, id) {
-  if (id) return ['runs', 'native-runs'].includes(page)
-    ? '仅显示本次执行；返回列表可继续筛选。' : '使用当前页面选择的项目与内容。';
-  const notes = {
-    data: '设置保存在当前数据目录中',
-    diagnostics: '检查当前机器的运行环境',
-    // These pages render their own project picker, so the bar carries only the replay settings.
-    'project-materials': '',
-    'native-assets': '',
-    conversations: '',
-    'native-runs': '查看原生执行记录',
-  };
-  return notes[page];
-}
+const SCOPE_PAGES = new Set(['dashboard', 'cases', 'runs', 'load-tests', 'schedules']);
 
 function projectMenu(menu, close, selection, projects) {
   const choose = (ids) => { close(); setScope({ projects: ids }); };
@@ -165,10 +152,9 @@ function ResetScope({ timeless }) {
   }, v(Glyph, { name: 'reset' }), '重置');
 }
 
-function ScopeBar({ page, note, selection, projects }) {
+function ScopeBar({ page, selection, projects }) {
   const spacer = v('span', { key: 'spacer', class: 'grow' });
   const settings = v('div', { key: 'settings', class: 'scope-control', ref: mountSettings });
-  if (note !== undefined) return [note && v('span', { key: 'note', class: 'scope-text' }, note), spacer, settings];
   const timeless = page === 'schedules';
   const reset = timeless ? selection.projects.length > 0 : !isDefaultScope(selection);
   return [
@@ -188,8 +174,8 @@ function ScopeBar({ page, note, selection, projects }) {
 export function renderScope() {
   const bar = document.getElementById('scope');
   const { page, id } = route();
-  bar.hidden = page === 'case-plans' || (page === 'load-tests' && !!id);
+  bar.hidden = !SCOPE_PAGES.has(page) || !!id;
   render(bar.hidden ? null : v(ScopeBar, {
-    key: page + '/' + (id || ''), page, note: pageScopeNote(page, id), selection: scope(), projects: state.projects,
+    key: page + '/' + (id || ''), page, selection: scope(), projects: state.projects,
   }), bar);
 }

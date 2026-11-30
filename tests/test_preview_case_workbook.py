@@ -7,6 +7,7 @@ from collections import Counter
 from io import BytesIO
 from pathlib import Path
 
+from dashboard_case_menu import pick_case_action
 from openpyxl import load_workbook
 from openpyxl.utils.cell import range_to_tuple
 from playwright.sync_api import expect
@@ -61,8 +62,12 @@ class PreviewCaseWorkbookTests(unittest.TestCase):
         self.fail(f"概览图表未引用此导出范围的用例结论和数量 {required}")
 
     def export_rows(self, expected, link="导出测试用例"):
+        role = "link"
+        if link == "导出测试用例":
+            self.page.get_by_role("button", name="项目更多操作", exact=True).click()
+            role = "menuitem"
         with self.page.expect_download() as event:
-            self.page.get_by_role("link", name=link, exact=True).click()
+            self.page.get_by_role(role, name=link, exact=True).click()
         download = event.value
         self.assertTrue(download.suggested_filename.endswith(".xlsx"))
         book = load_workbook(BytesIO(download.path().read_bytes()))
@@ -104,7 +109,7 @@ class PreviewCaseWorkbookTests(unittest.TestCase):
 
     def test_xml_characters_round_trip_in_exported_case_and_source(self):
         self.open_project("stock-room")
-        self.page.get_by_role("link", name="导出测试用例", exact=True).wait_for()
+        self.page.get_by_role("button", name="项目更多操作", exact=True).wait_for()
         case_id = "ST-API-001"
         text = '中文😀&<>"\t换行\n回车\r后\x00\x1f\ufffe|\uffff|\ud800|\udc00|字面\\ufffe'
         displayed = '中文😀&<>"\t换行\n回车\r后\\ufffe|\\uffff|\\ud800|\\udc00|字面\\ufffe'
@@ -146,7 +151,7 @@ class PreviewCaseWorkbookTests(unittest.TestCase):
         sample = self.open_project("stock-room")
         before = self.export_rows(self.expected)
         identity = "ST-API-001"
-        self.page.get_by_role("button", name=f"编辑用例 {identity}", exact=True).click()
+        pick_case_action(self.page, identity, "编辑")
         editor = self.page.get_by_role("dialog", name="编辑用例")
         fields = {"功能描述": "核对查询返回的可售数量", "前置条件": "库存样例包含两件可售商品",
                   "功能测试步骤": "打开样例库存\n查询可售商品数量", "预期结果": "2. 可售数量显示为 2 件"}

@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from dashboard_case_menu import pick_case_action
 from dashboard_revision_fixture import static_preview_body
 from playwright.sync_api import expect, sync_playwright
 
@@ -173,7 +174,7 @@ class DashboardDeletionTests(unittest.TestCase):
 
     def test_case_detail_close_and_row_delete_preserve_scope_and_other_cases(self):
         self.open("cases?projects=one&range=all")
-        self.page.get_by_role("button", name="删除用例 TC-001", exact=True).click()
+        pick_case_action(self.page, "TC-001", "删除")
         self.confirm("取消")
         self.assertEqual(self.mutations, [])
         self.page.get_by_text("Alpha case", exact=True).click()
@@ -182,7 +183,7 @@ class DashboardDeletionTests(unittest.TestCase):
         detail.locator(".drawer-foot").get_by_role("button", name="关闭", exact=True).click()
         expect(detail).to_be_hidden()
         self.assertEqual(self.mutations, [])
-        self.page.get_by_role("button", name="删除用例 TC-001", exact=True).click()
+        pick_case_action(self.page, "TC-001", "删除")
         self.confirm("删除用例")
         expect(self.page.get_by_text("Alpha case", exact=True)).to_have_count(0)
         expect(self.page.get_by_text("Beta case", exact=True)).to_be_visible()
@@ -211,7 +212,7 @@ class DashboardDeletionTests(unittest.TestCase):
     def test_case_row_delete_keeps_search_and_other_project(self):
         self.open("cases?range=all")
         self.page.get_by_role("searchbox", name="搜索用例", exact=True).fill("Alpha")
-        self.page.get_by_role("button", name="删除用例 TC-001", exact=True).click()
+        pick_case_action(self.page, "TC-001", "删除")
         self.confirm("删除用例")
         expect(self.page.get_by_role("searchbox", name="搜索用例", exact=True)).to_have_value("Alpha")
         expect(self.page.get_by_text("Alpha case", exact=True)).to_have_count(0)

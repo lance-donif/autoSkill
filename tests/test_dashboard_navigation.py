@@ -9,6 +9,104 @@ MENU = {"总览": "总览", "用例与设计表": "测试用例", "知识库": "
 
 
 class NavigationDashboardTests(DashboardWorkspace):
+    def test_compact_headers_and_case_actions_in_desktop_and_embed(self):
+        self.page.set_viewport_size({"width": 1920, "height": 1080})
+        for search in ("", "?embed=1"):
+            for route in ("cases", "case-plans", "runs", "load-tests", "project-materials", "data"):
+                with self.subTest(embed=search, route=route):
+                    self.page.goto(self.origin + "/" + search + "#/" + route + "?range=all")
+                    expect(self.page.locator("#view .page-head h1")).to_be_visible()
+                    expect(self.page.locator("#view > .page-head")).to_have_count(1)
+                    scope = self.page.locator("#scope")
+                    if route in ("cases", "runs", "load-tests"):
+                        expect(scope).to_be_visible()
+                    else:
+                        expect(scope).to_be_hidden()
+                    sections = self.page.locator("#view > .page-head #section-nav.seg")
+                    expect(sections).to_have_count(int(route in ("cases", "case-plans", "runs", "load-tests")))
+                    measure = self.page.evaluate("""() => {
+                        const head = document.querySelector('.page-head');
+                        const heading = head.querySelector('h1');
+                        const row = heading.getBoundingClientRect();
+                        const scope = document.querySelector('#scope').getBoundingClientRect();
+                        const compactSide = document.documentElement.dataset.embed === 'true';
+                        const sidebarHeight = compactSide ? document.querySelector('#side').getBoundingClientRect().height : 0;
+                        return {fixed: sidebarHeight + scope.height, aligned: [...head.querySelectorAll('.seg, .page-actions')]
+                            .every(node => Math.abs(node.getBoundingClientRect().top + node.getBoundingClientRect().height / 2
+                                - row.top - row.height / 2) <= 3)};
+                    }""")
+                    self.assertLessEqual(measure["fixed"], 104, measure)
+                    self.assertTrue(measure["aligned"], measure)
+            self.page.goto(self.origin + "/" + search + "#/cases?range=all")
+            row = self.page.locator('tr[data-case$="/TC-BEGIN"]')
+            expect(row.get_by_role("cell")).to_have_count(5)
+            expect(row.locator(".case-actions button")).to_have_text(["运行", "…"])
+            self.assertTrue(row.locator(".case-actions").evaluate("""node => {
+                const [run, menu] = [...node.querySelectorAll('button')].map(control => control.getBoundingClientRect());
+                return run.right <= menu.left && Math.abs(run.top - menu.top) <= 1;
+            }"""))
+            row.get_by_role("button", name="更多操作 TC-BEGIN", exact=True).click()
+            expect(row.get_by_role("menuitem")).to_have_text(["编辑", "移动到文件夹", "压测", "删除"])
+            expect(row.get_by_role("separator")).to_have_count(1)
+            self.page.keyboard.press("Escape")
+            ui = self.page.locator('tr[data-case$="/TC-UI"]')
+            ui.get_by_role("button", name="更多操作 TC-UI", exact=True).click()
+            expect(ui.get_by_role("menuitem")).to_have_text(["编辑", "移动到文件夹", "删除"])
+
+    def test_dev_dashboard_trend_takes_the_whole_row(self):
+        self.open("dashboard?range=all")
+        expect(self.page.get_by_role("heading", name="执行趋势")).to_be_visible()
+        expect(self.page.get_by_role("heading", name="定时任务", exact=True)).to_have_count(0)
+        self.assertTrue(self.page.locator(".dash-grid").first.evaluate(
+            "node => node.children.length === 1 && node.offsetWidth === node.firstElementChild.offsetWidth"))
+
+    def test_knowledge_anchor_and_dirty_draft_survive_navigation_and_sse(self):
+        other = projects.create("独立知识项目", "http://example.test", project_id="other-knowledge")
+        endpoint = f"/api/project-materials/{self.pid}/knowledge"
+        content = "[退款流程](#退款流程)\n\n" + "正文行\n\n" * 60 + "## 退款流程"
+        original = self.client.put(endpoint, json={"file": "Anchor.md", "content": content}).json()
+        self.open(f"project-materials?project={self.pid}&file=Anchor.md")
+        title = self.page.locator("#knowledge-退款流程")
+        expect(title).not_to_be_in_viewport()
+        self.page.get_by_role("link", name="退款流程", exact=True).click()
+        expect(title).to_be_in_viewport()
+        self.assertIn("file=Anchor.md", self.page.url)
+        reader = self.page.get_by_role("region", name="知识文件")
+        reader.get_by_role("button", name="编辑", exact=True).click()
+        draft = reader.get_by_role("textbox", name="内容")
+        draft.fill("未保存的草稿")
+        self.page.wait_for_function("window.dashboardRevisions.length > 0")
+        revision = self.page.evaluate("window.dashboardRevisions.length")
+        changed = self.client.put(endpoint, json={"file": "Anchor.md", "content": "另一会话保存", "expected_hash": original["sha256"]})
+        self.assertEqual(changed.status_code, 200, changed.text)
+        self.page.wait_for_function("count => window.dashboardRevisions.length > count", arg=revision)
+        expect(draft).to_have_value("未保存的草稿")
+        prompts = []
+
+        def dismiss(dialog):
+            prompts.append(dialog.message)
+            dialog.dismiss()
+
+        tree = self.page.get_by_role("navigation", name="知识目录")
+        cancel = reader.get_by_role("button", name="取消", exact=True)
+        choose = self.page.get_by_role("combobox", name="知识库项目")
+        self.page.on("dialog", dismiss)
+        cancel.click()
+        tree.get_by_role("button", name="index.md", exact=True).click()
+        choose.select_option(other["id"])
+        expect(choose).to_have_value(self.pid)
+        expect(draft).to_have_value("未保存的草稿")
+        self.page.wait_for_function("location.hash.includes('file=Anchor.md')")
+        self.assertEqual(prompts, ["放弃未保存的修改？"] * 3)
+        self.page.remove_listener("dialog", dismiss)
+        self.page.once("dialog", lambda dialog: dialog.accept())
+        cancel.click()
+        expect(draft).to_have_count(0)
+        replacement = self.client.put(endpoint, json={"file": "Anchor.md", "content": "SSE 刷新后的正文",
+                                                       "expected_hash": changed.json()["sha256"]})
+        self.assertEqual(replacement.status_code, 200, replacement.text)
+        expect(reader).to_contain_text("SSE 刷新后的正文")
+
     def test_idle_dashboard_uses_events_and_no_revision_polling(self):
         with self.page.expect_request(lambda request: request.url.endswith("/api/events")):
             self.open("dashboard?range=all")
@@ -238,6 +336,7 @@ class CenterNavigationTests(DashboardWorkspace):
 
         self.page.route("**/api/status", hold_status)
         self.open("dashboard?range=all")
+        expect(self.page.get_by_role("heading", name="定时任务", exact=True)).to_be_visible()
         main = self.page.get_by_role("navigation", name="主导航")
         expect(main.get_by_role("link")).to_have_text(
             ["总览", "用例与设计表", "知识库", "执行与压测", "定时巡检", "同步与数据"]

@@ -3,6 +3,7 @@ import ast
 import base64
 import copy
 import hashlib
+import io
 import json
 import os
 import re
@@ -18,6 +19,7 @@ from pathlib import Path
 from urllib.parse import urljoin
 from zipfile import ZipFile
 
+from dashboard_case_menu import pick_case_action
 from playwright.sync_api import expect, sync_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills/autoskill/app"))
@@ -134,24 +136,36 @@ class PagesBrowserTests(PagesWorkspace):
         return drawer
 
     def download_case_materials(self, project):
-        self.open(f"project-materials?project={project}&tab=testcases")
+        self.open(f"project-materials?project={project}")
+        expect(self.page.get_by_role("heading", name="知识库", exact=True)).to_be_visible()
         folder = self.scratch / "testcases"
         folder.mkdir(exist_ok=True)
+        source = self.page.evaluate("""async project => {
+            const index = await (await fetch('/api/project-materials/' + project)).json();
+            return Promise.all(index.items.filter(item => item.category === 'testcases').map(async item => ({
+                name: item.name, sha256: item.sha256, bytes: [...new Uint8Array(await (await fetch(item.download_url)).arrayBuffer())],
+            })));
+        }""", project)
+        by_name = {item["name"]: item for item in source}
         for name in store.FILES.values():
-            row = self.page.get_by_role("row").filter(has=self.page.get_by_text(name, exact=True))
-            with self.page.expect_download() as event:
-                row.get_by_role("link", name="下载", exact=True).click()
-            self.assertEqual(event.value.suggested_filename, name)
-            target = folder / name
-            event.value.save_as(target)
-            self.assertEqual(hashlib.sha256(target.read_bytes()).hexdigest(), row.locator("td[title]").get_attribute("title"))
+            item = by_name[name]
+            content = bytes(item["bytes"])
+            (folder / name).write_bytes(content)
+            self.assertEqual(hashlib.sha256(content).hexdigest(), item["sha256"])
         return {case["id"]: case for case in store.load_cases(self.scratch)}
 
-    def material_archive(self):
-        self.page.get_by_role("button", name="导出全部项目资料", exact=True).click()
-        with self.page.expect_download() as event:
-            self.page.get_by_role("link", name="下载项目资料 ZIP", exact=True).click()
-        return ZipFile(event.value.path())
+    def material_archive(self, project):
+        expect(self.page.get_by_role("heading", name="知识库", exact=True)).to_be_visible()
+        result = self.page.evaluate("""async project => {
+            const response = await fetch('/api/project-materials/' + project + '/export', {method: 'POST'});
+            if (!response.ok) return {error: (await response.json()).detail};
+            const receipt = await response.json();
+            const data = await fetch(receipt.download_url);
+            return {bytes: [...new Uint8Array(await data.arrayBuffer())]};
+        }""", project)
+        if "error" in result:
+            raise ValueError(result["error"])
+        return ZipFile(io.BytesIO(bytes(result["bytes"])))
 
     def test_case_file_downloads_and_archive_follow_edits_until_refresh(self):
         case_id = "ST-API-006"
@@ -159,7 +173,7 @@ class PagesBrowserTests(PagesWorkspace):
             before = self.download_case_materials("stock-room")
             drawer = self.drawer("stock-room", "账户", "登录库存系统")
             drawer.locator(".drawer-foot").get_by_role("button", name="关闭").click()
-            self.page.get_by_role("button", name=f"编辑用例 {case_id}", exact=True).click()
+            pick_case_action(self.page, case_id, "编辑")
             editor = self.page.get_by_role("dialog", name="编辑用例")
             description = "核对本次导出的库存登录用例"
             editor.get_by_label("功能描述", exact=True).fill(description)
@@ -170,15 +184,15 @@ class PagesBrowserTests(PagesWorkspace):
             self.assertEqual(current[case_id]["extensions"]["test_case_document"]["description"], description)
             self.assertEqual({**current, case_id: before[case_id]}, before)
 
-            with self.material_archive() as archive:
+            with self.material_archive("stock-room") as archive:
                 for name in store.FILES.values():
                     self.assertEqual(archive.read("testcases/" + name), (self.scratch / "testcases" / name).read_bytes())
                 self.assertEqual({case["id"]: case for case in json.loads(archive.read("cases.json"))}, current)
 
             self.open("cases?range=all&projects=stock-room")
-            self.page.get_by_role("button", name=f"删除用例 {case_id}", exact=True).click()
+            pick_case_action(self.page, case_id, "删除")
             self.page.get_by_role("alertdialog").get_by_role("button", name="删除用例", exact=True).click()
-            expect(self.page.get_by_role("button", name=f"删除用例 {case_id}", exact=True)).to_have_count(0)
+            expect(self.page.get_by_role("button", name=f"更多操作 {case_id}", exact=True)).to_have_count(0)
             self.assertEqual(self.download_case_materials("stock-room"), {key: case for key, case in current.items() if key != case_id})
             self.page.reload()
             self.assertEqual(self.download_case_materials("stock-room"), before)
@@ -186,7 +200,7 @@ class PagesBrowserTests(PagesWorkspace):
     def test_pages_knowledge_saves_and_searches_markdown_offline(self):
         with self.session(390):
             self.open("project-materials?project=runoob")
-            self.page.get_by_role("button", name="新建知识", exact=True).click()
+            self.page.get_by_role("button", name="新建文档", exact=True).click()
             reader = self.page.get_by_role("region", name="知识文件")
             reader.get_by_role("textbox", name="文件名", exact=True).fill("巡检/订单.md")
             reader.get_by_role("textbox", name="内容", exact=True).fill("# 订单巡检\n\n离线核对订单状态。")
@@ -220,16 +234,15 @@ class PagesBrowserTests(PagesWorkspace):
 
             self.page.route("**/preview/fixtures.json", serve_fixture)
             cases = self.download_case_materials("runoob")
-            with self.material_archive() as archive:
+            with self.material_archive("runoob") as archive:
                 self.assertEqual(archive.read("knowledge/" + filename), b"")
                 for name in store.FILES.values():
                     self.assertEqual(archive.read("testcases/" + name), (self.scratch / "testcases" / name).read_bytes())
                 self.assertEqual({case["id"]: case for case in json.loads(archive.read("cases.json"))}, cases)
             missing = True
             self.page.reload()
-            self.page.get_by_role("button", name="导出全部项目资料", exact=True).click()
-            expect(self.page.locator("#toasts")).to_contain_text("没有找到文件原件")
-            expect(self.page.get_by_role("link", name="下载项目资料 ZIP", exact=True)).to_have_count(0)
+            with self.assertRaisesRegex(ValueError, "没有找到文件原件"):
+                self.material_archive("runoob")
 
     def test_case_library_ui_and_api(self):
         for width in WIDTHS:
@@ -259,16 +272,16 @@ class PagesBrowserTests(PagesWorkspace):
                 checks = drawer.locator("table").filter(has_text="/role")
                 expect(checks.locator("tr")).to_contain_text(["状态码200", "字段 /role\"viewer\""])
                 drawer.locator(".drawer-foot").get_by_role("button", name="关闭").click()
-                self.page.get_by_role("button", name="编辑用例 ST-API-006", exact=True).click()
+                pick_case_action(self.page, "ST-API-006", "编辑")
                 editor = self.page.get_by_role("dialog", name="编辑用例")
                 expect(editor.get_by_label("功能描述", exact=True)).to_be_visible()
                 editor.get_by_label("功能描述", exact=True).fill("核对登录用户的角色")
                 editor.get_by_role("button", name="保存修改", exact=True).click()
                 expect(editor).to_have_count(0)
-                self.page.get_by_role("button", name="编辑用例 ST-API-006", exact=True).click()
+                pick_case_action(self.page, "ST-API-006", "编辑")
                 expect(editor.get_by_label("功能描述", exact=True)).to_have_value("核对登录用户的角色")
                 editor.get_by_role("button", name="取消", exact=True).click()
-                self.page.get_by_role("button", name="删除用例 ST-API-006", exact=True).click()
+                pick_case_action(self.page, "ST-API-006", "删除")
                 confirm = self.page.get_by_role("alertdialog")
                 expect(confirm).to_contain_text("登录库存系统")
                 confirm.get_by_role("button", name="删除用例", exact=True).click()

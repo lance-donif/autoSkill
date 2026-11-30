@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from dashboard_case_menu import pick_case_action
 from playwright.sync_api import expect
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -274,7 +275,7 @@ class DashboardStabilityTests(unittest.TestCase):
         title.press("Enter")
         dialog = self.page.get_by_role("dialog", name=case["title"], exact=True)
         dialog.get_by_role("button", name="关闭", exact=True).last.click()
-        self.page.get_by_role("button", name="编辑用例 " + case["case_id"], exact=True).click()
+        pick_case_action(self.page, case["case_id"], "编辑")
         editor = self.page.get_by_role("dialog", name="编辑用例", exact=True)
         editor.get_by_text("基本信息与测试数据", exact=True).click()
         edited = case["title"] + "（编辑预览）"
@@ -304,25 +305,20 @@ class DashboardStabilityTests(unittest.TestCase):
             environment = next((env for env in environments if env["id"] == detail.get("active_environment_id")), None)
             environment = environment or next((env for env in environments if env.get("is_default")), {})
             base_url = environment.get("base_url") or item["base_url"]
-            expect(head.locator(".sub")).to_have_text(f'{base_url} · 页面 {item["cases"]["ui"]} · 接口 {item["cases"]["api"]}')
+            expect(head.locator(".sub")).to_have_text(f'{base_url} · {item["cases"]["ui"] + item["cases"]["api"]} 条')
         expect(title).to_be_visible()
         expect(self.page.get_by_role("button", name=edited, exact=True)).to_have_count(0)
 
-    def test_case_filters_stick_below_the_visible_header(self):
+    def test_case_filters_share_the_title_row(self):
         self.open_static_preview("#/cases?range=all")
-        filters = self.page.locator(".case-filters")
+        filters = self.page.locator(".page-head .case-filters")
         expect(filters.get_by_role("searchbox", name="搜索用例")).to_be_visible()
-        for width, header in ((1440, "#scope"), (390, "#side")):
+        for width in (1440, 390):
             with self.subTest(width=width):
                 self.page.set_viewport_size({"width": width, "height": 720})
-                self.page.evaluate("window.scrollTo(0, 550)")
-                expect(filters).to_be_in_viewport()
-                self.page.wait_for_function("""selector => Math.abs(document.querySelector('.case-filters').getBoundingClientRect().top
-                    - document.querySelector(selector).getBoundingClientRect().bottom) < 2""", arg=header)
                 filters.get_by_role("button", name="接口", exact=True).click()
                 expect(filters.get_by_role("button", name="接口")).to_have_attribute("aria-pressed", "true")
                 filters.get_by_role("button", name="全部", exact=True).click()
-                self.page.evaluate("window.scrollTo(0, 0)")
 
     def test_static_observed_cases_link_to_timestamped_public_evidence(self):
         sample = self.open_static_preview("#/cases?range=all&projects=runoob")

@@ -6,6 +6,7 @@ import base64
 import tempfile
 from pathlib import Path
 
+from starlette.datastructures import UploadFile
 from starlette.requests import Request
 from starlette.responses import FileResponse
 
@@ -29,6 +30,17 @@ def _import(spec: dict) -> dict:
     return share.import_pack(str(Path(source).expanduser()), passphrase=passphrase or None, overwrite=overwrite)
 
 
+async def _upload_raw(project_id: str, request: Request, expected_workspace: str | None = None):
+    async with request.form(max_files=1, max_fields=0) as form:
+        file = form.get("file")
+        if not isinstance(file, UploadFile) or not file.filename:
+            raise ValueError("请选择资料文件")
+        if file.size is not None and file.size > 32 * 1024 * 1024:
+            raise ValueError("资料文件最大为 32 MiB")
+        with data_store.selected_workspace(expected_workspace):
+            return await asyncio.to_thread(project_materials.upload_knowledge, project_id, file.filename, file.file)
+
+
 def register(app: DashboardApp) -> None:
     @app.get("/api/project-materials")
     def index(request: Request):
@@ -41,9 +53,9 @@ def register(app: DashboardApp) -> None:
         return FileResponse(file, filename=file.name, media_type="application/zip")
 
     @app.get("/api/project-materials/{project_id}")
-    def materials(project_id: str):
+    def materials(project_id: str, category: str | None = None):
         with data_store.selected_workspace() as identity:
-            return {**project_materials.inventory(project_id), "workspace_identity": identity}
+            return {**project_materials.inventory(project_id, category), "workspace_identity": identity}
 
     @app.get("/api/project-materials/{project_id}/files/{file_id}")
     def download(project_id: str, file_id: str):
@@ -73,6 +85,8 @@ def register(app: DashboardApp) -> None:
     def remove(project_id: str, body: dict, expected_workspace: str | None = None):
         with data_store.selected_workspace(expected_workspace):
             return project_materials.write_knowledge(project_id, body.get("file"), "", body.get("expected_hash"), delete=True)
+
+    app.post("/api/project-materials/{project_id}/knowledge/raw")(_upload_raw)
 
     @app.post("/api/shares/export")
     def export_share(body: dict):

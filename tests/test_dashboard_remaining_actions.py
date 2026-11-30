@@ -202,6 +202,7 @@ class RemainingDashboardActionsTests(DashboardWorkspace):
         expect(reader.get_by_label("内容", exact=True)).to_have_value("本地尚未提交的草稿。")
         expect(reader.get_by_role("button", name="保存", exact=True)).to_be_enabled()
         self.assertEqual(file.read_text(), "另一会话保存的退款规则。")
+        self.page.once("dialog", lambda dialog: dialog.accept())
         reader.get_by_role("button", name="取消", exact=True).click()
         self.page.reload()
         tree.get_by_role("button", name="退款.md", exact=True).click()
@@ -220,26 +221,22 @@ class RemainingDashboardActionsTests(DashboardWorkspace):
         self.assign(["TC-CHECK"], parent)
         case_files = {file.relative_to(projects.path(self.pid)).as_posix(): file.read_bytes()
                       for file in (projects.path(self.pid) / "testcases").rglob("*.json")}
-        self.materials()
-        self.page.get_by_role("button", name="分享与导入", exact=True).click()
-        self.page.get_by_role("button", name="生成分享包", exact=True).click()
-        package = self.download(self.page.get_by_role("link", name="下载分享包", exact=True))
+        receipt = self.client.post("/api/shares/export", json={"project_ids": [self.pid]}).json()
+        package = self.client.get(receipt["download_url"]).content
         self.assertTrue(zipfile.is_zipfile(io.BytesIO(package)))
         consumer = DataServer(self.folder / "empty-share-consumer")
         self.addCleanup(consumer.close)
         self.assertEqual(consumer.api("/projects"), [])
         target_page = self.context.new_page()
         self.addCleanup(target_page.close)
-        target_page.on("pageerror", lambda error: self.errors.append(str(error)))
-        target_page.goto(consumer.origin + "/#/project-materials?tab=share")
-        expect(target_page.get_by_role("heading", name="项目资料", exact=True)).to_be_visible()
-        expect(target_page.get_by_label("替换本机已有同名项目", exact=True)).not_to_be_checked()
-        target_page.get_by_label("从这台设备选择 ZIP", exact=True).set_input_files({"name": "shared-project.zip", "mimeType": "application/zip", "buffer": package})
-        with target_page.expect_response(lambda response: response.request.method == "POST" and response.url.endswith("/api/shares/upload")) as imported:
-            target_page.get_by_role("button", name="导入项目分享包", exact=True).click()
-        self.assertEqual(imported.value.status, 200, imported.value.text())
-        expect(target_page.get_by_text("已导入 1 个项目 · 0 个未导入", exact=True)).to_be_visible()
-        self.assertEqual([item["id"] for item in imported.value.json()["imported"]], [self.pid])
+        target_page.goto(consumer.origin + "/#/project-materials")
+        upload = """async (bytes) => {
+            const response = await fetch('/api/shares/upload', {method: 'POST', body: new Uint8Array(bytes)});
+            return {status: response.status, receipt: await response.json()};
+        }"""
+        imported = target_page.evaluate(upload, list(package))
+        self.assertEqual(imported["status"], 200, imported)
+        self.assertEqual([item["id"] for item in imported["receipt"]["imported"]], [self.pid])
         imported_root = consumer.root / "projects" / self.pid
         for name, content in case_files.items():
             self.assertEqual((imported_root / name).read_bytes(), content)
@@ -251,8 +248,10 @@ class RemainingDashboardActionsTests(DashboardWorkspace):
         current_hash = hashlib.sha256(imported_knowledge.read_bytes()).hexdigest()
         consumer.api(f"/project-materials/{self.pid}/knowledge", method="PUT", body={
             "file": "规则/退款.md", "content": "导入后新增的本机规则不得覆盖。", "expected_hash": current_hash})
-        target_page.get_by_role("button", name="导入项目分享包", exact=True).click()
-        expect(target_page.get_by_text("已导入 0 个项目 · 1 个未导入", exact=True)).to_be_visible()
+        repeated = target_page.evaluate(upload, list(package))
+        self.assertEqual(repeated["status"], 200, repeated)
+        self.assertEqual(repeated["receipt"]["imported"], [])
+        self.assertEqual(len(repeated["receipt"]["skipped"]), 1)
         self.assertEqual(imported_knowledge.read_text(), "导入后新增的本机规则不得覆盖。")
         self.assertEqual(consumer.api("/projects")[0]["cases"]["total"], 5)
         self.assertFalse(list((consumer.root / ".local/share-imports").glob("*.zip")))
@@ -312,7 +311,8 @@ class RemainingDashboardActionsTests(DashboardWorkspace):
         self.open("cases?range=all")
         self.page.get_by_role("button", name="离线报告目录，0 条用例", exact=True).click()
         scoped = self.download(self.page.get_by_role("link", name="导出文件夹 Excel", exact=True))
-        full = self.download(self.page.get_by_role("link", name="导出测试用例", exact=True))
+        self.page.get_by_role("button", name="项目更多操作", exact=True).click()
+        full = self.download(self.page.get_by_role("menuitem", name="导出测试用例", exact=True))
         with contextlib.ExitStack() as stack:
             folder_book = stack.enter_context(contextlib.closing(openpyxl.load_workbook(io.BytesIO(scoped))))
             project_book = stack.enter_context(contextlib.closing(openpyxl.load_workbook(io.BytesIO(full))))

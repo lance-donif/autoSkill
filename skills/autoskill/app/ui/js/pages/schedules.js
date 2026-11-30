@@ -4,7 +4,7 @@ import { Glyph, NativeRegion } from '../ui-components.js';
 import { projectIndex } from '../shell.js';
 import { ensurePreferences } from '../preferences.js';
 import { h, replace, api, deleteSelection, scope, scopeQuery, go, href, route, attempt, toast, fmtTime, fmtUntil, ENGINE, refresh } from '../core.js';
-import { drawer, closeOverlay, confirm, preferredHeaded } from '../ui.js';
+import { drawer, closeOverlay, confirm, menuItem, moreMenu, preferredHeaded } from '../ui.js';
 import { targetEditor } from '../schedule-target.js';
 import { activeState, stateResults } from '../status-view.js';
 
@@ -36,8 +36,7 @@ async function runNow(event, task) {
   if (run) go((task.kind === 'native' ? 'native-runs/' : 'runs/') + run.id);
 }
 
-async function removeTask(event, task) {
-  event.stopPropagation();
+async function removeTask(task) {
   if (!(await confirm({ title: `删除「${task.title}」？`, text: '任务会被删除，已经产生的执行记录会保留。', action: '删除', danger: true }))) return;
   if (await attempt(() => deleteSelection('/tasks/' + task.id, [task]))) { toast('已删除'); refresh(); }
 }
@@ -59,11 +58,13 @@ function TaskRow({ task, projects }) {
         v(NativeRegion, { tag: 'span', class: 'stack', version: JSON.stringify(task.last_run_state),
           build: () => [activeState({ state: task.last_run_state }), stateResults({ state: task.last_run_state })] }), v('span', { class: 'sub num' }, fmtTime(task.last_finished)))
       : v('span', { class: 'sub' }, '未执行')),
-    v('td', { class: 'actions' }, v('div', { class: 'row', style: 'justify-content:flex-end' },
+    v('td', { class: 'actions', onClick: (event) => event.stopPropagation() }, v('div', { class: 'row-action-controls' },
       v('button', { type: 'button', class: 'btn sm', title: '不等到计划时间，现在就执行一次', onClick: (event) => runNow(event, task) },
         v(Glyph, { name: 'play' }), '立即运行'),
-      v('button', { type: 'button', class: 'btn sm icon danger', 'aria-label': `删除「${task.title}」`, title: '删除', onClick: (event) => removeTask(event, task) },
-        v(Glyph, { name: 'trash' })))));
+      v(NativeRegion, { class: 'native-inline', version: JSON.stringify(task),
+        build: () => moreMenu(`更多操作「${task.title}」`, (menu, close) => {
+          menu.append(menuItem('删除', { glyph: 'trash', onPick: () => { close(); removeTask(task); } }));
+        }, true) }))));
 }
 
 function ScheduleTable({ tasks, projects }) {
@@ -97,7 +98,7 @@ export class View extends Component {
       v('section', { class: 'card' }, tasks.length
         ? v(ScheduleTable, { tasks, projects })
         : v('div', { class: 'empty' }, v('div', { class: 'art' }, v(Glyph, { name: 'clock' })),
-          v('h3', null, emptyProject ? '所选项目还没有定时任务' : '还没有定时任务'),
+          v('h3', null, emptyProject ? '项目暂无定时任务' : '暂无定时任务'),
           v('div', { class: 'row wrap' }, projects.length ? create()
             : v('a', { class: 'btn', href: href('cases') }, '先创建一个项目')))),
     ];

@@ -39,9 +39,11 @@ class NarrowDashboardTests(DashboardWorkspace):
                     frame = self.embedded("cases?range=all", width, theme)
                     self.contained(frame)
                     header = frame.locator(".project-head").first
-                    for role, action in (("button", "压测"), ("link", "导出测试用例")):
-                        self.reachable(header.get_by_role(role, name=action, exact=True),
-                                       frame, ".project-head .btn", action)
+                    menu = header.get_by_role("button", name="项目更多操作", exact=True)
+                    self.reachable(menu, frame, '.project-head button[aria-label="项目更多操作"]')
+                    menu.click()
+                    expect(header.get_by_role("menuitem")).to_have_text(["导出测试用例", "压测"])
+                    menu.press("Escape")
                     region = frame.get_by_role("region", name="页面压测验收用例表格", exact=True)
                     self.assertGreater(region.evaluate("element => element.scrollWidth"), region.evaluate("element => element.clientWidth"))
                     self.assertGreaterEqual(self.rect(frame, ".table-scroll tbody .title")["width"], 179)
@@ -49,10 +51,10 @@ class NarrowDashboardTests(DashboardWorkspace):
                     content = self.rect(frame, ".folder-content")
                     self.assertGreaterEqual(content["y"], folders["y"] + folders["height"] - 1)
                     region.evaluate("element => { element.scrollLeft = element.scrollWidth; }")
-                    button = region.get_by_role("button", name="删除用例 TC-BEGIN", exact=True)
-                    self.reachable(button, frame, '#view button[aria-label="删除用例 TC-BEGIN"]')
+                    button = region.get_by_role("button", name="更多操作 TC-BEGIN", exact=True)
+                    self.reachable(button, frame, '#view button[aria-label="更多操作 TC-BEGIN"]')
                     opacity = frame.locator("html").evaluate("""root => getComputedStyle(
-                        root.querySelector('#view button[aria-label="删除用例 TC-BEGIN"]')).opacity""")
+                        root.querySelector('#view button[aria-label="更多操作 TC-BEGIN"]')).opacity""")
                     self.assertEqual(opacity, "1")
                     self.contained(frame)
 

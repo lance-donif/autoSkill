@@ -77,13 +77,14 @@ export function icon(name, cls) {
 export class ApiError extends Error {}
 export async function api(path, options = {}) {
   let response;
-  const headers = options.body === undefined ? {} : { 'Content-Type': 'application/json' };
+  const form = options.body instanceof FormData;
+  const headers = form || options.body === undefined ? {} : { 'Content-Type': 'application/json' };
   if (options.knownRevision) headers['If-None-Match'] = '"' + options.knownRevision + '"';
   try {
     response = await fetch('/api' + path, {
       method: options.method || 'GET',
       headers, signal: options.signal,
-      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      body: form ? options.body : JSON.stringify(options.body),
     });
   } catch {
     throw new ApiError('连不上 autoSkill 服务，请确认它还在运行');

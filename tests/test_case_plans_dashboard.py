@@ -105,11 +105,11 @@ class CasePlanDashboardTests(DashboardWorkspace):
         expect(history).to_contain_text("不代表当前设计验证")
         history.get_by_role("button", name="关闭", exact=True).last.click()
         self.open_plan("设计乙")
-        expect(self.page.locator("#view")).to_contain_text("这份用例表还没有设计用例")
+        expect(self.page.locator("#view")).to_contain_text("暂无设计用例")
         self.assertEqual(self.client.get(f"/api/case-plans/{self.pid}?session=设计甲").json()["rows"][0]["status"], "NotRun")
         other = self.client.post("/api/projects", json={"name": "隔离项目", "url": "http://127.0.0.1:9"}).json()
         self.open(f"case-plans?range=all&project={other['id']}&session=设计甲")
-        expect(self.page.locator("#view")).to_contain_text("这份用例表还没有设计用例")
+        expect(self.page.locator("#view")).to_contain_text("暂无设计用例")
         self.evidence("case-plans-session-isolation.png")
 
     def test_excel_only_project_groups_real_outcomes_and_preserves_full_download_in_iframe(self):
@@ -218,7 +218,7 @@ class CasePlanDashboardTests(DashboardWorkspace):
               patch.dict(os.environ, {"AUTOSKILL_CASE_SKILL": str(self.folder / "sheet"), "AUTOSKILL_SESSION": "完整订单用例表"})):
             newest = plan.write(project, str(source))
             self.assertNotEqual(newest['task_id'], replacement['task_id'])
-        expect(reader.locator('#view')).to_contain_text('已切换到新的用例表任务')
+        expect(reader.locator('#view')).to_contain_text('已切换用例表任务')
         expect(reader.locator('.case-plan-details[open]')).to_have_count(0)
         expect(reader.get_by_role('heading', name='测试用例表', exact=True)).to_be_focused()
         expect(reader.get_by_role('heading', name='核对错误预期 新任务', exact=True)).to_be_visible()
@@ -227,7 +227,7 @@ class CasePlanDashboardTests(DashboardWorkspace):
             self.client.patch('/api/projects/' + project, json={'category': '新任务之后的外部更新'}).raise_for_status()
         expect(reader.locator('#view')).not_to_have_attribute('aria-busy', 'true')
         expect(reader.get_by_role('heading', name='测试用例表', exact=True)).to_be_focused()
-        expect(reader.locator('#view')).to_contain_text('已切换到新的用例表任务')
+        expect(reader.locator('#view')).to_contain_text('已切换用例表任务')
         for important in (reader.locator('.case-plan-row h3').first, reader.locator('.case-plan-row .status').first,
                           reader.get_by_role('link', name='下载 14 列 Excel', exact=True)):
             expect(important).to_be_in_viewport(ratio=1)
@@ -252,5 +252,5 @@ class CasePlanDashboardTests(DashboardWorkspace):
         self.assertTrue(original.evaluate('node => node.isConnected && node === document.activeElement'))
         preference.press('Escape')
         reader.get_by_role('combobox', name='用例表项目', exact=True).select_option(self.pid)
-        expect(reader.locator('#view')).to_contain_text('这份用例表还没有设计用例')
+        expect(reader.locator('#view')).to_contain_text('暂无设计用例')
         self.assertEqual(reader.evaluate('new URLSearchParams(location.hash.split("?")[1]).get("projects")'), self.pid)

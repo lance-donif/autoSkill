@@ -22,6 +22,7 @@ class ResultsUxTests(unittest.TestCase):
         self.revision = "results-ux-1"
         self.native = self.native_fixture()
         self.native_requests = []
+        self.history = self.history_fixture()
         self.next_status = 'Fail'
 
     def native_fixture(self):
@@ -38,12 +39,23 @@ class ResultsUxTests(unittest.TestCase):
                 "total": 70, "done": 70, "passed": 69, "failed": 1, "blocked": 0, "state": copy.deepcopy(rows[-1]["state"]),
                 "outcome": {}, "results": rows, "report": {"available": False}}
 
+    def history_fixture(self):
+        rows = [{**row, "case_title": f"API result {row['id']}", "kind": "api",
+                 "status": "Fail" if row["id"] == 70 else "Pass",
+                 "detail": {"assertions": [{"name": "SLA", "passed": row["id"] != 70, "scope": "performance",
+                                            "expected": "100 ms", "actual": "250 ms"}]}}
+                for row in self.native["results"]]
+        return {**self.make_run(), "id": "api-70", "family": "replay", "total": 70, "done": 70,
+                "passed": 69, "failed": 1, "blocked": 0, "results": rows}
+
     def api(self, path):
         if path == "/api/state-revision":
             return {"revision": self.revision}
         if path == "/api/results":
-            row = {**self.native["results"][-1], "run_id": "native-70", "project_name": "Native fixture", "kind": "native"}
+            row = {**self.history["results"][-1], "run_id": "api-70", "project_name": "History fixture"}
             return {"items": [row], "total": 70}
+        if path == "/api/runs/api-70":
+            return self.history
         if path == "/api/runs/native-70":
             return self.native
         if path == "/api/runs/run-next":
@@ -92,19 +104,20 @@ class ResultsUxTests(unittest.TestCase):
     def test_keyboard_result_link_reaches_70th_and_returns_to_filters(self):
         original = "#/runs?view=results&outcome=fail&offset=50&range=all"
         self.page.goto("http://127.0.0.1:8787/" + original)
-        link = self.page.get_by_role("link", name="Native result 70", exact=True)
+        link = self.page.get_by_role("link", name="API result 70", exact=True)
         link.focus()
         link.press("Enter")
-        target = self.page.get_by_role("region", name="定位的执行结果")
+        target = self.page.locator('[data-result="70"]')
+        expect(target.locator(".result-head")).to_be_focused()
         expect(target).to_contain_text("SLA")
         expect(target).to_contain_text("250 ms")
         expect(self.page.locator(".report-summary .status").first).to_have_text("不通过")
         expect(target.locator(".state-details")).to_have_count(0)
-        self.assertTrue(any(q.get("case") == ["result:70"] for q in self.native_requests))
-        self.assertFalse(any("case" in q and "cursor" in q for q in self.native_requests))
+        query = parse_qs(urlsplit(self.page.url).fragment.partition("?")[2])
+        self.assertEqual(query["case"], ["result:70"])
         self.page.get_by_role("link", name="返回执行记录", exact=True).click()
         expect(self.page).to_have_url("http://127.0.0.1:8787/" + original)
-        expect(self.page.get_by_role("link", name="Native result 70", exact=True)).to_be_focused()
+        expect(self.page.get_by_role("link", name="API result 70", exact=True)).to_be_focused()
 
     def test_native_html_contains_every_page_and_its_evidence(self):
         self.page.goto("http://127.0.0.1:8787/#/native-runs/native-70")

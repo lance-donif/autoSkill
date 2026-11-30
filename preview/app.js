@@ -68,7 +68,10 @@ async function previewFetch(input, options) {
   const request = new Request(input instanceof Request ? input : url, options);
   let body;
   if (request.method !== 'GET' && request.method !== 'HEAD') {
-    body = request.headers.get('Content-Type')?.includes('application/json') ? await request.json() : await request.blob();
+    const type = request.headers.get('Content-Type') || '';
+    if (type.includes('application/json')) body = await request.json();
+    else if (url.pathname.endsWith('/knowledge/raw')) body = await request.formData();
+    else body = await request.blob();
   }
   const operation = requests.then(() => dispatch(url, request.method, body, request.headers)).catch((error) =>
     Response.json({ detail: error.message || '操作失败' }, { status: 400 }));

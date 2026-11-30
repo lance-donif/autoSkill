@@ -71,12 +71,21 @@ export function filterSelect(label, value, options, onChange, name = label) {
 }
 
 /** A button that opens a popover menu; closes on outside click or Escape. */
-export function menuButton(trigger, build, alignRight = false) {
+export function menuButton(trigger, build, alignRight = false, { floating = false } = {}) {
   const wrap = h('div', { class: 'pop' }, trigger);
   let menu = null;
   let removal;
   const outside = (event) => { if (!wrap.contains(event.target)) close(); };
   const key = (event) => { if (event.key === 'Escape') { close(); trigger.focus(); } };
+  function position() {
+    if (!menu) return;
+    const anchor = trigger.getBoundingClientRect();
+    const width = document.documentElement.clientWidth;
+    const right = Math.min(width - menu.offsetWidth, width - anchor.right);
+    const top = anchor.bottom + menu.offsetHeight > window.innerHeight ? anchor.top - menu.offsetHeight : anchor.bottom;
+    menu.style.right = Math.max(0, right) + 'px';
+    menu.style.top = Math.max(0, top) + 'px';
+  }
   function close() {
     if (!menu) return;
     menu.remove();
@@ -87,6 +96,10 @@ export function menuButton(trigger, build, alignRight = false) {
     if (closeMenu === close) closeMenu = null;
     document.removeEventListener('pointerdown', outside, true);
     document.removeEventListener('keydown', key);
+    if (floating) {
+      window.removeEventListener('scroll', position, true);
+      window.removeEventListener('resize', position);
+    }
   }
   trigger.setAttribute('aria-haspopup', 'true');
   trigger.setAttribute('aria-expanded', 'false');
@@ -96,6 +109,12 @@ export function menuButton(trigger, build, alignRight = false) {
     menu = h('div', { class: 'menu' + (alignRight ? ' right' : ''), role: 'menu' });
     build(menu, close);
     wrap.append(menu);
+    if (floating) {
+      menu.classList.add('floating');
+      position();
+      window.addEventListener('scroll', position, true);
+      window.addEventListener('resize', position);
+    }
     trigger.setAttribute('aria-expanded', 'true');
     closeMenu = close;
     removal = new MutationObserver(() => { if (!wrap.isConnected) close(); });
@@ -104,6 +123,14 @@ export function menuButton(trigger, build, alignRight = false) {
     document.addEventListener('keydown', key);
   });
   return wrap;
+}
+
+export function moreMenu(label, build, floating = false) {
+  const trigger = h('button', { class: 'btn sm icon', type: 'button', 'aria-label': label, title: label }, '…');
+  return menuButton(trigger, (menu, close) => build(menu, () => {
+    close();
+    trigger.focus({ preventScroll: true });
+  }), true, { floating });
 }
 
 export function menuItem(label, { checked, meta, onPick, glyph } = {}) {

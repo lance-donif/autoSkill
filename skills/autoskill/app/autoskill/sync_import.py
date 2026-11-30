@@ -543,6 +543,7 @@ def scan() -> dict:
     with named_lock("sync", "scan"):
         _cleanup_staging()
         state = _read_state()
+        old_files = state["files"].copy()
         old_stamps = state.get("source_stamps")
         old_stamps = old_stamps if isinstance(old_stamps, dict) else {}
         stamps = {}
@@ -605,6 +606,8 @@ def scan() -> dict:
         }
         execution_inputs.write_json(_state_file(), state)
         execution_inputs.write_json(_pending_file(), pending)
+        if old_files != state["files"]:
+            db.mark_changed()
         return {"status": "ok", **state["last_scan"], "files": results}
 
 

@@ -4,6 +4,7 @@ import { h, replace, api, scope, route, go, href, refresh, attempt, fmtTime, sta
 import { drawer, closeOverlay, empty } from '../ui.js';
 import { Glyph, NativeRegion } from '../ui-components.js';
 import { projectIndex, runSettings } from '../shell.js';
+import { SectionNav } from '../navigation.js';
 
 const url = (project, session, suffix = '') => `/case-plans/${encodeURIComponent(project)}${suffix}?session=${encodeURIComponent(session)}`;
 const readingPositions = new Map();
@@ -67,12 +68,11 @@ function Status({ status }) {
   return v('span', { class: 'status ' + tone }, v(Glyph, { name: glyph }), text);
 }
 
-function Heading({ data, newTask }) {
-  const retained = data?.rows.some((row) => row.status === 'Fail' && row.evidence?.has_historical_failure && row.evidence.latest_execution?.status === 'Pass');
-  return v('div', { class: 'page-head' }, v('div', { class: 'grow' }, v('h1', { tabIndex: -1 }, '测试用例表'),
-    v('p', { class: 'sub' }, data ? `${data.project.name} · ${data.rows.length} 条用例 · ${data.summary?.Pass || 0} 通过 · ${data.summary?.Fail || 0} ${retained ? '曾失败（含后续复测）' : '失败'} · ${data.summary?.NotRun || 0} 未执行`
-      : '先查看用例 Excel，再核对执行结果和问题证据。'),
-    newTask && v('p', { class: 'sub', role: 'status' }, '已切换到新的用例表任务，以下显示本次设计与结果。')));
+function Heading({ data, actions }) {
+  return v('div', { class: 'page-head' },
+    v('div', { class: 'page-heading' }, v('h1', { tabIndex: -1 }, '测试用例表'),
+      data && v('span', { class: 'tag' }, data.rows.length), v(SectionNav, { page: 'case-plans' })),
+    actions);
 }
 
 function SheetOptions({ data, projects, projectId, session }) {
@@ -92,8 +92,7 @@ function SheetOptions({ data, projects, projectId, session }) {
           v(Glyph, { name: 'clock' }), '历史版本'),
         v('button', { class: 'btn', onClick: refresh }, v(Glyph, { name: 'reset' }), '刷新结果'),
         v(NativeRegion, { class: 'native-inline', build: runSettings })),
-      v('p', { class: 'sub' }, `版本 ${data.version}`),
-      v('p', { class: 'sub' }, '在 DSH 对话中生成、执行和调整用例。结果按真实证据回填；测试内容改变后需重新执行。')));
+      v('p', { class: 'sub' }, `${data.project.name} · 版本 ${data.version} · ${data.summary?.Pass || 0} 通过 · ${data.summary?.Fail || 0} 失败 · ${data.summary?.NotRun || 0} 未执行`)));
 }
 
 export class View extends Component {
@@ -121,17 +120,16 @@ export class View extends Component {
 
   render({ data, projects, projectId, session }, { changedTask }) {
     if (!data) return [v(Heading, {}), v('section', { class: 'card' }, v(NativeRegion, {
-      build: () => empty({ title: '还没有用例 Excel', text: '在 DSH 对话中让 autoSkill 先生成用例 Excel，再按用例执行并更新结果。保存后可在这里查看。' }),
+      build: () => empty({ title: '暂无用例表' }),
     }))];
     return [
-      v(Heading, { data, newTask: !!data.task_id && changedTask === data.task_id }),
-      v('div', { class: 'toolbar wrap case-plan-tools' },
+      v(Heading, { data, actions: v('div', { class: 'page-actions case-plan-tools' },
         data.exists && v('a', { class: 'btn primary', href: '/api' + url(projectId, session, '/excel'), download: '' },
           v(Glyph, { name: 'table' }), '下载 14 列 Excel'),
-        v(SheetOptions, { data, projects, projectId, session })),
+        v(SheetOptions, { data, projects, projectId, session })) }),
+      !!data.task_id && changedTask === data.task_id && v('span', { class: 'sr', role: 'status' }, '已切换用例表任务'),
       data.rows.length ? v(CaseGroups, { key: this.props.designKey, data })
-        : v('section', { class: 'card' }, v(NativeRegion, { build: () => empty({ glyph: 'table', title: '这份用例表还没有设计用例',
-          text: '请在原 DSH 对话中继续生成用例 Excel；已有链接会保留对应的用例表。' }) })),
+        : v('section', { class: 'card' }, v(NativeRegion, { build: () => empty({ glyph: 'table', title: '暂无设计用例' }) })),
     ];
   }
 }

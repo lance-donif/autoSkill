@@ -363,8 +363,10 @@ async function materialIndex(ctx, pid) {
   for (const [name, record] of Object.entries(edited)) {
     if (record === null) continue;
     const id = await digest(bytesOf('knowledge/' + name));
-    files.set(id, file(record.content, name.split('/').at(-1), 'text/markdown; charset=utf-8'));
-    items.push({ id, name, category: 'knowledge', text: true, bytes: bytesOf(record.content).length, sha256: record.hash,
+    const bytes = 'raw' in record ? Uint8Array.from(atob(record.raw), (char) => char.charCodeAt(0)) : bytesOf(record.content);
+    files.set(id, file(bytes, name.split('/').at(-1), record.type || 'text/markdown; charset=utf-8'));
+    const text = !('raw' in record) || /\.(md|txt|json|csv|yml|yaml)$/i.test(name);
+    items.push({ id, name, category: 'knowledge', text, bytes: bytes.length, sha256: record.hash,
       download_url: '/api' + key + '/files/' + id, reference: 'projects/' + pid + '/knowledge/' + name });
   }
   return { index: { ...base, items, project }, files, definitions };
@@ -481,6 +483,27 @@ async function importShare(ctx) {
   return { imported: [pid], skipped: [], next: '示例项目已恢复到当前浏览器。' };
 }
 
+async function uploadRawMaterial(ctx, index, projectId) {
+  const changed = workspaceConflict(ctx);
+  if (changed) return changed;
+  const upload = ctx.body.get('file');
+  if (!upload?.name || /[\\/:*?"<>|]/.test(upload.name) || upload.name.startsWith('.')) throw new Error('资料文件名无效');
+  if (upload.size > 32 * 1024 * 1024) throw new Error('资料文件最大为 32 MiB');
+  const name = 'raw/' + upload.name;
+  if (index.items.some((item) => item.category === 'knowledge' && item.name === name)) return conflict('原始资料已存在');
+  const bytes = new Uint8Array(await upload.arrayBuffer());
+  const reader = new FileReader();
+  const raw = await new Promise((resolve, reject) => {
+    reader.addEventListener('load', () => resolve(reader.result.split(',')[1]), { once: true });
+    reader.addEventListener('error', () => reject(reader.error), { once: true });
+    reader.readAsDataURL(upload);
+  });
+  const knowledge = ((ctx.db.knowledgeFiles ||= {})[projectId] ||= {});
+  knowledge[name] = { raw, type: upload.type, hash: await digest(bytes) };
+  const updated = await materialIndex(ctx, projectId);
+  return updated.index.items.find((item) => item.category === 'knowledge' && item.name === name);
+}
+
 async function materialsApi(ctx) {
   const { path, method, params, body, db, fixtures } = ctx;
   const [, resource, pid, section, id] = path.split('/').map(decodeURIComponent);
@@ -511,6 +534,7 @@ async function materialsApi(ctx) {
     return archiveLink(previewZip(entries), pid + '-materials.zip', '项目资料包含当前浏览器保存的知识文件和用例。');
   }
   if (section === 'knowledge') {
+    if (id === 'raw' && method === 'POST') return uploadRawMaterial(ctx, index, pid);
     if (method === 'DELETE' || (method === 'PUT' && params.has('expected_workspace'))) {
       const changed = workspaceConflict(ctx);
       if (changed) return changed;

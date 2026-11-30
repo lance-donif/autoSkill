@@ -17,12 +17,13 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
+from dashboard_case_menu import pick_case_action
 from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "skills/autoskill/app"
 sys.path.insert(0, str(APP))
-from autoskill import builder, data_store, db, paths, project_materials, projects, runner
+from autoskill import builder, data_store, db, paths, project_materials, projects, runner, sync_conflicts
 from autoskill.server import scheduler
 
 SERVER = """
@@ -134,6 +135,30 @@ class DataDashboardTests(unittest.TestCase):
         expect(self.page.get_by_role("heading", name="数据管理", exact=True)).to_be_visible()
         expect(self.page.get_by_test_id("current-data-root")).to_have_text(str(server.root))
 
+    def test_sync_records_refresh_without_remounting_data_forms(self):
+        sync_dir = self.folder / "sync"
+        sync_dir.mkdir()
+        with patch.dict(os.environ, {"AUTOSKILL_SYNC_DIR": str(sync_dir), "AUTOSKILL_SYNC_STABLE_SECONDS": "0"}):
+            server = self.server()
+        self.open(server)
+        expect(self.page.locator(".data-grid > *")).to_have_count(2)
+        expect(self.page.get_by_role("heading", name="暂无同步文件", exact=True)).to_be_visible()
+        draft = self.page.get_by_label("旧数据位置", exact=True)
+        draft.fill("正在填写的目录")
+        draft_handle = draft.element_handle()
+        (sync_dir / "新同步记录.json").write_text("{broken")
+        server.api("/sync/scan", "POST", {})
+        expect(self.page.locator("[data-sync-state]")).to_contain_text("新同步记录.json")
+        with patch.dict(os.environ, {"AUTOSKILL_WORKSPACE": str(server.root)}):
+            sync_conflicts.save_conflict({"id": "sync-conflict-e2e", "status": "pending", "project_id": "demo"})
+        expect(self.page.get_by_role("heading", name="待处理冲突 (1)", exact=True)).to_be_visible()
+        expect(draft).to_have_value("正在填写的目录")
+        self.assertTrue(draft_handle.evaluate("node => node.isConnected"))
+        self.page.set_viewport_size({"width": 600, "height": 800})
+        self.assertEqual(self.page.locator(".data-grid").evaluate(
+            "node => getComputedStyle(node).gridTemplateColumns.split(' ').length"), 1)
+        self.assertEqual(self.page_errors, [])
+
     def test_preferences_are_saved_in_data_and_work_without_browser_storage(self):
         server = self.server()
         initial = server.api('/settings')
@@ -143,6 +168,7 @@ class DataDashboardTests(unittest.TestCase):
         self.open(server)
         self.page.locator("#side").get_by_role("button", name="深色", exact=True).click()
         expect(self.page.locator("html")).to_have_attribute("data-theme", "dark")
+        self.page.evaluate("location.hash = '#/dashboard'")
         self.page.get_by_role("button", name="回放设置", exact=True).click()
         self.page.get_by_role("switch", name="使用本机 Chrome", exact=True).click()
         expect(self.page.get_by_role("switch", name="使用本机 Chrome", exact=True)).to_have_attribute("aria-checked", "false")
@@ -161,6 +187,8 @@ class DataDashboardTests(unittest.TestCase):
         page.goto(server.origin + "/#/data")
         expect(page.get_by_role("heading", name="数据管理", exact=True)).to_be_visible()
         expect(page.locator("html")).to_have_attribute("data-theme", "dark")
+        expect(page.locator("#scope")).to_be_hidden()
+        page.evaluate("location.hash = '#/dashboard'")
         page.get_by_role("button", name="回放设置", exact=True).click()
         expect(page.get_by_role("switch", name="使用本机 Chrome", exact=True)).to_have_attribute("aria-checked", "false")
         expect(page.get_by_role("switch", name="显示浏览器窗口", exact=True)).to_have_attribute("aria-checked", "false")
@@ -187,6 +215,7 @@ class DataDashboardTests(unittest.TestCase):
         self.assertNotEqual(second.api("/settings")["data_id"], first_id)
         self.assertEqual(second.api("/settings")["dashboard"], {})
         expect(self.page.locator("html")).to_have_attribute("data-theme", "light")
+        self.page.evaluate("location.hash = '#/dashboard'")
         self.page.get_by_role("button", name="回放设置", exact=True).click()
         expect(self.page.get_by_role("button", name="Selenium", exact=True)).to_have_count(0)
         expect(self.page.get_by_role("switch", name="显示浏览器窗口", exact=True)).to_have_attribute("aria-checked", "false")
@@ -197,7 +226,9 @@ class DataDashboardTests(unittest.TestCase):
         (other / ".local/settings.json").write_text("{}")
         third = self.server("another-legacy", port)
         self.assertTrue(third.api("/settings")["legacy_dashboard_import_eligible"])
-        self.open(third)
+        self.page.goto(third.origin + "/api/status")
+        with self.page.expect_response(lambda response: response.request.method == "PUT" and response.url.endswith("/api/settings")):
+            self.open(third)
         self.assertEqual(third.api("/settings")["dashboard"], {})
         self.assertFalse(third.api("/settings")["legacy_dashboard_import_eligible"])
         self.assertEqual(self.page.evaluate("localStorage.getItem('autoskill.dashboard.legacy-data-id')"), first_id)
@@ -227,6 +258,7 @@ class DataDashboardTests(unittest.TestCase):
         self.assertEqual(second.api("/settings")["dashboard"], {})
         saved_file = second.root / ".local/settings.json"
         before = saved_file.read_bytes() if saved_file.exists() else None
+        self.page.evaluate("location.hash = '#/dashboard'")
         self.page.get_by_role("button", name="回放设置", exact=True).click()
         browser = self.page.get_by_role("switch", name="使用本机 Chrome", exact=True)
         previous = browser.get_attribute("aria-checked")
@@ -252,7 +284,7 @@ class DataDashboardTests(unittest.TestCase):
                     page.get_by_role("checkbox", name="选择 " + cid, exact=True).check()
                 page.get_by_role("button", name="删除所选", exact=True).click()
             else:
-                page.get_by_role("button", name="删除用例 TC-1", exact=True).click()
+                pick_case_action(page, "TC-1", "删除")
             return page.get_by_role("alertdialog")
 
         def confirm(page, bulk):
@@ -308,7 +340,8 @@ class DataDashboardTests(unittest.TestCase):
 
         def open_delete(page, action, title="Original task"):
             if action == "task":
-                page.get_by_role("button", name=f"删除「{title}」", exact=True).click()
+                page.get_by_role("button", name=f"更多操作「{title}」", exact=True).click()
+                page.get_by_role("menuitem", name="删除", exact=True).click()
             elif action == "knowledge":
                 page.get_by_role("navigation", name="知识目录").get_by_role("button", name="Checklist.md", exact=True).click()
                 page.get_by_role("region", name="知识文件").get_by_role("button", name="删除", exact=True).click()
@@ -342,7 +375,7 @@ class DataDashboardTests(unittest.TestCase):
         copy = self.server("copy", original.port)
         for action, page in tabs.items():
             denied = confirm(page, action)
-            self.assertEqual((denied.status, denied.json()["code"]), (409, "data_changed"))
+            self.assertEqual((denied.status, denied.json().get("code")), (409, "data_changed"), (action, denied.text()))
             expect(page.locator("#toasts")).to_contain_text("数据目录已变化，请刷新页面")
         for action, page in tabs.items():
             page.reload()
@@ -368,6 +401,7 @@ class DataDashboardTests(unittest.TestCase):
         self.page.locator("#side").get_by_role("button", name="深色", exact=True).click()
         expect(self.page.locator("#toasts")).to_contain_text("模拟偏好保存失败")
         expect(self.page.locator("html")).to_have_attribute("data-theme", "light")
+        self.page.evaluate("location.hash = '#/dashboard'")
         self.page.get_by_role("button", name="回放设置", exact=True).click()
         window_choice = self.page.get_by_role("switch", name="显示浏览器窗口", exact=True)
         previous = window_choice.get_attribute('aria-checked')
@@ -375,6 +409,7 @@ class DataDashboardTests(unittest.TestCase):
         expect(window_choice).to_have_attribute("aria-checked", previous)
         self.assertEqual(server.api("/settings")["dashboard"], {})
         self.page.keyboard.press("Escape")
+        self.page.evaluate("location.hash = '#/data'")
         self.page.get_by_label("旧数据位置", exact=True).fill(str(self.folder / "missing-source"))
         self.page.get_by_label("新的空数据目录", exact=True).fill(str(self.folder / "new-target"))
         self.page.get_by_role("button", name="导入到新目录", exact=True).click()

@@ -332,6 +332,15 @@ def execute(sql: str, args: tuple | list = ()) -> None:
         conn.execute(sql, args)
 
 
+def mark_changed() -> None:
+    """Publish a committed change to dashboard readers for file-backed state."""
+    if not database_path().is_file():
+        return
+    with connect() as connection:
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='state_revision'").fetchone():
+            connection.execute("UPDATE state_revision SET revision = revision + 1 WHERE id = 1")
+
+
 def insert(table: str, values: dict) -> None:
     keys = ", ".join(values)
     marks = ", ".join("?" for _ in values)

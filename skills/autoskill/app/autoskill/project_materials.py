@@ -5,10 +5,12 @@ import contextlib
 import hashlib
 import json
 import re
+import shutil
 import tempfile
 import uuid
 import zipfile
 from pathlib import Path
+from typing import BinaryIO
 from urllib.parse import quote
 
 from . import data_refs, db, paths, projects, share
@@ -57,17 +59,20 @@ def _entry(project_id: str, category: str, file: Path, name: str, *, historical:
             "download_url": f"/api/project-materials/{quote(project_id, safe='')}/files/{identity}", "reference": reference}
 
 
-def inventory(project_id: str) -> dict:
+def inventory(project_id: str, category: str | None = None) -> dict:
     with project_lock(project_id):
         root = projects.path(project_id)
         info = projects.get(project_id)
         items = []
-        for category in CATEGORIES:
-            folder = root / category
-            items.extend(_entry(project_id, category, file, file.relative_to(folder).as_posix()) for file in _files(folder))
-        for prefix, folder in _legacy_reports(project_id):
-            items.extend(_entry(project_id, "reports", file, prefix + "/" + file.relative_to(folder).as_posix(), historical=True)
-                         for file in _files(folder))
+        if category is not None and category not in CATEGORIES:
+            raise ValueError("项目资料分类无效")
+        for kind in (category,) if category else CATEGORIES:
+            folder = root / kind
+            items.extend(_entry(project_id, kind, file, file.relative_to(folder).as_posix()) for file in _files(folder))
+        if category in (None, "reports"):
+            for prefix, folder in _legacy_reports(project_id):
+                items.extend(_entry(project_id, "reports", file, prefix + "/" + file.relative_to(folder).as_posix(), historical=True)
+                             for file in _files(folder))
         return {"project": {key: info[key] for key in ("id", "name", "base_url")}, "root": str(root),
                 "data_root": str(paths.workspace()), "directories": {key: str(root / key) for key in CATEGORIES}, "items": items,
                 "counts": {key: sum(item["category"] == key for item in items) for key in CATEGORIES},
@@ -107,6 +112,7 @@ def write_knowledge(project_id: str, name: str, content: str, expected_hash: str
             if current is None:
                 raise ValueError("知识文件不存在")
             file.unlink()
+            db.mark_changed()
             return {"deleted": True, "file": "knowledge/" + relative.as_posix()}
         file.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=file.parent, prefix=".knowledge-", delete=False) as stream:
@@ -116,7 +122,30 @@ def write_knowledge(project_id: str, name: str, content: str, expected_hash: str
             temporary.replace(file)
         finally:
             temporary.unlink(missing_ok=True)
+        db.mark_changed()
         return _entry(project_id, "knowledge", file, relative.as_posix())
+
+
+def upload_knowledge(project_id: str, filename: str, source: BinaryIO) -> dict:
+    """Store a raw upload without replacing an existing knowledge file."""
+    if not filename or "/" in filename or filename.startswith("."):
+        raise ValueError("资料文件名无效")
+    relative = "raw/" + filename
+    with project_lock(project_id):
+        file = _knowledge_path(project_id, relative)
+        if file.exists():
+            raise ValueError("原始资料已存在")
+        file.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=file.parent, prefix=".knowledge-", delete=False) as staged:
+            temporary = Path(staged.name)
+            try:
+                shutil.copyfileobj(source, staged)
+                staged.close()
+                temporary.replace(file)
+            finally:
+                temporary.unlink(missing_ok=True)
+        db.mark_changed()
+        return _entry(project_id, "knowledge", file, relative)
 
 
 def _export_target(prefix: str) -> tuple[str, Path]:

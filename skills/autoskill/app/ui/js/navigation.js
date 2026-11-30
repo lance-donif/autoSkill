@@ -30,8 +30,8 @@ const PAGE_LABELS = {
   conversations: '多轮对话', diagnostics: '运行诊断',
 };
 
-function SectionNav({ page, sections }) {
-  return h('nav', { class: 'section-nav', 'aria-label': '子页面' }, sections.map(([id, label]) =>
+export function SectionNav({ page }) {
+  return h('nav', { id: 'section-nav', class: 'seg section-nav', 'aria-label': '子页面' }, GROUPS[page].map(([id, label]) =>
     h('a', { key: id, href: href(id), 'aria-current': page === id ? 'page' : undefined }, label)));
 }
 
@@ -76,10 +76,8 @@ function Sidebar({ page, active, online, center, expanded, onToggle, onNavigate 
   ];
 }
 
-export function renderNavigation({ page, id, center, active, online }) {
+export function renderNavigation({ page, center, active, online }) {
   const side = document.getElementById('side');
-  const sectionNav = document.getElementById('section-nav');
-  const sections = !id && GROUPS[page];
   const onNavigate = () => {
     if (side.dataset.navOpen === 'true') setExpanded(false, true);
   };
@@ -109,5 +107,4 @@ export function renderNavigation({ page, id, center, active, online }) {
     }, true);
   }
   draw();
-  render(sections ? h(SectionNav, { page, sections }) : null, sectionNav);
 }

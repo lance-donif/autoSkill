@@ -111,7 +111,7 @@ class DashboardReviewTests(unittest.TestCase):
                     self.page.locator("#scope").get_by_role("button", name=picker, exact=True).click()
                     self.page.get_by_role("menuitemcheckbox", name=choice, exact=True).click()
                     expect(self.page.locator("#view .table tbody tr")).to_have_count(1)
-                    expect(self.page.locator("#view .page-head p")).to_contain_text("共 1")
+                    expect(self.page.locator("#view [data-history-count]")).to_have_text("1")
                     self.assertNotIn("offset", parse_qs(urlsplit(self.page.url).fragment.partition("?")[2]))
 
     def test_saved_links_with_an_out_of_range_offset_recover_without_losing_filters(self):
@@ -181,7 +181,7 @@ class DashboardReviewTests(unittest.TestCase):
         self.assertEqual(search.evaluate('(node) => [node.selectionStart,node.selectionEnd]'), [2, 5])
         self.assertTrue(original.evaluate('(node) => node.isConnected'))
         search.fill('no matching fixture case')
-        expect(self.page.get_by_text('没有符合条件的用例', exact=True)).to_be_visible()
+        expect(self.page.get_by_text('暂无匹配用例', exact=True)).to_be_visible()
         search.fill('Example')
         expect(self.page.locator('#view .table tbody tr')).to_have_count(1)
 

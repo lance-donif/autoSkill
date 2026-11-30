@@ -19,7 +19,7 @@ class RunFlowDashboardTests(DashboardWorkspace):
         requests = self.track_starts()
         search = self.page.get_by_role("searchbox", name="搜索用例", exact=True)
         search.fill("no-such-case")
-        expect(self.page.get_by_text("没有符合条件的用例", exact=True)).to_be_visible()
+        expect(self.page.get_by_text("暂无匹配用例", exact=True)).to_be_visible()
         expect(self.page.get_by_role("button", name="运行", exact=True)).to_have_count(0)
         expect(self.page.locator(".select-bar")).to_be_hidden()
         self.assertEqual(requests, [])

@@ -1,15 +1,14 @@
 """Exercise nested case folders and local diagnostics against the running dashboard."""
 import io
-import json
-import zipfile
 from pathlib import Path
 
 import openpyxl
+from dashboard_case_menu import pick_case_action
 from dashboard_revision_fixture import change_project_and_wait_for_ui
 from playwright.sync_api import expect
 from test_load_dashboard import DashboardWorkspace
 
-from autoskill import projects, runner
+from autoskill import projects
 
 
 class FeatureDashboardTests(DashboardWorkspace):
@@ -33,7 +32,7 @@ class FeatureDashboardTests(DashboardWorkspace):
         self.open("cases?range=all")
         parent = self.create_folder("订单测试")
         child = self.create_folder("接口回归", parent)
-        self.page.get_by_role("button", name="移动用例 TC-CHECK", exact=True).click()
+        pick_case_action(self.page, "TC-CHECK", "移动到文件夹")
         dialog = self.page.get_by_role("dialog", name="移动用例", exact=True)
         dialog.get_by_label(f"「{self.pid}」目标文件夹", exact=True).select_option(child)
         dialog.get_by_role("button", name="移动用例", exact=True).click()
@@ -41,7 +40,7 @@ class FeatureDashboardTests(DashboardWorkspace):
         tree = self.client.get(f"/api/projects/{self.pid}/folders").json()
         self.assertEqual(tree["assignments"]["TC-CHECK"], child)
         self.assertEqual(next(folder["parent_id"] for folder in tree["folders"] if folder["id"] == child), parent)
-        self.page.get_by_role("button", name="移动用例 TC-SLOW", exact=True).click()
+        pick_case_action(self.page, "TC-SLOW", "移动到文件夹")
         dialog.get_by_label(f"「{self.pid}」目标文件夹", exact=True).select_option(label="不放入文件夹")
         dialog.get_by_role("button", name="移动用例", exact=True).click()
         expect(dialog).not_to_be_visible()
@@ -62,7 +61,7 @@ class FeatureDashboardTests(DashboardWorkspace):
         folders.get_by_role("button", name="展开全部用例", exact=True).press("Space")
         expect(child_button).to_be_visible()
         search = self.page.get_by_role("searchbox", name="搜索用例")
-        expect(self.page.get_by_role("columnheader", name="菜单名", exact=True)).to_be_visible()
+        expect(self.page.get_by_role("columnheader", name="菜单名", exact=True)).to_have_count(0)
         search.fill("订单测试/接口回归")
         row = self.page.get_by_role("row").filter(has_text="TC-CHECK")
         case_cell = row.get_by_role("cell").filter(has_text="TC-CHECK")
@@ -99,8 +98,9 @@ class FeatureDashboardTests(DashboardWorkspace):
         self.addCleanup(workbook.close)
         mapped = list(workbook["编号映射"].values)
         self.assertEqual({row[1] for row in mapped[1:]}, {"TC-CHECK"})
+        self.page.get_by_role("button", name="项目更多操作", exact=True).click()
         with self.page.expect_download() as downloaded_all:
-            self.page.get_by_role("link", name="导出测试用例", exact=True).click()
+            self.page.get_by_role("menuitem", name="导出测试用例", exact=True).click()
         all_book = openpyxl.load_workbook(io.BytesIO(Path(downloaded_all.value.path()).read_bytes()))
         self.addCleanup(all_book.close)
         all_mapped = list(all_book["编号映射"].values)
@@ -121,9 +121,9 @@ class FeatureDashboardTests(DashboardWorkspace):
         expect(self.page.get_by_role("button", name="校验离线包文件", exact=True)).to_be_enabled()
         self.evidence("diagnostics.png")
 
-    def test_knowledge_materials_download_and_uploaded_share_use_real_files(self):
+    def test_knowledge_documents_search_edit_and_upload_use_real_files(self):
         self.open("project-materials?project=" + self.pid)
-        self.page.get_by_role("button", name="新建知识", exact=True).click()
+        self.page.get_by_role("button", name="新建文档", exact=True).click()
         reader = self.page.get_by_role("region", name="知识文件")
         reader.get_by_label("文件名", exact=True).fill("订单/退款规则.md")
         reader.get_by_label("内容", exact=True).fill("退款按原支付渠道退回。")
@@ -146,33 +146,15 @@ class FeatureDashboardTests(DashboardWorkspace):
         reader.get_by_role("button", name="保存", exact=True).click()
         expect(reader.get_by_label("内容", exact=True)).not_to_be_visible()
         self.assertEqual(knowledge.read_text(), "退款按原支付渠道退回，保留订单号。")
-        run = runner.create(self.pid, ["TC-SLOW"], headed=False)
-        completed = runner.execute(run["id"])
-        self.assertEqual(completed["status"], "Pass", completed)
-        self.assertTrue(Path(completed["test_report"]["excel"]).is_relative_to(projects.path(self.pid) / "reports"))
-        self.page.get_by_role("button", name="导出全部项目资料", exact=True).click()
-        with self.page.expect_download() as exported:
-            self.page.get_by_role("link", name="下载项目资料 ZIP", exact=True).click()
-        with zipfile.ZipFile(exported.value.path()) as archive:
-            self.assertEqual(archive.read(self.pid + "/knowledge/订单/退款规则.md").decode(), knowledge.read_text())
-            manifest = json.loads(archive.read("materials-manifest.json"))
-            self.assertTrue(any("/testcases/" in name for name in manifest["files"]))
-            self.assertTrue(any("/reports/" in name for name in manifest["files"]))
-        self.page.get_by_role("button", name="分享与导入", exact=True).click()
-        self.page.get_by_role("button", name="生成分享包", exact=True).click()
-        receipt = self.page.get_by_role('link', name='下载分享包', exact=True).element_handle()
-        with self.page.expect_download() as shared:
-            self.page.get_by_role("link", name="下载分享包", exact=True).click()
-        package = Path(shared.value.path()).read_bytes()
-        self.assertTrue(zipfile.is_zipfile(io.BytesIO(package)))
-        self.page.get_by_label("从这台设备选择 ZIP", exact=True).set_input_files({"name": "project-share.zip", "mimeType": "application/zip", "buffer": package})
-        category = change_project_and_wait_for_ui(self, self.pid)
-        self.assertTrue(receipt.evaluate('node => node.isConnected'))
-        expect(self.page.get_by_role('link', name='下载分享包', exact=True)).to_be_visible()
-        self.assertEqual(self.page.get_by_label('从这台设备选择 ZIP', exact=True).evaluate(
-            'node => [...node.files].map(file => ({name: file.name, size: file.size}))'),
-            [{'name': 'project-share.zip', 'size': len(package)}])
-        self.page.get_by_role("button", name="导入项目分享包", exact=True).click()
-        expect(self.page.get_by_text("已导入 0 个项目 · 1 个未导入", exact=True)).to_be_visible()
-        self.assertEqual(self.client.get('/api/projects/' + self.pid).json()['category'], category)
+        self.page.get_by_role("button", name="上传资料", exact=True).click()
+        payload = b"\x00raw-file\xff"
+        with self.page.expect_response(lambda result: "/knowledge/raw?" in result.url) as uploaded:
+            self.page.get_by_label("资料文件", exact=True).set_input_files(
+                {"name": "attachment.bin", "mimeType": "application/octet-stream", "buffer": payload})
+        self.assertEqual(uploaded.value.status, 200, uploaded.value.text())
+        self.assertEqual((projects.path(self.pid) / "knowledge/raw/attachment.bin").read_bytes(), payload)
+        expect(reader.get_by_role("heading", name="raw/attachment.bin", exact=True)).to_be_visible()
+        with self.page.expect_download() as received:
+            reader.get_by_role("link", name="下载", exact=True).click()
+        self.assertEqual(Path(received.value.path()).read_bytes(), payload)
         self.evidence("project-materials.png")

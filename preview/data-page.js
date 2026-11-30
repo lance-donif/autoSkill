@@ -15,6 +15,14 @@ function card(title, ...content) {
     h('div', { class: 'card-body stack' }, ...content));
 }
 
+function syncFiles(sync) {
+  const row = (file) => h('tr', {},
+    h('td', { class: 'mono' }, file.file),
+    h('td', {}, SYNC_STATUS[file.status] || file.status || ''),
+    h('td', { class: 'sub' }, [file.project_id, file.cases?.length ? `${file.cases.length} 条用例` : '', file.reason].filter(Boolean).join(' · ')));
+  return h('table', { class: 'table kv' }, h('tbody', {}, sync.files.map(row)));
+}
+
 function syncCard(sync) {
   const status = h('p', { class: 'sub', role: 'status' },
     `最近扫描：${sync.last_scan.at}，识别 ${sync.last_scan.files} 个文件，导入 ${sync.last_scan.imported} 个`);
@@ -30,19 +38,22 @@ function syncCard(sync) {
     } catch (error) { toast(error.message, { bad: true }); }
     finally { scan.disabled = false; }
   });
-  const row = (file) => h('tr', {},
-    h('td', { class: 'mono' }, file.file),
-    h('td', {}, SYNC_STATUS[file.status] || file.status || ''),
-    h('td', { class: 'sub' }, [file.project_id, file.cases?.length ? `${file.cases.length} 条用例` : '', file.reason].filter(Boolean).join(' · ')));
   return card('同步与错误目录',
     h('div', { class: 'stack', style: 'gap:4px' },
       h('div', { class: 'sub' }, '同步目录：', h('code', { class: 'mono' }, sync.sync_dir)),
       h('div', { class: 'sub' }, '错误目录：', h('code', { class: 'mono' }, sync.error_dir))),
-    h('p', { class: 'sub' }, '开发把通过状态的用例文件同步到这里后，自动导入项目用例库；失败回放按日期、项目和运行归档到错误目录。'),
     h('div', { class: 'row wrap' }, scan), status,
-    h('table', { class: 'table kv' }, h('tbody', {}, sync.files.map(row))));
+    h('div', { 'data-preview-sync-files': '' }, syncFiles(sync)));
 }
 
+
+export async function refreshView(view, isCurrent) {
+  const files = view.querySelector('[data-preview-sync-files]');
+  if (!files) return false;
+  const sync = await api('/sync').catch(() => null);
+  if (sync && isCurrent()) replace(files, syncFiles(sync));
+  return true;
+}
 
 export async function render(view) {
   const sync = await api('/sync').catch(() => null);
@@ -104,9 +115,8 @@ export async function render(view) {
   }));
   replace(view,
     h('div', { class: 'page-head' }, h('h1', {}, '数据管理')),
-    h('div', { class: 'banner' }, '刷新页面会还原示例数据。示例包含开发/测试环境：在「测试用例」页筛选单一项目后，顶部可切换运行环境；同步与错误目录使用演示数据。'),
-    syncPanel,
-    card('导出备份', h('div', { class: 'row' }, download)),
-    card('导入备份', h('div', { class: 'field' }, h('label', { for: 'preview-backup' }, '选择备份文件'), choose),
-      h('div', { class: 'row' }, restore)), notice, error);
+    h('div', { class: 'data-grid' }, syncPanel,
+      h('div', { class: 'stack' }, card('导出备份', h('div', { class: 'row' }, download)),
+        card('导入备份', h('div', { class: 'field' }, h('label', { for: 'preview-backup' }, '选择备份文件'), choose),
+          h('div', { class: 'row' }, restore), notice, error))));
 }

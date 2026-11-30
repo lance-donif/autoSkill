@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 
 import openpyxl
+from dashboard_case_menu import pick_case_action
 from locator_acceptance_fixture import LocatorSite
 from playwright.sync_api import expect
 from test_load_dashboard import DashboardWorkspace
@@ -126,7 +127,7 @@ class CaseEditingIntegrationTests(DashboardWorkspace):
         self.assertEqual(db.one("SELECT COUNT(*) n FROM runs")["n"], runs_before)
         self.open("cases?range=all")
         row = self.page.locator("#view tbody tr").filter(has_text=identity)
-        expect(row.locator("td").nth(4)).to_contain_text("未执行")
+        expect(row.locator("td").nth(3)).to_contain_text("未执行")
         self.evidence("edited-context-awaits-manual-run.png")
         for engine in ("selenium", "playwright"):
             with self.subTest(engine=engine):
@@ -164,7 +165,7 @@ class CaseEditingIntegrationTests(DashboardWorkspace):
         runs_before = db.one("SELECT COUNT(*) n FROM runs")["n"]
         self.open("cases?range=all")
         row = self.page.locator("#view tbody tr").filter(has_text=identity)
-        row.get_by_role("button", name=f"编辑用例 {identity}", exact=True).click()
+        pick_case_action(row, identity, "编辑")
         dialog = self.page.get_by_role("dialog", name="编辑用例", exact=True)
         dialog.get_by_label("功能描述", exact=True).fill("验证服务就绪状态及新增的就绪说明。")
         changed_expected = "2. 就绪标记为true，且包含完整的就绪说明。"
@@ -173,7 +174,7 @@ class CaseEditingIntegrationTests(DashboardWorkspace):
             dialog.get_by_role("button", name="保存修改", exact=True).click()
         self.assertEqual(response.value.status, 200, response.value.text())
         expect(dialog).not_to_be_visible()
-        expect(row.locator("td").nth(4)).to_contain_text("未执行")
+        expect(row.locator("td").nth(3)).to_contain_text("未执行")
         self.assertEqual(db.one("SELECT COUNT(*) n FROM runs")["n"], runs_before)
         after = projects.case(self.pid, identity)
         self.assertEqual(after["expected"], changed_expected)
@@ -204,5 +205,5 @@ class CaseEditingIntegrationTests(DashboardWorkspace):
         self.page.reload()
         expect(self.page.locator("#view h1")).to_be_visible()
         row = self.page.locator("#view tbody tr").filter(has_text=identity)
-        expect(row.locator("td").nth(4)).to_contain_text("通过")
+        expect(row.locator("td").nth(3)).to_contain_text("通过")
         self.evidence("edited-functional-expected-remains-unverified.png")

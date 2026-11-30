@@ -259,6 +259,7 @@ class CandidateRerunDashboardTests(unittest.TestCase):
                 'old_status': first['status'], 'new_status': current['status'], 'publication': current['publication'],
                 'settings': self.service.api('/settings')}, ensure_ascii=False, indent=2), encoding='utf-8')
         self.service.api('/settings', method='PUT', body={'dashboard': {'headed': True}, 'expected_data_id': settings['data_id']})
+        self.page.goto(self.service.origin + '/#/dashboard')
         self.page.reload()
         self.page.get_by_role('button', name='回放设置', exact=True).click()
         expect(self.page.get_by_role('switch', name='显示浏览器窗口', exact=True)).to_have_attribute('aria-checked', 'true')

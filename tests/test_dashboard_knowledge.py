@@ -63,6 +63,7 @@ class DashboardKnowledgeTests(DashboardWorkspace):
         expect(text).to_have_value("# 我的巡检草稿")
         self.assertEqual(path.read_text(encoding="utf-8"), "# 同事刚保存的版本")
 
+        self.page.once("dialog", lambda dialog: dialog.accept())
         reader.get_by_role("button", name="取消", exact=True).click()
         target.click()
         expect(reader.get_by_role("heading", name="同事刚保存的版本", exact=True)).to_be_visible()

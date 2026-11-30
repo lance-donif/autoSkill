@@ -3,6 +3,7 @@ import copy
 import re
 import time
 
+from dashboard_case_menu import pick_case_action
 from playwright.sync_api import expect
 from test_load_dashboard import DashboardWorkspace
 
@@ -28,7 +29,7 @@ class CaseEditorDashboardTests(DashboardWorkspace):
 
     def editor(self, identity):
         self.open("cases?range=all")
-        self.page.get_by_role("button", name="编辑用例 " + identity, exact=True).click()
+        pick_case_action(self.page, identity, "编辑")
         dialog = self.page.get_by_role("dialog", name="编辑用例", exact=True)
         expect(dialog).to_be_visible()
         return dialog
@@ -75,7 +76,7 @@ class CaseEditorDashboardTests(DashboardWorkspace):
         self.assertEqual(self.client.get("/api/runs").json()["total"], before_runs)
         self.assertEqual(skill.read_bytes() if skill.exists() else None, before_skill)
         row = self.page.get_by_role("row").filter(has=self.page.get_by_role("checkbox", name="选择 " + original["id"], exact=True))
-        expect(row.locator("td").nth(4)).to_have_text("未执行")
+        expect(row.locator("td").nth(3)).to_have_text("未执行")
         row.get_by_role("button", name=original["title"], exact=True).click()
         detail = self.page.get_by_role("dialog", name=original["title"], exact=True)
         with self.page.expect_response(lambda response: response.request.method == "POST" and response.url.endswith("/api/runs")) as event:
@@ -279,7 +280,7 @@ class CaseEditorDashboardTests(DashboardWorkspace):
         untouched = self.save_editor(self.editor(original["id"]))
         self.assertFalse(untouched["changed"])
         self.assertEqual(untouched["case"], original)
-        self.page.get_by_role("button", name="编辑用例 " + original["id"], exact=True).click()
+        pick_case_action(self.page, original["id"], "编辑")
         dialog = self.page.get_by_role("dialog", name="编辑用例", exact=True)
         dialog.get_by_label("步骤 1 图片沿用步骤上下文", exact=True).check()
         dialog.get_by_label("沿用父断言上下文", exact=True).uncheck()

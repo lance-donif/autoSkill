@@ -2,7 +2,8 @@
 import { Component, h as v } from '../../vendor/preact-10.29.1.js';
 import { h, icon, api, deleteSelection, scopeQuery, go, href, route, attempt, toast,
   fmtTime, fmtDuration, CATEGORY, ENGINE, TRIGGER, refresh, live } from '../core.js';
-import { empty, confirm } from '../ui.js';
+import { empty, confirm, menuItem, moreMenu } from '../ui.js';
+import { SectionNav } from '../navigation.js';
 import { splitBar } from '../charts.js';
 import { refreshShell } from '../shell.js';
 import { downloadRunHtml } from './run-export.js';
@@ -55,8 +56,7 @@ async function readRun(id, params, isCurrent) {
     throw error;
   }
   if (!isCurrent()) return null;
-  const page = ({ load: 'load-tests', native: 'native-runs' })[run.family];
-  if (page) { go(page + '/' + id, Object.fromEntries(params)); return null; }
+  if (run.family === 'load') { go('load-tests/' + id, Object.fromEntries(params)); return null; }
   watchDeletion(run);
   if (active(run)) live.until = Date.now() + 8000;
   return { run, focus: params.get('case') };
@@ -97,7 +97,7 @@ function removeFilter(event, name) {
 function HistoryFilters({ filters, status }) {
   const chips = Object.entries(filters).map(([key, value]) => [key, stateAxes[key] + '：' + stateLabel(value)]);
   if (status && !isHistoryStatus(status)) chips.push(['status', '状态：' + stateLabel(status.toLowerCase())]);
-  return chips.length > 0 && v('div', { class: 'toolbar', role: 'group', 'aria-label': '已应用的筛选' },
+  return chips.length > 0 && v('div', { class: 'folder-toolbar row wrap', role: 'group', 'aria-label': '已应用的筛选' },
     chips.map(([key, label]) => v('button', { key, class: 'btn sm', 'aria-label': '清除' + label,
       onClick: (event) => removeFilter(event, key),
     }, label, v(Glyph, { name: 'x' }))));
@@ -117,13 +117,14 @@ class HistoryView extends Component {
     const move = (page) => go('runs', { ...Object.fromEntries(params), offset: page || null });
     const chosen = [...selected.values()];
     return [
-      v('div', { class: 'page-head' }, v('div', { class: 'grow' }, v('h1', null, '执行记录'),
-        v('p', { class: 'sub', 'aria-live': 'polite' }, '共 ', v('span', { 'data-history-count': '' }, data.total),
-          regular ? ' 次运行' : ' 条用例结果（不含自动执行的前置）'))),
-      v(HistoryToolbar, { mode, status }),
-      v('div', { 'data-history-region': 'filters' }, v(HistoryFilters, { filters, status })),
+      v('div', { class: 'page-head' },
+        v('div', { class: 'page-heading' }, v('h1', null, '执行记录'),
+          v('span', { class: 'tag', 'aria-live': 'polite', 'data-history-count': '' }, data.total),
+          v(SectionNav, { page: 'runs' })),
+        v(HistoryToolbar, { mode, status })),
       v('div', { 'data-history-region': 'notices' }, v(DeletionNotices)),
       v('section', { class: 'card', 'data-history-region': 'content' },
+        v('div', { 'data-history-region': 'filters' }, v(HistoryFilters, { filters, status })),
         v('div', { class: 'table-scroll', role: 'region', tabIndex: 0, 'aria-label': '执行记录表格' },
           data.items.length > 0
             ? (regular ? v(RunTable, { items: data.items, params, update: this.selectionChanged }) : v(ResultTable, { items: data.items, params }))
@@ -141,9 +142,8 @@ class HistoryView extends Component {
 }
 
 function emptyHistory(filtered) {
-  return empty({ glyph: 'runs', title: filtered ? '没有符合条件的记录' : '暂无执行记录',
-      text: filtered ? '调整筛选条件、项目或时间范围后再试。' : '首次测试请在 DSH 对话中让 autoSkill 生成用例 Excel 并执行；已有用例可在「测试用例」重新运行，也可调整上方范围查找历史记录。',
-      actions: h('a', { class: 'btn', href: href('cases') }, '查看测试用例') });
+  return empty({ glyph: 'runs', title: filtered ? '暂无匹配记录' : '暂无执行记录',
+    actions: h('a', { class: 'btn', href: href('cases') }, '查看测试用例') });
 }
 
 function historyVerdict(item) {
@@ -154,10 +154,9 @@ function historyVerdict(item) {
 }
 
 function resultDestination(item, params) {
-  const page = item.kind === 'native' ? 'native-runs/' : 'runs/';
   // A planned target can acquire a result ID between the list and report reads.
   const focus = String(item.id).startsWith('planned:') ? item.case_id : 'result:' + item.id;
-  return href(page + item.run_id, { ...Object.fromEntries(params), case: focus, return: location.hash });
+  return href('runs/' + item.run_id, { ...Object.fromEntries(params), case: focus, return: location.hash });
 }
 
 function ResultTable({ items, params }) {
@@ -185,8 +184,8 @@ function HistoryToolbar({ mode, status }) {
     key: value, 'data-history-status': value, 'aria-pressed': String(status === value), title: '再次点击可清除筛选',
     onClick: (event) => changeHistory({ status: event.currentTarget.getAttribute('aria-pressed') === 'true' ? null : value }),
   }, stateLabel(outcome))));
-  return v('div', { class: 'toolbar', 'data-history-region': 'toolbar', 'data-history-mode': mode, 'data-selected-status': status },
-    tabs, v('div', { class: 'filter-field' }, v('span', { class: 'sub' }, label), choices));
+  return v('div', { class: 'toolbar page-actions', 'data-history-region': 'toolbar', 'data-history-mode': mode, 'data-selected-status': status },
+    tabs, choices);
 }
 
 function updateSelection({ items, workspace_identity }, params, mode) {
@@ -274,8 +273,9 @@ function HistoryRow({ run, params, update }) {
     update();
   };
   const note = run.deletion_error || (active(run) ? (run.current || '准备中') : (run.reason || `${run.total} 条用例`));
-  const page = ({ load: 'load-tests', native: 'native-runs' })[run.family] || 'runs';
+  const page = run.family === 'load' ? 'load-tests' : 'runs';
   const destination = href(page + '/' + run.id, { ...Object.fromEntries(params), return: location.hash });
+  const errorPack = hasErrorPack(run);
   const label = [run.project_name, run.family === 'load' && v('span', { class: 'tag' }, '压测')];
   return v('tr', {
     class: checked ? 'selected' : '', 'data-history-verdict': run.history_status || '', 'data-history-raw-status': run.status,
@@ -296,17 +296,30 @@ function HistoryRow({ run, params, update }) {
   v('td', { class: 'sub num' }, fmtTime(run.created_at)),
   v('td', { class: 'sub num' }, run.finished_at && run.started_at ? fmtDuration(new Date(run.finished_at) - new Date(run.started_at)) : '—'),
   v('td', { class: 'actions' },
-    hasErrorPack(run) && v('a', { class: 'btn sm', href: `/api/runs/${encodeURIComponent(run.id)}/error-pack`, download: '',
+    errorPack && v('a', { class: 'btn sm', href: `/api/runs/${encodeURIComponent(run.id)}/error-pack`, download: '',
       title: '下载错误包 ZIP' }, '下载错误包'),
-    v(DeleteRun, { runs: [run], small: true })));
+    errorPack ? v(NativeRegion, { class: 'native-inline',
+      version: JSON.stringify([run.id, run.status, run.delete_requested, run.deletion_error, run.workspace_identity]),
+      build: () => moreMenu(`更多操作 ${run.id}`, (menu, close) => {
+        const remove = menuItem(deleteRunLabel([run], false), { glyph: 'trash',
+          onPick: () => { close(); deleteRuns([run], null, false); } });
+        remove.disabled = deleting(run);
+        menu.append(remove);
+      }, true) }) : v(DeleteRun, { runs: [run], small: true })));
 }
 
-function DeleteRun({ runs, bulk, small }) {
+function deleteRunLabel(runs, bulk) {
   const first = runs[0];
   let label = bulk ? '删除所选' : '删除运行';
   if (runs.some(active)) label = bulk ? '取消并删除所选' : '取消并删除';
   if (!bulk && first?.deletion_error) label = '重试删除';
   if (!bulk && first && deleting(first)) label = '正在取消并删除';
+  return label;
+}
+
+function DeleteRun({ runs, bulk, small }) {
+  const first = runs[0];
+  const label = deleteRunLabel(runs, bulk);
   return v('button', { class: 'btn danger' + (small ? ' sm' : ''), disabled: !runs.length || (!bulk && deleting(first)),
     title: label, 'aria-label': small ? `${label} ${first.id}` : label,
     onClick: (event) => deleteRuns(runs, event.currentTarget, bulk),
@@ -455,8 +468,7 @@ class RunView extends Component {
           run.results.some((row) => row.prerequisite) && v('p', { class: 'sub' }, '自动执行的前置用例不计入统计。'))),
         run.results.length ? v('div', { class: 'result-list' }, run.results.map((row) =>
           v(Result, { key: resultKey(row) + '/' + focus, run, row, focus })))
-          : v(NativeRegion, { version: running, build: () => empty({ glyph: 'clock', title: running ? '正在准备' : '没有结果',
-            text: running ? null : '这次运行没有产生结果。' }) })),
+          : v(NativeRegion, { version: running, build: () => empty({ glyph: 'clock', title: running ? '正在准备' : '没有结果' }) })),
     ];
   }
 }
@@ -524,7 +536,7 @@ function reportRows(run, offline = false, focus = null) {
       run.results.some((row) => row.prerequisite) && h('p', { class: 'sub' }, '自动执行的前置用例不计入统计。'))),
     run.results.length
       ? h('div', { class: 'result-list' }, run.results.map((row) => resultRow(run, row, offline, focus)))
-      : empty({ glyph: 'clock', title: running ? '正在准备' : '没有结果', text: running ? null : '这次运行没有产生结果。' }));
+      : empty({ glyph: 'clock', title: running ? '正在准备' : '没有结果' }));
 }
 
 const resultKey = (row) => String(row.id ?? row.case_id);

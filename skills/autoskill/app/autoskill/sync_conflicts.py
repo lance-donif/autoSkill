@@ -62,6 +62,7 @@ def save_conflict(record: dict) -> dict:
     """Persist one conflict record atomically."""
     file = _conflict_path(record["id"])
     execution_inputs.write_json(file, record)
+    db.mark_changed()
     return record
 
 

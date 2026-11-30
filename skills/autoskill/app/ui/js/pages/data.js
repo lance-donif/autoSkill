@@ -1,18 +1,17 @@
 // Move complete data roots through the kernel; a copied root is not an activated runtime.
 import { h, icon, replace, api, copyText, toast, refresh } from '../core.js';
-import { errorState } from '../ui.js';
+import { empty, errorState } from '../ui.js';
 import { projectIndex } from '../shell.js';
 import { openConflictDrawer } from '../sync-conflict-drawer.js';
 
-function field(id, label, value, placeholder, hint) {
+function field(id, label, value, placeholder) {
   const input = h('input', { id, class: 'input mono', value, placeholder, autocomplete: 'off', spellcheck: false });
-  return { input, node: h('div', { class: 'field' }, h('label', { htmlFor: id }, label), input,
-    hint && h('p', { class: 'hint' }, hint)) };
+  return { input, node: h('div', { class: 'field' }, h('label', { htmlFor: id }, label), input) };
 }
 
-function card(title, description, body) {
+function card(title, body) {
   return h('section', { class: 'card' },
-    h('div', { class: 'card-head' }, h('div', {}, h('h2', {}, title), description && h('p', { class: 'sub' }, description))),
+    h('div', { class: 'card-head' }, h('h2', {}, title)),
     h('div', { class: 'card-body stack' }, body));
 }
 
@@ -28,7 +27,7 @@ function operation({ label, fields, run, receipt, setBusy, actions }) {
     event.preventDefault();
     error.hidden = true;
     result.replaceChildren();
-    progress.textContent = '正在处理，请保持当前页面打开…';
+    progress.textContent = '正在处理…';
     progress.hidden = false;
     setBusy(true);
     try { replace(result, receipt(await run())); }
@@ -39,10 +38,9 @@ function operation({ label, fields, run, receipt, setBusy, actions }) {
 }
 
 function importPanel(status, shared) {
-  const source = field('data-import-source', '旧数据位置', '', '', '填写 autoSkill 所在机器上的完整路径。原目录会保留。');
-  const target = field('data-import-target', '新的空数据目录', status.suggested_import_target || status.root + '-imported', '',
-    '导入会复制到这个目录；已有数据的目录不能合并或覆盖。');
-  return card('导入旧数据', '把旧 workspace、完整数据目录或 autoSkill 数据 ZIP 迁入另一个空目录。', operation({
+  const source = field('data-import-source', '旧数据位置', '', '');
+  const target = field('data-import-target', '新的空数据目录', status.suggested_import_target || status.root + '-imported', '');
+  return card('导入旧数据', operation({
     ...shared, label: '导入到新目录', fields: [source.node, target.node],
     run: async () => {
       if (!source.input.value.trim()) throw new Error('请填写旧数据目录或 ZIP 的完整路径');
@@ -54,17 +52,14 @@ function importPanel(status, shared) {
       if (value?.status !== 'imported' || typeof value.root !== 'string') throw new Error('服务未返回完成的导入回执，请查看数据目录后重试');
       return h('div', { class: 'stack', role: 'status' }, h('h3', {}, '已导入，尚未启用'),
         h('pre', { class: 'code', 'data-testid': 'imported-data-root' }, value.root),
-        h('p', { class: 'sub' }, '当前服务仍使用上方的数据目录。请在 DSH 的 autoSkill 插件配置中，将 workspace 改为这个新目录，然后重启 autoSkill 插件。'),
-        h('p', { class: 'sub' }, '独立运行时，在启动设置中选择这个数据目录后重新启动。'),
         h('button', { class: 'btn', type: 'button', onClick: () => copyText(value.root) }, icon('copy'), '复制新目录'));
     },
   }));
 }
 
 function exportPanel(shared) {
-  const destination = field('data-export-destination', 'ZIP 文件路径（可选）', '', '留空使用服务默认导出位置',
-    '填写 autoSkill 所在机器上的完整 ZIP 文件路径，包含文件名。生成后也可以直接下载。');
-  return card('导出全部数据', '完整保留项目、用例、执行历史、截图和附件、报告、凭据与登录态，以及数据目录中的设置。', operation({
+  const destination = field('data-export-destination', 'ZIP 文件路径（可选）', '', '默认导出位置');
+  return card('导出全部数据', operation({
     ...shared, label: '导出全部数据', fields: h('details', {}, h('summary', {}, '指定导出位置'), destination.node),
     run: () => api('/data/export', { method: 'POST', body: destination.input.value.trim() ? { destination: destination.input.value.trim() } : {} }),
     receipt: (value) => {
@@ -118,7 +113,7 @@ function manualSyncTools(projects) {
       const safeDownload = download && download.origin === location.origin && download.pathname.startsWith('/api/sync/exports/');
       replace(output, h('div', { class: 'stack', role: 'status' },
         receipt.file && h('pre', { class: 'code', dataset: { testid: 'sync-export-path' } }, receipt.file),
-        h('div', { class: 'row wrap', style: 'gap:8px' },
+        h('div', { class: 'row wrap' },
           safeDownload && h('a', { class: 'btn primary sm', href: download.href, download: '' }, '下载同步 ZIP'),
           receipt.file && h('button', { class: 'btn sm', type: 'button', onClick: () => copyText(receipt.file) }, icon('copy'), '复制路径'),
           receipt.case_count !== undefined && h('span', { class: 'sub' }, `${receipt.case_count} 条用例`))));
@@ -129,7 +124,7 @@ function manualSyncTools(projects) {
     }
   });
 
-  const fileInput = h('input', { class: 'input sync-file-input', type: 'file', accept: '.zip,.json', 'aria-label': '选择同步包' });
+  const fileInput = h('input', { class: 'input sync-file-input', type: 'file', accept: '.zip,application/zip', 'aria-label': '选择同步包' });
   const importBtn = h('button', { class: 'btn', type: 'button' }, '导入同步包');
   importBtn.addEventListener('click', async () => {
     const file = fileInput.files?.[0];
@@ -151,7 +146,7 @@ function manualSyncTools(projects) {
   });
 
   return h('div', { class: 'stack sync-manual-tools' },
-    h('div', { class: 'row wrap', style: 'gap:8px' }, projectSelect, exportBtn, fileInput, importBtn),
+    h('div', { class: 'row wrap' }, projectSelect, exportBtn, fileInput, importBtn),
     output);
 }
 
@@ -183,20 +178,7 @@ function conflictsTable(conflicts) {
           onClick: () => openConflictDrawer(item.id, () => refresh()) }, '处理')))))));
 }
 
-function syncCard(sync, projects) {
-  const scan = h('button', { class: 'btn primary', type: 'button' }, '立即扫描');
-  const result = h('div', { class: 'stack' }, sync.last_scan
-    ? h('p', { class: 'sub' }, `最近扫描：${sync.last_scan.at || ''}，识别 ${sync.last_scan.files} 个文件，导入 ${sync.last_scan.imported} 个`)
-    : h('p', { class: 'sub' }, '还没有扫描记录。'));
-  scan.addEventListener('click', async () => {
-    scan.disabled = true;
-    try {
-      const receipt = await api('/sync/scan', { method: 'POST' });
-      if (receipt.status === 'ok') { toast(`扫描完成：导入 ${receipt.imported} 个文件`); refresh(); }
-      else { replace(result, h('p', { class: 'error' }, receipt.hint || '同步目录尚未配置')); }
-    } catch (error) { toast(error.message, { bad: true }); }
-    finally { scan.disabled = false; }
-  });
+function syncState(sync) {
   const syncRow = (row) => {
     const note = [row.project_id, ...(row.cases?.length ? [`${row.cases.length} 条用例`] : []), row.reason].filter(Boolean).join(' · ');
     const conflictId = row.conflict_id || (row.status === 'conflict' ? row.id : '');
@@ -208,16 +190,45 @@ function syncCard(sync, projects) {
   };
   const files = (sync.files || []).length
     ? h('table', { class: 'table kv' }, h('tbody', {}, sync.files.map(syncRow)))
-    : h('p', { class: 'sub' }, '同步目录里还没有 JSON 或 ZIP 用例文件。');
-  return card('同步与错误目录', null, [
-    h('div', { class: 'stack', style: 'gap:4px' },
-      h('div', { class: 'sub' }, '同步目录：', h('code', { class: 'mono' }, sync.sync_dir || '未配置（设置环境变量 AUTOSKILL_SYNC_DIR）')),
-      h('div', { class: 'sub' }, '错误目录：', h('code', { class: 'mono' }, sync.error_dir || '未配置（设置环境变量 AUTOSKILL_ERROR_DIR）'))),
-    h('div', { class: 'row wrap' }, scan),
-    manualSyncTools(projects),
-    conflictsTable(sync.conflicts || []),
-    result, files,
+    : empty({ title: '暂无同步文件' });
+  const last = sync.last_scan;
+  return [conflictsTable(sync.conflicts || []),
+    last && h('p', { class: 'sub' }, `最近扫描：${last.at || ''} · ${last.files} 个文件 · 导入 ${last.imported} 个`), files];
+}
+
+function syncCard(sync, projects) {
+  const scan = h('button', { class: 'btn primary', type: 'button' }, '立即扫描');
+  const state = h('div', { class: 'stack', 'data-sync-state': '' }, syncState(sync));
+  const error = h('p', { class: 'error', role: 'alert', hidden: true });
+  scan.addEventListener('click', async () => {
+    scan.disabled = true;
+    error.hidden = true;
+    try {
+      const receipt = await api('/sync/scan', { method: 'POST' });
+      if (receipt.status === 'ok') {
+        toast(`扫描完成：导入 ${receipt.imported} 个文件`);
+        replace(state, syncState(await api('/sync')));
+      } else {
+        error.textContent = receipt.hint || '同步目录尚未配置';
+        error.hidden = false;
+      }
+    } catch (problem) { toast(problem.message, { bad: true }); }
+    finally { scan.disabled = false; }
+  });
+  return card('同步与错误目录', [
+    h('dl', { class: 'stack sync-paths' },
+      h('div', {}, h('dt', { class: 'sub' }, '同步目录'), h('dd', { class: 'mono' }, sync.sync_dir || '未配置')),
+      h('div', {}, h('dt', { class: 'sub' }, '错误目录'), h('dd', { class: 'mono' }, sync.error_dir || '未配置'))),
+    h('div', { class: 'row wrap' }, scan), error, manualSyncTools(projects), state,
   ]);
+}
+
+export async function refreshView(view, isCurrent) {
+  const state = view.querySelector('[data-sync-state]');
+  if (!state) return false;
+  const sync = await api('/sync').catch(() => null);
+  if (sync && isCurrent()) replace(state, syncState(sync));
+  return true;
 }
 
 export async function render(view) {
@@ -239,11 +250,12 @@ export async function render(view) {
   const caseSkill = typeof status.external_case_skill === 'string' ? status.external_case_skill : status.external_case_skill?.resolved;
   replace(view,
     h('div', { class: 'page-head' }, h('div', { class: 'grow' }, h('h1', {}, '数据管理')), reload),
-    card('当前数据目录', null, [
+    card('当前数据目录', [
       h('pre', { class: 'code', 'data-testid': 'current-data-root' }, status.root),
       h('div', { class: 'row wrap' }, h('button', { class: 'btn', onClick: () => copyText(status.root) }, icon('copy'), '复制当前目录'),
         h('span', { class: 'sub' }, '数据集标识：'), h('code', { class: 'mono', 'data-testid': 'current-data-id' }, status.data_id || '尚未初始化')),
       typeof caseSkill === 'string' && h('p', { class: 'sub' }, '用例设计表：' + caseSkill),
     ]),
-    exportPanel(shared), importPanel(status, shared), syncCard(sync, projects));
+    h('div', { class: 'data-grid' }, syncCard(sync, projects),
+      h('div', { class: 'stack' }, exportPanel(shared), importPanel(status, shared))));
 }

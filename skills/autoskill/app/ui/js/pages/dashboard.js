@@ -1,11 +1,12 @@
 // Dashboard: every figure, chart and list is computed from the same scope.
 import { Component, h } from '../../vendor/preact-10.29.1.js';
-import { api, scope, scopeQuery, bounds, go, href, setScope,
-  fmtNumber, fmtPercent, fmtTime, fmtUntil, fmtDuration, CATEGORY, ENGINE, TRIGGER, DEFAULT_RANGE, isDefaultScope } from '../core.js';
+import { api, scope, scopeQuery, bounds, go, href,
+  fmtNumber, fmtPercent, fmtTime, fmtUntil, fmtDuration, CATEGORY, ENGINE, TRIGGER, isDefaultScope } from '../core.js';
 import { errorState } from '../ui.js';
 import { trendChart, trendTable, legend, fillBuckets, splitBar } from '../charts.js';
 import { activeState, stateResults } from '../status-view.js';
 import { Glyph, NativeRegion } from '../ui-components.js';
+import { state } from '../shell.js';
 
 const DEFINITIONS = {
   rate: '最近一批运行通过的目标用例数 ÷ 该批目标用例数。',
@@ -17,9 +18,9 @@ const DEFINITIONS = {
 let showTable = false;
 let currentOnly = false;
 
-function Empty({ glyph, title, text, actions }) {
+function Empty({ glyph, title, actions }) {
   return h('div', { class: 'empty' }, h('div', { class: 'art' }, h(Glyph, { name: glyph })),
-    h('h3', null, title), text && h('p', null, text), actions && h('div', { class: 'row wrap' }, actions));
+    h('h3', null, title), actions && h('div', { class: 'row wrap' }, actions));
 }
 
 function Definition({ text }) {
@@ -46,18 +47,19 @@ export async function readView() {
 
 export function View({ summary, failures, recent, selection, current, query }) {
   const { results, cases, runs } = summary;
+  const center = (state.status?.role ?? document.documentElement.dataset.role) === 'center';
   if (isDefaultScope(selection) && !cases.total && !runs.total && !results.executions) {
     return [h(PageHead), h('div', { class: 'card' }, h(Empty, {
-      glyph: 'spark', title: '还没有测试记录',
-      text: '在 DSH 对话中告诉 AI 测试地址与目标，执行后这里会自动显示进度和结果。',
+      glyph: 'spark', title: '暂无测试记录',
     }))];
   }
   const hasRecent = recent.items.length > 0;
   return [
     h(PageHead),
     summaryKpis(results, cases, runs.latest_batch, selection),
-    h('div', { class: 'dash-grid' }, h(TrendCard, { trend: summary.trend, selection, hasRuns: results.executions > 0 }),
-      h(TasksCard, { tasks: summary.tasks })),
+    h('div', { class: 'dash-grid' + (center ? '' : ' full') },
+      h(TrendCard, { trend: summary.trend, selection, hasRuns: results.executions > 0 }),
+      center && h(TasksCard, { tasks: summary.tasks })),
     h('div', { class: 'dash-grid' + (hasRecent ? ' even' : ''), style: hasRecent ? undefined : 'grid-template-columns:minmax(0, 1fr)' },
       h(FailuresCard, { key: query, failures, current }), hasRecent && h(RecentCard, { recent })),
   ];
@@ -89,10 +91,7 @@ class TrendCard extends Component {
         ? h(NativeRegion, { class: 'card-body', version: JSON.stringify([points, trend.unit, table]),
           build: () => table ? trendTable(points, trend.unit) : trendChart(points, trend.unit, open) })
         : h(Empty, { glyph: 'runs', title: '暂无执行记录',
-          text: isDefaultScope(selection) ? '运行一次用例，这里就会出现趋势。' : '换一个时间范围或项目，或者现在运行一次。',
-          actions: [h('a', { class: 'btn primary', href: href('cases') }, h(Glyph, { name: 'play' }), '选择用例重新运行'),
-            !isDefaultScope(selection) && h('button', { class: 'btn', onClick: () => setScope({ projects: [], range: DEFAULT_RANGE, from: '', to: '' }) },
-              h(Glyph, { name: 'reset' }), '重置筛选')] }));
+          actions: h('a', { class: 'btn primary', href: href('cases') }, h(Glyph, { name: 'play' }), '选择用例重新运行') }));
   }
 }
 

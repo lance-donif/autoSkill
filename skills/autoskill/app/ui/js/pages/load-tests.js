@@ -1,3 +1,4 @@
+import { SectionNav } from '../navigation.js';
 // Configure concurrent runs of existing cases, then inspect each retained execution and its metrics.
 import { Component, h as v } from '../../vendor/preact-10.29.1.js';
 import { h, icon, replace, api, scope, scopeQuery, go, href, route, attempt, toast,
@@ -248,9 +249,11 @@ function HistoryRows({ items, mode, offset }) {
 function LoadHistory({ data, mode, offset }) {
   const page = (target) => go('load-tests', { mode, offset: target || null });
   return [
-    v('div', { class: 'page-head' }, v('h1', { class: 'grow' }, '压测记录'),
-      v('button', { class: 'btn primary', onClick: () => openLoadTest([], { mode }) }, v(Glyph, { name: 'plus' }), '新建压测')),
-    v(HistoryTabs, { current: mode }),
+    v('div', { class: 'page-head' },
+      v('div', { class: 'page-heading' }, v('h1', null, '压测记录'), v('span', { class: 'tag' }, data.total),
+        v(SectionNav, { page: 'load-tests' })),
+      v('div', { class: 'page-actions' }, v(HistoryTabs, { current: mode }),
+        v('button', { class: 'btn primary', onClick: () => openLoadTest([], { mode }) }, v(Glyph, { name: 'plus' }), '新建压测'))),
     v('section', { class: 'card', role: 'tabpanel', id: 'load-history-panel', 'aria-labelledby': 'load-history-' + mode },
       v(HistoryRows, { items: data.items, mode, offset }),
       data.total > PAGE && v('div', { class: 'row pager' }, v('span', { class: 'sub num' }, `${offset + 1}–${Math.min(offset + PAGE, data.total)} / ${data.total}`),

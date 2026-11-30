@@ -20,7 +20,7 @@ const PAGES = {
   schedules: () => import('./pages/schedules.js'),
   data: () => import('./pages/data.js'),
 };
-const EVENT_VIEWS = new Set(['dashboard', 'cases', 'runs', 'case-plans', 'schedules', 'load-tests', 'native-runs']);
+const EVENT_VIEWS = new Set(['dashboard', 'cases', 'runs', 'case-plans', 'schedules', 'load-tests', 'native-runs', 'project-materials', 'data']);
 const view = document.getElementById('view');
 const loadingText = '正在加载页面…';
 // Keep the announcement outside the busy view so assistive technology can announce it immediately.
@@ -40,9 +40,12 @@ function disposeCurrentView() {
 }
 
 async function applyView(module, { id, quiet, isCurrent }) {
+  if (quiet && module.canRefresh?.() === false) return false;
+  if (quiet && module.refreshView && await module.refreshView(view, isCurrent)) return true;
+  if (!isCurrent()) return false;
   if (module.View) {
     const props = await module.readView({ id, quiet, isCurrent });
-    if (!isCurrent() || props === null) return false;
+    if (!isCurrent() || props === null || (quiet && module.canRefresh?.() === false)) return false;
     if (!disposeView) {
       view.replaceChildren();
       disposeView = () => reconcile(null, view);
@@ -91,7 +94,7 @@ async function show({ quiet = false } = {}) {
     const applied = await applyView(module, { id, quiet, isCurrent });
     if (applied && fresh) window.scrollTo(0, 0);
   } catch (error) {
-    if (!isCurrent()) return;
+    if (!isCurrent() || (quiet && !fresh && page === 'project-materials')) return;
     disposeCurrentView();
     replace(view, h('div', { class: 'card' }, errorState(error, () => show())));
   } finally {
@@ -132,7 +135,6 @@ const polling = revisionPoll({
     return value;
   },
   changed: async () => {
-    // Request-owned screens keep drafts and receipts until an explicit refresh.
     // Start independent reads together so pages that need the project list can share it.
     void refreshShell();
     if (EVENT_VIEWS.has(route().page)) await show({ quiet: true });
