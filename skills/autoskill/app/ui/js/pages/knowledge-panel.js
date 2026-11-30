@@ -183,7 +183,7 @@ export class KnowledgePanel extends Component {
   mayDiscard = () => !this.state.dirty || window.confirm('放弃未保存的修改？');
 
   select = (item) => {
-    if (!item || item.name === this.state.item?.name || !this.mayDiscard()) return;
+    if (!item || (!this.state.editing && item.name === this.state.item?.name) || !this.mayDiscard()) return;
     this.setState({ item, document: null, editing: '', dirty: false, error: '' });
     void this.read(item);
   };

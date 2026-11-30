@@ -10,7 +10,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from . import db, paths, secrets
+from . import db, paths
 from .core import store
 from .locking import named_lock
 
@@ -58,7 +58,7 @@ def load(project_id: str, *, platform_id: str = "", environment_id: str = "", ac
             return {}
         try:
             data = json.loads(file.read_text(encoding="utf-8"))
-            return json.loads(secrets.unseal(data["sealed"])) if "sealed" in data else data  # older versions sealed it
+            return {} if "sealed" in data else data
         except (ValueError, KeyError, OSError):
             return {}  # unreadable on this machine or by this user: treat as logged out
 
@@ -71,7 +71,7 @@ def save(project_id: str, ui: dict | None = None, variables: dict | None = None,
         if file.is_file():
             try:
                 raw = json.loads(file.read_text(encoding="utf-8"))
-                current = json.loads(secrets.unseal(raw["sealed"])) if "sealed" in raw else raw
+                current = {} if "sealed" in raw else raw
             except (ValueError, KeyError, OSError):
                 current = {}
         if ui is not None:

@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { defaultWorkspace, runtimeSpec, runtimeContext, bundledSkills, SKILL_DIR } from '../plugin/index.mjs';
 
 test('the default data directory is independent of the program and supports explicit overrides', () => {
-  assert.equal(defaultWorkspace({}, 'linux', '/home/example'), '/home/example/autoSkill-data');
+  assert.equal(defaultWorkspace({}, 'linux', '/home/example'), resolve('/home/example/autoSkill-data'));
   assert.equal(defaultWorkspace({ USERPROFILE: 'C:/Users/example' }, 'win32', '/unused'), resolve('C:/Users/example/autoSkill-data'));
   assert.equal(defaultWorkspace({ AUTOSKILL_WORKSPACE: './chosen 资料' }, 'linux', '/unused'), resolve('./chosen 资料'));
   const first = runtimeSpec({}, '/program/first/autoskill');

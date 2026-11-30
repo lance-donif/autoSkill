@@ -13,7 +13,7 @@ READERS = {
 }
 MUTATIONS = {
     "autoskill.runner.prepare", "autoskill.runner.enqueue", "autoskill.runner.create", "autoskill.runner.execute",
-    "autoskill.runner.spawn", "autoskill.native_run.create", "autoskill.native_run.execute",
+    "autoskill.runner.spawn",
     "autoskill.task_reports._render", "autoskill.task_reports.for_design", "autoskill.task_reports.for_run",
     "autoskill.task_reports.for_recording", "autoskill.task_reports.for_workflow", "autoskill.task_reports.retry",
     "autoskill.task_reports.prepare_workflow", "autoskill.task_reports.finish_workflow_report",

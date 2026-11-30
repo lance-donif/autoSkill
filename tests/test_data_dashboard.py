@@ -426,7 +426,7 @@ class DataDashboardTests(unittest.TestCase):
         (local / "runs/historic-run").mkdir(parents=True)
         (local / "runs/historic-run/evidence.txt").write_text("historical evidence bytes", encoding="utf-8")
         (local / "credentials.json").write_text('{"fixture-account":"synthetic-only"}', encoding="utf-8")
-        with sqlite3.connect(local / "autoskill.db") as database:
+        with contextlib.closing(sqlite3.connect(local / "autoskill.db")) as database, database:
             database.execute("INSERT INTO runs(id,project_id,engine,status,created_at) VALUES(?,?,?,?,?)",
                              ("historic-run", project["id"], "http", "Fail", "2026-01-01T00:00:00Z"))
         self.open(server)
@@ -454,7 +454,7 @@ class DataDashboardTests(unittest.TestCase):
         self.assertEqual((target / ".local/credentials.json").read_bytes(), (local / "credentials.json").read_bytes())
         self.assertEqual(json.loads((target / ".local/settings.json").read_text())["dashboard"], {"theme": "dark"})
         self.assertEqual((target / ".local/runs/historic-run/evidence.txt").read_bytes(), (local / "runs/historic-run/evidence.txt").read_bytes())
-        with sqlite3.connect((target / ".local/autoskill.db").as_uri() + "?mode=ro", uri=True) as database:
+        with contextlib.closing(sqlite3.connect((target / ".local/autoskill.db").as_uri() + "?mode=ro", uri=True)) as database:
             self.assertEqual(database.execute("SELECT status FROM runs WHERE id='historic-run'").fetchone()[0], "Fail")
         before = (target / ".local/credentials.json").read_bytes()
         self.page.get_by_role("button", name="导入到新目录", exact=True).click()

@@ -258,11 +258,17 @@ def publish_directory(source: Path, target: Path) -> None:
         os.close(descriptor)
 
 
+def _fsync_file(file: Path) -> None:
+    # Windows _commit requires write access on the file descriptor.
+    mode = "r+b" if os.name == "nt" else "rb"
+    with file.open(mode) as stream:
+        os.fsync(stream.fileno())
+
+
 def sync_tree(root: Path) -> None:
     for file in root.rglob("*"):
         if file.is_file():
-            with file.open("rb") as stream:
-                os.fsync(stream.fileno())
+            _fsync_file(file)
     if os.name != "nt":
         for folder in [*sorted((item for item in root.rglob("*") if item.is_dir()), reverse=True), root]:
             descriptor = os.open(folder, os.O_RDONLY)
@@ -286,8 +292,7 @@ def archive(root: Path, destination: Path, manifest: dict) -> None:
                 package.write(root / name, "data/" + name + "/")
             for name in manifest["files"]:
                 package.write(root / name, "data/" + name)
-        with temporary.open("rb") as stream:
-            os.fsync(stream.fileno())
+        _fsync_file(temporary)
         # O_EXCL publication also protects against another exporter choosing the same filename.
         with destination.open("xb") as target, temporary.open("rb") as source:
             owned = True
