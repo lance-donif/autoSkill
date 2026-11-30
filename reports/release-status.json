@@ -2,8 +2,8 @@
   "tag": "v2.7.1",
   "source_commit": "fa1ca8136b8a7a394bc089fdaaa192ae3b540a17",
   "status": "running",
-  "stage": "building",
+  "stage": "publishing",
   "run_id": "46359880306",
   "run_url": "https://github.com/lance-donif/autoSkill/actions/runs/46359880306",
-  "recorded_at": "2026-11-30T05:29:38.445715+00:00"
+  "recorded_at": "2026-11-30T05:33:17.517717+00:00"
 }
