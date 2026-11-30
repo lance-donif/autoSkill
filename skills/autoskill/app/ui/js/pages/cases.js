@@ -474,6 +474,31 @@ async function projectSettings(projectId) {
   });
 }
 
+const NAV_VERBS = new Set(['打开', '刷新页面', '新建标签页', '切换标签页', '关闭标签页', '跟随新窗口或关闭返回']);
+const STEP_VERB_RE = /^(打开|刷新页面|点击|双击|悬停|输入|逐字输入|按键|勾选|取消勾选|选择|等待出现|等待消失|新建标签页|切换标签页|关闭标签页|跟随新窗口或关闭返回|识别验证码并填入)\s+(.*)$/;
+
+function resolveStartUrl(projectId, rawUrl) {
+  if (!rawUrl || /^https?:\/\//i.test(rawUrl) || rawUrl.includes('{{')) return rawUrl || '';
+  const project = state.projects.find((item) => item.id === projectId) || state.allProjects.find((item) => item.id === projectId);
+  const base = activeEnvOf(project)?.base_url || project?.base_url || '';
+  if (!base) return rawUrl;
+  try { return new URL(rawUrl, base).href; } catch { return rawUrl; }
+}
+
+function stepDisplay(step) {
+  if (step.check || step.kind === 'check') {
+    return { cls: 'accent', label: step.label || '断言', body: step.detail ?? step.text };
+  }
+  if (step.label) {
+    return { cls: step.kind === 'nav' ? 'nav' : 'action', label: step.label, body: step.detail ?? step.text };
+  }
+  const match = STEP_VERB_RE.exec(step.text || '');
+  if (match) {
+    return { cls: NAV_VERBS.has(match[1]) ? 'nav' : 'action', label: match[1], body: match[2] };
+  }
+  return { cls: 'action', label: '操作', body: step.text || '' };
+}
+
 async function caseDrawer(projectId, caseId, lastRunAt) {
   const source = location.hash;
   const caseUrl = `/projects/${encodeURIComponent(projectId)}/cases/${encodeURIComponent(caseId)}`;
@@ -488,12 +513,16 @@ async function caseDrawer(projectId, caseId, lastRunAt) {
     body.push(h('div', { class: 'banner info' }, icon('folder'), h('span', {}, `来自同步目录：${item.sync.file}` + (item.sync.synced_at ? `，同步于 ${fmtTime(item.sync.synced_at)}` : ''))));
   }
   if (item.kind === 'ui') {
+    const startUrl = resolveStartUrl(projectId, item.start_url);
     body.push(h('div', { class: 'stack', style: 'gap:8px' }, h('h3', {}, '回放步骤'),
       h('ol', { class: 'steps' },
-        h('li', {}, h('span', { class: 'step-text' }, '打开 ' + item.start_url)),
-        (item.steps || []).map((step) => h('li', { class: step.check ? 'is-check' : '' },
-          h('span', { class: 'step-text' }, step.check && h('span', { class: 'tag accent' }, '断言'), step.text),
-          step.locators?.length > 1 && h('span', { class: 'step-sub' }, `备选定位：${step.locators.slice(1).join(' / ')}`))))));
+        h('li', {}, h('span', { class: 'step-text' }, h('span', { class: 'tag nav' }, '打开'), startUrl)),
+        (item.steps || []).map((step) => {
+          const badge = stepDisplay(step);
+          return h('li', { class: step.check ? 'is-check' : '' },
+            h('span', { class: 'step-text' }, h('span', { class: 'tag ' + badge.cls }, badge.label), badge.body),
+            step.locators?.length > 1 && h('span', { class: 'step-sub' }, `备选定位：${step.locators.slice(1).join(' / ')}`));
+        }))));
     if (!item.replayable) body.push(h('div', { class: 'banner' }, icon('warn'), '这条用例没有可回放的步骤。'));
     else body.push(h('div', { class: 'row wrap' }, h('span', { class: 'sub' }, '独立脚本（不依赖 autoSkill）：'),
       ['playwright', 'selenium'].map((engine) => h('a', { class: 'btn sm', download: '', href: `/api${caseUrl}/script?engine=${engine}` },

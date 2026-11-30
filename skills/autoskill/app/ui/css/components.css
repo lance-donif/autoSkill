@@ -40,6 +40,8 @@
 .state-details { gap: 6px; margin-top: 12px; }
 .tag { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: var(--r-sm); background: var(--surface-2); color: var(--ink-2); white-space: nowrap; }
 .tag.accent { background: var(--accent-wash); color: var(--accent-strong); }
+.tag.nav { background: var(--good-wash); color: var(--good-ink); }
+.tag.action { background: var(--warn-wash); color: var(--warn-ink); }
 
 /* ---- form controls ---- */
 .field { display: grid; gap: 6px; }

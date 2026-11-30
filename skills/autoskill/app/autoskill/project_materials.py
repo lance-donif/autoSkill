@@ -18,6 +18,38 @@ from .locking import named_lock, project_lock
 
 CATEGORIES = ("knowledge", "testcases", "reports")
 TEXT_SUFFIXES = {".md", ".txt", ".json", ".csv", ".yaml", ".yml"}
+KNOWLEDGE_TITLES = {
+    "index.md": "知识总览",
+    "glossary.md": "名词词典",
+    "routes.md": "页面路径",
+    "quirks.md": "系统坑点",
+    "business-rules.md": "业务规则",
+    "data-dictionary.md": "数据字典",
+    "historical-defects.md": "历史缺陷",
+    "test-accounts.md": "测试账号",
+    "test-data-rules.md": "测试数据规则",
+    "user-roles.md": "用户角色",
+}
+
+
+def _knowledge_title(file: Path, name: str) -> str:
+    if name.split("/", 1)[0].lower() == "raw":
+        return Path(name).name
+    if file.suffix.lower() == ".md":
+        try:
+            with file.open("r", encoding="utf-8-sig", errors="replace") as stream:
+                for line in stream:
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    if stripped.startswith("# "):
+                        heading = stripped[2:].strip()
+                        if heading and not re.fullmatch(r"[A-Za-z0-9_.-]+", heading):
+                            return heading
+                    break
+        except OSError:
+            pass
+    return KNOWLEDGE_TITLES.get(file.name.lower(), file.stem if file.suffix.lower() == ".md" else file.name)
 
 
 def _digest(file: Path) -> str:
@@ -54,9 +86,12 @@ def _legacy_reports(project_id: str):
 def _entry(project_id: str, category: str, file: Path, name: str, *, historical: bool = False) -> dict:
     reference = data_refs.store(file)
     identity = hashlib.sha256(reference.encode("utf-8")).hexdigest()
-    return {"id": identity, "category": category, "name": name, "bytes": file.stat().st_size, "sha256": _digest(file),
-            "text": file.suffix.lower() in TEXT_SUFFIXES, "historical": historical,
-            "download_url": f"/api/project-materials/{quote(project_id, safe='')}/files/{identity}", "reference": reference}
+    entry = {"id": identity, "category": category, "name": name, "bytes": file.stat().st_size, "sha256": _digest(file),
+             "text": file.suffix.lower() in TEXT_SUFFIXES, "historical": historical,
+             "download_url": f"/api/project-materials/{quote(project_id, safe='')}/files/{identity}", "reference": reference}
+    if category == "knowledge":
+        entry["title"] = _knowledge_title(file, name)
+    return entry
 
 
 def inventory(project_id: str, category: str | None = None) -> dict:

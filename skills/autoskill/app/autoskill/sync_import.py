@@ -80,11 +80,16 @@ def _is_temp_file(file: Path) -> bool:
 def status() -> dict:
     """Return configured sync/error folders, file receipts and pending conflicts."""
     folder, error_dir = paths.sync_dir(), paths.error_dir()
+    saved = paths.settings()
+    sync_env = bool(os.environ.get("AUTOSKILL_SYNC_DIR", "").strip())
+    error_env = bool(os.environ.get("AUTOSKILL_ERROR_DIR", "").strip())
     state = _read_state()
     conflicts = sync_conflicts.list_conflicts()
     return {
         "sync_dir": str(folder) if folder else None,
         "error_dir": str(error_dir) if error_dir else None,
+        "sync_dir_source": "env" if sync_env else ("settings" if isinstance(saved.get("sync_dir"), str) and saved.get("sync_dir").strip() else None),
+        "error_dir_source": "env" if error_env else ("settings" if isinstance(saved.get("error_dir"), str) and saved.get("error_dir").strip() else None),
         "last_scan": state.get("last_scan"),
         "files": [{"file": name, **row} for name, row in sorted(state["files"].items())],
         "conflicts_count": sum(item.get("status") == "pending" for item in conflicts),
@@ -537,7 +542,7 @@ def scan() -> dict:
     folder = paths.sync_dir()
     if folder is None:
         return {"status": "not_configured", "sync_dir": None, "files": [],
-                "hint": "还没有配置同步目录：设置环境变量 AUTOSKILL_SYNC_DIR，或在数据目录设置里填写 sync_dir"}
+                "hint": "请先填写并保存同步目录"}
     if not folder.is_dir():
         return {"status": "missing", "sync_dir": str(folder), "files": [], "hint": "同步目录不存在，等待开发侧同步后重试"}
     with named_lock("sync", "scan"):

@@ -5,8 +5,55 @@ import { confirm } from '../ui.js';
 import { Glyph } from '../ui-components.js';
 
 const STARTER_FILES = ['index.md', 'glossary.md', 'routes.md', 'quirks.md'];
+const KNOWLEDGE_TITLES = {
+  'index.md': '知识总览',
+  'glossary.md': '名词词典',
+  'routes.md': '页面路径',
+  'quirks.md': '系统坑点',
+  'business-rules.md': '业务规则',
+  'data-dictionary.md': '数据字典',
+  'historical-defects.md': '历史缺陷',
+  'test-accounts.md': '测试账号',
+  'test-data-rules.md': '测试数据规则',
+  'user-roles.md': '用户角色',
+};
 const raw = (item) => item?.name.split('/')[0].toLowerCase() === 'raw';
 const markdown = (name) => name.toLowerCase().endsWith('.md');
+const isAsciiSlug = (text) => /^[A-Za-z0-9_.-]+$/.test(text);
+
+function extractLeadingHeading(text) {
+  if (typeof text !== 'string') return '';
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    return trimmed.startsWith('# ') ? trimmed.slice(2).trim() : '';
+  }
+  return '';
+}
+
+function stripLeadingHeading(text) {
+  if (typeof text !== 'string') return text;
+  const lines = text.split(/\r?\n/);
+  const first = lines.findIndex((line) => line.trim() !== '');
+  if (first === -1 || !lines[first].trim().startsWith('# ')) return text;
+  let rest = first + 1;
+  while (rest < lines.length && lines[rest].trim() === '') rest += 1;
+  return lines.slice(rest).join('\n');
+}
+
+function displayTitle(item, content) {
+  if (!item) return '';
+  const leaf = item.name.split('/').pop();
+  if (raw(item)) return leaf;
+  const heading = markdown(item.name) ? extractLeadingHeading(content) : '';
+  if (heading && !isAsciiSlug(heading)) return heading;
+  if (item.title && !isAsciiSlug(item.title)) return item.title;
+  return KNOWLEDGE_TITLES[leaf.toLowerCase()] || (markdown(leaf) ? leaf.slice(0, -3) : leaf);
+}
+
+function folderLabel(name) {
+  return name.toLowerCase() === 'raw' ? '原始资料' : name;
+}
 let activePanel;
 
 export function canRefresh() { return !activePanel?.state.editing; }
@@ -33,11 +80,11 @@ function FileTree({ tree, active, disabled, filtering, onSelect }) {
   return h('ul', null, [...tree].map(([name, { children, item }]) => h('li', { key: name },
     children
       ? h('details', { open: name.toLowerCase() !== 'raw' || filtering || active?.toLowerCase().startsWith('raw/') },
-        h('summary', null, name), h(FileTree, { tree: children, active, disabled, filtering, onSelect }))
+        h('summary', null, folderLabel(name)), h(FileTree, { tree: children, active, disabled, filtering, onSelect }))
       : h('button', {
         type: 'button', disabled, 'aria-current': item.name === active ? 'true' : undefined,
-        title: item.name, onClick: () => onSelect(item),
-      }, name))));
+        title: displayTitle(item), onClick: () => onSelect(item),
+      }, displayTitle(item)))));
 }
 
 function relatedFile(source, target, items) {
@@ -94,7 +141,8 @@ class FilePreview extends Component {
   render({ item, text, items, project, onSelect }) {
     if (!item.text) return null;
     if (!markdown(item.name)) return h('pre', { class: 'knowledge-preview' }, text);
-    const html = parser.render(text, { source: item.name, project, items, ids: new Set() });
+    const body = stripLeadingHeading(text);
+    const html = parser.render(body, { source: item.name, project, items, ids: new Set() });
     const onClick = (event) => {
       const link = event.target.closest('a');
       if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
@@ -302,8 +350,9 @@ export class KnowledgePanel extends Component {
     if (!item) return h('div', { class: 'empty' }, h('div', { class: 'art' }, h(Glyph, { name: 'folder' })),
       h('h3', null, '暂无知识文档'));
     const editable = !raw(item) && markdown(item.name);
+    const title = displayTitle(item, document?.content);
     return [
-      h('div', { class: 'row wrap knowledge-heading' }, h('h2', { class: 'grow' }, item.name),
+      h('div', { class: 'row wrap knowledge-heading' }, h('h2', { class: 'grow' }, title),
         editable && h('button', { class: 'btn', disabled: busy || !document, onClick: () => this.setState({ editing: 'edit' }) }, '编辑'),
         h('a', { class: 'btn', href: item.download_url, download: '' }, '下载'),
         !raw(item) && h('button', { class: 'btn danger', disabled: busy, onClick: () => this.remove(item) }, '删除')),
@@ -329,12 +378,17 @@ export class KnowledgePanel extends Component {
           }, projects.map((project) => h('option', { key: project.id, value: project.id }, project.name))),
           h('input', { class: 'input', type: 'search', 'aria-label': '搜索知识', placeholder: '搜索知识',
             value: query, onInput: (event) => this.search(event.currentTarget.value) }),
-          h('button', { class: 'btn primary', disabled: busy || !!editing, onClick: () => this.setState({ editing: 'new', error: '' }) }, '新建文档'),
           h('button', { class: 'btn', disabled: busy || !!editing, onClick: () => this.fileInput.click() }, '上传资料'),
           h('input', { type: 'file', 'aria-label': '资料文件', hidden: true, ref: (input) => { this.fileInput = input; }, onChange: this.upload }))),
       searchError && h('p', { class: 'error', role: 'alert' }, searchError),
       h('div', { class: 'knowledge-columns' },
         h('nav', { class: 'card card-body knowledge-tree', 'aria-label': '知识目录' },
+          h('div', { class: 'knowledge-tree-head' },
+            h('span', { class: 'sub' }, '目录'),
+            h('button', {
+              type: 'button', class: 'btn sm icon', 'aria-label': '新建文档', title: '新建文档',
+              disabled: busy || !!editing, onClick: () => this.setState({ editing: 'new', error: '' }),
+            }, h(Glyph, { name: 'plus' }))),
           tree.size ? h(FileTree, { tree, active: item?.name, disabled: busy, filtering: !!matches, onSelect: this.select })
             : matches && h('div', { class: 'empty', role: 'status' },
               h('div', { class: 'art' }, h(Glyph, { name: 'folder' })), h('h3', null, '暂无匹配文档'))),

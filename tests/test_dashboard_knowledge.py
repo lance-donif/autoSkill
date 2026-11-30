@@ -16,6 +16,7 @@ class DashboardKnowledgeTests(DashboardWorkspace):
             encoding="utf-8",
         )
         (self.knowledge / "routes.md").write_text("# 巡检路径\n\n业务监控页面点击订单。\n", encoding="utf-8")
+        (self.knowledge / "test-data-rules.md").write_text("# test-data-rules\n\n仅存环境变量名称。\n", encoding="utf-8")
         (self.knowledge / "raw").mkdir(exist_ok=True)
         (self.knowledge / "raw" / "接口.txt").write_text("原始接口资料", encoding="utf-8")
 
@@ -30,14 +31,19 @@ class DashboardKnowledgeTests(DashboardWorkspace):
         expect(reader.locator("img")).to_have_count(0)
         reader.get_by_role("link", name="巡检路径", exact=True).click()
         expect(reader.get_by_role("heading", name="巡检路径", exact=True)).to_be_visible()
-        expect(tree.get_by_role("button", name="routes.md", exact=True)).to_have_attribute("aria-current", "true")
+        expect(tree.get_by_role("button", name="巡检路径", exact=True)).to_have_attribute("aria-current", "true")
 
         search = self.page.get_by_role("searchbox", name="搜索知识")
         search.fill("业务监控页面")
-        expect(tree.get_by_role("button")).to_have_text(["routes.md"])
+        expect(tree.get_by_role("button", name="巡检路径", exact=True)).to_be_visible()
+        expect(tree.get_by_role("button", name="项目索引", exact=True)).to_have_count(0)
         expect(search).to_be_focused()
         search.fill("")
-        tree.get_by_text("raw", exact=True).click()
+        tree.get_by_role("button", name="测试数据规则", exact=True).click()
+        expect(reader.get_by_role("heading", name="测试数据规则", exact=True)).to_be_visible()
+        expect(reader.locator(".knowledge-preview")).not_to_contain_text("test-data-rules")
+        expect(reader.locator(".knowledge-preview")).to_contain_text("仅存环境变量名称。")
+        tree.get_by_text("原始资料", exact=True).click()
         tree.get_by_role("button", name="接口.txt", exact=True).click()
         expect(reader).to_contain_text("原始接口资料")
         expect(reader.get_by_role("button", name="编辑", exact=True)).to_have_count(0)
@@ -45,7 +51,7 @@ class DashboardKnowledgeTests(DashboardWorkspace):
 
     def test_cas_conflict_keeps_draft_and_focus_then_reloads_actual_file(self):
         tree, reader = self.open_knowledge()
-        target = tree.get_by_role("button", name="routes.md", exact=True)
+        target = tree.get_by_role("button", name="巡检路径", exact=True)
         target.click()
         reader.get_by_role("button", name="编辑", exact=True).click()
         text = reader.get_by_role("textbox", name="内容", exact=True)

@@ -196,10 +196,54 @@ function syncState(sync) {
     last && h('p', { class: 'sub' }, `最近扫描：${last.at || ''} · ${last.files} 个文件 · 导入 ${last.imported} 个`), files];
 }
 
-function syncCard(sync, projects) {
+function syncFolderField(id, label, value, locked, placeholder) {
+  const input = h('input', {
+    id, class: 'input mono', value: value || '', placeholder,
+    readOnly: locked, autocomplete: 'off', spellcheck: false,
+  });
+  return {
+    input,
+    node: h('div', { class: 'field' },
+      h('label', { htmlFor: id, class: 'row' }, label, locked && h('span', { class: 'tag' }, '环境变量')),
+      input),
+  };
+}
+
+function syncCard(sync, projects, status) {
+  const syncLocked = sync.sync_dir_source === 'env';
+  const errorLocked = sync.error_dir_source === 'env';
+  const syncInput = syncFolderField('sync-dir-input', '同步目录', sync.sync_dir, syncLocked, '未配置');
+  const errorInput = syncFolderField('error-dir-input', '错误目录', sync.error_dir, errorLocked, '未配置');
+  const saveDirs = h('button', { class: 'btn', type: 'submit', disabled: syncLocked && errorLocked }, '保存目录');
   const scan = h('button', { class: 'btn primary', type: 'button' }, '立即扫描');
   const state = h('div', { class: 'stack', 'data-sync-state': '' }, syncState(sync));
   const error = h('p', { class: 'error', role: 'alert', hidden: true });
+  const dirForm = h('form', { class: 'stack sync-paths' },
+    syncInput.node,
+    errorInput.node,
+    h('div', { class: 'row wrap' }, saveDirs, scan));
+  dirForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    saveDirs.disabled = true;
+    error.hidden = true;
+    try {
+      const body = {};
+      if (status?.data_id) body.expected_data_id = status.data_id;
+      if (!syncLocked) body.sync_dir = syncInput.input.value.trim();
+      if (!errorLocked) body.error_dir = errorInput.input.value.trim();
+      await api('/settings', { method: 'PUT', body });
+      const next = await api('/sync');
+      if (!syncLocked) syncInput.input.value = next.sync_dir || '';
+      if (!errorLocked) errorInput.input.value = next.error_dir || '';
+      replace(state, syncState(next));
+      toast('目录设置已保存');
+    } catch (problem) {
+      error.textContent = problem.message || '保存目录失败';
+      error.hidden = false;
+    } finally {
+      saveDirs.disabled = syncLocked && errorLocked;
+    }
+  });
   scan.addEventListener('click', async () => {
     scan.disabled = true;
     error.hidden = true;
@@ -209,18 +253,13 @@ function syncCard(sync, projects) {
         toast(`扫描完成：导入 ${receipt.imported} 个文件`);
         replace(state, syncState(await api('/sync')));
       } else {
-        error.textContent = receipt.hint || '同步目录尚未配置';
+        error.textContent = receipt.hint || '请先填写并保存同步目录';
         error.hidden = false;
       }
     } catch (problem) { toast(problem.message, { bad: true }); }
     finally { scan.disabled = false; }
   });
-  return card('同步与错误目录', [
-    h('dl', { class: 'stack sync-paths' },
-      h('div', {}, h('dt', { class: 'sub' }, '同步目录'), h('dd', { class: 'mono' }, sync.sync_dir || '未配置')),
-      h('div', {}, h('dt', { class: 'sub' }, '错误目录'), h('dd', { class: 'mono' }, sync.error_dir || '未配置'))),
-    h('div', { class: 'row wrap' }, scan), error, manualSyncTools(projects), state,
-  ]);
+  return card('同步与错误目录', [dirForm, error, manualSyncTools(projects), state]);
 }
 
 export async function refreshView(view, isCurrent) {
@@ -256,6 +295,6 @@ export async function render(view) {
         h('span', { class: 'sub' }, '数据集标识：'), h('code', { class: 'mono', 'data-testid': 'current-data-id' }, status.data_id || '尚未初始化')),
       typeof caseSkill === 'string' && h('p', { class: 'sub' }, '用例设计表：' + caseSkill),
     ]),
-    h('div', { class: 'data-grid' }, syncCard(sync, projects),
+    h('div', { class: 'data-grid' }, syncCard(sync, projects, status),
       h('div', { class: 'stack' }, exportPanel(shared), importPanel(status, shared))));
 }

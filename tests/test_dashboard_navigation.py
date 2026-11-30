@@ -52,6 +52,15 @@ class NavigationDashboardTests(DashboardWorkspace):
             ui = self.page.locator('tr[data-case$="/TC-UI"]')
             ui.get_by_role("button", name="更多操作 TC-UI", exact=True).click()
             expect(ui.get_by_role("menuitem")).to_have_text(["编辑", "移动到文件夹", "删除"])
+            self.page.keyboard.press("Escape")
+            if not search:
+                ui.locator(".case-title").click()
+                drawer = self.page.locator("#layer .drawer")
+                expect(drawer).to_be_visible()
+                expect(drawer.locator(".steps .tag.nav")).to_have_text(["打开"])
+                expect(drawer.locator(".steps li").first).to_contain_text(f"http://127.0.0.1:{self.target.server_port}/")
+                expect(drawer.locator(".steps .tag.accent").first).to_have_text("断言")
+                self.page.keyboard.press("Escape")
 
     def test_dev_dashboard_trend_takes_the_whole_row(self):
         self.open("dashboard?range=all")
@@ -92,7 +101,7 @@ class NavigationDashboardTests(DashboardWorkspace):
         choose = self.page.get_by_role("combobox", name="知识库项目")
         self.page.on("dialog", dismiss)
         cancel.click()
-        tree.get_by_role("button", name="index.md", exact=True).click()
+        tree.get_by_role("button", name="知识库", exact=True).click()
         choose.select_option(other["id"])
         expect(choose).to_have_value(self.pid)
         expect(draft).to_have_value("未保存的草稿")

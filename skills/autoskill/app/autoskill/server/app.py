@@ -88,10 +88,22 @@ def case_view(project_id: str, case: dict) -> dict:
                 last_status=latest["status"] if latest else None)
     if case["kind"] == "ui":
         automation = case.get("extensions", {}).get("automation") or {}
-        view["start_url"] = automation.get("start_url")
-        view["steps"] = [{"text": s.get("name") or ir.describe(s), "check": "assertion" in s,
-                          "locators": [ir.describe_locator(locator) for locator in ir.locators(s)]}
-                         for s in [*automation.get("actions", []), *automation.get("assertions", [])]]
+        project_info = projects.get(project_id)
+        active_env = project_info.get("environment") or {}
+        base_url = active_env.get("base_url") or project_info.get("base_url") or ""
+        raw_start = automation.get("start_url") or ""
+        view["start_url"] = ir.absolute_url(raw_start, base_url) if raw_start and base_url and "{{" not in raw_start else raw_start
+        steps = []
+        for s in [*automation.get("actions", []), *automation.get("assertions", [])]:
+            is_check = "assertion" in s
+            text = s.get("name") or ir.describe(s)
+            action = s.get("action")
+            kind = "check" if is_check else ("nav" if action in ("goto", "reload", "tab_new", "tab_switch", "tab_close", "tab_sync") else "action")
+            label = "断言" if is_check else ir.ACTION_NAMES.get(action, action or "操作")
+            detail = text[len(label) + 1:] if not is_check and text.startswith(label + " ") else text
+            steps.append({"text": text, "check": is_check, "kind": kind, "label": label, "detail": detail,
+                          "locators": [ir.describe_locator(locator) for locator in ir.locators(s)]})
+        view["steps"] = steps
     else:
         view["request"] = {k: case.get(k) for k in ("method", "path", "headers", "params", "json", "form") if case.get(k) is not None}
         view["assertions"] = case.get("assertions")

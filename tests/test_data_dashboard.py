@@ -159,6 +159,24 @@ class DataDashboardTests(unittest.TestCase):
             "node => getComputedStyle(node).gridTemplateColumns.split(' ').length"), 1)
         self.assertEqual(self.page_errors, [])
 
+    def test_sync_and_error_dirs_can_be_configured_on_data_page(self):
+        sync_dir = self.folder / "saved-sync"
+        error_dir = self.folder / "saved-error"
+        sync_dir.mkdir()
+        error_dir.mkdir()
+        server = self.server()
+        self.open(server)
+        self.page.get_by_label("同步目录", exact=True).fill(str(sync_dir))
+        self.page.get_by_label("错误目录", exact=True).fill(str(error_dir))
+        self.page.get_by_role("button", name="保存目录", exact=True).click()
+        expect(self.page.locator("#toasts")).to_contain_text("目录设置已保存")
+        self.page.reload()
+        expect(self.page.get_by_label("同步目录", exact=True)).to_have_value(str(sync_dir.resolve()))
+        expect(self.page.get_by_label("错误目录", exact=True)).to_have_value(str(error_dir.resolve()))
+        self.page.get_by_role("button", name="立即扫描", exact=True).click()
+        expect(self.page.locator("#toasts")).to_contain_text("扫描完成")
+        self.assertEqual(self.page_errors, [])
+
     def test_preferences_are_saved_in_data_and_work_without_browser_storage(self):
         server = self.server()
         initial = server.api('/settings')

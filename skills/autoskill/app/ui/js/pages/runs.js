@@ -684,6 +684,15 @@ function uiAttemptSections(run, row) {
 }
 
 const stepStates = { done: '已完成', pass: '已完成', failed: '失败', fail: '失败', running: '执行中', not_run: '未执行' };
+const NAV_STEP_VERBS = new Set(['打开', '刷新页面', '新建标签页', '切换标签页', '关闭标签页', '跟随新窗口或关闭返回']);
+const RUN_STEP_VERB_RE = /^(打开|刷新页面|点击|双击|悬停|输入|逐字输入|按键|勾选|取消勾选|选择|等待出现|等待消失|新建标签页|切换标签页|关闭标签页|跟随新窗口或关闭返回|识别验证码并填入)\s+(.*)$/;
+
+function runStepBadge(step) {
+  if (step.check) return { cls: 'accent', label: '断言', body: step.text };
+  const match = RUN_STEP_VERB_RE.exec(step.text || '');
+  if (match) return { cls: NAV_STEP_VERBS.has(match[1]) ? 'nav' : 'action', label: match[1], body: match[2] };
+  return { cls: null, label: '', body: step.text };
+}
 
 function stepTimeline(steps, definition = false) {
   if (!steps.length) return null;
@@ -692,8 +701,9 @@ function stepTimeline(steps, definition = false) {
     const observed = !definition && state !== 'not_run';
     const elapsed = observed && step.ms != null && !(step.error && step.ms === 0) ? fmtDuration(step.ms) : '';
     const facts = [stepStates[state], elapsed, observed && step.error].filter(Boolean);
+    const badge = runStepBadge(step);
     return h('li', { class: state || '' },
-      h('span', { class: 'step-text' }, step.check && h('span', { class: 'tag accent' }, '断言'), step.text,
+      h('span', { class: 'step-text' }, badge.cls && h('span', { class: 'tag ' + badge.cls }, badge.label), badge.body,
         observed && step.fallback && h('span', { class: 'tag' }, '备选定位')),
       facts.length > 0 && h('span', { class: 'step-sub' }, facts.join(' · ')));
   }));

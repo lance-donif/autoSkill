@@ -127,13 +127,13 @@ class FeatureDashboardTests(DashboardWorkspace):
         knowledge = projects.path(self.pid) / "knowledge/订单/退款规则.md"
         self.assertEqual(knowledge.read_text(), "退款按原支付渠道退回。")
         tree = self.page.get_by_role("navigation", name="知识目录")
-        entry = tree.get_by_role("button", name="退款规则.md", exact=True)
+        entry = tree.get_by_role("button", name="退款规则", exact=True)
         expect(entry).to_be_visible()
         with self.page.expect_response(lambda response: "/knowledge-search?" in response.url) as search:
             self.page.get_by_role("searchbox", name="搜索知识", exact=True).fill("原支付渠道")
         self.assertEqual(search.value.status, 200, search.value.text())
         self.assertEqual([item["path"] for item in search.value.json()["matches"]], ["订单/退款规则.md"])
-        expect(tree.get_by_role("button", name="index.md", exact=True)).to_have_count(0)
+        expect(tree.get_by_role("button", name="知识总览", exact=True)).to_have_count(0)
         entry.click()
         reader.get_by_role("button", name="编辑", exact=True).click()
         expect(reader.get_by_label("内容", exact=True)).to_have_value("退款按原支付渠道退回。")
@@ -148,7 +148,7 @@ class FeatureDashboardTests(DashboardWorkspace):
                 {"name": "attachment.bin", "mimeType": "application/octet-stream", "buffer": payload})
         self.assertEqual(uploaded.value.status, 200, uploaded.value.text())
         self.assertEqual((projects.path(self.pid) / "knowledge/raw/attachment.bin").read_bytes(), payload)
-        expect(reader.get_by_role("heading", name="raw/attachment.bin", exact=True)).to_be_visible()
+        expect(reader.get_by_role("heading", name="attachment.bin", exact=True)).to_be_visible()
         with self.page.expect_download() as received:
             reader.get_by_role("link", name="下载", exact=True).click()
         self.assertEqual(Path(received.value.path()).read_bytes(), payload)
