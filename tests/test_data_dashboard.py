@@ -361,7 +361,7 @@ class DataDashboardTests(unittest.TestCase):
                 page.get_by_role("button", name=f"更多操作「{title}」", exact=True).click()
                 page.get_by_role("menuitem", name="删除", exact=True).click()
             elif action == "knowledge":
-                page.get_by_role("navigation", name="知识目录").get_by_role("button", name="Checklist.md", exact=True).click()
+                page.get_by_role("navigation", name="知识目录").get_by_role("button", name="Checklist", exact=True).click()
                 page.get_by_role("region", name="知识文件").get_by_role("button", name="删除", exact=True).click()
             elif action == "single":
                 page.get_by_role("button", name="删除运行 " + runs[0], exact=True).click()

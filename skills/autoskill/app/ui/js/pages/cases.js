@@ -516,11 +516,11 @@ async function caseDrawer(projectId, caseId, lastRunAt) {
     const startUrl = resolveStartUrl(projectId, item.start_url);
     body.push(h('div', { class: 'stack', style: 'gap:8px' }, h('h3', {}, '回放步骤'),
       h('ol', { class: 'steps' },
-        h('li', {}, h('span', { class: 'step-text' }, h('span', { class: 'tag nav' }, '打开'), startUrl)),
+        h('li', {}, h('span', { class: 'step-text' }, h('span', { class: 'tag nav' }, '打开'), ' ', startUrl)),
         (item.steps || []).map((step) => {
           const badge = stepDisplay(step);
           return h('li', { class: step.check ? 'is-check' : '' },
-            h('span', { class: 'step-text' }, h('span', { class: 'tag ' + badge.cls }, badge.label), badge.body),
+            h('span', { class: 'step-text' }, h('span', { class: 'tag ' + badge.cls }, badge.label), ' ', badge.body),
             step.locators?.length > 1 && h('span', { class: 'step-sub' }, `备选定位：${step.locators.slice(1).join(' / ')}`));
         }))));
     if (!item.replayable) body.push(h('div', { class: 'banner' }, icon('warn'), '这条用例没有可回放的步骤。'));

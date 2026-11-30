@@ -209,7 +209,7 @@ class PagesBrowserTests(PagesWorkspace):
             search = self.page.get_by_role("searchbox", name="搜索知识")
             search.fill("核对订单状态")
             tree = self.page.get_by_role("navigation", name="知识目录")
-            expect(tree.get_by_role("button")).to_have_text(["订单.md"])
+            expect(tree.locator("ul button")).to_have_text(["订单"])
             self.open("dashboard")
             self.open("project-materials?project=runoob&file=%E5%B7%A1%E6%A3%80%2F%E8%AE%A2%E5%8D%95.md")
             expect(reader.get_by_role("heading", name="订单巡检", exact=True)).to_be_visible()

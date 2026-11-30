@@ -703,7 +703,7 @@ function stepTimeline(steps, definition = false) {
     const facts = [stepStates[state], elapsed, observed && step.error].filter(Boolean);
     const badge = runStepBadge(step);
     return h('li', { class: state || '' },
-      h('span', { class: 'step-text' }, badge.cls && h('span', { class: 'tag ' + badge.cls }, badge.label), badge.body,
+      h('span', { class: 'step-text' }, badge.cls && [h('span', { class: 'tag ' + badge.cls }, badge.label), ' '], badge.body,
         observed && step.fallback && h('span', { class: 'tag' }, '备选定位')),
       facts.length > 0 && h('span', { class: 'step-sub' }, facts.join(' · ')));
   }));
