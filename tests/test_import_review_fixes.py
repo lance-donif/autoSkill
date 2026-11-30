@@ -21,7 +21,6 @@ from autoskill import builder, cli, db, execution_inputs, paths, projects, runne
 from autoskill.server.app import create_app
 
 PID = "review-import"
-PASSPHRASE = "fixture-import-passphrase"
 
 
 class ImportRollbackTests(unittest.TestCase):
@@ -37,7 +36,7 @@ class ImportRollbackTests(unittest.TestCase):
                                      headers={"X-Api-Key": "${ENV:IMPORT_REVIEW_TOKEN}"})
         projects.save_cases(PID, [self.case])
         secrets.set_secret("IMPORT_REVIEW_TOKEN", "synthetic-pack-value")
-        self.pack = share.pack([PID], str(self.root / "incoming.zip"), PASSPHRASE)["file"]
+        self.pack = share.pack([PID], str(self.root / "incoming.zip"))["file"]
         projects.update(PID, name="Local project")
         projects.save_cases(PID, [{**self.case, "title": "Local case"}])
         self.folder = projects.path(PID)
@@ -169,11 +168,6 @@ class ImportRollbackTests(unittest.TestCase):
                           for file in backups[0].rglob("*") if file.is_file()}, self.before_files)
         self.assertEqual(self.index(), self.before_index)
 
-    def test_wrong_passphrase_fails_before_replacing_any_project(self):
-        with self.assertRaisesRegex(ValueError, "口令"):
-            share.import_pack(self.pack, passphrase="wrong-fixture-passphrase", overwrite=True)
-        self.assert_original_preserved()
-
     def test_invalid_manifest_fails_before_replacing_any_project(self):
         package = self.modified_pack({share.MANIFEST: json.dumps([])})
         with self.assertRaisesRegex(ValueError, "清单"):
@@ -181,7 +175,7 @@ class ImportRollbackTests(unittest.TestCase):
         self.assert_original_preserved()
 
     def test_successful_overwrite_updates_files_and_index(self):
-        result = share.import_pack(self.pack, passphrase=PASSPHRASE, overwrite=True)
+        result = share.import_pack(self.pack, overwrite=True)
         self.assertEqual([item["id"] for item in result["imported"]], [PID])
         self.assertEqual(result["skipped"], [])
         self.assertEqual(result["missing_secrets"], [])
@@ -191,14 +185,6 @@ class ImportRollbackTests(unittest.TestCase):
         self.assertEqual(self.index()["cases"][0]["title"], "Incoming case")
         self.assertFalse((self.folder / "knowledge/local-only.md").exists())
         self.assertEqual(list((paths.local() / "import").iterdir()), [])
-
-    def test_skipped_project_still_restores_requested_shared_credentials(self):
-        result = share.import_pack(self.pack, passphrase=PASSPHRASE)
-        self.assertEqual(result["imported"], [])
-        self.assertEqual(result["secrets_restored"], ["IMPORT_REVIEW_TOKEN"])
-        self.assertEqual(secrets.get_secret("IMPORT_REVIEW_TOKEN"), "synthetic-pack-value")
-        self.assert_original_preserved()
-
 
 class LocalReportImportTests(unittest.TestCase):
     @classmethod

@@ -1,5 +1,4 @@
 """Moving complete data preserves immutable evidence while public report paths follow the selected copy."""
-import hashlib
 import json
 import os
 import shutil
@@ -15,7 +14,7 @@ sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
 
 import test_task_reports as fixtures
 
-from autoskill import data_refs, db, execution_inputs, native_run, paths, runner, task_report_data, task_reports
+from autoskill import data_refs, db, execution_inputs, paths, runner, task_report_data, task_reports
 from autoskill.server.app import create_app
 
 
@@ -107,25 +106,6 @@ class ReportRelocationTests(unittest.TestCase):
         shutil.rmtree(original)
         with patch.dict(os.environ, {"AUTOSKILL_WORKSPACE": str(destination)}):
             self._assert_reports(report, content, destination)
-
-    def test_native_multiturn_evidence_follows_data_copy_without_touching_original_outcome(self):
-        asset = fixtures.TaskReportTests.native_asset(self)
-        run = native_run.execute(native_run.enqueue(self.pid, asset["id"])["id"])
-        self.assertEqual(run["status"], "Fail")
-        report = run["test_report"]
-        content = self._files(report)
-        root = paths.workspace()
-        outcome = paths.local() / "runs" / run["id"] / "native" / "outcome.json"
-        digest = hashlib.sha256(outcome.read_bytes()).hexdigest()
-        destination = self.folder / "native copy"
-        shutil.copytree(root, destination)
-        with patch.dict(os.environ, {"AUTOSKILL_WORKSPACE": str(destination)}):
-            self._assert_reports(report, content, destination)
-            snapshot = task_report_data.run_snapshot(db.one("SELECT * FROM runs WHERE id=?", (run["id"],)))
-            self.assertTrue(snapshot["cases"][0]["evidence_valid"])
-            moved = paths.local() / "runs" / run["id"] / "native" / "outcome.json"
-            self.assertEqual(hashlib.sha256(moved.read_bytes()).hexdigest(), digest)
-
 
 if __name__ == "__main__":
     unittest.main()

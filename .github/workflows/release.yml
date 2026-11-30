@@ -35,7 +35,18 @@ jobs:
         id: source
         run: |
           python scripts/code_review.py check --rule repository
-          test "$RELEASE_TAG" = "v$(jq -r .version package.json)"
+          python - <<'PYCODE'
+          import ast
+          import json
+          import os
+          from pathlib import Path
+          version, = (ast.literal_eval(node.value) for node in ast.parse(
+              Path("skills/autoskill/app/autoskill/__init__.py").read_text()).body
+              if isinstance(node, ast.Assign)
+              and any(isinstance(target, ast.Name) and target.id == "__version__" for target in node.targets))
+          assert json.loads(Path("package.json").read_text())["version"] == version
+          assert os.environ["RELEASE_TAG"] == "v" + version
+          PYCODE
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Prepare a private draft for native package transfer
         env:
@@ -63,6 +74,8 @@ jobs:
       - uses: astral-sh/setup-uv@v7
         with:
           version: '0.13.9'
+          enable-cache: true
+          cache-dependency-glob: uv.lock
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -105,6 +118,8 @@ jobs:
       - uses: astral-sh/setup-uv@v7
         with:
           version: '0.13.9'
+          enable-cache: true
+          cache-dependency-glob: uv.lock
       - uses: actions/setup-node@v4
         with:
           node-version: '24'

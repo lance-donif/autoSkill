@@ -18,8 +18,8 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
 
-from autoskill import builder, conversation_capture, db, execution_inputs, paths, projects, runner, runtime_identity, task_context
-from autoskill.recorder import agent, session
+from autoskill import builder, db, execution_inputs, paths, projects, runner, runtime_identity, task_context
+from autoskill.recorder import agent, network_evidence, session
 from autoskill.replay import codegen
 
 PAGE = b"""<!doctype html><label>Name<input id="name"></label><button id="submit">Greet</button>
@@ -325,7 +325,7 @@ class RecorderBrowserCompatibilityTests(unittest.TestCase):
                             self.assertTrue(runtime_identity.owns(controller, owner))
                             with patch("autoskill.server.jobs.ensure_worker"):
                                 saved = session.stop("Recorded greeting " + str(index))
-                            source = conversation_capture.get(project, saved["conversation_captures"]["id"])
+                            source = network_evidence.get(project, saved["network_capture"]["id"])
                             requests = [row for row in source["requests"] if "/greet?" in row["request"]["url"]]
                             self.assertEqual(len(requests), 1)
                             self.assertEqual(json.loads(requests[0]["response"]["content"]["text"]), {"message": "Hello recorder"})

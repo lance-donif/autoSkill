@@ -16,8 +16,8 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
 
-from autoskill import conversation_capture, domain, paths, projects
-from autoskill.recorder import capture, har, session, traffic
+from autoskill import domain, paths, projects
+from autoskill.recorder import capture, har, network_evidence, session, traffic
 from autoskill.recorder import compile as compiler
 
 
@@ -78,7 +78,7 @@ class BusinessTrafficTests(unittest.TestCase):
             self.assertEqual(traffic.category(exchange(path, kind="Other", status=404)), "business")
         self.assertEqual(traffic.category(exchange("/favicon.ico", kind="Other", method="POST")), "business")
 
-    def test_redirect_hops_keep_exact_fields_and_scopes_are_explicit_on_import(self):
+    def test_redirect_hops_keep_exact_fields_and_scopes_in_recording(self):
         first = exchange("/login", method="POST", kind="document", mime="text/html", status=302,
                          body={"mimeType": "application/x-www-form-urlencoded", "text": "username=synthetic&password=fixture"},
                          received=[{"name": "Location", "value": "/welcome"}, {"name": "Set-Cookie", "value": "sid=fixture"}])
@@ -88,8 +88,8 @@ class BusinessTrafficTests(unittest.TestCase):
         before = copy.deepcopy(original)
         source = self.root / "input.har"
         source.write_text(json.dumps(original), encoding="utf-8")
-        summary = conversation_capture.import_source(self.pid, source)
-        stored = conversation_capture.get(self.pid, summary["id"])
+        summary = network_evidence.capture(self.pid, {}, original, source_har=source.read_bytes())
+        stored = network_evidence.get(self.pid, summary["id"])
         archive = json.loads(domain.read_file(self.pid, stored["source"]["path"]))
         self.assertEqual(archive["log"]["entries"], [first, final])
         self.assertNotIn("pages", archive["log"])
@@ -119,12 +119,12 @@ class BusinessTrafficTests(unittest.TestCase):
         partial = copy.deepcopy(cdp)
         for entry in partial:
             del entry["request"]["postData"]
-        joined = conversation_capture.compiler_source({"log": {"entries": partial}}, {"entries": cdp})["log"]["entries"]
+        joined = network_evidence.compiler_source({"log": {"entries": partial}}, {"entries": cdp})["log"]["entries"]
         self.assertEqual(len(joined), 2)
         self.assertEqual([json.loads(entry["request"]["postData"]["text"])["value"] for entry in joined], ["one", "two"])
         self.assertTrue(all(len(entry["_source_links"]) == 2 for entry in joined))
         different = exchange(method="POST", body={"mimeType": "application/json", "text": '{"value":"three"}'})
-        separate = conversation_capture.compiler_source({"log": {"entries": [different]}}, {"entries": cdp})["log"]["entries"]
+        separate = network_evidence.compiler_source({"log": {"entries": [different]}}, {"entries": cdp})["log"]["entries"]
         self.assertEqual(len(separate), 3)
 
     def test_compiler_has_no_thirty_request_cap_and_does_not_invent_upload_or_ws_cases(self):
@@ -273,7 +273,7 @@ class BusinessTrafficBrowserTests(unittest.TestCase):
                 self.assertTrue(session.check("text", "#result", "done", timeout_seconds=5)["passed"])
                 with patch("autoskill.server.jobs.ensure_worker"):
                     result = session.stop("读取真实图标业务接口")
-                prefix = f"conversations/{result['conversation_captures']['id']}/"
+                prefix = f"recordings/{result['network_capture']['id']}/"
                 har_source = json.loads(domain.read_file(pid, prefix + "source.original.har"))
                 cdp_source = json.loads(domain.read_file(pid, prefix + "source.original.cdp.json"))
                 for rows in (har_source["log"]["entries"], cdp_source["entries"]):
@@ -314,7 +314,7 @@ class BusinessTrafficBrowserTests(unittest.TestCase):
                 self.assertTrue(session.check("text", "#done", "complete", timeout_seconds=15)["passed"])
                 with patch("autoskill.server.jobs.ensure_worker"):
                     result = session.stop("CRUD and protocol capture")
-                saved = conversation_capture.get(pid, result["conversation_captures"]["id"])
+                saved = network_evidence.get(pid, result["network_capture"]["id"])
                 calls = saved["requests"]
                 urls = [urlsplit(call["request"]["url"]).path for call in calls]
                 wanted = {"/items", "/metadata", "/capabilities", "/download.pdf", "/snippet", "/plain", "/graphql", "/upload",

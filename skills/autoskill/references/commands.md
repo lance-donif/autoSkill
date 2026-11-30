@@ -54,32 +54,7 @@ JSON 输入均支持 `--file 文件.json`、`--file=文件.json`、`--file -`；
 
 DSH 注册命令中的 `--runtime-context <绑定值>` 同时固定 workspace 和后台端口，不含模型密钥。保留此全局前缀，也可通过 `AUTOSKILL_RUNTIME_CONTEXT` 传入；`--session` 仍独立选择任务。错误保留 `error` 文字，并可带 `code/details`；幂等冲突和过期版本需要读取现状后重新计划，不能盲目重复业务动作。
 
-通用 CLI 的宿主默认 `generic`；DSH 注册的运行绑定显式选择 `dsh`。宿主投递提供的全局 `--host-session <宿主会话>`（或 `AUTOSKILL_HOST_SESSION_ID`）让后续判定回到该宿主会话，不改变浏览器 `--session`。宿主的模型配置继续由宿主管理，autoSkill 不另建模型配置。
-
-## 原生资产、会话捕获与宿主判定
-
-运行、结果与宿主上下文的统一 `state` 和报告重试见 [状态分类与联动](state-contract.md)。
-
-| 命令 | 说明 |
-| --- | --- |
-| `engine list` / `engine probe [引擎]` | 已注册适配器与实际安装/运行诊断 |
-| `asset import <项目> [--source <目录或文件>] [--engine <引擎>] [--name] [--file <定义.json>]` | 保存完整原生资产；JSON 可提供 source/engine/name、完整 argv 数组、相对资产根的 cwd、source_info、asset_id、expected_head |
-| `asset list <项目> [--limit] [--cursor] [--all]` / `asset show <项目> <资产> [--head]` | 分页资产摘要及固定版本详情 |
-| `native run <项目> <资产> [--head] [--file <参数.json>] [--host] [--host-session-id] [--wait]` | 默认异步入队并启动本机驱动，返回真实 run_id；宿主路由与目标业务参数分开，有宿主 judge 的运行不要加 --wait |
-| `native status <运行> [--limit 50] [--cursor] [--all]` | 默认运行与业务结论摘要、分页用例引用及证据文件路径/hash；不会内联全部 outcome.cases、对话正文与事件 |
-| `native status <运行> --case <用例编号>` | 读取该例完整轮次、断言和判定；重复用例编号可用 `result:<结果 id>`；`--all` 显式读取旧全量结果 |
-| `native cancel <运行>` / `native dispatch` | 取消运行、恢复已有队列驱动；dispatch 不重建运行 |
-| `conversation import <项目> --source <curl或HAR文件> [--format curl\|har] [--name] [--expected-head]` | 保存原始捕获与候选会话请求；不会执行 cURL shell |
-| `conversation show <项目> <捕获> [--head]` / `conversation build <项目> <捕获> [--file <映射.json>] [--asset-id] [--name] [--expected-head]` | 查看原请求；按显式 mapping 生成多轮资产，未知字段需补映射 |
-| `judge next --idempotency-key <标识> [--owner] [--lease-seconds 300] [--run <运行>]` | 宿主领取待判定对话，不调用另一套模型 SDK |
-| `judge status <判定>` | 查看持久判定状态及已有收据 |
-| `judge read <判定> [--offset 0] [--length 12000]` | 分页读取冻结的判定输入；继续读取直到完整，不把预览当全部事实 |
-| `judge submit <判定> --attempt-id <attempt> --lease-token <token> --idempotency-key <标识> --file <判定.json>` | 提交 verdict、action、reason、clarification、reply、facts_used/evidence_refs |
-| `judge heartbeat <判定> --attempt-id <attempt> --lease-token <token> --idempotency-key <标识> [--lease-seconds]` / `judge release <判定> --attempt-id <attempt> --lease-token <token> --idempotency-key <标识>` | 续租或释放判定任务 |
-
-一条多轮样本是一个 case：`samples:[{id,title,turns:[{question,expected/reference,...}]}]`。轮次共享该样本独立会话，任一轮失败保留整例失败。先页面体验、捕获接口、验证多轮与独立预期，再设置 `load` 做并发；接口 200 不等于答案正确。宿主 judge 返回 `pass/fail/uncertain/needs_clarification`，动作 `finish/continue/reply`，不能编造资料替用户回答反问。
-
-原生结果的 `page.total` 是已有结果数，运行的 `total`/`outcome.metrics.planned_cases` 表示计划分母；尚未发现的数量用 `planned_unknown` 明示。`page.content_revision` 绑定整次读取，运行继续产生结果后旧 cursor 会报 `cursor_expired`。完整报告在 `report.path`，并附 SHA-256；命令和 HTTP 默认使用同一分页投影，旧 Python `native_run.get(run_id)` 保持全量兼容。
+通用 CLI 的宿主默认 `generic`；DSH 注册的运行绑定显式选择 `dsh`。宿主投递提供的全局 `--host-session <宿主会话>`（或 `AUTOSKILL_HOST_SESSION_ID`）用于宿主投递，不改变浏览器 `--session`。宿主的模型配置继续由宿主管理，autoSkill 不另建模型配置。
 
 ## 定时任务
 
@@ -90,7 +65,6 @@ DSH 注册命令中的 `--runtime-context <绑定值>` 同时固定 workspace �
 | `schedule run <任务> [--idempotency-key]` | 提交一次即时执行，返回运行标识 |
 | `schedule pause <任务> [--expected-revision]` / `schedule resume <任务> [--expected-revision]` / `schedule delete <任务>` | 修改调度生命周期 |
 
-回放任务使用 `kind: replay`，指定项目和用例。原生任务使用 `kind: native`，指定资产和参数。定时规则支持 `interval`、`at`、`daily` 和 `weekly`。
 
 回放任务定义可提供 `headed: false` 隐藏浏览器窗口，`true` 显示。这个选择保存在任务中，编辑、立即运行、到期执行和重启后继续使用。旧任务或省略该字段的 CLI 任务沿用当前数据目录保存的回放窗口偏好，默认显示窗口。仪表盘新建任务会将当前窗口偏好作为初始值。原生资产自己的浏览器启动方式由其原脚本控制。
 
@@ -136,7 +110,7 @@ DSH 注册命令中的 `--runtime-context <绑定值>` 同时固定 workspace �
 
 上下文选择不新增业务操作步骤，后续操作和断言保存其路径。打开地址或切换标签页回到主文档；刷新保留路径，读取和操作都重新解析，不能沿用已失效的 frame 或元素句柄。`snapshot`、`describe`、元素 `get/is/wait` 和验证码读取跟随当前区域；`get url/title` 及地址断言仍指顶层标签页。XPath 不能穿透边界；Shadow 根内自动 XPath 带唯一 CSS `xpath_anchor` 和相对表达式，必须完整保留。没有开放根、区域丢失或定位表达式无效时明确失败，不能当作 `hidden` 或 `count=0` 通过。封闭 Shadow DOM 不支持。
 
-自动编译的业务候选范围是 HTTP、WebSocket、SSE；页面文档、JS、CSS、图片、字体、source map、自动预检，以及明确的 Cloudflare RUM / Google Analytics 等遥测端点不生成业务接口用例。用途不明的浏览器 Ping/beacon 标为未分类观察，不因名称包含 track 等词就排除真实业务请求。`record stop` 以 `business-traffic-v2` 返回业务投影的 HAR/CDP 保留、排除计数和 `api_compile_scope` 编译数量；自动生成的响应规则仍是未验证观察，业务目标与预期需来自独立需求。录制器实际提供的原 HAR 字节另存为 `source.original.har`，未筛选的 CDP 条目及事件另存为 `source.original.cdp.json/jsonl`，保留其中遥测与页面资源，不把业务投影冒充完整原始流量；均不承诺覆盖浏览器全部网络。认证、参数、请求体、响应及流式消息按实际可获取内容保留，不能获取的上传文件字节不会伪造。普通 HTTP 编译器不能完整表示的 multipart、WebSocket 等在 `api_uncompiled` 说明；捕获成功不等于已生成可回放用例。需要显式验证特殊接口时，可从原始来源提取请求并使用 `conversation import` 的 cURL 输入与独立映射，不改变浏览器网络访问。
+自动编译的业务候选范围是 HTTP、WebSocket、SSE；页面文档、JS、CSS、图片、字体、source map、自动预检，以及明确的 Cloudflare RUM / Google Analytics 等遥测端点不生成业务接口用例。用途不明的浏览器 Ping/beacon 标为未分类观察，不因名称包含 track 等词就排除真实业务请求。`record stop` 以 `business-traffic-v2` 返回业务投影的 HAR/CDP 保留、排除计数和 `api_compile_scope` 编译数量；自动生成的响应规则仍是未验证观察，业务目标与预期需来自独立需求。录制器实际提供的原 HAR 字节另存为 `source.original.har`，未筛选的 CDP 条目及事件另存为 `source.original.cdp.json/jsonl`，保留其中遥测与页面资源，不把业务投影冒充完整原始流量；均不承诺覆盖浏览器全部网络。认证、参数、请求体、响应及流式消息按实际可获取内容保留，不能获取的上传文件字节不会伪造。普通 HTTP 编译器不能完整表示的 multipart、WebSocket 等在 `api_uncompiled` 说明；捕获成功不等于已生成可回放用例。
 
 ### 标签页与新窗口
 
@@ -180,9 +154,8 @@ DSH 注册命令中的 `--runtime-context <绑定值>` 同时固定 workspace �
 `--candidate` 验证同一候选任务并报告 `published_ids`、`unpublished`，只发布实际通过且依赖满足的子集。`--api-only` 使用独立冷HTTP会话，不借用浏览器或已保存登录；`--inputs` 从JSON对象加载本次运行参数（`-`为标准输入），`RAND`由每次运行产生，不能覆盖。输入/认证/依赖改变不借用此前通过结果。`--environment` 与 `--account` 选择本次运行环境与账号，省略时使用项目当前环境与默认账号；冻结输入记录环境、地址、账号与变量的快照，之后切换不会改写历史运行。回执并列返回 `total`/`executed`/`passed`/`failed`/`blocked`/`not_run` 及环境、账号。
 
 - 录制、回放、登录和 DSH 对话任务沿用当前数据目录保存的回放窗口偏好，默认显示最大化窗口。Linux 缺少图形桌面时会报告启动受阻。用户明确要求显示或隐藏时分别传 `--headed` 或 `--headless`，命令行优先于 `AUTOSKILL_HEADED=1/0`，再优先于保存偏好。显式无头时页面为 1920×1080。这些选项适用于 `record start`、`run`、`login`、`dashboard`。
-- 全局默认同时执行 2 个任务，`AUTOSKILL_MAX_PARALLEL` 可调大；同一项目的浏览器/HTTP replay 共享登录态，会自动排队，native 原生任务使用独立输入与证据目录、同项目可并行。不同会话录制仍可并行，保存到同一项目时只对写入阶段排队。
 - 前置用例自动先执行且每次运行只执行一次；前置没通过时，依赖它的用例记为阻塞。
-- API 动作声明 `extensions.postconditions` 时，单选该动作也会执行其后置及依赖；必须在同一运行完成全部独立业务检查，才可形成动作业务 Pass 与完整发布集合。仅 HTTP 201 等受理状态不证明业务完成；后置失败、阻塞或未验证时保留原结果，见[执行契约](workflow/execution.md#显式后置检查删除已受理不等于业务已完成)。
+- API 动作声明 `extensions.postconditions` 时，单选该动作也会执行其后置及依赖；必须在同一运行完成全部独立业务检查，才可形成动作业务 Pass 与完整发布集合。仅 HTTP 201 等受理状态不证明业务完成；后置失败、阻塞或未验证时保留原结果。
 - 登录用例：有保存的登录态且仍有效就直接复用，否则重新登录；回放中途发现登录过期会重新登录一次，只读用例自动重试，写操作不自动重发。
 - 没有前置的接口用例不带任何登录信息发送（用来验证「未登录被拒绝」）。
 - 接口用例之间的变量：`{{名称}}` 由前面用例从响应里提取。
@@ -209,11 +182,11 @@ HTTP 同样调用公共删除服务：`DELETE /api/projects/{project_id}/cases/{
 | `sync scan` / `sync status` / `sync export [项目]… [--case 编号] [--out 路径]` / `sync import <文件> [--overwrite]` | 扫描、查看、导出或手动导入同步目录中的单 ZIP / JSON 用例包，按内容哈希增量导入并只同步通过状态的用例 |
 | `report <项目> [--out 目录]` | Excel 以14列功能测试用例为主表，保留技术定义、执行明细与最近结果附表，并生成 Markdown 摘要 |
 | `task-report <报告标识> [--retry] [--deliver-to 目录] [--requirement 需求名] [--overwrite-delivery]` | 读取本次任务的 Excel、简报和 Bug 清单交付回执；`--retry` 按同一任务快照重新导出，不重新执行测试；`--deliver-to` 把最新版 `功能测试用例.xlsx`、同分钟配对的 `测试报告-YYYYMMDD-HHMM.md` 与 `Bug清单-YYYYMMDD-HHMM.md`（同分钟重跑自动加 `-2`、`-3` 保留旧报告）复制到 `<目录>/autoSkill交付/`；遇文件占用返回 `code="file_in_use"`，遇手工改表返回 `diff_summary` 与 `merge_preview`，确认后加 `--overwrite-delivery` 更新 |
-| `pack [项目]… [--out 路径] [--include-secrets --passphrase 口令]` | 分享包保留用例、知识、项目报告附件、原生资产及原始捕获，不额外加入本机登录态、`.local/` 运行数据库、截图和凭据库；资产或捕获内已有的认证字段保留。`--include-secrets` 额外加密携带凭据库 |
+| `pack [项目]… [--out 路径] ` | 分享包保留用例、知识、项目报告附件及录制证据，不额外加入本机登录态、`.local/` 运行数据库、截图和凭据库；来源文件内已有的认证字段保留 |
 | `pack --full [--out 路径]` | 完整包：运行时、全部项目与知识库及项目报告附件、明文凭据和已保存登录态，统一放到解压后的标准工作区。不含 `.local/` 运行历史数据库、截图和临时进程文件；返回包含的凭据名、登录项目及仍缺少的凭据名 |
-| `import <分享包> [--passphrase 口令] [--overwrite]` | 导入轻量分享包。已有同名项目默认跳过 |
+| `import <分享包> [--overwrite]` | 导入轻量分享包。已有同名项目默认跳过 |
 
-完整录制、运行及工作流周期完成后返回 `test_report`，保留原生执行原有 `report` 的含义。只有 `status: ready` 且三个文件检查成功才给出 `excel`、`markdown`、`bugs`、`download_url`、`markdown_download_url`、`bugs_download_url` 及各自 SHA-256、大小；`pending`、`failed`、`skipped` 不能算交付完成。Markdown 简报仅包含任务基本字段、结果汇总、主要问题和 Excel 链接。Bug 清单区分业务断言失败、执行问题和证据待核验，保留此前失败及复测；零问题也不表示未执行的需求已通过。导出失败可按 `report_id` 重试；`task-report` 返回 failed 时退出 2，查询或请求成功也不意味着业务用例通过。HTTP 提供 `GET /api/task-reports/{id}`、`GET /api/task-reports/{id}/excel`、`GET /api/task-reports/{id}/markdown`、`GET /api/task-reports/{id}/bugs`、`POST /api/task-reports/{id}/retry`。
+完整录制、运行及工作流周期完成后返回 `test_report`。只有 `status: ready` 且三个文件检查成功才给出 `excel`、`markdown`、`bugs`、`download_url`、`markdown_download_url`、`bugs_download_url` 及各自 SHA-256、大小；`pending`、`failed`、`skipped` 不能算交付完成。Markdown 简报仅包含任务基本字段、结果汇总、主要问题和 Excel 链接。Bug 清单区分业务断言失败、执行问题和证据待核验，保留此前失败及复测；零问题也不表示未执行的需求已通过。导出失败可按 `report_id` 重试；`task-report` 返回 failed 时退出 2，查询或请求成功也不意味着业务用例通过。HTTP 提供 `GET /api/task-reports/{id}`、`GET /api/task-reports/{id}/excel`、`GET /api/task-reports/{id}/markdown`、`GET /api/task-reports/{id}/bugs`、`POST /api/task-reports/{id}/retry`。
 
 任务级报告与 `report <项目>` 的项目最近结果概览不同，按各自任务、工作流周期、录制身份分别保存。随包 [test-cases Skill](test-cases/SKILL.md) 定义 14 列和业务分层；FT 展示编号不替换内部用例标识，映射和每次尝试均保留。缺少业务事实时明确标记待确认，格式通过不等于业务通过。执行报告页的「下载 HTML 报告」沿用当前页面的报告组件，包含全部用例明细及可取得的截图，下载后无需运行服务；导出时缺失的截图明确说明。
 
@@ -238,7 +211,7 @@ HTTP 同样调用公共删除服务：`DELETE /api/projects/{project_id}/cases/{
 
 默认数据目录是 Windows `%USERPROFILE%\autoSkill-data`、Linux/UOS `$HOME/autoSkill-data`；`AUTOSKILL_WORKSPACE` 或 DSH 插件 `workspace` 可显式选择其他目录。程序更新只替换程序目录并重新加载插件，继续使用同一份数据，不再提供 `upgrade` 命令或 `autoskill-upgrade.py`。
 
-首次从旧版迁入使用数据管理界面或 `data import`，不会自动启用另一个目标目录；若目标不是当前目录，需要修改宿主的 workspace 配置并重新启动。复制/导出需要一致的文件与数据库；活动任务结束后再操作，不能把复制期间变化的文件报成完整备份。旧证据字节与哈希保留，旧绝对路径通过数据根清单解析到新位置，不改写成另一份执行事实。操作说明见 [数据保留流程](workflow/data.md)。
+首次从旧版迁入使用数据管理界面或 `data import`，不会自动启用另一个目标目录；若目标不是当前目录，需要修改宿主的 workspace 配置并重新启动。复制/导出需要一致的文件与数据库；活动任务结束后再操作，不能把复制期间变化的文件报成完整备份。旧证据字节与哈希保留，旧绝对路径通过数据根清单解析到新位置，不改写成另一份执行事实。
 
 ## 文件放在哪
 

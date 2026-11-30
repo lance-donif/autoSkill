@@ -209,8 +209,8 @@ def select(body: dict) -> dict:
 def request_receipt(host: str, host_session_id: str, *, kind: str, key: str, scope: str = "") -> dict:
     """Look up the exact prior request; absence is not proof an in-flight call never happened."""
     identity(host, host_session_id)
-    if kind not in ("binding", "workflow", "judge") or not isinstance(key, str) or not key or not isinstance(scope, str):
-        raise BindingError("validation_error", "需要 binding/workflow/judge 类型、原请求 key 和 scope")
+    if kind not in ("binding", "workflow") or not isinstance(key, str) or not key or not isinstance(scope, str):
+        raise BindingError("validation_error", "需要 binding/workflow 类型、原请求 key 和 scope")
     result = {"kind": kind, "key": key, "scope": scope, "state": "missing", "response": None}
     with snapshot() as connection:
         if kind == "binding":

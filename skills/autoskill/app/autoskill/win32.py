@@ -26,10 +26,6 @@ class ExtendedLimits(ctypes.Structure):
                 ("job_memory", ctypes.c_size_t), ("peak_process", ctypes.c_size_t), ("peak_job", ctypes.c_size_t)]
 
 
-class DataBlob(ctypes.Structure):
-    _fields_ = [("cbData", win.DWORD), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
-
-
 def _bind(library, name, result, *arguments):
     function = getattr(library, name)
     function.argtypes = arguments
@@ -50,13 +46,6 @@ _bind(kernel, "GetProcessTimes", win.BOOL, win.HANDLE, *(ctypes.POINTER(win.FILE
 _bind(kernel, "CreateJobObjectW", win.HANDLE, win.LPVOID, win.LPCWSTR)
 _bind(kernel, "SetInformationJobObject", win.BOOL, win.HANDLE, ctypes.c_int, win.LPVOID, win.DWORD)
 _bind(kernel, "AssignProcessToJobObject", win.BOOL, win.HANDLE, win.HANDLE)
-_bind(kernel, "LocalFree", win.LPVOID, win.LPVOID)
-
-crypt = ctypes.WinDLL("crypt32", use_last_error=True)
-blob_pointer = ctypes.POINTER(DataBlob)
-_bind(crypt, "CryptProtectData", win.BOOL, blob_pointer, win.LPCWSTR, blob_pointer, win.LPVOID, win.LPVOID, win.DWORD, blob_pointer)
-_bind(crypt, "CryptUnprotectData", win.BOOL, blob_pointer, ctypes.POINTER(win.LPWSTR), blob_pointer, win.LPVOID, win.LPVOID, win.DWORD, blob_pointer)
-
 security = ctypes.WinDLL("advapi32", use_last_error=True)
 _bind(security, "GetFileSecurityW", win.BOOL, win.LPCWSTR, win.DWORD, win.LPVOID, win.DWORD, win.LPDWORD)
 _bind(security, "GetSecurityDescriptorControl", win.BOOL, win.LPVOID, ctypes.POINTER(win.WORD), win.LPDWORD)

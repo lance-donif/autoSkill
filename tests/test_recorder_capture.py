@@ -7,16 +7,15 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'skills/autoskill/app'))
 
-from test_ticket_desk_acceptance import ticket_desk
-
-from autoskill import conversation_capture, db, paths, projects, runtime_identity, task_context
-from autoskill.recorder import capture, session
+from autoskill import db, paths, projects, runtime_identity, task_context
+from autoskill.recorder import capture, network_evidence, session
 
 
 class CaptureUnitTests(unittest.TestCase):
@@ -103,11 +102,51 @@ class CaptureUnitTests(unittest.TestCase):
         self.assertFalse(entry['_body_complete'])
 
 
+RECORDING_PAGE = b"""<!doctype html><html><body>
+<label for="protocol">Protocol</label>
+<select id="protocol"><option value="http">HTTP</option><option value="sse">SSE</option></select>
+<button id="send">Send</button><output id="result"></output>
+<script>
+document.getElementById('send').onclick = async () => {
+  const protocol = document.getElementById('protocol').value;
+  const response = await fetch('/api/trace/' + protocol, {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{"operation":"refresh"}',
+  });
+  const body = await response.text();
+  document.getElementById('result').textContent = body.includes('complete') ? 'complete' : body;
+};
+</script></body></html>"""
+
+
+class RecordingSite(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, content_type, body, headers=None):
+        self.send_response(200)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(body)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.reply('text/html', RECORDING_PAGE, {'Set-Cookie': 'trace=synthetic; Path=/; HttpOnly'})
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get('Content-Length', '0')))
+        if self.path == '/api/trace/sse':
+            self.reply('text/event-stream', b'event: done\ndata: {"status":"complete"}\n\n')
+        else:
+            self.reply('application/json', b'{"status":"complete"}')
+
+
 @unittest.skipUnless(paths.agent_browser() and paths.chrome(), 'requires local recorder browser')
 class CaptureBrowserTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.server = ticket_desk.make_server(0)
+        cls.server = ThreadingHTTPServer(('127.0.0.1', 0), RecordingSite)
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
         cls.base = f'http://127.0.0.1:{cls.server.server_port}'
@@ -138,35 +177,26 @@ class CaptureBrowserTests(unittest.TestCase):
             time.sleep(0.05)
         self.fail('The recording validation queue must finish writing before workspace cleanup')
 
-    def login(self):
-        session.start(self.pid, login=False)
-        session.browser(['fill', '#username', 'qa_admin'])
-        session.browser(['fill', '#password', 'Passw0rd!demo'])
-        session.browser(['click', '[data-testid="login-submit"]'])
-        result = session.check('text', '#current-user', '测试管理员', timeout_seconds=3)
-        self.assertTrue(result['passed'])
-
-    def ask(self, protocol='http'):
-        session.browser(['select', '#chat-protocol', protocol])
-        session.browser(['fill', '#chat-question', '2025年销售额是多少？'])
-        session.browser(['click', '#chat-send'])
-        self.assertTrue(session.check('text', '#chat-messages p:last-child span', '700', timeout_seconds=3)['passed'])
+    def send(self, protocol='http'):
+        session.browser(['select', '#protocol', protocol])
+        session.browser(['click', '#send'])
+        result = session.check('text', '#result', 'complete', timeout_seconds=3)
+        self.assertTrue(result['passed'], result['actual'])
 
     def test_new_tabs_and_navigation_keep_separate_real_requests(self):
         try:
-            self.login()
-            session.browser(['open', '/chat.html'])
-            self.ask()
-            session.browser(['tab', 'new', '/chat.html'])
-            self.ask('sse')
+            session.start(self.pid, login=False)
+            self.send()
+            session.browser(['tab', 'new', '/trace'])
+            self.send('sse')
             session.browser(['tab', 't1'])
             session.browser(['reload'])
-            self.ask()
+            self.send()
             result = session.stop('跨标签页真实网络来源')
         finally:
             session.cancel()
-        evidence = conversation_capture.get(self.pid, result['conversation_captures']['id'])
-        calls = [row for row in evidence['requests'] if '/api/chat' in row['request']['url']]
+        evidence = network_evidence.get(self.pid, result['network_capture']['id'])
+        calls = [row for row in evidence['requests'] if '/api/trace/' in row['request']['url']]
         self.assertEqual(len(calls), 3)
         self.assertEqual([row['protocol'] for row in calls], ['http', 'sse', 'http'])
         self.assertEqual(len({row['cdp']['target_id'] for row in calls}), 2)
@@ -182,7 +212,7 @@ class CaptureBrowserTests(unittest.TestCase):
         def record(identity):
             with task_context.use_session(identity):
                 try:
-                    self.login()
+                    session.start(self.pid, login=False)
                     handles[identity] = session.current()['network_capture']
                     ready.wait(timeout=30)
                     if identity == 'A':
@@ -190,9 +220,8 @@ class CaptureBrowserTests(unittest.TestCase):
                         cancelled.set()
                         return None
                     self.assertTrue(cancelled.wait(timeout=30))
-                    session.browser(['open', '/chat.html'])
-                    self.ask('sse')
-                    return session.stop('另一会话取消后仍可完成问数')
+                    self.send('sse')
+                    return session.stop('另一会话取消后仍可记录流响应')
                 finally:
                     session.cancel()
 
@@ -202,9 +231,9 @@ class CaptureBrowserTests(unittest.TestCase):
             summary = second.result(timeout=60)
         self.assertNotEqual(handles['A']['pid'], handles['B']['pid'])
         self.assertNotEqual(handles['A']['folder'], handles['B']['folder'])
-        evidence = conversation_capture.get(self.pid, summary['conversation_captures']['id'])
+        evidence = network_evidence.get(self.pid, summary['network_capture']['id'])
         self.assertEqual(evidence['origin']['session_id'], 'B')
-        calls = [row for row in evidence['requests'] if '/api/chat/stream' in row['request']['url']]
+        calls = [row for row in evidence['requests'] if '/api/trace/sse' in row['request']['url']]
         self.assertEqual(len(calls), 1)
         self.assertIn('event: done', calls[0]['response']['content']['text'])
         self.assertTrue(all(not Path(handle['folder']).exists() for handle in handles.values()))

@@ -280,31 +280,7 @@ def _replay_evidence(run: dict, row: dict, detail: dict) -> bool:
 
 def _evidence(run_row: dict, row: dict, detail: dict) -> bool:
     try:
-        if run_row.get("family") != "native":
-            return _replay_evidence(run_row, row, detail)
-        from . import native_run, task_report_data
-
-        file = _resolve(run_row["input_manifest"])
-        manifest = native_run._frozen(run_row, manifest=watch_json(file))
-        folder = _local() / "runs" / run_row["id"] / "native"
-        outcome = watch_json(folder / "outcome.json")
-        files = {file, folder / "outcome.json"}
-        files.update(_local() / "native-inputs" / "objects" / ref["sha256"] for ref in manifest.get("frozen_files", []))
-        files.update(_resolve(ref["path"]) if data_refs.is_absolute(ref["path"]) else folder / ref["path"] for ref in outcome.get("evidence", []))
-        for file in files:
-            _watch(file)
-        signature = tuple(sorted(_stamp(file) for file in files))
-        # Bind cached proof to the contents actually read, even if a writer
-        # replaces an artifact before its metadata signature is sampled.
-        key = paging.revision([str(_root()), run_row.get("input_hash"), row, [manifest, outcome]])
-        with _lock:
-            cached = _checks.get(key)
-        if cached and cached[0] == signature:
-            return cached[1]
-        valid = task_report_data._native_evidence(run_row, manifest, outcome, [{**row, "detail": detail}])
-        if signature == tuple(sorted(_stamp(file) for file in files)):
-            _save_check(key, signature, valid)
-        return valid
+        return _replay_evidence(run_row, row, detail)
     except (OSError, KeyError, ValueError, TypeError):
         return False
 
@@ -378,7 +354,7 @@ def result_verdict(row: dict, run_row: dict | None, detail=None) -> dict:
     if details.get("verdict_scope") == "performance":
         performance_rows.extend(_object_rows(details.get("assertions")))
     performance = _axis(details.get("performance_status"), default="not_applicable") if details.get("performance_status") != "Unverified" else "not_applicable"
-    if not performance_rows and details.get("performance_status") == "Unverified" and run_row and run_row.get("family") != "native":
+    if not performance_rows and details.get("performance_status") == "Unverified" and run_row and run_row.get("family") == "replay":
         try:
             manifest = watch_json(_resolve(run_row["input_manifest"]))
             frozen = manifest.get("cases", {}).get(row.get("case_id"), {})

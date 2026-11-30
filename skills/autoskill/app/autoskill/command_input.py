@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import base64
-import copy
 import hashlib
 import json
 import os
@@ -45,30 +44,17 @@ def resolve_path(value: str, base: Path | None = None) -> str:
     return str(original)
 
 
-def normalize_payload(payload, command: str, action: str | None, base: Path):
-    """Resolve only declared input fields, never similarly named business data."""
-    value = copy.deepcopy(payload)
-    if not isinstance(value, dict):
-        return value
-    if command == "asset" and action == "import" and isinstance(value.get("source"), str):
-        value.setdefault("source_info", {"original_source": str((base / value["source"]).resolve())})
-        value["source"] = resolve_path(value["source"], base)
-    return value
-
-
-def read_json(file: str, *, command: str = "", action: str | None = None, base: Path | None = None):
+def read_json(file: str, *, base: Path | None = None):
     root = base or base_directory()
     if file == "-":
         text = sys.stdin.read()
     else:
         path = Path(resolve_path(file, root))
         text = path.read_text(encoding="utf-8-sig")
-        root = path.parent
     try:
-        payload = json.loads(text.lstrip("\ufeff"))
+        return json.loads(text.lstrip("\ufeff"))
     except ValueError as error:
         raise ValueError(f"输入不是有效 JSON：{error}") from error
-    return normalize_payload(payload, command, action, root)
 
 
 def _attachment(source: str) -> dict:
@@ -99,14 +85,12 @@ def _file_stdin(argv: list[str], option: str = "--file") -> list[str]:
 def for_bridge(args, argv: list[str]) -> tuple[list[str], str | None, list[dict]]:
     root, action = base_directory(args), getattr(args, "action", None)
     forwarded, stdin_text, files = list(argv), None, set()
-    json_commands = {"plan", "asset", "native", "schedule", "conversation", "judge", "run"}
+    json_commands = {"plan", "schedule", "run"}
     if getattr(args, "file", None) and args.command in json_commands:
-        payload = read_json(args.file, command=args.command, action=action, base=root)
+        payload = read_json(args.file, base=root)
         stdin_text = json.dumps(payload, ensure_ascii=False)
         option = "--inputs" if args.command == "run" else "--file"
         forwarded = _file_stdin(forwarded, option)
-        if args.command == "asset" and isinstance(payload, dict) and payload.get("source"):
-            files.add(payload["source"])
     elif args.command == "knowledge" and action == "write":
         stdin_text = sys.stdin.read() if args.file == "-" else Path(resolve_path(args.file, root)).read_text(encoding="utf-8-sig")
         forwarded = _file_stdin(forwarded, "--file")

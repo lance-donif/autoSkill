@@ -15,8 +15,8 @@ sys.path.insert(0, str(ROOT / 'skills/autoskill/app'))
 __import__("os").environ.setdefault("AUTOSKILL_HEADED", "0")  # tests never open browser windows
 from test_bridge import Sandbox, completed_recording_run
 
-from autoskill import conversation_capture, paths, projects
-from autoskill.recorder import session
+from autoskill import paths, projects
+from autoskill.recorder import network_evidence, session
 from autoskill.replay import codegen, ir, ui
 from autoskill.replay.playwright_driver import PlaywrightDriver
 from autoskill.replay.selenium_export import SeleniumDriver
@@ -146,7 +146,7 @@ class TabsTests(unittest.TestCase):
         self.assertEqual(closed['tab'], 't1')
         session.check('contains', 'h1', 'Parent page')
         case = self.finish()
-        evidence = conversation_capture.get('tabs', self.recording_summary['conversation_captures']['id'])
+        evidence = network_evidence.get('tabs', self.recording_summary['network_capture']['id'])
         initial = [entry for entry in evidence['requests'] if '/api/popup-opened' in entry['request']['url']]
         self.assertEqual(len(initial), 1)
         self.assertEqual(initial[0]['capture_source'], 'cdp_network')

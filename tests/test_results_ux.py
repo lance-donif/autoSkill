@@ -20,32 +20,19 @@ class ResultsUxTests(unittest.TestCase):
         self.post_status = 200
         self.post_body = {"id": "run-next", "total": 1, "dropped": 2}
         self.revision = "results-ux-1"
-        self.native = self.native_fixture()
-        self.native_requests = []
         self.history = self.history_fixture()
         self.next_status = 'Fail'
 
-    def native_fixture(self):
-        rows = []
-        for number in range(1, 71):
-            failed = number == 70
-            rows.append({"id": number, "case_id": "duplicate" if number >= 69 else f"case-{number}",
-                         "case_title": f"Native result {number}", "duration_ms": 1, "turn_count": 0,
-                         "state": {"lifecycle": "completed", "phase": "settled", "outcome": "fail" if failed else "pass",
-                                   "checks": {"business": "pass", "performance": "fail" if failed else "not_applicable", "quality": "not_applicable"},
-                                   "reason": "响应超过目标" if failed else "", "evidence": "valid", "report": "ready", "scope": {}}})
-        return {"id": "native-70", "family": "native", "project_id": "example", "project_name": "Native fixture", "status": "Fail",
-                "engine": "selenium-unittest", "asset_id": "asset-1", "asset_version": 1, "created_at": "2026-11-16T00:00:00Z",
-                "total": 70, "done": 70, "passed": 69, "failed": 1, "blocked": 0, "state": copy.deepcopy(rows[-1]["state"]),
-                "outcome": {}, "results": rows, "report": {"available": False}}
-
     def history_fixture(self):
-        rows = [{**row, "case_title": f"API result {row['id']}", "kind": "api",
-                 "status": "Fail" if row["id"] == 70 else "Pass",
-                 "detail": {"assertions": [{"name": "SLA", "passed": row["id"] != 70, "scope": "performance",
+        run = self.make_run()
+        exemplar = run["results"][1]
+        rows = [{**exemplar, "id": number, "case_id": "duplicate" if number >= 69 else f"case-{number}",
+                 "case_title": f"API result {number}", "status": "Fail" if number == 70 else "Pass",
+                 "state": {"outcome": "fail" if number == 70 else "pass", "checks": {}},
+                 "detail": {"assertions": [{"name": "SLA", "passed": number != 70, "scope": "performance",
                                             "expected": "100 ms", "actual": "250 ms"}]}}
-                for row in self.native["results"]]
-        return {**self.make_run(), "id": "api-70", "family": "replay", "total": 70, "done": 70,
+                for number in range(1, 71)]
+        return {**run, "id": "api-70", "family": "replay", "total": 70, "done": 70,
                 "passed": 69, "failed": 1, "blocked": 0, "results": rows}
 
     def api(self, path):
@@ -56,8 +43,6 @@ class ResultsUxTests(unittest.TestCase):
             return {"items": [row], "total": 70}
         if path == "/api/runs/api-70":
             return self.history
-        if path == "/api/runs/native-70":
-            return self.native
         if path == "/api/runs/run-next":
             result = copy.deepcopy(html_fixture.HtmlReportTests.api(self, "/api/runs/run-report"))
             result["id"] = "run-next"
@@ -66,34 +51,9 @@ class ResultsUxTests(unittest.TestCase):
         return html_fixture.HtmlReportTests.api(self, path)
 
     def route(self, request):
-        url = urlsplit(request.request.url)
         if request.request.method == "POST":
             self.post_count += 1
             request.fulfill(status=self.post_status, content_type="application/json", body=json.dumps(self.post_body))
-        elif url.path == "/api/native-runs/native-70":
-            query = parse_qs(url.query)
-            self.native_requests.append(query)
-            result = copy.deepcopy(self.native)
-            focus = query.get("case", [None])[0]
-            if focus:
-                if focus == "duplicate":
-                    request.fulfill(status=400, content_type="application/json", body=json.dumps({"detail": "本次运行存在相同用例编号；请用 result:<结果 id> 读取具体结果"}))
-                    return
-                row = next(row for row in result["results"] if str(row["id"]) == focus.removeprefix("result:"))
-                result["results"] = [row]
-                result["case"] = {"state": row["state"], "assertions": [{"name": "SLA", "passed": row["id"] != 70, "expected": "100 ms", "actual": "250 ms"}]}
-                result["page"] = {"has_more": False}
-            elif query.get("all") == ["1"]:
-                for row in result["results"]:
-                    row["detail"] = {"assertions": [{"name": "SLA", "expected": "100 ms", "actual": "250 ms",
-                                                     "passed": row["id"] != 70}]}
-                result["page"] = {"has_more": False}
-            else:
-                start = 50 if query.get("cursor") else 0
-                limit = int(query.get("limit", [50])[0])
-                result["results"] = result["results"][start:start + limit]
-                result["page"] = {"has_more": start + limit < 70, "next_cursor": "second"}
-            request.fulfill(content_type="application/json", body=json.dumps(result))
         else:
             html_fixture.HtmlReportTests.route(self, request)
 
@@ -119,38 +79,13 @@ class ResultsUxTests(unittest.TestCase):
         expect(self.page).to_have_url("http://127.0.0.1:8787/" + original)
         expect(self.page.get_by_role("link", name="API result 70", exact=True)).to_be_focused()
 
-    def test_native_html_contains_every_page_and_its_evidence(self):
-        self.page.goto("http://127.0.0.1:8787/#/native-runs/native-70")
-        summary = self.page.locator(".report-summary")
-        expect(summary.get_by_role("button")).to_have_count(1)
-        expect(summary.locator("details")).to_have_count(0)
-        expect(summary.locator(".stats")).to_be_visible()
-        expect(self.page.locator(".result")).to_have_count(50)
-        with self.page.expect_download() as download:
-            summary.get_by_role("button", name="下载 HTML 报告", exact=True).click()
-        offline = self.browser.new_context(offline=True)
-        self.addCleanup(offline.close)
-        reader = offline.new_page()
-        reader.set_content(download.value.path().read_text(encoding="utf-8"))
-        expect(reader.locator(".result")).to_have_count(70)
-        final = reader.locator(".result").last
-        expect(final.locator(".result-head")).to_contain_text("Native result 70")
-        expect(final.locator(".result-head .status")).to_have_count(1)
-        expect(final.locator(".result-body .checks")).to_contain_text("250 ms")
-        expect(reader.locator(".result-body .state-details")).to_have_count(0)
-        for document in (self.page, reader):
-            expect(document.get_by_text("本次报告", exact=True)).to_have_count(0)
-        self.assertEqual(self.post_count, 0)
-
     def test_later_problem_and_duplicate_legacy_link_are_explicit(self):
-        self.page.goto("http://127.0.0.1:8787/#/native-runs/native-70")
-        self.page.get_by_role("link", name="下一页", exact=True).click()
-        expect(self.page.locator(".result-list")).to_contain_text("Native result 70")
-        self.page.goto("http://127.0.0.1:8787/#/native-runs/native-70?case=duplicate&cursor=second")
-        expect(self.page.get_by_role("link", name="查看结果 69", exact=False)).to_be_visible()
-        expect(self.page.get_by_role("link", name="查看结果 70", exact=False)).to_be_visible()
-        expect(self.page.get_by_role("region", name="定位的执行结果")).to_have_count(0)
-        self.assertFalse(any("case" in q and "cursor" in q for q in self.native_requests))
+        self.page.goto("http://127.0.0.1:8787/#/runs/api-70?case=duplicate")
+        expect(self.page.locator(".result-list")).to_contain_text("API result 70")
+        expect(self.page.get_by_role("link", name="结果 69", exact=False)).to_be_visible()
+        latest = self.page.get_by_role("link", name="结果 70", exact=False)
+        latest.click()
+        expect(self.page.locator('[data-result="70"] .result-head')).to_be_focused()
 
     def test_html_export_still_works_when_excel_generation_failed(self):
         self.run["test_report"] = {"status": "failed", "error": "原工作簿校验失败"}

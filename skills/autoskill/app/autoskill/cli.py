@@ -192,7 +192,7 @@ def verify() -> dict:
 
 
 def launch_check() -> dict:
-    """Start both engines with their configured browsers and check a local page."""
+    """Start Playwright with the configured browser and check a local page."""
     import functools
     import threading
     from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -245,8 +245,6 @@ def doctor(launch: bool = False) -> dict:
         report["executed_by"] = "autoSkill 后台服务（发起命令的进程在受限沙箱里，已自动转交）"
     problems = platforms.runtime_problems(report["platform"])
     problems += [name for name, ok in report["modules"].items() if not ok]
-    if sys.platform == "linux" and importlib.util.find_spec("cryptography") is None:
-        problems.append("cryptography（Linux 本机凭据加密）")
     problems += [name for name in ("chrome", "agent_browser") if not report[name]]
     if launch and not problems:
         report["browser_versions"] = platforms.binary_status(report["chrome"])
@@ -333,88 +331,7 @@ def _dispatch_failure_context(args) -> tuple[dict, int]:
 
 
 def _input_json(args):
-    return command_input.read_json(args.file, command=args.command, action=getattr(args, "action", None), base=command_input.base_directory(args))
-
-
-def _dispatch_asset(args) -> tuple[dict, int]:
-    from . import native_assets, paging
-
-    if args.action == "show":
-        return native_assets.get(args.project, args.asset, head=args.head), 0
-    if args.action == "list":
-        pool = native_assets.list_assets(args.project)
-        rows, page = paging.select(pool, content_revision=paging.revision(pool), query={"project": args.project},
-                                   limit=args.limit, cursor=args.cursor, all_items=args.all_items)
-        return {"assets": rows, "page": page}, 0
-    spec = _input_json(args) if args.file else {}
-    if not isinstance(spec, dict):
-        raise ValueError("资产输入需要是 JSON 对象")
-    source = command_input.resolve_path(args.source, command_input.base_directory(args)) if args.source else spec.pop("source", None)
-    engine = args.engine or spec.pop("engine", None)
-    if not source or not engine:
-        raise ValueError("导入资产需要 source 和 engine；用 --source/--engine 或 JSON 提供")
-    name = args.name or spec.pop("name", "")
-    options = {key: spec[key] for key in ("argv", "cwd", "source_info", "expected_head", "asset_id") if key in spec}
-    if args.source:
-        options.setdefault("source_info", {"original_source": str((command_input.base_directory(args) / args.source).resolve())})
-    return native_assets.import_asset(args.project, source, engine, name=name, **options), 0
-
-
-def _dispatch_engine(args) -> tuple[dict, int]:
-    from . import engines
-
-    return {"engines": engines.list_engines() if args.action == "list" else engines.probe(args.engine)}, 0
-
-
-def _dispatch_native(args) -> tuple[dict, int]:
-    from . import native_reader, native_run
-    from .server import jobs
-
-    if args.action == "dispatch":
-        return {"queue_dispatcher": jobs.ensure_worker()}, 0
-    if args.action == "status":
-        return native_reader.status(args.run, limit=args.limit, cursor=args.cursor, all_items=args.all_items, case_id=args.case_id), 0
-    if args.action == "cancel":
-        native_run.cancel(args.run)
-        return native_reader.status(args.run), 0
-    run = native_run.enqueue(args.project, args.asset, head=args.head, parameters=_input_json(args) if args.file else None,
-                             host=args.host or os.environ.get("AUTOSKILL_HOST") or "generic",
-                             host_session_id=args.host_session_id if args.host_session_id is not None else os.environ.get("AUTOSKILL_HOST_SESSION_ID", ""))
-    if not args.wait:
-        return {**run, "queue_dispatcher": jobs.ensure_worker(), "note": "已入队；用 native status 查看实际结果，并用 judge next 处理宿主判定"}, 0
-    native_run.execute(run["id"])
-    final = native_reader.status(run["id"])
-    return final, {"Pass": 0, "Fail": 1}.get(final["status"], 2)
-
-
-def _dispatch_conversation(args) -> tuple[dict, int]:
-    from . import conversation_capture
-
-    if args.action == "import":
-        source = command_input.resolve_path(args.source, command_input.base_directory(args))
-        return conversation_capture.import_source(args.project, source, source_format=args.format, name=args.name, expected_head=args.expected_head), 0
-    if args.action == "show":
-        return conversation_capture.get(args.project, args.capture, head=args.head), 0
-    return conversation_capture.build_asset(args.project, args.capture, mapping=_input_json(args) if args.file else None,
-                                             asset_id=args.asset_id, name=args.name, expected_head=args.expected_head), 0
-
-
-def _dispatch_judge(args) -> tuple[dict, int]:
-    from . import dialogue_judge
-
-    if args.action == "status":
-        return dialogue_judge.get(args.judge), 0
-    if args.action == "read":
-        return dialogue_judge.read_input(args.judge, offset=args.offset, length=args.length), 0
-    if args.action == "next":
-        return dialogue_judge.next_judgement(idempotency_key=args.idempotency_key, owner=args.owner,
-                                               lease_seconds=args.lease_seconds, run_id=args.run_id), 0
-    if args.action in ("heartbeat", "release"):
-        options = {"lease_seconds": args.lease_seconds} if args.action == "heartbeat" else {}
-        return getattr(dialogue_judge, args.action)(args.judge, attempt_id=args.attempt_id, lease_token=args.lease_token,
-                                                     idempotency_key=args.idempotency_key, **options), 0
-    return dialogue_judge.submit(args.judge, attempt_id=args.attempt_id, lease_token=args.lease_token,
-                                  idempotency_key=args.idempotency_key, judgement=_input_json(args)), 0
+    return command_input.read_json(args.file, base=command_input.base_directory(args))
 
 
 def _dispatch_schedule(args) -> tuple[dict, int]:
@@ -494,12 +411,7 @@ def _dispatch_pack(args) -> tuple[dict, int]:
 
     if args.full:
         return share.pack_full(args.out), 0
-    phrase = None
-    if args.include_secrets:
-        phrase = args.passphrase or os.environ.get("AUTOSKILL_PASSPHRASE")
-        if not phrase:
-            raise ValueError("--include-secrets 需要口令：加 --passphrase，或设置环境变量 AUTOSKILL_PASSPHRASE")
-    return share.pack(args.projects or None, args.out, phrase), 0
+    return share.pack(args.projects or None, args.out), 0
 
 
 def _dispatch_settings(args) -> tuple[dict, int]:
@@ -554,7 +466,7 @@ def _dispatch_import(args) -> tuple[dict, int]:
     from . import share
 
     source = command_input.resolve_path(args.file, command_input.base_directory(args))
-    result = share.import_pack(source, args.passphrase or os.environ.get("AUTOSKILL_PASSPHRASE"), args.overwrite)
+    result = share.import_pack(source, overwrite=args.overwrite)
     return result, 2 if result["errors"] else 0
 
 
@@ -718,11 +630,6 @@ def dispatch(args) -> tuple[dict, int]:
         "delete": _dispatch_delete,
         "knowledge": _dispatch_knowledge,
         "failure-context": _dispatch_failure_context,
-        "asset": _dispatch_asset,
-        "engine": _dispatch_engine,
-        "native": _dispatch_native,
-        "conversation": _dispatch_conversation,
-        "judge": _dispatch_judge,
         "schedule": _dispatch_schedule,
         "data": _dispatch_data,
         "secret": _dispatch_secret,

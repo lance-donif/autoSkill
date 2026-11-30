@@ -7,7 +7,7 @@ import json
 
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
-from starlette.responses import FileResponse, JSONResponse
+from starlette.responses import FileResponse
 
 from .. import data_refs, db, execution_inputs, projects, runner, task_reports, task_state
 from ..replay import ir
@@ -109,26 +109,6 @@ def _describe_steps(items: list[dict]) -> list[dict]:
 def report_view(run: dict) -> dict:
     """Read existing delivery evidence without generating or retrying a report."""
     return task_reports.peek("run_" + run["id"])
-
-
-def rerun_native(run: dict, body: dict) -> dict | JSONResponse:
-    """Create a distinct full-asset run from the original frozen native identity."""
-    from .. import native_run
-
-    if body.get("failed_only") or "case_ids" in body or "case_id" in body:
-        message = "原生资产暂不支持按失败项或单例精确重跑，请重跑完整原生资产"
-        return JSONResponse({"detail": message, "error": message, "code": "native_partial_rerun_unsupported",
-                             "details": {"supported": "full_asset"}}, status_code=400)
-    if any(key in body for key in ("parameters", "head", "asset_id")) or body.get("engine", run["engine"]) != run["engine"]:
-        message = "重新运行使用原资产版本和冻结参数；变更资产或参数请新建原生运行"
-        return JSONResponse({"detail": message, "error": message, "code": "native_rerun_override_unsupported", "details": {}}, status_code=400)
-    manifest = native_run._frozen(run)
-    context = manifest.get("runtime_context", {})
-    prepared = native_run.prepare(run["project_id"], manifest["asset_id"], head=manifest["head"], parameters=manifest["parameters"],
-                                  session_id=run.get("session_id"), host=context.get("host", "generic"), host_session_id=context.get("host_session_id", ""))
-    prepared["headed"] = run.get("headed", prepared["headed"])
-    created = runner.enqueue(prepared)
-    return {"id": created["id"], "total": created["total"], "family": "native", "dropped": 0, "queue_dispatcher": jobs.ensure_worker()}
 
 
 def _register_run_creation_route(app: DashboardApp) -> None:
@@ -242,8 +222,8 @@ def _register_run_detail_routes(app: DashboardApp) -> None:
         run = db.one("SELECT * FROM runs WHERE id = ?", (run_id,))
         if not run:
             raise HTTPException(404, "运行不存在")
-        if run.get("family") == "native":
-            return await asyncio.to_thread(rerun_native, run, body)
+        if run.get("family") not in (None, "replay", "load"):
+            raise ValueError("该运行类型已移除")
         if run.get("trigger") == "workflow":
             raise ValueError("这次运行属于原测试任务，请回到该任务或在 DSH 对话中继续诊断与验证；本次记录会保留")
         case_ids = _rerun_case_ids(run, body)

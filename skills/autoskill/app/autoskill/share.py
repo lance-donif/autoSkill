@@ -1,18 +1,16 @@
 """Share projects: pack what you maintain into one file, import what someone gave you.
 
 Project packs carry cases, knowledge, report attachments and login definitions,
-with optional passphrase-encrypted credentials. Full skill packs intentionally
-carry portable credentials and saved logins. Local run indexes and independent
+and reference local credentials by name. Full skill packs carry portable
+credentials and saved logins in their original form. Local run indexes and independent
 execution evidence stay in the complete data export.
 """
 from __future__ import annotations
 
-import base64
 import copy
 import datetime
 import errno
 import hashlib
-import hmac
 import json
 import os
 import re
@@ -27,44 +25,11 @@ from . import __version__, case_catalog, db, domain, paths, platform_accounts, p
 from .locking import named_lock, project_lock
 
 MANIFEST = "autoskill-pack.json"
-SECRETS = "secrets.sealed.json"
 PLATFORM_ACCOUNTS = "platform-accounts.json"
 PASS_STATUSES = {"", "pass", "passed", "通过"}
 SKIP_DIRS = {"execution", "output", "staging", "__pycache__"}
 DERIVED_DOCUMENTS = {*project_catalog.FILES, *case_catalog.EXPORTS, case_catalog.RESERVED}
 PACK_TEMP = re.compile(r"\.autoskill-pack-[0-9a-f]{32}\.tmp")
-ROUNDS = 240_000
-
-
-# --- passphrase encryption (standard library only: PBKDF2 key, HMAC-SHA256 keystream, encrypt-then-MAC) ---
-def _keys(passphrase: str, salt: bytes) -> tuple[bytes, bytes]:
-    material = hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), salt, ROUNDS, dklen=64)
-    return material[:32], material[32:]
-
-
-def _stream(key: bytes, nonce: bytes, length: int) -> bytes:
-    blocks, counter = [], 0
-    while sum(len(b) for b in blocks) < length:
-        blocks.append(hmac.new(key, nonce + counter.to_bytes(8, "big"), hashlib.sha256).digest())
-        counter += 1
-    return b"".join(blocks)[:length]
-
-
-def encrypt(plain: bytes, passphrase: str) -> dict:
-    salt, nonce = os.urandom(16), os.urandom(16)
-    enc_key, mac_key = _keys(passphrase, salt)
-    cipher = bytes(a ^ b for a, b in zip(plain, _stream(enc_key, nonce, len(plain))))
-    tag = hmac.new(mac_key, nonce + cipher, hashlib.sha256).digest()
-    return {"v": 1, "kdf": f"pbkdf2-sha256:{ROUNDS}", **{k: base64.b64encode(v).decode() for k, v in
-                                                        (("salt", salt), ("nonce", nonce), ("data", cipher), ("mac", tag))}}
-
-
-def decrypt(box: dict, passphrase: str) -> bytes:
-    salt, nonce, cipher, tag = (base64.b64decode(box[k]) for k in ("salt", "nonce", "data", "mac"))
-    enc_key, mac_key = _keys(passphrase, salt)
-    if not hmac.compare_digest(tag, hmac.new(mac_key, nonce + cipher, hashlib.sha256).digest()):
-        raise ValueError("口令不正确，或分享包里的凭据已损坏")
-    return bytes(a ^ b for a, b in zip(cipher, _stream(enc_key, nonce, len(cipher))))
 
 
 # --- pack ---
@@ -202,13 +167,11 @@ def _archive_project(archive: zipfile.ZipFile, project_id: str, entries: dict, n
         return {"id": project_id, "name": info["name"], "category": info["category"], "cases": info["cases"]}
 
 
-def pack(project_ids: list[str] | None = None, out: str | None = None, passphrase: str | None = None) -> dict:
-    """Write a share pack. With a passphrase, the secrets the cases refer to travel along, encrypted."""
+def pack(project_ids: list[str] | None = None, out: str | None = None) -> dict:
+    """Export project files with names of the credentials they require."""
     chosen = project_ids or [p["id"] for p in projects.list_all() if not p.get("broken")]
     if not chosen:
         raise ValueError("还没有可以分享的项目")
-    if passphrase is not None and len(passphrase) < 8:
-        raise ValueError("口令至少 8 个字符")
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M")  # noqa: DTZ005  # Pack filenames use the machine's local wall clock.
     target = Path(out) if out else paths.workspace() / f"autoskill-share-{stamp}.zip"
     if target.suffix.lower() != ".zip":  # a folder, existing or not
@@ -219,22 +182,16 @@ def pack(project_ids: list[str] | None = None, out: str | None = None, passphras
     with _pack_output(destination) as output:
         with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
             listed.extend(_archive_project(archive, project_id, entries, needed, destination) for project_id in dict.fromkeys(chosen))
-            included = []
-            if passphrase is not None:
-                values = {name: secrets.get_secret(name) for name in sorted(needed) if secrets.get_secret(name) is not None}
-                included = sorted(values)
-                archive.writestr(SECRETS, json.dumps(encrypt(json.dumps(values, ensure_ascii=False).encode("utf-8"), passphrase)))
             manifest = {"format": 2, "autoskill": __version__, "created_at": db.now(), "projects": listed, "files": entries,
-                        "secrets_needed": sorted(needed), "secrets_included": included,
+                        "secrets_needed": sorted(needed), "secrets_included": [],
                         "history_origin": "imported", "includes_local_verification": False}
             archive.writestr(MANIFEST, json.dumps(manifest, ensure_ascii=False, indent=2))
         size = output.tell()
-    missing = sorted(needed - set(included))
+    missing = sorted(needed)
     return {"file": str(target), "bytes": size, "projects": listed,
-            "secrets_included": included, "secrets_not_included": missing,
+            "secrets_included": [], "secrets_not_included": missing,
             "note": "分享包包含项目及原始来源、报告附件；来源文件中的认证信息按原文保留；不另外导出保存的登录态、本机运行索引和独立执行证据。"
-                    + ("单独导出的本机凭据已用口令加密；把口令通过另一个渠道告诉对方" if included else
-                       "未单独导出本机凭据库" + ("；对方首次使用时需要设置：" + "、".join(missing) if missing else ""))}
+                    + ("；对方首次使用时需要设置：" + "、".join(missing) if missing else "")}
 
 
 def pack_full(out: str | None = None) -> dict:
@@ -605,7 +562,7 @@ def _safe_members(archive: zipfile.ZipFile) -> dict[str, list[zipfile.ZipInfo]]:
         if name in seen:
             raise ValueError(f"分享包里有重复路径，已拒绝导入：{name[:80]}")
         seen.add(name)
-        if member.is_dir() or name in (MANIFEST, SECRETS, PLATFORM_ACCOUNTS):
+        if member.is_dir() or name in (MANIFEST, PLATFORM_ACCOUNTS):
             continue
         parts = name.split("/")
         if (len(parts) < 3 or parts[0] != "projects" or not projects.ID.fullmatch(parts[1]) or "\\" in name
@@ -670,20 +627,6 @@ def _manifest_errors(archive: zipfile.ZipFile, manifest: dict, grouped: dict) ->
         except (ValueError, zipfile.BadZipFile) as error:
             errors[project_id] = str(error)
     return errors
-
-
-def _restore_pack_secrets(archive: zipfile.ZipFile, passphrase: str | None) -> list[str]:
-    """Restore the same valid credential entries while the archive is open."""
-    restored = []
-    if SECRETS in archive.namelist() and passphrase:
-        values = json.loads(decrypt(json.loads(archive.read(SECRETS).decode("utf-8")), passphrase).decode("utf-8"))
-        if not isinstance(values, dict):
-            raise ValueError("分享包中的凭据必须是对象")
-        for name, value in values.items():
-            if secrets.NAME.fullmatch(name) and isinstance(value, str):
-                secrets.set_secret(name, value)
-                restored.append(name)
-    return restored
 
 
 def _validate_import(staging: Path) -> None:
@@ -822,7 +765,7 @@ def _restore_pack_platform_accounts(archive: zipfile.ZipFile, manifest: dict, ov
                 platform_accounts.put_account(catalog, aid, acc)
 
 
-def import_pack(file: str, passphrase: str | None = None, overwrite: bool = False) -> dict:
+def import_pack(file: str, overwrite: bool = False) -> dict:
     """Import projects from a pack. Existing projects are kept unless `overwrite` is set."""
     import sqlite3
 
@@ -845,7 +788,6 @@ def import_pack(file: str, passphrase: str | None = None, overwrite: bool = Fals
             failed = [{"id": project_id, "reason": reason} for project_id, reason in sorted(errors.items())]
             return {"imported": [], "skipped": failed, "errors": failed,
                     "secrets_restored": [], "missing_secrets": [], "next": "分享包未通过完整性校验，请重新导出后重试"}
-        restored = _restore_pack_secrets(archive, passphrase)
         _restore_pack_platform_accounts(archive, manifest, overwrite)
         imported, skipped, failed = [], [], []
         for project_id, members in grouped.items():
@@ -862,11 +804,10 @@ def import_pack(file: str, passphrase: str | None = None, overwrite: bool = Fals
     missing = sorted({name for info in imported for name in info["missing_secrets"]})
     hint = ""
     if missing:
-        hint = ("分享包里带有加密的凭据：加上 --passphrase 重新导入即可恢复" if manifest.get("secrets_included") and not passphrase
-                else "还需要设置凭据：" + "；".join(f"autoskill secret set {name}" for name in missing))
+        hint = "还需要设置凭据：" + "；".join(f"autoskill secret set {name}" for name in missing)
     if failed:
         hint = "请处理失败项目的错误后重试。" + hint
     elif skipped and not imported:
         hint = "已保留本机同名项目。如需替换，请明确选择覆盖后重新导入。"
     return {"imported": imported, "skipped": skipped, "errors": failed,
-            "secrets_restored": sorted(restored), "missing_secrets": missing, "next": hint or "可以直接运行：autoskill run <项目>"}
+            "secrets_restored": [], "missing_secrets": missing, "next": hint or "可以直接运行：autoskill run <项目>"}

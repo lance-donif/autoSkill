@@ -8,7 +8,7 @@
 
 仪表盘进程同时是「后台服务」：DSH 把智能体的命令放在沙箱里执行时，autoskill 命令会把自己转交给这个在沙箱外的进程执行（见 `skills/autoskill/references/commands.md`「在受限沙箱里」）。
 
-`host-adapter.mjs` 还负责处理持久 `host_outbox`：将定时维护或独立 AI judge 工作交给指定 DSH 会话，保存投递意图，调用宿主 prompt，确认 flush 并回传收据。未知投递先查询宿主证据，不盲目重发。消息送达与 workflow/业务完成分开记录。
+`host-adapter.mjs` 还负责处理持久 `host_outbox`：将定时任务回执交给指定 DSH 会话，保存投递意图，调用宿主 prompt，确认 flush 并回传收据。未知投递先查询宿主证据，不盲目重发。消息送达与 workflow/业务完成分开记录。
 
 插件不另配模型 SDK 或密钥，AI 推理由 DSH 宿主承担。录制由智能体按 `SKILL.md` 调用 CLI；确定性 UI/API/原生执行由 Python 进程处理。autoSkill scheduler 是唯一时钟，DSH adapter 不创建第二份周期计划，但维护和判定任务会进入 DSH 会话。宿主需正在运行，这不包含唤醒电脑或启动已退出的 DSH。
 
@@ -25,7 +25,6 @@
 
 `tests/plugin.test.mjs` 9 项与 `tests/host-adapter.test.mjs` 7 项通过：技能注册、启动参数、运行时/面板、工作区传播，以及 prompt/flush、投递日志、重试和未知状态恢复。DSH 是 SDK 形状的替身，没有把测试替身当作真实宿主。
 
-`tests/test_host_outbox_loop.py` 通过真实本机 HTTP outbox、JS adapter、CLI/bridge judge 和 SQLite 回执形成闭环：两任务/宿主会话分别保留 Fail 与 Pass，重复 poll 不重复投递。它验证服务边界，不证明 DSH 真机中的模型能自主完成本轮新 workflow。
 
 v2.2.1 全项目回归：Python 486 项通过、无失败或跳过，Node 16 项和三项静态检查通过（历史详细报告已归档于仓库 Git 历史）。
 
@@ -49,7 +48,7 @@ Node 检查覆盖指引注入、用户用例 Skill 保留与原有宿主适配�
 
 Release 提供 Windows x64、Linux x64、Linux ARM64 三个包，UOS ARM64 使用 Linux ARM64 包。插件按 CPU 选择 `vendor/linux-x64/python/bin/python3` 或 `vendor/linux-arm64/python/bin/python3`；源码部署可用本地 `.venv`。Linux / UOS 先运行 `sh setup-linux.sh`。Node / DSH 为宿主依赖，不包含在技能包中。
 
-agent-browser、Playwright、Chrome for Testing 均有 Linux ARM64 程序；Selenium 4.38.0 通过显式 chromedriver Service 使用 ARM64，避免调用旧 Selenium Manager。官方依据和系统库要求见 [平台与第三方支持](../docs/平台与第三方支持.md)，安装见 [Linux-DSH](../docs/Linux-DSH.md)。
+agent-browser、Playwright、Chrome for Testing 均有 Linux ARM64 程序。官方依据和系统库要求见 [平台与第三方支持](../docs/平台与第三方支持.md)，安装见 [Linux-DSH](../docs/Linux-DSH.md)。
 
 当前 Debian 13 x64 的两种浏览器本机启动通过。ARM64 原生 runner 只组装和检查包，没有 UOS ARM64 真机或 UOS DSH 验收；默认沙箱智能体也仍未验收。不能把 Ubuntu ARM64 组装成功写成 UOS 已通过。
 

@@ -1,6 +1,4 @@
 """Portable data references preserve original evidence bytes after complete directory relocation."""
-import copy
-import hashlib
 import json
 import os
 import shutil
@@ -15,7 +13,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
 
-from autoskill import builder, data_refs, db, deletion, domain, execution_inputs, native_assets, native_run, paths, projects, runner, runtime_identity, task_report_data
+from autoskill import builder, data_refs, db, deletion, domain, execution_inputs, projects, runner, runtime_identity, task_report_data
 
 
 def metadata(root, *, legacy=(), locations=(), mappings=()):
@@ -265,40 +263,6 @@ class EvidenceRelocationTests(unittest.TestCase):
         self.assertFalse(outcome["errors"], outcome)
         self.assertTrue(file.is_file())
         self.assertEqual(execution_inputs.load(second)["project_id"], self.pid)
-
-    def test_native_frozen_assets_and_legacy_absolute_evidence_survive_tree_copy(self):
-        spec = self.parent / "conversation.json"
-        spec.write_text(json.dumps({"endpoint": {"url": f"http://127.0.0.1:{self.site.server_port}/ask"},
-                                    "samples": [{"id": "answer", "question": "Value?", "expected": 42}]}), encoding="utf-8")
-        asset = native_assets.import_asset(self.pid, str(spec), "ai-eval")
-        prepared = native_run.prepare(self.pid, asset["id"])
-        queued = runner.enqueue(prepared)
-        self.assertEqual(native_run.execute(queued["id"])["status"], "Pass")
-        run = db.one("SELECT * FROM runs WHERE id = ?", (queued["id"],))
-        db.update("runs", run["id"], {"input_manifest": str(data_refs.resolve(run["input_manifest"]))})
-        folder = paths.local() / "runs" / run["id"] / "native"
-        outcome_file = folder / "outcome.json"
-        outcome = json.loads(outcome_file.read_bytes())
-        for ref in outcome["evidence"]:
-            ref["path"] = str(folder / ref["path"])
-        outcome_file.write_text(json.dumps(outcome), encoding="utf-8")
-        for result in db.rows("SELECT * FROM results WHERE run_id = ?", (run["id"],)):
-            detail = json.loads(result["detail"])
-            detail["evidence"] = copy.deepcopy(outcome["evidence"])
-            db.update("results", result["id"], {"detail": detail})
-        metadata(self.a, legacy=[str(self.a)])
-        expected = self.evidence_bytes(self.a)
-        original_asset = domain.read_file(self.pid, f"native-assets/{asset['id']}/asset.json")
-        self.copy_tree()
-        shutil.rmtree(self.a)
-        copied = db.one("SELECT * FROM runs WHERE id = ?", (run["id"],))
-        snapshot = task_report_data.run_snapshot(copied)
-        self.assertTrue(snapshot["cases"][0]["evidence_valid"])
-        self.assertEqual(task_report_data.task_summary(snapshot)["counts"]["Pass"], 1)
-        self.assertEqual(hashlib.sha256(domain.read_file(self.pid, f"native-assets/{asset['id']}/asset.json")).digest(), hashlib.sha256(original_asset).digest())
-        self.assertEqual(self.evidence_bytes(self.b), expected)
-        self.assertEqual(self.site.calls, 1)
-
 
 if __name__ == "__main__":
     unittest.main()

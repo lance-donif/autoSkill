@@ -206,16 +206,9 @@ def export_share(spec: dict) -> dict:
         raise ValueError("请选择有效项目")
     if "full" in spec and type(spec["full"]) is not bool:
         raise ValueError("完整包选项需要是布尔值")
-    requested_secrets = spec.get("include_secrets", False)
-    if type(requested_secrets) is not bool:
-        raise ValueError("包含凭据选项需要是布尔值")
-    include = requested_secrets and not spec.get("full")
-    passphrase = spec.get("passphrase") if include else None
-    if include and (not isinstance(passphrase, str) or not passphrase):
-        raise ValueError("携带项目引用凭据需要填写加密口令")
     identity, target = _export_target("share")
     try:
-        result = share.pack_full(out=str(target)) if spec.get("full") else share.pack(chosen, out=str(target), passphrase=passphrase)
+        result = share.pack_full(out=str(target)) if spec.get("full") else share.pack(chosen, out=str(target))
         return _export_receipt(identity, target, **{key: value for key, value in result.items() if key not in ("file", "bytes")})
     except Exception:
         target.unlink(missing_ok=True)

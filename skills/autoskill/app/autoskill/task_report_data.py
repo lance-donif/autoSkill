@@ -6,7 +6,7 @@ import copy
 import hashlib
 import json
 from functools import partial
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from . import data_refs, db, execution_inputs, paths, task_state
 
@@ -271,47 +271,6 @@ def _load(run: dict, results: list[dict], evidence: execution_inputs.ReplayEvide
     return cases
 
 
-def _native(run: dict, results: list[dict]) -> tuple[list[dict], dict, list[str]]:
-    from . import native_run
-
-    notes = []
-    manifest = {}
-    try:
-        manifest = native_run._frozen(run)
-        sources = {key: manifest.get(key) for key in ("asset_id", "asset_version", "head", "asset", "frozen_files", "planning")}
-        sources["execution_environment"] = {"engine": run["engine"], "runtime_version": manifest.get("runtime", {}).get("version")}
-    except (OSError, ValueError):
-        sources = {}
-        notes.append("原生冻结输入不可用；保留实际结果，不能据此宣称输入证据完整。")
-    outcome_file = paths.local() / "runs" / run["id"] / "native" / "outcome.json"
-    outcome = json.loads(outcome_file.read_bytes()) if outcome_file.is_file() else {}
-    files_valid = _native_files_evidence(run, manifest, outcome)
-    validity = {row["id"]: files_valid and _native_row_evidence(run, outcome, row) for row in results}
-    for row in results:
-        if row.get("prerequisite"):
-            row["evidence_valid"] = execution_inputs.result_evidence(run, row)
-    if not files_valid or not all(validity.values()):
-        notes.append("原生输入或引用证据未通过完整性检查；执行器保留结果仍展示，不能据此宣称业务已验证。")
-    designed = _ai_definitions(manifest) if run["engine"] == "ai-eval" and manifest else {}
-    cases = [{"definition": designed.get(row["case_id"], {"id": row["case_id"], "title": row["case_title"], "kind": "native",
-                              "engine": run["engine"], "native_asset": {key: sources.get(key) for key in ("asset_id", "asset_version", "head")}}),
-              "result": row, "run_id": run["id"], "evidence_valid": validity[row["id"]]} for row in results]
-    observed = {row["case_id"] for row in results}
-    cases.extend({"definition": definition, "result": None, "run_id": run["id"], "evidence_valid": False}
-                 for identity, definition in designed.items() if identity not in observed)
-    planned = outcome.get("metrics", {}).get("planned_cases")
-    if planned is None:
-        notes.append("原生引擎未提供可枚举的完整计划用例数；表中只包含已发现结果，不把文件数或空表当作全部覆盖。")
-    elif planned > len(results):
-        notes.append(f"本次计划 {planned} 条，保留 {len(results)} 条结果；其余 {planned - len(results)} 条未产生实际执行结果。")
-    if not cases:
-        cases.append({"definition": {"id": sources.get("asset_id") or "native-task", "title": "原生任务（尚未发现用例）", "kind": "native"},
-                      "result": None, "run_id": run["id"], "evidence_valid": False,
-                      "note": "未产生用例结果；任务状态：" + run["status"] + "；" + (run.get("reason") or "")})
-    sources["outcome"] = {key: value for key, value in outcome.items() if key != "cases"}
-    return cases, sources, notes
-
-
 def _file_matches(file: Path, reference: dict) -> bool:
     if "size" in reference and file.stat().st_size != reference["size"]:
         return False
@@ -319,81 +278,9 @@ def _file_matches(file: Path, reference: dict) -> bool:
         return hashlib.file_digest(stream, "sha256").hexdigest() == reference["sha256"]
 
 
-def _native_evidence(run: dict, manifest: dict, outcome: dict, results: list[dict]) -> bool:
-    return _native_files_evidence(run, manifest, outcome) and all(_native_row_evidence(run, outcome, row) for row in results)
-
-
-def _native_row_evidence(run: dict, outcome: dict, row: dict) -> bool:
-    """Match exact native occurrences, never overwrite duplicate IDs in a dictionary."""
-    detail = row.get("detail")
-    originals = outcome.get("cases", [])
-    if not isinstance(detail, dict) or not isinstance(originals, list) or any(not isinstance(case, dict) for case in originals):
-        return False
-    if detail.get("input_hash") != run["input_hash"] or detail.get("evidence") != outcome.get("evidence"):
-        return False
-
-    def matches(case, number):
-        return (str(case.get("id", number)) == row["case_id"] and row.get("status") == case.get("status", "Blocked")
-                and all(detail.get(key) == case.get(key) for key in ("execution_only_pass", "target_started"))
-                and all(detail.get(key) == value for key, value in case.items()))
-
-    index = detail.get("native_case_index")
-    if index is not None:
-        if type(index) is not int or not 0 <= index < len(originals):
-            return False
-        original = originals[index]
-        if detail.get("native_case_hash") != execution_inputs.content_hash(original):
-            return False
-        return matches(original, index + 1)
-    return sum(matches(case, number) for number, case in enumerate(originals, 1)) == 1
-
-
-def _native_files_evidence(run: dict, manifest: dict, outcome: dict) -> bool:
-    if not manifest or not outcome.get("evidence"):
-        return False
-    folder = (paths.local() / "runs" / run["id"] / "native").resolve()
-    try:
-        for reference in manifest["frozen_files"]:
-            if not _file_matches(paths.local() / "native-inputs" / "objects" / reference["sha256"], reference):
-                return False
-        for reference in outcome["evidence"]:
-            if not isinstance(reference, dict):
-                return False
-            value = reference["path"]
-            file = (data_refs.resolve(value) if data_refs.is_absolute(value) else folder / value).resolve()
-            if not file.is_relative_to(folder) or not _file_matches(file, reference):
-                return False
-    except (OSError, ValueError, KeyError, TypeError):
-        return False
-    return True
-
-
-def _ai_definitions(manifest: dict) -> dict:
-    asset = manifest["asset"]
-    name = (PurePosixPath(asset.get("cwd", ".")) / asset["argv"][0]).as_posix()
-    reference = next((ref for ref in manifest["frozen_files"] if ref["path"] == name), None)
-    if not reference:
-        return {}
-    data = (paths.local() / "native-inputs" / "objects" / reference["sha256"]).read_bytes()
-    if hashlib.sha256(data).hexdigest() != reference["sha256"]:
-        raise ValueError("AI 对话用例冻结定义校验失败")
-    spec = {**json.loads(data), **manifest.get("parameters", {})}
-    definitions = {}
-    for iteration in range(spec.get("load", {}).get("iterations", 1)):
-        for number, sample in enumerate(spec.get("samples", []), 1):
-            identity = f"{sample.get('id', number)}:{iteration + 1}"
-            turns = sample.get("turns", [sample])
-            definitions[identity] = {"id": identity, "title": sample.get("title", sample.get("id", "AI 多轮对话")), "kind": "native",
-                                     "turns": turns, "assertions": [{key: turn[key] for key in ("expected", "reference", "checks", "performance") if key in turn} for turn in turns],
-                                     "context": sample.get("context", {}), "prompt": spec.get("prompt", ""), "dataset": spec.get("dataset"),
-                                     "extensions": {"test_case_document": sample.get("test_case_document", {})}}
-    return definitions
-
-
 def run_snapshot(run: dict) -> dict:
     results = _rows(run["id"])
-    capture = _native if run.get("family") == "native" else _replay
-    cases, sources, notes = capture(run, results)
+    cases, sources, notes = _replay(run, results)
     exec_env = sources.get("execution_environment", {})
     labels = {"environment_name": "环境", "base_url": "被测地址", "engine": "任务引擎", "python": "Python", "runtime_version": "运行时版本"}
     environment = [labels[key] + "：" + str(value) for key, value in exec_env.items() if key in labels and value]

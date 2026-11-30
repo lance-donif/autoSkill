@@ -12,8 +12,7 @@ from pathlib import Path
 from . import data_refs, data_transfer, maintenance, runtime_identity
 
 RUNTIME_FILES = ("service.json", "queue-worker.json", "queue-worker.lock", "recording.json", "recordings", "browser-control", "host-deliveries")
-TABLES = {"runs", "tasks", "host_outbox", "workflow_items", "workflow_attempts", "workflow_operations", "workflow_runtime",
-          "dialogue_judge_attempts", "dialogue_judgements"}
+TABLES = {"runs", "tasks", "host_outbox", "workflow_items", "workflow_attempts", "workflow_operations", "workflow_runtime"}
 INTERRUPTED = "数据目录已重新附着；原进程状态未知，保留已有结果，未自动重放"
 UNCERTAIN = "数据目录已重新附着，需要在当前宿主核实原投递；未自动重发"
 
@@ -116,9 +115,6 @@ def _database_changes(connection, event: dict) -> None:
         _change(event, "host_outbox", row, {"state": "unknown", "owner": "", "token": "", "lease_until": None,
                                            "reason": UNCERTAIN, "updated_at": stamp, "payload": json.dumps(payload, ensure_ascii=False)})
     _workflow_changes(connection, event, {run["id"] for run in runs})
-    for table, where in (("dialogue_judge_attempts", "state='leased'"), ("dialogue_judgements", "state IN ('queued','leased')")):
-        for row in _rows(connection, table, where):
-            _change(event, table, row, {"state": "cancelled", "finished_at": stamp})
 
 
 def _sync_parents(file: Path, root: Path) -> None:

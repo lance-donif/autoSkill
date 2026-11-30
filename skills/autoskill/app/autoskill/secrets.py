@@ -2,12 +2,10 @@
 
 Cases refer to a credential by name: ${ENV:NAME}, which keeps the value out of cases.
 Project packs export values only on request; full skill packs include them for sharing.
-A process environment variable of that name is the fallback. `seal`/`unseal` remain only to read
-what older versions stored encrypted.
+A process environment variable of that name is the fallback.
 """
 from __future__ import annotations
 
-import base64
 import contextlib
 import json
 import os
@@ -34,48 +32,6 @@ def use_values(values: dict):
         _execution_values.reset(token)
 
 
-def _protect(data: bytes, decrypt: bool = False) -> bytes:
-    if os.name != "nt":
-        from cryptography.fernet import Fernet, InvalidToken
-
-        key_file = paths.local() / "encryption.key"
-        if not key_file.exists() and not decrypt:
-            try:
-                fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            except FileExistsError:
-                pass
-            else:
-                with os.fdopen(fd, "wb") as file:
-                    file.write(Fernet.generate_key())
-        try:
-            cipher = Fernet(key_file.read_bytes())
-            return cipher.decrypt(data) if decrypt else cipher.encrypt(data)
-        except (InvalidToken, FileNotFoundError) as error:
-            raise ValueError("本机密钥库无法读取：缺少 Linux 本地密钥、密文损坏或来自其他平台；请重新设置凭据") from error
-    import ctypes
-
-    from .win32 import DataBlob, crypt, kernel
-
-    buffer = ctypes.create_string_buffer(data)
-    source = DataBlob(len(data), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_ubyte)))
-    target = DataBlob()
-    call = crypt.CryptUnprotectData if decrypt else crypt.CryptProtectData
-    if not call(ctypes.byref(source), None, None, None, None, 0, ctypes.byref(target)):
-        raise ValueError("本机密钥库无法读取：不是保存它的 Windows 用户，或文件已损坏")
-    try:
-        return ctypes.string_at(target.pbData, target.cbData)
-    finally:
-        kernel.LocalFree(target.pbData)
-
-
-def seal(text: str) -> str:
-    return base64.b64encode(_protect(text.encode("utf-8"))).decode("ascii")
-
-
-def unseal(blob: str) -> str:
-    return _protect(base64.b64decode(blob), decrypt=True).decode("utf-8")
-
-
 def _file() -> Path:
     return paths.local() / "credentials.json"
 
@@ -89,14 +45,7 @@ def _load() -> dict:
         file = _file()
         if file.is_file():
             return json.loads(file.read_text(encoding="utf-8"))
-        data, legacy = {}, paths.local() / "secrets.json"
-        if legacy.is_file():  # an older version sealed each value: carry over what this user can still read, once
-            for name, blob in json.loads(legacy.read_text(encoding="utf-8")).items():
-                # A copied store may contain entries sealed by another user or machine.
-                with contextlib.suppress(ValueError, OSError):
-                    data[name] = unseal(blob)
-            _write(data)
-        return data
+        return {}
 
 
 def set_secret(name: str, value: str) -> None:

@@ -1,5 +1,4 @@
 """DSH proxy bypass literals work for actual synchronous and AI HTTP clients."""
-import json
 import os
 import sys
 import tempfile
@@ -15,7 +14,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
 
 from autoskill import paths
-from autoskill.engines.ai_eval import AiEvaluationAdapter
 from autoskill.replay import api
 
 
@@ -55,26 +53,11 @@ class HttpProxyEnvironmentTests(unittest.TestCase):
         self.environment = {"NO_PROXY": "localhost,127.0.0.1,::1,[::1]", "no_proxy": "localhost,127.0.0.1,::1,[::1]",
                             **dict.fromkeys(("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"), proxy)}
 
-    def test_sync_http_and_ai_conversations_accept_the_actual_dsh_bypass_environment(self):
+    def test_sync_http_honors_the_actual_dsh_bypass_environment(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {**self.environment, "AUTOSKILL_WORKSPACE": folder}):
             with api.new_client({"timeout_seconds": 5}) as client:
                 self.assertEqual(client.get(self.origin + "/sync").json(), {"answer": "ready"})
-            adapter = AiEvaluationAdapter()
-            for number, url in enumerate((self.origin + "/conversation", "http://not-resolvable.invalid/conversation")):
-                spec = {"endpoint": {"url": url, "body": {"question": "{{question}}"}},
-                        "samples": [{"id": "ready", "turns": [{"question": "service readiness", "expected": "ready"}]}]}
-                source = Path(folder) / "spec.json"
-                source.write_text(json.dumps(spec))
-                # Restore the exact DSH spelling before each independent AI client.
-                os.environ.update(self.environment)
-                prepared = adapter.prepare({"id": "proxy-check", "argv": ["spec.json"], "cwd": "."}, Path(folder),
-                                           Path(folder) / ("evidence-" + str(number)), {})
-                result = adapter.execute(prepared)
-                self.assertEqual((result["status"], result["business_status"]), ("Pass", "Pass"), result)
             self.assertIn("/sync", self.server.requests)
-            self.assertIn("/conversation", self.server.requests)
-            self.assertIn("http://not-resolvable.invalid/conversation", self.server.requests)
-            self.assertTrue(any(value and value.startswith("Basic ") for value in self.server.credentials))
             self.assertEqual(os.environ["HTTP_PROXY"], self.environment["HTTP_PROXY"])
 
     def test_ipv6_normalization_keeps_business_domain_port_and_scheme_scope(self):

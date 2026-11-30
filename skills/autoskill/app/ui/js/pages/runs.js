@@ -15,7 +15,7 @@ import { reportDownloadNotice, reportStats, reportVerdict } from './report-contr
 const PAGE = 50;
 const HISTORY_STATUSES = { NotRun: 'not_run', Pass: 'pass', Fail: 'fail' };
 const isHistoryStatus = (value) => Object.hasOwn(HISTORY_STATUSES, value);
-const kindTag = (value) => value && h('span', { class: 'tag' }, icon(value === 'ui' ? 'globe' : 'api'), value === 'native' ? '原生' : value === 'ui' ? '页面' : '接口');
+const kindTag = (value) => value && h('span', { class: 'tag' }, icon(value === 'ui' ? 'globe' : 'api'), value === 'ui' ? '页面' : '接口');
 const active = (run) => ['Queued', 'Running'].includes(run.status);
 const selected = new Map();
 const pendingDeletions = new Map();
@@ -638,7 +638,7 @@ function resultBody(run, row, offline = false) {
 }
 
 function caseRetryControl(run, row) {
-  if (run.family === 'native' || row.state?.outcome === 'pass' || row.prerequisite) return null;
+  if (row.state?.outcome === 'pass' || row.prerequisite) return null;
   if (run.publication?.candidate_id) return null;
   return h('div', { class: 'row' }, rerunCaseButton(run, row.case_id));
 }

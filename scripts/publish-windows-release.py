@@ -108,8 +108,8 @@ def main():
         verify = json.loads((args.proof / 'verify.json').read_text(encoding='utf-8-sig'))
         if not verify.get('ok'):
             raise ValueError('Packaged runtime verification must pass')
-        if not doctor.get('ok') or doctor.get('browser_launch') != {'playwright': 'ok', 'selenium': 'ok'}:
-            raise ValueError('Both packaged browser engines must launch successfully')
+        if not doctor.get('ok') or doctor.get('browser_launch') != {'playwright': 'ok'}:
+            raise ValueError('Packaged Playwright must launch successfully')
         tests = (args.proof / 'python-tests.txt').read_text(encoding='utf-8-sig')
         if not re.search(r'Ran \d+ tests in [\d.]+s\s+OK', tests):
             raise ValueError('Python regression evidence missing or failed')
@@ -127,11 +127,10 @@ def main():
         'layout_ok': True, 'crc_ok': True, 'functional_tests_run': not args.skip_functional_tests,
     }, indent=2) + '\n', encoding='utf-8')
     check_text = ('按维护者要求，本次只打包发布，未运行功能回归或浏览器启动测试。已检查 ZIP 结构、CRC、大小和 SHA-256。'
-                  if args.skip_functional_tests else 'Windows CI 已完成包内 verify、doctor --launch（两种浏览器）和完整回归。')
+                  if args.skip_functional_tests else 'Windows CI 已完成包内 verify、doctor --launch（Playwright）和完整回归。')
     notes = (f'## autoSkill {tag}\n\nWindows x64 完整离线包；解压目录本身可在 DSH 中安装。'
-             '\n\n本次包含 Linux 源码部署、移除站点代理围栏、系统代理兼容，以及跨 Tab/窗口录制、切换、关闭返回、两种引擎和独立脚本回放。'
+             '\n\n本次包含 Linux 源码部署、移除站点代理围栏、系统代理兼容，以及跨 Tab/窗口录制、切换、关闭返回和独立脚本导出。'
              '\n\n' + check_text +
-             '\n\n已知问题：Windows 独立 Selenium 导出脚本偶发停留在初始空白页（data:,），上一轮 CI 因此未通过；本次没有宣称此问题已修复。'
              '\n\nDSH 默认沙箱智能体验收仍未通过：开发环境模型网关被出站代理 403 阻断；不将后台转交模拟验证写成真实 DSH 验收。'
              '\n旧跨窗口用例需要重新录制。Linux 请下载源码并阅读 docs/Linux-DSH.md，本附件为 Windows 包。'
              f'\n\n源码提交：`{commit}`\n\n附件：`{archive.name}`\n大小：{size:,} 字节\nSHA-256：`{digest}`\n')

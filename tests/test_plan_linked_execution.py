@@ -12,7 +12,8 @@ from unittest.mock import patch
 import test_execution_inputs as inputs
 from openpyxl import load_workbook
 
-from autoskill import builder, candidate_publication, case_plans, conversation_capture, db, plan, plan_execution, projects, runner, task_reports
+from autoskill import builder, candidate_publication, case_plans, db, plan, plan_execution, projects, runner, task_reports
+from autoskill.recorder import network_evidence
 
 
 class LinkedExecutionTests(unittest.TestCase):
@@ -90,7 +91,7 @@ class LinkedExecutionTests(unittest.TestCase):
             request = {'request': {'method': 'GET', 'url': self.server_url + '/business'},
                        'response': {'status': 200, 'content': {'mimeType': 'application/json', 'text': '{"ok":true}'}},
                        '_resourceType': 'fetch'}
-            return conversation_capture.capture(self.pid, {'session_id': label, 'steps': []}, {'log': {'entries': [request]}})
+            return network_evidence.capture(self.pid, {'session_id': label, 'steps': []}, {'log': {'entries': [request]}})
 
         def queued(row_id, identity, expected):
             case = builder.api_case(identity, row_id, 'GET', '/business', {'status': 200, 'json_equals': {'/ok': expected}})
@@ -118,7 +119,7 @@ class LinkedExecutionTests(unittest.TestCase):
         self.assertEqual(Path(written['initial_excel']).read_bytes(), initial)
         self.assertEqual(view['rows'][0]['evidence']['latest_execution']['run_id'], repeated['id'])
         self.assertEqual(view['rows'][3]['evidence']['latest_execution']['run_id'], repeated['id'])
-        self.assertIsNotNone(conversation_capture.get(self.pid, first_capture['id']))
+        self.assertIsNotNone(network_evidence.get(self.pid, first_capture['id']))
         self.assertEqual({case['id'] for case in projects.cases(self.pid)}, {self.case['id'], 'API-FIRST'})
 
     def process(self, code):

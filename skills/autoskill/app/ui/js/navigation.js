@@ -26,8 +26,7 @@ const GROUPS = {
 };
 const PAGE_LABELS = {
   'case-plans': '设计表', 'load-tests': '接口压测记录', schedules: '定时巡检',
-  'native-assets': '原生资产', 'native-runs': '原生执行记录',
-  conversations: '多轮对话', diagnostics: '运行诊断',
+  diagnostics: '运行诊断',
 };
 
 export function SectionNav({ page }) {
@@ -45,7 +44,7 @@ function NavLink({ entry: [id, label, glyph], current, active, onNavigate }) {
 
 function Sidebar({ page, active, online, center, expanded, onToggle, onNavigate }) {
   const entries = center ? CENTER : DEV;
-  const current = GROUPS[page]?.[0][0] ?? (page === 'native-runs' ? 'runs' : page);
+  const current = GROUPS[page]?.[0][0] ?? page;
   const allEntries = center ? entries : [...entries, DATA];
   const label = PAGE_LABELS[page] ?? allEntries.find(([id]) => id === current)?.[1] ?? '总览';
   const dark = document.documentElement.dataset.theme === 'dark';

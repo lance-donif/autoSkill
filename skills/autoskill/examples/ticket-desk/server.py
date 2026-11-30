@@ -7,13 +7,11 @@ memory; restarting the server restores the seed data.
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import os
 import secrets
 import threading
 import time
-from functools import cache
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -42,15 +40,6 @@ SEED = (
 )
 
 
-@cache
-def conversation_handler():
-    """Keep the optional conversation fixture independent of the CRUD application."""
-    spec = importlib.util.spec_from_file_location("ticket_desk_conversation", WEB.parent / "conversation.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.handle
-
-
 class State:
     """All mutable demo data behind one lock."""
 
@@ -66,8 +55,6 @@ class State:
     def reset(self) -> None:
         with self.lock:
             self.sessions.clear()
-            self.conversations = {}
-            self.chat_config = {}
             self.bug = False
             self.tickets = []
             self.next_id = 1001
@@ -256,8 +243,6 @@ class Handler(BaseHTTPRequestHandler):
             state.logout(self.token())
             expired = f"{COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
             return self.send_json(200, {"ok": True}, {"Set-Cookie": expired})
-        if path.startswith("/api/chat") and conversation_handler()(self, path, query):
-            return None
         return self._ticket_api(path, query, user, method, state)
 
     def _ticket_api(self, path: str, query: dict, user: dict, method: str, state: State) -> None:

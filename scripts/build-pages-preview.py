@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
 ORIGIN = "http://127.0.0.1:8787"
 PAGES = {"runs?view=results": "results", **{name: name for name in (
-    "dashboard", "cases", "native-assets", "conversations", "schedules",
+    "dashboard", "cases", "schedules",
     "project-materials", "load-tests", "diagnostics", "data")}}
 
 def seed(root: Path) -> dict:
@@ -269,7 +269,6 @@ def project_fixtures(project: dict, read, file, report_files) -> None:
     pid = quote(project["id"], safe="")
     source = "/projects/" + pid
     for path in (source, source + "/folders", "/case-definitions/" + pid,
-                 "/assets/" + pid, "/assets/" + pid + "?all=1", "/conversations/" + pid,
                  "/case-plans/" + pid + "/deliveries",
                  source + "/knowledge"):
         read(path)
@@ -307,7 +306,7 @@ def fixtures(client: TestClient) -> dict:
 
     for path in ("/status", "/state-revision", "/settings", "/data/status", "/summary", "/dashboard",
                  "/dashboard?current=true", "/projects", "/cases", "/runs", "/runs?limit=1&status=active",
-                 "/results", "/tasks", "/engines", "/secrets", "/load-tests", "/load-tests/options",
+                 "/results", "/tasks", "/secrets", "/load-tests", "/load-tests/options",
                  "/project-materials"):
         read(path)
     for task in data["/tasks"]:
@@ -359,8 +358,7 @@ def render(root: Path, pages: dict, observed: dict | None) -> None:
     template = (ROOT / "skills/autoskill/app/ui/index.html").read_text(encoding="utf-8")
     template = template.replace('<html ', '<html data-role="center" ', 1)
     template = template.replace('href="/css/', 'href="../skills/autoskill/app/ui/css/')
-    importmap = json.dumps({"imports": {"../skills/autoskill/app/ui/js/pages/data.js": "./data-page.js",
-                                         "../skills/autoskill/app/ui/js/pages/project-materials.js": "./materials-page.js"}}, separators=(",", ":"))
+    importmap = json.dumps({"imports": {"../skills/autoskill/app/ui/js/pages/data.js": "./data-page.js"}}, separators=(",", ":"))
     digest = base64.b64encode(hashlib.sha256(importmap.encode()).digest()).decode()
     policy = ("default-src 'self'; script-src 'self' 'sha256-" + digest + "'; style-src 'self' 'unsafe-inline'; "
               "img-src 'self' data: blob:; connect-src 'self' blob: data:; object-src 'none'; base-uri 'none'")

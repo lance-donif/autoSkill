@@ -1,7 +1,6 @@
 // Map host gestures to existing application services; business state remains in Python.
-export const READ_RESOURCES = ['context', 'judge', 'judge.read', 'run', 'report', 'operation'];
-export const TASK_OPERATIONS = ['binding.put', 'binding.select', 'judge.next', 'judge.submit', 'judge.heartbeat',
-  'judge.release', 'run.start', 'run.cancel', 'report.retry'];
+export const READ_RESOURCES = ['context', 'run', 'report', 'operation'];
+export const TASK_OPERATIONS = ['binding.put', 'binding.select', 'run.start', 'run.cancel', 'report.retry'];
 
 export function problem(code, message) {
   return Object.assign(new Error(message), { code });
@@ -35,9 +34,7 @@ const pick = (query, fields) => Object.fromEntries(fields.filter((field) => quer
 export function readRoute(resource, query, binding) {
   const pages = pick(query, ['limit', 'cursor', 'all', 'case']);
   const routes = {
-    judge: () => '/api/judgements/' + encoded(query, binding, 'judge_id'),
-    'judge.read': () => queryPath('/api/judgements/' + encoded(query, binding, 'judge_id') + '/read', pick(query, ['offset', 'length'])),
-    run: () => queryPath('/api/native-runs/' + encoded(query, binding, 'run_id'), pages),
+    run: () => queryPath('/api/runs/' + encoded(query, binding, 'run_id'), pages),
     report: () => '/api/task-reports/' + encoded(query, binding, 'report_id'),
   };
   if (!routes[resource]) throw problem('validation_error', '没有这个读取资源');
@@ -52,14 +49,12 @@ export function taskRoute(operation, payload, identity, requestId) {
   }
   if (operation === 'run.start') {
     const request = Object.fromEntries(Object.entries(object(payload.request ?? payload)).filter(([key]) => !['task_session_id', 'binding_token', 'binding_id'].includes(key)));
-    const host = request.family === 'native' ? { host: 'dsh', host_session_id: identity.host_session_id } : {};
+    if (request.family !== 'replay') throw problem('validation_error', '执行请求需要 family: replay');
     return { path: '/api/execution-requests', body: { scope: JSON.stringify(['dsh', identity.host_session_id]), idempotency_key: requestId,
-      request: { ...request, project_id: request.project_id ?? identity.project_id, session_id: identity.task_session_id, ...host } } };
+      request: { ...request, project_id: request.project_id ?? identity.project_id, session_id: identity.task_session_id } } };
   }
   if (operation === 'run.cancel') return { path: '/api/runs/' + encoded(payload, identity, 'run_id') + '/cancel', body: {} };
   if (operation === 'report.retry') return { path: '/api/task-reports/' + encoded(payload, identity, 'report_id') + '/retry', body: {} };
-  if (operation === 'judge.next') return { path: '/api/judgements/next', body };
-  if (operation.startsWith('judge.')) return { path: '/api/judgements/' + encoded(payload, identity, 'judge_id') + '/' + operation.split('.')[1], body };
   throw problem('validation_error', '没有这个任务操作');
 }
 
@@ -84,11 +79,8 @@ export function resultIdentity(identity, data) {
 }
 
 export function receiptQuery(saved) {
-  const { operation, identity, payload, request_id: key } = saved;
+  const { operation, identity, request_id: key } = saved;
   const base = { host: 'dsh', host_session_id: identity.host_session_id, key };
   if (operation.startsWith('binding.')) return { ...base, kind: 'binding' };
-  if (operation === 'judge.next') return { ...base, kind: 'judge', scope: 'judge-claim:' + (payload.owner || identity.task_session_id || 'local') };
-  if (operation.startsWith('judge.')) return { ...base, kind: 'judge',
-    scope: (operation === 'judge.submit' ? 'judge-submit:' : 'judge-control:') + target(payload, identity, 'judge_id') };
   return null;
 }

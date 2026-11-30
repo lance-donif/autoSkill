@@ -506,7 +506,7 @@ def start(project_id: str, login: bool = True, as_login: bool = False, url: str 
             raise RecordError("上次录制尚未就绪。请先用 record status 核对前置回执和现场，避免重复操作")
         if _page_state()["url"].startswith(WEB):
             raise RecordError("已有进行中的录制；运行 autoskill browser snapshot 接续当前浏览器；完成后再运行 record stop")
-        previous["conversation_evidence"] = capture.stop(previous.get("network_capture"))
+        previous["network_evidence"] = capture.stop(previous.get("network_capture"))
         retained = _retain_recording(previous)
         _file().unlink(missing_ok=True)
         notes.append(f"上次录制的浏览器已关闭；原 {len(previous['steps'])} 步和网络来源已保留：{retained}")
@@ -613,7 +613,7 @@ def cancel() -> dict:
     finally:
         agent.call(session_name(), ["close"], check=False, timeout=30)
     existed = _file().is_file()
-    retained = _retain_recording({**rec, "conversation_evidence": evidence}) if rec and evidence.get("error") else None
+    retained = _retain_recording({**rec, "network_evidence": evidence}) if rec and evidence.get("error") else None
     _file().unlink(missing_ok=True)
     if not retained:
         capture.discard(handle, recording_dir())
@@ -961,8 +961,9 @@ def _plan_design(rec: dict, plan_case: str | None) -> str | None:
 
 def stop(title: str, module: str = "", category: str = "", plan_case: str | None = None) -> dict:
     """Retain recording candidates, then validate them through the existing execution queue."""
-    from .. import candidate_publication, conversation_capture, plan, runner, task_reports
+    from .. import candidate_publication, plan, runner, task_reports
     from . import compile as compiler
+    from . import network_evidence
 
     rec = current()
     if not (title or "").strip():
@@ -973,21 +974,21 @@ def stop(title: str, module: str = "", category: str = "", plan_case: str | None
     har_file, state_file = recording_dir() / "recording.har", recording_dir() / "recording-state.json"
     har, state, captures = {"log": {"entries": []}}, None, None
     try:
-        rec["conversation_evidence"] = capture.stop(rec.get("network_capture"))
+        rec["network_evidence"] = capture.stop(rec.get("network_capture"))
         _save(rec)
         agent.call(session_name(), ["network", "har", "stop", str(har_file)], check=False)
         if har_file.is_file():
             har = json.loads(har_file.read_text(encoding="utf-8", errors="replace"))
         if agent.call(session_name(), ["state", "save", str(state_file)], check=False) is not None and state_file.is_file():
             state = json.loads(state_file.read_text(encoding="utf-8"))
-        captures = conversation_capture.capture(rec["project_id"], rec, har, source_har=har_file.read_bytes() if har_file.is_file() else None)
+        captures = network_evidence.capture(rec["project_id"], rec, har, source_har=har_file.read_bytes() if har_file.is_file() else None)
     finally:
         agent.call(session_name(), ["close"], check=False, timeout=30)
         if captures is not None:
             har_file.unlink(missing_ok=True)  # remove the temporary HAR only after the durable source evidence exists
         state_file.unlink(missing_ok=True)
     with project_lock(rec["project_id"]):
-        replay_source = conversation_capture.compiler_source(har, rec.get("conversation_evidence"))
+        replay_source = network_evidence.compiler_source(har, rec.get("network_evidence"))
         summary = compiler.build(rec["project_id"], rec, replay_source, state, title.strip(), module, category)
         candidate_publication.stage(rec["project_id"], summary["candidates"], summary["candidate_auth"],
                                     summary["candidate_source"], candidate_id=summary["candidate_id"])
@@ -998,16 +999,16 @@ def stop(title: str, module: str = "", category: str = "", plan_case: str | None
                                                   candidate_id=summary["candidate_id"])
         elif design_note:
             summary["plan"] = {"case": plan_case, "error": design_note}
-    if rec.get("conversation_evidence", {}).get("error"):
+    if rec.get("network_evidence", {}).get("error"):
         retained = _retain_recording(rec)
-        summary["network_capture"] = {"available": rec["conversation_evidence"].get("available", False),
-                                      "error": rec["conversation_evidence"]["error"], "retained_recording": retained}
-        summary.setdefault("notes", []).append(rec["conversation_evidence"]["error"] + "；原录制保留在 " + retained)
+        summary["network_capture"] = {"available": rec["network_evidence"].get("available", False),
+                                      "error": rec["network_evidence"]["error"], "retained_recording": retained}
+        summary.setdefault("notes", []).append(rec["network_evidence"]["error"] + "；原录制保留在 " + retained)
     else:
         capture.discard(rec.get("network_capture"), recording_dir())
     _file().unlink(missing_ok=True)
     summary["project"] = rec["project_id"]
-    summary["conversation_captures"] = captures
+    summary["network_capture"] = {**captures, **summary.get("network_capture", {})}
     if design_note:
         summary.setdefault("notes", []).append(design_note)
     summary.update(candidate_publication.queue(summary["candidate_id"], headed=rec.get("headed", paths.headed())))

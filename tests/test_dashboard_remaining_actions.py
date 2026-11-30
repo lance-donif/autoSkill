@@ -2,11 +2,9 @@
 import contextlib
 import hashlib
 import io
-import json
-import threading
 import time
 import zipfile
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -15,7 +13,7 @@ from playwright.sync_api import expect
 from test_data_dashboard import DataServer
 from test_load_dashboard import DashboardWorkspace
 
-from autoskill import builder, db, execution_inputs, native_assets, project_materials, projects, runtime_identity
+from autoskill import builder, execution_inputs, project_materials, projects
 
 
 class CancelTarget(BaseHTTPRequestHandler):
@@ -255,54 +253,6 @@ class RemainingDashboardActionsTests(DashboardWorkspace):
         self.assertEqual(imported_knowledge.read_text(), "导入后新增的本机规则不得覆盖。")
         self.assertEqual(consumer.api("/projects")[0]["cases"]["total"], 5)
         self.assertFalse(list((consumer.root / ".local/share-imports").glob("*.zip")))
-
-    def test_native_cancellation_preserves_completed_case_and_unfinished_denominator(self):
-        target = ThreadingHTTPServer(("127.0.0.1", 0), CancelTarget)
-        target.completed, target.slow_started, target.release = threading.Event(), threading.Event(), threading.Event()
-        threading.Thread(target=target.serve_forever, daemon=True).start()
-        self.addCleanup(target.server_close)
-        self.addCleanup(target.shutdown)
-        self.addCleanup(target.release.set)
-        source = self.folder / "cancel-spec.json"
-        fast = f"http://127.0.0.1:{target.server_port}/fast"
-        slow = f"http://127.0.0.1:{target.server_port}/slow"
-        source.write_text(json.dumps({"endpoint": {"protocol": "http", "url": fast, "answer_pointer": "/answer"},
-            "samples": [{"id": "completed", "title": "已经完成的对话", "question": "first", "expected": "done"},
-                        {"id": "interrupted", "title": "取消中的对话", "question": "second", "expected": "done", "endpoint": {"url": slow}},
-                        {"id": "not-started", "title": "尚未执行的对话", "question": "third", "expected": "done"}],
-            "load": {"concurrency": 1, "iterations": 1}}), encoding="utf-8")
-        asset = native_assets.import_asset(self.pid, str(source), "ai-eval", name="可取消原生对话")
-        started = self.client.post("/api/native-runs", json={"project_id": self.pid, "asset_id": asset["id"]})
-        self.assertEqual(started.status_code, 200, started.text)
-        run_id = started.json()["id"]
-        self.addCleanup(lambda: self.client.post("/api/native-runs/" + run_id + "/cancel", json={}))
-        self.open("native-runs/" + run_id)
-        self.assertTrue(target.completed.wait(timeout=10), "The first native conversation never reached the real service")
-        self.assertTrue(target.slow_started.wait(timeout=10), "The second native conversation never reached the blocking service")
-        owner = db.one("SELECT pid,owner_identity FROM runs WHERE id = ?", (run_id,))
-        self.assertTrue(runtime_identity.owns(owner["pid"], owner["owner_identity"]))
-        expect(self.page.get_by_role("button", name="取消运行", exact=True)).to_have_count(0)
-        cancelled = self.client.post(f"/api/native-runs/{run_id}/cancel", json={})
-        self.assertEqual(cancelled.status_code, 200, cancelled.text)
-        run = self.wait_run(run_id, "native-runs")
-        self.assertEqual(run["status"], "Cancelled", run)
-        deadline = time.monotonic() + 10
-        while runtime_identity.owns(owner["pid"], owner["owner_identity"]) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertFalse(runtime_identity.owns(owner["pid"], owner["owner_identity"]))
-        self.assertEqual(run["outcome"]["metrics"]["planned_cases"], 3)
-        self.assertEqual(run["outcome"]["metrics"]["quality_passed"], 1)
-        self.assertLess(run["outcome"]["metrics"]["completed_cases"], 3)
-        completed = [item for item in run["results"] if item["case_id"] == "completed:1"]
-        self.assertEqual(len(completed), 1)
-        self.assertEqual((completed[0]["status"], completed[0]["detail"]["business_status"]), ("Pass", "Pass"))
-        self.assertEqual(completed[0]["detail"]["turns"][0]["answer"], "done")
-        self.assertFalse(any(item["case_id"] == "not-started:1" for item in run["results"]))
-        expect(self.page.locator("#view section .status").first).to_have_text("不通过", timeout=15000)
-        self.page.reload()
-        expect(self.page.get_by_role("button", name="取消运行", exact=True)).to_have_count(0)
-        expect(self.page.locator(".result-head").filter(has_text="已经完成的对话")).to_be_visible()
-        self.evidence("remaining-native-cancel.png")
 
     def test_project_folder_downloads_and_self_contained_html_open_offline_with_embedded_screenshot(self):
         folder = self.create_folder("离线报告目录")

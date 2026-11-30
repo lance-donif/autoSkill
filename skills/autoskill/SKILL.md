@@ -1,6 +1,6 @@
 ---
 name: autoskill
-description: 在 DSH/AI 对话中一次完成测试：先交付完整14列用例Excel，按表实际执行并回填，只有真实通过的UI/API候选才发布为可复用案例；失败留在Excel、报告与证据。自动化测试与持续需求维护。宿主 AI 拆解需求、补齐遗漏、关联用例并维护变更；页面实操录制后用 Playwright/HTTP 回放，保留原生 Selenium、Postman 和 Apifox 资产；AI 问数按一条多轮用例验证答案、反问与流式负载。设计表、执行证据和定时任务可在仪表盘查看。用户提到系统测试、需求用例、遗漏审查、变更维护、回归、接口测试、原生测试导入、AI 对话评估、问数压测、定时巡检或 autoSkill 时使用。
+description: 在 DSH/AI 对话中一次完成测试：先交付完整14列用例Excel，按表实际执行并回填，只有真实通过的UI/API候选才发布为可复用案例；失败留在Excel、报告与证据。自动化测试与持续需求维护。宿主 AI 拆解需求、补齐遗漏、关联用例并维护变更；页面实操录制后用 Playwright/HTTP 回放，可导出独立测试脚本。设计表、执行证据和定时任务可在仪表盘查看。用户提到系统测试、需求用例、遗漏审查、变更维护、回归、接口测试、接口压测、定时巡检或 autoSkill 时使用。
 ---
 
 # autoSkill
@@ -93,23 +93,11 @@ autoskill --session "库存任务-乙" browser snapshot
 
 不指定会话时沿用原来的默认录制，已有命令仍可直接使用。不要让不同 AI 任务共用一个会话标识，也不要依靠给整个 DSH 服务设置同一个 `AUTOSKILL_SESSION` 来区分任务。
 
-## 复用已有测试与 AI 问数
-
-已有 Selenium 项目和 Postman/Apifox 集合可用 `asset import` 保留原资产和入口，先用 `engine probe` 查实际运行能力，再 `native run`。入口是 JSON `argv` 数组，不拼 shell 命令。导出过某种格式不代表本机已安装它的执行器。
-
-AI 问数默认顺序是：**页面真实体验一遍对话 → 保存录制捕获或导入 cURL/HAR → 映射并复现多轮接口 → 验证答案与对话行为 → 再做负载测试**。`conversation import` 只解析 cURL，不执行 shell；`conversation show` 查看捕获；`conversation build --file <映射.json>` 设置问题、答案、会话字段和独立预期。未知字段保留为未知，读取真实请求/响应后明确映射，不从被测系统答案反推正确答案。
-
-**多轮对话是一条用例**：一个 sample 内的 `turns` 共享独立会话、history、Cookie/会话标识；不同样本及并发虚拟会话隔离。每轮都保存问题、回答、断言和延迟，中途失败不能被最后一轮成功覆盖。
-
-`native run` 默认异步，返回 run_id 和队列驱动状态；持续 `native status`，同时循环 `judge next`。领取宿主判定后，依据原提示词、对话历史和独立事实，判断答案是否符合要求、反问是否必要且相关、是否已经回答过，并决定 finish/continue/reply。用 `judge submit --file <判定.json>` 保存简要依据及下一轮回复。不要为这种运行使用 `native run --wait`，否则唯一宿主会被等待占住。HTTP 200、页面出现文本、进入队列或指令送达宿主都不是业务通过。
-
-用 `schedule` 配置定时回放和原生执行。需要宿主判定的运行沿用宿主模型配置，并保留待判定状态。
-
 ## 程序更新与数据保留
 
 所有 autoSkill 数据统一保存在程序之外的一个数据文件夹。先用 `autoskill data status` 确认正在使用的路径；默认是 Windows `%USERPROFILE%\autoSkill-data`、Linux/UOS `$HOME/autoSkill-data`。升级只替换程序文件并重新加载宿主插件，继续选择同一个数据文件夹，不执行升级脚本。
 
-旧版数据首次迁入可用数据管理界面，或 `autoskill data import <旧数据目录或ZIP> --target <空数据目录>`；保留原目录，核验导入回执和实际用例/历史后选择目标目录并重启。数据导入完成不等于新目录已启用。后续更换程序无需再次迁移。分享完整数据用 `autoskill data export --out <ZIP>`，或停止写入后压缩整个数据文件夹（包括 `.local` 和 `data-root.json`）；仅 `pack` 项目分享不含运行历史。按需阅读 [数据保留流程](references/workflow/data.md)。
+旧版数据首次迁入可用数据管理界面，或 `autoskill data import <旧数据目录或ZIP> --target <空数据目录>`；保留原目录，核验导入回执和实际用例/历史后选择目标目录并重启。数据导入完成不等于新目录已启用。后续更换程序无需再次迁移。分享完整数据用 `autoskill data export --out <ZIP>`，或停止写入后压缩整个数据文件夹（包括 `.local` 和 `data-root.json`）；仅 `pack` 项目分享不含运行历史。
 
 ## 在受限沙箱里运行时
 
@@ -227,7 +215,7 @@ Linux 部署用 `AUTOSKILL_SYNC_DIR` 收集开发同步来的通过状态用例�
 
 ## 回放、导出、分享
 
-执行已有用例用 `run <项目> --case <用例编号>`，目标步骤全部完成、已配置检查通过且执行记录完整时，用例结果为通过。未配置业务断言时，按步骤执行结果判定。目标开始前取消或受阻记为未执行，开始后中断、检查失败或执行证据缺失记为失败。切换引擎或导出 Postman、独立脚本及项目包时查看[回放与导出命令](references/replay-and-assets.md#回放导出分享)。
+执行已有用例用 `run <项目> --case <用例编号>`，目标步骤全部完成、已配置检查通过且执行记录完整时，用例结果为通过。未配置业务断言时，按步骤执行结果判定。目标开始前取消或受阻记为未执行，开始后中断、检查失败或执行证据缺失记为失败。导出 Postman、独立脚本及项目包时查看[回放与导出命令](references/replay-and-assets.md#回放导出分享)。
 
 ### 删除用例与执行记录
 

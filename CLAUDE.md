@@ -58,7 +58,7 @@ PRs, `main` pushes, and manual dispatches run `.github/workflows/lint.yml` (`ruf
 - `recorder/session.py` drives `agent-browser`; `--session` or `AUTOSKILL_SESSION` isolates browser windows and recordings. `record start --reuse` replays a fixed UI prerequisite before capturing new steps. `recorder/capture.py` keeps raw CDP/HAR payloads for conversation assets (`conversation build`).
 - `core/store.py` validates cases against `references/case.schema.json`. Adding an IR action or assertion requires updating `replay/ir.py`, `replay/ui.py`, drivers, `replay/codegen.py`, `recorder/session.py`, and `SKILL.md`.
 - `runner.py` & `execution_inputs.py` freeze definitions, dependencies, environment inputs, and engine identity at enqueue. `replay/ui.py` and `replay/api.py` execute UI (Playwright) and HTTP steps; `codegen.py` embeds shared locator/context/assertion logic plus `MISSING_VARIABLE` / `_require_resolved` for standalone scripts.
-- `native_assets.py` & `native_run.py` manage Selenium pytest/unittest, Postman/Newman, Apifox, Locust load/pressure runs, and `ai_eval` multi-turn/audio tests (with `dialogue_judge.py` host judging). Missing third-party CLIs report `Blocked`.
+- `load_testing.py` runs Locust performance and pressure tests. Dashboard replay uses Playwright and the standalone exporter supports Playwright and Selenium scripts.
 
 ### Environments, platform accounts, queueing & variables
 - `project_catalog.py` persists project metadata, configuration and login definitions in `.local/autoskill.db`. Startup imports the original `project.json`, `qa-config.json` and `auth.json` once. Project folders and share packs retain those filenames for export. Environments use `login_required` to decide whether account login applies.

@@ -11,16 +11,13 @@ const PAGES = {
   cases: () => import('./pages/cases.js'),
   'load-tests': () => import('./pages/load-tests.js'),
   'project-materials': () => import('./pages/project-materials.js'),
-  'native-assets': () => import('./pages/native-assets.js'),
-  'native-runs': () => import('./pages/native-runs.js'),
   'case-plans': () => import('./pages/case-plans.js'),
-  conversations: () => import('./pages/conversations.js'),
   diagnostics: () => import('./pages/diagnostics.js'),
   runs: () => import('./pages/runs.js'),
   schedules: () => import('./pages/schedules.js'),
   data: () => import('./pages/data.js'),
 };
-const EVENT_VIEWS = new Set(['dashboard', 'cases', 'runs', 'case-plans', 'schedules', 'load-tests', 'native-runs', 'project-materials', 'data']);
+const EVENT_VIEWS = new Set(['dashboard', 'cases', 'runs', 'case-plans', 'schedules', 'load-tests', 'project-materials', 'data']);
 const view = document.getElementById('view');
 const loadingText = '正在加载页面…';
 // Keep the announcement outside the busy view so assistive technology can announce it immediately.

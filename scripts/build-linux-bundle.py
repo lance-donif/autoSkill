@@ -98,7 +98,7 @@ def build(assets: Path, output: Path, arch: str) -> dict:
     # Import-only assembly checks; no website access, browser regression or UOS acceptance claim.
     environment = {**os.environ, "PYTHONPATH": str(package / "app"), "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1",
                    "LOCUST_SKIP_MONKEY_PATCH": "1"}
-    imports = ("import autoskill, playwright, cryptography, httpx, starlette, uvicorn, "
+    imports = ("import autoskill, playwright, httpx, starlette, uvicorn, "
                "openpyxl, jsonschema, locust, numpy, PIL, onnxruntime, python_multipart")
     subprocess.run([str(vendor / "python/bin/python3"), "-c", imports], check=True, env=environment, cwd=output)
     common.plugin_check(output)

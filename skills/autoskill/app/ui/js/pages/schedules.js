@@ -5,7 +5,6 @@ import { projectIndex } from '../shell.js';
 import { ensurePreferences } from '../preferences.js';
 import { h, replace, api, deleteSelection, scope, scopeQuery, go, href, route, attempt, toast, fmtTime, fmtUntil, ENGINE, refresh } from '../core.js';
 import { drawer, closeOverlay, confirm, menuItem, moreMenu, preferredHeaded } from '../ui.js';
-import { targetEditor } from '../schedule-target.js';
 import { activeState, stateResults } from '../status-view.js';
 
 const DAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
@@ -33,7 +32,7 @@ async function setEnabled(event, task) {
 async function runNow(event, task) {
   event.stopPropagation();
   const run = await attempt(() => api(`/tasks/${task.id}/run`, { method: 'POST', body: {} }), event.currentTarget);
-  if (run) go((task.kind === 'native' ? 'native-runs/' : 'runs/') + run.id);
+  if (run) go('runs/' + run.id);
 }
 
 async function removeTask(task) {
@@ -106,7 +105,6 @@ export class View extends Component {
 }
 
 function taskDescription(task) {
-  if (task.kind === 'native') return `${task.project_name} · 原生资产 ${task.asset_id}`;
   if (task.kind === 'maintenance') return `${task.project_name} · 旧工作流任务已停用`;
   const headed = task.headed ?? task.effective_headed ?? preferredHeaded();
   const context = [task.environment_name, task.account_label].filter(Boolean);
@@ -214,12 +212,8 @@ async function editor(task, done, projects) {
   const replayFields = h('div', { class: 'stack' },
     contextEditor.node,
     h('div', { class: 'field' }, h('span', { class: 'label' }, '执行哪些用例'),
-      h('label', { class: 'row', for: 'tk-all' }, allCases, '全部用例（以后新增的用例也会包含）'), caseBox,
-      h('span', { class: 'hint' }, '前置用例（如登录）会自动先执行，不需要单独选。')),
-    h('div', { class: 'field' }, h('label', { class: 'row', for: 'tk-headed' }, headed, '显示浏览器窗口'),
-      h('span', { class: 'hint' }, '此任务单独保存这个选择，立即运行、定时执行和重启后都沿用。')));
-  const target = targetEditor(task, project, (value) => { replayFields.hidden = value !== 'replay'; });
-  replayFields.hidden = target.kind() !== 'replay';
+      h('label', { class: 'row', for: 'tk-all' }, allCases, '全部用例'), caseBox),
+    h('div', { class: 'field' }, h('label', { class: 'row', for: 'tk-headed' }, headed, '显示浏览器窗口')));
 
   function paintRule() {
     replace(kind, [['daily', '每天'], ['weekly', '每周'], ['interval', '固定间隔'], ['at', '仅一次']].map(([value, label]) => h('button', {
@@ -263,14 +257,11 @@ async function editor(task, done, projects) {
   allCases.addEventListener('change', paintCases);
 
   function buildTaskBody() {
-    const selected = target.read();
-    const isReplay = selected.kind === 'replay';
     return {
-      title: title.value, project_id: project.value, ...selected,
-      engine: isReplay ? 'playwright' : 'native',
-      case_ids: isReplay && !allCases.checked ? [...picked] : [],
+      title: title.value, project_id: project.value,
+      case_ids: allCases.checked ? [] : [...picked],
       headed: headed.checked,
-      ...(isReplay ? contextEditor.values() : {}),
+      ...contextEditor.values(),
       ...ruleChange(current, initialRule),
       ...(task ? { expected_revision: task.revision } : {}),
     };
@@ -279,7 +270,7 @@ async function editor(task, done, projects) {
   const save = h('button', { class: 'btn primary' }, task ? '保存' : '创建任务');
   save.addEventListener('click', async () => {
     error.hidden = true;
-    if (target.kind() === 'replay' && !allCases.checked && !picked.size) { error.textContent = '请至少选择一条用例，或勾选「全部用例」'; error.hidden = false; return; }
+    if (!allCases.checked && !picked.size) { error.textContent = '请至少选择一条用例，或勾选「全部用例」'; error.hidden = false; return; }
     try {
       const body = buildTaskBody();
       save.disabled = true;
@@ -296,7 +287,6 @@ async function editor(task, done, projects) {
     body: [
       h('div', { class: 'field' }, h('label', { for: 'tk-title' }, '任务名称'), title),
       h('div', { class: 'field' }, h('label', { for: 'tk-project' }, '项目'), project),
-      target.node,
       h('div', { class: 'field' }, h('span', { class: 'label' }, '什么时候执行'), kind, detail),
       replayFields,
       error,

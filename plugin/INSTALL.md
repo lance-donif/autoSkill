@@ -66,7 +66,7 @@ autoskill\autoskill.cmd doctor --launch   真实启动一次浏览器
     testcases\          用例原文件及设计用例表
     knowledge\          知识库原文件
     reports\            新任务Excel、简报、Bug清单与冻结快照
-    domain\             来源、工作流、原生资产的完整版本
+    domain\             录制来源的完整版本
   .local\               本机运行索引、凭据、登录态、执行证据及设置
 ```
 

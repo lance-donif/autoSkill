@@ -76,25 +76,6 @@ class FullPackCredentialsTests(unittest.TestCase):
                     self.assertEqual(projects.get("account")["missing_secrets"], [])
                 self.assertEqual(paths.workspace(), original_workspace)
 
-    def test_readable_legacy_stores_are_exported_as_portable_plain_json(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            self.fixture(root, "external")
-            (paths.local() / "credentials.json").unlink()
-            (paths.local() / "secrets.json").write_text(json.dumps({"STORED_PASSWORD": "sealed-credential"}), encoding="utf-8")
-            (paths.local() / "sessions/account.json").write_text(json.dumps({"sealed": "sealed-login"}), encoding="utf-8")
-            saved = {"variables": {"token": "synthetic-legacy-token"}}
-            unsealed = {"sealed-credential": "synthetic-legacy-password", "sealed-login": json.dumps(saved)}
-            with patch.object(secrets, "unseal", side_effect=unsealed.__getitem__):
-                result = share.pack_full(str(root / "full.zip"))
-            with zipfile.ZipFile(result["file"]) as archive:
-                credentials = json.loads(archive.read("autoskill/workspace/.local/credentials.json"))
-                login = json.loads(archive.read("autoskill/workspace/.local/sessions/account.json"))
-                self.assertFalse(any(name.endswith(("secrets.json", "encryption.key")) for name in archive.namelist()))
-            self.assertEqual(credentials["STORED_PASSWORD"], "synthetic-legacy-password")
-            self.assertEqual(login, saved)
-            self.assertNotIn("synthetic-", json.dumps(result))
-
     def test_ordinary_pack_still_omits_credentials_and_saved_logins(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "skills/autoskill/app"
 sys.path.insert(0, str(APP))
 
-from autoskill import builder, data_refs, data_runtime, data_transfer, db, dialogue_judge, execution_inputs, projects, runner, runtime_identity
+from autoskill import builder, data_refs, data_runtime, data_transfer, db, execution_inputs, projects, runner, runtime_identity
 from autoskill.server import jobs, scheduler
 
 CRASH = """
@@ -99,19 +99,13 @@ class RelocationTests(unittest.TestCase):
     def fixture(self):
         task = self.task()
         delivery = {"id": "delivery-old", "task_id": task["id"], "occurrence_id": "occurrence-old", "host": "dsh",
-                    "payload": {"judge_id": "judge-old", "parameters": {"host_session_id": "old-host-session"}},
+                    "payload": {"parameters": {"host_session_id": "old-host-session"}},
                     "created_at": db.now(), "updated_at": db.now()}
         db.insert("host_outbox", delivery)
         claim = scheduler.claim_delivery(delivery["id"], "old-owner")
         run = {"id": db.new_id("run"), "project_id": self.project, "engine": "http", "status": "Running", "total": 2,
                "done": 1, "failed": 1, "pid": 99999999, "created_at": db.now(), "reason": "retained partial failure"}
         db.insert("runs", run)
-        dialogue_judge.init()
-        db.insert("dialogue_judgements", {"id": "judge-old", "run_id": run["id"], "case_id": "case-old", "turn": 1, "input_hash": "original-hash",
-                                         "frozen_input": {"answer": "original"}, "state": "leased", "attempt_id": "judge-attempt-old", "created_at": db.now()})
-        db.insert("dialogue_judge_attempts", {"id": "judge-attempt-old", "judge_id": "judge-old", "generation": 1, "owner": "old-host",
-                                             "lease_token": "old-judge-token", "lease_until": (self.now + datetime.timedelta(hours=1)).isoformat(),
-                                             "state": "leased", "created_at": db.now()})
         runtime = {"service.json": b'{"pid":99999999}', "host-deliveries/dsh/delivery.json": b'{"state":"prepared","session_id":"old-host-session"}'}
         for name, data in runtime.items():
             file = self.root / ".local" / name
@@ -128,14 +122,11 @@ class RelocationTests(unittest.TestCase):
         original = event["original_rows"]
         self.assertEqual(original["runs"][0]["status"], "Running")
         self.assertEqual(original["host_outbox"][0]["token"], claim["token"])
-        self.assertEqual(original["dialogue_judgements"][0]["frozen_input"], json.dumps({"answer": "original"}))
-        self.assertEqual(original["dialogue_judge_attempts"][0]["lease_token"], "old-judge-token")
         current = scheduler.get(task["id"])
         self.assertEqual((current["enabled"], current["next_due"], current["revision"]), (True, task["next_due"], task["revision"] + 1))
         self.assertEqual(current["host_session_id"], "")
         migrated = db.one("SELECT * FROM runs WHERE id=?", (run["id"],))
         self.assertEqual((migrated["status"], migrated["failed"], migrated["done"]), ("Fail", 1, 1))
-        self.assertEqual(db.one("SELECT state FROM dialogue_judgements WHERE id='judge-old'")["state"], "cancelled")
         for item in event["runtime_files"]:
             name = item["source"].removeprefix(".local/")
             for original_name, content in runtime.items():

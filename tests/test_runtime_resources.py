@@ -19,7 +19,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills/autoskill/app"))
 
-from autoskill import db, locking, maintenance, paths, runner, runtime_identity, secrets, sync_import, task_state
+from autoskill import db, locking, maintenance, paths, runner, runtime_identity, sync_import, task_state
 from autoskill.server.jobs import Worker
 
 
@@ -90,12 +90,11 @@ class RuntimeResources(unittest.TestCase):
 
         self.assert_stable(query, rounds=1000)
 
-    @unittest.skipUnless(os.name == "nt", "requires real DPAPI and Windows process handles")
-    def test_legacy_dpapi_and_process_queries_use_stable_bindings(self):
+    @unittest.skipUnless(os.name == "nt", "requires Windows process handles")
+    def test_process_queries_use_stable_windows_bindings(self):
         from autoskill.engines.process_job import ProcessJob
 
         def operation():
-            self.assertEqual(secrets.unseal(secrets.seal("示例凭据")), "示例凭据")
             self.assertTrue(runner.process_alive(os.getpid()))
             self.assertIsNotNone(runtime_identity.process_birth(os.getpid()))
             job = ProcessJob()
@@ -133,7 +132,7 @@ class RuntimeResources(unittest.TestCase):
             pass
 
     def test_dashboard_idle_does_not_import_feature_dependencies(self):
-        roots = ["onnxruntime", "numpy", "PIL", "playwright", "selenium", "locust", "openpyxl", "jsonschema", "cryptography", "httpx"]
+        roots = ["onnxruntime", "numpy", "PIL", "playwright", "locust", "openpyxl", "jsonschema", "httpx"]
         check = ("import sys; from autoskill.server.app import create_app; create_app(start_worker=False); "
                  f"loaded = set({roots!r}) & set(sys.modules); assert not loaded, sorted(loaded)")
         subprocess.run([sys.executable, "-c", check], env=paths.child_env(), cwd=paths.APP, check=True, timeout=15)

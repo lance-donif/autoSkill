@@ -60,86 +60,6 @@ def _reader_commands(sub) -> None:
     failure.add_argument("--case", required=True, dest="case_id")
 
 
-def _asset_commands(sub) -> None:
-    assets = sub.add_parser("asset", help="导入与查看原生测试资产").add_subparsers(dest="action", required=True)
-    importer = assets.add_parser("import")
-    importer.add_argument("project")
-    importer.add_argument("--source", help="原生目录或文件，相对调用目录")
-    importer.add_argument("--engine")
-    importer.add_argument("--name", default="")
-    importer.add_argument("--file", help="可选 JSON：source、engine、name、argv 数组、cwd 等")
-    listing = assets.add_parser("list")
-    listing.add_argument("project")
-    _page_options(listing)
-    show = assets.add_parser("show")
-    show.add_argument("project")
-    show.add_argument("asset")
-    show.add_argument("--head")
-    engines = sub.add_parser("engine", help="执行适配器与实际安装能力").add_subparsers(dest="action", required=True)
-    engines.add_parser("list")
-    engines.add_parser("probe").add_argument("engine", nargs="?")
-    native = sub.add_parser("native", help="运行原生测试资产并读取实际结果").add_subparsers(dest="action", required=True)
-    run = native.add_parser("run")
-    run.add_argument("project")
-    run.add_argument("asset")
-    run.add_argument("--head")
-    run.add_argument("--file", help="运行参数 JSON；- 表示标准输入")
-    run.add_argument("--wait", action="store_true", help="同步等待；需要宿主 AI 判定的对话不要使用，以免阻塞判定")
-    run.add_argument("--host", help="宿主路由，默认继承本次运行绑定或 generic")
-    run.add_argument("--host-session-id", help="可选的现有宿主会话；与浏览器 --session 不同")
-    status = native.add_parser("status")
-    status.add_argument("run")
-    status.add_argument("--case", dest="case_id", help="读取单个用例完整结果；重复编号可用 result:<结果 id>")
-    _page_options(status)
-    native.add_parser("cancel").add_argument("run")
-    native.add_parser("dispatch", help="启动或恢复本机队列驱动；不重复创建运行")
-
-
-def _judge_commands(sub) -> None:
-    judge = sub.add_parser("judge", help="宿主 AI 领取并提交对话质量判定").add_subparsers(dest="action", required=True)
-    claim = judge.add_parser("next")
-    claim.add_argument("--idempotency-key", required=True)
-    claim.add_argument("--owner")
-    claim.add_argument("--lease-seconds", type=int, default=300)
-    claim.add_argument("--run", dest="run_id")
-    judge.add_parser("status").add_argument("judge")
-    reader = judge.add_parser("read")
-    reader.add_argument("judge")
-    reader.add_argument("--offset", type=int, default=0)
-    reader.add_argument("--length", type=int, default=12000)
-    for name in ("submit", "heartbeat", "release"):
-        operation = judge.add_parser(name)
-        operation.add_argument("judge")
-        operation.add_argument("--attempt-id", required=True)
-        operation.add_argument("--lease-token", required=True)
-        operation.add_argument("--idempotency-key", required=True)
-        if name == "submit":
-            operation.add_argument("--file", required=True, help="宿主判定 JSON；- 表示标准输入")
-        elif name == "heartbeat":
-            operation.add_argument("--lease-seconds", type=int, default=300)
-
-
-def _conversation_commands(sub) -> None:
-    capture = sub.add_parser("conversation", help="捕获页面会话接口并生成多轮问数资产").add_subparsers(dest="action", required=True)
-    importer = capture.add_parser("import")
-    importer.add_argument("project")
-    importer.add_argument("--source", required=True, help="cURL 文本或 HAR 文件；只解析，不通过 shell 执行")
-    importer.add_argument("--format", choices=("curl", "har"))
-    importer.add_argument("--name", default="")
-    importer.add_argument("--expected-head")
-    for name in ("show", "build"):
-        command = capture.add_parser(name)
-        command.add_argument("project")
-        command.add_argument("capture")
-        if name == "show":
-            command.add_argument("--head")
-        else:
-            command.add_argument("--file", help="显式字段映射及每轮独立预期的 JSON；- 表示标准输入")
-            command.add_argument("--asset-id")
-            command.add_argument("--name", default="")
-            command.add_argument("--expected-head")
-
-
 def _schedule_commands(sub) -> None:
     schedule = sub.add_parser("schedule", help="定时回放与原生执行").add_subparsers(dest="action", required=True)
     listing = schedule.add_parser("list")
@@ -225,9 +145,6 @@ def parser(*, include_run_engines: bool = True) -> argparse.ArgumentParser:
     update.add_argument("--insecure-tls", choices=("on", "off"), help="内网自签名证书：on 表示不校验证书")
 
     _reader_commands(sub)
-    _asset_commands(sub)
-    _conversation_commands(sub)
-    _judge_commands(sub)
     _schedule_commands(sub)
     _data_commands(sub)
     _delete_commands(sub)
@@ -312,11 +229,8 @@ def parser(*, include_run_engines: bool = True) -> argparse.ArgumentParser:
     packer.add_argument("projects", nargs="*", help="项目标识；省略则打包全部项目")
     packer.add_argument("--out", help="输出文件或目录")
     packer.add_argument("--full", action="store_true", help="打出含运行时的完整包：对方解压即用（约 270 MB）")
-    packer.add_argument("--include-secrets", action="store_true", help="把凭据用口令加密后一并带走（团队共用测试账号时）")
-    packer.add_argument("--passphrase", help="配合 --include-secrets；省略时从环境变量 AUTOSKILL_PASSPHRASE 读取")
     importer = sub.add_parser("import", help="导入别人给的分享包")
     importer.add_argument("file")
-    importer.add_argument("--passphrase", help="分享包带有加密凭据时提供")
     importer.add_argument("--overwrite", action="store_true", help="本机已有同名项目时用分享包里的版本替换")
 
     sub.add_parser("demo", help="安装示例项目（示例工单系统）").add_argument("--url", default=demo.DEFAULT_URL)

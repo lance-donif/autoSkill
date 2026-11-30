@@ -16,7 +16,6 @@ from starlette.responses import FileResponse, JSONResponse, Response
 from .. import (
     __version__,
     bridge,
-    command_input,
     data_preferences,
     data_store,
     db,
@@ -37,14 +36,13 @@ from . import jobs, metrics, scheduler
 from .case_editing import register as register_case_editing
 from .case_folders import register as register_case_folders
 from .case_plans import register as register_case_plans
-from .conversations import register as register_conversations
 from .data import register as register_data
+from .diagnostics import register as register_diagnostics
 from .execution_requests import register as register_execution_requests
 from .host_context import register as register_host_context
 from .http import DashboardApp
 from .http_cache import etag_matches
 from .load_testing import register as register_load_testing
-from .native_tools import register as register_native_tools
 from .project_materials import register as register_project_materials
 from .project_settings import register as register_project_settings
 from .project_settings import session_summary_for_project
@@ -155,9 +153,6 @@ def create_app(port: int = 8787, start_worker: bool = True, *, role: str = "dev"
     _register_task_report_routes(app)
     _register_schedule_routes(app)
     _register_context_routes(app)
-    _register_asset_routes(app)
-    _register_conversation_routes(app)
-    _register_judge_routes(app)
     _register_host_routes(app)
     register_host_context(app)
     register_project_settings(app)
@@ -169,8 +164,7 @@ def create_app(port: int = 8787, start_worker: bool = True, *, role: str = "dev"
     register_case_plans(app)
     register_case_editing(app)
     register_load_testing(app)
-    register_conversations(app)
-    register_native_tools(app)
+    register_diagnostics(app)
     _register_unknown_route(app)
 
     app.state.ui_revision = mount_ui(app, paths.APP / "ui")
@@ -599,130 +593,6 @@ def _register_context_routes(app: DashboardApp) -> None:
     @app.put("/api/projects/{project_id}/knowledge/{path:path}")
     def write_knowledge(project_id: str, path: str, body: dict):
         return knowledge_files.write(project_id, path, body.get("content"), body.get("expected_hash"))
-
-
-def _register_asset_routes(app: DashboardApp) -> None:
-    @app.get("/api/engines")
-    def engines(probe: bool = False, engine: str | None = None):
-        from .. import engines as registry
-
-        return {"engines": registry.probe(engine) if probe else registry.list_engines()}
-
-    @app.get("/api/assets/{project_id}")
-    def assets(project_id: str, request: Request):
-        from .. import native_assets, paging
-
-        pool = native_assets.list_assets(project_id)
-        rows, page = paging.select(pool, content_revision=paging.revision(pool), query={"project": project_id}, **_reader_options(request))
-        return {"assets": rows, "page": page}
-
-    @app.get("/api/assets/{project_id}/{asset_id}")
-    def asset(project_id: str, asset_id: str, head: str | None = None):
-        from .. import native_assets
-
-        return native_assets.get(project_id, asset_id, head=head)
-
-    @app.post("/api/assets/{project_id}")
-    async def import_asset(project_id: str, request: Request):
-        from pathlib import Path
-
-        from .. import native_assets
-
-        body = await request.json()
-        spec = command_input.normalize_payload(body, "asset", "import", Path(body.get("base_dir") or paths.workspace()))
-        options = {key: spec[key] for key in ("name", "argv", "cwd", "source_info", "expected_head", "asset_id") if key in spec}
-        return native_assets.import_asset(project_id, spec.get("source", ""), spec.get("engine", ""), **options)
-
-    @app.post("/api/native-runs")
-    async def run_asset(request: Request):
-        from .. import native_run
-
-        body = await request.json()
-        run = native_run.enqueue(body.get("project_id", ""), body.get("asset_id", ""), head=body.get("head"), parameters=body.get("parameters"),
-                                 session_id=body.get("session_id"), host=body.get("host", request.headers.get("x-autoskill-host", "generic")),
-                                 host_session_id=body.get("host_session_id", _identity_header(request, "x-autoskill-host-session") or ""))
-        return {**run, "queue_dispatcher": jobs.ensure_worker()}
-
-    @app.get("/api/native-runs/{run_id}")
-    def native_result(run_id: str, request: Request):
-        from .. import native_reader
-
-        return native_reader.status(run_id, case_id=request.query_params.get("case"), **_reader_options(request))
-
-    @app.post("/api/native-runs/{run_id}/cancel")
-    def cancel_native(run_id: str):
-        from .. import native_reader, native_run
-
-        native_run.cancel(run_id)
-        return native_reader.status(run_id)
-
-
-def _register_conversation_routes(app: DashboardApp) -> None:
-    @app.post("/api/conversations/{project_id}")
-    async def capture(project_id: str, request: Request):
-        from pathlib import Path
-
-        from .. import conversation_capture
-
-        body = await request.json()
-        source = command_input.resolve_path(body.get("source", ""), Path(body.get("base_dir") or paths.workspace()))
-        return conversation_capture.import_source(project_id, source, source_format=body.get("format"), name=body.get("name", ""),
-                                                   expected_head=body.get("expected_head"))
-
-    @app.get("/api/conversations/{project_id}/{capture_id}")
-    def show(project_id: str, capture_id: str, head: str | None = None):
-        from .. import conversation_capture
-
-        return conversation_capture.get(project_id, capture_id, head=head)
-
-    @app.post("/api/conversations/{project_id}/{capture_id}/build")
-    async def build(project_id: str, capture_id: str, request: Request):
-        from .. import conversation_capture
-
-        body = await request.json()
-        return conversation_capture.build_asset(project_id, capture_id, mapping=body.get("mapping"), asset_id=body.get("asset_id"),
-                                                 name=body.get("name", ""), expected_head=body.get("expected_head"))
-
-
-def _register_judge_routes(app: DashboardApp) -> None:
-    @app.post("/api/judgements/next")
-    async def claim(request: Request):
-        from .. import dialogue_judge
-
-        body = await request.json()
-        return dialogue_judge.next_judgement(idempotency_key=body.get("idempotency_key", ""), owner=body.get("owner"),
-                                               lease_seconds=body.get("lease_seconds", 300), run_id=body.get("run_id"))
-
-    @app.get("/api/judgements/{judge_id}")
-    def show(judge_id: str):
-        from .. import dialogue_judge
-
-        return dialogue_judge.get(judge_id)
-
-    @app.get("/api/judgements/{judge_id}/read")
-    def read(judge_id: str, offset: int = 0, length: int = 12000):
-        from .. import dialogue_judge
-
-        return dialogue_judge.read_input(judge_id, offset=offset, length=length)
-
-    @app.post("/api/judgements/{judge_id}/submit")
-    async def submit(judge_id: str, request: Request):
-        from .. import dialogue_judge
-
-        body = await request.json()
-        return dialogue_judge.submit(judge_id, attempt_id=body.get("attempt_id", ""), lease_token=body.get("lease_token", ""),
-                                      idempotency_key=body.get("idempotency_key", ""), judgement=body.get("judgement", {}))
-
-    @app.post("/api/judgements/{judge_id}/{action}")
-    async def change_lease(judge_id: str, action: str, request: Request):
-        from .. import dialogue_judge
-
-        if action not in ("heartbeat", "release"):
-            raise ValueError("没有这个判定操作")
-        body = await request.json()
-        options = {"lease_seconds": body.get("lease_seconds", 300)} if action == "heartbeat" else {}
-        return getattr(dialogue_judge, action)(judge_id, attempt_id=body.get("attempt_id", ""), lease_token=body.get("lease_token", ""),
-                                                 idempotency_key=body.get("idempotency_key", ""), **options)
 
 
 def _register_host_routes(app: DashboardApp) -> None:

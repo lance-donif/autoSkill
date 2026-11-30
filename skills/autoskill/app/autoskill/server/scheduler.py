@@ -145,20 +145,15 @@ def _clean(spec: dict, *, previous: dict | None = None) -> dict:
     if not title:
         raise ValueError("任务名称不能为空")
     kind = spec.get("kind", "replay")
-    if kind not in ("replay", "native"):
-        raise ValueError("任务类型需要是 replay 或 native")
-    engine = spec.get("engine") or ("playwright" if kind == "replay" else "native")
-    if kind == "replay":
-        engine = runner.replay_engine(engine)
+    if kind != "replay":
+        raise ValueError("任务类型需要是 replay")
+    engine = runner.replay_engine(spec.get("engine") or "playwright")
     projects.path(spec["project_id"])
     case_ids = list(spec.get("case_ids") or [])
-    if kind == "replay":
-        known = {c["id"] for c in projects.cases(spec["project_id"])}
-        missing = [c for c in case_ids if c not in known]
-        if missing:
-            raise ValueError("这些用例不存在或已归档：" + "、".join(missing))
-    if kind == "native" and not spec.get("asset_id"):
-        raise ValueError("原生任务需要 asset_id")
+    known = {c["id"] for c in projects.cases(spec["project_id"])}
+    missing = [c for c in case_ids if c not in known]
+    if missing:
+        raise ValueError("这些用例不存在或已归档：" + "、".join(missing))
     rule = spec.get("rule")
     if not isinstance(rule, dict):
         raise ValueError("缺少执行规则")
@@ -369,11 +364,8 @@ def delete(task_id: str) -> None:
 
 def _prepare(task: dict, trigger: str) -> dict:
     try:
-        if task["kind"] == "native":
-            from .. import native_run
-
-            return native_run.prepare(task["project_id"], task["asset_id"], parameters=task["parameters"],
-                                      trigger=trigger, task_id=task["id"], session_id=task.get("session_id"), host=task["host"], host_session_id=task["host_session_id"])
+        if task["kind"] != "replay":
+            raise ValueError("该任务类型已移除")
         return runner.prepare(task["project_id"], task["case_ids"] or None, task["engine"], trigger=trigger,
                               task_id=task["id"], session_id=task.get("session_id"), plan_path=task.get("plan_path") or None,
                               headed=_headed(task), environment_id=task.get("environment_id") or None,

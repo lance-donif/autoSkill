@@ -22,7 +22,7 @@ sys.path.insert(0, str(APP))
 from test_bridge import completed_recording_run
 
 from autoskill import bridge, builder, cli, data_store, locking, paths, plan, projects, task_context
-from autoskill.recorder import agent, session
+from autoskill.recorder import agent, network_evidence, session
 from autoskill.replay import codegen, ir
 
 
@@ -338,10 +338,13 @@ class ConcurrentRecordingTests(unittest.TestCase):
         ids = [item["ui_case"]["id"] for item in saved]
         self.assertEqual(len(set(ids)), 2)
 
+        with patch.dict(os.environ, {"AUTOSKILL_WORKSPACE": self.env["AUTOSKILL_WORKSPACE"]}):
+            captures = [network_evidence.get(pid, item["network_capture"]["id"]) for item in saved]
+
         def validate(index):
             recording = saved[index]
             name = ("alpha", "beta")[index]
-            capture = call(index, "conversation", "show", pid, recording["conversation_captures"]["id"])
+            capture = captures[index]
             posts = [entry for entry in capture["requests"] if entry["request"]["method"] == "POST"]
             self.assertEqual([entry["request"]["url"] for entry in posts], [self.origin + "/api/save/" + name])
             value = posts[0]["body_json"]["value"]

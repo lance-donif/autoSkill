@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "skills/autoskill/app"
 sys.path.insert(0, str(APP))
 
-from autoskill import builder, db, host_bindings, host_context, native_run, paging, paths, projects, runner, task_context, task_reports
+from autoskill import builder, db, host_bindings, host_context, paging, paths, projects, runner, task_context, task_reports
 from autoskill.server import jobs, scheduler
 from autoskill.server.app import create_app
 
@@ -196,7 +196,6 @@ class HostContextTests(unittest.TestCase):
         self.select(binding)
         before, files = self.logical_state(), self.files()
         with patch.object(task_reports, "for_run", side_effect=AssertionError("Must not export")), \
-                patch.object(native_run, "get", side_effect=AssertionError("Must not load execution")), \
                 patch.object(db, "init", side_effect=AssertionError("Must not migrate")):
             first, second = self.context(), self.context()
         self.assertEqual(first, second)
@@ -323,11 +322,6 @@ class HostContextTests(unittest.TestCase):
             self.assertEqual(client.get("/test-session-identity", headers={"X-Autoskill-Session": "legacy"}).json()["session_id"], "legacy")
             with patch.object(scheduler, "create", side_effect=lambda spec: spec), patch.object(jobs, "ensure_worker", return_value={}):
                 self.assertEqual(client.post("/api/tasks", headers=headers, json={}).json()["host_session_id"], "宿主甲")
-            with patch.object(native_run, "enqueue", return_value={"id": "synthetic"}) as enqueue, patch.object(jobs, "ensure_worker", return_value={}):
-                client.post("/api/native-runs", headers=headers, json={"project_id": "fixture", "asset_id": "asset"})
-                self.assertEqual(enqueue.call_args.kwargs["host_session_id"], "宿主甲")
-                client.post("/api/native-runs", headers=headers, json={"host_session_id": "正文显式身份"})
-                self.assertEqual(enqueue.call_args.kwargs["host_session_id"], "正文显式身份")
             for bad in ("invalid!", "_w"):
                 result = client.get("/test-session-identity", headers={"X-Autoskill-Session-B64": bad})
                 self.assertEqual((result.status_code, result.json()["code"]), (400, "validation_error"))

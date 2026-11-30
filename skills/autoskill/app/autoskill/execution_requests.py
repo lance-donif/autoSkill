@@ -11,7 +11,6 @@ from .locking import named_lock
 _COMMON = {"family", "project_id", "session_id", "trigger", "task_id"}
 _REPLAY = {"case_ids", "engine", "headed", "force_login", "batch_id", "candidate_cases", "plan_path",
            "environment_id", "account_id", "inputs"}
-_NATIVE = {"asset_id", "head", "parameters", "host", "host_session_id"}
 _RUN_FIELDS = ("id", "family", "project_id", "engine", "session_id", "trigger", "task_id", "batch_id", "status",
                "total", "done", "passed", "failed", "blocked", "current", "reason", "cancel", "created_at", "started_at", "finished_at", "input_hash",
                "environment_id", "environment_name", "account_id", "account_label")
@@ -37,16 +36,16 @@ def _normalize(request: dict) -> dict:
     if not isinstance(request, dict) or any(not isinstance(key, str) for key in request):
         raise ExecutionRequestError("validation_error", "request 必须是执行请求对象")
     family = request.get("family")
-    if family not in ("replay", "native"):
-        raise ExecutionRequestError("validation_error", "family 必须是 replay 或 native")
-    unknown = set(request) - _COMMON - (_REPLAY if family == "replay" else _NATIVE)
+    if family != "replay":
+        raise ExecutionRequestError("validation_error", "family 必须是 replay")
+    unknown = set(request) - _COMMON - _REPLAY
     if unknown:
         raise ExecutionRequestError("validation_error", "执行请求包含未知字段：" + "、".join(sorted(unknown)))
     base = {"family": family, "project_id": _text(request.get("project_id"), "project_id"),
             "session_id": _text(request.get("session_id"), "session_id", optional=True, empty=True),
             "trigger": _text(request.get("trigger", "manual"), "trigger"),
             "task_id": _text(request.get("task_id"), "task_id", optional=True, empty=True)}
-    value = {**base, **(_replay_options(request) if family == "replay" else _native_options(request))}
+    value = {**base, **_replay_options(request)}
     try:
         return json.loads(execution_inputs.canonical(value))
     except (ValueError, TypeError) as error:
@@ -76,15 +75,6 @@ def _replay_options(request: dict) -> dict:
             raise ExecutionRequestError("validation_error", "inputs 必须是对象或 null")
         options["inputs"] = inputs
     return options
-
-
-def _native_options(request: dict) -> dict:
-    parameters = request.get("parameters")
-    if parameters is not None and not isinstance(parameters, dict):
-        raise ExecutionRequestError("validation_error", "parameters 必须是对象或 null")
-    return {"asset_id": _text(request.get("asset_id"), "asset_id"), "head": _text(request.get("head"), "head", optional=True),
-            "parameters": parameters or {}, "host": _text(request.get("host", "generic"), "host"),
-            "host_session_id": _text(request.get("host_session_id", ""), "host_session_id", empty=True)}
 
 
 def _find(connection, scope: str, key: str) -> dict | None:
@@ -132,11 +122,7 @@ def lookup(scope: str, idempotency_key: str) -> dict:
 def _prepare(request: dict) -> dict:
     options = {key: value for key, value in request.items() if key != "family"}
     try:
-        if request["family"] == "replay":
-            return runner.prepare(**options)
-        from . import native_run
-
-        return native_run.prepare(**options)
+        return runner.prepare(**options)
     except ValueError as error:
         raise ExecutionRequestError("validation_error", str(error)) from error
 

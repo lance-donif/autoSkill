@@ -14,8 +14,8 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
 
-from autoskill import conversation_capture, domain, paths, projects
-from autoskill.recorder import capture, session, traffic
+from autoskill import domain, paths, projects
+from autoskill.recorder import capture, network_evidence, session, traffic
 from autoskill.recorder import compile as compiler
 
 
@@ -73,9 +73,9 @@ class TelemetryTrafficTests(unittest.TestCase):
         evidence = observer.finish()
         self.assertEqual((self.root / "events.jsonl").read_bytes(), events)
         self.assertEqual(evidence["entries"], [])
-        result = conversation_capture.capture(self.pid, {"conversation_evidence": evidence}, har, source_har=source)
+        result = network_evidence.capture(self.pid, {"network_evidence": evidence}, har, source_har=source)
         self.assertEqual(result["requests"], 0)
-        prefix = f"conversations/{result['id']}/"
+        prefix = f"recordings/{result['id']}/"
         self.assertEqual(domain.read_file(self.pid, prefix + "source.original.har"), source)
         self.assertEqual(domain.read_file(self.pid, prefix + "source.original.cdp.jsonl"), events)
         self.assertEqual(json.loads(domain.read_file(self.pid, prefix + "source.original.cdp.json"))["entries"], entries)
@@ -134,7 +134,7 @@ class TelemetryBrowserTests(unittest.TestCase):
             thread.start()
             self.addCleanup(site.server_close)
             self.addCleanup(site.shutdown)
-            original_capture = conversation_capture.capture
+            original_capture = network_evidence.capture
             original_bytes = []
 
             def retain_source(*args, **kwargs):
@@ -148,9 +148,9 @@ class TelemetryBrowserTests(unittest.TestCase):
                         session.start(pid, login=False)
                         session.browser(["click", "#check"])
                         self.assertTrue(session.check("text", "#result", expected, timeout_seconds=5)["passed"])
-                        with patch.object(conversation_capture, "capture", side_effect=retain_source), patch("autoskill.server.jobs.ensure_worker"):
+                        with patch.object(network_evidence, "capture", side_effect=retain_source), patch("autoskill.server.jobs.ensure_worker"):
                             result = session.stop("核对订单查询结果" if name == "business" else "页面遥测观察")
-                        prefix = f"conversations/{result['conversation_captures']['id']}/"
+                        prefix = f"recordings/{result['network_capture']['id']}/"
                         self.assertIsInstance(original_bytes[-1], bytes)
                         source = domain.read_file(pid, prefix + "source.original.har")
                         self.assertEqual(source, original_bytes[-1])

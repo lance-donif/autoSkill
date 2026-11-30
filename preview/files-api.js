@@ -298,15 +298,14 @@ export async function filesApi(ctx) {
   if (resource === 'diagnostics' && method === 'POST') {
     const reason = 'GitHub Pages 在浏览器中运行，未连接本机 autoSkill 服务。';
     const kind = ctx.body.kind;
-    const result = kind === 'engines' ? { engines: (fixtures['/engines']?.engines || []).filter((e) => !ctx.body.engine || e.id === ctx.body.engine)
-      .map((e) => ({ ...e, available: false, version: null, diagnosis: reason })) }
-      : kind === 'doctor' ? { ok: false, platform: navigator.platform, workspace: '浏览器示例数据', missing: ['本机执行器连接'], hint: reason }
-        : { ok: false, files: 0, missing: ['本机离线包清单'] };
+    const result = kind === 'doctor'
+      ? { ok: false, platform: navigator.platform, workspace: '浏览器示例数据', missing: ['本机执行器连接'], hint: reason }
+      : { ok: false, files: 0, missing: ['本机离线包清单'] };
     return { id: crypto.randomUUID(), created_at: new Date().toISOString(), status: 'Completed', result };
   }
   if (['project-materials', 'shares'].includes(resource)) return materialsApi(ctx);
   if (resource === 'projects' && section === 'knowledge-search' && method === 'GET') return searchMaterials(ctx, pid);
-  if (resource === 'conversations' || resource === 'assets' || resource === 'knowledge') return fixtures[path];
+  if (resource === 'knowledge') return fixtures[path];
   return undefined;
 }
 
@@ -408,38 +407,23 @@ async function projectShare(ctx) {
     snapshot.runs = (ctx.db.runs || []).filter((run) => run.project_id === pid);
     snapshot.tasks = (ctx.db.tasks || []).filter((task) => task.project_id === pid);
   }
-  if (ctx.body.include_secrets) {
-    if (!ctx.body.passphrase) throw new Error('请填写凭据加密口令');
-    const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
-    const key = await shareKey(ctx.body.passphrase, salt);
-    const values = lib.secrets.filter((entry) => Object.hasOwn(project.credentials || {}, entry.name));
-    const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, bytesOf(JSON.stringify(values)));
-    snapshot.secrets = { salt: [...salt], iv: [...iv], ciphertext: [...new Uint8Array(encrypted)] };
-  }
   const entries = [['preview-project.json', JSON.stringify(snapshot)], ...data.definitions.map((row) => ['cases/' + row.id + '.json', JSON.stringify(row, null, 2)])];
   return archiveLink(previewZip(entries), pid + '-preview.zip', '浏览器示例项目，可在预览的分享页重新导入。');
 }
 
-async function shareKey(passphrase, salt) {
-  const raw = await crypto.subtle.importKey('raw', bytesOf(passphrase), 'PBKDF2', false, ['deriveKey']);
-  return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: 240000, hash: 'SHA-256' }, raw, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
-}
-
 async function importShare(ctx) {
   const headers = new Headers(ctx.headers);
-  let bytes, overwrite, password;
+  let bytes, overwrite;
   if (ctx.path === '/shares/upload') {
     const buffer = ctx.body instanceof Blob ? await ctx.body.arrayBuffer() : ctx.body;
     if (!(buffer instanceof ArrayBuffer) && !(buffer instanceof Uint8Array)) throw new Error('请先选择预览 ZIP 文件');
     bytes = new Uint8Array(buffer);
     overwrite = headers.get('x-autoskill-overwrite') === '1';
-    password = new TextDecoder().decode(Uint8Array.from(atob(headers.get('x-autoskill-passphrase') || ''), (c) => c.charCodeAt(0)));
   } else {
     const record = [...storedExports.values()].findLast((entry) => entry.name === ctx.body.source);
     if (!record) throw new Error('请使用文件选择框上传项目分享 ZIP，或填写本次预览已导出的文件名');
     bytes = record.bytes;
     overwrite = ctx.body.overwrite;
-    password = ctx.body.passphrase;
   }
   const src = JSON.parse(new TextDecoder().decode(readPreviewEntry(bytes, 'preview-project.json')), (key, value) => {
     if (['__proto__', 'constructor', 'prototype'].includes(key)) throw new Error('分享包包含无效字段');
@@ -456,16 +440,6 @@ async function importShare(ctx) {
   const library = ctx.db.caseLibrary;
   if (library.projects.some((project) => project.id === pid) && !overwrite) return { imported: [], skipped: [{ id: pid, reason: '项目已存在' }], next: '勾选替换后可重新导入。' };
   if (!ctx.fixtures['/projects/' + pid]) throw new Error('当前预览无法加载此项目的配套样例资源');
-  let secrets = [];
-  if (src.secrets) {
-    const sealed = src.secrets;
-    try {
-      const key = await shareKey(password, new Uint8Array(sealed.salt));
-      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: new Uint8Array(sealed.iv) }, key, new Uint8Array(sealed.ciphertext));
-      secrets = JSON.parse(new TextDecoder().decode(plain));
-      if (!Array.isArray(secrets) || !secrets.every((v) => typeof v.name === 'string' && typeof v.value === 'string')) throw new Error('无效凭据');
-    } catch { throw new Error('分享包凭据解密失败，请检查口令'); }
-  }
   library.projects = [...library.projects.filter((p) => p.id !== pid), src.project];
   library.items = [...library.items.filter((r) => r.project_id !== pid), ...src.items];
   library.folders[pid] = src.folders;
@@ -476,7 +450,6 @@ async function importShare(ctx) {
       library[field][key] = src[field][key];
     }
   }
-  for (const entry of secrets) library.secrets = [...library.secrets.filter((v) => v.name !== entry.name), entry];
   (ctx.db.knowledgeFiles ||= {})[pid] = src.knowledge || {};
   if (Array.isArray(src.runs)) ctx.db.runs = [...(ctx.db.runs || []).filter((r) => r.project_id !== pid), ...src.runs.filter((r) => r.project_id === pid)];
   if (Array.isArray(src.tasks)) ctx.db.tasks = [...(ctx.db.tasks || []).filter((t) => t.project_id !== pid), ...src.tasks.filter((t) => t.project_id === pid)];

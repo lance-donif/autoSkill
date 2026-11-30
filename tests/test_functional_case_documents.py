@@ -170,13 +170,6 @@ class FunctionalCaseDocumentsTests(unittest.TestCase):
         self.assertEqual(exported[6], row["expected"])
         self.assertEqual(exported[9], "未执行")
 
-    def test_conversation_questions_and_independent_expected_values_are_known_functional_facts(self):
-        case = {"kind": "native", "turns": [{"question": "2025年销售额是多少？", "expected": 700},
-                                              {"question": "北京呢？", "reference": {"operation": "sum", "field": "sales"}}],
-                "dataset": [{"sales": 100}, {"sales": 100}]}
-        self.assertEqual(case_document.functional_steps(case), ["向助手提问：“2025年销售额是多少？”。", "向助手提问：“北京呢？”。"])
-        self.assertEqual(case_document.functional_expected(case), "1. 本轮回答应为：700\n2. 本轮回答应为：200")
-
     def test_builder_rejects_a_raw_request_masquerading_as_functional_steps(self):
         with self.assertRaisesRegex(ValueError, "具体业务操作"):
             builder.api_case("TC-API-001", "查询订单", "GET", "/orders", {"status": 200},

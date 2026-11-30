@@ -114,21 +114,6 @@ test('lost enqueue response is recovered by GET and never reenqueued', async (t)
   assert.equal(writes(state, '/api/execution-requests').length, 1);
 });
 
-test('unknown judge claim queries its original receipt scope without another next', async (t) => {
-  let lost = false;
-  const { service, state } = await fixture(t, { fetch: async (url, options) => {
-    const response = await fetch(url, options);
-    if (!lost && options.method === 'POST') { lost = true; await response.arrayBuffer(); throw new Error('lost'); }
-    return response;
-  } });
-  const args = { operation: 'judge.next', request_id: 'claim', payload: {} };
-  assert.equal((await service.task(agent('A'), args)).request_state, 'unknown');
-  assert.equal((await service.task(agent('A'), args)).data.task.id, 'leased-item');
-  const lookup = state.requests.find((request) => request.path === '/api/host/requests');
-  assert.deepEqual(lookup.query, { host: 'dsh', host_session_id: 'A', key: 'claim', kind: 'judge', scope: 'judge-claim:任务:A' });
-  assert.equal(writes(state, '/api/judgements/next').length, 1);
-});
-
 test('a deleted or missing accepted run is reported without recreating its request', async (t) => {
   const { service, state } = await fixture(t);
   const args = start('removed');
@@ -140,14 +125,14 @@ test('a deleted or missing accepted run is reported without recreating its reque
   assert.equal(writes(state, '/api/execution-requests').length, 1);
 });
 
-test('an already aborted call sends no write and native run metadata uses the real host identity', async (t) => {
+test('an aborted or unsupported execution sends no write', async (t) => {
   const { service, state } = await fixture(t);
   await assert.rejects(service.task(agent('A'), start('cancelled'), AbortSignal.abort()));
   assert.equal(state.requests.length, 0);
-  await service.task(agent('A'), { operation: 'run.start', request_id: 'native', payload: { request: { family: 'native', project_id: 'project', asset_id: 'asset', host: 'forged', host_session_id: 'other' } } });
-  const request = writes(state, '/api/execution-requests')[0].body.request;
-  assert.equal(request.host, 'dsh');
-  assert.equal(request.host_session_id, 'A');
+  const result = await service.task(agent('A'), { operation: 'run.start', request_id: 'unsupported',
+    payload: { request: { family: 'native', project_id: 'project' } } });
+  assert.equal(result.error.code, 'validation_error');
+  assert.equal(writes(state, '/api/execution-requests').length, 0);
 });
 
 function filesystem() {

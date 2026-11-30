@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "skills/autoskill/app"
 sys.path.insert(0, str(APP))
 
-from autoskill import builder, data_refs, db, native_assets, native_reader, native_run, plan, projects, reporting, runner, runtime_identity, task_report_data, task_reports
+from autoskill import builder, data_refs, db, plan, projects, reporting, runner, runtime_identity, task_report_data, task_reports
 from autoskill.file_changes import file_stamp, reusable
 from autoskill.server import jobs
 from autoskill.server.app import create_app
@@ -117,14 +117,6 @@ with patch(sys.argv.pop(1), side_effect=lambda *args, **kwargs: os._exit(77)):
         result = subprocess.run([sys.executable, "-c", script, operation, *arguments], cwd=self.folder,
                                 env={**os.environ, "PYTHONPATH": str(APP)}, capture_output=True, text=True, timeout=20, check=False)
         self.assertEqual(result.returncode, 77, (result.stdout, result.stderr))
-
-    def native_asset(self):
-        source = self.folder / "spec.json"
-        source.write_text(json.dumps({"endpoint": {"url": f"http://127.0.0.1:{self.server.server_port}/chat",
-                                                    "body": {"question": "{{question}}", "messages": "{{messages}}"}},
-                                      "samples": [{"id": "conversation", "title": "Two turns are one case", "turns": [
-                                          {"question": "first", "expected": 999}, {"question": "second", "expected": 60}]}]}), encoding="utf-8")
-        return native_assets.import_asset(self.pid, str(source), "ai-eval", asset_id="report-conversation")
 
     def test_run_uses_frozen_scope_and_keeps_earlier_failure_after_later_success(self):
         first = self.execute()
@@ -507,46 +499,6 @@ with patch(sys.argv.pop(1), side_effect=lambda *args, **kwargs: os._exit(77)):
         self.workbook(fixed)
         self.assertEqual(db.one("SELECT COUNT(*) n FROM runs")["n"], before)
 
-    def test_native_two_turns_remain_one_case_and_first_failure_is_retained(self):
-        asset = self.native_asset()
-        finished = native_run.execute(native_run.enqueue(self.pid, asset["id"])["id"])
-        self.assertEqual(finished["status"], "Fail")
-        book = self.workbook(finished["test_report"])
-        self.assertEqual(len(self.rows(book)), 1)
-        self.assertEqual(self.rows(book)[0]["本次结果"], "失败")
-        turns = self.rows(book, "多轮对话")
-        self.assertEqual([row["结果"] for row in turns], ["失败", "通过"])
-        self.assertEqual([row["实际回答"] for row in turns], [40, 60])
-        self.assertEqual(len({row["所属用例"] for row in turns}), 1)
-        read = native_reader.status(finished["id"])
-        self.assertEqual(read["test_report"], finished["test_report"])
-        self.assertTrue(read["report"]["path"].endswith("outcome.json"))
-
-    def test_native_declared_evidence_is_verified_and_changed_or_legacy_files_are_not(self):
-        source = self.folder / "native-source"
-        source.mkdir()
-        (source / "test_frozen.py").write_text("import unittest\nclass Native(unittest.TestCase):\n def test_result(self): self.assertEqual(2 + 2, 4)\n", encoding="utf-8")
-        asset = native_assets.import_asset(self.pid, source, "selenium-unittest")
-        finished = native_run.execute(native_run.enqueue(self.pid, asset["id"])["id"])
-        self.assertEqual(finished["status"], "Pass")
-        self.assertEqual(self.rows(self.workbook(finished["test_report"]))[0]["本次结果"], "通过")
-        run = db.one("SELECT * FROM runs WHERE id = ?", (finished["id"],))
-        data = task_report_data.run_snapshot(run)
-        self.assertTrue(data["cases"][0]["evidence_valid"])
-        folder = data_refs.resolve(data["cases"][0]["evidence_directory"]) / "native"
-        outcome_path = folder / "outcome.json"
-        outcome = json.loads(outcome_path.read_bytes())
-        report = next(reference for reference in outcome["evidence"] if reference["path"] == "unittest.json")
-        original = (folder / report["path"]).read_bytes()
-        (folder / report["path"]).write_bytes(original + b" ")
-        changed = task_report_data.run_snapshot(run)
-        self.assertFalse(changed["cases"][0]["evidence_valid"])
-        self.assertEqual(task_report_data.case_verdict(changed["cases"][0]), "Fail")
-        (folder / report["path"]).write_bytes(original)
-        outcome["evidence"] = [reference["path"] for reference in outcome["evidence"]]
-        outcome_path.write_text(json.dumps(outcome), encoding="utf-8")
-        self.assertFalse(task_report_data.run_snapshot(run)["cases"][0]["evidence_valid"])
-
     def test_same_task_in_two_sessions_executes_again_and_does_not_modify_first_report(self):
         arguments = ("run", self.pid, "--case", self.case["id"])
         code, first = self.cli("--session", "任务 A", *arguments)
@@ -564,8 +516,7 @@ with patch(sys.argv.pop(1), side_effect=lambda *args, **kwargs: os._exit(77)):
         self.assertEqual(db.one("SELECT COUNT(*) n FROM runs")["n"], 2)
 
     def test_running_status_does_not_wait_for_an_independent_executor_guard(self):
-        asset = self.native_asset()
-        run = native_run.enqueue(self.pid, asset["id"])
+        run = runner.create(self.pid, [self.case["id"]])
         held = self.folder / "held"
         release = self.folder / "release"
         script = """import sys,time
@@ -584,9 +535,7 @@ with deletion.execution_guard(sys.argv[1]):
             self.assertTrue(held.exists())
             db.update("runs", run["id"], {"status": "Running", "pid": child.pid, "owner_identity": json.dumps(runtime_identity.current(child.pid))})
             with ThreadPoolExecutor(1) as pool:
-                future = pool.submit(native_reader.status, run["id"])
                 try:
-                    self.assertEqual(future.result(timeout=2)["test_report"]["status"], "pending")
                     with TestClient(create_app(start_worker=False), base_url="http://127.0.0.1") as client:
                         response = pool.submit(client.get, "/api/runs/" + run["id"]).result(timeout=2)
                         self.assertEqual(response.json()["test_report"]["status"], "pending")

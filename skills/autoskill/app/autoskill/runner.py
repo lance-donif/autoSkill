@@ -1005,10 +1005,6 @@ def _execute_guarded(run_id: str, force_login: bool, claim_token: str | None) ->
                 from . import load_testing
 
                 return load_testing.execute_claimed(run)
-            if run.get("family") == "native":
-                from . import native_run
-
-                return native_run.execute_claimed(run)
             return _execute_claimed(run)
         finally:
             sync_plan(run)

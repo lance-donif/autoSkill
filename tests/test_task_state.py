@@ -21,8 +21,6 @@ from autoskill import (
     execution_inputs,
     host_bindings,
     host_context,
-    native_assets,
-    native_run,
     projects,
     report_locations,
     runner,
@@ -234,38 +232,6 @@ class TaskStateTests(unittest.TestCase):
         self.assertEqual(task_state.result(row)["outcome"], "fail")
         receipt.write_bytes(original)
         self.assertEqual(task_state.run(final)["outcome"], "pass")
-
-    def test_concurrent_native_outcome_edit_cannot_poison_later_proof_reads(self):
-        source = self.folder / "native-source"
-        source.mkdir()
-        (source / "test_fixture.py").write_text(
-            "import unittest\nclass Fixture(unittest.TestCase):\n def test_ok(self): self.assertEqual(2 + 2, 4)\n",
-            encoding="utf-8")
-        asset = native_assets.import_asset(self.project, str(source), "selenium-unittest")
-        run_id = native_run.enqueue(self.project, asset["id"])["id"]
-        native_run.execute(run_id)
-        row = db.one("SELECT * FROM results WHERE run_id=?", (run_id,))
-        self.assertEqual(task_state.result(row)["outcome"], "pass")
-        outcome_file = self.folder / "workspace/.local/runs" / run_id / "native/outcome.json"
-        read = task_state.watch_json
-        changed = False
-
-        def replace_after_read(file):
-            nonlocal changed
-            value = read(file)
-            if file == outcome_file and not changed:
-                replacement = json.loads(outcome_file.read_bytes())
-                replacement["cases"][0]["status"] = "Fail"
-                outcome_file.write_text(json.dumps(replacement), encoding="utf-8")
-                changed = True
-            return value
-
-        with patch.object(task_state, "watch_json", side_effect=replace_after_read):
-            task_state.result(row)
-        self.assertTrue(changed)
-        for _ in range(3):
-            state = task_state.result(row)
-            self.assertEqual((state["evidence"], state["outcome"]), ("invalid", "fail"))
 
     def test_missing_bug_report_is_failed_on_read_without_regeneration(self):
         final, _row = self.execute()

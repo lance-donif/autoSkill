@@ -112,7 +112,7 @@ class CaptureRecoveryTests(unittest.TestCase):
         retained = json.loads(data_refs.resolve(result["network_capture"]["retained_recording"]).read_text())
         self.assertEqual(retained["steps"], recording["steps"])
         self.assertEqual((folder / "events.jsonl").read_bytes(), original)
-        source = f"conversations/{result['conversation_captures']['id']}/source.original.cdp.jsonl"
+        source = f"recordings/{result['network_capture']['id']}/source.original.cdp.jsonl"
         self.assertEqual(domain.read_file(self.project, source), original)
         self.assertFalse(session.status()["recording"])
         self.assertEqual(len(result["run_ids"]), 1)

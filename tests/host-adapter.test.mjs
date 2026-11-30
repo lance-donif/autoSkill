@@ -141,16 +141,6 @@ test('activation failure releases only the current token before prompt admission
   assert.equal(state.delivery.state, 'delivered');
 });
 
-test('an already completed judgement satisfies its delivery without waking another host turn', async (t) => {
-  const { state, adapter } = await fixture(t);
-  state.delivery.payload = { judge_id: 'judge-1', parameters: {} };
-  state.judge = { judge_id: 'judge-1', status: 'completed', input_hash: 'frozen-input' };
-  await adapter.poll();
-  assert.equal(state.prompts.length, 0);
-  assert.equal(state.creates.length, 0);
-  assert.deepEqual(state.delivery.receipt, { host: 'dsh', method: 'already_reviewed', judge_id: 'judge-1', input_hash: 'frozen-input' });
-});
-
 test('an empty optional host identity creates a stable independent session', async (t) => {
   const { state, adapter } = await fixture(t);
   state.delivery.payload.parameters.host_session_id = '';

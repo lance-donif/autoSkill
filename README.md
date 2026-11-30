@@ -15,7 +15,7 @@
 | 环境变量与平台多账号 | 项目级环境管理支持基础地址、数十个自定义环境变量（表格编辑与 `KEY=VALUE` 批量文本切换）、登录开关、平台与多账号绑定；各环境平等按配置决定是否登录，按 `平台 + 环境 + 账号` 隔离登录态并核对入口，同账号用例串行排队、全局默认并发 2 |
 | 跨环境单 ZIP 同步与冲突拆分 | 仅同步通过状态用例，产出带分钟时间戳的单 ZIP 同步包，自动延迟处理未传完的半截包，用不可变内部 ID 避免多人撞车；中心环境与账号默认保留本地，冲突弹窗支持将「业务用例」与「环境/账号」分开勾选或导出双版本对比 |
 | 失败单 ZIP 错误包与完整计数 | 失败或阻塞运行在本地错误目录与「执行记录」页面统一生成并下载无明文密码的单 ZIP 错误包；报告与统计完整保留 Pass / Fail / Blocked / NotRun / Flaky / Unverified 六类状态，不以绿灯掩盖未验证或缺陷 |
-| 原生资产、AI 问数与接口压测 | `asset import` / `native run` 复用现有 pytest/unittest、Postman/Newman、Apifox 资产；`conversation` 支持 HTTP/SSE/WebSocket 多轮对话与宿主判定；内置 Locust 固定并发/阶梯压测与 JMeter 5.6.3 指标图表 |
+| 接口压测 | 使用 Locust 运行固定并发的性能测试和阶梯压测，查看指标与报告。 |
 | 定时巡检与多会话并行 | `schedule` 按任务独立保存目标环境、账号与浏览器显示模式并持久化调度；多个 AI 任务通过 `--session` 完全隔离浏览器与录制现场 |
 
 完整离线包自带 Python 3.12、Chrome for Testing、agent-browser、Playwright、ONNX 验证码和 Locust 压测运行时。
@@ -26,7 +26,7 @@
 | --- | --- |
 | `skills/autoskill/` | 产品本体：`SKILL.md`（AI 使用契约）、CLI、Python 内核、仪表盘前端及示例 |
 | `skills/autoskill/references/` | 命令手册、常见问题、工作流阶段规范与离线浏览器指南 |
-| `skills/autoskill/examples/ticket-desk/` | 本地合成工单与问数示例站，日常练习见 [Ticket Desk 验收指南](skills/autoskill/examples/ticket-desk/ACCEPTANCE.md) |
+| `skills/autoskill/examples/ticket-desk/` | 本地合成工单示例站，日常练习见 [Ticket Desk 验收指南](skills/autoskill/examples/ticket-desk/ACCEPTANCE.md) |
 | `plugin/` | DeepSeek Harness（DSH）插件：注册 Skill、后台服务桥接与侧边栏仪表盘/定时任务面板 |
 | `docs/` | 安装部署、升级迁移、设计与需求维护、接口压测、平台支持与版本发布说明 |
 | `scripts/` | 维护者工具：静态/约定审查、资产拉取、多平台离线包构建、Pages 预览生成与发布校验 |
@@ -70,7 +70,7 @@ autoskill --session "订单测试" run-status <run_id> --brief
 
 所有运行数据统一保存在程序外独立目录（Windows 默认 `%USERPROFILE%\autoSkill-data`，Linux/UOS 默认 `$HOME/autoSkill-data`）。更新版本只需替换程序目录，无需迁移脚本；首次从旧版迁入或整库备份使用「数据管理」或 `autoskill data export` / `data import`，见 [升级与数据保留](docs/升级与数据保留.md)。
 
-- `autoskill pack` 导出项目用例、知识、原生资产与版本来源（可选 `--include-secrets --passphrase` 加密携带引用凭据）；`autoskill pack --full` 携带运行时与已保存凭据/登录态（保留本地运行历史请用 `data export`），详见 [项目资料与分享](docs/项目资料与分享.md)。
+- 项目同步使用「数据与同步」中的明文单 ZIP，支持按项目导出、导入和处理冲突。完整工作区备份使用 `autoskill data export`。
 - 凭据与登录态按明文保存在 `.local/` 并在项目设置中可见可改，错误包与公开报告绝不包含明文密码。仪表盘仅监听 `127.0.0.1` 并拦截跨站写请求；测试期间不联网下载依赖、不上报遥测，也不自动更新。
 
 ## 开发与验证

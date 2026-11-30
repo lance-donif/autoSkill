@@ -239,7 +239,7 @@ class NavigationDashboardTests(DashboardWorkspace):
 
     def test_bookmarks_keep_parameters_and_only_offer_effective_scope_controls(self):
         query = f"project={self.pid}&projects={self.pid}&range=custom&from=2025-01-01&to=2025-01-05"
-        for route in ("project-materials", "native-assets", "conversations", "diagnostics", "data"):
+        for route in ("project-materials", "diagnostics", "data"):
             with self.subTest(route=route):
                 self.open(route + "?" + query)
                 expect(self.page.locator("#scope").get_by_role("button", name="筛选项目", exact=True)).to_have_count(0)

@@ -96,19 +96,16 @@ export class HostService {
     const route = readRoute(args.resource, query, context.binding);
     let data;
     if (args.resource === 'run') {
-      const known = context.runs?.items?.find((row) => (row.id ?? row.run_id) === identity.run_id);
-      data = await this.readRun(identity, query, signal, query.family ?? known?.family);
+      data = await this.readRun(identity, query, signal);
     }
     else data = await this.request(route, { signal, identity });
     if (args.resource === 'report') data = { ...data, host_files: await reportFiles(data, await this.filesContext(agent, signal), query) };
     return envelope(args.resource, null, identity, data);
   }
 
-  async readRun(identity, query, signal, family = undefined) {
+  async readRun(identity, query, signal) {
     const id = identifier(identity.run_id, 'run_id');
-    if (family === 'native') return this.request(readRoute('run', query, identity), { signal, identity });
     const run = await this.request('/api/runs/' + encodeURIComponent(id), { signal, identity });
-    if (run.family === 'native') return this.request(readRoute('run', query, identity), { signal, identity });
     if (query.case) {
       const found = (run.results ?? []).filter((row) => String(row.id) === String(query.case).replace(/^result:/, '') || row.case_id === query.case);
       if (found.length !== 1) throw problem('validation_error', '请用本次运行中唯一的 result:<结果 id> 读取详情');

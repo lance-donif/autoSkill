@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import copy
-import json
 import re
 
 from .replay import ir
@@ -74,34 +73,7 @@ def functional_steps(case: dict) -> list[str]:
     legacy = _steps(case.get("steps"))
     if legacy and not technical_steps(case, legacy):
         return legacy
-    turns = case.get("turns", [])
-    if turns:
-        return ["向助手提问：“" + turn["question"] + "”。" if isinstance(turn.get("question"), str) else MISSING_STEPS for turn in turns]
     return [MISSING_STEPS]
-
-
-def _conversation_expected(case: dict) -> str | None:
-    turns = case.get("turns", [])
-    if not turns:
-        return None
-    from .engines.ai_oracles import reference_value
-
-    lines = []
-    for number, turn in enumerate(turns, 1):
-        if "expected" in turn:
-            value = turn["expected"]
-        elif "reference" in turn and isinstance(case.get("dataset"), list):
-            try:
-                value = reference_value(case["dataset"], turn["reference"])
-            except (KeyError, ValueError, TypeError):
-                lines.append(f"{number}. 【待确认：本轮参考资料或计算方式不可用】")
-                continue
-        else:
-            lines.append(f"{number}. 【待确认：本轮有来源支持的功能预期】")
-            continue
-        shown = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-        lines.append(f"{number}. 本轮回答应为：{shown}")
-    return "\n".join(lines)
 
 
 def functional_expected(case: dict) -> str | None:
@@ -114,7 +86,7 @@ def functional_expected(case: dict) -> str | None:
     if isinstance(legacy, list):
         legacy = "\n".join(_steps(legacy))
     if not isinstance(legacy, str) or not legacy.strip():
-        return _conversation_expected(case)
+        return None
     if case.get("kind") == "api" and re.fullmatch(r"HTTP\s+\d{3}(?:，并满足录制到的字段与结构)?", legacy):
         return None
     automation = case.get("extensions", {}).get("automation", {})

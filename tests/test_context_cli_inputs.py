@@ -1,7 +1,6 @@
 """Bounded agent reads and actual bridge commands preserve caller inputs and runtime identity."""
 import base64
 import hashlib
-import io
 import json
 import os
 import subprocess
@@ -204,21 +203,18 @@ class AgentReadTests(unittest.TestCase):
     def test_attachment_snapshot_survives_original_removal_and_preserves_binary(self):
         caller = self.root / "caller"
         caller.mkdir()
-        source = caller / "需求.bin"
+        source = caller / "项目资料.zip"
         source.write_bytes(b"\x00\xfforiginal")
-        spec = caller / "spec.json"
-        spec.write_text(json.dumps({"source": source.name, "metadata": {"file": "not-a-path"}}), encoding="utf-8")
-        argv = ["asset", "import", self.pid, "--file=" + str(spec)]
+        argv = ["import", str(source)]
         args = cli.parser().parse_args(argv)
         forwarded, stdin_text, attachments = command_input.for_bridge(args, argv)
+        self.assertEqual(forwarded, argv)
+        self.assertIsNone(stdin_text)
         source.unlink()
         mapping = command_input.materialize_attachments(attachments, self.root / "transport")
         self.assertEqual(Path(mapping[str(source)]).read_bytes(), b"\x00\xfforiginal")
-        self.assertIn("--file=-", forwarded)
-        with patch.dict(os.environ, {"AUTOSKILL_INPUT_MAP": json.dumps(mapping)}), patch("sys.stdin", io.StringIO(stdin_text)):
-            decoded = command_input.read_json("-", command="asset", action="import", base=caller)
-        self.assertEqual(decoded["source"], mapping[str(source)])
-        self.assertEqual(decoded["metadata"]["file"], "not-a-path")
+        with patch.dict(os.environ, {"AUTOSKILL_INPUT_MAP": json.dumps(mapping)}):
+            self.assertEqual(command_input.resolve_path(source.name, caller), mapping[str(source)])
 
     def test_runtime_context_selects_the_configured_workspace_and_usage_errors_are_json(self):
         token = base64.urlsafe_b64encode(json.dumps({"version": 1, "workspace": str(paths.workspace()), "port": 8876}).encode()).decode().rstrip("=")

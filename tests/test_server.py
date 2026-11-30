@@ -221,16 +221,13 @@ class ShareTests(Workspace):
         self.assertEqual(packed["secrets_not_included"], ["TD_PASSWORD"])
 
     def test_import_into_a_fresh_workspace_then_run(self):
-        packed = share.pack(out=str(Path(self.tmp.name) / "p.zip"), passphrase="correct horse 42")
+        packed = share.pack(out=str(Path(self.tmp.name) / "p.zip"))
         with tempfile.TemporaryDirectory() as other:
             os.environ["AUTOSKILL_WORKSPACE"] = other
             try:
                 without = share.import_pack(packed["file"])
                 self.assertEqual(([p["id"] for p in without["imported"]], without["missing_secrets"]), ([PID], ["TD_PASSWORD"]))
-                with self.assertRaisesRegex(ValueError, "口令"):
-                    share.import_pack(packed["file"], passphrase="wrong", overwrite=True)
-                restored = share.import_pack(packed["file"], passphrase="correct horse 42", overwrite=True)
-                self.assertEqual((restored["secrets_restored"], restored["missing_secrets"]), (["TD_PASSWORD"], []))
+                secrets.set_secret("TD_PASSWORD", "Passw0rd!demo")
                 self.assertEqual(self.run_cases("TC-API-004")["status"], "Pass")
                 again = share.import_pack(packed["file"])
                 self.assertEqual(again["skipped"][0]["id"], PID)  # never silently replaces an existing project

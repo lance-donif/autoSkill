@@ -277,7 +277,7 @@ def _case_sources(cases: dict, scope: dict) -> dict:
                     document.get("source") if isinstance(document, dict) else None]
         referenced.update(_capture_ids(declared))
     return {name: ref for name, ref in scope.items()
-            if not name.startswith("domain/conversations/") or name.split("/")[2] in referenced}
+            if not name.startswith(("domain/recordings/", "domain/conversations/")) or name.split("/")[2] in referenced}
 
 
 def _case_variable_references(case: dict, env_entry: dict | None = None) -> list[str]:

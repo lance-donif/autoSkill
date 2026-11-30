@@ -71,11 +71,11 @@ def _run_view(row, connection) -> dict:
     value.update(can_cancel=value["status"] in ACTIVE and not value["delete_requested"],
                  updated_at=value["finished_at"] or value["started_at"] or value["created_at"],
                  reason=reason[:600], reason_truncated=len(reason) > 600,
-                 read_url="/api/native-runs/" + quote(value["id"], safe="") if value["family"] == "native" else "/api/runs/" + quote(value["id"], safe=""))
+                 read_url="/api/runs/" + quote(value["id"], safe=""))
     return value
 
 
-def _runs(connection, binding: dict, *, limit: int, cursor: str | None) -> tuple[dict, dict, tuple]:
+def _runs(connection, binding: dict, *, limit: int, cursor: str | None) -> tuple[dict, dict]:
     if type(limit) is not int or limit < 1:
         raise bindings.BindingError("validation_error", "每页运行数量需要是正整数")
     where, parameters, source = _run_scope(connection, binding)
@@ -87,15 +87,10 @@ def _runs(connection, binding: dict, *, limit: int, cursor: str | None) -> tuple
         f"SELECT r.* FROM runs r WHERE {where} ORDER BY r.created_at DESC,r.id DESC LIMIT ? OFFSET ?", (*parameters, limit, offset))
     items = [_run_view(row, connection) for row in rows]
     page = bindings.page_info(sum(counts["states"].values()), len(items), limit, offset, revision, query)
-    return {"items": items, "page": {**page, "consistency": "live"}, "association": source}, counts, (where, parameters)
+    return {"items": items, "page": {**page, "consistency": "live"}, "association": source}, counts
 
 
-def _pending(connection, binding: dict, workflow: dict | None, counts: dict, scope: tuple) -> dict:
-    where, parameters = scope
-    judges = {}
-    if bindings.has_table(connection, "dialogue_judgements"):
-        judges = {row["state"]: row["n"] for row in connection.execute(
-            f"SELECT state,COUNT(*) n FROM dialogue_judgements WHERE run_id IN (SELECT r.id FROM runs r WHERE {where}) GROUP BY state", parameters)}
+def _pending(connection, binding: dict, workflow: dict | None, counts: dict) -> dict:
     operations = 0
     if binding["workflow_id"] and bindings.has_table(connection, "workflow_operations"):
         operations = connection.execute("SELECT COUNT(*) FROM workflow_operations o JOIN workflow_items i ON i.id=o.item_id "
@@ -103,8 +98,7 @@ def _pending(connection, binding: dict, workflow: dict | None, counts: dict, sco
                                         (binding["workflow_id"], binding["cycle_id"])).fetchone()[0]
     item_counts = (workflow or {}).get("counts", {})
     return {"runs": sum(counts["states"].get(status, 0) for status in ACTIVE), "deletions": counts["deleting"],
-            "workflow_items": sum(item_counts.get(status, 0) for status in OPEN_ITEMS), "uncertain_operations": operations,
-            "judgements": {key: count for key, count in judges.items() if key in ("queued", "leased")}}
+            "workflow_items": sum(item_counts.get(status, 0) for status in OPEN_ITEMS), "uncertain_operations": operations}
 
 
 def _report(report_id: str, *, run: dict | None = None) -> dict:
@@ -166,14 +160,14 @@ def read(host: str, host_session_id: str, *, binding_id: str | None = None, limi
         if target is not None:
             value = bindings.binding(connection, host, host_session_id, target)
             workflow = _workflow(connection, value)
-            runs, counts, scope = _runs(connection, value, limit=runs_limit, cursor=runs_cursor)
+            runs, counts = _runs(connection, value, limit=runs_limit, cursor=runs_cursor)
             reports = [_report("run_" + run["id"], run=run) for run in runs["items"]]
             if workflow:
                 reports.insert(0, _report(task_reports.workflow_report_id(value["workflow_id"], value["cycle_id"], connection=connection)))
             status = "stale_cycle" if workflow and workflow.get("stale_cycle") else "bound"
             if (workflow and workflow.get("missing")) or (value["run_id"] and not runs["page"]["total"]):
                 status = "reference_missing"
-            result.update(status=status, binding=value, workflow=workflow, runs=runs, pending=_pending(connection, value, workflow, counts, scope),
+            result.update(status=status, binding=value, workflow=workflow, runs=runs, pending=_pending(connection, value, workflow, counts),
                           reports=reports, refs=_references(value, workflow, runs),
                           cli_context={"session_id": value["task_session_id"], "host": host, "host_session_id": host_session_id,
                                        "workflow_id": value["workflow_id"], "cycle_id": value["cycle_id"], "workflow_binding": None})

@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "skills/autoskill/app"
 sys.path.insert(0, str(APP))
 
-from autoskill import builder, db, deletion, dialogue_judge, domain, execution_inputs, native_assets, native_run, paths, projects, reporting, runner
+from autoskill import builder, db, deletion, domain, execution_inputs, paths, projects, reporting, runner
 from autoskill.server import jobs, metrics, scheduler
 from autoskill.server.app import create_app
 
@@ -225,24 +225,6 @@ class DeletionTests(unittest.TestCase):
         saved.rename(objects)
         self.assertEqual(len(deletion.delete_runs([run["id"]], start_worker=False)["deleted"]), 1)
 
-    def test_native_manifests_are_independent_even_for_identical_frozen_content(self):
-        file = self.folder / "ai.json"
-        file.write_text(json.dumps({"endpoint": {"url": f"http://127.0.0.1:{self.server.server_port}/ok"}, "samples": [{"id": "a", "question": "q"}]}))
-        asset = native_assets.import_asset(self.pid, str(file), "ai-eval")
-        first = native_run.prepare(self.pid, asset["id"])
-        prepared = native_run.prepare(self.pid, asset["id"])
-        self.assertEqual(first["input_hash"], prepared["input_hash"])
-        self.assertNotEqual(first["input_manifest"], prepared["input_manifest"])
-        runner.enqueue(first)
-        response = deletion.delete_runs([first["id"]], start_worker=False)
-        self.assertEqual(response["errors"], [])
-        self.assertFalse(Path(first["input_manifest"]).exists())
-        self.assertTrue(Path(prepared["input_manifest"]).is_file())
-        manifest = native_run._frozen(prepared)
-        for ref in manifest["frozen_files"]:
-            self.assertTrue((paths.local() / "native-inputs/objects" / ref["sha256"]).exists())
-        self.assertEqual(native_assets.get(self.pid, asset["id"])["asset_version"], asset["asset_version"])
-
     def test_legacy_shared_manifest_is_removed_only_after_last_referencing_run(self):
         run = runner.create(self.pid)
         original = Path(run["input_manifest"])
@@ -306,19 +288,6 @@ class DeletionTests(unittest.TestCase):
         self.addCleanup(book.close)
         self.assertEqual(book.active.cell(2, 2).value, "未执行")
 
-    def test_deleting_run_removes_its_judgement_and_outbox(self):
-        run = self.finished()
-        request = dialogue_judge.submit_request({"run_id": run["id"]}, {"id": self.case["id"]}, 0, "问题", [], "回答", {}, {}, idempotency_key="request")
-        dialogue_judge.next_judgement(idempotency_key="claim", owner="deletion-test", run_id=run["id"])
-        response = deletion.delete_runs([run["id"]], start_worker=False)
-        self.assertEqual(response["errors"], [])
-        self.assertFalse(db.rows("SELECT * FROM dialogue_judgements"))
-        self.assertFalse(db.rows("SELECT * FROM dialogue_judge_attempts"))
-        self.assertFalse(db.rows("SELECT * FROM host_outbox WHERE occurrence_id = ?", (request["judge_id"],)))
-        self.assertFalse(db.rows("SELECT * FROM workflow_requests WHERE scope LIKE 'judge-%'"))
-        with self.assertRaisesRegex(ValueError, "已删除"):
-            dialogue_judge.submit_request({"run_id": run["id"]}, {"id": self.case["id"]}, 1, "迟到", [], "回答", {}, {}, idempotency_key="late")
-
     def test_active_real_child_cancels_then_deletes_without_late_results(self):
         slow = copy.deepcopy(self.case)
         slow["path"] = "/slow"
@@ -344,34 +313,6 @@ class DeletionTests(unittest.TestCase):
         self.assertIsNone(db.one("SELECT id FROM runs WHERE id = ?", (run["id"],)))
         self.assertFalse(db.rows("SELECT * FROM results WHERE run_id = ?", (run["id"],)))
         self.assertFalse(runner.evidence_dir(run["id"]).exists())
-
-    def test_native_process_tree_exits_before_its_evidence_is_removed(self):
-        source = self.folder / "native"
-        source.mkdir()
-        (source / "test_slow.py").write_text("import time,unittest\nclass Slow(unittest.TestCase):\n def test_wait(self):\n  time.sleep(30)\n")
-        asset = native_assets.import_asset(self.pid, str(source), "selenium-unittest", argv=["python", "-m", "unittest", "discover", "-v"])
-        run = native_run.enqueue(self.pid, asset["id"])
-        owner = runner.spawn(run["id"])
-        self.addCleanup(self.stop_child, owner)
-        heartbeat = runner.evidence_dir(run["id"]) / "native/heartbeat.json"
-        deadline = time.monotonic() + 15
-        while not heartbeat.exists() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        self.assertTrue(heartbeat.exists())
-        native_pid = json.loads(heartbeat.read_bytes())["pid"]
-        response = deletion.delete_runs([run["id"]], start_worker=False)
-        self.assertEqual(len(response["pending"]), 1)
-        self.assertTrue(heartbeat.exists())
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
-            jobs.sweep()
-            if not db.one("SELECT id FROM runs WHERE id = ?", (run["id"],)) and not runner.process_alive(owner):
-                break
-            time.sleep(0.02)
-        self.assertFalse(runner.process_alive(native_pid))
-        self.assertFalse(runner.process_alive(owner))
-        self.assertIsNone(db.one("SELECT id FROM runs WHERE id = ?", (run["id"],)))
-        self.assertFalse(heartbeat.parent.exists())
 
     def test_http_single_batch_partial_and_path_validation(self):
         run = self.finished()

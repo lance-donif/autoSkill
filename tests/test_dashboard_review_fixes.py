@@ -237,8 +237,6 @@ class DashboardReviewTests(unittest.TestCase):
         finished = False
 
         def diagnostic_response(request, path, query):
-            if path == '/api/engines':
-                return {'engines': [{'id': 'ai-eval', 'name': '合成诊断执行器'}]}
             if path == '/api/diagnostics':
                 commands.append(request.post_data_json)
                 return {'id': 'diagnostic-owned', 'status': 'Running'}

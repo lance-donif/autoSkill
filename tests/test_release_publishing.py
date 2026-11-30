@@ -45,7 +45,7 @@ class ReleasePublishingTests(unittest.TestCase):
             proof = base / 'proof'
             proof.mkdir()
             (proof / 'verify.json').write_text(json.dumps({'ok': True}))
-            (proof / 'doctor.json').write_text(json.dumps({'ok': True, 'browser_launch': {'playwright': 'ok', 'selenium': 'ok'}}))
+            (proof / 'doctor.json').write_text(json.dumps({'ok': True, 'browser_launch': {'playwright': 'ok'}}))
             (proof / 'python-tests.txt').write_text('Ran 117 tests in 100.0s\n\nOK (skipped=2)\n')
             archive = base / 'autoSkill-Windows-x64-Offline.zip'
             with zipfile.ZipFile(archive, 'w') as bundle:

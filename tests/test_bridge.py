@@ -167,7 +167,7 @@ class BridgeTests(Sandbox):
         self.cli("project", "create", "--name", "p", "--url", "http://127.0.0.1:9", "--id", "boxed")
         outside = str(Path(self.tmp.name) / "outside")
         for argv in (["report", "boxed", "--out", outside], ["export", "scripts", "boxed", "--out", outside],
-                     ["pack", "--out", outside], ["pack", "--full"], ["pack", "--include-secrets", "--passphrase", "x"]):
+                     ["pack", "--out", outside], ["pack", "--full"]):
             code, out, _ = self.cli(*argv)
             self.assertEqual(code, 2, argv)
             self.assertIn("error", json.loads(out), argv)

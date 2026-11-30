@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "skills/autoskill/app"
 sys.path.insert(0, str(APP))
 
-from autoskill import builder, data_refs, db, deletion, execution_inputs, execution_requests, host_bindings, host_context, native_assets, paths, projects, runner, task_context
+from autoskill import builder, data_refs, db, deletion, execution_inputs, execution_requests, host_bindings, host_context, paths, projects, runner, task_context
 from autoskill.server import jobs
 from autoskill.server.app import create_app
 
@@ -308,16 +308,11 @@ class ExecutionRequestTests(unittest.TestCase):
         self.assertEqual(retry["session_id"], "legacy-task")
         self.assertEqual(execution_inputs.load(retry)["inputs"], {})
 
-    def test_public_http_admits_replay_and_native_then_real_worker_executes_each_once(self):
-        file = self.root / "conversation.json"
-        file.write_text(json.dumps({"endpoint": {"url": f"http://127.0.0.1:{self.site.server_port}/ask"},
-                                    "samples": [{"id": "number", "question": "Value?", "expected": 42}]}), encoding="utf-8")
-        asset = native_assets.import_asset(self.pid, str(file), "ai-eval")
-        native = {"family": "native", "project_id": self.pid, "asset_id": asset["id"], "session_id": "task-native", "host": "dsh", "host_session_id": "host-session-a"}
+    def test_public_http_admits_replay_then_real_worker_executes_each_once(self):
         self.dispatch.stop()
         with TestClient(create_app(start_worker=False), base_url="http://127.0.0.1") as client:
             replies = []
-            for index, request in enumerate((self.request, native)):
+            for index, request in enumerate((self.request,)):
                 body = {"scope": self.scope, "idempotency_key": "real-" + str(index), "request": request}
                 response = client.post("/api/execution-requests", json=body)
                 self.assertEqual(response.status_code, 200, response.text)
@@ -333,10 +328,10 @@ class ExecutionRequestTests(unittest.TestCase):
                 if all(row["run"]["status"] in db.FINISHED for row in statuses):
                     break
                 time.sleep(0.04)
-            self.assertEqual([row["run"]["status"] for row in statuses], ["Pass", "Pass"], statuses)
-        self.assertEqual(sorted(self.site.calls), ["/ask", "/effect"])
-        self.assertEqual(len(db.rows("SELECT * FROM runs")), 2)
-        self.assertEqual(len(db.rows("SELECT * FROM results")), 2)
+            self.assertEqual([row["run"]["status"] for row in statuses], ["Pass"], statuses)
+        self.assertEqual(self.site.calls, ["/effect"])
+        self.assertEqual(len(db.rows("SELECT * FROM runs")), 1)
+        self.assertEqual(len(db.rows("SELECT * FROM results")), 1)
         for receipt in replies:
             run = db.one("SELECT * FROM runs WHERE id = ?", (receipt["run_id"],))
             self.assertTrue(data_refs.resolve(run["input_manifest"]).is_file())

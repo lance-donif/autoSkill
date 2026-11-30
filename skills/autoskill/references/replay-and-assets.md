@@ -11,13 +11,13 @@
 - `business`：页面调用了业务接口，已保存对应候选，是否可复用须看独立验证和发布回执。
 - `none`：本次没有生成普通 HTTP 接口用例。纯页面跳转不生成接口用例；也要检查 `api_uncompiled` 和会话捕获，不能据此断言没有 WebSocket 或上传等业务通信。页面能否打开由页面用例验证。
 
-`conversation_captures.capture_scope` 说明筛选策略及各来源保留、排除的数量；`complete_network_log: false` 表示这是筛选后的业务捕获，不是浏览器全量网络日志。旧 HAR 缺少请求类型时，会保守保留无法确认是页面资源的请求。`api_uncompiled` 列出捕获但尚未生成普通 HTTP 回放用例的请求，例如 multipart 上传和 WebSocket；保留可获得的请求体、认证与消息，缺失的文件字节明确标记，不能宣称已能直接回放或导出为完整 Postman 用例。对话接口可按 `conversation build` 的显式字段映射生成多轮会话资产。
+`network_capture.capture_scope` 说明筛选策略及各来源保留、排除的数量；`complete_network_log: false` 表示这是筛选后的业务捕获，不是浏览器全量网络日志。旧 HAR 缺少请求类型时，会保守保留无法确认是页面资源的请求。`api_uncompiled` 列出捕获但尚未生成普通 HTTP 回放用例的请求，例如 multipart 上传和 WebSocket；保留可获得的请求体、认证与消息，缺失的文件字节明确标记，不能宣称已能直接回放或导出为完整 Postman 用例。
 
 普通录制会把 UI 与 API 候选分别安排验证。API 使用冷的 HTTP 会话，不借用浏览器 Cookie 或已保存登录；认证、提取变量、创建/查询/修改/删除的数据依赖须通过接口依赖图自理。使用 `run <项目> --candidate <候选ID> --api-only --inputs <运行参数文件>` 可主动验证指定候选和不同输入；运行参数由你准备，`{{RAND}}` 每次生成，不能以旧响应中的固定资源 ID 冒充可复用数据链。
 
-HAR 候选只有 observation 预期时，首次 API 回放只核对录制时的观测值。由你读取原需求、已交付用例表和接口资料，保留录制请求作为技术依据，使用已有 `workflow start` → `workflow next` / `workflow submit` 继续一份纯 API 验证：提交来源、需求、场景和 `kind: api` 的独立 oracle，再在 materialize 提交登录、造数、业务校验、清理的 API 候选、依赖提取与场景 bindings。沿用原设计任务的 `--session`，从 `plan show` 选中设计行，将该行的 **`execution_source` 原样复制到 `extensions.test_case_document.source`**，功能描述、前置、步骤和预期也取自同一行；不能只写 Excel 路径和行编号。按[执行文档的接口补全示例](workflow/execution.md)核对公开的绑定、执行及发布回执，再确认原 `task_id`、原 `delivery_excel` 的对应行已经回填；失败未入库也要保留在原表中。这些数据由你准备，不让用户填 JSON 或重新调用技能；原 candidate 包及失败报告不改写。只有需求或认证确实无法确定时说明具体缺口，不能仅改 observation 标签、照抄错误响应或省略数据依赖来声称已生成可复用接口。
+HAR 观测用于定位录制请求。按用例表和独立需求建立 API 断言，使用同一 `--session` 绑定设计行并实际回放。
 
-接口只返回受理状态时，可由有来源的 API 后置用例检查真实业务结果；用 `extensions.postconditions` 显式关联，后置通过 `depends_on` 追溯原动作，单选动作也会实际执行后置。全部后置在同一运行通过后才形成动作的业务 Pass 与完整发布集合；后置失败不能用受理状态掩盖。字段与示例见[执行文档](workflow/execution.md#显式后置检查删除已受理不等于业务已完成)。
+接口只返回受理状态时，可由有来源的 API 后置用例检查真实业务结果；用 `extensions.postconditions` 显式关联，后置通过 `depends_on` 追溯原动作，单选动作也会实际执行后置。全部后置在同一运行通过后才形成动作的业务 Pass 与完整发布集合；后置失败不能用受理状态掩盖。
 
 纯 API 工作流可冷验证；混合工作流里的 API 若没有冷会话回执，会保留未发布原因。由你在同一技能内续做对应纯 API 范围验证，不能声称混合工作流已自动完成所有接口的独立验证。也不能把只依赖浏览器状态才能运行的录制描述为独立可复用 API 流程。
 
@@ -28,7 +28,6 @@ HAR 候选只有 observation 预期时，首次 API 回放只核对录制时的�
 ```
 autoskill run <项目>                          # 全部用例；前置用例（如登录）自动先执行
 autoskill run <项目> --case TC-UI-002         # 指定用例，可重复 --case
-autoskill run <项目> --engine selenium        # 页面用例换 Selenium 回放（默认 Playwright）
 autoskill run <项目> --kind api               # 只回放接口用例
 autoskill run <项目> --headless               # 本次显式隐藏窗口；省略时沿用已保存的回放窗口偏好
 autoskill export postman <项目>               # Postman 集合 + 环境（不含凭据值）

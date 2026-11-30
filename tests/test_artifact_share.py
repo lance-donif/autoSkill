@@ -269,30 +269,16 @@ class ArtifactShareTests(unittest.TestCase):
         with zipfile.ZipFile(target) as archive:
             self.assertIn(share.MANIFEST, archive.namelist())
 
-    def test_full_pack_includes_native_assets_and_domain_objects(self):
-        self.create_assets()
-        skill = self.root / "skill"
-        skill.mkdir()
-        (skill / "SKILL.md").write_text("fixture", encoding="utf-8")
-        with patch.object(paths, "SKILL", skill), patch.object(paths, "VENDOR", skill / "vendor"):
-            package = share.pack_full(str(self.root / "full.zip"))["file"]
-        with zipfile.ZipFile(package) as archive:
-            prefix = f"autoskill/workspace/projects/{PID}/"
-            self.assertEqual(archive.read(prefix + "input/fixture.json"), b'{"fixture":true}')
-            self.assertEqual(archive.read(prefix + "scripts/pages/login.py"), b"class LoginPage:\n    pass\n")
-            self.assertTrue(any(name.startswith(prefix + "domain/objects/") for name in archive.namelist()))
-
-    def test_pack_note_distinguishes_raw_source_auth_from_optional_encrypted_store(self):
+    def test_pack_note_describes_preserved_source_auth(self):
         domain.attach(PID, "sources/request.curl", b"curl -H 'Authorization: Bearer synthetic-source-token' https://fixture.invalid", None)
-        plain = share.pack([PID], str(self.root / "plain.zip"))
-        self.assertIn("认证信息按原文保留", plain["note"])
-        self.assertIn("未单独导出本机凭据库", plain["note"])
         secrets.set_secret("ARTIFACT_NOTE_TOKEN", "synthetic-store-token")
         projects.save_cases(PID, [builder.api_case("TC-API-001", "fixture", "GET", "/fixture", {"status": 204},
                                                    headers={"Authorization": "${ENV:ARTIFACT_NOTE_TOKEN}"})])
-        encrypted = share.pack([PID], str(self.root / "encrypted.zip"), "fixture-passphrase")
-        self.assertIn("认证信息按原文保留", encrypted["note"])
-        self.assertIn("单独导出的本机凭据已用口令加密", encrypted["note"])
+        plain = share.pack([PID], str(self.root / "plain.zip"))
+        self.assertIn("认证信息按原文保留", plain["note"])
+        self.assertIn("ARTIFACT_NOTE_TOKEN", plain["secrets_not_included"])
+        with zipfile.ZipFile(plain["file"]) as archive:
+            self.assertNotIn(b"synthetic-store-token", b"".join(archive.read(member) for member in archive.namelist()))
 
 
 if __name__ == "__main__":

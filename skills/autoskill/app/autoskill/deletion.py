@@ -185,16 +185,6 @@ def _tables(connection) -> set[str]:
     return {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
 
 
-def _cancel_judges(connection, run_id: str) -> None:
-    if "dialogue_judgements" not in _tables(connection):
-        return
-    connection.execute("UPDATE dialogue_judgements SET state = 'cancelled', finished_at = ? WHERE run_id = ? AND state IN ('queued','leased')", (db.now(), run_id))
-    connection.execute("UPDATE dialogue_judge_attempts SET state = 'cancelled', finished_at = ? WHERE judge_id IN "
-                       "(SELECT id FROM dialogue_judgements WHERE run_id = ?) AND state = 'leased'", (db.now(), run_id))
-    connection.execute("UPDATE host_outbox SET state = 'cancelled', updated_at = ? WHERE occurrence_id IN "
-                       "(SELECT id FROM dialogue_judgements WHERE run_id = ?) AND state != 'delivered'", (db.now(), run_id))
-
-
 def _request(run_id: str) -> dict | None:
     run = db.one("SELECT project_id FROM runs WHERE id = ?", (run_id,))
     if not run:
@@ -204,7 +194,6 @@ def _request(run_id: str) -> dict | None:
         connection.execute("UPDATE runs SET delete_requested = 1, deletion_error = '', cancel = 1, "
                            "finished_at = CASE WHEN status = 'Queued' THEN ? ELSE finished_at END, "
                            "status = CASE WHEN status = 'Queued' THEN 'Cancelled' ELSE status END WHERE id = ?", (db.now(), run_id))
-        _cancel_judges(connection, run_id)
         _unlink_workflows(connection, run_id)
         row = connection.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
         return dict(row) if row else None
@@ -311,20 +300,6 @@ def _shared_input(run_id: str, file: Path) -> bool:
     return False
 
 
-def _remove_judges(connection, run_id: str) -> None:
-    if "dialogue_judgements" not in _tables(connection):
-        return
-    identities = [row[0] for row in connection.execute("SELECT id FROM dialogue_judgements WHERE run_id = ?", (run_id,))]
-    for identity in identities:
-        connection.execute("DELETE FROM dialogue_judge_attempts WHERE judge_id = ?", (identity,))
-        connection.execute("DELETE FROM host_outbox WHERE occurrence_id = ?", (identity,))
-        connection.execute("DELETE FROM workflow_requests WHERE scope IN (?,?)", ("judge-submit:" + identity, "judge-control:" + identity))
-    connection.execute("DELETE FROM dialogue_judgements WHERE run_id = ?", (run_id,))
-    connection.execute("DELETE FROM workflow_requests WHERE scope IN (?,?)", ("judge-request:" + run_id, "judge-cancel:" + run_id))
-    connection.execute("DELETE FROM workflow_requests WHERE scope LIKE 'judge-claim:%' AND json_valid(response) "
-                       "AND json_extract(response, '$.task.run_id') = ?", (run_id,))
-
-
 def _unlink_workflows(connection, run_id: str) -> None:
     if "workflow_items" not in _tables(connection):
         return
@@ -341,7 +316,6 @@ def _unlink_workflows(connection, run_id: str) -> None:
 def _remove_rows(run: dict) -> None:
     with db.connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
-        _remove_judges(connection, run["id"])
         _unlink_workflows(connection, run["id"])
         connection.execute("DELETE FROM results WHERE run_id = ?", (run["id"],))
         connection.execute("UPDATE schedule_occurrences SET run_id = NULL, status = 'deleted', reason = '执行记录已删除' WHERE run_id = ?", (run["id"],))

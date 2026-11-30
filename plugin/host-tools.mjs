@@ -58,7 +58,7 @@ export function toolDefinitions(service) {
     presentResult: (args, result) => presentation(args, result),
   }, {
     name: 'autoskill_task',
-    description: '通过现有内核操作 autoSkill：binding.put/select 明确当前任务；judge 领取和提交沿原幂等键和租约；run.start 异步入队，run.cancel 显式取消；report.retry 只重试报告。request_id 每次新操作唯一，重试沿用原值。payload 保持对应 HTTP/CLI 合同，其他能力继续使用 autoSkill CLI。',
+    description: '通过现有内核操作 autoSkill：binding.put/select 明确当前任务；run.start 异步入队，run.cancel 显式取消；report.retry 只重试报告。request_id 每次新操作唯一，重试沿用原值。payload 保持对应 HTTP/CLI 合同，其他能力继续使用 autoSkill CLI。',
     parameters: { type: 'object', properties: { operation: { type: 'string', enum: TASK_OPERATIONS }, binding_id: { type: 'string' },
       request_id: { type: 'string' }, payload: { type: 'object', additionalProperties: true } }, required: ['operation', 'request_id'], additionalProperties: false },
     output,

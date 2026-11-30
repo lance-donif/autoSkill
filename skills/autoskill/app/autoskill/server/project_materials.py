@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import tempfile
 from pathlib import Path
 
@@ -24,10 +23,9 @@ def _import(spec: dict) -> dict:
     if not isinstance(source, str) or not source.strip():
         raise ValueError("请提供运行 autoSkill 的本机 ZIP 路径，或选择文件上传")
     overwrite = spec.get("overwrite", False)
-    passphrase = spec.get("passphrase")
-    if type(overwrite) is not bool or (passphrase is not None and not isinstance(passphrase, str)):
+    if type(overwrite) is not bool:
         raise ValueError("导入参数无效")
-    return share.import_pack(str(Path(source).expanduser()), passphrase=passphrase or None, overwrite=overwrite)
+    return share.import_pack(str(Path(source).expanduser()), overwrite=overwrite)
 
 
 async def _upload_raw(project_id: str, request: Request, expected_workspace: str | None = None):
@@ -98,11 +96,6 @@ def register(app: DashboardApp) -> None:
 
     @app.post("/api/shares/upload")
     async def upload(request: Request):
-        value = request.headers.get("x-autoskill-passphrase", "")
-        try:
-            passphrase = base64.b64decode(value, validate=True).decode("utf-8") if value else None
-        except (ValueError, UnicodeError) as error:
-            raise ValueError("分享包口令编码无效") from error
         folder = paths.local() / "share-imports"
         folder.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=folder, suffix=".zip", delete=False) as temporary:
@@ -111,7 +104,7 @@ def register(app: DashboardApp) -> None:
             with file.open("wb") as stream:
                 async for chunk in request.stream():
                     stream.write(chunk)
-            return await asyncio.to_thread(share.import_pack, str(file), passphrase=passphrase,
+            return await asyncio.to_thread(share.import_pack, str(file),
                                            overwrite=request.headers.get("x-autoskill-overwrite") == "1")
         finally:
             file.unlink(missing_ok=True)

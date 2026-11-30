@@ -4,7 +4,6 @@ version = "2.7.0"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "colorama==0.4.6",
-    "cryptography==50.0.0; sys_platform == 'linux'",
     "h11==0.16.0",
     "httpx[socks]==0.28.1",
     "jsonschema==4.26.0",
