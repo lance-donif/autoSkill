@@ -1,0 +1,78 @@
+{
+  "release": {
+    "entries": 9924,
+    "unpacked_bytes": 941241594,
+    "tag": "v2.7.1",
+    "archive_sha256": "c567a19aced8a75436efb919d35a55e99fcf250355470bf372e6291cccd6e8d5",
+    "zip_bytes": 375045265,
+    "zip_crc_ok": true,
+    "uv_lock_sha256": "43feb2a49a3028e71ab5affa2d60f890a76d37b97686d90ff6595fefe9bdf663"
+  },
+  "captcha": "1234",
+  "load": {
+    "run_id": "run-ad81a5896b54",
+    "requests": 2
+  },
+  "target": "linux-x64",
+  "system": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.39",
+  "runtime_files_verified": 9652,
+  "python": "3.12.10",
+  "center": {
+    "role": "center",
+    "version": "2.7.1"
+  },
+  "knowledge": {
+    "file": "验收/工单.md",
+    "sha256": "73c44a41d53816a48ca23f9065061668b46c38f3def785401f8f6ceeea18e4c3"
+  },
+  "tools_in_bundle": {
+    "chrome": "linux-x64/chrome/chrome-linux64/chrome",
+    "agent_browser": "linux-x64/agent-browser/agent-browser"
+  },
+  "browser_launch": {
+    "playwright": "ok"
+  },
+  "playwright": {
+    "run_id": "run-0fdc16af20a2",
+    "title": "回放创建的工单",
+    "displayed_priority": "高"
+  },
+  "required_field": {
+    "run_id": "run-e2b690d1fe82",
+    "empty_title_message": "请填写标题"
+  },
+  "api": {
+    "run_id": "run-57cb5f1b53df",
+    "title": "接口回放工单",
+    "priority": "high",
+    "status": 201
+  },
+  "retry": {
+    "report_id": "run_run-57cb5f1b53df",
+    "missing_status": "failed",
+    "restored_status": "ready",
+    "snapshot_sha256": "afb2ed5a6f0b4edbc97ffd9b5917bc7823a0142b6d3d76c188e2acff691cbd08",
+    "source_hash": "afb2ed5a6f0b4edbc97ffd9b5917bc7823a0142b6d3d76c188e2acff691cbd08",
+    "runs_and_results": [
+      3,
+      6
+    ],
+    "files": {
+      "excel": "c0fb4cbbc2d1b37ae28ae0430bbdb37e57b8b3e262e263a7592c435be563230d",
+      "markdown": "bf7cecc09fbdf356cc8f577d1b23e71ada04e094e4d2da99cb4b5013035b6a93",
+      "bugs": "be30141181ad26fcfeac861a294ab2d5a4034ff367d3f150cb5fb6c493c78e80",
+      "case_sheet_sha256": "e60d0ca15e233e5a021f5bed522deda25ed82fd8c6a8056dc5bfdabc43cab3cb"
+    },
+    "api_requests_before_and_after": [
+      13,
+      13
+    ]
+  },
+  "setup": {
+    "platform": "linux-x64",
+    "machine": "x86_64",
+    "distribution": "Ubuntu 24.04.5 LTS",
+    "chrome": "Google Chrome for Testing 157.0.8103.78",
+    "display": ":99"
+  }
+}
