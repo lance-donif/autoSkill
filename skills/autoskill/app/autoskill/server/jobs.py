@@ -109,8 +109,8 @@ def ensure_worker() -> dict:
                 # The child writes its token only after taking the lifetime lock. Probing
                 # that lock during startup can make the child mistake us for a dispatcher.
                 state = _state()
-                if state.get("token") == token and state.get("pid") == child.pid and child.poll() is None:
-                    return {"status": "started", "pid": child.pid, "reason": ""}
+                if state.get("token") == token and runner.process_alive(state.get("pid")) and child.poll() is None:
+                    return {"status": "started", "pid": state["pid"], "reason": ""}
             if child is not None and child.poll() is not None:
                 return {"status": "unavailable", "pid": None, "reason": "后台队列在启动期间退出；运行已保存，可重试启动现有队列"}
             time.sleep(0.02)

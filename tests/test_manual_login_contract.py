@@ -70,7 +70,7 @@ class ManualLoginTarget(BaseHTTPRequestHandler):
 
 class IsolatedContract(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix="manual-login-contract-")
+        temporary = tempfile.TemporaryDirectory(prefix="manual-login-contract-", ignore_cleanup_errors=True)
         self.addCleanup(temporary.cleanup)
         environment = patch.dict(os.environ, {
             "AUTOSKILL_WORKSPACE": temporary.name, "AUTOSKILL_BRIDGE": "off",
