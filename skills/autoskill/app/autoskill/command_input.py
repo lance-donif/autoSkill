@@ -91,6 +91,17 @@ def for_bridge(args, argv: list[str]) -> tuple[list[str], str | None, list[dict]
         stdin_text = json.dumps(payload, ensure_ascii=False)
         option = "--inputs" if args.command == "run" else "--file"
         forwarded = _file_stdin(forwarded, option)
+    elif args.command == "browser" and getattr(args, "args", None) and args.args[:1] == ["batch"]:
+        rest = args.args[1:]
+        file_arg = None
+        if rest[:1] == ["--file"] and len(rest) >= 2:
+            file_arg = rest[1]
+        elif rest and rest[0].startswith("--file="):
+            file_arg = rest[0].split("=", 1)[1]
+        if file_arg is not None:
+            payload = read_json(file_arg, base=root)
+            stdin_text = json.dumps(payload, ensure_ascii=False)
+            forwarded = _file_stdin(forwarded, "--file")
     elif args.command == "knowledge" and action == "write":
         stdin_text = sys.stdin.read() if args.file == "-" else Path(resolve_path(args.file, root)).read_text(encoding="utf-8-sig")
         forwarded = _file_stdin(forwarded, "--file")

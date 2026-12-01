@@ -4,11 +4,16 @@ from __future__ import annotations
 import copy
 import json
 import re
+import threading
+import time
 import uuid
 from pathlib import Path
 
 from . import data_refs, db, execution_inputs, paths, projects, task_state
 from .locking import project_lock
+
+_backoff_lock = threading.Lock()
+_completion_backoff: dict[str, tuple[int, float]] = {}
 
 
 def _root() -> Path:
@@ -235,6 +240,20 @@ def publish_auth(candidate_id: str, published_ids: list[str]) -> None:
         execution_inputs.write_json(_file(candidate_id), task)
 
 
+def note_completion_failure(run_id: str) -> float:
+    """Record a failed completion attempt with exponential backoff up to 60 seconds."""
+    with _backoff_lock:
+        attempts = (_completion_backoff.get(run_id, (0, 0.0))[0]) + 1
+        delay = min(60.0, float(2 ** min(attempts - 1, 6)))
+        _completion_backoff[run_id] = (attempts, time.monotonic() + delay)
+        return delay
+
+
+def clear_completion_failure(run_id: str) -> None:
+    with _backoff_lock:
+        _completion_backoff.pop(run_id, None)
+
+
 def complete_run(run: dict) -> dict | None:
     link_file = _root() / "run-links" / (run["id"] + ".json")
     if not link_file.is_file():
@@ -253,6 +272,7 @@ def complete_run(run: dict) -> dict | None:
         batch["publication"] = receipt
         _publish_auth(task, set(receipt["published_ids"]))
         execution_inputs.write_json(_file(task["id"]), task)
+        clear_completion_failure(run["id"])
         return {"candidate_id": task["id"], "batch_id": batch["id"], **receipt}
 
 
@@ -269,14 +289,22 @@ def receipt(run_id: str) -> dict | None:
 def pending_completions() -> list[dict]:
     """Find terminal runs whose deterministic completion receipt was interrupted."""
     pending = []
+    now = time.monotonic()
     for file in _root().glob("candidate-*/candidate.json"):
-        task = json.loads(file.read_bytes())
-        for batch in task["batches"]:
-            if batch["publication"].get("complete") or not batch["run_ids"]:
+        try:
+            task = json.loads(file.read_bytes())
+        except (OSError, ValueError):
+            continue
+        for batch in task.get("batches", []):
+            if batch.get("publication", {}).get("complete") or not batch.get("run_ids"):
                 continue
             runs = [db.one("SELECT * FROM runs WHERE id = ?", (identity,)) for identity in batch["run_ids"]]
             if all(run and run["status"] in db.FINISHED for run in runs):
-                pending.extend(runs)
+                for run in runs:
+                    with _backoff_lock:
+                        until = _completion_backoff.get(run["id"], (0, 0.0))[1]
+                    if now >= until:
+                        pending.append(run)
     return pending
 
 
@@ -296,13 +324,18 @@ def design_bindings(run: dict, plan_case: str | None = None) -> list[tuple[str, 
     return bindings
 
 
-def bind_run(run: dict, *, candidate_id: str | None = None, plan_case: str | None = None) -> list[dict]:
+def bind_run(run: dict, *, candidate_id: str | None = None, plan_case: str | None = None, sync: bool = True) -> list[dict]:
     from . import plan
 
     receipts = []
+    folders: set[Path] = set()
     for design_id, case, folder in design_bindings(run, plan_case):
-        receipts.append(plan.bind_execution(design_id, run["project_id"], case, run["id"], folder=folder, candidate_id=candidate_id))
-        plan.sync(quiet=True, folder=folder, run_id=run["id"])
+        receipts.append(plan.bind_execution(design_id, run["project_id"], case, run["id"], folder=folder,
+                                            candidate_id=candidate_id, sync=False))
+        folders.add(folder)
+    if sync:
+        for folder in folders:
+            plan.sync(quiet=True, folder=folder, run_id=run["id"])
     return receipts
 
 
@@ -355,10 +388,18 @@ def queue(candidate_id: str, *, case_ids: list[str] | None = None, engine: str =
                                 "published_ids": [], "unpublished": dict(batch["preparation_errors"])}
         task["batches"].append(batch)
         execution_inputs.write_json(_file(candidate_id), task)
+        sync_folders: dict[Path, str] = {}
         for run in prepared:
             execution_inputs.write_json(_root() / "run-links" / (run["id"] + ".json"), {"candidate_id": candidate_id, "batch_id": batch["id"]})
             runner.enqueue(run)
-            bind_run(run, candidate_id=candidate_id, plan_case=plan_case)
+            bind_run(run, candidate_id=candidate_id, plan_case=plan_case, sync=False)
+            for _design_id, _case, folder in design_bindings(run, plan_case):
+                sync_folders[folder] = run["id"]
+        if sync_folders:
+            from . import plan
+
+            for folder, last_run_id in sync_folders.items():
+                plan.sync(quiet=True, folder=folder, run_id=last_run_id)
     if start and prepared:
         from .server.jobs import ensure_worker
 

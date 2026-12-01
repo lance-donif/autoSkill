@@ -25,7 +25,7 @@ description: 在 DSH/AI 对话中一次完成测试：先交付完整14列用例
 | PowerShell | `& "<本目录>\autoskill.cmd" <命令>` |
 | cmd | `"<本目录>\autoskill.cmd" <命令>` |
 
-每条命令输出一个 JSON。**同一会话内一条一条地执行**：等上一条返回再发下一条，也不要用 `;` 把几条串在一起——下一条要用的元素编号就在上一条的返回里，而且前一条报错并不会让后面的停下。不同 AI 会话可以并行执行各自的任务。插件注入了 `--runtime-context` 时，每条命令保留该前缀，它绑定本次插件的工作区和端口；会话标识仍由各任务独立选择。
+每条命令输出一个 JSON。**同一会话内一条一条地执行**：等上一条返回再发下一条，也不要用 `;` 把几条串在一起——前一条报错并不会让后面的停下。需要连续填写多个已知定位器的表单字段或连续做多项同页断言时，优先使用 `autoskill browser batch --file -` 一次提交有序 JSON 步骤数组（首错即停，末尾只返回一次最新 `snapshot`），减少工具往返和上下文快照累积；只有在页面结构未知或需要读取新 `@e` 编号时再拆回合。不同 AI 会话可以并行执行各自的任务。插件注入了 `--runtime-context` 时，每条命令保留该前缀，它绑定本次插件的工作区和端口；会话标识仍由各任务独立选择。
 
 **浏览器默认可见。用户明确要求隐藏本次窗口时，才给 `record start`、`run`、`login` 加 `--headless`。** 用户明确要求显示时带 `--headed`，优先于先前设置。未指定时沿用用户已保存的窗口偏好。后台调度沿用同样的窗口选择。若环境缺少图形桌面，说明阻塞原因，等待桌面可用或用户选择隐藏后再执行。临时覆盖不改写保存的窗口偏好。
 
@@ -46,7 +46,7 @@ description: 在 DSH/AI 对话中一次完成测试：先交付完整14列用例
 1. 依据需求设计业务目标、前置、操作和独立预期。设计表只列来源支持的验收点。技术属性仅用于定位时留在执行步骤，需求明确要验证属性时写入预期。沿用已核实的项目与用例编号，缺少时按项目或业务词查询。新增行提供 `id`、`title`、`business_path`、`preconditions`、`steps`、`expected` 和 `source`。完整覆盖或自定义格式按需读取 [test-cases 设计规范](references/test-cases/SKILL.md)。
 2. 用 `plan write <项目> --file <设计文件> --expected-cases <预定行数>` 生成正式 14 列 `delivery_excel`。需求留有开放范围、没有预定行数时省略 `--expected-cases`。记录 `task_id` 和 `initial_report_id`（首次的 `test_report.report_id`）。回执为 `ready` 后，按其 `sha256` 核对并先交付 **`initial_excel` 冻结初版**。初版与此刻的 `delivery_excel` 同字节，全表为未执行。顶层 `excel` 是供命令读写的 11 列内部表。初版失败时依 `stage` 和 `error` 修复条件，用 `task-report <初版报告编号> --retry` 从原快照恢复。
 3. 用 `plan show` 逐行读取同一任务设计。已有用例能验证本行预期时先关联，再直接回放。新增 UI 行在同一 `--session` 用 `record start <项目>` 开始，从入口连续操作到本行的交付或验收终点。每项预期都核对目标、时点、期望值和相应 `check` 回执。前置断言只证明前置时的状态。缺项时在对应步骤补查，需要时用 `record status` 核对已录步骤。无法验证的项目写入实际结论。最后用 `record stop --title <业务标题> --subproject <功能区域> --plan <本行编号>` 冻结整段候选和安排验证，保留 `candidate_id`、`run_id`、`run_ids` 和实际失败。中途可恢复时继续原录制。确需重录或复测时仍沿用原任务和本行编号，保留前次回执。
-4. 对每个返回的 `run_id` 用 `run-status <run_id> --brief` 等待真实结果与发布回执。发布未完成时继续查询。需要逐条定位时省略 `--brief`。执行按原任务、设计行编号、冻结版本与实际运行回填原 `delivery_excel`。核对原步骤和预期、执行结果与未执行原因。工作簿的「编号映射」可从 FT 标识查到原始编号和冻结定义。
+4. 结束录制时优先使用 `record stop --title <业务标题> --subproject <功能区域> --plan <本行编号> --wait` 直接等待本次候选验证与发布完成；若未带 `--wait`，则对返回的 `run_id` 用 `run-status <run_id> --brief --wait` 阻塞等待真实结果与发布回执（仅在 `timed_out: true` 时继续查询，不要反复手工轮询）。需要逐条定位时省略 `--brief`。执行按原任务、设计行编号、冻结版本与实际运行回填原 `delivery_excel`。核对原步骤和预期、执行结果与未执行原因。工作簿的「编号映射」可从 FT 标识查到原始编号和冻结定义。
 5. 只有独立业务、已声明性能目标及实际证据满足条件，并且所需依赖也通过时，才发布可复用 UI/API 案例。以返回的 **`published_ids`** 为入库事实；`unpublished` 保留未发布原因。部分通过时仅发布合格子集，Excel 和执行证据保留失败及未执行原因，Bug 清单保留实际发现的问题。
 6. 用 `plan show` 核对同一 `task_id`，按最终 `test_report.report_id` 交付该回执的 `excel`、`markdown` 和 `bugs` 三份原件。完整 14 列 Excel 是整表，各次运行报告作为明细补充。在任务独立目录保留三份文件原名，核对 `ready` 和逐份 SHA-256。遇 `delivery_conflict` 时保留人工修改的文件，按 `report_artifacts` 核对冻结原件，处理冲突后用 `task-report <原报告编号> --retry` 恢复正式文件。
 
@@ -138,13 +138,16 @@ autoskill plan write <项目> --file <完整设计文件> --expected-cases 1
 ```
 autoskill plan show
 autoskill record start <项目>
-autoskill browser click "role=button:新建工单"
-autoskill check visible "label=标题"
-autoskill browser fill "label=标题" "工单-{{RAND}}"
-autoskill browser click "role=button:保存"
-autoskill check contains testid=toast "已创建"
-autoskill record stop --title "新建工单" --subproject "工单" --plan TC-001
-autoskill run-status <返回的运行ID> --brief
+autoskill browser batch --file - <<'EOF'
+[
+  {"action": "click", "target": "role=button:新建工单"},
+  {"check": "visible", "target": "label=标题"},
+  {"action": "fill", "target": "label=标题", "value": "工单-{{RAND}}"},
+  {"action": "click", "target": "role=button:保存"},
+  {"check": "contains", "target": "testid=toast", "expected": "已创建"}
+]
+EOF
+autoskill record stop --title "新建工单" --subproject "工单" --plan TC-001 --wait
 autoskill plan show
 ```
 

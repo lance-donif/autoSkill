@@ -980,7 +980,9 @@ def execute(run_id: str, force_login: bool = False, *, claim_token: str | None =
         with deletion.execution_guard(run_id):
             result = _execute_guarded(run_id, force_login, claim_token)
             if result is not None:
-                result = {**result, "test_report": task_reports.for_run(run_id)}
+                report = ({"status": "skipped", "reason": "登录辅助运行不生成交付报告", "retryable": False}
+                          if result.get("trigger") == "login" else task_reports.for_run(run_id))
+                result = {**result, "test_report": report}
                 break
         # A dispatcher may already have reserved this row for a child waiting on
         # the same guard. Keep joining/recovery outside that child's execution lock.
@@ -1024,7 +1026,12 @@ def sync_plan(run: dict) -> None:
         return
     from . import candidate_publication, plan
 
-    publication = candidate_publication.complete_run(run)
+    try:
+        publication = candidate_publication.complete_run(run)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        candidate_publication.note_completion_failure(run["id"])
+        run["publication_error"] = str(error)
+        publication = None
     if publication is not None:
         run["publication"] = publication
 

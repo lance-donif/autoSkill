@@ -23,6 +23,7 @@
 | 只是查看，不记录 | `browser snapshot`（可操作元素）、`browser snapshot --all`（含标题、文字、表格）、`browser get text @e3`、`browser get url`、`browser wait 800` |
 | 进入嵌套区域 | `browser frame <目标>` 进入 iframe；`browser shadow <宿主>` 进入开放的 Shadow DOM；可交替多层进入 |
 | 返回或查看区域 | `browser context parent` 返回一层；`browser context top` 返回主文档；`browser context show` 查看当前路径 |
+| 批量执行动作与断言 | `browser batch --file <步骤.json\|->`（或内联 JSON 数组；每项支持 `{"action","target","value"}`、`{"browser":[...]}` 或 `{"check","target","expected","attribute"}`，首错即停并只在末尾返回一次 snapshot） |
 | 录错了一步 | `autoskill record undo`（只撤销记录，页面不会回退） |
 | 放弃这次录制 | `autoskill record cancel` |
 

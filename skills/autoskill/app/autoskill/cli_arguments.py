@@ -175,10 +175,12 @@ def parser(*, include_run_engines: bool = True) -> argparse.ArgumentParser:
     stop.add_argument("--module", "--subproject", default="", help="子项目（模块）：同一站点下的功能区域")
     stop.add_argument("--plan", help="这次录制执行的是用例表里的哪一条，例如 TC-003；结果会写回用例表")
     stop.add_argument("--category", default="")
+    stop.add_argument("--wait", nargs="?", const=300.0, type=float, default=None,
+                      help="阻塞等待本次候选验证与发布完成（可选超时秒数，默认 300）")
     for name in ("status", "undo", "cancel"):
         record.add_parser(name)
 
-    browser = sub.add_parser("browser", help="在录制中操作页面：open snapshot click fill select press …")
+    browser = sub.add_parser("browser", help="在录制中操作页面：open snapshot click fill select press batch …")
     browser.add_argument("args", nargs=argparse.REMAINDER)
 
     check = sub.add_parser("check", help="保存预期并检查页面实际结果")
@@ -209,6 +211,8 @@ def parser(*, include_run_engines: bool = True) -> argparse.ArgumentParser:
     run_status = sub.add_parser("run-status", help="只读执行状态、发布结果和已有报告；不执行用例或重新导出")
     run_status.add_argument("run_id")
     run_status.add_argument("--brief", action="store_true", help="只读运行汇总、发布回执和报告入口，省略逐条结果")
+    run_status.add_argument("--wait", nargs="?", const=300.0, type=float, default=None,
+                            help="阻塞等待运行结束及关联候选发布完成（可选超时秒数，默认 300）")
 
     export = sub.add_parser("export", help="导出：postman / scripts").add_subparsers(dest="action", required=True)
     for name in ("postman", "scripts"):

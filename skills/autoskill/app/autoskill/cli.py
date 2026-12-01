@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from . import command_input, db, demo, paths, projects, secrets, sessions, task_context
@@ -566,18 +567,47 @@ def _dispatch_candidate_run(args) -> tuple[dict, int]:
     return result, 1 if failed else 2 if result.get("unpublished") else 0
 
 
+def _wait_for_run(run_id: str, deadline: float) -> tuple[dict, bool]:
+    """Wait until one run reaches a terminal status and any linked candidate batch finishes publishing."""
+    from . import candidate_publication, runner
+
+    last_recover = time.monotonic()
+    while True:
+        run = db.one("SELECT * FROM runs WHERE id = ?", (run_id,))
+        if not run:
+            raise ValueError("运行不存在")
+        if run["status"] in db.FINISHED:
+            receipt = candidate_publication.receipt(run_id)
+            if receipt is None or receipt.get("complete"):
+                return run, False
+        now = time.monotonic()
+        if now >= deadline:
+            return run, True
+        if now - last_recover >= 2.0:
+            runner.recover_runs()
+            last_recover = now
+        time.sleep(min(0.3, max(0.05, deadline - now)))
+
+
 def _dispatch_run_status(args) -> tuple[dict, int]:
     from . import runner, task_reports
 
-    run = db.one("SELECT * FROM runs WHERE id = ?", (args.run_id,))
-    if not run:
-        raise ValueError("运行不存在")
+    timed_out = False
+    if getattr(args, "wait", None) is not None:
+        run, timed_out = _wait_for_run(args.run_id, time.monotonic() + max(0.0, float(args.wait)))
+    else:
+        run = db.one("SELECT * FROM runs WHERE id = ?", (args.run_id,))
+        if not run:
+            raise ValueError("运行不存在")
     result = runner.public_run(run)
     try:
         result["test_report"] = task_reports.get("run_" + run["id"])
     except ValueError as error:
         result["test_report"] = {"status": "unavailable", "reason": str(error)}
-    return run_summary(result, brief=args.brief), 0
+    summary = run_summary(result, brief=args.brief)
+    if timed_out:
+        summary["timed_out"] = True
+    return summary, 0
 
 
 def _dispatch_sync(args) -> tuple[dict, int]:
@@ -601,6 +631,29 @@ def _dispatch_sync(args) -> tuple[dict, int]:
     return result, 2 if result.get("errors") else 0
 
 
+def _read_batch_steps(args) -> list[dict]:
+    rest = args.args[1:]
+    if not rest:
+        raise ValueError("browser batch 需要 --file <步骤.json|-> 或内联 JSON 数组")
+    file_arg: str | None = None
+    if rest[0] == "--file":
+        if len(rest) < 2:
+            raise ValueError("browser batch --file 缺少文件路径或 -")
+        file_arg = rest[1]
+    elif rest[0].startswith("--file="):
+        file_arg = rest[0].split("=", 1)[1]
+    if file_arg is not None:
+        payload = command_input.read_json(file_arg, base=command_input.base_directory(args))
+    else:
+        try:
+            payload = json.loads(rest[0])
+        except ValueError as error:
+            raise ValueError(f"browser batch JSON 解析失败：{error}") from None
+    if not isinstance(payload, list):
+        raise ValueError("browser batch 输入必须是 JSON 数组")
+    return payload
+
+
 def _dispatch_recording(args) -> tuple[dict, int]:
     """Dispatch recording operations and the existing assertion fallback."""
     command, action = args.command, getattr(args, "action", None)
@@ -610,9 +663,28 @@ def _dispatch_recording(args) -> tuple[dict, int]:
         if action == "start":
             return session.start(args.project, login=not args.no_login, as_login=args.as_login, url=args.url, reuse=args.reuse), 0
         if action == "stop":
-            return session.stop(args.title, args.module, args.category, args.plan), 0
+            summary = session.stop(args.title, args.module, args.category, args.plan)
+            if getattr(args, "wait", None) is not None and summary.get("run_ids"):
+                from . import candidate_publication, runner
+
+                deadline = time.monotonic() + max(0.0, float(args.wait))
+                timed_out = False
+                runs_out = []
+                for run_id in summary["run_ids"]:
+                    run, one_timeout = _wait_for_run(run_id, deadline)
+                    timed_out = timed_out or one_timeout
+                    runs_out.append(run_summary(runner.public_run(run), brief=True))
+                summary["runs"] = runs_out
+                receipt = candidate_publication.receipt(summary["run_ids"][-1])
+                if receipt is not None:
+                    summary.update(receipt, publication=receipt)
+                if timed_out:
+                    summary["timed_out"] = True
+            return summary, 0
         return getattr(session, action)(), 0
     if command == "browser":
+        if args.args and args.args[0] == "batch":
+            return session.browser_batch(_read_batch_steps(args))
         return session.browser(args.args), 0
     options = {key: value for key, value in (("timeout_seconds", args.timeout), ("stable_for_seconds", args.stable_for), ("mode", args.mode)) if value is not None}
     if args.from_json:

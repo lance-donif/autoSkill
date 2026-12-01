@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import hashlib
 import json
 import sqlite3
 import threading
@@ -25,6 +26,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS state_revision (
   id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL DEFAULT 0);
 INSERT OR IGNORE INTO state_revision(id,revision) VALUES(1,0);
+CREATE TABLE IF NOT EXISTS schema_meta (
+  id INTEGER PRIMARY KEY CHECK(id = 1), fingerprint TEXT NOT NULL DEFAULT '', table_count INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS platform_account_catalog (
   id INTEGER PRIMARY KEY CHECK(id = 1), payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS projects (
@@ -106,6 +109,8 @@ CREATE TABLE IF NOT EXISTS execution_requests (
 """
 _local = threading.local()
 
+SCHEMA_FINGERPRINT = hashlib.sha256(f"{SCHEMA_VERSION}\n{SCHEMA}\n{WORKFLOW_RUN_INDEX}".encode("utf-8")).hexdigest()[:24]
+
 FINISHED = ("Pass", "Fail", "Blocked", "Cancelled")
 
 
@@ -180,9 +185,34 @@ def _connection(root: Path):
     finally:
         conn.close()
 
+def _business_tables(connection: sqlite3.Connection) -> list[str]:
+    return [row[0] for row in connection.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' "
+        "AND name NOT IN ('state_revision', 'schema_meta', 'kb_files', 'kb_fts') AND name NOT GLOB 'kb_fts_*'")]
+
+
+def _schema_ready() -> bool:
+    if not database_path().is_file():
+        return False
+    try:
+        with connect() as conn:
+            if schema_version(conn) < SCHEMA_VERSION:
+                return False
+            row = conn.execute("SELECT fingerprint, table_count FROM schema_meta WHERE id = 1").fetchone()
+            if not row or row["fingerprint"] != SCHEMA_FINGERPRINT:
+                return False
+            return int(row["table_count"]) == len(_business_tables(conn))
+    except sqlite3.OperationalError:
+        return False
+
+
 def init() -> None:
+    if _schema_ready():
+        return
     # Serialize the initial WAL transition as well as migrations across fresh CLI processes.
     with named_lock("database", "schema"):
+        if _schema_ready():
+            return
         _initialize()
 
 
@@ -208,9 +238,7 @@ def storage(minimum: int):
 
 def install_state_triggers(connection) -> None:
     """Increment one committed workspace revision only for real business-row changes."""
-    tables = [row[0] for row in connection.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' "
-        "AND name NOT IN ('state_revision', 'kb_files', 'kb_fts') AND name NOT GLOB 'kb_fts_*'")]
+    tables = _business_tables(connection)
     for table in tables:
         quoted = '"' + table.replace('"', '""') + '"'
         columns = [row[1] for row in connection.execute(f"PRAGMA table_info({quoted})")]
@@ -278,6 +306,11 @@ def _initialize() -> None:
         if version < 3:
             case_catalog.migrate(conn)
             conn.execute("PRAGMA user_version = 3")
+        conn.execute(
+            "INSERT INTO schema_meta(id, fingerprint, table_count) VALUES(1, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET fingerprint = excluded.fingerprint, table_count = excluded.table_count",
+            (SCHEMA_FINGERPRINT, len(_business_tables(conn))),
+        )
     if fresh:
         runtime_identity.note_new_database(paths.workspace())
 

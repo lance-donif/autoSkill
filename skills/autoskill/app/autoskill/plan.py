@@ -554,14 +554,14 @@ def link(case_id: str, project_id: str, replay_case: str, assertions: int) -> di
 
 
 def bind_execution(plan_case: str, project_id: str, candidate_case: dict, run_id: str | None, *,
-                   folder: str | Path | None = None, candidate_id: str | None = None) -> dict:
+                   folder: str | Path | None = None, candidate_id: str | None = None, sync: bool = True) -> dict:
     """Bind before dispatch; failed unpublished candidates remain first-class sheet observations."""
     from . import plan_execution
 
     try:
         with use_folder(folder or _folder()), _sheet_lock(project_id):
             binding = plan_execution.bind(plan_case, project_id, candidate_case, run_id, candidate_id=candidate_id)
-            return {**binding, "sync": _sync(False, run_id=run_id)}
+            return {**binding, "sync": _sync(False, run_id=run_id)} if sync else binding
     except (ValueError, OSError) as error:
         return {"error": str(error), "case": plan_case, "run_id": run_id}
 

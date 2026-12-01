@@ -98,10 +98,39 @@ def _object(data: bytes) -> dict:
     return {"sha256": digest, "size": len(data)}
 
 
+def _binary_hash_cache_file() -> Path:
+    return paths.local() / "binary-hashes.json"
+
+
+def _read_binary_hash_cache() -> dict[str, dict]:
+    try:
+        data = json.loads(_binary_hash_cache_file().read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_binary_hash_cache(cache: dict[str, dict]) -> None:
+    try:
+        file = _binary_hash_cache_file()
+        file.parent.mkdir(parents=True, exist_ok=True)
+        write_json(file, cache)
+    except OSError:
+        pass
+
+
 @lru_cache(maxsize=64)
-def _binary_hash(file: str, size: int, mtime: int, ctime: int) -> str:  # noqa: ARG001  # Metadata is the cache invalidation key.
+def _binary_hash(file: str, size: int, mtime: int, ctime: int) -> str:
+    cache = _read_binary_hash_cache()
+    entry = cache.get(file)
+    if (isinstance(entry, dict) and entry.get("size") == size and entry.get("mtime") == mtime
+            and entry.get("ctime") == ctime and isinstance(entry.get("sha256"), str)):
+        return entry["sha256"]
     with Path(file).open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    cache[file] = {"size": size, "mtime": mtime, "ctime": ctime, "sha256": digest}
+    _write_binary_hash_cache(cache)
+    return digest
 
 
 def _binary(file: str | None) -> dict | None:

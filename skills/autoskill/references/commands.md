@@ -85,11 +85,11 @@ DSH 注册命令中的 `--runtime-context <绑定值>` 同时固定 workspace �
 | 命令 | 说明 |
 | --- | --- |
 | `record start <项目> [--as-login] [--no-login] [--url 地址] [--reuse 前置用例编号]` | 打开浏览器并开始录制。有登录用例时先自动登录。使用 `--reuse` 时，先在当前标签页执行该前置用例，通过后返回页面快照 |
-| `browser <命令> …` | 操作页面并记录，见下表 |
+| `browser <命令> …` | 操作页面并记录，见下表；连续已知定位器动作与同页断言可用 `browser batch --file <步骤.json\|->` 一次提交（首错即停，末尾只返回一次 snapshot） |
 | `check <类型> [目标] [期望] [--attribute 属性] [--timeout 秒] [--stable-for 秒] [--mode eventually\|always] [--from-json <来源断言JSON>]` | 保存期望并实际检查；失败也保留 actual，passed:false 时退出 1。转换断言可先验证 from-json 再验证目标 |
 | `record status` | 已记录的步骤 |
 | `record undo` | 撤销最后一步的记录 |
-| `record stop --title 标题 [--module 模块] [--category 分类]` | 结束并保存候选及录制观察；普通任务自动安排UI/API分别验证，只有实际通过后才发布；`--plan` 绑定设计行 |
+| `record stop --title 标题 [--module 模块] [--category 分类] [--plan 编号] [--wait [秒]]` | 结束并保存候选及录制观察；普通任务自动安排UI/API分别验证，只有实际通过后才发布；`--plan` 绑定设计行；`--wait` 阻塞等待验证与发布完成（默认 300 秒） |
 | `record cancel` | 放弃，不生成用例 |
 
 每个会话维护自己的录制；不同会话可以同时录制。`record start`、`browser snapshot`、`browser wait`、`record status` 返回的 `session_id`、`browser_session`、`headed`、`tab` 用于核对当前录制的任务、内部浏览器、启动时窗口选择与标签页；继续命令始终用原任务 `--session`，不能把内部 `browser_session` 当任务标识。
@@ -149,7 +149,7 @@ DSH 注册命令中的 `--runtime-context <绑定值>` 同时固定 workspace �
 
 `run <项目> [--case 编号]… [--engine playwright|selenium] [--kind ui|api] [--candidate 候选ID] [--api-only] [--inputs 参数.json] [--environment 标识] [--account 账号标识]`
 
-`run-status <运行ID> [--brief]` 只读运行状态、结果、已有报告和候选发布回执。轮询用 `--brief` 保留状态、发布和报告入口，诊断时省略它查看用例结果。`record stop` 已入队后，用它等待各个 `run_id`。
+`run-status <运行ID> [--brief] [--wait [秒]]` 只读运行状态、结果、已有报告和候选发布回执。加 `--wait` 阻塞等待运行结束及关联候选批次发布完成（默认最多 300 秒，超时返回 `timed_out: true`），避免多轮手工轮询；`--brief` 保留状态、发布和报告入口，诊断时省略它查看用例结果。`record stop` 未带 `--wait` 时用它等待各个 `run_id`。
 
 `--candidate` 验证同一候选任务并报告 `published_ids`、`unpublished`，只发布实际通过且依赖满足的子集。`--api-only` 使用独立冷HTTP会话，不借用浏览器或已保存登录；`--inputs` 从JSON对象加载本次运行参数（`-`为标准输入），`RAND`由每次运行产生，不能覆盖。输入/认证/依赖改变不借用此前通过结果。`--environment` 与 `--account` 选择本次运行环境与账号，省略时使用项目当前环境与默认账号；冻结输入记录环境、地址、账号与变量的快照，之后切换不会改写历史运行。回执并列返回 `total`/`executed`/`passed`/`failed`/`blocked`/`not_run` 及环境、账号。
 

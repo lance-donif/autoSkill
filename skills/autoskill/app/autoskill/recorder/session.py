@@ -92,7 +92,7 @@ def _observe_tabs(rec: dict, settle: float = 0) -> dict | None:
         opened, closed = [t for t in live if t not in old_live], [t for t in old_live if t not in live]
         if opened or closed or active != old_active or time.monotonic() >= deadline:
             break
-        time.sleep(0.05)
+        time.sleep(0.25)
     for native in opened:
         rec["tab_map"][native] = f"t{rec['next_tab']}"
         rec["next_tab"] += 1
@@ -490,6 +490,40 @@ def _open_recording(rec: dict, config: dict, start_url: str, state_file: Path | 
     return page
 
 
+def _login_scope(project_id: str, config: dict) -> tuple[str, str, str]:
+    """Resolve the active platform, environment and account scope matching runner/execution_inputs."""
+    environment = projects.environment_of(config, None, use_active=True)
+    account = projects.account_of(config, environment, None, use_active=True, include_password=False)
+    env_id = str((environment or {}).get("id") or "")
+    platform_id = str((account or {}).get("platform_id") or (environment or {}).get("platform_id") or "")
+    account_id = str((account or {}).get("id") or "")
+    return platform_id, env_id, account_id
+
+
+def _load_scoped_ui(project_id: str, config: dict) -> dict:
+    from .. import sessions
+
+    platform_id, env_id, account_id = _login_scope(project_id, config)
+    if platform_id or account_id:
+        saved = sessions.load(project_id, platform_id=platform_id, environment_id=env_id, account_id=account_id)
+    else:
+        saved = sessions.load(project_id)
+    ui_state = saved.get("ui")
+    return ui_state if isinstance(ui_state, dict) and ui_state else {}
+
+
+def _run_managed_login(project_id: str, managed_login: str, config: dict) -> Path:
+    from .. import runner
+
+    run = runner.create(project_id, [managed_login], "playwright", trigger="login")
+    if runner.execute(run["id"])["status"] != "Pass":
+        reason = (db.one("SELECT reason FROM results WHERE run_id = ? ORDER BY id DESC", (run["id"],)) or {}).get("reason", "")
+        raise RecordError("自动登录没有成功，录制未开始：" + (reason or "请检查登录用例和凭据"))
+    state_file = recording_dir() / "recording-state.json"
+    state_file.write_text(json.dumps(_load_scoped_ui(project_id, config)), encoding="utf-8")
+    return state_file
+
+
 def start(project_id: str, login: bool = True, as_login: bool = False, url: str | None = None, reuse: str | None = None) -> dict:
     """Open this task's browser on the project's address and record actions and traffic."""
     from .. import plan
@@ -517,22 +551,27 @@ def start(project_id: str, login: bool = True, as_login: bool = False, url: str 
     stages, managed_login = _reuse_stages(project_id, reuse, login_case, login) if reuse else ([], login_case if login and not as_login else None)
     start_url = ir.absolute_url(stages[0]["automation"]["start_url"] if stages else url or info["start_url"], config["base_url"])
     ir.check_origin(start_url, config["allowed_origins"])
-    used_login, note, state_file = False, "", None
+    used_login, note, state_file, reused_saved_login = False, "", None, False
     if managed_login:
-        from .. import runner, sessions
-
-        run = runner.create(project_id, [managed_login], "playwright", trigger="login")
-        if runner.execute(run["id"])["status"] != "Pass":
-            reason = (db.one("SELECT reason FROM results WHERE run_id = ? ORDER BY id DESC", (run["id"],)) or {}).get("reason", "")
-            raise RecordError("自动登录没有成功，录制未开始：" + (reason or "请检查登录用例和凭据"))
-        state_file = recording_dir() / "recording-state.json"
-        state_file.write_text(json.dumps(sessions.load(project_id).get("ui", {})), encoding="utf-8")
-        used_login, note = True, f"已用登录用例 {managed_login} 自动登录"
+        saved_ui = _load_scoped_ui(project_id, config)
+        if saved_ui:
+            state_file = recording_dir() / "recording-state.json"
+            state_file.write_text(json.dumps(saved_ui), encoding="utf-8")
+            used_login, reused_saved_login, note = True, True, f"已复用登录用例 {managed_login} 保存的登录态"
+        else:
+            state_file = _run_managed_login(project_id, managed_login, config)
+            used_login, note = True, f"已用登录用例 {managed_login} 自动登录"
     rec = {"project_id": project_id, "session_id": task_context.session_id(), "started_at": db.now(), "start_url": relative(start_url, config["base_url"]),
            "steps": [], "refs": {}, "secrets": [], "used_login": used_login, "as_login": as_login, "setup_cases": stages,
            "rand": uuid.uuid4().hex[:6], "plan_at_start": plan_at_start, "headed": paths.headed()}
     ir.set_rand(rec["rand"])
     page = _open_recording(rec, config, start_url, state_file)
+    if reused_saved_login and not stages and page.get("password"):
+        capture.stop(rec.get("network_capture"))
+        rec["network_capture"] = None
+        state_file = _run_managed_login(project_id, managed_login, config)
+        page = _open_recording(rec, config, start_url, state_file)
+        note = f"已保存登录态已失效，已用登录用例 {managed_login} 重新自动登录"
     if stages:
         rec["setup_status"] = "ready"
         if any(stage["case_id"] == login_case for stage in stages):
@@ -575,12 +614,19 @@ def _identity(rec: dict) -> dict:
     return result
 
 
-def _after(rec: dict, result: dict) -> dict:
+def _active_tab_url(rec: dict) -> str:
+    for item in rec.get("tab_info") or ():
+        if item.get("active") and item.get("url"):
+            return str(item["url"])
+    return ""
+
+
+def _after(rec: dict, result: dict, *, url: str | None = None) -> dict:
     """Report the active page and its stable recording tab id."""
-    url = PageProbe().url()
-    result.update(url=url, **_identity(rec))
+    resolved = url if url else PageProbe().url()
+    result.update(url=resolved, **_identity(rec))
     try:
-        ir.check_origin(url, projects.config(rec["project_id"])["allowed_origins"])
+        ir.check_origin(resolved, projects.config(rec["project_id"])["allowed_origins"])
     except PermissionError as error:
         result["warning"] = str(error)
     return result
@@ -834,7 +880,7 @@ def browser(argv: list[str]) -> dict:
             result = {"waited_ms": int(rest[0])}
         return _after(rec, {"result": result})
     step, early_change, recognized = _browser_action(rec, command, rest, argv, config)
-    change = _observe_tabs(rec, settle=0.6 if command in ("click", "dblclick", "press") else 0)
+    change = _observe_tabs(rec, settle=0.35 if command in ("click", "dblclick", "press") else 0)
     if early_change:
         change = {"opened": early_change["opened"] + (change or {}).get("opened", []),
                   "closed": early_change["closed"] + (change or {}).get("closed", []),
@@ -848,7 +894,7 @@ def browser(argv: list[str]) -> dict:
         result["recognized"] = recognized
     result["snapshot"] = snapshot(rec)
     _save(rec)
-    return _after(rec, result)
+    return _after(rec, result, url=_active_tab_url(rec) or None)
 
 
 def _assertion_locators(rec: dict, kind: str, target: str) -> list[dict]:
@@ -878,12 +924,9 @@ def _check_live(rec: dict, step: dict, timeout: float) -> dict:
     return ui.check(PageProbe(), step, timeout)
 
 
-def check(kind: str, target: str | None, expected: str | None, attribute: str | None = None, *,
-          timeout_seconds: float | None = None, stable_for_seconds: float = 0, mode: str = "eventually",
-          transition_from: dict | None = None) -> dict:
-    """Persist the declared oracle and its observation even when the live business result fails."""
-    rec = current()
-    _sync_tabs(rec)
+def _check_with_rec(rec: dict, kind: str, target: str | None, expected: str | None, attribute: str | None = None, *,
+                    timeout_seconds: float | None = None, stable_for_seconds: float = 0, mode: str = "eventually",
+                    transition_from: dict | None = None) -> dict:
     if kind not in ir.ASSERTIONS:
         raise RecordError("断言类型只能是：" + " ".join(ir.ASSERTIONS))
     needs_target, required = ir.ASSERTIONS[kind]
@@ -899,9 +942,10 @@ def check(kind: str, target: str | None, expected: str | None, attribute: str | 
     if "expected" in required:
         if expected is None:
             raise RecordError(f"{kind} 断言需要期望值")
-        step["expected"] = int(expected) if kind in ("count", "min_count") and expected.isdigit() else expected
+        expected_str = str(expected)
+        step["expected"] = int(expected_str) if kind in ("count", "min_count") and expected_str.isdigit() else expected
     elif kind == "checked" and expected is not None:
-        step["expected"] = expected.lower() not in ("false", "0", "no")
+        step["expected"] = expected if isinstance(expected, bool) else str(expected).lower() not in ("false", "0", "no")
     if kind == "attribute":
         if not attribute:
             raise RecordError("attribute 断言需要 --attribute 属性名")
@@ -922,6 +966,120 @@ def check(kind: str, target: str | None, expected: str | None, attribute: str | 
     recorded = _record(rec, step)
     return {**recorded, **outcome, "status": "Pass" if outcome["passed"] else "Fail",
             "note": "已保存期望和现场结果；回放仍使用声明的期望"}
+
+
+def check(kind: str, target: str | None, expected: str | None, attribute: str | None = None, *,
+          timeout_seconds: float | None = None, stable_for_seconds: float = 0, mode: str = "eventually",
+          transition_from: dict | None = None) -> dict:
+    """Persist the declared oracle and its observation even when the live business result fails."""
+    rec = current()
+    _sync_tabs(rec)
+    return _check_with_rec(rec, kind, target, expected, attribute, timeout_seconds=timeout_seconds,
+                           stable_for_seconds=stable_for_seconds, mode=mode, transition_from=transition_from)
+
+
+def _batch_browser_argv(item: dict) -> list[str]:
+    if "browser" in item:
+        argv = item["browser"]
+        if not isinstance(argv, list) or not argv or not all(isinstance(part, str) for part in argv):
+            raise RecordError("batch 中 browser 字段必须是非空字符串数组")
+        return argv
+    action = item.get("action")
+    if not isinstance(action, str) or not action.strip():
+        raise RecordError("batch 每项必须包含 action、browser 或 check")
+    argv = [action.strip()]
+    for key in ("target", "value"):
+        if key in item and item[key] is not None:
+            argv.append(str(item[key]))
+    extra = item.get("args")
+    if isinstance(extra, list):
+        argv.extend(str(part) for part in extra)
+    return argv
+
+
+def _batch_one_browser(rec: dict, argv: list[str], config: dict) -> dict:
+    command, rest = argv[0], argv[1:]
+    if command in DENIED or any(a.split("=")[0] in DENIED_FLAGS for a in argv):
+        raise RecordError(f"录制中不能使用 {command}：安装、升级、远程浏览器、网络与登录态由 autoskill 统一管理")
+    if command == "tab":
+        return _tab_command(rec, rest)
+    if command in ("frame", "shadow", "context"):
+        return _context_command(rec, command, rest)
+    if command == "snapshot":
+        return {"snapshot": snapshot(rec, interactive="--all" not in rest)}
+    if command in ("get", "is", "wait", "screenshot", "scroll", "scrollintoview", "dialog"):
+        is_targeted = ((command in ("get", "is") and rest and rest[0] not in ("url", "title", "cdp-url"))
+                       or command == "scrollintoview" or (command == "wait" and rest and not rest[0].isdigit()))
+        if is_targeted and (rec.get("context") or any(_rich_target(token) for token in rest)):
+            return {"result": _scoped_read(rec, command, rest)}
+        result = screenshots.capture(session_name(), rest) if command == "screenshot" else agent.call(session_name(), argv)
+        if command == "wait" and rest and rest[0].isdigit():
+            result = {"waited_ms": int(rest[0])}
+        return {"result": result}
+    step, early_change, recognized = _browser_action(rec, command, rest, argv, config)
+    change = _observe_tabs(rec, settle=0.35 if command in ("click", "dblclick", "press") else 0)
+    if early_change:
+        change = {"opened": early_change["opened"] + (change or {}).get("opened", []),
+                  "closed": early_change["closed"] + (change or {}).get("closed", []),
+                  "active": (change or early_change)["active"]}
+    if change:
+        step["tabs"] = change
+        if change.get("opened"):
+            _wait_ready(float(config.get("page_load_seconds", 90)))
+    result = _record(rec, step)
+    if command == "captcha":
+        result["recognized"] = recognized
+    return result
+
+
+def browser_batch(steps: list[dict]) -> tuple[dict, int]:
+    """Run an ordered batch of browser actions and checks, emitting one final snapshot."""
+    if not isinstance(steps, list) or not steps:
+        raise RecordError("browser batch 需要非空 JSON 步骤数组")
+    rec = current()
+    config = projects.config(rec["project_id"])
+    _sync_tabs(rec)
+    completed: list[dict] = []
+    failed_index: int | None = None
+    failure_error: str | None = None
+    exit_code = 0
+    for index, item in enumerate(steps):
+        if not isinstance(item, dict):
+            failed_index, failure_error, exit_code = index, f"第 {index + 1} 项必须是 JSON 对象", 2
+            break
+        try:
+            if "check" in item:
+                outcome = _check_with_rec(
+                    rec,
+                    str(item["check"]),
+                    None if item.get("target") is None else str(item["target"]),
+                    None if item.get("expected") is None else item["expected"],
+                    None if item.get("attribute") is None else str(item["attribute"]),
+                    timeout_seconds=item.get("timeout_seconds", item.get("timeout")),
+                    stable_for_seconds=float(item.get("stable_for_seconds", item.get("stable_for", 0)) or 0),
+                    mode=str(item.get("mode") or "eventually"),
+                    transition_from=item.get("transition_from", item.get("from_json")),
+                )
+                completed.append({"index": index, "kind": "check", **outcome})
+                if outcome.get("passed") is False:
+                    failed_index, exit_code = index, 1
+                    break
+            else:
+                argv = _batch_browser_argv(item)
+                outcome = _batch_one_browser(rec, argv, config)
+                completed.append({"index": index, "kind": "browser", **outcome})
+        except (RecordError, agent.AgentError, ValueError) as error:
+            failed_index, failure_error, exit_code = index, str(error), 2
+            break
+    tree = snapshot(rec)
+    _save(rec)
+    payload: dict = {"batch": True, "total": len(steps), "completed_count": len(completed),
+                     "completed": completed, "passed": exit_code == 0, "snapshot": tree}
+    if failed_index is not None:
+        payload["failed_index"] = failed_index
+    if failure_error is not None:
+        payload["error"] = failure_error
+    return _after(rec, payload, url=_active_tab_url(rec) or None), exit_code
 
 
 def _plan_design(rec: dict, plan_case: str | None) -> str | None:
@@ -993,10 +1151,12 @@ def stop(title: str, module: str = "", category: str = "", plan_case: str | None
         candidate_publication.stage(rec["project_id"], summary["candidates"], summary["candidate_auth"],
                                     summary["candidate_source"], candidate_id=summary["candidate_id"])
         summary["test_report"] = task_reports.for_recording(rec["project_id"], rec, summary["candidates"])
+        plan_folder_path = None
         if plan_case and not design_note:
+            plan_folder_path = runner.plan_folder(rec["test_case_document"]["source"]["file"]).parent
             summary["plan"] = plan.bind_execution(plan_case, rec["project_id"], summary["candidates"][0], None,
-                                                  folder=runner.plan_folder(rec["test_case_document"]["source"]["file"]).parent,
-                                                  candidate_id=summary["candidate_id"])
+                                                  folder=plan_folder_path,
+                                                  candidate_id=summary["candidate_id"], sync=False)
         elif design_note:
             summary["plan"] = {"case": plan_case, "error": design_note}
     if rec.get("network_evidence", {}).get("error"):
@@ -1012,4 +1172,6 @@ def stop(title: str, module: str = "", category: str = "", plan_case: str | None
     if design_note:
         summary.setdefault("notes", []).append(design_note)
     summary.update(candidate_publication.queue(summary["candidate_id"], headed=rec.get("headed", paths.headed())))
+    if plan_folder_path is not None and not summary.get("run_ids"):
+        summary["plan"]["sync"] = plan.sync(quiet=True, folder=plan_folder_path)
     return summary
