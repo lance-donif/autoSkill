@@ -1,6 +1,6 @@
 [project]
 name = "autoskill-runtime"
-version = "2.7.2"
+version = "2.7.3"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "colorama==0.4.6",
