@@ -109,7 +109,7 @@ CREATE TABLE IF NOT EXISTS execution_requests (
 """
 _local = threading.local()
 
-SCHEMA_FINGERPRINT = hashlib.sha256(f"{SCHEMA_VERSION}\n{SCHEMA}\n{WORKFLOW_RUN_INDEX}".encode("utf-8")).hexdigest()[:24]
+SCHEMA_FINGERPRINT = hashlib.sha256(f"{SCHEMA_VERSION}\n{SCHEMA}\n{WORKFLOW_RUN_INDEX}".encode()).hexdigest()[:24]
 
 FINISHED = ("Pass", "Fail", "Blocked", "Cancelled")
 

@@ -31,7 +31,7 @@ def exchange(path="/items", method="GET", kind="fetch", mime="application/json",
 
 class BusinessTrafficTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         environment = patch.dict(os.environ, {"AUTOSKILL_WORKSPACE": self.tmp.name})
@@ -261,7 +261,7 @@ class BusinessTrafficBrowserTests(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(body)
 
-        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder, patch.dict(os.environ, {
                 "AUTOSKILL_WORKSPACE": folder, "AUTOSKILL_BRIDGE": "off", "AUTOSKILL_HEADED": "0", "AUTOSKILL_SESSION": "favicon-fixture"}):
             site = ThreadingHTTPServer(("127.0.0.1", 0), FaviconSite)
             thread = threading.Thread(target=site.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
@@ -291,7 +291,7 @@ class BusinessTrafficBrowserTests(unittest.TestCase):
     def test_real_browser_filters_archives_and_compiles_crud_without_reissuing_business_requests(self):
         from websockets.sync.server import serve
 
-        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder, patch.dict(os.environ, {
                 "AUTOSKILL_WORKSPACE": folder, "AUTOSKILL_HEADED": "0", "AUTOSKILL_SESSION": "business-filter-fixture"}):
             def echo(socket):
                 socket.send(socket.recv())

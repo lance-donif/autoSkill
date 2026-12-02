@@ -28,7 +28,7 @@ def exchange(path, *, kind="fetch", method="POST", mime="application/json"):
 
 class TelemetryTrafficTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         environment = patch.dict(os.environ, {"AUTOSKILL_WORKSPACE": str(self.root / "data")})
@@ -126,7 +126,7 @@ class TelemetrySite(BaseHTTPRequestHandler):
 @unittest.skipUnless(paths.agent_browser() and paths.chrome(), "requires installed Chromium and recorder")
 class TelemetryBrowserTests(unittest.TestCase):
     def test_real_page_beacons_and_resources_remain_sources_but_never_become_business_cases(self):
-        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory, patch.dict(os.environ, {
                 "AUTOSKILL_WORKSPACE": directory, "AUTOSKILL_HEADED": "0", "AUTOSKILL_BRIDGE": "off", "AUTOSKILL_SESSION": "telemetry-browser"}):
             site = ThreadingHTTPServer(("127.0.0.1", 0), TelemetrySite)
             site.requests = []

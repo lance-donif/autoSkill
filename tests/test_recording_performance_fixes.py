@@ -14,7 +14,7 @@ APP = ROOT / "skills" / "autoskill" / "app"
 if str(APP) not in sys.path:
     sys.path.insert(0, str(APP))
 
-from autoskill import candidate_publication, cli, command_input, db, execution_inputs, paths, platform_accounts, projects, runner, sessions
+from autoskill import candidate_publication, cli, command_input, db, execution_inputs, platform_accounts, projects, runner, sessions
 from autoskill.recorder import session as rec_session
 
 

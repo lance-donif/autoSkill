@@ -507,7 +507,7 @@ def _open_recording(rec: dict, config: dict, start_url: str, state_file: Path | 
     return page
 
 
-def _login_scope(project_id: str, config: dict) -> tuple[str, str, str]:
+def _login_scope(config: dict) -> tuple[str, str, str]:
     """Resolve the active platform, environment and account scope matching runner/execution_inputs."""
     environment = projects.environment_of(config, None, use_active=True)
     account = projects.account_of(config, environment, None, use_active=True, include_password=False)
@@ -520,11 +520,12 @@ def _login_scope(project_id: str, config: dict) -> tuple[str, str, str]:
 def _load_scoped_ui(project_id: str, config: dict) -> dict:
     from .. import sessions
 
-    platform_id, env_id, account_id = _login_scope(project_id, config)
-    if platform_id or account_id:
-        saved = sessions.load(project_id, platform_id=platform_id, environment_id=env_id, account_id=account_id)
-    else:
-        saved = sessions.load(project_id)
+    platform_id, env_id, account_id = _login_scope(config)
+    saved = (
+        sessions.load(project_id, platform_id=platform_id, environment_id=env_id, account_id=account_id)
+        if platform_id or account_id
+        else sessions.load(project_id)
+    )
     ui_state = saved.get("ui")
     return ui_state if isinstance(ui_state, dict) and ui_state else {}
 
@@ -539,6 +540,25 @@ def _run_managed_login(project_id: str, managed_login: str, config: dict) -> Pat
     state_file = recording_dir() / "recording-state.json"
     state_file.write_text(json.dumps(_load_scoped_ui(project_id, config)), encoding="utf-8")
     return state_file
+
+
+def _annotate_start_result(
+    result: dict, page: dict, rec: dict, config: dict, stages: list, start_url: str, as_login: bool, used_login: bool, notes: list[str],
+) -> None:
+    if page.get("slow"):
+        notes.append(f"页面加载很慢，等了 {page['seconds']:.0f} 秒仍未完全加载，已继续；元素可能还没出齐，必要时再运行 autoskill browser snapshot")
+    elif page["seconds"] >= 20:
+        notes.append(f"页面加载用了 {page['seconds']:.0f} 秒")
+    if not stages and relative(page["url"], config["base_url"]).rstrip("/") != rec["start_url"].rstrip("/"):
+        result["redirected"] = f"打开的是 {start_url}，页面跳转到了 {page['url']}"
+    if page["password"] and not as_login and not used_login:
+        result["needs_login"] = ("页面上有密码输入框，看起来要先登录才能继续。保留当前浏览器和录制会话，"
+                                 "用户可以在此窗口手动登录；完成后保持相同 --session 运行 autoskill browser snapshot，"
+                                 "必要时用 browser wait 或 browser tab list 确认登录后的页面，再继续操作。"
+                                 "如果需要自动登录用例，按 SKILL.md「登录」一节另行录制；账号密码不要猜。"
+                                 "如果要测的就是这个登录页本身，可以直接继续")
+    if notes:
+        result["notes"] = notes
 
 
 def start(project_id: str, login: bool = True, as_login: bool = False, url: str | None = None, reuse: str | None = None) -> dict:
@@ -602,20 +622,7 @@ def start(project_id: str, login: bool = True, as_login: bool = False, url: str 
     result = {"recording": True, "project": project_id, "url": page["url"], "title": PageProbe().title(),
               "login": note or ("本次录制的就是登录流程" if as_login else "未登录状态"), "snapshot": tree,
               **_identity(rec), **_setup_summary(rec)}
-    if page.get("slow"):
-        notes.append(f"页面加载很慢，等了 {page['seconds']:.0f} 秒仍未完全加载，已继续；元素可能还没出齐，必要时再运行 autoskill browser snapshot")
-    elif page["seconds"] >= 20:
-        notes.append(f"页面加载用了 {page['seconds']:.0f} 秒")
-    if not stages and relative(page["url"], config["base_url"]).rstrip("/") != rec["start_url"].rstrip("/"):
-        result["redirected"] = f"打开的是 {start_url}，页面跳转到了 {page['url']}"
-    if page["password"] and not as_login and not used_login:
-        result["needs_login"] = ("页面上有密码输入框，看起来要先登录才能继续。保留当前浏览器和录制会话，"
-                                 "用户可以在此窗口手动登录；完成后保持相同 --session 运行 autoskill browser snapshot，"
-                                 "必要时用 browser wait 或 browser tab list 确认登录后的页面，再继续操作。"
-                                 "如果需要自动登录用例，按 SKILL.md「登录」一节另行录制；账号密码不要猜。"
-                                 "如果要测的就是这个登录页本身，可以直接继续")
-    if notes:
-        result["notes"] = notes
+    _annotate_start_result(result, page, rec, config, stages, start_url, as_login, used_login, notes)
     runtime_log.info("recorder", "record.start", project_id=project_id, ms=runtime_log.elapsed_ms(started),
                      meta={"as_login": as_login, "reuse": reuse or "", "setup": result.get("setup", {}).get("status", "ready")})
     return result
@@ -644,7 +651,7 @@ def _active_tab_url(rec: dict) -> str:
 
 def _after(rec: dict, result: dict, *, url: str | None = None) -> dict:
     """Report the active page and its stable recording tab id."""
-    resolved = url if url else PageProbe().url()
+    resolved = url or PageProbe().url()
     result.update(url=resolved, **_identity(rec))
     try:
         ir.check_origin(resolved, projects.config(rec["project_id"])["allowed_origins"])
