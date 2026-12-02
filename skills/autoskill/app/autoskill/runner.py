@@ -18,7 +18,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import data_refs, db, execution_inputs, paths, platform_accounts, projects, runtime_identity, secrets, sessions, task_context, task_state
+from . import data_refs, db, execution_inputs, paths, platform_accounts, projects, runtime_identity, runtime_log, secrets, sessions, task_context, task_state
 from .core import store
 from .replay import api, ir, ui
 
@@ -89,6 +89,10 @@ def enqueue(prepared: dict, connection=None) -> dict:
     marks = ", ".join("?" for _ in stored)
     values = [json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value for value in stored.values()]
     connection.execute(f"INSERT INTO runs ({keys}) VALUES ({marks})", values)
+    runtime_log.info("runner", "run.queued", run_id=stored["id"], project_id=stored.get("project_id"),
+                     task_id=stored.get("task_id"), status=stored.get("status"),
+                     meta={"family": stored.get("family") or "replay", "engine": stored.get("engine"),
+                           "trigger": stored.get("trigger"), "total": stored.get("total", 0)})
     return public_run(stored)
 
 
@@ -946,6 +950,8 @@ def recover_runs() -> None:
             if recovered:
                 _recover_interrupted_targets(conn, run)
         if recovered:
+            runtime_log.warn("runner", "run.recovered", run_id=run["id"], project_id=run["project_id"],
+                             meta={"dead_pid": run["pid"]})
             current = db.one("SELECT * FROM runs WHERE id = ?", (run["id"],))
             if current and not current["delete_requested"]:
                 sync_plan(current)
@@ -1016,8 +1022,10 @@ def archive_failures(run_id: str) -> None:
     """Copy failed and blocked results to the configured error folder; never fail the run for it."""
     from . import failure_archive
 
-    with contextlib.suppress(Exception):
+    try:
         failure_archive.for_run(run_id)
+    except Exception as error:  # noqa: BLE001  # Archiving failures must never override the run result.
+        runtime_log.warn("report", "archive.failed", exc=error, run_id=run_id)
 
 
 def sync_plan(run: dict) -> None:
@@ -1031,6 +1039,7 @@ def sync_plan(run: dict) -> None:
     except (OSError, ValueError, KeyError, TypeError) as error:
         candidate_publication.note_completion_failure(run["id"])
         run["publication_error"] = str(error)
+        runtime_log.warn("report", "sync_plan.failed", exc=error, run_id=run["id"], project_id=run.get("project_id"))
         publication = None
     if publication is not None:
         run["publication"] = publication
@@ -1041,8 +1050,21 @@ def sync_plan(run: dict) -> None:
             folders.update(folder for _identity, _case, folder in candidate_publication.design_bindings(run))
     for folder in folders:
         if folder.is_dir() and any(folder.glob("*.xlsx")):
-            with contextlib.suppress(OSError, ValueError):
+            try:
                 plan.sync(quiet=True, folder=folder, run_id=run["id"])
+            except (OSError, ValueError) as error:
+                runtime_log.warn("report", "sync_plan.failed", exc=error, run_id=run["id"], project_id=run.get("project_id"))
+
+
+def _log_case_outcome(run: dict, case: dict, outcome: dict, prerequisite: bool) -> None:
+    status = outcome.get("status", "Blocked")
+    level = "info" if status == "Pass" else "warn"
+    err = None if status == "Pass" else (outcome.get("reason") or outcome.get("actual") or "")
+    runtime_log.emit(
+        level, "runner", "run.case", run_id=run["id"], project_id=run["project_id"],
+        case_id=case["id"], status=status, ms=int(outcome.get("duration_ms", 0)), err=err,
+        meta={"kind": case["kind"], "prereq": bool(prerequisite), "steps": len(outcome.get("steps") or [])},
+    )
 
 
 def _run_cases(run: dict, chosen: list[str], session: Session, counts: dict) -> str:
@@ -1067,6 +1089,7 @@ def _run_cases(run: dict, chosen: list[str], session: Session, counts: dict) -> 
             pending[case_id] = (prerequisite, started_at)
         else:
             record(run, case, outcome, prerequisite, started_at, case_context=session.case_contexts.get(case_id))
+            _log_case_outcome(run, case, outcome, prerequisite)
         if case_id in chosen:
             counts["done"] += 1
             counts[{"Pass": "passed", "Fail": "failed"}.get(outcome["status"], "blocked")] += 1
@@ -1083,6 +1106,7 @@ def _run_cases(run: dict, chosen: list[str], session: Session, counts: dict) -> 
             outcomes[case_id] = session.summarize(case, derived)
         prerequisite, started_at = pending[case_id]
         record(run, case, outcomes[case_id], prerequisite, started_at, case_context=session.case_contexts.get(case_id))
+        _log_case_outcome(run, case, outcomes[case_id], prerequisite)
     counts.update(done=sum(identity in outcomes for identity in chosen), passed=0, failed=0, blocked=0)
     for identity in chosen:
         if identity in outcomes:
@@ -1095,14 +1119,20 @@ def _run_cases(run: dict, chosen: list[str], session: Session, counts: dict) -> 
 
 def _execute_claimed(run: dict) -> dict:
     """Only a process that claimed the row may enter the case loop."""
+    started = time.monotonic()
     run_id = run["id"]
     chosen = json.loads(run["case_ids"]) if isinstance(run["case_ids"], str) else run["case_ids"]
     os.environ["AUTOSKILL_HEADED"] = "1" if run.get("headed") else "0"  # the choice made when the run was queued
     counts = {"done": 0, "passed": 0, "failed": 0, "blocked": 0}
     final, reason, session = "Pass", "", None
+    runtime_log.info("runner", "run.start", run_id=run_id, project_id=run["project_id"], task_id=run.get("task_id"),
+                     meta={"engine": run["engine"], "trigger": run.get("trigger"), "total": len(chosen),
+                           "queue_ms": runtime_log.since_iso_ms(run.get("created_at"))})
     try:
         if run["cancel"]:
             db.finish_run(run_id, os.getpid(), counts, "Cancelled", "")
+            runtime_log.warn("runner", "run.finish", run_id=run_id, project_id=run["project_id"], status="Cancelled",
+                             ms=runtime_log.elapsed_ms(started), meta=counts)
             return db.one("SELECT * FROM runs WHERE id = ?", (run_id,))
         if not run.get("input_hash"):
             frozen, _manifest = execution_inputs.freeze(run["project_id"], chosen, run["engine"])
@@ -1115,6 +1145,8 @@ def _execute_claimed(run: dict) -> dict:
         final, reason = "Blocked", str(error)
     except Exception as error:  # noqa: BLE001  # Unexpected runner failures must finalize the durable run instead of leaving it Running.
         final, reason = "Blocked", "运行器出错：" + type(error).__name__
+        runtime_log.error("runner", "run.exception", exc=error, run_id=run_id, project_id=run["project_id"],
+                          ms=runtime_log.elapsed_ms(started))
     finally:
         if session:
             with contextlib.suppress(Exception):  # Cleanup must not prevent the durable run from reaching its terminal state.
@@ -1124,6 +1156,10 @@ def _execute_claimed(run: dict) -> dict:
             _recover_interrupted_targets(conn, run)
             counts.update(dict(conn.execute("SELECT done, failed FROM runs WHERE id=?", (run_id,)).fetchone()))
     db.finish_run(run_id, os.getpid(), counts, final, reason)
+    runtime_log.emit("info" if final == "Pass" else "warn", "runner", "run.finish", run_id=run_id,
+                     project_id=run["project_id"], task_id=run.get("task_id"), status=final,
+                     ms=runtime_log.elapsed_ms(started), err=reason,
+                     meta={"total_ms": runtime_log.since_iso_ms(run.get("created_at")), **counts})
     return db.one("SELECT * FROM runs WHERE id = ?", (run_id,))
 
 
@@ -1140,6 +1176,7 @@ def spawn(run_id: str, force_login: bool = False) -> int | None:
         child = subprocess.Popen(command, cwd=str(paths.APP), env=paths.child_env(), creationflags=flags,
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError as error:
+        runtime_log.error("runner", "run.spawn_failed", exc=error, run_id=run_id)
         with db.connect() as conn:
             conn.execute(
                 "UPDATE runs SET status = CASE WHEN cancel = 1 THEN 'Cancelled' ELSE 'Blocked' END, "
@@ -1163,4 +1200,8 @@ def spawn(run_id: str, force_login: bool = False) -> int | None:
 
 if __name__ == "__main__":
     token_arg = sys.argv.index("--claim-token") + 1 if "--claim-token" in sys.argv else None
-    execute(sys.argv[1], force_login="--force-login" in sys.argv[2:], claim_token=sys.argv[token_arg] if token_arg else None)
+    try:
+        execute(sys.argv[1], force_login="--force-login" in sys.argv[2:], claim_token=sys.argv[token_arg] if token_arg else None)
+    except Exception as error:  # Record uncaught runner subprocess crashes before exiting.
+        runtime_log.error("runner", "run.crash", exc=error, run_id=sys.argv[1] if len(sys.argv) > 1 else None)
+        raise

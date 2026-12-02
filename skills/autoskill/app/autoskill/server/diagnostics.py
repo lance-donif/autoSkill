@@ -6,8 +6,9 @@ import threading
 import uuid
 
 from starlette.exceptions import HTTPException
+from starlette.responses import Response
 
-from .. import cli, db
+from .. import cli, db, runtime_log
 from .http import DashboardApp
 
 
@@ -26,6 +27,7 @@ def register(app: DashboardApp) -> None:
         try:
             result = {"status": "Completed", "result": cli.doctor(body.get("launch", False)) if body["kind"] == "doctor" else cli.verify(), "error": None}
         except Exception as error:  # noqa: BLE001  # Diagnostics must retain a readable result even when a third-party tool fails.
+            runtime_log.error("app", "diagnostics.failed", exc=error, meta={"kind": body.get("kind")})
             result = {"status": "Failed", "result": None, "error": str(error)}
         with diagnostic_lock:
             diagnostics[identity].update(result, finished_at=db.now())
@@ -42,6 +44,29 @@ def register(app: DashboardApp) -> None:
             diagnostics[identity] = value
         threading.Thread(target=execute, args=(identity, copy.deepcopy(body)), daemon=True, name=identity).start()
         return diagnostic(identity)
+
+    @app.get("/api/diagnostics/logs")
+    def logs(
+        tail: int = 100,
+        level: str | None = None,
+        category: str | None = None,
+        run_id: str | None = None,
+        project_id: str | None = None,
+        session_id: str | None = None,
+        since: str | None = None,
+    ):
+        return runtime_log.read_entries(
+            tail=tail, level=level, category=category,
+            run_id=run_id, project_id=project_id, session_id=session_id, since=since,
+        )
+
+    @app.get("/api/diagnostics/logs/download")
+    def download_logs():
+        return Response(
+            runtime_log.export_bytes(),
+            media_type="application/x-ndjson; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="autoskill-runtime-logs.jsonl"'},
+        )
 
     @app.get("/api/diagnostics/{diagnostic_id}")
     def status(diagnostic_id: str):

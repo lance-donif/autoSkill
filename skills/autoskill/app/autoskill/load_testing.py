@@ -9,9 +9,10 @@ import math
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
-from . import db, execution_inputs, load_report, paths, runner, task_context
+from . import db, execution_inputs, load_report, paths, runner, runtime_log, task_context
 from .replay import ir
 
 
@@ -91,6 +92,7 @@ def enqueue(project_id: str, case_ids: list[str] | None = None, **options) -> di
 
 def execute_claimed(run: dict) -> dict:
     """Keep Locust's gevent patch and lifetime isolated from the dashboard and queue owner."""
+    started = time.monotonic()
     reason = ""
     try:
         stored = execution_inputs.load(run)
@@ -108,17 +110,25 @@ def execute_claimed(run: dict) -> dict:
         environment = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
         environment.pop("LOCUST_SKIP_MONKEY_PATCH", None)
         child = subprocess.run([sys.executable, "-m", "autoskill.locust_worker", run["id"], str(os.getpid())],
-                               cwd=paths.APP, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                               stderr=subprocess.DEVNULL, check=False)
-        reason = ("Locust 工作进程异常退出，请核对运行环境和已安装的引擎版本" if child.returncode
-                  else json.loads(child.stdout.decode())["reason"])
+                               cwd=paths.APP, env=environment, stdin=subprocess.DEVNULL, capture_output=True, check=False)
+        if child.returncode:
+            stderr_tail = child.stderr.decode("utf-8", errors="replace").strip()[-400:]
+            runtime_log.error("load", "load.worker_failed", run_id=run["id"], project_id=run["project_id"],
+                              ms=runtime_log.elapsed_ms(started), status=child.returncode, err=stderr_tail)
+            reason = "Locust 工作进程异常退出，请核对运行环境和已安装的引擎版本"
+        else:
+            reason = json.loads(child.stdout.decode())["reason"]
     except (KeyError, OSError, ValueError) as error:
         reason = str(error) if isinstance(error, ValueError) else "无法读取冻结输入或启动 Locust 工作进程"
+        runtime_log.error("load", "load.error", exc=error, run_id=run["id"], project_id=run["project_id"], ms=runtime_log.elapsed_ms(started))
     row = db.one("SELECT * FROM runs WHERE id=?", (run["id"],))
     counts = {key: row[key] for key in ("done", "passed", "failed", "blocked")}
     status = ("Cancelled" if row["cancel"] else "Fail" if counts["failed"] else "Blocked"
               if reason or counts["blocked"] or not counts["done"] or counts["done"] < row["total"] else "Pass")
     db.finish_run(run["id"], os.getpid(), counts, status, reason)
+    runtime_log.emit("info" if status == "Pass" else "warn", "load", "load.finish", run_id=run["id"],
+                     project_id=run["project_id"], status=status, ms=runtime_log.elapsed_ms(started), err=reason,
+                     meta={"total_ms": runtime_log.since_iso_ms(run.get("created_at")), **counts})
     return db.one("SELECT * FROM runs WHERE id=?", (run["id"],))
 
 

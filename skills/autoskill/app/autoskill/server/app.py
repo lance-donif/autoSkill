@@ -7,6 +7,7 @@ import contextlib
 import json
 import os
 import threading
+import time
 from urllib.parse import urlsplit
 
 from starlette.exceptions import HTTPException
@@ -25,6 +26,7 @@ from .. import (
     paths,
     projects,
     runner,
+    runtime_log,
     secrets,
     sessions,
     task_context,
@@ -122,6 +124,7 @@ def demo_site(port: int = 8790):
     try:
         server = module.make_server(port)
     except OSError:
+        runtime_log.warn("app", "demo_site.port_busy", meta={"port": port})
         return None  # already running (or the port is taken): use what is there
     threading.Thread(target=server.serve_forever, daemon=True, name="ticket-desk").start()
     return server
@@ -137,6 +140,7 @@ def create_app(port: int = 8787, start_worker: bool = True, *, role: str = "dev"
 
     @contextlib.asynccontextmanager
     async def lifespan(app: DashboardApp):  # noqa: ARG001  # Starlette passes its app to the lifespan callback.
+        runtime_log.info("app", "server.start", ensure_local=True, meta={"port": port, "role": role, "version": __version__})
         jobs.sweep()
         if any(p.get("id") == demo.PROJECT_ID and p.get("base_url") == demo.DEFAULT_URL for p in projects.list_all()):
             state["demo_site"] = demo_site()  # the example project needs its site
@@ -150,6 +154,7 @@ def create_app(port: int = 8787, start_worker: bool = True, *, role: str = "dev"
             worker.close()
             if state["demo_site"]:
                 state["demo_site"].shutdown()
+            runtime_log.info("app", "server.stop", meta={"port": port, "role": role})
 
     app = DashboardApp(lifespan=lifespan)
     app.state.role = role
@@ -195,11 +200,30 @@ def _http_origin(value: str) -> tuple[str, str, int] | None:
     return parsed.scheme, parsed.hostname, port if port is not None else (443 if parsed.scheme == "https" else 80)
 
 
+def _log_http(request: Request, status: int, started: float, *, exc: Exception | None = None) -> None:
+    ms = runtime_log.elapsed_ms(started)
+    path = request.url.path
+    req = f"{request.method} {path}"
+    if exc is not None or status >= 500:
+        runtime_log.error("http", "http.5xx", exc=exc, req=req, status=status, ms=ms,
+                          code=getattr(request.state, "error_code", None), err=getattr(request.state, "error_msg", None))
+        return
+    if 400 <= status < 500:
+        if status == 404 and not path.startswith("/api/"):
+            return
+        runtime_log.warn("http", "http.4xx", req=req, status=status, ms=ms,
+                         code=getattr(request.state, "error_code", None), err=getattr(request.state, "error_msg", None))
+        return
+    if ms >= 2000 and path not in ("/api/events", "/api/bridge") and not path.endswith("/download"):
+        runtime_log.warn("http", "http.slow", req=req, status=status, ms=ms)
+
+
 def _register_http_handlers(app: DashboardApp, port: int) -> None:
     """Register http handlers in their original order."""
     @app.middleware("http")
     async def check_request(request: Request, call_next):
         """Limit development hosts and verify the origin of browser writes."""
+        started = time.monotonic()
         authority = request.headers.get("host", "")
         request_origin = _http_origin(f"{request.url.scheme}://{authority}")
         if request_origin is None:
@@ -221,7 +245,12 @@ def _register_http_handlers(app: DashboardApp, port: int) -> None:
         except ValueError as error:
             return JSONResponse({"detail": str(error), "code": "validation_error"}, status_code=400)
         with task_context.use_session(session_id):
-            response = await call_next(request)
+            try:
+                response = await call_next(request)
+            except Exception as error:
+                _log_http(request, 500, started, exc=error)
+                raise
+        _log_http(request, response.status_code, started)
         if request.url.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
         return response
@@ -236,6 +265,8 @@ def _register_http_handlers(app: DashboardApp, port: int) -> None:
             status = 409
         elif structured_route and code in ("not_found", "knowledge_not_found"):
             status = 404
+        request.state.error_code = code
+        request.state.error_msg = str(error)[:200]
         payload = {"detail": str(error), "error": str(error), "code": code,
                    "details": getattr(error, "details", {})}
         if isinstance(error, execution_inputs.MissingVariablesError):

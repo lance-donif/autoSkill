@@ -16,11 +16,12 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import uuid
 
-from . import command_input, paths
+from . import command_input, paths, runtime_log
 from .task_context import session_id as current_session_id
 
 RESTRICTED = (
@@ -110,6 +111,7 @@ def forward(port: int, argv: list[str], stdin_text: str | None = None, *, caller
     except (OSError, ValueError) as error:
         message = (f"和 autoSkill 后台服务的连接中断了（{type(error).__name__}）；命令可能已经执行了一部分，"
                    "先用 autoskill record status 看看再决定是否重试")
+    runtime_log.warn("bridge", "bridge.forward_error", err=message, meta={"port": port, "cmd": runtime_log.safe_argv(argv)})
     return {"exit": 2, "stdout": json.dumps({"error": message}, ensure_ascii=False, indent=1) + chr(10), "stderr": ""}
 
 
@@ -188,6 +190,7 @@ def execute(argv: list[str], stdin_text: str | None = None, msys_root: str | Non
 
 
 def _execute_child(argv: list[str], in_path, out_path, err_path, extra: dict) -> dict:
+    started = time.monotonic()
     try:
         # files, not pipes: the command may leave a browser daemon behind that would keep a pipe open forever
         with out_path.open("wb") as out, err_path.open("wb") as err, in_path.open("rb") as stdin:
@@ -199,9 +202,12 @@ def _execute_child(argv: list[str], in_path, out_path, err_path, extra: dict) ->
             except subprocess.TimeoutExpired:
                 code = None
         stdout = out_path.read_text(encoding="utf-8", errors="replace")
+        stderr = err_path.read_text(encoding="utf-8", errors="replace")[-2000:]
         if code is None:
             code, stdout = 2, json.dumps({"error": "命令执行超过一小时，已被后台服务终止"}, ensure_ascii=False, indent=1) + chr(10)
-        stderr = err_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+            runtime_log.error("bridge", "bridge.timeout", ms=runtime_log.elapsed_ms(started), err=stderr[-300:], meta={"cmd": runtime_log.safe_argv(argv)})
+        elif code != 0:
+            runtime_log.warn("bridge", "bridge.failed", status=code, ms=runtime_log.elapsed_ms(started), err=stderr[-300:], meta={"cmd": runtime_log.safe_argv(argv)})
     finally:
         for file in (out_path, err_path, in_path):
             with contextlib.suppress(OSError):

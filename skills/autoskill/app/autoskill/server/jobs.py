@@ -12,7 +12,7 @@ import time
 import uuid
 from datetime import datetime
 
-from .. import db, deletion, execution_inputs, paths, runner, sync_import
+from .. import db, deletion, execution_inputs, paths, runner, runtime_log, sync_import
 from ..locking import named_lock
 from . import scheduler
 
@@ -104,6 +104,7 @@ def ensure_worker() -> dict:
                     try:
                         child = _launch_dispatcher(token)
                     except OSError as error:
+                        runtime_log.error("worker", "worker.start_failed", exc=error)
                         return {"status": "unavailable", "pid": None, "reason": "后台队列无法启动：" + type(error).__name__}
             else:
                 # The child writes its token only after taking the lifetime lock. Probing
@@ -112,8 +113,10 @@ def ensure_worker() -> dict:
                 if state.get("token") == token and runner.process_alive(state.get("pid")) and child.poll() is None:
                     return {"status": "started", "pid": state["pid"], "reason": ""}
             if child is not None and child.poll() is not None:
+                runtime_log.error("worker", "worker.start_failed", status=child.returncode, err="后台队列在启动期间退出")
                 return {"status": "unavailable", "pid": None, "reason": "后台队列在启动期间退出；运行已保存，可重试启动现有队列"}
             time.sleep(0.02)
+        runtime_log.error("worker", "worker.start_failed", err="后台队列启动未确认")
         return {"status": "unavailable", "pid": None, "reason": "后台队列启动未确认；运行已保存，可重试启动现有队列"}
 
 
@@ -139,12 +142,15 @@ def _dispatch(token: str) -> None:
         if not free:
             return
         execution_inputs.write_json(_state_file(), {"pid": os.getpid(), "token": token})
+        runtime_log.info("worker", "worker.start")
+        exit_reason = "stopped"
         try:
             initialized = False
             idle_since = time.monotonic()
             stamp, deadline = None, 0.0
             while True:
                 if not database.is_file():
+                    exit_reason = "missing_db"
                     return
                 try:
                     if not initialized:
@@ -159,8 +165,10 @@ def _dispatch(token: str) -> None:
                         with named_lock("queue-dispatcher", "startup"):
                             if not _pending() and not runner.reap_children():
                                 _state_file().unlink(missing_ok=True)
+                                exit_reason = "idle"
                                 return
-                except Exception:  # noqa: BLE001  # Transient queue or filesystem errors must not abandon already committed work.
+                except Exception as error:  # noqa: BLE001  # Transient queue or filesystem errors must not abandon already committed work.
+                    runtime_log.emit_dedup("error", "worker", "loop_error", exc=error)
                     time.sleep(0.2)
                     continue
                 time.sleep(0.2)
@@ -168,6 +176,7 @@ def _dispatch(token: str) -> None:
             if _state().get("token") == token:
                 _state_file().unlink(missing_ok=True)
             runner.reap_children()
+            runtime_log.info("worker", "worker.exit", meta={"reason": exit_reason})
 
 
 def alive(pid: int | None) -> bool:
@@ -287,6 +296,7 @@ def cancel(run_id: str) -> dict:
     result = db.one("SELECT * FROM runs WHERE id = ?", (run_id,))
     if result is None:
         raise ValueError("运行已删除")
+    runtime_log.info("runner", "run.cancel", run_id=run_id, project_id=result.get("project_id"), status=result.get("status"))
     return {**result, "test_report": task_reports.for_run(run_id)}
 
 
@@ -308,10 +318,16 @@ class Worker:
     def loop(self) -> None:
         stamp, deadline = None, 0.0
         while not self.stop.is_set():
-            with contextlib.suppress(Exception):  # Durable state lets the next pass retry independently.
+            try:
                 stamp, deadline = _service_queue(stamp, deadline)
+            except Exception as error:  # noqa: BLE001  # Durable state lets the next pass retry independently.
+                runtime_log.emit_dedup("error", "worker", "loop_error", exc=error)
             self.stop.wait(0.2)
 
 
 if __name__ == "__main__":
-    _dispatch(sys.argv[sys.argv.index("--token") + 1] if "--token" in sys.argv else uuid.uuid4().hex)
+    try:
+        _dispatch(sys.argv[sys.argv.index("--token") + 1] if "--token" in sys.argv else uuid.uuid4().hex)
+    except Exception as error:  # Record uncaught dispatcher startup/teardown crashes before exiting.
+        runtime_log.error("worker", "worker.crash", exc=error)
+        raise

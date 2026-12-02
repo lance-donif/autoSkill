@@ -7,11 +7,12 @@ import hashlib
 import json
 import re
 import shutil
+import time
 import uuid
 from pathlib import Path
 from urllib.parse import quote
 
-from . import data_refs, db, execution_inputs, report_locations, reporting, task_bugs, task_markdown, task_report_data
+from . import data_refs, db, execution_inputs, report_locations, reporting, runtime_log, task_bugs, task_markdown, task_report_data
 from .locking import named_lock, project_lock
 
 
@@ -495,7 +496,24 @@ def _failed_export(base: dict, error: Exception, generation) -> dict:
     return _persist_failure(base, error, generation)
 
 
+def _log_report_result(base: dict, started: float, result: dict, *, exc: Exception | None = None) -> dict:
+    status = result.get("status", "failed")
+    level = "info" if status == "ready" else "warn"
+    event = "report.build" if status == "ready" else "report.failed"
+    runtime_log.emit(
+        level, "report", event, exc=exc,
+        project_id=base.get("project_id"),
+        run_id=base["task_id"] if base.get("kind") == "run" else None,
+        ms=runtime_log.elapsed_ms(started),
+        status=status,
+        err=result.get("error") or result.get("reason"),
+        meta={"report_id": base.get("report_id"), "kind": base.get("kind")},
+    )
+    return result
+
+
 def _ensure(base: dict, generation, capture, retry: bool) -> dict:
+    started = time.monotonic()
     try:
         with project_lock(base["project_id"]) if base.get("project_id") and base["kind"] != "workflow" else contextlib.nullcontext(), named_lock("test-report", base["report_id"]):
             if base.get("project_id") and base["kind"] != "workflow":
@@ -528,11 +546,11 @@ def _ensure(base: dict, generation, capture, retry: bool) -> dict:
                 retained = _retained_artifacts(saved, failure_base["source_hash"]) if same_generation else None
                 if retained:
                     failure_base["_retained_artifacts"] = retained
-                return _validate(_render(base, snapshot, generation, retained))
+                return _log_report_result(base, started, _validate(_render(base, snapshot, generation, retained)))
             except Exception as error:  # noqa: BLE001  # Keep failure publication in the same lock as successful delivery.
-                return _failed_export(failure_base, error, generation)
+                return _log_report_result(base, started, _failed_export(failure_base, error, generation), exc=error)
     except Exception as error:  # noqa: BLE001  # Report delivery must not erase a completed execution or saved recording.
-        return _persist_failure(base, error, generation, save=False)
+        return _log_report_result(base, started, _persist_failure(base, error, generation, save=False), exc=error)
 
 
 def for_run(run_id: str, *, retry: bool = False) -> dict:

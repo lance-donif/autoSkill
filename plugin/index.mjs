@@ -12,6 +12,7 @@ import { attachHostAdapter } from './host-adapter.mjs';
 import { hostGuidance } from './host-guidance.mjs';
 import { attachHostBackend } from './host-backend.mjs';
 import { defaultWorkspace, workspaceFor } from './data-root.mjs';
+import { emitRuntimeLog } from './runtime-log.mjs';
 
 export { defaultWorkspace } from './data-root.mjs';
 
@@ -115,9 +116,16 @@ export async function apply(ctx, config = {}) {
   let exited = false;
   let force;
   const closed = new Promise((resolve) => {
-    function done() {
+    function done(codeOrError, signal) {
       exited = true;
       clearTimeout(force);
+      const unexpected = !lifetime.signal.aborted;
+      const failed = codeOrError instanceof Error || (typeof codeOrError === 'number' && codeOrError !== 0);
+      emitRuntimeLog(spec.workspace, unexpected || failed ? 'warn' : 'info', 'plugin.exit', {
+        status: codeOrError instanceof Error ? undefined : codeOrError,
+        err: codeOrError instanceof Error ? codeOrError.message : undefined,
+        meta: { signal: signal ?? undefined, unexpected },
+      });
       resolve();
     }
     child.once('error', done);
@@ -153,18 +161,22 @@ export async function apply(ctx, config = {}) {
         const context = runtimeContext(connected);
         attachHostAdapter(ctx, connected, context);
         attachHostBackend(ctx, connected, { runtimeContext: context });
+        emitRuntimeLog(connected.workspace, 'info', 'plugin.start', { meta: { port: spec.port } });
         ctx.logger?.info?.('autoSkill dashboard ready at ' + spec.origin);
         return;
       }
       await delay(250);
     }
   } catch (error) {
+    emitRuntimeLog(spec.workspace, 'error', 'plugin.start_failed', { err: error?.message ?? String(error) });
     await stop();
     throw error;
   }
   if (lifetime.signal.aborted) return;
   const exitedAtStartup = exited;
   await stop();
-  throw new Error('autoSkill：仪表盘没有在端口 ' + spec.port + ' 上启动。'
-    + (exitedAtStartup ? '运行时进程启动后立即退出，运行 autoskill verify 检查包完整性，再用 doctor --launch 检查系统依赖。' : '这个端口可能被别的程序占用；可在插件配置里换一个 port。'));
+  const message = 'autoSkill：仪表盘没有在端口 ' + spec.port + ' 上启动。'
+    + (exitedAtStartup ? '运行时进程启动后立即退出，运行 autoskill verify 检查包完整性，再用 doctor --launch 检查系统依赖。' : '这个端口可能被别的程序占用；可在插件配置里换一个 port。');
+  emitRuntimeLog(spec.workspace, 'error', 'plugin.start_failed', { err: message, meta: { port: spec.port, exitedAtStartup } });
+  throw new Error(message);
 }

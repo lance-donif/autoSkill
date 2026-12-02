@@ -8,7 +8,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import command_input, db, demo, paths, projects, secrets, sessions, task_context
+from . import command_input, db, demo, paths, projects, runtime_log, secrets, sessions, task_context
 from .cli_arguments import CommandParser as CommandParser
 from .cli_arguments import parser
 from .locking import session_lock
@@ -240,7 +240,7 @@ def doctor(launch: bool = False) -> dict:
         "chrome": paths.chrome(), "agent_browser": paths.agent_browser(),
         "python": sys.version.split()[0],
         "modules": {name: importlib.util.find_spec(name) is not None for name in modules},
-        "workspace": str(paths.workspace()), "network": "不联网、不下载、不检查更新",
+        "workspace": str(paths.workspace()), "log_file": str(runtime_log.log_path()), "network": "不联网、不下载、不检查更新",
     }
     if os.environ.get("AUTOSKILL_BRIDGE") == "off":
         report["executed_by"] = "autoSkill 后台服务（发起命令的进程在受限沙箱里，已自动转交）"
@@ -469,6 +469,18 @@ def _dispatch_import(args) -> tuple[dict, int]:
     source = command_input.resolve_path(args.file, command_input.base_directory(args))
     result = share.import_pack(source, overwrite=args.overwrite)
     return result, 2 if result["errors"] else 0
+
+
+def _dispatch_logs(args) -> tuple[dict, int]:
+    return runtime_log.read_entries(
+        tail=args.tail,
+        level=args.level,
+        category=args.category,
+        run_id=args.run_id,
+        project_id=args.project_id,
+        session_id=args.session_filter,
+        since=args.since,
+    ), 0
 
 
 def _dispatch_demo(args) -> tuple[dict, int]:
@@ -714,6 +726,7 @@ def dispatch(args) -> tuple[dict, int]:
         "demo": _dispatch_demo,
         "doctor": _dispatch_doctor,
         "verify": _dispatch_verify,
+        "logs": _dispatch_logs,
         "export": _dispatch_export,
         "dashboard": _dispatch_dashboard,
         "login": _dispatch_execution,
@@ -790,8 +803,33 @@ def _initialize_workspace() -> None:
     db.init()
 
 
+_TASK_COMMANDS = frozenset({
+    "project", "plan", "record", "browser", "check", "login",
+    "run", "task-report", "import", "pack", "sync", "schedule",
+})
+
+
+def _log_cli(args, argv: list[str], code: int, started: float, *, exc: Exception | None = None, payload: dict | None = None) -> None:
+    ms = runtime_log.elapsed_ms(started)
+    cmd = runtime_log.safe_argv(argv)
+    if exc is not None:
+        if code == 2 and not isinstance(exc, (ValueError, PermissionError)) and type(exc).__name__ not in ("RecordError", "AgentError"):
+            runtime_log.error("cli", "cli.error", exc=exc, status=code, ms=ms, meta={"cmd": cmd})
+        else:
+            runtime_log.warn("cli", "cli.warn", exc=exc, status=code, ms=ms, code=getattr(exc, "code", None), meta={"cmd": cmd})
+        return
+    if code != 0:
+        err = payload.get("error") if isinstance(payload, dict) else None
+        runtime_log.warn("cli", "cli.nonzero", status=code, ms=ms, err=err, meta={"cmd": cmd})
+        return
+    if args.command in _TASK_COMMANDS or ms >= 2000:
+        level = "warn" if ms >= 2000 and args.command not in ("run", "dashboard") else "info"
+        runtime_log.emit(level, "cli", "cli.done", status=0, ms=ms, meta={"cmd": cmd})
+
+
 def _main(args, argv: list[str]) -> int:
     """Execute one command after the caller's session identity has been selected."""
+    started = time.monotonic()
     if getattr(args, "headless", False) or getattr(args, "headed", False):
         os.environ["AUTOSKILL_HEADED"] = "0" if getattr(args, "headless", False) else "1"
     real_stdout = sys.stdout
@@ -821,9 +859,11 @@ def _main(args, argv: list[str]) -> int:
         from .recorder.session import RecordError
 
         if isinstance(error, (ValueError, PermissionError, RecordError, AgentError)):
+            _log_cli(args, argv, 2, started, exc=error)
             return emit({"error": str(error), "code": getattr(error, "code", "validation_error"), "details": getattr(error, "details", {})}, 2)
         import traceback
 
+        _log_cli(args, argv, 2, started, exc=error)
         traceback.print_exc(file=sys.stderr)
         if isinstance(error, OSError) or type(error).__module__ == "sqlite3":
             reason = "" if args.command == "data" else paths.restricted()
@@ -831,6 +871,7 @@ def _main(args, argv: list[str]) -> int:
         else:
             message = f"autoSkill 内部错误：{type(error).__name__}: {error}（详细信息在标准错误输出里）"
         return emit({"error": message[:600]}, 2)
+    _log_cli(args, argv, code, started, payload=result)
     return emit(result, code)
 
 

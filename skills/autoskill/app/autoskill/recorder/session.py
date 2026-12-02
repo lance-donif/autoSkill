@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .. import data_refs, db, execution_inputs, paths, projects, secrets, task_context
+from .. import data_refs, db, execution_inputs, paths, projects, runtime_log, secrets, task_context
 from ..locking import project_lock
 from ..replay import ir
 from ..replay.tabs import Tabs
@@ -528,6 +528,8 @@ def start(project_id: str, login: bool = True, as_login: bool = False, url: str 
     """Open this task's browser on the project's address and record actions and traffic."""
     from .. import plan
 
+    started = time.monotonic()
+
     try:
         sheet = plan.show(recording=True)
         plan_at_start = {key: sheet[key] for key in ("task_id", "draft_task_id", "design_version", "excel", "project", "cases") if key in sheet}
@@ -597,6 +599,8 @@ def start(project_id: str, login: bool = True, as_login: bool = False, url: str 
                                  "如果要测的就是这个登录页本身，可以直接继续")
     if notes:
         result["notes"] = notes
+    runtime_log.info("recorder", "record.start", project_id=project_id, ms=runtime_log.elapsed_ms(started),
+                     meta={"as_login": as_login, "reuse": reuse or "", "setup": result.get("setup", {}).get("status", "ready")})
     return result
 
 
@@ -663,6 +667,9 @@ def cancel() -> dict:
     _file().unlink(missing_ok=True)
     if not retained:
         capture.discard(handle, recording_dir())
+    if existed or rec:
+        runtime_log.info("recorder", "record.cancel", project_id=rec.get("project_id") if rec else None,
+                         meta={"steps": len(rec.get("steps", [])) if rec else 0})
     return {"cancelled": existed, **({"retained_recording": retained, "notes": [evidence["error"]]} if retained else {})}
 
 
@@ -846,6 +853,7 @@ def _browser_action(rec: dict, command: str, rest: list[str], argv: list[str], c
 
 def browser(argv: list[str]) -> dict:
     """Run one agent-browser command inside the recording and record it when it changes the page."""
+    started = time.monotonic()
     rec = current()
     if not argv:
         raise RecordError("缺少浏览器命令，例如：autoskill browser click @e3")
@@ -894,6 +902,8 @@ def browser(argv: list[str]) -> dict:
         result["recognized"] = recognized
     result["snapshot"] = snapshot(rec)
     _save(rec)
+    runtime_log.info("recorder", "record.step", project_id=rec["project_id"], ms=runtime_log.elapsed_ms(started),
+                     meta={"op": command, "step": result["recorded"]})
     return _after(rec, result, url=_active_tab_url(rec) or None)
 
 
@@ -972,10 +982,15 @@ def check(kind: str, target: str | None, expected: str | None, attribute: str | 
           timeout_seconds: float | None = None, stable_for_seconds: float = 0, mode: str = "eventually",
           transition_from: dict | None = None) -> dict:
     """Persist the declared oracle and its observation even when the live business result fails."""
+    started = time.monotonic()
     rec = current()
     _sync_tabs(rec)
-    return _check_with_rec(rec, kind, target, expected, attribute, timeout_seconds=timeout_seconds,
-                           stable_for_seconds=stable_for_seconds, mode=mode, transition_from=transition_from)
+    outcome = _check_with_rec(rec, kind, target, expected, attribute, timeout_seconds=timeout_seconds,
+                              stable_for_seconds=stable_for_seconds, mode=mode, transition_from=transition_from)
+    runtime_log.emit("info" if outcome.get("passed") else "warn", "recorder", "record.check",
+                     project_id=rec["project_id"], ms=runtime_log.elapsed_ms(started),
+                     status=outcome.get("status"), meta={"kind": kind, "step": len(rec.get("steps", []))})
+    return outcome
 
 
 def _batch_browser_argv(item: dict) -> list[str]:
@@ -1034,6 +1049,7 @@ def _batch_one_browser(rec: dict, argv: list[str], config: dict) -> dict:
 
 def browser_batch(steps: list[dict]) -> tuple[dict, int]:
     """Run an ordered batch of browser actions and checks, emitting one final snapshot."""
+    started = time.monotonic()
     if not isinstance(steps, list) or not steps:
         raise RecordError("browser batch 需要非空 JSON 步骤数组")
     rec = current()
@@ -1079,6 +1095,10 @@ def browser_batch(steps: list[dict]) -> tuple[dict, int]:
         payload["failed_index"] = failed_index
     if failure_error is not None:
         payload["error"] = failure_error
+    runtime_log.emit("info" if exit_code == 0 else "warn", "recorder", "record.batch",
+                     project_id=rec["project_id"], ms=runtime_log.elapsed_ms(started),
+                     status="ok" if exit_code == 0 else "fail", err=failure_error,
+                     meta={"total": len(steps), "done": len(completed)})
     return _after(rec, payload, url=_active_tab_url(rec) or None), exit_code
 
 
@@ -1123,6 +1143,7 @@ def stop(title: str, module: str = "", category: str = "", plan_case: str | None
     from . import compile as compiler
     from . import network_evidence
 
+    started = time.monotonic()
     rec = current()
     if not (title or "").strip():
         raise RecordError("请用 --title 给这条用例起一个说明业务含义的名字")
@@ -1174,4 +1195,7 @@ def stop(title: str, module: str = "", category: str = "", plan_case: str | None
     summary.update(candidate_publication.queue(summary["candidate_id"], headed=rec.get("headed", paths.headed())))
     if plan_folder_path is not None and not summary.get("run_ids"):
         summary["plan"]["sync"] = plan.sync(quiet=True, folder=plan_folder_path)
+    runtime_log.info("recorder", "record.stop", project_id=rec["project_id"], ms=runtime_log.elapsed_ms(started),
+                     meta={"total_ms": runtime_log.since_iso_ms(rec.get("started_at")),
+                           "steps": len(rec.get("steps", [])), "run_ids": summary.get("run_ids", [])})
     return summary

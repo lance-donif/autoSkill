@@ -12,12 +12,13 @@ import hashlib
 import json
 import re
 import shutil
+import time
 import uuid
 from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
 
-from . import execution_inputs, paths, projects, task_report_data
+from . import execution_inputs, paths, projects, runtime_log, task_report_data
 from .locking import file_lock, project_lock
 
 COLUMNS = [("id", "用例编号", 12), ("module", "子项目", 14), ("title", "用例标题", 32), ("type", "操作类型", 10),
@@ -394,6 +395,7 @@ def _write(project_id: str, file: str, *, delivery: bool = True, source_doc: str
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font
 
+    started = time.monotonic()
     managed = _managed_project(_folder())
     if managed is not None and managed != project_id:
         raise ValueError("项目内设计表不能写入其他项目的用例")
@@ -407,6 +409,8 @@ def _write(project_id: str, file: str, *, delivery: bool = True, source_doc: str
     source_doc_hash = _document_hash(source_doc)
     duplicate = _duplicate(project_id, items, source_doc_hash, requirement=clean_requirement) if delivery and source_doc_hash else None
     if duplicate is not None:
+        runtime_log.info("task", "plan.write", project_id=project_id, ms=runtime_log.elapsed_ms(started),
+                         meta={"cases": len(items), "duplicate": True, "requirement": clean_requirement or ""})
         return duplicate
     previous = _previous_rows(project_id, clean_requirement) if delivery else {}
     items, changes = _diff_updates(previous, items)
@@ -456,6 +460,8 @@ def _write(project_id: str, file: str, *, delivery: bool = True, source_doc: str
         result["requirement"] = clean_requirement
     if changes:
         result["changes"] = changes
+    runtime_log.info("task", "plan.write", project_id=project_id, ms=runtime_log.elapsed_ms(started),
+                     meta={"cases": len(items), "duplicate": False, "requirement": clean_requirement or ""})
     return result
 
 
@@ -526,6 +532,7 @@ def mark(case_id: str, status: str, note: str = "") -> dict:
     value = plan_execution._read()
     if value:
         saved.update(plan_execution.publish(value))
+    runtime_log.info("task", "plan.mark", case_id=case_id, status=status)
     return saved
 
 
@@ -550,6 +557,7 @@ def link(case_id: str, project_id: str, replay_case: str, assertions: int) -> di
                 case_plans.recorded_binding(project_id, case_id, replay_case, assertions)
     except ValueError as error:
         return {"error": str(error)}
+    runtime_log.info("task", "plan.link", project_id=project_id, case_id=case_id, meta={"replay_case": replay_case})
     return {"case": case_id, "replay": f"{project_id}/{replay_case}", "next": "autoskill run 回放后，结果会写回用例表"}
 
 
@@ -653,6 +661,7 @@ def _sync(quiet: bool, *, run_id: str | None = None) -> dict | None:
             book.close()
             if execution:
                 result.update(plan_execution.publish(execution))
+            runtime_log.info("task", "plan.sync", run_id=run_id, meta={"updated": updated})
             return result
     except ValueError as error:
         if quiet:

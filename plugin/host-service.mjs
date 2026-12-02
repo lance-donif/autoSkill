@@ -4,6 +4,7 @@ import { workspaceFor } from './data-root.mjs';
 import { HostJournal, hash } from './host-journal.mjs';
 import { prepareSources, reportFiles, REPORT_FORMATS } from './host-files.mjs';
 import { identityOf, identifier, object, problem, queryPath, readRoute, receiptQuery, resultIdentity, taskRoute, TASK_OPERATIONS } from './host-operations.mjs';
+import { emitRuntimeLog } from './runtime-log.mjs';
 
 export function hostSessionId(agent) {
   return identifier(typeof agent === 'string' ? agent : agent?.session?.id, '当前 DSH 会话身份');
@@ -157,7 +158,13 @@ export class HostService {
       return result;
     } catch (error) {
       const uncertain = dispatched && (!error.status || error.status >= 500);
-      const result = failed(args.operation, args.request_id, identity, error, uncertain ? 'unknown' : 'failed');
+      const state = uncertain ? 'unknown' : 'failed';
+      emitRuntimeLog(this.workspace, 'warn', 'task.failed', {
+        session_id: identity.task_session_id, project_id: identity.project_id, run_id: identity.run_id,
+        status: state, code: error.code ?? 'transport_error', err: String(error.message ?? error),
+        meta: { operation: args.operation, request_id: args.request_id },
+      });
+      const result = failed(args.operation, args.request_id, identity, error, state);
       await this.journal.save(id, args.request_id, { ...journal, result });
       return result;
     }

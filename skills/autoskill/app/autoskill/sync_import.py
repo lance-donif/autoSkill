@@ -17,7 +17,7 @@ import time
 import zipfile
 from pathlib import Path
 
-from . import db, execution_inputs, file_changes, knowledge, paths, project_catalog, projects, runtime_identity, share, sync_conflicts
+from . import db, execution_inputs, file_changes, knowledge, paths, project_catalog, projects, runtime_identity, runtime_log, share, sync_conflicts
 from .core import store
 from .locking import named_lock, project_lock
 
@@ -613,6 +613,13 @@ def scan() -> dict:
         execution_inputs.write_json(_pending_file(), pending)
         if old_files != state["files"]:
             db.mark_changed()
+        summary = state["last_scan"]
+        if summary["imported"] or summary["conflict"] or summary["failed"]:
+            level = "warn" if summary["conflict"] or summary["failed"] else "info"
+            runtime_log.emit(level, "sync", "sync.scan", meta={
+                "files": summary["files"], "imported": summary["imported"],
+                "conflict": summary["conflict"], "failed": summary["failed"],
+            })
         return {"status": "ok", **state["last_scan"], "files": results}
 
 
@@ -628,5 +635,7 @@ def autoscan() -> None:
     _last_attempt = time.monotonic()
     if paths.sync_dir() is None:
         return
-    with contextlib.suppress(Exception):  # A broken folder must not stop the queue; the next interval retries.
+    try:
         scan()
+    except Exception as error:  # noqa: BLE001  # A broken folder must not stop the queue; the next interval retries.
+        runtime_log.emit_dedup("error", "sync", "autoscan_error", exc=error)

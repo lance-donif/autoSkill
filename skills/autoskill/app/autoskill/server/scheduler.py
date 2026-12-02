@@ -9,7 +9,7 @@ from collections import defaultdict
 from itertools import batched
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .. import data_refs, db, paths, platform_accounts, projects, runner, task_context, task_state
+from .. import data_refs, db, paths, platform_accounts, projects, runner, runtime_log, task_context, task_state
 from ..locking import named_lock
 from .deliveries import ack_delivery, claim_delivery, pending_deliveries, release_delivery, resolve_delivery  # noqa: F401  # Public scheduler delivery API.
 
@@ -371,6 +371,7 @@ def _prepare(task: dict, trigger: str) -> dict:
                               headed=_headed(task), environment_id=task.get("environment_id") or None,
                               account_id=task.get("account_id") or None, strict_variables=True, use_active_context=False)
     except ValueError as error:
+        runtime_log.warn("scheduler", "schedule.blocked", task_id=task["id"], project_id=task["project_id"], err=str(error))
         stamp = db.now()
         env_id = str(task.get("environment_id") or "")
         acc_id = str(task.get("account_id") or "")
@@ -448,10 +449,13 @@ def _claim_occurrence(task: dict, now: datetime.datetime) -> dict | None:
                       "due_at": task["next_due"], "created_at": db.now()}
         if _busy(conn, task):
             _insert(conn, "schedule_occurrences", {**occurrence, "status": "skipped", "reason": "前次执行仍未结束，按重叠策略跳过"})
+            runtime_log.info("scheduler", "schedule.skipped", task_id=task["id"], project_id=task["project_id"])
             return None
         result = runner.enqueue(prepared, connection=conn)
         _insert(conn, "schedule_occurrences", {**occurrence, "status": result["status"], "run_id": result["id"]})
         conn.execute("UPDATE tasks SET last_run_id = ? WHERE id = ?", (result["id"], task["id"]))
+        runtime_log.info("scheduler", "schedule.fired", task_id=task["id"], project_id=task["project_id"],
+                         run_id=result["id"], status=result["status"])
     return result
 
 

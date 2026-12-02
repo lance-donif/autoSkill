@@ -14,7 +14,7 @@ import uuid
 import zipfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-TRANSIENT = (".local/locks", ".local/bridge-io", ".local/agent-io", ".local/browser-control")
+TRANSIENT = (".local/locks", ".local/bridge-io", ".local/agent-io", ".local/browser-control", ".local/logs")
 MANIFEST = "data-manifest.json"
 
 

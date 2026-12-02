@@ -15,7 +15,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-from . import data_refs, db, execution_inputs, paths, projects, runner, sync_conflicts
+from . import data_refs, db, execution_inputs, paths, projects, runner, runtime_log, sync_conflicts
 
 SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -179,6 +179,8 @@ def _markdown(manifest: dict) -> str:
     ]
     if run.get("reason"):
         lines.append(f"- 原因：{run['reason']}")
+    if manifest.get("runtime_log"):
+        lines.append(f"- 运行日志：`{manifest['runtime_log']}`")
     lines.append("")
     if not manifest["cases"] and run.get("reason"):
         lines += ["## 运行级异常", "", f"- 状态：{run['status']}", f"- 原因：{run['reason']}", ""]
@@ -306,6 +308,16 @@ def _prepare_pack_data(run_id: str) -> tuple[dict, dict[str, dict], dict[str, by
             "account": case_account,
         })
 
+    runtime_entries = runtime_log.slice_for_run(
+        run_id, run.get("started_at") or run.get("created_at"), run.get("finished_at"),
+    )
+    runtime_rel = ""
+    if runtime_entries:
+        runtime_rel = "evidence/runtime-log.jsonl"
+        binary_assets[runtime_rel] = (
+            "\n".join(json.dumps(item, ensure_ascii=False, separators=(",", ":")) for item in runtime_entries) + "\n"
+        ).encode("utf-8")
+
     manifest = {
         "schema": 2,
         "kind": "error_pack",
@@ -319,6 +331,7 @@ def _prepare_pack_data(run_id: str) -> tuple[dict, dict[str, dict], dict[str, by
         "counts": _counts(run, rows),
         "environment": environment,
         "account": account,
+        **({"runtime_log": runtime_rel} if runtime_rel else {}),
         "cases": case_entries,
     }
     return manifest, collected_cases, binary_assets, logs

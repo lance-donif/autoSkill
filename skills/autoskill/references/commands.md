@@ -200,6 +200,7 @@ HTTP 同样调用公共删除服务：`DELETE /api/projects/{project_id}/cases/{
 | `demo` | 安装示例项目「示例工单系统」；启动仪表盘时会同时启动示例站点 |
 | `doctor [--launch]` | 检查运行时；`--launch` 真实启动一次浏览器 |
 | `verify` | 按清单校验随包运行时文件（完整离线包） |
+| `logs [--tail 100] [--level info\|warn\|error] [--category 分类] [--run 运行编号] [--project 项目] [--since 时间]` | 读取运行日志（JSONL 摘要，供问题排查） |
 
 ## 数据目录与程序更新
 

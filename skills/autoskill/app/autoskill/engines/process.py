@@ -12,7 +12,7 @@ import time
 import uuid
 from pathlib import Path
 
-from .. import paths, runtime_identity
+from .. import paths, runtime_identity, runtime_log
 from .process_job import ProcessJob
 
 
@@ -101,8 +101,10 @@ def worker(spec_file: str) -> None:
             result = {"state": state, "exit_code": child.returncode}
             if state in ("timeout", "owner_exited"):
                 result["reason"] = "原生执行超过配置的整体时限" if state == "timeout" else "autoSkill 运行进程已退出，原生进程树已终止"
+                runtime_log.warn("runner", f"process.{state}", status=child.returncode, err=result["reason"])
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         result["reason"] = f"原生进程无法完成：{type(error).__name__}: {error}"
+        runtime_log.error("runner", "process.error", exc=error)
     finally:
         if child and child.poll() is None:
             with contextlib.suppress(OSError, subprocess.SubprocessError):

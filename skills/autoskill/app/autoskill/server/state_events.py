@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator
 
 from starlette.responses import StreamingResponse
 
-from .. import db, paths, task_state
+from .. import db, paths, runtime_log, task_state
 from .http import DashboardApp
 
 
@@ -41,9 +41,9 @@ class StateEvents:
                         self._revision = revision, sequence
                         changed, self._changed = self._changed, asyncio.Event()
                         changed.set()
-            except (OSError, sqlite3.Error, ValueError):
+            except (OSError, sqlite3.Error, ValueError) as error:
                 # Whole-directory moves and checkpoints can race filesystem reads.
-                pass
+                runtime_log.emit_dedup("warn", "http", "sse.watch_error", exc=error)
             await asyncio.sleep(0.25)
 
     async def messages(self) -> AsyncIterator[str]:

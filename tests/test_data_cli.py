@@ -56,14 +56,16 @@ class DataCliTests(unittest.TestCase):
         evidence = self.put(folder, ".local/runs/run-preserved/evidence.bin", b"\x00\xfffrozen-evidence")
         self.put(folder, ".local/runs/run-preserved/test-report/receipt.json", json.dumps({"evidence": str(evidence)}).encode())
         return {file.relative_to(folder).as_posix(): hashlib.sha256(file.read_bytes()).hexdigest()
-                for file in folder.rglob("*") if file.is_file() and not file.name.endswith(("-wal", "-shm", ".lock"))}
+                for file in folder.rglob("*")
+                if file.is_file() and not file.name.endswith(("-wal", "-shm", ".lock"))
+                and not file.relative_to(folder).as_posix().startswith(".local/logs/")}
 
     def assert_legacy(self, folder, expected):
         for name, digest in expected.items():
             if name in (".local/autoskill.db", ".local/runtime-location.json"):
                 continue
             self.assertEqual(hashlib.sha256((folder / name).read_bytes()).hexdigest(), digest, name)
-        with sqlite3.connect(folder / ".local/autoskill.db") as connection:
+        with contextlib.closing(sqlite3.connect(folder / ".local/autoskill.db")) as connection:
             self.assertEqual(connection.execute("SELECT status,failed FROM runs WHERE id='run-preserved'").fetchone(), ("Fail", 1))
             self.assertEqual(connection.execute("SELECT case_id FROM cases WHERE project_id='legacy'").fetchone(), ("TC-API-001",))
 

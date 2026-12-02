@@ -5,12 +5,13 @@ import copy
 import math
 import re
 import shutil
+import time
 import uuid
 from contextlib import nullcontext, suppress
 from functools import wraps
 from pathlib import Path
 
-from . import case_catalog, db, paths, platform_accounts, project_catalog, secrets
+from . import case_catalog, db, paths, platform_accounts, project_catalog, runtime_log, secrets
 from .core import store
 from .locking import named_lock, project_lock
 from .replay import ir
@@ -322,6 +323,7 @@ def create(name: str, base_url: str = "", category: str = "", project_id: str | 
     A requirement can be designed before the site exists: without an address the project stays in
     the design stage and execution asks for the address first.
     """
+    started = time.monotonic()
     name = (name or "").strip()
     if not name:
         raise ValueError("请填写项目名称")
@@ -334,7 +336,9 @@ def create(name: str, base_url: str = "", category: str = "", project_id: str | 
         project_id = project_id or slug(name, base_url)
         if not ID.fullmatch(project_id):
             raise ValueError("项目标识只能使用小写字母、数字和短横线")
-        return _create_project(project_id, name, base_url, category, origin)
+        created = _create_project(project_id, name, base_url, category, origin)
+    runtime_log.info("task", "project.create", project_id=project_id, ms=runtime_log.elapsed_ms(started), meta={"has_url": bool(origin)})
+    return created
 
 
 @_project_locked
@@ -472,13 +476,16 @@ def _set_active_account(cfg: dict, value) -> None:
 @_project_locked
 def update(project_id: str, **fields) -> dict:
     """Change name, category, target address, environments, active account, extra allowed origins or timeout."""
+    started = time.monotonic()
     folder = path(project_id)
     with db.storage(case_catalog.DATABASE_VERSION) as connection:
         connection.execute("BEGIN IMMEDIATE")
         documents = project_catalog.read(project_id, connection)
         _update_documents(project_id, documents, fields, connection)
         _save_documents(connection, folder, documents)
-    return get(project_id)
+    updated = get(project_id)
+    runtime_log.info("task", "project.update", project_id=project_id, ms=runtime_log.elapsed_ms(started))
+    return updated
 
 
 def _update_documents(project_id: str, documents: project_catalog.Documents, fields: dict, connection) -> None:

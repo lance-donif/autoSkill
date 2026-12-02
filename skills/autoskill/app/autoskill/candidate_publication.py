@@ -9,7 +9,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import data_refs, db, execution_inputs, paths, projects, task_state
+from . import data_refs, db, execution_inputs, paths, projects, runtime_log, task_state
 from .locking import project_lock
 
 _backoff_lock = threading.Lock()
@@ -82,6 +82,7 @@ def stage(project_id: str, cases: list[dict], auth: dict, source: dict, *, candi
                 "source": copy.deepcopy(source), "batches": [],
                 "expected_hashes": {case_id: execution_inputs.content_hash(current[case_id]) if case_id in current else None for case_id in closure}}
         execution_inputs.write_json(file, task)
+        runtime_log.info("task", "candidate.stage", project_id=project_id, meta={"candidate_id": task_id, "cases": len(cases)})
         return task
 
 
@@ -258,6 +259,7 @@ def complete_run(run: dict) -> dict | None:
     link_file = _root() / "run-links" / (run["id"] + ".json")
     if not link_file.is_file():
         return None
+    started = time.monotonic()
     link = json.loads(link_file.read_bytes())
     task = read(link["candidate_id"])
     with project_lock(task["project_id"]):
@@ -273,6 +275,8 @@ def complete_run(run: dict) -> dict | None:
         _publish_auth(task, set(receipt["published_ids"]))
         execution_inputs.write_json(_file(task["id"]), task)
         clear_completion_failure(run["id"])
+        runtime_log.info("task", "candidate.publish", project_id=task["project_id"], run_id=run["id"], ms=runtime_log.elapsed_ms(started),
+                         status=receipt["status"], meta={"candidate_id": task["id"], "published": len(receipt["published_ids"]), "rejected": len(receipt["unpublished"])})
         return {"candidate_id": task["id"], "batch_id": batch["id"], **receipt}
 
 

@@ -6,11 +6,12 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import uuid
 from contextlib import suppress
 from pathlib import Path
 
-from .. import browser_temp, paths, runtime_identity
+from .. import browser_temp, paths, runtime_identity, runtime_log
 from ..core import store
 from ..locking import named_lock
 
@@ -137,6 +138,8 @@ def call(session: str, args: list[str], *, launch: list[str] | None = None, stdi
     folder = _scratch(session)
     token = uuid.uuid4().hex
     out_path, err_path, in_path = folder / f"{token}.out", folder / f"{token}.err", folder / f"{token}.in"
+    started = time.monotonic()
+    op = args[0] if args else ""
     try:
         if launch:
             browser_temp.prepare(environment, temp_key)
@@ -148,6 +151,7 @@ def call(session: str, args: list[str], *, launch: list[str] | None = None, stdi
                 done = subprocess.run(command, stdin=stdin, stdout=out, stderr=err, env=environment, check=False,
                                       timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             except subprocess.TimeoutExpired:
+                runtime_log.warn("recorder", "agent.failed", ms=runtime_log.elapsed_ms(started), err="浏览器命令超时", meta={"op": op})
                 raise AgentError("浏览器命令超时") from None
             finally:
                 if stdin_text is not None:
@@ -172,11 +176,15 @@ def call(session: str, args: list[str], *, launch: list[str] | None = None, stdi
         return _strip(reply)
     if not isinstance(reply, dict):
         if check:
-            raise AgentError((problem or raw or f"浏览器命令失败（退出码 {done.returncode}）")[:400])
+            message = (problem or raw or f"浏览器命令失败（退出码 {done.returncode}）")[:400]
+            runtime_log.warn("recorder", "agent.failed", ms=runtime_log.elapsed_ms(started), status=done.returncode, err=message, meta={"op": op})
+            raise AgentError(message)
         return None
     if not reply.get("success"):
         if check:
-            raise AgentError(str(reply.get("error") or problem or "浏览器命令失败")[:400])
+            message = str(reply.get("error") or problem or "浏览器命令失败")[:400]
+            runtime_log.warn("recorder", "agent.failed", ms=runtime_log.elapsed_ms(started), err=message, meta={"op": op})
+            raise AgentError(message)
         return None
     return _strip(reply.get("data"))
 

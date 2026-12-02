@@ -4,6 +4,7 @@ import { mkdir, opendir, readFile, rename, rm, writeFile } from 'node:fs/promise
 import { join } from 'node:path';
 import { hostGuidance } from './host-guidance.mjs';
 import { workspaceFor } from './data-root.mjs';
+import { emitRuntimeLog } from './runtime-log.mjs';
 
 const RECEIPT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -195,7 +196,10 @@ export class HostAdapter {
       for (const delivery of pending) {
         if (this.stopped) break;
         try { await this.deliver(delivery); }
-        catch (error) { this.logger?.warn?.(`autoSkill 宿主投递 ${delivery.id} 尚未完成：${String(error)}`); }
+        catch (error) {
+          emitRuntimeLog(this.workspace, 'warn', 'delivery.failed', { err: String(error), meta: { delivery_id: delivery.id } });
+          this.logger?.warn?.(`autoSkill 宿主投递 ${delivery.id} 尚未完成：${String(error)}`);
+        }
       }
       const now = Date.now();
       if (!this.stopped && now >= this.nextCleanup) {
@@ -210,7 +214,12 @@ export class HostAdapter {
   start() {
     const tick = async () => {
       try { await this.poll(); }
-      catch (error) { if (!this.stopped) this.logger?.warn?.(`autoSkill 宿主投递服务：${String(error)}`); }
+      catch (error) {
+        if (!this.stopped) {
+          emitRuntimeLog(this.workspace, 'warn', 'poll.failed', { err: String(error) });
+          this.logger?.warn?.(`autoSkill 宿主投递服务：${String(error)}`);
+        }
+      }
       if (!this.stopped) this.timer = setTimeout(tick, this.interval);
     };
     this.timer = setTimeout(tick, 0);

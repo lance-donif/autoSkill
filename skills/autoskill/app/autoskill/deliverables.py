@@ -8,9 +8,10 @@ historical reports into its own subfolder. Hand-edited workbooks are never silen
 from __future__ import annotations
 
 import datetime
+import time
 from pathlib import Path
 
-from . import db, delivery_layout, paths, projects
+from . import db, delivery_layout, paths, projects, runtime_log
 
 UNSAFE = delivery_layout.UNSAFE
 
@@ -149,9 +150,28 @@ def _attach_workbook_outcome(receipt: dict, entry: dict, row: dict | None, err: 
         }
 
 
+def _log_delivery(kind: str, started: float, project_id: str | None, result: dict, requirement: str | None) -> dict:
+    errors = result.get("errors") or []
+    code = result.get("code")
+    if errors or code:
+        first_err = errors[0].get("reason") if errors and isinstance(errors[0], dict) else None
+        runtime_log.warn(
+            "report", "delivery.issue", project_id=project_id or None, ms=runtime_log.elapsed_ms(started),
+            code=code or "delivery_error", err=first_err,
+            meta={"kind": kind, "requirement": requirement or "", "files": len(result.get("files") or [])},
+        )
+    else:
+        runtime_log.info(
+            "report", "delivery.done", project_id=project_id or None, ms=runtime_log.elapsed_ms(started),
+            meta={"kind": kind, "requirement": requirement or "", "files": len(result.get("files") or [])},
+        )
+    return result
+
+
 def plan_receipt(project: dict, receipt: dict, target: str | Path | None = None, *,
                  requirement: str | None = None, overwrite: bool = False) -> dict:
     """Deliver only the latest 14-column workbook into `<target>/autoSkill交付/`."""
+    started = time.monotonic()
     root = delivery_layout.delivery_root(target)
     if root is None:
         return {"folder": None, "files": [], "errors": [],
@@ -167,13 +187,17 @@ def plan_receipt(project: dict, receipt: dict, target: str | Path | None = None,
                 root, manifest, req_key, req_name, project_id=project.get("id", ""), task_id=receipt.get("task_id"),
             )
         except OSError as error:
-            return {"folder": str(root), "root": str(root), "requirement": req_name, "files": [],
-                    "code": "permission_denied",
-                    "errors": [{"name": None, "code": "permission_denied", "reason": f"交付目录不可写：{type(error).__name__}"}]}
+            return _log_delivery("plan", started, project.get("id"), {
+                "folder": str(root), "root": str(root), "requirement": req_name, "files": [],
+                "code": "permission_denied",
+                "errors": [{"name": None, "code": "permission_denied", "reason": f"交付目录不可写：{type(error).__name__}"}],
+            }, req_name)
         if prepared.get("error"):
             err = prepared["error"]
-            return {"folder": str(root), "root": str(root), "mode": manifest.get("mode", "single"),
-                    "requirement": req_name, "files": [], "code": err.get("code"), "errors": [err]}
+            return _log_delivery("plan", started, project.get("id"), {
+                "folder": str(root), "root": str(root), "mode": manifest.get("mode", "single"),
+                "requirement": req_name, "files": [], "code": err.get("code"), "errors": [err],
+            }, req_name)
 
         folder, entry = prepared["folder"], prepared["entry"]
         result = {"folder": str(folder), "root": str(root), "mode": manifest["mode"],
@@ -192,7 +216,7 @@ def plan_receipt(project: dict, receipt: dict, target: str | Path | None = None,
             _attach_workbook_outcome(result, entry, row, err, report_id=report_id)
 
         delivery_layout.save_manifest(root, manifest)
-        return result
+        return _log_delivery("plan", started, project.get("id"), result, entry["name"])
 
 
 def _deliver_markdown_file(source: Path, destination: Path, kind: str) -> tuple[dict | None, dict | None]:
@@ -266,6 +290,7 @@ def report_receipt(receipt: dict, target: str | Path | None = None, *, requireme
                    project: dict | None = None, overwrite: bool = False,
                    now: datetime.datetime | None = None) -> dict:
     """Deliver the latest workbook plus paired minute-stamped report and bug list Markdown files."""
+    started = time.monotonic()
     root = delivery_layout.delivery_root(target)
     if root is None:
         return {"folder": None, "files": [], "errors": [],
@@ -282,13 +307,17 @@ def report_receipt(receipt: dict, target: str | Path | None = None, *, requireme
                 root, manifest, req_key, req_name, project_id=project_info.get("id", ""), task_id=receipt.get("task_id"),
             )
         except OSError as error:
-            return {"folder": str(root), "root": str(root), "requirement": req_name, "files": [],
-                    "code": "permission_denied",
-                    "errors": [{"name": None, "code": "permission_denied", "reason": f"交付目录不可写：{type(error).__name__}"}]}
+            return _log_delivery("report", started, project_info.get("id"), {
+                "folder": str(root), "root": str(root), "requirement": req_name, "files": [],
+                "code": "permission_denied",
+                "errors": [{"name": None, "code": "permission_denied", "reason": f"交付目录不可写：{type(error).__name__}"}],
+            }, req_name)
         if prepared.get("error"):
             err = prepared["error"]
-            return {"folder": str(root), "root": str(root), "mode": manifest.get("mode", "single"),
-                    "requirement": req_name, "files": [], "code": err.get("code"), "errors": [err]}
+            return _log_delivery("report", started, project_info.get("id"), {
+                "folder": str(root), "root": str(root), "mode": manifest.get("mode", "single"),
+                "requirement": req_name, "files": [], "code": err.get("code"), "errors": [err],
+            }, req_name)
 
         folder, entry = prepared["folder"], prepared["entry"]
         result = {"folder": str(folder), "root": str(root), "mode": manifest["mode"],
@@ -306,4 +335,4 @@ def report_receipt(receipt: dict, target: str | Path | None = None, *, requireme
 
         _deliver_report_markdowns(folder, entry, receipt, result, now)
         delivery_layout.save_manifest(root, manifest)
-        return result
+        return _log_delivery("report", started, project_info.get("id"), result, entry["name"])
