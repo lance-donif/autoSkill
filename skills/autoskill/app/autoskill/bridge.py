@@ -206,7 +206,7 @@ def _execute_child(argv: list[str], in_path, out_path, err_path, extra: dict) ->
         if code is None:
             code, stdout = 2, json.dumps({"error": "命令执行超过一小时，已被后台服务终止"}, ensure_ascii=False, indent=1) + chr(10)
             runtime_log.error("bridge", "bridge.timeout", ms=runtime_log.elapsed_ms(started), err=stderr[-300:], meta={"cmd": runtime_log.safe_argv(argv)})
-        elif code != 0:
+        elif code not in (0, 1):
             runtime_log.warn("bridge", "bridge.failed", status=code, ms=runtime_log.elapsed_ms(started), err=stderr[-300:], meta={"cmd": runtime_log.safe_argv(argv)})
     finally:
         for file in (out_path, err_path, in_path):

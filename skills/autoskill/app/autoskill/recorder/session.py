@@ -110,9 +110,18 @@ def _observe_tabs(rec: dict, settle: float = 0) -> dict | None:
     return change if opened or closed or active != old_active else None
 
 
+def _is_blank_tab_reset(change: dict) -> bool:
+    opened = change.get("opened") or []
+    return bool(opened) and all(item.get("url") in ("", "about:blank") for item in opened)
+
+
 def _sync_tabs(rec: dict) -> None:
     change = _observe_tabs(rec)
     if change:
+        if not rec["steps"] and _is_blank_tab_reset(change):
+            snapshot(rec)
+            _save(rec)
+            return
         _record(rec, {"action": "tab_sync", "tabs": change})
         snapshot(rec)
 
@@ -266,6 +275,12 @@ def _describe(spec: dict, rec: dict | None = None) -> dict | None:
     return json.loads(result) if isinstance(result, str) and result != "null" else None
 
 
+_ROLE_SHORTHANDS = frozenset({
+    "heading", "button", "link", "textbox", "tab", "dialog",
+    "checkbox", "combobox", "radio", "menuitem", "option", "switch", "img",
+})
+
+
 def _spec(rec: dict, token: str, rich: bool = False) -> dict:
     if token.startswith("@"):
         ref = rec["refs"].get(token[1:])
@@ -281,6 +296,8 @@ def _spec(rec: dict, token: str, rich: bool = False) -> dict:
         kind, _, value = token.partition("=")
         if kind in ("testid", "text", "label", "placeholder", "xpath", "css") and value:
             return {"locator": {"by": kind, "value": value}}
+        if kind in _ROLE_SHORTHANDS and value:
+            return {"locator": {"by": "role", "role": kind, "name": value}}
         if kind == "role" and value:
             role, _, name = value.partition(":")
             return {"locator": {"by": "role", "role": role, "name": name or None}}

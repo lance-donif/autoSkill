@@ -19,6 +19,12 @@ DROP_HEADERS = re.compile(
     r"cache-control|sec-.*|upgrade-insecure-requests|if-.*|priority|dnt|te)$", re.IGNORECASE)
 SCHEME = re.compile(r"^(Bearer|Basic|Token)\s+(.+)$", re.IGNORECASE)
 LOGIN_PATH = re.compile(r"(login|signin|sign-in|auth|token|session)", re.IGNORECASE)
+NON_AUTH_COOKIE = re.compile(
+    r"^(acw_tc|cdn_sec_tc|acw_sc__v\d+|__cf_bm|cf_clearance|_cfuvid|__cfruid|"
+    r"_ga(?:_.*)?|_gid|_gat.*|_fbp|_ym_.*|hm_lvt_.*|hm_lpvt_.*|aliyungf_tc|"
+    r"SERVERID|BIGipServer.*|AWSALB(?:CORS)?)$",
+    re.IGNORECASE,
+)
 CHANGING = {"fill", "type", "click", "dblclick", "press", "check", "uncheck", "select"}
 CONTAINERS = {"data", "result", "response", "items", "records", "rows", "list", "payload", "body", "attributes"}
 PATH_ACTIONS = {"create", "update", "delete", "list", "detail", "search", "new", "get"}
@@ -239,7 +245,10 @@ class Compiler:
         if value.strip() and not parsed:
             self.notes.append("Cookie 请求头无法按名称解析，需补充独立来源后才能冷启动验证")
             return self.recorded_credential(value, "cookie")
+        non_login = not self.rec.get("used_login") and not self.rec.get("as_login")
         for name, token in parsed.items():
+            if non_login and NON_AUTH_COOKIE.match(name):
+                continue
             if provider := self.cookie_sources.get((name, token)):
                 deps.add(provider)
                 continue
@@ -292,10 +301,13 @@ class Compiler:
             self.cookie_logins.add(provider)
 
     def _login_dependencies(self, entry: dict, deps: set) -> None:
-        for cookie in harlib.cookies(entry["headers"].get("cookie", "")).items():
+        raw_cookies = harlib.cookies(entry["headers"].get("cookie", ""))
+        for cookie in raw_cookies.items():
             if provider := self.cookie_sources.get(cookie):
                 deps.add(provider)
-        signed_in = "authorization" in entry["headers"] or "cookie" in entry["headers"]
+        non_login = not self.rec.get("used_login") and not self.rec.get("as_login")
+        auth_cookies = any(not (non_login and NON_AUTH_COOKIE.match(name)) for name in raw_cookies)
+        signed_in = "authorization" in entry["headers"] or auth_cookies
         login_ids = {self.auth.get("api_case"), self.login_ui_case, getattr(self, "auth_provider", None)} - {None}
         if signed_in and not (deps & (login_ids | self.cookie_logins)) and not self.rec.get("as_login"):
             fallback = self.auth.get("api_case") or self.login_ui_case
@@ -420,15 +432,28 @@ def _candidate_versions(project_id: str, candidates: list[dict]) -> None:
             case["revision"] = current[case["id"]]["revision"] + 1
 
 
+def _clean_leading_actions(start_url: str, actions: list[dict], *, has_setup: bool) -> tuple[str, list[dict]]:
+    """Drop spurious initial blank-tab resets and fold an immediate goto into start_url."""
+    cleaned = list(actions)
+    if cleaned and cleaned[0].get("action") == "tab_sync":
+        opened = (cleaned[0].get("tabs") or {}).get("opened") or []
+        if opened and all(item.get("url") in ("", "about:blank") for item in opened):
+            cleaned.pop(0)
+    if not has_setup and cleaned and cleaned[0].get("action") == "goto" and cleaned[0].get("url"):
+        start_url = cleaned.pop(0)["url"]
+    return start_url, cleaned
+
+
 def build(project_id: str, rec: dict, har: dict, state: dict | None, title: str, module: str = "",
           category: str = "") -> dict:
     """Compile private candidates; publication requires their actual replay evidence."""
     auth = projects.auth(project_id)
     actions, checks = split_steps(rec["steps"])
+    setup = rec.get("setup_cases", [])
+    start_url, actions = _clean_leading_actions(rec["start_url"], actions, has_setup=bool(setup))
     ui_id = candidate_publication.next_case_id(project_id, "ui")
     login_ui = ui_id if rec.get("as_login") else auth.get("ui_case") if rec.get("used_login") else None
-    automation = {"start_url": rec["start_url"], "actions": actions, "assertions": checks}
-    setup = rec.get("setup_cases", [])
+    automation = {"start_url": start_url, "actions": actions, "assertions": checks}
     if setup:
         automation["setup_cases"] = setup
     preparation = [step for stage in setup for step in stage["automation"].get("actions", [])]

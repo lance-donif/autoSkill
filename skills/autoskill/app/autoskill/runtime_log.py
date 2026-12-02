@@ -81,9 +81,29 @@ def redact(value):
     return value
 
 
-def safe_argv(argv: list[str] | tuple[str, ...]) -> str:
-    """Summarize CLI arguments while hiding secret values and credential inputs."""
+_WRAPPER_FLAGS = frozenset({"--input-base", "--runtime-context", "--session", "--host-session"})
+
+
+def _strip_wrapper_flags(argv: list[str] | tuple[str, ...]) -> list[str]:
     tokens = [str(item) for item in argv]
+    stripped: list[str] = []
+    skip_next = False
+    for token in tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        if token in _WRAPPER_FLAGS:
+            skip_next = True
+            continue
+        if token.startswith("--") and token.partition("=")[0] in _WRAPPER_FLAGS:
+            continue
+        stripped.append(token)
+    return stripped or tokens
+
+
+def safe_argv(argv: list[str] | tuple[str, ...]) -> str:
+    """Summarize CLI arguments while hiding wrapper prefixes, secrets and credential inputs."""
+    tokens = _strip_wrapper_flags(argv)
     sanitized: list[str] = []
     redact_next = False
     is_secret_set = len(tokens) >= 2 and tokens[0] == "secret" and tokens[1] == "set"
@@ -104,7 +124,7 @@ def safe_argv(argv: list[str] | tuple[str, ...]) -> str:
             lower = key.lstrip("-").lower()
             sanitized.append(f"{key}=[REDACTED]" if lower in SENSITIVE_KEYS or lower == "value" else f"{key}={_scrub_text(val)}")
             continue
-        if token.lstrip("-").lower() in (*SENSITIVE_KEYS, "value"):
+        if token.startswith("-") and token.lstrip("-").lower() in (*SENSITIVE_KEYS, "value"):
             sanitized.append(token)
             redact_next = True
             continue

@@ -809,6 +809,15 @@ _TASK_COMMANDS = frozenset({
 })
 
 
+def _cli_done_level(args, ms: int) -> str:
+    if args.command in ("run", "login", "dashboard"):
+        return "info"
+    if args.command == "record" and getattr(args, "action", None) == "stop" and getattr(args, "wait", None) is not None:
+        return "info"
+    threshold = 15000 if args.command in ("record", "browser", "check") else 2000
+    return "warn" if ms >= threshold else "info"
+
+
 def _log_cli(args, argv: list[str], code: int, started: float, *, exc: Exception | None = None, payload: dict | None = None) -> None:
     ms = runtime_log.elapsed_ms(started)
     cmd = runtime_log.safe_argv(argv)
@@ -823,8 +832,7 @@ def _log_cli(args, argv: list[str], code: int, started: float, *, exc: Exception
         runtime_log.warn("cli", "cli.nonzero", status=code, ms=ms, err=err, meta={"cmd": cmd})
         return
     if args.command in _TASK_COMMANDS or ms >= 2000:
-        level = "warn" if ms >= 2000 and args.command not in ("run", "dashboard") else "info"
-        runtime_log.emit(level, "cli", "cli.done", status=0, ms=ms, meta={"cmd": cmd})
+        runtime_log.emit(_cli_done_level(args, ms), "cli", "cli.done", status=0, ms=ms, meta={"cmd": cmd})
 
 
 def _main(args, argv: list[str]) -> int:

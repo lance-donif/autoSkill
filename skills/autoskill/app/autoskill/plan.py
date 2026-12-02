@@ -389,6 +389,19 @@ def _diff_updates(previous: dict[str, dict], rows: list[dict]) -> tuple[list[dic
                        "removed": removed, "needs_reverify": [*modified, *added]}
 
 
+def _row_module(item: dict) -> str:
+    explicit = str(item.get("module") or "").strip()
+    if explicit:
+        return explicit
+    path = item.get("business_path")
+    if isinstance(path, list):
+        for part in reversed(path):
+            text = str(part or "").strip()
+            if text:
+                return text
+    return "未分组"
+
+
 def _write(project_id: str, file: str, *, delivery: bool = True, source_doc: str | None = None,
            requirement: str | None = None) -> dict:
     """Turn designed cases (a JSON array) into the Excel case sheet and its skill."""
@@ -424,7 +437,7 @@ def _write(project_id: str, file: str, *, delivery: bool = True, source_doc: str
     for item in items:
         steps = item.get("steps", "")
         note = item.get("reverify_reason", "") if item.get("needs_reverify") else ""
-        row = {**item, "module": item.get("module") or "未分组", "steps": steps,
+        row = {**item, "module": _row_module(item), "steps": steps,
                "priority": normalize_priority(item.get("priority")), "status": "未执行", "note": note, "replay": ""}
         sheet.append([str(row.get(key, "") or "") for key, _, _ in COLUMNS])
         source_rows[str(row["id"])] = {"row_hash": _source_hash(row), "document": {key: item[key] for key in FUNCTIONAL_FIELDS if key in item}}
