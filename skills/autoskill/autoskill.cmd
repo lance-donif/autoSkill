@@ -9,6 +9,9 @@ if not exist "%AUTOSKILL_PY%" (
   if defined AUTOSKILL_DEV_PYTHON (
     set "AUTOSKILL_PY=%AUTOSKILL_DEV_PYTHON%"
     set "PYTHONNOUSERSITE="
+  ) else if exist "%AUTOSKILL_HOME%..\..\.venv\Scripts\python.exe" (
+    set "AUTOSKILL_PY=%AUTOSKILL_HOME%..\..\.venv\Scripts\python.exe"
+    set "PYTHONNOUSERSITE="
   ) else (
     echo {"error": "bundled runtime not found under vendor\\windows-x64. Use the complete Windows offline package; nothing is downloaded."}
     exit /b 3

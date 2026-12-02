@@ -24,6 +24,8 @@ elif [ -x "$here/vendor/windows-x64/python/python.exe" ]; then
   export PYTHONNOUSERSITE=1
 elif [ -n "${AUTOSKILL_DEV_PYTHON:-}" ]; then
   py="$AUTOSKILL_DEV_PYTHON"
+elif [ -x "$here/../../.venv/Scripts/python.exe" ]; then
+  py="$here/../../.venv/Scripts/python.exe"
 else
   echo '{"error": "runtime not found. Linux: follow docs/Linux-DSH.md; Windows: use the complete offline package. Nothing is downloaded."}'
   exit 3
