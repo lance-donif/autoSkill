@@ -60,6 +60,9 @@ autoskill case submit <项目> --file - --plan TC-001 [--update <用例ID>] [--u
 
 - **人工认证**：保留当前 `--session` 与原窗口（已知需手工操作时用 `record start <项目> --headed`），请用户在该窗口完成后回复继续，不让用户配端口或重开浏览器。`browser_session` 仅核对内部浏览器身份，不能拿它替换 `--session`。
 - **回复后接回**：保持原 `--runtime-context`、`--host-session` 和 `--session`，先 `autoskill browser snapshot`，开新页时先 `autoskill browser tab list` 切到目标页，不沿用旧 `@e` 编号；仍在跳转则 `browser wait 1000` 后复查。
+- **内置离线验证码模型**：遇到字母/数字文字验证码必须优先调用内置模型——DSH 用 `autoskill_browser ["captcha", "<图目标>", "<输入框目标>"]`，通用 CLI 用 `autoskill captcha <截图文件>` 或 `autoskill browser captcha`；不要让纯文本模型读图，也不要直接让用户手输文字验证码（仅滑块/点选/短信等走人工接力）。
+- **跨源 A → B 登录态注入**：需要「先登录 A，再把登录态插入特殊地址 B 才能访问」时，在 A 登录成功后直接执行 `autoskill_browser ["auth-transfer", "<地址B>"]`（自动将 cookies、localStorage、sessionStorage 镜像注入 B 并刷新；冷启 Playwright 回放亦自动支持跨源镜像），并把 A→B 依赖写入项目 `flows.md`。
+- **自签名证书**：内网自签名 HTTPS 站点设置 `project update <项目> --insecure-tls on` 或 `autoskill_browser` 传 `insecure_tls: true`。
 
 手工登录只恢复当前浏览器，不能冒充已验证的自动登录用例；冷启回放仍需真实认证依赖。
 

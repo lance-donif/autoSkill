@@ -539,6 +539,16 @@ def _dispatch_verify(_args) -> tuple[dict, int]:
     return report, 0 if report["ok"] else 1
 
 
+def _dispatch_captcha(args) -> tuple[dict, int]:
+    """Solve a local text captcha image using the bundled offline ONNX model."""
+    from . import captcha
+
+    path = Path(command_input.resolve_path(args.file, command_input.base_directory(args)))
+    if not path.is_file():
+        raise ValueError(f"验证码图片不存在：{args.file}")
+    return {"text": captcha.solve(path.read_bytes())}, 0
+
+
 def _dispatch_export(args) -> tuple[dict, int]:
     """Handle the export command without changing its result contract."""
     action = getattr(args, "action", None)
@@ -779,6 +789,7 @@ def dispatch(args) -> tuple[dict, int]:
         "demo": _dispatch_demo,
         "doctor": _dispatch_doctor,
         "verify": _dispatch_verify,
+        "captcha": _dispatch_captcha,
         "logs": _dispatch_logs,
         "export": _dispatch_export,
         "dashboard": _dispatch_dashboard,
@@ -909,7 +920,7 @@ def _main(args, argv: list[str]) -> int:
                 return delegate(args, argv, reason)
         # A counted plan validates its input before creating any workspace or sheet.
         counted_plan = args.command == "plan" and args.action == "write" and args.expected_cases is not None
-        if args.command not in ("data", "dashboard") and not counted_plan:
+        if args.command not in ("data", "dashboard", "captcha") and not counted_plan:
             _initialize_workspace()
         if args.command != "dashboard":  # the dashboard is long-running and talks to a person
             sys.stdout = sys.stderr  # anything a library prints goes to stderr; stdout carries the JSON only

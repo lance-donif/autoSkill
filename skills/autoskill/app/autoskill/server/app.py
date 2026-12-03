@@ -7,8 +7,10 @@ import contextlib
 import json
 import os
 import re
+import tempfile
 import threading
 import time
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from starlette.exceptions import HTTPException
@@ -333,15 +335,12 @@ def _identity_header(request: Request, name: str) -> str | None:
         raise ValueError("会话标识的 Base64 UTF-8 编码无效") from error
 
 
-def _raw_browser_launch(headed: bool | None) -> list[str]:
-    """Build agent-browser launch flags for /api/browser/raw with an optional per-call headed override."""
+def _raw_browser_launch(headed: bool | None, insecure_tls: bool = False) -> list[str]:
+    """Build agent-browser launch flags for /api/browser/raw with optional headed and TLS overrides."""
     from ..recorder import agent
 
-    launch = agent.launch_args([], browser=paths.chrome())
-    if headed is None or headed == paths.headed():
-        return launch
-    if headed:
-        return ["--headed", *launch] if "--headed" not in launch else launch
+    use_headed = paths.headed() if headed is None else headed
+    launch = agent.launch_args([], insecure_tls=insecure_tls, browser=paths.chrome())
     filtered: list[str] = []
     skip_next = False
     for index, item in enumerate(launch):
@@ -351,17 +350,222 @@ def _raw_browser_launch(headed: bool | None) -> list[str]:
         if item == "--headed":
             continue
         if item == "--args" and index + 1 < len(launch):
-            raw_args = [line for line in launch[index + 1].splitlines() if line != "--start-maximized"]
+            raw_args = [line for line in launch[index + 1].splitlines() if line and line != "--start-maximized"]
+            if use_headed:
+                raw_args.append("--start-maximized")
             filtered.extend(["--args", "\n".join(raw_args)])
             skip_next = True
             continue
         filtered.append(item)
+    if use_headed:
+        filtered = ["--headed", *filtered]
     return filtered
 
 
-def _execute_browser_raw(body: dict, request: Request):
-    """Validate and execute one native agent-browser command for a trusted local caller."""
+def _eval_result(value):
+    return value.get("result") if isinstance(value, dict) else value
+
+
+def _browser_error_response(error: Exception) -> JSONResponse:
+    text = str(error)
+    return JSONResponse({"ok": False, "code": "browser_error", "error": text, "detail": text}, status_code=400)
+
+
+def _raw_browser_captcha(browser_session: str, args: list[str], timeout: float):
+    """Capture a captcha element from the live browser session, solve via local ONNX, and optionally fill."""
+    from .. import captcha
     from ..recorder import agent
+
+    if len(args) not in (2, 3):
+        raise ValueError("captcha 命令格式：[\"captcha\", \"<图片目标>\"] 或 [\"captcha\", \"<图片目标>\", \"<输入框目标>\"]")
+    img_target = args[1]
+    png_bytes = b""
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_png = Path(tmp_dir) / "captcha.png"
+        with contextlib.suppress(agent.AgentError):
+            agent.call(browser_session, ["screenshot", img_target, str(tmp_png)], timeout=timeout)
+        if tmp_png.is_file():
+            png_bytes = tmp_png.read_bytes()
+    if not png_bytes:
+        selector_json = json.dumps(img_target)
+        canvas_js = (
+            "(() => {"
+            f" const el = document.querySelector({selector_json});"
+            " if (!el) return '';"
+            " if (el.tagName === 'CANVAS') return el.toDataURL('image/png');"
+            " const w = el.naturalWidth || el.width || el.clientWidth;"
+            " const h = el.naturalHeight || el.height || el.clientHeight;"
+            " if (!w || !h) return '';"
+            " const c = document.createElement('canvas');"
+            " c.width = w; c.height = h;"
+            " c.getContext('2d').drawImage(el, 0, 0, w, h);"
+            " return c.toDataURL('image/png');"
+            "})()"
+        )
+        try:
+            raw = _eval_result(agent.call(browser_session, ["eval", canvas_js], timeout=timeout))
+        except agent.AgentError as error:
+            return _browser_error_response(error)
+        if isinstance(raw, str) and "," in raw and raw.startswith("data:image/"):
+            png_bytes = base64.b64decode(raw.split(",", 1)[1])
+    if not png_bytes:
+        message = f"未能截取验证码图片：{img_target}"
+        return JSONResponse({"ok": False, "code": "browser_error", "error": message, "detail": message}, status_code=400)
+    recognized = captcha.solve(png_bytes)
+    if len(args) == 3:
+        try:
+            agent.call(browser_session, ["fill", args[2], recognized], timeout=timeout)
+        except agent.AgentError as error:
+            return _browser_error_response(error)
+    data = {"text": recognized, **({"filled": args[2]} if len(args) == 3 else {})}
+    return {"ok": True, "data": data}
+
+
+def _origin_of(url: str) -> tuple[str, str]:
+    parsed = urlsplit(str(url or "").strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        return "", ""
+    return f"{parsed.scheme}://{parsed.netloc}", parsed.hostname
+
+
+def _capture_origin_state(browser_session: str, timeout: float) -> tuple[str, dict, dict]:
+    from ..recorder import agent
+
+    raw_url = agent.call(browser_session, ["get", "url"], timeout=timeout)
+    from_url = raw_url.get("url", "") if isinstance(raw_url, dict) else (raw_url if isinstance(raw_url, str) else "")
+    from_origin, _ = _origin_of(from_url)
+
+    storage_expr = (
+        "JSON.stringify({"
+        "local: Object.fromEntries(Object.entries(localStorage)), "
+        "session: Object.fromEntries(Object.entries(sessionStorage))"
+        "})"
+    )
+    raw_storage = _eval_result(agent.call(browser_session, ["eval", storage_expr], timeout=timeout))
+    parsed_storage = json.loads(raw_storage) if isinstance(raw_storage, str) and raw_storage else {}
+    local_a = parsed_storage.get("local") if isinstance(parsed_storage, dict) and isinstance(parsed_storage.get("local"), dict) else {}
+    session_a = parsed_storage.get("session") if isinstance(parsed_storage, dict) and isinstance(parsed_storage.get("session"), dict) else {}
+
+    raw_state: dict = {"cookies": [], "origins": []}
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_state = Path(tmp_dir) / "state.json"
+        agent.call(browser_session, ["state", "save", str(tmp_state)], timeout=timeout)
+        if tmp_state.is_file():
+            loaded = json.loads(tmp_state.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                raw_state = loaded
+
+    if from_origin and local_a:
+        origins = raw_state.setdefault("origins", [])
+        existing_a = next((o for o in origins if isinstance(o, dict) and o.get("origin") == from_origin), None)
+        if existing_a is None:
+            origins.append({
+                "origin": from_origin,
+                "localStorage": [{"name": str(k), "value": str(v)} for k, v in local_a.items()],
+            })
+        else:
+            ls_items = existing_a.setdefault("localStorage", [])
+            seen = {item.get("name") for item in ls_items if isinstance(item, dict)}
+            for k, v in local_a.items():
+                if str(k) not in seen:
+                    ls_items.append({"name": str(k), "value": str(v)})
+    return from_origin, raw_state, session_a
+
+
+def _inject_cdp_cookies(browser_session: str, cookies: list[dict], timeout: float) -> None:
+    from ..recorder import agent
+
+    if not cookies:
+        return
+    cdp_info = agent.call(browser_session, ["get", "cdp-url"], timeout=timeout) or {}
+    cdp_url = cdp_info.get("cdpUrl") if isinstance(cdp_info, dict) else None
+    if not cdp_url:
+        return
+    from playwright.sync_api import sync_playwright
+
+    pw = sync_playwright().start()
+    try:
+        browser = pw.chromium.connect_over_cdp(cdp_url)
+        if browser.contexts:
+            browser.contexts[0].add_cookies(cookies)
+    finally:
+        pw.stop()
+
+
+def _origin_local_storage(state: dict, origin: str) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for entry in state.get("origins", []):
+        if isinstance(entry, dict) and entry.get("origin") == origin:
+            for item in entry.get("localStorage") or []:
+                if isinstance(item, dict) and isinstance(item.get("name"), str):
+                    result[item["name"]] = str(item.get("value", ""))
+    return result
+
+
+def _raw_browser_auth_transfer(browser_session: str, args: list[str], timeout: float, *, project_id: str | None = None):
+    """Clone cookies, localStorage, and sessionStorage from current origin A onto target origin B."""
+    from ..recorder import agent
+
+    if len(args) != 2:
+        raise ValueError("auth-transfer 命令格式：[\"auth-transfer\", \"<目标地址B>\"]")
+    target_url = args[1].strip()
+    target_origin, target_host = _origin_of(target_url)
+    if not target_origin:
+        raise ValueError("auth-transfer 目标地址必须以 http:// 或 https:// 开头")
+
+    try:
+        from_origin, raw_state, session_a = _capture_origin_state(browser_session, timeout)
+        cloned_state = sessions.clone_state_for_origin(raw_state, target_url, session_storage=session_a)
+        target_cookies = [
+            c for c in cloned_state.get("cookies", [])
+            if isinstance(c, dict) and str(c.get("domain") or "").lstrip(".").lower() == target_host.lower()
+        ]
+        _inject_cdp_cookies(browser_session, target_cookies, timeout)
+        agent.call(browser_session, ["open", target_url], timeout=timeout)
+        target_local = _origin_local_storage(cloned_state, target_origin)
+        target_session = (cloned_state.get("_session_storage") or {}).get(target_origin) or {}
+        if target_local or target_session:
+            inject_script = (
+                "(() => {"
+                f" const ls = {json.dumps(target_local, ensure_ascii=False)};"
+                f" const ss = {json.dumps(target_session, ensure_ascii=False)};"
+                " for (const [k, v] of Object.entries(ls)) window.localStorage.setItem(k, String(v));"
+                " for (const [k, v] of Object.entries(ss)) window.sessionStorage.setItem(k, String(v));"
+                " return true;"
+                "})()"
+            )
+            agent.call(browser_session, ["eval", "--stdin"], stdin_text=inject_script, timeout=timeout)
+        agent.call(browser_session, ["reload"], timeout=timeout)
+        final_url_raw = agent.call(browser_session, ["get", "url"], check=False, timeout=15)
+        final_title_raw = agent.call(browser_session, ["get", "title"], check=False, timeout=15)
+    except agent.AgentError as error:
+        return _browser_error_response(error)
+
+    final_url = (
+        final_url_raw.get("url", target_url) if isinstance(final_url_raw, dict)
+        else (final_url_raw if isinstance(final_url_raw, str) and final_url_raw else target_url)
+    )
+    final_title = (
+        final_title_raw.get("title", "") if isinstance(final_title_raw, dict)
+        else (final_title_raw if isinstance(final_title_raw, str) else "")
+    )
+    if project_id:
+        sessions.save(project_id, ui=cloned_state)
+    return {
+        "ok": True,
+        "data": {
+            "from_origin": from_origin,
+            "to_origin": target_origin,
+            "url": final_url,
+            "title": final_title,
+            "cookies_copied": len(target_cookies),
+            "local_storage_keys": sorted(target_local),
+            "session_storage_keys": sorted(target_session),
+        },
+    }
+
+
+def _parse_browser_raw_request(body: dict, request: Request) -> tuple[list[str], str, str | None, bool | None, bool, str | None, float]:
     from ..recorder import session as rec_session
 
     is_trusted = request.headers.get("x-autoskill-bridge") == "1" or request.headers.get("x-autoskill-host") == "dsh"
@@ -372,6 +576,15 @@ def _execute_browser_raw(body: dict, request: Request):
     args = body.get("args")
     if not isinstance(args, list) or not args or not all(isinstance(a, str) for a in args) or not args[0]:
         raise ValueError("args 必须是非空字符串数组")
+    raw_insecure = body.get("insecure_tls", False)
+    if not isinstance(raw_insecure, bool):
+        raise ValueError("insecure_tls 必须是布尔值")
+    insecure_tls = raw_insecure
+    if "--ignore-https-errors" in args:
+        insecure_tls = True
+        args = [a for a in args if a != "--ignore-https-errors"]
+        if not args or not args[0]:
+            raise ValueError("args 必须是非空字符串数组")
     if args[0] in rec_session.DENIED or any(a.split("=")[0] in rec_session.DENIED_FLAGS for a in args):
         raise ValueError(f"不允许通过 raw 接口执行 {args[0]} 或受限参数")
     raw_session = body.get("session")
@@ -387,16 +600,39 @@ def _execute_browser_raw(body: dict, request: Request):
     headed = body.get("headed")
     if headed is not None and not isinstance(headed, bool):
         raise ValueError("headed 必须是布尔值")
+    raw_project_id = body.get("project_id")
+    if raw_project_id is not None and (not isinstance(raw_project_id, str) or not raw_project_id.strip()):
+        raise ValueError("project_id 必须是非空字符串")
+    project_id = raw_project_id.strip() if isinstance(raw_project_id, str) else None
     raw_timeout = body.get("timeout", 60.0)
     if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)) or raw_timeout <= 0:
         raise ValueError("timeout 必须是正数")
-    timeout = min(120.0, float(raw_timeout))
-    launch = _raw_browser_launch(headed) if args[0] == "open" and agent._controller_pid(browser_session) is None else None
+    return args, browser_session, stdin_text, headed, insecure_tls, project_id, min(120.0, float(raw_timeout))
+
+
+def _execute_browser_raw(body: dict, request: Request):
+    """Validate and execute one native agent-browser command for a trusted local caller."""
+    from ..recorder import agent
+
+    args, browser_session, stdin_text, headed, insecure_tls, project_id, timeout = _parse_browser_raw_request(body, request)
+    if args[0] == "captcha":
+        return _raw_browser_captcha(browser_session, args, timeout)
+    if args[0] == "auth-transfer":
+        return _raw_browser_auth_transfer(browser_session, args, timeout, project_id=project_id)
+    launch = (
+        _raw_browser_launch(headed, insecure_tls=insecure_tls)
+        if args[0] != "close" and agent._controller_pid(browser_session) is None
+        else None
+    )
     try:
         result = agent.call(browser_session, args, launch=launch, stdin_text=stdin_text, timeout=timeout)
     except agent.AgentError as error:
-        return JSONResponse({"ok": False, "code": "browser_error", "error": str(error), "detail": str(error)}, status_code=400)
-    if args[0] == "open" and not any(a.split("=")[0] in ("--viewport", "--viewport-size") for a in args):
+        return _browser_error_response(error)
+    if (
+        args[0] in ("open", "navigate")
+        and headed is not True
+        and not any(a.split("=")[0] in ("--viewport", "--viewport-size") for a in args)
+    ):
         with contextlib.suppress(agent.AgentError):
             agent.call(browser_session, ["set", "viewport", "1920", "1080"], check=False, timeout=15)
     if (

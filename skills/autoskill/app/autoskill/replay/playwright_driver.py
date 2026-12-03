@@ -1,10 +1,13 @@
 """Playwright driver for the shared UI replay loop."""
 from __future__ import annotations
 
+import json
 import os
+from contextlib import suppress
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from .. import browser_temp, paths
+from .. import browser_temp, paths, sessions
 from . import ir
 from .tabs import playwright_tabs
 
@@ -147,14 +150,43 @@ class PlaywrightDriver:
         return driver
 
     # --- lifecycle ---------------------------------------------------
-    def reset(self, state: dict | None = None) -> None:
+    def reset(self, state: dict | None = None, *, target_url: str | None = None) -> None:
         """Start a clean browser context, optionally with a saved login state."""
         if self.context:
             self.context.close()
+        resolved_target = target_url or self.config.get("base_url")
+        prepared = state
+        if isinstance(state, dict) and isinstance(resolved_target, str) and resolved_target.startswith(("http://", "https://")):
+            parsed = urlsplit(resolved_target)
+            if parsed.scheme in ("http", "https") and parsed.netloc:
+                target_origin = f"{parsed.scheme}://{parsed.netloc}"
+                existing_origins = {
+                    entry.get("origin") for entry in state.get("origins", []) if isinstance(entry, dict)
+                }
+                existing_ss = state.get("_session_storage") if isinstance(state.get("_session_storage"), dict) else {}
+                if target_origin not in existing_origins or (existing_ss and target_origin not in existing_ss):
+                    prepared = sessions.clone_state_for_origin(state, resolved_target)
+        session_storage_map = None
+        clean_state = prepared
+        if isinstance(prepared, dict) and "_session_storage" in prepared:
+            session_storage_map = prepared.get("_session_storage")
+            clean_state = {key: value for key, value in prepared.items() if key != "_session_storage"}
         # a visible window is maximised and the page fills it; without a window the page is a full-size screen
         size = {"viewport": {"width": 1920, "height": 1080}} if self.headless else {"no_viewport": True}
         self.context = self.browser.new_context(
-            storage_state=state, ignore_https_errors=bool(self.config.get("ignore_https_errors")), **size)
+            storage_state=clean_state, ignore_https_errors=bool(self.config.get("ignore_https_errors")), **size)
+        if isinstance(session_storage_map, dict) and session_storage_map:
+            payload = json.dumps(session_storage_map, ensure_ascii=False)
+            self.context.add_init_script(
+                "(() => {"
+                f" const data = {payload};"
+                " const items = data[window.location.origin];"
+                " if (!items) return;"
+                " for (const [k, v] of Object.entries(items)) {"
+                "   if (window.sessionStorage.getItem(k) === null) window.sessionStorage.setItem(k, String(v));"
+                " }"
+                "})();"
+            )
         self.context.on("dialog", lambda dialog: dialog.accept())  # confirm() before a delete must not cancel it
         self.context.set_default_timeout(self.timeout_ms)
         self.page = self.context.new_page()
@@ -162,7 +194,23 @@ class PlaywrightDriver:
         self.blocked = []
 
     def storage_state(self) -> dict:
-        return self.context.storage_state()
+        state = self.context.storage_state()
+        if self.page is not None:
+            with suppress(Exception):
+                captured = self.page.evaluate(
+                    "() => ({origin: window.location.origin, items: Object.fromEntries(Object.entries(window.sessionStorage))})"
+                )
+                if (
+                    isinstance(captured, dict)
+                    and isinstance(captured.get("origin"), str)
+                    and captured["origin"].startswith(("http://", "https://"))
+                    and isinstance(captured.get("items"), dict)
+                    and captured["items"]
+                ):
+                    state["_session_storage"] = {
+                        captured["origin"]: {str(k): str(v) for k, v in captured["items"].items()}
+                    }
+        return state
 
     def close(self) -> None:
         try:

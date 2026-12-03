@@ -206,6 +206,9 @@ def parser(*, include_run_engines: bool = True) -> argparse.ArgumentParser:
     )
     browser.add_argument("args", nargs=argparse.REMAINDER)
 
+    captcha_cmd = sub.add_parser("captcha", help="使用内置离线模型识别本地文字验证码图片（字母/数字）")
+    captcha_cmd.add_argument("file", help="验证码图片文件路径（PNG/JPEG）")
+
     check = sub.add_parser("check", help="保存预期并检查页面实际结果")
     check.add_argument("kind", choices=sorted(ir.ASSERTIONS))
     check.add_argument("target", nargs="?", help="@e5、testid=名称、text=文字、label=标签、role=button:名称 或 CSS 选择器")

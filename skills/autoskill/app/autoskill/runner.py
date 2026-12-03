@@ -439,13 +439,28 @@ class Session:
             self.attempt(case, "not_executed", lambda _attempt: outcome)
         return summarize_outcomes(case, self.attempts.get(case["id"], []), outcome)
 
+    def _target_url(self, automation: dict | None) -> str | None:
+        start_url = (automation or {}).get("start_url") or ""
+        if isinstance(start_url, str) and start_url:
+            with contextlib.suppress(Exception):
+                return self.absolute(start_url)
+        return self.config.get("base_url") or None
+
+    def _reset_driver(self, driver, state: dict | None, automation: dict | None = None) -> None:
+        target_url = self._target_url(automation)
+        try:
+            driver.reset(state, target_url=target_url)
+        except TypeError:
+            driver.reset(state)
+
     def replay(self, case: dict, state: dict | None = None, *, entry: dict | None = None) -> dict:
         """Replay one UI case in a clean context. A misread captcha is not a defect: try again with a fresh image."""
-        actions = case["extensions"]["automation"].get("actions", [])
+        automation = case["extensions"]["automation"]
+        actions = automation.get("actions", [])
         for index in range(3 if any(step.get("action") == "captcha" for step in actions) else 1):
             if self.cancel_requested():
                 return cancelled()
-            self.driver.reset(state)
+            self._reset_driver(self.driver, state, automation)
             outcome = self.attempt(
                 case,
                 "captcha_retry" if index else "case",
@@ -472,7 +487,7 @@ class Session:
         state = bucket.get("ui")
         probes = case["extensions"]["automation"].get("assertions", [])
         if state and probes and not force:
-            driver.reset(state)
+            self._reset_driver(driver, state, case["extensions"]["automation"])
             def probe(_attempt):
                 driver.goto(self.absolute(case["extensions"]["automation"]["start_url"]))
                 rows = [ui.check(driver, step, 3.0) for step in probes]
@@ -651,7 +666,7 @@ class Session:
     def still_signed_in(self, login: dict) -> bool:
         automation = login["extensions"]["automation"]
         def probe(_attempt):
-            self.driver.reset(self.saved.get("ui"))
+            self._reset_driver(self.driver, self.saved.get("ui"), automation)
             self.driver.goto(self.absolute(automation["start_url"]))
             rows = [ui.check(self.driver, step, 3.0) for step in automation.get("assertions", [])]
             return {"status": "Pass" if rows and all(row["passed"] for row in rows) else "Fail", "assertions": rows, "reused": True}

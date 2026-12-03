@@ -360,8 +360,9 @@ class RecordingPerformanceFixesTests(unittest.TestCase):
         r_denied_flag = client.post("/api/browser/raw", json={"args": ["open", "http://example.com", "--proxy=http://bad"]},
                                     headers={"X-Autoskill-Bridge": "1"})
         self.assertEqual(r_denied_flag.status_code, 400)
-        # Forward valid command to agent.call.
-        with mock.patch("autoskill.recorder.agent.call", return_value={"snapshot": "@e1 ok"}) as call_mock:
+        # Forward valid command to agent.call on a running browser session.
+        with (mock.patch("autoskill.recorder.agent._controller_pid", return_value=12345),
+              mock.patch("autoskill.recorder.agent.call", return_value={"snapshot": "@e1 ok"}) as call_mock):
             r_ok = client.post("/api/browser/raw", json={"args": ["snapshot", "-i"], "session": "raw-test", "timeout": 999},
                                headers={"X-Autoskill-Host": "dsh"})
         self.assertEqual(r_ok.status_code, 200)

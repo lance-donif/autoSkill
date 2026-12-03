@@ -89,7 +89,7 @@ export function toolDefinitions(service) {
     presentResult: (args, result) => presentation(args, result),
   }, {
     name: 'autoskill_browser',
-    description: '直接通过本地后台服务执行原生 agent-browser 命令（沙箱直通，无 CLI 进程开销）。',
+    description: '直接通过本地后台服务执行原生 agent-browser 命令（沙箱直通，无 CLI 进程开销）；另支持 ["captcha", "<图>", "<输入框>"] 调用本地 ONNX 模型识别文字验证码，以及 ["auth-transfer", "<目标地址B>"] 跨源注入 cookies/localStorage/sessionStorage。',
     parameters: {
       type: 'object',
       properties: {
@@ -98,6 +98,8 @@ export function toolDefinitions(service) {
         stdin: { type: 'string' },
         headed: { type: 'boolean' },
         timeout: { type: 'number' },
+        insecure_tls: { type: 'boolean' },
+        project_id: { type: 'string' },
       },
       required: ['args'],
       additionalProperties: false,
@@ -105,7 +107,7 @@ export function toolDefinitions(service) {
     output: browserOutput,
     async execute(args, exec) {
       object(args);
-      const allowed = ['session', 'args', 'stdin', 'headed', 'timeout'];
+      const allowed = ['session', 'args', 'stdin', 'headed', 'timeout', 'insecure_tls', 'project_id'];
       if (Object.keys(args).some((key) => !allowed.includes(key))) throw problem('validation_error', '工具包含未声明的参数');
       if (!Array.isArray(args.args) || !args.args.length || !args.args.every((item) => typeof item === 'string')) {
         throw problem('validation_error', 'args 需要是非空字符串数组');

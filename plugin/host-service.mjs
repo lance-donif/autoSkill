@@ -222,6 +222,8 @@ export class HostService {
     if (args.stdin !== undefined) body.stdin = args.stdin;
     if (args.headed !== undefined) body.headed = args.headed;
     if (args.timeout !== undefined) body.timeout = args.timeout;
+    if (args.insecure_tls !== undefined) body.insecure_tls = args.insecure_tls;
+    if (args.project_id !== undefined) body.project_id = args.project_id;
     return await this.request('/api/browser/raw', { body, signal, identity: identityOf(id, null) });
   }
 }

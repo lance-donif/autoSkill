@@ -306,14 +306,21 @@ test('autoskill_browser forwards directly to /api/browser/raw without journaling
   await assert.rejects(browser.execute({ args: ['snapshot', '-i'] }, { signal: new AbortController().signal }), /会话身份/);
   await assert.rejects(browser.execute({ args: [] }, { agent: agent('A'), signal: new AbortController().signal }), /args/);
   const result = await browser.execute(
-    { args: ['snapshot', '-i'], session: 's1', headed: false, timeout: 30 },
+    { args: ['snapshot', '-i'], session: 's1', headed: false, timeout: 30, insecure_tls: true, project_id: 'proj-1' },
     { agent: agent('A'), signal: new AbortController().signal },
   );
   assert.equal(result.ok, true);
   assert.equal(state.requests.length, 1);
   assert.equal(state.requests[0].path, '/api/browser/raw');
   assert.equal(state.requests[0].headers['x-autoskill-host'], 'dsh');
-  assert.deepEqual(state.requests[0].body, { args: ['snapshot', '-i'], session: 's1', headed: false, timeout: 30 });
+  assert.deepEqual(state.requests[0].body, {
+    args: ['snapshot', '-i'],
+    session: 's1',
+    headed: false,
+    timeout: 30,
+    insecure_tls: true,
+    project_id: 'proj-1',
+  });
   assert.equal(browser.output.presentationMeta({ args: ['snapshot'] }, result).autoskill.operation, 'browser.snapshot');
   const journalRoot = join(workspace, '.local', 'host-operations');
   await assert.rejects(readdir(journalRoot), { code: 'ENOENT' });

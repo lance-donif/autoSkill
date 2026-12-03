@@ -77,8 +77,9 @@ DSH 注册命令中的 `--runtime-context <绑定值>` 同时固定 workspace �
 | `secret set 名称 [值]` | 保存凭据到本机（明文，`workspace/.local/credentials.json`，项目设置里可直接查看和修改）。省略值时从标准输入读一行 |
 | `secret list` / `secret delete 名称` | 只列名称，不显示值 |
 | `login <项目> [--force]` | 执行登录用例并保存登录态；`--force` 忽略已保存的登录态 |
+| `captcha <图片文件>` | 使用内置离线 ONNX 模型识别本地文字验证码图片（PNG/JPEG，字母/数字），返回 `{"text": "..."}` |
 
-用例里的凭据写作 `${ENV:名称}`；录制时在命令行写 `secret:名称`。没有保存时回退到同名环境变量。
+用例里的凭据写作 `${ENV:名称}`；录制时在命令行写 `secret:名称`。没有保存时回退到同名环境变量。DSH 原生工具 `autoskill_browser` 另支持 `["captcha", "<图目标>", "<输入框目标>"]`（内置离线模型识别并填入文字验证码）、`["auth-transfer", "<目标地址B>"]`（跨源注入 cookies/localStorage/sessionStorage 并刷新）以及 `insecure_tls: true` / `project_id` 参数。
 
 ## 声明式用例提交
 
