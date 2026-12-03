@@ -20,11 +20,11 @@ description: 在 DSH/AI 对话中一次完成黑盒测试与回归维护：识�
 
 ### 1. 一步识别项目与专属记忆
 
-执行 `autoskill context <URL或项目名或ID>`，一次识别项目并加载 `flows.md`（业务流与上下游依赖链）、`routes.md`、`quirks.md`、`glossary.md` 及已有用例与 `depends_on`。无匹配时再 `autoskill project create --name <名称> [--url <地址>]`（需求阶段可先省 `--url`，开发后用 `project update --url` 补齐）。
+执行 `autoskill context <URL或项目名或ID>`，一次识别项目并加载 `flows.md`（业务流与上下游依赖链）、`routes.md`、`quirks.md`、`glossary.md` 及已有用例与 `depends_on`。命中后已返回已有用例摘要与记忆预览，不要重复调 `cases` 或 `project list`；无匹配时再 `autoskill project create --name <名称> [--url <地址>]`（需求阶段可先省 `--url`，开发后用 `project update --url` 补齐）。
 
 ### 2. 先立用例表再实测（压缩仪式）
 
-- **看清页面再写表**：缺需求文档时，先用原生 `agent-browser`（DSH 沙箱内用 `autoskill_browser`）看清渲染页面、控件与主流程，结合记忆与已有用例识别上下游依赖，禁止盲猜用例；需求模糊先问清。
+- **看清页面再写表**：缺需求文档时，先用原生 `agent-browser`（DSH 沙箱内用 `autoskill_browser`）看清渲染页面、控件与主流程（操作控件优先用 `snapshot -i`，读页面文字用 `snapshot -c`，避免反复拉全量快照），探页确认核心交互后立即 `plan write` 立表，再做交互实测与 `case submit --wait`；结合记忆与已有用例识别上下游依赖，禁止盲猜用例，需求模糊先问清。
 - **14 列用例基线**：按独立验收目标定行数（同一连续流程写一行），执行 `autoskill plan write <项目> --file <用例.json> [--expected-cases <数量>] [--requirement <需求名>] [--source-doc <文档>]` 生成 14 列用例表（风险优先级 `P0`/`P1`/`P2`）并按需首交冻结初版。**禁止 `plan write` 后立即再调 `plan show` 复读同一张表**。
 - **变更与回归**：需求变更时更新原表（自动标「需重验」）；修完 Bug 后若原用例未覆盖该条件，顺带询问用户是否补充回归用例。设计规范见 [test-cases](references/test-cases/SKILL.md)。
 

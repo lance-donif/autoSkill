@@ -350,6 +350,14 @@ def _execute_browser_raw(body: dict, request: Request):
         result = agent.call(browser_session, args, launch=launch, stdin_text=stdin_text, timeout=timeout)
     except agent.AgentError as error:
         return JSONResponse({"ok": False, "code": "browser_error", "error": str(error), "detail": str(error)}, status_code=400)
+    if (
+        args[0] == "snapshot"
+        and isinstance(result, dict)
+        and isinstance(result.get("snapshot"), str)
+        and result["snapshot"]
+        and isinstance(result.get("refs"), dict)
+    ):
+        result = {key: value for key, value in result.items() if key != "refs"}
     return {"ok": True, "data": result}
 
 

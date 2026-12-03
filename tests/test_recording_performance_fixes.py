@@ -374,6 +374,40 @@ class RecordingPerformanceFixesTests(unittest.TestCase):
         self.assertEqual(r_err.json()["code"], "browser_error")
         self.assertFalse(r_err.json()["ok"])
 
+    def test_api_browser_raw_strips_redundant_refs_from_snapshot(self):
+        from starlette.testclient import TestClient
+
+        app = create_app(start_worker=False)
+        client = TestClient(app, base_url="http://127.0.0.1:8787")
+        raw_result = {
+            "origin": "http://127.0.0.1:8080",
+            "snapshot": "- button \"Save\" [ref=e1]",
+            "refs": {"e1": {"role": "button", "name": "Save"}},
+            "extra": 1,
+        }
+        with mock.patch("autoskill.recorder.agent.call", return_value=raw_result):
+            resp = client.post(
+                "/api/browser/raw",
+                json={"args": ["snapshot", "-i"], "session": "snap-strip"},
+                headers={"X-Autoskill-Host": "dsh"},
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(
+            resp.json(),
+            {"ok": True, "data": {"origin": "http://127.0.0.1:8080", "snapshot": "- button \"Save\" [ref=e1]", "extra": 1}},
+        )
+        self.assertIn("refs", raw_result)
+
+        # Non-snapshot commands keep refs untouched.
+        with mock.patch("autoskill.recorder.agent.call", return_value={"snapshot": "x", "refs": {"e1": {}}}):
+            other = client.post(
+                "/api/browser/raw",
+                json={"args": ["get", "text"], "session": "snap-strip"},
+                headers={"X-Autoskill-Host": "dsh"},
+            )
+        self.assertEqual(other.status_code, 200)
+        self.assertIn("refs", other.json()["data"])
+
 
 if __name__ == "__main__":
     unittest.main()
