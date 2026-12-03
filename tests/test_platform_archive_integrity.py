@@ -130,6 +130,19 @@ class PlatformArchiveIntegrityTests(unittest.TestCase):
             for name, digest in inventory.items():
                 self.assertEqual(digest, hashlib.sha256((output / name).read_bytes()).hexdigest())
 
+    def test_builder_reuses_fresh_hash_but_still_hashes_other_program_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            (output / "package.json").write_text('{"version":"2.2.0","files":[]}', encoding="utf-8")
+            runtime = output / "runtime"
+            runtime.write_bytes(b"already inventoried")
+            runtime_hash = builder.sha256(runtime)
+            with patch.object(builder, "sha256", wraps=builder.sha256) as observed:
+                builder.write_package_manifest(output, fresh_hashes={runtime: runtime_hash})
+            observed.assert_called_once_with(output / "package.json")
+            inventory = json.loads((output / "package-manifest.json").read_text(encoding="utf-8"))["files"]
+            self.assertEqual(inventory, {"package.json": builder.sha256(output / "package.json"), "runtime": runtime_hash})
+
     def test_offline_readme_links_resolve_to_shipped_files_and_tagged_evidence(self):
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder)

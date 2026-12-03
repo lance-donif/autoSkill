@@ -17,6 +17,12 @@ spec = importlib.util.spec_from_file_location("windows_bundle", ROOT / "scripts/
 common = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(common)
 
+# These locked wheel paths contain only upstream tests and their benchmark fixtures.
+LINUX_NON_RUNTIME = (
+    "certifi/tests", "colorama/tests", "greenlet/tests", "jsonschema/benchmarks",
+    "jsonschema/tests", "jsonschema_specifications/tests", "referencing/tests", "websocket/tests",
+)
+
 
 def unzip(archive: Path, destination: Path):
     with zipfile.ZipFile(archive) as bundle:
@@ -83,7 +89,7 @@ def build(assets: Path, output: Path, arch: str) -> dict:
     site = vendor / "python/lib/python3.12/site-packages"
     site.mkdir(parents=True, exist_ok=True)
     wheels = _install_wheels(assets, site, recorded["wheels"])
-    common.prune_site_packages(site)
+    common.prune_site_packages(site, extra_non_runtime=LINUX_NON_RUNTIME)
     cft = "linux-arm64" if arch == "arm64" else "linux64"
     unzip(assets / "chrome" / recorded["sources"]["chrome"]["file"], vendor / "chrome")
     common.prune_chrome_locales(vendor / "chrome" / f"chrome-{cft}")
@@ -112,7 +118,8 @@ def build(assets: Path, output: Path, arch: str) -> dict:
                 "runtime_files": len(files), "system_dependencies_bundled": False, "glibc_minimum_runtime": "2.28",
                 "uos_hardware_verified": False, "browser_compatibility": "Chrome requires system shared libraries; older UOS may need its own Chromium"}
     (package / "offline-manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    common.write_package_manifest(output)
+    # Runtime payloads are unchanged since the runtime inventory above.
+    common.write_package_manifest(output, fresh_hashes={vendor / name: digest for name, digest in files.items()})
     return manifest
 
 

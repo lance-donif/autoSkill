@@ -62,15 +62,16 @@ def copy_package_docs(output: Path, version: str) -> None:
     (output / "README.md").write_text(readme, encoding="utf-8", newline="\n")
 
 
-def write_package_manifest(output: Path) -> None:
+def write_package_manifest(output: Path, *, fresh_hashes: dict[Path, str] | None = None) -> None:
     """Hash every immutable program file without bundling user data or migration helpers."""
     config = json.loads((output / "package.json").read_text(encoding="utf-8"))
     config["files"] = [name for name in config["files"] if name != "autoskill-upgrade.py"]
     if "package-manifest.json" not in config["files"]:
         config["files"].append("package-manifest.json")
     (output / "package.json").write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    inventory = {file.relative_to(output).as_posix(): sha256(file) for file in sorted(output.rglob("*"))
-                 if file.is_file() and file != output / "package-manifest.json"}
+    fresh_hashes = fresh_hashes or {}
+    inventory = {file.relative_to(output).as_posix(): fresh_hashes[file] if file in fresh_hashes else sha256(file)
+                 for file in sorted(output.rglob("*")) if file.is_file() and file != output / "package-manifest.json"}
     (output / "package-manifest.json").write_text(json.dumps({"format": 1, "version": config["version"], "files": inventory},
                                                            ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -212,12 +213,13 @@ def prune_chrome_locales(chrome: Path) -> None:
             pak.unlink()
 
 
-def prune_site_packages(site: Path) -> None:
+def prune_site_packages(site: Path, *, extra_non_runtime: tuple[str, ...] = ()) -> None:
     """Trim non-runtime wheel files without removing imports, data, or licenses."""
     candidates = list(site.rglob("*.pyi"))
     for name in ("gevent", "mpmath", "numpy", "onnxruntime", "sympy"):
         candidates.extend((site / name).rglob("tests"))
     candidates.append(site / "PyWin32.chm")
+    candidates.extend(site / path for path in extra_non_runtime)
     removed = _remove_wheel_files(site, candidates)
     if removed:
         _update_wheel_records(site, removed)
