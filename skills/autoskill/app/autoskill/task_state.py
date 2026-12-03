@@ -27,6 +27,7 @@ _WATCHED_ROOTS = 8
 _WATCHED_FILES = 4096
 _watched: OrderedDict[Path, set[Path] | None] = OrderedDict()
 _checks: dict[str, tuple[tuple, bool]] = {}
+_report_checks: dict[tuple[str, str], tuple[tuple[tuple, ...], dict]] = {}
 _projection = ContextVar("task_state_projection", default=None)
 
 
@@ -36,9 +37,12 @@ def projection():
     if _projection.get() is not None:
         yield
         return
-    token = _projection.set({"root": paths.workspace(), "paths": {}, "json": {}, "reports": {}, "source_checks": {}, "current_projects": set(), "tables": {}})
+    stamps: dict[Path, tuple] = {}
+    token = _projection.set({"root": paths.workspace(), "paths": {}, "json": {}, "reports": {}, "source_checks": {},
+                             "current_projects": set(), "tables": {}, "stamps": stamps})
     try:
-        yield
+        with execution_inputs.stamp_scope(stamps):
+            yield
     finally:
         _projection.reset(token)
 
@@ -84,22 +88,27 @@ def _watch(file: Path) -> Path:
     return file
 
 
+def _projected_stamp(file: Path) -> tuple:
+    return execution_inputs.cached_file_stamp(file)
+
+
 def observe_stamp(stamps: dict, file: Path) -> tuple:
     """Record metadata before reading, including attempts to read a missing file."""
     if file not in stamps:
-        stamps[file] = _stamp(file)
+        stamps[file] = _projected_stamp(file)
     return stamps[file]
 
 
-def stamps_unchanged(stamps) -> bool:
-    return all(_stamp(Path(stamp[0])) == stamp for stamp in stamps)
+def stamps_unchanged(stamps, *, fresh: bool = False) -> bool:
+    reader = _stamp if fresh else _projected_stamp
+    return all(reader(Path(stamp[0])) == stamp for stamp in stamps)
 
 
 def watch_json(file: Path) -> dict:
     """Read an observed artifact and register its metadata for revision polling."""
     _watch(file)
     current = _projection.get()
-    key = _stamp(file)
+    key = _projected_stamp(file)
     if current is not None and key in current["json"]:
         return current["json"][key]
     value = json.loads(file.read_bytes())
@@ -213,30 +222,74 @@ def _aggregate(values: list[str], default: str = "unverified") -> str:
     return "pass" if all(value == "pass" for value in applicable) else "unverified"
 
 
+def _save_report_check(key: tuple[str, str], signature: tuple[tuple, ...], validated: dict) -> None:
+    if len(signature) > 32:
+        return
+    with _lock:
+        if len(_report_checks) >= 1024 and key not in _report_checks:
+            del _report_checks[next(iter(_report_checks))]
+        _report_checks[key] = (signature, dict(validated))
+
+
+def _workflow_runs_intact(validated: dict) -> bool:
+    run_ids = validated.get("run_ids") or []
+    if not run_ids:
+        return True
+    for run_id in run_ids:
+        row = db.one("SELECT delete_requested FROM runs WHERE id = ?", (run_id,))
+        if not row or row["delete_requested"]:
+            return False
+    return True
+
+
 @_projected
 def report(report_id: str, *, run_row: dict | None = None) -> dict:
     """Verify report artifacts without generating or retrying an export."""
-    from . import task_reports
+    from . import runner, task_reports
 
     try:
-        folder = task_reports._folder(report_id)
-        _watch(_local() / "task-report-locations" / (report_id + ".json"))
-        _watch(folder / "receipt.json")
         if report_id.startswith("run_"):
             run_row = run_row if run_row is not None else db.one("SELECT status,delete_requested FROM runs WHERE id=?", (report_id.removeprefix("run_"),))
             if not run_row or run_row.get("delete_requested"):
+                folder = task_reports._folder(report_id)
+                _watch(_local() / "task-report-locations" / (report_id + ".json"))
+                _watch(folder / "receipt.json")
                 return {"report_id": report_id, "status": "skipped", "retryable": False, "reason": "运行已删除或正在删除"}
             if run_row.get("status") not in db.FINISHED:
+                folder = task_reports._folder(report_id)
+                _watch(_local() / "task-report-locations" / (report_id + ".json"))
+                _watch(folder / "receipt.json")
                 return {"report_id": report_id, "status": "pending", "retryable": False, "reason": "运行尚未结束"}
+        cache_id = (str(_root()), report_id)
+        with _lock:
+            cached = _report_checks.get(cache_id)
+        if cached is not None and stamps_unchanged(cached[0]):
+            validated = cached[1]
+            if validated.get("kind") != "workflow" or _workflow_runs_intact(validated):
+                for stamp in cached[0]:
+                    _watch(Path(stamp[0]))
+                return dict(validated)
+        folder = task_reports._folder(report_id)
+        location_index = _local() / "task-report-locations" / (report_id + ".json")
+        _watch(location_index)
+        _watch(folder / "receipt.json")
         saved = watch_json(folder / "receipt.json")
         if saved.get("report_id") != report_id:
             return {"report_id": report_id, "status": "failed", "retryable": True, "error": "报告收据身份不匹配"}
-        files = [folder / "receipt.json"]
+        files = [_root() / "data-root.json", location_index, folder / "receipt.json"]
         files.extend(_watch(_resolve(saved[key])) for key in ("excel", "markdown", "bugs") if saved.get(key))
+        if saved.get("kind") == "design":
+            files.extend(_watch(runner.plan_folder(saved[key])) for key in ("delivery_excel", "initial_excel") if saved.get(key))
+        signature = tuple(_projected_stamp(file) for file in files)
         current = _projection.get()
-        cache_key = (report_id, tuple(_stamp(file) for file in files))
+        cache_key = (report_id, signature)
         if cache_key not in current["reports"]:
-            current["reports"][cache_key] = task_reports._validate(saved)
+            validated = task_reports._validate(saved)
+            current["reports"][cache_key] = validated
+            if (validated.get("status") == "ready"
+                    and all(len(stamp) == 2 or file_changes.reusable(stamp) for stamp in signature)
+                    and stamps_unchanged(signature, fresh=True)):
+                _save_report_check(cache_id, signature, validated)
         return dict(current["reports"][cache_key])
     except FileNotFoundError:
         return {"report_id": report_id, "status": "not_generated", "retryable": bool(run_row),
@@ -257,21 +310,23 @@ def _save_check(key: str, signature: tuple, valid: bool) -> None:
 def _replay_evidence(run: dict, row: dict, detail: dict) -> bool:
     result = {**row, "detail": detail}
     scope = [run.get(field) for field in ("id", "project_id", "input_manifest", "input_hash", "case_ids")]
-    key = paging.revision([str(_root()), scope, result])
+    key_row = {field: row.get(field) for field in ("id", "run_id", "case_id", "status", "case_content_hash", "input_hash")}
+    key_row["detail"] = detail
+    key = paging.revision([str(_root()), scope, key_row])
     with _lock:
         cached = _checks.get(key)
     if cached and stamps_unchanged(cached[0]):
         return cached[1]
     # Relocated historical references can change their destination through this file.
     mapping = _root() / "data-root.json"
-    stamps = {mapping: _stamp(mapping)}
+    stamps = {mapping: _projected_stamp(mapping)}
     current = _projection.get()
     valid = execution_inputs.result_evidence(run, result, observe=partial(observe_stamp, stamps),
                                              source_checks=current["source_checks"] if current is not None else None)
     for file in stamps:
         _watch(file)
     signature = tuple(stamps.values())
-    if not stamps_unchanged(signature):
+    if not stamps_unchanged(signature, fresh=True):
         return False
     if valid and all(len(stamp) == 2 or file_changes.reusable(stamp) for stamp in signature):
         _save_check(key, signature, valid)
@@ -383,15 +438,16 @@ def result_verdict(row: dict, run_row: dict | None, detail=None) -> dict:
 
 
 @_projected
-def result(row: dict, detail=None, *, connection=None, verdict=None) -> dict:
+def result(row: dict, detail=None, *, connection=None, verdict=None, run_row: dict | None = None) -> dict:
     """Add the report and execution scope to the same verdict used for list counts."""
     if connection is None:
         with db.connect() as current:
-            return result(row, detail, connection=current, verdict=verdict)
+            return result(row, detail, connection=current, verdict=verdict, run_row=run_row)
     row = dict(row)
     details = _json(row.get("detail") if detail is None else detail)
-    run_rows = _rows(connection, "SELECT * FROM runs WHERE id = ?", (row.get("run_id"),))
-    run_row = run_rows[0] if run_rows else None
+    if run_row is None:
+        run_rows = _rows(connection, "SELECT * FROM runs WHERE id = ?", (row.get("run_id"),))
+        run_row = run_rows[0] if run_rows else None
     facts = verdict if verdict is not None else result_verdict(row, run_row, details)
     attempts = details.get("attempts")
     if isinstance(attempts, list) and attempts and isinstance(attempts[-1], dict):

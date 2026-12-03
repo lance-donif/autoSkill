@@ -140,7 +140,7 @@ def create_app(port: int = 8787, start_worker: bool = True, *, role: str = "dev"
     state: dict = {"demo_site": None}
 
     @contextlib.asynccontextmanager
-    async def lifespan(app: DashboardApp):  # noqa: ARG001  # Starlette passes its app to the lifespan callback.
+    async def lifespan(app: DashboardApp):
         runtime_log.info("app", "server.start", ensure_local=True, meta={"port": port, "role": role, "version": __version__})
         jobs.sweep()
         if any(p.get("id") == demo.PROJECT_ID and p.get("base_url") == demo.DEFAULT_URL for p in projects.list_all()):
@@ -151,6 +151,8 @@ def create_app(port: int = 8787, start_worker: bool = True, *, role: str = "dev"
         try:
             yield
         finally:
+            if getattr(app.state, "state_events", None) is not None:
+                await app.state.state_events.close()
             bridge.withdraw()
             worker.close()
             if state["demo_site"]:
@@ -201,60 +203,104 @@ def _http_origin(value: str) -> tuple[str, str, int] | None:
     return parsed.scheme, parsed.hostname, port if port is not None else (443 if parsed.scheme == "https" else 80)
 
 
-def _log_http(request: Request, status: int, started: float, *, exc: Exception | None = None) -> None:
-    ms = runtime_log.elapsed_ms(started)
-    path = request.url.path
-    req = f"{request.method} {path}"
+def _needs_http_log(path: str, status: int, started: float, *, exc: Exception | None = None) -> bool:
     if exc is not None or status >= 500:
-        runtime_log.error("http", "http.5xx", exc=exc, req=req, status=status, ms=ms,
-                          code=getattr(request.state, "error_code", None), err=getattr(request.state, "error_msg", None))
+        return True
+    if 400 <= status < 500:
+        return not (status == 404 and not path.startswith("/api/"))
+    return runtime_log.elapsed_ms(started) >= 2000 and path not in ("/api/events", "/api/bridge", "/api/browser/raw") and not path.endswith("/download")
+
+
+def _log_http(method: str, path: str, status: int, started: float, *, error_code=None, error_msg=None, exc: Exception | None = None) -> None:
+    ms = runtime_log.elapsed_ms(started)
+    req = f"{method} {path}"
+    if exc is not None or status >= 500:
+        runtime_log.error("http", "http.5xx", exc=exc, req=req, status=status, ms=ms, code=error_code, err=error_msg)
         return
     if 400 <= status < 500:
         if status == 404 and not path.startswith("/api/"):
             return
-        runtime_log.warn("http", "http.4xx", req=req, status=status, ms=ms,
-                         code=getattr(request.state, "error_code", None), err=getattr(request.state, "error_msg", None))
+        runtime_log.warn("http", "http.4xx", req=req, status=status, ms=ms, code=error_code, err=error_msg)
         return
     if ms >= 2000 and path not in ("/api/events", "/api/bridge", "/api/browser/raw") and not path.endswith("/download"):
         runtime_log.warn("http", "http.slow", req=req, status=status, ms=ms)
 
 
-def _register_http_handlers(app: DashboardApp, port: int) -> None:
-    """Register http handlers in their original order."""
-    @app.middleware("http")
-    async def check_request(request: Request, call_next):
-        """Limit development hosts and verify the origin of browser writes."""
+class _RequestGuardMiddleware:
+    """Pure ASGI request guard avoiding BaseHTTPMiddleware stream wrapping on SSE routes."""
+
+    def __init__(self, asgi_app, *, dashboard: DashboardApp, port: int) -> None:
+        self.asgi_app = asgi_app
+        self.dashboard = dashboard
+        self.port = port
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.asgi_app(scope, receive, send)
+            return
         started = time.monotonic()
+        request = Request(scope, receive)
         authority = request.headers.get("host", "")
         request_origin = _http_origin(f"{request.url.scheme}://{authority}")
         if request_origin is None:
-            return JSONResponse({"detail": "请求地址无效"}, status_code=400)
-        if app.state.role == "dev" and request_origin[1] not in LOCAL_HOSTS:
-            return JSONResponse({"detail": "仅允许本机访问"}, status_code=403)
-        if (app.state.role == "center" and request.url.path.rstrip("/") in ("/api/bridge", "/api/browser/raw")
+            await JSONResponse({"detail": "请求地址无效"}, status_code=400)(scope, receive, send)
+            return
+        role = self.dashboard.state.role
+        path = request.url.path
+        if role == "dev" and request_origin[1] not in LOCAL_HOSTS:
+            await JSONResponse({"detail": "仅允许本机访问"}, status_code=403)(scope, receive, send)
+            return
+        if (role == "center" and path.rstrip("/") in ("/api/bridge", "/api/browser/raw")
                 and (request_origin[1] not in LOCAL_HOSTS or request.client is None or request.client.host not in LOCAL_HOSTS)):
-            return JSONResponse({"detail": "代为执行功能仅允许本机调用"}, status_code=403)
+            await JSONResponse({"detail": "代为执行功能仅允许本机调用"}, status_code=403)(scope, receive, send)
+            return
         if request.method not in ("GET", "HEAD", "OPTIONS"):
             origin = request.headers.get("origin")
-            allowed = {request_origin} if app.state.role == "center" else {("http", host, port) for host in LOCAL_HOSTS}
+            allowed = {request_origin} if role == "center" else {("http", host, self.port) for host in LOCAL_HOSTS}
             if (origin and _http_origin(origin) not in allowed) or request.headers.get("sec-fetch-site") == "cross-site":
-                return JSONResponse({"detail": "拒绝跨站请求"}, status_code=403)
-
+                await JSONResponse({"detail": "拒绝跨站请求"}, status_code=403)(scope, receive, send)
+                return
         try:
             session_id = _identity_header(request, "x-autoskill-session")
             _identity_header(request, "x-autoskill-host-session")
         except ValueError as error:
-            return JSONResponse({"detail": str(error), "code": "validation_error"}, status_code=400)
+            await JSONResponse({"detail": str(error), "code": "validation_error"}, status_code=400)(scope, receive, send)
+            return
+
+        status_code = 200
+        is_api = path.startswith("/api/")
+
+        async def send_with_headers(message) -> None:
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = int(message["status"])
+                if is_api:
+                    headers = [(k, v) for k, v in message.get("headers", []) if k.lower() != b"cache-control"]
+                    headers.append((b"cache-control", b"no-store"))
+                    message = {**message, "headers": headers}
+            await send(message)
+
         with task_context.use_session(session_id):
             try:
-                response = await call_next(request)
+                await self.asgi_app(scope, receive, send_with_headers)
             except Exception as error:
-                _log_http(request, 500, started, exc=error)
+                await asyncio.to_thread(
+                    _log_http, request.method, path, 500, started,
+                    error_code=getattr(request.state, "error_code", None),
+                    error_msg=getattr(request.state, "error_msg", None), exc=error,
+                )
                 raise
-        _log_http(request, response.status_code, started)
-        if request.url.path.startswith("/api/"):
-            response.headers["Cache-Control"] = "no-store"
-        return response
+        if _needs_http_log(path, status_code, started):
+            await asyncio.to_thread(
+                _log_http, request.method, path, status_code, started,
+                error_code=getattr(request.state, "error_code", None),
+                error_msg=getattr(request.state, "error_msg", None),
+            )
+
+
+def _register_http_handlers(app: DashboardApp, port: int) -> None:
+    """Register http handlers in their original order."""
+    app.add_middleware(_RequestGuardMiddleware, dashboard=app, port=port)
 
     @app.exception_handler(ValueError)
     async def bad_request(request: Request, error: ValueError):
@@ -448,7 +494,7 @@ def _register_project_routes(app: DashboardApp, state: dict) -> None:
     @app.post("/api/projects")
     async def create_project(request: Request):
         body = await request.json()
-        return projects.create(body.get("name", ""), body.get("url", ""), body.get("category", ""))
+        return await asyncio.to_thread(projects.create, body.get("name", ""), body.get("url", ""), body.get("category", ""))
 
     @app.post("/api/demo")
     def install_demo():
@@ -465,14 +511,16 @@ def _register_project_routes(app: DashboardApp, state: dict) -> None:
     @app.patch("/api/projects/{project_id}")
     async def update_project(project_id: str, request: Request):
         body = await request.json()
-        return projects.update(project_id, name=body.get("name"), category=body.get("category"),
-                               base_url=body.get("base_url"), environments=body.get("environments"),
-                               active_environment_id=body.get("active_environment_id"),
-                               active_account_id=body.get("active_account_id"),
-                               allowed_origins=body.get("allowed_origins"), approvals=body.get("approvals"),
-                               timeout_seconds=body.get("timeout_seconds"),
-                               page_load_seconds=body.get("page_load_seconds"),
-                               ignore_https_errors=body.get("ignore_https_errors"))
+        return await asyncio.to_thread(
+            projects.update, project_id, name=body.get("name"), category=body.get("category"),
+            base_url=body.get("base_url"), environments=body.get("environments"),
+            active_environment_id=body.get("active_environment_id"),
+            active_account_id=body.get("active_account_id"),
+            allowed_origins=body.get("allowed_origins"), approvals=body.get("approvals"),
+            timeout_seconds=body.get("timeout_seconds"),
+            page_load_seconds=body.get("page_load_seconds"),
+            ignore_https_errors=body.get("ignore_https_errors"),
+        )
 
     @app.delete("/api/projects/{project_id}/session")
     def forget_session(project_id: str, environment_id: str | None = None, account_id: str | None = None):
@@ -562,7 +610,7 @@ def _register_settings_routes(app: DashboardApp) -> None:
         value = (await request.json()).get("value")
         if not isinstance(value, str) or not value:
             raise ValueError("请填写凭据内容")
-        secrets.set_secret(name, value)
+        await asyncio.to_thread(secrets.set_secret, name, value)
         return {"saved": name}
 
     @app.get("/api/settings")
@@ -571,7 +619,8 @@ def _register_settings_routes(app: DashboardApp) -> None:
 
     @app.put("/api/settings")
     async def put_settings(request: Request):
-        return data_preferences.update(await request.json())
+        body = await request.json()
+        return await asyncio.to_thread(data_preferences.update, body)
 
 
 def _register_deletion_routes(app: DashboardApp) -> None:
@@ -647,15 +696,19 @@ def _register_schedule_routes(app: DashboardApp) -> None:
         spec = await request.json()
         spec.setdefault("host", request.headers.get("x-autoskill-host", "generic"))
         spec.setdefault("host_session_id", _identity_header(request, "x-autoskill-host-session") or "")
-        return {**scheduler.create(spec), "queue_dispatcher": jobs.ensure_worker()}
+        return await asyncio.to_thread(lambda: {**scheduler.create(spec), "queue_dispatcher": jobs.ensure_worker()})
 
     @app.patch("/api/tasks/{task_id}")
     async def update_task(task_id: str, request: Request):
         body = await request.json()
-        if "enabled" in body and set(body) <= {"enabled", "expected_revision"}:
-            result = scheduler.set_enabled(task_id, bool(body["enabled"]), expected_revision=body.get("expected_revision"))
-            return {**result, **({"queue_dispatcher": jobs.ensure_worker()} if body["enabled"] else {})}
-        return {**scheduler.update(task_id, body), "queue_dispatcher": jobs.ensure_worker()}
+
+        def apply_update():
+            if "enabled" in body and set(body) <= {"enabled", "expected_revision"}:
+                result = scheduler.set_enabled(task_id, bool(body["enabled"]), expected_revision=body.get("expected_revision"))
+                return {**result, **({"queue_dispatcher": jobs.ensure_worker()} if body["enabled"] else {})}
+            return {**scheduler.update(task_id, body), "queue_dispatcher": jobs.ensure_worker()}
+
+        return await asyncio.to_thread(apply_update)
 
     @app.delete("/api/tasks/{task_id}")
     def delete_task(task_id: str, expected_workspace: str | None = None):
@@ -666,11 +719,15 @@ def _register_schedule_routes(app: DashboardApp) -> None:
     @app.post("/api/tasks/{task_id}/run")
     async def run_task(task_id: str, request: Request):
         body = await request.json() if await request.body() else {}
-        run = scheduler.run_now(task_id, idempotency_key=body.get("idempotency_key"))
-        if run["status"] not in ("Queued", "awaiting_host"):
-            raise ValueError(run.get("reason") or "任务没有启动")
-        return {"id": run["id"], "status": run["status"], "queue_dispatcher": jobs.ensure_worker(),
-                **({"delivery": run} if run["status"] == "awaiting_host" else {})}
+
+        def trigger():
+            run = scheduler.run_now(task_id, idempotency_key=body.get("idempotency_key"))
+            if run["status"] not in ("Queued", "awaiting_host"):
+                raise ValueError(run.get("reason") or "任务没有启动")
+            return {"id": run["id"], "status": run["status"], "queue_dispatcher": jobs.ensure_worker(),
+                    **({"delivery": run} if run["status"] == "awaiting_host" else {})}
+
+        return await asyncio.to_thread(trigger)
 
 
 def _reader_options(request: Request) -> dict:
@@ -743,22 +800,22 @@ def _register_host_routes(app: DashboardApp) -> None:
     @app.post("/api/host/deliveries/{delivery_id}/claim")
     async def claim(delivery_id: str, request: Request):
         body = await request.json()
-        return scheduler.claim_delivery(delivery_id, body.get("owner", ""), lease_seconds=body.get("lease_seconds", 120))
+        return await asyncio.to_thread(scheduler.claim_delivery, delivery_id, body.get("owner", ""), lease_seconds=body.get("lease_seconds", 120))
 
     @app.post("/api/host/deliveries/{delivery_id}/ack")
     async def ack(delivery_id: str, request: Request):
         body = await request.json()
-        return scheduler.ack_delivery(delivery_id, body.get("token", ""), body.get("receipt", {}))
+        return await asyncio.to_thread(scheduler.ack_delivery, delivery_id, body.get("token", ""), body.get("receipt", {}))
 
     @app.post("/api/host/deliveries/{delivery_id}/resolve")
     async def resolve(delivery_id: str, request: Request):
         body = await request.json()
-        return scheduler.resolve_delivery(delivery_id, receipt=body.get("receipt"), retry=body.get("retry", False), reason=body.get("reason", ""))
+        return await asyncio.to_thread(scheduler.resolve_delivery, delivery_id, receipt=body.get("receipt"), retry=body.get("retry", False), reason=body.get("reason", ""))
 
     @app.post("/api/host/deliveries/{delivery_id}/release")
     async def release(delivery_id: str, request: Request):
         body = await request.json()
-        return scheduler.release_delivery(delivery_id, body.get("token", ""), body.get("reason", ""))
+        return await asyncio.to_thread(scheduler.release_delivery, delivery_id, body.get("token", ""), body.get("reason", ""))
 
 
 def _register_unknown_route(app: DashboardApp) -> None:

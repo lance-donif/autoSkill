@@ -184,6 +184,34 @@ def _result_verdict(scope: Scope, row: dict, parent=None) -> dict:
     return cache[row["id"]]
 
 
+def _prefetch_parents(scope: Scope, rows: list[dict]) -> None:
+    parents = scope._snapshot["parents"]
+    missing = list(dict.fromkeys(row["run_id"] for row in rows if row.get("run_id") and row["run_id"] not in parents))
+    if not missing:
+        return
+    connection = scope._snapshot["connection"]
+    for group in batched(missing, 200):
+        placeholders = ",".join("?" for _ in group)
+        found = {row["id"]: dict(row) for row in connection.execute(f"SELECT * FROM runs WHERE id IN ({placeholders})", group)}
+        for identity in group:
+            parents[identity] = found.get(identity)
+
+
+def _prefetch_children(scope: Scope, rows: list[dict], connection) -> None:
+    cache = scope._snapshot["children"]
+    missing = [row for row in rows if row["id"] not in cache]
+    if not missing:
+        return
+    by_run = {row["id"]: row for row in missing}
+    grouped: dict[str, list[dict]] = {identity: [] for identity in by_run}
+    for group in batched(list(by_run), 200):
+        placeholders = ",".join("?" for _ in group)
+        for child in connection.execute(f"SELECT * FROM results WHERE run_id IN ({placeholders}) AND prerequisite=0 ORDER BY id", group):
+            grouped[child["run_id"]].append(dict(child))
+    for identity, parent in by_run.items():
+        cache[identity] = [_result_verdict(scope, child, parent) for child in grouped[identity]]
+
+
 def _children(scope: Scope, row: dict, connection) -> list[dict]:
     cache = scope._snapshot["children"]
     if row["id"] not in cache:
@@ -208,7 +236,9 @@ def _history_item(scope: Scope, entity: str, row: dict) -> dict:
     connection = scope._snapshot["connection"]
     if entity == "run":
         return run_values(row, result_states=_children(scope, row, connection), connection=connection)
-    state = task_state.result(row, connection=connection, verdict=_result_verdict(scope, row))
+    verdict = _result_verdict(scope, row)
+    parent = scope._snapshot["parents"].get(row["run_id"])
+    state = task_state.result(row, connection=connection, verdict=verdict, run_row=parent)
     return {**{key: value for key, value in row.items() if key != "detail"}, "state": state}
 
 
@@ -257,11 +287,15 @@ def _selected(scope: Scope, entity: str, *, status: str | None = None, trigger: 
         return cache[key]
     alias, source, args, order = _candidates(scope, entity, status, trigger, current_only, run_time, exclude_load)
     timeline = ",u.created_at planned_at" if entity == "result" else ""
-    rows = scope._snapshot["connection"].execute(f"SELECT {alias}.*{timeline},COALESCE(p.name,{alias}.project_id) project_name {source} ORDER BY {order}", args)
+    rows = [dict(saved) for saved in scope._snapshot["connection"].execute(
+        f"SELECT {alias}.*{timeline},COALESCE(p.name,{alias}.project_id) project_name {source} ORDER BY {order}", args)]
+    if entity == "run":
+        _prefetch_children(scope, rows, scope._snapshot["connection"])
+    else:
+        _prefetch_parents(scope, rows)
     items = []
     needs_delivery = bool(scope.state_filters.keys() & {"report", "delivery"})
-    for saved in rows:
-        row = dict(saved)
+    for row in rows:
         state = _history_item(scope, entity, row)["state"] if needs_delivery else _verdict(scope, entity, row)
         if status == "active":
             matched = state["lifecycle"] in ("pending", "active")
@@ -452,10 +486,14 @@ def _history_page(scope: Scope, entity: str, status, limit, offset, *, trigger=N
             timeline = ",u.created_at planned_at" if entity == "result" else ""
             rows = _rows(scope, f"SELECT {alias}.*{timeline},COALESCE(p.name,{alias}.project_id) project_name {source} ORDER BY {order} LIMIT ? OFFSET ?",
                          [*args, limit, offset])
-            candidates = rows if len(rows) == total else snap["connection"].execute(f"SELECT {alias}.* {source}", args)
+            candidates = rows if len(rows) == total else [dict(row) for row in snap["connection"].execute(f"SELECT {alias}.* {source}", args)]
+            if entity == "run":
+                _prefetch_children(scope, candidates, snap["connection"])
+            else:
+                _prefetch_parents(scope, candidates)
             counts = _counts([])["state_counts"]
             for row in candidates:
-                counts[_verdict(scope, entity, dict(row))["outcome"]] += 1
+                counts[_verdict(scope, entity, row)["outcome"]] += 1
         items = [_history_item(scope, entity, row) for row in rows]
         for item in items:
             item["history_status"] = history_status(item["state"])

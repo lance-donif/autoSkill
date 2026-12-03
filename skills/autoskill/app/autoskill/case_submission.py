@@ -260,8 +260,12 @@ def _resolve_depends_on(
     payload: dict,
     auth: dict,
     current: dict | None,
+    *,
+    extra_active_ids: set[str] | None = None,
 ) -> list[str]:
     active_ids = {item["id"] for item in projects.cases(project_id)}
+    if extra_active_ids:
+        active_ids.update(extra_active_ids)
     explicit_deps = "depends_on" in payload and payload["depends_on"] is not None
     if explicit_deps:
         raw_deps = payload["depends_on"]
@@ -461,6 +465,40 @@ def _ensure_requirement_records(project_id: str, case: dict) -> None:
         projects.sync_requirement_records(project_id, missing_reqs, candidate_cases=[case])
 
 
+def _allocate_case_id(project_id: str, kind: str, reserved_ids: set[str] | None = None) -> str:
+    prefix = "TC-UI-" if kind == "ui" else "TC-API-"
+    number = int(candidate_publication.next_case_id(project_id, kind).removeprefix(prefix))
+    if reserved_ids:
+        while f"{prefix}{number:03d}" in reserved_ids:
+            number += 1
+    allocated = f"{prefix}{number:03d}"
+    if reserved_ids is not None:
+        reserved_ids.add(allocated)
+    return allocated
+
+
+def _parse_optional_str(payload: dict, key: str) -> str | None:
+    if key not in payload or payload[key] is None:
+        return None
+    raw = payload[key]
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{key} 必须是非空字符串")
+    return raw.strip()
+
+
+def _validate_case_header(payload: object, *, index: int | None = None) -> tuple[str, str]:
+    prefix = f"第 {index} 条" if index is not None else ""
+    if not isinstance(payload, dict):
+        raise ValueError(f"{prefix}用例输入必须是 JSON 对象")
+    title = str(payload.get("title") or "").strip()
+    if not title:
+        raise ValueError(f"{prefix}用例缺少有效的 title")
+    kind = str(payload.get("kind") or "ui").strip().lower()
+    if kind not in ("ui", "api"):
+        raise ValueError(f"{prefix}用例 kind 只能是 ui 或 api")
+    return title, kind
+
+
 def _build_candidate_case(
     project_id: str,
     payload: dict,
@@ -470,18 +508,26 @@ def _build_candidate_case(
     update_case_id: str | None,
     update_expected: bool,
     plan_case: str | None,
+    reserved_ids: set[str] | None = None,
+    extra_active_ids: set[str] | None = None,
+    batch_auth: dict[str, str] | None = None,
 ) -> tuple[dict, dict | None, Path | None, str | None]:
-    info, config, auth = projects.get(project_id), projects.config(project_id), projects.auth(project_id)
+    info, config = projects.get(project_id), projects.config(project_id)
+    auth = {**projects.auth(project_id), **(batch_auth or {})}
     current: dict | None = None
     if update_case_id:
         current = projects.case(project_id, update_case_id)
         if current["kind"] != kind:
             raise ValueError(f"不能修改已有用例类型：{update_case_id} 是 {current['kind']}，提交为 {kind}")
         case_id = current["id"]
+        if reserved_ids is not None:
+            reserved_ids.add(case_id)
     else:
-        case_id = candidate_publication.next_case_id(project_id, kind)
+        case_id = _allocate_case_id(project_id, kind, reserved_ids)
 
-    depends_on = _resolve_depends_on(project_id, kind, case_id, payload, auth, current)
+    depends_on = _resolve_depends_on(
+        project_id, kind, case_id, payload, auth, current, extra_active_ids=extra_active_ids,
+    )
     module = str(payload["module"]).strip() if "module" in payload and payload["module"] is not None else (
         current.get("module", "") if current else ""
     )
@@ -525,9 +571,147 @@ def _build_candidate_case(
     return case, current, plan_folder_path, design_note
 
 
+def _stage_batch_entries(
+    project_id: str,
+    parsed_items: list[tuple[dict, str, str, str | None, str | None, bool]],
+) -> tuple[dict, list[dict], list[Path]]:
+    from . import plan
+
+    reserved_ids: set[str] = set()
+    seen_case_ids: set[str] = set()
+    batch_active_ids: set[str] = set()
+    candidate_auth: dict[str, str] = {}
+    built_cases: list[dict] = []
+    entries: list[dict] = []
+
+    with project_lock(project_id):
+        for item, title, kind, plan_case, update_case_id, update_expected in parsed_items:
+            case, current, plan_folder_path, design_note = _build_candidate_case(
+                project_id, item, title=title, kind=kind,
+                update_case_id=update_case_id, update_expected=update_expected, plan_case=plan_case,
+                reserved_ids=reserved_ids, extra_active_ids=batch_active_ids, batch_auth=candidate_auth,
+            )
+            case_id = case["id"]
+            if case_id in seen_case_ids:
+                raise ValueError(f"批量提交中包含重复的目标用例编号：{case_id}")
+            seen_case_ids.add(case_id)
+            batch_active_ids.add(case_id)
+            if item.get("as_login"):
+                candidate_auth["ui_case" if kind == "ui" else "api_case"] = case_id
+            built_cases.append(case)
+            entries.append({
+                "case": case,
+                "action": "update" if current is not None else "create",
+                "plan_case": plan_case,
+                "plan_folder_path": plan_folder_path,
+                "design_note": design_note,
+            })
+
+        for case in built_cases:
+            _ensure_requirement_records(project_id, case)
+
+        source = {
+            "kind": "case_submit_batch",
+            "case_ids": [case["id"] for case in built_cases],
+            "submission_id": uuid.uuid4().hex,
+        }
+        task = candidate_publication.stage(project_id, built_cases, candidate_auth, source)
+
+        plan_folders: list[Path] = []
+        for entry in entries:
+            folder = entry["plan_folder_path"]
+            if entry["plan_case"] and folder is not None:
+                plan.bind_execution(
+                    entry["plan_case"], project_id, entry["case"], None,
+                    folder=folder, candidate_id=task["id"], sync=False,
+                )
+                if folder not in plan_folders:
+                    plan_folders.append(folder)
+
+    return task, entries, plan_folders
+
+
+def submit_batch(
+    project_id: str,
+    payloads: list[dict],
+    *,
+    headed: bool | None = None,
+    wait_seconds: float | None = None,
+) -> dict:
+    """Stage multiple declarative UI/API cases in one candidate batch and validate via shared cold replay."""
+    from . import plan
+
+    started = time.monotonic()
+    if not isinstance(payloads, list) or not payloads:
+        raise ValueError("批量用例输入必须是非空 JSON 数组")
+
+    parsed_items: list[tuple[dict, str, str, str | None, str | None, bool]] = []
+    for idx, item in enumerate(payloads, start=1):
+        title, kind = _validate_case_header(item, index=idx)
+        parsed_items.append((
+            item, title, kind,
+            _parse_optional_str(item, "plan"),
+            _parse_optional_str(item, "update"),
+            bool(item.get("update_expected", False)),
+        ))
+
+    task, entries, plan_folders = _stage_batch_entries(project_id, parsed_items)
+
+    queued = candidate_publication.queue(
+        task["id"],
+        headed=headed,
+        plan_case=None,
+        plan_path=plan_folders[0] if plan_folders else None,
+    )
+    if plan_folders and not queued.get("run_ids"):
+        for folder in plan_folders:
+            plan.sync(quiet=True, folder=folder)
+
+    pub = queued.get("publication") or {}
+    runs_out: list[dict] | None = None
+    timed_out = False
+    if wait_seconds is not None and queued.get("run_ids"):
+        runs_out, final_pub, timed_out = _wait_runs(queued["run_ids"], wait_seconds)
+        if final_pub is not None:
+            pub = final_pub
+
+    case_summaries = [
+        {
+            "case_id": entry["case"]["id"],
+            "action": entry["action"],
+            "revision": entry["case"]["revision"],
+            "plan": entry["plan_case"],
+            **({"plan_error": entry["design_note"]} if entry["design_note"] else {}),
+        }
+        for entry in entries
+    ]
+
+    receipt: dict = {
+        "candidate_id": task["id"],
+        "case_ids": [item["case_id"] for item in case_summaries],
+        "cases": case_summaries,
+        "run_id": queued.get("run_id"),
+        "run_ids": list(queued.get("run_ids") or []),
+        "status": pub.get("status", "pending"),
+        "published_ids": list(pub.get("published_ids") or []),
+        "unpublished": dict(pub.get("unpublished") or {}),
+    }
+    if runs_out is not None:
+        receipt["runs"] = runs_out
+    if timed_out:
+        receipt["timed_out"] = True
+
+    runtime_log.info(
+        "task", "case.submit_batch", project_id=project_id, ms=runtime_log.elapsed_ms(started),
+        status=receipt["status"],
+        meta={"case_ids": receipt["case_ids"], "count": len(entries), "run_ids": receipt["run_ids"]},
+    )
+    return receipt
+
+
 def submit(
     project_id: str,
-    payload: dict,
+    payload: dict | list[dict],
     *,
     plan_case: str | None = None,
     update_case_id: str | None = None,
@@ -535,18 +719,19 @@ def submit(
     headed: bool | None = None,
     wait_seconds: float | None = None,
 ) -> dict:
-    """Build a declarative UI/API case, stage it, and validate via cold replay before publication."""
+    """Build one or a batch of declarative UI/API cases, stage, and validate via cold replay before publication."""
     from . import plan
 
+    if isinstance(payload, list):
+        if plan_case or update_case_id or update_expected:
+            raise ValueError(
+                "批量提交 JSON 数组时不能在顶层指定 --plan / --update / --update-expected，"
+                "请在数组内每条用例对象中分别设置 \"plan\"、\"update\" 或 \"update_expected\""
+            )
+        return submit_batch(project_id, payload, headed=headed, wait_seconds=wait_seconds)
+
     started = time.monotonic()
-    if not isinstance(payload, dict):
-        raise ValueError("用例输入必须是 JSON 对象")
-    title = str(payload.get("title") or "").strip()
-    if not title:
-        raise ValueError("用例缺少有效的 title")
-    kind = str(payload.get("kind") or "ui").strip().lower()
-    if kind not in ("ui", "api"):
-        raise ValueError("用例 kind 只能是 ui 或 api")
+    title, kind = _validate_case_header(payload)
 
     with project_lock(project_id):
         case, current, plan_folder_path, design_note = _build_candidate_case(

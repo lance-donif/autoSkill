@@ -8,8 +8,10 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import uuid
+from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
@@ -21,6 +23,38 @@ from .replay import ir
 
 # The adapter signals dispatch after preflight and any inline prerequisite, just before the target action.
 on_target_start = ContextVar("on_target_start", default=None)
+_stamp_cache: ContextVar[dict[Path, tuple] | None] = ContextVar("execution_inputs_stamp_cache", default=None)
+_cache_lock = threading.RLock()
+_SOURCE_OBJECT_LIMIT = 4096
+_EVIDENCE_CACHE_LIMIT = 1024
+_source_object_cache: dict[Path, tuple[tuple, bool]] = {}
+_evidence_cache: dict[str, tuple[tuple[tuple, ...], bool]] = {}
+
+
+@contextmanager
+def stamp_scope(stamps: dict[Path, tuple] | None = None):
+    """Memoize file metadata within one read-only projection so shared objects are stat'd once."""
+    if _stamp_cache.get() is not None:
+        yield _stamp_cache.get()
+        return
+    table: dict[Path, tuple] = {} if stamps is None else stamps
+    token = _stamp_cache.set(table)
+    try:
+        yield table
+    finally:
+        _stamp_cache.reset(token)
+
+
+def cached_file_stamp(file: Path) -> tuple:
+    """Read file metadata once per active read projection, or directly when outside one."""
+    table = _stamp_cache.get()
+    if table is None:
+        return file_changes.file_stamp(file)
+    stamp = table.get(file)
+    if stamp is None:
+        stamp = file_changes.file_stamp(file)
+        table[file] = stamp
+    return stamp
 
 
 class MissingVariablesError(ValueError):
@@ -591,21 +625,34 @@ def _read_bytes(file: Path, observe, *, within: Path | None = None) -> bytes:
     return file.read_bytes()
 
 
-def _source_matches(file: Path, reference: dict, cache: dict | None) -> bool:
+def _source_matches(file: Path, reference: dict, cache: dict | None, *, stamp: tuple | None = None) -> bool:
     """Reuse a content check only while the observed object and expected bytes still match."""
-    stamp = file_changes.file_stamp(file) if cache is not None else ()
-    can_share = cache is not None and file_changes.reusable(stamp)
+    observed = stamp if isinstance(stamp, tuple) else cached_file_stamp(file)
+    can_share = file_changes.reusable(observed)
     if can_share:
-        key = (stamp, reference["sha256"], reference["size"])
-        saved = cache.get(file)
+        key = (observed, reference["sha256"], reference["size"])
+        if cache is not None:
+            saved = cache.get(file)
+            if saved is not None and saved[0] == key:
+                return saved[1]
+        with _cache_lock:
+            saved = _source_object_cache.get(file)
         if saved is not None and saved[0] == key:
+            if cache is not None:
+                cache[file] = saved
             return saved[1]
     data = file.read_bytes()
     valid = len(data) == reference["size"] and hashlib.sha256(data).hexdigest() == reference["sha256"]
     if can_share:
-        if file_changes.file_stamp(file) != stamp:
+        if file_changes.file_stamp(file) != observed:
             return False
-        cache[file] = (key, valid)
+        entry = (key, valid)
+        if cache is not None:
+            cache[file] = entry
+        with _cache_lock:
+            if len(_source_object_cache) >= _SOURCE_OBJECT_LIMIT and file not in _source_object_cache:
+                del _source_object_cache[next(iter(_source_object_cache))]
+            _source_object_cache[file] = entry
     return valid
 
 
@@ -618,11 +665,11 @@ def load(run: dict, *, check_engine: bool = False, _observe=None, _source_checks
         chosen = json.loads(run["case_ids"]) if isinstance(run.get("case_ids"), str) else run.get("case_ids")
         if chosen is not None and chosen != manifest["selected"]:
             raise ValueError("运行选择的用例与冻结输入不一致")
+        objects = _folder() / "objects"
         for ref in manifest["sources"]["files"].values():
-            file = _folder() / "objects" / ref["sha256"]
-            if _observe is not None:
-                _observe(file)
-            if not _source_matches(file, ref, _source_checks):
+            file = objects / ref["sha256"]
+            stamp = _observe(file) if _observe is not None else None
+            if not _source_matches(file, ref, _source_checks, stamp=stamp if isinstance(stamp, tuple) else None):
                 raise ValueError("执行来源证据已损坏")
         if check_engine:
             current = engine_identity(run["engine"], any(case["kind"] == "ui" for case in manifest["cases"].values()))
@@ -669,8 +716,10 @@ class ReplayEvidence:
 
         def observe(file):
             stamp = observe_inputs(file) if observe_inputs is not None else None
+            observed = stamp if isinstance(stamp, tuple) else cached_file_stamp(file)
             if self._share_inputs:
-                self._share_inputs = file_changes.reusable(stamp if isinstance(stamp, tuple) else file_changes.file_stamp(file))
+                self._share_inputs = file_changes.reusable(observed)
+            return observed
 
         self.manifest = load(self.run, _observe=observe, _source_checks=source_checks)
 
@@ -776,12 +825,55 @@ class ReplayEvidence:
             return False
 
 
+def _evidence_key(root: Path, run: dict, result: dict, case: dict | None) -> str:
+    detail = json.loads(result["detail"]) if isinstance(result.get("detail"), str) else result.get("detail")
+    scope = [run.get(field) for field in ("id", "project_id", "input_manifest", "input_hash", "case_ids")]
+    row = {field: result.get(field) for field in ("id", "run_id", "case_id", "status", "case_content_hash", "input_hash")}
+    row["detail"] = detail
+    return content_hash([str(root), scope, row, content_hash(case) if case is not None else None])
+
+
 def result_evidence(run: dict, result: dict, case: dict | None = None, *, observe=None, source_checks: dict | None = None) -> bool:
     """Verify one retained result and all of its evidence from disk."""
     try:
         if result.get("run_id") != run["id"] or not result.get("input_hash") or result["input_hash"] != run["input_hash"]:
             return False
-        return ReplayEvidence(run, observe_inputs=observe, observe_receipt=observe, source_checks=source_checks).result(result, case, _fresh=True)
+        root = paths.workspace()
+        key = _evidence_key(root, run, result, case)
+        with _cache_lock:
+            cached = _evidence_cache.get(key)
+        if cached is not None:
+            signature, valid = cached
+            matched = True
+            for expected in signature:
+                path = Path(expected[0])
+                observed = observe(path) if observe is not None else None
+                current = observed if isinstance(observed, tuple) else cached_file_stamp(path)
+                if current != expected:
+                    matched = False
+                    break
+            if matched:
+                return valid
+        mapping = root / "data-root.json"
+        observed_stamps: dict[Path, tuple] = {}
+
+        def record(file: Path) -> tuple:
+            if file not in observed_stamps:
+                outer = observe(file) if observe is not None else None
+                observed_stamps[file] = outer if isinstance(outer, tuple) else cached_file_stamp(file)
+            return observed_stamps[file]
+
+        record(mapping)
+        valid = ReplayEvidence(run, observe_inputs=record, observe_receipt=record, source_checks=source_checks).result(result, case, _fresh=True)
+        signature = tuple(observed_stamps.values())
+        if (valid and len(signature) <= 128
+                and all(len(stamp) == 2 or file_changes.reusable(stamp) for stamp in signature)
+                and all(file_changes.file_stamp(file) == stamp for file, stamp in observed_stamps.items())):
+            with _cache_lock:
+                if len(_evidence_cache) >= _EVIDENCE_CACHE_LIMIT and key not in _evidence_cache:
+                    del _evidence_cache[next(iter(_evidence_cache))]
+                _evidence_cache[key] = (signature, True)
+        return valid
     except (ValueError, KeyError, OSError, TypeError):
         return False
 

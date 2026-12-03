@@ -296,8 +296,16 @@ def _dispatch_case(args) -> tuple[dict, int]:
     from . import case_submission
 
     payload = _input_json(args)
-    if not isinstance(payload, dict):
-        raise ValueError("用例输入必须是 JSON 对象")
+    if isinstance(payload, list):
+        if not payload:
+            raise ValueError("批量用例输入必须是非空 JSON 数组")
+        if args.plan or args.update_case_id or args.update_expected:
+            raise ValueError(
+                "批量提交 JSON 数组时不能使用顶层 --plan / --update / --update-expected，"
+                "请在数组内每条用例对象中分别设置 \"plan\"、\"update\" 或 \"update_expected\""
+            )
+    elif not isinstance(payload, dict):
+        raise ValueError("用例输入必须是 JSON 对象或非空 JSON 数组")
     headed = False if getattr(args, "headless", False) else (True if getattr(args, "headed", False) else None)
     result = case_submission.submit(
         args.project,
@@ -614,23 +622,28 @@ def _wait_for_run(run_id: str, deadline: float) -> tuple[dict, bool]:
     from . import candidate_publication, runner
 
     last_recover = time.monotonic()
+    finished_since: float | None = None
     recovered_on_finish = False
     while True:
         run = db.one("SELECT * FROM runs WHERE id = ?", (run_id,))
         if not run:
             raise ValueError("运行不存在")
+        now = time.monotonic()
         prompt_recover = False
         if run["status"] in db.FINISHED:
             receipt = candidate_publication.receipt(run_id)
             if receipt is None or receipt.get("complete"):
                 return run, False
-            if not recovered_on_finish:
+            # Give the worker a short grace window to finish complete_run + plan.sync before recovering.
+            if finished_since is None:
+                finished_since = now
+            elif not recovered_on_finish and now - finished_since >= 1.5:
                 prompt_recover = True
                 recovered_on_finish = True
-        now = time.monotonic()
         if now >= deadline:
             return run, True
-        if prompt_recover or now - last_recover >= 5.0:
+        in_finish_grace = finished_since is not None and now - finished_since < 1.5
+        if prompt_recover or (not in_finish_grace and now - last_recover >= 5.0):
             runner.recover_runs()
             last_recover = now
             if prompt_recover:

@@ -40,6 +40,8 @@ description: 在 DSH/AI 对话中一次完成黑盒测试与回归维护：识�
 autoskill case submit <项目> --file - --plan TC-001 [--update <用例ID>] [--update-expected] --wait
 ```
 
+- **批量一次提交**：同一页面或同批新设计/更新的多条 UI 用例，优先合并为一个 JSON 数组（每项自带 `"plan"` / `"update"` / `"update_expected"` 字段，不要传顶层 `--plan`/`--update`）一次 `autoskill case submit <项目> --file - --wait` 提交，共享单次冷启 Playwright 会话与一次表回填，避免逐条重复冷启。
+- **不重复全量重跑**：本任务全部用例已通过 `case submit --wait` 冷启回放并入库后，**不要再执行冗余的第二次全量 `autoskill run`**，直接进入回写专属记忆与交付。
 - **预期保护**：定位器、路径或新增上下游步骤可直接 `--update <用例ID>` 并经冷启回放自动入库。若实际结果与原预期冲突，**仅需求或代码明确改规则时才加 `--update-expected`**；否则保留 Fail 记为 Bug，**绝不修改预期迎合代码报错**，绝不把真 Bug 改绿。
 - **HAR 抓包录制**：需捕获网络流量自动生成接口用例或 `--reuse` 沿用已有页面状态时，保留 `autoskill record start <项目> [--reuse <前置ID>]` → `browser`/`browser batch`/`check` → `autoskill record stop --title <标题> --subproject <模块> --plan <行号> --wait`（未带 `--wait` 用 `run-status <run_id> --brief --wait`）。以 `published_ids` 为入库事实。
 

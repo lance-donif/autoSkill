@@ -443,6 +443,191 @@ class CaseSubmissionTests(unittest.TestCase):
         self.assertEqual((out_code, out), (0, sentinel))
         mock_resolve.assert_called_once()
 
+    def test_batch_ui_submission_stages_one_candidate_and_one_run(self):
+        plan_file = self.folder / "batch-plan.json"
+        plan_file.write_text(
+            json.dumps(
+                [
+                    {
+                        "id": "TC-001",
+                        "module": "演示页",
+                        "title": "校验页面标题",
+                        "type": "页面",
+                        "priority": "P0",
+                        "preconditions": "服务已启动",
+                        "steps": "1. 打开演示页",
+                        "expected": "1. 展示标题 Demo Page",
+                    },
+                    {
+                        "id": "TC-002",
+                        "module": "演示页",
+                        "title": "点击按钮更新数量",
+                        "type": "页面",
+                        "priority": "P0",
+                        "preconditions": "服务已启动",
+                        "steps": "1. 打开演示页并点击 Go 按钮",
+                        "expected": "1. 提示文本变为 5 items",
+                    },
+                ],
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        plan.write(self.project, str(plan_file))
+
+        batch_payload = [
+            {
+                "plan": "TC-001",
+                "title": "校验页面标题",
+                "kind": "ui",
+                "module": "演示页",
+                "start_url": "/page",
+                "assertions": [{"assertion": "text", "target": "testid=heading", "expected": "Demo Page"}],
+            },
+            {
+                "plan": "TC-002",
+                "title": "点击按钮更新数量",
+                "kind": "ui",
+                "module": "演示页",
+                "start_url": "/page",
+                "actions": [{"action": "click", "target": "button=Go"}],
+                "assertions": [{"assertion": "contains", "target": "testid=total", "expected": "5 items"}],
+            },
+        ]
+        with patch("autoskill.server.jobs.ensure_worker", return_value={"status": "fixture-queued"}):
+            receipt = case_submission.submit_batch(self.project, batch_payload)
+
+        self.assertEqual(receipt["case_ids"], ["TC-UI-001", "TC-UI-002"])
+        self.assertEqual(len(receipt["run_ids"]), 1)
+        self.assertEqual(receipt["run_id"], receipt["run_ids"][0])
+        self.assertEqual(
+            [(item["case_id"], item["action"], item["plan"]) for item in receipt["cases"]],
+            [("TC-UI-001", "create", "TC-001"), ("TC-UI-002", "create", "TC-002")],
+        )
+        staged = candidate_publication.read(receipt["candidate_id"])["cases"]
+        self.assertEqual([c["id"] for c in staged], ["TC-UI-001", "TC-UI-002"])
+        self.assertEqual(staged[0]["extensions"]["test_case_document"]["source"]["case_id"], "TC-001")
+        self.assertEqual(staged[1]["extensions"]["test_case_document"]["source"]["case_id"], "TC-002")
+
+    def test_batch_per_item_update_and_oracle_guard(self):
+        existing = builder.api_case(
+            "TC-API-010",
+            "原有接口用例",
+            "GET",
+            "/api/items",
+            {"status": 200, "json_equals": {"/ok": True, "/count": 5}},
+        )
+        existing["extensions"]["execution"] = {"api_only": True}
+        projects.save_cases(self.project, [existing])
+
+        blocked_batch = [
+            {
+                "title": "新建接口用例",
+                "kind": "api",
+                "method": "GET",
+                "path": "/api/items",
+                "assertions": {"status": 200, "json_equals": {"/ok": True}},
+            },
+            {
+                "update": "TC-API-010",
+                "title": "原有接口用例",
+                "kind": "api",
+                "method": "GET",
+                "path": "/api/items",
+                "assertions": {"status": 200, "json_equals": {"/ok": True, "/count": 99}},
+            },
+        ]
+        with self.assertRaisesRegex(ValueError, "--update-expected"):
+            case_submission.submit(self.project, blocked_batch)
+
+        allowed_batch = [
+            blocked_batch[0],
+            {**blocked_batch[1], "update_expected": True},
+        ]
+        with patch("autoskill.server.jobs.ensure_worker", return_value={"status": "fixture-queued"}):
+            receipt = case_submission.submit(self.project, allowed_batch)
+
+        self.assertEqual(receipt["case_ids"], ["TC-API-011", "TC-API-010"])
+        self.assertEqual(
+            [(item["case_id"], item["action"], item["revision"]) for item in receipt["cases"]],
+            [("TC-API-011", "create", 1), ("TC-API-010", "update", 2)],
+        )
+        self.assertEqual(len(receipt["run_ids"]), 1)
+
+    def test_batch_partial_pass_publishes_only_passing_subset(self):
+        batch_payload = [
+            {
+                "title": "通过的接口用例",
+                "kind": "api",
+                "method": "GET",
+                "path": "/api/items",
+                "assertions": {"status": 200, "json_equals": {"/ok": True, "/count": 5}},
+            },
+            {
+                "title": "失败的接口用例",
+                "kind": "api",
+                "method": "GET",
+                "path": "/api/items",
+                "assertions": {"status": 200, "json_equals": {"/ok": True, "/count": 999}},
+            },
+        ]
+        with patch("autoskill.server.jobs.ensure_worker", return_value={"status": "fixture-queued"}):
+            receipt = case_submission.submit(self.project, batch_payload)
+
+        self.assertEqual(len(receipt["run_ids"]), 1)
+        completed = self._run_queued(receipt)
+        self.assertEqual(completed[0]["status"], "Fail")
+        pub = candidate_publication.receipt(receipt["run_id"])
+        self.assertTrue(pub["complete"])
+        self.assertEqual(pub["published_ids"], ["TC-API-001"])
+        self.assertIn("TC-API-002", pub["unpublished"])
+        self.assertEqual([c["id"] for c in projects.cases(self.project)], ["TC-API-001"])
+
+    def test_cli_case_submit_batch_and_forbids_top_level_plan_or_update(self):
+        batch_file = self.folder / "cases-batch.json"
+        batch_file.write_text(
+            json.dumps(
+                [
+                    {
+                        "title": "CLI 批量一",
+                        "kind": "api",
+                        "method": "GET",
+                        "path": "/api/items",
+                        "assertions": {"status": 200, "json_equals": {"/ok": True}},
+                    },
+                    {
+                        "title": "CLI 批量二",
+                        "kind": "api",
+                        "method": "GET",
+                        "path": "/api/items",
+                        "assertions": {"status": 200, "json_equals": {"/count": 5}},
+                    },
+                ],
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        for bad_flags in (["--plan", "TC-001"], ["--update", "TC-API-001"], ["--update-expected"]):
+            with self.subTest(bad_flags=bad_flags):
+                bad_args = cli.parser().parse_args(
+                    ["case", "submit", self.project, "--file", str(batch_file), *bad_flags]
+                )
+                with self.assertRaisesRegex(ValueError, '"plan"'):
+                    cli.dispatch(bad_args)
+
+        empty_file = self.folder / "empty-batch.json"
+        empty_file.write_text("[]", encoding="utf-8")
+        empty_args = cli.parser().parse_args(["case", "submit", self.project, "--file", str(empty_file)])
+        with self.assertRaisesRegex(ValueError, "非空 JSON 数组"):
+            cli.dispatch(empty_args)
+
+        ok_args = cli.parser().parse_args(["case", "submit", self.project, "--file", str(batch_file), "--headless"])
+        with patch("autoskill.server.jobs.ensure_worker", return_value={"status": "fixture-queued"}):
+            result, code = cli.dispatch(ok_args)
+        self.assertEqual(code, 0)
+        self.assertEqual(result["case_ids"], ["TC-API-001", "TC-API-002"])
+        self.assertEqual(len(result["run_ids"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

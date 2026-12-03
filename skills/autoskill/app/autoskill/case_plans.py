@@ -6,11 +6,16 @@ import copy
 import hashlib
 import json
 import shutil
+import threading
 import uuid
 from pathlib import Path
 
-from . import case_document, db, domain, execution_inputs, paths, plan, plan_execution, projects, reporting, runner, task_context, task_report_data, task_workbook
+from . import case_document, db, domain, execution_inputs, file_changes, paths, plan, plan_execution, projects, reporting, runner, task_context, task_report_data, task_state, task_workbook
 from .locking import named_lock, project_lock
+
+_view_cache_lock = threading.RLock()
+_VIEW_CACHE_LIMIT = 64
+_view_cache: dict[tuple[str, str, str], tuple[tuple, tuple[tuple, ...], dict]] = {}
 
 EDITABLE = {"id", "module", "title", "type", "priority", "preconditions", "steps", "expected", "description", "author", "remarks", "requirement_ids", "source", "business_path", "prefix"}
 BUSINESS = ("id", "module", "title", "type", "preconditions", "steps", "expected", "description", "requirement_ids")
@@ -160,11 +165,54 @@ def _view(project_id: str, session: str, folder: Path) -> dict:
             "folder": str(folder), "note": "设计表不是可执行用例；执行字段只显示所关联用例的真实证据。设计改变后旧通过不会迁入新设计。"}
 
 
+def _plan_watch_files(project_id: str, folder: Path, workbook: Path, exists: bool) -> list[Path]:
+    project_dir = projects.path(project_id)
+    files = [
+        paths.workspace() / "data-root.json",
+        paths.workspace() / ".local" / "case-plans" / "registered.json",
+        workbook,
+        folder / "design.json",
+        folder / "execution-bindings.json",
+        folder / "delivery-head.json",
+        project_dir / "analysis" / "requirements.json",
+        project_dir / "domain" / "HEAD.json",
+    ]
+    history_dir = folder / "history"
+    if history_dir.is_dir():
+        files.extend(sorted(history_dir.glob("*/snapshot.json")))
+    if not exists:
+        files.append(paths.case_skill() / workbook.name)
+    return files
+
+
 def get(project_id: str, session: str = "") -> dict:
-    selected, sessions = plan_execution.registered(project_id, session)
-    actual_session = selected["session"] if selected else session
-    with _selected(project_id, actual_session) as folder:
-        return {**_view(project_id, actual_session, folder), **plan_execution.describe(), "sessions": sessions}
+    with task_state.projection():
+        workspace = paths.workspace()
+        cache_key = (str(workspace), project_id, session)
+        db_stamp = db.change_stamp(workspace)
+        with _view_cache_lock:
+            cached = _view_cache.get(cache_key)
+        if cached is not None and cached[0] == db_stamp and task_state.stamps_unchanged(cached[1]):
+            return copy.deepcopy(cached[2])
+        selected, sessions = plan_execution.registered(project_id, session)
+        actual_session = selected["session"] if selected else session
+        with _selected(project_id, actual_session) as folder:
+            result = {**_view(project_id, actual_session, folder), **plan_execution.describe(), "sessions": sessions}
+            watch_files = _plan_watch_files(project_id, folder, plan._file(), bool(result.get("exists")))
+        observed = dict(task_state._projection.get()["stamps"])
+        for file in watch_files:
+            if file not in observed:
+                observed[file] = execution_inputs.cached_file_stamp(file)
+        signature = tuple(observed.values())
+        if (len(signature) <= 256
+                and db.change_stamp(workspace) == db_stamp
+                and all(len(stamp) == 2 or file_changes.reusable(stamp) for stamp in signature)
+                and task_state.stamps_unchanged(signature, fresh=True)):
+            with _view_cache_lock:
+                if len(_view_cache) >= _VIEW_CACHE_LIMIT and cache_key not in _view_cache:
+                    del _view_cache[next(iter(_view_cache))]
+                _view_cache[cache_key] = (db_stamp, signature, copy.deepcopy(result))
+        return result
 
 
 def _check(folder: Path, revision: str | None) -> dict:

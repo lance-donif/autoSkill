@@ -111,67 +111,71 @@ def report_view(run: dict) -> dict:
     return task_reports.peek("run_" + run["id"])
 
 
+def _create_runs(body: dict) -> dict:
+    engine = body.get("engine", "playwright")
+    items = body.get("items") or [{
+        "project_id": body.get("project_id"),
+        "case_ids": body.get("case_ids"),
+        "environment_id": body.get("environment_id"),
+        "account_id": body.get("account_id"),
+        "inputs": body.get("inputs"),
+    }]
+    batch = db.new_id("batch") if len(items) > 1 else None
+    created, skipped = [], []
+    first_error: ValueError | None = None
+    for item in items:
+        try:
+            created.append(runner.create(
+                item["project_id"],
+                item.get("case_ids") or None,
+                engine,
+                batch_id=batch,
+                headed=body.get("headed"),
+                environment_id=item.get("environment_id") or None,
+                account_id=item.get("account_id") or None,
+                inputs=item.get("inputs"),
+                strict_variables=True,
+            ))
+        except execution_inputs.MissingVariablesError as error:
+            if first_error is None:
+                first_error = error
+            skipped.append({
+                "project_id": item.get("project_id"),
+                "reason": str(error),
+                "code": error.code,
+                "missing_variables": error.missing_variables,
+                "by_case": error.by_case,
+            })
+        except ValueError as error:
+            if first_error is None:
+                first_error = error
+            skipped.append({"project_id": item.get("project_id"), "reason": str(error)})
+    if not created:
+        if first_error is not None:
+            raise first_error
+        raise ValueError("没有可运行的用例")
+    return {
+        "batch_id": batch,
+        "runs": [{
+            "id": r["id"],
+            "project_id": r["project_id"],
+            "total": r["total"],
+            "environment_id": r.get("environment_id", ""),
+            "environment_name": r.get("environment_name", ""),
+            "account_id": r.get("account_id", ""),
+            "account_label": r.get("account_label", ""),
+        } for r in created],
+        "skipped": skipped,
+    }
+
+
 def _register_run_creation_route(app: DashboardApp) -> None:
     """Register run creation route in their original order."""
     @app.post("/api/runs")
     async def start_runs(request: Request):
         """Queue runs: one project, or a batch across projects. Each item is {project_id, case_ids?, environment_id?, account_id?, inputs?}."""
         body = await request.json()
-        engine = body.get("engine", "playwright")
-        items = body.get("items") or [{
-            "project_id": body.get("project_id"),
-            "case_ids": body.get("case_ids"),
-            "environment_id": body.get("environment_id"),
-            "account_id": body.get("account_id"),
-            "inputs": body.get("inputs"),
-        }]
-        batch = db.new_id("batch") if len(items) > 1 else None
-        created, skipped = [], []
-        first_error: ValueError | None = None
-        for item in items:
-            try:
-                created.append(runner.create(
-                    item["project_id"],
-                    item.get("case_ids") or None,
-                    engine,
-                    batch_id=batch,
-                    headed=body.get("headed"),
-                    environment_id=item.get("environment_id") or None,
-                    account_id=item.get("account_id") or None,
-                    inputs=item.get("inputs"),
-                    strict_variables=True,
-                ))
-            except execution_inputs.MissingVariablesError as error:
-                if first_error is None:
-                    first_error = error
-                skipped.append({
-                    "project_id": item.get("project_id"),
-                    "reason": str(error),
-                    "code": error.code,
-                    "missing_variables": error.missing_variables,
-                    "by_case": error.by_case,
-                })
-            except ValueError as error:
-                if first_error is None:
-                    first_error = error
-                skipped.append({"project_id": item.get("project_id"), "reason": str(error)})
-        if not created:
-            if first_error is not None:
-                raise first_error
-            raise ValueError("没有可运行的用例")
-        return {
-            "batch_id": batch,
-            "runs": [{
-                "id": r["id"],
-                "project_id": r["project_id"],
-                "total": r["total"],
-                "environment_id": r.get("environment_id", ""),
-                "environment_name": r.get("environment_name", ""),
-                "account_id": r.get("account_id", ""),
-                "account_label": r.get("account_label", ""),
-            } for r in created],
-            "skipped": skipped,
-        }
+        return await asyncio.to_thread(_create_runs, body)
 
 
 def _rerun_case_ids(run: dict, body: dict) -> list[str]:
@@ -219,38 +223,42 @@ def _register_run_detail_routes(app: DashboardApp) -> None:
         body = await request.json()
         if not isinstance(body, dict):
             raise ValueError("重新运行参数必须是对象")
-        run = db.one("SELECT * FROM runs WHERE id = ?", (run_id,))
-        if not run:
-            raise HTTPException(404, "运行不存在")
-        if run.get("family") not in (None, "replay", "load"):
-            raise ValueError("该运行类型已移除")
-        if run.get("trigger") == "workflow":
-            raise ValueError("这次运行属于原测试任务，请回到该任务或在 DSH 对话中继续诊断与验证；本次记录会保留")
-        case_ids = _rerun_case_ids(run, body)
-        from .. import candidate_publication, execution_inputs
 
-        publication = candidate_publication.receipt(run_id)
-        if publication:
-            candidate = candidate_publication.read(publication["candidate_id"])
-            batch = next(item for item in candidate["batches"] if item["id"] == publication["batch_id"])
-            manifest = execution_inputs.load(run)
-            queued = await asyncio.to_thread(candidate_publication.queue, publication["candidate_id"], case_ids=case_ids,
-                                              engine=body.get("engine") or run["engine"], inputs=manifest.get("inputs"),
-                                              api_only=manifest.get("api_only", False), repetitions=batch["repetitions"],
-                                              headed=body.get("headed"), session_id=run.get("session_id"), plan_path=run.get("plan_path"))
-            first = db.one("SELECT total FROM runs WHERE id = ?", (queued["run_id"],)) if queued["run_id"] else None
-            return {**queued, "id": queued["run_id"], "total": first["total"] if first else 0, "dropped": 0}
-        active = {c["id"] for c in projects.cases(run["project_id"])}
-        kept = [c for c in case_ids if c in active]
-        if not kept:
-            raise ValueError("这些用例已被归档，无法重新运行")
-        manifest = await asyncio.to_thread(execution_inputs.load, run) if run.get("input_manifest") else {}
-        created = await asyncio.to_thread(runner.create, run["project_id"], kept, body.get("engine") or run["engine"],
-                                          headed=body.get("headed"), session_id=run["session_id"], plan_path=run.get("plan_path"),
-                                          inputs=manifest.get("inputs"), api_only=manifest.get("api_only", False),
-                                          environment_id=run.get("environment_id") or None,
-                                          account_id=run.get("account_id") or None)
-        return {"id": created["id"], "total": created["total"], "dropped": len(case_ids) - len(kept)}
+        def run_again() -> dict:
+            run = db.one("SELECT * FROM runs WHERE id = ?", (run_id,))
+            if not run:
+                raise HTTPException(404, "运行不存在")
+            if run.get("family") not in (None, "replay", "load"):
+                raise ValueError("该运行类型已移除")
+            if run.get("trigger") == "workflow":
+                raise ValueError("这次运行属于原测试任务，请回到该任务或在 DSH 对话中继续诊断与验证；本次记录会保留")
+            case_ids = _rerun_case_ids(run, body)
+            from .. import candidate_publication, execution_inputs
+
+            publication = candidate_publication.receipt(run_id)
+            if publication:
+                candidate = candidate_publication.read(publication["candidate_id"])
+                batch = next(item for item in candidate["batches"] if item["id"] == publication["batch_id"])
+                manifest = execution_inputs.load(run)
+                queued = candidate_publication.queue(publication["candidate_id"], case_ids=case_ids,
+                                                     engine=body.get("engine") or run["engine"], inputs=manifest.get("inputs"),
+                                                     api_only=manifest.get("api_only", False), repetitions=batch["repetitions"],
+                                                     headed=body.get("headed"), session_id=run.get("session_id"), plan_path=run.get("plan_path"))
+                first = db.one("SELECT total FROM runs WHERE id = ?", (queued["run_id"],)) if queued["run_id"] else None
+                return {**queued, "id": queued["run_id"], "total": first["total"] if first else 0, "dropped": 0}
+            active = {c["id"] for c in projects.cases(run["project_id"])}
+            kept = [c for c in case_ids if c in active]
+            if not kept:
+                raise ValueError("这些用例已被归档，无法重新运行")
+            manifest = execution_inputs.load(run) if run.get("input_manifest") else {}
+            created = runner.create(run["project_id"], kept, body.get("engine") or run["engine"],
+                                    headed=body.get("headed"), session_id=run["session_id"], plan_path=run.get("plan_path"),
+                                    inputs=manifest.get("inputs"), api_only=manifest.get("api_only", False),
+                                    environment_id=run.get("environment_id") or None,
+                                    account_id=run.get("account_id") or None)
+            return {"id": created["id"], "total": created["total"], "dropped": len(case_ids) - len(kept)}
+
+        return await asyncio.to_thread(run_again)
 
     @app.get("/api/runs/{run_id}/files/{name}")
     def run_file(run_id: str, name: str):
