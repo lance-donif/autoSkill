@@ -40,6 +40,7 @@ _bind(kernel, "CreateFileW", win.HANDLE, win.LPCWSTR, win.DWORD, win.DWORD, win.
 _bind(kernel, "GetFileInformationByHandleEx", win.BOOL, win.HANDLE, ctypes.c_int, win.LPVOID, win.DWORD)
 _bind(kernel, "GetVolumeInformationByHandleW", win.BOOL, win.HANDLE, win.LPWSTR, win.DWORD, win.LPDWORD, win.LPDWORD, win.LPDWORD, win.LPWSTR, win.DWORD)
 _bind(kernel, "CloseHandle", win.BOOL, win.HANDLE)
+_bind(kernel, "PeekNamedPipe", win.BOOL, win.HANDLE, win.LPVOID, win.DWORD, win.LPDWORD, win.LPDWORD, win.LPDWORD)
 _bind(kernel, "OpenProcess", win.HANDLE, win.DWORD, win.BOOL, win.DWORD)
 _bind(kernel, "GetExitCodeProcess", win.BOOL, win.HANDLE, win.LPDWORD)
 _bind(kernel, "GetProcessTimes", win.BOOL, win.HANDLE, *(ctypes.POINTER(win.FILETIME),) * 4)

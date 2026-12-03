@@ -19,7 +19,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills/autoskill/app"))
 
-from autoskill import db, locking, maintenance, paths, runner, runtime_identity, sync_import, task_state
+from autoskill import db, locking, maintenance, paths, plan, projects, runner, runtime_identity, sync_import, task_state
 from autoskill.server.jobs import Worker
 
 
@@ -172,6 +172,13 @@ class RuntimeResources(unittest.TestCase):
         self.assertTrue(unmarked.is_dir())
 
     def test_dashboard_shuts_down_when_its_host_pipe_closes(self):
+        import httpx
+
+        project = projects.create("Host pipe workbook", "http://127.0.0.1:9")
+        design = self.root / "design.json"
+        design.write_text(json.dumps([{"id": "TC-001", "title": "Read design while host remains connected"}]), encoding="utf-8")
+        self.enterContext(patch.dict(os.environ, {"AUTOSKILL_CASE_SKILL": str(self.root / "sheet"), "AUTOSKILL_BRIDGE": "off"}))
+        plan.write(project["id"], str(design))
         with socket.socket() as port_probe:
             port_probe.bind(("127.0.0.1", 0))
             port = port_probe.getsockname()[1]
@@ -188,6 +195,13 @@ class RuntimeResources(unittest.TestCase):
                         if child.poll() is not None or time.monotonic() >= deadline:
                             self.fail("Dashboard did not listen before its host closed the pipe")
                         time.sleep(0.05)
+                with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=10) as client:
+                    # The first workbook read imports native extensions with the host pipe still open.
+                    response = client.get("/api/case-plans/" + project["id"])
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual(len(response.json()["rows"]), 1)
+                    self.assertEqual(client.get("/api/status").status_code, 200)
+                    self.assertEqual(client.get("/api/projects").status_code, 200)
                 child.stdin.close()
                 self.assertEqual(child.wait(timeout=10), 0)
                 self.assertFalse(paths.service_file().exists())

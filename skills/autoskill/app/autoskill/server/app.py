@@ -1414,7 +1414,20 @@ def serve(port: int | None = None, *, role: str | None = None, host: str | None 
     def wait_for_host() -> None:
         # A closed pipe also handles a host crash. Avoid a buffered stdin lock at interpreter exit.
         with contextlib.suppress(OSError):
-            os.read(0, 1)
+            if os.name == "nt":
+                import ctypes
+                import msvcrt
+                from ctypes import wintypes
+
+                from ..win32 import kernel
+
+                handle = msvcrt.get_osfhandle(0)
+                available = wintypes.DWORD()
+                # A blocking pipe read can deadlock native DLL initialization and new worker threads.
+                while kernel.PeekNamedPipe(handle, None, 0, None, ctypes.byref(available), None) and not available.value:
+                    time.sleep(0.25)
+            else:
+                os.read(0, 1)
         server.should_exit = True
 
     threading.Thread(target=wait_for_host, daemon=True, name="autoskill-host-lifetime").start()
