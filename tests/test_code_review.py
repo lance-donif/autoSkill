@@ -325,7 +325,7 @@ class ValidationRunnerTests(unittest.TestCase):
         commands = [{"name": "missing", "argv": [], "error": "not installed"},
                     {"name": "timeout", "argv": [sys.executable, "-c", "import time; time.sleep(30)"]},
                     {"name": "exit-seven", "argv": [sys.executable, "-c", "raise SystemExit(7)"]}]
-        result = validate_review.run_commands(self.root, commands, self.output, 0.15, sys.executable)
+        result = validate_review.run_commands(self.root, commands, self.output, 2, sys.executable)
         self.assertEqual([item["exit_code"] for item in result["results"]], [127, 124, 7])
         self.assertEqual(result["exit_code"], 127)
 

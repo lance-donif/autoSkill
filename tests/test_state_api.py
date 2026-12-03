@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
 
 from starlette.testclient import TestClient
 
-from autoskill import builder, data_refs, db, file_changes, load_testing, projects, report_locations, runner, task_report_data, task_reports, task_state
+from autoskill import builder, data_refs, db, execution_inputs, file_changes, load_testing, projects, report_locations, runner, task_report_data, task_reports, task_state
 from autoskill.server import metrics
 from autoskill.server.app import create_app
 
@@ -423,7 +423,12 @@ class StateApiTests(unittest.TestCase):
             return read(file)
 
         for url in ("/api/results", "/api/dashboard"):
-            with self.subTest(url=url), patch.object(task_state, "_checks", {}), patch.object(Path, "read_bytes", counted):
+            with (
+                self.subTest(url=url), patch.object(task_state, "_checks", {}),
+                patch.object(execution_inputs, "_evidence_cache", {}),
+                patch.object(execution_inputs, "_source_object_cache", {}),
+                patch.object(Path, "read_bytes", counted),
+            ):
                 reads.clear()
                 self.assertEqual(self.client.get(url).status_code, 200)
                 self.assertEqual(reads, cold)

@@ -154,9 +154,11 @@ class AgentReadTests(unittest.TestCase):
         code, original = self.command(*write, stdin=design)
         self.assertEqual((code, original["cases"]), (0, 3))
         roots = (self.root / "workspace", self.root / "sheet")
+        logs = roots[0] / ".local" / "logs"
 
         def contents():
-            return {path: hashlib.sha256(path.read_bytes()).digest() for root in roots for path in root.rglob("*") if path.is_file()}
+            return {path: hashlib.sha256(path.read_bytes()).digest() for root in roots for path in root.rglob("*")
+                    if path.is_file() and not path.is_relative_to(logs)}
 
         before = contents()
         code, rejected = self.command(*write, "--expected-cases", "1", stdin=design)

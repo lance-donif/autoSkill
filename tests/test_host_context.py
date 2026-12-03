@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -115,7 +116,7 @@ class HostContextTests(unittest.TestCase):
     def test_reading_an_old_database_does_not_add_schema_or_files(self):
         local = paths.workspace() / ".local"
         local.mkdir(parents=True)
-        with sqlite3.connect(local / "autoskill.db") as connection:
+        with closing(sqlite3.connect(local / "autoskill.db")) as connection, connection:
             connection.execute("CREATE TABLE existing_note(value TEXT)")
             connection.execute("INSERT INTO existing_note VALUES('preserved')")
         before = {file.name: file.read_bytes() for file in local.iterdir()}

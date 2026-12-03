@@ -92,9 +92,8 @@ export function runtimeSpec(config = {}, skillDir = SKILL_DIR) {
   const target = process.platform === 'linux' ? `linux-${process.arch}` : 'windows-x64';
   const bundled = join(skillDir, 'vendor', target, 'python', ...(process.platform === 'linux' ? ['bin', 'python3'] : ['python.exe']));
   const venv = join(skillDir, '..', '..', '.venv', ...(process.platform === 'linux' ? ['bin', 'python'] : ['Scripts', 'python.exe']));
-  const python = config.python ?? (process.platform === 'linux'
-    ? process.env.AUTOSKILL_DEV_PYTHON ?? (existsSync(bundled) ? bundled : existsSync(venv) ? venv : null)
-    : existsSync(bundled) ? bundled : process.env.AUTOSKILL_DEV_PYTHON ?? (existsSync(venv) ? venv : null));
+  const localPython = existsSync(bundled) ? bundled : process.env.AUTOSKILL_DEV_PYTHON ?? (existsSync(venv) ? venv : null);
+  const python = config.python ?? (process.platform === 'linux' ? process.env.AUTOSKILL_DEV_PYTHON ?? localPython : localPython);
   const env = { ...pythonProxyEnvironment(), PYTHONPATH: join(skillDir, 'app'), PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1',
     DO_NOT_TRACK: '1', PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1', PIP_NO_INDEX: '1', SE_OFFLINE: 'true', SE_AVOID_STATS: 'true' };
   if (python === bundled) env.PYTHONNOUSERSITE = '1';
