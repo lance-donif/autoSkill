@@ -8,7 +8,19 @@ from . import db, file_changes, projects
 from .locking import project_lock
 
 STARTER_FILES = {
-    "index.md": "# 知识库\n\n- [名词词典](glossary.md)\n- [页面路径](routes.md)\n- [系统坑点](quirks.md)\n",
+    "index.md": (
+        "# 知识库\n\n"
+        "- [业务流与上下游依赖](flows.md)\n"
+        "- [名词词典](glossary.md)\n"
+        "- [页面路径](routes.md)\n"
+        "- [系统坑点](quirks.md)\n"
+    ),
+    "flows.md": (
+        "# 业务流与上下游依赖\n\n"
+        "- 模块入口与核心页面：\n"
+        "- 上游造数 -> 下游消费链与前置用例（TC-*）：\n"
+        "- 跨项目依赖与环境/账号约定：\n"
+    ),
     "glossary.md": "# 名词词典\n",
     "routes.md": "# 页面路径\n",
     "quirks.md": "# 系统坑点\n",

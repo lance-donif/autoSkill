@@ -89,8 +89,11 @@ class AttachedPage:
         return node
 
     def act(self, locator: dict, op: str, value=None) -> None:
+        from ..replay.playwright_driver import scroll_target_into_view
+
         node = self.element(locator)
         try:
+            scroll_target_into_view(node)
             if op in ("fill", "press"):
                 getattr(node, op)(value)
             elif op == "type":

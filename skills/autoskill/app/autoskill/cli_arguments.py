@@ -106,6 +106,20 @@ def _data_commands(sub) -> None:
     exporting.add_argument("--out", "--destination", dest="destination", help="完整数据 ZIP 的保存路径；省略时在数据目录旁生成")
 
 
+def _case_commands(sub):
+    case = sub.add_parser("case", help="直接提交或安全更新声明式用例：submit").add_subparsers(dest="action", required=True)
+    submit = case.add_parser("submit", help="提交 UI/API 用例 JSON，经独立冷回放验证后自动入库或安全更新")
+    submit.add_argument("project", help="项目标识")
+    submit.add_argument("--file", required=True, help="用例 JSON 文件；- 表示标准输入")
+    submit.add_argument("--plan", help="关联当前用例表中的设计用例编号，例如 TC-003")
+    submit.add_argument("--update", dest="update_case_id", help="安全更新已有用例（递增 revision；修改业务预期需显式加 --update-expected）")
+    submit.add_argument("--update-expected", action="store_true", help="明确确认需求/业务预期已变更，允许更新断言预期（严禁用于把真 Bug 改绿）")
+    submit.add_argument("--wait", nargs="?", const=300.0, type=float, default=None,
+                        help="阻塞等待独立冷回放验证与发布完成（可选超时秒数，默认 300）")
+    submit.add_argument("--headed", action="store_true", help="显示浏览器窗口（默认就是显示）")
+    return submit
+
+
 def _delete_commands(sub) -> None:
     removal = sub.add_parser("delete", help="删除指定用例或执行记录").add_subparsers(dest="action", required=True)
     cases = removal.add_parser("case", help="删除当前用例，保留历史执行记录")
@@ -145,6 +159,7 @@ def parser(*, include_run_engines: bool = True) -> argparse.ArgumentParser:
     update.add_argument("--insecure-tls", choices=("on", "off"), help="内网自签名证书：on 表示不校验证书")
 
     _reader_commands(sub)
+    case_submit = _case_commands(sub)
     _schedule_commands(sub)
     _data_commands(sub)
     _delete_commands(sub)
@@ -180,7 +195,15 @@ def parser(*, include_run_engines: bool = True) -> argparse.ArgumentParser:
     for name in ("status", "undo", "cancel"):
         record.add_parser(name)
 
-    browser = sub.add_parser("browser", help="在录制中操作页面：open snapshot click fill select press batch …")
+    browser = sub.add_parser(
+        "browser",
+        help="在录制中操作页面：open snapshot click fill select press batch …",
+        description=(
+            "支持子命令：open, snapshot [--all], describe, click, dblclick, hover, fill, type, select, "
+            "check, uncheck, press, reload, scroll, scrollintoview, wait, get, is, screenshot, "
+            "tab, frame, shadow, context, dialog, captcha, batch"
+        ),
+    )
     browser.add_argument("args", nargs=argparse.REMAINDER)
 
     check = sub.add_parser("check", help="保存预期并检查页面实际结果")
@@ -275,6 +298,6 @@ def parser(*, include_run_engines: bool = True) -> argparse.ArgumentParser:
     marker.add_argument("status", choices=("通过", "失败", "未执行"))
     marker.add_argument("--note", default="")
     plan.add_parser("sync", help="把回放结果写回用例表")
-    for command in (login, start, run, dash):
+    for command in (login, start, run, dash, case_submit):
         command.add_argument("--headless", action="store_true", help="不显示浏览器窗口，在后台运行（默认显示最大化的窗口）")
     return top

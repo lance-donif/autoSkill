@@ -6,6 +6,7 @@ import base64
 import contextlib
 import json
 import os
+import re
 import threading
 import time
 from urllib.parse import urlsplit
@@ -214,7 +215,7 @@ def _log_http(request: Request, status: int, started: float, *, exc: Exception |
         runtime_log.warn("http", "http.4xx", req=req, status=status, ms=ms,
                          code=getattr(request.state, "error_code", None), err=getattr(request.state, "error_msg", None))
         return
-    if ms >= 2000 and path not in ("/api/events", "/api/bridge") and not path.endswith("/download"):
+    if ms >= 2000 and path not in ("/api/events", "/api/bridge", "/api/browser/raw") and not path.endswith("/download"):
         runtime_log.warn("http", "http.slow", req=req, status=status, ms=ms)
 
 
@@ -230,7 +231,7 @@ def _register_http_handlers(app: DashboardApp, port: int) -> None:
             return JSONResponse({"detail": "请求地址无效"}, status_code=400)
         if app.state.role == "dev" and request_origin[1] not in LOCAL_HOSTS:
             return JSONResponse({"detail": "仅允许本机访问"}, status_code=403)
-        if (app.state.role == "center" and request.url.path.rstrip("/") == "/api/bridge"
+        if (app.state.role == "center" and request.url.path.rstrip("/") in ("/api/bridge", "/api/browser/raw")
                 and (request_origin[1] not in LOCAL_HOSTS or request.client is None or request.client.host not in LOCAL_HOSTS)):
             return JSONResponse({"detail": "代为执行功能仅允许本机调用"}, status_code=403)
         if request.method not in ("GET", "HEAD", "OPTIONS"):
@@ -286,6 +287,72 @@ def _identity_header(request: Request, name: str) -> str | None:
         raise ValueError("会话标识的 Base64 UTF-8 编码无效") from error
 
 
+def _raw_browser_launch(headed: bool | None) -> list[str]:
+    """Build agent-browser launch flags for /api/browser/raw with an optional per-call headed override."""
+    from ..recorder import agent
+
+    launch = agent.launch_args([], browser=paths.chrome())
+    if headed is None or headed == paths.headed():
+        return launch
+    if headed:
+        return ["--headed", *launch] if "--headed" not in launch else launch
+    filtered: list[str] = []
+    skip_next = False
+    for index, item in enumerate(launch):
+        if skip_next:
+            skip_next = False
+            continue
+        if item == "--headed":
+            continue
+        if item == "--args" and index + 1 < len(launch):
+            raw_args = [line for line in launch[index + 1].splitlines() if line != "--start-maximized"]
+            filtered.extend(["--args", "\n".join(raw_args)])
+            skip_next = True
+            continue
+        filtered.append(item)
+    return filtered
+
+
+def _execute_browser_raw(body: dict, request: Request):
+    """Validate and execute one native agent-browser command for a trusted local caller."""
+    from ..recorder import agent
+    from ..recorder import session as rec_session
+
+    is_trusted = request.headers.get("x-autoskill-bridge") == "1" or request.headers.get("x-autoskill-host") == "dsh"
+    if not is_trusted or request.headers.get("origin"):
+        raise HTTPException(403, "只接受本地受信任宿主或命令行的请求")
+    if not isinstance(body, dict):
+        raise ValueError("请求体必须是 JSON 对象")
+    args = body.get("args")
+    if not isinstance(args, list) or not args or not all(isinstance(a, str) for a in args) or not args[0]:
+        raise ValueError("args 必须是非空字符串数组")
+    if args[0] in rec_session.DENIED or any(a.split("=")[0] in rec_session.DENIED_FLAGS for a in args):
+        raise ValueError(f"不允许通过 raw 接口执行 {args[0]} 或受限参数")
+    raw_session = body.get("session")
+    if raw_session is None:
+        browser_session = rec_session.session_name()
+    elif isinstance(raw_session, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", raw_session):
+        browser_session = raw_session
+    else:
+        raise ValueError("session 名称无效")
+    stdin_text = body.get("stdin")
+    if stdin_text is not None and not isinstance(stdin_text, str):
+        raise ValueError("stdin 必须是字符串")
+    headed = body.get("headed")
+    if headed is not None and not isinstance(headed, bool):
+        raise ValueError("headed 必须是布尔值")
+    raw_timeout = body.get("timeout", 60.0)
+    if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)) or raw_timeout <= 0:
+        raise ValueError("timeout 必须是正数")
+    timeout = min(120.0, float(raw_timeout))
+    launch = _raw_browser_launch(headed) if args[0] == "open" and agent._controller_pid(browser_session) is None else None
+    try:
+        result = agent.call(browser_session, args, launch=launch, stdin_text=stdin_text, timeout=timeout)
+    except agent.AgentError as error:
+        return JSONResponse({"ok": False, "code": "browser_error", "error": str(error), "detail": str(error)}, status_code=400)
+    return {"ok": True, "data": result}
+
+
 def _register_overview_routes(app: DashboardApp) -> None:
     """Register overview routes in their original order."""
     @app.get("/api/status")
@@ -325,6 +392,11 @@ def _register_overview_routes(app: DashboardApp) -> None:
         return bridge.execute(argv, stdin_text, msys_root, body.get("headed"), body.get("session_id"), body.get("case_skill"),
                               body.get("caller_cwd"), body.get("attachments"),
                               body.get("host", "generic"), body.get("host_session_id", ""))
+
+    @app.post("/api/browser/raw")
+    def run_browser_raw(body: dict, request: Request):
+        """Run one native agent-browser command for a trusted local host or CLI caller."""
+        return _execute_browser_raw(body, request)
 
     @app.get("/api/summary")
     def summary(request: Request, tz: int = 480):
@@ -408,6 +480,20 @@ def _register_project_routes(app: DashboardApp, state: dict) -> None:
     @app.get("/api/projects/{project_id}/cases/{case_id}")
     def case(project_id: str, case_id: str):
         return case_view(project_id, projects.case(project_id, case_id))
+
+    @app.post("/api/projects/{project_id}/cases/submit")
+    def submit_case(project_id: str, body: dict):
+        from .. import case_submission
+
+        return case_submission.submit(
+            project_id,
+            body.get("case", body),
+            plan_case=body.get("plan"),
+            update_case_id=body.get("update"),
+            update_expected=bool(body.get("update_expected")),
+            headed=body.get("headed"),
+            wait_seconds=body.get("wait"),
+        )
 
 
 def _register_download_routes(app: DashboardApp) -> None:

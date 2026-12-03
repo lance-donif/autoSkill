@@ -284,8 +284,38 @@ def _dispatch_context(args) -> tuple[dict, int]:
     """Keep the legacy Python API while making command responses explicitly paginated."""
     from . import context_service
 
+    resolver = getattr(context_service, "resolve_context", None)
+    if callable(resolver):
+        return resolver(args.project, limit=args.limit, cursor=args.cursor, all_items=args.all_items,
+                        knowledge_limit=args.knowledge_limit, knowledge_cursor=args.knowledge_cursor), 0
     return context_service.context(args.project, limit=args.limit, cursor=args.cursor, all_items=args.all_items,
                                    knowledge_limit=args.knowledge_limit, knowledge_cursor=args.knowledge_cursor), 0
+
+
+def _dispatch_case(args) -> tuple[dict, int]:
+    from . import case_submission
+
+    payload = _input_json(args)
+    if not isinstance(payload, dict):
+        raise ValueError("用例输入必须是 JSON 对象")
+    headed = False if getattr(args, "headless", False) else (True if getattr(args, "headed", False) else None)
+    result = case_submission.submit(
+        args.project,
+        payload,
+        plan_case=args.plan,
+        update_case_id=args.update_case_id,
+        update_expected=bool(args.update_expected),
+        headed=headed,
+        wait_seconds=args.wait,
+    )
+    code = 0
+    if args.wait is not None:
+        runs = result.get("runs") or []
+        if any(item.get("status") == "Fail" for item in runs):
+            code = 1
+        elif result.get("timed_out") or result.get("unpublished"):
+            code = 2
+    return result, code
 
 
 def _dispatch_cases(args) -> tuple[dict, int]:
@@ -584,20 +614,29 @@ def _wait_for_run(run_id: str, deadline: float) -> tuple[dict, bool]:
     from . import candidate_publication, runner
 
     last_recover = time.monotonic()
+    recovered_on_finish = False
     while True:
         run = db.one("SELECT * FROM runs WHERE id = ?", (run_id,))
         if not run:
             raise ValueError("运行不存在")
+        prompt_recover = False
         if run["status"] in db.FINISHED:
             receipt = candidate_publication.receipt(run_id)
             if receipt is None or receipt.get("complete"):
                 return run, False
+            if not recovered_on_finish:
+                prompt_recover = True
+                recovered_on_finish = True
         now = time.monotonic()
         if now >= deadline:
             return run, True
-        if now - last_recover >= 2.0:
+        if prompt_recover or now - last_recover >= 5.0:
             runner.recover_runs()
             last_recover = now
+            if prompt_recover:
+                receipt = candidate_publication.receipt(run_id)
+                if receipt is None or receipt.get("complete"):
+                    return run, False
         time.sleep(min(0.3, max(0.05, deadline - now)))
 
 
@@ -710,6 +749,7 @@ def dispatch(args) -> tuple[dict, int]:
     handlers = {
         "project": _dispatch_project,
         "context": _dispatch_context,
+        "case": _dispatch_case,
         "cases": _dispatch_cases,
         "delete": _dispatch_delete,
         "knowledge": _dispatch_knowledge,
@@ -804,7 +844,7 @@ def _initialize_workspace() -> None:
 
 
 _TASK_COMMANDS = frozenset({
-    "project", "plan", "record", "browser", "check", "login",
+    "project", "plan", "case", "record", "browser", "check", "login",
     "run", "task-report", "import", "pack", "sync", "schedule",
 })
 
@@ -813,6 +853,8 @@ def _cli_done_level(args, ms: int) -> str:
     if args.command in ("run", "login", "dashboard"):
         return "info"
     if args.command == "record" and getattr(args, "action", None) == "stop" and getattr(args, "wait", None) is not None:
+        return "info"
+    if args.command == "case" and getattr(args, "wait", None) is not None:
         return "info"
     threshold = 15000 if args.command in ("record", "browser", "check") else 2000
     return "warn" if ms >= threshold else "info"

@@ -11,6 +11,11 @@ const output = {
   presentationMeta: (_args, value) => ({ autoskill: { version: 1, ...value.identity, operation: value.operation,
     request_id: value.request_id, request_state: value.request_state } }),
 };
+const browserOutput = {
+  schema: { type: 'object', properties: { ok: { type: 'boolean' }, data: {} }, required: ['ok'], additionalProperties: true },
+  render: (_args, value) => text(value),
+  presentationMeta: (args) => ({ autoskill: { version: 1, operation: 'browser.' + (args?.args?.[0] ?? 'raw') } }),
+};
 
 function validate(args, field, values, keys) {
   object(args);
@@ -25,6 +30,12 @@ function presentation(args, result) {
   if (typeof operation !== 'string') return undefined;
   const title = result ? (result.isError ? 'autoSkill 调用未完成：' : 'autoSkill 回执：') + operation : 'autoSkill：' + operation;
   return { card: 'generic', title, ...(result ? {} : { kind: 'other', rawInput: { operation, binding_id: args.binding_id } }) };
+}
+
+function browserPresentation(args, result) {
+  const op = 'browser.' + (args?.args?.[0] ?? 'raw');
+  const title = result ? (result.isError ? 'autoSkill 浏览器未完成：' : 'autoSkill 浏览器：') + op : 'autoSkill：' + op;
+  return { card: 'generic', title, ...(result ? {} : { kind: 'other', rawInput: { args: args?.args, session: args?.session } }) };
 }
 
 function cancellationContent(exec, result, observed) {
@@ -76,6 +87,34 @@ export function toolDefinitions(service) {
     },
     presentCall: (args) => presentation(args),
     presentResult: (args, result) => presentation(args, result),
+  }, {
+    name: 'autoskill_browser',
+    description: '直接通过本地后台服务执行原生 agent-browser 命令（沙箱直通，无 CLI 进程开销）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        session: { type: 'string' },
+        args: { type: 'array', items: { type: 'string' } },
+        stdin: { type: 'string' },
+        headed: { type: 'boolean' },
+        timeout: { type: 'number' },
+      },
+      required: ['args'],
+      additionalProperties: false,
+    },
+    output: browserOutput,
+    async execute(args, exec) {
+      object(args);
+      const allowed = ['session', 'args', 'stdin', 'headed', 'timeout'];
+      if (Object.keys(args).some((key) => !allowed.includes(key))) throw problem('validation_error', '工具包含未声明的参数');
+      if (!Array.isArray(args.args) || !args.args.length || !args.args.every((item) => typeof item === 'string')) {
+        throw problem('validation_error', 'args 需要是非空字符串数组');
+      }
+      hostSessionId(exec.agent);
+      return canonical(await service.browser(exec.agent, args, exec.signal));
+    },
+    presentCall: (args) => browserPresentation(args),
+    presentResult: (args, result) => browserPresentation(args, result),
   }];
 }
 

@@ -210,4 +210,18 @@ export class HostService {
     }
     return new Response(response.body, { status: response.status, headers });
   }
+
+  async browser(agent, args, signal) {
+    object(args);
+    const id = hostSessionId(agent);
+    if (!Array.isArray(args.args) || !args.args.length || !args.args.every((item) => typeof item === 'string')) {
+      throw problem('validation_error', 'args 需要是非空字符串数组');
+    }
+    const body = { args: args.args };
+    if (args.session !== undefined) body.session = args.session;
+    if (args.stdin !== undefined) body.stdin = args.stdin;
+    if (args.headed !== undefined) body.headed = args.headed;
+    if (args.timeout !== undefined) body.timeout = args.timeout;
+    return await this.request('/api/browser/raw', { body, signal, identity: identityOf(id, null) });
+  }
 }

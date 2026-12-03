@@ -21,7 +21,7 @@
 | `settings [--browser system\|bundled]` | 本机设置：`system` 优先用本机 Chrome、随包浏览器备用（默认），`bundled` 只用随包浏览器；不带参数时显示当前使用的浏览器 |
 | `plan write <项目> --file 用例.json [--expected-cases 数量] [--source-doc 需求文档] [--requirement 需求名] [--deliver-to 目录] [--overwrite-delivery]` / `plan show` / `plan mark <编号> 通过\|失败\|未执行 [--note]` / `plan sync` | 用例表：生成、读取、记录结果、按设计版本、候选和指定运行回填完整表，保留未执行及失败，并按业务风险标记优先级（`P0`/`P1`/`P2`）；规则或文案更新时自动标出需重验条目。向用户交付目录 `<目标>/autoSkill交付/` 只放最新版 `功能测试用例.xlsx`（不另交付初版）；出现第二项独立需求时把原需求用例和历次报告一并迁入对应子文件夹；检测到手工改表时保留人工内容并返回 `diff_summary` 与 `merge_preview`，用户确认后加 `--overwrite-delivery` 更新。内部 `initial_excel` 与 11 列表仍保存在数据目录 `.local/case-plans/` |
 | `plan link <设计行编号> <可复用用例编号>` | 将当前会话设计行关联到同项目已有用例，不执行、不复用旧通过。先确认操作与独立断言符合本行预期，再保持相同 `--session` 执行 `run <项目> --case <可复用用例编号>`；API 流程可带 `--api-only --inputs <参数文件>`。本次真实结果回填原表，自动前置只回填表内已有明确关联的行，不增加运行报告的显式目标数 |
-| `context <项目> [--limit 50] [--cursor 游标] [--knowledge-limit 5] [--knowledge-cursor 游标] [--all]` | 登录、缺少的凭据、用例与知识预览；`page.cases`、`page.knowledge` 分别标明总数、剩余页及内容版本 |
+| `context <项目或URL> [--limit 50] [--cursor 游标] [--knowledge-limit 5] [--knowledge-cursor 游标] [--all]` | 一步按 URL、项目名或 ID 识别项目，返回登录状态、缺少的凭据、已有用例（含 `depends_on`）与知识预览（`flows.md` / `routes.md` / `quirks.md` / `glossary.md`）；`page.cases`、`page.knowledge` 分别标明总数、剩余页及内容版本 |
 | `cases <项目> [--limit 数量] [--cursor 游标] [--all] [--kind] [--module] [--requirement] [--query]` | 分页用例摘要；`page` 返回 `total/returned/has_more/next_cursor/content_revision`，内容或查询改变会报 `cursor_expired` |
 | `cases <项目> --case <编号>` | 完整用例定义及内容版本，包含断言和需求关联；不是仪表盘展示投影 |
 | `knowledge list <项目> [--limit 数量] [--cursor 游标] [--query] [--all]` | 知识文件索引、字节数、内容版本；不默认读取每份正文 |
@@ -32,7 +32,7 @@
 
 分页没有项目或用例总数量上限。`--all` 读取全部条目，不能与 cursor 同用；知识正文的 `--all` 从指定 offset 读到末尾。原 Python `cli.context(project)` 仍返回全量，`cli.knowledge(project, limit=2400)` 仍表示每个文件的字符数。
 
-`context` 提供项目 Markdown 知识的索引和短预览。全文搜索结果来自当前项目，正文可按内容版本分段读取。
+`context` 支持传入 URL、项目名或项目 ID 一步识别目标项目，并返回项目 Markdown 知识（含 `flows.md` 业务流与上下游依赖链、`routes.md`、`quirks.md`、`glossary.md`）的索引与短预览。全文搜索结果来自当前项目，正文可按内容版本分段读取。
 
 提供 `--source-doc` 时，同一会话对同一文档版本和相同用例内容再次写表会返回 `duplicate: true` 的原任务和正式 Excel；不带该参数时保持原有的新任务语义。用户目标明确了可独立验收的用例数时，先按该目标确定数量，再将它传给 `plan write --expected-cases`。只需完成一个连续流程时传 `--expected-cases 1`，把过程写进同一行的 `steps` 和 `expected`。数量不符会在写初版前返回期望数与实际数。
 
@@ -79,6 +79,31 @@ DSH 注册命令中的 `--runtime-context <绑定值>` 同时固定 workspace �
 | `login <项目> [--force]` | 执行登录用例并保存登录态；`--force` 忽略已保存的登录态 |
 
 用例里的凭据写作 `${ENV:名称}`；录制时在命令行写 `secret:名称`。没有保存时回退到同名环境变量。
+
+## 声明式用例提交
+
+| 命令 | 说明 |
+| --- | --- |
+| `case submit <项目> --file <JSON\|-> [--plan <TC-ID>] [--update <用例ID>] [--update-expected] [--wait [秒]] [--headed\|--headless]` | 声明式提交新建或更新用例，自动执行冷启 Playwright 回放，仅在回放真实通过后入库。`--plan` 绑定设计行并回填结果；`--update` 原地更新已有用例（定位器、路径或新增上下游步骤可直接更新）；若修改了业务预期，须显式加 `--update-expected`（仅需求或代码明确改规则时允许，绝不把真 Bug 改绿）；`--wait` 阻塞等待冷启回放与入库完成（默认 300 秒） |
+
+`autoskill case submit` 接收单个用例 JSON（支持 `target` 简写与 `depends_on` 前置依赖），示例：
+
+```json
+{
+  "title": "新建工单并验证列表展示",
+  "module": "工单管理",
+  "depends_on": ["UI-LOGIN"],
+  "steps": [
+    {"action": "goto", "url": "/orders/new"},
+    {"action": "fill", "target": "label=工单标题", "value": "巡检-{{RAND}}"},
+    {"action": "click", "target": "role=button:提交"}
+  ],
+  "assertions": [
+    {"assertion": "contains", "target": "testid=toast", "expected": "创建成功"},
+    {"assertion": "contains", "target": "css=table tbody", "expected": "巡检-{{RAND}}"}
+  ]
+}
+```
 
 ## 录制
 

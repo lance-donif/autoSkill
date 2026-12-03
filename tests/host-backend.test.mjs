@@ -296,3 +296,25 @@ test('native tool definitions require an owning Agent and keep business failure 
   assert.equal(read.output.presentationMeta({}, result).autoskill.run_id, 'run');
   assert.match(read.output.render({}, result)[0].text, /Fail/);
 });
+
+test('autoskill_browser forwards directly to /api/browser/raw without journaling', async (t) => {
+  const { service, state, workspace } = await fixture(t);
+  const definitions = toolDefinitions(service);
+  const browser = definitions.find((item) => item.name === 'autoskill_browser');
+  assert.ok(browser, 'autoskill_browser tool must be registered');
+  assert.deepEqual(browser.parameters.required, ['args']);
+  await assert.rejects(browser.execute({ args: ['snapshot', '-i'] }, { signal: new AbortController().signal }), /会话身份/);
+  await assert.rejects(browser.execute({ args: [] }, { agent: agent('A'), signal: new AbortController().signal }), /args/);
+  const result = await browser.execute(
+    { args: ['snapshot', '-i'], session: 's1', headed: false, timeout: 30 },
+    { agent: agent('A'), signal: new AbortController().signal },
+  );
+  assert.equal(result.ok, true);
+  assert.equal(state.requests.length, 1);
+  assert.equal(state.requests[0].path, '/api/browser/raw');
+  assert.equal(state.requests[0].headers['x-autoskill-host'], 'dsh');
+  assert.deepEqual(state.requests[0].body, { args: ['snapshot', '-i'], session: 's1', headed: false, timeout: 30 });
+  assert.equal(browser.output.presentationMeta({ args: ['snapshot'] }, result).autoskill.operation, 'browser.snapshot');
+  const journalRoot = join(workspace, '.local', 'host-operations');
+  await assert.rejects(readdir(journalRoot), { code: 'ENOENT' });
+});

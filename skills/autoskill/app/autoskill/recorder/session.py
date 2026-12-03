@@ -561,17 +561,22 @@ def _annotate_start_result(
         result["notes"] = notes
 
 
-def start(project_id: str, login: bool = True, as_login: bool = False, url: str | None = None, reuse: str | None = None) -> dict:
-    """Open this task's browser on the project's address and record actions and traffic."""
+def _snapshot_plan() -> dict | None:
+    """Capture the active case plan metadata when a recording begins or takes its first step."""
     from .. import plan
-
-    started = time.monotonic()
 
     try:
         sheet = plan.show(recording=True)
-        plan_at_start = {key: sheet[key] for key in ("task_id", "draft_task_id", "design_version", "excel", "project", "cases") if key in sheet}
+        return {key: sheet[key] for key in ("task_id", "draft_task_id", "design_version", "excel", "project", "cases") if key in sheet}
     except (ValueError, OSError):
-        plan_at_start = None
+        return None
+
+
+def start(project_id: str, login: bool = True, as_login: bool = False, url: str | None = None, reuse: str | None = None) -> dict:
+    """Open this task's browser on the project's address and record actions and traffic."""
+    started = time.monotonic()
+
+    plan_at_start = _snapshot_plan()
     notes = []
     previous = current(required=False)
     if previous:
@@ -629,6 +634,8 @@ def start(project_id: str, login: bool = True, as_login: bool = False, url: str 
 
 
 def _record(rec: dict, step: dict) -> dict:
+    if not rec["steps"] and rec.get("plan_at_start") is None:
+        rec["plan_at_start"] = _snapshot_plan()
     rec["steps"].append(step)
     _save(rec)
     return {"recorded": len(rec["steps"]), "step": ir.describe(step)}
@@ -716,11 +723,16 @@ def _scoped_act(rec: dict, command: str, locator: dict, value=None) -> dict | No
         try:
             with AttachedPage(session_name(), rec) as attached:
                 attached.act(locator, command, value)
-        except PlaywrightError:
+        except PlaywrightError as error:
             change = _observe_tabs(rec)
-            if not change or rec["tab_map"].get(active) not in change["closed"]:
-                raise
-            return change
+            if change and rec["tab_map"].get(active) in change["closed"]:
+                return change
+            lines = [line.strip() for line in str(error).splitlines() if line.strip()][:2]
+            summary = "；".join(lines) or type(error).__name__
+            lowered = str(error).lower()
+            if "intercepts pointer events" in lowered or "subtree intercepts" in lowered:
+                raise RecordError(f"元素被遮挡，无法执行 {command}（可先滚动页面或关闭遮挡弹窗）：{summary}") from None
+            raise RecordError(f"执行 {command} 失败：{summary}") from None
         return None
 
     return dispatch()
@@ -822,8 +834,16 @@ def _targeted_step(rec: dict, command: str, rest: list[str], argv: list[str]) ->
         typed, step["value"] = _secret_value(rec, _plain(rest[1]), bool(found.get("secret")) and command != "select")
         send = [command, rest[0], typed]
     locator = found["locators"][0]
-    early_change = (_scoped_act(rec, command, locator, send[2] if len(send) > 2 else None)
-                    if rec.get("context") or _rich_target(rest[0]) or locator.get("unique") else _dispatch(rec, send))
+    if rec.get("context") or _rich_target(rest[0]) or locator.get("unique"):
+        early_change = _scoped_act(rec, command, locator, send[2] if len(send) > 2 else None)
+    else:
+        try:
+            early_change = _dispatch(rec, send)
+        except agent.AgentError as error:
+            if "outside the viewport" not in str(error).lower():
+                raise
+            agent.call(session_name(), ["scrollintoview", rest[0]], check=False)
+            early_change = _dispatch(rec, send)
     return step, early_change
 
 
@@ -871,7 +891,10 @@ def _browser_action(rec: dict, command: str, rest: list[str], argv: list[str], c
     elif command in TARGETED:
         step, early_change = _targeted_step(rec, command, rest, argv)
     else:
-        raise RecordError(f"录制不支持 {command}；可用：open snapshot describe tab frame shadow context click dblclick hover fill type select check uncheck press reload captcha dialog get is wait")
+        raise RecordError(
+            f"录制不支持 {command}；可用：open snapshot describe tab frame shadow context click dblclick hover "
+            "fill type select check uncheck press reload captcha dialog get is wait scroll scrollintoview"
+        )
     return step, early_change, recognized
 
 
@@ -975,7 +998,7 @@ def _check_with_rec(rec: dict, kind: str, target: str | None, expected: str | No
             step["context"] = copy.deepcopy(rec["context"])
     if "expected" in required:
         if expected is None:
-            raise RecordError(f"{kind} 断言需要期望值")
+            raise RecordError(f"{kind} 断言需要期望值（browser batch 中使用 expected 字段；若仅判断元素出现请改用 visible）")
         expected_str = str(expected)
         step["expected"] = int(expected_str) if kind in ("count", "min_count") and expected_str.isdigit() else expected
     elif kind == "checked" and expected is not None:

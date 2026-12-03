@@ -16,6 +16,7 @@
 | 勾选 / 取消 | `browser check @e3`、`browser uncheck @e3` |
 | 按键（作用于当前焦点） | `browser press Enter` |
 | 跳转 / 刷新 | `browser open /orders`、`browser reload` |
+| 滚动页面 / 避开吸顶栏 | `browser scroll down 600`、`browser scrollintoview @e5` |
 | 查看 / 切换标签页 | `browser tab list`、`browser tab t1`（编号以列表为准） |
 | 新建 / 关闭标签页 | `browser tab new /orders`、`browser tab close`（当前页）、`browser tab close t2`（指定页） |
 | 文字验证码 | `browser captcha <验证码图片> <输入框>`（本地模型识别字母数字并填入；回放时重新识别） |

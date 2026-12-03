@@ -10,6 +10,62 @@ from .tabs import playwright_tabs
 
 DOM_JS = Path(__file__).with_name("dom.js").read_text(encoding="utf-8")
 
+SCROLL_INTO_VIEW_JS = """el => {
+  const rect = el.getBoundingClientRect();
+  if (!rect.width && !rect.height) return false;
+  const doc = el.ownerDocument;
+  const win = doc.defaultView;
+  const vw = win ? win.innerWidth : doc.documentElement.clientWidth;
+  const vh = win ? win.innerHeight : doc.documentElement.clientHeight;
+  const outside = rect.top < 0 || rect.bottom > vh || rect.left < 0 || rect.right > vw;
+  let covered = false;
+  if (!outside) {
+    const cx = Math.min(Math.max(rect.left + rect.width / 2, 0), Math.max(vw - 1, 0));
+    const cy = Math.min(Math.max(rect.top + rect.height / 2, 0), Math.max(vh - 1, 0));
+    const root = el.getRootNode && el.getRootNode();
+    const hit = (root && typeof root.elementFromPoint === 'function' ? root.elementFromPoint(cx, cy) : null)
+      || doc.elementFromPoint(cx, cy);
+    const related = (a, b) => {
+      if (!a || !b) return true;
+      if (a === b || a.contains(b) || b.contains(a)) return true;
+      let cur = a;
+      while (cur) {
+        const r = cur.getRootNode && cur.getRootNode();
+        if (!r || !r.host) break;
+        cur = r.host;
+        if (cur === b || cur.contains(b) || b.contains(cur)) return true;
+      }
+      return false;
+    };
+    if (hit && !related(el, hit)) {
+      let cur = hit;
+      while (cur && cur.nodeType === 1) {
+        const pos = win ? win.getComputedStyle(cur).position : '';
+        if (pos === 'fixed' || pos === 'sticky') {
+          covered = true;
+          break;
+        }
+        cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+      }
+    }
+  }
+  if (outside || covered) {
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    return true;
+  }
+  return false;
+}"""
+
+
+def scroll_target_into_view(node) -> bool:
+    """Center an element when outside the viewport or under a fixed/sticky bar, without forcing clicks."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    try:
+        return bool(node.evaluate(SCROLL_INTO_VIEW_JS))
+    except PlaywrightError:
+        return False
+
 
 class PlaywrightAction:
     """Let a recorded self-close reach tab synchronization and the surviving page's assertions."""
@@ -259,6 +315,7 @@ class PlaywrightDriver:
     def act(self, locator: dict, op: str, value) -> None:
         node = self._one(locator)
         try:
+            scroll_target_into_view(node)
             if op == "fill":
                 node.fill(value)
             elif op == "type":

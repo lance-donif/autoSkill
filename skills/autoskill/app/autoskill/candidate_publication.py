@@ -265,6 +265,9 @@ def complete_run(run: dict) -> dict | None:
     with project_lock(task["project_id"]):
         task = read(task["id"])
         batch = next(item for item in task["batches"] if item["id"] == link["batch_id"])
+        if batch.get("publication", {}).get("complete"):
+            clear_completion_failure(run["id"])
+            return {"candidate_id": task["id"], "batch_id": batch["id"], **batch["publication"]}
         candidates = [case for case in task["cases"] if case["id"] in batch["case_ids"]]
         receipt = publish(task["project_id"], candidates, batch["run_ids"], repetitions=batch["repetitions"],
                           expected_hashes=task["expected_hashes"], recording_observations=batch["recording_observations"], ordered_candidates=task["cases"])
