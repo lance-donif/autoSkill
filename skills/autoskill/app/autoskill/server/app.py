@@ -406,17 +406,18 @@ def _needs_browser_restart(existing_pid: int, mode: dict | None, insecure_tls: b
 
 def _project_wants_insecure_tls(args: list[str], project_id: str | None) -> bool:
     if project_id:
-        return bool(projects.config(project_id).get("ignore_https_errors"))
-    if args[0] not in ("open", "navigate") or len(args) < 2:
+        config = projects.config(project_id)
+        target = args[1] if args[0] in ("open", "navigate", "goto") and len(args) > 1 else None
+        return ir.ignore_https_errors(projects.with_environment(config, projects.environment_of(config)), target)
+    if args[0] not in ("open", "navigate", "goto") or len(args) < 2:
         return False
     if urlsplit(args[1]).scheme not in ("http", "https"):
         return False
     origin = ir.origin_of(args[1])
-    return any(
-        project.get("ignore_https_errors")
-        and origin in {project.get("base_url"), *project.get("allowed_origins", [])}
-        for project in projects.list_all()
-    )
+    for project in projects.list_all():
+        if origin in {project.get("base_url"), *project.get("allowed_origins", [])}:
+            return ir.ignore_https_errors(projects.config(project["id"]), args[1])
+    return ir.ignore_https_errors({}, args[1])
 
 
 def _eval_result(value):
@@ -425,6 +426,12 @@ def _eval_result(value):
 
 def _browser_error_response(error: Exception) -> JSONResponse:
     text = str(error)
+    if text.startswith("Unknown command:"):
+        text += '；使用 open/navigate、snapshot -i/-c、click、fill、press、wait、eval、get url、tab list；不要猜命令。'
+    elif "Unknown ref" in text or "covered by" in text:
+        text += '；先 snapshot -i 更新引用并检查弹窗，保持原会话，不关闭重开浏览器。'
+    elif "Illegal return statement" in text:
+        text += '；eval --stdin 传完整表达式，多语句使用 (() => { ... })()。'
     return JSONResponse({"ok": False, "code": "browser_error", "error": text, "detail": text}, status_code=400)
 
 
@@ -851,6 +858,9 @@ def _raw_browser_auth_transfer(browser_session: str, args: list[str], timeout: f
             "from_origin": from_origin,
             "to_origin": target_origin,
             "url": final_url,
+            "requested_url": target_url,
+            "target_reached": final_url.rstrip("/") == target_url.rstrip("/"),
+            "next": "用 snapshot -c 核对目标业务页和权限；注入完成不代表登录成功，不反复注入或重开浏览器。",
             "title": final_title,
             "cookies_copied": len(target_cookies),
             "local_storage_keys": sorted(target_local),
@@ -870,6 +880,8 @@ def _parse_browser_raw_request(body: dict, request: Request) -> tuple[list[str],
     args = body.get("args")
     if not isinstance(args, list) or not args or not all(isinstance(a, str) for a in args) or not args[0]:
         raise ValueError("args 必须是非空字符串数组")
+    if args[0] == "screenshot" and len(args) > 2 and all(re.fullmatch(r"-?\d+(?:\.\d+)?", item) for item in args[1:3]):
+        raise ValueError('screenshot 不接受坐标裁剪；看页面用 snapshot -i/-c，验证码用 ["captcha", "auto", "<输入框@ref>"]，截图留证用 ["screenshot", "<路径>"]')
     raw_insecure = body.get("insecure_tls", False)
     if not isinstance(raw_insecure, bool):
         raise ValueError("insecure_tls 必须是布尔值")
@@ -946,7 +958,7 @@ def _execute_browser_raw(body: dict, request: Request):
         if launch is not None or new_pid != existing_pid:
             _write_browser_mode(browser_session, new_pid, effective_headed, effective_insecure)
     if (
-        args[0] in ("open", "navigate")
+        args[0] in ("open", "navigate", "goto")
         and effective_headed is not True
         and not any(a.split("=")[0] in ("--viewport", "--viewport-size") for a in args)
     ):
@@ -960,6 +972,8 @@ def _execute_browser_raw(body: dict, request: Request):
         and isinstance(result.get("refs"), dict)
     ):
         result = {key: value for key, value in result.items() if key != "refs"}
+    if args[0] == "screenshot" and isinstance(result, dict):
+        result = {**result, "usage": '截图仅作报告证据；纯文本模型不要调用 read_image。看页面用 snapshot -i/-c，验证码用 ["captcha", "auto", "<输入框@ref>"]。'}
     return {"ok": True, "data": result}
 
 

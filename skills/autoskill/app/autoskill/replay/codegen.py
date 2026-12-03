@@ -105,7 +105,8 @@ def se_step(step: dict) -> str:
     return _action_call(step, "driver")
 
 
-PW_HEADER = r'''import os
+PW_HEADER = r'''import ipaddress
+import os
 import time
 from urllib.parse import urljoin, urlsplit
 
@@ -125,7 +126,7 @@ def main():
             options["executable_path"] = os.environ["CHROME_BINARY"]
         browser = p.chromium.launch(**options)
         size = {"viewport": {"width": 1920, "height": 1080}} if headless else {"no_viewport": True}
-        context = browser.new_context(**size)
+        context = browser.new_context(ignore_https_errors=ignore_https_errors(@@TLS@@, BASE_URL), **size)
         context.on("dialog", lambda dialog: dialog.accept())
         context.set_default_timeout(TIMEOUT * 1000)
         page = context.new_page()
@@ -139,7 +140,8 @@ def main():
 if __name__ == "__main__":
     main()
 '''
-SE_HEADER = r'''import os
+SE_HEADER = r'''import ipaddress
+import os
 import time
 from urllib.parse import urljoin, urlsplit
 
@@ -157,6 +159,7 @@ def main():
         options.add_argument("--headless=new")
     options.add_argument("--window-size=1920,1080")
     options.set_capability("unhandledPromptBehavior", "accept")
+    options.accept_insecure_certs = ignore_https_errors(@@TLS@@, BASE_URL)
     if os.environ.get("CHROME_BINARY"):
         options.binary_location = os.environ["CHROME_BINARY"]
     if os.environ.get("CHROMEDRIVER"):
@@ -219,7 +222,7 @@ class _Captcha:
 ir, secrets, captcha = _IR(), _Secrets(), _Captcha()
 POLL, PRIMARY_GRACE, LOCATOR, MISSING_VARIABLE, STEP_TIMEOUT = 0.1, 1.5, "locator_not_found", "missing_variable", "timeout"
 '''
-    for function in (ir.locators, ir.absolute_url, ir.check_origin):
+    for function in (ir.locators, ir.absolute_url, ir.check_origin, ir.ignore_https_errors):
         support += "\n\n" + _standalone_source(function) + f"\nir.{function.__name__} = {function.__name__}"
     for function in (ui.StepError, ui._require_resolved, ui.check_cancel, ui._recorded_field, ui.choose_locator, ui._same, ui.evaluate,
                      ui._prepare_assertion, ui._read_assertion, ui._poll_assertion, ui.check, ui.navigate, ui._settle_focus, ui.perform):
@@ -282,7 +285,7 @@ def _function(case: dict, engine: str) -> tuple[str, str]:
 EXPORT_ENGINES = ("playwright", "selenium")
 
 
-def script(chain: list[dict], base_url: str, engine: str) -> str:
+def script(chain: list[dict], base_url: str, engine: str, *, config: dict | None = None) -> str:
     """A complete standalone script: prerequisites first, then the case itself."""
     header, main, arg, pad = (PW_HEADER, PW_MAIN, "page", " " * 12) if engine == "playwright" else (SE_HEADER, SE_MAIN, "driver", " " * 8)
     functions = [_function(case, engine) for case in chain]
@@ -302,12 +305,14 @@ def script(chain: list[dict], base_url: str, engine: str) -> str:
         tab_support += "\n\n" + inspect.getsource(PlaywrightAction)
     return (repr("\n".join(notes)) + "\n" + header.replace("@@BASE@@", json.dumps(base_url)) + "\n\n"
             + tab_support + "\n\n" + _runtime_support(engine) + "\n\n" + "\n\n\n".join(source for _, source in functions)
-            + main.replace("@@CALLS@@", calls).replace("@@ID@@", chain[-1]["id"]).replace("@@CHROME_ARGS@@", repr(paths.QUIET_CHROME_ARGS)))
+            + main.replace("@@CALLS@@", calls).replace("@@ID@@", chain[-1]["id"]).replace("@@CHROME_ARGS@@", repr(paths.QUIET_CHROME_ARGS))
+            .replace("@@TLS@@", repr({key: config[key] for key in ("ignore_https_errors",) if config and key in config})))
 
 
 def export(project_id: str, out: str | None = None) -> dict:
     cases = {c["id"]: c for c in projects.cases(project_id)}
-    base_url = projects.config(project_id)["base_url"]
+    config = projects.config(project_id)
+    base_url = config["base_url"]
     folder = Path(out) if out else projects.path(project_id) / "scripts"
     folder.mkdir(parents=True, exist_ok=True)
     written, notes = [], []
@@ -320,7 +325,7 @@ def export(project_id: str, out: str | None = None) -> dict:
             chain = [c for c in chain if c["kind"] == "ui"]
         for engine in EXPORT_ENGINES:
             try:
-                source = script(chain, base_url, engine)
+                source = script(chain, base_url, engine, config=config)
             except ValueError as error:
                 notes.append(f"{case['id']} 未生成 {engine} 脚本：{error}")
                 continue

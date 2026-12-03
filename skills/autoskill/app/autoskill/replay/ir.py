@@ -7,6 +7,7 @@ first one that matches and reports when it had to fall back. The older single
 """
 from __future__ import annotations
 
+import ipaddress
 import re
 from contextvars import ContextVar
 from math import isfinite
@@ -362,6 +363,24 @@ def absolute_url(url: str, base_url: str, rebase: str | None = None) -> str:
 def origin_of(url: str) -> str:
     parts = urlsplit(url)
     return f"{parts.scheme}://{parts.netloc}"
+
+
+def ignore_https_errors(config: dict, url: str | None = None) -> bool:
+    """Default private-network HTTPS to permissive TLS, preserving explicit project policy."""
+    if config.get("ignore_https_errors") is not None:
+        return bool(config["ignore_https_errors"])
+    parts = urlsplit(url or config.get("base_url") or "")
+    host = (parts.hostname or "").rstrip(".").lower()
+    if parts.scheme != "https" or not host:
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return "." not in host or host.endswith((".localhost", ".local", ".internal", ".lan"))
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        address = address.ipv4_mapped
+    networks = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
+    return address.is_loopback or address.is_link_local or any(address in ipaddress.ip_network(net) for net in networks)
 
 
 def check_origin(url: str, allowed: list[str]) -> None:  # noqa: ARG001  # Preserve the legacy keyword argument without restricting origins.

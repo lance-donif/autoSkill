@@ -22,7 +22,7 @@ if str(APP) not in sys.path:
     sys.path.insert(0, str(APP))
 
 from autoskill import captcha, db, paths, projects, sessions
-from autoskill.replay import playwright_driver
+from autoskill.replay import api, codegen, ir, playwright_driver
 from autoskill.server import app as server_app
 from autoskill.server.app import create_app
 
@@ -174,15 +174,15 @@ class AuthTransferAndCaptchaTests(unittest.TestCase):
     def test_raw_browser_inherits_project_tls_only_for_matching_origin_or_explicit_project(self):
         from starlette.testclient import TestClient
 
-        project = projects.create("TLS App", "https://10.0.0.1:8443/login")
-        projects.update(project["id"], ignore_https_errors=True, allowed_origins=["https://10.0.0.2:9443"])
+        project = projects.create("TLS App", "https://app.example:8443/login")
+        projects.update(project["id"], ignore_https_errors=True, allowed_origins=["https://sso.example:9443"])
         client = TestClient(create_app(start_worker=False), base_url="http://127.0.0.1:8787")
         cases = [
-            ({"args": ["open", "https://10.0.0.1:8443/#/login"]}, True),
-            ({"args": ["navigate", "https://10.0.0.2:9443/app"]}, True),
-            ({"args": ["open", "https://10.0.0.1:9443/"]}, False),
-            ({"args": ["open", "https://10.0.0.10:8443/"]}, False),
-            ({"args": ["open", "http://10.0.0.1:8443/"]}, False),
+            ({"args": ["open", "https://app.example:8443/#/login"]}, True),
+            ({"args": ["navigate", "https://sso.example:9443/app"]}, True),
+            ({"args": ["open", "https://app.example:9443/"]}, False),
+            ({"args": ["open", "https://other.example:8443/"]}, False),
+            ({"args": ["open", "http://app.example:8443/"]}, False),
             ({"args": ["snapshot", "-i"]}, False),
             ({"args": ["snapshot", "-i"], "project_id": project["id"]}, True),
         ]
@@ -200,8 +200,73 @@ class AuthTransferAndCaptchaTests(unittest.TestCase):
                 self.assertEqual("--ignore-https-errors" in call_mock.call_args.kwargs["launch"], insecure)
                 self.assertEqual(server_app._read_browser_mode("project-tls")["insecure_tls"], insecure)
         projects.update(project["id"], ignore_https_errors=False)
-        self.assertFalse(server_app._project_wants_insecure_tls(["open", "https://10.0.0.1:8443/"], None))
+        self.assertFalse(server_app._project_wants_insecure_tls(["open", "https://app.example:8443/"], None))
         self.assertFalse(server_app._project_wants_insecure_tls(["snapshot"], project["id"]))
+
+    def test_intranet_tls_defaults_and_explicit_project_policy(self):
+        for host in ("10.0.0.1", "172.16.141.30", "172.31.255.255", "192.168.1.1", "127.0.0.1",
+                     "localhost", "portal", "portal.local", "portal.internal", "portal.lan", "[::1]", "[fd00::1]",
+                     "[::ffff:192.168.0.1]"):
+            with self.subTest(host=host):
+                config = {"base_url": f"https://{host}:5030/login"}
+                self.assertTrue(ir.ignore_https_errors(config))
+                self.assertFalse(ir.ignore_https_errors({**config, "ignore_https_errors": False}))
+                self.assertTrue(server_app._project_wants_insecure_tls(["goto", config["base_url"]], None))
+                with mock.patch("httpx.Client") as client:
+                    api.new_client(config)
+                    self.assertFalse(client.call_args.kwargs["verify"])
+        for url in ("https://8.8.8.8", "https://172.15.1.1", "https://172.32.1.1", "https://example.com",
+                    "https://portal.local.example.com", "https://[2606:4700:4700::1111]", "https://0.0.0.0", "about:blank",
+                    "http://192.168.1.1"):
+            with self.subTest(url=url):
+                self.assertFalse(ir.ignore_https_errors({"base_url": url}))
+                self.assertTrue(ir.ignore_https_errors({"base_url": url, "ignore_https_errors": True}))
+        project = projects.create("Explicit TLS", "https://172.16.141.30:5030")
+        self.assertTrue(projects.get(project["id"])["ignore_https_errors"])
+        projects.update(project["id"], ignore_https_errors=False)
+        self.assertFalse(server_app._project_wants_insecure_tls(["open", "https://172.16.141.30:5030/login"], None))
+        self.assertFalse(projects.get(project["id"])["ignore_https_errors"])
+
+    def test_exported_scripts_keep_tls_defaults_and_explicit_overrides(self):
+        from autoskill import builder
+
+        case = builder.ui_case("TC-001", "TLS", {"start_url": "/", "actions": [], "assertions": [{"assertion": "url_contains", "expected": "/"}]})
+        for engine in ("playwright", "selenium"):
+            for policy in (None, False, True):
+                with self.subTest(engine=engine, policy=policy):
+                    config = {} if policy is None else {"ignore_https_errors": policy}
+                    source = codegen.script([case], "https://192.168.1.1", engine, config=config)
+                    compile(source, "exported-script", "exec")
+                    expected = f"ignore_https_errors({config!r}, BASE_URL)"
+                    self.assertIn(expected, source)
+                    self.assertIn("import ipaddress", source)
+
+    def test_browser_errors_and_screenshot_results_direct_to_text_observation(self):
+        from starlette.testclient import TestClient
+
+        client = TestClient(create_app(start_worker=False), base_url="http://127.0.0.1:8787")
+        headers = {"X-Autoskill-Host": "dsh"}
+        with mock.patch("autoskill.recorder.agent.call") as call:
+            response = client.post("/api/browser/raw", json={"args": ["screenshot", "1341", "481", "115", "36"]}, headers=headers)
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("不接受坐标裁剪", response.json()["error"])
+            call.assert_not_called()
+        with (
+            mock.patch("autoskill.recorder.agent._controller_pid", return_value=None),
+            mock.patch("autoskill.recorder.agent.call", return_value={"path": "evidence.png"}),
+        ):
+            response = client.post("/api/browser/raw", json={"args": ["screenshot", "evidence.png"]}, headers=headers)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["data"]["path"], "evidence.png")
+            self.assertIn("不要调用 read_image", response.json()["data"]["usage"])
+        for message, hint in (("Unknown command: evaluate", "eval"), ("Unknown ref: e14", "snapshot -i"),
+                              ("Element is covered by dialog", "保持原会话"),
+                              ("Evaluation error: Illegal return statement", "(() => { ... })()")):
+            with self.subTest(message=message):
+                response = server_app._browser_error_response(ValueError(message))
+                text = json.loads(response.body)["error"]
+                self.assertTrue(text.startswith(message))
+                self.assertIn(hint, text)
 
     def test_raw_browser_stale_pid_does_not_inherit_previous_mode(self):
         from starlette.testclient import TestClient
@@ -619,6 +684,8 @@ class AuthTransferAndCaptchaTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
         self.assertTrue(body["ok"])
+        self.assertTrue(body["data"]["target_reached"])
+        self.assertEqual(body["data"]["requested_url"], "http://10.0.0.2:9090/app")
         self.assertEqual(body["data"]["from_origin"], "http://10.0.0.1:8080")
         self.assertEqual(body["data"]["to_origin"], "http://10.0.0.2:9090")
         self.assertEqual(body["data"]["cookies_copied"], 1)
@@ -635,6 +702,25 @@ class AuthTransferAndCaptchaTests(unittest.TestCase):
         saved = sessions.load(project["id"])
         self.assertIn("ui", saved)
         self.assertIn("http://10.0.0.2:9090", saved["ui"]["_session_storage"])
+
+        eval_calls = 0
+
+        def denied_call(session, args, **kwargs):
+            if args == ["get", "url"] and eval_calls:
+                return {"url": "http://10.0.0.2:9090/no_permission"}
+            return fake_call(session, args, **kwargs)
+
+        with (
+            mock.patch("autoskill.recorder.agent.call", side_effect=denied_call),
+            mock.patch("playwright.sync_api.sync_playwright", return_value=fake_pw_cm),
+        ):
+            denied = client.post(
+                "/api/browser/raw", json={"args": ["auth-transfer", "http://10.0.0.2:9090/app"], "session": "xfer-sess"},
+                headers={"X-Autoskill-Host": "dsh"},
+            ).json()
+        self.assertTrue(denied["ok"])
+        self.assertFalse(denied["data"]["target_reached"])
+        self.assertIn("核对目标业务页和权限", denied["data"]["next"])
 
     def test_playwright_driver_dual_port_cross_origin_state_replay_e2e(self):
         if not paths.chrome():

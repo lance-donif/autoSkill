@@ -93,12 +93,12 @@ export function toolDefinitions(service) {
     parameters: {
       type: 'object',
       properties: {
-        session: { type: 'string' },
+        session: { type: 'string', description: '同一任务保持原会话，省略时自动复用当前 DSH 会话对应的浏览器；不要逐次生成新名称。' },
         args: { type: 'array', items: { type: 'string' }, description: '原生命令数组，如 ["snapshot", "-i"]、["eval", "--stdin"]、["captcha", "auto", "@e14"]；不使用 evaluate 或 screenshot + read_image。' },
         stdin: { type: 'string', description: 'eval --stdin 的完整 JavaScript 表达式；多语句使用 (() => { ... })()。' },
         headed: { type: 'boolean', description: '仅首次启动时决定是否显示浏览器，日常命令省略，活跃会话保持原窗口。' },
         timeout: { type: 'number' },
-        insecure_tls: { type: 'boolean', description: '跳过自签名证书校验；开启后同会话自动保持，也会继承匹配项目的设置。' },
+        insecure_tls: { type: 'boolean', description: '内网地址默认忽略证书校验，匹配项目显式设置优先；开启后同会话自动保持，无需逐次传入。' },
         project_id: { type: 'string' },
       },
       required: ['args'],

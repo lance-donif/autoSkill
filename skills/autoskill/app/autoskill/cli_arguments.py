@@ -302,5 +302,5 @@ def parser(*, include_run_engines: bool = True) -> argparse.ArgumentParser:
     marker.add_argument("--note", default="")
     plan.add_parser("sync", help="把回放结果写回用例表")
     for command in (login, start, run, dash, case_submit):
-        command.add_argument("--headless", action="store_true", help="不显示浏览器窗口，在后台运行（默认显示最大化的窗口）")
+        command.add_argument("--headless", action="store_true", help="不显示浏览器窗口，在后台运行" + ("（提交回放默认后台运行）" if command is case_submit else "（默认显示最大化的窗口）"))
     return top

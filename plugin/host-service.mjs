@@ -97,6 +97,7 @@ export class HostService {
     this.workingDirectory = options.workingDirectory;
     this.runtimeContext = options.runtimeContext;
     this.journal = new HostJournal(this.workspace);
+    this.browserFailures = new Map();
   }
 
   async request(path, { body, signal, identity, bindingToken } = {}) {
@@ -285,6 +286,21 @@ export class HostService {
     if (args.timeout !== undefined) body.timeout = args.timeout;
     if (args.insecure_tls !== undefined) body.insecure_tls = args.insecure_tls;
     if (args.project_id !== undefined) body.project_id = args.project_id;
-    return await this.request('/api/browser/raw', { body, signal, identity: identityOf(id, null) });
+    const key = JSON.stringify([id, body.session]);
+    try {
+      const result = await this.request('/api/browser/raw', { body, signal, identity: identityOf(id, null) });
+      this.browserFailures.delete(key);
+      return result;
+    } catch (error) {
+      if (error.code === 'ABORTED') throw error;
+      const signature = hash([body.args[0], error.code, error.message]);
+      const previous = this.browserFailures.get(key);
+      if (previous === signature) {
+        error.message += '\n同一会话连续两次遇到此错误：停止原样重试。保留浏览器，先用 snapshot -i/-c 核对页面、弹窗与登录权限；验证码超时应排查本地识别服务，不改用截图、read_image 或 Base64 搬图。无法恢复则记录阻塞，继续不依赖它的功能。';
+      }
+      if (this.browserFailures.size >= 128) this.browserFailures.delete(this.browserFailures.keys().next().value);
+      this.browserFailures.set(key, signature);
+      throw error;
+    }
   }
 }

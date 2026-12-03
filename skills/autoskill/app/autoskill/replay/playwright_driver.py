@@ -174,7 +174,7 @@ class PlaywrightDriver:
         # a visible window is maximised and the page fills it; without a window the page is a full-size screen
         size = {"viewport": {"width": 1920, "height": 1080}} if self.headless else {"no_viewport": True}
         self.context = self.browser.new_context(
-            storage_state=clean_state, ignore_https_errors=bool(self.config.get("ignore_https_errors")), **size)
+            storage_state=clean_state, ignore_https_errors=ir.ignore_https_errors(self.config, resolved_target), **size)
         if isinstance(session_storage_map, dict) and session_storage_map:
             payload = json.dumps(session_storage_map, ensure_ascii=False)
             self.context.add_init_script(

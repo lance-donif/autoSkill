@@ -24,6 +24,7 @@ export function contextText(context, runtimeContext) {
     + '\n用 autoskill_read 按 binding_id、cursor/head 读取所需正文；不要把摘要当完整用例。未明确选中任务时用 binding.select，不选择最近任务。'
     + '\n用户手工登录后回复继续仍是原任务：沿用 cli_context.session_id 作为 --session，先执行 browser snapshot，必要时 browser tab list；核对真实页面后继续，不取消录制、不重新 record start、不生成新会话。浏览器默认显示。用户明确要求显示或隐藏时传 --headed 或 --headless，优先于旧进程环境。未指定时沿用用户保存的偏好。缺少图形桌面时报告受阻。'
     + '\nworkflow.next 会领取工作，只在实际准备处理时调用；租约与 binding_token 以真实 next 回执为准。state 按执行阶段、业务、性能、质量、证据、报告与投递分别表达；阶段完成或投递送达均不等于业务通过。'
+    + '\n同一任务保持一个可见窗口，普通失败不关闭重开；case submit 默认后台独立冷启回放。纯文本模型看页面用 snapshot -i/-c，文字验证码用 captcha auto，不调用 read_image 或搬运 Base64。连续两次相同错误后排查原因，记录阻塞并继续独立功能。'
     + (runtimeContext ? '\n继续使用 CLI 时保留全局 --runtime-context=' + runtimeContext
       + '，并按上述 cli_context 分别传 --host-session、--session 和当前有效的 --workflow-binding。' : '');
 }

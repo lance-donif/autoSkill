@@ -659,7 +659,7 @@ def submit_batch(
 
     queued = candidate_publication.queue(
         task["id"],
-        headed=headed,
+        headed=False if headed is None else headed,
         plan_case=None,
         plan_path=plan_folders[0] if plan_folders else None,
     )
@@ -761,7 +761,7 @@ def submit(
 
     queued = candidate_publication.queue(
         task["id"],
-        headed=headed,
+        headed=False if headed is None else headed,
         plan_case=plan_case if plan_folder_path is not None else None,
         plan_path=plan_folder_path,
     )

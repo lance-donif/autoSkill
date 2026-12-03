@@ -574,7 +574,7 @@ def get(project_id: str, *, include_passwords: bool = False, include_shared: boo
         "environment": environment,
         "account": account,
         "timeout_seconds": cfg.get("timeout_seconds", 20), "page_load_seconds": cfg.get("page_load_seconds", 90),
-        "ignore_https_errors": bool(cfg.get("ignore_https_errors")),
+        "ignore_https_errors": ir.ignore_https_errors(with_environment(cfg, selected_env)),
         "cases": {"total": len(active), "ui": sum(c["kind"] == "ui" for c in active),
                   "api": sum(c["kind"] == "api" for c in active)},
         "login": {"ui_case": login.get("ui_case"), "api_case": login.get("api_case")},

@@ -105,7 +105,7 @@ def new_client(config: dict, state: dict | None = None):
 
     paths.configure_http_environment()
     client = httpx.Client(timeout=float(config.get("timeout_seconds", 20)), follow_redirects=False, trust_env=True,
-                          verify=not config.get("ignore_https_errors"))
+                          verify=not ir.ignore_https_errors(config))
     for cookie in (state or {}).get("cookies", []):
         client.cookies.set(cookie["name"], cookie["value"], domain=cookie.get("domain", "").lstrip("."), path=cookie.get("path", "/"))
     return client

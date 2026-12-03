@@ -58,7 +58,7 @@ class SeleniumDriver:
             options.add_argument(arg)
         if headless:
             options.add_argument("--headless=new")
-        if config.get("ignore_https_errors"):
+        if ir.ignore_https_errors(config):
             options.add_argument("--ignore-certificate-errors")
         environment = paths.child_env()
         self._temp_folder = browser_temp.prepare(environment)

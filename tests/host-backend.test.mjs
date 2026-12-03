@@ -428,3 +428,24 @@ test('HostService normalizes user cancellation during fetch and response reading
   });
   await assert.rejects(service.request('/api/browser/raw', { signal: controller.signal }), cancelled);
 });
+
+test('repeated browser failures suggest recovery without replaying commands or leaking between sessions', async (t) => {
+  let requests = 0;
+  let failing = true;
+  const { service } = await fixture(t, { fetch: () => {
+    requests += 1;
+    return Promise.resolve(new Response(JSON.stringify(failing
+      ? { error: '验证码识别超时', code: 'browser_error' } : { ok: true, data: {} }), { status: failing ? 400 : 200 }));
+  } });
+  const captchaArgs = { args: ['captcha', 'auto', '@e14'] };
+  await assert.rejects(service.browser(agent('A'), captchaArgs), { message: '验证码识别超时' });
+  await assert.rejects(service.browser(agent('A'), captchaArgs), /连续两次.*停止原样重试/);
+  assert.equal(requests, 2);
+  await assert.rejects(service.browser(agent('B'), captchaArgs), { message: '验证码识别超时' });
+  await assert.rejects(service.browser(agent('A'), { ...captchaArgs, session: 'other-task' }), { message: '验证码识别超时' });
+  failing = false;
+  await service.browser(agent('A'), { args: ['snapshot', '-i'] });
+  failing = true;
+  await assert.rejects(service.browser(agent('A'), captchaArgs), { message: '验证码识别超时' });
+  assert.equal(requests, 6);
+});

@@ -24,6 +24,7 @@ from autoskill import (
     case_submission,
     cli,
     context_service,
+    db,
     plan,
     projects,
     runner,
@@ -83,6 +84,20 @@ class CaseSubmissionTests(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
         self.base_url = f"http://127.0.0.1:{self.server.server_port}"
         self.project = projects.create("声明式提交", self.base_url, project_id="submit-proj")["id"]
+
+    def test_submission_replay_is_headless_by_default_with_explicit_headed_override(self):
+        payload = {"title": "页面检查", "kind": "ui", "start_url": "/page", "actions": [],
+                   "assertions": [{"assertion": "visible", "target": "#btn"}]}
+        for batch in (False, True):
+            for headed in (None, True, False):
+                with (
+                    self.subTest(batch=batch, headed=headed),
+                    patch("autoskill.paths.headed", return_value=True),
+                    patch("autoskill.server.jobs.ensure_worker", return_value={"status": "fixture-queued"}),
+                ):
+                    result = case_submission.submit(self.project, [payload] if batch else payload, headed=headed)
+                    run = db.one("SELECT headed FROM runs WHERE id = ?", (result["run_id"],))
+                    self.assertEqual(bool(run["headed"]), headed is True)
 
     def _run_queued(self, receipt: dict) -> list[dict]:
         return [runner.execute(run_id) for run_id in receipt["run_ids"]]

@@ -83,6 +83,8 @@ DSH 注册命令中的 `--runtime-context <绑定值>` 同时固定 workspace �
 
 ## 声明式用例提交
 
+`case submit` 默认在后台独立冷启回放，保留当前探页窗口；需要观看回放时传 `--headed`。同一任务复用原浏览器会话，优先批量提交。
+
 | 命令 | 说明 |
 | --- | --- |
 | `case submit <项目> --file <JSON\|-> [--plan <TC-ID>] [--update <用例ID>] [--update-expected] [--wait [秒]] [--headed\|--headless]` | 声明式提交单条或批量（JSON 数组）新建/更新用例，自动执行冷启 Playwright 回放，仅在回放真实通过后入库。单条时用 `--plan` 绑定设计行、`--update` 原地更新已有用例（修改业务预期须显式加 `--update-expected`，仅需求或代码明确改规则时允许，绝不把真 Bug 改绿）；传入 JSON 数组时须在每项对象内分别填写 `"plan"` / `"update"` / `"update_expected"`（禁止顶层 `--plan` / `--update`），同批 UI 用例共享单次冷启 Playwright 会话；`--wait` 阻塞等待冷启回放与入库完成（默认 300 秒） |

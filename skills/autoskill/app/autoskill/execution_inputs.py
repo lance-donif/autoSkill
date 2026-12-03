@@ -565,6 +565,7 @@ def capture(project_id: str, chosen: list[str] | None, engine: str, *, candidate
         selected, cases, auth, api_only = _select_capture_cases(project_id, chosen, candidate_cases, candidate_auth, api_only)
         environment = projects.environment_of(cfg := projects.config(project_id), environment_id, use_active=use_active_context)
         config = projects.with_environment(cfg, environment)
+        config["ignore_https_errors"] = ir.ignore_https_errors(config)
         if not config.get("base_url"):
             raise ValueError("项目还没有被测地址；开发完成后用 autoskill project update <项目> --url <地址> 补充，再执行")
         account_full = projects.account_of(cfg, environment, account_id, use_active=use_active_context, include_password=True)
