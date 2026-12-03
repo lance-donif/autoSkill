@@ -89,7 +89,7 @@ export function toolDefinitions(service) {
     presentResult: (args, result) => presentation(args, result),
   }, {
     name: 'autoskill_browser',
-    description: '直接通过本地后台服务执行原生 agent-browser 命令（沙箱直通，无 CLI 进程开销）；另支持 ["captcha", "<图>", "<输入框>"] 调用本地 ONNX 模型识别文字验证码，以及 ["auth-transfer", "<目标地址B>"] 跨源注入 cookies/localStorage/sessionStorage。',
+    description: '直接通过本地后台服务执行原生 agent-browser 命令（沙箱直通，无 CLI 进程开销）；另支持 ["captcha", "<图>", "<输入框>"] 调用本地 ONNX 模型识别文字验证码（验证码图片没有 @ref 时可直接传 ["captcha", "auto", "<输入框@ref>"] 自动定位图片并识别填入），以及 ["auth-transfer", "<目标地址B>"] 跨源注入 cookies/localStorage/sessionStorage。',
     parameters: {
       type: 'object',
       properties: {

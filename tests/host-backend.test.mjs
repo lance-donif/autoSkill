@@ -325,3 +325,76 @@ test('autoskill_browser forwards directly to /api/browser/raw without journaling
   const journalRoot = join(workspace, '.local', 'host-operations');
   await assert.rejects(readdir(journalRoot), { code: 'ENOENT' });
 });
+
+test('HostService.browser assigns a stable per-conversation dsh session when omitted and preserves explicit session', async (t) => {
+  const { service, state } = await fixture(t);
+  await service.browser(agent('conv-alpha'), { args: ['open', 'https://example.invalid'] });
+  await service.browser(agent('conv-alpha'), { args: ['snapshot', '-i'] });
+  await service.browser(agent('conv-beta'), { args: ['open', 'https://example.invalid'] });
+  await service.browser(agent('conv-alpha'), { args: ['snapshot', '-i'], session: 'custom-session' });
+  const sessions = state.requests.map((entry) => entry.body.session);
+  assert.match(sessions[0], /^dsh-[a-f0-9]{12}$/);
+  assert.equal(sessions[1], sessions[0], 'same DSH conversation must reuse its default browser session');
+  assert.match(sessions[2], /^dsh-[a-f0-9]{12}$/);
+  assert.notEqual(sessions[2], sessions[0], 'distinct DSH conversations must isolate browser sessions');
+  assert.equal(sessions[3], 'custom-session', 'explicit session must be preserved');
+});
+
+test('HostService.request and browser format structured, non-JSON, and non-Error failures without [object Object]', async (t) => {
+  const cases = [
+    {
+      name: 'FastAPI 422 array detail',
+      fetch: () => Promise.resolve(new Response(JSON.stringify({ detail: [{ loc: ['body', 'args'], msg: 'field required' }] }), { status: 422 })),
+      expect: /field required/,
+      status: 422,
+    },
+    {
+      name: 'structured error object',
+      fetch: () => Promise.resolve(new Response(JSON.stringify({ code: 'browser_failed', error: { reason: 'daemon crashed', exit_code: 2 } }), { status: 500 })),
+      expect: /daemon crashed/,
+      code: 'browser_failed',
+      status: 500,
+    },
+    {
+      name: 'plain text non-JSON error body',
+      fetch: () => Promise.resolve(new Response('Bad Gateway from proxy', { status: 502 })),
+      expect: /Bad Gateway from proxy/,
+      status: 502,
+    },
+    {
+      name: 'empty non-JSON error body',
+      fetch: () => Promise.resolve(new Response('', { status: 503 })),
+      expect: /autoSkill HTTP 503/,
+      status: 503,
+    },
+    {
+      name: 'non-Error plain object thrown by fetch',
+      fetch: () => Promise.reject({ reason: 'socket hang up', port: 8787 }),
+      expect: /socket hang up/,
+      code: 'transport_error',
+    },
+    {
+      name: 'AbortError with object message preserves name and code',
+      fetch: () => Promise.reject({ name: 'AbortError', code: 'ABORT_ERR', message: { reason: 'caller cancelled' } }),
+      expect: /caller cancelled/,
+      nameProp: 'AbortError',
+      code: 'ABORT_ERR',
+    },
+  ];
+  for (const item of cases) {
+    const { service } = await fixture(t, { fetch: item.fetch });
+    await assert.rejects(
+      service.browser(agent('conv-err'), { args: ['snapshot', '-i'] }),
+      (error) => {
+        assert.ok(error instanceof Error, item.name);
+        assert.equal(typeof error.message, 'string', item.name);
+        assert.ok(!error.message.includes('[object Object]'), `${item.name}: ${error.message}`);
+        assert.match(error.message, item.expect, item.name);
+        if (item.status !== undefined) assert.equal(error.status, item.status, item.name);
+        if (item.code !== undefined) assert.equal(error.code, item.code, item.name);
+        if (item.nameProp !== undefined) assert.equal(error.name, item.nameProp, item.name);
+        return true;
+      },
+    );
+  }
+});

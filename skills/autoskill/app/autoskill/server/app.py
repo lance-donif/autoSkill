@@ -7,6 +7,8 @@ import contextlib
 import json
 import os
 import re
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -362,6 +364,46 @@ def _raw_browser_launch(headed: bool | None, insecure_tls: bool = False) -> list
     return filtered
 
 
+def _browser_mode_file(browser_session: str) -> Path:
+    return paths.browser_control() / f"{browser_session}.mode.json"
+
+
+def _read_browser_mode(browser_session: str) -> dict | None:
+    try:
+        data = json.loads(_browser_mode_file(browser_session).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _clear_browser_mode(browser_session: str) -> None:
+    with contextlib.suppress(OSError):
+        _browser_mode_file(browser_session).unlink(missing_ok=True)
+
+
+def _write_browser_mode(browser_session: str, pid: int | None, headed: bool, insecure_tls: bool) -> None:
+    if pid is None:
+        _clear_browser_mode(browser_session)
+        return
+    mode_file = _browser_mode_file(browser_session)
+    with contextlib.suppress(OSError):
+        mode_file.parent.mkdir(parents=True, exist_ok=True)
+        mode_file.write_text(
+            json.dumps({"pid": pid, "headed": bool(headed), "insecure_tls": bool(insecure_tls)}),
+            encoding="utf-8",
+        )
+
+
+def _needs_browser_restart(existing_pid: int, mode: dict | None, want_headed: bool, insecure_tls: bool) -> bool:
+    if mode is None:
+        return True
+    if mode.get("pid") != existing_pid:
+        return True
+    if not isinstance(mode.get("headed"), bool) or mode["headed"] != want_headed:
+        return True
+    return bool(insecure_tls and not bool(mode.get("insecure_tls")))
+
+
 def _eval_result(value):
     return value.get("result") if isinstance(value, dict) else value
 
@@ -371,53 +413,280 @@ def _browser_error_response(error: Exception) -> JSONResponse:
     return JSONResponse({"ok": False, "code": "browser_error", "error": text, "detail": text}, status_code=400)
 
 
-def _raw_browser_captcha(browser_session: str, args: list[str], timeout: float):
-    """Capture a captcha element from the live browser session, solve via local ONNX, and optionally fill."""
-    from .. import captcha
+def _solve_captcha_isolated(png_bytes: bytes, timeout: float = 20.0) -> str:
+    """Solve a captcha image in a short-lived subprocess so ONNX never stalls the server process."""
+    run_timeout = max(1.0, min(float(timeout), 20.0))
+    env = paths.child_env()
+    app_dir = str(paths.APP)
+    existing_py = env.get("PYTHONPATH", "")
+    if app_dir not in existing_py.split(os.pathsep):
+        env["PYTHONPATH"] = f"{app_dir}{os.pathsep}{existing_py}" if existing_py else app_dir
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_png = Path(tmp_dir) / "captcha.png"
+        tmp_png.write_bytes(png_bytes)
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-m", "autoskill", "captcha", str(tmp_png)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=run_timeout,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except subprocess.TimeoutExpired:
+            raise ValueError("验证码识别超时") from None
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+    parsed = None
+    if stdout:
+        with contextlib.suppress(ValueError):
+            parsed = json.loads(stdout)
+    if isinstance(parsed, dict):
+        if proc.returncode == 0 and isinstance(parsed.get("text"), str) and parsed["text"].strip():
+            return parsed["text"].strip()
+        if parsed.get("error"):
+            raise ValueError(str(parsed["error"]))
+    if proc.returncode == 0 and stdout:
+        line = stdout.splitlines()[-1].strip()
+        if line:
+            return line
+    raise ValueError((stderr or stdout or f"验证码识别失败（退出码 {proc.returncode}）")[:300])
+
+
+def _decode_data_url_png(value: object) -> bytes:
+    if isinstance(value, str) and "," in value and value.startswith("data:image/"):
+        with contextlib.suppress(ValueError):
+            return base64.b64decode(value.split(",", 1)[1])
+    return b""
+
+
+def _looks_like_css_selector(target: str) -> bool:
+    if not target or target.startswith("@"):
+        return False
+    return bool(re.search(r"[#.\[\]>:+~=\s]", target)) or target.lower() in ("img", "canvas")
+
+
+def _screenshot_captcha_target(browser_session: str, target: str, timeout: float) -> bytes:
     from ..recorder import agent
 
-    if len(args) not in (2, 3):
-        raise ValueError("captcha 命令格式：[\"captcha\", \"<图片目标>\"] 或 [\"captcha\", \"<图片目标>\", \"<输入框目标>\"]")
-    img_target = args[1]
-    png_bytes = b""
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp_png = Path(tmp_dir) / "captcha.png"
         with contextlib.suppress(agent.AgentError):
-            agent.call(browser_session, ["screenshot", img_target, str(tmp_png)], timeout=timeout)
+            agent.call(browser_session, ["screenshot", target, str(tmp_png)], timeout=timeout)
         if tmp_png.is_file():
-            png_bytes = tmp_png.read_bytes()
+            return tmp_png.read_bytes()
+    return b""
+
+
+def _capture_explicit_css_captcha(browser_session: str, selector: str, timeout: float) -> tuple[bytes, bool]:
+    """Inspect a CSS selector target and extract PNG via canvas; returns (png_bytes, is_input)."""
+    from ..recorder import agent
+
+    selector_json = json.dumps(selector)
+    inspect_js = (
+        "(() => {"
+        f" const el = document.querySelector({selector_json});"
+        " if (!el) return JSON.stringify({kind: 'missing'});"
+        " const tag = (el.tagName || '').toUpperCase();"
+        " if (tag === 'INPUT' || tag === 'TEXTAREA') return JSON.stringify({kind: 'input'});"
+        " if (tag !== 'IMG' && tag !== 'CANVAS') return JSON.stringify({kind: 'other'});"
+        " try {"
+        "   if (tag === 'CANVAS') return JSON.stringify({kind: 'image', dataUrl: el.toDataURL('image/png')});"
+        "   const w = el.naturalWidth || el.width || el.clientWidth;"
+        "   const h = el.naturalHeight || el.height || el.clientHeight;"
+        "   if (!w || !h) return JSON.stringify({kind: 'empty'});"
+        "   const c = document.createElement('canvas');"
+        "   c.width = w; c.height = h;"
+        "   c.getContext('2d').drawImage(el, 0, 0, w, h);"
+        "   return JSON.stringify({kind: 'image', dataUrl: c.toDataURL('image/png')});"
+        " } catch (_e) { return JSON.stringify({kind: 'tainted'}); }"
+        "})()"
+    )
+    try:
+        raw = _eval_result(agent.call(browser_session, ["eval", "--stdin"], stdin_text=inspect_js, timeout=timeout))
+    except agent.AgentError:
+        return b"", False
+    if isinstance(raw, str) and raw.startswith("data:image/"):
+        return _decode_data_url_png(raw), False
+    info = {}
+    if isinstance(raw, str) and raw:
+        with contextlib.suppress(ValueError):
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                info = parsed
+    elif isinstance(raw, dict):
+        info = raw
+    kind = info.get("kind")
+    if kind == "input":
+        return b"", True
+    if kind == "image":
+        png = _decode_data_url_png(info.get("dataUrl"))
+        if png:
+            return png, False
+    if kind == "tainted":
+        return _screenshot_captcha_target(browser_session, selector, timeout), False
+    return b"", False
+
+
+_CAPTCHA_DISCOVER_JS = """(() => {
+  const kw = /captcha|验证码|code|verify|kaptcha|checkcode|vcode|yzm|authcode|imgcode/i;
+  const esc = (s) => (window.CSS && CSS.escape) ? CSS.escape(s) : String(s).replace(/([^a-zA-Z0-9_-])/g, '\\\\$1');
+  const cssPath = (el) => {
+    if (!el || el.nodeType !== 1) return '';
+    if (el.id && document.querySelectorAll('#' + esc(el.id)).length === 1) return '#' + esc(el.id);
+    const parts = [];
+    let cur = el;
+    while (cur && cur.nodeType === 1 && cur !== document.body && parts.length < 6) {
+      if (cur.id && document.querySelectorAll('#' + esc(cur.id)).length === 1) {
+        parts.unshift('#' + esc(cur.id));
+        break;
+      }
+      const tag = cur.tagName.toLowerCase();
+      let idx = 1;
+      let sib = cur.previousElementSibling;
+      while (sib) { if (sib.tagName === cur.tagName) idx += 1; sib = sib.previousElementSibling; }
+      parts.unshift(tag + ':nth-of-type(' + idx + ')');
+      cur = cur.parentElement;
+    }
+    const sel = parts.join(' > ');
+    try { return (sel && document.querySelector(sel) === el) ? sel : ''; } catch (_e) { return ''; }
+  };
+  const isVisible = (el, minW, minH, maxW, maxH) => {
+    const r = el.getBoundingClientRect();
+    if (!r || r.width < minW || r.height < minH || r.width > maxW || r.height > maxH) return false;
+    const st = window.getComputedStyle(el);
+    if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) return false;
+    if (el.tagName === 'IMG' && (!el.complete || el.naturalWidth === 0)) return false;
+    return true;
+  };
+  let captchaInput = null;
+  for (const inp of document.querySelectorAll('input')) {
+    const t = (inp.type || 'text').toLowerCase();
+    if (['hidden', 'submit', 'button', 'checkbox', 'radio', 'password', 'file'].includes(t)) continue;
+    if (!isVisible(inp, 30, 14, 600, 120)) continue;
+    const labelText = inp.id ? ((document.querySelector('label[for="' + esc(inp.id) + '"]') || {}).textContent || '') : '';
+    const text = [inp.placeholder, inp.name, inp.id, inp.className, inp.getAttribute('aria-label'), labelText].join(' ');
+    if (kw.test(text)) { captchaInput = inp; break; }
+  }
+  const nearSet = new Set();
+  if (captchaInput) {
+    let box = captchaInput.parentElement;
+    for (let depth = 0; box && depth < 4; depth += 1, box = box.parentElement) {
+      for (const el of box.querySelectorAll('img, canvas')) nearSet.add(el);
+      if (nearSet.size > 0) break;
+    }
+  }
+  let best = null;
+  let bestScore = 0;
+  for (const el of document.querySelectorAll('img, canvas')) {
+    if (!isVisible(el, 20, 12, 600, 250)) continue;
+    const r = el.getBoundingClientRect();
+    const src = el.tagName === 'IMG' ? (el.getAttribute('src') || '') : '';
+    const hay = [el.alt, el.title, el.className, el.id, el.getAttribute('name'), el.getAttribute('aria-label'), src].join(' ');
+    let score = 0;
+    if (kw.test(hay)) score += 100;
+    if (nearSet.has(el)) score += 80;
+    if (el.tagName === 'CANVAS') score += 40;
+    if (el.tagName === 'IMG' && /^(data:image\\/|blob:)/i.test(src)) score += 35;
+    const ratio = r.width / Math.max(1, r.height);
+    if (ratio >= 1.2 && ratio <= 6.0 && r.width <= 320 && r.height <= 120) score += 20;
+    if (score > bestScore) { bestScore = score; best = el; }
+  }
+  const inputSelector = captchaInput ? cssPath(captchaInput) : '';
+  if (!best || bestScore < 35) return JSON.stringify({found: false, inputSelector});
+  let dataUrl = '';
+  let tainted = false;
+  try {
+    if (best.tagName === 'CANVAS') {
+      dataUrl = best.toDataURL('image/png');
+    } else {
+      const r = best.getBoundingClientRect();
+      const w = best.naturalWidth || best.width || Math.round(r.width);
+      const h = best.naturalHeight || best.height || Math.round(r.height);
+      if (w > 0 && h > 0) {
+        const c = document.createElement('canvas');
+        c.width = w; c.height = h;
+        c.getContext('2d').drawImage(best, 0, 0, w, h);
+        dataUrl = c.toDataURL('image/png');
+      }
+    }
+  } catch (_e) {
+    tainted = true;
+  }
+  return JSON.stringify({found: true, dataUrl, tainted, selector: cssPath(best), inputSelector});
+})()"""
+
+
+def _auto_discover_captcha(browser_session: str, timeout: float) -> tuple[bytes, str]:
+    """Locate a visible captcha image/canvas in DOM, extract PNG bytes, and return optional input selector."""
+    from ..recorder import agent
+
+    raw = _eval_result(agent.call(browser_session, ["eval", "--stdin"], stdin_text=_CAPTCHA_DISCOVER_JS, timeout=timeout))
+    if isinstance(raw, str) and raw.startswith("data:image/"):
+        return _decode_data_url_png(raw), ""
+    info = {}
+    if isinstance(raw, str) and raw:
+        with contextlib.suppress(ValueError):
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                info = parsed
+    elif isinstance(raw, dict):
+        info = raw
+    input_selector = str(info.get("inputSelector") or "")
+    if not info.get("found"):
+        return b"", input_selector
+    png_bytes = _decode_data_url_png(info.get("dataUrl"))
+    if not png_bytes and info.get("selector"):
+        png_bytes = _screenshot_captcha_target(browser_session, str(info["selector"]), timeout)
+    return png_bytes, input_selector
+
+
+def _capture_captcha_image(browser_session: str, img_target: str, input_target: str, timeout: float) -> tuple[bytes, str]:
+    """Capture captcha PNG bytes from an explicit target or fall back to DOM auto-discovery."""
+    use_auto = not img_target or img_target.lower() == "auto" or (bool(input_target) and img_target == input_target)
+    if not use_auto:
+        if img_target.startswith("@"):
+            png_bytes = _screenshot_captcha_target(browser_session, img_target, timeout)
+            if png_bytes:
+                return png_bytes, ""
+        elif _looks_like_css_selector(img_target):
+            png_bytes, is_input = _capture_explicit_css_captcha(browser_session, img_target, timeout)
+            if png_bytes:
+                return png_bytes, ""
+            if not is_input:
+                png_bytes = _screenshot_captcha_target(browser_session, img_target, timeout)
+                if png_bytes:
+                    return png_bytes, ""
+    return _auto_discover_captcha(browser_session, timeout)
+
+
+def _raw_browser_captcha(browser_session: str, args: list[str], timeout: float):
+    """Capture a captcha element from the live browser session, solve via isolated ONNX, and optionally fill."""
+    from ..recorder import agent
+
+    if len(args) not in (1, 2, 3):
+        raise ValueError("captcha 命令格式：[\"captcha\"]、[\"captcha\", \"<图片目标|auto>\"] 或 [\"captcha\", \"<图片目标|auto>\", \"<输入框目标>\"]")
+    img_target = args[1].strip() if len(args) >= 2 else ""
+    input_target = args[2].strip() if len(args) == 3 else ""
+    step_timeout = min(timeout, 15.0)
+    try:
+        png_bytes, auto_input = _capture_captcha_image(browser_session, img_target, input_target, step_timeout)
+    except agent.AgentError as error:
+        return _browser_error_response(error)
     if not png_bytes:
-        selector_json = json.dumps(img_target)
-        canvas_js = (
-            "(() => {"
-            f" const el = document.querySelector({selector_json});"
-            " if (!el) return '';"
-            " if (el.tagName === 'CANVAS') return el.toDataURL('image/png');"
-            " const w = el.naturalWidth || el.width || el.clientWidth;"
-            " const h = el.naturalHeight || el.height || el.clientHeight;"
-            " if (!w || !h) return '';"
-            " const c = document.createElement('canvas');"
-            " c.width = w; c.height = h;"
-            " c.getContext('2d').drawImage(el, 0, 0, w, h);"
-            " return c.toDataURL('image/png');"
-            "})()"
-        )
-        try:
-            raw = _eval_result(agent.call(browser_session, ["eval", canvas_js], timeout=timeout))
-        except agent.AgentError as error:
-            return _browser_error_response(error)
-        if isinstance(raw, str) and "," in raw and raw.startswith("data:image/"):
-            png_bytes = base64.b64decode(raw.split(",", 1)[1])
-    if not png_bytes:
-        message = f"未能截取验证码图片：{img_target}"
+        message = f"未能截取验证码图片：{img_target or 'auto'}"
         return JSONResponse({"ok": False, "code": "browser_error", "error": message, "detail": message}, status_code=400)
-    recognized = captcha.solve(png_bytes)
-    if len(args) == 3:
+    recognized = _solve_captcha_isolated(png_bytes, timeout=timeout)
+    fill_target = input_target if len(args) == 3 else (auto_input if len(args) == 1 else "")
+    if fill_target:
         try:
-            agent.call(browser_session, ["fill", args[2], recognized], timeout=timeout)
+            agent.call(browser_session, ["fill", fill_target, recognized], timeout=step_timeout)
         except agent.AgentError as error:
             return _browser_error_response(error)
-    data = {"text": recognized, **({"filled": args[2]} if len(args) == 3 else {})}
+    data = {"text": recognized, **({"filled": fill_target} if fill_target else {})}
     return {"ok": True, "data": data}
 
 
@@ -585,7 +854,7 @@ def _parse_browser_raw_request(body: dict, request: Request) -> tuple[list[str],
         args = [a for a in args if a != "--ignore-https-errors"]
         if not args or not args[0]:
             raise ValueError("args 必须是非空字符串数组")
-    if args[0] in rec_session.DENIED or any(a.split("=")[0] in rec_session.DENIED_FLAGS for a in args):
+    if (args[0] != "close" and args[0] in rec_session.DENIED) or any(a.split("=")[0] in rec_session.DENIED_FLAGS for a in args):
         raise ValueError(f"不允许通过 raw 接口执行 {args[0]} 或受限参数")
     raw_session = body.get("session")
     if raw_session is None:
@@ -619,15 +888,34 @@ def _execute_browser_raw(body: dict, request: Request):
         return _raw_browser_captcha(browser_session, args, timeout)
     if args[0] == "auth-transfer":
         return _raw_browser_auth_transfer(browser_session, args, timeout, project_id=project_id)
-    launch = (
-        _raw_browser_launch(headed, insecure_tls=insecure_tls)
-        if args[0] != "close" and agent._controller_pid(browser_session) is None
-        else None
-    )
+    want_headed = paths.headed() if headed is None else headed
+    launch = None
+    existing_pid = None
+    effective_insecure = insecure_tls
+    if args[0] != "close":
+        existing_pid = agent._controller_pid(browser_session)
+        if existing_pid is None:
+            launch = _raw_browser_launch(want_headed, insecure_tls=insecure_tls)
+        else:
+            mode = _read_browser_mode(browser_session)
+            if _needs_browser_restart(existing_pid, mode, want_headed, insecure_tls):
+                agent.call(browser_session, ["close"], check=False, timeout=10)
+                _clear_browser_mode(browser_session)
+                launch = _raw_browser_launch(want_headed, insecure_tls=insecure_tls)
+            else:
+                effective_insecure = bool(mode and mode.get("insecure_tls"))
     try:
         result = agent.call(browser_session, args, launch=launch, stdin_text=stdin_text, timeout=timeout)
     except agent.AgentError as error:
+        if args[0] == "close":
+            _clear_browser_mode(browser_session)
         return _browser_error_response(error)
+    if args[0] == "close":
+        _clear_browser_mode(browser_session)
+    else:
+        new_pid = agent._controller_pid(browser_session)
+        if launch is not None or new_pid != existing_pid:
+            _write_browser_mode(browser_session, new_pid, want_headed, effective_insecure)
     if (
         args[0] in ("open", "navigate")
         and headed is not True

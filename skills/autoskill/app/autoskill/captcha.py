@@ -25,6 +25,8 @@ def _model():
         meta = json.loads((FOLDER / "captcha-ctc.json").read_text(encoding="utf-8"))
         options = onnxruntime.SessionOptions()
         options.log_severity_level = 3
+        options.intra_op_num_threads = 1
+        options.inter_op_num_threads = 1
         session = onnxruntime.InferenceSession(str(FOLDER / "captcha-ctc.onnx"), options, providers=["CPUExecutionProvider"])
         _loaded = (session, meta["charset"], meta["imageShape"][1], meta["imageShape"][2])
     return _loaded

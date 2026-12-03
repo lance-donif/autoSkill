@@ -15,8 +15,50 @@ function envelope(operation, requestId, identity, data, requestState = 'complete
     identity: resultIdentity(identity, data), data };
 }
 
+export function errorText(value, fallback = 'autoSkill 请求失败', depth = 0) {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed && trimmed !== '[object Object]' ? trimmed : fallback;
+  }
+  if (value === null || value === undefined) return fallback;
+  if (typeof value !== 'object') return String(value) || fallback;
+  if (!Array.isArray(value) && depth < 4) {
+    for (const key of ['message', 'detail', 'error']) {
+      if (value[key] !== undefined && value[key] !== null) {
+        const nested = errorText(value[key], '', depth + 1);
+        if (nested) return nested;
+      }
+    }
+  }
+  try {
+    const serialized = JSON.stringify(value);
+    if (serialized && serialized !== '{}' && serialized !== '[]') return serialized;
+  } catch { /* fall through to fallback */ }
+  return fallback;
+}
+
+function transportError(error, fallback) {
+  const message = errorText(error, fallback);
+  if (error instanceof Error && error.message === message) return error;
+  const code = typeof error?.code === 'string' && error.code ? error.code : 'transport_error';
+  const wrapped = problem(code, message);
+  if (typeof error?.name === 'string' && error.name) wrapped.name = error.name;
+  if (error?.code !== undefined && typeof error.code !== 'string') wrapped.code = error.code;
+  return wrapped;
+}
+
+async function readBody(response) {
+  if (typeof response.text === 'function') {
+    const raw = await response.text();
+    if (!raw.trim()) return { parsed: null, text: '' };
+    try { return { parsed: JSON.parse(raw), text: raw }; }
+    catch { return { parsed: null, text: raw.trim() }; }
+  }
+  return { parsed: await response.json(), text: '' };
+}
+
 function failed(operation, requestId, identity, error, state) {
-  return { ...envelope(operation, requestId, identity, null, state), error: { code: error.code ?? 'transport_error', message: String(error.message ?? error) },
+  return { ...envelope(operation, requestId, identity, null, state), error: { code: error.code ?? 'transport_error', message: errorText(error) },
     recovery: { resource: 'operation', query: { request_id: requestId }, note: '中断等待不代表业务已取消；先查询原操作，不要换键重复执行。' } };
 }
 
@@ -57,16 +99,35 @@ export class HostService {
   }
 
   async request(path, { body, signal, identity, bindingToken } = {}) {
-    const response = await this.fetch(this.spec.origin + path, {
-      method: body === undefined ? 'GET' : 'POST', signal,
-      headers: { 'Content-Type': 'application/json', 'X-Autoskill-Host': 'dsh',
-        ...identityHeader('X-Autoskill-Host-Session', identity?.host_session_id), ...identityHeader('X-Autoskill-Session', identity?.task_session_id),
-        'X-Autoskill-Workflow-Binding': bindingToken ?? '' },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    });
-    const value = await response.json();
-    if (!response.ok) throw Object.assign(problem(value.code ?? 'http_error', value.error ?? value.detail ?? `autoSkill HTTP ${response.status}`), { status: response.status, details: value.details });
-    return value;
+    let response;
+    try {
+      response = await this.fetch(this.spec.origin + path, {
+        method: body === undefined ? 'GET' : 'POST', signal,
+        headers: { 'Content-Type': 'application/json', 'X-Autoskill-Host': 'dsh',
+          ...identityHeader('X-Autoskill-Host-Session', identity?.host_session_id), ...identityHeader('X-Autoskill-Session', identity?.task_session_id),
+          'X-Autoskill-Workflow-Binding': bindingToken ?? '' },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+    } catch (error) {
+      throw transportError(error, `autoSkill 请求失败 (${path})`);
+    }
+    let parsed;
+    let rawText;
+    try {
+      ({ parsed, text: rawText } = await readBody(response));
+    } catch (error) {
+      throw transportError(error, `autoSkill 响应读取失败 (HTTP ${response.status})`);
+    }
+    if (!response.ok) {
+      const code = typeof parsed?.code === 'string' && parsed.code ? parsed.code : 'http_error';
+      const fallback = `autoSkill HTTP ${response.status}`;
+      const message = parsed !== null ? errorText(parsed, fallback) : errorText(rawText, fallback);
+      throw Object.assign(problem(code, message), { status: response.status, details: parsed?.details });
+    }
+    if (parsed === null) {
+      throw Object.assign(problem('http_error', rawText || `autoSkill 返回了非 JSON 响应 (HTTP ${response.status})`), { status: response.status });
+    }
+    return parsed;
   }
 
   async context(agent, query = {}, signal = undefined) {
@@ -161,7 +222,7 @@ export class HostService {
       const state = uncertain ? 'unknown' : 'failed';
       emitRuntimeLog(this.workspace, 'warn', 'task.failed', {
         session_id: identity.task_session_id, project_id: identity.project_id, run_id: identity.run_id,
-        status: state, code: error.code ?? 'transport_error', err: String(error.message ?? error),
+        status: state, code: error.code ?? 'transport_error', err: errorText(error),
         meta: { operation: args.operation, request_id: args.request_id },
       });
       const result = failed(args.operation, args.request_id, identity, error, state);
@@ -217,8 +278,7 @@ export class HostService {
     if (!Array.isArray(args.args) || !args.args.length || !args.args.every((item) => typeof item === 'string')) {
       throw problem('validation_error', 'args 需要是非空字符串数组');
     }
-    const body = { args: args.args };
-    if (args.session !== undefined) body.session = args.session;
+    const body = { args: args.args, session: args.session === undefined ? 'dsh-' + hash(id).slice(0, 12) : args.session };
     if (args.stdin !== undefined) body.stdin = args.stdin;
     if (args.headed !== undefined) body.headed = args.headed;
     if (args.timeout !== undefined) body.timeout = args.timeout;

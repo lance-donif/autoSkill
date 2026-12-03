@@ -361,6 +361,9 @@ class RecordingPerformanceFixesTests(unittest.TestCase):
                                     headers={"X-Autoskill-Bridge": "1"})
         self.assertEqual(r_denied_flag.status_code, 400)
         # Forward valid command to agent.call on a running browser session.
+        raw_mode = paths.browser_control() / "raw-test.mode.json"
+        raw_mode.parent.mkdir(parents=True, exist_ok=True)
+        raw_mode.write_text(json.dumps({"pid": 12345, "headed": paths.headed(), "insecure_tls": False}), encoding="utf-8")
         with (mock.patch("autoskill.recorder.agent._controller_pid", return_value=12345),
               mock.patch("autoskill.recorder.agent.call", return_value={"snapshot": "@e1 ok"}) as call_mock):
             r_ok = client.post("/api/browser/raw", json={"args": ["snapshot", "-i"], "session": "raw-test", "timeout": 999},
@@ -414,6 +417,9 @@ class RecordingPerformanceFixesTests(unittest.TestCase):
 
         app = create_app(start_worker=False)
         client = TestClient(app, base_url="http://127.0.0.1:8787")
+        vp_mode = paths.browser_control() / "vp-test.mode.json"
+        vp_mode.parent.mkdir(parents=True, exist_ok=True)
+        vp_mode.write_text(json.dumps({"pid": 12345, "headed": paths.headed(), "insecure_tls": False}), encoding="utf-8")
         with (mock.patch("autoskill.recorder.agent._controller_pid", return_value=12345),
               mock.patch("autoskill.recorder.agent.call", side_effect=[{"url": "http://127.0.0.1:8080/"}, {}]) as call_mock):
             resp = client.post(

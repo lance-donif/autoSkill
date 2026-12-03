@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -17,8 +18,9 @@ APP = ROOT / "skills" / "autoskill" / "app"
 if str(APP) not in sys.path:
     sys.path.insert(0, str(APP))
 
-from autoskill import db, paths, projects, sessions
+from autoskill import captcha, db, paths, projects, sessions
 from autoskill.replay import playwright_driver
+from autoskill.server import app as server_app
 from autoskill.server.app import create_app
 
 
@@ -83,58 +85,246 @@ class AuthTransferAndCaptchaTests(unittest.TestCase):
         nav_args_idx = nav_launch.index("--args")
         self.assertIn("--start-maximized", nav_launch[nav_args_idx + 1].splitlines())
 
+    def test_raw_browser_mode_file_restarts_mismatched_daemon_and_cleans_on_close(self):
+        from starlette.testclient import TestClient
+
+        app = create_app(start_worker=False)
+        client = TestClient(app, base_url="http://127.0.0.1:8787")
+        mode_file = paths.browser_control() / "mode-sess.mode.json"
+
+        # Missing mode file with an existing headless PID must close and relaunch headed.
+        with (
+            mock.patch.object(paths, "headed", return_value=True),
+            mock.patch("autoskill.recorder.agent._controller_pid", side_effect=[111, 222]),
+            mock.patch("autoskill.recorder.agent.call", side_effect=[None, {"url": "http://127.0.0.1/"}]) as call_mock,
+        ):
+            resp = client.post(
+                "/api/browser/raw",
+                json={"args": ["open", "http://127.0.0.1/"], "session": "mode-sess", "headed": True},
+                headers={"X-Autoskill-Host": "dsh"},
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(call_mock.call_count, 2)
+        self.assertEqual(call_mock.call_args_list[0].args[1], ["close"])
+        self.assertEqual(call_mock.call_args_list[1].args[1], ["open", "http://127.0.0.1/"])
+        self.assertIn("--headed", call_mock.call_args_list[1].kwargs["launch"])
+        saved_mode = json.loads(mode_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved_mode, {"pid": 222, "headed": True, "insecure_tls": False})
+
+        # Matching PID and mode reuses the running daemon without closing or relaunching.
+        with (
+            mock.patch("autoskill.recorder.agent._controller_pid", return_value=222),
+            mock.patch("autoskill.recorder.agent.call", return_value={"snapshot": "ok"}) as reuse_mock,
+        ):
+            resp_reuse = client.post(
+                "/api/browser/raw",
+                json={"args": ["snapshot", "-i"], "session": "mode-sess", "headed": True},
+                headers={"X-Autoskill-Host": "dsh"},
+            )
+        self.assertEqual(resp_reuse.status_code, 200)
+        reuse_mock.assert_called_once_with("mode-sess", ["snapshot", "-i"], launch=None, stdin_text=None, timeout=60.0)
+
+        # Requesting insecure_tls=True on a daemon started with insecure_tls=False restarts it.
+        with (
+            mock.patch("autoskill.recorder.agent._controller_pid", side_effect=[222, 333]),
+            mock.patch("autoskill.recorder.agent.call", side_effect=[None, {"url": "https://10.0.0.1/"}]) as tls_mock,
+        ):
+            resp_tls = client.post(
+                "/api/browser/raw",
+                json={"args": ["open", "https://10.0.0.1/"], "session": "mode-sess", "headed": True, "insecure_tls": True},
+                headers={"X-Autoskill-Host": "dsh"},
+            )
+        self.assertEqual(resp_tls.status_code, 200)
+        self.assertEqual(tls_mock.call_args_list[0].args[1], ["close"])
+        self.assertIn("--ignore-https-errors", tls_mock.call_args_list[1].kwargs["launch"])
+        self.assertEqual(json.loads(mode_file.read_text(encoding="utf-8")), {"pid": 333, "headed": True, "insecure_tls": True})
+
+        # Explicit close removes the mode file.
+        with mock.patch("autoskill.recorder.agent.call", return_value={"closed": True}):
+            resp_close = client.post(
+                "/api/browser/raw",
+                json={"args": ["close"], "session": "mode-sess"},
+                headers={"X-Autoskill-Host": "dsh"},
+            )
+        self.assertEqual(resp_close.status_code, 200)
+        self.assertFalse(mode_file.exists())
+
+    def test_captcha_model_sets_single_thread_onnx_options_and_isolated_solver(self):
+        created_options = []
+
+        class FakeSessionOptions:
+            def __init__(self):
+                self.log_severity_level = None
+                self.intra_op_num_threads = None
+                self.inter_op_num_threads = None
+                created_options.append(self)
+
+        fake_ort = types.SimpleNamespace(
+            SessionOptions=FakeSessionOptions,
+            InferenceSession=lambda _path, _opts, providers=None: ("fake-session", providers),
+        )
+
+        old_loaded = captcha._loaded
+        captcha._loaded = None
+        try:
+            with mock.patch.dict(sys.modules, {"onnxruntime": fake_ort}):
+                captcha._model()
+        finally:
+            captcha._loaded = old_loaded
+        self.assertEqual(len(created_options), 1)
+        self.assertEqual(created_options[0].intra_op_num_threads, 1)
+        self.assertEqual(created_options[0].inter_op_num_threads, 1)
+
+        sample_png = b"\x89PNG\r\n\x1a\nfakepngbytes"
+        fake_ok = mock.MagicMock(returncode=0, stdout='{"text": "K7P2"}\n', stderr="")
+        with mock.patch("autoskill.server.app.subprocess.run", return_value=fake_ok) as run_mock:
+            solved = server_app._solve_captcha_isolated(sample_png, timeout=60.0)
+        self.assertEqual(solved, "K7P2")
+        cmd = run_mock.call_args.args[0]
+        self.assertEqual(cmd[:4], [sys.executable, "-m", "autoskill", "captcha"])
+        self.assertEqual(run_mock.call_args.kwargs["timeout"], 20.0)
+        self.assertIn(str(paths.APP), run_mock.call_args.kwargs["env"]["PYTHONPATH"].split(os.pathsep))
+
+        fake_plain = mock.MagicMock(returncode=0, stdout="9Q4M\n", stderr="")
+        with mock.patch("autoskill.server.app.subprocess.run", return_value=fake_plain):
+            self.assertEqual(server_app._solve_captcha_isolated(sample_png, timeout=10.0), "9Q4M")
+
+        import subprocess as sp
+
+        with (
+            mock.patch("autoskill.server.app.subprocess.run", side_effect=sp.TimeoutExpired(cmd="captcha", timeout=10.0)),
+            self.assertRaisesRegex(ValueError, "超时"),
+        ):
+            server_app._solve_captcha_isolated(sample_png, timeout=10.0)
+
     def test_raw_captcha_action_solves_and_fills_input(self):
         from starlette.testclient import TestClient
 
         app = create_app(start_worker=False)
         client = TestClient(app, base_url="http://127.0.0.1:8787")
         sample_png = b"\x89PNG\r\n\x1a\nfakepngbytes"
+        data_url = "data:image/png;base64," + base64.b64encode(sample_png).decode("ascii")
 
-        def fake_call(_session, args, **_kwargs):
-            if args[0] == "screenshot":
-                Path(args[2]).write_bytes(sample_png)
-                return {"path": args[2]}
+        def fake_call(_session, args, **kwargs):
+            self.assertLessEqual(kwargs["timeout"], 15.0)
+            if args[:2] == ["eval", "--stdin"]:
+                return {"result": json.dumps({"kind": "image", "dataUrl": data_url})}
             if args[0] == "fill":
                 return {"filled": True}
             raise AssertionError(f"unexpected args: {args}")
 
         with (
             mock.patch("autoskill.recorder.agent.call", side_effect=fake_call) as call_mock,
-            mock.patch("autoskill.captcha.solve", return_value="AB79") as solve_mock,
+            mock.patch("autoskill.server.app._solve_captcha_isolated", return_value="AB79") as solve_mock,
         ):
             resp = client.post(
                 "/api/browser/raw",
-                json={"args": ["captcha", "#captcha-img", "#captcha-input"], "session": "cap-sess"},
+                json={"args": ["captcha", "#captcha-img", "#captcha-input"], "session": "cap-sess", "timeout": 60},
                 headers={"X-Autoskill-Host": "dsh"},
             )
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.json(), {"ok": True, "data": {"text": "AB79", "filled": "#captcha-input"}})
-        solve_mock.assert_called_once_with(sample_png)
+        solve_mock.assert_called_once_with(sample_png, timeout=60.0)
         self.assertEqual(call_mock.call_count, 2)
         self.assertEqual(call_mock.call_args_list[1].args[1], ["fill", "#captcha-input", "AB79"])
 
-        # Fallback to canvas eval when screenshot does not produce a file.
-        data_url = "data:image/png;base64," + base64.b64encode(sample_png).decode("ascii")
-
-        def fallback_call(_session, args, **_kwargs):
-            if args[0] == "screenshot":
-                return {}
-            if args[0] == "eval":
-                return {"result": data_url}
+        # Same ref for image and input (e.g. ["captcha", "@e223", "@e223"]) skips screenshot and auto-discovers DOM image.
+        def same_ref_call(_session, args, **_kwargs):
+            if args[:2] == ["eval", "--stdin"]:
+                return {"result": json.dumps({"found": True, "dataUrl": data_url, "selector": "img.code", "inputSelector": "#code"})}
+            if args == ["fill", "@e223", "Z4K2"]:
+                return {"filled": True}
             raise AssertionError(f"unexpected args: {args}")
 
         with (
-            mock.patch("autoskill.recorder.agent.call", side_effect=fallback_call),
-            mock.patch("autoskill.captcha.solve", return_value="Z4K2") as solve_fallback,
+            mock.patch("autoskill.recorder.agent.call", side_effect=same_ref_call) as same_ref_mock,
+            mock.patch("autoskill.server.app._solve_captcha_isolated", return_value="Z4K2") as solve_same,
         ):
-            resp_fb = client.post(
+            resp_same = client.post(
                 "/api/browser/raw",
-                json={"args": ["captcha", "#captcha-img"], "session": "cap-sess"},
+                json={"args": ["captcha", "@e223", "@e223"], "session": "cap-sess"},
                 headers={"X-Autoskill-Host": "dsh"},
             )
-        self.assertEqual(resp_fb.status_code, 200)
-        self.assertEqual(resp_fb.json(), {"ok": True, "data": {"text": "Z4K2"}})
-        solve_fallback.assert_called_once_with(sample_png)
+        self.assertEqual(resp_same.status_code, 200)
+        self.assertEqual(resp_same.json(), {"ok": True, "data": {"text": "Z4K2", "filled": "@e223"}})
+        solve_same.assert_called_once_with(sample_png, timeout=60.0)
+        self.assertEqual(same_ref_mock.call_count, 2)
+
+    def test_raw_captcha_auto_discovery_tainted_zero_arg_and_input_selector(self):
+        from starlette.testclient import TestClient
+
+        app = create_app(start_worker=False)
+        client = TestClient(app, base_url="http://127.0.0.1:8787")
+        sample_png = b"\x89PNG\r\n\x1a\nfakepngbytes"
+        data_url = "data:image/png;base64," + base64.b64encode(sample_png).decode("ascii")
+
+        # Non-selector Chinese label with cross-origin tainted canvas falls back to screenshot on discovered CSS selector.
+        def tainted_call(_session, args, **_kwargs):
+            if args[:2] == ["eval", "--stdin"]:
+                return {"result": json.dumps({"found": True, "dataUrl": "", "tainted": True, "selector": "#vcode-img", "inputSelector": "#vcode-in"})}
+            if args[0] == "screenshot" and args[1] == "#vcode-img":
+                Path(args[2]).write_bytes(sample_png)
+                return {"path": args[2]}
+            if args == ["fill", "@e223", "M8N3"]:
+                return {"filled": True}
+            raise AssertionError(f"unexpected args: {args}")
+
+        with (
+            mock.patch("autoskill.recorder.agent.call", side_effect=tainted_call),
+            mock.patch("autoskill.server.app._solve_captcha_isolated", return_value="M8N3"),
+        ):
+            resp_tainted = client.post(
+                "/api/browser/raw",
+                json={"args": ["captcha", "验证码", "@e223"], "session": "cap-sess"},
+                headers={"X-Autoskill-Host": "dsh"},
+            )
+        self.assertEqual(resp_tainted.status_code, 200)
+        self.assertEqual(resp_tainted.json(), {"ok": True, "data": {"text": "M8N3", "filled": "@e223"}})
+
+        # Zero-arg ["captcha"] auto-discovers both image and input selector and fills it.
+        def zero_arg_call(_session, args, **_kwargs):
+            if args[:2] == ["eval", "--stdin"]:
+                return {"result": json.dumps({"found": True, "dataUrl": data_url, "selector": "#vcode-img", "inputSelector": "#vcode-in"})}
+            if args == ["fill", "#vcode-in", "Q9W8"]:
+                return {"filled": True}
+            raise AssertionError(f"unexpected args: {args}")
+
+        with (
+            mock.patch("autoskill.recorder.agent.call", side_effect=zero_arg_call),
+            mock.patch("autoskill.server.app._solve_captcha_isolated", return_value="Q9W8"),
+        ):
+            resp_zero = client.post(
+                "/api/browser/raw",
+                json={"args": ["captcha"], "session": "cap-sess"},
+                headers={"X-Autoskill-Host": "dsh"},
+            )
+        self.assertEqual(resp_zero.status_code, 200)
+        self.assertEqual(resp_zero.json(), {"ok": True, "data": {"text": "Q9W8", "filled": "#vcode-in"}})
+
+        # Passing an <input> CSS selector as img_target triggers auto-discovery instead of screenshotting the input.
+        eval_calls = 0
+
+        def input_selector_call(_session, args, **_kwargs):
+            nonlocal eval_calls
+            if args[:2] == ["eval", "--stdin"]:
+                eval_calls += 1
+                if eval_calls == 1:
+                    return {"result": json.dumps({"kind": "input"})}
+                return {"result": json.dumps({"found": True, "dataUrl": data_url, "selector": "#vcode-img", "inputSelector": "#captcha-input"})}
+            raise AssertionError(f"unexpected args: {args}")
+
+        with (
+            mock.patch("autoskill.recorder.agent.call", side_effect=input_selector_call),
+            mock.patch("autoskill.server.app._solve_captcha_isolated", return_value="P5R6"),
+        ):
+            resp_inp = client.post(
+                "/api/browser/raw",
+                json={"args": ["captcha", "#captcha-input"], "session": "cap-sess"},
+                headers={"X-Autoskill-Host": "dsh"},
+            )
+        self.assertEqual(resp_inp.status_code, 200)
+        self.assertEqual(resp_inp.json(), {"ok": True, "data": {"text": "P5R6"}})
+        self.assertEqual(eval_calls, 2)
 
     def test_clone_state_for_origin_mirrors_cookies_local_and_session_storage(self):
         source_state = {

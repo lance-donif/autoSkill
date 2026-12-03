@@ -79,7 +79,7 @@ DSH 注册命令中的 `--runtime-context <绑定值>` 同时固定 workspace �
 | `login <项目> [--force]` | 执行登录用例并保存登录态；`--force` 忽略已保存的登录态 |
 | `captcha <图片文件>` | 使用内置离线 ONNX 模型识别本地文字验证码图片（PNG/JPEG，字母/数字），返回 `{"text": "..."}` |
 
-用例里的凭据写作 `${ENV:名称}`；录制时在命令行写 `secret:名称`。没有保存时回退到同名环境变量。DSH 原生工具 `autoskill_browser` 另支持 `["captcha", "<图目标>", "<输入框目标>"]`（内置离线模型识别并填入文字验证码）、`["auth-transfer", "<目标地址B>"]`（跨源注入 cookies/localStorage/sessionStorage 并刷新）以及 `insecure_tls: true` / `project_id` 参数。
+用例里的凭据写作 `${ENV:名称}`；录制时在命令行写 `secret:名称`。没有保存时回退到同名环境变量。DSH 原生工具 `autoskill_browser` 另支持 `["captcha", "<图目标>", "<输入框目标>"]`（内置离线模型识别并填入文字验证码；验证码图片没有 `@ref` 时可直接传 `["captcha", "auto", "<输入框@ref>"]` 自动定位图片并调用本地 ONNX 识别填入）、`["auth-transfer", "<目标地址B>"]`（跨源注入 cookies/localStorage/sessionStorage 并刷新）以及 `insecure_tls: true` / `project_id` 参数。
 
 ## 声明式用例提交
 
