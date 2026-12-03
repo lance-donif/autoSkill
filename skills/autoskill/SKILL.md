@@ -30,11 +30,11 @@ description: 在 DSH/AI 对话中一次完成黑盒测试与回归维护：识�
 
 ### 3. 原生 `agent-browser` 快速黑盒实测
 
-用原生 `agent-browser`（DSH 沙箱内用 `autoskill_browser`）直接操作页面验证每条业务预期，定位真实缺陷或上下游依赖缺口。已有用例完全覆盖时用 `plan link <行号> <用例ID>` 关联后直接 `run <项目> --case <用例ID>`。唯一测试数据统一用 `{{RAND}}`，自己造数、自己清理。
+用原生 `agent-browser`（DSH 沙箱内用 `autoskill_browser`）探页实测时保持桌面视口（`1920x1080`，如 `agent-browser set viewport 1920 1080`）以对齐冷启 Playwright 回放布局，直接操作页面验证每条业务预期，定位真实缺陷或上下游依赖缺口。已有用例完全覆盖时用 `plan link <行号> <用例ID>` 关联后直接 `run <项目> --case <用例ID>`。唯一测试数据统一用 `{{RAND}}`，自己造数、自己清理。
 
 ### 4. 声明式提交 + 冷启 Playwright 回放通过才入库
 
-实测确认路径与定位器后，优先用声明式命令提交新建或更新用例（含 `depends_on`），经冷启 Playwright 回放通过后自动入库：
+实测确认路径与定位器后，优先用声明式命令提交新建或更新用例（含 `depends_on`），提交 JSON 将可执行步骤写在 `"actions"` 并配合 `"start_url"` 与 `"assertions"`（`"steps"` 仅作 Excel 人类可读文案），经冷启 Playwright 回放通过后自动入库：
 
 ```
 autoskill case submit <项目> --file - --plan TC-001 [--update <用例ID>] [--update-expected] --wait

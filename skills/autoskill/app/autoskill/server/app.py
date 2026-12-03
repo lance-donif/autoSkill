@@ -350,6 +350,9 @@ def _execute_browser_raw(body: dict, request: Request):
         result = agent.call(browser_session, args, launch=launch, stdin_text=stdin_text, timeout=timeout)
     except agent.AgentError as error:
         return JSONResponse({"ok": False, "code": "browser_error", "error": str(error), "detail": str(error)}, status_code=400)
+    if args[0] == "open" and not any(a.split("=")[0] in ("--viewport", "--viewport-size") for a in args):
+        with contextlib.suppress(agent.AgentError):
+            agent.call(browser_session, ["set", "viewport", "1920", "1080"], check=False, timeout=15)
     if (
         args[0] == "snapshot"
         and isinstance(result, dict)

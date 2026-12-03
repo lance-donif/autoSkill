@@ -408,6 +408,73 @@ class RecordingPerformanceFixesTests(unittest.TestCase):
         self.assertEqual(other.status_code, 200)
         self.assertIn("refs", other.json()["data"])
 
+    def test_api_browser_raw_open_sets_desktop_viewport_safely(self):
+        from starlette.testclient import TestClient
+
+        app = create_app(start_worker=False)
+        client = TestClient(app, base_url="http://127.0.0.1:8787")
+        with (mock.patch("autoskill.recorder.agent._controller_pid", return_value=12345),
+              mock.patch("autoskill.recorder.agent.call", side_effect=[{"url": "http://127.0.0.1:8080/"}, {}]) as call_mock):
+            resp = client.post(
+                "/api/browser/raw",
+                json={"args": ["open", "http://127.0.0.1:8080/"], "session": "vp-test"},
+                headers={"X-Autoskill-Host": "dsh"},
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json(), {"ok": True, "data": {"url": "http://127.0.0.1:8080/"}})
+        self.assertEqual(call_mock.call_count, 2)
+        self.assertEqual(
+            call_mock.call_args_list[1],
+            mock.call("vp-test", ["set", "viewport", "1920", "1080"], check=False, timeout=15),
+        )
+
+        # Viewport failure must not fail a valid open.
+        with (mock.patch("autoskill.recorder.agent._controller_pid", return_value=12345),
+              mock.patch("autoskill.recorder.agent.call", side_effect=[{"url": "http://127.0.0.1:8080/"}, rec_session.agent.AgentError("vp fail")])):
+            resp_safe = client.post(
+                "/api/browser/raw",
+                json={"args": ["open", "http://127.0.0.1:8080/"], "session": "vp-test"},
+                headers={"X-Autoskill-Host": "dsh"},
+            )
+        self.assertEqual(resp_safe.status_code, 200)
+        self.assertEqual(resp_safe.json(), {"ok": True, "data": {"url": "http://127.0.0.1:8080/"}})
+
+        # Explicit viewport flag skips automatic desktop viewport override.
+        with (mock.patch("autoskill.recorder.agent._controller_pid", return_value=12345),
+              mock.patch("autoskill.recorder.agent.call", return_value={"url": "http://127.0.0.1:8080/"}) as skip_mock):
+            resp_custom = client.post(
+                "/api/browser/raw",
+                json={"args": ["open", "http://127.0.0.1:8080/", "--viewport=390x844"], "session": "vp-test"},
+                headers={"X-Autoskill-Host": "dsh"},
+            )
+        self.assertEqual(resp_custom.status_code, 200)
+        self.assertEqual(skip_mock.call_count, 1)
+
+    def test_commands_md_case_submit_example_validates_against_ir(self):
+        import re
+
+        from autoskill import case_submission
+        from autoskill.replay import ir
+
+        doc = (ROOT / "skills" / "autoskill" / "references" / "commands.md").read_text(encoding="utf-8")
+        section = doc.split("## 声明式用例提交", 1)[1].split("\n## ", 1)[0]
+        match = re.search(r"```json\s*(\{.*?\})\s*```", section, re.DOTALL)
+        self.assertIsNotNone(match, "case submit JSON example not found in commands.md")
+        payload = json.loads(match.group(1))
+        self.assertIn("start_url", payload)
+        self.assertIn("actions", payload)
+        self.assertNotIn("steps", payload)
+        automation = case_submission._normalize_ui_automation(
+            payload,
+            {"start_url": "/"},
+            {"base_url": "http://127.0.0.1:8080"},
+            None,
+        )
+        ir.validate(automation)
+        self.assertEqual(automation["start_url"], "/orders/new")
+        self.assertGreaterEqual(len(automation["actions"]), 2)
+        self.assertGreaterEqual(len(automation["assertions"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

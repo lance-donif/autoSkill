@@ -86,15 +86,15 @@ DSH 注册命令中的 `--runtime-context <绑定值>` 同时固定 workspace �
 | --- | --- |
 | `case submit <项目> --file <JSON\|-> [--plan <TC-ID>] [--update <用例ID>] [--update-expected] [--wait [秒]] [--headed\|--headless]` | 声明式提交新建或更新用例，自动执行冷启 Playwright 回放，仅在回放真实通过后入库。`--plan` 绑定设计行并回填结果；`--update` 原地更新已有用例（定位器、路径或新增上下游步骤可直接更新）；若修改了业务预期，须显式加 `--update-expected`（仅需求或代码明确改规则时允许，绝不把真 Bug 改绿）；`--wait` 阻塞等待冷启回放与入库完成（默认 300 秒） |
 
-`autoskill case submit` 接收单个用例 JSON（支持 `target` 简写与 `depends_on` 前置依赖），示例：
+`autoskill case submit` 接收单个用例 JSON（支持 `target` 简写与 `depends_on` 前置依赖；可执行步骤写在 `"actions"`，`"steps"` 仅用于 Excel 人类可读步骤文案），示例：
 
 ```json
 {
   "title": "新建工单并验证列表展示",
   "module": "工单管理",
   "depends_on": ["UI-LOGIN"],
-  "steps": [
-    {"action": "goto", "url": "/orders/new"},
+  "start_url": "/orders/new",
+  "actions": [
     {"action": "fill", "target": "label=工单标题", "value": "巡检-{{RAND}}"},
     {"action": "click", "target": "role=button:提交"}
   ],
