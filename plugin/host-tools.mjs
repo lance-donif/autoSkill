@@ -89,16 +89,16 @@ export function toolDefinitions(service) {
     presentResult: (args, result) => presentation(args, result),
   }, {
     name: 'autoskill_browser',
-    description: '直接通过本地后台服务执行原生 agent-browser 命令（沙箱直通，无 CLI 进程开销）；另支持 ["captcha", "<图>", "<输入框>"] 调用本地 ONNX 模型识别文字验证码（验证码图片没有 @ref 时可直接传 ["captcha", "auto", "<输入框@ref>"] 自动定位图片并识别填入），以及 ["auth-transfer", "<目标地址B>"] 跨源注入 cookies/localStorage/sessionStorage。',
+    description: '直通本地 agent-browser：open/navigate、snapshot -i/-c、click、fill、press、wait、eval（不是 evaluate）、tab list、close。禁止用 screenshot + read_image 看页面或读验证码；看页面用 snapshot，文字验证码直接用 ["captcha", "auto", "<输入框@ref>"] 调用本地 ONNX 识别填入，也可指定图片目标。支持 ["auth-transfer", "<目标地址B>"] 跨源注入 cookies/localStorage/sessionStorage。headed 仅首次启动生效，日常省略；insecure_tls:true 同会话自动保持。',
     parameters: {
       type: 'object',
       properties: {
         session: { type: 'string' },
-        args: { type: 'array', items: { type: 'string' } },
-        stdin: { type: 'string' },
-        headed: { type: 'boolean' },
+        args: { type: 'array', items: { type: 'string' }, description: '原生命令数组，如 ["snapshot", "-i"]、["eval", "--stdin"]、["captcha", "auto", "@e14"]；不使用 evaluate 或 screenshot + read_image。' },
+        stdin: { type: 'string', description: 'eval --stdin 的完整 JavaScript 表达式；多语句使用 (() => { ... })()。' },
+        headed: { type: 'boolean', description: '仅首次启动时决定是否显示浏览器，日常命令省略，活跃会话保持原窗口。' },
         timeout: { type: 'number' },
-        insecure_tls: { type: 'boolean' },
+        insecure_tls: { type: 'boolean', description: '跳过自签名证书校验；开启后同会话自动保持，也会继承匹配项目的设置。' },
         project_id: { type: 'string' },
       },
       required: ['args'],

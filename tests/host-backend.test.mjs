@@ -374,11 +374,11 @@ test('HostService.request and browser format structured, non-JSON, and non-Error
       code: 'transport_error',
     },
     {
-      name: 'AbortError with object message preserves name and code',
+      name: 'AbortError with object message uses the cancellation contract',
       fetch: () => Promise.reject({ name: 'AbortError', code: 'ABORT_ERR', message: { reason: 'caller cancelled' } }),
-      expect: /caller cancelled/,
+      expect: /操作已取消/,
       nameProp: 'AbortError',
-      code: 'ABORT_ERR',
+      code: 'ABORTED',
     },
   ];
   for (const item of cases) {
@@ -397,4 +397,34 @@ test('HostService.request and browser format structured, non-JSON, and non-Error
       },
     );
   }
+});
+
+test('HostService normalizes user cancellation during fetch and response reading', async (t) => {
+  const { service } = await fixture(t);
+  const cancelled = (error) => {
+    assert.equal(error.name, 'AbortError');
+    assert.equal(error.code, 'ABORTED');
+    assert.equal(error.message, '操作已取消');
+    return true;
+  };
+  await assert.rejects(
+    service.browser(agent('cancelled'), { args: ['snapshot', '-i'] }, AbortSignal.abort({ kind: 'user' })),
+    cancelled,
+  );
+  for (const reason of [{ kind: 'user' }, { code: 'ABORTED' }, new DOMException('aborted', 'AbortError')]) {
+    for (const duringBody of [false, true]) {
+      service.fetch = () => duringBody
+        ? Promise.resolve({ ok: true, status: 200, text: () => Promise.reject(reason) })
+        : Promise.reject(reason);
+      await assert.rejects(service.browser(agent('cancelled'), { args: ['snapshot'] }), cancelled);
+    }
+  }
+  const controller = new AbortController();
+  service.fetch = () => Promise.resolve({
+    ok: true, status: 200, text: () => {
+      controller.abort({ kind: 'user' });
+      return Promise.reject(new Error('stream closed'));
+    },
+  });
+  await assert.rejects(service.request('/api/browser/raw', { signal: controller.signal }), cancelled);
 });

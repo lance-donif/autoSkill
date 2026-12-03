@@ -419,7 +419,7 @@ class RecordingPerformanceFixesTests(unittest.TestCase):
         client = TestClient(app, base_url="http://127.0.0.1:8787")
         vp_mode = paths.browser_control() / "vp-test.mode.json"
         vp_mode.parent.mkdir(parents=True, exist_ok=True)
-        vp_mode.write_text(json.dumps({"pid": 12345, "headed": paths.headed(), "insecure_tls": False}), encoding="utf-8")
+        vp_mode.write_text(json.dumps({"pid": 12345, "headed": False, "insecure_tls": False}), encoding="utf-8")
         with (mock.patch("autoskill.recorder.agent._controller_pid", return_value=12345),
               mock.patch("autoskill.recorder.agent.call", side_effect=[{"url": "http://127.0.0.1:8080/"}, {}]) as call_mock):
             resp = client.post(

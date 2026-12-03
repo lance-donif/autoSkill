@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import types
 import unittest
@@ -131,13 +134,32 @@ class AuthTransferAndCaptchaTests(unittest.TestCase):
         ):
             resp_tls = client.post(
                 "/api/browser/raw",
-                json={"args": ["open", "https://10.0.0.1/"], "session": "mode-sess", "headed": True, "insecure_tls": True},
+                json={"args": ["open", "https://10.0.0.1/"], "session": "mode-sess", "headed": False, "insecure_tls": True},
                 headers={"X-Autoskill-Host": "dsh"},
             )
         self.assertEqual(resp_tls.status_code, 200)
         self.assertEqual(tls_mock.call_args_list[0].args[1], ["close"])
+        self.assertEqual(tls_mock.call_count, 2)
+        self.assertIn("--headed", tls_mock.call_args_list[1].kwargs["launch"])
         self.assertIn("--ignore-https-errors", tls_mock.call_args_list[1].kwargs["launch"])
         self.assertEqual(json.loads(mode_file.read_text(encoding="utf-8")), {"pid": 333, "headed": True, "insecure_tls": True})
+
+        # Daily commands cannot downgrade TLS or replace the tracked headed browser.
+        for command in (["snapshot", "-i"], ["navigate", "https://10.0.0.1/home"]):
+            with (
+                self.subTest(command=command),
+                mock.patch.object(paths, "headed", return_value=False),
+                mock.patch("autoskill.recorder.agent._controller_pid", return_value=333),
+                mock.patch("autoskill.recorder.agent.call", return_value={"snapshot": "current page"}) as active_mock,
+            ):
+                response = client.post(
+                    "/api/browser/raw",
+                    json={"args": command, "session": "mode-sess", "headed": False, "insecure_tls": False},
+                    headers={"X-Autoskill-Host": "dsh"},
+                )
+                self.assertEqual(response.status_code, 200)
+                active_mock.assert_called_once_with("mode-sess", command, launch=None, stdin_text=None, timeout=60.0)
+                self.assertEqual(json.loads(mode_file.read_text(encoding="utf-8")), {"pid": 333, "headed": True, "insecure_tls": True})
 
         # Explicit close removes the mode file.
         with mock.patch("autoskill.recorder.agent.call", return_value={"closed": True}):
@@ -148,6 +170,57 @@ class AuthTransferAndCaptchaTests(unittest.TestCase):
             )
         self.assertEqual(resp_close.status_code, 200)
         self.assertFalse(mode_file.exists())
+
+    def test_raw_browser_inherits_project_tls_only_for_matching_origin_or_explicit_project(self):
+        from starlette.testclient import TestClient
+
+        project = projects.create("TLS App", "https://10.0.0.1:8443/login")
+        projects.update(project["id"], ignore_https_errors=True, allowed_origins=["https://10.0.0.2:9443"])
+        client = TestClient(create_app(start_worker=False), base_url="http://127.0.0.1:8787")
+        cases = [
+            ({"args": ["open", "https://10.0.0.1:8443/#/login"]}, True),
+            ({"args": ["navigate", "https://10.0.0.2:9443/app"]}, True),
+            ({"args": ["open", "https://10.0.0.1:9443/"]}, False),
+            ({"args": ["open", "https://10.0.0.10:8443/"]}, False),
+            ({"args": ["open", "http://10.0.0.1:8443/"]}, False),
+            ({"args": ["snapshot", "-i"]}, False),
+            ({"args": ["snapshot", "-i"], "project_id": project["id"]}, True),
+        ]
+        for body, insecure in cases:
+            with (
+                self.subTest(body=body),
+                mock.patch("autoskill.recorder.agent._controller_pid", side_effect=[None, 444]),
+                mock.patch("autoskill.recorder.agent.call", return_value={"ok": True}) as call_mock,
+            ):
+                response = client.post(
+                    "/api/browser/raw", json={**body, "session": "project-tls", "headed": True},
+                    headers={"X-Autoskill-Host": "dsh"},
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual("--ignore-https-errors" in call_mock.call_args.kwargs["launch"], insecure)
+                self.assertEqual(server_app._read_browser_mode("project-tls")["insecure_tls"], insecure)
+        projects.update(project["id"], ignore_https_errors=False)
+        self.assertFalse(server_app._project_wants_insecure_tls(["open", "https://10.0.0.1:8443/"], None))
+        self.assertFalse(server_app._project_wants_insecure_tls(["snapshot"], project["id"]))
+
+    def test_raw_browser_stale_pid_does_not_inherit_previous_mode(self):
+        from starlette.testclient import TestClient
+
+        server_app._write_browser_mode("stale", 111, True, True)
+        client = TestClient(create_app(start_worker=False), base_url="http://127.0.0.1:8787")
+        with (
+            mock.patch("autoskill.recorder.agent._controller_pid", side_effect=[222, 333]),
+            mock.patch("autoskill.recorder.agent.call", return_value={"snapshot": "ok"}) as call_mock,
+        ):
+            response = client.post(
+                "/api/browser/raw", json={"args": ["snapshot"], "session": "stale", "headed": False},
+                headers={"X-Autoskill-Host": "dsh"},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(call_mock.call_args_list[0].args[1], ["close"])
+        self.assertNotIn("--headed", call_mock.call_args.kwargs["launch"])
+        self.assertNotIn("--ignore-https-errors", call_mock.call_args.kwargs["launch"])
+        self.assertEqual(server_app._read_browser_mode("stale"), {"pid": 333, "headed": False, "insecure_tls": False})
 
     def test_captcha_model_sets_single_thread_onnx_options_and_isolated_solver(self):
         created_options = []
@@ -183,6 +256,8 @@ class AuthTransferAndCaptchaTests(unittest.TestCase):
         cmd = run_mock.call_args.args[0]
         self.assertEqual(cmd[:4], [sys.executable, "-m", "autoskill", "captcha"])
         self.assertEqual(run_mock.call_args.kwargs["timeout"], 20.0)
+        self.assertEqual(run_mock.call_args.kwargs["stdin"], subprocess.DEVNULL)
+        self.assertEqual(run_mock.call_args.kwargs["env"]["AUTOSKILL_BRIDGE"], "off")
         self.assertIn(str(paths.APP), run_mock.call_args.kwargs["env"]["PYTHONPATH"].split(os.pathsep))
 
         fake_plain = mock.MagicMock(returncode=0, stdout="9Q4M\n", stderr="")
@@ -196,6 +271,85 @@ class AuthTransferAndCaptchaTests(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "超时"),
         ):
             server_app._solve_captcha_isolated(sample_png, timeout=10.0)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows CRT stdin pipe regression")
+    def test_captcha_solver_with_parent_blocked_on_host_stdin(self):
+        from PIL import Image, ImageDraw, ImageFont
+
+        picture = Image.new("RGB", (160, 55), "white")
+        ImageDraw.Draw(picture).text((5, 5), "AB79", font=ImageFont.load_default(size=36), fill="black")
+        buffer = io.BytesIO()
+        picture.save(buffer, format="PNG")
+        png = Path(self._tmp.name) / "pipe-captcha.png"
+        png.write_bytes(buffer.getvalue())
+        expected = captcha.solve(buffer.getvalue())
+        script = textwrap.dedent(f"""
+            import json
+            import os
+            import threading
+            import time
+            from pathlib import Path
+            from autoskill.server.app import _solve_captcha_isolated
+
+            threading.Thread(target=os.read, args=(0, 1), daemon=True).start()
+            time.sleep(0.2)
+            text = _solve_captcha_isolated(Path({str(png)!r}).read_bytes(), timeout=10)
+            print(json.dumps({{"text": text}}), flush=True)
+        """)
+        output = Path(self._tmp.name) / "pipe-output.txt"
+        with output.open("w+b") as stream, subprocess.Popen(
+            [sys.executable, "-c", script], stdin=subprocess.PIPE, stdout=stream, stderr=stream,
+            env=paths.child_env({"AUTOSKILL_HOST_PIPE": "1", "AUTOSKILL_BRIDGE": "on"}),
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        ) as process:
+            try:
+                returncode = process.wait(timeout=30)
+            finally:
+                process.stdin.close()
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=10)
+        result = output.read_text(encoding="utf-8")
+        self.assertEqual(returncode, 0, result)
+        self.assertEqual(json.loads(result)["text"], expected)
+
+    def test_raw_captcha_normalizes_refs_and_discovers_image_before_container_screenshot(self):
+        from starlette.testclient import TestClient
+
+        client = TestClient(create_app(start_worker=False), base_url="http://127.0.0.1:8787")
+        png = b"captcha-image"
+        data_url = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+        for target in ("e14", "@e14", "#captcha-container"):
+            for discovered in (True, False):
+                with self.subTest(target=target, discovered=discovered):
+                    calls = []
+
+                    def fake_call(_session, args, *, calls=calls, discovered=discovered, target=target, **kwargs):
+                        calls.append(args)
+                        if args[0] == "eval":
+                            if "const el = document.querySelector(" in kwargs["stdin_text"]:
+                                return {"result": {"kind": "other"}}
+                            return {"result": {"found": discovered, "dataUrl": data_url if discovered else ""}}
+                        if args[0] == "screenshot":
+                            self.assertFalse(discovered)
+                            self.assertEqual(args[1], "#captcha-container" if target.startswith("#") else "@e14")
+                            Path(args[2]).write_bytes(png)
+                            return {}
+                        self.assertEqual(args, ["fill", "@e15", "AB79"])
+                        return {}
+
+                    with (
+                        mock.patch("autoskill.recorder.agent.call", side_effect=fake_call),
+                        mock.patch("autoskill.server.app._solve_captcha_isolated", return_value="AB79") as solve_mock,
+                    ):
+                        response = client.post(
+                            "/api/browser/raw", json={"args": ["captcha", target, "e15"], "session": "bare-ref"},
+                            headers={"X-Autoskill-Host": "dsh"},
+                        )
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.json()["data"], {"text": "AB79", "filled": "@e15"})
+                    self.assertEqual(calls[0][0], "eval")
+                    solve_mock.assert_called_once_with(png, timeout=60.0)
 
     def test_raw_captcha_action_solves_and_fills_input(self):
         from starlette.testclient import TestClient
@@ -242,7 +396,7 @@ class AuthTransferAndCaptchaTests(unittest.TestCase):
         ):
             resp_same = client.post(
                 "/api/browser/raw",
-                json={"args": ["captcha", "@e223", "@e223"], "session": "cap-sess"},
+                json={"args": ["captcha", "e223", "@e223"], "session": "cap-sess"},
                 headers={"X-Autoskill-Host": "dsh"},
             )
         self.assertEqual(resp_same.status_code, 200)

@@ -24,10 +24,8 @@ export function errorText(value, fallback = 'autoSkill 请求失败', depth = 0)
   if (typeof value !== 'object') return String(value) || fallback;
   if (!Array.isArray(value) && depth < 4) {
     for (const key of ['message', 'detail', 'error']) {
-      if (value[key] !== undefined && value[key] !== null) {
-        const nested = errorText(value[key], '', depth + 1);
-        if (nested) return nested;
-      }
+      const nested = errorText(value[key], '', depth + 1);
+      if (nested) return nested;
     }
   }
   try {
@@ -37,7 +35,10 @@ export function errorText(value, fallback = 'autoSkill 请求失败', depth = 0)
   return fallback;
 }
 
-function transportError(error, fallback) {
+function transportError(error, fallback, signal) {
+  if (signal?.aborted || error?.name === 'AbortError' || error?.code === 'ABORTED' || error?.kind === 'user') {
+    return Object.assign(problem('ABORTED', '操作已取消'), { name: 'AbortError' });
+  }
   const message = errorText(error, fallback);
   if (error instanceof Error && error.message === message) return error;
   const code = typeof error?.code === 'string' && error.code ? error.code : 'transport_error';
@@ -109,14 +110,14 @@ export class HostService {
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       });
     } catch (error) {
-      throw transportError(error, `autoSkill 请求失败 (${path})`);
+      throw transportError(error, `autoSkill 请求失败 (${path})`, signal);
     }
     let parsed;
     let rawText;
     try {
       ({ parsed, text: rawText } = await readBody(response));
     } catch (error) {
-      throw transportError(error, `autoSkill 响应读取失败 (HTTP ${response.status})`);
+      throw transportError(error, `autoSkill 响应读取失败 (HTTP ${response.status})`, signal);
     }
     if (!response.ok) {
       const code = typeof parsed?.code === 'string' && parsed.code ? parsed.code : 'http_error';

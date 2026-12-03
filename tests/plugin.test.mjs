@@ -125,6 +125,28 @@ test('host guidance accompanies the entry skill without rewriting a user case sk
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('portable and registered skills retain project coverage, continuation and honest completion rules', async () => {
+  const portable = await readFile(join(SKILL_DIR, 'SKILL.md'), 'utf8');
+  const spec = runtimeSpec({ workspace: join(tmpdir(), 'autoskill-project-coverage'), port: 8876 });
+  const [registered] = await bundledSkills(SKILL_DIR, spec);
+  for (const content of [portable, registered.content]) {
+    const workflow = content.slice(content.indexOf('## 主工作流'), content.indexOf('## 登录：'));
+    assert.match(workflow, /全部模块、功能、角色和业务依赖/);
+    assert.match(workflow, /正常、异常、边界、权限、状态变化和跨模块依赖/);
+    assert.match(workflow, /不逐模块等待用户回复/);
+    assert.match(workflow, /继续不依赖该失败的功能/);
+    assert.match(workflow, /未执行、需重验或证据缺口/);
+    assert.match(workflow, /有可继续的项目就返回实测/);
+    assert.match(workflow, /受阻或未验证内容.*未完成/);
+    assert.match(workflow, /ready.*只表示报告文件就绪，不代表项目测试完成/);
+    assert.match(workflow, /case submit.*--wait/);
+  }
+  const token = runtimeContext(spec);
+  assert.ok(registered.content.includes(`autoskill --runtime-context=${token} knowledge write`));
+  assert.match(registered.content, /报告 ready 只表示文件就绪/);
+  assert.ok(!registered.content.includes('探页确认核心交互后立即'));
+});
+
 test('without a provisioned runtime the plugin reports it instead of looking for one online', () => {
   const before = process.env.AUTOSKILL_DEV_PYTHON;
   delete process.env.AUTOSKILL_DEV_PYTHON;

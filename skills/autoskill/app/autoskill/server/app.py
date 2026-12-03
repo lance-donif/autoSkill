@@ -394,14 +394,29 @@ def _write_browser_mode(browser_session: str, pid: int | None, headed: bool, ins
         )
 
 
-def _needs_browser_restart(existing_pid: int, mode: dict | None, want_headed: bool, insecure_tls: bool) -> bool:
+def _needs_browser_restart(existing_pid: int, mode: dict | None, insecure_tls: bool) -> bool:
     if mode is None:
         return True
     if mode.get("pid") != existing_pid:
         return True
-    if not isinstance(mode.get("headed"), bool) or mode["headed"] != want_headed:
+    if not isinstance(mode.get("headed"), bool):
         return True
     return bool(insecure_tls and not bool(mode.get("insecure_tls")))
+
+
+def _project_wants_insecure_tls(args: list[str], project_id: str | None) -> bool:
+    if project_id:
+        return bool(projects.config(project_id).get("ignore_https_errors"))
+    if args[0] not in ("open", "navigate") or len(args) < 2:
+        return False
+    if urlsplit(args[1]).scheme not in ("http", "https"):
+        return False
+    origin = ir.origin_of(args[1])
+    return any(
+        project.get("ignore_https_errors")
+        and origin in {project.get("base_url"), *project.get("allowed_origins", [])}
+        for project in projects.list_all()
+    )
 
 
 def _eval_result(value):
@@ -416,7 +431,7 @@ def _browser_error_response(error: Exception) -> JSONResponse:
 def _solve_captcha_isolated(png_bytes: bytes, timeout: float = 20.0) -> str:
     """Solve a captcha image in a short-lived subprocess so ONNX never stalls the server process."""
     run_timeout = max(1.0, min(float(timeout), 20.0))
-    env = paths.child_env()
+    env = paths.child_env({"AUTOSKILL_BRIDGE": "off"})
     app_dir = str(paths.APP)
     existing_py = env.get("PYTHONPATH", "")
     if app_dir not in existing_py.split(os.pathsep):
@@ -427,6 +442,7 @@ def _solve_captcha_isolated(png_bytes: bytes, timeout: float = 20.0) -> str:
         try:
             proc = subprocess.run(
                 [sys.executable, "-m", "autoskill", "captcha", str(tmp_png)],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -646,21 +662,28 @@ def _auto_discover_captcha(browser_session: str, timeout: float) -> tuple[bytes,
 
 def _capture_captcha_image(browser_session: str, img_target: str, input_target: str, timeout: float) -> tuple[bytes, str]:
     """Capture captcha PNG bytes from an explicit target or fall back to DOM auto-discovery."""
+    from ..recorder import agent
+
     use_auto = not img_target or img_target.lower() == "auto" or (bool(input_target) and img_target == input_target)
+    fallback_target = ""
     if not use_auto:
         if img_target.startswith("@"):
-            png_bytes = _screenshot_captcha_target(browser_session, img_target, timeout)
-            if png_bytes:
-                return png_bytes, ""
+            fallback_target = img_target
         elif _looks_like_css_selector(img_target):
             png_bytes, is_input = _capture_explicit_css_captcha(browser_session, img_target, timeout)
             if png_bytes:
                 return png_bytes, ""
             if not is_input:
-                png_bytes = _screenshot_captcha_target(browser_session, img_target, timeout)
-                if png_bytes:
-                    return png_bytes, ""
-    return _auto_discover_captcha(browser_session, timeout)
+                fallback_target = img_target
+    try:
+        png_bytes, auto_input = _auto_discover_captcha(browser_session, timeout)
+    except agent.AgentError:
+        if not fallback_target:
+            raise
+        png_bytes, auto_input = b"", ""
+    if not png_bytes and fallback_target:
+        png_bytes = _screenshot_captcha_target(browser_session, fallback_target, timeout)
+    return png_bytes, auto_input
 
 
 def _raw_browser_captcha(browser_session: str, args: list[str], timeout: float):
@@ -671,6 +694,8 @@ def _raw_browser_captcha(browser_session: str, args: list[str], timeout: float):
         raise ValueError("captcha 命令格式：[\"captcha\"]、[\"captcha\", \"<图片目标|auto>\"] 或 [\"captcha\", \"<图片目标|auto>\", \"<输入框目标>\"]")
     img_target = args[1].strip() if len(args) >= 2 else ""
     input_target = args[2].strip() if len(args) == 3 else ""
+    img_target = re.sub(r"^e(\d+)$", r"@e\1", img_target)
+    input_target = re.sub(r"^e(\d+)$", r"@e\1", input_target)
     step_timeout = min(timeout, 15.0)
     try:
         png_bytes, auto_input = _capture_captcha_image(browser_session, img_target, input_target, step_timeout)
@@ -889,21 +914,25 @@ def _execute_browser_raw(body: dict, request: Request):
     if args[0] == "auth-transfer":
         return _raw_browser_auth_transfer(browser_session, args, timeout, project_id=project_id)
     want_headed = paths.headed() if headed is None else headed
+    effective_headed = want_headed
     launch = None
     existing_pid = None
     effective_insecure = insecure_tls
     if args[0] != "close":
+        effective_insecure = insecure_tls or _project_wants_insecure_tls(args, project_id)
         existing_pid = agent._controller_pid(browser_session)
         if existing_pid is None:
-            launch = _raw_browser_launch(want_headed, insecure_tls=insecure_tls)
+            launch = _raw_browser_launch(effective_headed, insecure_tls=effective_insecure)
         else:
             mode = _read_browser_mode(browser_session)
-            if _needs_browser_restart(existing_pid, mode, want_headed, insecure_tls):
+            if mode and mode.get("pid") == existing_pid:
+                if isinstance(mode.get("headed"), bool):
+                    effective_headed = mode["headed"]
+                effective_insecure = effective_insecure or bool(mode.get("insecure_tls"))
+            if _needs_browser_restart(existing_pid, mode, effective_insecure):
                 agent.call(browser_session, ["close"], check=False, timeout=10)
                 _clear_browser_mode(browser_session)
-                launch = _raw_browser_launch(want_headed, insecure_tls=insecure_tls)
-            else:
-                effective_insecure = bool(mode and mode.get("insecure_tls"))
+                launch = _raw_browser_launch(effective_headed, insecure_tls=effective_insecure)
     try:
         result = agent.call(browser_session, args, launch=launch, stdin_text=stdin_text, timeout=timeout)
     except agent.AgentError as error:
@@ -915,10 +944,10 @@ def _execute_browser_raw(body: dict, request: Request):
     else:
         new_pid = agent._controller_pid(browser_session)
         if launch is not None or new_pid != existing_pid:
-            _write_browser_mode(browser_session, new_pid, want_headed, effective_insecure)
+            _write_browser_mode(browser_session, new_pid, effective_headed, effective_insecure)
     if (
         args[0] in ("open", "navigate")
-        and headed is not True
+        and effective_headed is not True
         and not any(a.split("=")[0] in ("--viewport", "--viewport-size") for a in args)
     ):
         with contextlib.suppress(agent.AgentError):
