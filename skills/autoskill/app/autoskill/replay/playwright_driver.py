@@ -105,14 +105,15 @@ class PlaywrightDriver:
         self.allowed = list(config.get("allowed_origins", []))
         self.timeout_ms = int(float(config.get("timeout_seconds", 20)) * 1000)
         self.load_ms = int(float(config.get("page_load_seconds", 90)) * 1000)
-        self._pw = sync_playwright().start()
         self.headless = headless
         options = {"headless": headless, "args": [*paths.QUIET_CHROME_ARGS, *([] if headless else ["--start-maximized"])]}
         runtime = config.get("_execution_runtime")
         chosen, ours = ((runtime.get("browser"), runtime.get("fallback_browser")) if runtime is not None
                         else (paths.chrome(), paths.chrome(bundled=True)))
-        if chosen:
-            options["executable_path"] = chosen
+        if not (chosen or ours):
+            raise ValueError(paths.missing_chrome_message())
+        options["executable_path"] = chosen or ours
+        self._pw = sync_playwright().start()
         self._temp_folder = None
         try:
             environment = dict(os.environ)
@@ -122,7 +123,7 @@ class PlaywrightDriver:
             try:
                 self.browser = self._pw.chromium.launch(**options)
             except PlaywrightError:
-                if not ours or ours == chosen:
+                if not ours or ours == options["executable_path"]:
                     raise
                 self.browser = self._pw.chromium.launch(**{**options, "executable_path": ours})  # the user's Chrome would not start
         except Exception:

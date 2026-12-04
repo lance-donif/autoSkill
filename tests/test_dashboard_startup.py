@@ -127,7 +127,7 @@ class DashboardStartupTests(unittest.TestCase):
         self.assertEqual(self.started, [])
         self.page.evaluate('window.releaseRequest()')
         expect(self.page).to_have_url('http://127.0.0.1:8787/#/runs/run-1?range=all')
-        self.assertEqual(self.preflights, [{'case_ids': ['TC-UI-001']}])
+        self.assertEqual(self.preflights, [])
         self.assertEqual(self.started, [{'items': [{'project_id': 'review', 'case_ids': ['TC-UI-001']}],
                                        'engine': 'playwright', 'headed': False}])
 

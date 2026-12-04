@@ -247,6 +247,8 @@ def doctor(launch: bool = False) -> dict:
     problems = platforms.runtime_problems(report["platform"])
     problems += [name for name, ok in report["modules"].items() if not ok]
     problems += [name for name in ("chrome", "agent_browser") if not report[name]]
+    if not report["chrome"]:
+        report["browser_error"] = paths.missing_chrome_message()
     if launch and not problems:
         report["browser_versions"] = platforms.binary_status(report["chrome"])
         report["agent_browser_version"] = platforms.binary_status(report["agent_browser"])

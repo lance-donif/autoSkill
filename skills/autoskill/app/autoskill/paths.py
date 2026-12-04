@@ -243,9 +243,9 @@ def save_settings(**values) -> dict:
 
 
 def browser_mode() -> str:
-    """"system": the user's own Chrome first and ours as the fallback (the default); "bundled": ours only."""
+    """Prefer the bundled browser unless the user explicitly enables system Chrome."""
     mode = os.environ.get("AUTOSKILL_BROWSER") or settings().get("browser")
-    return mode if mode in ("system", "bundled") else "system"
+    return mode if mode in ("system", "bundled") else "bundled"
 
 
 def system_chrome() -> str | None:
@@ -260,22 +260,27 @@ def system_chrome() -> str | None:
 
 def chrome(bundled: bool = False) -> str | None:
     """Choose the browser for Playwright, honoring an explicit local override."""
-    prefer_system = not bundled and browser_mode() == "system"
-    configured, value = _configured_binary("chrome", "AUTOSKILL_CHROMIUM", explicit_only=prefer_system)
-    if configured:
-        return value
-    if prefer_system:
-        return system_chrome() or chrome(bundled=True)
-    return _first(_bundled_chrome_path()) or (system_chrome() if sys.platform == "linux" else None)
+    _, explicit = _configured_binary("chrome", "AUTOSKILL_CHROMIUM", explicit_only=True)
+    if explicit:
+        return explicit
+    if not bundled and browser_mode() == "system" and (system := system_chrome()):
+        return system
+    # Linux setup can provision compatible Chromium for platforms where the package cannot run.
+    if sys.platform == "linux":
+        _, setup_browser = _configured_binary("chrome", "AUTOSKILL_CHROMIUM")
+        if setup_browser:
+            return setup_browser
+    return _first(_bundled_chrome_path())
 
 
 def browser_info() -> dict:
     mode, system = browser_mode(), system_chrome()
-    configured, selected = _configured_binary("chrome", "AUTOSKILL_CHROMIUM")
-    bundled = selected if configured else _first(_bundled_chrome_path()) or (system if sys.platform == "linux" else None)
-    explicit, selected = _configured_binary("chrome", "AUTOSKILL_CHROMIUM", explicit_only=True) if mode == "system" else (False, None)
-    using = (selected if explicit else system or bundled) if mode == "system" else bundled
-    return {"mode": mode, "system": system, "bundled": bundled, "using": using}
+    return {"mode": mode, "system": system, "bundled": chrome(bundled=True), "using": chrome()}
+
+
+def missing_chrome_message() -> str:
+    help_text = "请从完整离线包解压浏览器，运行 autoskill doctor --launch 检查。"
+    return f"找不到随包浏览器：{_bundled_chrome_path()}。{help_text}"
 
 
 def chromedriver() -> str | None:

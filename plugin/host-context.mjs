@@ -47,12 +47,14 @@ function visibleSnapshot(agent, messages) {
   return null;
 }
 
-export function attachContext(ctx, service) {
+export function attachContext(ctx, service, { timeoutMs = 1500 } = {}) {
   return ctx.on('agent/pre-step', async ({ agent, turn, signal }, next) => {
     const decision = await next();
     if (decision.kind === 'reject' || signal.aborted) return decision;
     try {
-      const context = await service.context(agent, { limit: 5, runs_limit: 5 }, signal);
+      const contextSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+      const context = await service.context(agent, { limit: 5, runs_limit: 5 }, contextSignal);
+      contextSignal.throwIfAborted();
       if (!context.binding && !(context.bindings?.items?.length)) return decision;
       const key = JSON.stringify([turn, context.context_revision, context.selection]);
       if (visibleSnapshot(agent, decision.messages) === key) return decision;

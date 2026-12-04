@@ -62,7 +62,7 @@ class ApiExecutionInputTests(unittest.TestCase):
         candidate_auth = {"api_case": self.login["id"]}
         secrets.set_secret("COLD_INPUT_KEY", "synthetic-frozen-key")
         with patch.object(sessions, "load", side_effect=AssertionError("Cold HTTP must not read saved sessions")), \
-                patch.object(execution_inputs, "_playwright_browser", side_effect=AssertionError("HTTP must not probe browsers")), \
+                patch.object(paths, "chrome", side_effect=AssertionError("HTTP must not probe browsers")), \
                 read_only_database():
             receipt, frozen = execution_inputs.freeze(self.pid, [self.case["id"]], "playwright", candidate_auth=candidate_auth,
                                                       api_only=True, inputs=supplied)

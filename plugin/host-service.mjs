@@ -36,6 +36,9 @@ export function errorText(value, fallback = 'autoSkill 请求失败', depth = 0)
 }
 
 function transportError(error, fallback, signal) {
+  if (error?.name === 'TimeoutError' || signal?.reason?.name === 'TimeoutError') {
+    return problem('timeout', '等待 autoSkill 响应超时');
+  }
   if (signal?.aborted || error?.name === 'AbortError' || error?.code === 'ABORTED' || error?.kind === 'user') {
     return Object.assign(problem('ABORTED', '操作已取消'), { name: 'AbortError' });
   }
@@ -100,25 +103,27 @@ export class HostService {
     this.browserFailures = new Map();
   }
 
-  async request(path, { body, signal, identity, bindingToken } = {}) {
+  async request(path, { body, signal, identity, bindingToken, timeoutMs = 20000 } = {}) {
+    const deadline = AbortSignal.timeout(timeoutMs);
+    const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
     let response;
     try {
       response = await this.fetch(this.spec.origin + path, {
-        method: body === undefined ? 'GET' : 'POST', signal,
+        method: body === undefined ? 'GET' : 'POST', signal: requestSignal,
         headers: { 'Content-Type': 'application/json', 'X-Autoskill-Host': 'dsh',
           ...identityHeader('X-Autoskill-Host-Session', identity?.host_session_id), ...identityHeader('X-Autoskill-Session', identity?.task_session_id),
           'X-Autoskill-Workflow-Binding': bindingToken ?? '' },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       });
     } catch (error) {
-      throw transportError(error, `autoSkill 请求失败 (${path})`, signal);
+      throw transportError(error, `autoSkill 请求失败 (${path})`, requestSignal);
     }
     let parsed;
     let rawText;
     try {
       ({ parsed, text: rawText } = await readBody(response));
     } catch (error) {
-      throw transportError(error, `autoSkill 响应读取失败 (HTTP ${response.status})`, signal);
+      throw transportError(error, `autoSkill 响应读取失败 (HTTP ${response.status})`, requestSignal);
     }
     if (!response.ok) {
       const code = typeof parsed?.code === 'string' && parsed.code ? parsed.code : 'http_error';
@@ -288,7 +293,8 @@ export class HostService {
     if (args.project_id !== undefined) body.project_id = args.project_id;
     const key = JSON.stringify([id, body.session]);
     try {
-      const result = await this.request('/api/browser/raw', { body, signal, identity: identityOf(id, null) });
+      // Raw commands can combine several individually timed browser steps.
+      const result = await this.request('/api/browser/raw', { body, signal, identity: identityOf(id, null), timeoutMs: 15 * 60 * 1000 });
       this.browserFailures.delete(key);
       return result;
     } catch (error) {

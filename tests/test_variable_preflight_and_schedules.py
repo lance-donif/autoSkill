@@ -133,6 +133,12 @@ class VariablePreflightAndScheduleTests(unittest.TestCase):
             self.assertEqual(pre["by_case"], {"TC-API-002": ["missing_path", "empty_key"]})
             self.assertEqual(db.rows("SELECT id FROM runs"), [])
 
+            batch = client.post("/api/runs", json={"items": [{"project_id": pid, "case_ids": ["TC-API-002"]}]}).raise_for_status().json()
+            self.assertEqual(batch["runs"], [])
+            self.assertEqual(batch["skipped"][0]["missing_variables"], pre["missing_variables"])
+            self.assertIn("未配置可用账号", batch["skipped"][0]["reason"])
+            self.assertEqual(db.rows("SELECT id FROM runs"), [])
+
             # POST /api/runs enforces strict_variables=True and returns 400 with missing_variables.
             bad_run = client.post("/api/runs", json={"project_id": pid, "case_ids": ["TC-API-002"]})
             self.assertEqual(bad_run.status_code, 400)

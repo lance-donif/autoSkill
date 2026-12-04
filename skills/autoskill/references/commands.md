@@ -18,7 +18,7 @@
 | `project list` | 全部项目及用例数、缺少的凭据 |
 | `project show <项目>` | 单个项目的设置 |
 | `project update <项目> [--name] [--category] [--url 地址] [--environments 环境.json] [--active-environment 标识] [--timeout 秒] [--page-load 秒] [--insecure-tls on\|off]` | 修改设置。`--url` 用于补充或更换被测地址，站点已属于其他项目时拒绝；`--environments` 用 JSON 数组整体替换环境列表（每项 `id/name/base_url/variables/is_default`），`--active-environment` 切换运行环境 |
-| `settings [--browser system\|bundled]` | 本机设置：`system` 优先用本机 Chrome、随包浏览器备用（默认），`bundled` 只用随包浏览器；不带参数时显示当前使用的浏览器 |
+| `settings [--browser system\|bundled]` | 本机设置：`bundled`（默认）使用随包浏览器，`system` 优先使用本机 Chrome、随包浏览器备用。不带参数时显示当前使用的浏览器 |
 | `plan write <项目> --file 用例.json [--expected-cases 数量] [--source-doc 需求文档] [--requirement 需求名] [--deliver-to 目录] [--overwrite-delivery]` / `plan show` / `plan mark <编号> 通过\|失败\|未执行 [--note]` / `plan sync` | 用例表：生成、读取、记录结果、按设计版本、候选和指定运行回填完整表，保留未执行及失败，并按业务风险标记优先级（`P0`/`P1`/`P2`）；规则或文案更新时自动标出需重验条目。向用户交付目录 `<目标>/autoSkill交付/` 只放最新版 `功能测试用例.xlsx`（不另交付初版）；出现第二项独立需求时把原需求用例和历次报告一并迁入对应子文件夹；检测到手工改表时保留人工内容并返回 `diff_summary` 与 `merge_preview`，用户确认后加 `--overwrite-delivery` 更新。内部 `initial_excel` 与 11 列表仍保存在数据目录 `.local/case-plans/` |
 | `plan link <设计行编号> <可复用用例编号>` | 将当前会话设计行关联到同项目已有用例，不执行、不复用旧通过。先确认操作与独立断言符合本行预期，再保持相同 `--session` 执行 `run <项目> --case <可复用用例编号>`；API 流程可带 `--api-only --inputs <参数文件>`。本次真实结果回填原表，自动前置只回填表内已有明确关联的行，不增加运行报告的显式目标数 |
 | `context <项目或URL> [--limit 50] [--cursor 游标] [--knowledge-limit 5] [--knowledge-cursor 游标] [--all]` | 一步按 URL、项目名或 ID 识别项目，返回登录状态、缺少的凭据、已有用例（含 `depends_on`）与知识预览（`flows.md` / `routes.md` / `quirks.md` / `glossary.md`）；`page.cases`、`page.knowledge` 分别标明总数、剩余页及内容版本 |

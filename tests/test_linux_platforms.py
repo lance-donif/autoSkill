@@ -77,7 +77,7 @@ class LinuxPlatformTests(unittest.TestCase):
         self.assertTrue(platforms.runtime_problems({**info, "target": "linux-loongarch64"}))
 
     @unittest.skipUnless(sys.platform == "linux", "Linux path selection")
-    def test_arm_native_paths_and_explicit_broken_override(self):
+    def test_arm_native_paths_survive_an_unavailable_override(self):
         with tempfile.TemporaryDirectory() as folder:
             vendor = Path(folder)
             native = vendor / "chrome/chrome-linux-arm64/chrome"
@@ -88,7 +88,7 @@ class LinuxPlatformTests(unittest.TestCase):
                     patch.dict(os.environ, {"AUTOSKILL_BROWSER": "bundled", "AUTOSKILL_WORKSPACE": str(vendor / "data")}, clear=True):
                 self.assertEqual(paths.chrome(), str(native))
                 with patch.dict(os.environ, {"AUTOSKILL_CHROMIUM": str(vendor / "missing")}):
-                    self.assertIsNone(paths.chrome())
+                    self.assertEqual(paths.chrome(), str(native))
                 (vendor / "runtime-settings.json").write_text(json.dumps({"chrome": "/usr/local/uos/chromium"}))
                 with patch.object(paths, "_first", return_value="selected") as first:
                     self.assertEqual(paths.chrome(), "selected")

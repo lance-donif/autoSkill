@@ -20,7 +20,10 @@ export async function operationRequest(path, body, validate = (value) => value &
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: controller.signal,
     });
     let data;
-    try { data = await response.json(); } catch { throw new Error('服务响应不完整，暂时无法确认是否已受理'); }
+    try { data = await response.json(); } catch {
+      controller.signal.throwIfAborted();
+      throw new Error('服务响应不完整，暂时无法确认是否已受理');
+    }
     if (!response.ok) {
       const error = new Error(typeof data?.detail === 'string' ? data.detail : `请求没有成功（${response.status}）`);
       error.status = response.status;

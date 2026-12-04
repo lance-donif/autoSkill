@@ -282,7 +282,7 @@ def parser(*, include_run_engines: bool = True) -> argparse.ArgumentParser:
     logs.add_argument("--since", help="起始 UTC 时间戳（ISO-8601）")
     prefs = sub.add_parser("settings", help="本机设置：用哪个浏览器；不带参数时显示当前设置")
     prefs.add_argument("--browser", choices=("system", "bundled"),
-                       help="system：优先用本机 Chrome，随包浏览器备用（默认）；bundled：只用随包浏览器")
+                       help="bundled（默认）：使用随包浏览器；system：优先用本机 Chrome，随包浏览器备用")
     plan = sub.add_parser("plan", help="用例表（用例 Skill）：write / show / link / mark / sync").add_subparsers(dest="action", required=True)
     writer = plan.add_parser("write", help="把根据需求文档设计的用例写成 Excel 用例表")
     writer.add_argument("project")

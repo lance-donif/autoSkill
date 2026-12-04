@@ -85,8 +85,8 @@ export function runSettings() {
     menu.classList.add('settings');
     menu.append(
       row('显示浏览器窗口', null, toggle('显示浏览器窗口', preferredHeaded(), (on) => setHeaded(on))),
-      row('使用本机 Chrome', browser.system ? '启动失败时使用随包浏览器' : '没有找到本机 Chrome，正在使用随包浏览器',
-        toggle('使用本机 Chrome', browser.mode !== 'bundled', async (on) => {
+      row('使用本机 Chrome', browser.mode === 'system' ? (browser.system ? '启动失败时使用随包浏览器' : '没有找到本机 Chrome') : null,
+        toggle('使用本机 Chrome', browser.mode === 'system', async (on) => {
           const mode = on ? 'system' : 'bundled';
           const saved = await api('/settings', { method: 'PUT', body: { browser: mode, expected_data_id: preferenceDataId() } });
           state.status = { ...state.status, browser: saved.browser };

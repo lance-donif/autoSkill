@@ -178,20 +178,6 @@ def _binary(file: str | None) -> dict | None:
     return {"path": str(source), "sha256": _binary_hash(str(source), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)}
 
 
-def _playwright_browser() -> str | None:
-    chosen = paths.chrome()
-    if chosen:
-        return chosen
-    try:
-        from playwright.sync_api import sync_playwright
-
-        with sync_playwright() as playwright:
-            file = Path(playwright.chromium.executable_path)
-            return str(file) if file.is_file() else None
-    except (ImportError, OSError):
-        return None
-
-
 def engine_identity(engine: str, browser: bool) -> dict:
     """Pin adapter implementation, installed libraries and selected executable bytes."""
     package = Path(__file__).parent
@@ -203,7 +189,7 @@ def engine_identity(engine: str, browser: bool) -> dict:
             raise ValueError("旧执行器已下线，请用 Playwright 重新运行")
         implementations += ["replay/ui.py", "replay/tabs.py", "replay/playwright_driver.py"]
         libraries.append("playwright")
-        runtime = {"browser": _binary(_playwright_browser()), "fallback_browser": _binary(paths.chrome(bundled=True))}
+        runtime = {"browser": _binary(paths.chrome()), "fallback_browser": _binary(paths.chrome(bundled=True))}
     versions = {}
     for name in libraries:
         try:

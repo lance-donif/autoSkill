@@ -66,7 +66,7 @@ def configure(chrome: str | None = None) -> dict:
     if problems:
         return {"ok": False, "platform": info, "problems": problems}
     explicit_chrome = chrome or os.environ.get("AUTOSKILL_CHROMIUM")
-    previous_explicit, _ = paths._configured_binary("chrome", "AUTOSKILL_CHROMIUM", explicit_only=True)
+    _, previous_explicit = paths._configured_binary("chrome", "AUTOSKILL_CHROMIUM", explicit_only=True)
     candidates = [explicit_chrome or paths.chrome(bundled=True)]
     if not explicit_chrome:
         candidates.extend(shutil.which(name) for name in ("chromium", "chromium-browser", "google-chrome"))

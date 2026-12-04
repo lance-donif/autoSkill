@@ -136,4 +136,18 @@ test('real DSH pre-step waterfall preserves peers and rejection, deduplicates co
   admit(ownerA, changed);
   assert.equal(ownMessages(await preStep(ownerA, 6)).length, 0);
   assert.deepEqual(await kernel.snapshot(), afterSelection, 'publishing the new snapshot remains read-only');
+
+  const availableFetch = service.fetch;
+  service.fetch = (_url, { signal }) => new Promise((_resolve, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  });
+  const question = message('user', '自动化服务超时后继续发送');
+  const continued = await preStep(ownerA, 1, { turn: 21, messages: [question] });
+  assert.equal(continued.kind, 'enter');
+  assert.ok(continued.messages.includes(question));
+  assert.equal(ownMessages(continued).length, 0);
+  admit(ownerA, continued);
+  assert.ok(ownerA.session.snapshotEvents().some((event) => event.type === 'user/message' && event.data.id === question.id));
+  service.fetch = availableFetch;
+  assert.equal(ownMessages(await preStep(ownerA, 1, { turn: 22 })).length, 1);
 });

@@ -13,6 +13,7 @@ from .. import data_refs, db, execution_inputs, projects, runner, task_reports, 
 from ..replay import ir
 from . import jobs, metrics
 from .http import DashboardApp
+from .project_settings import _preflight_check
 
 
 def run_view(run: dict, *, results=None, connection=None) -> dict:
@@ -113,6 +114,7 @@ def report_view(run: dict) -> dict:
 
 def _create_runs(body: dict) -> dict:
     engine = body.get("engine", "playwright")
+    batch_request = bool(body.get("items"))
     items = body.get("items") or [{
         "project_id": body.get("project_id"),
         "case_ids": body.get("case_ids"),
@@ -125,6 +127,12 @@ def _create_runs(body: dict) -> dict:
     first_error: ValueError | None = None
     for item in items:
         try:
+            if batch_request:
+                check = _preflight_check(item["project_id"], item)
+                if not check["ok"]:
+                    skipped.append({"project_id": item["project_id"], "reason": check["message"],
+                                    "missing_variables": check["missing_variables"], "by_case": check["by_case"]})
+                    continue
             created.append(runner.create(
                 item["project_id"],
                 item.get("case_ids") or None,
@@ -150,7 +158,7 @@ def _create_runs(body: dict) -> dict:
             if first_error is None:
                 first_error = error
             skipped.append({"project_id": item.get("project_id"), "reason": str(error)})
-    if not created:
+    if not created and not (batch_request and skipped):
         if first_error is not None:
             raise first_error
         raise ValueError("没有可运行的用例")

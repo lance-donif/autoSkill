@@ -76,3 +76,27 @@ test('manual login continuation across host turns retains the selected browser t
   assert.match(reminder, /浏览器默认显示.*缺少图形桌面时报告受阻/);
   assert.equal(reads, 3);
 });
+
+test('stalled autoSkill context leaves three consecutive user prompts available to DSH', async () => {
+  let preStep;
+  const signals = [];
+  const service = new HostService({ workspace: '/tmp/autoskill-state-summary', origin: 'http://127.0.0.1:8787' }, {
+    fetch: (_url, { signal }) => new Promise((_resolve, reject) => {
+      signals.push(signal);
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    }),
+  });
+  attachContext({ on: (_name, handler) => { preStep = handler; } }, service, { timeoutMs: 50 });
+  for (let turn = 1; turn <= 3; turn += 1) {
+    const controller = new AbortController();
+    const decision = { kind: 'enter', messages: [{ role: 'user', content: [{ type: 'text', text: `问题 ${turn}` }] }] };
+    const outcome = await Promise.race([
+      preStep({ agent: 'host-1', turn, signal: controller.signal }, () => Promise.resolve(decision)),
+      new Promise((resolve) => setTimeout(resolve, 500, 'blocked')),
+    ]);
+    const timedOut = signals.at(-1)?.aborted;
+    controller.abort();
+    assert.equal(outcome, decision, 'DSH can process the original prompt before the user cancels');
+    assert.equal(timedOut, true, 'the stalled autoSkill request was aborted');
+  }
+});

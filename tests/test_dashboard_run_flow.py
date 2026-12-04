@@ -8,11 +8,66 @@ from autoskill import builder, deletion, projects, runner
 
 
 class RunFlowDashboardTests(DashboardWorkspace):
+    def test_second_replay_starts_when_preflight_stops_responding(self):
+        def launch():
+            self.open("cases?range=all")
+            with self.page.expect_response(lambda response: response.request.method == "POST"
+                                           and response.url.endswith("/api/runs"), timeout=10000) as started:
+                self.page.get_by_role("row").filter(has_text="TC-UI").get_by_role("button", name="运行", exact=True).click()
+            response = started.value
+            self.assertEqual(response.status, 200, response.text())
+            run_id = response.json()["runs"][0]["id"]
+            expect(self.page.locator(".run-summary .status").first).to_have_text("通过", timeout=15000)
+            return run_id
+
+        first = launch()
+        self.page.evaluate("""() => {
+            const original = window.fetch;
+            window.fetch = (url, options) => url.endsWith('/preflight')
+                ? new Promise(() => {}) : original(url, options);
+        }""")
+        second = launch()
+        self.assertNotEqual(first, second)
+
     def track_starts(self):
         requests = []
         self.page.on("request", lambda request: requests.append(request.post_data_json)
                      if request.method == "POST" and request.url.endswith("/api/runs") else None)
         return requests
+
+    def test_lost_start_response_releases_controls_without_resubmitting(self):
+        self.open("cases?range=all")
+        requests = self.track_starts()
+        self.page.evaluate("""() => {
+            const fetch = window.fetch;
+            const schedule = window.setTimeout;
+            window.setTimeout = (fn, ms, ...args) => schedule(fn, ms === 20000 ? 800 : ms, ...args);
+            let first = true;
+            window.fetch = async (url, options) => {
+                const response = await fetch(url, options);
+                if (url !== '/api/runs' || options?.method !== 'POST' || !first) return response;
+                first = false;
+                response.json = async () => {
+                    options.signal.throwIfAborted();
+                    return new Promise((_, reject) =>
+                        options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true }));
+                };
+                return response;
+            };
+        }""")
+        button = self.page.get_by_role("row").filter(has_text="TC-SLOW").get_by_role("button", name="运行", exact=True)
+        button.click()
+        receipt = self.page.locator("#launch-receipts")
+        expect(receipt).to_contain_text("启动结果未知")
+        expect(receipt).to_contain_text("等待响应超时")
+        expect(button).to_be_enabled()
+        self.assertEqual(len(requests), 1)
+        with self.page.expect_response(lambda response: response.url.endswith("/api/runs")
+                                       and response.request.method == "POST") as restarted:
+            button.click()
+        accepted = restarted.value.json()["runs"][0]["id"]
+        expect(self.page).to_have_url(re.compile("/runs/" + accepted))
+        self.assertEqual(len(requests), 2)
 
     def test_visible_scope_runs_one_real_case_and_empty_scope_cannot_post(self):
         self.open("cases?range=all")

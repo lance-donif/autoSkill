@@ -95,22 +95,16 @@ class PlatformUiE2ETests(unittest.TestCase):
                     state["order_acc"] = payload["account_id"]
             route.fulfill(status=200, content_type="application/json", body=json.dumps(build_projects()[0]))
 
-        def handle_preflight(route):
-            route.fulfill(status=200, content_type="application/json", body=json.dumps({
-                "ok": False, "missing_variables": ["tenant_id", "order_no"],
-                "by_case": {"TC-API-001": ["tenant_id", "order_no"]},
-                "account_missing": False, "base_url_missing": False,
-                "message": "运行前缺少变量：tenant_id、order_no",
-            }))
-
         def handle_runs(route):
             if route.request.method == "POST":
                 run_calls.append(route.request.post_data_json)
-            route.continue_()
+                route.fulfill(json={"runs": [], "skipped": [{"project_id": self.project_id,
+                    "reason": "缺少变量：tenant_id、order_no", "missing_variables": ["tenant_id", "order_no"]}]})
+            else:
+                route.continue_()
 
         self.page.route("**/api/projects", handle_projects)
         self.page.route("**/api/projects/*/active-context", handle_context)
-        self.page.route("**/api/projects/*/preflight", handle_preflight)
         self.page.route("**/api/runs", handle_runs)
 
         self.page.goto(self.origin + "/#/cases")
@@ -138,7 +132,8 @@ class PlatformUiE2ETests(unittest.TestCase):
         order_card.get_by_role("button", name="运行", exact=True).click()
         expect(self.page.locator("#launch-receipts")).to_contain_text("tenant_id")
         expect(self.page.locator("#launch-receipts")).to_contain_text("order_no")
-        self.assertEqual(run_calls, [])
+        self.assertEqual(len(run_calls), 1)
+        expect(self.page.locator("#launch-receipts")).to_contain_text("未启动")
 
     def test_project_settings_two_tabs_variables_bulk_and_plaintext_accounts(self):
         saved_accounts = []
