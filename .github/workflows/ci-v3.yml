@@ -1,0 +1,88 @@
+name: CI Checks (autoSkill v3)
+
+on:
+  push:
+    branches: [main, feat/autoskill-v3]
+  pull_request:
+    branches: [main, feat/autoskill-v3]
+
+jobs:
+  python-and-contracts:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Python test dependencies
+        run: pip install httpx numpy onnxruntime openpyxl pillow playwright starlette uvicorn
+      - name: Version & Skill contract check
+        run: |
+          python3 - << 'EOF'
+          import json, re
+          from pathlib import Path
+
+          pkg_ver = json.loads(Path("package.json").read_text(encoding="utf-8"))["version"]
+          pyp_ver = re.search(r'^version\s*=\s*"([^"]+)"', Path("pyproject.toml").read_text(encoding="utf-8"), re.M).group(1)
+          init_ver = re.search(r'__version__\s*=\s*"([^"]+)"', Path("autoskill_v3/autoskill_v3/__init__.py").read_text(encoding="utf-8")).group(1)
+          assert pkg_ver == pyp_ver == init_ver, f"Version mismatch: {pkg_ver} / {pyp_ver} / {init_ver}"
+
+          skill = Path("autoskill_v3/SKILL.md").read_text(encoding="utf-8")
+          assert skill.startswith("---") and "name: autoskill-v3" in skill, "Invalid SKILL.md frontmatter"
+          assert (Path("autoskill_v3/models/captcha/captcha-ctc.onnx")).exists(), "Missing ONNX model"
+          print(f"Contract check passed (v{pkg_ver})")
+          EOF
+      - name: Python compile & unit tests
+        run: |
+          python3 -m compileall -q autoskill_v3 scripts
+          PYTHONPATH=autoskill_v3 python3 -m unittest discover -s autoskill_v3 -p "test_*.py" -v
+      - name: Dry-run offline bundle packaging
+        run: |
+          python3 scripts/build_offline_bundle.py --target linux-x64 --no-runtime -o dist/dryrun.zip
+          test -f dist/dryrun.zip.sha256
+
+  node-plugin-and-preview:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dashboard server dependencies
+        run: pip install starlette uvicorn
+      - name: Syntax check plugin & preview JS/MJS
+        run: |
+          for f in plugin/*.mjs plugin/*.js preview/*.js; do
+            node --check "$f"
+          done
+      - name: DSH plugin activation smoke test
+        run: |
+          node --input-type=module - << 'EOF'
+          import { mkdtempSync, rmSync } from 'node:fs';
+          import { tmpdir } from 'node:os';
+          import { join } from 'node:path';
+          import { apply } from './plugin/index.mjs';
+
+          const ws = mkdtempSync(join(tmpdir(), 'dsh-ci-'));
+          const cleanups = [];
+          const registered = [];
+          const ctx = {
+            effect(fn) { const c = fn(); if (typeof c === 'function') cleanups.push(c); },
+            skills: { register(s) { registered.push(s.name); return () => {}; } },
+            server: { get() {}, post() {} },
+            logger: { info: console.log },
+          };
+          try {
+            await apply(ctx, { port: 18791, workspace: ws });
+            if (!registered.includes('autoskill-v3')) throw new Error('Skill not registered');
+            const res = await fetch('http://127.0.0.1:18791/api/overview');
+            if (!res.ok) throw new Error('Overview API failed');
+            console.log('DSH plugin activation smoke test PASSED');
+          } finally {
+            for (const c of cleanups.reverse()) await c();
+            rmSync(ws, { recursive: true, force: true });
+          }
+          EOF
