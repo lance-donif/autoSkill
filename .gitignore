@@ -1,15 +1,26 @@
+# Python
 __pycache__/
 *.py[cod]
 .venv/
+
+# Secrets and machine-private data (never committed; the sync bundle excludes .env.local too)
 .env
 .env.*
+
+# Node
 node_modules/
 *.tgz
-*.har
-# bundled runtime: only in the offline package, never in git
-skills/autoskill/vendor/
-# machine-private data and anything a user records
-skills/autoskill/workspace/
-skills/autoskill-cases/
-# gridline audit captures (scripts/gridlines_audit.py)
-.gridlines/
+
+# Offline bundle build output (scripts/build_offline_bundle.py)
+.build_v3/
+dist/
+*.zip
+*.zip.sha256
+
+# Bundled runtime: only in the offline package, never in git
+autoskill_v3/vendor/
+
+# Local data roots, if someone points one at the checkout
+autoSkill-data/
+.autoskill/
+.local/

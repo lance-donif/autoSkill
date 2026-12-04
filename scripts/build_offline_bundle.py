@@ -12,17 +12,10 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DEPS = [
-    "httpx==0.28.1",
-    "locust==2.47.0",
-    "numpy==2.0.2",
-    "onnxruntime==1.19.2",
-    "openpyxl==3.1.5",
-    "pillow==11.3.0",
-    "playwright==1.62.0",
-    "starlette==0.46.2",
-    "uvicorn==0.34.0",
-]
+TARGETS = ("windows-x64", "linux-x64", "linux-arm64")
+# Everything a host needs at runtime; `preview/` is a GitHub Pages site and `tests/` stays out of the package.
+RUNTIME_DIRS = ("autoskill_v3", "plugin")
+RUNTIME_FILES = ("README.md", "package.json", "cordis.patch.yml", "pyproject.toml")
 
 
 def _sha256(path: Path) -> str:
@@ -33,19 +26,46 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def read_dependencies() -> list[str]:
+    """Single source of truth: the offline runtime installs exactly what pyproject declares."""
+    text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    try:
+        import tomllib  # Python 3.11+
+
+        return list(tomllib.loads(text)["project"]["dependencies"])
+    except ModuleNotFoundError:
+        deps, inside = [], False
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("dependencies"):
+                inside = True
+                continue
+            if inside:
+                if stripped.startswith("]"):
+                    break
+                if stripped.startswith('"') and stripped.endswith('",'):
+                    deps.append(stripped[1:-2])
+        if not deps:
+            raise RuntimeError("No dependencies found in pyproject.toml")
+        return deps
+
+
 def build_bundle(target: str, out_zip: Path, include_runtime: bool = True) -> Path:
+    if target not in TARGETS:
+        raise ValueError(f"Unknown target: {target}")
     staging = ROOT / ".build_v3" / target
     if staging.exists():
         shutil.rmtree(staging)
     staging.mkdir(parents=True, exist_ok=True)
 
-    for rel in ("autoskill_v3", "plugin", "preview"):
-        shutil.copytree(ROOT / rel, staging / rel, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache"))
-    for rel in ("README.md", "package.json", "cordis.patch.yml", "pyproject.toml"):
+    for rel in RUNTIME_DIRS:
+        shutil.copytree(ROOT / rel, staging / rel, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache", "vendor"))
+    for rel in RUNTIME_FILES:
         if (ROOT / rel).exists():
             shutil.copy2(ROOT / rel, staging / rel)
 
     if include_runtime:
+        deps = read_dependencies()
         vendor_py_dir = staging / "autoskill_v3" / "vendor" / target / "python"
         vendor_py_dir.mkdir(parents=True, exist_ok=True)
         if target.startswith("windows") and platform.system() == "Windows":
@@ -55,13 +75,12 @@ def build_bundle(target: str, out_zip: Path, include_runtime: bool = True) -> Pa
             subprocess.run([sys.executable, "-m", "venv", "--copies", str(vendor_py_dir)], check=True)
             py_exe = vendor_py_dir / ("Scripts/python.exe" if target.startswith("windows") else "bin/python3")
 
-        subprocess.run([str(py_exe), "-m", "pip", "install", "--no-cache-dir", *DEPS], check=True)
+        subprocess.run([str(py_exe), "-m", "pip", "install", "--no-cache-dir", *deps], check=True)
         browsers_dir = staging / "autoskill_v3" / "vendor" / target / "browsers"
         env = os.environ.copy()
         env["PLAYWRIGHT_BROWSERS_PATH"] = str(browsers_dir)
         subprocess.run([str(py_exe), "-m", "playwright", "install", "chromium"], env=env, check=True)
 
-    # Write SHA256SUMS.txt for bundled source & model files
     sums = []
     for f in sorted(staging.rglob("*")):
         if f.is_file() and "vendor/" not in f.relative_to(staging).as_posix():
@@ -83,11 +102,15 @@ def build_bundle(target: str, out_zip: Path, include_runtime: bool = True) -> Pa
                     zi.external_attr = (f.stat().st_mode & 0xFFFF) << 16
                     zf.writestr(zi, f.read_bytes())
 
-    # Verify ZIP CRC integrity and write external .sha256
     with zipfile.ZipFile(out_zip, "r") as zf:
         bad = zf.testzip()
         if bad is not None:
             raise RuntimeError(f"Corrupt ZIP member: {bad}")
+        names = set(zf.namelist())
+        required = {"package.json", "plugin/index.mjs", "autoskill_v3/SKILL.md", "autoskill_v3/autoskill_v3/host.py"}
+        missing = required - names
+        if missing:
+            raise RuntimeError(f"Bundle is missing required members: {sorted(missing)}")
     digest = _sha256(out_zip)
     out_zip.with_suffix(".zip.sha256").write_text(f"{digest}  {out_zip.name}\n", encoding="utf-8")
     shutil.rmtree(staging, ignore_errors=True)
@@ -96,7 +119,7 @@ def build_bundle(target: str, out_zip: Path, include_runtime: bool = True) -> Pa
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build standalone autoSkill v3 offline bundle")
-    parser.add_argument("--target", choices=["windows-x64", "linux-x64", "linux-arm64"], required=True)
+    parser.add_argument("--target", choices=list(TARGETS), required=True)
     parser.add_argument("-o", "--output", required=True)
     parser.add_argument("--no-runtime", action="store_true", help="Package source/assets only (for CI dry-run)")
     args = parser.parse_args()

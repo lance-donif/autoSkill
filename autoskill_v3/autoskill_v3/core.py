@@ -9,26 +9,26 @@ import uuid
 import zipfile
 
 def _load_yaml_or_json(text: str) -> Any:
+    """Specs and configs are written as JSON; real YAML from older versions or hand edits still loads."""
     s = text.strip()
     if not s:
         return {}
-    if s[0] in "{[":
+    try:
         return json.loads(s)
+    except json.JSONDecodeError:
+        pass
     try:
         import yaml  # type: ignore
-        return yaml.safe_load(s) or {}
-    except ImportError:
-        return json.loads(s)
+    except ImportError as exc:  # pragma: no cover - only legacy YAML needs PyYAML
+        raise ValueError("这个文件是 YAML，但当前环境没有 PyYAML；请把它改成 JSON，或安装 PyYAML。") from exc
+    return yaml.safe_load(s) or {}
 
 
 def _dump_yaml_or_json(data: Any) -> str:
-    try:
-        import yaml  # type: ignore
-        return yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
-    except ImportError:
-        return json.dumps(data, indent=2, ensure_ascii=False)
+    """Always emit JSON: it is a subset of YAML, so a machine with PyYAML writes byte-identical files to one without."""
+    return json.dumps(data, indent=2, ensure_ascii=False)
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -217,7 +217,8 @@ CREATE TABLE IF NOT EXISTS load_runs (
 CREATE TABLE IF NOT EXISTS schedules (
     schedule_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, env_name TEXT NOT NULL,
     interval_min INTEGER NOT NULL, scope TEXT NOT NULL DEFAULT 'verified',
-    enabled INTEGER NOT NULL DEFAULT 1, last_run_at TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+    enabled INTEGER NOT NULL DEFAULT 1, last_run_at TEXT NOT NULL DEFAULT '',
+    next_run_at TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS bugs (
     bug_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, env_name TEXT NOT NULL, case_id TEXT NOT NULL,
@@ -234,6 +235,25 @@ class StateDB:
         self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA_SQL)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Older databases predate the scheduler columns; add them and give rows without a due time a real one."""
+        columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(schedules)")}
+        if "next_run_at" not in columns:
+            with self.conn:
+                self.conn.execute("ALTER TABLE schedules ADD COLUMN next_run_at TEXT NOT NULL DEFAULT ''")
+        pending = self.conn.execute("SELECT schedule_id, interval_min, created_at FROM schedules WHERE next_run_at = ''").fetchall()
+        if not pending:
+            return
+        with self.conn:
+            for row in pending:
+                try:
+                    base = datetime.fromisoformat(row["created_at"])
+                except (TypeError, ValueError):
+                    base = datetime.now(timezone.utc)
+                due = (base + timedelta(minutes=max(1, int(row["interval_min"])))).isoformat()
+                self.conn.execute("UPDATE schedules SET next_run_at = ? WHERE schedule_id = ?", (due, row["schedule_id"]))
 
     def close(self) -> None:
         self.conn.close()
@@ -324,15 +344,43 @@ class StateDB:
         clause, params = self._filter(project_id)
         return [dict(r) for r in self.conn.execute(f"SELECT * FROM load_runs {clause} ORDER BY created_at DESC LIMIT 50", params)]
 
-    def add_schedule(self, project_id: str, env_name: str, interval_min: int, scope: str = "verified") -> dict[str, Any]:
+    def add_schedule(self, project_id: str, env_name: str, interval_min: int, scope: str = "verified", first_run_at: str | None = None) -> dict[str, Any]:
         sid = f"sch-{uuid.uuid4().hex[:8]}"
-        now = datetime.now(timezone.utc).isoformat()
+        now = datetime.now(timezone.utc)
+        interval = max(1, int(interval_min))
+        next_run = first_run_at or (now + timedelta(minutes=interval)).isoformat()
         with self.conn:
             self.conn.execute(
-                "INSERT INTO schedules VALUES (?,?,?,?,?,1,'',?)",
-                (sid, project_id, env_name, max(1, interval_min), scope, now),
+                """INSERT INTO schedules(schedule_id, project_id, env_name, interval_min, scope, enabled, last_run_at, next_run_at, created_at)
+                   VALUES (?,?,?,?,?,1,'',?,?)""",
+                (sid, project_id, env_name, interval, scope, next_run, now.isoformat()),
             )
-        return {"schedule_id": sid, "project_id": project_id, "env_name": env_name, "interval_min": max(1, interval_min), "scope": scope}
+        return {"schedule_id": sid, "project_id": project_id, "env_name": env_name, "interval_min": interval,
+                "scope": scope, "enabled": True, "last_run_at": "", "next_run_at": next_run}
+
+    def get_schedule(self, schedule_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute("SELECT * FROM schedules WHERE schedule_id = ?", (schedule_id,)).fetchone()
+        return dict(row) if row else None
+
+    def set_schedule_enabled(self, schedule_id: str, enabled: bool) -> bool:
+        with self.conn:
+            cursor = self.conn.execute("UPDATE schedules SET enabled = ? WHERE schedule_id = ?", (1 if enabled else 0, schedule_id))
+        return cursor.rowcount > 0
+
+    def due_schedules(self, now_iso: str) -> list[dict[str, Any]]:
+        """Enabled schedules whose next run time has arrived; an empty next_run_at counts as due."""
+        rows = self.conn.execute(
+            "SELECT * FROM schedules WHERE enabled = 1 AND (next_run_at = '' OR next_run_at <= ?) ORDER BY next_run_at",
+            (now_iso,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def mark_schedule_dispatched(self, schedule_id: str, last_run_at: str, next_run_at: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                "UPDATE schedules SET last_run_at = ?, next_run_at = ? WHERE schedule_id = ?",
+                (last_run_at, next_run_at, schedule_id),
+            )
 
     def list_schedules(self, project_id: str | None = None) -> list[dict[str, Any]]:
         clause, params = self._filter(project_id)

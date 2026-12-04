@@ -3,7 +3,7 @@
   "version": "3.0.0",
   "private": true,
   "type": "module",
-  "description": "autoSkill: record browser sessions once, replay them without AI. Dashboard and schedules for DeepSeek Harness.",
+  "description": "autoSkill v3 for DeepSeek Harness: one data root, standard Playwright cases, cold-start runs, schedules and a browser session service.",
   "main": "./plugin/index.mjs",
   "exports": {
     ".": "./plugin/index.mjs",
@@ -37,7 +37,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "lint:landmines": "node .github/landmines/node_modules/oxlint/bin/oxlint .",
+    "check": "node --check plugin/index.mjs && node --check plugin/runtime.mjs && node --check plugin/service.mjs && node --check plugin/tools.mjs && node --check plugin/routes.mjs && node --check plugin/commands.mjs && node --check plugin/guidance.mjs",
     "test": "node --test tests/plugin.test.mjs"
   }
 }

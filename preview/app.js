@@ -1,177 +1,148 @@
-// The Pages demo runs the dashboard against a document-local sample workspace.
-import { setRunScreenshotResolver } from '../skills/autoskill/app/ui/js/pages/runs.js';
-import { casesApi } from './cases-api.js';
-import { advanceRuns, runsApi } from './runs-api.js';
-import { advanceTasks, schedulesApi } from './schedules-api.js';
-import { filesApi } from './files-api.js';
-import { commitData, currentData, getRevision, startSession } from './store.js';
+// Static preview of the autoSkill v3 dashboard: renders sample data shaped like the real API responses.
+// Classic script on purpose so the page also works from file://.
+const SAMPLE = window.AUTOSKILL_PREVIEW_SAMPLE;
 
-const networkFetch = window.fetch.bind(window);
-const apiPath = (url) => url.origin === location.origin && url.pathname.startsWith('/api/');
-let fixtures;
-let requests = Promise.resolve();
+const TABS = [
+  ['overview', '概览'],
+  ['cases', '用例资产'],
+  ['runs', '巡检记录'],
+  ['bugs', 'Bug 清单'],
+  ['load', '压测记录'],
+  ['schedules', '定时巡检'],
+];
 
-function sampleSettings({ path, method, body, db }) {
-  const settings = db.settings;
-  if (path === '/state-revision' && method === 'GET') return { revision: getRevision() };
-  if (path === '/status' && method === 'GET') return { ...fixtures[path], browser: settings.browser };
-  if (path !== '/settings') return undefined;
-  if (method === 'GET') return settings;
-  if (method !== 'PUT') return undefined;
-  if (body.expected_data_id && body.expected_data_id !== settings.data_id) throw new Error('示例数据已经变更，请刷新设置');
-  if (body.dashboard) Object.assign(settings.dashboard, body.dashboard);
-  if (['system', 'bundled'].includes(body.browser)) {
-    settings.browser.mode = body.browser;
-    settings.browser.using = settings.browser[body.browser];
+const el = (tag, props = {}, children = []) => {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (key === 'class') node.className = value;
+    else if (key === 'text') node.textContent = value;
+    else node.setAttribute(key, value);
   }
-  return settings;
+  for (const child of [].concat(children)) {
+    if (child) node.append(child);
+  }
+  return node;
+};
+
+const STATUS_LABELS = {
+  pass: '通过', fail: '失败', blocked: '受阻', open: '未关闭', closed: '已关闭',
+  queued: '排队中', running: '执行中', cancelling: '正在取消', completed: '已完成',
+  cancelled: '已取消', failed: '失败', interrupted: '被中断',
+};
+
+const badge = (status) => {
+  const tone = { pass: 'pass', completed: 'pass', fail: 'fail', failed: 'fail', blocked: 'blocked', open: 'blocked' }[status] ?? 'idle';
+  return el('span', { class: `badge ${tone}`, text: STATUS_LABELS[status] ?? status ?? '未记录' });
+};
+
+const table = (columns, rows) => {
+  if (!rows.length) return el('p', { class: 'empty', text: '没有记录。' });
+  return el('table', {}, [
+    el('thead', {}, el('tr', {}, columns.map(([title]) => el('th', { text: title })))),
+    el('tbody', {}, rows.map((cells) => el('tr', {}, cells.map((cell) => el('td', { class: 'wrap' }, cell))))),
+  ]);
+};
+
+const card = (label, value) => el('div', { class: 'card' }, [el('div', { class: 'label', text: label }), el('div', { class: 'num', text: String(value ?? '-') })]);
+
+const triggerLabel = (value) => ({ dsh: '宿主工具', schedule: '定时巡检', cli: '命令行' }[value] ?? value ?? '未知');
+
+function overview() {
+  const { summary } = SAMPLE.overview;
+  return [
+    el('div', { class: 'cards' }, [
+      card('总用例', summary.total), card('通过', summary.pass_count), card('失败', summary.fail_count),
+      card('受阻', summary.blocked_count), card('已验证', summary.verified_count),
+      card('未关闭 Bug', SAMPLE.bugs.filter((bug) => bug.status === 'open').length),
+    ]),
+    el('section', {}, [
+      el('h2', { text: '项目与环境' }),
+      table([['环境', 'UI 基址', 'API 前缀', '忽略证书', '超时(ms)']], SAMPLE.project.environments.map((env) => [
+        env.name, env.ui_base_url, env.api_base_url, env.insecure_tls ? '是' : '否', String(env.timeout_ms),
+      ])),
+    ]),
+    el('section', {}, [
+      el('h2', { text: '进行中的运行' }),
+      table([['运行', '状态', '环境', '范围', '触发']], SAMPLE.inflight.map((run) => [
+        run.run_id, badge(run.state), run.env_name, run.scope, triggerLabel(run.trigger?.source),
+      ])),
+    ]),
+    el('section', {}, [
+      el('h2', { text: '调度器' }),
+      el('p', { class: 'muted', text: `运行中：${SAMPLE.scheduler.running ? '是' : '否'} · 每 ${SAMPLE.scheduler.tick_seconds} 秒检查一次 · 已派发 ${SAMPLE.scheduler.dispatched} 次 · 最近检查 ${SAMPLE.scheduler.last_tick_at}` }),
+    ]),
+    el('section', {}, [
+      el('h2', { text: '最近交付物' }),
+      table([['文件', '字节', '生成时间']], SAMPLE.deliverables.map((file) => [file.name, String(file.bytes), file.modified_at])),
+    ]),
+  ];
 }
 
-function sampleSync({ path, method, fixtures }) {
-  if (path === '/sync' && method === 'GET') return fixtures['/sync'];
-  if (path === '/sync/scan' && method === 'POST') {
-    const sample = fixtures['/sync'];
-    return { status: 'ok', ...sample.last_scan, at: new Date().toISOString(), files: sample.files.length };
-  }
+function cases() {
+  return el('section', {}, [
+    el('h2', { text: '用例资产（cases/draft 通过后晋级到 cases/verified）' }),
+    table([['编号', '环境', '模块', '状态', '耗时', '实际结果']], SAMPLE.cases.map((row) => [
+      row.case_id, row.env_name, row.module, badge(row.status), `${row.duration_ms} ms`, row.message,
+    ])),
+  ]);
 }
 
-async function dispatch(url, method, body, headers) {
-  const before = currentData();
-  const now = Date.now();
-  const advanced = advanceRuns(before, now);
-  const scheduled = advanceTasks(before, now, fixtures);
-  if (advanced || scheduled) commitData(before);
-  const write = method !== 'GET' && method !== 'HEAD';
-  const db = write ? structuredClone(before) : before;
-  const context = { path: url.pathname.slice('/api'.length), method, params: url.searchParams, body, headers, db, fixtures };
-  if (method === 'GET' && location.hash.split('?')[0] === '#' + context.path && context.path.startsWith('/load-tests/')) {
-    const offset = new URLSearchParams(location.hash.split('?')[1]).get('detail_offset');
-    if (offset && !context.params.has('detail_offset')) context.params.set('detail_offset', offset);
-  }
-  for (const handler of [sampleSettings, sampleSync, casesApi, schedulesApi, runsApi, filesApi]) {
-    const value = await handler(context);
-    if (value === undefined) continue;
-    const response = value instanceof Response ? value : Response.json(value);
-    if (write && response.ok) commitData(db);
-    return response;
-  }
-  if (!write) {
-    const value = fixtures[context.path + url.search] ?? fixtures[context.path];
-    if (value !== undefined) return Response.json(value);
-  }
-  return Response.json({ detail: '示例中找不到这项数据或操作' }, { status: 404 });
+function runs() {
+  return el('section', {}, [
+    el('h2', { text: '巡检记录（每次运行产出 Excel / 简报 / Bug 清单）' }),
+    table([['批次', '环境', '总数', '通过', '失败', '受阻', '耗时', '触发', '完成时间']], SAMPLE.runs.map((run) => [
+      run.run_id, run.env_name, String(run.total_cases), String(run.pass_count), String(run.fail_count),
+      String(run.blocked_count), `${(run.duration_ms / 1000).toFixed(1)} s`, triggerLabel(run.trigger), run.finished_at,
+    ])),
+  ]);
 }
 
-async function previewFetch(input, options) {
-  const url = new URL(input instanceof Request ? input.url : input, location.href);
-  if (!apiPath(url)) return networkFetch(input, options);
-  const request = new Request(input instanceof Request ? input : url, options);
-  let body;
-  if (request.method !== 'GET' && request.method !== 'HEAD') {
-    const type = request.headers.get('Content-Type') || '';
-    if (type.includes('application/json')) body = await request.json();
-    else if (url.pathname.endsWith('/knowledge/raw')) body = await request.formData();
-    else body = await request.blob();
+function bugs() {
+  return el('section', {}, [
+    el('h2', { text: 'Bug 清单（真实失败保留原预期，不改断言迎合缺陷）' }),
+    table([['Bug', '用例', '环境', '标题', '预期', '实际', '状态']], SAMPLE.bugs.map((bug) => [
+      bug.bug_id, bug.case_id, bug.env_name, bug.title, bug.expected, bug.actual, badge(bug.status),
+    ])),
+  ]);
+}
+
+function load() {
+  return el('section', {}, [
+    el('h2', { text: '压测记录（优先 Locust，自动回退并发 HTTP 池）' }),
+    table([['ID', '引擎', '目标', '并发', '请求', '失败', 'RPS', 'P95(ms)']], SAMPLE.load_tests.map((row) => [
+      row.load_id, row.engine, row.url, String(row.users), String(row.requests), String(row.failures),
+      String(row.rps), String(row.p95_ms),
+    ])),
+  ]);
+}
+
+function schedules() {
+  return el('section', {}, [
+    el('h2', { text: '定时巡检（看板进程是唯一时钟，到期自己冷启执行）' }),
+    table([['ID', '环境', '周期(分)', '范围', '启用', '上次执行', '下次执行']], SAMPLE.schedules.map((row) => [
+      row.schedule_id, row.env_name, String(row.interval_min), row.scope, row.enabled ? '启用' : '停用',
+      row.last_run_at || '未执行', row.next_run_at,
+    ])),
+  ]);
+}
+
+const VIEWS = { overview, cases, runs, bugs, load, schedules };
+
+function render(tab) {
+  const view = document.getElementById('view');
+  view.replaceChildren(...[].concat(VIEWS[tab]()));
+  for (const button of document.querySelectorAll('.tabs button')) {
+    button.setAttribute('aria-selected', String(button.dataset.tab === tab));
   }
-  const operation = requests.then(() => dispatch(url, request.method, body, request.headers)).catch((error) =>
-    Response.json({ detail: error.message || '操作失败' }, { status: 400 }));
-  requests = operation.then(() => undefined);
-  return operation;
+  document.body.dataset.tab = tab;
 }
 
-function downloadFiles() {
-  document.addEventListener('click', async (event) => {
-    const link = event.target.closest?.('a[href]');
-    if (!link || event.defaultPrevented || !apiPath(new URL(link.href))) return;
-    event.preventDefault();
-    try {
-      const response = await previewFetch(link.href);
-      if (!response.ok) throw new Error((await response.json()).detail);
-      const header = response.headers.get('Content-Disposition') || '';
-      const encoded = header.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
-      const name = encoded ? decodeURIComponent(encoded) : header.match(/filename="([^"]+)"/i)?.[1];
-      const blobUrl = URL.createObjectURL(await response.blob());
-      const save = document.createElement('a');
-      save.download = name || link.download || 'autoSkill';
-      save.href = blobUrl;
-      document.body.append(save); save.click(); save.remove();
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 30000);
-    } catch (error) {
-      const { toast } = await import('../skills/autoskill/app/ui/js/core.js');
-      toast(error.message, { bad: true });
-    }
-  });
+const params = new URLSearchParams(location.search);
+const initial = TABS.some(([id]) => id === params.get('tab')) ? params.get('tab') : 'overview';
+const tabs = document.getElementById('tabs');
+for (const [id, title] of TABS) {
+  const button = el('button', { type: 'button', 'data-tab': id, text: title });
+  button.addEventListener('click', () => render(id));
+  tabs.append(button);
 }
-
-function localReceipts() {
-  // Do not let the shared run-launcher's tab receipts survive a demo workspace reset.
-  const entries = new Map();
-  Object.defineProperty(window, 'sessionStorage', { configurable: true, value: {
-    getItem: (key) => entries.get(key) ?? null, setItem: (key, value) => entries.set(key, String(value)),
-    removeItem: (key) => entries.delete(key), clear: () => entries.clear(),
-  } });
-}
-
-function dateSampleRuns(catalog) {
-  const runs = catalog['/runs'].items;
-  const observed = new Set(runs.filter((run) => run.project_id === 'runoob').map((run) => run.id));
-  const seedTime = Math.max(...runs.filter((run) => !observed.has(run.id))
-    .map((run) => Date.parse(run.finished_at || run.created_at)).filter(Number.isFinite));
-  if (!Number.isFinite(seedTime)) return;
-  const delta = Date.now() - seedTime - 60000;
-  const dateField = /^(created_at|started_at|updated_at|finished_at|last_run_at|last_finished|next_due|planned_at|generated_at|archived_at|saved_at)$/;
-  function shift(value) {
-    if (!value || typeof value !== 'object') return;
-    if (value.project_id === 'runoob' || value.id === 'runoob' || observed.has(value.id) || observed.has(value.run_id)) return;
-    for (const [key, child] of Object.entries(value)) {
-      if (typeof child === 'string' && dateField.test(key)) {
-        const time = Date.parse(child);
-        if (Number.isFinite(time)) value[key] = new Date(time + delta).toISOString();
-      } else shift(child);
-    }
-  }
-  for (const [path, value] of Object.entries(catalog)) {
-    if (!path.split(/[/?]/).some((part) => part === 'runoob' || observed.has(part))) shift(value);
-  }
-}
-
-function bindObservedScreenshots(source) {
-  const images = new Map();
-  for (const record of [...source.previous_cases, ...source.cases]) {
-    if (!record.screenshot_path) continue;
-    const hash = record.artifact_hashes.screenshot_sha256;
-    const url = new URL('../' + record.screenshot_path, import.meta.url);
-    if (url.origin !== location.origin) continue;
-    const key = JSON.stringify([record.run_id, record.case_id, record.revision, hash]);
-    images.set(key, url.href);
-  }
-  setRunScreenshotResolver((run, row, name) => {
-    const hash = row.detail.artifact_hashes?.screenshot_sha256;
-    if (run.simulated || run.project_id !== source.project_id || row.run_id !== run.id || name !== hash + '.png') return null;
-    return images.get(JSON.stringify([run.id, row.case_id, row.case_revision, hash]));
-  });
-}
-
-async function start() {
-  const response = await networkFetch(new URL('./fixtures.json', import.meta.url));
-  if (!response.ok) throw new Error('示例数据加载失败，请刷新重试');
-  fixtures = await response.json();
-  dateSampleRuns(fixtures);
-  if (fixtures['/observations/runoob']) bindObservedScreenshots(fixtures['/observations/runoob']);
-  startSession(fixtures);
-  localReceipts();
-  window.fetch = previewFetch;
-  document.documentElement.dataset.autoskillPreview = 'true';
-  downloadFiles();
-  if (!location.hash.startsWith('#/')) history.replaceState(null, '', '#/' + (document.body.dataset.route || 'dashboard'));
-  await import('../skills/autoskill/app/ui/js/main.js');
-  const { showObservations } = await import('./observations.js');
-  showObservations(fixtures['/observations/runoob']);
-  const notice = document.createElement('span');
-  notice.textContent = '预览操作仅在当前页面有效，刷新后还原';
-  document.querySelector('.side-foot')?.prepend(notice);
-}
-
-start().catch((error) => {
-  document.getElementById('view').textContent = error.message || '无法打开示例，请刷新重试';
-});
+render(initial);

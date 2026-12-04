@@ -127,7 +127,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "serve":
         import uvicorn
-        uvicorn.run(create_app(pdir), host=args.host, port=args.port)
+        uvicorn.run(create_app(pdir, port=args.port), host=args.host, port=args.port)
         return 0
     return 2
 

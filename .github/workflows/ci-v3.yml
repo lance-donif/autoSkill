@@ -7,14 +7,14 @@ on:
     branches: [main, feat/autoskill-v3]
 
 jobs:
-  python-and-contracts:
+  python:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install Python test dependencies
+      - name: Install runtime and test dependencies
         run: pip install httpx numpy onnxruntime openpyxl pillow playwright starlette uvicorn
       - name: Version & Skill contract check
         run: |
@@ -29,7 +29,7 @@ jobs:
 
           skill = Path("autoskill_v3/SKILL.md").read_text(encoding="utf-8")
           assert skill.startswith("---") and "name: autoskill-v3" in skill, "Invalid SKILL.md frontmatter"
-          assert (Path("autoskill_v3/models/captcha/captcha-ctc.onnx")).exists(), "Missing ONNX model"
+          assert Path("autoskill_v3/models/captcha/captcha-ctc.onnx").exists(), "Missing ONNX model"
           print(f"Contract check passed (v{pkg_ver})")
           EOF
       - name: Python compile & unit tests
@@ -41,7 +41,7 @@ jobs:
           python3 scripts/build_offline_bundle.py --target linux-x64 --no-runtime -o dist/dryrun.zip
           test -f dist/dryrun.zip.sha256
 
-  node-plugin-and-preview:
+  plugin:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -53,11 +53,13 @@ jobs:
           python-version: '3.12'
       - name: Install dashboard server dependencies
         run: pip install starlette uvicorn
-      - name: Syntax check plugin & preview JS/MJS
+      - name: Syntax check plugin, preview and tests
         run: |
-          for f in plugin/*.mjs plugin/*.js preview/*.js; do
+          for f in plugin/*.mjs plugin/*.js preview/*.js tests/*.mjs; do
             node --check "$f"
           done
+      - name: Plugin contract tests
+        run: npm test
       - name: DSH plugin activation smoke test
         run: |
           node --input-type=module - << 'EOF'
@@ -68,21 +70,45 @@ jobs:
 
           const ws = mkdtempSync(join(tmpdir(), 'dsh-ci-'));
           const cleanups = [];
-          const registered = [];
-          const ctx = {
-            effect(fn) { const c = fn(); if (typeof c === 'function') cleanups.push(c); },
-            skills: { register(s) { registered.push(s.name); return () => {}; } },
-            server: { get() {}, post() {} },
-            logger: { info: console.log },
+          const registered = { skills: [], tools: [], routes: [], commands: [] };
+          const effect = (fn) => { const cleanup = fn(); if (typeof cleanup === 'function') cleanups.push(cleanup); };
+
+          // A DSH-shaped host: `inject` receives the services a plugin asks for and hands them a scoped ctx.
+          const host = {
+            skills: { register: (skill) => { registered.skills.push(skill.name); return () => {}; } },
+            tools: { register: (tool) => { registered.tools.push(tool.name); return () => {}; } },
+            connection: { fetch: { register: (route) => { registered.routes.push(route.path); return () => {}; } } },
+            commands: { register: (command) => { registered.commands.push(command.name); return () => {}; } },
+            workingDirectory: { ensure: async () => ws },
           };
+          const ctx = {
+            effect,
+            logger: { info: console.log, warn: console.warn },
+            // The plugin declares `inject = ['skills']`, so DSH puts skills on the plugin ctx itself.
+            skills: host.skills,
+            inject: (services, fn) => effect(() => fn({ ...host, effect })),
+          };
+
           try {
             await apply(ctx, { port: 18791, workspace: ws });
-            if (!registered.includes('autoskill-v3')) throw new Error('Skill not registered');
-            const res = await fetch('http://127.0.0.1:18791/api/overview');
-            if (!res.ok) throw new Error('Overview API failed');
+            const expected = {
+              skills: ['autoskill-v3'],
+              tools: ['autoskill_read', 'autoskill_task', 'autoskill_browser'],
+              routes: ['/api/autoskill.host', '/api/autoskill.state', '/api/autoskill.cases', '/api/autoskill.task', '/api/autoskill.report'],
+              commands: ['autoskill-v3'],
+            };
+            for (const [kind, names] of Object.entries(expected)) {
+              for (const name of names) {
+                if (!registered[kind].includes(name)) throw new Error(`Missing ${kind}: ${name}`);
+              }
+            }
+            const state = await fetch('http://127.0.0.1:18791/api/host/state');
+            if (!state.ok) throw new Error('Host state API failed');
+            const overview = await fetch('http://127.0.0.1:18791/api/overview');
+            if (!overview.ok) throw new Error('Overview API failed');
             console.log('DSH plugin activation smoke test PASSED');
           } finally {
-            for (const c of cleanups.reverse()) await c();
+            for (const cleanup of cleanups.reverse()) await cleanup();
             rmSync(ws, { recursive: true, force: true });
           }
           EOF
