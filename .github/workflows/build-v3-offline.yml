@@ -42,6 +42,7 @@ jobs:
           .\unpacked\autoskill_v3\autoskill.cmd --help | Out-Null
           $env:PYTHONPATH = "$PWD\unpacked\autoskill_v3"
           .\unpacked\autoskill_v3\vendor\${{ matrix.target }}\python\python.exe -m unittest discover -s unpacked/autoskill_v3 -p "test_*.py" -v
+          .\unpacked\autoskill_v3\vendor\${{ matrix.target }}\python\python.exe -c "from autoskill_v3.host import launch_chromium; from playwright.sync_api import sync_playwright; p = sync_playwright().start(); b = launch_chromium(p, False); print('browser ok', b.version); b.close(); p.stop()"
       - name: Verify unpacked offline package (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -49,6 +50,9 @@ jobs:
           chmod +x unpacked/autoskill_v3/autoskill
           PYTHONPATH="$PWD/unpacked/autoskill_v3" unpacked/autoskill_v3/vendor/${{ matrix.target }}/python/bin/python3 -m autoskill_v3.cli --help >/dev/null
           PYTHONPATH="$PWD/unpacked/autoskill_v3" unpacked/autoskill_v3/vendor/${{ matrix.target }}/python/bin/python3 -m unittest discover -s unpacked/autoskill_v3 -p "test_*.py" -v
+          # The bundled Chromium needs the runner's system libraries before it can start.
+          sudo unpacked/autoskill_v3/vendor/${{ matrix.target }}/python/bin/python3 -m playwright install-deps chromium
+          PYTHONPATH="$PWD/unpacked/autoskill_v3" unpacked/autoskill_v3/vendor/${{ matrix.target }}/python/bin/python3 -c "from autoskill_v3.host import launch_chromium; from playwright.sync_api import sync_playwright; p = sync_playwright().start(); b = launch_chromium(p, False); print('browser ok', b.version); b.close(); p.stop()"
       - uses: actions/upload-artifact@v4
         with:
           name: autoskill-v3-${{ matrix.target }}

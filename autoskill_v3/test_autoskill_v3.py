@@ -312,5 +312,69 @@ class HostSurfaceTests(unittest.TestCase):
         self.assertIn("playwright install chromium", str(caught.exception))
 
 
+class BundlePruneTests(unittest.TestCase):
+    """The offline bundle must stay small: prune the runtime and refuse to ship a regrown package."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+
+        script = Path(__file__).resolve().parent.parent / "scripts" / "build_offline_bundle.py"
+        if not script.exists():
+            raise unittest.SkipTest("build script is not part of this package")
+        spec = importlib.util.spec_from_file_location("build_offline_bundle", script)
+        cls.bundle = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.bundle)
+
+    def test_prune_python_removes_waste_and_keeps_the_runtime(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for rel in ("Doc/html", "Lib/test", "Lib/idlelib", "Lib/ensurepip", "Lib/tkinter", "tcl/tcl8.6", "include",
+                        "Lib/site-packages/pip", "Lib/site-packages/sympy", "Lib/site-packages/numpy",
+                        "Lib/site-packages/numpy/__pycache__", "Scripts"):
+                (root / rel).mkdir(parents=True, exist_ok=True)
+                (root / rel / "payload.bin").write_bytes(b"x" * 1024)
+            (root / "python.exe").write_bytes(b"runtime")
+            (root / "python-3.12.10-amd64.exe").write_bytes(b"y" * 4096)
+            self.bundle.prune_python(root, windows=True)
+            for gone in ("Doc", "Lib/test", "Lib/idlelib", "Lib/ensurepip", "Lib/tkinter", "tcl", "include",
+                         "Lib/site-packages/pip", "Scripts", "python-3.12.10-amd64.exe",
+                         "Lib/site-packages/numpy/__pycache__"):
+                self.assertFalse((root / gone).exists(), f"{gone} should have been pruned")
+            for kept in ("python.exe", "Lib/site-packages/numpy/payload.bin", "Lib/site-packages/sympy/payload.bin"):
+                self.assertTrue((root / kept).exists(), f"{kept} must survive")
+
+    def test_clear_site_packages_drops_build_machine_packages(self):
+        with tempfile.TemporaryDirectory() as td:
+            site = Path(td) / "Lib" / "site-packages"
+            for name in ("sympy", "pywin32", "numpy"):
+                (site / name).mkdir(parents=True)
+                (site / name / "payload.bin").write_bytes(b"x" * 512)
+            self.bundle.clear_site_packages(Path(td))
+            self.assertEqual(list(site.iterdir()), [])
+
+    def test_prune_browsers_keeps_full_chromium_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for name in ("chromium-1234", "chromium_headless_shell-1234", "ffmpeg-1011", "winldd-1007"):
+                (root / name).mkdir()
+                (root / name / "binary").write_bytes(b"x" * 512)
+            self.bundle.prune_browsers(root)
+            self.assertEqual(sorted(item.name for item in root.iterdir()), ["chromium-1234", "winldd-1007"])
+
+    def test_report_bundle_rejects_a_regrown_package(self):
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "bundle.zip"
+            with zipfile.ZipFile(path, "w") as zf:
+                zf.writestr("autoskill_v3/vendor/windows-x64/browsers/chromium_headless_shell-1234/chrome", "x")
+            with zipfile.ZipFile(path) as zf:
+                with self.assertRaises(RuntimeError):
+                    self.bundle.report_bundle(zf, path)
+            self.assertGreater(self.bundle.BUNDLE_BUDGET_MB, 300)
+            self.assertLess(self.bundle.BUNDLE_BUDGET_MB, 1024)
+
+
 if __name__ == "__main__":
     unittest.main()
