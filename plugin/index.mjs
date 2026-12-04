@@ -90,7 +90,12 @@ export function runtimeSpec(config = {}, skillDir = SKILL_DIR) {
   const port = config.port ?? 8787;
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('autoSkill port must be 1024-65535');
   const target = process.platform === 'linux' ? `linux-${process.arch}` : 'windows-x64';
-  const bundled = join(skillDir, 'vendor', target, 'python', ...(process.platform === 'linux' ? ['bin', 'python3'] : ['python.exe']));
+  const vendorCandidates = [
+    join(skillDir, 'vendor', target, 'python', ...(process.platform === 'linux' ? ['bin', 'python3'] : ['python.exe'])),
+    join(PACKAGE_ROOT, 'autoskill', 'vendor', target, 'python', ...(process.platform === 'linux' ? ['bin', 'python3'] : ['python.exe'])),
+    join(PACKAGE_ROOT, 'skills', 'autoskill', 'vendor', target, 'python', ...(process.platform === 'linux' ? ['bin', 'python3'] : ['python.exe'])),
+  ];
+  const bundled = vendorCandidates.find((p) => existsSync(p)) ?? vendorCandidates[0];
   const venv = join(skillDir, '..', '..', '.venv', ...(process.platform === 'linux' ? ['bin', 'python'] : ['Scripts', 'python.exe']));
   const systemPython = () => {
     for (const cmd of (process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'])) {

@@ -7,15 +7,31 @@ import os
 import sqlite3
 import uuid
 import zipfile
+
+def _load_yaml_or_json(text: str) -> Any:
+    s = text.strip()
+    if not s:
+        return {}
+    if s[0] in "{[":
+        return json.loads(s)
+    try:
+        import yaml  # type: ignore
+        return yaml.safe_load(s) or {}
+    except ImportError:
+        return json.loads(s)
+
+
+def _dump_yaml_or_json(data: Any) -> str:
+    try:
+        import yaml  # type: ignore
+        return yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
+    except ImportError:
+        return json.dumps(data, indent=2, ensure_ascii=False)
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import openpyxl
-from openpyxl.styles import Font, PatternFill
-from playwright.sync_api import APIRequestContext, BrowserContext, Page
-import yaml
 
 # --- Config & Secrets ---
 
@@ -62,7 +78,7 @@ def load_project_config(project_dir: str | Path) -> ProjectConfig:
     cfg_path = root / "autoskill.yaml"
     if not cfg_path.exists():
         raise FileNotFoundError(f"Missing autoskill.yaml in {root}")
-    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    raw = _load_yaml_or_json(cfg_path.read_text(encoding="utf-8")) or {}
     envs: dict[str, EnvConfig] = {}
     for name, d in (raw.get("environments") or {}).items():
         d = d or {}
@@ -105,19 +121,19 @@ def init_project_files(project_dir: str | Path, project_name: str, ui_url: str, 
                 }
             },
         }
-        cfg_path.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        cfg_path.write_text(_dump_yaml_or_json(data), encoding="utf-8")
     return cfg_path
 
 
 # --- Unified UI + API RunContext ---
 
 class RunContext:
-    def __init__(self, project: ProjectConfig, env: EnvConfig, browser_context: BrowserContext, page: Page, shared_store: dict[str, Any]) -> None:
+    def __init__(self, project: ProjectConfig, env: EnvConfig, browser_context: Any, page: Any, shared_store: dict[str, Any]) -> None:
         self.project = project
         self.env = env
         self.browser_context = browser_context
         self.page = page
-        self.api: APIRequestContext = browser_context.request
+        self.api: Any = browser_context.request
         self._shared = shared_store
         self.rand = uuid.uuid4().hex[:8]
 
@@ -152,6 +168,14 @@ class RunContext:
         cookie["domain" if domain else "url"] = domain or (self.env.ui_base_url or "http://localhost")
         self.browser_context.add_cookies([cookie])
 
+    def solve_captcha(self, selector_or_path: str) -> str:
+        from .addons import solve_captcha as _solve
+        p = Path(selector_or_path)
+        if p.exists():
+            return _solve(p)["text"]
+        img_bytes = self.page.locator(selector_or_path).first.screenshot()
+        return _solve(img_bytes)["text"]
+
 
 # --- SQLite WAL Pre-aggregated StateDB ---
 
@@ -183,6 +207,17 @@ CREATE TABLE IF NOT EXISTS daily_project_metrics (
     run_count INTEGER NOT NULL DEFAULT 0, pass_count INTEGER NOT NULL DEFAULT 0,
     fail_count INTEGER NOT NULL DEFAULT 0, blocked_count INTEGER NOT NULL DEFAULT 0, avg_duration_ms INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (project_id, env_name, stat_date)
+);
+CREATE TABLE IF NOT EXISTS load_runs (
+    load_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, env_name TEXT NOT NULL,
+    engine TEXT NOT NULL, url TEXT NOT NULL, users INTEGER NOT NULL, duration_s INTEGER NOT NULL,
+    requests INTEGER NOT NULL, failures INTEGER NOT NULL, rps REAL NOT NULL,
+    p50_ms REAL NOT NULL, p95_ms REAL NOT NULL, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS schedules (
+    schedule_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, env_name TEXT NOT NULL,
+    interval_min INTEGER NOT NULL, scope TEXT NOT NULL DEFAULT 'verified',
+    enabled INTEGER NOT NULL DEFAULT 1, last_run_at TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS bugs (
     bug_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, env_name TEXT NOT NULL, case_id TEXT NOT NULL,
@@ -275,6 +310,38 @@ class StateDB:
         rows = [dict(r) for r in self.conn.execute(f"SELECT * FROM runs {clause} ORDER BY finished_at DESC LIMIT ? OFFSET ?", [*params, page_size, (max(1, page) - 1) * page_size])]
         return {"total": total, "page": page, "page_size": page_size, "items": rows}
 
+    def record_load_run(self, project_id: str, env_name: str, summary: dict[str, Any]) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO load_runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (summary["load_id"], project_id, env_name, summary["engine"], summary["url"],
+                 summary["users"], summary["duration_s"], summary["requests"], summary["failures"],
+                 summary["rps"], summary["p50_ms"], summary["p95_ms"], now),
+            )
+
+    def list_load_runs(self, project_id: str | None = None) -> list[dict[str, Any]]:
+        clause, params = self._filter(project_id)
+        return [dict(r) for r in self.conn.execute(f"SELECT * FROM load_runs {clause} ORDER BY created_at DESC LIMIT 50", params)]
+
+    def add_schedule(self, project_id: str, env_name: str, interval_min: int, scope: str = "verified") -> dict[str, Any]:
+        sid = f"sch-{uuid.uuid4().hex[:8]}"
+        now = datetime.now(timezone.utc).isoformat()
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO schedules VALUES (?,?,?,?,?,1,'',?)",
+                (sid, project_id, env_name, max(1, interval_min), scope, now),
+            )
+        return {"schedule_id": sid, "project_id": project_id, "env_name": env_name, "interval_min": max(1, interval_min), "scope": scope}
+
+    def list_schedules(self, project_id: str | None = None) -> list[dict[str, Any]]:
+        clause, params = self._filter(project_id)
+        return [dict(r) for r in self.conn.execute(f"SELECT * FROM schedules {clause} ORDER BY created_at DESC", params)]
+
+    def delete_schedule(self, schedule_id: str) -> None:
+        with self.conn:
+            self.conn.execute("DELETE FROM schedules WHERE schedule_id = ?", (schedule_id,))
+
     def list_bugs(self, project_id: str | None = None) -> list[dict[str, Any]]:
         clause, params = self._filter(project_id)
         return [dict(r) for r in self.conn.execute(f"SELECT * FROM bugs {clause} ORDER BY created_at DESC", params)]
@@ -325,7 +392,7 @@ def write_spec_and_excel(project_dir: str | Path, project_name: str, spec_data: 
         return {"ok": False, "warnings": warnings}
     safe = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in module).strip("_") or "spec"
     spec_path = root / "specs" / f"{safe}.yaml"
-    spec_path.write_text(yaml.safe_dump(spec_data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    spec_path.write_text(_dump_yaml_or_json(spec_data), encoding="utf-8")
     excel_path = export_specs_to_excel(root, project_name)
     return {"ok": True, "spec_path": str(spec_path), "excel_path": str(excel_path), "case_count": len(cases), "warnings": warnings}
 
@@ -333,6 +400,8 @@ def write_spec_and_excel(project_dir: str | Path, project_name: str, spec_data: 
 def export_specs_to_excel(project_dir: str | Path, project_name: str, status_map: dict[str, dict[str, str]] | None = None) -> Path:
     root = Path(project_dir).resolve()
     (root / "deliverables").mkdir(parents=True, exist_ok=True)
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "功能测试用例"
@@ -343,7 +412,7 @@ def export_specs_to_excel(project_dir: str | Path, project_name: str, status_map
         ws.cell(row=1, column=idx).font = font
     status_map = status_map or {}
     for sf in sorted((root / "specs").glob("*.yaml")):
-        data = yaml.safe_load(sf.read_text(encoding="utf-8")) or {}
+        data = _load_yaml_or_json(sf.read_text(encoding="utf-8")) or {}
         req = str(data.get("requirement") or data.get("module") or "")
         for c in data.get("cases") or []:
             cid = str(c.get("id", ""))
@@ -394,3 +463,80 @@ def import_bundle(project_dir: str | Path, bundle_zip: str | Path, overwrite: bo
             dest.write_bytes(zf.read(rel))
             imported.append(rel)
     return {"ok": len(conflicts) == 0, "imported": imported, "conflicts": conflicts}
+
+
+# --- Mechanical Case Linter & Typed Metadata Decorator ---
+
+def case(case_id: str, module: str, priority: str = "P1", title: str = "", expected: str = ""):
+    """Typed decorator for test_<id>(ctx) functions."""
+    if priority not in ("P0", "P1", "P2"):
+        raise ValueError(f"Invalid priority '{priority}'; must be P0, P1, or P2")
+    def decorator(fn):
+        fn.case_id = case_id
+        fn.module = module
+        fn.priority = priority
+        fn.title = title or fn.__name__
+        fn.expected = expected
+        return fn
+    return decorator
+
+
+def lint_case_file(py_file: str | Path) -> list[str]:
+    """AST-based mechanical linter replacing prose rules for test files."""
+    import ast
+    path = Path(py_file)
+    src = path.read_text(encoding="utf-8")
+    errors: list[str] = []
+    try:
+        tree = ast.parse(src, filename=str(path))
+    except SyntaxError as exc:
+        return [f"{path.name}: SyntaxError: {exc}"]
+
+    test_fns = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")]
+    if not test_fns:
+        errors.append(f"{path.name}: no test_*(ctx) function found")
+
+    assigned_attrs: dict[str, set[str]] = {fn.name: set() for fn in test_fns}
+    for node in ast.walk(tree):
+        # 1. Forbid hardcoded http:// or https:// strings inside test files
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if node.value.startswith(("http://", "https://")):
+                errors.append(f"{path.name}:{node.lineno}: hardcoded URL '{node.value[:40]}'; use ctx.ui_url()/ctx.api_url()")
+        # 2. Forbid bare except:
+        if isinstance(node, ast.ExceptHandler) and node.type is None:
+            errors.append(f"{path.name}:{node.lineno}: bare 'except:' forbidden")
+        # 3. Forbid trivial 'assert True'
+        if isinstance(node, ast.Assert) and isinstance(node.test, ast.Constant) and node.test.value is True:
+            errors.append(f"{path.name}:{node.lineno}: trivial 'assert True' forbidden")
+        # 4. Track fn.attr = ... assignments
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id in assigned_attrs:
+                    assigned_attrs[tgt.value.id].add(tgt.attr)
+
+    required_meta = {"case_id", "module", "priority", "title", "expected"}
+    for fn in test_fns:
+        if not fn.args.args or fn.args.args[0].arg != "ctx":
+            errors.append(f"{path.name}:{fn.lineno}: {fn.name} must take 'ctx' as first argument")
+        has_case_dec = any(
+            isinstance(d, ast.Call) and isinstance(d.func, ast.Name) and d.func.id == "case"
+            for d in fn.decorator_list
+        )
+        if not has_case_dec:
+            missing = required_meta - assigned_attrs[fn.name]
+            if missing:
+                errors.append(f"{path.name}:{fn.lineno}: {fn.name} missing metadata {sorted(missing)} (or @case decorator)")
+    return errors
+
+
+def lint_project_cases(project_dir: str | Path) -> dict[str, Any]:
+    root = Path(project_dir).resolve()
+    all_errors: list[str] = []
+    checked = 0
+    for sub in ("cases/draft", "cases/verified"):
+        d = root / sub
+        if d.exists():
+            for f in sorted(d.glob("*.py")):
+                checked += 1
+                all_errors.extend(lint_case_file(f))
+    return {"ok": len(all_errors) == 0, "checked_files": checked, "errors": all_errors}

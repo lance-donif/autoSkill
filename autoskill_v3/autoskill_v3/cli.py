@@ -6,9 +6,9 @@ import json
 import sys
 from pathlib import Path
 
-import yaml
 
-from .core import export_bundle, import_bundle, init_project_files, load_project_config, write_spec_and_excel
+from .addons import export_postman, export_selenium, run_load_test, solve_captcha
+from .core import StateDB, _load_yaml_or_json, export_bundle, import_bundle, init_project_files, lint_project_cases, load_project_config, write_spec_and_excel
 from .engine import create_app, explore_page, run_verify
 
 
@@ -46,6 +46,31 @@ def main(argv: list[str] | None = None) -> int:
     p_iz.add_argument("bundle")
     p_iz.add_argument("--overwrite", action="store_true")
 
+    sub.add_parser("lint", help="Run AST linter on cases/draft and cases/verified")
+    p_exp_out = sub.add_parser("export", help="Export Postman collection or standalone Selenium script")
+    p_exp_out.add_argument("--format", choices=["postman", "selenium"], required=True)
+    p_exp_out.add_argument("-o", "--output", required=True)
+    p_exp_out.add_argument("--env", default=None)
+
+    p_load = sub.add_parser("load", help="Run Locust/HTTP load test")
+    p_load.add_argument("--url", default="/")
+    p_load.add_argument("--users", type=int, default=10)
+    p_load.add_argument("--duration", type=int, default=5)
+    p_load.add_argument("--env", default=None)
+
+    p_cap = sub.add_parser("captcha", help="Recognize alphanumeric captcha offline via ONNX")
+    p_cap.add_argument("image")
+
+    p_sch = sub.add_parser("schedule", help="Manage scheduled regression runs")
+    sch_sub = p_sch.add_subparsers(dest="sch_cmd", required=True)
+    p_sa = sch_sub.add_parser("add")
+    p_sa.add_argument("--env", default=None)
+    p_sa.add_argument("--interval", type=int, default=60)
+    p_sa.add_argument("--scope", default="verified")
+    sch_sub.add_parser("list")
+    p_sd = sch_sub.add_parser("remove")
+    p_sd.add_argument("schedule_id")
+
     p_srv = sub.add_parser("serve", help="Start isomorphic local/cloud dashboard")
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=8788)
@@ -59,7 +84,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "spec":
         cfg = load_project_config(pdir)
-        res = write_spec_and_excel(pdir, cfg.project, yaml.safe_load(Path(args.file).read_text(encoding="utf-8")), strict=args.strict)
+        res = write_spec_and_excel(pdir, cfg.project, _load_yaml_or_json(Path(args.file).read_text(encoding="utf-8")), strict=args.strict)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
     if args.cmd == "explore":
@@ -73,6 +98,33 @@ def main(argv: list[str] | None = None) -> int:
         res = export_bundle(pdir, args.output) if args.sync_cmd == "export" else import_bundle(pdir, args.bundle, overwrite=args.overwrite)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
+    if args.cmd == "lint":
+        res = lint_project_cases(pdir)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.cmd == "export":
+        res = export_postman(pdir, args.output, args.env) if args.format == "postman" else export_selenium(pdir, args.output, args.env)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "load":
+        print(json.dumps(run_load_test(pdir, target_path=args.url, users=args.users, duration_s=args.duration, env_name=args.env), ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "captcha":
+        print(json.dumps(solve_captcha(args.image), ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "schedule":
+        cfg = load_project_config(pdir)
+        db = StateDB(pdir / ".autoskill" / "state.db")
+        if args.sch_cmd == "add":
+            res = db.add_schedule(cfg.project, args.env or cfg.default_env, args.interval, args.scope)
+        elif args.sch_cmd == "list":
+            res = {"items": db.list_schedules(cfg.project)}
+        else:
+            db.delete_schedule(args.schedule_id)
+            res = {"ok": True}
+        db.close()
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
     if args.cmd == "serve":
         import uvicorn
         uvicorn.run(create_app(pdir), host=args.host, port=args.port)
