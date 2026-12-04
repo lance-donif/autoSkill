@@ -23,7 +23,7 @@ from .replay import ir
 
 # The adapter signals dispatch after preflight and any inline prerequisite, just before the target action.
 on_target_start = ContextVar("on_target_start", default=None)
-_stamp_cache: ContextVar[dict[Path, tuple] | None] = ContextVar("execution_inputs_stamp_cache", default=None)
+_stamp_cache: ContextVar[dict[str, tuple] | None] = ContextVar("execution_inputs_stamp_cache", default=None)
 _cache_lock = threading.RLock()
 _SOURCE_OBJECT_LIMIT = 4096
 _EVIDENCE_CACHE_LIMIT = 1024
@@ -32,12 +32,12 @@ _evidence_cache: dict[str, tuple[tuple[tuple, ...], bool]] = {}
 
 
 @contextmanager
-def stamp_scope(stamps: dict[Path, tuple] | None = None):
+def stamp_scope(stamps: dict[str, tuple] | None = None):
     """Memoize file metadata within one read-only projection so shared objects are stat'd once."""
     if _stamp_cache.get() is not None:
         yield _stamp_cache.get()
         return
-    table: dict[Path, tuple] = {} if stamps is None else stamps
+    table: dict[str, tuple] = {} if stamps is None else stamps
     token = _stamp_cache.set(table)
     try:
         yield table
@@ -47,13 +47,16 @@ def stamp_scope(stamps: dict[Path, tuple] | None = None):
 
 def cached_file_stamp(file: Path) -> tuple:
     """Read file metadata once per active read projection, or directly when outside one."""
+    file_changes.observe(file)
     table = _stamp_cache.get()
     if table is None:
         return file_changes.file_stamp(file)
-    stamp = table.get(file)
+    # String keys: Windows Path hashing case-folds on every lookup, which dominates large projections.
+    name = os.fspath(file)
+    stamp = table.get(name)
     if stamp is None:
         stamp = file_changes.file_stamp(file)
-        table[file] = stamp
+        table[name] = stamp
     return stamp
 
 
@@ -659,24 +662,37 @@ def _source_matches(file: Path, reference: dict, cache: dict | None, *, stamp: t
 
 def load(run: dict, *, check_engine: bool = False, _observe=None, _source_checks: dict | None = None) -> dict:
     """Reject missing or altered evidence; a hash alone never proves that execution happened."""
+    cache_key = ("manifest", run.get("input_manifest"), run.get("input_hash"), run.get("project_id"), json.dumps(run.get("case_ids")))
+    stamps = {}
+
+    def observe(file):
+        stamp = _observe(file) if _observe is not None else None
+        stamps[file] = stamp if isinstance(stamp, tuple) else cached_file_stamp(file)
+        return stamps[file]
+
     try:
-        manifest = json.loads(_read_bytes(data_refs.resolve(run["input_manifest"]), _observe))
+        saved = _source_checks.get(cache_key) if _source_checks is not None and not check_engine else None
+        if saved is not None and all(observe(file) == stamp for file, stamp in saved[1].items()):
+            return saved[0]
+        manifest = json.loads(_read_bytes(data_refs.resolve(run["input_manifest"]), observe))
         if content_hash(manifest) != run["input_hash"] or manifest["project_id"] != run["project_id"]:
             raise ValueError("执行输入摘要不匹配")
         chosen = json.loads(run["case_ids"]) if isinstance(run.get("case_ids"), str) else run.get("case_ids")
         if chosen is not None and chosen != manifest["selected"]:
             raise ValueError("运行选择的用例与冻结输入不一致")
-        objects = _folder() / "objects"
+        objects = paths.workspace() / ".local" / "execution-inputs" / "objects"
         for ref in manifest["sources"]["files"].values():
             file = objects / ref["sha256"]
-            stamp = _observe(file) if _observe is not None else None
-            if not _source_matches(file, ref, _source_checks, stamp=stamp if isinstance(stamp, tuple) else None):
+            stamp = observe(file)
+            if not _source_matches(file, ref, _source_checks, stamp=stamp):
                 raise ValueError("执行来源证据已损坏")
         if check_engine:
             current = engine_identity(run["engine"], any(case["kind"] == "ui" for case in manifest["cases"].values()))
             current["runtime"] = {key: _binary(ref["path"]) if ref else None for key, ref in manifest["engine"]["runtime"].items()}
             if current != manifest["engine"]:
                 raise ValueError("执行引擎已在排队期间变更，请用当前引擎重新创建运行")
+        if _source_checks is not None and not check_engine and all(file_changes.reusable(stamp) for stamp in stamps.values()):
+            _source_checks[cache_key] = (manifest, stamps)
         return manifest
     except (OSError, KeyError, TypeError, json.JSONDecodeError) as error:
         raise ValueError("执行输入或来源证据缺失，不能将旧历史作为当前验证") from error
@@ -748,7 +764,7 @@ class ReplayEvidence:
     def _attempt_outcomes(self, result: dict, attempts: list[dict], seen: frozenset[str]) -> list[dict]:
         run, manifest = self.run, self.manifest
         frozen = manifest["cases"][result["case_id"]]
-        folder = paths.local() / "runs" / run["id"]
+        folder = paths.workspace() / ".local" / "runs" / run["id"]
         resolved_folder = folder.resolve()
         outcomes = []
         for position, ref in enumerate(attempts):

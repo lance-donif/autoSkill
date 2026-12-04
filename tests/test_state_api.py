@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT / "skills/autoskill/app"))
 from starlette.testclient import TestClient
 
 from autoskill import builder, data_refs, db, execution_inputs, file_changes, load_testing, projects, report_locations, runner, task_report_data, task_reports, task_state
-from autoskill.server import metrics
+from autoskill.server import metrics, metrics_cache
 from autoskill.server.app import create_app
 
 
@@ -144,7 +144,7 @@ class StateApiTests(unittest.TestCase):
     def test_get_run_never_generates_missing_report_or_retries_failed_report(self):
         run = self.measured()
         receipt = report_locations.folder("run_" + run["id"]) / "receipt.json"
-        saved = json.loads(receipt.read_text())
+        saved = json.loads(receipt.read_text(encoding="utf-8"))
         receipt.unlink()
         with patch("autoskill.task_reports.for_run", side_effect=AssertionError("GET attempted export")):
             response = self.client.get("/api/runs/" + run["id"])
@@ -423,6 +423,7 @@ class StateApiTests(unittest.TestCase):
             return read(file)
 
         for url in ("/api/results", "/api/dashboard"):
+            metrics_cache.close(Path(self.tmp.name))
             with (
                 self.subTest(url=url), patch.object(task_state, "_checks", {}),
                 patch.object(execution_inputs, "_evidence_cache", {}),
@@ -576,6 +577,21 @@ class StateApiTests(unittest.TestCase):
         self.assertEqual((later["results"]["passed"], later["results"]["not_run"], later["results"]["failed"]), (0, 0, 3))
         self.assertEqual(sum(point["passed"] for point in later["trend"]["points"]), 0)
         self.assertEqual(first["results"]["passed"], 1)
+
+    def test_restored_evidence_checks_do_not_trust_a_receipt_changed_while_stopped(self):
+        run = self.measured()
+        self.assertEqual(metrics.summary(metrics.Scope())["results"]["passed"], 1)
+        self.assertTrue((Path(self.tmp.name) / ".local" / "evidence-checks.sqlite").exists())
+        row = db.one("SELECT * FROM results WHERE run_id=? AND case_id='TC-API-001'", (run["id"],))
+        receipt = data_refs.resolve(json.loads(row["detail"])["attempts"][0]["path"])
+        receipt.write_bytes(b"damaged while the dashboard was stopped")
+        # Simulate a restart: only the persisted signatures survive.
+        metrics_cache.close(Path(self.tmp.name))
+        with (patch.object(task_state, "_checks", {}), patch.object(task_state, "_loaded_checks", set()),
+              patch.object(execution_inputs, "_evidence_cache", {})):
+            later = metrics.summary(metrics.Scope())
+            self.assertTrue(task_state._checks)
+        self.assertEqual((later["results"]["passed"], later["results"]["failed"]), (0, 3))
 
     def test_dashboard_bundle_matches_individual_views_without_changing_scope(self):
         self.measured()

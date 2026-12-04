@@ -201,8 +201,8 @@ def get(project_id: str, session: str = "") -> dict:
             watch_files = _plan_watch_files(project_id, folder, plan._file(), bool(result.get("exists")))
         observed = dict(task_state._projection.get()["stamps"])
         for file in watch_files:
-            if file not in observed:
-                observed[file] = execution_inputs.cached_file_stamp(file)
+            if str(file) not in observed:
+                observed[str(file)] = execution_inputs.cached_file_stamp(file)
         signature = tuple(observed.values())
         if (len(signature) <= 256
                 and db.change_stamp(workspace) == db_stamp

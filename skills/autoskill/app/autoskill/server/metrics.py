@@ -12,9 +12,11 @@ import contextlib
 import datetime
 import json
 from dataclasses import dataclass, field
+from functools import wraps
 from itertools import batched
 
-from .. import db, projects, task_state
+from .. import db, file_changes, paths, projects, task_state
+from . import metrics_cache
 
 COUNTED = "r.prerequisite = 0 AND u.trigger != 'login' AND u.family != 'load'"
 # Keep named, unrecorded replay targets visible without writing fake execution receipts.
@@ -86,7 +88,7 @@ def snapshot(scope: Scope):
     if scope._snapshot is not None:
         yield scope._snapshot
         return
-    with db.connect() as connection, task_state.projection():
+    with paths.workspace_snapshot(), db.connect() as connection, task_state.projection():
         connection.execute("BEGIN")
         current = {"connection": connection, "as_of": db.now(), "selected": {}, "verdicts": {}, "children": {}, "parents": {}}
         scope._snapshot = current
@@ -113,6 +115,23 @@ def _rows(scope: Scope, sql: str, args=()) -> list[dict]:
 def _one(scope: Scope, sql: str, args=()) -> dict | None:
     rows = _rows(scope, sql, args)
     return rows[0] if rows else None
+
+
+def _cached(operation):
+    @wraps(operation)
+    def read(scope: Scope, *args, **kwargs):
+        with metrics_cache.reading() as cache, snapshot(scope) as snap:
+            if cache is None:
+                return operation(scope, *args, **kwargs)
+            version = (snap["connection"].execute("SELECT revision FROM state_revision WHERE id=1").fetchone()[0], file_changes.file_stamp(db.database_path()))
+            transition = snap["connection"].execute(
+                "SELECT MAX(t) FROM (SELECT MAX(created_at) t FROM cases WHERE created_at<=? "
+                "UNION ALL SELECT MAX(archived_at) t FROM cases WHERE archived_at<=?)", (scope.as_of(), scope.as_of()),
+            ).fetchone()[0]
+            key = (operation.__name__, version, transition, tuple(scope.projects), scope.start, scope.end, scope.cycle,
+                   tuple(sorted(scope.state_filters.items())), args, tuple(sorted(kwargs.items())))
+            return cache.read(key, lambda: operation(scope, *args, **kwargs), public=True)
+    return read
 
 
 def _cycle(scope: Scope, alias: str) -> str:
@@ -164,8 +183,9 @@ def case_counts(scope: Scope) -> dict:
 
 
 def _latest(scope: Scope) -> str:
-    return ("r.id = (SELECT MAX(x.id) FROM results x JOIN runs xu ON xu.id=x.run_id WHERE x.project_id=r.project_id "
-            "AND x.case_id=r.case_id AND x.prerequisite=0 AND xu.trigger!='login' AND xu.family!='load' AND " + _cycle(scope, "xu") + ")")
+    # Grouped once instead of correlated per row: the correlated form rescans each case history (O(n^2) at 10k results).
+    return ("r.id IN (SELECT MAX(x.id) FROM results x JOIN runs xu ON xu.id=x.run_id WHERE x.prerequisite=0 "
+            "AND xu.trigger!='login' AND xu.family!='load' AND " + _cycle(scope, "xu") + " GROUP BY x.project_id, x.case_id)")
 
 
 def _result_verdict(scope: Scope, row: dict, parent=None) -> dict:
@@ -180,7 +200,11 @@ def _result_verdict(scope: Scope, row: dict, parent=None) -> dict:
             if identity not in parents:
                 parents[identity] = _one(scope, "SELECT * FROM runs WHERE id=?", (identity,))
             parent = parents[identity]
-        cache[row["id"]] = task_state.result_verdict(row, parent)
+        values = tuple(row.get(key) for key in ("id", "run_id", "project_id", "case_id", "status", "case_content_hash", "input_hash", "started_at", "duration_ms"))
+        detail = row.get("detail")
+        signature = detail if isinstance(detail, str) else json.dumps(detail, sort_keys=True)
+        owner = tuple((parent or {}).get(key) for key in ("id", "project_id", "input_manifest", "input_hash", "case_ids", "family"))
+        cache[row["id"]] = metrics_cache.verdict((values, signature, owner), lambda: task_state.result_verdict(row, parent))
     return cache[row["id"]]
 
 
@@ -373,7 +397,7 @@ def _attempt_outcomes(row: dict) -> tuple[str, str]:
     if not attempts:
         return verdict, verdict
 
-    return task_state.attempt_outcome(attempts[0], evidence_valid=True), task_state.attempt_outcome(attempts[-1], evidence_valid=True)
+    return task_state.pinned_outcome(attempts[0]), task_state.pinned_outcome(attempts[-1])
 
 
 def reliability(scope: Scope) -> dict:
@@ -453,6 +477,7 @@ def task_status(scope: Scope) -> dict:
             "next": upcoming[0] if upcoming else None, "tasks": tasks[:5]}
 
 
+@_cached
 def summary(scope: Scope, tz_minutes: int = 480) -> dict:
     with snapshot(scope):
         return {
@@ -462,6 +487,7 @@ def summary(scope: Scope, tz_minutes: int = 480) -> dict:
         }
 
 
+@_cached
 def dashboard(scope: Scope, tz_minutes: int = 480, *, current_only: bool = False, limit: int = 6) -> dict:
     """Read dashboard figures and lists from one snapshot and one evidence projection."""
     with snapshot(scope):
@@ -500,10 +526,12 @@ def _history_page(scope: Scope, entity: str, status, limit, offset, *, trigger=N
         return {"items": items, "total": total, "state_counts": counts}
 
 
+@_cached
 def runs(scope: Scope, trigger: str | None = None, status: str | None = None, limit: int = 50, offset: int = 0, exclude_load: bool = False) -> dict:
     return _history_page(scope, "run", status, int(limit), int(offset), trigger=trigger, exclude_load=exclude_load)
 
 
+@_cached
 def results(scope: Scope, status: str | None = None, current_only: bool = False, limit: int = 50, offset: int = 0) -> dict:
     return _history_page(scope, "result", status, int(limit), int(offset), current_only=current_only)
 

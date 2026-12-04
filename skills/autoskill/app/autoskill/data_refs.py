@@ -105,7 +105,7 @@ def resolve(value, root: str | Path | None = None) -> Path:
     """Resolve known data references against this copy, never a still-existing original tree."""
     text = _text(value)
     selected = Path(root) if root is not None else paths.workspace()
-    current = selected.expanduser().resolve()
+    current = selected.expanduser().resolve() if root is not None else selected  # workspace() is already resolved
     absolute = _absolute(text)
     if absolute is None:
         return _inside(current, PurePosixPath(text))

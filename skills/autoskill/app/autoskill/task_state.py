@@ -5,11 +5,15 @@ pass when the configured steps or their execution records are incomplete.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import os
+import sqlite3
 import threading
 import time
 from collections import Counter, OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import partial, wraps
@@ -27,6 +31,11 @@ _WATCHED_ROOTS = 8
 _WATCHED_FILES = 4096
 _watched: OrderedDict[Path, set[Path] | None] = OrderedDict()
 _checks: dict[str, tuple[tuple, bool]] = {}
+_CHECK_LIMIT = 100_000
+_loaded_checks: set[Path] = set()
+_pending_checks: dict[Path, dict[str, tuple]] = {}
+_outcomes: dict[str, str] = {}
+_pending_outcomes: dict[Path, dict[str, str]] = {}
 _report_checks: dict[tuple[str, str], tuple[tuple[tuple, ...], dict]] = {}
 _projection = ContextVar("task_state_projection", default=None)
 
@@ -37,14 +46,71 @@ def projection():
     if _projection.get() is not None:
         yield
         return
-    stamps: dict[Path, tuple] = {}
+    stamps: dict[str, tuple] = {}
     token = _projection.set({"root": paths.workspace(), "paths": {}, "json": {}, "reports": {}, "source_checks": {},
                              "current_projects": set(), "tables": {}, "stamps": stamps})
     try:
-        with execution_inputs.stamp_scope(stamps):
+        with paths.workspace_snapshot(), execution_inputs.stamp_scope(stamps):
             yield
     finally:
         _projection.reset(token)
+        _flush_checks()
+
+
+def _checks_file(root: Path) -> Path:
+    return root / ".local" / "evidence-checks.sqlite"
+
+
+def _load_checks(root: Path) -> None:
+    """Restore verified evidence signatures once per process, then confirm their files in parallel."""
+    with _lock:
+        if root in _loaded_checks:
+            return
+        _loaded_checks.add(root)
+    file = _checks_file(root)
+    if not file.exists():
+        return
+    try:
+        with contextlib.closing(sqlite3.connect(file)) as conn:
+            rows = conn.execute("SELECT key, signature FROM checks ORDER BY rowid DESC LIMIT ?", (_CHECK_LIMIT,)).fetchall()
+            outcomes = conn.execute("SELECT key, outcome FROM outcomes ORDER BY rowid DESC LIMIT ?", (_CHECK_LIMIT,)).fetchall()
+    except sqlite3.Error:
+        return
+    with _lock:
+        for key, outcome in outcomes:
+            _outcomes.setdefault(key, outcome)
+    restored = {}
+    for key, signature in rows:
+        with contextlib.suppress(ValueError, TypeError):
+            restored[key] = (tuple(tuple(stamp) for stamp in json.loads(signature)), True)
+    with _lock:
+        for key, value in restored.items():
+            _checks.setdefault(key, value)
+    table = execution_inputs._stamp_cache.get()
+    if table is not None:
+        names = list({stamp[0] for signature, _valid in restored.values() for stamp in signature} - table.keys())
+        # Windows stat and NTFS change-time queries release the GIL; serial confirmation costs seconds per 10k files.
+        with ThreadPoolExecutor(8) as pool:
+            table.update(zip(names, pool.map(file_changes.file_stamp, names, chunksize=64)))
+
+
+def _flush_checks() -> None:
+    with _lock:
+        pending, outcomes = dict(_pending_checks), dict(_pending_outcomes)
+        _pending_checks.clear()
+        _pending_outcomes.clear()
+    for root in pending.keys() | outcomes.keys():
+        try:
+            with contextlib.closing(sqlite3.connect(_checks_file(root), timeout=5)) as conn, conn:
+                conn.execute("CREATE TABLE IF NOT EXISTS checks(key TEXT PRIMARY KEY, signature TEXT NOT NULL)")
+                conn.execute("CREATE TABLE IF NOT EXISTS outcomes(key TEXT PRIMARY KEY, outcome TEXT NOT NULL)")
+                conn.executemany("INSERT OR REPLACE INTO checks(key, signature) VALUES(?, ?)",
+                                 [(key, json.dumps(signature)) for key, signature in pending.get(root, {}).items()])
+                conn.executemany("INSERT OR REPLACE INTO outcomes(key, outcome) VALUES(?, ?)", list(outcomes.get(root, {}).items()))
+                for table in ("checks", "outcomes"):
+                    conn.execute(f"DELETE FROM {table} WHERE rowid <= (SELECT MAX(rowid) FROM {table}) - ?", (_CHECK_LIMIT,))
+        except sqlite3.Error:
+            continue  # A lost write only costs a later re-verification.
 
 
 def _projected(function):
@@ -70,7 +136,7 @@ def _resolve(value) -> Path:
         return data_refs.resolve(value)
     key = str(value)
     if key not in current["paths"]:
-        current["paths"][key] = data_refs.resolve(value, root=current["root"])
+        current["paths"][key] = data_refs.resolve(value)
     return current["paths"][key]
 
 
@@ -82,7 +148,7 @@ def _watch(file: Path) -> Path:
         if len(_watched) > _WATCHED_ROOTS:
             _watched.popitem(last=False)
         if files is not None:
-            files.add(file)
+            files.add(os.fspath(file))
             if len(files) > _WATCHED_FILES:
                 _watched[root] = None
     return file
@@ -94,14 +160,15 @@ def _projected_stamp(file: Path) -> tuple:
 
 def observe_stamp(stamps: dict, file: Path) -> tuple:
     """Record metadata before reading, including attempts to read a missing file."""
-    if file not in stamps:
-        stamps[file] = _projected_stamp(file)
-    return stamps[file]
+    name = os.fspath(file)
+    if name not in stamps:
+        stamps[name] = _projected_stamp(file)
+    return stamps[name]
 
 
 def stamps_unchanged(stamps, *, fresh: bool = False) -> bool:
     reader = _stamp if fresh else _projected_stamp
-    return all(reader(Path(stamp[0])) == stamp for stamp in stamps)
+    return all(reader(stamp[0]) == stamp for stamp in stamps)
 
 
 def watch_json(file: Path) -> dict:
@@ -302,9 +369,11 @@ def _save_check(key: str, signature: tuple, valid: bool) -> None:
     if len(signature) > 128:
         return
     with _lock:
-        if len(_checks) >= 1024 and key not in _checks:
+        if len(_checks) >= _CHECK_LIMIT and key not in _checks:
             del _checks[next(iter(_checks))]
         _checks[key] = (signature, valid)
+        if valid:
+            _pending_checks.setdefault(_root(), {})[key] = signature
 
 
 def _replay_evidence(run: dict, row: dict, detail: dict) -> bool:
@@ -313,13 +382,14 @@ def _replay_evidence(run: dict, row: dict, detail: dict) -> bool:
     key_row = {field: row.get(field) for field in ("id", "run_id", "case_id", "status", "case_content_hash", "input_hash")}
     key_row["detail"] = detail
     key = paging.revision([str(_root()), scope, key_row])
+    _load_checks(_root())
     with _lock:
         cached = _checks.get(key)
     if cached and stamps_unchanged(cached[0]):
         return cached[1]
     # Relocated historical references can change their destination through this file.
     mapping = _root() / "data-root.json"
-    stamps = {mapping: _projected_stamp(mapping)}
+    stamps = {str(mapping): _projected_stamp(mapping)}
     current = _projection.get()
     valid = execution_inputs.result_evidence(run, result, observe=partial(observe_stamp, stamps),
                                              source_checks=current["source_checks"] if current is not None else None)
@@ -366,6 +436,23 @@ def case_outcome(row: dict, detail: dict, *, evidence_valid: bool) -> str:
     if status != "pass" or not evidence_valid or (detail.get("business_status") != "Pass" and detail.get("execution_only_pass") is not True):
         return "fail"
     return "pass"
+
+
+def pinned_outcome(reference: dict) -> str:
+    """Outcome of a receipt already covered by valid evidence: that check proved it hashes to its pinned sha256."""
+    root = _root()
+    _load_checks(root)
+    key = paging.revision([str(root), reference.get("path"), reference.get("sha256")])
+    with _lock:
+        outcome = _outcomes.get(key)
+    if outcome is None:
+        outcome = attempt_outcome(reference, evidence_valid=True)
+        with _lock:
+            if len(_outcomes) >= _CHECK_LIMIT:
+                _outcomes.clear()
+            _outcomes[key] = outcome
+            _pending_outcomes.setdefault(root, {})[key] = outcome
+    return outcome
 
 
 def attempt_record(reference: dict, *, result: dict | None = None) -> dict | None:

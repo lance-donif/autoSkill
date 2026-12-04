@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import copy
 import json
-import os
 import sys
 import time
 import uuid
@@ -131,7 +130,7 @@ class Campaign:
             self.release.set()
 
     def cancelled(self):
-        if os.getppid() != self.owner or not runtime_identity.owns(self.owner, self.run["owner_identity"]):
+        if not runtime_identity.owns(self.owner, self.run["owner_identity"]):
             self.owner_lost = True
             return True
         row = db.one("SELECT cancel,status,pid,owner_identity FROM runs WHERE id=?", (self.run["id"],))

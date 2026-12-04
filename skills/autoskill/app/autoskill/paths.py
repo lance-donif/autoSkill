@@ -7,11 +7,14 @@ import os
 import platform
 import shutil
 import sys
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
 
 SKILL = Path(__file__).resolve().parents[2]
 APP = SKILL / "app"
+_read_workspace = ContextVar("read_workspace", default=None)
 
 def runtime_target(system: str | None = None, machine: str | None = None) -> str:
     system, machine = system or sys.platform, (machine or platform.machine()).lower()
@@ -57,7 +60,20 @@ def default_workspace() -> Path:
 def workspace() -> Path:
     """Resolve the selected data directory; initialization belongs to explicit startup."""
     selected = os.environ.get("AUTOSKILL_WORKSPACE")
+    pinned = _read_workspace.get()
+    if pinned is not None and pinned[0] == selected:
+        return pinned[1]
     return _workspace_selection(selected).expanduser().resolve() if selected else default_workspace()
+
+
+@contextmanager
+def workspace_snapshot():
+    """Resolve one data root for a read transaction without re-resolving every evidence path."""
+    token = _read_workspace.set((os.environ.get("AUTOSKILL_WORKSPACE"), workspace()))
+    try:
+        yield
+    finally:
+        _read_workspace.reset(token)
 
 
 @lru_cache(maxsize=64)

@@ -199,7 +199,8 @@ def _schema_ready() -> bool:
             if schema_version(conn) < SCHEMA_VERSION:
                 return False
             row = conn.execute("SELECT fingerprint, table_count FROM schema_meta WHERE id = 1").fetchone()
-            if not row or row["fingerprint"] != SCHEMA_FINGERPRINT:
+            fingerprint = f"{SCHEMA_FINGERPRINT}:{conn.execute('PRAGMA schema_version').fetchone()[0]}"
+            if not row or row["fingerprint"] != fingerprint:
                 return False
             return int(row["table_count"]) == len(_business_tables(conn))
     except sqlite3.OperationalError:
@@ -309,7 +310,7 @@ def _initialize() -> None:
         conn.execute(
             "INSERT INTO schema_meta(id, fingerprint, table_count) VALUES(1, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET fingerprint = excluded.fingerprint, table_count = excluded.table_count",
-            (SCHEMA_FINGERPRINT, len(_business_tables(conn))),
+            (f"{SCHEMA_FINGERPRINT}:{conn.execute('PRAGMA schema_version').fetchone()[0]}", len(_business_tables(conn))),
         )
     if fresh:
         runtime_identity.note_new_database(paths.workspace())

@@ -3,7 +3,16 @@ from __future__ import annotations
 
 import os
 import stat
+from contextvars import ContextVar
 from pathlib import Path
+
+observed_file = ContextVar("observed_file", default=None)
+
+
+def observe(file: Path) -> None:
+    callback = observed_file.get()
+    if callback is not None:
+        callback(file)
 
 
 def _ntfs_change_time(file: Path) -> int | None:
@@ -30,9 +39,10 @@ def _ntfs_change_time(file: Path) -> int | None:
         kernel.CloseHandle(handle)
 
 
-def file_stamp(file: Path) -> tuple:
+def file_stamp(file: Path | str) -> tuple:
+    observe(file)
     try:
-        info = file.stat()
+        info = os.stat(file)
         change = None
         if info.st_ino and stat.S_ISREG(info.st_mode):
             # Coarse POSIX timestamps can alias multiple in-place writes from one request.
@@ -41,9 +51,9 @@ def file_stamp(file: Path) -> tuple:
             elif os.name == "nt":
                 # Python 3.12 st_ctime on Windows describes creation, not a content change.
                 change = _ntfs_change_time(file)
-        return str(file), info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino, change
+        return os.fspath(file), info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino, change
     except OSError:
-        return str(file), None
+        return os.fspath(file), None
 
 
 def reusable(stamp: tuple) -> bool:

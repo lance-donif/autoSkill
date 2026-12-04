@@ -39,7 +39,7 @@ from .. import (
     task_state,
 )
 from ..replay import ir
-from . import jobs, metrics, scheduler
+from . import jobs, metrics, metrics_cache, scheduler
 from .case_editing import register as register_case_editing
 from .case_folders import register as register_case_folders
 from .case_plans import register as register_case_plans
@@ -135,6 +135,14 @@ def demo_site(port: int = 8790):
     return server
 
 
+def _warm_metrics() -> None:
+    try:
+        metrics.runs(metrics.Scope())
+        metrics.summary(metrics.Scope())
+    except Exception as error:  # noqa: BLE001  # warm-up is optional; requests verify on demand
+        runtime_log.warn("app", "metrics.warmup_failed", exc=error)
+
+
 def create_app(port: int = 8787, start_worker: bool = True, *, role: str = "dev") -> DashboardApp:
     if role not in ("dev", "center"):
         raise ValueError("仪表盘角色需要是 dev 或 center")
@@ -152,11 +160,14 @@ def create_app(port: int = 8787, start_worker: bool = True, *, role: str = "dev"
         if start_worker:
             worker.start()
             bridge.announce(port)
+            # Verify history once in the background so the first page view reuses the evidence projection.
+            threading.Thread(target=_warm_metrics, daemon=True, name="metrics-warmup").start()
         try:
             yield
         finally:
             if getattr(app.state, "state_events", None) is not None:
                 await app.state.state_events.close()
+            metrics_cache.close(paths.workspace())
             bridge.withdraw()
             worker.close()
             if state["demo_site"]:
