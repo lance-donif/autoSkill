@@ -1,6 +1,6 @@
 // DeepSeek Harness host entry: registers the autoSkill skill and runs its dashboard.
 // Host interactions adapt the portable skill and application services.
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
@@ -22,7 +22,7 @@ export const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..
 
 /** The skill sits in `autoskill/` in the offline package and in `skills/autoskill/` in a source checkout. */
 export function findSkillDir(root = PACKAGE_ROOT) {
-  const candidates = [join(root, 'autoskill'), join(root, 'skills', 'autoskill')];
+  const candidates = [join(root, 'autoskill_v3'), join(root, 'autoskill'), join(root, 'skills', 'autoskill')];
   return candidates.find((dir) => existsSync(join(dir, 'SKILL.md'))) ?? candidates[0];
 }
 export const SKILL_DIR = findSkillDir();
@@ -30,7 +30,7 @@ export const SKILL_DIR = findSkillDir();
 /** Register the product and its rules, with user case sheets owned by the selected data root. */
 export async function bundledSkills(skillDir = SKILL_DIR, runtime = null) {
   const rules = join(skillDir, 'references', 'test-cases');
-  const skills = [await readSkill(skillDir, true, runtime), await readSkill(rules, false, runtime)];
+  const skills = [await readSkill(skillDir, true, runtime), ...(existsSync(join(rules, 'SKILL.md')) ? [await readSkill(rules, false, runtime)] : [])];
   const root = runtime?.workspace ?? runtime?.env?.AUTOSKILL_WORKSPACE ?? defaultWorkspace();
   const current = runtime?.caseSkill ?? process.env.AUTOSKILL_CASE_SKILL ?? join(root, '.local', 'case-plans', 'default', 'autoskill-cases');
   const cases = runtime || existsSync(join(current, 'SKILL.md')) ? current : join(dirname(skillDir), 'autoskill-cases');
@@ -92,14 +92,22 @@ export function runtimeSpec(config = {}, skillDir = SKILL_DIR) {
   const target = process.platform === 'linux' ? `linux-${process.arch}` : 'windows-x64';
   const bundled = join(skillDir, 'vendor', target, 'python', ...(process.platform === 'linux' ? ['bin', 'python3'] : ['python.exe']));
   const venv = join(skillDir, '..', '..', '.venv', ...(process.platform === 'linux' ? ['bin', 'python'] : ['Scripts', 'python.exe']));
-  const localPython = existsSync(bundled) ? bundled : process.env.AUTOSKILL_DEV_PYTHON ?? (existsSync(venv) ? venv : null);
+  const systemPython = () => {
+    for (const cmd of (process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'])) {
+      try { execFileSync(cmd, ['--version'], { stdio: 'ignore' }); return cmd; } catch {}
+    }
+    return null;
+  };
+  const localPython = existsSync(bundled) ? bundled : process.env.AUTOSKILL_DEV_PYTHON ?? (existsSync(venv) ? venv : systemPython());
   const python = config.python ?? (process.platform === 'linux' ? process.env.AUTOSKILL_DEV_PYTHON ?? localPython : localPython);
-  const env = { ...pythonProxyEnvironment(), PYTHONPATH: join(skillDir, 'app'), PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1',
+  const isV3 = existsSync(join(skillDir, 'autoskill_v3', 'cli.py'));
+  const env = { ...pythonProxyEnvironment(), PYTHONPATH: isV3 ? skillDir : join(skillDir, 'app'), PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1',
     DO_NOT_TRACK: '1', PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1', PIP_NO_INDEX: '1', SE_OFFLINE: 'true', SE_AVOID_STATS: 'true' };
   if (python === bundled) env.PYTHONNOUSERSITE = '1';
   if (config.workspace || process.env.AUTOSKILL_WORKSPACE) env.AUTOSKILL_WORKSPACE = resolve(config.workspace || process.env.AUTOSKILL_WORKSPACE);
-  return { port, python, bundled, env, workspace: defaultWorkspace({ ...process.env, ...env }), origin: `http://127.0.0.1:${port}`, cwd: skillDir,
-    args: ['-m', 'autoskill', 'dashboard', '--port', String(port)] };
+  const workspace = defaultWorkspace({ ...process.env, ...env });
+  return { port, python, bundled, env, workspace, origin: `http://127.0.0.1:${port}`, cwd: skillDir,
+    args: isV3 ? ['-m', 'autoskill_v3.cli', '--project-dir', workspace, 'serve', '--port', String(port)] : ['-m', 'autoskill', 'dashboard', '--port', String(port)] };
 }
 
 export async function apply(ctx, config = {}) {

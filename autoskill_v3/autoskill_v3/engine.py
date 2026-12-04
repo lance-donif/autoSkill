@@ -15,7 +15,7 @@ from starlette.applications import Starlette
 from starlette.responses import HTMLResponse, JSONResponse
 from starlette.routing import Route
 
-from .core import RunContext, StateDB, export_specs_to_excel, load_project_config
+from .core import RunContext, StateDB, export_specs_to_excel, lint_case_file, load_project_config
 
 
 def _chromium_kwargs(headed: bool = False) -> dict[str, Any]:
@@ -72,6 +72,10 @@ def run_verify(project_dir: str | Path, *, env_name: str | None = None, scope: s
         page.set_default_timeout(env.timeout_ms)
         for py_file in files:
             is_draft, file_ok = py_file.parent.name == "draft", True
+            lint_errs = lint_case_file(py_file)
+            if lint_errs:
+                results.append({"case_id": py_file.stem, "title": py_file.stem, "module": py_file.stem, "priority": "P1", "status": "blocked", "duration_ms": 0, "message": "; ".join(lint_errs), "evidence_path": ""})
+                continue
             try:
                 spec = importlib.util.spec_from_file_location(f"autoskill_case_{py_file.stem}", py_file)
                 mod = importlib.util.module_from_spec(spec)
@@ -135,18 +139,47 @@ def run_verify(project_dir: str | Path, *, env_name: str | None = None, scope: s
 
 DASHBOARD_HTML = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"/><title>autoSkill v3 · 同构测试与巡检平台</title>
 <style>body{font-family:-apple-system,sans-serif;margin:0;background:#f5f7fa;color:#1f2937}header{background:#111827;color:#fff;padding:14px 24px;display:flex;justify-content:space-between}main{max-width:1180px;margin:20px auto;padding:0 16px}.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:18px}.card{background:#fff;border-radius:10px;padding:16px;box-shadow:0 1px 3px rgba(0,0,0,.08)}.num{font-size:28px;font-weight:700;margin-top:6px}.tabs{display:flex;gap:8px;margin-bottom:12px}.tabs button{border:1px solid #d1d5db;background:#fff;padding:8px 14px;border-radius:8px;cursor:pointer}.tabs button.active{background:#2563eb;color:#fff;border-color:#2563eb}table{width:100%;border-collapse:collapse;background:#fff;border-radius:10px;overflow:hidden}th,td{padding:10px 12px;border-bottom:1px solid #e5e7eb;text-align:left;font-size:13px}.badge{padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600}.pass{background:#dcfce7;color:#166534}.fail{background:#fee2e2;color:#991b1b}</style></head>
-<body><header><div><strong>autoSkill v3</strong> · 本地/云端同构巡检平台</div><div id="lat" style="font-size:12px">查询: -</div></header><main><div class="cards" id="cards"></div><div class="tabs"><button class="active" onclick="tab('cases',this)">用例资产</button><button onclick="tab('runs',this)">巡检记录</button><button onclick="tab('bugs',this)">Bug清单</button></div><div id="tbl"></div></main>
+<body><header><div><strong>autoSkill v3</strong> · 本地/云端同构巡检平台</div><div id="lat" style="font-size:12px">查询: -</div></header><main><div class="cards" id="cards"></div><div class="tabs"><button class="active" onclick="tab('cases',this)">用例资产</button><button onclick="tab('runs',this)">巡检记录</button><button onclick="tab('bugs',this)">Bug清单</button><button onclick="tab('load',this)">压测记录</button><button onclick="tab('schedules',this)">定时巡检</button></div><div id="tbl"></div></main>
 <script>async function fj(u){const t=performance.now(),r=await fetch(u),d=await r.json();document.getElementById('lat').textContent=`接口响应: ${(performance.now()-t).toFixed(1)} ms`;return d;}
 async function init(){const s=(await fj('/api/overview')).summary||{};document.getElementById('cards').innerHTML=`<div class="card"><div>总用例</div><div class="num">${s.total||0}</div></div><div class="card"><div>通过</div><div class="num" style="color:#16a34a">${s.pass_count||0}</div></div><div class="card"><div>失败</div><div class="num" style="color:#dc2626">${s.fail_count||0}</div></div><div class="card"><div>受阻</div><div class="num" style="color:#d97706">${s.blocked_count||0}</div></div>`;tab('cases',document.querySelector('.tabs button'));}
 async function tab(t,b){document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('active'));if(b)b.classList.add('active');const w=document.getElementById('tbl');
 if(t==='cases'){const d=await fj('/api/cases?page=1&page_size=50');w.innerHTML=`<table><tr><th>编号</th><th>环境</th><th>模块</th><th>状态</th><th>耗时</th><th>结果</th></tr>`+d.items.map(r=>`<tr><td>${r.case_id}</td><td>${r.env_name}</td><td>${r.module}</td><td><span class="badge ${r.status}">${r.status}</span></td><td>${r.duration_ms}ms</td><td>${r.message}</td></tr>`).join('')+`</table>`;}
 else if(t==='runs'){const d=await fj('/api/runs?page=1&page_size=20');w.innerHTML=`<table><tr><th>批次</th><th>环境</th><th>总数</th><th>通过</th><th>失败</th><th>耗时</th></tr>`+d.items.map(r=>`<tr><td>${r.run_id}</td><td>${r.env_name}</td><td>${r.total_cases}</td><td>${r.pass_count}</td><td>${r.fail_count}</td><td>${r.duration_ms}ms</td></tr>`).join('')+`</table>`;}
-else{const d=await fj('/api/bugs');w.innerHTML=`<table><tr><th>Bug</th><th>用例</th><th>环境</th><th>状态</th><th>实际</th></tr>`+d.items.map(r=>`<tr><td>${r.bug_id}</td><td>${r.case_id}</td><td>${r.env_name}</td><td>${r.status}</td><td>${r.actual}</td></tr>`).join('')+`</table>`;}}
+else if(t==='bugs'){const d=await fj('/api/bugs');w.innerHTML=`<table><tr><th>Bug</th><th>用例</th><th>环境</th><th>状态</th><th>实际</th></tr>`+d.items.map(r=>`<tr><td>${r.bug_id}</td><td>${r.case_id}</td><td>${r.env_name}</td><td>${r.status}</td><td>${r.actual}</td></tr>`).join('')+`</table>`;}
+else if(t==='load'){const d=await fj('/api/load-tests');w.innerHTML=`<table><tr><th>ID</th><th>引擎</th><th>目标</th><th>并发</th><th>请求数</th><th>RPS</th><th>P95(ms)</th></tr>`+d.items.map(r=>`<tr><td>${r.load_id}</td><td>${r.engine}</td><td>${r.url}</td><td>${r.users}</td><td>${r.requests}</td><td>${r.rps}</td><td>${r.p95_ms}</td></tr>`).join('')+`</table>`;}
+else{const d=await fj('/api/schedules');w.innerHTML=`<div style="margin-bottom:10px"><input id="sch_env" value="default" placeholder="环境"/> <input id="sch_min" type="number" value="60" style="width:70px"/> 分钟 <button onclick="addSch()">新增定时巡检</button></div><table><tr><th>ID</th><th>环境</th><th>周期(分)</th><th>范围</th><th>状态</th><th>操作</th></tr>`+d.items.map(r=>`<tr><td>${r.schedule_id}</td><td>${r.env_name}</td><td>${r.interval_min}</td><td>${r.scope}</td><td>${r.enabled?'启用':'停用'}</td><td><button onclick="delSch('${r.schedule_id}')">删除</button></td></tr>`).join('')+`</table>`;}}
+async function addSch(){await fetch('/api/schedules',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({env_name:document.getElementById('sch_env').value,interval_min:+document.getElementById('sch_min').value})});tab('schedules');}
+async function delSch(id){await fetch('/api/schedules/'+id,{method:'DELETE'});tab('schedules');}
 init();</script></body></html>"""
 
 
+
+
+def _create_schedule(project_dir: str | Path, db: StateDB):
+    async def endpoint(request):
+        body = await request.json()
+        cfg = load_project_config(project_dir)
+        res = db.add_schedule(
+            cfg.project,
+            str(body.get("env_name") or cfg.default_env),
+            int(body.get("interval_min") or 60),
+            str(body.get("scope") or "verified"),
+        )
+        return JSONResponse({"ok": True, **res})
+    return endpoint
+
+
+def _delete_schedule(db: StateDB):
+    async def endpoint(request):
+        db.delete_schedule(request.path_params["schedule_id"])
+        return JSONResponse({"ok": True})
+    return endpoint
+
+
 def create_app(project_dir: str | Path) -> Starlette:
-    db = StateDB(Path(project_dir).resolve() / ".autoskill" / "state.db")
+    root = Path(project_dir).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    db = StateDB(root / ".autoskill" / "state.db")
 
     def timed(fn, *args, **kwargs):
         t0 = time.perf_counter()
@@ -157,8 +190,13 @@ def create_app(project_dir: str | Path) -> Starlette:
 
     return Starlette(routes=[
         Route("/", lambda _r: HTMLResponse(DASHBOARD_HTML)),
+        Route("/api/status", lambda _r: JSONResponse({"name": "autoSkill", "version": "3.0.0", "instance": os.environ.get("AUTOSKILL_INSTANCE_ID", ""), "workspace": str(root)})),
         Route("/api/overview", lambda r: timed(db.get_overview, r.query_params.get("project_id"), r.query_params.get("env"))),
         Route("/api/cases", lambda r: timed(db.list_cases_paginated, r.query_params.get("project_id"), r.query_params.get("env"), r.query_params.get("status"), int(r.query_params.get("page", 1)), int(r.query_params.get("page_size", 20)))),
         Route("/api/runs", lambda r: timed(db.list_runs_paginated, r.query_params.get("project_id"), int(r.query_params.get("page", 1)), int(r.query_params.get("page_size", 20)))),
         Route("/api/bugs", lambda r: timed(lambda pid: {"items": db.list_bugs(pid)}, r.query_params.get("project_id"))),
+        Route("/api/load-tests", lambda r: timed(lambda pid: {"items": db.list_load_runs(pid)}, r.query_params.get("project_id"))),
+        Route("/api/schedules", lambda r: timed(lambda pid: {"items": db.list_schedules(pid)}, r.query_params.get("project_id")), methods=["GET"]),
+        Route("/api/schedules", _create_schedule(project_dir, db), methods=["POST"]),
+        Route("/api/schedules/{schedule_id}", _delete_schedule(db), methods=["DELETE"]),
     ])
