@@ -210,6 +210,8 @@ DSH 注册命令中的 `--runtime-context <绑定值>` 同时固定 workspace �
 
 `--candidate` 验证同一候选任务并报告 `published_ids`、`unpublished`，只发布实际通过且依赖满足的子集。`--api-only` 使用独立冷HTTP会话，不借用浏览器或已保存登录；`--inputs` 从JSON对象加载本次运行参数（`-`为标准输入），`RAND`由每次运行产生，不能覆盖。输入/认证/依赖改变不借用此前通过结果。`--environment` 与 `--account` 选择本次运行环境与账号，省略时使用项目当前环境与默认账号；冻结输入记录环境、地址、账号与变量的快照，之后切换不会改写历史运行。回执并列返回 `total`/`executed`/`passed`/`failed`/`blocked`/`not_run` 及环境、账号。
 
+缺陷修复后，从原运行回执取得 `candidate_id`，执行 `run <项目> --candidate <候选ID> --case <失败用例ID>`，多个失败编号重复传 `--case`。通过的候选用例由本批回执确认入库。需要回归已入库用例时，直接执行 `run <项目> --case <已入库用例ID>`。
+
 - 录制、回放、登录和 DSH 对话任务沿用当前数据目录保存的回放窗口偏好，默认显示最大化窗口。Linux 缺少图形桌面时会报告启动受阻。用户明确要求显示或隐藏时分别传 `--headed` 或 `--headless`，命令行优先于 `AUTOSKILL_HEADED=1/0`，再优先于保存偏好。显式无头时页面为 1920×1080。这些选项适用于 `record start`、`run`、`login`、`dashboard`。
 - 前置用例自动先执行且每次运行只执行一次；前置没通过时，依赖它的用例记为阻塞。
 - API 动作声明 `extensions.postconditions` 时，单选该动作也会执行其后置及依赖；必须在同一运行完成全部独立业务检查，才可形成动作业务 Pass 与完整发布集合。仅 HTTP 201 等受理状态不证明业务完成；后置失败、阻塞或未验证时保留原结果。

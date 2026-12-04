@@ -45,6 +45,8 @@ autoskill case submit <项目> --file - --plan TC-001 [--update <用例ID>] [--u
 ```
 
 - **批量一次提交**：同一页面或同批新设计/更新的多条 UI 用例，优先合并为一个 JSON 数组（每项自带 `"plan"` / `"update"` / `"update_expected"` 字段，不要传顶层 `--plan`/`--update`）一次 `autoskill case submit <项目> --file - --wait` 提交，共享单次冷启 Playwright 会话与一次表回填，避免逐条重复冷启。
+- **修复后只复验失败用例**。用 `run-status <失败运行ID> --brief` 查原候选批次的 `candidate_id`，按失败用例编号逐个传 `--case`，用 `run <项目> --candidate <候选ID> --case <失败用例ID>` 复验原步骤与断言。通过后核对 `published_ids`，仍失败则留在候选与 Bug 清单。执行器按定义处理必要的前置依赖。
+- **按需回放已入库用例**。用例库已有覆盖时，按用例编号直接执行 `run <项目> --case <已入库用例ID>`。由回放引擎执行已有步骤和断言，省去重复探页、录制和生成用例的模型调用。
 - **不重复已验证工作**：功能清单已逐项覆盖、全部计划用例已有有效冷启回放结果，且没有输入变化、需重验或证据缺口时，不再执行冗余的第二次全量 `autoskill run`；剩余未测项必须继续，不能把“本批通过”当作“全项目测完”。
 - **预期保护**：定位器、路径或新增上下游步骤可直接 `--update <用例ID>` 并经冷启回放自动入库。若实际结果与原预期冲突，**仅需求或代码明确改规则时才加 `--update-expected`**；否则保留 Fail 记为 Bug，**绝不修改预期迎合代码报错**，绝不把真 Bug 改绿。
 - **HAR 抓包录制**：需捕获网络流量自动生成接口用例或 `--reuse` 沿用已有页面状态时，保留 `autoskill record start <项目> [--reuse <前置ID>]` → `browser`/`browser batch`/`check` → `autoskill record stop --title <标题> --subproject <模块> --plan <行号> --wait`（未带 `--wait` 用 `run-status <run_id> --brief --wait`）。以 `published_ids` 为入库事实。
