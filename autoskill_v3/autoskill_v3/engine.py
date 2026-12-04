@@ -10,7 +10,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from playwright.sync_api import sync_playwright
 from starlette.applications import Starlette
 from starlette.responses import HTMLResponse, JSONResponse
 from starlette.routing import Route
@@ -33,6 +32,7 @@ def explore_page(project_dir: str | Path, target_url: str = "", env_name: str | 
     if url.startswith("/"):
         url = f"{env.ui_base_url}{url}"
     api_calls: list[dict[str, Any]] = []
+    from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
         browser = p.chromium.launch(**_chromium_kwargs(False))
         ctx = browser.new_context(ignore_https_errors=env.insecure_tls, viewport={"width": 1920, "height": 1080})
@@ -65,6 +65,7 @@ def run_verify(project_dir: str | Path, *, env_name: str | None = None, scope: s
     ev_dir = root / ".autoskill" / "evidence" / run_id
     ev_dir.mkdir(parents=True, exist_ok=True)
 
+    from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
         browser = p.chromium.launch(**_chromium_kwargs(headed))
         bctx = browser.new_context(ignore_https_errors=env.insecure_tls, viewport={"width": 1920, "height": 1080})

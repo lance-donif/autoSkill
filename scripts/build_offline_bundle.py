@@ -71,8 +71,17 @@ def build_bundle(target: str, out_zip: Path, include_runtime: bool = True) -> Pa
     out_zip.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for f in sorted(staging.rglob("*")):
-            if f.is_file():
-                zf.write(f, arcname=f.relative_to(staging).as_posix())
+            if f.is_file() or f.is_symlink():
+                arc = f.relative_to(staging).as_posix()
+                if f.is_symlink():
+                    zi = zipfile.ZipInfo(arc)
+                    zi.create_system = 3
+                    zi.external_attr = (0o120777 << 16)
+                    zf.writestr(zi, os.readlink(f))
+                else:
+                    zi = zipfile.ZipInfo.from_file(f, arc)
+                    zi.external_attr = (f.stat().st_mode & 0xFFFF) << 16
+                    zf.writestr(zi, f.read_bytes())
 
     # Verify ZIP CRC integrity and write external .sha256
     with zipfile.ZipFile(out_zip, "r") as zf:

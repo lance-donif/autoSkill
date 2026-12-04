@@ -45,7 +45,7 @@ jobs:
       - name: Verify unpacked offline package (Linux)
         if: runner.os == 'Linux'
         run: |
-          python3 -m zipfile -e dist/autoskill-v3-${{ matrix.target }}.zip unpacked
+          unzip -q dist/autoskill-v3-${{ matrix.target }}.zip -d unpacked
           chmod +x unpacked/autoskill_v3/autoskill
           PYTHONPATH="$PWD/unpacked/autoskill_v3" unpacked/autoskill_v3/vendor/${{ matrix.target }}/python/bin/python3 -m autoskill_v3.cli --help >/dev/null
           PYTHONPATH="$PWD/unpacked/autoskill_v3" unpacked/autoskill_v3/vendor/${{ matrix.target }}/python/bin/python3 -m unittest discover -s unpacked/autoskill_v3 -p "test_*.py" -v
