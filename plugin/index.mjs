@@ -22,7 +22,7 @@ export const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..
 
 /** The skill sits in `autoskill/` in the offline package and in `skills/autoskill/` in a source checkout. */
 export function findSkillDir(root = PACKAGE_ROOT) {
-  const candidates = [join(root, 'autoskill_v3'), join(root, 'autoskill'), join(root, 'skills', 'autoskill')];
+  const candidates = [join(root, 'autoskill_v3')];
   return candidates.find((dir) => existsSync(join(dir, 'SKILL.md'))) ?? candidates[0];
 }
 export const SKILL_DIR = findSkillDir();
@@ -90,12 +90,8 @@ export function runtimeSpec(config = {}, skillDir = SKILL_DIR) {
   const port = config.port ?? 8787;
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('autoSkill port must be 1024-65535');
   const target = process.platform === 'linux' ? `linux-${process.arch}` : 'windows-x64';
-  const vendorCandidates = [
-    join(skillDir, 'vendor', target, 'python', ...(process.platform === 'linux' ? ['bin', 'python3'] : ['python.exe'])),
-    join(PACKAGE_ROOT, 'autoskill', 'vendor', target, 'python', ...(process.platform === 'linux' ? ['bin', 'python3'] : ['python.exe'])),
-    join(PACKAGE_ROOT, 'skills', 'autoskill', 'vendor', target, 'python', ...(process.platform === 'linux' ? ['bin', 'python3'] : ['python.exe'])),
-  ];
-  const bundled = vendorCandidates.find((p) => existsSync(p)) ?? vendorCandidates[0];
+  const bundled = join(skillDir, 'vendor', target, 'python', ...(process.platform === 'linux' ? ['bin', 'python3'] : ['python.exe']));
+  const bundledBrowsers = join(skillDir, 'vendor', target, 'browsers');
   const venv = join(skillDir, '..', '..', '.venv', ...(process.platform === 'linux' ? ['bin', 'python'] : ['Scripts', 'python.exe']));
   const systemPython = () => {
     for (const cmd of (process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'])) {
@@ -109,6 +105,7 @@ export function runtimeSpec(config = {}, skillDir = SKILL_DIR) {
   const env = { ...pythonProxyEnvironment(), PYTHONPATH: isV3 ? skillDir : join(skillDir, 'app'), PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1',
     DO_NOT_TRACK: '1', PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1', PIP_NO_INDEX: '1', SE_OFFLINE: 'true', SE_AVOID_STATS: 'true' };
   if (python === bundled) env.PYTHONNOUSERSITE = '1';
+  if (existsSync(bundledBrowsers)) env.PLAYWRIGHT_BROWSERS_PATH = bundledBrowsers;
   if (config.workspace || process.env.AUTOSKILL_WORKSPACE) env.AUTOSKILL_WORKSPACE = resolve(config.workspace || process.env.AUTOSKILL_WORKSPACE);
   const workspace = defaultWorkspace({ ...process.env, ...env });
   return { port, python, bundled, env, workspace, origin: `http://127.0.0.1:${port}`, cwd: skillDir,

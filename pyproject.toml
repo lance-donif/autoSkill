@@ -1,0 +1,15 @@
+[project]
+name = "autoskill-v3-runtime"
+version = "3.0.0"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "httpx==0.28.1",
+    "locust==2.47.0",
+    "numpy==2.0.2",
+    "onnxruntime==1.19.2",
+    "openpyxl==3.1.5",
+    "pillow==11.3.0",
+    "playwright==1.62.0",
+    "starlette==0.46.2",
+    "uvicorn==0.34.0",
+]
