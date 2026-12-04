@@ -1,0 +1,71 @@
+{
+  "release": {
+    "entries": 9097,
+    "unpacked_bytes": 762815019,
+    "tag": "v2.8.1",
+    "archive_sha256": "8a39ce3417945084762f8e802649ef7dc037faba36b83242da072b66f19d7b68",
+    "zip_bytes": 322995432,
+    "zip_crc_ok": true,
+    "uv_lock_sha256": "6b6142efaee8bda9c71e4f3603bdc197bdf4ab2d3cfa3570369ec73c3ed78673"
+  },
+  "captcha": "1234",
+  "load": {
+    "run_id": "run-b0638fb5bebb",
+    "requests": 2
+  },
+  "target": "windows-x64",
+  "system": "Windows-2025Server-10.0.26100-SP0",
+  "runtime_files_verified": 8820,
+  "python": "3.12.10",
+  "center": {
+    "role": "center",
+    "version": "2.8.1"
+  },
+  "knowledge": {
+    "file": "验收/工单.md",
+    "sha256": "a2308fcd98bca2a104c399466831e204b671a4c6cf20ce19a4084fac5c6bf5b7"
+  },
+  "tools_in_bundle": {
+    "chrome": "windows-x64/chrome/chrome-win64/chrome.exe",
+    "agent_browser": "windows-x64/agent-browser/agent-browser.exe"
+  },
+  "browser_launch": {
+    "playwright": "ok"
+  },
+  "playwright": {
+    "run_id": "run-b94de8c24e22",
+    "title": "回放创建的工单",
+    "displayed_priority": "高"
+  },
+  "required_field": {
+    "run_id": "run-add1c7cecbee",
+    "empty_title_message": "请填写标题"
+  },
+  "api": {
+    "run_id": "run-95011b1d095f",
+    "title": "接口回放工单",
+    "priority": "high",
+    "status": 201
+  },
+  "retry": {
+    "report_id": "run_run-95011b1d095f",
+    "missing_status": "failed",
+    "restored_status": "ready",
+    "snapshot_sha256": "083e2520eb800dad4bca779ccda708da8ea9a08ce8ec907fb259bf036a26ef59",
+    "source_hash": "083e2520eb800dad4bca779ccda708da8ea9a08ce8ec907fb259bf036a26ef59",
+    "runs_and_results": [
+      3,
+      6
+    ],
+    "files": {
+      "excel": "ec2000d80a2e5457f0bf19f498995bdd674976a25dc38b3ff98379b43dd1fd63",
+      "markdown": "a4fa2b7a42ff3a6257eaf5280da1619019db547c35d0cb3624869af8f375d978",
+      "bugs": "0a9320b92772c793fbf37182ef8fa315882823e9dcc82ff7fcf39fc273f17ce3",
+      "case_sheet_sha256": "b7aabbee63e8300f9707c3133b4a5b15ea88f6fa5e393892a2a64a6fbc7d7102"
+    },
+    "api_requests_before_and_after": [
+      13,
+      13
+    ]
+  }
+}
