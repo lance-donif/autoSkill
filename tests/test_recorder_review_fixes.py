@@ -439,6 +439,13 @@ class RecorderReviewTests(unittest.TestCase):
             self.assertEqual(mock_browser.call_args_list[1].args[0], ["screenshot", "#content svg"])
             self.assertEqual(res["screenshot"]["path"], "flow.png")
 
+    def test_qa_verify_rejects_blank_screenshot_without_recording_assertions(self):
+        from autoskill import qa_cli
+
+        with patch.object(session, "check") as check, self.assertRaisesRegex(session.RecordError, "目标不能为空"):
+            qa_cli.verify(contains="正文", screenshot="   ")
+        check.assert_not_called()
+
     def test_cli_dispatch_qa_start_does_not_raise_name_error(self):
         from autoskill import cli, qa_cli
         args = cli.parser().parse_args(["qa", "start", "demo", "--plan", "TC-001", "--no-login"])

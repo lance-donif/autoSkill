@@ -880,6 +880,30 @@ def _raw_browser_auth_transfer(browser_session: str, args: list[str], timeout: f
     }
 
 
+def _raw_screenshot_args(args: list[str]) -> list[str]:
+    if args[0] != "screenshot":
+        return args
+    from ..recorder import screenshots as rec_screenshots
+
+    if len(args) > 2 and all(re.fullmatch(r"-?\d+(?:\.\d+)?", item) for item in args[1:3]):
+        raise ValueError('screenshot 不接受坐标裁剪；看页面用 snapshot -i/-c，验证码用 ["captcha", "auto", "<输入框@ref>"]，截图留证用 ["screenshot", "<路径>"]')
+    opts, pos, _ = rec_screenshots.arguments(args[1:])
+    sel, _ = rec_screenshots.target(pos)
+    if sel and any(o in ("--full", "-f") for o in opts):
+        raise ValueError("整页截图不能同时指定元素选择器")
+    if sel and "--annotate" in opts:
+        raise ValueError("元素截图不支持同时使用 --annotate；标注截图请省略元素选择器")
+    if sel and sel.startswith("css="):
+        stripped = sel.removeprefix("css=").strip()
+        if not stripped:
+            raise ValueError("截图需要非空元素选择器")
+        if len(pos) == 1 and rec_screenshots.target([stripped])[0] is None:
+            raise ValueError("此选择器类似文件名，请显式提供截图输出路径")
+        idx = args.index(sel)
+        args = [*args[:idx], stripped, *args[idx + 1:]]
+    return args
+
+
 def _parse_browser_raw_request(body: dict, request: Request) -> tuple[list[str], str, str | None, bool | None, bool, str | None, float]:
     from ..recorder import session as rec_session
 
@@ -891,23 +915,7 @@ def _parse_browser_raw_request(body: dict, request: Request) -> tuple[list[str],
     args = body.get("args")
     if not isinstance(args, list) or not args or not all(isinstance(a, str) for a in args) or not args[0]:
         raise ValueError("args 必须是非空字符串数组")
-    if args[0] == "screenshot":
-        from ..recorder import screenshots as rec_screenshots
-
-        if len(args) > 2 and all(re.fullmatch(r"-?\d+(?:\.\d+)?", item) for item in args[1:3]):
-            raise ValueError('screenshot 不接受坐标裁剪；看页面用 snapshot -i/-c，验证码用 ["captcha", "auto", "<输入框@ref>"]，截图留证用 ["screenshot", "<路径>"]')
-        opts, pos, _ = rec_screenshots.arguments(args[1:])
-        sel, _ = rec_screenshots.target(pos)
-        if sel and any(o in ("--full", "-f") for o in opts):
-            raise ValueError("整页截图不能同时指定元素选择器")
-        if sel and "--annotate" in opts:
-            raise ValueError("元素截图不支持同时使用 --annotate；标注截图请省略元素选择器")
-        if sel and sel.startswith("css="):
-            stripped = sel.removeprefix("css=").strip()
-            if not stripped:
-                raise ValueError("截图需要非空元素选择器")
-            idx = args.index(sel)
-            args = [*args[:idx], stripped, *args[idx + 1:]]
+    args = _raw_screenshot_args(args)
     raw_insecure = body.get("insecure_tls", False)
     if not isinstance(raw_insecure, bool):
         raise ValueError("insecure_tls 必须是布尔值")
@@ -942,6 +950,23 @@ def _parse_browser_raw_request(body: dict, request: Request) -> tuple[list[str],
     return args, browser_session, stdin_text, headed, insecure_tls, project_id, min(120.0, float(raw_timeout))
 
 
+def _validate_raw_screenshot_target(browser_session: str, args: list[str], *, launch, timeout: float) -> None:
+    from ..recorder import agent, screenshots
+
+    if args[0] != "screenshot":
+        return
+    _, positional, _ = screenshots.arguments(args[1:])
+    selector, _ = screenshots.target(positional)
+    if not selector or selector.startswith("@"):
+        return
+    match = agent.call(browser_session, ["get", "count", selector], launch=launch, timeout=timeout)
+    count = match.get("count") if isinstance(match, dict) else None
+    if count == 0:
+        raise agent.AgentError("截图目标不存在，请重新定位")
+    if count != 1:
+        raise agent.AgentError("截图目标需唯一匹配，请缩小选择范围")
+
+
 def _execute_browser_raw(body: dict, request: Request):
     """Validate and execute one native agent-browser command for a trusted local caller."""
     from ..recorder import agent
@@ -972,6 +997,7 @@ def _execute_browser_raw(body: dict, request: Request):
                 _clear_browser_mode(browser_session)
                 launch = _raw_browser_launch(effective_headed, insecure_tls=effective_insecure)
     try:
+        _validate_raw_screenshot_target(browser_session, args, launch=launch, timeout=timeout)
         result = agent.call(browser_session, args, launch=launch, stdin_text=stdin_text, timeout=timeout)
     except agent.AgentError as error:
         if args[0] == "close":

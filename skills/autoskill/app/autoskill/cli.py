@@ -715,25 +715,30 @@ def _wait_for_run(run_id: str, deadline: float) -> tuple[dict, bool]:
         time.sleep(min(0.3, max(0.05, deadline - now)))
 
 
-def _dispatch_run_status(args) -> tuple[dict, int]:
+def run_status(run_id: str, *, wait: float | None, brief: bool, ensure_report: bool = False) -> dict:
     from . import runner, task_reports
 
     timed_out = False
-    if getattr(args, "wait", None) is not None:
-        run, timed_out = _wait_for_run(args.run_id, time.monotonic() + max(0.0, float(args.wait)))
+    if wait is not None:
+        run, timed_out = _wait_for_run(run_id, time.monotonic() + max(0.0, wait))
     else:
-        run = db.one("SELECT * FROM runs WHERE id = ?", (args.run_id,))
+        run = db.one("SELECT * FROM runs WHERE id = ?", (run_id,))
         if not run:
             raise ValueError("运行不存在")
     result = runner.public_run(run)
     try:
-        result["test_report"] = task_reports.get("run_" + run["id"])
+        result["test_report"] = (task_reports.for_run(run_id) if ensure_report and not timed_out
+                                 else task_reports.get("run_" + run_id))
     except ValueError as error:
         result["test_report"] = {"status": "unavailable", "reason": str(error)}
-    summary = run_summary(result, brief=args.brief)
+    summary = run_summary(result, brief=brief)
     if timed_out:
         summary["timed_out"] = True
-    return summary, 0
+    return summary
+
+
+def _dispatch_run_status(args) -> tuple[dict, int]:
+    return run_status(args.run_id, wait=args.wait, brief=args.brief), 0
 
 
 def _dispatch_sync(args) -> tuple[dict, int]:

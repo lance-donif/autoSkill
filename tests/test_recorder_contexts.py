@@ -39,6 +39,13 @@ def context_site():
                   '<section id="panel"><h1>影子文档流程</h1><div id="flow" style="width:130px;height:90px;background:green"></div><iframe id="inner" src="http://localhost:{port}/middle"></iframe></section>';
                 document.querySelector('#closed').attachShadow({{mode:'closed'}}).innerHTML = '<button>封闭按钮</button>';
                 </script>'''
+            elif self.path == "/scrollshot":
+                html = """<!doctype html><title>Screenshot scrolling</title>
+                <div style="overflow:auto;width:250px;height:140px">
+                  <div style="height:500px"></div>
+                  <div id="target" style="width:130px;height:70px;background:orange"></div>
+                  <div style="height:200px"></div>
+                </div>"""
             elif self.path == "/notifications":
                 html = '''<!doctype html><meta charset="utf-8">
                 <span id="name">订单通知</span>
@@ -172,6 +179,11 @@ class RecorderContextTests(unittest.TestCase):
         self.assertEqual((probe["hits"], probe["misses"], probe["h1"], probe["doc"]["scope"]),
                          (["影子文档流程"], ["主文档流程"], "影子文档流程", "shadow"))
 
+    def test_element_screenshot_checks_clipping_after_auto_scroll(self):
+        session.browser(["open", "/scrollshot"])
+        result = session.browser(["screenshot", "#target"])["result"]
+        self.assertEqual((result["width"], result["height"]), (130, 70))
+
     def test_checked_false_fails_on_an_enabled_aria_switch(self):
         session.browser(["open", "/notifications"])
         target = "role=switch:订单通知"
@@ -238,7 +250,10 @@ class RecorderContextTests(unittest.TestCase):
         session.browser(["press", "x"])
         self.assertTrue(session.check("value", "#name", "x")["passed"])
         session.browser(["fill", "@" + reference, "张三"])
-        self.assertEqual(session.browser(["get", "value", "#name"])["result"], {"value": "张三"})
+        scoped_value = session.browser(["get", "value", "#name"])["result"]
+        self.assertEqual(scoped_value["value"], "张三")
+        self.assertEqual(scoped_value["doc"]["url"], self.base + "/leaf")
+        self.assertFalse(scoped_value["doc"]["is_main_frame"])
         self.assertEqual(session.check("value", "#name", "张三")["status"], "Pass")
         session.browser(["click", "xpath=//button[@id='save']"])
         self.assertEqual(session.check("text", "#result", "已保存：张三")["status"], "Pass")

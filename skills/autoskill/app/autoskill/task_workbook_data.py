@@ -222,7 +222,9 @@ def _actual(group: dict) -> str:
 
 
 def _screenshots(group: dict) -> list[str]:
-    found = []
+    retained = group["definition"].get("extensions", {}).get("verification_screenshots", [])
+    found = [f"录制验证截图：{proof['reference']}（{proof['target']}）"
+             for proof in retained if isinstance(proof, dict) and proof.get("reference") and proof.get("target")]
     for item in group["items"]:
         result = item.get("result") or {}
         detail = result.get("detail", {})

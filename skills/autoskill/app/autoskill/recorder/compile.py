@@ -444,6 +444,18 @@ def _clean_leading_actions(start_url: str, actions: list[dict], *, has_setup: bo
     return start_url, cleaned
 
 
+def _recording_verification(rec: dict) -> dict:
+    observations = [step["recording_result"] for step in rec["steps"] if "recording_result" in step]
+    verification = "verified" if any("assertion" in step for step in rec["steps"]) else "unverified"
+    extensions = {"verification": verification}
+    if observations:
+        extensions["recording_result"] = {"status": "Fail" if any(not row["passed"] for row in observations) else "Pass",
+                                                    "assertions": observations}
+    if rec.get("verification_screenshots"):
+        extensions["verification_screenshots"] = rec["verification_screenshots"]
+    return extensions
+
+
 def build(project_id: str, rec: dict, har: dict, state: dict | None, title: str, module: str = "",
           category: str = "") -> dict:
     """Compile private candidates; publication requires their actual replay evidence."""
@@ -463,11 +475,7 @@ def build(project_id: str, rec: dict, har: dict, state: dict | None, title: str,
                               test_case_document=rec.get("test_case_document"))
     if module:
         ui_case["module"] = module  # The explicit subproject and the frozen design document are independent.
-    observations = [step["recording_result"] for step in rec["steps"] if "recording_result" in step]
-    ui_case["extensions"]["verification"] = "verified" if any("assertion" in step for step in rec["steps"]) else "unverified"
-    if observations:
-        ui_case["extensions"]["recording_result"] = {"status": "Fail" if any(not row["passed"] for row in observations) else "Pass",
-                                                    "assertions": observations}
+    ui_case["extensions"].update(_recording_verification(rec))
     if rec.get("workflow_binding"):
         ui_case["extensions"]["workflow"] = {key: value for key, value in rec["workflow_binding"].items() if key != "lease_token"}
         ui_case["extensions"]["operation_ids"] = rec.get("operations", [])

@@ -5,10 +5,11 @@ configured in the dashboard/project store while enforcing mechanical guardrails.
 """
 from __future__ import annotations
 
+from contextlib import suppress
 from typing import Any
 
-from . import candidate_publication, paths, projects
-from .recorder import session
+from . import paths, projects
+from .recorder import screenshots, session
 from .replay import ir
 
 
@@ -107,45 +108,37 @@ def verify(
     from .replay.ui import StepError
 
     resolved_target = _normalize_target(target) if target else "body"
+    shot_target = _normalize_target(screenshot) if screenshot is not None else None
+    if shot_target and screenshots.target([shot_target])[0] is None:
+        raise session.RecordError("截图需要元素选择器，请用 css= 指定目标")
     phrases = [contains] if isinstance(contains, str) else list(contains)
-    rec_before = session.current(required=False)
-    steps_before = len(rec_before.get("steps", [])) if isinstance(rec_before, dict) else None
+    rec_before = session.current(required=False) if shot_target else None
     checks = []
     outcome: dict[str, Any] = {"passed": True}
-    for phrase in phrases:
-        outcome = _qa_call(lambda: session.check("contains", resolved_target, phrase))
-        checks.append({"phrase": phrase, "passed": bool(outcome.get("passed"))})
-        if not outcome.get("passed"):
-            break
-    outcome["checks"] = checks
-    if screenshot and outcome.get("passed"):
-        shot_target = _normalize_target(screenshot)
-        try:
-            session.browser(["scrollintoview", shot_target], include_snapshot=False)
-        except (session.RecordError, rec_agent.AgentError, StepError):
-            pass
-        try:
+    try:
+        for phrase in phrases:
+            outcome = _qa_call(lambda phrase=phrase: session.check("contains", resolved_target, phrase))
+            checks.append({"phrase": phrase, "passed": bool(outcome.get("passed"))})
+            if not outcome.get("passed"):
+                break
+        outcome["checks"] = checks
+        if shot_target and outcome.get("passed"):
+            with suppress(session.RecordError, rec_agent.AgentError, StepError):
+                session.browser(["scrollintoview", shot_target], include_snapshot=False)
             shot = session.browser(["screenshot", shot_target], include_snapshot=False)
-        except Exception:
-            # Roll back assertions recorded by this verify call so a failed screenshot never leaves a passing step.
-            if steps_before is not None:
-                rec_now = session.current(required=False)
-                if isinstance(rec_now, dict) and len(rec_now.get("steps", [])) > steps_before:
-                    rec_now["steps"] = rec_now["steps"][:steps_before]
-                    session._save(rec_now)
-            raise
-        shot_res = shot.get("result", shot)
-        outcome["screenshot"] = shot_res
-        # Provide text-only verification metadata so non-vision models can confirm capture quality
-        shot_path = shot_res.get("path") if isinstance(shot_res, dict) else None
-        if shot_path:
-            from pathlib import Path as _Path
-            size_bytes = _Path(shot_path).stat().st_size if _Path(shot_path).is_file() else 0
-            verified = {"target": shot_target, "path": shot_path, "bytes": size_bytes, "non_empty": size_bytes > 1024}
-            for key in ("width", "height", "scale", "element_box", "doc"):
-                if key in shot_res:
-                    verified[key] = shot_res[key]
-            outcome["screenshot_verified"] = verified
+            proof = shot.get("result", shot)
+            if not proof.get("path"):
+                raise session.RecordError("浏览器未返回截图证据")
+            outcome["screenshot"] = proof
+            verified = {key: proof[key] for key in ("path", "width", "height", "scale", "element_box", "doc") if key in proof}
+            size = proof.get("size", 0)
+            outcome["screenshot_verified"] = {**verified, "target": shot_target, "bytes": size, "non_empty": size > 0}
+            if proof.get("reference"):
+                session.retain_screenshot(shot_target, proof)
+    except Exception:
+        if rec_before is not None:
+            session.rollback_verification(rec_before)
+        raise
     return outcome
 
 
@@ -161,5 +154,7 @@ def finish(
     summary = _qa_call(lambda: session.stop(title=title, module=module, category=category, plan_case=plan_case))
     if wait and summary.get("run_ids"):
         run_id = summary["run_ids"][-1]
-        summary["run_status"] = candidate_publication.status(run_id, wait_seconds=180, brief=True)
+        from .cli import run_status
+
+        summary["run_status"] = run_status(run_id, wait=180, brief=True, ensure_report=True)
     return summary

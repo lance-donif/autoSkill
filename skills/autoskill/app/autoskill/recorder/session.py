@@ -72,6 +72,25 @@ def _save(rec: dict) -> None:
     execution_inputs.write_json(_file(), rec)
 
 
+def retain_screenshot(target: str, proof: dict) -> None:
+    rec = current()
+    evidence = {key: proof[key] for key in ("reference", "sha256", "width", "height", "doc")}
+    rec.setdefault("verification_screenshots", []).append({"target": target, **evidence})
+    _save(rec)
+
+
+def rollback_verification(before: dict) -> None:
+    rec = current(required=False)
+    if rec is None or rec.get("started_at") != before.get("started_at"):
+        return
+    rec["steps"] = before["steps"]
+    if "plan_at_start" in before:
+        rec["plan_at_start"] = before["plan_at_start"]
+    else:
+        rec.pop("plan_at_start", None)
+    _save(rec)
+
+
 def _retain_recording(rec: dict) -> str:
     """Keep interrupted steps and source references outside the active recording slot."""
     file = recording_dir() / ("recording-retained-" + uuid.uuid4().hex + ".json")
@@ -1143,6 +1162,14 @@ def _capture_screenshot(rec: dict, args: list[str]) -> dict:
                     locator = found["locators"][0]
                 node = attached.element(locator, unique=True)
                 try:
+                    if native_capture is None:
+                        node.screenshot(path=str(path), scale="css", **settings)
+                        reply, pixel_ratio = {"path": str(path)}, 1
+                    else:
+                        reply = native_capture()
+                        if not isinstance(reply, dict) or reply.get("changed") is False:
+                            return reply
+                        pixel_ratio = node.evaluate("el => el.ownerDocument.defaultView.devicePixelRatio")
                     meta = node.evaluate(r"""el => {
                         const doc = el.ownerDocument || document;
                         const win = doc.defaultView || window;
@@ -1186,21 +1213,12 @@ def _capture_screenshot(rec: dict, args: list[str]) -> dict:
                             },
                         };
                     }""")
-                    doc = meta["doc"]
-                    if native_capture is None:
-                        node.screenshot(path=str(path), scale="css", **settings)
-                        reply, pixel_ratio = {"path": str(path)}, 1
-                    else:
-                        reply = native_capture()
-                        if not isinstance(reply, dict) or reply.get("changed") is False:
-                            return reply
-                        pixel_ratio = node.evaluate("el => el.ownerDocument.defaultView.devicePixelRatio")
                     box = node.bounding_box()
                     if box is None:
                         raise screenshots.ScreenshotError("screenshot_target_changed", "截图目标已变化，请重新定位")
                     return {**reply, "element_box": box, "pixel_ratio": pixel_ratio,
                             "scroll_clip": meta["scroll_clip"],
-                            "doc": {**doc, "tab": _identity(rec).get("tab")}}
+                            "doc": {**meta["doc"], "tab": _identity(rec).get("tab")}}
                 finally:
                     node.dispose()
         except ElementLookupError as error:
@@ -1221,11 +1239,25 @@ def _capture_screenshot(rec: dict, args: list[str]) -> dict:
 
     page_doc = {
         "url": _active_tab_url(rec) or "",
-        "is_main_frame": not rec.get("context"),
+        "is_main_frame": True,
         "scope": "document",
         "tab": _identity(rec).get("tab"),
     }
     return screenshots.capture(session_name(), args, element=capture_element, scoped=bool(rec.get("context")), page_doc=page_doc)
+
+
+def _current_doc(rec: dict) -> dict:
+    tab = _identity(rec).get("tab")
+    if not rec.get("context"):
+        return {"url": _active_tab_url(rec) or "", "is_main_frame": True, "scope": "document", "tab": tab}
+    with AttachedPage(session_name(), rec) as attached:
+        doc = attached.evaluate("""root => {
+            const doc = root.ownerDocument || root;
+            return {url: doc.URL, title: doc.title, is_main_frame: doc.defaultView === doc.defaultView.top,
+                    scope: root.nodeType === 11 ? 'shadow' : 'document'};
+        }""")
+    return {**doc, "tab": tab}
+
 
 
 def browser(argv: list[str], *, include_snapshot: bool = True) -> dict:
@@ -1249,37 +1281,34 @@ def browser(argv: list[str], *, include_snapshot: bool = True) -> dict:
         return _tab_command(rec, rest)
     if command in ("frame", "shadow", "context"):
         return _context_command(rec, command, rest)
-    def _current_doc() -> dict:
-        ctx = rec.get("context", [])
-        scope = "shadow" if ctx and ctx[-1].get("kind") == "shadow" else "document"
-        is_main = not any(seg.get("kind") == "frame" for seg in ctx)
-        return {"url": _active_tab_url(rec) or "", "is_main_frame": is_main, "scope": scope, "tab": _identity(rec).get("tab")}
-
     if command == "snapshot":
         tree = snapshot(rec, interactive="--all" not in rest)
         _save(rec)
-        return _after(rec, {"snapshot": tree, "doc": _current_doc()})
+        return _after(rec, {"snapshot": tree, "doc": _current_doc(rec)})
     if command == "describe":
         if not rest:
             raise RecordError("describe 需要目标，例如 @e5")
         found = _target(rec, rest[0], rich=True)
         return {"element": found.get("tag"), "role": found.get("role"), "name": found.get("name"),
                 "locators": [ir.describe_locator(loc) for loc in found["locators"]],
-                "locator_definitions": found["locators"], "context": rec.get("context", []), "doc": _current_doc(),
+                "locator_definitions": found["locators"], "context": rec.get("context", []), "doc": _current_doc(rec),
                 "use_as_target": [_as_target(loc.get("anchor", loc)) for loc in found["locators"] if not loc.get("xpath_anchor") and not loc.get("nth")]}
+    if command == "get" and rec.get("context") and rest in (["url"], ["title"]):
+        doc = _current_doc(rec)
+        return _after(rec, {"result": {rest[0]: doc[rest[0]], "doc": doc}})
     if command in ("get", "is", "wait", "screenshot", "scroll", "scrollintoview", "dialog"):
         is_targeted = ((command in ("get", "is") and rest and rest[0] not in ("url", "title", "cdp-url"))
                        or command == "scrollintoview" or (command == "wait" and rest and not rest[0].isdigit()))
         if is_targeted and (rec.get("context") or any(_rich_target(token) for token in rest)):
             res = _scoped_read(rec, command, rest)
             if command == "get" and isinstance(res, dict):
-                res = {**res, "doc": _current_doc()}
+                res = {**res, "doc": _current_doc(rec)}
             return _after(rec, {"result": res})
         result = _capture_screenshot(rec, rest) if command == "screenshot" else agent.call(session_name(), argv)
         if command == "wait" and rest and rest[0].isdigit():
             result = {"waited_ms": int(rest[0])}
         elif command == "get" and isinstance(result, dict):
-            result = {**result, "doc": _current_doc()}
+            result = {**result, "doc": _current_doc(rec)}
         return _after(rec, {"result": result})
     step, early_change, recognized = _browser_action(rec, command, rest, argv, config)
     change = _observe_tabs(rec, settle=0.35 if command in ("click", "dblclick", "press") else 0)
