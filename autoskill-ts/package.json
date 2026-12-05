@@ -1,0 +1,26 @@
+{
+  "name": "autoskill-ts",
+  "version": "4.0.0",
+  "type": "module",
+  "description": "autoSkill Node.js 22 LTS + TypeScript unified QA CLI, native Playwright UI+API runner, and isomorphic dashboard.",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "autoskill": "./bin/autoskill.mjs"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test:fast": "npm run build && node tests/fast_verify_all.mjs",
+    "start": "node dist/cli.js serve"
+  },
+  "dependencies": {
+    "exceljs": "^4.4.0",
+    "jszip": "^3.10.1",
+    "playwright": "^1.50.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}

@@ -1,0 +1,83 @@
+name: CI (autoSkill Node.js 24 + TypeScript)
+
+on:
+  push:
+    branches: [feat/node-ts-rewrite]
+  pull_request:
+    branches: [feat/node-ts-rewrite]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install dependencies & Chromium
+        working-directory: autoskill-ts
+        run: |
+          npm install
+          npx playwright install chromium --with-deps
+      - name: Compile TypeScript & run ultra-fast verification suite
+        working-directory: autoskill-ts
+        run: npm run test:fast
+      - name: Live Playwright UI + API 1080p E2E test
+        working-directory: autoskill-ts
+        run: |
+          node --input-type=module - << 'EOF'
+          import assert from 'node:assert/strict';
+          import fs from 'node:fs';
+          import http from 'node:http';
+          import os from 'node:os';
+          import path from 'node:path';
+          import { initProject } from './dist/config.js';
+          import { runVerify } from './dist/engine.js';
+
+          const items = [];
+          const srv = http.createServer((req, res) => {
+            if (req.url === '/api/items' && req.method === 'POST') {
+              let body = '';
+              req.on('data', (c) => body += c);
+              req.on('end', () => {
+                const { name } = JSON.parse(body);
+                const item = { id: items.length + 1, name };
+                items.push(item);
+                res.writeHead(201, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify(item));
+              });
+              return;
+            }
+            if (req.url === '/items') {
+              res.writeHead(200, { 'Content-Type': 'text/html' });
+              res.end('<html><body><h1>Items</h1><ul>' + items.map((i) => '<li>' + i.name + '</li>').join('') + '</ul></body></html>');
+              return;
+            }
+            res.writeHead(200); res.end('ok');
+          });
+          await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+          const base = `http://127.0.0.1:${srv.address().port}`;
+          const pdir = fs.mkdtempSync(path.join(os.tmpdir(), 'ci-pw-live-'));
+          try {
+            initProject(pdir, 'LiveTS', base, base);
+            fs.writeFileSync(path.join(pdir, 'cases', 'draft', 'tc_001.mjs'), `
+            import assert from 'node:assert/strict';
+            export const meta = { id: 'TC-001', module: 'Items', priority: 'P0', title: 'API->UI 1080p', expected: 'OK' };
+            export async function test_001(ctx) {
+              const name = 'ci_' + ctx.rand;
+              const r = await ctx.api.post(ctx.apiUrl('/api/items'), { data: { name } });
+              assert.equal(r.status(), 201);
+              await ctx.page.goto(ctx.uiUrl('/items'));
+              assert.deepEqual(ctx.page.viewportSize(), { width: 1920, height: 1080 });
+              assert.ok((await ctx.page.locator('body').innerText()).includes(name));
+            }`, 'utf8');
+            const res = await runVerify(pdir, { headed: false });
+            assert.equal(res.ok, true);
+            assert.equal(res.pass, 1);
+            assert.equal(fs.existsSync(path.join(pdir, 'cases', 'verified', 'tc_001.mjs')), true);
+            console.log('Node 22 Live Playwright E2E PASSED:', res.durationMs, 'ms');
+          } finally {
+            srv.close();
+            fs.rmSync(pdir, { recursive: true, force: true });
+          }
+          EOF
