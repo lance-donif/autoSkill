@@ -61,6 +61,20 @@ class ScreenshotTests(unittest.TestCase):
         bridge.check(["browser", "screenshot", "--full", "--threshold", "0.1", "--screenshot-dir=" + str(inside), "#flow", str(inside / "figure.png")])
         self.assertFalse(outside.exists())
 
+    def test_wrong_element_dimensions_do_not_replace_an_existing_screenshot(self):
+        file = self.root / "proof.png"
+        file.parent.mkdir(parents=True)
+        file.write_bytes(b"previous proof")
+
+        def capture_element(_selector, output, _settings):
+            Image.new("RGB", (1920, 2400)).save(output)
+            return {"path": str(output), "element_box": {"width": 240, "height": 140}, "pixel_ratio": 1}
+
+        with self.assertRaises(screenshots.ScreenshotError) as error:
+            screenshots.capture("browser", ["css=#flow", str(file)], element=capture_element)
+        self.assertEqual(error.exception.code, "screenshot_size_mismatch")
+        self.assertEqual(file.read_bytes(), b"previous proof")
+
     def test_unchanged_missing_unreadable_and_unexpected_images_never_claim_a_file(self):
         for reply in ({"changed": False, "revision": 2}, {}, {"path": str(self.folder / "other.png")}):
             with self.subTest(reply=reply), patch.object(agent, "call", return_value=reply), patch.object(screenshots, "_inspect") as read:

@@ -10,6 +10,12 @@ from . import agent
 DOM_JS = (Path(__file__).resolve().parents[1] / "replay" / "dom.js").read_text(encoding="utf-8")
 
 
+class ElementLookupError(StepError):
+    def __init__(self, reason: str, message: str):
+        super().__init__(LOCATOR, message)
+        self.reason = reason
+
+
 class AttachedPage:
     """Attach without launching, closing or replacing any page in the recording."""
 
@@ -76,16 +82,25 @@ class AttachedPage:
     def read(self, locator: dict, what: str, arg: str | None = None, context: list[dict] | None = None):
         return self.evaluate("(root, args) => (" + DOM_JS + ")(root).read(...args)", [locator, what, arg], context)
 
-    def element(self, locator: dict, context: list[dict] | None = None):
+    def element(self, locator: dict, context: list[dict] | None = None, *, unique: bool = False):
         root = self.root(context)
         try:
-            handle = root.evaluate_handle("(root, loc) => (" + DOM_JS + ")(root).find(loc)[loc.nth || 0] || null", locator)
+            handle = root.evaluate_handle(
+                "(root, [loc, unique]) => { const matches = (" + DOM_JS + ")(root).find(loc);"
+                " return unique && loc.nth === undefined && matches.length > 1 ? false : matches[loc.nth || 0] ?? null; }",
+                [locator, unique],
+            )
         finally:
             root.dispose()
         node = handle.as_element()
         if node is None:
-            handle.dispose()
-            raise StepError(LOCATOR, "当前定位上下文中找不到目标元素")
+            try:
+                ambiguous = handle.json_value() is False
+            finally:
+                handle.dispose()
+            if ambiguous:
+                raise ElementLookupError("target_ambiguous", "目标元素不唯一，请缩小选择范围")
+            raise ElementLookupError("target_not_found", "当前定位上下文中找不到目标元素")
         return node
 
     def act(self, locator: dict, op: str, value=None) -> None:

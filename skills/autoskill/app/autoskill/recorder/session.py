@@ -16,7 +16,7 @@ from ..locking import project_lock
 from ..replay import ir
 from ..replay.tabs import Tabs
 from . import agent, capture, screenshots
-from .context import AttachedPage
+from .context import AttachedPage, ElementLookupError
 
 
 def session_name() -> str:
@@ -733,29 +733,31 @@ def _probe_page(rec: dict, terms: list[str]) -> dict:
         raise RecordError("probe 需要至少一个目标短语，例如 browser probe 标题 流程图")
     with AttachedPage(session_name(), rec) as attached:
         info = attached.evaluate("""(root, terms) => {
-            const body = (document.body?.innerText || '');
+            const doc = root.ownerDocument || root;
+            const body = root.nodeType === 9 ? (root.body?.innerText || '') :
+                Array.from(root.children, el => el.innerText || el.textContent || '').join('\\n');
             const lower = body.toLowerCase();
             const hits = terms.filter(t => lower.includes(t.toLowerCase()));
             const misses = terms.filter(t => !lower.includes(t.toLowerCase()));
-            const h1 = (document.querySelector('h1')?.innerText || '').trim().slice(0, 160);
+            const heading = root.querySelector('main h1, article h1, #content h1') || root.querySelector('h1');
+            const h1 = (heading?.innerText || '').trim().slice(0, 160);
             const diagrams = [];
             const seenSel = new Set();
             const buildSelector = (el) => {
-                if (el.id) return '#' + CSS.escape(el.id);
-                const tag = el.tagName.toLowerCase();
-                const allSame = Array.from(document.querySelectorAll(tag));
-                const idx = allSame.indexOf(el);
-                if (idx >= 0 && el.parentElement) {
-                    const p = el.parentElement;
-                    const pSel = p.id ? '#' + CSS.escape(p.id) : p.tagName.toLowerCase();
-                    const sibSame = Array.from(p.children).filter(c => c.tagName === el.tagName);
-                    const sIdx = sibSame.indexOf(el) + 1;
-                    return `${pSel} > ${tag}:nth-of-type(${sIdx})`;
+                const parts = [];
+                for (let item = el; item && item !== root; item = item.parentElement) {
+                    const id = item.id && '#' + CSS.escape(item.id);
+                    if (id && root.querySelectorAll(id).length === 1) {
+                        parts.unshift(id);
+                        break;
+                    }
+                    const siblings = Array.from(item.parentNode.children).filter(c => c.tagName === item.tagName);
+                    parts.unshift(`${CSS.escape(item.localName)}:nth-of-type(${siblings.indexOf(item) + 1})`);
                 }
-                return tag;
+                return parts.join(' > ');
             };
             if (misses.length === 0) {
-                for (const h of document.querySelectorAll('h1,h2,h3,h4,p,strong')) {
+                for (const h of root.querySelectorAll('h1,h2,h3,h4,p,strong')) {
                     const headingText = (h.innerText || '').trim();
                     const lowerH = headingText.toLowerCase();
                     if (!headingText || !terms.some(t => lowerH.includes(t.toLowerCase()))) continue;
@@ -770,7 +772,7 @@ def _probe_page(rec: dict, terms: list[str]) -> dict:
                             const sel = buildSelector(node);
                             if (seenSel.has(sel)) continue;
                             seenSel.add(sel);
-                            const preview = (node.getAttribute('alt') || node.getAttribute('title') || node.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 120);
+                            const preview = (node.getAttribute('alt') || node.getAttribute('title') || node.innerText || node.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 120);
                             diagrams.push({
                                 selector: sel,
                                 tag: node.tagName.toLowerCase(),
@@ -787,8 +789,10 @@ def _probe_page(rec: dict, terms: list[str]) -> dict:
                 }
             }
             return {
-                title: (document.title || '').trim(),
+                title: (doc.title || '').trim(),
                 h1,
+                doc: {url: doc.URL, is_main_frame: doc.defaultView === doc.defaultView?.top,
+                      scope: root.nodeType === 11 ? 'shadow' : 'document'},
                 hits,
                 misses,
                 matched: misses.length === 0,
@@ -953,6 +957,8 @@ def _context_command(rec: dict, command: str, rest: list[str]) -> dict:
     with AttachedPage(session_name(), trial) as attached:
         root = attached.root()
         root.dispose()
+    if path != rec.get("context", []):
+        rec.pop("last_probe", None)
     rec["context"], rec["refs"] = path, {}
     tree = snapshot(rec)
     _save(rec)
@@ -1105,6 +1111,50 @@ def _browser_action(rec: dict, command: str, rest: list[str], argv: list[str], c
     return step, early_change, recognized
 
 
+def _capture_screenshot(rec: dict, args: list[str]) -> dict:
+    from playwright.sync_api import Error as PlaywrightError
+
+    from ..replay.ui import StepError
+
+    def capture_element(selector, path, settings, native_capture=None):
+        try:
+            with AttachedPage(session_name(), rec) as attached:
+                spec = _spec(rec, selector, rich=True)
+                locator = spec.get("locator")
+                if locator is None:
+                    found = attached.target(spec)
+                    if not found or not found.get("locators"):
+                        raise screenshots.ScreenshotError("screenshot_target_not_found", "当前上下文中找不到截图目标")
+                    locator = found["locators"][0]
+                node = attached.element(locator, unique=True)
+                try:
+                    doc = node.evaluate("""el => ({url: el.ownerDocument.URL,
+                        is_main_frame: el.ownerDocument.defaultView === el.ownerDocument.defaultView.top,
+                        scope: el.getRootNode().nodeType === 11 ? 'shadow' : 'document'})""")
+                    if native_capture is None:
+                        node.screenshot(path=str(path), scale="css", **settings)
+                        reply, pixel_ratio = {"path": str(path)}, 1
+                    else:
+                        reply = native_capture()
+                        if not isinstance(reply, dict) or reply.get("changed") is False:
+                            return reply
+                        pixel_ratio = node.evaluate("el => el.ownerDocument.defaultView.devicePixelRatio")
+                    box = node.bounding_box()
+                    if box is None:
+                        raise screenshots.ScreenshotError("screenshot_target_changed", "截图目标已变化，请重新定位")
+                    return {**reply, "element_box": box, "pixel_ratio": pixel_ratio,
+                            "doc": {**doc, "tab": _identity(rec).get("tab")}}
+                finally:
+                    node.dispose()
+        except ElementLookupError as error:
+            raise screenshots.ScreenshotError(f"screenshot_{error.reason}", str(error)) from error
+        except (StepError, PlaywrightError) as error:
+            raise screenshots.ScreenshotError("screenshot_element_error", "无法在当前文档截取元素，请重新核对定位",
+                                              reason=str(error).splitlines()[0]) from error
+
+    return screenshots.capture(session_name(), args, element=capture_element, scoped=bool(rec.get("context")))
+
+
 def browser(argv: list[str], *, include_snapshot: bool = True) -> dict:
     """Run one agent-browser command inside the recording and record it when it changes the page."""
     started = time.monotonic()
@@ -1143,7 +1193,7 @@ def browser(argv: list[str], *, include_snapshot: bool = True) -> dict:
                        or command == "scrollintoview" or (command == "wait" and rest and not rest[0].isdigit()))
         if is_targeted and (rec.get("context") or any(_rich_target(token) for token in rest)):
             return _after(rec, {"result": _scoped_read(rec, command, rest)})
-        result = screenshots.capture(session_name(), rest) if command == "screenshot" else agent.call(session_name(), argv)
+        result = _capture_screenshot(rec, rest) if command == "screenshot" else agent.call(session_name(), argv)
         if command == "wait" and rest and rest[0].isdigit():
             result = {"waited_ms": int(rest[0])}
         return _after(rec, {"result": result})
@@ -1298,7 +1348,7 @@ def _batch_one_browser(rec: dict, argv: list[str], config: dict) -> dict:
                        or command == "scrollintoview" or (command == "wait" and rest and not rest[0].isdigit()))
         if is_targeted and (rec.get("context") or any(_rich_target(token) for token in rest)):
             return {"result": _scoped_read(rec, command, rest)}
-        result = screenshots.capture(session_name(), rest) if command == "screenshot" else agent.call(session_name(), argv)
+        result = _capture_screenshot(rec, rest) if command == "screenshot" else agent.call(session_name(), argv)
         if command == "wait" and rest and rest[0].isdigit():
             result = {"waited_ms": int(rest[0])}
         return {"result": result}

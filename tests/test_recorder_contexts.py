@@ -30,11 +30,13 @@ def context_site():
             if self.path == "/":
                 html = f'''<!doctype html><title>定位录制</title>
                 <input id="name" data-testid="entry" aria-label="姓名"><output id="result">主页面</output>
+                <div id="flow" class="flow" style="width:240px;height:140px;background:red">主文档流程</div>
+                <div id="long-flow" class="flow" style="width:150px;height:2200px;background:orange"></div>
                 <div id="outer"></div><div id="closed"></div>
-                <iframe id="same" src="/leaf"></iframe>
+                <iframe id="same" src="/leaf" style="position:absolute;top:300px"></iframe>
                 <script>
                 document.querySelector('#outer').attachShadow({{mode:'open'}}).innerHTML =
-                  '<section id="panel"><iframe id="inner" src="http://localhost:{port}/middle"></iframe></section>';
+                  '<section id="panel"><h1>影子文档流程</h1><div id="flow" style="width:130px;height:90px;background:green"></div><iframe id="inner" src="http://localhost:{port}/middle"></iframe></section>';
                 document.querySelector('#closed').attachShadow({{mode:'closed'}}).innerHTML = '<button>封闭按钮</button>';
                 </script>'''
             elif self.path == "/notifications":
@@ -75,6 +77,7 @@ def context_site():
             else:
                 html = '''<!doctype html><title>表单</title>
                 <label for="name">姓名</label><input id="name" data-testid="entry">
+                <div id="flow" style="width:97px;height:73px;background:blue">子文档流程</div>
                 <button id="save" onclick="document.querySelector('#result').textContent='已保存：'+document.querySelector('#name').value">保存</button>
                 <output id="result">尚未保存</output>'''
             self.send_response(200)
@@ -128,6 +131,46 @@ class RecorderContextTests(unittest.TestCase):
     def enter_leaf(self):
         for command, target in (("shadow", "#outer"), ("frame", "#inner"), ("shadow", "#card"), ("frame", "#leaf")):
             session.browser([command, target])
+
+    def test_element_screenshots_and_probe_use_the_selected_scope(self):
+        from PIL import Image
+
+        from autoskill.recorder.screenshots import ScreenshotError
+
+        def assert_element(selector, size, color, url, is_main, scope):
+            result = session.browser(["screenshot", selector])["result"]
+            for axis, expected in zip(("width", "height"), size, strict=True):
+                self.assertEqual(result["element_box"][axis], expected)
+                self.assertAlmostEqual(result[axis], expected, delta=1)
+            self.assertEqual((result["doc"]["url"], result["doc"]["is_main_frame"], result["doc"]["scope"]),
+                             (url, is_main, scope))
+            with Image.open(result["path"]) as image:
+                self.assertEqual(image.convert("RGB").getpixel((2, size[1] - 3)), color)
+
+        for selector in ("#flow", "css=#flow"):
+            assert_element(selector, (240, 140), (255, 0, 0), self.base + "/", True, "document")
+        assert_element("#long-flow", (150, 2200), (255, 165, 0), self.base + "/", True, "document")
+        for selector, code in (("css=#missing", "screenshot_target_not_found"),
+                               (".flow", "screenshot_target_ambiguous")):
+            with self.assertRaises(ScreenshotError) as error:
+                session.browser(["screenshot", selector])
+            self.assertEqual(error.exception.code, code)
+        full = session.browser(["screenshot", "--full"])["result"]
+        self.assertGreater(full["height"], 2200)
+
+        session.browser(["frame", "#same"])
+        assert_element("css=#flow", (97, 73), (0, 0, 255), self.base + "/leaf", False, "document")
+        batch, code = session.browser_batch([{"browser": ["screenshot", "css=#flow"]}])
+        batch_shot = batch["completed"][0]["result"]
+        self.assertEqual((code, batch_shot["width"], batch_shot["height"], batch_shot["doc"]["is_main_frame"]),
+                         (0, 97, 73, False))
+        self.assertTrue(session.browser(["probe", "子文档流程"])["matched"])
+        session.browser(["context", "top"])
+        session.browser(["shadow", "#outer"])
+        assert_element("#flow", (130, 90), (0, 128, 0), self.base + "/", True, "shadow")
+        probe = session.browser(["probe", "影子文档流程", "主文档流程"])
+        self.assertEqual((probe["hits"], probe["misses"], probe["h1"], probe["doc"]["scope"]),
+                         (["影子文档流程"], ["主文档流程"], "影子文档流程", "shadow"))
 
     def test_checked_false_fails_on_an_enabled_aria_switch(self):
         session.browser(["open", "/notifications"])

@@ -11,6 +11,13 @@ from .. import data_refs, paths, task_context
 from . import agent
 
 
+class ScreenshotError(ValueError):
+    def __init__(self, code: str, message: str, **details):
+        super().__init__(message)
+        self.code = code
+        self.details = details
+
+
 def arguments(argv: list[str]) -> tuple[list[str], list[str], str | None]:
     """Separate screenshot options from the optional selector and destination."""
     options, positional, directory = [], [], None
@@ -101,6 +108,15 @@ def _receipt(reply, temporary: Path, directory: Path, requested: Path | None) ->
     if reported.is_symlink() or file.parent != temporary:
         raise ValueError("浏览器返回的截图路径与本次请求不符")
     details = _inspect(file)
+    box = reply.get("element_box")
+    if box:
+        for scale, ratio in (("css", 1), ("device", reply["pixel_ratio"])):
+            if all(abs(details[axis] - box[axis] * ratio) <= 2 for axis in ("width", "height")):
+                metadata.update(element_box=box, scale=scale, doc=reply["doc"])
+                break
+        else:
+            raise ScreenshotError("screenshot_size_mismatch", "截图尺寸与目标元素不符",
+                                  element_box=box, actual={"width": details["width"], "height": details["height"]})
     suffix = ".png" if details["format"] == "png" else ".jpg"
     destination = requested or directory / ("screenshot-" + uuid.uuid4().hex + suffix)
     file = file.replace(destination)
@@ -110,13 +126,34 @@ def _receipt(reply, temporary: Path, directory: Path, requested: Path | None) ->
     return result
 
 
-def capture(session: str, argv: list[str]) -> dict:
+def _element_settings(options: list[str], requested_file: Path | None) -> dict:
+    settings = {}
+    if "--screenshot-format" in options:
+        settings["type"] = options[options.index("--screenshot-format") + 1]
+        if settings["type"] not in ("png", "jpeg"):
+            raise ValueError("元素截图格式须为 png 或 jpeg")
+    elif requested_file and requested_file.suffix.lower() in (".jpg", ".jpeg"):
+        settings["type"] = "jpeg"
+    if "--screenshot-quality" in options and settings.get("type") == "jpeg":
+        settings["quality"] = int(options[options.index("--screenshot-quality") + 1])
+        if not 0 <= settings["quality"] <= 100:
+            raise ValueError("JPEG 截图质量须在 0 至 100 之间")
+    return settings
+
+
+def capture(session: str, argv: list[str], *, element=None, scoped: bool = False) -> dict:
     options, positional, requested_dir = arguments(argv)
     bound = os.environ.get("AUTOSKILL_BRIDGE_OUTPUT_ROOT")
     root = Path(bound).resolve() if bound else None
     if root is not None and root != paths.workspace():
         raise ValueError("截图的数据目录与当前后台服务不符")
     selector, requested_path = target(positional)
+    native_options = {"--annotate", "--if-changed", "--threshold"}
+    native_only = any(option in native_options for option in options)
+    if selector and any(option in ("--full", "-f") for option in options):
+        raise ValueError("整页截图不能同时指定元素选择器")
+    if selector and scoped and native_only:
+        raise ValueError("iframe 或 Shadow DOM 元素截图请省略标注及变化检测选项")
     requested_file = output_path(requested_path, root) if requested_path is not None else None
     directory = output_path(requested_dir, root) if requested_dir else None
     if requested_file is not None:
@@ -127,10 +164,21 @@ def capture(session: str, argv: list[str]) -> dict:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".capture-", dir=directory) as staging:
             temporary = Path(staging)
-            capture_args = [selector] if selector else []
+            if selector and element is not None and not native_only:
+                settings = _element_settings(options, requested_file)
+                output = temporary / ("element.jpg" if settings.get("type") == "jpeg" else "element.png")
+                reply = element(selector, output, settings)
+                return _receipt(reply, temporary, directory, requested_file)
+            native_selector = selector.removeprefix("css=") if selector else None
+            if selector and not native_selector.strip():
+                raise ValueError("截图需要非空元素选择器")
+            capture_args = [native_selector] if native_selector else []
             if selector or requested_file is not None:
                 capture_args.append(str(temporary / (requested_file.name if requested_file is not None else "capture")))
-            reply = agent.call(session, ["screenshot", "--screenshot-dir", str(temporary), *options, *capture_args])
+            def native_capture():
+                return agent.call(session, ["screenshot", "--screenshot-dir", str(temporary), *options, *capture_args])
+
+            reply = element(selector, None, {}, native_capture) if selector and element is not None else native_capture()
             return _receipt(reply, temporary, directory, requested_file)
     except (OSError, SyntaxError) as error:
         raise agent.AgentError(f"截图文件未能保存或核验（{type(error).__name__}）：{error}") from error
