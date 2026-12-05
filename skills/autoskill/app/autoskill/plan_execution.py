@@ -86,6 +86,60 @@ def registered(project_id: str, session: str = "") -> tuple[dict | None, list[di
     return chosen, matches
 
 
+def retest(project_id: str, *, task_id: str | None = None, requirement: str | None = None,
+           case_ids: list[str] | None = None) -> dict:
+    """Resolve a durable task without choosing between multiple matching sessions."""
+    if task_id and (not task_id.startswith("plan-") or not task_id[5:] or any(c not in "0123456789abcdef" for c in task_id[5:])):
+        raise ValueError("任务编号格式无效")
+    _, sessions = registered(project_id)
+    matches = []
+    for entry in sessions:
+        folder = Path(entry["folder"])
+        value = json.loads((folder / "execution-bindings.json").read_bytes())
+        if task_id and value["task_id"] != task_id:
+            archived = folder / "execution-tasks" / task_id / "bindings.json"
+            if not archived.is_file():
+                continue
+            value = json.loads(archived.read_bytes())
+        if value["project_id"] != project_id or (task_id and value["task_id"] != task_id):
+            continue
+        if requirement and requirement.strip().casefold() != value.get("requirement", "").strip().casefold():
+            continue
+        matches.append(value)
+    choices = [{"task_id": value["task_id"], "session": value["session"], "requirement": value.get("requirement", "")}
+               for value in matches]
+    if len(matches) != 1:
+        return {"project_id": project_id, "task": None, "matches": choices}
+    value = matches[0]
+    retry, replay, unrecorded = [], [], []
+    pending = set()
+    assets = {case["id"] for case in projects.cases(project_id)}
+    for entry in value["rows"]:
+        row, definition = entry["source_row"], entry["definition"]
+        cid = row["id"]
+        bindings = _matches(value, row)
+        latest = next((binding for binding in reversed(bindings) if binding.get("run_id")), None)
+        item = _item(latest, definition) if latest else unexecuted_item(row, definition)
+        verdict = task_report_data.observation_verdict(item)
+        if verdict == "Pass" and item["evidence_valid"]:
+            if latest["case_id"] in assets:
+                replay.append(latest["case_id"])
+            else:
+                unrecorded.append({"plan_case": cid, "status": "Unverified", "reason": "原通过脚本已不在用例库"})
+            continue
+        pending.add(cid)
+        if case_ids is not None and cid not in case_ids:
+            continue
+        if latest and latest.get("candidate_id"):
+            retry.append({"plan_case": cid, "candidate_id": latest["candidate_id"], "case_id": latest["case_id"]})
+        else:
+            unrecorded.append({"plan_case": cid, "status": verdict})
+    if case_ids and set(case_ids) - pending:
+        raise ValueError("指定编号必须是原任务中未通过的设计用例")
+    return {"project_id": project_id, "task": choices[0], "retry": retry, "replay_case_ids": list(dict.fromkeys(replay)),
+            "needs_recording": unrecorded, "previous_report_id": value.get("report_id")}
+
+
 def existing_delivery(project_id: str, items: list[dict], source_doc_hash: str | None = None,
                       requirement: str | None = None) -> dict | None:
     """The same session's active design for the same document version and identical case content."""

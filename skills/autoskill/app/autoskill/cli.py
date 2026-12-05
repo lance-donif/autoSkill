@@ -478,7 +478,17 @@ def _dispatch_plan(args) -> tuple[dict, int]:
             source.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
             source_doc = command_input.resolve_path(args.source_doc, command_input.base_directory(args)) if args.source_doc else None
             written = plan.write(args.project, str(source), source_doc=source_doc, requirement=args.requirement)
-            if args.deliver_to or paths.delivery_dir() is not None:
+            if args.draft_markdown:
+                draft = Path(written["skill"]) / "用例草稿.md"
+                rows = plan.show(recording=True)["cases"]
+                parts = [f"# {args.requirement or args.project}"]
+                for row in rows:
+                    parts.extend([f"## {row['id']} {row['title']}", f"前置条件  {row.get('preconditions', '')}",
+                                  f"执行步骤\n\n{row.get('steps', '')}", f"预期结果  {row.get('expected', '')}"])
+                draft.write_text("\n\n".join(parts) + "\n", encoding="utf-8")
+                written.update(draft_markdown=str(draft), case_ids=[row["id"] for row in rows],
+                               next="将 case_ids 中的原编号传给 record start --plan，最终交付报告中的 Excel。")
+            elif args.deliver_to or paths.delivery_dir() is not None:
                 from . import deliverables
 
                 written["delivery"] = deliverables.plan_receipt(
@@ -486,6 +496,11 @@ def _dispatch_plan(args) -> tuple[dict, int]:
                     requirement=args.requirement, overwrite=args.overwrite_delivery,
                 )
             return written, 0
+    if action == "retest":
+        from . import plan_execution
+
+        return plan_execution.retest(projects.get(args.project)["id"], task_id=args.task_id,
+                                     requirement=args.requirement, case_ids=args.case), 0
     if action == "mark":
         return plan.mark(args.case, args.status, args.note), 0
     if action == "link":
@@ -737,7 +752,7 @@ def _dispatch_recording(args) -> tuple[dict, int]:
 
     if command == "record":
         if action == "start":
-            return session.start(args.project, login=not args.no_login, as_login=args.as_login, url=args.url, reuse=args.reuse), 0
+            return session.start(args.project, login=not args.no_login, as_login=args.as_login, url=args.url, reuse=args.reuse, plan_case=args.plan), 0
         if action == "stop":
             summary = session.stop(args.title, args.module, args.category, args.plan)
             if getattr(args, "wait", None) is not None and summary.get("run_ids"):

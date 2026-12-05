@@ -149,6 +149,8 @@ def _tab_command(rec: dict, rest: list[str]) -> dict:
     if op == "new" and len(rest) <= 2:
         config = projects.config(rec["project_id"])
         url = ir.absolute_url(rest[1], config["base_url"]) if len(rest) == 2 else "about:blank"
+        if rec.get("approved_entry"):
+            raise RecordError("按用例录制时，从页面已出现的链接打开标签页")
         ir.check_origin(url, config["allowed_origins"])
         agent.call(session_name(), ["tab", "new", "about:blank"])
         _observe_tabs(rec)
@@ -409,14 +411,18 @@ def _element_png(locator: dict, rec: dict | None = None) -> bytes:
     raise RecordError("读不到验证码图片的像素（目标不是图片或画布，或图片来自其他站点）；这一次请用户手动输入验证码")
 
 
-def _launch_browser(config: dict, state_file: Path | None) -> None:
+def _launch_browser(config: dict, state_file: Path | None, approved_entry: str | None = None) -> None:
     if problem := paths.browser_display_problem(headed=paths.headed()):
         raise RecordError(problem)
     browsers = list(dict.fromkeys(b for b in (paths.chrome(), paths.chrome(bundled=True)) if b)) or [None]
     for index, browser in enumerate(browsers):  # the user's own Chrome first, ours when it will not start
         launch = agent.launch_args(config["allowed_origins"], state_file, ir.ignore_https_errors(config), browser)
+        initial = ["open", "about:blank"]
+        if approved_entry:
+            launch = ["--allowed-domains", urlsplit(approved_entry).hostname, *launch]
+            initial = ["tab", "list"]
         try:
-            agent.call(session_name(), ["open", "about:blank"], launch=launch, timeout=90)
+            agent.call(session_name(), initial, launch=launch, timeout=90)
             break
         except agent.AgentError as error:
             agent.call(session_name(), ["close"], check=False, timeout=30)
@@ -483,7 +489,10 @@ def _open_recording(rec: dict, config: dict, start_url: str, state_file: Path | 
     agent.call(session_name(), ["close"], check=False, timeout=30)
     network_capture = None
     try:
-        _launch_browser(config, state_file)
+        if rec.get("approved_entry"):
+            _launch_browser(config, state_file, rec["approved_entry"])
+        else:
+            _launch_browser(config, state_file)
         _fit_window()
         reuse = bool(rec.get("setup_cases"))
         page = _prepare_reuse(rec, config) if reuse else None
@@ -572,11 +581,16 @@ def _snapshot_plan() -> dict | None:
         return None
 
 
-def start(project_id: str, login: bool = True, as_login: bool = False, url: str | None = None, reuse: str | None = None) -> dict:
+def start(project_id: str, login: bool = True, as_login: bool = False, url: str | None = None, reuse: str | None = None, plan_case: str | None = None) -> dict:
     """Open this task's browser on the project's address and record actions and traffic."""
     started = time.monotonic()
 
     plan_at_start = _snapshot_plan()
+    if plan_case:
+        if not plan_at_start or plan_at_start.get("project") != project_id:
+            raise RecordError("当前会话没有该项目的用例草稿，请保留 plan write 所用的 --session")
+        if not any(row["id"] == plan_case for row in plan_at_start["cases"]):
+            raise RecordError(f"用例草稿中没有编号 {plan_case}；运行 plan show 查看原编号")
     notes = []
     previous = current(required=False)
     if previous:
@@ -595,6 +609,12 @@ def start(project_id: str, login: bool = True, as_login: bool = False, url: str 
     stages, managed_login = _reuse_stages(project_id, reuse, login_case, login) if reuse else ([], login_case if login and not as_login else None)
     start_url = ir.absolute_url(stages[0]["automation"]["start_url"] if stages else url or info["start_url"], config["base_url"])
     ir.check_origin(start_url, config["allowed_origins"])
+    if plan_case:
+        approved_entry = ir.absolute_url(info["start_url"], config["base_url"])
+        if reuse or managed_login or as_login:
+            raise RecordError("按授权入口录制时，先从登记入口开始。需要登录时用 --no-login 后在该站点完成授权登录")
+        if not approved_entry.startswith(WEB) or start_url.rstrip("/") != approved_entry.rstrip("/"):
+            raise RecordError("首测必须从项目登记的用户授权入口开始，不能猜测其他页面地址")
     used_login, note, state_file, reused_saved_login = False, "", None, False
     if managed_login:
         saved_ui = _load_scoped_ui(project_id, config)
@@ -608,6 +628,8 @@ def start(project_id: str, login: bool = True, as_login: bool = False, url: str 
     rec = {"project_id": project_id, "session_id": task_context.session_id(), "started_at": db.now(), "start_url": relative(start_url, config["base_url"]),
            "steps": [], "refs": {}, "secrets": [], "used_login": used_login, "as_login": as_login, "setup_cases": stages,
            "rand": uuid.uuid4().hex[:6], "plan_at_start": plan_at_start, "headed": paths.headed()}
+    if plan_case:
+        rec.update(planned_case=plan_case, approved_entry=approved_entry)
     ir.set_rand(rec["rand"])
     page = _open_recording(rec, config, start_url, state_file)
     if reused_saved_login and not stages and page.get("password"):
@@ -621,6 +643,8 @@ def start(project_id: str, login: bool = True, as_login: bool = False, url: str 
         if any(stage["case_id"] == login_case for stage in stages):
             note = f"已在当前窗口执行登录用例 {login_case}"
     _observe_tabs(rec)
+    if rec.get("approved_entry"):
+        _check_page_scope(rec, PageProbe().url())
     tree = _settled_snapshot(rec)
     _save(rec)
     page = {**page, **_page_state()}  # the app may have moved on (for example to its sign-in page) while drawing
@@ -656,9 +680,38 @@ def _active_tab_url(rec: dict) -> str:
     return ""
 
 
+def _check_page_scope(rec: dict, url: str) -> None:
+    entry = rec.get("approved_entry")
+    if entry and (not url.startswith(WEB) or ir.origin_of(url) != ir.origin_of(entry)):
+        raise RecordError("当前页面已超出录制授权站点，请停止在该页操作")
+
+
+def _check_direct_navigation(rec: dict, url: str) -> None:
+    entry = rec.get("approved_entry")
+    if entry and url.rstrip("/") != entry.rstrip("/"):
+        raise RecordError("不能直接导航到未授权的子页。请从当前页面实际出现的站内链接或控件继续")
+
+
+def _recording_links(rec: dict, terms: list[str]) -> list[dict]:
+    """Filter actual links in the current page or selected frame without navigating."""
+    if not terms:
+        raise RecordError("links 需要关键词，例如 browser links 订单")
+    with AttachedPage(session_name(), rec) as attached:
+        links = attached.evaluate("""(root, terms) => Array.from(root.querySelectorAll('a[href]')).flatMap(a => {
+            const label = (a.innerText || a.getAttribute('aria-label') || a.title || '').trim();
+            if (!label || !a.getClientRects().length) return [];
+            if (!terms.some(word => (label + ' ' + a.pathname).toLowerCase().includes(word.toLowerCase()))) return [];
+            return [{text: label.slice(0, 160), url: a.href, target: 'css=a[href=' + JSON.stringify(a.getAttribute('href')) + ']'}];
+        })""", terms)
+    entry = rec.get("approved_entry")
+    return [link for link in links if link["url"].startswith(WEB) and
+            (not entry or ir.origin_of(link["url"]) == ir.origin_of(entry))][:40]
+
+
 def _after(rec: dict, result: dict, *, url: str | None = None) -> dict:
     """Report the active page and its stable recording tab id."""
     resolved = url or PageProbe().url()
+    _check_page_scope(rec, resolved)
     result.update(url=resolved, **_identity(rec))
     try:
         ir.check_origin(resolved, projects.config(rec["project_id"])["allowed_origins"])
@@ -694,14 +747,14 @@ def cancel() -> dict:
     finally:
         agent.call(session_name(), ["close"], check=False, timeout=30)
     existed = _file().is_file()
-    retained = _retain_recording({**rec, "network_evidence": evidence}) if rec and evidence.get("error") else None
+    retained = _retain_recording({**rec, "network_evidence": evidence}) if rec and (evidence.get("error") or rec.get("planned_case")) else None
     _file().unlink(missing_ok=True)
     if not retained:
         capture.discard(handle, recording_dir())
     if existed or rec:
         runtime_log.info("recorder", "record.cancel", project_id=rec.get("project_id") if rec else None,
                          meta={"steps": len(rec.get("steps", [])) if rec else 0})
-    return {"cancelled": existed, **({"retained_recording": retained, "notes": [evidence["error"]]} if retained else {})}
+    return {"cancelled": existed, **({"retained_recording": retained, "notes": [evidence["error"]] if evidence.get("error") else []} if retained else {})}
 
 
 def _plain(text: str) -> str:
@@ -834,6 +887,15 @@ def _targeted_step(rec: dict, command: str, rest: list[str], argv: list[str]) ->
         typed, step["value"] = _secret_value(rec, _plain(rest[1]), bool(found.get("secret")) and command != "select")
         send = [command, rest[0], typed]
     locator = found["locators"][0]
+    if rec.get("approved_entry") and command in ("click", "dblclick"):
+        with AttachedPage(session_name(), rec) as attached:
+            node = attached.element(locator)
+            try:
+                destination = node.evaluate("el => el.closest('a[href]')?.href || ''")
+            finally:
+                node.dispose()
+        if destination:
+            _check_page_scope(rec, destination)
     if rec.get("context") or _rich_target(rest[0]) or locator.get("unique"):
         early_change = _scoped_act(rec, command, locator, send[2] if len(send) > 2 else None)
     else:
@@ -855,6 +917,7 @@ def _browser_action(rec: dict, command: str, rest: list[str], argv: list[str], c
         if not rest:
             raise RecordError("open 需要地址")
         url = ir.absolute_url(rest[0], config["base_url"])
+        _check_direct_navigation(rec, url)
         ir.check_origin(url, config["allowed_origins"])
         _open(url, float(config.get("page_load_seconds", 90)))
         rec["context"] = []
@@ -909,6 +972,10 @@ def browser(argv: list[str]) -> dict:
         raise RecordError(f"录制中不能使用 {command}：安装、升级、远程浏览器、网络与登录态由 autoskill 统一管理")
     config = projects.config(rec["project_id"])
     _sync_tabs(rec)
+    if rec.get("approved_entry") and command != "open":
+        _check_page_scope(rec, _active_tab_url(rec) or PageProbe().url())
+    if command == "links":
+        return _after(rec, {"links": _recording_links(rec, rest)})
     if command == "tab":
         return _tab_command(rec, rest)
     if command in ("frame", "shadow", "context"):
@@ -1032,6 +1099,8 @@ def check(kind: str, target: str | None, expected: str | None, attribute: str | 
     started = time.monotonic()
     rec = current()
     _sync_tabs(rec)
+    if rec.get("approved_entry"):
+        _check_page_scope(rec, _active_tab_url(rec) or PageProbe().url())
     outcome = _check_with_rec(rec, kind, target, expected, attribute, timeout_seconds=timeout_seconds,
                               stable_for_seconds=stable_for_seconds, mode=mode, transition_from=transition_from)
     runtime_log.emit("info" if outcome.get("passed") else "warn", "recorder", "record.check",
@@ -1100,6 +1169,8 @@ def browser_batch(steps: list[dict]) -> tuple[dict, int]:
     if not isinstance(steps, list) or not steps:
         raise RecordError("browser batch 需要非空 JSON 步骤数组")
     rec = current()
+    if rec.get("approved_entry"):
+        raise RecordError("按授权入口录制时请逐条执行 browser 或 check，保留每一步的页面来源")
     config = projects.config(rec["project_id"])
     _sync_tabs(rec)
     completed: list[dict] = []
@@ -1192,6 +1263,12 @@ def stop(title: str, module: str = "", category: str = "", plan_case: str | None
 
     started = time.monotonic()
     rec = current()
+    if rec.get("planned_case"):
+        if not any(step.get("assertion") for step in rec["steps"]):
+            raise RecordError("请先用 check 核对该用例的预期；受阻时保留证据并记录原因")
+        if plan_case and plan_case != rec["planned_case"]:
+            raise RecordError("结束录制时的用例编号与开始录制时不同")
+        plan_case = rec["planned_case"]
     if not (title or "").strip():
         raise RecordError("请用 --title 给这条用例起一个说明业务含义的名字")
     if not rec["steps"]:

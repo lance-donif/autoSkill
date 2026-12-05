@@ -307,3 +307,9 @@ HTTP 同样调用公共删除服务：`DELETE /api/projects/{project_id}/cases/{
 - 只转交 autoskill 自己的命令；`dashboard`、`pack --full`、`pack --include-secrets`、以及 `--out` 指向数据目录以外的导出不转交。
 - 环境变量 `AUTOSKILL_BRIDGE`：`on` 强制转交（沙箱只拦浏览器、不拦文件时用），`off` 禁止转交；默认自动判断。启动后台服务时设 `AUTOSKILL_BRIDGE_SERVER=off` 可以关闭代为执行。
 - 这个接口只监听本机，只接受命令行发来的请求，网页无法调用。
+
+### 首测入口与跨会话复测
+
+- `plan write <项目> --file - --draft-markdown` 保存 Markdown 草稿，最终通过任务报告交付正式 Excel。
+- `record start <项目> --plan <设计编号>` 从登记的授权入口开始。用 `browser links <关键词>` 读取站内候选链接，点击实际发现的控件，执行 `check` 后用 `record stop --title <标题> --wait` 保存候选和回放结果。
+- `plan retest <项目> [--task-id <编号>] [--requirement <名称>] [--case <设计编号>]` 返回原会话、待复验候选和原通过资产。先用 `run --candidate` 复验候选，再批量回放原通过资产。范围含无候选的未通过用例时按原用例续录。

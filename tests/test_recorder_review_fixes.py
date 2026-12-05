@@ -44,6 +44,19 @@ class RecorderReviewTests(unittest.TestCase):
         self.addCleanup(environment.stop)
         self.pid = projects.create("录制回归", BASE, project_id="t")["id"]
 
+    def test_planned_browser_rejects_direct_navigation_before_opening_a_page(self):
+        recording = {"approved_entry": BASE + "/", "project_id": self.pid}
+        config = projects.config(self.pid)
+        with patch.object(session, "_open") as navigate:
+            with self.assertRaisesRegex(session.RecordError, "未授权"):
+                session._browser_action(recording, "open", ["/guessed"], ["open", "/guessed"], config)
+            navigate.assert_not_called()
+            session._browser_action(recording, "open", [BASE], ["open", BASE], config)
+            navigate.assert_called_once()
+        with self.assertRaisesRegex(session.RecordError, "超出"):
+            session._check_page_scope(recording, "https://other.example/")
+        session._check_page_scope(recording, BASE + "/observed")
+
     def compile(self, entries, *, state=None, **extra):
         rec = {"project_id": self.pid, "start_url": "/", "steps": [{"action": "click", "selector": "#submit"}],
                "secrets": [], "used_login": False, "as_login": False, **extra}
