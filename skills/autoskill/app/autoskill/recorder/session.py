@@ -749,37 +749,52 @@ def _probe_page(rec: dict, terms: list[str]) -> dict:
             return {title: (document.title || '').trim(), h1, hits, misses, matched: misses.length === 0};
         }""", terms)
     entry = rec.get("approved_entry")
+    cur_url = _norm_url(_active_tab_url(rec) or PageProbe().url())
+    rec["last_probe"] = {"url": cur_url, "matched": bool(info.get("matched")), "misses": list(info.get("misses") or [])}
+    _save(rec)
     if info.get("matched"):
-        info["hint"] = "已命中全部目标短语，可执行 check contains 与 browser screenshot 完成正式校验"
+        info["hint"] = "已命中全部目标短语，可执行 check contains body <短语> 与 browser screenshot 完成正式校验"
     else:
         back = f"或 browser open {entry} 返回入口" if entry else ""
-        info["hint"] = f"本页未命中 {info.get('misses')}，请换候选链接{back}，勿在本页调用 check"
+        info["hint"] = f"本页未命中 {info.get('misses')}，已拦截在本页直接 check；请换候选链接{back}"
     return info
 
 
+def _step_passed(step: dict) -> bool | None:
+    if not step.get("assertion"):
+        return None
+    if isinstance(step.get("recording_result"), dict) and "passed" in step["recording_result"]:
+        return bool(step["recording_result"]["passed"])
+    if "passed" in step:
+        return bool(step["passed"])
+    return True
+
+
 def _compact_replay_steps(rec: dict) -> list[dict]:
-    """Prune abandoned return-to-entry branches and superseded failed checks for clean cold replay."""
+    """Prune abandoned pure-navigation entry resets and superseded failed checks for clean cold replay."""
     steps = list(rec.get("steps") or [])
     if not steps:
         return steps
     start_rel = _norm_url(rec.get("start_url", ""))
     approved = _norm_url(rec.get("approved_entry", ""))
-    # 1. If the agent navigated back to the entry URL before any passing assertion, trim dead-end prefix
+    write_actions = {"fill", "type", "select", "check", "uncheck", "captcha"}
     last_reset_idx = -1
     seen_passing_check = False
+    seen_write_action = False
     for idx, step in enumerate(steps):
-        if step.get("assertion") and step.get("passed", True):
+        if _step_passed(step) is True:
             seen_passing_check = True
-        if not seen_passing_check and step.get("action") == "open":
+        if step.get("action") in write_actions:
+            seen_write_action = True
+        if not seen_passing_check and not seen_write_action and step.get("action") in ("goto", "open"):
             target = _norm_url(step.get("url", ""))
             if target and target in (start_rel, approved):
                 last_reset_idx = idx
     if last_reset_idx >= 0 and last_reset_idx + 1 < len(steps):
         steps = steps[last_reset_idx + 1:]
-    # 2. If there is at least one passing assertion, drop earlier failed exploratory checks
-    has_passing_check = any(step.get("assertion") and step.get("passed", True) for step in steps)
+    has_passing_check = any(_step_passed(step) is True for step in steps)
     if has_passing_check:
-        steps = [step for step in steps if not (step.get("assertion") and step.get("passed") is False)]
+        steps = [step for step in steps if _step_passed(step) is not False]
     return steps
 
 
@@ -1143,6 +1158,8 @@ def _check_with_rec(rec: dict, kind: str, target: str | None, expected: str | No
     if needs_target:
         if not target:
             raise RecordError(f"{kind} 断言需要目标，例如 @e5、testid=toast 或 CSS 选择器")
+        if not target.startswith("@") and "=" not in target and (any(ord(c) > 127 for c in target) or (" " in target and not any(ch in target for ch in "#.>[]:"))):
+            raise RecordError(f"目标 '{target}' 不是有效元素选择器；核对页面正文请用 autoskill check contains body {target}")
         step["locators"] = _assertion_locators(rec, kind, target)
         if rec.get("context"):
             step["context"] = copy.deepcopy(rec["context"])
@@ -1182,8 +1199,14 @@ def check(kind: str, target: str | None, expected: str | None, attribute: str | 
     started = time.monotonic()
     rec = current()
     _sync_tabs(rec)
+    cur_url = _active_tab_url(rec) or PageProbe().url()
     if rec.get("approved_entry"):
-        _check_page_scope(rec, _active_tab_url(rec) or PageProbe().url())
+        _check_page_scope(rec, cur_url)
+    last_probe = rec.get("last_probe")
+    if isinstance(last_probe, dict) and not last_probe.get("matched") and last_probe.get("url") == _norm_url(cur_url):
+        entry = rec.get("approved_entry") or ""
+        back = f" 或 browser open {entry} 返回授权入口" if entry else ""
+        raise RecordError(f"当前页经 probe 核对未命中 {last_probe.get('misses')}，请换候选链接{back}，不要在未命中页面写入正式断言")
     outcome = _check_with_rec(rec, kind, target, expected, attribute, timeout_seconds=timeout_seconds,
                               stable_for_seconds=stable_for_seconds, mode=mode, transition_from=transition_from)
     runtime_log.emit("info" if outcome.get("passed") else "warn", "recorder", "record.check",

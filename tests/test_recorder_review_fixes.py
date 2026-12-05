@@ -357,20 +357,33 @@ class RecorderReviewTests(unittest.TestCase):
 
 
 
-    def test_compact_replay_steps_trims_abandoned_entry_reset_and_superseded_failed_checks(self):
+    def test_compact_replay_steps_trims_real_goto_reset_and_recording_result_failures(self):
         rec = {
             "start_url": "/",
             "approved_entry": BASE,
             "steps": [
                 {"action": "click", "selector": "#wrong-branch"},
-                {"action": "open", "url": "/"},
+                {"action": "goto", "url": "/"},
                 {"action": "click", "selector": "#right-branch"},
-                {"assertion": "text", "passed": False, "expected": "exact"},
-                {"assertion": "contains", "passed": True, "expected": "phrase"},
+                {"assertion": "text", "recording_result": {"passed": False}, "expected": "exact"},
+                {"assertion": "contains", "recording_result": {"passed": True}, "expected": "phrase"},
             ],
         }
         compacted = session._compact_replay_steps(rec)
         self.assertEqual([s.get("selector") or s.get("assertion") for s in compacted], ["#right-branch", "contains"])
+
+    def test_compact_replay_steps_keeps_write_prefix_before_goto_entry(self):
+        rec = {
+            "start_url": "/",
+            "approved_entry": BASE,
+            "steps": [
+                {"action": "fill", "selector": "#name", "value": "item1"},
+                {"action": "goto", "url": "/"},
+                {"assertion": "contains", "recording_result": {"passed": True}, "expected": "item1"},
+            ],
+        }
+        compacted = session._compact_replay_steps(rec)
+        self.assertEqual(len(compacted), 3)
 
     def test_compact_replay_steps_preserves_genuine_failure_when_no_passing_check(self):
         rec = {
@@ -378,12 +391,29 @@ class RecorderReviewTests(unittest.TestCase):
             "approved_entry": BASE,
             "steps": [
                 {"action": "click", "selector": "#right-branch"},
-                {"assertion": "contains", "passed": False, "expected": "missing"},
+                {"assertion": "contains", "recording_result": {"passed": False}, "expected": "missing"},
             ],
         }
         compacted = session._compact_replay_steps(rec)
         self.assertEqual(len(compacted), 2)
-        self.assertFalse(compacted[1]["passed"])
+        self.assertFalse(compacted[1]["recording_result"]["passed"])
+
+    def test_check_rejects_bare_human_phrase_as_target_selector(self):
+        rec = {"project_id": self.pid, "steps": []}
+        with self.assertRaisesRegex(session.RecordError, "不是有效元素选择器"):
+            session._check_with_rec(rec, "contains", "RAG 的完整请求流程", "RAG")
+
+    def test_check_blocked_when_last_probe_missed_on_same_url(self):
+        rec = {
+            "project_id": self.pid,
+            "approved_entry": BASE,
+            "tabs": [{"id": "t1", "url": BASE + "/wrong", "active": True}],
+            "last_probe": {"url": BASE + "/wrong", "matched": False, "misses": ["RAG 的完整请求流程"]},
+            "steps": [],
+        }
+        with patch.object(session, "current", return_value=rec), patch.object(session, "_sync_tabs"), patch.object(session, "_active_tab_url", return_value=BASE + "/wrong"):
+            with self.assertRaisesRegex(session.RecordError, "经 probe 核对未命中"):
+                session.check("contains", "body", "RAG")
 
 
 if __name__ == "__main__":
