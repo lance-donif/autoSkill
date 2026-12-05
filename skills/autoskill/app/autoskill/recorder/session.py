@@ -1249,26 +1249,37 @@ def browser(argv: list[str], *, include_snapshot: bool = True) -> dict:
         return _tab_command(rec, rest)
     if command in ("frame", "shadow", "context"):
         return _context_command(rec, command, rest)
+    def _current_doc() -> dict:
+        ctx = rec.get("context", [])
+        scope = "shadow" if ctx and ctx[-1].get("kind") == "shadow" else "document"
+        is_main = not any(seg.get("kind") == "frame" for seg in ctx)
+        return {"url": _active_tab_url(rec) or "", "is_main_frame": is_main, "scope": scope, "tab": _identity(rec).get("tab")}
+
     if command == "snapshot":
         tree = snapshot(rec, interactive="--all" not in rest)
         _save(rec)
-        return _after(rec, {"snapshot": tree})
+        return _after(rec, {"snapshot": tree, "doc": _current_doc()})
     if command == "describe":
         if not rest:
             raise RecordError("describe 需要目标，例如 @e5")
         found = _target(rec, rest[0], rich=True)
         return {"element": found.get("tag"), "role": found.get("role"), "name": found.get("name"),
                 "locators": [ir.describe_locator(loc) for loc in found["locators"]],
-                "locator_definitions": found["locators"], "context": rec.get("context", []),
+                "locator_definitions": found["locators"], "context": rec.get("context", []), "doc": _current_doc(),
                 "use_as_target": [_as_target(loc.get("anchor", loc)) for loc in found["locators"] if not loc.get("xpath_anchor") and not loc.get("nth")]}
     if command in ("get", "is", "wait", "screenshot", "scroll", "scrollintoview", "dialog"):
         is_targeted = ((command in ("get", "is") and rest and rest[0] not in ("url", "title", "cdp-url"))
                        or command == "scrollintoview" or (command == "wait" and rest and not rest[0].isdigit()))
         if is_targeted and (rec.get("context") or any(_rich_target(token) for token in rest)):
-            return _after(rec, {"result": _scoped_read(rec, command, rest)})
+            res = _scoped_read(rec, command, rest)
+            if command == "get" and isinstance(res, dict):
+                res = {**res, "doc": _current_doc()}
+            return _after(rec, {"result": res})
         result = _capture_screenshot(rec, rest) if command == "screenshot" else agent.call(session_name(), argv)
         if command == "wait" and rest and rest[0].isdigit():
             result = {"waited_ms": int(rest[0])}
+        elif command == "get" and isinstance(result, dict):
+            result = {**result, "doc": _current_doc()}
         return _after(rec, {"result": result})
     step, early_change, recognized = _browser_action(rec, command, rest, argv, config)
     change = _observe_tabs(rec, settle=0.35 if command in ("click", "dblclick", "press") else 0)

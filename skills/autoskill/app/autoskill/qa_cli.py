@@ -48,14 +48,28 @@ def start(project_id: str, *, plan_case: str | None = None, no_login: bool = Fal
     return res
 
 
+def _qa_call(fn):
+    try:
+        return fn()
+    except session.RecordError as error:
+        text = str(error)
+        if "autoskill record start" in text:
+            raise session.RecordError(
+                text.replace("autoskill record start", "autoskill qa start"),
+                code=getattr(error, "code", "validation_error"),
+                details=getattr(error, "details", {}),
+            ) from error
+        raise
+
+
 def find(terms: list[str]) -> dict[str, Any]:
     """Find unvisited-first candidate links matching keywords on the current page."""
-    return session.browser(["links", *terms], include_snapshot=False)
+    return _qa_call(lambda: session.browser(["links", *terms], include_snapshot=False))
 
 
 def probe(terms: list[str]) -> dict[str, Any]:
     """Fast read-only check for target phrases; sets mechanical guard against asserting on missed pages."""
-    return session.browser(["probe", *terms], include_snapshot=False)
+    return _qa_call(lambda: session.browser(["probe", *terms], include_snapshot=False))
 
 
 def act(
@@ -72,14 +86,14 @@ def act(
     if chosen != 1:
         raise session.RecordError("qa act 每次只接受一个动作：--click、--fill、--press 或 --open")
     if click is not None:
-        return session.browser(["click", _normalize_target(click)], include_snapshot=include_snapshot)
+        return _qa_call(lambda: session.browser(["click", _normalize_target(click)], include_snapshot=include_snapshot))
     if fill is not None:
         if value is None:
             raise session.RecordError("qa act --fill 需要配合 --value 使用")
-        return session.browser(["fill", _normalize_target(fill), value], include_snapshot=include_snapshot)
+        return _qa_call(lambda: session.browser(["fill", _normalize_target(fill), value], include_snapshot=include_snapshot))
     if press is not None:
-        return session.browser(["press", press.strip()], include_snapshot=include_snapshot)
-    return session.browser(["open", open_url or ""], include_snapshot=include_snapshot)
+        return _qa_call(lambda: session.browser(["press", press.strip()], include_snapshot=include_snapshot))
+    return _qa_call(lambda: session.browser(["open", open_url or ""], include_snapshot=include_snapshot))
 
 
 def verify(
@@ -99,7 +113,7 @@ def verify(
     checks = []
     outcome: dict[str, Any] = {"passed": True}
     for phrase in phrases:
-        outcome = session.check("contains", resolved_target, phrase)
+        outcome = _qa_call(lambda: session.check("contains", resolved_target, phrase))
         checks.append({"phrase": phrase, "passed": bool(outcome.get("passed"))})
         if not outcome.get("passed"):
             break
@@ -144,7 +158,7 @@ def finish(
     wait: bool = False,
 ) -> dict[str, Any]:
     """Finish recording, compact dead-end steps, queue cold-start replay, and optionally wait."""
-    summary = session.stop(title=title, module=module, category=category, plan_case=plan_case)
+    summary = _qa_call(lambda: session.stop(title=title, module=module, category=category, plan_case=plan_case))
     if wait and summary.get("run_ids"):
         run_id = summary["run_ids"][-1]
         summary["run_status"] = candidate_publication.status(run_id, wait_seconds=180, brief=True)

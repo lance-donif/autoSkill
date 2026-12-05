@@ -244,9 +244,14 @@ def doctor(launch: bool = False) -> dict:
     }
     if os.environ.get("AUTOSKILL_BRIDGE") == "off":
         report["executed_by"] = "autoSkill 后台服务（发起命令的进程在受限沙箱里，已自动转交）"
+    optional_modules = {"locust"}
     problems = platforms.runtime_problems(report["platform"])
-    problems += [name for name, ok in report["modules"].items() if not ok]
+    problems += [name for name, ok in report["modules"].items() if not ok and name not in optional_modules]
     problems += [name for name in ("chrome", "agent_browser") if not report[name]]
+    optional_missing = [name for name in optional_modules if not report["modules"].get(name)]
+    if optional_missing:
+        report["optional_missing"] = optional_missing
+        report["optional_note"] = "缺失的可选组件（如 locust 仅用于性能压测）不影响 UI/API 功能录制与回放"
     if not report["chrome"]:
         report["browser_error"] = paths.missing_chrome_message()
     if launch and not problems:
@@ -894,6 +899,20 @@ def main(argv: list[str] | None = None) -> int:
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and "browser" not in argv[:3]:
+        hoisted, rest, idx = [], [], 0
+        while idx < len(argv):
+            tok = argv[idx]
+            if tok == "--session" and idx + 1 < len(argv):
+                hoisted.extend([tok, argv[idx + 1]])
+                idx += 2
+            elif tok.startswith("--session="):
+                hoisted.append(tok)
+                idx += 1
+            else:
+                rest.append(tok)
+                idx += 1
+        argv = [*hoisted, *rest]
     try:
         # Only the run subparser reads engine choices. Direct parser() callers get the full parser.
         args = parser(include_run_engines="run" in argv).parse_args(argv)

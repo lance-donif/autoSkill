@@ -891,8 +891,23 @@ def _parse_browser_raw_request(body: dict, request: Request) -> tuple[list[str],
     args = body.get("args")
     if not isinstance(args, list) or not args or not all(isinstance(a, str) for a in args) or not args[0]:
         raise ValueError("args 必须是非空字符串数组")
-    if args[0] == "screenshot" and len(args) > 2 and all(re.fullmatch(r"-?\d+(?:\.\d+)?", item) for item in args[1:3]):
-        raise ValueError('screenshot 不接受坐标裁剪；看页面用 snapshot -i/-c，验证码用 ["captcha", "auto", "<输入框@ref>"]，截图留证用 ["screenshot", "<路径>"]')
+    if args[0] == "screenshot":
+        from ..recorder import screenshots as rec_screenshots
+
+        if len(args) > 2 and all(re.fullmatch(r"-?\d+(?:\.\d+)?", item) for item in args[1:3]):
+            raise ValueError('screenshot 不接受坐标裁剪；看页面用 snapshot -i/-c，验证码用 ["captcha", "auto", "<输入框@ref>"]，截图留证用 ["screenshot", "<路径>"]')
+        opts, pos, _ = rec_screenshots.arguments(args[1:])
+        sel, _ = rec_screenshots.target(pos)
+        if sel and any(o in ("--full", "-f") for o in opts):
+            raise ValueError("整页截图不能同时指定元素选择器")
+        if sel and "--annotate" in opts:
+            raise ValueError("元素截图不支持同时使用 --annotate；标注截图请省略元素选择器")
+        if sel and sel.startswith("css="):
+            stripped = sel.removeprefix("css=").strip()
+            if not stripped:
+                raise ValueError("截图需要非空元素选择器")
+            idx = args.index(sel)
+            args = [*args[:idx], stripped, *args[idx + 1:]]
     raw_insecure = body.get("insecure_tls", False)
     if not isinstance(raw_insecure, bool):
         raise ValueError("insecure_tls 必须是布尔值")
