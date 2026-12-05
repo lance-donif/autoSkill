@@ -22,7 +22,7 @@ export const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..
 
 /** The skill sits in `autoskill/` in the offline package and in `skills/autoskill/` in a source checkout. */
 export function findSkillDir(root = PACKAGE_ROOT) {
-  const candidates = [join(root, 'autoskill'), join(root, 'skills', 'autoskill')];
+  const candidates = [join(root, 'autoskill-ts'), join(root, 'autoskill'), join(root, 'skills', 'autoskill')];
   return candidates.find((dir) => existsSync(join(dir, 'SKILL.md'))) ?? candidates[0];
 }
 export const SKILL_DIR = findSkillDir();
@@ -30,7 +30,7 @@ export const SKILL_DIR = findSkillDir();
 /** Register the product and its rules, with user case sheets owned by the selected data root. */
 export async function bundledSkills(skillDir = SKILL_DIR, runtime = null) {
   const rules = join(skillDir, 'references', 'test-cases');
-  const skills = [await readSkill(skillDir, true, runtime), await readSkill(rules, false, runtime)];
+  const skills = [await readSkill(skillDir, true, runtime), ...(existsSync(join(rules, 'SKILL.md')) ? [await readSkill(rules, false, runtime)] : [])];
   const root = runtime?.workspace ?? runtime?.env?.AUTOSKILL_WORKSPACE ?? defaultWorkspace();
   const current = runtime?.caseSkill ?? process.env.AUTOSKILL_CASE_SKILL ?? join(root, '.local', 'case-plans', 'default', 'autoskill-cases');
   const cases = runtime || existsSync(join(current, 'SKILL.md')) ? current : join(dirname(skillDir), 'autoskill-cases');
@@ -98,7 +98,17 @@ export function runtimeSpec(config = {}, skillDir = SKILL_DIR) {
     DO_NOT_TRACK: '1', PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1', PIP_NO_INDEX: '1', SE_OFFLINE: 'true', SE_AVOID_STATS: 'true' };
   if (python === bundled) env.PYTHONNOUSERSITE = '1';
   if (config.workspace || process.env.AUTOSKILL_WORKSPACE) env.AUTOSKILL_WORKSPACE = resolve(config.workspace || process.env.AUTOSKILL_WORKSPACE);
-  return { port, python, bundled, env, workspace: defaultWorkspace({ ...process.env, ...env }), origin: `http://127.0.0.1:${port}`, cwd: skillDir,
+  const workspace = defaultWorkspace({ ...process.env, ...env });
+  const tsCli = join(skillDir, 'dist', 'cli.js');
+  if (existsSync(tsCli)) {
+    const nodeBin = join(skillDir, 'vendor', target, 'node', process.platform === 'win32' ? 'node.exe' : 'bin/node');
+    const runtimeNode = existsSync(nodeBin) ? nodeBin : process.execPath;
+    const bundledBrowsers = join(skillDir, 'vendor', target, 'browsers');
+    const tsEnv = { ...env, ...(existsSync(bundledBrowsers) ? { PLAYWRIGHT_BROWSERS_PATH: bundledBrowsers } : {}) };
+    return { port, python: runtimeNode, bundled: nodeBin, env: tsEnv, workspace, origin: `http://127.0.0.1:${port}`, cwd: skillDir,
+      args: [tsCli, '--project-dir', workspace, 'serve', '--port', String(port)] };
+  }
+  return { port, python, bundled, env, workspace, origin: `http://127.0.0.1:${port}`, cwd: skillDir,
     args: ['-m', 'autoskill', 'dashboard', '--port', String(port)] };
 }
 

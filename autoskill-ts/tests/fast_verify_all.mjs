@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 
 import {
@@ -224,7 +225,7 @@ async function main() {
       const pdir = path.join(tmpRoot, 'proj-db');
       fs.mkdirSync(pdir, { recursive: true });
       const store = new StateStore(path.join(pdir, '.autoskill', 'state.db'));
-      const results = Array.from({ length: 500 }, (_, i) => ({
+      const results = Array.from({ length: 5000 }, (_, i) => ({
         caseId: `TC-${String(i + 1).padStart(4, '0')}`,
         title: `Case ${i + 1}`,
         module: i % 2 === 0 ? 'Orders' : 'Auth',
@@ -248,13 +249,13 @@ async function main() {
       const ov = store.getOverview('ScaleApp', 'default');
       const page = store.listCasesPaginated({ projectId: 'ScaleApp', envName: 'default', page: 1, pageSize: 20 });
       const qMs = performance.now() - q0;
-      assert.equal(ov.summary.total, 500);
-      assert.equal(ov.summary.passCount, 450);
-      assert.equal(ov.summary.failCount, 50);
+      assert.equal(ov.summary.total, 5000);
+      assert.equal(ov.summary.passCount, 4500);
+      assert.equal(ov.summary.failCount, 500);
       assert.equal(page.items.length, 20);
       assert.ok(qMs < 20, `Query too slow: ${qMs}ms`);
       store.close();
-      return `500 rows overview+paginated query in ${qMs.toFixed(2)} ms`;
+      return `5000 rows node:sqlite WAL overview+paginated query in ${qMs.toFixed(2)} ms`;
     }],
 
     ['6. Exporters (Postman/Selenium), Load Test & Zero-Secret ZIP Sync', async () => {
@@ -300,7 +301,7 @@ async function main() {
         const st = await fetch(`${base}/api/status`).then((r) => r.json());
         assert.equal(st.name, 'autoSkill');
         const ov = await fetch(`${base}/api/overview`).then((r) => r.json());
-        assert.equal(ov.summary.total, 500);
+        assert.equal(ov.summary.total, 5000);
         const created = await fetch(`${base}/api/schedules`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -313,6 +314,31 @@ async function main() {
       } finally {
         await close();
       }
+    }],
+
+    ['8. Real CLI Subprocess Black-Box Test (init/settings/spec/lint/export/schedule/sync)', async () => {
+      const cliBin = path.resolve('bin/autoskill.mjs');
+      const pdir = path.join(tmpRoot, 'cli-blackbox');
+      fs.mkdirSync(pdir, { recursive: true });
+      const runCli = (args) => JSON.parse(execFileSync(process.execPath, [cliBin, '--project-dir', pdir, ...args], { encoding: 'utf8' }));
+
+      assert.equal(runCli(['init', '--name', 'CliApp', '--url', 'http://127.0.0.1:8080']).ok, true);
+      assert.equal(runCli(['settings', '--browser', 'system', '--headless']).settings.browser, 'system');
+      assert.equal(runCli(['settings']).headed, false);
+
+      const specFile = path.join(tmpRoot, 'cli_spec.json');
+      fs.writeFileSync(specFile, JSON.stringify({
+        module: 'Users', type: 'general',
+        cases: [{ id: 'TC-1', title: 'List users', url: '/api/users', expected: '200' }],
+      }));
+      assert.equal(runCli(['spec', '--file', specFile]).ok, true);
+      assert.equal(runCli(['lint']).ok, true);
+      assert.equal(runCli(['export', '--format', 'postman', '--output', path.join(pdir, 'pm.json')]).ok, true);
+      const sch = runCli(['schedule', 'add', '--interval', '15']);
+      assert.ok(sch.scheduleId);
+      assert.equal(runCli(['schedule', 'list']).items.length, 1);
+      assert.equal(runCli(['sync', 'export', '--output', path.join(pdir, 'b.zip')]).ok, true);
+      return '8 real CLI subcommands verified end-to-end via child process';
     }],
   ];
 

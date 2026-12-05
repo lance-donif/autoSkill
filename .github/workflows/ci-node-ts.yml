@@ -19,9 +19,40 @@ jobs:
         run: |
           npm install
           npx playwright install chromium --with-deps
-      - name: Compile TypeScript & run ultra-fast verification suite
+      - name: Compile TypeScript & run ultra-fast suite (node:sqlite + orthogonal + CLI blackbox)
         working-directory: autoskill-ts
         run: npm run test:fast
+      - name: DSH Plugin Activation Smoke Test (zero-Python)
+        run: |
+          node --input-type=module - << 'EOF'
+          import assert from 'node:assert/strict';
+          import { mkdtempSync, rmSync } from 'node:fs';
+          import { tmpdir } from 'node:os';
+          import { join } from 'node:path';
+          import { apply } from './plugin/index.mjs';
+
+          const ws = mkdtempSync(join(tmpdir(), 'dsh-ts-ci-'));
+          const cleanups = [];
+          const registered = [];
+          const ctx = {
+            effect(fn) { const c = fn(); if (typeof c === 'function') cleanups.push(c); },
+            skills: { register(s) { registered.push(s.name); return () => {}; } },
+            server: { get() {}, post() {} },
+            logger: { info: console.log },
+          };
+          try {
+            await apply(ctx, { port: 18793, workspace: ws });
+            assert.ok(registered.includes('autoskill-ts'), 'autoskill-ts skill must register');
+            const st = await fetch('http://127.0.0.1:18793/api/status').then((r) => r.json());
+            assert.equal(st.name, 'autoSkill');
+            const ov = await fetch('http://127.0.0.1:18793/api/overview').then((r) => r.json());
+            assert.equal(ov.summary.total, 0);
+            console.log('DSH plugin zero-Python activation PASSED:', st.runtime);
+          } finally {
+            for (const c of cleanups.reverse()) await c();
+            rmSync(ws, { recursive: true, force: true });
+          }
+          EOF
       - name: Live Playwright UI + API 1080p E2E test
         working-directory: autoskill-ts
         run: |
@@ -75,7 +106,7 @@ jobs:
             assert.equal(res.ok, true);
             assert.equal(res.pass, 1);
             assert.equal(fs.existsSync(path.join(pdir, 'cases', 'verified', 'tc_001.mjs')), true);
-            console.log('Node 22 Live Playwright E2E PASSED:', res.durationMs, 'ms');
+            console.log('Node 24 Live Playwright E2E PASSED:', res.durationMs, 'ms');
           } finally {
             srv.close();
             fs.rmSync(pdir, { recursive: true, force: true });

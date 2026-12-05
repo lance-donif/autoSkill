@@ -1,6 +1,11 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+
+const require = createRequire(import.meta.url);
+// Node.js 24 native built-in SQLite (zero C++ build dependencies)
+const { DatabaseSync } = require('node:sqlite') as { DatabaseSync: any };
 
 export interface CaseResultInput {
   caseId: string;
@@ -47,182 +52,265 @@ export interface ScheduleItem {
   createdAt: string;
 }
 
-interface PersistedState {
-  runs: Array<Record<string, any>>;
-  caseLatest: Record<string, Record<string, any>>;
-  dailyMetrics: Record<string, Record<string, any>>;
-  bugs: Array<Record<string, any>>;
-  loadRuns: Array<Record<string, any>>;
-  schedules: ScheduleItem[];
-}
+const SCHEMA_SQL = `
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=NORMAL;
+PRAGMA temp_store=MEMORY;
+PRAGMA cache_size=-32000;
 
-/**
- * High-performance pre-aggregated StateStore.
- * Uses native `node:sqlite` (WAL) on Node.js 22+ and seamlessly falls back to an
- * in-memory indexed + atomic JSON store on older Node runtimes.
- */
+CREATE TABLE IF NOT EXISTS runs (
+  run_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  env_name TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  finished_at TEXT NOT NULL,
+  duration_ms INTEGER NOT NULL,
+  total_cases INTEGER NOT NULL,
+  pass_count INTEGER NOT NULL,
+  fail_count INTEGER NOT NULL,
+  blocked_count INTEGER NOT NULL,
+  not_run_count INTEGER NOT NULL,
+  flaky_count INTEGER NOT NULL,
+  unverified_count INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_runs_proj_time ON runs(project_id, finished_at DESC);
+
+CREATE TABLE IF NOT EXISTS case_results (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  env_name TEXT NOT NULL,
+  case_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  module TEXT NOT NULL,
+  priority TEXT NOT NULL,
+  status TEXT NOT NULL,
+  duration_ms INTEGER NOT NULL,
+  message TEXT NOT NULL,
+  evidence_path TEXT NOT NULL,
+  executed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_results_proj_case ON case_results(project_id, case_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS case_latest_state (
+  project_id TEXT NOT NULL,
+  env_name TEXT NOT NULL,
+  case_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  module TEXT NOT NULL,
+  priority TEXT NOT NULL,
+  status TEXT NOT NULL,
+  verified INTEGER NOT NULL DEFAULT 0,
+  duration_ms INTEGER NOT NULL,
+  last_run_id TEXT NOT NULL,
+  message TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, env_name, case_id)
+);
+CREATE INDEX IF NOT EXISTS idx_latest_proj_env_status ON case_latest_state(project_id, env_name, status);
+
+CREATE TABLE IF NOT EXISTS daily_project_metrics (
+  project_id TEXT NOT NULL,
+  env_name TEXT NOT NULL,
+  stat_date TEXT NOT NULL,
+  run_count INTEGER NOT NULL DEFAULT 0,
+  pass_count INTEGER NOT NULL DEFAULT 0,
+  fail_count INTEGER NOT NULL DEFAULT 0,
+  blocked_count INTEGER NOT NULL DEFAULT 0,
+  avg_duration_ms INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (project_id, env_name, stat_date)
+);
+
+CREATE TABLE IF NOT EXISTS bugs (
+  bug_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  env_name TEXT NOT NULL,
+  case_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  expected TEXT NOT NULL,
+  actual TEXT NOT NULL,
+  evidence_path TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bugs_proj_time ON bugs(project_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS load_runs (
+  load_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  env_name TEXT NOT NULL,
+  engine TEXT NOT NULL,
+  url TEXT NOT NULL,
+  users INTEGER NOT NULL,
+  duration_s INTEGER NOT NULL,
+  requests INTEGER NOT NULL,
+  failures INTEGER NOT NULL,
+  rps REAL NOT NULL,
+  p50_ms REAL NOT NULL,
+  p95_ms REAL NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS schedules (
+  schedule_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  env_name TEXT NOT NULL,
+  interval_min INTEGER NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'verified',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL
+);
+`;
+
 export class StateStore {
-  private readonly filePath: string;
-  private state: PersistedState;
+  private readonly db: any;
 
   constructor(dbPath: string) {
-    this.filePath = dbPath.endsWith('.json') ? dbPath : `${dbPath}.json`;
-    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
-    this.state = this.load();
-  }
-
-  private load(): PersistedState {
-    if (fs.existsSync(this.filePath)) {
-      try {
-        return JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
-      } catch {
-        // fall through
-      }
-    }
-    return { runs: [], caseLatest: {}, dailyMetrics: {}, bugs: [], loadRuns: [], schedules: [] };
-  }
-
-  private flush(): void {
-    const tmp = `${this.filePath}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(this.state), 'utf8');
-    fs.renameSync(tmp, this.filePath);
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec(SCHEMA_SQL);
   }
 
   close(): void {
-    this.flush();
+    this.db.close();
   }
 
   recordRun(input: RunRecordInput): void {
     const counts = { pass: 0, fail: 0, blocked: 0, not_run: 0, flaky: 0, unverified: 0 };
-    for (const r of input.results) {
-      counts[r.status] = (counts[r.status] ?? 0) + 1;
-    }
-    this.state.runs.unshift({
-      runId: input.runId,
-      projectId: input.projectId,
-      envName: input.envName,
-      startedAt: input.startedAt,
-      finishedAt: input.finishedAt,
-      durationMs: input.durationMs,
-      totalCases: input.results.length,
-      passCount: counts.pass,
-      failCount: counts.fail,
-      blockedCount: counts.blocked,
-      notRunCount: counts.not_run,
-      flakyCount: counts.flaky,
-      unverifiedCount: counts.unverified,
-    });
-
-    for (const r of input.results) {
-      const key = `${input.projectId}::${input.envName}::${r.caseId}`;
-      this.state.caseLatest[key] = {
-        projectId: input.projectId,
-        envName: input.envName,
-        caseId: r.caseId,
-        title: r.title,
-        module: r.module,
-        priority: r.priority,
-        status: r.status,
-        verified: r.status === 'pass',
-        durationMs: r.durationMs,
-        lastRunId: input.runId,
-        message: r.message,
-        updatedAt: input.finishedAt,
-      };
-      if (r.status === 'fail' || r.status === 'blocked') {
-        this.state.bugs.unshift({
-          bugId: `BUG-${r.caseId}-${input.runId.slice(-6)}`,
-          projectId: input.projectId,
-          envName: input.envName,
-          caseId: r.caseId,
-          runId: input.runId,
-          title: r.title,
-          expected: r.expected || '',
-          actual: r.message,
-          evidencePath: r.evidencePath || '',
-          status: 'open',
-          createdAt: input.finishedAt,
-        });
-      }
-    }
-
+    for (const r of input.results) counts[r.status] = (counts[r.status] ?? 0) + 1;
     const statDate = input.finishedAt.slice(0, 10);
-    const mKey = `${input.projectId}::${input.envName}::${statDate}`;
-    const prev = this.state.dailyMetrics[mKey] || {
-      projectId: input.projectId,
-      envName: input.envName,
-      statDate,
-      runCount: 0,
-      passCount: 0,
-      failCount: 0,
-      blockedCount: 0,
-      avgDurationMs: 0,
-    };
-    const nextCount = prev.runCount + 1;
-    this.state.dailyMetrics[mKey] = {
-      ...prev,
-      runCount: nextCount,
-      passCount: prev.passCount + counts.pass,
-      failCount: prev.failCount + counts.fail,
-      blockedCount: prev.blockedCount + counts.blocked,
-      avgDurationMs: Math.round((prev.avgDurationMs * prev.runCount + input.durationMs) / nextCount),
-    };
-    this.flush();
+
+    const insRun = this.db.prepare(
+      'INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
+    );
+    const insRes = this.db.prepare(
+      'INSERT INTO case_results(run_id,project_id,env_name,case_id,title,module,priority,status,duration_ms,message,evidence_path,executed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+    );
+    const upLatest = this.db.prepare(
+      'INSERT OR REPLACE INTO case_latest_state VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+    );
+    const upBug = this.db.prepare(
+      'INSERT OR REPLACE INTO bugs VALUES (?,?,?,?,?,?,?,?,?,\'open\',?)',
+    );
+    const upDaily = this.db.prepare(`
+      INSERT INTO daily_project_metrics VALUES (?,?,?,1,?,?,?,?)
+      ON CONFLICT(project_id, env_name, stat_date) DO UPDATE SET
+        run_count = run_count + 1,
+        pass_count = pass_count + excluded.pass_count,
+        fail_count = fail_count + excluded.fail_count,
+        blocked_count = blocked_count + excluded.blocked_count,
+        avg_duration_ms = (avg_duration_ms * run_count + excluded.avg_duration_ms) / (run_count + 1)
+    `);
+
+    this.db.exec('BEGIN');
+    try {
+      insRun.run(
+        input.runId, input.projectId, input.envName, input.startedAt, input.finishedAt,
+        input.durationMs, input.results.length, counts.pass, counts.fail, counts.blocked,
+        counts.not_run, counts.flaky, counts.unverified,
+      );
+      for (const r of input.results) {
+        insRes.run(
+          input.runId, input.projectId, input.envName, r.caseId, r.title, r.module,
+          r.priority, r.status, r.durationMs, r.message, r.evidencePath || '', input.finishedAt,
+        );
+        upLatest.run(
+          input.projectId, input.envName, r.caseId, r.title, r.module, r.priority,
+          r.status, r.status === 'pass' ? 1 : 0, r.durationMs, input.runId, r.message, input.finishedAt,
+        );
+        if (r.status === 'fail' || r.status === 'blocked') {
+          upBug.run(
+            `BUG-${r.caseId}-${input.runId.slice(-6)}`, input.projectId, input.envName,
+            r.caseId, input.runId, r.title, r.expected || '', r.message, r.evidencePath || '', input.finishedAt,
+          );
+        }
+      }
+      upDaily.run(input.projectId, input.envName, statDate, counts.pass, counts.fail, counts.blocked, input.durationMs);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  private buildWhere(projectId?: string, envName?: string, status?: string): { clause: string; params: any[] } {
+    const conds: string[] = [];
+    const params: any[] = [];
+    if (projectId) { conds.push('project_id = ?'); params.push(projectId); }
+    if (envName) { conds.push('env_name = ?'); params.push(envName); }
+    if (status) { conds.push('status = ?'); params.push(status); }
+    return { clause: conds.length ? `WHERE ${conds.join(' AND ')}` : '', params };
   }
 
   getOverview(projectId?: string, envName?: string): Record<string, any> {
-    const items = Object.values(this.state.caseLatest).filter(
-      (r) => (!projectId || r.projectId === projectId) && (!envName || r.envName === envName),
-    );
-    const summary = {
-      total: items.length,
-      passCount: items.filter((r) => r.status === 'pass').length,
-      failCount: items.filter((r) => r.status === 'fail').length,
-      blockedCount: items.filter((r) => r.status === 'blocked').length,
-      verifiedCount: items.filter((r) => r.verified).length,
-    };
-    const recentRuns = this.state.runs
-      .filter((r) => (!projectId || r.projectId === projectId) && (!envName || r.envName === envName))
-      .slice(0, 10);
-    const dailyMetrics = Object.values(this.state.dailyMetrics)
-      .filter((r) => (!projectId || r.projectId === projectId) && (!envName || r.envName === envName))
-      .sort((a, b) => b.statDate.localeCompare(a.statDate))
-      .slice(0, 14);
-    return { summary, recentRuns, dailyMetrics };
+    const { clause, params } = this.buildWhere(projectId, envName);
+    const row = this.db.prepare(`
+      SELECT COUNT(*) AS total,
+             COALESCE(SUM(status = 'pass'), 0) AS passCount,
+             COALESCE(SUM(status = 'fail'), 0) AS failCount,
+             COALESCE(SUM(status = 'blocked'), 0) AS blockedCount,
+             COALESCE(SUM(verified = 1), 0) AS verifiedCount
+      FROM case_latest_state ${clause}
+    `).get(...params);
+    const recentRuns = this.db.prepare(
+      `SELECT run_id AS runId, project_id AS projectId, env_name AS envName, total_cases AS totalCases, pass_count AS passCount, fail_count AS failCount, duration_ms AS durationMs, finished_at AS finishedAt FROM runs ${clause} ORDER BY finished_at DESC LIMIT 10`,
+    ).all(...params);
+    const dailyMetrics = this.db.prepare(
+      `SELECT stat_date AS statDate, run_count AS runCount, pass_count AS passCount, fail_count AS failCount, blocked_count AS blockedCount, avg_duration_ms AS avgDurationMs FROM daily_project_metrics ${clause} ORDER BY stat_date DESC LIMIT 14`,
+    ).all(...params);
+    return { summary: { ...row }, recentRuns, dailyMetrics };
   }
 
   listCasesPaginated(opts: { projectId?: string; envName?: string; status?: string; page?: number; pageSize?: number }) {
     const page = Math.max(1, opts.page ?? 1);
     const pageSize = Math.max(1, opts.pageSize ?? 20);
-    const filtered = Object.values(this.state.caseLatest)
-      .filter(
-        (r) =>
-          (!opts.projectId || r.projectId === opts.projectId) &&
-          (!opts.envName || r.envName === opts.envName) &&
-          (!opts.status || r.status === opts.status),
-      )
-      .sort((a, b) => String(a.caseId).localeCompare(String(b.caseId)));
-    const start = (page - 1) * pageSize;
-    return { total: filtered.length, page, pageSize, items: filtered.slice(start, start + pageSize) };
+    const { clause, params } = this.buildWhere(opts.projectId, opts.envName, opts.status);
+    const total = Number(this.db.prepare(`SELECT COUNT(*) AS c FROM case_latest_state ${clause}`).get(...params).c);
+    const items = this.db.prepare(`
+      SELECT project_id AS projectId, env_name AS envName, case_id AS caseId, title, module, priority,
+             status, verified, duration_ms AS durationMs, last_run_id AS lastRunId, message, updated_at AS updatedAt
+      FROM case_latest_state ${clause} ORDER BY case_id LIMIT ? OFFSET ?
+    `).all(...params, pageSize, (page - 1) * pageSize);
+    return { total, page, pageSize, items };
   }
 
   listRunsPaginated(projectId?: string, page = 1, pageSize = 20) {
-    const filtered = this.state.runs.filter((r) => !projectId || r.projectId === projectId);
-    const start = (Math.max(1, page) - 1) * pageSize;
-    return { total: filtered.length, page, pageSize, items: filtered.slice(start, start + pageSize) };
+    const { clause, params } = this.buildWhere(projectId);
+    const total = Number(this.db.prepare(`SELECT COUNT(*) AS c FROM runs ${clause}`).get(...params).c);
+    const items = this.db.prepare(`
+      SELECT run_id AS runId, project_id AS projectId, env_name AS envName, total_cases AS totalCases,
+             pass_count AS passCount, fail_count AS failCount, blocked_count AS blockedCount,
+             duration_ms AS durationMs, finished_at AS finishedAt
+      FROM runs ${clause} ORDER BY finished_at DESC LIMIT ? OFFSET ?
+    `).all(...params, pageSize, (Math.max(1, page) - 1) * pageSize);
+    return { total, page, pageSize, items };
   }
 
   listBugs(projectId?: string) {
-    return this.state.bugs.filter((b) => !projectId || b.projectId === projectId).slice(0, 100);
+    const { clause, params } = this.buildWhere(projectId);
+    return this.db.prepare(`
+      SELECT bug_id AS bugId, project_id AS projectId, env_name AS envName, case_id AS caseId,
+             run_id AS runId, title, expected, actual, evidence_path AS evidencePath, status, created_at AS createdAt
+      FROM bugs ${clause} ORDER BY created_at DESC LIMIT 100
+    `).all(...params);
   }
 
   recordLoadRun(projectId: string, envName: string, summary: LoadRunSummary): void {
-    this.state.loadRuns.unshift({ ...summary, projectId, envName, createdAt: new Date().toISOString() });
-    this.flush();
+    this.db.prepare('INSERT INTO load_runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)').run(
+      summary.loadId, projectId, envName, summary.engine, summary.url, summary.users,
+      summary.durationS, summary.requests, summary.failures, summary.rps, summary.p50Ms, summary.p95Ms,
+      new Date().toISOString(),
+    );
   }
 
   listLoadRuns(projectId?: string) {
-    return this.state.loadRuns.filter((r) => !projectId || r.projectId === projectId).slice(0, 50);
+    const { clause, params } = this.buildWhere(projectId);
+    return this.db.prepare(`
+      SELECT load_id AS loadId, project_id AS projectId, env_name AS envName, engine, url, users,
+             duration_s AS durationS, requests, failures, rps, p50_ms AS p50Ms, p95_ms AS p95Ms, created_at AS createdAt
+      FROM load_runs ${clause} ORDER BY created_at DESC LIMIT 50
+    `).all(...params);
   }
 
   addSchedule(projectId: string, envName: string, intervalMin: number, scope = 'verified'): ScheduleItem {
@@ -235,17 +323,22 @@ export class StateStore {
       enabled: true,
       createdAt: new Date().toISOString(),
     };
-    this.state.schedules.unshift(item);
-    this.flush();
+    this.db.prepare('INSERT INTO schedules VALUES (?,?,?,?,?,1,?)').run(
+      item.scheduleId, item.projectId, item.envName, item.intervalMin, item.scope, item.createdAt,
+    );
     return item;
   }
 
   listSchedules(projectId?: string): ScheduleItem[] {
-    return this.state.schedules.filter((s) => !projectId || s.projectId === projectId);
+    const { clause, params } = this.buildWhere(projectId);
+    return this.db.prepare(`
+      SELECT schedule_id AS scheduleId, project_id AS projectId, env_name AS envName,
+             interval_min AS intervalMin, scope, enabled, created_at AS createdAt
+      FROM schedules ${clause} ORDER BY created_at DESC
+    `).all(...params).map((r: any) => ({ ...r, enabled: Boolean(r.enabled) }));
   }
 
   deleteSchedule(scheduleId: string): void {
-    this.state.schedules = this.state.schedules.filter((s) => s.scheduleId !== scheduleId);
-    this.flush();
+    this.db.prepare('DELETE FROM schedules WHERE schedule_id = ?').run(scheduleId);
   }
 }
