@@ -106,7 +106,7 @@ class PlaywrightDriver:
         self.timeout_ms = int(float(config.get("timeout_seconds", 20)) * 1000)
         self.load_ms = int(float(config.get("page_load_seconds", 90)) * 1000)
         self.headless = headless
-        options = {"headless": headless, "args": [*paths.QUIET_CHROME_ARGS, *([] if headless else ["--start-maximized"])]}
+        options = {"headless": headless, "args": [*paths.QUIET_CHROME_ARGS, "--window-size=1920,1080"]}
         runtime = config.get("_execution_runtime")
         chosen, ours = ((runtime.get("browser"), runtime.get("fallback_browser")) if runtime is not None
                         else (paths.chrome(), paths.chrome(bundled=True)))
@@ -173,7 +173,7 @@ class PlaywrightDriver:
             session_storage_map = prepared.get("_session_storage")
             clean_state = {key: value for key, value in prepared.items() if key != "_session_storage"}
         # a visible window is maximised and the page fills it; without a window the page is a full-size screen
-        size = {"viewport": {"width": 1920, "height": 1080}} if self.headless else {"no_viewport": True}
+        size = {"viewport": {"width": 1920, "height": 1080}}
         self.context = self.browser.new_context(
             storage_state=clean_state, ignore_https_errors=ir.ignore_https_errors(self.config, resolved_target), **size)
         if isinstance(session_storage_map, dict) and session_storage_map:

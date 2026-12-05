@@ -255,7 +255,8 @@ def system_chrome() -> str | None:
     if sys.platform == "darwin":
         return _first("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
     roots = [os.environ.get(name) for name in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")]
-    return _first(*[Path(root) / "Google/Chrome/Application/chrome.exe" for root in roots if root])
+    candidates = [Path(root) / rel for root in roots if root for rel in ("Google/Chrome/Application/chrome.exe", "Microsoft/Edge/Application/msedge.exe")]
+    return _first(*candidates)
 
 
 def chrome(bundled: bool = False) -> str | None:

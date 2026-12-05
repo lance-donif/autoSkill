@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from . import candidate_publication, projects
+from . import candidate_publication, paths, projects
 from .recorder import session
 from .replay import ir
 
@@ -34,11 +34,16 @@ def start(project_id: str, *, plan_case: str | None = None, no_login: bool = Fal
     env_login = active_env.get("login_required", config.get("login_required", True))
     login = not no_login and bool(env_login)
     res = session.start(project_id, login=login, plan_case=plan_case)
+    binfo = paths.browser_info()
     res["settings_synced"] = {
         "environment": active_env.get("id", "default"),
         "base_url": active_env.get("base_url") or config.get("base_url") or meta.get("start_url", ""),
         "insecure_tls": ir.ignore_https_errors(config),
         "login_enabled": login,
+        "headed": paths.headed(),
+        "browser_mode": binfo["mode"],
+        "browser_using": binfo["using"],
+        "viewport": "1920x1080",
     }
     return res
 

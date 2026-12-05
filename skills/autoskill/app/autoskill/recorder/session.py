@@ -382,17 +382,9 @@ class PageProbe:
 
 
 def _fit_window() -> None:
-    """Make the page fill the maximised window (or a full-size screen when no window is shown)."""
+    """Enforce a consistent 1920x1080 desktop viewport across headed and headless sessions."""
     try:
-        size = [1920, 1080]
-        if paths.headed():
-            got = (agent.call(session_name(), ["eval", "--stdin"],
-                              stdin_text="JSON.stringify([outerWidth, outerHeight, innerWidth, innerHeight])") or {}).get("result")
-            outer_w, outer_h, inner_w, _ = json.loads(got)
-            if outer_w - inner_w < 100:
-                return  # the page already fills the window
-            size = [outer_w - 16, outer_h - 140]
-        agent.call(session_name(), ["set", "viewport", str(size[0]), str(size[1])], check=False)
+        agent.call(session_name(), ["set", "viewport", "1920", "1080"], check=False)
     except (agent.AgentError, ValueError, TypeError):
         pass  # a smaller page is an inconvenience, not a reason to stop
 
