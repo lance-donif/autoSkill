@@ -739,23 +739,62 @@ def _probe_page(rec: dict, terms: list[str]) -> dict:
             const misses = terms.filter(t => !lower.includes(t.toLowerCase()));
             const h1 = (document.querySelector('h1')?.innerText || '').trim().slice(0, 160);
             const diagrams = [];
+            const seenSel = new Set();
+            const buildSelector = (el) => {
+                if (el.id) return '#' + CSS.escape(el.id);
+                const tag = el.tagName.toLowerCase();
+                const allSame = Array.from(document.querySelectorAll(tag));
+                const idx = allSame.indexOf(el);
+                if (idx >= 0 && el.parentElement) {
+                    const p = el.parentElement;
+                    const pSel = p.id ? '#' + CSS.escape(p.id) : p.tagName.toLowerCase();
+                    const sibSame = Array.from(p.children).filter(c => c.tagName === el.tagName);
+                    const sIdx = sibSame.indexOf(el) + 1;
+                    return `${pSel} > ${tag}:nth-of-type(${sIdx})`;
+                }
+                return tag;
+            };
             if (misses.length === 0) {
-                for (const h of document.querySelectorAll('h2,h3,h4,p')) {
-                    const txt = (h.innerText || '').toLowerCase();
-                    if (terms.some(t => txt.includes(t.toLowerCase()))) {
-                        let sib = h.nextElementSibling;
-                        for (let i = 0; i < 4 && sib; i++, sib = sib.nextElementSibling) {
-                            const tag = sib.tagName.toLowerCase();
-                            if (['svg', 'pre', 'img', 'canvas'].includes(tag) || sib.querySelector('svg,img,pre,canvas')) {
-                                const sel = sib.id ? '#' + sib.id : (sib.className && typeof sib.className === 'string' && sib.className.trim() ? tag + '.' + sib.className.trim().split(/\s+/)[0] : tag);
-                                if (!diagrams.includes(sel)) diagrams.push(sel);
-                            }
+                for (const h of document.querySelectorAll('h1,h2,h3,h4,p,strong')) {
+                    const headingText = (h.innerText || '').trim();
+                    const lowerH = headingText.toLowerCase();
+                    if (!headingText || !terms.some(t => lowerH.includes(t.toLowerCase()))) continue;
+                    let sib = h.nextElementSibling;
+                    for (let i = 0; i < 5 && sib; i++, sib = sib.nextElementSibling) {
+                        const candidates = ['svg', 'pre', 'img', 'canvas'].includes(sib.tagName.toLowerCase())
+                            ? [sib]
+                            : Array.from(sib.querySelectorAll('svg,img,pre,canvas'));
+                        for (const node of candidates) {
+                            const rect = node.getBoundingClientRect();
+                            if (rect.width < 80 || rect.height < 40) continue;
+                            const sel = buildSelector(node);
+                            if (seenSel.has(sel)) continue;
+                            seenSel.add(sel);
+                            const preview = (node.getAttribute('alt') || node.getAttribute('title') || node.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 120);
+                            diagrams.push({
+                                selector: sel,
+                                tag: node.tagName.toLowerCase(),
+                                heading: headingText.slice(0, 80),
+                                width: Math.round(rect.width),
+                                height: Math.round(rect.height),
+                                text_preview: preview,
+                            });
+                            if (diagrams.length >= 5) break;
                         }
+                        if (diagrams.length >= 5) break;
                     }
                     if (diagrams.length >= 5) break;
                 }
             }
-            return {title: (document.title || '').trim(), h1, hits, misses, matched: misses.length === 0, diagram_selectors: diagrams};
+            return {
+                title: (document.title || '').trim(),
+                h1,
+                hits,
+                misses,
+                matched: misses.length === 0,
+                diagrams,
+                diagram_selectors: diagrams.map(d => d.selector),
+            };
         }""", terms)
     entry = rec.get("approved_entry")
     cur_url = _norm_url(_active_tab_url(rec) or PageProbe().url())

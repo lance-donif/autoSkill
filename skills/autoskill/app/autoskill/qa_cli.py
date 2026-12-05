@@ -106,7 +106,14 @@ def verify(
         except session.RecordError:
             pass
         shot = session.browser(["screenshot", shot_target], include_snapshot=False)
-        outcome["screenshot"] = shot.get("result", shot)
+        shot_res = shot.get("result", shot)
+        outcome["screenshot"] = shot_res
+        # Provide text-only verification metadata so non-vision models can confirm capture quality
+        shot_path = shot_res.get("path") if isinstance(shot_res, dict) else None
+        if shot_path:
+            from pathlib import Path as _Path
+            size_bytes = _Path(shot_path).stat().st_size if _Path(shot_path).is_file() else 0
+            outcome["screenshot_verified"] = {"target": shot_target, "path": shot_path, "bytes": size_bytes, "non_empty": size_bytes > 1024}
     return outcome
 
 
