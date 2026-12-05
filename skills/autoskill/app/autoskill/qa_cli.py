@@ -1,0 +1,104 @@
+"""High-level semantic QA CLI facade hiding low-level agent-browser syntax.
+
+Automatically inherits project, environment, account, TLS, and headed settings
+configured in the dashboard/project store while enforcing mechanical guardrails.
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from . import candidate_publication, projects
+from .recorder import session
+
+
+def _normalize_target(raw: str) -> str:
+    """Turn bare human labels into explicit text= selectors while keeping CSS/@ref/key=val intact."""
+    val = (raw or "").strip()
+    if not val:
+        raise session.RecordError("目标不能为空")
+    if val.startswith(("@", "#", ".", "/", "[")) or "=" in val:
+        return val
+    if val.lower() in ("body", "html", "main", "article", "form", "table", "h1", "h2", "h3", "button", "input", "a"):
+        return val
+    if any(ord(c) > 127 for c in val) or " " in val:
+        return f"text={val}"
+    return val
+
+
+def start(project_id: str, *, plan_case: str | None = None, no_login: bool = False) -> dict[str, Any]:
+    """Start a guided QA recording using saved project & UI settings."""
+    info = projects.info(project_id)
+    config = projects.config(project_id)
+    login = not no_login and bool(config.get("login_required", True))
+    res = session.start(project_id, login=login, plan_case=plan_case)
+    res["settings_synced"] = {
+        "base_url": config.get("base_url") or info.get("start_url", ""),
+        "insecure_tls": bool(config.get("ignore_https_errors", False)),
+        "login_enabled": login,
+    }
+    return res
+
+
+def find(terms: list[str]) -> dict[str, Any]:
+    """Find unvisited-first candidate links matching keywords on the current page."""
+    return session.browser(["links", *terms], include_snapshot=False)
+
+
+def probe(terms: list[str]) -> dict[str, Any]:
+    """Fast read-only check for target phrases; sets mechanical guard against asserting on missed pages."""
+    return session.browser(["probe", *terms], include_snapshot=False)
+
+
+def act(
+    *,
+    click: str | None = None,
+    fill: str | None = None,
+    value: str | None = None,
+    press: str | None = None,
+    open_url: str | None = None,
+    include_snapshot: bool = False,
+) -> dict[str, Any]:
+    """Execute one high-level semantic browser action without dumping full DOM snapshots by default."""
+    chosen = sum(1 for item in (click, fill, press, open_url) if item is not None)
+    if chosen != 1:
+        raise session.RecordError("qa act 每次只接受一个动作：--click、--fill、--press 或 --open")
+    if click is not None:
+        return session.browser(["click", _normalize_target(click)], include_snapshot=include_snapshot)
+    if fill is not None:
+        if value is None:
+            raise session.RecordError("qa act --fill 需要配合 --value 使用")
+        return session.browser(["fill", _normalize_target(fill), value], include_snapshot=include_snapshot)
+    if press is not None:
+        return session.browser(["press", press.strip()], include_snapshot=include_snapshot)
+    return session.browser(["open", open_url or ""], include_snapshot=include_snapshot)
+
+
+def verify(
+    *,
+    contains: str,
+    target: str = "body",
+    screenshot: str | None = None,
+) -> dict[str, Any]:
+    """Assert expected content (blocked on probe-missed pages) and optionally capture an element screenshot."""
+    resolved_target = _normalize_target(target) if target else "body"
+    outcome = session.check("contains", resolved_target, contains)
+    if screenshot and outcome.get("passed"):
+        shot = session.browser(["screenshot", _normalize_target(screenshot)], include_snapshot=False)
+        outcome["screenshot"] = shot.get("result", shot)
+    return outcome
+
+
+def finish(
+    *,
+    title: str,
+    module: str = "",
+    category: str = "",
+    plan_case: str | None = None,
+    wait: bool = False,
+) -> dict[str, Any]:
+    """Finish recording, compact dead-end steps, queue cold-start replay, and optionally wait."""
+    summary = session.stop(title=title, module=module, category=category, plan_case=plan_case)
+    if wait and summary.get("run_ids"):
+        run_id = summary["run_ids"][-1]
+        summary["run_status"] = candidate_publication.status(run_id, wait_seconds=180, brief=True)
+    return summary

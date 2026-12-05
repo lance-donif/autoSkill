@@ -29,6 +29,7 @@ description: 在 DSH/AI 对话中一次完成黑盒测试与回归维护：识�
 
 ### 3. 第一条用例从第一次打开浏览器开始
 
+- **优先使用高层防呆命令（自动联动页面环境/账号/TLS设置，默认跳过全量快照提速）**：`autoskill qa start <项目> --plan <编号>` → `qa find <关键词>` → `qa probe <短语>` → `qa act --click <文字或选择器> | --fill <目标> --value <值> | --press Enter | --open <原入口>` → `qa verify --contains <短语> [--screenshot <元素选择器>]` → `qa finish --title <标题> --wait`。
 - 只使用本技能提供的浏览器、录制和报告命令。先写用例，再执行 `autoskill record start <项目> --plan <用例编号>`。它从用户授权入口打开浏览器并开始记录，第一次开页面就是实测。公开页面传 `--no-login`。用相同会话的 `autoskill browser` 操作，兼容宿主可通过本技能 CLI 桥接。
 - **导航授权**：用用户提供的地址作为项目入口。后续只点当前页面实际发现、与用例目标有关的站内链接或控件。不得猜路径、访问外站、调用外部搜网、curl 访问目标站、直接使用其他浏览器或手写首测脚本。回到入口可以 `autoskill browser open <原入口>`。跨站或需要扩展到其他功能时请用户明确授权。任务涉及精确标题、文本、图表时，相关主题只算候选；在当前页找不到精确证据就回授权入口，检查其它实际出现的相关栏目。
 - **逐条操作**：找控件用 `autoskill browser snapshot`，读正文用 `autoskill browser get text body`，读站内导航用 `autoskill browser links <关键词> [更多关键词]`，点击返回的选择器或快照中的控件。到达候选页后先用 `autoskill browser probe <短语1> [短语2]` 快速只读核对，未命中直接换链接，命中后再用 `autoskill check` 验证预期。验证正文中的一句话用 `check contains <目标> <短语>`，全文精确相等才用 `check text`。按键用 `browser press Enter` 作用于当前焦点。指定截图应先用正文或可见性断言确认目标，再用 `autoskill browser screenshot <元素选择器>` 保存文件回执。连续两次相同错误后换当前授权范围内的操作路径。

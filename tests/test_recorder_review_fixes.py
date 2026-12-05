@@ -416,5 +416,25 @@ class RecorderReviewTests(unittest.TestCase):
                 session.check("contains", "body", "RAG")
 
 
+
+    def test_qa_cli_normalizes_bare_labels_and_skips_snapshot_by_default(self):
+        from autoskill import qa_cli
+        self.assertEqual(qa_cli._normalize_target("AI Agent 教程"), "text=AI Agent 教程")
+        self.assertEqual(qa_cli._normalize_target("body"), "body")
+        self.assertEqual(qa_cli._normalize_target("#content"), "#content")
+        self.assertEqual(qa_cli._normalize_target("@e12"), "@e12")
+        with patch.object(session, "browser", return_value={"url": BASE}) as mock_browser:
+            qa_cli.act(click="RAG 与知识检索")
+            mock_browser.assert_called_once_with(["click", "text=RAG 与知识检索"], include_snapshot=False)
+
+    def test_qa_cli_verify_defaults_to_body_and_captures_screenshot_on_pass(self):
+        from autoskill import qa_cli
+        with patch.object(session, "check", return_value={"passed": True}) as mock_check,              patch.object(session, "browser", return_value={"result": {"path": "flow.png"}}) as mock_browser:
+            res = qa_cli.verify(contains="RAG 的完整请求流程", screenshot="#content svg")
+            mock_check.assert_called_once_with("contains", "body", "RAG 的完整请求流程")
+            mock_browser.assert_called_once_with(["screenshot", "#content svg"], include_snapshot=False)
+            self.assertEqual(res["screenshot"]["path"], "flow.png")
+
+
 if __name__ == "__main__":
     unittest.main()

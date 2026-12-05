@@ -1057,7 +1057,7 @@ def _browser_action(rec: dict, command: str, rest: list[str], argv: list[str], c
     return step, early_change, recognized
 
 
-def browser(argv: list[str]) -> dict:
+def browser(argv: list[str], *, include_snapshot: bool = True) -> dict:
     """Run one agent-browser command inside the recording and record it when it changes the page."""
     started = time.monotonic()
     rec = current()
@@ -1112,7 +1112,8 @@ def browser(argv: list[str]) -> dict:
     result = _record(rec, step)
     if command == "captcha":
         result["recognized"] = recognized
-    result["snapshot"] = snapshot(rec)
+    if include_snapshot:
+        result["snapshot"] = snapshot(rec)
     _save(rec)
     runtime_log.info("recorder", "record.step", project_id=rec["project_id"], ms=runtime_log.elapsed_ms(started),
                      meta={"op": command, "step": result["recorded"]})

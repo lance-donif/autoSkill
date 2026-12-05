@@ -68,6 +68,8 @@ CREATE TABLE IF NOT EXISTS results (
 CREATE INDEX IF NOT EXISTS results_by_run ON results (run_id);
 CREATE INDEX IF NOT EXISTS results_by_time ON results (started_at);
 CREATE INDEX IF NOT EXISTS results_by_case ON results (project_id, case_id, started_at);
+CREATE INDEX IF NOT EXISTS results_by_project_case_id ON results (project_id, case_id, id DESC);
+CREATE INDEX IF NOT EXISTS results_by_project_status ON results (project_id, status, started_at DESC);
 CREATE TABLE IF NOT EXISTS tasks (
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL, engine TEXT NOT NULL,
   case_ids TEXT NOT NULL DEFAULT '[]', rule TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
@@ -170,6 +172,9 @@ def change_stamp(root: Path) -> tuple:
     return tuple(file_changes.file_stamp(file) for file in _database_files(root))
 
 
+_WAL_READY: set[str] = set()
+
+
 @contextlib.contextmanager
 def _connection(root: Path):
     database, _wal = _database_files(root)
@@ -177,8 +182,14 @@ def _connection(root: Path):
     conn = sqlite3.connect(database, timeout=30)
     try:
         conn.row_factory = sqlite3.Row
-        if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
-            conn.execute("PRAGMA journal_mode=WAL")
+        db_key = str(database)
+        if db_key not in _WAL_READY:
+            if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+                conn.execute("PRAGMA journal_mode=WAL")
+            _WAL_READY.add(db_key)
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA cache_size=-32000")
         conn.execute("PRAGMA foreign_keys=ON")
         with conn:
             yield conn

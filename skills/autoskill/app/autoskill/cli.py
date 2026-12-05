@@ -462,6 +462,31 @@ def _dispatch_settings(args) -> tuple[dict, int]:
     return {"browser": paths.browser_info()}, 0
 
 
+
+
+def _dispatch_qa(args) -> tuple[dict, int]:
+    if args.action == "start":
+        return qa_cli.start(args.project, plan_case=args.plan, no_login=args.no_login), 0
+    if args.action == "find":
+        return qa_cli.find(args.terms), 0
+    if args.action == "probe":
+        return qa_cli.probe(args.terms), 0
+    if args.action == "act":
+        return qa_cli.act(
+            click=args.click, fill=args.fill, value=args.value,
+            press=args.press, open_url=args.open_url, include_snapshot=args.snapshot,
+        ), 0
+    if args.action == "verify":
+        res = qa_cli.verify(contains=args.contains, target=args.target, screenshot=args.screenshot)
+        return res, (0 if res.get("passed", True) else 1)
+    if args.action == "finish":
+        return qa_cli.finish(
+            title=args.title, module=args.module, category=args.category,
+            plan_case=args.plan_case, wait=args.wait,
+        ), 0
+    raise ValueError(f"未知 qa 子命令：{args.action}")
+
+
 def _dispatch_plan(args) -> tuple[dict, int]:
     """Handle the plan command without changing its result contract."""
     action = getattr(args, "action", None)
@@ -489,7 +514,7 @@ def _dispatch_plan(args) -> tuple[dict, int]:
                 case_ids = [row["id"] for row in rows]
                 first_id = case_ids[0] if case_ids else ""
                 sess = task_context.session_id()
-                next_cmd = f'autoskill --session "{sess}" record start {args.project} --plan {first_id} --no-login' if first_id else ""
+                next_cmd = f'autoskill --session "{sess}" qa start {args.project} --plan {first_id} --no-login' if first_id else ""
                 written.update(draft_markdown=str(draft), case_ids=case_ids,
                                next_command=next_cmd,
                                next="将 case_ids 中的原编号传给 record start --plan，最终交付报告中的 Excel。")
@@ -807,6 +832,7 @@ def dispatch(args) -> tuple[dict, int]:
         "pack": _dispatch_pack,
         "settings": _dispatch_settings,
         "plan": _dispatch_plan,
+        "qa": _dispatch_qa,
         "import": _dispatch_import,
         "demo": _dispatch_demo,
         "doctor": _dispatch_doctor,
