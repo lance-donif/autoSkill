@@ -486,7 +486,12 @@ def _dispatch_plan(args) -> tuple[dict, int]:
                     parts.extend([f"## {row['id']} {row['title']}", f"前置条件  {row.get('preconditions', '')}",
                                   f"执行步骤\n\n{row.get('steps', '')}", f"预期结果  {row.get('expected', '')}"])
                 draft.write_text("\n\n".join(parts) + "\n", encoding="utf-8")
-                written.update(draft_markdown=str(draft), case_ids=[row["id"] for row in rows],
+                case_ids = [row["id"] for row in rows]
+                first_id = case_ids[0] if case_ids else ""
+                sess = task_context.session_id()
+                next_cmd = f'autoskill --session "{sess}" record start {args.project} --plan {first_id} --no-login' if first_id else ""
+                written.update(draft_markdown=str(draft), case_ids=case_ids,
+                               next_command=next_cmd,
                                next="将 case_ids 中的原编号传给 record start --plan，最终交付报告中的 Excel。")
             elif args.deliver_to or paths.delivery_dir() is not None:
                 from . import deliverables

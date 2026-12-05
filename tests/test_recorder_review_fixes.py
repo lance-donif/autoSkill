@@ -356,5 +356,35 @@ class RecorderReviewTests(unittest.TestCase):
         self.assertEqual(cases[-1]["headers"], {"Authorization": "Bearer {{token}}"})
 
 
+
+    def test_compact_replay_steps_trims_abandoned_entry_reset_and_superseded_failed_checks(self):
+        rec = {
+            "start_url": "/",
+            "approved_entry": BASE,
+            "steps": [
+                {"action": "click", "selector": "#wrong-branch"},
+                {"action": "open", "url": "/"},
+                {"action": "click", "selector": "#right-branch"},
+                {"assertion": "text", "passed": False, "expected": "exact"},
+                {"assertion": "contains", "passed": True, "expected": "phrase"},
+            ],
+        }
+        compacted = session._compact_replay_steps(rec)
+        self.assertEqual([s.get("selector") or s.get("assertion") for s in compacted], ["#right-branch", "contains"])
+
+    def test_compact_replay_steps_preserves_genuine_failure_when_no_passing_check(self):
+        rec = {
+            "start_url": "/",
+            "approved_entry": BASE,
+            "steps": [
+                {"action": "click", "selector": "#right-branch"},
+                {"assertion": "contains", "passed": False, "expected": "missing"},
+            ],
+        }
+        compacted = session._compact_replay_steps(rec)
+        self.assertEqual(len(compacted), 2)
+        self.assertFalse(compacted[1]["passed"])
+
+
 if __name__ == "__main__":
     unittest.main()

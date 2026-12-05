@@ -590,7 +590,8 @@ def start(project_id: str, login: bool = True, as_login: bool = False, url: str 
         if not plan_at_start or plan_at_start.get("project") != project_id:
             raise RecordError("当前会话没有该项目的用例草稿，请保留 plan write 所用的 --session")
         if not any(row["id"] == plan_case for row in plan_at_start["cases"]):
-            raise RecordError(f"用例草稿中没有编号 {plan_case}；运行 plan show 查看原编号")
+            available = ", ".join(row["id"] for row in plan_at_start["cases"])
+            raise RecordError(f"用例草稿中没有编号 {plan_case}；可用编号：{available}")
     notes = []
     previous = current(required=False)
     if previous:
@@ -692,26 +693,106 @@ def _check_direct_navigation(rec: dict, url: str) -> None:
         raise RecordError("不能直接导航到未授权的子页。请从当前页面实际出现的站内链接或控件继续")
 
 
-def _recording_links(rec: dict, terms: list[str]) -> list[dict]:
-    """Filter actual links in the current page or selected frame without navigating."""
+def _norm_url(url: str) -> str:
+    cleaned = (url or "").split("#", 1)[0].rstrip("/")
+    return cleaned or ("/" if (url or "").strip().startswith("/") else "")
+
+
+def _recording_links(rec: dict, terms: list[str]) -> dict:
+    """Filter actual links in the current page with visited tracking and relevance ranking."""
     if not terms:
         raise RecordError("links 需要关键词，例如 browser links 订单")
     with AttachedPage(session_name(), rec) as attached:
         links = attached.evaluate("""(root, terms) => Array.from(root.querySelectorAll('a[href]')).flatMap(a => {
             const label = (a.innerText || a.getAttribute('aria-label') || a.title || '').trim();
             if (!label || !a.getClientRects().length) return [];
-            if (!terms.some(word => (label + ' ' + a.pathname).toLowerCase().includes(word.toLowerCase()))) return [];
-            return [{text: label.slice(0, 160), url: a.href, target: 'css=a[href=' + JSON.stringify(a.getAttribute('href')) + ']'}];
+            const hay = (label + ' ' + a.pathname).toLowerCase();
+            const hits = terms.filter(word => hay.includes(word.toLowerCase())).length;
+            if (!hits) return [];
+            const sec = a.closest('section,nav,aside,div')?.querySelector('h1,h2,h3,h4,.title')?.innerText?.trim().slice(0, 60) || '';
+            return [{text: label.slice(0, 160), url: a.href, section: sec, hits,
+                     target: 'css=a[href=' + JSON.stringify(a.getAttribute('href')) + ']'}];
         })""", terms)
     entry = rec.get("approved_entry")
-    return [link for link in links if link["url"].startswith(WEB) and
-            (not entry or ir.origin_of(link["url"]) == ir.origin_of(entry))][:40]
+    visited = {_norm_url(u) for u in rec.get("visited_urls", [])}
+    filtered = []
+    for link in links:
+        if not link["url"].startswith(WEB):
+            continue
+        if entry and ir.origin_of(link["url"]) != ir.origin_of(entry):
+            continue
+        is_visited = _norm_url(link["url"]) in visited
+        filtered.append({**link, "visited": is_visited})
+    filtered.sort(key=lambda item: (item["visited"], -item.get("hits", 1), len(item["text"])))
+    capped = filtered[:40]
+    for item in capped:
+        item.pop("hits", None)
+    unvisited_count = sum(1 for item in capped if not item["visited"])
+    visited_count = len(capped) - unvisited_count
+    hint = ""
+    if capped and unvisited_count == 0 and entry:
+        hint = f"当前页匹配链接均已访问，建议执行 browser open {entry} 返回授权入口尝试其他栏目"
+    return {"links": capped, "unvisited_count": unvisited_count, "visited_count": visited_count, **({"hint": hint} if hint else {})}
+
+
+def _probe_page(rec: dict, terms: list[str]) -> dict:
+    """Fast read-only page check for candidate screening without recording assertions."""
+    if not terms:
+        raise RecordError("probe 需要至少一个目标短语，例如 browser probe 标题 流程图")
+    with AttachedPage(session_name(), rec) as attached:
+        info = attached.evaluate("""(root, terms) => {
+            const body = (document.body?.innerText || '');
+            const lower = body.toLowerCase();
+            const hits = terms.filter(t => lower.includes(t.toLowerCase()));
+            const misses = terms.filter(t => !lower.includes(t.toLowerCase()));
+            const h1 = (document.querySelector('h1')?.innerText || '').trim().slice(0, 160);
+            return {title: (document.title || '').trim(), h1, hits, misses, matched: misses.length === 0};
+        }""", terms)
+    entry = rec.get("approved_entry")
+    if info.get("matched"):
+        info["hint"] = "已命中全部目标短语，可执行 check contains 与 browser screenshot 完成正式校验"
+    else:
+        back = f"或 browser open {entry} 返回入口" if entry else ""
+        info["hint"] = f"本页未命中 {info.get('misses')}，请换候选链接{back}，勿在本页调用 check"
+    return info
+
+
+def _compact_replay_steps(rec: dict) -> list[dict]:
+    """Prune abandoned return-to-entry branches and superseded failed checks for clean cold replay."""
+    steps = list(rec.get("steps") or [])
+    if not steps:
+        return steps
+    start_rel = _norm_url(rec.get("start_url", ""))
+    approved = _norm_url(rec.get("approved_entry", ""))
+    # 1. If the agent navigated back to the entry URL before any passing assertion, trim dead-end prefix
+    last_reset_idx = -1
+    seen_passing_check = False
+    for idx, step in enumerate(steps):
+        if step.get("assertion") and step.get("passed", True):
+            seen_passing_check = True
+        if not seen_passing_check and step.get("action") == "open":
+            target = _norm_url(step.get("url", ""))
+            if target and target in (start_rel, approved):
+                last_reset_idx = idx
+    if last_reset_idx >= 0 and last_reset_idx + 1 < len(steps):
+        steps = steps[last_reset_idx + 1:]
+    # 2. If there is at least one passing assertion, drop earlier failed exploratory checks
+    has_passing_check = any(step.get("assertion") and step.get("passed", True) for step in steps)
+    if has_passing_check:
+        steps = [step for step in steps if not (step.get("assertion") and step.get("passed") is False)]
+    return steps
 
 
 def _after(rec: dict, result: dict, *, url: str | None = None) -> dict:
     """Report the active page and its stable recording tab id."""
     resolved = url or PageProbe().url()
     _check_page_scope(rec, resolved)
+    norm = _norm_url(resolved)
+    if norm and norm.startswith(WEB):
+        visited = rec.setdefault("visited_urls", [])
+        if norm not in visited:
+            visited.append(norm)
+            _save(rec)
     result.update(url=resolved, **_identity(rec))
     try:
         ir.check_origin(resolved, projects.config(rec["project_id"])["allowed_origins"])
@@ -975,7 +1056,9 @@ def browser(argv: list[str]) -> dict:
     if rec.get("approved_entry") and command != "open":
         _check_page_scope(rec, _active_tab_url(rec) or PageProbe().url())
     if command == "links":
-        return _after(rec, {"links": _recording_links(rec, rest)})
+        return _after(rec, _recording_links(rec, rest))
+    if command == "probe":
+        return _after(rec, _probe_page(rec, rest))
     if command == "tab":
         return _tab_command(rec, rest)
     if command in ("frame", "shadow", "context"):
@@ -1292,7 +1375,8 @@ def stop(title: str, module: str = "", category: str = "", plan_case: str | None
         state_file.unlink(missing_ok=True)
     with project_lock(rec["project_id"]):
         replay_source = network_evidence.compiler_source(har, rec.get("network_evidence"))
-        summary = compiler.build(rec["project_id"], rec, replay_source, state, title.strip(), module, category)
+        replay_rec = {**rec, "steps": _compact_replay_steps(rec), "raw_steps": rec["steps"]}
+        summary = compiler.build(rec["project_id"], replay_rec, replay_source, state, title.strip(), module, category)
         candidate_publication.stage(rec["project_id"], summary["candidates"], summary["candidate_auth"],
                                     summary["candidate_source"], candidate_id=summary["candidate_id"])
         summary["test_report"] = task_reports.for_recording(rec["project_id"], rec, summary["candidates"])
