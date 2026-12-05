@@ -110,6 +110,19 @@ def _receipt(reply, temporary: Path, directory: Path, requested: Path | None) ->
     details = _inspect(file)
     box = reply.get("element_box")
     if box:
+        clip = reply.get("scroll_clip") or {}
+        if clip.get("clipped"):
+            clipped_box = clip.get("clipped_box") or {}
+            if any(float(clipped_box.get(axis, box[axis])) < float(box[axis]) - 2 for axis in ("width", "height")):
+                ancestor = clip.get("ancestor") or "overflow container"
+                raise ScreenshotError(
+                    "screenshot_scroll_clipped",
+                    f"元素被滚动容器裁剪（容器 {ancestor}），请展开容器或改截外层容器",
+                    element_box=box,
+                    clipped_box=clipped_box,
+                    clipping_ancestor=ancestor,
+                    doc=reply.get("doc"),
+                )
         for scale, ratio in (("css", 1), ("device", reply["pixel_ratio"])):
             if all(abs(details[axis] - box[axis] * ratio) <= 2 for axis in ("width", "height")):
                 metadata.update(element_box=box, scale=scale, doc=reply["doc"])
@@ -117,6 +130,8 @@ def _receipt(reply, temporary: Path, directory: Path, requested: Path | None) ->
         else:
             raise ScreenshotError("screenshot_size_mismatch", "截图尺寸与目标元素不符",
                                   element_box=box, actual={"width": details["width"], "height": details["height"]})
+    elif "doc" in reply:
+        metadata["doc"] = reply["doc"]
     suffix = ".png" if details["format"] == "png" else ".jpg"
     destination = requested or directory / ("screenshot-" + uuid.uuid4().hex + suffix)
     file = file.replace(destination)
@@ -141,7 +156,7 @@ def _element_settings(options: list[str], requested_file: Path | None) -> dict:
     return settings
 
 
-def capture(session: str, argv: list[str], *, element=None, scoped: bool = False) -> dict:
+def capture(session: str, argv: list[str], *, element=None, scoped: bool = False, page_doc: dict | None = None) -> dict:
     options, positional, requested_dir = arguments(argv)
     bound = os.environ.get("AUTOSKILL_BRIDGE_OUTPUT_ROOT")
     root = Path(bound).resolve() if bound else None
@@ -151,9 +166,17 @@ def capture(session: str, argv: list[str], *, element=None, scoped: bool = False
     native_options = {"--annotate", "--if-changed", "--threshold"}
     native_only = any(option in native_options for option in options)
     if selector and any(option in ("--full", "-f") for option in options):
-        raise ValueError("整页截图不能同时指定元素选择器")
+        raise ScreenshotError("unsupported_option_combination", "整页截图不能同时指定元素选择器")
+    if selector and "--annotate" in options:
+        raise ScreenshotError("unsupported_option_combination", "元素截图不支持同时使用 --annotate；标注截图请省略元素选择器")
     if selector and scoped and native_only:
-        raise ValueError("iframe 或 Shadow DOM 元素截图请省略标注及变化检测选项")
+        raise ScreenshotError("unsupported_option_combination", "iframe 或 Shadow DOM 元素截图请省略标注及变化检测选项")
+    if selector and native_only and selector.partition("=")[0] in ("testid", "text", "label", "placeholder", "role"):
+        raise ScreenshotError(
+            "unsupported_option_combination",
+            "变化检测选项仅支持 CSS、@ref 或 xpath= 选择器，请改用 CSS 选择器或省略 --if-changed",
+            selector=selector,
+        )
     requested_file = output_path(requested_path, root) if requested_path is not None else None
     directory = output_path(requested_dir, root) if requested_dir else None
     if requested_file is not None:
@@ -179,6 +202,8 @@ def capture(session: str, argv: list[str], *, element=None, scoped: bool = False
                 return agent.call(session, ["screenshot", "--screenshot-dir", str(temporary), *options, *capture_args])
 
             reply = element(selector, None, {}, native_capture) if selector and element is not None else native_capture()
+            if not selector and page_doc is not None and isinstance(reply, dict) and "doc" not in reply:
+                reply = {**reply, "doc": page_doc}
             return _receipt(reply, temporary, directory, requested_file)
     except (OSError, SyntaxError) as error:
         raise agent.AgentError(f"截图文件未能保存或核验（{type(error).__name__}）：{error}") from error

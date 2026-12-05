@@ -37,7 +37,10 @@ DENIED_FLAGS = ("--provider", "-p", "--proxy", "--cdp", "--auto-connect", "--con
 
 
 class RecordError(Exception):
-    pass
+    def __init__(self, message: str, *, code: str = "validation_error", details: dict | None = None):
+        super().__init__(message)
+        self.code = code
+        self.details = details or {}
 
 
 def recording_dir() -> Path:
@@ -107,6 +110,7 @@ def _observe_tabs(rec: dict, settle: float = 0) -> dict | None:
     if active != old_active:
         rec["context"] = []
         rec["refs"] = {}
+        rec.pop("last_probe", None)
     return change if opened or closed or active != old_active else None
 
 
@@ -731,8 +735,11 @@ def _probe_page(rec: dict, terms: list[str]) -> dict:
     """Fast read-only page check for candidate screening without recording assertions."""
     if not terms:
         raise RecordError("probe 需要至少一个目标短语，例如 browser probe 标题 流程图")
-    with AttachedPage(session_name(), rec) as attached:
-        info = attached.evaluate("""(root, terms) => {
+    from ..replay.ui import StepError
+
+    try:
+        with AttachedPage(session_name(), rec) as attached:
+            info = attached.evaluate("""(root, terms) => {
             const doc = root.ownerDocument || root;
             const body = root.nodeType === 9 ? (root.body?.innerText || '') :
                 Array.from(root.children, el => el.innerText || el.textContent || '').join('\\n');
@@ -800,6 +807,14 @@ def _probe_page(rec: dict, terms: list[str]) -> dict:
                 diagram_selectors: diagrams.map(d => d.selector),
             };
         }""", terms)
+    except StepError as error:
+        raise RecordError(
+            f"{error}；当前定位上下文可能已失效，请运行 browser context top 或 browser context parent 后重新 browser snapshot",
+            code="context_stale",
+            details={"recovery": "browser context top", "alternative": "browser context parent"},
+        ) from error
+    if isinstance(info.get("doc"), dict):
+        info["doc"]["tab"] = _identity(rec).get("tab")
     entry = rec.get("approved_entry")
     cur_url = _norm_url(_active_tab_url(rec) or PageProbe().url())
     rec["last_probe"] = {"url": cur_url, "matched": bool(info.get("matched")), "misses": list(info.get("misses") or [])}
@@ -1128,9 +1143,50 @@ def _capture_screenshot(rec: dict, args: list[str]) -> dict:
                     locator = found["locators"][0]
                 node = attached.element(locator, unique=True)
                 try:
-                    doc = node.evaluate("""el => ({url: el.ownerDocument.URL,
-                        is_main_frame: el.ownerDocument.defaultView === el.ownerDocument.defaultView.top,
-                        scope: el.getRootNode().nodeType === 11 ? 'shadow' : 'document'})""")
+                    meta = node.evaluate(r"""el => {
+                        const doc = el.ownerDocument || document;
+                        const win = doc.defaultView || window;
+                        const rect = el.getBoundingClientRect();
+                        let left = rect.left, top = rect.top, right = rect.right, bottom = rect.bottom;
+                        let clipped = false, ancestor = null;
+                        let cur = el.parentElement || (el.getRootNode && el.getRootNode().host) || null;
+                        while (cur && cur.nodeType === 1 && cur !== doc.documentElement && cur !== doc.body) {
+                            const style = win.getComputedStyle(cur);
+                            const ox = style.overflowX || style.overflow || 'visible';
+                            const oy = style.overflowY || style.overflow || 'visible';
+                            const cx = ['hidden', 'scroll', 'auto', 'clip'].includes(ox);
+                            const cy = ['hidden', 'scroll', 'auto', 'clip'].includes(oy);
+                            if (cx || cy) {
+                                const cr = cur.getBoundingClientRect();
+                                const nl = cx ? Math.max(left, cr.left) : left;
+                                const nr = cx ? Math.min(right, cr.left + (cur.clientWidth || cr.width)) : right;
+                                const nt = cy ? Math.max(top, cr.top) : top;
+                                const nb = cy ? Math.min(bottom, cr.top + (cur.clientHeight || cr.height)) : bottom;
+                                if ((nr - nl) < (right - left) - 1 || (nb - nt) < (bottom - top) - 1) {
+                                    clipped = true;
+                                    if (!ancestor) ancestor = cur.id ? '#' + cur.id : cur.tagName.toLowerCase();
+                                }
+                                left = nl; right = nr; top = nt; bottom = nb;
+                            }
+                            cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+                        }
+                        return {
+                            doc: {
+                                url: doc.URL,
+                                is_main_frame: win === win.top,
+                                scope: el.getRootNode().nodeType === 11 ? 'shadow' : 'document',
+                            },
+                            scroll_clip: {
+                                clipped,
+                                ancestor,
+                                clipped_box: {
+                                    width: Math.max(0, Math.round((right - left) * 100) / 100),
+                                    height: Math.max(0, Math.round((bottom - top) * 100) / 100),
+                                },
+                            },
+                        };
+                    }""")
+                    doc = meta["doc"]
                     if native_capture is None:
                         node.screenshot(path=str(path), scale="css", **settings)
                         reply, pixel_ratio = {"path": str(path)}, 1
@@ -1143,16 +1199,33 @@ def _capture_screenshot(rec: dict, args: list[str]) -> dict:
                     if box is None:
                         raise screenshots.ScreenshotError("screenshot_target_changed", "截图目标已变化，请重新定位")
                     return {**reply, "element_box": box, "pixel_ratio": pixel_ratio,
+                            "scroll_clip": meta["scroll_clip"],
                             "doc": {**doc, "tab": _identity(rec).get("tab")}}
                 finally:
                     node.dispose()
         except ElementLookupError as error:
             raise screenshots.ScreenshotError(f"screenshot_{error.reason}", str(error)) from error
-        except (StepError, PlaywrightError) as error:
+        except StepError as error:
+            if rec.get("context"):
+                raise screenshots.ScreenshotError(
+                    "context_stale",
+                    f"{error}；当前定位上下文可能已失效，请运行 browser context top 或 browser context parent 后重新 browser snapshot",
+                    recovery="browser context top",
+                    alternative="browser context parent",
+                ) from error
+            raise screenshots.ScreenshotError("screenshot_element_error", "无法在当前文档截取元素，请重新核对定位",
+                                              reason=str(error).splitlines()[0]) from error
+        except PlaywrightError as error:
             raise screenshots.ScreenshotError("screenshot_element_error", "无法在当前文档截取元素，请重新核对定位",
                                               reason=str(error).splitlines()[0]) from error
 
-    return screenshots.capture(session_name(), args, element=capture_element, scoped=bool(rec.get("context")))
+    page_doc = {
+        "url": _active_tab_url(rec) or "",
+        "is_main_frame": not rec.get("context"),
+        "scope": "document",
+        "tab": _identity(rec).get("tab"),
+    }
+    return screenshots.capture(session_name(), args, element=capture_element, scoped=bool(rec.get("context")), page_doc=page_doc)
 
 
 def browser(argv: list[str], *, include_snapshot: bool = True) -> dict:
@@ -1381,6 +1454,8 @@ def browser_batch(steps: list[dict]) -> tuple[dict, int]:
     completed: list[dict] = []
     failed_index: int | None = None
     failure_error: str | None = None
+    failure_code: str | None = None
+    failure_details: dict | None = None
     exit_code = 0
     for index, item in enumerate(steps):
         if not isinstance(item, dict):
@@ -1409,6 +1484,8 @@ def browser_batch(steps: list[dict]) -> tuple[dict, int]:
                 completed.append({"index": index, "kind": "browser", **outcome})
         except (RecordError, agent.AgentError, ValueError) as error:
             failed_index, failure_error, exit_code = index, str(error), 2
+            failure_code = getattr(error, "code", None)
+            failure_details = getattr(error, "details", None) or None
             break
     tree = snapshot(rec)
     _save(rec)
@@ -1418,6 +1495,10 @@ def browser_batch(steps: list[dict]) -> tuple[dict, int]:
         payload["failed_index"] = failed_index
     if failure_error is not None:
         payload["error"] = failure_error
+    if failure_code is not None:
+        payload["error_code"] = failure_code
+    if failure_details is not None:
+        payload["error_details"] = failure_details
     runtime_log.emit("info" if exit_code == 0 else "warn", "recorder", "record.batch",
                      project_id=rec["project_id"], ms=runtime_log.elapsed_ms(started),
                      status="ok" if exit_code == 0 else "fail", err=failure_error,

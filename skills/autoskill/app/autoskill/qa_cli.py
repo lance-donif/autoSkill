@@ -89,8 +89,13 @@ def verify(
     screenshot: str | None = None,
 ) -> dict[str, Any]:
     """Assert one or more expected phrases (blocked on probe-missed pages), scroll diagram into view, and screenshot."""
+    from .recorder import agent as rec_agent
+    from .replay.ui import StepError
+
     resolved_target = _normalize_target(target) if target else "body"
     phrases = [contains] if isinstance(contains, str) else list(contains)
+    rec_before = session.current(required=False)
+    steps_before = len(rec_before.get("steps", [])) if isinstance(rec_before, dict) else None
     checks = []
     outcome: dict[str, Any] = {"passed": True}
     for phrase in phrases:
@@ -103,9 +108,18 @@ def verify(
         shot_target = _normalize_target(screenshot)
         try:
             session.browser(["scrollintoview", shot_target], include_snapshot=False)
-        except session.RecordError:
+        except (session.RecordError, rec_agent.AgentError, StepError):
             pass
-        shot = session.browser(["screenshot", shot_target], include_snapshot=False)
+        try:
+            shot = session.browser(["screenshot", shot_target], include_snapshot=False)
+        except Exception:
+            # Roll back assertions recorded by this verify call so a failed screenshot never leaves a passing step.
+            if steps_before is not None:
+                rec_now = session.current(required=False)
+                if isinstance(rec_now, dict) and len(rec_now.get("steps", [])) > steps_before:
+                    rec_now["steps"] = rec_now["steps"][:steps_before]
+                    session._save(rec_now)
+            raise
         shot_res = shot.get("result", shot)
         outcome["screenshot"] = shot_res
         # Provide text-only verification metadata so non-vision models can confirm capture quality
@@ -113,7 +127,11 @@ def verify(
         if shot_path:
             from pathlib import Path as _Path
             size_bytes = _Path(shot_path).stat().st_size if _Path(shot_path).is_file() else 0
-            outcome["screenshot_verified"] = {"target": shot_target, "path": shot_path, "bytes": size_bytes, "non_empty": size_bytes > 1024}
+            verified = {"target": shot_target, "path": shot_path, "bytes": size_bytes, "non_empty": size_bytes > 1024}
+            for key in ("width", "height", "scale", "element_box", "doc"):
+                if key in shot_res:
+                    verified[key] = shot_res[key]
+            outcome["screenshot_verified"] = verified
     return outcome
 
 

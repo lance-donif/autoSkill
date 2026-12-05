@@ -979,10 +979,12 @@ def _main(args, argv: list[str]) -> int:
     except Exception as error:  # noqa: BLE001  # Unexpected command failures must still produce one JSON response.
         from .recorder.agent import AgentError
         from .recorder.session import RecordError
+        from .replay.ui import StepError
 
-        if isinstance(error, (ValueError, PermissionError, RecordError, AgentError)):
+        if isinstance(error, (ValueError, PermissionError, RecordError, AgentError, StepError)):
             _log_cli(args, argv, 2, started, exc=error)
-            return emit({"error": str(error), "code": getattr(error, "code", "validation_error"), "details": getattr(error, "details", {})}, 2)
+            code = getattr(error, "code", None) or getattr(error, "reason", None) or "validation_error"
+            return emit({"error": str(error), "code": code, "details": getattr(error, "details", {})}, 2)
         import traceback
 
         _log_cli(args, argv, 2, started, exc=error)
