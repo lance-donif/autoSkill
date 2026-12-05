@@ -427,14 +427,26 @@ class RecorderReviewTests(unittest.TestCase):
             qa_cli.act(click="RAG 与知识检索")
             mock_browser.assert_called_once_with(["click", "text=RAG 与知识检索"], include_snapshot=False)
 
-    def test_qa_cli_verify_defaults_to_body_and_captures_screenshot_on_pass(self):
-        from autoskill import qa_cli
-        with patch.object(session, "check", return_value={"passed": True}) as mock_check,              patch.object(session, "browser", return_value={"result": {"path": "flow.png"}}) as mock_browser:
-            res = qa_cli.verify(contains="RAG 的完整请求流程", screenshot="#content svg")
-            mock_check.assert_called_once_with("contains", "body", "RAG 的完整请求流程")
-            mock_browser.assert_called_once_with(["screenshot", "#content svg"], include_snapshot=False)
+    def test_qa_cli_verify_supports_multiple_phrases_and_scrolls_before_screenshot(self):
+        from autoskill import cli
+        args = cli.parser().parse_args(["qa", "verify", "--contains", "RAG 与知识检索", "--contains", "RAG 的完整请求流程", "--screenshot", "#content svg"])
+        with patch.object(session, "check", return_value={"passed": True}) as mock_check, \
+             patch.object(session, "browser", return_value={"result": {"path": "flow.png"}}) as mock_browser:
+            res, code = cli._dispatch_qa(args)
+            self.assertEqual(code, 0)
+            self.assertEqual(mock_check.call_count, 2)
+            self.assertEqual(mock_browser.call_args_list[0].args[0], ["scrollintoview", "#content svg"])
+            self.assertEqual(mock_browser.call_args_list[1].args[0], ["screenshot", "#content svg"])
             self.assertEqual(res["screenshot"]["path"], "flow.png")
 
+    def test_cli_dispatch_qa_start_does_not_raise_name_error(self):
+        from autoskill import cli, qa_cli
+        args = cli.parser().parse_args(["qa", "start", "demo", "--plan", "TC-001", "--no-login"])
+        with patch.object(qa_cli, "start", return_value={"ok": True}) as mock_start:
+            res, code = cli._dispatch_qa(args)
+            self.assertEqual(code, 0)
+            self.assertTrue(res["ok"])
+            mock_start.assert_called_once_with("demo", plan_case="TC-001", no_login=True)
 
 if __name__ == "__main__":
     unittest.main()

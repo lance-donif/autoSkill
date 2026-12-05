@@ -84,15 +84,28 @@ def act(
 
 def verify(
     *,
-    contains: str,
+    contains: str | list[str],
     target: str = "body",
     screenshot: str | None = None,
 ) -> dict[str, Any]:
-    """Assert expected content (blocked on probe-missed pages) and optionally capture an element screenshot."""
+    """Assert one or more expected phrases (blocked on probe-missed pages), scroll diagram into view, and screenshot."""
     resolved_target = _normalize_target(target) if target else "body"
-    outcome = session.check("contains", resolved_target, contains)
+    phrases = [contains] if isinstance(contains, str) else list(contains)
+    checks = []
+    outcome: dict[str, Any] = {"passed": True}
+    for phrase in phrases:
+        outcome = session.check("contains", resolved_target, phrase)
+        checks.append({"phrase": phrase, "passed": bool(outcome.get("passed"))})
+        if not outcome.get("passed"):
+            break
+    outcome["checks"] = checks
     if screenshot and outcome.get("passed"):
-        shot = session.browser(["screenshot", _normalize_target(screenshot)], include_snapshot=False)
+        shot_target = _normalize_target(screenshot)
+        try:
+            session.browser(["scrollintoview", shot_target], include_snapshot=False)
+        except session.RecordError:
+            pass
+        shot = session.browser(["screenshot", shot_target], include_snapshot=False)
         outcome["screenshot"] = shot.get("result", shot)
     return outcome
 

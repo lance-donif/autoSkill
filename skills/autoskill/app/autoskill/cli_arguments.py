@@ -327,7 +327,7 @@ def parser(*, include_run_engines: bool = True) -> argparse.ArgumentParser:
     qa_act.add_argument("--open", dest="open_url", help="返回授权入口地址")
     qa_act.add_argument("--snapshot", action="store_true", help="需要挑控件时附带返回快照")
     qa_verify = qa.add_parser("verify", help="声明式正文断言并可选截取元素图")
-    qa_verify.add_argument("--contains", required=True, help="预期正文包含的短语")
+    qa_verify.add_argument("--contains", action="append", required=True, help="预期正文包含的短语（可重复传多个以同时校验标题与流程图短语）")
     qa_verify.add_argument("--target", default="body", help="目标选择器，默认 body")
     qa_verify.add_argument("--screenshot", help="断言通过后顺带截取指定元素选择器")
     qa_finish = qa.add_parser("finish", help="自动净化脏探路步骤并触发冷启回放")

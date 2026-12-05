@@ -676,7 +676,7 @@ def _active_tab_url(rec: dict) -> str:
 def _check_page_scope(rec: dict, url: str) -> None:
     entry = rec.get("approved_entry")
     if entry and (not url.startswith(WEB) or ir.origin_of(url) != ir.origin_of(entry)):
-        raise RecordError("当前页面已超出录制授权站点，请停止在该页操作")
+        raise RecordError(f"当前页面已超出录制授权站点，请执行 qa act --open {entry}（或 browser open {entry}）返回授权首页，改用 qa find 查找站内栏目")
 
 
 def _check_direct_navigation(rec: dict, url: str) -> None:
@@ -738,7 +738,24 @@ def _probe_page(rec: dict, terms: list[str]) -> dict:
             const hits = terms.filter(t => lower.includes(t.toLowerCase()));
             const misses = terms.filter(t => !lower.includes(t.toLowerCase()));
             const h1 = (document.querySelector('h1')?.innerText || '').trim().slice(0, 160);
-            return {title: (document.title || '').trim(), h1, hits, misses, matched: misses.length === 0};
+            const diagrams = [];
+            if (misses.length === 0) {
+                for (const h of document.querySelectorAll('h2,h3,h4,p')) {
+                    const txt = (h.innerText || '').toLowerCase();
+                    if (terms.some(t => txt.includes(t.toLowerCase()))) {
+                        let sib = h.nextElementSibling;
+                        for (let i = 0; i < 4 && sib; i++, sib = sib.nextElementSibling) {
+                            const tag = sib.tagName.toLowerCase();
+                            if (['svg', 'pre', 'img', 'canvas'].includes(tag) || sib.querySelector('svg,img,pre,canvas')) {
+                                const sel = sib.id ? '#' + sib.id : (sib.className && typeof sib.className === 'string' && sib.className.trim() ? tag + '.' + sib.className.trim().split(/\s+/)[0] : tag);
+                                if (!diagrams.includes(sel)) diagrams.push(sel);
+                            }
+                        }
+                    }
+                    if (diagrams.length >= 5) break;
+                }
+            }
+            return {title: (document.title || '').trim(), h1, hits, misses, matched: misses.length === 0, diagram_selectors: diagrams};
         }""", terms)
     entry = rec.get("approved_entry")
     cur_url = _norm_url(_active_tab_url(rec) or PageProbe().url())

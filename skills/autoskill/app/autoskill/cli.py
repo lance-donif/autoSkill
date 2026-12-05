@@ -8,7 +8,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import command_input, db, demo, paths, projects, runtime_log, secrets, sessions, task_context
+from . import command_input, db, demo, paths, projects, qa_cli, runtime_log, secrets, sessions, task_context
 from .cli_arguments import CommandParser as CommandParser
 from .cli_arguments import parser
 from .locking import session_lock
