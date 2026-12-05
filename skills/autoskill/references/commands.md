@@ -188,6 +188,8 @@ DSH 注册命令中的 `--runtime-context <绑定值>` 同时固定 workspace �
 
 只查看、不记录：`describe <目标>`（列出该元素可用的定位写法，含 testid）`snapshot`（只列可交互元素）`snapshot --all`（含标题、表格等全部内容） `get text|html|value|url|title|count <目标>` `get attr <目标> <属性>` `is visible|enabled|checked <目标>` `wait <选择器或毫秒>` `screenshot [路径]` `scroll <方向> [像素]`。
 
+`browser links <关键词> [更多关键词]` 返回按相关性排列的候选。清点目录用 `browser links --inventory [偏移量]`，按当前文档顺序列出授权同源的可见 HTML 导航链接。回执的 `visible_links` 是可见且未停用的链接数，`total` 是同源子页候选入口项数，`unique_targets` 是候选去重地址数，`links` 每次最多 40 条。默认偏移量为 0，将 `next_offset` 传给下一次调用；值为 `null` 时已到末页。回执用 `excluded` 分开统计隐藏或停用、非导航、本页链接和站外链接。该命令只读取页面，实际可达性通过点击回执中的 `target` 并核对到达页面来验证。同一清单分页期间保持页面内容稳定。
+
 目标：`@e编号`（来自最近一次 snapshot）或 CSS 选择器。按键名如 `Enter` `Escape` `Tab` `Control+a`。
 
 `browser` 子命令不提供浏览器安装、升级、连接外部浏览器、代理或登录态管理；这些由 autoSkill 统一管理。更新 autoSkill 只替换程序文件，并继续使用同一个外置数据目录。

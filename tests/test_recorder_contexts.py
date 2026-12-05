@@ -46,6 +46,19 @@ def context_site():
                   <div id="target" style="width:130px;height:70px;background:orange"></div>
                   <div style="height:200px"></div>
                 </div>"""
+            elif self.path == "/directory":
+                entries = "".join(f'<li><a href="/leaf?item={i}">示例 {i}</a></li>' for i in range(46))
+                html = f"""<!doctype html><title>入口目录</title>
+                <a href="/leaf?item=0" style="visibility:hidden">隐藏入口</a>
+                <main id="directory">
+                  <ul>{entries}</ul>
+                  <a href="/leaf?item=0">重复目标</a>
+                  <a href="/leaf" aria-disabled="true">停用入口</a>
+                  <a href="#directory">本页锚点</a>
+                  <a href="/leaf" download>下载</a>
+                  <a href="mailto:qa@example.test">邮件</a>
+                  <a href="https://example.test/other">外站</a>
+                </main>"""
             elif self.path == "/notifications":
                 html = '''<!doctype html><meta charset="utf-8">
                 <span id="name">订单通知</span>
@@ -138,6 +151,22 @@ class RecorderContextTests(unittest.TestCase):
     def enter_leaf(self):
         for command, target in (("shadow", "#outer"), ("frame", "#inner"), ("shadow", "#card"), ("frame", "#leaf")):
             session.browser([command, target])
+
+    def test_navigation_inventory_counts_all_entries_and_keeps_dom_order(self):
+        session.browser(["open", "/directory"])
+        steps = session.status()["steps"]
+        first = session.browser(["links", "--inventory"])
+        self.assertEqual(first["visible_links"], 51)
+        self.assertEqual((first["total"], first["unique_targets"], first["next_offset"]), (47, 46, 40))
+        self.assertEqual(first["excluded"], {"not_actionable": 2, "non_navigation": 2, "same_document": 1, "outside_origin": 1})
+        self.assertEqual([item["text"] for item in first["links"]], [f"示例 {i}" for i in range(40)])
+        last = session.browser(["links", "--inventory", str(first["next_offset"])])
+        self.assertEqual((last["total"], last["next_offset"]), (47, None))
+        self.assertEqual([item["text"] for item in last["links"]], [*(f"示例 {i}" for i in range(40, 46)), "重复目标"])
+        self.assertEqual(session.status()["steps"], steps)
+        target = first["links"][0]["target"]
+        self.assertEqual(session.browser(["get", "text", target])["result"]["text"], "示例 0")
+        self.assertEqual(session.browser(["click", target])["url"], self.base + "/leaf?item=0")
 
     def test_element_screenshots_and_probe_use_the_selected_scope(self):
         from PIL import Image

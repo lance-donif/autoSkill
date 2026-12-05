@@ -200,7 +200,8 @@ def parser(*, include_run_engines: bool = True) -> argparse.ArgumentParser:
         "browser",
         help="在录制中操作页面：open snapshot click fill select press batch …",
         description=(
-            "支持子命令：open, snapshot [--all], links, probe, describe, click, dblclick, hover, fill, type, select, "
+            "支持子命令：open, snapshot [--all], links <关键词> 或 links --inventory [偏移量], probe, "
+            "describe, click, dblclick, hover, fill, type, select, "
             "check, uncheck, press, reload, scroll, scrollintoview, wait, get, is, screenshot, "
             "tab, frame, shadow, context, dialog, captcha, batch"
         ),

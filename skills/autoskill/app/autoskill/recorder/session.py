@@ -713,10 +713,70 @@ def _norm_url(url: str) -> str:
     return cleaned or ("/" if (url or "").strip().startswith("/") else "")
 
 
-def _recording_links(rec: dict, terms: list[str]) -> dict:
+def _link_inventory(rec: dict, args: list[str], entry: str) -> dict:
+    """List same-origin navigation candidates without clicking them or ranking by relevance."""
+    try:
+        offset = int(args[0]) if args else 0
+    except ValueError:
+        offset = -1
+    if len(args) > 1 or not 0 <= offset <= 2**31 - 1:
+        raise RecordError("用法：browser links --inventory [非负偏移量]")
+    with AttachedPage(session_name(), rec) as attached:
+        return attached.evaluate("""(root, [entry, offset]) => {
+            const doc = root.ownerDocument || root;
+            const page = new URL(doc.URL);
+            const origin = entry ? new URL(entry).origin : page.origin;
+            const eligible = [];
+            const excluded = {not_actionable: 0, non_navigation: 0, same_document: 0, outside_origin: 0};
+            for (const link of root.querySelectorAll('a[href]')) {
+                const style = doc.defaultView.getComputedStyle(link);
+                if (!link.getClientRects().length || style.visibility !== 'visible' ||
+                    style.pointerEvents === 'none' || link.closest('[inert],[aria-disabled="true"]') ||
+                    link.checkVisibility?.({opacityProperty: true}) === false) {
+                    excluded.not_actionable++;
+                    continue;
+                }
+                if (!link.getAttribute('href').trim() || link.hasAttribute('download') ||
+                    !['http:', 'https:'].includes(link.protocol)) {
+                    excluded.non_navigation++;
+                    continue;
+                }
+                if (link.origin !== origin) {
+                    excluded.outside_origin++;
+                } else if (link.origin === page.origin && link.pathname === page.pathname && link.search === page.search) {
+                    excluded.same_document++;
+                } else {
+                    eligible.push({link, url: link.href});
+                }
+            }
+            const target = (link) => {
+                const selector = 'a[href="' + CSS.escape(link.getAttribute('href')) + '"]';
+                if (root.querySelectorAll(selector).length === 1) return 'css=' + selector;
+                const path = [];
+                for (let el = link; el; el = el.parentElement) {
+                    const index = Array.prototype.indexOf.call(el.parentNode.children, el) + 1;
+                    path.unshift((el === link ? selector : CSS.escape(el.localName)) + ':nth-child(' + index + ')');
+                }
+                return 'css=' + path.join(' > ');
+            };
+            const links = eligible.slice(offset, offset + 40).map(({link, url}) => ({
+                text: (link.innerText.trim() || link.getAttribute('aria-label') || link.title || '').trim().slice(0, 160),
+                url,
+                target: target(link),
+            }));
+            const visibleLinks = eligible.length + excluded.non_navigation + excluded.same_document + excluded.outside_origin;
+            return {document_url: doc.URL, visible_links: visibleLinks, total: eligible.length, excluded, offset, links,
+                    unique_targets: new Set(eligible.map(item => item.url)).size,
+                    next_offset: offset + links.length < eligible.length ? offset + links.length : null};
+        }""", [entry, offset])
+
+
+def _recording_links(rec: dict, terms: list[str], *, base_url: str = "") -> dict:
     """Filter actual links in the current page with visited tracking and relevance ranking."""
+    if terms[:1] == ["--inventory"]:
+        return _link_inventory(rec, terms[1:], rec.get("approved_entry") or base_url)
     if not terms:
-        raise RecordError("links 需要关键词，例如 browser links 订单")
+        raise RecordError("links 需要关键词，例如 browser links 订单；清点入口用 browser links --inventory")
     with AttachedPage(session_name(), rec) as attached:
         links = attached.evaluate("""(root, terms) => Array.from(root.querySelectorAll('a[href]')).flatMap(a => {
             const label = (a.innerText || a.getAttribute('aria-label') || a.title || '').trim();
@@ -1274,7 +1334,7 @@ def browser(argv: list[str], *, include_snapshot: bool = True) -> dict:
     if rec.get("approved_entry") and command != "open":
         _check_page_scope(rec, _active_tab_url(rec) or PageProbe().url())
     if command == "links":
-        return _after(rec, _recording_links(rec, rest))
+        return _after(rec, _recording_links(rec, rest, base_url=config.get("base_url", "")))
     if command == "probe":
         return _after(rec, _probe_page(rec, rest))
     if command == "tab":
