@@ -57,6 +57,14 @@ class RecorderReviewTests(unittest.TestCase):
             session._check_page_scope(recording, "https://other.example/")
         session._check_page_scope(recording, BASE + "/observed")
 
+    def test_press_rejects_a_ref_followed_by_a_key_instead_of_recording_the_ref(self):
+        recording = {"project_id": self.pid}
+        args = ["press", "@e1", "Enter"]
+        with patch.object(session, "_dispatch") as dispatch:
+            with self.assertRaisesRegex(session.RecordError, "只接受一个按键名"):
+                session._browser_action(recording, args[0], args[1:], args, {})
+            dispatch.assert_not_called()
+
     def compile(self, entries, *, state=None, **extra):
         rec = {"project_id": self.pid, "start_url": "/", "steps": [{"action": "click", "selector": "#submit"}],
                "secrets": [], "used_login": False, "as_login": False, **extra}

@@ -928,8 +928,8 @@ def _browser_action(rec: dict, command: str, rest: list[str], argv: list[str], c
         _wait_ready(float(config.get("page_load_seconds", 90)))
         step = {"action": "reload"}
     elif command == "press":
-        if not rest:
-            raise RecordError("press 需要按键名，例如 Enter")
+        if len(rest) != 1 or rest[0].startswith("@"):
+            raise RecordError("press 只接受一个按键名，例如 browser press Enter；先点击或填入目标以设置焦点")
         script = "(" + DOM_JS + ")().focusHint()"
         try:
             observation = agent.call(session_name(), ["eval", "--stdin"], stdin_text=script, check=False, timeout=2)
