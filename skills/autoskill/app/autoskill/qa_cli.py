@@ -9,6 +9,7 @@ from typing import Any
 
 from . import candidate_publication, projects
 from .recorder import session
+from .replay import ir
 
 
 def _normalize_target(raw: str) -> str:
@@ -27,13 +28,16 @@ def _normalize_target(raw: str) -> str:
 
 def start(project_id: str, *, plan_case: str | None = None, no_login: bool = False) -> dict[str, Any]:
     """Start a guided QA recording using saved project & UI settings."""
-    info = projects.info(project_id)
+    meta = projects.meta(project_id)
     config = projects.config(project_id)
-    login = not no_login and bool(config.get("login_required", True))
+    active_env = projects.environment_of(config) or {}
+    env_login = active_env.get("login_required", config.get("login_required", True))
+    login = not no_login and bool(env_login)
     res = session.start(project_id, login=login, plan_case=plan_case)
     res["settings_synced"] = {
-        "base_url": config.get("base_url") or info.get("start_url", ""),
-        "insecure_tls": bool(config.get("ignore_https_errors", False)),
+        "environment": active_env.get("id", "default"),
+        "base_url": active_env.get("base_url") or config.get("base_url") or meta.get("start_url", ""),
+        "insecure_tls": ir.ignore_https_errors(config),
         "login_enabled": login,
     }
     return res

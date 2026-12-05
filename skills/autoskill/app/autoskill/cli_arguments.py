@@ -314,6 +314,7 @@ def parser(*, include_run_engines: bool = True) -> argparse.ArgumentParser:
     qa_start.add_argument("--plan", help="关联设计表用例编号")
     qa_start.add_argument("--no-login", action="store_true")
     qa_start.add_argument("--headless", action="store_true")
+    qa_start.add_argument("--headed", action="store_true")
     qa_find = qa.add_parser("find", help="查找当前页未访问优先的候选站内链接")
     qa_find.add_argument("terms", nargs="+")
     qa_probe = qa.add_parser("probe", help="毫秒级只读核对目标短语，未命中自动拦截后续断言")
