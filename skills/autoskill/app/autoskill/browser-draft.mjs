@@ -1,0 +1,534 @@
+// Per-session single-track draft recorder and physical execution gate for raw browser actions.
+import { createHash, randomUUID } from 'node:crypto';
+import { withNamedLock } from './locking.mjs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { isRecord } from './files.mjs';
+import { workspace } from './paths.mjs';
+import * as projects from './projects.mjs';
+import { compactReplaySteps, mergeDeltaRefs, parseSnapshotArgs } from './recorder/session.mjs';
+import * as secrets from './secrets.mjs';
+
+const SAFE_SESSION = /[^A-Za-z0-9._-]/g;
+const TARGETED_NO_VAL = new Set(['click', 'dblclick', 'hover', 'check', 'uncheck']);
+const TARGETED_WITH_VAL = new Set(['fill', 'type', 'select']);
+const PREFIX_LOCATORS = new Set(['testid', 'text', 'label', 'placeholder', 'xpath', 'css']);
+const ROLE_SHORTHANDS = new Set([
+  'heading', 'button', 'link', 'textbox', 'tab', 'dialog',
+  'checkbox', 'combobox', 'radio', 'menuitem', 'option', 'switch', 'img',
+]);
+
+function normalizeSavedRefs(rawRefs) {
+  if (!isRecord(rawRefs)) return {};
+  const counts = new Map();
+  const seen = new Map();
+  const entries = Object.entries(rawRefs).filter(([, item]) => isRecord(item) && typeof item.role === 'string' && item.role);
+  for (const [, item] of entries) {
+    const key = `${item.role}\0${String(item.name ?? '')}`;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  const normalized = {};
+  for (const [id, item] of entries) {
+    const name = typeof item.name === 'string' ? item.name : '';
+    const key = `${item.role}\0${name}`;
+    const idx = seen.get(key) ?? 0;
+    seen.set(key, idx + 1);
+    normalized[String(id).replace(/^@/, '')] = {
+      ...item,
+      role: item.role,
+      name,
+      ...(counts.get(key) > 1 ? { nth: idx } : {}),
+    };
+  }
+  return normalized;
+}
+
+function parseRoleValue(value) {
+  const trimmed = String(value || '').trim();
+  const bracket = /^([A-Za-z][A-Za-z0-9_-]*)\s*\[\s*name\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\]]*?))(?:\s+[is])?\s*\](?:\[.*\])?$/i.exec(trimmed);
+  if (bracket) {
+    const role = bracket[1].trim();
+    const name = (bracket[2] ?? bracket[3] ?? bracket[4] ?? '').trim();
+    return role ? { by: 'role', role, ...(name ? { name } : {}) } : null;
+  }
+  const colon = value.indexOf(':');
+  const role = (colon === -1 ? value : value.slice(0, colon)).trim();
+  const name = colon === -1 ? '' : value.slice(colon + 1);
+  return role ? { by: 'role', role, ...(name ? { name } : {}) } : null;
+}
+
+function parseExplicitTarget(text) {
+  const eq = text.indexOf('=');
+  if (eq !== -1) {
+    const kind = text.slice(0, eq);
+    const value = text.slice(eq + 1);
+    if (PREFIX_LOCATORS.has(kind) && value) return { locators: [{ by: kind, value }] };
+    if (ROLE_SHORTHANDS.has(kind) && value) return { locators: [{ by: 'role', role: kind, name: value }] };
+    if (kind === 'role' && value) {
+      const loc = parseRoleValue(value);
+      if (loc) return { locators: [loc] };
+    }
+  }
+  return { locators: [{ by: 'css', value: text }] };
+}
+const ALWAYS_WRITE_OPS = new Set(['fill', 'type', 'select', 'check', 'uncheck', 'upload', 'captcha', 'dialog']);
+const NON_BLOCKER_PATTERNS = /Unknown command:|Unknown ref|covered by|intercepts pointer events|Illegal return statement|已失效|找不到|不是有效元素选择器/i;
+const LAUNCH_BLOCKER_PATTERNS = /crashpad|openprocess|failed to launch|chrome exited|browser process|target closed|browser has been closed|browser disconnected|os error 5|access is denied|拒绝访问|当前进程受限|没有找到随包|没有找到.*chrome|图形界面|桌面显示|DISPLAY|WAYLAND_DISPLAY/i;
+const NETWORK_BLOCKER_PATTERNS = /chrome-error:|ERR_CONNECTION|ERR_NAME_NOT_RESOLVED|ERR_ADDRESS_UNREACHABLE|ERR_INTERNET_DISCONNECTED|ERR_TUNNEL_CONNECTION_FAILED|ERR_SSL_|ERR_CERT_|ERR_HTTP_RESPONSE_CODE_FAILURE|\bHTTP\s+5\d\d\b|\b50[0234]\s+(?:Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)\b/i;
+const AUTH_401_403_PATTERNS = /\bHTTP\s+40[13]\b|\b401\s+Unauthorized\b|\b403\s+Forbidden\b/i;
+
+const safeSessionKey = (session) => String(session || '').replace(SAFE_SESSION, '_') || 'default';
+const draftsDir = (root = workspace()) => join(root, '.local', 'browser-drafts');
+const draftFile = (session, root = workspace()) => join(draftsDir(root), `${safeSessionKey(session)}.json`);
+
+function hydrateDraft(session, data = null) {
+  const rec = isRecord(data) ? data : {};
+  const rawSteps = Array.isArray(rec.steps) ? rec.steps : (Array.isArray(rec.actions) ? rec.actions : []);
+  const steps = [...rawSteps];
+  const blocker = isRecord(rec.blocker)
+    ? rec.blocker
+    : (typeof rec.blocker === 'string' && rec.blocker ? { category: 'environment', reason: rec.blocker } : null);
+  return {
+    session: typeof rec.session === 'string' && rec.session ? rec.session : String(session || ''),
+    host_session_id: typeof rec.host_session_id === 'string' ? rec.host_session_id : '',
+    task_session_id: typeof rec.task_session_id === 'string' ? rec.task_session_id : '',
+    project_id: typeof rec.project_id === 'string' ? rec.project_id : '',
+    start_url: typeof rec.start_url === 'string' ? rec.start_url : '',
+    last_url: typeof rec.last_url === 'string' ? rec.last_url : '',
+    start_url_inherited: Boolean(rec.start_url_inherited),
+    steps,
+    actions: steps,
+    step_count: steps.length,
+    refs: isRecord(rec.refs) ? { ...rec.refs } : {},
+    context: Array.isArray(rec.context) ? [...rec.context] : [],
+    secrets: Array.isArray(rec.secrets) ? [...rec.secrets] : [],
+    write_ops: Number.isInteger(rec.write_ops) && rec.write_ops > 0 ? rec.write_ops : 0,
+    blocker,
+    updated_at: typeof rec.updated_at === 'string' ? rec.updated_at : '',
+  };
+}
+
+export function readDraft(session, { root = workspace() } = {}) {
+  const file = draftFile(session, root);
+  if (!existsSync(file)) return hydrateDraft(session);
+  try { return hydrateDraft(session, JSON.parse(readFileSync(file, 'utf8'))); } catch { return hydrateDraft(session); }
+}
+
+export function clearDraft(session, { keepContext = false, projectId = '', root = workspace() } = {}) {
+  if (keepContext) {
+    return withNamedLock('browser-draft', safeSessionKey(session), () => {
+      const current = readDraft(session, { root });
+      const nextStart = current.last_url || current.start_url || '';
+      Object.assign(current, {
+        project_id: current.project_id || projectId || '',
+        start_url: nextStart,
+        last_url: current.last_url || nextStart,
+        start_url_inherited: Boolean(nextStart),
+        steps: [],
+        actions: [],
+        context: [],
+        step_count: 0,
+        write_ops: 0,
+        blocker: null,
+        updated_at: new Date().toISOString(),
+      });
+      saveDraft(session, current, root);
+      return 0;
+    }, root);
+  }
+  const file = draftFile(session, root);
+  try { if (existsSync(file)) unlinkSync(file); } catch { /* Ignore missing/locked draft file. */ }
+  return 0;
+}
+
+export function updateSnapshot(session, { refs = null, url = '', projectId = '', root = workspace() } = {}) {
+  if (!session) return;
+  withNamedLock('browser-draft', safeSessionKey(session), () => {
+    const current = readDraft(session, { root });
+    const cleanUrl = typeof url === 'string' && /^https?:\/\//i.test(url.trim()) ? url.trim() : '';
+    if (typeof projectId === 'string' && projectId.trim()) current.project_id = projectId.trim();
+    if (refs && isRecord(refs)) current.refs = normalizeSavedRefs(refs);
+    if (!current.start_url && current.steps.length === 0 && cleanUrl) current.start_url = cleanUrl;
+    if (cleanUrl) current.last_url = cleanUrl;
+    current.updated_at = new Date().toISOString();
+    saveDraft(session, current, root);
+  }, root);
+}
+
+function applyMeta(draft, { hostSessionId = '', taskSessionId = '', projectId = '', secretsList = null } = {}) {
+  if (typeof hostSessionId === 'string' && hostSessionId) draft.host_session_id = hostSessionId;
+  if (typeof taskSessionId === 'string' && taskSessionId) draft.task_session_id = taskSessionId;
+  if (typeof projectId === 'string' && projectId) draft.project_id = projectId;
+  if (Array.isArray(secretsList) && secretsList.length) {
+    draft.secrets = [...new Set([...(draft.secrets || []), ...secretsList])].sort();
+  }
+  draft.updated_at = new Date().toISOString();
+}
+
+function saveDraft(session, draft, root) {
+  const file = draftFile(session, root);
+  try {
+    mkdirSync(dirname(file), { recursive: true });
+    const payload = {
+      schema: 2, session: draft.session || session,
+      host_session_id: draft.host_session_id || '', task_session_id: draft.task_session_id || '',
+      project_id: draft.project_id || '', start_url: draft.start_url || '', last_url: draft.last_url || '',
+      ...(draft.start_url_inherited ? { start_url_inherited: true } : {}),
+      steps: draft.steps, actions: draft.steps,
+      refs: draft.refs || {}, context: draft.context || [], secrets: draft.secrets || [],
+      write_ops: draft.write_ops || 0, blocker: draft.blocker || null,
+      updated_at: draft.updated_at || new Date().toISOString(),
+    };
+    const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+    writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+    renameSync(tmp, file);
+  } catch { /* Draft persistence must never fail live browser interactions. */ }
+}
+
+function normalizeStepTarget(rawTarget, locators, refs = {}) {
+  if (Array.isArray(locators) && locators.length > 0) return { locators };
+  const text = String(rawTarget || '').trim();
+  if (!text) return null;
+  if (/^@?e\d+$/i.test(text)) {
+    const entry = isRecord(refs) ? refs[text.replace(/^@/, '')] : null;
+    if (entry?.role && typeof entry.name === 'string' && entry.name.trim()) {
+      return {
+        locators: [{
+          by: 'role',
+          role: entry.role,
+          name: entry.name.trim(),
+          ...(Number.isInteger(entry.nth) && entry.nth > 0 ? { nth: entry.nth } : {}),
+        }],
+      };
+    }
+    return null;
+  }
+  return parseExplicitTarget(text);
+}
+
+export function isWriteOperation(op, args = [], found = null) {
+  if (ALWAYS_WRITE_OPS.has(op)) return true;
+  if (op === 'click' || op === 'dblclick') {
+    const pureNavLink = found?.role === 'link' && !found?.editable && !found?.checkable
+      && Boolean(found?.href) && !/^javascript:/i.test(String(found.href));
+    return !pureNavLink;
+  }
+  if (op === 'press') {
+    const key = String(args.length >= 3 ? args[2] : (args[1] || ''));
+    return /^(enter|numpadenter|return|space)$/i.test(key) || key === ' ';
+  }
+  return false;
+}
+
+export function updateRefs(session, result, args = ['snapshot'], { root = workspace(), ...meta } = {}) {
+  if (!session || !isRecord(result)) return {};
+  return withNamedLock('browser-draft', safeSessionKey(session), () => {
+    const current = readDraft(session, { root });
+    let parsed;
+    try { parsed = parseSnapshotArgs(Array.isArray(args) ? args.slice(1) : true); }
+    catch { parsed = { delta: Array.isArray(args) && args.includes('--delta'), full: Array.isArray(args) && args.includes('--full') }; }
+    mergeDeltaRefs(current, result, parsed);
+    applyMeta(current, meta);
+    saveDraft(session, current, root);
+    return current.refs;
+  }, root);
+}
+
+export function appendStep(session, step, { startUrl = '', isWrite = false, resetRefs = false, root = workspace(), ...meta } = {}) {
+  return withNamedLock('browser-draft', safeSessionKey(session), () => {
+    const current = readDraft(session, { root });
+    if (!current.start_url && startUrl) current.start_url = startUrl;
+    if (step) {
+      current.steps.push(step);
+      current.start_url_inherited = false;
+    }
+    if (isWrite) current.write_ops += 1;
+    if (resetRefs) { current.refs = {}; current.context = []; }
+    current.blocker = null;
+    current.actions = current.steps;
+    current.step_count = current.steps.length;
+    applyMeta(current, meta);
+    saveDraft(session, current, root);
+    return current;
+  }, root);
+}
+
+export function recordRawStep(session, args, {
+  locators = null, imageLocators = null, found = null, startUrl = '',
+  recordedValue = null, focusHint = null, root = workspace(), ...meta
+} = {}) {
+  if (!session || !Array.isArray(args) || !args.length) return 0;
+  return withNamedLock('browser-draft', safeSessionKey(session), () => {
+  const op = String(args[0] || '').trim();
+  const current = readDraft(session, { root });
+  if (op === 'close') {
+    if (current.write_ops > 0 || current.steps.some((item) => isRecord(item) && Object.hasOwn(item, 'assertion'))) {
+      current.refs = {};
+      current.context = [];
+      applyMeta(current, meta);
+      saveDraft(session, current, root);
+      return current.steps.length;
+    }
+    clearDraft(session, { root });
+    return 0;
+  }
+
+  let changed = false;
+  if (!current.start_url && startUrl && !['open', 'navigate', 'goto'].includes(op)) {
+    current.start_url = startUrl;
+    changed = true;
+  }
+  const withContext = (step) => (current.context.length ? { ...step, context: structuredClone(current.context) } : step);
+
+  if (op === 'open' || op === 'navigate' || op === 'goto') {
+    const url = String(args[1] || '').trim();
+    if (url) {
+      if (!current.start_url || (current.steps.length === 0 && current.start_url_inherited)) {
+        current.start_url = url;
+        current.start_url_inherited = false;
+      } else {
+        current.steps.push({ action: 'goto', url });
+      }
+      current.last_url = url;
+      current.refs = {};
+      current.context = [];
+      changed = true;
+    }
+  } else if (op === 'reload') {
+    current.steps.push({ action: 'reload' });
+    current.refs = {};
+    changed = true;
+  } else if (op === 'press' && args[1]) {
+    if (args.length >= 3) {
+      const targetObj = normalizeStepTarget(args[1], locators, current.refs);
+      if (targetObj) { current.steps.push({ action: 'press', ...targetObj, key: String(args[2]) }); changed = true; }
+    } else {
+      current.steps.push({ action: 'press', key: String(args[1]), key_target: 'active', ...(focusHint ? { focus_hint: focusHint } : {}) });
+      changed = true;
+    }
+  } else if (op === 'dialog' && ['accept', 'dismiss'].includes(String(args[1] || '').toLowerCase())) {
+    const response = String(args[1]).toLowerCase();
+    const step = { action: 'dialog', response };
+    if (response === 'accept' && (recordedValue !== null || args.length > 2)) {
+      step.prompt_text = recordedValue !== null ? String(recordedValue) : args.slice(2).join(' ');
+    }
+    current.steps.push(step);
+    changed = true;
+  } else if (TARGETED_NO_VAL.has(op)) {
+    const targetObj = normalizeStepTarget(args[1], locators, current.refs);
+    if (targetObj) { current.steps.push(withContext({ action: op, ...targetObj })); changed = true; }
+  } else if (TARGETED_WITH_VAL.has(op) && args.length >= 3) {
+    const targetObj = normalizeStepTarget(args[1], locators, current.refs);
+    if (targetObj) {
+      let value = recordedValue !== null ? String(recordedValue) : String(args[2]);
+      if (op !== 'select' && value.startsWith('secret:') && secrets.NAME.test(value.slice(7))) {
+        value = `\${ENV:${value.slice(7)}}`;
+      }
+      current.steps.push(withContext({ action: op, ...targetObj, value }));
+      changed = true;
+    }
+  } else if (op === 'upload' && args.length >= 3) {
+    const targetObj = normalizeStepTarget(args[1], locators, current.refs);
+    if (targetObj) { current.steps.push(withContext({ action: 'upload', ...targetObj, files: args.slice(2).map(String) })); changed = true; }
+  } else if (op === 'captcha' && locators?.length && imageLocators?.length) {
+    current.steps.push(withContext({ action: 'captcha', locators, image: imageLocators }));
+    changed = true;
+  }
+
+  if (changed) {
+    if (!['open', 'navigate', 'goto'].includes(op) && current.steps.length > 0) current.start_url_inherited = false;
+    if (isWriteOperation(op, args, found)) current.write_ops += 1;
+    current.blocker = null;
+    current.actions = current.steps;
+    current.step_count = current.steps.length;
+    applyMeta(current, meta);
+    saveDraft(session, current, root);
+  }
+  return current.steps.length;
+  }, root);
+}
+
+function hasConfiguredCredentials(projectId, root = workspace()) {
+  if (!projectId) return secrets.names().length > 0;
+  try {
+    const auth = projects.auth(projectId, root);
+    if (auth?.ui_case || auth?.api_case || projects.credentials(projectId)?.length > 0) return true;
+    const cfg = projects.config(projectId, root);
+    const acc = projects.account_of(cfg, projects.environment_of(cfg, null, true), null, true, false);
+    if (acc && (acc.username || acc.password || acc.password_secret)) return true;
+  } catch { /* Fall back to global secrets check. */ }
+  return secrets.names().length > 0;
+}
+
+export function classifyEnvironmentBlocker(errorOrText, { op = '', projectId = null, pageUrl = '', statusCode = null, root = workspace() } = {}) {
+  const code = typeof errorOrText === 'object' && errorOrText ? String(errorOrText.code || '') : '';
+  if (['stale_ref', 'locator_not_found', 'assertion_failed', 'validation_error'].includes(code)) return null;
+  const msg = String(errorOrText?.message ?? errorOrText ?? '').trim();
+  const urlText = String(pageUrl || '').trim();
+  if (op === 'captcha' && (msg || !urlText) && /验证码|captcha|未能截取/i.test(msg)) {
+    return { category: 'captcha_failed', reason: msg.slice(0, 300) };
+  }
+  if (NON_BLOCKER_PATTERNS.test(msg)) return null;
+  if (urlText.startsWith('chrome-error:') || NETWORK_BLOCKER_PATTERNS.test(msg)
+    || (Number.isInteger(statusCode) && statusCode >= 500 && statusCode < 600)) {
+    return { category: 'network_or_5xx', reason: (msg || urlText || `HTTP ${statusCode}`).slice(0, 300) };
+  }
+  if (LAUNCH_BLOCKER_PATTERNS.test(msg)) return { category: 'browser_launch_failed', reason: msg.slice(0, 300) };
+  if ((statusCode === 401 || statusCode === 403 || AUTH_401_403_PATTERNS.test(msg)) && !hasConfiguredCredentials(projectId, root)) {
+    return { category: 'auth_missing_credentials', reason: (msg || `HTTP ${statusCode}`).slice(0, 300) };
+  }
+  return null;
+}
+
+export function recordBlocker(session, blocker, { root = workspace(), ...meta } = {}) {
+  if (!session || !isRecord(blocker)) return null;
+  return withNamedLock('browser-draft', safeSessionKey(session), () => {
+    const current = readDraft(session, { root });
+    current.blocker = { ...blocker, recorded_at: new Date().toISOString() };
+    applyMeta(current, meta);
+    saveDraft(session, current, root);
+    return current.blocker;
+  }, root);
+}
+
+export function resetAfterSubmit(session, { consumedSteps = null, nextStartUrl = '', root = workspace() } = {}) {
+  if (!session) return null;
+  return withNamedLock('browser-draft', safeSessionKey(session), () => {
+    const file = draftFile(session, root);
+    if (!existsSync(file)) return hydrateDraft(session);
+    const current = readDraft(session, { root });
+    const remaining = Number.isInteger(consumedSteps) && consumedSteps >= 0 && current.steps.length > consumedSteps
+      ? current.steps.slice(consumedSteps)
+      : [];
+    const remainingWrites = remaining.length > 0 ? Math.max(1, current.write_ops) : 0;
+    const preservedUrl = nextStartUrl || current.start_url || '';
+    Object.assign(current, {
+      start_url: preservedUrl,
+      start_url_inherited: Boolean(preservedUrl) && remaining.length === 0,
+      steps: remaining,
+      actions: remaining,
+      context: [],
+      step_count: remaining.length,
+      write_ops: remainingWrites,
+      blocker: null,
+      updated_at: new Date().toISOString(),
+    });
+    saveDraft(session, current, root);
+    return current;
+  }, root);
+}
+
+export function compileDraftSteps(draft, { startUrl = '', explicitAssertions = null } = {}) {
+  const effectiveStartUrl = String(startUrl || draft?.start_url || '').trim();
+  const rawSteps = Array.isArray(draft?.steps) ? draft.steps : (Array.isArray(draft?.actions) ? draft.actions : []);
+  const compacted = compactReplaySteps({ start_url: effectiveStartUrl, steps: rawSteps });
+  let tailStart = compacted.length;
+  while (tailStart > 0 && isRecord(compacted[tailStart - 1]) && Object.hasOwn(compacted[tailStart - 1], 'assertion')) tailStart -= 1;
+  const assertions = [...compacted.slice(tailStart), ...(Array.isArray(explicitAssertions) ? explicitAssertions : [])];
+  return { start_url: effectiveStartUrl, actions: compacted.slice(0, tailStart), assertions };
+}
+
+export function gateOfDraft(draft) {
+  const hydrated = hydrateDraft(draft?.session || '', draft);
+  if (hydrated.blocker) {
+    return { gate: 'BLOCKED', can_stop: true, write_ops: hydrated.write_ops, step_count: hydrated.steps.length, blocker: hydrated.blocker, session: hydrated.session };
+  }
+  if (hydrated.write_ops > 0) {
+    return { gate: 'PENDING_VERIFY', can_stop: false, write_ops: hydrated.write_ops, step_count: hydrated.steps.length, blocker: null, session: hydrated.session };
+  }
+  return { gate: 'READ_ONLY', can_stop: true, write_ops: 0, step_count: hydrated.steps.length, blocker: null, session: hydrated.session };
+}
+
+export function findDraftForHostSession(hostSessionId, { taskSessionId = null, projectId = null, root = workspace() } = {}) {
+  const hostId = String(hostSessionId || '').trim();
+  const taskId = String(taskSessionId || '').trim();
+  const projId = String(projectId || '').trim();
+  if (!hostId && !taskId) return null;
+  const folder = draftsDir(root);
+  if (!existsSync(folder)) return null;
+  const expectedDshSess = hostId ? `dsh-${createHash('sha256').update(JSON.stringify(hostId)).digest('hex').slice(0, 12)}` : '';
+  const candidates = [];
+  for (const name of readdirSync(folder)) {
+    if (!name.endsWith('.json')) continue;
+    let draft;
+    try { draft = hydrateDraft(name.slice(0, -5), JSON.parse(readFileSync(join(folder, name), 'utf8'))); } catch { continue; }
+    if (projId && draft.project_id && draft.project_id !== projId) continue;
+    const hostMatched = Boolean(hostId) && (draft.host_session_id === hostId || (!draft.host_session_id && draft.session === expectedDshSess));
+    const taskMatched = Boolean(taskId) && draft.task_session_id === taskId && (!hostId || !draft.host_session_id || draft.host_session_id === hostId);
+    if (!hostMatched && !taskMatched) continue;
+    const activeScore = (draft.write_ops > 0 || draft.blocker ? 4 : 0) + (draft.steps.length > 0 ? 2 : 0) + (taskId && draft.task_session_id === taskId ? 1 : 0);
+    candidates.push({ draft, activeScore, updatedAt: draft.updated_at || '' });
+  }
+  if (!candidates.length) return null;
+  candidates.sort((a, b) => b.activeScore - a.activeScore || b.updatedAt.localeCompare(a.updatedAt));
+  return candidates[0].draft;
+}
+
+export function clearDraftWritesForScope({ projectId = '', taskSessionId = '', root = workspace() } = {}) {
+  const folder = draftsDir(root);
+  if (!existsSync(folder) || (!projectId && !taskSessionId)) return 0;
+  let cleared = 0;
+  for (const name of readdirSync(folder)) {
+    if (!name.endsWith('.json')) continue;
+    const sess = name.slice(0, -5);
+    const draft = readDraft(sess, { root });
+    if (projectId && draft.project_id && draft.project_id !== projectId) continue;
+    if (taskSessionId && draft.task_session_id && draft.task_session_id !== taskSessionId) continue;
+    if (!draft.project_id && !draft.task_session_id) continue;
+    if (draft.write_ops > 0) {
+      resetAfterSubmit(sess, { root });
+      cleared += 1;
+    }
+  }
+  return cleared;
+}
+
+export function recordCaptchaStep(session, {
+  target = '', targetLocators = null, image = '', imageLocators = null, projectId = '', root = workspace(), ...meta
+} = {}) {
+  if (!session) return 0;
+  return withNamedLock('browser-draft', safeSessionKey(session), () => {
+    const current = readDraft(session, { root });
+    if (projectId && !current.project_id) current.project_id = projectId;
+    const fieldTarget = normalizeStepTarget(target, targetLocators, current.refs);
+    const imgTarget = normalizeStepTarget(image, imageLocators, current.refs);
+    if (!fieldTarget?.locators?.length || !imgTarget?.locators?.length) return current.steps.length;
+    current.steps.push({ action: 'captcha', locators: fieldTarget.locators, image: imgTarget.locators });
+    current.write_ops += 1;
+    current.blocker = null;
+    current.actions = current.steps;
+    current.step_count = current.steps.length;
+    applyMeta(current, { projectId, ...meta });
+    saveDraft(session, current, root);
+    return current.steps.length;
+  }, root);
+}
+
+function draftSiteKey(url) {
+  if (typeof url !== 'string' || !/^https?:\/\//i.test(url.trim())) return '';
+  try { return new URL(url.trim()).host.toLowerCase().replace(/^www\./, ''); } catch { return ''; }
+}
+
+export function clearProjectDrafts(projectId, { sites = [], session = '', root = workspace() } = {}) {
+  const dir = draftsDir(root);
+  if (!existsSync(dir)) return 0;
+  const wantedSites = new Set((sites || []).map((s) => String(s || '').toLowerCase().replace(/^www\./, '')).filter(Boolean));
+  const safeSess = session ? String(session).replace(SAFE_SESSION, '_') : '';
+  let cleared = 0;
+  try {
+    for (const name of readdirSync(dir)) {
+      if (!name.endsWith('.json') || name.endsWith('.tmp')) continue;
+      const key = name.slice(0, -5);
+      const draft = readDraft(key, { root });
+      const site = draftSiteKey(draft.last_url || draft.start_url);
+      const matched = Boolean(projectId && draft.project_id === projectId)
+        || Boolean(safeSess && (key === safeSess || draft.session === session))
+        || Boolean(site && wantedSites.has(site));
+      if (!matched) continue;
+      const hadSteps = draft.steps.length > 0;
+      clearDraft(draft.session || key, { keepContext: true, projectId: projectId || '', root });
+      if (hadSteps) cleared += 1;
+    }
+  } catch { /* Ignore transient errors while resetting exploratory drafts. */ }
+  return cleared;
+}

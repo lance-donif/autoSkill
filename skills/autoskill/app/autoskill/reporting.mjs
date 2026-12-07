@@ -1,0 +1,686 @@
+// Excel workbook and Markdown summary for a project: its cases and what the latest replay of each showed.
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import * as caseFolders from './case-folders.mjs';
+import * as dataRefs from './data-refs.mjs';
+import { now, rows as queryRows } from './database.mjs';
+import { fsyncFile, isRecord } from './files.mjs';
+import { withProjectLock } from './locking.mjs';
+import { expandHome, localPath, withWorkspace, workspace } from './paths.mjs';
+import * as projects from './projects.mjs';
+import * as ir from './replay/ir.mjs';
+import * as taskReportData from './task-report-data.mjs';
+import * as taskWorkbook from './task-workbook.mjs';
+import * as taskWorkbookData from './task-workbook-data.mjs';
+import * as workbookOverview from './workbook-overview.mjs';
+import { caseSkill } from './workspace-settings.mjs';
+import { Alignment, Font, PatternFill, Workbook, loadWorkbook, sameWorkbook, stableWorkbook } from './xlsx.mjs';
+
+export const STATUS = Object.freeze({ NotRun: '未执行', Pass: '通过', Fail: '失败' });
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional ASCII control-character sanitization
+export const BAD_CHARS = /[\x00-\x08\x0b\x0c\x0e-\x1f]/g;
+
+export function latestResults(projectId, root = workspace()) {
+  const rows = queryRows(
+    'SELECT r.* FROM results r JOIN runs u ON u.id = r.run_id WHERE r.project_id = ? AND r.prerequisite = 0 '
+      + "AND u.trigger != 'login' AND u.family != 'load' AND r.id IN (SELECT MAX(x.id) FROM results x JOIN runs xu ON xu.id = x.run_id "
+      + "WHERE x.project_id = ? AND x.prerequisite = 0 AND xu.trigger != 'login' AND xu.family != 'load' GROUP BY x.case_id)",
+    [projectId, projectId],
+    root,
+  );
+  return Object.fromEntries(rows.map((row) => [row.case_id, row]));
+}
+
+function cleanText(value) {
+  if (value === null || value === undefined) return '';
+  const text = typeof value === 'string' ? value : JSON.stringify(value);
+  return text.replace(BAD_CHARS, '').slice(0, 32000);
+}
+
+function buildProjectRows(projectId, root = workspace()) {
+  const results = latestResults(projectId, root);
+  const out = [];
+  for (const c of projects.cases(projectId, { root })) {
+    const result = results[c.id] ?? null;
+    const item = taskReportData.currentCaseItem(projectId, c, result, { root });
+    const status = taskReportData.caseVerdict(item);
+    let steps;
+    let checks;
+    if (c.kind === 'ui') {
+      const automation = c.extensions?.automation || {};
+      steps = [`打开 ${String(automation.start_url ?? '')}`, ...(automation.actions || []).map((s) => s.name || ir.describe(s))];
+      checks = (automation.assertions || []).map((s) => s.name || ir.describe(s));
+    } else {
+      steps = [`${c.method} ${c.path}`];
+      const rules = c.assertions || {};
+      checks = 'status' in rules ? [`状态码 ${rules.status}`] : [];
+      for (const [k, v] of Object.entries(rules.json_equals || {})) {
+        checks.push(`${k} = ${JSON.stringify(v)}`);
+      }
+      if ('schema' in rules) checks.push('响应结构与录制时一致');
+    }
+    out.push({
+      id: c.id,
+      kind: c.kind === 'ui' ? '页面' : '接口',
+      module: c.module,
+      title: c.title,
+      priority: c.priority,
+      depends: projects.dependsOn(c).join('、'),
+      steps: steps.map((s, i) => `${i + 1}. ${s}`).join('\n'),
+      checks: checks.join('\n'),
+      status,
+      status_text: STATUS[status],
+      reason: item.note || (result ? result.reason : '') || '',
+      engine: result ? result.engine : '',
+      ran_at: result ? result.started_at : '',
+      ms: result ? result.duration_ms : '',
+    });
+  }
+  return out;
+}
+
+export const COLUMNS = [
+  ['id', '用例编号', 14],
+  ['kind', '类型', 8],
+  ['module', '模块', 14],
+  ['title', '用例标题', 30],
+  ['priority', '优先级', 8],
+  ['depends', '前置用例', 16],
+  ['steps', '回放步骤', 52],
+  ['checks', '断言', 44],
+  ['status_text', '最近结果', 14],
+  ['reason', '失败或阻塞原因', 44],
+  ['engine', '回放引擎', 12],
+  ['ran_at', '最近执行时间', 24],
+  ['ms', '耗时(ms)', 10],
+];
+
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+function localTimestampStamp() {
+  const d = new Date();
+  const ms = String(d.getMilliseconds()).padStart(3, '0') + '000';
+  return `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}-${ms}-${randomUUID().replaceAll('-', '').slice(0, 6)}`;
+}
+
+function localDisplayTime() {
+  const d = new Date();
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+function readPlanWorkbook(xlsx, projectId, { requireMatchingMeta = false } = {}) {
+  if (!existsSync(xlsx)) return null;
+  const book = loadWorkbook(xlsx);
+  try {
+    if (requireMatchingMeta) {
+      const meta = book.has('信息') ? book.getSheet('信息') : null;
+      const metaProject = meta ? String(meta.cell(1, 2).value ?? '').trim() : '';
+      if (metaProject !== projectId) return null;
+    }
+    const sheet = book.worksheets[0];
+    if (!sheet) return null;
+    let idCol = null;
+    let statusCol = null;
+    for (const cell of sheet.row(1)) {
+      const label = String(cell.value ?? '').trim();
+      if (label === '用例编号' || label === '编号' || label === '用例ID') idCol = cell.column;
+      if (label === '执行结果' || label === '结果' || label === '是否通过') statusCol = cell.column;
+    }
+    if (!idCol || !statusCol) return null;
+    const remaining = [];
+    for (let r = 2; r <= sheet.max_row; r += 1) {
+      const id = String(sheet.cell(r, idCol).value ?? '').trim();
+      if (!id) continue;
+      const status = String(sheet.cell(r, statusCol).value ?? '').trim() || STATUS.NotRun;
+      if (status === STATUS.NotRun) remaining.push(id);
+    }
+    return { unexecuted_ids: remaining };
+  } finally {
+    book.close();
+  }
+}
+
+function readRegisteredPlanStatus(projectId, root) {
+  const candidates = [];
+  const byProjectFile = join(localPath(root), 'case-plans', 'by-project.json');
+  if (existsSync(byProjectFile)) {
+    try {
+      const map = JSON.parse(readFileSync(byProjectFile, 'utf8'));
+      const entry = isRecord(map) ? map[projectId] : null;
+      if (entry?.folder) {
+        candidates.push({ xlsx: join(String(entry.folder), 'cases.xlsx'), requireMatchingMeta: true });
+      }
+    } catch {
+      // Ignore unreadable index file.
+    }
+  }
+  const regFile = join(localPath(root), 'case-plans', 'registered.json');
+  if (existsSync(regFile)) {
+    try {
+      const entries = JSON.parse(readFileSync(regFile, 'utf8'));
+      if (Array.isArray(entries)) {
+        for (const entry of [...entries].reverse()) {
+          if (entry?.project_id !== projectId || !entry.folder) continue;
+          let folder;
+          try {
+            folder = dataRefs.resolve(entry.folder, root);
+          } catch {
+            folder = expandHome(String(entry.folder));
+          }
+          candidates.push({ xlsx: join(folder, 'cases.xlsx'), requireMatchingMeta: false });
+        }
+      }
+    } catch {
+      // Ignore unreadable plan registry files.
+    }
+  }
+  const designPlansDir = join(projects.path(projectId, root), 'testcases', 'design-plans');
+  if (existsSync(designPlansDir)) {
+    try {
+      const dirs = readdirSync(designPlansDir, { withFileTypes: true })
+        .filter((d) => d.isDirectory())
+        .map((d) => {
+          const xlsx = join(designPlansDir, d.name, 'cases.xlsx');
+          return existsSync(xlsx) ? { xlsx, mtime: statSync(xlsx).mtimeMs } : null;
+        })
+        .filter(Boolean)
+        .sort((a, b) => b.mtime - a.mtime);
+      for (const item of dirs) {
+        candidates.push({ xlsx: item.xlsx, requireMatchingMeta: false });
+      }
+    } catch {
+      // Ignore unreadable design-plans directory.
+    }
+  }
+  candidates.push({ xlsx: join(caseSkill(root), 'cases.xlsx'), requireMatchingMeta: true });
+  for (const item of candidates) {
+    try {
+      const parsed = readPlanWorkbook(item.xlsx, projectId, { requireMatchingMeta: item.requireMatchingMeta });
+      if (parsed) return parsed;
+    } catch {
+      // Try next plan workbook candidate.
+    }
+  }
+  return null;
+}
+
+export function build(projectId, out = null, { root = workspace(), allowPartial = false } = {}) {
+  return withWorkspace(root, () => withProjectLock(projectId, () => buildInternal(projectId, out, root, { allowPartial }), root));
+}
+
+function buildInternal(projectId, out, root, { allowPartial = false } = {}) {
+  const info = projects.get(projectId, { root });
+  const activeCases = projects.cases(projectId, { root });
+  const replayableCount = activeCases.filter((c) => ir.is_replayable(c)).length;
+  if (!allowPartial && replayableCount === 0) {
+    throw new Error(
+      `项目 ${projectId} 当前用例库中没有可回放用例，拒绝生成报告；`
+      + '请先通过 case submit --wait 或 record stop --wait 完成回放并入库（确需导出空报告请传 --allow-partial）',
+    );
+  }
+  if (!allowPartial) {
+    const planState = readRegisteredPlanStatus(projectId, root);
+    if (planState && planState.unexecuted_ids.length > 0) {
+      const sample = planState.unexecuted_ids.slice(0, 12).join('、');
+      const suffix = planState.unexecuted_ids.length > 12 ? ` 等共 ${planState.unexecuted_ids.length} 条` : '';
+      throw new Error(
+        `设计表仍有 ${planState.unexecuted_ids.length} 条未执行用例，拒绝提前生成终版报告：${sample}${suffix}。`
+        + '请继续执行剩余计划用例（或用 plan mark 登记原因），确需部分归档请传 --allow-partial',
+      );
+    }
+  }
+  const rows = buildProjectRows(projectId, root);
+  const stamp = localTimestampStamp();
+  const folder = out ? String(out) : join(projects.path(projectId, root), 'reports', 'project-summary');
+  mkdirSync(folder, { recursive: true });
+  const counts = {};
+  for (const key of Object.keys(STATUS)) {
+    counts[key] = rows.filter((r) => r.status === key).length;
+  }
+  const judged = counts.Pass + counts.Fail;
+  const functional = exportCases(projectId, projects.cases(projectId, { root }).map((c) => c.id), { root });
+  const xlsx = join(folder, `${projectId}-测试报告-${stamp}.xlsx`);
+  renameSync(functional.excel, xlsx);
+
+  const mdCell = (val) => String(val).replaceAll('|', '\\|').replaceAll('\n', ' ');
+  const md = [
+    `# ${info.name} 测试报告`,
+    '',
+    `- 被测地址：${info.base_url}`,
+    `- 生成时间：${localDisplayTime()}`,
+    `- 用例 ${rows.length} 条：通过 ${counts.Pass}，失败 ${counts.Fail}，未执行 ${counts.NotRun}`,
+    judged
+      ? `- 通过率：${((counts.Pass / judged) * 100).toFixed(1)}%（通过 ÷（通过 + 失败），未执行不计入）`
+      : '- 通过率：—（还没有可判定的结果）',
+    '',
+    '| 用例 | 类型 | 标题 | 最近结果 | 原因 |',
+    '| --- | --- | --- | --- | --- |',
+  ];
+  for (const r of rows) {
+    md.push(`| ${r.id} | ${r.kind} | ${mdCell(r.title)} | ${r.status_text} | ${mdCell(r.reason)} |`);
+  }
+  const markdown = join(folder, `${projectId}-测试报告-${stamp}.md`);
+  writeFileSync(markdown, `${md.join('\n')}\n`, 'utf8');
+  return {
+    excel: xlsx,
+    markdown,
+    cases: rows.length,
+    passed: counts.Pass,
+    failed: counts.Fail,
+    not_run: counts.NotRun,
+    pass_rate: judged ? Math.round((counts.Pass / judged) * 10000) / 10000 : null,
+    template_id: taskWorkbook.TEMPLATE_ID,
+    validation: functional.validation,
+  };
+}
+
+export function _definition_fields(caseObj) {
+  const kind = caseObj.kind || 'unknown';
+  let steps;
+  let checks;
+  if (kind === 'ui') {
+    const automation = caseObj.extensions?.automation || {};
+    const actions = automation.actions || [];
+    steps = [`打开 ${String(automation.start_url ?? '')}`, ...actions.map((step) => step.name || ir.describe(step))];
+    checks = [...actions, ...(automation.assertions || [])]
+      .filter((step) => 'assertion' in step)
+      .map((step) => step.name || ir.describe(step));
+  } else if (kind === 'api') {
+    steps = [`${String(caseObj.method ?? '')} ${String(caseObj.path ?? '')}`];
+    checks = [JSON.stringify(caseObj.assertions || {})];
+  } else if (kind === 'scenario') {
+    const rawSteps = caseObj.steps ?? [];
+    steps = typeof rawSteps === 'string' ? rawSteps.split(/\r?\n/) : rawSteps;
+    const expected = caseObj.expected ?? '';
+    checks = Array.isArray(expected) ? expected : [expected];
+  } else {
+    steps = (caseObj.turns || []).map((turn) => String(turn.question ?? ''));
+    checks = [JSON.stringify(caseObj.assertions || [])];
+  }
+  const kindLabels = { ui: '页面', api: '接口', native: '原生/对话', scenario: '设计场景' };
+  return {
+    id: caseObj.id,
+    kind: kindLabels[kind] ?? '输入不可用',
+    title: caseObj.title ?? caseObj.id,
+    module: caseObj.module ?? '',
+    priority: caseObj.priority ?? '',
+    depends: projects.dependsOn(caseObj).join('、'),
+    steps: steps.map((step, i) => `${i + 1}. ${step}`).join('\n'),
+    checks: checks.join('\n'),
+  };
+}
+
+function taskRow(item) {
+  const result = item.result || {};
+  const detail = result.detail || {};
+  let status = taskReportData.observationVerdict(item);
+  let note = item.note || '';
+  if (result.status === 'Pass' && !item.evidence_valid) note += ' 缺少有效执行证据。';
+  const historical = item.historical_result || {};
+  if (historical.business_status === 'Fail' || historical.status === 'Fail') {
+    status = 'Fail';
+    note += ' 保留历史失败摘要；原始执行证据已删除。';
+  }
+  if (item.recording_result) {
+    note += ` 录制观察：${JSON.stringify(item.recording_result)}`;
+  }
+  const fields = _definition_fields(item.definition);
+  let business = detail.business_status ?? 'Unverified';
+  if (!item.evidence_valid && business !== 'Fail') business = 'Unverified';
+  const reasonParts = [result.reason ?? '', note].filter(Boolean);
+  const actualVal = result.actual ?? '';
+  return {
+    ...fields,
+    status,
+    status_text: STATUS[status] ?? String(status),
+    reason: reasonParts.join('\n'),
+    engine: result.engine ?? '',
+    ran_at: result.started_at ?? '',
+    ms: result.duration_ms ?? '',
+    run_id: item.run_id ?? '',
+    business,
+    scenarios: (item.scenario_ids || []).join('、'),
+    round: item.validation_round ?? '',
+    actual: actualVal || JSON.stringify(detail.assertions || []),
+  };
+}
+
+export function _append_cells(sheet, values, longText) {
+  const clean = [];
+  const extended = [];
+  values.forEach((original, idx) => {
+    const index = idx + 1;
+    let value = Array.isArray(original) || isRecord(original) ? JSON.stringify(original) : original;
+    if (typeof value === 'string') {
+      value = value.replace(BAD_CHARS, '');
+      if (value.length > 32000) {
+        extended.push([index, value]);
+        value = '';
+      }
+    }
+    clean.push(value);
+  });
+  sheet.append(clean);
+  for (const [index, value] of extended) {
+    const reference = `${sheet.title}!R${sheet.max_row}C${index}`;
+    taskWorkbookData.textFragments(value).forEach((fragment, part) => {
+      longText.push([reference, part + 1, fragment]);
+    });
+    const c = sheet.cell(sheet.max_row, index, `全文见「长文本」：${reference}\n${value.slice(0, 1000)}`);
+    c.data_type = 's';
+    c.literalString = true;
+  }
+  for (const cell of sheet.row(sheet.max_row)) {
+    if (typeof cell.value === 'string') {
+      cell.data_type = 's';
+      cell.literalString = true;
+    }
+  }
+}
+
+function tableValues(sheet, row, columns, longText) {
+  const values = [];
+  const identityKeys = new Set(['id', 'case_id', 'run_id', 'display', 'original', 'version', 'ref', 'part']);
+  columns.forEach(([key, _label, width], idx) => {
+    const index = idx + 1;
+    const original = row[key] ?? '';
+    let value = Array.isArray(original) || isRecord(original) ? JSON.stringify(original) : original;
+    if (typeof value === 'string' && !identityKeys.has(key) && taskWorkbookData.displayLines(value, width) > 20) {
+      const reference = `${sheet.title}!R${sheet.max_row + 1}C${index}`;
+      taskWorkbookData.textFragments(value).forEach((fragment, part) => {
+        longText.push([reference, part + 1, fragment]);
+      });
+      value = `${value.slice(0, 160)}\n全文见「长文本」：${reference}`;
+    }
+    values.push(value);
+  });
+  return values;
+}
+
+export function _table(book, title, columns, rows, longText) {
+  const sheet = book.create_sheet(title);
+  _append_cells(sheet, columns.map(([, label]) => label), longText);
+  for (const row of rows) {
+    _append_cells(sheet, tableValues(sheet, row, columns, longText), longText);
+  }
+  columns.forEach(([, , width], idx) => {
+    const cell = sheet.cell(1, idx + 1);
+    cell.font = new Font({ name: '宋体', size: 11, color: 'FFFFFF', bold: true });
+    cell.fill = new PatternFill('solid', '1C5CAB');
+    sheet.column_dimensions[cell.column_letter].width = width;
+  });
+  const align = new Alignment({ vertical: 'top', wrap_text: true });
+  const bodyFont = new Font({ name: '宋体', size: 11 });
+  for (let r = 1; r <= sheet.max_row; r += 1) {
+    let height = 1;
+    for (const cell of sheet.row(r)) {
+      if (cell.row > 1) cell.font = bodyFont;
+      cell.alignment = align;
+      height = Math.max(height, taskWorkbookData.displayLines(String(cell.value ?? ''), columns[cell.column - 1][2]));
+    }
+    sheet.row_dimensions[r].height = Math.min(409, Math.max(28, height * 16 + 8));
+  }
+  sheet.freeze_panes = 'B2';
+  sheet.auto_filter.ref = sheet.dimensions;
+  return sheet;
+}
+
+function turnRows(snapshot) {
+  const rows = [];
+  for (const result of snapshot.results || []) {
+    for (const turn of result.detail?.turns || []) {
+      rows.push({
+        case_id: result.case_id,
+        run_id: result.run_id,
+        turn: turn.turn,
+        question: turn.question,
+        answer: turn.answer,
+        status: STATUS[turn.status] ?? turn.status,
+        business: turn.business_status,
+        checks: turn.assertions || [],
+        performance: turn.performance_assertions || [],
+        timings: turn.timings || {},
+        judgement: turn.judgement,
+        reason: turn.reason || '',
+      });
+    }
+  }
+  return rows;
+}
+
+function addTaskSheets(book, snapshot, rows, longText) {
+  const columns = [
+    ...COLUMNS.map(([key, label, width]) => [key, key === 'status_text' ? '本次结果' : label, width]),
+    ['run_id', '运行标识', 26],
+    ['business', '业务判断', 16],
+    ['round', '验证轮次', 10],
+    ['scenarios', '关联场景', 24],
+    ['actual', '实际结果', 48],
+  ];
+  _table(book, '用例与结果', columns, rows, longText);
+
+  const rowKey = (row) => `${row.run_id ?? ''}\0${row.case_id ?? ''}\0${row.id ?? ''}`;
+  const byResult = new Map();
+  for (const item of snapshot.cases || []) {
+    if (item.result) byResult.set(rowKey(item.result), item);
+  }
+  const details = (snapshot.results || []).map((result) => {
+    const item = byResult.get(rowKey(result)) ?? { result, evidence_valid: Boolean(result.evidence_valid) };
+    return { ...result, status: STATUS[taskReportData.observationVerdict(item)] };
+  });
+  _table(book, '执行明细', [
+    ['run_id', '运行标识', 26],
+    ['case_id', '用例编号', 24],
+    ['prerequisite', '自动前置', 10],
+    ['status', '执行结果', 14],
+    ['reason', '原因', 42],
+    ['detail', '原始结果与证据引用', 90],
+  ], details, longText);
+
+  const turns = turnRows(snapshot);
+  if (turns.length) {
+    _table(book, '多轮对话', [
+      ['case_id', '所属用例', 24],
+      ['run_id', '运行标识', 26],
+      ['turn', '轮次', 8],
+      ['question', '提问', 42],
+      ['answer', '实际回答', 55],
+      ['status', '结果', 14],
+      ['business', '业务判断', 16],
+      ['checks', '独立预期与断言', 60],
+      ['performance', '性能断言', 38],
+      ['timings', '响应时延', 38],
+      ['judgement', '独立语义判断', 60],
+      ['reason', '原因', 42],
+    ], turns, longText);
+  }
+
+  const facts = Object.entries(snapshot.sources || {}).map(([key, value]) => ({ key, value }));
+  for (const item of snapshot.cases || []) {
+    facts.push({ key: `用例定义：${item.definition.id}`, value: item.definition });
+  }
+  _table(book, '来源与冻结定义', [
+    ['key', '来源', 32],
+    ['value', '内容或证据引用', 110],
+  ], facts, longText);
+}
+
+export function _same_workbook(first, second) {
+  return sameWorkbook(String(first), String(second));
+}
+
+export function _stable_workbook(file) {
+  stableWorkbook(String(file));
+}
+
+export function reportStage(name, callback) {
+  try {
+    return callback();
+  } catch (error) {
+    if (error && typeof error === 'object' && !('report_stage' in error)) {
+      error.report_stage = name;
+    }
+    throw error;
+  }
+}
+
+export function _verify_task_workbook(file, expected, functional) {
+  const check = loadWorkbook(String(file));
+  try {
+    const sheet = check.getSheet('用例与结果');
+    const actual = [];
+    for (const row of sheet.iter_rows({ min_row: 2, max_col: 1, values_only: true })) {
+      actual.push(row[0]);
+    }
+    const expIds = expected.map((r) => r.id);
+    if (actual.length !== expIds.length || actual.some((v, i) => v !== expIds[i])) {
+      throw new Error('生成后的 Excel 用例范围核验失败，未交付文件');
+    }
+    return { ...taskWorkbook.verify(check, functional), execution_rows: actual.length };
+  } finally {
+    check.close();
+  }
+}
+
+export function writeTask(snapshot, destination) {
+  const dest = String(destination);
+  const book = new Workbook();
+  book.remove(book.active);
+  const longText = [];
+  const rows = (snapshot.cases || []).map((item) => taskRow(item));
+  const functional = taskWorkbook.render(book, snapshot, _append_cells, _table, longText);
+  workbookOverview.render(book, snapshot, functional);
+  const summary = taskReportData.taskSummary(snapshot);
+  const overviewEntries = [
+    ['任务类型', snapshot.kind],
+    ['任务标识', snapshot.task_id],
+    ['项目', snapshot.project?.name],
+    ['任务标题', snapshot.title],
+    ['任务状态', snapshot.status],
+    ['渲染模板', taskWorkbook.TEMPLATE_ID],
+    ['执行观察行数', summary.execution_rows],
+    ['冻结用例定义数', summary.cases],
+    ['通过', summary.counts.Pass],
+    ['失败', summary.counts.Fail],
+    ['未执行', summary.counts.NotRun],
+    ['范围与说明', snapshot.notes],
+    ['任务元数据', snapshot.metadata],
+    ['统计口径', '仅本任务冻结范围。主表每个原始用例及冻结定义一行；各轮/重试在明细保留，曾经失败不会被后续通过覆盖。多轮对话属于同一用例。'],
+  ].map(([key, value]) => ({ key, value }));
+  _table(book, '任务概览', [['key', '项目', 24], ['value', '内容', 100]], overviewEntries, longText);
+  addTaskSheets(book, snapshot, rows, longText);
+  if (longText.length) {
+    _table(
+      book,
+      '长文本',
+      [['ref', '原单元格', 38], ['part', '片段顺序', 12], ['text', '全文片段', 110]],
+      longText.map(([ref, part, text]) => ({ ref, part, text })),
+      [],
+    );
+  }
+  const temporary = join(dirname(dest), `.${basename(dest)}.${randomUUID().replaceAll('-', '')}.tmp`);
+  let validation;
+  try {
+    reportStage('workbook_write', () => {
+      mkdirSync(dirname(dest), { recursive: true });
+      book.save(temporary, { deterministic: true });
+    });
+    reportStage('workbook_sync', () => {
+      fsyncFile(temporary);
+    });
+    validation = reportStage('workbook_validate', () => _verify_task_workbook(temporary, rows, functional));
+    reportStage('workbook_replace', () => {
+      if (!_same_workbook(temporary, dest)) {
+        renameSync(temporary, dest);
+      }
+    });
+  } finally {
+    book.close();
+    try { unlinkSync(temporary); } catch { /* ignore */ }
+  }
+  return {
+    renderer: taskWorkbook.TEMPLATE_ID,
+    template_id: taskWorkbook.TEMPLATE_ID,
+    cases: functional.length,
+    execution_rows: rows.length,
+    validation: { workbook_readable: true, ...validation },
+  };
+}
+
+function exportPaths(project, caseIds, organization) {
+  const nodes = new Map((organization.folders || []).map((f) => [f.id, f]));
+  const display = {};
+  for (const identity of caseIds) {
+    if (!Object.hasOwn(organization.assignments || {}, identity)) {
+      throw new Error('导出范围的文件夹归属已变化，请刷新后重试');
+    }
+    let folderId = organization.assignments[identity];
+    const names = [];
+    const visited = new Set();
+    while (folderId !== null && folderId !== undefined) {
+      if (visited.has(folderId) || !nodes.has(folderId)) {
+        throw new Error('导出的文件夹结构无效，请刷新后重试');
+      }
+      visited.add(folderId);
+      const node = nodes.get(folderId);
+      names.push(node.name);
+      folderId = node.parent_id;
+    }
+    display[identity] = names.length ? [project.name, ...names.reverse()] : [project.name, '【项目根目录用例】'];
+  }
+  return display;
+}
+
+export function exportCases(projectId, caseIds, { organization = null, root = workspace() } = {}) {
+  return withProjectLock(projectId, () => {
+    const definitions = Object.fromEntries(projects.cases(projectId, { root }).map((c) => [c.id, c]));
+    const selected = [...new Set(caseIds)];
+    if (selected.some((id) => !Object.hasOwn(definitions, id))) {
+      throw new Error('导出范围包含已删除或归档的用例，请刷新后重试');
+    }
+    const latest = latestResults(projectId, root);
+    const items = [];
+    const results = [];
+    const runIds = [];
+    for (const identity of selected) {
+      const c = definitions[identity];
+      const item = taskReportData.currentCaseItem(projectId, c, latest[identity] ?? null, { root });
+      items.push(item);
+      if (item.result) results.push(item.result);
+      if (item.run_id) runIds.push(item.run_id);
+    }
+    const info = projects.get(projectId, { root });
+    const folderExport = organization !== null;
+    const org = folderExport ? organization : caseFolders.listFolders(projectId);
+    const displayPaths = exportPaths(info, selected, org);
+    const identity = `export-${randomUUID().replaceAll('-', '')}`;
+    const snapshot = {
+      schema: 1,
+      kind: 'project_export',
+      task_id: identity,
+      project_id: projectId,
+      project: { id: info.id, name: info.name, base_url: info.base_url },
+      title: folderExport ? '按文件夹导出测试用例' : '项目测试用例导出',
+      status: 'Exported',
+      session_id: '',
+      run_ids: [...new Set(runIds)],
+      cases: items,
+      results,
+      sources: { organization: org, report_business_paths: displayPaths },
+      notes: ['仅导出所选范围的当前用例定义；包含从未执行的用例，不自动加入范围外的依赖，也不重新执行测试。'],
+      metadata: { case_ids: selected, organization: org || {}, generated_at: now() },
+    };
+    const destination = join(projects.path(projectId, root), 'reports', `${identity}.xlsx`);
+    const receipt = writeTask(snapshot, destination);
+    return { ...receipt, excel: destination, case_ids: selected };
+  }, root);
+}
+
+export const latest_results = latestResults;
+export const write_task = writeTask;
+export const export_cases = exportCases;
+export const report_stage = reportStage;
+export const _text = cleanText;

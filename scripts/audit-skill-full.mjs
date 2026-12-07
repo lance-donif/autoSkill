@@ -1,0 +1,197 @@
+// Ultra-fast whole-skill audit: static, orthogonal settings, CLI linkage, viewport, DB perf, and unit tests.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import * as browserConfig from '../skills/autoskill/app/autoskill/browser-config.mjs';
+import * as database from '../skills/autoskill/app/autoskill/database.mjs';
+import * as plan from '../skills/autoskill/app/autoskill/plan.mjs';
+import * as projects from '../skills/autoskill/app/autoskill/projects.mjs';
+import * as taskContext from '../skills/autoskill/app/autoskill/task-context.mjs';
+import * as workspaceSettings from '../skills/autoskill/app/autoskill/workspace-settings.mjs';
+import { auditOrthogonalMatrix, auditStaticAst } from './audit-settings-orthogonal.mjs';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+async function section(name, fn) {
+  const t0 = performance.now();
+  try {
+    const detail = await fn();
+    return { name, ok: true, ms: performance.now() - t0, detail };
+  } catch (error) {
+    return { name, ok: false, ms: performance.now() - t0, detail: `${error?.name || 'Error'}: ${error?.message ?? error}` };
+  }
+}
+
+function checkViewportAndBrowserDefaults() {
+  const sessSrc = readFileSync(join(ROOT, 'skills/autoskill/app/autoskill/recorder/session.mjs'), 'utf8');
+  const drvSrc = readFileSync(join(ROOT, 'skills/autoskill/app/autoskill/replay/playwright-driver.mjs'), 'utf8');
+  const bcfgSrc = readFileSync(join(ROOT, 'skills/autoskill/app/autoskill/browser-config.mjs'), 'utf8');
+  assert.ok(sessSrc.includes("'set', 'viewport', '1920', '1080'") || sessSrc.includes('"set", "viewport", "1920", "1080"'),
+    'Recorder does not enforce 1920x1080 viewport');
+  assert.ok(drvSrc.includes('viewport: { width: 1920, height: 1080 }'), 'Playwright driver missing 1920x1080 viewport');
+  assert.ok(!drvSrc.includes('no_viewport'), 'Playwright driver still bypasses 1080p in headed mode');
+  assert.ok(bcfgSrc.includes('msedge.exe') && bcfgSrc.includes('chrome.exe'), 'Built-in Windows Chrome/Edge detection missing');
+
+  const keys = ['AUTOSKILL_WORKSPACE', 'AUTOSKILL_BROWSER', 'AUTOSKILL_CHROMIUM', 'AUTOSKILL_HEADED'];
+  const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  const td = mkdtempSync(join(tmpdir(), 'autoskill-audit-vp-'));
+  try {
+    process.env.AUTOSKILL_WORKSPACE = td;
+    delete process.env.AUTOSKILL_BROWSER;
+    delete process.env.AUTOSKILL_CHROMIUM;
+    delete process.env.AUTOSKILL_HEADED;
+    assert.equal(browserConfig.browserMode(), 'bundled');
+    assert.equal(browserConfig.headed(), true);
+    workspaceSettings.saveSettings({ browser: 'system', dashboard: { headed: false } }, td);
+    assert.equal(browserConfig.browserMode(), 'system');
+    assert.equal(browserConfig.headed(), false);
+    workspaceSettings.saveSettings({ browser: 'bundled', dashboard: { headed: true } }, td);
+    assert.equal(browserConfig.browserMode(), 'bundled');
+    assert.equal(browserConfig.headed(), true);
+  } finally {
+    for (const k of keys) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+    rmSync(td, { recursive: true, force: true });
+  }
+  return '1920x1080 enforced in recorder+replay; bundled default & system/headed persistence OK';
+}
+
+function checkRealCliPlanAndQaLinkage() {
+  const oldWs = process.env.AUTOSKILL_WORKSPACE;
+  const oldCaseSkill = process.env.AUTOSKILL_CASE_SKILL;
+  const td = mkdtempSync(join(tmpdir(), 'autoskill-audit-plan-'));
+  try {
+    process.env.AUTOSKILL_WORKSPACE = td;
+    process.env.AUTOSKILL_CASE_SKILL = join(td, 'designs');
+    database.init(td);
+    return taskContext.withSession('audit-sess', () => {
+      const proj = projects.createProject('AuditSite', 'https://docs.example.invalid', '', null, td);
+      const pid = proj.id;
+      const planFile = join(td, 'cases.json');
+      writeFileSync(planFile, JSON.stringify([
+        { id: 'TC-001', module: 'RAG', title: 'Open RAG flow', steps: 'Open and verify', expected: 'Flow visible' },
+      ]), 'utf8');
+      const written = plan.write(pid, planFile);
+      assert.ok(written.task_id && written.delivery_excel);
+      const config = projects.config(pid, td);
+      const activeEnv = projects.environment_of(config) || {};
+      assert.equal(activeEnv.id || 'default', 'default');
+      assert.equal(browserConfig.headed() === true || browserConfig.headed() === false, true);
+      return 'project create -> plan write -> config/environment linkage verified';
+    });
+  } finally {
+    if (oldWs === undefined) delete process.env.AUTOSKILL_WORKSPACE;
+    else process.env.AUTOSKILL_WORKSPACE = oldWs;
+    if (oldCaseSkill === undefined) delete process.env.AUTOSKILL_CASE_SKILL;
+    else process.env.AUTOSKILL_CASE_SKILL = oldCaseSkill;
+    rmSync(td, { recursive: true, force: true });
+  }
+}
+
+function checkDbScaleLatency() {
+  const oldWs = process.env.AUTOSKILL_WORKSPACE;
+  const td = mkdtempSync(join(tmpdir(), 'autoskill-audit-scale-'));
+  try {
+    process.env.AUTOSKILL_WORKSPACE = td;
+    database.init(td);
+    database.withConnection((conn) => {
+      const stmt = conn.prepare(
+        'INSERT INTO results(run_id,project_id,case_id,case_title,kind,engine,status,category,reason,actual,duration_ms,started_at,prerequisite,case_revision,detail) '
+        + 'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      );
+      database.transaction(conn, () => {
+        for (let i = 0; i < 500; i += 1) {
+          stmt.run(
+            'run-1',
+            'proj-a',
+            `TC-${String(i).padStart(4, '0')}`,
+            `Case ${i}`,
+            'ui',
+            'playwright',
+            i % 10 ? 'Pass' : 'Fail',
+            '',
+            '',
+            '',
+            120,
+            '2026-12-05T00:00:00Z',
+            0,
+            1,
+            '{}',
+          );
+        }
+      });
+    }, { root: td });
+    const t0 = performance.now();
+    let cnt;
+    let latest;
+    database.withConnection((conn) => {
+      cnt = conn.prepare('SELECT status, COUNT(*) AS n FROM results WHERE project_id=? GROUP BY status').all('proj-a');
+      latest = conn.prepare('SELECT case_id, status FROM results WHERE project_id=? AND case_id=? ORDER BY id DESC LIMIT 1')
+        .get('proj-a', 'TC-0499');
+    }, { root: td });
+    const qMs = performance.now() - t0;
+    assert.equal(cnt.length, 2);
+    assert.equal(latest.case_id, 'TC-0499');
+    assert.ok(qMs < 50, `Indexed SQLite query too slow: ${qMs.toFixed(2)}ms`);
+    return `500 results indexed agg+lookup in ${qMs.toFixed(2)} ms`;
+  } finally {
+    if (oldWs === undefined) delete process.env.AUTOSKILL_WORKSPACE;
+    else process.env.AUTOSKILL_WORKSPACE = oldWs;
+    rmSync(td, { recursive: true, force: true });
+  }
+}
+
+function checkUnitAndConventionSuites() {
+  const done = spawnSync(
+    process.execPath,
+    ['--test', join(ROOT, 'tests/recorder.test.mjs'), join(ROOT, 'tests/conventions.test.mjs')],
+    { cwd: ROOT, encoding: 'utf8', timeout: 60_000, windowsHide: true },
+  );
+  if (done.status !== 0) {
+    throw new Error((done.stderr || done.stdout || `exit ${done.status}`).slice(-1000));
+  }
+  const passMatch = /# pass (\d+)/.exec(done.stdout || '');
+  const passed = passMatch ? passMatch[1] : 'ok';
+  return `${passed} recorder + conventions tests passed`;
+}
+
+export async function main(argv = process.argv.slice(2)) {
+  const skipSuites = argv.includes('--skip-unit-suites');
+  const totalT0 = performance.now();
+  const checks = [
+    ['1. Static AST & Skill Contract', () => {
+      const errs = auditStaticAst();
+      assert.deepEqual(errs, []);
+      return 'all AST checks clean';
+    }],
+    ['2. Orthogonal Pairwise Settings (7 dims)', () => {
+      const res = auditOrthogonalMatrix();
+      assert.deepEqual(res.failures, []);
+      return `${res.count}/${res.count} pairwise cases passed`;
+    }],
+    ['3. 1080p Viewport & Bundled/System Browser Defaults', checkViewportAndBrowserDefaults],
+    ['4. Real CLI Project + Plan + Config Linkage', checkRealCliPlanAndQaLinkage],
+    ['5. SQLite WAL + Covering Index Scale Latency (500 rows)', checkDbScaleLatency],
+    ...(skipSuites ? [] : [['6. Recorder + Repo Conventions Unit Suite', checkUnitAndConventionSuites]]),
+  ];
+
+  let allOk = true;
+  for (const [name, fn] of checks) {
+    const res = await section(name, fn);
+    const mark = res.ok ? 'PASS' : 'FAIL';
+    process.stdout.write(`[${mark}] ${res.name} (${res.ms.toFixed(1)} ms) -> ${res.detail}\n`);
+    if (!res.ok) allOk = false;
+  }
+  const totalMs = performance.now() - totalT0;
+  process.stdout.write(`\nWhole-Skill Fast Audit: ${allOk ? 'ALL PASSED' : 'FAILED'} in ${totalMs.toFixed(1)} ms\n`);
+  return allOk ? 0 : 1;
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+  process.exit(await main());
+}

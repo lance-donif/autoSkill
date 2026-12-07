@@ -1,0 +1,403 @@
+import { Component, h } from '../../vendor/preact-10.29.1.js';
+import markdownIt from '../../vendor/markdown-it-15.0.3.mjs';
+import { api, beforeRouteChange, deleteSelection, go, href, refresh, toast } from '../core.js';
+import { confirm } from '../ui.js';
+import { Glyph } from '../ui-components.js';
+
+const STARTER_FILES = ['index.md', 'glossary.md', 'routes.md', 'quirks.md'];
+const KNOWLEDGE_TITLES = {
+  'index.md': '知识总览',
+  'glossary.md': '名词词典',
+  'routes.md': '页面路径',
+  'quirks.md': '系统坑点',
+  'business-rules.md': '业务规则',
+  'data-dictionary.md': '数据字典',
+  'historical-defects.md': '历史缺陷',
+  'test-accounts.md': '测试账号',
+  'test-data-rules.md': '测试数据规则',
+  'user-roles.md': '用户角色',
+};
+const raw = (item) => item?.name.split('/')[0].toLowerCase() === 'raw';
+const markdown = (name) => name.toLowerCase().endsWith('.md');
+const isAsciiSlug = (text) => /^[A-Za-z0-9_.-]+$/.test(text);
+
+function extractLeadingHeading(text) {
+  if (typeof text !== 'string') return '';
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    return trimmed.startsWith('# ') ? trimmed.slice(2).trim() : '';
+  }
+  return '';
+}
+
+function stripLeadingHeading(text) {
+  if (typeof text !== 'string') return text;
+  const lines = text.split(/\r?\n/);
+  const first = lines.findIndex((line) => line.trim() !== '');
+  if (first === -1 || !lines[first].trim().startsWith('# ')) return text;
+  let rest = first + 1;
+  while (rest < lines.length && lines[rest].trim() === '') rest += 1;
+  return lines.slice(rest).join('\n');
+}
+
+function displayTitle(item, content) {
+  if (!item) return '';
+  const leaf = item.name.split('/').pop();
+  if (raw(item)) return leaf;
+  const heading = markdown(item.name) ? extractLeadingHeading(content) : '';
+  if (heading && !isAsciiSlug(heading)) return heading;
+  if (item.title && !isAsciiSlug(item.title)) return item.title;
+  return KNOWLEDGE_TITLES[leaf.toLowerCase()] || (markdown(leaf) ? leaf.slice(0, -3) : leaf);
+}
+
+function folderLabel(name) {
+  return name.toLowerCase() === 'raw' ? '原始资料' : name;
+}
+let activePanel;
+
+export function canRefresh() { return !activePanel?.state.editing; }
+
+function fileTree(items) {
+  const order = new Map(STARTER_FILES.map((name, index) => [name, index]));
+  const priority = (item) => order.get(item.name) ?? STARTER_FILES.length;
+  const files = items.toSorted((a, b) => priority(a) - priority(b) || a.name.localeCompare(b.name, 'zh-CN'));
+  const root = new Map();
+  for (const item of files) {
+    const parts = item.name.split('/');
+    const leaf = parts.pop();
+    let branch = root;
+    for (const name of parts) {
+      if (!branch.has(name)) branch.set(name, { children: new Map() });
+      branch = branch.get(name).children;
+    }
+    branch.set(leaf, { item });
+  }
+  return root;
+}
+
+function FileTree({ tree, active, disabled, filtering, onSelect }) {
+  return h('ul', null, [...tree].map(([name, { children, item }]) => h('li', { key: name },
+    children
+      ? h('details', { open: name.toLowerCase() !== 'raw' || filtering || active?.toLowerCase().startsWith('raw/') },
+        h('summary', null, folderLabel(name)), h(FileTree, { tree: children, active, disabled, filtering, onSelect }))
+      : h('button', {
+        type: 'button', disabled, 'aria-current': item.name === active ? 'true' : undefined,
+        title: displayTitle(item), onClick: () => onSelect(item),
+      }, displayTitle(item)))));
+}
+
+function relatedFile(source, target, items) {
+  try {
+    const root = 'https://knowledge.invalid/';
+    const from = root + source.split('/').map(encodeURIComponent).join('/');
+    const url = new URL(target, from);
+    if (url.origin !== new URL(root).origin || target.startsWith('#')) return null;
+    const name = decodeURIComponent(url.pathname.slice(1));
+    return items.find((item) => item.name === name);
+  } catch {
+    return null;
+  }
+}
+
+const parser = markdownIt({ html: false });
+function headingSlug(text) {
+  return text.trim().toLowerCase().replace(/[^\p{L}\p{M}\p{N}_\s-]/gu, '').replace(/\s+/g, '-');
+}
+
+function nestedHeading(tokens, index, options, environment, renderer) {
+  const token = tokens[index];
+  if (token.type === 'heading_open') {
+    const children = tokens[index + 1].children || [];
+    const text = children.filter(({ type }) => ['text', 'code_inline', 'image'].includes(type)).map(({ content }) => content).join('');
+    const base = headingSlug(text) || 'heading';
+    let slug = base;
+    let suffix = 1;
+    while (environment.ids.has(slug)) slug = base + '-' + suffix++;
+    environment.ids.add(slug);
+    token.attrSet('id', 'knowledge-' + slug);
+  }
+  token.tag = 'h' + Math.min(6, Number(token.tag[1]) + 2);
+  return renderer.renderToken(tokens, index, options);
+}
+parser.renderer.rules.heading_open = nestedHeading;
+parser.renderer.rules.heading_close = nestedHeading;
+parser.renderer.rules.image = (tokens, index) => parser.utils.escapeHtml(tokens[index].content);
+parser.renderer.rules.link_open = (tokens, index, options, environment, renderer) => {
+  const token = tokens[index];
+  const item = relatedFile(environment.source, token.attrGet('href'), environment.items);
+  if (item) {
+    token.attrSet('data-knowledge-file', item.name);
+    token.attrSet('href', href('project-materials', { project: environment.project, file: item.name }));
+  }
+  return renderer.renderToken(tokens, index, options);
+};
+
+class FilePreview extends Component {
+  shouldComponentUpdate(next) {
+    return ['item', 'text', 'items', 'project', 'onSelect'].some((key) => this.props[key] !== next[key]);
+  }
+
+  render({ item, text, items, project, onSelect }) {
+    if (!item.text) return null;
+    if (!markdown(item.name)) return h('pre', { class: 'knowledge-preview' }, text);
+    const body = stripLeadingHeading(text);
+    const html = parser.render(body, { source: item.name, project, items, ids: new Set() });
+    const onClick = (event) => {
+      const link = event.target.closest('a');
+      if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      if (link.dataset.knowledgeFile) {
+        event.preventDefault();
+        onSelect(items.find((file) => file.name === link.dataset.knowledgeFile));
+        return;
+      }
+      const fragment = link.getAttribute('href');
+      if (fragment?.startsWith('#')) {
+        event.preventDefault();
+        const slug = decodeURIComponent(fragment.slice(1));
+        const heading = document.getElementById('knowledge-' + slug);
+        if (event.currentTarget.contains(heading)) heading.scrollIntoView({ block: 'start' });
+        return;
+      }
+    };
+    return h('div', { class: 'knowledge-preview', onClick, dangerouslySetInnerHTML: { __html: html } });
+  }
+}
+
+function FileEditor({ item, text, busy, error, onSave, onCancel, onDirty }) {
+  return h('form', { class: 'stack knowledge-editor', onSubmit: onSave,
+    onInput: ({ currentTarget: { elements } }) => onDirty(elements.file.value !== (item?.name || '') || elements.content.value !== text) },
+    h('div', { class: 'field' }, h('label', { for: 'knowledge-file' }, '文件名'),
+      h('input', { id: 'knowledge-file', class: 'input', name: 'file', required: true, readOnly: !!item || busy,
+        defaultValue: item?.name ?? '', placeholder: '例如 订单/退款规则.md' })),
+    h('div', { class: 'field' }, h('label', { for: 'knowledge-content' }, '内容'),
+      h('textarea', { id: 'knowledge-content', class: 'input mono', name: 'content', rows: 17, defaultValue: text, readOnly: busy })),
+    error && h('p', { class: 'error', role: 'alert' }, error),
+    h('div', { class: 'row wrap' },
+      h('button', { type: 'submit', class: 'btn primary', disabled: busy }, '保存'),
+      h('button', { type: 'button', class: 'btn', disabled: busy, onClick: onCancel }, '取消')));
+}
+
+function preferredFile(items, preferred) {
+  return items.find((item) => item.name === preferred)
+    ?? items.find((item) => item.name === 'index.md')
+    ?? items[0];
+}
+
+export class KnowledgePanel extends Component {
+  constructor(props) {
+    super(props);
+    const items = props.data.items.filter((item) => item.category === 'knowledge');
+    this.state = {
+      items, item: preferredFile(items, props.initialFile), document: null, editing: '', dirty: false,
+      query: '', matches: null, searchError: '', error: '', busy: false,
+    };
+    this.endpoint = '/project-materials/' + encodeURIComponent(props.data.project.id) + '/knowledge';
+  }
+
+  componentDidMount() {
+    activePanel = this;
+    this.address = location.hash;
+    this.stopGuard = beforeRouteChange(() => {
+      if (!this.mayDiscard()) {
+        history.replaceState(history.state, '', this.address);
+        return false;
+      }
+      this.address = location.hash;
+      this.setState({ editing: '', dirty: false });
+    });
+    void this.read(this.state.item);
+  }
+
+  componentDidUpdate(previous) {
+    if (previous.data === this.props.data || this.state.editing) return;
+    const items = this.props.data.items.filter((item) => item.category === 'knowledge');
+    const item = preferredFile(items, this.state.item?.name);
+    const changed = item?.name !== this.state.item?.name || item?.sha256 !== this.state.item?.sha256;
+    this.setState(changed ? { items, item, document: null } : { items, item });
+    if (changed) void this.read(item);
+    if (this.state.query) this.search(this.state.query);
+  }
+
+  componentWillUnmount() {
+    activePanel = null;
+    this.stopGuard();
+    this.readRequest?.abort();
+    this.searchRequest?.abort();
+    clearTimeout(this.searchTimer);
+    this.closed = true;
+  }
+
+  mayDiscard = () => !this.state.dirty || window.confirm('放弃未保存的修改？');
+
+  select = (item) => {
+    if (!item || (!this.state.editing && item.name === this.state.item?.name) || !this.mayDiscard()) return;
+    this.setState({ item, document: null, editing: '', dirty: false, error: '' });
+    void this.read(item);
+  };
+
+  cancel = () => {
+    if (!this.mayDiscard()) return;
+    this.setState({ editing: '', dirty: false, error: '' }, refresh);
+  };
+
+  read = async (item) => {
+    this.readRequest?.abort();
+    if (!item?.text) return;
+    const request = new AbortController();
+    this.readRequest = request;
+    try {
+      const document = await api(this.endpoint + '?file=' + encodeURIComponent(item.name) + '&all=1', { signal: request.signal });
+      if (!request.signal.aborted) this.setState({ document });
+    } catch (error) {
+      if (!request.signal.aborted) this.setState({ error: error.message });
+    }
+  };
+
+  search = (value) => {
+    this.searchRequest?.abort();
+    clearTimeout(this.searchTimer);
+    this.setState({ query: value, matches: null, searchError: '' });
+    const term = value.trim();
+    if (!term) return;
+    const search = new AbortController();
+    this.searchRequest = search;
+    const project = encodeURIComponent(this.props.data.project.id);
+    this.searchTimer = setTimeout(async () => {
+      try {
+        const result = await api('/projects/' + project + '/knowledge-search?q=' + encodeURIComponent(term), { signal: search.signal });
+        if (!search.signal.aborted) this.setState({ matches: new Set(result.matches.map((item) => item.path)) });
+      } catch (error) {
+        if (!search.signal.aborted) this.setState({ searchError: error.message });
+      }
+    }, 180);
+  };
+
+  save = async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const file = String(form.get('file')).trim();
+    if (!markdown(file)) {
+      this.setState({ error: '知识文件名需要以 .md 结尾' });
+      return;
+    }
+    const content = String(form.get('content'));
+    const previous = this.state.editing === 'edit' ? this.state.document.content_revision : null;
+    this.setState({ busy: true, error: '' });
+    try {
+      const identity = this.props.data.workspace_identity;
+      const query = identity ? '?' + new URLSearchParams({ expected_workspace: identity }) : '';
+      const item = await api(this.endpoint + query, { method: 'PUT', body: { file, content, expected_hash: previous } });
+      if (this.closed) return;
+      this.setState(({ items }) => ({
+        items: [...items.filter((entry) => entry.name !== item.name), item], item, editing: '', dirty: false,
+        document: { content, content_revision: item.sha256 },
+      }));
+      this.search(this.state.query);
+      toast('知识已保存');
+    } catch (error) {
+      if (!this.closed) this.setState({ error: error.message });
+    } finally {
+      if (!this.closed) this.setState({ busy: false });
+    }
+  };
+
+  remove = async (item) => {
+    const data = this.props.data;
+    const expectedHash = this.state.document?.content_revision ?? item.sha256;
+    const agreed = await confirm({ title: '删除这份知识？', text: item.name, action: '删除', danger: true });
+    if (!agreed || this.closed) return;
+    this.setState({ busy: true, error: '' });
+    try {
+      await deleteSelection(this.endpoint, [data], { body: { file: item.name, expected_hash: expectedHash } });
+      if (this.closed) return;
+      const items = this.state.items.filter((entry) => entry.name !== item.name);
+      this.setState({ items });
+      const next = preferredFile(items);
+      this.setState({ item: next, document: null });
+      await this.read(next);
+      toast('已删除');
+    } catch (error) {
+      if (!this.closed) toast(error.message, { bad: true });
+    } finally {
+      if (!this.closed) this.setState({ busy: false });
+    }
+  };
+
+  upload = async (event) => {
+    const input = event.currentTarget;
+    const file = input.files[0];
+    input.value = '';
+    if (!file) return;
+    this.setState({ busy: true });
+    const body = new FormData();
+    body.append('file', file);
+    const query = new URLSearchParams({ expected_workspace: this.props.data.workspace_identity });
+    try {
+      const item = await api(this.endpoint + '/raw?' + query, { method: 'POST', body });
+      if (this.closed) return;
+      this.setState(({ items }) => ({ items: [...items.filter((entry) => entry.name !== item.name), item] }));
+      this.select(item);
+      toast('资料已上传');
+    } catch (error) {
+      if (!this.closed) toast(error.message, { bad: true });
+    } finally {
+      if (!this.closed) this.setState({ busy: false });
+    }
+  };
+
+  preview(item, document, busy, error) {
+    if (!item) return h('div', { class: 'empty' }, h('div', { class: 'art' }, h(Glyph, { name: 'folder' })),
+      h('h3', null, '暂无知识文档'));
+    const editable = !raw(item) && markdown(item.name);
+    const title = displayTitle(item, document?.content);
+    return [
+      h('div', { class: 'row wrap knowledge-heading' }, h('h2', { class: 'grow' }, title),
+        editable && h('button', { class: 'btn', disabled: busy || !document, onClick: () => this.setState({ editing: 'edit' }) }, '编辑'),
+        h('a', { class: 'btn', href: item.download_url, download: '' }, '下载'),
+        !raw(item) && h('button', { class: 'btn danger', disabled: busy, onClick: () => this.remove(item) }, '删除')),
+      error && h('p', { class: 'error', role: 'alert' }, error),
+      (!item.text || document) ? h(FilePreview, {
+        item, text: document?.content, items: this.state.items, project: this.props.data.project.id, onSelect: this.select,
+      }) : !error && h('p', { class: 'sub', role: 'status' }, '正在读取文件…'),
+    ];
+  }
+
+  render({ data, projects }, { items, item, document, editing, query, matches, searchError, error, busy }) {
+    const visible = matches ? items.filter((entry) => matches.has(entry.name)) : items;
+    const tree = fileTree(visible);
+    return [
+      h('div', { class: 'page-head knowledge-head' }, h('h1', null, '知识库'),
+        h('div', { class: 'page-actions' },
+          h('select', { class: 'select', 'aria-label': '知识库项目', value: data.project.id, disabled: busy,
+            onChange: (event) => {
+              const project = event.currentTarget.value;
+              event.currentTarget.value = data.project.id;
+              go('project-materials', { project });
+            },
+          }, projects.map((project) => h('option', { key: project.id, value: project.id }, project.name))),
+          h('input', { class: 'input', type: 'search', 'aria-label': '搜索知识', placeholder: '搜索知识',
+            value: query, onInput: (event) => this.search(event.currentTarget.value) }),
+          h('button', { class: 'btn', disabled: busy || !!editing, onClick: () => this.fileInput.click() }, '上传资料'),
+          h('input', { type: 'file', 'aria-label': '资料文件', hidden: true, ref: (input) => { this.fileInput = input; }, onChange: this.upload }))),
+      searchError && h('p', { class: 'error', role: 'alert' }, searchError),
+      h('div', { class: 'knowledge-columns' },
+        h('nav', { class: 'card card-body knowledge-tree', 'aria-label': '知识目录' },
+          h('div', { class: 'knowledge-tree-head' },
+            h('span', { class: 'sub' }, '目录'),
+            h('button', {
+              type: 'button', class: 'btn sm icon', 'aria-label': '新建文档', title: '新建文档',
+              disabled: busy || !!editing, onClick: () => this.setState({ editing: 'new', error: '' }),
+            }, h(Glyph, { name: 'plus' }))),
+          tree.size ? h(FileTree, { tree, active: item?.name, disabled: busy, filtering: !!matches, onSelect: this.select })
+            : matches && h('div', { class: 'empty', role: 'status' },
+              h('div', { class: 'art' }, h(Glyph, { name: 'folder' })), h('h3', null, '暂无匹配文档'))),
+        h('section', { class: 'card card-body knowledge-reader', 'aria-label': '知识文件' },
+          editing ? h(FileEditor, {
+            item: editing === 'edit' ? item : null, text: editing === 'edit' ? document.content : '',
+            busy, error, onSave: this.save, onCancel: this.cancel, onDirty: (dirty) => this.setState({ dirty }),
+          }) : this.preview(item, document, busy, error)),
+      ),
+    ];
+  }
+}

@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>星选商城 - 模拟购物平台</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar" id="topbar" hidden>
+      <div class="brand">星选商城</div>
+      <nav class="nav" aria-label="主导航">
+        <a href="#/products" class="nav-link" data-testid="nav-products">商品列表</a>
+        <a href="#/cart" class="nav-link" data-testid="nav-cart">购物车 (<span id="nav-cart-count" data-testid="nav-cart-count">0</span>)</a>
+        <a href="#/checkout" class="nav-link" data-testid="nav-checkout">结算下单</a>
+        <a href="#/orders" class="nav-link" data-testid="nav-orders">我的订单</a>
+      </nav>
+      <div class="user-bar">
+        <span id="current-user" data-testid="current-user"></span>
+        <button type="button" class="btn btn-secondary" id="logout-btn" data-testid="logout-btn">退出登录</button>
+      </div>
+    </header>
+
+    <div id="toast" class="toast" data-testid="toast" role="status" aria-live="polite" hidden></div>
+
+    <main id="app" class="main"></main>
+  </div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

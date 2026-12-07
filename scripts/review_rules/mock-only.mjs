@@ -1,0 +1,284 @@
+// Enforce AGENTS.md hard rule: zero non-mock URLs/domains, non-loopback IPv4s, or non-mock credentials/emails.
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { join, relative, resolve } from 'node:path';
+import { openZip } from '../../skills/autoskill/app/autoskill/zip.mjs';
+
+const SKIP_DIRS = new Set(['.git', '.local', '.venv', '__pycache__', 'node_modules', 'workspace']);
+const BINARY_EXTS = new Set(['.onnx', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.woff', '.woff2', '.ttf', '.zip', '.tgz', '.gz']);
+const LOCKFILES = new Set(['package-lock.json', '.github/landmines/package-lock.json']);
+
+const MOCK_DOMAIN_SUFFIXES = ['.example', '.example.com', '.example.org', '.example.net', '.invalid', '.test', '.localhost'];
+const MOCK_EXACT_HOSTS = new Set([
+  '127.0.0.1', 'localhost', '0.0.0.0', '::1', '[::1]',
+  'example.com', 'example.org', 'example.net', 'example.invalid', 'example.test',
+]);
+
+const SCHEMA_HOSTS = new Set([
+  'json-schema.org',
+  'schema.getpostman.com',
+  'schemas.openxmlformats.org',
+  'www.w3.org',
+  '2fwww.w3.org',
+  'purl.org',
+]);
+
+const BUILD_ASSET_SCRIPTS = new Set([
+  'scripts/fetch-linux-assets.mjs',
+  'scripts/fetch-windows-assets.mjs',
+  'scripts/offline-assets.mjs',
+  'scripts/publish-release.mjs',
+  'scripts/publish-windows-release.mjs',
+  'scripts/record-release-progress.mjs',
+  'scripts/record-release-result.mjs',
+  'tests/published-release-smoke.mjs',
+]);
+
+const BUILD_INFRA_HOSTS = new Set([
+  'googlechromelabs.github.io',
+  'storage.googleapis.com',
+  'registry.npmjs.org',
+  'nodejs.org',
+  'api.github.com',
+  'uploads.github.com',
+  'github.com',
+  'avatars.githubusercontent.com',
+]);
+
+const JS_PROP_FALSE_DOMAINS = new Set(['entry.dev', 'st.dev', 'to.be']);
+
+const URL_RE = /\b(?:https?|wss?|socks5|ftp):\/\/(?:\[[^\]]*\]|[^\s"'`<>)}),;\\&，。；：！？、（）【】「」『』])[^\s"'`<>)}),;\\&，。；：！？、（）【】「」『』]*/gi;
+const BARE_DOMAIN_RE = /\b(?:[a-zA-Z0-9-]+\.)+(?:com|org|net|io|dev|xyz|cn|gov|edu|be|google)\b/gi;
+const IPV4_RE = /(?<![\d.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![\d.])/g;
+const EMAIL_RE = /(?<![\w./:-])([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)\b/g;
+
+const REAL_TOKEN_RE = /\b(?:github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{16,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{20,}|apikey_[0-9a-f_]{24,})\b|-----BEGIN [A-Z ]*PRIVATE KEY-----/;
+const FORBIDDEN_HISTORICAL_RE = /\b(?:cs_lyf|lyf961336122|j4qh3e3g4y6rvw|qa_admin|qa_viewer|shop_buyer|shop_vip|password123|Gaixc@\d+|Passw0rd!|ShopPass!|VipPass!|TopSecret#|SuperSecret#|PlainText#Pass|PlainApiPassword)/;
+
+const SECRET_CALL_RE = /\bsetSecret\s*\(\s*['"][^'"]+['"]\s*,\s*['"]([^'"]+)['"]/g;
+const BEARER_LIT_RE = /['"]Bearer\s+([A-Za-z0-9._~+#/=-]{4,})['"]/g;
+const PASSWORD_PROP_RE = /\bpassword\s*:\s*['"]([^'"]+)['"]/g;
+
+function finding(path, line, message) {
+  return { rule: 'mock-only', severity: 'error', path, line, message };
+}
+
+function extOf(name) {
+  const dot = name.lastIndexOf('.');
+  return dot === -1 ? '' : name.slice(dot).toLowerCase();
+}
+
+function walkRepo(dir, root, out = []) {
+  if (!existsSync(dir)) return out;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (SKIP_DIRS.has(entry.name) || entry.isSymbolicLink()) continue;
+    const full = join(dir, entry.name);
+    const rel = relative(root, full).replaceAll('\\', '/');
+    if (entry.isDirectory()) {
+      if (rel === 'vendor' || rel.endsWith('/node_modules')) continue;
+      walkRepo(full, root, out);
+    } else if (entry.isFile()) {
+      out.push({ full, rel });
+    }
+  }
+  return out;
+}
+
+function isReleaseReportPath(rel) {
+  return rel === 'reports/offline-package.json'
+    || rel === 'reports/release-status.json'
+    || rel.startsWith('reports/evidence/releases/');
+}
+
+function stripPort(hostPort) {
+  const clean = hostPort.split('${')[0];
+  if (clean.startsWith('[')) {
+    const close = clean.indexOf(']');
+    return close === -1 ? clean.toLowerCase() : clean.slice(0, close + 1).toLowerCase();
+  }
+  return clean.split(':')[0].toLowerCase().replace(/\.+$/, '');
+}
+
+function isAllowedIpv6TestHost(host) {
+  return host === '[::1]'
+    || host === '[::1'
+    || host.startsWith('[2001:db8:')
+    || host.startsWith('[fd00:')
+    || host.startsWith('[fea0:')
+    || host === '[::ffff:c633:6401]'
+    || host === '[0:0:0:0:0:ffff:a00:102]';
+}
+
+function isMockHost(host, rawHostPart = host) {
+  if (!host || rawHostPart.startsWith('${') || rawHostPart.startsWith('[${') || rawHostPart.includes('...')) return true;
+  if (MOCK_EXACT_HOSTS.has(host) || isAllowedIpv6TestHost(host)) return true;
+  if (!host.includes('.') && !host.includes(':')) return true;
+  return MOCK_DOMAIN_SUFFIXES.some((suffix) => host.endsWith(suffix));
+}
+
+function isAllowedInfraUrl(rel, rawUrl, host) {
+  if (SCHEMA_HOSTS.has(host)) return true;
+  if (rel === 'biome.json' && host === 'biomejs.dev') return true;
+  if (rel.endsWith('PaddleOCR-LICENSE') && host === 'www.apache.org') return true;
+  if (rawUrl.startsWith('https://github.com/lance-donif/autoSkill')
+      || rawUrl.startsWith('https://lance-donif.github.io/autoSkill')) {
+    return true;
+  }
+  if (BUILD_ASSET_SCRIPTS.has(rel) || isReleaseReportPath(rel)) {
+    return BUILD_INFRA_HOSTS.has(host);
+  }
+  return false;
+}
+
+function isAllowedBareDomain(rel, line, host) {
+  if (rel === 'scripts/review_rules/mock-only.mjs' || JS_PROP_FALSE_DOMAINS.has(host)) return true;
+  if (isMockHost(host) || SCHEMA_HOSTS.has(host)) return true;
+  if (host === 'users.noreply.github.com') return true;
+  if (rel === 'biome.json' && host === 'biomejs.dev') return true;
+  if (rel.endsWith('PaddleOCR-LICENSE') && host === 'www.apache.org') return true;
+  if ((host === 'github.com' || host === 'lance-donif.github.io')
+      && (line.includes('github.com/lance-donif/autoSkill') || line.includes('lance-donif.github.io/autoSkill'))) {
+    return true;
+  }
+  if (BUILD_ASSET_SCRIPTS.has(rel) || isReleaseReportPath(rel)) {
+    return BUILD_INFRA_HOSTS.has(host);
+  }
+  return false;
+}
+
+function checkUrlMatch(rel, lineNo, rawUrl, findings) {
+  const afterScheme = rawUrl.split('://')[1] || '';
+  const authority = afterScheme.split(/[/?#]/)[0] || '';
+  const atIdx = authority.lastIndexOf('@');
+  if (atIdx > 0) {
+    const userInfo = authority.slice(0, atIdx);
+    if (userInfo !== ':' && !userInfo.includes('${') && !/mock/i.test(userInfo)) {
+      findings.push(finding(rel, lineNo, `URL 内嵌账号密码必须使用 mock 命名：${userInfo}`));
+    }
+  }
+  const hostPart = atIdx === -1 ? authority : authority.slice(atIdx + 1);
+  const host = stripPort(hostPart);
+  if (isMockHost(host, hostPart) || isAllowedInfraUrl(rel, rawUrl, host)) return;
+  findings.push(finding(rel, lineNo, `禁止非 Mock 域名或外部地址：${rawUrl}`));
+}
+
+function checkBareDomainsLine(rel, lineNo, line, findings) {
+  if (rel.startsWith('skills/autoskill/app/ui/vendor/')) return;
+  for (const m of line.matchAll(BARE_DOMAIN_RE)) {
+    const host = m[0].toLowerCase();
+    if (!isAllowedBareDomain(rel, line, host)) {
+      findings.push(finding(rel, lineNo, `禁止出现非 Mock 裸域名：${m[0]}`));
+    }
+  }
+}
+
+function checkIpv4Line(rel, lineNo, line, findings) {
+  for (const m of line.matchAll(IPV4_RE)) {
+    const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+    if (octets.some((n) => n < 0 || n > 255)) continue;
+    const ip = m[0];
+    if (ip === '127.0.0.1' || ip === '0.0.0.0') continue;
+    findings.push(finding(rel, lineNo, `禁止出现非回环 IPv4 地址：${ip}`));
+  }
+}
+
+function isDynamicOrPromptValue(val) {
+  if (!val || val === '...' || val.startsWith('${') || val.startsWith('{{') || val.startsWith('/')) return true;
+  return /[\u4e00-\u9fff]/.test(val);
+}
+
+function checkEmailsOnLine(rel, lineNo, line, findings) {
+  if (rel.startsWith('skills/autoskill/app/ui/vendor/')) return;
+  for (const m of line.matchAll(EMAIL_RE)) {
+    const [fullEmail, localPart, domainPart] = m;
+    const dom = domainPart.toLowerCase();
+    if (dom === 'users.noreply.github.com') continue;
+    if (localPart.startsWith('v') || /^\d/.test(dom) || dom.endsWith('.mjs') || dom.endsWith('.js')) continue;
+    const domOk = dom === 'example.com' || dom === 'example.org' || dom === 'example.net'
+      || MOCK_DOMAIN_SUFFIXES.some((s) => dom.endsWith(s));
+    if (!domOk || !/mock/i.test(localPart)) {
+      findings.push(finding(rel, lineNo, `邮箱必须使用 mock 前缀与 RFC 示例域名：${fullEmail}`));
+    }
+  }
+}
+
+function checkCredentialLiterals(rel, lineNo, line, findings) {
+  if (rel === 'scripts/review_rules/mock-only.mjs') return;
+  for (const [rx, label] of [
+    [SECRET_CALL_RE, 'setSecret 字面量凭据'],
+    [BEARER_LIT_RE, 'Bearer Token 字面量'],
+    [PASSWORD_PROP_RE, 'password 字面量'],
+  ]) {
+    for (const m of line.matchAll(rx)) {
+      if (!isDynamicOrPromptValue(m[1]) && !/mock/i.test(m[1])) {
+        findings.push(finding(rel, lineNo, `${label}必须包含 mock 标识：${m[1]}`));
+      }
+    }
+  }
+}
+
+function checkCredentialLine(rel, lineNo, line, isLockfile, findings) {
+  const tok = REAL_TOKEN_RE.exec(line);
+  if (tok) {
+    findings.push(finding(rel, lineNo, `检测到疑似真实密钥或私钥片段：${tok[0].slice(0, 20)}...`));
+  }
+  if (rel !== 'scripts/review_rules/mock-only.mjs' && rel !== 'tests/code-review.test.mjs') {
+    const hist = FORBIDDEN_HISTORICAL_RE.exec(line);
+    if (hist) {
+      findings.push(finding(rel, lineNo, `禁止出现非 Mock 历史账号或密码标识：${hist[0]}`));
+    }
+  }
+  if (isLockfile) return;
+  checkEmailsOnLine(rel, lineNo, line, findings);
+  checkCredentialLiterals(rel, lineNo, line, findings);
+}
+
+function scanTextContent(rel, content, isLockfile, findings) {
+  const lines = content.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const lineNo = i + 1;
+    checkCredentialLine(rel, lineNo, line, isLockfile, findings);
+    if (isLockfile) continue;
+    for (const m of line.matchAll(URL_RE)) {
+      checkUrlMatch(rel, lineNo, m[0], findings);
+    }
+    checkBareDomainsLine(rel, lineNo, line, findings);
+    checkIpv4Line(rel, lineNo, line, findings);
+  }
+}
+
+function scanXlsxFile(rel, full, findings) {
+  let archive;
+  try {
+    archive = openZip(full);
+  } catch {
+    return;
+  }
+  for (const name of archive.namelist()) {
+    if (!name.endsWith('.xml') && !name.endsWith('.rels')) continue;
+    const text = archive.readText(name);
+    scanTextContent(rel, text, false, findings);
+  }
+}
+
+export function run(root) {
+  const resolvedRoot = resolve(root);
+  const findings = [];
+  for (const { full, rel } of walkRepo(resolvedRoot, resolvedRoot)) {
+    const ext = extOf(rel);
+    if (ext === '.xlsx') {
+      scanXlsxFile(rel, full, findings);
+      continue;
+    }
+    if (BINARY_EXTS.has(ext)) continue;
+    let buf;
+    try {
+      buf = readFileSync(full);
+    } catch {
+      continue;
+    }
+    if (buf.includes(0)) continue;
+    scanTextContent(rel, buf.toString('utf8'), LOCKFILES.has(rel), findings);
+  }
+  return findings;
+}

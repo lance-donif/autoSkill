@@ -1,0 +1,662 @@
+// Compile a finished recording into one UI case and the API cases behind it.
+import * as builder from '../builder.mjs';
+import * as candidatePublication from '../candidate-publication.mjs';
+import * as executionInputs from '../execution-inputs.mjs';
+import * as projects from '../projects.mjs';
+import * as ir from '../replay/ir.mjs';
+import * as secrets from '../secrets.mjs';
+import * as harlib from './har.mjs';
+import * as traffic from './traffic.mjs';
+
+export const DROP_HEADERS = /^(user-agent|accept.*|referer|origin|host|connection|content-length|cookie|pragma|cache-control|sec-.*|upgrade-insecure-requests|if-.*|priority|dnt|te)$/i;
+export const SCHEME = /^(Bearer|Basic|Token)\s+(.+)$/i;
+export const LOGIN_PATH = /(login|signin|sign-in|auth|token|session)/i;
+export const NON_AUTH_COOKIE = /^(acw_tc|cdn_sec_tc|acw_sc__v\d+|__cf_bm|cf_clearance|_cfuvid|__cfruid|_ga(?:_.*)?|_gid|_gat.*|_fbp|_ym_.*|hm_lvt_.*|hm_lpvt_.*|aliyungf_tc|SERVERID|BIGipServer.*|AWSALB(?:CORS)?)$/i;
+export const CHANGING = new Set(['fill', 'type', 'click', 'dblclick', 'press', 'check', 'uncheck', 'select']);
+export const CONTAINERS = new Set(['data', 'result', 'response', 'items', 'records', 'rows', 'list', 'payload', 'body', 'attributes']);
+export const PATH_ACTIONS = new Set(['create', 'update', 'delete', 'list', 'detail', 'search', 'new', 'get']);
+
+export function splitSteps(steps) {
+  let cut = steps.length;
+  while (cut > 0 && Object.hasOwn(steps[cut - 1], 'assertion')) {
+    cut -= 1;
+  }
+  return [steps.slice(0, cut), steps.slice(cut)];
+}
+
+export function uiRisk(actions) {
+  return actions.some((step) => CHANGING.has(step.action)) ? 'write' : 'read';
+}
+
+function identifier(text) {
+  const name = text.replace(/[^A-Za-z0-9_]/g, '_').replace(/^_+|_+$/g, '') || 'value';
+  return /^\d/.test(name) ? `v_${name}` : name;
+}
+
+export function varName(key, path, taken) {
+  let base = identifier(key);
+  if (base.toLowerCase() === 'id') {
+    const noun = path.split('/').reverse().find((s) => s && !s.startsWith('{{') && !/^\d/.test(s)) || 'item';
+    base = `${identifier(noun).replace(/s+$/, '')}_id`;
+  }
+  let name = base;
+  let n = 2;
+  while (taken.has(name)) {
+    name = `${base}_${n}`;
+    n += 1;
+  }
+  return name;
+}
+
+function fieldName(value) {
+  return value
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/[^A-Za-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .toLowerCase();
+}
+
+function resource(value) {
+  const name = fieldName(value);
+  if (name.endsWith('ies')) return `${name.slice(0, -3)}y`;
+  if (name.endsWith('s') && !name.endsWith('ss') && !name.endsWith('us')) return name.slice(0, -1);
+  return name;
+}
+
+function idResource(key) {
+  const parts = fieldName(key).split('_');
+  return ['id', 'ids'].includes(parts.at(-1)) ? resource(parts.slice(0, -1).join('_')) : '';
+}
+
+function pathResource(path, value = '') {
+  const parts = path.split('/').filter(
+    (part) => part && part !== value && !/^\d+$/.test(part) && !part.startsWith('{{') && !PATH_ACTIONS.has(fieldName(part)),
+  );
+  return parts.length ? resource(parts.at(-1)) : '';
+}
+
+function sortDeep(value) {
+  if (Array.isArray(value)) return value.map(sortDeep);
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(Object.keys(value).sort().map((k) => [k, sortDeep(value[k])]));
+  }
+  return value;
+}
+
+export class Compiler {
+  constructor(projectId, rec, browserState, loginUiCase) {
+    this.pid = projectId;
+    this.rec = rec;
+    this.auth = { ...projects.auth(projectId) };
+    this.loginUiCase = loginUiCase;
+    this.state = browserState ?? {};
+    this.cases = [];
+    this.pool = new Map();
+    this.names = new Map();
+    this.cookieSources = new Map();
+    this.cookieLogins = new Set();
+    this.notes = [];
+    this.uncompiled = [];
+    this.stateVariables = { ...(this.auth.state_variables ?? {}) };
+    const wanted = new Set([...secrets.names(), ...(rec.secrets ?? [])]);
+    const unresolvedSet = candidatePublication.unresolvedCredentials();
+    this.configuredCredentials = new Set([...wanted].filter((n) => !unresolvedSet.has(n)));
+    this.secretNames = new Map();
+    for (const n of [...wanted].sort()) {
+      const val = secrets.getSecret(n);
+      if (val) this.secretNames.set(val, n);
+    }
+    this.credentialSources = [];
+    this.unresolved = new Set();
+    this.nextNumber = Number.parseInt(candidatePublication.nextCaseId(projectId, 'api').slice('TC-API-'.length), 10);
+    this.rand = rec.rand || '';
+    this.authProvider = null;
+  }
+
+  template(value) {
+    return this.rand && typeof value === 'string' ? value.replaceAll(this.rand, ir.RAND) : value;
+  }
+
+  _sourceResource(hit, value) {
+    const [index, ptr, key] = hit;
+    const named = idResource(key);
+    if (named) return named;
+    const parents = ptr.split('/').slice(1, -1)
+      .map((part) => part.replaceAll('~1', '/').replaceAll('~0', '~'))
+      .filter((part) => !/^\d+$/.test(part) && !CONTAINERS.has(fieldName(part)));
+    return parents.length ? resource(parents.at(-1)) : pathResource(this.cases[index].path, value);
+  }
+
+  _variableSource(value, key, res) {
+    let hits = this.pool.get(value) ?? [];
+    if (!hits.length) return null;
+    const sensitiveKey = Boolean(key && harlib.SENSITIVE.test(key));
+    const wanted = idResource(key || '') || (sensitiveKey ? '' : resource(res));
+    let matching = hits.filter((hit) => wanted && this._sourceResource(hit, value) === wanted);
+    if (wanted && !matching.length) {
+      this.notes.push(`请求字段 ${key || res} 的资源与已捕获来源不匹配，已保留录制值`);
+      return null;
+    }
+    hits = matching.length ? matching : hits;
+    matching = key !== null && key !== undefined
+      ? hits.filter((hit) => fieldName(hit[2]) === fieldName(key))
+      : hits.filter((hit) => harlib.STRICT_ID.test(hit[2]));
+    hits = matching.length ? matching : hits;
+    const distinctSources = new Set(hits.map((hit) => this._sourceResource(hit, value)));
+    if (hits.length === 1 || distinctSources.size === 1) return hits[0];
+    if (sensitiveKey) {
+      const sensitive = hits.filter((hit) => harlib.SENSITIVE.test(hit[2]));
+      if (sensitive.length) return sensitive[0];
+    }
+    this.notes.push(`请求字段 ${key || res || '路径参数'} 的值对应多个资源，无法唯一关联，已保留录制值`);
+    return null;
+  }
+
+  _extract(hit) {
+    const [index, ptr, key] = hit;
+    const source = this.cases[index];
+    const mapKey = `${index}\0${ptr}`;
+    let name = this.names.get(mapKey);
+    if (!name) {
+      const taken = new Set([...this.names.values(), ...Object.keys(this.stateVariables)]);
+      name = varName(key, source.path, taken);
+      this.names.set(mapKey, name);
+      if (!source.extensions.extract) source.extensions.extract = {};
+      source.extensions.extract[name] = ptr;
+    }
+    return [name, source.id];
+  }
+
+  variable(value, key = null, res = '') {
+    if (value.length < 4 && key !== null && !(harlib.STRICT_ID.test(key) || idResource(key))) {
+      return null;
+    }
+    const hit = this._variableSource(value, key, res);
+    return hit ? this._extract(hit) : null;
+  }
+
+  scrub(value, key, deps, res = '') {
+    if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+      const out = {};
+      for (const [k, v] of Object.entries(value)) {
+        const childRes = v !== null && typeof v === 'object' && !CONTAINERS.has(fieldName(k)) ? resource(k) : res;
+        out[k] = this.scrub(v, k, deps, childRes);
+      }
+      return out;
+    }
+    if (Array.isArray(value)) return value.map((v) => this.scrub(v, key, deps, res));
+    if (typeof value === 'boolean' || value === null || value === undefined || value === '') return value;
+    if (typeof value === 'string' && this.secretNames.has(value) && this.configuredCredentials.has(this.secretNames.get(value))) {
+      const name = this.secretNames.get(value);
+      this.credentialSources.push({ source: 'configured_credential', name });
+      return `\${ENV:${name}}`;
+    }
+    const found = this.variable(String(value), key, res);
+    if (found) {
+      deps.add(found[1]);
+      if (harlib.SENSITIVE.test(key)) {
+        this.credentialSources.push({ source: 'api_extract', case_id: found[1], variable: found[0] });
+      }
+      return `{{${found[0]}}}`;
+    }
+    return this.template(value);
+  }
+
+  credential(token, _header, deps) {
+    const found = this.variable(token, 'token');
+    if (found) {
+      deps.add(found[1]);
+      this.authProvider = found[1];
+      this.credentialSources.push({ source: 'api_extract', case_id: found[1], variable: found[0] });
+      return `{{${found[0]}}}`;
+    }
+    const known = this.secretNames.get(token);
+    if (known && this.configuredCredentials.has(known)) {
+      this.credentialSources.push({ source: 'configured_credential', name: known });
+      return `\${ENV:${known}}`;
+    }
+    const login = projects.cases(this.pid).find((c) => c.id === this.auth.api_case);
+    const provided = login ? Object.keys(login.extensions?.extract ?? {}) : [];
+    if (provided.length) {
+      deps.add(login.id);
+      const variableName = provided.find((n) => n.toLowerCase().includes('token')) ?? provided[0];
+      this.credentialSources.push({ source: 'api_extract', case_id: login.id, variable: variableName });
+      return `{{${variableName}}}`;
+    }
+    for (const origin of this.state.origins ?? []) {
+      for (const item of origin.localStorage ?? []) {
+        if (item.value === token && this.loginUiCase) {
+          const name = identifier(item.name);
+          this.stateVariables[name] = { from: 'localStorage', name: item.name };
+          deps.add(this.loginUiCase);
+          this.credentialSources.push({ source: 'browser_state', case_id: this.loginUiCase, variable: name });
+          return `{{${name}}}`;
+        }
+      }
+    }
+    return this.template(token);
+  }
+
+  signature(c) {
+    let contentType = null;
+    for (const [name, val] of Object.entries(c.headers ?? {})) {
+      if (name.toLowerCase() === 'content-type') {
+        contentType = val;
+        break;
+      }
+    }
+    if (contentType === null) {
+      contentType = Object.hasOwn(c, 'json')
+        ? 'application/json'
+        : Object.hasOwn(c, 'form')
+          ? 'application/x-www-form-urlencoded'
+          : '';
+    }
+    const parts = [c.method, c.path, c.params ?? {}, c.json ?? null, c.form ?? null, String(contentType).toLowerCase().trim()];
+    return JSON.stringify(sortDeep(parts));
+  }
+
+  _requestCookies(value, deps) {
+    const explicit = [];
+    const parsed = harlib.cookies(value);
+    if (value.trim() && !Object.keys(parsed).length) {
+      return this.template(value);
+    }
+    const nonLogin = !this.rec.used_login && !this.rec.as_login;
+    for (const [name, token] of Object.entries(parsed)) {
+      if (nonLogin && NON_AUTH_COOKIE.test(name)) continue;
+      const cookieKey = `${name}\0${token}`;
+      const provider = this.cookieSources.get(cookieKey);
+      if (provider) {
+        deps.add(provider);
+        continue;
+      }
+      let hits = this.pool.get(token) ?? [];
+      const matching = hits.filter((hit) => fieldName(hit[2]) === fieldName(name));
+      hits = matching.length ? matching : hits;
+      let reference;
+      if (hits.length === 1) {
+        const [variableName, prov] = this._extract(hits[0]);
+        deps.add(prov);
+        this.authProvider = prov;
+        this.credentialSources.push({ source: 'api_extract', case_id: prov, variable: variableName });
+        reference = `{{${variableName}}}`;
+      } else if (this.secretNames.has(token) && this.configuredCredentials.has(this.secretNames.get(token))) {
+        const cred = this.secretNames.get(token);
+        this.credentialSources.push({ source: 'configured_credential', name: cred });
+        reference = `\${ENV:${cred}}`;
+      } else {
+        reference = this.template(token);
+      }
+      explicit.push(`${name}=${reference}`);
+    }
+    return explicit.join('; ');
+  }
+
+  _businessHeaders(entry, deps) {
+    const headers = {};
+    for (const [name, value] of Object.entries(entry.headers ?? {})) {
+      if (name.toLowerCase() === 'cookie') {
+        const cks = this._requestCookies(value, deps);
+        if (cks) headers.Cookie = cks;
+        continue;
+      }
+      if (DROP_HEADERS.test(name)) continue;
+      const shown = name.split('-').map((p) => (p ? p[0].toUpperCase() + p.slice(1).toLowerCase() : '')).join('-');
+      if (name.toLowerCase() === 'authorization') {
+        const schemeMatch = SCHEME.exec(value);
+        headers[shown] = (schemeMatch ? `${schemeMatch[1]} ` : '')
+          + this.credential(schemeMatch ? schemeMatch[2] : value, shown, deps);
+      } else {
+        headers[shown] = this.scrub(value, name, deps);
+      }
+    }
+    return headers;
+  }
+
+  static isLogin(entry) {
+    return entry.method === 'POST' && LOGIN_PATH.test(entry.path) && entry.status < 400;
+  }
+
+  rememberCookies(entry, provider) {
+    for (const [name, value] of Object.entries(entry.cookies ?? {})) {
+      this.cookieSources.set(`${name}\0${value}`, provider);
+    }
+    if (Object.keys(entry.cookies ?? {}).length && Compiler.isLogin(entry)) {
+      this.cookieLogins.add(provider);
+    }
+  }
+
+  _loginDependencies(entry, deps) {
+    const rawCookies = harlib.cookies(entry.headers?.cookie ?? '');
+    for (const [name, val] of Object.entries(rawCookies)) {
+      const prov = this.cookieSources.get(`${name}\0${val}`);
+      if (prov) deps.add(prov);
+    }
+    const nonLogin = !this.rec.used_login && !this.rec.as_login;
+    const authCookies = Object.keys(rawCookies).some((name) => !(nonLogin && NON_AUTH_COOKIE.test(name)));
+    const signedIn = Object.hasOwn(entry.headers ?? {}, 'authorization') || authCookies;
+    const loginIds = new Set([this.auth.api_case, this.loginUiCase, this.authProvider].filter(Boolean));
+    const hasLoginDep = [...deps].some((d) => loginIds.has(d) || this.cookieLogins.has(d));
+    if (signedIn && !hasLoginDep && !this.rec.as_login) {
+      const fallback = this.auth.api_case || this.loginUiCase;
+      if (fallback) deps.add(fallback);
+    }
+  }
+
+  _observedRules(entry) {
+    const rules = { status: entry.status };
+    if (entry.mime === 'text/event-stream') {
+      this.notes.push(
+        `${entry.method} ${entry.path}：流式正文已保存为来源证据；此接口用例仅检查传输，请用 conversation build 配置多轮关联和独立答案预期`,
+      );
+    }
+    if (entry.response !== null && entry.response !== undefined) {
+      const fields = harlib.stableFields(entry.response, [entry.json, entry.params, entry.form]);
+      if (Object.keys(fields).length) {
+        rules.json_equals = Object.fromEntries(
+          Object.entries(fields).map(([ptr, val]) => [ptr, this.template(val)]),
+        );
+      }
+      const schema = harlib.inferSchema(entry.response);
+      if (schema.required?.length || schema.minProperties || schema.type === 'array') {
+        rules.schema = schema;
+      }
+    }
+    if (Object.keys(rules).length === 1 && entry.status < 300 && entry.status !== 204 && entry.status !== 205 && entry.mime) {
+      rules.header_contains = { 'content-type': entry.mime };
+    }
+    return rules;
+  }
+
+  addBusiness(entry, moduleName, existing = null) {
+    if (entry.body_note) {
+      this.notes.push(`${entry.method} ${entry.path}：${entry.body_note}，未生成接口用例`);
+      this.uncompiled.push({ protocol: 'http', method: entry.method, path: entry.path, reason: entry.body_note });
+      if (this.rec.as_login && this.loginUiCase && Compiler.isLogin(entry)) {
+        this.rememberCookies(entry, this.loginUiCase);
+      }
+      return null;
+    }
+    this.credentialSources = [];
+    this.unresolved = new Set();
+    const deps = new Set();
+    const pathParts = entry.path.split('/');
+    const segments = pathParts.map((segment, index) => {
+      const found = segment ? this.variable(segment, null, index > 0 ? pathParts[index - 1] : '') : null;
+      if (found) {
+        deps.add(found[1]);
+        return `{{${found[0]}}}`;
+      }
+      return this.template(segment);
+    });
+    const headers = this._businessHeaders(entry, deps);
+    const res = pathResource(segments.join('/'));
+    const params = this.scrub(entry.params, '', deps, res);
+    const body = entry.json !== null && entry.json !== undefined ? this.scrub(entry.json, '', deps, res) : null;
+    const form = entry.form ? this.scrub(entry.form, '', deps, res) : null;
+    this._loginDependencies(entry, deps);
+    const rules = this._observedRules(entry);
+    const verbMap = { GET: '查询', POST: '提交', PUT: '修改', PATCH: '修改', DELETE: '删除' };
+    const verb = verbMap[entry.method] ?? entry.method;
+    const technicalLabel = `${verb} ${segments.join('/')}${entry.status >= 400 ? `（返回 ${entry.status}）` : ''}`;
+    if (!Object.hasOwn(rules, 'json_equals') && !(rules.schema?.required?.length)) {
+      this.notes.push(`${entry.method} ${entry.path}：响应里没有适合自动断言的稳定字段，只校验了状态码和大致结构；需要更强的校验请人工补充`);
+    }
+    let caseObj = builder.api_case(
+      `TC-API-${String(this.nextNumber).padStart(3, '0')}`,
+      '【待确认：接口功能目标】',
+      entry.method,
+      segments.join('/'),
+      rules,
+      {
+        module: moduleName,
+        headers,
+        params,
+        json: body,
+        form,
+        depends_on: [...deps].sort(),
+        traffic: 'business',
+      },
+    );
+    caseObj.extensions.technical_capture_label = technicalLabel;
+    caseObj.extensions.oracle = {
+      source: 'observation',
+      verification: 'unverified',
+      note: '规则来自录制响应，只能作为回归基线；业务预期需与需求或独立数据核对',
+    };
+    const sig = this.signature(caseObj);
+    const repeated = this.cases.find((c) => this.signature(c) === sig);
+    if (repeated) {
+      this.rememberCookies(entry, repeated.id);
+      return null;
+    }
+    const match = existing instanceof Map
+      ? existing.get(sig)
+      : (existing && Object.hasOwn(existing, sig) ? existing[sig] : undefined);
+    let outcome;
+    if (match && match.assertions.status === entry.status) {
+      caseObj = structuredClone(match);
+      outcome = 'reused';
+      if (deps.size) {
+        caseObj.extensions.depends_on = [...new Set([...projects.dependsOn(caseObj), ...deps])].sort();
+        if (caseObj.preconditions === '无' || caseObj.preconditions.startsWith('前置用例：')) {
+          caseObj.preconditions = `前置用例：${caseObj.extensions.depends_on.join('、')}`;
+        }
+      }
+    } else {
+      this.nextNumber += 1;
+      outcome = 'new';
+    }
+    if (!caseObj.extensions.execution) caseObj.extensions.execution = {};
+    const execution = caseObj.extensions.execution;
+    if (Object.hasOwn(headers, 'Cookie')) execution.merge_cookies = true;
+    execution.credential_sources = [...this.credentialSources];
+    const usedRefs = secrets.references(caseObj);
+    const unresolvedList = [...this.unresolved].filter((n) => usedRefs.has(n)).sort();
+    if (unresolvedList.length) execution.unresolved_recorded_credentials = unresolvedList;
+    this.cases.push(caseObj);
+    this.rememberCookies(entry, caseObj.id);
+    for (const [ptr, key, value] of harlib.correlatable(entry.response)) {
+      const valStr = String(value);
+      if (!this.pool.has(valStr)) this.pool.set(valStr, []);
+      this.pool.get(valStr).push([this.cases.length - 1, ptr, key]);
+    }
+    return outcome;
+  }
+
+  markLogin() {
+    for (let index = 0; index < this.cases.length; index += 1) {
+      const c = this.cases[index];
+      if (c.method === 'POST' && LOGIN_PATH.test(c.path) && c.assertions.status < 400) {
+        const tokens = [];
+        for (const hits of this.pool.values()) {
+          for (const hit of hits) {
+            if (hit[0] === index && harlib.SENSITIVE.test(hit[2])) tokens.push(hit);
+          }
+        }
+        if (tokens.length || this.cookieLogins.has(c.id)) {
+          if (tokens.length) this._extract(tokens[0]);
+          this.auth.api_case = c.id;
+          const probe = this.cases.slice(index + 1).find(
+            (cand) => cand.method === 'GET' && projects.dependsOn(cand).includes(c.id) && cand.assertions.status === 200,
+          );
+          if (probe) this.auth.api_check_case = probe.id;
+          return;
+        }
+      }
+    }
+  }
+}
+
+function protocolObservations(entriesList) {
+  const observations = [];
+  for (const entry of entriesList) {
+    if (traffic.protocol(entry) === 'websocket') {
+      observations.push({
+        protocol: 'websocket',
+        reason: '握手和帧已保存为来源证据；当前编译器不把 WebSocket 转成 REST 用例',
+      });
+    } else if (traffic.category(entry) === 'unclassified_beacon') {
+      observations.push({
+        protocol: 'http',
+        reason: '浏览器 beacon 尚未关联独立业务目标，仅保留来源观察，不自动生成业务接口用例',
+      });
+    }
+  }
+  return observations;
+}
+
+function candidateVersions(projectId, candidates) {
+  const currentMap = new Map(projects.cases(projectId, { activeOnly: false }).map((c) => [c.id, c]));
+  for (const c of candidates) {
+    if (!c.requirement_ids?.length) c.requirement_ids = ['REQ-RECORDED'];
+    if (c.kind === 'api') {
+      if (!c.extensions.execution) c.extensions.execution = {};
+      c.extensions.execution.api_only = true;
+    }
+    const existing = currentMap.get(c.id);
+    if (existing && JSON.stringify(sortDeep(c)) !== JSON.stringify(sortDeep(existing))) {
+      c.revision = existing.revision + 1;
+    }
+  }
+}
+
+function cleanLeadingActions(startUrl, actions, { hasSetup }) {
+  const cleaned = [...actions];
+  if (cleaned.length && cleaned[0].action === 'tab_sync') {
+    const opened = cleaned[0].tabs?.opened ?? [];
+    if (opened.length && opened.every((item) => item.url === '' || item.url === 'about:blank')) {
+      cleaned.shift();
+    }
+  }
+  let resolvedStart = startUrl;
+  if (!hasSetup && cleaned.length && cleaned[0].action === 'goto' && cleaned[0].url) {
+    resolvedStart = cleaned.shift().url;
+  }
+  return [resolvedStart, cleaned];
+}
+
+function recordingVerification(rec) {
+  const observations = rec.steps.filter((s) => Object.hasOwn(s, 'recording_result')).map((s) => s.recording_result);
+  const verification = rec.steps.some((s) => Object.hasOwn(s, 'assertion')) ? 'verified' : 'unverified';
+  const extensions = { verification };
+  if (observations.length) {
+    extensions.recording_result = {
+      status: observations.some((row) => !row.passed) ? 'Fail' : 'Pass',
+      assertions: observations,
+    };
+  }
+  if (rec.verification_screenshots) {
+    extensions.verification_screenshots = rec.verification_screenshots;
+  }
+  return extensions;
+}
+
+export function build(projectId, rec, har, state, title, moduleName = '', category = '') {
+  const auth = projects.auth(projectId);
+  const [actions, checks] = splitSteps(rec.steps);
+  const setup = rec.setup_cases ?? [];
+  const [startUrl, cleanedActions] = cleanLeadingActions(rec.start_url, actions, { hasSetup: Boolean(setup.length) });
+  const uiId = candidatePublication.nextCaseId(projectId, 'ui');
+  const loginUi = rec.as_login ? uiId : (rec.used_login ? auth.ui_case : null);
+  const automation = { start_url: startUrl, actions: cleanedActions, assertions: checks };
+  if (setup.length) automation.setup_cases = setup;
+  const preparation = setup.flatMap((stage) => stage.automation.actions ?? []);
+  const uiCase = builder.ui_case(uiId, title, automation, {
+    module: moduleName || (rec.as_login ? '登录' : ''),
+    category: category || (rec.as_login ? '登录' : ''),
+    risk: uiRisk([...preparation, ...cleanedActions]),
+    depends_on: loginUi && loginUi !== uiId ? [loginUi] : null,
+    test_case_document: rec.test_case_document,
+  });
+  if (moduleName) uiCase.module = moduleName;
+  Object.assign(uiCase.extensions, recordingVerification(rec));
+  if (rec.workflow_binding) {
+    uiCase.extensions.workflow = Object.fromEntries(
+      Object.entries(rec.workflow_binding).filter(([k]) => k !== 'lease_token'),
+    );
+    uiCase.extensions.operation_ids = rec.operations ?? [];
+  }
+
+  const compiler = new Compiler(projectId, rec, state, loginUi);
+  const base = projects.config(projectId).base_url;
+  const [captured, notes] = harlib.entries(har, base);
+  compiler.notes.push(...notes);
+  const existing = new Map(
+    projects.cases(projectId).filter((c) => c.kind === 'api').map((c) => [compiler.signature(c), c]),
+  );
+  const business = harlib.dropTypeahead(captured.filter((e) => e.business));
+  const counts = { new: 0, reused: 0 };
+  const selectedSet = new Set(business);
+  for (const entry of captured) {
+    if (!selectedSet.has(entry)) {
+      if (rec.as_login && Compiler.isLogin(entry)) compiler.rememberCookies(entry, uiId);
+      continue;
+    }
+    if (rec.used_login && !rec.as_login && !Object.hasOwn(entry.headers, 'cookie')) {
+      entry.headers.cookie = '';
+    }
+    const outcome = compiler.addBusiness(entry, moduleName || '接口', existing);
+    if (outcome) counts[outcome] += 1;
+  }
+  compiler.uncompiled.push(...protocolObservations(har?.log?.entries ?? []));
+  if (compiler.uncompiled.length) {
+    compiler.notes.push('部分业务通信仅保存来源证据，尚未生成可执行接口用例；详见 api_uncompiled');
+  }
+  if (rec.as_login) {
+    compiler.auth.ui_case = uiId;
+    compiler.markLogin();
+  }
+  if (Object.keys(compiler.stateVariables).length) {
+    compiler.auth.state_variables = compiler.stateVariables;
+  }
+  if (!rec.steps.some((step) => Object.hasOwn(step, 'assertion'))) {
+    compiler.notes.push('没有记录断言：这条 UI 用例只验证动作可以完成；建议用 autoskill check 补充期望');
+  }
+  const candidates = [uiCase, ...compiler.cases];
+  candidateVersions(projectId, candidates);
+  const source = {
+    kind: 'recording',
+    session_id: rec.session_id,
+    started_at: rec.started_at,
+    rand: rec.rand,
+    steps_hash: executionInputs.contentHash(rec.steps),
+  };
+  if (setup.length) source.setup_hash = executionInputs.contentHash(setup);
+  const [, scope] = traffic.selected(har?.log?.entries ?? []);
+  return {
+    candidate_id: candidatePublication.identity(projectId, source),
+    candidates,
+    candidate_auth: compiler.auth,
+    candidate_source: source,
+    published_ids: [],
+    ui_case: {
+      id: uiId,
+      title,
+      steps: rec.steps.filter((s) => Object.hasOwn(s, 'action')).length + 1,
+      assertions: rec.steps.filter((s) => Object.hasOwn(s, 'assertion')).length,
+      ...(setup.length ? { setup_cases: setup.map((stage) => stage.case_id) } : {}),
+      verification: uiCase.extensions.verification,
+      recording_status: uiCase.extensions.recording_result?.status ?? 'Unverified',
+      depends_on: projects.dependsOn(uiCase),
+    },
+    api_cases: compiler.cases.map((c) => ({ id: c.id, title: c.title, depends_on: projects.dependsOn(c) })),
+    api_traffic: compiler.cases.length ? 'business' : 'none',
+    api_new: counts.new,
+    api_reused: counts.reused,
+    api_uncompiled: compiler.uncompiled,
+    api_compile_scope: {
+      ...scope,
+      business_candidates: business.length,
+      generated_api_cases: compiler.cases.length,
+    },
+    login: Object.fromEntries(['ui_case', 'api_case'].filter((k) => compiler.auth[k]).map((k) => [k, compiler.auth[k]])),
+    secrets: [...secrets.references([uiCase, ...compiler.cases])].sort(),
+    notes: [...new Set(compiler.notes)],
+  };
+}
+
+export const split_steps = splitSteps;
+export const ui_risk = uiRisk;
+export const var_name = varName;

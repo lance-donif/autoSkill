@@ -1,0 +1,68 @@
+{
+  "schema": 1,
+  "name": "test-cases",
+  "origin": "用户上传的 test-cases.rar",
+  "archive": {
+    "path": "upstream/test-cases.rar",
+    "sha256": "08f913f3c8d4de28fac9c19acd9481355c78f6ccbb2e427788dc3ec7df72307f",
+    "size": 14096
+  },
+  "source_files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "15c686164fa7b54db309ed7adc1e9e1bf08656269c5eaa16b1de9d51e035d941",
+      "size": 12569
+    },
+    {
+      "path": "agents/openai.yaml",
+      "sha256": "d7d3e662733646999dbb68bfcfb359b896c0831a040d386047fd64cf37b22490",
+      "size": 500
+    },
+    {
+      "path": "assets/icon.svg",
+      "sha256": "e9301497fa98ef56aaca7ede0857b9a18dc06c34040f0679c609a6bf49b1d38b",
+      "size": 420
+    },
+    {
+      "path": "references/workbook-rules.md",
+      "sha256": "dc89d38e2a865c678cc195c3e0083e350453f362cd67d8c4b58cd90a384ca17b",
+      "size": 6131
+    },
+    {
+      "path": "scripts/validate_test_cases.py",
+      "sha256": "0d134fb1c0585f1cb308066608e2294638e270d8063adf3068c38f35a275e798",
+      "size": 10145
+    }
+  ],
+  "adaptation": "ADAPTATION.md",
+  "profile": {
+    "id": "autoskill-test-cases-v1",
+    "minimum_sequence_digits": 3,
+    "business_level_marker": "autoskill:business-level=",
+    "deep_group_color": "BFBFBF",
+    "empty_scope": "expected_cases=0, no cases, one level-1 group",
+    "button_check": "complete search/add/submit label only"
+  },
+  "adapted_files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "1e5b0a4d4be6ccc9057aa3eb0243728e6e2adc4e2d5f578b13b56a1d5a2994fa",
+      "size": 1734
+    },
+    {
+      "path": "references/workbook-rules.md",
+      "sha256": "6f1f321ac0ca362c2f419dc94658d558747b1f8b71bfaa10d97a1efb0b06313b",
+      "size": 849
+    },
+    {
+      "path": "scripts/validate-test-cases.mjs",
+      "sha256": "a453b3aebfdb05e08eba738675fd081839d3084c3bb79d02f5b3f381a8256ab1",
+      "size": 17808
+    },
+    {
+      "path": "ADAPTATION.md",
+      "sha256": "de7f8741d1aba3d0609a13c5e9b13b426d1cd5d752889f24a6df66b651a0d2f3",
+      "size": 600
+    }
+  ]
+}

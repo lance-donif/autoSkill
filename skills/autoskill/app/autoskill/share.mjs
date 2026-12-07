@@ -1,0 +1,438 @@
+// Export and import portable full/sync project share archives without secret leaks.
+import { createHash } from 'node:crypto';
+import { mkdirSync, readdirSync, readFileSync, } from 'node:fs';
+import { dirname, join, relative, resolve as resolvePath } from 'node:path';
+import { hasRealAssertion, ROOT, validateWithSchema } from './core/store.mjs';
+import { newId, now, rows as queryRows } from './database.mjs';
+import { validateProject as validateDomainProject } from './domain.mjs';
+import { atomicWrite, isDirectory, isFile, isInside, isRecord, readJson, stableJson } from './files.mjs';
+import { localPath, projectsDir, workspace } from './paths.mjs';
+import { listAccounts, listPlatforms } from './platform-accounts.mjs';
+import * as projectCatalog from './project-catalog.mjs';
+import {
+  ID as PROJECT_ID,
+  cases as readProjectCases,
+  listProjects,
+  projectDocuments,
+  projectPath,
+  saveCases,
+  setAuth,
+  setConfig,
+  createProject,
+  deleteProject,
+} from './projects.mjs';
+import { names as listSecretNames } from './secrets.mjs';
+import { ensureInternalId, referencedAccountIds, stripPasswords } from './sync-conflicts.mjs';
+import { copyWindowsDacl } from './win32.mjs';
+import { openZip, packZip } from './zip.mjs';
+
+export const MANIFEST = 'manifest.json';
+export const PLATFORM_ACCOUNTS = 'platform-accounts.json';
+export const PASS_STATUSES = new Set(['pass', 'passed', 'ok', 'success']);
+export const SKIP_DIRS = new Set(['__pycache__', '.git', 'node_modules', '.venv']);
+export const DERIVED_DOCUMENTS = new Set(['cases.csv', 'cases.xlsx']);
+
+function normalizeRel(rel) {
+  return String(rel || '').replaceAll('\\', '/').replace(/^\/+/, '');
+}
+
+function isSafeRel(rel) {
+  const norm = normalizeRel(rel);
+  if (!norm || norm.includes('\0') || /^[a-z]:/i.test(norm)) return false;
+  const parts = norm.split('/');
+  return parts.every((p) => p !== '' && p !== '.' && p !== '..');
+}
+
+function archiveFile(outputPath, suffix = '.zip', { mode = 'pack', root = workspace() } = {}) {
+  if (outputPath === null || outputPath === undefined) {
+    return join(localPath(root), 'exports', `${mode}-${newId('share')}${suffix}`);
+  }
+  const raw = String(outputPath).trim();
+  if (!raw) throw new Error('归档输出路径不能为空');
+  return raw.toLowerCase().endsWith(suffix) ? resolvePath(raw) : resolvePath(`${raw}${suffix}`);
+}
+
+function collectProjectExtras(projectDir) {
+  const files = [];
+  const rootReal = resolvePath(projectDir);
+  const skipFiles = new Set(['project.json', 'config.json', 'auth.json', 'cases.json', 'cases.csv', 'cases.xlsx']);
+  const walk = (current) => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      if (SKIP_DIRS.has(entry.name)) continue;
+      const full = join(current, entry.name);
+      if (!isInside(rootReal, full)) continue;
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      const rel = relative(rootReal, full).replaceAll('\\', '/');
+      if (skipFiles.has(rel) || DERIVED_DOCUMENTS.has(rel)) continue;
+      if (rel.startsWith('domain/staging/')) continue;
+      files.push({ arcRel: rel, full });
+    }
+  };
+  if (isDirectory(rootReal)) walk(rootReal);
+  return files.sort((a, b) => a.arcRel.localeCompare(b.arcRel));
+}
+
+function projectSecretRefs(project) {
+  const refs = new Set();
+  for (const val of Object.values(project.auth?.secrets || {})) {
+    if (typeof val === 'string' && val.trim()) refs.add(val.trim());
+  }
+  const text = stableJson({ config: project.config, cases: project.cases || [] });
+  for (const match of text.matchAll(/\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}/g)) {
+    refs.add(match[1]);
+  }
+  return [...refs].sort();
+}
+
+function passedCaseIdsFromDb(projectId, rootDir) {
+  try {
+    const latest = queryRows(
+      'SELECT r.case_id, r.status FROM results r JOIN runs u ON u.id = r.run_id '
+      + "WHERE r.project_id = ? AND r.prerequisite = 0 AND u.trigger != 'login' ORDER BY r.id DESC",
+      [projectId],
+      rootDir,
+    );
+    const seen = new Set();
+    const passed = new Set();
+    for (const row of latest) {
+      if (seen.has(row.case_id)) continue;
+      seen.add(row.case_id);
+      if (PASS_STATUSES.has(String(row.status || '').toLowerCase())) passed.add(row.case_id);
+    }
+    return passed;
+  } catch {
+    return new Set();
+  }
+}
+
+function selectCasesForSync(projectId, casesList, rootDir) {
+  const passedDb = passedCaseIdsFromDb(projectId, rootDir);
+  const passed = [];
+  for (const item of casesList) {
+    if (!isRecord(item)) continue;
+    const last = String(item.last_result || item.status || '').toLowerCase();
+    if (!PASS_STATUSES.has(last) && !passedDb.has(item.id)) continue;
+    if (item.kind === 'api' && !hasRealAssertion(item.assertions ?? {})) continue;
+    const copy = structuredClone(item);
+    if (!isRecord(copy.extensions)) copy.extensions = {};
+    copy.extensions.internal_id = ensureInternalId(copy);
+    passed.push(copy);
+  }
+  return passed;
+}
+
+function buildArchiveEntries(projectIds, { syncOnly = false, includePlatformAccounts = true, root = workspace() } = {}) {
+  const selectedIds = projectIds?.length
+    ? projectIds.map((id) => String(id).trim()).filter(Boolean)
+    : listProjects(root).map((item) => item.id);
+  if (!selectedIds.length) throw new Error('没有可打包的项目');
+
+  const entries = [];
+  const manifestProjects = [];
+  const accountIdRefs = new Set();
+
+  for (const projectId of selectedIds) {
+    const docs = projectDocuments(projectId, root);
+    const projectDir = projectPath(projectId, root);
+    const allCases = readProjectCases(projectId, { root });
+    const selectedCases = syncOnly
+      ? selectCasesForSync(projectId, allCases, root)
+      : allCases.map((c) => {
+          const copy = structuredClone(c);
+          if (!isRecord(copy.extensions)) copy.extensions = {};
+          copy.extensions.internal_id = ensureInternalId(copy);
+          return copy;
+        });
+
+    const safeAuth = stripPasswords(docs.auth || {});
+    const safeConfig = stripPasswords(docs.config || {});
+    const safeMeta = stripPasswords(docs.metadata || {});
+
+    entries.push({ name: `projects/${projectId}/project.json`, data: stableJson(safeMeta) });
+    entries.push({ name: `projects/${projectId}/config.json`, data: stableJson(safeConfig) });
+    entries.push({ name: `projects/${projectId}/auth.json`, data: stableJson(safeAuth) });
+    entries.push({ name: `projects/${projectId}/cases.json`, data: stableJson(selectedCases) });
+
+    for (const acctId of referencedAccountIds(safeConfig, selectedCases)) accountIdRefs.add(acctId);
+
+    if (!syncOnly) {
+      for (const extra of collectProjectExtras(projectDir)) {
+        entries.push({ name: `projects/${projectId}/${extra.arcRel}`, data: readFileSync(extra.full) });
+      }
+    } else {
+      const reqFile = join(projectDir, 'analysis', 'requirements.json');
+      if (isFile(reqFile)) {
+        entries.push({ name: `projects/${projectId}/analysis/requirements.json`, data: readFileSync(reqFile) });
+      }
+      const knowledgeDir = join(projectDir, 'knowledge');
+      if (isDirectory(knowledgeDir)) {
+        for (const extra of collectProjectExtras(knowledgeDir)) {
+          entries.push({ name: `projects/${projectId}/knowledge/${extra.arcRel}`, data: readFileSync(extra.full) });
+        }
+      }
+    }
+
+    manifestProjects.push({
+      id: projectId,
+      name: safeMeta.name || projectId,
+      case_count: selectedCases.length,
+      sync_only: syncOnly,
+      required_secrets: projectSecretRefs({ auth: safeAuth, config: safeConfig, cases: selectedCases }),
+    });
+  }
+
+  if (includePlatformAccounts) {
+    const allPlatforms = listPlatforms(root);
+    const allAccounts = listAccounts({ includePassword: false, includeShared: false, root });
+    const filteredAccounts = syncOnly && accountIdRefs.size > 0
+      ? allAccounts.filter((acct) => accountIdRefs.has(acct.id))
+      : allAccounts;
+    const platIds = new Set(filteredAccounts.map((a) => a.platform_id).filter(Boolean));
+    const filteredPlatforms = syncOnly && platIds.size > 0
+      ? allPlatforms.filter((p) => platIds.has(p.id))
+      : allPlatforms;
+    const payload = {
+      schema: 1,
+      platforms: Object.fromEntries(filteredPlatforms.map((p) => [p.id, stripPasswords(p)])),
+      accounts: Object.fromEntries(filteredAccounts.map((a) => [a.id, stripPasswords(a)])),
+    };
+    entries.push({ name: PLATFORM_ACCOUNTS, data: stableJson(payload) });
+  }
+
+  const manifest = {
+    schema_version: 2,
+    format: syncOnly ? 'autoskill-sync-pack' : 'autoskill-share-pack',
+    mode: syncOnly ? 'sync' : 'full',
+    created_at: now(),
+    projects: manifestProjects,
+  };
+  entries.unshift({ name: MANIFEST, data: stableJson(manifest) });
+  return { entries, manifest };
+}
+
+export function pack(outputPath = null, projectIds = null, { syncOnly = false, includePlatformAccounts = true, root = workspace() } = {}) {
+  const destination = archiveFile(outputPath, '.zip', { mode: syncOnly ? 'sync' : 'full', root });
+  const { entries, manifest } = buildArchiveEntries(projectIds, { syncOnly, includePlatformAccounts, root });
+  const bytes = packZip(entries, { deterministic: true });
+  mkdirSync(dirname(destination), { recursive: true });
+  atomicWrite(destination, bytes);
+  return {
+    path: destination,
+    size: bytes.length,
+    mode: manifest.mode,
+    projects: manifest.projects,
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+  };
+}
+
+export function packFull(outputPath, projectIds = null, options = {}) {
+  return pack(outputPath, projectIds, { ...options, syncOnly: false });
+}
+
+export function packSync(outputPath, projectIds = null, options = {}) {
+  return pack(outputPath, projectIds, { ...options, syncOnly: true });
+}
+
+export function _safeMembers(zip) {
+  const members = [];
+  for (const name of zip.namelist()) {
+    const clean = normalizeRel(name);
+    if (!isSafeRel(clean)) throw new Error(`归档成员路径不安全：${name}`);
+    members.push(clean);
+  }
+  return members;
+}
+
+export function _manifestErrors(manifest, members) {
+  const errors = [];
+  if (!isRecord(manifest)) return ['归档 manifest.json 必须是 JSON 对象'];
+  if (!Array.isArray(manifest.projects)) errors.push('归档 manifest.json 缺少 projects 数组');
+  const memberSet = new Set(members);
+  for (const item of manifest.projects ?? []) {
+    if (!isRecord(item) || typeof item.id !== 'string' || !PROJECT_ID.test(item.id)) {
+      errors.push(`项目标识无效：${item?.id ?? ''}`);
+      continue;
+    }
+    if (!memberSet.has(`projects/${item.id}/project.json`)) {
+      errors.push(`缺少项目元文件：projects/${item.id}/project.json`);
+    }
+  }
+  return errors;
+}
+
+function readJsonMember(zip, name) {
+  const raw = zip.read(name).toString('utf8');
+  return JSON.parse(raw);
+}
+
+function _keepLocalReports(projectId, rootDir) {
+  const locDir = join(localPath(rootDir), 'task-report-locations');
+  const file = join(locDir, `${projectId}.json`);
+  if (!isFile(file)) return null;
+  try {
+    return readJson(file);
+  } catch {
+    return null;
+  }
+}
+
+export function _validateImport(archivePath, _rootDir = workspace()) {
+  const zip = openZip(archivePath);
+  try {
+    const members = _safeMembers(zip);
+    if (!members.includes(MANIFEST)) throw new Error('分享包缺少 manifest.json');
+    const manifest = readJsonMember(zip, MANIFEST);
+    const errors = _manifestErrors(manifest, members);
+    if (errors.length > 0) throw new Error(errors.join('；'));
+    const byProject = new Map();
+    for (const member of members) {
+      if (!member.startsWith('projects/')) continue;
+      const parts = member.split('/');
+      if (parts.length < 3) continue;
+      const pid = parts[1];
+      if (!byProject.has(pid)) byProject.set(pid, []);
+      byProject.get(pid).push(member);
+    }
+    return { manifest, members, byProject };
+  } finally {
+    zip.close();
+  }
+}
+
+function _importProject(zip, projectId, members, overwrite, rootDir) {
+  const prefix = `projects/${projectId}/`;
+  const hasProject = projectCatalog.exists(projectId, null, rootDir);
+  if (hasProject && !overwrite) return null;
+
+  const meta = members.includes(`${prefix}project.json`) ? readJsonMember(zip, `${prefix}project.json`) : { id: projectId, name: projectId };
+  const config = members.includes(`${prefix}config.json`) ? stripPasswords(readJsonMember(zip, `${prefix}config.json`)) : {};
+  const auth = members.includes(`${prefix}auth.json`) ? stripPasswords(readJsonMember(zip, `${prefix}auth.json`)) : {};
+  const importedCases = members.includes(`${prefix}cases.json`) ? readJsonMember(zip, `${prefix}cases.json`) : [];
+  if (!Array.isArray(importedCases)) throw new Error(`项目 ${projectId} 的 cases.json 必须是数组`);
+  const caseSchemaPath = join(ROOT, 'references', 'case.schema.json');
+  for (const item of importedCases) {
+    const errs = validateWithSchema(caseSchemaPath, item);
+    if (errs.length) throw new Error(`导入用例 ${projectId} 结构无效：${errs[0].json_path}：${errs[0].message}`);
+  }
+
+  const normalizedCases = importedCases.map((c) => {
+    const copy = structuredClone(c);
+    if (!isRecord(copy.extensions)) copy.extensions = {};
+    copy.extensions.internal_id = ensureInternalId(copy);
+    return copy;
+  });
+  const requirementRecords = members.includes(`${prefix}analysis/requirements.json`)
+    ? readJsonMember(zip, `${prefix}analysis/requirements.json`)
+    : null;
+  if (hasProject && overwrite) {
+    _keepLocalReports(projectId, rootDir);
+    deleteProject(projectId, rootDir);
+  }
+  createProject(
+    meta.name || projectId,
+    meta.start_url || meta.url || config.base_url || '',
+    meta.category || '',
+    projectId,
+    rootDir,
+  );
+  setConfig(projectId, config, rootDir);
+  setAuth(projectId, auth, rootDir);
+  saveCases(projectId, normalizedCases, {
+    requirementRecords: Array.isArray(requirementRecords) ? requirementRecords : null,
+    root: rootDir,
+  });
+
+  const targetDir = projectPath(projectId, rootDir);
+  for (const member of members) {
+    if (!member.startsWith(prefix)) continue;
+    const rel = member.slice(prefix.length);
+    if (!rel || ['project.json', 'config.json', 'auth.json', 'cases.json'].includes(rel) || DERIVED_DOCUMENTS.has(rel)) {
+      continue;
+    }
+    const target = join(targetDir, ...rel.split('/'));
+    if (!isInside(targetDir, target)) throw new Error(`项目内路径越界：${rel}`);
+    mkdirSync(dirname(target), { recursive: true });
+    atomicWrite(target, zip.read(member));
+  }
+
+  validateDomainProject(targetDir);
+  try {
+    copyWindowsDacl(projectsDir(rootDir), targetDir);
+  } catch {
+    // Non-fatal on restricted ACL environments or POSIX.
+  }
+
+  const configured = new Set(listSecretNames(rootDir));
+  const missingSecrets = projectSecretRefs({ auth, config, cases: normalizedCases }).filter((name) => !configured.has(name));
+
+  return {
+    id: projectId,
+    name: meta.name || projectId,
+    cases: normalizedCases.length,
+    missing_secrets: missingSecrets,
+  };
+}
+
+export function importPack(archivePath, { overwrite = false, root = workspace() } = {}) {
+  const { manifest, byProject } = _validateImport(archivePath, root);
+  const zip = openZip(archivePath);
+  const imported = [];
+  const skipped = [];
+  const failed = [];
+  try {
+    for (const item of manifest.projects ?? []) {
+      const projectId = item.id;
+      const members = byProject.get(projectId) ?? [];
+      try {
+        const info = _importProject(zip, projectId, members, overwrite, root);
+        if (info === null) {
+          skipped.push({ id: projectId, reason: '本机已有同名项目；加 --overwrite 用分享包里的版本替换' });
+        } else {
+          imported.push(info);
+        }
+      } catch (error) {
+        const issue = { id: projectId, reason: `项目导入失败，${error?.message || String(error)}` };
+        failed.push(issue);
+        skipped.push(issue);
+      }
+    }
+  } finally {
+    zip.close();
+  }
+
+  const missing = [...new Set(imported.flatMap((info) => info.missing_secrets))].sort();
+  let hint = '';
+  if (missing.length > 0) {
+    hint = '还需要设置凭据：' + missing.map((name) => `autoskill secret set ${name}`).join('；');
+  }
+  if (failed.length > 0) {
+    hint = '请处理失败项目的错误后重试。' + hint;
+  } else if (skipped.length > 0 && imported.length === 0) {
+    hint = '已保留本机同名项目。如需替换，请明确选择覆盖后重新导入。';
+  }
+  return {
+    imported,
+    skipped,
+    errors: failed,
+    secrets_restored: [],
+    missing_secrets: missing,
+    next: hint || '可以直接运行：autoskill run <项目>',
+  };
+}
+
+export { _archiveFilePlaceholder };
+function _archiveFilePlaceholder() { /* noop */ }
+
+export const _archiveFile = archiveFile;
+export const _archive_file = archiveFile;
+export const _safe_members = _safeMembers;
+export const _manifest_errors = _manifestErrors;
+export const _validate_import = _validateImport;
+export const _import_project = _importProject;
+export const pack_full = packFull;
+export const pack_sync = packSync;
+export const import_pack = importPack;

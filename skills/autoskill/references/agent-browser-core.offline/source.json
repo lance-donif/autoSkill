@@ -1,0 +1,21 @@
+{
+  "package": "agent-browser@0.43.0",
+  "source_path": "skill-data/core",
+  "license": "Apache-2.0",
+  "files": {
+    "SKILL.md": "ce552c01b0e7bfd009a776b7dfefdf86987f284e41dd83a12413c10674c52796",
+    "references/authentication.md": "a2e33211c129d0ed8122e1f49f17352085f053697f5a87835ce44c4f1b6594cf",
+    "references/commands.md": "ef907dfd92f2841e7a6b8e4aef68daa72b1562080fe31481bf151b7747879489",
+    "references/profiling.md": "72e06d93a1db483a4a1c508c18662f20dc7eb411d697a909294ae1e6cb5722ad",
+    "references/proxy-support.md": "667876aa2737a5750de1b282890b428b85ecd0c3cd5f2830a28acaed94d7ee76",
+    "references/session-management.md": "f41eddc027b1989f393cbe071403d40e9a3f2345ea88a08a25fef0fe2a93c076",
+    "references/snapshot-refs.md": "fd884bb46f9000ff914fb1b6e06a8de98b8f70c498ef17a59989e369bf4fee63",
+    "references/streaming.md": "92d10ccffb1d15f2d00179b3f8ae28797e483d7efb9e980633d50cca54793efc",
+    "references/trust-boundaries.md": "99046d95b7286c7eb27e7626272945eb7f1b04ee7d0f2f9d471e1ed22f235679",
+    "references/video-recording.md": "e00413cb58d6c2d2d32cafb1d3c7b11b0b35cf8f0f257345658faa1742d77fbc",
+    "references/webgpu.md": "a712891500530fc852b902cb453177c34ead1a225715f6ed8261251d52706f3d",
+    "templates/authenticated-session.sh": "3a44ce1ca1d6b8ff7b049e8456fb9cd383afa3e76f48532cc6dc836dc0f449e7",
+    "templates/capture-workflow.sh": "caa5fa01b654cab0849d77c7fcb2e07a64b2ba3b7bff4718e9a19d3c8d793177",
+    "templates/form-automation.sh": "b756214dd045ae2f9886979d09358333405e10c7f119cc2b42f5ba517ac574fb"
+  }
+}

@@ -1,0 +1,437 @@
+// Initialize, inspect and transfer one complete external data root without replacing program files.
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, rmdirSync, statSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, posix, resolve, win32 } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { resolve as resolveDataRef, UnmappedPathError } from './data-refs.mjs';
+import * as dataRuntime from './data-runtime.mjs';
+import * as dataTransfer from './data-transfer.mjs';
+import { isDirectory, isFile, isInside, isRecord } from './files.mjs';
+import { withNamedLock } from './locking.mjs';
+import * as maintenance from './maintenance.mjs';
+import { caseSkill, defaultWorkspace, SKILL, workspace } from './paths.mjs';
+import * as runtimeIdentity from './runtime-identity.mjs';
+import { BadZipError } from './zip.mjs';
+
+export class DataError extends Error {
+  constructor(code, message, details = {}) {
+    super(message);
+    this.code = code;
+    this.details = details;
+  }
+}
+
+function stamp() {
+  return new Date().toISOString().replace(/Z$/, '+00:00');
+}
+
+export function readMetadata(root) {
+  const file = join(String(root), 'data-root.json');
+  if (!isFile(file)) return {};
+  const value = dataTransfer.readJson(file);
+  if (!isRecord(value) || value.schema_version !== 1 || typeof value.data_id !== 'string' || !value.data_id) {
+    throw new DataError('invalid_data', '数据根标识无效，未覆盖原文件');
+  }
+  return value;
+}
+
+export function selectedWorkspace(expected, callback) {
+  const fn = typeof expected === 'function' ? expected : callback;
+  const expectedId = typeof expected === 'function' ? null : expected;
+  const root = workspace();
+  return maintenance.access(root, () => {
+    const dataId = readMetadata(root).data_id;
+    const identity = dataId ? `${dataId}:${runtimeIdentity.locationId(root)}` : null;
+    if (expectedId !== null && expectedId !== undefined && expectedId !== identity) {
+      throw new DataError('data_changed', '数据目录已变化，请刷新页面后重新选择');
+    }
+    return fn ? fn(identity) : identity;
+  });
+}
+
+function findSource(source) {
+  for (const child of ['', 'workspace', 'autoskill/workspace', 'skills/autoskill/workspace']) {
+    const folder = child ? join(source, child) : source;
+    if (isDirectory(folder) && ['data-root.json', 'projects', '.local'].some((n) => existsSync(join(folder, n)))) {
+      const skill = basename(folder) === 'workspace' ? dirname(folder) : null;
+      return [resolve(folder), skill];
+    }
+  }
+  throw new DataError('invalid_data', '没有找到完整数据目录；请选择数据根、旧 workspace、旧安装目录或 autoSkill 数据 ZIP');
+}
+
+function checkIdle(root) {
+  const active = dataRuntime.activities(root);
+  if (active.length) {
+    throw new DataError('data_busy', '以下录制、回放或浏览器仍在使用源数据，请结束后重试，原数据未修改', { activities: active });
+  }
+}
+
+function withGate(root, callback) {
+  checkIdle(root);
+  try {
+    return maintenance.exclusive(root, () => {
+      checkIdle(root);
+      return callback();
+    });
+  } catch (error) {
+    if (error instanceof DataError) throw error;
+    throw new DataError('data_busy', error.message, { activities: dataRuntime.activities(root) });
+  }
+}
+
+function originalPath(path, origin) {
+  if (!origin || !isInside(origin[0], path)) return path;
+  const rel = posix.join(...path.slice(origin[0].length).replaceAll('\\', '/').split('/').filter(Boolean));
+  const orig = origin[1];
+  const isWin = win32.isAbsolute(orig);
+  return isWin ? win32.join(orig, ...rel.split('/')) : posix.join(orig, ...rel.split('/'));
+}
+
+function transportPath(value, origin) {
+  if (origin) {
+    const orig = origin[1];
+    const isWin = win32.isAbsolute(orig);
+    const mod = isWin ? win32 : posix;
+    const rel = mod.relative(orig, value);
+    if (rel !== '..' && !rel.startsWith(`..${mod.sep}`) && !mod.isAbsolute(rel)) {
+      return join(origin[0], ...rel.split(/[\\/]/).filter(Boolean));
+    }
+  }
+  return value;
+}
+
+function uuid5Url(name) {
+  // Deterministic UUIDv5 using URL namespace 6ba7b811-9dad-11d1-80b4-00c04fd430c8.
+  const ns = Buffer.from('6ba7b8119dad11d180b400c04fd430c8', 'hex');
+  const hash = createHash('sha1').update(ns).update(String(name), 'utf8').digest();
+  hash[6] = (hash[6] & 0x0f) | 0x50;
+  hash[8] = (hash[8] & 0x3f) | 0x80;
+  return hash.subarray(0, 16).toString('hex');
+}
+
+function planSources(root, skill, { origin = null } = {}) {
+  const found = [];
+  if (skill) found.push(join(dirname(skill), 'autoskill-cases'));
+  if (process.env.AUTOSKILL_CASE_SKILL) {
+    try {
+      found.push(resolveDataRef(process.env.AUTOSKILL_CASE_SKILL, root));
+    } catch (err) {
+      if (err instanceof UnmappedPathError) {
+        found.push(resolve(transportPath(process.env.AUTOSKILL_CASE_SKILL, origin)));
+      } else throw err;
+    }
+  }
+  const database = join(root, '.local/autoskill.db');
+  if (isFile(database)) {
+    const conn = new DatabaseSync(database, { readOnly: true, timeout: 30_000 });
+    try {
+      const tables = new Set(conn.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name));
+      for (const table of ['runs', 'tasks']) {
+        if (!tables.has(table)) continue;
+        const cols = new Set(conn.prepare(`PRAGMA table_info(${table})`).all().map((r) => r.name));
+        if (!cols.has('plan_path')) continue;
+        for (const row of conn.prepare(`SELECT DISTINCT plan_path FROM ${table} WHERE plan_path!=''`).all()) {
+          try {
+            found.push(resolveDataRef(row.plan_path, root));
+          } catch (err) {
+            if (err instanceof UnmappedPathError) {
+              found.push(transportPath(row.plan_path, origin));
+            } else throw err;
+          }
+        }
+      }
+    } finally {
+      conn.close();
+    }
+  }
+  const out = [];
+  const seen = new Set();
+  for (const raw of found) {
+    const folder = resolve(raw);
+    if (isDirectory(folder) && !isInside(root, folder) && !seen.has(folder)) {
+      seen.add(folder);
+      out.push(folder);
+    }
+  }
+  return out;
+}
+
+function collectPlans(source, destination, metadata, skill, { origin = null } = {}) {
+  const copied = [];
+  const mappings = [...(metadata.path_mappings ?? [])];
+  for (const folder of planSources(source, skill, { origin })) {
+    const canonical = originalPath(folder, origin);
+    const existing = mappings.find((item) => item.source === canonical);
+    if (existing && isDirectory(join(destination, existing.destination))) continue;
+    const isDefault = skill !== null && folder === resolve(join(dirname(skill), 'autoskill-cases'));
+    const relative = isDefault
+      ? '.local/case-plans/default/autoskill-cases'
+      : `.local/case-plans/imported/${uuid5Url(canonical)}/autoskill-cases`;
+    const target = join(destination, relative);
+    if (existsSync(target)) {
+      throw new DataError('target_not_empty', '归集用例表的目标已存在，未覆盖', { root: target });
+    }
+    const inv = withGate(folder, () => dataTransfer.snapshot(folder, target));
+    mappings.push({ source: canonical, destination: relative });
+    copied.push({ source: canonical, destination: relative, files: Object.keys(inv.files).length });
+  }
+  metadata.path_mappings = mappings;
+  return copied;
+}
+
+function copyRuntimeSettings(skill, destination) {
+  const copied = [];
+  if (!skill) return copied;
+  const vendor = join(skill, 'vendor');
+  if (!isDirectory(vendor)) return copied;
+  for (const targetName of readdirSync(vendor)) {
+    const file = join(vendor, targetName, 'runtime-settings.json');
+    if (!isFile(file)) continue;
+    const dest = join(destination, '.local/runtime-settings', `${targetName}.json`);
+    if (!existsSync(dest)) {
+      mkdirSync(dirname(dest), { recursive: true });
+      copyFileSync(file, dest);
+      copied.push(`.local/runtime-settings/${targetName}.json`);
+    }
+  }
+  return copied;
+}
+
+function newMetadata(root, existing = null, { legacy = false } = {}) {
+  const value = { ...(existing || {}), schema_version: 1, data_id: existing?.data_id || randomUUID().replaceAll('-', '') };
+  if (!value.created_at) value.created_at = stamp();
+  if (!value.legacy_roots) value.legacy_roots = [];
+  value.locations = [...new Set([...(value.locations ?? []), String(root)])];
+  if (!Object.hasOwn(value, 'legacy_dashboard_import_eligible')) {
+    value.legacy_dashboard_import_eligible = legacy;
+  }
+  return value;
+}
+
+export function status(rootDir = workspace()) {
+  const root = resolve(rootDir);
+  const metadata = readMetadata(root);
+  const legacy = join(SKILL, 'workspace');
+  const external = process.env.AUTOSKILL_CASE_SKILL ?? null;
+  const selected = caseSkill(root);
+  return {
+    root,
+    data_id: metadata.data_id ?? null,
+    initialized: Boolean(Object.keys(metadata).length),
+    legacy_source: isDirectory(legacy) && resolve(legacy) !== root ? legacy : null,
+    external_case_skill: {
+      path: external,
+      resolved: selected,
+      exists: isDirectory(selected),
+      inside_data_root: isInside(root, selected),
+    },
+    activity: dataRuntime.activities(root),
+    suggested_import_target: join(dirname(root), `${basename(root)}-imported`),
+    legacy_dashboard_import_eligible: Boolean(metadata.legacy_dashboard_import_eligible),
+    note: '数据目录包含用例、凭据、登录态、工作流、执行记录和证据；程序更新只替换程序目录。',
+  };
+}
+
+function isEmptyDir(target) {
+  if (!existsSync(target)) return true;
+  if (!isDirectory(target)) return false;
+  return readdirSync(target).length === 0;
+}
+
+function ensureEmptyTarget(target) {
+  if (!isEmptyDir(target)) {
+    throw new DataError('target_not_empty', '导入目标必须是新的或空的数据目录；原数据未合并、覆盖或删除', { root: target });
+  }
+}
+
+export function ensureInitialized(rootDir = workspace()) {
+  const root = resolve(rootDir);
+  let metadata = readMetadata(root);
+  const marker = dataTransfer.readJson(join(root, '.local/runtime-location.json'));
+  if (!Object.keys(metadata).length && runtimeIdentity.isLocal(marker, root)) {
+    maintenance.access(root, () => {
+      withNamedLock('data-root', 'metadata', () => {
+        metadata = readMetadata(root);
+        if (!Object.keys(metadata).length) {
+          metadata = newMetadata(root);
+          dataTransfer.writeJson(join(root, 'data-root.json'), metadata);
+        }
+      }, root);
+    });
+  }
+  if (
+    Object.keys(metadata).length
+    && runtimeIdentity.isLocal(marker, root)
+    && !isFile(join(root, '.local/relocation-pending.json'))
+    && !planSources(root, null).length
+  ) {
+    return { status: 'ready', root, data_id: metadata.data_id };
+  }
+  const legacy = join(SKILL, 'workspace');
+  if (isEmptyDir(root) && !process.env.AUTOSKILL_WORKSPACE && root === defaultWorkspace() && isDirectory(legacy) && resolve(legacy) !== root) {
+    return importData(legacy, root);
+  }
+  return withGate(root, () => {
+    mkdirSync(root, { recursive: true });
+    const [meaningful] = dataTransfer.inventory(root);
+    const meta = newMetadata(root, readMetadata(root), { legacy: Boolean(Object.keys(meaningful).length) });
+    const collected = collectPlans(root, root, meta, null);
+    dataTransfer.writeJson(join(root, 'data-root.json'), meta);
+    const attachment = dataRuntime.attach(root);
+    return { status: 'ready', root, data_id: meta.data_id, collected_case_plans: collected, ...attachment };
+  });
+}
+
+export function importData(source, target = null, { originalSource = null } = {}) {
+  const src = resolve(String(source));
+  const dst = target !== null && target !== undefined ? resolve(String(target)) : workspace();
+  ensureEmptyTarget(dst);
+  if (src === dst || isInside(src, dst) || isInside(dst, src)) {
+    throw new DataError('invalid_data', '导入源与目标不能相同或互相包含');
+  }
+  mkdirSync(dirname(dst), { recursive: true });
+  return maintenance.exclusive(dst, () => {
+    const tempBase = mkdtempSync(join(dirname(dst), '.autoskill-data-import-'));
+    let metadata;
+    try {
+      const stage = join(tempBase, 'data');
+      mkdirSync(stage);
+      let manifest;
+      if (isFile(src)) {
+        try {
+          manifest = dataTransfer.extract(src, stage);
+        } catch (err) {
+          if (err instanceof BadZipError || err.code === 'ERR_INVALID_ARG_TYPE') {
+            throw new DataError('invalid_data', `ZIP 无法完整读取或校验失败，未发布数据：${err.message}`);
+          }
+          throw err;
+        }
+        const stageMeta = readMetadata(stage);
+        metadata = newMetadata(dst, stageMeta, { legacy: !Object.keys(stageMeta).length });
+      } else {
+        const [actual, skill] = findSource(src);
+        manifest = withGate(actual, () => {
+          const snap = dataTransfer.snapshot(actual, stage);
+          const origin = originalSource !== null ? [src, String(originalSource)] : null;
+          const canonical = originalPath(actual, origin);
+          const stageMeta = readMetadata(stage);
+          metadata = newMetadata(dst, stageMeta, { legacy: !Object.keys(stageMeta).length });
+          metadata.legacy_roots = [...new Set([...metadata.legacy_roots, canonical])];
+          dataTransfer.writeJson(join(stage, 'data-root.json'), metadata);
+          collectPlans(stage, stage, metadata, skill, { origin });
+          copyRuntimeSettings(skill, stage);
+          return snap;
+        });
+      }
+      metadata.legacy_roots = [...new Set([...metadata.legacy_roots, ...(metadata.locations ?? [])])];
+      metadata.locations = [...new Set([...(metadata.locations ?? []), dst])];
+      dataTransfer.writeJson(join(stage, 'data-root.json'), metadata);
+      dataRuntime.attach(stage, { force: true, locationRoot: dst });
+      dataTransfer.writeJson(join(stage, '.local/data-import.json'), {
+        source: String(originalSource || src),
+        root: dst,
+        at: stamp(),
+        source_manifest: manifest,
+        original_source_retained: true,
+      });
+      dataTransfer.syncTree(stage);
+      ensureEmptyTarget(dst);
+      try {
+        if (existsSync(dst)) rmdirSync(dst);
+        dataTransfer.publishDirectory(stage, dst);
+      } catch (error) {
+        if (['EEXIST', 'ENOTEMPTY', 'ENOTDIR'].includes(error.code)) {
+          throw new DataError('target_not_empty', '导入发布时目标目录发生变化，未覆盖或删除其中的数据，请选择空目录重试', { root: dst });
+        }
+        throw error;
+      }
+    } finally {
+      rmSync(tempBase, { recursive: true, force: true });
+    }
+    const [files] = dataTransfer.inventory(dst);
+    const fileCount = Object.keys(files).length;
+    return {
+      status: 'imported',
+      source: String(originalSource || src),
+      root: dst,
+      data_id: metadata.data_id,
+      files: fileCount,
+      requires_restart: dst !== workspace(),
+      manifest: { files: fileCount, verified: true },
+      note: '已导入，原目录保留；导入到另一目录时尚未启用，请修改 workspace 配置并重启。',
+    };
+  });
+}
+
+export function exportData(destination = null, rootDir = workspace()) {
+  ensureInitialized(rootDir);
+  const root = resolve(rootDir);
+  const nowStamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*$/, '').replace('T', '-');
+  const dest = destination !== null && destination !== undefined
+    ? resolve(String(destination))
+    : join(dirname(root), `${basename(root)}-${nowStamp}-${randomUUID().replaceAll('-', '').slice(0, 8)}.zip`);
+  if (isInside(root, dest)) {
+    throw new DataError('invalid_data', '完整数据包请保存到数据目录之外，避免把导出文件再次收入自身');
+  }
+  let inv;
+  let meta;
+  withGate(root, () => {
+    const tempParent = existsSync(dirname(root)) ? dirname(root) : tmpdir();
+    const tempBase = mkdtempSync(join(tempParent, '.autoskill-data-export-'));
+    try {
+      const stage = join(tempBase, 'data');
+      mkdirSync(stage);
+      inv = dataTransfer.snapshot(root, stage);
+      meta = readMetadata(stage);
+      const manifest = { format: 'autoskill-data', schema_version: 1, data_id: meta.data_id, created_at: stamp(), ...inv };
+      dataTransfer.archive(stage, dest, manifest);
+    } finally {
+      rmSync(tempBase, { recursive: true, force: true });
+    }
+  });
+  const exportId = randomUUID().replaceAll('-', '');
+  const fileCount = Object.keys(inv.files).length;
+  const result = {
+    status: 'exported',
+    root,
+    data_id: meta.data_id,
+    archive: dest,
+    files: fileCount,
+    export_id: exportId,
+    download_url: `/api/data/exports/${exportId}`,
+    sha256: dataTransfer.digest(dest),
+    size: statSync(dest).size,
+    manifest: { files: fileCount, verified: true, sqlite: inv.sqlite, omitted_runtime: inv.omitted_runtime },
+  };
+  dataTransfer.writeJson(join(root, '.local/data-exports', `${exportId}.json`), {
+    ...result,
+    location: { machine_id: runtimeIdentity.machineId(), location_id: runtimeIdentity.locationId(root) },
+  });
+  return result;
+}
+
+export function downloadFile(exportId, rootDir = workspace()) {
+  if (typeof exportId !== 'string' || !/^[a-f0-9]{32}$/.test(exportId)) {
+    throw new DataError('not_found', '数据导出标识无效');
+  }
+  const receipt = dataTransfer.readJson(join(rootDir, '.local/data-exports', `${exportId}.json`), {});
+  if (!Object.keys(receipt).length || receipt.export_id !== exportId || !runtimeIdentity.isLocal(receipt.location, rootDir)) {
+    throw new DataError('not_found', '当前数据位置没有可下载的这份导出，请重新导出');
+  }
+  const file = receipt.archive;
+  if (!isFile(file) || statSync(file).size !== receipt.size || dataTransfer.digest(file) !== receipt.sha256) {
+    throw new DataError('invalid_data', '导出文件不存在或已变化，不能交付为原数据包');
+  }
+  return file;
+}
+
+export const _metadata = readMetadata;
+export const selected_workspace = selectedWorkspace;
+export const ensure_initialized = ensureInitialized;
+export const import_data = importData;
+export const export_data = exportData;
+export const download_file = downloadFile;

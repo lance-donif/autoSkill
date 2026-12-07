@@ -1,0 +1,708 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { isIP } from 'node:net';
+
+export const LOCATOR_KINDS = ['testid', 'role', 'label', 'placeholder', 'text', 'css', 'xpath'];
+
+// Each entry is [needs a target, required field names].
+export const ACTIONS = {
+  goto: [false, ['url']],
+  reload: [false, []],
+  tab_new: [false, ['tab', 'url']],
+  tab_switch: [false, ['tab']],
+  tab_close: [false, ['tab', 'active']],
+  tab_sync: [false, ['tabs']],
+  fill: [true, ['value']],
+  type: [true, ['value']],
+  click: [true, []],
+  dblclick: [true, []],
+  hover: [true, []],
+  press: [false, ['key']],
+  check: [true, []],
+  uncheck: [true, []],
+  select: [true, ['value']],
+  wait_visible: [true, []],
+  wait_hidden: [true, []],
+  captcha: [true, ['image']],
+  upload: [true, ['files']],
+  dialog: [false, ['response']],
+};
+export const ASSERTIONS = {
+  visible: [true, []],
+  hidden: [true, []],
+  enabled: [true, []],
+  disabled: [true, []],
+  count: [true, ['expected']],
+  min_count: [true, ['expected']],
+  text: [true, ['expected']],
+  contains: [true, ['expected']],
+  not_contains: [true, ['expected']],
+  value: [true, ['expected']],
+  checked: [true, []],
+  attribute: [true, ['attribute', 'expected']],
+  url: [false, ['expected']],
+  url_contains: [false, ['expected']],
+  title: [false, ['expected']],
+};
+export const ACTION_NAMES = {
+  goto: '打开', reload: '刷新页面', fill: '输入', type: '逐字输入', click: '点击',
+  dblclick: '双击', hover: '悬停', press: '按键', check: '勾选', uncheck: '取消勾选',
+  select: '选择', wait_visible: '等待出现', wait_hidden: '等待消失', tab_new: '新建标签页',
+  tab_switch: '切换标签页', tab_close: '关闭标签页', tab_sync: '跟随新窗口或关闭返回', captcha: '识别验证码并填入',
+  upload: '上传文件', dialog: '处理弹窗',
+};
+export const ASSERTION_NAMES = {
+  visible: '可见', hidden: '不可见', enabled: '可用', disabled: '禁用', count: '数量为', min_count: '数量至少为', text: '文本为', contains: '文本包含', not_contains: '文本不包含',
+  value: '输入值为', checked: '勾选状态为', attribute: '属性', url: '地址为', url_contains: '地址包含', title: '页面标题为',
+};
+export const LOCATOR_LABELS = { testid: '测试标识', label: '标签', placeholder: '占位提示', text: '文字', css: '选择器', xpath: 'XPath' };
+export const RAND = '{{RAND}}';
+export const VARIABLE = /\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}/g;
+
+class ValueError extends Error { name = 'ValueError'; }
+class PermissionError extends Error { name = 'PermissionError'; }
+class AttributeError extends Error { name = 'AttributeError'; }
+class KeyError extends Error { name = 'KeyError'; }
+
+const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const isNonemptyString = (value) => typeof value === 'string' && value.length > 0;
+const isIndex = (value) => Number.isInteger(value) && value >= 0;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional ASCII control-character sanitization
+const strip = (value) => value.replace(/^[\p{White_Space}\u001c-\u001f]+|[\p{White_Space}\u001c-\u001f]+$/gu, '');
+const expansion = new AsyncLocalStorage();
+
+function typeName(value) {
+  if (value == null) return 'NoneType';
+  if (Array.isArray(value)) return 'list';
+  if (isObject(value)) return 'dict';
+  if (typeof value === 'boolean') return 'bool';
+  if (typeof value === 'number') return Number.isInteger(value) ? 'int' : 'float';
+  return typeof value === 'string' ? 'str' : typeof value;
+}
+
+function requireHashable(value) {
+  if (value !== null && typeof value === 'object') throw new TypeError(`unhashable type: '${typeName(value)}'`);
+}
+
+function get(object, key, fallback = null) {
+  if (!isObject(object)) throw new AttributeError(`'${typeName(object)}' object has no attribute 'get'`);
+  requireHashable(key);
+  return Object.hasOwn(object, key) ? object[key] : fallback;
+}
+
+function startsWith(value, prefix) {
+  if (typeof value !== 'string') throw new AttributeError(`'${typeName(value)}' object has no attribute 'startswith'`);
+  return value.startsWith(prefix);
+}
+
+function truthy(value) {
+  if (Array.isArray(value)) return value.length > 0;
+  if (isObject(value)) return Object.keys(value).length > 0;
+  return Boolean(value) || Number.isNaN(value);
+}
+
+function quoted(value) {
+  const quote = value.includes("'") && !value.includes('"') ? '"' : "'";
+  const escaped = value.replace(/[\p{C}\p{Z}\\'"]/gu, (char) => {
+    if (char === quote || char === '\\') return '\\' + char;
+    if (char === '\t') return '\\t';
+    if (char === '\n') return '\\n';
+    if (char === '\r') return '\\r';
+    if (char === ' ' || char === '"' || char === "'") return char;
+    const point = char.codePointAt(0);
+    if (point < 256) return '\\x' + point.toString(16).padStart(2, '0');
+    if (point < 65536) return '\\u' + point.toString(16).padStart(4, '0');
+    return '\\U' + point.toString(16).padStart(8, '0');
+  });
+  return quote + escaped + quote;
+}
+
+// Use the legacy interpolation text for extracted JSON, including nested values.
+function display(value, nested = false) {
+  if (value == null) return 'None';
+  if (typeof value === 'boolean') return value ? 'True' : 'False';
+  if (typeof value === 'string') return nested ? quoted(value) : value;
+  if (Array.isArray(value)) return '[' + value.map((item) => display(item, true)).join(', ') + ']';
+  if (isObject(value)) {
+    return '{' + Object.entries(value).map(([key, item]) => `${quoted(key)}: ${display(item, true)}`).join(', ') + '}';
+  }
+  if (typeof value === 'number') {
+    if (Number.isNaN(value)) return 'nan';
+    if (!Number.isFinite(value)) return value < 0 ? '-inf' : 'inf';
+    if (Object.is(value, -0)) return '-0.0';
+    if (value !== 0 && Math.abs(value) < 1e-4) {
+      return value.toExponential().replace(/e([+-])(\d)$/, (_match, sign, digit) => `e${sign}0${digit}`);
+    }
+  }
+  return String(value);
+}
+
+/**
+ * Enter an isolated expansion scope for each parallel run or case before calling set_rand and set_variables,
+ * and run the async callback inside it.
+ * The scope starts empty and restores the outer scope when nested calls finish; return values or Promises
+ * are passed through unchanged. set_variables keeps a reference to non-empty objects, so callers should
+ * supply a separate variables map for each parallel run.
+ * @example
+ * await with_expansion_scope(async () => {
+ *   set_rand(caseToken);
+ *   set_variables(caseInputs);
+ *   return replay(expand(automation));
+ * });
+ */
+export function with_expansion_scope(callback) {
+  return expansion.run({}, callback);
+}
+
+export function set_rand(value) {
+  expansion.enterWith({ ...expansion.getStore(), token: value });
+}
+
+export function set_variables(values) {
+  expansion.enterWith({ ...expansion.getStore(), variables: truthy(values) ? values : null });
+}
+
+export function expand(value) {
+  const { token, variables } = expansion.getStore() ?? {};
+  const visit = (item) => {
+    if (Array.isArray(item)) return item.map(visit);
+    if (isObject(item)) return Object.fromEntries(Object.entries(item).map(([key, child]) => [key, visit(child)]));
+    if (typeof item !== 'string') return item;
+    let text = item;
+    if (truthy(token)) {
+      if (typeof token !== 'string') throw new TypeError(`replace() argument 2 must be str, not ${typeName(token)}`);
+      text = text.replaceAll(RAND, () => token);
+    }
+    return variables ? text.replace(VARIABLE, (match, name) => (
+      Object.hasOwn(variables, name) ? display(variables[name]) : match
+    )) : text;
+  };
+  return visit(value);
+}
+
+export function variable_references(value) {
+  const found = new Set();
+  const pattern = new RegExp(VARIABLE);
+  const visit = (item) => {
+    if (typeof item === 'string') {
+      for (const match of item.matchAll(pattern)) found.add(match[1]);
+    } else if (Array.isArray(item) || isObject(item)) {
+      for (const child of Object.values(item)) visit(child);
+    }
+  };
+  visit(value);
+  return [...found];
+}
+
+export function unresolved_variables(value) {
+  return variable_references(value);
+}
+
+function iterable(value) {
+  if (typeof value === 'string' || Array.isArray(value)) return value;
+  if (isObject(value)) return Object.keys(value);
+  throw new TypeError(`'${typeName(value)}' object is not iterable`);
+}
+
+function copyLocator(value) {
+  if (isObject(value)) return { ...value };
+  // Saved locators are objects. Legacy dict-style conversion also accepts key/value pairs.
+  return Object.fromEntries(Array.from(iterable(value), (entry, index) => {
+    if (entry == null || ['boolean', 'number'].includes(typeof entry)) {
+      throw new TypeError(`cannot convert dictionary update sequence element #${index} to a sequence`);
+    }
+    const pair = [...iterable(entry)];
+    if (pair.length !== 2) throw new ValueError(`dictionary update sequence element #${index} has length ${pair.length}; 2 is required`);
+    requireHashable(pair[0]);
+    return pair;
+  }));
+}
+
+export function locators(step) {
+  const found = Array.from(iterable(get(step, 'locators', [])), copyLocator);
+  if (Object.hasOwn(step, 'selector')) {
+    const selector = step.selector;
+    found.push(startsWith(selector, 'xpath=') ? { by: 'xpath', value: selector.slice(6) } : { by: 'css', value: selector });
+  }
+  if (Object.hasOwn(step, 'placeholder')) found.push({ by: 'placeholder', value: step.placeholder });
+  if (Object.hasOwn(step, 'role')) found.push({ by: 'role', role: step.role, name: get(step, 'name') });
+  return found;
+}
+
+export function describe_locator(locator) {
+  const kind = get(locator, 'by');
+  const { nth } = locator;
+  const suffix = Number.isInteger(nth) || typeof nth === 'boolean' ? ` 第${Number(nth) + 1}个` : '';
+  if (kind === 'role') {
+    const name = get(locator, 'name');
+    return display(get(locator, 'role')) + (truthy(name) ? `「${display(name)}」` : '') + suffix;
+  }
+  return `${display(get(LOCATOR_LABELS, kind, kind))} ${display(get(locator, 'value'))}${suffix}`;
+}
+
+export function describe(step) {
+  const [target] = locators(step);
+  const where = target ? describe_locator(target) : '';
+  if (Object.hasOwn(step, 'action')) {
+    const op = step.action;
+    const text = get(ACTION_NAMES, op, op);
+    if (startsWith(op, 'tab_')) {
+      const active = get(get(step, 'tabs', {}), 'active', '');
+      return strip(`${text} ${display(get(step, 'tab', active))}`);
+    }
+    if (op === 'goto') return `${text} ${display(get(step, 'url'))}`;
+    if (op === 'upload') {
+      const files = Array.isArray(step.files) ? step.files.join('、') : display(get(step, 'files'));
+      return `在 ${where} ${text}「${files}」`;
+    }
+    if (op === 'dialog') {
+      const act = step.response === 'dismiss' ? '取消' : '确认';
+      const extra = step.prompt_text ? `并输入「${display(step.prompt_text)}」` : '';
+      return `${text}（${act}${extra}）`;
+    }
+    if (['fill', 'type', 'select'].includes(op)) return `在 ${where} ${text}「${display(get(step, 'value'))}」`;
+    if (op === 'press') {
+      const focus = where || (step.key_target === 'active' ? '当前焦点' : '');
+      return `${text} ${display(get(step, 'key'))}` + (focus ? `（${focus}）` : '');
+    }
+    return strip(`${text} ${where}`);
+  }
+  const op = get(step, 'assertion');
+  const text = display(get(ASSERTION_NAMES, op, op));
+  if (['visible', 'hidden', 'enabled', 'disabled'].includes(op)) return `${where} ${text}`;
+  if (op === 'checked') return `${where} ${truthy(get(step, 'expected', true)) ? '已勾选' : '未勾选'}`;
+  const expected = display(get(step, 'expected'));
+  if (['url', 'url_contains', 'title'].includes(op)) return `${text}「${expected}」`;
+  if (op === 'attribute') return `${where} 的属性 ${display(get(step, 'attribute'))} 为「${expected}」`;
+  return `${where} ${text}「${expected}」`;
+}
+
+function checkFieldIdentity(locator, where) {
+  if (locator.unique !== true || Object.hasOwn(locator, 'nth')) {
+    throw new ValueError(`${where}：唯一控件定位需要带名称的角色，不能指定匹配序号`);
+  }
+  if (!isNonemptyString(locator.name)) throw new ValueError(`${where}：唯一控件定位缺少名称`);
+  if (!Object.hasOwn(locator, 'anchor')) return;
+  const { anchor } = locator;
+  if (!isObject(anchor) || Object.keys(anchor).length !== 2 || !['css', 'testid'].includes(anchor.by) || !isNonemptyString(anchor.value)) {
+    throw new ValueError(`${where}：唯一控件的锚点需要有效的 CSS 或测试标识`);
+  }
+}
+
+/** Validate a replay candidate or entry-point locator, tagging errors with the caller-supplied field label. */
+export function _check_locator(locator, where) {
+  if (!isObject(locator) || !LOCATOR_KINDS.includes(locator.by)) {
+    throw new ValueError(`${where}：定位方式必须是 ${LOCATOR_KINDS.join(' / ')} 之一`);
+  }
+  if (locator.by === 'role') {
+    if (!isNonemptyString(locator.role)) throw new ValueError(`${where}：role 定位缺少 role`);
+  } else if (!isNonemptyString(locator.value)) {
+    throw new ValueError(`${where}：定位缺少 value`);
+  }
+  if (Object.hasOwn(locator, 'nth') && !isIndex(locator.nth)) throw new ValueError(`${where}：nth 必须是从 0 开始的整数`);
+  if (Object.hasOwn(locator, 'context')) throw new ValueError(`${where}：context 应声明在步骤上，不能嵌入定位候选`);
+  if (locator.by === 'role' && Object.hasOwn(locator, 'unique') && locator.unique !== false) {
+    checkFieldIdentity(locator, where);
+  }
+  if (!Object.hasOwn(locator, 'xpath_anchor')) return;
+  if (locator.by !== 'xpath' || typeof locator.xpath_anchor !== 'string' || !strip(locator.xpath_anchor)) {
+    throw new ValueError(`${where}：xpath_anchor 必须是 XPath 的非空 CSS 元素锚点`);
+  }
+  if (!locator.value.startsWith('.')) throw new ValueError(`${where}：带元素锚点的 XPath 必须以 . 开始`);
+}
+
+function checkContext(context, where) {
+  if (!Array.isArray(context)) throw new ValueError(`${where}：context 必须是有序的 frame / shadow 路径数组`);
+  for (const [index, segment] of context.entries()) {
+    const layer = `第 ${index + 1} 层上下文`;
+    if (!isObject(segment) || !['frame', 'shadow'].includes(segment.kind)) {
+      throw new ValueError(`${where}：${layer}必须是 frame 或 shadow`);
+    }
+    if (!Array.isArray(segment.locators) || segment.locators.length === 0) {
+      throw new ValueError(`${where}：${layer}缺少 locators`);
+    }
+    for (const locator of segment.locators) _check_locator(locator, `${where} ${layer}`);
+  }
+}
+
+const SENSITIVE_UPLOAD_PATTERN = /(^|[\\/])(\.ssh|\.aws|\.gnupg|\.env(\..*)?|id_rsa|id_ed25519|secrets\.json|shadow|passwd)([\\/]|$)|[\\/]opt[\\/]antigravity[\\/]tokens([\\/]|$)/i;
+
+export function is_safe_upload_path(filePath) {
+  const raw = String(filePath ?? '').trim();
+  if (!raw || raw.includes('\0')) return false;
+  return !SENSITIVE_UPLOAD_PATTERN.test(raw);
+}
+
+function checkUpload(step, where) {
+  const raw = step.files;
+  const list = Array.isArray(raw) ? raw : (typeof raw === 'string' ? [raw] : null);
+  if (!list || list.length === 0 || list.some((item) => !isNonemptyString(item))) {
+    throw new ValueError(`${where}：upload 的 files 必须是非空路径或路径数组`);
+  }
+  for (const item of list) {
+    if (!is_safe_upload_path(item)) {
+      throw new PermissionError(`${where}：禁止上传敏感路径 ${item}`);
+    }
+  }
+}
+
+function checkDialog(step, where) {
+  if (!['accept', 'dismiss'].includes(step.response)) {
+    throw new ValueError(`${where}：dialog 的 response 必须是 accept 或 dismiss`);
+  }
+  if (Object.hasOwn(step, 'prompt_text') && step.prompt_text !== null && typeof step.prompt_text !== 'string') {
+    throw new ValueError(`${where}：dialog 的 prompt_text 必须是字符串`);
+  }
+}
+
+function checkCaptcha(step, context, where) {
+  if (!Object.hasOwn(step, 'image')) throw new KeyError("'image'");
+  if (!Array.isArray(step.image) || step.image.length === 0) {
+    throw new ValueError(`${where}：验证码图片必须包含定位候选`);
+  }
+  for (const locator of step.image) _check_locator(locator, where + ' 验证码图片');
+  checkContext(get(step, 'image_context', context), where + ' 验证码图片');
+}
+
+function checkStep(step, table, key, where) {
+  const op = isObject(step) ? get(step, key) : null;
+  requireHashable(op);
+  if (typeof op !== 'string' || !Object.hasOwn(table, op)) {
+    const kind = key === 'action' ? '动作' : '断言';
+    throw new ValueError(`${where}：不支持的${kind}；只接受 ${Object.keys(table).join(' / ')}`);
+  }
+  const [needsTarget, required] = table[op];
+  for (const field of required) {
+    if (!Object.hasOwn(step, field)) throw new ValueError(`${where}（${op}）缺少 ${field}`);
+  }
+  const target = locators(step);
+  if (needsTarget && target.length === 0) throw new ValueError(`${where}（${op}）缺少定位`);
+  for (const locator of target) _check_locator(locator, where);
+  const context = get(step, 'context', []);
+  checkContext(context, where);
+  if (step.action === 'captcha') checkCaptcha(step, context, where);
+  if (step.action === 'upload') checkUpload(step, where);
+  if (step.action === 'dialog') checkDialog(step, where);
+  if (op === 'count' || op === 'min_count') {
+    const dynamic = typeof step.expected === 'string' && /^\$\{ENV:[A-Za-z_][A-Za-z0-9_]*\}$/.test(step.expected);
+    if (!isIndex(step.expected) && !dynamic) throw new ValueError(`${where}：count 断言需要非负整数`);
+  }
+  checkTiming(step, key, where);
+  checkTabFields(step, where);
+}
+
+const TIMING_FIELDS = ['timeout_seconds', 'stable_for_seconds'];
+
+function checkTiming(step, key, where) {
+  for (const field of TIMING_FIELDS) {
+    if (Object.hasOwn(step, field) && (!Number.isFinite(step[field]) || step[field] < 0)) {
+      throw new ValueError(`${where}：${field} 必须是有限的非负秒数`);
+    }
+  }
+  if (key !== 'assertion') return;
+  if (!['eventually', 'always'].includes(get(step, 'mode', 'eventually'))) {
+    throw new ValueError(`${where}：mode 只能是 eventually 或 always`);
+  }
+  if (!Object.hasOwn(step, 'transition_from')) return;
+  const source = step.transition_from;
+  if (!isObject(source) || ['transition_from', 'mode', ...TIMING_FIELDS].some((field) => Object.hasOwn(source, field))) {
+    throw new ValueError(`${where}：transition_from 必须是没有时间配置的普通断言`);
+  }
+  checkStep({ locators: locators(step), context: get(step, 'context', []), ...source }, ASSERTIONS, 'assertion', where + ' 的来源状态');
+}
+
+function checkDecimalLength(length) {
+  // The baseline decimal conversion uses Python 3.12's default digit limit.
+  const limit = 4300;
+  if (length > limit) {
+    throw new ValueError(`Exceeds the limit (${limit} digits) for integer string conversion: value has ${length} digits; use sys.set_int_max_str_digits() to increase the limit`);
+  }
+}
+
+function isTabId(value) {
+  if (typeof value !== 'string' || !/^t[0-9]+$/.test(value)) return false;
+  checkDecimalLength(value.length - 1);
+  return /[1-9]/.test(value);
+}
+
+function checkTabFields(step, where) {
+  for (const field of ['tab', 'active']) {
+    if (Object.hasOwn(step, field) && !isTabId(step[field])) {
+      throw new ValueError(`${where}：标签页编号必须是 t1、t2 这样的格式`);
+    }
+  }
+  if (!Object.hasOwn(step, 'tabs')) return;
+  const { tabs } = step;
+  if (!isObject(tabs) || !isTabId(tabs.active)) throw new ValueError(`${where}：标签页变化缺少有效的 active`);
+  const opened = get(tabs, 'opened', []);
+  const closed = get(tabs, 'closed', []);
+  if (!Array.isArray(opened)) throw new ValueError(`${where}：opened 必须为数组`);
+  if (!Array.isArray(closed)) throw new ValueError(`${where}：closed 必须为数组`);
+  for (const item of opened) {
+    if (!isObject(item) || !isTabId(item.id) || typeof get(item, 'url', '') !== 'string') {
+      throw new ValueError(`${where}：新标签页格式无效`);
+    }
+  }
+  if (!closed.every(isTabId)) throw new ValueError(`${where}：关闭标签页格式无效`);
+}
+
+export function validate(automation) {
+  if (!isObject(automation)) throw new ValueError('用例没有可回放的自动化步骤');
+  if (!isNonemptyString(automation.start_url)) throw new ValueError('自动化步骤缺少 start_url');
+  const actions = get(automation, 'actions', []);
+  const assertions = get(automation, 'assertions', []);
+  if (!Array.isArray(actions) || !Array.isArray(assertions)) throw new ValueError('actions 与 assertions 必须是数组');
+  for (const [index, step] of actions.entries()) {
+    const where = `第 ${index + 1} 步`;
+    if (isObject(step) && Object.hasOwn(step, 'assertion')) checkStep(step, ASSERTIONS, 'assertion', where);
+    else checkStep(step, ACTIONS, 'action', where);
+  }
+  for (const [index, step] of assertions.entries()) checkStep(step, ASSERTIONS, 'assertion', `第 ${index + 1} 条断言`);
+  const setup = get(automation, 'setup_cases', []);
+  if (!Array.isArray(setup)) throw new ValueError('setup_cases 必须是按执行顺序排列的已保存用例版本');
+  for (const item of setup) {
+    if (!isObject(item) || !isNonemptyString(item.case_id) || !isIndex(item.revision) || item.revision < 1 ||
+        typeof item.content_hash !== 'string' || !/^[a-f0-9]{64}$/.test(item.content_hash)) {
+      throw new ValueError('前置用例需要编号、版本和内容哈希');
+    }
+    validate_setup(item.automation);
+  }
+}
+
+export function validate_setup(automation) {
+  if (isObject(automation) && Object.hasOwn(automation, 'setup_cases')) {
+    throw new ValueError('前置用例的所有阶段需按执行顺序保存');
+  }
+  validate(automation);
+  const actions = get(automation, 'actions', []);
+  const assertions = get(automation, 'assertions', []);
+  if (actions.some((step) => startsWith(get(step, 'action', ''), 'tab_') || truthy(step.tabs))) {
+    throw new ValueError('同页前置用例暂只支持单标签页操作');
+  }
+  if (![...actions, ...assertions].some((step) => Object.hasOwn(step, 'assertion') && get(get(step, 'oracle', {}), 'source') !== 'observation')) {
+    throw new ValueError('前置用例需要独立页面断言');
+  }
+}
+
+/** Check catalog case replayability: API returns true directly; UI checks extensions.automation.
+ * @param {object} caseObject
+ * @returns {boolean}
+ */
+export function is_replayable(caseObject) {
+  if (get(caseObject, 'kind') === 'api') return true;
+  try {
+    validate(get(get(caseObject, 'extensions', {}), 'automation'));
+    return true;
+  } catch (error) {
+    if (error instanceof ValueError) return false;
+    throw error;
+  }
+}
+
+const WEB_SCHEMES = ['http', 'https'];
+const RELATIVE_SCHEMES = new Set(['', 'ftp', 'http', 'gopher', 'nntp', 'imap', 'wais', 'file', 'https', 'shttp', 'mms',
+  'prospero', 'rtsp', 'rtsps', 'rtspu', 'sftp', 'svn', 'svn+ssh', 'ws', 'wss']);
+const AUTHORITY_SCHEMES = new Set([...RELATIVE_SCHEMES, 'telnet', 'snews', 'rsync', 'nfs', 'git', 'git+ssh', 'itms-services']);
+const PARAMETER_SCHEMES = new Set(['', 'ftp', 'hdl', 'prospero', 'http', 'imap', 'https', 'shttp', 'rtsp', 'rtsps',
+  'rtspu', 'sip', 'sips', 'mms', 'sftp', 'tel']);
+
+function splitOnce(text, separator) {
+  const index = text.indexOf(separator);
+  return index === -1 ? [text, ''] : [text.slice(0, index), text.slice(index + separator.length)];
+}
+
+function hostPort(authority) {
+  return authority.slice(authority.lastIndexOf('@') + 1);
+}
+
+function ipVersion(host) {
+  const [address, zone] = splitOnce(host, '%');
+  if (!host.includes('%')) return isIP(address);
+  return zone && !zone.includes('%') && isIP(address) === 6 ? 6 : 0;
+}
+
+function checkBracketedAuthority(authority) {
+  if (!authority.includes('[') || !authority.includes(']')) throw new ValueError('Invalid IPv6 URL');
+  const hostInfo = hostPort(authority);
+  let host;
+  if (hostInfo.includes('[')) {
+    if (!hostInfo.startsWith('[')) throw new ValueError('Invalid IPv6 URL');
+    const [name, remainder] = splitOnce(hostInfo.slice(1), ']');
+    if (remainder && !remainder.startsWith(':')) throw new ValueError('Invalid IPv6 URL');
+    host = name;
+  } else {
+    [host] = splitOnce(hostInfo, ':');
+  }
+  if (host.startsWith('v')) {
+    if (!/^v[0-9a-fA-F]+\..+$/s.test(host)) throw new ValueError('IPvFuture address is invalid');
+    return;
+  }
+  const version = ipVersion(host);
+  if (version === 4) throw new ValueError('An IPv4 address cannot be in brackets');
+  if (version !== 6) throw new ValueError(`${quoted(host)} does not appear to be an IPv4 or IPv6 address`);
+}
+
+function checkAuthority(authority) {
+  if (/[[\]]/.test(authority)) checkBracketedAuthority(authority);
+  const comparable = authority.replace(/[@:#?]/g, '');
+  const normalized = comparable.normalize('NFKC');
+  if (normalized !== comparable && /[/?#@:]/.test(normalized)) {
+    // Keep userinfo out of errors persisted by callers.
+    throw new ValueError(`netloc '${hostPort(authority)}' contains invalid characters under NFKC normalization`);
+  }
+}
+
+// Raw authorities and paths are observable in the replay contract.
+function splitUrl(value, defaultScheme = '') {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional ASCII control-character sanitization
+  let rest = value.replace(/^[\x00-\x20]+|[\t\n\r]/g, '');
+  const prefix = /^[A-Za-z][A-Za-z0-9+.-]*:/.exec(rest)?.[0];
+  const scheme = prefix ? prefix.slice(0, -1).toLowerCase() : defaultScheme;
+  if (prefix) rest = rest.slice(prefix.length);
+  let authority = '';
+  if (rest.startsWith('//')) {
+    authority = /^\/\/([^/?#]*)/.exec(rest)[1];
+    rest = rest.slice(2 + authority.length);
+    checkAuthority(authority);
+  }
+  const [beforeFragment, fragment] = splitOnce(rest, '#');
+  const [path, query] = splitOnce(beforeFragment, '?');
+  return { scheme, authority, path, query, fragment };
+}
+
+function assembleUrl({ scheme, authority, path, query, fragment }, params = '') {
+  let result = path + (params ? ';' + params : '');
+  if (authority) result = `//${authority}` + (result && !result.startsWith('/') ? '/' + result : result);
+  else if (result.startsWith('//') || (scheme && AUTHORITY_SCHEMES.has(scheme) && (!result || result.startsWith('/')))) {
+    result = '//' + result;
+  }
+  return (scheme ? scheme + ':' : '') + result + (query ? '?' + query : '') + (fragment ? '#' + fragment : '');
+}
+
+function pathParams({ scheme, path }) {
+  const index = PARAMETER_SCHEMES.has(scheme) ? path.indexOf(';', Math.max(0, path.lastIndexOf('/'))) : -1;
+  return index === -1 ? [path, ''] : [path.slice(0, index), path.slice(index + 1)];
+}
+
+function joinRelative(baseUrl, relativeUrl) {
+  if (!relativeUrl) return baseUrl;
+  const base = splitUrl(baseUrl);
+  const parts = splitUrl(relativeUrl, base.scheme);
+  if (parts.scheme !== base.scheme || !RELATIVE_SCHEMES.has(parts.scheme)) return relativeUrl;
+  const [path, params] = pathParams(parts);
+  if (AUTHORITY_SCHEMES.has(parts.scheme)) {
+    if (parts.authority) return assembleUrl({ ...parts, path }, params);
+    parts.authority = base.authority;
+  }
+  const [basePath, baseParams] = pathParams(base);
+  if (!path && !params) return assembleUrl({ ...parts, path: basePath, query: parts.query || base.query }, baseParams);
+
+  const directory = basePath.split('/');
+  if (directory.at(-1)) directory.pop();
+  const segments = path.startsWith('/') ? path.split('/') : [...directory, ...path.split('/')]
+    .filter((segment, index, all) => segment || index === 0 || index === all.length - 1);
+  const resolved = [];
+  for (const segment of segments) {
+    if (segment === '..') resolved.pop();
+    else if (segment !== '.') resolved.push(segment);
+  }
+  if (['.', '..'].includes(segments.at(-1))) resolved.push('');
+  return assembleUrl({ ...parts, path: resolved.join('/') || '/' }, params);
+}
+
+const WINDOWS_DRIVE_URL = /^#?[A-Za-z]:[\\/]/;
+
+export function absolute_url(url, base_url, rebase = null) {
+  if (typeof url === 'string' && WINDOWS_DRIVE_URL.test(url.trim())) {
+    throw new ValueError(
+      '检测到本机路径风格的地址（常见于 Git Bash/MSYS 自动路径转换）；'
+      + '请传入完整 URL（如 http://127.0.0.1:8792/#/cart）或设置 MSYS_NO_PATHCONV=1 后重试',
+    );
+  }
+  const parts = splitUrl(url);
+  if (parts.scheme) {
+    const recorded = rebase ? splitUrl(rebase) : null;
+    if (recorded && base_url && WEB_SCHEMES.includes(parts.scheme) &&
+        parts.scheme === recorded.scheme && parts.authority === recorded.authority) {
+      const { scheme, authority } = splitUrl(base_url);
+      return assembleUrl({ ...parts, scheme, authority });
+    }
+    return url;
+  }
+  if (!base_url) throw new ValueError('用例使用了相对地址，但项目没有设置目标地址');
+  return joinRelative(base_url.replace(/\/+$/, '') + '/', url.replace(/^\/+/, ''));
+}
+
+export function origin_of(url) {
+  const { scheme, authority } = splitUrl(url);
+  return `${scheme}://${authority}`;
+}
+
+function hostDetails(authority) {
+  const hostInfo = hostPort(authority);
+  const bracket = hostInfo.indexOf('[');
+  let [host, port] = splitOnce(hostInfo, ':');
+  if (bracket !== -1) {
+    const [bracketed, remainder] = splitOnce(hostInfo.slice(bracket + 1), ']');
+    host = bracketed;
+    [, port] = splitOnce(remainder, ':');
+  }
+  const zone = host.indexOf('%');
+  return { hostname: zone === -1 ? host.toLowerCase() : host.slice(0, zone).toLowerCase() + host.slice(zone), port };
+}
+
+function ipv4Local(first, second) {
+  return first === 10 || first === 127 || (first === 172 && second >= 16 && second <= 31) ||
+    (first === 192 && second === 168) || (first === 169 && second === 254);
+}
+
+function ipv6Words(host) {
+  let [address] = splitOnce(host, '%');
+  if (address.includes('.')) {
+    const lastColon = address.lastIndexOf(':');
+    const [a, b, c, d] = address.slice(lastColon + 1).split('.').map(Number);
+    address = address.slice(0, lastColon + 1) + ((a << 8) | b).toString(16) + ':' + ((c << 8) | d).toString(16);
+  }
+  const [before, after] = splitOnce(address, '::');
+  const words = (part) => part ? part.split(':').map((word) => Number.parseInt(word, 16)) : [];
+  const head = words(before);
+  const tail = words(after);
+  return [...head, ...Array(8 - head.length - tail.length).fill(0), ...tail];
+}
+
+export function ignore_https_errors(config, url = null) {
+  const explicit = get(config, 'ignore_https_errors');
+  if (explicit != null) return truthy(explicit);
+  const { scheme, authority } = splitUrl(url || config.base_url || '');
+  const host = hostDetails(authority).hostname.replace(/\.+$/, '').toLowerCase();
+  if (scheme !== 'https' || !host) return false;
+  const version = ipVersion(host);
+  if (version === 0) return !host.includes('.') || ['.localhost', '.local', '.internal', '.lan'].some((suffix) => host.endsWith(suffix));
+  if (version === 4) {
+    const [first, second] = host.split('.').map(Number);
+    return ipv4Local(first, second);
+  }
+  const words = ipv6Words(host);
+  if (words.slice(0, 5).every((word) => word === 0) && words[5] === 0xffff) {
+    return ipv4Local(words[6] >> 8, words[6] & 0xff);
+  }
+  return (words.slice(0, 7).every((word) => word === 0) && words[7] === 1) ||
+    (words[0] & 0xffc0) === 0xfe80 || (words[0] & 0xfe00) === 0xfc00;
+}
+
+// The legacy allowed argument remains accepted. The policy checks the URL shape.
+export function check_origin(url, _allowed) {
+  const { scheme, authority } = splitUrl(url);
+  if (['about', 'data', 'blob'].includes(scheme)) return;
+  const { hostname, port } = hostDetails(authority);
+  const at = authority.lastIndexOf('@');
+  const [user, password] = splitOnce(at === -1 ? '' : authority.slice(0, at), ':');
+  if (WEB_SCHEMES.includes(scheme) && hostname && !user && !password) return;
+  let shown = `${scheme}:`;
+  if (hostname) {
+    if (port && !/^[0-9]+$/.test(port)) throw new ValueError(`Port could not be cast to integer value as ${quoted(port)}`);
+    checkDecimalLength(port.length);
+    if (Number(port) > 65535) throw new ValueError('Port out of range 0-65535');
+    shown += `//${hostname}` + (Number(port) ? `:${Number(port)}` : '');
+  }
+  throw new PermissionError(`地址 ${shown} 格式无效或含内嵌凭据`);
+}

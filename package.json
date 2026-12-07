@@ -1,0 +1,59 @@
+{
+  "name": "dsh-plugin-autoskill",
+  "version": "3.2.6",
+  "private": true,
+  "type": "module",
+  "description": "autoSkill: record browser sessions once, replay them without AI. Dashboard and schedules for DeepSeek Harness.",
+  "main": "./plugin/index.mjs",
+  "exports": {
+    ".": "./plugin/index.mjs",
+    "./client": "./plugin/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "plugin",
+    "skills",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-tool"
+      ]
+    }
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "check": "node scripts/check-rules.mjs",
+    "check:fast": "node scripts/check-rules.mjs --changed",
+    "workflow": "node scripts/run-workflow.mjs",
+    "lint:landmines": "node .github/landmines/node_modules/oxlint/bin/oxlint .",
+    "test": "node scripts/run-tests.mjs",
+    "test:fast": "node scripts/run-tests.mjs --fast",
+    "verify:node24": "node scripts/node24-smoke.mjs"
+  },
+  "dependencies": {
+    "ajv": "8.20.0",
+    "argparse": "2.0.1",
+    "jpeg-js": "0.4.4",
+    "koffi": "3.4.0",
+    "onnxruntime-web": "1.31.1",
+    "playwright-core": "1.65.2",
+    "pngjs": "7.0.0",
+    "tough-cookie": "6.1.0",
+    "undici": "8.14.1"
+  }
+}

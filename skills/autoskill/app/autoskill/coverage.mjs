@@ -1,0 +1,628 @@
+// Three-level test design normalization (feature -> scenario -> case) and non-blocking coverage evaluation.
+
+const FEATURE_KIND_ALIASES = Object.freeze({
+  input: 'input',
+  输入: 'input',
+  enum: 'enum',
+  枚举: 'enum',
+  下拉: 'enum',
+  单选: 'enum',
+  toggle: 'toggle',
+  开关: 'toggle',
+  勾选: 'toggle',
+  action: 'action',
+  操作: 'action',
+  提交: 'action',
+  按钮: 'action',
+  flow: 'flow',
+  流程: 'flow',
+  display: 'display',
+  展示: 'display',
+  api: 'api',
+  接口: 'api',
+  permission: 'permission',
+  权限: 'permission',
+});
+
+const SCENARIO_TYPE_ALIASES = Object.freeze({
+  正常: '正常',
+  正向: '正常',
+  normal: '正常',
+  happy: '正常',
+  无效: '无效',
+  invalid: '无效',
+  negative: '无效',
+  边界: '边界',
+  边界值: '边界',
+  boundary: '边界',
+  选项: '选项',
+  枚举: '选项',
+  option: '选项',
+  enum: '选项',
+  开启: '开启',
+  选中: '开启',
+  启用: '开启',
+  on: '开启',
+  enable: '开启',
+  关闭: '关闭',
+  取消: '关闭',
+  禁用: '关闭',
+  off: '关闭',
+  disable: '关闭',
+  成功: '成功',
+  success: '成功',
+  失败: '失败',
+  错误: '失败',
+  fail: '失败',
+  error: '失败',
+  异常: '异常',
+  中断: '异常',
+  exception: '异常',
+  无权限: '无权限',
+  越权: '无权限',
+  未登录: '无权限',
+  unauthorized: '无权限',
+  forbidden: '无权限',
+});
+
+const NOISE_CONTROL_NAME = /^(×|✕|x|关闭|close)$/i;
+const CANONICAL_SCENARIO_TYPES = Object.freeze([...new Set(Object.values(SCENARIO_TYPE_ALIASES))]);
+
+const LEGACY_FORMAT_EXAMPLE = JSON.stringify({
+  features: [
+    {
+      id: 'F01',
+      module: '模块名',
+      name: '功能点名称',
+      kind: 'input',
+      controls: ['控件名'],
+      rules: '约束规则（可选）',
+      scenarios: [
+        { id: 'F01-S1', type: '正常', name: '合法输入验证' },
+        { id: 'F01-S2', type: '无效', name: '非法输入拦截' },
+        { id: 'F01-S3', type: '边界', name: '边界值校验' },
+      ],
+    },
+  ],
+  cases: [
+    {
+      id: 'TC-001',
+      scenario: 'F01-S1',
+      title: '功能点-正常场景用例标题',
+      steps: ['1. 输入合法值并提交'],
+      expected: ['1. 提交成功且结果正确'],
+      priority: 'P1',
+    },
+  ],
+  out_of_scope: [],
+}, null, 2);
+
+function isRecord(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function normalizeFeatureKind(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return 'action';
+  const key = String(raw).trim().toLowerCase();
+  const mapped = FEATURE_KIND_ALIASES[key] || FEATURE_KIND_ALIASES[String(raw).trim()];
+  if (!mapped) {
+    throw new Error(`不支持的功能点类型 kind="${raw}"；可选：input/enum/toggle/action/flow/display/api/permission（或对应中文）`);
+  }
+  return mapped;
+}
+
+export function normalizeScenarioType(raw) {
+  const clean = String(raw ?? '').trim();
+  if (!clean) return '正常';
+  const mapped = SCENARIO_TYPE_ALIASES[clean.toLowerCase()] || SCENARIO_TYPE_ALIASES[clean];
+  if (!mapped) {
+    throw new Error(`不支持的场景类型 type="${clean}"；可选：${CANONICAL_SCENARIO_TYPES.join('/')}`);
+  }
+  return mapped;
+}
+
+function normalizeOutOfScope(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const out = [];
+  for (const item of rawList) {
+    if (typeof item === 'string' && item.trim()) {
+      out.push({ target: item.trim(), reason: '未说明原因' });
+    } else if (isRecord(item)) {
+      const target = String(item.target ?? item.name ?? item.id ?? '').trim();
+      if (target) {
+        out.push({
+          target,
+          reason: String(item.reason || '未说明原因').trim() || '未说明原因',
+        });
+      }
+    }
+  }
+  return out;
+}
+
+function scenarioListForCase(item, index) {
+  const raw = item.scenario ?? item.scenario_id ?? item.scenarios;
+  if (typeof raw === 'string' && raw.trim()) return [raw.trim()];
+  if (Array.isArray(raw)) {
+    const cleaned = raw.map((v) => String(v || '').trim()).filter(Boolean);
+    if (cleaned.length) return cleaned;
+  }
+  throw new Error(`第 ${index + 1} 条用例（${item.id || item.title}）缺少 scenario 字段，必须关联到 features[].scenarios[].id`);
+}
+
+function validateFeatures(rawFeatures) {
+  if (!Array.isArray(rawFeatures) || rawFeatures.length === 0) {
+    throw new Error('三级结构要求提供非空 features 功能点数组');
+  }
+  const features = [];
+  const featureMap = new Map();
+  const scenarioMap = new Map();
+
+  for (let i = 0; i < rawFeatures.length; i += 1) {
+    const feat = rawFeatures[i];
+    if (!isRecord(feat)) throw new Error(`第 ${i + 1} 个功能点必须是 JSON 对象`);
+    const fid = String(feat.id || '').trim();
+    const fname = String(feat.name || '').trim();
+    if (!fid || !fname) throw new Error(`第 ${i + 1} 个功能点缺少 id 或 name`);
+    if (featureMap.has(fid)) throw new Error(`功能点 id 重复：${fid}`);
+    const kind = normalizeFeatureKind(feat.kind);
+    if (!Array.isArray(feat.scenarios) || feat.scenarios.length === 0) {
+      throw new Error(`功能点 ${fid}（${fname}）缺少非空 scenarios 场景数组`);
+    }
+    const scenarios = [];
+    for (let j = 0; j < feat.scenarios.length; j += 1) {
+      const sc = feat.scenarios[j];
+      if (!isRecord(sc) || !String(sc.id || '').trim() || !String(sc.name || '').trim()) {
+        throw new Error(`功能点 ${fid} 的第 ${j + 1} 个场景缺少 id 或 name`);
+      }
+      const sid = String(sc.id).trim();
+      if (scenarioMap.has(sid)) throw new Error(`场景 id 重复：${sid}`);
+      const rawType = sc.type ?? sc.kind;
+      const normalizedSc = {
+        id: sid,
+        type: normalizeScenarioType(rawType),
+        raw_type: String(rawType ?? '').trim(),
+        name: String(sc.name).trim(),
+        option: sc.option !== undefined && sc.option !== null ? String(sc.option).trim() : '',
+        feature_id: fid,
+        feature_name: fname,
+        module: String(feat.module || '未分组').trim() || '未分组',
+      };
+      scenarioMap.set(sid, normalizedSc);
+      scenarios.push(normalizedSc);
+    }
+    const normalizedFeat = {
+      id: fid,
+      module: String(feat.module || '未分组').trim() || '未分组',
+      name: fname,
+      kind,
+      route: String(feat.route || '').trim(),
+      controls: Array.isArray(feat.controls) ? feat.controls.map((c) => String(c || '').trim()).filter(Boolean) : [],
+      rules: feat.rules !== undefined && feat.rules !== null ? String(feat.rules).trim() : '',
+      options: Array.isArray(feat.options) ? feat.options.map((o) => String(o || '').trim()).filter(Boolean) : [],
+      scenarios,
+    };
+    featureMap.set(fid, normalizedFeat);
+    features.push(normalizedFeat);
+  }
+  return { features, featureMap, scenarioMap };
+}
+
+export function normalizeDesign(payload, { strictStructure = true } = {}) {
+  if (Array.isArray(payload)) {
+    if (strictStructure) {
+      throw new Error(
+        'plan write 不再接受旧版纯用例数组；请先按「功能点 → 场景 → 用例」三级结构拆解并提交对象格式。\n示例：\n'
+        + LEGACY_FORMAT_EXAMPLE,
+      );
+    }
+    return {
+      legacy: true,
+      features: [],
+      scenarios: [],
+      cases: payload,
+      out_of_scope: [],
+      featureMap: new Map(),
+      scenarioMap: new Map(),
+      caseScenarios: new Map(),
+    };
+  }
+  if (!isRecord(payload)) {
+    throw new Error('用例输入需要是包含 features 与 cases 的 JSON 对象');
+  }
+  const { features, featureMap, scenarioMap } = validateFeatures(payload.features);
+  if (!Array.isArray(payload.cases) || payload.cases.length === 0) {
+    throw new Error('三级结构要求提供非空 cases 用例数组');
+  }
+  const cases = [];
+  const caseScenarios = new Map();
+  for (let idx = 0; idx < payload.cases.length; idx += 1) {
+    const item = payload.cases[idx];
+    if (!isRecord(item) || !String(item.title || '').trim()) {
+      throw new Error(`第 ${idx + 1} 条用例缺少 title`);
+    }
+    const scIds = scenarioListForCase(item, idx);
+    for (const sid of scIds) {
+      if (!scenarioMap.has(sid)) {
+        throw new Error(`用例 ${item.id || `#${idx + 1}`} 引用了不存在的场景 ${sid}`);
+      }
+    }
+    const primary = scenarioMap.get(scIds[0]);
+    const id = String(item.id || `TC-${String(idx + 1).padStart(3, '0')}`).trim();
+    const row = {
+      ...item,
+      id,
+      module: String(item.module || primary.module || '未分组').trim() || '未分组',
+      type: String(item.type || '功能').trim() || '功能',
+      feature_id: primary.feature_id,
+      feature_name: primary.feature_name,
+      scenario_id: primary.id,
+      scenario_type: primary.type,
+      scenario_name: primary.name,
+    };
+    cases.push(row);
+    caseScenarios.set(id, scIds);
+  }
+  return {
+    legacy: false,
+    features,
+    scenarios: [...scenarioMap.values()],
+    cases,
+    out_of_scope: normalizeOutOfScope(payload.out_of_scope),
+    featureMap,
+    scenarioMap,
+    caseScenarios,
+  };
+}
+
+function hasScenarioType(scenarios, wanted) {
+  if (wanted === '失败' || wanted === '异常' || wanted === '无效') {
+    return scenarios.some((sc) => sc.type === '失败' || sc.type === '异常' || sc.type === '无效');
+  }
+  if (wanted === '正常' || wanted === '成功') {
+    return scenarios.some((sc) => sc.type === '正常' || sc.type === '成功');
+  }
+  return scenarios.some((sc) => sc.type === wanted);
+}
+
+const TOGGLE_ON_NAME = /(开启|启用|打开|选中|默认|切换[为到至]?|进入|turn\s*on|enable)/i;
+const TOGGLE_OFF_NAME = /(关闭|禁用|取消|切回|退出|恢复|收起|移除|turn\s*off|disable)/i;
+
+function missingToggleScenarios(feature, scenarios) {
+  const opts = Array.isArray(feature.options) ? feature.options.filter(Boolean) : [];
+  if (opts.length >= 2) {
+    const missingOpts = opts.filter((opt) => {
+      const target = opt.toLowerCase();
+      return !scenarios.some((sc) => (
+        (sc.option && sc.option.toLowerCase() === target)
+        || sc.name.toLowerCase().includes(target)
+      ));
+    });
+    if (missingOpts.length === 0) return [];
+  }
+  const hasOn = hasScenarioType(scenarios, '开启')
+    || (scenarios.length >= 2 && scenarios.some((sc) => TOGGLE_ON_NAME.test(sc.name)));
+  const hasOff = hasScenarioType(scenarios, '关闭')
+    || (scenarios.length >= 2 && scenarios.some((sc) => TOGGLE_OFF_NAME.test(sc.name)));
+  const missing = [];
+  if (!hasOn) missing.push({ key: `${feature.id}:开启`, label: `${feature.id}:开启(缺失)` });
+  if (!hasOff) missing.push({ key: `${feature.id}:关闭`, label: `${feature.id}:关闭(缺失)` });
+  return missing;
+}
+
+export function requiredScenarios(feature) {
+  const kind = normalizeFeatureKind(feature.kind);
+  const scenarios = (Array.isArray(feature.scenarios) ? feature.scenarios : []).map((sc) => ({
+    ...sc,
+    type: normalizeScenarioType(sc.type ?? sc.kind),
+    name: String(sc.name || ''),
+    option: sc.option !== undefined && sc.option !== null ? String(sc.option).trim() : '',
+  }));
+  const missing = [];
+
+  if (kind === 'input') {
+    if (!hasScenarioType(scenarios, '正常')) missing.push({ key: `${feature.id}:正常`, label: `${feature.id}:正常(缺失)` });
+    if (!hasScenarioType(scenarios, '无效')) missing.push({ key: `${feature.id}:无效`, label: `${feature.id}:无效(缺失)` });
+    if (feature.rules && !hasScenarioType(scenarios, '边界')) {
+      missing.push({ key: `${feature.id}:边界`, label: `${feature.id}:边界(缺失)` });
+    }
+    return missing;
+  }
+  if (kind === 'enum') {
+    const opts = Array.isArray(feature.options) ? feature.options : [];
+    if (!opts.length) {
+      if (!hasScenarioType(scenarios, '选项')) missing.push({ key: `${feature.id}:选项`, label: `${feature.id}:选项(缺失)` });
+      return missing;
+    }
+    for (const opt of opts) {
+      const target = opt.toLowerCase();
+      const matched = scenarios.some((sc) => (
+        (sc.option && sc.option.toLowerCase() === target)
+        || sc.name.toLowerCase().includes(target)
+      ));
+      if (!matched) {
+        missing.push({ key: `${feature.id}:选项:${opt}`, label: `${feature.id}:选项:${opt}(缺失)` });
+      }
+    }
+    return missing;
+  }
+  if (kind === 'toggle') {
+    return missingToggleScenarios(feature, scenarios);
+  }
+  const byKind = {
+    action: ['成功', '失败'],
+    flow: ['正常', '异常'],
+    display: ['正常'],
+    api: ['正常', '异常'],
+    permission: ['正常', '无权限'],
+  };
+  for (const needed of byKind[kind] || ['正常']) {
+    if (!hasScenarioType(scenarios, needed)) {
+      missing.push({ key: `${feature.id}:${needed}`, label: `${feature.id}:${needed}(缺失)` });
+    }
+  }
+  return missing;
+}
+
+function matchesOutOfScope(outOfScope, candidates) {
+  if (!outOfScope.length) return false;
+  const cleanCandidates = candidates.map((c) => String(c || '').trim().toLowerCase()).filter(Boolean);
+  for (const item of outOfScope) {
+    const target = item.target.toLowerCase();
+    for (const cand of cleanCandidates) {
+      if (cand === target) return true;
+      if (target.length >= 2 && cand.length >= 2 && (cand.includes(target) || target.includes(cand))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function flattenText(value) {
+  if (Array.isArray(value)) return value.map((v) => String(v || '')).join(' ');
+  return String(value || '');
+}
+
+function buildAttributionCorpus(design) {
+  const featureCorpus = design.features.map((feat) => ({
+    id: feat.id,
+    text: `${feat.id} ${feat.name} ${feat.controls.join(' ')} ${feat.options.join(' ')}`.toLowerCase(),
+  }));
+  const caseCorpus = design.cases
+    .map((c) => `${c.title || ''} ${flattenText(c.steps)} ${flattenText(c.expected)}`)
+    .join(' ')
+    .toLowerCase();
+  return { featureCorpus, caseCorpus };
+}
+
+function isControlAttributed(control, corpus, outOfScope) {
+  const label = String(control.name || '').trim();
+  const route = String(control.route || '').trim();
+  if (matchesOutOfScope(outOfScope, [label, route])) return true;
+  const needle = label.toLowerCase();
+  if (!needle) return true;
+  if (corpus.caseCorpus.includes(needle)) return true;
+  return corpus.featureCorpus.some((f) => f.text.includes(needle));
+}
+
+function evaluateControlAttribution(design, observed, outOfScope) {
+  const rawControls = Array.isArray(observed?.all_controls) ? observed.all_controls : [];
+  const filteredControls = rawControls.filter((c) => {
+    const name = String(c?.name || '').trim();
+    return Boolean(name) && !NOISE_CONTROL_NAME.test(name);
+  });
+  const corpus = buildAttributionCorpus(design);
+
+  if (filteredControls.length > 0) {
+    const unattributed = [];
+    let attributed = 0;
+    for (const ctrl of filteredControls) {
+      if (isControlAttributed(ctrl, corpus, outOfScope)) attributed += 1;
+      else unattributed.push({ route: ctrl.route || '/', role: ctrl.role || 'control', name: ctrl.name });
+    }
+    return {
+      observed_count: filteredControls.length,
+      attributed_count: attributed,
+      attribution_rate: Number((attributed / filteredControls.length).toFixed(4)),
+      unattributed,
+    };
+  }
+
+  const testids = Array.isArray(observed?.all_testids) ? observed.all_testids.filter(Boolean) : [];
+  if (!testids.length) {
+    return { observed_count: 0, attributed_count: 0, attribution_rate: null, unattributed: [] };
+  }
+  const unattributed = [];
+  let attributed = 0;
+  for (const tid of testids) {
+    if (isControlAttributed({ name: tid, route: '' }, corpus, outOfScope)) attributed += 1;
+    else unattributed.push({ route: '/', role: 'data-testid', name: tid });
+  }
+  return {
+    observed_count: testids.length,
+    attributed_count: attributed,
+    attribution_rate: Number((attributed / testids.length).toFixed(4)),
+    unattributed,
+  };
+}
+
+function collectGranularityWarnings(design) {
+  const warnings = [];
+  for (const item of design.cases) {
+    const linkedScenarios = design.caseScenarios.get(item.id) || [];
+    if (linkedScenarios.length > 1) {
+      warnings.push({ case: item.id, reason: `一条用例同时关联 ${linkedScenarios.length} 个场景（${linkedScenarios.join(', ')}），建议按 1 用例 = 1 场景拆分` });
+    }
+    const title = String(item.title || '');
+    const feature = design.featureMap.get(item.feature_id);
+    if (feature && feature.kind !== 'enum' && (title.split('/').length >= 3 || title.split('、').length >= 3)) {
+      warnings.push({ case: item.id, reason: `用例标题「${title}」疑似捆绑多个子条件，建议拆成独立用例` });
+    }
+  }
+  return warnings;
+}
+
+function formatPct(value) {
+  if (value === null || value === undefined) return '未采集';
+  return `${Math.round(value * 100)}%`;
+}
+
+function buildWarningsList({
+  uncoveredFeatures,
+  scenarioCoverage,
+  uncoveredScenarios,
+  controlEval,
+  granularityWarnings,
+  threshold,
+}) {
+  const warnings = [];
+  if (uncoveredFeatures.length) {
+    warnings.push(`有 ${uncoveredFeatures.length} 个功能点尚无对应用例：${uncoveredFeatures.join('、')}`);
+  }
+  if (scenarioCoverage < threshold) {
+    const sample = uncoveredScenarios.slice(0, 6).join('、');
+    const suffix = uncoveredScenarios.length > 6 ? ` 等共 ${uncoveredScenarios.length} 项` : '';
+    warnings.push(
+      `场景覆盖率 ${formatPct(scenarioCoverage)} 低于建议阈值 ${formatPct(threshold)}（缺口：${sample}${suffix}`
+      + '；提示：action/flow 需覆盖正向 normal/success 与反向 invalid/error/exception；toggle 需覆盖 on/off 或在 options 列出模式并分别建场景；无关功能写入 out_of_scope）',
+    );
+  }
+  if (controlEval.attribution_rate !== null && controlEval.attribution_rate < threshold) {
+    const sample = controlEval.unattributed.slice(0, 6).map((c) => c.name).join('、');
+    const suffix = controlEval.unattributed.length > 6 ? ` 等共 ${controlEval.unattributed.length} 个` : '';
+    warnings.push(`已采集页面控件归属率 ${formatPct(controlEval.attribution_rate)} 低于 ${formatPct(threshold)}（未归属：${sample}${suffix}；不在测试范围可写进 out_of_scope）`);
+  }
+  for (const gw of granularityWarnings.slice(0, 5)) {
+    warnings.push(`粒度提醒（${gw.case}）：${gw.reason}`);
+  }
+  return warnings;
+}
+
+export function evaluate(design, { observed = null, threshold = 0.8, caseStatuses = {} } = {}) {
+  if (!design || design.legacy) {
+    const warning = '旧版纯数组结构无法度量覆盖率，请改用功能点 → 场景 → 用例三级结构';
+    return {
+      measured: false,
+      passed: false,
+      threshold,
+      feature_coverage: null,
+      scenario_coverage: null,
+      control_attribution: null,
+      uncovered_features: [],
+      uncovered_scenarios: [],
+      unattributed_controls: [],
+      granularity_warnings: [],
+      out_of_scope: [],
+      matrix: [],
+      warnings: [warning],
+      next_required_action: warning,
+    };
+  }
+
+  const outOfScope = design.out_of_scope || [];
+  const coveredScenarioIds = new Set();
+  const casesByScenario = new Map();
+  for (const item of design.cases) {
+    const scIds = design.caseScenarios.get(item.id) || (item.scenario_id ? [item.scenario_id] : []);
+    for (const sid of scIds) {
+      coveredScenarioIds.add(sid);
+      if (!casesByScenario.has(sid)) casesByScenario.set(sid, []);
+      casesByScenario.get(sid).push({
+        id: item.id,
+        title: item.title,
+        status: caseStatuses[item.id] || '未执行',
+      });
+    }
+  }
+
+  let inScopeFeatures = 0;
+  let coveredFeaturesCount = 0;
+  const uncoveredFeatures = [];
+  let inScopeScenarios = 0;
+  let coveredScenariosCount = 0;
+  let missingRequiredCount = 0;
+  const uncoveredScenarios = [];
+  const matrix = [];
+
+  for (const feat of design.features) {
+    const featExcluded = matchesOutOfScope(outOfScope, [feat.id, feat.name, feat.route]);
+    if (!featExcluded) {
+      inScopeFeatures += 1;
+      const hasAnyCase = feat.scenarios.some((sc) => coveredScenarioIds.has(sc.id));
+      if (hasAnyCase) coveredFeaturesCount += 1;
+      else uncoveredFeatures.push(`${feat.id}(${feat.name})`);
+    }
+    for (const sc of feat.scenarios) {
+      const scExcluded = featExcluded || matchesOutOfScope(outOfScope, [sc.id, sc.name, `${feat.id}:${sc.type}`]);
+      const linked = casesByScenario.get(sc.id) || [];
+      matrix.push({
+        feature_id: feat.id,
+        feature_name: feat.name,
+        scenario_id: sc.id,
+        scenario_type: sc.type,
+        scenario_name: sc.name,
+        excluded: scExcluded,
+        cases: linked,
+      });
+      if (!scExcluded) {
+        inScopeScenarios += 1;
+        if (linked.length > 0) coveredScenariosCount += 1;
+        else uncoveredScenarios.push(`${sc.id}(${sc.name})`);
+      }
+    }
+    if (!featExcluded) {
+      for (const req of requiredScenarios(feat)) {
+        if (!matchesOutOfScope(outOfScope, [req.key, req.label])) {
+          missingRequiredCount += 1;
+          inScopeScenarios += 1;
+          uncoveredScenarios.push(req.label);
+        }
+      }
+    }
+  }
+
+  const featureCoverage = inScopeFeatures > 0 ? Number((coveredFeaturesCount / inScopeFeatures).toFixed(4)) : 1;
+  const scenarioCoverage = inScopeScenarios > 0 ? Number((coveredScenariosCount / inScopeScenarios).toFixed(4)) : 1;
+  const controlEval = evaluateControlAttribution(design, observed, outOfScope);
+  const granularityWarnings = collectGranularityWarnings(design);
+  const warnings = buildWarningsList({
+    uncoveredFeatures,
+    scenarioCoverage,
+    uncoveredScenarios,
+    controlEval,
+    granularityWarnings,
+    threshold,
+  });
+
+  return {
+    measured: true,
+    passed: warnings.length === 0,
+    threshold,
+    feature_coverage: featureCoverage,
+    scenario_coverage: scenarioCoverage,
+    control_attribution: controlEval.attribution_rate,
+    counts: {
+      features_total: design.features.length,
+      features_in_scope: inScopeFeatures,
+      features_covered: coveredFeaturesCount,
+      scenarios_declared: design.scenarios.length,
+      scenarios_missing_required: missingRequiredCount,
+      scenarios_in_scope: inScopeScenarios,
+      scenarios_covered: coveredScenariosCount,
+      controls_observed: controlEval.observed_count,
+      controls_attributed: controlEval.attributed_count,
+      out_of_scope: outOfScope.length,
+    },
+    uncovered_features: uncoveredFeatures,
+    uncovered_scenarios: uncoveredScenarios,
+    unattributed_controls: controlEval.unattributed,
+    granularity_warnings: granularityWarnings,
+    out_of_scope: outOfScope,
+    matrix,
+    warnings,
+    next_required_action: warnings.length
+      ? '存在覆盖缺口或未归属控件：属于本次范围请补充场景/用例后增量 plan write，不在范围可写入 out_of_scope，拿不准可保留交由报告人工核对'
+      : '三级结构与覆盖检查全部通过',
+  };
+}

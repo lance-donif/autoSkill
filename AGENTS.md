@@ -1,0 +1,115 @@
+# AGENTS.md
+
+Node.js 24（v24+）项目。规则尽量写在脚本里；**每次迭代完成前必须同步更新本文件**（新增命令、删掉过期规则、能脚本化的规则直接写进脚本）。
+
+## 常用命令
+
+```sh
+# 1. 初始化依赖（含静态检查子目录）
+npm ci --offline=false --ignore-scripts
+npm ci --prefix .github/landmines --offline=false --include=dev --ignore-scripts
+
+# 2. 一键运行动态工作流多阶段并行门禁 / 增量全门禁（约 5s）与全规则检查
+npm run workflow
+npm run check:fast
+npm run check
+
+# 3. 并行分片全量非浏览器单测 / 提交前完整检查（共享 V8 缓存 + 并行规则 DAG）
+npm run test:fast
+node scripts/check-rules.mjs --strict-iteration --fast
+node scripts/check-rules.mjs --strict-iteration --git --full
+
+# 4. 常用单项验证
+npm run verify:node24                                        # Node 24 核心冒烟
+npm test                                                     # 全量回归测试（tests/*.test.mjs）
+npm run lint:landmines                                       # Oxlint 规则检查
+node scripts/code-review.mjs check                           # 9 条仓库/接口/UI/Mock 安全审查规则
+node scripts/audit-skill-full.mjs                            # Skill、正交设置与录制契约
+node --test tests/dashboard-e2e.test.mjs                     # 仪表盘 Chromium E2E
+node --test tests/runoob-guardrails.test.mjs                 # 找路回退/预期锁/截图防呆 E2E
+node --test tests/shop-demo.test.mjs                         # 星选商城靶场与 10 个 Bug 开关单测
+node --test tests/ui-automation-actions.test.mjs             # 上传/弹窗/启用禁用/否定断言与导出回归
+node --test tests/case-quality-guardrails.test.mjs           # 真实 testid 采集预检与断言防呆单测
+node --test tests/coverage-gate.test.mjs                     # 功能点→场景→用例三级拆分与覆盖率警告单测
+node tests/dashboard-cls-mcp.mjs --measure                   # 仪表盘与预览 CLS 稳定性
+node scripts/build-pages-preview.mjs                         # 重新生成 GitHub Pages 静态预览
+
+# 5. Biome 2.6.7 静态检查（PowerShell 需先设 $env:NPM_CONFIG_OFFLINE='false'）
+npx -y @biomejs/biome@2.6.7 check
+
+# 6. 本地启动 CLI / 仪表盘 / 示例靶场
+node skills/autoskill/app/autoskill/main.mjs --help
+node skills/autoskill/app/autoskill/main.mjs dashboard --port 8787
+node skills/autoskill/examples/shop-demo/server.mjs --port 8792 --bugs all
+```
+
+环境变量：`AUTOSKILL_CHROMIUM`（指定 Chromium）、`AUTOSKILL_AGENT_BROWSER`（指定录制器）、`AUTOSKILL_BROWSER=system`（回放用系统 Chrome）、`AUTOSKILL_DSH_SDK_ROOT`（启用真实 DSH SDK 集成测试）。
+
+## 硬性铁律（仅保留脚本无法替代的部分）
+
+1. **每次迭代更新 `AGENTS.md`**：改动功能、命令或约束时同步精简/更新本文件；凡可机械判定的约束一律写进 `scripts/check-rules.mjs`、`scripts/review_rules/` 或 `tests/`，不堆文字。
+2. **分支与发布**：远端只保留 `main`；发布时同步版本号到 `package.json`、`package-lock.json` 和 `skills/autoskill/app/autoskill/server/app.mjs`，推 `v*` 标签由 `.github/workflows/release.yml` 构建并验收 Windows x64 / Linux x64 / Linux ARM64 离线包。
+3. **产品三件事与边界**：autoSkill 聚焦（1）AI 调封装 CLI 写并执行测试，（2）交付 14 列 Excel 用例与 Markdown 报告/Bug 清单，（3）复盘沉淀 UI/接口自动化用例与项目知识库。流程细节以 [SKILL.md](skills/autoskill/SKILL.md) 为准。
+4. **语言、明文凭据与 UI**：CLI/仪表盘/Skill/文档用中文，`skills/autoskill/app/autoskill/` 内代码注释用英文；**密码与各类凭据全程直接明文填写、录制、落盘入库与回放，不加密、不做自动脱敏转义、不拦截明文保存**；UI 仅使用 `tokens.css` 变量与紧凑布局，交互改动同步跑 Chromium E2E。
+5. **严禁任何非 Mock 地址与账号密码**：仓库内（源码、单测、示例靶场、静态预览、文档、报告、`.xlsx` 证据及 Git 提交记录）**禁止出现任何真实或第三方业务域名、非本机回环 IPv4、非 Mock 账号密码/密钥或个人邮箱**。所有测试与示例地址必须使用本机回环（`127.0.0.1` / `localhost` / `::1`）或 RFC 保留 Mock 域名（`*.example` / `*.example.com` / `*.example.org` / `*.example.net` / `*.invalid` / `*.test` / `*.localhost`）；所有示例与单测账号、密码、Token 及邮箱必须以 `mock` 显式命名（如 `mock_user`、`MockPass!001`、`mock-token-001`、`mock_user@example.test`）。仅构建拉包脚本、锁文件、标准 XML/JSON Schema 及本仓库 `github.com/lance-donif/autoSkill`（含 `lance-donif.github.io/autoSkill`）允许按路径白名单引用基础设施域名，由 [scripts/review_rules/mock-only.mjs](scripts/review_rules/mock-only.mjs) 强制拦截。
+6. **如实验收（ISTQB）**：汇报测试范围、通过/失败/跳过计数与环境限制，不用模拟或局部通过冒充整体验收；保持 `biome.json` 与 `.oxlintrc.json` 强度，不做无关批量格式化。
+
+
+## Efficient Code Reading & Editing (Prefer CLI Batching)
+- **Reading**: Limit `read_file` to inspecting images/PDFs or skimming the overall structure of 1–2 unfamiliar files. When checking multiple files or targeted lines, do not chain `read_file` calls—locate line numbers with `git grep -n` first, then fetch only the relevant ranges in a single `run_command` (`sed -n`).
+- **Editing**: Limit `edit_file` to small, localized changes (1–2 files, 1–2 hunks each). Never queue multiple `edit_file` calls for **3+ hunks in the same file** or across **3+ files**—use a single `python3 - <<'PY'` batch replacement script with uniqueness assertions instead.
+- **Context Isolation & Dynamic Workflows (`/run-workflow`)**: Follow the Antigravity Dynamic Workflows architecture whenever a task splits across independent modules/files, staged `test -> fix -> verify` steps, or `Persistent Reviewer -> Parallel Fixers -> Same-Reviewer Confirm` loops:
+  - **Five Primitives**: Use named phases (`phase(name)` + `log(...)`), `parallel(items, fn)` (order-preserving with fail-fast cancellation), `pipeline(items, fn)` (sequential stateful steps), `agent(prompt, schema, ...)` (strict JSON Schema output validation so file reads and test logs stay out of the main conversation), and `await trajectory(...)` when needed.
+  - **Isolated Parallel Editing (`workspace="branch"`)**: Assign an isolated Git worktree per parallel coding agent so concurrent edits and `npm run check:fast` runs never overwrite each other.
+  - **Persistent Multi-Turn Review Loop**: Keep the same Reviewer agent handle across phases so the exact Reviewer that listed the defects re-verifies every fix after parallel Fixers finish.
+  - **Repo Execution**: Use Antigravity `/run-workflow` in IDE/CLI (keep any saved `.py` scripts outside `skills/`, `scripts/`, and `tests/`, e.g. under `.antigravity/workflows/`, to honor the Node 24 zero-Python rule) or run the built-in Node 24 engine via `npm run workflow` ([scripts/run-workflow.mjs](scripts/run-workflow.mjs) + [dynamic-workflow.mjs](skills/autoskill/app/autoskill/dynamic-workflow.mjs)).
+
+### Few-shot: Reading Multiple Locations
+Bad: Calling `read_file` repeatedly across target files.
+Good: Extracting exact line ranges in one command.
+sh
+sed -n '45,65p; 210,230p' apps/server/src/a.ts; echo '---'; sed -n '10,35p' apps/server/src/b.ts
+
+
+### Few-shot: Multi-hunk / Multi-file Editing
+Bad: Firing parallel `edit_file` calls against the same file or many files.
+Good: Single-quoted heredoc (`<<'PY'` to prevent shell `$` / backtick expansion) with `assert count == 1`.
+sh
+python3 - <<'PY'
+from pathlib import Path
+
+def edit(path: str, reps: list[tuple[str, str]]) -> None:
+    p = Path(path)
+    s = p.read_text()
+    for old, new in reps:
+        assert s.count(old) == 1, f"{path}: count={s.count(old)} for {old[:80]!r}"
+        s = s.replace(old, new, 1)
+    p.write_text(s)
+
+edit("apps/server/src/a.ts", [
+    ('import { Foo } from "./Foo.ts";\n', ""),
+    ("  readonly foo: Foo;\n", ""),
+])
+edit("apps/server/src/b.ts", [
+    ("run(scope, foo)", "run(scope)"),
+])
+PY
+
+## 规则对应脚本
+
+| 规则类别 | 执行脚本 |
+| --- | --- |
+| 版本一致、文档链接、`AGENTS.md` 命令有效性、远端单分支 | [scripts/check-rules.mjs](scripts/check-rules.mjs) |
+| 多阶段并行动态工作流编排（Discover → Parallel Audit → Verify） | [scripts/run-workflow.mjs](scripts/run-workflow.mjs) / [dynamic-workflow.mjs](skills/autoskill/app/autoskill/dynamic-workflow.mjs) |
+| 严禁非 Mock 域名、非回环 IPv4、非 Mock 账号密码/密钥与个人邮箱 | [scripts/review_rules/mock-only.mjs](scripts/review_rules/mock-only.mjs) |
+| 零 Python 残留、锁文件固定版本、CI 引用、API/UI/紧凑导航 | [scripts/code-review.mjs](scripts/code-review.mjs)（`scripts/review_rules/`） |
+| CSS `tokens.css`、CLI 文档覆盖、英文注释、LF/空格 | [tests/conventions.test.mjs](tests/conventions.test.mjs) |
+| Skill 契约、正交设置、1080p、SQLite WAL/索引 | [scripts/audit-skill-full.mjs](scripts/audit-skill-full.mjs) |
+| 找路回退、粘性原预期、目标元素截图防呆 | [tests/runoob-guardrails.test.mjs](tests/runoob-guardrails.test.mjs) |
+| 三级拆分、控件采集与覆盖率阻断门禁 | [tests/coverage-gate.test.mjs](tests/coverage-gate.test.mjs) |
+| UI 用例非空 actions/断言、登录前置、`plan write` 覆盖门禁、`strict` 门禁 `SMOKE_CASES`/`COVERAGE_GAP`、完整计划才可出报告、`from_browser_draft` / `requirements.json` 自愈 | [tests/case-quality-guardrails.test.mjs](tests/case-quality-guardrails.test.mjs) / [tests/coverage-gate.test.mjs](tests/coverage-gate.test.mjs) |
+| 静态预览与 CLS/Core Web Vitals 稳定性 | [tests/dashboard-cls-mcp.mjs](tests/dashboard-cls-mcp.mjs) / [tests/dashboard-e2e.test.mjs](tests/dashboard-e2e.test.mjs) |
+
+## 未完成任务
+
+- **星选商城零上下文盲测（R4–R6 归档与 R6 补跑待续）**：已完成并归档 R1–R3（[R1–R3 报告](reports/星选商城盲测报告-R1-R3.md)），并已落地 R4–R6 与 R1 试跑暴露的核心执行层修复（SQLite 瞬态只读安全重试、生产端 `case submit` 保留项目 `auth`、`captcha` 精确重试与断开自愈、`browser --no-snapshot/--delta` 前置参数归一与日志脱敏、盘符路径拦截、`run --async` 异步回放、`koffi` 直读 `MachineGuid`）；R4–R6 脱敏证据归档、R1–R6 汇总报告与 R6 零上下文盲测补跑留待下一独立阶段，详情见 [盲测方案](docs/blind-test-protocol.md) 与 [R3 PRD](docs/blind-test-checkout-order-prd.md)。

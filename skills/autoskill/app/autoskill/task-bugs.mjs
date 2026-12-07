@@ -1,0 +1,249 @@
+// List observed issues from frozen task facts without turning execution blockers into product bugs.
+import { isRecord, stableJson } from './files.mjs';
+import * as taskMarkdown from './task-markdown.mjs';
+import * as taskReportData from './task-report-data.mjs';
+
+export const KINDS = Object.freeze({
+  business: '业务断言失败（待定位）',
+  script_locator: '脚本或定位器问题（非产品缺陷）',
+  execution: '执行或环境阻塞（非产品缺陷）',
+  unverified: '失败记录（证据待核验）',
+  recording: '录制时的问题线索',
+  historical: '历史失败（执行证据已删除）',
+});
+
+const SCRIPT_LOCATOR_CATEGORIES = new Set(['locator_not_found', 'entry_not_found', 'missing_variable']);
+const EXECUTION_CATEGORIES = new Set(['timeout', 'environment', 'missing_secret', 'unauthorized_origin', 'blocked']);
+const PRODUCT_BUG_KINDS = new Set(['business', 'unverified', 'recording', 'historical']);
+
+function valueString(value) {
+  return Array.isArray(value) || isRecord(value) ? JSON.stringify(value) : String(value);
+}
+
+function formatText(value, limit = 600) {
+  if (value === null || value === undefined || value === '') return '未记录';
+  const original = valueString(value);
+  const shown = taskMarkdown._text(original, limit);
+  return shown + (original.length > limit ? '（完整内容见同轮 Excel）' : '');
+}
+
+function classify(item) {
+  const result = item.result || {};
+  const historical = item.historical_result || {};
+  if (historical.status === 'Fail' || historical.business_status === 'Fail') return 'historical';
+  const category = String(result.category || '').trim();
+  if (SCRIPT_LOCATOR_CATEGORIES.has(category)) return 'script_locator';
+  if (EXECUTION_CATEGORIES.has(category) || result.status === 'Blocked') return 'execution';
+  const business = result.detail?.business_status;
+  if (item.result && taskReportData.observationVerdict(item) === 'Fail') {
+    if (!item.evidence_valid) return 'unverified';
+    return business === 'Fail' || category === 'assertion_failed' || item.manual_mark ? 'business' : 'execution';
+  }
+  return item.recording_result?.status === 'Fail' ? 'recording' : null;
+}
+
+function listEntries(detail, key) {
+  const value = detail?.[key];
+  return Array.isArray(value) ? value : [];
+}
+
+function failedChecks(detail) {
+  const found = [];
+  for (const key of ['assertions', 'performance_assertions']) {
+    for (const check of listEntries(detail, key)) {
+      if (isRecord(check) && check.passed === false) found.push(check);
+    }
+  }
+  for (const key of ['turns', 'attempts']) {
+    for (const item of listEntries(detail, key)) {
+      if (isRecord(item)) found.push(...failedChecks(item.outcome || item));
+    }
+  }
+  const unique = new Map();
+  for (const check of found) {
+    unique.set(stableJson(check), check);
+  }
+  return [...unique.values()];
+}
+
+function buildObservation(item, kind) {
+  const preferred = kind === 'historical' ? 'historical_result' : kind === 'recording' ? 'recording_result' : 'result';
+  const result = item[preferred] || {};
+  const detail = result.detail || result;
+  const checks = failedChecks(detail);
+  const screenshots = detail.screenshots || result.screenshots || [];
+  return {
+    run_id: item.run_id,
+    status: result.status,
+    reason: result.reason || item.note,
+    actual: result.actual,
+    checks,
+    evidence_valid: Boolean(item.evidence_valid),
+    category: result.category,
+    screenshots: Array.isArray(screenshots) ? screenshots : [screenshots],
+    attempts: listEntries(detail, 'attempts').filter((a) => isRecord(a)),
+  };
+}
+
+export function issues(snapshot) {
+  const found = [];
+  for (const group of taskReportData.logicalCases(snapshot)) {
+    const failing = [];
+    for (const item of group.items) {
+      const kind = classify(item) || (!item.result && snapshot.status === 'Blocked' ? 'execution' : null);
+      if (kind) failing.push([item, kind]);
+    }
+    if (!failing.length) continue;
+    const kinds = [...new Set(failing.map(([, k]) => k))];
+    const resolved = group.final_status === 'Pass';
+    const isProductBug = !resolved && kinds.some((k) => PRODUCT_BUG_KINDS.has(k));
+    found.push({
+      id: `BUG-${String(found.length + 1).padStart(3, '0')}`,
+      case_id: group.definition.id,
+      title: group.definition.title,
+      definition_hash: group.definition_hash,
+      definition: group.definition,
+      kinds,
+      resolved,
+      is_product_bug: isProductBug,
+      final_status: group.final_status,
+      observations: failing.map(([item, kind]) => buildObservation(item, kind)),
+      run_ids: group.run_ids,
+      verdicts: group.items.map((item) => taskReportData.observationVerdict(item)),
+    });
+  }
+  return found;
+}
+
+function issueExpected(issue, checks) {
+  const declared = checks.map((c) => ({ 检查: c.name ?? '未命名检查', 预期: c.expected ?? '未记录' }));
+  if (declared.length) return declared;
+  const definition = issue.definition;
+  for (const key of ['expected', 'assertions']) {
+    if (key in definition) return definition[key];
+  }
+  return '未记录独立预期；不能从实际结果反推预期';
+}
+
+function issueReproduction(issue) {
+  const definition = issue.definition;
+  if (definition.method && definition.path) {
+    return `${definition.method} ${definition.path}；参数及前置条件见同轮 Excel 中的冻结定义`;
+  }
+  return '按同轮 Excel 中本用例版本的步骤、前置条件和对话轮次复现；未提供的步骤不能由运行状态补造';
+}
+
+function issueLines(issue) {
+  const checks = issue.observations.flatMap((o) => o.checks);
+  const reasons = [...new Set(issue.observations.filter((i) => i.reason).map((i) => String(i.reason)))];
+  let actual = checks.map((c) => ({ 检查: c.name ?? '未命名检查', 实际: c.actual ?? '未记录' }));
+  if (!actual.length) {
+    actual = issue.observations.filter((i) => i.actual !== null && i.actual !== undefined).map((i) => i.actual);
+  }
+  const lines = [
+    '',
+    `## ${issue.id} · ${formatText(issue.title, 160)}`,
+    '',
+    `- 类型：${issue.kinds.map((k) => KINDS[k]).join('、')}`,
+    `- 用例：${formatText(issue.case_id)}；冻结定义 SHA-256：${issue.definition_hash}`,
+    `- 问题摘要：${formatText(reasons.join('；') || '失败检查见下方预期与实际；根因尚未定位')}`,
+    `- 预期：${formatText(issueExpected(issue, checks))}`,
+    `- 实际：${formatText(actual.length ? actual : (reasons.length ? reasons : '未记录'))}`,
+    `- 复现线索：${formatText(issueReproduction(issue))}`,
+    `- 执行历史：${issue.verdicts.map((v) => taskMarkdown.LABELS[v]).join(' → ')}`,
+    `- 证据：运行 ${formatText(issue.run_ids.join('、'))}；详细步骤、检查和证据引用见同轮 Excel 的执行明细`,
+  ];
+  const screenshots = [...new Set(issue.observations.flatMap((i) => i.screenshots.map((p) => String(p))))];
+  if (screenshots.length) lines.push(`- 截图引用：${formatText(screenshots.join('、'))}`);
+  if (issue.final_status === 'Pass') lines.push('- 后续复测：通过；本轮此前失败仍保留');
+  return lines;
+}
+
+export function render(snapshot, { excelLink = null, excel_link = null } = {}) {
+  const link = excelLink ?? excel_link ?? '';
+  const summary = taskReportData.taskSummary(snapshot);
+  const stats = summary.istqb;
+  const found = issues(snapshot);
+  const productBugs = found.filter((issue) => issue.is_product_bug);
+  const nonBugIssues = found.filter((issue) => !issue.resolved && !issue.is_product_bug);
+  const resolvedIssues = found.filter((issue) => issue.resolved);
+  const counts = {};
+  for (const kind of Object.keys(KINDS)) {
+    counts[kind] = found.filter((issue) => !issue.resolved && issue.kinds.includes(kind)).length;
+  }
+  const project = snapshot.project || {};
+  const metadata = snapshot.metadata || {};
+  const accountText = summary.account || '未指定/免登录';
+  const lines = [
+    '# Bug 清单',
+    '',
+    `- 项目：${formatText(project.name || snapshot.project_id)}`,
+    `- 任务：${formatText(snapshot.task_id)}；轮次：${taskMarkdown._rounds(snapshot)}`,
+    `- 时间：${formatText(metadata.finished_at || metadata.updated_at || metadata.created_at)}`,
+    `- 环境：${formatText(summary.environment.join('；'))}`,
+    `- 账号：${formatText(accountText, 120)}`,
+    `- 任务状态：${formatText(taskMarkdown.LABELS[snapshot.status] ?? snapshot.status)}`,
+    `- 结论：${formatText(stats.conclusion, 120)}`,
+    `- 任务说明：${formatText(metadata.reason)}`,
+    '',
+    `总用例 ${stats.total} ｜ 本次执行 ${stats.executed} ｜ 通过 ${stats.passed} ｜ 失败 ${stats.failed} ｜ 受阻 ${stats.blocked} ｜ 未执行 ${stats.not_run}`,
+    '',
+    '| 分类 | 涉及用例版本数 |',
+    '| --- | ---: |',
+  ];
+  for (const [kind, label] of Object.entries(KINDS)) {
+    lines.push(`| ${label} | ${counts[kind]} |`);
+  }
+  lines.push(
+    '',
+    `本轮共 ${summary.cases} 个用例版本、${summary.execution_rows} 条结果；问题按用例版本归组，不表示同一根因。`,
+    '问题类型区分业务断言、执行环境和录制观察。',
+  );
+  if (!productBugs.length && !nonBugIssues.length && !resolvedIssues.length) {
+    lines.push('本轮没有记录到可列出的失败或阻塞问题；这不等于全部需求均已验证。');
+  }
+  if (productBugs.length) {
+    lines.push('', `## 产品缺陷候选（${productBugs.length} 条）`);
+    for (const issue of productBugs) lines.push(...issueLines(issue));
+  } else if (nonBugIssues.length || resolvedIssues.length) {
+    lines.push('', '本轮未发现未决产品缺陷候选；脚本/环境问题与已复测通过的历史记录见下方分区。');
+  }
+  if (nonBugIssues.length) {
+    lines.push('', `## 非产品缺陷（脚本/定位器/环境阻塞，${nonBugIssues.length} 条）`);
+    for (const issue of nonBugIssues) lines.push(...issueLines(issue));
+  }
+  if (resolvedIssues.length) {
+    lines.push('', `## 已复测通过（历史失败记录，${resolvedIssues.length} 条）`);
+    for (const issue of resolvedIssues) lines.push(...issueLines(issue));
+  }
+  const incomplete = taskReportData.logicalCases(snapshot).filter((g) => g.status === 'NotRun');
+  if (incomplete.length) {
+    lines.push('', '## 未执行用例', '', '| 用例 | 状态 | 说明 |', '| --- | --- | --- |');
+    for (const group of incomplete) {
+      const reasons = [...new Set(group.items.map((item) => item.note || item.result?.reason || ''))];
+      lines.push(`| ${formatText(group.definition.id)} | ${taskMarkdown.LABELS[group.status]} | ${formatText(reasons.join('；'))} |`);
+    }
+  }
+  lines.push('', `[查看同轮 Excel 与完整证据引用](${link})`, '');
+  return [lines.join('\n'), {
+    issues: productBugs.length,
+    non_bug_issues: nonBugIssues.length,
+    resolved_issues: resolvedIssues.length,
+    total_observed_issues: found.length,
+    counts,
+  }];
+}
+
+export function writeTask(snapshot, destination, options = {}) {
+  const [text, summary] = render(snapshot, options);
+  taskMarkdown.writeText(destination, text);
+  return {
+    bugs_validation: { bugs_readable: true },
+    bugs_count: summary.issues,
+    non_bug_issues_count: summary.non_bug_issues,
+    resolved_issues_count: summary.resolved_issues,
+    bugs_counts: summary.counts,
+  };
+}
+
+export const write_task = writeTask;

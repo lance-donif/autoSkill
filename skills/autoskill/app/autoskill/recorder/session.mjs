@@ -1,0 +1,2022 @@
+// One recording per AI session: every browser action becomes a replayable step.
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chrome, displayProblem, headed } from '../browser-config.mjs';
+import * as candidatePublication from '../candidate-publication.mjs';
+import * as dataRefs from '../data-refs.mjs';
+import * as database from '../database.mjs';
+import * as executionInputs from '../execution-inputs.mjs';
+import { withProjectLock } from '../locking.mjs';
+import * as observedTestIds from '../observed-testids.mjs';
+import * as paths from '../paths.mjs';
+import * as projects from '../projects.mjs';
+import * as ir from '../replay/ir.mjs';
+import { PlaywrightDriver } from '../replay/playwright-driver.mjs';
+import { Tabs } from '../replay/tabs.mjs';
+import * as ui from '../replay/ui.mjs';
+import * as runtimeLog from '../runtime-log.mjs';
+import * as secrets from '../secrets.mjs';
+import * as sessions from '../sessions.mjs';
+import * as taskContext from '../task-context.mjs';
+import * as agent from './agent.mjs';
+import * as capture from './capture.mjs';
+import * as compiler from './compile.mjs';
+import { AttachedPage, ElementLookupError } from './context.mjs';
+import * as networkEvidence from './network-evidence.mjs';
+import * as screenshots from './screenshots.mjs';
+
+const THIS_DIR = dirname(fileURLToPath(import.meta.url));
+export const DOM_JS = readFileSync(join(THIS_DIR, '..', 'replay', 'dom.js'), 'utf-8');
+const SECRET_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const TARGETED = new Set(['click', 'dblclick', 'hover', 'check', 'uncheck', 'fill', 'type', 'select']);
+const DENIED = new Set([
+  'install', 'upgrade', 'update', 'doctor', 'skills', 'connect', 'dashboard', 'auth', 'state', 'cookies',
+  'storage', 'network', 'close', 'record', 'flow', 'mcp', 'chat', 'batch', 'pdf', 'download',
+]);
+const DENIED_FLAGS = new Set([
+  '--provider', '-p', '--proxy', '--cdp', '--auto-connect', '--config', '--executable-path', '--args',
+  '--allowed-domains', '--state', '--profile', '--session', '--headers', '--extension', '--init-script',
+  '--restore', '--capture', '--namespace', '--engine',
+]);
+const ROLE_SHORTHANDS = new Set([
+  'heading', 'button', 'link', 'textbox', 'tab', 'dialog', 'checkbox', 'combobox', 'radio', 'menuitem', 'option', 'switch', 'img',
+]);
+const PAGE_STATE_JS = "JSON.stringify({url: String(location.href || ''), state: document.readyState || '', password: !!document.querySelector('input[type=password]')})";
+const MEDIA_OR_STRUCTURED_TAGS = new Set(['img', 'svg', 'canvas', 'pre', 'figure', 'table', 'picture', 'video']);
+const sleepMs = (ms) => new Promise((done) => setTimeout(done, ms));
+
+function callBrowser(browserSession, args, opts = {}, { useAsync = false } = {}) {
+  const sess = browserSession || sessionName();
+  return useAsync && typeof agent.callAsync === 'function' ? agent.callAsync(sess, args, opts) : agent.call(sess, args, opts);
+}
+
+export class RecordError extends Error {
+  constructor(message, { code = 'validation_error', details = null } = {}) {
+    super(message);
+    this.name = 'RecordError';
+    this.code = code;
+    this.details = details ?? {};
+  }
+}
+
+export function sessionName() {
+  const identity = taskContext.sessionId();
+  if (identity === null || identity === undefined) {
+    return `autoskill-${createHash('sha1').update(paths.workspace().toLowerCase(), 'utf-8').digest('hex').slice(0, 10)}`;
+  }
+  const value = Buffer.from(JSON.stringify([paths.workspace(), identity]), 'utf-8');
+  return `autoskill-${createHash('sha256').update(value).digest('hex').slice(0, 20)}`;
+}
+
+export function recordingDir() {
+  let folder = paths.localPath();
+  if (taskContext.sessionId() !== null && taskContext.sessionId() !== undefined) {
+    folder = join(folder, 'recordings', taskContext.sessionKey());
+  }
+  mkdirSync(folder, { recursive: true });
+  return folder;
+}
+
+const recFile = () => join(recordingDir(), 'recording.json');
+
+function unlinkIfPresent(file) {
+  try { unlinkSync(file); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+}
+
+export function current(required = true) {
+  const file = recFile();
+  if (existsSync(file)) {
+    const rec = JSON.parse(readFileSync(file, 'utf-8'));
+    if (required && (rec.setup_status ?? 'ready') !== 'ready') {
+      throw new RecordError('录制尚未就绪。请用 record status 核对前置回执和现场后再处理');
+    }
+    ir.set_rand(rec.rand ?? '');
+    return rec;
+  }
+  if (required) throw new RecordError('当前没有进行中的录制；先运行 autoskill record start <项目>');
+  return null;
+}
+
+const saveRec = (rec) => executionInputs.writeJson(recFile(), rec);
+
+export function retainScreenshot(target, proof) {
+  const rec = current();
+  const evidence = {};
+  for (const key of ['reference', 'sha256', 'width', 'height', 'doc']) evidence[key] = proof[key];
+  if (!rec.verification_screenshots) rec.verification_screenshots = [];
+  rec.verification_screenshots.push({ target, ...evidence });
+  saveRec(rec);
+}
+
+export function rollbackVerification(before) {
+  const rec = current(false);
+  if (!rec || rec.started_at !== before.started_at) return;
+  rec.steps = before.steps;
+  if (Object.hasOwn(before, 'plan_at_start')) rec.plan_at_start = before.plan_at_start;
+  else Reflect.deleteProperty(rec, 'plan_at_start');
+  saveRec(rec);
+}
+
+function retainRecording(rec) {
+  const file = join(recordingDir(), `recording-retained-${randomUUID().replaceAll('-', '')}.json`);
+  writeFileSync(file, JSON.stringify(rec, null, 1), 'utf-8');
+  return dataRefs.store(file);
+}
+
+export function relative(url, baseUrl) {
+  if (baseUrl && ir.origin_of(url) === baseUrl.replace(/\/+$/, '')) {
+    try {
+      const parts = new URL(url);
+      return (parts.pathname || '/') + parts.search + parts.hash;
+    } catch { return url; }
+  }
+  return url;
+}
+
+async function observeTabs(rec, settle = 0) {
+  const deadline = performance.now() + settle * 1000;
+  let tabs;
+  let live;
+  let active;
+  let opened;
+  let closed;
+  let oldActive;
+  while (true) {
+    tabs = agent.call(sessionName(), ['tab', 'list'])?.tabs ?? [];
+    if (!tabs.length) throw new RecordError('所有标签页都已关闭；请取消录制后重新开始');
+    live = tabs.map((tab) => tab.tabId);
+    active = tabs.find((tab) => tab.active)?.tabId ?? live[0];
+    if (!Object.hasOwn(rec, 'tab_map')) {
+      rec.tab_map = Object.fromEntries(live.map((nat, i) => [nat, `t${i + 1}`]));
+      rec.live_tabs = live;
+      rec.active_tab = active;
+      rec.next_tab = live.length + 1;
+    }
+    const oldLive = rec.live_tabs;
+    oldActive = rec.active_tab;
+    opened = live.filter((t) => !oldLive.includes(t));
+    closed = oldLive.filter((t) => !live.includes(t));
+    if (opened.length || closed.length || active !== oldActive || performance.now() >= deadline) break;
+    await sleepMs(250);
+  }
+  for (const nat of opened) {
+    rec.tab_map[nat] = `t${rec.next_tab}`;
+    rec.next_tab += 1;
+  }
+  const ids = rec.tab_map;
+  const base = projects.config(rec.project_id).base_url;
+  const change = {
+    opened: tabs.filter((t) => opened.includes(t.tabId)).map((t) => ({ id: ids[t.tabId], url: relative(Tabs.destination(t.url || ''), base) })),
+    closed: closed.map((t) => ids[t]),
+    active: ids[active],
+  };
+  rec.live_tabs = live;
+  rec.active_tab = active;
+  rec.tab_info = tabs.map((t) => ({ id: ids[t.tabId], active: t.tabId === active, url: t.url ?? '', title: t.title ?? '' }));
+  if (active !== oldActive) {
+    rec.context = [];
+    rec.refs = {};
+    Reflect.deleteProperty(rec, 'last_probe');
+  }
+  return opened.length || closed.length || active !== oldActive ? change : null;
+}
+
+function isBlankTabReset(change) {
+  const opened = change.opened ?? [];
+  return Boolean(opened.length) && opened.every((item) => item.url === '' || item.url === 'about:blank');
+}
+
+async function syncTabs(rec) {
+  const change = await observeTabs(rec);
+  if (!change) return;
+  if (!rec.steps.length && isBlankTabReset(change)) {
+    await snapshot(rec);
+    saveRec(rec);
+    return;
+  }
+  recordStep(rec, { action: 'tab_sync', tabs: change });
+  await snapshot(rec);
+}
+
+async function dispatch(rec, argv) {
+  const active = rec.tab_map[rec.active_tab];
+  try {
+    agent.call(sessionName(), argv);
+  } catch (err) {
+    if (!(err instanceof agent.AgentError)) throw err;
+    const change = await observeTabs(rec);
+    if (!change?.closed.includes(active)) throw err;
+    return change;
+  }
+  return null;
+}
+
+function pageState() {
+  let info = {};
+  const raw = agent.call(sessionName(), ['eval', '--stdin'], { stdinText: PAGE_STATE_JS, check: false, timeout: 15 })?.result;
+  try { info = typeof raw === 'string' ? JSON.parse(raw) : {}; } catch { info = {}; }
+  const url = info.url || agent.call(sessionName(), ['get', 'url'], { check: false, timeout: 15 })?.url || '';
+  return { url, state: /^https?:\/\//i.test(url) ? (info.state ?? '') : '', password: Boolean(info.password) };
+}
+
+async function waitReady(budget, problem = '') {
+  const started = performance.now();
+  let page;
+  while (true) {
+    page = pageState();
+    if (page.state === 'complete') break;
+    if (page.url.startsWith('chrome-error:')) {
+      throw new RecordError(`目标页面打不开（地址不可达、域名或证书有问题）${problem ? `：${problem}` : ''}`);
+    }
+    if ((performance.now() - started) / 1000 >= budget) {
+      if (!/^https?:\/\//i.test(page.url)) {
+        throw new RecordError(`浏览器在 ${budget.toFixed(0)} 秒内没有打开目标页面${problem ? `：${problem}` : ''}`);
+      }
+      page.slow = true;
+      break;
+    }
+    await sleepMs(250);
+  }
+  page.seconds = Math.round(((performance.now() - started) / 1000) * 10) / 10;
+  return page;
+}
+
+async function openUrl(url, budget) {
+  const started = performance.now();
+  let problem = '';
+  for (const _attempt of [1, 2]) {
+    try {
+      agent.call(sessionName(), ['open', url], { timeout: 90 });
+      problem = '';
+    } catch (error) {
+      if (!(error instanceof agent.AgentError)) throw error;
+      problem = error.message;
+    }
+    const landed = agent.call(sessionName(), ['get', 'url'], { check: false, timeout: 30 })?.url ?? '';
+    if (problem || /^https?:\/\//i.test(landed) || landed.startsWith('chrome-error:')) break;
+  }
+  const page = await waitReady(Math.max(5.0, budget - (performance.now() - started) / 1000), problem);
+  page.seconds = Math.round(((performance.now() - started) / 1000) * 10) / 10;
+  return page;
+}
+
+function parseSnapshotDepth(raw, label, strictStr = false) {
+  const parsed = Number.parseInt(String(raw ?? ''), 10);
+  if (!Number.isInteger(parsed) || parsed <= 0 || (strictStr && String(parsed) !== String(raw ?? '').trim())) {
+    throw new RecordError(`snapshot ${label} 需要正整数深度`);
+  }
+  return parsed;
+}
+
+function parseSnapshotSelector(raw, label) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) throw new RecordError(`snapshot ${label} 需要非空 CSS 选择器`);
+  return trimmed;
+}
+
+export function parseSnapshotArgs(input = true) {
+  let spec = {};
+  if (typeof input === 'boolean') {
+    spec = { interactive: input };
+  } else if (Array.isArray(input)) {
+    let explicitInteractive = false;
+    let sawAll = false;
+    for (let idx = 0; idx < input.length; idx += 1) {
+      const tok = String(input[idx]);
+      if (tok === '--all') { spec.interactive = false; sawAll = true; }
+      else if (tok === '-i' || tok === '--interactive') { spec.interactive = true; explicitInteractive = true; }
+      else if (tok === '-c' || tok === '--compact') spec.compact = true;
+      else if (tok === '-u' || tok === '--urls') spec.urls = true;
+      else if (tok === '--delta') spec.delta = true;
+      else if (tok === '--full') spec.full = true;
+      else if (tok === '-d' || tok === '--depth' || tok.startsWith('--depth=')) {
+        spec.depth = parseSnapshotDepth(tok.includes('=') ? tok.slice(tok.indexOf('=') + 1) : input[++idx], '-d/--depth', true);
+      } else if (tok === '-s' || tok === '--selector' || tok.startsWith('--selector=')) {
+        spec.selector = parseSnapshotSelector(tok.includes('=') ? tok.slice(tok.indexOf('=') + 1) : input[++idx], '-s/--selector');
+      } else {
+        throw new RecordError(`未知 snapshot 参数 ${tok}；支持 -i -c --all -u -d <n> -s <selector> --delta --full`);
+      }
+    }
+    if (spec.compact && !explicitInteractive && !sawAll) spec.interactive = false;
+  } else if (input && typeof input === 'object') {
+    spec = { ...input };
+    if (spec.depth !== undefined && spec.depth !== null) spec.depth = parseSnapshotDepth(spec.depth, 'depth');
+    if (spec.selector !== undefined && spec.selector !== null) spec.selector = parseSnapshotSelector(spec.selector, 'selector');
+  }
+  const compact = Boolean(spec.compact);
+  const interactive = Object.hasOwn(spec, 'interactive') ? Boolean(spec.interactive) : !compact;
+  const urls = Boolean(spec.urls);
+  const delta = Boolean(spec.delta);
+  const full = Boolean(spec.full);
+  const depth = spec.depth ?? null;
+  const selector = spec.selector ?? null;
+  const argv = ['snapshot'];
+  if (interactive) argv.push('-i');
+  if (compact) argv.push('-c');
+  if (urls) argv.push('-u');
+  if (depth !== null) argv.push('-d', String(depth));
+  if (selector !== null) argv.push('-s', selector);
+  if (delta) argv.push('--delta');
+  if (full) argv.push('--full');
+  return { argv, interactive, compact, urls, delta, full, depth, selector };
+}
+
+export function mergeDeltaRefs(rec, data, parsed = {}) {
+  if (!parsed.delta || parsed.full || data?.full === true) {
+    rec.refs = data?.refs && typeof data.refs === 'object' ? { ...data.refs } : {};
+    return rec.refs;
+  }
+  const merged = { ...(rec.refs ?? {}) };
+  const removed = Array.isArray(data?.removedRefs) ? data.removedRefs : (Array.isArray(data?.removed_refs) ? data.removed_refs : []);
+  for (const key of removed) Reflect.deleteProperty(merged, key);
+  if (data?.refs && typeof data.refs === 'object') Object.assign(merged, data.refs);
+  rec.refs = merged;
+  return rec.refs;
+}
+
+function snapshotTreeText(data) {
+  if (typeof data.snapshot === 'string') return data.snapshot;
+  if (data.unchanged === true) return '(unchanged)';
+  if (data.delta !== undefined) return typeof data.delta === 'string' ? data.delta : JSON.stringify(data.delta);
+  if (data.treeChange !== undefined) return typeof data.treeChange === 'string' ? data.treeChange : JSON.stringify(data.treeChange);
+  return '';
+}
+
+export function snapshot(rec, options = true) {
+  const parsed = parseSnapshotArgs(options);
+  if (rec.context?.length) {
+    return AttachedPage.open(sessionName(), rec, async (attached) => {
+      const [tree, refs] = await attached.snapshot(parsed.interactive);
+      rec.refs = refs;
+      if (rec?.project_id) observedTestIds.recordObservedControls(rec.project_id, activeTabUrl(rec) || '/', refs);
+      return tree;
+    });
+  }
+  const data = agent.call(sessionName(), parsed.argv) ?? {};
+  mergeDeltaRefs(rec, data, parsed);
+  collectObservedTestIds(rec);
+  return snapshotTreeText(data);
+}
+
+function collectObservedTestIds(rec) {
+  if (!rec?.project_id) return;
+  const pageUrl = activeTabUrl(rec) || '/';
+  observedTestIds.recordObservedControls(rec.project_id, pageUrl, rec.refs);
+  try {
+    const raw = agent.call(sessionName(), ['eval', '--stdin'], { stdinText: observedTestIds.COLLECT_TESTIDS_JS, check: false, timeout: 2 })?.result;
+    if (typeof raw !== 'string' || !raw.startsWith('[')) return;
+    const ids = JSON.parse(raw);
+    if (Array.isArray(ids) && ids.length) observedTestIds.recordObservedTestIds(rec.project_id, pageUrl, ids);
+  } catch { /* Passive testid collection must never interrupt snapshot. */ }
+}
+
+async function settledSnapshot(rec) {
+  let tree = await snapshot(rec);
+  const deadline = performance.now() + 4500;
+  while (!Object.keys(rec.refs ?? {}).length && performance.now() < deadline) {
+    await sleepMs(350);
+    tree = await snapshot(rec);
+  }
+  return tree;
+}
+
+async function describeSpec(spec, rec = null, { browserSession = null, useAsync = false } = {}) {
+  const sess = browserSession || sessionName();
+  if (rec?.context?.length) return await AttachedPage.open(sess, rec, (attached) => attached.target(spec), { useAsync });
+  const script = `JSON.stringify((${DOM_JS})().target(${JSON.stringify(spec)}))`;
+  const result = (await callBrowser(sess, ['eval', '--stdin'], { stdinText: script, timeout: 15 }, { useAsync }))?.result;
+  return typeof result === 'string' && result !== 'null' ? JSON.parse(result) : null;
+}
+
+function isUniqueRef(rec, token) {
+  if (!token.startsWith('@')) return false;
+  const ref = rec.refs?.[token.slice(1)];
+  if (!ref || Object.hasOwn(ref, 'locators') || !ref.role || !ref.name) return false;
+  let matches = 0;
+  for (const item of Object.values(rec.refs ?? {})) {
+    if (item && item.role === ref.role && item.name === ref.name && ++matches > 1) return false;
+  }
+  return matches === 1;
+}
+
+async function parseSpec(rec, token, rich = false, { fetchBox = true, browserSession = null, useAsync = false } = {}) {
+  if (token.startsWith('@')) {
+    const ref = rec.refs?.[token.slice(1)];
+    if (!ref) throw new RecordError(`引用 ${token} 已失效；先运行 snapshot 更新引用后再操作`, { code: 'stale_ref' });
+    if (Object.hasOwn(ref, 'locators')) {
+      if (JSON.stringify(ref.context ?? []) !== JSON.stringify(rec.context ?? [])) {
+        throw new RecordError(`引用 ${token} 来自其他定位上下文；请重新运行 snapshot`, { code: 'stale_ref' });
+      }
+      return { locator: ref.locators[0] };
+    }
+    const sess = browserSession || sessionName();
+    const box = fetchBox ? await callBrowser(sess, ['get', 'box', token], { check: false, timeout: 10 }, { useAsync }) : null;
+    return { ref: { role: ref.role, name: ref.name, box, ...(fetchBox ? {} : { strictBox: true }) } };
+  }
+  if (rich) {
+    const eqIdx = token.indexOf('=');
+    const kind = eqIdx === -1 ? token : token.slice(0, eqIdx);
+    const value = eqIdx === -1 ? '' : token.slice(eqIdx + 1);
+    if (['testid', 'text', 'label', 'placeholder', 'xpath', 'css'].includes(kind) && value) return { locator: { by: kind, value } };
+    if (ROLE_SHORTHANDS.has(kind) && value) return { locator: { by: 'role', role: kind, name: value } };
+    if (kind === 'role' && value) {
+      const colonIdx = value.indexOf(':');
+      const role = colonIdx === -1 ? value : value.slice(0, colonIdx);
+      const name = colonIdx === -1 ? null : (value.slice(colonIdx + 1) || null);
+      return { locator: { by: 'role', role, name } };
+    }
+  }
+  return { locator: { by: 'css', value: token } };
+}
+
+function asTarget(locator) {
+  if (locator.by === 'css') return locator.value;
+  if (locator.by === 'role') return `role=${locator.role}:${locator.name || ''}`;
+  return `${locator.by}=${locator.value}`;
+}
+
+export async function resolveTarget(rec, token, rich = false, { browserSession = null, useAsync = false } = {}) {
+  const callOpts = { browserSession, useAsync };
+  let spec;
+  let found;
+  if (token.startsWith('@') && isUniqueRef(rec, token)) {
+    spec = await parseSpec(rec, token, rich, { fetchBox: false, ...callOpts });
+    found = await describeSpec(spec, rec, callOpts);
+    if (!(found?.locators?.length)) {
+      spec = await parseSpec(rec, token, rich, { fetchBox: true, ...callOpts });
+      found = await describeSpec(spec, rec, callOpts);
+    }
+  } else {
+    spec = await parseSpec(rec, token, rich, callOpts);
+    found = await describeSpec(spec, rec, callOpts);
+  }
+  if (!(found?.locators?.length)) {
+    if (token.startsWith('@')) {
+      throw new RecordError(`引用 ${token} 已失效或元素已不在当前页面；请先重新运行 snapshot 获取最新 @编号`, { code: 'stale_ref' });
+    }
+    let hint = '先运行 autoskill browser snapshot --all 找到它的 @编号，或改用 CSS / xpath= 定位';
+    if (token.startsWith('text=')) hint = `text= 要求与元素的完整文字完全一致（不是包含）；${hint}`;
+    else if (token.startsWith('testid=')) hint = `页面上没有 data-testid 为这个值的元素；${hint}`;
+    throw new RecordError(`页面上找不到 ${token}；${hint}`, { code: 'locator_not_found' });
+  }
+  const explicit = !token.startsWith('@') ? spec.locator : null;
+  if (explicit && explicit.by === 'xpath') {
+    const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    found.locators = [explicit, ...found.locators.filter((loc) => !eq(loc, explicit))];
+  }
+  return found;
+}
+
+export function plainSecretRef(text) {
+  return text.startsWith('secret:') && SECRET_NAME.test(text.slice(7)) ? `\${ENV:${text.slice(7)}}` : text;
+}
+
+export function secretValue(rec, text, _isSecretField = false) {
+  const existingSecrets = Array.isArray(rec.secrets) ? rec.secrets : [];
+  if (secrets.references(text).size) {
+    rec.secrets = [...new Set([...existingSecrets, ...secrets.references(text)])].sort();
+    return [secrets.resolve(ir.expand(text)), text];
+  }
+  return [ir.expand(text), text];
+}
+
+export class PageProbe {
+  constructor(rec = null, attached = null, { browserSession = null, useAsync = false } = {}) {
+    this.rec = rec ?? {};
+    this.attached = attached;
+    this.context = structuredClone(this.rec.context ?? []);
+    this.browserSession = browserSession;
+    this.useAsync = Boolean(useAsync);
+  }
+
+  _session() { return this.browserSession || sessionName(); }
+
+  async _read(locator, what, arg = null) {
+    const context = locator.context ?? this.context;
+    if (this.attached) return await this.attached.read(locator, what, arg, context);
+    if (context?.length) {
+      return await AttachedPage.open(this._session(), this.rec, (attached) => attached.read(locator, what, arg, context), { useAsync: this.useAsync });
+    }
+    const script = `JSON.stringify((${DOM_JS})().read(${JSON.stringify(locator)}, ${JSON.stringify(what)}, ${JSON.stringify(arg)}))`;
+    const result = (await callBrowser(this._session(), ['eval', '--stdin'], { stdinText: script, timeout: 10 }, { useAsync: this.useAsync }))?.result;
+    return typeof result === 'string' ? JSON.parse(result) : null;
+  }
+
+  async count(locator) { return Number((await this._read(locator, 'count')) || 0); }
+
+  read(locator, what, arg = null) { return this._read(locator, what, arg); }
+
+  url() {
+    if (this.useAsync && typeof agent.callAsync === 'function') {
+      return agent.callAsync(this._session(), ['get', 'url'], { timeout: 10 }).then((o) => o?.url ?? '');
+    }
+    return agent.call(this._session(), ['get', 'url'])?.url ?? '';
+  }
+
+  title() {
+    if (this.useAsync && typeof agent.callAsync === 'function') {
+      return agent.callAsync(this._session(), ['get', 'title'], { timeout: 10 }).then((o) => o?.title ?? '');
+    }
+    return agent.call(this._session(), ['get', 'title'])?.title ?? '';
+  }
+}
+
+function fitWindow() {
+  try { agent.call(sessionName(), ['set', 'viewport', '1920', '1080'], { check: false }); }
+  catch { /* Small viewport is non-fatal. */ }
+}
+
+function elementPng(locator, rec = null) {
+  if (rec?.context?.length) return AttachedPage.open(sessionName(), rec, (attached) => attached.image(locator));
+  const script = `(() => { const el = (${DOM_JS})().find(${JSON.stringify(locator)})[${locator.nth ?? 0}];`
+    + "const c = document.createElement('canvas'); c.width = el.naturalWidth || el.width; c.height = el.naturalHeight || el.height;"
+    + "c.getContext('2d').drawImage(el, 0, 0, c.width, c.height); return c.toDataURL('image/png'); })()";
+  const result = agent.call(sessionName(), ['eval', '--stdin'], { stdinText: script, check: false })?.result;
+  if (typeof result === 'string' && result.startsWith('data:image/png;base64,')) return Buffer.from(result.split(',', 2)[1], 'base64');
+  throw new RecordError('读不到验证码图片的像素（目标不是图片或画布，或图片来自其他站点）；这一次请用户手动输入验证码');
+}
+
+export function launchBrowserArgs(config, stateFile, approvedEntry = null, browser = null) {
+  let launch = agent.launchArgs(config.allowed_origins, stateFile, ir.ignore_https_errors(config), browser);
+  let initial = ['open', 'about:blank'];
+  if (approvedEntry && !stateFile) {
+    // agent-browser rejects combining --allowed-domains with --state; checkPageScope/loadScopedUi still enforce origin bounds.
+    launch = ['--allowed-domains', new URL(approvedEntry).hostname, ...launch];
+    initial = ['tab', 'list'];
+  } else if (approvedEntry) {
+    initial = ['tab', 'list'];
+  }
+  return { launch, initial };
+}
+
+function launchBrowser(config, stateFile, approvedEntry = null) {
+  const problem = displayProblem(headed());
+  if (problem) throw new RecordError(problem);
+  const browsers = [...new Set([chrome(), chrome({ bundled: true })].filter(Boolean))];
+  if (!browsers.length) browsers.push(null);
+  for (let i = 0; i < browsers.length; i += 1) {
+    const { launch, initial } = launchBrowserArgs(config, stateFile, approvedEntry, browsers[i]);
+    try {
+      agent.call(sessionName(), initial, { launch, timeout: 90 });
+      break;
+    } catch (error) {
+      if (!(error instanceof agent.AgentError)) throw error;
+      agent.call(sessionName(), ['close'], { check: false, timeout: 30 });
+      if (i === browsers.length - 1) throw new RecordError(agent.launchProblem(error));
+    }
+  }
+}
+
+function reuseStages(projectId, caseId, loginCase, login) {
+  const c = projects.getCase(projectId, caseId);
+  const extensions = c.extensions ?? {};
+  if (c.kind !== 'ui' || c.lifecycle !== 'active') throw new RecordError('同页前置需要当前项目中有效的可复用页面用例');
+  if (extensions.postconditions || extensions.oracle?.source === 'observation' || extensions.functional_design?.state === 'unmapped') {
+    throw new RecordError('此用例需要独立工作流验证，不能仅执行其页面步骤来准备现场');
+  }
+  const dependencies = projects.dependsOn(c);
+  if (dependencies.some((dep) => dep !== loginCase)) throw new RecordError('此用例还有登录之外的用例依赖。请先使用原工作流执行这些依赖');
+  if (dependencies.length && !login) throw new RecordError('此用例依赖项目登录，不能在 --no-login 下执行');
+  const automation = extensions.automation;
+  ir.validate(automation);
+  const flow = Object.fromEntries(Object.entries(automation).filter(([k]) => k !== 'setup_cases'));
+  ir.validate_setup(flow);
+  const stages = [
+    ...(automation.setup_cases ?? []),
+    { case_id: caseId, revision: c.revision, content_hash: executionInputs.contentHash(c), automation: flow },
+  ];
+  const managedLogin = dependencies.length && stages.every((s) => s.case_id !== loginCase) ? loginCase : null;
+  return [stages, managedLogin];
+}
+
+async function prepareReuse(rec, config) {
+  const stages = rec.setup_cases;
+  const receiptsPath = join(recordingDir(), 'setups', randomUUID().replaceAll('-', ''));
+  rec.setup_status = 'running';
+  rec.setup_evidence = dataRefs.store(receiptsPath);
+  saveRec(rec);
+  const receipts = await AttachedPage.open(sessionName(), rec, async (attached) => {
+    const driver = await PlaywrightDriver.attached(attached.page, config);
+    const out = await ui.runSetup(driver, stages, config, receiptsPath, 'recording.png');
+    if (out.at(-1).status === 'Pass' && attached.page.context().pages().length !== 1) {
+      out.at(-1).status = 'Blocked';
+      out.at(-1).reason = '前置改变了标签页数量，无法确认原页面的接续状态';
+    }
+    return out;
+  });
+  executionInputs.writeJson(join(receiptsPath, 'receipt.json'), receipts);
+  rec.setup_results = receipts.map((item) => ({ case_id: item.case_id, revision: item.revision, content_hash: item.content_hash, status: item.status }));
+  const last = receipts.at(-1);
+  if (last.status !== 'Pass') {
+    unlinkIfPresent(recFile());
+    throw new RecordError(`前置用例 ${last.case_id} 未通过：${last.reason || last.status}。执行证据：${rec.setup_evidence}`);
+  }
+  rec.setup_status = 'verified';
+  saveRec(rec);
+  return { url: new PageProbe().url(), slow: false, seconds: 0 };
+}
+
+const setupSummary = (rec) => (rec.setup_cases?.length
+  ? { setup: { status: rec.setup_status, cases: rec.setup_results ?? [], evidence: rec.setup_evidence } }
+  : {});
+
+async function openRecording(rec, config, startUrl, stateFile) {
+  agent.call(sessionName(), ['close'], { check: false, timeout: 30 });
+  let networkCapture = null;
+  let page = null;
+  try {
+    launchBrowser(config, stateFile, rec.approved_entry ?? null);
+    fitWindow();
+    const reuse = Boolean(rec.setup_cases?.length);
+    page = reuse ? await prepareReuse(rec, config) : null;
+    networkCapture = await capture.start(sessionName(), recordingDir());
+    agent.call(sessionName(), ['network', 'har', 'start']);
+    if (!reuse) page = await openUrl(startUrl, Number(config.page_load_seconds ?? 90));
+  } catch (error) {
+    await capture.stop(networkCapture);
+    agent.call(sessionName(), ['close'], { check: false, timeout: 30 });
+    if (rec.setup_status === 'verified') { rec.setup_status = 'interrupted'; saveRec(rec); }
+    throw error;
+  } finally { if (stateFile) unlinkIfPresent(stateFile); }
+  rec.network_capture = networkCapture;
+  if (rec.setup_cases?.length) saveRec(rec);
+  return page;
+}
+
+function loginScope(config) {
+  const environment = projects.environment_of(config, null, true);
+  const account = projects.account_of(config, environment, null, true, false);
+  return [String(account?.platform_id || environment?.platform_id || ''), String(environment?.id || ''), String(account?.id || '')];
+}
+
+function loadScopedUi(projectId, config) {
+  const [platformId, envId, accountId] = loginScope(config);
+  const saved = platformId || accountId
+    ? sessions.load(projectId, { platform_id: platformId, environment_id: envId, account_id: accountId })
+    : sessions.load(projectId);
+  return saved.ui && typeof saved.ui === 'object' && Object.keys(saved.ui).length ? saved.ui : {};
+}
+
+export async function runManagedLogin(projectId, managedLogin, config, runnerMod) {
+  const runner = runnerMod ?? await import('../runner.mjs');
+  const run = await runner.create(projectId, [managedLogin], 'playwright', { trigger: 'login' });
+  const outcome = await runner.execute(run.id);
+  if (outcome.status !== 'Pass') {
+    const row = database.one('SELECT reason FROM results WHERE run_id = ? ORDER BY id DESC', [run.id]);
+    throw new RecordError(`自动登录没有成功，录制未开始：${row?.reason || '请检查登录用例和凭据'}`);
+  }
+  const stateFile = join(recordingDir(), 'recording-state.json');
+  writeFileSync(stateFile, JSON.stringify(loadScopedUi(projectId, config)), 'utf-8');
+  return stateFile;
+}
+
+function annotateStartResult(result, page, rec, config, stages, startUrl, asLogin, usedLogin, notes) {
+  if (page.slow) {
+    notes.push(`页面加载很慢，等了 ${page.seconds.toFixed(0)} 秒仍未完全加载，已继续；元素可能还没出齐，必要时再运行 autoskill browser snapshot`);
+  } else if (page.seconds >= 20) {
+    notes.push(`页面加载用了 ${page.seconds.toFixed(0)} 秒`);
+  }
+  if (!stages.length && relative(page.url, config.base_url).replace(/\/+$/, '') !== rec.start_url.replace(/\/+$/, '')) {
+    result.redirected = `打开的是 ${startUrl}，页面跳转到了 ${page.url}`;
+  }
+  if (page.password && !asLogin && !usedLogin) {
+    result.needs_login = '页面上有密码输入框，看起来要先登录才能继续。保留当前浏览器和录制会话，'
+      + '用户可以在此窗口手动登录；完成后保持相同 --session 运行 autoskill browser snapshot，'
+      + '必要时用 browser wait 或 browser tab list 确认登录后的页面，再继续操作。'
+      + '如果需要自动登录用例，按 SKILL.md「登录」一节另行录制；账号密码不要猜。'
+      + '如果要测的就是这个登录页本身，可以直接继续';
+  }
+  if (notes.length) result.notes = notes;
+}
+
+async function snapshotPlan(planMod = null) {
+  try {
+    const plan = planMod ?? await import('../plan.mjs');
+    const sheet = plan.show({ recording: true });
+    const out = {};
+    for (const key of ['task_id', 'draft_task_id', 'design_version', 'excel', 'project', 'cases']) {
+      if (Object.hasOwn(sheet, key)) out[key] = sheet[key];
+    }
+    return out;
+  } catch { return null; }
+}
+
+function identity(rec) {
+  const result = { session_id: rec.session_id ?? null, browser_session: sessionName(), headed: rec.headed };
+  if (rec.active_tab) result.tab = rec.tab_map[rec.active_tab];
+  return result;
+}
+
+function activeTabUrl(rec) {
+  for (const item of rec.tab_info ?? []) if (item.active && item.url) return String(item.url);
+  return '';
+}
+
+export function checkPageScope(rec, url) {
+  const entry = rec.approved_entry;
+  if (!entry) return;
+  const trimmed = String(url ?? '').trim();
+  if ((!trimmed || trimmed === 'about:blank') && ((rec.visited_urls?.length ?? 0) > 0 || rec.start_url)) {
+    throw new RecordError(
+      '录制浏览器会话在上一条命令结束后被重置为 about:blank（常见于每条命令退出后自动回收子进程的隔离环境）。请先后台启动 autoskill dashboard 并设置 AUTOSKILL_BRIDGE=on 保持浏览器会话，或改用 browser batch / case submit 在单条命令内完成操作',
+      { code: 'browser_session_lost', details: { url: trimmed || 'about:blank', approved_entry: entry } },
+    );
+  }
+  if (!/^https?:\/\//i.test(trimmed) || ir.origin_of(trimmed) !== ir.origin_of(entry)) {
+    throw new RecordError(`当前页面已超出录制授权站点，请执行 qa act --open ${entry}（或 browser open ${entry}）返回授权首页，改用 qa find 查找站内栏目`);
+  }
+}
+
+function checkDirectNavigation(rec, url) {
+  const entry = rec.approved_entry;
+  if (!entry) return;
+  const targetNorm = normUrl(url);
+  if (targetNorm === normUrl(entry)) return;
+  const visited = new Set((rec.visited_urls ?? []).map((item) => normUrl(item)));
+  if (ir.origin_of(url) === ir.origin_of(entry) && visited.has(targetNorm)) return;
+  throw new RecordError('不能直接导航到未授权的子页。请从当前页面实际出现的站内链接或控件继续，或返回本次会话已访问过的候选页');
+}
+
+function recordCandidateHub(rec, curUrl, items) {
+  const norm = normUrl(curUrl);
+  if (!norm || !/^https?:\/\//i.test(norm) || items.length < 2) return;
+  const hubs = Array.isArray(rec.candidate_hubs) ? rec.candidate_hubs.filter((hub) => hub?.norm_url && hub.norm_url !== norm) : [];
+  hubs.push({ url: curUrl, norm_url: norm, candidates: items.slice(0, 8).map((item) => ({ text: item.text, url: item.url, target: item.target })) });
+  rec.candidate_hubs = hubs.slice(-5);
+  saveRec(rec);
+}
+
+function nearestBacktrackHub(rec, curUrl) {
+  const curNorm = normUrl(curUrl);
+  const visited = new Set((rec.visited_urls ?? []).map((u) => normUrl(u)));
+  const hubs = Array.isArray(rec.candidate_hubs) ? rec.candidate_hubs : [];
+  for (let i = hubs.length - 1; i >= 0; i -= 1) {
+    const hub = hubs[i];
+    if (!hub?.url || hub.norm_url === curNorm) continue;
+    const remaining = (hub.candidates ?? []).filter((cand) => !visited.has(normUrl(cand.url)));
+    if (remaining.length > 0) return { url: hub.url, remaining: remaining.slice(0, 4) };
+  }
+  return null;
+}
+
+function normUrl(url) {
+  const cleaned = (url || '').split('#', 1)[0].replace(/\/+$/, '');
+  return cleaned || ((url || '').trim().startsWith('/') ? '/' : '');
+}
+
+function recordStep(rec, step) {
+  if (!rec.steps.length && (rec.plan_at_start === null || rec.plan_at_start === undefined)) rec.plan_at_start = null;
+  rec.steps.push(step);
+  saveRec(rec);
+  return { recorded: rec.steps.length, step: ir.describe(step) };
+}
+
+function recordVisitedUrl(rec, url) {
+  const norm = normUrl(url);
+  if (norm && /^https?:\/\//i.test(norm)) {
+    if (!rec.visited_urls) rec.visited_urls = [];
+    if (!rec.visited_urls.includes(norm)) { rec.visited_urls.push(norm); saveRec(rec); }
+  }
+}
+
+function after(rec, result, { url = null } = {}) {
+  const resolved = url || new PageProbe().url();
+  checkPageScope(rec, resolved);
+  recordVisitedUrl(rec, resolved);
+  Object.assign(result, { url: resolved }, identity(rec));
+  try {
+    ir.check_origin(resolved, projects.config(rec.project_id).allowed_origins);
+  } catch (error) {
+    if (error?.name === 'PermissionError') result.warning = error.message;
+    else throw error;
+  }
+  return result;
+}
+
+export async function start(projectId, {
+  login = true, asLogin = false, url = null, reuse = null, planCase = null,
+  explicitHeaded = false, planMod = null, runnerMod = null,
+} = {}) {
+  const started = performance.now();
+  const planAtStart = await snapshotPlan(planMod);
+  let plannedRow = null;
+  if (planCase) {
+    if (!planAtStart || planAtStart.project !== projectId) {
+      throw new RecordError('当前会话没有该项目的用例草稿，请保留 plan write 所用的 --session');
+    }
+    plannedRow = planAtStart.cases.find((row) => row.id === planCase) ?? null;
+    if (!plannedRow) {
+      throw new RecordError(`用例草稿中没有编号 ${planCase}；可用编号：${planAtStart.cases.map((row) => row.id).join(', ')}`);
+    }
+  }
+  const notes = [];
+  const previous = current(false);
+  if (previous) {
+    if (['running', 'verified', 'interrupted'].includes(previous.setup_status)) {
+      throw new RecordError('上次录制尚未就绪。请先用 record status 核对前置回执和现场，避免重复操作');
+    }
+    if (/^https?:\/\//i.test(pageState().url)) {
+      throw new RecordError('已有进行中的录制；运行 autoskill browser snapshot 接续当前浏览器；完成后再运行 record stop');
+    }
+    previous.network_evidence = await capture.stop(previous.network_capture);
+    const retained = retainRecording(previous);
+    unlinkIfPresent(recFile());
+    notes.push(`上次录制的浏览器已关闭；原 ${previous.steps.length} 步和网络来源已保留：${retained}`);
+  }
+
+  const info = projects.get(projectId);
+  const config = projects.config(projectId);
+  const auth = projects.auth(projectId);
+  if (reuse && (url || asLogin)) throw new RecordError('使用 --reuse 时从已有用例开始，不能同时指定 --url 或 --as-login');
+  const loginCase = auth.ui_case ?? null;
+  const [stages, managedLogin] = reuse ? reuseStages(projectId, reuse, loginCase, login) : [[], login && !asLogin ? loginCase : null];
+  const startUrl = ir.absolute_url(stages.length ? stages[0].automation.start_url : (url || info.start_url), config.base_url);
+  ir.check_origin(startUrl, config.allowed_origins);
+  let approvedEntry = null;
+  if (planCase) {
+    approvedEntry = ir.absolute_url(info.start_url, config.base_url);
+    if (reuse || asLogin) throw new RecordError('按授权入口录制时，不能同时使用 --reuse 或 --as-login');
+    if (!/^https?:\/\//i.test(approvedEntry) || startUrl.replace(/\/+$/, '') !== approvedEntry.replace(/\/+$/, '')) {
+      throw new RecordError('首测必须从项目登记的用户授权入口开始，不能猜测其他页面地址');
+    }
+  }
+
+  let usedLogin = false;
+  let note = '';
+  let stateFile = null;
+  let reusedSavedLogin = false;
+  if (managedLogin) {
+    const savedUi = loadScopedUi(projectId, config);
+    if (Object.keys(savedUi).length) {
+      stateFile = join(recordingDir(), 'recording-state.json');
+      writeFileSync(stateFile, JSON.stringify(savedUi), 'utf-8');
+      usedLogin = true;
+      reusedSavedLogin = true;
+      note = `已复用登录用例 ${managedLogin} 保存的登录态`;
+    } else {
+      stateFile = await runManagedLogin(projectId, managedLogin, config, runnerMod);
+      usedLogin = true;
+      note = `已用登录用例 ${managedLogin} 自动登录`;
+    }
+  }
+
+  const rec = {
+    project_id: projectId, session_id: taskContext.sessionId(), started_at: database.now(),
+    start_url: relative(startUrl, config.base_url), steps: [], refs: {}, secrets: [],
+    used_login: usedLogin, as_login: asLogin, setup_cases: stages,
+    rand: randomBytes(3).toString('hex'), plan_at_start: planAtStart, headed: headed(),
+  };
+  if (explicitHeaded) rec.explicit_headed = true;
+  if (planCase) {
+    rec.planned_case = planCase;
+    rec.approved_entry = approvedEntry;
+    if (plannedRow) {
+      rec.planned_title = String(plannedRow.title || '');
+      rec.planned_expected = String(plannedRow.expected || '');
+    }
+  }
+  ir.set_rand(rec.rand);
+  let page = await openRecording(rec, config, startUrl, stateFile);
+  if (reusedSavedLogin && !stages.length && page.password) {
+    await capture.stop(rec.network_capture);
+    rec.network_capture = null;
+    stateFile = await runManagedLogin(projectId, managedLogin, config, runnerMod);
+    page = await openRecording(rec, config, startUrl, stateFile);
+    note = `已保存登录态已失效，已用登录用例 ${managedLogin} 重新自动登录`;
+  }
+  if (stages.length) {
+    rec.setup_status = 'ready';
+    if (stages.some((stage) => stage.case_id === loginCase)) note = `已在当前窗口执行登录用例 ${loginCase}`;
+  }
+  await observeTabs(rec);
+  if (rec.approved_entry) checkPageScope(rec, new PageProbe().url());
+  const tree = await settledSnapshot(rec);
+  saveRec(rec);
+  page = { ...page, ...pageState() };
+  const result = {
+    recording: true, project: projectId, url: page.url, title: new PageProbe().title(),
+    login: note || (asLogin ? '本次录制的就是登录流程' : '未登录状态'), snapshot: tree,
+    ...(planCase && plannedRow ? { planned_case: { id: plannedRow.id, title: String(plannedRow.title || ''), expected: String(plannedRow.expected || '') } } : {}),
+    ...identity(rec), ...setupSummary(rec),
+  };
+  annotateStartResult(result, page, rec, config, stages, startUrl, asLogin, usedLogin, notes);
+  runtimeLog.info('recorder', 'record.start', {
+    project_id: projectId, ms: runtimeLog.elapsedMs(started),
+    meta: { as_login: asLogin, reuse: reuse || '', setup: result.setup?.status ?? 'ready' },
+  });
+  return result;
+}
+
+export function undo() {
+  const rec = current();
+  if (!rec.steps.length) throw new RecordError('还没有记录任何步骤');
+  const removed = rec.steps.pop();
+  saveRec(rec);
+  return { removed: ir.describe(removed), remaining: rec.steps.length, note: '只撤销了记录；页面上已经发生的操作不会回退' };
+}
+
+export function status() {
+  const rec = current(false);
+  if (!rec) return { recording: false };
+  return {
+    recording: true, project: rec.project_id, started_at: rec.started_at, start_url: rec.start_url,
+    steps: rec.steps.map((s) => ir.describe(s)), context: rec.context ?? [],
+    ...identity(rec), ...setupSummary(rec),
+  };
+}
+
+export async function cancel() {
+  const rec = current(false);
+  const handle = rec?.network_capture ?? null;
+  let evidence;
+  try { evidence = await capture.stop(handle); }
+  finally { agent.call(sessionName(), ['close'], { check: false, timeout: 30 }); }
+  const existed = existsSync(recFile());
+  const retained = rec && (evidence.error || rec.planned_case) ? retainRecording({ ...rec, network_evidence: evidence }) : null;
+  unlinkIfPresent(recFile());
+  if (!retained) capture.discard(handle, recordingDir());
+  if (existed || rec) runtimeLog.info('recorder', 'record.cancel', { project_id: rec?.project_id ?? null, meta: { steps: rec?.steps?.length ?? 0 } });
+  return { cancelled: existed, ...(retained ? { retained_recording: retained, notes: evidence.error ? [evidence.error] : [] } : {}) };
+}
+
+const richTarget = (token) => ['xpath', 'css', 'testid', 'text', 'label', 'placeholder', 'role'].includes(token.split('=', 1)[0]);
+
+async function scopedAct(rec, command, locator, value = null) {
+  const active = rec.active_tab;
+  try {
+    await AttachedPage.open(sessionName(), rec, (attached) => attached.act(locator, command, value));
+    return null;
+  } catch (error) {
+    if (error instanceof ui.StepError) throw error;
+    const change = await observeTabs(rec);
+    if (change?.closed.includes(rec.tab_map[active])) return change;
+    const msg = String(error?.message ?? error);
+    const summary = msg.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(0, 2).join('；') || error?.name || 'Error';
+    const lowered = msg.toLowerCase();
+    if (lowered.includes('intercepts pointer events') || lowered.includes('subtree intercepts')) {
+      throw new RecordError(`元素被遮挡，无法执行 ${command}（可先滚动页面或关闭遮挡弹窗）：${summary}`);
+    }
+    throw new RecordError(`执行 ${command} 失败：${summary}`);
+  }
+}
+
+async function tabCommand(rec, rest) {
+  if (!rest.length || (rest.length === 1 && rest[0] === 'list')) {
+    saveRec(rec);
+    return { tabs: rec.tab_info, tab: rec.tab_map[rec.active_tab] };
+  }
+  const op = rest[0];
+  const live = Object.fromEntries(rec.live_tabs.map((t) => [rec.tab_map[t], t]));
+  let step;
+  if (op === 'new' && rest.length <= 2) {
+    const config = projects.config(rec.project_id);
+    const url = rest.length === 2 ? ir.absolute_url(rest[1], config.base_url) : 'about:blank';
+    if (rec.approved_entry) throw new RecordError('按用例录制时，从页面已出现的链接打开标签页');
+    ir.check_origin(url, config.allowed_origins);
+    agent.call(sessionName(), ['tab', 'new', 'about:blank']);
+    await observeTabs(rec);
+    const tab = rec.tab_map[rec.active_tab];
+    if (url !== 'about:blank') await openUrl(url, Number(config.page_load_seconds ?? 90));
+    step = { action: 'tab_new', tab, url: relative(url, config.base_url) };
+    const change = await observeTabs(rec);
+    if (change) step.tabs = change;
+  } else {
+    const closing = op === 'close';
+    const tab = closing ? (rest.length === 2 ? rest[1] : rec.tab_map[rec.active_tab]) : op;
+    if ((closing && rest.length > 2) || (!closing && rest.length !== 1) || !/^t[1-9][0-9]*$/.test(tab)) {
+      throw new RecordError('用法：browser tab list / tab new [地址] / tab t1 / tab close [t1]');
+    }
+    if (!Object.hasOwn(live, tab)) throw new RecordError(`标签页 ${tab} 不存在或已关闭；运行 browser tab list 查看当前页面`);
+    if (closing && Object.keys(live).length === 1) throw new RecordError('不能关闭最后一个标签页；请结束或取消录制');
+    agent.call(sessionName(), ['tab', ...(closing ? ['close'] : []), live[tab]]);
+    await observeTabs(rec);
+    step = { action: closing ? 'tab_close' : 'tab_switch', tab };
+    if (closing) step.active = rec.tab_map[rec.active_tab];
+  }
+  const result = recordStep(rec, step);
+  rec.refs = {};
+  result.snapshot = await snapshot(rec);
+  result.tabs = rec.tab_info;
+  saveRec(rec);
+  return after(rec, result);
+}
+
+async function contextCommand(rec, command, rest) {
+  let path = structuredClone(rec.context ?? []);
+  if (command === 'context') {
+    if (rest.length > 1 || (rest.length && !['show', 'parent', 'top'].includes(rest[0]))) {
+      throw new RecordError('用法：browser context show / parent / top');
+    }
+    if (rest[0] === 'top') path = [];
+    else if (rest[0] === 'parent') path = path.slice(0, -1);
+  } else {
+    if (rest.length !== 1) throw new RecordError(`用法：browser ${command} <目标>，例如 browser ${command} '#container'`);
+    const found = await resolveTarget(rec, rest[0], true);
+    path.push({ kind: command, locators: found.locators });
+  }
+  await AttachedPage.open(sessionName(), { ...rec, context: path }, async (attached) => {
+    const rootHandle = await attached.root();
+    await rootHandle.dispose();
+  });
+  if (JSON.stringify(path) !== JSON.stringify(rec.context ?? [])) Reflect.deleteProperty(rec, 'last_probe');
+  rec.context = path;
+  rec.refs = {};
+  const tree = await snapshot(rec);
+  saveRec(rec);
+  return { context: path, snapshot: tree, note: '后续操作和断言使用此定位上下文；browser context top 返回主文档' };
+}
+
+async function scopedRead(rec, command, rest) {
+  let what;
+  let tgt;
+  if (command === 'get' || command === 'is') {
+    if (rest.length < 2) throw new RecordError(`用法：browser ${command} <属性> <目标>`);
+    [what, tgt] = rest;
+  } else {
+    if (rest.length !== 1) throw new RecordError(`用法：browser ${command} <目标>`);
+    [what, tgt] = [command, rest[0]];
+  }
+  const spec = await parseSpec(rec, tgt, true);
+  return await AttachedPage.open(sessionName(), rec, async (attached) => {
+    let locator = spec.locator;
+    if (!locator) {
+      const found = await attached.target(spec);
+      if (!found) throw new RecordError(`当前定位上下文中找不到目标：${tgt}`);
+      locator = found.locators[0];
+    }
+    if (command === 'get' && ['text', 'value', 'count', 'attribute', 'attr'].includes(what)) {
+      const attribute = rest.length > 2 ? rest[2] : null;
+      if ((what === 'attribute' || what === 'attr') && !attribute) throw new RecordError('get attr 需要属性名');
+      return { [what]: await attached.read(locator, what === 'attr' ? 'attribute' : what, attribute) };
+    }
+    if (command === 'is' && (what === 'visible' || what === 'checked')) return { [what]: Boolean(await attached.read(locator, what)) };
+    if (command === 'wait') {
+      const outcome = await ui.check(new PageProbe(rec, attached), { assertion: 'visible', locators: [locator], context: rec.context ?? [] }, 20);
+      if (!outcome.passed) throw new RecordError(`等待当前上下文中的目标出现超时：${tgt}`);
+      return { visible: true };
+    }
+    const node = await attached.element(locator);
+    try {
+      if (command === 'get' && what === 'html') return { html: await node.innerHTML() };
+      if (command === 'get' && what === 'box') return { box: await node.boundingBox() };
+      if (command === 'is' && what === 'enabled') return { enabled: await node.isEnabled() };
+      if (command === 'is' && what === 'editable') return { editable: await node.isEditable() };
+      if (command === 'scrollintoview') { await node.scrollIntoViewIfNeeded(); return { scrolled: true }; }
+      throw new RecordError('当前上下文不支持这个读取参数；请使用 get text/value/count/attr/html/box 或 is visible/checked/enabled/editable');
+    } finally { await node.dispose(); }
+  });
+}
+
+async function targetedStep(rec, command, rest, argv) {
+  if (!rest.length) throw new RecordError(`${command} 需要目标，例如 @e3`);
+  const found = await resolveTarget(rec, rest[0], true);
+  const what = `${found.role || found.tag}「${found.name ?? ''}」`;
+  if ((command === 'fill' || command === 'type') && !found.editable) {
+    throw new RecordError(`${rest[0]} 是 ${what}，不能输入文字；编号可能来自旧的 snapshot，请用最近一次返回的 snapshot 重新确认`);
+  }
+  if (command === 'select' && found.tag !== 'select') {
+    throw new RecordError(`${rest[0]} 是 ${what}，不是下拉框；自定义下拉请用 click 打开后再 click 选项`);
+  }
+  if ((command === 'check' || command === 'uncheck') && !found.checkable) {
+    throw new RecordError(`${rest[0]} 是 ${what}，不是复选框或单选框；请用最近一次返回的 snapshot 重新确认`);
+  }
+  const step = { action: command, locators: found.locators };
+  if (rec.context?.length) step.context = structuredClone(rec.context);
+  let send = [...argv];
+  if (command === 'fill' || command === 'type' || command === 'select') {
+    if (rest.length < 2) throw new RecordError(`${command} 需要内容`);
+    const [typed, recordedVal] = secretValue(rec, plainSecretRef(rest[1]), false);
+    step.value = recordedVal;
+    send = [command, rest[0], typed];
+  }
+  const locator = found.locators[0];
+  if (rec.approved_entry && (command === 'click' || command === 'dblclick')) {
+    const destination = typeof found.href === 'string'
+      ? found.href
+      : await AttachedPage.open(sessionName(), rec, async (attached) => {
+          const node = await attached.element(locator);
+          try { return await node.evaluate((el) => el.closest('a[href]')?.href || ''); }
+          finally { await node.dispose(); }
+        });
+    if (destination) checkPageScope(rec, destination);
+  }
+  let earlyChange;
+  if (rec.context?.length || richTarget(rest[0]) || locator.unique) {
+    earlyChange = await scopedAct(rec, command, locator, send.length > 2 ? send[2] : null);
+  } else {
+    try {
+      earlyChange = await dispatch(rec, send);
+    } catch (error) {
+      if (!(error instanceof agent.AgentError) || !error.message.toLowerCase().includes('outside the viewport')) throw error;
+      agent.call(sessionName(), ['scrollintoview', rest[0]], { check: false });
+      earlyChange = await dispatch(rec, send);
+    }
+  }
+  return [step, earlyChange];
+}
+
+async function browserAction(rec, command, rest, argv, config) {
+  let earlyChange = null;
+  let recognized = null;
+  let step;
+  if (command === 'open') {
+    if (!rest.length) throw new RecordError('open 需要地址');
+    const url = ir.absolute_url(rest[0], config.base_url);
+    checkDirectNavigation(rec, url);
+    ir.check_origin(url, config.allowed_origins);
+    await openUrl(url, Number(config.page_load_seconds ?? 90));
+    rec.context = [];
+    rec.refs = {};
+    step = { action: 'goto', url: relative(url, config.base_url) };
+  } else if (command === 'reload') {
+    agent.call(sessionName(), ['reload'], { timeout: 90 });
+    await waitReady(Number(config.page_load_seconds ?? 90));
+    step = { action: 'reload' };
+  } else if (command === 'press') {
+    if (rest.length !== 1 || rest[0].startsWith('@')) {
+      throw new RecordError('press 只接受一个按键名，例如 browser press Enter；先点击或填入目标以设置焦点');
+    }
+    let observation = null;
+    try { observation = agent.call(sessionName(), ['eval', '--stdin'], { stdinText: `(${DOM_JS})().focusHint()`, check: false, timeout: 2 }); }
+    catch { observation = null; }
+    earlyChange = await dispatch(rec, ['press', rest[0]]);
+    step = { action: 'press', key: rest[0], key_target: 'active' };
+    if (observation?.result) step.focus_hint = observation.result;
+  } else if (command === 'captcha') {
+    if (rest.length < 2) throw new RecordError('captcha 需要两个目标：验证码图片和输入框，例如 autoskill browser captcha @e4 @e5');
+    const captcha = await import('../captcha.mjs');
+    const picture = await resolveTarget(rec, rest[0], true);
+    const field = await resolveTarget(rec, rest[1], true);
+    recognized = await captcha.solve(await elementPng(picture.locators[0], rec));
+    earlyChange = rec.context?.length || richTarget(rest[1])
+      ? await scopedAct(rec, 'fill', field.locators[0], recognized)
+      : await dispatch(rec, ['fill', rest[1], recognized]);
+    step = { action: 'captcha', locators: field.locators, image: picture.locators };
+    if (rec.context?.length) step.context = structuredClone(rec.context);
+  } else if (command === 'upload') {
+    if (rest.length < 2) throw new RecordError('upload 需要目标与文件路径，例如 autoskill browser upload @e4 ./fixture.png');
+    const targetArg = rest[0];
+    const resolvedFiles = rest.slice(1).map((filePath) => {
+      if (!ir.is_safe_upload_path(filePath)) throw new RecordError(`禁止上传敏感路径：${filePath}`);
+      const abs = resolve(filePath);
+      if (!existsSync(abs)) throw new RecordError(`上传文件不存在：${abs}`);
+      return abs;
+    });
+    const field = await resolveTarget(rec, targetArg, true);
+    earlyChange = await dispatch(rec, ['upload', targetArg, ...resolvedFiles]);
+    step = { action: 'upload', locators: field.locators, files: resolvedFiles };
+    if (rec.context?.length) step.context = structuredClone(rec.context);
+  } else if (command === 'dialog') {
+    const response = String(rest[0] || '').toLowerCase();
+    if (!['accept', 'dismiss'].includes(response)) {
+      throw new RecordError('dialog 只接受 accept [提示文字] 或 dismiss，例如 autoskill browser dialog accept');
+    }
+    const promptText = response === 'accept' && rest.length > 1 ? rest.slice(1).join(' ') : null;
+    agent.call(sessionName(), argv, { check: false });
+    step = { action: 'dialog', response, ...(promptText !== null ? { prompt_text: promptText } : {}) };
+  } else if (TARGETED.has(command)) {
+    [step, earlyChange] = await targetedStep(rec, command, rest, argv);
+  } else if (command === 'eval') {
+    throw new RecordError('录制不支持直接 eval；请使用 browser get text/value/attr/html <目标>、browser probe <短语> 或 browser links');
+  } else {
+    return [null, null, null];
+  }
+  return [step, earlyChange, recognized];
+}
+
+function currentDoc(rec) {
+  const tab = identity(rec).tab;
+  if (!rec.context?.length) return { url: activeTabUrl(rec) || '', is_main_frame: true, scope: 'document', tab };
+  return AttachedPage.open(sessionName(), rec, async (attached) => {
+    const doc = await attached.evaluate((root) => {
+      const d = root.ownerDocument || root;
+      return { url: d.URL, title: d.title, is_main_frame: d.defaultView === d.defaultView?.top, scope: root.nodeType === 11 ? 'shadow' : 'document' };
+    });
+    return { ...doc, tab };
+  });
+}
+
+function captureScreenshot(rec, args) {
+  const captureElement = async (selector, filePath, settings, nativeCapture = null) => {
+    try {
+      return await AttachedPage.open(sessionName(), rec, async (attached) => {
+        const spec = await parseSpec(rec, selector, true);
+        let locator = spec.locator;
+        if (!locator) {
+          const found = await attached.target(spec);
+          if (!found?.locators?.length) throw new screenshots.ScreenshotError('screenshot_target_not_found', '当前上下文中找不到截图目标');
+          locator = found.locators[0];
+        }
+        const node = await attached.element(locator, null, { unique: true });
+        try {
+          const preMeta = await node.evaluate((el) => {
+            const doc = el.ownerDocument;
+            const win = doc?.defaultView;
+            return {
+              tag: (el.tagName || '').toLowerCase(), viewport_h: win?.innerHeight || 1080,
+              doc: { url: doc?.URL || '', is_main_frame: win === win?.top, scope: el.getRootNode()?.nodeType === 11 ? 'shadow' : 'document' },
+            };
+          });
+          const preBox = await node.boundingBox();
+          if (!preBox) throw new screenshots.ScreenshotError('screenshot_target_changed', '截图目标已变化，请重新定位');
+          if (preMeta.tag === 'body' || preMeta.tag === 'html') {
+            throw new screenshots.ScreenshotError(
+              'screenshot_whole_page_selector',
+              '元素截图目标不能是 body 或 html；请传入具体图表或区域选择器（可参考 probe 返回的 diagram_selectors），截取当前视口请省略选择器，整页长图请传 --full',
+              { tag: preMeta.tag, element_box: preBox, doc: preMeta.doc },
+            );
+          }
+          const maxWrapperHeight = Math.max((preMeta.viewport_h || 1080) * 3, 3240);
+          if (!MEDIA_OR_STRUCTURED_TAGS.has(preMeta.tag) && preBox.height > maxWrapperHeight) {
+            throw new screenshots.ScreenshotError(
+              'screenshot_container_oversized',
+              `元素截图目标 <${preMeta.tag}> 高度过大（${Math.round(preBox.width)}x${Math.round(preBox.height)}），疑似误截整篇文章容器；请改用具体图表或局部区块选择器（可参考 probe 返回的 diagram_selectors）`,
+              { tag: preMeta.tag, element_box: preBox, max_height: maxWrapperHeight, doc: preMeta.doc },
+            );
+          }
+          let reply;
+          let pixelRatio = 1;
+          if (nativeCapture === null) {
+            await node.screenshot({ path: filePath, scale: 'css', ...settings });
+            reply = { path: filePath };
+          } else {
+            reply = nativeCapture();
+            if (!reply || typeof reply !== 'object' || reply.changed === false) return reply;
+            pixelRatio = await node.evaluate((el) => el.ownerDocument.defaultView.devicePixelRatio);
+          }
+          const meta = await node.evaluate((el) => {
+            const doc = el.ownerDocument;
+            const win = doc.defaultView;
+            const rect = el.getBoundingClientRect();
+            let [left, top, right, bottom] = [rect.left, rect.top, rect.right, rect.bottom];
+            let clipped = false;
+            let ancestor = null;
+            let cur = el.parentElement || el.getRootNode?.()?.host || null;
+            while (cur && cur.nodeType === 1 && cur !== doc.documentElement && cur !== doc.body) {
+              const style = win.getComputedStyle(cur);
+              const cx = ['hidden', 'scroll', 'auto', 'clip'].includes(style.overflowX || style.overflow || 'visible');
+              const cy = ['hidden', 'scroll', 'auto', 'clip'].includes(style.overflowY || style.overflow || 'visible');
+              if (cx || cy) {
+                const cr = cur.getBoundingClientRect();
+                const [nl, nr] = cx ? [Math.max(left, cr.left), Math.min(right, cr.left + (cur.clientWidth || cr.width))] : [left, right];
+                const [nt, nb] = cy ? [Math.max(top, cr.top), Math.min(bottom, cr.top + (cur.clientHeight || cr.height))] : [top, bottom];
+                if ((nr - nl) < (right - left) - 1 || (nb - nt) < (bottom - top) - 1) {
+                  clipped = true;
+                  if (!ancestor) ancestor = cur.id ? '#' + cur.id : cur.tagName.toLowerCase();
+                }
+                [left, right, top, bottom] = [nl, nr, nt, nb];
+              }
+              cur = cur.parentElement || cur.getRootNode?.()?.host || null;
+            }
+            return {
+              doc: { url: doc.URL, is_main_frame: win === win.top, scope: el.getRootNode()?.nodeType === 11 ? 'shadow' : 'document' },
+              scroll_clip: {
+                clipped, ancestor,
+                clipped_box: { width: Math.max(0, Math.round((right - left) * 100) / 100), height: Math.max(0, Math.round((bottom - top) * 100) / 100) },
+              },
+            };
+          });
+          const box = await node.boundingBox();
+          if (!box) throw new screenshots.ScreenshotError('screenshot_target_changed', '截图目标已变化，请重新定位');
+          return { ...reply, element_box: box, pixel_ratio: pixelRatio, scroll_clip: meta.scroll_clip, doc: { ...meta.doc, tab: identity(rec).tab } };
+        } finally { await node.dispose(); }
+      });
+    } catch (error) {
+      if (error instanceof screenshots.ScreenshotError) throw error;
+      if (error instanceof ElementLookupError) throw new screenshots.ScreenshotError(`screenshot_${error.reason}`, error.message);
+      if (error instanceof ui.StepError && rec.context?.length) {
+        throw new screenshots.ScreenshotError(
+          'context_stale',
+          `${error.message}；当前定位上下文可能已失效，请运行 browser context top 或 browser context parent 后重新 browser snapshot`,
+          { recovery: 'browser context top', alternative: 'browser context parent' },
+        );
+      }
+      throw new screenshots.ScreenshotError('screenshot_element_error', '无法在当前文档截取元素，请重新核对定位', {
+        reason: String(error?.message ?? error).split(/\r?\n/)[0],
+      });
+    }
+  };
+  return screenshots.capture(sessionName(), args, {
+    element: captureElement, scoped: Boolean(rec.context?.length),
+    pageDoc: { url: activeTabUrl(rec) || '', is_main_frame: true, scope: 'document', tab: identity(rec).tab },
+  });
+}
+
+function linkInventory(rec, args, entry) {
+  const offset = args.length ? (/^\d+$/.test(args[0]) ? Number.parseInt(args[0], 10) : -1) : 0;
+  if (args.length > 1 || offset < 0 || offset > 0x7fffffff) throw new RecordError('用法：browser links --inventory [非负偏移量]');
+  return AttachedPage.open(sessionName(), rec, (attached) => attached.evaluate((root, [entryUrl, startOffset]) => {
+    const doc = root.ownerDocument || root;
+    const win = doc.defaultView;
+    const esc = (s) => (win?.CSS?.escape ? win.CSS.escape(s) : String(s).replace(/([^\w-])/g, '\\$1'));
+    const page = new URL(doc.URL);
+    const origin = entryUrl ? new URL(entryUrl).origin : page.origin;
+    const eligible = [];
+    const excluded = { not_actionable: 0, non_navigation: 0, same_document: 0, outside_origin: 0 };
+    for (const link of root.querySelectorAll('a[href]')) {
+      const style = win.getComputedStyle(link);
+      if (!link.getClientRects().length || style.visibility !== 'visible'
+        || style.pointerEvents === 'none' || link.closest('[inert],[aria-disabled="true"]')
+        || link.checkVisibility?.({ opacityProperty: true }) === false) {
+        excluded.not_actionable += 1;
+        continue;
+      }
+      if (!link.getAttribute('href').trim() || link.hasAttribute('download') || !['http:', 'https:'].includes(link.protocol)) {
+        excluded.non_navigation += 1;
+        continue;
+      }
+      if (link.origin !== origin) excluded.outside_origin += 1;
+      else if (link.origin === page.origin && link.pathname === page.pathname && link.search === page.search) excluded.same_document += 1;
+      else eligible.push({ link, url: link.href });
+    }
+    const targetFn = (link) => {
+      const selector = 'a[href="' + esc(link.getAttribute('href')) + '"]';
+      if (root.querySelectorAll(selector).length === 1) return 'css=' + selector;
+      const path = [];
+      for (let el = link; el?.parentNode?.children; el = el.parentElement) {
+        const index = Array.prototype.indexOf.call(el.parentNode.children, el) + 1;
+        path.unshift((el === link ? selector : esc(el.localName)) + ':nth-child(' + index + ')');
+      }
+      return 'css=' + path.join(' > ');
+    };
+    const links = eligible.slice(startOffset, startOffset + 40).map(({ link, url }) => ({
+      // biome-ignore lint/performance/useDomNodeTextContent: rendered visible link label required
+      text: (link.innerText.trim() || link.getAttribute('aria-label') || link.title || '').trim().slice(0, 160),
+      url, target: targetFn(link),
+    }));
+    const visibleLinks = eligible.length + excluded.non_navigation + excluded.same_document + excluded.outside_origin;
+    return {
+      document_url: doc.URL, visible_links: visibleLinks, total: eligible.length, excluded,
+      offset: startOffset, links, unique_targets: new Set(eligible.map((item) => item.url)).size,
+      next_offset: startOffset + links.length < eligible.length ? startOffset + links.length : null,
+    };
+  }, [entry, offset]));
+}
+
+async function recordingLinks(rec, terms, { baseUrl = '' } = {}) {
+  if (terms[0] === '--inventory') return linkInventory(rec, terms.slice(1), rec.approved_entry || baseUrl);
+  if (!terms.length) throw new RecordError('links 需要关键词，例如 browser links 订单；清点入口用 browser links --inventory');
+  const evaluated = await AttachedPage.open(sessionName(), rec, (attached) => attached.evaluate((root, words) => {
+    const doc = root.ownerDocument || root;
+    const win = doc.defaultView;
+    const esc = (s) => (win?.CSS?.escape ? win.CSS.escape(s) : String(s).replace(/([^\w-])/g, '\\$1'));
+    const links = Array.from(root.querySelectorAll('a[href]')).flatMap((a) => {
+      // biome-ignore lint/performance/useDomNodeTextContent: rendered visible link label required
+      const label = (a.innerText || a.getAttribute('aria-label') || a.title || '').trim();
+      if (!label || !a.getClientRects().length) return [];
+      const hay = (label + ' ' + a.pathname + ' ' + (a.search || '')).toLowerCase();
+      const hits = words.filter((word) => hay.includes(word.toLowerCase())).length;
+      if (!hits) return [];
+      const sec = a.closest('section,nav,aside,div')?.querySelector('h1,h2,h3,h4,.title')?.textContent?.trim().slice(0, 60) || '';
+      return [{ text: label.slice(0, 160), url: a.href, section: sec, hits, target: 'css=a[href=' + JSON.stringify(a.getAttribute('href')) + ']' }];
+    });
+    const searchCandidates = root.querySelectorAll(
+      'input[type="search"], [role="searchbox"], input[name="s"], input[name*="search" i], '
+      + 'input[name*="keyword" i], input[name*="query" i], input[id*="search" i], '
+      + 'input[placeholder*="搜索"], input[placeholder*="查找"], input[placeholder*="search" i]',
+    );
+    let searchInput = '';
+    for (const el of searchCandidates) {
+      if (!el.getClientRects().length || el.disabled || el.readOnly) continue;
+      if (el.id && root.querySelectorAll('#' + esc(el.id)).length === 1) searchInput = 'css=#' + esc(el.id);
+      else if (el.getAttribute('name')) searchInput = 'css=' + el.localName + '[name=' + JSON.stringify(el.getAttribute('name')) + ']';
+      else if (el.getAttribute('placeholder')) searchInput = 'css=' + el.localName + '[placeholder=' + JSON.stringify(el.getAttribute('placeholder')) + ']';
+      else if (el.getAttribute('type') === 'search') searchInput = 'css=input[type="search"]';
+      else searchInput = 'css=[role="searchbox"]';
+      break;
+    }
+    return { links, searchInput, docUrl: doc.URL || '' };
+  }, terms));
+  const rawLinks = Array.isArray(evaluated) ? evaluated : (evaluated?.links ?? []);
+  const searchInput = Array.isArray(evaluated) ? '' : String(evaluated?.searchInput || '');
+  const curUrl = (!Array.isArray(evaluated) && evaluated?.docUrl) || activeTabUrl(rec) || new PageProbe().url();
+  const entry = rec.approved_entry;
+  const visited = new Set((rec.visited_urls ?? []).map((u) => normUrl(u)));
+  const filtered = rawLinks
+    .filter((link) => /^https?:\/\//i.test(link.url) && (!entry || ir.origin_of(link.url) === ir.origin_of(entry)))
+    .map((link) => ({ ...link, visited: visited.has(normUrl(link.url)) }));
+  filtered.sort((a, b) => Number(a.visited) - Number(b.visited) || (b.hits ?? 1) - (a.hits ?? 1) || a.text.length - b.text.length);
+  const capped = filtered.slice(0, 40).map(({ hits: _hits, ...rest }) => rest);
+  const unvisitedCount = capped.filter((item) => !item.visited).length;
+  const visitedCount = capped.length - unvisitedCount;
+  if (unvisitedCount >= 2 || (capped.length >= 2 && unvisitedCount >= 1)) recordCandidateHub(rec, curUrl, capped);
+  const backtrack = unvisitedCount === 0 ? nearestBacktrackHub(rec, curUrl) : null;
+  let hint = '';
+  if (unvisitedCount === 0) {
+    if (!capped.length) {
+      if (searchInput) {
+        hint = `当前页未找到匹配链接；检测到站内搜索框（${searchInput}），请优先执行 qa act --fill '${searchInput}' --value '<核心词>' 再 qa act --press Enter 搜索`;
+        if (backtrack) hint += `，或执行 qa act --open ${backtrack.url} 返回上一候选页`;
+      } else if (backtrack) {
+        hint = `当前页未找到匹配链接；可执行 qa act --open ${backtrack.url} 返回上一候选页尝试未访问入口（${backtrack.remaining.map((c) => c.text).join('、')}），或精简核心词重试`;
+      } else {
+        const backEntry = entry && normUrl(curUrl) !== normUrl(entry) ? `，或执行 browser open ${entry} 返回授权入口` : '';
+        hint = `当前页未找到匹配链接；请用精简核心词重试或运行 browser snapshot 查找站内搜索框${backEntry}`;
+      }
+    } else if (backtrack) {
+      hint = `当前页匹配链接均已访问，可执行 qa act --open ${backtrack.url} 返回上一候选页继续尝试未访问入口（${backtrack.remaining.map((c) => c.text).join('、')}）`;
+    } else if (searchInput) {
+      hint = `当前页匹配链接均已访问；可使用站内搜索框（${searchInput}）搜索核心词${entry ? `，或执行 browser open ${entry} 返回授权入口尝试其他栏目` : ''}`;
+    } else if (entry) {
+      hint = `当前页匹配链接均已访问，建议执行 browser open ${entry} 返回授权入口尝试其他栏目`;
+    }
+  }
+  return {
+    links: capped, unvisited_count: unvisitedCount, visited_count: visitedCount,
+    ...(searchInput ? { search_input: searchInput } : {}),
+    ...(backtrack ? { backtrack_url: backtrack.url, remaining_candidates: backtrack.remaining.map((c) => c.text) } : {}),
+    ...(hint ? { hint } : {}),
+  };
+}
+
+async function probePage(rec, terms) {
+  if (!terms.length) throw new RecordError('probe 需要至少一个目标短语，例如 browser probe 标题 流程图');
+  const preUrl = normUrl(activeTabUrl(rec) || new PageProbe().url());
+  const preScopeKey = rec.context?.length ? `${preUrl}#${JSON.stringify(rec.context)}` : preUrl;
+  const priorUnmet = Array.isArray(rec.unmet_probes?.[preScopeKey]) ? rec.unmet_probes[preScopeKey] : [];
+  let info;
+  try {
+    info = await AttachedPage.open(sessionName(), rec, (attached) => attached.evaluate((root, [phrases, priorList]) => {
+      const doc = root.ownerDocument || root;
+      const win = doc.defaultView;
+      const esc = (s) => (win?.CSS?.escape ? win.CSS.escape(s) : String(s).replace(/([^\w-])/g, '\\$1'));
+      const body = root.nodeType === 9
+        ? (// biome-ignore lint/performance/useDomNodeTextContent: rendered visible text excludes script/style/hidden nodes
+          root.body?.innerText || '')
+        : Array.from(root.children, (el) => (
+          // biome-ignore lint/performance/useDomNodeTextContent: rendered visible text excludes script/style/hidden nodes
+          el.innerText || el.textContent || ''
+        )).join('\n');
+      const lower = body.toLowerCase();
+      const hits = phrases.filter((t) => lower.includes(t.toLowerCase()));
+      const directMisses = phrases.filter((t) => !lower.includes(t.toLowerCase()));
+      const stillUnmetPrior = (priorList || []).filter((t) => !lower.includes(String(t).toLowerCase()));
+      const diagrams = [];
+      const seenSel = new Set();
+      const buildSelector = (el) => {
+        const parts = [];
+        for (let item = el; item && item !== root; item = item.parentElement) {
+          const id = item.id && '#' + esc(item.id);
+          if (id && root.querySelectorAll(id).length === 1) { parts.unshift(id); break; }
+          const siblings = Array.from(item.parentNode.children).filter((c) => c.tagName === item.tagName);
+          parts.unshift(esc(item.localName) + ':nth-of-type(' + (siblings.indexOf(item) + 1) + ')');
+        }
+        return parts.join(' > ');
+      };
+      const pushDiagram = (node, headingText) => {
+        const rect = node.getBoundingClientRect();
+        if (rect.width < 80 || rect.height < 40) return;
+        const sel = buildSelector(node);
+        if (seenSel.has(sel)) return;
+        seenSel.add(sel);
+        const preview = (node.getAttribute('alt') || node.getAttribute('title') || node.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 120);
+        diagrams.push({
+          selector: sel, tag: node.tagName.toLowerCase(), heading: headingText.slice(0, 80),
+          width: Math.round(rect.width), height: Math.round(rect.height), text_preview: preview,
+        });
+      };
+      const diagramHintRe = /流程|架构|示意|原理|结构|图|diagram|flow|architecture/i;
+      for (const h of root.querySelectorAll('h1,h2,h3,h4,p,strong')) {
+        const headingText = (h.textContent || '').trim();
+        const lowerH = headingText.toLowerCase();
+        if (!headingText || (!phrases.some((t) => lowerH.includes(t.toLowerCase())) && !diagramHintRe.test(headingText))) continue;
+        let sib = h.nextElementSibling;
+        for (let i = 0; i < 5 && sib && diagrams.length < 5; i += 1, sib = sib.nextElementSibling) {
+          const candidates = ['svg', 'pre', 'img', 'canvas'].includes(sib.tagName.toLowerCase()) ? [sib] : Array.from(sib.querySelectorAll('svg,img,pre,canvas'));
+          for (const node of candidates) { pushDiagram(node, headingText); if (diagrams.length >= 5) break; }
+        }
+        if (diagrams.length >= 5) break;
+      }
+      const heading = root.querySelector('main h1, article h1, #content h1') || root.querySelector('h1');
+      const h1 = (heading?.textContent || '').trim().slice(0, 160);
+      if (hits.length > 0 && diagrams.length === 0) {
+        for (const node of (root.querySelector('article, main, #content') || root).querySelectorAll('svg,img,pre,canvas')) {
+          pushDiagram(node, h1);
+          if (diagrams.length >= 5) break;
+        }
+      }
+      return {
+        title: (doc.title || '').trim(), h1,
+        doc: { url: doc.URL, is_main_frame: win === win?.top, scope: root.nodeType === 11 ? 'shadow' : 'document' },
+        hits, direct_misses: directMisses, prior_misses: stillUnmetPrior, diagrams, diagram_selectors: diagrams.map((d) => d.selector),
+      };
+    }, [terms, priorUnmet]));
+  } catch (error) {
+    if (error instanceof ui.StepError) {
+      throw new RecordError(
+        `${error.message}；当前定位上下文可能已失效，请运行 browser context top 或 browser context parent 后重新 browser snapshot`,
+        { code: 'context_stale', details: { recovery: 'browser context top', alternative: 'browser context parent' } },
+      );
+    }
+    throw error;
+  }
+  if (info.doc && typeof info.doc === 'object') info.doc.tab = identity(rec).tab;
+  const entry = rec.approved_entry;
+  const curUrl = normUrl(info.doc?.url || activeTabUrl(rec) || new PageProbe().url());
+  const scopeKey = rec.context?.length ? `${curUrl}#${JSON.stringify(rec.context)}` : curUrl;
+  const effectiveMisses = [...(info.direct_misses ?? [])];
+  const priorMisses = curUrl === preUrl ? (info.prior_misses ?? []) : [];
+  for (const missed of priorMisses) {
+    if (!effectiveMisses.some((item) => item.toLowerCase() === String(missed).toLowerCase())) effectiveMisses.push(missed);
+  }
+  Reflect.deleteProperty(info, 'direct_misses');
+  if (!priorMisses.length) Reflect.deleteProperty(info, 'prior_misses');
+  info.misses = effectiveMisses;
+  info.matched = effectiveMisses.length === 0;
+  if (!rec.unmet_probes || typeof rec.unmet_probes !== 'object') rec.unmet_probes = {};
+  if (effectiveMisses.length > 0) rec.unmet_probes[scopeKey] = effectiveMisses;
+  else Reflect.deleteProperty(rec.unmet_probes, scopeKey);
+  rec.last_probe = { url: curUrl, matched: Boolean(info.matched), misses: [...effectiveMisses] };
+  saveRec(rec);
+  const backtrack = !info.matched ? nearestBacktrackHub(rec, curUrl) : null;
+  if (backtrack) {
+    info.backtrack_url = backtrack.url;
+    info.remaining_candidates = backtrack.remaining.map((c) => c.text);
+  }
+  if (info.matched) {
+    info.hint = '已命中全部目标短语，可执行 check contains body <短语> 与 browser screenshot <图表选择器> 完成正式校验';
+  } else {
+    const recovery = backtrack
+      ? `请执行 qa act --open ${backtrack.url} 返回上一候选页继续尝试未访问入口（${backtrack.remaining.map((c) => c.text).join('、')}）`
+      : `请换候选链接${entry ? `或 browser open ${entry} 返回入口` : ''}`;
+    info.hint = priorMisses.length > 0 && (effectiveMisses.length === priorMisses.length)
+      ? `本页仍未命中此前核对的原目标短语 ${JSON.stringify(priorMisses)}，已拦截在本页直接 check；禁止改写原验收词在近似页通过，${recovery}`
+      : `本页未命中 ${JSON.stringify(info.misses)}，已拦截在本页直接 check；禁止改写原验收预期，${recovery}`;
+  }
+  return info;
+}
+
+async function runRecordedCommand(rec, args, config, { batch = false, includeSnap = false, snapOpts = null, started = 0 } = {}) {
+  const [command, ...rest] = args;
+  if (DENIED.has(command) || args.some((a) => DENIED_FLAGS.has(a.split('=', 1)[0]))) {
+    throw new RecordError(`录制中不能使用 ${command}：安装、升级、远程浏览器、网络与登录态由 autoskill 统一管理`);
+  }
+  if (rec.approved_entry && command !== 'open') checkPageScope(rec, activeTabUrl(rec) || new PageProbe().url());
+  if (!batch && command === 'links') return after(rec, await recordingLinks(rec, rest, { baseUrl: config.base_url ?? '' }));
+  if (!batch && command === 'probe') return after(rec, await probePage(rec, rest));
+  if (command === 'tab') return await tabCommand(rec, rest);
+  if (command === 'frame' || command === 'shadow' || command === 'context') return await contextCommand(rec, command, rest);
+  if (command === 'snapshot') {
+    const tree = await snapshot(rec, rest);
+    if (batch) return { snapshot: tree };
+    saveRec(rec);
+    return after(rec, { snapshot: tree, doc: await currentDoc(rec) });
+  }
+  if (!batch && command === 'describe') {
+    if (!rest.length) throw new RecordError('describe 需要目标，例如 @e5');
+    const found = await resolveTarget(rec, rest[0], true);
+    return {
+      element: found.tag, role: found.role, name: found.name,
+      locators: found.locators.map((loc) => ir.describe_locator(loc)), locator_definitions: found.locators,
+      context: rec.context ?? [], doc: await currentDoc(rec),
+      use_as_target: found.locators.filter((loc) => !loc.xpath_anchor && !loc.nth).map((loc) => asTarget(loc.anchor ?? loc)),
+    };
+  }
+  if (!batch && command === 'get' && rec.context?.length && rest.length === 1 && (rest[0] === 'url' || rest[0] === 'title')) {
+    const doc = await currentDoc(rec);
+    return after(rec, { result: { [rest[0]]: doc[rest[0]], doc } });
+  }
+  if (['get', 'is', 'wait', 'screenshot', 'scroll', 'scrollintoview'].includes(command)) {
+    const isTargeted = (['get', 'is'].includes(command) && rest.length && !['url', 'title', 'cdp-url'].includes(rest[0]))
+      || command === 'scrollintoview' || (command === 'wait' && rest.length && !/^\d+$/.test(rest[0]));
+    if (isTargeted && (rec.context?.length || rest.some((t) => richTarget(t)))) {
+      let res = await scopedRead(rec, command, rest);
+      if (!batch && command === 'get' && res && typeof res === 'object') res = { ...res, doc: await currentDoc(rec) };
+      return batch ? { result: res } : after(rec, { result: res });
+    }
+    let result = command === 'screenshot' ? await captureScreenshot(rec, rest) : agent.call(sessionName(), args);
+    if (command === 'wait' && rest.length && /^\d+$/.test(rest[0])) result = { waited_ms: Number.parseInt(rest[0], 10) };
+    else if (!batch && command === 'get' && result && typeof result === 'object') result = { ...result, doc: await currentDoc(rec) };
+    return batch ? { result } : after(rec, { result });
+  }
+
+  const [step, earlyChange, recognized] = await browserAction(rec, command, rest, args, config);
+  if (step === null) {
+    const result = agent.call(sessionName(), args);
+    const curUrl = activeTabUrl(rec) || new PageProbe().url();
+    if (rec.approved_entry && curUrl) checkPageScope(rec, curUrl);
+    if (curUrl) recordVisitedUrl(rec, curUrl);
+    if (batch) return { ok: true, passthrough: true, command, result };
+    saveRec(rec);
+    return after(rec, { ok: true, passthrough: true, command, result }, { url: curUrl || null });
+  }
+  let change = await observeTabs(rec, ['click', 'dblclick', 'press'].includes(command) ? 0.35 : 0);
+  if (earlyChange) {
+    change = {
+      opened: [...earlyChange.opened, ...(change?.opened ?? [])],
+      closed: [...earlyChange.closed, ...(change?.closed ?? [])],
+      active: (change ?? earlyChange).active,
+    };
+  }
+  if (change) {
+    step.tabs = change;
+    if (change.opened?.length) await waitReady(Number(config.page_load_seconds ?? 90));
+  }
+  if (batch) {
+    const curUrl = activeTabUrl(rec) || new PageProbe().url();
+    if (rec.approved_entry) checkPageScope(rec, curUrl);
+    recordVisitedUrl(rec, curUrl);
+    const result = recordStep(rec, step);
+    if (command === 'captcha') result.recognized = recognized;
+    return result;
+  }
+  const result = recordStep(rec, step);
+  if (command === 'captcha') result.recognized = recognized;
+  if (includeSnap) result.snapshot = await snapshot(rec, snapOpts ?? true);
+  saveRec(rec);
+  runtimeLog.info('recorder', 'record.step', { project_id: rec.project_id, ms: runtimeLog.elapsedMs(started), meta: { op: command, step: result.recorded } });
+  return after(rec, result, { url: activeTabUrl(rec) || null });
+}
+
+export async function browser(argv, { includeSnapshot = true, snapshotOptions = null } = {}) {
+  const started = performance.now();
+  const rec = current();
+  const args = Array.isArray(argv) ? [...argv] : [];
+  let includeSnap = includeSnapshot;
+  let snapOpts = snapshotOptions;
+  while (args.length && args[0].startsWith('-')) {
+    if (args[0] === '--no-snapshot') { includeSnap = false; args.shift(); }
+    else if (args[0] === '--delta') { snapOpts = { interactive: true, delta: true }; args.shift(); }
+    else break;
+  }
+  if (!args.length) throw new RecordError('缺少浏览器命令，例如：autoskill browser click @e3');
+  const config = projects.config(rec.project_id);
+  await syncTabs(rec);
+  return await runRecordedCommand(rec, args, config, { batch: false, includeSnap, snapOpts, started });
+}
+
+export async function assertionLocators(rec, kind, tgt, { browserSession = null, useAsync = false } = {}) {
+  const callOpts = { browserSession, useAsync };
+  const parsed = await parseSpec(rec, tgt, true, { fetchBox: false, ...callOpts });
+  const specified = parsed.locator;
+  const explicit = !tgt.startsWith('@') ? specified : null;
+  if (kind === 'count' || kind === 'min_count' || (kind === 'hidden' && specified)) return [specified || { by: 'css', value: tgt }];
+  let found;
+  try {
+    found = (await resolveTarget(rec, tgt, true, callOpts)).locators;
+  } catch (error) {
+    if (kind === 'hidden' && tgt.startsWith('@') && parsed.ref?.role) {
+      return [{ by: 'role', role: parsed.ref.role, ...(parsed.ref.name ? { name: parsed.ref.name } : {}) }];
+    }
+    if (!(error instanceof RecordError) || !explicit) throw error;
+    found = [explicit];
+  }
+  if (!(explicit && explicit.by === 'text')) {
+    const nonText = found.filter((loc) => loc.by !== 'text');
+    if (nonText.length) found = nonText;
+  }
+  if (explicit && ['css', 'xpath'].includes(explicit.by) && found.every((loc) => JSON.stringify(loc) !== JSON.stringify(explicit))) {
+    found = [explicit, ...found];
+  }
+  return found;
+}
+
+function checkLive(rec, step, timeout, { browserSession = null, useAsync = false } = {}) {
+  const sess = browserSession || sessionName();
+  if (rec.context?.length) {
+    return AttachedPage.open(sess, rec, (attached) => ui.check(new PageProbe(rec, attached, { browserSession: sess, useAsync }), step, timeout), { useAsync });
+  }
+  return ui.check(new PageProbe(rec, null, { browserSession: sess, useAsync }), step, timeout);
+}
+
+export async function evaluateAssertion(rec, kind, tgt, expected, attribute = null, {
+  browserSession = null, useAsync = false, timeoutSeconds = null, stableForSeconds = 0,
+  mode = 'eventually', transitionFrom = null, defaultTimeout = 5,
+} = {}) {
+  if (!Object.hasOwn(ir.ASSERTIONS, kind)) throw new RecordError(`断言类型只能是：${Object.keys(ir.ASSERTIONS).join(' ')}`);
+  const [needsTarget, required] = ir.ASSERTIONS[kind];
+  let [actualTarget, actualExpected] = [tgt, expected];
+  if (!needsTarget && (actualExpected === null || actualExpected === undefined)) [actualExpected, actualTarget] = [actualTarget, null];
+  const step = { assertion: kind };
+  if (needsTarget) {
+    if (!actualTarget) throw new RecordError(`${kind} 断言需要目标，例如 @e5、testid=toast 或 CSS 选择器`);
+    const hasNonAscii = [...actualTarget].some((ch) => ch.codePointAt(0) > 127);
+    if (!actualTarget.startsWith('@') && !actualTarget.includes('=')
+      && (hasNonAscii || (actualTarget.includes(' ') && !/[#.>[\]:]/.test(actualTarget)))) {
+      throw new RecordError(`目标 '${actualTarget}' 不是有效元素选择器；核对页面正文请用 autoskill check contains body ${actualTarget}`);
+    }
+    step.locators = await assertionLocators(rec, kind, actualTarget, { browserSession, useAsync });
+    if (rec.context?.length) step.context = structuredClone(rec.context);
+  }
+  if (required.includes('expected')) {
+    if (actualExpected === null || actualExpected === undefined) {
+      throw new RecordError(`${kind} 断言需要期望值（browser batch 中使用 expected 字段；若仅判断元素出现请改用 visible）`);
+    }
+    const expectedStr = String(actualExpected);
+    step.expected = ['count', 'min_count'].includes(kind) && /^\d+$/.test(expectedStr) ? Number.parseInt(expectedStr, 10) : actualExpected;
+  } else if (kind === 'checked' && actualExpected !== null && actualExpected !== undefined) {
+    step.expected = typeof actualExpected === 'boolean' ? actualExpected : !['false', '0', 'no'].includes(String(actualExpected).toLowerCase());
+  }
+  if (kind === 'attribute') {
+    if (!attribute) throw new RecordError('attribute 断言需要 --attribute 属性名');
+    step.attribute = attribute;
+  }
+  if (timeoutSeconds !== null && timeoutSeconds !== undefined) step.timeout_seconds = timeoutSeconds;
+  if (stableForSeconds) step.stable_for_seconds = stableForSeconds;
+  if (mode !== 'eventually') step.mode = mode;
+  if (transitionFrom !== null && transitionFrom !== undefined) step.transition_from = transitionFrom;
+  step.oracle = { source: 'explicit', declared_at: database.now() };
+  ir.validate({ start_url: '/', actions: [], assertions: [step] });
+  const outcome = await checkLive(rec, step, defaultTimeout, { browserSession, useAsync });
+  step.recording_result = { ...outcome, observed_at: database.now() };
+  return { step, outcome };
+}
+
+async function checkWithRec(rec, kind, tgt, expected, attribute = null, opts = {}) {
+  const defaultTimeout = Number(projects.config(rec.project_id).timeout_seconds ?? 20);
+  const { step, outcome } = await evaluateAssertion(rec, kind, tgt, expected, attribute, { ...opts, defaultTimeout });
+  const recorded = recordStep(rec, step);
+  return { ...recorded, ...outcome, status: outcome.passed ? 'Pass' : 'Fail', note: '已保存期望和现场结果；回放仍使用声明的期望' };
+}
+
+export function assertCheckAllowed(rec, curUrl) {
+  if (rec.approved_entry) checkPageScope(rec, curUrl);
+  const lastProbe = rec.last_probe;
+  if (lastProbe && typeof lastProbe === 'object' && !lastProbe.matched && lastProbe.url === normUrl(curUrl)) {
+    const back = rec.approved_entry ? ` 或 browser open ${rec.approved_entry} 返回授权入口` : '';
+    throw new RecordError(`当前页经 probe 核对未命中 ${JSON.stringify(lastProbe.misses)}，请换候选链接${back}，不要在未命中页面写入正式断言`);
+  }
+}
+
+export async function check(kind, tgt, expected, attribute = null, opts = {}) {
+  const started = performance.now();
+  const rec = current();
+  await syncTabs(rec);
+  assertCheckAllowed(rec, activeTabUrl(rec) || new PageProbe().url());
+  const outcome = await checkWithRec(rec, kind, tgt, expected, attribute, opts);
+  runtimeLog.emit(outcome.passed ? 'info' : 'warn', 'recorder', 'record.check', {
+    project_id: rec.project_id, ms: runtimeLog.elapsedMs(started), status: outcome.status,
+    meta: { kind, step: rec.steps?.length ?? 0 },
+  });
+  return outcome;
+}
+
+function batchBrowserArgv(item) {
+  if (Object.hasOwn(item, 'browser')) {
+    const argv = item.browser;
+    if (!Array.isArray(argv) || !argv.length || !argv.every((p) => typeof p === 'string')) {
+      throw new RecordError('batch 中 browser 字段必须是非空字符串数组');
+    }
+    return argv;
+  }
+  if (typeof item.action !== 'string' || !item.action.trim()) throw new RecordError('batch 每项必须包含 action、browser 或 check');
+  const argv = [item.action.trim()];
+  for (const key of ['target', 'value']) {
+    if (Object.hasOwn(item, key) && item[key] !== null && item[key] !== undefined) argv.push(String(item[key]));
+  }
+  if (Array.isArray(item.args)) for (const part of item.args) argv.push(String(part));
+  return argv;
+}
+
+export async function browserBatch(steps, { includeSnapshot = true, delta = false } = {}) {
+  const started = performance.now();
+  if (!Array.isArray(steps) || !steps.length) {
+    throw new RecordError('browser batch 需要非空 JSON 步骤数组；最小合法样例：[{"action":"fill","target":"@e2","value":"..."},{"check":"visible","target":"testid=ok"}]');
+  }
+  const rec = current();
+  const config = projects.config(rec.project_id);
+  await syncTabs(rec);
+  const completed = [];
+  let [failedIndex, failureError, failureCode, failureDetails, exitCode] = [null, null, null, null, 0];
+  let [lastSnapshotTree, lastWasSnapshot] = [null, false];
+
+  for (let index = 0; index < steps.length; index += 1) {
+    const item = steps[index];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      [failedIndex, failureError, exitCode] = [index, `第 ${index + 1} 项必须是 JSON 对象`, 2];
+      break;
+    }
+    try {
+      if (Object.hasOwn(item, 'check')) {
+        lastWasSnapshot = false;
+        assertCheckAllowed(rec, activeTabUrl(rec) || new PageProbe().url());
+        const outcome = await checkWithRec(
+          rec, String(item.check),
+          item.target === null || item.target === undefined ? null : String(item.target),
+          item.expected === null || item.expected === undefined ? null : item.expected,
+          item.attribute === null || item.attribute === undefined ? null : String(item.attribute),
+          {
+            timeoutSeconds: item.timeout_seconds ?? item.timeout,
+            stableForSeconds: Number(item.stable_for_seconds ?? item.stable_for ?? 0) || 0,
+            mode: String(item.mode || 'eventually'),
+            transitionFrom: item.transition_from ?? item.from_json ?? null,
+          },
+        );
+        const { note: _omitted, ...compactOutcome } = outcome;
+        completed.push({ index, kind: 'check', ...compactOutcome });
+        if (outcome.passed === false) { [failedIndex, exitCode] = [index, 1]; break; }
+      } else {
+        const argv = batchBrowserArgv(item);
+        const outcome = await runRecordedCommand(rec, argv, config, { batch: true });
+        lastWasSnapshot = argv[0] === 'snapshot' && Object.hasOwn(outcome, 'snapshot');
+        if (lastWasSnapshot) lastSnapshotTree = outcome.snapshot;
+        completed.push({ index, kind: 'browser', ...outcome });
+      }
+    } catch (error) {
+      if (!(error instanceof RecordError || error instanceof agent.AgentError || error?.name === 'ValueError')) throw error;
+      [failedIndex, failureError, failureCode, exitCode] = [index, error.message, error.code ?? null, 2];
+      failureDetails = error.details && Object.keys(error.details).length ? error.details : null;
+      break;
+    }
+  }
+
+  let tree = null;
+  if (exitCode === 0 && lastWasSnapshot) {
+    tree = lastSnapshotTree;
+    const lastEntry = completed.at(-1);
+    if (lastEntry) completed[completed.length - 1] = { index: lastEntry.index, kind: 'browser', snapshot_returned: true };
+  } else if (includeSnapshot && (exitCode === 0 || failureCode !== 'browser_session_lost')) {
+    try { tree = await snapshot(rec, delta ? { interactive: true, delta: true } : true); }
+    catch (error) { if (exitCode === 0) throw error; }
+  }
+  saveRec(rec);
+  const payload = {
+    batch: true, total: steps.length, completed_count: completed.length, completed, passed: exitCode === 0,
+    ...(includeSnapshot || tree !== null ? { snapshot: tree } : {}),
+  };
+  if (failedIndex !== null) payload.failed_index = failedIndex;
+  if (failureError !== null) payload.error = failureError;
+  if (failureCode !== null) payload.error_code = failureCode;
+  if (failureDetails !== null) payload.error_details = failureDetails;
+  runtimeLog.emit(exitCode === 0 ? 'info' : 'warn', 'recorder', 'record.batch', {
+    project_id: rec.project_id, ms: runtimeLog.elapsedMs(started),
+    status: exitCode === 0 ? 'ok' : 'fail', err: failureError,
+    meta: { total: steps.length, done: completed.length },
+  });
+  return exitCode === 2
+    ? [{ ...payload, url: activeTabUrl(rec) || 'about:blank', ...identity(rec) }, exitCode]
+    : [after(rec, payload, { url: activeTabUrl(rec) || null }), exitCode];
+}
+
+function stepPassed(step) {
+  if (!step.assertion) return null;
+  if (step.recording_result && typeof step.recording_result === 'object' && Object.hasOwn(step.recording_result, 'passed')) {
+    return Boolean(step.recording_result.passed);
+  }
+  return Object.hasOwn(step, 'passed') ? Boolean(step.passed) : true;
+}
+
+function fillTargetSignature(step) {
+  if (step?.action !== 'fill') return null;
+  const ctx = JSON.stringify(step.context ?? []);
+  if (Array.isArray(step.locators) && step.locators.length > 0) return `loc:${ctx}:${JSON.stringify(step.locators)}`;
+  if (!Array.isArray(step.locators) || step.locators.length === 0) {
+    if (typeof step.selector === 'string' && step.selector.trim()) return `sel:${ctx}:${step.selector.trim()}`;
+    if (typeof step.target === 'string' && step.target.trim()) return `tgt:${ctx}:${step.target.trim()}`;
+  }
+  return null;
+}
+
+export function compactReplaySteps(rec) {
+  let steps = [...(rec.steps ?? [])];
+  if (!steps.length) return steps;
+  const startRel = normUrl(rec.start_url ?? '');
+  const approved = normUrl(rec.approved_entry ?? '');
+  const writeActions = new Set(['fill', 'type', 'select', 'check', 'uncheck', 'captcha', 'upload', 'dialog']);
+  let [lastResetIdx, seenPassingCheck, seenWriteAction] = [-1, false, false];
+  steps.forEach((step, idx) => {
+    if (stepPassed(step) === true) seenPassingCheck = true;
+    if (writeActions.has(step.action)) seenWriteAction = true;
+    if (!seenPassingCheck && !seenWriteAction && (step.action === 'goto' || step.action === 'open')) {
+      const tgt = normUrl(step.url ?? '');
+      if (tgt && (tgt === startRel || tgt === approved)) lastResetIdx = idx;
+    }
+  });
+  if (lastResetIdx >= 0 && lastResetIdx + 1 < steps.length) steps = steps.slice(lastResetIdx + 1);
+  if (steps.some((step) => stepPassed(step) === true)) steps = steps.filter((step) => stepPassed(step) !== false);
+  const compacted = [];
+  for (const step of steps) {
+    const prev = compacted.at(-1);
+    if (prev) {
+      const prevFill = fillTargetSignature(prev);
+      if (prevFill !== null && prevFill === fillTargetSignature(step)) { compacted[compacted.length - 1] = step; continue; }
+      if ((prev.action === 'goto' || prev.action === 'open') && (step.action === 'goto' || step.action === 'open') && !prev.tabs && !step.tabs) {
+        const prevUrl = normUrl(prev.url ?? '');
+        if (prevUrl && prevUrl === normUrl(step.url ?? '')) { compacted[compacted.length - 1] = step; continue; }
+      }
+    }
+    compacted.push(step);
+  }
+  return compacted;
+}
+
+export function buildPlanCaseDocument(projectId, sheet, row, plan, planExec, root = paths.workspace()) {
+  const document = {};
+  for (const key of ['preconditions', 'steps', 'expected', 'module', 'priority', 'author', 'remarks', 'prefix', 'requirement_ids']) {
+    if (row[key]) document[key] = row[key];
+  }
+  document.description = row.description || row.title;
+  if (row.business_path || row.biz_path) document.business_path = row.business_path || row.biz_path;
+  else if (row.module) document.business_path = [projects.meta(projectId, root).name, row.module];
+  document.source = {
+    kind: 'case_plan', file: sheet.excel, case_id: row.id, task_id: sheet.task_id || sheet.draft_task_id,
+    business_row_hash: plan._source_hash(row), design_hash: planExec._design_hash(row),
+    ...(Object.hasOwn(sheet, 'design_version') ? { design_version: sheet.design_version } : {}),
+    hash_scope: '功能字段、业务层级和来源引用；不含 design_sha256 自身',
+    ...(row.source ? { upstream: row.source } : {}),
+  };
+  document.source.design_sha256 = executionInputs.contentHash(document);
+  return document;
+}
+
+async function planDesign(rec, planCase, { planMod = null, planExecMod = null } = {}) {
+  if (!planCase) return null;
+  Reflect.deleteProperty(rec, 'test_case_document');
+  try {
+    const plan = planMod ?? await import('../plan.mjs');
+    const planExec = planExecMod ?? await import('../plan-execution.mjs');
+    const sheet = Object.hasOwn(rec, 'plan_at_start') ? rec.plan_at_start : plan.show({ recording: true });
+    if (!sheet) throw new Error('开始录制时还没有设计表，未将后来创建的表绑定到这次录制');
+    if (sheet.project && sheet.project !== rec.project_id) throw new Error('用例设计表属于其他项目，未将其功能描述套用到本次录制');
+    const row = sheet.cases.find((item) => item.id === planCase);
+    if (!row) throw new Error('设计表中未找到所选用例，录制仍保存，功能设计待补充');
+    rec.test_case_document = buildPlanCaseDocument(rec.project_id, sheet, row, plan, planExec);
+    return null;
+  } catch (error) {
+    return `功能设计未能关联：${error.message}`;
+  }
+}
+
+export async function stop(title, optionsOrModule = {}, maybeCategory = '', maybePlanCase = null) {
+  const opts = optionsOrModule !== null && typeof optionsOrModule === 'object'
+    ? optionsOrModule
+    : { module: String(optionsOrModule || ''), category: String(maybeCategory || ''), planCase: maybePlanCase ?? null };
+  const {
+    module = '', category = '', planCase = null, replayHeaded = null,
+    planMod = null, planExecMod = null, runnerMod = null, taskReportsMod = null,
+  } = opts;
+  const started = performance.now();
+  const rec = current();
+  let effectivePlanCase = planCase;
+  if (rec.planned_case) {
+    if (!rec.steps.some((step) => Boolean(step.assertion))) throw new RecordError('请先用 check 核对该用例的预期；受阻时保留证据并记录原因');
+    if (effectivePlanCase && effectivePlanCase !== rec.planned_case) throw new RecordError('结束录制时的用例编号与开始录制时不同');
+    effectivePlanCase = rec.planned_case;
+  }
+  if (!(title || '').trim()) throw new RecordError('请用 --title 给这条用例起一个说明业务含义的名字');
+  if (!rec.steps.length) throw new RecordError('还没有记录任何步骤；先用 autoskill browser 操作页面，或运行 autoskill record cancel 放弃');
+  const designNote = await planDesign(rec, effectivePlanCase, { planMod, planExecMod });
+  const harFile = join(recordingDir(), 'recording.har');
+  const stateFile = join(recordingDir(), 'recording-state.json');
+  let [har, state, captures] = [{ log: { entries: [] } }, null, null];
+
+  try {
+    rec.network_evidence = await capture.stop(rec.network_capture);
+    saveRec(rec);
+    agent.call(sessionName(), ['network', 'har', 'stop', harFile], { check: false });
+    if (existsSync(harFile)) har = JSON.parse(readFileSync(harFile, 'utf-8'));
+    if (agent.call(sessionName(), ['state', 'save', stateFile], { check: false }) !== null && existsSync(stateFile)) {
+      state = JSON.parse(readFileSync(stateFile, 'utf-8'));
+    }
+    captures = networkEvidence.capture(rec.project_id, rec, har, { sourceHar: existsSync(harFile) ? readFileSync(harFile) : null });
+  } finally {
+    agent.call(sessionName(), ['close'], { check: false, timeout: 30 });
+    if (captures !== null) unlinkIfPresent(harFile);
+    unlinkIfPresent(stateFile);
+  }
+
+  const plan = planMod ?? await import('../plan.mjs');
+  const runner = runnerMod ?? await import('../runner.mjs');
+  const taskReports = taskReportsMod ?? await import('../task-reports.mjs');
+  let planFolderPath = null;
+  const summary = withProjectLock(rec.project_id, () => {
+    const replaySource = networkEvidence.compilerSource(har, rec.network_evidence);
+    const built = compiler.build(rec.project_id, { ...rec, steps: compactReplaySteps(rec), raw_steps: rec.steps }, replaySource, state, title.trim(), module, category);
+    candidatePublication.stage(rec.project_id, built.candidates, built.candidate_auth, built.candidate_source, { candidateId: built.candidate_id });
+    built.test_report = (taskReports.forRecording ?? taskReports.for_recording)(rec.project_id, rec, built.candidates);
+    if (effectivePlanCase && !designNote) {
+      planFolderPath = dirname(runner.planFolder(rec.test_case_document.source.file));
+      built.plan = (plan.bindExecution ?? plan.bind_execution)(effectivePlanCase, rec.project_id, built.candidates[0], null, {
+        folder: planFolderPath, candidateId: built.candidate_id, sync: false,
+      });
+    } else if (designNote) {
+      built.plan = { case: effectivePlanCase, error: designNote };
+    }
+    return built;
+  });
+
+  if (rec.network_evidence?.error) {
+    const retained = retainRecording(rec);
+    summary.network_capture = { available: rec.network_evidence.available ?? false, error: rec.network_evidence.error, retained_recording: retained };
+    summary.notes = [...(summary.notes ?? []), `${rec.network_evidence.error}；原录制保留在 ${retained}`];
+  } else {
+    capture.discard(rec.network_capture, recordingDir());
+  }
+  unlinkIfPresent(recFile());
+  summary.project = rec.project_id;
+  summary.network_capture = { ...captures, ...(summary.network_capture ?? {}) };
+  if (designNote) summary.notes = [...(summary.notes ?? []), designNote];
+  const queued = await candidatePublication.queue(summary.candidate_id, {
+    headed: replayHeaded !== null && replayHeaded !== undefined ? Boolean(replayHeaded) : (rec.headed ?? headed()),
+    runner, planMod: plan,
+  });
+  Object.assign(summary, queued);
+  if (planFolderPath !== null && !(summary.run_ids?.length)) summary.plan.sync = plan.sync({ quiet: true, folder: planFolderPath });
+  runtimeLog.info('recorder', 'record.stop', {
+    project_id: rec.project_id, ms: runtimeLog.elapsedMs(started),
+    meta: { total_ms: runtimeLog.sinceIsoMs(rec.started_at), steps: rec.steps.length, run_ids: summary.run_ids ?? [] },
+  });
+  return summary;
+}

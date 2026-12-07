@@ -1,0 +1,473 @@
+// Project materials, editable knowledge and downloadable project-share endpoints.
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync,
+} from 'node:fs';
+import { basename, extname, join, relative, resolve } from 'node:path';
+import * as dataRefs from '../data-refs.mjs';
+import * as dataStore from '../data-store.mjs';
+import * as database from '../database.mjs';
+import { isDirectory, isFile, isInside } from '../files.mjs';
+import * as knowledgeMod from '../knowledge.mjs';
+import { withNamedLock, withProjectLock } from '../locking.mjs';
+import * as paths from '../paths.mjs';
+import * as projects from '../projects.mjs';
+import * as share from '../share.mjs';
+import { packZip } from '../zip.mjs';
+import { FileResponse } from './http.mjs';
+
+const CATEGORIES = ['knowledge', 'testcases', 'reports'];
+const TEXT_SUFFIXES = new Set(['.md', '.txt', '.json', '.csv', '.yaml', '.yml']);
+const KNOWLEDGE_TITLES = {
+  'index.md': '知识总览',
+  'glossary.md': '名词词典',
+  'routes.md': '页面路径',
+  'quirks.md': '系统坑点',
+  'business-rules.md': '业务规则',
+  'data-dictionary.md': '数据字典',
+  'historical-defects.md': '历史缺陷',
+  'test-accounts.md': '测试账号',
+  'test-data-rules.md': '测试数据规则',
+  'user-roles.md': '用户角色',
+};
+
+function knowledgeTitle(file, name) {
+  if (name.split('/', 1)[0].toLowerCase() === 'raw') return basename(name);
+  if (extname(file).toLowerCase() === '.md') {
+    try {
+      const text = readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+      for (const line of text.split(/\r?\n/)) {
+        const stripped = line.trim();
+        if (!stripped) continue;
+        if (stripped.startsWith('# ')) {
+          const heading = stripped.slice(2).trim();
+          if (heading && !/^[A-Za-z0-9_.-]+$/.test(heading)) return heading;
+        }
+        break;
+      }
+    } catch {
+      // Fall back to default title.
+    }
+  }
+  const lower = basename(file).toLowerCase();
+  return KNOWLEDGE_TITLES[lower] || (extname(file).toLowerCase() === '.md' ? basename(file, extname(file)) : basename(file));
+}
+
+function digestFile(file) {
+  return createHash('sha256').update(readFileSync(file)).digest('hex');
+}
+
+function walkProjectFiles(folder) {
+  if (!isDirectory(folder)) return [];
+  const root = resolve(paths.workspace());
+  const out = [];
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const full = join(dir, entry.name);
+      const lst = lstatSync(full, { throwIfNoEntry: false });
+      if (!lst) continue;
+      if (lst.isSymbolicLink() || !isInside(root, resolve(full))) {
+        throw new Error('项目资料不能包含指向数据目录外的链接');
+      }
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile()) out.push(full);
+    }
+  };
+  walk(folder);
+  return out;
+}
+
+function legacyReports(projectId) {
+  const out = [];
+  for (const row of database.rows('SELECT id FROM runs WHERE project_id = ? AND delete_requested = 0', [projectId])) {
+    const folder = join(paths.localPath(), 'runs', row.id, 'test-report');
+    if (isDirectory(folder)) out.push([`历史任务/run_${row.id}`, folder]);
+  }
+  const trFolder = join(paths.localPath(), 'task-reports');
+  if (isDirectory(trFolder)) {
+    for (const dir of readdirSync(trFolder, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!dir.isDirectory()) continue;
+      const snapFile = join(trFolder, dir.name, 'snapshot.json');
+      if (!isFile(snapFile)) continue;
+      try {
+        const value = JSON.parse(readFileSync(snapFile, 'utf8'));
+        if (value.project_id === projectId) {
+          out.push([`历史任务/${dir.name}`, join(trFolder, dir.name)]);
+        }
+      } catch {
+        // Ignore malformed snapshot.
+      }
+    }
+  }
+  const projReports = join(paths.localPath(), 'reports', projectId);
+  if (isDirectory(projReports)) out.push(['历史汇总', projReports]);
+  return out;
+}
+
+function makeEntry(projectId, category, file, name, { historical = false } = {}) {
+  const reference = dataRefs.store(file);
+  const identity = createHash('sha256').update(reference, 'utf8').digest('hex');
+  const st = statSync(file);
+  const entry = {
+    id: identity,
+    category,
+    name,
+    bytes: st.size,
+    sha256: digestFile(file),
+    text: TEXT_SUFFIXES.has(extname(file).toLowerCase()),
+    historical,
+    download_url: `/api/project-materials/${encodeURIComponent(projectId)}/files/${identity}`,
+    reference,
+  };
+  if (category === 'knowledge') entry.title = knowledgeTitle(file, name);
+  return entry;
+}
+
+function inventory(projectId, category = null) {
+  return withProjectLock(projectId, () => {
+    const root = projects.path(projectId);
+    const info = projects.get(projectId);
+    if (category !== null && category !== undefined && !CATEGORIES.includes(category)) {
+      throw new Error('项目资料分类无效');
+    }
+    const items = [];
+    const cats = category ? [category] : CATEGORIES;
+    for (const kind of cats) {
+      const folder = join(root, kind);
+      for (const file of walkProjectFiles(folder)) {
+        items.push(makeEntry(projectId, kind, file, relative(folder, file).replaceAll('\\', '/')));
+      }
+    }
+    if (category === null || category === undefined || category === 'reports') {
+      for (const [prefix, folder] of legacyReports(projectId)) {
+        for (const file of walkProjectFiles(folder)) {
+          items.push(makeEntry(projectId, 'reports', file, `${prefix}/${relative(folder, file).replaceAll('\\', '/')}`, { historical: true }));
+        }
+      }
+    }
+    return {
+      project: { id: info.id, name: info.name, base_url: info.base_url },
+      root: String(root),
+      data_root: String(paths.workspace()),
+      directories: Object.fromEntries(CATEGORIES.map((k) => [k, join(root, k)])),
+      items,
+      counts: Object.fromEntries(CATEGORIES.map((k) => [k, items.filter((i) => i.category === k).length])),
+      note: '知识库与用例直接读取项目原文件；新报告保存在 reports，旧报告原路径和字节保留。',
+    };
+  });
+}
+
+function fileFor(projectId, identity) {
+  if (typeof identity !== 'string' || !/^[a-f0-9]{64}$/.test(identity)) {
+    throw new Error('资料文件标识无效');
+  }
+  const item = inventory(projectId).items.find((entry) => entry.id === identity);
+  if (!item) throw new Error('资料文件不存在或已移除');
+  return dataRefs.resolve(item.reference);
+}
+
+function knowledgePath(projectId, name) {
+  return knowledgeMod.filePath(projectId, typeof name === 'string' ? name.replace(/^knowledge\//, '') : name);
+}
+
+function writeKnowledge(projectId, name, content, expectedHash = null, { delete: del = false } = {}) {
+  if (typeof content !== 'string') throw new Error('知识内容需要是文字');
+  if (expectedHash !== null && expectedHash !== undefined && (typeof expectedHash !== 'string' || !/^[a-f0-9]{64}$/.test(expectedHash))) {
+    throw new Error('知识内容版本无效，请重新读取文件');
+  }
+  return withProjectLock(projectId, () => {
+    const file = knowledgePath(projectId, name);
+    const baseKnowledge = join(projects.path(projectId), 'knowledge');
+    const rel = relative(baseKnowledge, file).replaceAll('\\', '/');
+    if (rel.split('/', 1)[0].toLowerCase() === 'raw') {
+      throw new Error('原始资料只读');
+    }
+    const current = isFile(file) ? digestFile(file) : null;
+    if (current !== expectedHash) {
+      throw new Error('知识文件已变化，请重新读取后再保存；原内容未覆盖');
+    }
+    if (del) {
+      if (current === null) throw new Error('知识文件不存在');
+      unlinkSync(file);
+      database.markChanged();
+      return { deleted: true, file: `knowledge/${rel}` };
+    }
+    mkdirSync(dirname(file), { recursive: true });
+    const temp = join(dirname(file), `.knowledge-${randomUUID().replaceAll('-', '')}.tmp`);
+    try {
+      writeFileSync(temp, Buffer.from(content, 'utf8'));
+      renameSync(temp, file);
+    } finally {
+      try {
+        if (existsSync(temp)) unlinkSync(temp);
+      } catch {
+        // Ignore cleanup error.
+      }
+    }
+    database.markChanged();
+    return makeEntry(projectId, 'knowledge', file, rel);
+  });
+}
+
+function uploadKnowledge(projectId, filename, data) {
+  if (!filename || filename.includes('/') || filename.includes('\\') || filename.startsWith('.')) {
+    throw new Error('资料文件名无效');
+  }
+  const rel = `raw/${filename}`;
+  return withProjectLock(projectId, () => {
+    const file = knowledgePath(projectId, rel);
+    if (existsSync(file)) throw new Error('原始资料已存在');
+    mkdirSync(dirname(file), { recursive: true });
+    const temp = join(dirname(file), `.knowledge-${randomUUID().replaceAll('-', '')}.tmp`);
+    try {
+      writeFileSync(temp, data);
+      renameSync(temp, file);
+    } finally {
+      try {
+        if (existsSync(temp)) unlinkSync(temp);
+      } catch {
+        // Ignore cleanup error.
+      }
+    }
+    database.markChanged();
+    return makeEntry(projectId, 'knowledge', file, rel);
+  });
+}
+
+function exportTarget(prefix) {
+  const identity = `${prefix}-${randomUUID().replaceAll('-', '')}`;
+  const folder = join(paths.localPath(), 'material-exports');
+  mkdirSync(folder, { recursive: true });
+  return [identity, join(folder, `${identity}.zip`)];
+}
+
+function exportFile(identity) {
+  if (typeof identity !== 'string' || !/^(?:materials|share)-[a-f0-9]{32}$/.test(identity)) {
+    throw new Error('资料包标识无效');
+  }
+  const file = join(paths.localPath(), 'material-exports', `${identity}.zip`);
+  const lst = lstatSync(file, { throwIfNoEntry: false });
+  if (!lst?.isFile() || lst.isSymbolicLink() || !isInside(resolve(paths.workspace()), resolve(file))) {
+    throw new Error('导出资料包不存在');
+  }
+  return file;
+}
+
+function exportReceipt(identity, file, extra = {}) {
+  const st = statSync(file);
+  return {
+    export_id: identity,
+    file: String(file),
+    bytes: st.size,
+    sha256: digestFile(file),
+    download_url: `/api/project-materials/exports/${identity}`,
+    ...extra,
+  };
+}
+
+function exportProjectArchive(projectId) {
+  const [identity, target] = exportTarget('materials');
+  try {
+    let manifest;
+    let records;
+    withProjectLock(projectId, () => {
+      const root = projects.path(projectId);
+      const reports = join(root, 'reports');
+      const reportDirs = isDirectory(reports)
+        ? readdirSync(reports, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name).sort()
+        : [];
+      const files = walkProjectFiles(root).map((file) => [relative(root, file).replaceAll('\\', '/'), file]);
+      const legacy = legacyReports(projectId);
+      for (const [prefix, folder] of legacy) {
+        reportDirs.push(basename(folder));
+        for (const file of walkProjectFiles(folder)) {
+          files.push([`reports/${prefix}/${relative(folder, file).replaceAll('\\', '/')}`, file]);
+        }
+      }
+      const acquireAndPack = (idx) => {
+        if (idx < reportDirs.length) {
+          return withNamedLock('test-report', reportDirs[idx], () => acquireAndPack(idx + 1));
+        }
+        records = {};
+        const zipEntries = CATEGORIES.map((category) => ({ name: `${projectId}/${category}/`, data: Buffer.alloc(0) }));
+        for (const [name, file] of files) {
+          const key = `${projectId}/${name}`;
+          const bytes = readFileSync(file);
+          records[key] = { sha256: createHash('sha256').update(bytes).digest('hex'), bytes: bytes.length };
+          zipEntries.push({ name: key, data: bytes });
+        }
+        manifest = {
+          format: 'autoskill-project-materials',
+          schema: 1,
+          project_id: projectId,
+          created_at: database.now(),
+          files: records,
+          includes_local_verification: false,
+          note: '保留知识、用例、报告和领域版本原字节；这是资料归档，完整历史恢复请使用数据管理的整库导出。',
+        };
+        zipEntries.push({ name: 'materials-manifest.json', data: Buffer.from(JSON.stringify(manifest, null, 2), 'utf8') });
+        writeFileSync(target, packZip(zipEntries));
+      };
+      acquireAndPack(0);
+    });
+    return exportReceipt(identity, target, { files: Object.keys(records).length, note: manifest.note });
+  } catch (error) {
+    try {
+      if (existsSync(target)) unlinkSync(target);
+    } catch {
+      // Ignore cleanup error.
+    }
+    throw error;
+  }
+}
+
+function exportShareArchive(spec) {
+  const chosen = spec.project_ids ?? null;
+  if (chosen !== null && (!Array.isArray(chosen) || chosen.some((v) => typeof v !== 'string' || !projects.ID.test(v)))) {
+    throw new Error('请选择有效项目');
+  }
+  if (Object.hasOwn(spec, 'full') && typeof spec.full !== 'boolean') {
+    throw new Error('完整包选项需要是布尔值');
+  }
+  const [identity, target] = exportTarget('share');
+  try {
+    const result = spec.full ? share.packFull(target) : share.pack(target, chosen);
+    const extra = {};
+    for (const [k, v] of Object.entries(result)) {
+      if (k !== 'file' && k !== 'bytes') extra[k] = v;
+    }
+    return exportReceipt(identity, target, extra);
+  } catch (error) {
+    try {
+      if (existsSync(target)) unlinkSync(target);
+    } catch {
+      // Ignore cleanup error.
+    }
+    throw error;
+  }
+}
+
+function selectedProjects(request) {
+  const raw = request.query_params.get('projects', '');
+  const selected = raw ? raw.split(',').filter(Boolean) : [];
+  return projects.listProjects().filter((p) => !p.broken && (!selected.length || selected.includes(p.id)));
+}
+
+function importSpec(spec) {
+  const source = spec.source;
+  if (typeof source !== 'string' || !source.trim()) {
+    throw new Error('请提供运行 autoSkill 的本机 ZIP 路径，或选择文件上传');
+  }
+  const overwrite = spec.overwrite ?? false;
+  if (typeof overwrite !== 'boolean') throw new Error('导入参数无效');
+  return share.importPack(paths.expandHome(source), { overwrite });
+}
+
+export function register(app) {
+  app.get('/api/project-materials', (request) => ({
+    projects: selectedProjects(request),
+    data_root: String(paths.workspace()),
+    layout: 'projects/<项目>/knowledge、testcases、reports',
+  }));
+
+  app.get('/api/project-materials/exports/{export_id}', ({ request }) => {
+    const file = exportFile(request.path_params.export_id);
+    return new FileResponse(file, { filename: basename(file), media_type: 'application/zip' });
+  });
+
+  app.get('/api/project-materials/{project_id}', {
+    query: { category: { type: 'str', default: null } },
+  }, ({ request, category }) => {
+    const projectId = request.path_params.project_id;
+    return dataStore.selectedWorkspace((identity) => ({
+      ...inventory(projectId, category),
+      workspace_identity: identity,
+    }));
+  });
+
+  app.get('/api/project-materials/{project_id}/files/{file_id}', ({ request }) => {
+    const file = fileFor(request.path_params.project_id, request.path_params.file_id);
+    return new FileResponse(file, { filename: basename(String(file)) });
+  });
+
+  app.post('/api/project-materials/{project_id}/export', ({ request }) => (
+    exportProjectArchive(request.path_params.project_id)
+  ));
+
+  app.get('/api/project-materials/{project_id}/knowledge', ({ request }) => {
+    const projectId = request.path_params.project_id;
+    const query = request.query_params;
+    const file = query.get('file', '');
+    knowledgePath(projectId, file);
+    const contextService = requireContextService();
+    return contextService.readKnowledge(projectId, file, {
+      offset: Number.parseInt(query.get('offset', '0'), 10),
+      length: Number.parseInt(query.get('length', '12000'), 10),
+      contentRevision: query.get('revision'),
+      allItems: query.get('all') === '1',
+    });
+  });
+
+  app.put('/api/project-materials/{project_id}/knowledge', {
+    query: { expected_workspace: { type: 'str', default: null } },
+    body: { required: true },
+  }, ({ request, body, expected_workspace: expectedWorkspace }) => (
+    dataStore.selectedWorkspace(expectedWorkspace, () => (
+      writeKnowledge(request.path_params.project_id, body.file, body.content, body.expected_hash ?? null)
+    ))
+  ));
+
+  app.delete('/api/project-materials/{project_id}/knowledge', {
+    query: { expected_workspace: { type: 'str', default: null } },
+    body: { required: true },
+  }, ({ request, body, expected_workspace: expectedWorkspace }) => (
+    dataStore.selectedWorkspace(expectedWorkspace, () => (
+      writeKnowledge(request.path_params.project_id, body.file, '', body.expected_hash ?? null, { delete: true })
+    ))
+  ));
+
+  app.post('/api/project-materials/{project_id}/knowledge/raw', async (request) => {
+    const projectId = request.path_params.project_id;
+    const expectedWorkspace = request.query_params.get('expected_workspace');
+    const form = await request.form({ maxFiles: 1, maxFields: 0, maxFileSize: 32 * 1024 * 1024 });
+    const file = form.get('file');
+    if (!file?.isUpload || !file.filename) {
+      throw new Error('请选择资料文件');
+    }
+    if (file.size > 32 * 1024 * 1024) {
+      throw new Error('资料文件最大为 32 MiB');
+    }
+    return dataStore.selectedWorkspace(expectedWorkspace, () => uploadKnowledge(projectId, file.filename, file.data));
+  });
+
+  app.post('/api/shares/export', { body: { required: true } }, ({ body }) => exportShareArchive(body));
+
+  app.post('/api/shares/import', { body: { required: true } }, ({ body }) => importSpec(body));
+
+  app.post('/api/shares/upload', async (request) => {
+    const folder = join(paths.localPath(), 'share-imports');
+    mkdirSync(folder, { recursive: true });
+    const file = join(folder, `upload-${randomUUID().replaceAll('-', '')}.zip`);
+    try {
+      const chunks = [];
+      for await (const chunk of request.stream()) {
+        chunks.push(chunk);
+      }
+      writeFileSync(file, Buffer.concat(chunks));
+      return share.importPack(file, { overwrite: request.headers.get('x-autoskill-overwrite') === '1' });
+    } finally {
+      try {
+        if (existsSync(file)) unlinkSync(file);
+      } catch {
+        // Ignore cleanup error.
+      }
+    }
+  });
+}
+
+import * as contextServiceModule from '../context-service.mjs';
+import { dirname } from 'node:path';
+
+function requireContextService() {
+  return contextServiceModule;
+}

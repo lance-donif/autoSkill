@@ -1,0 +1,205 @@
+name: Build and publish platform offline packages
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing release tag to build when running from main
+        type: string
+        required: false
+permissions:
+  contents: write
+concurrency:
+  group: platform-offline-release
+  cancel-in-progress: false
+env:
+  AUTOSKILL_HEADED: '0'
+  CHROME_VERSION: '157.0.8103.78'
+  RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
+  RELEASE_REPOSITORY: ${{ github.repository }}
+  RELEASE_RUN_ID: ${{ github.run_id }}
+  STAGING_TAG: autoskill-build-${{ github.run_id }}
+jobs:
+  staging:
+    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_tag != '')
+    runs-on: ubuntu-24.04
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_type == 'tag' && github.sha || format('refs/tags/{0}', inputs.release_tag) }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Pin every build to the release source
+        id: source
+        run: |
+          node scripts/code-review.mjs check --rule repository
+          node --input-type=module -e "
+            import assert from 'node:assert/strict';
+            import { readFileSync } from 'node:fs';
+            const version = JSON.parse(readFileSync('package.json', 'utf8')).version;
+            assert.equal(process.env.RELEASE_TAG, 'v' + version);
+          "
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Prepare a private draft for native package transfer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$STAGING_TAG" --repo "$RELEASE_REPOSITORY" --json isDraft > /dev/null 2>&1; then
+            test "$(gh release view "$STAGING_TAG" --repo "$RELEASE_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          else
+            gh release create "$STAGING_TAG" --repo "$RELEASE_REPOSITORY" --draft --title "$RELEASE_TAG build $RELEASE_RUN_ID" --notes "Platform package transfer for $RELEASE_TAG."
+          fi
+  windows:
+    needs: staging
+    env:
+      RELEASE_COMMIT: ${{ needs.staging.outputs.commit }}
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.staging.outputs.commit }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install locked dependencies for release tooling
+        run: npm ci --offline=false --ignore-scripts --no-audit --no-fund
+      - name: Build and verify the extracted Windows x64 package
+        shell: pwsh
+        run: |
+          node scripts/record-release-progress.mjs --stage building
+          $build = Join-Path $env:RUNNER_TEMP 'autoskill-windows'
+          node scripts/fetch-windows-assets.mjs --assets "$build/assets" --chrome-version "$env:CHROME_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw 'Asset fetch failed' }
+          node scripts/build-windows-bundle.mjs --assets "$build/assets" --output "$build/package" --zip
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+          New-Item -ItemType Directory -Path "$build/fresh" | Out-Null
+          node tests/published-release-smoke.mjs --target windows-x64 --archive "$build/autoSkill-Windows-x64-Offline.zip" --work-dir "$build/fresh" --proof-output "$build/windows-x64-smoke.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Package verification failed' }
+      - name: Stage Windows package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$STAGING_TAG" "$RUNNER_TEMP"/autoskill-windows/autoSkill-*.zip "$RUNNER_TEMP"/autoskill-windows/windows-x64-smoke.json --clobber
+  linux:
+    needs: staging
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.staging.outputs.commit }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install locked dependencies for release tooling
+        run: npm ci --offline=false --ignore-scripts --no-audit --no-fund
+      - name: Build native Linux package
+        run: |
+          node scripts/fetch-linux-assets.mjs --assets "$RUNNER_TEMP/autoskill-linux/assets" --arch '${{ matrix.arch }}' --chrome-version "$CHROME_VERSION"
+          node scripts/build-linux-bundle.mjs --assets "$RUNNER_TEMP/autoskill-linux/assets" --output "$RUNNER_TEMP/autoskill-linux/package" --arch '${{ matrix.arch }}' --zip
+      - name: Verify the extracted native Linux package
+        shell: bash
+        timeout-minutes: 12
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          build="$RUNNER_TEMP/autoskill-linux"
+          mkdir "$build/fresh"
+          if ! command -v xvfb-run || ! command -v xauth || ! command -v xwininfo; then
+            sudo apt-get -o Acquire::Retries=3 update -qq
+            sudo apt-get install -y --no-install-recommends xvfb xauth x11-utils
+          fi
+          browser=chrome-linux64
+          if [[ "$ARCH" == arm64 ]]; then browser=chrome-linux-arm64; fi
+          if [[ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns && "$(< /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" == 1 ]]; then
+            sudo apparmor_parser -r <<PROFILE
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile autoskill-release-chrome "$build/fresh/bundle/autoskill/vendor/linux-$ARCH/chrome/$browser/chrome" flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+          fi
+          xvfb-run -a -s '-screen 0 1600x900x24' node tests/published-release-smoke.mjs --target "linux-$ARCH" --archive "$build/autoSkill-Linux-$ARCH-Offline.zip" --work-dir "$build/fresh" --proof-output "$build/linux-$ARCH-smoke.json"
+      - name: Stage the Linux package and verification receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$STAGING_TAG" "$RUNNER_TEMP"/autoskill-linux/autoSkill-*.zip "$RUNNER_TEMP"/autoskill-linux/linux-*-smoke.json --clobber
+  publish:
+    needs: [staging, windows, linux]
+    if: always() && needs.staging.result == 'success'
+    env:
+      RELEASE_COMMIT: ${{ needs.staging.outputs.commit }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.staging.outputs.commit }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install locked dependencies for release tooling
+        run: npm ci --offline=false --ignore-scripts --no-audit --no-fund
+      - name: Require all three packages
+        env:
+          WINDOWS_RESULT: ${{ needs.windows.result }}
+          LINUX_RESULT: ${{ needs.linux.result }}
+        run: test "$WINDOWS_RESULT" = success && test "$LINUX_RESULT" = success
+      - name: Download the three packages and verification receipts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$STAGING_TAG" --pattern 'autoSkill-*.zip' --dir "$RUNNER_TEMP/autoskill-bundles"
+          gh release download "$STAGING_TAG" --pattern '*-smoke.json' --dir "$RUNNER_TEMP/autoskill-release-proof"
+      - name: Verify all uploads before replacement and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node scripts/record-release-progress.mjs --stage publishing
+          node scripts/publish-release.mjs --build "$RUNNER_TEMP/autoskill-bundles" --proof "$RUNNER_TEMP/autoskill-release-proof" --result "$RUNNER_TEMP/autoskill-release-result"
+      - name: Record publication result on main
+        if: always()
+        env:
+          RELEASE_JOB_STATUS: ${{ job.status }}
+        run: |
+          git fetch origin main
+          git switch -C main origin/main
+          node scripts/record-release-result.mjs --result "$RUNNER_TEMP/autoskill-release-result" --proof "$RUNNER_TEMP/autoskill-release-proof"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add reports docs
+          if ! git diff --cached --quiet; then
+            git commit -m "docs: record $RELEASE_TAG platform release result"
+            git push origin main
+          fi
+      - name: Remove the draft after publication and evidence recording
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh release view "$STAGING_TAG" --json isDraft --jq .isDraft)" = true
+          gh release delete "$STAGING_TAG" --yes

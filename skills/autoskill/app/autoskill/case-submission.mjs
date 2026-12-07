@@ -1,0 +1,855 @@
+// Declarative case submission and safe self-update engine backed by cold replay.
+import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import * as builder from './builder.mjs';
+import * as candidatePublication from './candidate-publication.mjs';
+import * as caseDocument from './case-document.mjs';
+import * as database from './database.mjs';
+import { isFile, isRecord, stableJson } from './files.mjs';
+import { withProjectLock } from './locking.mjs';
+import { loadObservedTestIds, suggestTestIds } from './observed-testids.mjs';
+import { localPath, withWorkspace, workspace } from './paths.mjs';
+import { readRequirementRecords } from './project-files.mjs';
+import * as projects from './projects.mjs';
+import * as secrets from './secrets.mjs';
+import { buildPlanCaseDocument } from './recorder/session.mjs';
+import * as ir from './replay/ir.mjs';
+import { elapsedMs, info as logInfo } from './runtime-log.mjs';
+import * as taskContext from './task-context.mjs';
+
+const ROLE_SHORTHANDS = new Set([
+  'heading', 'button', 'link', 'textbox', 'tab', 'dialog', 'checkbox', 'combobox', 'radio', 'menuitem', 'option', 'switch', 'img',
+]);
+const PREFIX_LOCATORS = new Set(['testid', 'text', 'label', 'placeholder', 'xpath', 'css']);
+const ALLOWED_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
+const ALLOWED_PRIORITIES = new Set(['P0', 'P1', 'P2']);
+const ALLOWED_RISKS = new Set(['read', 'write', 'delete', 'payment', 'refund', 'message']);
+const STATUS_TEXT_PATTERN = /^(待支付|已支付|待发货|已发货|已完成|已取消|已退款|退款中|审核中|已拒绝|已通过|处理中|Pending|Paid|Shipped|Cancelled|Refunded)$/i;
+const PRIORITY_ALIASES = {
+  p0: 'P0', 高: 'P0', 高优: 'P0', 高风险: 'P0', high: 'P0', critical: 'P0',
+  p1: 'P1', 中: 'P1', 中优: 'P1', 中风险: 'P1', medium: 'P1', normal: 'P1',
+  p2: 'P2', 低: 'P2', 低优: 'P2', 低风险: 'P2', low: 'P2',
+};
+
+function inspectUiCases(projectId, builtCases, { root = workspace() } = {}) {
+  const observed = loadObservedTestIds(projectId, { root });
+  const known = new Set(observed.all);
+  const warnings = [];
+  for (const c of builtCases) {
+    if (c.kind !== 'ui' || !c.extensions?.automation) continue;
+    const auto = c.extensions.automation;
+    for (const step of [...(auto.actions || []), ...(auto.assertions || [])]) {
+      const locs = Array.isArray(step?.locators) ? step.locators : [];
+      if (known.size > 0 && locs.length === 1 && locs[0]?.by === 'testid') {
+        const val = String(locs[0].value || '').trim();
+        if (val && !known.has(val)) {
+          throw new Error(
+            `用例 ${c.id} 引用了该项目未观测到的 testid=${val}（禁止臆造 testid）；`
+            + `相近真实 testid：${suggestTestIds(val, observed.all, 8).join(', ')}。请改用真实定位器或先 browser snapshot 核实。`,
+          );
+        }
+      }
+      if (step?.assertion === 'contains') {
+        const expected = String(step.expected ?? '').trim();
+        const targetsBody = locs.some((loc) => loc?.by === 'css' && /^(body|html)$/i.test(String(loc.value || '').trim()));
+        if (targetsBody && STATUS_TEXT_PATTERN.test(expected)) {
+          warnings.push({
+            case_id: c.id, code: 'broad_body_status_assertion',
+            message: `断言 contains body "${expected}" 可能误命中时间轴/历史记录，建议改用具体状态容器（如 h1 或状态标签）`,
+          });
+        }
+      }
+    }
+  }
+  return warnings;
+}
+
+function buildWaitDiagnostics(runsOut) {
+  if (!Array.isArray(runsOut) || !runsOut.length) return [];
+  const diagnostics = [];
+  for (const run of runsOut) {
+    for (const item of Array.isArray(run?.failed_cases) ? run.failed_cases : []) {
+      const category = String(item?.category || '').trim();
+      if (category === 'locator_not_found' || category === 'entry_not_found') {
+        diagnostics.push({
+          case_id: item.case_id, category, non_product_issue: true, reason: item.reason || '',
+          hint: '属于脚本定位器问题（非产品 Bug），请先 browser snapshot / describe 获取真实选择器后使用 --update 修正。',
+        });
+      } else if (category === 'assertion_failed' && !item?.prerequisite) {
+        diagnostics.push({
+          case_id: item.case_id, category, non_product_issue: false, reason: item.reason || '', actual: item.actual ?? '',
+          hint: '断言未通过，请对照 actual 与 expected 区分真实业务缺陷或期望文案过严。',
+        });
+      } else {
+        diagnostics.push({
+          case_id: item.case_id, category: category || 'execution_error', non_product_issue: true, reason: item.reason || '',
+          hint: '属于运行环境、前置依赖或脚本执行异常（非目标产品断言失败），请排查原因后重试。',
+        });
+      }
+    }
+  }
+  return diagnostics;
+}
+
+function normalizePriority(value) {
+  const cleaned = value === null || value === undefined ? '' : String(value).trim();
+  return cleaned ? (PRIORITY_ALIASES[cleaned.toLowerCase()] ?? cleaned) : 'P1';
+}
+
+export function parseTarget(token) {
+  if (typeof token !== 'string' || !token.trim()) throw new Error('target 定位必须是非空字符串');
+  const text = token.trim();
+  const eq = text.indexOf('=');
+  if (eq !== -1) {
+    const kind = text.slice(0, eq);
+    const value = text.slice(eq + 1);
+    if (PREFIX_LOCATORS.has(kind) && value) return { by: kind, value };
+    if (ROLE_SHORTHANDS.has(kind) && value) return { by: 'role', role: kind, name: value };
+    if (kind === 'role' && value) {
+      const trimmed = value.trim();
+      const bracket = /^([A-Za-z][A-Za-z0-9_-]*)\s*\[\s*name\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\]]*?))(?:\s+[is])?\s*\](?:\[.*\])?$/i.exec(trimmed);
+      if (bracket) {
+        const role = bracket[1].trim();
+        const name = (bracket[2] ?? bracket[3] ?? bracket[4] ?? '').trim();
+        if (!role) throw new Error(`role 定位缺少角色名：${token}`);
+        return { by: 'role', role, ...(name ? { name } : {}) };
+      }
+      const colon = value.indexOf(':');
+      const role = (colon === -1 ? value : value.slice(0, colon)).trim();
+      const name = colon === -1 ? '' : value.slice(colon + 1);
+      if (!role) throw new Error(`role 定位缺少角色名：${token}`);
+      return name ? { by: 'role', role, name } : { by: 'role', role };
+    }
+  }
+  return { by: 'css', value: text };
+}
+
+function relativeUrl(url, baseUrl) {
+  if (baseUrl && (url.startsWith('http://') || url.startsWith('https://')) && ir.origin_of(url) === baseUrl.replace(/\/+$/, '')) {
+    const u = new URL(url);
+    return (u.pathname || '/') + u.search + u.hash;
+  }
+  return url;
+}
+
+function normalizeTargetValue(raw) {
+  if (typeof raw === 'string') return [parseTarget(raw)];
+  if (isRecord(raw)) return [structuredClone(raw)];
+  if (Array.isArray(raw) && raw.length) {
+    return raw.map((entry) => {
+      if (typeof entry === 'string') return parseTarget(entry);
+      if (isRecord(entry)) return structuredClone(entry);
+      throw new Error('target 数组元素必须是字符串或定位对象');
+    });
+  }
+  throw new Error('target 定位格式无效');
+}
+
+function normalizeStep(raw, { isAssertion = false } = {}) {
+  if (!isRecord(raw)) throw new Error('步骤和断言必须是 JSON 对象');
+  const step = structuredClone(raw);
+  Reflect.deleteProperty(step, 'recording_result');
+  if (Object.hasOwn(step, 'target')) {
+    const normalized = normalizeTargetValue(step.target);
+    Reflect.deleteProperty(step, 'target');
+    const existing = step.locators;
+    if (Array.isArray(existing) && existing.length) {
+      const merged = [...normalized];
+      for (const item of existing) if (!merged.some((m) => stableJson(m) === stableJson(item))) merged.push(item);
+      step.locators = merged;
+    } else {
+      step.locators = normalized;
+    }
+  }
+  if (typeof step.value === 'string') {
+    const cleanVal = step.value.trim();
+    if (cleanVal.startsWith('secret:') && secrets.NAME.test(cleanVal.slice(7))) {
+      step.value = `\${ENV:${cleanVal.slice(7)}}`;
+    }
+  }
+  if (step.action === 'open' || step.action === 'navigate') step.action = 'goto';
+  if (step.action === 'captcha' && typeof step.image === 'string') step.image = [parseTarget(step.image)];
+  if (isRecord(step.transition_from)) {
+    const tf = normalizeStep(step.transition_from, { isAssertion: true });
+    if (!Object.hasOwn(step.transition_from, 'oracle')) Reflect.deleteProperty(tf, 'oracle');
+    step.transition_from = tf;
+  }
+  if (isAssertion || Object.hasOwn(step, 'assertion')) {
+    if (typeof step.expected === 'string') {
+      const cleanExp = step.expected.trim();
+      if (cleanExp.startsWith('secret:') && secrets.NAME.test(cleanExp.slice(7))) {
+        step.expected = `\${ENV:${cleanExp.slice(7)}}`;
+      }
+    }
+    const kind = step.assertion;
+    if ((kind === 'count' || kind === 'min_count') && typeof step.expected === 'string' && /^\d+$/.test(step.expected)) {
+      step.expected = Number.parseInt(step.expected, 10);
+    }
+    if (kind === 'checked' && typeof step.expected === 'string') {
+      step.expected = !['false', '0', 'no'].includes(step.expected.toLowerCase());
+    }
+    if (!isRecord(step.oracle) || !step.oracle.source) step.oracle = { source: 'explicit' };
+  }
+  return step;
+}
+
+function normalizeUiAutomation(payload, info, config, current) {
+  const rawAuto = payload.automation;
+  if (rawAuto !== undefined && rawAuto !== null && !isRecord(rawAuto)) throw new Error('automation 必须是 JSON 对象');
+  const autoIn = rawAuto ?? {};
+  const existingAuto = current ? (current.extensions?.automation ?? {}) : {};
+  let startUrl = payload.start_url || autoIn.start_url || existingAuto.start_url || info.start_url;
+  if (typeof startUrl !== 'string' || !startUrl.trim()) throw new Error('UI 用例缺少 start_url');
+  startUrl = relativeUrl(startUrl.trim(), config.base_url ?? '');
+
+  const rawActions = Object.hasOwn(payload, 'actions')
+    ? payload.actions
+    : (Object.hasOwn(autoIn, 'actions') ? autoIn.actions : (current ? (existingAuto.actions ?? []) : []));
+  const rawAssertions = Object.hasOwn(payload, 'assertions')
+    ? payload.assertions
+    : (Object.hasOwn(autoIn, 'assertions') ? autoIn.assertions : (current ? (existingAuto.assertions ?? []) : []));
+  if (!Array.isArray(rawActions) || !Array.isArray(rawAssertions)) throw new Error('actions 与 assertions 必须是数组');
+  const actions = rawActions.map((item) => normalizeStep(item, { isAssertion: isRecord(item) && Object.hasOwn(item, 'assertion') }));
+  const assertions = rawAssertions.map((item) => normalizeStep(item, { isAssertion: true }));
+  const automation = { start_url: startUrl, actions, assertions };
+  if (automation.actions.length === 0) {
+    throw new Error(
+      'UI 用例缺少可执行 actions：只写 steps 文案无法回放。'
+      + '请写入已在 snapshot 中核实的 click/fill/press 等动作，或使用 from_browser_draft:true',
+    );
+  }
+  if (uiBusinessAssertions(automation).size === 0) {
+    throw new Error('UI 用例缺少业务断言 assertions：点击成功不等于业务通过，请至少写一条对应原预期的断言');
+  }
+  const setupCases = Object.hasOwn(autoIn, 'setup_cases') ? autoIn.setup_cases : existingAuto.setup_cases;
+  if (setupCases?.length) automation.setup_cases = structuredClone(setupCases);
+  ir.validate(automation);
+  return automation;
+}
+
+function pickCloned(payload, key, current, fallback = null, altKey = null) {
+  if (Object.hasOwn(payload, key)) return structuredClone(payload[key]);
+  if (altKey && Object.hasOwn(payload, altKey)) return structuredClone(payload[altKey]);
+  if (current && Object.hasOwn(current, key)) return structuredClone(current[key]);
+  return fallback;
+}
+
+function normalizeApiFields(payload, current) {
+  const method = String(payload.method || (current ? current.method : 'GET')).trim().toUpperCase();
+  if (!ALLOWED_METHODS.has(method)) throw new Error(`不支持的 HTTP 方法：${method}`);
+  const pathRaw = payload.path ?? payload.url ?? (current ? current.path : null);
+  if (typeof pathRaw !== 'string' || !pathRaw.trim()) throw new Error('API 用例缺少 path 或 url');
+  let pathText = pathRaw.trim();
+  let params = pickCloned(payload, 'params', current);
+  if (pathText.startsWith('http://') || pathText.startsWith('https://') || pathText.includes('?')) {
+    const parsed = pathText.startsWith('http://') || pathText.startsWith('https://')
+      ? new URL(pathText)
+      : new URL(`http://placeholder.test${pathText.startsWith('/') ? '' : '/'}${pathText}`);
+    pathText = parsed.pathname || '/';
+    if (parsed.search && params === null) params = Object.fromEntries(parsed.searchParams.entries());
+  }
+  if (!pathText.startsWith('/')) pathText = `/${pathText}`;
+  const assertions = pickCloned(payload, 'assertions', current, null, 'expect');
+  if (!isRecord(assertions) || !Number.isInteger(assertions.status)) {
+    throw new Error('API 用例缺少有效的 assertions（至少包含整数 status）');
+  }
+  const extract = Object.hasOwn(payload, 'extract')
+    ? structuredClone(payload.extract)
+    : (current ? structuredClone(current.extensions?.extract ?? null) : null);
+  return {
+    method, path: pathText, assertions, params, extract,
+    headers: pickCloned(payload, 'headers', current),
+    json: pickCloned(payload, 'json', current, null, 'body'),
+    form: pickCloned(payload, 'form', current),
+  };
+}
+
+function uiAssertionSignature(step) {
+  const kind = step.assertion;
+  const sig = { assertion: kind };
+  if (Object.hasOwn(step, 'expected')) sig.expected = step.expected;
+  else if (kind === 'checked') sig.expected = true;
+  if (kind === 'attribute') sig.attribute = step.attribute;
+  if ((step.mode ?? 'eventually') !== 'eventually') sig.mode = step.mode;
+  if (isRecord(step.transition_from)) {
+    const src = step.transition_from;
+    const srcSig = { assertion: src.assertion };
+    if (Object.hasOwn(src, 'expected')) srcSig.expected = src.expected;
+    if (src.assertion === 'attribute') srcSig.attribute = src.attribute;
+    sig.transition_from = srcSig;
+  }
+  return stableJson(sig);
+}
+
+function uiBusinessAssertions(automation) {
+  const counts = new Map();
+  for (const step of [...(automation.actions ?? []).filter((s) => isRecord(s) && Object.hasOwn(s, 'assertion')), ...(automation.assertions ?? [])]) {
+    const sig = uiAssertionSignature(step);
+    counts.set(sig, (counts.get(sig) ?? 0) + 1);
+  }
+  return counts;
+}
+
+function checkOracleSafety(current, candidate, { updateExpected }) {
+  if (updateExpected) return;
+  if (current.kind === 'ui') {
+    const oldSigs = uiBusinessAssertions(current.extensions?.automation ?? {});
+    const newSigs = uiBusinessAssertions(candidate.extensions?.automation ?? {});
+    for (const [sig, count] of oldSigs.entries()) {
+      if ((newSigs.get(sig) ?? 0) < count) {
+        throw new Error(
+          '安全保护：检测到业务断言预期发生变化或被删减，已拒绝静默更新。'
+          + '如果系统实际行为异常，请保留 Fail 并记为 Bug，绝不通过修改预期把真 Bug 改绿；'
+          + '仅当需求或业务规则明确变更时，才显式传入 --update-expected',
+        );
+      }
+    }
+    return;
+  }
+  const oldApi = Object.fromEntries(Object.entries(current.assertions ?? {}).filter(([k]) => k !== 'max_ms'));
+  const newApi = Object.fromEntries(Object.entries(candidate.assertions ?? {}).filter(([k]) => k !== 'max_ms'));
+  if (stableJson(oldApi) !== stableJson(newApi)) {
+    throw new Error(
+      '安全保护：检测到接口断言预期发生变化，已拒绝静默更新。'
+      + '如果接口实际返回异常，请保留 Fail 并记为 Bug，绝不通过修改预期把真 Bug 改绿；'
+      + '仅当需求或接口契约明确变更时，才显式传入 --update-expected',
+    );
+  }
+}
+
+function resolveDependsOn(projectId, kind, caseId, payload, auth, current, { extraActiveIds = null, root = workspace() } = {}) {
+  const activeIds = new Set(projects.cases(projectId, { root }).map((item) => item.id));
+  if (extraActiveIds) for (const id of extraActiveIds) activeIds.add(id);
+  const explicitDeps = Object.hasOwn(payload, 'depends_on') && payload.depends_on !== null;
+  let deps;
+  if (explicitDeps) {
+    const rawDeps = payload.depends_on;
+    if (!Array.isArray(rawDeps) || rawDeps.some((item) => typeof item !== 'string' || !item.trim())) {
+      throw new Error('depends_on 必须是非空用例编号数组');
+    }
+    deps = [...new Set(rawDeps.map((item) => item.trim()))];
+    if (deps.includes(caseId)) throw new Error(`用例不能依赖自身：${caseId}`);
+    const missing = deps.filter((item) => !activeIds.has(item));
+    if (missing.length) throw new Error(`前置依赖用例不存在：${missing.join('、')}`);
+  } else {
+    deps = current ? projects.dependsOn(current).filter((item) => item !== caseId) : [];
+  }
+  const uiLogin = auth.ui_case;
+  if (kind === 'ui' && uiLogin && activeIds.has(uiLogin)) {
+    const isLoginTarget = Boolean(payload.as_login) || caseId === uiLogin;
+    if (payload.no_login) {
+      if (!explicitDeps && deps.includes(uiLogin)) deps = deps.filter((item) => item !== uiLogin);
+    } else if (!isLoginTarget && !deps.includes(uiLogin)) {
+      deps = [uiLogin, ...deps];
+    }
+  }
+  return deps;
+}
+
+function normalizeStepsProse(value) {
+  if (typeof value === 'string') {
+    const lines = value.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (!lines.length) throw new Error('steps 不能为空');
+    return lines;
+  }
+  if (Array.isArray(value) && value.length && value.every((item) => typeof item === 'string' && item.trim())) {
+    return value.map((item) => item.trim());
+  }
+  throw new Error('steps 必须是非空字符串或字符串数组');
+}
+
+function normalizeExpectedProse(value) {
+  if (typeof value === 'string' && value.trim()) return value.trim();
+  if (Array.isArray(value) && value.length && value.every((item) => typeof item === 'string' && item.trim())) {
+    return value.map((item) => item.trim()).join('\n');
+  }
+  throw new Error('expected 必须是非空字符串或字符串数组');
+}
+
+function applyMetadata(c, payload, current) {
+  let preservedReqs = [];
+  if (current) {
+    c.extensions.internal_id = current.extensions?.internal_id || c.extensions.internal_id;
+    c.revision = Number(current.revision) + 1;
+    preservedReqs = [...(current.requirement_ids ?? [])];
+  }
+  if (Object.hasOwn(payload, 'requirement_ids') && payload.requirement_ids !== null) {
+    const rawReqs = payload.requirement_ids;
+    if (!Array.isArray(rawReqs) || !rawReqs.length || rawReqs.some((item) => typeof item !== 'string' || !item.trim())) {
+      throw new Error('requirement_ids 必须是非空字符串数组');
+    }
+    c.requirement_ids = [...new Set([...preservedReqs, ...rawReqs.map((i) => i.trim())])];
+  } else if (preservedReqs.length) {
+    c.requirement_ids = preservedReqs;
+  }
+
+  if (Object.hasOwn(payload, 'priority') && payload.priority !== null) {
+    const normalizedPriority = normalizePriority(String(payload.priority));
+    if (!ALLOWED_PRIORITIES.has(normalizedPriority)) throw new Error('priority 必须是 P0、P1 或 P2');
+    c.priority = normalizedPriority;
+  } else if (current && ALLOWED_PRIORITIES.has(current.priority)) {
+    c.priority = current.priority;
+  }
+
+  if (Object.hasOwn(payload, 'preconditions') && payload.preconditions !== null) {
+    if (typeof payload.preconditions !== 'string') throw new Error('preconditions 必须是字符串');
+    c.preconditions = payload.preconditions.trim();
+  } else if (current) {
+    c.preconditions = current.preconditions ?? c.preconditions;
+  }
+
+  if (Object.hasOwn(payload, 'steps') && payload.steps !== null) c.steps = normalizeStepsProse(payload.steps);
+  else if (current) c.steps = structuredClone(current.steps ?? c.steps);
+
+  if (Object.hasOwn(payload, 'expected') && payload.expected !== null) c.expected = normalizeExpectedProse(payload.expected);
+  else if (current) c.expected = current.expected ?? c.expected;
+
+  if (Object.hasOwn(payload, 'test_data') && payload.test_data !== null) {
+    if (typeof payload.test_data !== 'string' && !isRecord(payload.test_data)) throw new Error('test_data 必须是字符串或对象');
+    c.test_data = structuredClone(payload.test_data);
+  } else if (current) {
+    c.test_data = structuredClone(current.test_data ?? c.test_data);
+  }
+
+  if (Object.hasOwn(payload, 'tags') && payload.tags !== null) {
+    if (!Array.isArray(payload.tags) || payload.tags.some((item) => typeof item !== 'string' || !item.trim())) {
+      throw new Error('tags 必须是非空字符串数组');
+    }
+    c.tags = payload.tags.map((item) => item.trim());
+  } else if (current) {
+    c.tags = structuredClone(current.tags ?? c.tags);
+  }
+
+  if (Object.hasOwn(payload, 'risk') && payload.risk !== null) {
+    if (!ALLOWED_RISKS.has(payload.risk)) throw new Error('risk 必须是 read / write / delete / payment / refund / message 之一');
+    c.risk = payload.risk;
+  } else if (current && ALLOWED_RISKS.has(current.risk)) {
+    c.risk = current.risk;
+  }
+  if (payload.update_reason) c.extensions.update_reason = String(payload.update_reason).trim();
+}
+
+function assertLoginPrerequisite(projectId, parsedItems, { root = workspace() } = {}) {
+  const uiItems = parsedItems.filter(([, , kind]) => kind === 'ui');
+  if (!uiItems.length) return;
+  const auth = projects.auth(projectId, root);
+  const activeIds = new Set(projects.cases(projectId, { root }).map((item) => item.id));
+  if (auth.ui_case && activeIds.has(auth.ui_case)) return;
+  if (uiItems.some(([item]) => Boolean(item.as_login))) return;
+  if (uiItems.some(([item]) => !item.no_login)) {
+    throw new Error(
+      '项目尚未绑定登录前置用例：请在同批提交 as_login:true 的登录用例（密码可直接明文填写）。'
+      + '用户说“不测登录”只表示不设计登录功能场景，登录前置仍必须入库；确实免登录的站点请对该用例显式写 no_login:true',
+    );
+  }
+}
+
+async function readPlanProgressSafe(projectId, { folder = null, sync = false, planMod = null, root = workspace() } = {}) {
+  try {
+    const plan = planMod ?? await import('./plan.mjs');
+    if (sync && folder && typeof plan.sync === 'function') {
+      try { withWorkspace(root, () => plan.sync({ quiet: true, folder })); } catch { /* Best-effort sync before reading progress. */ }
+    }
+    return typeof plan.projectProgress === 'function' ? plan.projectProgress(projectId, { folder, root }) : null;
+  } catch {
+    return null;
+  }
+}
+
+function ensureRequirementRecords(projectId, c, root = workspace()) {
+  const existingReqs = new Set(readRequirementRecords(projects.path(projectId, root)).filter((r) => isRecord(r) && r.id).map((r) => r.id));
+  const missing = (c.requirement_ids ?? [])
+    .filter((rid) => !existingReqs.has(rid))
+    .map((rid) => ({ id: rid, module: c.module || '未分组', title: c.title || rid, source: 'autoskill case submit' }));
+  if (missing.length) projects.syncRequirementRecords(projectId, missing, { candidateCases: [c], root });
+}
+
+function allocateCaseId(projectId, kind, reservedIds = null, root = workspace()) {
+  const prefix = kind === 'ui' ? 'TC-UI-' : 'TC-API-';
+  let number = Number.parseInt(candidatePublication.nextCaseId(projectId, kind, root).slice(prefix.length), 10);
+  if (reservedIds) while (reservedIds.has(`${prefix}${String(number).padStart(3, '0')}`)) number += 1;
+  const allocated = `${prefix}${String(number).padStart(3, '0')}`;
+  if (reservedIds) reservedIds.add(allocated);
+  return allocated;
+}
+
+function parseOptionalStr(payload, key) {
+  if (!Object.hasOwn(payload, key) || payload[key] === null || payload[key] === undefined) return null;
+  const raw = payload[key];
+  if (typeof raw !== 'string' || !raw.trim()) throw new Error(`${key} 必须是非空字符串`);
+  return raw.trim();
+}
+
+function validateCaseHeader(payload, index = null) {
+  const prefix = index !== null ? `第 ${index} 条` : '';
+  if (!isRecord(payload)) throw new Error(`${prefix}用例输入必须是 JSON 对象`);
+  const title = String(payload.title ?? '').trim();
+  if (!title) throw new Error(`${prefix}用例缺少有效的 title`);
+  const kind = String(payload.kind ?? 'ui').trim().toLowerCase();
+  if (kind !== 'ui' && kind !== 'api') throw new Error(`${prefix}用例 kind 只能是 ui 或 api`);
+  return [title, kind];
+}
+
+async function loadProjectPlanSheet(projectId, { planMod = null, planExecMod = null, root = workspace() } = {}) {
+  const plan = planMod ?? await import('./plan.mjs');
+  const planExec = planExecMod ?? await import('./plan-execution.mjs');
+  let directError = null;
+  try {
+    const sheet = plan.show({ recording: true, projectId, root });
+    if (sheet && (!sheet.project || sheet.project === projectId)) return { sheet, plan, planExec, error: null };
+    if (sheet?.project && sheet.project !== projectId) directError = '用例设计表属于其他项目，未将其功能描述套用到本次提交';
+  } catch (error) { directError = error.message; }
+  try {
+    const [chosen, matches] = planExec.registered(projectId, taskContext.sessionId() || '', { root });
+    const uniqueTasks = [...new Map((matches || []).map((m) => [m.task_id, m])).values()];
+    const picked = chosen || (uniqueTasks.length === 1 ? uniqueTasks[0] : null);
+    if (picked?.folder) {
+      const regSheet = plan.useFolder(picked.folder, () => plan.show({ recording: true, root }));
+      if (regSheet && (!regSheet.project || regSheet.project === projectId)) return { sheet: regSheet, plan, planExec, error: null };
+    }
+  } catch { /* Keep original lookup error when fallback registry cannot resolve. */ }
+  return { sheet: null, plan, planExec, error: directError || '当前会话没有活动用例设计表' };
+}
+
+function inferPlanCaseFromSheet(sheet, payload, usedPlanIds) {
+  if (!sheet || !Array.isArray(sheet.cases) || !sheet.cases.length) return null;
+  const rows = sheet.cases.filter((r) => r?.id && !usedPlanIds.has(r.id));
+  if (!rows.length) return null;
+  const unexecuted = rows.filter((r) => !r.status || r.status === '未执行' || r.status === 'NotRun');
+  const norm = (s) => String(s || '').trim().toLowerCase();
+  const titleNorm = norm(payload.title);
+  const explicitIdNorm = norm(payload.id || payload.case_id || '');
+  const matchesIdOrTitle = (row) => {
+    const rid = norm(row.id);
+    if (explicitIdNorm && rid === explicitIdNorm) return true;
+    return Boolean(titleNorm) && (rid === titleNorm || norm(row.title) === titleNorm || titleNorm.startsWith(`${rid} `) || titleNorm.startsWith(`${rid}:`) || titleNorm.startsWith(`${rid}：`));
+  };
+  const exactUnexec = unexecuted.filter(matchesIdOrTitle);
+  if (exactUnexec.length === 1) return exactUnexec[0].id;
+  if (!payload.as_login && titleNorm.length >= 4) {
+    const subUnexec = unexecuted.filter((row) => {
+      const rt = norm(row.title);
+      return rt.length >= 4 && (rt.includes(titleNorm) || titleNorm.includes(rt));
+    });
+    if (subUnexec.length === 1) return subUnexec[0].id;
+  }
+  if (!payload.as_login && sheet.cases.length === 1 && unexecuted.length === 1) return unexecuted[0].id;
+  return null;
+}
+
+async function resolvePlanDocument(projectId, planCase, { loadedPlan = null, planMod = null, planExecMod = null, runnerMod = null, root = workspace() } = {}) {
+  try {
+    const { sheet, plan, planExec, error } = loadedPlan ?? await loadProjectPlanSheet(projectId, { planMod, planExecMod, root });
+    if (!sheet) throw new Error(error || '当前会话没有活动用例设计表');
+    const row = sheet.cases.find((item) => item.id === planCase);
+    if (!row) throw new Error(`设计表中未找到用例 ${planCase}`);
+    const document = buildPlanCaseDocument(projectId, sheet, row, plan, planExec, root);
+    const folder = runnerMod?.planFolder ? dirname(runnerMod.planFolder(sheet.excel)) : dirname(sheet.excel);
+    return [document, folder, null];
+  } catch (error) {
+    return [null, null, `功能设计未能关联：${error.message}`];
+  }
+}
+
+async function buildCandidateCase(projectId, payload, {
+  title, kind, updateCaseId, updateExpected, planCase, reservedIds = null, extraActiveIds = null,
+  batchAuth = null, loadedPlan = null, planMod = null, planExecMod = null, runnerMod = null, root = workspace(),
+}) {
+  const info = projects.get(projectId, { root });
+  const config = projects.config(projectId, root);
+  const auth = { ...projects.auth(projectId, root), ...(batchAuth || {}) };
+  let current = null;
+  let caseId;
+  if (updateCaseId) {
+    current = projects.case(projectId, updateCaseId, root);
+    if (current.kind !== kind) throw new Error(`不能修改已有用例类型：${updateCaseId} 是 ${current.kind}，提交为 ${kind}`);
+    caseId = current.id;
+    if (reservedIds) reservedIds.add(caseId);
+  } else {
+    caseId = allocateCaseId(projectId, kind, reservedIds, root);
+  }
+  const dependsOn = resolveDependsOn(projectId, kind, caseId, payload, auth, current, { extraActiveIds, root });
+  const moduleName = Object.hasOwn(payload, 'module') && payload.module !== null ? String(payload.module).trim() : (current ? (current.module ?? '') : '');
+  const category = Object.hasOwn(payload, 'category') && payload.category !== null ? String(payload.category).trim() : (current ? (current.extensions?.category ?? '') : '');
+
+  let c;
+  if (kind === 'ui') {
+    c = builder.ui_case(caseId, title, normalizeUiAutomation(payload, info, config, current), {
+      module: moduleName, depends_on: dependsOn, category, source: 'autoskill case submit',
+    });
+  } else {
+    const api = normalizeApiFields(payload, current);
+    c = builder.api_case(caseId, title, api.method, api.path, api.assertions, {
+      module: moduleName, headers: api.headers, params: api.params, json: api.json,
+      form: api.form, extract: api.extract, depends_on: dependsOn, category, source: 'autoskill case submit',
+    });
+    c.extensions.execution = { api_only: true };
+  }
+  applyMetadata(c, payload, current);
+
+  let [planFolderPath, designNote] = [null, null];
+  if (planCase) {
+    const [planDoc, folderPath, note] = await resolvePlanDocument(projectId, planCase, { loadedPlan, planMod, planExecMod, runnerMod, root });
+    [planFolderPath, designNote] = [folderPath, note];
+    if (planDoc !== null) {
+      caseDocument.apply(c, planDoc);
+      if (current?.requirement_ids?.length) c.requirement_ids = [...new Set([...current.requirement_ids, ...c.requirement_ids])];
+    }
+  }
+  if (current) checkOracleSafety(current, c, { updateExpected });
+  // Plaintext credentials allowed directly per AGENTS.md rule #4.
+  return [c, current, planFolderPath, designNote];
+}
+
+function isQueueWorkerAlive(rootDir, runnerMod) {
+  const file = join(localPath(rootDir), 'queue-worker.json');
+  if (!isFile(file)) return false;
+  try {
+    const val = JSON.parse(readFileSync(file, 'utf8'));
+    return Number.isInteger(val?.pid) && typeof runnerMod.processAlive === 'function' && runnerMod.processAlive(val.pid);
+  } catch { return false; }
+}
+
+function canKickQueuedRun(runRow, runnerMod, rootDir) {
+  const active = database.rows("SELECT id, family, project_id, account_lock_key FROM runs WHERE status = 'Running'", [], rootDir);
+  if (active.length >= (typeof runnerMod.parallelLimit === 'function' ? runnerMod.parallelLimit() : 2)) return false;
+  if (runRow.family === 'replay') {
+    const lockKey = runRow.account_lock_key || '';
+    if (active.some((a) => a.family === 'replay' && (a.project_id === runRow.project_id || (lockKey && a.account_lock_key === lockKey)))) return false;
+  }
+  return true;
+}
+
+export async function awaitCandidateRuns(runIds, waitSeconds, {
+  workerStatus = 'running', allowInProcessFallback = false, runner = null, cliMod = null, root = workspace(),
+} = {}) {
+  if (!Array.isArray(runIds) || !runIds.length) return { runs: [], publication: null, diagnostics: [], timed_out: false };
+  const cli = cliMod ?? await import('./cli.mjs');
+  const runnerMod = runner ?? await import('./runner.mjs');
+  const summaryFn = cli.runSummary ?? cli.run_summary;
+  const deadlineMs = performance.now() + Math.max(0, Number(waitSeconds)) * 1000;
+  let timedOut = false;
+
+  for (const rid of runIds) {
+    const queuedSince = performance.now();
+    let [lastRecover, spawnAttempted] = [queuedSince, false];
+    while (true) {
+      const run = database.one('SELECT * FROM runs WHERE id = ?', [rid], root);
+      if (!run) throw new Error('运行不存在');
+      if (database.FINISHED.includes(run.status)) break;
+      const now = performance.now();
+      if (run.status === 'Queued' && !spawnAttempted && typeof runnerMod.spawn === 'function') {
+        const createdMs = Date.parse(run.created_at);
+        const queuedAgeMs = Math.max(now - queuedSince, Number.isFinite(createdMs) ? Date.now() - createdMs : 0);
+        const needFallback = workerStatus === 'unavailable' || (queuedAgeMs > 1500 && !isQueueWorkerAlive(root, runnerMod));
+        if (needFallback && canKickQueuedRun(run, runnerMod, root)) {
+          spawnAttempted = true;
+          let [pid, spawnErr] = [null, null];
+          try { pid = await withWorkspace(root, () => runnerMod.spawn(rid)); } catch (error) { spawnErr = error; }
+          if (pid === null && allowInProcessFallback && typeof runnerMod.execute === 'function') {
+            const afterSpawn = database.one('SELECT * FROM runs WHERE id = ?', [rid], root);
+            const sandboxDenied = ['EPERM', 'EACCES'].includes(spawnErr?.code)
+              || (afterSpawn?.status === 'Blocked' && String(afterSpawn.reason || '').startsWith('无法启动运行进程'));
+            if (sandboxDenied) {
+              database.execute(
+                "UPDATE runs SET status = 'Queued', reason = '', finished_at = NULL, started_at = NULL, pid = NULL, claim_token = '' WHERE id = ? AND status = 'Blocked'",
+                [rid], root,
+              );
+              const prevHeaded = process.env.AUTOSKILL_HEADED;
+              try { await withWorkspace(root, () => runnerMod.execute(rid)); }
+              finally {
+                if (prevHeaded === undefined) delete process.env.AUTOSKILL_HEADED;
+                else process.env.AUTOSKILL_HEADED = prevHeaded;
+              }
+              continue;
+            }
+          }
+          continue;
+        }
+      }
+      if (now >= deadlineMs) { timedOut = true; break; }
+      if (now - lastRecover >= 5000 && typeof runnerMod.recoverRuns === 'function') {
+        await withWorkspace(root, () => runnerMod.recoverRuns());
+        lastRecover = performance.now();
+      }
+      await delay(Math.min(200, Math.max(40, deadlineMs - performance.now())));
+    }
+  }
+
+  const lastRunId = runIds[runIds.length - 1];
+  let publication = candidatePublication.receipt(lastRunId, root);
+  if (!timedOut && publication && !publication.complete) {
+    const settleUntil = Math.min(deadlineMs, performance.now() + 1500);
+    while (publication && !publication.complete && performance.now() < settleUntil) {
+      await delay(60);
+      publication = candidatePublication.receipt(lastRunId, root);
+    }
+    if (publication && !publication.complete) {
+      for (const rid of runIds) {
+        const row = database.one('SELECT * FROM runs WHERE id = ?', [rid], root);
+        if (row && database.FINISHED.includes(row.status)) {
+          await candidatePublication.completeRun(row, { root });
+        }
+      }
+      publication = candidatePublication.receipt(lastRunId, root);
+    }
+  }
+
+  const runsOut = [];
+  for (const rid of runIds) {
+    const row = database.one('SELECT * FROM runs WHERE id = ?', [rid], root);
+    const summary = summaryFn(await withWorkspace(root, () => runnerMod.publicRun(row)), { brief: true });
+    if (!Array.isArray(summary.failed_cases)) {
+      const badRows = database.rows(
+        "SELECT case_id, status, category, reason, actual, prerequisite FROM results WHERE run_id = ? AND status != 'Pass' ORDER BY id",
+        [rid], root,
+      );
+      if (badRows.length) summary.failed_cases = badRows;
+    }
+    runsOut.push(summary);
+  }
+  return { runs: runsOut, publication, diagnostics: buildWaitDiagnostics(runsOut), timed_out: timedOut };
+}
+
+async function submitKernel(projectId, items, {
+  isBatch = false, planCase = null, updateCaseId = null, updateExpected = false,
+  headed = null, waitSeconds = null, allowInProcessFallback = false,
+  runner = null, jobs = null, planMod = null, planExecMod = null, cliMod = null, root = workspace(),
+} = {}) {
+  const started = performance.now();
+  if (isBatch && (!Array.isArray(items) || !items.length)) throw new Error('批量用例输入必须是非空 JSON 数组');
+  let loadedPlan = null;
+  const ensureLoadedPlan = async () => {
+    if (!loadedPlan) loadedPlan = await loadProjectPlanSheet(projectId, { planMod, planExecMod, root });
+    return loadedPlan;
+  };
+  const usedPlanIds = new Set();
+  const parsedItems = [];
+  for (let idx = 0; idx < items.length; idx += 1) {
+    const item = items[idx];
+    const [title, kind] = validateCaseHeader(item, isBatch ? idx + 1 : null);
+    let itemPlan = isBatch ? parseOptionalStr(item, 'plan') : (planCase ?? parseOptionalStr(item, 'plan'));
+    const itemUpdate = isBatch ? parseOptionalStr(item, 'update') : (updateCaseId ?? parseOptionalStr(item, 'update'));
+    const itemUpdateExp = isBatch ? Boolean(item.update_expected) : Boolean(updateExpected || item.update_expected);
+    if (!itemPlan) itemPlan = inferPlanCaseFromSheet((await ensureLoadedPlan()).sheet, item, usedPlanIds);
+    if (itemPlan) usedPlanIds.add(itemPlan);
+    parsedItems.push([item, title, kind, itemPlan, itemUpdate, itemUpdateExp]);
+  }
+  assertLoginPrerequisite(projectId, parsedItems, { root });
+
+  const [reservedIds, seenCaseIds, batchActiveIds] = [new Set(), new Set(), new Set()];
+  const candidateAuth = { ...projects.auth(projectId, root) };
+  const [builtCases, entries, planFolders] = [[], [], []];
+
+  for (const [item, title, kind, itemPlan, itemUpdate, itemUpdateExp] of parsedItems) {
+    if (itemPlan) await ensureLoadedPlan();
+    const [c, current, planFolderPath, designNote] = await buildCandidateCase(projectId, item, {
+      title, kind, updateCaseId: itemUpdate, updateExpected: itemUpdateExp, planCase: itemPlan,
+      reservedIds: isBatch ? reservedIds : null, extraActiveIds: isBatch ? batchActiveIds : null,
+      batchAuth: isBatch ? candidateAuth : null, loadedPlan, planMod, planExecMod, runnerMod: runner, root,
+    });
+    if (seenCaseIds.has(c.id)) throw new Error(`批量提交中包含重复的目标用例编号：${c.id}`);
+    seenCaseIds.add(c.id);
+    batchActiveIds.add(c.id);
+    if (item.as_login) candidateAuth[kind === 'ui' ? 'ui_case' : 'api_case'] = c.id;
+    builtCases.push(c);
+    entries.push({ case: c, action: current ? 'update' : 'create', plan_case: itemPlan, plan_folder_path: planFolderPath, design_note: designNote });
+  }
+
+  const preflightWarnings = inspectUiCases(projectId, builtCases, { root });
+  let task;
+  withProjectLock(projectId, () => {
+    for (const c of builtCases) ensureRequirementRecords(projectId, c, root);
+    const submissionId = randomUUID().replaceAll('-', '');
+    const source = isBatch
+      ? { kind: 'case_submit_batch', case_ids: builtCases.map((c) => c.id), submission_id: submissionId }
+      : {
+          kind: 'case_submit', action: entries[0].action, case_id: builtCases[0].id, submission_id: submissionId,
+          ...(items[0].update_reason ? { update_reason: String(items[0].update_reason).trim() } : {}),
+        };
+    task = candidatePublication.stage(projectId, builtCases, candidateAuth, source, { root });
+  }, root);
+
+  let singlePlanReceipt = null;
+  for (const entry of entries) {
+    if (entry.plan_case && entry.plan_folder_path) {
+      const plan = planMod ?? await import('./plan.mjs');
+      const bound = plan.bindExecution(entry.plan_case, projectId, entry.case, null, { folder: entry.plan_folder_path, candidateId: task.id, sync: false });
+      if (!isBatch) singlePlanReceipt = bound;
+      if (!planFolders.includes(entry.plan_folder_path)) planFolders.push(entry.plan_folder_path);
+    } else if (!isBatch && entry.plan_case && entry.design_note) {
+      singlePlanReceipt = { case: entry.plan_case, error: entry.design_note };
+    }
+  }
+
+  const firstEntry = entries[0];
+  const queued = await candidatePublication.queue(task.id, {
+    headed: headed === null ? false : headed,
+    planCase: !isBatch && firstEntry.plan_folder_path ? firstEntry.plan_case : null,
+    planPath: isBatch ? (planFolders[0] ?? null) : firstEntry.plan_folder_path,
+    runner, jobs, planMod, root,
+  });
+  if (planFolders.length && !queued.run_ids?.length) {
+    const plan = planMod ?? await import('./plan.mjs');
+    if (isBatch) for (const folder of planFolders) plan.sync({ quiet: true, folder });
+    else if (singlePlanReceipt) singlePlanReceipt.sync = plan.sync({ quiet: true, folder: planFolders[0] });
+  }
+
+  let [pub, runsOut, diagnostics, timedOut] = [queued.publication ?? {}, null, [], false];
+  if (waitSeconds !== null && waitSeconds !== undefined && Number(waitSeconds) > 0 && queued.run_ids?.length) {
+    const awaited = await awaitCandidateRuns(queued.run_ids, waitSeconds, {
+      workerStatus: queued.worker_status ?? 'running', allowInProcessFallback, runner, cliMod, root,
+    });
+    [runsOut, diagnostics, timedOut] = [awaited.runs, awaited.diagnostics, awaited.timed_out];
+    if (awaited.publication) pub = awaited.publication;
+  }
+
+  const commonTail = {
+    run_id: queued.run_id ?? null, run_ids: [...(queued.run_ids ?? [])],
+    status: pub.status ?? 'pending', published_ids: [...(pub.published_ids ?? [])], unpublished: { ...(pub.unpublished ?? {}) },
+  };
+  const receipt = isBatch
+    ? {
+        candidate_id: task.id, case_ids: entries.map((e) => e.case.id),
+        cases: entries.map((e) => ({
+          case_id: e.case.id, action: e.action, revision: e.case.revision, plan: e.plan_case,
+          ...(e.design_note ? { plan_error: e.design_note } : {}),
+        })),
+        ...commonTail,
+      }
+    : { candidate_id: task.id, case_id: firstEntry.case.id, action: firstEntry.action, revision: firstEntry.case.revision, ...commonTail };
+
+  if (!isBatch && singlePlanReceipt !== null) receipt.plan = singlePlanReceipt;
+  if (runsOut !== null) {
+    receipt.runs = runsOut;
+    if (diagnostics.length) receipt.diagnostics = diagnostics;
+  }
+  if (preflightWarnings.length) receipt.warnings = preflightWarnings;
+  if (timedOut) receipt.timed_out = true;
+  const planProgress = await readPlanProgressSafe(projectId, { folder: planFolders[0] ?? firstEntry.plan_folder_path ?? null, sync: runsOut !== null && !timedOut, planMod, root });
+  if (planProgress) receipt.plan_progress = planProgress;
+
+  logInfo('task', isBatch ? 'case.submit_batch' : 'case.submit', {
+    project_id: projectId, ms: elapsedMs(started), status: receipt.status,
+    meta: isBatch
+      ? { case_ids: receipt.case_ids, count: entries.length, run_ids: receipt.run_ids }
+      : { case_id: firstEntry.case.id, action: receipt.action, run_ids: receipt.run_ids },
+  });
+  return receipt;
+}
+
+export function submitBatch(projectId, payloads, options = {}) {
+  return submitKernel(projectId, payloads, { ...options, isBatch: true });
+}
+
+export function submit(projectId, payload, { planCase = null, updateCaseId = null, updateExpected = false, ...rest } = {}) {
+  if (Array.isArray(payload)) {
+    if (planCase || updateCaseId || updateExpected) {
+      throw new Error('批量提交 JSON 数组时不能在顶层指定 --plan / --update / --update-expected，请在数组内每条用例对象中分别设置 "plan"、"update" 或 "update_expected"');
+    }
+    return submitKernel(projectId, payload, { ...rest, isBatch: true });
+  }
+  return submitKernel(projectId, [payload], { ...rest, isBatch: false, planCase, updateCaseId, updateExpected });
+}

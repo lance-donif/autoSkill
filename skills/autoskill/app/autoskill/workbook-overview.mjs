@@ -1,0 +1,339 @@
+// Native Excel charts and their visible source tables for a frozen report scope.
+import {
+  Alignment,
+  BarChart,
+  DoughnutChart,
+  Font,
+  ILLEGAL_CHARACTERS_RE,
+  PatternFill,
+  Reference,
+  getColumnLetter,
+} from './xlsx.mjs';
+
+export const STATUSES = Object.freeze(['NotRun', 'Pass', 'Fail']);
+export const LABELS = Object.freeze(['未执行', '通过', '失败']);
+export const COLORS = Object.freeze(['95A6B5', '238678', 'C8504D']);
+export const NAVY = '18334A';
+export const INK = '243F50';
+export const MUTED = '516B7B';
+export const PALE = 'EDF3F5';
+export const WHITE = 'FFFFFF';
+export const FIRST = 25;
+export const CHART_MODULES = 8;
+
+const ILLEGAL_CHARACTERS_GLOBAL_RE = new RegExp(ILLEGAL_CHARACTERS_RE.source, 'g');
+
+function excelText(value) {
+  return String(value ?? '').replace(ILLEGAL_CHARACTERS_GLOBAL_RE, '').slice(0, 32767);
+}
+
+function writeCell(sheet, row, column, value, {
+  end = null,
+  background = null,
+  foreground = INK,
+  size = 11,
+  bold = false,
+  center = false,
+} = {}) {
+  if (end && end !== column) {
+    sheet.merge_cells({ start_row: row, end_row: row, start_column: column, end_column: end });
+  }
+  const cell = sheet.cell(row, column, typeof value === 'string' ? excelText(value) : value);
+  if (typeof value === 'string') {
+    cell.data_type = 's';
+    cell.literalString = true;
+  }
+  cell.font = new Font({ name: '宋体', size, bold, color: foreground });
+  cell.alignment = new Alignment({
+    horizontal: center ? 'center' : 'left',
+    vertical: 'center',
+    indent: center ? 0 : 1,
+    shrink_to_fit: true,
+  });
+  if (background) cell.fill = new PatternFill('solid', background);
+  return cell;
+}
+
+function makeChartText(size = 10) {
+  return { size, font: '宋体', lang: 'zh-CN', color: INK };
+}
+
+function buildCategories(ref, values) {
+  return {
+    strRef: {
+      f: ref.toString(),
+      strCache: {
+        ptCount: values.length,
+        pt: values.map((v, idx) => ({ idx, v })),
+      },
+    },
+  };
+}
+
+function setCacheValues(series, values) {
+  series.val.numRef.numCache = {
+    formatCode: '0',
+    ptCount: values.length,
+    pt: values.map((v, idx) => ({ idx, v })),
+  };
+}
+
+function addCharts(sheet, totals, modules) {
+  const ring = new DoughnutChart();
+  ring.width = 12.1;
+  ring.height = 7;
+  ring.holeSize = 66;
+  ring.firstSliceAng = 270;
+  ring.add_data(new Reference(sheet, { min_col: 2, min_row: FIRST, max_row: FIRST + 2 }));
+  const ringSeries = ring.series[0];
+  ringSeries.cat = buildCategories(new Reference(sheet, { min_col: 1, min_row: FIRST, max_row: FIRST + 2 }), LABELS);
+  setCacheValues(ringSeries, STATUSES.map((s) => totals[s]));
+  COLORS.forEach((color, idx) => {
+    ringSeries.data_points.push({
+      idx,
+      graphicalProperties: { solidFill: color, line: { solidFill: WHITE } },
+    });
+  });
+  ring.legend.position = 'b';
+  ring.legend.txPr = makeChartText();
+  ring.dLbls = {
+    showVal: true,
+    showLegendKey: false,
+    showCatName: false,
+    showSerName: false,
+    showPercent: false,
+    numFmt: '0;-0;;',
+    txPr: makeChartText(11),
+  };
+  sheet.add_chart(ring, 'A11');
+
+  const bars = new BarChart();
+  bars.type = 'bar';
+  bars.grouping = 'stacked';
+  bars.overlap = 100;
+  bars.gapWidth = 55;
+  bars.width = 17.2;
+  bars.height = 7;
+  bars.legend.position = 'b';
+  bars.legend.txPr = makeChartText();
+  bars.x_axis.txPr = makeChartText(10);
+  bars.y_axis.txPr = makeChartText(9);
+  bars.x_axis.scaling.orientation = 'maxMin';
+  bars.y_axis.crosses = 'max';
+  bars.y_axis.scaling.min = 0;
+  bars.y_axis.numFmt = '0';
+  const maxSum = Math.max(...modules.map(([, c]) => c.NotRun + c.Pass + c.Fail));
+  if (maxSum <= 5) bars.y_axis.majorUnit = 1;
+  const end = FIRST + modules.length - 1;
+  bars.add_data(new Reference(sheet, { min_col: 8, max_col: 10, min_row: FIRST - 1, max_row: end }), { titles_from_data: true });
+  const names = modules.map(([name]) => name);
+  for (let i = 0; i < bars.series.length; i += 1) {
+    const series = bars.series[i];
+    const status = STATUSES[i];
+    const label = LABELS[i];
+    const color = COLORS[i];
+    series.cat = buildCategories(new Reference(sheet, { min_col: 6, min_row: FIRST, max_row: end }), names);
+    series.tx.strRef.strCache = { ptCount: 1, pt: [{ idx: 0, v: label }] };
+    setCacheValues(series, modules.map(([, c]) => c[status]));
+    series.graphicalProperties = { solidFill: color, line: { noFill: true } };
+  }
+  sheet.add_chart(bars, 'F11');
+}
+
+function writeMetrics(sheet, totals) {
+  const totalCount = totals.NotRun + totals.Pass + totals.Fail;
+  const judged = totals.Pass + totals.Fail;
+  const rate = judged ? totals.Pass / judged : '—';
+  const cards = [
+    ['用例总数', totalCount, INK],
+    ['通过', totals.Pass, COLORS[1]],
+    ['失败', totals.Fail, COLORS[2]],
+    ['通过率', rate, INK],
+  ];
+  cards.forEach(([label, value, color], i) => {
+    const column = 1 + i * 3;
+    writeCell(sheet, 7, column, label, { end: column + 2, background: PALE, foreground: MUTED, bold: true, center: true });
+    const cell = writeCell(sheet, 8, column, value, { end: column + 2, background: PALE, foreground: color, size: 21, bold: true, center: true });
+    if (label === '通过率' && judged) cell.number_format = '0.0%';
+  });
+}
+
+function writeTables(sheet, totals, modules) {
+  const headers = [
+    [1, 1, '执行结果'],
+    [2, 2, '数量'],
+    [6, 7, '业务模块'],
+    [8, 8, '未执行'],
+    [9, 9, '通过'],
+    [10, 10, '失败'],
+    [11, 11, '合计'],
+  ];
+  for (const [col, end, label] of headers) {
+    writeCell(sheet, 24, col, label, { end, background: NAVY, foreground: WHITE, bold: true, center: true });
+  }
+  STATUSES.forEach((status, i) => {
+    writeCell(sheet, FIRST + i, 1, LABELS[i], { background: PALE, bold: true });
+    writeCell(sheet, FIRST + i, 2, totals[status], { foreground: COLORS[i], bold: true, center: true });
+  });
+  modules.forEach(([name, counts], idx) => {
+    const row = FIRST + idx;
+    const fill = idx % 2 === 0 ? PALE : WHITE;
+    writeCell(sheet, row, 6, name, { end: 7, background: fill });
+    STATUSES.forEach((status, j) => {
+      writeCell(sheet, row, 8 + j, counts[status], { background: fill, center: true });
+    });
+    const sum = counts.NotRun + counts.Pass + counts.Fail;
+    writeCell(sheet, row, 11, sum, { background: fill, bold: true, center: true });
+  });
+}
+
+function groupedCounts(rows) {
+  const totals = { NotRun: 0, Pass: 0, Fail: 0 };
+  const perModule = new Map();
+  for (const row of rows) {
+    const group = row.group;
+    const status = group.status;
+    totals[status] = (totals[status] ?? 0) + 1;
+    const path = group.original_business_path;
+    let moduleName = group.definition.module;
+    if (!moduleName || moduleName === '未分组') {
+      moduleName = path.length > 1 && path[1] !== '【待确认：功能项】' ? path[1] : '未分组';
+    }
+    moduleName = excelText(moduleName) || '未分组';
+    if (!perModule.has(moduleName)) perModule.set(moduleName, { NotRun: 0, Pass: 0, Fail: 0 });
+    const entry = perModule.get(moduleName);
+    entry[status] = (entry[status] ?? 0) + 1;
+  }
+  const modules = [...perModule.entries()].sort((a, b) => {
+    const totA = a[1].NotRun + a[1].Pass + a[1].Fail;
+    const totB = b[1].NotRun + b[1].Pass + b[1].Fail;
+    return totB - totA || a[0].localeCompare(b[0]);
+  });
+  return [totals, modules];
+}
+
+export function render(book, snapshot, rows) {
+  const project = snapshot.project || {};
+  const [totals, modules] = groupedCounts(rows);
+  const sheet = book.create_sheet('概览', 0);
+  book.active = sheet;
+  sheet.sheet_view.showGridLines = false;
+  sheet.sheet_view.zoomScale = 85;
+  sheet.sheet_properties.tabColor = COLORS[1];
+  for (let col = 1; col <= 12; col += 1) {
+    sheet.column_dimensions[getColumnLetter(col)].width = 13;
+  }
+  const maxRow = Math.max(28, FIRST + modules.length);
+  for (let i = 1; i < maxRow; i += 1) {
+    sheet.row_dimensions[i].height = 19;
+  }
+  sheet.row_dimensions[1].height = 36;
+  sheet.row_dimensions[8].height = 37;
+  sheet.row_dimensions[6].height = 7;
+  sheet.row_dimensions[9].height = 9;
+
+  const heading = snapshot.kind === 'design' ? '测试用例设计概览' : '测试报告概览';
+  writeCell(sheet, 1, 1, heading, { end: 12, background: NAVY, foreground: WHITE, size: 21, bold: true });
+  const metadata = snapshot.metadata || {};
+  const timestamp = ['finished_at', 'updated_at', 'generated_at', 'started_at', 'created_at']
+    .map((k) => metadata[k])
+    .find((v) => Boolean(v)) ?? null;
+  const metaRows = [
+    ['项目', project.name],
+    ['测试范围', snapshot.title],
+    ['被测地址', project.base_url],
+    ['记录时间', timestamp],
+  ];
+  metaRows.forEach(([label, value], idx) => {
+    const r = 2 + idx;
+    writeCell(sheet, r, 1, label, { end: 3, foreground: MUTED, bold: true, background: PALE });
+    writeCell(sheet, r, 4, value || '—', { end: 12 });
+  });
+
+  writeMetrics(sheet, totals);
+  writeCell(sheet, 10, 1, '执行结果分布', { end: 5, background: NAVY, foreground: WHITE, bold: true });
+  writeCell(sheet, 10, 6, '业务模块结果' + (modules.length > CHART_MODULES ? '（按用例数取前 8 个）' : ''), {
+    end: 12,
+    background: NAVY,
+    foreground: WHITE,
+    bold: true,
+  });
+  writeCell(sheet, 23, 1, '通过率 = 通过 ÷（通过 + 失败）', { end: 5, foreground: MUTED });
+  writeTables(sheet, totals, modules);
+
+  if (rows.length) {
+    addCharts(sheet, totals, modules.slice(0, CHART_MODULES));
+  } else {
+    writeCell(sheet, 14, 1, '暂无测试用例', { end: 12, foreground: MUTED, size: 14, center: true });
+  }
+  sheet.sheet_properties.pageSetUpPr.fitToPage = true;
+  sheet.page_setup.orientation = 'landscape';
+  sheet.page_setup.paperSize = sheet.PAPERSIZE_A3;
+  sheet.page_setup.fitToWidth = 1;
+  sheet.page_setup.fitToHeight = 0;
+  sheet.print_area = `A1:L${sheet.max_row}`;
+}
+
+export function verify(sheet, rows) {
+  const [totals, modules] = groupedCounts(rows);
+  const number = Math.min(modules.length, CHART_MODULES);
+  const counts = STATUSES.map((s) => totals[s]);
+  const totalCount = totals.NotRun + totals.Pass + totals.Fail;
+  for (let i = 0; i < 3; i += 1) {
+    if (sheet.cell(FIRST + i, 1).value !== LABELS[i] || sheet.cell(FIRST + i, 2).value !== counts[i]) {
+      throw new Error('概览的用例计数与主表不一致');
+    }
+  }
+  if (sheet.getCell('A8').value !== totalCount) {
+    throw new Error('概览的用例计数与主表不一致');
+  }
+  modules.forEach(([moduleName, counter], idx) => {
+    const r = FIRST + idx;
+    const actual = [6, 8, 9, 10, 11].map((col) => sheet.cell(r, col).value);
+    const modTotal = counter.NotRun + counter.Pass + counter.Fail;
+    const expected = [moduleName, ...STATUSES.map((s) => counter[s]), modTotal];
+    if (actual.some((v, i) => v !== expected[i])) {
+      throw new Error('概览的模块统计与主表不一致');
+    }
+  });
+  if (!number) {
+    if (sheet._charts.length) throw new Error('空报告含有无数据的图表');
+    return;
+  }
+  if (
+    sheet._charts.length !== 2
+    || !(sheet._charts[0] instanceof DoughnutChart)
+    || !(sheet._charts[1] instanceof BarChart)
+  ) {
+    throw new Error('概览缺少原生结果分布图或模块统计图');
+  }
+  const [ring, bars] = sheet._charts;
+  if (ring.series.length !== 1 || bars.series.length !== 3 || bars.grouping !== 'stacked' || bars.type !== 'bar') {
+    throw new Error('概览图表系列不完整');
+  }
+  const refs = [[ring.series[0], 1, 2, 3]];
+  bars.series.forEach((series, idx) => { refs.push([series, 6, 8 + idx, number]); });
+  for (const [series, labelCol, valueCol, count] of refs) {
+    const end = FIRST + count - 1;
+    const labelRef = new Reference(sheet, { min_col: labelCol, min_row: FIRST, max_row: end }).toString();
+    const valueRef = new Reference(sheet, { min_col: valueCol, min_row: FIRST, max_row: end }).toString();
+    const labels = [];
+    const values = [];
+    for (let r = FIRST; r <= end; r += 1) {
+      labels.push(sheet.cell(r, labelCol).value);
+      values.push(sheet.cell(r, valueCol).value);
+    }
+    const catPts = (series.cat?.strRef?.strCache?.pt || []).map((p) => p.v);
+    const valPts = (series.val?.numRef?.numCache?.pt || []).map((p) => p.v);
+    if (
+      series.cat?.strRef?.f !== labelRef
+      || series.val?.numRef?.f !== valueRef
+      || catPts.length !== labels.length
+      || catPts.some((v, i) => v !== labels[i])
+      || valPts.length !== values.length
+      || valPts.some((v, i) => v !== values[i])
+    ) {
+      throw new Error('概览图表引用或缓存值与统计表不一致');
+    }
+  }
+}

@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+node_modules/
+*.tgz
+*.har
+# bundled runtime: only in the offline package, never in git
+skills/autoskill/vendor/
+# machine-private data and anything a user records
+skills/autoskill/workspace/
+skills/autoskill-cases/
+# gridline audit captures (scripts/gridlines_audit.py)
+.gridlines/

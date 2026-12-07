@@ -1,0 +1,361 @@
+// Share one transport adapter between native tools, human commands and authenticated UI routes.
+import { workspaceFor } from './data-root.mjs';
+import { HostJournal, hash } from './host-journal.mjs';
+import { reportFiles, REPORT_FORMATS } from './host-files.mjs';
+import { identityOf, identifier, object, problem, queryPath, readRoute, receiptQuery, resultIdentity, taskRoute, TASK_OPERATIONS } from './host-operations.mjs';
+import { emitRuntimeLog } from './runtime-log.mjs';
+
+export function hostSessionId(agent) {
+  return identifier(typeof agent === 'string' ? agent : agent?.session?.id, '当前 DSH 会话身份');
+}
+
+function capMap(map, key, value) {
+  if (map.size >= 128 && !map.has(key)) map.delete(map.keys().next().value);
+  map.set(key, value);
+}
+
+export function enrichCaseSubmitPayload(payload, savedBrowser) {
+  if (!savedBrowser) return payload;
+  const next = { ...payload };
+  if (!next.browser_session && savedBrowser.session) next.browser_session = savedBrowser.session;
+  const projectId = savedBrowser.projectId ?? savedBrowser.project_id;
+  if (!next.project_id && projectId) next.project_id = projectId;
+  return next;
+}
+
+function envelope(operation, requestId, identity, data, requestState = 'completed') {
+  return { version: 1, operation, request_id: requestId, request_state: requestState,
+    identity: resultIdentity(identity, data), data };
+}
+
+export function errorText(value, fallback = 'autoSkill 请求失败', depth = 0) {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed && trimmed !== '[object Object]' ? trimmed : fallback;
+  }
+  if (value === null || value === undefined) return fallback;
+  if (typeof value !== 'object') return String(value) || fallback;
+  if (!Array.isArray(value) && depth < 4) {
+    for (const key of ['message', 'detail', 'error']) {
+      const nested = errorText(value[key], '', depth + 1);
+      if (nested) return nested;
+    }
+  }
+  try {
+    const serialized = JSON.stringify(value);
+    if (serialized && serialized !== '{}' && serialized !== '[]') return serialized;
+  } catch { /* fall through to fallback */ }
+  return fallback;
+}
+
+function transportError(error, fallback, signal) {
+  if (error?.name === 'TimeoutError' || signal?.reason?.name === 'TimeoutError') {
+    return problem('timeout', '等待 autoSkill 响应超时');
+  }
+  if (signal?.aborted || error?.name === 'AbortError' || error?.code === 'ABORTED' || error?.kind === 'user') {
+    return Object.assign(problem('ABORTED', '操作已取消'), { name: 'AbortError' });
+  }
+  const message = errorText(error, fallback);
+  if (error instanceof Error && error.message === message) return error;
+  const code = typeof error?.code === 'string' && error.code ? error.code : 'transport_error';
+  const wrapped = problem(code, message);
+  if (typeof error?.name === 'string' && error.name) wrapped.name = error.name;
+  if (error?.code !== undefined && typeof error.code !== 'string') wrapped.code = error.code;
+  return wrapped;
+}
+
+async function readBody(response) {
+  if (typeof response.text === 'function') {
+    const raw = await response.text();
+    if (!raw.trim()) return { parsed: null, text: '' };
+    try { return { parsed: JSON.parse(raw), text: raw }; }
+    catch { return { parsed: null, text: raw.trim() }; }
+  }
+  return { parsed: await response.json(), text: '' };
+}
+
+function failed(operation, requestId, identity, error, state) {
+  return { ...envelope(operation, requestId, identity, null, state), error: { code: error.code ?? 'transport_error', message: errorText(error) },
+    recovery: { resource: 'operation', query: { request_id: requestId }, note: '中断等待不代表业务已取消；先查询原操作，不要换键重复执行。' } };
+}
+
+function identityHeader(name, value = '') {
+  const encoded = { [name + '-B64']: Buffer.from(value, 'utf8').toString('base64url') };
+  return /^[\x20-\x7e]*$/.test(value) ? { ...encoded, [name]: value } : encoded;
+}
+
+function replayPage(value, query) {
+  const rows = value.results ?? [];
+  const revision = hash(rows);
+  let offset = 0;
+  if (query.cursor) {
+    let cursor;
+    try { cursor = JSON.parse(Buffer.from(query.cursor, 'base64url').toString()); } catch { throw problem('cursor_expired', '运行结果游标无效'); }
+    if (cursor.revision !== revision || !Number.isInteger(cursor.offset) || cursor.offset < 0) throw problem('cursor_expired', '运行结果已变化，请从第一页读取');
+    offset = cursor.offset;
+  }
+  const limit = query.limit ?? 50;
+  if (!Number.isInteger(limit) || limit < 1) throw problem('validation_error', 'limit 需要是正整数');
+  const selected = query.all ? rows : rows.slice(offset, offset + limit);
+  const end = query.all ? rows.length : offset + selected.length;
+  const next = end < rows.length ? Buffer.from(JSON.stringify({ revision, offset: end })).toString('base64url') : null;
+  return { ...value, results: query.all ? selected : selected.map(({ detail, ...row }) => ({ ...row, detail_loaded: false, detail_ref: { run_id: value.id, result_id: row.id },
+    state: row.state ?? detail?.state, assertion_count: detail?.assertions?.length ?? 0 })),
+  page: { total: rows.length, returned: selected.length, has_more: next !== null, next_cursor: next, content_revision: revision } };
+}
+
+export class HostService {
+  constructor(spec, options = {}) {
+    this.spec = spec;
+    this.workspace = workspaceFor(spec);
+    this.fetch = options.fetch ?? globalThis.fetch;
+    this.fs = options.fs;
+    this.workingDirectory = options.workingDirectory;
+    this.runtimeContext = options.runtimeContext;
+    this.journal = new HostJournal(this.workspace);
+    this.browserFailures = new Map();
+    this.browserContext = new Map();
+  }
+
+  async request(path, { body, signal, identity, bindingToken, timeoutMs = 20000 } = {}) {
+    const deadline = AbortSignal.timeout(timeoutMs);
+    const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    let response;
+    try {
+      response = await this.fetch(this.spec.origin + path, {
+        method: body === undefined ? 'GET' : 'POST', signal: requestSignal,
+        headers: { 'Content-Type': 'application/json', 'X-Autoskill-Host': 'dsh',
+          ...identityHeader('X-Autoskill-Host-Session', identity?.host_session_id), ...identityHeader('X-Autoskill-Session', identity?.task_session_id),
+          'X-Autoskill-Workflow-Binding': bindingToken ?? '' },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+    } catch (error) {
+      throw transportError(error, `autoSkill 请求失败 (${path})`, requestSignal);
+    }
+    let parsed;
+    let rawText;
+    try {
+      ({ parsed, text: rawText } = await readBody(response));
+    } catch (error) {
+      throw transportError(error, `autoSkill 响应读取失败 (HTTP ${response.status})`, requestSignal);
+    }
+    if (!response.ok) {
+      const code = typeof parsed?.code === 'string' && parsed.code ? parsed.code : 'http_error';
+      const fallback = `autoSkill HTTP ${response.status}`;
+      const message = parsed !== null ? errorText(parsed, fallback) : errorText(rawText, fallback);
+      throw Object.assign(problem(code, message), { status: response.status, details: parsed?.details });
+    }
+    if (parsed === null) {
+      throw Object.assign(problem('http_error', rawText || `autoSkill 返回了非 JSON 响应 (HTTP ${response.status})`), { status: response.status });
+    }
+    return parsed;
+  }
+
+  async context(agent, query = {}, signal = undefined) {
+    const id = hostSessionId(agent);
+    const allowed = Object.fromEntries(['binding_id', 'limit', 'cursor', 'runs_limit', 'runs_cursor', 'revision_only'].filter((key) => query[key] !== undefined).map((key) => [key, query[key]]));
+    const data = await this.request(queryPath('/api/host/context', { ...allowed, host: 'dsh', host_session_id: id }), { signal });
+    const boundProject = data?.binding?.project_id;
+    if (!query.binding_id && typeof boundProject === 'string' && boundProject.trim()) {
+      const projectId = boundProject.trim();
+      const prev = this.browserContext.get(id) || {};
+      if (!prev.explicitProject) {
+        capMap(this.browserContext, id, { ...prev, projectId, project_id: projectId });
+      }
+    }
+    return { version: 1, host_session_id: id, ...data };
+  }
+
+  async filesContext(agent, signal) {
+    const active = typeof agent === 'object' ? agent : undefined;
+    const fs = this.fs;
+    const directory = this.workingDirectory;
+    const cwd = active && directory ? await directory.ensure(active, signal) : undefined;
+    return { fs: active ? fs : undefined, cwd, signal };
+  }
+
+  async read(agent, args, signal) {
+    object(args);
+    const query = object(args.query ?? {});
+    if (args.resource === 'operation') {
+      const result = await this.operation(agent, identifier(query.request_id, '原 request_id'), signal);
+      return envelope('operation', null, identityOf(hostSessionId(agent), null), result);
+    }
+    const context = await this.context(agent, { ...query, binding_id: args.binding_id ?? query.binding_id }, signal);
+    const identity = identityOf(hostSessionId(agent), context.binding, query);
+    if (args.resource === 'context') return envelope('context', null, identity, context);
+    const route = readRoute(args.resource, query, context.binding);
+    let data;
+    if (args.resource === 'run') {
+      data = await this.readRun(identity, query, signal);
+    }
+    else data = await this.request(route, { signal, identity });
+    if (args.resource === 'report') data = { ...data, host_files: await reportFiles(data, await this.filesContext(agent, signal), query) };
+    return envelope(args.resource, null, identity, data);
+  }
+
+  async readRun(identity, query, signal) {
+    const id = identifier(identity.run_id, 'run_id');
+    const run = await this.request('/api/runs/' + encodeURIComponent(id), { signal, identity });
+    if (query.case) {
+      const found = (run.results ?? []).filter((row) => String(row.id) === String(query.case).replace(/^result:/, '') || row.case_id === query.case);
+      if (found.length !== 1) throw problem('validation_error', '请用本次运行中唯一的 result:<结果 id> 读取详情');
+      return { ...run, results: found };
+    }
+    return replayPage(run, query);
+  }
+
+  async task(agent, args, signal) {
+    object(args);
+    const id = hostSessionId(agent);
+    const requestId = identifier(args.request_id, '稳定的 request_id；重试沿用原值');
+    if (!TASK_OPERATIONS.includes(args.operation)) throw problem('validation_error', '没有这个任务操作');
+    const payload = object(args.payload ?? {});
+    const fingerprint = hash({ operation: args.operation, binding_id: args.binding_id ?? null, payload });
+    return await this.journal.serial(id, requestId, async () => {
+      const previous = await this.journal.get(id, requestId);
+      if (previous) {
+        if (previous.fingerprint !== fingerprint) throw problem('idempotency_conflict', '同一 request_id 已用于不同操作或参数');
+        return this.operation(agent, requestId, signal);
+      }
+      signal?.throwIfAborted();
+      return this.dispatch(agent, args, fingerprint, signal);
+    });
+  }
+
+  async dispatch(agent, args, fingerprint, signal) {
+    const id = hostSessionId(agent);
+    const context = await this.context(agent, { binding_id: args.binding_id }, signal);
+    const payload = object(args.payload ?? {});
+    const enriched = args.operation === 'case.submit' ? enrichCaseSubmitPayload(payload, this.browserContext.get(id)) : payload;
+    const supplied = args.operation === 'run.start' && payload.request
+      ? { ...payload, ...payload.request, task_session_id: payload.request.session_id ?? payload.task_session_id }
+      : enriched;
+    const identity = identityOf(id, context.binding, supplied);
+    if (!args.operation.startsWith('binding.') && !['run.cancel', 'report.retry', 'case.submit'].includes(args.operation) && identity.task_session_id === undefined) {
+      throw problem('selection_required', '请先绑定并选中任务，或明确提供 task_session_id；不会按最近任务猜测');
+    }
+    const journal = { fingerprint, operation: args.operation, payload, identity, request_id: args.request_id,
+      result: envelope(args.operation, args.request_id, identity, null, 'unknown') };
+    await this.journal.save(id, args.request_id, journal);
+    let dispatched = false;
+    try {
+      const route = taskRoute(args.operation, enriched, identity, args.request_id);
+      signal?.throwIfAborted();
+      dispatched = true;
+      const reqTimeoutMs = args.operation === 'case.submit'
+        ? Math.round((Math.min(300, Number(enriched.wait_seconds ?? 180)) + 60) * 1000)
+        : undefined;
+      const data = await this.request(route.path, { body: route.body, signal, identity, bindingToken: payload.binding_token, ...(reqTimeoutMs ? { timeoutMs: reqTimeoutMs } : {}) });
+      const result = envelope(args.operation, args.request_id, identity, data);
+      await this.journal.save(id, args.request_id, { ...journal, result });
+      return result;
+    } catch (error) {
+      const uncertain = dispatched && (!error.status || error.status >= 500);
+      const state = uncertain ? 'unknown' : 'failed';
+      emitRuntimeLog(this.workspace, 'warn', 'task.failed', {
+        session_id: identity.task_session_id, project_id: identity.project_id, run_id: identity.run_id,
+        status: state, code: error.code ?? 'transport_error', err: errorText(error),
+        meta: { operation: args.operation, request_id: args.request_id },
+      });
+      const result = failed(args.operation, args.request_id, identity, error, state);
+      await this.journal.save(id, args.request_id, { ...journal, result });
+      return result;
+    }
+  }
+
+  async operation(agent, requestId, signal) {
+    const id = hostSessionId(agent);
+    const saved = await this.journal.get(id, requestId);
+    if (!saved) return failed('operation', requestId, identityOf(id, null), problem('receipt_missing', '本宿主没有这个操作回执'), 'unknown');
+    if (saved.result.request_state !== 'unknown' && saved.operation !== 'run.start') return saved.result;
+    const data = await this.reconcile(saved, signal);
+    if (!data) return saved.result;
+    const result = envelope(saved.operation, requestId, saved.identity, data);
+    await this.journal.save(id, requestId, { ...saved, result });
+    return result;
+  }
+
+  async reconcile(saved, signal) {
+    try {
+      if (saved.operation === 'run.start') {
+        const data = await this.request(queryPath('/api/execution-requests', { scope: JSON.stringify(['dsh', saved.identity.host_session_id]), idempotency_key: saved.request_id }), { signal });
+        return data;
+      }
+      const query = receiptQuery(saved);
+      if (!query) return null;
+      const receipt = await this.request(queryPath('/api/host/requests', query), { signal });
+      return receipt.state === 'completed' ? receipt.response : null;
+    } catch (error) {
+      if (error.status === 404) return null;
+      throw error;
+    }
+  }
+
+  async download(agent, reportId, format, signal) {
+    hostSessionId(agent);
+    identifier(reportId, 'report_id');
+    if (!REPORT_FORMATS.includes(format)) throw problem('validation_error', '报告格式需要是 excel、markdown 或 bugs');
+    const response = await this.fetch(this.spec.origin + '/api/task-reports/' + encodeURIComponent(reportId) + '/' + format, { signal });
+    const headers = new Headers({ 'Cache-Control': 'no-store' });
+    for (const key of ['content-type', 'content-disposition', 'content-length']) {
+      const value = response.headers.get(key);
+      if (value) headers.set(key, value);
+    }
+    return new Response(response.body, { status: response.status, headers });
+  }
+
+  rememberBrowser(id, session, projectId, closing, explicitProject = false) {
+    const prev = this.browserContext.get(id) || {};
+    if (closing) {
+      const keepSession = prev.session ?? session;
+      const keepProject = prev.projectId ?? prev.project_id ?? projectId;
+      capMap(this.browserContext, id, { ...prev, session: keepSession, projectId: keepProject, project_id: keepProject });
+      return;
+    }
+    capMap(this.browserContext, id, {
+      session,
+      projectId,
+      project_id: projectId,
+      explicitProject: Boolean(explicitProject || prev.explicitProject),
+    });
+  }
+
+  buildBrowserRequest(id, args) {
+    const remembered = this.browserContext.get(id) || {};
+    const session = args.session ?? remembered.session ?? ('dsh-' + hash(id).slice(0, 12));
+    const projectId = args.project_id ?? remembered.projectId ?? remembered.project_id;
+    const body = { args: args.args, session };
+    for (const field of ['stdin', 'headed', 'timeout', 'insecure_tls']) {
+      if (args[field] !== undefined) body[field] = args[field];
+    }
+    if (projectId !== undefined) body.project_id = projectId;
+    const rawSeconds = typeof args.timeout === 'number' && Number.isFinite(args.timeout) && args.timeout > 0
+      ? Math.min(120, args.timeout) : 60;
+    return { body, projectId, timeoutMs: Math.round((rawSeconds + 30) * 1000) };
+  }
+
+  async browser(agent, args, signal) {
+    object(args);
+    const id = hostSessionId(agent);
+    if (!Array.isArray(args.args) || !args.args.length || !args.args.every((item) => typeof item === 'string')) {
+      throw problem('validation_error', 'args 需要是非空字符串数组');
+    }
+    const { body, projectId, timeoutMs } = this.buildBrowserRequest(id, args);
+    const key = JSON.stringify([id, body.session]);
+    try {
+      const result = await this.request('/api/browser/raw', { body, signal, identity: identityOf(id, null), timeoutMs });
+      if (result?.ok !== false) this.browserFailures.delete(key);
+      this.rememberBrowser(id, body.session, projectId, args.args[0] === 'close', Boolean(args.project_id));
+      return result;
+    } catch (error) {
+      if (error.code === 'ABORTED' || error?.code === 'assertion_failed' || error?.code === 'stale_ref') throw error;
+      const signature = hash([body.args[0], error.code, error.message]);
+      if (this.browserFailures.get(key) === signature) {
+        error.message += '\n同一会话连续两次遇到此错误：停止原样重试。保留浏览器，先用 snapshot -i/-c 核对页面、弹窗与登录权限；验证码超时应排查本地识别服务，不改用截图、read_image 或 Base64 搬图。无法恢复则记录阻塞，继续不依赖它的功能。';
+      }
+      capMap(this.browserFailures, key, signature);
+      throw error;
+    }
+  }
+}

@@ -1,0 +1,2259 @@
+// HTTP API for the local dashboard and intranet execution center.
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { chromium } from 'playwright-core';
+import * as bridge from '../bridge.mjs';
+import * as browserConfig from '../browser-config.mjs';
+import * as browserDraft from '../browser-draft.mjs';
+import * as caseEditingMod from '../case-editing.mjs';
+import * as caseSubmission from '../case-submission.mjs';
+import * as contextServiceMod from '../context-service.mjs';
+import * as dataPreferences from '../data-preferences.mjs';
+import * as dataStore from '../data-store.mjs';
+import * as database from '../database.mjs';
+import * as deletion from '../deletion.mjs';
+import * as demo from '../demo.mjs';
+import * as executionInputs from '../execution-inputs.mjs';
+import * as failureContextMod from '../failure-context.mjs';
+import { isFile, isRecord } from '../files.mjs';
+import * as knowledgeMod from '../knowledge.mjs';
+import * as observedTestIds from '../observed-testids.mjs';
+import * as paths from '../paths.mjs';
+import * as projects from '../projects.mjs';
+import * as agent from '../recorder/agent.mjs';
+import * as screenshots from '../recorder/screenshots.mjs';
+import {
+  DOM_JS,
+  evaluateAssertion,
+  plainSecretRef,
+  RecordError,
+  resolveTarget,
+  secretValue,
+  sessionName as sessionNameFallback,
+} from '../recorder/session.mjs';
+import * as codegen from '../replay/codegen.mjs';
+import * as ir from '../replay/ir.mjs';
+import * as postman from '../replay/postman.mjs';
+import * as reporting from '../reporting.mjs';
+import * as runner from '../runner.mjs';
+import * as runtimeLog from '../runtime-log.mjs';
+import * as secrets from '../secrets.mjs';
+import * as sessions from '../sessions.mjs';
+import * as taskContext from '../task-context.mjs';
+import * as taskReports from '../task-reports.mjs';
+import * as taskState from '../task-state.mjs';
+import { checkStdinPipeAlive } from '../win32.mjs';
+import { register as registerCaseEditing } from './case-editing.mjs';
+import { register as registerCaseFolders } from './case-folders.mjs';
+import { register as registerCasePlans } from './case-plans.mjs';
+import { register as registerData } from './data.mjs';
+import { register as registerDiagnostics } from './diagnostics.mjs';
+import { register as registerExecutionRequests } from './execution-requests.mjs';
+import { register as registerHostContext } from './host-context.mjs';
+import { DashboardApp, FileResponse, HttpException, JSONResponse, Response } from './http.mjs';
+import { etagMatches } from './http-cache.mjs';
+import * as jobs from './jobs.mjs';
+import { register as registerLoadTesting } from './load-testing.mjs';
+import * as metrics from './metrics.mjs';
+import * as metricsCache from './metrics-cache.mjs';
+import { register as registerProjectMaterials } from './project-materials.mjs';
+import { register as registerProjectSettings, sessionSummaryForProject } from './project-settings.mjs';
+import { register as registerRuns } from './runs.mjs';
+import * as scheduler from './scheduler.mjs';
+import { register as registerStateEvents } from './state-events.mjs';
+import { register as registerSync } from './sync.mjs';
+import { mountUi } from './ui-assets.mjs';
+
+const THIS_DIR = fileURLToPath(new URL('.', import.meta.url));
+const MAIN_MJS = resolve(THIS_DIR, '..', 'main.mjs');
+const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
+
+function readPackageVersion() {
+  for (const candidate of [join(paths.SKILL, '..', 'package.json'), join(paths.SKILL, '..', '..', 'package.json'), join(paths.APP, 'package.json')]) {
+    try {
+      const parsed = JSON.parse(readFileSync(candidate, 'utf8'));
+      if (typeof parsed?.version === 'string' && parsed.version) return parsed.version;
+    } catch {
+      // Try next package manifest.
+    }
+  }
+  return '3.2.6';
+}
+
+const __version__ = readPackageVersion();
+const BASE64_URL = /^[+/_a-zA-Z0-9-]*={0,2}$/;
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
+
+const RAW_DENIED = new Set([
+  'install', 'upgrade', 'update', 'doctor', 'skills', 'connect', 'dashboard', 'auth', 'state', 'cookies',
+  'storage', 'network', 'record', 'flow', 'mcp', 'chat', 'batch', 'pdf', 'download',
+]);
+const RAW_DENIED_FLAGS = new Set([
+  '--provider', '-p', '--proxy', '--cdp', '--auto-connect', '--config', '--executable-path', '--args',
+  '--allowed-domains', '--state', '--profile', '--session', '--headers', '--extension', '--init-script',
+  '--restore', '--capture', '--namespace', '--engine',
+]);
+const RAW_TARGETED_NO_VAL = new Set(['click', 'dblclick', 'hover', 'check', 'uncheck']);
+const RAW_TARGETED_WITH_VAL = new Set(['fill', 'type', 'select']);
+const RAW_INTERACTIVE_OPS = new Set([
+  'click', 'dblclick', 'hover', 'check', 'uncheck', 'fill', 'type', 'select', 'upload', 'captcha', 'dialog', 'press',
+]);
+const SUBMIT_ENVELOPE_KEYS = new Set([
+  'project_id', 'from_browser_draft', 'browser_session', 'wait', 'wait_seconds',
+  'plan', 'update', 'update_expected', 'headed', 'idempotency_key', 'request_id',
+  'binding_id', 'binding_token', 'task_session_id', 'host', 'host_session_id',
+]);
+
+export function deleteCasesPayload(items) {
+  const deleted = [];
+  const errors = [];
+  const grouped = new Map();
+  for (const item of items) {
+    const pid = item?.project_id;
+    const cid = item?.case_id;
+    if (typeof pid !== 'string' || !pid || typeof cid !== 'string' || !cid) {
+      errors.push({ project_id: pid ?? null, case_id: cid ?? null, message: '缺少 project_id 或 case_id' });
+      continue;
+    }
+    if (!grouped.has(pid)) grouped.set(pid, []);
+    grouped.get(pid).push(cid);
+  }
+  for (const [pid, caseIds] of grouped.entries()) {
+    try {
+      const res = deletion.deleteCases(pid, caseIds);
+      for (const cid of res.deleted || []) deleted.push({ project_id: pid, case_id: cid });
+      for (const cid of res.not_found || []) errors.push({ project_id: pid, case_id: cid, message: `用例 ${cid} 不存在` });
+    } catch (error) {
+      for (const cid of caseIds) errors.push({ project_id: pid, case_id: cid, message: error.message });
+    }
+  }
+  return { deleted, errors };
+}
+
+export function deleteRunsPayload(runIds) {
+  const deleted = [];
+  const errors = [];
+  const grouped = new Map();
+  for (const rawId of runIds) {
+    const runId = String(rawId || '').trim();
+    if (!runId) continue;
+    const row = database.one('SELECT id, project_id, status FROM runs WHERE id = ?', [runId]);
+    if (!row) {
+      errors.push({ run_id: runId, message: '运行不存在' });
+      continue;
+    }
+    if (row.status === 'Queued' || row.status === 'Running') {
+      try { jobs.cancel(runId); } catch { /* Proceed to deletion attempt even if cancel raced completion. */ }
+    }
+    if (!grouped.has(row.project_id)) grouped.set(row.project_id, []);
+    grouped.get(row.project_id).push(runId);
+  }
+  for (const [pid, ids] of grouped.entries()) {
+    try {
+      const res = deletion.deleteRuns(pid, ids);
+      for (const rid of res.deleted || []) deleted.push(rid);
+    } catch (error) {
+      for (const rid of ids) errors.push({ run_id: rid, message: error.message });
+    }
+  }
+  return { deleted, errors };
+}
+
+export function scopeOf(request) {
+  const q = request.query_params;
+  const filters = {};
+  for (const key of ['phase', 'outcome', 'business', 'performance', 'quality', 'evidence', 'report', 'delivery']) {
+    const val = q.get(key);
+    if (val) filters[key] = val;
+  }
+  return metrics.Scope.parse(q.get('projects'), q.get('start'), q.get('end'), {
+    cycle: q.get('cycle', 'current'),
+    ...filters,
+  });
+}
+
+export function page(request, defaultLimit = 50) {
+  const q = request.query_params;
+  const limitRaw = q.get('limit');
+  const offsetRaw = q.get('offset');
+  const limit = limitRaw === null ? defaultLimit : Number.parseInt(limitRaw, 10);
+  const offset = offsetRaw === null ? 0 : Number.parseInt(offsetRaw, 10);
+  if (!Number.isInteger(limit) || !Number.isInteger(offset)) throw new Error('分页参数必须是整数');
+  return [Math.max(1, Math.min(200, limit)), Math.max(0, offset)];
+}
+
+export function caseView(projectId, caseObj) {
+  const view = {};
+  for (const k of ['id', 'kind', 'title', 'module', 'priority', 'risk', 'revision', 'expected']) view[k] = caseObj[k];
+  view.project_id = projectId;
+  view.depends_on = projects.dependsOn(caseObj);
+  view.replayable = ir.is_replayable(caseObj);
+  view.category = caseObj.extensions?.category || '';
+  view.sync = caseObj.extensions?.sync ?? null;
+
+  const scope = new metrics.Scope([projectId]);
+  const [latest, state] = metrics.snapshot(scope, (snap) => {
+    const connection = snap.connection;
+    const row = connection.prepare(
+      'SELECT r.* FROM results r JOIN runs u ON u.id=r.run_id WHERE r.project_id=? AND r.case_id=? '
+      + `AND r.prerequisite=0 AND u.trigger!='login' AND u.family!='load' AND ${metrics._cycle(scope, 'u')} `
+      + 'ORDER BY r.id DESC LIMIT 1',
+    ).get(projectId, caseObj.id);
+    const latestRow = row ? { ...row } : null;
+    const st = latestRow ? taskState.currentResult(projectId, caseObj, latestRow, { connection }) : null;
+    return [latestRow, st];
+  });
+  const current = Boolean(state?.current);
+  view.state = state;
+  view.last_state = state;
+  view.current = current;
+  view.current_status = current ? metrics.historyStatus(state) : null;
+  view.last_status = latest ? latest.status : null;
+
+  if (caseObj.kind === 'ui') {
+    const automation = caseObj.extensions?.automation || {};
+    const projectInfo = projects.get(projectId);
+    const activeEnv = projectInfo.environment || {};
+    const baseUrl = activeEnv.base_url || projectInfo.base_url || '';
+    const rawStart = automation.start_url || '';
+    view.start_url = rawStart && baseUrl && !rawStart.includes('{{')
+      ? ir.absolute_url(rawStart, baseUrl)
+      : rawStart;
+    view.steps = [...(automation.actions || []), ...(automation.assertions || [])].map((s) => {
+      const isCheck = 'assertion' in s;
+      const text = s.name || ir.describe(s);
+      const action = s.action;
+      const kind = isCheck ? 'check' : (['goto', 'reload', 'tab_new', 'tab_switch', 'tab_close', 'tab_sync'].includes(action) ? 'nav' : 'action');
+      const label = isCheck ? '断言' : (ir.ACTION_NAMES[action] || action || '操作');
+      const detail = !isCheck && text.startsWith(`${label} `) ? text.slice(label.length + 1) : text;
+      return { text, check: isCheck, kind, label, detail, locators: ir.locators(s).map((loc) => ir.describe_locator(loc)) };
+    });
+  } else {
+    view.request = {};
+    for (const k of ['method', 'path', 'headers', 'params', 'json', 'form']) {
+      if (caseObj[k] !== undefined && caseObj[k] !== null) view.request[k] = caseObj[k];
+    }
+    view.assertions = caseObj.assertions;
+    view.extract = caseObj.extensions?.extract || {};
+    view.traffic = caseObj.extensions?.traffic || 'business';
+  }
+  return view;
+}
+
+export async function demoSite(port = 8790) {
+  let ticketDesk;
+  try {
+    ticketDesk = await import(pathToFileURL(join(paths.SKILL, 'examples', 'ticket-desk', 'server.mjs')).href);
+  } catch (error) {
+    runtimeLog.error('app', 'demo_site.import_failed', { exc: error });
+    throw error;
+  }
+  try {
+    return await ticketDesk.makeServer(port);
+  } catch (error) {
+    if (error?.code === 'EADDRINUSE' || error?.code === 'EACCES') {
+      runtimeLog.warn('app', 'demo_site.port_busy', { port, err: error.message });
+      return null;
+    }
+    runtimeLog.error('app', 'demo_site.start_failed', { port, exc: error });
+    throw error;
+  }
+}
+
+function warmMetrics() {
+  try {
+    metrics.runs(new metrics.Scope());
+    metrics.summary(new metrics.Scope());
+  } catch (error) {
+    runtimeLog.warn('app', 'metrics.warmup_failed', { exc: error });
+  }
+}
+
+function httpOrigin(value) {
+  if (!value || /\s/.test(value)) return null;
+  let parsed;
+  try { parsed = new URL(value); } catch { return null; }
+  const scheme = parsed.protocol.replace(/:$/, '');
+  if (scheme !== 'http' && scheme !== 'https') return null;
+  if (!parsed.hostname || parsed.username || parsed.password) return null;
+  if (parsed.pathname !== '/' || parsed.search || parsed.hash) return null;
+  // Ensure original URL had no explicit trailing path after authority.
+  const withoutScheme = value.slice(scheme.length + 3);
+  if (withoutScheme.includes('/') || withoutScheme.includes('?') || withoutScheme.includes('#')) return null;
+  const hostname = parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']')
+    ? parsed.hostname.slice(1, -1)
+    : parsed.hostname;
+  const port = parsed.port ? Number.parseInt(parsed.port, 10) : (scheme === 'https' ? 443 : 80);
+  return `${scheme}:${hostname}:${port}`;
+}
+
+function originHost(originKey) {
+  return originKey.slice(originKey.indexOf(':') + 1, originKey.lastIndexOf(':'));
+}
+
+function identityHeader(request, name) {
+  const encoded = request.headers.get(`${name}-b64`);
+  if (encoded === null || encoded === undefined) return request.headers.get(name);
+  if (!BASE64_URL.test(encoded) || encoded.replace(/=+$/, '').length % 4 === 1) {
+    throw new Error('会话标识的 Base64 UTF-8 编码无效');
+  }
+  const buf = Buffer.from(encoded, 'base64');
+  if (buf.toString('base64url') !== encoded.replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '')) {
+    throw new Error('会话标识的 Base64 UTF-8 编码无效');
+  }
+  try {
+    return UTF8_DECODER.decode(buf);
+  } catch {
+    throw new Error('会话标识的 Base64 UTF-8 编码无效');
+  }
+}
+
+function logHttp(method, path, status, started, { errorCode = null, errorMsg = null, exc = null } = {}) {
+  const ms = runtimeLog.elapsedMs(started);
+  const req = `${method} ${path}`;
+  if (exc !== null || status >= 500) {
+    runtimeLog.error('http', 'http.5xx', { exc, req, status, ms, code: errorCode, err: errorMsg });
+    return;
+  }
+  if (status >= 400 && status < 500) {
+    if (status === 404 && !path.startsWith('/api/')) return;
+    runtimeLog.warn('http', 'http.4xx', { req, status, ms, code: errorCode, err: errorMsg });
+    return;
+  }
+  if (ms >= 2000 && path !== '/api/events' && path !== '/api/bridge' && path !== '/api/browser/raw' && !path.endsWith('/download')) {
+    runtimeLog.warn('http', 'http.slow', { req, status, ms });
+  }
+}
+
+function makeRequestGuardMiddleware(dashboard, port) {
+  return async (request, next) => {
+    const started = performance.now();
+    const authority = request.headers.get('host', '');
+    const requestOrigin = httpOrigin(`${request.url.scheme}://${authority}`);
+    if (requestOrigin === null) return new JSONResponse({ detail: '请求地址无效' }, { status_code: 400 });
+    const role = dashboard.state.role;
+    const reqHost = originHost(requestOrigin);
+    const reqPath = request.url.path;
+    if (role === 'dev' && !LOCAL_HOSTS.has(reqHost)) {
+      return new JSONResponse({ detail: '仅允许本机访问' }, { status_code: 403 });
+    }
+    const trimmedPath = reqPath.replace(/\/+$/, '');
+    if (role === 'center' && (trimmedPath === '/api/bridge' || trimmedPath === '/api/browser/raw')
+        && (!LOCAL_HOSTS.has(reqHost) || !request.client || !LOCAL_HOSTS.has(request.client.host))) {
+      return new JSONResponse({ detail: '代为执行功能仅允许本机调用' }, { status_code: 403 });
+    }
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method)) {
+      const origin = request.headers.get('origin');
+      const allowed = role === 'center'
+        ? new Set([requestOrigin])
+        : new Set([...LOCAL_HOSTS].map((h) => `http:${h}:${port}`));
+      if ((origin && !allowed.has(httpOrigin(origin))) || request.headers.get('sec-fetch-site') === 'cross-site') {
+        return new JSONResponse({ detail: '拒绝跨站请求' }, { status_code: 403 });
+      }
+    }
+    let sessionId;
+    try {
+      sessionId = identityHeader(request, 'x-autoskill-session');
+      identityHeader(request, 'x-autoskill-host-session');
+    } catch (error) {
+      return new JSONResponse({ detail: error.message, code: 'validation_error' }, { status_code: 400 });
+    }
+
+    let response;
+    try {
+      response = await taskContext.withSession(sessionId ?? null, () => next());
+    } catch (error) {
+      logHttp(request.method, reqPath, 500, started, {
+        errorCode: request.state.error_code ?? null,
+        errorMsg: request.state.error_msg ?? null,
+        exc: error,
+      });
+      throw error;
+    }
+
+    if (reqPath.startsWith('/api/') && response) {
+      for (const existing of Object.keys(response.headers)) {
+        if (existing.toLowerCase() === 'cache-control') delete response.headers[existing];
+      }
+      response.headers['Cache-Control'] = 'no-store';
+    }
+
+    logHttp(request.method, reqPath, response?.status_code ?? 200, started, {
+      errorCode: request.state.error_code ?? null,
+      errorMsg: request.state.error_msg ?? null,
+    });
+    return response;
+  };
+}
+
+function rawBrowserLaunch(headed, insecureTls = false) {
+  const useHeaded = headed === null || headed === undefined ? browserConfig.headed() : headed;
+  const launch = agent.launchArgs([], null, insecureTls, browserConfig.chrome());
+  const filtered = [];
+  for (let index = 0; index < launch.length; index += 1) {
+    const item = launch[index];
+    if (item === '--headed') continue;
+    if (item === '--args' && index + 1 < launch.length) {
+      const rawArgs = launch[index + 1].split(/\r?\n/).filter((line) => line && line !== '--start-maximized');
+      if (useHeaded) rawArgs.push('--start-maximized');
+      filtered.push('--args', rawArgs.join('\n'));
+      index += 1;
+      continue;
+    }
+    filtered.push(item);
+  }
+  if (useHeaded) filtered.unshift('--headed');
+  return filtered;
+}
+
+const browserModeFile = (browserSession) => join(paths.browserControl(), `${browserSession}.mode.json`);
+
+function readBrowserMode(browserSession) {
+  try {
+    const data = JSON.parse(readFileSync(browserModeFile(browserSession), 'utf8'));
+    return isRecord(data) ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+function clearBrowserMode(browserSession) {
+  try { unlinkSync(browserModeFile(browserSession)); } catch { /* Ignore missing file. */ }
+}
+
+function writeBrowserMode(browserSession, pid, headed, insecureTls, viewport1080 = false) {
+  if (pid === null || pid === undefined) {
+    clearBrowserMode(browserSession);
+    return;
+  }
+  try {
+    mkdirSync(paths.browserControl(), { recursive: true });
+    writeFileSync(
+      browserModeFile(browserSession),
+      JSON.stringify({ pid, headed: Boolean(headed), insecure_tls: Boolean(insecureTls), viewport_1080: Boolean(viewport1080) }),
+      'utf8',
+    );
+  } catch {
+    // Ignore mode persistence errors.
+  }
+}
+
+const RAW_LAUNCH_COMMANDS = new Set(['open', 'navigate', 'goto', 'close', 'tab', 'connect']);
+const rawBrowserQueues = new Map();
+
+async function withRawBrowserQueue(browserSession, work) {
+  const prev = rawBrowserQueues.get(browserSession) || Promise.resolve();
+  let release;
+  const next = new Promise((res) => { release = res; });
+  const tail = prev.catch(() => { /* ignore previous error */ }).then(() => next);
+  rawBrowserQueues.set(browserSession, tail);
+  await prev.catch(() => { /* ignore previous error */ });
+  try {
+    return await work();
+  } finally {
+    release();
+    if (rawBrowserQueues.get(browserSession) === tail) rawBrowserQueues.delete(browserSession);
+  }
+}
+
+function needsBrowserRestart(existingPid, mode, insecureTls) {
+  if (!existingPid) return false;
+  if (!mode || mode.pid !== existingPid) return Boolean(insecureTls);
+  return Boolean(insecureTls && !mode.insecure_tls);
+}
+
+function projectWantsInsecureTls(args, projectId) {
+  if (projectId) {
+    const config = projects.config(projectId);
+    const target = ['open', 'navigate', 'goto'].includes(args[0]) && args.length > 1 ? args[1] : null;
+    return ir.ignore_https_errors(projects.with_environment(config, projects.environment_of(config)), target);
+  }
+  if (!['open', 'navigate', 'goto'].includes(args[0]) || args.length < 2) return false;
+  if (!/^https?:\/\//i.test(args[1])) return false;
+  const origin = ir.origin_of(args[1]);
+  for (const project of projects.listProjects()) {
+    const allowed = [project.base_url, ...(project.allowed_origins || [])];
+    if (allowed.includes(origin)) return ir.ignore_https_errors(projects.config(project.id), args[1]);
+  }
+  return ir.ignore_https_errors({}, args[1]);
+}
+
+function evalResult(value) {
+  return isRecord(value) ? value.result : value;
+}
+
+function browserErrorResponse(error, { code = 'browser_error' } = {}) {
+  let text = String(error?.message || error);
+  let outCode = code;
+  if (text.startsWith('Unknown command:')) {
+    text += '；使用 open/navigate、snapshot -i/-c、click、fill、press、assert、wait、eval、get url、tab list；不要猜命令。';
+  } else if (text.includes('Unknown ref')) {
+    outCode = 'stale_ref';
+    text += '；先 snapshot -i 更新引用并检查弹窗，保持原会话，不关闭重开浏览器。';
+  } else if (text.includes('covered by')) {
+    text += '；先 snapshot -i 更新引用并检查弹窗，保持原会话，不关闭重开浏览器。';
+  } else if (text.includes('Illegal return statement')) {
+    text += '；eval --stdin 传完整表达式，多语句使用 (() => { ... })()。';
+  }
+  return new JSONResponse({ ok: false, code: outCode, error: text, detail: text }, { status_code: 400 });
+}
+
+function solveCaptchaIsolated(pngBytes, timeout = 20.0) {
+  const runTimeoutMs = Math.max(1000, Math.min(Number(timeout), 20.0) * 1000);
+  mkdirSync(paths.localPath(), { recursive: true });
+  const folder = mkdtempSync(join(paths.localPath(), 'captcha-'));
+  const tmpPng = join(folder, 'captcha.png');
+  writeFileSync(tmpPng, pngBytes);
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(process.execPath, [MAIN_MJS, 'captcha', tmpPng], {
+      env: paths.childEnv({ AUTOSKILL_BRIDGE: 'off' }),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+    }, runTimeoutMs);
+    timer.unref();
+    child.once('error', (err) => {
+      clearTimeout(timer);
+      rmSync(folder, { recursive: true, force: true });
+      rejectPromise(err);
+    });
+    child.once('close', (code) => {
+      clearTimeout(timer);
+      rmSync(folder, { recursive: true, force: true });
+      if (timedOut) {
+        rejectPromise(new Error('验证码识别超时'));
+        return;
+      }
+      const trimmedOut = stdout.trim();
+      const trimmedErr = stderr.trim();
+      let parsed = null;
+      if (trimmedOut) {
+        try { parsed = JSON.parse(trimmedOut); } catch { parsed = null; }
+      }
+      if (isRecord(parsed)) {
+        if (code === 0 && typeof parsed.text === 'string' && parsed.text.trim()) {
+          resolvePromise(parsed.text.trim());
+          return;
+        }
+        if (parsed.error) {
+          rejectPromise(new Error(String(parsed.error)));
+          return;
+        }
+      }
+      if (code === 0 && trimmedOut) {
+        const line = trimmedOut.split(/\r?\n/).pop().trim();
+        if (line) {
+          resolvePromise(line);
+          return;
+        }
+      }
+      rejectPromise(new Error((trimmedErr || trimmedOut || `验证码识别失败（退出码 ${code}）`).slice(0, 300)));
+    });
+  });
+}
+
+function decodeDataUrlPng(value) {
+  if (typeof value === 'string' && value.startsWith('data:image/') && value.includes(',')) {
+    try { return Buffer.from(value.split(',', 2)[1], 'base64'); } catch { return Buffer.alloc(0); }
+  }
+  return Buffer.alloc(0);
+}
+
+function looksLikeCssSelector(target) {
+  if (!target || target.startsWith('@')) return false;
+  return /[#.[\]>:+~=\s]/.test(target) || target.toLowerCase() === 'img' || target.toLowerCase() === 'canvas';
+}
+
+async function screenshotCaptchaTarget(browserSession, target, timeout) {
+  mkdirSync(paths.localPath(), { recursive: true });
+  const folder = mkdtempSync(join(paths.localPath(), 'captcha-shot-'));
+  const tmpPng = join(folder, 'captcha.png');
+  try {
+    try {
+      await agent.callAsync(browserSession, ['screenshot', target, tmpPng], { timeout });
+    } catch (error) {
+      if (!(error instanceof agent.AgentError)) throw error;
+    }
+    if (isFile(tmpPng)) return readFileSync(tmpPng);
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+  return Buffer.alloc(0);
+}
+
+async function captureExplicitCssCaptcha(browserSession, selector, timeout) {
+  const inspectJs = `(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) return JSON.stringify({kind: 'missing'});
+    const tag = (el.tagName || '').toUpperCase();
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return JSON.stringify({kind: 'input'});
+    if (tag !== 'IMG' && tag !== 'CANVAS') return JSON.stringify({kind: 'other'});
+    try {
+      if (tag === 'CANVAS') return JSON.stringify({kind: 'image', dataUrl: el.toDataURL('image/png')});
+      const w = el.naturalWidth || el.width || el.clientWidth;
+      const h = el.naturalHeight || el.height || el.clientHeight;
+      if (!w || !h) return JSON.stringify({kind: 'empty'});
+      const c = document.createElement('canvas');
+      c.width = w; c.height = h;
+      c.getContext('2d').drawImage(el, 0, 0, w, h);
+      return JSON.stringify({kind: 'image', dataUrl: c.toDataURL('image/png')});
+    } catch (_e) { return JSON.stringify({kind: 'tainted'}); }
+  })()`;
+  let raw;
+  try {
+    raw = evalResult(await agent.callAsync(browserSession, ['eval', '--stdin'], { stdinText: inspectJs, timeout }));
+  } catch (error) {
+    if (error instanceof agent.AgentError) return [Buffer.alloc(0), false];
+    throw error;
+  }
+  if (typeof raw === 'string' && raw.startsWith('data:image/')) return [decodeDataUrlPng(raw), false];
+  let info = {};
+  if (typeof raw === 'string' && raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (isRecord(parsed)) info = parsed;
+    } catch { info = {}; }
+  } else if (isRecord(raw)) {
+    info = raw;
+  }
+  if (info.kind === 'input') return [Buffer.alloc(0), true];
+  if (info.kind === 'image') {
+    const png = decodeDataUrlPng(info.dataUrl);
+    if (png.length) return [png, false];
+  }
+  if (info.kind === 'tainted') return [await screenshotCaptchaTarget(browserSession, selector, timeout), false];
+  return [Buffer.alloc(0), false];
+}
+
+const CAPTCHA_DISCOVER_JS = `(() => {
+  const kw = /captcha|验证码|code|verify|kaptcha|checkcode|vcode|yzm|authcode|imgcode/i;
+  const esc = (s) => (window.CSS && CSS.escape) ? CSS.escape(s) : String(s).replace(/([^a-zA-Z0-9_-])/g, '\\\\$1');
+  const cssPath = (el) => {
+    if (!el || el.nodeType !== 1) return '';
+    if (el.id && document.querySelectorAll('#' + esc(el.id)).length === 1) return '#' + esc(el.id);
+    const parts = [];
+    let cur = el;
+    while (cur && cur.nodeType === 1 && cur !== document.body && parts.length < 6) {
+      if (cur.id && document.querySelectorAll('#' + esc(cur.id)).length === 1) { parts.unshift('#' + esc(cur.id)); break; }
+      const tag = cur.tagName.toLowerCase();
+      let idx = 1;
+      let sib = cur.previousElementSibling;
+      while (sib) { if (sib.tagName === cur.tagName) idx += 1; sib = sib.previousElementSibling; }
+      parts.unshift(tag + ':nth-of-type(' + idx + ')');
+      cur = cur.parentElement;
+    }
+    const sel = parts.join(' > ');
+    try { return (sel && document.querySelector(sel) === el) ? sel : ''; } catch (_e) { return ''; }
+  };
+  const isVisible = (el, minW, minH, maxW, maxH) => {
+    const r = el.getBoundingClientRect();
+    if (!r || r.width < minW || r.height < minH || r.width > maxW || r.height > maxH) return false;
+    const st = window.getComputedStyle(el);
+    if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) return false;
+    if (el.tagName === 'IMG' && (!el.complete || el.naturalWidth === 0)) return false;
+    return true;
+  };
+  let captchaInput = null;
+  for (const inp of document.querySelectorAll('input')) {
+    const t = (inp.type || 'text').toLowerCase();
+    if (['hidden', 'submit', 'button', 'checkbox', 'radio', 'password', 'file'].includes(t)) continue;
+    if (!isVisible(inp, 30, 14, 600, 120)) continue;
+    const labelText = inp.id ? ((document.querySelector('label[for="' + esc(inp.id) + '"]') || {}).textContent || '') : '';
+    const text = [inp.placeholder, inp.name, inp.id, inp.className, inp.getAttribute('aria-label'), labelText].join(' ');
+    if (kw.test(text)) { captchaInput = inp; break; }
+  }
+  const nearSet = new Set();
+  if (captchaInput) {
+    let box = captchaInput.parentElement;
+    for (let depth = 0; box && depth < 4; depth += 1, box = box.parentElement) {
+      for (const el of box.querySelectorAll('img, canvas')) nearSet.add(el);
+      if (nearSet.size > 0) break;
+    }
+  }
+  let best = null;
+  let bestScore = 0;
+  for (const el of document.querySelectorAll('img, canvas')) {
+    if (!isVisible(el, 20, 12, 600, 250)) continue;
+    const r = el.getBoundingClientRect();
+    const src = el.tagName === 'IMG' ? (el.getAttribute('src') || '') : '';
+    const hay = [el.alt, el.title, el.className, el.id, el.getAttribute('name'), el.getAttribute('aria-label'), src].join(' ');
+    let score = 0;
+    if (kw.test(hay)) score += 100;
+    if (nearSet.has(el)) score += 80;
+    if (el.tagName === 'CANVAS') score += 40;
+    if (el.tagName === 'IMG' && /^(data:image\\/|blob:)/i.test(src)) score += 35;
+    const ratio = r.width / Math.max(1, r.height);
+    if (ratio >= 1.2 && ratio <= 6.0 && r.width <= 320 && r.height <= 120) score += 20;
+    if (score > bestScore) { bestScore = score; best = el; }
+  }
+  const inputSelector = captchaInput ? cssPath(captchaInput) : '';
+  if (!best || bestScore < 35) return JSON.stringify({found: false, inputSelector});
+  let dataUrl = '';
+  let tainted = false;
+  try {
+    if (best.tagName === 'CANVAS') {
+      dataUrl = best.toDataURL('image/png');
+    } else {
+      const r = best.getBoundingClientRect();
+      const w = best.naturalWidth || best.width || Math.round(r.width);
+      const h = best.naturalHeight || best.height || Math.round(r.height);
+      if (w > 0 && h > 0) {
+        const c = document.createElement('canvas');
+        c.width = w; c.height = h;
+        c.getContext('2d').drawImage(best, 0, 0, w, h);
+        dataUrl = c.toDataURL('image/png');
+      }
+    }
+  } catch (_e) {
+    tainted = true;
+  }
+  return JSON.stringify({found: true, dataUrl, tainted, selector: cssPath(best), inputSelector});
+})()`;
+
+async function autoDiscoverCaptcha(browserSession, timeout) {
+  const raw = evalResult(await agent.callAsync(browserSession, ['eval', '--stdin'], { stdinText: CAPTCHA_DISCOVER_JS, timeout }));
+  if (typeof raw === 'string' && raw.startsWith('data:image/')) return [decodeDataUrlPng(raw), '', ''];
+  let info = {};
+  if (typeof raw === 'string' && raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (isRecord(parsed)) info = parsed;
+    } catch { info = {}; }
+  } else if (isRecord(raw)) {
+    info = raw;
+  }
+  const inputSelector = String(info.inputSelector || '');
+  const imgSelector = String(info.selector || '');
+  if (!info.found) return [Buffer.alloc(0), inputSelector, ''];
+  let pngBytes = decodeDataUrlPng(info.dataUrl);
+  if (!pngBytes.length && imgSelector) {
+    pngBytes = await screenshotCaptchaTarget(browserSession, imgSelector, timeout);
+  }
+  return [pngBytes, inputSelector, imgSelector];
+}
+
+async function captureCaptchaImage(browserSession, imgTarget, inputTarget, timeout) {
+  const useAuto = !imgTarget || imgTarget.toLowerCase() === 'auto' || (Boolean(inputTarget) && imgTarget === inputTarget);
+  let fallbackTarget = '';
+  if (!useAuto) {
+    if (imgTarget.startsWith('@')) fallbackTarget = imgTarget;
+    else if (looksLikeCssSelector(imgTarget)) {
+      const [pngBytes, isInput] = await captureExplicitCssCaptcha(browserSession, imgTarget, timeout);
+      if (pngBytes.length) return [pngBytes, '', imgTarget];
+      if (!isInput) fallbackTarget = imgTarget;
+    }
+  }
+  let pngBytes = Buffer.alloc(0);
+  let autoInput = '';
+  let discoveredImg = '';
+  try {
+    [pngBytes, autoInput, discoveredImg] = await autoDiscoverCaptcha(browserSession, timeout);
+  } catch (error) {
+    if (!(error instanceof agent.AgentError) || !fallbackTarget) throw error;
+  }
+  if (!pngBytes.length && fallbackTarget) {
+    pngBytes = await screenshotCaptchaTarget(browserSession, fallbackTarget, timeout);
+    discoveredImg = fallbackTarget;
+  }
+  return [pngBytes, autoInput, discoveredImg];
+}
+
+function toAgentSelector(token) {
+  if (token.startsWith('testid=')) return `[data-testid=${JSON.stringify(token.slice(7))}]`;
+  if (token.startsWith('css=')) return token.slice(4);
+  return token;
+}
+
+async function rawBrowserCaptcha(browserSession, args, timeout, { draft, preStartUrl = '', ...draftMeta } = {}) {
+  if (![1, 2, 3].includes(args.length)) {
+    throw new Error('captcha 命令格式：["captcha"]、["captcha", "<图片目标|auto>"] 或 ["captcha", "<图片目标|auto>", "<输入框目标>"]');
+  }
+  const imgTarget = (args.length >= 2 ? args[1].trim() : '').replace(/^e(\d+)$/, '@e$1');
+  const inputTarget = (args.length === 3 ? args[2].trim() : '').replace(/^e(\d+)$/, '@e$1');
+  const stepTimeout = Math.min(timeout, 15.0);
+  const recCtx = { project_id: draftMeta.projectId || draft?.project_id || 'default', refs: draft?.refs || {}, context: draft?.context || [] };
+  let explicitImgLocs = null;
+  let explicitInputLocs = null;
+  try {
+    if (imgTarget && imgTarget.toLowerCase() !== 'auto' && imgTarget !== inputTarget) {
+      explicitImgLocs = (await resolveTarget(recCtx, imgTarget, true, { browserSession, useAsync: true })).locators;
+    }
+    if (inputTarget) {
+      explicitInputLocs = (await resolveTarget(recCtx, inputTarget, true, { browserSession, useAsync: true })).locators;
+    }
+  } catch (error) {
+    if (error instanceof RecordError) {
+      return new JSONResponse({ ok: false, code: error.code || 'validation_error', error: error.message, detail: error.message }, { status_code: 400 });
+    }
+    if (error instanceof agent.AgentError) return browserErrorResponse(error);
+    throw error;
+  }
+  let pngBytes;
+  let autoInput;
+  let discoveredImg;
+  try {
+    [pngBytes, autoInput, discoveredImg] = await captureCaptchaImage(browserSession, imgTarget, inputTarget, stepTimeout);
+  } catch (error) {
+    if (error instanceof agent.AgentError) return browserErrorResponse(error);
+    throw error;
+  }
+  if (!pngBytes.length) {
+    const message = `未能截取验证码图片：${imgTarget || 'auto'}`;
+    browserDraft.recordBlocker(browserSession, { category: 'captcha_failed', reason: message }, draftMeta);
+    return new JSONResponse({ ok: false, code: 'browser_error', error: message, detail: message }, { status_code: 400 });
+  }
+  let recognized;
+  try {
+    recognized = await solveCaptchaIsolated(pngBytes, timeout);
+  } catch (error) {
+    const message = String(error?.message || error);
+    browserDraft.recordBlocker(browserSession, { category: 'captcha_failed', reason: message }, draftMeta);
+    throw error;
+  }
+  const fillTarget = args.length === 3 ? inputTarget : (args.length === 1 ? autoInput : '');
+  if (fillTarget) {
+    try {
+      await agent.callAsync(browserSession, ['fill', toAgentSelector(fillTarget), recognized], { timeout: stepTimeout });
+    } catch (error) {
+      if (error instanceof agent.AgentError) return browserErrorResponse(error);
+      throw error;
+    }
+    const inputLocs = explicitInputLocs
+      ?? (await resolveTarget(recCtx, fillTarget, true, { browserSession, useAsync: true }).then((f) => f.locators).catch(() => [{ by: 'css', value: fillTarget }]));
+    const imageLocs = explicitImgLocs
+      ?? (discoveredImg
+        ? await resolveTarget(recCtx, discoveredImg, true, { browserSession, useAsync: true }).then((f) => f.locators).catch(() => [{ by: 'css', value: discoveredImg }])
+        : null);
+    if (inputLocs?.length && imageLocs?.length) {
+      browserDraft.recordRawStep(browserSession, ['captcha'], {
+        locators: inputLocs,
+        imageLocators: imageLocs,
+        startUrl: preStartUrl,
+        ...draftMeta,
+      });
+    }
+  }
+  const updated = browserDraft.readDraft(browserSession);
+  const gateInfo = browserDraft.gateOfDraft(updated);
+  const data = { text: recognized, ...(fillTarget ? { filled: fillTarget } : {}) };
+  return updated.write_ops > 0 && updated.steps.length > 0
+    ? { ok: true, data, draft_steps: updated.steps.length, gate: gateInfo.gate, can_stop: gateInfo.can_stop }
+    : { ok: true, data };
+}
+
+function originOfParts(url) {
+  const raw = String(url || '').trim();
+  if (!/^https?:\/\//i.test(raw)) return ['', ''];
+  try {
+    const parsed = new URL(raw);
+    const host = parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']')
+      ? parsed.hostname.slice(1, -1)
+      : parsed.hostname;
+    return [parsed.origin, host];
+  } catch {
+    return ['', ''];
+  }
+}
+
+async function captureOriginState(browserSession, timeout) {
+  const rawUrl = await agent.callAsync(browserSession, ['get', 'url'], { timeout });
+  const fromUrl = isRecord(rawUrl) ? (rawUrl.url || '') : (typeof rawUrl === 'string' ? rawUrl : '');
+  const [fromOrigin] = originOfParts(fromUrl);
+  const storageExpr = 'JSON.stringify({local: Object.fromEntries(Object.entries(localStorage)), session: Object.fromEntries(Object.entries(sessionStorage))})';
+  const rawStorage = evalResult(await agent.callAsync(browserSession, ['eval', storageExpr], { timeout }));
+  const parsedStorage = typeof rawStorage === 'string' && rawStorage ? JSON.parse(rawStorage) : {};
+  const localA = isRecord(parsedStorage?.local) ? parsedStorage.local : {};
+  const sessionA = isRecord(parsedStorage?.session) ? parsedStorage.session : {};
+  let rawState = { cookies: [], origins: [] };
+  mkdirSync(paths.localPath(), { recursive: true });
+  const folder = mkdtempSync(join(paths.localPath(), 'auth-state-'));
+  try {
+    const tmpState = join(folder, 'state.json');
+    await agent.callAsync(browserSession, ['state', 'save', tmpState], { timeout });
+    if (isFile(tmpState)) {
+      const loaded = JSON.parse(readFileSync(tmpState, 'utf8'));
+      if (isRecord(loaded)) rawState = loaded;
+    }
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+  if (fromOrigin && Object.keys(localA).length) {
+    if (!Array.isArray(rawState.origins)) rawState.origins = [];
+    const existingA = rawState.origins.find((o) => isRecord(o) && o.origin === fromOrigin);
+    if (!existingA) {
+      rawState.origins.push({
+        origin: fromOrigin,
+        localStorage: Object.entries(localA).map(([k, v]) => ({ name: String(k), value: String(v) })),
+      });
+    } else {
+      if (!Array.isArray(existingA.localStorage)) existingA.localStorage = [];
+      const seen = new Set(existingA.localStorage.filter(isRecord).map((i) => i.name));
+      for (const [k, v] of Object.entries(localA)) {
+        if (!seen.has(String(k))) existingA.localStorage.push({ name: String(k), value: String(v) });
+      }
+    }
+  }
+  return [fromOrigin, rawState, sessionA];
+}
+
+async function injectCdpCookies(browserSession, cookies, timeout) {
+  if (!cookies.length) return;
+  const cdpInfo = (await agent.callAsync(browserSession, ['get', 'cdp-url'], { timeout })) || {};
+  const cdpUrl = isRecord(cdpInfo) ? cdpInfo.cdpUrl : null;
+  if (!cdpUrl) return;
+  const browser = await chromium.connectOverCDP(cdpUrl);
+  try {
+    const contexts = browser.contexts();
+    if (contexts.length > 0) await contexts[0].addCookies(cookies);
+  } finally {
+    await browser.close();
+  }
+}
+
+function originLocalStorage(state, origin) {
+  const result = {};
+  for (const entry of state.origins || []) {
+    if (isRecord(entry) && entry.origin === origin) {
+      for (const item of entry.localStorage || []) {
+        if (isRecord(item) && typeof item.name === 'string') result[item.name] = String(item.value ?? '');
+      }
+    }
+  }
+  return result;
+}
+
+async function rawBrowserAuthTransfer(browserSession, args, timeout, { projectId = null, ...draftMeta } = {}) {
+  if (args.length !== 2) throw new Error('auth-transfer 命令格式：["auth-transfer", "<目标地址B>"]');
+  const targetUrl = args[1].trim();
+  const [targetOrigin, targetHost] = originOfParts(targetUrl);
+  if (!targetOrigin) throw new Error('auth-transfer 目标地址必须以 http:// 或 https:// 开头');
+  let fromOrigin;
+  let targetCookies;
+  let targetLocal;
+  let targetSession;
+  let finalUrl;
+  let finalTitle;
+  try {
+    let rawState;
+    let sessionA;
+    [fromOrigin, rawState, sessionA] = await captureOriginState(browserSession, timeout);
+    const clonedState = sessions.cloneStateForOrigin(rawState, targetUrl, { sessionStorage: sessionA });
+    targetCookies = (clonedState.cookies || []).filter(
+      (c) => isRecord(c) && String(c.domain || '').replace(/^\./, '').toLowerCase() === targetHost.toLowerCase(),
+    );
+    await injectCdpCookies(browserSession, targetCookies, timeout);
+    await agent.callAsync(browserSession, ['open', targetUrl], { timeout });
+    targetLocal = originLocalStorage(clonedState, targetOrigin);
+    targetSession = clonedState._session_storage?.[targetOrigin] || {};
+    if (Object.keys(targetLocal).length || Object.keys(targetSession).length) {
+      const injectScript = `(() => {
+        const ls = ${JSON.stringify(targetLocal)};
+        const ss = ${JSON.stringify(targetSession)};
+        for (const [k, v] of Object.entries(ls)) window.localStorage.setItem(k, String(v));
+        for (const [k, v] of Object.entries(ss)) window.sessionStorage.setItem(k, String(v));
+        return true;
+      })()`;
+      await agent.callAsync(browserSession, ['eval', '--stdin'], { stdinText: injectScript, timeout });
+    }
+    await agent.callAsync(browserSession, ['reload'], { timeout });
+    const finalUrlRaw = await agent.callAsync(browserSession, ['get', 'url'], { check: false, timeout: 15 });
+    const finalTitleRaw = await agent.callAsync(browserSession, ['get', 'title'], { check: false, timeout: 15 });
+    finalUrl = isRecord(finalUrlRaw) ? (finalUrlRaw.url || targetUrl) : (typeof finalUrlRaw === 'string' && finalUrlRaw ? finalUrlRaw : targetUrl);
+    finalTitle = isRecord(finalTitleRaw) ? (finalTitleRaw.title || '') : (typeof finalTitleRaw === 'string' ? finalTitleRaw : '');
+    if (projectId) sessions.save(projectId, { ui: clonedState });
+    browserDraft.recordRawStep(browserSession, ['goto', finalUrl || targetUrl], { projectId: projectId || '', ...draftMeta });
+  } catch (error) {
+    if (error instanceof agent.AgentError) return browserErrorResponse(error);
+    throw error;
+  }
+  return {
+    ok: true,
+    data: {
+      from_origin: fromOrigin,
+      to_origin: targetOrigin,
+      url: finalUrl,
+      requested_url: targetUrl,
+      target_reached: finalUrl.replace(/\/+$/, '') === targetUrl.replace(/\/+$/, ''),
+      next: '用 snapshot -c 核对目标业务页和权限；注入完成不代表登录成功，不反复注入或重开浏览器。',
+      title: finalTitle,
+      cookies_copied: targetCookies.length,
+      local_storage_keys: Object.keys(targetLocal).sort(),
+      session_storage_keys: Object.keys(targetSession).sort(),
+    },
+  };
+}
+
+function rawScreenshotArgs(args) {
+  if (args[0] !== 'screenshot') return args;
+  if (args.length > 2 && args.slice(1, 3).every((item) => /^-?\d+(?:\.\d+)?$/.test(item))) {
+    throw new Error('screenshot 不接受坐标裁剪；看页面用 snapshot -i/-c，验证码用 ["captcha", "auto", "<输入框@ref>"]，截图留证用 ["screenshot", "<路径>"]');
+  }
+  const [opts, pos] = screenshots.arguments(args.slice(1));
+  const [sel] = screenshots.target(pos);
+  if (sel && opts.some((o) => o === '--full' || o === '-f')) throw new Error('整页截图不能同时指定元素选择器');
+  if (sel && opts.includes('--annotate')) throw new Error('元素截图不支持同时使用 --annotate；标注截图请省略元素选择器');
+  if (sel?.startsWith('css=')) {
+    const stripped = sel.slice(4).trim();
+    if (!stripped) throw new Error('截图需要非空元素选择器');
+    if (pos.length === 1 && screenshots.target([stripped])[0] === null) {
+      throw new Error('此选择器类似文件名，请显式提供截图输出路径');
+    }
+    const idx = args.indexOf(sel);
+    return [...args.slice(0, idx), stripped, ...args.slice(idx + 1)];
+  }
+  return args;
+}
+
+function parseBrowserRawRequest(body, request) {
+  const isTrusted = request.headers.get('x-autoskill-bridge') === '1' || request.headers.get('x-autoskill-host') === 'dsh';
+  if (!isTrusted || request.headers.get('origin')) {
+    throw new HttpException(403, '只接受本地受信任宿主或命令行的请求');
+  }
+  if (!isRecord(body)) throw new Error('请求体必须是 JSON 对象');
+  let args = body.args;
+  if (!Array.isArray(args) || !args.length || !args.every((a) => typeof a === 'string') || !args[0]) {
+    throw new Error('args 必须是非空字符串数组');
+  }
+  args = rawScreenshotArgs(args);
+  const rawInsecure = body.insecure_tls ?? false;
+  if (typeof rawInsecure !== 'boolean') throw new Error('insecure_tls 必须是布尔值');
+  let insecureTls = rawInsecure;
+  if (args.includes('--ignore-https-errors')) {
+    insecureTls = true;
+    args = args.filter((a) => a !== '--ignore-https-errors');
+    if (!args.length || !args[0]) throw new Error('args 必须是非空字符串数组');
+  }
+  if (RAW_DENIED.has(args[0]) || args.some((a) => RAW_DENIED_FLAGS.has(a.split('=', 1)[0]))) {
+    throw new Error(`不允许通过 raw 接口执行 ${args[0]} 或受限参数`);
+  }
+  const rawSession = body.session;
+  let browserSession;
+  if (rawSession === null || rawSession === undefined) browserSession = sessionNameFallback();
+  else if (typeof rawSession === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(rawSession)) browserSession = rawSession;
+  else throw new Error('session 名称无效');
+  const stdinText = body.stdin ?? null;
+  if (stdinText !== null && typeof stdinText !== 'string') throw new Error('stdin 必须是字符串');
+  const headed = body.headed ?? null;
+  if (headed !== null && typeof headed !== 'boolean') throw new Error('headed 必须是布尔值');
+  const rawProjectId = body.project_id ?? null;
+  if (rawProjectId !== null && (typeof rawProjectId !== 'string' || !rawProjectId.trim())) {
+    throw new Error('project_id 必须是非空字符串');
+  }
+  const projectId = typeof rawProjectId === 'string' ? rawProjectId.trim() : null;
+  const rawTimeout = body.timeout ?? 60.0;
+  if (typeof rawTimeout === 'boolean' || typeof rawTimeout !== 'number' || !Number.isFinite(rawTimeout) || rawTimeout <= 0) {
+    throw new Error('timeout 必须是正数');
+  }
+  return [args, browserSession, stdinText, headed, insecureTls, projectId, Math.min(120.0, rawTimeout)];
+}
+
+async function validateRawScreenshotTarget(browserSession, args, { launch, timeout }) {
+  if (args[0] !== 'screenshot') return;
+  const [, positional] = screenshots.arguments(args.slice(1));
+  const [selector] = screenshots.target(positional);
+  if (!selector || selector.startsWith('@')) return;
+  const match = await agent.callAsync(browserSession, ['get', 'count', selector], { launch, timeout });
+  const count = isRecord(match) ? match.count : null;
+  if (count === 0) throw new agent.AgentError('截图目标不存在，请重新定位');
+  if (count !== 1) throw new agent.AgentError('截图目标需唯一匹配，请缩小选择范围');
+}
+
+async function readCurrentBrowserUrl(browserSession) {
+  try {
+    const cur = await agent.callAsync(browserSession, ['get', 'url'], { check: false, timeout: 5 });
+    const raw = isRecord(cur) ? cur.url : cur;
+    const url = typeof raw === 'string' ? raw.trim() : '';
+    return url && url !== 'about:blank' && !url.startsWith('chrome-error:') ? url : '';
+  } catch {
+    return '';
+  }
+}
+
+async function collectRawObserved(browserSession, projectId, result) {
+  if (!projectId || !isRecord(result)) return;
+  try {
+    let pageUrl = typeof result.url === 'string' && result.url ? result.url : '';
+    if (!pageUrl) pageUrl = (await readCurrentBrowserUrl(browserSession)) || '/';
+    if (isRecord(result.refs)) observedTestIds.recordObservedControls(projectId, pageUrl, result.refs);
+    const out = await agent.callAsync(browserSession, ['eval', '--stdin'], {
+      stdinText: observedTestIds.COLLECT_TESTIDS_JS,
+      check: false,
+      timeout: 2,
+    });
+    const raw = out?.result;
+    if (typeof raw === 'string' && raw.startsWith('[')) {
+      const ids = JSON.parse(raw);
+      if (Array.isArray(ids) && ids.length) observedTestIds.recordObservedTestIds(projectId, pageUrl, ids);
+    }
+  } catch {
+    // Passive DOM control/testid collection must never fail browser raw commands.
+  }
+}
+
+function handleDraftCommand(browserSession, args) {
+  const sub = String(args[1] || 'show').trim().toLowerCase();
+  if (sub === 'clear' || sub === 'reset') {
+    browserDraft.clearDraft(browserSession, { keepContext: true });
+    return { ok: true, data: { cleared: true, session: browserSession }, draft_steps: 0 };
+  }
+  if (sub === 'show') {
+    const draft = browserDraft.readDraft(browserSession);
+    return {
+      ok: true,
+      data: {
+        session: browserSession,
+        start_url: draft.start_url,
+        last_url: draft.last_url,
+        project_id: draft.project_id,
+        actions: draft.actions,
+        step_count: draft.step_count,
+      },
+      ...(draft.step_count > 0 ? { draft_steps: draft.step_count } : {}),
+    };
+  }
+  throw new Error('draft 命令仅支持 ["draft", "clear"] 或 ["draft", "show"]');
+}
+
+function isInlineAssertCommand(args) {
+  return args[0] === 'assert'
+    || (args[0] === 'check' && (Object.hasOwn(ir.ASSERTIONS, args[1] ?? '') || args.length !== 2));
+}
+
+function parsePositiveSeconds(raw, flagName, allowZero = false) {
+  const trimmed = String(raw ?? '').trim();
+  const num = Number(trimmed);
+  const valid = trimmed.length > 0 && Number.isFinite(num) && (allowZero ? num >= 0 : num > 0);
+  if (!valid) throw new RecordError(`${flagName} 参数必须是${allowZero ? '非负' : '大于 0 的'}秒数`);
+  return num;
+}
+
+function parseInlineAssertArgs(args) {
+  const kind = String(args[1] || '').trim();
+  const rest = args.slice(2);
+  let [attribute, optTimeout, optStable, optMode] = [null, null, null, null];
+  const positional = [];
+  for (let i = 0; i < rest.length; i += 1) {
+    const tok = rest[i];
+    if (tok === '--attribute' || tok === '--attr') {
+      if (i + 1 >= rest.length) throw new RecordError('--attribute 需要提供属性名');
+      attribute = rest[++i];
+    } else if (tok.startsWith('--attribute=')) {
+      attribute = tok.slice('--attribute='.length);
+    } else if (tok === '--timeout') {
+      optTimeout = parsePositiveSeconds(rest[++i], '--timeout', false);
+    } else if (tok.startsWith('--timeout=')) {
+      optTimeout = parsePositiveSeconds(tok.slice('--timeout='.length), '--timeout', false);
+    } else if (tok === '--stable-for') {
+      optStable = parsePositiveSeconds(rest[++i], '--stable-for', true);
+    } else if (tok.startsWith('--stable-for=')) {
+      optStable = parsePositiveSeconds(tok.slice('--stable-for='.length), '--stable-for', true);
+    } else if (tok === '--mode') {
+      if (i + 1 >= rest.length) throw new RecordError('--mode 需要提供断言模式');
+      optMode = rest[++i];
+    } else if (tok.startsWith('--mode=')) {
+      optMode = tok.slice('--mode='.length);
+    } else {
+      positional.push(tok);
+    }
+  }
+  let [tgt, expected] = [positional[0] ?? null, positional.length > 1 ? positional[1] : null];
+  if (kind === 'attribute' && attribute === null && positional.length >= 3) {
+    [tgt, attribute, expected] = [positional[0], positional[1], positional[2]];
+  }
+  return { kind, attribute, tgt, expected, optTimeout, optStable, optMode };
+}
+
+async function executeRawInlineAssertion(browserSession, args, timeout, draftMeta) {
+  let parsed;
+  try {
+    parsed = parseInlineAssertArgs(args);
+  } catch (error) {
+    if (error instanceof RecordError) {
+      return new JSONResponse(
+        { ok: false, code: error.code || 'validation_error', error: error.message, detail: error.message },
+        { status_code: 400 },
+      );
+    }
+    throw error;
+  }
+  const { kind, attribute, tgt, expected, optTimeout, optStable, optMode } = parsed;
+  const draft = browserDraft.readDraft(browserSession);
+  const preStartUrl = draft.start_url ? '' : await readCurrentBrowserUrl(browserSession);
+  let projTimeout = 20;
+  if (draftMeta.projectId) {
+    try { projTimeout = Number(projects.config(draftMeta.projectId).timeout_seconds ?? 20); } catch { projTimeout = 20; }
+  }
+  const assertTimeout = Math.max(0.2, Math.min(timeout, projTimeout, 5));
+
+  let step;
+  let outcome;
+  try {
+    ({ step, outcome } = await evaluateAssertion(
+      { project_id: draftMeta.projectId || draft.project_id || 'default', refs: draft.refs, context: draft.context },
+      kind,
+      tgt,
+      expected,
+      attribute,
+      {
+        browserSession,
+        useAsync: true,
+        defaultTimeout: optTimeout ?? assertTimeout,
+        ...(optTimeout !== null ? { timeoutSeconds: optTimeout } : {}),
+        ...(optStable !== null ? { stableForSeconds: optStable } : {}),
+        ...(optMode ? { mode: optMode } : {}),
+      },
+    ));
+  } catch (error) {
+    if (error instanceof RecordError) {
+      return new JSONResponse(
+        { ok: false, code: error.code || 'validation_error', error: error.message, detail: error.message },
+        { status_code: 400 },
+      );
+    }
+    if (error instanceof agent.AgentError) return browserErrorResponse(error);
+    throw error;
+  }
+
+  if (outcome.passed) {
+    const cleanStep = {
+      ...step,
+      oracle: { source: 'explicit' },
+      recording_result: { passed: true, actual: outcome.actual },
+    };
+    const updated = browserDraft.appendStep(browserSession, cleanStep, {
+      startUrl: preStartUrl,
+      isWrite: false,
+      ...draftMeta,
+    });
+    const gateInfo = browserDraft.gateOfDraft(updated);
+    return {
+      ok: true,
+      data: { passed: true, actual: outcome.actual },
+      draft_steps: updated.steps.length,
+      ...(gateInfo.can_stop === false || gateInfo.gate === 'BLOCKED' ? { gate: gateInfo.gate, can_stop: gateInfo.can_stop } : {}),
+    };
+  }
+
+  const errMsg = `断言未通过（${ir.describe(step)}）：实际为 ${JSON.stringify(outcome.actual)}，期望 ${JSON.stringify(outcome.expected)}`;
+  return {
+    ok: false,
+    code: 'assertion_failed',
+    error: errMsg,
+    detail: errMsg,
+    data: {
+      passed: false,
+      actual: outcome.actual,
+      expected: outcome.expected,
+    },
+    ...(draft.steps.length > 0 ? { draft_steps: draft.steps.length } : {}),
+  };
+}
+
+async function prepareInteractiveAction(browserSession, args, draft, draftMeta) {
+  const op = args[0];
+  const preStartUrl = draft.start_url ? '' : await readCurrentBrowserUrl(browserSession);
+  const recCtx = {
+    project_id: draftMeta.projectId || draft.project_id || 'default',
+    refs: draft.refs,
+    context: draft.context,
+    secrets: [...(draft.secrets || [])],
+  };
+  let execArgs = [...args];
+  let draftArgs = [...args];
+  let found = null;
+  let recordedValue = null;
+  let focusHint = null;
+
+  const hasTarget = RAW_TARGETED_NO_VAL.has(op)
+    || RAW_TARGETED_WITH_VAL.has(op)
+    || op === 'upload'
+    || (op === 'press' && args.length >= 3);
+  if (hasTarget) {
+    if (RAW_TARGETED_WITH_VAL.has(op) && args.length < 3) throw new Error(`${op} 命令需要目标与输入内容`);
+    if (op === 'upload' && args.length < 3) throw new Error('upload 命令需要目标与文件路径');
+    if (args.length < 2) throw new Error(`${op} 命令需要目标选择器或 @编号`);
+    if (op === 'upload') {
+      const resolvedFiles = args.slice(2).map((filePath) => {
+        if (!ir.is_safe_upload_path(filePath)) throw new Error(`禁止上传敏感路径：${filePath}`);
+        const abs = resolve(filePath);
+        if (!existsSync(abs)) throw new Error(`上传文件不存在：${abs}`);
+        return abs;
+      });
+      execArgs = ['upload', toAgentSelector(args[1]), ...resolvedFiles];
+      draftArgs = ['upload', args[1], ...resolvedFiles];
+    } else {
+      execArgs[1] = toAgentSelector(args[1]);
+    }
+    found = await resolveTarget(recCtx, args[1], true, { browserSession, useAsync: true });
+    if (!String(args[1]).startsWith('@') && Array.isArray(found?.locators)) {
+      const directCss = found.locators.find((l) => l?.by === 'testid' || l?.by === 'id' || l?.by === 'css');
+      if (directCss) {
+        execArgs[1] = directCss.by === 'testid'
+          ? `[data-testid=${JSON.stringify(directCss.value)}]`
+          : (directCss.by === 'id' ? `#${directCss.value}` : directCss.value);
+      }
+    }
+    if (RAW_TARGETED_WITH_VAL.has(op)) {
+      const [liveVal, recVal] = secretValue(recCtx, plainSecretRef(args[2]), false);
+      execArgs[2] = liveVal;
+      recordedValue = recVal;
+    }
+  } else if (op === 'dialog') {
+    const response = String(args[1] || '').toLowerCase();
+    if (!['accept', 'dismiss'].includes(response)) throw new Error('dialog 只接受 accept [提示文字] 或 dismiss');
+    if (response === 'accept' && args.length > 2) {
+      const [livePrompt, recPrompt] = secretValue(recCtx, plainSecretRef(args.slice(2).join(' ')), false);
+      execArgs = ['dialog', args[1], livePrompt];
+      recordedValue = recPrompt;
+    }
+  } else if (op === 'press') {
+    if (args.length < 2) throw new Error('press 命令需要按键名，例如 Enter');
+    const out = await agent.callAsync(browserSession, ['eval', '--stdin'], {
+      stdinText: `(${DOM_JS})().focusHint()`,
+      check: false,
+      timeout: 2,
+    }).catch(() => null);
+    focusHint = out?.result ?? null;
+  }
+
+  return { execArgs, draftArgs, found, recordedValue, focusHint, preStartUrl, secretsList: recCtx.secrets };
+}
+
+async function executeBrowserRaw(body, request) {
+  const [args, browserSession, stdinText, headed, insecureTls, projectId, timeout] = parseBrowserRawRequest(body, request);
+  const hostSessionId = identityHeader(request, 'x-autoskill-host-session') || '';
+  const taskSessionId = identityHeader(request, 'x-autoskill-session') || '';
+  const draftMeta = { hostSessionId, taskSessionId, projectId: projectId || '' };
+
+  return await withRawBrowserQueue(browserSession, async () => {
+    if (args[0] === 'draft') return handleDraftCommand(browserSession, args);
+    if (args[0] === 'auth-transfer') return await rawBrowserAuthTransfer(browserSession, args, timeout, { ...draftMeta, projectId });
+
+    const wantHeaded = headed === null ? browserConfig.headed() : headed;
+    let effectiveHeaded = wantHeaded;
+    let launch = null;
+    let existingPid = null;
+    let mode = null;
+    let effectiveInsecure = insecureTls;
+    let restoreUrl = null;
+
+    if (args[0] !== 'close') {
+      effectiveInsecure = insecureTls || projectWantsInsecureTls(args, projectId);
+      existingPid = agent.controllerPid(browserSession);
+      if (existingPid === null) {
+        if (!RAW_LAUNCH_COMMANDS.has(args[0])) {
+          return browserErrorResponse(new agent.AgentError(
+            `会话 "${browserSession}" 当前没有运行中的浏览器，不能直接执行 ${args[0]}；`
+            + '请保持与之前相同的 session（或省略 session 复用默认会话），若确实需新开页面请先执行 ["open", "<地址>"]，避免意外打开 about:blank。',
+          ));
+        }
+        launch = rawBrowserLaunch(effectiveHeaded, effectiveInsecure);
+      } else {
+        mode = readBrowserMode(browserSession);
+        if (mode && mode.pid === existingPid) {
+          if (typeof mode.headed === 'boolean') effectiveHeaded = mode.headed;
+          effectiveInsecure = effectiveInsecure || Boolean(mode.insecure_tls);
+        }
+        if (needsBrowserRestart(existingPid, mode, effectiveInsecure)) {
+          if (!['open', 'navigate', 'goto'].includes(args[0])) {
+            const curUrl = await readCurrentBrowserUrl(browserSession);
+            if (/^https?:\/\//i.test(curUrl)) restoreUrl = curUrl;
+          }
+          await agent.callAsync(browserSession, ['close'], { check: false, timeout: 10 });
+          clearBrowserMode(browserSession);
+          mode = null;
+          launch = rawBrowserLaunch(effectiveHeaded, effectiveInsecure);
+        }
+      }
+    }
+
+    if (isInlineAssertCommand(args)) {
+      return await executeRawInlineAssertion(browserSession, args, timeout, draftMeta);
+    }
+
+    const draft = browserDraft.readDraft(browserSession);
+    if (args[0] === 'captcha') {
+      const preStartUrl = draft.start_url ? '' : await readCurrentBrowserUrl(browserSession);
+      return await rawBrowserCaptcha(browserSession, args, timeout, { draft, preStartUrl, ...draftMeta });
+    }
+
+    let prepared = null;
+    if (RAW_INTERACTIVE_OPS.has(args[0])) {
+      try {
+        prepared = await prepareInteractiveAction(browserSession, args, draft, draftMeta);
+      } catch (error) {
+        if (error instanceof RecordError) {
+          return new JSONResponse(
+            { ok: false, code: error.code || 'validation_error', error: error.message, detail: error.message },
+            { status_code: 400 },
+          );
+        }
+        if (error instanceof agent.AgentError) return browserErrorResponse(error);
+        throw error;
+      }
+    }
+
+    const hadInitialLaunch = launch !== null || restoreUrl !== null;
+    let result;
+    try {
+      if (restoreUrl && launch) {
+        await agent.callAsync(browserSession, ['open', restoreUrl], { launch, check: false, timeout: Math.min(timeout, 30) });
+        launch = null;
+      }
+      await validateRawScreenshotTarget(browserSession, args, { launch, timeout });
+      result = await agent.callAsync(browserSession, prepared ? prepared.execArgs : args, { launch, stdinText, timeout });
+    } catch (error) {
+      if (error instanceof agent.AgentError) {
+        if (args[0] === 'close') {
+          clearBrowserMode(browserSession);
+          browserDraft.recordRawStep(browserSession, ['close'], draftMeta);
+        } else {
+          const blocker = browserDraft.classifyEnvironmentBlocker(error, { op: args[0], projectId });
+          if (blocker) browserDraft.recordBlocker(browserSession, blocker, draftMeta);
+        }
+        return browserErrorResponse(error);
+      }
+      throw error;
+    }
+
+    let viewport1080 = Boolean(mode?.viewport_1080);
+    if (['open', 'navigate', 'goto'].includes(args[0])
+      && (hadInitialLaunch || !viewport1080)
+      && !args.some((a) => ['--viewport', '--viewport-size'].includes(a.split('=', 1)[0]))) {
+      try {
+        await agent.callAsync(browserSession, ['set', 'viewport', '1920', '1080'], { check: false, timeout: 15 });
+        viewport1080 = true;
+      } catch (error) {
+        if (!(error instanceof agent.AgentError)) throw error;
+      }
+    }
+
+    if (args[0] === 'close') {
+      clearBrowserMode(browserSession);
+    } else {
+      const newPid = agent.controllerPid(browserSession);
+      if (hadInitialLaunch || newPid !== existingPid || viewport1080 !== Boolean(mode?.viewport_1080)) {
+        writeBrowserMode(browserSession, newPid, effectiveHeaded, effectiveInsecure, viewport1080);
+      }
+    }
+
+    if (args[0] === 'snapshot' && isRecord(result)) {
+      const mergedRefs = browserDraft.updateRefs(browserSession, result, args, draftMeta);
+      await collectRawObserved(browserSession, projectId, { ...result, refs: mergedRefs });
+      if (typeof result.url === 'string' && /^https?:\/\//i.test(result.url)) {
+        browserDraft.updateSnapshot(browserSession, { url: result.url, projectId: projectId || '' });
+      }
+      if (Object.hasOwn(result, 'refs')) {
+        const { refs: _omitted, ...clean } = result;
+        result = clean;
+      }
+      return { ok: true, data: result };
+    }
+
+    const landedUrl = ['open', 'navigate', 'goto'].includes(args[0]) && isRecord(result) && typeof result.url === 'string'
+      ? result.url
+      : '';
+    if (landedUrl.startsWith('chrome-error:')) {
+      const blocker = browserDraft.classifyEnvironmentBlocker(landedUrl, { op: args[0], projectId, pageUrl: landedUrl });
+      if (blocker) browserDraft.recordBlocker(browserSession, blocker, draftMeta);
+    } else {
+      browserDraft.recordRawStep(browserSession, prepared ? prepared.draftArgs : args, {
+        locators: prepared?.found?.locators ?? null,
+        found: prepared?.found ?? null,
+        startUrl: prepared?.preStartUrl ?? '',
+        recordedValue: prepared?.recordedValue ?? null,
+        focusHint: prepared?.focusHint ?? null,
+        secretsList: prepared?.secretsList ?? null,
+        ...draftMeta,
+      });
+    }
+
+    if (args[0] === 'screenshot' && isRecord(result)) {
+      result = {
+        ...result,
+        usage: '截图仅作报告证据；纯文本模型不要调用 read_image。看页面用 snapshot -i/-c，验证码用 ["captcha", "auto", "<输入框@ref>"]。',
+      };
+    }
+    const updatedDraft = browserDraft.readDraft(browserSession);
+    const gateInfo = browserDraft.gateOfDraft(updatedDraft);
+    if (gateInfo.gate === 'BLOCKED') {
+      return { ok: true, data: result, gate: 'BLOCKED', can_stop: true };
+    }
+    return updatedDraft.write_ops > 0
+      ? { ok: true, data: result, draft_steps: updatedDraft.steps.length, gate: gateInfo.gate, can_stop: gateInfo.can_stop }
+      : { ok: true, data: result };
+  });
+}
+
+function registerHttpHandlers(app, port) {
+  app.addMiddleware(makeRequestGuardMiddleware(app, port));
+  app.addExceptionHandler(Error, (request, error) => {
+    if (error instanceof TypeError || error instanceof ReferenceError) throw error;
+    const code = error.code || 'validation_error';
+    let status = 400;
+    const reqPath = request.url.path;
+    const structuredRoute = reqPath.startsWith('/api/failure-context/') || reqPath.endsWith('/diagnostic-context');
+    if (structuredRoute && ['revision_conflict', 'idempotency_conflict', 'source_revision_conflict', 'cursor_expired'].includes(code)) {
+      status = 409;
+    } else if (structuredRoute && ['not_found', 'knowledge_not_found'].includes(code)) {
+      status = 404;
+    }
+    request.state.error_code = code;
+    request.state.error_msg = String(error.message || error).slice(0, 200);
+    const payload = {
+      detail: String(error.message || error),
+      error: String(error.message || error),
+      code,
+      details: error.details || {},
+    };
+    if (error instanceof executionInputs.MissingVariablesError) {
+      payload.missing_variables = error.missing_variables;
+      payload.by_case = error.by_case;
+    }
+    return new JSONResponse(payload, { status_code: status });
+  });
+}
+
+function registerOverviewRoutes(app) {
+  app.get('/api/status', () => {
+    const browser = browserConfig.browserInfo();
+    return {
+      name: 'autoSkill',
+      version: __version__,
+      ui_revision: app.state.ui_revision,
+      projects: projects.countProjects(),
+      runtime: {
+        bundled: existsSync(paths.VENDOR),
+        chrome: Boolean(browser.using),
+        recorder: Boolean(browserConfig.agentBrowser()),
+      },
+      browser,
+      skill_path: String(paths.SKILL),
+      workspace: String(paths.workspace()),
+      case_skill: String(paths.caseSkill()),
+      bridge: bridge.enabled(),
+      instance: process.env.AUTOSKILL_INSTANCE_ID ?? null,
+      role: app.state.role,
+    };
+  });
+
+  app.get('/api/state-revision', (request) => {
+    const [revision, sequence] = taskState.revisionSnapshot();
+    const headers = { ETag: `"${revision}"`, 'X-AutoSkill-State-Sequence': String(sequence) };
+    if (etagMatches(request.headers.get('if-none-match', ''), headers.ETag)) {
+      return new Response(Buffer.alloc(0), { status_code: 304, headers });
+    }
+    return new JSONResponse({ revision }, { headers });
+  });
+
+  app.post('/api/bridge', { body: { required: true } }, async ({ request, body }) => {
+    if (!bridge.enabled()) throw new HttpException(403, '后台服务关闭了代为执行功能');
+    if (request.headers.get('x-autoskill-bridge') !== '1' || request.headers.get('origin')) {
+      throw new HttpException(403, '只接受 autoskill 命令行的请求');
+    }
+    const argv = body.argv;
+    if (!Array.isArray(argv) || !argv.length || !argv.every((a) => typeof a === 'string')) {
+      throw new Error('argv 无效');
+    }
+    return await bridge.execute(
+      argv,
+      typeof body.stdin === 'string' ? body.stdin : null,
+      typeof body.msys_root === 'string' ? body.msys_root : null,
+      body.headed ?? null,
+      body.session_id ?? null,
+      body.case_skill ?? null,
+      body.caller_cwd ?? null,
+      body.attachments ?? null,
+      body.host ?? 'generic',
+      body.host_session_id ?? '',
+    );
+  });
+
+  app.post('/api/browser/raw', { body: { required: true } }, async ({ request, body }) => (
+    await executeBrowserRaw(body, request)
+  ));
+
+  app.get('/api/summary', { query: { tz: { type: 'int', default: 480 } } }, ({ request, tz }) => (
+    metrics.summary(scopeOf(request), tz)
+  ));
+
+  app.get('/api/dashboard', {
+    query: { tz: { type: 'int', default: 480 }, current: { type: 'bool', default: false } },
+  }, ({ request, tz, current }) => {
+    const [limit] = page(request, 6);
+    return dataStore.selectedWorkspace((identity) => {
+      const dash = metrics.dashboard(scopeOf(request), tz, { currentOnly: current, limit });
+      dash.recent.workspace_identity = identity;
+      return dash;
+    });
+  });
+
+  app.get('/api/results', {
+    query: { status: { type: 'str', default: null }, current: { type: 'bool', default: false } },
+  }, ({ request, status, current }) => {
+    const [limit, offset] = page(request);
+    return metrics.results(scopeOf(request), { status, currentOnly: current, limit, offset });
+  });
+
+  app.get('/api/runs', {
+    query: {
+      trigger: { type: 'str', default: null },
+      status: { type: 'str', default: null },
+      exclude_load: { type: 'bool', default: false },
+    },
+  }, ({ request, trigger, status, exclude_load: excludeLoad }) => {
+    const [limit, offset] = page(request);
+    return dataStore.selectedWorkspace((identity) => ({
+      ...metrics.runs(scopeOf(request), { trigger, status, limit, offset, excludeLoad }),
+      workspace_identity: identity,
+    }));
+  });
+
+  app.get('/api/cases', {
+    query: { kind: { type: 'str', default: null }, added: { type: 'bool', default: false } },
+  }, ({ request, kind, added }) => (
+    dataStore.selectedWorkspace((identity) => ({
+      ...metrics.cases(scopeOf(request), kind, added),
+      workspace_identity: identity,
+    }))
+  ));
+}
+
+function registerProjectRoutes(app, state) {
+  app.get('/api/projects', () => projects.listProjects());
+
+  app.post('/api/projects', { body: { required: true } }, ({ body }) => (
+    projects.createProject(body.name || '', body.url || '', body.category || '')
+  ));
+
+  app.post('/api/demo', async () => {
+    state.demo_site = state.demo_site || (await demoSite());
+    return demo.install();
+  });
+
+  app.get('/api/projects/{project_id}', ({ request }) => {
+    const projectId = request.path_params.project_id;
+    const info = projects.getProject(projectId, { includePasswords: true, includeShared: true });
+    info.session = sessionSummaryForProject(projectId, info);
+    info.credentials = projects.credentials(projectId);
+    return info;
+  });
+
+  app.patch('/api/projects/{project_id}', { body: { required: true } }, ({ request, body }) => {
+    const fields = {};
+    for (const key of [
+      'name', 'category', 'base_url', 'environments', 'active_environment_id', 'active_account_id',
+      'allowed_origins', 'approvals', 'timeout_seconds', 'page_load_seconds', 'ignore_https_errors',
+    ]) {
+      if (Object.hasOwn(body, key)) fields[key] = body[key];
+    }
+    return projects.updateProject(request.path_params.project_id, fields);
+  });
+
+  app.delete('/api/projects/{project_id}/session', {
+    query: { environment_id: { type: 'str', default: null }, account_id: { type: 'str', default: null } },
+  }, ({ request, environment_id: environmentId, account_id: accountId }) => {
+    const projectId = request.path_params.project_id;
+    projects.path(projectId);
+    const info = projects.getProject(projectId);
+    const env = info.environment || {};
+    const acc = info.account || {};
+    const envId = environmentId !== null ? environmentId : String(env.id || '');
+    const accId = accountId !== null ? accountId : String(acc.id || '');
+    const platformId = String(acc.platform_id || env.platform_id || '');
+    let cleared = sessions.clear(projectId, { platform_id: platformId, environment_id: envId, account_id: accId });
+    if (!cleared && (platformId || accId)) cleared = sessions.clear(projectId);
+    return { cleared };
+  });
+
+  app.get('/api/projects/{project_id}/cases/{case_id}', ({ request }) => {
+    const { project_id: projectId, case_id: caseId } = request.path_params;
+    return caseView(projectId, projects.getCase(projectId, caseId));
+  });
+
+  app.post('/api/projects/{project_id}/cases/submit', { body: { required: true } }, async ({ request, body }) => {
+    const projectId = request.path_params.project_id;
+    const rawWait = body.wait_seconds ?? body.wait ?? null;
+    const waitSeconds = body.wait !== false && rawWait !== null && Number(rawWait) > 0
+      ? Number(rawWait)
+      : (body.wait === true ? 180 : null);
+    return await caseSubmission.submit(projectId, Object.hasOwn(body, 'case') ? body.case : body, {
+      planCase: body.plan ?? null,
+      updateCaseId: body.update ?? null,
+      updateExpected: Boolean(body.update_expected),
+      headed: body.headed ?? null,
+      waitSeconds,
+      allowInProcessFallback: false,
+    });
+  });
+}
+
+function registerDownloadRoutes(app) {
+  app.get('/api/projects/{project_id}/postman', {
+    query: { part: { type: 'str', default: 'collection' } },
+  }, ({ request, part }) => {
+    const projectId = request.path_params.project_id;
+    const casesMap = Object.fromEntries(projects.cases(projectId).map((c) => [c.id, c]));
+    const apiIds = Object.entries(casesMap).filter(([, c]) => c.kind === 'api').map(([cid]) => cid);
+    if (!apiIds.length) throw new Error('项目里还没有接口用例');
+    const ordered = runner.buildPlan(apiIds, casesMap).filter(([cid]) => casesMap[cid].kind === 'api').map(([cid]) => casesMap[cid]);
+    const info = projects.getProject(projectId);
+    const [collection, environment] = postman.exportPostman(info.name, ordered, info.base_url);
+    const chosen = part === 'environment' ? environment : collection;
+    const name = `${projectId}.postman_${part === 'environment' ? 'environment' : 'collection'}.json`;
+    return new Response(JSON.stringify(chosen, null, 2), {
+      media_type: 'application/json',
+      headers: { 'Content-Disposition': `attachment; filename="${name}"` },
+    });
+  });
+
+  app.get('/api/projects/{project_id}/cases/{case_id}/script', {
+    query: { engine: { type: 'str', default: 'playwright' } },
+  }, ({ request, engine }) => {
+    const { project_id: projectId, case_id: caseId } = request.path_params;
+    if (!codegen.EXPORT_ENGINES.includes(engine)) throw new Error('引擎只能是 playwright 或 selenium');
+    const casesMap = Object.fromEntries(projects.cases(projectId).map((c) => [c.id, c]));
+    if (casesMap[caseId]?.kind !== 'ui' || !ir.is_replayable(casesMap[caseId])) {
+      throw new Error('这条用例没有可导出的页面步骤');
+    }
+    const chain = runner.buildPlan([caseId], casesMap).filter(([cid]) => casesMap[cid].kind === 'ui').map(([cid]) => casesMap[cid]);
+    const source = codegen.script(chain, projects.config(projectId).base_url, engine);
+    return new Response(source, {
+      media_type: 'text/javascript; charset=utf-8',
+      headers: { 'Content-Disposition': `attachment; filename="${caseId.toLowerCase()}_${engine}.mjs"` },
+    });
+  });
+
+  app.get('/api/projects/{project_id}/report', {
+    query: { part: { type: 'str', default: 'excel' } },
+  }, ({ request, part }) => {
+    const built = reporting.build(request.path_params.project_id);
+    const file = built[part === 'markdown' ? 'markdown' : 'excel'];
+    return new FileResponse(file, { filename: file.split(/[\\/]/).pop() });
+  });
+}
+
+function registerSettingsRoutes(app) {
+  app.put('/api/secrets/{name}', { body: { required: true } }, ({ request, body }) => {
+    const name = request.path_params.name;
+    const value = body.value;
+    if (typeof value !== 'string' || !value) throw new Error('请填写凭据内容');
+    secrets.setSecret(name, value);
+    return { saved: name };
+  });
+
+  app.get('/api/settings', () => dataPreferences.read());
+  app.put('/api/settings', { body: { required: true } }, ({ body }) => dataPreferences.update(body));
+}
+
+function shouldResetDraftAfterSubmit(receipt, { hasPlanBinding = false } = {}) {
+  if (receipt?.published_ids?.length > 0) return true;
+  if (receipt?.timed_out || !Array.isArray(receipt?.runs) || !receipt.runs.length) return false;
+  const planBound = hasPlanBinding || Boolean(receipt?.plan && !receipt.plan.error);
+  if (planBound && receipt.runs.every((r) => ['Pass', 'Fail', 'Blocked'].includes(r.status))) return true;
+  if (!receipt.runs.every((r) => r.status === 'Pass' || r.status === 'Fail')) return false;
+  return Array.isArray(receipt.diagnostics)
+    && receipt.diagnostics.length > 0
+    && receipt.diagnostics.every((d) => d.non_product_issue === false);
+}
+
+function registerDeletionRoutes(app) {
+  const deleteSelected = (fn, items, expectedWorkspace) => (
+    dataStore.selectedWorkspace(expectedWorkspace, () => fn(items))
+  );
+
+  app.delete('/api/projects/{project_id}/cases/{case_id}', {
+    query: { expected_workspace: { type: 'str', default: null } },
+  }, ({ request, expected_workspace: expectedWorkspace }) => (
+    deleteSelected(deleteCasesPayload, [{
+      project_id: request.path_params.project_id,
+      case_id: request.path_params.case_id,
+    }], expectedWorkspace)
+  ));
+
+  app.post('/api/cases/submit', { body: { required: true } }, async ({ request, body }) => {
+    const isTrusted = request.headers.get('x-autoskill-bridge') === '1' || request.headers.get('x-autoskill-host') === 'dsh';
+    if (!isTrusted || request.headers.get('origin')) {
+      throw new HttpException(403, '只接受本地受信任宿主或命令行的提交请求');
+    }
+    const projectId = String(body.project_id || '').trim();
+    if (!projectId) throw new Error('case.submit 需要提供 project_id');
+
+    const hostSessionId = identityHeader(request, 'x-autoskill-host-session') || '';
+    const taskSessionId = identityHeader(request, 'x-autoskill-session') || '';
+    let payload = body.cases ?? body.case ?? body.payload;
+    if ((payload === undefined || payload === null) && typeof body.title === 'string') {
+      payload = Object.fromEntries(Object.entries(body).filter(([k]) => !SUBMIT_ENVELOPE_KEYS.has(k)));
+    }
+    if (!payload || typeof payload !== 'object') {
+      throw new Error('case.submit 需要提供 case 对象或 cases 数组');
+    }
+
+    const mergeEnvelopeFields = (item) => {
+      if (!isRecord(item)) return item;
+      const inherited = {};
+      if (body.as_login !== undefined && item.as_login === undefined) inherited.as_login = Boolean(body.as_login);
+      if (body.no_login !== undefined && item.no_login === undefined) inherited.no_login = Boolean(body.no_login);
+      if (body.module !== undefined && item.module === undefined) inherited.module = body.module;
+      if (body.category !== undefined && item.category === undefined) inherited.category = body.category;
+      return Object.keys(inherited).length ? { ...item, ...inherited } : item;
+    };
+    let topPlanCase = body.plan ?? null;
+    if (Array.isArray(payload)) {
+      if (payload.length === 1) {
+        let single = mergeEnvelopeFields(payload[0]);
+        if (topPlanCase && isRecord(single) && !single.plan) {
+          single = { ...single, plan: topPlanCase };
+          topPlanCase = null;
+        }
+        payload = [single];
+      }
+    } else {
+      payload = mergeEnvelopeFields(payload);
+    }
+
+    let draftSession = typeof body.browser_session === 'string' && body.browser_session.trim()
+      ? body.browser_session.trim()
+      : null;
+    let draft = draftSession
+      ? browserDraft.readDraft(draftSession)
+      : browserDraft.findDraftForHostSession(hostSessionId, { taskSessionId, projectId });
+    if (!draft && !hostSessionId) {
+      const fallbackSess = sessionNameFallback();
+      const fallbackDraft = browserDraft.readDraft(fallbackSess);
+      const sameProj = !fallbackDraft.project_id || fallbackDraft.project_id === projectId;
+      if (sameProj && (fallbackDraft.steps.length > 0 || fallbackDraft.start_url)) draft = fallbackDraft;
+    }
+    if (draft && !draftSession) draftSession = draft.session;
+
+    const compileIntoItem = (item, srcDraft) => {
+      const explicitAssertions = Array.isArray(item.assertions)
+        ? item.assertions
+        : (Array.isArray(item.automation?.assertions) ? item.automation.assertions : null);
+      const compiled = browserDraft.compileDraftSteps(srcDraft, {
+        startUrl: item.start_url || item.automation?.start_url || '',
+        explicitAssertions,
+      });
+      return {
+        ...item,
+        ...(compiled.start_url && !item.start_url ? { start_url: compiled.start_url } : {}),
+        actions: compiled.actions,
+        ...(compiled.assertions.length ? { assertions: compiled.assertions } : {}),
+      };
+    };
+
+    const needsDraft = (item) => isRecord(item)
+      && String(item.kind ?? 'ui').trim().toLowerCase() === 'ui'
+      && (!Array.isArray(item.actions) || item.actions.length === 0)
+      && (!Array.isArray(item.automation?.actions) || item.automation.actions.length === 0);
+
+    const isSingleUi = !Array.isArray(payload) && String(payload.kind ?? 'ui').trim().toLowerCase() === 'ui';
+    const hasNonEmptyDraft = Boolean(draft && (draft.steps.length > 0 || draft.start_url));
+    const useDraft = body.from_browser_draft !== undefined
+      ? Boolean(body.from_browser_draft)
+      : (isSingleUi && hasNonEmptyDraft && needsDraft(payload));
+
+    if (useDraft) {
+      if (Array.isArray(payload)) {
+        const targets = payload.map((item, idx) => (needsDraft(item) ? idx : -1)).filter((idx) => idx >= 0);
+        if (targets.length > 1) {
+          throw new Error(
+            'from_browser_draft:true 只能将当前浏览器会话草稿注入到 1 条用例；'
+            + '批量提交多条用例时，请在 cases[] 每条对象中显式提供 actions 与 assertions，或每执行完 1 条单独调用 case.submit（随后用 ["draft","clear"] 重置草稿）',
+          );
+        }
+        if (targets.length === 1) {
+          if (!draftSession || !draft) {
+            throw new Error('缺少活跃浏览器会话，无法读取 from_browser_draft；请先用 autoskill_browser 交互或显式传入 actions');
+          }
+          if (!draft.steps.length) {
+            throw new Error(`浏览器会话 ${draftSession} 草稿中尚无已核实动作；请先用 autoskill_browser 执行交互（open/snapshot/click/fill/captcha）或显式传入 actions`);
+          }
+          payload = payload.map((item, idx) => (idx === targets[0] ? compileIntoItem(item, draft) : item));
+        }
+      } else if (isSingleUi && (body.from_browser_draft === true || needsDraft(payload))) {
+        if (body.from_browser_draft === true && (!draftSession || !draft)) {
+          throw new Error('缺少活跃浏览器会话，无法读取 from_browser_draft；请先用 autoskill_browser 交互或显式传入 actions');
+        }
+        if (body.from_browser_draft === true && !draft.steps.length) {
+          throw new Error(`浏览器会话 ${draftSession} 草稿中尚无已核实动作；请先用 autoskill_browser 执行交互（open/snapshot/click/fill/captcha）或显式传入 actions`);
+        }
+        if (draft) payload = compileIntoItem(payload, draft);
+      }
+    }
+
+    const waitSeconds = body.wait_seconds !== undefined
+      ? body.wait_seconds
+      : (typeof body.wait === 'number' ? body.wait : 180);
+    const shouldWait = body.wait !== false && Number(waitSeconds) > 0;
+    const receipt = await caseSubmission.submit(projectId, payload, {
+      planCase: topPlanCase,
+      updateCaseId: body.update ?? null,
+      updateExpected: Boolean(body.update_expected),
+      headed: body.headed ?? null,
+      waitSeconds: shouldWait ? Number(waitSeconds) : null,
+      allowInProcessFallback: false,
+    });
+    if (useDraft && draftSession && shouldResetDraftAfterSubmit(receipt, { hasPlanBinding: Boolean(body.plan) })) {
+      const curUrl = await agent.callAsync(draftSession, ['get', 'url'], { check: false, timeout: 2 })
+        .then((r) => (typeof r?.url === 'string' && /^https?:/i.test(r.url) ? r.url : ''))
+        .catch(() => '');
+      browserDraft.resetAfterSubmit(draftSession, {
+        consumedSteps: draft?.steps?.length ?? null,
+        nextStartUrl: curUrl,
+      });
+    }
+    return receipt;
+  });
+
+  app.post('/api/cases/delete', {
+    query: { expected_workspace: { type: 'str', default: null } },
+    body: { required: true },
+  }, ({ body, expected_workspace: expectedWorkspace }) => {
+    if (!Array.isArray(body.items)) throw new Error('items 必须是包含 project_id、case_id 的数组');
+    return deleteSelected(deleteCasesPayload, body.items, expectedWorkspace);
+  });
+
+  app.delete('/api/runs/{run_id}', {
+    query: { expected_workspace: { type: 'str', default: null } },
+  }, ({ request, expected_workspace: expectedWorkspace }) => (
+    deleteSelected(deleteRunsPayload, [request.path_params.run_id], expectedWorkspace)
+  ));
+
+  app.post('/api/runs/delete', {
+    query: { expected_workspace: { type: 'str', default: null } },
+    body: { required: true },
+  }, ({ body, expected_workspace: expectedWorkspace }) => {
+    if (!Array.isArray(body.run_ids)) throw new Error('run_ids 必须是运行标识数组');
+    return deleteSelected(deleteRunsPayload, body.run_ids, expectedWorkspace);
+  });
+}
+
+function registerTaskReportRoutes(app) {
+  app.get('/api/task-reports/{report_id}', ({ request }) => taskReports.get(request.path_params.report_id));
+  app.post('/api/task-reports/{report_id}/retry', ({ request }) => taskReports.retry(request.path_params.report_id));
+
+  for (const [subpath, format, mediaType] of [
+    ['excel', undefined, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
+    ['markdown', 'markdown', 'text/markdown; charset=utf-8'],
+    ['bugs', 'bugs', 'text/markdown; charset=utf-8'],
+  ]) {
+    app.get(`/api/task-reports/{report_id}/${subpath}`, ({ request }) => {
+      const file = taskReports.download(request.path_params.report_id, format);
+      return new FileResponse(file, {
+        filename: String(file).split(/[\\/]/).pop(),
+        media_type: mediaType,
+      });
+    });
+  }
+}
+
+function registerScheduleRoutes(app) {
+  app.get('/api/tasks', (request) => (
+    dataStore.selectedWorkspace((identity) => {
+      if (request.query_params.get('paged') === '1') {
+        const paged = scheduler.page(scopeOf(request).projects, {
+          offset: Number.parseInt(request.query_params.get('offset', '0'), 10),
+          limit: Number.parseInt(request.query_params.get('limit', '50'), 10),
+          allItems: request.query_params.get('all') === '1',
+        });
+        return { ...paged, workspace_identity: identity };
+      }
+      return scheduler.listAll(scopeOf(request).projects).map((task) => ({ ...task, workspace_identity: identity }));
+    })
+  ));
+
+  app.get('/api/tasks/{task_id}', ({ request }) => scheduler.get(request.path_params.task_id));
+
+  app.post('/api/tasks', { body: { required: true } }, ({ request, body }) => {
+    const spec = { ...body };
+    spec.host ??= request.headers.get('x-autoskill-host', 'generic');
+    spec.host_session_id ??= identityHeader(request, 'x-autoskill-host-session') || '';
+    return { ...scheduler.create(spec), queue_dispatcher: jobs.ensureWorker() };
+  });
+
+  app.patch('/api/tasks/{task_id}', { body: { required: true } }, ({ request, body }) => {
+    const taskId = request.path_params.task_id;
+    const allowedPause = new Set(['enabled', 'expected_revision']);
+    if (Object.hasOwn(body, 'enabled') && Object.keys(body).every((k) => allowedPause.has(k))) {
+      const result = scheduler.setEnabled(taskId, Boolean(body.enabled), { expectedRevision: body.expected_revision ?? null });
+      return { ...result, ...(body.enabled ? { queue_dispatcher: jobs.ensureWorker() } : {}) };
+    }
+    return { ...scheduler.update(taskId, body), queue_dispatcher: jobs.ensureWorker() };
+  });
+
+  app.delete('/api/tasks/{task_id}', {
+    query: { expected_workspace: { type: 'str', default: null } },
+  }, ({ request, expected_workspace: expectedWorkspace }) => {
+    const taskId = request.path_params.task_id;
+    dataStore.selectedWorkspace(expectedWorkspace, () => scheduler.deleteTask(taskId));
+    return { deleted: taskId };
+  });
+
+  app.post('/api/tasks/{task_id}/run', async (request) => {
+    const raw = await request.body();
+    const body = raw.length ? JSON.parse(raw.toString('utf8')) : {};
+    const run = await scheduler.runNow(request.path_params.task_id, { idempotencyKey: body.idempotency_key ?? null });
+    if (run.status !== 'Queued' && run.status !== 'awaiting_host') {
+      throw new Error(run.reason || '任务没有启动');
+    }
+    return {
+      id: run.id,
+      status: run.status,
+      queue_dispatcher: jobs.ensureWorker(),
+      ...(run.status === 'awaiting_host' ? { delivery: run } : {}),
+    };
+  });
+}
+
+function readerOptions(request) {
+  const q = request.query_params;
+  return {
+    limit: Number.parseInt(q.get('limit', '50'), 10),
+    cursor: q.get('cursor'),
+    allItems: q.get('all') === '1',
+  };
+}
+
+function registerContextRoutes(app) {
+  app.get('/api/context/{project_id}', ({ request }) => (
+    contextServiceMod.context(request.path_params.project_id, {
+      ...readerOptions(request),
+      knowledgeLimit: Number.parseInt(request.query_params.get('knowledge_limit', '5'), 10),
+      knowledgeCursor: request.query_params.get('knowledge_cursor'),
+    })
+  ));
+
+  app.get('/api/case-definitions/{project_id}', ({ request }) => {
+    const q = request.query_params;
+    return contextServiceMod.cases(request.path_params.project_id, {
+      ...readerOptions(request),
+      kind: q.get('kind'),
+      module: q.get('module'),
+      requirement: q.get('requirement'),
+      query: q.get('query', ''),
+    });
+  });
+
+  app.get('/api/case-definitions/{project_id}/{case_id}', ({ request }) => (
+    caseEditingMod.get(request.path_params.project_id, request.path_params.case_id)
+  ));
+
+  app.get('/api/failure-context/{project_id}', ({ request }) => {
+    const q = request.query_params;
+    const runId = q.get('run_id');
+    const executionAttemptId = q.get('execution_attempt_id');
+    const caseId = q.get('case_id');
+    if (!runId || !executionAttemptId || !caseId) {
+      throw new Error('读取失败上下文需要 run_id、execution_attempt_id 和 case_id');
+    }
+    return failureContextMod.read(request.path_params.project_id, { runId, executionAttemptId, caseId });
+  });
+
+  app.get('/api/projects/{project_id}/knowledge', ({ request }) => (
+    contextServiceMod.knowledge(request.path_params.project_id, {
+      ...readerOptions(request),
+      query: request.query_params.get('query', ''),
+    })
+  ));
+
+  app.get('/api/projects/{project_id}/knowledge-search', {
+    query: { q: { type: 'str' }, limit: { type: 'int', default: 50 } },
+  }, ({ request, q, limit }) => knowledgeMod.search(request.path_params.project_id, q, { limit }));
+
+  app.get('/api/projects/{project_id}/knowledge/{path:path}', ({ request }) => {
+    const q = request.query_params;
+    return contextServiceMod.readKnowledge(request.path_params.project_id, `knowledge/${request.path_params.path}`, {
+      offset: Number.parseInt(q.get('offset', '0'), 10),
+      length: Number.parseInt(q.get('length', '12000'), 10),
+      contentRevision: q.get('revision'),
+      allItems: q.get('all') === '1',
+    });
+  });
+
+  app.put('/api/projects/{project_id}/knowledge/{path:path}', { body: { required: true } }, async ({ request, body }) => (
+    await knowledgeMod.write(request.path_params.project_id, request.path_params.path, body.content, body.expected_hash ?? null)
+  ));
+}
+
+function registerHostRoutes(app) {
+  app.get('/api/host/deliveries', {
+    query: { host: { type: 'str', default: 'dsh' }, offset: { type: 'int', default: 0 }, limit: { type: 'int', default: 50 } },
+  }, ({ host, offset, limit }) => scheduler.pendingDeliveries(host, { offset, limit }));
+
+  app.post('/api/host/deliveries/{delivery_id}/claim', { body: { required: true } }, ({ request, body }) => (
+    scheduler.claimDelivery(request.path_params.delivery_id, body.owner || '', { leaseSeconds: body.lease_seconds ?? 120 })
+  ));
+
+  app.post('/api/host/deliveries/{delivery_id}/ack', { body: { required: true } }, ({ request, body }) => (
+    scheduler.ackDelivery(request.path_params.delivery_id, body.token || '', body.receipt || {})
+  ));
+
+  app.post('/api/host/deliveries/{delivery_id}/resolve', { body: { required: true } }, ({ request, body }) => (
+    scheduler.resolveDelivery(request.path_params.delivery_id, {
+      receipt: body.receipt ?? null,
+      retry: Boolean(body.retry),
+      reason: body.reason || '',
+    })
+  ));
+
+  app.post('/api/host/deliveries/{delivery_id}/release', { body: { required: true } }, ({ request, body }) => (
+    scheduler.releaseDelivery(request.path_params.delivery_id, body.token || '', body.reason || '')
+  ));
+}
+
+function registerUnknownRoute(app) {
+  app.get('/api/{rest:path}', () => {
+    throw new HttpException(404, '没有这个接口');
+  });
+}
+
+export function createApp(port = 8787, { startWorker = true, role = 'dev' } = {}) {
+  if (role !== 'dev' && role !== 'center') throw new Error('仪表盘角色需要是 dev 或 center');
+  dataStore.ensureInitialized();
+  database.init();
+  const worker = new jobs.Worker();
+  const state = { demo_site: null };
+
+  const app = new DashboardApp({
+    lifespan: async () => {
+      runtimeLog.info('app', 'server.start', { ensureLocal: true, meta: { port, role, version: __version__ } });
+      await jobs.sweep();
+      if (projects.listProjects().some((p) => p.id === demo.PROJECT_ID && p.base_url === demo.DEFAULT_URL)) {
+        state.demo_site = await demoSite();
+      }
+      if (startWorker) {
+        worker.start();
+        bridge.announce(port);
+        queueMicrotask(warmMetrics);
+      }
+      return async () => {
+        if (app.state.state_events) await app.state.state_events.close();
+        metricsCache.close(paths.workspace());
+        bridge.withdraw();
+        await worker.close();
+        if (state.demo_site) {
+          await new Promise((done) => state.demo_site.close(() => done()));
+          state.demo_site = null;
+        }
+        runtimeLog.info('app', 'server.stop', { meta: { port, role } });
+      };
+    },
+  });
+  app.state.role = role;
+
+  registerHttpHandlers(app, port);
+  registerOverviewRoutes(app);
+  registerStateEvents(app);
+  registerProjectRoutes(app, state);
+  registerDownloadRoutes(app);
+  registerSettingsRoutes(app);
+  registerRuns(app);
+  registerDeletionRoutes(app);
+  registerTaskReportRoutes(app);
+  registerScheduleRoutes(app);
+  registerContextRoutes(app);
+  registerHostRoutes(app);
+  registerHostContext(app);
+  registerProjectSettings(app);
+  registerSync(app);
+  registerExecutionRequests(app);
+  registerData(app);
+  registerProjectMaterials(app);
+  registerCaseFolders(app);
+  registerCasePlans(app);
+  registerCaseEditing(app);
+  registerLoadTesting(app);
+  registerDiagnostics(app);
+  registerUnknownRoute(app);
+
+  app.state.ui_revision = mountUi(app, join(paths.APP, 'ui'));
+  return app;
+}
+
+export async function serve(port = null, { role = null, host = null } = {}) {
+  const chosenRole = role || process.env.AUTOSKILL_ROLE || 'dev';
+  let configuredHost = process.env.AUTOSKILL_HOST;
+  if (configuredHost === 'generic' || configuredHost === 'dsh') configuredHost = null;
+  const chosenHost = host || configuredHost || (chosenRole === 'center' ? '0.0.0.0' : '127.0.0.1');
+  const chosenPort = port !== null && port !== undefined ? port : Number.parseInt(process.env.AUTOSKILL_PORT || '8787', 10);
+  if (!Number.isInteger(chosenPort) || chosenPort < 1 || chosenPort > 65535) {
+    throw new Error('仪表盘端口需要在 1 到 65535 之间');
+  }
+
+  const app = createApp(chosenPort, { role: chosenRole });
+  const teardown = await app.lifespan();
+  const server = createServer((req, res) => {
+    void app.handle(req, res);
+  });
+
+  await new Promise((resolveListen, rejectListen) => {
+    server.once('error', rejectListen);
+    server.listen({ port: chosenPort, host: chosenHost, exclusive: true }, () => {
+      server.removeListener('error', rejectListen);
+      resolveListen();
+    });
+  });
+
+  const address = chosenHost.includes(':') ? `[${chosenHost}]` : chosenHost;
+  process.stdout.write(`autoSkill 仪表盘：http://${address}:${chosenPort}  （Ctrl+C 停止）\n`);
+
+  await new Promise((resolveExit) => {
+    let closing = false;
+    let pipeTimer = null;
+
+    const shutdown = async () => {
+      if (closing) return;
+      closing = true;
+      if (pipeTimer) clearInterval(pipeTimer);
+      process.removeListener('SIGINT', shutdown);
+      process.removeListener('SIGTERM', shutdown);
+      const force = setTimeout(() => {
+        server.closeAllConnections?.();
+        resolveExit();
+      }, 5000);
+      force.unref();
+      try {
+        if (app.state.state_events) await app.state.state_events.close();
+        await new Promise((done) => {
+          server.close(() => done());
+          server.closeIdleConnections?.();
+          const drain = setTimeout(() => server.closeAllConnections?.(), 100);
+          drain.unref();
+        });
+        await teardown();
+      } finally {
+        clearTimeout(force);
+        resolveExit();
+      }
+    };
+
+    process.on('SIGINT', shutdown);
+    process.on('SIGTERM', shutdown);
+
+    if (process.env.AUTOSKILL_HOST_PIPE === '1') {
+      if (process.platform === 'win32') {
+        pipeTimer = setInterval(() => {
+          if (!checkStdinPipeAlive()) void shutdown();
+        }, 250);
+        pipeTimer.unref();
+      } else {
+        process.stdin.resume();
+        process.stdin.once('end', () => void shutdown());
+        process.stdin.once('close', () => void shutdown());
+        process.stdin.on('error', () => void shutdown());
+      }
+    }
+  });
+}
