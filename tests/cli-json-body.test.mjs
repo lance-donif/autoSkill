@@ -1,4 +1,3 @@
-import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fixture } from './fixtures/cli-regression-project.mjs';
 

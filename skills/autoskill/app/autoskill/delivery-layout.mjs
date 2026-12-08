@@ -215,14 +215,34 @@ function prepareFullRequirementFolder(rootStr, manifest, reqKey, reqName, { proj
     const [existingKey, existingEntry] = Object.entries(requirements)[0];
     const existingFolderName = uniqueFolderName(existingEntry.name || existingKey, new Set());
     const existingDest = join(root, existingFolderName);
-    mkdirSync(existingDest, { recursive: true });
     const filesToMove = rootFilesForRequirement(root, existingEntry);
+    // Refuse migration before moving anything if any target file already exists on disk.
+    const existingCollision = filesToMove
+      .map((sourceFile) => join(existingDest, basename(sourceFile)))
+      .find((destFile) => existsSync(destFile));
+    if (existingCollision) {
+      const fileName = basename(existingCollision);
+      return {
+        error: {
+          name: fileName,
+          path: existingCollision,
+          code: 'target_exists',
+          reason: `目标子目录「${existingFolderName}」中已存在同名文件「${fileName}」，已保留原文件未覆盖`,
+        },
+      };
+    }
+    mkdirSync(existingDest, { recursive: true });
     const moved = [];
     let failing = null;
     try {
       for (const sourceFile of filesToMove) {
         failing = sourceFile;
         const destFile = join(existingDest, basename(sourceFile));
+        if (existsSync(destFile)) {
+          const existsError = new Error(`目标子目录已存在同名文件：${destFile}`);
+          existsError.code = 'EEXIST';
+          throw existsError;
+        }
         renameSync(sourceFile, destFile);
         moved.push([sourceFile, destFile]);
       }
@@ -236,10 +256,17 @@ function prepareFullRequirementFolder(rootStr, manifest, reqKey, reqName, { proj
         if (isDirectory(existingDest) && !readdirSync(existingDest).length) rmdirSync(existingDest);
       } catch { /* ignore */ }
       const fileName = failing ? basename(failing) : WORKBOOK_NAME;
-      const code = isFileInUse(error, { path: failing }) ? 'file_in_use' : 'permission_denied';
-      const reason = code === 'file_in_use'
-        ? fileInUseMessage(fileName)
-        : `无法将原需求文件「${fileName}」归入子文件夹：${error.name || 'Error'}：${error.message}`;
+      const code = error?.code === 'EEXIST'
+        ? 'target_exists'
+        : (isFileInUse(error, { path: failing }) ? 'file_in_use' : 'permission_denied');
+      let reason;
+      if (code === 'target_exists') {
+        reason = `目标子目录「${existingFolderName}」中已存在同名文件「${fileName}」，已保留原文件未覆盖`;
+      } else if (code === 'file_in_use') {
+        reason = fileInUseMessage(fileName);
+      } else {
+        reason = `无法将原需求文件「${fileName}」归入子文件夹：${error.name || 'Error'}：${error.message}`;
+      }
       return { error: { name: fileName, path: failing || root, code, reason } };
     }
     existingEntry.folder_name = existingFolderName;
@@ -253,6 +280,12 @@ function prepareFullRequirementFolder(rootStr, manifest, reqKey, reqName, { proj
     };
   }
 
+  // Avoid colliding with untracked pre-existing folders or files in the delivery root.
+  if (isDirectory(root)) {
+    for (const entryName of readdirSync(root)) {
+      usedFolders.add(entryName);
+    }
+  }
   const newFolderName = uniqueFolderName(reqName, usedFolders);
   const newFolder = join(root, newFolderName);
   mkdirSync(newFolder, { recursive: true });

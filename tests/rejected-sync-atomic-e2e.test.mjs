@@ -9,6 +9,14 @@ import { fileURLToPath } from 'node:url';
 import { openZip, packZip } from '../skills/autoskill/app/autoskill/zip.mjs';
 
 const main = fileURLToPath(new URL('../skills/autoskill/app/autoskill/main.mjs', import.meta.url));
+function parseCommandResult(args, expected, err, stdout, stderr) {
+  const code = err ? err.code : 0;
+  const value = JSON.parse(stdout);
+  if (expected === null) return { code, value };
+  assert.equal(code, expected, [args.join(' '), stdout, stderr].join('\n'));
+  return value;
+}
+
 function command(home) {
   mkdirSync(home, { recursive: true });
   const env = { ...process.env, HOME: home, USERPROFILE: home, AUTOSKILL_WORKSPACE: join(home, 'ws'),
@@ -17,12 +25,11 @@ function command(home) {
     const child = execFile(process.execPath, [main, '--session', 'mock-dependencies', ...args],
       { cwd: home, env, timeout: 45_000, maxBuffer: 2_000_000 }, (err, stdout, stderr) => {
         try {
-          const value = JSON.parse(stdout);
-          if (expected !== null) assert.equal(err ? err.code : 0, expected, [args.join(' '), stdout, stderr].join('\n'));
-          resolve(expected === null ? { code: err ? err.code : 0, value } : value);
+          resolve(parseCommandResult(args, expected, err, stdout, stderr));
         } catch (error) { reject(error); }
       });
-    child.stdin.end(body === undefined ? '' : (typeof body === 'string' ? body : JSON.stringify(body)));
+    const payload = body === undefined ? '' : (typeof body === 'string' ? body : JSON.stringify(body));
+    child.stdin.end(payload);
   });
 }
 

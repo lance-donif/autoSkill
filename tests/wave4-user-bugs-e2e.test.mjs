@@ -313,15 +313,15 @@ test('BUG-37: Session.runOne prioritizes auth_override account runtime variables
 
 test('BUG-38, BUG-39, BUG-40: GET project password exposure, scoped DELETE session, and non-nested auth-transfer session save', async () => {
   await withWorkspace(async (ws) => {
-    const platA = platformAccounts.upsertPlatform('plat-a', { name: 'Plat A' });
-    const platB = platformAccounts.upsertPlatform('plat-b', { name: 'Plat B' });
-    const accA = platformAccounts.upsertAccount('acc-a', {
+    platformAccounts.upsertPlatform('plat-a', { name: 'Plat A' });
+    platformAccounts.upsertPlatform('plat-b', { name: 'Plat B' });
+    platformAccounts.upsertAccount('acc-a', {
       platform_id: 'plat-a',
       label: 'Acc A',
       username: 'userA',
       password: 'mock-password-A',
     });
-    const accB = platformAccounts.upsertAccount('acc-b', {
+    platformAccounts.upsertAccount('acc-b', {
       platform_id: 'plat-b',
       label: 'Acc B',
       username: 'userB',
@@ -417,9 +417,9 @@ test('BUG-41: stress load mode spawns each step once and never exceeds max_concu
 
 test('BUG-42: PATCH /api/tasks/:id switching environment_id updates or clears stale account_id', async () => {
   await withWorkspace(async (ws) => {
-    const plat = platformAccounts.upsertPlatform('plat-sched', { name: 'Sched Plat' });
-    const accDev = platformAccounts.upsertAccount('acc-dev', { platform_id: 'plat-sched', label: 'Dev', username: 'dev', password: 'mock-pass' });
-    const accStage = platformAccounts.upsertAccount('acc-stage', { platform_id: 'plat-sched', label: 'Stage', username: 'stg', password: 'mock-pass' });
+    platformAccounts.upsertPlatform('plat-sched', { name: 'Sched Plat' });
+    platformAccounts.upsertAccount('acc-dev', { platform_id: 'plat-sched', label: 'Dev', username: 'dev', password: 'mock-pass' });
+    platformAccounts.upsertAccount('acc-stage', { platform_id: 'plat-sched', label: 'Stage', username: 'stg', password: 'mock-pass' });
 
     projects.createProject('Sched Proj', 'http://127.0.0.1:19991', 'web', 'w4-sched');
     projects.updateProject('w4-sched', {
@@ -474,9 +474,9 @@ test('BUG-42: PATCH /api/tasks/:id switching environment_id updates or clears st
 
 test('BUG-43, BUG-44, BUG-45, BUG-46, BUG-48: sync export filtering, no platform leak, share import accounts, autoscan default dir, multipart sourceName', async () => {
   await withWorkspace(async (ws) => {
-    const platUsed = platformAccounts.upsertPlatform('plat-used', { name: 'Used Plat' });
-    const platOther = platformAccounts.upsertPlatform('plat-other', { name: 'Unrelated Plat' });
-    const accUsed = platformAccounts.upsertAccount('acc-used', { platform_id: 'plat-used', label: 'Used', username: 'u1', password: 'mock-pass' });
+    platformAccounts.upsertPlatform('plat-used', { name: 'Used Plat' });
+    platformAccounts.upsertPlatform('plat-other', { name: 'Unrelated Plat' });
+    platformAccounts.upsertAccount('acc-used', { platform_id: 'plat-used', label: 'Used', username: 'u1', password: 'mock-pass' });
     platformAccounts.upsertAccount('acc-other', { platform_id: 'plat-other', label: 'Other', username: 'u2', password: 'mock-pass' });
 
     const syncSrv = await startHttpServer((_req, res) => {

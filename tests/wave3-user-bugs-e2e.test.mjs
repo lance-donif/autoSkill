@@ -136,7 +136,7 @@ test('Wave-3 Chromium UI replay suite (BUG-27, BUG-28, BUG-29, BUG-30, BUG-33)',
     </script>
   </body></html>`;
 
-  const srv = await startHttpServer((req, res) => {
+  const srv = await startHttpServer((_req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(html);
   });
@@ -237,16 +237,16 @@ test('BUG-34: Tabs.sync tolerates transient empty URL on newly opened tab and ke
   const tab1 = { id: 'p1', url: 'http://127.0.0.1:8080/home' };
   const tab2 = { id: 'p2', polls: 0 };
   const tabs = new Tabs(
-    async () => [tab1, tab2],
-    async () => {},
-    async () => tab2,
-    async () => {},
-    async (h) => {
+    () => [tab1, tab2],
+    () => { /* noop */ },
+    () => tab2,
+    () => { /* noop */ },
+    (h) => {
       if (h === tab1) return h.url;
       h.polls += 1;
       return h.polls === 1 ? '' : 'http://127.0.0.1:8080/report?id=1';
     },
-    async () => {},
+    () => { /* noop */ },
     tab1,
   );
   const active = await tabs.sync({
@@ -261,13 +261,13 @@ test('Wave-3 Dashboard E2E suite (BUG-31 & BUG-32)', async (t) => {
   const ws = mkdtempSync(join(tmpdir(), 'autoskill-wave3-e2e-'));
   t.after(() => rmSync(ws, { recursive: true, force: true }));
 
-  const targetSrv = await startHttpServer((req, res) => {
+  const targetSrv = await startHttpServer((_req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok: true }));
   });
   t.after(() => targetSrv.close());
 
-  await paths.withWorkspace(ws, async () => {
+  paths.withWorkspace(ws, () => {
     projects.create('Wave3项目', targetSrv.baseUrl, '', 'wave3');
     const uiCase = builder.ui_case('TC-W3-UI-001', '上传与弹窗校验', {
       start_url: targetSrv.baseUrl,

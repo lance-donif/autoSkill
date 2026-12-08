@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -691,5 +691,144 @@ test('plan executionGate blocks premature completion when unexecuted or when pas
     });
   } finally {
     rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test('adding a second requirement never overwrites an existing workbook in target subdirectories, even with --overwrite-delivery', async () => {
+  // Scenario 1: single -> multi migration refuses to replace an existing workbook in requirement 1's target subfolder.
+  const ws1 = makeWorkspace();
+  try {
+    await paths.withWorkspace(ws1.root, async () => {
+      const pid = projects.create('订单系统', 'http://127.0.0.1:9999', '', 'order-mig', ws1.root).id;
+      const d1 = writeJsonFile(join(ws1.folder, 'd1.json'), [{
+        id: 'TC-001',
+        title: '主流程下单',
+        business_path: ['订单系统', '下单'],
+        steps: ['提交订单'],
+        expected: ['1. 下单成功。'],
+        source: '需求甲',
+      }]);
+      const d2 = writeJsonFile(join(ws1.folder, 'd2.json'), [{
+        id: 'TC-002',
+        title: '优惠券核销',
+        business_path: ['订单系统', '优惠券'],
+        steps: ['使用优惠券'],
+        expected: ['1. 优惠金额生效。'],
+        source: '需求乙',
+      }]);
+      const w1 = plan.write(pid, d1, { requirement: '需求甲', root: ws1.root });
+      const w2 = plan.write(pid, d2, { requirement: '需求乙', root: ws1.root });
+
+      const r1 = await deliverables.planReceipt(pid, {
+        sourcePath: w1.delivery_excel,
+        requirement: '需求甲',
+        force: false,
+        root: ws1.root,
+        deliveryDir: ws1.devRepo,
+        deps: { deliveryLayout },
+      });
+      assert.equal(r1.status, 'delivered');
+
+      const dRoot = deliveryLayout.deliveryRoot(ws1.devRepo, ws1.root);
+      const rootWb = join(dRoot, deliveryLayout.WORKBOOK_NAME);
+      const rootWbBefore = readFileSync(rootWb);
+
+      // Pre-existing workbook inside requirement 1's target subfolder.
+      const existingSubWb = join(dRoot, '需求甲', deliveryLayout.WORKBOOK_NAME);
+      mkdirSync(join(dRoot, '需求甲'), { recursive: true });
+      const sentinelBytes = Buffer.from('SENTINEL-EXISTING-WORKBOOK-CONTENT-A', 'utf8');
+      writeFileSync(existingSubWb, sentinelBytes);
+
+      // Adding second requirement WITHOUT overwrite must NOT replace existingSubWb.
+      const r2NoForce = await deliverables.planReceipt(pid, {
+        sourcePath: w2.delivery_excel,
+        requirement: '需求乙',
+        force: false,
+        root: ws1.root,
+        deliveryDir: ws1.devRepo,
+        deps: { deliveryLayout },
+      });
+      assert.equal(r2NoForce.status, 'conflict');
+      assert.equal(r2NoForce.written, false);
+      assert.deepEqual(readFileSync(existingSubWb), sentinelBytes, 'existing workbook in subfolder must remain intact without force');
+      assert.deepEqual(readFileSync(rootWb), rootWbBefore, 'root workbook must remain intact on migration conflict');
+      assert.equal(deliveryLayout.loadManifest(dRoot, ws1.root).mode, 'single');
+
+      // Adding second requirement WITH --overwrite-delivery (force: true) must STILL NOT replace existingSubWb.
+      const r2Force = await deliverables.planReceipt(pid, {
+        sourcePath: w2.delivery_excel,
+        requirement: '需求乙',
+        force: true,
+        root: ws1.root,
+        deliveryDir: ws1.devRepo,
+        deps: { deliveryLayout },
+      });
+      assert.equal(r2Force.status, 'conflict');
+      assert.equal(r2Force.written, false);
+      assert.deepEqual(readFileSync(existingSubWb), sentinelBytes, 'existing workbook in subfolder must remain intact even with force=true');
+      assert.deepEqual(readFileSync(rootWb), rootWbBefore);
+      assert.equal(deliveryLayout.loadManifest(dRoot, ws1.root).mode, 'single');
+    });
+  } finally {
+    rmSync(ws1.folder, { recursive: true, force: true });
+  }
+
+  // Scenario 2: adding a second requirement when an untracked subfolder with the same name already contains a workbook.
+  const ws2 = makeWorkspace();
+  try {
+    await paths.withWorkspace(ws2.root, async () => {
+      const pid = projects.create('订单系统', 'http://127.0.0.1:9999', '', 'order-new', ws2.root).id;
+      const d1 = writeJsonFile(join(ws2.folder, 'd1.json'), [{
+        id: 'TC-001',
+        title: '主流程下单',
+        business_path: ['订单系统', '下单'],
+        steps: ['提交订单'],
+        expected: ['1. 下单成功。'],
+        source: '需求甲',
+      }]);
+      const d2 = writeJsonFile(join(ws2.folder, 'd2.json'), [{
+        id: 'TC-002',
+        title: '优惠券核销',
+        business_path: ['订单系统', '优惠券'],
+        steps: ['使用优惠券'],
+        expected: ['1. 优惠金额生效。'],
+        source: '需求乙',
+      }]);
+      const w1 = plan.write(pid, d1, { requirement: '需求甲', root: ws2.root });
+      const w2 = plan.write(pid, d2, { requirement: '需求乙', root: ws2.root });
+
+      const r1 = await deliverables.planReceipt(pid, {
+        sourcePath: w1.delivery_excel,
+        requirement: '需求甲',
+        force: false,
+        root: ws2.root,
+        deliveryDir: ws2.devRepo,
+        deps: { deliveryLayout },
+      });
+      assert.equal(r1.status, 'delivered');
+
+      const dRoot = deliveryLayout.deliveryRoot(ws2.devRepo, ws2.root);
+      const untrackedSubWb = join(dRoot, '需求乙', deliveryLayout.WORKBOOK_NAME);
+      mkdirSync(join(dRoot, '需求乙'), { recursive: true });
+      const sentinelBytes = Buffer.from('SENTINEL-UNTRACKED-WORKBOOK-CONTENT-B', 'utf8');
+      writeFileSync(untrackedSubWb, sentinelBytes);
+
+      // Even when --overwrite-delivery (force: true) is passed for the new requirement, the pre-existing workbook must NOT be replaced.
+      const r2Force = await deliverables.planReceipt(pid, {
+        sourcePath: w2.delivery_excel,
+        requirement: '需求乙',
+        force: true,
+        root: ws2.root,
+        deliveryDir: ws2.devRepo,
+        deps: { deliveryLayout },
+      });
+      assert.equal(r2Force.status, 'delivered');
+      assert.deepEqual(readFileSync(untrackedSubWb), sentinelBytes, 'pre-existing untracked workbook must never be overwritten even with force=true');
+      assert.notEqual(r2Force.destination, untrackedSubWb);
+      assert.ok(existsSync(r2Force.destination), 'new requirement workbook should be written to a non-colliding folder');
+      assert.ok(existsSync(join(dRoot, '需求甲', deliveryLayout.WORKBOOK_NAME)), 'requirement 1 workbook should migrate cleanly');
+    });
+  } finally {
+    rmSync(ws2.folder, { recursive: true, force: true });
   }
 });
