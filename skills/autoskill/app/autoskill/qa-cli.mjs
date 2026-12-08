@@ -79,7 +79,7 @@ export async function start(projectId, opts = {}) {
     headed: browserConfig.headed(),
     browser_mode: binfo.mode,
     browser_using: binfo.using,
-    viewport: '1920x1080',
+    viewport: browserConfig.headed() ? 'maximized' : '1920x1080',
   };
   return res;
 }

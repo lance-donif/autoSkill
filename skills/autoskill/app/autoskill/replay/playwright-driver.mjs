@@ -140,7 +140,7 @@ export class PlaywrightDriver {
     if (problem) throw new Error(problem);
     const options = {
       headless: this.headless,
-      args: [...QUIET_CHROME_ARGS, '--window-size=1920,1080'],
+      args: [...QUIET_CHROME_ARGS, ...(this.headless ? ['--window-size=1920,1080'] : ['--start-maximized'])],
     };
     const runtime = this.config._execution_runtime;
     const [chosen, ours] = runtime !== undefined && runtime !== null
@@ -209,7 +209,7 @@ export class PlaywrightDriver {
     this.context = await this.browser.newContext({
       storageState: cleanState ?? undefined,
       ignoreHTTPSErrors: ir.ignore_https_errors(this.config, resolvedTarget),
-      viewport: { width: 1920, height: 1080 },
+      viewport: this.headless ? { width: 1920, height: 1080 } : null,
     });
     if (sessionStorageMap && typeof sessionStorageMap === 'object' && Object.keys(sessionStorageMap).length) {
       const payload = JSON.stringify(sessionStorageMap);

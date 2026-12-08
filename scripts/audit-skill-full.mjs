@@ -31,8 +31,8 @@ function checkViewportAndBrowserDefaults() {
   const bcfgSrc = readFileSync(join(ROOT, 'skills/autoskill/app/autoskill/browser-config.mjs'), 'utf8');
   assert.ok(sessSrc.includes("'set', 'viewport', '1920', '1080'") || sessSrc.includes('"set", "viewport", "1920", "1080"'),
     'Recorder does not enforce 1920x1080 viewport');
-  assert.ok(drvSrc.includes('viewport: { width: 1920, height: 1080 }'), 'Playwright driver missing 1920x1080 viewport');
-  assert.ok(!drvSrc.includes('no_viewport'), 'Playwright driver still bypasses 1080p in headed mode');
+  assert.ok(drvSrc.includes('this.headless ? { width: 1920, height: 1080 } : null'), 'Playwright driver must use 1920x1080 in headless and native maximized viewport in headed mode');
+  assert.ok(sessSrc.includes('if (browserConfig.headed()) return;'), 'Recorder fitWindow must keep native maximized viewport in headed mode');
   assert.ok(bcfgSrc.includes('msedge.exe') && bcfgSrc.includes('chrome.exe'), 'Built-in Windows Chrome/Edge detection missing');
 
   const keys = ['AUTOSKILL_WORKSPACE', 'AUTOSKILL_BROWSER', 'AUTOSKILL_CHROMIUM', 'AUTOSKILL_HEADED'];

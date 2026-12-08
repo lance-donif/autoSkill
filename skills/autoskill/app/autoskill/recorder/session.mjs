@@ -542,6 +542,7 @@ export class PageProbe {
 }
 
 function fitWindow() {
+  if (browserConfig.headed()) return;
   try { agent.call(sessionName(), ['set', 'viewport', '1920', '1080'], { check: false }); }
   catch { /* Small viewport is non-fatal. */ }
 }

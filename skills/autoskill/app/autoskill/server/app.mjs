@@ -1428,7 +1428,8 @@ async function executeBrowserRaw(body, request) {
     }
 
     let viewport1080 = Boolean(mode?.viewport_1080);
-    if (['open', 'navigate', 'goto'].includes(args[0])
+    if (!effectiveHeaded
+      && ['open', 'navigate', 'goto'].includes(args[0])
       && (hadInitialLaunch || !viewport1080)
       && !args.some((a) => ['--viewport', '--viewport-size'].includes(a.split('=', 1)[0]))) {
       try {
