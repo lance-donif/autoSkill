@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openZip } from '../skills/autoskill/app/autoskill/zip.mjs';
+import { buildIncrementalZip, INCREMENTAL_FILENAME } from './build-incremental-bundle.mjs';
 import * as legacy from './publish-windows-release.mjs';
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -264,7 +265,7 @@ export async function main(argv = process.argv.slice(2), { request = legacy.api 
     throw new Error('Release tag must match package.json version');
   }
   const targetKeys = Object.keys(TARGETS);
-  const archives = walkFiles(args.build).filter((p) => p.endsWith('.zip'));
+  const archives = walkFiles(args.build).filter((p) => p.endsWith('.zip') && p.split(/[\\/]/).pop() !== INCREMENTAL_FILENAME);
   const archiveNames = new Set(archives.map((p) => p.split(/[\\/]/).pop()));
   if (archives.length !== targetKeys.length || targetKeys.some((k) => !archiveNames.has(k))) {
     throw new Error('Exactly one Windows x64, Linux x64 and Linux ARM64 archive is required');
@@ -286,15 +287,23 @@ export async function main(argv = process.argv.slice(2), { request = legacy.api 
       runtime_files_verified: receipts[i].runtime_files_verified,
     });
   }
+  const incrementalPath = join(args.build, INCREMENTAL_FILENAME);
+  const incrementalData = buildIncrementalZip(incrementalPath);
   const proofFile = join(args.proof, 'offline-verification.json');
   const proofBuf = Buffer.from(JSON.stringify(receipts, null, 2) + '\n', 'utf8');
   writeFileSync(proofFile, proofBuf);
   const proofData = { file: 'offline-verification.json', bytes: proofBuf.length, sha256: sha256Bytes(proofBuf) };
   const checksumFile = join(args.proof, 'SHA256SUMS.txt');
-  const checksumBuf = Buffer.from(packages.map((p) => `${p.sha256}  ${p.file}\n`).join(''), 'ascii');
+  const checksumEntries = [...packages, incrementalData];
+  const checksumBuf = Buffer.from(checksumEntries.map((p) => `${p.sha256}  ${p.file}\n`).join(''), 'ascii');
   writeFileSync(checksumFile, checksumBuf);
   const checksumData = { file: 'SHA256SUMS.txt', bytes: checksumBuf.length, sha256: sha256Bytes(checksumBuf) };
-  const files = [...archives.map((a, i) => [a, packages[i]]), [proofFile, proofData], [checksumFile, checksumData]];
+  const files = [
+    ...archives.map((a, i) => [a, packages[i]]),
+    [incrementalPath, incrementalData],
+    [proofFile, proofData],
+    [checksumFile, checksumData],
+  ];
   writeFileSync(join(args.proof, 'archive-check.json'), JSON.stringify(packages, null, 2) + '\n', 'utf8');
   const notesFile = join(ROOT, 'docs', 'releases', `${tag}.md`);
   const highlights = existsSync(notesFile) ? readFileSync(notesFile, 'utf8').trim() + '\n\n' : '';
@@ -308,6 +317,7 @@ export async function main(argv = process.argv.slice(2), { request = legacy.api 
     '| autoSkill-Windows-x64-Offline.zip | Windows 10/11 Intel/AMD x64 |',
     '| autoSkill-Linux-x64-Offline.zip | Linux x86_64 |',
     '| autoSkill-Linux-arm64-Offline.zip | Linux ARM64 / 统信 UOS ARM64（鲲鹏、飞腾等） |',
+    '| autoSkill-Incremental.zip | 跨平台轻量增量升级包（约 1~2MB，在仪表盘「数据与同步 → 增量包升级」直接上传更新，免重下 245MB 离线包） |',
     '',
     '各包均包含原生 Node.js 24、Chrome for Testing、agent-browser、Playwright、ONNX 验证码和原生压测运行时。解压根目录可作为 DSH 的本地插件目录。Linux / UOS 先运行 `sh setup-linux.sh`，详见包内 docs/Linux-DSH.md。',
     '',
@@ -325,7 +335,7 @@ export async function main(argv = process.argv.slice(2), { request = legacy.api 
     '',
     '| 附件 | 字节 | SHA-256 |',
     '| --- | ---: | --- |',
-    ...packages.map((p) => `| ${p.file} | ${p.bytes.toLocaleString('en-US')} | \`${p.sha256}\` |`),
+    ...checksumEntries.map((p) => `| ${p.file} | ${p.bytes.toLocaleString('en-US')} | \`${p.sha256}\` |`),
   ].join('\n') + '\n';
 
   const [release, finals] = await publish(files, notes, tag, commit, { request });
@@ -350,6 +360,7 @@ export async function main(argv = process.argv.slice(2), { request = legacy.api 
     release_id: release.id,
     release_url: release.html_url,
     verification,
+    incremental_asset: { ...incrementalData, asset_id: finals.at(-3).id, download_url: finals.at(-3).browser_download_url },
     checksum_asset: { ...checksumData, asset_id: finals.at(-1).id, download_url: finals.at(-1).browser_download_url },
     verification_asset: { ...proofData, asset_id: finals.at(-2).id, download_url: finals.at(-2).browser_download_url },
     real_dsh_agent_sandbox_verified: false,

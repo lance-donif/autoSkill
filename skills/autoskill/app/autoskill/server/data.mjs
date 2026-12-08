@@ -1,6 +1,10 @@
 // Data management routes operate on complete roots and do not replace the running program.
-import { basename } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, extname, join } from 'node:path';
 import * as dataStore from '../data-store.mjs';
+import * as patchUpdate from '../patch-update.mjs';
+import * as paths from '../paths.mjs';
 import { FileResponse, JSONResponse } from './http.mjs';
 
 export function register(app) {
@@ -41,5 +45,37 @@ export function register(app) {
   app.get('/api/data/exports/{export_id}', ({ request }) => {
     const file = dataStore.downloadFile(request.path_params.export_id);
     return new FileResponse(file, { filename: basename(String(file)), media_type: 'application/zip' });
+  });
+
+  app.get('/api/system/patch-status', () => patchUpdate.readCurrentStatus());
+
+  app.post('/api/system/apply-patch', async (request) => {
+    const contentType = (request.headers.get('content-type', '') || '').toLowerCase();
+    if (!contentType.includes('multipart/form-data')) {
+      throw new Error('请通过 multipart/form-data 上传增量更新 ZIP 文件');
+    }
+    const form = await request.form();
+    const upload = form.get('file');
+    if (!upload?.isUpload) {
+      throw new Error('请选择要上传的增量更新 ZIP 文件');
+    }
+    const filename = basename(upload.filename || 'incremental.zip');
+    const suffix = extname(filename).toLowerCase() || '.zip';
+    const folder = join(paths.localPath(), 'patches');
+    mkdirSync(folder, { recursive: true });
+    const tempPath = join(folder, `patch-${randomUUID().replaceAll('-', '')}${suffix}`);
+    try {
+      const data = await upload.read();
+      if (data.length > 40 * 1024 * 1024) {
+        throw new Error('上传包体积超过 40MB 上限（请上传轻量增量包 autoSkill-Incremental.zip，而非 240MB+ 完整离线包）');
+      }
+      writeFileSync(tempPath, data);
+      return patchUpdate.applyPatchZip(tempPath);
+    } finally {
+      await upload.close?.();
+      try {
+        if (existsSync(tempPath)) unlinkSync(tempPath);
+      } catch { /* ignore */ }
+    }
   });
 }

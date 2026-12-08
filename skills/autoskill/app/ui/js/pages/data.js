@@ -57,6 +57,46 @@ function importPanel(status, shared) {
   }));
 }
 
+
+function patchPanel(patchStatus, shared) {
+  const curVer = patchStatus?.current_version || '未知';
+  const fileInput = h('input', {
+    id: 'patch-upload-input',
+    class: 'input',
+    type: 'file',
+    accept: '.zip,application/zip',
+    'aria-label': '选择增量更新包',
+    'data-testid': 'patch-file-input',
+  });
+  const fields = h('div', { class: 'stack' },
+    h('p', { class: 'sub' }, `当前程序版本：v${curVer} · 仅更新前端与核心脚本（约 1~2MB），保留随包浏览器、Node 运行时与全部本地测试数据。`),
+    h('div', { class: 'field' }, h('label', { htmlFor: 'patch-upload-input' }, '增量更新包（autoSkill-Incremental.zip）'), fileInput));
+  return card('增量包升级', operation({
+    ...shared,
+    label: '上传并应用增量包',
+    fields,
+    run: async () => {
+      const file = fileInput.files?.[0];
+      if (!file) throw new Error('请先选择 autoSkill-Incremental.zip 增量包文件');
+      const form = new FormData();
+      form.append('file', file);
+      const response = await fetch('/api/system/apply-patch', { method: 'POST', body: form });
+      let data = null;
+      try { data = await response.json(); } catch { /* ignore */ }
+      if (!response.ok) throw new Error(data?.detail || data?.error || `应用增量包失败（HTTP ${response.status}）`);
+      return data;
+    },
+    receipt: (value) => {
+      if (value?.status !== 'applied') throw new Error('服务未返回增量更新完成回执');
+      toast(`已升级至 v${value.version}（更新 ${value.updated_files} 个文件）`);
+      return h('div', { class: 'stack', role: 'status', 'data-testid': 'patch-applied-receipt' },
+        h('h3', {}, `已应用增量包：v${value.previous_version} → v${value.version}`),
+        h('p', { class: 'sub' }, `共核验 ${value.total_files} 个程序文件，实际更新 ${value.updated_files} 个文件。`),
+        h('p', { class: 'sub' }, value.hint || '请在 DSH 插件管理中重新启用一次插件或重启服务以加载新版本代码。'));
+    },
+  }));
+}
+
 function exportPanel(shared) {
   const destination = field('data-export-destination', 'ZIP 文件路径（可选）', '', '默认导出位置');
   return card('导出全部数据', operation({
@@ -276,8 +316,10 @@ export async function render(view) {
   catch (error) { replace(view, h('div', { class: 'card' }, errorState(error, () => render(view)))); return; }
   if (typeof status?.root !== 'string' || !status.root) throw new Error('服务没有返回当前数据目录');
   let sync;
+  let patchStatus = null;
   let projects = [];
   try { sync = await api('/sync'); } catch { sync = { files: [], conflicts: [], sync_dir: null, error_dir: null, last_scan: null }; }
+  try { patchStatus = await api('/system/patch-status'); } catch { patchStatus = null; }
   try {
     const all = await projectIndex();
     projects = (all || []).filter((item) => !item.broken);
@@ -296,5 +338,5 @@ export async function render(view) {
       typeof caseSkill === 'string' && h('p', { class: 'sub' }, '用例设计表：' + caseSkill),
     ]),
     h('div', { class: 'data-grid' }, syncCard(sync, projects, status),
-      h('div', { class: 'stack' }, exportPanel(shared), importPanel(status, shared))));
+      h('div', { class: 'stack' }, patchPanel(patchStatus, shared), exportPanel(shared), importPanel(status, shared))));
 }

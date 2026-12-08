@@ -84,7 +84,7 @@ function readPackageVersion() {
       // Try next package manifest.
     }
   }
-  return '3.3.2';
+  return '3.3.3';
 }
 
 const __version__ = readPackageVersion();
