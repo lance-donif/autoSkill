@@ -80,7 +80,7 @@ function readPackageVersion() {
       // Try next package manifest.
     }
   }
-  return '3.3.0';
+  return '3.3.1';
 }
 
 const __version__ = readPackageVersion();
@@ -2143,6 +2143,7 @@ export function createApp(port = 8787, { startWorker = true, role = 'dev' } = {}
         metricsCache.close(paths.workspace());
         bridge.withdraw();
         await worker.close();
+        try { agent.closeAllOwnedControllers?.(); } catch { /* ignore */ }
         if (state.demo_site) {
           await new Promise((done) => state.demo_site.close(() => done()));
           state.demo_site = null;

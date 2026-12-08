@@ -1,7 +1,7 @@
 // Call the bundled agent-browser binary under a fixed offline policy.
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, renameSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { agentBrowser, chrome, headed, QUIET_CHROME_ARGS } from '../browser-config.mjs';
@@ -288,3 +288,32 @@ export function launchArgs(_allowedOrigins, stateFile = null, insecureTls = fals
 
 export const launch_problem = launchProblem;
 export const launch_args = launchArgs;
+
+export function closeAllOwnedControllers() {
+  let folder;
+  try { folder = browserControl(); } catch { return 0; }
+  if (!existsSync(folder)) return 0;
+  let closedCount = 0;
+  let files = [];
+  try { files = readdirSync(folder); } catch { return 0; }
+  for (const name of files) {
+    if (!name.endsWith('.pid')) continue;
+    const session = name.slice(0, -4);
+    const pid = controllerPid(session);
+    if (pid === null || pid === process.pid) continue;
+    const owner = readControl(join(folder, `${session}.owner.json`));
+    if (!runtimeIdentity.owns(pid, owner)) continue;
+    try {
+      if (process.platform === 'win32') {
+        spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 2000 });
+      } else {
+        process.kill(pid, 'SIGTERM');
+      }
+      closedCount += 1;
+    } catch { /* already gone */ }
+    for (const suffix of ['.pid', '.sock', '.owner.json', '.launch.json', '.port']) {
+      discard(join(folder, `${session}${suffix}`));
+    }
+  }
+  return closedCount;
+}

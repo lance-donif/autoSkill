@@ -117,7 +117,20 @@ function missingRuntimeError(spec, skillDir) {
 
 export const FORCE_KILL_TIMEOUT_MS = 3000;
 
-export function killProcessTree(child) {
+let win32JobPromise = null;
+async function loadWin32Job(skillDir) {
+  if (process.platform !== 'win32') return null;
+  if (!win32JobPromise) {
+    win32JobPromise = import(new URL('./app/autoskill/win32.mjs', `file://${skillDir.replaceAll('\\', '/')}/`))
+      .catch(() => null);
+  }
+  return win32JobPromise;
+}
+
+export function killProcessTree(child, jobHandle = null, win32Mod = null) {
+  if (jobHandle && win32Mod?.closeHandle) {
+    try { win32Mod.closeHandle(jobHandle); } catch { /* ignore */ }
+  }
   if (!child || !child.pid) return;
   if (process.platform === 'win32') {
     try {
@@ -151,12 +164,28 @@ export async function apply(ctx, config = {}) {
   }
   const instance = randomUUID();
   const lifetime = new AbortController();
+  const win32Mod = await loadWin32Job(SKILL_DIR);
+  let jobHandle = null;
+  if (win32Mod?.createKillOnCloseJob) {
+    try { jobHandle = win32Mod.createKillOnCloseJob(); } catch { jobHandle = null; }
+  }
   const child = spawn(spec.node, spec.args, { cwd: spec.cwd, windowsHide: true, stdio: ['pipe', 'ignore', 'inherit'],
     env: { ...process.env, ...spec.env, AUTOSKILL_INSTANCE_ID: instance, AUTOSKILL_HOST_PIPE: '1' } });
+  if (jobHandle && child.pid && win32Mod?.assignPidToJob) {
+    try { win32Mod.assignPidToJob(jobHandle, child.pid); } catch { /* ignore */ }
+  }
+  const releaseJob = () => {
+    if (jobHandle && win32Mod?.closeHandle) {
+      const h = jobHandle;
+      jobHandle = null;
+      try { win32Mod.closeHandle(h); } catch { /* ignore */ }
+    }
+  };
   let exited = false;
   let force;
   const onHostExit = () => {
-    if (!exited) killProcessTree(child);
+    if (!exited || jobHandle) killProcessTree(child, jobHandle, win32Mod);
+    jobHandle = null;
   };
   process.once('exit', onHostExit);
   const closed = new Promise((resolveDone) => {
@@ -164,6 +193,7 @@ export async function apply(ctx, config = {}) {
       exited = true;
       clearTimeout(force);
       process.off('exit', onHostExit);
+      releaseJob();
       const unexpected = !lifetime.signal.aborted;
       const failed = codeOrError instanceof Error || (typeof codeOrError === 'number' && codeOrError !== 0);
       emitRuntimeLog(spec.workspace, unexpected || failed ? 'warn' : 'info', 'plugin.exit', {
@@ -182,8 +212,13 @@ export async function apply(ctx, config = {}) {
       lifetime.abort();
       if (!exited) {
         try { child.stdin.end(); } catch { /* ignore */ }
-        force = setTimeout(() => killProcessTree(child), FORCE_KILL_TIMEOUT_MS);
+        force = setTimeout(() => {
+          killProcessTree(child, jobHandle, win32Mod);
+          jobHandle = null;
+        }, FORCE_KILL_TIMEOUT_MS);
         force.unref();
+      } else {
+        releaseJob();
       }
     }
     return closed;

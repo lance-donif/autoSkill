@@ -434,6 +434,14 @@ export class Worker {
         timeoutAbort.abort();
       }
     }
+    for (const [pid, entry] of _executors.entries()) {
+      try { entry.kill?.('SIGKILL'); } catch { /* ignore */ }
+      _executors.delete(pid);
+    }
+    for (const [pid, entry] of _dispatchers.entries()) {
+      try { entry.child?.kill?.('SIGKILL'); } catch { /* ignore */ }
+      _dispatchers.delete(pid);
+    }
   }
 }
 
