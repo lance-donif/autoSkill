@@ -30,6 +30,69 @@ function floating(value) {
 
 const TYPES = { int: integer, float: floating, str: String };
 
+export const ROOT_VALUE_FLAGS = new Set(
+  grammar[0].options
+    .filter(([, opts]) => !opts?.action)
+    .flatMap(([names]) => names),
+);
+
+const ROOT_BOOL_FLAGS = new Set(
+  grammar[0].options
+    .filter(([, opts]) => opts?.action === 'store_true' || opts?.action === 'store_false')
+    .flatMap(([names]) => names),
+);
+
+function detectTopCommand(argv) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--') return null;
+    if (ROOT_VALUE_FLAGS.has(arg)) {
+      i += 1;
+      continue;
+    }
+    if ([...ROOT_VALUE_FLAGS].some((flag) => arg.startsWith(`${flag}=`))) continue;
+    if (ROOT_BOOL_FLAGS.has(arg)) continue;
+    if (arg.startsWith('-')) continue;
+    return arg;
+  }
+  return null;
+}
+
+export function hoistRootFlags(argv) {
+  const tokens = [...argv];
+  const topCommand = detectTopCommand(tokens);
+  const skipAfterBrowser = topCommand === 'browser' ? new Set(['--session']) : new Set();
+  const hoisted = [];
+  const rest = [];
+  let seenBrowser = false;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const arg = tokens[i];
+    if (arg === '--') {
+      rest.push(...tokens.slice(i));
+      break;
+    }
+    if (topCommand === 'browser' && !seenBrowser && arg === 'browser') {
+      seenBrowser = true;
+      rest.push(arg);
+      continue;
+    }
+    const skipThis = seenBrowser && skipAfterBrowser.size > 0;
+    const isValFlag = ROOT_VALUE_FLAGS.has(arg) && !(skipThis && skipAfterBrowser.has(arg));
+    const hasEqValFlag = [...ROOT_VALUE_FLAGS].some(
+      (flag) => arg.startsWith(`${flag}=`) && !(skipThis && skipAfterBrowser.has(flag)),
+    );
+    const isBoolFlag = ROOT_BOOL_FLAGS.has(arg) && !(skipThis && skipAfterBrowser.has(arg));
+    if (isValFlag && i + 1 < tokens.length) {
+      hoisted.push(arg, tokens[++i]);
+    } else if (hasEqValFlag || isBoolFlag) {
+      hoisted.push(arg);
+    } else {
+      rest.push(arg);
+    }
+  }
+  return [...hoisted, ...rest];
+}
+
 export function parser() {
   const root = new Parser({ prog: 'autoskill', description: grammar[0].description });
   const branches = new Map();
@@ -47,23 +110,6 @@ export function parser() {
     if (rule.subcommand) branches.set(rule.name, selected.add_subparsers({ dest: rule.subcommand, required: true }));
   }
   return root;
-}
-
-function moveSession(argv) {
-  if (argv.slice(0, 3).includes('browser')) return [...argv];
-  const session = [];
-  const rest = [];
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === '--session' && i + 1 < argv.length) {
-      session.push(arg, argv[++i]);
-    } else if (arg.startsWith('--session=')) {
-      session.push(arg);
-    } else {
-      rest.push(arg);
-    }
-  }
-  return [...session, ...rest];
 }
 
 export function undoMsys(args, root = process.env.AUTOSKILL_MSYS_ROOT) {
@@ -97,5 +143,5 @@ function normalizeBrowserFlags(args) {
 }
 
 export function parseCommand(argv, env = process.env) {
-  return normalizeBrowserFlags(undoMsys(parser().parse_args(moveSession(argv)), env.AUTOSKILL_MSYS_ROOT));
+  return normalizeBrowserFlags(undoMsys(parser().parse_args(hoistRootFlags(argv)), env.AUTOSKILL_MSYS_ROOT));
 }

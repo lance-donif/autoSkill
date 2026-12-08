@@ -1176,22 +1176,10 @@ async function runMain(args, argv) {
 }
 
 export async function main(argv = null) {
-  let rawArgv = [...(argv === null ? process.argv.slice(2) : argv)];
-  if (rawArgv.length && !rawArgv.slice(0, 3).includes('browser')) {
-    const hoisted = [];
-    const rest = [];
-    for (let idx = 0; idx < rawArgv.length; idx += 1) {
-      const tok = rawArgv[idx];
-      if (tok === '--session' && idx + 1 < rawArgv.length) hoisted.push(tok, rawArgv[++idx]);
-      else if (tok.startsWith('--session=')) hoisted.push(tok);
-      else rest.push(tok);
-    }
-    rawArgv = [...hoisted, ...rest];
-  }
+  const rawArgv = cliArguments.hoistRootFlags(argv === null ? process.argv.slice(2) : argv);
   let args;
   try {
-    args = cliArguments.parser().parse_args(rawArgv);
-    undoMsys(args);
+    args = cliArguments.parseCommand(rawArgv);
     commandInput.runtimeContext(args.runtime_context || process.env.AUTOSKILL_RUNTIME_CONTEXT);
     if (args.host_session !== undefined && args.host_session !== null) {
       process.env.AUTOSKILL_HOST_SESSION_ID = args.host_session;

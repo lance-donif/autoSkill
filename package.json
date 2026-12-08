@@ -43,7 +43,8 @@
     "lint:landmines": "node .github/landmines/node_modules/oxlint/bin/oxlint .",
     "test": "node scripts/run-tests.mjs",
     "test:fast": "node scripts/run-tests.mjs --fast",
-    "verify:node24": "node scripts/node24-smoke.mjs"
+    "verify:node24": "node scripts/node24-smoke.mjs",
+    "verify:cli-matrix": "node scripts/verify-cli-matrix.mjs"
   },
   "dependencies": {
     "ajv": "8.20.0",
