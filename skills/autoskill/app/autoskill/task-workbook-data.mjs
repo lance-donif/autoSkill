@@ -395,10 +395,20 @@ function buildRow(group, identity, data) {
       environment.push(labelText);
     }
   }
+  const coversList = [...new Set(group.items.flatMap((item) => {
+    const raw = item.definition?.covers ?? item.definition?.extensions?.covers;
+    return Array.isArray(raw) ? raw.map((s) => String(s || '').trim()).filter(Boolean) : [];
+  }))];
+  const baseTrace = path[path.length - 1];
+  const traceText = coversList.length > 1 ? `${baseTrace}（覆盖 ${coversList.length} 场景）` : baseTrace;
+  if (coversList.length > 1) {
+    const impactSuffix = verdict === '失败' ? '；当前失败影响上述全部关联场景验收' : '';
+    remarks.push(`覆盖场景(${coversList.length})：${coversList.join(', ')}${impactSuffix}`);
+  }
   return {
     id: identity,
     name: path.map((part) => part.replace(CHAPTER, '').trim()).join('-'),
-    trace: path[path.length - 1],
+    trace: traceText,
     description,
     preconditions,
     steps,

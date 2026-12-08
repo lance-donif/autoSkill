@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
 
 export const LOCATOR_KINDS = ['testid', 'role', 'label', 'placeholder', 'text', 'css', 'xpath'];
@@ -42,6 +43,8 @@ export const ASSERTIONS = {
   url: [false, ['expected']],
   url_contains: [false, ['expected']],
   title: [false, ['expected']],
+  table_sum_equals: [true, ['summary_target']],
+  formula_equals: [true, ['expression']],
 };
 export const ACTION_NAMES = {
   goto: '打开', reload: '刷新页面', fill: '输入', type: '逐字输入', click: '点击',
@@ -53,10 +56,35 @@ export const ACTION_NAMES = {
 export const ASSERTION_NAMES = {
   visible: '可见', hidden: '不可见', enabled: '可用', disabled: '禁用', count: '数量为', min_count: '数量至少为', text: '文本为', contains: '文本包含', not_contains: '文本不包含',
   value: '输入值为', checked: '勾选状态为', attribute: '属性', url: '地址为', url_contains: '地址包含', title: '页面标题为',
+  table_sum_equals: '明细累加等于汇总', formula_equals: '公式计算等于',
 };
 export const LOCATOR_LABELS = { testid: '测试标识', label: '标签', placeholder: '占位提示', text: '文字', css: '选择器', xpath: 'XPath' };
 export const RAND = '{{RAND}}';
-export const VARIABLE = /\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}/g;
+const BUILTIN_DYNAMIC_RE = /^(timestamp|timestamp_ms|random(?::(\d+))?|uuid|run_seq)$/;
+export const VARIABLE = /\{\{([A-Za-z_][A-Za-z0-9_:]*)\}\}/g;
+
+function createBuiltinVariables(seq = 1) {
+  const nowMs = Date.now();
+  const randHex = (len = 6) => randomBytes(Math.ceil(len / 2)).toString('hex').slice(0, len);
+  const cache = {
+    timestamp: String(Math.floor(nowMs / 1000)),
+    timestamp_ms: String(nowMs),
+    random: randHex(6),
+    uuid: randomUUID(),
+    run_seq: String(seq),
+  };
+  return {
+    ...cache,
+    resolve(name) {
+      if (Object.hasOwn(cache, name)) return cache[name];
+      const match = /^random:(\d+)$/.exec(name);
+      if (!match) return null;
+      const len = Math.max(1, Math.min(32, Number.parseInt(match[1], 10)));
+      cache[name] = randHex(len);
+      return cache[name];
+    },
+  };
+}
 
 class ValueError extends Error { name = 'ValueError'; }
 class PermissionError extends Error { name = 'PermissionError'; }
@@ -150,7 +178,7 @@ function display(value, nested = false) {
  * });
  */
 export function with_expansion_scope(callback) {
-  return expansion.run({}, callback);
+  return expansion.run({ builtins: createBuiltinVariables() }, callback);
 }
 
 export function set_rand(value) {
@@ -162,7 +190,9 @@ export function set_variables(values) {
 }
 
 export function expand(value) {
-  const { token, variables } = expansion.getStore() ?? {};
+  const store = expansion.getStore() ?? {};
+  const { token, variables } = store;
+  const builtins = store.builtins || null;
   const visit = (item) => {
     if (Array.isArray(item)) return item.map(visit);
     if (isObject(item)) return Object.fromEntries(Object.entries(item).map(([key, child]) => [key, visit(child)]));
@@ -172,9 +202,14 @@ export function expand(value) {
       if (typeof token !== 'string') throw new TypeError(`replace() argument 2 must be str, not ${typeName(token)}`);
       text = text.replaceAll(RAND, () => token);
     }
-    return variables ? text.replace(VARIABLE, (match, name) => (
-      Object.hasOwn(variables, name) ? display(variables[name]) : match
-    )) : text;
+    return text.replace(VARIABLE, (match, name) => {
+      if (variables && Object.hasOwn(variables, name)) return display(variables[name]);
+      if (builtins && BUILTIN_DYNAMIC_RE.test(name)) {
+        const resolved = builtins.resolve(name);
+        if (resolved !== null) return resolved;
+      }
+      return match;
+    });
   };
   return visit(value);
 }
@@ -194,7 +229,7 @@ export function variable_references(value) {
 }
 
 export function unresolved_variables(value) {
-  return variable_references(value);
+  return variable_references(value).filter((name) => !BUILTIN_DYNAMIC_RE.test(name));
 }
 
 function iterable(value) {

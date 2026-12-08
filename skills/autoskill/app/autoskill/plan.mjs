@@ -511,7 +511,7 @@ function createInitialDelivery(projectId, info, items, folder, sourceDocHash, re
 }
 
 
-function saveCoverageMetadata(folder, projectId, design) {
+function saveCoverageMetadata(folder, projectId, design, extraMeta = {}) {
   const file = join(folder, 'coverage.json');
   if (!design || design.legacy) {
     try {
@@ -524,10 +524,16 @@ function saveCoverageMetadata(folder, projectId, design) {
     project_id: projectId,
     features: design.features,
     out_of_scope: design.out_of_scope,
+    ...(Array.isArray(extraMeta.capabilities) ? { capabilities: extraMeta.capabilities } : {}),
+    ...(Array.isArray(extraMeta.dag_nodes) ? { dag_nodes: extraMeta.dag_nodes } : {}),
+    ...(Array.isArray(extraMeta.degradation_notes) ? { degradation_notes: extraMeta.degradation_notes } : {}),
+    ...(extraMeta.prd_path ? { prd_path: extraMeta.prd_path } : {}),
     cases: design.cases.map((c) => ({
       id: c.id,
       title: c.title,
       scenario: c.scenario_id,
+      covers: design.caseScenarios?.get(c.id) || (c.scenario_id ? [c.scenario_id] : []),
+      type: c.type || '功能',
       steps: c.steps || '',
       expected: c.expected || '',
     })),
@@ -596,7 +602,8 @@ function checkCoverageInternal(projectId = null, root = workspace()) {
   return out;
 }
 
-function writeInternal(projectId, file, { delivery = true, sourceDoc = null, requirement = null, strictStructure = false, root = workspace() } = {}) {
+function writeInternal(projectId, file, { delivery = true, sourceDoc = null, prdPath = null, requirement = null, strictStructure = false, root = workspace() } = {}) {
+  const effectiveSourceDoc = sourceDoc || prdPath || null;
   const started = performance.now();
   const folder = _folder(root);
   const managed = _managed_project(folder, root);
@@ -631,10 +638,10 @@ function writeInternal(projectId, file, { delivery = true, sourceDoc = null, req
     throw new Error(lines.join('\n'));
   }
   const cleanRequirement = typeof requirement === 'string' && requirement.trim() ? requirement.trim() : null;
-  const sourceDocHash = documentHash(sourceDoc);
+  const sourceDocHash = documentHash(effectiveSourceDoc);
   const duplicate = delivery && sourceDocHash ? checkDuplicate(projectId, items, sourceDocHash, cleanRequirement, root) : null;
   if (duplicate !== null) {
-    saveCoverageMetadata(folder, projectId, normalizedDesign);
+    saveCoverageMetadata(folder, projectId, normalizedDesign, { capabilities: rawInput?.capabilities, dag_nodes: rawInput?.dag_nodes, degradation_notes: rawInput?.degradation_notes, prd_path: effectiveSourceDoc });
     rememberProjectPlanFolder(projectId, folder, root);
     resetExploratoryDrafts(projectId, info, root);
     duplicate.coverage = coverageReport;
@@ -699,7 +706,7 @@ function writeInternal(projectId, file, { delivery = true, sourceDoc = null, req
   const saved = _save(book, root);
   book.close();
 
-  saveCoverageMetadata(folder, projectId, normalizedDesign);
+  saveCoverageMetadata(folder, projectId, normalizedDesign, { capabilities: rawInput?.capabilities, dag_nodes: rawInput?.dag_nodes, degradation_notes: rawInput?.degradation_notes, prd_path: effectiveSourceDoc });
   rememberProjectPlanFolder(projectId, folder, root);
   resetExploratoryDrafts(projectId, info, root);
   if (delivery) {

@@ -141,7 +141,7 @@ function normalizeOutOfScope(rawList) {
 }
 
 function scenarioListForCase(item, index) {
-  const raw = item.scenario ?? item.scenario_id ?? item.scenarios;
+  const raw = item.covers ?? item.scenario ?? item.scenario_id ?? item.scenarios;
   if (typeof raw === 'string' && raw.trim()) return [raw.trim()];
   if (Array.isArray(raw)) {
     const cleaned = raw.map((v) => String(v || '').trim()).filter(Boolean);
@@ -451,7 +451,9 @@ function collectGranularityWarnings(design) {
   const warnings = [];
   for (const item of design.cases) {
     const linkedScenarios = design.caseScenarios.get(item.id) || [];
-    if (linkedScenarios.length > 1) {
+    const usesCovers = Array.isArray(item.covers);
+    const isFlowType = ['flow', '闭环', 'e2e'].includes(String(item.type || '').trim().toLowerCase());
+    if (linkedScenarios.length > 1 && !(usesCovers && linkedScenarios.length <= 8) && !isFlowType) {
       warnings.push({ case: item.id, reason: `一条用例同时关联 ${linkedScenarios.length} 个场景（${linkedScenarios.join(', ')}），建议按 1 用例 = 1 场景拆分` });
     }
     const title = String(item.title || '');
@@ -556,6 +558,7 @@ export function evaluate(design, { observed = null, threshold = 0.8, caseStatuse
     for (const sc of feat.scenarios) {
       const scExcluded = featExcluded || matchesOutOfScope(outOfScope, [sc.id, sc.name, `${feat.id}:${sc.type}`]);
       const linked = casesByScenario.get(sc.id) || [];
+      const failImpacted = linked.some((c) => /fail|失败/i.test(String(c.status || '')));
       matrix.push({
         feature_id: feat.id,
         feature_name: feat.name,
@@ -563,6 +566,7 @@ export function evaluate(design, { observed = null, threshold = 0.8, caseStatuse
         scenario_type: sc.type,
         scenario_name: sc.name,
         excluded: scExcluded,
+        fail_impacted: failImpacted,
         cases: linked,
       });
       if (!scExcluded) {
