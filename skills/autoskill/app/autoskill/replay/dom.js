@@ -12,12 +12,16 @@
   const TAG_ROLES = {
     BUTTON: 'button', TEXTAREA: 'textbox', H1: 'heading', H2: 'heading', H3: 'heading', H4: 'heading',
     H5: 'heading', H6: 'heading', LI: 'listitem', UL: 'list', OL: 'list', NAV: 'navigation', MAIN: 'main',
-    TABLE: 'table', TR: 'row', TD: 'cell', TH: 'columnheader', OPTION: 'option', IMG: 'img',
+    TABLE: 'table', TR: 'row', TD: 'cell', OPTION: 'option', IMG: 'img',
     DIALOG: 'dialog', PROGRESS: 'progressbar', FORM: 'form', ARTICLE: 'article',
   };
   function role(el) {
     const explicit = (el.getAttribute('role') || '').trim().split(/\s+/)[0];
     if (explicit) return explicit;
+    if (el.tagName === 'TH') {
+      const scope = (el.getAttribute('scope') || '').toLowerCase();
+      return scope === 'row' || scope === 'rowgroup' ? 'rowheader' : 'columnheader';
+    }
     if (el.tagName === 'A') return el.hasAttribute('href') ? 'link' : null;
     if (el.tagName === 'INPUT') {
       const type = (el.getAttribute('type') || 'text').toLowerCase();
@@ -44,6 +48,26 @@
     if (el.labels && el.labels.length) return norm(Array.from(el.labels).map((l) => l.textContent).join(' '));
     return '';
   }
+  // Names from button/link contents include visible image alternatives in source order.
+  // Keep inline boundaries (Save<img alt="draft"> is "Savedraft", not "Save draft").
+  function contentWithImages(el) {
+    function part(node) {
+      if (node.nodeType === 3) return getComputedStyle(node.parentElement).visibility === 'hidden' ? '' : node.nodeValue;
+      if (node.nodeType !== 1 || /^(SCRIPT|STYLE|TEMPLATE|NOSCRIPT)$/.test(node.tagName)
+          || node.getAttribute('aria-hidden') === 'true') return '';
+      const style = getComputedStyle(node);
+      if (style.display === 'none') return '';
+      let content;
+      if (node.tagName === 'IMG') {
+        if (style.visibility === 'hidden' || ['presentation', 'none'].includes(node.getAttribute('role'))) return '';
+        content = labelText(node) || node.getAttribute('alt') || node.getAttribute('title') || '';
+      } else {
+        content = Array.from(node.childNodes, part).join('');
+      }
+      return style.display === 'inline' && node.tagName !== 'BR' ? content : ' ' + content + ' ';
+    }
+    return norm(Array.from(el.childNodes, part).join(''));
+  }
   function accessibleName(el) {
     const fromLabel = labelText(el);
     if (fromLabel) return fromLabel;
@@ -51,7 +75,9 @@
     if (tag === 'INPUT' && ['button', 'submit', 'reset'].includes((el.type || '').toLowerCase())) return norm(el.value);
     if (tag === 'IMG') return norm(el.getAttribute('alt'));
     if (FIELD.test(tag)) return norm(el.getAttribute('placeholder') || el.getAttribute('title'));
-    return norm(el.textContent) || norm(el.getAttribute('title'));
+    const content = ['button', 'link'].includes(role(el)) && el.querySelector('img')
+      ? contentWithImages(el) : norm(el.textContent);
+    return content || norm(el.getAttribute('title'));
   }
   function focusHint() {
     const el = root.activeElement;

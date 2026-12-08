@@ -109,7 +109,7 @@ export function ui_case(case_id, title, automation, {
 }
 
 export function api_case(case_id, title, method, path, assertions, {
-  module = '', headers = null, params = null, json = null, form = null, extract = null, depends_on = null,
+  module = '', headers = null, params = null, json = null, hasJson = json !== null, form = null, extract = null, depends_on = null,
   category = '', source = 'autoskill record', api_source = 'browser', risk = null, tags = null, traffic = 'business', test_case_document = null,
 } = {}) {
   const defaultRisk = ['GET', 'HEAD', 'OPTIONS'].includes(method) ? 'read' : method === 'DELETE' ? 'delete' : 'write';
@@ -117,7 +117,7 @@ export function api_case(case_id, title, method, path, assertions, {
   Object.assign(caseObject, { api_source, source_ref: source, method, path, assertions });
   if (hasValue(headers)) caseObject.headers = headers;
   if (hasValue(params)) caseObject.params = params;
-  if (json !== null) caseObject.json = json;
+  if (hasJson) caseObject.json = json;
   if (hasValue(form)) caseObject.form = form;
   if (hasValue(extract)) caseObject.extensions.extract = extract;
   caseObject.extensions.traffic = traffic;

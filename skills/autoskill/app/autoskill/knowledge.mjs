@@ -162,7 +162,8 @@ function refreshIndex(connection, projectId) {
 
 export function search(projectId, query, { limit = 50 } = {}) {
   const q = String(query ?? '').trim();
-  if (!q || q.length > 500 || q.includes('\0')) {
+  const length = Array.from(q).length;
+  if (!length || length > 500 || q.includes('\0')) {
     throw new Error('请输入 1 到 500 个字符的知识关键词');
   }
   if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
@@ -172,7 +173,7 @@ export function search(projectId, query, { limit = 50 } = {}) {
     createIndex(connection);
     refreshIndex(connection, projectId);
     let rows;
-    if (q.length < 3) {
+    if (length < 3) {
       rows = connection.prepare(
         "SELECT path, title, substr(body, max(1, instr(lower(body), lower(?)) - 40), 180) AS excerpt "
         + 'FROM kb_fts WHERE project_id=? AND (instr(lower(path), lower(?)) '

@@ -120,7 +120,7 @@ export function safeFile(projectDir, rel) {
 }
 
 const SCHEMA_CONSTRAINTS = [
-  'const', 'enum', 'required', 'minProperties', 'maxProperties',
+  'enum', 'required', 'minProperties', 'maxProperties',
   'minItems', 'maxItems', 'contains', 'minLength', 'maxLength',
   'pattern', 'minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum',
   'multipleOf', 'not',
@@ -136,6 +136,8 @@ export function meaningfulSchema(value) {
       }
     }
   }
+  // const matches one exact JSON value, including an empty array or object.
+  if (Object.hasOwn(value, 'const')) return true;
   for (const key of SCHEMA_CONSTRAINTS) {
     if (Object.hasOwn(value, key)) {
       const v = value[key];

@@ -1320,6 +1320,11 @@ export function archiveFailures(runId) {
   } catch (error) {
     runtimeLog.warn('report', 'archive.failed', { exc: error, run_id: runId });
   }
+  try {
+    failureArchive.archiveExternal(runId);
+  } catch (error) {
+    runtimeLog.warn('report', 'archive.external_failed', { exc: error, run_id: runId });
+  }
 }
 
 export async function syncPlan(run, { planMod = null } = {}) {

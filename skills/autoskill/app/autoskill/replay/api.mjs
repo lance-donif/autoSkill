@@ -1,9 +1,11 @@
 // HTTP replay of API cases, in order, with variables passed between requests.
 import { randomBytes } from 'node:crypto';
+import { validateHeaderName, validateHeaderValue } from 'node:http';
 import net, { isIP } from 'node:net';
 import tls from 'node:tls';
+import { MIMEType } from 'node:util';
 import { Cookie, CookieJar } from 'tough-cookie';
-import { Agent, ProxyAgent, request as undiciRequest } from 'undici';
+import { Agent, interceptors, ProxyAgent, request as undiciRequest } from 'undici';
 import * as store from '../core/store.mjs';
 import * as executionInputs from '../execution-inputs.mjs';
 import { configureHttpEnvironment } from '../paths.mjs';
@@ -347,6 +349,18 @@ function bodyPreview(response) {
   }
 }
 
+function decodeResponseText(bytes, contentType) {
+  if (contentType) {
+    try {
+      const charset = new MIMEType(contentType).params.get('charset');
+      if (charset) return new TextDecoder(charset).decode(bytes);
+    } catch {
+      // Unknown or malformed charset: retain the UTF-8 fallback.
+    }
+  }
+  return bytes.toString('utf8');
+}
+
 function headerLookup(headers, name) {
   const target = name.toLowerCase();
   for (const [k, v] of Object.entries(headers ?? {})) {
@@ -393,7 +407,7 @@ function checks(caseObj, response, parsed, elapsedMs) {
       scope: 'performance',
     });
   }
-  if ((rules.json_equals && Object.keys(rules.json_equals).length) || Object.hasOwn(rules, 'schema')) {
+  if (Object.keys(rules.json_equals ?? {}).length || Object.hasOwn(rules, 'schema') || Object.keys(caseObj.extensions?.extract ?? {}).length) {
     if (parsed === null && !response.isNullJson) {
       rows.push({
         name: '响应是 JSON',
@@ -437,6 +451,10 @@ function checks(caseObj, response, parsed, elapsedMs) {
   return rows;
 }
 
+function comparisonText(value) {
+  return value !== null && typeof value === 'object' ? JSON.stringify(redact(value)) : String(value);
+}
+
 function sortDeep(value) {
   if (Array.isArray(value)) return value.map(sortDeep);
   if (value !== null && typeof value === 'object') {
@@ -475,7 +493,10 @@ export function newClient(config, state = null) {
     const ignoreTls = ir.ignore_https_errors(config, String(url));
     const key = `${proxyUrl}|${ignoreTls}`;
     if (!dispatchers.has(key)) {
-      dispatchers.set(key, createDispatcher(url, config));
+      const dispatcher = createDispatcher(url, config).compose(interceptors.decompress({
+        preserveHeaders: true, skipErrorResponses: false, maxSize: 64 * 1024 * 1024,
+      }));
+      dispatchers.set(key, dispatcher);
     }
     return dispatchers.get(key);
   }
@@ -549,14 +570,15 @@ export function newClient(config, state = null) {
     for (const [k, v] of Object.entries(res.headers)) {
       flatHeaders[k] = Array.isArray(v) ? v.join(', ') : String(v);
     }
+    const text = decodeResponseText(bodyBuffer, flatHeaders['content-type']);
     return {
       statusCode: res.statusCode,
       status_code: res.statusCode,
       headers: flatHeaders,
       bodyBuffer,
       content: bodyBuffer,
-      text: bodyBuffer.toString('utf-8'),
-      isNullJson: bodyBuffer.toString('utf-8').trim() === 'null',
+      text,
+      isNullJson: text.trim() === 'null',
     };
   }
 
@@ -616,7 +638,10 @@ function fillAssertions(caseObj, variables) {
 function normalizeHeaderEntries(headers) {
   const out = {};
   for (const [k, v] of Object.entries(headers ?? {})) {
-    if (typeof k !== 'string' || !/^[\w-]+$/.test(k) || /[\r\n]/.test(String(v))) {
+    try {
+      validateHeaderName(k);
+      validateHeaderValue(k, String(v));
+    } catch {
       throw new Error('HTTP 请求构建失败：LocalProtocolError');
     }
     out[k] = String(v);
@@ -655,7 +680,7 @@ async function _runCaseScoped(client, caseObj, config, variables, { sendPrepared
   try {
     const rawPart = {};
     for (const k of ['path', 'headers', 'params', 'json', 'form']) {
-      if (Object.hasOwn(caseObj, k) && caseObj[k] !== undefined && caseObj[k] !== null) {
+      if (Object.hasOwn(caseObj, k) && caseObj[k] !== undefined && (k === 'json' || caseObj[k] !== null)) {
         rawPart[k] = caseObj[k];
       }
     }
@@ -769,7 +794,7 @@ async function _runCaseScoped(client, caseObj, config, variables, { sendPrepared
     outcome.status = 'Fail';
     outcome.category = 'assertion_failed';
     outcome.actual = `HTTP ${normalizedResponse.statusCode}，${elapsed} ms`;
-    outcome.reason = failed.map((r) => `${r.name}：期望 ${r.expected}，实际 ${r.actual}`).join('；').slice(0, 500);
+    outcome.reason = failed.map((r) => `${r.name}：期望 ${comparisonText(r.expected)}，实际 ${comparisonText(r.actual)}`).join('；').slice(0, 500);
     return outcome;
   }
 

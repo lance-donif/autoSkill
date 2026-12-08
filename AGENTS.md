@@ -34,6 +34,20 @@ npm run lint:landmines                                       # Oxlint 规则检�
 node scripts/code-review.mjs check                           # 10 条仓库/接口/UI/Mock/防假落地安全审查规则
 node scripts/audit-skill-full.mjs                            # Skill、正交设置与录制契约
 node --test tests/dashboard-e2e.test.mjs                     # 仪表盘 Chromium E2E
+node --test tests/dashboard-schedule-range-e2e.test.mjs      # 定时巡检竞态、配置继承及当地日期边界 Chromium E2E
+node --test tests/cli-functional-regressions.test.mjs tests/cli-wire-regressions.test.mjs # CLI 执行状态、跨卷报告及 HTTP 传输回归
+AUTOSKILL_QA_NEWMAN=/absolute/path/to/newman node --test tests/cli-json-body.test.mjs tests/postman-cli-contracts.e2e.mjs tests/postman-environment-export.test.mjs # Newman 真回放与导出兼容
+node --test tests/schedule-disabled-create.e2e.test.mjs tests/share-folder-knowledge-sync-e2e.test.mjs # 暂停态创建、分享目录与知识冲突 CLI E2E
+node --test tests/cli-unicode-pages.test.mjs tests/cli-constant-schema.test.mjs # Unicode 分页与精确 JSON Schema
+node --test tests/cli-inline-query-update.test.mjs tests/cli-json-difference.test.mjs tests/current-published-results-e2e.test.mjs # 内联参数更新、对象差异及现行用例证据；报告与同步按已发布定义选择最新回放
+node --test tests/cli-save-postconditions.test.mjs # 异步后置验证执行与保留
+node --test tests/external-failure-archive-e2e.test.mjs       # 仅归档失败回放，外置诊断不复制原始响应
+node --test tests/delete-prerequisite-e2e.test.mjs tests/schedule-update-preservation.e2e.test.mjs # 保护被引用的前置用例及暂停规则的更新时间
+node --test tests/rejected-sync-atomic-e2e.test.mjs # 单项目和多项目导入失败不留局部改动
+AUTOSKILL_QA_NEWMAN=/absolute/path/to/newman node --test tests/postman-draft-tuple.e2e.mjs # 真 Newman 验证可移植的响应元组
+AUTOSKILL_CHROMIUM=/absolute/path/to/chromium node --test tests/cli-button-image-name.test.mjs tests/cli-table-header-roles.test.mjs tests/cli-disabled-checkbox.test.mjs tests/cli-action-deadline.test.mjs # 原生可访问名称、表头、禁用控件和动作超时
+AUTOSKILL_CHROMIUM=/absolute/path/to/chromium node --test tests/cli-export-restock.test.mjs # Chromium 导出回放补库存断言
+AUTOSKILL_CHROMIUM=/absolute/path/to/chromium node --test tests/cli-export-dialog.test.mjs tests/cli-decimal-formula.test.mjs tests/cli-paged-verdict.test.mjs tests/cli-report-locale.test.mjs # 浏览器导出对话框与表格断言
 node --test tests/runoob-guardrails.test.mjs                 # 找路回退/预期锁/截图防呆 E2E
 node --test tests/shop-demo.test.mjs                         # 星选商城靶场与 10 个 Bug 开关单测
 node --test tests/ui-automation-actions.test.mjs             # 上传/弹窗/启用禁用/否定断言与导出回归

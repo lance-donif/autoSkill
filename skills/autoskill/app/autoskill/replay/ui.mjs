@@ -253,6 +253,7 @@ export async function evaluate(driver, step, locator) {
     const res = inPageAsserter.evaluateTableSumEquals({
       rowValues,
       summaryValue,
+      separators: await inPageAsserter.pageNumberSeparators(driver, parseTargetLocator('css=html', stepContext)),
       valueKind: step.value_kind || 'currency',
       tolerance: step.tolerance ?? null,
       pagination: {
@@ -262,7 +263,7 @@ export async function evaluate(driver, step, locator) {
         current_row_count: count,
       },
     });
-    return [res.passed, res.actual];
+    return [res.passed, res.actual, res.skipped ? res.skipped_reason : null];
   }
   if (op === 'hidden') {
     const visible = await isLocatorVisible(driver, locator);
@@ -287,6 +288,7 @@ export async function evaluate(driver, step, locator) {
         expression: String(ir.expand(step.expression)),
         variables: resolvedVars,
         actualValue,
+        separators: await inPageAsserter.pageNumberSeparators(driver, parseTargetLocator('css=html', stepContext)),
         valueKind: step.value_kind || 'currency',
         tolerance: step.tolerance ?? null,
       });
@@ -366,8 +368,8 @@ export function _prepare_assertion(step) {
 async function readAssertion(driver, step) {
   try {
     const [locator, selected] = await chooseLocator(driver, step, 0, false);
-    const [passed, actual] = await evaluate(driver, step, locator);
-    return [passed, actual, selected];
+    const [passed, actual, skipped] = await evaluate(driver, step, locator);
+    return [passed, actual, selected, skipped];
   } catch (error) {
     if (error instanceof StepError && error.category === 'cancelled') throw error;
     const detail = error instanceof StepError ? error.message : (error?.name || 'Error');
@@ -384,18 +386,20 @@ async function pollAssertion(driver, step, timeout) {
   let since = null;
   let fallback = 0;
   let sourceActual = null;
+  let skipped = null;
   let passed = false;
   let actual = null;
   let now = started;
 
   while (true) {
     checkCancel(driver);
-    const [ok, val, selected] = await readAssertion(driver, phase === 'transition_from' ? source : step);
+    const [ok, val, selected, skipReason] = await readAssertion(driver, phase === 'transition_from' ? source : step);
     passed = ok;
     actual = val;
     checkCancel(driver);
     fallback = Math.max(fallback, selected);
     now = performance.now();
+    if (skipReason) { skipped = skipReason; phase = 'skipped'; break; }
     const elapsedSec = (now - started) / 1000;
     if (phase === 'transition_from') {
       sourceActual = actual;
@@ -422,7 +426,8 @@ async function pollAssertion(driver, step, timeout) {
     ? step.summary_target
     : (step.assertion === 'formula_equals' ? step.expression : true);
   const row = {
-    passed: Boolean(passed),
+    passed: skipped ? null : Boolean(passed),
+    ...(skipped ? { skipped: true, skipped_reason: skipped } : {}),
     expected: step.expected ?? defaultExpected,
     actual,
     phase,
@@ -500,6 +505,7 @@ export async function perform(driver, step, baseUrl, allowed, timeout, rebase = 
     await driver.handleDialog(step.response, promptText);
     return false;
   }
+  const actionDeadline = performance.now() + stepTimeout * 1000;
   const need = op !== 'wait_hidden';
   let [locator, fallback] = await chooseLocator(driver, step, stepTimeout, need);
   if (op === 'press') {
@@ -549,7 +555,7 @@ export async function perform(driver, step, baseUrl, allowed, timeout, rebase = 
       await sleepMs(POLL * 1000);
     }
   } else {
-    await driver.act(locator, op, null);
+    await driver.act(locator, op, null, actionDeadline);
   }
   return Boolean(fallback);
 }
@@ -933,8 +939,9 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
           assertions.push(result);
           await failureEvidence(driver, result, evidenceDir, screenshotName, assertions.length, outcome);
           outcome.fallbacks += result.fallback ? 1 : 0;
-          row.status = result.passed ? 'done' : 'failed';
+          row.status = result.skipped ? 'skipped' : (result.passed ? 'done' : 'failed');
           row.check = true;
+          if (stopOnFailedCheck && result.skipped) throw new StepError('verification_incomplete', String(result.actual));
           if (stopOnFailedCheck && !result.passed) {
             throw new StepError(ASSERTION, `前置用例断言未通过：${result.name}`);
           }
@@ -978,12 +985,18 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
       await failureEvidence(driver, result, evidenceDir, screenshotName, assertions.length, outcome);
     }
 
-    const failed = assertions.filter((a) => !a.passed);
+    const failed = assertions.filter((a) => !a.skipped && !a.passed);
+    const skipped = assertions.filter((a) => a.skipped);
     if (failed.length) {
       outcome.status = 'Fail';
       outcome.category = ASSERTION;
       outcome.actual = '页面结果与预期不一致';
       outcome.reason = failed.map((a) => `${a.name}（实际：${a.actual}）`).join('；').slice(0, 500);
+    } else if (skipped.length) {
+      outcome.status = 'Blocked';
+      outcome.category = 'verification_incomplete';
+      outcome.actual = '有业务断言未验证';
+      outcome.reason = skipped.map((a) => `${a.name}（${a.actual}）`).join('；').slice(0, 500);
     } else {
       if (automation.ensure_ready && typeof automation.ensure_ready === 'object' && automation.ensure_ready.enabled) {
         const healed = await applyEnsureReady(driver, automation.ensure_ready, {
@@ -1036,7 +1049,7 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
   const definition = automation && typeof automation === 'object' ? automation : {};
   const declared = (definition.actions ?? []).some((s) => s && typeof s === 'object' && Object.hasOwn(s, 'assertion'))
     || Boolean((definition.assertions ?? []).length);
-  const independent = assertions.some((a) => Object.hasOwn(a, 'oracle') && a.oracle?.source !== 'observation');
+  const independent = assertions.some((a) => !a.skipped && Object.hasOwn(a, 'oracle') && a.oracle?.source !== 'observation');
   const verified = (declared && independent) || (!declared && Boolean(steps.length) && steps.every((s) => s.status === 'done'));
   outcome.verification = verified ? 'verified' : 'unverified';
   outcome.business_status = verified && (outcome.status === 'Pass' || outcome.status === 'Fail')

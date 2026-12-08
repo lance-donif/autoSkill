@@ -1465,6 +1465,7 @@ export function append(projectId, deltaPayload, options = {}) {
 export function show({ recording = false, projectId = null, taskId = null, folder = null, root = workspace() } = {}) {
   if (folder || projectId || taskId) {
     const targetFolder = resolveProjectPlanFolder(projectId, { folder, taskId, root });
+    if (!targetFolder && taskId) throw new Error(`找不到指定的设计任务：${taskId}`);
     if (targetFolder && resolve(targetFolder) !== resolve(_folder(root))) {
       return useFolder(targetFolder, () => _sheet_lock(projectId || null, () => readSheet(recording, root), root));
     }

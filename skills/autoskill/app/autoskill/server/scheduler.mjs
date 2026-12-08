@@ -269,11 +269,12 @@ export function create(spec) {
   const task = clean(spec);
   const nowStamp = database.now();
   task.id = database.newId('task');
-  task.enabled = 1;
+  task.enabled = spec.enabled === false ? 0 : 1;
   task.revision = 1;
   task.created_at = nowStamp;
   task.updated_at = nowStamp;
-  task.next_due = stamp(nextDue(task.rule, new Date()));
+  const due = stamp(nextDue(task.rule, new Date()));
+  task.next_due = task.enabled ? due : null;
   return database.withConnection((conn) => database.transaction(conn, () => {
     const dup = receiptFor(conn, 'create', key, digest);
     if (dup) return dup;
@@ -391,9 +392,11 @@ export function update(taskId, spec) {
     const values = { ...merged, updated_at: database.now() };
     const enabled = Boolean(Object.hasOwn(spec, 'enabled') ? spec.enabled : current.enabled);
     values.enabled = Number(enabled);
-    const timingChanged = JSON.stringify(merged.rule) !== JSON.stringify(current.rule) || enabled !== current.enabled;
-    if (timingChanged) {
-      values.next_due = enabled ? stamp(nextDue(merged.rule, new Date())) : null;
+    const ruleChanged = sortedJson(merged.rule) !== sortedJson(current.rule);
+    const now = new Date();
+    const validatedDue = ruleChanged ? nextDue(merged.rule, now) : null;
+    if (ruleChanged || enabled !== current.enabled) {
+      values.next_due = enabled ? stamp(validatedDue ?? nextDue(merged.rule, now)) : null;
     }
     return updateDefinition(taskId, spec, values, expected);
   });

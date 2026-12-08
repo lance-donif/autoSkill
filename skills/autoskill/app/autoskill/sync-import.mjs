@@ -4,15 +4,16 @@ import { mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, join, resolve as resolvePath } from 'node:path';
 import { ROOT, validateWithSchema } from './core/store.mjs';
 import { now } from './database.mjs';
-import { atomicWrite, isDirectory, isFile, isRecord, readJson, writeJson } from './files.mjs';
+import { atomicWrite, canonicalPath, isDirectory, isFile, isInside, isRecord, readJson, writeJson } from './files.mjs';
 import { fileStamp } from './file-changes.mjs';
-import { withNamedLock } from './locking.mjs';
+import { withNamedLock, withProjectLock } from './locking.mjs';
 import { localPath, syncDir, workspace } from './paths.mjs';
 import * as projectCatalog from './project-catalog.mjs';
-import { createProject, projectPath, setConfig } from './projects.mjs';
+import { projectPath } from './projects.mjs';
 import { info as logInfo, warn as logWarn } from './runtime-log.mjs';
 import { MANIFEST, PLATFORM_ACCOUNTS, PASS_STATUSES, _manifestErrors, _safeMembers, } from './share.mjs';
-import { ensureInternalId, mergePlatformAccounts, mergeProjectSync, referencedAccountIds, stripPasswords } from './sync-conflicts.mjs';
+import { ensureInternalId, mergePlatformAccounts, mergeProjectSync, referencedAccountIds, stripPasswords, validateProjectSyncCases } from './sync-conflicts.mjs';
+import { validateKnowledgeTargets, withSyncProjects } from './sync-project-target.mjs';
 import { openZip } from './zip.mjs';
 
 export const PASS = PASS_STATUSES;
@@ -129,25 +130,7 @@ export function importFile(
     }
 
     const parsed = parseSyncPack(resolved);
-    const mode = String(parsed.manifest.mode || '').toLowerCase();
-    if (mode === 'full' && !parsed.projects.some((p) => !projectCatalog.exists(p.id, null, root))) {
-      // Fall through to sync merge if all projects exist unless explicit overwrite full pack requested.
-    }
-
-    const results = [];
-    for (const entry of parsed.projects) {
-      const exists = projectCatalog.exists(entry.id, null, root);
-      if (!exists) {
-        createProject(
-          entry.meta?.name || entry.id,
-          entry.meta?.start_url || entry.meta?.url || entry.config?.base_url || '',
-          entry.meta?.category || '',
-          entry.id,
-          root,
-        );
-        setConfig(entry.id, entry.config || {}, root);
-      }
-
+    const applyEntry = (entry) => {
       const acctIds = referencedAccountIds(entry.config, entry.cases);
       const filteredPlatforms = {};
       const filteredAccounts = {};
@@ -184,15 +167,34 @@ export function importFile(
       );
 
       if (entry.knowledgeFiles.length > 0) {
-        const targetDir = projectPath(entry.id, root);
-        for (const kf of entry.knowledgeFiles) {
-          const out = join(targetDir, ...kf.rel.split('/'));
-          mkdirSync(join(out, '..'), { recursive: true });
-          atomicWrite(out, kf.data);
-        }
+        const targetDir = canonicalPath(projectPath(entry.id, root));
+        const preferIncoming = overwrite || strategy === 'overwrite' || strategy === 'prefer_incoming';
+        const conflicts = [];
+        withProjectLock(entry.id, () => {
+          for (const kf of entry.knowledgeFiles) {
+            const out = join(targetDir, ...kf.rel.split('/'));
+            if (!isInside(targetDir, canonicalPath(out))) throw new Error('知识文件路径无效');
+            if (isFile(out)) {
+              if (readFileSync(out).equals(kf.data)) continue;
+              if (!preferIncoming) { conflicts.push(kf.rel); continue; }
+            }
+            mkdirSync(join(out, '..'), { recursive: true });
+            atomicWrite(out, kf.data);
+          }
+        }, root);
+        if (conflicts.length) mergeResult.knowledge_conflicts = conflicts;
       }
-      results.push(mergeResult);
-    }
+      return mergeResult;
+    };
+    const results = withSyncProjects(parsed.projects, root, (applyTarget) => {
+      // Check every entry in scope before the first project's metadata or notes change.
+      for (const entry of parsed.projects) {
+        const existing = projectCatalog.exists(entry.id, null, root);
+        validateProjectSyncCases(entry.id, entry.cases, { existing, overwrite, strategy, root, requirementRecords: entry.requirementRecords });
+        validateKnowledgeTargets(entry, existing, root);
+      }
+      return parsed.projects.map((entry) => applyTarget(entry, () => applyEntry(entry)));
+    });
 
     if (parsed.projects.length === 0) {
       mergePlatformAccounts(parsed.platformStore?.platforms || {}, parsed.platformStore?.accounts || {}, { strategy, root });

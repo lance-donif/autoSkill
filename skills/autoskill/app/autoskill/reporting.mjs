@@ -4,11 +4,12 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync,
 import { basename, dirname, join } from 'node:path';
 import * as caseFolders from './case-folders.mjs';
 import * as dataRefs from './data-refs.mjs';
-import { now, rows as queryRows } from './database.mjs';
+import { now } from './database.mjs';
 import { fsyncFile, isRecord } from './files.mjs';
 import { withProjectLock } from './locking.mjs';
 import { expandHome, localPath, withWorkspace, workspace } from './paths.mjs';
 import * as projects from './projects.mjs';
+import { latestPublishedResults } from './published-case-results.mjs';
 import * as ir from './replay/ir.mjs';
 import * as taskReportData from './task-report-data.mjs';
 import * as taskWorkbook from './task-workbook.mjs';
@@ -21,15 +22,8 @@ export const STATUS = Object.freeze({ NotRun: '未执行', Pass: '通过', Fail:
 // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional ASCII control-character sanitization
 export const BAD_CHARS = /[\x00-\x08\x0b\x0c\x0e-\x1f]/g;
 
-export function latestResults(projectId, root = workspace()) {
-  const rows = queryRows(
-    'SELECT r.* FROM results r JOIN runs u ON u.id = r.run_id WHERE r.project_id = ? AND r.prerequisite = 0 '
-      + "AND u.trigger != 'login' AND u.family != 'load' AND r.id IN (SELECT MAX(x.id) FROM results x JOIN runs xu ON xu.id = x.run_id "
-      + "WHERE x.project_id = ? AND x.prerequisite = 0 AND xu.trigger != 'login' AND xu.family != 'load' GROUP BY x.case_id)",
-    [projectId, projectId],
-    root,
-  );
-  return Object.fromEntries(rows.map((row) => [row.case_id, row]));
+export function latestResults(projectId, root = workspace(), definitions = projects.cases(projectId, { root })) {
+  return latestPublishedResults(projectId, definitions, root);
 }
 
 function cleanText(value) {
@@ -39,9 +33,10 @@ function cleanText(value) {
 }
 
 function buildProjectRows(projectId, root = workspace()) {
-  const results = latestResults(projectId, root);
+  const definitions = projects.cases(projectId, { root });
+  const results = latestResults(projectId, root, definitions);
   const out = [];
-  for (const c of projects.cases(projectId, { root })) {
+  for (const c of definitions) {
     const result = results[c.id] ?? null;
     const item = taskReportData.currentCaseItem(projectId, c, result, { root });
     const status = taskReportData.caseVerdict(item);
@@ -241,9 +236,8 @@ function buildInternal(projectId, out, root, { allowPartial = false } = {}) {
     counts[key] = rows.filter((r) => r.status === key).length;
   }
   const judged = counts.Pass + counts.Fail;
-  const functional = exportCases(projectId, projects.cases(projectId, { root }).map((c) => c.id), { root });
   const xlsx = join(folder, `${projectId}-测试报告-${stamp}.xlsx`);
-  renameSync(functional.excel, xlsx);
+  const functional = exportCases(projectId, projects.cases(projectId, { root }).map((c) => c.id), { outFile: xlsx, root });
 
   const mdCell = (val) => String(val).replaceAll('|', '\\|').replaceAll('\n', ' ');
   const md = [
@@ -634,14 +628,14 @@ function exportPaths(project, caseIds, organization) {
   return display;
 }
 
-export function exportCases(projectId, caseIds, { organization = null, root = workspace() } = {}) {
+export function exportCases(projectId, caseIds, { organization = null, outFile = null, root = workspace() } = {}) {
   return withProjectLock(projectId, () => {
     const definitions = Object.fromEntries(projects.cases(projectId, { root }).map((c) => [c.id, c]));
     const selected = [...new Set(caseIds)];
     if (selected.some((id) => !Object.hasOwn(definitions, id))) {
       throw new Error('导出范围包含已删除或归档的用例，请刷新后重试');
     }
-    const latest = latestResults(projectId, root);
+    const latest = latestResults(projectId, root, selected.map((id) => definitions[id]));
     const items = [];
     const results = [];
     const runIds = [];
@@ -673,7 +667,7 @@ export function exportCases(projectId, caseIds, { organization = null, root = wo
       notes: ['仅导出所选范围的当前用例定义；包含从未执行的用例，不自动加入范围外的依赖，也不重新执行测试。'],
       metadata: { case_ids: selected, organization: org || {}, generated_at: now() },
     };
-    const destination = join(projects.path(projectId, root), 'reports', `${identity}.xlsx`);
+    const destination = outFile ?? join(projects.path(projectId, root), 'reports', `${identity}.xlsx`);
     const receipt = writeTask(snapshot, destination);
     return { ...receipt, excel: destination, case_ids: selected };
   }, root);

@@ -9,6 +9,16 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 export const LIVE_BROWSER_TESTS = new Set([
   'dashboard-e2e.test.mjs',
+  'dashboard-schedule-range-e2e.test.mjs',
+  'cli-export-dialog.test.mjs',
+  'cli-decimal-formula.test.mjs',
+  'cli-paged-verdict.test.mjs',
+  'cli-report-locale.test.mjs',
+  'cli-export-restock.test.mjs',
+  'cli-button-image-name.test.mjs',
+  'cli-table-header-roles.test.mjs',
+  'cli-disabled-checkbox.test.mjs',
+  'cli-action-deadline.test.mjs',
   'recorder.test.mjs',
   'replay-api-ui.test.mjs',
   'runoob-guardrails.test.mjs',

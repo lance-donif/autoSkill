@@ -195,6 +195,7 @@ function editor(task, done, projects) {
   const rule = task ? task.rule : { kind: 'daily', time: '09:00' };
   const picked = new Set(task ? task.case_ids : []);
   let cases = [];
+  let caseLoadVersion = 0;
 
   const title = h('input', { class: 'input', id: 'tk-title', value: task ? task.title : '', placeholder: '例如：每日回归', autofocus: !task });
   const project = h('select', { class: 'select', id: 'tk-project', disabled: !!task },
@@ -231,9 +232,11 @@ function editor(task, done, projects) {
       }, label))), h('div', { class: 'row' }, '在', time, '执行'));
     }
     if (current.kind === 'interval') {
-      const options = [[15, '15 分钟'], [30, '30 分钟'], [60, '1 小时'], [120, '2 小时'], [360, '6 小时'], [720, '12 小时']];
+      const options = [15, 30, 60, 120, 360, 720];
+      if (rule.kind === 'interval' && !options.includes(rule.minutes)) options.push(rule.minutes);
       replace(detail, h('div', { class: 'row' }, '每隔', h('select', { class: 'select', style: 'width:160px', 'aria-label': '间隔', onChange: (event) => { current.minutes = Number(event.target.value); } },
-        options.map(([value, label]) => h('option', { value, selected: current.minutes === value }, label))), '执行一次'));
+        options.sort((a, b) => a - b).map((value) => h('option', { value, selected: current.minutes === value },
+          value % 60 === 0 ? `${value / 60} 小时` : `${value} 分钟`))), '执行一次'));
     }
     if (current.kind === 'at') {
       const local = Number.isFinite(current.at.getTime())
@@ -252,18 +255,30 @@ function editor(task, done, projects) {
     }));
   }
   async function loadCases() {
-    const data = await api('/cases?projects=' + encodeURIComponent(project.value));
-    cases = data.items.filter((item) => item.replayable);
-    paintCases();
+    const version = ++caseLoadVersion;
+    try {
+      const data = await api('/cases?projects=' + encodeURIComponent(project.value));
+      if (version !== caseLoadVersion || !project.isConnected) return;
+      cases = data.items.filter((item) => item.replayable);
+      paintCases();
+    } catch (problem) {
+      if (version === caseLoadVersion && project.isConnected) toast(problem.message, { bad: true });
+    }
   }
-  project.addEventListener('change', () => { picked.clear(); contextEditor.onProjectChange(); loadCases(); });
+  project.addEventListener('change', () => {
+    picked.clear();
+    cases = [];
+    paintCases();
+    contextEditor.onProjectChange();
+    void loadCases();
+  });
   allCases.addEventListener('change', paintCases);
 
   function buildTaskBody() {
     return {
       title: title.value, project_id: project.value,
       case_ids: allCases.checked ? [] : [...picked],
-      headed: headed.checked,
+      ...(!task || headedTouched ? { headed: headed.checked } : {}),
       ...contextEditor.values(),
       ...ruleChange(current, initialRule),
       ...(task ? { expected_revision: task.revision } : {}),
@@ -305,7 +320,7 @@ function editor(task, done, projects) {
     void ensurePreferences().then(() => {
       if (!task && !headedTouched && headed.isConnected) headed.checked = preferredHeaded();
     }).catch(() => undefined);
-    loadCases().catch((problem) => toast(problem.message, { bad: true }));
+    void loadCases();
   }, 0);
 }
 

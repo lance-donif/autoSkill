@@ -3,9 +3,9 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, extname, join, relative, resolve as resolvePath } from 'node:path';
 import * as dataRefs from './data-refs.mjs';
-import { now, one } from './database.mjs';
+import { now, one, rows } from './database.mjs';
 import { atomicWrite, isDirectory, isFile, isInside, isRecord, readJson, stableJson } from './files.mjs';
-import { localPath, workspace } from './paths.mjs';
+import { errorDir, localPath, workspace } from './paths.mjs';
 import { getAccount } from './platform-accounts.mjs';
 import { cases as projectCases, projectDocuments } from './projects.mjs';
 import { sliceForRun } from './runtime-log.mjs';
@@ -246,6 +246,60 @@ export function buildZip(runId, outputPath = null, { root = workspace() } = {}) 
     size: zipBytes.length,
     files: manifestFiles.map((item) => item.path),
   };
+}
+
+export function archiveExternal(runId, { root = workspace() } = {}) {
+  const directory = errorDir(root);
+  if (!directory) return null;
+  const run = loadRunRow(runId, root);
+  const status = String(run.status || '').toLowerCase();
+  if ((run.family || 'replay') !== 'replay' || run.trigger === 'login'
+      || !['fail', 'failed', 'error', 'blocked', 'flaky'].includes(status)) return null;
+
+  const secrets = collectSecrets(run, root);
+  const evidence = rows(
+    `SELECT case_id, case_title, kind, status, category, reason, duration_ms,
+            CASE WHEN json_valid(detail) THEN json_extract(detail, '$.request.method') END AS request_method,
+            CASE WHEN json_valid(detail) THEN json_extract(detail, '$.response.status') END AS response_status,
+            CASE WHEN json_valid(detail) THEN json_extract(detail, '$.response.bytes') END AS response_bytes,
+            (SELECT json_group_array(json_extract(j.value, '$.name'))
+             FROM json_each(CASE WHEN json_valid(detail) THEN detail ELSE '{}' END, '$.assertions') j
+             WHERE CASE WHEN json_valid(j.value) THEN json_extract(j.value, '$.passed') END = 0) AS failed_names
+       FROM results WHERE run_id = ? AND lower(status) IN ('fail','failed','error','blocked','flaky')
+       ORDER BY rowid`,
+    [String(runId)], root,
+  );
+  // The external directory is consumed by other processes. Never export free-form
+  // reasons, expected/actual values, bodies, or headers to that boundary.
+  const errors = evidence.map(({ failed_names: names, reason: _reason, ...item }) => ({
+    ...item,
+    reason: item.category === 'assertion_failed' ? '业务断言未通过' : '回放失败或受阻，请查看本机运行记录',
+    assertion_paths: [...new Set(JSON.parse(names || '[]')
+      .map((name) => /^字段 (\/[A-Za-z0-9_~./-]{0,180})$/.exec(String(name ?? ''))?.[1])
+      .filter(Boolean))],
+  }));
+  const recordedAt = String(run.finished_at || now());
+  const day = /^\d{4}-\d{2}-\d{2}/.exec(recordedAt)?.[0] ?? String(now()).slice(0, 10);
+  const output = join(directory, day, safeSegment(run.project_id, 'project'), safeSegment(runId, 'run'));
+  const summary = sanitizeValue({
+    run_id: String(runId),
+    project_id: String(run.project_id || ''),
+    status: run.status,
+    errors,
+    screenshots: collectEvidenceFiles(runEvidenceDir(runId, root))
+      .filter((file) => /\.(?:png|jpe?g|webp)$/i.test(file.rel)).map((file) => file.rel),
+  }, secrets);
+  const lines = [`# 回放错误：${summary.run_id}`, '', `状态：${summary.status}`];
+  for (const item of summary.errors) {
+    lines.push('', `## ${item.case_id} ${item.case_title}`, '', `结果：${item.status}`, '', item.reason || '未记录原因');
+    if (item.assertion_paths.length) lines.push('', `断言字段：${item.assertion_paths.join('、')}`);
+    if (item.request_method) lines.push('', `HTTP 请求方法：${item.request_method}；响应状态：${item.response_status ?? '无'}；耗时：${item.duration_ms ?? '未知'} ms`);
+  }
+  if (summary.screenshots.length) lines.push('', '## 截图（运行证据相对路径）', '', ...summary.screenshots.map((path) => `- ${path}`));
+  mkdirSync(output, { recursive: true });
+  atomicWrite(join(output, 'errors.json'), stableJson(summary) + '\n');
+  atomicWrite(join(output, 'errors.md'), lines.join('\n') + '\n');
+  return output;
 }
 
 export function forRun(runId, { root = workspace(), rebuild = false } = {}) {

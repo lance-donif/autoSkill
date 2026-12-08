@@ -130,10 +130,12 @@ export function readKnowledge(projectId, file, {
       const slice = buf.subarray(0, bytesRead);
       if (bytesRead > 0) digest.update(slice);
       const chunk = bytesRead > 0 ? decoder.write(slice) : decoder.end();
+      // StringDecoder keeps UTF-8 sequences intact; page by code point, not UTF-16 code unit.
+      const points = Array.from(chunk);
       const start = Math.max(0, offset - total);
-      const end = allItems ? chunk.length : Math.min(chunk.length, offset + length - total);
-      if (end > start) chunks.push(chunk.slice(start, end));
-      total += chunk.length;
+      const end = allItems ? points.length : Math.min(points.length, offset + length - total);
+      if (end > start) chunks.push(points.slice(start, end).join(''));
+      total += points.length;
       if (bytesRead === 0) break;
     }
   } finally {
@@ -144,7 +146,7 @@ export function readKnowledge(projectId, file, {
     throw new paging.PageError('知识文件内容已变化；请从开头重新读取', 'cursor_expired');
   }
   const content = chunks.join('');
-  const nextOffset = offset + content.length;
+  const nextOffset = allItems ? total : Math.min(total, offset + length);
   const more = nextOffset < total;
   return {
     file: `knowledge/${relative.replaceAll('\\', '/')}`,

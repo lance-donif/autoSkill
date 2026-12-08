@@ -85,25 +85,14 @@ export function runSummary(run, { brief = false } = {}) {
   const rows = brief ? null : database.rows('SELECT * FROM results WHERE run_id = ? ORDER BY id', [run.id]);
   const totals = taskState.runValues(run, { results: rows });
   const recorded = totals.recorded_counts || {};
-  let blocked;
-  let blockedUnstarted;
-  if (rows !== null) {
-    const targetRows = rows.filter((item) => !item.prerequisite);
-    blocked = targetRows.filter((item) => item.status === 'Blocked').length;
-    blockedUnstarted = targetRows.filter((item) => {
-      if (item.status !== 'Blocked') return false;
-      const detail = typeof item.detail === 'string' ? JSON.parse(item.detail) : (item.detail || {});
-      return !detail.target_started;
-    }).length;
-  } else {
-    blocked = run.status !== 'Cancelled' ? Number(recorded.blocked || 0) : 0;
-    blockedUnstarted = Math.min(blocked, Number(totals.not_run || 0));
-  }
+  const blocked = rows !== null
+    ? rows.filter((item) => !item.prerequisite && item.status === 'Blocked').length
+    : (run.status !== 'Cancelled' ? Number(recorded.blocked || 0) : 0);
   const passed = Number(totals.passed || 0);
   const failed = Number(totals.failed || 0);
-  const notRun = Math.max(0, Number(totals.not_run || 0) - blockedUnstarted);
+  const notRun = Number(totals.not_run || 0);
   const total = Number(run.total || 0);
-  const executed = total > 0 ? Math.min(total, passed + failed + blockedUnstarted) : passed + failed + blockedUnstarted;
+  const executed = total > 0 ? Math.min(total, passed + failed) : passed + failed;
   const summary = {
     run_id: run.id,
     status: run.status,
@@ -165,7 +154,9 @@ export function exportPostman(projectId, out = null) {
   if (!apiIds.length) throw new Error('项目里还没有接口用例；先录制一条');
   const ordered = runner.buildPlan(apiIds, cases).filter(([cid]) => cases[cid].kind === 'api').map(([cid]) => cases[cid]);
   const info = projects.get(projectId);
-  const [collection, environment] = postman.exportPostman(info.name, ordered, info.base_url);
+  const [collection, environment] = postman.exportPostman(
+    info.name, ordered, info.environment?.base_url || info.base_url, info.environment?.variables ?? {},
+  );
   const folder = out ? resolve(out) : join(projects.path(projectId), 'postman');
   mkdirSync(folder, { recursive: true });
   const collectionFile = join(folder, 'collection.json');
@@ -860,7 +851,11 @@ async function dispatchExecution(args) {
   } else {
     let chosen = args.cases ?? null;
     if (args.kind) {
-      const pool = projects.cases(args.project).filter((c) => c.kind === args.kind && ir.is_replayable(c));
+      const cases = projects.cases(args.project);
+      const activeIds = new Set(cases.map((c) => c.id));
+      const missing = (args.cases ?? []).filter((id) => !activeIds.has(id));
+      if (missing.length) throw new Error(`这些用例不存在或已归档：${missing.join('、')}`);
+      const pool = cases.filter((c) => c.kind === args.kind && ir.is_replayable(c));
       chosen = pool.filter((c) => !args.cases?.length || args.cases.includes(c.id)).map((c) => c.id);
       if (!chosen.length) throw new Error('没有符合条件的可回放用例');
     }

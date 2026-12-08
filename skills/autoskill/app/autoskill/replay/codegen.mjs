@@ -2,6 +2,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { QUIET_CHROME_ARGS } from '../browser-config.mjs';
+import { pageNumberSeparators, parseNumericValue } from '../in-page-asserter.mjs';
 import * as ir from './ir.mjs';
 import { DOM_JS, seleniumRuntimeSupport } from './selenium-export.mjs';
 
@@ -368,16 +369,8 @@ function parseTargetLoc(spec, context = null) {
   return withCtx({ by: 'css', value: raw });
 }
 
-function parseNumVal(raw, valueKind = 'currency') {
-  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
-  const text = String(raw ?? '').trim();
-  if (!text) return null;
-  const cleaned = text.replace(/^(?:CNY|RMB|USD|EUR|GBP)\\s*/i, '').replace(/[¥￥$€£,\\s]/g, '').replace(/(?:%|元|人民币|CNY|RMB|USD|EUR|GBP|件|笔|个|条|单|份|项|张|台|套|人|次)$/i, '');
-  if (!/^[+-]?\\d+(?:\\.\\d+)?$/.test(cleaned)) return null;
-  const parsed = Number.parseFloat(cleaned);
-  if (!Number.isFinite(parsed)) return null;
-  return valueKind === 'integer' ? Math.round(parsed) : parsed;
-}
+const pageNumberSeparators = ${pageNumberSeparators.toString()};
+const parseNumVal = ${parseNumericValue.toString()};
 
 function parseDeclaredTotalVal(raw) {
   const direct = parseNumVal(raw, 'integer');
@@ -397,7 +390,7 @@ function calcTolerance(valueKind = 'currency', rowCount = 1, customTol = null) {
   return 0.01;
 }
 
-function evalArithExpr(expression, variables = {}) {
+function evalArithExpr(expression, variables = {}, separators = null) {
   const expr = String(expression || '');
   const tokens = [];
   let idx = 0;
@@ -409,7 +402,7 @@ function evalArithExpr(expression, variables = {}) {
       let num = ch;
       idx += 1;
       while (idx < expr.length && /[\\d.]/.test(expr[idx])) { num += expr[idx]; idx += 1; }
-      const val = Number.parseFloat(num);
+      const val = Number(num);
       if (!Number.isFinite(val)) throw new Error('Invalid number: ' + num);
       tokens.push({ t: 'num', v: val });
       continue;
@@ -445,7 +438,7 @@ function evalArithExpr(expression, variables = {}) {
     if (tok.t === 'var') {
       consume();
       if (!Object.hasOwn(variables, tok.v)) throw new Error('Missing variable: ' + tok.v);
-      const parsed = parseNumVal(variables[tok.v], 'currency');
+      const parsed = parseNumVal(variables[tok.v], 'currency', separators);
       if (parsed === null) throw new Error('Non-numeric variable: ' + tok.v);
       return parsed;
     }
@@ -546,14 +539,15 @@ async function evaluateAssertion(driver, step, locator) {
       if (mode === 'require_single_page') {
         return [false, '当前页 ' + count + ' 条少于总计 ' + (declaredTotal || '未知') + ' 条，未加载全量数据'];
       }
-      return [true, '当前页 ' + count + ' 条 < 总计 ' + (declaredTotal || '多页') + ' 条，跳过全表累加防误报'];
+      return [false, '当前页 ' + count + ' 条 < 总计 ' + (declaredTotal || '多页') + ' 条，未验证全表合计'];
     }
     const kind = step.value_kind || 'currency';
-    const parsedSummary = parseNumVal(summaryText, kind);
+    const separators = await pageNumberSeparators(driver, parseTargetLoc('css=html', stepCtx));
+    const parsedSummary = parseNumVal(summaryText, kind, separators);
     if (parsedSummary === null) return [false, String(summaryText ?? '')];
     let sum = 0;
     for (const cell of rowValues) {
-      const v = parseNumVal(cell, kind);
+      const v = parseNumVal(cell, kind, separators);
       if (v === null) return [false, String(cell ?? '')];
       sum += v;
     }
@@ -576,8 +570,9 @@ async function evaluateAssertion(driver, step, locator) {
     }
     try {
       const kind = step.value_kind || 'currency';
-      const expectedVal = evalArithExpr(step.expression, resolvedVars);
-      const actualVal = parseNumVal(actualText, kind);
+      const separators = await pageNumberSeparators(driver, parseTargetLoc('css=html', stepCtx));
+      const expectedVal = evalArithExpr(step.expression, resolvedVars, separators);
+      const actualVal = parseNumVal(actualText, kind, separators);
       if (actualVal === null) return [false, String(actualText ?? '')];
       const tol = calcTolerance(kind, 1, step.tolerance ?? null);
       const passed = kind === 'integer' ? Math.round(expectedVal) === actualVal : Math.abs(expectedVal - actualVal) <= tol + 1e-9;
@@ -655,6 +650,7 @@ async function performAction(driver, step, baseUrl, timeout) {
   if (op === 'goto') { await driver.goto(ir.absoluteUrl(step.url, baseUrl)); return false; }
   if (op === 'reload') { await driver.reload(); return false; }
   if (op === 'dialog') { await driver.handleDialog(step.response, step.prompt_text ?? null); return false; }
+  const actionDeadline = performance.now() + stepTimeout * 1000;
   const need = op !== 'wait_hidden';
   let [locator, fallback] = await chooseLocator(driver, step, stepTimeout, need);
   if (op === 'press') {
@@ -679,7 +675,7 @@ async function performAction(driver, step, baseUrl, timeout) {
       await sleepMs(POLL * 1000);
     }
   } else {
-    await driver.act(locator, op, null);
+    await driver.act(locator, op, null, actionDeadline);
   }
   return Boolean(fallback);
 }
@@ -721,10 +717,20 @@ async function ensureReady(driver, cfg) {
     const loc = parseTargetLoc(cfg.stock_target, []);
     const minStock = Number(cfg.min_stock ?? 1);
     if ((await driver.count(loc)) > (loc.nth ?? 0)) {
-      const raw = String((await driver.read(loc, 'text')) ?? '').trim() || String((await driver.read(loc, 'value')) ?? '').trim();
-      const val = parseNumVal(raw, 'integer');
-      if (val !== null && val < minStock && Array.isArray(cfg.restock_actions)) {
+      const readStock = async () => {
+        if ((await driver.count(loc)) <= (loc.nth ?? 0)) return null;
+        return parseNumVal(await readNumericText(driver, loc), 'integer');
+      };
+      let actual = await readStock();
+      if ((actual ?? 0) < minStock && Array.isArray(cfg.restock_actions) && cfg.restock_actions.length) {
         for (const act of cfg.restock_actions) await execute(driver, act);
+        const deadline = performance.now() + Math.min(TIMEOUT, 3) * 1000;
+        while (true) {
+          actual = await readStock();
+          if (actual !== null && actual >= minStock) break;
+          if (performance.now() >= deadline) throw new Error('自动补库存兜底后库存仍不足：当前为 ' + (actual ?? '未读到') + '，要求至少 ' + minStock);
+          await sleepMs(POLL * 1000);
+        }
       }
     }
   }
@@ -768,6 +774,7 @@ async function playwrightTabs(page) {
   );
 }
 
+const pendingDialogs = new WeakMap();
 const DOM_FIND_FN = new Function('root', 'locator', 'return (' + DOM_JS + ')(root).find(locator);');
 
 class AssertionDriver {
@@ -870,23 +877,21 @@ class AssertionDriver {
     } finally { await node.dispose(); }
   }
 
-  async act(locator, op, value) {
+  async act(locator, op, value, deadline = performance.now() + this.timeoutMs) {
     const node = await this._one(locator);
+    const remaining = () => Math.max(1, Math.ceil(deadline - performance.now()));
     try {
-      await node.scrollIntoViewIfNeeded();
+      await node.scrollIntoViewIfNeeded({ timeout: remaining() });
       if (op === 'fill') await node.fill(value);
       else if (op === 'type') await node.pressSequentially(value);
       else if (op === 'select') await node.selectOption(value);
       else if (op === 'upload') await node.setInputFiles(value);
-      else await node[op]();
+      else await node[op]({ timeout: remaining() });
     } finally { await node.dispose(); }
   }
 
   async handleDialog(response, promptText = null) {
-    this.page.once('dialog', async (d) => {
-      if (response === 'dismiss') await d.dismiss();
-      else await d.accept(promptText ?? undefined);
-    });
+    pendingDialogs.set(this.page, { response, promptText });
   }
 
   async press(locator, key) {
@@ -917,7 +922,7 @@ const RESERVED_CASE_FN_NAMES = new Set([
   'pick', 'findInDom', 'matchText', 'sameOrigin', 'destinationUrl', 'safeRegex', 'urlExpr',
   'checkUrl', 'waitCondition', 'chromium', 'spawn', 'randomBytes', 'randomUUID', 'net', 'createInterface',
   'createBuiltins', 'resetBuiltins', 'builtinVar', 'parseTargetLoc', 'parseNumVal', 'parseDeclaredTotalVal',
-  'calcTolerance', 'evalArithExpr', 'ROLE_SHORTHAND_SET', 'ensureReady',
+  'calcTolerance', 'evalArithExpr', 'pageNumberSeparators', 'pendingDialogs', 'ROLE_SHORTHAND_SET', 'ensureReady',
 ]);
 
 function sanitizeCaseFnName(rawId, usedNames) {
@@ -1039,7 +1044,13 @@ async function main() {
     ...(headless ? { viewport: { width: 1920, height: 1080 } } : { viewport: null }),
   };
   const context = await browser.newContext(contextOptions);
-  context.on('dialog', (dialog) => { dialog.accept().catch(() => {}); });
+  context.on('dialog', (dialog) => {
+    const source = dialog.page();
+    const choice = pendingDialogs.get(source);
+    pendingDialogs.delete(source);
+    const decision = choice?.response === 'dismiss' ? dialog.dismiss() : dialog.accept(choice?.promptText ?? undefined);
+    decision.catch(() => {});
+  });
   context.setDefaultTimeout(TIMEOUT * 1000);
   let page = await context.newPage();
   try {

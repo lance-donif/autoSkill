@@ -1,10 +1,22 @@
 // Export API cases as a Postman Collection v2.1 plus an Environment.
 import { randomUUID } from 'node:crypto';
+import { SENSITIVE } from './api.mjs';
+import { variable_references } from './ir.mjs';
 
 export const SCHEMA = 'https://schema.getpostman.com/json/collection/v2.1.0/collection.json';
 const ENV_REF = /\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}/g;
 
-const AT = "const __at = (o, p) => p === '' ? o : p.slice(1).split('/').reduce((v, k) => v == null ? undefined : v[k.replace(/~1/g, '/').replace(/~0/g, '~')], o);";
+const AT = `const __at = (value, pointer) => {
+  if (!pointer) return value;
+  for (const encoded of pointer.slice(1).split('/')) {
+    const key = encoded.replaceAll('~1', '/').replaceAll('~0', '~');
+    if (Array.isArray(value)) {
+      if (!/^(?:0|[1-9][0-9]*)$/.test(key) || Number(key) >= value.length) return undefined;
+    } else if (value === null || typeof value !== 'object' || !Object.hasOwn(value, key)) return undefined;
+    value = value[key];
+  }
+  return value;
+};`;
 const FILL = `const __value = (name) => {
   const value = pm.variables.get(name);
   if (value === undefined) throw new Error("缺少变量：" + name);
@@ -51,6 +63,54 @@ function convert(value, secretsSeen) {
   return value;
 }
 
+// Newman validates with the older tuple vocabulary: items:[...] for positions,
+// additionalItems for the tail. Only lower a tuple when every schema node is portable.
+const SCHEMA_MAPS = new Set(['properties', 'patternProperties', '$defs', 'definitions', 'dependencies', 'dependentSchemas']);
+const SCHEMA_LISTS = new Set(['allOf', 'anyOf', 'oneOf', 'prefixItems']);
+const SCHEMA_CHILDREN = new Set(['items', 'additionalItems', 'additionalProperties', 'propertyNames', 'contains',
+  'not', 'if', 'then', 'else', 'unevaluatedItems', 'unevaluatedProperties']);
+const TUPLE_PORTABLE = new Set([
+  'prefixItems', 'items', 'type', 'enum', 'const', 'allOf', 'anyOf', 'oneOf', 'not', 'if', 'then', 'else',
+  'properties', 'additionalProperties', 'propertyNames', 'required', 'minProperties', 'maxProperties',
+  'minItems', 'maxItems', 'uniqueItems', 'contains', 'minLength', 'maxLength', 'multipleOf',
+  'minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', '$schema', '$comment', 'title', 'description', 'default',
+  'examples', 'deprecated', 'readOnly', 'writeOnly',
+]);
+
+function postmanSchema(schema, caseId) {
+  let hasTuple = false;
+  let unsupported = '';
+  const childPath = (path, key) => path + '/' + String(key).replaceAll('~', '~0').replaceAll('/', '~1');
+  function visit(node, path) {
+    if (!node || typeof node !== 'object' || Array.isArray(node)) return node;
+    const out = Object.fromEntries(Object.entries(node).map(([key, value]) => {
+      const where = childPath(path, key);
+      if (!TUPLE_PORTABLE.has(key)) unsupported ||= where;
+      if (key === '$schema') {
+        if (!['https://json-schema.org/draft/2020-12/schema', 'https://json-schema.org/draft/2020-12/schema#'].includes(value)) unsupported ||= where;
+        return [key, 'http://json-schema.org/draft-07/schema#'];
+      }
+      // Walk schema positions only. Property names, examples and const/enum values are data.
+      if (SCHEMA_MAPS.has(key) && value && typeof value === 'object' && !Array.isArray(value)) {
+        return [key, Object.fromEntries(Object.entries(value).map(([name, sub]) => [name, visit(sub, childPath(where, name))]))];
+      }
+      if (SCHEMA_LISTS.has(key) && Array.isArray(value)) return [key, value.map((sub, i) => visit(sub, childPath(where, i)))];
+      return [key, SCHEMA_CHILDREN.has(key) ? visit(value, where) : value];
+    }));
+    if (Object.hasOwn(out, 'prefixItems')) {
+      hasTuple = true;
+      if (Object.hasOwn(out, 'items')) out.additionalItems = out.items;
+      out.items = out.prefixItems;
+      Reflect.deleteProperty(out, 'prefixItems');
+    }
+    return out;
+  }
+  const converted = visit(schema, '#');
+  if (!hasTuple) return schema;
+  if (unsupported) throw new Error(`用例 ${caseId}：Postman 无法无损导出含 prefixItems 的响应 Schema（${unsupported}）；请使用原生回放。`);
+  return converted;
+}
+
 export function testScript(caseObj) {
   const rules = caseObj.assertions;
   const extract = caseObj.extensions?.extract ?? {};
@@ -61,12 +121,12 @@ export function testScript(caseObj) {
   ];
   for (const [name, wanted] of Object.entries(rules.header_contains ?? {})) {
     lines.push(
-      `pm.test(${js(`响应头 ${name} 包含 ${String(wanted)}`)}, () => pm.expect((pm.response.headers.get(${js(name)}) || '').toLowerCase()).to.include(${js(String(wanted).toLowerCase())}));`,
+      `pm.test(${js(`响应头 ${name} 包含 ${String(wanted)}`)}, () => pm.expect((pm.response.headers.get(${js(name)}) || '').toLowerCase()).to.include(String(__fill(${js(wanted)})).toLowerCase()));`,
     );
   }
   for (const wanted of rules.body_contains ?? []) {
     lines.push(
-      `pm.test(${js(`响应内容包含 ${wanted.slice(0, 40)}`)}, () => pm.expect(pm.response.text()).to.include(${js(wanted)}));`,
+      `pm.test(${js(`响应内容包含 ${wanted.slice(0, 40)}`)}, () => pm.expect(pm.response.text()).to.include(String(__fill(${js(wanted)}))));`,
     );
   }
   if (Object.hasOwn(rules, 'max_ms')) {
@@ -84,7 +144,8 @@ export function testScript(caseObj) {
       );
     }
     if (Object.hasOwn(rules, 'schema')) {
-      lines.push(`pm.test("响应结构", () => pm.response.to.have.jsonSchema(${js(rules.schema)}));`);
+      const schema = postmanSchema(rules.schema, caseObj.id);
+      lines.push(`pm.test("响应结构", () => pm.response.to.have.jsonSchema(JSON.parse(${js(JSON.stringify(schema))})));`);
     }
     for (const [name, ptr] of Object.entries(extract)) {
       lines.push(
@@ -101,7 +162,7 @@ function encodeQueryPart(text) {
     .replaceAll('%7D', '}');
 }
 
-function fields(values, secretsSeen) {
+function fields(values, secretsSeen, { query = false } = {}) {
   const converted = convert(values, secretsSeen);
   const out = [];
   for (const [key, value] of Object.entries(converted ?? {})) {
@@ -109,18 +170,27 @@ function fields(values, secretsSeen) {
     for (const item of list) {
       out.push({
         key,
-        value: item === null || item === undefined ? '' : typeof item === 'string' ? item : js(item),
+        value: item === null && query ? 'null' : item == null ? '' : typeof item === 'string' ? item : js(item),
       });
     }
   }
   return out;
 }
 
+function templateAssertions(assertions) {
+  const result = { ...assertions };
+  Reflect.deleteProperty(result, 'schema');
+  return result;
+}
+
 function buildItem(rawCase, secretsSeen) {
-  const c = convert(rawCase, secretsSeen);
+  // In native replay the JSON Schema is literal data, not a set of substitution templates.
+  const c = convert({ ...rawCase, assertions: templateAssertions(rawCase.assertions) }, secretsSeen);
+  if (Object.hasOwn(rawCase.assertions, 'schema')) c.assertions.schema = rawCase.assertions.schema;
   const path = convert(c.path, secretsSeen);
-  const query = fields(c.params ?? {}, secretsSeen);
-  const encoded = query.map((q) => `${encodeQueryPart(q.key)}=${encodeQueryPart(q.value)}`).join('&');
+  const queryFields = fields(c.params ?? {}, secretsSeen, { query: true });
+  const query = queryFields.map(({ key, value }) => ({ key: encodeQueryPart(key), value: encodeQueryPart(value) }));
+  const encoded = query.map((q) => `${q.key}=${q.value}`).join('&');
   const raw = `{{base_url}}${path}${query.length ? `?${encoded}` : ''}`;
   const request = {
     method: c.method,
@@ -128,12 +198,12 @@ function buildItem(rawCase, secretsSeen) {
     url: {
       raw,
       host: ['{{base_url}}'],
-      path: path.split('/').filter(Boolean),
+      path: path.replace(/^\//, '').split('/'),
       query,
     },
     description: c.expected ?? '',
   };
-  if (Object.hasOwn(c, 'json') && c.json !== null && c.json !== undefined) {
+  if (Object.hasOwn(c, 'json') && c.json !== undefined) {
     if (!request.header.some((h) => h.key.toLowerCase() === 'content-type')) {
       request.header.push({ key: 'Content-Type', value: 'application/json' });
     }
@@ -143,8 +213,17 @@ function buildItem(rawCase, secretsSeen) {
     request.body = { mode: 'urlencoded', urlencoded: fields(c.form, secretsSeen) };
   }
 
-  const prepare = [FILL, `__fill(${js(c.assertions.json_equals ?? {})});`];
-  if (Object.hasOwn(c, 'json') && c.json !== null && c.json !== undefined) {
+  const prepare = [FILL];
+  if (variable_references(c).includes('uuid')) {
+    prepare.push("if (![pm.environment, pm.collectionVariables, pm.iterationData, pm.globals].some(scope => scope.has('uuid'))) pm.variables.set('uuid', pm.variables.replaceIn('{{$guid}}'));");
+  }
+  if (variable_references(queryFields).length) {
+    // Newman accepts pre-encoded query parts. Encode again from the original template after variable expansion.
+    prepare.push('pm.request.url.query.clear();',
+      `for (const field of ${js(queryFields)}) pm.request.url.query.add({ key: encodeURIComponent(field.key), value: encodeURIComponent(String(__fill(field.value))) });`);
+  }
+  prepare.push(`__fill(${js(c.assertions.json_equals ?? {})});`);
+  if (Object.hasOwn(c, 'json') && c.json !== undefined) {
     prepare.push(`pm.request.body.update(JSON.stringify(__fill(${js(c.json)})));`);
   }
   const events = [
@@ -155,11 +234,34 @@ function buildItem(rawCase, secretsSeen) {
     id: randomUUID(),
     name: `${c.id} ${c.title}`,
     request,
+    protocolProfileBehavior: { followRedirects: false },
     event: events,
   };
 }
 
-export function exportPostman(name, cases, baseUrl) {
+function environmentInputs(cases, variables, secretsSeen) {
+  const needed = new Set();
+  function visit(value, sensitive = false) {
+    if (typeof value === 'string') {
+      for (const name of variable_references(value)) {
+        if (name === 'base_url' || !Object.hasOwn(variables, name)) continue;
+        if (sensitive || SENSITIVE.test(name)) secretsSeen.add(name);
+        else needed.add(name);
+      }
+    } else if (value && typeof value === 'object') {
+      for (const [key, item] of Object.entries(value)) visit(item, sensitive || SENSITIVE.test(key));
+    }
+  }
+  for (const c of cases.filter((item) => item.kind === 'api')) {
+    for (const field of ['path', 'headers', 'params', 'json', 'form']) visit(c[field]);
+    visit(templateAssertions(c.assertions));
+  }
+  return [...needed].filter((key) => !secretsSeen.has(key)).sort().map((key) => ({
+    key, value: variables[key], type: 'default', enabled: true,
+  }));
+}
+
+export function exportPostman(name, cases, baseUrl, variables = {}) {
   const secretsSeen = new Set();
   const items = cases.filter((c) => c.kind === 'api').map((c) => buildItem(c, secretsSeen));
   const extractedSet = new Set();
@@ -185,13 +287,16 @@ export function exportPostman(name, cases, baseUrl) {
       `if (pm.info.requestId === ${js(items[0].id)} || !pm.collectionVariables.get('RAND')) {`,
       "  pm.collectionVariables.set('RAND', pm.variables.replaceIn('{{$guid}}').replace(/-/g, '').slice(0, 12));",
       ...extracted.map((key) => `  pm.collectionVariables.unset(${js(`__autoskill_json_${key}`)});`),
-      ...extracted.map((key) => `  pm.collectionVariables.unset(${js(key)});`),
+      ...extracted.map((key) => `  pm.collectionVariables.unset(${js(key)}); pm.variables.unset(${js(key)});`),
       '}',
+      // Native replay seeds from the environment once, then an extraction supersedes that value.
+      ...extracted.map((key) => `if (pm.collectionVariables.has(${js(`__autoskill_json_${key}`)})) pm.variables.set(${js(key)}, pm.collectionVariables.get(${js(key)}));`),
     ];
     collection.event = [{ listen: 'prerequest', script: { type: 'text/javascript', exec: initialization } }];
   }
   const values = [
     { key: 'base_url', value: baseUrl.replace(/\/+$/, ''), type: 'default', enabled: true },
+    ...environmentInputs(cases, variables, secretsSeen),
     ...[...secretsSeen].sort().map((key) => ({ key, value: '', type: 'secret', enabled: true })),
   ];
   const environment = {

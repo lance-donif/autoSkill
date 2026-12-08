@@ -29,8 +29,10 @@ function parseTime(value) {
   date.setUTCHours(hour, minute, second, fraction);
   if (match[8] === 'Z') return date.getTime();
   const offset = match[8].replace(':', '');
-  const minutes = Number(offset.slice(1, 3)) * 60 + Number(offset.slice(3));
-  if (minutes >= 24 * 60) throw new Error('执行时间格式不正确');
+  const hours = Number(offset.slice(1, 3));
+  const minutePart = Number(offset.slice(3));
+  if (hours > 23 || minutePart > 59) throw new Error('执行时间格式不正确');
+  const minutes = hours * 60 + minutePart;
   return date.getTime() - (offset[0] === '-' ? -minutes : minutes) * MINUTE;
 }
 

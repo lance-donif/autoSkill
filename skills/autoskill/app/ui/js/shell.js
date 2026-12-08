@@ -134,7 +134,8 @@ function rangeMenu(menu, close, selection) {
   for (const range of RANGES) {
     menu.append(menuItem(range.label, { checked: selection.range === range.id, onPick: () => choose(range.id) }));
   }
-  const today = new Date().toISOString().slice(0, 10);
+  const now = new Date();
+  const today = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map((n) => String(n).padStart(2, '0')).join('-');
   const from = h('input', { class: 'input', type: 'date', value: selection.from || today, max: today, 'aria-label': '开始日期' });
   const to = h('input', { class: 'input', type: 'date', value: selection.to || today, max: today, 'aria-label': '结束日期' });
   menu.append(h('div', { class: 'menu-sep' }), h('div', { class: 'menu-foot' },

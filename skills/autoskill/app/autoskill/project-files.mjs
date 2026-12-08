@@ -38,6 +38,10 @@ export function readRequirementRecords(folder) {
   return Array.isArray(parsed) ? parsed : [];
 }
 
+export function seededKnowledgeFiles() {
+  return Object.keys(KNOWLEDGE).map((name) => `knowledge/${name}`);
+}
+
 export function seedProject(folder) {
   for (const directory of ['analysis', 'testcases', 'knowledge/raw']) mkdirSync(join(folder, directory), { recursive: true });
   ensureAnalysisFiles(folder);

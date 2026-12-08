@@ -20,6 +20,7 @@ import {
   projectDocuments,
   saveCases,
   setConfig,
+  validateSyncCaseSave,
 } from './projects.mjs';
 import { packZip } from './zip.mjs';
 
@@ -319,27 +320,7 @@ function mergeEnvironments(localConfig, incomingConfig, strategy) {
   };
 }
 
-export function mergeProjectSync(
-  projectId,
-  incomingPayload,
-  { overwrite = false, strategy = 'prefer_local', root = workspace(), source = '', requirementRecords = null } = {},
-) {
-  const docs = projectDocuments(projectId, root);
-  const localConfig = docs.config || {};
-  const localCases = projectCases(projectId, { root });
-  const incomingConfig = isRecord(incomingPayload?.config) ? incomingPayload.config : {};
-  const incomingCases = Array.isArray(incomingPayload?.cases) ? incomingPayload.cases : [];
-  const effectiveStrategy = overwrite ? 'overwrite' : strategy;
-
-  const envMerge = mergeEnvironments(localConfig, incomingConfig, effectiveStrategy);
-  const nextConfig = { ...localConfig, environments: envMerge.environments };
-  if (effectiveStrategy === 'overwrite' && Object.keys(incomingConfig).length > 0) {
-    Object.assign(nextConfig, stripPasswords(incomingConfig), { environments: envMerge.environments });
-  }
-  if (envMerge.envAdded.length > 0 || envMerge.envUpdated.length > 0 || overwrite) {
-    setConfig(projectId, nextConfig, root);
-  }
-
+function planSyncCases(localCases, incomingCases, effectiveStrategy) {
   const byInternal = new Map();
   const byId = new Map();
   const mergedCases = localCases.map((item) => {
@@ -405,11 +386,52 @@ export function mergeProjectSync(
     }
   }
 
+  return { mergedCases, added, updated, skipped, renumbered, caseConflicts };
+}
+
+// Selection must match the eventual merge, including locally retained conflicts and prerequisite definitions.
+export function validateProjectSyncCases(projectId, incomingCases, {
+  existing, overwrite = false, strategy = 'prefer_local', root = workspace(), requirementRecords = null,
+}) {
+  const localCases = existing ? projectCases(projectId, { root }) : [];
+  const planned = planSyncCases(localCases, incomingCases, overwrite ? 'overwrite' : strategy);
+  if (planned.added.length || planned.updated.length) {
+    validateSyncCaseSave(projectId, planned.mergedCases, {
+      existing, requirementRecords: Array.isArray(requirementRecords) ? requirementRecords : null, root,
+    });
+  }
+}
+
+export function mergeProjectSync(
+  projectId,
+  incomingPayload,
+  { overwrite = false, strategy = 'prefer_local', root = workspace(), source = '', requirementRecords = null } = {},
+) {
+  const docs = projectDocuments(projectId, root);
+  const localConfig = docs.config || {};
+  const localCases = projectCases(projectId, { root });
+  const incomingConfig = isRecord(incomingPayload?.config) ? incomingPayload.config : {};
+  const incomingCases = Array.isArray(incomingPayload?.cases) ? incomingPayload.cases : [];
+  const effectiveStrategy = overwrite ? 'overwrite' : strategy;
+
+  const envMerge = mergeEnvironments(localConfig, incomingConfig, effectiveStrategy);
+  const nextConfig = { ...localConfig, environments: envMerge.environments };
+  if (effectiveStrategy === 'overwrite' && Object.keys(incomingConfig).length > 0) {
+    Object.assign(nextConfig, stripPasswords(incomingConfig), { environments: envMerge.environments });
+  }
+
+  const { mergedCases, added, updated, skipped, renumbered, caseConflicts } =
+    planSyncCases(localCases, incomingCases, effectiveStrategy);
+
   if (added.length > 0 || updated.length > 0) {
     saveCases(projectId, mergedCases, {
       requirementRecords: Array.isArray(requirementRecords) ? requirementRecords : null,
       root,
     });
+  }
+
+  if (envMerge.envAdded.length > 0 || envMerge.envUpdated.length > 0 || overwrite) {
+    setConfig(projectId, nextConfig, root);
   }
 
   const platformSummary = mergePlatformAccounts(

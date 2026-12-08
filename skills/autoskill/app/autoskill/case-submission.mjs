@@ -327,8 +327,20 @@ function normalizeApiFields(payload, current) {
     const parsed = pathText.startsWith('http://') || pathText.startsWith('https://')
       ? new URL(pathText)
       : new URL(`http://placeholder.test${pathText.startsWith('/') ? '' : '/'}${pathText}`);
-    pathText = parsed.pathname || '/';
-    if (parsed.search && params === null) params = Object.fromEntries(parsed.searchParams.entries());
+    // Keep template tokens intact until replay; URL.pathname would escape their braces.
+    pathText = pathText.replace(/^https?:\/\/[^/?#]*/, '').split(/[?#]/, 1)[0] || '/';
+    if (parsed.search && (!Object.hasOwn(payload, 'params') || params === null)) {
+      const entries = new Map();
+      for (const [key, value] of parsed.searchParams) {
+        if (!entries.has(key)) entries.set(key, value);
+        else {
+          const previous = entries.get(key);
+          if (Array.isArray(previous)) previous.push(value);
+          else entries.set(key, [previous, value]);
+        }
+      }
+      params = Object.fromEntries(entries);
+    }
   }
   if (!pathText.startsWith('/')) pathText = `/${pathText}`;
   const assertions = pickCloned(payload, 'assertions', current, null, 'expect');
@@ -341,7 +353,8 @@ function normalizeApiFields(payload, current) {
   return {
     method, path: pathText, assertions, params, extract,
     headers: pickCloned(payload, 'headers', current),
-    json: pickCloned(payload, 'json', current, null, 'body'),
+    ...(Object.hasOwn(payload, 'json') || Object.hasOwn(payload, 'body') || Object.hasOwn(current ?? {}, 'json')
+      ? { json: pickCloned(payload, 'json', current, null, 'body') } : {}),
     form: pickCloned(payload, 'form', current),
   };
 }
@@ -384,6 +397,10 @@ function uiBusinessAssertions(automation) {
 
 function checkOracleSafety(current, candidate, { updateExpected }) {
   if (updateExpected) return;
+  const postconditions = new Set(candidate.extensions?.postconditions ?? []);
+  if ((current.extensions?.postconditions ?? []).some((id) => !postconditions.has(id))) {
+    throw new Error('后置业务核对被删减，不能静默更新。仅在需求明确变更时传入 --update-expected');
+  }
   if (current.kind === 'ui') {
     const oldSigs = uiBusinessAssertions(current.extensions?.automation ?? {});
     const newSigs = uiBusinessAssertions(candidate.extensions?.automation ?? {});
@@ -459,6 +476,14 @@ function normalizeExpectedProse(value) {
 }
 
 function applyMetadata(c, payload, current) {
+  if (Object.hasOwn(payload.extensions ?? {}, 'postconditions')) {
+    const checks = payload.extensions.postconditions;
+    if (!Array.isArray(checks) || !checks.length || checks.some((id) => typeof id !== 'string' || !id.trim())
+      || new Set(checks).size !== checks.length) throw new Error('extensions.postconditions 必须是非空且不重复的后置用例编号数组');
+    c.extensions.postconditions = [...checks];
+  } else if (current?.extensions?.postconditions) {
+    c.extensions.postconditions = [...current.extensions.postconditions];
+  }
   let preservedReqs = [];
   if (current) {
     c.extensions.internal_id = current.extensions?.internal_id || c.extensions.internal_id;
@@ -690,7 +715,7 @@ async function buildCandidateCase(projectId, payload, {
   } else {
     const api = normalizeApiFields(payload, current);
     c = builder.api_case(caseId, title, api.method, api.path, api.assertions, {
-      module: moduleName, headers: api.headers, params: api.params, json: api.json,
+      module: moduleName, headers: api.headers, params: api.params, json: api.json, hasJson: Object.hasOwn(api, 'json'),
       form: api.form, extract: api.extract, depends_on: dependsOn, category, source: 'autoskill case submit',
     });
     c.extensions.execution = { api_only: true };

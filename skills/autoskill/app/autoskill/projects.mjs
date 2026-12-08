@@ -227,6 +227,7 @@ export function updateProject(id, fields, root = workspace()) {
       for (const key of ['name', 'category']) if (fields[key] != null) documents.metadata[key] = String(fields[key]).trim();
       if (!documents.metadata.name) throw new Error('请填写项目名称');
       updateAddress(documents.config, fields, connection, id);
+      if (fields.base_url != null) documents.metadata.start_url = String(fields.base_url).trim();
       updateEnvironmentSelection(documents.config, fields, root);
       updateTimeouts(documents.config, fields);
       return documents;
@@ -409,61 +410,84 @@ function validatePostconditionClosure(chosen, casesMap) {
   }
 }
 
+function caseSaveState(projectId, root, { readOnly = false } = {}) {
+  const folder = projectPath(projectId, root);
+  return {
+    folder,
+    current: cases(projectId, { activeOnly: false, root }),
+    priorRequirements: readOnly && !isFile(join(folder, 'analysis', 'requirements.json')) ? [] : readRequirementRecords(folder),
+    identities: storage(3, (connection) => catalog.reservedIds(connection, projectId), { root }),
+  };
+}
+
+function prepareCaseSave({ current, priorRequirements, identities }, incoming, {
+  expectedHashes = null, requirementRecords = null, caseOrder = null,
+} = {}) {
+  const merged = Object.fromEntries(current.map((item) => [item.id, item]));
+  if (expectedHashes !== null && expectedHashes !== undefined) {
+    checkCaseHashes(merged, incoming, expectedHashes);
+  }
+  const requirements = mergeRequirementRecords(priorRequirements, requirementRecords, incoming);
+  for (const incomingItem of incoming) {
+    const item = { ...incomingItem };
+    if (!item.requirement_ids?.length) item.requirement_ids = ['REQ-RECORDED'];
+    if (expectedHashes === null || expectedHashes === undefined) {
+      const prior = merged[item.id];
+      const extensions = isRecord(item.extensions) ? structuredClone(item.extensions) : {};
+      const existingInternal = isRecord(prior) ? prior.extensions?.internal_id : null;
+      if (typeof existingInternal === 'string' && existingInternal.trim()) {
+        extensions.internal_id = existingInternal;
+      } else if (typeof extensions.internal_id !== 'string' || !extensions.internal_id.trim()) {
+        extensions.internal_id = `uid-${randomUUID().replaceAll('-', '')}`;
+      }
+      item.extensions = extensions;
+    }
+    merged[item.id] = item;
+  }
+  const ids = new Set(Object.keys(merged));
+  const incomingIds = new Set(incoming.map((item) => item.id));
+  const removedIds = new Set(identities);
+  for (const item of Object.values(merged)) {
+    const unknown = dependsOn(item).filter((d) => !ids.has(d));
+    if (unknown.length && (incomingIds.has(item.id) || !unknown.every((d) => removedIds.has(d)))) {
+      throw new Error(`${item.id} 依赖的前置用例不存在：${unknown.join('、')}`);
+    }
+    if (item.kind === 'ui' && Object.hasOwn(item.extensions ?? {}, 'automation')) {
+      validateIr(item.extensions.automation);
+    }
+  }
+  if (Object.values(merged).some((item) => Object.hasOwn(item.extensions ?? {}, 'postconditions'))) {
+    const activeIds = Object.keys(merged).filter((id) => merged[id].lifecycle === 'active');
+    validatePostconditionClosure(activeIds, merged);
+  }
+  let ordered = Object.values(merged);
+  if (caseOrder?.length) {
+    const selected = new Set(caseOrder.filter((id) => ids.has(id)));
+    const replacements = [...new Set(caseOrder)].filter((id) => selected.has(id)).map((id) => merged[id]);
+    let idx = 0;
+    ordered = ordered.map((item) => (selected.has(item.id) ? replacements[idx++] : item));
+  }
+  const saved = store.prepareCases(current, ordered, requirements, {
+    preserveRevisions: expectedHashes !== null && expectedHashes !== undefined,
+  });
+  return { saved, requirements };
+}
+
+// This runs the same validation as a real save, with no project creation, snapshots or catalog writes.
+export function validateSyncCaseSave(projectId, incoming, { existing, requirementRecords = null, root = workspace() }) {
+  return withProject(projectId, () => {
+    const state = existing ? caseSaveState(projectId, root, { readOnly: true }) : { current: [], priorRequirements: [], identities: [] };
+    prepareCaseSave(state, incoming, { requirementRecords });
+  }, root);
+}
+
 export function saveCases(projectId, incoming, {
   expectedHashes = null, requirementRecords = null, caseOrder = null, root = workspace(),
 } = {}) {
   return withProject(projectId, () => {
-    const folder = projectPath(projectId, root);
-    const current = cases(projectId, { activeOnly: false, root });
-    const merged = Object.fromEntries(current.map((item) => [item.id, item]));
-    if (expectedHashes !== null && expectedHashes !== undefined) {
-      checkCaseHashes(merged, incoming, expectedHashes);
-    }
-    const priorRequirements = readRequirementRecords(folder);
-    const requirements = mergeRequirementRecords(priorRequirements, requirementRecords, incoming);
-    for (const incomingItem of incoming) {
-      const item = { ...incomingItem };
-      if (!item.requirement_ids?.length) item.requirement_ids = ['REQ-RECORDED'];
-      if (expectedHashes === null || expectedHashes === undefined) {
-        const prior = merged[item.id];
-        const extensions = isRecord(item.extensions) ? structuredClone(item.extensions) : {};
-        const existingInternal = isRecord(prior) ? prior.extensions?.internal_id : null;
-        if (typeof existingInternal === 'string' && existingInternal.trim()) {
-          extensions.internal_id = existingInternal;
-        } else if (typeof extensions.internal_id !== 'string' || !extensions.internal_id.trim()) {
-          extensions.internal_id = `uid-${randomUUID().replaceAll('-', '')}`;
-        }
-        item.extensions = extensions;
-      }
-      merged[item.id] = item;
-    }
-    const ids = new Set(Object.keys(merged));
-    const incomingIds = new Set(incoming.map((item) => item.id));
-    const identities = storage(3, (connection) => catalog.reservedIds(connection, projectId), { root });
-    const removedIds = new Set(identities);
-    for (const item of Object.values(merged)) {
-      const unknown = dependsOn(item).filter((d) => !ids.has(d));
-      if (unknown.length && (incomingIds.has(item.id) || !unknown.every((d) => removedIds.has(d)))) {
-        throw new Error(`${item.id} 依赖的前置用例不存在：${unknown.join('、')}`);
-      }
-      if (item.kind === 'ui' && Object.hasOwn(item.extensions ?? {}, 'automation')) {
-        validateIr(item.extensions.automation);
-      }
-    }
-    if (Object.values(merged).some((item) => Object.hasOwn(item.extensions ?? {}, 'postconditions'))) {
-      const activeIds = Object.keys(merged).filter((id) => merged[id].lifecycle === 'active');
-      validatePostconditionClosure(activeIds, merged);
-    }
-    let ordered = Object.values(merged);
-    if (caseOrder?.length) {
-      const selected = new Set(caseOrder.filter((id) => ids.has(id)));
-      const replacements = [...new Set(caseOrder)].filter((id) => selected.has(id)).map((id) => merged[id]);
-      let idx = 0;
-      ordered = ordered.map((item) => (selected.has(item.id) ? replacements[idx++] : item));
-    }
-    const saved = store.prepareCases(current, ordered, requirements, {
-      preserveRevisions: expectedHashes !== null && expectedHashes !== undefined,
-    });
+    const state = caseSaveState(projectId, root);
+    const { current, folder, priorRequirements, identities } = state;
+    const { saved, requirements } = prepareCaseSave(state, incoming, { expectedHashes, requirementRecords, caseOrder });
     storage(3, (connection) => transaction(connection, () => {
       const documents = catalog.getProject(connection, projectId);
       if (stableJson(current) !== stableJson(saved) || stableJson(priorRequirements) !== stableJson(requirements)) {

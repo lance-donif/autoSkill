@@ -9,16 +9,38 @@ export function selectReportTrack({ prdPath = null, prdContent = null } = {}) {
   };
 }
 
-export function parseNumericValue(raw, valueKind = 'currency') {
+export async function pageNumberSeparators(driver, htmlLocator) {
+  try {
+    if (await driver.count(htmlLocator)) {
+      const lang = await driver.read(htmlLocator, 'attribute', 'lang');
+      if (lang) {
+        const parts = new Intl.NumberFormat(lang).formatToParts(12345.6);
+        return {
+          group: parts.find((part) => part.type === 'group')?.value ?? '',
+          decimal: parts.find((part) => part.type === 'decimal')?.value ?? '.',
+        };
+      }
+    }
+  } catch {
+    // An absent or invalid document locale keeps the existing default.
+  }
+  return null;
+}
+
+export function parseNumericValue(raw, valueKind = 'currency', separators = null) {
   if (typeof raw === 'number') {
     return Number.isFinite(raw) ? raw : null;
   }
   const text = String(raw ?? '').trim();
   if (!text) return null;
-  const cleaned = text
+  let cleaned = text
     .replace(/^(?:CNY|RMB|USD|EUR|GBP)\s*/i, '')
-    .replace(/[¥￥$€£,\s]/g, '')
+    .replace(/[¥￥$€£\s]/g, '')
     .replace(/(?:%|元|人民币|CNY|RMB|USD|EUR|GBP|件|笔|个|条|单|份|项|张|台|套|人|次)$/i, '');
+  const group = separators?.group ?? ',';
+  const decimal = separators?.decimal ?? '.';
+  if (group) cleaned = cleaned.replaceAll(group, '');
+  if (decimal !== '.') cleaned = cleaned.replaceAll(decimal, '.');
   if (!/^[+-]?\d+(?:\.\d+)?$/.test(cleaned)) return null;
   const parsed = Number.parseFloat(cleaned);
   if (!Number.isFinite(parsed)) return null;
@@ -58,6 +80,7 @@ export function evaluateTableSumEquals({
   valueKind = 'currency',
   tolerance = null,
   pagination = {},
+  separators = null,
 } = {}) {
   const mode = pagination.mode || 'auto_detect';
   const collectAllPages = Boolean(pagination.collect_all_pages);
@@ -83,14 +106,14 @@ export function evaluateTableSumEquals({
     };
   }
 
-  const parsedSummary = parseNumericValue(summaryValue, valueKind);
+  const parsedSummary = parseNumericValue(summaryValue, valueKind, separators);
   if (parsedSummary === null) {
     return { passed: false, skipped: false, reason: 'invalid_summary_value', actual: String(summaryValue ?? '') };
   }
 
   let sum = 0;
   for (const cell of rowValues) {
-    const val = parseNumericValue(cell, valueKind);
+    const val = parseNumericValue(cell, valueKind, separators);
     if (val === null) {
       return { passed: false, skipped: false, reason: 'invalid_row_value', actual: String(cell ?? '') };
     }
@@ -152,7 +175,7 @@ function tokenizeArithmetic(expr) {
         num += expr[i];
         i += 1;
       }
-      const val = Number.parseFloat(num);
+      const val = Number(num);
       if (!Number.isFinite(val)) throw new Error(`Invalid number in formula: ${num}`);
       tokens.push({ type: 'num', value: val });
       continue;
@@ -172,7 +195,7 @@ function tokenizeArithmetic(expr) {
   return tokens;
 }
 
-export function evaluateArithmeticExpression(expression, variables = {}) {
+export function evaluateArithmeticExpression(expression, variables = {}, separators = null) {
   const tokens = tokenizeArithmetic(String(expression || ''));
   let pos = 0;
   const peek = () => tokens[pos] || null;
@@ -206,7 +229,7 @@ export function evaluateArithmeticExpression(expression, variables = {}) {
       if (!Object.hasOwn(variables, tok.value)) {
         throw new Error(`Missing formula variable: ${tok.value}`);
       }
-      const parsed = parseNumericValue(variables[tok.value], 'currency');
+      const parsed = parseNumericValue(variables[tok.value], 'currency', separators);
       if (parsed === null) throw new Error(`Non-numeric formula variable ${tok.value}: ${variables[tok.value]}`);
       return parsed;
     }
@@ -247,11 +270,12 @@ export function evaluatePrdFormula({
   expression,
   variables = {},
   actualValue,
+  separators = null,
   valueKind = 'currency',
   tolerance = null,
 } = {}) {
-  const expected = evaluateArithmeticExpression(expression, variables);
-  const actual = parseNumericValue(actualValue, valueKind);
+  const expected = evaluateArithmeticExpression(expression, variables, separators);
+  const actual = parseNumericValue(actualValue, valueKind, separators);
   if (actual === null) {
     return { passed: false, reason: 'invalid_actual_value', expected: Number(expected.toFixed(4)), actual: String(actualValue ?? '') };
   }

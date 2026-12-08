@@ -478,7 +478,7 @@ export class PlaywrightDriver {
     }
   }
 
-  async act(locator, op, value) {
+  async act(locator, op, value, deadline = performance.now() + this.timeoutMs) {
     const node = await this._one(locator);
     try {
       await scrollTargetIntoView(node);
@@ -491,11 +491,18 @@ export class PlaywrightDriver {
       } else if (op === 'upload') {
         await node.setInputFiles(value);
       } else if (typeof node[op] === 'function') {
+        // Lookup and browser actionability consume the same step budget; Playwright uses 0 for unlimited.
+        const remainingMs = Math.max(1, Math.ceil(deadline - performance.now()));
+        const canRecover = ['click', 'check', 'uncheck'].includes(op);
+        // Retain the early styled-control fallback when the configured budget is longer.
+        const timeout = canRecover ? Math.min(remainingMs, 6000) : remainingMs;
         try {
-          await node[op]({ timeout: 6000 });
+          await node[op]({ timeout });
         } catch (actErr) {
-          if (!['click', 'check', 'uncheck'].includes(op)) throw actErr;
+          if (!canRecover) throw actErr;
           const handled = await node.evaluate((el, actionOp) => {
+            // Never synthesize interaction with a natively disabled control (including a disabled fieldset).
+            if (el.matches(':disabled')) return false;
             const doc = el.ownerDocument || document;
             const isToggleInput = el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio');
             const labelEl = (el.id && doc.querySelector(`label[for="${CSS.escape(el.id)}"]`))

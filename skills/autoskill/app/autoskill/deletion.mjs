@@ -6,7 +6,7 @@ import { isDirectory, isFile, isInside, } from './files.mjs';
 import { withProjectLock } from './locking.mjs';
 import { tryLock } from './native-locks.mjs';
 import { localPath, workspace } from './paths.mjs';
-import { cases as readProjectCases, deleteCase as deleteSingleCase, getProject, saveCases } from './projects.mjs';
+import { cases as readProjectCases, deleteCase as deleteSingleCase, dependsOn, getProject, saveCases } from './projects.mjs';
 
 export const IDENTITY = 'autoskill.deletion.v1';
 
@@ -41,6 +41,16 @@ export function deleteCases(projectId, caseIds, { root = workspace(), pruneDepen
   return executionGuard(projectId, () => withProjectLock(projectId, () => {
     const existing = readProjectCases(projectId, { activeOnly: false, root });
     const existingIds = new Set(existing.map((c) => c.id));
+    // Validate the whole selection before deleting anything. An explicitly pruned
+    // prerequisite is supported; outgoing postconditions have no pruning operation.
+    const blockers = [];
+    for (const item of existing) {
+      if (ids.has(item.id) || item.lifecycle !== 'active') continue;
+      const references = [...(pruneDependencies ? [] : dependsOn(item)), ...(item.extensions?.postconditions ?? [])];
+      const blocked = [...new Set(references.filter((id) => ids.has(id) && existingIds.has(id)))];
+      if (blocked.length) blockers.push(`${item.id} 仍引用 ${blocked.join('、')}`);
+    }
+    if (blockers.length) throw new Error(`不能删除仍在使用的用例：${blockers.join('；')}。请先调整依赖，或一起选择需要删除的用例。`);
     const deleted = [];
     const notFound = [];
     for (const id of ids) {

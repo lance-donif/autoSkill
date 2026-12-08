@@ -180,7 +180,7 @@ export function isDefaultScope(s = scope()) { return !s.projects.length && s.ran
 function startOfDay(date) { const d = new Date(date); d.setHours(0, 0, 0, 0); return d; }
 export function bounds(s = scope()) {
   const today = startOfDay(new Date());
-  const days = (n) => new Date(today.getTime() - n * 86400000);
+  const days = (n) => new Date(today.getFullYear(), today.getMonth(), today.getDate() - n);
   if (s.range === 'today') return { start: today, end: null };
   if (s.range === '7d') return { start: days(6), end: null };
   if (s.range === '30d') return { start: days(29), end: null };

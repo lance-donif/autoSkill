@@ -3,8 +3,9 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, } from 'node:fs';
 import { dirname, join, relative, resolve as resolvePath } from 'node:path';
 import { hasRealAssertion, ROOT, validateWithSchema } from './core/store.mjs';
-import { newId, now, rows as queryRows } from './database.mjs';
+import { newId, now } from './database.mjs';
 import { validateProject as validateDomainProject } from './domain.mjs';
+import { resultCurrent } from './execution-inputs.mjs';
 import { atomicWrite, isDirectory, isFile, isInside, isRecord, readJson, stableJson } from './files.mjs';
 import { localPath, projectsDir, workspace } from './paths.mjs';
 import { listAccounts, listPlatforms } from './platform-accounts.mjs';
@@ -21,6 +22,7 @@ import {
   createProject,
   deleteProject,
 } from './projects.mjs';
+import { latestPublishedResults } from './published-case-results.mjs';
 import { names as listSecretNames } from './secrets.mjs';
 import { ensureInternalId, mergePlatformAccounts, referencedAccountIds, stripPasswords } from './sync-conflicts.mjs';
 import { copyWindowsDacl } from './win32.mjs';
@@ -44,12 +46,15 @@ function isSafeRel(rel) {
 }
 
 function archiveFile(outputPath, suffix = '.zip', { mode = 'pack', root = workspace() } = {}) {
-  if (outputPath === null || outputPath === undefined) {
-    return join(localPath(root), 'exports', `${mode}-${newId('share')}${suffix}`);
-  }
+  const name = () => `${mode}-${newId('share')}${suffix}`;
+  if (outputPath === null || outputPath === undefined) return join(localPath(root), 'exports', name());
   const raw = String(outputPath).trim();
   if (!raw) throw new Error('归档输出路径不能为空');
-  return raw.toLowerCase().endsWith(suffix) ? resolvePath(raw) : resolvePath(`${raw}${suffix}`);
+  const target = resolvePath(raw);
+  if (isDirectory(target) || raw.endsWith('/') || (process.platform === 'win32' && raw.endsWith('\\'))) {
+    return join(target, name());
+  }
+  return raw.toLowerCase().endsWith(suffix) ? target : target + suffix;
 }
 
 function collectProjectExtras(projectDir) {
@@ -88,34 +93,26 @@ function projectSecretRefs(project) {
   return [...refs].sort();
 }
 
-function passedCaseIdsFromDb(projectId, rootDir) {
-  try {
-    const latest = queryRows(
-      'SELECT r.case_id, r.status FROM results r JOIN runs u ON u.id = r.run_id '
-      + "WHERE r.project_id = ? AND r.prerequisite = 0 AND u.trigger != 'login' ORDER BY r.id DESC",
-      [projectId],
-      rootDir,
-    );
-    const seen = new Set();
-    const passed = new Set();
-    for (const row of latest) {
-      if (seen.has(row.case_id)) continue;
-      seen.add(row.case_id);
-      if (PASS_STATUSES.has(String(row.status || '').toLowerCase())) passed.add(row.case_id);
-    }
-    return passed;
-  } catch {
-    return new Set();
+function passedCaseIdsFromDb(projectId, casesList, rootDir) {
+  const latest = latestPublishedResults(projectId, casesList, rootDir, { includeLoad: true });
+  const passed = new Set();
+  for (const item of casesList) {
+    const row = latest[item.id];
+    // Imported older cases can lack local history or hashed receipts. Never let their
+    // stored status override a newer verdict for the same published definition.
+    const status = row ? row.status : (item.last_result || item.status);
+    if (!PASS_STATUSES.has(String(status || '').toLowerCase())) continue;
+    if (row?.case_content_hash && !resultCurrent(projectId, item, row, { root: rootDir })) continue;
+    passed.add(item.id);
   }
+  return passed;
 }
 
 function selectCasesForSync(projectId, casesList, rootDir) {
-  const passedDb = passedCaseIdsFromDb(projectId, rootDir);
+  const passedDb = passedCaseIdsFromDb(projectId, casesList, rootDir);
   const passed = [];
   for (const item of casesList) {
-    if (!isRecord(item)) continue;
-    const last = String(item.last_result || item.status || '').toLowerCase();
-    if (!PASS_STATUSES.has(last) && !passedDb.has(item.id)) continue;
+    if (!isRecord(item) || !passedDb.has(item.id)) continue;
     if (item.kind === 'api' && !hasRealAssertion(item.assertions ?? {})) continue;
     const copy = structuredClone(item);
     if (!isRecord(copy.extensions)) copy.extensions = {};
@@ -145,17 +142,17 @@ function buildArchiveEntries(
     const docs = projectDocuments(projectId, root);
     const projectDir = projectPath(projectId, root);
     const allCases = readProjectCases(projectId, { root });
-    let selectedCases = syncOnly
-      ? selectCasesForSync(projectId, allCases, root)
-      : allCases.map((c) => {
+    const scopedCases = allowedCaseIds
+      ? allCases.filter((item) => allowedCaseIds.has(String(item.id || '')))
+      : allCases;
+    const selectedCases = syncOnly
+      ? selectCasesForSync(projectId, scopedCases, root)
+      : scopedCases.map((c) => {
           const copy = structuredClone(c);
           if (!isRecord(copy.extensions)) copy.extensions = {};
           copy.extensions.internal_id = ensureInternalId(copy);
           return copy;
         });
-    if (allowedCaseIds) {
-      selectedCases = selectedCases.filter((item) => allowedCaseIds.has(String(item.id || '')));
-    }
 
     const safeAuth = stripPasswords(docs.auth || {});
     const safeConfig = stripPasswords(docs.config || {});
