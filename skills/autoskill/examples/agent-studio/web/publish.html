@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>发布上线 · Agent Studio</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body data-page="publish">
+  <div class="portal-shell">
+    <aside class="global-sider" role="navigation" aria-label="企业门户全局菜单">
+      <div class="sider-brand">
+        企业智能门户
+        <span class="sider-subtitle">Enterprise AI Console</span>
+      </div>
+      <nav class="sider-menu" aria-label="主导航模块">
+        <button type="button" class="sider-item" data-module="overview">工作台概览</button>
+        <button type="button" class="sider-item active" data-module="agent-studio" aria-current="page">智能体管理</button>
+        <button type="button" class="sider-item" data-module="knowledge-hub">知识库中心</button>
+        <button type="button" class="sider-item" data-module="model-square">模型广场</button>
+        <button type="button" class="sider-item" data-module="workflow-market">工作流市场</button>
+        <button type="button" class="sider-item" data-module="billing-quota">账单与配额</button>
+        <button type="button" class="sider-item" data-module="org-members">组织与成员</button>
+        <button type="button" class="sider-item" data-module="audit-logs">审计日志</button>
+      </nav>
+    </aside>
+
+    <div class="portal-main">
+      <div id="module-workspace">
+        <header class="topbar">
+          <div class="topbar-left">
+            <a href="/" id="back-to-config" class="nav-back">← 返回配置编排</a>
+            <h1 id="publish-agent-name" class="brand-title">发布智能体</h1>
+            <span id="publish-app-id" class="meta-tag"></span>
+            <span id="publish-status-badge" class="status-badge status-draft"></span>
+          </div>
+        </header>
+
+        <main class="container">
+          <div id="publish-not-found" class="empty-state" hidden>未找到目标智能体，请返回列表页重新选择。</div>
+
+          <section id="publish-panel" class="panel-card publish-panel" aria-label="版本发布配置">
+            <h2 class="panel-title">发布版本与渠道投放</h2>
+
+            <div class="field-group">
+              <label for="release-version">发布版本号</label>
+              <input id="release-version" type="text" value="v0.0.1" placeholder="例如 v0.0.1" autocomplete="off">
+            </div>
+
+            <div class="field-group">
+              <label for="release-notes">版本说明</label>
+              <textarea id="release-notes" rows="4" placeholder="请输入本次发布的核心变更说明（必填）"></textarea>
+            </div>
+
+            <div class="field-group">
+              <span class="field-label">发布渠道（至少勾选 1 项）</span>
+              <div id="channel-group" class="channel-list">
+                <label class="ant-checkbox-wrapper" style="cursor:pointer"><span class="ant-checkbox"><input type="checkbox" name="channel" value="web" style="opacity:0;position:absolute;width:0;height:0"><span class="ant-checkbox-inner"></span></span><span>Web网页端</span></label>
+                <label class="ant-checkbox-wrapper" style="cursor:pointer"><span class="ant-checkbox"><input type="checkbox" name="channel" value="api" style="opacity:0;position:absolute;width:0;height:0"><span class="ant-checkbox-inner"></span></span><span>API接口渠道</span></label>
+                <label class="ant-checkbox-wrapper" style="cursor:pointer"><span class="ant-checkbox"><input type="checkbox" name="channel" value="wecom" style="opacity:0;position:absolute;width:0;height:0"><span class="ant-checkbox-inner"></span></span><span>企微机器人</span></label>
+              </div>
+            </div>
+
+            <p id="publish-error" class="field-error" role="alert" hidden></p>
+
+            <div class="modal-actions">
+              <button type="button" id="confirm-publish" class="btn-primary">确认发布</button>
+            </div>
+          </section>
+        </main>
+      </div>
+
+      <div id="module-placeholder" class="container" hidden>
+        <section class="module-placeholder" role="status">
+          <h2 id="placeholder-module-title">非当前迭代模块</h2>
+          <p id="placeholder-module-desc">该模块非当前迭代范围，请切回「智能体管理」继续操作。</p>
+          <button type="button" id="return-agent-module" class="btn-outline">返回智能体管理</button>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

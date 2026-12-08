@@ -431,9 +431,108 @@ function checkDuplicate(projectId, items, sourceDocHash, requirement = null, roo
   };
 }
 
+export function normalizeRoutePath(raw) {
+  if (typeof raw !== 'string') return '';
+  const text = raw.trim();
+  if (!text || text === 'about:blank' || text.startsWith('chrome-error:')) return '';
+  if (/^https?:\/\//i.test(text)) {
+    try {
+      const parsed = new URL(text);
+      const basePath = (parsed.pathname || '/').replace(/\/+$/, '') || '/';
+      const hash = parsed.hash && /^#!?\//.test(parsed.hash)
+        ? parsed.hash.split('?')[0].replace(/\/+$/, '')
+        : '';
+      return hash ? `${basePath === '/' ? '/' : basePath}${hash}` : basePath;
+    } catch {
+      return '';
+    }
+  }
+  if (text.startsWith('/')) {
+    const qIdx = text.indexOf('?');
+    const hashIdx = text.indexOf('#');
+    if (hashIdx !== -1 && /^#!?\//.test(text.slice(hashIdx))) {
+      const basePart = text.slice(0, qIdx !== -1 && qIdx < hashIdx ? qIdx : hashIdx).replace(/\/+$/, '') || '/';
+      const hashPart = text.slice(hashIdx).split('?')[0].replace(/\/+$/, '');
+      return `${basePart === '/' ? '/' : basePart}${hashPart}`;
+    }
+    const clean = text.split(/[?#]/, 1)[0].replace(/\/+$/, '');
+    return clean || '/';
+  }
+  return '';
+}
+
+function collectInputRoutes(rawInput, options = {}) {
+  const candidates = [];
+  const pushList = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) candidates.push(item);
+  };
+  pushList(options.visitedRoutes);
+  pushList(options.visited_routes);
+  if (options.route) candidates.push(options.route);
+  if (isRecord(rawInput)) {
+    pushList(rawInput.visited_routes);
+    if (rawInput.route) candidates.push(rawInput.route);
+    if (Array.isArray(rawInput.features)) {
+      for (const feat of rawInput.features) {
+        if (isRecord(feat) && feat.route) candidates.push(feat.route);
+      }
+    }
+  }
+  const seen = new Set();
+  const out = [];
+  for (const item of candidates) {
+    const norm = normalizeRoutePath(item);
+    if (norm && !seen.has(norm)) {
+      seen.add(norm);
+      out.push(norm);
+    }
+  }
+  return out;
+}
+
+function filterObservedForRoutes(observed, visitedRoutes) {
+  if (!observed || !Array.isArray(visitedRoutes) || visitedRoutes.length === 0) return observed;
+  const routeSet = new Set(visitedRoutes.map((r) => normalizeRoutePath(r)).filter(Boolean));
+  if (routeSet.size === 0) return observed;
+  const filteredRoutes = {};
+  const testids = new Set();
+  for (const [route, ids] of Object.entries(observed.routes || {})) {
+    if (!routeSet.has(normalizeRoutePath(route))) continue;
+    filteredRoutes[route] = ids;
+    if (Array.isArray(ids)) {
+      for (const id of ids) {
+        if (id) testids.add(id);
+      }
+    }
+  }
+  const filteredControls = {};
+  for (const [route, list] of Object.entries(observed.controls || {})) {
+    if (routeSet.has(normalizeRoutePath(route))) filteredControls[route] = list;
+  }
+  const allControls = (Array.isArray(observed.all_controls) ? observed.all_controls : []).filter(
+    (ctrl) => routeSet.has(normalizeRoutePath(ctrl?.route || '')),
+  );
+  return {
+    routes: filteredRoutes,
+    all_testids: [...testids].sort(),
+    controls: filteredControls,
+    all_controls: allControls,
+  };
+}
+
+function isSameTaskSession(existingExec, currentSession = sessionId() || '') {
+  if (!existingExec) return true;
+  const savedSess = String(existingExec.session || '').trim();
+  const curSess = String(currentSession || '').trim();
+  if (!savedSess || !curSess) return true;
+  return savedSess === curSess;
+}
+
 function readPreviousRows(projectId, requirement, root = workspace()) {
   if (!isFile(_file(root))) return {};
   const existing = planExecution._read({ root });
+  if (existing && !isSameTaskSession(existing, sessionId() || '')) return {};
   const existingReq = existing?.requirement || '';
   const incomingReq = (requirement || '').trim();
   if (incomingReq && existingReq && existingReq !== incomingReq) return {};
@@ -511,6 +610,81 @@ function createInitialDelivery(projectId, info, items, folder, sourceDocHash, re
     requirement,
     root,
   });
+}
+
+function buildExecutionDefinition(item, number) {
+  const identity = item.id || `TC-${String(number).padStart(3, '0')}`;
+  const docFields = [
+    'description', 'preconditions', 'steps', 'expected', 'source',
+    'business_path', 'prefix', 'author', 'remarks', 'needs_reverify', 'reverify_reason',
+  ];
+  const document = {};
+  for (const key of docFields) {
+    if (item[key]) document[key] = structuredClone(item[key]);
+  }
+  if (!document.description) document.description = item.title;
+  const priority = normalizePriority(item.priority);
+  document.priority = priority;
+  const out = {};
+  const excluded = new Set(['status', 'note', 'replay', 'execution_source']);
+  for (const [k, v] of Object.entries(item)) {
+    if (!excluded.has(k)) out[k] = structuredClone(v);
+  }
+  return {
+    ...out,
+    id: identity,
+    kind: 'scenario',
+    module: item.module || '未分组',
+    priority,
+    extensions: { test_case_document: document },
+  };
+}
+
+function updateExistingDelivery(existingExec, projectId, info, items, sourceDocHash, requirement, root = workspace()) {
+  const current = Object.fromEntries(readSheet(false, root).cases.map((r) => [r.id, r]));
+  const oldRowById = new Map(
+    (Array.isArray(existingExec.rows) ? existingExec.rows : [])
+      .map((saved) => [saved?.definition?.id || saved?.source_row?.id, saved])
+      .filter(([id]) => Boolean(id)),
+  );
+  const cleanReq = typeof requirement === 'string' && requirement.trim()
+    ? requirement.trim()
+    : (existingExec.requirement || '');
+  const nextRows = items.map((item, idx) => {
+    const id = item.id || `TC-${String(idx + 1).padStart(3, '0')}`;
+    const row = current[id];
+    const rowHash = _source_hash(row);
+    const designHash = planExecution._design_hash(row);
+    const prevSaved = oldRowById.get(id);
+    if (!item.needs_reverify && prevSaved && prevSaved.row_hash === rowHash && prevSaved.design_hash === designHash) {
+      return {
+        ...prevSaved,
+        source_row: row,
+      };
+    }
+    return {
+      definition: buildExecutionDefinition(item, idx + 1),
+      source_row: row,
+      row_hash: rowHash,
+      design_hash: designHash,
+    };
+  });
+  const nextValue = {
+    ...existingExec,
+    project_id: projectId,
+    session: sessionId() || existingExec.session || '',
+    requirement: cleanReq,
+    content_hash: executionInputs.contentHash(items),
+    source_doc_hash: sourceDocHash ?? existingExec.source_doc_hash ?? null,
+    project: { id: projectId, name: info.name, base_url: info.base_url },
+    bindings: Array.isArray(existingExec.bindings) ? [...existingExec.bindings] : [],
+    manual_marks: isRecord(existingExec.manual_marks) ? { ...existingExec.manual_marks } : {},
+    rows: nextRows,
+  };
+  executionInputs.writeJson(planExecution._file(root), nextValue);
+  planExecution._save(nextValue, { root });
+  planExecution.register(nextValue, { root });
+  return planExecution.publish(nextValue, { root });
 }
 
 
@@ -612,26 +786,42 @@ function saveCoverageMetadata(folder, projectId, design, extraMeta = {}) {
   const degradationNotes = Array.isArray(extraMeta.degradation_notes)
     ? extraMeta.degradation_notes
     : (Array.isArray(dagPlan?.degradation_notes) ? dagPlan.degradation_notes : undefined);
+  const visitedRoutes = Array.isArray(extraMeta.visited_routes)
+    ? [...new Set(extraMeta.visited_routes.map((r) => normalizeRoutePath(r)).filter(Boolean))]
+    : [];
+  const preservedCaseKeys = [
+    'module', 'priority', 'preconditions', 'description', 'author',
+    'remarks', 'source', 'requirement_ids', 'business_path', 'prefix',
+  ];
   executionInputs.writeJson(file, {
     schema: 1,
     project_id: projectId,
+    session: sessionId() || '',
     features: design.features,
     out_of_scope: design.out_of_scope,
+    ...(visitedRoutes.length ? { visited_routes: visitedRoutes } : {}),
     ...(capabilities ? { capabilities } : {}),
     ...(dagNodes ? { dag_nodes: dagNodes } : {}),
     ...(degradationNotes ? { degradation_notes: degradationNotes } : {}),
     ...(extraMeta.prd_path ? { prd_path: extraMeta.prd_path } : {}),
     ...(dagPlan ? { dag_plan: dagPlan } : {}),
     ...(reportTrack ? { report_track: reportTrack } : {}),
-    cases: design.cases.map((c) => ({
-      id: c.id,
-      title: c.title,
-      scenario: c.scenario_id,
-      covers: design.caseScenarios?.get(c.id) || (Array.isArray(c.covers) && c.covers.length ? [...c.covers] : (c.scenario_id ? [c.scenario_id] : [])),
-      type: c.type || '功能',
-      steps: c.steps || '',
-      expected: c.expected || '',
-    })),
+    cases: design.cases.map((c) => {
+      const extraFields = {};
+      for (const key of preservedCaseKeys) {
+        if (c[key] !== undefined && c[key] !== null && c[key] !== '') extraFields[key] = structuredClone(c[key]);
+      }
+      return {
+        id: c.id,
+        title: c.title,
+        scenario: c.scenario_id,
+        covers: design.caseScenarios?.get(c.id) || (Array.isArray(c.covers) && c.covers.length ? [...c.covers] : (c.scenario_id ? [c.scenario_id] : [])),
+        type: c.type || '功能',
+        ...extraFields,
+        steps: c.steps || '',
+        expected: c.expected || '',
+      };
+    }),
   });
 }
 
@@ -646,7 +836,14 @@ export function evaluateSavedCoverage(folder, projectId, rows = [], root = works
       out_of_scope: saved.out_of_scope,
     }, { strictStructure: true });
     const pid = projectId || saved.project_id || null;
-    const observed = pid ? observedTestIds.loadObservedControls(pid, { root }) : { all_testids: [], all_controls: [] };
+    const savedRoutes = Array.isArray(saved.visited_routes) && saved.visited_routes.length ? saved.visited_routes : null;
+    const rawObserved = pid
+      ? observedTestIds.loadObservedControls(pid, {
+        root,
+        ...(savedRoutes ? { activeRoutes: savedRoutes } : (saved.session ? { session: saved.session } : {})),
+      })
+      : { all_testids: [], all_controls: [] };
+    const observed = filterObservedForRoutes(rawObserved, saved.visited_routes);
     const caseStatuses = Object.fromEntries((rows || []).map((r) => [r.id, r.status || '未执行']));
     return coverage.evaluate(design, { observed, caseStatuses });
   } catch {
@@ -697,7 +894,26 @@ function checkCoverageInternal(projectId = null, root = workspace()) {
   return out;
 }
 
-function writeInternal(projectId, file, { delivery = true, sourceDoc = null, prdPath = null, requirement = null, strictStructure = false, root = workspace() } = {}) {
+function parseDesignInput(file) {
+  if (isRecord(file) || Array.isArray(file)) return file;
+  try {
+    return JSON.parse(commandInput.readTextAuto(String(file)));
+  } catch (error) {
+    throw new Error(`读不了用例文件 ${file}：${error.message}`);
+  }
+}
+
+function writeInternal(projectId, file, {
+  delivery = true,
+  sourceDoc = null,
+  prdPath = null,
+  requirement = null,
+  strictStructure = false,
+  preserveBindings = false,
+  isAppend = false,
+  visitedRoutes = null,
+  root = workspace(),
+} = {}) {
   const effectiveSourceDoc = sourceDoc || prdPath || null;
   const started = performance.now();
   const folder = _folder(root);
@@ -706,20 +922,13 @@ function writeInternal(projectId, file, { delivery = true, sourceDoc = null, prd
     throw new Error('项目内设计表不能写入其他项目的用例');
   }
   const info = projects.get(projectId, { root });
-  let rawInput;
-  if (isRecord(file) || Array.isArray(file)) {
-    rawInput = file;
-  } else {
-    try {
-      rawInput = JSON.parse(commandInput.readTextAuto(String(file)));
-    } catch (error) {
-      throw new Error(`读不了用例文件 ${file}：${error.message}`);
-    }
-  }
+  const rawInput = parseDesignInput(file);
+  const effectiveVisitedRoutes = collectInputRoutes(rawInput, { visitedRoutes });
   const normalizedDesign = coverage.normalizeDesign(rawInput, { strictStructure });
   let items = buildDesignRows(normalizedDesign.cases).map((row) => ({ ...row, priority: normalizePriority(row.priority) }));
+  const rawObserved = observedTestIds.loadObservedControls(projectId, { root });
   const coverageReport = coverage.evaluate(normalizedDesign, {
-    observed: observedTestIds.loadObservedControls(projectId, { root }),
+    observed: filterObservedForRoutes(rawObserved, effectiveVisitedRoutes),
   });
   if (strictStructure && !normalizedDesign.legacy && !coverageReport.passed) {
     const lines = ['设计覆盖不完整，已拒绝写入：', ...(coverageReport.warnings || [])];
@@ -732,7 +941,23 @@ function writeInternal(projectId, file, { delivery = true, sourceDoc = null, prd
     );
     throw new Error(lines.join('\n'));
   }
+  const existingExec = delivery ? planExecution._read({ root }) : null;
   const cleanRequirement = typeof requirement === 'string' && requirement.trim() ? requirement.trim() : null;
+  const sameSessionAndProject = Boolean(
+    existingExec
+    && existingExec.project_id === projectId
+    && isSameTaskSession(existingExec, sessionId() || '')
+    && (!cleanRequirement || !existingExec.requirement || existingExec.requirement === cleanRequirement),
+  );
+  const shouldPreserveExecution = Boolean(
+    delivery
+    && sameSessionAndProject
+    && (
+      preserveBindings
+      || (Array.isArray(existingExec.bindings) && existingExec.bindings.length > 0)
+      || (isRecord(existingExec.manual_marks) && Object.keys(existingExec.manual_marks).length > 0)
+    ),
+  );
   const sourceDocHash = documentHash(effectiveSourceDoc);
   const { dagPlan, reportTrack } = buildDagAndReportTrack({
     rawInput,
@@ -749,14 +974,16 @@ function writeInternal(projectId, file, { delivery = true, sourceDoc = null, prd
       prd_path: effectiveSourceDoc,
       dag_plan: dagPlan,
       report_track: reportTrack,
+      visited_routes: effectiveVisitedRoutes,
     });
-    rememberProjectPlanFolder(projectId, folder, root);
-    resetExploratoryDrafts(projectId, info, root);
+    rememberProjectPlanFolder(projectId, folder, root, { visitedRoutes: effectiveVisitedRoutes });
+    if (!isAppend) resetExploratoryDrafts(projectId, info, root);
     duplicate.coverage = coverageReport;
     duplicate.dag_plan = dagPlan;
     duplicate.report_track = reportTrack;
+    if (effectiveVisitedRoutes.length) duplicate.visited_routes = effectiveVisitedRoutes;
     if (coverageReport.warnings?.length) duplicate.coverage_warnings = coverageReport.warnings;
-    runtimeLog.info('task', 'plan.write', {
+    runtimeLog.info('task', isAppend ? 'plan.append' : 'plan.write', {
       project_id: projectId,
       ms: runtimeLog.elapsedMs(started),
       meta: { cases: items.length, duplicate: true, requirement: cleanRequirement || '' },
@@ -771,19 +998,29 @@ function writeInternal(projectId, file, { delivery = true, sourceDoc = null, prd
   const sheet = book.active;
   sheet.title = '用例';
   sheet.append(COLUMNS.map(([, label]) => label));
+  const statusColIndex = COLUMNS.findIndex(([key]) => key === 'status') + 1;
   const sourceRows = {};
+  const writtenSheetRows = [];
+  const preservedStatusRows = [];
   for (const item of items) {
-    const note = item.needs_reverify ? (item.reverify_reason || '') : '';
+    const prevRow = shouldPreserveExecution && !item.needs_reverify ? previous[item.id] : null;
+    const status = prevRow?.status && Object.values(STATUS).includes(prevRow.status) ? prevRow.status : '未执行';
+    const note = prevRow ? (prevRow.note || '') : (item.needs_reverify ? (item.reverify_reason || '') : '');
+    const replay = prevRow ? (prevRow.replay || '') : '';
     const row = {
       ...item,
       module: resolveRowModule(item),
       steps: item.steps || '',
       priority: normalizePriority(item.priority),
-      status: '未执行',
+      status,
       note,
-      replay: '',
+      replay,
     };
     sheet.append(COLUMNS.map(([key]) => String(row[key] ?? '')));
+    if (status in FILL && statusColIndex > 0) {
+      preservedStatusRows.push([sheet.max_row, status]);
+    }
+    writtenSheetRows.push(row);
     const doc = {};
     for (const key of FUNCTIONAL_FIELDS) {
       if (key in item) doc[key] = item[key];
@@ -803,10 +1040,14 @@ function writeInternal(projectId, file, { delivery = true, sourceDoc = null, prd
       cell.alignment = align;
     }
   }
+  for (const [rowNum, rowStatus] of preservedStatusRows) {
+    sheet.cell(rowNum, statusColIndex).fill = new PatternFill('solid', FILL[rowStatus]);
+  }
   sheet.freeze_panes = 'A2';
+  const effectiveReq = cleanRequirement || (shouldPreserveExecution ? (existingExec?.requirement || null) : null);
   const meta = book.create_sheet('信息');
   const pairs = [['项目', projectId], ['名称', info.name], ['被测地址', info.base_url]];
-  if (cleanRequirement) pairs.push(['需求', cleanRequirement]);
+  if (effectiveReq) pairs.push(['需求', effectiveReq]);
   for (const pair of pairs) {
     meta.append(pair);
     const cell = meta.cell(meta.max_row, 2);
@@ -823,9 +1064,10 @@ function writeInternal(projectId, file, { delivery = true, sourceDoc = null, prd
     prd_path: effectiveSourceDoc,
     dag_plan: dagPlan,
     report_track: reportTrack,
+    visited_routes: effectiveVisitedRoutes,
   });
-  rememberProjectPlanFolder(projectId, folder, root);
-  resetExploratoryDrafts(projectId, info, root);
+  rememberProjectPlanFolder(projectId, folder, root, { visitedRoutes: effectiveVisitedRoutes });
+  if (!isAppend) resetExploratoryDrafts(projectId, info, root);
   if (delivery) {
     const metadataFile = join(folder, 'design.json');
     const revision = isFile(metadataFile)
@@ -838,7 +1080,9 @@ function writeInternal(projectId, file, { delivery = true, sourceDoc = null, prd
     });
   }
   const published = delivery
-    ? createInitialDelivery(projectId, info, items, folder, sourceDocHash, cleanRequirement, root)
+    ? (shouldPreserveExecution
+      ? updateExistingDelivery(existingExec, projectId, info, items, sourceDocHash, effectiveReq, root)
+      : createInitialDelivery(projectId, info, items, folder, sourceDocHash, effectiveReq, root))
     : planExecution.describe({ root });
   const publicFile = delivery ? published.delivery_excel : null;
   const skillContent = SKILL_TEMPLATE
@@ -847,16 +1091,22 @@ function writeInternal(projectId, file, { delivery = true, sourceDoc = null, prd
     .replace('{project}', `，项目 ${projectId}`)
     .replace('{delivery}', publicFile || '在线设计用例表的「下载 14 列 Excel」');
   writeFileSync(join(folder, 'SKILL.md'), skillContent, 'utf8');
-  const gate = {
-    task_complete: false,
-    can_claim_done: false,
-    execution_gate: 'NOT_STARTED',
-    executed_cases: 0,
-    published_cases_count: Object.keys(_current_cases(projectId, root)).length,
-    unpublished_passed_cases: [],
-    coverage_gap: !coverageReport.passed,
-    next_required_action: `${!coverageReport.passed ? `${coverageReport.next_required_action}；` : ''}仅完成建表，尚未执行任何用例；禁止此时宣称测试完成，请立即执行 qa start / qa batch / case submit --wait`,
-  };
+  const hasPreservedExecuted = writtenSheetRows.some((r) => r.status === '通过' || r.status === '失败');
+  const gate = shouldPreserveExecution && hasPreservedExecuted
+    ? {
+      ...executionGate(projectId, writtenSheetRows, root, { coverage: coverageReport }),
+      coverage_gap: !coverageReport.passed,
+    }
+    : {
+      task_complete: false,
+      can_claim_done: false,
+      execution_gate: 'NOT_STARTED',
+      executed_cases: 0,
+      published_cases_count: Object.keys(_current_cases(projectId, root)).length,
+      unpublished_passed_cases: [],
+      coverage_gap: !coverageReport.passed,
+      next_required_action: `${!coverageReport.passed ? `${coverageReport.next_required_action}；` : ''}仅完成建表，尚未执行任何用例；禁止此时宣称测试完成，请立即执行 qa start / qa batch / case submit --wait`,
+    };
   const result = {
     skill: folder,
     excel: saved,
@@ -869,15 +1119,17 @@ function writeInternal(projectId, file, { delivery = true, sourceDoc = null, prd
     coverage: coverageReport,
     dag_plan: dagPlan,
     report_track: reportTrack,
+    ...(effectiveVisitedRoutes.length ? { visited_routes: effectiveVisitedRoutes } : {}),
+    ...(isAppend ? { appended: true } : {}),
     ...(coverageReport.warnings?.length ? { coverage_warnings: coverageReport.warnings } : {}),
     next: delivery ? deliveryNextMessage(published.test_report) : '可在在线设计用例表下载正式 14 列 Excel。',
   };
-  if (cleanRequirement) result.requirement = cleanRequirement;
+  if (effectiveReq) result.requirement = effectiveReq;
   if (changes) result.changes = changes;
-  runtimeLog.info('task', 'plan.write', {
+  runtimeLog.info('task', isAppend ? 'plan.append' : 'plan.write', {
     project_id: projectId,
     ms: runtimeLog.elapsedMs(started),
-    meta: { cases: items.length, duplicate: false, requirement: cleanRequirement || '' },
+    meta: { cases: items.length, duplicate: false, requirement: effectiveReq || '' },
   });
   return result;
 }
@@ -888,12 +1140,326 @@ export function write(projectId, file, options = {}) {
   const prdPath = options.prdPath ?? options.prd ?? options.prd_path ?? null;
   const requirement = options.requirement ?? null;
   const strictStructure = Boolean(options.strictStructure ?? options.strict_structure ?? false);
+  const preserveBindings = Boolean(options.preserveBindings ?? options.preserve_bindings ?? false);
+  const visitedRoutes = options.visitedRoutes ?? options.visited_routes ?? (options.route ? [options.route] : null);
   const root = options.root ?? workspace();
   return _sheet_lock(
     projectId,
-    () => writeInternal(projectId, file, { delivery, sourceDoc, prdPath, requirement, strictStructure, root }),
+    () => writeInternal(projectId, file, {
+      delivery,
+      sourceDoc,
+      prdPath,
+      requirement,
+      strictStructure,
+      preserveBindings,
+      visitedRoutes,
+      root,
+    }),
     root,
   );
+}
+
+function normalizeOutOfScopeItems(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const item of list) {
+    if (typeof item === 'string' && item.trim()) {
+      out.push({ target: item.trim(), reason: '未说明原因' });
+    } else if (isRecord(item)) {
+      const target = String(item.target ?? item.name ?? item.id ?? '').trim();
+      if (target) {
+        out.push({ target, reason: String(item.reason || '未说明原因').trim() || '未说明原因' });
+      }
+    }
+  }
+  return out;
+}
+
+function mergeFeaturesList(baseFeatures, deltaFeatures) {
+  const merged = (Array.isArray(baseFeatures) ? baseFeatures : []).map((f) => structuredClone(f));
+  const indexById = new Map();
+  merged.forEach((feat, idx) => {
+    const fid = String(feat?.id || '').trim();
+    if (fid) indexById.set(fid, idx);
+  });
+  for (const rawFeat of Array.isArray(deltaFeatures) ? deltaFeatures : []) {
+    if (!isRecord(rawFeat)) throw new Error('增量 features 中的功能点必须是 JSON 对象');
+    const fid = String(rawFeat.id || '').trim();
+    if (!fid) throw new Error('增量 features 中的功能点缺少 id');
+    if (!indexById.has(fid)) {
+      indexById.set(fid, merged.length);
+      merged.push(structuredClone(rawFeat));
+      continue;
+    }
+    const existing = merged[indexById.get(fid)];
+    for (const field of ['name', 'module', 'kind', 'route', 'rules']) {
+      if (rawFeat[field] !== undefined && rawFeat[field] !== null && String(rawFeat[field]).trim() !== '') {
+        existing[field] = String(rawFeat[field]).trim();
+      }
+    }
+    const incomingControls = Array.isArray(rawFeat.controls)
+      ? rawFeat.controls.map((c) => String(c || '').trim()).filter(Boolean)
+      : [];
+    if (incomingControls.length) {
+      const existingControls = Array.isArray(existing.controls)
+        ? existing.controls.map((c) => String(c || '').trim()).filter(Boolean)
+        : [];
+      existing.controls = [...new Set([...existingControls, ...incomingControls])];
+    }
+    const incomingOptions = Array.isArray(rawFeat.options)
+      ? rawFeat.options.map((o) => String(o || '').trim()).filter(Boolean)
+      : [];
+    if (incomingOptions.length) {
+      const existingOptions = Array.isArray(existing.options)
+        ? existing.options.map((o) => String(o || '').trim()).filter(Boolean)
+        : [];
+      existing.options = [...new Set([...existingOptions, ...incomingOptions])];
+    }
+    const existingScenarios = Array.isArray(existing.scenarios) ? [...existing.scenarios] : [];
+    const scIdxById = new Map();
+    existingScenarios.forEach((sc, idx) => {
+      const sid = String(sc?.id || '').trim();
+      if (sid) scIdxById.set(sid, idx);
+    });
+    for (const rawSc of Array.isArray(rawFeat.scenarios) ? rawFeat.scenarios : []) {
+      if (!isRecord(rawSc)) throw new Error(`功能点 ${fid} 的增量场景必须是 JSON 对象`);
+      const sid = String(rawSc.id || '').trim();
+      if (!sid) throw new Error(`功能点 ${fid} 的增量场景缺少 id`);
+      if (scIdxById.has(sid)) {
+        const idx = scIdxById.get(sid);
+        existingScenarios[idx] = { ...existingScenarios[idx], ...structuredClone(rawSc), id: sid };
+      } else {
+        scIdxById.set(sid, existingScenarios.length);
+        existingScenarios.push(structuredClone(rawSc));
+      }
+    }
+    existing.scenarios = existingScenarios;
+  }
+  return merged;
+}
+
+function nextAutoCaseId(usedIds, startNum) {
+  let num = Math.max(1, startNum);
+  while (usedIds.has(`TC-${String(num).padStart(3, '0')}`)) {
+    num += 1;
+  }
+  return `TC-${String(num).padStart(3, '0')}`;
+}
+
+function mergeCasesList(baseCases, deltaCases) {
+  const merged = (Array.isArray(baseCases) ? baseCases : []).map((c) => structuredClone(c));
+  const indexById = new Map();
+  const usedIds = new Set();
+  merged.forEach((c, idx) => {
+    const cid = String(c?.id || '').trim();
+    if (cid) {
+      indexById.set(cid, idx);
+      usedIds.add(cid);
+    }
+  });
+  for (const rawCase of Array.isArray(deltaCases) ? deltaCases : []) {
+    if (!isRecord(rawCase)) throw new Error('增量 cases 中的用例必须是 JSON 对象');
+    let cid = String(rawCase.id || '').trim();
+    if (!cid) {
+      cid = nextAutoCaseId(usedIds, merged.length + 1);
+    }
+    if (indexById.has(cid)) {
+      const idx = indexById.get(cid);
+      const prev = merged[idx];
+      const next = { ...prev, ...structuredClone(rawCase), id: cid };
+      const hasExplicitCovers = Object.hasOwn(rawCase, 'covers') || Object.hasOwn(rawCase, 'scenarios');
+      const hasNewSingleScenario = Object.hasOwn(rawCase, 'scenario') || Object.hasOwn(rawCase, 'scenario_id');
+      if (!hasExplicitCovers && hasNewSingleScenario) {
+        Reflect.deleteProperty(next, 'covers');
+      }
+      merged[idx] = next;
+    } else {
+      usedIds.add(cid);
+      indexById.set(cid, merged.length);
+      merged.push({ ...structuredClone(rawCase), id: cid });
+    }
+  }
+  return merged;
+}
+
+function mergeOutOfScopeList(baseList, deltaList) {
+  const merged = [];
+  const indexByTarget = new Map();
+  for (const item of [...normalizeOutOfScopeItems(baseList), ...normalizeOutOfScopeItems(deltaList)]) {
+    if (!indexByTarget.has(item.target)) {
+      indexByTarget.set(item.target, merged.length);
+      merged.push({ ...item });
+    } else if (item.reason && item.reason !== '未说明原因') {
+      merged[indexByTarget.get(item.target)].reason = item.reason;
+    }
+  }
+  return merged;
+}
+
+function readExistingStructuredDesign(projectId, root = workspace()) {
+  const folder = _folder(root);
+  const covFile = join(folder, 'coverage.json');
+  if (!isFile(_file(root)) || !isFile(covFile)) return null;
+  const existingExec = planExecution._read({ root });
+  if (existingExec && (existingExec.project_id !== projectId || !isSameTaskSession(existingExec, sessionId() || ''))) {
+    return null;
+  }
+  let savedCov;
+  try {
+    savedCov = JSON.parse(readFileSync(covFile, 'utf8'));
+  } catch {
+    return null;
+  }
+  if (!isRecord(savedCov) || !Array.isArray(savedCov.features)) return null;
+  if (savedCov.project_id && savedCov.project_id !== projectId) return null;
+  if (savedCov.session && !isSameTaskSession({ session: savedCov.session }, sessionId() || '')) return null;
+  const shown = readSheet(false, root);
+  if (shown.project && shown.project !== projectId) return null;
+  const rowById = new Map((shown.cases || []).map((r) => [r.id, r]));
+  const excludedSheetKeys = new Set([
+    'status', 'note', 'replay', 'execution_source', 'needs_reverify', 'reverify_reason',
+  ]);
+  const baseCases = [];
+  const seenCaseIds = new Set();
+  for (const covCase of Array.isArray(savedCov.cases) ? savedCov.cases : []) {
+    if (!isRecord(covCase) || !covCase.id) continue;
+    const cid = String(covCase.id).trim();
+    const sheetRow = rowById.get(cid);
+    const cleanedRow = sheetRow
+      ? Object.fromEntries(Object.entries(sheetRow).filter(([k]) => !excludedSheetKeys.has(k)))
+      : {};
+    const covers = Array.isArray(covCase.covers) && covCase.covers.length
+      ? [...covCase.covers]
+      : (Array.isArray(sheetRow?.covers) && sheetRow.covers.length ? [...sheetRow.covers] : undefined);
+    const scenario = covCase.scenario || sheetRow?.scenario_id || (covers ? covers[0] : undefined);
+    baseCases.push({
+      ...covCase,
+      ...cleanedRow,
+      id: cid,
+      ...(scenario ? { scenario } : {}),
+      ...(covers ? { covers } : {}),
+    });
+    seenCaseIds.add(cid);
+  }
+  for (const [cid, sheetRow] of rowById.entries()) {
+    if (seenCaseIds.has(cid)) continue;
+    const cleanedRow = Object.fromEntries(Object.entries(sheetRow).filter(([k]) => !excludedSheetKeys.has(k)));
+    if (cleanedRow.scenario_id || (Array.isArray(cleanedRow.covers) && cleanedRow.covers.length)) {
+      baseCases.push({
+        ...cleanedRow,
+        ...(cleanedRow.scenario_id && !cleanedRow.scenario ? { scenario: cleanedRow.scenario_id } : {}),
+      });
+    }
+  }
+  return {
+    savedCov,
+    features: savedCov.features,
+    cases: baseCases,
+    out_of_scope: Array.isArray(savedCov.out_of_scope) ? savedCov.out_of_scope : [],
+    visited_routes: Array.isArray(savedCov.visited_routes) ? savedCov.visited_routes : [],
+  };
+}
+
+export function readSourceDesign(projectId, { root = workspace() } = {}) {
+  if (!projectId) return null;
+  const curSess = sessionId() || '';
+  const targetFolder = resolveSessionPlanFolder(projectId, curSess, root);
+  if (targetFolder && resolve(targetFolder) !== resolve(_folder(root))) {
+    return useFolder(targetFolder, () => readExistingStructuredDesign(projectId, root));
+  }
+  return readExistingStructuredDesign(projectId, root);
+}
+
+function resolveSessionPlanFolder(projectId, curSess = sessionId() || '', root = workspace()) {
+  const currentFolder = _folder(root);
+  if (hasWorkbookInFolder(currentFolder, root)) {
+    let projectOk = !projectId;
+    if (projectId) {
+      const [book] = _open(root);
+      try {
+        const meta = book.has('信息') ? book.getSheet('信息') : null;
+        const metaProj = meta ? String(meta.cell(1, 2).value ?? '').trim() : '';
+        projectOk = !metaProj || metaProj === projectId;
+      } finally {
+        book.close();
+      }
+    }
+    if (projectOk) {
+      const exec = planExecution._read({ root });
+      if (isSameTaskSession(exec, curSess)) return currentFolder;
+    }
+  }
+  if (!projectId) return null;
+  const cleanSess = String(curSess || '').trim();
+  if (cleanSess) {
+    const [chosen] = planExecution.registered(projectId, cleanSess, { root });
+    if (chosen?.folder && hasWorkbookInFolder(chosen.folder, root)) return chosen.folder;
+    return null;
+  }
+  return resolveProjectPlanFolder(projectId, { root });
+}
+
+export function append(projectId, deltaPayload, options = {}) {
+  const delivery = options.delivery ?? true;
+  const sourceDoc = options.sourceDoc ?? options.source_doc ?? null;
+  const prdPath = options.prdPath ?? options.prd ?? options.prd_path ?? null;
+  const requirement = options.requirement ?? null;
+  const strictStructure = Boolean(options.strictStructure ?? options.strict_structure ?? false);
+  const visitedRoutes = options.visitedRoutes ?? options.visited_routes ?? (options.route ? [options.route] : null);
+  const root = options.root ?? workspace();
+  const curSess = sessionId() || '';
+  const targetFolder = resolveSessionPlanFolder(projectId, curSess, root);
+
+  const runAppend = () => _sheet_lock(projectId, () => {
+    const rawDelta = parseDesignInput(deltaPayload);
+    if (!isRecord(rawDelta)) {
+      throw new Error('plan append 输入需要是包含 features 或 cases 的三级结构 JSON 对象');
+    }
+    const existing = readExistingStructuredDesign(projectId, root);
+    if (!existing) {
+      return writeInternal(projectId, rawDelta, {
+        delivery,
+        sourceDoc,
+        prdPath,
+        requirement,
+        strictStructure,
+        visitedRoutes,
+        root,
+      });
+    }
+    const deltaRoutes = collectInputRoutes(rawDelta, { visitedRoutes });
+    const mergedVisitedRoutes = [...new Set([
+      ...existing.visited_routes.map((r) => normalizeRoutePath(r)).filter(Boolean),
+      ...deltaRoutes,
+    ])];
+    const mergedPayload = {
+      ...(isRecord(existing.savedCov.dag_plan) ? { dag_plan: existing.savedCov.dag_plan } : {}),
+      ...(Array.isArray(existing.savedCov.capabilities) ? { capabilities: existing.savedCov.capabilities } : {}),
+      ...(Array.isArray(existing.savedCov.dag_nodes) ? { dag_nodes: existing.savedCov.dag_nodes } : {}),
+      ...(Array.isArray(existing.savedCov.degradation_notes) ? { degradation_notes: existing.savedCov.degradation_notes } : {}),
+      ...rawDelta,
+      features: mergeFeaturesList(existing.features, rawDelta.features),
+      cases: mergeCasesList(existing.cases, rawDelta.cases),
+      out_of_scope: mergeOutOfScopeList(existing.out_of_scope, rawDelta.out_of_scope),
+      ...(mergedVisitedRoutes.length ? { visited_routes: mergedVisitedRoutes } : {}),
+    };
+    return writeInternal(projectId, mergedPayload, {
+      delivery,
+      sourceDoc: sourceDoc ?? existing.savedCov.prd_path ?? null,
+      prdPath: prdPath ?? existing.savedCov.prd_path ?? null,
+      requirement,
+      strictStructure,
+      preserveBindings: true,
+      isAppend: true,
+      visitedRoutes: mergedVisitedRoutes,
+      root,
+    });
+  }, root);
+
+  if (targetFolder && resolve(targetFolder) !== resolve(_folder(root))) {
+    return useFolder(targetFolder, runAppend);
+  }
+  return runAppend();
 }
 
 export function show({ recording = false, projectId = null, taskId = null, folder = null, root = workspace() } = {}) {
@@ -949,6 +1515,16 @@ function readSheet(recording, root = workspace()) {
     const covReport = evaluateSavedCoverage(folder, project || null, rows, root);
     const gate = executionGate(project || null, rows, root, { coverage: covReport });
     const tracks = readSavedPlanTracks(folder, project || null, sheetRequirement, root);
+    let visitedRoutes = [];
+    const covFile = join(folder, 'coverage.json');
+    if (isFile(covFile)) {
+      try {
+        const parsedCov = JSON.parse(readFileSync(covFile, 'utf8'));
+        if (Array.isArray(parsedCov?.visited_routes)) {
+          visitedRoutes = parsedCov.visited_routes.map((r) => normalizeRoutePath(r)).filter(Boolean);
+        }
+      } catch { /* ignore */ }
+    }
     return {
       skill: folder,
       excel: _file(root),
@@ -959,6 +1535,7 @@ function readSheet(recording, root = workspace()) {
       ...(covReport ? { coverage: covReport } : {}),
       ...(covReport?.warnings?.length ? { coverage_warnings: covReport.warnings } : {}),
       ...tracks,
+      ...(visitedRoutes.length ? { visited_routes: visitedRoutes } : {}),
       ...draft,
       ...planExecution.describe({ root }),
     };
@@ -1280,19 +1857,107 @@ function syncInternal(quiet, { runId = null, root = workspace() } = {}) {
   }
 }
 
-function rememberProjectPlanFolder(projectId, folder, root = workspace()) {
+function rememberProjectPlanFolder(projectId, folder, root = workspace(), { visitedRoutes = null } = {}) {
   if (!projectId || !folder) return;
   try {
     withNamedLock('case-plans', 'by-project', () => {
       const file = join(localPath(root), 'case-plans', 'by-project.json');
       const current = isFile(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
       const next = isRecord(current) ? current : {};
-      next[projectId] = { folder: resolve(String(folder)), updated_at: new Date().toISOString() };
+      const cleanRoutes = Array.isArray(visitedRoutes)
+        ? [...new Set(visitedRoutes.map((r) => normalizeRoutePath(r)).filter(Boolean))]
+        : [];
+      next[projectId] = {
+        folder: resolve(String(folder)),
+        session: sessionId() || '',
+        ...(cleanRoutes.length ? { visited_routes: cleanRoutes } : {}),
+        updated_at: new Date().toISOString(),
+      };
       executionInputs.writeJson(file, next);
     }, root);
   } catch {
     // Recording project plan index must never fail plan write.
   }
+}
+
+export function plannedRoutes(projectId, { session = null, root = workspace() } = {}) {
+  if (!projectId) return [];
+  const effectiveSess = session !== null ? String(session || '').trim() : String(sessionId() || '').trim();
+  const folder = resolveSessionPlanFolder(projectId, effectiveSess, root);
+  const routes = new Set();
+  if (folder) {
+    const covFile = join(folder, 'coverage.json');
+    if (isFile(covFile)) {
+      try {
+        const cov = JSON.parse(readFileSync(covFile, 'utf8'));
+        for (const r of Array.isArray(cov?.visited_routes) ? cov.visited_routes : []) {
+          const norm = normalizeRoutePath(r);
+          if (norm) routes.add(norm);
+        }
+        for (const feat of Array.isArray(cov?.features) ? cov.features : []) {
+          const norm = normalizeRoutePath(feat?.route || '');
+          if (norm) routes.add(norm);
+        }
+      } catch {
+        // Ignore unreadable coverage metadata.
+      }
+    }
+  }
+  const remembered = readRememberedPlanEntry(projectId, root);
+  if (
+    remembered
+    && (!folder || resolve(remembered.folder) === resolve(folder))
+    && (!effectiveSess || !remembered.session || remembered.session === effectiveSess)
+    && Array.isArray(remembered.visited_routes)
+  ) {
+    for (const r of remembered.visited_routes) {
+      const norm = normalizeRoutePath(r);
+      if (norm) routes.add(norm);
+    }
+  }
+  return [...routes];
+}
+
+export function recordPlannedRoute(projectId, rawUrlOrPath, { session = null, root = workspace() } = {}) {
+  const norm = normalizeRoutePath(rawUrlOrPath);
+  if (!projectId || !norm) return [];
+  const effectiveSess = session !== null ? String(session || '').trim() : String(sessionId() || '').trim();
+  const folder = resolveSessionPlanFolder(projectId, effectiveSess, root);
+  if (!folder) return [];
+  const current = plannedRoutes(projectId, { session: effectiveSess, root });
+  if (current.includes(norm)) return current;
+  const updated = [...current, norm];
+  const covFile = join(folder, 'coverage.json');
+  if (isFile(covFile)) {
+    try {
+      const cov = JSON.parse(readFileSync(covFile, 'utf8'));
+      if (isRecord(cov)) {
+        cov.visited_routes = updated;
+        executionInputs.writeJson(covFile, cov);
+      }
+    } catch {
+      // Ignore transient write errors on coverage metadata.
+    }
+  }
+  try {
+    withNamedLock('case-plans', 'by-project', () => {
+      const file = join(localPath(root), 'case-plans', 'by-project.json');
+      const map = isFile(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
+      const next = isRecord(map) ? map : {};
+      const prev = isRecord(next[projectId]) ? next[projectId] : { folder: resolve(String(folder)) };
+      next[projectId] = {
+        ...prev,
+        folder: resolve(String(folder)),
+        session: effectiveSess || prev.session || '',
+        visited_routes: updated,
+        updated_at: new Date().toISOString(),
+      };
+      executionInputs.writeJson(file, next);
+    }, root);
+  } catch {
+    // Ignore transient index update errors.
+  }
+  return updated;
 }
 
 function resetExploratoryDrafts(projectId, info, root = workspace()) {

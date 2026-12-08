@@ -239,12 +239,14 @@ export class HostService {
     const id = hostSessionId(agent);
     const context = await this.context(agent, { binding_id: args.binding_id }, signal);
     const payload = object(args.payload ?? {});
-    const enriched = (args.operation === 'case.submit' || args.operation === 'plan.write') ? enrichCaseSubmitPayload(payload, this.browserContext.get(id)) : payload;
+    const enriched = ['case.submit', 'plan.write', 'plan.append'].includes(args.operation)
+      ? enrichCaseSubmitPayload(payload, this.browserContext.get(id))
+      : payload;
     const supplied = args.operation === 'run.start' && payload.request
       ? { ...payload, ...payload.request, task_session_id: payload.request.session_id ?? payload.task_session_id }
       : enriched;
     const identity = identityOf(id, context.binding, supplied);
-    if (!args.operation.startsWith('binding.') && !['run.cancel', 'report.retry', 'case.submit', 'plan.write'].includes(args.operation) && identity.task_session_id === undefined) {
+    if (!args.operation.startsWith('binding.') && !['run.cancel', 'report.retry', 'case.submit', 'plan.write', 'plan.append'].includes(args.operation) && identity.task_session_id === undefined) {
       throw problem('selection_required', '请先绑定并选中任务，或明确提供 task_session_id；不会按最近任务猜测');
     }
     const journal = { fingerprint, operation: args.operation, payload, identity, request_id: args.request_id,

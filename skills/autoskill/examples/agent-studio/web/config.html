@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>配置编排 · Agent Studio</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body data-page="config">
+  <div class="portal-shell">
+    <aside class="global-sider" role="navigation" aria-label="企业门户全局菜单">
+      <div class="sider-brand">
+        企业智能门户
+        <span class="sider-subtitle">Enterprise AI Console</span>
+      </div>
+      <nav class="sider-menu" aria-label="主导航模块">
+        <button type="button" class="sider-item" data-module="overview">工作台概览</button>
+        <button type="button" class="sider-item active" data-module="agent-studio" aria-current="page">智能体管理</button>
+        <button type="button" class="sider-item" data-module="knowledge-hub">知识库中心</button>
+        <button type="button" class="sider-item" data-module="model-square">模型广场</button>
+        <button type="button" class="sider-item" data-module="workflow-market">工作流市场</button>
+        <button type="button" class="sider-item" data-module="billing-quota">账单与配额</button>
+        <button type="button" class="sider-item" data-module="org-members">组织与成员</button>
+        <button type="button" class="sider-item" data-module="audit-logs">审计日志</button>
+      </nav>
+    </aside>
+
+    <div class="portal-main">
+      <div id="module-workspace">
+        <header class="topbar">
+          <div class="topbar-left">
+            <a href="/" id="back-to-list" class="nav-back">← 返回智能体列表</a>
+            <h1 id="config-agent-name" class="brand-title">智能体配置编排</h1>
+            <span id="config-app-id" class="meta-tag"></span>
+            <span id="config-status-badge" class="status-badge status-draft"></span>
+          </div>
+          <div class="topbar-right">
+            <button type="button" id="save-config" class="btn-outline">保存配置</button>
+            <button type="button" id="go-publish" class="btn-primary">进入发布页</button>
+          </div>
+        </header>
+
+        <main class="container">
+          <div id="config-notice" class="notice-banner" role="status" hidden></div>
+          <div id="config-error" class="empty-state" hidden>未找到目标智能体，请返回列表页重新选择。</div>
+
+          <div id="config-workbench" class="workbench-grid">
+            <section class="panel-card" aria-label="编排参数设置">
+              <h2 class="panel-title">角色编排与知识增强</h2>
+              <div class="field-group">
+                <label for="system-prompt">系统提示词</label>
+                <textarea id="system-prompt" rows="8" placeholder="请输入系统提示词，约束回答风格、领域边界与输出格式..."></textarea>
+              </div>
+
+              <div class="switch-row">
+                <div>
+                  <strong>知识库检索增强</strong>
+                  <div id="config-file-meta" class="muted">开启后在对话时自动关联已挂载的知识库文档</div>
+                </div>
+                <button type="button" id="knowledge-switch" class="ui-switch" role="switch" aria-checked="false" aria-label="知识库检索开关">
+                  <span class="ui-switch-knob"></span>
+                </button>
+              </div>
+            </section>
+
+            <section class="panel-card" aria-label="在线调试预览">
+              <h2 class="panel-title">调试与预览</h2>
+              <div id="debug-messages" class="debug-messages" aria-live="polite">
+                <div class="muted">发送一条测试问题，即时验证当前编排效果。</div>
+              </div>
+              <div class="debug-input-row">
+                <input id="debug-input" type="text" placeholder="输入调试问题并点击发送..." autocomplete="off" aria-label="调试问题输入框">
+                <button type="button" id="debug-send" class="btn-primary">发送</button>
+              </div>
+            </section>
+          </div>
+        </main>
+      </div>
+
+      <div id="module-placeholder" class="container" hidden>
+        <section class="module-placeholder" role="status">
+          <h2 id="placeholder-module-title">非当前迭代模块</h2>
+          <p id="placeholder-module-desc">该模块非当前迭代范围，请切回「智能体管理」继续操作。</p>
+          <button type="button" id="return-agent-module" class="btn-outline">返回智能体管理</button>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

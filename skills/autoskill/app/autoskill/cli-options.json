@@ -601,7 +601,7 @@
         {
           "type": "float",
           "nargs": "?",
-          "const": 300.0,
+          "const": 300,
           "help": "阻塞等待独立冷回放验证与发布完成（可选超时秒数，默认 300）"
         }
       ],
@@ -1145,7 +1145,7 @@
         {
           "type": "float",
           "nargs": "?",
-          "const": 300.0,
+          "const": 300,
           "help": "阻塞等待本次候选验证与发布完成（可选超时秒数，默认 300）"
         }
       ]
@@ -1486,7 +1486,7 @@
         {
           "type": "float",
           "nargs": "?",
-          "const": 300.0,
+          "const": 300,
           "help": "阻塞等待运行结束及关联候选发布完成（可选超时秒数，默认 300）"
         }
       ]
@@ -1842,7 +1842,7 @@
   },
   {
     "name": "plan",
-    "help": "用例表（用例 Skill）：write / coverage / show / link / mark / sync",
+    "help": "用例表（用例 Skill）：write / append / coverage / show / link / mark / sync",
     "subcommand": "action",
     "options": []
   },
@@ -1906,6 +1906,61 @@
         ],
         {
           "help": "需求名称；单需求直接放 autoSkill交付/，出现第二项独立需求时自动归入各自子文件夹"
+        }
+      ],
+      [
+        [
+          "--overwrite-delivery"
+        ],
+        {
+          "action": "store_true",
+          "help": "用户确认差异与合并示例后，覆盖交付目录中已手工修改过的 功能测试用例.xlsx"
+        }
+      ]
+    ]
+  },
+  {
+    "name": "plan append",
+    "help": "按子页把增量发现的功能点、场景和用例追加合并进当次会话的 Excel 用例表（保留已有执行绑定）",
+    "options": [
+      [
+        [
+          "project"
+        ],
+        {}
+      ],
+      [
+        [
+          "--file"
+        ],
+        {
+          "required": true,
+          "help": "增量三级结构 JSON 文件：{ features: [...], cases: [...], out_of_scope?: [] }；- 表示标准输入"
+        }
+      ],
+      [
+        [
+          "--deliver-to"
+        ],
+        {
+          "help": "把最新版正式 14 列 Excel 复制到该目录下的 autoSkill交付/；省略时用用户项目目录或 AUTOSKILL_DELIVERY_DIR"
+        }
+      ],
+      [
+        [
+          "--source-doc",
+          "--prd"
+        ],
+        {
+          "help": "本次设计依据的需求文档"
+        }
+      ],
+      [
+        [
+          "--requirement"
+        ],
+        {
+          "help": "需求名称；省略时沿用当前任务已记录的需求名称"
         }
       ],
       [

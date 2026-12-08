@@ -1,4 +1,5 @@
 // Three-level test design normalization (feature -> scenario -> case) and non-blocking coverage evaluation.
+import { evaluatePlaybookCoverage } from './control-playbooks.mjs';
 
 const FEATURE_KIND_ALIASES = Object.freeze({
   input: 'input',
@@ -273,6 +274,9 @@ export function normalizeDesign(payload, { strictStructure = true } = {}) {
     scenarios: [...scenarioMap.values()],
     cases,
     out_of_scope: normalizeOutOfScope(payload.out_of_scope),
+    ...(Array.isArray(payload.discovered_playbooks)
+      ? { discovered_playbooks: payload.discovered_playbooks }
+      : {}),
     featureMap,
     scenarioMap,
     caseScenarios,
@@ -506,8 +510,11 @@ function buildWarningsList({
   return warnings;
 }
 
-export function evaluate(design, { observed = null, threshold = 0.8, caseStatuses = {} } = {}) {
-  if (!design || design.legacy) {
+export function evaluate(
+  rawDesign,
+  { observed = null, threshold = 0.8, caseStatuses = {}, discoveredPlaybooks = null } = {},
+) {
+  if (!rawDesign || rawDesign.legacy || Array.isArray(rawDesign)) {
     const warning = '旧版纯数组结构无法度量覆盖率，请改用功能点 → 场景 → 用例三级结构';
     return {
       measured: false,
@@ -527,6 +534,10 @@ export function evaluate(design, { observed = null, threshold = 0.8, caseStatuse
       next_required_action: warning,
     };
   }
+
+  const design = rawDesign.caseScenarios instanceof Map
+    ? rawDesign
+    : normalizeDesign(rawDesign, { strictStructure: true });
 
   const outOfScope = design.out_of_scope || [];
   const coveredScenarioIds = new Set();
@@ -605,6 +616,16 @@ export function evaluate(design, { observed = null, threshold = 0.8, caseStatuse
     threshold,
   });
 
+  const resolvedPlaybooks = Array.isArray(discoveredPlaybooks)
+    ? discoveredPlaybooks
+    : (Array.isArray(rawDesign.discovered_playbooks) ? rawDesign.discovered_playbooks : null);
+  const playbookEval = Array.isArray(resolvedPlaybooks) && resolvedPlaybooks.length > 0
+    ? evaluatePlaybookCoverage(design, resolvedPlaybooks)
+    : null;
+  if (playbookEval && playbookEval.warnings.length > 0) {
+    warnings.push(...playbookEval.warnings);
+  }
+
   const failImpactedScenarios = matrix
     .filter((m) => m.fail_impacted === true && !m.excluded)
     .map((m) => m.scenario_id);
@@ -623,6 +644,7 @@ export function evaluate(design, { observed = null, threshold = 0.8, caseStatuse
     feature_coverage: featureCoverage,
     scenario_coverage: scenarioCoverage,
     control_attribution: controlEval.attribution_rate,
+    ...(playbookEval ? { playbook_coverage: playbookEval } : {}),
     counts: {
       features_total: design.features.length,
       features_in_scope: inScopeFeatures,

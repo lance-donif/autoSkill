@@ -1,6 +1,6 @@
 // Map host gestures to existing application services; business state lives in the Node.js 24 backend.
 export const READ_RESOURCES = ['context', 'run', 'report', 'operation'];
-export const TASK_OPERATIONS = ['binding.put', 'binding.select', 'plan.write', 'case.submit', 'run.start', 'run.cancel', 'report.retry'];
+export const TASK_OPERATIONS = ['binding.put', 'binding.select', 'plan.write', 'plan.append', 'case.submit', 'run.start', 'run.cancel', 'report.retry'];
 
 export function problem(code, message) {
   return Object.assign(new Error(message), { code });
@@ -56,6 +56,9 @@ export function taskRoute(operation, payload, identity, requestId) {
   if (operation === 'run.cancel') return { path: '/api/runs/' + encoded(payload, identity, 'run_id') + '/cancel', body: {} };
   if (operation === 'plan.write') {
     return { path: '/api/plans/write', body: { ...body, project_id: payload.project_id ?? identity.project_id } };
+  }
+  if (operation === 'plan.append') {
+    return { path: '/api/plans/append', body: { ...body, project_id: payload.project_id ?? identity.project_id } };
   }
   if (operation === 'case.submit') {
     return { path: '/api/cases/submit', body: { ...body, project_id: payload.project_id ?? identity.project_id } };

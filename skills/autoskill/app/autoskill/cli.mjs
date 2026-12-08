@@ -693,6 +693,31 @@ async function dispatchPlan(args) {
     }
     return [written, 0];
   }
+  if (action === 'append') {
+    const payload = inputJson(args);
+    const rawSourceDoc = args.source_doc ?? args.prd ?? null;
+    const sourceDoc = rawSourceDoc
+      ? commandInput.resolveInput(rawSourceDoc, commandInput.baseDirectory(args))
+      : null;
+    const appended = plan.append(args.project, payload, {
+      delivery: true,
+      sourceDoc,
+      prdPath: sourceDoc,
+      requirement: args.requirement ?? null,
+      strictStructure: true,
+    });
+    const deliveryDir = args.deliver_to || paths.deliveryDir();
+    if (deliveryDir !== null && deliveryDir !== undefined) {
+      const deliverables = await import('./deliverables.mjs');
+      appended.delivery = await deliverables.planReceipt(args.project, {
+        sourcePath: appended.delivery_excel || appended.excel,
+        requirement: args.requirement || appended.requirement || '',
+        force: Boolean(args.overwrite_delivery),
+        deliveryDir,
+      });
+    }
+    return [appended, 0];
+  }
   if (action === 'retest') {
     return [planExecution.retest(projects.getProject(args.project).id, {
       taskId: args.task_id ?? null,

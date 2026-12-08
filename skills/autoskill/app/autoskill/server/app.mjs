@@ -11,6 +11,9 @@ import * as browserDraft from '../browser-draft.mjs';
 import * as caseEditingMod from '../case-editing.mjs';
 import * as caseSubmission from '../case-submission.mjs';
 import * as contextServiceMod from '../context-service.mjs';
+import { evaluatePlaybookCoverage, synthesizePlaybooks } from '../control-playbooks.mjs';
+import * as pageScope from '../page-scope.mjs';
+import { buildDiscoveryScript } from '../recorder/dom-discover.mjs';
 import * as coverageMod from '../coverage.mjs';
 import * as hostBindings from '../host-bindings.mjs';
 import * as hostContextMod from '../host-context.mjs';
@@ -84,7 +87,7 @@ function readPackageVersion() {
       // Try next package manifest.
     }
   }
-  return '3.3.3';
+  return '3.3.4';
 }
 
 const __version__ = readPackageVersion();
@@ -425,6 +428,7 @@ function readBrowserMode(browserSession) {
 }
 
 function clearBrowserMode(browserSession) {
+  _discoveredPlaybooksCache.delete(browserSession);
   try { unlinkSync(browserModeFile(browserSession)); } catch { /* Ignore missing file. */ }
 }
 
@@ -1084,21 +1088,46 @@ async function readCurrentBrowserUrl(browserSession) {
   }
 }
 
-async function collectRawObserved(browserSession, projectId, result) {
+function resolveBoundTaskSession(hostSessionId, taskSessionId = '', browserSession = '', projectId = '') {
+  if (taskSessionId) return taskSessionId;
+  if (hostSessionId) {
+    try {
+      const listed = hostBindings.listBindings('dsh', hostSessionId);
+      const selId = listed.selection?.binding_id;
+      const bound = (listed.bindings?.items || []).find((b) => b.id === selId);
+      if (bound?.task_session_id) return bound.task_session_id;
+    } catch { /* ignore */ }
+  }
+  return browserSession || (projectId ? `task-${projectId}` : '');
+}
+
+async function collectRawObserved(browserSession, projectId, result, draftMeta = {}) {
   if (!projectId || !isRecord(result)) return;
   try {
     let pageUrl = typeof result.url === 'string' && result.url ? result.url : '';
     if (!pageUrl) pageUrl = (await readCurrentBrowserUrl(browserSession)) || '/';
-    if (isRecord(result.refs)) observedTestIds.recordObservedControls(projectId, pageUrl, result.refs);
+    const obsSession = resolveBoundTaskSession(
+      draftMeta?.hostSessionId || '',
+      draftMeta?.taskSessionId || '',
+      browserSession,
+      projectId,
+    );
     const out = await agent.callAsync(browserSession, ['eval', '--stdin'], {
       stdinText: observedTestIds.COLLECT_TESTIDS_JS,
       check: false,
       timeout: 2,
-    });
-    const raw = out?.result;
-    if (typeof raw === 'string' && raw.startsWith('[')) {
-      const ids = JSON.parse(raw);
-      if (Array.isArray(ids) && ids.length) observedTestIds.recordObservedTestIds(projectId, pageUrl, ids);
+    }).catch(() => null);
+    const { testids, globalNavNames } = observedTestIds.parseObservedEvalResult(out?.result);
+    if (isRecord(result.refs)) {
+      const taggedRefs = observedTestIds.tagGlobalNavRefs(result.refs, globalNavNames);
+      observedTestIds.recordObservedControls(projectId, pageUrl, taggedRefs, {
+        ...(obsSession ? { session: obsSession } : {}),
+      });
+    }
+    if (testids.length) {
+      observedTestIds.recordObservedTestIds(projectId, pageUrl, testids, {
+        ...(obsSession ? { session: obsSession } : {}),
+      });
     }
   } catch {
     // Passive DOM control/testid collection must never fail browser raw commands.
@@ -1383,8 +1412,9 @@ function resolveOrAutoBindProject({ projectId = '', hostSessionId = '', taskSess
   }
   if (!pid && /^https?:\/\//i.test(targetUrl)) {
     const matched = projects.sameSite(targetUrl);
-    if (matched?.id && exists(matched.id)) {
-      pid = matched.id;
+    const matchedId = typeof matched === 'string' ? matched : String(matched?.id || '');
+    if (matchedId && exists(matchedId)) {
+      pid = matchedId;
     } else {
       try {
         const u = new URL(targetUrl);
@@ -1428,19 +1458,177 @@ function resolveOrAutoBindProject({ projectId = '', hostSessionId = '', taskSess
   return pid;
 }
 
+function buildUnplannedRouteHint(routePath) {
+  return `检测到进入新子页(${routePath})：仅针对当前目标功能的纵向子页(配置页/详情页/发布页)，禁止直接退回列表！请先调 ["discover"] 扫全本页控件，再调 autoskill_task(operation="plan.append") 追加本页用例并继续往下测完闭环（严禁横向漫游其他无关一级菜单页面）`;
+}
+
+const _discoveredPlaybooksCache = new Map();
+
+function rememberDiscoveredPlaybooks(browserSession, routePath, playbooks) {
+  if (!browserSession || !Array.isArray(playbooks) || !playbooks.length) return;
+  if (_discoveredPlaybooksCache.size >= 128 && !_discoveredPlaybooksCache.has(browserSession)) {
+    _discoveredPlaybooksCache.delete(_discoveredPlaybooksCache.keys().next().value);
+  }
+  const byRoute = _discoveredPlaybooksCache.get(browserSession) || new Map();
+  const key = routePath || '/';
+  if (byRoute.size >= 32 && !byRoute.has(key)) {
+    byRoute.delete(byRoute.keys().next().value);
+  }
+  const existing = byRoute.get(key) || [];
+  const merged = new Map();
+  for (const pb of [...existing, ...playbooks]) {
+    if (pb?.id) merged.set(pb.id, pb);
+  }
+  byRoute.set(key, [...merged.values()]);
+  _discoveredPlaybooksCache.set(browserSession, byRoute);
+}
+
+function attachPlaybookHintToStepStatus(stepStatus, playbookAudit) {
+  if (!stepStatus || !playbookAudit || playbookAudit.ok || stepStatus.unplanned_route) return stepStatus;
+  const warnings = Array.isArray(playbookAudit.warnings) ? playbookAudit.warnings.slice(0, 2) : [];
+  if (!warnings.length) return stepStatus;
+  return {
+    ...stepStatus,
+    playbook_warnings: warnings,
+    required_next: `剧本深度提醒(${warnings.join('；')})；若属本页可测范围建议 plan.append 补齐维度，否则立即执行用例并 case.submit 冷启入库`,
+  };
+}
+
+function getDiscoveredPlaybooks(browserSession, allowedRoutes = null) {
+  const byRoute = browserSession ? _discoveredPlaybooksCache.get(browserSession) : null;
+  if (!byRoute) return [];
+  const routeSet = Array.isArray(allowedRoutes) && allowedRoutes.length > 0
+    ? new Set(allowedRoutes.map((r) => planMod.normalizeRoutePath(r) || '/'))
+    : null;
+  const merged = new Map();
+  for (const [routeKey, list] of byRoute.entries()) {
+    if (routeSet && !routeSet.has(routeKey)) continue;
+    for (const pb of list) {
+      if (pb?.id && !merged.has(pb.id)) merged.set(pb.id, pb);
+    }
+  }
+  return [...merged.values()];
+}
+
+function parseDiscoveryEvalResult(out) {
+  const raw = evalResult(out);
+  if (isRecord(raw)) return raw;
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (isRecord(parsed)) return parsed;
+    } catch { /* ignore malformed JSON */ }
+  }
+  return {};
+}
+
+async function rawBrowserDiscover(browserSession, timeout = 20, { projectId = '' } = {}) {
+  const scriptFnSrc = buildDiscoveryScript().toString();
+  const evalJs = `JSON.stringify((${scriptFnSrc})(document))`;
+  const baseOut = await agent.callAsync(browserSession, ['eval', '--stdin'], {
+    stdinText: evalJs,
+    check: true,
+    timeout: Math.min(timeout, 20),
+  });
+  const base = parseDiscoveryEvalResult(baseOut);
+  const baseKeys = new Set((base.visible_controls || []).map((c) => `${c.role}|${c.label}|${c.selector}`));
+  const hoverRevealed = [];
+  for (const box of (base.hover_containers || []).slice(0, 3)) {
+    if (!box?.selector || hoverRevealed.length >= 30) break;
+    try {
+      await agent.callAsync(browserSession, ['hover', toAgentSelector(box.selector)], { check: false, timeout: 5 });
+      await new Promise((r) => setTimeout(r, 180));
+      const afterOut = await agent.callAsync(browserSession, ['eval', '--stdin'], { stdinText: evalJs, check: false, timeout: 8 });
+      const after = parseDiscoveryEvalResult(afterOut);
+      for (const ctrl of after.visible_controls || []) {
+        const key = `${ctrl.role}|${ctrl.label}|${ctrl.selector}`;
+        if (!baseKeys.has(key)) {
+          baseKeys.add(key);
+          hoverRevealed.push({ container: box.label || box.selector, container_selector: box.selector, ...ctrl });
+          if (hoverRevealed.length >= 30) break;
+        }
+      }
+    } catch { /* non-fatal hover diff */ }
+  }
+  const assembled = {
+    url: base.url || '',
+    visible_controls: base.visible_controls || [],
+    hover_revealed: hoverRevealed,
+    hover_candidates: base.hover_candidates || [],
+    file_inputs: base.file_inputs || [],
+    tabs_and_menus: base.tabs_and_menus || [],
+    dialogs: base.dialogs || [],
+    iframes: base.iframes || [],
+  };
+  if (assembled.url) {
+    browserDraft.updateSnapshot(browserSession, { url: assembled.url, projectId });
+  }
+  const requiredPlaybooks = synthesizePlaybooks(assembled);
+  const routePath = planMod.normalizeRoutePath(assembled.url) || '/';
+  rememberDiscoveredPlaybooks(browserSession, routePath, requiredPlaybooks);
+  return {
+    ...assembled,
+    summary: {
+      visible_count: assembled.visible_controls.length,
+      global_nav_count: Number(base.global_nav_count ?? 0),
+      custom_clickable_count: assembled.visible_controls.filter((c) => c.source === 'custom_clickable').length,
+      hover_revealed_count: hoverRevealed.length,
+      hover_hint_count: assembled.hover_candidates.length,
+      file_input_count: assembled.file_inputs.length,
+      tabs_and_menus_count: assembled.tabs_and_menus.length,
+      dialog_count: assembled.dialogs.length,
+      iframe_count: assembled.iframes.length,
+      shadow_roots: Number(base.shadow_roots ?? 0),
+      playbook_count: requiredPlaybooks.length,
+    },
+    required_playbooks: requiredPlaybooks,
+  };
+}
+
 async function computeDshStepStatus(hostSessionId, projectId, browserSession) {
   if (!hostSessionId) return null;
   try {
     const ctx = await hostContextMod.read('dsh', hostSessionId);
     const sum = ctx?.summary || {};
+    const effectiveProjectId = projectId || ctx?.binding?.project_id || '';
+    const taskSessionId = ctx?.binding?.task_session_id || '';
+    const designCases = Number(sum.design_cases ?? 0);
+    let unplannedRoute = '';
+    if (effectiveProjectId && designCases > 0) {
+      let activeDraft = browserSession ? browserDraft.readDraft(browserSession) : null;
+      if (!activeDraft || (!activeDraft.last_url && !activeDraft.start_url)) {
+        activeDraft = browserDraft.findDraftForHostSession(hostSessionId, {
+          taskSessionId,
+          projectId: effectiveProjectId,
+        }) || activeDraft;
+      }
+      const currentUrl = activeDraft?.last_url || activeDraft?.start_url || '';
+      const currentPathname = planMod.normalizeRoutePath(currentUrl);
+      if (currentPathname) {
+        const planned = planMod.plannedRoutes(effectiveProjectId, { session: taskSessionId });
+        if (planned.length === 0) {
+          planMod.recordPlannedRoute(effectiveProjectId, currentPathname, { session: taskSessionId });
+        } else if (!planned.includes(currentPathname) && pageScope.isVerticalSubRoute(planned[0], currentUrl)) {
+          unplannedRoute = currentPathname;
+        }
+      }
+    }
     return {
-      project_id: projectId || ctx?.binding?.project_id || '',
-      design_cases: Number(sum.design_cases ?? 0),
+      project_id: effectiveProjectId,
+      design_cases: designCases,
       executed_cases: Number(sum.executed_cases ?? 0),
       published_cases: Number(sum.published_cases ?? 0),
       unverified_writes: Number(sum.unverified_writes ?? 0),
       gate: sum.gate || 'READ_ONLY',
+      can_stop: Boolean(sum.can_stop && !unplannedRoute),
       browser_open: browserSession ? agent.controllerPid(browserSession) !== null : false,
+      ...(unplannedRoute
+        ? {
+          unplanned_route: unplannedRoute,
+          unplanned_route_scope: 'vertical_subpage_only',
+          unplanned_route_hint: buildUnplannedRouteHint(unplannedRoute),
+        }
+        : {}),
     };
   } catch {
     return null;
@@ -1543,6 +1731,16 @@ async function executeBrowserRaw(body, request) {
       }
     }
 
+    if (args[0] === 'discover') {
+      try {
+        touchBrowserIdleTimer(browserSession);
+        const discovered = await rawBrowserDiscover(browserSession, timeout, { projectId: projectId || '' });
+        return { ok: true, data: discovered };
+      } catch (err) {
+        if (err instanceof agent.AgentError) return browserErrorResponse(err);
+        throw err;
+      }
+    }
     if (isInlineAssertCommand(args)) {
       return await executeRawInlineAssertion(browserSession, args, timeout, draftMeta);
     }
@@ -1642,7 +1840,7 @@ async function executeBrowserRaw(body, request) {
 
     if (args[0] === 'snapshot' && isRecord(result)) {
       const mergedRefs = browserDraft.updateRefs(browserSession, result, args, draftMeta);
-      await collectRawObserved(browserSession, projectId, { ...result, refs: mergedRefs });
+      await collectRawObserved(browserSession, projectId, { ...result, refs: mergedRefs }, draftMeta);
       if (typeof result.url === 'string' && /^https?:\/\//i.test(result.url)) {
         browserDraft.updateSnapshot(browserSession, { url: result.url, projectId: projectId || '' });
       }
@@ -1669,6 +1867,9 @@ async function executeBrowserRaw(body, request) {
         secretsList: prepared?.secretsList ?? null,
         ...draftMeta,
       });
+      if (isRecord(result) && typeof result.url === 'string' && /^https?:\/\//i.test(result.url)) {
+        browserDraft.updateSnapshot(browserSession, { url: result.url, projectId: projectId || '' });
+      }
     }
 
     if (args[0] === 'screenshot' && isRecord(result)) {
@@ -2119,9 +2320,17 @@ function registerDeletionRoutes(app) {
         consumedSteps: draft?.steps?.length ?? null,
         nextStartUrl: curUrl,
       });
+      if (curUrl) browserDraft.updateSnapshot(draftSession, { url: curUrl, projectId });
     }
     let stepStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession || '');
-    if (draftSession && stepStatus && stepStatus.design_cases > 0 && stepStatus.gate === 'VERIFIED' && stepStatus.published_cases >= stepStatus.design_cases) {
+    if (
+      draftSession
+      && stepStatus
+      && !stepStatus.unplanned_route
+      && stepStatus.design_cases > 0
+      && stepStatus.gate === 'VERIFIED'
+      && stepStatus.published_cases >= stepStatus.design_cases
+    ) {
       cancelBrowserIdleTimer(draftSession);
       await agent.callAsync(draftSession, ['close'], { check: false, timeout: 10 }).catch(() => {});
       clearBrowserMode(draftSession);
@@ -2130,30 +2339,31 @@ function registerDeletionRoutes(app) {
     return stepStatus ? { ...receipt, step_status: stepStatus } : receipt;
   });
 
-  app.post('/api/plans/write', { body: { required: true } }, async ({ request, body }) => {
+  const resolvePlanRequestScope = (request, body, opLabel) => {
     const isTrusted = request.headers.get('x-autoskill-bridge') === '1' || request.headers.get('x-autoskill-host') === 'dsh';
     if (!isTrusted || request.headers.get('origin')) {
       throw new HttpException(403, '只接受本地受信任宿主或命令行的计划写入请求');
     }
     const hostSessionId = identityHeader(request, 'x-autoskill-host-session') || '';
     const taskSessionId = identityHeader(request, 'x-autoskill-session') || '';
-    const foundDraft = browserDraft.findDraftForHostSession(hostSessionId, { taskSessionId });
+    const explicitBrowserSession = String(body.browser_session || '').trim();
+    const fallbackDraft = browserDraft.findDraftForHostSession(hostSessionId, { taskSessionId });
+    let foundDraft = explicitBrowserSession ? browserDraft.readDraft(explicitBrowserSession) : fallbackDraft;
+    if (foundDraft && !foundDraft.last_url && !foundDraft.start_url && fallbackDraft) {
+      foundDraft = fallbackDraft;
+    }
+    const browserSession = explicitBrowserSession || foundDraft?.session || '';
+    const draftUrl = foundDraft?.last_url || foundDraft?.start_url || '';
     const projectId = resolveOrAutoBindProject({
       projectId: String(body.project_id || ''),
       hostSessionId,
       taskSessionId,
-      browserSession: String(body.browser_session || foundDraft?.session || ''),
-      targetUrl: String(body.base_url || foundDraft?.start_url || ''),
+      browserSession,
+      targetUrl: String(body.base_url || draftUrl || ''),
     });
-    if (!projectId) throw new Error('plan.write 无法确定目标项目；请先用 autoskill_browser 打开被测网址或传入 project_id');
-
-    const designPayload = isRecord(body.plan) ? body.plan : {
-      features: body.features,
-      cases: body.cases,
-      ...(body.out_of_scope ? { out_of_scope: body.out_of_scope } : {}),
-    };
-    coverageMod.normalizeDesign(designPayload, { strictStructure: true });
-
+    if (!projectId) {
+      throw new Error(`${opLabel} 无法确定目标项目；请先用 autoskill_browser 打开被测网址或传入 project_id`);
+    }
     let effectiveSess = taskSessionId;
     if (!effectiveSess && hostSessionId) {
       try {
@@ -2163,15 +2373,81 @@ function registerDeletionRoutes(app) {
         if (bound?.task_session_id) effectiveSess = bound.task_session_id;
       } catch { /* ignore */ }
     }
-    if (!effectiveSess) effectiveSess = foundDraft?.session || `task-${projectId}`;
+    if (!effectiveSess) effectiveSess = browserSession || `task-${projectId}`;
+    const currentRoute = planMod.normalizeRoutePath(String(body.route || draftUrl || body.base_url || ''));
+    return { hostSessionId, projectId, browserSession, effectiveSess, currentRoute };
+  };
+
+  app.post('/api/plans/write', { body: { required: true } }, async ({ request, body }) => {
+    const { hostSessionId, projectId, browserSession, effectiveSess, currentRoute } = resolvePlanRequestScope(
+      request,
+      body,
+      'plan.write',
+    );
+    const designPayload = isRecord(body.plan) ? body.plan : {
+      features: body.features,
+      cases: body.cases,
+      ...(body.out_of_scope ? { out_of_scope: body.out_of_scope } : {}),
+      ...(body.visited_routes ? { visited_routes: body.visited_routes } : {}),
+      ...(body.route ? { route: body.route } : {}),
+    };
+    coverageMod.normalizeDesign(designPayload, { strictStructure: true });
 
     const written = await taskContext.withSession(effectiveSess, () => planMod.write(projectId, designPayload, {
       delivery: body.draft_markdown !== true,
       requirement: body.requirement ?? null,
       strictStructure: true,
+      ...(currentRoute ? { visitedRoutes: [currentRoute] } : {}),
     }));
-    const stepStatus = await computeDshStepStatus(hostSessionId, projectId, foundDraft?.session || '');
-    return stepStatus ? { ...written, project_id: projectId, step_status: stepStatus } : { ...written, project_id: projectId };
+    const activePlaybooks = getDiscoveredPlaybooks(browserSession, written?.visited_routes || null);
+    const playbookAudit = activePlaybooks.length > 0 ? evaluatePlaybookCoverage(designPayload, activePlaybooks) : null;
+    const stepStatus = attachPlaybookHintToStepStatus(
+      await computeDshStepStatus(hostSessionId, projectId, browserSession),
+      playbookAudit,
+    );
+    return {
+      ...written,
+      project_id: projectId,
+      ...(playbookAudit ? { playbook_audit: playbookAudit } : {}),
+      ...(stepStatus ? { step_status: stepStatus } : {}),
+    };
+  });
+
+  app.post('/api/plans/append', { body: { required: true } }, async ({ request, body }) => {
+    const { hostSessionId, projectId, browserSession, effectiveSess, currentRoute } = resolvePlanRequestScope(
+      request,
+      body,
+      'plan.append',
+    );
+    const deltaPayload = isRecord(body.plan) ? body.plan : {
+      ...(body.features !== undefined ? { features: body.features } : {}),
+      ...(body.cases !== undefined ? { cases: body.cases } : {}),
+      ...(body.out_of_scope !== undefined ? { out_of_scope: body.out_of_scope } : {}),
+      ...(body.visited_routes !== undefined ? { visited_routes: body.visited_routes } : {}),
+      ...(body.route !== undefined ? { route: body.route } : {}),
+    };
+
+    const appended = await taskContext.withSession(effectiveSess, () => planMod.append(projectId, deltaPayload, {
+      delivery: body.draft_markdown !== true,
+      requirement: body.requirement ?? null,
+      strictStructure: true,
+      ...(currentRoute ? { visitedRoutes: [currentRoute] } : {}),
+    }));
+    const activePlaybooks = getDiscoveredPlaybooks(browserSession, appended?.visited_routes || null);
+    const mergedDesign = activePlaybooks.length > 0
+      ? (await taskContext.withSession(effectiveSess, () => planMod.readSourceDesign(projectId))) || deltaPayload
+      : null;
+    const playbookAudit = activePlaybooks.length > 0 ? evaluatePlaybookCoverage(mergedDesign, activePlaybooks) : null;
+    const stepStatus = attachPlaybookHintToStepStatus(
+      await computeDshStepStatus(hostSessionId, projectId, browserSession),
+      playbookAudit,
+    );
+    return {
+      ...appended,
+      project_id: projectId,
+      ...(playbookAudit ? { playbook_audit: playbookAudit } : {}),
+      ...(stepStatus ? { step_status: stepStatus } : {}),
+    };
   });
 
   app.post('/api/cases/delete', {

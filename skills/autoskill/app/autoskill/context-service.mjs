@@ -7,6 +7,7 @@ import { isRecord } from './files.mjs';
 import * as inPageAsserter from './in-page-asserter.mjs';
 import * as knowledgeFiles from './knowledge.mjs';
 import { withProjectLock } from './locking.mjs';
+import * as pageScope from './page-scope.mjs';
 import * as paging from './paging.mjs';
 import * as projects from './projects.mjs';
 import * as ir from './replay/ir.mjs';
@@ -270,6 +271,7 @@ export function context(projectId, {
   allItems = false,
   prompt = '',
   prdPath = null,
+  targetUrl = '',
 } = {}) {
   const { meta, config, auth, pool } = withProjectLock(projectId, () => ({
     meta: projects.meta(projectId),
@@ -284,7 +286,27 @@ export function context(projectId, {
   }
   const missing = [...wanted].sort().filter((name) => secrets.getSecret(name) === null);
   const saved = sessions.summary(projectId);
-  const caseResult = casePage(projectId, pool, { limit, cursor, allItems });
+
+  const inferredScope = pageScope.inferTargetScope({ prompt, targetUrl });
+  const scopedExisting = pageScope.selectScopedExistingCases(pool, { prompt, targetUrl, auth });
+  const hasExplicitScope = Boolean(String(targetUrl || '').trim() || String(prompt || '').trim());
+  const effectivePool = (hasExplicitScope && !allItems)
+    ? [...scopedExisting.login_cases, ...scopedExisting.matched_page_cases]
+    : pool;
+  const caseResult = casePage(projectId, effectivePool, { limit, cursor, allItems });
+
+  const targetScope = {
+    mode: inferredScope.mode,
+    target_route: inferredScope.target_route,
+    module_hint: inferredScope.module_hint,
+    scope_fence_rule: inferredScope.scope_fence_rule,
+    shared_login_cases: scopedExisting.login_cases.map(caseSummary),
+    matched_page_cases: scopedExisting.matched_page_cases.map(caseSummary),
+    matched_page_cases_count: scopedExisting.matched_page_cases.length,
+    total_project_cases: scopedExisting.total_project_cases,
+    omitted_unrelated_cases: scopedExisting.omitted_unrelated_cases,
+  };
+
   const knowledgeResult = knowledge(projectId, {
     limit: knowledgeLimit,
     cursor: knowledgeCursor,
@@ -328,6 +350,7 @@ export function context(projectId, {
       saved_at: saved.saved_at,
       note: login ? '优先复用已有登录；人工认证后保留原会话继续' : '尚未定义登录方式',
     },
+    target_scope: targetScope,
     missing_secrets: missing,
     cases: caseResult.cases,
     knowledge: knowledgeResult.knowledge,
@@ -406,13 +429,24 @@ export function resolveContext(projectOrUrl, {
   allItems = false,
   prompt = '',
   prdPath = null,
+  targetUrl = '',
 } = {}) {
   const query = String(projectOrUrl ?? '').trim();
   const allProjects = projects.list_all();
   const [matchedId, matchedBy] = matchProject(query, allProjects);
   if (matchedId !== null) {
+    const resolvedTargetUrl = targetUrl || (matchedBy === 'url' ? query : '');
     return {
-      ...context(matchedId, { limit, cursor, knowledgeLimit, knowledgeCursor, allItems, prompt, prdPath }),
+      ...context(matchedId, {
+        limit,
+        cursor,
+        knowledgeLimit,
+        knowledgeCursor,
+        allItems,
+        prompt,
+        prdPath,
+        targetUrl: resolvedTargetUrl,
+      }),
       matched: true,
       matched_by: matchedBy,
     };

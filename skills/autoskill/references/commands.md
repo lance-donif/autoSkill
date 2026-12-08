@@ -4,7 +4,7 @@
 
 - `context` `<项目>` | `project` `list|create --name <名> [--url]|update|env|account`
 - `knowledge` `list|read|search|write <项目> [文件] [--file -]` | `secret` `list|set <名> <值>|delete`
-- `plan` `write <项目> --file -`（`{features,cases,out_of_scope}`）| `coverage|show [--strict]|link|mark|sync|retest`
+- `plan` `write|append <项目> --file -`（`{features,cases,out_of_scope}`，按子页增量追加用 `plan append`）| `coverage|show [--strict]|link|mark|sync|retest`
 - `case` `submit <项目> --file - [--plan|--update] [--wait]` | `cases` `<项目> [--kind ui|api]` | `delete` `case|run`
 - `qa` `start [--plan]|find|act|batch --file -|probe|verify --contains|finish --title <名> [--wait]`
 - `record` `start [--as-login|--no-login|--plan|--headed|--headless]|status|undo|cancel|stop --title <名> [--wait]`

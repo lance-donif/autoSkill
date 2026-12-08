@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Agent Studio · 智能体工作台</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body data-page="list">
+  <div class="portal-shell">
+    <aside class="global-sider" role="navigation" aria-label="企业门户全局菜单">
+      <div class="sider-brand">
+        企业智能门户
+        <span class="sider-subtitle">Enterprise AI Console</span>
+      </div>
+      <nav class="sider-menu" aria-label="主导航模块">
+        <button type="button" class="sider-item" data-module="overview">工作台概览</button>
+        <button type="button" class="sider-item active" data-module="agent-studio" aria-current="page">智能体管理</button>
+        <button type="button" class="sider-item" data-module="knowledge-hub">知识库中心</button>
+        <button type="button" class="sider-item" data-module="model-square">模型广场</button>
+        <button type="button" class="sider-item" data-module="workflow-market">工作流市场</button>
+        <button type="button" class="sider-item" data-module="billing-quota">账单与配额</button>
+        <button type="button" class="sider-item" data-module="org-members">组织与成员</button>
+        <button type="button" class="sider-item" data-module="audit-logs">审计日志</button>
+      </nav>
+    </aside>
+
+    <div class="portal-main">
+      <div id="module-workspace">
+        <header class="topbar">
+          <div class="topbar-left">
+            <h1 class="brand-title">Agent Studio · 智能体工作台</h1>
+            <span id="agent-total" class="muted"></span>
+          </div>
+          <div class="topbar-right">
+            <button type="button" id="open-create-modal" class="btn-primary">创建智能体</button>
+          </div>
+        </header>
+
+        <main class="container">
+          <section class="toolbar" aria-label="筛选与搜索工具栏">
+            <div class="version-tabs" id="version-filter-bar">
+              <div class="version-tab active" data-version="" style="cursor:pointer">全部</div>
+              <div class="version-tab" data-version="智能体V2.0" style="cursor:pointer">智能体V2.0</div>
+              <div class="version-tab" data-version="智能体V1.0" style="cursor:pointer">智能体V1.0</div>
+            </div>
+            <div class="search-box">
+              <input id="search-input" type="text" placeholder="按智能体名称搜索..." autocomplete="off" aria-label="按智能体名称搜索">
+              <button type="button" id="clear-search" class="btn-ghost">清除</button>
+            </div>
+          </section>
+
+          <div id="list-notice" class="notice-banner" role="status" hidden></div>
+          <section id="agent-list" class="agent-grid" aria-label="智能体卡片列表"></section>
+          <div id="empty-list" class="empty-state" hidden>暂无匹配的智能体，请调整筛选条件或新建智能体</div>
+        </main>
+      </div>
+
+      <div id="module-placeholder" class="container" hidden>
+        <section class="module-placeholder" role="status">
+          <h2 id="placeholder-module-title">非当前迭代模块</h2>
+          <p id="placeholder-module-desc">该模块非当前迭代范围，请切回「智能体管理」继续操作。</p>
+          <button type="button" id="return-agent-module" class="btn-outline">返回智能体管理</button>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <!-- Create Agent Dialog -->
+  <div id="create-modal" class="modal-backdrop" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="create-modal-title">
+      <h2 id="create-modal-title" class="modal-title">创建智能体</h2>
+      <form id="create-agent-form" novalidate>
+        <div class="field-group">
+          <span class="field-label">智能体版本</span>
+          <div class="modal-version-tabs" id="modal-version-tabs">
+            <div class="modal-version-tab active" data-version="智能体V2.0" style="cursor:pointer">智能体V2.0</div>
+            <div class="modal-version-tab" data-version="智能体V1.0" style="cursor:pointer">智能体V1.0</div>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label for="agent-name">智能体名称</label>
+          <input id="agent-name" name="name" type="text" placeholder="请输入智能体名称（必填，最长 32 字符）" autocomplete="off">
+        </div>
+
+        <div class="field-group">
+          <label for="agent-domain">所属业务域</label>
+          <select id="agent-domain" name="domain">
+            <option value="">请选择所属业务域</option>
+            <option value="科技创新域V2.0">科技创新域V2.0</option>
+            <option value="企业服务域">企业服务域</option>
+            <option value="智能制造域">智能制造域</option>
+          </select>
+        </div>
+
+        <div class="field-group">
+          <label for="agent-desc">智能体功能描述</label>
+          <textarea id="agent-desc" name="description" rows="3" placeholder="请输入智能体功能描述"></textarea>
+        </div>
+
+        <div class="field-group">
+          <span class="field-label">知识库文档附件</span>
+          <div class="upload-row">
+            <input type="file" id="knowledge-file" accept=".png,.jpg,.pdf,.txt" style="opacity:0;width:1px;height:1px">
+            <button type="button" id="upload-trigger" class="btn-outline">上传附件</button>
+            <span class="upload-hint">支持 .png / .jpg / .pdf / .txt，最大 2MB</span>
+          </div>
+          <p id="upload-error" class="field-error" role="alert" hidden></p>
+          <div id="file-preview" class="file-preview" hidden>
+            <span id="file-preview-name"></span>
+            <button type="button" id="remove-file" class="file-remove" aria-label="移除附件">×</button>
+          </div>
+        </div>
+
+        <p id="create-error" class="field-error" role="alert" hidden></p>
+
+        <div class="modal-actions">
+          <button type="button" id="cancel-create" class="btn-ghost">取消</button>
+          <button type="submit" id="confirm-create" class="btn-primary">确定</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Secondary Delete Confirmation Dialog -->
+  <div id="delete-modal" class="modal-backdrop" hidden>
+    <div class="modal-dialog modal-sm" role="dialog" aria-modal="true" aria-labelledby="delete-modal-title">
+      <h2 id="delete-modal-title" class="modal-title">删除确认</h2>
+      <p id="delete-modal-message">确定要删除该智能体吗？此操作不可撤销。</p>
+      <div class="modal-actions">
+        <button type="button" id="cancel-delete" class="btn-ghost">取消</button>
+        <button type="button" id="confirm-delete" class="btn-danger-solid">确认删除</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

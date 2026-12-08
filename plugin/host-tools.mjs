@@ -27,13 +27,17 @@ function formatStepStatusBar(value) {
   if (!sum || typeof sum !== 'object') return '';
   const proj = st?.project_id ?? value.identity?.project_id ?? value.data?.binding?.project_id ?? '未绑定';
   const design = Number(sum.design_cases ?? 0);
+  const executed = Number(sum.executed_cases ?? sum.published_cases ?? 0);
   const published = Number(sum.published_cases ?? 0);
   const writes = Number(sum.unverified_writes ?? value.draft_steps ?? 0);
   const browserOpen = st?.browser_open !== undefined ? (st.browser_open ? '开启' : '已关闭') : '就绪';
+  const hasRemainingPlanCases = executed < design || published < design || sum.gate === 'PENDING_VERIFY';
   const nextReq = st?.required_next
-    || (design === 0 ? '先探页(snapshot -c/discover)，随后必须调 autoskill_task(operation="plan.write") 生成14列Excel计划表'
-      : (writes > 0 ? '完成当前用例断言后立即调 autoskill_task(operation="case.submit") 冷启验真入库'
-        : (published < design ? '继续执行未测计划用例并逐条 case.submit 入库' : '全部已验真入库，核对报告交付；未要求清理时禁止删除已测数据')));
+    || (st?.unplanned_route
+      ? `检测到进入新子页(${st.unplanned_route})：仅针对当前目标功能的纵向子页(配置页/详情页/发布页)，禁止直接退回列表！请先调 ["discover"] 扫全本页控件，再调 autoskill_task(operation="plan.append") 追加本页用例并继续往下测完闭环（严禁横向漫游其他无关一级菜单页面）`
+      : (design === 0 ? '先探页(snapshot -c/discover)，随后必须调 autoskill_task(operation="plan.write") 生成14列Excel计划表'
+        : (writes > 0 ? '完成当前用例断言后立即调 autoskill_task(operation="case.submit") 冷启验真入库'
+          : (hasRemainingPlanCases ? '继续执行未测计划用例并逐条 case.submit 入库' : '全部已验真入库，核对报告交付；未要求清理时禁止删除已测数据'))));
   return `\n[步骤状态] 项目:${proj} | Excel计划:${design}条 | 用例库:${published}条 | 未入库写操作:${writes} | 浏览器:${browserOpen} | 下一步:${nextReq}`;
 }
 
@@ -115,7 +119,7 @@ export function toolDefinitions(service) {
     presentResult: (args, result) => presentation(args, result),
   }, {
     name: 'autoskill_task',
-    description: '生成14列Excel计划表与冷启验真入库（新 request_id 唯一，重试沿用）：先 {operation:"plan.write",request_id:"p1",payload:{features:[...],cases:[...],out_of_scope:[]}} 生成Excel；每测完一条调 {operation:"case.submit",request_id:"s1",payload:{title:"...",plan:"TC-..."}} 冷启回放入库。',
+    description: '生成或增量追加当次会话14列Excel计划表与冷启验真入库（新 request_id 唯一，重试沿用）：首屏探页后调 {operation:"plan.write",request_id:"p1",payload:{features:[...],cases:[...],out_of_scope:[]}} 生成Excel；进入当前目标功能的纵向子页面（配置页/详情页/发布弹窗）发现新功能时调 {operation:"plan.append",request_id:"p2",payload:{features:[...],cases:[...],out_of_scope:[]}} 增量追加当次会话用例（完整保留已入库绑定，不影响项目库其他历史模块用例，严禁横向漫游无关一级菜单）；每测完一条调 {operation:"case.submit",request_id:"s1",payload:{title:"...",plan:"TC-..."}} 冷启回放入库。',
     parameters: { type: 'object', properties: { operation: { type: 'string', enum: TASK_OPERATIONS }, binding_id: { type: 'string' },
       request_id: { type: 'string' }, payload: { type: 'object', additionalProperties: true } }, required: ['operation', 'request_id'], additionalProperties: false },
     output,

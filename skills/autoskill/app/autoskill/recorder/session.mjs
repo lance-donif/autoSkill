@@ -367,13 +367,18 @@ export function snapshot(rec, options = true) {
 function collectObservedTestIds(rec) {
   if (!rec?.project_id) return;
   const pageUrl = activeTabUrl(rec) || '/';
-  observedTestIds.recordObservedControls(rec.project_id, pageUrl, rec.refs);
+  let globalNavNames = new Set();
   try {
     const raw = agent.call(sessionName(), ['eval', '--stdin'], { stdinText: observedTestIds.COLLECT_TESTIDS_JS, check: false, timeout: 2 })?.result;
-    if (typeof raw !== 'string' || !raw.startsWith('[')) return;
-    const ids = JSON.parse(raw);
-    if (Array.isArray(ids) && ids.length) observedTestIds.recordObservedTestIds(rec.project_id, pageUrl, ids);
+    const parsed = observedTestIds.parseObservedEvalResult(raw);
+    globalNavNames = parsed.globalNavNames;
+    if (parsed.testids.length) observedTestIds.recordObservedTestIds(rec.project_id, pageUrl, parsed.testids);
   } catch { /* Passive testid collection must never interrupt snapshot. */ }
+  observedTestIds.recordObservedControls(
+    rec.project_id,
+    pageUrl,
+    observedTestIds.tagGlobalNavRefs(rec.refs, globalNavNames),
+  );
 }
 
 async function settledSnapshot(rec) {

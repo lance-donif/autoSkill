@@ -1,0 +1,547 @@
+// Target page scope inference, vertical sub-route fencing, and scoped regression case selection for thousand-page apps.
+
+export const SCOPE_MODE = 'single_page_deep_dive';
+
+export const SCOPE_FENCE_RULE = '仅深挖本次新增/修改的目标功能页面及其纵向子流程（弹窗/配置页/详情页/发布流转），复用项目共享登录态，严禁横向点击全局导航栏漫游其他无关功能页面';
+
+const URL_IN_TEXT_RE = /https?:\/\/[^\s)`"'>，。；！？]+/i;
+const HASH_ROUTE_IN_TEXT_RE = /#\/[A-Za-z][A-Za-z0-9_./?-]*/;
+const PATH_ROUTE_IN_TEXT_RE = /(?:^|[\s:`"'（(])(\/[A-Za-z][A-Za-z0-9_-]*(?:\/[A-Za-z0-9_.-]+)*)/;
+
+const CONTAINER_SEGMENTS = new Set([
+  'app',
+  'apps',
+  'console',
+  'portal',
+  'admin',
+  'manage',
+  'web',
+  'ui',
+  'v1',
+  'v2',
+  'v3',
+  'page',
+  'pages',
+  'view',
+  'views',
+]);
+
+const COLLECTION_LEAF_SEGMENTS = new Set([
+  'index',
+  'list',
+  'overview',
+  'home',
+  'main',
+]);
+
+const DOWNSTREAM_ACTIONS = new Set([
+  'config',
+  'configure',
+  'configuration',
+  'edit',
+  'editor',
+  'detail',
+  'details',
+  'publish',
+  'release',
+  'preview',
+  'wizard',
+  'step',
+  'steps',
+  'create',
+  'new',
+  'add',
+  'setup',
+  'debug',
+  'version',
+  'versions',
+]);
+
+const DOWNSTREAM_STEP_RE = /^(?:step|wizard)[-_]?\d+$/i;
+const ENTITY_ID_SEGMENT_RE = /^(?:\d+|[0-9a-f]{8}-[0-9a-f-]{27}|[a-z]{1,6}_[a-z0-9]{4,})$/i;
+const ENTITY_PARAM_KEY_RE = /^(?:id|[a-z0-9_]*?(?:_id|Id))$/;
+
+const GENERIC_KEYWORDS = new Set([
+  '测试',
+  '用例',
+  '页面',
+  '功能',
+  '模块',
+  '系统',
+  '管理',
+  '列表',
+  '新建',
+  '新增',
+  '修改',
+  '编辑',
+  '删除',
+  '详情',
+  '配置',
+  '设置',
+  '查看',
+  '查询',
+  '搜索',
+  '保存',
+  '提交',
+  '发布',
+  '验证',
+  '校验',
+  '正常',
+  '异常',
+  '回归',
+  '本次',
+  '迭代',
+  '深挖',
+  '开发',
+  '优化',
+  '重构',
+  '平台',
+  '中心',
+  'test',
+  'tests',
+  'testing',
+  'case',
+  'cases',
+  'page',
+  'pages',
+  'module',
+  'modules',
+  'feature',
+  'features',
+  'system',
+  'manage',
+  'management',
+  'list',
+  'create',
+  'new',
+  'add',
+  'update',
+  'edit',
+  'delete',
+  'detail',
+  'details',
+  'config',
+  'settings',
+  'view',
+  'search',
+  'save',
+  'submit',
+  'publish',
+  'verify',
+  'check',
+]);
+
+function cleanRoutePath(rawPath) {
+  const trimmed = String(rawPath || '').trim();
+  if (!trimmed) return '';
+  const withSlash = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  const collapsed = withSlash.replace(/\/{2,}/g, '/');
+  if (collapsed.length > 1 && collapsed.endsWith('/')) {
+    return collapsed.replace(/\/+$/, '');
+  }
+  return collapsed;
+}
+
+function appendQueryParams(target, queryText) {
+  if (!queryText) return;
+  const params = new URLSearchParams(queryText);
+  for (const [key, value] of params.entries()) {
+    if (key && String(value).trim()) target.set(key, String(value).trim());
+  }
+}
+
+export function parseScopeUrl(rawUrlOrRoute) {
+  const raw = String(rawUrlOrRoute || '').trim();
+  const params = new URLSearchParams();
+  if (!raw) {
+    return { origin: '', route: '', baseRoute: '', segments: [], featureSegment: '', params };
+  }
+
+  let origin = '';
+  let routePart = '';
+
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      const parsed = new URL(raw);
+      origin = parsed.origin.toLowerCase();
+      appendQueryParams(params, parsed.search.slice(1));
+      if (parsed.hash?.startsWith('#/')) {
+        const hashBody = parsed.hash.slice(1);
+        const qIdx = hashBody.indexOf('?');
+        routePart = qIdx === -1 ? hashBody : hashBody.slice(0, qIdx);
+        if (qIdx !== -1) appendQueryParams(params, hashBody.slice(qIdx + 1));
+      } else {
+        routePart = parsed.pathname || '/';
+      }
+    } catch {
+      routePart = raw.split('?')[0];
+    }
+  } else {
+    let body = raw;
+    if (body.startsWith('/#/')) body = body.slice(2);
+    else if (body.startsWith('#/')) body = body.slice(1);
+    else if (body.startsWith('#')) body = body.slice(1);
+    const hashIdx = body.indexOf('#/');
+    if (hashIdx !== -1) {
+      const beforeHash = body.slice(0, hashIdx);
+      const qBefore = beforeHash.indexOf('?');
+      if (qBefore !== -1) appendQueryParams(params, beforeHash.slice(qBefore + 1));
+      body = body.slice(hashIdx + 1);
+    }
+    const qIdx = body.indexOf('?');
+    routePart = qIdx === -1 ? body : body.slice(0, qIdx);
+    if (qIdx !== -1) appendQueryParams(params, body.slice(qIdx + 1));
+  }
+
+  const route = cleanRoutePath(routePart);
+  const segments = route ? route.split('/').filter(Boolean) : [];
+  let baseSegments = [...segments];
+  if (baseSegments.length >= 2 && COLLECTION_LEAF_SEGMENTS.has(baseSegments.at(-1).toLowerCase())) {
+    baseSegments = baseSegments.slice(0, -1);
+  }
+  const baseRoute = baseSegments.length ? `/${baseSegments.join('/')}` : route;
+  const featureSegment = pickFeatureSegment(baseSegments);
+
+  return { origin, route, baseRoute, segments, featureSegment, params };
+}
+
+export function normalizeRoute(rawUrlOrRoute) {
+  return parseScopeUrl(rawUrlOrRoute).route;
+}
+
+function singularize(word) {
+  const lower = String(word || '').toLowerCase();
+  if (lower.length <= 3) return lower;
+  if (lower.endsWith('ies') && lower.length > 4) return `${lower.slice(0, -3)}y`;
+  if (lower.endsWith('ses') || lower.endsWith('xes') || lower.endsWith('zes')) return lower.slice(0, -2);
+  if (lower.endsWith('s') && !lower.endsWith('ss') && !lower.endsWith('us') && !lower.endsWith('is')) {
+    return lower.slice(0, -1);
+  }
+  return lower;
+}
+
+function isDownstreamActionToken(token) {
+  const lower = String(token || '').trim().toLowerCase().replace(/\.(?:html?|jsp|php|aspx?)$/i, '');
+  if (!lower) return false;
+  return DOWNSTREAM_ACTIONS.has(lower) || DOWNSTREAM_STEP_RE.test(lower);
+}
+
+function pickFeatureSegment(segments) {
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    const seg = segments[i];
+    const lower = seg.toLowerCase();
+    if (ENTITY_ID_SEGMENT_RE.test(seg)) continue;
+    if (isDownstreamActionToken(lower)) continue;
+    if (COLLECTION_LEAF_SEGMENTS.has(lower)) continue;
+    if (i === 0 && segments.length > 1 && CONTAINER_SEGMENTS.has(lower)) continue;
+    return seg;
+  }
+  return segments.at(-1) || '';
+}
+
+function extractRouteFromPrompt(prompt) {
+  const text = String(prompt || '');
+  if (!text) return '';
+  const urlMatch = URL_IN_TEXT_RE.exec(text);
+  if (urlMatch) {
+    const parsed = parseScopeUrl(urlMatch[0]);
+    if (parsed.route && parsed.route !== '/') return parsed.route;
+  }
+  const hashMatch = HASH_ROUTE_IN_TEXT_RE.exec(text);
+  if (hashMatch) {
+    const parsed = parseScopeUrl(hashMatch[0]);
+    if (parsed.route && parsed.route !== '/') return parsed.route;
+  }
+  const pathMatch = PATH_ROUTE_IN_TEXT_RE.exec(text);
+  if (pathMatch?.[1]) {
+    const parsed = parseScopeUrl(pathMatch[1]);
+    if (parsed.route && parsed.route !== '/') return parsed.route;
+  }
+  return '';
+}
+
+function extractModuleHintFromPrompt(prompt) {
+  const stripped = String(prompt || '')
+    .replace(URL_IN_TEXT_RE, ' ')
+    .replace(HASH_ROUTE_IN_TEXT_RE, ' ')
+    .replace(PATH_ROUTE_IN_TEXT_RE, ' ')
+    .trim();
+  if (!stripped) return '';
+
+  const bracketed = /[【「『“"']([^】」』”"'\s]{2,24})[】」』”"']/.exec(stripped);
+  if (bracketed?.[1] && !GENERIC_KEYWORDS.has(bracketed[1].toLowerCase())) {
+    return bracketed[1].trim();
+  }
+
+  const cleanedPrefix = stripped.replace(
+    /^(?:本次迭代|本次|本期|仅|只|针对|请|帮我|帮忙)*(?:新增|新建|修改|优化|重构|测试|验证|回归|深挖)+\s*/,
+    '',
+  );
+
+  const cjkModuleMatch = /([A-Za-z0-9_-]*[\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff-]{1,18}?)(?:功能页面|功能模块|管理页面|列表页面|配置页面|详情页面|页面|模块|工作台)/.exec(
+    cleanedPrefix,
+  );
+  if (cjkModuleMatch?.[1]) {
+    const candidate = cjkModuleMatch[1]
+      .replace(/^(?:新增|新建|修改|优化|重构|测试|验证|回归|深挖)+/, '')
+      .trim();
+    if (candidate.length >= 2 && !GENERIC_KEYWORDS.has(candidate.toLowerCase())) {
+      return candidate;
+    }
+  }
+
+  const engModuleMatch = /\b([A-Za-z][A-Za-z0-9_-]{2,24})\s+(?:page|module|feature|view|workspace|studio)\b/i.exec(
+    cleanedPrefix,
+  );
+  if (engModuleMatch?.[1] && !GENERIC_KEYWORDS.has(engModuleMatch[1].toLowerCase())) {
+    return engModuleMatch[1];
+  }
+
+  const tokens = extractDomainKeywords(cleanedPrefix);
+  return tokens[0] || '';
+}
+
+function extractDomainKeywords(text) {
+  const clean = String(text || '')
+    .replace(URL_IN_TEXT_RE, ' ')
+    .replace(HASH_ROUTE_IN_TEXT_RE, ' ')
+    .replace(PATH_ROUTE_IN_TEXT_RE, ' ');
+  const results = [];
+  const seen = new Set();
+
+  for (const match of clean.matchAll(/[A-Za-z][A-Za-z0-9_-]{1,24}|[\u4e00-\u9fff]{2,16}[0-9]{0,6}/g)) {
+    let token = match[0].trim();
+    if (/[\u4e00-\u9fff]/.test(token)) {
+      token = token
+        .replace(/^(?:本次迭代|本次|本期|针对|新增|新建|修改|优化|重构|测试|验证|回归|深挖)+/, '')
+        .replace(/(?:功能页面|功能模块|页面|模块|功能|测试|用例)(?:的.*)?$/, '');
+      if (token.includes('的')) {
+        const parts = token.split('的').filter(Boolean);
+        token = parts[0] || '';
+      }
+    }
+    const lower = token.toLowerCase();
+    if (token.length < 2 || GENERIC_KEYWORDS.has(lower) || seen.has(lower)) continue;
+    seen.add(lower);
+    results.push(token);
+  }
+  return results;
+}
+
+export function inferTargetScope({ prompt = '', targetUrl = '' } = {}) {
+  const fromUrl = parseScopeUrl(targetUrl);
+  const promptRoute = extractRouteFromPrompt(prompt);
+  const targetRoute = (fromUrl.route && fromUrl.route !== '/')
+    ? fromUrl.route
+    : (promptRoute || fromUrl.route || '');
+
+  const routeInfo = parseScopeUrl(targetRoute);
+  const promptHint = extractModuleHintFromPrompt(prompt);
+  const moduleHint = promptHint || routeInfo.featureSegment || '';
+
+  return {
+    mode: SCOPE_MODE,
+    target_route: targetRoute,
+    module_hint: moduleHint,
+    scope_fence_rule: SCOPE_FENCE_RULE,
+  };
+}
+
+function hasEntityDrilldownParam(params) {
+  for (const [key, value] of params.entries()) {
+    if (ENTITY_PARAM_KEY_RE.test(key) && String(value || '').trim()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function matchesStemWithDownstreamAction(entryFeature, candidateSegments) {
+  if (!entryFeature) return false;
+  const featureLower = entryFeature.toLowerCase();
+  const stem = singularize(featureLower);
+  if (!stem || stem.length < 2) return false;
+
+  let sawStem = false;
+  let sawDownstream = false;
+
+  for (const seg of candidateSegments) {
+    const lower = seg.toLowerCase();
+    if (lower === featureLower || lower === stem) {
+      sawStem = true;
+      continue;
+    }
+    if (isDownstreamActionToken(lower) || ENTITY_ID_SEGMENT_RE.test(seg)) {
+      sawDownstream = true;
+      continue;
+    }
+    for (const prefix of [featureLower, stem]) {
+      if (lower.startsWith(`${prefix}-`) || lower.startsWith(`${prefix}_`)) {
+        const rest = lower.slice(prefix.length + 1);
+        if (isDownstreamActionToken(rest)) {
+          sawStem = true;
+          sawDownstream = true;
+        }
+      }
+    }
+  }
+
+  return sawStem && sawDownstream;
+}
+
+export function isVerticalSubRoute(entryUrlOrRoute, candidateUrlOrRoute) {
+  const entry = parseScopeUrl(entryUrlOrRoute);
+  const cand = parseScopeUrl(candidateUrlOrRoute);
+  if (!entry.route || !cand.route) return false;
+  if (entry.origin && cand.origin && entry.origin !== cand.origin) return false;
+  if (entry.route === '/' || entry.route === '/index.html') {
+    if (cand.route === '/' || cand.route === '/index.html') return true;
+    if (hasEntityDrilldownParam(cand.params)) return true;
+    return cand.segments.length > 0
+      && cand.segments.every((seg) => isDownstreamActionToken(seg) || ENTITY_ID_SEGMENT_RE.test(seg));
+  }
+
+  // 1. Exact target route or direct nested sub-path under the target route (or its list-stripped base).
+  if (cand.route === entry.route || cand.route.startsWith(`${entry.route}/`)) return true;
+  if (entry.baseRoute && entry.baseRoute !== '/' && (
+    cand.route === entry.baseRoute || cand.route.startsWith(`${entry.baseRoute}/`)
+  )) {
+    return true;
+  }
+
+  // 2. Entity-linked drill-down query parameters such as ?id=... or ?appId=...
+  if (hasEntityDrilldownParam(cand.params)) return true;
+
+  // 3. Downstream vertical action routes sharing the feature stem or parent workspace namespace.
+  if (matchesStemWithDownstreamAction(entry.featureSegment, cand.segments)) return true;
+
+  if (entry.segments.length >= 2 && cand.segments.length >= 2) {
+    const entryParent = entry.segments.slice(0, -1).join('/').toLowerCase();
+    const candPrefix = cand.segments.slice(0, entry.segments.length - 1).join('/').toLowerCase();
+    if (entryParent && entryParent === candPrefix) {
+      const tail = cand.segments.slice(entry.segments.length - 1);
+      if (tail.length > 0 && tail.every((seg) => isDownstreamActionToken(seg) || ENTITY_ID_SEGMENT_RE.test(seg))) {
+        return true;
+      }
+    }
+  }
+
+  if (cand.segments.length > 0 && cand.segments.every((seg) => isDownstreamActionToken(seg) || ENTITY_ID_SEGMENT_RE.test(seg))) {
+    return true;
+  }
+
+  return false;
+}
+
+function extractCaseStartUrl(item) {
+  if (!item || typeof item !== 'object') return '';
+  const auto = item.extensions?.automation;
+  if (typeof auto?.start_url === 'string' && auto.start_url.trim()) return auto.start_url.trim();
+  if (typeof item.start_url === 'string' && item.start_url.trim()) return item.start_url.trim();
+  if (typeof auto?.request?.path === 'string' && auto.request.path.trim()) return auto.request.path.trim();
+  return '';
+}
+
+function buildSearchTerms(scope, prompt) {
+  const terms = [];
+  const seen = new Set();
+  const addTerm = (raw) => {
+    const val = String(raw || '').trim();
+    const lower = val.toLowerCase();
+    if (val.length < 2 || GENERIC_KEYWORDS.has(lower) || CONTAINER_SEGMENTS.has(lower) || seen.has(lower)) return;
+    seen.add(lower);
+    terms.push(lower);
+  };
+
+  addTerm(scope.module_hint);
+  const routeInfo = parseScopeUrl(scope.target_route);
+  addTerm(routeInfo.featureSegment);
+  const singular = singularize(routeInfo.featureSegment);
+  if (singular.length >= 3) addTerm(singular);
+  for (const kw of extractDomainKeywords(prompt)) addTerm(kw);
+  return terms;
+}
+
+function matchesTermInText(term, textLower) {
+  if (!term || !textLower) return false;
+  const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const lead = /^[a-z0-9]/i.test(term) ? '(?:^|[^a-z0-9])' : '';
+  const tail = /[a-z0-9]$/i.test(term) ? '(?:$|[^a-z0-9])' : '';
+  if (lead || tail) {
+    return new RegExp(`${lead}${escaped}${tail}`, 'i').test(textLower);
+  }
+  return textLower.includes(term);
+}
+
+export function selectScopedExistingCases(allCases, { prompt = '', targetUrl = '', auth = {} } = {}) {
+  const pool = Array.isArray(allCases) ? allCases : [];
+  const loginIdSet = new Set(
+    [auth?.ui_case, auth?.api_case]
+      .map((id) => String(id || '').trim())
+      .filter(Boolean),
+  );
+
+  const loginCases = [];
+  const remainingCases = [];
+  for (const item of pool) {
+    if (!item || typeof item !== 'object') continue;
+    if (loginIdSet.has(String(item.id || '').trim())) {
+      loginCases.push(item);
+    } else {
+      remainingCases.push(item);
+    }
+  }
+
+  const scope = inferTargetScope({ prompt, targetUrl });
+  const hasSpecificRoute = Boolean(scope.target_route && scope.target_route !== '/');
+  const terms = buildSearchTerms(scope, prompt);
+
+  if (!hasSpecificRoute && terms.length === 0) {
+    return {
+      login_cases: loginCases,
+      matched_page_cases: [],
+      total_project_cases: pool.length,
+      omitted_unrelated_cases: Math.max(0, pool.length - loginCases.length),
+    };
+  }
+
+  const hintLower = String(scope.module_hint || '').trim().toLowerCase();
+  const matchedPageCases = [];
+
+  for (const item of remainingCases) {
+    const caseUrl = extractCaseStartUrl(item);
+    const caseRoute = normalizeRoute(caseUrl);
+
+    if (hasSpecificRoute && caseUrl) {
+      if (caseRoute === scope.target_route || isVerticalSubRoute(scope.target_route, caseUrl)) {
+        matchedPageCases.push(item);
+        continue;
+      }
+      // If the case explicitly targets a different non-root page route, only match if its module explicitly matches module_hint.
+      if (caseRoute && caseRoute !== '/') {
+        const modLower = String(item.module || '').trim().toLowerCase();
+        if (hintLower && modLower && matchesTermInText(hintLower, modLower)) {
+          matchedPageCases.push(item);
+        }
+        continue;
+      }
+    }
+
+    const haystack = [
+      item.module || '',
+      item.title || '',
+      ...(Array.isArray(item.requirement_ids) ? item.requirement_ids : []),
+    ].join(' ').toLowerCase();
+
+    if (terms.some((term) => matchesTermInText(term, haystack))) {
+      matchedPageCases.push(item);
+    }
+  }
+
+  return {
+    login_cases: loginCases,
+    matched_page_cases: matchedPageCases,
+    total_project_cases: pool.length,
+    omitted_unrelated_cases: Math.max(0, pool.length - loginCases.length - matchedPageCases.length),
+  };
+}

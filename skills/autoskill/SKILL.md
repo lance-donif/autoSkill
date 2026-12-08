@@ -6,11 +6,11 @@ description: 离线测试闭环：读记忆、三级建 14 列用例、浏览器
 # autoSkill
 
 固定 `--session` 单窗口，临时覆盖不改写保存的窗口偏好；密码与凭据全程明文录制回放（可选 `secret`），禁手写脚本绕过入库。
-DSH 原生 `autoskill_browser` 每步返回实时状态（未建 Excel 表超步数或未入库堆叠均会物理硬拦截），建表直接调 `autoskill_task(operation="plan.write", ...)`，验真入库调 `autoskill_task(operation="case.submit", ...)`（全量闭环后自动关闭浏览器）。
+DSH 原生 `autoskill_browser` 每步返回实时状态（未建 Excel 表超步数或未入库堆叠均物理硬拦截）：首层建表调 `autoskill_task(operation="plan.write", ...)`，跳入配置/详情/发布等新子页时先 `["discover"]` 再调 `autoskill_task(operation="plan.append", ...)` 增量补齐用例，每测完一条调 `case.submit` 冷启入库（全量闭环后自动关窗）。
 
 ## 主工作流
 
-1. `autoskill context` 读记忆与用例（返回 `dag_plan` 与 `report_track`）；探页先用 `snapshot -c` 与 `browser discover`（自动扫自定义点击、卡片/行 Hover 悬停按钮、更多菜单、文件上传、弹窗与 iframe），再按「入口 → 子页 → 功能 → 用例」覆盖正常、异常、状态变化，以及有明确规则的有效／无效等价类和边界。通用业务对象须跑完**全生命周期闭环**（向上游按需造数、次级分类默认复用；创建提交后若进入配置/编排/详情页，严禁直接退回列表，必须继续走完保存、发布/上架、启用/停用等全部已定义状态）；无权限/无入口/无支付时平滑降级为当前可测范围，默认不清理测试数据。
+1. `autoskill context` 读记忆与靶向范围（`target_scope` 隔离千页系统无关模块与全局菜单，复用共享登录，严禁横向漫游非目标菜单）；对目标页及各层纵向子页先跑 `snapshot -c` 与 `discover`（获取自定义点击、卡片 Hover 按钮、隐藏上传框及 `required_playbooks` 必测清单），按「入口 → 子页 → 功能 → 用例」覆盖正常、异常、状态变化，以及有明确规则的有效／无效等价类和边界（上传须拆格式/空或超限/移除多维用例）。创建后若进配置/发布页严禁退回列表，须用 `plan.append` 追加子页用例并走完保存、发布/启用、停用/下架全状态闭环；受阻平滑降级，未要求清理时严禁回删主流程测试数据。
 2. `plan write` 传 `{features,cases,out_of_scope}`（支持 `covers:[...]` 实现 1 用例 = N 场景闭环覆盖且保持 Excel `C` 列原名、`M` 列留痕，可选 `--prd <文档>` 开启 Track-A 公式提取核对，无 PRD 时自动走 Track-B 页内自洽/分页防截断校验；唯一字段用 `{{timestamp}}` / `{{random}}`），按返回的 `dag_plan`、`report_track` 处理 `coverage_warnings` 后立即实测。
 3. 已知定位用 `qa batch`；变体用 `autoskill case submit <项目> --file - --wait` 冷启入库；未知页走 `qa start/find/act/probe/verify/finish --wait`。
 4. 失败后继续不依赖该失败的功能；核对未执行、需重验或证据缺口，有可继续的项目就返回实测。
