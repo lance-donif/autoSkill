@@ -5,6 +5,7 @@ import { chmodSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, 
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import * as browserDraft from './browser-draft.mjs';
 import * as casePlans from './case-plans.mjs';
+import * as commandInput from './command-input.mjs';
 import * as coverage from './coverage.mjs';
 import * as dependencyGraph from './dependency-graph.mjs';
 import * as inPageAsserter from './in-page-asserter.mjs';
@@ -520,7 +521,7 @@ function buildDagAndReportTrack({ rawInput = null, effectiveSourceDoc = null, cl
     if (isFile(resolvedDoc)) {
       const lower = resolvedDoc.toLowerCase();
       if (['.md', '.markdown', '.txt', '.json'].some((ext) => lower.endsWith(ext))) {
-        prdContent = readFileSync(resolvedDoc, 'utf8').replace(/^\uFEFF/, '');
+        prdContent = commandInput.readTextAuto(resolvedDoc);
       }
     }
   }
@@ -710,7 +711,7 @@ function writeInternal(projectId, file, { delivery = true, sourceDoc = null, prd
     rawInput = file;
   } else {
     try {
-      rawInput = JSON.parse(readFileSync(String(file), 'utf8').replace(/^\uFEFF/, ''));
+      rawInput = JSON.parse(commandInput.readTextAuto(String(file)));
     } catch (error) {
       throw new Error(`读不了用例文件 ${file}：${error.message}`);
     }

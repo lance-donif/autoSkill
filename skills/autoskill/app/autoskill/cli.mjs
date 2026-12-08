@@ -57,7 +57,7 @@ const BATCH_EXAMPLE = '；最小合法样例：[{"action":"fill","target":"@e2",
 
 function readAllStdin() {
   try {
-    return readFileSync(0, 'utf8').replace(/^\uFEFF/, '');
+    return commandInput.decodeTextBuffer(readFileSync(0));
   } catch {
     return '';
   }
@@ -483,7 +483,7 @@ async function dispatchKnowledge(args) {
   if (args.action === 'write') {
     const content = args.file === '-'
       ? readAllStdin()
-      : readFileSync(commandInput.resolveInput(args.file, commandInput.baseDirectory(args)), 'utf8').replace(/^\uFEFF/, '');
+      : commandInput.readTextAuto(commandInput.resolveInput(args.file, commandInput.baseDirectory(args)));
     const path = String(args.path).replace(/^knowledge\//, '');
     let revision = args.revision ?? null;
     if (revision === null && isFile(knowledgeFiles.filePath(args.project, path))) {

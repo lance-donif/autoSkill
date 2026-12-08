@@ -212,17 +212,29 @@ export class HostAdapter {
   }
 
   start() {
+    let failures = 0;
+    const maxBackoff = Math.max(this.interval, 30000);
+    const schedule = (ms) => {
+      this.timer = setTimeout(tick, ms);
+      this.timer?.unref?.();
+    };
     const tick = async () => {
-      try { await this.poll(); }
-      catch (error) {
-        if (!this.stopped) {
-          emitRuntimeLog(this.workspace, 'warn', 'poll.failed', { err: String(error) });
+      try {
+        await this.poll();
+        failures = 0;
+      } catch (error) {
+        failures = Math.min(failures + 1, 6);
+        if (!this.stopped && (failures <= 2 || failures === 6)) {
+          emitRuntimeLog(this.workspace, 'warn', 'poll.failed', { err: String(error), meta: { failures } });
           this.logger?.warn?.(`autoSkill 宿主投递服务：${String(error)}`);
         }
       }
-      if (!this.stopped) this.timer = setTimeout(tick, this.interval);
+      if (!this.stopped) {
+        const nextDelay = failures > 0 ? Math.min(maxBackoff, this.interval * (2 ** (failures - 1))) : this.interval;
+        schedule(nextDelay);
+      }
     };
-    this.timer = setTimeout(tick, 0);
+    schedule(0);
     return () => {
       this.stopped = true;
       clearTimeout(this.timer);

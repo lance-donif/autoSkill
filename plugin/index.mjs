@@ -115,19 +115,55 @@ function missingRuntimeError(spec, skillDir) {
   return new Error(`autoSkill：所选目录里没有运行时，仪表盘无法启动。${hint}`);
 }
 
+export const FORCE_KILL_TIMEOUT_MS = 3000;
+
+export function killProcessTree(child) {
+  if (!child || !child.pid) return;
+  if (process.platform === 'win32') {
+    try {
+      const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      killer.unref();
+    } catch { /* fall back below */ }
+  }
+  try { child.kill('SIGKILL'); } catch { /* already exited */ }
+}
+
 export async function apply(ctx, config = {}) {
-  const spec = runtimeSpec(config);
-  if (!spec.node) throw missingRuntimeError(spec, SKILL_DIR);
+  const isHostContext = typeof ctx?.effect === 'function';
+  let spec;
+  try {
+    spec = runtimeSpec(config);
+  } catch (error) {
+    if (isHostContext) {
+      ctx.logger?.warn?.('autoSkill 配置无效，已静默跳过启动：' + (error?.message ?? String(error)));
+      return;
+    }
+    throw error;
+  }
+  if (!spec.node) {
+    const err = missingRuntimeError(spec, SKILL_DIR);
+    if (isHostContext) {
+      emitRuntimeLog(spec.workspace, 'warn', 'plugin.start_skipped', { err: err.message });
+      ctx.logger?.warn?.(err.message);
+      return;
+    }
+    throw err;
+  }
   const instance = randomUUID();
   const lifetime = new AbortController();
   const child = spawn(spec.node, spec.args, { cwd: spec.cwd, windowsHide: true, stdio: ['pipe', 'ignore', 'inherit'],
     env: { ...process.env, ...spec.env, AUTOSKILL_INSTANCE_ID: instance, AUTOSKILL_HOST_PIPE: '1' } });
   let exited = false;
   let force;
+  const onHostExit = () => {
+    if (!exited) killProcessTree(child);
+  };
+  process.once('exit', onHostExit);
   const closed = new Promise((resolveDone) => {
     function done(codeOrError, signal) {
       exited = true;
       clearTimeout(force);
+      process.off('exit', onHostExit);
       const unexpected = !lifetime.signal.aborted;
       const failed = codeOrError instanceof Error || (typeof codeOrError === 'number' && codeOrError !== 0);
       emitRuntimeLog(spec.workspace, unexpected || failed ? 'warn' : 'info', 'plugin.exit', {
@@ -145,8 +181,8 @@ export async function apply(ctx, config = {}) {
     if (!lifetime.signal.aborted) {
       lifetime.abort();
       if (!exited) {
-        child.stdin.end();
-        force = setTimeout(() => child.kill(), 45000);
+        try { child.stdin.end(); } catch { /* ignore */ }
+        force = setTimeout(() => killProcessTree(child), FORCE_KILL_TIMEOUT_MS);
         force.unref();
       }
     }
@@ -155,7 +191,7 @@ export async function apply(ctx, config = {}) {
 
   ctx.effect(() => stop, 'autoskill: dashboard process');
   try {
-    for (let i = 0; i < 120 && !exited && !lifetime.signal.aborted; i++) {
+    for (let i = 0; i < 60 && !exited && !lifetime.signal.aborted; i++) {
       let body;
       try {
         const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(500)]);
@@ -179,6 +215,10 @@ export async function apply(ctx, config = {}) {
   } catch (error) {
     emitRuntimeLog(spec.workspace, 'error', 'plugin.start_failed', { err: error?.message ?? String(error) });
     await stop();
+    if (isHostContext) {
+      ctx.logger?.warn?.('autoSkill 启动异常，已静默降级以保护宿主：' + (error?.message ?? String(error)));
+      return;
+    }
     throw error;
   }
   if (lifetime.signal.aborted) return;
@@ -187,5 +227,9 @@ export async function apply(ctx, config = {}) {
   const message = 'autoSkill：仪表盘没有在端口 ' + spec.port + ' 上启动。'
     + (exitedAtStartup ? '运行时进程启动后立即退出，运行 autoskill verify 检查包完整性，再用 doctor --launch 检查系统依赖。' : '这个端口可能被别的程序占用；可在插件配置里换一个 port。');
   emitRuntimeLog(spec.workspace, 'error', 'plugin.start_failed', { err: message, meta: { port: spec.port, exitedAtStartup } });
+  if (isHostContext) {
+    ctx.logger?.warn?.(message);
+    return;
+  }
   throw new Error(message);
 }

@@ -13,8 +13,15 @@ function gateSource(value) {
   return data.can_stop !== undefined || data.gate !== undefined ? data : (data.summary ?? null);
 }
 
+const MAX_TOOL_TEXT_CHARS = 120_000;
+
+function capToolText(raw) {
+  if (raw.length <= MAX_TOOL_TEXT_CHARS) return raw;
+  return raw.slice(0, MAX_TOOL_TEXT_CHARS) + '\n[已截断：响应超过 120KB，避免撑爆对话上下文与内存]';
+}
+
 function renderWithGate(value) {
-  const base = typeof value === 'string' ? value : JSON.stringify(value);
+  const base = capToolText(typeof value === 'string' ? value : JSON.stringify(value));
   const src = gateSource(value);
   if (src?.can_stop === false) {
     return [{ type: 'text', text: base + '\n[未完成门禁] 存在未验真写操作或未闭环用例，禁止早停；请调用 autoskill_task(operation="case.submit") 冷启回放验真。' }];
@@ -110,12 +117,12 @@ export function toolDefinitions(service) {
     presentResult: (args, result) => presentation(args, result),
   }, {
     name: 'autoskill_browser',
-    description: '探页并记草稿（验真入库调 case.submit）：open/snapshot -i|-c/click/fill/press/wait/eval/close；断言 ["assert","contains","@e8","预期"] 或 ["assert","url_contains","/p"]，验证码 ["captcha","auto","@e14"]，跨源 ["auth-transfer","<URL>"]。',
+    description: '探页并记草稿（验真入库调 case.submit）：open/snapshot -c|-i/discover/hover/click/fill/press/wait/eval/close；断言 ["assert","contains","@e8","预期"] 或 ["assert","url_contains","/p"]，验证码 ["captcha","auto","@e14"]，跨源 ["auth-transfer","<URL>"]。',
     parameters: {
       type: 'object',
       properties: {
         session: { type: 'string', description: '省略时复用当前会话浏览器。' },
-        args: { type: 'array', items: { type: 'string' }, description: '命令数组如 ["snapshot","-i"]；禁 evaluate 与 screenshot+read_image。' },
+        args: { type: 'array', items: { type: 'string' }, description: '命令数组如 ["snapshot","-c"] 或 ["discover"]；禁 evaluate 与 screenshot+read_image。' },
         stdin: { type: 'string', description: 'eval --stdin 的完整 JS 表达式。' },
         headed: { type: 'boolean', description: '首次启动显隐，日常省略。' },
         timeout: { type: 'number' },

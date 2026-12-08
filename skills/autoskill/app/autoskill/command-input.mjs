@@ -4,6 +4,49 @@ import { canonicalPath, isInside, isRecord, sha256 } from './files.mjs';
 import { expandHome } from './paths.mjs';
 
 const UTF8 = new TextDecoder('utf-8', { fatal: true });
+const UTF16LE = new TextDecoder('utf-16le');
+const UTF16BE = new TextDecoder('utf-16be');
+const GB18030 = new TextDecoder('gb18030');
+
+function looksLikeUtf16LeNoBom(buf) {
+  if (buf.length < 4 || buf.length % 2 !== 0) return false;
+  const sample = Math.min(buf.length, 256);
+  let oddZeros = 0;
+  let evenNonZeros = 0;
+  for (let i = 0; i < sample; i += 2) {
+    if (buf[i] !== 0) evenNonZeros += 1;
+    if (buf[i + 1] === 0) oddZeros += 1;
+  }
+  const pairs = sample / 2;
+  return evenNonZeros >= pairs * 0.6 && oddZeros >= pairs * 0.4;
+}
+
+export function decodeTextBuffer(raw) {
+  if (typeof raw === 'string') return raw.replace(/^\uFEFF+/, '');
+  const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw || '');
+  if (!buf.length) return '';
+  if (buf.length >= 2 && buf[0] === 0xFF && buf[1] === 0xFE) {
+    return UTF16LE.decode(buf.subarray(2)).replace(/^\uFEFF+/, '');
+  }
+  if (buf.length >= 2 && buf[0] === 0xFE && buf[1] === 0xFF) {
+    return UTF16BE.decode(buf.subarray(2)).replace(/^\uFEFF+/, '');
+  }
+  if (buf.length >= 3 && buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF) {
+    return UTF8.decode(buf.subarray(3)).replace(/^\uFEFF+/, '');
+  }
+  if (looksLikeUtf16LeNoBom(buf)) {
+    return UTF16LE.decode(buf).replace(/^\uFEFF+/, '');
+  }
+  try {
+    return UTF8.decode(buf).replace(/^\uFEFF+/, '');
+  } catch {
+    return GB18030.decode(buf).replace(/^\uFEFF+/, '');
+  }
+}
+
+export function readTextAuto(filePath) {
+  return decodeTextBuffer(readFileSync(filePath));
+}
 const BASE64 = /^[+/_a-zA-Z0-9-]*={0,2}$/;
 
 export function decodeBase64(value) {
@@ -54,8 +97,8 @@ export function resolveInput(value, base = baseDirectory(), env = process.env) {
 }
 
 export function readInput(file, args, stdin, env = process.env) {
-  const raw = file === '-' ? stdin() : readFileSync(resolveInput(file, baseDirectory(args, env), env), 'utf8');
-  return raw.replace(/^\uFEFF+/, '');
+  const raw = file === '-' ? stdin() : readFileSync(resolveInput(file, baseDirectory(args, env), env));
+  return decodeTextBuffer(raw);
 }
 
 export function readJsonInput(file, args, stdin, env = process.env) {

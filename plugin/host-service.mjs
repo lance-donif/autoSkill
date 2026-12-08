@@ -64,12 +64,17 @@ function transportError(error, fallback, signal) {
   return wrapped;
 }
 
+const MAX_BODY_CHARS = 2_000_000;
+
 async function readBody(response) {
   if (typeof response.text === 'function') {
     const raw = await response.text();
     if (!raw.trim()) return { parsed: null, text: '' };
+    if (raw.length > MAX_BODY_CHARS) {
+      throw problem('payload_too_large', `autoSkill 响应体过大（${raw.length} 字符，上限 ${MAX_BODY_CHARS}），已拦截以防内存溢出`);
+    }
     try { return { parsed: JSON.parse(raw), text: raw }; }
-    catch { return { parsed: null, text: raw.trim() }; }
+    catch { return { parsed: null, text: raw.trim().slice(0, 4096) }; }
   }
   return { parsed: await response.json(), text: '' };
 }

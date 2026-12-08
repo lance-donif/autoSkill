@@ -590,7 +590,17 @@ async function buildCandidateCase(projectId, payload, {
   batchAuth = null, loadedPlan = null, planMod = null, planExecMod = null, runnerMod = null, root = workspace(),
 }) {
   const info = projects.get(projectId, { root });
-  const config = projects.config(projectId, root);
+  let config = projects.config(projectId, root);
+  if (kind === 'ui' && !config.base_url) {
+    const candidateStart = String(payload.start_url || payload.automation?.start_url || '').trim();
+    if (/^https?:\/\//i.test(candidateStart)) {
+      try {
+        const inferredOrigin = new URL(candidateStart).origin;
+        projects.updateProject(projectId, { base_url: inferredOrigin }, root);
+        config = projects.config(projectId, root);
+      } catch { /* non-fatal */ }
+    }
+  }
   const auth = { ...projects.auth(projectId, root), ...(batchAuth || {}) };
   let current = null;
   let caseId;

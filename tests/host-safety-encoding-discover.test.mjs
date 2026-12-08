@@ -1,0 +1,169 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { apply as applyPlugin, FORCE_KILL_TIMEOUT_MS } from '../plugin/index.mjs';
+import { HostService } from '../plugin/host-service.mjs';
+import { toolDefinitions } from '../plugin/host-tools.mjs';
+import * as commandInput from '../skills/autoskill/app/autoskill/command-input.mjs';
+import { buildBoundedDag, inferTargetPageRole } from '../skills/autoskill/app/autoskill/dependency-graph.mjs';
+import { discoverPageControls } from '../skills/autoskill/app/autoskill/recorder/dom-discover.mjs';
+
+// --- P0: Host Safety & Anti-OOM ---
+
+test('P0: plugin force-kill timeout is <= 5s and Cordis host context degrades without throwing on invalid port', async () => {
+  assert.ok(FORCE_KILL_TIMEOUT_MS <= 5000, `expected <= 5000ms, got ${FORCE_KILL_TIMEOUT_MS}`);
+  const warnings = [];
+  const hostCtx = {
+    effect() {},
+    logger: { warn: (msg) => warnings.push(msg) },
+  };
+  await assert.doesNotReject(() => applyPlugin(hostCtx, { port: 1 }));
+  assert.ok(warnings.some((w) => w.includes('静默跳过')), `expected warn log, got ${JSON.stringify(warnings)}`);
+});
+
+test('P0: HostService rejects oversized payloads (>2MB) to prevent host OOM', async () => {
+  const huge = 'x'.repeat(2_000_050);
+  const service = new HostService(
+    { origin: 'http://127.0.0.1:8787', workspace: tmpdir() },
+    {
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        text: async () => huge,
+      }),
+    },
+  );
+  await assert.rejects(() => service.request('/api/status'), /响应体过大/);
+});
+
+test('P0: toolDefinitions render caps oversized output (>120KB) to protect chat context and memory', () => {
+  const defs = toolDefinitions({});
+  const browserTool = defs.find((d) => d.name === 'autoskill_browser');
+  const hugePayload = { ok: true, data: { snapshot: 'A'.repeat(150_000) } };
+  const rendered = browserTool.output.render({}, hugePayload);
+  assert.equal(rendered.length, 1);
+  assert.ok(rendered[0].text.includes('已截断：响应超过 120KB'));
+  assert.ok(rendered[0].text.length < 121_000);
+});
+
+// --- P1: Windows Multi-Encoding Chinese Auto-Decoding ---
+
+test('P1: decodeTextBuffer and readTextAuto decode UTF-8, UTF-8 BOM, UTF-16LE/BE, and GBK Chinese JSON', () => {
+  const sample = JSON.stringify({ title: '创建智能体测试计划', cases: [{ name: '配置与发布' }] });
+
+  // 1. UTF-8 plain & BOM
+  assert.deepEqual(JSON.parse(commandInput.decodeTextBuffer(Buffer.from(sample, 'utf8'))), JSON.parse(sample));
+  const utf8Bom = Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from(sample, 'utf8')]);
+  assert.deepEqual(JSON.parse(commandInput.decodeTextBuffer(utf8Bom)), JSON.parse(sample));
+
+  // 2. UTF-16LE with BOM (Windows PowerShell Out-File / > default)
+  const utf16leBom = Buffer.concat([Buffer.from([0xFF, 0xFE]), Buffer.from(sample, 'utf16le')]);
+  assert.deepEqual(JSON.parse(commandInput.decodeTextBuffer(utf16leBom)), JSON.parse(sample));
+
+  // 3. UTF-16LE without BOM
+  const utf16leNoBom = Buffer.from(sample, 'utf16le');
+  assert.deepEqual(JSON.parse(commandInput.decodeTextBuffer(utf16leNoBom)), JSON.parse(sample));
+
+  // 4. UTF-16BE with BOM
+  const leBytes = Buffer.from(sample, 'utf16le');
+  const beBytes = Buffer.alloc(leBytes.length);
+  for (let i = 0; i < leBytes.length; i += 2) {
+    beBytes[i] = leBytes[i + 1];
+    beBytes[i + 1] = leBytes[i];
+  }
+  const utf16beBom = Buffer.concat([Buffer.from([0xFE, 0xFF]), beBytes]);
+  assert.deepEqual(JSON.parse(commandInput.decodeTextBuffer(utf16beBom)), JSON.parse(sample));
+
+  // 5. GBK / CP936 (Windows PowerShell Set-Content / cmd echo > default)
+  // "中文" in GBK is 0xD6 0xD0 0xCE 0xC4
+  const gbkJson = Buffer.concat([
+    Buffer.from('{"name":"', 'ascii'),
+    Buffer.from([0xD6, 0xD0, 0xCE, 0xC4]),
+    Buffer.from('"}', 'ascii'),
+  ]);
+  const dir = mkdtempSync(join(tmpdir(), 'autoskill-enc-'));
+  try {
+    const file = join(dir, 'plan-gbk.json');
+    writeFileSync(file, gbkJson);
+    assert.deepEqual(JSON.parse(commandInput.readTextAuto(file)), { name: '中文' });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// --- P2: Playwright-grade Control & Hover Discovery ---
+
+test('P2: discoverPageControls detects hover-revealed card actions and summarizes all control categories', async () => {
+  let hovered = false;
+  const movedCoords = [];
+  const attached = {
+    page: {
+      mouse: {
+        move: async (x, y) => {
+          movedCoords.push([x, y]);
+          hovered = x === 120 && y === 80;
+        },
+      },
+      waitForTimeout: async () => {},
+    },
+    evaluate: async () => ({
+      url: 'https://app.test/agents',
+      visible_controls: [
+        { tag: 'button', role: 'button', label: '创建智能体', selector: '#create-btn', source: 'semantic', in_shadow: false },
+        { tag: 'div', role: 'div', label: '自定义筛选', selector: '.filter-pill', source: 'custom_clickable', in_shadow: false },
+        ...(hovered
+          ? [
+            { tag: 'button', role: 'button', label: '发布', selector: '.card-1 .publish-btn', source: 'semantic', in_shadow: false },
+            { tag: 'span', role: 'span', label: '下架', selector: '.card-1 .unpublish-btn', source: 'custom_clickable', in_shadow: false },
+          ]
+          : []),
+      ],
+      hover_candidates: [{ tag: 'button', role: 'button', label: '发布', selector: '.card-1 .publish-btn' }],
+      hover_containers: [{ selector: '.card-1', x: 120, y: 80, label: '客服智能体卡片' }],
+      file_inputs: [{ accept: '.png,.pdf', multiple: true, selector: 'input[type="file"]', in_shadow: false }],
+      tabs_and_menus: [{ role: 'tab', label: '智能体V2.0', selector: '.tab-v2' }],
+      dialogs: [],
+      iframes: [{ src: '/embed/preview', name: 'preview', title: '预览', selector: 'iframe' }],
+      shadow_roots: 1,
+    }),
+  };
+
+  const result = await discoverPageControls(attached);
+  assert.equal(result.summary.visible_count, 2);
+  assert.equal(result.summary.custom_clickable_count, 1);
+  assert.equal(result.summary.hover_revealed_count, 2);
+  assert.equal(result.summary.file_input_count, 1);
+  assert.equal(result.summary.iframe_count, 1);
+  assert.equal(result.summary.shadow_roots, 1);
+  assert.deepEqual(result.hover_revealed.map((c) => c.label), ['发布', '下架']);
+  assert.deepEqual(movedCoords[0], [120, 80]);
+});
+
+// --- P3: Universal Entity Lifecycle Closed-Loop ---
+
+test('P3: dependency-graph recognizes universal entity_lifecycle for agents, products, workflows, and tickets', () => {
+  assert.equal(inferTargetPageRole('测试创建智能体并完成配置和发布'), 'entity_lifecycle');
+  assert.equal(inferTargetPageRole('测试创建商品并完成上架下架全流程'), 'entity_lifecycle');
+  assert.equal(inferTargetPageRole('测试订单页'), 'order_page');
+  assert.equal(inferTargetPageRole('测试财务报表'), 'report_page');
+
+  const dag = buildBoundedDag({
+    targetPage: 'entity_lifecycle',
+    prompt: '测试创建智能体全流程',
+  });
+  assert.equal(dag.lifecycle_policy.continue_into_config_page, true);
+  assert.equal(dag.lifecycle_policy.cover_all_defined_states, true);
+  assert.equal(dag.lifecycle_policy.discover_hidden_and_hover_controls, true);
+  const ids = dag.nodes.map((n) => n.id);
+  assert.deepEqual(ids, [
+    'N1_discover_controls',
+    'N2_create_entity',
+    'N3_configure_and_save',
+    'N4_publish_or_enable',
+    'N5_state_transitions_and_list_verify',
+  ]);
+  const configNode = dag.nodes.find((n) => n.id === 'N3_configure_and_save');
+  assert.equal(configNode.do_not_exit_after_create, true);
+});

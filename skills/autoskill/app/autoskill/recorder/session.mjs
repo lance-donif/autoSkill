@@ -12,6 +12,7 @@ import { withProjectLock } from '../locking.mjs';
 import * as observedTestIds from '../observed-testids.mjs';
 import * as paths from '../paths.mjs';
 import * as projects from '../projects.mjs';
+import { discoverPageControls } from './dom-discover.mjs';
 import * as ir from '../replay/ir.mjs';
 import { PlaywrightDriver } from '../replay/playwright-driver.mjs';
 import { Tabs } from '../replay/tabs.mjs';
@@ -1575,6 +1576,7 @@ async function runRecordedCommand(rec, args, config, { batch = false, includeSna
   if (rec.approved_entry && command !== 'open') checkPageScope(rec, activeTabUrl(rec) || new PageProbe().url());
   if (!batch && command === 'links') return after(rec, await recordingLinks(rec, rest, { baseUrl: config.base_url ?? '' }));
   if (!batch && command === 'probe') return after(rec, await probePage(rec, rest));
+  if (!batch && command === 'discover') return after(rec, await AttachedPage.open(sessionName(), rec, (attached) => discoverPageControls(attached)));
   if (command === 'tab') return await tabCommand(rec, rest);
   if (command === 'frame' || command === 'shadow' || command === 'context') return await contextCommand(rec, command, rest);
   if (command === 'snapshot') {

@@ -22,6 +22,7 @@ node scripts/check-rules.mjs --strict-iteration --git --full
 # 4. 常用单项验证
 npm run verify:node24                                        # Node 24 核心冒烟
 npm run verify:cli-matrix                                    # 全量 69 条 CLI 命令全局参数位置与解析矩阵
+node --test tests/host-safety-encoding-discover.test.mjs     # 宿主安全防OOM、Windows多编码、全量控件Hover探测与通用生命周期单测
 npm test                                                     # 全量回归测试（tests/*.test.mjs）
 npm run lint:landmines                                       # Oxlint 规则检查
 node scripts/code-review.mjs check                           # 10 条仓库/接口/UI/Mock/防假落地安全审查规则

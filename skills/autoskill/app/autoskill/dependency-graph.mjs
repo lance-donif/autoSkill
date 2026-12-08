@@ -9,6 +9,7 @@ const STATEFUL_HINT_RE = /(?:订单|商品|下单|购物车|审批|工单|状态
 const REPORT_PAGE_ROLE_RE = /(?:报表|统计|看板|汇总|图表|report|dashboard|analytics)/i;
 const ORDER_FLOW_ROLE_RE = /(?:订单|下单|结算|发货|退款|购物车|order|checkout)/i;
 const ORDER_PAGE_ROLE_RE = /(?:订单|order)/i;
+const ENTITY_LIFECYCLE_RE = /(?:创建|新建|新增|发布|上架|下架|启用|停用|配置|编排|智能体|应用|工作流|商品|工单|审批|活动|表单|任务|生命周期|全流程|完整流程)/i;
 const STANDALONE_ASSIGN_RE = /(?<![<>!=])=(?![=>])/;
 const METRIC_NAME_RE = /^[\p{sc=Han}A-Za-z][\p{sc=Han}A-Za-z0-9_\s（）()-]{0,48}$/u;
 
@@ -82,6 +83,9 @@ export function inferTargetPageRole(promptOrRequirement = '', projectMeta = null
   }
   if (ORDER_PAGE_ROLE_RE.test(text)) {
     return 'order_page';
+  }
+  if (ENTITY_LIFECYCLE_RE.test(text)) {
+    return 'entity_lifecycle';
   }
   return 'general_page';
 }
@@ -259,6 +263,42 @@ export function buildBoundedDag({
         status: 'active',
       });
     }
+  } else if (capabilities.includes('stateful_flow') && targetPage === 'entity_lifecycle') {
+    nodes.push(
+      {
+        id: 'N1_discover_controls',
+        page_role: 'discover_controls',
+        mode: 'full_dom_and_hover_scan',
+        status: 'active',
+      },
+      {
+        id: 'N2_create_entity',
+        page_role: 'create_entity',
+        category_strategy: needsNewCategory ? 'create_if_requested' : 'reuse_existing',
+        depends_on: ['N1_discover_controls'],
+        status: 'active',
+      },
+      {
+        id: 'N3_configure_and_save',
+        page_role: 'configure_entity',
+        depends_on: ['N2_create_entity'],
+        do_not_exit_after_create: true,
+        status: 'active',
+      },
+      {
+        id: 'N4_publish_or_enable',
+        page_role: 'publish_or_enable',
+        depends_on: ['N3_configure_and_save'],
+        status: 'active',
+      },
+      {
+        id: 'N5_state_transitions_and_list_verify',
+        page_role: 'state_transitions_verify',
+        depends_on: ['N4_publish_or_enable'],
+        mode: 'full_lifecycle_closed_loop',
+        status: 'active',
+      },
+    );
   } else {
     nodes.push({
       id: 'N1_target_page',
@@ -281,6 +321,11 @@ export function buildBoundedDag({
     nodes,
     degraded: degradationNotes.length > 0,
     degradation_notes: degradationNotes,
+    lifecycle_policy: {
+      continue_into_config_page: true,
+      cover_all_defined_states: true,
+      discover_hidden_and_hover_controls: true,
+    },
     out_of_scope: outOfScope,
   };
 }
