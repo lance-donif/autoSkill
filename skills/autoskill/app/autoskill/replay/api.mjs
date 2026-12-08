@@ -589,7 +589,7 @@ function mergeCookies(client, url, sent) {
   const jar = client.jar.getCookieStringSync(url);
   if (!jar) return;
   const values = new Map();
-  for (const text of [jar, headers[name]]) {
+  for (const text of [headers[name], jar]) {
     for (const pair of String(text).split(';')) {
       const idx = pair.indexOf('=');
       if (idx === -1) continue;

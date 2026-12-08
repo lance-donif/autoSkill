@@ -432,6 +432,12 @@ async function parseSpec(rec, token, rich = false, { fetchBox = true, browserSes
     if (['testid', 'text', 'label', 'placeholder', 'xpath', 'css'].includes(kind) && value) return { locator: { by: kind, value } };
     if (ROLE_SHORTHANDS.has(kind) && value) return { locator: { by: 'role', role: kind, name: value } };
     if (kind === 'role' && value) {
+      const bracket = /^([A-Za-z][A-Za-z0-9_-]*)\s*\[\s*name\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\]]*?))(?:\s+[is])?\s*\](?:\[.*\])?$/i.exec(value.trim());
+      if (bracket) {
+        const role = bracket[1].trim();
+        const name = (bracket[2] ?? bracket[3] ?? bracket[4] ?? '').trim() || null;
+        return { locator: { by: 'role', role, name } };
+      }
       const colonIdx = value.indexOf(':');
       const role = colonIdx === -1 ? value : value.slice(0, colonIdx);
       const name = colonIdx === -1 ? null : (value.slice(colonIdx + 1) || null);
@@ -443,6 +449,8 @@ async function parseSpec(rec, token, rich = false, { fetchBox = true, browserSes
       return { locator: { by: 'text', value: trimmedToken } };
     }
   }
+  const trimmedRaw = String(token || '').trim();
+  if (trimmedRaw.startsWith('//') || trimmedRaw.startsWith('.//')) return { locator: { by: 'xpath', value: trimmedRaw } };
   return { locator: { by: 'css', value: token } };
 }
 

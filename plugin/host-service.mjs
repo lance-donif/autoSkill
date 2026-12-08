@@ -14,6 +14,19 @@ function capMap(map, key, value) {
   map.set(key, value);
 }
 
+function syncBrowserContextOnBinding(map, id, operation, data, payload, context) {
+  if (!operation.startsWith('binding.')) return;
+  const selId = data?.selection?.binding_id ?? payload.binding_id;
+  const matched = selId ? (context?.bindings?.items ?? []).find((b) => b.id === selId) : null;
+  const nextProj = data?.binding?.project_id ?? matched?.project_id ?? payload.project_id;
+  if (typeof nextProj === 'string' && nextProj.trim()) {
+    const clean = nextProj.trim();
+    capMap(map, id, { projectId: clean, project_id: clean, explicitProject: false });
+    return;
+  }
+  map.delete(id);
+}
+
 export function enrichCaseSubmitPayload(payload, savedBrowser) {
   if (!savedBrowser) return payload;
   const next = { ...payload };
@@ -196,7 +209,10 @@ export class HostService {
     const context = await this.context(agent, { ...query, binding_id: args.binding_id ?? query.binding_id }, signal);
     const identity = identityOf(hostSessionId(agent), context.binding, query);
     if (args.resource === 'context') return envelope('context', null, identity, context);
-    const route = readRoute(args.resource, query, context.binding);
+    const effectiveQuery = args.resource === 'report' && !query.report_id && !context.binding?.report_id && context.reports?.[0]?.report_id
+      ? { ...query, report_id: context.reports[0].report_id }
+      : query;
+    const route = readRoute(args.resource, effectiveQuery, context.binding);
     let data;
     if (args.resource === 'run') {
       data = await this.readRun(identity, query, signal);
@@ -261,6 +277,7 @@ export class HostService {
         ? Math.round((Math.min(300, Number(enriched.wait_seconds ?? 180)) + 60) * 1000)
         : undefined;
       const data = await this.request(route.path, { body: route.body, signal, identity, bindingToken: payload.binding_token, ...(reqTimeoutMs ? { timeoutMs: reqTimeoutMs } : {}) });
+      syncBrowserContextOnBinding(this.browserContext, id, args.operation, data, payload, context);
       const result = envelope(args.operation, args.request_id, identity, data);
       await this.journal.save(id, args.request_id, { ...journal, result });
       return result;

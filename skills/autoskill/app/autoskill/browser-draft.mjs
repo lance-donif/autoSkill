@@ -69,6 +69,7 @@ function parseExplicitTarget(text) {
       if (loc) return { locators: [loc] };
     }
   }
+  if (text.startsWith('//') || text.startsWith('.//')) return { locators: [{ by: 'xpath', value: text }] };
   return { locators: [{ by: 'css', value: text }] };
 }
 const ALWAYS_WRITE_OPS = new Set(['fill', 'type', 'select', 'check', 'uncheck', 'upload', 'captcha', 'dialog']);
@@ -103,9 +104,27 @@ function hydrateDraft(session, data = null) {
     context: Array.isArray(rec.context) ? [...rec.context] : [],
     secrets: Array.isArray(rec.secrets) ? [...rec.secrets] : [],
     write_ops: Number.isInteger(rec.write_ops) && rec.write_ops > 0 ? rec.write_ops : 0,
+    login_draft: isRecord(rec.login_draft) && Array.isArray(rec.login_draft.steps) && rec.login_draft.steps.length > 0
+      ? {
+        start_url: typeof rec.login_draft.start_url === 'string' ? rec.login_draft.start_url : '',
+        landed_url: typeof rec.login_draft.landed_url === 'string' ? rec.login_draft.landed_url : '',
+        steps: [...rec.login_draft.steps],
+      }
+      : null,
     blocker,
     updated_at: typeof rec.updated_at === 'string' ? rec.updated_at : '',
   };
+}
+
+function looksLikeLoginDraft(draft) {
+  if (!draft || !Array.isArray(draft.steps) || draft.steps.length === 0) return false;
+  if (/login|signin|sign-in|auth|passport|sso/i.test(String(draft.start_url || ''))) return true;
+  return draft.steps.some((step) => isRecord(step) && (
+    step.action === 'captcha'
+    || (['fill', 'type'].includes(step.action)
+      && Array.isArray(step.locators)
+      && step.locators.some((loc) => /pass|pwd|密码|口令/i.test(`${loc?.value || ""} ${loc?.name || ""}`)))
+  ));
 }
 
 export function readDraft(session, { root = workspace() } = {}) {
@@ -119,6 +138,13 @@ export function clearDraft(session, { keepContext = false, projectId = '', root 
     return withNamedLock('browser-draft', safeSessionKey(session), () => {
       const current = readDraft(session, { root });
       const nextStart = current.last_url || current.start_url || '';
+      const preservedLogin = looksLikeLoginDraft(current)
+        ? {
+          start_url: current.start_url || '',
+          landed_url: current.last_url || nextStart,
+          steps: [...current.steps],
+        }
+        : current.login_draft;
       Object.assign(current, {
         project_id: current.project_id || projectId || '',
         start_url: nextStart,
@@ -129,6 +155,7 @@ export function clearDraft(session, { keepContext = false, projectId = '', root 
         context: [],
         step_count: 0,
         write_ops: 0,
+        login_draft: preservedLogin ?? null,
         blocker: null,
         updated_at: new Date().toISOString(),
       });
@@ -177,6 +204,7 @@ function saveDraft(session, draft, root) {
       steps: draft.steps, actions: draft.steps,
       refs: draft.refs || {}, context: draft.context || [], secrets: draft.secrets || [],
       write_ops: draft.write_ops || 0, blocker: draft.blocker || null,
+      ...(draft.login_draft ? { login_draft: draft.login_draft } : {}),
       updated_at: draft.updated_at || new Date().toISOString(),
     };
     const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
@@ -391,7 +419,7 @@ export function recordBlocker(session, blocker, { root = workspace(), ...meta } 
   }, root);
 }
 
-export function resetAfterSubmit(session, { consumedSteps = null, nextStartUrl = '', root = workspace() } = {}) {
+export function resetAfterSubmit(session, { consumedSteps = null, nextStartUrl = '', clearLoginDraft = false, root = workspace() } = {}) {
   if (!session) return null;
   return withNamedLock('browser-draft', safeSessionKey(session), () => {
     const file = draftFile(session, root);
@@ -400,7 +428,7 @@ export function resetAfterSubmit(session, { consumedSteps = null, nextStartUrl =
     const remaining = Number.isInteger(consumedSteps) && consumedSteps >= 0 && current.steps.length > consumedSteps
       ? current.steps.slice(consumedSteps)
       : [];
-    const remainingWrites = remaining.length > 0 ? Math.max(1, current.write_ops) : 0;
+    const remainingWrites = remaining.filter((step) => isRecord(step) && typeof step.action === 'string' && (ALWAYS_WRITE_OPS.has(step.action) || step.action === 'click' || step.action === 'dblclick' || step.action === 'press')).length;
     const preservedUrl = nextStartUrl || current.start_url || '';
     Object.assign(current, {
       start_url: preservedUrl,
@@ -410,6 +438,7 @@ export function resetAfterSubmit(session, { consumedSteps = null, nextStartUrl =
       context: [],
       step_count: remaining.length,
       write_ops: remainingWrites,
+      ...(clearLoginDraft ? { login_draft: null } : {}),
       blocker: null,
       updated_at: new Date().toISOString(),
     });

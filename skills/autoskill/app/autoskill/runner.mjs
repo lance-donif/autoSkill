@@ -621,7 +621,7 @@ export class Session {
 
   _saveScopedSession({ ui: uiState = null, variables = null, scope = null } = {}) {
     const [platformId, envId, accId] = scope ?? this.sessionScope;
-    if (platformId || accId) {
+    if (platformId || envId || accId) {
       sessions.save(this.pid, uiState, variables, { platformId, environmentId: envId, accountId: accId });
     } else {
       sessions.save(this.pid, uiState, variables);
@@ -888,9 +888,10 @@ export class Session {
     const state = bucket?.ui;
     const probes = caseObj.extensions.automation.assertions ?? [];
     if (state && probes.length && !force) {
+      const probeUrl = this._loginProbeUrl(caseObj.extensions.automation);
       await this._resetDriver(driver, state, caseObj.extensions.automation);
       const trial = await this.attempt(caseObj, 'login_probe', async () => {
-        await driver.goto(this.absolute(caseObj.extensions.automation.start_url));
+        await driver.goto(this.absolute(probeUrl));
         const rows = [];
         for (const step of probes) {
           rows.push(await ui.check(driver, step, 3.0));
@@ -1109,7 +1110,7 @@ export class Session {
     }
     const useState = signedIn || this.environment?.login_required ? this.saved?.ui : null;
     let outcome = await this.replay(caseObj, useState, { entry });
-    if (outcome.status === 'Fail' && signedIn && !this.relogged && !this.cancelRequested() && !(await this.stillSignedIn(login))) {
+    if (outcome.status === 'Fail' && signedIn && !this.relogged && !this.cancelRequested() && !(await this.stillSignedIn(login, caseObj?.extensions?.automation?.start_url || ''))) {
       this.relogged = true;
       const relogin = await this.uiLogin(login, true);
       if (relogin.status !== 'Pass') {
@@ -1136,7 +1137,7 @@ export class Session {
     return ir.with_expansion_scope(() => {
       ir.set_rand(`${this.rand}${this.count}`);
       const accId = meta.account_id || '';
-      const irVars = accId ? { ...this._accountRuntimeVars(accId), ...this.variables, ...this.explicitInputs } : this.variables;
+      const irVars = accId ? { ...this.variables, ...this._accountRuntimeVars(accId), ...this.explicitInputs } : this.variables;
       ir.set_variables(irVars);
       return caseObj.kind === 'api'
         ? this._runApiCase(caseObj, authMode, meta, scope)
@@ -1144,11 +1145,24 @@ export class Session {
     }, { seq: this.count });
   }
 
-  async stillSignedIn(login) {
+  _loginProbeUrl(automation, targetStartUrl = '') {
+    const urlAssertion = (automation.assertions ?? []).find(
+      (step) => ['url_contains', 'url_equals'].includes(step?.assertion) && typeof step.expected === 'string' && step.expected.trim(),
+    );
+    return (
+      (typeof automation.landed_url === 'string' && automation.landed_url && automation.landed_url !== automation.start_url ? automation.landed_url : '')
+      || (urlAssertion?.expected.startsWith('/') && urlAssertion.expected !== automation.start_url ? urlAssertion.expected : '')
+      || (typeof targetStartUrl === 'string' && targetStartUrl && targetStartUrl !== automation.start_url ? targetStartUrl : '')
+      || automation.start_url
+    );
+  }
+
+  async stillSignedIn(login, targetStartUrl = '') {
     const automation = login.extensions.automation;
+    const probeUrl = this._loginProbeUrl(automation, targetStartUrl);
     const res = await this.attempt(login, 'login_probe', async () => {
       await this._resetDriver(this.driver, this.saved?.ui, automation);
-      await this.driver.goto(this.absolute(automation.start_url));
+      await this.driver.goto(this.absolute(probeUrl));
       const rows = [];
       for (const step of automation.assertions ?? []) {
         rows.push(await ui.check(this.driver, step, 3.0));

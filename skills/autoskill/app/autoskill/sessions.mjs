@@ -37,6 +37,13 @@ function scope(projectId, { platformId = '', environmentId = '', accountId = '' 
     mkdirSync(folder, { recursive: true });
     return [join(folder, `${digest}.json`), `scoped:${digest}`];
   }
+  if (envKey) {
+    const key = `env:${projectId}:${envKey}`;
+    const digest = createHash('sha256').update(key, 'utf8').digest('hex').slice(0, 24);
+    const folder = join(root, 'scoped');
+    mkdirSync(folder, { recursive: true });
+    return [join(folder, `${digest}.json`), `env:${digest}`];
+  }
   mkdirSync(root, { recursive: true });
   return [join(root, `${projectId}.json`), projectId];
 }
@@ -80,7 +87,7 @@ export function save(projectId, ui = null, variables = null, options = {}, rootD
     if (variables !== null && variables !== undefined) {
       current.variables = { ...(current.variables ?? {}), ...variables };
     }
-    if (opts.platformId || opts.accountId) {
+    if (opts.platformId || opts.accountId || opts.environmentId) {
       current.scope = {
         platform_id: String(opts.platformId || ''),
         environment_id: String(opts.environmentId || ''),

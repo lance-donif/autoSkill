@@ -525,7 +525,7 @@ function isSameTaskSession(existingExec, currentSession = sessionId() || '') {
   if (!existingExec) return true;
   const savedSess = String(existingExec.session || '').trim();
   const curSess = String(currentSession || '').trim();
-  if (!savedSess || !curSess) return true;
+  if (!savedSess && !curSess) return true;
   return savedSess === curSess;
 }
 

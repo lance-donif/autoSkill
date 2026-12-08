@@ -346,10 +346,18 @@ function parseTargetLoc(spec, context = null) {
   const eqIdx = raw.indexOf('=');
   if (eqIdx > 0) {
     const kind = raw.slice(0, eqIdx).trim();
-    const val = raw.slice(eqIdx + 1).trim();
+    const rawStr = String(spec ?? '');
+    const rawVal = rawStr.slice(rawStr.indexOf('=') + 1);
+    const val = kind === 'text' ? rawVal : rawVal.trim();
     if (['testid', 'text', 'label', 'placeholder', 'xpath', 'css'].includes(kind) && val) return withCtx({ by: kind, value: val });
     if (ROLE_SHORTHAND_SET.has(kind) && val) return withCtx({ by: 'role', role: kind, name: val });
     if (kind === 'role' && val) {
+      const bMatch = /^([a-z0-9_-]+)\\[\\s*name\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\]]*))\\s*\\]$/i.exec(val);
+      if (bMatch) {
+        const role = bMatch[1];
+        const name = bMatch[2] ?? bMatch[3] ?? bMatch[4]?.trim() ?? null;
+        return withCtx(name ? { by: 'role', role, name } : { by: 'role', role });
+      }
       const cIdx = val.indexOf(':');
       const role = cIdx === -1 ? val : val.slice(0, cIdx);
       const name = cIdx === -1 ? null : (val.slice(cIdx + 1) || null);
@@ -364,7 +372,7 @@ function parseNumVal(raw, valueKind = 'currency') {
   if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
   const text = String(raw ?? '').trim();
   if (!text) return null;
-  const cleaned = text.replace(/[¥￥$€£,\\s]/g, '').replace(/%$/, '');
+  const cleaned = text.replace(/^(?:CNY|RMB|USD|EUR|GBP)\\s*/i, '').replace(/[¥￥$€£,\\s]/g, '').replace(/(?:%|元|人民币|CNY|RMB|USD|EUR|GBP|件|笔|个|条|单|份|项|张|台|套|人|次)$/i, '');
   if (!/^[+-]?\\d+(?:\\.\\d+)?$/.test(cleaned)) return null;
   const parsed = Number.parseFloat(cleaned);
   if (!Number.isFinite(parsed)) return null;
@@ -376,9 +384,9 @@ function parseDeclaredTotalVal(raw) {
   if (direct !== null && direct >= 0) return direct;
   const text = String(raw ?? '').trim();
   const m = /(?:共|总计|总数|total)[:\\s]*([\\d,]+)/i.exec(text) || /([\\d,]+)\\s*(?:条|项|笔|行|记录)/.exec(text);
-  if (!m) return 0;
+  if (!m) return null;
   const parsed = Number.parseInt(m[1].replace(/,/g, ''), 10);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
 
 function calcTolerance(valueKind = 'currency', rowCount = 1, customTol = null) {
@@ -471,6 +479,28 @@ function evalArithExpr(expression, variables = {}) {
   return out;
 }
 
+async function readNumericText(driver, locator) {
+  const text = await driver.read(locator, 'text');
+  if (String(text ?? '').trim()) return text;
+  try {
+    const val = await driver.read(locator, 'value');
+    if (val !== null && val !== undefined && String(val).trim()) return String(val);
+  } catch {
+    // Non-input elements do not support value reads.
+  }
+  return text;
+}
+
+async function isLocatorVisible(driver, locator) {
+  if ((await driver.count(locator)) <= (locator.nth ?? 0)) return false;
+  try {
+    return Boolean(await driver.read(locator, 'visible'));
+  } catch (err) {
+    if (err instanceof StepError && err.category === LOCATOR) return false;
+    throw err;
+  }
+}
+
 async function evaluateAssertion(driver, step, locator) {
   const op = step.assertion;
   const expected = step.expected;
@@ -484,11 +514,11 @@ async function evaluateAssertion(driver, step, locator) {
   if (op === 'table_sum_equals') {
     const rowValues = [];
     for (let i = 0; i < count; i += 1) {
-      rowValues.push(await driver.read({ ...locator, nth: i }, 'text'));
+      rowValues.push(await readNumericText(driver, { ...locator, nth: i }));
     }
     const summaryLoc = parseTargetLoc(step.summary_target, stepCtx);
     if ((await driver.count(summaryLoc)) <= (summaryLoc.nth ?? 0)) return [false, '未找到汇总元素'];
-    const summaryText = await driver.read(summaryLoc, 'text');
+    const summaryText = await readNumericText(driver, summaryLoc);
     const pg = step.pagination && typeof step.pagination === 'object' ? step.pagination : {};
     let hasNext = Boolean(pg.has_next_page);
     if (pg.next_page_target) {
@@ -506,7 +536,8 @@ async function evaluateAssertion(driver, step, locator) {
     if (pg.total_count_target) {
       const totalLoc = parseTargetLoc(pg.total_count_target, stepCtx);
       if ((await driver.count(totalLoc)) > (totalLoc.nth ?? 0)) {
-        declaredTotal = parseDeclaredTotalVal(await driver.read(totalLoc, 'text'));
+        const parsedTotal = parseDeclaredTotalVal(await driver.read(totalLoc, 'text'));
+        if (parsedTotal !== null) declaredTotal = parsedTotal;
       }
     }
     const truncated = !pg.collect_all_pages && (hasNext || (declaredTotal > 0 && count < declaredTotal));
@@ -531,17 +562,17 @@ async function evaluateAssertion(driver, step, locator) {
     return [passed, parsedSummary];
   }
   if (op === 'hidden') {
-    const vis = count > (locator.nth ?? 0) && Boolean(await driver.read(locator, 'visible'));
+    const vis = await isLocatorVisible(driver, locator);
     return [!vis, vis ? '可见' : '不可见'];
   }
   if (count <= (locator.nth ?? 0)) return [false, '未找到元素'];
   if (op === 'formula_equals') {
-    const actualText = await driver.read(locator, 'text');
+    const actualText = await readNumericText(driver, locator);
     const resolvedVars = { ...(step.variables || {}) };
     for (const [varName, targetSpec] of Object.entries(step.variables_targets || {})) {
       const varLoc = parseTargetLoc(targetSpec, stepCtx);
       if ((await driver.count(varLoc)) <= (varLoc.nth ?? 0)) return [false, '未找到变量元素：' + varName];
-      resolvedVars[varName] = await driver.read(varLoc, 'text');
+      resolvedVars[varName] = await readNumericText(driver, varLoc);
     }
     try {
       const kind = step.value_kind || 'currency';

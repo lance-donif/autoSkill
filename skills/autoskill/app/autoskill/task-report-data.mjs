@@ -100,6 +100,7 @@ export function logicalCases(snapshot) {
     }
     group.items.push(item);
   }
+  const isLoadRun = snapshot.metadata?.family === 'load' || Boolean(snapshot.sources?.load);
   const out = [...groups.values()];
   for (const group of out) {
     const verdicts = group.items.map((item) => caseVerdict(item));
@@ -114,14 +115,17 @@ export function logicalCases(snapshot) {
       }
     }
     const latestVerdict = verdicts[verdicts.length - 1];
-    group.status = latestVerdict === 'Pass'
-      ? 'Pass'
-      : (latestVerdict === 'NotRun' && last?.manual_mark
-        ? 'NotRun'
-        : (verdicts.includes('Fail') ? 'Fail' : latestVerdict));
+    const loadFailed = isLoadRun && verdicts.includes('Fail');
+    group.status = loadFailed
+      ? 'Fail'
+      : (latestVerdict === 'Pass'
+        ? 'Pass'
+        : (latestVerdict === 'NotRun' && last?.manual_mark
+          ? 'NotRun'
+          : (verdicts.includes('Fail') ? 'Fail' : latestVerdict)));
     group.has_historical_failure = verdicts.slice(0, -1).includes('Fail');
     group.first_status = verdicts[0];
-    group.final_status = finalStatus;
+    group.final_status = loadFailed ? 'Fail' : finalStatus;
     group.run_ids = runIds;
   }
   return out;

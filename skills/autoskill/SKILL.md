@@ -6,7 +6,7 @@ description: 离线测试闭环：读记忆、三级建 14 列用例、浏览器
 # autoSkill
 
 固定 `--session` 单窗口，临时覆盖不改写保存的窗口偏好；密码与凭据全程明文录制回放（可选 `secret`），禁手写脚本绕过入库。
-DSH 原生快通道（全程纯文本零图片调用，兼容无视觉模型，无需查跑本地脚本或命令行）：第 1 步直接调 `autoskill_browser({ args: ["open", "<登录或被测网址>"] })` 自动匹配/新建项目并打开页面，紧接 `["snapshot", "-i"]` 填账号密码（验证码调 `["captcha", "auto", "@eN"]` 本地识别）秒级完成登录；遇到 `snapshot` 中无 `@eN` 编号的自定义菜单、标签或文字（如 `StaticText "项目开发"`），直接调 `["click", "text=项目开发"]` 或取 `["discover"]` 返回的 `click_target` 一步真鼠标点击并录制（禁靠 `eval` 注入 `.click()` 或退回 CLI）；进入目标页探页后调 `autoskill_task(operation="plan.write", ...)` 建 14 列表，跳入配置/详情/发布等新子页时先 `["discover"]` 再调 `autoskill_task(operation="plan.append", ...)` 增量补齐用例，每测完一条调 `case.submit` 冷启入库（全量闭环后自动关窗）。
+DSH 原生快通道（全程纯文本零图片调用，兼容无视觉模型，无需查跑本地脚本或命令行）：第 1 步直接调 `autoskill_browser({ args: ["open", "<登录或被测网址>"] })` 自动匹配/新建项目并打开页面，紧接 `["snapshot", "-i"]` 填账号密码（验证码调 `["captcha", "auto", "@eN"]` 本地识别）秒级完成登录；遇到 `snapshot` 中无 `@eN` 编号的自定义菜单、标签或文字（如 `StaticText "项目开发"`），直接调 `["click", "text=项目开发"]` 或取 `["discover"]` 返回的 `click_target` 一步真鼠标点击并录制（禁靠 `eval` 注入 `.click()` 或退回 CLI）；进入目标页探页后调 `autoskill_task(operation="plan.write", ...)` 建 14 列表，跳入配置/详情/发布等新子页时先 `["discover"]` 再调 `autoskill_task(operation="plan.append", ...)` 增量补齐用例，严格遵循「执行一条用例就保存一次」：每执行完 1 条用例并断言后立即调 `case.submit` 冷启保存到用例库，确认 `published_ids` 非空、用例库条数递增后再执行下一条（严禁连跑多条后补交，全量闭环后自动关窗）。
 
 ## 主工作流
 

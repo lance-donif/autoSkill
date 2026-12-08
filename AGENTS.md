@@ -118,6 +118,8 @@ PY
 | 找路回退、粘性原预期、目标元素截图防呆 | [tests/runoob-guardrails.test.mjs](tests/runoob-guardrails.test.mjs) |
 | 三级拆分、控件采集与覆盖率阻断门禁 | [tests/coverage-gate.test.mjs](tests/coverage-gate.test.mjs) |
 | UI 用例非空 actions/断言与字段别名归一（`type`/`kind`/`selector`/`value`）、登录前置与冷启阻塞原因透传、显式 `actions` 入库清草稿与 `plan`/`submit` 浏览器保活、`plan write` 覆盖门禁、`strict` 门禁 `SMOKE_CASES`/`COVERAGE_GAP`、完整计划才可出报告、`from_browser_draft` / `requirements.json` 自愈 | [tests/case-quality-guardrails.test.mjs](tests/case-quality-guardrails.test.mjs) / [tests/coverage-gate.test.mjs](tests/coverage-gate.test.mjs) |
+| 25 项用户可触发核心 Bug 全真 E2E 回归（含跨源 `open` 与 `A->B->A` 切换、`plan.append` 写配额清零、5 套定位器统一、`GET /api/cases` 批处理缓存、`GET /api/status` 缓存、`wakeWorkers` 即时唤醒、深色对比度与 390px 移动端防溢出、`login_draft` 落盘、`click/snapshot` URL 同步、`click` 单条即存拦截、`non_product_issue` 禁清空草稿与禁误放行、`stillSignedIn` 防假重登、真 Bug 闭环自动关窗、`design_*` 报告自动读取、`pre-step` 上下文去重、YAML 引号与 `invocation`、`engineIdentity` 缓存、监视文件 FIFO 淘汰、`role=button[name="..."]` 与 `codegen` 分页总数、UI `B06`/`B07`） | [tests/real-user-bugs-e2e.test.mjs](tests/real-user-bugs-e2e.test.mjs) |
+| 第 3 波 9 项用户可触发核心 Bug 全真 E2E 回归（`replay/api` `merge_cookies` 新登录 Cookie 覆盖旧录制 Cookie、中文金额/数量单位解析、`formula_equals`/`table_sum_equals` 读取表单 `<input>` 值、`settleFocus` 数组深度比较消除 1.5s 假卡顿、`wait_hidden`/`hidden` 元素卸载容错、`upload` 缺失变量精确归类、`Tabs.sync` 瞬时空 URL 容错、`POST /api/load-tests` `mode=performance` 兼容 `iterations`、Dashboard 用例编辑器支持 `upload`/`dialog`/`not_contains`/`enabled`/`disabled`） | [tests/wave3-user-bugs-e2e.test.mjs`, `tests/wave4-user-bugs-e2e.test.mjs](tests/wave3-user-bugs-e2e.test.mjs) |
 | 静态预览与 CLS/Core Web Vitals 稳定性 | [tests/dashboard-cls-mcp.mjs](tests/dashboard-cls-mcp.mjs) / [tests/dashboard-e2e.test.mjs](tests/dashboard-e2e.test.mjs) |
 
 ## 未完成任务

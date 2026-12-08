@@ -102,6 +102,13 @@ function classifyResultRow(res) {
   } else if (isRecord(res.detail)) {
     detail = res.detail;
   }
+  const failCat = String(detail.category || detail.failure_category || '').trim();
+  const isScriptLocatorIssue = detail.non_product_issue === true
+    || failCat === 'locator_not_found'
+    || failCat === 'entry_not_found'
+    || (typeof detail.reason === 'string' && /找不到元素|locator_not_found|entry_not_found/i.test(detail.reason))
+    || (Array.isArray(detail.assertions) && detail.assertions.some((a) => !a?.passed && typeof a?.reason === 'string' && /找不到元素|locator_not_found/i.test(a.reason)));
+  if (isScriptLocatorIssue) return 'NotRun';
   if (res.status === 'Fail' || detail.business_status === 'Fail') return 'Fail';
   if (res.status === 'Blocked') return detail.target_started === false ? 'NotRun' : 'Blocked';
   if (res.status === 'Pass') {
@@ -492,6 +499,15 @@ export async function read(host, hostSessionId, {
         : [];
       if (workflow && helpers.taskReports && helpers.reportLocations && helpers.taskState) {
         reports.unshift(projectReport(helpers.taskReports.workflowReportId(value.workflow_id, value.cycle_id, { connection }), { root }, helpers));
+      }
+      if (helpers.reportLocations && helpers.taskState && value.project_id) {
+        const storedPlan = findRegisteredPlan(value.project_id, value.task_session_id, root);
+        const designReportId = typeof storedPlan?.report_id === 'string' && storedPlan.report_id.startsWith('design_')
+          ? storedPlan.report_id
+          : '';
+        if (designReportId && !reports.some((r) => r.report_id === designReportId)) {
+          reports.unshift(projectReport(designReportId, { root }, helpers));
+        }
       }
       let status = workflow?.stale_cycle ? 'stale_cycle' : 'bound';
       if (workflow?.missing || (value.run_id && !runs.page.total)) status = 'reference_missing';

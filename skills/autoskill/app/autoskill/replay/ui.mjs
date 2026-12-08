@@ -133,7 +133,8 @@ export function parseTargetLocator(spec, context = null) {
   const eqIdx = raw.indexOf('=');
   if (eqIdx > 0) {
     const kind = raw.slice(0, eqIdx).trim();
-    const value = raw.slice(eqIdx + 1).trim();
+    const rawVal = String(spec ?? '').slice(String(spec ?? '').indexOf('=') + 1);
+    const value = kind === 'text' ? rawVal : rawVal.trim();
     if (['testid', 'text', 'label', 'placeholder', 'xpath', 'css'].includes(kind) && value) {
       return withCtx({ by: kind, value });
     }
@@ -141,6 +142,12 @@ export function parseTargetLocator(spec, context = null) {
       return withCtx({ by: 'role', role: kind, name: value });
     }
     if (kind === 'role' && value) {
+      const bracketMatch = /^([a-z0-9_-]+)\[\s*name\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\]]*))\s*\]$/i.exec(value);
+      if (bracketMatch) {
+        const role = bracketMatch[1];
+        const name = bracketMatch[2] ?? bracketMatch[3] ?? bracketMatch[4]?.trim() ?? null;
+        return withCtx(name ? { by: 'role', role, name } : { by: 'role', role });
+      }
       const colonIdx = value.indexOf(':');
       const role = colonIdx === -1 ? value : value.slice(0, colonIdx);
       const name = colonIdx === -1 ? null : (value.slice(colonIdx + 1) || null);
@@ -161,6 +168,34 @@ function toTargetLocators(target, context = null) {
 export function _same(expected, actual) {
   const norm = (val) => String(val ?? '').trim().split(/\s+/).filter(Boolean).join(' ');
   return norm(expected) === norm(actual);
+}
+
+async function readNumericText(driver, locator) {
+  const text = await driver.read(locator, 'text');
+  if (String(text ?? '').trim()) return text;
+  try {
+    const val = await driver.read(locator, 'value');
+    if (val !== null && val !== undefined && String(val).trim()) return String(val);
+  } catch {
+    // Non-input elements do not support inputValue(); keep empty text.
+  }
+  return text;
+}
+
+async function isLocatorVisible(driver, locator) {
+  if ((await driver.count(locator)) <= (locator.nth ?? 0)) return false;
+  try {
+    return Boolean(await driver.read(locator, 'visible'));
+  } catch (error) {
+    if (error instanceof StepError && error.category === LOCATOR) return false;
+    throw error;
+  }
+}
+
+function sameFocusHint(actual, expected) {
+  if (actual === expected) return true;
+  if (!Array.isArray(actual) || !Array.isArray(expected) || actual.length !== expected.length) return false;
+  return actual.every((item, idx) => item === expected[idx]);
 }
 
 export async function evaluate(driver, step, locator) {
@@ -185,13 +220,13 @@ export async function evaluate(driver, step, locator) {
   if (op === 'table_sum_equals') {
     const rowValues = [];
     for (let idx = 0; idx < count; idx += 1) {
-      rowValues.push(await driver.read({ ...locator, nth: idx }, 'text'));
+      rowValues.push(await readNumericText(driver, { ...locator, nth: idx }));
     }
     const summaryLocator = parseTargetLocator(ir.expand(step.summary_target), stepContext);
     if ((await driver.count(summaryLocator)) <= (summaryLocator.nth ?? 0)) {
       return [false, `未找到汇总元素：${ir.describe_locator(summaryLocator)}`];
     }
-    const summaryValue = await driver.read(summaryLocator, 'text');
+    const summaryValue = await readNumericText(driver, summaryLocator);
     const rawPagination = step.pagination && typeof step.pagination === 'object' ? ir.expand(step.pagination) : {};
     let has_next_page = Boolean(rawPagination.has_next_page);
     if (rawPagination.next_page_target) {
@@ -230,12 +265,12 @@ export async function evaluate(driver, step, locator) {
     return [res.passed, res.actual];
   }
   if (op === 'hidden') {
-    const visible = count > (locator.nth ?? 0) && Boolean(await driver.read(locator, 'visible'));
+    const visible = await isLocatorVisible(driver, locator);
     return [!visible, visible ? '可见' : '不可见'];
   }
   if (count <= (locator.nth ?? 0)) return [false, '未找到元素'];
   if (op === 'formula_equals') {
-    const actualValue = await driver.read(locator, 'text');
+    const actualValue = await readNumericText(driver, locator);
     const resolvedVars = {};
     for (const [k, v] of Object.entries(ir.expand(step.variables ?? {}))) {
       resolvedVars[k] = v;
@@ -245,7 +280,7 @@ export async function evaluate(driver, step, locator) {
       if ((await driver.count(varLoc)) <= (varLoc.nth ?? 0)) {
         return [false, `未找到公式变量 ${varName} 元素：${ir.describe_locator(varLoc)}`];
       }
-      resolvedVars[varName] = await driver.read(varLoc, 'text');
+      resolvedVars[varName] = await readNumericText(driver, varLoc);
     }
     try {
       const res = inPageAsserter.evaluatePrdFormula({
@@ -428,7 +463,7 @@ async function settleFocus(driver, hint, timeout) {
   const deadline = performance.now() + Math.min(timeout, PRIMARY_GRACE) * 1000;
   while (true) {
     checkCancel(driver);
-    if ((await driver.focusHint()) === hint) return;
+    if (sameFocusHint(await driver.focusHint(), hint)) return;
     const remaining = (deadline - performance.now()) / 1000;
     if (remaining <= 0) return;
     await sleepMs(Math.min(POLL, remaining) * 1000);
@@ -477,7 +512,7 @@ export async function perform(driver, step, baseUrl, allowed, timeout, rebase = 
   } else if (op === 'upload') {
     const rawFiles = Array.isArray(step.files) ? step.files : [step.files];
     const resolvedFiles = rawFiles.map((item) => {
-      const expanded = String(ir.expand(item));
+      const expanded = String(_require_resolved(ir.expand(item)));
       if (!ir.is_safe_upload_path(expanded)) {
         throw new StepError(ENVIRONMENT, `禁止上传敏感路径：${expanded}`);
       }
@@ -506,7 +541,7 @@ export async function perform(driver, step, baseUrl, allowed, timeout, rebase = 
       const [cand, selected] = await chooseLocator(driver, step, 0, false);
       locator = cand;
       fallback = Math.max(fallback, selected);
-      const visible = (await driver.count(locator)) > (locator.nth ?? 0) && Boolean(await driver.read(locator, 'visible'));
+      const visible = await isLocatorVisible(driver, locator);
       if (visible === wanted) break;
       if (performance.now() >= deadline) {
         throw new StepError(TIMEOUT, `等待超时：${ir.describe(step)}`);

@@ -6,6 +6,8 @@ import { Glyph, NativeRegion } from '../ui-components.js';
 import { projectIndex, runSettings } from '../shell.js';
 import { SectionNav } from '../navigation.js';
 
+const DEFAULT_SESSION = '__default__';
+const sessionQueryValue = (value) => (value ? value : DEFAULT_SESSION);
 const url = (project, session, suffix = '') => `/case-plans/${encodeURIComponent(project)}${suffix}?session=${encodeURIComponent(session)}`;
 const readingPositions = new Map();
 const sheetContexts = new WeakMap();
@@ -60,7 +62,7 @@ export async function readView() {
   const data = await api(url(projectId, session));
   const key = JSON.stringify([data.project.id, data.session, data.task_id, data.version,
     data.rows.map((row) => DESIGN_FIELDS.map((field) => row[field]))]);
-  return { data, projects, projectId, session: data.session ?? session, address, designKey: key };
+  return { data, projects, projectId, session: data.session ?? (session === DEFAULT_SESSION ? '' : session), address, designKey: key };
 }
 
 function Status({ status }) {
@@ -80,7 +82,7 @@ function SheetOptions({ data, projects, projectId, session }) {
     onChange: (event) => go('case-plans', { project: event.currentTarget.value, projects: event.currentTarget.value }) },
   projects.map((item) => v('option', { key: item.id, value: item.id }, item.name)));
   const sheet = data.sessions?.length ? v('select', { class: 'select', id: 'cp-session', 'aria-label': '已有用例表', value: session,
-    onChange: (event) => go('case-plans', { project: projectId, session: event.currentTarget.value }) },
+    onChange: (event) => go('case-plans', { project: projectId, session: sessionQueryValue(event.currentTarget.value) }) },
   data.sessions.map((item) => v('option', { key: item.session, value: item.session },
     item.label || item.title || item.session || '默认用例表')))
     : v('span', { class: 'sub' }, '当前用例表：' + (session || '默认'));
@@ -124,7 +126,7 @@ export class View extends Component {
     }))];
     return [
       v(Heading, { data, actions: v('div', { class: 'page-actions case-plan-tools' },
-        data.exists && v('a', { class: 'btn primary', href: '/api' + url(projectId, session, '/excel'), download: '' },
+        data.exists && v('a', { class: 'btn primary', href: '/api' + url(projectId, sessionQueryValue(session), '/excel'), download: '' },
           v(Glyph, { name: 'table' }), '下载 14 列 Excel'),
         v(SheetOptions, { data, projects, projectId, session })) }),
       !!data.task_id && changedTask === data.task_id && v('span', { class: 'sr', role: 'status' }, '已切换用例表任务'),
@@ -241,26 +243,28 @@ function publicationResult(entry, projectId, historical = false) {
 }
 
 function history(data) {
-  let snapshotHost = null;
+  let snapshotMount = null;
+  const sessionParam = sessionQueryValue(data.session);
+  const snapshotArea = h('section', { class: 'stack', 'aria-label': '历史版本快照' });
   const versions = h('section', { class: 'stack', 'aria-label': '设计历史版本' }, h('h3', {}, '设计历史版本'),
     !data.history.length && h('p', { class: 'sub' }, '尚无设计修改前的版本。'), data.history.map((item) => {
     const view = h('button', { class: 'btn sm' }, `查看版本 ${item.version}`);
     view.addEventListener('click', async () => {
-      const snapshot = await attempt(() => api(url(data.project.id, data.session, '/history/' + item.version)), view);
+      const snapshot = await attempt(() => api(url(data.project.id, sessionParam, '/history/' + item.version)), view);
       if (!snapshot || !versions.isConnected) return;
-      if (snapshotHost) reconcile(null, snapshotHost);
-      snapshotHost = h('div');
-      replace(versions, h('p', {}, `历史版本 ${snapshot.version} · 保存于 ${fmtTime(snapshot.saved_at)}。这里保留当时的设计与证据，不代表当前设计验证。`), snapshotHost);
-      reconcile(v(CaseGroups, { data: snapshot }), snapshotHost);
+      if (snapshotMount) reconcile(null, snapshotMount);
+      snapshotMount = h('div');
+      replace(snapshotArea, h('p', {}, `历史版本 ${snapshot.version} · 保存于 ${fmtTime(snapshot.saved_at)}。这里保留当时的设计与证据，不代表当前设计验证。`), snapshotMount);
+      reconcile(v(CaseGroups, { data: snapshot }), snapshotMount);
     });
     return h('div', { class: 'row wrap' }, h('span', { class: 'grow' }, `版本 ${item.version} · ${item.rows} 条 · ${fmtTime(item.saved_at)}`), view,
-      h('a', { class: 'btn sm', href: '/api' + url(data.project.id, data.session, `/history/${item.version}/excel`), download: '' }, '下载历史 Excel'));
+      h('a', { class: 'btn sm', href: '/api' + url(data.project.id, sessionParam, `/history/${item.version}/excel`), download: '' }, '下载历史 Excel'));
   }));
   const deliveries = h('section', { class: 'stack', 'aria-label': '以前任务交付' });
   const load = async () => {
     replace(deliveries, h('h3', {}, '以前任务交付'), h('p', { class: 'sub', role: 'status' }, '正在读取原任务报告…'));
     try {
-      const result = await api(url(data.project.id, data.session, '/deliveries'));
+      const result = await api(url(data.project.id, sessionParam, '/deliveries'));
       replace(deliveries, h('h3', {}, '以前任务交付'),
         !result.deliveries.length && h('p', { class: 'sub' }, '本会话尚无以前任务的报告。'),
         result.deliveries.map(previousDelivery));
@@ -269,10 +273,10 @@ function history(data) {
         h('button', { class: 'btn sm', onClick: load }, '重新读取'));
     }
   };
-  const content = h('div', { class: 'stack' }, deliveries, versions);
+  const content = h('div', { class: 'stack' }, deliveries, versions, snapshotArea);
   drawer({ title: '设计历史版本', subtitle: '修改前保存原设计与当时的真实证据；旧失败和旧预期不会被改写。', wide: true, body: content,
     foot: h('button', { class: 'btn', onClick: closeOverlay }, '关闭'),
-    onClose: () => { if (snapshotHost) reconcile(null, snapshotHost); } });
+    onClose: () => { if (snapshotMount) reconcile(null, snapshotMount); } });
   load();
 }
 

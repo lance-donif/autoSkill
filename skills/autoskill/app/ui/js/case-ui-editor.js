@@ -10,18 +10,21 @@ const ACTIONS = {
   fill: ['输入', ['value']], type: ['逐字输入', ['value']], click: ['点击', []], dblclick: ['双击', []], hover: ['悬停', []],
   press: ['按键', ['key']], check: ['勾选', []], uncheck: ['取消勾选', []], select: ['选择选项', ['value']],
   wait_visible: ['等待可见', []], wait_hidden: ['等待隐藏', []], captcha: ['输入验证码', ['image']],
+  upload: ['上传文件', ['files']], dialog: ['处理弹窗', ['response']],
 };
 const ASSERTIONS = {
-  visible: ['可见', []], hidden: ['隐藏', []], count: ['数量相等', ['expected']], min_count: ['至少数量', ['expected']],
-  text: ['文本相等', ['expected']], contains: ['文本包含', ['expected']], value: ['输入值相等', ['expected']],
-  checked: ['勾选状态', ['expected']], attribute: ['属性相等', ['attribute', 'expected']],
+  visible: ['可见', []], hidden: ['隐藏', []], enabled: ['可用', []], disabled: ['禁用', []],
+  count: ['数量相等', ['expected']], min_count: ['至少数量', ['expected']],
+  text: ['文本相等', ['expected']], contains: ['文本包含', ['expected']], not_contains: ['文本不包含', ['expected']],
+  value: ['输入值相等', ['expected']], checked: ['勾选状态', ['expected']], attribute: ['属性相等', ['attribute', 'expected']],
   url: ['地址相等', ['expected']], url_contains: ['地址包含', ['expected']], title: ['页面标题', ['expected']],
   table_sum_equals: ['明细累加等于汇总', ['summary_target']], formula_equals: ['公式计算等于', ['expression']],
 };
-const TARGET_ACTIONS = new Set(['fill', 'type', 'click', 'dblclick', 'hover', 'press', 'check', 'uncheck', 'select', 'wait_visible', 'wait_hidden', 'captcha']);
-const TARGET_ASSERTIONS = new Set(['visible', 'hidden', 'count', 'min_count', 'text', 'contains', 'value', 'checked', 'attribute', 'table_sum_equals', 'formula_equals']);
+const TARGET_ACTIONS = new Set(['fill', 'type', 'click', 'dblclick', 'hover', 'press', 'check', 'uncheck', 'select', 'wait_visible', 'wait_hidden', 'captcha', 'upload']);
+const TARGET_ASSERTIONS = new Set(['visible', 'hidden', 'enabled', 'disabled', 'count', 'min_count', 'text', 'contains', 'not_contains', 'value', 'checked', 'attribute', 'table_sum_equals', 'formula_equals']);
 const PARAM_LABEL = {
   url: '地址', value: '输入或选项值', key: '按键', tab: '标签页编号', active: '关闭后活动标签页',
+  files: '上传文件路径', response: '弹窗处理方式', prompt_text: '弹窗输入文本',
   expected: '预期值', attribute: '属性名', summary_target: '汇总元素选择器', expression: '计算公式',
 };
 
@@ -89,9 +92,9 @@ function stepEditor(step, label, touch, { transition = false } = {}) {
 
 function cleanParameters(step, key, operation, allowed) {
   const params = key === 'action'
-    ? ['url', 'value', 'key', 'tab', 'active', 'image', 'image_context']
+    ? ['url', 'value', 'key', 'tab', 'active', 'image', 'image_context', 'files', 'response', 'prompt_text']
     : ['expected', 'attribute', 'summary_target', 'expression'];
-  for (const field of params) if (!allowed.includes(field) && !(field === 'image_context' && allowed.includes('image'))) Reflect.deleteProperty(step, field);
+  for (const field of params) if (!allowed.includes(field) && !(field === 'image_context' && allowed.includes('image')) && !(field === 'prompt_text' && allowed.includes('response'))) Reflect.deleteProperty(step, field);
   const targets = key === 'action' ? TARGET_ACTIONS : TARGET_ASSERTIONS;
   if (!targets.has(operation)) for (const field of ['locators', 'context', 'selector', 'placeholder', 'role']) Reflect.deleteProperty(step, field);
 }
@@ -122,6 +125,7 @@ function stepFields(step, label, touch, assertion, transition) {
   const targets = assertion ? TARGET_ASSERTIONS : TARGET_ACTIONS;
   if (targets.has(op)) controls.push(stepLocators(step, label, touch, { inherited: transition }));
   if (op === 'captcha') controls.push(captchaFields(step, label, touch));
+  if (op === 'dialog') controls.push(textField(step, 'prompt_text', label + ' ' + PARAM_LABEL.prompt_text, touch));
   if (op === 'tab_sync' || Object.hasOwn(step, 'tabs')) controls.push(boundValue(step, 'tabs', label + ' 标签页变化', { types: ['object'], defaultValue: { active: 't1' }, onChange: touch }));
   if (!transition) controls.push(...timingFields(step, label, touch, assertion));
   controls.push(boundValue(step, 'oracle', label + ' 预期来源', { types: ['object'], defaultValue: {}, optional: true, onChange: touch }));
@@ -131,11 +135,16 @@ function stepFields(step, label, touch, assertion, transition) {
 
 function paramTypes(op, key) {
   if (key === 'summary_target') return ['string', 'object'];
+  if (key === 'files') return ['array', 'string'];
   if (key !== 'expected') return ['string'];
   if (op === 'checked') return ['boolean'];
   return op === 'count' || op === 'min_count' ? ['number', 'string'] : ['string', 'number', 'boolean', 'null', 'object', 'array'];
 }
-function paramDefault(op, key) { return key === 'expected' && op === 'checked' ? true : key === 'expected' && ['count', 'min_count'].includes(op) ? 0 : ''; }
+function paramDefault(op, key) {
+  if (key === 'files') return [];
+  if (key === 'response') return 'accept';
+  return key === 'expected' && op === 'checked' ? true : key === 'expected' && ['count', 'min_count'].includes(op) ? 0 : '';
+}
 
 function timingFields(step, label, touch, assertion) {
   const controls = [boundValue(step, 'timeout_seconds', label + ' 等待时间（秒）', { types: ['number'], optional: true, defaultValue: 10, onChange: touch })];

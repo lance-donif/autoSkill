@@ -29,6 +29,7 @@ import { isFile, isRecord } from '../files.mjs';
 import * as knowledgeMod from '../knowledge.mjs';
 import * as observedTestIds from '../observed-testids.mjs';
 import * as paths from '../paths.mjs';
+import * as platformAccounts from '../platform-accounts.mjs';
 import * as projects from '../projects.mjs';
 import * as agent from '../recorder/agent.mjs';
 import * as screenshots from '../recorder/screenshots.mjs';
@@ -979,7 +980,23 @@ async function rawBrowserAuthTransfer(browserSession, args, timeout, { projectId
     const finalTitleRaw = await agent.callAsync(browserSession, ['get', 'title'], { check: false, timeout: 15 });
     finalUrl = isRecord(finalUrlRaw) ? (finalUrlRaw.url || targetUrl) : (typeof finalUrlRaw === 'string' && finalUrlRaw ? finalUrlRaw : targetUrl);
     finalTitle = isRecord(finalTitleRaw) ? (finalTitleRaw.title || '') : (typeof finalTitleRaw === 'string' ? finalTitleRaw : '');
-    if (projectId) sessions.save(projectId, { ui: clonedState });
+    if (projectId) {
+      let scopeOpts = {};
+      try {
+        const info = projects.getProject(projectId);
+        const env = info.environment || {};
+        const acc = info.account || {};
+        const platformId = String(acc.platform_id || env.platform_id || '');
+        const envId = String(env.id || '');
+        const accId = String(acc.id || '');
+        if (platformId || envId || accId) {
+          scopeOpts = { platformId, environmentId: envId, accountId: accId };
+        }
+      } catch {
+        // Fall back to project-level session scope when project metadata is unavailable.
+      }
+      sessions.save(projectId, clonedState, null, scopeOpts);
+    }
     browserDraft.recordRawStep(browserSession, ['goto', finalUrl || targetUrl], { projectId: projectId || '', ...draftMeta });
   } catch (error) {
     if (error instanceof agent.AgentError) return browserErrorResponse(error);
@@ -1368,8 +1385,9 @@ async function prepareInteractiveAction(browserSession, args, draft, draftMeta) 
 
 
 const RAW_WRITE_ACTIONS = new Set(['fill', 'type', 'select', 'check', 'uncheck', 'upload']);
+const SUBMIT_GUARD_ACTIONS = new Set(['fill', 'type', 'select', 'check', 'uncheck', 'upload', 'click', 'dblclick', 'press']);
 const MAX_UNPLANNED_WRITES = 4;
-const MAX_UNVERIFIED_WRITES = 12;
+const MAX_UNVERIFIED_WRITES = 6;
 const BROWSER_IDLE_TTL_MS = 600_000;
 const _browserIdleTimers = new Map();
 
@@ -1405,13 +1423,18 @@ function resolveOrAutoBindProject({ projectId = '', hostSessionId = '', taskSess
     // AI hallucinated dsh-xxx or session id as project_id -> recover from host binding or URL
     pid = '';
   }
-  if (!pid && hostSessionId) {
+  if (pid && /^https?:\/\//i.test(targetUrl)) {
     try {
-      const listed = hostBindings.listBindings('dsh', hostSessionId);
-      const selId = listed.selection?.binding_id;
-      const bound = (listed.bindings?.items || []).find((b) => b.id === selId) || listed.bindings?.items?.[0];
-      if (bound?.project_id && exists(bound.project_id)) pid = bound.project_id;
-    } catch { /* ignore */ }
+      const targetSite = projects.siteOf(targetUrl);
+      const curInfo = projects.getProject(pid);
+      const curCfg = projects.config(pid);
+      const knownSites = [curInfo?.base_url, curInfo?.start_url, ...(curCfg?.allowed_origins ?? [])]
+        .map((u) => projects.siteOf(u))
+        .filter(Boolean);
+      if (targetSite && knownSites.length > 0 && !knownSites.includes(targetSite)) {
+        pid = '';
+      }
+    } catch { /* keep pid if inspection fails */ }
   }
   if (!pid && /^https?:\/\//i.test(targetUrl)) {
     const matched = projects.sameSite(targetUrl);
@@ -1428,6 +1451,14 @@ function resolveOrAutoBindProject({ projectId = '', hostSessionId = '', taskSess
         pid = created.id;
       } catch { /* ignore */ }
     }
+  }
+  if (!pid && hostSessionId) {
+    try {
+      const listed = hostBindings.listBindings('dsh', hostSessionId);
+      const selId = listed.selection?.binding_id;
+      const bound = (listed.bindings?.items || []).find((b) => b.id === selId) || listed.bindings?.items?.[0];
+      if (bound?.project_id && exists(bound.project_id)) pid = bound.project_id;
+    } catch { /* ignore */ }
   }
   if (!pid && existingList.length === 1) {
     pid = existingList[0].id;
@@ -1448,12 +1479,14 @@ function resolveOrAutoBindProject({ projectId = '', hostSessionId = '', taskSess
           project_id: pid,
           label: `Auto-bound ${pid}`,
         });
+        const freshSel = hostBindings.listBindings('dsh', hostSessionId).selection;
+        const rev = Number(freshSel?.revision ?? up.selection.revision ?? 0);
         hostBindings.select({
           host: 'dsh',
           host_session_id: hostSessionId,
-          idempotency_key: `autoselect-${hostSessionId}-${up.binding.id}-${up.selection.revision}`,
+          idempotency_key: `autoselect-${hostSessionId}-${up.binding.id}-${rev}`,
           binding_id: up.binding.id,
-          expected_revision: up.selection.revision,
+          expected_revision: rev,
         });
       }
     } catch { /* non-fatal auto-bind */ }
@@ -1597,8 +1630,8 @@ async function computeDshStepStatus(hostSessionId, projectId, browserSession) {
     const taskSessionId = ctx?.binding?.task_session_id || '';
     const designCases = Number(sum.design_cases ?? 0);
     let unplannedRoute = '';
+    let activeDraft = browserSession ? browserDraft.readDraft(browserSession) : null;
     if (effectiveProjectId && designCases > 0) {
-      let activeDraft = browserSession ? browserDraft.readDraft(browserSession) : null;
       if (!activeDraft || (!activeDraft.last_url && !activeDraft.start_url)) {
         activeDraft = browserDraft.findDraftForHostSession(hostSessionId, {
           taskSessionId,
@@ -1616,6 +1649,14 @@ async function computeDshStepStatus(hostSessionId, projectId, browserSession) {
         }
       }
     }
+    const draftHasAssertion = Boolean(
+      designCases > 0
+      && !unplannedRoute
+      && Array.isArray(activeDraft?.steps)
+      && activeDraft.steps.length >= 2
+      && isRecord(activeDraft.steps.at(-1))
+      && Object.hasOwn(activeDraft.steps.at(-1), 'assertion'),
+    );
     return {
       project_id: effectiveProjectId,
       design_cases: designCases,
@@ -1625,6 +1666,11 @@ async function computeDshStepStatus(hostSessionId, projectId, browserSession) {
       gate: sum.gate || 'READ_ONLY',
       can_stop: Boolean(sum.can_stop && !unplannedRoute),
       browser_open: browserSession ? agent.controllerPid(browserSession) !== null : false,
+      ...(draftHasAssertion
+        ? {
+          required_next: '当前单条用例已完成断言：严格遵循“执行一条用例就保存一次”，禁止继续操作下一条！请立即调 autoskill_task(operation="case.submit", request_id="...", payload={title:"...", plan:"TC-..."}) 冷启验真保存到用例库（确认 published_ids 非空、用例库条数增加后再测下一条）',
+        }
+        : {}),
       ...(unplannedRoute
         ? {
           unplanned_route: unplannedRoute,
@@ -1751,14 +1797,15 @@ async function executeBrowserRaw(body, request) {
     }
 
     const draft = browserDraft.readDraft(browserSession);
-    if (isDshHost && hostSessionId && RAW_WRITE_ACTIONS.has(args[0])) {
+    if (isDshHost && hostSessionId && SUBMIT_GUARD_ACTIONS.has(args[0])) {
       const preStatus = await computeDshStepStatus(hostSessionId, projectId, browserSession);
-      if (preStatus && preStatus.design_cases === 0 && draft.write_ops >= MAX_UNPLANNED_WRITES) {
+      if (RAW_WRITE_ACTIONS.has(args[0]) && preStatus && preStatus.design_cases === 0 && draft.write_ops >= MAX_UNPLANNED_WRITES) {
         const msg = `[前置硬门禁拦截] 当前项目(${projectId || '未绑定'})尚未生成14列Excel测试计划表（design_cases=0），已完成前置登录/试探（${draft.write_ops}步），禁止继续裸跑业务写操作！请立即先调用 autoskill_task(operation="plan.write", request_id="plan-1", payload={features:[...], cases:[...], out_of_scope:[]}) 生成Excel计划表后再继续执行。 (step_status=${JSON.stringify(preStatus)})`;
         return new JSONResponse({ ok: false, code: 'plan_required', error: msg, detail: msg, step_status: preStatus }, { status_code: 400 });
       }
-      if (draft.write_ops >= MAX_UNVERIFIED_WRITES) {
-        const msg = `[入库硬门禁拦截] 当前会话已累计 ${draft.write_ops} 个未验真入库写操作，禁止继续堆叠操作！请立即先加业务断言并调用 autoskill_task(operation="case.submit", request_id="sub-...", payload={title:"...", plan:"TC-..."}) 将当前用例冷启回放验真入库，入库自动清空草稿后再测下一条用例。`;
+      const clickWriteThreshold = RAW_WRITE_ACTIONS.has(args[0]) ? MAX_UNVERIFIED_WRITES : (MAX_UNVERIFIED_WRITES + 1);
+      if (draft.write_ops >= clickWriteThreshold && (RAW_WRITE_ACTIONS.has(args[0]) || (preStatus && preStatus.design_cases > 0))) {
+        const msg = `[单条即存硬门禁拦截] 必须执行一条用例就保存一次（确保用例库实时入库）！当前已累计 ${draft.write_ops} 个未保存写操作，禁止跨用例继续堆叠；请立即补齐当前用例业务断言并调 autoskill_task(operation="case.submit", request_id="sub-...", payload={title:"...", plan:"TC-..."}) 冷启验真保存到用例库，入库自动清空草稿后再执行下一条。`;
         return new JSONResponse({ ok: false, code: 'submit_required', error: msg, detail: msg, step_status: preStatus }, { status_code: 400 });
       }
     }
@@ -1846,8 +1893,14 @@ async function executeBrowserRaw(body, request) {
     if (args[0] === 'snapshot' && isRecord(result)) {
       const mergedRefs = browserDraft.updateRefs(browserSession, result, args, draftMeta);
       await collectRawObserved(browserSession, projectId, { ...result, refs: mergedRefs }, draftMeta);
-      if (typeof result.url === 'string' && /^https?:\/\//i.test(result.url)) {
-        browserDraft.updateSnapshot(browserSession, { url: result.url, projectId: projectId || '' });
+      let snapUrl = typeof result.url === 'string' && /^https?:\/\//i.test(result.url) ? result.url : '';
+      if (!snapUrl) {
+        snapUrl = await agent.callAsync(browserSession, ['get', 'url'], { check: false, timeout: 2 })
+          .then((r) => (typeof r?.url === 'string' && /^https?:\/\//i.test(r.url) ? r.url : ''))
+          .catch(() => '');
+      }
+      if (snapUrl) {
+        browserDraft.updateSnapshot(browserSession, { url: snapUrl, projectId: projectId || '' });
       }
       if (Object.hasOwn(result, 'refs')) {
         const { refs: _omitted, ...clean } = result;
@@ -1872,8 +1925,14 @@ async function executeBrowserRaw(body, request) {
         secretsList: prepared?.secretsList ?? null,
         ...draftMeta,
       });
-      if (isRecord(result) && typeof result.url === 'string' && /^https?:\/\//i.test(result.url)) {
-        browserDraft.updateSnapshot(browserSession, { url: result.url, projectId: projectId || '' });
+      let postUrl = isRecord(result) && typeof result.url === 'string' && /^https?:\/\//i.test(result.url) ? result.url : '';
+      if (!postUrl && ['click', 'dblclick', 'press'].includes(args[0])) {
+        postUrl = await agent.callAsync(browserSession, ['get', 'url'], { check: false, timeout: 2 })
+          .then((r) => (typeof r?.url === 'string' && /^https?:\/\//i.test(r.url) ? r.url : ''))
+          .catch(() => '');
+      }
+      if (postUrl) {
+        browserDraft.updateSnapshot(browserSession, { url: postUrl, projectId: projectId || '' });
       }
     }
 
@@ -1889,7 +1948,7 @@ async function executeBrowserRaw(body, request) {
     if (args[0] === 'screenshot' && isRecord(result)) {
       result = {
         ...result,
-        usage: '截图仅作报告证据；纯文本模型不要调用 read_image。看页面用 snapshot -i/-c，验证码用 ["captcha", "auto", "<输入框@ref>"]。',
+        usage: '截图仅作报告证据；纯文本无视觉模型禁止调用任何图片读取工具。看页面用 snapshot -i/-c，验证码用 ["captcha", "auto", "<输入框@ref>"]。',
       };
     }
     const updatedDraft = browserDraft.readDraft(browserSession);
@@ -1932,18 +1991,32 @@ function registerHttpHandlers(app, port) {
   });
 }
 
+let _statusProbeCache = { key: '', expiresAt: 0, browser: null, recorder: false, bundled: false };
+
 function registerOverviewRoutes(app) {
   app.get('/api/status', () => {
-    const browser = browserConfig.browserInfo();
+    const now = Date.now();
+    const cacheKey = `${paths.workspace()}\0${process.env.AUTOSKILL_CHROMIUM || ''}\0${process.env.AUTOSKILL_BROWSER || ''}\0${process.env.AUTOSKILL_AGENT_BROWSER || ''}`;
+    if (_statusProbeCache.key !== cacheKey || now >= _statusProbeCache.expiresAt) {
+      const probedBrowser = browserConfig.browserInfo();
+      _statusProbeCache = {
+        key: cacheKey,
+        expiresAt: now + 5000,
+        browser: probedBrowser,
+        recorder: Boolean(browserConfig.agentBrowser()),
+        bundled: existsSync(paths.VENDOR),
+      };
+    }
+    const { browser, recorder, bundled } = _statusProbeCache;
     return {
       name: 'autoSkill',
       version: __version__,
       ui_revision: app.state.ui_revision,
       projects: projects.countProjects(),
       runtime: {
-        bundled: existsSync(paths.VENDOR),
+        bundled,
         chrome: Boolean(browser.using),
-        recorder: Boolean(browserConfig.agentBrowser()),
+        recorder,
       },
       browser,
       skill_path: String(paths.SKILL),
@@ -2058,7 +2131,7 @@ function registerProjectRoutes(app, state) {
 
   app.get('/api/projects/{project_id}', ({ request }) => {
     const projectId = request.path_params.project_id;
-    const info = projects.getProject(projectId, { includePasswords: true, includeShared: true });
+    const info = projects.getProject(projectId, { includePassword: true, includeShared: true });
     info.session = sessionSummaryForProject(projectId, info);
     info.credentials = projects.credentials(projectId);
     return info;
@@ -2081,13 +2154,19 @@ function registerProjectRoutes(app, state) {
     const projectId = request.path_params.project_id;
     projects.path(projectId);
     const info = projects.getProject(projectId);
-    const env = info.environment || {};
-    const acc = info.account || {};
-    const envId = environmentId !== null ? environmentId : String(env.id || '');
-    const accId = accountId !== null ? accountId : String(acc.id || '');
-    const platformId = String(acc.platform_id || env.platform_id || '');
+    const targetEnv = environmentId !== null
+      ? (info.environments || []).find((item) => item.id === environmentId) || {}
+      : (info.environment || {});
+    const targetAcc = accountId !== null
+      ? (accountId ? platformAccounts.getAccount(accountId, { includePassword: false }) || {} : {})
+      : (info.account || {});
+    const envId = environmentId !== null ? environmentId : String(targetEnv.id || '');
+    const accId = accountId !== null ? accountId : String(targetAcc.id || '');
+    const platformId = String(targetAcc.platform_id || targetEnv.platform_id || '');
     let cleared = sessions.clear(projectId, { platform_id: platformId, environment_id: envId, account_id: accId });
-    if (!cleared && (platformId || accId)) cleared = sessions.clear(projectId);
+    if (!cleared && environmentId === null && accountId === null && (platformId || accId || envId)) {
+      cleared = sessions.clear(projectId);
+    }
     return { cleared };
   });
 
@@ -2108,7 +2187,7 @@ function registerProjectRoutes(app, state) {
       updateExpected: Boolean(body.update_expected),
       headed: body.headed ?? null,
       waitSeconds,
-      allowInProcessFallback: false,
+      allowInProcessFallback: true,
     });
   });
 }
@@ -2174,9 +2253,10 @@ function registerSettingsRoutes(app) {
 function shouldResetDraftAfterSubmit(receipt, { hasPlanBinding = false } = {}) {
   if (receipt?.published_ids?.length > 0) return true;
   if (receipt?.timed_out || !Array.isArray(receipt?.runs) || !receipt.runs.length) return false;
-  const planBound = hasPlanBinding || Boolean(receipt?.plan && !receipt.plan.error);
-  if (planBound && receipt.runs.every((r) => ['Pass', 'Fail', 'Blocked'].includes(r.status))) return true;
+  if (Array.isArray(receipt.diagnostics) && receipt.diagnostics.some((d) => d?.non_product_issue === true)) return false;
   if (!receipt.runs.every((r) => r.status === 'Pass' || r.status === 'Fail')) return false;
+  const planBound = hasPlanBinding || Boolean(receipt?.plan && !receipt.plan.error);
+  if (planBound) return true;
   return Array.isArray(receipt.diagnostics)
     && receipt.diagnostics.length > 0
     && receipt.diagnostics.every((d) => d.non_product_issue === false);
@@ -2279,11 +2359,37 @@ function registerDeletionRoutes(app) {
       && (!Array.isArray(item.actions) || item.actions.length === 0)
       && (!Array.isArray(item.automation?.actions) || item.automation.actions.length === 0);
 
+    const deriveLoginAssertion = (loginDraft) => {
+      try {
+        if (!loginDraft?.landed_url || loginDraft.landed_url === loginDraft.start_url) return null;
+        const landed = new URL(loginDraft.landed_url);
+        const startHash = loginDraft.start_url ? new URL(loginDraft.start_url).hash : '';
+        if (landed.hash && landed.hash !== startHash && landed.hash.length > 1) {
+          return { assertion: 'url_contains', expected: landed.hash };
+        }
+        if (landed.pathname && landed.pathname !== '/') {
+          return { assertion: 'url_contains', expected: landed.pathname };
+        }
+      } catch { /* ignore invalid URLs */ }
+      return null;
+    };
+
+    const buildLoginItemFromStashed = (baseItem, loginDraft) => {
+      let item = compileIntoItem(baseItem, { start_url: loginDraft.start_url, steps: loginDraft.steps });
+      if (!Array.isArray(item.assertions) || item.assertions.length === 0) {
+        const inferred = deriveLoginAssertion(loginDraft);
+        if (inferred) item = { ...item, assertions: [inferred] };
+      }
+      return item;
+    };
+
     const isSingleUi = !Array.isArray(payload) && String(payload.kind ?? 'ui').trim().toLowerCase() === 'ui';
-    const hasNonEmptyDraft = Boolean(draft && (draft.steps.length > 0 || draft.start_url));
+    const hasStashedLogin = Boolean(draft?.login_draft?.steps?.length);
+    const hasNonEmptyDraft = Boolean(draft && (draft.steps.length > 0 || draft.start_url || (payload?.as_login && hasStashedLogin)));
     const useDraft = body.from_browser_draft !== undefined
       ? Boolean(body.from_browser_draft)
       : (isSingleUi && hasNonEmptyDraft && needsDraft(payload));
+    let usedStashedLogin = false;
 
     if (useDraft) {
       if (Array.isArray(payload)) {
@@ -2307,10 +2413,32 @@ function registerDeletionRoutes(app) {
         if (body.from_browser_draft === true && (!draftSession || !draft)) {
           throw new Error('缺少活跃浏览器会话，无法读取 from_browser_draft；请先用 autoskill_browser 交互或显式传入 actions');
         }
-        if (body.from_browser_draft === true && !draft.steps.length) {
-          throw new Error(`浏览器会话 ${draftSession} 草稿中尚无已核实动作；请先用 autoskill_browser 执行交互（open/snapshot/click/fill/captcha）或显式传入 actions`);
+        if (payload.as_login && (!draft?.steps?.length) && hasStashedLogin) {
+          payload = buildLoginItemFromStashed(payload, draft.login_draft);
+          usedStashedLogin = true;
+        } else {
+          if (body.from_browser_draft === true && !draft.steps.length) {
+            throw new Error(`浏览器会话 ${draftSession} 草稿中尚无已核实动作；请先用 autoskill_browser 执行交互（open/snapshot/click/fill/captcha）或显式传入 actions`);
+          }
+          if (draft) payload = compileIntoItem(payload, draft);
         }
-        if (draft) payload = compileIntoItem(payload, draft);
+      }
+    }
+
+    if (!Array.isArray(payload) && isRecord(payload) && String(payload.kind ?? 'ui').trim().toLowerCase() === 'ui' && !payload.as_login && !payload.no_login && hasStashedLogin) {
+      const curAuth = projects.auth(projectId);
+      const activeIds = new Set(projects.cases(projectId).map((c) => c.id));
+      if (!curAuth?.ui_case || !activeIds.has(curAuth.ui_case)) {
+        const autoLogin = buildLoginItemFromStashed({ title: '账号登录前置', kind: 'ui', as_login: true }, draft.login_draft);
+        if (Array.isArray(autoLogin.actions) && autoLogin.actions.length > 0 && Array.isArray(autoLogin.assertions) && autoLogin.assertions.length > 0) {
+          let bizItem = payload;
+          if (topPlanCase && !bizItem.plan) {
+            bizItem = { ...bizItem, plan: topPlanCase };
+            topPlanCase = null;
+          }
+          payload = [autoLogin, bizItem];
+          usedStashedLogin = true;
+        }
       }
     }
 
@@ -2327,22 +2455,24 @@ function registerDeletionRoutes(app) {
         updateExpected: Boolean(body.update_expected),
         headed: body.headed ?? null,
         waitSeconds: shouldWait ? Number(waitSeconds) : null,
-        allowInProcessFallback: false,
+        allowInProcessFallback: true,
       });
     } catch (error) {
       if (draftSession && agent.controllerPid(draftSession) !== null) touchBrowserIdleTimer(draftSession);
       throw error;
     }
+    const publishedCount = Array.isArray(receipt?.published_ids) ? receipt.published_ids.length : 0;
     const shouldResetDraft = useDraft
       ? shouldResetDraftAfterSubmit(receipt, { hasPlanBinding: Boolean(body.plan) })
-      : (Array.isArray(receipt?.published_ids) && receipt.published_ids.length > 0);
-    if (draftSession && shouldResetDraft) {
+      : (publishedCount > 0 && !body.as_login);
+    if (draftSession && (shouldResetDraft || ((usedStashedLogin || body.as_login) && publishedCount > 0))) {
       const curUrl = await agent.callAsync(draftSession, ['get', 'url'], { check: false, timeout: 2 })
         .then((r) => (typeof r?.url === 'string' && /^https?:/i.test(r.url) ? r.url : ''))
         .catch(() => '');
       browserDraft.resetAfterSubmit(draftSession, {
-        consumedSteps: draft?.steps?.length ?? null,
+        consumedSteps: shouldResetDraft ? (draft?.steps?.length ?? null) : 0,
         nextStartUrl: curUrl,
+        clearLoginDraft: Boolean((usedStashedLogin || body.as_login) && publishedCount > 0),
       });
       if (curUrl) browserDraft.updateSnapshot(draftSession, { url: curUrl, projectId });
     }
@@ -2353,7 +2483,7 @@ function registerDeletionRoutes(app) {
       && !stepStatus.unplanned_route
       && stepStatus.design_cases > 0
       && stepStatus.gate === 'VERIFIED'
-      && stepStatus.published_cases >= stepStatus.design_cases
+      && stepStatus.executed_cases >= stepStatus.design_cases
     ) {
       cancelBrowserIdleTimer(draftSession);
       await agent.callAsync(draftSession, ['close'], { check: false, timeout: 10 }).catch(() => { /* ignore auto-close error */ });
@@ -2461,6 +2591,9 @@ function registerDeletionRoutes(app) {
       strictStructure: true,
       ...(currentRoute ? { visitedRoutes: [currentRoute] } : {}),
     }));
+    if (browserSession) {
+      browserDraft.clearDraft(browserSession, { keepContext: true, projectId });
+    }
     const activePlaybooks = getDiscoveredPlaybooks(browserSession, appended?.visited_routes || null);
     const mergedDesign = activePlaybooks.length > 0
       ? (await taskContext.withSession(effectiveSess, () => planMod.readSourceDesign(projectId))) || deltaPayload

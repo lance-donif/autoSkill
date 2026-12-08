@@ -88,8 +88,13 @@ export class Tabs {
         for (const h of unknown) {
           if (!item.url) continue;
           const hUrl = await this.url(h);
-          if (Tabs.destination(hUrl) === Tabs.destination(item.url)) {
-            matches.push(h);
+          if (!hUrl) continue;
+          try {
+            if (Tabs.destination(hUrl) === Tabs.destination(item.url)) {
+              matches.push(h);
+            }
+          } catch {
+            // Skip transient unparseable tab URLs while navigation is initializing.
           }
         }
         let handle = null;

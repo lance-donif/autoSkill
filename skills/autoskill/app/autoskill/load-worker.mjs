@@ -262,7 +262,10 @@ export class Campaign {
 
   async execute() {
     const userTasks = [];
+    let spawned = 0;
     const spawnUsers = (count) => {
+      if (count <= 0) return;
+      spawned += count;
       for (let i = 0; i < count; i += 1) {
         const user = new FrozenAPIUser(this);
         userTasks.push(user.run());
@@ -275,7 +278,6 @@ export class Campaign {
     const intervalMs = ramp > 0 && this.level > 1 ? 1000 / rate : 0;
 
     const monitorLoop = (async () => {
-      let spawned = 0;
       const start = performance.now();
       while (true) {
         if (spawned < this.level) {
@@ -284,7 +286,6 @@ export class Campaign {
             : this.level;
           if (targetSpawn > spawned) {
             spawnUsers(targetSpawn - spawned);
-            spawned = targetSpawn;
           }
         }
         this.check();

@@ -110,7 +110,7 @@ function parseSyncPack(archivePath) {
 
 export function importFile(
   archivePath,
-  { overwrite = false, strategy = 'prefer_local', force = false, root = workspace() } = {},
+  { overwrite = false, strategy = 'prefer_local', force = false, sourceName = '', root = workspace() } = {},
 ) {
   const resolved = resolvePath(String(archivePath));
   if (!isFile(resolved)) throw new Error(`同步包不存在：${resolved}`);
@@ -178,7 +178,7 @@ export function importFile(
           overwrite,
           strategy,
           root,
-          source: basename(resolved),
+          source: String(sourceName || '').trim() || basename(resolved),
           requirementRecords: entry.requirementRecords ?? null,
         },
       );
@@ -262,8 +262,10 @@ export function scan(
   return { scanned, imported, deferred, skipped, errors };
 }
 
-export function autoscan({ directories = [], ...options } = {}) {
-  const dirs = Array.isArray(directories) ? directories : [directories];
+export function autoscan({ directories = null, ...options } = {}) {
+  const dirs = directories === null || directories === undefined
+    ? [syncDir(options.root ?? workspace())]
+    : (Array.isArray(directories) ? directories : [directories]);
   const combined = { scanned: 0, imported: [], deferred: [], skipped: [], errors: [] };
   for (const dir of dirs) {
     if (!dir) continue;

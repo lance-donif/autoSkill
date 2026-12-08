@@ -53,7 +53,7 @@ export function configuration(spec) {
     return load;
   }
   load.concurrency = integer('concurrency', '并发数', Object.hasOwn(spec, 'iterations') ? 1 : undefined);
-  if (Object.hasOwn(spec, 'iterations') && (!Object.hasOwn(spec, 'mode') || spec.driver === 'node24' || spec.driver === 'locust')) {
+  if (Object.hasOwn(spec, 'iterations') && spec.iterations !== undefined && spec.iterations !== null) {
     load.iterations = integer('iterations', '迭代次数');
     load.ramp_up_seconds = seconds('ramp_up_seconds', '渐增时间', { zero: true });
     return load;

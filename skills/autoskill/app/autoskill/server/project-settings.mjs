@@ -95,7 +95,7 @@ export function sessionSummaryForProject(projectId, info) {
   const platformId = String(acc.platform_id || env.platform_id || '');
   const envId = String(env.id || '');
   const accountId = String(acc.id || '');
-  if (platformId || accountId) {
+  if (platformId || envId || accountId) {
     return sessions.summary(projectId, { platform_id: platformId, environment_id: envId, account_id: accountId });
   }
   return sessions.summary(projectId);

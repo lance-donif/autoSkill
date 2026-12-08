@@ -1,6 +1,7 @@
 ---
 name: test-cases
 description: 生成、迁移与校验 14 列功能测试用例，支持四级分层、三级场景拆解与结果保护。
+user-invocable: false
 ---
 
 # 测试用例规范

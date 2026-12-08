@@ -182,6 +182,8 @@ function binaryInfo(file, root = workspace()) {
   };
 }
 
+const engineFileHashCache = new Map();
+
 export function engineIdentity(engine, browser, root = workspace()) {
   const appDir = join(SKILL, 'app/autoskill');
   const implementations = [
@@ -206,9 +208,10 @@ export function engineIdentity(engine, browser, root = workspace()) {
   const implementation = {};
   for (const name of implementations) {
     const file = join(appDir, name);
-    implementation[name] = isFile(file)
-      ? createHash('sha256').update(readFileSync(file)).digest('hex')
-      : null;
+    if (!engineFileHashCache.has(file)) {
+      engineFileHashCache.set(file, isFile(file) ? createHash('sha256').update(readFileSync(file)).digest('hex') : null);
+    }
+    implementation[name] = engineFileHashCache.get(file);
   }
   return {
     adapter: browser ? engine : 'http',
@@ -508,7 +511,7 @@ function computeScope(casesMap, caseId, config, auth, sources, engines, credenti
 }
 
 function loadScopedSession(projectId, platformId, environmentId, accountId, root = workspace()) {
-  if (platformId || accountId) {
+  if (platformId || environmentId || accountId) {
     return sessions.load(projectId, { platformId, environmentId, accountId }, root);
   }
   return sessions.load(projectId, {}, root);

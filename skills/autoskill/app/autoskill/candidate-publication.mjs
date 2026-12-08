@@ -425,8 +425,6 @@ export async function queue(candidateId, {
       }
     } catch (error) { for (const id of job.ready) batch.preparation_errors[id] = error.message; }
   }
-  for (const run of prepared) await withWorkspace(root, () => runnerMod.enqueue(run));
-
   withProjectLock(initialTask.project_id, () => {
     const task = read(candidateId, root);
     batch.run_ids = prepared.map((run) => run.id);
@@ -442,6 +440,8 @@ export async function queue(candidateId, {
     }
   }, root);
 
+  for (const run of prepared) await withWorkspace(root, () => runnerMod.enqueue(run));
+
   if (prepared.length && syncFolders.size) {
     const plan = planMod ?? await import('./plan.mjs');
     for (const run of prepared) await bindRun(run, { candidateId, planCase, sync: false, runner: runnerMod, planMod: plan, root });
@@ -451,6 +451,7 @@ export async function queue(candidateId, {
   if (start && prepared.length) {
     const jobsMod = jobs ?? await import('./server/jobs.mjs');
     workerStatus = jobsMod.ensureWorker?.()?.status ?? 'running';
+    jobsMod.wakeWorkers?.();
   }
   return {
     candidate_id: candidateId, batch_id: batch.id,

@@ -9,6 +9,21 @@ export const ALL_FOLDERS = '__all__';
 const foldersByTree = new WeakMap();
 const expandedByProject = new Map();
 
+function expandFolderAncestors(projectId, tree, folderId) {
+  if (!expandedByProject.has(projectId)) expandedByProject.set(projectId, new Set([ALL_FOLDERS]));
+  const expanded = expandedByProject.get(projectId);
+  expanded.add(ALL_FOLDERS);
+  if (!folderId) return;
+  const byId = new Map((tree.folders || []).map((item) => [item.id, item]));
+  let current = folderId;
+  const visited = new Set();
+  while (current && !visited.has(current)) {
+    visited.add(current);
+    expanded.add(current);
+    current = byId.get(current)?.parent_id || null;
+  }
+}
+
 export function folderPath(tree, folderId) {
   if (!foldersByTree.has(tree)) foldersByTree.set(tree, new Map(tree.folders.map((item) => [item.id, item])));
   const byId = foldersByTree.get(tree);
@@ -91,6 +106,7 @@ export function folderEditor(project, tree, parentId, folder = null) {
       await api(`/projects/${encodeURIComponent(project.id)}/folders` + (folder ? '/' + encodeURIComponent(folder.id) : ''), {
         method: folder ? 'PATCH' : 'POST', body: { name: name.value, parent_id: parent.value || null, expected_revision: tree.revision },
       });
+      if (parent.value) expandFolderAncestors(project.id, tree, parent.value);
       closeOverlay();
       toast(folder ? '文件夹已保存' : '文件夹已创建');
       refresh();

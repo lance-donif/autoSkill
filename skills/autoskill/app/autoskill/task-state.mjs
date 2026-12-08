@@ -170,7 +170,11 @@ export function _watch(file) {
   setBounded(watched, WATCHED_ROOTS, rootKey, files);
   if (files !== null && files !== undefined) {
     files.add(String(file));
-    if (files.size > WATCHED_FILES) watched.set(rootKey, null);
+    while (files.size > WATCHED_FILES) {
+      const oldest = files.values().next().value;
+      if (oldest === undefined) break;
+      files.delete(oldest);
+    }
   }
   return file;
 }
@@ -329,11 +333,15 @@ export function watchCurrent(projectId) {
   }
 }
 
-export function currentResult(projectId, caseObj, row, { connection = null } = {}) {
+export function currentResult(projectId, caseObj, row, { connection = null, currentCapture = null, runRow = null } = {}) {
   return projection(() => {
     const historical = result(row, null, { connection });
     watchCurrent(projectId);
-    const current = Boolean(caseObj) && executionInputs.resultScopeCurrent(projectId, caseObj, row, { root: currentRoot() });
+    const current = Boolean(caseObj) && executionInputs.resultScopeCurrent(projectId, caseObj, row, {
+      current: currentCapture,
+      run: runRow,
+      root: currentRoot(),
+    });
     const value = { ...historical, current, historical_outcome: historical.outcome };
     if (!current) {
       value.outcome = 'not_run';

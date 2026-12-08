@@ -13,7 +13,7 @@ import { readRequirementRecords } from './project-files.mjs';
 import * as projects from './projects.mjs';
 import * as ir from './replay/ir.mjs';
 
-const ACTION_VALUE_FIELDS = new Set(['url', 'value', 'key', 'tab', 'active', 'image', 'image_context']);
+const ACTION_VALUE_FIELDS = new Set(['url', 'value', 'key', 'tab', 'active', 'image', 'image_context', 'files', 'response', 'prompt_text']);
 const TARGET_FIELDS = new Set(['locators', 'selector', 'placeholder', 'role', 'context']);
 const PROVENANCE_FIELDS = ['oracle', 'functional_design'];
 const DOCUMENT_FIELDS = ['preconditions', 'steps', 'expected', 'module', 'priority', 'requirement_ids'];
@@ -100,7 +100,7 @@ function cleanAction(step, previous) {
   Reflect.deleteProperty(step, '_edit_id');
   if (step.action !== previous.action) {
     const [needsTarget, required] = ir.ACTIONS[step.action] ?? [false, []];
-    const allowed = new Set([...required, ...(step.action === 'captcha' ? ['image_context'] : [])]);
+    const allowed = new Set([...required, ...(step.action === 'captcha' ? ['image_context'] : []), ...(step.action === 'dialog' ? ['prompt_text'] : [])]);
     for (const key of ACTION_VALUE_FIELDS) {
       if (!allowed.has(key)) Reflect.deleteProperty(step, key);
     }

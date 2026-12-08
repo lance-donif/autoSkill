@@ -22,7 +22,7 @@ import {
   deleteProject,
 } from './projects.mjs';
 import { names as listSecretNames } from './secrets.mjs';
-import { ensureInternalId, referencedAccountIds, stripPasswords } from './sync-conflicts.mjs';
+import { ensureInternalId, mergePlatformAccounts, referencedAccountIds, stripPasswords } from './sync-conflicts.mjs';
 import { copyWindowsDacl } from './win32.mjs';
 import { openZip, packZip } from './zip.mjs';
 
@@ -125,12 +125,18 @@ function selectCasesForSync(projectId, casesList, rootDir) {
   return passed;
 }
 
-function buildArchiveEntries(projectIds, { syncOnly = false, includePlatformAccounts = true, root = workspace() } = {}) {
+function buildArchiveEntries(
+  projectIds,
+  { syncOnly = false, caseIds = null, includeEnvironments = true, includePlatformAccounts = true, root = workspace() } = {},
+) {
   const selectedIds = projectIds?.length
     ? projectIds.map((id) => String(id).trim()).filter(Boolean)
     : listProjects(root).map((item) => item.id);
   if (!selectedIds.length) throw new Error('没有可打包的项目');
 
+  const allowedCaseIds = Array.isArray(caseIds) && caseIds.length > 0
+    ? new Set(caseIds.map((id) => String(id).trim()).filter(Boolean))
+    : null;
   const entries = [];
   const manifestProjects = [];
   const accountIdRefs = new Set();
@@ -139,7 +145,7 @@ function buildArchiveEntries(projectIds, { syncOnly = false, includePlatformAcco
     const docs = projectDocuments(projectId, root);
     const projectDir = projectPath(projectId, root);
     const allCases = readProjectCases(projectId, { root });
-    const selectedCases = syncOnly
+    let selectedCases = syncOnly
       ? selectCasesForSync(projectId, allCases, root)
       : allCases.map((c) => {
           const copy = structuredClone(c);
@@ -147,9 +153,17 @@ function buildArchiveEntries(projectIds, { syncOnly = false, includePlatformAcco
           copy.extensions.internal_id = ensureInternalId(copy);
           return copy;
         });
+    if (allowedCaseIds) {
+      selectedCases = selectedCases.filter((item) => allowedCaseIds.has(String(item.id || '')));
+    }
 
     const safeAuth = stripPasswords(docs.auth || {});
     const safeConfig = stripPasswords(docs.config || {});
+    if (includeEnvironments === false) {
+      Reflect.deleteProperty(safeConfig, 'environments');
+      Reflect.deleteProperty(safeConfig, 'active_environment_id');
+      Reflect.deleteProperty(safeConfig, 'active_account_id');
+    }
     const safeMeta = stripPasswords(docs.metadata || {});
 
     entries.push({ name: `projects/${projectId}/project.json`, data: stableJson(safeMeta) });
@@ -188,11 +202,11 @@ function buildArchiveEntries(projectIds, { syncOnly = false, includePlatformAcco
   if (includePlatformAccounts) {
     const allPlatforms = listPlatforms(root);
     const allAccounts = listAccounts({ includePassword: false, includeShared: false, root });
-    const filteredAccounts = syncOnly && accountIdRefs.size > 0
+    const filteredAccounts = syncOnly
       ? allAccounts.filter((acct) => accountIdRefs.has(acct.id))
       : allAccounts;
     const platIds = new Set(filteredAccounts.map((a) => a.platform_id).filter(Boolean));
-    const filteredPlatforms = syncOnly && platIds.size > 0
+    const filteredPlatforms = syncOnly
       ? allPlatforms.filter((p) => platIds.has(p.id))
       : allPlatforms;
     const payload = {
@@ -214,9 +228,19 @@ function buildArchiveEntries(projectIds, { syncOnly = false, includePlatformAcco
   return { entries, manifest };
 }
 
-export function pack(outputPath = null, projectIds = null, { syncOnly = false, includePlatformAccounts = true, root = workspace() } = {}) {
+export function pack(
+  outputPath = null,
+  projectIds = null,
+  { syncOnly = false, caseIds = null, includeEnvironments = true, includePlatformAccounts = true, root = workspace() } = {},
+) {
   const destination = archiveFile(outputPath, '.zip', { mode: syncOnly ? 'sync' : 'full', root });
-  const { entries, manifest } = buildArchiveEntries(projectIds, { syncOnly, includePlatformAccounts, root });
+  const { entries, manifest } = buildArchiveEntries(projectIds, {
+    syncOnly,
+    caseIds,
+    includeEnvironments,
+    includePlatformAccounts,
+    root,
+  });
   const bytes = packZip(entries, { deterministic: true });
   mkdirSync(dirname(destination), { recursive: true });
   atomicWrite(destination, bytes);
@@ -384,6 +408,15 @@ export function importPack(archivePath, { overwrite = false, root = workspace() 
   const skipped = [];
   const failed = [];
   try {
+    if (zip.namelist().includes(PLATFORM_ACCOUNTS)) {
+      const payload = JSON.parse(zip.read(PLATFORM_ACCOUNTS).toString('utf8'));
+      if (isRecord(payload)) {
+        mergePlatformAccounts(payload.platforms || {}, payload.accounts || {}, {
+          strategy: overwrite ? 'overwrite' : 'prefer_local',
+          root,
+        });
+      }
+    }
     for (const item of manifest.projects ?? []) {
       const projectId = item.id;
       const members = byProject.get(projectId) ?? [];

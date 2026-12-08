@@ -384,7 +384,10 @@ export function update(taskId, spec) {
     if (spec.enabled === false && Object.keys(spec).every((k) => allowedPauseKeys.has(k))) {
       return updateDefinition(taskId, spec, { enabled: 0, next_due: null, updated_at: database.now() }, expected);
     }
-    const merged = clean({ ...current, ...spec }, { previous: current });
+    const candidate = { ...current, ...spec };
+    if (!Object.hasOwn(spec, 'environment_id')) Reflect.deleteProperty(candidate, 'environment_id');
+    if (!Object.hasOwn(spec, 'account_id')) Reflect.deleteProperty(candidate, 'account_id');
+    const merged = clean(candidate, { previous: current });
     const values = { ...merged, updated_at: database.now() };
     const enabled = Boolean(Object.hasOwn(spec, 'enabled') ? spec.enabled : current.enabled);
     values.enabled = Number(enabled);

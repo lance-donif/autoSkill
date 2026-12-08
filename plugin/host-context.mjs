@@ -74,7 +74,8 @@ export function attachContext(ctx, service, { timeoutMs = 1500 } = {}) {
       if (!context.binding && !(context.bindings?.items?.length) && !context.summary) return decision;
       const key = JSON.stringify([turn, context.context_revision, context.selection]);
       if (visibleSnapshot(agent, decision.messages) === key) return decision;
-      return { ...decision, messages: [...decision.messages, message(contextText(context, service.runtimeContext), context.context_revision, key)] };
+      const prior = decision.messages.filter((entry) => entry.source?.kind !== 'autoskill-context');
+      return { ...decision, messages: [...prior, message(contextText(context, service.runtimeContext), context.context_revision, key)] };
     } catch (error) {
       if (!signal.aborted) ctx.logger?.warn?.('autoSkill 恢复摘要暂不可用：' + String(error.message ?? error));
       return decision;

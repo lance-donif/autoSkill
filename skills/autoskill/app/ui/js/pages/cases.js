@@ -349,7 +349,7 @@ function CaseRow({ item, tree, update }) {
   const key = keyOf(item);
   const checked = selected.has(key);
   const openDetail = () => caseDrawer(item.project_id, item.case_id, item.last_run_at);
-  return v('tr', { class: 'click' + (checked ? ' selected' : ''), 'data-case': key, onClick: openDetail },
+  return v('tr', { class: checked ? 'selected' : '', 'data-case': key, onClick: openDetail },
     v('td', null, v('input', { class: 'check', type: 'checkbox', checked, 'aria-label': `选择 ${item.case_id}`,
       onClick: (event) => event.stopPropagation(),
       onChange: (event) => { picked([item], event.currentTarget.checked); update(); },

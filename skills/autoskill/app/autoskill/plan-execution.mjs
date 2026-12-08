@@ -99,6 +99,8 @@ export function register(value, { root = workspace() } = {}) {
   }, root);
 }
 
+export const DEFAULT_SESSION_SENTINEL = '__default__';
+
 export function registered(projectId, session = '', { root = workspace() } = {}) {
   const file = registryPath(root);
   taskState._watch(file);
@@ -113,7 +115,14 @@ export function registered(projectId, session = '', { root = workspace() } = {})
       matches.push({ ...value, folder });
     }
   }
-  const chosen = session ? (matches.find((v) => v.session === session) ?? null) : (matches[0] ?? null);
+  let chosen;
+  if (session === DEFAULT_SESSION_SENTINEL) {
+    chosen = matches.find((v) => v.session === '') ?? null;
+  } else if (session) {
+    chosen = matches.find((v) => v.session === session) ?? null;
+  } else {
+    chosen = matches[0] ?? null;
+  }
   return [chosen, matches];
 }
 

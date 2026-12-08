@@ -16,8 +16,9 @@ export function parseNumericValue(raw, valueKind = 'currency') {
   const text = String(raw ?? '').trim();
   if (!text) return null;
   const cleaned = text
+    .replace(/^(?:CNY|RMB|USD|EUR|GBP)\s*/i, '')
     .replace(/[¥￥$€£,\s]/g, '')
-    .replace(/%$/, '');
+    .replace(/(?:%|元|人民币|CNY|RMB|USD|EUR|GBP|件|笔|个|条|单|份|项|张|台|套|人|次)$/i, '');
   if (!/^[+-]?\d+(?:\.\d+)?$/.test(cleaned)) return null;
   const parsed = Number.parseFloat(cleaned);
   if (!Number.isFinite(parsed)) return null;

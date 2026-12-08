@@ -39,13 +39,15 @@ export function _folder(projectId, session, root = workspace()) {
   if (typeof session !== 'string') throw new Error('会话标识需要是文字');
   const [reg] = planExecution.registered(projectId, session, { root });
   if (reg) return reg.folder;
-  const identity = session ? createHash('sha256').update(session, 'utf8').digest('hex') : 'default';
+  const normalized = session === planExecution.DEFAULT_SESSION_SENTINEL ? '' : session;
+  const identity = normalized ? createHash('sha256').update(normalized, 'utf8').digest('hex') : 'default';
   return join(projects.path(projectId, root), 'testcases', 'design-plans', identity);
 }
 
 function withSelected(projectId, session, callback, root = workspace()) {
   const folder = _folder(projectId, session, root);
-  return withSession(session || null, () => plan.useFolder(
+  const effectiveSession = session === planExecution.DEFAULT_SESSION_SENTINEL ? '' : session;
+  return withSession(effectiveSession || null, () => plan.useFolder(
     folder,
     () => withProjectLock(projectId, () => plan._sheet_lock(projectId, () => callback(folder), root), root),
   ));
@@ -301,8 +303,11 @@ export function get(projectId, session = '', { root = workspace() } = {}) {
       return structuredClone(cached[2]);
     }
     const [selected, sessions] = planExecution.registered(projectId, session, { root });
-    const actualSession = selected ? selected.session : session;
-    const [result, watchFiles] = withSelected(projectId, actualSession, (folder) => {
+    const actualSession = selected
+      ? selected.session
+      : (session === planExecution.DEFAULT_SESSION_SENTINEL ? '' : session);
+    const lookupSession = actualSession === '' ? planExecution.DEFAULT_SESSION_SENTINEL : actualSession;
+    const [result, watchFiles] = withSelected(projectId, lookupSession, (folder) => {
       const view = buildView(projectId, actualSession, folder, root);
       const res = { ...view, ...planExecution.describe({ root }), sessions };
       const wf = planWatchFiles(projectId, folder, plan._file(root), Boolean(res.exists), root);

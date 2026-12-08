@@ -144,6 +144,7 @@ export function parseTarget(token) {
       return name ? { by: 'role', role, name } : { by: 'role', role };
     }
   }
+  if (text.startsWith('//') || text.startsWith('.//')) return { by: 'xpath', value: text };
   return { by: 'css', value: text };
 }
 
@@ -747,10 +748,30 @@ export async function awaitCandidateRuns(runIds, waitSeconds, {
 
   for (const rid of runIds) {
     const queuedSince = performance.now();
-    let [lastRecover, spawnAttempted] = [queuedSince, false];
+    let [lastRecover, spawnAttempted, inProcessAttempted] = [queuedSince, false, false];
     while (true) {
       const run = database.one('SELECT * FROM runs WHERE id = ?', [rid], root);
       if (!run) throw new Error('运行不存在');
+      if (
+        allowInProcessFallback
+        && !inProcessAttempted
+        && run.status === 'Blocked'
+        && String(run.reason || '').startsWith('无法启动运行进程')
+        && typeof runnerMod.execute === 'function'
+      ) {
+        inProcessAttempted = true;
+        database.execute(
+          "UPDATE runs SET status = 'Queued', reason = '', finished_at = NULL, started_at = NULL, pid = NULL, claim_token = '' WHERE id = ? AND status = 'Blocked'",
+          [rid], root,
+        );
+        const prevHeaded = process.env.AUTOSKILL_HEADED;
+        try { await withWorkspace(root, () => runnerMod.execute(rid)); }
+        finally {
+          if (prevHeaded === undefined) delete process.env.AUTOSKILL_HEADED;
+          else process.env.AUTOSKILL_HEADED = prevHeaded;
+        }
+        continue;
+      }
       if (database.FINISHED.includes(run.status)) break;
       const now = performance.now();
       if (run.status === 'Queued' && !spawnAttempted && typeof runnerMod.spawn === 'function') {

@@ -24,6 +24,13 @@ const SLEEP_INT = new Int32Array(new SharedArrayBuffer(4));
 
 export const _dispatchers = new Map();
 const _executors = new Map();
+let _inProcessWorkers = 0;
+const _workerWakeWaiters = new Set();
+
+export function wakeWorkers() {
+  for (const wake of _workerWakeWaiters) wake();
+  _workerWakeWaiters.clear();
+}
 let checkpointAfter = 0;
 
 function sleepSync(ms) {
@@ -64,13 +71,22 @@ function withWorkerLock(callback) {
 }
 
 function launchDispatcher(token) {
-  const child = spawn(process.execPath, [THIS_FILE, '--token', token], {
+  const baseOpts = {
     cwd: paths.APP,
     env: paths.childEnv(),
-    detached: true,
     stdio: 'ignore',
     windowsHide: true,
-  });
+  };
+  let child;
+  try {
+    child = spawn(process.execPath, [THIS_FILE, '--token', token], { ...baseOpts, detached: true });
+  } catch (err) {
+    if (process.platform === 'win32' && (err?.code === 'EACCES' || err?.code === 'EPERM')) {
+      child = spawn(process.execPath, [THIS_FILE, '--token', token], { ...baseOpts, detached: false });
+    } else {
+      throw err;
+    }
+  }
   const entry = { child, pid: child.pid, exited: false, status: null };
   child.once('exit', (code) => {
     entry.exited = true;
@@ -140,6 +156,9 @@ function reapDispatchers() {
 }
 
 export function ensureWorker() {
+  if (_inProcessWorkers > 0) {
+    return { status: 'running', pid: process.pid, reason: '' };
+  }
   reapDispatchers();
   return withNamedLock('queue-dispatcher', 'startup', () => {
     const deadline = performance.now() + 10_000;
@@ -401,6 +420,8 @@ export class Worker {
 
   start() {
     if (this._loopPromise || this._stopped) return;
+    _inProcessWorkers += 1;
+    this._counted = true;
     this._loopPromise = (async () => {
       let stamp = null;
       let deadline = 0;
@@ -412,7 +433,24 @@ export class Worker {
         }
         if (this._stopped) break;
         try {
-          await delay(200, undefined, { signal: this._abort.signal });
+          await new Promise((resolve, reject) => {
+            let timer = null;
+            const onAbort = () => {
+              if (timer) clearTimeout(timer);
+              _workerWakeWaiters.delete(onWake);
+              reject(new Error('aborted'));
+            };
+            const onWake = () => {
+              if (timer) clearTimeout(timer);
+              this._abort.signal.removeEventListener('abort', onAbort);
+              resolve();
+            };
+            if (this._abort.signal.aborted) { onAbort(); return; }
+            this._abort.signal.addEventListener('abort', onAbort, { once: true });
+            _workerWakeWaiters.add(onWake);
+            timer = setTimeout(onWake, 200);
+            timer.unref?.();
+          });
         } catch {
           break;
         }
@@ -421,6 +459,10 @@ export class Worker {
   }
 
   async close() {
+    if (this._counted) {
+      _inProcessWorkers = Math.max(0, _inProcessWorkers - 1);
+      this._counted = false;
+    }
     this._stopped = true;
     this._abort.abort();
     if (this._loopPromise) {

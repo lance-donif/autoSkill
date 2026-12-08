@@ -1,5 +1,6 @@
 // Dashboard counts and drill-down lists share scope and the central state projection.
 import * as database from '../database.mjs';
+import * as executionInputs from '../execution-inputs.mjs';
 import * as fileChanges from '../file-changes.mjs';
 import * as paths from '../paths.mjs';
 import * as projects from '../projects.mjs';
@@ -677,8 +678,7 @@ function latestCases(connection, group, cycleWhere) {
   return new Map(rowsList.map((row) => [`${row.project_id}\0${row.case_id}`, { ...row }]));
 }
 
-export function cases(scope, kind = null, addedOnly = false) {
-  return snapshot(scope, (snap) => {
+export const cases = cached('cases', (scope, kind = null, addedOnly = false) => snapshot(scope, (snap) => {
     let [where, args] = scope.where(null, 'c.project_id');
     const moment = scope.asOf();
     where += ' AND c.created_at < ? AND (c.archived_at IS NULL OR c.archived_at >= ?)';
@@ -702,6 +702,9 @@ export function cases(scope, kind = null, addedOnly = false) {
     const connection = snap.connection;
     let loaded = null;
     let definitions = {};
+    const captureByProjEngine = new Map();
+    const runById = new Map();
+    const selectRun = connection.prepare('SELECT * FROM runs WHERE id = ?');
     for (const group of batched(items, 64)) {
       const latestMap = latestCases(connection, group, cycleWhere);
       for (const item of group) {
@@ -718,7 +721,31 @@ export function cases(scope, kind = null, addedOnly = false) {
             }
             loaded = pid;
           }
-          state = taskState.currentResult(pid, definitions[cid] ?? null, latest, { connection });
+          let runRow = runById.get(latest.run_id);
+          if (runRow === undefined) {
+            runRow = selectRun.get(latest.run_id) ?? null;
+            runById.set(latest.run_id, runRow);
+          }
+          const caseDef = definitions[cid] ?? null;
+          let currentCapture = null;
+          if (caseDef && runRow) {
+            const capKey = `${pid}\0${runRow.engine || 'playwright'}`;
+            if (!captureByProjEngine.has(capKey)) {
+              try {
+                const activeIds = Object.values(definitions)
+                  .filter((c) => c && c.lifecycle !== 'archived')
+                  .map((c) => c.id);
+                captureByProjEngine.set(
+                  capKey,
+                  activeIds.length ? executionInputs.capture(pid, activeIds, runRow.engine, { persist: false }) : null,
+                );
+              } catch {
+                captureByProjEngine.set(capKey, null);
+              }
+            }
+            currentCapture = captureByProjEngine.get(capKey);
+          }
+          state = taskState.currentResult(pid, caseDef, latest, { connection, currentCapture, runRow });
         }
         const current = Boolean(state?.current);
         item.state = state;
@@ -733,8 +760,7 @@ export function cases(scope, kind = null, addedOnly = false) {
       items = items.filter((item) => matches(item.state || { outcome: 'not_run' }, scope.state_filters));
     }
     return { total: items.length, items };
-  });
-}
+  }));
 
 export const case_counts = caseCounts;
 export const run_values = runValues;

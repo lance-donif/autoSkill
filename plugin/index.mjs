@@ -45,11 +45,31 @@ async function readSkill(skillDir, entry, runtime) {
   const text = await readFile(path, 'utf8');
   const split = text.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
   if (!split) throw new Error('Invalid bundled Skill');
-  const field = (key) => {
+  const optionalField = (key) => {
     const match = split[1].match(new RegExp('^' + key + ':\\s*(.+)$', 'm'));
-    if (!match) throw new Error('Missing Skill ' + key);
-    return match[1].trim();
+    if (!match) return null;
+    const raw = match[1].trim();
+    return (raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'"))
+      ? raw.slice(1, -1)
+      : raw;
   };
+  const field = (key) => {
+    const val = optionalField(key);
+    if (val === null) throw new Error('Missing Skill ' + key);
+    return val;
+  };
+  const parseBoolFlag = (key) => {
+    const val = optionalField(key);
+    return val === 'true' ? true : (val === 'false' ? false : undefined);
+  };
+  const userInvocable = parseBoolFlag('user-invocable');
+  const disableModelInvocation = parseBoolFlag('disable-model-invocation');
+  const invocation = (userInvocable !== undefined || disableModelInvocation !== undefined)
+    ? {
+      ...(userInvocable !== undefined ? { userInvocable } : {}),
+      ...(disableModelInvocation !== undefined ? { disableModelInvocation } : {}),
+    }
+    : undefined;
   const id = field('name');
   if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id)) throw new Error('Invalid Skill id');
   // The agent has to know where the entry point is; the skill text itself only says "this folder".
@@ -63,6 +83,7 @@ async function readSkill(skillDir, entry, runtime) {
   const binding = token ? '> 本插件的命令已绑定数据目录与后台端口。保留每条命令中的 `--runtime-context` 前缀；`--session` 仍按任务分别选择。\n\n' : '';
   const host = entry ? '> ' + hostGuidance.replaceAll('\n', '\n> ') + '\n\n' : '';
   return { name: id, description: field('description'), content: where + binding + host + content, source: 'bundled', path,
+    ...(invocation ? { invocation } : {}),
     resourceBase: { kind: 'directory', path: dirname(path) } };
 }
 

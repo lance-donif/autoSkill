@@ -13,6 +13,11 @@ export const LIVE_BROWSER_TESTS = new Set([
   'replay-api-ui.test.mjs',
   'runoob-guardrails.test.mjs',
   'ui-automation-actions.test.mjs',
+  'swarm-full-lifecycle-e2e.test.mjs',
+  'agent-studio-range.test.mjs',
+  'real-user-bugs-e2e.test.mjs',
+  'wave3-user-bugs-e2e.test.mjs',
+  'wave4-user-bugs-e2e.test.mjs',
 ]);
 
 const WEIGHTS = {
@@ -33,6 +38,10 @@ const WEIGHTS = {
   'critic-shard2-regressions.test.mjs': 21,
   'recorder.test.mjs': 20,
   'single-track-autoclose.test.mjs': 115,
+  'swarm-full-lifecycle-e2e.test.mjs': 100,
+  'agent-studio-range.test.mjs': 25,
+  'real-user-bugs-e2e.test.mjs': 60,
+  'wave4-user-bugs-e2e.test.mjs': 25,
   'blind-fixes-regressions.test.mjs': 17,
   'data-sync-share.test.mjs': 16,
 };

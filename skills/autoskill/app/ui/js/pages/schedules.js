@@ -43,12 +43,12 @@ async function removeTask(task) {
 function TaskRow({ task, projects }) {
   const zone = calendarZone(task.rule);
   const edit = () => editor(task, refresh, projects);
-  return v('tr', { class: 'click', onClick: edit },
+  return v('tr', { onClick: edit },
     v('td', { style: 'width:56px' }, v('button', {
       type: 'button', class: 'switch', role: 'switch', 'aria-checked': String(task.enabled),
       'aria-label': `${task.enabled ? '暂停' : '启用'}「${task.title}」`, onClick: (event) => setEnabled(event, task),
     })),
-    v('td', null, v('div', { class: 'title' }, task.title), v('div', { class: 'sub' }, taskDescription(task))),
+    v('td', null, v('button', { type: 'button', class: 'title case-title', 'aria-haspopup': 'dialog', onClick: (event) => { event.stopPropagation(); edit(); } }, task.title), v('div', { class: 'sub' }, taskDescription(task))),
     v('td', null, task.rule_text, zone && zone !== ZONE && v('div', { class: 'sub' }, zone)),
     v('td', { class: 'sub num' }, task.enabled
       ? [fmtUntil(task.next_due), v('div', { class: 'muted' }, fmtTime(task.next_due))] : '已暂停'),
@@ -62,15 +62,17 @@ function TaskRow({ task, projects }) {
         v(Glyph, { name: 'play' }), '立即运行'),
       v(NativeRegion, { class: 'native-inline', version: JSON.stringify(task),
         build: () => moreMenu(`更多操作「${task.title}」`, (menu, close) => {
+          menu.append(menuItem('编辑', { glyph: 'edit', onPick: () => { close(); edit(); } }));
           menu.append(menuItem('删除', { glyph: 'trash', onPick: () => { close(); removeTask(task); } }));
         }, true) }))));
 }
 
 function ScheduleTable({ tasks, projects }) {
   const columns = ['启用', '任务', '执行规则', '下次执行', '上次结果', ''];
-  return v('table', { class: 'table' }, v('thead', null, v('tr', null, columns.map((title) =>
-    v('th', { key: title, class: title ? '' : 'actions' }, title)))),
-  v('tbody', null, tasks.map((task) => v(TaskRow, { key: task.id, task, projects }))));
+  return v('div', { class: 'table-scroll' },
+    v('table', { class: 'table' }, v('thead', null, v('tr', null, columns.map((title) =>
+      v('th', { key: title, class: title ? '' : 'actions' }, title)))),
+    v('tbody', null, tasks.map((task) => v(TaskRow, { key: task.id, task, projects })))));
 }
 
 export class View extends Component {
