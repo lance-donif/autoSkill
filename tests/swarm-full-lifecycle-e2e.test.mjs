@@ -237,14 +237,14 @@ async function createPlaywrightAgentBridge(browser, workspace) {
           }
         }
         if (op === 'snapshot') {
-          const snap = await page.evaluate((src) => (0, eval)(src), SNAPSHOT_EXTRACTOR_JS);
+          const snap = await page.evaluate(SNAPSHOT_EXTRACTOR_JS);
           entry.refs = snap.refs || {};
           reply(200, { success: true, data: snap });
           return;
         }
         if (op === 'eval') {
           const expr = cmd[1] === '--stdin' ? stdinText : String(cmd[1] || '');
-          const evaluated = await page.evaluate((src) => (0, eval)(src), expr);
+          const evaluated = await page.evaluate(expr);
           reply(200, { success: true, data: { result: evaluated } });
           return;
         }

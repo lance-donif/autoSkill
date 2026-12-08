@@ -172,12 +172,12 @@ export function toolDefinitions(service) {
     presentResult: (args, result) => presentation(args, result),
   }, {
     name: 'autoskill_browser',
-    description: 'DSH 原生纯文本探页、快速登录与记草稿（首步直接 ["open","<目标或登录URL>"] 自动匹配/建项目，紧接 ["snapshot","-i"] 填表登录，无需查跑本地 CLI）：支持 open/snapshot -c|-i/discover/hover/click/fill/press/wait/eval/close；断言 ["assert","contains","@e8","预期"] 或 ["assert","url_contains","/p"]，验证码 ["captcha","auto","@e14"] 本地识别，跨源 ["auth-transfer","<URL>"]。',
+    description: 'DSH 原生纯文本探页、快速登录与记草稿（首步 ["open","<目标或登录URL>"] 自动建/绑项目，紧接 ["snapshot","-i"] 填表登录）：点击/悬停优先 @eN，若 snapshot 中无 @eN 编号（如 StaticText "项目开发"、el-menu/ant-menu/自定义 div 菜单或标签）直接传 ["click","text=项目开发"] 或 ["click","css=选择器"] 一步真鼠标点击并录制（严禁用 eval 手写 .click() 或退回 CLI）；支持 discover/hover/fill/press/wait/close、断言 ["assert","contains","@e8","预期"]、验证码 ["captcha","auto","@e14"]、跨源 ["auth-transfer","<URL>"]。',
     parameters: {
       type: 'object',
       properties: {
         session: { type: 'string', description: '省略时复用当前会话浏览器。' },
-        args: { type: 'array', items: { type: 'string' }, description: '命令数组：首步 ["open","<URL>"]，登录与探页用 ["snapshot","-i"] / ["snapshot","-c"] / ["discover"]（全程纯文本零图片，禁 evaluate 与截图）。' },
+        args: { type: 'array', items: { type: 'string' }, description: '命令数组：如 ["open","<URL>"]、["snapshot","-i"]、["discover"]；无 @eN 的菜单或文字直接 ["click","text=目标文字"] 或用 discover 的 click_target（禁 eval .click()、禁 evaluate 与截图）。' },
         stdin: { type: 'string', description: 'eval --stdin 的完整 JS 表达式。' },
         headed: { type: 'boolean', description: '首次启动显隐，日常省略。' },
         timeout: { type: 'number' },

@@ -87,7 +87,7 @@ function readPackageVersion() {
       // Try next package manifest.
     }
   }
-  return '3.3.5';
+  return '3.3.6';
 }
 
 const __version__ = readPackageVersion();
@@ -1052,6 +1052,9 @@ function parseBrowserRawRequest(body, request) {
   else throw new Error('session 名称无效');
   const stdinText = body.stdin ?? null;
   if (stdinText !== null && typeof stdinText !== 'string') throw new Error('stdin 必须是字符串');
+  if (args[0] === 'eval' && args.length === 1 && typeof stdinText === 'string' && stdinText.trim()) {
+    args = ['eval', '--stdin'];
+  }
   const headed = body.headed ?? null;
   if (headed !== null && typeof headed !== 'boolean') throw new Error('headed 必须是布尔值');
   const rawProjectId = body.project_id ?? null;
@@ -1571,7 +1574,7 @@ async function rawBrowserDiscover(browserSession, timeout = 20, { projectId = ''
     summary: {
       visible_count: assembled.visible_controls.length,
       global_nav_count: Number(base.global_nav_count ?? 0),
-      custom_clickable_count: assembled.visible_controls.filter((c) => c.source === 'custom_clickable').length,
+      custom_clickable_count: assembled.visible_controls.filter((c) => c.source === 'custom_clickable' || c.source === 'sibling_menu_item').length,
       hover_revealed_count: hoverRevealed.length,
       hover_hint_count: assembled.hover_candidates.length,
       file_input_count: assembled.file_inputs.length,
@@ -1649,7 +1652,7 @@ async function fallbackDomToggleClick(browserSession, prepared, op) {
     if (!el) return { ok: false };
     const doc = el.ownerDocument || document;
     const labelEl = (el.id && doc.querySelector('label[for="' + CSS.escape(el.id) + '"]'))
-      || el.closest('label, .ant-checkbox-wrapper, .el-checkbox, .ant-radio-wrapper, .el-radio, [role="checkbox"], [role="switch"]');
+      || el.closest('label, .ant-checkbox-wrapper, .el-checkbox, .ant-radio-wrapper, .el-radio, [role="checkbox"], [role="switch"], .el-menu-item, .el-sub-menu__title, .el-tabs__item, .ant-menu-item, .ant-tabs-tab, [role="menuitem"], [role="tab"]');
     if (labelEl && labelEl !== el) {
       labelEl.click();
       return { ok: true, via: 'label_wrapper' };
@@ -1872,6 +1875,15 @@ async function executeBrowserRaw(body, request) {
       }
     }
 
+    if (isDshHost && args[0] === 'eval' && isRecord(result)) {
+      const evalSrc = `${args[1] || ''} ${stdinText || ''}`;
+      if (/\.\s*click\s*\(|dispatchEvent\s*\(/.test(evalSrc)) {
+        result = {
+          ...result,
+          hint: '提示：eval 注入的 DOM .click() 无法可靠触发 Vue/React 菜单路由且不会记入回放草稿！遇到无 @eN 编号的菜单/标签/文字（如 StaticText "项目开发"），请直接调用 ["click", "text=项目开发"]（或 ["discover"] 返回的 click_target）一步完成真鼠标点击并录制。',
+        };
+      }
+    }
     if (args[0] === 'screenshot' && isRecord(result)) {
       result = {
         ...result,

@@ -263,3 +263,108 @@ test('P0 DSH Lossless JSON & Pure-Text Contract: autoskill_browser returns stric
     assert.equal(JSON.stringify(def).includes('read_image'), false, `${def.name} schema/description must not prime read_image`);
   }
 });
+
+test('Non-@eN Custom Menu Fast-Path: buildDiscoveryScript discovers sibling menu items lacking cursor:pointer and emits click_target="text=..."', () => {
+  const scriptFn = discoverPageControls;
+  assert.equal(typeof scriptFn, 'function');
+
+  // Build minimal mock DOM replicating: [cursor:pointer "个人空间"] + [non-pointer sibling "项目开发"] + [.el-menu-item "系统设置"]
+  const makeRect = (w = 160, h = 44) => ({ left: 10, top: 40, width: w, height: h });
+  const itemPersonal = {
+    nodeType: 1,
+    tagName: 'DIV',
+    localName: 'div',
+    className: 'nav-entry',
+    innerText: '个人空间',
+    textContent: '个人空间',
+    children: [],
+    _cursor: 'pointer',
+    getAttribute: () => null,
+    hasAttribute: () => false,
+    getBoundingClientRect: () => makeRect(),
+    querySelector: () => null,
+    closest: (sel) => (sel.includes('aside') ? { nodeType: 1 } : null),
+  };
+  const itemProjectDev = {
+    nodeType: 1,
+    tagName: 'DIV',
+    localName: 'div',
+    className: '',
+    innerText: '项目开发',
+    textContent: '项目开发',
+    children: [],
+    _cursor: 'default',
+    getAttribute: () => null,
+    hasAttribute: () => false,
+    getBoundingClientRect: () => makeRect(),
+    querySelector: () => null,
+    closest: (sel) => (sel.includes('aside') ? { nodeType: 1 } : null),
+  };
+  const itemElMenu = {
+    nodeType: 1,
+    tagName: 'LI',
+    localName: 'li',
+    className: 'el-menu-item is-active',
+    innerText: '智能体中心',
+    textContent: '智能体中心',
+    children: [],
+    _cursor: 'default',
+    getAttribute: () => null,
+    hasAttribute: () => false,
+    getBoundingClientRect: () => makeRect(),
+    querySelector: () => null,
+    closest: (sel) => (sel.includes('el-menu') ? { nodeType: 1 } : null),
+  };
+  const siderBox = {
+    nodeType: 1,
+    tagName: 'ASIDE',
+    localName: 'aside',
+    className: 'left-sider',
+    innerText: '个人空间 项目开发 智能体中心',
+    textContent: '个人空间 项目开发 智能体中心',
+    children: [itemPersonal, itemProjectDev, itemElMenu],
+    parentElement: null,
+    _cursor: 'default',
+    getAttribute: () => null,
+    hasAttribute: () => false,
+    getBoundingClientRect: () => makeRect(220, 600),
+    querySelector: () => null,
+    closest: () => null,
+  };
+  itemPersonal.parentElement = siderBox;
+  itemProjectDev.parentElement = siderBox;
+  itemElMenu.parentElement = siderBox;
+
+  const allNodes = [siderBox, itemPersonal, itemProjectDev, itemElMenu];
+  const fakeDoc = {
+    URL: 'http://127.0.0.1:8787/chat',
+    body: { nodeType: 1, children: [siderBox] },
+    defaultView: {
+      CSS: { escape: (s) => s },
+      getComputedStyle: (el) => ({
+        display: 'block',
+        visibility: 'visible',
+        opacity: '1',
+        cursor: el._cursor || 'default',
+      }),
+    },
+    querySelectorAll: (sel) => {
+      if (sel === '*') return allNodes;
+      if (sel === 'div,span,li,svg,i,a,label,p,img') return [itemPersonal, itemProjectDev, itemElMenu];
+      return [];
+    },
+  };
+  fakeDoc.ownerDocument = fakeDoc;
+  siderBox.parentElement = fakeDoc.body;
+
+  return discoverPageControls({ evaluate: async (fn) => fn(fakeDoc) }).then((discovered) => {
+    const projectDev = discovered.visible_controls.find((c) => c.label === '项目开发');
+    assert.ok(projectDev, 'sibling menu item lacking cursor:pointer ("项目开发") must be discovered');
+    assert.equal(projectDev.click_target, 'text=项目开发');
+    assert.equal(projectDev.source, 'sibling_menu_item');
+    const elMenuItem = discovered.visible_controls.find((c) => c.label === '智能体中心');
+    assert.ok(elMenuItem, '.el-menu-item without cursor:pointer must be discovered');
+    assert.equal(elMenuItem.click_target, 'text=智能体中心');
+    assert.ok(discovered.tabs_and_menus.some((m) => m.label === '项目开发' && m.click_target === 'text=项目开发'));
+  });
+});

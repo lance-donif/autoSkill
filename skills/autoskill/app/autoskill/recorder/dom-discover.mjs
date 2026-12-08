@@ -1,5 +1,6 @@
 // Playwright-grade full page control discovery:
-// Covers standard ARIA/semantic elements, custom cursor:pointer clickables, hidden file inputs,
+// Covers standard ARIA/semantic elements, custom cursor:pointer clickables, UI framework menu/tab items,
+// sibling-inferred nav/menu items lacking static cursor:pointer, hidden file inputs,
 // tabs/modals/more-menus, hover-revealed card/row actions, open Shadow DOM, iframes,
 // and tags global navigation chrome (nav/aside/sider) with in_global_nav: true.
 import { synthesizePlaybooks } from '../control-playbooks.mjs';
@@ -9,7 +10,7 @@ const MAX_HOVER_REVEALED = 30;
 export function buildDiscoveryScript() {
   return (root) => {
     const MAX_VISIBLE = 80;
-    const MAX_GLOBAL_NAV_VISIBLE = 20;
+    const MAX_GLOBAL_NAV_VISIBLE = 25;
     const MAX_HOVER_HINTS = 30;
     const MAX_GLOBAL_NAV_HOVER_HINTS = 5;
     const MAX_FILE_INPUTS = 15;
@@ -37,11 +38,13 @@ export function buildDiscoveryScript() {
       '[role="slider"]', '[role="option"]', '[data-testid]', '[contenteditable="true"]',
     ].join(',');
     const DIALOG_SELECTOR = '[role="dialog"],[aria-modal="true"],dialog,.ant-modal,.ant-drawer,.el-dialog,.el-drawer';
-    const GLOBAL_NAV_SELECTOR = 'nav, aside, [role="navigation"], .ant-layout-sider, .el-aside, .global-sider';
+    const GLOBAL_NAV_SELECTOR = 'nav, aside, [role="navigation"], .ant-layout-sider, .el-aside, .global-sider, .el-menu, .ant-menu';
+    const UI_CLICKABLE_CLASS_RE = /(?:^|[\s_-])(?:el-menu-item|el-sub-?menu__title|el-tabs__item|el-dropdown-menu__item|el-segmented__item|el-radio-button|ant-menu-item|ant-menu-submenu-title|ant-tabs-tab|ant-dropdown-menu-item|ant-segmented-item|menu-item|nav-item|tab-item|sidebar-item|sider-item)(?:$|[\s_-])/i;
     const MORE_HINT_RE = /^(?:\.\.\.|…|⋯|⋮|更多|操作|展开|菜单|more|actions?)$/i;
     const HOVER_CLASS_RE = /(?:group-hover|hover:|card-action|row-action|item-action|hover-action|oper|toolbar)/i;
     const CARD_CONTAINER_RE = /(?:card|item|tile|row|agent|product|record|entry)/i;
 
+    const normText = (v) => String(v || '').replace(/\s+/g, ' ').trim();
     const esc = (s) => (win.CSS?.escape ? win.CSS.escape(s) : String(s).replace(/([^\w-])/g, '\\$1'));
 
     const checkInGlobalNav = (el, inheritedInNav = false) => {
@@ -71,7 +74,7 @@ export function buildDiscoveryScript() {
           parts.unshift(tag);
           break;
         }
-        const siblings = Array.from(parent.children).filter((c) => c.tagName === cur.tagName);
+        const siblings = Array.from(parent.children || []).filter((c) => c.tagName === cur.tagName);
         const idx = siblings.indexOf(cur) + 1;
         parts.unshift(siblings.length > 1 ? `${tag}:nth-of-type(${idx})` : tag);
         cur = parent;
@@ -91,7 +94,7 @@ export function buildDiscoveryScript() {
         el.textContent,
       ];
       for (const item of candidates) {
-        const cleaned = String(item || '').replace(/\s+/g, ' ').trim();
+        const cleaned = normText(item);
         if (cleaned) return cleaned.slice(0, 80);
       }
       return '';
@@ -117,8 +120,35 @@ export function buildDiscoveryScript() {
       return rect.width > 1 && rect.height > 1;
     };
 
+    // Count unique leaf text occurrences so discovered controls can expose direct click_target="text=..."
+    const leafTextCounts = new Map();
+    if (typeof root.querySelectorAll === 'function') {
+      for (const node of root.querySelectorAll('*')) {
+        if (/^(SCRIPT|STYLE|NOSCRIPT)$/.test(node.tagName)) continue;
+        const txt = normText(node.textContent);
+        if (!txt || txt.length > 40) continue;
+        if (!isVisible(node)) continue;
+        const childHasSame = Array.from(node.children || []).some((ch) => normText(ch.textContent) === txt);
+        if (!childHasSame) {
+          leafTextCounts.set(txt, (leafTextCounts.get(txt) || 0) + 1);
+        }
+      }
+    }
+
+    const resolveClickTarget = (el, label, selector) => {
+      const testid = el.getAttribute?.('data-testid');
+      if (testid) return `testid=${testid}`;
+      const exactText = normText(el.textContent);
+      if (exactText && exactText === label && exactText.length <= 40 && leafTextCounts.get(exactText) === 1) {
+        return `text=${exactText}`;
+      }
+      return selector ? `css=${selector}` : '';
+    };
+
     const visibleControls = [];
     const seenKeys = new Set();
+    const recordedVisibleEls = new WeakSet();
+    const interactiveParents = new WeakSet();
     const hoverCandidates = [];
     const fileInputs = [];
     const tabsAndMenus = [];
@@ -132,7 +162,16 @@ export function buildDiscoveryScript() {
     let globalNavCount = 0;
     let shadowRoots = 0;
 
-    const pushVisible = (el, source, inShadow = false, inheritedInNav = false) => {
+    const markInteractiveParent = (el) => {
+      const parent = el?.parentElement;
+      if (!parent || parent === doc.body) return;
+      const childCount = parent.children?.length || 0;
+      if (childCount >= 2 && childCount <= 25) {
+        interactiveParents.add(parent);
+      }
+    };
+
+    const pushVisible = (el, source, inShadow = false, inheritedInNav = false, isMenuOrTabHint = false) => {
       const inGlobalNav = checkInGlobalNav(el, inheritedInNav);
       if (!inGlobalNav && mainVisibleCount >= MAX_VISIBLE) return;
       const selector = buildSelector(el);
@@ -141,6 +180,7 @@ export function buildDiscoveryScript() {
       const key = `${role}|${label}|${selector}`;
       if (seenKeys.has(key)) return;
       seenKeys.add(key);
+      recordedVisibleEls.add(el);
 
       if (inGlobalNav) {
         globalNavCount += 1;
@@ -150,17 +190,25 @@ export function buildDiscoveryScript() {
         mainVisibleCount += 1;
       }
 
+      const clickTarget = resolveClickTarget(el, label, selector);
       visibleControls.push({
         tag: el.localName,
         role,
         label,
         selector,
+        ...(clickTarget ? { click_target: clickTarget } : {}),
         source,
         in_shadow: inShadow,
         in_global_nav: inGlobalNav,
       });
-      if (role === 'tab' || MORE_HINT_RE.test(label) || el.getAttribute('aria-haspopup')) {
-        tabsAndMenus.push({ role, label, selector, in_global_nav: inGlobalNav });
+      if (isMenuOrTabHint || role === 'tab' || role === 'menuitem' || MORE_HINT_RE.test(label) || el.getAttribute('aria-haspopup')) {
+        tabsAndMenus.push({
+          role,
+          label,
+          selector,
+          ...(clickTarget ? { click_target: clickTarget } : {}),
+          in_global_nav: inGlobalNav,
+        });
       }
     };
 
@@ -207,6 +255,7 @@ export function buildDiscoveryScript() {
         const inGlobalNav = checkInGlobalNav(el, inheritedInNav);
         if (isVisible(el)) {
           recordedSemantic.add(el);
+          markInteractiveParent(el);
           pushVisible(el, 'semantic', inShadow, inheritedInNav);
         } else {
           const canRecordHint = inGlobalNav
@@ -233,24 +282,55 @@ export function buildDiscoveryScript() {
         }
       }
 
-      // 5. Custom non-ARIA clickable controls (cursor: pointer, onclick, tabindex)
-      const allEls = container.querySelectorAll('div,span,li,svg,i,a,label,p,img');
+      // 5. Custom non-ARIA clickable controls (cursor:pointer, onclick, tabindex, UI framework menu/tab classes,
+      // and sibling items next to cursor:pointer items in custom Vue/Element/AntD menus lacking static cursor:pointer)
+      const allEls = Array.from(container.querySelectorAll('div,span,li,svg,i,a,label,p,img'));
+      const directInteractive = new WeakSet();
+      for (const el of allEls) {
+        if (recordedSemantic.has(el) || !isVisible(el)) continue;
+        const style = win.getComputedStyle(el);
+        const cls = typeof el.className === 'string' ? el.className : '';
+        if (
+          style.cursor === 'pointer'
+          || (el.hasAttribute('tabindex') && el.getAttribute('tabindex') !== '-1')
+          || el.hasAttribute('onclick')
+          || UI_CLICKABLE_CLASS_RE.test(cls)
+        ) {
+          directInteractive.add(el);
+          markInteractiveParent(el);
+        }
+      }
+
       for (const el of allEls) {
         if (mainVisibleCount >= MAX_VISIBLE && navVisibleCount >= MAX_GLOBAL_NAV_VISIBLE) break;
         if (recordedSemantic.has(el)) continue;
         if (!isVisible(el)) continue;
-        const style = win.getComputedStyle(el);
-        const hasPointer = style.cursor === 'pointer';
-        const hasTabIndex = el.hasAttribute('tabindex') && el.getAttribute('tabindex') !== '-1';
-        const hasOnClick = el.hasAttribute('onclick');
-        if (!hasPointer && !hasTabIndex && !hasOnClick) continue;
-        // Skip huge container wrappers; keep leaf/compact interactive controls
         const rect = el.getBoundingClientRect();
         if (rect.width > 520 && rect.height > 180) continue;
-        if (el.parentElement && recordedSemantic.has(el.parentElement)) continue;
+        const cls = typeof el.className === 'string' ? el.className : '';
+        const isUiItem = UI_CLICKABLE_CLASS_RE.test(cls);
+        const isDirect = directInteractive.has(el);
         const label = getLabel(el);
+        const isSiblingNavOrTab = !isDirect
+          && Boolean(el.parentElement && interactiveParents.has(el.parentElement))
+          && rect.width >= 24 && rect.width <= 420
+          && rect.height >= 16 && rect.height <= 84
+          && (el.children?.length || 0) <= 4
+          && Boolean(label && label.length <= 32)
+          && !el.querySelector?.('input,textarea,select,button');
+        if (!isDirect && !isSiblingNavOrTab) continue;
+        if (el.parentElement && (recordedSemantic.has(el.parentElement) || recordedVisibleEls.has(el.parentElement))) {
+          const parentLabel = getLabel(el.parentElement);
+          if (parentLabel === label) continue;
+        }
         if (!label && el.localName !== 'svg' && el.localName !== 'i') continue;
-        pushVisible(el, 'custom_clickable', inShadow, inheritedInNav);
+        pushVisible(
+          el,
+          isSiblingNavOrTab ? 'sibling_menu_item' : 'custom_clickable',
+          inShadow,
+          inheritedInNav,
+          isUiItem || isSiblingNavOrTab,
+        );
       }
 
       // 6. Representative hoverable business cards / table rows for live hover-diff (exclude global nav)
@@ -354,7 +434,9 @@ export async function discoverPageControls(attachedPage) {
     summary: {
       visible_count: discoveryPayload.visible_controls.length,
       global_nav_count: globalNavCount,
-      custom_clickable_count: discoveryPayload.visible_controls.filter((c) => c.source === 'custom_clickable').length,
+      custom_clickable_count: discoveryPayload.visible_controls.filter(
+        (c) => c.source === 'custom_clickable' || c.source === 'sibling_menu_item',
+      ).length,
       hover_revealed_count: hoverRevealed.length,
       hover_hint_count: discoveryPayload.hover_candidates.length,
       file_input_count: discoveryPayload.file_inputs.length,

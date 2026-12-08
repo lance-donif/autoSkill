@@ -22,7 +22,7 @@ node scripts/check-rules.mjs --strict-iteration --git --full
 # 4. 常用单项验证
 npm run verify:node24                                        # Node 24 核心冒烟
 npm run verify:cli-matrix                                    # 全量 70 条 CLI 命令全局参数位置与解析矩阵
-node --test tests/host-safety-encoding-discover.test.mjs     # 宿主安全JobObject、DSH无损JSON(Reflect.ownKeys全可枚举)与纯文本零图片契约、前置硬门禁+每步状态条+原生plan.write+自动关窗、Windows多编码与全量控件探测单测
+node --test tests/host-safety-encoding-discover.test.mjs     # 宿主安全JobObject、DSH无损JSON与纯文本零图片契约、无@eN自定义菜单发现(click_target=text=...)与一步点击、前置硬门禁+每步状态条+自动关窗与Windows多编码单测
 node --test tests/incremental-patch.test.mjs                 # 跨平台轻量增量包构建、SHA-256防篡改覆盖与仪表盘上传入口单测
 node --test tests/agent-studio-range.test.mjs                # 3层智能体工作台仿真靶场（门户侧边栏、Hover卡片、上传矩阵、隐藏复选框与全状态流转）E2E
 node --test tests/control-playbooks.test.mjs                 # 控件→5类必测标准套路自动展开、全局导航剥离与防浅层水用例审计单测

@@ -436,6 +436,9 @@ async function parseSpec(rec, token, rich = false, { fetchBox = true, browserSes
       const name = colonIdx === -1 ? null : (value.slice(colonIdx + 1) || null);
       return { locator: { by: 'role', role, name } };
     }
+    if (/^[^#.[\]>:+~*=,/]+$/.test(token) && /[^\x00-\x7F]/.test(token) && token.trim()) {
+      return { locator: { by: 'text', value: token.trim() } };
+    }
   }
   return { locator: { by: 'css', value: token } };
 }
