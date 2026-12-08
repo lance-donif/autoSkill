@@ -138,7 +138,12 @@ function caseQualification(c, runs, repetitions, recordingObservations, coldApi,
     if (!executed.has(c.id) && !rows.length) continue;
     if (!FINISHED.includes(run.status)) return '等待本批全部执行完成';
     if (run.status === 'Cancelled') return '本批执行已取消，保留已执行结果但不发布候选';
-    if (!rows.length) return '本批缺少这条用例的实际执行结果';
+    if (!rows.length) {
+      const detail = String(run.reason || '').trim();
+      return detail
+        ? `本批冷启运行被阻塞（${detail}），未产出该用例的执行结果`
+        : '本批缺少这条用例的实际执行结果';
+    }
     if (coldApi && c.kind === 'api' && !manifest.api_only) {
       for (const row of rows) {
         const detail = JSON.parse(row.detail);

@@ -117,7 +117,7 @@ PY
 | Skill 契约、正交设置、1080p、SQLite WAL/索引 | [scripts/audit-skill-full.mjs](scripts/audit-skill-full.mjs) |
 | 找路回退、粘性原预期、目标元素截图防呆 | [tests/runoob-guardrails.test.mjs](tests/runoob-guardrails.test.mjs) |
 | 三级拆分、控件采集与覆盖率阻断门禁 | [tests/coverage-gate.test.mjs](tests/coverage-gate.test.mjs) |
-| UI 用例非空 actions/断言、登录前置、`plan write` 覆盖门禁、`strict` 门禁 `SMOKE_CASES`/`COVERAGE_GAP`、完整计划才可出报告、`from_browser_draft` / `requirements.json` 自愈 | [tests/case-quality-guardrails.test.mjs](tests/case-quality-guardrails.test.mjs) / [tests/coverage-gate.test.mjs](tests/coverage-gate.test.mjs) |
+| UI 用例非空 actions/断言与字段别名归一（`type`/`kind`/`selector`/`value`）、登录前置与冷启阻塞原因透传、显式 `actions` 入库清草稿与 `plan`/`submit` 浏览器保活、`plan write` 覆盖门禁、`strict` 门禁 `SMOKE_CASES`/`COVERAGE_GAP`、完整计划才可出报告、`from_browser_draft` / `requirements.json` 自愈 | [tests/case-quality-guardrails.test.mjs](tests/case-quality-guardrails.test.mjs) / [tests/coverage-gate.test.mjs](tests/coverage-gate.test.mjs) |
 | 静态预览与 CLS/Core Web Vitals 稳定性 | [tests/dashboard-cls-mcp.mjs](tests/dashboard-cls-mcp.mjs) / [tests/dashboard-e2e.test.mjs](tests/dashboard-e2e.test.mjs) |
 
 ## 未完成任务

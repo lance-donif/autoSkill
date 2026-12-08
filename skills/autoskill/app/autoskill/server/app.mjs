@@ -87,7 +87,7 @@ function readPackageVersion() {
       // Try next package manifest.
     }
   }
-  return '3.3.7';
+  return '3.3.8';
 }
 
 const __version__ = readPackageVersion();
@@ -1370,7 +1370,7 @@ async function prepareInteractiveAction(browserSession, args, draft, draftMeta) 
 const RAW_WRITE_ACTIONS = new Set(['fill', 'type', 'select', 'check', 'uncheck', 'upload']);
 const MAX_UNPLANNED_WRITES = 4;
 const MAX_UNVERIFIED_WRITES = 12;
-const BROWSER_IDLE_TTL_MS = 180_000;
+const BROWSER_IDLE_TTL_MS = 600_000;
 const _browserIdleTimers = new Map();
 
 function touchBrowserIdleTimer(browserSession) {
@@ -2318,15 +2318,25 @@ function registerDeletionRoutes(app) {
       ? body.wait_seconds
       : (typeof body.wait === 'number' ? body.wait : 180);
     const shouldWait = body.wait !== false && Number(waitSeconds) > 0;
-    const receipt = await caseSubmission.submit(projectId, payload, {
-      planCase: topPlanCase,
-      updateCaseId: body.update ?? null,
-      updateExpected: Boolean(body.update_expected),
-      headed: body.headed ?? null,
-      waitSeconds: shouldWait ? Number(waitSeconds) : null,
-      allowInProcessFallback: false,
-    });
-    if (useDraft && draftSession && shouldResetDraftAfterSubmit(receipt, { hasPlanBinding: Boolean(body.plan) })) {
+    if (draftSession && agent.controllerPid(draftSession) !== null) cancelBrowserIdleTimer(draftSession);
+    let receipt;
+    try {
+      receipt = await caseSubmission.submit(projectId, payload, {
+        planCase: topPlanCase,
+        updateCaseId: body.update ?? null,
+        updateExpected: Boolean(body.update_expected),
+        headed: body.headed ?? null,
+        waitSeconds: shouldWait ? Number(waitSeconds) : null,
+        allowInProcessFallback: false,
+      });
+    } catch (error) {
+      if (draftSession && agent.controllerPid(draftSession) !== null) touchBrowserIdleTimer(draftSession);
+      throw error;
+    }
+    const shouldResetDraft = useDraft
+      ? shouldResetDraftAfterSubmit(receipt, { hasPlanBinding: Boolean(body.plan) })
+      : (Array.isArray(receipt?.published_ids) && receipt.published_ids.length > 0);
+    if (draftSession && shouldResetDraft) {
       const curUrl = await agent.callAsync(draftSession, ['get', 'url'], { check: false, timeout: 2 })
         .then((r) => (typeof r?.url === 'string' && /^https?:/i.test(r.url) ? r.url : ''))
         .catch(() => '');
@@ -2349,6 +2359,8 @@ function registerDeletionRoutes(app) {
       await agent.callAsync(draftSession, ['close'], { check: false, timeout: 10 }).catch(() => { /* ignore auto-close error */ });
       clearBrowserMode(draftSession);
       stepStatus = { ...stepStatus, browser_open: false, browser_auto_closed: true };
+    } else if (draftSession && agent.controllerPid(draftSession) !== null) {
+      touchBrowserIdleTimer(draftSession);
     }
     return stepStatus ? { ...receipt, step_status: stepStatus } : receipt;
   });
@@ -2398,6 +2410,7 @@ function registerDeletionRoutes(app) {
       body,
       'plan.write',
     );
+    if (browserSession && agent.controllerPid(browserSession) !== null) touchBrowserIdleTimer(browserSession);
     const designPayload = isRecord(body.plan) ? body.plan : {
       features: body.features,
       cases: body.cases,
@@ -2433,6 +2446,7 @@ function registerDeletionRoutes(app) {
       body,
       'plan.append',
     );
+    if (browserSession && agent.controllerPid(browserSession) !== null) touchBrowserIdleTimer(browserSession);
     const deltaPayload = isRecord(body.plan) ? body.plan : {
       ...(body.features !== undefined ? { features: body.features } : {}),
       ...(body.cases !== undefined ? { cases: body.cases } : {}),

@@ -32,6 +32,17 @@ const PRIORITY_ALIASES = {
   p1: 'P1', 中: 'P1', 中优: 'P1', 中风险: 'P1', medium: 'P1', normal: 'P1',
   p2: 'P2', 低: 'P2', 低优: 'P2', 低风险: 'P2', low: 'P2',
 };
+const ASSERTION_TYPE_ALIASES = {
+  text_contains: 'contains',
+  contains_text: 'contains',
+  text_not_contains: 'not_contains',
+  not_contains_text: 'not_contains',
+  url_includes: 'url_contains',
+  url_match: 'url_contains',
+  is_visible: 'visible',
+  is_hidden: 'hidden',
+  not_visible: 'hidden',
+};
 
 function inspectUiCases(projectId, builtCases, { root = workspace() } = {}) {
   const observed = loadObservedTestIds(projectId, { root });
@@ -70,7 +81,17 @@ function buildWaitDiagnostics(runsOut) {
   if (!Array.isArray(runsOut) || !runsOut.length) return [];
   const diagnostics = [];
   for (const run of runsOut) {
-    for (const item of Array.isArray(run?.failed_cases) ? run.failed_cases : []) {
+    const failedCases = Array.isArray(run?.failed_cases) ? run.failed_cases : [];
+    if (!failedCases.length && run?.status === 'Blocked') {
+      diagnostics.push({
+        run_id: run.id ?? null,
+        category: 'run_blocked',
+        non_product_issue: true,
+        reason: String(run.reason || '冷启回放运行被阻塞，未产出用例结果'),
+        hint: '冷启回放进程在执行用例前已阻塞，请查看 reason 排查运行环境或定位器后重试，无需重新手点浏览器。',
+      });
+    }
+    for (const item of failedCases) {
       const category = String(item?.category || '').trim();
       if (category === 'locator_not_found' || category === 'entry_not_found') {
         diagnostics.push({
@@ -151,6 +172,50 @@ function normalizeStep(raw, { isAssertion = false } = {}) {
   if (!isRecord(raw)) throw new Error('步骤和断言必须是 JSON 对象');
   const step = structuredClone(raw);
   Reflect.deleteProperty(step, 'recording_result');
+  const treatAsAssertion = isAssertion || Object.hasOwn(step, 'assertion');
+  if (treatAsAssertion) {
+    if (!Object.hasOwn(step, 'assertion')) {
+      for (const aliasKey of ['type', 'kind', 'op', 'assert']) {
+        if (typeof step[aliasKey] === 'string' && step[aliasKey].trim()) {
+          const rawKind = step[aliasKey].trim().toLowerCase();
+          const mapped = ASSERTION_TYPE_ALIASES[rawKind] ?? rawKind;
+          if (Object.hasOwn(ir.ASSERTIONS, mapped)) {
+            step.assertion = mapped;
+            Reflect.deleteProperty(step, aliasKey);
+            break;
+          }
+        }
+      }
+    } else if (typeof step.assertion === 'string') {
+      const rawKind = step.assertion.trim().toLowerCase();
+      if (Object.hasOwn(ASSERTION_TYPE_ALIASES, rawKind)) {
+        step.assertion = ASSERTION_TYPE_ALIASES[rawKind];
+      }
+    }
+    if (!Object.hasOwn(step, 'expected') && Object.hasOwn(step, 'value') && typeof step.assertion === 'string') {
+      step.expected = step.value;
+      Reflect.deleteProperty(step, 'value');
+    }
+  } else if (!Object.hasOwn(step, 'action')) {
+    for (const aliasKey of ['type', 'op', 'kind']) {
+      if (typeof step[aliasKey] === 'string' && step[aliasKey].trim()) {
+        const rawAct = step[aliasKey].trim();
+        if (Object.hasOwn(ir.ACTIONS, rawAct) || rawAct === 'open' || rawAct === 'navigate') {
+          step.action = rawAct;
+          Reflect.deleteProperty(step, aliasKey);
+          break;
+        }
+      }
+    }
+  }
+  if (!Object.hasOwn(step, 'target') && !Object.hasOwn(step, 'locators') && typeof step.selector === 'string' && step.selector.trim()) {
+    step.target = step.selector.trim();
+    Reflect.deleteProperty(step, 'selector');
+  }
+  if ((step.action === 'fill' || step.action === 'type') && !Object.hasOwn(step, 'value') && typeof step.text === 'string') {
+    step.value = step.text;
+    Reflect.deleteProperty(step, 'text');
+  }
   if (Object.hasOwn(step, 'target')) {
     const normalized = normalizeTargetValue(step.target);
     Reflect.deleteProperty(step, 'target');
@@ -634,7 +699,10 @@ async function buildCandidateCase(projectId, payload, {
   let [planFolderPath, designNote] = [null, null];
   if (planCase) {
     const [planDoc, folderPath, note, rowCovers] = await resolvePlanDocument(projectId, planCase, { loadedPlan, planMod, planExecMod, runnerMod, root });
-    [planFolderPath, designNote] = [folderPath, note];
+    const friendlyNote = note && payload.as_login && note.includes('设计表中未找到用例')
+      ? `登录前置用例无需关联设计表（设计表中无 ${planCase}，已作为项目登录前置独立提交）`
+      : note;
+    [planFolderPath, designNote] = [folderPath, friendlyNote];
     if (planDoc !== null) {
       caseDocument.apply(c, planDoc);
       if (current?.requirement_ids?.length) c.requirement_ids = [...new Set([...current.requirement_ids, ...c.requirement_ids])];

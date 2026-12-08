@@ -172,7 +172,7 @@ export function toolDefinitions(service) {
     presentResult: (args, result) => presentation(args, result),
   }, {
     name: 'autoskill_task',
-    description: '生成或增量追加当次会话14列Excel计划表与冷启验真入库（新 request_id 唯一，重试沿用）：首屏探页后调 {operation:"plan.write",request_id:"p1",payload:{features:[...],cases:[...],out_of_scope:[]}} 生成Excel；进入当前目标功能的纵向子页面（配置页/详情页/发布弹窗）发现新功能时调 {operation:"plan.append",request_id:"p2",payload:{features:[...],cases:[...],out_of_scope:[]}} 增量追加当次会话用例（完整保留已入库绑定，不影响项目库其他历史模块用例，严禁横向漫游无关一级菜单）；每测完一条调 {operation:"case.submit",request_id:"s1",payload:{title:"...",plan:"TC-..."}} 冷启回放入库。',
+    description: '生成或增量追加当次会话14列Excel计划表与冷启验真入库（新 request_id 唯一，重试沿用）：首屏探页后调 {operation:"plan.write",request_id:"p1",payload:{features:[...],cases:[...],out_of_scope:[]}} 生成Excel；进入当前目标功能的纵向子页面（配置页/详情页/发布弹窗）发现新功能时调 {operation:"plan.append",request_id:"p2",payload:{features:[...],cases:[...],out_of_scope:[]}} 增量追加当次会话用例（完整保留已入库绑定，不影响项目库其他历史模块用例，严禁横向漫游无关一级菜单）；每测完一条调 {operation:"case.submit",request_id:"s1",payload:{title:"...",plan:"TC-..."}} 自动冷启回放并等待验真入库（无需再调 CLI qa batch 或 case submit --wait；省略 actions 自动复用浏览器草稿；登录前置传 {title:"登录",as_login:true,assertions:[{assertion:"url_contains",expected:"..."}]}，无需传 plan）。',
     parameters: { type: 'object', properties: { operation: { type: 'string', enum: TASK_OPERATIONS }, binding_id: { type: 'string' },
       request_id: { type: 'string' }, payload: { type: 'object', additionalProperties: true } }, required: ['operation', 'request_id'], additionalProperties: false },
     output,

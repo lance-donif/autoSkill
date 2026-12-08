@@ -8,6 +8,7 @@ import * as browserConfig from '../skills/autoskill/app/autoskill/browser-config
 import * as browserDraft from '../skills/autoskill/app/autoskill/browser-draft.mjs';
 import * as builder from '../skills/autoskill/app/autoskill/builder.mjs';
 import * as casePlans from '../skills/autoskill/app/autoskill/case-plans.mjs';
+import * as candidatePublication from '../skills/autoskill/app/autoskill/candidate-publication.mjs';
 import * as caseSubmission from '../skills/autoskill/app/autoskill/case-submission.mjs';
 import * as commandInput from '../skills/autoskill/app/autoskill/command-input.mjs';
 import * as database from '../skills/autoskill/app/autoskill/database.mjs';
@@ -17,6 +18,7 @@ import * as plan from '../skills/autoskill/app/autoskill/plan.mjs';
 import * as projects from '../skills/autoskill/app/autoskill/projects.mjs';
 import { PlaywrightDriver } from '../skills/autoskill/app/autoskill/replay/playwright-driver.mjs';
 import * as reporting from '../skills/autoskill/app/autoskill/reporting.mjs';
+import * as runner from '../skills/autoskill/app/autoskill/runner.mjs';
 import * as secrets from '../skills/autoskill/app/autoskill/secrets.mjs';
 import { withSession } from '../skills/autoskill/app/autoskill/task-context.mjs';
 
@@ -477,6 +479,71 @@ test('cross-session plan write resets exploratory drafts, resolves planCase with
     const crossShown = paths.withWorkspace(root, () => withSession(null, () => plan.show({ projectId: pid, root })));
     assert.equal(crossShown.project, pid);
     assert.equal(crossShown.cases.length, 2);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('case.submit normalizes assertion/action aliases, clarifies as_login plan note, and surfaces Blocked run reason', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'autoskill-submit-aliases-'));
+  try {
+    database.init(root);
+    const { id: pid } = projects.createProject('AliasDemo', 'http://127.0.0.1:9999/#/login', '', null, root);
+
+    // 1. Assertion aliases (type/value, kind/selector/text_contains) & action aliases (type/selector/text, op/selector)
+    const sub = await caseSubmission.submit(pid, {
+      title: '别名登录用例',
+      as_login: true,
+      plan: 'LOGIN-001',
+      actions: [
+        { type: 'fill', selector: '#username', text: 'demo_user' },
+        { op: 'click', selector: '#login-btn' },
+      ],
+      assertions: [
+        { type: 'url_contains', value: '#/home' },
+        { kind: 'text_contains', selector: '.welcome', value: '欢迎' },
+      ],
+    }, { runner: makeStubRunner(), jobs: makeStubJobs(), root });
+    assert.ok(sub.candidate_id);
+    assert.equal(sub.case_id, 'TC-UI-001');
+    const cand = candidatePublication.read(sub.candidate_id, root);
+    const auto = cand.cases[0].extensions.automation;
+    assert.equal(auto.actions[0].action, 'fill');
+    assert.equal(auto.actions[0].value, 'demo_user');
+    assert.deepEqual(auto.actions[0].locators, [{ by: 'css', value: '#username' }]);
+    assert.equal(auto.actions[1].action, 'click');
+    assert.deepEqual(auto.actions[1].locators, [{ by: 'css', value: '#login-btn' }]);
+    assert.equal(auto.assertions[0].assertion, 'url_contains');
+    assert.equal(auto.assertions[0].expected, '#/home');
+    assert.equal(auto.assertions[1].assertion, 'contains');
+    assert.equal(auto.assertions[1].expected, '欢迎');
+    assert.deepEqual(auto.assertions[1].locators, [{ by: 'css', value: '.welcome' }]);
+
+    // 2. When a cold-start run finishes Blocked with 0 result rows, unpublished surfaces run.reason and diagnostics emits run_blocked
+    const blockedRunner = {
+      ...runner,
+      async enqueue(run) {
+        await runner.enqueue(run);
+        database.execute(
+          "UPDATE runs SET status = 'Blocked', reason = '浏览器无法启动：EPERM', finished_at = ? WHERE id = ?",
+          [database.now(), run.id],
+          root,
+        );
+        return run;
+      },
+      publicRun(row) {
+        return { ...row, results: [], failed_cases: [] };
+      },
+    };
+    const blockedSub = await paths.withWorkspace(root, () => caseSubmission.submit(pid, {
+      title: '冷启阻塞诊断',
+      no_login: true,
+      actions: [{ action: 'click', target: 'css=#go' }],
+      assertions: [{ type: 'url_contains', value: '/done' }],
+    }, { runner: blockedRunner, jobs: makeStubJobs(), waitSeconds: 5, root }));
+    const unpubMsg = blockedSub.unpublished?.[blockedSub.case_id] || '';
+    assert.match(unpubMsg, /本批冷启运行被阻塞（浏览器无法启动：EPERM）/);
+    assert.ok(Array.isArray(blockedSub.diagnostics) && blockedSub.diagnostics.some((d) => d.category === 'run_blocked' && d.reason.includes('浏览器无法启动：EPERM')));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
