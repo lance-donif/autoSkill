@@ -189,6 +189,7 @@ export function forBridge(args, argv, stdinReader = () => readFileSync(0, 'utf8'
   }
   if (args?.source) files.add(resolveInput(args.source, root));
   if (args?.source_doc) files.add(resolveInput(args.source_doc, root));
+  if (args?.prd) files.add(resolveInput(args.prd, root));
   if (args?.command === 'secret' && action === 'set' && args.value == null) {
     stdinText = stdinReader().split(/\r?\n/, 1)[0] ?? '';
   }

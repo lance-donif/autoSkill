@@ -6,6 +6,85 @@ const NEW_CATEGORY_RE = /(?:新增|创建|添加|新建)[^\n，。；]*分类/;
 const CLEANUP_REQUEST_RE = /(?:清理|删除|还原|清除)[^\n，。；]*(?:测试数据|脏数据|商品|订单)/;
 const REPORT_HINT_RE = /(?:报表|统计|看板|汇总|指标|图表|同比|环比|占比|转化率)/;
 const STATEFUL_HINT_RE = /(?:订单|商品|下单|购物车|审批|工单|状态|流转|创建|取消|发货)/;
+const REPORT_PAGE_ROLE_RE = /(?:报表|统计|看板|汇总|图表|report|dashboard|analytics)/i;
+const ORDER_FLOW_ROLE_RE = /(?:订单|下单|结算|发货|退款|购物车|order|checkout)/i;
+const ORDER_PAGE_ROLE_RE = /(?:订单|order)/i;
+const STANDALONE_ASSIGN_RE = /(?<![<>!=])=(?![=>])/;
+const METRIC_NAME_RE = /^[\p{sc=Han}A-Za-z][\p{sc=Han}A-Za-z0-9_\s（）()-]{0,48}$/u;
+
+function parseFormulaCandidate(rawSegment) {
+  const cleaned = String(rawSegment || '')
+    .trim()
+    .replace(/^[-*+]\s+/, '')
+    .replace(/^\d+[.)、]\s+/, '')
+    .replace(/^#+\s+/, '')
+    .replace(/\*\*/g, '')
+    .trim();
+  if (!cleaned || cleaned.includes('://') || !STANDALONE_ASSIGN_RE.test(cleaned)) return null;
+  const eqMatch = STANDALONE_ASSIGN_RE.exec(cleaned);
+  if (!eqMatch) return null;
+  let lhs = cleaned.slice(0, eqMatch.index).trim().replace(/^[`"'「【]+|[`"'」】]+$/g, '').trim();
+  if (lhs.includes('：') || lhs.includes(':')) {
+    const parts = lhs.split(/[：:]/);
+    lhs = parts[parts.length - 1].trim();
+  }
+  let rhs = cleaned.slice(eqMatch.index + 1).trim();
+  rhs = rhs.split(/[。；;]/)[0].trim().replace(/^[`"'「]+|[`"'」]+$/g, '').trim();
+  if (!lhs || !rhs || rhs.includes('://') || STANDALONE_ASSIGN_RE.test(rhs)) return null;
+  if (!METRIC_NAME_RE.test(lhs)) return null;
+  if (/^[A-Z0-9_]+$/.test(lhs) && !/[+\-*/×÷%()]/.test(rhs)) return null;
+  if (/^['"<]/.test(rhs)) return null;
+  return {
+    raw: `${lhs} = ${rhs}`,
+    metric: lhs,
+    formula: rhs,
+  };
+}
+
+export function extractPrdFormulas(prdContent) {
+  if (typeof prdContent !== 'string' || !prdContent.trim()) return [];
+  const results = [];
+  const seen = new Set();
+  let inCodeFence = false;
+  for (const rawLine of prdContent.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (trimmed.startsWith('```')) {
+      inCodeFence = !inCodeFence;
+      continue;
+    }
+    if (!trimmed) continue;
+    const inlineSpans = !inCodeFence
+      ? [...trimmed.matchAll(/`([^`]+)`/g)].map((m) => m[1]).filter((span) => STANDALONE_ASSIGN_RE.test(span))
+      : [];
+    const candidates = inlineSpans.length > 0 ? inlineSpans : [trimmed];
+    for (const candidate of candidates) {
+      const parsed = parseFormulaCandidate(candidate);
+      if (!parsed) continue;
+      const dedupeKey = `${parsed.metric}=${parsed.formula}`;
+      if (!seen.has(dedupeKey)) {
+        seen.add(dedupeKey);
+        results.push(parsed);
+      }
+    }
+  }
+  return results;
+}
+
+export function inferTargetPageRole(promptOrRequirement = '', projectMeta = null) {
+  const primary = String(promptOrRequirement || '').trim();
+  const fallback = projectMeta && typeof projectMeta === 'object'
+    ? `${String(projectMeta.name || '')} ${String(projectMeta.category || '')}`.trim()
+    : '';
+  const text = primary || fallback;
+  if (!text) return 'general_page';
+  if (REPORT_PAGE_ROLE_RE.test(text) && !ORDER_FLOW_ROLE_RE.test(text)) {
+    return 'report_page';
+  }
+  if (ORDER_PAGE_ROLE_RE.test(text)) {
+    return 'order_page';
+  }
+  return 'general_page';
+}
 
 export function classifyPageCapabilities({ prompt = '', snapshot = null, prdPath = null } = {}) {
   const text = `${String(prompt || '')} ${JSON.stringify(snapshot || {})}`;
@@ -13,7 +92,7 @@ export function classifyPageCapabilities({ prompt = '', snapshot = null, prdPath
   if (STATEFUL_HINT_RE.test(text) || snapshot?.has_state_actions) {
     caps.add('stateful_flow');
   }
-  if (REPORT_HINT_RE.test(text) || snapshot?.has_charts || snapshot?.has_summary_row || Boolean(prdPath)) {
+  if (REPORT_HINT_RE.test(text) || snapshot?.has_charts || snapshot?.has_summary_row || prdPath) {
     caps.add('analytical_calc');
   }
   if (caps.size === 0) {

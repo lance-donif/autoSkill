@@ -225,6 +225,20 @@ function normalizeUiAutomation(payload, info, config, current) {
   }
   const setupCases = Object.hasOwn(autoIn, 'setup_cases') ? autoIn.setup_cases : existingAuto.setup_cases;
   if (setupCases?.length) automation.setup_cases = structuredClone(setupCases);
+  const rawEnsureReady = Object.hasOwn(payload, 'ensure_ready')
+    ? payload.ensure_ready
+    : (Object.hasOwn(autoIn, 'ensure_ready') ? autoIn.ensure_ready : existingAuto.ensure_ready);
+  if (rawEnsureReady !== undefined && rawEnsureReady !== null) {
+    if (!isRecord(rawEnsureReady)) throw new Error('ensure_ready 必须是 JSON 对象');
+    const normEr = { ...structuredClone(rawEnsureReady) };
+    if (Array.isArray(normEr.publish_actions)) {
+      normEr.publish_actions = normEr.publish_actions.map((s) => normalizeStep(s, { isAssertion: false }));
+    }
+    if (Array.isArray(normEr.restock_actions)) {
+      normEr.restock_actions = normEr.restock_actions.map((s) => normalizeStep(s, { isAssertion: false }));
+    }
+    automation.ensure_ready = normEr;
+  }
   ir.validate(automation);
   return automation;
 }
@@ -266,18 +280,28 @@ function normalizeApiFields(payload, current) {
   };
 }
 
+function copyCalcAssertionSigFields(source, target) {
+  for (const field of ['summary_target', 'expression', 'variables_targets', 'variables', 'value_kind', 'tolerance', 'pagination']) {
+    if (Object.hasOwn(source, field) && source[field] !== undefined) {
+      target[field] = source[field];
+    }
+  }
+}
+
 function uiAssertionSignature(step) {
   const kind = step.assertion;
   const sig = { assertion: kind };
   if (Object.hasOwn(step, 'expected')) sig.expected = step.expected;
   else if (kind === 'checked') sig.expected = true;
   if (kind === 'attribute') sig.attribute = step.attribute;
+  copyCalcAssertionSigFields(step, sig);
   if ((step.mode ?? 'eventually') !== 'eventually') sig.mode = step.mode;
   if (isRecord(step.transition_from)) {
     const src = step.transition_from;
     const srcSig = { assertion: src.assertion };
     if (Object.hasOwn(src, 'expected')) srcSig.expected = src.expected;
     if (src.assertion === 'attribute') srcSig.attribute = src.attribute;
+    copyCalcAssertionSigFields(src, srcSig);
     sig.transition_from = srcSig;
   }
   return stableJson(sig);
@@ -428,6 +452,13 @@ function applyMetadata(c, payload, current) {
   } else if (current && ALLOWED_RISKS.has(current.risk)) {
     c.risk = current.risk;
   }
+  const rawCovers = payload.covers ?? payload.extensions?.covers;
+  if (Array.isArray(rawCovers)) {
+    const cleanedCovers = [...new Set(rawCovers.map((s) => String(s || '').trim()).filter(Boolean))];
+    if (cleanedCovers.length) c.extensions.covers = cleanedCovers;
+  } else if (Array.isArray(current?.extensions?.covers) && current.extensions.covers.length) {
+    c.extensions.covers = [...current.extensions.covers];
+  }
   if (payload.update_reason) c.extensions.update_reason = String(payload.update_reason).trim();
 }
 
@@ -547,9 +578,10 @@ async function resolvePlanDocument(projectId, planCase, { loadedPlan = null, pla
     if (!row) throw new Error(`设计表中未找到用例 ${planCase}`);
     const document = buildPlanCaseDocument(projectId, sheet, row, plan, planExec, root);
     const folder = runnerMod?.planFolder ? dirname(runnerMod.planFolder(sheet.excel)) : dirname(sheet.excel);
-    return [document, folder, null];
+    const rowCovers = Array.isArray(row.covers) ? row.covers.filter(Boolean) : [];
+    return [document, folder, null, rowCovers];
   } catch (error) {
-    return [null, null, `功能设计未能关联：${error.message}`];
+    return [null, null, `功能设计未能关联：${error.message}`, []];
   }
 }
 
@@ -591,11 +623,14 @@ async function buildCandidateCase(projectId, payload, {
 
   let [planFolderPath, designNote] = [null, null];
   if (planCase) {
-    const [planDoc, folderPath, note] = await resolvePlanDocument(projectId, planCase, { loadedPlan, planMod, planExecMod, runnerMod, root });
+    const [planDoc, folderPath, note, rowCovers] = await resolvePlanDocument(projectId, planCase, { loadedPlan, planMod, planExecMod, runnerMod, root });
     [planFolderPath, designNote] = [folderPath, note];
     if (planDoc !== null) {
       caseDocument.apply(c, planDoc);
       if (current?.requirement_ids?.length) c.requirement_ids = [...new Set([...current.requirement_ids, ...c.requirement_ids])];
+    }
+    if (!c.extensions.covers?.length && Array.isArray(rowCovers) && rowCovers.length) {
+      c.extensions.covers = [...rowCovers];
     }
   }
   if (current) checkOracleSafety(current, c, { updateExpected });

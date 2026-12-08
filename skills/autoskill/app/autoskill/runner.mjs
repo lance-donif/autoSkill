@@ -364,7 +364,7 @@ export const DETAIL_KEYS = [
   'screenshot_warnings', 'fallbacks', 'reused', 'relogin', 'extracted', 'attempts', 'verification',
   'business_status', 'business_verified', 'performance_status', 'performance_assertions',
   'execution_status', 'execution_blocker', 'last_attempt_status', 'load_user', 'load_iteration',
-  'postcondition_source', 'postcondition_results', 'setup_cases', 'environment', 'account',
+  'postcondition_source', 'postcondition_results', 'setup_cases', 'healing_actions', 'environment', 'account',
 ];
 
 function completedReplay(caseObj, outcome) {
@@ -392,7 +392,7 @@ function completedReplay(caseObj, outcome) {
   const expectedChecks = (automation.assertions ?? []).length
     + actions.filter((s) => Object.hasOwn(s, 'assertion')).length;
   const steps = outcome.steps ?? [];
-  const businessSteps = steps.filter((step) => !step.entry);
+  const businessSteps = steps.filter((step) => !step.entry && !step.healing);
   return assertions.length === expectedChecks
     && businessSteps.length === 1 + actions.length + (automation.setup_cases ?? []).length
     && steps.every((step) => step.status === 'done');
@@ -1141,7 +1141,7 @@ export class Session {
       return caseObj.kind === 'api'
         ? this._runApiCase(caseObj, authMode, meta, scope)
         : this._runUiCase(caseObj, authMode, meta, scope);
-    });
+    }, { seq: this.count });
   }
 
   async stillSignedIn(login) {

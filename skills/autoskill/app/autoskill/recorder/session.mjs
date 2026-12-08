@@ -93,6 +93,9 @@ export function current(required = true) {
       throw new RecordError('录制尚未就绪。请用 record status 核对前置回执和现场后再处理');
     }
     ir.set_rand(rec.rand ?? '');
+    if (rec.builtins && typeof rec.builtins === 'object') {
+      ir.set_variables(rec.builtins);
+    }
     return rec;
   }
   if (required) throw new RecordError('当前没有进行中的录制；先运行 autoskill record start <项目>');
@@ -473,7 +476,21 @@ export function plainSecretRef(text) {
   return text.startsWith('secret:') && SECRET_NAME.test(text.slice(7)) ? `\${ENV:${text.slice(7)}}` : text;
 }
 
+function createRecordingBuiltins() {
+  const nowMs = Date.now();
+  return {
+    timestamp: String(Math.floor(nowMs / 1000)),
+    timestamp_ms: String(nowMs),
+    random: randomBytes(3).toString('hex'),
+    uuid: randomUUID(),
+    run_seq: '1',
+  };
+}
+
 export function secretValue(rec, text, _isSecretField = false) {
+  if (rec?.builtins && typeof rec.builtins === 'object') {
+    ir.set_variables(rec.builtins);
+  }
   const existingSecrets = Array.isArray(rec.secrets) ? rec.secrets : [];
   if (secrets.references(text).size) {
     rec.secrets = [...new Set([...existingSecrets, ...secrets.references(text)])].sort();
@@ -862,11 +879,12 @@ export async function start(projectId, {
     }
   }
 
+  const builtins = createRecordingBuiltins();
   const rec = {
     project_id: projectId, session_id: taskContext.sessionId(), started_at: database.now(),
     start_url: relative(startUrl, config.base_url), steps: [], refs: {}, secrets: [],
     used_login: usedLogin, as_login: asLogin, setup_cases: stages,
-    rand: randomBytes(3).toString('hex'), plan_at_start: planAtStart, headed: headed(),
+    rand: randomBytes(3).toString('hex'), builtins, plan_at_start: planAtStart, headed: headed(),
   };
   if (explicitHeaded) rec.explicit_headed = true;
   if (planCase) {
@@ -878,6 +896,7 @@ export async function start(projectId, {
     }
   }
   ir.set_rand(rec.rand);
+  ir.set_variables(rec.builtins);
   let page = await openRecording(rec, config, startUrl, stateFile);
   if (reusedSavedLogin && !stages.length && page.password) {
     await capture.stop(rec.network_capture);
@@ -1652,7 +1671,13 @@ export async function assertionLocators(rec, kind, tgt, { browserSession = null,
   const parsed = await parseSpec(rec, tgt, true, { fetchBox: false, ...callOpts });
   const specified = parsed.locator;
   const explicit = !tgt.startsWith('@') ? specified : null;
-  if (kind === 'count' || kind === 'min_count' || (kind === 'hidden' && specified)) return [specified || { by: 'css', value: tgt }];
+  if (kind === 'count' || kind === 'min_count' || kind === 'table_sum_equals' || (kind === 'hidden' && specified)) {
+    if (specified) return [specified];
+    if (tgt.startsWith('@') && parsed.ref?.role) {
+      return [{ by: 'role', role: parsed.ref.role, ...(parsed.ref.name ? { name: parsed.ref.name } : {}) }];
+    }
+    return [{ by: 'css', value: tgt }];
+  }
   let found;
   try {
     found = (await resolveTarget(rec, tgt, true, callOpts)).locators;
@@ -1684,7 +1709,11 @@ function checkLive(rec, step, timeout, { browserSession = null, useAsync = false
 export async function evaluateAssertion(rec, kind, tgt, expected, attribute = null, {
   browserSession = null, useAsync = false, timeoutSeconds = null, stableForSeconds = 0,
   mode = 'eventually', transitionFrom = null, defaultTimeout = 5,
+  pagination = null, variablesTargets = null, variables = null, valueKind = null, tolerance = null,
 } = {}) {
+  if (rec?.builtins && typeof rec.builtins === 'object') {
+    ir.set_variables(rec.builtins);
+  }
   if (!Object.hasOwn(ir.ASSERTIONS, kind)) throw new RecordError(`断言类型只能是：${Object.keys(ir.ASSERTIONS).join(' ')}`);
   const [needsTarget, required] = ir.ASSERTIONS[kind];
   let [actualTarget, actualExpected] = [tgt, expected];
@@ -1706,6 +1735,25 @@ export async function evaluateAssertion(rec, kind, tgt, expected, attribute = nu
     }
     const expectedStr = String(actualExpected);
     step.expected = ['count', 'min_count'].includes(kind) && /^\d+$/.test(expectedStr) ? Number.parseInt(expectedStr, 10) : actualExpected;
+  } else if (kind === 'table_sum_equals') {
+    if (actualExpected === null || actualExpected === undefined || (typeof actualExpected === 'string' && !actualExpected.trim())) {
+      throw new RecordError('table_sum_equals 断言需要汇总元素选择器（例如 #total 或 testid=summary）');
+    }
+    step.summary_target = actualExpected;
+    const resolvedKind = valueKind || (['currency', 'percentage', 'integer'].includes(String(attribute || '')) ? String(attribute) : null);
+    if (resolvedKind) step.value_kind = resolvedKind;
+    if (pagination && typeof pagination === 'object') step.pagination = pagination;
+    if (tolerance !== null && tolerance !== undefined) step.tolerance = tolerance;
+  } else if (kind === 'formula_equals') {
+    if (actualExpected === null || actualExpected === undefined || (typeof actualExpected === 'string' && !actualExpected.trim())) {
+      throw new RecordError('formula_equals 断言需要计算公式（例如 paid_amount / order_count）');
+    }
+    step.expression = String(actualExpected);
+    const resolvedKind = valueKind || (['currency', 'percentage', 'integer'].includes(String(attribute || '')) ? String(attribute) : null);
+    if (resolvedKind) step.value_kind = resolvedKind;
+    if (variablesTargets && typeof variablesTargets === 'object') step.variables_targets = variablesTargets;
+    if (variables && typeof variables === 'object') step.variables = variables;
+    if (tolerance !== null && tolerance !== undefined) step.tolerance = tolerance;
   } else if (kind === 'checked' && actualExpected !== null && actualExpected !== undefined) {
     step.expected = typeof actualExpected === 'boolean' ? actualExpected : !['false', '0', 'no'].includes(String(actualExpected).toLowerCase());
   }
@@ -1792,16 +1840,22 @@ export async function browserBatch(steps, { includeSnapshot = true, delta = fals
       if (Object.hasOwn(item, 'check')) {
         lastWasSnapshot = false;
         assertCheckAllowed(rec, activeTabUrl(rec) || new PageProbe().url());
+        const rawExpected = item.expected ?? item.summary_target ?? item.expression ?? null;
         const outcome = await checkWithRec(
           rec, String(item.check),
           item.target === null || item.target === undefined ? null : String(item.target),
-          item.expected === null || item.expected === undefined ? null : item.expected,
+          rawExpected,
           item.attribute === null || item.attribute === undefined ? null : String(item.attribute),
           {
             timeoutSeconds: item.timeout_seconds ?? item.timeout,
             stableForSeconds: Number(item.stable_for_seconds ?? item.stable_for ?? 0) || 0,
             mode: String(item.mode || 'eventually'),
             transitionFrom: item.transition_from ?? item.from_json ?? null,
+            pagination: item.pagination ?? null,
+            variablesTargets: item.variables_targets ?? null,
+            variables: item.variables ?? null,
+            valueKind: item.value_kind ?? null,
+            tolerance: item.tolerance ?? null,
           },
         );
         const { note: _omitted, ...compactOutcome } = outcome;
@@ -1924,6 +1978,7 @@ export function buildPlanCaseDocument(projectId, sheet, row, plan, planExec, roo
 async function planDesign(rec, planCase, { planMod = null, planExecMod = null } = {}) {
   if (!planCase) return null;
   Reflect.deleteProperty(rec, 'test_case_document');
+  Reflect.deleteProperty(rec, 'planned_covers');
   try {
     const plan = planMod ?? await import('../plan.mjs');
     const planExec = planExecMod ?? await import('../plan-execution.mjs');
@@ -1933,6 +1988,9 @@ async function planDesign(rec, planCase, { planMod = null, planExecMod = null } 
     const row = sheet.cases.find((item) => item.id === planCase);
     if (!row) throw new Error('设计表中未找到所选用例，录制仍保存，功能设计待补充');
     rec.test_case_document = buildPlanCaseDocument(rec.project_id, sheet, row, plan, planExec);
+    if (Array.isArray(row.covers) && row.covers.length) {
+      rec.planned_covers = [...row.covers];
+    }
     return null;
   } catch (error) {
     return `功能设计未能关联：${error.message}`;

@@ -31,6 +31,8 @@ const SAMPLE = {
   response: 'accept',
   expected: 1,
   attribute: 'class',
+  summary_target: '#total',
+  expression: '10 + 20',
 };
 
 function read(filePath) {
@@ -142,8 +144,11 @@ test('every step kind is named and reaches both exported scripts', () => {
   }
 });
 
-test('every CLI command is documented for the agent', () => {
+test('every CLI command is documented for the agent and check choices match ir.ASSERTIONS', () => {
   const cliOptions = JSON.parse(read(join(APP, 'autoskill/cli-options.json')));
+  const checkCmd = cliOptions.find((item) => item.name === 'check');
+  const kindOpt = checkCmd.options.find(([flags]) => flags[0] === 'kind');
+  assert.deepEqual([...kindOpt[1].choices].sort(), Object.keys(ir.ASSERTIONS).sort());
   const commands = [...new Set(cliOptions.map((item) => item.name.split(' ')[0]).filter(Boolean))];
   const docs = read(join(ROOT, 'skills/autoskill/SKILL.md')) + read(join(ROOT, 'skills/autoskill/references/commands.md'));
   const missing = commands.filter((name) => !docs.includes(`\`${name}`) && !docs.includes(`autoskill ${name}`));

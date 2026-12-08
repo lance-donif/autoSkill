@@ -10,6 +10,7 @@ import * as codeReview from '../scripts/code-review.mjs';
 import * as archiveExport from '../scripts/review_rules/archive-export.mjs';
 import * as browserDashboard from '../scripts/review_rules/browser-dashboard.mjs';
 import * as mockOnly from '../scripts/review_rules/mock-only.mjs';
+import * as noFakeWiring from '../scripts/review_rules/no-fake-wiring.mjs';
 import * as repository from '../scripts/review_rules/repository.mjs';
 import * as userFlow from '../scripts/review_rules/user-flow.mjs';
 import * as validateReview from '../scripts/validate-review.mjs';
@@ -426,5 +427,161 @@ test('mock-only rule passes repository and rejects non-mock domains, non-loopbac
     assert.ok(findings.some((f) => f.message.includes('password 字面量')));
     assert.ok(findings.some((f) => f.message.includes('setSecret 字面量')));
     assert.ok(findings.some((f) => f.message.includes('Bearer Token 字面量')));
+  });
+});
+
+test('no-fake-wiring rule rejects test-only orphan production modules and unimplemented IR assertions/actions', async () => {
+  const loaded = await codeReview.check(ROOT, ['no-fake-wiring']);
+  assert.deepEqual(loaded.rules, ['no-fake-wiring']);
+  assert.deepEqual(loaded.rule_errors, []);
+
+  withTempDir((root) => {
+    const write = (rel, src) => {
+      const full = join(root, rel);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, src, 'utf8');
+    };
+
+    write('skills/autoskill/app/autoskill/main.mjs', "import { buildPlan } from './plan.mjs';\nexport { buildPlan };\n");
+    write('skills/autoskill/app/autoskill/plan.mjs', "// import './fake-feature.mjs';\nexport function buildPlan() { return []; }\n");
+    write('skills/autoskill/app/autoskill/fake-feature.mjs', 'export function fakeHelper() { return 42; }\n');
+    write('tests/fake.test.mjs', "import { fakeHelper } from '../skills/autoskill/app/autoskill/fake-feature.mjs';\nfakeHelper();\n");
+
+    const orphanFindings = noFakeWiring.run(root);
+    assert.equal(orphanFindings.length, 1);
+    assert.equal(orphanFindings[0].rule, 'no-fake-wiring');
+    assert.equal(orphanFindings[0].severity, 'error');
+    assert.equal(orphanFindings[0].path, 'skills/autoskill/app/autoskill/fake-feature.mjs');
+    assert.ok(orphanFindings[0].message.includes('生产模块未接入任何主流程'));
+
+    // Wiring into plan.mjs clears the orphan finding.
+    write(
+      'skills/autoskill/app/autoskill/plan.mjs',
+      "import { fakeHelper } from './fake-feature.mjs';\nexport function buildPlan() { return [fakeHelper()]; }\n",
+    );
+    assert.deepEqual(noFakeWiring.run(root), []);
+
+    // Direct wiring from main.mjs also satisfies production reachability.
+    write('skills/autoskill/app/autoskill/plan.mjs', 'export function buildPlan() { return []; }\n');
+    write(
+      'skills/autoskill/app/autoskill/main.mjs',
+      "import { buildPlan } from './plan.mjs';\nimport { fakeHelper } from './fake-feature.mjs';\nexport { buildPlan, fakeHelper };\n",
+    );
+    assert.deepEqual(noFakeWiring.run(root), []);
+  });
+
+  withTempDir((root) => {
+    const write = (rel, src) => {
+      const full = join(root, rel);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, src, 'utf8');
+    };
+
+    write(
+      'skills/autoskill/app/autoskill/main.mjs',
+      "import './replay/ir.mjs';\nimport './replay/ui.mjs';\nimport './replay/codegen.mjs';\n",
+    );
+    write('skills/autoskill/app/autoskill/replay/ir.mjs', [
+      'export const ACTIONS = {',
+      "  goto: [false, ['url']],",
+      "  tab_new: [false, ['tab', 'url']],",
+      '};',
+      'export const ASSERTIONS = {',
+      '  visible: [true, []],',
+      "  text: [true, ['expected']],",
+      '  ghost_assert: [true, []],',
+      '};',
+      '',
+    ].join('\n'));
+    write('skills/autoskill/app/autoskill/replay/ui.mjs', [
+      'export async function evaluate(driver, step) {',
+      "  // 'ghost_assert' in a comment must not count",
+      "  if (step.assertion === 'visible') return [true, true];",
+      '  return [true, driver];',
+      '}',
+      'export async function perform(driver, step) {',
+      "  if (step.action.startsWith('tab_')) return false;",
+      "  if (step.action === 'goto') return Boolean(driver);",
+      '  return false;',
+      '}',
+      '',
+    ].join('\n'));
+    write('skills/autoskill/app/autoskill/replay/codegen.mjs', [
+      'export function sharedSupport() {',
+      '  return `',
+      '    async function evaluateAssertion(driver, step) {',
+      "      if (step.assertion === 'visible') return [true, true];",
+      '      return [true, driver];',
+      '    }',
+      '    async function performAction(driver, step) {',
+      "      if (step.action.startsWith('tab_')) return false;",
+      "      if (step.action === 'goto') return Boolean(driver);",
+      '      return false;',
+      '    }',
+      '  `;',
+      '}',
+      '',
+    ].join('\n'));
+
+    const bothMissing = noFakeWiring.run(root);
+    assert.equal(bothMissing.length, 2);
+    assert.ok(bothMissing.every((f) => f.rule === 'no-fake-wiring' && f.severity === 'error'));
+    assert.ok(bothMissing.some((f) => f.path.endsWith('replay/ui.mjs') && f.message.includes('ghost_assert')));
+    assert.ok(bothMissing.some((f) => f.path.endsWith('replay/codegen.mjs') && f.message.includes('ghost_assert')));
+
+    // Implementing only replay/ui.mjs still catches replay/codegen.mjs.
+    write('skills/autoskill/app/autoskill/replay/ui.mjs', [
+      'export async function evaluate(driver, step) {',
+      "  if (step.assertion === 'visible') return [true, true];",
+      "  if (step.assertion === 'ghost_assert') return [true, true];",
+      '  return [true, driver];',
+      '}',
+      'export async function perform(driver, step) {',
+      "  if (step.action.startsWith('tab_')) return false;",
+      "  if (step.action === 'goto') return Boolean(driver);",
+      '  return false;',
+      '}',
+      '',
+    ].join('\n'));
+    const cgStillMissing = noFakeWiring.run(root);
+    assert.equal(cgStillMissing.length, 1);
+    assert.ok(cgStillMissing[0].path.endsWith('replay/codegen.mjs'));
+
+    // Closing all three ends (ir + ui + codegen) passes cleanly.
+    write('skills/autoskill/app/autoskill/replay/codegen.mjs', [
+      'export function sharedSupport() {',
+      '  return `',
+      '    async function evaluateAssertion(driver, step) {',
+      "      if (step.assertion === 'visible') return [true, true];",
+      "      if (step.assertion === 'ghost_assert') return [true, true];",
+      '      return [true, driver];',
+      '    }',
+      '    async function performAction(driver, step) {',
+      "      if (step.action.startsWith('tab_')) return false;",
+      "      if (step.action === 'goto') return Boolean(driver);",
+      '      return false;',
+      '    }',
+      '  `;',
+      '}',
+      '',
+    ].join('\n'));
+    assert.deepEqual(noFakeWiring.run(root), []);
+
+    // Adding an unimplemented IR action is also caught until wired in both ui.mjs and codegen.mjs.
+    write('skills/autoskill/app/autoskill/replay/ir.mjs', [
+      'export const ACTIONS = {',
+      "  goto: [false, ['url']],",
+      '  ghost_action: [true, []],',
+      '};',
+      'export const ASSERTIONS = {',
+      '  visible: [true, []],',
+      "  text: [true, ['expected']],",
+      '  ghost_assert: [true, []],',
+      '};',
+      '',
+    ].join('\n'));
+    const actionMissing = noFakeWiring.run(root);
+    assert.equal(actionMissing.length, 2);
+    assert.ok(actionMissing.every((f) => f.message.includes('ghost_action')));
   });
 });

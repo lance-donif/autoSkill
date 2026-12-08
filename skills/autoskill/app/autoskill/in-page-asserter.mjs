@@ -16,7 +16,7 @@ export function parseNumericValue(raw, valueKind = 'currency') {
   const text = String(raw ?? '').trim();
   if (!text) return null;
   const cleaned = text
-    .replace(/[¥$€£,\s]/g, '')
+    .replace(/[¥￥$€£,\s]/g, '')
     .replace(/%$/, '');
   if (!/^[+-]?\d+(?:\.\d+)?$/.test(cleaned)) return null;
   const parsed = Number.parseFloat(cleaned);
@@ -25,6 +25,20 @@ export function parseNumericValue(raw, valueKind = 'currency') {
     return Math.round(parsed);
   }
   return parsed;
+}
+
+export function parseDeclaredTotal(raw) {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : null;
+  }
+  const direct = parseNumericValue(raw, 'integer');
+  if (direct !== null && direct >= 0) return direct;
+  const text = String(raw ?? '').trim();
+  if (!text) return null;
+  const match = /(?:共|总计|总数|total)[:\s]*([\d,]+)/i.exec(text) || /([\d,]+)\s*(?:条|项|笔|行|记录)/.exec(text);
+  if (!match) return null;
+  const parsed = Number.parseInt(match[1].replace(/,/g, ''), 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
 
 export function getTolerance(valueKind = 'currency', rowCount = 1, customTolerance = null) {
@@ -179,7 +193,7 @@ export function evaluateArithmeticExpression(expression, variables = {}) {
       consume();
       const val = parseAddSub();
       const close = consume();
-      if (!close || close.value !== ')') throw new Error('Unmatched parenthesis in formula');
+      if (close?.value !== ')') throw new Error('Unmatched parenthesis in formula');
       return val;
     }
     if (tok.type === 'num') {

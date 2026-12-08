@@ -10,8 +10,8 @@ import { configureHttpEnvironment } from '../paths.mjs';
 import * as secrets from '../secrets.mjs';
 import * as ir from './ir.mjs';
 
-export const VAR = /\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}/;
-const VAR_GLOBAL = /\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}/g;
+export const VAR = /\{\{([A-Za-z_][A-Za-z0-9_:]*)\}\}/;
+const VAR_GLOBAL = /\{\{([A-Za-z_][A-Za-z0-9_:]*)\}\}/g;
 export const SENSITIVE = /(authorization|cookie|token|secret|password|passwd|api[-_]?key|credential|session)/i;
 export const MAX_BODY = 64 * 1024;
 
@@ -23,27 +23,41 @@ class MissingVariableKeyError extends Error {
   }
 }
 
-export function fill(value, variables) {
+function fillInner(value, variables) {
   if (typeof value === 'string') {
-    const whole = /^\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}$/.exec(value);
+    const whole = /^\{\{([A-Za-z_][A-Za-z0-9_:]*)\}\}$/.exec(value);
     if (whole) {
-      if (!Object.hasOwn(variables, whole[1])) throw new MissingVariableKeyError(whole[1]);
-      return variables[whole[1]];
+      if (Object.hasOwn(variables, whole[1])) return variables[whole[1]];
+      const expanded = ir.expand(value);
+      if (expanded !== value) return expanded;
+      throw new MissingVariableKeyError(whole[1]);
     }
-    return value.replace(VAR_GLOBAL, (_m, name) => {
-      if (!Object.hasOwn(variables, name)) throw new MissingVariableKeyError(name);
-      return String(variables[name]);
+    return value.replace(VAR_GLOBAL, (m, name) => {
+      if (Object.hasOwn(variables, name)) return String(variables[name]);
+      const expanded = ir.expand(m);
+      if (expanded !== m) return String(expanded);
+      throw new MissingVariableKeyError(name);
     });
   }
-  if (Array.isArray(value)) return value.map((item) => fill(item, variables));
+  if (Array.isArray(value)) return value.map((item) => fillInner(item, variables));
   if (value !== null && typeof value === 'object') {
     const out = {};
     for (const [k, v] of Object.entries(value)) {
-      out[k] = fill(v, variables);
+      out[k] = fillInner(v, variables);
     }
     return out;
   }
   return value;
+}
+
+function hasActiveExpansionScope() {
+  const firstProbe = ir.expand('{{uuid}}');
+  const secondProbe = ir.expand('{{uuid}}');
+  return firstProbe === secondProbe;
+}
+
+export function fill(value, variables) {
+  return hasActiveExpansionScope() ? fillInner(value, variables) : ir.with_expansion_scope(() => fillInner(value, variables));
 }
 
 export function redact(value, key = '') {
@@ -610,7 +624,14 @@ function normalizeHeaderEntries(headers) {
   return out;
 }
 
-export async function runCase(client, caseObj, config, variables, { sendPrepared = null, admit = null } = {}) {
+export function runCase(client, caseObj, config, variables, options = {}) {
+  if (!hasActiveExpansionScope()) {
+    return ir.with_expansion_scope(() => _runCaseScoped(client, caseObj, config, variables, options));
+  }
+  return _runCaseScoped(client, caseObj, config, variables, options);
+}
+
+async function _runCaseScoped(client, caseObj, config, variables, { sendPrepared = null, admit = null } = {}) {
   const outcome = {
     status: 'Blocked',
     actual: '',

@@ -34,6 +34,8 @@ const SAMPLE = {
   response: 'accept',
   expected: 1,
   attribute: 'class',
+  summary_target: '#total',
+  expression: '10 + 20',
 };
 
 function makeSampleStep(kind, table, key) {

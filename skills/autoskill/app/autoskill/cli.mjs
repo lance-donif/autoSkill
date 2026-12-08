@@ -332,12 +332,16 @@ function dispatchProject(args) {
 }
 
 function dispatchContext(args) {
+  const rawPrd = args.source_doc ?? args.prd ?? null;
+  const prdPath = rawPrd ? commandInput.resolveInput(rawPrd, commandInput.baseDirectory(args)) : null;
   return [contextService.resolveContext(args.project, {
     limit: args.limit,
     cursor: args.cursor ?? null,
     allItems: Boolean(args.all_items),
     knowledgeLimit: args.knowledge_limit,
     knowledgeCursor: args.knowledge_cursor ?? null,
+    prompt: args.requirement ?? args.prompt ?? '',
+    prdPath,
   }), 0];
 }
 
@@ -645,12 +649,14 @@ async function dispatchPlan(args) {
       plan.validateCaseCount(normalized.cases, args.expected_cases);
       initializeWorkspace();
     }
-    const sourceDoc = args.source_doc
-      ? commandInput.resolveInput(args.source_doc, commandInput.baseDirectory(args))
+    const rawSourceDoc = args.source_doc ?? args.prd ?? null;
+    const sourceDoc = rawSourceDoc
+      ? commandInput.resolveInput(rawSourceDoc, commandInput.baseDirectory(args))
       : null;
     const written = plan.write(args.project, payload, {
       delivery: !args.draft_markdown,
       sourceDoc,
+      prdPath: sourceDoc,
       requirement: args.requirement ?? null,
       strictStructure: true,
     });
@@ -980,6 +986,11 @@ async function dispatchRecording(args) {
     ...(args.stable_for !== null && args.stable_for !== undefined ? { stableForSeconds: args.stable_for } : {}),
     ...(args.mode !== null && args.mode !== undefined ? { mode: args.mode } : {}),
     ...(args.from_json ? { transitionFrom: JSON.parse(args.from_json) } : {}),
+    ...(args.value_kind ? { valueKind: args.value_kind } : {}),
+    ...(args.tolerance !== null && args.tolerance !== undefined ? { tolerance: args.tolerance } : {}),
+    ...(args.pagination_json ? { pagination: JSON.parse(args.pagination_json) } : {}),
+    ...(args.variables_targets_json ? { variablesTargets: JSON.parse(args.variables_targets_json) } : {}),
+    ...(args.variables_json ? { variables: JSON.parse(args.variables_json) } : {}),
   };
   const result = await session.check(args.kind, args.target ?? null, args.expected ?? null, args.attribute ?? null, options);
   return [result, result.passed === false ? 1 : 0];

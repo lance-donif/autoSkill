@@ -350,7 +350,7 @@ function buildScreenshots(group) {
   return [...new Set(found)];
 }
 
-function buildRow(group, identity, data) {
+function buildRow(group, identity, data, snapshot = null) {
   const caseObj = group.definition;
   const gaps = group.gaps;
   const metadata = document(caseObj);
@@ -400,15 +400,23 @@ function buildRow(group, identity, data) {
     return Array.isArray(raw) ? raw.map((s) => String(s || '').trim()).filter(Boolean) : [];
   }))];
   const baseTrace = path[path.length - 1];
-  const traceText = coversList.length > 1 ? `${baseTrace}（覆盖 ${coversList.length} 场景）` : baseTrace;
   if (coversList.length > 1) {
     const impactSuffix = verdict === '失败' ? '；当前失败影响上述全部关联场景验收' : '';
     remarks.push(`覆盖场景(${coversList.length})：${coversList.join(', ')}${impactSuffix}`);
   }
+  const rawTrack = group.items
+    .map((item) => item.definition?.report_track ?? item.definition?.extensions?.report_track)
+    .find(Boolean) ?? snapshot?.sources?.report_track ?? null;
+  if (rawTrack) {
+    const trackLabel = isRecord(rawTrack)
+      ? String(rawTrack.label || rawTrack.track || '').trim()
+      : String(rawTrack).trim();
+    if (trackLabel) remarks.push(`报表断言轨道：${trackLabel}`);
+  }
   return {
     id: identity,
     name: path.map((part) => part.replace(CHAPTER, '').trim()).join('-'),
-    trace: traceText,
+    trace: baseTrace,
     description,
     preconditions,
     steps,
@@ -437,7 +445,7 @@ export function rows(snapshot) {
     const seq = (sequences.get(pathKey) ?? 0) + 1;
     sequences.set(pathKey, seq);
     const identity = `FT-${prefixes.get(pathKey)}-${String(seq).padStart(3, '0')}`;
-    result.push(buildRow(group, identity, data));
+    result.push(buildRow(group, identity, data, snapshot));
   }
   return [result, data];
 }

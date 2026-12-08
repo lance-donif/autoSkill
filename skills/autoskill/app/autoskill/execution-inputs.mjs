@@ -192,7 +192,7 @@ export function engineIdentity(engine, browser, root = workspace()) {
   let runtime = {};
   if (browser) {
     if (engine !== 'playwright') throw new Error('旧执行器已下线，请用 Playwright 重新运行');
-    implementations.push('replay/ui.mjs', 'replay/tabs.mjs', 'replay/playwright-driver.mjs');
+    implementations.push('replay/ui.mjs', 'replay/tabs.mjs', 'replay/playwright-driver.mjs', 'in-page-asserter.mjs');
     libraries.push('playwright-core');
     runtime = {
       browser: binaryInfo(chrome({ root }), root),
@@ -409,7 +409,7 @@ function caseSources(casesMap, scope) {
 function caseVariableReferences(c, envEntry = null) {
   const found = [];
   const add = (value) => {
-    for (const name of ir.variable_references(value)) {
+    for (const name of ir.unresolved_variables(value)) {
       if (!found.includes(name)) found.push(name);
     }
   };

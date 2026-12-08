@@ -2,7 +2,9 @@
 import { createHash } from 'node:crypto';
 import { closeSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
+import * as dependencyGraph from './dependency-graph.mjs';
 import { isRecord } from './files.mjs';
+import * as inPageAsserter from './in-page-asserter.mjs';
 import * as knowledgeFiles from './knowledge.mjs';
 import { withProjectLock } from './locking.mjs';
 import * as paging from './paging.mjs';
@@ -179,8 +181,95 @@ export function knowledge(projectId, {
   return { knowledge: rows, page };
 }
 
+const ROUTE_TOKEN_RE = /(https?:\/\/[^\s)`"'>]+|#\/[A-Za-z0-9_./?-]+|(?:^|[\s:`"'(])(\/[A-Za-z0-9_./#?-]+))/;
+const ROLE_ROUTE_HINTS = [
+  ['create_product', /(?:create_product|商品管理|新增商品|发布商品|创建商品|\bproducts?\b)/i],
+  ['create_order', /(?:create_order|下单|商城前台|购物车|结算|订单创建|\bcheckout\b|\bcart\b|\bstorefront\b)/i],
+  ['order_page', /(?:order_page|订单管理|订单列表|我的订单|\borders\b)/i],
+];
+
+function extractRoutesFromKnowledgeRows(rows) {
+  const routes = {};
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const content = typeof row?.content === 'string' ? row.content : '';
+    if (!content) continue;
+    if (String(row.file || '').toLowerCase().endsWith('.json')) {
+      try {
+        const parsed = JSON.parse(content);
+        const map = isRecord(parsed?.routes) ? parsed.routes : (isRecord(parsed?.entries) ? parsed.entries : null);
+        if (map) {
+          for (const [k, v] of Object.entries(map)) {
+            if (typeof v === 'string' && v.trim() && !routes[k]) routes[k] = v.trim();
+          }
+        }
+      } catch {
+        // Ignore malformed JSON preview chunks.
+      }
+    }
+    for (const line of content.split(/\r?\n/)) {
+      const match = ROUTE_TOKEN_RE.exec(line);
+      const token = (match?.[2] || match?.[1] || '').trim();
+      if (!token) continue;
+      for (const [role, pattern] of ROLE_ROUTE_HINTS) {
+        if (!routes[role] && pattern.test(line)) {
+          routes[role] = token;
+        }
+      }
+    }
+  }
+  return routes;
+}
+
+function extractEndpointsFromConfig(config) {
+  const endpoints = {};
+  const candidates = [
+    String(config?.base_url || '').trim(),
+    ...(Array.isArray(config?.allowed_origins) ? config.allowed_origins.map((u) => String(u || '').trim()) : []),
+  ].filter(Boolean);
+  for (const env of Array.isArray(config?.environments) ? config.environments : []) {
+    if (!isRecord(env) || !env.base_url) continue;
+    const url = String(env.base_url).trim();
+    const label = `${String(env.id || '')} ${String(env.name || '')} ${url}`;
+    if (!endpoints.admin && /(?:admin|merchant|manage|portal|console|后台|商家)/i.test(label)) {
+      endpoints.admin = url;
+    }
+    if (!endpoints.storefront && /(?:shop|store|mall|front|h5|buyer|商城|前台)/i.test(label)) {
+      endpoints.storefront = url;
+    }
+  }
+  for (const url of candidates) {
+    if (!endpoints.admin && /(?:admin|merchant|manage|portal|console)/i.test(url)) {
+      endpoints.admin = url;
+    }
+    if (!endpoints.storefront && /(?:shop|store|mall|front|buyer)/i.test(url)) {
+      endpoints.storefront = url;
+    }
+  }
+  return endpoints;
+}
+
+function readPrdTextIfAvailable(prdPath) {
+  if (!prdPath || typeof prdPath !== 'string' || !prdPath.trim()) return null;
+  const clean = prdPath.trim();
+  if (!['.md', '.markdown', '.txt', '.json'].some((ext) => clean.toLowerCase().endsWith(ext))) return null;
+  try {
+    if (statSync(clean, { throwIfNoEntry: false })?.isFile()) {
+      return readFileSync(clean, 'utf8').replace(/^\uFEFF/, '');
+    }
+  } catch {
+    // Ignore unreadable optional PRD path in read-only context lookup.
+  }
+  return null;
+}
+
 export function context(projectId, {
-  limit = 50, cursor = null, knowledgeLimit = 5, knowledgeCursor = null, allItems = false,
+  limit = 50,
+  cursor = null,
+  knowledgeLimit = 5,
+  knowledgeCursor = null,
+  allItems = false,
+  prompt = '',
+  prdPath = null,
 } = {}) {
   const { meta, config, auth, pool } = withProjectLock(projectId, () => ({
     meta: projects.meta(projectId),
@@ -207,6 +296,21 @@ export function context(projectId, {
   if (!login) {
     steps.unshift('尚未定义登录用例；需要登录时先 record start --as-login，使用 check 验证后保存');
   }
+  const knownRoutes = extractRoutesFromKnowledgeRows(knowledgeResult.knowledge);
+  const endpoints = extractEndpointsFromConfig(config);
+  const targetPage = dependencyGraph.inferTargetPageRole(prompt, meta);
+  const dagPlan = dependencyGraph.buildBoundedDag({
+    targetPage,
+    prompt,
+    knowledge: { routes: knownRoutes },
+    endpoints,
+    prdPath,
+  });
+  const prdContent = readPrdTextIfAvailable(prdPath);
+  const reportTrack = {
+    ...inPageAsserter.selectReportTrack({ prdPath, prdContent }),
+    extracted_formulas: prdContent ? dependencyGraph.extractPrdFormulas(prdContent) : [],
+  };
   return {
     project: {
       id: projectId,
@@ -227,6 +331,8 @@ export function context(projectId, {
     missing_secrets: missing,
     cases: caseResult.cases,
     knowledge: knowledgeResult.knowledge,
+    dag_plan: dagPlan,
+    report_track: reportTrack,
     next_steps: steps,
     page: { cases: caseResult.page, knowledge: knowledgeResult.page },
   };
@@ -293,14 +399,20 @@ function matchProject(query, allProjects) {
 }
 
 export function resolveContext(projectOrUrl, {
-  limit = 50, cursor = null, knowledgeLimit = 10, knowledgeCursor = null, allItems = false,
+  limit = 50,
+  cursor = null,
+  knowledgeLimit = 10,
+  knowledgeCursor = null,
+  allItems = false,
+  prompt = '',
+  prdPath = null,
 } = {}) {
   const query = String(projectOrUrl ?? '').trim();
   const allProjects = projects.list_all();
   const [matchedId, matchedBy] = matchProject(query, allProjects);
   if (matchedId !== null) {
     return {
-      ...context(matchedId, { limit, cursor, knowledgeLimit, knowledgeCursor, allItems }),
+      ...context(matchedId, { limit, cursor, knowledgeLimit, knowledgeCursor, allItems, prompt, prdPath }),
       matched: true,
       matched_by: matchedBy,
     };

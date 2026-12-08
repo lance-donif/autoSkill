@@ -6,6 +6,7 @@ import * as ir from './ir.mjs';
 import { DOM_JS, seleniumRuntimeSupport } from './selenium-export.mjs';
 
 const SECRET = /\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}/g;
+const DYNAMIC_LITERAL_TOKEN = /\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}|\{\{(RAND|timestamp|timestamp_ms|random(?::\d+)?|uuid|run_seq)\}\}/g;
 export const EXPORT_ENGINES = ['playwright', 'selenium'];
 
 export function lit(value) {
@@ -18,19 +19,26 @@ export function lit(value) {
   if (typeof value !== 'string') {
     return JSON.stringify(value);
   }
-  if (value.includes(ir.RAND)) {
-    return value.split(ir.RAND).map((part) => lit(part)).join(' + RAND + ');
+  const matches = [...value.matchAll(DYNAMIC_LITERAL_TOKEN)];
+  if (!matches.length) {
+    return JSON.stringify(value);
   }
   const parts = [];
   let last = 0;
-  for (const match of value.matchAll(SECRET)) {
+  for (const match of matches) {
     if (match.index > last) {
       parts.push(JSON.stringify(value.slice(last, match.index)));
     }
-    parts.push(`env(${JSON.stringify(match[1])})`);
+    if (match[1]) {
+      parts.push(`env(${JSON.stringify(match[1])})`);
+    } else if (match[2] === 'RAND') {
+      parts.push('RAND');
+    } else {
+      parts.push(`builtinVar(${JSON.stringify(match[2])})`);
+    }
     last = match.index + match[0].length;
   }
-  if (last < value.length || !parts.length) {
+  if (last < value.length) {
     parts.push(JSON.stringify(value.slice(last)));
   }
   return parts.join(' + ');
@@ -121,6 +129,34 @@ function env(name) {
   const value = process.env[name];
   if (value === undefined) throw new Error('缺少凭据环境变量：' + name);
   return value;
+}
+
+function createBuiltins(seq = 1) {
+  const nowMs = Date.now();
+  const randHex = (len = 6) => randomBytes(Math.ceil(len / 2)).toString('hex').slice(0, len);
+  const cache = {
+    timestamp: String(Math.floor(nowMs / 1000)),
+    timestamp_ms: String(nowMs),
+    random: randHex(6),
+    uuid: randomUUID(),
+    run_seq: String(seq),
+  };
+  return (name) => {
+    if (Object.hasOwn(cache, name)) return cache[name];
+    const match = /^random:(\\d+)$/.exec(name);
+    if (!match) return '{{' + name + '}}';
+    const len = Math.max(1, Math.min(32, Number.parseInt(match[1], 10)));
+    cache[name] = randHex(len);
+    return cache[name];
+  };
+}
+
+let __builtins = createBuiltins(1);
+function resetBuiltins(seq = 1) {
+  __builtins = createBuiltins(seq);
+}
+function builtinVar(name) {
+  return __builtins(name);
 }
 
 function sleepMs(ms) {
@@ -295,6 +331,146 @@ function sameText(a, b) {
   return n(a) === n(b);
 }
 
+const ROLE_SHORTHAND_SET = new Set([
+  'heading', 'button', 'link', 'textbox', 'tab', 'dialog', 'checkbox', 'combobox', 'radio', 'menuitem', 'option', 'switch', 'img',
+]);
+
+function parseTargetLoc(spec, context = null) {
+  if (spec && typeof spec === 'object' && !Array.isArray(spec)) {
+    const loc = { ...spec };
+    if (Array.isArray(context) && context.length && !loc.context) loc.context = context;
+    return loc;
+  }
+  const raw = String(spec ?? '').trim();
+  const withCtx = (loc) => (Array.isArray(context) && context.length ? { ...loc, context } : loc);
+  const eqIdx = raw.indexOf('=');
+  if (eqIdx > 0) {
+    const kind = raw.slice(0, eqIdx).trim();
+    const val = raw.slice(eqIdx + 1).trim();
+    if (['testid', 'text', 'label', 'placeholder', 'xpath', 'css'].includes(kind) && val) return withCtx({ by: kind, value: val });
+    if (ROLE_SHORTHAND_SET.has(kind) && val) return withCtx({ by: 'role', role: kind, name: val });
+    if (kind === 'role' && val) {
+      const cIdx = val.indexOf(':');
+      const role = cIdx === -1 ? val : val.slice(0, cIdx);
+      const name = cIdx === -1 ? null : (val.slice(cIdx + 1) || null);
+      return withCtx(name !== null ? { by: 'role', role, name } : { by: 'role', role });
+    }
+  }
+  if (raw.startsWith('//') || raw.startsWith('.//')) return withCtx({ by: 'xpath', value: raw });
+  return withCtx({ by: 'css', value: raw });
+}
+
+function parseNumVal(raw, valueKind = 'currency') {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
+  const text = String(raw ?? '').trim();
+  if (!text) return null;
+  const cleaned = text.replace(/[¥￥$€£,\\s]/g, '').replace(/%$/, '');
+  if (!/^[+-]?\\d+(?:\\.\\d+)?$/.test(cleaned)) return null;
+  const parsed = Number.parseFloat(cleaned);
+  if (!Number.isFinite(parsed)) return null;
+  return valueKind === 'integer' ? Math.round(parsed) : parsed;
+}
+
+function parseDeclaredTotalVal(raw) {
+  const direct = parseNumVal(raw, 'integer');
+  if (direct !== null && direct >= 0) return direct;
+  const text = String(raw ?? '').trim();
+  const m = /(?:共|总计|总数|total)[:\\s]*([\\d,]+)/i.exec(text) || /([\\d,]+)\\s*(?:条|项|笔|行|记录)/.exec(text);
+  if (!m) return 0;
+  const parsed = Number.parseInt(m[1].replace(/,/g, ''), 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+function calcTolerance(valueKind = 'currency', rowCount = 1, customTol = null) {
+  if (typeof customTol === 'number' && Number.isFinite(customTol) && customTol >= 0) return customTol;
+  if (valueKind === 'integer') return 0;
+  if (valueKind === 'percentage') return 0.05;
+  if (valueKind === 'percentage_sum') return Math.min(0.5, Number((0.01 * Math.max(1, rowCount)).toFixed(4)));
+  return 0.01;
+}
+
+function evalArithExpr(expression, variables = {}) {
+  const expr = String(expression || '');
+  const tokens = [];
+  let idx = 0;
+  while (idx < expr.length) {
+    const ch = expr[idx];
+    if (/\\s/.test(ch)) { idx += 1; continue; }
+    if ('+-*/()'.includes(ch)) { tokens.push({ t: 'op', v: ch }); idx += 1; continue; }
+    if (/\\d|\\./.test(ch)) {
+      let num = ch;
+      idx += 1;
+      while (idx < expr.length && /[\\d.]/.test(expr[idx])) { num += expr[idx]; idx += 1; }
+      const val = Number.parseFloat(num);
+      if (!Number.isFinite(val)) throw new Error('Invalid number: ' + num);
+      tokens.push({ t: 'num', v: val });
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let ident = ch;
+      idx += 1;
+      while (idx < expr.length && /[A-Za-z0-9_]/.test(expr[idx])) { ident += expr[idx]; idx += 1; }
+      tokens.push({ t: 'var', v: ident });
+      continue;
+    }
+    throw new Error('Unsupported token: ' + ch);
+  }
+  let pos = 0;
+  const peek = () => tokens[pos] || null;
+  const consume = () => tokens[pos++];
+  function primary() {
+    const tok = peek();
+    if (!tok) throw new Error('Unexpected end of formula');
+    if (tok.t === 'op' && (tok.v === '+' || tok.v === '-')) {
+      consume();
+      const v = primary();
+      return tok.v === '-' ? -v : v;
+    }
+    if (tok.t === 'op' && tok.v === '(') {
+      consume();
+      const v = addSub();
+      const close = consume();
+      if (!close || close.v !== ')') throw new Error('Unmatched parenthesis');
+      return v;
+    }
+    if (tok.t === 'num') { consume(); return tok.v; }
+    if (tok.t === 'var') {
+      consume();
+      if (!Object.hasOwn(variables, tok.v)) throw new Error('Missing variable: ' + tok.v);
+      const parsed = parseNumVal(variables[tok.v], 'currency');
+      if (parsed === null) throw new Error('Non-numeric variable: ' + tok.v);
+      return parsed;
+    }
+    throw new Error('Unexpected token: ' + tok.v);
+  }
+  function mulDiv() {
+    let left = primary();
+    while (peek() && peek().t === 'op' && (peek().v === '*' || peek().v === '/')) {
+      const op = consume().v;
+      const right = primary();
+      if (op === '/') {
+        if (right === 0) throw new Error('Division by zero');
+        left /= right;
+      } else {
+        left *= right;
+      }
+    }
+    return left;
+  }
+  function addSub() {
+    let left = mulDiv();
+    while (peek() && peek().t === 'op' && (peek().v === '+' || peek().v === '-')) {
+      const op = consume().v;
+      const right = mulDiv();
+      left = op === '+' ? left + right : left - right;
+    }
+    return left;
+  }
+  const out = addSub();
+  if (pos < tokens.length) throw new Error('Unexpected trailing token: ' + tokens[pos].v);
+  return out;
+}
+
 async function evaluateAssertion(driver, step, locator) {
   const op = step.assertion;
   const expected = step.expected;
@@ -304,11 +480,81 @@ async function evaluateAssertion(driver, step, locator) {
   const count = await driver.count(locator);
   if (op === 'count') return [count === Number(expected), count];
   if (op === 'min_count') return [count >= Number(expected), count];
+  const stepCtx = locator?.context || step.context || null;
+  if (op === 'table_sum_equals') {
+    const rowValues = [];
+    for (let i = 0; i < count; i += 1) {
+      rowValues.push(await driver.read({ ...locator, nth: i }, 'text'));
+    }
+    const summaryLoc = parseTargetLoc(step.summary_target, stepCtx);
+    if ((await driver.count(summaryLoc)) <= (summaryLoc.nth ?? 0)) return [false, '未找到汇总元素'];
+    const summaryText = await driver.read(summaryLoc, 'text');
+    const pg = step.pagination && typeof step.pagination === 'object' ? step.pagination : {};
+    let hasNext = Boolean(pg.has_next_page);
+    if (pg.next_page_target) {
+      const nextLoc = parseTargetLoc(pg.next_page_target, stepCtx);
+      if ((await driver.count(nextLoc)) > (nextLoc.nth ?? 0)) {
+        const vis = await driver.read(nextLoc, 'visible');
+        const en = await driver.read(nextLoc, 'enabled');
+        const ariaDis = await driver.read(nextLoc, 'attribute', 'aria-disabled');
+        const cls = await driver.read(nextLoc, 'attribute', 'class');
+        hasNext = vis !== false && en !== false && String(ariaDis ?? '').toLowerCase() !== 'true'
+          && !(typeof cls === 'string' && /\\bdisabled\\b/i.test(cls));
+      }
+    }
+    let declaredTotal = Number(pg.declared_total || 0);
+    if (pg.total_count_target) {
+      const totalLoc = parseTargetLoc(pg.total_count_target, stepCtx);
+      if ((await driver.count(totalLoc)) > (totalLoc.nth ?? 0)) {
+        declaredTotal = parseDeclaredTotalVal(await driver.read(totalLoc, 'text'));
+      }
+    }
+    const truncated = !pg.collect_all_pages && (hasNext || (declaredTotal > 0 && count < declaredTotal));
+    if (truncated) {
+      const mode = pg.mode || 'auto_detect';
+      if (mode === 'require_single_page') {
+        return [false, '当前页 ' + count + ' 条少于总计 ' + (declaredTotal || '未知') + ' 条，未加载全量数据'];
+      }
+      return [true, '当前页 ' + count + ' 条 < 总计 ' + (declaredTotal || '多页') + ' 条，跳过全表累加防误报'];
+    }
+    const kind = step.value_kind || 'currency';
+    const parsedSummary = parseNumVal(summaryText, kind);
+    if (parsedSummary === null) return [false, String(summaryText ?? '')];
+    let sum = 0;
+    for (const cell of rowValues) {
+      const v = parseNumVal(cell, kind);
+      if (v === null) return [false, String(cell ?? '')];
+      sum += v;
+    }
+    const tol = calcTolerance(kind, rowValues.length, step.tolerance ?? null);
+    const passed = kind === 'integer' ? Math.round(sum) === parsedSummary : Math.abs(sum - parsedSummary) <= tol + 1e-9;
+    return [passed, parsedSummary];
+  }
   if (op === 'hidden') {
     const vis = count > (locator.nth ?? 0) && Boolean(await driver.read(locator, 'visible'));
     return [!vis, vis ? '可见' : '不可见'];
   }
   if (count <= (locator.nth ?? 0)) return [false, '未找到元素'];
+  if (op === 'formula_equals') {
+    const actualText = await driver.read(locator, 'text');
+    const resolvedVars = { ...(step.variables || {}) };
+    for (const [varName, targetSpec] of Object.entries(step.variables_targets || {})) {
+      const varLoc = parseTargetLoc(targetSpec, stepCtx);
+      if ((await driver.count(varLoc)) <= (varLoc.nth ?? 0)) return [false, '未找到变量元素：' + varName];
+      resolvedVars[varName] = await driver.read(varLoc, 'text');
+    }
+    try {
+      const kind = step.value_kind || 'currency';
+      const expectedVal = evalArithExpr(step.expression, resolvedVars);
+      const actualVal = parseNumVal(actualText, kind);
+      if (actualVal === null) return [false, String(actualText ?? '')];
+      const tol = calcTolerance(kind, 1, step.tolerance ?? null);
+      const passed = kind === 'integer' ? Math.round(expectedVal) === actualVal : Math.abs(expectedVal - actualVal) <= tol + 1e-9;
+      return [passed, actualVal];
+    } catch (err) {
+      return [false, '公式计算失败：' + (err?.message || 'Error')];
+    }
+  }
   if (op === 'visible') {
     const vis = Boolean(await driver.read(locator, 'visible'));
     return [vis, vis ? '可见' : '不可见'];
@@ -368,7 +614,8 @@ async function checkAssertion(driver, step, timeout) {
     if (elapsedSec >= budget) { passed = false; break; }
     await sleepMs(Math.min(POLL, Math.max(0, budget - elapsedSec)) * 1000);
   }
-  return { name: step.name || ir.describe(step), passed, expected: step.expected ?? true, actual, phase, elapsed_ms: Math.round(now - started) };
+  const shownExpected = step.expected ?? (step.assertion === 'table_sum_equals' ? step.summary_target : (step.assertion === 'formula_equals' ? step.expression : true));
+  return { name: step.name || ir.describe(step), passed, expected: shownExpected, actual, phase, elapsed_ms: Math.round(now - started) };
 }
 
 async function performAction(driver, step, baseUrl, timeout) {
@@ -421,6 +668,35 @@ async function verify(driver, step) {
     );
   }
   return result;
+}
+
+async function ensureReady(driver, cfg) {
+  if (!cfg || !cfg.enabled) return;
+  if (cfg.status_target) {
+    const loc = parseTargetLoc(cfg.status_target, []);
+    const wanted = Array.isArray(cfg.target_status) && cfg.target_status.length ? cfg.target_status : ['已上架', '在售', '启用', 'active'];
+    if ((await driver.count(loc)) > (loc.nth ?? 0)) {
+      const cur = String((await driver.read(loc, 'text')) ?? '').trim().toLowerCase();
+      const ok = wanted.some((w) => {
+        const t = String(w ?? '').trim().toLowerCase();
+        return t && (cur === t || (!cur.includes('inactive') && !cur.includes('未' + t) && cur.includes(t)));
+      });
+      if (!ok && Array.isArray(cfg.publish_actions)) {
+        for (const act of cfg.publish_actions) await execute(driver, act);
+      }
+    }
+  }
+  if (cfg.stock_target) {
+    const loc = parseTargetLoc(cfg.stock_target, []);
+    const minStock = Number(cfg.min_stock ?? 1);
+    if ((await driver.count(loc)) > (loc.nth ?? 0)) {
+      const raw = String((await driver.read(loc, 'text')) ?? '').trim() || String((await driver.read(loc, 'value')) ?? '').trim();
+      const val = parseNumVal(raw, 'integer');
+      if (val !== null && val < minStock && Array.isArray(cfg.restock_actions)) {
+        for (const act of cfg.restock_actions) await execute(driver, act);
+      }
+    }
+  }
 }
 `;
 }
@@ -608,7 +884,9 @@ const RESERVED_CASE_FN_NAMES = new Set([
   'main', 'DOM_JS', 'BASE_URL', 'TIMEOUT', 'RAND', 'PlaywrightAction', 'WebDriverClient',
   'playwrightTabs', 'seleniumTabs', 'Tabs', 'ignoreHttpsErrors', 'resolveTemplate', 'readSecret',
   'pick', 'findInDom', 'matchText', 'sameOrigin', 'destinationUrl', 'safeRegex', 'urlExpr',
-  'checkUrl', 'waitCondition', 'chromium', 'spawn', 'randomBytes', 'net', 'createInterface',
+  'checkUrl', 'waitCondition', 'chromium', 'spawn', 'randomBytes', 'randomUUID', 'net', 'createInterface',
+  'createBuiltins', 'resetBuiltins', 'builtinVar', 'parseTargetLoc', 'parseNumVal', 'parseDeclaredTotalVal',
+  'calcTolerance', 'evalArithExpr', 'ROLE_SHORTHAND_SET', 'ensureReady',
 ]);
 
 function sanitizeCaseFnName(rawId, usedNames) {
@@ -663,6 +941,14 @@ function buildCaseFunction(caseObj, engine, usedNames) {
         body.push(`  ${prefix}await tabs.sync(${tabChangeExpr(step.tabs)}, TIMEOUT);`);
       }
     }
+    if (flow.ensure_ready?.enabled) {
+      const normEr = {
+        ...flow.ensure_ready,
+        ...(Array.isArray(flow.ensure_ready.publish_actions) ? { publish_actions: flow.ensure_ready.publish_actions.map(stepDefinition) } : {}),
+        ...(Array.isArray(flow.ensure_ready.restock_actions) ? { restock_actions: flow.ensure_ready.restock_actions.map(stepDefinition) } : {}),
+      };
+      body.push(`  await ensureReady(new AssertionDriver(${arg}), ${lit(normEr)});`);
+    }
   }
   if (engine === 'playwright') {
     body.push('  return page;');
@@ -695,9 +981,9 @@ export function script(chain, baseUrl, engine, { config = null } = {}) {
     : {};
 
   if (engine === 'playwright') {
-    const calls = functions.map(([fnName]) => `      page = await ${fnName}(page);`).join('\n');
+    const calls = functions.map(([fnName], idx) => `    resetBuiltins(${idx + 1});\n    page = await ${fnName}(page);`).join('\n');
     return `${commentBlock}
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline/promises';
 import { chromium } from 'playwright-core';
 
@@ -740,10 +1026,10 @@ main().catch((err) => {
 `;
   }
 
-  const calls = functions.map(([fnName]) => `    await ${fnName}(driver);`).join('\n');
+  const calls = functions.map(([fnName], idx) => `    resetBuiltins(${idx + 1});\n    await ${fnName}(driver);`).join('\n');
   return `${commentBlock}
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import net from 'node:net';
 import { createInterface } from 'node:readline/promises';
 

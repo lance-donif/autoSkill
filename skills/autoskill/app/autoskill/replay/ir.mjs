@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
 
 export const LOCATOR_KINDS = ['testid', 'role', 'label', 'placeholder', 'text', 'css', 'xpath'];
@@ -63,16 +63,22 @@ export const RAND = '{{RAND}}';
 const BUILTIN_DYNAMIC_RE = /^(timestamp|timestamp_ms|random(?::(\d+))?|uuid|run_seq)$/;
 export const VARIABLE = /\{\{([A-Za-z_][A-Za-z0-9_:]*)\}\}/g;
 
-function createBuiltinVariables(seq = 1) {
+function createBuiltinVariables(seq = 1, seed = null) {
   const nowMs = Date.now();
   const randHex = (len = 6) => randomBytes(Math.ceil(len / 2)).toString('hex').slice(0, len);
+  const persisted = isObject(seed) && isNonemptyString(seed.uuid) && isNonemptyString(seed.timestamp_ms) ? seed : null;
   const cache = {
-    timestamp: String(Math.floor(nowMs / 1000)),
-    timestamp_ms: String(nowMs),
-    random: randHex(6),
-    uuid: randomUUID(),
-    run_seq: String(seq),
+    timestamp: persisted && isNonemptyString(persisted.timestamp) ? persisted.timestamp : String(Math.floor(nowMs / 1000)),
+    timestamp_ms: persisted ? persisted.timestamp_ms : String(nowMs),
+    random: persisted && isNonemptyString(persisted.random) ? persisted.random : randHex(6),
+    uuid: persisted ? persisted.uuid : randomUUID(),
+    run_seq: persisted && isNonemptyString(persisted.run_seq) ? persisted.run_seq : String(seq),
   };
+  if (persisted) {
+    for (const [key, val] of Object.entries(persisted)) {
+      if (/^random:\d+$/.test(key) && isNonemptyString(val)) cache[key] = val;
+    }
+  }
   return {
     ...cache,
     resolve(name) {
@@ -80,7 +86,9 @@ function createBuiltinVariables(seq = 1) {
       const match = /^random:(\d+)$/.exec(name);
       if (!match) return null;
       const len = Math.max(1, Math.min(32, Number.parseInt(match[1], 10)));
-      cache[name] = randHex(len);
+      cache[name] = persisted
+        ? createHash('sha256').update(`${persisted.uuid}:${name}`).digest('hex').slice(0, len)
+        : randHex(len);
       return cache[name];
     },
   };
@@ -177,8 +185,13 @@ function display(value, nested = false) {
  *   return replay(expand(automation));
  * });
  */
-export function with_expansion_scope(callback) {
-  return expansion.run({ builtins: createBuiltinVariables() }, callback);
+export function with_expansion_scope(callback, options = null) {
+  const opts = isObject(options) ? options : {};
+  const seq = opts.seq !== undefined && opts.seq !== null ? opts.seq : 1;
+  const builtins = isObject(opts.builtins) && typeof opts.builtins.resolve === 'function'
+    ? opts.builtins
+    : createBuiltinVariables(seq, isObject(opts.builtins) ? opts.builtins : null);
+  return expansion.run({ builtins }, callback);
 }
 
 export function set_rand(value) {
@@ -192,7 +205,7 @@ export function set_variables(values) {
 export function expand(value) {
   const store = expansion.getStore() ?? {};
   const { token, variables } = store;
-  const builtins = store.builtins || null;
+  const builtins = store.builtins || createBuiltinVariables(1, variables);
   const visit = (item) => {
     if (Array.isArray(item)) return item.map(visit);
     if (isObject(item)) return Object.fromEntries(Object.entries(item).map(([key, child]) => [key, visit(child)]));
@@ -305,6 +318,8 @@ export function describe(step) {
   const text = display(get(ASSERTION_NAMES, op, op));
   if (['visible', 'hidden', 'enabled', 'disabled'].includes(op)) return `${where} ${text}`;
   if (op === 'checked') return `${where} ${truthy(get(step, 'expected', true)) ? '已勾选' : '未勾选'}`;
+  if (op === 'table_sum_equals') return `${where} ${text} ${display(get(step, 'summary_target'))}`;
+  if (op === 'formula_equals') return `${where} ${text}「${display(get(step, 'expression'))}」`;
   const expected = display(get(step, 'expected'));
   if (['url', 'url_contains', 'title'].includes(op)) return `${text}「${expected}」`;
   if (op === 'attribute') return `${where} 的属性 ${display(get(step, 'attribute'))} 为「${expected}」`;
@@ -421,8 +436,52 @@ function checkStep(step, table, key, where) {
     const dynamic = typeof step.expected === 'string' && /^\$\{ENV:[A-Za-z_][A-Za-z0-9_]*\}$/.test(step.expected);
     if (!isIndex(step.expected) && !dynamic) throw new ValueError(`${where}：count 断言需要非负整数`);
   }
+  if (op === 'table_sum_equals') checkTableSumStep(step, where);
+  if (op === 'formula_equals') checkFormulaStep(step, where);
   checkTiming(step, key, where);
   checkTabFields(step, where);
+}
+
+function checkTargetSpec(spec, where, fieldName) {
+  if (typeof spec === 'string') {
+    if (!strip(spec)) throw new ValueError(`${where}：${fieldName} 必须是非空选择器字符串或定位对象`);
+    return;
+  }
+  if (isObject(spec)) {
+    _check_locator(spec, `${where} ${fieldName}`);
+    return;
+  }
+  throw new ValueError(`${where}：${fieldName} 必须是非空选择器字符串或定位对象`);
+}
+
+function checkTableSumStep(step, where) {
+  checkTargetSpec(step.summary_target, where, 'summary_target');
+  if (Object.hasOwn(step, 'pagination') && step.pagination !== undefined) {
+    if (!isObject(step.pagination)) throw new ValueError(`${where}：table_sum_equals 的 pagination 必须是对象`);
+    if (step.pagination.next_page_target !== undefined && step.pagination.next_page_target !== null) {
+      checkTargetSpec(step.pagination.next_page_target, where, 'pagination.next_page_target');
+    }
+    if (step.pagination.total_count_target !== undefined && step.pagination.total_count_target !== null) {
+      checkTargetSpec(step.pagination.total_count_target, where, 'pagination.total_count_target');
+    }
+  }
+}
+
+function checkFormulaStep(step, where) {
+  if (typeof step.expression !== 'string' || !strip(step.expression)) {
+    throw new ValueError(`${where}：formula_equals 的 expression 必须是非空公式字符串`);
+  }
+  if (Object.hasOwn(step, 'variables_targets') && step.variables_targets !== undefined) {
+    if (!isObject(step.variables_targets)) {
+      throw new ValueError(`${where}：formula_equals 的 variables_targets 必须是对象`);
+    }
+    for (const [varName, spec] of Object.entries(step.variables_targets)) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(varName)) {
+        throw new ValueError(`${where}：variables_targets 变量名 ${varName} 无效`);
+      }
+      checkTargetSpec(spec, where, `variables_targets.${varName}`);
+    }
+  }
 }
 
 const TIMING_FIELDS = ['timeout_seconds', 'stable_for_seconds'];
@@ -500,6 +559,24 @@ export function validate(automation) {
       throw new ValueError('前置用例需要编号、版本和内容哈希');
     }
     validate_setup(item.automation);
+  }
+  if (Object.hasOwn(automation, 'ensure_ready') && automation.ensure_ready !== null && automation.ensure_ready !== undefined) {
+    const er = automation.ensure_ready;
+    if (!isObject(er)) throw new ValueError('ensure_ready 必须是对象');
+    if (Object.hasOwn(er, 'status_target') && er.status_target !== null && er.status_target !== undefined) {
+      checkTargetSpec(er.status_target, 'ensure_ready', 'status_target');
+    }
+    if (Object.hasOwn(er, 'stock_target') && er.stock_target !== null && er.stock_target !== undefined) {
+      checkTargetSpec(er.stock_target, 'ensure_ready', 'stock_target');
+    }
+    for (const [field, label] of [['publish_actions', 'ensure_ready.publish_actions'], ['restock_actions', 'ensure_ready.restock_actions']]) {
+      if (Object.hasOwn(er, field) && er[field] !== null && er[field] !== undefined) {
+        if (!Array.isArray(er[field])) throw new ValueError(`${label} 必须是动作数组`);
+        for (const [idx, actStep] of er[field].entries()) {
+          checkStep(actStep, ACTIONS, 'action', `${label}[${idx + 1}]`);
+        }
+      }
+    }
   }
 }
 

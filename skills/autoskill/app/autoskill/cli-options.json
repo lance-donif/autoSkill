@@ -243,6 +243,24 @@
           "--knowledge-cursor"
         ],
         {}
+      ],
+      [
+        [
+          "--requirement",
+          "--prompt"
+        ],
+        {
+          "help": "当前需求或测试目标描述，用于生成有界 DAG 上游推演与降级计划"
+        }
+      ],
+      [
+        [
+          "--source-doc",
+          "--prd"
+        ],
+        {
+          "help": "可选需求文档路径，传入后自动提取指标公式激活 Track-A"
+        }
       ]
     ]
   },
@@ -1206,8 +1224,13 @@
             "checked",
             "contains",
             "count",
+            "disabled",
+            "enabled",
+            "formula_equals",
             "hidden",
             "min_count",
+            "not_contains",
+            "table_sum_equals",
             "text",
             "title",
             "url",
@@ -1273,6 +1296,52 @@
         ],
         {
           "help": "转换前的完整断言 JSON；缺省定位时沿用当前目标"
+        }
+      ],
+      [
+        [
+          "--value-kind"
+        ],
+        {
+          "choices": [
+            "currency",
+            "percentage",
+            "integer"
+          ],
+          "help": "数值断言类型（金额/百分比/整数）"
+        }
+      ],
+      [
+        [
+          "--tolerance"
+        ],
+        {
+          "type": "float",
+          "help": "自定义数值容差"
+        }
+      ],
+      [
+        [
+          "--pagination-json"
+        ],
+        {
+          "help": "table_sum_equals 分页截断保护配置 JSON"
+        }
+      ],
+      [
+        [
+          "--variables-targets-json"
+        ],
+        {
+          "help": "formula_equals 变量对应页面元素选择器映射 JSON"
+        }
+      ],
+      [
+        [
+          "--variables-json"
+        ],
+        {
+          "help": "formula_equals 静态变量字典 JSON"
         }
       ]
     ]

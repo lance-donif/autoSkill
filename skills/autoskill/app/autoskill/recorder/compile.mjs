@@ -572,6 +572,9 @@ export function build(projectId, rec, har, state, title, moduleName = '', catego
   });
   if (moduleName) uiCase.module = moduleName;
   Object.assign(uiCase.extensions, recordingVerification(rec));
+  if (Array.isArray(rec.planned_covers) && rec.planned_covers.length) {
+    uiCase.extensions.covers = [...rec.planned_covers];
+  }
   if (rec.workflow_binding) {
     uiCase.extensions.workflow = Object.fromEntries(
       Object.entries(rec.workflow_binding).filter(([k]) => k !== 'lease_token'),

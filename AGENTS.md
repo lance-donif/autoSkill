@@ -23,7 +23,7 @@ node scripts/check-rules.mjs --strict-iteration --git --full
 npm run verify:node24                                        # Node 24 核心冒烟
 npm test                                                     # 全量回归测试（tests/*.test.mjs）
 npm run lint:landmines                                       # Oxlint 规则检查
-node scripts/code-review.mjs check                           # 9 条仓库/接口/UI/Mock 安全审查规则
+node scripts/code-review.mjs check                           # 10 条仓库/接口/UI/Mock/防假落地安全审查规则
 node scripts/audit-skill-full.mjs                            # Skill、正交设置与录制契约
 node --test tests/dashboard-e2e.test.mjs                     # 仪表盘 Chromium E2E
 node --test tests/runoob-guardrails.test.mjs                 # 找路回退/预期锁/截图防呆 E2E
@@ -53,6 +53,7 @@ node skills/autoskill/examples/shop-demo/server.mjs --port 8792 --bugs all
 4. **语言、明文凭据与 UI**：CLI/仪表盘/Skill/文档用中文，`skills/autoskill/app/autoskill/` 内代码注释用英文；**密码与各类凭据全程直接明文填写、录制、落盘入库与回放，不加密、不做自动脱敏转义、不拦截明文保存**；UI 仅使用 `tokens.css` 变量与紧凑布局，交互改动同步跑 Chromium E2E。
 5. **严禁任何非 Mock 地址与账号密码**：仓库内（源码、单测、示例靶场、静态预览、文档、报告、`.xlsx` 证据及 Git 提交记录）**禁止出现任何真实或第三方业务域名、非本机回环 IPv4、非 Mock 账号密码/密钥或个人邮箱**。所有测试与示例地址必须使用本机回环（`127.0.0.1` / `localhost` / `::1`）或 RFC 保留 Mock 域名（`*.example` / `*.example.com` / `*.example.org` / `*.example.net` / `*.invalid` / `*.test` / `*.localhost`）；所有示例与单测账号、密码、Token 及邮箱必须以 `mock` 显式命名（如 `mock_user`、`MockPass!001`、`mock-token-001`、`mock_user@example.test`）。仅构建拉包脚本、锁文件、标准 XML/JSON Schema 及本仓库 `github.com/lance-donif/autoSkill`（含 `lance-donif.github.io/autoSkill`）允许按路径白名单引用基础设施域名，由 [scripts/review_rules/mock-only.mjs](scripts/review_rules/mock-only.mjs) 强制拦截。
 6. **如实验收（ISTQB）**：汇报测试范围、通过/失败/跳过计数与环境限制，不用模拟或局部通过冒充整体验收；保持 `biome.json` 与 `.oxlintrc.json` 强度，不做无关批量格式化。
+7. **严禁假落地与多智能体作弊**：任何新增生产模块必须真实接入 CLI/Server/Replay 主调用链（严禁“只写工具函数 + 单测自嗨”的零入度死代码孤岛）；任何新增 IR 动作/断言必须在 `ir.mjs`、`replay/ui.mjs`、`replay/codegen.mjs` 三端同步闭环；交付类改动必须跑通真实工作簿/报告校验器（如 `validate-test-cases.mjs`）而非只测中间数组；多智能体开发必须遵循「隔离 Worktree 并行编码 → 主链路接线门禁（[scripts/review_rules/no-fake-wiring.mjs](scripts/review_rules/no-fake-wiring.mjs)） → 零上下文独立审查员对照原始需求逐项验收」闭环。
 
 
 ## Efficient Code Reading & Editing (Prefer CLI Batching)
@@ -61,7 +62,7 @@ node skills/autoskill/examples/shop-demo/server.mjs --port 8792 --bugs all
 - **Context Isolation & Dynamic Workflows (`/run-workflow`)**: Follow the Antigravity Dynamic Workflows architecture whenever a task splits across independent modules/files, staged `test -> fix -> verify` steps, or `Persistent Reviewer -> Parallel Fixers -> Same-Reviewer Confirm` loops:
   - **Five Primitives**: Use named phases (`phase(name)` + `log(...)`), `parallel(items, fn)` (order-preserving with fail-fast cancellation), `pipeline(items, fn)` (sequential stateful steps), `agent(prompt, schema, ...)` (strict JSON Schema output validation so file reads and test logs stay out of the main conversation), and `await trajectory(...)` when needed.
   - **Isolated Parallel Editing (`workspace="branch"`)**: Assign an isolated Git worktree per parallel coding agent so concurrent edits and `npm run check:fast` runs never overwrite each other.
-  - **Persistent Multi-Turn Review Loop**: Keep the same Reviewer agent handle across phases so the exact Reviewer that listed the defects re-verifies every fix after parallel Fixers finish.
+  - **Persistent Multi-Turn Review Loop & Anti-Cheat Gate**: Keep the same zero-context Reviewer agent handle across phases (`Persistent Reviewer -> Parallel Worktree Fixers -> Same-Reviewer Re-verify`) and enforce [scripts/review_rules/no-fake-wiring.mjs](scripts/review_rules/no-fake-wiring.mjs) before re-verification so unwired modules or unimplemented IR branches never slip through.
   - **Repo Execution**: Use Antigravity `/run-workflow` in IDE/CLI (keep any saved `.py` scripts outside `skills/`, `scripts/`, and `tests/`, e.g. under `.antigravity/workflows/`, to honor the Node 24 zero-Python rule) or run the built-in Node 24 engine via `npm run workflow` ([scripts/run-workflow.mjs](scripts/run-workflow.mjs) + [dynamic-workflow.mjs](skills/autoskill/app/autoskill/dynamic-workflow.mjs)).
 
 ### Few-shot: Reading Multiple Locations
@@ -102,6 +103,7 @@ PY
 | 版本一致、文档链接、`AGENTS.md` 命令有效性、远端单分支 | [scripts/check-rules.mjs](scripts/check-rules.mjs) |
 | 多阶段并行动态工作流编排（Discover → Parallel Audit → Verify） | [scripts/run-workflow.mjs](scripts/run-workflow.mjs) / [dynamic-workflow.mjs](skills/autoskill/app/autoskill/dynamic-workflow.mjs) |
 | 严禁非 Mock 域名、非回环 IPv4、非 Mock 账号密码/密钥与个人邮箱 | [scripts/review_rules/mock-only.mjs](scripts/review_rules/mock-only.mjs) |
+| 严禁生产模块假落地孤岛与 IR 动作/断言三端未闭环（多智能体防作弊门禁） | [scripts/review_rules/no-fake-wiring.mjs](scripts/review_rules/no-fake-wiring.mjs) |
 | 零 Python 残留、锁文件固定版本、CI 引用、API/UI/紧凑导航 | [scripts/code-review.mjs](scripts/code-review.mjs)（`scripts/review_rules/`） |
 | CSS `tokens.css`、CLI 文档覆盖、英文注释、LF/空格 | [tests/conventions.test.mjs](tests/conventions.test.mjs) |
 | Skill 契约、正交设置、1080p、SQLite WAL/索引 | [scripts/audit-skill-full.mjs](scripts/audit-skill-full.mjs) |

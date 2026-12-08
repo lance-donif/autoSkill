@@ -6,6 +6,8 @@ import { basename, dirname, join, relative, resolve } from 'node:path';
 import * as browserDraft from './browser-draft.mjs';
 import * as casePlans from './case-plans.mjs';
 import * as coverage from './coverage.mjs';
+import * as dependencyGraph from './dependency-graph.mjs';
+import * as inPageAsserter from './in-page-asserter.mjs';
 import * as observedTestIds from './observed-testids.mjs';
 import * as executionInputs from './execution-inputs.mjs';
 import { canonicalPath, isDirectory, isFile, isRecord } from './files.mjs';
@@ -37,7 +39,7 @@ export const COLUMNS = [
 export const FUNCTIONAL_FIELDS = [
   'description', 'author', 'remarks', 'source', 'requirement_ids',
   'business_path', 'prefix', 'needs_reverify', 'reverify_reason',
-  'feature_id', 'feature_name', 'scenario_id', 'scenario_type', 'scenario_name',
+  'feature_id', 'feature_name', 'scenario_id', 'scenario_type', 'scenario_name', 'covers',
 ];
 
 export const ALIASES = Object.freeze({
@@ -511,6 +513,85 @@ function createInitialDelivery(projectId, info, items, folder, sourceDocHash, re
 }
 
 
+function buildDagAndReportTrack({ rawInput = null, effectiveSourceDoc = null, cleanRequirement = null, info = null } = {}) {
+  let prdContent = null;
+  if (effectiveSourceDoc) {
+    const resolvedDoc = resolve(String(effectiveSourceDoc));
+    if (isFile(resolvedDoc)) {
+      const lower = resolvedDoc.toLowerCase();
+      if (['.md', '.markdown', '.txt', '.json'].some((ext) => lower.endsWith(ext))) {
+        prdContent = readFileSync(resolvedDoc, 'utf8').replace(/^\uFEFF/, '');
+      }
+    }
+  }
+  const baseTrack = effectiveSourceDoc
+    ? inPageAsserter.selectReportTrack({ prdPath: String(effectiveSourceDoc), prdContent })
+    : inPageAsserter.selectReportTrack({});
+  const reportTrack = {
+    ...baseTrack,
+    extracted_formulas: prdContent ? dependencyGraph.extractPrdFormulas(prdContent) : [],
+  };
+
+  const inferredDag = dependencyGraph.buildBoundedDag({
+    targetPage: dependencyGraph.inferTargetPageRole(cleanRequirement || '', info),
+    prompt: cleanRequirement || '',
+    ...(isRecord(rawInput?.knowledge) ? { knowledge: rawInput.knowledge } : {}),
+    ...(Array.isArray(rawInput?.nav_items) ? { navItems: rawInput.nav_items } : {}),
+    ...(isRecord(rawInput?.endpoints) ? { endpoints: rawInput.endpoints } : {}),
+    ...(isRecord(rawInput?.permissions) ? { permissions: rawInput.permissions } : {}),
+    prdPath: effectiveSourceDoc,
+  });
+  const hasExplicitDag = isRecord(rawInput) && (
+    isRecord(rawInput.dag_plan)
+    || Array.isArray(rawInput.dag_nodes)
+    || Array.isArray(rawInput.capabilities)
+  );
+  const dagPlan = hasExplicitDag
+    ? {
+      ...inferredDag,
+      ...(isRecord(rawInput.dag_plan) ? rawInput.dag_plan : {}),
+      ...(Array.isArray(rawInput.capabilities) ? { capabilities: rawInput.capabilities } : {}),
+      ...(Array.isArray(rawInput.dag_nodes) ? { nodes: rawInput.dag_nodes } : {}),
+      ...(Array.isArray(rawInput.degradation_notes) ? { degradation_notes: rawInput.degradation_notes } : {}),
+    }
+    : inferredDag;
+
+  return { dagPlan, reportTrack };
+}
+
+function readSavedPlanTracks(folder, projectId = null, requirement = null, root = workspace()) {
+  const file = join(folder, 'coverage.json');
+  let saved = null;
+  if (isFile(file)) {
+    try {
+      saved = JSON.parse(readFileSync(file, 'utf8'));
+    } catch {
+      saved = null;
+    }
+  }
+  if (saved?.dag_plan && saved?.report_track) {
+    return { dag_plan: saved.dag_plan, report_track: saved.report_track };
+  }
+  let info = null;
+  if (projectId) {
+    try {
+      info = projects.meta(projectId, root);
+    } catch {
+      info = null;
+    }
+  }
+  const { dagPlan, reportTrack } = buildDagAndReportTrack({
+    rawInput: saved,
+    effectiveSourceDoc: saved?.prd_path || null,
+    cleanRequirement: requirement,
+    info,
+  });
+  return {
+    dag_plan: saved?.dag_plan || dagPlan,
+    report_track: saved?.report_track || reportTrack,
+  };
+}
+
 function saveCoverageMetadata(folder, projectId, design, extraMeta = {}) {
   const file = join(folder, 'coverage.json');
   if (!design || design.legacy) {
@@ -519,20 +600,33 @@ function saveCoverageMetadata(folder, projectId, design, extraMeta = {}) {
     } catch { /* ignore */ }
     return;
   }
+  const dagPlan = isRecord(extraMeta.dag_plan) ? extraMeta.dag_plan : null;
+  const reportTrack = isRecord(extraMeta.report_track) ? extraMeta.report_track : null;
+  const capabilities = Array.isArray(extraMeta.capabilities)
+    ? extraMeta.capabilities
+    : (Array.isArray(dagPlan?.capabilities) ? dagPlan.capabilities : undefined);
+  const dagNodes = Array.isArray(extraMeta.dag_nodes)
+    ? extraMeta.dag_nodes
+    : (Array.isArray(dagPlan?.nodes) ? dagPlan.nodes : undefined);
+  const degradationNotes = Array.isArray(extraMeta.degradation_notes)
+    ? extraMeta.degradation_notes
+    : (Array.isArray(dagPlan?.degradation_notes) ? dagPlan.degradation_notes : undefined);
   executionInputs.writeJson(file, {
     schema: 1,
     project_id: projectId,
     features: design.features,
     out_of_scope: design.out_of_scope,
-    ...(Array.isArray(extraMeta.capabilities) ? { capabilities: extraMeta.capabilities } : {}),
-    ...(Array.isArray(extraMeta.dag_nodes) ? { dag_nodes: extraMeta.dag_nodes } : {}),
-    ...(Array.isArray(extraMeta.degradation_notes) ? { degradation_notes: extraMeta.degradation_notes } : {}),
+    ...(capabilities ? { capabilities } : {}),
+    ...(dagNodes ? { dag_nodes: dagNodes } : {}),
+    ...(degradationNotes ? { degradation_notes: degradationNotes } : {}),
     ...(extraMeta.prd_path ? { prd_path: extraMeta.prd_path } : {}),
+    ...(dagPlan ? { dag_plan: dagPlan } : {}),
+    ...(reportTrack ? { report_track: reportTrack } : {}),
     cases: design.cases.map((c) => ({
       id: c.id,
       title: c.title,
       scenario: c.scenario_id,
-      covers: design.caseScenarios?.get(c.id) || (c.scenario_id ? [c.scenario_id] : []),
+      covers: design.caseScenarios?.get(c.id) || (Array.isArray(c.covers) && c.covers.length ? [...c.covers] : (c.scenario_id ? [c.scenario_id] : [])),
       type: c.type || '功能',
       steps: c.steps || '',
       expected: c.expected || '',
@@ -639,12 +733,27 @@ function writeInternal(projectId, file, { delivery = true, sourceDoc = null, prd
   }
   const cleanRequirement = typeof requirement === 'string' && requirement.trim() ? requirement.trim() : null;
   const sourceDocHash = documentHash(effectiveSourceDoc);
+  const { dagPlan, reportTrack } = buildDagAndReportTrack({
+    rawInput,
+    effectiveSourceDoc,
+    cleanRequirement,
+    info,
+  });
   const duplicate = delivery && sourceDocHash ? checkDuplicate(projectId, items, sourceDocHash, cleanRequirement, root) : null;
   if (duplicate !== null) {
-    saveCoverageMetadata(folder, projectId, normalizedDesign, { capabilities: rawInput?.capabilities, dag_nodes: rawInput?.dag_nodes, degradation_notes: rawInput?.degradation_notes, prd_path: effectiveSourceDoc });
+    saveCoverageMetadata(folder, projectId, normalizedDesign, {
+      capabilities: rawInput?.capabilities,
+      dag_nodes: rawInput?.dag_nodes,
+      degradation_notes: rawInput?.degradation_notes,
+      prd_path: effectiveSourceDoc,
+      dag_plan: dagPlan,
+      report_track: reportTrack,
+    });
     rememberProjectPlanFolder(projectId, folder, root);
     resetExploratoryDrafts(projectId, info, root);
     duplicate.coverage = coverageReport;
+    duplicate.dag_plan = dagPlan;
+    duplicate.report_track = reportTrack;
     if (coverageReport.warnings?.length) duplicate.coverage_warnings = coverageReport.warnings;
     runtimeLog.info('task', 'plan.write', {
       project_id: projectId,
@@ -706,7 +815,14 @@ function writeInternal(projectId, file, { delivery = true, sourceDoc = null, prd
   const saved = _save(book, root);
   book.close();
 
-  saveCoverageMetadata(folder, projectId, normalizedDesign, { capabilities: rawInput?.capabilities, dag_nodes: rawInput?.dag_nodes, degradation_notes: rawInput?.degradation_notes, prd_path: effectiveSourceDoc });
+  saveCoverageMetadata(folder, projectId, normalizedDesign, {
+    capabilities: rawInput?.capabilities,
+    dag_nodes: rawInput?.dag_nodes,
+    degradation_notes: rawInput?.degradation_notes,
+    prd_path: effectiveSourceDoc,
+    dag_plan: dagPlan,
+    report_track: reportTrack,
+  });
   rememberProjectPlanFolder(projectId, folder, root);
   resetExploratoryDrafts(projectId, info, root);
   if (delivery) {
@@ -750,6 +866,8 @@ function writeInternal(projectId, file, { delivery = true, sourceDoc = null, prd
     ...published,
     ...gate,
     coverage: coverageReport,
+    dag_plan: dagPlan,
+    report_track: reportTrack,
     ...(coverageReport.warnings?.length ? { coverage_warnings: coverageReport.warnings } : {}),
     next: delivery ? deliveryNextMessage(published.test_report) : '可在在线设计用例表下载正式 14 列 Excel。',
   };
@@ -766,12 +884,13 @@ function writeInternal(projectId, file, { delivery = true, sourceDoc = null, prd
 export function write(projectId, file, options = {}) {
   const delivery = options.delivery ?? true;
   const sourceDoc = options.sourceDoc ?? options.source_doc ?? null;
+  const prdPath = options.prdPath ?? options.prd ?? options.prd_path ?? null;
   const requirement = options.requirement ?? null;
   const strictStructure = Boolean(options.strictStructure ?? options.strict_structure ?? false);
   const root = options.root ?? workspace();
   return _sheet_lock(
     projectId,
-    () => writeInternal(projectId, file, { delivery, sourceDoc, requirement, strictStructure, root }),
+    () => writeInternal(projectId, file, { delivery, sourceDoc, prdPath, requirement, strictStructure, root }),
     root,
   );
 }
@@ -793,6 +912,9 @@ function readSheet(recording, root = workspace()) {
   try {
     const meta = book.has('信息') ? book.getSheet('信息') : null;
     const project = meta ? String(meta.cell(1, 2).value ?? '') : '';
+    const sheetRequirement = meta && meta.max_row >= 4 && String(meta.cell(4, 1).value ?? '') === '需求'
+      ? String(meta.cell(4, 2).value ?? '').trim() || null
+      : null;
     const rows = _rows(sheet, columns).map(([, row]) => row);
     const metadataFile = join(folder, 'design.json');
     const metadata = isFile(metadataFile) ? JSON.parse(readFileSync(metadataFile, 'utf8')) : null;
@@ -825,6 +947,7 @@ function readSheet(recording, root = workspace()) {
     const summary = summarizeSheet(sheet, columns);
     const covReport = evaluateSavedCoverage(folder, project || null, rows, root);
     const gate = executionGate(project || null, rows, root, { coverage: covReport });
+    const tracks = readSavedPlanTracks(folder, project || null, sheetRequirement, root);
     return {
       skill: folder,
       excel: _file(root),
@@ -834,6 +957,7 @@ function readSheet(recording, root = workspace()) {
       ...gate,
       ...(covReport ? { coverage: covReport } : {}),
       ...(covReport?.warnings?.length ? { coverage_warnings: covReport.warnings } : {}),
+      ...tracks,
       ...draft,
       ...planExecution.describe({ root }),
     };
@@ -1023,6 +1147,9 @@ export function executionGate(projectId, rows, root = workspace(), { coverage: c
     gate = 'INCOMPLETE';
     nextAction = `仍有 ${total - executed} 条未执行用例；继续执行剩余项或在交付时明确标注未完成范围`;
   }
+  const failImpacted = Array.isArray(covReport?.fail_impacted_scenarios) && covReport.fail_impacted_scenarios.length > 0
+    ? covReport.fail_impacted_scenarios
+    : null;
   const done = gate === 'COMPLETE';
   return {
     task_complete: done,
@@ -1032,6 +1159,7 @@ export function executionGate(projectId, rows, root = workspace(), { coverage: c
     published_cases_count: publishedCount,
     unpublished_passed_cases: unpublishedPassed,
     ...(smokeCases.length ? { smoke_cases: smokeCases } : {}),
+    ...(failImpacted ? { fail_impacted_scenarios: failImpacted } : {}),
     next_required_action: nextAction,
   };
 }

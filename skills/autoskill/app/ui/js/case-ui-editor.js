@@ -16,10 +16,14 @@ const ASSERTIONS = {
   text: ['文本相等', ['expected']], contains: ['文本包含', ['expected']], value: ['输入值相等', ['expected']],
   checked: ['勾选状态', ['expected']], attribute: ['属性相等', ['attribute', 'expected']],
   url: ['地址相等', ['expected']], url_contains: ['地址包含', ['expected']], title: ['页面标题', ['expected']],
+  table_sum_equals: ['明细累加等于汇总', ['summary_target']], formula_equals: ['公式计算等于', ['expression']],
 };
 const TARGET_ACTIONS = new Set(['fill', 'type', 'click', 'dblclick', 'hover', 'press', 'check', 'uncheck', 'select', 'wait_visible', 'wait_hidden', 'captcha']);
-const TARGET_ASSERTIONS = new Set(['visible', 'hidden', 'count', 'min_count', 'text', 'contains', 'value', 'checked', 'attribute']);
-const PARAM_LABEL = { url: '地址', value: '输入或选项值', key: '按键', tab: '标签页编号', active: '关闭后活动标签页', expected: '预期值', attribute: '属性名' };
+const TARGET_ASSERTIONS = new Set(['visible', 'hidden', 'count', 'min_count', 'text', 'contains', 'value', 'checked', 'attribute', 'table_sum_equals', 'formula_equals']);
+const PARAM_LABEL = {
+  url: '地址', value: '输入或选项值', key: '按键', tab: '标签页编号', active: '关闭后活动标签页',
+  expected: '预期值', attribute: '属性名', summary_target: '汇总元素选择器', expression: '计算公式',
+};
 
 export function uiCaseEditor(draft, editing, touch) {
   draft.extensions.automation ||= { start_url: '', actions: [], assertions: [] };
@@ -84,7 +88,9 @@ function stepEditor(step, label, touch, { transition = false } = {}) {
 }
 
 function cleanParameters(step, key, operation, allowed) {
-  const params = key === 'action' ? ['url', 'value', 'key', 'tab', 'active', 'image', 'image_context'] : ['expected', 'attribute'];
+  const params = key === 'action'
+    ? ['url', 'value', 'key', 'tab', 'active', 'image', 'image_context']
+    : ['expected', 'attribute', 'summary_target', 'expression'];
   for (const field of params) if (!allowed.includes(field) && !(field === 'image_context' && allowed.includes('image'))) Reflect.deleteProperty(step, field);
   const targets = key === 'action' ? TARGET_ACTIONS : TARGET_ASSERTIONS;
   if (!targets.has(operation)) for (const field of ['locators', 'context', 'selector', 'placeholder', 'role']) Reflect.deleteProperty(step, field);
@@ -124,6 +130,7 @@ function stepFields(step, label, touch, assertion, transition) {
 }
 
 function paramTypes(op, key) {
+  if (key === 'summary_target') return ['string', 'object'];
   if (key !== 'expected') return ['string'];
   if (op === 'checked') return ['boolean'];
   return op === 'count' || op === 'min_count' ? ['number', 'string'] : ['string', 'number', 'boolean', 'null', 'object', 'array'];

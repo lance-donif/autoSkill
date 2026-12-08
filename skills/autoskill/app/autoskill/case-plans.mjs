@@ -28,10 +28,10 @@ const viewCache = new Map();
 
 export const EDITABLE = new Set([
   'id', 'module', 'title', 'type', 'priority', 'preconditions', 'steps', 'expected',
-  'description', 'author', 'remarks', 'requirement_ids', 'source', 'business_path', 'prefix',
+  'description', 'author', 'remarks', 'requirement_ids', 'source', 'business_path', 'prefix', 'covers',
 ]);
 export const BUSINESS = [
-  'id', 'module', 'title', 'type', 'preconditions', 'steps', 'expected', 'description', 'requirement_ids',
+  'id', 'module', 'title', 'type', 'preconditions', 'steps', 'expected', 'description', 'requirement_ids', 'covers',
 ];
 export const STATUS = Object.freeze({ NotRun: '未执行', Pass: '通过', Fail: '失败' });
 
@@ -94,6 +94,13 @@ export function requirements(projectId, { root = workspace() } = {}) {
 function designSnapshot(row, extra) {
   const value = {};
   for (const key of BUSINESS) {
+    if (key === 'covers') {
+      const rawCovers = extra.covers ?? row.covers;
+      if (Array.isArray(rawCovers) && rawCovers.length > 0) {
+        value.covers = structuredClone(rawCovers);
+      }
+      continue;
+    }
     value[key] = structuredClone(key in extra ? extra[key] : (row[key] ?? ''));
   }
   value.requirement_ids = extra.requirement_ids ?? row.requirement_ids ?? [];
@@ -213,8 +220,12 @@ function buildView(projectId, session, folder, root = workspace()) {
     const extra = meta.rows[item.id] ?? {};
     const ev = _evidence(projectId, item, extra, latest, current, { root });
     const businessPath = item.business_path || [project.name, item.module || '未分组'];
+    const covers = Array.isArray(extra.covers)
+      ? structuredClone(extra.covers)
+      : (Array.isArray(item.covers) ? structuredClone(item.covers) : undefined);
     rows.push({
       ...item,
+      ...(covers !== undefined ? { covers } : {}),
       description: extra.description ?? item.title,
       author: extra.author ?? '',
       requirement_ids: extra.requirement_ids ?? [],
@@ -262,6 +273,7 @@ function planWatchFiles(projectId, folder, workbook, exists, root = workspace())
     join(localPath(root), 'case-plans', 'registered.json'),
     workbook,
     join(folder, 'design.json'),
+    join(folder, 'coverage.json'),
     join(folder, 'execution-bindings.json'),
     join(folder, 'delivery-head.json'),
     join(projectDir, 'analysis', 'requirements.json'),
@@ -343,9 +355,15 @@ function validateRow(projectId, row, { update = false, root = workspace() } = {}
     throw new Error('用例标题不能为空');
   }
   for (const [key, value] of Object.entries(row)) {
-    if (!['requirement_ids', 'source', 'business_path'].includes(key) && typeof value !== 'string') {
+    if (!['requirement_ids', 'source', 'business_path', 'covers'].includes(key) && typeof value !== 'string') {
       throw new Error('设计字段需要为文字');
     }
+  }
+  if (
+    'covers' in row
+    && (!Array.isArray(row.covers) || !row.covers.every((v) => typeof v === 'string' && v.trim()))
+  ) {
+    throw new Error('覆盖场景 covers 需要是文字数组');
   }
   if ('source' in row && typeof row.source !== 'string' && !Array.isArray(row.source) && !isRecord(row.source)) {
     throw new Error('设计来源需要为文字、JSON 对象或数组');
@@ -363,7 +381,9 @@ function validateRow(projectId, row, { update = false, root = workspace() } = {}
   ) {
     throw new Error('需求关联必须选择当前项目已存在的需求');
   }
-  return structuredClone(row);
+  const cloned = structuredClone(row);
+  if ('covers' in cloned) cloned.covers = cloned.covers.map((v) => v.trim());
+  return cloned;
 }
 
 function openOrCreateBook(projectId, folder, first, root = workspace()) {
@@ -419,7 +439,7 @@ export function save(projectId, rawRow, options = {}) {
       writeDefinition(sheet, columns, number, { id: identity, ...row });
       if (!meta.rows[identity]) meta.rows[identity] = {};
       const extra = meta.rows[identity];
-      for (const key of ['description', 'author', 'remarks', 'requirement_ids', 'source', 'business_path', 'prefix']) {
+      for (const key of ['description', 'author', 'remarks', 'requirement_ids', 'source', 'business_path', 'prefix', 'covers']) {
         if (key in row) extra[key] = row[key];
       }
       if ('module' in row && row.module !== before.module && !('business_path' in row)) {
@@ -435,6 +455,19 @@ export function save(projectId, rawRow, options = {}) {
       book.close();
     }
     executionInputs.writeJson(join(folder, 'design.json'), meta);
+    const coverageFile = join(folder, 'coverage.json');
+    if ('covers' in row && isFile(coverageFile)) {
+      const targetId = caseId || row.id;
+      const covData = JSON.parse(readFileSync(coverageFile, 'utf8'));
+      if (Array.isArray(covData?.cases)) {
+        const entry = covData.cases.find((item) => item && item.id === targetId);
+        if (entry) {
+          entry.covers = [...row.covers];
+          if (row.covers.length > 0) entry.scenario = row.covers[0];
+          executionInputs.writeJson(coverageFile, covData);
+        }
+      }
+    }
     return buildView(projectId, session, folder, root);
   }, root);
 }
@@ -804,6 +837,7 @@ function buildSnapshot(view) {
       steps: (row.steps || '').split(/\r?\n/),
       expected: row.expected || '',
       requirement_ids: row.requirement_ids,
+      ...(Array.isArray(row.covers) && row.covers.length > 0 ? { covers: [...row.covers] } : {}),
       extensions: { test_case_document: rowDocument(row) },
     };
     if (row.evidence.items?.length) {
@@ -853,7 +887,7 @@ function buildSnapshot(view) {
 
 export function exportPlan(projectId, { session = '', version = null, root = workspace() } = {}) {
   const view = version !== null ? history(projectId, version, { session, root }) : get(projectId, session, { root });
-  if (version === null && view.test_report?.report_id) {
+  if (version === null && !view.version && view.test_report?.report_id) {
     return taskReports.download(view.test_report.report_id, 'excel', { root });
   }
   const folder = join(_folder(projectId, session, root), 'exports');

@@ -3,6 +3,7 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { basename, join, parse as parsePath, resolve } from 'node:path';
 import { headed } from '../browser-config.mjs';
 import * as executionInputs from '../execution-inputs.mjs';
+import * as inPageAsserter from '../in-page-asserter.mjs';
 import { scrubText } from '../runtime-log.mjs';
 import * as secrets from '../secrets.mjs';
 import * as ir from './ir.mjs';
@@ -117,6 +118,46 @@ export async function chooseLocator(driver, step, timeout, need = true) {
   }
 }
 
+const SHORTHAND_ROLES = new Set([
+  'heading', 'button', 'link', 'textbox', 'tab', 'dialog', 'checkbox', 'combobox', 'radio', 'menuitem', 'option', 'switch', 'img',
+]);
+
+export function parseTargetLocator(spec, context = null) {
+  if (spec && typeof spec === 'object' && !Array.isArray(spec)) {
+    const loc = { ...spec };
+    if (Array.isArray(context) && context.length && !loc.context) loc.context = context;
+    return loc;
+  }
+  const raw = String(spec ?? '').trim();
+  const withCtx = (loc) => (Array.isArray(context) && context.length ? { ...loc, context } : loc);
+  const eqIdx = raw.indexOf('=');
+  if (eqIdx > 0) {
+    const kind = raw.slice(0, eqIdx).trim();
+    const value = raw.slice(eqIdx + 1).trim();
+    if (['testid', 'text', 'label', 'placeholder', 'xpath', 'css'].includes(kind) && value) {
+      return withCtx({ by: kind, value });
+    }
+    if (SHORTHAND_ROLES.has(kind) && value) {
+      return withCtx({ by: 'role', role: kind, name: value });
+    }
+    if (kind === 'role' && value) {
+      const colonIdx = value.indexOf(':');
+      const role = colonIdx === -1 ? value : value.slice(0, colonIdx);
+      const name = colonIdx === -1 ? null : (value.slice(colonIdx + 1) || null);
+      return withCtx(name !== null ? { by: 'role', role, name } : { by: 'role', role });
+    }
+  }
+  if (raw.startsWith('//') || raw.startsWith('.//')) {
+    return withCtx({ by: 'xpath', value: raw });
+  }
+  return withCtx({ by: 'css', value: raw });
+}
+
+function toTargetLocators(target, context = null) {
+  if (Array.isArray(target)) return target.map((item) => parseTargetLocator(item, context));
+  return [parseTargetLocator(target, context)];
+}
+
 export function _same(expected, actual) {
   const norm = (val) => String(val ?? '').trim().split(/\s+/).filter(Boolean).join(' ');
   return norm(expected) === norm(actual);
@@ -140,11 +181,85 @@ export async function evaluate(driver, step, locator) {
   const count = await driver.count(locator);
   if (op === 'count') return [count === expected, count];
   if (op === 'min_count') return [count >= expected, count];
+  const stepContext = locator?.context ?? (step.context ? ir.expand(step.context) : null);
+  if (op === 'table_sum_equals') {
+    const rowValues = [];
+    for (let idx = 0; idx < count; idx += 1) {
+      rowValues.push(await driver.read({ ...locator, nth: idx }, 'text'));
+    }
+    const summaryLocator = parseTargetLocator(ir.expand(step.summary_target), stepContext);
+    if ((await driver.count(summaryLocator)) <= (summaryLocator.nth ?? 0)) {
+      return [false, `未找到汇总元素：${ir.describe_locator(summaryLocator)}`];
+    }
+    const summaryValue = await driver.read(summaryLocator, 'text');
+    const rawPagination = step.pagination && typeof step.pagination === 'object' ? ir.expand(step.pagination) : {};
+    let has_next_page = Boolean(rawPagination.has_next_page);
+    if (rawPagination.next_page_target) {
+      const nextLoc = parseTargetLocator(rawPagination.next_page_target, stepContext);
+      if ((await driver.count(nextLoc)) > (nextLoc.nth ?? 0)) {
+        const vis = await driver.read(nextLoc, 'visible');
+        const en = await driver.read(nextLoc, 'enabled');
+        const ariaDis = await driver.read(nextLoc, 'attribute', 'aria-disabled');
+        const cls = await driver.read(nextLoc, 'attribute', 'class');
+        has_next_page = vis !== false
+          && en !== false
+          && String(ariaDis ?? '').toLowerCase() !== 'true'
+          && !(typeof cls === 'string' && /\bdisabled\b/i.test(cls));
+      }
+    }
+    let declared_total = Number(rawPagination.declared_total || 0);
+    if (rawPagination.total_count_target) {
+      const totalLoc = parseTargetLocator(rawPagination.total_count_target, stepContext);
+      if ((await driver.count(totalLoc)) > (totalLoc.nth ?? 0)) {
+        const parsedTotal = inPageAsserter.parseDeclaredTotal(await driver.read(totalLoc, 'text'));
+        if (parsedTotal !== null) declared_total = parsedTotal;
+      }
+    }
+    const res = inPageAsserter.evaluateTableSumEquals({
+      rowValues,
+      summaryValue,
+      valueKind: step.value_kind || 'currency',
+      tolerance: step.tolerance ?? null,
+      pagination: {
+        ...rawPagination,
+        has_next_page,
+        declared_total,
+        current_row_count: count,
+      },
+    });
+    return [res.passed, res.actual];
+  }
   if (op === 'hidden') {
     const visible = count > (locator.nth ?? 0) && Boolean(await driver.read(locator, 'visible'));
     return [!visible, visible ? '可见' : '不可见'];
   }
   if (count <= (locator.nth ?? 0)) return [false, '未找到元素'];
+  if (op === 'formula_equals') {
+    const actualValue = await driver.read(locator, 'text');
+    const resolvedVars = {};
+    for (const [k, v] of Object.entries(ir.expand(step.variables ?? {}))) {
+      resolvedVars[k] = v;
+    }
+    for (const [varName, targetSpec] of Object.entries(ir.expand(step.variables_targets ?? {}))) {
+      const varLoc = parseTargetLocator(targetSpec, stepContext);
+      if ((await driver.count(varLoc)) <= (varLoc.nth ?? 0)) {
+        return [false, `未找到公式变量 ${varName} 元素：${ir.describe_locator(varLoc)}`];
+      }
+      resolvedVars[varName] = await driver.read(varLoc, 'text');
+    }
+    try {
+      const res = inPageAsserter.evaluatePrdFormula({
+        expression: String(ir.expand(step.expression)),
+        variables: resolvedVars,
+        actualValue,
+        valueKind: step.value_kind || 'currency',
+        tolerance: step.tolerance ?? null,
+      });
+      return [res.passed, res.actual];
+    } catch (err) {
+      return [false, `公式计算失败：${err?.message || 'Error'}`];
+    }
+  }
   if (op === 'visible') {
     const visible = Boolean(await driver.read(locator, 'visible'));
     return [visible, visible ? '可见' : '不可见'];
@@ -173,10 +288,30 @@ export async function evaluate(driver, step, locator) {
 }
 
 export function _prepare_assertion(step) {
-  const prepared = {
-    ...step,
-    expected: secrets.resolve(_require_resolved(ir.expand(step.expected ?? true))),
-  };
+  const isDualTrack = step.assertion === 'table_sum_equals' || step.assertion === 'formula_equals';
+  const prepared = { ...step };
+  if (isDualTrack) {
+    if (step.expected !== undefined && step.expected !== null) {
+      prepared.expected = secrets.resolve(_require_resolved(ir.expand(step.expected)));
+    }
+    if (Object.hasOwn(step, 'summary_target')) {
+      prepared.summary_target = secrets.resolve(_require_resolved(ir.expand(step.summary_target)));
+    }
+    if (Object.hasOwn(step, 'expression')) {
+      prepared.expression = secrets.resolve(_require_resolved(ir.expand(step.expression)));
+    }
+    if (Object.hasOwn(step, 'variables_targets')) {
+      prepared.variables_targets = _require_resolved(ir.expand(step.variables_targets));
+    }
+    if (Object.hasOwn(step, 'variables')) {
+      prepared.variables = _require_resolved(ir.expand(step.variables));
+    }
+    if (Object.hasOwn(step, 'pagination')) {
+      prepared.pagination = _require_resolved(ir.expand(step.pagination));
+    }
+  } else {
+    prepared.expected = secrets.resolve(_require_resolved(ir.expand(step.expected ?? true)));
+  }
   if ((prepared.assertion === 'count' || prepared.assertion === 'min_count') && typeof prepared.expected === 'string') {
     if (!/^\d+$/.test(prepared.expected)) {
       throw new Error('count 断言的动态期望必须是非负整数');
@@ -248,9 +383,12 @@ async function pollAssertion(driver, step, timeout) {
     await sleepMs(Math.min(POLL, Math.max(0, budget - elapsedSec)) * 1000);
   }
 
+  const defaultExpected = step.assertion === 'table_sum_equals'
+    ? step.summary_target
+    : (step.assertion === 'formula_equals' ? step.expression : true);
   const row = {
     passed: Boolean(passed),
-    expected: step.expected ?? true,
+    expected: step.expected ?? defaultExpected,
     actual,
     phase,
     elapsed_ms: Math.round(now - started),
@@ -458,6 +596,7 @@ export async function runSetup(driver, stages, config, evidenceDir, screenshotNa
       duration_ms: result.duration_ms,
     };
     if (result.screenshot_warnings) receipt.screenshot_warnings = result.screenshot_warnings;
+    if (result.healing_actions?.length) receipt.healing_actions = result.healing_actions;
     receipts.push(receipt);
     if (receipt.status !== 'Pass') break;
   }
@@ -575,6 +714,122 @@ async function enterPage(driver, startUrl, allowed, steps, { keepPage, setupStag
   checkCancel(driver);
   row.status = 'done';
   row.ms = Math.round(performance.now() - clock);
+}
+
+const DEFAULT_READY_STATUSES = ['已上架', '在售', '启用', 'active'];
+
+function matchesTargetStatus(actualText, targetList) {
+  const norm = String(actualText ?? '').trim().toLowerCase();
+  if (!norm) return false;
+  return targetList.some((item) => {
+    const wanted = String(item ?? '').trim().toLowerCase();
+    if (!wanted) return false;
+    if (norm === wanted) return true;
+    if (wanted === 'active' && norm.includes('inactive')) return false;
+    if (!wanted.startsWith('未') && norm.includes(`未${wanted}`)) return false;
+    return norm.includes(wanted);
+  });
+}
+
+async function readStockNumber(driver, candidates, timeout) {
+  const [stockLoc, fb] = await chooseLocator(driver, { locators: candidates }, timeout, true);
+  const rawText = String((await driver.read(stockLoc, 'text')) ?? '').trim();
+  let parsed = inPageAsserter.parseNumericValue(rawText, 'integer');
+  if (parsed === null && !rawText) {
+    parsed = inPageAsserter.parseNumericValue(await driver.read(stockLoc, 'value'), 'integer');
+  }
+  if (parsed === null && rawText) {
+    parsed = inPageAsserter.parseDeclaredTotal(rawText);
+  }
+  return [parsed, rawText, fb];
+}
+
+// Execute same-page auto-publish and auto-restock fallback actions when product readiness is enabled.
+async function applyEnsureReady(driver, ensureReady, { baseUrl, allowed, timeout, rebase, outcome }) {
+  const healing = [];
+  if (ensureReady.status_target) {
+    const statusCandidates = toTargetLocators(_require_resolved(ir.expand(ensureReady.status_target)));
+    const targetStatuses = Array.isArray(ensureReady.target_status) && ensureReady.target_status.length
+      ? ensureReady.target_status.map((s) => String(ir.expand(s)))
+      : DEFAULT_READY_STATUSES;
+    const [statusLoc, statusFb] = await chooseLocator(driver, { locators: statusCandidates }, timeout, true);
+    outcome.fallbacks += statusFb ? 1 : 0;
+    const currentStatus = String((await driver.read(statusLoc, 'text')) ?? '').trim();
+    const publishActions = Array.isArray(ensureReady.publish_actions) ? ensureReady.publish_actions : [];
+    if (!matchesTargetStatus(currentStatus, targetStatuses) && publishActions.length) {
+      for (const actStep of publishActions) {
+        checkCancel(driver);
+        if (await perform(driver, actStep, baseUrl, allowed, timeout, rebase)) {
+          outcome.fallbacks += 1;
+        }
+        ir.check_origin(await driver.url(), allowed);
+      }
+      let updatedStatus = currentStatus;
+      let statusOk = false;
+      const deadline = performance.now() + Math.min(timeout, 3.0) * 1000;
+      while (true) {
+        checkCancel(driver);
+        const [reLoc] = await chooseLocator(driver, { locators: statusCandidates }, timeout, true);
+        updatedStatus = String((await driver.read(reLoc, 'text')) ?? '').trim();
+        if (matchesTargetStatus(updatedStatus, targetStatuses)) {
+          statusOk = true;
+          break;
+        }
+        if (performance.now() >= deadline) break;
+        await sleepMs(POLL * 1000);
+      }
+      if (!statusOk) {
+        throw new StepError(ASSERTION, `自动上架兜底后状态仍未就绪：当前为「${updatedStatus}」，期望 ${targetStatuses.join('/')}`);
+      }
+      healing.push({
+        kind: 'publish',
+        before: currentStatus,
+        after: updatedStatus,
+        actions_count: publishActions.length,
+        description: `检测到商品状态为「${currentStatus || '空'}」，已自动执行上架兜底并变更为「${updatedStatus}」`,
+      });
+    }
+  }
+  if (ensureReady.stock_target) {
+    const stockCandidates = toTargetLocators(_require_resolved(ir.expand(ensureReady.stock_target)));
+    const minStock = ensureReady.min_stock !== undefined && ensureReady.min_stock !== null
+      ? Number(ensureReady.min_stock)
+      : 1;
+    const [parsedStock, rawStock, stockFb] = await readStockNumber(driver, stockCandidates, timeout);
+    outcome.fallbacks += stockFb ? 1 : 0;
+    const currentStock = parsedStock ?? 0;
+    const restockActions = Array.isArray(ensureReady.restock_actions) ? ensureReady.restock_actions : [];
+    if (currentStock < minStock && restockActions.length) {
+      for (const actStep of restockActions) {
+        checkCancel(driver);
+        if (await perform(driver, actStep, baseUrl, allowed, timeout, rebase)) {
+          outcome.fallbacks += 1;
+        }
+        ir.check_origin(await driver.url(), allowed);
+      }
+      let updatedStock = currentStock;
+      const deadline = performance.now() + Math.min(timeout, 3.0) * 1000;
+      while (true) {
+        checkCancel(driver);
+        const [reParsed] = await readStockNumber(driver, stockCandidates, timeout);
+        if (reParsed !== null) updatedStock = reParsed;
+        if (updatedStock >= minStock || performance.now() >= deadline) break;
+        await sleepMs(POLL * 1000);
+      }
+      if (updatedStock < minStock) {
+        throw new StepError(ASSERTION, `自动补库存兜底后库存仍不足：当前为 ${updatedStock}，要求至少 ${minStock}`);
+      }
+      healing.push({
+        kind: 'restock',
+        before: parsedStock ?? rawStock,
+        after: updatedStock,
+        min_stock: minStock,
+        actions_count: restockActions.length,
+        description: `检测到商品库存 ${parsedStock ?? (rawStock || 0)} 低于阈值 ${minStock}，已自动执行补库存兜底至 ${updatedStock}`,
+      });
+    }
+  }
+  return healing;
 }
 
 function sameUrl(left, right) {
@@ -695,6 +950,16 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
       outcome.actual = '页面结果与预期不一致';
       outcome.reason = failed.map((a) => `${a.name}（实际：${a.actual}）`).join('；').slice(0, 500);
     } else {
+      if (automation.ensure_ready && typeof automation.ensure_ready === 'object' && automation.ensure_ready.enabled) {
+        const healed = await applyEnsureReady(driver, automation.ensure_ready, {
+          baseUrl,
+          allowed,
+          timeout,
+          rebase,
+          outcome,
+        });
+        if (healed.length) outcome.healing_actions = healed;
+      }
       const done = steps.filter((r) => !r.check).length;
       outcome.status = 'Pass';
       outcome.actual = assertions.length
@@ -789,8 +1054,13 @@ export async function runCase(driver, caseObj, config, evidenceDir, screenshotNa
     status: item.status === 'Pass' ? 'done' : item.status === 'Cancelled' ? 'cancelled' : 'failed',
     ms: item.duration_ms,
   }));
+  const mergedHealing = [
+    ...receipts.flatMap((item) => item.healing_actions ?? []),
+    ...(outcome.healing_actions ?? []),
+  ];
   return {
     ...outcome,
+    ...(mergedHealing.length ? { healing_actions: mergedHealing } : {}),
     setup_cases: receipts,
     steps: [...setupSteps, ...outcome.steps.map((item) => ({ ...item, index: item.index + setupSteps.length }))],
     screenshots: [...receipts.flatMap((item) => item.screenshots), ...outcome.screenshots],

@@ -225,6 +225,7 @@ export function normalizeDesign(payload, { strictStructure = true } = {}) {
       featureMap: new Map(),
       scenarioMap: new Map(),
       caseScenarios: new Map(),
+      explicitCoversIds: new Set(),
     };
   }
   if (!isRecord(payload)) {
@@ -236,6 +237,7 @@ export function normalizeDesign(payload, { strictStructure = true } = {}) {
   }
   const cases = [];
   const caseScenarios = new Map();
+  const explicitCoversIds = new Set();
   for (let idx = 0; idx < payload.cases.length; idx += 1) {
     const item = payload.cases[idx];
     if (!isRecord(item) || !String(item.title || '').trim()) {
@@ -249,11 +251,13 @@ export function normalizeDesign(payload, { strictStructure = true } = {}) {
     }
     const primary = scenarioMap.get(scIds[0]);
     const id = String(item.id || `TC-${String(idx + 1).padStart(3, '0')}`).trim();
+    if (Array.isArray(item.covers)) explicitCoversIds.add(id);
     const row = {
       ...item,
       id,
       module: String(item.module || primary.module || '未分组').trim() || '未分组',
       type: String(item.type || '功能').trim() || '功能',
+      covers: [...scIds],
       feature_id: primary.feature_id,
       feature_name: primary.feature_name,
       scenario_id: primary.id,
@@ -272,6 +276,7 @@ export function normalizeDesign(payload, { strictStructure = true } = {}) {
     featureMap,
     scenarioMap,
     caseScenarios,
+    explicitCoversIds,
   };
 }
 
@@ -451,7 +456,7 @@ function collectGranularityWarnings(design) {
   const warnings = [];
   for (const item of design.cases) {
     const linkedScenarios = design.caseScenarios.get(item.id) || [];
-    const usesCovers = Array.isArray(item.covers);
+    const usesCovers = design.explicitCoversIds ? design.explicitCoversIds.has(item.id) : Array.isArray(item.covers);
     const isFlowType = ['flow', '闭环', 'e2e'].includes(String(item.type || '').trim().toLowerCase());
     if (linkedScenarios.length > 1 && !(usesCovers && linkedScenarios.length <= 8) && !isFlowType) {
       warnings.push({ case: item.id, reason: `一条用例同时关联 ${linkedScenarios.length} 个场景（${linkedScenarios.join(', ')}），建议按 1 用例 = 1 场景拆分` });
@@ -516,6 +521,7 @@ export function evaluate(design, { observed = null, threshold = 0.8, caseStatuse
       unattributed_controls: [],
       granularity_warnings: [],
       out_of_scope: [],
+      fail_impacted_scenarios: [],
       matrix: [],
       warnings: [warning],
       next_required_action: warning,
@@ -599,6 +605,17 @@ export function evaluate(design, { observed = null, threshold = 0.8, caseStatuse
     threshold,
   });
 
+  const failImpactedScenarios = matrix
+    .filter((m) => m.fail_impacted === true && !m.excluded)
+    .map((m) => m.scenario_id);
+  const hasCaseStatuses = isRecord(caseStatuses) && Object.keys(caseStatuses).length > 0;
+  const baseAction = warnings.length
+    ? '存在覆盖缺口或未归属控件：属于本次范围请补充场景/用例后增量 plan write，不在范围可写入 out_of_scope，拿不准可保留交由报告人工核对'
+    : '三级结构与覆盖检查全部通过';
+  const failHint = failImpactedScenarios.length > 0 && hasCaseStatuses
+    ? `；受连带失败影响的场景（${failImpactedScenarios.length}）：${failImpactedScenarios.join(', ')}`
+    : '';
+
   return {
     measured: true,
     passed: warnings.length === 0,
@@ -623,10 +640,9 @@ export function evaluate(design, { observed = null, threshold = 0.8, caseStatuse
     unattributed_controls: controlEval.unattributed,
     granularity_warnings: granularityWarnings,
     out_of_scope: outOfScope,
+    fail_impacted_scenarios: failImpactedScenarios,
     matrix,
     warnings,
-    next_required_action: warnings.length
-      ? '存在覆盖缺口或未归属控件：属于本次范围请补充场景/用例后增量 plan write，不在范围可写入 out_of_scope，拿不准可保留交由报告人工核对'
-      : '三级结构与覆盖检查全部通过',
+    next_required_action: `${baseAction}${failHint}`,
   };
 }
