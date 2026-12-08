@@ -1215,3 +1215,90 @@ test('9. plaintext API credentials publish & edit cleanly, HAR compile preserves
   assert.equal(recordedAssert.timeout_seconds, 3.5);
   assert.equal(recordedAssert.stable_for_seconds, 0.05);
 });
+
+test('10. E2E hard gates: unbound open auto-binds project, blocks unplanned writes >4, native plan.write unlocks, recovers wrong project_id (dsh-xxx), and auto-closes browser on VERIFIED', async (t) => {
+  const { workspace, origin, siteOrigin } = await setupHarness(t);
+  const hostSession = 'dsh-sc10-unbound';
+  const service = new HostService({ workspace, origin }, { runtimeContext: 'rt-ctx-sc10' });
+  const tools = Object.fromEntries(toolDefinitions(service).map((d) => [d.name, d]));
+  const dshAgent = { session: { id: hostSession, surface: { nodes: [] }, eventAt: (node) => node } };
+  const execCtx = () => ({ agent: dshAgent, signal: new AbortController().signal });
+
+  // Step 1: open without binding or project_id -> auto-binds to matched project and emits [步骤状态]
+  const openVal = await tools.autoskill_browser.execute({ args: ['open', `${siteOrigin}/dsh-unbound`] }, execCtx());
+  const openText = tools.autoskill_browser.output.render({ args: ['open', `${siteOrigin}/dsh-unbound`] }, openVal)[0].text;
+  assert.match(openText, /\[步骤状态\] 项目:/);
+  assert.match(openText, /Excel计划:0条/);
+
+  await tools.autoskill_browser.execute({ args: ['snapshot', '-i'] }, execCtx());
+
+  // 4 writes allowed (for login/setup), 5th write WITHOUT Excel plan MUST be hard-blocked!
+  for (let i = 1; i <= 4; i += 1) {
+    await tools.autoskill_browser.execute({ args: ['fill', '@e1', `setup_${i}`] }, execCtx());
+  }
+  await assert.rejects(
+    () => tools.autoskill_browser.execute({ args: ['fill', '@e1', 'unplanned_5'] }, execCtx()),
+    /前置硬门禁拦截.*plan\.write/,
+  );
+
+  // Unlock via native autoskill_task(operation="plan.write") without touching CLI/PowerShell
+  const planRes = await tools.autoskill_task.execute({
+    operation: 'plan.write',
+    request_id: 'req-native-plan-10',
+    payload: {
+      features: [
+        {
+          id: 'F01',
+          module: '智能体管理',
+          name: '创建智能体',
+          kind: 'action',
+          controls: ['用户名', '密码', '提交', '同意协议'],
+          scenarios: [
+            { id: 'F01-S1', type: 'normal', name: '正常创建并验证' },
+            { id: 'F01-S2', type: 'invalid', name: '必填项校验' },
+          ],
+        },
+      ],
+      cases: [
+        {
+          id: 'TC-001',
+          feature_id: 'F01',
+          scenario_id: 'F01-S1',
+          covers: ['F01-S1', 'F01-S2'],
+          module: '智能体管理',
+          title: '创建智能体端到端闭环',
+          priority: 'P0',
+          preconditions: '已进入管理页',
+          steps: '1. 填写用户名\n2. 点击提交',
+          expected: '提示操作已成功保存',
+        },
+      ],
+      out_of_scope: [{ target: '瞬态按钮', reason: '页面内部临时调试控件' }],
+    },
+  }, execCtx());
+  assert.equal(planRes.request_state, 'completed', JSON.stringify(planRes));
+  assert.equal(planRes.data.cases, 1);
+
+  // Now 5th write is unlocked!
+  await tools.autoskill_browser.execute({ args: ['fill', '@e1', 'mock_planned_user'] }, execCtx());
+  await tools.autoskill_browser.execute({ args: ['click', '@e4'] }, execCtx());
+  await tools.autoskill_browser.execute({ args: ['assert', 'contains', '@e8', '操作已成功保存'] }, execCtx());
+
+  // Submit with hallucinated project_id ("dsh-24ff0ef7...") -> auto-recovers real bound project, publishes to library, and auto-closes browser!
+  const subRes = await tools.autoskill_task.execute({
+    operation: 'case.submit',
+    request_id: 'req-sub-10',
+    payload: {
+      project_id: 'dsh-24ff0ef7c9dc85520feec645d1124',
+      title: '创建智能体端到端闭环',
+      plan: 'TC-001',
+      no_login: true,
+      wait_seconds: 15,
+    },
+  }, execCtx());
+  assert.equal(subRes.request_state, 'completed');
+  assert.deepEqual(subRes.data.published_ids, ['TC-UI-001']);
+  assert.equal(subRes.data.step_status.gate, 'VERIFIED');
+  assert.equal(subRes.data.step_status.browser_auto_closed, true);
+  assert.equal(subRes.data.step_status.browser_open, false);
+});

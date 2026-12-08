@@ -491,7 +491,39 @@ export class PlaywrightDriver {
       } else if (op === 'upload') {
         await node.setInputFiles(value);
       } else if (typeof node[op] === 'function') {
-        await node[op]();
+        try {
+          await node[op]({ timeout: 6000 });
+        } catch (actErr) {
+          if (!['click', 'check', 'uncheck'].includes(op)) throw actErr;
+          const handled = await node.evaluate((el, actionOp) => {
+            const doc = el.ownerDocument || document;
+            const isToggleInput = el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio');
+            const labelEl = (el.id && doc.querySelector(`label[for="${CSS.escape(el.id)}"]`))
+              || el.closest('label, .ant-checkbox-wrapper, .el-checkbox, .ant-radio-wrapper, .el-radio, [role="checkbox"], [role="switch"]');
+            if (labelEl && labelEl !== el) {
+              labelEl.click();
+              return true;
+            }
+            if (isToggleInput) {
+              if (actionOp === 'check' && el.checked) return true;
+              if (actionOp === 'uncheck' && !el.checked) return true;
+              el.click();
+              if (actionOp === 'check' && !el.checked) {
+                el.checked = true;
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+              } else if (actionOp === 'uncheck' && el.checked) {
+                el.checked = false;
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+              }
+              return true;
+            }
+            el.click();
+            return true;
+          }, op).catch(() => false);
+          if (!handled) throw actErr;
+        }
       } else {
         throw new Error(`不支持的动作：${op}`);
       }

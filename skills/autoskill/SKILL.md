@@ -6,7 +6,7 @@ description: 离线测试闭环：读记忆、三级建 14 列用例、浏览器
 # autoSkill
 
 固定 `--session` 单窗口，临时覆盖不改写保存的窗口偏好；密码与凭据全程明文录制回放（可选 `secret`），禁手写脚本绕过入库。
-DSH 原生 `autoskill_browser` 支持内联断言 `["assert","contains","@e8","预期"]`，验真入库调 `autoskill_task(operation="case.submit", ...)`。
+DSH 原生 `autoskill_browser` 每步返回实时状态（未建 Excel 表超步数或未入库堆叠均会物理硬拦截），建表直接调 `autoskill_task(operation="plan.write", ...)`，验真入库调 `autoskill_task(operation="case.submit", ...)`（全量闭环后自动关闭浏览器）。
 
 ## 主工作流
 

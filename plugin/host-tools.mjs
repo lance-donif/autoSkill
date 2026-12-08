@@ -20,16 +20,34 @@ function capToolText(raw) {
   return raw.slice(0, MAX_TOOL_TEXT_CHARS) + '\n[已截断：响应超过 120KB，避免撑爆对话上下文与内存]';
 }
 
+function formatStepStatusBar(value) {
+  if (!value || typeof value !== 'object') return '';
+  const st = value._step_status ?? value.step_status ?? value.data?.step_status ?? null;
+  const sum = st || value.data?.summary || value.summary || null;
+  if (!sum || typeof sum !== 'object') return '';
+  const proj = st?.project_id ?? value.identity?.project_id ?? value.data?.binding?.project_id ?? '未绑定';
+  const design = Number(sum.design_cases ?? 0);
+  const published = Number(sum.published_cases ?? 0);
+  const writes = Number(sum.unverified_writes ?? value.draft_steps ?? 0);
+  const browserOpen = st?.browser_open !== undefined ? (st.browser_open ? '开启' : '已关闭') : '就绪';
+  const nextReq = st?.required_next
+    || (design === 0 ? '先探页(snapshot -c/discover)，随后必须调 autoskill_task(operation="plan.write") 生成14列Excel计划表'
+      : (writes > 0 ? '完成当前用例断言后立即调 autoskill_task(operation="case.submit") 冷启验真入库'
+        : (published < design ? '继续执行未测计划用例并逐条 case.submit 入库' : '全部已验真入库，核对报告交付；未要求清理时禁止删除已测数据')));
+  return `\n[步骤状态] 项目:${proj} | Excel计划:${design}条 | 用例库:${published}条 | 未入库写操作:${writes} | 浏览器:${browserOpen} | 下一步:${nextReq}`;
+}
+
 function renderWithGate(value) {
   const base = capToolText(typeof value === 'string' ? value : JSON.stringify(value));
+  const statusBar = formatStepStatusBar(value);
   const src = gateSource(value);
   if (src?.can_stop === false) {
-    return [{ type: 'text', text: base + '\n[未完成门禁] 存在未验真写操作或未闭环用例，禁止早停；请调用 autoskill_task(operation="case.submit") 冷启回放验真。' }];
+    return [{ type: 'text', text: base + statusBar + '\n[未完成门禁] 存在未验真写操作或未闭环用例，禁止早停；请调用 autoskill_task(operation="case.submit") 冷启回放验真。' }];
   }
   if (src?.gate === 'BLOCKED') {
-    return [{ type: 'text', text: base + '\n[阻塞放行] 当前会话已记录真实阻塞，可如实说明阻塞范围并交付“未完成”。' }];
+    return [{ type: 'text', text: base + statusBar + '\n[阻塞放行] 当前会话已记录真实阻塞，可如实说明阻塞范围并交付“未完成”。' }];
   }
-  return [{ type: 'text', text: base }];
+  return [{ type: 'text', text: base + statusBar }];
 }
 
 const output = {
@@ -97,7 +115,7 @@ export function toolDefinitions(service) {
     presentResult: (args, result) => presentation(args, result),
   }, {
     name: 'autoskill_task',
-    description: '任务与冷启验真入库（新 request_id 唯一，重试沿用；省 actions 自动取浏览器草稿）：{operation:"case.submit",request_id:"s1",payload:{title:"...",plan:"..."}}。',
+    description: '生成14列Excel计划表与冷启验真入库（新 request_id 唯一，重试沿用）：先 {operation:"plan.write",request_id:"p1",payload:{features:[...],cases:[...],out_of_scope:[]}} 生成Excel；每测完一条调 {operation:"case.submit",request_id:"s1",payload:{title:"...",plan:"TC-..."}} 冷启回放入库。',
     parameters: { type: 'object', properties: { operation: { type: 'string', enum: TASK_OPERATIONS }, binding_id: { type: 'string' },
       request_id: { type: 'string' }, payload: { type: 'object', additionalProperties: true } }, required: ['operation', 'request_id'], additionalProperties: false },
     output,
@@ -141,7 +159,12 @@ export function toolDefinitions(service) {
         throw problem('validation_error', 'args 需要是非空字符串数组');
       }
       hostSessionId(exec.agent);
-      return canonical(await service.browser(exec.agent, args, exec.signal));
+      const rawRes = await service.browser(exec.agent, args, exec.signal);
+      const cleanRes = canonical(rawRes);
+      if (rawRes?._step_status && cleanRes && typeof cleanRes === 'object') {
+        Object.defineProperty(cleanRes, '_step_status', { value: rawRes._step_status, enumerable: false, configurable: true });
+      }
+      return cleanRes;
     },
     presentCall: (args) => browserPresentation(args),
     presentResult: (args, result) => browserPresentation(args, result),

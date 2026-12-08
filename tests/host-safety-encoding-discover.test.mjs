@@ -167,3 +167,35 @@ test('P3: dependency-graph recognizes universal entity_lifecycle for agents, pro
   const configNode = dag.nodes.find((n) => n.id === 'N3_configure_and_save');
   assert.equal(configNode.do_not_exit_after_create, true);
 });
+
+import { TASK_OPERATIONS, taskRoute } from '../plugin/host-operations.mjs';
+
+test('Hard Gate: autoskill_task exposes native plan.write operation and formats per-step status bar from step 1', () => {
+  assert.ok(TASK_OPERATIONS.includes('plan.write'), 'TASK_OPERATIONS must include plan.write');
+  const route = taskRoute(
+    'plan.write',
+    { features: [], cases: [] },
+    { host_session_id: 'dsh-1', project_id: 'proj-auto' },
+    'req-plan-1',
+  );
+  assert.equal(route.path, '/api/plans/write');
+  assert.equal(route.body.project_id, 'proj-auto');
+
+  const defs = toolDefinitions({});
+  const browserTool = defs.find((d) => d.name === 'autoskill_browser');
+  const step1Rendered = browserTool.output.render({}, {
+    ok: true,
+    data: { url: 'https://app.test/agents' },
+    step_status: {
+      project_id: 'proj-demo-local',
+      design_cases: 0,
+      executed_cases: 0,
+      published_cases: 0,
+      unverified_writes: 0,
+      gate: 'READ_ONLY',
+      browser_open: true,
+    },
+  });
+  assert.match(step1Rendered[0].text, /\[步骤状态\] 项目:proj-demo-local \| Excel计划:0条 \| 用例库:0条 \| 未入库写操作:0 \| 浏览器:开启/);
+  assert.match(step1Rendered[0].text, /plan\.write/);
+});

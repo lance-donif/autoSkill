@@ -153,6 +153,13 @@ export class HostService {
     if (parsed === null) {
       throw Object.assign(problem('http_error', rawText || `autoSkill 返回了非 JSON 响应 (HTTP ${response.status})`), { status: response.status });
     }
+    const stepHdr = typeof response.headers?.get === 'function' ? response.headers.get('x-autoskill-step-status') : null;
+    if (stepHdr && parsed && typeof parsed === 'object') {
+      try {
+        const decoded = JSON.parse(Buffer.from(stepHdr, 'base64url').toString('utf8'));
+        Object.defineProperty(parsed, '_step_status', { value: decoded, enumerable: false, configurable: true });
+      } catch { /* ignore */ }
+    }
     return parsed;
   }
 
@@ -232,12 +239,12 @@ export class HostService {
     const id = hostSessionId(agent);
     const context = await this.context(agent, { binding_id: args.binding_id }, signal);
     const payload = object(args.payload ?? {});
-    const enriched = args.operation === 'case.submit' ? enrichCaseSubmitPayload(payload, this.browserContext.get(id)) : payload;
+    const enriched = (args.operation === 'case.submit' || args.operation === 'plan.write') ? enrichCaseSubmitPayload(payload, this.browserContext.get(id)) : payload;
     const supplied = args.operation === 'run.start' && payload.request
       ? { ...payload, ...payload.request, task_session_id: payload.request.session_id ?? payload.task_session_id }
       : enriched;
     const identity = identityOf(id, context.binding, supplied);
-    if (!args.operation.startsWith('binding.') && !['run.cancel', 'report.retry', 'case.submit'].includes(args.operation) && identity.task_session_id === undefined) {
+    if (!args.operation.startsWith('binding.') && !['run.cancel', 'report.retry', 'case.submit', 'plan.write'].includes(args.operation) && identity.task_session_id === undefined) {
       throw problem('selection_required', '请先绑定并选中任务，或明确提供 task_session_id；不会按最近任务猜测');
     }
     const journal = { fingerprint, operation: args.operation, payload, identity, request_id: args.request_id,
@@ -351,7 +358,8 @@ export class HostService {
     try {
       const result = await this.request('/api/browser/raw', { body, signal, identity: identityOf(id, null), timeoutMs });
       if (result?.ok !== false) this.browserFailures.delete(key);
-      this.rememberBrowser(id, body.session, projectId, args.args[0] === 'close', Boolean(args.project_id));
+      const effectiveProj = projectId ?? (result?._step_status?.project_id || undefined);
+      this.rememberBrowser(id, body.session, effectiveProj, args.args[0] === 'close', Boolean(args.project_id));
       return result;
     } catch (error) {
       if (error.code === 'ABORTED' || error?.code === 'assertion_failed' || error?.code === 'stale_ref') throw error;

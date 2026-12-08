@@ -71,7 +71,7 @@ export function attachContext(ctx, service, { timeoutMs = 1500 } = {}) {
       const contextSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
       const context = await service.context(agent, { limit: 5, runs_limit: 5 }, contextSignal);
       contextSignal.throwIfAborted();
-      if (!context.binding && !(context.bindings?.items?.length)) return decision;
+      if (!context.binding && !(context.bindings?.items?.length) && !context.summary) return decision;
       const key = JSON.stringify([turn, context.context_revision, context.selection]);
       if (visibleSnapshot(agent, decision.messages) === key) return decision;
       return { ...decision, messages: [...decision.messages, message(contextText(context, service.runtimeContext), context.context_revision, key)] };

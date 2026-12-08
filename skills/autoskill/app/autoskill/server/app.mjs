@@ -11,6 +11,10 @@ import * as browserDraft from '../browser-draft.mjs';
 import * as caseEditingMod from '../case-editing.mjs';
 import * as caseSubmission from '../case-submission.mjs';
 import * as contextServiceMod from '../context-service.mjs';
+import * as coverageMod from '../coverage.mjs';
+import * as hostBindings from '../host-bindings.mjs';
+import * as hostContextMod from '../host-context.mjs';
+import * as planMod from '../plan.mjs';
 import * as dataPreferences from '../data-preferences.mjs';
 import * as dataStore from '../data-store.mjs';
 import * as database from '../database.mjs';
@@ -80,7 +84,7 @@ function readPackageVersion() {
       // Try next package manifest.
     }
   }
-  return '3.3.1';
+  return '3.3.2';
 }
 
 const __version__ = readPackageVersion();
@@ -1330,10 +1334,171 @@ async function prepareInteractiveAction(browserSession, args, draft, draftMeta) 
   return { execArgs, draftArgs, found, recordedValue, focusHint, preStartUrl, secretsList: recCtx.secrets };
 }
 
+
+const RAW_WRITE_ACTIONS = new Set(['fill', 'type', 'select', 'check', 'uncheck', 'upload']);
+const MAX_UNPLANNED_WRITES = 4;
+const MAX_UNVERIFIED_WRITES = 12;
+const BROWSER_IDLE_TTL_MS = 180_000;
+const _browserIdleTimers = new Map();
+
+function touchBrowserIdleTimer(browserSession) {
+  const prev = _browserIdleTimers.get(browserSession);
+  if (prev) clearTimeout(prev);
+  const timer = setTimeout(() => {
+    _browserIdleTimers.delete(browserSession);
+    if (agent.controllerPid(browserSession) !== null) {
+      agent.callAsync(browserSession, ['close'], { check: false, timeout: 10 })
+        .then(() => clearBrowserMode(browserSession))
+        .catch(() => {});
+    }
+  }, BROWSER_IDLE_TTL_MS);
+  timer.unref?.();
+  _browserIdleTimers.set(browserSession, timer);
+}
+
+function cancelBrowserIdleTimer(browserSession) {
+  const prev = _browserIdleTimers.get(browserSession);
+  if (prev) {
+    clearTimeout(prev);
+    _browserIdleTimers.delete(browserSession);
+  }
+}
+
+function resolveOrAutoBindProject({ projectId = '', hostSessionId = '', taskSessionId = '', browserSession = '', targetUrl = '' } = {}) {
+  let pid = String(projectId || '').trim();
+  const existingList = projects.listProjects();
+  const exists = (id) => Boolean(id && existingList.some((p) => p.id === id));
+
+  if (pid && !exists(pid)) {
+    // AI hallucinated dsh-xxx or session id as project_id -> recover from host binding or URL
+    pid = '';
+  }
+  if (!pid && hostSessionId) {
+    try {
+      const listed = hostBindings.listBindings('dsh', hostSessionId);
+      const selId = listed.selection?.binding_id;
+      const bound = (listed.bindings?.items || []).find((b) => b.id === selId) || listed.bindings?.items?.[0];
+      if (bound?.project_id && exists(bound.project_id)) pid = bound.project_id;
+    } catch { /* ignore */ }
+  }
+  if (!pid && /^https?:\/\//i.test(targetUrl)) {
+    const matched = projects.sameSite(targetUrl);
+    if (matched?.id && exists(matched.id)) {
+      pid = matched.id;
+    } else {
+      try {
+        const u = new URL(targetUrl);
+        const hostSlug = u.hostname.replace(/[^a-zA-Z0-9-]/g, '-').replace(/^-+|-+$/g, '').toLowerCase() || 'web-app';
+        const portPart = u.port ? `-${u.port}` : '';
+        const baseSlug = `proj-${hostSlug}${portPart}`.slice(0, 40);
+        const created = projects.createProject(`自动项目 (${u.host})`, u.origin, '', exists(baseSlug) ? null : baseSlug);
+        pid = created.id;
+      } catch { /* ignore */ }
+    }
+  }
+  if (!pid && existingList.length === 1) {
+    pid = existingList[0].id;
+  }
+  if (pid && hostSessionId && hostSessionId.startsWith('dsh')) {
+    try {
+      const listed = hostBindings.listBindings('dsh', hostSessionId);
+      const selId = listed.selection?.binding_id;
+      const currentBound = (listed.bindings?.items || []).find((b) => b.id === selId);
+      if (!currentBound || currentBound.project_id !== pid) {
+        const effectiveTaskSess = taskSessionId || browserSession || `task-${pid}`;
+        const up = hostBindings.upsert({
+          host: 'dsh',
+          host_session_id: hostSessionId,
+          idempotency_key: `autobind-${hostSessionId}-${pid}`,
+          expected_revision: 0,
+          task_session_id: effectiveTaskSess,
+          project_id: pid,
+          label: `Auto-bound ${pid}`,
+        });
+        hostBindings.select({
+          host: 'dsh',
+          host_session_id: hostSessionId,
+          idempotency_key: `autoselect-${hostSessionId}-${up.binding.id}-${up.selection.revision}`,
+          binding_id: up.binding.id,
+          expected_revision: up.selection.revision,
+        });
+      }
+    } catch { /* non-fatal auto-bind */ }
+  }
+  return pid;
+}
+
+async function computeDshStepStatus(hostSessionId, projectId, browserSession) {
+  if (!hostSessionId) return null;
+  try {
+    const ctx = await hostContextMod.read('dsh', hostSessionId);
+    const sum = ctx?.summary || {};
+    return {
+      project_id: projectId || ctx?.binding?.project_id || '',
+      design_cases: Number(sum.design_cases ?? 0),
+      executed_cases: Number(sum.executed_cases ?? 0),
+      published_cases: Number(sum.published_cases ?? 0),
+      unverified_writes: Number(sum.unverified_writes ?? 0),
+      gate: sum.gate || 'READ_ONLY',
+      browser_open: browserSession ? agent.controllerPid(browserSession) !== null : false,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function fallbackDomToggleClick(browserSession, prepared, op) {
+  const locs = prepared?.found?.locators;
+  if (!Array.isArray(locs) || !locs.length) return null;
+  const script = `(() => {
+    const dom = (${DOM_JS})();
+    const candidates = ${JSON.stringify(locs)};
+    let el = null;
+    for (const loc of candidates) {
+      const hit = dom.find(loc)[loc.nth ?? 0];
+      if (hit) { el = hit; break; }
+    }
+    if (!el) return { ok: false };
+    const doc = el.ownerDocument || document;
+    const labelEl = (el.id && doc.querySelector('label[for="' + CSS.escape(el.id) + '"]'))
+      || el.closest('label, .ant-checkbox-wrapper, .el-checkbox, .ant-radio-wrapper, .el-radio, [role="checkbox"], [role="switch"]');
+    if (labelEl && labelEl !== el) {
+      labelEl.click();
+      return { ok: true, via: 'label_wrapper' };
+    }
+    const isToggle = el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio');
+    const actionOp = ${JSON.stringify(op)};
+    if (isToggle) {
+      if (actionOp === 'check' && el.checked) return { ok: true, via: 'already_checked' };
+      if (actionOp === 'uncheck' && !el.checked) return { ok: true, via: 'already_unchecked' };
+      el.click();
+      if (actionOp === 'check' && !el.checked) {
+        el.checked = true;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      } else if (actionOp === 'uncheck' && el.checked) {
+        el.checked = false;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      return { ok: true, via: 'dom_toggle' };
+    }
+    el.click();
+    return { ok: true, via: 'dom_click' };
+  })()`;
+  const out = await agent.callAsync(browserSession, ['eval', '--stdin'], { stdinText: script, check: false, timeout: 8 }).catch(() => null);
+  return out?.result?.ok ? out.result : null;
+}
+
 async function executeBrowserRaw(body, request) {
-  const [args, browserSession, stdinText, headed, insecureTls, projectId, timeout] = parseBrowserRawRequest(body, request);
+  const [args, browserSession, stdinText, headed, insecureTls, rawProjectId, timeout] = parseBrowserRawRequest(body, request);
   const hostSessionId = identityHeader(request, 'x-autoskill-host-session') || '';
   const taskSessionId = identityHeader(request, 'x-autoskill-session') || '';
+  const isDshHost = request.headers.get('x-autoskill-host') === 'dsh';
+  const navUrl = ['open', 'navigate', 'goto'].includes(args[0]) && typeof args[1] === 'string' ? args[1] : '';
+  const projectId = isDshHost
+    ? resolveOrAutoBindProject({ projectId: rawProjectId, hostSessionId, taskSessionId, browserSession, targetUrl: navUrl })
+    : rawProjectId;
   const draftMeta = { hostSessionId, taskSessionId, projectId: projectId || '' };
 
   return await withRawBrowserQueue(browserSession, async () => {
@@ -1383,6 +1548,17 @@ async function executeBrowserRaw(body, request) {
     }
 
     const draft = browserDraft.readDraft(browserSession);
+    if (isDshHost && hostSessionId && RAW_WRITE_ACTIONS.has(args[0])) {
+      const preStatus = await computeDshStepStatus(hostSessionId, projectId, browserSession);
+      if (preStatus && preStatus.design_cases === 0 && draft.write_ops >= MAX_UNPLANNED_WRITES) {
+        const msg = `[前置硬门禁拦截] 当前项目(${projectId || '未绑定'})尚未生成14列Excel测试计划表（design_cases=0），已完成前置登录/试探（${draft.write_ops}步），禁止继续裸跑业务写操作！请立即先调用 autoskill_task(operation="plan.write", request_id="plan-1", payload={features:[...], cases:[...], out_of_scope:[]}) 生成Excel计划表后再继续执行。 (step_status=${JSON.stringify(preStatus)})`;
+        return new JSONResponse({ ok: false, code: 'plan_required', error: msg, detail: msg, step_status: preStatus }, { status_code: 400 });
+      }
+      if (draft.write_ops >= MAX_UNVERIFIED_WRITES) {
+        const msg = `[入库硬门禁拦截] 当前会话已累计 ${draft.write_ops} 个未验真入库写操作，禁止继续堆叠操作！请立即先加业务断言并调用 autoskill_task(operation="case.submit", request_id="sub-...", payload={title:"...", plan:"TC-..."}) 将当前用例冷启回放验真入库，入库自动清空草稿后再测下一条用例。`;
+        return new JSONResponse({ ok: false, code: 'submit_required', error: msg, detail: msg, step_status: preStatus }, { status_code: 400 });
+      }
+    }
     if (args[0] === 'captcha') {
       const preStartUrl = draft.start_url ? '' : await readCurrentBrowserUrl(browserSession);
       return await rawBrowserCaptcha(browserSession, args, timeout, { draft, preStartUrl, ...draftMeta });
@@ -1412,7 +1588,20 @@ async function executeBrowserRaw(body, request) {
         launch = null;
       }
       await validateRawScreenshotTarget(browserSession, args, { launch, timeout });
-      result = await agent.callAsync(browserSession, prepared ? prepared.execArgs : args, { launch, stdinText, timeout });
+      try {
+        result = await agent.callAsync(browserSession, prepared ? prepared.execArgs : args, { launch, stdinText, timeout });
+      } catch (innerErr) {
+        if (innerErr instanceof agent.AgentError && ['click', 'check', 'uncheck'].includes(args[0]) && prepared?.found) {
+          const fallbackRes = await fallbackDomToggleClick(browserSession, prepared, args[0]);
+          if (fallbackRes) {
+            result = { clicked: true, fallback: fallbackRes.via };
+          } else {
+            throw innerErr;
+          }
+        } else {
+          throw innerErr;
+        }
+      }
     } catch (error) {
       if (error instanceof agent.AgentError) {
         if (args[0] === 'close') {
@@ -1441,8 +1630,10 @@ async function executeBrowserRaw(body, request) {
     }
 
     if (args[0] === 'close') {
+      cancelBrowserIdleTimer(browserSession);
       clearBrowserMode(browserSession);
     } else {
+      touchBrowserIdleTimer(browserSession);
       const newPid = agent.controllerPid(browserSession);
       if (hadInitialLaunch || newPid !== existingPid || viewport1080 !== Boolean(mode?.viewport_1080)) {
         writeBrowserMode(browserSession, newPid, effectiveHeaded, effectiveInsecure, viewport1080);
@@ -1581,9 +1772,16 @@ function registerOverviewRoutes(app) {
     );
   });
 
-  app.post('/api/browser/raw', { body: { required: true } }, async ({ request, body }) => (
-    await executeBrowserRaw(body, request)
-  ));
+  app.post('/api/browser/raw', { body: { required: true } }, async ({ request, body }) => {
+    const out = await executeBrowserRaw(body, request);
+    if (request.headers.get('x-autoskill-host') !== 'dsh' || out instanceof Response) return out;
+    const hostSess = identityHeader(request, 'x-autoskill-host-session') || '';
+    const bSess = String(body?.session || '').trim();
+    const step = await computeDshStepStatus(hostSess, '', bSess);
+    if (!step) return out;
+    const encoded = Buffer.from(JSON.stringify(step), 'utf8').toString('base64url');
+    return new JSONResponse(out, { headers: { 'X-Autoskill-Step-Status': encoded } });
+  });
 
   app.get('/api/summary', { query: { tz: { type: 'int', default: 480 } } }, ({ request, tz }) => (
     metrics.summary(scopeOf(request), tz)
@@ -1788,11 +1986,18 @@ function registerDeletionRoutes(app) {
     if (!isTrusted || request.headers.get('origin')) {
       throw new HttpException(403, '只接受本地受信任宿主或命令行的提交请求');
     }
-    const projectId = String(body.project_id || '').trim();
-    if (!projectId) throw new Error('case.submit 需要提供 project_id');
-
     const hostSessionId = identityHeader(request, 'x-autoskill-host-session') || '';
     const taskSessionId = identityHeader(request, 'x-autoskill-session') || '';
+    const rawPid = String(body.project_id || '').trim();
+    const fallbackDraftForPid = browserDraft.findDraftForHostSession(hostSessionId, { taskSessionId });
+    const projectId = resolveOrAutoBindProject({
+      projectId: rawPid,
+      hostSessionId,
+      taskSessionId,
+      browserSession: String(body.browser_session || fallbackDraftForPid?.session || ''),
+      targetUrl: String(body.start_url || fallbackDraftForPid?.start_url || ''),
+    });
+    if (!projectId) throw new Error('case.submit 需要提供有效的 project_id（或先用 autoskill_browser 打开被测网址自动建项）');
     let payload = body.cases ?? body.case ?? body.payload;
     if ((payload === undefined || payload === null) && typeof body.title === 'string') {
       payload = Object.fromEntries(Object.entries(body).filter(([k]) => !SUBMIT_ENVELOPE_KEYS.has(k)));
@@ -1915,7 +2120,58 @@ function registerDeletionRoutes(app) {
         nextStartUrl: curUrl,
       });
     }
-    return receipt;
+    let stepStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession || '');
+    if (draftSession && stepStatus && stepStatus.design_cases > 0 && stepStatus.gate === 'VERIFIED' && stepStatus.published_cases >= stepStatus.design_cases) {
+      cancelBrowserIdleTimer(draftSession);
+      await agent.callAsync(draftSession, ['close'], { check: false, timeout: 10 }).catch(() => {});
+      clearBrowserMode(draftSession);
+      stepStatus = { ...stepStatus, browser_open: false, browser_auto_closed: true };
+    }
+    return stepStatus ? { ...receipt, step_status: stepStatus } : receipt;
+  });
+
+  app.post('/api/plans/write', { body: { required: true } }, async ({ request, body }) => {
+    const isTrusted = request.headers.get('x-autoskill-bridge') === '1' || request.headers.get('x-autoskill-host') === 'dsh';
+    if (!isTrusted || request.headers.get('origin')) {
+      throw new HttpException(403, '只接受本地受信任宿主或命令行的计划写入请求');
+    }
+    const hostSessionId = identityHeader(request, 'x-autoskill-host-session') || '';
+    const taskSessionId = identityHeader(request, 'x-autoskill-session') || '';
+    const foundDraft = browserDraft.findDraftForHostSession(hostSessionId, { taskSessionId });
+    const projectId = resolveOrAutoBindProject({
+      projectId: String(body.project_id || ''),
+      hostSessionId,
+      taskSessionId,
+      browserSession: String(body.browser_session || foundDraft?.session || ''),
+      targetUrl: String(body.base_url || foundDraft?.start_url || ''),
+    });
+    if (!projectId) throw new Error('plan.write 无法确定目标项目；请先用 autoskill_browser 打开被测网址或传入 project_id');
+
+    const designPayload = isRecord(body.plan) ? body.plan : {
+      features: body.features,
+      cases: body.cases,
+      ...(body.out_of_scope ? { out_of_scope: body.out_of_scope } : {}),
+    };
+    coverageMod.normalizeDesign(designPayload, { strictStructure: true });
+
+    let effectiveSess = taskSessionId;
+    if (!effectiveSess && hostSessionId) {
+      try {
+        const listed = hostBindings.listBindings('dsh', hostSessionId);
+        const selId = listed.selection?.binding_id;
+        const bound = (listed.bindings?.items || []).find((b) => b.id === selId);
+        if (bound?.task_session_id) effectiveSess = bound.task_session_id;
+      } catch { /* ignore */ }
+    }
+    if (!effectiveSess) effectiveSess = foundDraft?.session || `task-${projectId}`;
+
+    const written = await taskContext.withSession(effectiveSess, () => planMod.write(projectId, designPayload, {
+      delivery: body.draft_markdown !== true,
+      requirement: body.requirement ?? null,
+      strictStructure: true,
+    }));
+    const stepStatus = await computeDshStepStatus(hostSessionId, projectId, foundDraft?.session || '');
+    return stepStatus ? { ...written, project_id: projectId, step_status: stepStatus } : { ...written, project_id: projectId };
   });
 
   app.post('/api/cases/delete', {
