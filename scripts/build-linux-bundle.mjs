@@ -2,6 +2,7 @@
 import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { computeDepsLockDigest } from '../skills/autoskill/app/autoskill/patch-update.mjs';
 import * as common from './build-windows-bundle.mjs';
 import { extractTarGz, isInside, ROOT } from './offline-assets.mjs';
 
@@ -103,6 +104,7 @@ export function build(assets, output, arch) {
     autoskill: config.version,
     node: recorded.node_version,
     package_lock_sha256: recorded.package_lock_sha256,
+    deps_lock_sha256: computeDepsLockDigest(readFileSync(join(common.ROOT, 'package-lock.json'))),
     chrome_for_testing: recorded.chrome_version,
     agent_browser: recorded.agent_browser_version,
     packages,

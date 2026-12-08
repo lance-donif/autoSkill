@@ -139,3 +139,94 @@ test('HTTP /api/system/patch-status returns current status and UI pages/data.js 
     await teardown();
   }
 });
+
+test('version-only bumps in package-lock.json upgrade cleanly on v3.3.3/v3.3.4 installs without triggering false package-lock mismatch', () => {
+  const temp = mkdtempSync(join(tmpdir(), 'autoskill-incr-ver-'));
+  try {
+    const lockV333 = JSON.stringify({
+      name: 'dsh-plugin-autoskill',
+      version: '3.3.3',
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'dsh-plugin-autoskill', version: '3.3.3', dependencies: { ajv: '8.20.0' } },
+        'node_modules/ajv': { version: '8.20.0' },
+      },
+    });
+    const lockV335SameDeps = JSON.stringify({
+      name: 'dsh-plugin-autoskill',
+      version: '3.3.5',
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'dsh-plugin-autoskill', version: '3.3.5', dependencies: { ajv: '8.20.0' } },
+        'node_modules/ajv': { version: '8.20.0' },
+      },
+    });
+    const lockV336ChangedDeps = JSON.stringify({
+      name: 'dsh-plugin-autoskill',
+      version: '3.3.6',
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'dsh-plugin-autoskill', version: '3.3.6', dependencies: { ajv: '8.21.0' } },
+        'node_modules/ajv': { version: '8.21.0' },
+      },
+    });
+
+    assert.equal(
+      patchUpdate.computeDepsLockDigest(lockV333),
+      patchUpdate.computeDepsLockDigest(lockV335SameDeps),
+      'root package version bump must keep identical deps_lock_sha256',
+    );
+    assert.notEqual(
+      patchUpdate.computeDepsLockDigest(lockV335SameDeps),
+      patchUpdate.computeDepsLockDigest(lockV336ChangedDeps),
+      'real npm dependency bump must change deps_lock_sha256',
+    );
+
+    const zipPath = join(temp, INCREMENTAL_FILENAME);
+    const built = buildIncrementalZip(zipPath);
+    assert.equal(built.package_lock_sha256, null, 'legacy package_lock_sha256 must be null for v3.3.3 backward compatibility');
+    assert.ok(built.deps_lock_sha256 && built.raw_package_lock_sha256);
+
+    // Simulate an already-installed v3.3.3 bundle whose offline-manifest.json has v3.3.3 raw lock hash
+    const installDir = join(temp, 'v333-bundle');
+    mkdirSync(join(installDir, 'autoskill', 'vendor'), { recursive: true });
+    mkdirSync(join(installDir, 'plugin'), { recursive: true });
+    writeFileSync(join(installDir, 'autoskill', 'SKILL.md'), 'v3.3.3');
+    writeFileSync(
+      join(installDir, 'autoskill', 'offline-manifest.json'),
+      JSON.stringify({ autoskill: '3.3.3', package_lock_sha256: 'v333-old-raw-lock-sha256' }, null, 2),
+    );
+    writeFileSync(join(installDir, 'package.json'), JSON.stringify({ version: '3.3.3' }));
+
+    const receipt = patchUpdate.applyPatchZip(zipPath, { skillDir: join(installDir, 'autoskill') });
+    assert.equal(receipt.status, 'applied');
+    assert.equal(receipt.version, built.version);
+
+    const updatedOffline = JSON.parse(readFileSync(join(installDir, 'autoskill', 'offline-manifest.json'), 'utf8'));
+    assert.equal(updatedOffline.deps_lock_sha256, built.deps_lock_sha256);
+    assert.equal(updatedOffline.package_lock_sha256, built.raw_package_lock_sha256);
+
+    // Now simulate a future incremental zip that actually changed npm dependencies -> must reject!
+    const changedDepsZip = join(temp, 'changed-deps.zip');
+    writeFileSync(changedDepsZip, packZip([
+      { name: 'autoskill/SKILL.md', data: Buffer.from('v3.3.9') },
+      {
+        name: 'patch-manifest.json',
+        data: Buffer.from(JSON.stringify({
+          format: 1,
+          kind: 'autoskill-incremental',
+          version: '3.3.9',
+          package_lock_sha256: null,
+          deps_lock_sha256: patchUpdate.computeDepsLockDigest(lockV336ChangedDeps),
+          files: { 'autoskill/SKILL.md': sha256(Buffer.from('v3.3.9')) },
+        })),
+      },
+    ]));
+    assert.throws(
+      () => patchUpdate.applyPatchZip(changedDepsZip, { skillDir: join(installDir, 'autoskill') }),
+      /完整离线安装包/,
+    );
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});

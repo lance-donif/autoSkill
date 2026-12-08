@@ -367,7 +367,7 @@ export class HostService {
       if (error.code === 'ABORTED' || error?.code === 'assertion_failed' || error?.code === 'stale_ref') throw error;
       const signature = hash([body.args[0], error.code, error.message]);
       if (this.browserFailures.get(key) === signature) {
-        error.message += '\n同一会话连续两次遇到此错误：停止原样重试。保留浏览器，先用 snapshot -i/-c 核对页面、弹窗与登录权限；验证码超时应排查本地识别服务，不改用截图、read_image 或 Base64 搬图。无法恢复则记录阻塞，继续不依赖它的功能。';
+        error.message += '\n同一会话连续两次遇到此错误：停止原样重试。保留浏览器，先用 snapshot -i/-c 核对页面、弹窗与登录权限；验证码超时应排查本地识别服务，不改用截图、图片读取工具或 Base64 搬图。无法恢复则记录阻塞，继续不依赖它的功能。';
       }
       capMap(this.browserFailures, key, signature);
       throw error;

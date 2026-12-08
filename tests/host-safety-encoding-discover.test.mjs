@@ -199,3 +199,67 @@ test('Hard Gate: autoskill_task exposes native plan.write operation and formats 
   assert.match(step1Rendered[0].text, /\[步骤状态\] 项目:proj-demo-local \| Excel计划:0条 \| 用例库:0条 \| 未入库写操作:0 \| 浏览器:开启/);
   assert.match(step1Rendered[0].text, /plan\.write/);
 });
+
+function isLosslessDshJson(value) {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return true;
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (typeof value !== 'object') return false;
+  if (Array.isArray(value)) return value.every((item) => isLosslessDshJson(item));
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return false;
+  const keys = Reflect.ownKeys(value);
+  if (keys.some((k) => typeof k !== 'string' || !Object.prototype.propertyIsEnumerable.call(value, k))) return false;
+  return keys.every((k) => isLosslessDshJson(value[k]));
+}
+
+test('P0 DSH Lossless JSON & Pure-Text Contract: autoskill_browser returns strictly enumerable JSON and preserves [步骤状态] across detached DSH clone without priming read_image', async () => {
+  const stepHeaderPayload = Buffer.from(JSON.stringify({
+    project_id: 'proj-dsh-lossless',
+    design_cases: 0,
+    executed_cases: 0,
+    published_cases: 0,
+    unverified_writes: 0,
+    gate: 'READ_ONLY',
+    browser_open: true,
+  }), 'utf8').toString('base64url');
+
+  const service = new HostService(
+    { origin: 'http://127.0.0.1:8787', workspace: tmpdir() },
+    {
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'x-autoskill-step-status': stepHeaderPayload }),
+        text: async () => JSON.stringify({ ok: true, data: { url: 'http://127.0.0.1:8787/login' } }),
+      }),
+    },
+  );
+  const defs = toolDefinitions(service);
+  const browserTool = defs.find((d) => d.name === 'autoskill_browser');
+  const dshArgs = { args: ['open', 'http://127.0.0.1:8787/login'] };
+  const candidate = await browserTool.execute(dshArgs, {
+    agent: { session: { id: 'dsh-lossless-sess' } },
+    signal: new AbortController().signal,
+  });
+
+  // 1. Must satisfy DSH @deepseek-ai/dsh-util-values snapshotJsonValue (Reflect.ownKeys enumerable-only)
+  assert.equal(isLosslessDshJson(candidate), true, 'autoskill_browser output must have zero non-enumerable or symbol keys');
+  assert.deepEqual(Reflect.ownKeys(candidate), ['ok', 'data']);
+
+  // 2. Simulate DSH ToolExecutionPipeline: detach + deepFreeze candidate, then call render(exec.arguments, detachedValue)
+  const detachedFrozen = Object.freeze(JSON.parse(JSON.stringify(candidate)));
+  const renderedInDsh = browserTool.output.render(dshArgs, detachedFrozen);
+  assert.match(renderedInDsh[0].text, /\[步骤状态\] 项目:proj-dsh-lossless \| Excel计划:0条/);
+
+  // 3. Also support direct unit-test style render({}, candidate)
+  const renderedDirect = browserTool.output.render({}, candidate);
+  assert.match(renderedDirect[0].text, /\[步骤状态\] 项目:proj-dsh-lossless/);
+
+  // 4. Zero read_image priming in tool definitions or host guidance for non-vision models
+  const { bundledSkills } = await import('../plugin/index.mjs');
+  const [skill] = await bundledSkills();
+  assert.equal(skill.content.includes('read_image'), false, 'skill/hostGuidance must not prime read_image token on non-vision models');
+  for (const def of defs) {
+    assert.equal(JSON.stringify(def).includes('read_image'), false, `${def.name} schema/description must not prime read_image`);
+  }
+});

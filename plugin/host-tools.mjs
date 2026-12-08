@@ -20,9 +20,20 @@ function capToolText(raw) {
   return raw.slice(0, MAX_TOOL_TEXT_CHARS) + '\n[已截断：响应超过 120KB，避免撑爆对话上下文与内存]';
 }
 
-function formatStepStatusBar(value) {
+function nextActionHint(st, sum, design, published, executed, writes) {
+  if (st?.required_next) return st.required_next;
+  if (st?.unplanned_route) {
+    return `检测到进入新子页(${st.unplanned_route})：仅针对当前目标功能的纵向子页(配置页/详情页/发布页)，禁止直接退回列表！请先调 ["discover"] 扫全本页控件，再调 autoskill_task(operation="plan.append") 追加本页用例并继续往下测完闭环（严禁横向漫游其他无关一级菜单页面）`;
+  }
+  if (design === 0) return '先探页(snapshot -c/discover)，随后必须调 autoskill_task(operation="plan.write") 生成14列Excel计划表';
+  if (writes > 0) return '完成当前用例断言后立即调 autoskill_task(operation="case.submit") 冷启验真入库';
+  const hasRemaining = executed < design || published < design || sum.gate === 'PENDING_VERIFY';
+  return hasRemaining ? '继续执行未测计划用例并逐条 case.submit 入库' : '全部已验真入库，核对报告交付；未要求清理时禁止删除已测数据';
+}
+
+function formatStepStatusBar(value, extraStepStatus = null) {
   if (!value || typeof value !== 'object') return '';
-  const st = value._step_status ?? value.step_status ?? value.data?.step_status ?? null;
+  const st = extraStepStatus ?? value._step_status ?? value.step_status ?? value.data?.step_status ?? null;
   const sum = st || value.data?.summary || value.summary || null;
   if (!sum || typeof sum !== 'object') return '';
   const proj = st?.project_id ?? value.identity?.project_id ?? value.data?.binding?.project_id ?? '未绑定';
@@ -31,19 +42,13 @@ function formatStepStatusBar(value) {
   const published = Number(sum.published_cases ?? 0);
   const writes = Number(sum.unverified_writes ?? value.draft_steps ?? 0);
   const browserOpen = st?.browser_open !== undefined ? (st.browser_open ? '开启' : '已关闭') : '就绪';
-  const hasRemainingPlanCases = executed < design || published < design || sum.gate === 'PENDING_VERIFY';
-  const nextReq = st?.required_next
-    || (st?.unplanned_route
-      ? `检测到进入新子页(${st.unplanned_route})：仅针对当前目标功能的纵向子页(配置页/详情页/发布页)，禁止直接退回列表！请先调 ["discover"] 扫全本页控件，再调 autoskill_task(operation="plan.append") 追加本页用例并继续往下测完闭环（严禁横向漫游其他无关一级菜单页面）`
-      : (design === 0 ? '先探页(snapshot -c/discover)，随后必须调 autoskill_task(operation="plan.write") 生成14列Excel计划表'
-        : (writes > 0 ? '完成当前用例断言后立即调 autoskill_task(operation="case.submit") 冷启验真入库'
-          : (hasRemainingPlanCases ? '继续执行未测计划用例并逐条 case.submit 入库' : '全部已验真入库，核对报告交付；未要求清理时禁止删除已测数据'))));
+  const nextReq = nextActionHint(st, sum, design, published, executed, writes);
   return `\n[步骤状态] 项目:${proj} | Excel计划:${design}条 | 用例库:${published}条 | 未入库写操作:${writes} | 浏览器:${browserOpen} | 下一步:${nextReq}`;
 }
 
-function renderWithGate(value) {
+function renderWithGate(value, extraStepStatus = null) {
   const base = capToolText(typeof value === 'string' ? value : JSON.stringify(value));
-  const statusBar = formatStepStatusBar(value);
+  const statusBar = formatStepStatusBar(value, extraStepStatus);
   const src = gateSource(value);
   if (src?.can_stop === false) {
     return [{ type: 'text', text: base + statusBar + '\n[未完成门禁] 存在未验真写操作或未闭环用例，禁止早停；请调用 autoskill_task(operation="case.submit") 冷启回放验真。' }];
@@ -54,18 +59,37 @@ function renderWithGate(value) {
   return [{ type: 'text', text: base + statusBar }];
 }
 
-const output = {
-  schema: { type: 'object', properties: { version: { type: 'integer' }, request_state: { type: 'string' },
-    operation: { type: 'string' }, identity: { type: 'object' } }, required: ['version', 'request_state', 'operation', 'identity'], additionalProperties: true },
-  render: (_args, value) => renderWithGate(value),
-  presentationMeta: (_args, value) => ({ autoskill: { version: 1, ...value.identity, operation: value.operation,
-    request_id: value.request_id, request_state: value.request_state } }),
-};
-const browserOutput = {
-  schema: { type: 'object', properties: { ok: { type: 'boolean' }, data: {} }, required: ['ok'], additionalProperties: true },
-  render: (_args, value) => renderWithGate(value),
-  presentationMeta: (args) => ({ autoskill: { version: 1, operation: 'browser.' + (args?.args?.[0] ?? 'raw') } }),
-};
+function rememberStepStatus(args, rawRes, cleanRes, byArgs, byResult) {
+  const rawStep = rawRes?._step_status;
+  if (!rawStep || typeof rawStep !== 'object') return;
+  const cleanStep = canonical(rawStep);
+  if (args && typeof args === 'object') byArgs.set(args, cleanStep);
+  if (cleanRes && typeof cleanRes === 'object') byResult.set(cleanRes, cleanStep);
+}
+
+function lookupStepStatus(args, value, byArgs, byResult) {
+  if (args && typeof args === 'object' && byArgs.has(args)) return byArgs.get(args);
+  if (value && typeof value === 'object' && byResult.has(value)) return byResult.get(value);
+  return null;
+}
+
+function createTaskOutput(byArgs, byResult) {
+  return {
+    schema: { type: 'object', properties: { version: { type: 'integer' }, request_state: { type: 'string' },
+      operation: { type: 'string' }, identity: { type: 'object' } }, required: ['version', 'request_state', 'operation', 'identity'], additionalProperties: true },
+    render: (args, value) => renderWithGate(value, lookupStepStatus(args, value, byArgs, byResult)),
+    presentationMeta: (_args, value) => ({ autoskill: { version: 1, ...value.identity, operation: value.operation,
+      request_id: value.request_id, request_state: value.request_state } }),
+  };
+}
+
+function createBrowserOutput(byArgs, byResult) {
+  return {
+    schema: { type: 'object', properties: { ok: { type: 'boolean' }, data: {} }, required: ['ok'], additionalProperties: true },
+    render: (args, value) => renderWithGate(value, lookupStepStatus(args, value, byArgs, byResult)),
+    presentationMeta: (args) => ({ autoskill: { version: 1, operation: 'browser.' + (args?.args?.[0] ?? 'raw') } }),
+  };
+}
 
 function validate(args, field, values, keys) {
   object(args);
@@ -102,6 +126,10 @@ function cancellationContent(exec, result, observed) {
 
 export function toolDefinitions(service) {
   const observed = new WeakMap();
+  const stepStatusByArgs = new WeakMap();
+  const stepStatusByResult = new WeakMap();
+  const output = createTaskOutput(stepStatusByArgs, stepStatusByResult);
+  const browserOutput = createBrowserOutput(stepStatusByArgs, stepStatusByResult);
   return [{
     name: 'autoskill_read',
     description: '只读查询 context/run/report/operation；report 核验文件（delivery=initial 初版，默认终交三件套）供 present 交付。',
@@ -112,7 +140,10 @@ export function toolDefinitions(service) {
     async execute(args, exec) {
       validate(args, 'resource', READ_RESOURCES, ['resource', 'binding_id', 'query']);
       hostSessionId(exec.agent);
-      return canonical(await service.read(exec.agent, args, exec.signal));
+      const rawRes = await service.read(exec.agent, args, exec.signal);
+      const cleanRes = canonical(rawRes);
+      rememberStepStatus(args, rawRes, cleanRes, stepStatusByArgs, stepStatusByResult);
+      return cleanRes;
     },
     isConcurrencySafe: (args) => args?.resource === 'context',
     presentCall: (args) => presentation(args),
@@ -126,7 +157,9 @@ export function toolDefinitions(service) {
     async execute(args, exec) {
       validate(args, 'operation', TASK_OPERATIONS, ['operation', 'binding_id', 'request_id', 'payload']);
       hostSessionId(exec.agent);
-      const result = canonical(await service.task(exec.agent, args, exec.signal));
+      const rawRes = await service.task(exec.agent, args, exec.signal);
+      const result = canonical(rawRes);
+      rememberStepStatus(args, rawRes, result, stepStatusByArgs, stepStatusByResult);
       observed.set(exec, result);
       return result;
     },
@@ -139,12 +172,12 @@ export function toolDefinitions(service) {
     presentResult: (args, result) => presentation(args, result),
   }, {
     name: 'autoskill_browser',
-    description: '探页并记草稿（验真入库调 case.submit）：open/snapshot -c|-i/discover/hover/click/fill/press/wait/eval/close；断言 ["assert","contains","@e8","预期"] 或 ["assert","url_contains","/p"]，验证码 ["captcha","auto","@e14"]，跨源 ["auth-transfer","<URL>"]。',
+    description: 'DSH 原生纯文本探页、快速登录与记草稿（首步直接 ["open","<目标或登录URL>"] 自动匹配/建项目，紧接 ["snapshot","-i"] 填表登录，无需查跑本地 CLI）：支持 open/snapshot -c|-i/discover/hover/click/fill/press/wait/eval/close；断言 ["assert","contains","@e8","预期"] 或 ["assert","url_contains","/p"]，验证码 ["captcha","auto","@e14"] 本地识别，跨源 ["auth-transfer","<URL>"]。',
     parameters: {
       type: 'object',
       properties: {
         session: { type: 'string', description: '省略时复用当前会话浏览器。' },
-        args: { type: 'array', items: { type: 'string' }, description: '命令数组如 ["snapshot","-c"] 或 ["discover"]；禁 evaluate 与 screenshot+read_image。' },
+        args: { type: 'array', items: { type: 'string' }, description: '命令数组：首步 ["open","<URL>"]，登录与探页用 ["snapshot","-i"] / ["snapshot","-c"] / ["discover"]（全程纯文本零图片，禁 evaluate 与截图）。' },
         stdin: { type: 'string', description: 'eval --stdin 的完整 JS 表达式。' },
         headed: { type: 'boolean', description: '首次启动显隐，日常省略。' },
         timeout: { type: 'number' },
@@ -164,10 +197,9 @@ export function toolDefinitions(service) {
       }
       hostSessionId(exec.agent);
       const rawRes = await service.browser(exec.agent, args, exec.signal);
+      // DSH snapshotJsonValue enforces Reflect.ownKeys enumerable-only lossless JSON; never attach non-enumerable properties to cleanRes.
       const cleanRes = canonical(rawRes);
-      if (rawRes?._step_status && cleanRes && typeof cleanRes === 'object') {
-        Object.defineProperty(cleanRes, '_step_status', { value: rawRes._step_status, enumerable: false, configurable: true });
-      }
+      rememberStepStatus(args, rawRes, cleanRes, stepStatusByArgs, stepStatusByResult);
       return cleanRes;
     },
     presentCall: (args) => browserPresentation(args),

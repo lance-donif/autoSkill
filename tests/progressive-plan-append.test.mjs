@@ -792,9 +792,10 @@ test('2. E2E progressive multi-page flow: page 1 plan.write + case.submit TC-001
   const bridgeRawBody = await bridgeRawRes.json();
   assert.deepEqual(Object.keys(bridgeRawBody), ['ok', 'data']);
 
-  const navConfigVal = await tools.autoskill_browser.execute({ args: ['open', `${siteOrigin}/config`] }, execCtx());
-  assert.equal(navConfigVal._step_status?.unplanned_route, '/config');
-  const navRendered = tools.autoskill_browser.output.render({ args: ['open', `${siteOrigin}/config`] }, navConfigVal)[0].text;
+  const navArgs = { args: ['open', `${siteOrigin}/config`] };
+  const navConfigVal = await tools.autoskill_browser.execute(navArgs, execCtx());
+  assert.ok(Reflect.ownKeys(navConfigVal).every((k) => typeof k === 'string' && Object.prototype.propertyIsEnumerable.call(navConfigVal, k)));
+  const navRendered = tools.autoskill_browser.output.render(navArgs, Object.freeze(JSON.parse(JSON.stringify(navConfigVal))))[0].text;
   assert.match(navRendered, /检测到进入新子页\(\/config\)/);
   assert.match(navRendered, /\["discover"\]/);
   assert.match(navRendered, /plan\.append/);
@@ -802,8 +803,10 @@ test('2. E2E progressive multi-page flow: page 1 plan.write + case.submit TC-001
   assert.match(navRendered, /严禁横向漫游/);
 
   // Snapshot /config to collect its live controls.
-  const snapConfigVal = await tools.autoskill_browser.execute({ args: ['snapshot', '-i'] }, execCtx());
-  assert.equal(snapConfigVal._step_status?.unplanned_route, '/config');
+  const snapArgs = { args: ['snapshot', '-i'] };
+  const snapConfigVal = await tools.autoskill_browser.execute(snapArgs, execCtx());
+  const snapRendered = tools.autoskill_browser.output.render(snapArgs, Object.freeze(JSON.parse(JSON.stringify(snapConfigVal))))[0].text;
+  assert.match(snapRendered, /检测到进入新子页\(\/config\)/);
 
   // Step 3: Call native autoskill_task(operation="plan.append") to append config-page feature F02 and TC-002, TC-003!
   const appendRes = await tools.autoskill_task.execute({

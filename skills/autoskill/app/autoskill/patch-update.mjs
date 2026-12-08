@@ -28,6 +28,20 @@ function sha256Bytes(buf) {
   return createHash('sha256').update(buf).digest('hex');
 }
 
+// Compute a version-independent SHA-256 of the locked npm dependency tree (ignoring root package version bumps).
+export function computeDepsLockDigest(lockRaw) {
+  const text = Buffer.isBuffer(lockRaw) ? lockRaw.toString('utf8') : String(lockRaw || '');
+  const parsed = JSON.parse(text);
+  const normalized = { ...parsed, version: '0.0.0' };
+  if (isRecord(normalized.packages) && isRecord(normalized.packages[''])) {
+    normalized.packages = {
+      ...normalized.packages,
+      '': { ...normalized.packages[''], version: '0.0.0' },
+    };
+  }
+  return sha256Bytes(Buffer.from(JSON.stringify(normalized), 'utf8'));
+}
+
 export function isAllowedPatchMember(name) {
   if (typeof name !== 'string' || !name || name.startsWith('/') || name.includes('\\') || name.includes('..')) {
     return false;
@@ -84,20 +98,28 @@ export function readCurrentStatus(skillDir = paths.SKILL) {
     } catch { /* ignore */ }
   }
   let packageLockSha256 = null;
+  let depsLockSha256 = null;
   const offlineManifestPath = join(layout.skillDir, 'offline-manifest.json');
   const lockPath = join(layout.root, 'package-lock.json');
   if (isFile(offlineManifestPath)) {
     try {
-      packageLockSha256 = JSON.parse(readFileSync(offlineManifestPath, 'utf8')).package_lock_sha256 || null;
+      const offlineObj = JSON.parse(readFileSync(offlineManifestPath, 'utf8'));
+      packageLockSha256 = offlineObj.package_lock_sha256 || null;
+      depsLockSha256 = offlineObj.deps_lock_sha256 || null;
     } catch { /* ignore */ }
   } else if (isFile(lockPath)) {
-    packageLockSha256 = sha256Bytes(readFileSync(lockPath));
+    const lockRaw = readFileSync(lockPath);
+    packageLockSha256 = sha256Bytes(lockRaw);
+    try {
+      depsLockSha256 = computeDepsLockDigest(lockRaw);
+    } catch { /* ignore */ }
   }
   return {
     install_kind: layout.kind,
     install_root: layout.root,
     current_version: version,
     package_lock_sha256: packageLockSha256,
+    deps_lock_sha256: depsLockSha256,
   };
 }
 
@@ -136,6 +158,13 @@ export function applyPatchZip(zipFilePath, { skillDir = paths.SKILL } = {}) {
       && current.package_lock_sha256 !== patchManifest.package_lock_sha256
     ) {
       throw new Error('该增量包更新了底层原生依赖（package-lock 不匹配），请下载对应平台的完整离线安装包进行升级');
+    }
+    if (
+      current.deps_lock_sha256
+      && patchManifest.deps_lock_sha256
+      && current.deps_lock_sha256 !== patchManifest.deps_lock_sha256
+    ) {
+      throw new Error('该增量包更新了底层原生依赖（deps-lock 不匹配），请下载对应平台的完整离线安装包进行升级');
     }
 
     const expectedEntries = Object.entries(patchManifest.files);
@@ -183,6 +212,12 @@ export function applyPatchZip(zipFilePath, { skillDir = paths.SKILL } = {}) {
       try {
         const offlineObj = JSON.parse(readFileSync(offlineManifestPath, 'utf8'));
         offlineObj.autoskill = patchManifest.version;
+        if (patchManifest.raw_package_lock_sha256) {
+          offlineObj.package_lock_sha256 = patchManifest.raw_package_lock_sha256;
+        }
+        if (patchManifest.deps_lock_sha256) {
+          offlineObj.deps_lock_sha256 = patchManifest.deps_lock_sha256;
+        }
         offlineRaw = Buffer.from(`${JSON.stringify(offlineObj, null, 2)}\n`, 'utf8');
         writeAtomic(offlineManifestPath, offlineRaw);
       } catch { /* ignore */ }

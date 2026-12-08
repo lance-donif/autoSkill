@@ -14,6 +14,7 @@ import {
 } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { computeDepsLockDigest } from '../skills/autoskill/app/autoskill/patch-update.mjs';
 import { openZip, packZip } from '../skills/autoskill/app/autoskill/zip.mjs';
 import { extractTarGz, isInside, readTarGzEntries, ROOT, sha256, sha256Bytes } from './offline-assets.mjs';
 
@@ -431,6 +432,7 @@ export function build(assets, output) {
     autoskill: pkgJson.version,
     node: recorded.node_version,
     package_lock_sha256: recorded.package_lock_sha256,
+    deps_lock_sha256: computeDepsLockDigest(readFileSync(join(ROOT, 'package-lock.json'))),
     chrome_for_testing: recorded.chrome_version,
     agent_browser: recorded.agent_browser_version,
     packages,
