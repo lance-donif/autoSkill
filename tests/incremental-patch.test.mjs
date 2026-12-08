@@ -206,6 +206,35 @@ test('version-only bumps in package-lock.json upgrade cleanly on v3.3.3/v3.3.4 i
     assert.equal(updatedOffline.deps_lock_sha256, built.deps_lock_sha256);
     assert.equal(updatedOffline.package_lock_sha256, built.raw_package_lock_sha256);
 
+    // Also verify a legacy v3.3.3 install (whose offline-manifest.json lacks deps_lock_sha256) REJECTS a patch whose deps diverged from V333_BASELINE_DEPS_LOCK_SHA256!
+    const legacyNoDepsDir = join(temp, 'v333-no-deps-field');
+    mkdirSync(join(legacyNoDepsDir, 'autoskill', 'vendor'), { recursive: true });
+    writeFileSync(join(legacyNoDepsDir, 'autoskill', 'SKILL.md'), 'v3.3.3');
+    writeFileSync(
+      join(legacyNoDepsDir, 'autoskill', 'offline-manifest.json'),
+      JSON.stringify({ autoskill: '3.3.3', package_lock_sha256: 'v333-old-raw-lock' }, null, 2),
+    );
+    writeFileSync(join(legacyNoDepsDir, 'package.json'), JSON.stringify({ version: '3.3.3' }));
+    const divergedZip = join(temp, 'diverged-on-legacy.zip');
+    writeFileSync(divergedZip, packZip([
+      { name: 'autoskill/SKILL.md', data: Buffer.from('v3.4.0') },
+      {
+        name: 'patch-manifest.json',
+        data: Buffer.from(JSON.stringify({
+          format: 1,
+          kind: 'autoskill-incremental',
+          version: '3.4.0',
+          package_lock_sha256: null,
+          deps_lock_sha256: patchUpdate.computeDepsLockDigest(lockV336ChangedDeps),
+          files: { 'autoskill/SKILL.md': sha256(Buffer.from('v3.4.0')) },
+        })),
+      },
+    ]));
+    assert.throws(
+      () => patchUpdate.applyPatchZip(divergedZip, { skillDir: join(legacyNoDepsDir, 'autoskill') }),
+      /完整离线安装包/,
+    );
+
     // Now simulate a future incremental zip that actually changed npm dependencies -> must reject!
     const changedDepsZip = join(temp, 'changed-deps.zip');
     writeFileSync(changedDepsZip, packZip([

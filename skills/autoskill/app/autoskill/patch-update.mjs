@@ -6,6 +6,9 @@ import { isFile, isInside, isRecord } from './files.mjs';
 import * as paths from './paths.mjs';
 import { openZip } from './zip.mjs';
 
+// Baseline deps_lock_sha256 shared across v3.3.0..v3.3.7 (identical npm dependency tree).
+export const V333_BASELINE_DEPS_LOCK_SHA256 = '5d0da4fea18940f752fa136c8afa4b1a2bfd9a0c0e0a6cd038cc7504c5f7361d';
+
 const ALLOWED_PATCH_PREFIXES = [
   'plugin/',
   'autoskill/app/',
@@ -40,6 +43,15 @@ export function computeDepsLockDigest(lockRaw) {
     };
   }
   return sha256Bytes(Buffer.from(JSON.stringify(normalized), 'utf8'));
+}
+
+export function computePkgDepsDigest(dependencies) {
+  if (!isRecord(dependencies)) return null;
+  const sorted = Object.keys(dependencies)
+    .sort()
+    .map((k) => [k, String(dependencies[k])]);
+  if (!sorted.length) return null;
+  return sha256Bytes(Buffer.from(JSON.stringify(sorted), 'utf8'));
 }
 
 export function isAllowedPatchMember(name) {
@@ -91,10 +103,13 @@ function writeAtomic(targetPath, data) {
 export function readCurrentStatus(skillDir = paths.SKILL) {
   const layout = detectProgramRoot(skillDir);
   let version = '0.0.0';
+  let runtimeDepsSha256 = null;
   const pkgPath = join(layout.root, 'package.json');
   if (isFile(pkgPath)) {
     try {
-      version = JSON.parse(readFileSync(pkgPath, 'utf8')).version || version;
+      const pkgObj = JSON.parse(readFileSync(pkgPath, 'utf8'));
+      version = pkgObj.version || version;
+      runtimeDepsSha256 = computePkgDepsDigest(pkgObj.dependencies);
     } catch { /* ignore */ }
   }
   let packageLockSha256 = null;
@@ -107,12 +122,15 @@ export function readCurrentStatus(skillDir = paths.SKILL) {
       packageLockSha256 = offlineObj.package_lock_sha256 || null;
       depsLockSha256 = offlineObj.deps_lock_sha256 || null;
     } catch { /* ignore */ }
-  } else if (isFile(lockPath)) {
+  }
+  if (isFile(lockPath)) {
     const lockRaw = readFileSync(lockPath);
-    packageLockSha256 = sha256Bytes(lockRaw);
-    try {
-      depsLockSha256 = computeDepsLockDigest(lockRaw);
-    } catch { /* ignore */ }
+    if (!packageLockSha256) packageLockSha256 = sha256Bytes(lockRaw);
+    if (!depsLockSha256) {
+      try {
+        depsLockSha256 = computeDepsLockDigest(lockRaw);
+      } catch { /* ignore */ }
+    }
   }
   return {
     install_kind: layout.kind,
@@ -120,6 +138,7 @@ export function readCurrentStatus(skillDir = paths.SKILL) {
     current_version: version,
     package_lock_sha256: packageLockSha256,
     deps_lock_sha256: depsLockSha256,
+    runtime_deps_sha256: runtimeDepsSha256,
   };
 }
 
@@ -159,12 +178,21 @@ export function applyPatchZip(zipFilePath, { skillDir = paths.SKILL } = {}) {
     ) {
       throw new Error('该增量包更新了底层原生依赖（package-lock 不匹配），请下载对应平台的完整离线安装包进行升级');
     }
+    if (patchManifest.deps_lock_sha256) {
+      if (current.deps_lock_sha256) {
+        if (current.deps_lock_sha256 !== patchManifest.deps_lock_sha256) {
+          throw new Error('该增量包更新了底层原生依赖（deps-lock 不匹配），请下载对应平台的完整离线安装包进行升级');
+        }
+      } else if (patchManifest.deps_lock_sha256 !== V333_BASELINE_DEPS_LOCK_SHA256) {
+        throw new Error('当前旧版安装缺少依赖树指纹且增量包已更新底层原生依赖，请下载对应平台的完整离线安装包进行升级');
+      }
+    }
     if (
-      current.deps_lock_sha256
-      && patchManifest.deps_lock_sha256
-      && current.deps_lock_sha256 !== patchManifest.deps_lock_sha256
+      current.runtime_deps_sha256
+      && patchManifest.runtime_deps_sha256
+      && current.runtime_deps_sha256 !== patchManifest.runtime_deps_sha256
     ) {
-      throw new Error('该增量包更新了底层原生依赖（deps-lock 不匹配），请下载对应平台的完整离线安装包进行升级');
+      throw new Error('该增量包更新了运行依赖声明（dependencies 不匹配），请下载对应平台的完整离线安装包进行升级');
     }
 
     const expectedEntries = Object.entries(patchManifest.files);

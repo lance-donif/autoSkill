@@ -510,11 +510,12 @@ test('dom-discover.mjs and coverage.mjs integrate seamlessly with playbook synth
   const attachedMock = {
     page: {
       mouse: {
-        move: async (x, y) => {
+        move: (x, y) => {
           hovered = x === 100 && y === 60;
+          return Promise.resolve();
         },
       },
-      waitForTimeout: async () => {},
+      waitForTimeout: () => Promise.resolve(),
     },
     evaluate: async () => ({
       url: 'https://app.test/workspace/agents',

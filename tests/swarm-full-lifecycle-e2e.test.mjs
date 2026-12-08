@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
@@ -178,6 +178,7 @@ async function createPlaywrightAgentBridge(browser, workspace) {
   const srv = createServer((req, res) => {
     let raw = '';
     req.on('data', (chunk) => { raw += chunk.toString('utf8'); });
+    // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: preserved tooling/test harness control flow
     req.on('end', async () => {
       const reply = (code, obj) => {
         res.writeHead(code, { 'Content-Type': 'application/json' });
@@ -190,7 +191,7 @@ async function createPlaywrightAgentBridge(browser, workspace) {
           const entry = sessions.get(session);
           if (entry) {
             sessions.delete(session);
-            await entry.context.close().catch(() => {});
+            await entry.context.close().catch(() => { /* ignore close error */ });
           }
           const pidFile = join(sockDir || defaultSockDir, `${session}.pid`);
           if (existsSync(pidFile)) unlinkSync(pidFile);
@@ -259,7 +260,7 @@ async function createPlaywrightAgentBridge(browser, workspace) {
           const loc = resolveLocator(page, entry, cmd[1]);
           if (op === 'dblclick') await loc.dblclick({ timeout: 1500 });
           else await loc.click({ timeout: 1500 });
-          await page.waitForLoadState('networkidle').catch(() => {});
+          await page.waitForLoadState('networkidle').catch(() => { /* ignore idle timeout */ });
           await page.waitForTimeout(50);
           reply(200, { success: true, data: { clicked: true, url: page.url() } });
           return;
@@ -308,7 +309,7 @@ async function createPlaywrightAgentBridge(browser, workspace) {
     isOpen: (name) => sessions.has(name),
     closeAll: async () => {
       for (const entry of sessions.values()) {
-        await entry.context.close().catch(() => {});
+        await entry.context.close().catch(() => { /* ignore close error */ });
       }
       sessions.clear();
       await new Promise((done) => {
@@ -481,7 +482,7 @@ test('Swarm full lifecycle E2E: thousand-page scope isolation, discover playbook
   t.after(async () => {
     stopped = true;
     clearInterval(poller);
-    if (activeDrain) await activeDrain.catch(() => {});
+    if (activeDrain) await activeDrain.catch(() => { /* ignore drain error */ });
     await new Promise((done) => {
       apiServer.close(() => done());
       apiServer.closeIdleConnections?.();

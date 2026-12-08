@@ -6,7 +6,12 @@ import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { computeDepsLockDigest, isAllowedPatchMember } from '../skills/autoskill/app/autoskill/patch-update.mjs';
+import {
+  computeDepsLockDigest,
+  computePkgDepsDigest,
+  isAllowedPatchMember,
+  V333_BASELINE_DEPS_LOCK_SHA256,
+} from '../skills/autoskill/app/autoskill/patch-update.mjs';
 import { packZip } from '../skills/autoskill/app/autoskill/zip.mjs';
 import { copyPackageDocs, copyTree, ROOT } from './build-windows-bundle.mjs';
 
@@ -33,6 +38,10 @@ export function buildIncrementalZip(outputZipPath, { sourceRoot = ROOT } = {}) {
   const lockBytes = readFileSync(join(sourceRoot, 'package-lock.json'));
   const rawLockDigest = sha256Bytes(lockBytes);
   const depsLockDigest = computeDepsLockDigest(lockBytes);
+  const runtimeDepsDigest = computePkgDepsDigest(pkgJson.dependencies);
+  // Only omit legacy raw package_lock_sha256 while the locked dependency tree still matches the v3.3.3 baseline;
+  // as soon as any npm dependency changes, populate rawLockDigest so legacy v3.3.3/v3.3.4 clients also reject the patch.
+  const legacyCompatibleLock = depsLockDigest === V333_BASELINE_DEPS_LOCK_SHA256 ? null : rawLockDigest;
   const stageDir = resolve(dirname(outputZipPath), `_incremental_stage_${process.pid}`);
   rmSync(stageDir, { recursive: true, force: true });
   mkdirSync(stageDir, { recursive: true });
@@ -69,14 +78,13 @@ export function buildIncrementalZip(outputZipPath, { sourceRoot = ROOT } = {}) {
       });
     }
 
-    // Keep package_lock_sha256 null so v3.3.3/v3.3.4 installs (which hashed root package version inside package-lock.json)
-    // do not falsely reject version-only bumps, while deps_lock_sha256 strictly guards the actual locked dependency tree.
     const patchManifest = {
       format: 1,
       kind: 'autoskill-incremental',
       version,
-      package_lock_sha256: null,
+      package_lock_sha256: legacyCompatibleLock,
       deps_lock_sha256: depsLockDigest,
+      runtime_deps_sha256: runtimeDepsDigest,
       raw_package_lock_sha256: rawLockDigest,
       file_count: Object.keys(filesInventory).length,
       files: filesInventory,
@@ -98,8 +106,9 @@ export function buildIncrementalZip(outputZipPath, { sourceRoot = ROOT } = {}) {
       file_count: patchManifest.file_count,
       bytes: zipBytes.length,
       sha256: sha256Bytes(zipBytes),
-      package_lock_sha256: null,
+      package_lock_sha256: legacyCompatibleLock,
       deps_lock_sha256: depsLockDigest,
+      runtime_deps_sha256: runtimeDepsDigest,
       raw_package_lock_sha256: rawLockDigest,
     };
   } finally {

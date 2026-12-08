@@ -55,7 +55,7 @@ async function readSkill(skillDir, entry, runtime) {
   // The agent has to know where the entry point is; the skill text itself only says "this folder".
   const where = !entry ? `> 本 Skill 目录：\`${dirname(path)}\`。
 
-` : `> DSH 宿主快通道：日常测试直接调用原生工具 \`autoskill_browser\`、\`autoskill_task\`、\`autoskill_read\`（第 1 步直接调 \`autoskill_browser({ args: [\"open\", \"<目标或登录网址>\"] })\` 自动匹配/新建项目并打开页面，紧接 \`[\"snapshot\", \"-i\"]\` 填表登录，无需查找技能目录、无需读取脚本文件、无需跑 PowerShell CLI；纯文本无视觉模型全程零图片调用，绝不调用任何读图或截图工具）。仅在手工滑块恢复等极少数终端回退场景使用目录 \`${dirname(path)}\` 下的命令行入口。
+` : `> DSH 宿主快通道：日常测试直接调用原生工具 \`autoskill_browser\`、\`autoskill_task\`、\`autoskill_read\`（第 1 步直接调 \`autoskill_browser({ args: ["open", "<目标或登录网址>"] })\` 自动匹配/新建项目并打开页面，紧接 \`["snapshot", "-i"]\` 填表登录，无需查找技能目录、无需读取脚本文件、无需跑 PowerShell CLI；纯文本无视觉模型全程零图片调用，绝不调用任何读图或截图工具）。仅在手工滑块恢复等极少数终端回退场景使用目录 \`${dirname(path)}\` 下的命令行入口。
 
 `;
   const token = runtime ? runtimeContext(runtime) : null;
@@ -118,7 +118,7 @@ function missingRuntimeError(spec, skillDir) {
 export const FORCE_KILL_TIMEOUT_MS = 3000;
 
 let win32JobPromise = null;
-async function loadWin32Job(skillDir) {
+function loadWin32Job(skillDir) {
   if (process.platform !== 'win32') return null;
   if (!win32JobPromise) {
     win32JobPromise = import(new URL('./app/autoskill/win32.mjs', `file://${skillDir.replaceAll('\\', '/')}/`))
@@ -131,7 +131,7 @@ export function killProcessTree(child, jobHandle = null, win32Mod = null) {
   if (jobHandle && win32Mod?.closeHandle) {
     try { win32Mod.closeHandle(jobHandle); } catch { /* ignore */ }
   }
-  if (!child || !child.pid) return;
+  if (!child?.pid) return;
   if (process.platform === 'win32') {
     try {
       const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
@@ -141,6 +141,7 @@ export function killProcessTree(child, jobHandle = null, win32Mod = null) {
   try { child.kill('SIGKILL'); } catch { /* already exited */ }
 }
 
+// biome-ignore lint/complexity/noExcessiveCognitiveComplexity: preserved tooling/test harness control flow
 export async function apply(ctx, config = {}) {
   const isHostContext = typeof ctx?.effect === 'function';
   let spec;

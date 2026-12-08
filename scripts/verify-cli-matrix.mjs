@@ -25,6 +25,7 @@ function sampleValue(optName, meta = {}, choiceIdx = 0) {
   return 'sample-val';
 }
 
+// biome-ignore lint/complexity/noExcessiveCognitiveComplexity: preserved tooling/test harness control flow
 function buildLeafArgs(rule, { includeOptional = false } = {}) {
   const tokens = rule.name.split(' ');
   const positionals = [];

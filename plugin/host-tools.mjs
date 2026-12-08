@@ -59,34 +59,53 @@ function renderWithGate(value, extraStepStatus = null) {
   return [{ type: 'text', text: base + statusBar }];
 }
 
-function rememberStepStatus(args, rawRes, cleanRes, byArgs, byResult) {
+function stepFingerprint(args, value) {
+  try {
+    const aPart = args && typeof args === 'object' ? JSON.stringify(args.args ?? args.operation ?? args.resource ?? null) : '';
+    const vRaw = JSON.stringify(value);
+    const vPart = vRaw.length <= 16_384 ? vRaw : `${vRaw.length}:${vRaw.slice(0, 512)}:${vRaw.slice(-512)}`;
+    return `${aPart}|${vPart}`;
+  } catch {
+    return '';
+  }
+}
+
+function rememberStepStatus(args, rawRes, cleanRes, store) {
   const rawStep = rawRes?._step_status;
   if (!rawStep || typeof rawStep !== 'object') return;
   const cleanStep = canonical(rawStep);
-  if (args && typeof args === 'object') byArgs.set(args, cleanStep);
-  if (cleanRes && typeof cleanRes === 'object') byResult.set(cleanRes, cleanStep);
+  if (args && typeof args === 'object') store.byArgs.set(args, cleanStep);
+  if (cleanRes && typeof cleanRes === 'object') store.byResult.set(cleanRes, cleanStep);
+  const fp = stepFingerprint(args, cleanRes);
+  if (fp) {
+    if (store.byFingerprint.size >= 32 && !store.byFingerprint.has(fp)) {
+      store.byFingerprint.delete(store.byFingerprint.keys().next().value);
+    }
+    store.byFingerprint.set(fp, cleanStep);
+  }
 }
 
-function lookupStepStatus(args, value, byArgs, byResult) {
-  if (args && typeof args === 'object' && byArgs.has(args)) return byArgs.get(args);
-  if (value && typeof value === 'object' && byResult.has(value)) return byResult.get(value);
-  return null;
+function lookupStepStatus(args, value, store) {
+  if (args && typeof args === 'object' && store.byArgs.has(args)) return store.byArgs.get(args);
+  if (value && typeof value === 'object' && store.byResult.has(value)) return store.byResult.get(value);
+  const fp = stepFingerprint(args, value);
+  return fp && store.byFingerprint.has(fp) ? store.byFingerprint.get(fp) : null;
 }
 
-function createTaskOutput(byArgs, byResult) {
+function createTaskOutput(store) {
   return {
     schema: { type: 'object', properties: { version: { type: 'integer' }, request_state: { type: 'string' },
       operation: { type: 'string' }, identity: { type: 'object' } }, required: ['version', 'request_state', 'operation', 'identity'], additionalProperties: true },
-    render: (args, value) => renderWithGate(value, lookupStepStatus(args, value, byArgs, byResult)),
+    render: (args, value) => renderWithGate(value, lookupStepStatus(args, value, store)),
     presentationMeta: (_args, value) => ({ autoskill: { version: 1, ...value.identity, operation: value.operation,
       request_id: value.request_id, request_state: value.request_state } }),
   };
 }
 
-function createBrowserOutput(byArgs, byResult) {
+function createBrowserOutput(store) {
   return {
     schema: { type: 'object', properties: { ok: { type: 'boolean' }, data: {} }, required: ['ok'], additionalProperties: true },
-    render: (args, value) => renderWithGate(value, lookupStepStatus(args, value, byArgs, byResult)),
+    render: (args, value) => renderWithGate(value, lookupStepStatus(args, value, store)),
     presentationMeta: (args) => ({ autoskill: { version: 1, operation: 'browser.' + (args?.args?.[0] ?? 'raw') } }),
   };
 }
@@ -126,10 +145,13 @@ function cancellationContent(exec, result, observed) {
 
 export function toolDefinitions(service) {
   const observed = new WeakMap();
-  const stepStatusByArgs = new WeakMap();
-  const stepStatusByResult = new WeakMap();
-  const output = createTaskOutput(stepStatusByArgs, stepStatusByResult);
-  const browserOutput = createBrowserOutput(stepStatusByArgs, stepStatusByResult);
+  const statusStore = {
+    byArgs: new WeakMap(),
+    byResult: new WeakMap(),
+    byFingerprint: new Map(),
+  };
+  const output = createTaskOutput(statusStore);
+  const browserOutput = createBrowserOutput(statusStore);
   return [{
     name: 'autoskill_read',
     description: '只读查询 context/run/report/operation；report 核验文件（delivery=initial 初版，默认终交三件套）供 present 交付。',
@@ -142,7 +164,7 @@ export function toolDefinitions(service) {
       hostSessionId(exec.agent);
       const rawRes = await service.read(exec.agent, args, exec.signal);
       const cleanRes = canonical(rawRes);
-      rememberStepStatus(args, rawRes, cleanRes, stepStatusByArgs, stepStatusByResult);
+      rememberStepStatus(args, rawRes, cleanRes, statusStore);
       return cleanRes;
     },
     isConcurrencySafe: (args) => args?.resource === 'context',
@@ -159,7 +181,7 @@ export function toolDefinitions(service) {
       hostSessionId(exec.agent);
       const rawRes = await service.task(exec.agent, args, exec.signal);
       const result = canonical(rawRes);
-      rememberStepStatus(args, rawRes, result, stepStatusByArgs, stepStatusByResult);
+      rememberStepStatus(args, rawRes, result, statusStore);
       observed.set(exec, result);
       return result;
     },
@@ -199,7 +221,7 @@ export function toolDefinitions(service) {
       const rawRes = await service.browser(exec.agent, args, exec.signal);
       // DSH snapshotJsonValue enforces Reflect.ownKeys enumerable-only lossless JSON; never attach non-enumerable properties to cleanRes.
       const cleanRes = canonical(rawRes);
-      rememberStepStatus(args, rawRes, cleanRes, stepStatusByArgs, stepStatusByResult);
+      rememberStepStatus(args, rawRes, cleanRes, statusStore);
       return cleanRes;
     },
     presentCall: (args) => browserPresentation(args),

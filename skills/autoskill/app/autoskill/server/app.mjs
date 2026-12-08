@@ -87,7 +87,7 @@ function readPackageVersion() {
       // Try next package manifest.
     }
   }
-  return '3.3.6';
+  return '3.3.7';
 }
 
 const __version__ = readPackageVersion();
@@ -1381,7 +1381,7 @@ function touchBrowserIdleTimer(browserSession) {
     if (agent.controllerPid(browserSession) !== null) {
       agent.callAsync(browserSession, ['close'], { check: false, timeout: 10 })
         .then(() => clearBrowserMode(browserSession))
-        .catch(() => {});
+        .catch(() => { /* ignore idle close failure */ });
     }
   }, BROWSER_IDLE_TTL_MS);
   timer.unref?.();
@@ -1432,7 +1432,7 @@ function resolveOrAutoBindProject({ projectId = '', hostSessionId = '', taskSess
   if (!pid && existingList.length === 1) {
     pid = existingList[0].id;
   }
-  if (pid && hostSessionId && hostSessionId.startsWith('dsh')) {
+  if (pid && hostSessionId?.startsWith('dsh')) {
     try {
       const listed = hostBindings.listBindings('dsh', hostSessionId);
       const selId = listed.selection?.binding_id;
@@ -1650,16 +1650,18 @@ async function fallbackDomToggleClick(browserSession, prepared, op) {
       if (hit) { el = hit; break; }
     }
     if (!el) return { ok: false };
+    const isNativeToggle = el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio');
+    const isRoleToggle = ['checkbox', 'radio', 'switch'].includes(el.getAttribute('role') || '');
+    if (!isNativeToggle && !isRoleToggle) return { ok: false };
     const doc = el.ownerDocument || document;
     const labelEl = (el.id && doc.querySelector('label[for="' + CSS.escape(el.id) + '"]'))
-      || el.closest('label, .ant-checkbox-wrapper, .el-checkbox, .ant-radio-wrapper, .el-radio, [role="checkbox"], [role="switch"], .el-menu-item, .el-sub-menu__title, .el-tabs__item, .ant-menu-item, .ant-tabs-tab, [role="menuitem"], [role="tab"]');
+      || el.closest('label, .ant-checkbox-wrapper, .el-checkbox, .ant-radio-wrapper, .el-radio, [role="checkbox"], [role="switch"]');
     if (labelEl && labelEl !== el) {
       labelEl.click();
       return { ok: true, via: 'label_wrapper' };
     }
-    const isToggle = el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio');
     const actionOp = ${JSON.stringify(op)};
-    if (isToggle) {
+    if (isNativeToggle) {
       if (actionOp === 'check' && el.checked) return { ok: true, via: 'already_checked' };
       if (actionOp === 'uncheck' && !el.checked) return { ok: true, via: 'already_unchecked' };
       el.click();
@@ -1675,7 +1677,7 @@ async function fallbackDomToggleClick(browserSession, prepared, op) {
       return { ok: true, via: 'dom_toggle' };
     }
     el.click();
-    return { ok: true, via: 'dom_click' };
+    return { ok: true, via: 'role_toggle' };
   })()`;
   const out = await agent.callAsync(browserSession, ['eval', '--stdin'], { stdinText: script, check: false, timeout: 8 }).catch(() => null);
   return out?.result?.ok ? out.result : null;
@@ -2344,7 +2346,7 @@ function registerDeletionRoutes(app) {
       && stepStatus.published_cases >= stepStatus.design_cases
     ) {
       cancelBrowserIdleTimer(draftSession);
-      await agent.callAsync(draftSession, ['close'], { check: false, timeout: 10 }).catch(() => {});
+      await agent.callAsync(draftSession, ['close'], { check: false, timeout: 10 }).catch(() => { /* ignore auto-close error */ });
       clearBrowserMode(draftSession);
       stepStatus = { ...stepStatus, browser_open: false, browser_auto_closed: true };
     }

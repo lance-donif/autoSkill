@@ -3,6 +3,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import * as browserConfig from '../browser-config.mjs';
 import { chrome, displayProblem, headed } from '../browser-config.mjs';
 import * as candidatePublication from '../candidate-publication.mjs';
 import * as dataRefs from '../data-refs.mjs';
@@ -436,8 +437,10 @@ async function parseSpec(rec, token, rich = false, { fetchBox = true, browserSes
       const name = colonIdx === -1 ? null : (value.slice(colonIdx + 1) || null);
       return { locator: { by: 'role', role, name } };
     }
-    if (/^[^#.[\]>:+~*=,/]+$/.test(token) && /[^\x00-\x7F]/.test(token) && token.trim()) {
-      return { locator: { by: 'text', value: token.trim() } };
+    const trimmedToken = token.trim();
+    const hasNonAscii = [...trimmedToken].some((ch) => ch.charCodeAt(0) > 127);
+    if (trimmedToken && hasNonAscii && !/[#[\]>~*]|^[.:]|:(?:nth|first|last|not|has|is|where)\b/i.test(trimmedToken)) {
+      return { locator: { by: 'text', value: trimmedToken } };
     }
   }
   return { locator: { by: 'css', value: token } };

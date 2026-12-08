@@ -479,7 +479,7 @@ async function setupHarness(t) {
   t.after(async () => {
     stopped = true;
     clearInterval(poller);
-    if (activeDrain) await activeDrain.catch(() => {});
+    if (activeDrain) await activeDrain.catch(() => { /* ignore drain error */ });
     await new Promise((done) => {
       server.close(() => done());
       server.closeIdleConnections?.();
@@ -521,7 +521,7 @@ test('1. plan.append merges features/controls/scenarios/cases/out_of_scope/visit
   mkdirSync(execTempBase, { recursive: true });
   const root = mkdtempSync(join(execTempBase, 'plan-append-unit-'));
   try {
-    await paths.withWorkspace(root, async () => {
+    paths.withWorkspace(root, () => {
       database.init(root);
       const pid = projects.create('StudioUnit', 'https://app.test', '', 'studio-unit', root).id;
 
