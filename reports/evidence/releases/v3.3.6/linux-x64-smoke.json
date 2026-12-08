@@ -1,0 +1,71 @@
+{
+  "release": {
+    "entries": 1774,
+    "unpacked_bytes": 574594668,
+    "tag": "v3.3.6",
+    "archive_sha256": "4615076f2ce013df5c97706062263d59be3c5e79e36c66246389e75f83f62e0f",
+    "zip_bytes": 253976276,
+    "zip_crc_ok": true,
+    "package_lock_sha256": "c8b71720a5e96d7d9bb9b9193da74ea5dbdc8e59837c8bc3f82234da187c9558"
+  },
+  "target": "linux-x64",
+  "node": "24.15.0",
+  "runtime_files_verified": 89,
+  "center": {
+    "role": "center",
+    "version": "3.3.6"
+  },
+  "knowledge": {
+    "file": "验收/工单.md",
+    "sha256": "73c44a41d53816a48ca23f9065061668b46c38f3def785401f8f6ceeea18e4c3"
+  },
+  "browser_launch": {
+    "playwright": "ok"
+  },
+  "playwright": {
+    "run_id": "run-4f1ce4f18a4d"
+  },
+  "required_field": {
+    "run_id": "run-7cc3289dcd74"
+  },
+  "api": {
+    "run_id": "run-84fb90e79ec0"
+  },
+  "load": {
+    "run_id": "run-302f82067c56",
+    "requests": 2
+  },
+  "captcha": "1234",
+  "retry": {
+    "report_id": "run_run-84fb90e79ec0",
+    "missing_status": "failed",
+    "restored_status": "ready",
+    "snapshot_sha256": "00772c5d3c83f31954699162c05090be89904c890fd5f9cccbee6c8f2a2ed572",
+    "runs_and_results": [
+      3,
+      6
+    ]
+  },
+  "setup": {
+    "ok": true,
+    "platform": {
+      "system": "linux",
+      "machine": "x64",
+      "target": "linux-x64",
+      "distribution": "Ubuntu 24.04.5 LTS",
+      "distribution_id": "ubuntu",
+      "libc": "glibc",
+      "libc_version": "2.39",
+      "uos": false,
+      "uos_hardware_verified": false
+    },
+    "browser": {
+      "ok": true,
+      "path": "/home/runner/work/_temp/autoskill-linux/fresh/bundle/autoskill/vendor/linux-x64/chrome/chrome-linux64/chrome",
+      "version": "Google Chrome for Testing 157.0.8103.78",
+      "major": 157
+    },
+    "settings": "/home/runner/work/_temp/autoskill-linux/fresh/本地数据 (new)/.local/runtime-settings/linux-x64.json",
+    "next": "autoskill/autoskill doctor --launch，然后在 DSH 安装解压根目录"
+  }
+}

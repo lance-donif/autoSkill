@@ -1,17 +1,17 @@
 {
   "target": "windows-x64",
-  "autoskill": "3.3.5",
+  "autoskill": "3.3.6",
   "node": "24.15.0",
-  "package_lock_sha256": "2fca6de30fefd3cee4308b070ddaab44f336cd0a34b7221c032e984d104e62fc",
+  "package_lock_sha256": "c8b71720a5e96d7d9bb9b9193da74ea5dbdc8e59837c8bc3f82234da187c9558",
   "deps_lock_sha256": "5d0da4fea18940f752fa136c8afa4b1a2bfd9a0c0e0a6cd038cc7504c5f7361d",
   "chrome_for_testing": "157.0.8103.78",
   "agent_browser": "0.43.0",
   "packages": [
     {
       "target": "windows-x64",
-      "autoskill": "3.3.5",
+      "autoskill": "3.3.6",
       "node": "24.15.0",
-      "package_lock_sha256": "2fca6de30fefd3cee4308b070ddaab44f336cd0a34b7221c032e984d104e62fc",
+      "package_lock_sha256": "c8b71720a5e96d7d9bb9b9193da74ea5dbdc8e59837c8bc3f82234da187c9558",
       "deps_lock_sha256": "5d0da4fea18940f752fa136c8afa4b1a2bfd9a0c0e0a6cd038cc7504c5f7361d",
       "chrome_for_testing": "157.0.8103.78",
       "agent_browser": "0.43.0",
@@ -248,8 +248,8 @@
       "auto_update": false,
       "runtime_files": 84,
       "file": "autoSkill-Windows-x64-Offline.zip",
-      "bytes": 258262844,
-      "sha256": "dcf1d70e61b3771110ec2fffe10d44d2b8d0f830497696c6eecccfdef71f4de7",
+      "bytes": 258264733,
+      "sha256": "f30c1db0cc345870457858560505d38a17a2a919a90a78dbd3b5297c501024db",
       "ui_files": {
         "autoskill/app/ui/css/base.css": "eee0cf3509271b222f2072d6386c8353762146a65e354732efa26a3da0454ab4",
         "autoskill/app/ui/css/components.css": "383a2c3866fcd705d434aa48c2d2d73e8a695d76fedd536733c84c09ef234dfb",
@@ -305,14 +305,14 @@
         "runtime_files_verified": 84,
         "uploaded_digest_verified": true
       },
-      "asset_id": 849590503,
-      "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.3.5/autoSkill-Windows-x64-Offline.zip"
+      "asset_id": 849940882,
+      "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.3.6/autoSkill-Windows-x64-Offline.zip"
     },
     {
       "target": "linux-x64",
-      "autoskill": "3.3.5",
+      "autoskill": "3.3.6",
       "node": "24.15.0",
-      "package_lock_sha256": "2fca6de30fefd3cee4308b070ddaab44f336cd0a34b7221c032e984d104e62fc",
+      "package_lock_sha256": "c8b71720a5e96d7d9bb9b9193da74ea5dbdc8e59837c8bc3f82234da187c9558",
       "deps_lock_sha256": "5d0da4fea18940f752fa136c8afa4b1a2bfd9a0c0e0a6cd038cc7504c5f7361d",
       "chrome_for_testing": "157.0.8103.78",
       "agent_browser": "0.43.0",
@@ -553,8 +553,8 @@
       "uos_hardware_verified": false,
       "browser_compatibility": "Chrome requires system shared libraries; older UOS may need its own Chromium",
       "file": "autoSkill-Linux-x64-Offline.zip",
-      "bytes": 253974383,
-      "sha256": "4e8d63283894f9621c22293b92f71c80a0d142d709c5a83eca0182c6b2eb3fea",
+      "bytes": 253976276,
+      "sha256": "4615076f2ce013df5c97706062263d59be3c5e79e36c66246389e75f83f62e0f",
       "ui_files": {
         "autoskill/app/ui/css/base.css": "eee0cf3509271b222f2072d6386c8353762146a65e354732efa26a3da0454ab4",
         "autoskill/app/ui/css/components.css": "383a2c3866fcd705d434aa48c2d2d73e8a695d76fedd536733c84c09ef234dfb",
@@ -610,14 +610,14 @@
         "runtime_files_verified": 89,
         "uploaded_digest_verified": true
       },
-      "asset_id": 849591020,
-      "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.3.5/autoSkill-Linux-x64-Offline.zip"
+      "asset_id": 849941381,
+      "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.3.6/autoSkill-Linux-x64-Offline.zip"
     },
     {
       "target": "linux-arm64",
-      "autoskill": "3.3.5",
+      "autoskill": "3.3.6",
       "node": "24.15.0",
-      "package_lock_sha256": "2fca6de30fefd3cee4308b070ddaab44f336cd0a34b7221c032e984d104e62fc",
+      "package_lock_sha256": "c8b71720a5e96d7d9bb9b9193da74ea5dbdc8e59837c8bc3f82234da187c9558",
       "deps_lock_sha256": "5d0da4fea18940f752fa136c8afa4b1a2bfd9a0c0e0a6cd038cc7504c5f7361d",
       "chrome_for_testing": "157.0.8103.78",
       "agent_browser": "0.43.0",
@@ -858,8 +858,8 @@
       "uos_hardware_verified": false,
       "browser_compatibility": "Chrome requires system shared libraries; older UOS may need its own Chromium",
       "file": "autoSkill-Linux-arm64-Offline.zip",
-      "bytes": 257561429,
-      "sha256": "4999c652b4148b54f67e8ab9e6b038bdf047fdcd8b6efed3dd7fc63175d1a7ae",
+      "bytes": 257563324,
+      "sha256": "8550b51524a82ce5d50a99b45a6c49fadbba10a478199458d6e01b24d4eadd45",
       "ui_files": {
         "autoskill/app/ui/css/base.css": "eee0cf3509271b222f2072d6386c8353762146a65e354732efa26a3da0454ab4",
         "autoskill/app/ui/css/components.css": "383a2c3866fcd705d434aa48c2d2d73e8a695d76fedd536733c84c09ef234dfb",
@@ -915,8 +915,8 @@
         "runtime_files_verified": 89,
         "uploaded_digest_verified": true
       },
-      "asset_id": 849591415,
-      "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.3.5/autoSkill-Linux-arm64-Offline.zip"
+      "asset_id": 849942009,
+      "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.3.6/autoSkill-Linux-arm64-Offline.zip"
     }
   ],
   "sources": {
@@ -952,8 +952,8 @@
   "auto_update": false,
   "runtime_files": 84,
   "file": "autoSkill-Windows-x64-Offline.zip",
-  "bytes": 258262844,
-  "sha256": "dcf1d70e61b3771110ec2fffe10d44d2b8d0f830497696c6eecccfdef71f4de7",
+  "bytes": 258264733,
+  "sha256": "f30c1db0cc345870457858560505d38a17a2a919a90a78dbd3b5297c501024db",
   "ui_files": {
     "autoskill/app/ui/css/base.css": "eee0cf3509271b222f2072d6386c8353762146a65e354732efa26a3da0454ab4",
     "autoskill/app/ui/css/components.css": "383a2c3866fcd705d434aa48c2d2d73e8a695d76fedd536733c84c09ef234dfb",
@@ -1007,38 +1007,38 @@
     "zip_crc_ok": true,
     "uploaded_digest_verified": true
   },
-  "asset_id": 849590503,
-  "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.3.5/autoSkill-Windows-x64-Offline.zip",
+  "asset_id": 849940882,
+  "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.3.6/autoSkill-Windows-x64-Offline.zip",
   "package_count": 3,
-  "tag": "v3.3.5",
-  "built_from_commit": "a5be89ba3de78904cee232330adf7f5196e4f881",
-  "release_id": 473451781,
-  "release_url": "https://github.com/lance-donif/autoSkill/releases/tag/v3.3.5",
+  "tag": "v3.3.6",
+  "built_from_commit": "85ff7c5a64ce16dd59d8237ee8f65f2f5b36d0c0",
+  "release_id": 473567489,
+  "release_url": "https://github.com/lance-donif/autoSkill/releases/tag/v3.3.6",
   "incremental_asset": {
     "file": "autoSkill-Incremental.zip",
-    "version": "3.3.5",
+    "version": "3.3.6",
     "file_count": 303,
-    "bytes": 1202354,
-    "sha256": "dafde95e0143b7289f5eab15368cc9287501d577fb430894f87c4380047511dd",
+    "bytes": 1204241,
+    "sha256": "5996c5d56263b150c12d3383950dfdbc48e576fbc36b543c2baebbb685e46a6d",
     "package_lock_sha256": null,
     "deps_lock_sha256": "5d0da4fea18940f752fa136c8afa4b1a2bfd9a0c0e0a6cd038cc7504c5f7361d",
-    "raw_package_lock_sha256": "2fca6de30fefd3cee4308b070ddaab44f336cd0a34b7221c032e984d104e62fc",
-    "asset_id": 849591801,
-    "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.3.5/autoSkill-Incremental.zip"
+    "raw_package_lock_sha256": "c8b71720a5e96d7d9bb9b9193da74ea5dbdc8e59837c8bc3f82234da187c9558",
+    "asset_id": 849942732,
+    "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.3.6/autoSkill-Incremental.zip"
   },
   "checksum_asset": {
     "file": "SHA256SUMS.txt",
     "bytes": 390,
-    "sha256": "cf00738839a6d509e930f9b89084b5dd43ae1e0049217c8abbaa36d54b03a316",
-    "asset_id": 849591922,
-    "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.3.5/SHA256SUMS.txt"
+    "sha256": "40a8ab0f654ff6a94ac4fb1d79a018dd0e6200961f27d8e2f07be8ec205b0f44",
+    "asset_id": 849942846,
+    "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.3.6/SHA256SUMS.txt"
   },
   "verification_asset": {
     "file": "offline-verification.json",
     "bytes": 5509,
-    "sha256": "ca244e8e8d2a97c0d1cdae1e94b5a92eb1ba7eb7e693ad692e605714ca66f558",
-    "asset_id": 849591871,
-    "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.3.5/offline-verification.json"
+    "sha256": "964bed1848b518ccd14d4ebc6704974dbed4e7a23e42e10ebd27cab9affef660",
+    "asset_id": 849942777,
+    "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.3.6/offline-verification.json"
   },
   "real_dsh_agent_sandbox_verified": false,
   "uos_hardware_verified": false
