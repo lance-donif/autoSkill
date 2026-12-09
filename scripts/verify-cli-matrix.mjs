@@ -5,10 +5,10 @@
 // and verifies root-flag placement (prefix / suffix / interleaved / all-opts+suffix / help / reject-unknown).
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as cliArguments from '../skills/autoskill/app/autoskill/cli-arguments.mjs';
 
-const ROOT = resolve(new URL('..', import.meta.url).pathname);
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const OPTIONS_PATH = resolve(ROOT, 'skills/autoskill/app/autoskill/cli-options.json');
 const CLI_PATH = resolve(ROOT, 'skills/autoskill/app/autoskill/cli.mjs');
 

@@ -340,7 +340,13 @@ export class PlaywrightDriver {
 
   async _root(path) {
     let frame = this.page.mainFrame();
-    let root = await frame.evaluateHandle(() => document);
+    let root;
+    try {
+      root = await frame.evaluateHandle(() => document);
+    } catch (error) {
+      // A navigation in flight destroys the context; the caller polls again once the new page is there.
+      throw new StepError(LOCATOR, `定位上下文读取失败：${error?.name || 'Error'}`);
+    }
     try {
       for (let i = 0; i < path.length; i += 1) {
         const index = i + 1;

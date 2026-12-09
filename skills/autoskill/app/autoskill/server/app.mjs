@@ -11,10 +11,12 @@ import * as browserDraft from '../browser-draft.mjs';
 import * as candidatePublication from '../candidate-publication.mjs';
 import * as caseEditingMod from '../case-editing.mjs';
 import * as caseSubmission from '../case-submission.mjs';
+import * as caseDocument from '../case-document.mjs';
 import * as contextServiceMod from '../context-service.mjs';
-import { CRUD_LABELS, CRUD_OPS, crudCoverage, evaluatePlaybookCoverage, synthesizePlaybooks } from '../control-playbooks.mjs';
+import { CRUD_LABELS, CRUD_OPS, crudCoverage, evaluatePlaybookCoverage, synthesizePlaybooks, untestedControls } from '../control-playbooks.mjs';
 import * as pageScope from '../page-scope.mjs';
-import { buildDiscoveryScript, MARK_CLICKABLES_JS } from '../recorder/dom-discover.mjs';
+import { buildDiscoveryScript, MARK_CLICKABLES_JS, PAGE_PREP_JS } from '../recorder/dom-discover.mjs';
+import { diffPageLines } from '../page-view.mjs';
 import * as coverageMod from '../coverage.mjs';
 import * as hostBindings from '../host-bindings.mjs';
 import * as hostContextMod from '../host-context.mjs';
@@ -38,6 +40,7 @@ import {
   createRecordingBuiltins,
   DOM_JS,
   evaluateAssertion,
+  PageProbe,
   plainSecretRef,
   RecordError,
   resolveTarget,
@@ -54,6 +57,7 @@ import * as secrets from '../secrets.mjs';
 import * as sessions from '../sessions.mjs';
 import * as taskContext from '../task-context.mjs';
 import * as taskReports from '../task-reports.mjs';
+import * as testScope from '../test-scope.mjs';
 import * as taskState from '../task-state.mjs';
 import { checkStdinPipeAlive } from '../win32.mjs';
 import { register as registerCaseEditing } from './case-editing.mjs';
@@ -90,7 +94,7 @@ function readPackageVersion() {
       // Try next package manifest.
     }
   }
-  return '3.3.9';
+  return '3.4.0';
 }
 
 const __version__ = readPackageVersion();
@@ -114,7 +118,7 @@ const RAW_INTERACTIVE_OPS = new Set([
 const SUBMIT_ENVELOPE_KEYS = new Set([
   'project_id', 'from_browser_draft', 'browser_session', 'wait', 'wait_seconds',
   'plan', 'update', 'update_expected', 'headed', 'idempotency_key', 'request_id',
-  'binding_id', 'binding_token', 'task_session_id', 'host', 'host_session_id',
+  'binding_id', 'binding_token', 'task_session_id', 'host', 'host_session_id', 'item', 'bug', 'defer_verify',
 ]);
 
 export function deleteCasesPayload(items) {
@@ -500,12 +504,19 @@ function browserErrorResponse(error, { code = 'browser_error' } = {}) {
   let text = String(error?.message || error);
   let outCode = code;
   if (text.startsWith('Unknown command:')) {
-    text += '；使用 open/navigate、snapshot -i/-c、click、fill、press、assert、wait、eval、get url、tab list；不要猜命令。';
+    text += '；使用 open/navigate、snapshot、discover、click、fill、press、assert、wait、restart、eval、get url、tab list；不要猜命令。';
   } else if (text.includes('Unknown ref')) {
     outCode = 'stale_ref';
-    text += '；先 snapshot -i 更新引用并检查弹窗，保持原会话，不关闭重开浏览器。';
+    text += '；先 ["snapshot"] 更新引用并检查弹窗，保持原会话，不关闭重开浏览器。';
+  } else if (text.includes('dialog is blocking the page')) {
+    text = error?.autoskillHint ? text.replace(/\s*Resolve it with.*$/s, '') + error.autoskillHint
+      : text + '；浏览器确认框正挡着页面，先处理它：["dialog","accept"] 点确定，["dialog","dismiss"] 点取消。';
+  } else if (text.includes('No dialog is showing')) {
+    text = '现在没有浏览器确认框。页面里的弹窗是普通元素，直接点它上面的按钮；用 ["snapshot"] 看页面。';
   } else if (text.includes('covered by')) {
-    text += '；目标被弹窗或遮罩挡住：先 snapshot -i，点击弹窗内的 确定/取消/关闭 后再重试，保持原会话，不关闭重开浏览器。';
+    text += error?.autoskillHint ?? '；目标被别的元素挡住：先 ["snapshot"] 看挡在前面的是什么，保持原会话，不关闭重开浏览器。';
+  } else if (error?.autoskillHint) {
+    text += error.autoskillHint;
   } else if (text.includes('Illegal return statement')) {
     text += '；eval --stdin 传完整表达式，多语句使用 (() => { ... })()。';
   }
@@ -1024,7 +1035,7 @@ async function rawBrowserAuthTransfer(browserSession, args, timeout, { projectId
 function rawScreenshotArgs(args) {
   if (args[0] !== 'screenshot') return args;
   if (args.length > 2 && args.slice(1, 3).every((item) => /^-?\d+(?:\.\d+)?$/.test(item))) {
-    throw new Error('screenshot 不接受坐标裁剪；看页面用 snapshot -i/-c，验证码用 ["captcha", "auto", "<输入框@ref>"]，截图留证用 ["screenshot", "<路径>"]');
+    throw new Error('screenshot 不接受坐标裁剪；看页面用 ["snapshot"]，验证码用 ["captcha", "auto", "<输入框@ref>"]，截图留证用 ["screenshot", "<路径>"]');
   }
   const [opts, pos] = screenshots.arguments(args.slice(1));
   const [sel] = screenshots.target(pos);
@@ -1270,6 +1281,7 @@ async function executeRawInlineAssertion(browserSession, args, timeout, draftMet
       {
         project_id: draftMeta.projectId || draft.project_id || 'default', refs: draft.refs, context: draft.context,
         builtins: browserDraft.ensureBuiltins(browserSession, createRecordingBuiltins),
+        deep: true,
       },
       kind,
       tgt,
@@ -1316,6 +1328,22 @@ async function executeRawInlineAssertion(browserSession, args, timeout, draftMet
     };
   }
 
+  const lenient = recordFailure && kind === 'contains' ? await pageLevelContains(browserSession, outcome) : null;
+  if (lenient && !lenient.failed) {
+    const { context: _frame, ...unscoped } = step;
+    const updated = browserDraft.appendStep(browserSession, {
+      ...unscoped,
+      locators: [{ by: 'css', value: 'body' }],
+      oracle: { source: 'explicit' },
+      recording_result: { passed: true, actual: lenient.actual },
+    }, {
+      startUrl: preStartUrl,
+      isWrite: false,
+      tokenValues: builtinTokenValues(typeof expected === 'string' ? expected : '', browserDraft.readDraft(browserSession).builtins),
+      ...draftMeta,
+    });
+    return { ok: true, data: { passed: true, actual: lenient.actual, note: lenient.note }, draft_steps: updated.steps.length };
+  }
   let errMsg = `断言未通过（${ir.describe(step)}）：实际为 ${JSON.stringify(outcome.actual)}，期望 ${JSON.stringify(outcome.expected)}`;
   let draftSteps = draft.steps.length;
   // The model found a defect: keep the expectation so the case can be submitted as a failing one and reach the bug list.
@@ -1330,7 +1358,9 @@ async function executeRawInlineAssertion(browserSession, args, timeout, draftMet
       ...draftMeta,
     });
     draftSteps = updated.steps.length;
-    errMsg += '。若页面实际行为确实不符合需求（产品缺陷）：不要改预期，直接调 case.submit，本条会作为失败用例进入 Bug 清单；若是预期写错或页面还没刷新：重新 snapshot 后再 assert 正确的预期（会替换本条）。';
+    errMsg += lenient?.elsewhere
+      ? `。页面上别处有「${outcome.expected}」：用 ["snapshot"] 找到那个元素的 @编号 重新断言（会替换本条）。`
+      : '。先用 ["snapshot"] 看页面实际显示了什么，改对目标或预期后重新断言（会替换本条）；确认是产品缺陷（页面行为确实不符合需求）时，调 case.submit 并在 payload 里加 "bug":"实际现象"，本条会进入 Bug 清单。';
   }
   return {
     ok: false,
@@ -1355,7 +1385,9 @@ async function prepareInteractiveAction(browserSession, args, draft, draftMeta) 
     context: draft.context,
     secrets: [...(draft.secrets || [])],
     builtins: browserDraft.ensureBuiltins(browserSession, createRecordingBuiltins),
+    deep: true,
   };
+  let framePoint = '';
   let execArgs = [...args];
   let draftArgs = [...args];
   let found = null;
@@ -1383,14 +1415,15 @@ async function prepareInteractiveAction(browserSession, args, draft, draftMeta) 
     } else {
       execArgs[1] = toAgentSelector(args[1]);
     }
-    found = await resolveTarget(recCtx, args[1], true, { browserSession, useAsync: true });
-    if (!String(args[1]).startsWith('@') && Array.isArray(found?.locators)) {
-      const directCss = found.locators.find((l) => l?.by === 'testid' || l?.by === 'id' || l?.by === 'css');
-      if (directCss) {
-        execArgs[1] = directCss.by === 'testid'
-          ? `[data-testid=${JSON.stringify(directCss.value)}]`
-          : (directCss.by === 'id' ? `#${directCss.value}` : directCss.value);
+    found = await resolveTarget(recCtx, args[1], true, { browserSession, useAsync: true, preferTop: true });
+    if (!String(args[1]).startsWith('@')) {
+      const depth = found?.context?.length ?? 0;
+      // Native selectors only search the top document; inside an iframe a pointer action goes to the element's coordinates.
+      if (depth > 0 && !(depth === 1 && found.mark && ['click', 'hover'].includes(op))) {
+        throw new Error('这个元素在 iframe 里：先 ["snapshot"]，再用快照里它的 @编号 操作');
       }
+      if (depth === 1) framePoint = found.mark;
+      else execArgs[1] = hitCss(found) || locatorCss(found?.locators) || execArgs[1];
     }
     if (RAW_TARGETED_WITH_VAL.has(op)) {
       const [liveVal, recVal] = secretValue(recCtx, plainSecretRef(args[2]), false);
@@ -1417,13 +1450,201 @@ async function prepareInteractiveAction(browserSession, args, draft, draftMeta) 
     focusHint = out?.result ?? null;
   }
 
-  return { execArgs, draftArgs, found, recordedValue, focusHint, preStartUrl, tokenValues, secretsList: recCtx.secrets };
+  return { execArgs, draftArgs, found, framePoint, recordedValue, focusHint, preStartUrl, tokenValues, secretsList: recCtx.secrets };
 }
 
 
-const RAW_WRITE_ACTIONS = new Set(['fill', 'type', 'select', 'check', 'uncheck', 'upload']);
-const SUBMIT_GUARD_ACTIONS = new Set(['fill', 'type', 'select', 'check', 'uncheck', 'upload', 'click', 'dblclick', 'press']);
-const MAX_UNVERIFIED_WRITES = 6;
+// Actions whose result carries what they changed on the page.
+const PAGE_CHANGE_OPS = new Set(['fill', 'type', 'select', 'check', 'uncheck', 'upload', 'click', 'dblclick', 'press', 'hover']);
+// Characters of one page view, by the context tier of the DSH compaction switch; off keeps the small default.
+const PAGE_VIEW_CHARS = { '128k': 8000, '256k': 16000, '1m': 16000 };
+// Per browser session: the page text last read (to diff against) and the text last handed to the model in full.
+const pageViews = new Map();
+const pause = (ms) => new Promise((done) => { setTimeout(done, ms); });
+
+function pageViewBudget() {
+  const choice = dataPreferences.read().dsh_compaction;
+  return choice?.enabled ? { view_chars: PAGE_VIEW_CHARS[choice.tier] ?? PAGE_VIEW_CHARS['128k'] } : {};
+}
+
+/** The selector of the element a deep target resolved to, wherever its recorded paths point. */
+function hitCss(found) {
+  return found?.mark ? `[data-autoskill-hit="${found.mark}"]` : '';
+}
+
+/** Hover or click an element marked inside a same-origin iframe with the real mouse, at its place in the top viewport. */
+async function pointInFrame(browserSession, mark, op) {
+  const script = `JSON.stringify((() => {
+    const frame = document.querySelector('[data-autoskill-frame="${mark}"]');
+    const el = frame?.contentDocument?.querySelector('[data-autoskill-hit="${mark}"]');
+    if (!el) return null;
+    el.scrollIntoView({ block: 'center', inline: 'center' });
+    const outer = frame.getBoundingClientRect();
+    const inner = el.getBoundingClientRect();
+    return { x: outer.left + frame.clientLeft + inner.left + inner.width / 2, y: outer.top + frame.clientTop + inner.top + inner.height / 2 };
+  })())`;
+  const raw = (await agent.callAsync(browserSession, ['eval', '--stdin'], { stdinText: script, timeout: 10 }))?.result;
+  const point = typeof raw === 'string' && raw !== 'null' ? JSON.parse(raw) : null;
+  if (!point) throw new agent.AgentError('iframe 里的这个元素已经不在页面上：先 ["snapshot"] 再操作');
+  await agent.callAsync(browserSession, ['mouse', 'move', String(Math.round(point.x)), String(Math.round(point.y))], { timeout: 10 });
+  if (op === 'hover') return { hovered: true };
+  await agent.callAsync(browserSession, ['mouse', 'down'], { timeout: 10 });
+  await agent.callAsync(browserSession, ['mouse', 'up'], { timeout: 10 });
+  return { clicked: true };
+}
+
+/** The selector agent-browser can use for a described element. */
+function locatorCss(locators) {
+  const direct = Array.isArray(locators) ? locators.find((item) => item?.by === 'testid' || item?.by === 'id' || item?.by === 'css') : null;
+  if (!direct) return '';
+  if (direct.by === 'testid') return `[data-testid=${JSON.stringify(direct.value)}]`;
+  return direct.by === 'id' ? `#${direct.value}` : direct.value;
+}
+
+async function evalPageJson(browserSession, expression) {
+  const out = await agent.callAsync(browserSession, ['eval', '--stdin'], { stdinText: `JSON.stringify(${expression})`, check: false, timeout: 8 }).catch(() => null);
+  try { return typeof out?.result === 'string' ? JSON.parse(out.result) : null; } catch { return null; }
+}
+
+function readOpenLayer(browserSession) {
+  return evalPageJson(browserSession, `(() => { const top = (${DOM_JS})().layer(); return top && { title: top.title, selector: top.selector }; })()`);
+}
+
+/** Why a click was refused as covered, and what a user's click would have hit instead. */
+function probeCoveredTarget(browserSession, locators) {
+  const mark = `c${Date.now().toString(36)}`;
+  return evalPageJson(browserSession, `(() => { const dom = (${DOM_JS})(); for (const locator of ${JSON.stringify(locators)}) {
+    if (dom.find(locator)[locator.nth ?? 0]) return dom.cover({ locator, xpathOnly: true, mark: ${JSON.stringify(mark)} }); } return null; })()`);
+}
+
+// Per browser session: the notices the page showed since the last action that could have raised them.
+const recentNotices = new Map();
+const NOTICE_RESET_OPS = new Set(['click', 'dblclick', 'press', 'fill', 'type', 'select', 'check', 'uncheck', 'upload']);
+
+async function drainPageFeed(browserSession) {
+  const out = await agent.callAsync(browserSession, ['eval', '--stdin'], { stdinText: PAGE_PREP_JS, check: false, timeout: 5 }).catch(() => null);
+  const notices = Array.isArray(out?.result) ? out.result.filter((item) => typeof item === 'string') : [];
+  if (notices.length) recentNotices.set(browserSession, [...(recentNotices.get(browserSession) ?? []), ...notices].slice(-20));
+  return notices;
+}
+
+/**
+ * A text the model expects but could not pin to an element: a toast that is already gone, or text that sits elsewhere
+ * on the page. Both are checked the way replay reads a whole page, so the recorded expectation replays as it was judged.
+ */
+async function pageLevelContains(browserSession, outcome) {
+  const expected = String(outcome.expected ?? '');
+  if (!expected.trim()) return null;
+  await drainPageFeed(browserSession);
+  const notice = (recentNotices.get(browserSession) ?? []).find((text) => text.includes(expected));
+  if (notice) return { actual: notice, note: '这条提示已经消失，按动作完成时页面出现过的提示判定通过' };
+  const actual = outcome.actual === null || outcome.actual === undefined ? '' : String(outcome.actual);
+  const pageText = await new PageProbe({ deep: true }, null, { browserSession, useAsync: true }).read({ by: 'css', value: 'body' }, 'text').catch(() => null);
+  const onPage = typeof pageText === 'string' && pageText.includes(expected);
+  if (onPage && (!actual.trim() || /^(未找到元素|读取失败)/.test(actual))) {
+    return { actual: expected, note: '指定的元素已不在页面上，这段文字在页面其他位置，已按整页判断通过' };
+  }
+  return { failed: true, elsewhere: onPage };
+}
+
+async function readPageText(browserSession, draftMeta) {
+  const messages = await drainPageFeed(browserSession);
+  const snap = await agent.callAsync(browserSession, ['snapshot', '-c'], { check: false, timeout: 15 }).catch(() => null);
+  if (!isRecord(snap) || typeof snap.snapshot !== 'string') return null;
+  browserDraft.updateRefs(browserSession, snap, ['snapshot', '-c'], draftMeta);
+  return { url: typeof snap.origin === 'string' ? snap.origin : '', lines: snap.snapshot.split('\n'), messages };
+}
+
+/**
+ * A native dialog (alert / confirm / prompt / "leave site?") pauses the page: nothing can be read or clicked until it is answered.
+ * One-button alerts and the leave-site question are answered here the way replay answers them; a real choice goes to the model.
+ */
+async function settleNativeDialogs(browserSession) {
+  const notices = [];
+  for (let round = 0; round < 3; round += 1) {
+    const state = await agent.callAsync(browserSession, ['dialog', 'status'], { check: false, timeout: 5 }).catch(() => null);
+    if (!isRecord(state) || state.hasDialog !== true) return { notices, pending: null };
+    const message = String(state.message ?? '').trim();
+    if (state.type !== 'alert' && state.type !== 'beforeunload') return { notices, pending: { type: String(state.type), message } };
+    await agent.callAsync(browserSession, ['dialog', 'accept'], { check: false, timeout: 5 }).catch(() => null);
+    notices.push(state.type === 'alert'
+      ? `浏览器提示框「${message}」已自动点确定`
+      : '浏览器询问“离开此网站？系统可能不会保存您所做的更改”，已自动选择离开');
+    await pause(300);
+  }
+  return { notices, pending: null };
+}
+
+// Asks the page whether leaving would be questioned and, only then, starts leaving from inside it. The delay lets this eval
+// answer first: an eval still open when the question appears is held for 30 s.
+const LEAVE_GUARD_JS = `(() => { const probe = document.createEvent('BeforeUnloadEvent'); probe.initEvent('beforeunload', false, true);
+  window.dispatchEvent(probe); if (!probe.defaultPrevented && !probe.returnValue) return false;
+  setTimeout(() => { location.href = 'about:blank'; }, 400); return true; })()`;
+
+async function leaveGuardedPage(browserSession) {
+  const out = await agent.callAsync(browserSession, ['eval', '--stdin'], { stdinText: LEAVE_GUARD_JS, check: false, timeout: 5 }).catch(() => null);
+  if (out?.result !== true) return [];
+  await pause(700);
+  return (await settleNativeDialogs(browserSession)).notices;
+}
+
+/** True when the failure was a dialog that needed no choice and is now answered; one that needs a choice is named on the error. */
+async function clearedBlockingDialog(browserSession, error, notices) {
+  if (!(error instanceof agent.AgentError) || !String(error.message).includes('dialog is blocking the page')) return false;
+  const settled = await settleNativeDialogs(browserSession);
+  notices.push(...settled.notices);
+  if (settled.pending) error.autoskillHint = `；${pendingDialogText(settled.pending)}`;
+  return !settled.pending && settled.notices.length > 0;
+}
+
+function pendingDialogText(pending) {
+  const answer = pending.type === 'prompt'
+    ? '["dialog","accept","要输入的文字"] 输入并确定，["dialog","dismiss"] 取消'
+    : '["dialog","accept"] 点确定，["dialog","dismiss"] 点取消';
+  return `浏览器确认框「${pending.message}」正挡着页面：${answer}；处理之前别的操作都做不了`;
+}
+
+/** What the action just did to the page: changed lines with usable refs, a new URL, and any toast shown meanwhile. */
+async function observePageChange(browserSession, op, draftMeta, dialogOpened = false) {
+  const known = pageViews.get(browserSession);
+  let notices = [];
+  if (dialogOpened) {
+    const settled = await settleNativeDialogs(browserSession);
+    if (settled.pending) return { dialog: pendingDialogText(settled.pending), ...(settled.notices.length ? { messages: settled.notices } : {}) };
+    notices = settled.notices;
+  }
+  await pause(400);
+  let view = await readPageText(browserSession, draftMeta);
+  if (!view) {
+    // The page cannot be read while a dialog raised a moment after the action is open.
+    const settled = await settleNativeDialogs(browserSession);
+    notices = [...notices, ...settled.notices];
+    if (settled.pending) return { dialog: pendingDialogText(settled.pending), ...(notices.length ? { messages: notices } : {}) };
+    if (settled.notices.length) {
+      await pause(400);
+      view = await readPageText(browserSession, draftMeta);
+    }
+  }
+  if (!view) return notices.length ? { messages: notices } : {};
+  view.messages = [...notices, ...view.messages];
+  const diff = () => (known && known.url === view.url ? diffPageLines(known.lines, view.lines) : null);
+  let rows = diff();
+  // An effect that arrives with a slow response would read as "nothing happened": look once more before saying so.
+  if (rows && !rows.length && !view.messages.length && ['click', 'dblclick', 'press'].includes(op)) {
+    await pause(700);
+    const again = await readPageText(browserSession, draftMeta);
+    if (again) {
+      view = again;
+      rows = diff();
+    }
+  }
+  pageViews.set(browserSession, { url: view.url, lines: view.lines, seen: known?.seen ?? null });
+  return {
+    ...(known ? { changes: rows ?? '已进入新页面，用 ["snapshot"] 查看' } : {}),
+    ...(known && known.url !== view.url ? { url: view.url } : {}),
+    ...(view.messages.length ? { messages: view.messages } : {}),
+  };
+}
 const MAX_DATA_CHAIN_STAGES = 8;
 // A weak model may think for minutes between calls; ten minutes closed the window mid-task and dropped the login.
 const BROWSER_IDLE_TTL_MS = 1_800_000;
@@ -1436,7 +1657,29 @@ function browserIdleTtlMs() {
   return Number.isFinite(override) && override >= 100 ? override : BROWSER_IDLE_TTL_MS;
 }
 
+const _abandonTimers = new Map();
+// Closing an idle browser only frees it; the session counts as abandoned after a further silence of the same length.
+const abandonGraceMs = () => Math.min(600_000, Math.max(10_000, browserIdleTtlMs()));
+
+function cancelAbandonTimer(browserSession) {
+  const prev = _abandonTimers.get(browserSession);
+  if (!prev) return;
+  clearTimeout(prev);
+  _abandonTimers.delete(browserSession);
+}
+
+function scheduleAbandonedFinish(browserSession) {
+  cancelAbandonTimer(browserSession);
+  const timer = setTimeout(() => {
+    _abandonTimers.delete(browserSession);
+    finishAbandonedSession(browserSession);
+  }, abandonGraceMs());
+  timer.unref?.();
+  _abandonTimers.set(browserSession, timer);
+}
+
 function touchBrowserIdleTimer(browserSession) {
+  cancelAbandonTimer(browserSession);
   const prev = _browserIdleTimers.get(browserSession);
   if (prev) clearTimeout(prev);
   const timer = setTimeout(() => {
@@ -1446,6 +1689,8 @@ function touchBrowserIdleTimer(browserSession) {
       if (_browserIdleTimers.has(browserSession) || agent.controllerPid(browserSession) === null) return;
       await agent.callAsync(browserSession, ['close'], { check: false, timeout: 10 });
       clearBrowserMode(browserSession);
+      // Not awaited here: verification must never hold up a call that comes back to this session.
+      scheduleAbandonedFinish(browserSession);
     }).catch(() => { /* ignore idle close failure */ });
   }, browserIdleTtlMs());
   timer.unref?.();
@@ -1453,6 +1698,7 @@ function touchBrowserIdleTimer(browserSession) {
 }
 
 function cancelBrowserIdleTimer(browserSession) {
+  cancelAbandonTimer(browserSession);
   const prev = _browserIdleTimers.get(browserSession);
   if (prev) {
     clearTimeout(prev);
@@ -1606,7 +1852,7 @@ function parseDiscoveryEvalResult(out) {
 }
 
 async function rawBrowserDiscover(browserSession, timeout = 20, { projectId = '' } = {}) {
-  await agent.callAsync(browserSession, ['eval', '--stdin'], { stdinText: MARK_CLICKABLES_JS, check: false, timeout: 5 }).catch(() => {});
+  await agent.callAsync(browserSession, ['eval', '--stdin'], { stdinText: MARK_CLICKABLES_JS, check: false, timeout: 5 }).catch(() => { /* marking is best effort */ });
   const scriptFnSrc = buildDiscoveryScript().toString();
   const evalJs = `JSON.stringify((${scriptFnSrc})(document))`;
   const baseOut = await agent.callAsync(browserSession, ['eval', '--stdin'], {
@@ -1680,6 +1926,74 @@ function projectCrud(projectId) {
   return { modules: rows, gaps };
 }
 
+/** What the visited pages offer that no saved case has operated yet, the page the browser is on first. */
+function projectPageGaps(projectId, session = '', currentUrl = '') {
+  if (!projectId) return [];
+  try {
+    const observed = observedTestIds.loadObservedControls(projectId, session ? { session } : {});
+    const rows = untestedControls(observed.controls, [...projects.cases(projectId), ...candidatePublication.projectCandidateCases(projectId)]);
+    const here = currentUrl ? observedTestIds.routeKey(currentUrl) : '';
+    return rows.sort((a, b) => Number(b.page === here) - Number(a.page === here));
+  } catch {
+    return [];
+  }
+}
+
+const pageGapText = (rows) => rows.map((row) => `${row.page} 还有 ${row.total} 项没测：${row.missing.join('、')}${row.total > row.missing.length ? ' 等' : ''}`).join('；');
+
+/** The registered checklist with what is still open, or null when the task has none. Only the next item carries its steps. */
+function projectScope(projectId, next = 3) {
+  try {
+    const progress = projectId ? testScope.scopeProgress(testScope.readScope(projectId), { next }) : null;
+    return progress && { ...progress, remaining: progress.remaining.map((item, index) => (index ? { n: item.n, title: item.title } : item)) };
+  } catch {
+    return null;
+  }
+}
+
+function savedCases(projectId) {
+  return [...projects.cases(projectId), ...candidatePublication.projectCandidateCases(projectId)].filter((item) => item?.title);
+}
+
+/** Tick every item an already saved case covers, so a list registered or resumed after an interruption shows the real progress. */
+function syncScopeWithCases(projectId) {
+  for (const item of savedCases(projectId)) testScope.tickScope(projectId, { title: item.title, caseId: item.id ?? '' });
+}
+
+const scopeLine = (item) => `${item.n}. ${item.title}`;
+const _finishing = new Set();
+
+/**
+ * A session that stops before report.build (the model was interrupted, the host was closed) leaves its saved cases unverified.
+ * Once its browser has idled out and no call has come back within the grace period, verify them and write the report,
+ * so what was saved reaches the case library anyway.
+ */
+async function finishAbandonedSession(browserSession) {
+  let projectId = '';
+  try {
+    const left = browserDraft.readDraft(browserSession);
+    projectId = String(left?.project_id || '');
+    // Cases replayed at save time are already in the library; what such a session still owes is the report.
+    const owed = left?.unreported > 0 || (projectId && candidatePublication.listPendingStaged(projectId).length > 0);
+    if (!projectId || _finishing.has(projectId) || !owed) return;
+    _finishing.add(projectId);
+    const verification = await caseSubmission.verifyPending(projectId, { headed: null, waitSeconds: 300, allowInProcessFallback: true });
+    await taskReports.forProject(projectId, {
+      requirement: null,
+      deliveryDir: null,
+      verificationRunIds: verification?.run_ids ?? [],
+      coverageReason: '会话在出报告前中断：系统已自动验证已保存的用例；没测到的部分下次打开同一网址接着测',
+      blocker: null,
+    });
+    browserDraft.markReported(browserSession);
+    runtimeLog.info('server', 'session.auto_finished', { project_id: projectId, meta: { published: verification?.published_ids?.length ?? 0 } });
+  } catch (error) {
+    runtimeLog.warn('server', 'session.auto_finish_failed', { project_id: projectId, err: String(error?.message || error).slice(0, 200) });
+  } finally {
+    _finishing.delete(projectId);
+  }
+}
+
 const _crudBounced = new Set();
 
 async function computeDshStepStatus(hostSessionId, projectId, browserSession) {
@@ -1718,21 +2032,37 @@ async function computeDshStepStatus(hostSessionId, projectId, browserSession) {
       && isRecord(activeDraft.steps.at(-1))
       && Object.hasOwn(activeDraft.steps.at(-1), 'assertion'),
     );
+    const assertFailed = draftHasAssertion && activeDraft.steps.at(-1).recording_result?.passed === false;
     const requiredNext = designCases > 0
       ? '当前单条用例已完成断言：严格遵循“执行一条用例就保存一次”，禁止继续操作下一条！请立即调 autoskill_task(operation="case.submit", request_id="...", payload={title:"...", plan:"TC-..."}) 冷启验真保存到用例库（确认 published_ids 非空、用例库条数增加后再测下一条）'
-      : '当前单条用例已完成断言：请立即调 autoskill_task(operation="case.submit", request_id="...", payload={title:"...", steps:["1. ..."], expected:["1. ..."]}) 暂存本条用例并清理草稿后再测下一条';
+      : '当前单条用例已完成断言：请立即调 autoskill_task(operation="case.submit", request_id="...", payload={title:"...", steps:["1. ..."], expected:["1. ..."]}) 保存本条用例后再测下一条';
+    const scope = projectScope(effectiveProjectId);
+    const baseGate = sum.gate || 'READ_ONLY';
+    // Cases verified at save time leave nothing staged, yet the session still owes the report that delivers them.
+    const reportDue = designCases === 0 && baseGate !== 'BLOCKED' ? Number(activeDraft?.unreported ?? 0) : 0;
     return {
       project_id: effectiveProjectId,
       design_cases: designCases,
       executed_cases: Number(sum.executed_cases ?? 0),
       published_cases: Number(sum.published_cases ?? 0),
       staged_cases: stagedCases,
-      ...(effectiveProjectId && (stagedCases > 0 || Number(sum.published_cases ?? 0) > 0) ? { crud_gaps: projectCrud(effectiveProjectId).gaps.slice(0, 3) } : {}),
+      // A registered checklist is the scope of the task; without one the pages themselves say what is left.
+      ...(scope ? { scope } : {}),
+      ...(!scope && effectiveProjectId && (stagedCases > 0 || Number(sum.published_cases ?? 0) > 0) ? {
+        crud_gaps: projectCrud(effectiveProjectId).gaps.slice(0, 3),
+        page_gaps: projectPageGaps(
+          effectiveProjectId,
+          resolveBoundTaskSession(hostSessionId, taskSessionId, browserSession || '', effectiveProjectId),
+          activeDraft?.last_url || activeDraft?.start_url || '',
+        ).slice(0, 2),
+      } : {}),
       unverified_writes: Number(sum.unverified_writes ?? 0),
-      gate: sum.gate || 'READ_ONLY',
-      can_stop: Boolean(sum.can_stop && !unplannedRoute),
+      gate: reportDue > 0 && baseGate !== 'PENDING_VERIFY' ? 'PENDING_REPORT' : baseGate,
+      can_stop: Boolean(sum.can_stop && !unplannedRoute && reportDue === 0),
+      ...(reportDue > 0 ? { report_due: reportDue } : {}),
       browser_open: browserSession ? agent.controllerPid(browserSession) !== null : false,
-      ...(draftHasAssertion ? { required_next: requiredNext } : {}),
+      ...(draftHasAssertion && !assertFailed ? { required_next: requiredNext } : {}),
+      ...(assertFailed ? { assert_failed: true } : {}),
       ...(unplannedRoute
         ? {
           unplanned_route: unplannedRoute,
@@ -1792,7 +2122,8 @@ async function fallbackDomToggleClick(browserSession, prepared, op) {
 }
 
 async function executeBrowserRaw(body, request) {
-  const [args, browserSession, stdinText, headed, insecureTls, rawProjectId, timeout] = parseBrowserRawRequest(body, request);
+  const [requestArgs, browserSession, stdinText, headed, insecureTls, rawProjectId, timeout] = parseBrowserRawRequest(body, request);
+  let args = requestArgs;
   const hostSessionId = identityHeader(request, 'x-autoskill-host-session') || '';
   const taskSessionId = identityHeader(request, 'x-autoskill-session') || '';
   const isDshHost = request.headers.get('x-autoskill-host') === 'dsh';
@@ -1803,7 +2134,20 @@ async function executeBrowserRaw(body, request) {
   const draftMeta = { hostSessionId, taskSessionId, projectId: projectId || '' };
 
   return await withRawBrowserQueue(browserSession, async () => {
-    if (args[0] === 'draft') return handleDraftCommand(browserSession, args);
+    if (args[0] === 'draft') {
+      if (/^(clear|reset)$/i.test(args[1] ?? '')) pageViews.delete(browserSession);
+      return handleDraftCommand(browserSession, args);
+    }
+    // Start the current case over: drop its unsaved steps and reload the page it began on, the state a replay starts from.
+    const restarting = args[0] === 'restart';
+    if (restarting) {
+      const unsaved = browserDraft.readDraft(browserSession);
+      const startUrl = unsaved.start_url || unsaved.last_url || '';
+      browserDraft.clearDraft(browserSession, { keepContext: true });
+      pageViews.delete(browserSession);
+      if (!/^https?:\/\//i.test(startUrl)) return { ok: true, data: { restarted: true } };
+      args = ['open', startUrl];
+    }
     if (args[0] === 'auth-transfer') return await rawBrowserAuthTransfer(browserSession, args, timeout, { ...draftMeta, projectId });
 
     const wantHeaded = headed === null ? browserConfig.headed() : headed;
@@ -1818,6 +2162,7 @@ async function executeBrowserRaw(body, request) {
       effectiveInsecure = insecureTls || projectWantsInsecureTls(args, projectId);
       existingPid = agent.controllerPid(browserSession);
       // Any call proves the session is in use: failed calls, asserts and captcha included.
+      cancelAbandonTimer(browserSession);
       if (existingPid !== null) touchBrowserIdleTimer(browserSession);
       if (existingPid === null) {
         if (!RAW_LAUNCH_COMMANDS.has(args[0])) {
@@ -1861,16 +2206,14 @@ async function executeBrowserRaw(body, request) {
     }
 
     const draft = browserDraft.readDraft(browserSession);
-    if (isDshHost && hostSessionId && SUBMIT_GUARD_ACTIONS.has(args[0])) {
-      const clickWriteThreshold = RAW_WRITE_ACTIONS.has(args[0]) ? MAX_UNVERIFIED_WRITES : (MAX_UNVERIFIED_WRITES + 1);
-      if (draft.write_ops >= clickWriteThreshold) {
-        const preStatus = await computeDshStepStatus(hostSessionId, projectId, browserSession);
-        const msg = preStatus?.design_cases > 0
-          ? `[单条即存硬门禁拦截] 必须执行一条用例就保存一次（确保用例库实时入库）！当前已累计 ${draft.write_ops} 个未保存写操作，禁止跨用例继续堆叠；请立即补齐当前用例业务断言并调 autoskill_task(operation="case.submit", request_id="sub-...", payload={title:"...", plan:"TC-..."}) 冷启验真保存到用例库，入库自动清空草稿后再执行下一条。`
-          : `[单条即存硬门禁拦截] 必须执行一条用例就保存一次！当前已累计 ${draft.write_ops} 个未保存写操作，禁止跨用例继续堆叠；请立即补齐当前用例业务断言并调 autoskill_task(operation="case.submit", request_id="s...", payload={title:"...", steps:["1. ..."], expected:["1. ..."]}) 暂存本条用例并清理草稿后再执行下一条。`;
-        return new JSONResponse({ ok: false, code: 'submit_required', error: msg, detail: msg, step_status: preStatus }, { status_code: 400 });
-      }
-    }
+    // A case whose first step happens inside an open dialog cannot be replayed: replay enters by URL and the dialog is not there.
+    const startsInLayer = isDshHost && existingPid !== null && draft.steps.length === 0 && PAGE_CHANGE_OPS.has(args[0])
+      ? await readOpenLayer(browserSession) : null;
+    // A plain snapshot is the whole page as text; only an explicit -i / -s / --delta asks for something narrower.
+    const fullView = isDshHost && args[0] === 'snapshot' && args.slice(1).every((flag) => flag === '-c' || flag === '--full');
+    const callArgs = fullView ? ['snapshot', '-c'] : args;
+    let pageMessages = [];
+    let leaveNotices = [];
     if (args[0] === 'captcha') {
       const preStartUrl = draft.start_url ? '' : await readCurrentBrowserUrl(browserSession);
       return await rawBrowserCaptcha(browserSession, args, timeout, { draft, preStartUrl, ...draftMeta });
@@ -1879,7 +2222,10 @@ async function executeBrowserRaw(body, request) {
     let prepared = null;
     if (RAW_INTERACTIVE_OPS.has(args[0])) {
       try {
-        prepared = await prepareInteractiveAction(browserSession, args, draft, draftMeta);
+        prepared = await prepareInteractiveAction(browserSession, args, draft, draftMeta).catch(async (error) => {
+          if (!(await clearedBlockingDialog(browserSession, error, leaveNotices))) throw error;
+          return prepareInteractiveAction(browserSession, args, draft, draftMeta);
+        });
       } catch (error) {
         if (error instanceof RecordError) {
           return new JSONResponse(
@@ -1892,6 +2238,11 @@ async function executeBrowserRaw(body, request) {
       }
     }
 
+    // A navigation command hangs on the "leave site?" question of a page with unsaved edits: leave that page first, answering it.
+    if (existingPid !== null && launch === null && ['open', 'navigate', 'goto'].includes(args[0])) {
+      leaveNotices = await leaveGuardedPage(browserSession);
+    }
+
     const hadInitialLaunch = launch !== null || restoreUrl !== null;
     let result;
     try {
@@ -1901,16 +2252,55 @@ async function executeBrowserRaw(body, request) {
       }
       await validateRawScreenshotTarget(browserSession, args, { launch, timeout });
       try {
-        if (args[0] === 'snapshot' && !launch) {
-          await agent.callAsync(browserSession, ['eval', '--stdin'], { stdinText: MARK_CLICKABLES_JS, check: false, timeout: 5 }).catch(() => {});
-        }
-        result = await agent.callAsync(browserSession, prepared ? prepared.execArgs : args, { launch, stdinText, timeout });
+        if (args[0] === 'snapshot' && !launch) pageMessages = await drainPageFeed(browserSession);
+        if (NOTICE_RESET_OPS.has(args[0])) recentNotices.delete(browserSession);
+        const run = prepared?.framePoint
+          ? () => pointInFrame(browserSession, prepared.framePoint, args[0])
+          : () => agent.callAsync(browserSession, prepared ? prepared.execArgs : callArgs, { launch, stdinText, timeout });
+        result = await run().catch(async (error) => {
+          if (args[0] === 'dialog' || !(await clearedBlockingDialog(browserSession, error, leaveNotices))) throw error;
+          return run();
+        });
+        if (restarting) await agent.callAsync(browserSession, ['reload'], { check: false, timeout: Math.min(timeout, 30) }).catch(() => { /* the reopened page is still usable */ });
       } catch (innerErr) {
-        if (innerErr instanceof agent.AgentError && ['click', 'check', 'uncheck'].includes(args[0]) && prepared?.found) {
-          const fallbackRes = await fallbackDomToggleClick(browserSession, prepared, args[0]);
-          if (fallbackRes) {
-            result = { clicked: true, fallback: fallbackRes.via };
+        if (!(innerErr instanceof agent.AgentError)) throw innerErr;
+        const message = String(innerErr.message);
+        if (['reload', 'back', 'forward'].includes(args[0])) {
+          // The same question can hang these; once answered the page has moved on.
+          const settled = await settleNativeDialogs(browserSession);
+          if (settled.notices.length) innerErr.autoskillHint = `；${settled.notices.join('；')}，用 ["snapshot"] 看现在的页面。`;
+          throw innerErr;
+        }
+        const toggled = ['click', 'check', 'uncheck'].includes(args[0]) && prepared?.found
+          ? await fallbackDomToggleClick(browserSession, prepared, args[0]) : null;
+        const scope = args[0] === 'snapshot' ? args.indexOf('-s') : -1;
+        if (toggled) {
+          result = { clicked: true, fallback: toggled.via };
+        } else if (prepared?.found?.locators?.length && ['click', 'dblclick', 'hover'].includes(args[0]) && message.includes('covered by')) {
+          const probe = await probeCoveredTarget(browserSession, prepared.found.locators);
+          const instead = hitCss(probe?.instead) || locatorCss(probe?.instead?.locators);
+          if (probe?.retry) {
+            // A ref whose name the page computes differently was already resolved by its box to the element on top: click that one.
+            const onTop = String(args[1]).startsWith('@') ? (hitCss(prepared.found) || locatorCss(prepared.found.locators)) : '';
+            result = await agent.callAsync(browserSession, onTop ? [args[0], onTop] : prepared.execArgs, { timeout });
+          } else if (instead) {
+            // Part of the same widget lies on top (a placeholder over its input): a user's click lands there, so click and record that.
+            result = await agent.callAsync(browserSession, [args[0], instead], { timeout });
+            prepared = { ...prepared, found: probe.instead, execArgs: [args[0], instead], draftArgs: [args[0], instead] };
           } else {
+            const layerCss = locatorCss(probe?.layer?.selector ? [probe.layer.selector] : null);
+            innerErr.autoskillHint = probe?.layer
+              ? `；目标在弹窗「${probe.layer.title}」后面，点不到。要操作弹窗里的控件：用快照里弹窗部分的 @eN${layerCss ? `，或 ["click","css=${layerCss} <你的选择器>"]` : ''}；要操作背后的页面先关闭弹窗。`
+              : '；目标被页面上别的元素挡住（已滚动到可见仍被挡）：先 ["snapshot"] 看挡在前面的是什么。';
+            throw innerErr;
+          }
+        } else if (scope !== -1 && message.includes('did not match any element')) {
+          const top = await readOpenLayer(browserSession);
+          const layerCss = locatorCss(top?.selector ? [top.selector] : null);
+          if (layerCss && /^(dialog|\[role=["']?dialog["']?\])$/i.test(args[scope + 1] ?? '')) {
+            result = await agent.callAsync(browserSession, args.with(scope + 1, layerCss), { timeout });
+          } else {
+            if (layerCss) innerErr.autoskillHint = `；当前打开的弹窗容器是 ${layerCss}，用 ["snapshot","-s","${layerCss}"] 只看弹窗。`;
             throw innerErr;
           }
         } else {
@@ -1963,7 +2353,7 @@ async function executeBrowserRaw(body, request) {
     }
 
     if (args[0] === 'snapshot' && isRecord(result)) {
-      const mergedRefs = browserDraft.updateRefs(browserSession, result, args, draftMeta);
+      const mergedRefs = browserDraft.updateRefs(browserSession, result, callArgs, draftMeta);
       await collectRawObserved(browserSession, projectId, { ...result, refs: mergedRefs }, draftMeta);
       let snapUrl = typeof result.url === 'string' && /^https?:\/\//i.test(result.url) ? result.url : '';
       if (!snapUrl) {
@@ -1978,7 +2368,16 @@ async function executeBrowserRaw(body, request) {
         const { refs: _omitted, ...clean } = result;
         result = clean;
       }
-      return { ok: true, data: result };
+      const noticed = leaveNotices.length + pageMessages.length ? { messages: [...leaveNotices, ...pageMessages] } : {};
+      if (fullView && typeof result.snapshot === 'string') {
+        const known = pageViews.get(browserSession);
+        const viewUrl = typeof result.origin === 'string' ? result.origin : snapUrl;
+        pageViews.set(browserSession, { url: viewUrl, lines: result.snapshot.split('\n'), seen: result.snapshot });
+        if (!args.includes('--full') && known?.seen === result.snapshot && known.url === viewUrl) {
+          return { ok: true, data: { origin: result.origin, unchanged: true, note: '页面与上次快照相同；要重看全文用 ["snapshot","--full"]', ...noticed } };
+        }
+      }
+      return { ok: true, data: { ...noticed, ...result }, ...pageViewBudget() };
     }
 
     const landedUrl = ['open', 'navigate', 'goto'].includes(args[0]) && isRecord(result) && typeof result.url === 'string'
@@ -1991,6 +2390,7 @@ async function executeBrowserRaw(body, request) {
       browserDraft.recordRawStep(browserSession, prepared ? prepared.draftArgs : args, {
         locators: prepared?.found?.locators ?? null,
         found: prepared?.found ?? null,
+        context: prepared?.found?.context ?? null,
         startUrl: prepared?.preStartUrl ?? '',
         recordedValue: prepared?.recordedValue ?? null,
         focusHint: prepared?.focusHint ?? null,
@@ -1999,7 +2399,8 @@ async function executeBrowserRaw(body, request) {
         ...draftMeta,
       });
       let postUrl = isRecord(result) && typeof result.url === 'string' && /^https?:\/\//i.test(result.url) ? result.url : '';
-      if (!postUrl && ['click', 'dblclick', 'press'].includes(args[0])) {
+      // On the DSH path the page view read below supplies the URL: `get url` waits 30 s when the action raised a native dialog.
+      if (!postUrl && !isDshHost && ['click', 'dblclick', 'press'].includes(args[0])) {
         postUrl = await agent.callAsync(browserSession, ['get', 'url'], { check: false, timeout: 2 })
           .then((r) => (typeof r?.url === 'string' && /^https?:\/\//i.test(r.url) ? r.url : ''))
           .catch(() => '');
@@ -2009,19 +2410,41 @@ async function executeBrowserRaw(body, request) {
       }
     }
 
+    if (restarting && isRecord(result)) result = { ...result, restarted: true };
+    if (isDshHost && (PAGE_CHANGE_OPS.has(args[0]) || args[0] === 'dialog') && isRecord(result)) {
+      const filled = prepared?.execArgs?.[2];
+      const { dialogOpened, ...shown } = result;
+      result = {
+        ...shown,
+        ...(typeof filled === 'string' && filled !== args[2] && /\{\{\w+\}\}/.test(args[2] ?? '') ? { value: filled } : {}),
+        ...await observePageChange(browserSession, args[0], draftMeta, dialogOpened === true),
+        ...(startsInLayer ? { note: `本条从弹窗「${startsInLayer.title}」已打开的状态开始；回放会从页面网址重新进入、没有这个弹窗。先 ["restart"] 再从头做本条。` } : {}),
+      };
+      const seenUrl = pageViews.get(browserSession)?.url ?? '';
+      if (/^https?:\/\//i.test(seenUrl)) browserDraft.updateSnapshot(browserSession, { url: seenUrl, projectId: projectId || '' });
+    }
+    if (leaveNotices.length && isRecord(result)) result = { ...result, messages: [...leaveNotices, ...(result.messages ?? [])] };
+    // Opening a project that already has saved cases is a task being continued: name them so they are not tested again.
+    if (isDshHost && !restarting && ['open', 'navigate', 'goto'].includes(args[0]) && isRecord(result)) {
+      const resumed = projectId || browserDraft.readDraft(browserSession).project_id || '';
+      const titles = resumed ? [...new Set(savedCases(resumed).map((item) => String(item.title).slice(0, 30)))] : [];
+      if (titles.length) {
+        result = { ...result, saved_cases: titles.slice(0, 15), ...(titles.length > 15 ? { saved_total: titles.length } : {}), note: '这些用例已保存，不用重测；接着状态栏“下一步”点名的往下测' };
+      }
+    }
     if (isDshHost && args[0] === 'eval' && isRecord(result)) {
       const evalSrc = `${args[1] || ''} ${stdinText || ''}`;
       if (/\.\s*click\s*\(|dispatchEvent\s*\(/.test(evalSrc)) {
         result = {
           ...result,
-          hint: '提示：eval 注入的 DOM .click() 无法可靠触发 Vue/React 菜单路由且不会记入回放草稿！遇到无 @eN 编号的菜单/标签/文字（如 StaticText "项目开发"），请直接调用 ["click", "text=项目开发"]（或 ["discover"] 返回的 click_target）一步完成真鼠标点击并录制。',
+          hint: '提示：eval 注入的 DOM .click() 无法可靠触发 Vue/React 菜单路由，也不会被录进用例！遇到无 @eN 编号的菜单/标签/文字（如 StaticText "项目开发"），请直接调用 ["click", "text=项目开发"]（或 ["discover"] 返回的 click_target）一步完成真鼠标点击并录制。',
         };
       }
     }
     if (args[0] === 'screenshot' && isRecord(result)) {
       result = {
         ...result,
-        usage: '截图仅作报告证据；纯文本无视觉模型禁止调用任何图片读取工具。看页面用 snapshot -i/-c，验证码用 ["captcha", "auto", "<输入框@ref>"]。',
+        usage: '截图仅作报告证据；纯文本无视觉模型禁止调用任何图片读取工具。看页面用 ["snapshot"]，验证码用 ["captcha", "auto", "<输入框@ref>"]。',
       };
     }
     const updatedDraft = browserDraft.readDraft(browserSession);
@@ -2030,8 +2453,8 @@ async function executeBrowserRaw(body, request) {
       return { ok: true, data: result, gate: 'BLOCKED', can_stop: true };
     }
     return updatedDraft.write_ops > 0
-      ? { ok: true, data: result, draft_steps: updatedDraft.steps.length, gate: gateInfo.gate, can_stop: gateInfo.can_stop }
-      : { ok: true, data: result };
+      ? { ok: true, data: result, draft_steps: updatedDraft.steps.length, gate: gateInfo.gate, can_stop: gateInfo.can_stop, ...pageViewBudget() }
+      : { ok: true, data: result, ...pageViewBudget() };
   });
 }
 
@@ -2373,6 +2796,64 @@ function registerSettingsRoutes(app) {
   app.put('/api/settings', { body: { required: true } }, ({ body }) => ({ ...dataPreferences.update(body), dsh_compaction_state: hostCompactionState }));
 }
 
+// What has to be true before a directly tested case starts, in the tester's words. The delivered workbook shows this text.
+function directPreconditions(projectId, payload, chain) {
+  if (payload.as_login) return '已有可用的测试账号';
+  const parts = [];
+  if (!payload.no_login) {
+    const loginId = projects.auth(projectId)?.ui_case;
+    const login = loginId ? projects.cases(projectId).find((item) => item.id === loginId) : null;
+    const account = login ? caseDocument.loginAccount(login) : '';
+    parts.push(login ? `已按登录用例 ${login.id} 登录系统${account ? `（账号 ${account}）` : ''}` : '已登录系统');
+  }
+  if (chain.length) parts.push(`已完成前置用例 ${chain.map((stage) => stage.case_id).join('、')}，沿用其创建的测试数据`);
+  return parts.join('；') || '打开被测页面即可，无其他前置条件';
+}
+
+const replayRetries = new Map();
+
+/** How the replay run at save time came out for one case. */
+function submitVerdict(receipt, caseId, declaredBug) {
+  if (receipt?.published_ids?.includes(caseId)) return { kind: 'pass' };
+  const held = String(receipt?.unpublished?.[caseId] ?? '').trim();
+  if (receipt?.timed_out || !receipt?.run_ids?.length) return { kind: 'pending', reason: held || '回放还没跑完' };
+  const row = caseSubmission.replayRow(receipt.run_ids, caseId);
+  if (!row || row.status === 'Pass') return { kind: declaredBug ? 'bug' : 'pending', reason: held };
+  const reason = String(row.reason || held || row.status).trim();
+  if (row.category === 'prerequisite_failed') return { kind: 'prereq', reason };
+  if (row.status !== 'Fail') return { kind: 'pending', reason };
+  return declaredBug ? { kind: 'bug', reason } : { kind: 'broken', reason, category: String(row.category || ''), actual: row.actual ?? '' };
+}
+
+/** What the model is told about a verdict, and what it should do next. */
+function verdictNote(verdict, { redo = false } = {}) {
+  const why = verdict.reason ? `（${String(verdict.reason).slice(0, 300)}）` : '';
+  if (verdict.kind === 'pass') return { result: 'passed', message: '已回放通过并入用例库' };
+  if (verdict.kind === 'bug') return { result: 'bug', message: `已作为产品缺陷记录，会写进 Bug 清单${why}；继续测下一条` };
+  if (verdict.kind === 'prereq') return { result: 'blocked', message: `已保存；回放被它前面的用例挡住${why}，出报告时再验证；继续测下一条` };
+  if (verdict.kind === 'pending') return { result: 'pending', message: `已保存；回放还没有结果${why}，出报告时再验证；继续测下一条` };
+  if (!redo) return { result: 'needs_fix', message: `回放仍未通过${why}，已记为待修复并写进报告；继续测下一条` };
+  return verdict.category === 'assertion_failed'
+    ? { result: 'redo', message: `这条还没保存：重新回放时断言没通过${why}。本条操作还在：看页面实际显示，重新 ["assert",...]（会替换没通过的那条，预期不要写会随数据变化的内容）后再 case.submit；页面确实有缺陷就在 payload 加 "bug":"实际现象"` }
+    : { result: 'redo', message: `这条还没保存：重新回放没走通${why}。本条操作还在：先 ["restart"] 回到本条起点，换一种点法重做（优先用快照里的 @编号），再 case.submit` };
+}
+
+/** A saved case as a setup stage for the cases that follow it; a stage whose own expectation failed keeps its actions only. */
+function chainStageAutomation(caseObj, dropFailedCheck) {
+  const automation = caseObj ? structuredClone(caseObj.extensions?.automation ?? null) : null;
+  if (!isRecord(automation)) return null;
+  Reflect.deleteProperty(automation, 'setup_cases');
+  if (dropFailedCheck) {
+    if (Array.isArray(automation.assertions) && automation.assertions.length) automation.assertions = automation.assertions.slice(0, -1);
+    else if (Array.isArray(automation.actions) && Object.hasOwn(automation.actions.at(-1) ?? {}, 'assertion')) automation.actions = automation.actions.slice(0, -1);
+  }
+  try { ir.validate_setup(automation); return automation; } catch { /* try once more with a neutral check */ }
+  if (!dropFailedCheck) return null;
+  // A stage needs one check of its own; the failed one is gone, so it only confirms the page is there.
+  automation.assertions = [...(automation.assertions ?? []), { assertion: 'visible', locators: [{ by: 'css', value: 'body' }], oracle: { source: 'explicit' } }];
+  try { ir.validate_setup(automation); return automation; } catch { return null; }
+}
+
 function shouldResetDraftAfterSubmit(receipt, { hasPlanBinding = false } = {}) {
   if (receipt?.published_ids?.length > 0) return true;
   if (receipt?.timed_out || !Array.isArray(receipt?.runs) || !receipt.runs.length) return false;
@@ -2417,6 +2898,14 @@ function registerDeletionRoutes(app) {
       dshHost: request.headers.get('x-autoskill-host') === 'dsh',
     });
     if (!projectId) throw new Error('case.submit 需要提供有效的 project_id（或先用 autoskill_browser 打开被测网址自动建项）');
+    // A checklist item supplies whatever the call leaves out, so `item: N` alone saves the case the way the user wrote it.
+    if (body.item !== undefined && body.item !== null && !body.as_login) {
+      const entry = testScope.readScope(projectId)?.items[Number(body.item) - 1];
+      if (!entry) throw new Error(`清单里没有第 ${body.item} 条；条目编号见状态栏“下一步”`);
+      for (const field of ['title', 'module', 'steps', 'expected']) {
+        if (body[field] === undefined && entry[field] !== undefined) body[field] = entry[field];
+      }
+    }
     let payload = body.cases ?? body.case ?? body.payload;
     if ((payload === undefined || payload === null) && typeof body.title === 'string') {
       payload = Object.fromEntries(Object.entries(body).filter(([k]) => !SUBMIT_ENVELOPE_KEYS.has(k)));
@@ -2520,8 +3009,8 @@ function registerDeletionRoutes(app) {
         const targets = payload.map((item, idx) => (needsDraft(item) ? idx : -1)).filter((idx) => idx >= 0);
         if (targets.length > 1) {
           throw new Error(
-            'from_browser_draft:true 只能将当前浏览器会话草稿注入到 1 条用例；'
-            + '批量提交多条用例时，请在 cases[] 每条对象中显式提供 actions 与 assertions，或每执行完 1 条单独调用 case.submit（随后用 ["draft","clear"] 重置草稿）',
+            'from_browser_draft:true 只能把当前浏览器会话录到的操作放进 1 条用例；'
+            + '批量提交多条用例时，请在 cases[] 每条对象中显式提供 actions 与 assertions，或每执行完 1 条单独调用 case.submit',
           );
         }
         if (targets.length === 1) {
@@ -2529,7 +3018,7 @@ function registerDeletionRoutes(app) {
             throw new Error('缺少活跃浏览器会话，无法读取 from_browser_draft；请先用 autoskill_browser 交互或显式传入 actions');
           }
           if (!draft.steps.length) {
-            throw new Error(`浏览器会话 ${draftSession} 草稿中尚无已核实动作；请先用 autoskill_browser 执行交互（open/snapshot/click/fill/captcha）或显式传入 actions`);
+            throw new Error(`浏览器会话 ${draftSession} 还没有录到任何操作；请先用 autoskill_browser 执行交互（open/snapshot/click/fill/captcha）或显式传入 actions`);
           }
           payload = payload.map((item, idx) => (idx === targets[0] ? compileIntoItem(item, draft) : item));
         }
@@ -2546,7 +3035,7 @@ function registerDeletionRoutes(app) {
           existingLoginId = publishedLoginId || candidatePublication.findStagedLogin(projectId, 'ui')?.case_id || '';
         }
         if (existingLoginId && draft?.steps?.length && !browserDraft.looksLikeLoginDraft(draft)) {
-          throw new Error(`项目已有登录用例（${existingLoginId}），当前草稿是业务步骤：请去掉 as_login 后重新提交本条业务用例`);
+          throw new Error(`项目已有登录用例（${existingLoginId}），当前录到的是业务步骤：请去掉 as_login 后重新提交本条业务用例`);
         }
         if (payload.as_login && !existingLoginId && (!draft?.steps?.length) && hasStashedLogin) {
           payload = buildLoginItemFromStashed(payload, draft.login_draft);
@@ -2572,7 +3061,7 @@ function registerDeletionRoutes(app) {
             }
           }
           if (body.from_browser_draft === true && !draft.steps.length) {
-            throw new Error(`浏览器会话 ${draftSession} 草稿中尚无已核实动作；请先用 autoskill_browser 执行交互（open/snapshot/click/fill/captcha）或显式传入 actions`);
+            throw new Error(`浏览器会话 ${draftSession} 还没有录到任何操作；请先用 autoskill_browser 执行交互（open/snapshot/click/fill/captcha）或显式传入 actions`);
           }
           if (draft) payload = compileIntoItem(payload, draft);
         }
@@ -2581,6 +3070,14 @@ function registerDeletionRoutes(app) {
 
     // A case recorded with a failing expectation is a finding: it must never become a setup stage for later cases.
     const recordedFailure = Boolean(useDraft && draft?.steps?.some((step) => step?.recording_result?.passed === false));
+    // A case whose check did not hold is either a mistake in the check or a defect; only the model can say which, and it must say so.
+    // Cases bound to a design plan keep the older contract: a failed expectation is recorded as a Fail result of that plan case.
+    if (recordedFailure && request.headers.get('x-autoskill-host') === 'dsh' && !body.plan && !String(body.bug ?? '').trim()) {
+      throw new Error('本条最后一个断言没通过，不能当作通过的用例保存。页面行为其实正常：改对目标或预期重新 ["assert",...] 后再提交；确认是产品缺陷：在 payload 里加 "bug":"实际现象" 后重新提交');
+    }
+    if (request.headers.get('x-autoskill-host') === 'dsh' && String(body.bug ?? '').trim() && isRecord(payload) && !Array.isArray(payload)) {
+      payload = { ...payload, recorded_defect: String(body.bug).trim().slice(0, 500) };
+    }
     // Continuous data chain: cases recorded on the same test data replay their predecessors as setup stages.
     let joinsDataChain = false;
     if (
@@ -2588,7 +3085,7 @@ function registerDeletionRoutes(app) {
       && isRecord(payload) && !Array.isArray(payload) && !payload.as_login && Array.isArray(payload.actions)
     ) {
       const chain = Array.isArray(draft.chain) ? draft.chain : [];
-      const usesToken = /\{\{(?:timestamp|timestamp_ms|random(?::\d+)?|uuid)\}\}/.test(JSON.stringify([payload.actions, payload.assertions ?? []]));
+      const usesToken = /\{\{(?:timestamp|timestamp_ms|random(?::\d+)?|uuid)(?:_head:\d+)?\}\}/.test(JSON.stringify([payload.actions, payload.assertions ?? []]));
       joinsDataChain = chain.length > 0 || usesToken;
       if (chain.length > 0) {
         const lead = draft.start_url_explicit && payload.start_url ? [{ action: 'goto', url: payload.start_url }] : [];
@@ -2596,16 +3093,29 @@ function registerDeletionRoutes(app) {
           ...payload,
           actions: [...lead, ...payload.actions],
           automation: { ...(isRecord(payload.automation) ? payload.automation : {}), setup_cases: structuredClone(chain) },
-          ...(payload.preconditions ? {} : { preconditions: `已完成前置用例 ${chain.map((stage) => stage.case_id).join('、')}，沿用其创建的测试数据` }),
         };
       }
+    }
+    if (
+      request.headers.get('x-autoskill-host') === 'dsh' && !body.plan && isRecord(payload) && !Array.isArray(payload)
+      && String(payload.kind ?? 'ui').trim().toLowerCase() === 'ui' && !payload.preconditions
+    ) {
+      const stages = payload.automation?.setup_cases;
+      payload = { ...payload, preconditions: directPreconditions(projectId, payload, Array.isArray(stages) ? stages : []) };
     }
 
     if (!Array.isArray(payload) && isRecord(payload) && String(payload.kind ?? 'ui').trim().toLowerCase() === 'ui' && !payload.as_login && !payload.no_login && hasStashedLogin) {
       const curAuth = projects.auth(projectId);
       const activeIds = new Set(projects.cases(projectId).map((c) => c.id));
       if (!curAuth?.ui_case || !activeIds.has(curAuth.ui_case)) {
-        const autoLogin = buildLoginItemFromStashed({ title: '账号登录前置', kind: 'ui', as_login: true }, draft.login_draft);
+        const autoLogin = buildLoginItemFromStashed({
+          title: '账号登录前置',
+          kind: 'ui',
+          as_login: true,
+          preconditions: '已有可用的测试账号',
+          steps: ['1. 打开登录页，输入账号和密码（页面要求验证码时一并输入）后登录'],
+          expected: ['1. 登录成功，进入系统'],
+        }, draft.login_draft);
         if (Array.isArray(autoLogin.actions) && autoLogin.actions.length > 0 && Array.isArray(autoLogin.assertions) && autoLogin.assertions.length > 0) {
           let bizItem = payload;
           if (topPlanCase && !bizItem.plan) {
@@ -2619,18 +3129,26 @@ function registerDeletionRoutes(app) {
     }
 
     const isDshHost = request.headers.get('x-autoskill-host') === 'dsh';
-    const preSubmitStatus = isDshHost && hostSessionId
-      ? await computeDshStepStatus(hostSessionId, projectId, draftSession || '')
-      : null;
-    const hasProjectDesign = Number(preSubmitStatus?.design_cases ?? 0) > 0;
-    const deferVerify = body.defer_verify !== undefined
-      ? Boolean(body.defer_verify)
-      : (isDshHost && body.verify !== true && body.wait !== true && body.wait_seconds === undefined && !topPlanCase && !hasProjectDesign);
+    const declaredBug = String(body.bug ?? '').trim();
+    const loginPublished = () => {
+      const auth = projects.auth(projectId);
+      return Boolean(auth?.ui_case && projects.cases(projectId).some((item) => item.id === auth.ui_case));
+    };
+    const submitted = (Array.isArray(payload) ? payload : [payload]).filter(isRecord);
+    const carriesLogin = submitted.some((item) => item.as_login);
+    const needsLogin = submitted.some((item) => String(item.kind ?? 'ui').trim().toLowerCase() === 'ui' && !item.no_login);
+    // In DSH a saved case is replayed on the spot, so "saved" means "in the library". The exception: a login case that is
+    // staged but not verified yet sits in another candidate task, so the cases that depend on it wait and are verified with it.
+    const plannedSubmit = Boolean(body.plan);
+    const waitsForLogin = isDshHost && !plannedSubmit && needsLogin && !carriesLogin && !loginPublished()
+      && Boolean(candidatePublication.findStagedLogin(projectId, 'ui'));
+    const deferVerify = body.defer_verify !== undefined ? Boolean(body.defer_verify) : waitsForLogin;
 
     const waitSeconds = body.wait_seconds !== undefined
       ? body.wait_seconds
       : (typeof body.wait === 'number' ? body.wait : 180);
     const shouldWait = body.wait !== false && Number(waitSeconds) > 0;
+    if (draftSession) cancelAbandonTimer(draftSession);
     if (draftSession && agent.controllerPid(draftSession) !== null) cancelBrowserIdleTimer(draftSession);
     let receipt;
     try {
@@ -2649,15 +3167,43 @@ function registerDeletionRoutes(app) {
     }
     const publishedCount = Array.isArray(receipt?.published_ids) ? receipt.published_ids.length : 0;
     const deferred = Boolean(receipt?.deferred_verify);
-    if (joinsDataChain && deferred && receipt?.candidate_id && recordedFailure) {
-      receipt.data_chain = { ended: false, stages: draft?.chain?.length ?? 0, skipped: 'recorded_failure' };
-    } else if (joinsDataChain && deferred && receipt?.candidate_id) {
-      const stagedId = receipt.case_id ?? receipt.case_ids?.at(-1);
+    const stagedId = receipt?.case_id ?? receipt?.case_ids?.at(-1) ?? '';
+    let verdict = null;
+    let redo = false;
+    let loginHeld = false;
+    if (isDshHost && !plannedSubmit && !deferred && receipt?.candidate_id && stagedId) {
+      verdict = submitVerdict(receipt, stagedId, declaredBug);
+      if (carriesLogin && !loginPublished()) {
+        // The login did not replay: put this task back in line and let report.build verify it together with what follows.
+        const next = candidatePublication.restage(receipt.candidate_id);
+        if (next) receipt.candidate_id = next.id;
+        loginHeld = true;
+        verdict = { kind: 'pending', reason: `登录用例回放没通过：${verdict.reason || '原因见运行记录'}` };
+      }
+      const tries = draftSession ? (replayRetries.get(draftSession) ?? 0) : 1;
+      redo = verdict.kind === 'broken' && useDraft && Boolean(draft?.steps?.length) && tries < 1;
+      if (redo) {
+        // The model still has the page in front of it: withdraw this attempt and let it fix the case once.
+        replayRetries.set(draftSession, tries + 1);
+        candidatePublication.discard(receipt.candidate_id);
+        if (verdict.category === 'assertion_failed') browserDraft.failClosingAsserts(draftSession, verdict.actual);
+      } else if (draftSession) {
+        replayRetries.delete(draftSession);
+      }
+      receipt.verdict = verdictNote(verdict, { redo });
+      // The model needs the outcome, not the run records.
+      Reflect.deleteProperty(receipt, 'runs');
+      Reflect.deleteProperty(receipt, 'diagnostics');
+    }
+    if (!body.as_login && !redo) {
+      try {
+        testScope.tickScope(projectId, { item: body.item ?? null, title: String(body.title ?? ''), caseId: String(receipt?.case_id ?? '') });
+      } catch { /* the checklist is bookkeeping: it must never fail a case that is already saved */ }
+    }
+    if (joinsDataChain && receipt?.candidate_id && !redo && (deferred || verdict)) {
       const staged = stagedId ? candidatePublication.getCandidateCase(receipt.candidate_id, stagedId).case_obj : null;
-      const stageAutomation = staged ? structuredClone(staged.extensions?.automation ?? {}) : null;
-      if (stageAutomation) Reflect.deleteProperty(stageAutomation, 'setup_cases');
-      let stageValid = Boolean(stageAutomation);
-      try { if (stageAutomation) ir.validate_setup(stageAutomation); } catch { stageValid = false; }
+      const stageAutomation = chainStageAutomation(staged, recordedFailure);
+      const stageValid = Boolean(stageAutomation);
       const chainLength = (draft?.chain?.length ?? 0) + 1;
       if (!stageValid || staged.extensions?.crud?.ops?.includes('delete') || chainLength >= MAX_DATA_CHAIN_STAGES) {
         browserDraft.endChain(draftSession);
@@ -2669,17 +3215,19 @@ function registerDeletionRoutes(app) {
         receipt.data_chain = { ended: false, stages: chainLength };
       }
     }
-    const shouldResetDraft = useDraft
-      ? (deferred || shouldResetDraftAfterSubmit(receipt, { hasPlanBinding: Boolean(body.plan) }))
-      : (publishedCount > 0 && !body.as_login);
-    if (draftSession && (shouldResetDraft || ((usedStashedLogin || body.as_login) && (publishedCount > 0 || deferred)))) {
+    const settled = deferred || (Boolean(verdict) && !redo);
+    let shouldResetDraft = publishedCount > 0 && !body.as_login;
+    if (redo) shouldResetDraft = false;
+    else if (useDraft) shouldResetDraft = settled || shouldResetDraftAfterSubmit(receipt, { hasPlanBinding: Boolean(body.plan) });
+    if (draftSession && (shouldResetDraft || ((usedStashedLogin || body.as_login) && (publishedCount > 0 || deferred || loginHeld)))) {
       const curUrl = await agent.callAsync(draftSession, ['get', 'url'], { check: false, timeout: 2 })
         .then((r) => (typeof r?.url === 'string' && /^https?:/i.test(r.url) ? r.url : ''))
         .catch(() => '');
       browserDraft.resetAfterSubmit(draftSession, {
         consumedSteps: shouldResetDraft ? (draft?.steps?.length ?? null) : 0,
         nextStartUrl: curUrl,
-        clearLoginDraft: Boolean((usedStashedLogin || body.as_login) && (publishedCount > 0 || deferred)),
+        clearLoginDraft: Boolean((usedStashedLogin || body.as_login) && (publishedCount > 0 || deferred || loginHeld)),
+        savedCase: isDshHost && settled,
       });
       if (curUrl) browserDraft.updateSnapshot(draftSession, { url: curUrl, projectId });
     }
@@ -2700,6 +3248,56 @@ function registerDeletionRoutes(app) {
       touchBrowserIdleTimer(draftSession);
     }
     return stepStatus ? { ...receipt, step_status: stepStatus } : receipt;
+  });
+
+  app.post('/api/scope/set', { body: { required: true } }, async ({ request, body }) => {
+    const isTrusted = request.headers.get('x-autoskill-bridge') === '1' || request.headers.get('x-autoskill-host') === 'dsh';
+    if (!isTrusted || request.headers.get('origin')) {
+      throw new HttpException(403, '只接受本地受信任宿主或命令行的清单登记请求');
+    }
+    const hostSessionId = identityHeader(request, 'x-autoskill-host-session') || '';
+    const taskSessionId = identityHeader(request, 'x-autoskill-session') || '';
+    const fallbackDraft = browserDraft.findDraftForHostSession(hostSessionId, { taskSessionId });
+    const draftSession = String(body.browser_session || fallbackDraft?.session || '');
+    const projectId = resolveOrAutoBindProject({
+      projectId: String(body.project_id || '').trim(),
+      hostSessionId,
+      taskSessionId,
+      browserSession: draftSession,
+      targetUrl: String(body.start_url || fallbackDraft?.start_url || ''),
+      dshHost: request.headers.get('x-autoskill-host') === 'dsh',
+    });
+    if (!projectId) throw new Error('scope.set 之前先用 autoskill_browser 打开被测网址（自动建项）');
+    let items = Array.isArray(body.items) ? body.items : [];
+    let source = 'items';
+    if (!items.length && body.file) {
+      const read = testScope.readScopeSource(String(body.file), { offset: Number(body.offset) || 0 });
+      if (read.kind === 'text') {
+        // A requirement document cannot be split into test items mechanically: hand the text over and let the model list them.
+        return {
+          ok: true,
+          project_id: projectId,
+          status: 'document',
+          ...read,
+          message: (read.next_offset ? `文档还没读完：再调 scope.set（换一个 request_id），payload 带同一个 file 和 offset:${read.next_offset} 读下一段。` : '')
+            + '读完后把要验证的功能点列成标题数组，调 scope.set 并在 payload.items 里登记（每个功能点一条正常、一条异常）。',
+        };
+      }
+      items = read.items;
+      source = 'cases';
+    }
+    testScope.setScope(projectId, items, { source, append: Boolean(body.append) });
+    syncScopeWithCases(projectId);
+    const scope = projectScope(projectId, 10);
+    const stepStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession || '');
+    return {
+      ok: true,
+      project_id: projectId,
+      status: 'registered',
+      scope,
+      message: `清单已登记 ${scope.total} 条，其中 ${scope.done} 条已有保存的用例。按编号逐条测，每条断言后调 case.submit 并带 item:<编号>；全部测完调 report.build。`,
+      ...(stepStatus ? { step_status: stepStatus } : {}),
+    };
   });
 
   app.post('/api/reports/build', { body: { required: true } }, async ({ request, body }) => {
@@ -2723,23 +3321,36 @@ function registerDeletionRoutes(app) {
     const isDshHost = request.headers.get('x-autoskill-host') === 'dsh';
     const coverageReason = String(body.reason ?? '').trim();
     const bounceKey = `${hostSessionId}\0${projectId}`;
-    const gapsBefore = isDshHost ? projectCrud(projectId).gaps : [];
+    // With a checklist the open items are what is missing; the CRUD verbs and page controls only speak for a task without one.
+    const scopeBefore = isDshHost ? projectScope(projectId, 8) : null;
+    const scopeOpen = scopeBefore ? scopeBefore.total - scopeBefore.done : 0;
+    const gapsBefore = isDshHost && !scopeBefore ? projectCrud(projectId).gaps : [];
+    const pagesBefore = isDshHost && !scopeBefore
+      ? projectPageGaps(projectId, resolveBoundTaskSession(hostSessionId, taskSessionId, draftSession || '', projectId), fallbackDraft?.last_url || '').slice(0, 3)
+      : [];
     // Ask once for the missing operations; the second call always goes through so the model can never loop here.
-    if (isDshHost && body.verify !== false && !coverageReason && gapsBefore.length && !_crudBounced.has(bounceKey)) {
+    if (isDshHost && body.verify !== false && !coverageReason && (gapsBefore.length || pagesBefore.length || scopeOpen) && !_crudBounced.has(bounceKey)) {
       _crudBounced.add(bounceKey);
-      const gapText = gapsBefore.map((row) => `${row.module} 未测 ${row.missing.join('、')}`).join('；');
+      const gapText = [
+        ...(scopeOpen ? [`清单还有 ${scopeOpen} 条没测：${scopeBefore.remaining.map(scopeLine).join('；')}${scopeOpen > scopeBefore.remaining.length ? ' 等' : ''}`] : []),
+        ...gapsBefore.map((row) => `${row.module} 未测 ${row.missing.join('、')}`),
+        ...(pagesBefore.length ? [`页面上没用过的功能（状态切换、各项配置都算）：${pageGapText(pagesBefore)}`] : []),
+      ].join('；');
       const bounceStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession);
       return {
         ok: false,
         project_id: projectId,
         status: 'coverage_incomplete',
         missing: gapsBefore,
-        message: `增删改查尚未测完：${gapText}。请继续补测这些操作（每条断言后 case.submit），测完再调 report.build；`
+        ...(pagesBefore.length ? { untested_controls: pagesBefore } : {}),
+        ...(scopeOpen ? { scope: scopeBefore } : {}),
+        message: `还没测完：${gapText}。请继续补测这些操作（每条断言后 case.submit），测完再调 report.build；`
           + '若页面确实没有该功能或无法测试，直接再调一次 report.build 并在 payload.reason 写明原因（第二次调用不再拦截）。',
         ...(bounceStatus ? { step_status: bounceStatus } : {}),
       };
     }
     const sessionBlocker = isRecord(fallbackDraft?.blocker) ? fallbackDraft.blocker : null;
+    if (draftSession) cancelAbandonTimer(draftSession);
     if (draftSession && agent.controllerPid(draftSession) !== null) cancelBrowserIdleTimer(draftSession);
     const verification = body.verify !== false
       ? await caseSubmission.verifyPending(projectId, {
@@ -2757,12 +3368,15 @@ function registerDeletionRoutes(app) {
     });
     const leftovers = candidatePublication.listUnpublished({ projectIds: [projectId] });
     const crudAfter = projectCrud(projectId);
+    const scopeAfter = projectScope(projectId, 8);
+    const scopeLeft = scopeAfter ? scopeAfter.total - scopeAfter.done : 0;
     const incompleteReasons = [
       ...(projects.cases(projectId).length + leftovers.length === 0 ? ['no_cases：尚未提交任何用例'] : []),
       ...(verification?.timed_out ? ['verification_timeout：冷启验真仍在进行，请稍后再调一次 report.build 等待结果'] : []),
       ...(leftovers.some((item) => item.candidate_status === 'blocked') ? ['cases_blocked：有用例受阻未能验真，详见测试报告'] : []),
       ...(!verification?.timed_out && leftovers.some((item) => item.candidate_status === 'pending') ? ['cases_not_verified：有用例尚未验真'] : []),
-      ...(crudAfter.gaps.length && !coverageReason ? [`crud_gaps：${crudAfter.gaps.map((row) => `${row.module} 未测 ${row.missing.join('、')}`).join('；')}`] : []),
+      ...(scopeLeft && !coverageReason ? [`scope_remaining：清单还有 ${scopeLeft} 条没测（${scopeAfter.remaining.map(scopeLine).join('；')}${scopeLeft > scopeAfter.remaining.length ? ' 等' : ''}）`] : []),
+      ...(crudAfter.gaps.length && !coverageReason && !scopeAfter ? [`crud_gaps：${crudAfter.gaps.map((row) => `${row.module} 未测 ${row.missing.join('、')}`).join('；')}`] : []),
       ...(sessionBlocker ? [`environment_blocker：${String(sessionBlocker.reason || sessionBlocker.category || '')}`] : []),
       ...(report.status !== 'ready' ? ['report_not_ready：报告文件未生成'] : []),
     ];
@@ -2779,11 +3393,26 @@ function registerDeletionRoutes(app) {
     if (closedBrowser && stepStatus) {
       stepStatus = { ...stepStatus, browser_open: false, browser_auto_closed: true };
     }
+    // What was delivered, in the words the model should repeat: a defect is a finding, a case that does not replay is ours to fix.
+    const isDefect = (item) => {
+      try { return candidatePublication.getCandidateCase(item.candidate_id, item.case_id).case_obj.extensions?.recording_result?.status === 'Fail'; } catch { return false; }
+    };
+    const defects = leftovers.filter(isDefect);
+    const needsFix = leftovers.filter((item) => !defects.includes(item));
+    const inLibrary = projects.cases(projectId).length;
+    const outcome = {
+      in_library: inLibrary,
+      product_bugs: defects.map((item) => item.case_id),
+      needs_fix: needsFix.map((item) => item.case_id),
+      message: `已入用例库 ${inLibrary} 条（可重复回放）；产品缺陷 ${defects.length} 条${defects.length ? '（见 Bug 清单）' : ''}；没通过回放的用例 ${needsFix.length} 条${needsFix.length ? `（${needsFix.map((item) => item.case_id).join('、')}，不是产品缺陷，原因见测试报告）` : ''}。向用户汇报时照这组数字说${needsFix.length ? '，不要说成全部通过' : ''}。`,
+    };
+    if (stepStatus && leftovers.length) stepStatus = { ...stepStatus, unpublished_cases: leftovers.length };
     return {
       ok: true,
       project_id: projectId,
       status: incompleteReasons.length ? 'incomplete' : 'complete',
       incomplete_reasons: incompleteReasons,
+      outcome,
       failed_cases: leftovers.filter((item) => item.candidate_status === 'failed').map((item) => item.case_id),
       crud: { modules: crudAfter.modules, ...(coverageReason ? { reason: coverageReason } : {}) },
       report_id: report.report_id,

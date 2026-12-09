@@ -584,6 +584,37 @@ function stepDisplay(step) {
   return { cls: 'action', label: '操作', body: step.text || '' };
 }
 
+// A control's human name is the accessible name of a role locator or the value of a label, placeholder or
+// visible-text locator. Test ids, CSS selectors and XPath are not names.
+const NAMED_LOCATOR_RE = /^(?:[\w-]+「([\s\S]+)」|(?:标签|占位提示|文字) ([\s\S]+?))(?: 第\d+个)?$/;
+
+function targetName(locators) {
+  for (const locator of locators) {
+    const match = NAMED_LOCATOR_RE.exec(locator);
+    if (match) return match[1] ?? match[2];
+  }
+  return '';
+}
+
+// The read-only drawer never shows locators: a generated step description embeds its primary locator, which
+// is replaced by the control's human name when one was recorded and dropped otherwise.
+function stepBody(step, label, body) {
+  const text = String(body ?? '');
+  const where = step.locators?.[0];
+  const at = where ? text.indexOf(where) : -1;
+  if (at < 0) return text;
+  let before = text.slice(0, at).trimEnd();
+  let after = text.slice(at + where.length).trimStart();
+  // What follows a table-sum check is the locator of its summary element.
+  if (after.startsWith('明细累加等于汇总 ')) after = '明细累加等于汇总';
+  const name = targetName(step.locators);
+  if (name) return `${before}「${name}」${after}`;
+  if (before.endsWith('（') && after.startsWith('）')) [before, after] = [before.slice(0, -1), after.slice(1)];
+  if (before === '在') before = '';
+  const rest = `${before} ${after.replace(/^的/, '')}`.trim();
+  return rest.startsWith(label) ? rest.slice(label.length).trimStart() : rest;
+}
+
 function candidateDrawerBanner(item) {
   const cls = item.candidate_status === 'pending' ? 'banner info' : 'banner bad';
   const reason = item.unpublished_reason ? `：${item.unpublished_reason}` : '';
@@ -598,8 +629,7 @@ function uiDrawerSections(projectId, item, caseUrl, isCandidate) {
       (item.steps || []).map((step) => {
         const badge = stepDisplay(step);
         return h('li', { class: step.check ? 'is-check' : '' },
-          h('span', { class: 'step-text' }, h('span', { class: 'tag ' + badge.cls }, badge.label), ' ', badge.body),
-          step.locators?.length > 1 && h('span', { class: 'step-sub' }, `备选定位：${step.locators.slice(1).join(' / ')}`));
+          h('span', { class: 'step-text' }, h('span', { class: 'tag ' + badge.cls }, badge.label), ' ', stepBody(step, badge.label, badge.body)));
       })))];
   if (!item.replayable) sections.push(h('div', { class: 'banner' }, icon('warn'), '这条用例没有可回放的步骤。'));
   else if (!isCandidate) {

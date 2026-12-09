@@ -1,6 +1,6 @@
 // Map host gestures to existing application services; business state lives in the Node.js 24 backend.
 export const READ_RESOURCES = ['context', 'run', 'report', 'operation'];
-export const TASK_OPERATIONS = ['binding.put', 'binding.select', 'plan.write', 'plan.append', 'case.submit', 'report.build', 'run.start', 'run.cancel', 'report.retry'];
+export const TASK_OPERATIONS = ['binding.put', 'binding.select', 'plan.write', 'plan.append', 'scope.set', 'case.submit', 'report.build', 'run.start', 'run.cancel', 'report.retry'];
 // The model only sees the direct-test operations; legacy plan operations stay callable but are not advertised.
 export const MODEL_TASK_OPERATIONS = TASK_OPERATIONS.filter((operation) => !operation.startsWith('plan.'));
 
@@ -61,6 +61,9 @@ export function taskRoute(operation, payload, identity, requestId) {
   }
   if (operation === 'plan.append') {
     return { path: '/api/plans/append', body: { ...body, project_id: payload.project_id ?? identity.project_id } };
+  }
+  if (operation === 'scope.set') {
+    return { path: '/api/scope/set', body: { ...body, project_id: payload.project_id ?? identity.project_id } };
   }
   if (operation === 'case.submit') {
     return { path: '/api/cases/submit', body: { ...body, project_id: payload.project_id ?? identity.project_id } };

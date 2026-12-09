@@ -749,11 +749,32 @@ function crudStepLabel(step) {
   return cleanText(locators.map((loc) => `${loc?.name ?? ''} ${loc?.value ?? ''}`).join(' '));
 }
 
+const CRUD_TITLE_RES = Object.freeze({
+  create: CRUD_CREATE_RE,
+  read: /(?:搜索|查询|检索|筛选|过滤|查看|详情|search|filter|query)/i,
+  update: /(?:编辑|修改|更新|\bedit\b|\bupdate\b)/i,
+  delete: /(?:删除|移除|\bdelete\b|\bremove\b)/i,
+});
+
+/**
+ * What the title says the case does, accepted only when the recorded flow could have done it. Icon-only buttons and
+ * fields named by a placeholder carry no verb, so the actions alone cannot tell a delete or a search from any other click.
+ */
+function declaredOps(title, flow) {
+  const text = cleanText(title);
+  if (!text) return [];
+  const clicks = flow.filter((item) => item.step.action === 'click' || item.step.action === 'dblclick').length;
+  const writes = flow.filter((item) => CRUD_WRITE_ACTIONS.has(item.step.action)).length;
+  const possible = { create: writes > 0 && clicks > 0, read: writes + clicks > 0, update: writes > 0 && clicks > 0, delete: clicks > 0 };
+  return CRUD_OPS.filter((op) => possible[op] && CRUD_TITLE_RES[op].test(text));
+}
+
 /**
  * Classify which create/read/update/delete operations a recorded UI flow really performs.
- * Only recorded actions count; titles are not trusted. A flow whose assertions expect an error is a negative case and covers nothing.
+ * Recorded actions decide; the title only names an operation the flow could have performed. A flow whose assertions
+ * expect an error is a negative case and covers nothing.
  */
-export function crudProfile(automation) {
+export function crudProfile(automation, { title = '' } = {}) {
   const rawActions = Array.isArray(automation?.actions) ? automation.actions.filter(isRecord) : [];
   const assertions = [
     ...rawActions.filter((step) => Object.hasOwn(step, 'assertion')),
@@ -793,7 +814,39 @@ export function crudProfile(automation) {
     firstWrite = -1;
   }
   if (flow.some((item) => isClick(item) && CRUD_READ_RE.test(item.label))) ops.add('read');
+  for (const op of declaredOps(title, flow)) ops.add(op);
   return { ops: CRUD_OPS.filter((op) => ops.has(op)), negative };
+}
+
+// Controls a case is expected to exercise; links and options are navigation and data rather than functions of the page.
+const FEATURE_ROLES = new Set(['button', 'switch', 'checkbox', 'radio', 'tab', 'combobox', 'textbox', 'searchbox', 'menuitem', 'slider', 'spinbutton']);
+const FEATURE_SKIP_RE = /^(?:取消|关闭|返回|确定|确认|刷新|重置|收起|展开|更多|上一页|下一页|首页|尾页|\d+|cancel|close|back|ok)$|关闭此对话框|条\/页|前往|登录|退出|注销|验证码/i;
+const featureName = (value) => cleanText(value).replace(/\s*[*:：]\s*$/, '');
+
+/**
+ * Per visited page, the controls no saved case has operated yet. The four CRUD verbs call a module done after one edit;
+ * a page with twenty settings, or a record with several statuses, is covered only when each of those controls has been used.
+ */
+export function untestedControls(controlsByRoute, cases, { perPage = 8 } = {}) {
+  const used = (Array.isArray(cases) ? cases : [])
+    .flatMap((item) => (Array.isArray(item?.extensions?.automation?.actions) ? item.extensions.automation.actions : []))
+    .filter((step) => isRecord(step) && typeof step.action === 'string')
+    .map((step) => crudStepLabel(step).toLowerCase())
+    .filter(Boolean);
+  const rows = [];
+  for (const [page, list] of Object.entries(isRecord(controlsByRoute) ? controlsByRoute : {})) {
+    const names = new Set();
+    const touched = new Set();
+    for (const ctrl of Array.isArray(list) ? list : []) {
+      const name = featureName(ctrl?.name);
+      if (!FEATURE_ROLES.has(ctrl?.role) || name.length < 2 || name.length > 24 || FEATURE_SKIP_RE.test(name)) continue;
+      if (used.some((label) => label.includes(name.toLowerCase()))) touched.add(name);
+      else names.add(name);
+    }
+    // A page the flow only passed through (one click to move on) is not under test: naming its controls sends the model off task.
+    if (names.size && touched.size >= 2) rows.push({ page, missing: [...names].slice(0, perPage), total: names.size });
+  }
+  return rows;
 }
 
 /** Summarize per-module CRUD coverage from cases carrying `extensions.crud`; only modules with at least one tested operation are listed. */

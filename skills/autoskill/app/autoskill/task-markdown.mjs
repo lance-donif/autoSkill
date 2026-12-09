@@ -21,6 +21,15 @@ export function _text(value, limit = 160) {
   return text.replace(/([\\`*_[\]|])/g, '\\$1');
 }
 
+/** A stored timestamp in the machine's local time; anything that is not a timestamp is returned as it is. */
+export function localTime(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T/.test(value)) return value;
+  const at = new Date(value);
+  if (Number.isNaN(at.getTime())) return value;
+  const two = (n) => String(n).padStart(2, '0');
+  return `${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())} ${two(at.getHours())}:${two(at.getMinutes())}:${two(at.getSeconds())}`;
+}
+
 export function _rounds(snapshot) {
   if (snapshot.kind === 'recording') return '录制定义，尚未回放';
   const roundSet = new Set();
@@ -98,7 +107,7 @@ export function render(snapshot, { excelLink = null, excel_link = null } = {}) {
     `- 项目：${_text(project.name || snapshot.project_id)}`,
     `- 任务：${_text(snapshot.title)}（${_text(snapshot.task_id)}）`,
     `- 轮次：${_rounds(snapshot)}`,
-    `- 时间：${_text(started)} → ${_text(finished)}`,
+    `- 时间：${_text(localTime(started))} → ${_text(localTime(finished))}`,
     `- 环境：${environment.length ? _text(environment.map((v) => String(v)).join('；'), 240) : '未记录'}`,
     `- 账号：${_text(accountText, 120)}`,
     `- 执行/流程状态：${_text(snapshot.status)}`,
@@ -112,20 +121,31 @@ export function render(snapshot, { excelLink = null, excel_link = null } = {}) {
     '| 结果 | 数量 |',
     '| --- | ---: |',
   ];
+  // A blocked case is grouped under NotRun; the table names it the way the line above does.
+  const blockedRows = Math.min(stats.blocked ?? 0, summary.counts.NotRun ?? 0);
   for (const [status, label] of Object.entries(LABELS)) {
-    lines.push(`| ${label} | ${summary.counts[status] ?? 0} |`);
+    lines.push(`| ${label} | ${(summary.counts[status] ?? 0) - (status === 'NotRun' ? blockedRows : 0)} |`);
   }
+  if (blockedRows) lines.push(`| 受阻 | ${blockedRows} |`);
   lines.push('', '## 主要问题', '');
   const issues = summary.issues || [];
   for (const issue of issues.slice(0, 5)) {
     let reason = String(issue.reason || '具体原因见 Excel').trim().split(/\r?\n/)[0] ?? '';
     if (reason.startsWith('{') || reason.startsWith('[')) reason = '原因明细见 Excel';
-    lines.push(`- ${_text(issue.case_id)}：${_text(LABELS[issue.status] ?? issue.status)}；${_text(reason)}`);
+    lines.push(`- ${_text(issue.case_id)}：${issue.blocked ? '受阻' : _text(LABELS[issue.status] ?? issue.status)}；${_text(reason)}`);
   }
   if (issues.length > 5) {
     lines.push(`- 另有 ${issues.length - 5} 项问题，详见 Excel。`);
   }
   if (!issues.length) lines.push('本次汇总未发现主要问题。');
+  const repairs = summary.repair_cases || [];
+  if (repairs.length) {
+    // A case that does not replay is a problem with the case, its data or the environment: it is listed here, never as a bug.
+    lines.push('', '## 待修复用例（不是产品缺陷）', '', '| 用例 | 标题 | 状态 | 原因 |', '| --- | --- | --- | --- |');
+    for (const row of repairs) {
+      lines.push(`| ${_text(row.case_id)} | ${_text(row.title, 60)} | ${row.blocked ? '受阻' : '回放未通过'} | ${_text(row.reason, 200)} |`);
+    }
+  }
   const crudModules = Array.isArray(snapshot.crud?.modules) ? snapshot.crud.modules : [];
   if (crudModules.length || snapshot.crud?.reason) {
     const label = (ops) => (ops.length ? ops.map((op) => CRUD_LABELS[op] ?? op).join('、') : '无');

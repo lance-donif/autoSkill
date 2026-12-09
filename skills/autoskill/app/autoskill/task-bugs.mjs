@@ -179,7 +179,7 @@ export function render(snapshot, { excelLink = null, excel_link = null } = {}) {
     '',
     `- 项目：${formatText(project.name || snapshot.project_id)}`,
     `- 任务：${formatText(snapshot.task_id)}；轮次：${taskMarkdown._rounds(snapshot)}`,
-    `- 时间：${formatText(metadata.finished_at || metadata.updated_at || metadata.created_at)}`,
+    `- 时间：${formatText(taskMarkdown.localTime(metadata.finished_at || metadata.updated_at || metadata.created_at))}`,
     `- 环境：${formatText(summary.environment.join('；'))}`,
     `- 账号：${formatText(accountText, 120)}`,
     `- 任务状态：${formatText(taskMarkdown.LABELS[snapshot.status] ?? snapshot.status)}`,
@@ -208,7 +208,10 @@ export function render(snapshot, { excelLink = null, excel_link = null } = {}) {
   } else if (nonBugIssues.length || resolvedIssues.length) {
     lines.push('', '本轮未发现未决产品缺陷候选；脚本/环境问题与已复测通过的历史记录见下方分区。');
   }
-  if (nonBugIssues.length) {
+  if (nonBugIssues.length && snapshot.kind === 'project') {
+    // In a delivery the bug list holds product defects only; cases that do not replay are ours to fix and sit in the report.
+    lines.push('', `另有 ${nonBugIssues.length} 条用例没通过回放，属于用例、数据或环境问题，不是产品缺陷：见测试报告的「待修复用例」。`);
+  } else if (nonBugIssues.length) {
     lines.push('', `## 非产品缺陷（脚本/定位器/环境阻塞，${nonBugIssues.length} 条）`);
     for (const issue of nonBugIssues) lines.push(...issueLines(issue));
   }

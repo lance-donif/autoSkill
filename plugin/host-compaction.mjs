@@ -12,6 +12,8 @@ export const COMPACTION_TIERS = Object.freeze({
 });
 const OWN_FIELDS = Object.freeze(['headroomTokens', 'maxTokens']);
 
+const PRESET_REASON = '这个版本的 DSH 把自动压缩放在会话预设里，这个开关改不到；什么时候压缩由 DSH 里模型配置的上下文窗口决定（把窗口填成模型的真实大小即可）。页面内容上限仍按这里选的档位生效';
+
 const writtenByTier = (config) => Object.values(COMPACTION_TIERS).some((tier) => OWN_FIELDS.every((key) => config[key] === tier[key]));
 
 /** Next raw config for the compaction row; switching off removes only a pair of values one of the tiers wrote. */
@@ -31,13 +33,20 @@ export async function applyCompactionChoice(ctx, choice) {
     if (!editor) return { ok: false, ...wanted, reason: '当前 DSH 没有提供配置编辑服务' };
     const entry = editor.entries().find((row) => row.options?.id === COMPACTION_ROW);
     if (!entry) return { ok: false, ...wanted, reason: '当前 DSH 没有启用自动压缩（compaction-basic）' };
+    // Desktop DSH ships this row switched off and runs compaction from each session's preset, which the editor cannot reach.
+    if (entry.options?.disabled === true || (Object.hasOwn(entry, 'fiber') && entry.fiber === undefined)) {
+      return { ok: false, ...wanted, final: true, reason: PRESET_REASON };
+    }
     const current = entry.options.config ?? {};
     if (!isDeepStrictEqual(nextCompactionConfig(current, choice), current)) {
       await editor.edit(entry, (latest) => nextCompactionConfig(latest, choice));
     }
     return { ok: true, ...wanted, reason: null };
   } catch (error) {
-    return { ok: false, ...wanted, reason: String(error?.message ?? error).slice(0, 200) };
+    const message = String(error?.message ?? error);
+    // The editor refuses a row that is not running; that is the same switched-off row, seen one step later.
+    if (/no longer available/i.test(message)) return { ok: false, ...wanted, final: true, reason: PRESET_REASON };
+    return { ok: false, ...wanted, reason: message.slice(0, 200) };
   }
 }
 
@@ -57,7 +66,7 @@ export function attachCompactionTuning(ctx, spec, { intervalMs = 5000, fetch: re
       const outcome = await applyCompactionChoice(ctx, choice);
       failures = outcome.ok ? 0 : failures + 1;
       // A row that is still loading at start-up deserves a few more tries; after that the reason stands until the choice changes.
-      if (outcome.ok || failures >= 3) { handled = signature; failures = 0; }
+      if (outcome.ok || outcome.final || failures >= 3) { handled = signature; failures = 0; }
       await request(spec.origin + '/api/host/compaction-state', { method: 'POST', headers: json, body: JSON.stringify(outcome),
         signal: AbortSignal.timeout(3000) });
     } catch { /* the dashboard is restarting; the next tick reads it again */ }

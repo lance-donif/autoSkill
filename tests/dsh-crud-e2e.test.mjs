@@ -2,7 +2,7 @@
 // login with captcha -> create / edit / search / delete on one record -> report.build -> Excel + report + bug list + replayable cases.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -10,6 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { startHarness } from '../scripts/dsh-harness.mjs';
 import * as browserConfig from '../skills/autoskill/app/autoskill/browser-config.mjs';
+import { loadWorkbook } from '../skills/autoskill/app/autoskill/xlsx.mjs';
 import { MOCK_LOGIN, makeServer } from '../skills/autoskill/examples/agent-studio/server.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -44,7 +45,7 @@ async function fixture(t, { login = false, bugs = [], idleTtlMs = null } = {}) {
   };
   const snap = async () => {
     const text = await browser('snapshot', '-i');
-    return JSON.parse(text.split('\n[步骤状态]')[0]).data.snapshot;
+    return JSON.parse(text.split('\n[进度]')[0]).data.snapshot;
   };
   const ref = (snapshot, pattern) => {
     const line = snapshot.split('\n').find((candidate) => pattern.test(candidate));
@@ -65,6 +66,18 @@ async function fixture(t, { login = false, bugs = [], idleTtlMs = null } = {}) {
   return { base: `http://127.0.0.1:${site.serverPort}`, harness, browser, task, snap, ref, signIn, site };
 }
 
+function workbookText(file) {
+  const book = loadWorkbook(file);
+  try {
+    const sheet = book.getSheet('功能测试用例');
+    const cells = [];
+    for (let r = 1; r <= sheet.max_row; r += 1) for (let c = 1; c <= 14; c += 1) cells.push(String(sheet.cell(r, c).value ?? ''));
+    return cells.join('\n');
+  } finally {
+    book.close();
+  }
+}
+
 const caseBody = (title, steps, expected, extra = {}) => ({ module: '智能体管理', title, steps, expected, ...extra });
 
 test('model-facing flow: login once, walk create/edit/search/delete on one record, deliver the three files and replayable cases', { skip: liveSkip(), timeout: 600_000 }, async (t) => {
@@ -79,7 +92,7 @@ test('model-facing flow: login once, walk create/edit/search/delete on one recor
     + " item.addEventListener('click', () => { item.textContent = '裸菜单项已点'; }); document.body.prepend(item); return 1; })()");
   await browser('click', ref(await snap(), /generic "裸菜单项"/));
   assert.match(await snap(), /generic "裸菜单项已点"/);
-  assert.equal(login.data.deferred_verify, true, 'DSH submits stage in seconds; verification happens once at report.build');
+  assert.equal(login.data.verdict?.result, 'passed', `a saved case is replayed on the spot, the login case included: ${login.text}`);
 
   // The model thinks for a while: the idle window closes the browser and the login with it.
   await delay(IDLE_TTL_MS + 2500);
@@ -106,7 +119,8 @@ test('model-facing flow: login once, walk create/edit/search/delete on one recor
   const created = await task('case.submit', 's1', caseBody('验证新增智能体成功', ['1. 点击创建智能体', '2. 填写名称、业务域与描述', '3. 点击确定'], ['1. 弹出创建弹窗', '2. 表单可填写', '3. 进入配置页并显示新名称']));
   assert.equal(created.state, 'completed', created.text);
   assert.match(created.text, /未测 查询、编辑、删除/, 'the status bar names what is still missing');
-  assert.match(created.text, /禁止早停/, 'staged cases must keep the stop gate closed');
+  assert.equal(created.data.verdict?.result, 'passed', created.text);
+  assert.match(created.text, /不要结束/, 'saved cases without a report must keep the stop gate closed');
 
   // Asking for the report too early is bounced exactly once.
   const early = await task('report.build', 'r1');
@@ -147,7 +161,9 @@ test('model-facing flow: login once, walk create/edit/search/delete on one recor
   assert.equal(report.data.status, 'complete', report.text);
   assert.deepEqual(report.data.incomplete_reasons, []);
   assert.deepEqual(report.data.crud.modules, [{ module: '智能体管理', tested: ['新增', '查询', '编辑', '删除'], missing: [] }]);
-  assert.equal(report.data.verification.published_ids.length, 5, `login + four operations should pass cold replay: ${report.text}`);
+  assert.equal(report.data.outcome.in_library, 5, `login + four operations were replayed into the library as they were saved: ${report.text}`);
+  assert.deepEqual([report.data.outcome.product_bugs, report.data.outcome.needs_fix], [[], []]);
+  assert.match(report.text, /\[交付\] 已入用例库 5 条/);
   assert.match(report.text, /用例库:5条/);
 
   const { excel, markdown, bugs } = report.data.delivery;
@@ -157,9 +173,13 @@ test('model-facing flow: login once, walk create/edit/search/delete on one recor
   const reportText = readFileSync(markdown, 'utf8');
   assert.match(reportText, /## 增删改查覆盖/);
   assert.match(reportText, /\| 智能体管理 \| 新增、查询、编辑、删除 \| 无 \|/);
+  assert.ok(reportText.replaceAll('\\', '').includes(`账号：${MOCK_LOGIN.username}`), `the report names the account the login case signs in with: ${reportText.slice(0, 400)}`);
 
   const listed = await (await fetch(`${harness.origin}/api/cases`)).text();
-  for (const id of report.data.verification.published_ids) assert.ok(listed.includes(id), `#/cases should list ${id}`);
+  for (const saved of [login, created, edited, searched, removed]) assert.ok(listed.includes(saved.data.case_id), `#/cases should list ${saved.data.case_id}`);
+  const sheetText = workbookText(excel);
+  assert.ok(sheetText.includes(`已按登录用例 ${login.data.case_id} 登录系统（账号 ${MOCK_LOGIN.username}）`), `cases that need the login say so in their preconditions: ${sheetText.slice(0, 1200)}`);
+  assert.ok(!sheetText.includes('待确认：必要前置条件'), 'no delivered case carries a placeholder precondition');
 
   // The published cases replay again from a cold start: fresh login, fresh record name.
   const rerun = await task('run.start', 'run1', { request: { family: 'replay', headed: false } });
@@ -198,16 +218,55 @@ test('a seeded defect ends up in the bug list while the working cases are still 
   await browser('click', ref(page, /button "确认删除"/));
   const failedAssert = await browser('assert', 'contains', 'body', '暂无匹配的智能体');
   assert.doesNotMatch(failedAssert, /"passed":true/, 'the seeded defect leaves the record in the list');
-  const removed = await task('case.submit', 's2', caseBody('验证删除智能体成功', ['1. 搜索并删除新建的智能体'], ['1. 智能体从列表消失'], { no_login: true }));
-  assert.equal(removed.state, 'completed', `a failed expectation is a finding and must still be recorded: ${removed.text}`);
+  const refused = await task('case.submit', 's2', caseBody('验证删除智能体成功', ['1. 搜索并删除新建的智能体'], ['1. 智能体从列表消失'], { no_login: true }));
+  assert.equal(refused.state, 'failed', 'a check that did not hold is not saved as a passing case');
+  assert.match(refused.text, /bug.{1,8}实际现象/, 'the refusal says how to record a product defect');
+  const removed = await task('case.submit', 's3', caseBody('验证删除智能体成功', ['1. 搜索并删除新建的智能体'], ['1. 智能体从列表消失'], { no_login: true, bug: '确认删除后记录仍在列表里' }));
+  assert.equal(removed.state, 'completed', `a declared defect is a finding and must be recorded: ${removed.text}`);
+  assert.equal(removed.data.verdict?.result, 'bug', removed.text);
+  assert.deepEqual(removed.data.published_ids, [], 'a defect never enters the library as a passing case');
 
   const bounced = await task('report.build', 'r1');
   assert.equal(bounced.data.status, 'coverage_incomplete', bounced.text);
   const report = await task('report.build', 'r1', { reason: '本轮只验证新增与删除' });
   assert.equal(report.data.status, 'complete', report.text);
-  assert.equal(report.data.verification.published_ids.length, 1, report.text);
-  assert.equal(report.data.failed_cases.length, 1, 'the delete case stays a candidate');
+  assert.equal(report.data.outcome.in_library, 1, report.text);
+  assert.deepEqual(report.data.outcome.product_bugs, [removed.data.case_id], 'the delete case is delivered as a product defect');
+  assert.deepEqual(report.data.outcome.needs_fix, [], 'a defect is not a case to repair');
   assert.ok(report.data.report.bugs_count >= 1, report.text);
   assert.match(readFileSync(report.data.delivery.bugs, 'utf8'), /验证删除智能体成功/);
   assert.match(readFileSync(report.data.delivery.markdown, 'utf8'), /未测说明：本轮只验证新增与删除/);
+});
+
+test('a session interrupted before report.build still gets its saved case into the library, and the next open lists it', { skip: liveSkip(), timeout: 600_000 }, async (t) => {
+  const { base, harness, browser, task, snap, ref } = await fixture(t, { idleTtlMs: 3000 });
+
+  await browser('open', `${base}/`);
+  let page = await snap();
+  await browser('click', ref(page, /button "创建智能体"/));
+  page = await snap();
+  await browser('fill', ref(page, /textbox "智能体名称"/), '中断智能体{{random}}');
+  await browser('select', ref(page, /combobox "所属业务域"/), '企业服务域');
+  await browser('fill', ref(page, /textbox "智能体功能描述"/), '用于验证中断后仍入库');
+  await browser('click', ref(page, /button "确定"/));
+  page = await snap();
+  await browser('assert', 'contains', ref(page, /heading "中断智能体/), '中断智能体{{random}}');
+  const saved = await task('case.submit', 's1', caseBody('验证新增智能体成功', ['1. 新建智能体'], ['1. 创建成功'], { no_login: true }));
+  assert.equal(saved.data.verdict?.result, 'passed', saved.text);
+  const library = await (await fetch(`${harness.origin}/api/cases`)).json();
+  assert.equal(library.total, 1, 'the saved case is in the case library as soon as it is saved');
+  assert.match(JSON.stringify(library), /验证新增智能体成功/);
+
+  // The model stops here and never calls report.build: the browser idles out, the grace period passes, the server writes the report.
+  const delivered = join(harness.workspace ?? '', 'autoSkill交付');
+  let written = false;
+  for (let i = 0; i < 60 && !written; i += 1) {
+    await delay(2000);
+    written = existsSync(delivered) && readdirSync(delivered, { recursive: true }).some((name) => String(name).endsWith('.md'));
+  }
+  assert.ok(written, 'an interrupted session still gets its report without report.build');
+
+  // The next attempt opens the same site and is told what is already saved.
+  const reopened = await browser('open', `${base}/`);
+  assert.match(reopened, /"saved_cases":\["验证新增智能体成功"\]/, reopened.slice(0, 600));
 });

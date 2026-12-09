@@ -89,6 +89,7 @@ function createMockElement(doc, tag, attrs = {}, children = []) {
     getBoundingClientRect: () => el._rect,
     closest: (selectorList) => findClosestNode(el, selectorList),
     querySelectorAll: (selectorList) => queryDescendants(el, selectorList),
+    querySelector: (selectorList) => queryDescendants(el, selectorList)[0] ?? null,
   };
   for (const child of children) {
     child.parentElement = el;

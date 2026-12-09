@@ -730,8 +730,8 @@ async function buildCandidateCase(projectId, payload, {
     c = builder.ui_case(caseId, title, normalizeUiAutomation(payload, info, config, current), {
       module: moduleName, depends_on: dependsOn, category, source: 'autoskill case submit',
     });
-    // Tag what the recorded flow really does so coverage is judged from actions, not titles.
-    if (!payload.as_login) c.extensions.crud = crudProfile(c.extensions.automation);
+    // Tag what the recorded flow really does; the title only names an operation the flow could have performed.
+    if (!payload.as_login) c.extensions.crud = crudProfile(c.extensions.automation, { title });
   } else {
     const api = normalizeApiFields(payload, current);
     c = builder.api_case(caseId, title, api.method, api.path, api.assertions, {
@@ -741,6 +741,9 @@ async function buildCandidateCase(projectId, payload, {
     c.extensions.execution = { api_only: true };
   }
   applyMetadata(c, payload, current);
+  // A case the tester saved as a product defect keeps that verdict whatever a later replay shows.
+  const defect = typeof payload.recorded_defect === 'string' ? payload.recorded_defect.trim() : '';
+  if (defect) c.extensions.recording_result = { status: 'Fail', reason: defect };
 
   let [planFolderPath, designNote] = [null, null];
   if (planCase) {
@@ -1040,6 +1043,18 @@ async function submitKernel(projectId, items, {
       : { case_id: firstEntry.case.id, action: receipt.action, run_ids: receipt.run_ids },
   });
   return receipt;
+}
+
+/** The result a verification left for one case, or null when no run got as far as that case. */
+export function replayRow(runIds, caseId, { root = workspace() } = {}) {
+  for (const runId of [...(Array.isArray(runIds) ? runIds : [])].reverse()) {
+    const row = database.one(
+      'SELECT status, category, reason, actual FROM results WHERE run_id = ? AND case_id = ? AND prerequisite = 0 ORDER BY id DESC LIMIT 1',
+      [runId, caseId], root,
+    );
+    if (row) return row;
+  }
+  return null;
 }
 
 export async function verifyPending(projectId, {

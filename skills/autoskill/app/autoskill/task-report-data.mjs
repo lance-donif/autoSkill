@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import * as candidatePublication from './candidate-publication.mjs';
+import { loginAccount } from './case-document.mjs';
 import { crudCoverage } from './control-playbooks.mjs';
 import { store as storeDataRef } from './data-refs.mjs';
 import { one, rows as queryRows } from './database.mjs';
@@ -164,8 +165,69 @@ function isBlocked(group, snapshot) {
     const res = item.result || {};
     const detail = isRecord(res.detail) ? res.detail : {};
     if (res.status === 'Blocked' || res.category === 'blocked' || detail.execution_blocker) return true;
+    if (!item.result && item.execution_blocked) return true;
   }
   return snapshot.status === 'Blocked' && group.items.every((item) => !item.result);
+}
+
+const SCRIPT_LOCATOR_CATEGORIES = new Set(['locator_not_found', 'entry_not_found', 'missing_variable']);
+const EXECUTION_CATEGORIES = new Set(['timeout', 'environment', 'missing_secret', 'unauthorized_origin', 'blocked']);
+// Kinds that say something about the product; every other kind is a problem with the case, its data or its environment.
+export const PRODUCT_ISSUE_KINDS = new Set(['business', 'unverified', 'recording', 'historical']);
+
+function replayIssueKind(item) {
+  const result = item.result || {};
+  const category = String(result.category || '').trim();
+  if (SCRIPT_LOCATOR_CATEGORIES.has(category)) return 'script_locator';
+  if (EXECUTION_CATEGORIES.has(category) || result.status === 'Blocked') return 'execution';
+  if (!item.result) return item.execution_blocked ? 'execution' : null;
+  if (observationVerdict(item) !== 'Fail') return null;
+  const business = result.detail?.business_status === 'Fail' || category === 'assertion_failed' || Boolean(item.manual_mark);
+  if (business) return item.evidence_valid ? 'business' : 'unverified';
+  // A replay that reported Pass but whose evidence no longer matches proves nothing about the product.
+  return item.evidence_valid || result.status !== 'Pass' ? 'execution' : 'evidence';
+}
+
+export function issueKinds(item) {
+  const historical = item.historical_result || {};
+  if (historical.status === 'Fail' || historical.business_status === 'Fail') return ['historical'];
+  const kinds = [];
+  const replayed = replayIssueKind(item);
+  if (replayed) kinds.push(replayed);
+  // A failure the tester recorded stays a finding even when the replay itself could not run.
+  if (item.recording_result?.status === 'Fail') kinds.push('recording');
+  return kinds;
+}
+
+/** Every case version with a failing or blocked observation, split into product defects and case problems. */
+export function caseProblems(snapshot, groups = null) {
+  const found = [];
+  for (const group of groups ?? logicalCases(snapshot)) {
+    const failing = [];
+    for (const item of group.items) {
+      const kinds = issueKinds(item);
+      if (!kinds.length && !item.result && snapshot.status === 'Blocked') kinds.push('execution');
+      for (const kind of kinds) failing.push([item, kind]);
+    }
+    if (!failing.length) continue;
+    const kinds = [...new Set(failing.map(([, kind]) => kind))];
+    const resolved = group.final_status === 'Pass';
+    const product = kinds.some((kind) => PRODUCT_ISSUE_KINDS.has(kind));
+    found.push({ group, failing, kinds, resolved, product, is_product_bug: !resolved && product });
+  }
+  return found;
+}
+
+function repairCases(snapshot, groups) {
+  return caseProblems(snapshot, groups)
+    .filter((problem) => !problem.resolved && !problem.product)
+    .map((problem) => ({
+      case_id: problem.group.definition.id,
+      title: problem.group.definition.title ?? '',
+      kinds: problem.kinds,
+      blocked: isBlocked(problem.group, snapshot),
+      reason: [...new Set(problem.failing.map(([item]) => item.result?.reason || item.note).filter(Boolean).map(String))].join('；'),
+    }));
 }
 
 function istqbConclusion(total, executed, failed, blocked, notRun) {
@@ -251,6 +313,7 @@ export function taskSummary(snapshot) {
       issues.push({
         case_id: group.definition.id,
         status: group.status,
+        blocked: isBlocked(group, snapshot),
         reason: [...new Set(reasons)].join('；'),
         run_ids: group.run_ids,
       });
@@ -282,6 +345,7 @@ export function taskSummary(snapshot) {
     conclusion: istqb.conclusion,
     accounts,
     account: accounts.join('、'),
+    repair_cases: repairCases(snapshot, groups),
     issues,
     coverage: snapshot.coverage || null,
     run_ids: snapshot.run_ids || [],
@@ -597,6 +661,8 @@ function candidateDeliveryItem(candMeta, { root = workspace() } = {}) {
         result: { ...resRow, detail: parseJson(resRow.detail, {}) },
         run_id: resRow.run_id,
         evidence_valid: valid,
+        // What the tester saw while recording stays with the case, whatever the replay shows.
+        ...(caseObj.extensions?.recording_result ? { recording_result: caseObj.extensions.recording_result } : {}),
         note: found.unpublished_reason || (valid ? '' : '执行证据不足或未通过冷启验真'),
       };
     }
@@ -647,6 +713,9 @@ export function projectDeliverySnapshot(projectId, {
   }
   const targetUrl = formatTargetUrl(projectInfo.start_url, projectInfo.base_url, projectId);
   const environment = targetUrl ? [`被测地址：${targetUrl}`] : [];
+  // The account under test is the one the project's login case signs in with.
+  const loginId = projects.auth(projectId, root)?.ui_case;
+  const account = loginAccount(loginId ? definitions.find((c) => c.id === loginId) : null);
   const summaryRows = cases.map((item) => item.result).filter(Boolean);
   const times = summaryRows.map((r) => r.started_at).filter(Boolean).sort();
   return {
@@ -668,6 +737,7 @@ export function projectDeliverySnapshot(projectId, {
       created_at: times[0] ?? null,
       finished_at: times[times.length - 1] ?? null,
       case_ids: cases.map((item) => item.definition.id),
+      ...(account ? { account_label: account } : {}),
     },
   };
 }

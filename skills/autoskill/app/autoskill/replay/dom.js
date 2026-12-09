@@ -118,7 +118,8 @@
       if (node.nodeType !== 1 || node.getRootNode() !== root) throw new Error('XPath 结果必须是当前上下文内的元素');
       out.push(node);
     }
-    return out;
+    // A recorded path may be unique only among what the user can see: closed dialogs and dropdowns stay in the DOM.
+    return locator.visible ? out.filter(rendered) : out;
   }
 
   function find(locator) {
@@ -216,6 +217,51 @@
       }
     }
     return null;
+  }
+  // XPath candidates for a recorded element, most meaningful first. Each one is kept only when, right now, it selects
+  // exactly this element (among all matches, or among the rendered ones), so replay can never land on a namesake.
+  function xpathLocators(el) {
+    const anchored = xpathCandidate(el);
+    if (root.nodeType !== 9) return anchored ? [anchored] : [];
+    const strong = [];
+    const seen = new Set();
+    const add = (value) => {
+      if (seen.has(value)) return;
+      seen.add(value);
+      let plain;
+      try { plain = find({ by: 'xpath', value }); } catch { return; }
+      if (plain.length === 1 && plain[0] === el) { strong.push({ by: 'xpath', value }); return; }
+      // An ordinal among several visible namesakes is never recorded: on a page that renders in stages it shifts.
+      const shown = plain.filter(rendered);
+      if (shown.length === 1 && shown[0] === el) strong.push({ by: 'xpath', value, visible: true });
+    };
+    const plainTag = el.namespaceURI === 'http://www.w3.org/1999/xhtml' && /^[a-z][a-z0-9]*$/.test(el.localName);
+    const node = plainTag ? el.localName : '*[local-name()=' + xpathLiteral(el.localName) + ']';
+    const tests = [];
+    const testid = el.getAttribute('data-testid');
+    if (testid) tests.push('@data-testid=' + xpathLiteral(testid));
+    if (stableId(el.id)) tests.push('@id=' + xpathLiteral(el.id));
+    for (const attribute of ['placeholder', 'aria-label', 'title', 'name', 'alt']) {
+      const value = el.getAttribute(attribute);
+      if (value && value.length <= 80 && !/\d{4,}/.test(value)) tests.push('@' + attribute + '=' + xpathLiteral(value));
+    }
+    const own = norm(el.textContent);
+    if (!FIELD.test(el.tagName) && own && own.length <= 60) tests.push('normalize-space(.)=' + xpathLiteral(own));
+    for (const test of tests) add('//' + node + '[' + test + ']');
+    const label = FIELD.test(el.tagName) ? labelText(el) : '';
+    if (label && label.length <= 60) add('//label[normalize-space(.)=' + xpathLiteral(label) + ']/following::' + node + '[1]');
+    const scopes = [];
+    for (let up = el.parentElement; up && up !== root.body && scopes.length < 2; up = up.parentElement) {
+      const title = up.getAttribute('aria-label');
+      if (title && /^(dialog|alertdialog)$/.test(up.getAttribute('role') || '')) scopes.push('//*[@role=' + xpathLiteral(up.getAttribute('role')) + '][@aria-label=' + xpathLiteral(title) + ']');
+      else if (stableId(up.id)) scopes.push('//*[@id=' + xpathLiteral(up.id) + ']');
+    }
+    for (const scope of scopes) {
+      for (const test of tests) add(scope + '//' + node + '[' + test + ']');
+    }
+    const out = strong.slice(0, 4);
+    if (anchored && !out.some((item) => item.value === anchored.value)) out.push(anchored);
+    return out;
   }
   function businessLocator(el, controlRole, name) {
     // Scope repeated controls to a real row/card identity, using only existing locator types.
@@ -346,14 +392,72 @@
     const distance = (el) => { const b = el.getBoundingClientRect(); return Math.abs(b.x - ref.box.x) + Math.abs(b.y - ref.box.y); };
     return pool.slice().sort((a, b) => distance(a) - distance(b))[0];
   }
+  const LAYER = '[role="dialog"],[aria-modal="true"],dialog[open],.el-dialog,.el-drawer,.el-message-box,.ant-modal,.ant-drawer';
+  // The topmost open modal layer: nothing behind it can be clicked.
+  function layer() {
+    const open = Array.from(root.querySelectorAll(LAYER)).filter((el) => rendered(el) && getComputedStyle(el).visibility !== 'hidden');
+    if (!open.length) return null;
+    const el = open.find((item) => item.contains(open.at(-1)));
+    const heading = el.querySelector('.el-dialog__title,.el-drawer__title,.el-message-box__title,.ant-modal-title,.ant-drawer-title,[role="heading"],h1,h2,h3,h4');
+    const title = norm(heading?.textContent || el.getAttribute('aria-label') || '').slice(0, 40);
+    return { el, title, selector: describe(el).locators.find((item) => item.by === 'css' || item.by === 'id' || item.by === 'testid') ?? null };
+  }
+  // Whether a real click at the element's centre lands on it.
+  function reachable(el) {
+    const box = el.getBoundingClientRect();
+    const hit = (box.width || box.height) && el.ownerDocument.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+    return Boolean(hit && (hit === el || el.contains(hit)));
+  }
+  // What a failed click ran into: the same widget (click that instead), or something in front of the page.
+  function cover(spec) {
+    const el = spec.ref ? fromRef(spec.ref) : find(spec.locator)[spec.locator.nth || 0];
+    if (!el) return null;
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    if (reachable(el)) return { retry: true };
+    const box = el.getBoundingClientRect();
+    const hit = el.ownerDocument.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+    const top = layer();
+    let widget = el;
+    for (let depth = 0; depth < 3 && widget.parentElement; depth += 1) widget = widget.parentElement;
+    const sameLayer = !top || top.el.contains(hit) === top.el.contains(el);
+    if (hit && sameLayer && widget !== root.body && widget.contains(hit)) {
+      const instead = describe(hit);
+      if (spec.xpathOnly) {
+        const paths = xpathLocators(hit);
+        if (paths.length) instead.locators = paths;
+      }
+      if (spec.mark) instead.mark = tag(hit, spec.mark);
+      return { instead };
+    }
+    return { layer: top ? { title: top.title, selector: top.selector } : null };
+  }
   function target(spec) {
     const matches = spec.locator ? find(spec.locator) : [];
-    const el = spec.ref ? fromRef(spec.ref) : spec.locator ? matches[spec.locator.nth || 0] : root.activeElement;
+    if (spec.only && matches.length !== 1) return null;
+    let pick = matches[spec.locator?.nth || 0];
+    // Recording a bare selector that matches twice: take the one a user could actually click, not the first in the DOM.
+    if (spec.preferTop && spec.locator && spec.locator.nth == null && matches.length > 1) {
+      const top = layer();
+      pick = matches.find(reachable) || (top && matches.find((el) => top.el.contains(el))) || pick;
+    }
+    const el = spec.ref ? fromRef(spec.ref) : spec.locator ? pick : root.activeElement;
     const item = el && el !== root.body ? describe(el) : null;
     if (item?.locators[0]?.unique && spec.locator?.by === 'role' && spec.locator.nth == null && matches.length > 1) {
       throw new Error('业务目标不唯一：多个控件使用相同角色和名称，请用快照编号或唯一标识指定控件。');
     }
+    if (item && spec.xpathOnly) {
+      const lead = item.locators.length === 1 && item.locators[0].by === 'xpath' ? item.locators : [];
+      const paths = xpathLocators(el).filter((path) => !lead.some((kept) => kept.value === path.value));
+      if (lead.length || paths.length) item.locators = [...lead, ...paths];
+    }
+    if (item && spec.mark) item.mark = tag(el, spec.mark);
     return item;
+  }
+  // A throwaway attribute lets the native command act on exactly the element that was resolved here.
+  function tag(el, mark) {
+    for (const old of root.querySelectorAll('[data-autoskill-hit]')) old.removeAttribute('data-autoskill-hit');
+    el.setAttribute('data-autoskill-hit', mark);
+    return mark;
   }
   // One reading of an element property, for checking an assertion while recording.
   function read(locator, what, arg) {
@@ -369,5 +473,5 @@
     if (what === 'attribute') return el.getAttribute(arg);
     return el.innerText == null ? el.textContent || '' : el.innerText;
   }
-  return { find, target, read, describe, checkedState, focusHint };
+  return { find, target, read, describe, checkedState, focusHint, layer, cover, xpathLocators };
 })

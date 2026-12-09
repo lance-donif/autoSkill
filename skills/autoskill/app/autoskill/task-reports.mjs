@@ -703,6 +703,19 @@ export function forRun(runId, { retry: retryFlag = false, root = workspace() } =
   }, { root });
 }
 
+/** The delivered copies carry their own names: point the links of the delivered Markdown at the workbook beside them. */
+function relinkDelivered(files, sourceExcel) {
+  if (!files.excel || !sourceExcel) return;
+  const from = `](${encodeURIComponent(basename(sourceExcel))})`;
+  const to = `](${encodeURIComponent(basename(files.excel))})`;
+  if (from === to) return;
+  for (const file of [files.markdown, files.bugs]) {
+    if (!file || !existsSync(file)) continue;
+    const text = readFileSync(file, 'utf8');
+    if (text.includes(from)) taskMarkdown.writeText(file, text.split(from).join(to));
+  }
+}
+
 export async function forProject(projectId, {
   requirement = null,
   deliveryDir = null,
@@ -746,6 +759,7 @@ export async function forProject(projectId, {
       markdown: deliveredArtifacts.brief?.destination || null,
       bugs: deliveredArtifacts.bugs?.destination || null,
     };
+    try { relinkDelivered(deliveredFiles, excelFile); } catch { /* the files are delivered; a stale link must not fail the report */ }
     const updated = { ...receipt, delivery: deliveredFiles };
     try {
       executionInputs.writeJson(join(_folder(receipt.report_id, root), 'receipt.json'), updated);

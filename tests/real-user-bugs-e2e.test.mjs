@@ -256,11 +256,9 @@ test('E2E 1: Real Chromium DSH flow verifies BUG-00/01/02/03/04/05/06/07 & TOP-0
   for (let i = 0; i < 7; i += 1) {
     await tools.autoskill_browser.execute({ args: ['click', '#ping-btn'] }, execCtx());
   }
-  await assert.rejects(
-    tools.autoskill_browser.execute({ args: ['click', '#ping-btn'] }, execCtx()),
-    (err) => err.code === 'submit_required',
-    'BUG-02: continuous pure click write spree must be blocked by submit_required',
-  );
+  // A hard stop here made the model submit filler cases just to get unblocked; unsaved steps are reminded about, never refused.
+  const eighth = await tools.autoskill_browser.execute({ args: ['click', '#ping-btn'] }, execCtx());
+  assert.equal(eighth.ok, true, 'BUG-02: a long run of unsaved clicks must not be refused');
 
   // 5. BUG-07: explicit-actions as_login submit does NOT wipe active business draft
   const subLoginExplicit = await tools.autoskill_task.execute({
@@ -280,7 +278,7 @@ test('E2E 1: Real Chromium DSH flow verifies BUG-00/01/02/03/04/05/06/07 & TOP-0
   }, execCtx());
   assert.ok(subLoginExplicit.data);
   const afterAsLoginSteps = paths.withWorkspace(ws, () => browserDraft.readDraft(prePlanDraft.session).steps.length);
-  assert.equal(afterAsLoginSteps, 7, 'BUG-07: explicit as_login submit must not wipe unrelated active business draft');
+  assert.equal(afterAsLoginSteps, 8, 'BUG-07: explicit as_login submit must not wipe unrelated active business draft (all eight unsaved clicks are kept)');
 
   // 6. TOP-02: submitting broken locator (non_product_issue:true) does NOT clear draft or unlock VERIFIED gate
   paths.withWorkspace(ws, () => browserDraft.clearDraft(prePlanDraft.session, { keepContext: true }));

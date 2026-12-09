@@ -117,6 +117,7 @@ function hydrateDraft(session, data = null) {
     chain: Array.isArray(rec.chain) ? rec.chain.filter(isRecord) : [],
     start_url_explicit: Boolean(rec.start_url_explicit),
     env_failures: Number.isInteger(rec.env_failures) && rec.env_failures > 0 ? rec.env_failures : 0,
+    unreported: Number.isInteger(rec.unreported) && rec.unreported > 0 ? rec.unreported : 0,
     updated_at: typeof rec.updated_at === 'string' ? rec.updated_at : '',
   };
 }
@@ -129,9 +130,24 @@ function templatizeStep(step, tokenValues) {
     .filter(([token, live]) => typeof live === 'string' && live.length >= 6 && /^\{\{[A-Za-z_][A-Za-z0-9_:]*\}\}$/.test(token))
     .sort((a, b) => b[1].length - a[1].length);
   if (!pairs.length) return step;
+  // A page that cuts a generated name short shows only the start of the value, then an ellipsis.
+  const heads = pairs.filter(([token]) => /^\{\{(?:random|timestamp|timestamp_ms|uuid)\}\}$/.test(token));
+  const cutShort = (text) => {
+    let out = text;
+    for (const [token, live] of heads) {
+      for (let size = live.length - 1; size >= 3; size -= 1) {
+        const shown = live.slice(0, size);
+        const head = `${token.slice(0, -2)}_head:${size}}}`;
+        const before = out;
+        out = out.split(`${shown}...`).join(`${head}...`).split(`${shown}…`).join(`${head}…`);
+        if (out !== before) break;
+      }
+    }
+    return out;
+  };
   const visit = (value, key = '') => {
     if (TEMPLATE_SKIP_KEYS.has(key)) return value;
-    if (typeof value === 'string') return pairs.reduce((text, [token, live]) => text.split(live).join(token), value);
+    if (typeof value === 'string') return cutShort(pairs.reduce((text, [token, live]) => text.split(live).join(token), value));
     if (Array.isArray(value)) return value.map((item) => visit(item));
     if (isRecord(value)) return Object.fromEntries(Object.entries(value).map(([name, child]) => [name, visit(child, name)]));
     return value;
@@ -228,6 +244,7 @@ function saveDraft(session, draft, root) {
       steps: draft.steps, actions: draft.steps,
       refs: draft.refs || {}, context: draft.context || [], secrets: draft.secrets || [],
       write_ops: draft.write_ops || 0, blocker: draft.blocker || null,
+      ...(draft.unreported ? { unreported: draft.unreported } : {}),
       ...(draft.login_draft ? { login_draft: draft.login_draft } : {}),
       ...(draft.builtins ? { builtins: draft.builtins } : {}),
       ...(draft.token_values && Object.keys(draft.token_values).length ? { token_values: draft.token_values } : {}),
@@ -320,7 +337,7 @@ export function appendStep(session, step, { startUrl = '', isWrite = false, rese
 }
 
 export function recordRawStep(session, args, {
-  locators = null, imageLocators = null, found = null, startUrl = '',
+  locators = null, imageLocators = null, found = null, startUrl = '', context = null,
   recordedValue = null, focusHint = null, tokenValues = null, root = workspace(), ...meta
 } = {}) {
   if (!session || !Array.isArray(args) || !args.length) return 0;
@@ -346,7 +363,9 @@ export function recordRawStep(session, args, {
     current.start_url = startUrl;
     changed = true;
   }
-  const withContext = (step) => (current.context.length ? { ...step, context: structuredClone(current.context) } : step);
+  // A target resolved inside an iframe brings its own frame path; otherwise the session-wide context applies.
+  const framePath = Array.isArray(context) && context.length ? context : current.context;
+  const withContext = (step) => (framePath.length ? { ...step, context: structuredClone(framePath) } : step);
 
   if (op === 'open' || op === 'navigate' || op === 'goto') {
     const url = String(args[1] || '').trim();
@@ -381,7 +400,8 @@ export function recordRawStep(session, args, {
     if (response === 'accept' && (recordedValue !== null || args.length > 2)) {
       step.prompt_text = recordedValue !== null ? String(recordedValue) : args.slice(2).join(' ');
     }
-    current.steps.push(step);
+    // The dialog is answered after the action that raised it, but replay must know the answer before that action runs.
+    current.steps.splice(Math.max(0, current.steps.length - 1), 0, step);
     changed = true;
   } else if (TARGETED_NO_VAL.has(op)) {
     const targetObj = normalizeStepTarget(args[1], locators, current.refs);
@@ -465,7 +485,7 @@ export function recordBlocker(session, blocker, { root = workspace(), ...meta } 
   }, root);
 }
 
-export function resetAfterSubmit(session, { consumedSteps = null, nextStartUrl = '', clearLoginDraft = false, root = workspace() } = {}) {
+export function resetAfterSubmit(session, { consumedSteps = null, nextStartUrl = '', clearLoginDraft = false, savedCase = false, root = workspace() } = {}) {
   if (!session) return null;
   return withNamedLock('browser-draft', safeSessionKey(session), () => {
     const file = draftFile(session, root);
@@ -487,10 +507,38 @@ export function resetAfterSubmit(session, { consumedSteps = null, nextStartUrl =
       ...(clearLoginDraft ? { login_draft: null } : {}),
       blocker: null,
       start_url_explicit: false,
+      // Cases saved since the last report: the session is not finished until report.build delivers them.
+      unreported: current.unreported + (savedCase ? 1 : 0),
       updated_at: new Date().toISOString(),
     });
     saveDraft(session, current, root);
     return current;
+  }, root);
+}
+
+// The report that delivers the saved cases has been written.
+export function markReported(session, { root = workspace() } = {}) {
+  if (!session) return;
+  withNamedLock('browser-draft', safeSessionKey(session), () => {
+    const current = readDraft(session, { root });
+    if (!current.unreported) return;
+    current.unreported = 0;
+    saveDraft(session, current, root);
+  }, root);
+}
+
+// A replay showed the closing expectations do not hold on a fresh run: mark them failed so the next assert replaces them.
+export function failClosingAsserts(session, actual = '', { root = workspace() } = {}) {
+  if (!session) return 0;
+  return withNamedLock('browser-draft', safeSessionKey(session), () => {
+    const current = readDraft(session, { root });
+    let marked = 0;
+    for (let index = current.steps.length - 1; index >= 0 && Object.hasOwn(current.steps[index] ?? {}, 'assertion'); index -= 1) {
+      current.steps[index] = { ...current.steps[index], recording_result: { passed: false, actual: String(actual ?? '') } };
+      marked += 1;
+    }
+    if (marked) saveDraft(session, current, root);
+    return marked;
   }, root);
 }
 

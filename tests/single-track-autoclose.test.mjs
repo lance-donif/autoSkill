@@ -1247,6 +1247,7 @@ test('10. E2E planless flow: unbound open auto-binds project, allows writes with
       project_id: 'dsh-24ff0ef7c9dc85520feec645d1124',
       title: '创建智能体端到端闭环',
       no_login: true,
+      defer_verify: true,
     },
   }, execCtx());
   assert.equal(subRes.request_state, 'completed');

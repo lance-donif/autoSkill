@@ -96,6 +96,16 @@ export function functionalDescription(caseObj) {
     : '【待确认：具体功能测试目标】';
 }
 
+// The account a login case signs in with: the first field it fills that is not a password or a captcha.
+const NOT_ACCOUNT_FIELD = /pass|pwd|密码|口令|验证码|captcha|verif/i;
+
+export function loginAccount(caseObj) {
+  const fills = (caseObj?.extensions?.automation?.actions ?? [])
+    .filter((step) => step?.action === 'fill' && typeof step.value === 'string' && step.value.trim() && !step.value.includes('${'));
+  const named = fills.find((step) => !NOT_ACCOUNT_FIELD.test(JSON.stringify([step.name ?? '', step.target ?? '', step.locators ?? ''])));
+  return String((named ?? (fills.length > 1 ? fills[0] : null))?.value ?? '').trim();
+}
+
 export function functionalPreconditions(caseObj) {
   const declared = document(caseObj).preconditions;
   if (typeof declared === 'string' && declared.trim()) return declared;

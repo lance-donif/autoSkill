@@ -121,6 +121,19 @@ async function checkOfflineDownload(browser, page, triggerBtnName, markerSelecto
   }
 }
 
+// Read the step list of an open case drawer and prove that no locator, primary or alternate, is displayed.
+async function stepsWithoutLocators(drawer) {
+  assert.equal(await drawer.locator('.step-sub').count(), 0);
+  const whole = await drawer.textContent();
+  for (const marker of ['备选定位', '选择器', '测试标识', 'XPath', 'xpath', 'css=', 'nth-of-type']) {
+    assert.ok(!whole.includes(marker), `Case drawer still shows locator text "${marker}": ${whole}`);
+  }
+  const steps = (await drawer.locator('ol.steps li').allTextContents()).map((text) => text.trim());
+  // Only the start URL of the first step may contain a double slash.
+  for (const text of steps.slice(1)) assert.ok(!text.includes('//'), `Step still shows a locator path: ${text}`);
+  return steps;
+}
+
 test('Pages preview entries and CSP assets load cleanly without Chromium', async (t) => {
   const { preview } = await startStaticSite(t);
   for (const name of ['dashboard.html', 'cases.html', 'results.html', 'load-tests.html', 'data.html']) {
@@ -150,6 +163,16 @@ test('Pages browser E2E: case inspector, .mjs script export, editing, keyboard s
       const drawer = page.getByRole('dialog', { name: title, exact: true });
       await drawer.waitFor({ state: 'visible' });
       assert.equal(await drawer.locator('ol.steps li .step-text').count(), 9);
+      assert.deepEqual((await stepsWithoutLocators(drawer)).slice(1), [
+        '点击 「【学习 Python】 Python3 是当前主流 Python 版本。」',
+        '断言 地址包含「/python3/python3-tutorial.html」',
+        '断言 文本包含「Python3 基础语法」',
+        '点击 「Python3 基础语法」',
+        '断言 「Python3.xPython3 基础语法」文本包含「Python3 基础语法」',
+        '断言 文本包含「编码」',
+        '断言 文本包含「标识符」',
+        '断言 文本包含「Python 保留关键字」',
+      ]);
 
       const tmpDir = mkdtempSync(join(tmpdir(), 'autoskill-dl-mjs-'));
       try {
@@ -427,9 +450,35 @@ test('Live dashboard #/cases Chromium E2E: unpublished candidate rows display, o
     }
   });
 
+  // One UI case with every locator kind: named ones (label, role) and raw ones (test id, CSS, XPath).
+  const uiAutomation = {
+    start_url: '/',
+    actions: [
+      { action: 'fill', locators: [{ by: 'testid', value: 'mock-profile-user' }, { by: 'label', value: '账号' }], value: 'mock_user' },
+      { action: 'fill', locators: [{ by: 'xpath', value: '//form//input[@type="password"]' }, { by: 'css', value: 'form input.pwd' }], value: 'MockPass!001' },
+      { action: 'click', locators: [{ by: 'css', value: 'form > button.submit' }, { by: 'role', role: 'button', name: '保存' }] },
+      { action: 'click', locators: [{ by: 'xpath', value: '//nav/ul/li[2]/a' }] },
+    ],
+    assertions: [
+      { assertion: 'contains', locators: [{ by: 'css', value: '#welcome .who' }], expected: '欢迎，mock_user' },
+      { assertion: 'visible', locators: [{ by: 'role', role: 'link', name: '退出' }, { by: 'xpath', value: '//a[@id="logout"]' }] },
+    ],
+  };
+  const uiSteps = [
+    `打开 ${targetUrl}/`,
+    '输入 在「账号」输入「mock_user」',
+    '输入 「MockPass!001」',
+    '点击 「保存」',
+    '点击',
+    '断言 文本包含「欢迎，mock_user」',
+    '断言 「退出」可见',
+  ];
   const staged = paths.withWorkspace(srv.workspace, () => {
     const p = projects.createProject('未入库候选项目', targetUrl, '核查', 'cand-e2e', srv.workspace);
     const cand = builder.api_case('TC-CAND-001', '待验真候选探活', 'GET', '/ping', { status: 200 }, { module: '基础' });
+    projects.saveCases(p.id, [builder.ui_case('TC-LIB-UI-001', '资料页显示欢迎语', uiAutomation, { module: '资料' })], { root: srv.workspace });
+    candidatePublication.stage(p.id, [builder.ui_case('TC-CAND-UI-001', '候选资料页显示欢迎语', uiAutomation, { module: '资料' })],
+      {}, { source: 'case-submit-cand-ui' }, { root: srv.workspace });
     return candidatePublication.stage(p.id, [cand], {}, { source: 'case-submit-cand' }, { root: srv.workspace });
   });
 
@@ -451,6 +500,16 @@ test('Live dashboard #/cases Chromium E2E: unpublished candidate rows display, o
     await page.getByText(/待验真候选用例/).waitFor({ state: 'visible', timeout: 15_000 });
     await page.getByRole('button', { name: '重新验真回放', exact: true }).waitFor({ state: 'visible' });
     await page.locator('.drawer-foot').getByRole('button', { name: '关闭', exact: true }).click();
+
+    // Library and candidate UI case drawers read as action + control name + value, without any locator.
+    for (const [caseId, title] of [['TC-LIB-UI-001', '资料页显示欢迎语'], ['TC-CAND-UI-001', '候选资料页显示欢迎语']]) {
+      await page.locator(`tr[data-case="cand-e2e/${caseId}"]`).getByRole('button', { name: title, exact: true }).click();
+      const uiDrawer = page.getByRole('dialog', { name: title, exact: true });
+      await uiDrawer.waitFor({ state: 'visible', timeout: 15_000 });
+      assert.deepEqual(await stepsWithoutLocators(uiDrawer), uiSteps, `${caseId} drawer steps`);
+      await uiDrawer.locator('.drawer-foot').getByRole('button', { name: '关闭', exact: true }).click();
+      await uiDrawer.waitFor({ state: 'hidden' });
+    }
 
     // Click inline "重新验真" button and wait for /api/candidates/.../rerun HTTP 200 (runs as candidate, hidden from #/runs)
     const [rerunResp] = await Promise.all([

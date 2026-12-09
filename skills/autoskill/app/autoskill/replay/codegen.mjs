@@ -7,7 +7,7 @@ import * as ir from './ir.mjs';
 import { DOM_JS, seleniumRuntimeSupport } from './selenium-export.mjs';
 
 const SECRET = /\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}/g;
-const DYNAMIC_LITERAL_TOKEN = /\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}|\{\{(RAND|timestamp|timestamp_ms|random(?::\d+)?|uuid|run_seq)\}\}/g;
+const DYNAMIC_LITERAL_TOKEN = /\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}|\{\{(RAND|timestamp|timestamp_ms|random(?::\d+)?|uuid|run_seq|(?:random|timestamp|timestamp_ms|uuid)_head:\d+)\}\}/g;
 export const EXPORT_ENGINES = ['playwright', 'selenium'];
 
 export function lit(value) {
@@ -144,6 +144,8 @@ function createBuiltins(seq = 1) {
   };
   return (name) => {
     if (Object.hasOwn(cache, name)) return cache[name];
+    const head = /^(random|timestamp|timestamp_ms|uuid)_head:(\\d+)$/.exec(name);
+    if (head) return cache[head[1]].slice(0, Number.parseInt(head[2], 10));
     const match = /^random:(\\d+)$/.exec(name);
     if (!match) return '{{' + name + '}}';
     const len = Math.max(1, Math.min(32, Number.parseInt(match[1], 10)));
@@ -807,7 +809,12 @@ class AssertionDriver {
 
   async _root(path) {
     let frame = this.page.mainFrame();
-    let root = await frame.evaluateHandle(() => document);
+    let root;
+    try {
+      root = await frame.evaluateHandle(() => document);
+    } catch (error) {
+      throw new StepError(LOCATOR, '定位上下文读取失败：' + ((error && error.name) || 'Error'));
+    }
     try {
       for (let i = 0; i < path.length; i += 1) {
         const segment = path[i];

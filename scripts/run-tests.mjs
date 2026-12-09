@@ -11,6 +11,8 @@ export const LIVE_BROWSER_TESTS = new Set([
   'dashboard-e2e.test.mjs',
   'dashboard-schedule-range-e2e.test.mjs',
   'dsh-compaction-toggle.test.mjs',
+  'dsh-page-view-e2e.test.mjs',
+  'dsh-replay-fidelity-e2e.test.mjs',
   'cli-export-dialog.test.mjs',
   'cli-decimal-formula.test.mjs',
   'cli-paged-verdict.test.mjs',

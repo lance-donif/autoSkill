@@ -19,8 +19,8 @@ export function formatGateNotice(summary) {
   const stats = '设计 ' + countOf(summary.design_cases) + ' / 已执行 ' + countOf(summary.executed_cases)
     + ' / 用例库 ' + countOf(summary.published_cases) + ' / 未入库 ' + countOf(summary.unpublished_passed)
     + ' / 未验真写操作 ' + countOf(summary.unverified_writes);
-  return '\n[未完成门禁] 进度未闭环（' + stats + (summary.active_recording ? '，含进行中录制' : '')
-    + '）：autoskill_browser 不会入库，禁止早停；每条断言后调 autoskill_task(operation="case.submit")，全部测完调 report.build 验真并出报告。';
+  return '\n[未完成门禁] 还没出报告，不要结束（' + stats + (summary.active_recording ? '，含进行中录制' : '')
+    + '）：autoskill_browser 的操作不会自动保存；每条断言后调 autoskill_task(operation="case.submit")，全部测完调 report.build 验证并出报告。';
 }
 
 // Every draft step changes context_revision; re-sending the summary on each one costs ~1.3K tokens per step.

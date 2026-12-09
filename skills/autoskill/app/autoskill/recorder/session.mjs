@@ -393,10 +393,49 @@ async function settledSnapshot(rec) {
   return tree;
 }
 
+// The target in the top document or, failing that, inside a same-origin iframe: XPath-only candidates plus the frame path.
+function deepTargetScript(spec) {
+  const mark = `h${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
+  return `JSON.stringify((() => {
+    const make = ${DOM_JS};
+    const frames = (doc) => Array.from(doc.querySelectorAll('iframe,frame')).filter((frame) => {
+      try { return Boolean(frame.contentDocument) && frame.getClientRects().length > 0; } catch { return false; }
+    });
+    const shift = (spec, frame) => {
+      if (!spec.ref?.box) return spec;
+      const rect = frame.getBoundingClientRect();
+      return { ...spec, ref: { ...spec.ref, box: { ...spec.ref.box, x: spec.ref.box.x - rect.left - frame.clientLeft, y: spec.ref.box.y - rect.top - frame.clientTop } } };
+    };
+    const resolve = (doc, spec, depth) => {
+      const dom = make(doc);
+      const open = frames(doc);
+      const box = spec.ref?.box;
+      const under = box ? doc.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) : null;
+      const host = under && open.includes(under) ? under : null;
+      let item = null;
+      if (!host) {
+        try { item = dom.target(spec); } catch (error) { if (depth === 0) throw error; }
+      }
+      if (item && !/^i?frame$/.test(item.tag)) return { ...item, context: [] };
+      if (depth < 2) {
+        for (const frame of host ? [host] : open) {
+          const inner = resolve(frame.contentDocument, shift(spec, frame), depth + 1);
+          if (!inner) continue;
+          for (const old of doc.querySelectorAll('[data-autoskill-frame]')) old.removeAttribute('data-autoskill-frame');
+          frame.setAttribute('data-autoskill-frame', spec.mark);
+          return { ...inner, context: [{ kind: 'frame', locators: dom.xpathLocators(frame) }, ...inner.context] };
+        }
+      }
+      return item ? { ...item, context: [] } : null;
+    };
+    return resolve(document, ${JSON.stringify({ ...spec, xpathOnly: true, mark })}, 0);
+  })())`;
+}
+
 async function describeSpec(spec, rec = null, { browserSession = null, useAsync = false } = {}) {
   const sess = browserSession || sessionName();
   if (rec?.context?.length) return await AttachedPage.open(sess, rec, (attached) => attached.target(spec), { useAsync });
-  const script = `JSON.stringify((${DOM_JS})().target(${JSON.stringify(spec)}))`;
+  const script = rec?.deep ? deepTargetScript(spec) : `JSON.stringify((${DOM_JS})().target(${JSON.stringify(spec)}))`;
   const result = (await callBrowser(sess, ['eval', '--stdin'], { stdinText: script, timeout: 15 }, { useAsync }))?.result;
   return typeof result === 'string' && result !== 'null' ? JSON.parse(result) : null;
 }
@@ -461,10 +500,27 @@ function asTarget(locator) {
   return `${locator.by}=${locator.value}`;
 }
 
-export async function resolveTarget(rec, token, rich = false, { browserSession = null, useAsync = false } = {}) {
+// text= the way a model copies it from a snapshot: the accessible name carries a required mark or colon the element's own text lacks.
+async function looseTextTarget(rec, token, callOpts) {
+  const wanted = token.slice(5).trim();
+  const bare = wanted.replace(/\s*[*:：]\s*$/, '').trim();
+  if (!bare) return null;
+  if (bare !== wanted) {
+    const exact = await describeSpec({ locator: { by: 'text', value: bare }, preferTop: true }, rec, callOpts);
+    if (exact?.locators?.length) return exact;
+  }
+  const literal = bare.includes('"') ? "'" + bare + "'" : '"' + bare + '"';
+  if (bare.includes('"') && bare.includes("'")) return null;
+  const holds = 'contains(normalize-space(.), ' + literal + ')';
+  const value = '//*[not(self::script or self::style) and ' + holds + ' and not(.//*[' + holds + '])]';
+  return await describeSpec({ locator: { by: 'xpath', value }, only: true }, rec, callOpts);
+}
+
+export async function resolveTarget(rec, token, rich = false, { browserSession = null, useAsync = false, preferTop = false } = {}) {
   const callOpts = { browserSession, useAsync };
   let spec;
   let found;
+  let loose = false;
   if (token.startsWith('@') && isUniqueRef(rec, token)) {
     spec = await parseSpec(rec, token, rich, { fetchBox: false, ...callOpts });
     found = await describeSpec(spec, rec, callOpts);
@@ -474,19 +530,25 @@ export async function resolveTarget(rec, token, rich = false, { browserSession =
     }
   } else {
     spec = await parseSpec(rec, token, rich, callOpts);
+    if (preferTop && spec.locator) spec.preferTop = true;
     found = await describeSpec(spec, rec, callOpts);
+    if (!(found?.locators?.length) && preferTop && token.startsWith('text=')) {
+      found = await looseTextTarget(rec, token, callOpts);
+      loose = Boolean(found?.locators?.length);
+    }
   }
   if (!(found?.locators?.length)) {
     if (token.startsWith('@')) {
       throw new RecordError(`引用 ${token} 已失效或元素已不在当前页面；请先重新运行 snapshot 获取最新 @编号`, { code: 'stale_ref' });
     }
-    let hint = '先运行 autoskill browser snapshot --all 找到它的 @编号，或改用 CSS / xpath= 定位';
+    let hint = preferTop ? '先 ["snapshot"] 找到它的 @编号，或改用 css= / xpath= 定位' : '先运行 autoskill browser snapshot --all 找到它的 @编号，或改用 CSS / xpath= 定位';
     if (token.startsWith('text=')) hint = `text= 要求与元素的完整文字完全一致（不是包含）；${hint}`;
     else if (token.startsWith('testid=')) hint = `页面上没有 data-testid 为这个值的元素；${hint}`;
     throw new RecordError(`页面上找不到 ${token}；${hint}`, { code: 'locator_not_found' });
   }
-  const explicit = !token.startsWith('@') ? spec.locator : null;
-  if (explicit && explicit.by === 'xpath') {
+  const explicit = !token.startsWith('@') && !loose ? spec.locator : null;
+  // Deep targets carry only paths verified against the resolved element; the model's own path is not re-added unverified.
+  if (explicit && explicit.by === 'xpath' && !rec?.deep) {
     const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
     found.locators = [explicit, ...found.locators.filter((loc) => !eq(loc, explicit))];
   }
@@ -520,6 +582,43 @@ export function secretValue(rec, text, _isSecretField = false) {
   return [ir.expand(text), text];
 }
 
+const PAGE_TEXT_JS = `JSON.stringify((() => {
+  const parts = [];
+  const walk = (doc, depth) => {
+    if (!doc || !doc.body) return;
+    parts.push(doc.body.innerText || '');
+    if (depth >= 2) return;
+    for (const frame of doc.querySelectorAll('iframe,frame')) {
+      let inner = null;
+      try { inner = frame.contentDocument; } catch { inner = null; }
+      if (inner) walk(inner, depth + 1);
+    }
+  };
+  walk(document, 0);
+  return parts.join('\\n');
+})())`;
+
+// One reading inside same-origin frames, following the recorded frame path from the top document.
+function frameReadScript(locator, what, arg, context) {
+  return `JSON.stringify((() => {
+    const make = ${DOM_JS};
+    let doc = document;
+    for (const segment of ${JSON.stringify(context)}) {
+      const dom = make(doc);
+      let host = null;
+      for (const candidate of segment.locators) {
+        try { host = dom.find(candidate)[candidate.nth || 0] || null; } catch { host = null; }
+        if (host) break;
+      }
+      let inner = null;
+      try { inner = host && host.contentDocument; } catch { inner = null; }
+      if (!inner) return ${what === 'count' ? '0' : 'null'};
+      doc = inner;
+    }
+    return make(doc).read(${JSON.stringify(locator)}, ${JSON.stringify(what)}, ${JSON.stringify(arg)});
+  })())`;
+}
+
 export class PageProbe {
   constructor(rec = null, attached = null, { browserSession = null, useAsync = false } = {}) {
     this.rec = rec ?? {};
@@ -534,6 +633,18 @@ export class PageProbe {
   async _read(locator, what, arg = null) {
     const context = locator.context ?? this.context;
     if (this.attached) return await this.attached.read(locator, what, arg, context);
+    const evalJson = async (script) => {
+      const result = (await callBrowser(this._session(), ['eval', '--stdin'], { stdinText: script, timeout: 10 }, { useAsync: this.useAsync }))?.result;
+      return typeof result === 'string' ? JSON.parse(result) : null;
+    };
+    // The whole page as replay reads it: the top document and every same-origin frame.
+    if (this.rec.deep && what === 'text' && !context?.length && locator.by === 'css' && /^(body|html)$/i.test(String(locator.value || '').trim())) {
+      return await evalJson(PAGE_TEXT_JS);
+    }
+    if (this.rec.deep && context?.length && context.every((segment) => segment?.kind === 'frame')) {
+      const { context: _dropped, ...plain } = locator;
+      return await evalJson(frameReadScript(plain, what, arg, context));
+    }
     if (context?.length) {
       return await AttachedPage.open(this._session(), this.rec, (attached) => attached.read(locator, what, arg, context), { useAsync: this.useAsync });
     }
@@ -1689,7 +1800,7 @@ export async function browser(argv, { includeSnapshot = true, snapshotOptions = 
   return await runRecordedCommand(rec, args, config, { batch: false, includeSnap, snapOpts, started });
 }
 
-export async function assertionLocators(rec, kind, tgt, { browserSession = null, useAsync = false } = {}) {
+export async function assertionLocators(rec, kind, tgt, { browserSession = null, useAsync = false, located = null } = {}) {
   const callOpts = { browserSession, useAsync };
   const parsed = await parseSpec(rec, tgt, true, { fetchBox: false, ...callOpts });
   const specified = parsed.locator;
@@ -1703,7 +1814,10 @@ export async function assertionLocators(rec, kind, tgt, { browserSession = null,
   }
   let found;
   try {
-    found = (await resolveTarget(rec, tgt, true, callOpts)).locators;
+    const target = await resolveTarget(rec, tgt, true, callOpts);
+    found = target.locators;
+    if (located && target.context?.length) located.context = target.context;
+    if (rec?.deep) return found;
   } catch (error) {
     if (kind === 'hidden' && tgt.startsWith('@') && parsed.ref?.role) {
       return [{ by: 'role', role: parsed.ref.role, ...(parsed.ref.name ? { name: parsed.ref.name } : {}) }];
@@ -1749,8 +1863,10 @@ export async function evaluateAssertion(rec, kind, tgt, expected, attribute = nu
       && (hasNonAscii || (actualTarget.includes(' ') && !/[#.>[\]:]/.test(actualTarget)))) {
       throw new RecordError(`目标 '${actualTarget}' 不是有效元素选择器；核对页面正文请用 autoskill check contains body ${actualTarget}`);
     }
-    step.locators = await assertionLocators(rec, kind, actualTarget, { browserSession, useAsync });
-    if (rec.context?.length) step.context = structuredClone(rec.context);
+    const located = {};
+    step.locators = await assertionLocators(rec, kind, actualTarget, { browserSession, useAsync, located });
+    if (located.context?.length) step.context = located.context;
+    else if (rec.context?.length) step.context = structuredClone(rec.context);
   }
   if (required.includes('expected')) {
     if (actualExpected === null || actualExpected === undefined) {

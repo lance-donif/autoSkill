@@ -1,6 +1,6 @@
 ---
 name: autoskill
-description: 离线直测闭环：读取记忆复用、无计划按上下文自由实测、逐条暂存、收尾整批验真入库并交付三件套报告。
+description: 离线直测闭环：读取记忆复用、无计划按上下文自由实测、逐条保存并当场回放入库、收尾交付三件套报告。
 ---
 
 # autoSkill
@@ -11,20 +11,28 @@ description: 离线直测闭环：读取记忆复用、无计划按上下文自�
 
 1. **打开与绑项**：首步 `autoskill_browser({args:["open","<网址>"]})` 自动建/绑项目（默认省略 `project_id`，严禁传 `dsh-*` 会话 ID 或中文名）。
 2. **复用检查**：已有 `active` 用例全覆盖目标功能时，直接调 `run.start`。
-3. **探页与登录（全项目唯一 1 条）**：用 `snapshot -i`/`-c` 看页（无 `@eN` 文字菜单用 `click "text=名称"`，自定义组件/悬停/隐藏上传调 `discover` 取 `click_target`，禁 `eval` 注入 `.click()`）；验证码用 `["captcha","auto","@eN"]`（禁手拼缺 `image` 的 `captcha` 动作）。登录成功后提交 1 次；浏览器被关闭后重新 `open` 并重新登录的，登录成功后照常再调一次（自动复用已有登录用例，不会重复入库）：
+3. **探页与登录（全项目唯一 1 条）**：用 `["snapshot"]` 看整页文字和可点元素（只看一块加 `"-s","<CSS 选择器>"`）；每个动作返回的 `changes` 是页面刚发生的变化（新行里的 `@eN` 可直接用）、`messages` 是页面弹出的提示，`changes` 为“页面没有变化”说明这一步没生效，据此判断成败，不必每步重新快照；返回里有 `dialog` 说明浏览器确认框挡住了页面，先 `["dialog","accept"]`（确定）或 `["dialog","dismiss"]`（取消）再继续（无 `@eN` 文字菜单用 `click "text=名称"`，自定义组件/悬停/隐藏上传调 `discover` 取 `click_target`，禁 `eval` 注入 `.click()`）；验证码用 `["captcha","auto","@eN"]`（禁手拼缺 `image` 的 `captcha` 动作）。登录成功后提交 1 次；浏览器被关闭后重新 `open` 并重新登录的，登录成功后照常再调一次（自动复用已有登录用例，不会重复入库）：
    `autoskill_task({operation:"case.submit",request_id:"s0",payload:{title:"账号登录",as_login:true,steps:["1. 输入账号密码并登录"],expected:["1. 登录成功进入系统"]}})`
-4. **每个模块按固定顺序走完增删改查（无需先写计划）**：每做完下面 1 项，就用 `autoskill_browser({args:["assert","contains","@eN","预期"]})` 核实结果，并立即调用 `case.submit` 暂存 1 条（`module` 全程沿用同一名称，`request_id` 依次用 s1、s2、s3…；DSH 免传 `actions`/`assertions`，自动编译并清草稿）：
+4. **定测试范围（不写计划、不建待办，读完直接测）**：
+   - **给了测试用例文件**：`autoskill_task({operation:"scope.set",request_id:"c1",payload:{file:"<用例表的绝对路径>"}})`，系统读出每条用例登记成清单；之后按状态栏点名的编号逐条执行，每条断言后 `case.submit` 只需带 `item:<编号>`（标题、步骤、预期沿用原文）。
+   - **给了需求文档或改动说明**：文件同样用 `scope.set` 的 `file` 读出文字（对话里直接贴的就不用读），把每个功能点列成标题（一条正常、一条异常，受影响的老功能各回归一条），再调 `scope.set` 并带 `items:["验证...","验证..."]` 登记。
+   - **中断后接着做**：重新 `open` 同一个网址，返回里的 `saved_cases` 是已经保存的用例、状态栏有清单进度，接着没测的往下做，已保存的不重测。
+   - **只给了网址（系统走查）**：一个页面一个页面走，页面上每个功能都测，不只是增删改查（见第 5 步的第 5 项）。
+   登记了清单就以清单为准（状态栏倒数“清单已测 3/12”）；没有清单时状态栏点名还没测的操作和页面功能，照着补。点名里不在本次范围的不用测，收尾时在 `report.build` 的 `payload.reason` 写明。
+5. **每个模块先按固定顺序走完增删改查，再测页面上其余功能（无需先写计划）**：每做完下面 1 项，就用 `autoskill_browser({args:["assert","contains","@eN","预期"]})` 核实结果，并立即调用 `case.submit` 保存 1 条（`module` 全程沿用同一名称，`request_id` 依次用 s1、s2、s3…；DSH 免传 `actions`/`assertions`，自动取本条录到的操作）；每条用例从页面初始状态开始（先关掉上一条留下的弹窗），操作乱了用 `["restart"]` 重做本条：
    `autoskill_task({operation:"case.submit",request_id:"s1",payload:{module:"所属模块",title:"验证...",steps:["1. ..."],expected:["1. ..."]}})`
    1. **新增**：名称等唯一字段填 `前缀{{random}}`（如 `["fill","@eN","测试数据{{random}}"]`），保存后断言新数据出现。
    2. **查询**：搜索框填同一个 `测试数据{{random}}`（本轮内它始终是刚才新增的那个值），断言结果里有它。
    3. **编辑**：修改刚新增的那条数据并保存，断言成功提示或新值。
    4. **删除**：删除刚新增的那条数据（确认弹窗点确定），断言提示已删除或列表里已没有它。
-   5. **异常**：再补必填为空、重名、取消删除等，各自断言提示后提交。
-   状态栏“下一步”会点名还缺哪项操作，照着补；断言不通过是发现了缺陷，照常 `case.submit`，它会进 Bug 清单。
-5. **收尾整批验真与三件套交付**：全部测完后调 `report.build`：
+   5. **状态切换与各项配置**：同一条数据能切的每个状态各测一条（发布/下线、启用/停用、提交/撤回等，切完断言状态文字变了）；配置页的每一项配置各测一条（改这一项→保存→重新进入页面断言值还在）。这一步在删除之前做，删除放最后。
+   6. **异常**：再补必填为空、重名、取消删除等，各自断言提示后提交。
+   每次 `case.submit` 会当场重新回放这条用例，结果在返回的 `[回放]` 行：通过即已入用例库；提示“这条还没保存”时照提示改一次（重新断言，或 `["restart"]` 后重做）再提交。
+   断言没通过的用例不能直接保存：页面其实正常就改对断言再提交；确认是产品缺陷才在 payload 加 `"bug":"实际现象"` 提交，它会进 Bug 清单。
+6. **收尾三件套交付**：全部测完后调 `report.build`：
    `autoskill_task({operation:"report.build",request_id:"r1",payload:{}})`
-   返回 `status:"coverage_incomplete"` 表示增删改查没测完：按 `missing` 补测后再调；页面确实没有该功能时再调一次并写 `payload:{reason:"原因"}`。返回 `status:"complete"` 才算完成；`status:"incomplete"` 时按 `incomplete_reasons` 处理或如实说明。
-   自动执行唯一 1 次冷启回放验真（通过进正式用例库，失败留作候选；不污染执行记录页），自动关闭浏览器并交付 **14 列 Excel 用例 + 测试报告 `.md` + Bug 清单 `.md`** 至 `autoSkill交付/`。
+   返回 `status:"coverage_incomplete"` 表示还有没测的：按返回的 `scope`（清单里没测的）、`missing`（增删改查）和 `untested_controls`（页面上没用过的功能）补测后再调；不在本次范围或页面确实没有该功能时再调一次并写 `payload:{reason:"原因"}`。返回 `status:"complete"` 才算完成；`status:"incomplete"` 时按 `incomplete_reasons` 处理或如实说明。
+   补验还没验证的用例（通过进正式用例库，不污染执行记录页），自动关闭浏览器；向用户汇报时照返回的 `[交付]` 行如实说明入库条数、产品缺陷和没通过回放的用例。交付 **14 列 Excel 用例 + 测试报告 `.md` + Bug 清单 `.md`** 至 `autoSkill交付/`。
 
 ## 主工作流
 

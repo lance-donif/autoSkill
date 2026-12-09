@@ -221,6 +221,7 @@ test('Planless DSH workflow: unique login, no plan_required gate, single batch v
     payload: {
       browser_session: browserSession,
       from_browser_draft: true,
+      defer_verify: true,
       title: '账号登录',
       as_login: true,
       steps: ['1. 输入账密登录'],
@@ -254,6 +255,7 @@ test('Planless DSH workflow: unique login, no plan_required gate, single batch v
     payload: {
       browser_session: browserSession,
       from_browser_draft: true,
+      defer_verify: true,
       title: '账号登录',
       as_login: true,
       steps: ['1. 重新输入账密登录'],
@@ -274,6 +276,7 @@ test('Planless DSH workflow: unique login, no plan_required gate, single batch v
     payload: {
       browser_session: browserSession,
       from_browser_draft: true,
+      defer_verify: true,
       module: '基础模块',
       title: '新增数据成功',
       steps: ['1. 输入名称并保存'],
@@ -295,6 +298,7 @@ test('Planless DSH workflow: unique login, no plan_required gate, single batch v
     payload: {
       browser_session: browserSession,
       from_browser_draft: true,
+      defer_verify: true,
       module: '基础模块',
       title: '触发扣减应成功',
       steps: ['1. 点击触发Bug按钮'],
@@ -314,7 +318,7 @@ test('Planless DSH workflow: unique login, no plan_required gate, single batch v
   const repRes = await service.task(agentObj, {
     operation: 'report.build',
     request_id: 'r-final',
-    payload: { project_id: proj.id, browser_session: browserSession, verify: true },
+    payload: { project_id: proj.id, browser_session: browserSession, verify: true, reason: '本用例只验证直测闭环，不走完增删改查' },
   }, new AbortController().signal);
   assert.equal(repRes.request_state, 'completed', JSON.stringify(repRes));
   assert.equal(repRes.data.verification.run_ids.length, 1, 'must run exactly 1 batch cold-start replay');

@@ -48,6 +48,12 @@ test('the choice reaches the host through its config editor and every failure is
   assert.match(noEditor.reason, /配置编辑服务/);
   const noRow = await applyCompactionChoice({ get: () => ({ entries: () => [] }) }, { enabled: true, tier: '128k' });
   assert.match(noRow.reason, /compaction-basic/);
+  const off = { options: { id: COMPACTION_ROW, disabled: true, config: {} }, fiber: undefined };
+  const preset = await applyCompactionChoice({ get: () => ({ entries: () => [off], edit: () => Promise.reject(new Error('Configuration entry is no longer available')) }) }, { enabled: true, tier: '128k' });
+  assert.equal(preset.ok, false);
+  assert.equal(preset.final, true, 'a row the host keeps switched off is not retried');
+  assert.match(preset.reason, /会话预设/);
+  assert.doesNotMatch(preset.reason, /no longer available/);
   const rejected = await applyCompactionChoice({ get: () => ({ entries: () => [{ options: { id: COMPACTION_ROW } }],
     edit: () => Promise.reject(new Error('Configuration for "compaction-basic" is overridden by a home patch')) }) }, { enabled: true, tier: '128k' });
   assert.equal(rejected.ok, false);

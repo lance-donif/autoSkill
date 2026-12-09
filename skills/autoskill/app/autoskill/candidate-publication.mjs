@@ -554,6 +554,28 @@ export function projectCandidateCases(projectId, rootDir = workspace()) {
     .flatMap((t) => (Array.isArray(t.cases) ? t.cases : []));
 }
 
+// Withdraw a candidate task: nothing in it is listed, verified or reported again.
+export function discard(candidateId, { root = workspace() } = {}) {
+  const projectId = read(candidateId, root).project_id;
+  withProjectLock(projectId, () => {
+    const task = read(candidateId, root);
+    if (!task.superseded_by) executionInputs.writeJson(candidateFile(candidateId, root), { ...task, superseded_by: 'discarded' });
+  }, root);
+}
+
+// Put the unpublished cases of a verified task back in line, so the next verification runs them with whatever is staged by then.
+export function restage(candidateId, { root = workspace() } = {}) {
+  const task = read(candidateId, root);
+  const active = new Set(projects.cases(task.project_id, { root }).map((c) => c.id));
+  const rest = task.cases.filter((c) => !active.has(c.id));
+  if (!rest.length || task.superseded_by) return null;
+  const next = stage(task.project_id, rest, task.auth, { ...task.source, restaged_from: task.id }, { root });
+  withProjectLock(task.project_id, () => {
+    executionInputs.writeJson(candidateFile(candidateId, root), { ...read(candidateId, root), superseded_by: next.id });
+  }, root);
+  return next;
+}
+
 const MAX_VERIFY_BATCHES = 3;
 
 // Find a verification worth rejoining: runs still in flight, or cases the environment blocked that deserve another try.

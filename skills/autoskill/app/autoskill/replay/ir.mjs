@@ -60,7 +60,9 @@ export const ASSERTION_NAMES = {
 };
 export const LOCATOR_LABELS = { testid: '测试标识', label: '标签', placeholder: '占位提示', text: '文字', css: '选择器', xpath: 'XPath' };
 export const RAND = '{{RAND}}';
-const BUILTIN_DYNAMIC_RE = /^(timestamp|timestamp_ms|random(?::(\d+))?|uuid|run_seq)$/;
+const BUILTIN_DYNAMIC_RE = /^(timestamp|timestamp_ms|random(?::(\d+))?|uuid|run_seq|(?:random|timestamp|timestamp_ms|uuid)_head:\d+)$/;
+// The first N characters of a builtin value: what a page shows when it cuts a generated name short.
+const BUILTIN_HEAD_RE = /^(random|timestamp|timestamp_ms|uuid)_head:(\d+)$/;
 export const VARIABLE = /\{\{([A-Za-z_][A-Za-z0-9_:]*)\}\}/g;
 
 function createBuiltinVariables(seq = 1, seed = null) {
@@ -83,6 +85,8 @@ function createBuiltinVariables(seq = 1, seed = null) {
     ...cache,
     resolve(name) {
       if (Object.hasOwn(cache, name)) return cache[name];
+      const head = BUILTIN_HEAD_RE.exec(name);
+      if (head) return cache[head[1]].slice(0, Number.parseInt(head[2], 10));
       const match = /^random:(\d+)$/.exec(name);
       if (!match) return null;
       const len = Math.max(1, Math.min(32, Number.parseInt(match[1], 10)));

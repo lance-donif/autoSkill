@@ -566,7 +566,7 @@ test('/api/browser/raw supports draft show/clear and /api/cases/submit guides ba
   });
   assert.equal(batchErrRes.status, 400);
   const batchErr = await batchErrRes.json();
-  assert.match(batchErr.error, /只能将当前浏览器会话草稿注入到 1 条用例/);
+  assert.match(batchErr.error, /只能把当前浏览器会话录到的操作放进 1 条用例/);
 
   // Single case with from_browser_draft injects cached @ref actions cleanly without wait
   const singleRes = await fetch(`${origin}/api/cases/submit`, {

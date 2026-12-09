@@ -22,17 +22,56 @@ function capToolText(raw, limit = MAX_TOOL_TEXT_CHARS) {
   return raw.slice(0, MAX_TOOL_TEXT_CHARS) + '\n[已截断：响应超过 120KB，避免撑爆对话上下文与内存]';
 }
 
-// DSH compacts once the request passes min(0.8 * window, window - output reserve - 65,536 headroom) tokens, which is
-// only ~29K on a 127K model; its pruner then cuts any tool result over 8,192 chars to head 4,096 + tail 1,024.
-// Small page views reach that threshold later and are never cut in the middle.
+// DSH compacts once the request passes min(0.8 * window, window - output reserve - headroom) tokens: only ~29K on a
+// 127K model with the default 65,536 headroom, and its pruner then cuts any tool result over 8,192 chars. The server
+// sends a larger budget (view_chars) once the compaction switch has raised that threshold; without it views stay small.
 const PAGE_VIEW_CHARS = 3600;
+const PAGE_CHANGE_CHARS = 2500;
+const UNSAVED_REMINDER_STEPS = 12;
+const viewChars = (value) => (Number.isInteger(value?.view_chars) && value.view_chars > PAGE_VIEW_CHARS ? value.view_chars : PAGE_VIEW_CHARS);
 
-function slimSnapshotLine(line) {
+function slimSnapshotLine(line, nameChars = 40) {
   const bare = line.replace(/ clickable \[[^\]]*\]\s*$/, '');
-  const named = /^(\s*- \S+ ")((?:[^"\\]|\\.)*)(".*)$/.exec(bare);
+  const named = /^(\s*(?:- )?\S+ ")((?:[^"\\]|\\.)*)(".*)$/.exec(bare);
   if (!named) return bare;
-  const name = named[2].length > 40 ? named[2].slice(0, 40) + '…' : named[2];
+  const name = named[2].length > nameChars ? named[2].slice(0, nameChars) + '…' : named[2];
   return named[1] + name + (name ? named[3].replace(/ hint="[^"]*"/, '') : named[3]);
+}
+
+/** A page that does not fit keeps its head and its tail (dialogs and dropdowns are appended last) and says what is missing. */
+function fitPage(rows, budget) {
+  const total = rows.reduce((sum, row) => sum + row.length + 1, 0);
+  if (total <= budget) return rows;
+  const take = (list, room) => {
+    const kept = [];
+    let used = 0;
+    for (const row of list) {
+      if (used + row.length + 1 > room) break;
+      kept.push(row);
+      used += row.length + 1;
+    }
+    return kept;
+  };
+  const head = take(rows, Math.floor(budget * 0.6));
+  const tail = take(rows.slice(head.length).reverse(), budget - Math.floor(budget * 0.6) - 80).reverse();
+  const omitted = rows.length - head.length - tail.length;
+  return [...head, '… 中间省略 ' + omitted + ' 行；用 ["snapshot","-s","<CSS 选择器>"] 只看某一块', ...tail];
+}
+
+/** What the last action changed, as the server's [mark, line] rows: "+" appeared, "-" disappeared, "=" unchanged parent. */
+function changeRows(changes) {
+  if (!Array.isArray(changes)) return changes;
+  if (!changes.length) return '页面没有变化';
+  const rows = changes.map(([mark, line]) => (mark === '=' ? '  ' : mark + ' ') + slimSnapshotLine(String(line), 60));
+  const kept = [];
+  let used = 0;
+  for (const row of rows) {
+    if (used + row.length + 4 > PAGE_CHANGE_CHARS) break;
+    kept.push(row);
+    used += row.length + 4;
+  }
+  if (kept.length < rows.length) kept.push('… 还有 ' + (rows.length - kept.length) + ' 处变化，用 ["snapshot"] 看完整页面');
+  return kept;
 }
 
 function fitRows(rows, budget, hint) {
@@ -48,22 +87,27 @@ function fitRows(rows, budget, hint) {
 }
 
 /** Page views as the model reads them: same JSON envelope, without the fields that only cost context. */
-function slimPageView(value) {
-  const data = value?.data;
+function slimPageView(source) {
+  if (!source || typeof source !== 'object') return source;
+  // Bookkeeping the model cannot act on; the gate notice is derived from the original value, not from this view.
+  const { view_chars: _budget, draft_steps: _steps, gate: _gate, can_stop: _stop, ...value } = source;
+  const data = value.data;
   if (!data || typeof data !== 'object') return value;
+  const budget = viewChars(source);
   if (typeof data.snapshot === 'string') {
     const { removedRefs: _removed, removed_refs: _removedAlt, snapshot, ...rest } = data;
-    const rows = fitRows(snapshot.split('\n').map(slimSnapshotLine), PAGE_VIEW_CHARS,
-      '用 ["snapshot","-i","-s","<容器选择器>"] 只看局部');
+    const rows = fitPage(snapshot.split('\n').map((line) => slimSnapshotLine(line, budget > PAGE_VIEW_CHARS ? 80 : 40)), budget);
     return { ...value, data: { ...rest, snapshot: rows.join('\n') } };
   }
+  if (data.changes !== undefined) return { ...value, data: { ...data, changes: changeRows(data.changes) } };
   if (Array.isArray(data.visible_controls)) {
     const row = (item) => (item.role || item.tag || '') + ' "' + String(item.label ?? '').slice(0, 30) + '" → ' + (item.click_target || item.selector || '');
-    const main = data.visible_controls.filter((item) => item?.in_global_nav !== true).map(row);
+    const page = data.visible_controls.filter((item) => item?.in_global_nav !== true);
+    const main = [...page.filter((item) => item.in_dialog === true).map((item) => '[弹窗] ' + row(item)), ...page.filter((item) => item.in_dialog !== true).map(row)];
     const nav = data.visible_controls.filter((item) => item?.in_global_nav === true).map(row);
     const revealed = (data.hover_revealed ?? []).map((item) => '[悬停 ' + String(item.container ?? '').slice(0, 20) + '] ' + row(item));
-    const controls = fitRows([...main, ...revealed, ...nav.map((text) => '[导航] ' + text)], PAGE_VIEW_CHARS - 600,
-      '用 ["snapshot","-i"] 取可点的 @eN 编号');
+    const controls = fitRows([...main, ...revealed, ...nav.map((text) => '[导航] ' + text)], budget - 600,
+      '用 ["snapshot"] 看整页和可点的 @eN 编号');
     return { ...value, data: { url: data.url, controls,
       ...(data.file_inputs?.length ? { file_inputs: data.file_inputs } : {}),
       ...(data.dialogs?.length ? { dialogs: data.dialogs } : {}),
@@ -75,7 +119,8 @@ function slimPageView(value) {
 }
 
 const FIX_EXAMPLES = {
-  'case.submit': '{"operation":"case.submit","request_id":"s1","payload":{"module":"模块","title":"验证...","steps":["1. ..."],"expected":["1. ..."]}}（DSH 下禁传 actions/assertions，先调 autoskill_browser(["assert","contains","@eN","预期"]) 记草稿再提交）',
+  'case.submit': '{"operation":"case.submit","request_id":"s1","payload":{"module":"模块","title":"验证...","steps":["1. ..."],"expected":["1. ..."]}}（DSH 下禁传 actions/assertions，先调 autoskill_browser(["assert","contains","@eN","预期"]) 记下断言再提交）',
+  'scope.set': '{"operation":"scope.set","request_id":"c1","payload":{"items":["验证新增...","验证发布..."]}}（用户给了文件就传 {"file":"<用例表或需求文档的绝对路径>"}）',
   'report.build': '{"operation":"report.build","request_id":"r1","payload":{}}',
   'run.start': '{"operation":"run.start","request_id":"r1","payload":{"request":{"family":"replay","headed":true}}}',
 };
@@ -84,32 +129,78 @@ function fixExampleFor(operation) {
   return typeof operation === 'string' ? (FIX_EXAMPLES[operation] ?? null) : null;
 }
 
+function scopeHint(scope) {
+  const [next, ...later] = Array.isArray(scope.remaining) ? scope.remaining : [];
+  if (!next) return `清单 ${scope.total}/${scope.total} 全部测完：调 autoskill_task(operation="report.build",request_id="r1",payload={}) 验证并出报告`;
+  const how = next.steps?.length ? `（步骤：${next.steps.join(' ')}；预期：${(next.expected ?? []).join(' ')}）`.slice(0, 420) : '';
+  return `清单已测 ${scope.done}/${scope.total}。现在测第 ${next.n} 条：${next.title}${how}，断言后调 case.submit 并带 item:${next.n}（title/steps/expected 不填就沿用清单原文）`
+    + (later.length ? `；之后是 ${later.map((row) => row.n + '. ' + row.title).join('；')}` : '') + '；清单全部测完再调 report.build';
+}
+
+function planHint(sum, design, published, executed) {
+  const hasRemaining = executed < design || sum.gate === 'PENDING_VERIFY';
+  if (hasRemaining && published === 0) return '当前用例库仍为0条：请逐条执行计划用例，每执行完1条立即调 case.submit 保存到用例库';
+  return hasRemaining ? '继续执行未测计划用例并逐条 case.submit 入库（每执行完1条立即保存）' : '全部已验真入库，核对报告交付；未要求清理时禁止删除已测数据';
+}
+
+function directHint(st, sum, published, staged) {
+  const gaps = Array.isArray(st?.crud_gaps) ? st.crud_gaps : [];
+  const pages = pageGapText(st);
+  // Saved cases the session has not delivered yet: staged ones, and ones already replayed into the library.
+  const open = staged > 0 || Number(st?.report_due ?? 0) > 0;
+  if (open && gaps.length) {
+    return `增删改查还没测完（${gaps.map((row) => `${row.module} 未测 ${row.missing.join('、')}`).join('；')}）：继续按 新增→查询→编辑→删除 实测并逐条 case.submit（module 沿用同一名称）${pages ? `；页面上没用过的功能也各测一条（${pages}）` : ''}；全部测完后调 autoskill_task(operation="report.build") 出报告`;
+  }
+  if (open && pages) {
+    return `页面上还有没用过的功能（${pages}）：状态切换（发布/下线/启用/停用等）和每一项配置都算一个功能，各测一条并 case.submit（module 沿用同一名称）；全部测完后调 autoskill_task(operation="report.build") 出报告，确实不用测的在 payload.reason 里写明`;
+  }
+  if (open) {
+    return '继续按上下文实测下一条功能并逐条 case.submit；全部测完后调 autoskill_task(operation="report.build",request_id="r1",payload={}) 交付 Excel/测试报告/Bug清单';
+  }
+  if (published > 0 && sum.gate !== 'PENDING_VERIFY') {
+    return Number(st?.unpublished_cases ?? 0) > 0
+      ? '报告已生成：照 [交付] 行的数字如实汇报，没通过回放的用例不要说成通过；未要求清理时禁止删除已测数据'
+      : '全部已验真入库，核对报告交付；未要求清理时禁止删除已测数据';
+  }
+  return '直接使用 autoskill_browser 按页面上下文实测（无需先写计划）：登录成功调 case.submit(as_login:true)，每测完 1 条功能并 ["assert",...] 后立即 case.submit；全部测完调 report.build 出三件套报告';
+}
+
 function nextActionHint(st, sum, design, published, executed, writes, staged = 0) {
   if (st?.required_next) return st.required_next;
   if (writes > 0) {
     return design > 0
       ? '执行一条用例就保存一次：加完本条业务断言(["assert",...])后立即调 autoskill_task(operation="case.submit") 保存到用例库 示例：{"operation":"case.submit","request_id":"s1","payload":{"plan":"FT-MOD-001","title":"验证...","steps":["1. ..."],"expected":["1. ..."]}}'
-      : '执行一条用例就保存一次：加完本条业务断言(["assert",...])后立即调 autoskill_task(operation="case.submit") 暂存并清理草稿 示例：{"operation":"case.submit","request_id":"s1","payload":{"module":"模块","title":"验证...","steps":["1. ..."],"expected":["1. ..."]}}';
+      : '本条还没保存：加完本条业务断言(["assert",...])后调 autoskill_task(operation="case.submit") 保存，再测下一条 示例：{"operation":"case.submit","request_id":"s1","payload":{"module":"模块","title":"验证...","steps":["1. ..."],"expected":["1. ..."]}}';
   }
-  if (design > 0) {
-    const hasRemaining = executed < design || sum.gate === 'PENDING_VERIFY';
-    if (hasRemaining && published === 0) return '当前用例库仍为0条：请逐条执行计划用例，每执行完1条立即调 case.submit 保存到用例库';
-    return hasRemaining ? '继续执行未测计划用例并逐条 case.submit 入库（每执行完1条立即保存）' : '全部已验真入库，核对报告交付；未要求清理时禁止删除已测数据';
-  }
-  const gaps = Array.isArray(st?.crud_gaps) ? st.crud_gaps : [];
-  if (staged > 0 && gaps.length) {
-    return `增删改查还没测完（${gaps.map((row) => `${row.module} 未测 ${row.missing.join('、')}`).join('；')}）：继续按 新增→查询→编辑→删除 实测并逐条 case.submit（module 沿用同一名称）；全部测完后调 autoskill_task(operation="report.build") 出报告`;
-  }
-  if (staged > 0) {
-    return '继续按上下文实测下一条功能并逐条 case.submit；全部测完后调 autoskill_task(operation="report.build",request_id="r1",payload={}) 完成整批冷启验真并交付 Excel/测试报告/Bug清单';
-  }
-  if (published > 0 && sum.gate !== 'PENDING_VERIFY') {
-    return '全部已验真入库，核对报告交付；未要求清理时禁止删除已测数据';
-  }
-  return '直接使用 autoskill_browser 按页面上下文实测（无需先写计划）：登录成功调 case.submit(as_login:true)，每测完 1 条功能并 ["assert",...] 后立即 case.submit；全部测完调 report.build 出三件套报告';
+  if (st?.scope?.total > 0) return scopeHint(st.scope);
+  if (design > 0) return planHint(sum, design, published, executed);
+  return directHint(st, sum, published, staged);
 }
 
-function formatStepStatusBar(value, extraStepStatus = null) {
+/** Controls on the visited pages that no saved case has used yet, as the server lists them. */
+function pageGapText(st, names = 8) {
+  return (Array.isArray(st?.page_gaps) ? st.page_gaps : [])
+    .map((row) => `${row.page} 还有 ${row.total} 项没测：${row.missing.slice(0, names).join('、')}${row.total > Math.min(names, row.missing.length) ? ' 等' : ''}`)
+    .join('；');
+}
+
+/** One short line after a browser step; the full status and next-step text come with open, task results and the per-turn summary. */
+function briefProgress(st, staged, published, writes) {
+  const saved = '已保存 ' + (staged + published) + ' 条' + (staged > 0 && published > 0 ? '（' + staged + ' 条出报告时验证）' : '');
+  const gaps = (Array.isArray(st?.crud_gaps) ? st.crud_gaps : []).map((row) => row.module + ' 未测 ' + row.missing.join('、')).join('；');
+  let now = '';
+  if (st?.assert_failed) now = '断言没通过：看页面实际显示后改对再断言；确认是产品缺陷才 case.submit 并加 bug 说明';
+  else if (st?.required_next) now = '断言已通过，现在调 case.submit 保存本条';
+  else if (writes >= UNSAVED_REMINDER_STEPS) now = '本条已操作 ' + writes + ' 步还没保存：做完了就加 assert 再 case.submit；只是在摸索就 ["restart"] 重做本条';
+  else if (writes > 0) now = '本条已操作 ' + writes + ' 步';
+  else if (st?.scope?.remaining?.length) now = '清单 ' + st.scope.done + '/' + st.scope.total + '，现在测第 ' + st.scope.remaining[0].n + ' 条：' + String(st.scope.remaining[0].title).slice(0, 40);
+  else if (gaps) now = gaps;
+  else if (pageGapText({ page_gaps: (st?.page_gaps ?? []).slice(0, 1) }, 3)) now = pageGapText({ page_gaps: st.page_gaps.slice(0, 1) }, 3);
+  else if (staged > 0 || Number(st?.report_due ?? 0) > 0) now = '全部测完后调 report.build 出报告';
+  return '\n[进度] ' + saved + (now ? ' | ' + now : '') + (st?.browser_open === false ? ' | 浏览器已关闭' : '');
+}
+
+function formatStepStatusBar(value, extraStepStatus = null, brief = false) {
   if (!value || typeof value !== 'object') return '';
   const st = extraStepStatus ?? value._step_status ?? value.step_status ?? value.data?.step_status ?? null;
   const sum = st || value.data?.summary || value.summary || null;
@@ -120,6 +211,7 @@ function formatStepStatusBar(value, extraStepStatus = null) {
   const published = Number(sum.published_cases ?? 0);
   const staged = Number(sum.staged_cases ?? 0);
   const writes = Number(sum.unverified_writes ?? value.draft_steps ?? 0);
+  if (design === 0 && brief) return briefProgress(st, staged, published, writes);
   const browserOpen = st?.browser_open !== undefined ? (st.browser_open ? '开启' : '已关闭') : '就绪';
   const nextReq = nextActionHint(st, sum, design, published, executed, writes, staged);
   const progressCol = design > 0 ? `Excel计划:${design}条` : `暂存:${staged}条`;
@@ -149,8 +241,13 @@ function firstUnpublishedReason(unpublished) {
 }
 
 function unpublishedSubmitWarning(value) {
-  if (value?.operation !== 'case.submit' || value?.request_state !== 'completed') return '';
   const data = value?.data;
+  if (value?.operation === 'report.build' && value?.request_state === 'completed' && data?.outcome?.message && data?.report_id) {
+    return `\n[交付] ${data.outcome.message}`;
+  }
+  if (value?.operation !== 'case.submit' || value?.request_state !== 'completed') return '';
+  // A save that was replayed on the spot says in one line how it came out and what to do next.
+  if (data?.verdict?.message) return `\n[回放] ${data.verdict.message}`;
   if (!data || data.deferred_verify === true || data.reused_login === true) return '';
   if (!Array.isArray(data.published_ids) || data.published_ids.length > 0) return '';
   const detail = firstRunFailureReason(data.runs) || firstUnpublishedReason(data.unpublished)
@@ -162,22 +259,28 @@ function gateStopNotice(value, extraStepStatus) {
   const st = extraStepStatus ?? value?._step_status ?? value?.step_status ?? value?.data?.step_status ?? value?.data?.summary ?? value?.summary ?? null;
   const writes = Number(st?.unverified_writes ?? value?.draft_steps ?? 0);
   const staged = Number(st?.staged_cases ?? 0);
+  const due = Number(st?.report_due ?? 0);
   if (staged > 0 && writes === 0) {
-    return `\n[未完成门禁] 尚有 ${staged} 条暂存用例未整批验真与出报告，禁止早停；请继续实测或调 autoskill_task(operation="report.build",request_id="r1",payload={}) 完成唯一1次冷启验真并生成三件套报告。`;
+    return `\n[未完成门禁] 已保存的 ${staged} 条还没验证和出报告，不要结束：继续实测，或调 autoskill_task(operation="report.build",request_id="r1",payload={}) 验证并生成三件套报告。`;
   }
-  return '\n[未完成门禁] 存在未验真写操作或未闭环用例，禁止早停；请调用 autoskill_task(operation="case.submit") 保存当前用例。';
+  if (due > 0 && writes === 0) {
+    return `\n[未完成门禁] 已保存的 ${due} 条还没出报告，不要结束：继续实测，或调 autoskill_task(operation="report.build",request_id="r1",payload={}) 生成三件套报告。`;
+  }
+  return '\n[未完成门禁] 本条操作还没保存，不要结束：加断言后调 autoskill_task(operation="case.submit") 保存当前用例。';
 }
 
-function renderWithGate(value, extraStepStatus = null, limit = MAX_TOOL_TEXT_CHARS) {
+function renderWithGate(value, extraStepStatus = null, limit = MAX_TOOL_TEXT_CHARS, brief = false) {
   const base = capToolText(typeof value === 'string' ? value : JSON.stringify(slimPageView(value)), limit);
-  const statusBar = formatStepStatusBar(value, extraStepStatus);
+  const statusBar = formatStepStatusBar(value, extraStepStatus, brief);
   const fix = value?.request_state === 'failed' && value?.error?.code === 'validation_error'
     ? fixExampleFor(value.operation)
     : null;
   const fixLine = fix ? '\n[最小合法示例] ' + fix + '（按报错修正后直接重试）' : '';
   const unpubLine = unpublishedSubmitWarning(value);
   const src = gateSource(value);
-  if (src?.can_stop === false) {
+  // Browser steps of the direct flow carry the one-line progress only; the stop notice comes with task results.
+  const direct = brief && statusBar.startsWith('\n[进度]');
+  if (src?.can_stop === false && !direct) {
     return [{ type: 'text', text: base + fixLine + unpubLine + statusBar + gateStopNotice(value, extraStepStatus) }];
   }
   if (src?.gate === 'BLOCKED') {
@@ -236,7 +339,8 @@ function createTaskOutput(store) {
 function createBrowserOutput(store) {
   return {
     schema: { type: 'object', properties: { ok: { type: 'boolean' }, data: {} }, required: ['ok'], additionalProperties: true },
-    render: (args, value) => renderWithGate(value, lookupStepStatus(args, value, store), PAGE_VIEW_CHARS + 900),
+    render: (args, value) => renderWithGate(value, lookupStepStatus(args, value, store), viewChars(value) + 900,
+      Array.isArray(args?.args) && !['open', 'navigate', 'goto'].includes(args.args[0])),
     presentationMeta: (args) => ({ autoskill: { version: 1, operation: 'browser.' + (args?.args?.[0] ?? 'raw') } }),
   };
 }
@@ -303,7 +407,7 @@ export function toolDefinitions(service) {
     presentResult: (args, result) => presentation(args, result),
   }, {
     name: 'autoskill_task',
-    description: '逐条暂存用例与收尾整批验真出报告（每次新调用用唯一 request_id，同参数超时重试沿用，改参数请换新键如 s2；project_id 默认省略，严禁传 dsh-* 会话 ID 或中文名）：无需先写计划表，直接测功能；登录成功（含 ["captcha","auto","@eN"]）后仅需调 1 次 {operation:"case.submit",request_id:"s0",payload:{title:"账号登录",as_login:true,steps:["1. 输入凭据登录"],expected:["1. 登录成功"]}}；每个模块按 新增（名称填 "前缀{{random}}"）→查询→编辑→删除→异常 的顺序实测，每做完 1 项并用 ["assert",...] 核实后，立即调 {operation:"case.submit",request_id:"s1",payload:{module:"模块",title:"验证...",steps:["1. ..."],expected:["1. ..."]}} 暂存并清理草稿（DSH 下禁传 actions/assertions）；全部测完调 1 次 {operation:"report.build",request_id:"r1",payload:{}} 完成唯一 1 次冷启验真并生成 14 列 Excel、测试报告与 Bug 清单。',
+    description: '逐条保存用例（保存时当场回放，通过即入用例库），收尾出报告；用户给了测试用例或需求文档时先调 scope.set 登记清单（payload.file 传文件绝对路径，或 payload.items 传标题数组），之后每条 case.submit 带 item:<编号>（每次新调用用唯一 request_id，同参数超时重试沿用，改参数请换新键如 s2；project_id 默认省略，严禁传 dsh-* 会话 ID 或中文名）：无需先写计划表，直接测功能；登录成功（含 ["captcha","auto","@eN"]）后仅需调 1 次 {operation:"case.submit",request_id:"s0",payload:{title:"账号登录",as_login:true,steps:["1. 输入凭据登录"],expected:["1. 登录成功"]}}；每个模块按 新增（名称填 "前缀{{random}}"）→查询→编辑→删除→异常 的顺序实测，每做完 1 项并用 ["assert",...] 核实后，立即调 {operation:"case.submit",request_id:"s1",payload:{module:"模块",title:"验证...",steps:["1. ..."],expected:["1. ..."]}} 保存本条（DSH 下禁传 actions/assertions）；断言没通过不能保存：改对断言，或确认是产品缺陷时在 payload 加 bug:"实际现象"；全部测完调 1 次 {operation:"report.build",request_id:"r1",payload:{}} 生成 14 列 Excel、测试报告与 Bug 清单。',
     parameters: {
       type: 'object',
       properties: {
@@ -318,6 +422,10 @@ export function toolDefinitions(service) {
             steps: { type: 'array', items: { type: 'string' } },
             expected: { type: 'array', items: { type: 'string' } },
             as_login: { type: 'boolean' },
+            bug: { type: 'string', description: '仅 case.submit：断言没通过且确认是产品缺陷时，写实际现象；页面正常时不要传。' },
+            items: { type: 'array', items: { type: 'string' }, description: '仅 scope.set：要测的条目标题，一条一个。' },
+            file: { type: 'string', description: '仅 scope.set：用户给的用例表（.xlsx）或需求文档（.docx/.md/.txt）的绝对路径。' },
+            item: { type: 'integer', description: '仅 case.submit：本条对应清单里的第几条。' },
             reason: { type: 'string', description: '仅 report.build：页面确实没有某项增删改查功能或无法测试时，写明原因。' },
             project_id: { type: 'string', description: '通常省略以复用绑定项目；严禁传 dsh-* 会话 ID 或中文名。' },
             request: { type: 'object' },
@@ -349,12 +457,12 @@ export function toolDefinitions(service) {
     presentResult: (args, result) => presentation(args, result),
   }, {
     name: 'autoskill_browser',
-    description: 'DSH 原生纯文本探页、快速登录与记草稿（首步 ["open","<目标或登录URL>"] 自动建/绑项目，紧接 ["snapshot","-i"] 填表登录）：点击/悬停优先 @eN，若 snapshot 中无 @eN 编号（如 StaticText "项目开发"、el-menu/ant-menu/自定义 div 菜单或标签）直接传 ["click","text=项目开发"] 或 ["click","css=选择器"] 一步真鼠标点击并录制（严禁用 eval 手写 .click() 或退回 CLI）；支持 discover/hover/fill/press/wait/close、断言 ["assert","contains","@e8","预期"]、验证码 ["captcha","auto","@e14"]、跨源 ["auth-transfer","<URL>"]。',
+    description: 'DSH 原生纯文本看页、登录与操作录制（首步 ["open","<目标或登录URL>"] 自动建/绑项目，紧接 ["snapshot"] 看整页文字和可点元素的 @eN）：click/fill 等动作的返回里 changes 是页面刚发生的变化（+ 新出现、- 消失，新行里的 @eN 可直接用），messages 是页面弹出的提示，changes 为“页面没有变化”说明这一步没生效；返回里有 dialog 说明浏览器确认框挡住了页面，先 ["dialog","accept"]（确定）或 ["dialog","dismiss"]（取消）再继续；点击/悬停优先 @eN，若 snapshot 中无 @eN 编号（如 StaticText "项目开发"、el-menu/ant-menu/自定义 div 菜单或标签）直接传 ["click","text=项目开发"] 或 ["click","css=选择器"] 一步真鼠标点击并录制（严禁用 eval 手写 .click() 或退回 CLI）；操作乱了想重做当前这条用例用 ["restart"]；支持 discover/hover/fill/press/wait/close、断言 ["assert","contains","@e8","预期"]、验证码 ["captcha","auto","@e14"]、跨源 ["auth-transfer","<URL>"]。',
     parameters: {
       type: 'object',
       properties: {
         session: { type: 'string', description: '省略时复用当前会话浏览器。' },
-        args: { type: 'array', items: { type: 'string' }, description: '命令数组：如 ["open","<URL>"]、["snapshot","-i"]、["discover"]；无 @eN 的菜单或文字直接 ["click","text=目标文字"] 或用 discover 的 click_target（禁 eval .click()、禁 evaluate 与截图）。' },
+        args: { type: 'array', items: { type: 'string' }, description: '命令数组：如 ["open","<URL>"]、["snapshot"]（整页；只看一块加 "-s","<CSS 选择器>"）、["discover"]；无 @eN 的菜单或文字直接 ["click","text=目标文字"] 或用 discover 的 click_target（禁 eval .click()、禁 evaluate 与截图）。' },
         stdin: { type: 'string', description: 'eval --stdin 的完整 JS 表达式。' },
         headed: { type: 'boolean', description: '首次启动显隐，日常省略。' },
         timeout: { type: 'number' },

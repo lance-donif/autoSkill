@@ -143,7 +143,9 @@ function beginCall(session, args, launch) {
   return {
     session, args, launch, folder,
     command: [binary, '--session', session, ...(launch ?? []), ...args, '--json'],
-    environment: childEnv({ AGENT_BROWSER_SOCKET_DIR: controlDirectory(session) }),
+    // The recorder's own auto-accept of alert / beforeunload leaves the page paused and reports no dialog (0.43.0):
+    // the next command waits 30 s and the tab is swapped for a blank one. Keep dialogs visible; the caller settles them.
+    environment: childEnv({ AGENT_BROWSER_SOCKET_DIR: controlDirectory(session), AGENT_BROWSER_NO_AUTO_DIALOG: '1' }),
     tempKey: join(browserControl(), session),
     launchToken: prepareController(session),
     outPath: join(folder, `${token}.out`),

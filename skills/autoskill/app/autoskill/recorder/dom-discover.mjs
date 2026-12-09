@@ -16,7 +16,13 @@ export const MARK_CLICKABLES_JS = String.raw`(() => {
   const noop = function autoskillClickable() {};
   const limit = innerWidth * innerHeight * 0.5;
   let marked = 0;
-  for (const el of document.querySelectorAll('div,span,li,p,td,th,dd,dt,i,em,b,img,svg,section,article,label')) {
+  const docs = [document];
+  for (const frame of document.querySelectorAll('iframe,frame')) {
+    let inner = null;
+    try { inner = frame.contentDocument; } catch { inner = null; }
+    if (inner) docs.push(inner);
+  }
+  for (const doc of docs) for (const el of doc.querySelectorAll('div,span,li,p,td,th,dd,dt,i,em,b,img,svg,section,article,label')) {
     if (marked >= 300) break;
     if (el.onclick || NATIVE.test(el.localName)) continue;
     let hit = false;
@@ -43,6 +49,53 @@ export const MARK_CLICKABLES_JS = String.raw`(() => {
   }
   return marked;
 })()`;
+
+// Toasts and alerts vanish within seconds, long before the model looks again. One observer per document keeps their
+// text until the next call drains it, so a "created" or "name already exists" notice is never lost between two calls.
+export const PAGE_FEED_JS = String.raw`(() => {
+  const LIVE = '[role="alert"],[role="status"],[aria-live="polite"],[aria-live="assertive"],.el-message,.el-notification,.el-message-box__message,.ant-message-notice,.ant-notification-notice,.n-message,.van-toast';
+  const feed = window.__autoskillFeed || (window.__autoskillFeed = { last: new WeakMap(), unread: [] });
+  if (!feed.watched) feed.watched = new WeakSet();
+  const note = (node) => {
+    if (!node.getClientRects().length) return;
+    const text = (node.innerText || node.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    if (!text || feed.last.get(node) === text) return;
+    feed.last.set(node, text);
+    if (feed.unread.length < 10 && !feed.unread.includes(text)) feed.unread.push(text);
+  };
+  const scan = (node) => {
+    if (node.nodeType !== 1) return;
+    if (node.matches(LIVE)) note(node);
+    for (const el of node.querySelectorAll(LIVE)) note(el);
+  };
+  // Same-origin frames are watched too: a page that hosts its real content in an iframe shows its toasts there.
+  const watch = (doc, depth) => {
+    if (!doc || !doc.documentElement) return;
+    if (!feed.watched.has(doc)) {
+      feed.watched.add(doc);
+      new MutationObserver((records) => {
+        for (const record of records) {
+          for (const node of record.addedNodes) scan(node);
+          const host = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+          const live = host && host.closest(LIVE);
+          if (live) note(live);
+        }
+      }).observe(doc.documentElement, { childList: true, subtree: true, characterData: true });
+    }
+    if (doc.body) scan(doc.body);
+    if (depth >= 2) return;
+    for (const frame of doc.querySelectorAll('iframe,frame')) {
+      let inner = null;
+      try { inner = frame.contentDocument; } catch { inner = null; }
+      if (inner) watch(inner, depth + 1);
+    }
+  };
+  watch(document, 0);
+  return feed.unread.splice(0);
+})()`;
+
+// One round trip before every page read: mark framework-only clickables, then drain the message feed.
+export const PAGE_PREP_JS = '(() => { ' + MARK_CLICKABLES_JS + '; return ' + PAGE_FEED_JS + '; })()';
 
 export function buildDiscoveryScript() {
   return (root) => {
@@ -75,7 +128,7 @@ export function buildDiscoveryScript() {
       '[role="switch"]', '[role="checkbox"]', '[role="radio"]', '[role="combobox"]',
       '[role="slider"]', '[role="option"]', '[data-testid]', '[contenteditable="true"]',
     ].join(',');
-    const DIALOG_SELECTOR = '[role="dialog"],[aria-modal="true"],dialog,.ant-modal,.ant-drawer,.el-dialog,.el-drawer';
+    const DIALOG_SELECTOR = '[role="dialog"],[aria-modal="true"],dialog,.ant-modal,.ant-drawer,.el-dialog,.el-drawer,.el-message-box';
     const GLOBAL_NAV_SELECTOR = 'nav, aside, [role="navigation"], .ant-layout-sider, .el-aside, .global-sider';
     const MENU_OR_TAB_CONTAINER_RE = /(?:^|\s)(?:el-menu|ant-menu|el-tabs__nav|ant-tabs-nav|nav-list|menu-list|tab-list|sidebar-menu|sider-menu)(?:\s|$)/i;
     const EXACT_UI_ITEM_CLASSES = new Set([
@@ -289,7 +342,9 @@ export function buildDiscoveryScript() {
 
     const pushVisible = (el, source, inShadow = false, inheritedInNav = false, isMenuOrTabHint = false) => {
       const inGlobalNav = checkInGlobalNav(el, inheritedInNav);
-      if (!inGlobalNav && mainVisibleCount >= MAX_VISIBLE) return;
+      // Controls of an open dialog sit last in the DOM; the page behind must not use up the budget before them.
+      const inDialog = Boolean(el.closest(DIALOG_SELECTOR));
+      if (!inGlobalNav && !inDialog && mainVisibleCount >= MAX_VISIBLE) return;
       const selector = buildSelector(el);
       const label = getLabel(el);
       const role = el.getAttribute('role') || el.localName;
@@ -313,6 +368,7 @@ export function buildDiscoveryScript() {
         label,
         selector,
         ...(clickTarget ? { click_target: clickTarget } : {}),
+        ...(inDialog ? { in_dialog: true } : {}),
         source,
         in_shadow: inShadow,
         in_global_nav: inGlobalNav,
@@ -346,9 +402,11 @@ export function buildDiscoveryScript() {
       // 2. Dialogs / drawers
       for (const dlg of container.querySelectorAll(DIALOG_SELECTOR)) {
         if (isVisible(dlg)) {
+          // The title names the dialog; its whole text ran field labels and counters together into one misleading string.
+          const heading = dlg.querySelector('.el-dialog__title,.el-drawer__title,.el-message-box__title,.ant-modal-title,.ant-drawer-title,[role="heading"],h1,h2,h3,h4');
           dialogs.push({
             selector: buildSelector(dlg),
-            label: getLabel(dlg).slice(0, 60),
+            label: (normText(heading?.textContent) || normText(dlg.getAttribute('aria-label')) || getLabel(dlg)).slice(0, 60),
           });
         }
       }
