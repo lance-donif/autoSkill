@@ -5,7 +5,7 @@ import { setTheme } from './preferences.js';
 
 const SHARED = [
   ['dashboard', '总览', 'dashboard'],
-  ['cases', '用例与设计表', 'cases'],
+  ['cases', '用例库', 'cases'],
   ['project-materials', '知识库', 'folder'],
 ];
 const DEV = [...SHARED, ['runs', '执行记录', 'runs']];
@@ -16,21 +16,20 @@ const CENTER = [
   ['data', '同步与数据', 'folder'],
 ];
 const DATA = ['data', '数据与同步', 'folder'];
-const CASES = [['cases', '用例库'], ['case-plans', '设计表']];
 const EXECUTION = [['runs', '功能回归记录'], ['load-tests', '接口压测记录']];
 const GROUPS = {
-  cases: CASES,
-  'case-plans': CASES,
   runs: EXECUTION,
   'load-tests': EXECUTION,
 };
 const PAGE_LABELS = {
-  'case-plans': '设计表', 'load-tests': '接口压测记录', schedules: '定时巡检',
+  'load-tests': '接口压测记录', schedules: '定时巡检',
   diagnostics: '运行诊断',
 };
 
 export function SectionNav({ page }) {
-  return h('nav', { id: 'section-nav', class: 'seg section-nav', 'aria-label': '子页面' }, GROUPS[page].map(([id, label]) =>
+  const entries = GROUPS[page];
+  if (!entries) return null;
+  return h('nav', { id: 'section-nav', class: 'seg section-nav', 'aria-label': '子页面' }, entries.map(([id, label]) =>
     h('a', { key: id, href: href(id), 'aria-current': page === id ? 'page' : undefined }, label)));
 }
 

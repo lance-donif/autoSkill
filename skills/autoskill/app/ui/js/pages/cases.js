@@ -1,12 +1,11 @@
 // Projects and cases: see what exists, run one case or a batch, open a case to read its steps.
 import { Component, h as v } from '../../vendor/preact-10.29.1.js';
-import { h, icon, api, deleteSelection, scope, scopeQuery, attempt, toast, fmtTime, route, refresh, onChange } from '../core.js';
-import { runButton, startRun, drawer, closeOverlay, confirm, menuButton, menuItem, moreMenu } from '../ui.js';
+import { h, icon, api, href, deleteSelection, scope, scopeQuery, attempt, toast, fmtTime, route, refresh, onChange } from '../core.js';
+import { runButton, startRun, preferredHeaded, drawer, closeOverlay, confirm, menuButton, menuItem, moreMenu } from '../ui.js';
 import { state, caseProjects, refreshShell } from '../shell.js';
 import { ALL_FOLDERS, folderSelection, FolderTree, folderPath, folderEditor, moveCases } from '../folders.js';
 import { Glyph, NativeRegion } from '../ui-components.js';
 import { stateResults } from '../status-view.js';
-import { SectionNav } from '../navigation.js';
 
 
 const selected = new Map();  // "project/case" -> {project_id, case_id}
@@ -119,12 +118,17 @@ function projectAccountPicker(project, activeEnv) {
 export async function readView({ isCurrent }) {
   const scopeIds = scope().projects;
   const { params } = route();
-  const [data, allProjects] = await Promise.all([api('/cases' + scopeQuery()), caseProjects()]);
+  const [data, allPublished] = await Promise.all([api('/cases' + scopeQuery({ include_candidates: '1' })), caseProjects()]);
   if (isCurrent() && [...selected.values()].some((item) => item.workspace_identity !== data.workspace_identity)) {
     selected.clear();
     folderSelection.clear();
   }
-  const projects = scopeIds.length ? allProjects.filter((project) => scopeIds.includes(project.id)) : allProjects;
+  const candidates = Array.isArray(data.candidates) ? data.candidates : [];
+  const candProjIds = new Set(candidates.map((item) => item.project_id));
+  const available = state.allProjects.length
+    ? state.allProjects.filter((project) => (project.cases?.total > 0) || candProjIds.has(project.id))
+    : allPublished;
+  const projects = scopeIds.length ? available.filter((project) => scopeIds.includes(project.id)) : available;
   const treeEntries = await Promise.all(projects.map((project) =>
     api(`/projects/${encodeURIComponent(project.id)}/folders`)
       .then((tree) => [project.id, { data: tree }])
@@ -137,11 +141,14 @@ export async function readView({ isCurrent }) {
     }
   }
   const byProject = new Map();
-  for (const item of data.items) {
+  for (const item of [...data.items, ...candidates]) {
     if (!byProject.has(item.project_id)) byProject.set(item.project_id, []);
     byProject.get(item.project_id).push({ ...item, workspace_identity: data.workspace_identity });
   }
-  return { data, projects, byProject, initialTrees: new Map(treeEntries), hasProjects: !!allProjects.length, settings: params.get('settings') };
+  return {
+    data, projects, byProject, initialTrees: new Map(treeEntries),
+    hasProjects: !!available.length, candidateTotal: candidates.length, settings: params.get('settings'),
+  };
 }
 
 function picked(items, on) {
@@ -260,21 +267,23 @@ export class View extends Component {
 
   updateSelection = () => this.forceUpdate();
 
-  render({ data, projects, byProject, hasProjects }, { trees, query: typed, kind: current }) {
+  render({ data, projects, byProject, hasProjects, candidateTotal = 0 }, { trees, query: typed, kind: current }) {
     const search = searchText(typed);
     const visibleKeys = new Set();
     const cards = projects.map((project) => {
       const result = trees.get(project.id);
       const tree = result?.data;
       const folderId = folderSelection.get(project.id) ?? ALL_FOLDERS;
-      const items = (byProject.get(project.id) || []).filter((item) => {
+      const allItems = byProject.get(project.id) || [];
+      const candidateCount = allItems.filter((item) => item.is_candidate).length;
+      const items = allItems.filter((item) => {
         const place = caseFolder(tree, item.case_id);
         const folder = tree?.assignments[item.case_id] || '';
         return (folderId === ALL_FOLDERS || (tree && folderId === folder)) && (!current || item.kind === current)
           && (!search || searchText([item.case_id, item.title, item.module, place].join(' ')).includes(search));
       });
-      for (const item of items) visibleKeys.add(keyOf(item));
-      return v(ProjectCard, { key: project.id, project, items, result, folderId, update: this.updateSelection,
+      for (const item of items) if (!item.is_candidate) visibleKeys.add(keyOf(item));
+      return v(ProjectCard, { key: project.id, project, items, candidateCount, result, folderId, update: this.updateSelection,
         retry: () => this.loadTree(project),
         choose: (id) => { folderSelection.set(project.id, id); this.forceUpdate(); } });
     });
@@ -282,7 +291,7 @@ export class View extends Component {
     return [
       v('div', { class: 'page-head' },
         v('div', { class: 'page-heading' }, v('h1', null, '测试用例'), v('span', { class: 'tag' }, data.total),
-          v(SectionNav, { page: 'cases' })),
+          candidateTotal > 0 && v('span', { class: 'tag' }, `${candidateTotal} 条待验真`)),
         hasProjects && v(Filters, { current, typed, setKind: this.setKind, setQuery: this.setQuery })),
       v(NativeRegion, { class: 'native-inline', version: JSON.stringify([deletionWarnings, deletionErrors]), build: caseDeletionNotice }),
       v('div', { class: 'stack' }, cards.length ? cards : v('div', { class: 'card' }, v(EmptyCases, card))),
@@ -299,23 +308,30 @@ class MoreMenu extends Component {
   }
 }
 
-function ProjectHeader({ project }) {
+function ProjectHeader({ project, candidateCount = 0 }) {
   const environment = activeEnvOf(project);
   const base = environment?.base_url || project.base_url || '';
   const apiCases = project.cases.api;
   const count = project.cases.ui + apiCases;
+  const countText = count > 0
+    ? (candidateCount > 0 ? `${count} 条 · ${candidateCount} 条待验真` : `${count} 条`)
+    : `${candidateCount} 条待验真`;
   return v('div', { class: 'card-head project-head' },
     v('div', { class: 'row grow project-title-row' }, v('h2', { class: 'ellipsis', title: project.name }, project.name),
       v(NativeRegion, { class: 'native-inline', version: JSON.stringify([environment?.id, project.environments]),
         build: () => projectEnvPicker(project, environment) }),
       v(NativeRegion, { class: 'native-inline', version: JSON.stringify([environment, project.accounts, activeAccountOf(project, environment)?.id]),
         build: () => projectAccountPicker(project, environment) }),
-      v('span', { class: 'sub ellipsis', title: base }, base ? `${base} · ${count} 条` : `${count} 条`)),
+      v('span', { class: 'sub ellipsis', title: base }, base ? `${base} · ${countText}` : countText)),
     v('button', { class: 'btn sm icon', 'aria-label': `「${project.name}」设置`, title: '项目设置',
       onClick: () => projectSettings(project.id) }, v(Glyph, { name: 'edit' })),
     v(MoreMenu, { label: '项目更多操作', build: (menu, close) => {
       menu.append(h('a', { class: 'menu-item', role: 'menuitem', download: '', onClick: close,
         href: `/api/projects/${encodeURIComponent(project.id)}/folders/export` }, icon('table'), '导出测试用例'));
+      menu.append(h('a', { class: 'menu-item', role: 'menuitem', download: '', onClick: close,
+        href: `/api/projects/${encodeURIComponent(project.id)}/report?part=markdown` }, icon('list'), '下载测试报告 (.md)'));
+      menu.append(h('a', { class: 'menu-item', role: 'menuitem', download: '', onClick: close,
+        href: `/api/projects/${encodeURIComponent(project.id)}/report?part=bugs` }, icon('warn'), '下载 Bug 清单 (.md)'));
       if (apiCases) menu.append(menuItem('压测', { glyph: 'sliders', onPick: () => {
         close();
         void import('./load-tests.js').then(({ openLoadTest }) => openLoadTest([{ project_id: project.id }]));
@@ -323,7 +339,46 @@ function ProjectHeader({ project }) {
     } }));
 }
 
+const CANDIDATE_STATUS = {
+  blocked: ['blocked', '验真阻塞', 'info'],
+  failed: ['fail', '验真未通过', 'x'],
+  pending: ['idle', '待验真', 'info'],
+};
+
+function candidatePill(item) {
+  const [cls, text, glyph] = CANDIDATE_STATUS[item.candidate_status] || CANDIDATE_STATUS.pending;
+  return h('span', { class: 'status ' + cls, title: item.unpublished_reason || text }, icon(glyph), text);
+}
+
+async function rerunCandidate(item, button) {
+  const started = await attempt(
+    () => api(`/candidates/${encodeURIComponent(item.candidate_id)}/rerun`, {
+      method: 'POST',
+      body: { case_ids: [item.case_id], headed: preferredHeaded() },
+    }),
+    button,
+  );
+  if (!started) return null;
+  toast('已启动候选验真回放，通过后自动入库');
+  await refreshShell();
+  refresh();
+  return started;
+}
+
+function CandidateActions({ item }) {
+  return v('td', { class: 'actions case-actions', onClick: (event) => event.stopPropagation() },
+    v('div', { class: 'row-action-controls' },
+      v('button', { class: 'btn primary sm', title: '重新启动冷启回放验真',
+        onClick: (event) => { void rerunCandidate(item, event.currentTarget); } },
+        v(Glyph, { name: 'play' }), '重新验真'),
+      item.last_run_id && v(MoreMenu, { label: `更多操作 ${item.case_id}`, floating: true, build: (menu, close) => {
+        menu.append(h('a', { class: 'menu-item', role: 'menuitem', href: href('runs', { run: item.last_run_id }), onClick: close },
+          icon('info'), '查看最近运行'));
+      } })));
+}
+
 function CaseActions({ item, tree }) {
+  if (item.is_candidate) return v(CandidateActions, { item });
   return v('td', { class: 'actions case-actions', onClick: (event) => event.stopPropagation() },
     v('div', { class: 'row-action-controls' },
       v('button', { class: 'btn primary sm', title: '只运行这一条', onClick: (event) => {
@@ -347,39 +402,51 @@ function CaseActions({ item, tree }) {
 
 function CaseRow({ item, tree, update }) {
   const key = keyOf(item);
-  const checked = selected.has(key);
-  const openDetail = () => caseDrawer(item.project_id, item.case_id, item.last_run_at);
-  return v('tr', { class: checked ? 'selected' : '', 'data-case': key, onClick: openDetail },
-    v('td', null, v('input', { class: 'check', type: 'checkbox', checked, 'aria-label': `选择 ${item.case_id}`,
-      onClick: (event) => event.stopPropagation(),
-      onChange: (event) => { picked([item], event.currentTarget.checked); update(); },
-    })),
+  const checked = !item.is_candidate && selected.has(key);
+  const openDetail = () => caseDrawer(item.project_id, item.case_id, item.last_run_at, item.is_candidate ? item : null);
+  const statusVersion = item.is_candidate ? `${item.candidate_status}:${item.unpublished_reason || ''}` : JSON.stringify(item.state);
+  return v('tr', { class: checked ? 'selected' : '', 'data-case': key, ...(item.is_candidate ? { 'data-candidate': item.candidate_id } : {}), onClick: openDetail },
+    v('td', null, item.is_candidate
+      ? v('input', { class: 'check', type: 'checkbox', disabled: true, 'aria-label': `待验真候选 ${item.case_id}`,
+        onClick: (event) => event.stopPropagation() })
+      : v('input', { class: 'check', type: 'checkbox', checked, 'aria-label': `选择 ${item.case_id}`,
+        onClick: (event) => event.stopPropagation(),
+        onChange: (event) => { picked([item], event.currentTarget.checked); update(); },
+      })),
     v('td', null, v('button', { class: 'title case-title', type: 'button', 'aria-haspopup': 'dialog',
       onClick: (event) => { event.stopPropagation(); openDetail(); } }, item.title),
-    v('div', { class: 'sub mono' }, item.case_id)),
+    v('div', { class: 'row wrap', style: 'gap:6px' },
+      v('span', { class: 'sub mono' }, item.case_id),
+      item.is_candidate && v('span', { class: 'tag' }, '待验真')),
+    item.is_candidate && item.unpublished_reason && v('div', { class: 'sub ellipsis', title: item.unpublished_reason }, item.unpublished_reason)),
     v('td', null, v(NativeRegion, { class: 'native-inline', version: item.kind, build: () => kindTag(item.kind) })),
-    v('td', null, v(NativeRegion, { class: 'native-inline', version: JSON.stringify(item.state), build: () => stateResults(item) })),
+    v('td', null, v(NativeRegion, { class: 'native-inline', version: statusVersion,
+      build: () => (item.is_candidate ? candidatePill(item) : stateResults(item)) })),
     v(CaseActions, { item, tree }));
 }
 
 function ProjectTable({ project, items, tree, update }) {
   if (!items.length) return tree && v(EmptyCases, { glyph: 'cases', title: '暂无匹配用例' });
-  const checked = items.every((item) => selected.has(keyOf(item)));
-  const indeterminate = !checked && items.some((item) => selected.has(keyOf(item)));
+  const published = items.filter((item) => !item.is_candidate);
+  const checked = published.length > 0 && published.every((item) => selected.has(keyOf(item)));
+  const indeterminate = !checked && published.some((item) => selected.has(keyOf(item)));
   return v('table', { class: 'table' },
     v('thead', null, v('tr', null, v('th', { class: 'case-check' }, v('input', {
-      class: 'check', type: 'checkbox', checked, indeterminate,
-      'aria-label': `选择「${project.name}」当前显示的 ${items.length} 条用例`,
-      onChange: (event) => { picked(items, event.currentTarget.checked); update(); },
+      class: 'check', type: 'checkbox', checked, indeterminate, disabled: !published.length,
+      'aria-label': `选择「${project.name}」当前显示的 ${published.length} 条用例`,
+      onChange: (event) => { picked(published, event.currentTarget.checked); update(); },
     })), ['用例名称', '类型', '最近结果', '操作'].map((text) => v('th', { key: text, class: text === '操作' ? 'actions' : undefined }, text)))),
-    v('tbody', null, items.map((item) => v(CaseRow, { key: keyOf(item), item, tree, update }))));
+    v('tbody', null, items.map((item) => v(CaseRow, {
+      key: item.is_candidate ? `cand:${item.candidate_id}/${item.case_id}` : keyOf(item),
+      item, tree, update,
+    }))));
 }
 
-function ProjectCard({ project, items, result, folderId, update, retry, choose }) {
+function ProjectCard({ project, items, candidateCount, result, folderId, update, retry, choose }) {
   const { error, data: tree } = result || {};
   const missing = project.missing_secrets || [];
   return v('section', { class: 'card', 'data-project-card': project.id },
-    v(ProjectHeader, { project }),
+    v(ProjectHeader, { project, candidateCount }),
     missing.length > 0 && v('div', { class: 'card-body', style: 'padding-bottom:0' },
       v('div', { class: 'banner' }, v(Glyph, { name: 'lock' }), v('span', null, `缺少凭据 ${missing.join('、')}：依赖它的用例会被阻塞。`),
         v('button', { class: 'btn sm', onClick: () => projectSettings(project.id) }, '去填写'))),
@@ -517,54 +584,80 @@ function stepDisplay(step) {
   return { cls: 'action', label: '操作', body: step.text || '' };
 }
 
-async function caseDrawer(projectId, caseId, lastRunAt) {
+function candidateDrawerBanner(item) {
+  const cls = item.candidate_status === 'pending' ? 'banner info' : 'banner bad';
+  const reason = item.unpublished_reason ? `：${item.unpublished_reason}` : '';
+  return h('div', { class: cls }, icon('info'), h('span', {}, `待验真候选用例（通过冷启回放后自动转入正式用例库）${reason}`));
+}
+
+function uiDrawerSections(projectId, item, caseUrl, isCandidate) {
+  const startUrl = resolveStartUrl(projectId, item.start_url);
+  const sections = [h('div', { class: 'stack', style: 'gap:8px' }, h('h3', {}, '回放步骤'),
+    h('ol', { class: 'steps' },
+      h('li', {}, h('span', { class: 'step-text' }, h('span', { class: 'tag nav' }, '打开'), ' ', startUrl)),
+      (item.steps || []).map((step) => {
+        const badge = stepDisplay(step);
+        return h('li', { class: step.check ? 'is-check' : '' },
+          h('span', { class: 'step-text' }, h('span', { class: 'tag ' + badge.cls }, badge.label), ' ', badge.body),
+          step.locators?.length > 1 && h('span', { class: 'step-sub' }, `备选定位：${step.locators.slice(1).join(' / ')}`));
+      })))];
+  if (!item.replayable) sections.push(h('div', { class: 'banner' }, icon('warn'), '这条用例没有可回放的步骤。'));
+  else if (!isCandidate) {
+    sections.push(h('div', { class: 'row wrap' }, h('span', { class: 'sub' }, '独立脚本（不依赖 autoSkill）：'),
+      ['playwright', 'selenium'].map((engine) => h('a', { class: 'btn sm', download: '', href: `/api${caseUrl}/script?engine=${engine}` },
+        engine === 'playwright' ? 'Playwright .mjs' : 'Selenium .mjs'))));
+  }
+  return sections;
+}
+
+function apiDrawerSections(item) {
+  const request = item.request;
+  const sections = [h('div', { class: 'stack', style: 'gap:8px' }, h('h3', {}, '请求'),
+    h('div', { class: 'req-line' }, h('span', { class: 'method ' + request.method.toLowerCase() }, request.method), h('span', { class: 'mono' }, request.path)),
+    ['headers', 'params', 'json', 'form'].filter((part) => hasRequestValue(request[part])).map((part) => h('div', {},
+      h('div', { class: 'sub', style: 'margin:6px 0 4px' }, { headers: '请求头', params: '查询参数', json: '请求体', form: '表单' }[part]),
+      h('pre', { class: 'code' }, JSON.stringify(request[part], null, 2)))))];
+  const rows = apiAssertionRows(item.assertions || {});
+  if (rows.length) {
+    sections.push(h('div', { class: 'stack', style: 'gap:8px' }, h('h3', {}, '断言'),
+      h('table', { class: 'table kv' }, h('tbody', {}, rows.map(([label, value]) => h('tr', {}, h('td', { class: 'sub' }, label), h('td', { class: 'mono' }, String(value))))))));
+  }
+  const extract = Object.entries(item.extract || {});
+  if (extract.length) sections.push(h('p', { class: 'sub' }, '为后续用例提供变量：' + extract.map(([name, pointer]) => `{{${name}}} ← ${pointer}`).join('，')));
+  if (item.traffic === 'resource' || item.traffic === 'static') {
+    sections.push(h('div', { class: 'banner info' }, icon('info'), '这是「页面资源或静态数据文件可访问」检查，不是业务接口测试。'));
+  }
+  return sections;
+}
+
+async function caseDrawer(projectId, caseId, lastRunAt, candidateItem = null) {
   const source = location.hash;
-  const caseUrl = `/projects/${encodeURIComponent(projectId)}/cases/${encodeURIComponent(caseId)}`;
+  const isCandidate = Boolean(candidateItem?.is_candidate);
+  const caseUrl = isCandidate
+    ? `/candidates/${encodeURIComponent(candidateItem.candidate_id)}/cases/${encodeURIComponent(caseId)}`
+    : `/projects/${encodeURIComponent(projectId)}/cases/${encodeURIComponent(caseId)}`;
   let item;
   try { item = await api(caseUrl); } catch (error) { toast(error.message, { bad: true }); return; }
   if (location.hash !== source) return;
   const body = [];
+  if (isCandidate) body.push(candidateDrawerBanner(item));
   if (item.depends_on?.length) {
     body.push(h('div', { class: 'banner info' }, icon('link'), h('span', {}, `前置用例：${item.depends_on.join('、')}。运行这条用例时会自动先执行。`)));
   }
   if (item.sync?.file) {
     body.push(h('div', { class: 'banner info' }, icon('folder'), h('span', {}, `来自同步目录：${item.sync.file}` + (item.sync.synced_at ? `，同步于 ${fmtTime(item.sync.synced_at)}` : ''))));
   }
-  if (item.kind === 'ui') {
-    const startUrl = resolveStartUrl(projectId, item.start_url);
-    body.push(h('div', { class: 'stack', style: 'gap:8px' }, h('h3', {}, '回放步骤'),
-      h('ol', { class: 'steps' },
-        h('li', {}, h('span', { class: 'step-text' }, h('span', { class: 'tag nav' }, '打开'), ' ', startUrl)),
-        (item.steps || []).map((step) => {
-          const badge = stepDisplay(step);
-          return h('li', { class: step.check ? 'is-check' : '' },
-            h('span', { class: 'step-text' }, h('span', { class: 'tag ' + badge.cls }, badge.label), ' ', badge.body),
-            step.locators?.length > 1 && h('span', { class: 'step-sub' }, `备选定位：${step.locators.slice(1).join(' / ')}`));
-        }))));
-    if (!item.replayable) body.push(h('div', { class: 'banner' }, icon('warn'), '这条用例没有可回放的步骤。'));
-    else body.push(h('div', { class: 'row wrap' }, h('span', { class: 'sub' }, '独立脚本（不依赖 autoSkill）：'),
-      ['playwright', 'selenium'].map((engine) => h('a', { class: 'btn sm', download: '', href: `/api${caseUrl}/script?engine=${engine}` },
-        engine === 'playwright' ? 'Playwright .mjs' : 'Selenium .mjs'))));
-  } else {
-    const request = item.request;
-    body.push(h('div', { class: 'stack', style: 'gap:8px' }, h('h3', {}, '请求'),
-      h('div', { class: 'req-line' }, h('span', { class: 'method ' + request.method.toLowerCase() }, request.method), h('span', { class: 'mono' }, request.path)),
-      ['headers', 'params', 'json', 'form'].filter((part) => hasRequestValue(request[part])).map((part) => h('div', {},
-        h('div', { class: 'sub', style: 'margin:6px 0 4px' }, { headers: '请求头', params: '查询参数', json: '请求体', form: '表单' }[part]),
-        h('pre', { class: 'code' }, JSON.stringify(request[part], null, 2))))));
-    const rules = item.assertions || {};
-    const rows = apiAssertionRows(rules);
-    if (rows.length) body.push(h('div', { class: 'stack', style: 'gap:8px' }, h('h3', {}, '断言'),
-      h('table', { class: 'table kv' }, h('tbody', {}, rows.map(([label, value]) => h('tr', {}, h('td', { class: 'sub' }, label), h('td', { class: 'mono' }, String(value))))))));
-    const extract = Object.entries(item.extract || {});
-    if (extract.length) body.push(h('p', { class: 'sub' }, '为后续用例提供变量：' + extract.map(([name, pointer]) => `{{${name}}} ← ${pointer}`).join('，')));
-    if (item.traffic === 'resource' || item.traffic === 'static') body.push(h('div', { class: 'banner info' }, icon('info'), '这是「页面资源或静态数据文件可访问」检查，不是业务接口测试。'));
-  }
-  const run = h('button', { class: 'btn primary' }, icon('play'), '运行这条用例');
-  run.addEventListener('click', async () => { const started = await startRun([runTargetFor(projectId, [caseId])], run); if (started) closeOverlay(); });
+  body.push(...(item.kind === 'ui' ? uiDrawerSections(projectId, item, caseUrl, isCandidate) : apiDrawerSections(item)));
+  const run = h('button', { class: 'btn primary' }, icon('play'), isCandidate ? '重新验真回放' : '运行这条用例');
+  run.addEventListener('click', async () => {
+    const started = isCandidate
+      ? await rerunCandidate(candidateItem, run)
+      : await startRun([runTargetFor(projectId, [caseId])], run);
+    if (started) closeOverlay();
+  });
   const subtitle = `${item.id} · ${item.kind === 'ui' ? '页面用例' : '接口用例'} · 菜单名 ${item.module} · 第 ${item.revision} 版 · 最近执行 ${fmtTime(lastRunAt)}`;
   drawer({ title: item.title, subtitle, body, wide: true,
-    foot: [h('button', { class: 'btn', onClick: () => closeOverlay() }, '关闭'), item.replayable && run] });
+    foot: [h('button', { class: 'btn', onClick: () => closeOverlay() }, '关闭'), (isCandidate || item.replayable) && run] });
 }
 
 function hasRequestValue(value) {

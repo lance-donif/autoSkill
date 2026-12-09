@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import * as candidatePublication from './candidate-publication.mjs';
 import * as caseFolders from './case-folders.mjs';
 import * as dataRefs from './data-refs.mjs';
 import { now } from './database.mjs';
@@ -11,6 +12,8 @@ import { expandHome, localPath, withWorkspace, workspace } from './paths.mjs';
 import * as projects from './projects.mjs';
 import { latestPublishedResults } from './published-case-results.mjs';
 import * as ir from './replay/ir.mjs';
+import * as taskBugs from './task-bugs.mjs';
+import * as taskMarkdown from './task-markdown.mjs';
 import * as taskReportData from './task-report-data.mjs';
 import * as taskWorkbook from './task-workbook.mjs';
 import * as taskWorkbookData from './task-workbook-data.mjs';
@@ -210,10 +213,11 @@ function buildInternal(projectId, out, root, { allowPartial = false } = {}) {
   const info = projects.get(projectId, { root });
   const activeCases = projects.cases(projectId, { root });
   const replayableCount = activeCases.filter((c) => ir.is_replayable(c)).length;
-  if (!allowPartial && replayableCount === 0) {
+  const unpublishedCount = candidatePublication.listUnpublished({ projectIds: [projectId], root }).length;
+  if (!allowPartial && replayableCount === 0 && unpublishedCount === 0) {
     throw new Error(
       `项目 ${projectId} 当前用例库中没有可回放用例，拒绝生成报告；`
-      + '请先通过 case submit --wait 或 record stop --wait 完成回放并入库（确需导出空报告请传 --allow-partial）',
+      + '请先完成实测并提交用例，确需导出空报告请传 --allow-partial',
     );
   }
   if (!allowPartial) {
@@ -227,18 +231,42 @@ function buildInternal(projectId, out, root, { allowPartial = false } = {}) {
       );
     }
   }
-  const rows = buildProjectRows(projectId, root);
   const stamp = localTimestampStamp();
   const folder = out ? String(out) : join(projects.path(projectId, root), 'reports', 'project-summary');
   mkdirSync(folder, { recursive: true });
+  const xlsx = join(folder, `${projectId}-测试报告-${stamp}.xlsx`);
+  const markdown = join(folder, `${projectId}-测试报告-${stamp}.md`);
+  const bugs = join(folder, `${projectId}-Bug清单-${stamp}.md`);
+  const snapshot = taskReportData.projectDeliverySnapshot(projectId, { includeCandidates: true, root });
+  const excelLink = encodeURIComponent(basename(xlsx));
+  taskBugs.writeTask(snapshot, bugs, { excelLink });
+
+  if (activeCases.length === 0 && unpublishedCount > 0) {
+    const stats = taskReportData.taskSummary(snapshot).istqb;
+    const judged = stats.passed + stats.failed;
+    const built = writeTask(snapshot, xlsx);
+    taskMarkdown.writeTask(snapshot, markdown, { excelLink });
+    return {
+      excel: xlsx,
+      markdown,
+      bugs,
+      cases: stats.total,
+      passed: stats.passed,
+      failed: stats.failed,
+      not_run: stats.not_run + stats.blocked,
+      pass_rate: judged ? Math.round((stats.passed / judged) * 10000) / 10000 : null,
+      template_id: taskWorkbook.TEMPLATE_ID,
+      validation: built.validation,
+    };
+  }
+
+  const rows = buildProjectRows(projectId, root);
   const counts = {};
   for (const key of Object.keys(STATUS)) {
     counts[key] = rows.filter((r) => r.status === key).length;
   }
   const judged = counts.Pass + counts.Fail;
-  const xlsx = join(folder, `${projectId}-测试报告-${stamp}.xlsx`);
-  const functional = exportCases(projectId, projects.cases(projectId, { root }).map((c) => c.id), { outFile: xlsx, root });
-
+  const functional = exportCases(projectId, activeCases.map((c) => c.id), { outFile: xlsx, root });
   const mdCell = (val) => String(val).replaceAll('|', '\\|').replaceAll('\n', ' ');
   const md = [
     `# ${info.name} 测试报告`,
@@ -256,11 +284,11 @@ function buildInternal(projectId, out, root, { allowPartial = false } = {}) {
   for (const r of rows) {
     md.push(`| ${r.id} | ${r.kind} | ${mdCell(r.title)} | ${r.status_text} | ${mdCell(r.reason)} |`);
   }
-  const markdown = join(folder, `${projectId}-测试报告-${stamp}.md`);
   writeFileSync(markdown, `${md.join('\n')}\n`, 'utf8');
   return {
     excel: xlsx,
     markdown,
+    bugs,
     cases: rows.length,
     passed: counts.Pass,
     failed: counts.Fail,

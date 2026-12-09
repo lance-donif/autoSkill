@@ -8,6 +8,7 @@ import { extname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { chromium } from 'playwright-core';
 import * as builder from '../skills/autoskill/app/autoskill/builder.mjs';
+import * as candidatePublication from '../skills/autoskill/app/autoskill/candidate-publication.mjs';
 import * as caseFolders from '../skills/autoskill/app/autoskill/case-folders.mjs';
 import * as paths from '../skills/autoskill/app/autoskill/paths.mjs';
 import * as projects from '../skills/autoskill/app/autoskill/projects.mjs';
@@ -400,3 +401,74 @@ test('CLS measurement helper computes windowed CLS, resolves dashboard/pages URL
   assert.ok(existsSync(join(outDir, 'report.json')));
   assert.ok(existsSync(join(outDir, 'summary.md')));
 });
+
+test('Live dashboard #/cases Chromium E2E: unpublished candidate rows display, open detail drawer, and trigger rerun', async (t) => {
+  const browser = await launchBrowser(t);
+  if (!browser) {
+    t.skip('Chromium executable not found; set AUTOSKILL_CHROMIUM');
+    return;
+  }
+  const targetSite = createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('{"ok":true}');
+  });
+  await new Promise((r) => targetSite.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => { targetSite.close(r); targetSite.closeIdleConnections?.(); }));
+  const targetUrl = `http://127.0.0.1:${targetSite.address().port}`;
+
+  const srv = await startDashboardServer(t);
+  t.after(() => {
+    const workerState = join(srv.workspace, '.local', 'queue-worker.json');
+    if (existsSync(workerState)) {
+      try {
+        const pid = JSON.parse(readFileSync(workerState, 'utf8')).pid;
+        if (pid) process.kill(pid, 'SIGTERM');
+      } catch { /* Worker already exited. */ }
+    }
+  });
+
+  const staged = paths.withWorkspace(srv.workspace, () => {
+    const p = projects.createProject('未入库候选项目', targetUrl, '核查', 'cand-e2e', srv.workspace);
+    const cand = builder.api_case('TC-CAND-001', '待验真候选探活', 'GET', '/ping', { status: 200 }, { module: '基础' });
+    return candidatePublication.stage(p.id, [cand], {}, { source: 'case-submit-cand' }, { root: srv.workspace });
+  });
+
+  const context = await browser.newContext({ viewport: { width: 1360, height: 860 } });
+  const page = await context.newPage();
+  const pageErrors = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+  try {
+    await page.goto(`${srv.origin}/#/cases?range=all`, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+    await page.locator('[data-project-card="cand-e2e"]').waitFor({ state: 'visible', timeout: 45_000 });
+    assert.equal(await page.locator('#side a[data-page="cases"]').textContent(), '用例库');
+    assert.equal(await page.locator('a[href="#/case-plans"]').count(), 0, 'design page tab/link must be removed from UI');
+    const candRow = page.locator(`tr[data-candidate="${staged.id}"][data-case="cand-e2e/TC-CAND-001"]`);
+    await candRow.waitFor({ state: 'visible', timeout: 15_000 });
+    assert.ok((await candRow.textContent()).includes('待验真'));
+
+    // Open detail drawer for candidate case and verify rerun action button exists
+    await candRow.getByRole('button', { name: '待验真候选探活', exact: true }).click();
+    await page.getByText(/待验真候选用例/).waitFor({ state: 'visible', timeout: 15_000 });
+    await page.getByRole('button', { name: '重新验真回放', exact: true }).waitFor({ state: 'visible' });
+    await page.locator('.drawer-foot').getByRole('button', { name: '关闭', exact: true }).click();
+
+    // Click inline "重新验真" button and wait for /api/candidates/.../rerun HTTP 200 (runs as candidate, hidden from #/runs)
+    const [rerunResp] = await Promise.all([
+      page.waitForResponse((res) => res.url().includes(`/api/candidates/${staged.id}/rerun`) && res.request().method() === 'POST'),
+      candRow.getByRole('button', { name: '重新验真', exact: true }).click(),
+    ]);
+    assert.equal(rerunResp.status(), 200);
+    await page.getByText('已启动候选验真回放，通过后自动入库').waitFor({ state: 'visible', timeout: 15_000 });
+
+    // Removed #/case-plans redirects to #/cases, and #/runs stays empty for candidate runs
+    await page.goto(`${srv.origin}/#/case-plans`, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+    await page.locator('h1', { hasText: '测试用例' }).waitFor({ state: 'visible', timeout: 15_000 });
+    assert.ok(page.url().includes('#/cases'));
+    const runsBody = await (await fetch(`${srv.origin}/api/runs`)).json();
+    assert.equal(runsBody.total, 0, 'candidate rerun must not pollute #/runs');
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
+  }
+});
+

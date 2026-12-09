@@ -7,6 +7,22 @@ import { withNamedLock } from './locking.mjs';
 import { workspace } from './paths.mjs';
 import { saveSettings, settings } from './workspace-settings.mjs';
 
+// Context-window tiers of the DSH compaction switch; the DSH plugin maps each one to a compaction headroom.
+export const DSH_COMPACTION_TIERS = Object.freeze(['128k', '256k', '1m']);
+
+function compactionSetting(value) {
+  const saved = isRecord(value) ? value : {};
+  return { enabled: saved.enabled === true, tier: DSH_COMPACTION_TIERS.includes(saved.tier) ? saved.tier : DSH_COMPACTION_TIERS[0] };
+}
+
+function validateCompaction(value) {
+  if (!isRecord(value) || Object.keys(value).some((key) => key !== 'enabled' && key !== 'tier')
+    || typeof value.enabled !== 'boolean' || !DSH_COMPACTION_TIERS.includes(value.tier)) {
+    throw new Error('dsh_compaction 需要 enabled（布尔值）和 tier（' + DSH_COMPACTION_TIERS.join(' / ') + '）');
+  }
+  return { enabled: value.enabled, tier: value.tier };
+}
+
 function folderSetting(value, name) {
   if (typeof value !== 'string' || /[\0\r\n]/.test(value)) {
     throw new Error(`${name} 必须是有效的目录路径`);
@@ -28,6 +44,7 @@ export function read(root = workspace()) {
     error_dir: typeof errorDir === 'string' ? errorDir.trim() : '',
     configured_fields: Object.keys(dashboard).sort(),
     browser: browserInfo(root),
+    dsh_compaction: compactionSetting(saved.dsh_compaction),
     legacy_dashboard_import_eligible: Boolean(metadata.legacy_dashboard_import_eligible && !saved.dashboard_legacy_imported),
   };
 }
@@ -50,7 +67,7 @@ function validateDashboard(value) {
 }
 
 export function update(body, root = workspace()) {
-  const allowedFields = new Set(['browser', 'dashboard', 'expected_data_id', 'legacy_dashboard_import', 'sync_dir', 'error_dir']);
+  const allowedFields = new Set(['browser', 'dashboard', 'dsh_compaction', 'expected_data_id', 'legacy_dashboard_import', 'sync_dir', 'error_dir']);
   if (!isRecord(body) || Object.keys(body).some((k) => !allowedFields.has(k))) {
     throw new Error('设置包含不支持的字段');
   }
@@ -58,6 +75,7 @@ export function update(body, root = workspace()) {
     throw new Error('browser 只能是 system 或 bundled');
   }
   const dashboard = Object.hasOwn(body, 'dashboard') ? validateDashboard(body.dashboard) : null;
+  const compaction = Object.hasOwn(body, 'dsh_compaction') ? validateCompaction(body.dsh_compaction) : null;
   const syncDir = Object.hasOwn(body, 'sync_dir') ? folderSetting(body.sync_dir, 'sync_dir') : null;
   const errorDir = Object.hasOwn(body, 'error_dir') ? folderSetting(body.error_dir, 'error_dir') : null;
   const legacy = Object.hasOwn(body, 'legacy_dashboard_import') ? body.legacy_dashboard_import : false;
@@ -70,6 +88,7 @@ export function update(body, root = workspace()) {
     }
     const values = {};
     if (Object.hasOwn(body, 'browser')) values.browser = body.browser;
+    if (compaction !== null) values.dsh_compaction = compaction;
     if (syncDir !== null) values.sync_dir = syncDir;
     if (errorDir !== null) values.error_dir = errorDir;
     if (legacy) {

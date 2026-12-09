@@ -7,6 +7,43 @@ import { synthesizePlaybooks } from '../control-playbooks.mjs';
 
 const MAX_HOVER_REVEALED = 30;
 
+// Framework click listeners (Vue 3 _vei, React props, Vue 2 component roots) are invisible to cursor/role heuristics:
+// a menu item rendered as a bare <div> never reaches the snapshot. A no-op onclick property makes the native
+// snapshot list it with a real ref, without touching attributes, styles or behaviour.
+export const MARK_CLICKABLES_JS = String.raw`(() => {
+  const NATIVE = /^(a|button|input|select|textarea|option|summary|html|body)$/;
+  const HANDLER = /^on(Click|Mousedown|Mouseup|Pointerdown)/;
+  const noop = function autoskillClickable() {};
+  const limit = innerWidth * innerHeight * 0.5;
+  let marked = 0;
+  for (const el of document.querySelectorAll('div,span,li,p,td,th,dd,dt,i,em,b,img,svg,section,article,label')) {
+    if (marked >= 300) break;
+    if (el.onclick || NATIVE.test(el.localName)) continue;
+    let hit = false;
+    const vei = el._vei;
+    if (vei) hit = Object.keys(vei).some((key) => HANDLER.test(key) && vei[key]);
+    if (!hit) {
+      for (const key of Object.keys(el)) {
+        if (!key.startsWith('__reactProps$')) continue;
+        const props = el[key];
+        hit = Boolean(props && (props.onClick || props.onMouseDown || props.onPointerDown));
+        break;
+      }
+    }
+    if (!hit) {
+      const vm = el.__vue__;
+      const nativeOn = vm && vm.$vnode && vm.$vnode.data && vm.$vnode.data.nativeOn;
+      hit = Boolean(vm && ((vm.$listeners && vm.$listeners.click) || (nativeOn && nativeOn.click)));
+    }
+    if (!hit) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 4 || rect.height < 4 || rect.width * rect.height > limit) continue;
+    el.onclick = noop;
+    marked += 1;
+  }
+  return marked;
+})()`;
+
 export function buildDiscoveryScript() {
   return (root) => {
     const MAX_VISIBLE = 80;
@@ -383,7 +420,7 @@ export function buildDiscoveryScript() {
         const uiItem = hasUiItemClass(el);
         const hasPointer = style.cursor === 'pointer';
         const hasTabIndex = el.hasAttribute('tabindex') && el.getAttribute('tabindex') !== '-1';
-        const hasOnClick = el.hasAttribute('onclick');
+        const hasOnClick = el.hasAttribute('onclick') || typeof el.onclick === 'function';
         if (hasPointer || hasTabIndex || hasOnClick || uiItem) {
           directInteractive.add(el);
           if (uiItem) uiClassInteractive.add(el);

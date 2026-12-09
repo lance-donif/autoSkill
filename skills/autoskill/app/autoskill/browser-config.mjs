@@ -78,7 +78,9 @@ export function chrome({ bundled = false, root = workspace() } = {}) {
     if (system) return system;
   }
   const provisioned = process.platform === 'linux' && configuredBinary('chrome', 'AUTOSKILL_CHROMIUM', root, false);
-  return provisioned || executable(bundledChromePath());
+  const bundledFound = provisioned || executable(bundledChromePath());
+  if (bundledFound || bundled) return bundledFound;
+  return systemChrome();
 }
 
 export function browserInfo(root = workspace()) {

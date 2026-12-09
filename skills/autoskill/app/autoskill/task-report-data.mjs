@@ -2,12 +2,15 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import * as candidatePublication from './candidate-publication.mjs';
+import { crudCoverage } from './control-playbooks.mjs';
 import { store as storeDataRef } from './data-refs.mjs';
 import { one, rows as queryRows } from './database.mjs';
 import * as executionInputs from './execution-inputs.mjs';
 import { isRecord } from './files.mjs';
 import { localPath, workspace } from './paths.mjs';
 import * as projects from './projects.mjs';
+import { latestPublishedResults } from './published-case-results.mjs';
 import * as runtimeLog from './runtime-log.mjs';
 import * as taskState from './task-state.mjs';
 
@@ -575,6 +578,98 @@ export function _unexecuted(documents, covered) {
     }
   }
   return rows;
+}
+
+function candidateDeliveryItem(candMeta, { root = workspace() } = {}) {
+  const found = candidatePublication.getCandidateCase(candMeta.candidate_id, candMeta.case_id, { root });
+  const caseObj = found.case_obj;
+  if (found.last_run_id) {
+    const resRow = one(
+      'SELECT * FROM results WHERE run_id = ? AND case_id = ? ORDER BY id DESC LIMIT 1',
+      [found.last_run_id, candMeta.case_id],
+      root,
+    );
+    if (resRow) {
+      const runRow = one('SELECT * FROM runs WHERE id = ?', [resRow.run_id], root);
+      const valid = Boolean(runRow && executionInputs.resultEvidence(runRow, resRow, caseObj, { root }));
+      return {
+        definition: caseObj,
+        result: { ...resRow, detail: parseJson(resRow.detail, {}) },
+        run_id: resRow.run_id,
+        evidence_valid: valid,
+        note: found.unpublished_reason || (valid ? '' : '执行证据不足或未通过冷启验真'),
+      };
+    }
+  }
+  const fallbackReason = found.unpublished_reason || '尚未通过冷启验真';
+  return {
+    definition: caseObj,
+    result: null,
+    run_id: found.last_run_id || '',
+    evidence_valid: false,
+    note: fallbackReason,
+    ...(found.unpublished_reason ? { recording_result: { status: 'Fail', reason: found.unpublished_reason } } : {}),
+  };
+}
+
+function overallProjectStatus(cases) {
+  let hasBlocked = false;
+  let hasPass = false;
+  for (const item of cases) {
+    const v = observationVerdict(item);
+    if (v === 'Fail') return 'Fail';
+    if (item.result?.status === 'Blocked' || item.result?.category === 'blocked') hasBlocked = true;
+    if (v === 'Pass') hasPass = true;
+  }
+  if (hasBlocked) return 'Blocked';
+  return hasPass ? 'Pass' : 'Unverified';
+}
+
+export function projectDeliverySnapshot(projectId, {
+  includeCandidates = true, verificationRunIds = [], coverageReason = '', blocker = null, root = workspace(),
+} = {}) {
+  const projectInfo = readProjectInfo(projectId, root);
+  const definitions = projects.cases(projectId, { root });
+  const latest = latestPublishedResults(projectId, definitions, root);
+  const cases = [];
+  const runIds = new Set(Array.isArray(verificationRunIds) ? verificationRunIds.filter(Boolean) : []);
+  for (const c of definitions) {
+    const item = currentCaseItem(projectId, c, latest[c.id] ?? null, { root });
+    cases.push(item);
+    if (item.run_id) runIds.add(item.run_id);
+  }
+  if (includeCandidates) {
+    for (const candMeta of candidatePublication.listUnpublished({ projectIds: [projectId], root })) {
+      const item = candidateDeliveryItem(candMeta, { root });
+      cases.push(item);
+      if (item.run_id) runIds.add(item.run_id);
+    }
+  }
+  const targetUrl = formatTargetUrl(projectInfo.start_url, projectInfo.base_url, projectId);
+  const environment = targetUrl ? [`被测地址：${targetUrl}`] : [];
+  const summaryRows = cases.map((item) => item.result).filter(Boolean);
+  const times = summaryRows.map((r) => r.started_at).filter(Boolean).sort();
+  return {
+    schema: 1,
+    kind: 'project',
+    task_id: `project-${projectId}`,
+    project_id: projectId,
+    project: projectInfo,
+    title: `${projectInfo.name || projectId} 测试报告`,
+    status: overallProjectStatus(cases),
+    run_ids: [...runIds],
+    cases,
+    results: summaryRows,
+    environment,
+    notes: ['通过冷启验真的用例已入正式用例库，未通过或受阻用例留作候选并写入本报告与 Bug 清单。'],
+    crud: { modules: crudCoverage(cases.map((item) => item.definition)), reason: String(coverageReason || '').trim() },
+    ...(isRecord(blocker) ? { blocker: { category: String(blocker.category || ''), reason: String(blocker.reason || '') } } : {}),
+    metadata: {
+      created_at: times[0] ?? null,
+      finished_at: times[times.length - 1] ?? null,
+      case_ids: cases.map((item) => item.definition.id),
+    },
+  };
 }
 
 export const result_status = resultStatus;

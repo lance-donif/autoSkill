@@ -7,7 +7,7 @@ import * as projects from '../projects.mjs';
 import * as taskState from '../task-state.mjs';
 import * as metricsCache from './metrics-cache.mjs';
 
-export const COUNTED = "r.prerequisite = 0 AND u.trigger != 'login' AND u.family != 'load'";
+export const COUNTED = "r.prerequisite = 0 AND u.trigger NOT IN ('login', 'candidate') AND u.family != 'load'";
 export const RESULT_FIELDS = 'id, run_id, project_id, case_id, case_title, kind, engine, status, category, reason, actual, '
   + 'duration_ms, started_at, prerequisite, case_revision, detail, case_content_hash, input_hash';
 export const PLANNED_RESULTS = `
@@ -17,7 +17,7 @@ export const PLANNED_RESULTS = `
            NULL AS case_revision, '{}' AS detail, '' AS case_content_hash, '' AS input_hash
     FROM runs plan JOIN json_each(CASE WHEN json_valid(plan.case_ids) THEN plan.case_ids ELSE '[]' END) target
     LEFT JOIN cases c ON c.project_id=plan.project_id AND c.case_id=target.value
-    WHERE plan.family='replay' AND plan.total > 0 AND plan.trigger!='login' AND target.type='text'
+    WHERE plan.family='replay' AND plan.total > 0 AND plan.trigger NOT IN ('login', 'candidate') AND target.type='text'
       AND NOT EXISTS (SELECT 1 FROM results actual WHERE actual.run_id=plan.id AND actual.case_id=target.value AND actual.prerequisite=0)
 `;
 export const RESULTS = `FROM (SELECT ${RESULT_FIELDS} FROM results UNION ALL ${PLANNED_RESULTS}) r `
@@ -365,7 +365,7 @@ function candidates(scope, entity, status, trigger, currentOnly, runTime, exclud
   const isResult = entity === 'result';
   const clock = !isResult || runTime ? 'u.created_at' : 'COALESCE(r.started_at,u.created_at)';
   let [where, args] = scope.where(clock, isResult ? 'r.project_id' : 'u.project_id');
-  where += ` AND ${_cycle(scope, 'u')} AND ${isResult ? COUNTED : "u.trigger!='login'"}`;
+  where += ` AND ${_cycle(scope, 'u')} AND ${isResult ? COUNTED : "u.trigger NOT IN ('login', 'candidate')"}`;
   if (excludeLoad && !isResult) where += " AND u.family!='load'";
   if (trigger) {
     where += ' AND u.trigger=?';

@@ -676,35 +676,29 @@ test('BUG-49, BUG-50, BUG-51, BUG-52: Dashboard UI real Chromium E2E (dialog pro
       assert.equal(savedCase.extensions.automation.actions[0].action, 'dialog');
       assert.equal(savedCase.extensions.automation.actions[0].prompt_text, '确认删除');
 
-      // BUG-50 & BUG-51: Case Plans switch back to default session & history drawer keeps version list intact.
+      // Legacy #/case-plans route redirects cleanly to #/cases while backend /api/case-plans continues serving API callers.
       await page.goto(`${dash.baseUrl}/#/case-plans?project=shop`, { waitUntil: 'networkidle' });
-      await page.locator('summary:has-text("用例表选项")').click();
-      // First test BUG-51 on sprint-2 (which has 2 history versions).
-      await page.locator('button:has-text("历史版本")').click();
-      await page.locator('button:has-text("查看版本 1")').waitFor({ state: 'visible', timeout: 8000 });
-      await page.locator('button:has-text("查看版本 1")').click();
-      await page.locator('text=历史版本 1').waitFor({ state: 'visible', timeout: 8000 });
-      assert.equal(await page.locator('button:has-text("查看版本 2")').count(), 1, 'version 2 button must remain visible');
-      assert.equal(await page.locator('a:has-text("下载历史 Excel")').count(), 2, 'all history Excel links must remain visible');
-      await page.locator('button:has-text("关闭")').click();
-
-      // Now test BUG-50: switch dropdown from sprint-2 back to 默认用例表 (value="").
-      const sessionSelect = page.locator('#cp-session');
-      await sessionSelect.selectOption('');
-      await page.locator('text=默认用例表条目标题').waitFor({ state: 'visible', timeout: 8000 });
-      assert.equal(await sessionSelect.inputValue(), '');
+      await page.waitForSelector('h1:has-text("测试用例")', { timeout: 8000 });
+      assert.ok(page.url().includes('#/cases'), 'removed design page route must redirect to #/cases');
+      const plansApi = await (await fetch(`${dash.baseUrl}/api/case-plans/shop?session=sprint-2`)).json();
+      assert.equal(plansApi.exists, true);
+      assert.ok(plansApi.history.length >= 2);
+      const histApi = await (await fetch(`${dash.baseUrl}/api/case-plans/shop/history/1?session=sprint-2`)).json();
+      assert.ok(Array.isArray(histApi.rows));
 
       // BUG-52: Creating a subfolder under a leaf folder auto-expands the parent so child is immediately visible.
       await page.goto(`${dash.baseUrl}/#/cases?projects=shop`, { waitUntil: 'networkidle' });
-      await page.locator('button:has-text("新建文件夹")').first().click();
+      const shopCard = page.locator('[data-project-card="shop"]');
+      await shopCard.waitFor({ state: 'visible', timeout: 8000 });
+      await shopCard.locator('button:has-text("新建文件夹")').click();
       await page.locator('#folder-name').fill('核心回归');
       await page.locator('button:has-text("创建文件夹")').click();
-      await page.locator('button.folder-item:has-text("核心回归")').waitFor({ state: 'visible', timeout: 8000 });
-      await page.locator('button.folder-item:has-text("核心回归")').click();
-      await page.locator('button:has-text("新建文件夹")').first().click();
+      await shopCard.locator('button.folder-item:has-text("核心回归")').waitFor({ state: 'visible', timeout: 8000 });
+      await shopCard.locator('button.folder-item:has-text("核心回归")').click();
+      await shopCard.locator('button:has-text("新建文件夹")').click();
       await page.locator('#folder-name').fill('支付子集');
       await page.locator('button:has-text("创建文件夹")').click();
-      const childBtn = page.locator('button.folder-item:has-text("支付子集")');
+      const childBtn = shopCard.locator('button.folder-item:has-text("支付子集")');
       await childBtn.waitFor({ state: 'visible', timeout: 8000 });
       assert.equal(await childBtn.isVisible(), true);
     } finally {

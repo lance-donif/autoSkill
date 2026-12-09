@@ -1,7 +1,7 @@
 // Programmatic multi-agent and multi-phase workflow primitives with JSON Schema validation.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmdirSync, rmSync, symlinkSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import Ajv from 'ajv';
@@ -90,6 +90,15 @@ function createBranchWorktree(baseRoot) {
   return {
     path: wtDir,
     cleanup() {
+      // Unlink the node_modules junction before `git worktree remove` so Windows git never deletes target dependencies.
+      const nmLink = join(wtDir, 'node_modules');
+      try {
+        if (lstatSync(nmLink).isSymbolicLink()) {
+          try { unlinkSync(nmLink); } catch { rmdirSync(nmLink); }
+        }
+      } catch {
+        // Junction/symlink already removed.
+      }
       spawnSync('git', ['worktree', 'remove', '--force', wtDir], { cwd: baseRoot, windowsHide: true });
       rmSync(parent, { recursive: true, force: true });
     },

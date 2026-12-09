@@ -10,6 +10,7 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const LIVE_BROWSER_TESTS = new Set([
   'dashboard-e2e.test.mjs',
   'dashboard-schedule-range-e2e.test.mjs',
+  'dsh-compaction-toggle.test.mjs',
   'cli-export-dialog.test.mjs',
   'cli-decimal-formula.test.mjs',
   'cli-paged-verdict.test.mjs',
@@ -28,6 +29,7 @@ export const LIVE_BROWSER_TESTS = new Set([
   'real-user-bugs-e2e.test.mjs',
   'wave3-user-bugs-e2e.test.mjs',
   'wave4-user-bugs-e2e.test.mjs',
+  'dsh-crud-e2e.test.mjs',
 ]);
 
 const WEIGHTS = {

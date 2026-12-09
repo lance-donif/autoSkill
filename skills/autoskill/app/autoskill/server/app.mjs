@@ -8,12 +8,13 @@ import { chromium } from 'playwright-core';
 import * as bridge from '../bridge.mjs';
 import * as browserConfig from '../browser-config.mjs';
 import * as browserDraft from '../browser-draft.mjs';
+import * as candidatePublication from '../candidate-publication.mjs';
 import * as caseEditingMod from '../case-editing.mjs';
 import * as caseSubmission from '../case-submission.mjs';
 import * as contextServiceMod from '../context-service.mjs';
-import { evaluatePlaybookCoverage, synthesizePlaybooks } from '../control-playbooks.mjs';
+import { CRUD_LABELS, CRUD_OPS, crudCoverage, evaluatePlaybookCoverage, synthesizePlaybooks } from '../control-playbooks.mjs';
 import * as pageScope from '../page-scope.mjs';
-import { buildDiscoveryScript } from '../recorder/dom-discover.mjs';
+import { buildDiscoveryScript, MARK_CLICKABLES_JS } from '../recorder/dom-discover.mjs';
 import * as coverageMod from '../coverage.mjs';
 import * as hostBindings from '../host-bindings.mjs';
 import * as hostContextMod from '../host-context.mjs';
@@ -34,6 +35,7 @@ import * as projects from '../projects.mjs';
 import * as agent from '../recorder/agent.mjs';
 import * as screenshots from '../recorder/screenshots.mjs';
 import {
+  createRecordingBuiltins,
   DOM_JS,
   evaluateAssertion,
   plainSecretRef,
@@ -503,7 +505,7 @@ function browserErrorResponse(error, { code = 'browser_error' } = {}) {
     outCode = 'stale_ref';
     text += '；先 snapshot -i 更新引用并检查弹窗，保持原会话，不关闭重开浏览器。';
   } else if (text.includes('covered by')) {
-    text += '；先 snapshot -i 更新引用并检查弹窗，保持原会话，不关闭重开浏览器。';
+    text += '；目标被弹窗或遮罩挡住：先 snapshot -i，点击弹窗内的 确定/取消/关闭 后再重试，保持原会话，不关闭重开浏览器。';
   } else if (text.includes('Illegal return statement')) {
     text += '；eval --stdin 传完整表达式，多语句使用 (() => { ... })()。';
   }
@@ -1227,7 +1229,19 @@ function parseInlineAssertArgs(args) {
   return { kind, attribute, tgt, expected, optTimeout, optStable, optMode };
 }
 
-async function executeRawInlineAssertion(browserSession, args, timeout, draftMeta) {
+// Live values of the builtin tokens a text uses, so recorded literals can be stored back as tokens.
+function builtinTokenValues(text, builtins) {
+  if (!builtins || typeof text !== 'string' || !text.includes('{{')) return null;
+  ir.set_variables(builtins);
+  const found = {};
+  for (const match of text.matchAll(ir.VARIABLE)) {
+    const live = ir.expand(match[0]);
+    if (live !== match[0]) found[match[0]] = live;
+  }
+  return Object.keys(found).length ? found : null;
+}
+
+async function executeRawInlineAssertion(browserSession, args, timeout, draftMeta, { recordFailure = false } = {}) {
   let parsed;
   try {
     parsed = parseInlineAssertArgs(args);
@@ -1253,7 +1267,10 @@ async function executeRawInlineAssertion(browserSession, args, timeout, draftMet
   let outcome;
   try {
     ({ step, outcome } = await evaluateAssertion(
-      { project_id: draftMeta.projectId || draft.project_id || 'default', refs: draft.refs, context: draft.context },
+      {
+        project_id: draftMeta.projectId || draft.project_id || 'default', refs: draft.refs, context: draft.context,
+        builtins: browserDraft.ensureBuiltins(browserSession, createRecordingBuiltins),
+      },
       kind,
       tgt,
       expected,
@@ -1287,6 +1304,7 @@ async function executeRawInlineAssertion(browserSession, args, timeout, draftMet
     const updated = browserDraft.appendStep(browserSession, cleanStep, {
       startUrl: preStartUrl,
       isWrite: false,
+      tokenValues: builtinTokenValues(typeof expected === 'string' ? expected : '', browserDraft.readDraft(browserSession).builtins),
       ...draftMeta,
     });
     const gateInfo = browserDraft.gateOfDraft(updated);
@@ -1298,7 +1316,22 @@ async function executeRawInlineAssertion(browserSession, args, timeout, draftMet
     };
   }
 
-  const errMsg = `断言未通过（${ir.describe(step)}）：实际为 ${JSON.stringify(outcome.actual)}，期望 ${JSON.stringify(outcome.expected)}`;
+  let errMsg = `断言未通过（${ir.describe(step)}）：实际为 ${JSON.stringify(outcome.actual)}，期望 ${JSON.stringify(outcome.expected)}`;
+  let draftSteps = draft.steps.length;
+  // The model found a defect: keep the expectation so the case can be submitted as a failing one and reach the bug list.
+  if (recordFailure && draft.steps.some((item) => isRecord(item) && typeof item.action === 'string')) {
+    const updated = browserDraft.appendStep(browserSession, {
+      ...step,
+      oracle: { source: 'explicit' },
+      recording_result: { passed: false, actual: outcome.actual },
+    }, {
+      isWrite: false,
+      tokenValues: builtinTokenValues(typeof expected === 'string' ? expected : '', browserDraft.readDraft(browserSession).builtins),
+      ...draftMeta,
+    });
+    draftSteps = updated.steps.length;
+    errMsg += '。若页面实际行为确实不符合需求（产品缺陷）：不要改预期，直接调 case.submit，本条会作为失败用例进入 Bug 清单；若是预期写错或页面还没刷新：重新 snapshot 后再 assert 正确的预期（会替换本条）。';
+  }
   return {
     ok: false,
     code: 'assertion_failed',
@@ -1309,7 +1342,7 @@ async function executeRawInlineAssertion(browserSession, args, timeout, draftMet
       actual: outcome.actual,
       expected: outcome.expected,
     },
-    ...(draft.steps.length > 0 ? { draft_steps: draft.steps.length } : {}),
+    ...(draftSteps > 0 ? { draft_steps: draftSteps } : {}),
   };
 }
 
@@ -1321,12 +1354,14 @@ async function prepareInteractiveAction(browserSession, args, draft, draftMeta) 
     refs: draft.refs,
     context: draft.context,
     secrets: [...(draft.secrets || [])],
+    builtins: browserDraft.ensureBuiltins(browserSession, createRecordingBuiltins),
   };
   let execArgs = [...args];
   let draftArgs = [...args];
   let found = null;
   let recordedValue = null;
   let focusHint = null;
+  let tokenValues = null;
 
   const hasTarget = RAW_TARGETED_NO_VAL.has(op)
     || RAW_TARGETED_WITH_VAL.has(op)
@@ -1361,6 +1396,7 @@ async function prepareInteractiveAction(browserSession, args, draft, draftMeta) 
       const [liveVal, recVal] = secretValue(recCtx, plainSecretRef(args[2]), false);
       execArgs[2] = liveVal;
       recordedValue = recVal;
+      tokenValues = builtinTokenValues(String(args[2]), recCtx.builtins);
     }
   } else if (op === 'dialog') {
     const response = String(args[1] || '').toLowerCase();
@@ -1369,6 +1405,7 @@ async function prepareInteractiveAction(browserSession, args, draft, draftMeta) 
       const [livePrompt, recPrompt] = secretValue(recCtx, plainSecretRef(args.slice(2).join(' ')), false);
       execArgs = ['dialog', args[1], livePrompt];
       recordedValue = recPrompt;
+      tokenValues = builtinTokenValues(args.slice(2).join(' '), recCtx.builtins);
     }
   } else if (op === 'press') {
     if (args.length < 2) throw new Error('press 命令需要按键名，例如 Enter');
@@ -1380,28 +1417,37 @@ async function prepareInteractiveAction(browserSession, args, draft, draftMeta) 
     focusHint = out?.result ?? null;
   }
 
-  return { execArgs, draftArgs, found, recordedValue, focusHint, preStartUrl, secretsList: recCtx.secrets };
+  return { execArgs, draftArgs, found, recordedValue, focusHint, preStartUrl, tokenValues, secretsList: recCtx.secrets };
 }
 
 
 const RAW_WRITE_ACTIONS = new Set(['fill', 'type', 'select', 'check', 'uncheck', 'upload']);
 const SUBMIT_GUARD_ACTIONS = new Set(['fill', 'type', 'select', 'check', 'uncheck', 'upload', 'click', 'dblclick', 'press']);
-const MAX_UNPLANNED_WRITES = 4;
 const MAX_UNVERIFIED_WRITES = 6;
-const BROWSER_IDLE_TTL_MS = 600_000;
+const MAX_DATA_CHAIN_STAGES = 8;
+// A weak model may think for minutes between calls; ten minutes closed the window mid-task and dropped the login.
+const BROWSER_IDLE_TTL_MS = 1_800_000;
+const MAX_BROWSER_ENV_FAILURES = 3;
 const _browserIdleTimers = new Map();
+
+// Read per call so a harness can shorten the idle window without rebuilding the app.
+function browserIdleTtlMs() {
+  const override = Number(process.env.AUTOSKILL_BROWSER_IDLE_TTL_MS);
+  return Number.isFinite(override) && override >= 100 ? override : BROWSER_IDLE_TTL_MS;
+}
 
 function touchBrowserIdleTimer(browserSession) {
   const prev = _browserIdleTimers.get(browserSession);
   if (prev) clearTimeout(prev);
   const timer = setTimeout(() => {
     _browserIdleTimers.delete(browserSession);
-    if (agent.controllerPid(browserSession) !== null) {
-      agent.callAsync(browserSession, ['close'], { check: false, timeout: 10 })
-        .then(() => clearBrowserMode(browserSession))
-        .catch(() => { /* ignore idle close failure */ });
-    }
-  }, BROWSER_IDLE_TTL_MS);
+    // Queue the close so it never races a command that arrived just before the timer fired.
+    withRawBrowserQueue(browserSession, async () => {
+      if (_browserIdleTimers.has(browserSession) || agent.controllerPid(browserSession) === null) return;
+      await agent.callAsync(browserSession, ['close'], { check: false, timeout: 10 });
+      clearBrowserMode(browserSession);
+    }).catch(() => { /* ignore idle close failure */ });
+  }, browserIdleTtlMs());
   timer.unref?.();
   _browserIdleTimers.set(browserSession, timer);
 }
@@ -1414,7 +1460,7 @@ function cancelBrowserIdleTimer(browserSession) {
   }
 }
 
-function resolveOrAutoBindProject({ projectId = '', hostSessionId = '', taskSessionId = '', browserSession = '', targetUrl = '' } = {}) {
+function resolveOrAutoBindProject({ projectId = '', hostSessionId = '', taskSessionId = '', browserSession = '', targetUrl = '', dshHost = false } = {}) {
   let pid = String(projectId || '').trim();
   const existingList = projects.listProjects();
   const exists = (id) => Boolean(id && existingList.some((p) => p.id === id));
@@ -1463,7 +1509,8 @@ function resolveOrAutoBindProject({ projectId = '', hostSessionId = '', taskSess
   if (!pid && existingList.length === 1) {
     pid = existingList[0].id;
   }
-  if (pid && hostSessionId?.startsWith('dsh')) {
+  // Real DSH session ids look like `session-<uuid>`; trust the host header, not the id prefix.
+  if (pid && hostSessionId && (dshHost || hostSessionId.startsWith('dsh'))) {
     try {
       const listed = hostBindings.listBindings('dsh', hostSessionId);
       const selId = listed.selection?.binding_id;
@@ -1526,7 +1573,7 @@ function attachPlaybookHintToStepStatus(stepStatus, playbookAudit) {
   return {
     ...stepStatus,
     playbook_warnings: warnings,
-    required_next: `剧本深度提醒(${warnings.join('；')})；若属本页可测范围建议 plan.append 补齐维度，否则立即执行用例并 case.submit 冷启入库`,
+    required_next: `剧本深度提醒(${warnings.join('；')})；若属本页可测范围请补测这些维度，每条断言后 case.submit`,
   };
 }
 
@@ -1559,6 +1606,7 @@ function parseDiscoveryEvalResult(out) {
 }
 
 async function rawBrowserDiscover(browserSession, timeout = 20, { projectId = '' } = {}) {
+  await agent.callAsync(browserSession, ['eval', '--stdin'], { stdinText: MARK_CLICKABLES_JS, check: false, timeout: 5 }).catch(() => {});
   const scriptFnSrc = buildDiscoveryScript().toString();
   const evalJs = `JSON.stringify((${scriptFnSrc})(document))`;
   const baseOut = await agent.callAsync(browserSession, ['eval', '--stdin'], {
@@ -1621,6 +1669,19 @@ async function rawBrowserDiscover(browserSession, timeout = 20, { projectId = ''
   };
 }
 
+// Per-module CRUD coverage over everything recorded for the project (published + live candidates), with display labels.
+function projectCrud(projectId) {
+  const modules = projectId
+    ? crudCoverage([...projects.cases(projectId), ...candidatePublication.projectCandidateCases(projectId)])
+    : [];
+  const label = (ops) => ops.map((op) => CRUD_LABELS[op]);
+  const rows = modules.map((row) => ({ module: row.module, tested: label(row.tested), missing: label(row.missing) }));
+  const gaps = rows.length ? rows.filter((row) => row.missing.length) : [{ module: '全部模块', tested: [], missing: label(CRUD_OPS) }];
+  return { modules: rows, gaps };
+}
+
+const _crudBounced = new Set();
+
 async function computeDshStepStatus(hostSessionId, projectId, browserSession) {
   if (!hostSessionId) return null;
   try {
@@ -1629,15 +1690,16 @@ async function computeDshStepStatus(hostSessionId, projectId, browserSession) {
     const effectiveProjectId = projectId || ctx?.binding?.project_id || '';
     const taskSessionId = ctx?.binding?.task_session_id || '';
     const designCases = Number(sum.design_cases ?? 0);
+    const stagedCases = Number(sum.staged_cases ?? 0);
     let unplannedRoute = '';
     let activeDraft = browserSession ? browserDraft.readDraft(browserSession) : null;
+    if (!activeDraft || (!activeDraft.last_url && !activeDraft.start_url)) {
+      activeDraft = browserDraft.findDraftForHostSession(hostSessionId, {
+        taskSessionId,
+        projectId: effectiveProjectId,
+      }) || activeDraft;
+    }
     if (effectiveProjectId && designCases > 0) {
-      if (!activeDraft || (!activeDraft.last_url && !activeDraft.start_url)) {
-        activeDraft = browserDraft.findDraftForHostSession(hostSessionId, {
-          taskSessionId,
-          projectId: effectiveProjectId,
-        }) || activeDraft;
-      }
       const currentUrl = activeDraft?.last_url || activeDraft?.start_url || '';
       const currentPathname = planMod.normalizeRoutePath(currentUrl);
       if (currentPathname) {
@@ -1650,27 +1712,27 @@ async function computeDshStepStatus(hostSessionId, projectId, browserSession) {
       }
     }
     const draftHasAssertion = Boolean(
-      designCases > 0
-      && !unplannedRoute
+      !unplannedRoute
       && Array.isArray(activeDraft?.steps)
       && activeDraft.steps.length >= 2
       && isRecord(activeDraft.steps.at(-1))
       && Object.hasOwn(activeDraft.steps.at(-1), 'assertion'),
     );
+    const requiredNext = designCases > 0
+      ? '当前单条用例已完成断言：严格遵循“执行一条用例就保存一次”，禁止继续操作下一条！请立即调 autoskill_task(operation="case.submit", request_id="...", payload={title:"...", plan:"TC-..."}) 冷启验真保存到用例库（确认 published_ids 非空、用例库条数增加后再测下一条）'
+      : '当前单条用例已完成断言：请立即调 autoskill_task(operation="case.submit", request_id="...", payload={title:"...", steps:["1. ..."], expected:["1. ..."]}) 暂存本条用例并清理草稿后再测下一条';
     return {
       project_id: effectiveProjectId,
       design_cases: designCases,
       executed_cases: Number(sum.executed_cases ?? 0),
       published_cases: Number(sum.published_cases ?? 0),
+      staged_cases: stagedCases,
+      ...(effectiveProjectId && (stagedCases > 0 || Number(sum.published_cases ?? 0) > 0) ? { crud_gaps: projectCrud(effectiveProjectId).gaps.slice(0, 3) } : {}),
       unverified_writes: Number(sum.unverified_writes ?? 0),
       gate: sum.gate || 'READ_ONLY',
       can_stop: Boolean(sum.can_stop && !unplannedRoute),
       browser_open: browserSession ? agent.controllerPid(browserSession) !== null : false,
-      ...(draftHasAssertion
-        ? {
-          required_next: '当前单条用例已完成断言：严格遵循“执行一条用例就保存一次”，禁止继续操作下一条！请立即调 autoskill_task(operation="case.submit", request_id="...", payload={title:"...", plan:"TC-..."}) 冷启验真保存到用例库（确认 published_ids 非空、用例库条数增加后再测下一条）',
-        }
-        : {}),
+      ...(draftHasAssertion ? { required_next: requiredNext } : {}),
       ...(unplannedRoute
         ? {
           unplanned_route: unplannedRoute,
@@ -1736,7 +1798,7 @@ async function executeBrowserRaw(body, request) {
   const isDshHost = request.headers.get('x-autoskill-host') === 'dsh';
   const navUrl = ['open', 'navigate', 'goto'].includes(args[0]) && typeof args[1] === 'string' ? args[1] : '';
   const projectId = isDshHost
-    ? resolveOrAutoBindProject({ projectId: rawProjectId, hostSessionId, taskSessionId, browserSession, targetUrl: navUrl })
+    ? resolveOrAutoBindProject({ projectId: rawProjectId, hostSessionId, taskSessionId, browserSession, targetUrl: navUrl, dshHost: true })
     : rawProjectId;
   const draftMeta = { hostSessionId, taskSessionId, projectId: projectId || '' };
 
@@ -1755,11 +1817,13 @@ async function executeBrowserRaw(body, request) {
     if (args[0] !== 'close') {
       effectiveInsecure = insecureTls || projectWantsInsecureTls(args, projectId);
       existingPid = agent.controllerPid(browserSession);
+      // Any call proves the session is in use: failed calls, asserts and captcha included.
+      if (existingPid !== null) touchBrowserIdleTimer(browserSession);
       if (existingPid === null) {
         if (!RAW_LAUNCH_COMMANDS.has(args[0])) {
           return browserErrorResponse(new agent.AgentError(
-            `会话 "${browserSession}" 当前没有运行中的浏览器，不能直接执行 ${args[0]}；`
-            + '请保持与之前相同的 session（或省略 session 复用默认会话），若确实需新开页面请先执行 ["open", "<地址>"]，避免意外打开 about:blank。',
+            `会话 "${browserSession}" 当前没有运行中的浏览器（长时间空闲已自动关闭或尚未打开），不能直接执行 ${args[0]}；`
+            + '请保持相同 session 先执行 ["open", "<被测地址>"] 重新打开；页面要求登录时重新登录，登录成功后照常调一次 case.submit(as_login:true)（已有登录用例会自动复用，不会重复入库），不要直接操作以免打开 about:blank。',
           ));
         }
         launch = rawBrowserLaunch(effectiveHeaded, effectiveInsecure);
@@ -1793,19 +1857,17 @@ async function executeBrowserRaw(body, request) {
       }
     }
     if (isInlineAssertCommand(args)) {
-      return await executeRawInlineAssertion(browserSession, args, timeout, draftMeta);
+      return await executeRawInlineAssertion(browserSession, args, timeout, draftMeta, { recordFailure: isDshHost });
     }
 
     const draft = browserDraft.readDraft(browserSession);
     if (isDshHost && hostSessionId && SUBMIT_GUARD_ACTIONS.has(args[0])) {
-      const preStatus = await computeDshStepStatus(hostSessionId, projectId, browserSession);
-      if (RAW_WRITE_ACTIONS.has(args[0]) && preStatus && preStatus.design_cases === 0 && draft.write_ops >= MAX_UNPLANNED_WRITES) {
-        const msg = `[前置硬门禁拦截] 当前项目(${projectId || '未绑定'})尚未生成14列Excel测试计划表（design_cases=0），已完成前置登录/试探（${draft.write_ops}步），禁止继续裸跑业务写操作！请立即先调用 autoskill_task(operation="plan.write", request_id="plan-1", payload={features:[...], cases:[...], out_of_scope:[]}) 生成Excel计划表后再继续执行。 (step_status=${JSON.stringify(preStatus)})`;
-        return new JSONResponse({ ok: false, code: 'plan_required', error: msg, detail: msg, step_status: preStatus }, { status_code: 400 });
-      }
       const clickWriteThreshold = RAW_WRITE_ACTIONS.has(args[0]) ? MAX_UNVERIFIED_WRITES : (MAX_UNVERIFIED_WRITES + 1);
-      if (draft.write_ops >= clickWriteThreshold && (RAW_WRITE_ACTIONS.has(args[0]) || (preStatus && preStatus.design_cases > 0))) {
-        const msg = `[单条即存硬门禁拦截] 必须执行一条用例就保存一次（确保用例库实时入库）！当前已累计 ${draft.write_ops} 个未保存写操作，禁止跨用例继续堆叠；请立即补齐当前用例业务断言并调 autoskill_task(operation="case.submit", request_id="sub-...", payload={title:"...", plan:"TC-..."}) 冷启验真保存到用例库，入库自动清空草稿后再执行下一条。`;
+      if (draft.write_ops >= clickWriteThreshold) {
+        const preStatus = await computeDshStepStatus(hostSessionId, projectId, browserSession);
+        const msg = preStatus?.design_cases > 0
+          ? `[单条即存硬门禁拦截] 必须执行一条用例就保存一次（确保用例库实时入库）！当前已累计 ${draft.write_ops} 个未保存写操作，禁止跨用例继续堆叠；请立即补齐当前用例业务断言并调 autoskill_task(operation="case.submit", request_id="sub-...", payload={title:"...", plan:"TC-..."}) 冷启验真保存到用例库，入库自动清空草稿后再执行下一条。`
+          : `[单条即存硬门禁拦截] 必须执行一条用例就保存一次！当前已累计 ${draft.write_ops} 个未保存写操作，禁止跨用例继续堆叠；请立即补齐当前用例业务断言并调 autoskill_task(operation="case.submit", request_id="s...", payload={title:"...", steps:["1. ..."], expected:["1. ..."]}) 暂存本条用例并清理草稿后再执行下一条。`;
         return new JSONResponse({ ok: false, code: 'submit_required', error: msg, detail: msg, step_status: preStatus }, { status_code: 400 });
       }
     }
@@ -1839,6 +1901,9 @@ async function executeBrowserRaw(body, request) {
       }
       await validateRawScreenshotTarget(browserSession, args, { launch, timeout });
       try {
+        if (args[0] === 'snapshot' && !launch) {
+          await agent.callAsync(browserSession, ['eval', '--stdin'], { stdinText: MARK_CLICKABLES_JS, check: false, timeout: 5 }).catch(() => {});
+        }
         result = await agent.callAsync(browserSession, prepared ? prepared.execArgs : args, { launch, stdinText, timeout });
       } catch (innerErr) {
         if (innerErr instanceof agent.AgentError && ['click', 'check', 'uncheck'].includes(args[0]) && prepared?.found) {
@@ -1860,6 +1925,13 @@ async function executeBrowserRaw(body, request) {
         } else {
           const blocker = browserDraft.classifyEnvironmentBlocker(error, { op: args[0], projectId });
           if (blocker) browserDraft.recordBlocker(browserSession, blocker, draftMeta);
+          // A browser that keeps timing out will not recover by retrying: open the gate so the model can deliver and stop.
+          else if (/浏览器命令超时/.test(String(error.message)) && browserDraft.noteEnvFailure(browserSession) >= MAX_BROWSER_ENV_FAILURES) {
+            browserDraft.recordBlocker(browserSession, {
+              category: 'browser_unresponsive',
+              reason: `浏览器连续 ${MAX_BROWSER_ENV_FAILURES} 次命令超时（最后一次：${args[0]}）`,
+            }, draftMeta);
+          }
         }
         return browserErrorResponse(error);
       }
@@ -1922,6 +1994,7 @@ async function executeBrowserRaw(body, request) {
         startUrl: prepared?.preStartUrl ?? '',
         recordedValue: prepared?.recordedValue ?? null,
         focusHint: prepared?.focusHint ?? null,
+        tokenValues: prepared?.tokenValues ?? null,
         secretsList: prepared?.secretsList ?? null,
         ...draftMeta,
       });
@@ -2108,12 +2181,24 @@ function registerOverviewRoutes(app) {
   });
 
   app.get('/api/cases', {
-    query: { kind: { type: 'str', default: null }, added: { type: 'bool', default: false } },
-  }, ({ request, kind, added }) => (
-    dataStore.selectedWorkspace((identity) => ({
-      ...metrics.cases(scopeOf(request), kind, added),
-      workspace_identity: identity,
-    }))
+    query: {
+      kind: { type: 'str', default: null },
+      added: { type: 'bool', default: false },
+      include_candidates: { type: 'bool', default: false },
+    },
+  }, ({ request, kind, added, include_candidates: includeCandidates }) => (
+    dataStore.selectedWorkspace((identity) => {
+      const sc = scopeOf(request);
+      const base = metrics.cases(sc, kind, added);
+      const out = { ...base, workspace_identity: identity };
+      if (includeCandidates) {
+        out.candidates = candidatePublication.listUnpublished({
+          projectIds: sc.projects.length ? sc.projects : null,
+          kind,
+        });
+      }
+      return out;
+    })
   ));
 }
 
@@ -2175,6 +2260,25 @@ function registerProjectRoutes(app, state) {
     return caseView(projectId, projects.getCase(projectId, caseId));
   });
 
+  app.get('/api/candidates/{candidate_id}/cases/{case_id}', ({ request }) => {
+    const { candidate_id: candidateId, case_id: caseId } = request.path_params;
+    let found;
+    try {
+      found = candidatePublication.getCandidateCase(candidateId, caseId);
+    } catch (error) {
+      throw new HttpException(404, error.message);
+    }
+    return {
+      ...caseView(found.project_id, found.case_obj),
+      is_candidate: true,
+      candidate_id: found.candidate_id,
+      candidate_status: found.candidate_status,
+      unpublished_reason: found.unpublished_reason,
+      last_run_id: found.last_run_id,
+      last_run_at: found.last_run_at,
+    };
+  });
+
   app.post('/api/projects/{project_id}/cases/submit', { body: { required: true } }, async ({ request, body }) => {
     const projectId = request.path_params.project_id;
     const rawWait = body.wait_seconds ?? body.wait ?? null;
@@ -2232,8 +2336,27 @@ function registerDownloadRoutes(app) {
     query: { part: { type: 'str', default: 'excel' } },
   }, ({ request, part }) => {
     const built = reporting.build(request.path_params.project_id);
-    const file = built[part === 'markdown' ? 'markdown' : 'excel'];
+    const file = built[part === 'markdown' ? 'markdown' : (part === 'bugs' ? 'bugs' : 'excel')];
     return new FileResponse(file, { filename: file.split(/[\\/]/).pop() });
+  });
+
+  app.post('/api/projects/{project_id}/report', async ({ request }) => {
+    const rawBody = await request.body();
+    const body = rawBody.length && rawBody.toString('utf8').trim() ? await request.json() : {};
+    const projectId = request.path_params.project_id;
+    const verification = body.verify !== false
+      ? await caseSubmission.verifyPending(projectId, {
+        headed: body.headed ?? null,
+        waitSeconds: Number(body.wait_seconds ?? 300),
+        allowInProcessFallback: true,
+      })
+      : null;
+    const report = await taskReports.forProject(projectId, {
+      requirement: body.requirement ?? null,
+      deliveryDir: body.delivery_dir ?? null,
+      verificationRunIds: verification?.run_ids ?? [],
+    });
+    return { ok: true, project_id: projectId, verification, report, delivery: report.delivery ?? null };
   });
 }
 
@@ -2246,8 +2369,8 @@ function registerSettingsRoutes(app) {
     return { saved: name };
   });
 
-  app.get('/api/settings', () => dataPreferences.read());
-  app.put('/api/settings', { body: { required: true } }, ({ body }) => dataPreferences.update(body));
+  app.get('/api/settings', () => ({ ...dataPreferences.read(), dsh_compaction_state: hostCompactionState }));
+  app.put('/api/settings', { body: { required: true } }, ({ body }) => ({ ...dataPreferences.update(body), dsh_compaction_state: hostCompactionState }));
 }
 
 function shouldResetDraftAfterSubmit(receipt, { hasPlanBinding = false } = {}) {
@@ -2291,6 +2414,7 @@ function registerDeletionRoutes(app) {
       taskSessionId,
       browserSession: String(body.browser_session || fallbackDraftForPid?.session || ''),
       targetUrl: String(body.start_url || fallbackDraftForPid?.start_url || ''),
+      dshHost: request.headers.get('x-autoskill-host') === 'dsh',
     });
     if (!projectId) throw new Error('case.submit 需要提供有效的 project_id（或先用 autoskill_browser 打开被测网址自动建项）');
     let payload = body.cases ?? body.case ?? body.payload;
@@ -2413,15 +2537,67 @@ function registerDeletionRoutes(app) {
         if (body.from_browser_draft === true && (!draftSession || !draft)) {
           throw new Error('缺少活跃浏览器会话，无法读取 from_browser_draft；请先用 autoskill_browser 交互或显式传入 actions');
         }
-        if (payload.as_login && (!draft?.steps?.length) && hasStashedLogin) {
+        let existingLoginId = '';
+        let publishedLoginId = '';
+        if (payload.as_login && !body.update && !payload.update) {
+          const curAuth = projects.auth(projectId);
+          const activeIds = new Set(projects.cases(projectId).map((c) => c.id));
+          publishedLoginId = curAuth?.ui_case && activeIds.has(curAuth.ui_case) ? curAuth.ui_case : '';
+          existingLoginId = publishedLoginId || candidatePublication.findStagedLogin(projectId, 'ui')?.case_id || '';
+        }
+        if (existingLoginId && draft?.steps?.length && !browserDraft.looksLikeLoginDraft(draft)) {
+          throw new Error(`项目已有登录用例（${existingLoginId}），当前草稿是业务步骤：请去掉 as_login 后重新提交本条业务用例`);
+        }
+        if (payload.as_login && !existingLoginId && (!draft?.steps?.length) && hasStashedLogin) {
           payload = buildLoginItemFromStashed(payload, draft.login_draft);
           usedStashedLogin = true;
         } else {
+          if (payload.as_login) {
+            if (existingLoginId) {
+              // Logging in again after the browser was reopened is not a new case: drop those steps so they never leak into the next business case.
+              if (draft?.steps?.length) browserDraft.clearDraft(draftSession, { keepContext: true, projectId });
+              const stepStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession || '');
+              return {
+                project_id: projectId,
+                case_id: existingLoginId,
+                reused_login: true,
+                status: 'reused',
+                run_id: null,
+                run_ids: [],
+                published_ids: publishedLoginId ? [publishedLoginId] : [],
+                unpublished: {},
+                note: `项目已有登录用例（${existingLoginId}），无需重复提交，请直接开始测试业务功能`,
+                ...(stepStatus ? { step_status: stepStatus } : {}),
+              };
+            }
+          }
           if (body.from_browser_draft === true && !draft.steps.length) {
             throw new Error(`浏览器会话 ${draftSession} 草稿中尚无已核实动作；请先用 autoskill_browser 执行交互（open/snapshot/click/fill/captcha）或显式传入 actions`);
           }
           if (draft) payload = compileIntoItem(payload, draft);
         }
+      }
+    }
+
+    // A case recorded with a failing expectation is a finding: it must never become a setup stage for later cases.
+    const recordedFailure = Boolean(useDraft && draft?.steps?.some((step) => step?.recording_result?.passed === false));
+    // Continuous data chain: cases recorded on the same test data replay their predecessors as setup stages.
+    let joinsDataChain = false;
+    if (
+      request.headers.get('x-autoskill-host') === 'dsh' && useDraft && draftSession && draft
+      && isRecord(payload) && !Array.isArray(payload) && !payload.as_login && Array.isArray(payload.actions)
+    ) {
+      const chain = Array.isArray(draft.chain) ? draft.chain : [];
+      const usesToken = /\{\{(?:timestamp|timestamp_ms|random(?::\d+)?|uuid)\}\}/.test(JSON.stringify([payload.actions, payload.assertions ?? []]));
+      joinsDataChain = chain.length > 0 || usesToken;
+      if (chain.length > 0) {
+        const lead = draft.start_url_explicit && payload.start_url ? [{ action: 'goto', url: payload.start_url }] : [];
+        payload = {
+          ...payload,
+          actions: [...lead, ...payload.actions],
+          automation: { ...(isRecord(payload.automation) ? payload.automation : {}), setup_cases: structuredClone(chain) },
+          ...(payload.preconditions ? {} : { preconditions: `已完成前置用例 ${chain.map((stage) => stage.case_id).join('、')}，沿用其创建的测试数据` }),
+        };
       }
     }
 
@@ -2442,6 +2618,15 @@ function registerDeletionRoutes(app) {
       }
     }
 
+    const isDshHost = request.headers.get('x-autoskill-host') === 'dsh';
+    const preSubmitStatus = isDshHost && hostSessionId
+      ? await computeDshStepStatus(hostSessionId, projectId, draftSession || '')
+      : null;
+    const hasProjectDesign = Number(preSubmitStatus?.design_cases ?? 0) > 0;
+    const deferVerify = body.defer_verify !== undefined
+      ? Boolean(body.defer_verify)
+      : (isDshHost && body.verify !== true && body.wait !== true && body.wait_seconds === undefined && !topPlanCase && !hasProjectDesign);
+
     const waitSeconds = body.wait_seconds !== undefined
       ? body.wait_seconds
       : (typeof body.wait === 'number' ? body.wait : 180);
@@ -2456,23 +2641,45 @@ function registerDeletionRoutes(app) {
         headed: body.headed ?? null,
         waitSeconds: shouldWait ? Number(waitSeconds) : null,
         allowInProcessFallback: true,
+        deferVerify,
       });
     } catch (error) {
       if (draftSession && agent.controllerPid(draftSession) !== null) touchBrowserIdleTimer(draftSession);
       throw error;
     }
     const publishedCount = Array.isArray(receipt?.published_ids) ? receipt.published_ids.length : 0;
+    const deferred = Boolean(receipt?.deferred_verify);
+    if (joinsDataChain && deferred && receipt?.candidate_id && recordedFailure) {
+      receipt.data_chain = { ended: false, stages: draft?.chain?.length ?? 0, skipped: 'recorded_failure' };
+    } else if (joinsDataChain && deferred && receipt?.candidate_id) {
+      const stagedId = receipt.case_id ?? receipt.case_ids?.at(-1);
+      const staged = stagedId ? candidatePublication.getCandidateCase(receipt.candidate_id, stagedId).case_obj : null;
+      const stageAutomation = staged ? structuredClone(staged.extensions?.automation ?? {}) : null;
+      if (stageAutomation) Reflect.deleteProperty(stageAutomation, 'setup_cases');
+      let stageValid = Boolean(stageAutomation);
+      try { if (stageAutomation) ir.validate_setup(stageAutomation); } catch { stageValid = false; }
+      const chainLength = (draft?.chain?.length ?? 0) + 1;
+      if (!stageValid || staged.extensions?.crud?.ops?.includes('delete') || chainLength >= MAX_DATA_CHAIN_STAGES) {
+        browserDraft.endChain(draftSession);
+        receipt.data_chain = { ended: true, reason: !stageValid ? 'stage_not_replayable' : (chainLength >= MAX_DATA_CHAIN_STAGES ? 'max_stages' : 'data_deleted') };
+      } else {
+        browserDraft.extendChain(draftSession, {
+          case_id: staged.id, revision: staged.revision, content_hash: executionInputs.contentHash(staged), automation: stageAutomation,
+        });
+        receipt.data_chain = { ended: false, stages: chainLength };
+      }
+    }
     const shouldResetDraft = useDraft
-      ? shouldResetDraftAfterSubmit(receipt, { hasPlanBinding: Boolean(body.plan) })
+      ? (deferred || shouldResetDraftAfterSubmit(receipt, { hasPlanBinding: Boolean(body.plan) }))
       : (publishedCount > 0 && !body.as_login);
-    if (draftSession && (shouldResetDraft || ((usedStashedLogin || body.as_login) && publishedCount > 0))) {
+    if (draftSession && (shouldResetDraft || ((usedStashedLogin || body.as_login) && (publishedCount > 0 || deferred)))) {
       const curUrl = await agent.callAsync(draftSession, ['get', 'url'], { check: false, timeout: 2 })
         .then((r) => (typeof r?.url === 'string' && /^https?:/i.test(r.url) ? r.url : ''))
         .catch(() => '');
       browserDraft.resetAfterSubmit(draftSession, {
         consumedSteps: shouldResetDraft ? (draft?.steps?.length ?? null) : 0,
         nextStartUrl: curUrl,
-        clearLoginDraft: Boolean((usedStashedLogin || body.as_login) && publishedCount > 0),
+        clearLoginDraft: Boolean((usedStashedLogin || body.as_login) && (publishedCount > 0 || deferred)),
       });
       if (curUrl) browserDraft.updateSnapshot(draftSession, { url: curUrl, projectId });
     }
@@ -2493,6 +2700,98 @@ function registerDeletionRoutes(app) {
       touchBrowserIdleTimer(draftSession);
     }
     return stepStatus ? { ...receipt, step_status: stepStatus } : receipt;
+  });
+
+  app.post('/api/reports/build', { body: { required: true } }, async ({ request, body }) => {
+    const isTrusted = request.headers.get('x-autoskill-bridge') === '1' || request.headers.get('x-autoskill-host') === 'dsh';
+    if (!isTrusted || request.headers.get('origin')) {
+      throw new HttpException(403, '只接受本地受信任宿主或命令行的报告生成请求');
+    }
+    const hostSessionId = identityHeader(request, 'x-autoskill-host-session') || '';
+    const taskSessionId = identityHeader(request, 'x-autoskill-session') || '';
+    const fallbackDraft = browserDraft.findDraftForHostSession(hostSessionId, { taskSessionId });
+    const draftSession = String(body.browser_session || fallbackDraft?.session || '');
+    const projectId = resolveOrAutoBindProject({
+      projectId: String(body.project_id || '').trim(),
+      hostSessionId,
+      taskSessionId,
+      browserSession: draftSession,
+      targetUrl: String(body.start_url || fallbackDraft?.start_url || ''),
+      dshHost: request.headers.get('x-autoskill-host') === 'dsh',
+    });
+    if (!projectId) throw new Error('report.build 需要提供有效的 project_id（或先用 autoskill_browser 打开被测网址自动建项）');
+    const isDshHost = request.headers.get('x-autoskill-host') === 'dsh';
+    const coverageReason = String(body.reason ?? '').trim();
+    const bounceKey = `${hostSessionId}\0${projectId}`;
+    const gapsBefore = isDshHost ? projectCrud(projectId).gaps : [];
+    // Ask once for the missing operations; the second call always goes through so the model can never loop here.
+    if (isDshHost && body.verify !== false && !coverageReason && gapsBefore.length && !_crudBounced.has(bounceKey)) {
+      _crudBounced.add(bounceKey);
+      const gapText = gapsBefore.map((row) => `${row.module} 未测 ${row.missing.join('、')}`).join('；');
+      const bounceStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession);
+      return {
+        ok: false,
+        project_id: projectId,
+        status: 'coverage_incomplete',
+        missing: gapsBefore,
+        message: `增删改查尚未测完：${gapText}。请继续补测这些操作（每条断言后 case.submit），测完再调 report.build；`
+          + '若页面确实没有该功能或无法测试，直接再调一次 report.build 并在 payload.reason 写明原因（第二次调用不再拦截）。',
+        ...(bounceStatus ? { step_status: bounceStatus } : {}),
+      };
+    }
+    const sessionBlocker = isRecord(fallbackDraft?.blocker) ? fallbackDraft.blocker : null;
+    if (draftSession && agent.controllerPid(draftSession) !== null) cancelBrowserIdleTimer(draftSession);
+    const verification = body.verify !== false
+      ? await caseSubmission.verifyPending(projectId, {
+        headed: body.headed ?? null,
+        waitSeconds: Number(body.wait_seconds ?? 300),
+        allowInProcessFallback: true,
+      })
+      : null;
+    const report = await taskReports.forProject(projectId, {
+      requirement: body.requirement ?? null,
+      deliveryDir: body.delivery_dir ?? null,
+      verificationRunIds: verification?.run_ids ?? [],
+      coverageReason,
+      blocker: sessionBlocker,
+    });
+    const leftovers = candidatePublication.listUnpublished({ projectIds: [projectId] });
+    const crudAfter = projectCrud(projectId);
+    const incompleteReasons = [
+      ...(projects.cases(projectId).length + leftovers.length === 0 ? ['no_cases：尚未提交任何用例'] : []),
+      ...(verification?.timed_out ? ['verification_timeout：冷启验真仍在进行，请稍后再调一次 report.build 等待结果'] : []),
+      ...(leftovers.some((item) => item.candidate_status === 'blocked') ? ['cases_blocked：有用例受阻未能验真，详见测试报告'] : []),
+      ...(!verification?.timed_out && leftovers.some((item) => item.candidate_status === 'pending') ? ['cases_not_verified：有用例尚未验真'] : []),
+      ...(crudAfter.gaps.length && !coverageReason ? [`crud_gaps：${crudAfter.gaps.map((row) => `${row.module} 未测 ${row.missing.join('、')}`).join('；')}`] : []),
+      ...(sessionBlocker ? [`environment_blocker：${String(sessionBlocker.reason || sessionBlocker.category || '')}`] : []),
+      ...(report.status !== 'ready' ? ['report_not_ready：报告文件未生成'] : []),
+    ];
+    let closedBrowser = false;
+    if (draftSession) {
+      if (agent.controllerPid(draftSession) !== null) {
+        await agent.callAsync(draftSession, ['close'], { check: false, timeout: 10 }).catch(() => { /* ignore auto-close error */ });
+        clearBrowserMode(draftSession);
+        closedBrowser = true;
+      }
+      browserDraft.clearDraft(draftSession, { keepContext: false, projectId });
+    }
+    let stepStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession);
+    if (closedBrowser && stepStatus) {
+      stepStatus = { ...stepStatus, browser_open: false, browser_auto_closed: true };
+    }
+    return {
+      ok: true,
+      project_id: projectId,
+      status: incompleteReasons.length ? 'incomplete' : 'complete',
+      incomplete_reasons: incompleteReasons,
+      failed_cases: leftovers.filter((item) => item.candidate_status === 'failed').map((item) => item.case_id),
+      crud: { modules: crudAfter.modules, ...(coverageReason ? { reason: coverageReason } : {}) },
+      report_id: report.report_id,
+      verification,
+      report,
+      delivery: report.delivery ?? null,
+      ...(stepStatus ? { step_status: stepStatus } : {}),
+    };
   });
 
   const resolvePlanRequestScope = (request, body, opLabel) => {
@@ -2516,6 +2815,7 @@ function registerDeletionRoutes(app) {
       taskSessionId,
       browserSession,
       targetUrl: String(body.base_url || draftUrl || ''),
+      dshHost: request.headers.get('x-autoskill-host') === 'dsh',
     });
     if (!projectId) {
       throw new Error(`${opLabel} 无法确定目标项目；请先用 autoskill_browser 打开被测网址或传入 project_id`);
@@ -2781,7 +3081,16 @@ function registerContextRoutes(app) {
   ));
 }
 
+// Whether the DSH plugin got the compaction choice into the running host; it describes that host, so it is not persisted.
+let hostCompactionState = null;
+
 function registerHostRoutes(app) {
+  app.post('/api/host/compaction-state', { body: { required: true } }, ({ body }) => {
+    hostCompactionState = { ok: body.ok === true, enabled: body.enabled === true, tier: typeof body.tier === 'string' ? body.tier : null,
+      reason: typeof body.reason === 'string' ? body.reason.slice(0, 200) : null, at: new Date().toISOString() };
+    return hostCompactionState;
+  });
+
   app.get('/api/host/deliveries', {
     query: { host: { type: 'str', default: 'dsh' }, offset: { type: 'int', default: 0 }, limit: { type: 'int', default: 50 } },
   }, ({ host, offset, limit }) => scheduler.pendingDeliveries(host, { offset, limit }));

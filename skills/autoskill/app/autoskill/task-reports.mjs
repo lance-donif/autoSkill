@@ -5,6 +5,7 @@ import { basename, dirname, join } from 'node:path';
 import * as dataRefs from './data-refs.mjs';
 import { FINISHED, now, one } from './database.mjs';
 import { executionGuard } from './deletion.mjs';
+import * as deliverables from './deliverables.mjs';
 import * as executionInputs from './execution-inputs.mjs';
 import { canonicalPath, isFile, isRecord } from './files.mjs';
 import { withNamedLock, withProjectLock } from './locking.mjs';
@@ -700,6 +701,58 @@ export function forRun(runId, { retry: retryFlag = false, root = workspace() } =
     }
     return result;
   }, { root });
+}
+
+export async function forProject(projectId, {
+  requirement = null,
+  deliveryDir = null,
+  verificationRunIds = [],
+  includeCandidates = true,
+  coverageReason = '',
+  blocker = null,
+  root = workspace(),
+} = {}) {
+  const snapshot = taskReportData.projectDeliverySnapshot(projectId, {
+    includeCandidates,
+    verificationRunIds,
+    coverageReason,
+    blocker,
+    root,
+  });
+  const digest = executionInputs.contentHash(snapshot);
+  const base = {
+    ...baseReceipt('project', projectId, `project_${digest}`, projectId),
+    ...(requirement ? { requirement: String(requirement).trim() } : {}),
+  };
+  const receipt = ensureReport(base, digest, () => snapshot, false, root);
+  if (receipt.status === 'ready') {
+    const excelFile = receipt.excel ? dataRefs.resolve(receipt.excel, root) : null;
+    const mdFile = receipt.markdown ? dataRefs.resolve(receipt.markdown, root) : null;
+    const bugsFile = receipt.bugs ? dataRefs.resolve(receipt.bugs, root) : null;
+    const delivery = await deliverables.reportReceipt(projectId, receipt.report_id, {
+      workbookPath: excelFile,
+      briefPath: mdFile,
+      bugsPath: bugsFile,
+      requirement: requirement || snapshot.project?.name || projectId,
+      force: true,
+      root,
+      deliveryDir,
+    });
+    const deliveredArtifacts = delivery?.artifacts || {};
+    const deliveredFiles = {
+      folder: delivery?.directory || null,
+      status: delivery?.status || 'unknown',
+      excel: deliveredArtifacts.workbook?.destination || null,
+      markdown: deliveredArtifacts.brief?.destination || null,
+      bugs: deliveredArtifacts.bugs?.destination || null,
+    };
+    const updated = { ...receipt, delivery: deliveredFiles };
+    try {
+      executionInputs.writeJson(join(_folder(receipt.report_id, root), 'receipt.json'), updated);
+    } catch { /* Non-fatal if receipt refresh fails after delivery copy. */ }
+    return updated;
+  }
+  return receipt;
 }
 
 export function forRecording(projectId, recording, cases, { root = workspace() } = {}) {

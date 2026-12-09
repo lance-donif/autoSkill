@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>登录 · Agent Studio</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body data-page="login">
+  <main class="container" style="max-width:360px">
+    <h1 class="brand-title">Agent Studio 登录</h1>
+    <form id="login-form" novalidate>
+      <p><label for="login-username">账号</label><br>
+        <input id="login-username" type="text" autocomplete="username" aria-label="账号"></p>
+      <p><label for="login-password">密码</label><br>
+        <input id="login-password" type="password" autocomplete="current-password" aria-label="密码"></p>
+      <p><label for="login-captcha">验证码</label><br>
+        <input id="login-captcha" type="text" autocomplete="off" aria-label="验证码">
+        <img id="captcha-img" src="/api/captcha.png" alt="验证码图片" style="vertical-align:middle;cursor:pointer"></p>
+      <div id="login-error" class="notice-banner" role="alert" hidden></div>
+      <button type="submit" id="login-submit" class="btn-primary">登录</button>
+    </form>
+  </main>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const refresh = () => { $('captcha-img').src = `/api/captcha.png?t=${Date.now()}`; };
+    $('captcha-img').addEventListener('click', refresh);
+    $('login-form').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const res = await fetch('/api/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: $('login-username').value, password: $('login-password').value, captcha: $('login-captcha').value }),
+      });
+      if (res.ok) { window.location.href = '/'; return; }
+      const data = await res.json().catch(() => ({}));
+      $('login-error').textContent = data.message || '登录失败';
+      $('login-error').hidden = false;
+      refresh();
+    });
+  </script>
+</body>
+</html>

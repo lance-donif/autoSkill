@@ -1,11 +1,17 @@
 // Agent Studio: dependency-free multi-page enterprise agent workbench target range.
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { dirname, extname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { generateCode, renderCaptchaPng } from '../shop-demo/captcha-png.mjs';
+
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 export const WEB = join(THIS_DIR, 'web');
+export const MOCK_LOGIN = Object.freeze({ username: 'mock_user', password: 'MockPass!001' });
+// Seeded defects for end-to-end checks: a delete that removes nothing, a save that neither persists nor confirms.
+export const BUG_SWITCHES = Object.freeze(['delete_noop', 'edit_not_saved']);
 
 export const CONTENT_TYPES = Object.freeze({
   '.html': 'text/html; charset=utf-8',
@@ -165,7 +171,8 @@ export function validatePublishPayload(body) {
 }
 
 export class State {
-  constructor() {
+  constructor(bugs = []) {
+    this.bugs = new Set(bugs);
     this.agents = [];
     this.nextId = 1004;
     this.reset();
@@ -225,6 +232,7 @@ export class State {
   saveConfig(appId, body) {
     const agent = this.find(appId);
     if (!agent) return null;
+    if (this.bugs.has('edit_not_saved')) return { agent: cloneAgent(agent), message: '' };
     if (typeof body.systemPrompt === 'string') {
       agent.systemPrompt = body.systemPrompt;
     }
@@ -279,6 +287,7 @@ export class State {
   remove(appId) {
     const idx = this.agents.findIndex((item) => item.appId === appId);
     if (idx < 0) return false;
+    if (this.bugs.has('delete_noop')) return true;
     this.agents.splice(idx, 1);
     return true;
   }
@@ -445,8 +454,52 @@ function handleApi(req, res, pathname, searchParams, state, parseJson) {
   return sendError(req, res, 404, 'NOT_FOUND');
 }
 
-export async function makeServer(port = 0, host = '127.0.0.1') {
-  const state = new State();
+// Login gate: returns true when the request was answered here (login endpoints, redirects, 401s).
+function handleLoginGate(req, res, pathname, parseJson, gate) {
+  if (pathname === '/api/captcha.png') {
+    gate.captcha = generateCode();
+    const png = renderCaptchaPng(gate.captcha);
+    res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': String(png.length), 'Cache-Control': 'no-store' });
+    res.end(png);
+    return true;
+  }
+  if (pathname === '/api/login' && req.method === 'POST') {
+    const body = parseJson();
+    const expected = gate.captcha;
+    gate.captcha = '';
+    if (!expected || String(body.captcha ?? '').trim().toUpperCase() !== expected) {
+      sendError(req, res, 422, 'CAPTCHA_INVALID', { message: '验证码错误，请重新输入' });
+    } else if (body.username !== MOCK_LOGIN.username || body.password !== MOCK_LOGIN.password) {
+      sendError(req, res, 422, 'LOGIN_INVALID', { message: '账号或密码错误' });
+    } else {
+      const token = randomUUID();
+      gate.sessions.add(token);
+      const data = Buffer.from(JSON.stringify({ ok: true }), 'utf8');
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8', 'Content-Length': String(data.length),
+        'Set-Cookie': `mock_session=${token}; Path=/; HttpOnly; SameSite=Lax`,
+      });
+      res.end(data);
+    }
+    return true;
+  }
+  const token = /(?:^|;\s*)mock_session=([\w-]+)/.exec(req.headers.cookie || '')?.[1] ?? '';
+  if (gate.sessions.has(token) || pathname === '/login.html' || pathname === '/styles.css' || pathname === '/api/health' || pathname === '/api/test/reset') {
+    return false;
+  }
+  if (pathname.startsWith('/api/')) sendError(req, res, 401, 'UNAUTHENTICATED', { message: '请先登录' });
+  else {
+    res.writeHead(302, { Location: '/login.html', 'Cache-Control': 'no-store' });
+    res.end();
+  }
+  return true;
+}
+
+export async function makeServer(port = 0, host = '127.0.0.1', { login = false, bugs = [] } = {}) {
+  const unknownBugs = bugs.filter((name) => !BUG_SWITCHES.includes(name));
+  if (unknownBugs.length) throw new Error(`未知的 Bug 开关：${unknownBugs.join(', ')}（可用：${BUG_SWITCHES.join(', ')}）`);
+  const state = new State(bugs);
+  const gate = login ? { sessions: new Set(), captcha: '' } : null;
   const server = createServer(async (req, res) => {
     const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
     const pathname = parsedUrl.pathname;
@@ -459,6 +512,7 @@ export async function makeServer(port = 0, host = '127.0.0.1') {
     }
     const parseJson = () => (rawBody.length ? JSON.parse(rawBody.toString('utf8')) : {});
     try {
+      if (gate && handleLoginGate(req, res, pathname, parseJson, gate)) return;
       if (!pathname.startsWith('/api/')) {
         handleStatic(req, res, pathname);
         return;
@@ -484,16 +538,23 @@ export async function makeServer(port = 0, host = '127.0.0.1') {
 
 export async function main(argv = process.argv.slice(2)) {
   let port = 8792;
+  let login = false;
+  let bugs = [];
   for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === '--port' && i + 1 < argv.length) {
+    if (argv[i] === '--login') {
+      login = true;
+    } else if (argv[i] === '--bugs' && i + 1 < argv.length) {
+      bugs = argv[i + 1].split(',').map((name) => name.trim()).filter(Boolean);
+      i += 1;
+    } else if (argv[i] === '--port' && i + 1 < argv.length) {
       port = Number.parseInt(argv[i + 1], 10);
       i += 1;
     } else if (argv[i].startsWith('--port=')) {
       port = Number.parseInt(argv[i].slice('--port='.length), 10);
     }
   }
-  const server = await makeServer(port, '127.0.0.1');
-  process.stdout.write(`Agent Studio: http://127.0.0.1:${server.serverPort}\n`);
+  const server = await makeServer(port, '127.0.0.1', { login, bugs });
+  process.stdout.write(`Agent Studio: http://127.0.0.1:${server.serverPort}${login ? `（登录：${MOCK_LOGIN.username} / ${MOCK_LOGIN.password}）` : ''}${bugs.length ? `（Bug 开关：${bugs.join(', ')}）` : ''}\n`);
   const stop = () => {
     server.close(() => process.exit(0));
   };

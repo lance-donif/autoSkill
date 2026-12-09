@@ -28,7 +28,6 @@ export const SCENARIOS = [
   { name: 'cases', label: '测试用例', route: 'cases?range=all', ready: '#view .project-folders', steps: [], widths: [1440, 390], focus: null },
   { name: 'load-tests', label: '压测记录', route: 'load-tests', ready: '#view .load-mode-tabs', steps: [], widths: [1440, 390], focus: null },
   { name: 'project-materials', label: '知识库', route: 'project-materials', ready: PAGE_READY, steps: [], widths: [1440, 390], focus: null },
-  { name: 'case-plans', label: '测试用例表', route: 'case-plans?projects=stock-room', ready: PAGE_READY, steps: [], widths: [1440, 390], focus: null },
   { name: 'diagnostics', label: '运行诊断', route: 'diagnostics', ready: PAGE_READY, steps: [], widths: [1440, 390], focus: null },
   { name: 'runs', label: '执行记录', route: 'runs?range=all', ready: PAGE_READY, steps: [], widths: [1440, 390], focus: null },
   { name: 'schedules', label: '定时任务', route: 'schedules', ready: PAGE_READY, steps: [], widths: [1440, 390], focus: null },

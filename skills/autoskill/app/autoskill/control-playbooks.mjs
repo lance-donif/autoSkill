@@ -733,3 +733,82 @@ export function evaluatePlaybookCoverage(design = {}, playbooks = []) {
     warnings,
   };
 }
+
+export const CRUD_OPS = Object.freeze(['create', 'read', 'update', 'delete']);
+export const CRUD_LABELS = Object.freeze({ create: '新增', read: '查询', update: '编辑', delete: '删除' });
+const CRUD_CREATE_RE = /(?:新增|新建|创建|添加|\bcreate\b|\badd\b|\bnew\b)/i;
+const CRUD_SUBMIT_RE = /(?:保存|更新|修改|确定|确认|提交|完成|应用|创建|新建|新增|添加|save|update|submit|apply|confirm|create|\bok\b)/i;
+const CRUD_READ_RE = /(?:搜索|查询|检索|筛选|过滤|关键词|详情|查看|search|filter|query|keyword|detail|\bview\b)/i;
+const CRUD_CANCEL_RE = /(?:取消|关闭|返回|放弃|cancel|close|dismiss|\bback\b)/i;
+const CRUD_AUTH_RE = /(?:登录|注册|密码|验证码|login|sign\s*in|sign\s*up|password|captcha)/i;
+const CRUD_NEGATIVE_RE = /(?:已存在|不能为空|必填|请输入|请选择|失败|错误|非法|不合法|无效|超出|超过|重复|不允许|error|invalid|required|already\s*exists|fail)/i;
+const CRUD_WRITE_ACTIONS = new Set(['fill', 'type', 'select', 'check', 'uncheck', 'upload']);
+
+function crudStepLabel(step) {
+  const locators = Array.isArray(step?.locators) ? step.locators : [];
+  return cleanText(locators.map((loc) => `${loc?.name ?? ''} ${loc?.value ?? ''}`).join(' '));
+}
+
+/**
+ * Classify which create/read/update/delete operations a recorded UI flow really performs.
+ * Only recorded actions count; titles are not trusted. A flow whose assertions expect an error is a negative case and covers nothing.
+ */
+export function crudProfile(automation) {
+  const rawActions = Array.isArray(automation?.actions) ? automation.actions.filter(isRecord) : [];
+  const assertions = [
+    ...rawActions.filter((step) => Object.hasOwn(step, 'assertion')),
+    ...(Array.isArray(automation?.assertions) ? automation.assertions.filter(isRecord) : []),
+  ];
+  const flow = rawActions
+    .filter((step) => typeof step.action === 'string')
+    .map((step, index) => ({ step, index, label: crudStepLabel(step) }));
+  const negative = assertions.some((step) => step.assertion !== 'not_contains' && CRUD_NEGATIVE_RE.test(cleanText(step.expected)));
+  const isAuthFlow = flow.some((item) => item.step.action === 'captcha' || (CRUD_WRITE_ACTIONS.has(item.step.action) && CRUD_AUTH_RE.test(item.label)));
+  if (!assertions.length || negative || isAuthFlow) return { ops: [], negative };
+
+  const isClick = (item) => item.step.action === 'click' || item.step.action === 'dblclick';
+  const isDeleteClick = (item) => isClick(item) && DELETE_CTRL_RE.test(item.label) && !ATTACHMENT_REMOVE_ONLY_RE.test(item.label);
+  const isSubmitClick = (item) => isClick(item) && CRUD_SUBMIT_RE.test(item.label) && !CRUD_CANCEL_RE.test(item.label) && !isDeleteClick(item);
+  const isCreateEntry = (item) => isClick(item) && CRUD_CREATE_RE.test(item.label) && !isDeleteClick(item);
+  const ops = new Set();
+
+  for (const item of flow.filter(isDeleteClick)) {
+    const next = flow.find((other) => other.index > item.index && (isClick(other) || other.step.action === 'dialog'));
+    const cancelled = next && (next.step.action === 'dialog' ? next.step.response === 'dismiss' : CRUD_CANCEL_RE.test(next.label));
+    if (!cancelled) ops.add('delete');
+  }
+  // Walk the flow as write blocks, each closed by its submit click; the entry button may itself read like a submit (a "create agent" label).
+  let blockStart = 0;
+  let firstWrite = -1;
+  for (const item of flow) {
+    if (CRUD_WRITE_ACTIONS.has(item.step.action)) {
+      if (SEARCH_CTRL_RE.test(item.label)) ops.add('read');
+      else if (firstWrite < 0) firstWrite = item.index;
+      continue;
+    }
+    if (firstWrite < 0 || !isSubmitClick(item)) continue;
+    const entered = flow.some((other) => other.index >= blockStart && other.index < firstWrite && isCreateEntry(other));
+    ops.add(entered || CRUD_CREATE_RE.test(item.label) ? 'create' : 'update');
+    blockStart = item.index + 1;
+    firstWrite = -1;
+  }
+  if (flow.some((item) => isClick(item) && CRUD_READ_RE.test(item.label))) ops.add('read');
+  return { ops: CRUD_OPS.filter((op) => ops.has(op)), negative };
+}
+
+/** Summarize per-module CRUD coverage from cases carrying `extensions.crud`; only modules with at least one tested operation are listed. */
+export function crudCoverage(cases) {
+  const byModule = new Map();
+  for (const item of Array.isArray(cases) ? cases : []) {
+    const ops = Array.isArray(item?.extensions?.crud?.ops) ? item.extensions.crud.ops : [];
+    if (!ops.length) continue;
+    const moduleName = cleanText(item.module) || '未分组';
+    if (!byModule.has(moduleName)) byModule.set(moduleName, new Set());
+    for (const op of ops) byModule.get(moduleName).add(op);
+  }
+  return [...byModule.entries()].map(([moduleName, tested]) => ({
+    module: moduleName,
+    tested: CRUD_OPS.filter((op) => tested.has(op)),
+    missing: CRUD_OPS.filter((op) => !tested.has(op)),
+  }));
+}

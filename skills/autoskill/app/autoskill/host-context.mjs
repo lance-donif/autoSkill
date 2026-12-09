@@ -1,6 +1,7 @@
 // Read-only host summaries derive business state from the kernel's existing records.
 import { readdirSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
+import * as candidatePublication from './candidate-publication.mjs';
 import * as dataRefs from './data-refs.mjs';
 import { isDirectory, isFile, isInside, isRecord, sha256 } from './files.mjs';
 import * as bindings from './host-bindings.mjs';
@@ -39,6 +40,7 @@ export function computeGate({
   design_cases: designCases = 0,
   executed_cases: executedCases = 0,
   published_cases: publishedCases = 0,
+  staged_cases: stagedCases = 0,
   unpublished_passed: unpublishedPassed = 0,
   unverified_writes: unverifiedWrites = 0,
   active_recording: activeRecording = false,
@@ -48,6 +50,7 @@ export function computeGate({
   if (
     unverifiedWrites > 0
     || activeRecording
+    || stagedCases > 0
     || (designCases > 0 && (executedCases < designCases || unpublishedPassed > 0))
   ) {
     return { gate: 'PENDING_VERIFY', can_stop: false };
@@ -86,8 +89,8 @@ function findRegisteredPlan(projectId, taskSessionId, root) {
   const session = String(taskSessionId ?? '');
   const exact = matches.find((item) => item.session === session);
   if (exact) return exact.stored;
-  const distinctTasks = new Set(matches.map((item) => item.stored.task_id || item.folder));
-  return distinctTasks.size === 1 ? matches[0].stored : null;
+  // A plan left by another session must not pull a fresh direct-test session back onto the plan flow.
+  return null;
 }
 
 function classifyResultRow(res) {
@@ -255,10 +258,14 @@ export function projectSummary(connection, binding, hostSessionId, root = paths.
   );
   const { unverifiedWrites, blocker } = readDraftSummary(hostSessionId, projectId, taskSessionId, root);
   const activeRecording = hasActiveRecording(projectId, taskSessionId, hostSessionId, root);
+  const stagedCases = projectId
+    ? candidatePublication.listPendingStaged(projectId, root).reduce((sum, task) => sum + (Array.isArray(task.cases) ? task.cases.length : 0), 0)
+    : 0;
   const metrics = {
     design_cases: designCases,
     executed_cases: executedCases,
     published_cases: publishedCases,
+    staged_cases: stagedCases,
     unpublished_passed: unpublishedPassed,
     unverified_writes: unverifiedWrites,
     active_recording: activeRecording,

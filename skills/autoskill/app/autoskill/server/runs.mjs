@@ -288,6 +288,42 @@ export function register(app) {
     return { id: created.id, total: created.total, dropped: caseIds.length - kept.length };
   });
 
+  app.post('/api/candidates/{candidate_id}/rerun', async (request) => {
+    const candidateId = request.path_params.candidate_id;
+    const rawBody = await request.body();
+    const body = rawBody.length && rawBody.toString('utf8').trim() ? await request.json() : {};
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      throw new Error('重新运行参数必须是对象');
+    }
+    let candidate;
+    try {
+      candidate = candidatePublication.read(candidateId);
+    } catch (error) {
+      throw new HttpException(404, error.message);
+    }
+    const batches = Array.isArray(candidate.batches) ? candidate.batches : [];
+    const lastBatch = batches.length ? batches[batches.length - 1] : null;
+    const lastRunIds = Array.isArray(lastBatch?.run_ids) ? lastBatch.run_ids : [];
+    const lastRun = lastRunIds.length ? database.one('SELECT * FROM runs WHERE id = ?', [lastRunIds[lastRunIds.length - 1]]) : null;
+    const lastManifest = lastRun?.input_manifest ? executionInputs.load(lastRun) : {};
+    const requested = Array.isArray(body.case_ids) && body.case_ids.length
+      ? body.case_ids
+      : (candidate.cases ?? []).map((c) => c.id);
+    const queued = await candidatePublication.queue(candidateId, {
+      caseIds: requested,
+      engine: body.engine || lastRun?.engine || 'playwright',
+      inputs: lastManifest.inputs ?? null,
+      apiOnly: Boolean(lastManifest.api_only),
+      repetitions: lastBatch?.repetitions ?? 1,
+      headed: body.headed ?? null,
+      sessionId: lastRun?.session_id ?? null,
+      planPath: lastRun?.plan_path ?? null,
+      start: true,
+    });
+    const first = queued.run_id ? database.one('SELECT total FROM runs WHERE id = ?', [queued.run_id]) : null;
+    return { ...queued, id: queued.run_id, total: first ? first.total : 0, dropped: 0 };
+  });
+
   app.get('/api/runs/{run_id}/files/{name}', ({ request }) => {
     const folder = resolve(runner.evidenceDir(request.path_params.run_id));
     const file = resolve(folder, request.path_params.name);

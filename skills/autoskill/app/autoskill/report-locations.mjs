@@ -11,7 +11,7 @@ export function _legacy(reportId, root = workspace()) {
   if (/^run_[A-Za-z0-9][A-Za-z0-9_-]*$/.test(reportId)) {
     return join(localPath(root), 'runs', reportId.slice(4), 'test-report');
   }
-  if (/^(?:workflow|recording|design)_[a-f0-9]{64}$/.test(reportId)) {
+  if (/^(?:workflow|recording|design|project)_[a-f0-9]{64}$/.test(reportId)) {
     return join(localPath(root), 'task-reports', reportId);
   }
   throw new Error('测试报告标识无效');

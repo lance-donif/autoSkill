@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { CRUD_LABELS } from './control-playbooks.mjs';
 import * as taskReportData from './task-report-data.mjs';
 
 export const LABELS = Object.freeze({ NotRun: '未执行', Pass: '通过', Fail: '失败' });
@@ -125,6 +126,17 @@ export function render(snapshot, { excelLink = null, excel_link = null } = {}) {
     lines.push(`- 另有 ${issues.length - 5} 项问题，详见 Excel。`);
   }
   if (!issues.length) lines.push('本次汇总未发现主要问题。');
+  const crudModules = Array.isArray(snapshot.crud?.modules) ? snapshot.crud.modules : [];
+  if (crudModules.length || snapshot.crud?.reason) {
+    const label = (ops) => (ops.length ? ops.map((op) => CRUD_LABELS[op] ?? op).join('、') : '无');
+    lines.push('', '## 增删改查覆盖', '', '| 模块 | 已测 | 未测 |', '| --- | --- | --- |');
+    for (const row of crudModules) lines.push(`| ${_text(row.module, 60)} | ${label(row.tested)} | ${label(row.missing)} |`);
+    if (!crudModules.length) lines.push('| 全部模块 | 无 | 新增、查询、编辑、删除 |');
+    if (snapshot.crud.reason) lines.push('', `未测说明：${_text(snapshot.crud.reason, 300)}`);
+  }
+  if (snapshot.blocker?.reason) {
+    lines.push('', '## 环境阻塞', '', `- ${_text(snapshot.blocker.category || '环境')}：${_text(snapshot.blocker.reason, 300)}`);
+  }
   appendCoverageSection(lines, summary.coverage);
   lines.push('', `[查看完整 Excel](${link})`, '');
   return [lines.join('\n'), summary];

@@ -13,7 +13,7 @@ import { withProjectLock } from '../locking.mjs';
 import * as observedTestIds from '../observed-testids.mjs';
 import * as paths from '../paths.mjs';
 import * as projects from '../projects.mjs';
-import { discoverPageControls } from './dom-discover.mjs';
+import { discoverPageControls, MARK_CLICKABLES_JS } from './dom-discover.mjs';
 import * as ir from '../replay/ir.mjs';
 import { PlaywrightDriver } from '../replay/playwright-driver.mjs';
 import { Tabs } from '../replay/tabs.mjs';
@@ -359,6 +359,7 @@ export function snapshot(rec, options = true) {
       return tree;
     });
   }
+  try { agent.call(sessionName(), ['eval', '--stdin'], { stdinText: MARK_CLICKABLES_JS, check: false, timeout: 5 }); } catch { /* marking is best-effort */ }
   const data = agent.call(sessionName(), parsed.argv) ?? {};
   mergeDeltaRefs(rec, data, parsed);
   collectObservedTestIds(rec);
@@ -496,7 +497,7 @@ export function plainSecretRef(text) {
   return text.startsWith('secret:') && SECRET_NAME.test(text.slice(7)) ? `\${ENV:${text.slice(7)}}` : text;
 }
 
-function createRecordingBuiltins() {
+export function createRecordingBuiltins() {
   const nowMs = Date.now();
   return {
     timestamp: String(Math.floor(nowMs / 1000)),

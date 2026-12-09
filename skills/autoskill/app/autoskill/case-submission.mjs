@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import * as builder from './builder.mjs';
 import * as candidatePublication from './candidate-publication.mjs';
 import * as caseDocument from './case-document.mjs';
+import { crudProfile } from './control-playbooks.mjs';
 import * as database from './database.mjs';
 import { isFile, isRecord, stableJson } from './files.mjs';
 import { withProjectLock } from './locking.mjs';
@@ -444,12 +445,14 @@ function resolveDependsOn(projectId, kind, caseId, payload, auth, current, { ext
     deps = current ? projects.dependsOn(current).filter((item) => item !== caseId) : [];
   }
   const uiLogin = auth.ui_case;
-  if (kind === 'ui' && uiLogin && activeIds.has(uiLogin)) {
-    const isLoginTarget = Boolean(payload.as_login) || caseId === uiLogin;
+  const stagedLogin = !uiLogin ? candidatePublication.findStagedLogin(projectId, 'ui', root)?.case_id : null;
+  const effectiveLogin = uiLogin && activeIds.has(uiLogin) ? uiLogin : stagedLogin;
+  if (kind === 'ui' && effectiveLogin && (activeIds.has(effectiveLogin) || effectiveLogin === stagedLogin)) {
+    const isLoginTarget = Boolean(payload.as_login) || caseId === effectiveLogin;
     if (payload.no_login) {
-      if (!explicitDeps && deps.includes(uiLogin)) deps = deps.filter((item) => item !== uiLogin);
-    } else if (!isLoginTarget && !deps.includes(uiLogin)) {
-      deps = [uiLogin, ...deps];
+      if (!explicitDeps && deps.includes(effectiveLogin)) deps = deps.filter((item) => item !== effectiveLogin);
+    } else if (!isLoginTarget && !deps.includes(effectiveLogin)) {
+      deps = [effectiveLogin, ...deps];
     }
   }
   return deps;
@@ -559,6 +562,7 @@ function assertLoginPrerequisite(projectId, parsedItems, { root = workspace() } 
   const auth = projects.auth(projectId, root);
   const activeIds = new Set(projects.cases(projectId, { root }).map((item) => item.id));
   if (auth.ui_case && activeIds.has(auth.ui_case)) return;
+  if (candidatePublication.findStagedLogin(projectId, 'ui', root)) return;
   if (uiItems.some(([item]) => Boolean(item.as_login))) return;
   if (uiItems.some(([item]) => !item.no_login)) {
     throw new Error(
@@ -695,10 +699,24 @@ async function buildCandidateCase(projectId, payload, {
   const auth = { ...projects.auth(projectId, root), ...(batchAuth || {}) };
   let current = null;
   let caseId;
+  let autoReuseLogin = false;
   if (updateCaseId) {
     current = projects.case(projectId, updateCaseId, root);
     if (current.kind !== kind) throw new Error(`不能修改已有用例类型：${updateCaseId} 是 ${current.kind}，提交为 ${kind}`);
     caseId = current.id;
+    if (reservedIds) reservedIds.add(caseId);
+  } else if (payload.as_login) {
+    const authKey = kind === 'api' ? 'api_case' : 'ui_case';
+    const existingLoginId = auth[authKey];
+    const publishedMatch = existingLoginId ? projects.cases(projectId, { root }).find((item) => item.id === existingLoginId) : null;
+    if (publishedMatch) {
+      current = publishedMatch;
+      caseId = publishedMatch.id;
+      autoReuseLogin = true;
+    } else {
+      const stagedLogin = candidatePublication.findStagedLogin(projectId, kind, root);
+      caseId = stagedLogin ? stagedLogin.case_id : allocateCaseId(projectId, kind, reservedIds, root);
+    }
     if (reservedIds) reservedIds.add(caseId);
   } else {
     caseId = allocateCaseId(projectId, kind, reservedIds, root);
@@ -712,6 +730,8 @@ async function buildCandidateCase(projectId, payload, {
     c = builder.ui_case(caseId, title, normalizeUiAutomation(payload, info, config, current), {
       module: moduleName, depends_on: dependsOn, category, source: 'autoskill case submit',
     });
+    // Tag what the recorded flow really does so coverage is judged from actions, not titles.
+    if (!payload.as_login) c.extensions.crud = crudProfile(c.extensions.automation);
   } else {
     const api = normalizeApiFields(payload, current);
     c = builder.api_case(caseId, title, api.method, api.path, api.assertions, {
@@ -737,7 +757,7 @@ async function buildCandidateCase(projectId, payload, {
       c.extensions.covers = [...rowCovers];
     }
   }
-  if (current) checkOracleSafety(current, c, { updateExpected });
+  if (current) checkOracleSafety(current, c, { updateExpected: Boolean(updateExpected || autoReuseLogin) });
   // Plaintext credentials allowed directly per AGENTS.md rule #4.
   return [c, current, planFolderPath, designNote];
 }
@@ -874,7 +894,7 @@ export async function awaitCandidateRuns(runIds, waitSeconds, {
 
 async function submitKernel(projectId, items, {
   isBatch = false, planCase = null, updateCaseId = null, updateExpected = false,
-  headed = null, waitSeconds = null, allowInProcessFallback = false,
+  headed = null, waitSeconds = null, allowInProcessFallback = false, deferVerify = false,
   runner = null, jobs = null, planMod = null, planExecMod = null, cliMod = null, root = workspace(),
 } = {}) {
   const started = performance.now();
@@ -897,6 +917,8 @@ async function submitKernel(projectId, items, {
     parsedItems.push([item, title, kind, itemPlan, itemUpdate, itemUpdateExp]);
   }
   assertLoginPrerequisite(projectId, parsedItems, { root });
+  // Build the login case first so business cases in the same batch depend on it whatever order they arrived in.
+  if (isBatch) parsedItems.sort((a, b) => Number(Boolean(b[0].as_login)) - Number(Boolean(a[0].as_login)));
 
   const [reservedIds, seenCaseIds, batchActiveIds] = [new Set(), new Set(), new Set()];
   const candidateAuth = { ...projects.auth(projectId, root) };
@@ -931,6 +953,28 @@ async function submitKernel(projectId, items, {
     task = candidatePublication.stage(projectId, builtCases, candidateAuth, source, { root });
   }, root);
 
+  const firstEntry = entries[0];
+  if (deferVerify) {
+    const tail = { run_id: null, run_ids: [], status: 'staged', deferred_verify: true, published_ids: [], unpublished: {} };
+    const stagedReceipt = isBatch
+      ? {
+          candidate_id: task.id,
+          case_ids: entries.map((e) => e.case.id),
+          cases: entries.map((e) => ({
+            case_id: e.case.id, action: e.action, revision: e.case.revision, plan: e.plan_case,
+            ...(e.design_note ? { plan_error: e.design_note } : {}),
+          })),
+          ...tail,
+        }
+      : { candidate_id: task.id, case_id: firstEntry.case.id, action: firstEntry.action, revision: firstEntry.case.revision, ...tail };
+    if (preflightWarnings.length) stagedReceipt.warnings = preflightWarnings;
+    logInfo('task', isBatch ? 'case.submit_batch' : 'case.submit', {
+      project_id: projectId, ms: elapsedMs(started), status: 'staged',
+      meta: isBatch ? { case_ids: stagedReceipt.case_ids, count: entries.length, deferred: true } : { case_id: firstEntry.case.id, action: stagedReceipt.action, deferred: true },
+    });
+    return stagedReceipt;
+  }
+
   let singlePlanReceipt = null;
   for (const entry of entries) {
     if (entry.plan_case && entry.plan_folder_path) {
@@ -943,7 +987,6 @@ async function submitKernel(projectId, items, {
     }
   }
 
-  const firstEntry = entries[0];
   const queued = await candidatePublication.queue(task.id, {
     headed: headed === null ? false : headed,
     planCase: !isBatch && firstEntry.plan_folder_path ? firstEntry.plan_case : null,
@@ -997,6 +1040,61 @@ async function submitKernel(projectId, items, {
       : { case_id: firstEntry.case.id, action: receipt.action, run_ids: receipt.run_ids },
   });
   return receipt;
+}
+
+export async function verifyPending(projectId, {
+  engine = 'playwright', headed = null, waitSeconds = 300, allowInProcessFallback = true,
+  runner = null, jobs = null, planMod = null, cliMod = null, root = workspace(),
+} = {}) {
+  let merged = candidatePublication.mergePending(projectId, { root });
+  let queued = null;
+  let retryIds = null;
+  if (!merged) {
+    // Nothing newly staged: rejoin a verification cut short by a timeout, or retry cases the environment blocked.
+    const resume = candidatePublication.resumable(projectId, { root });
+    if (!resume) {
+      return { verified: 0, candidate_id: null, run_id: null, run_ids: [], status: 'noop', published_ids: [], unpublished: {} };
+    }
+    merged = { id: resume.task.id, cases: resume.retry_ids.length ? resume.retry_ids : resume.task.cases };
+    if (resume.retry_ids.length) retryIds = resume.retry_ids;
+    else {
+      queued = {
+        run_id: resume.run_ids[0] ?? null, run_ids: resume.run_ids,
+        publication: resume.task.batches.at(-1).publication ?? {}, worker_status: 'running',
+      };
+    }
+  }
+  queued ??= await candidatePublication.queue(merged.id, {
+    caseIds: retryIds,
+    engine,
+    headed: headed === null ? false : headed,
+    start: true,
+    trigger: 'candidate',
+    runner,
+    jobs,
+    planMod,
+    root,
+  });
+  let [pub, runsOut, diagnostics, timedOut] = [queued.publication ?? {}, null, [], false];
+  if (waitSeconds !== null && waitSeconds !== undefined && Number(waitSeconds) > 0 && queued.run_ids?.length) {
+    const awaited = await awaitCandidateRuns(queued.run_ids, waitSeconds, {
+      workerStatus: queued.worker_status ?? 'running', allowInProcessFallback, runner, cliMod, root,
+    });
+    [runsOut, diagnostics, timedOut] = [awaited.runs, awaited.diagnostics, awaited.timed_out];
+    if (awaited.publication) pub = awaited.publication;
+  }
+  return {
+    verified: merged.cases.length,
+    candidate_id: merged.id,
+    run_id: queued.run_id ?? null,
+    run_ids: [...(queued.run_ids ?? [])],
+    status: pub.status ?? 'pending',
+    published_ids: [...(pub.published_ids ?? [])],
+    unpublished: { ...(pub.unpublished ?? {}) },
+    ...(runsOut !== null ? { runs: runsOut } : {}),
+    ...(diagnostics.length ? { diagnostics } : {}),
+    ...(timedOut ? { timed_out: true } : {}),
+  };
 }
 
 export function submitBatch(projectId, payloads, options = {}) {

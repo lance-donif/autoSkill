@@ -482,3 +482,69 @@ test('HostService.task supports native case.submit and forwards active browser_s
   assert.equal(submitReq.body.browser_session, 'draft-sess');
   assert.equal(submitReq.body.from_browser_draft, true);
 });
+
+test('same-operation validation_error allows retry under the same request_id while preserving cross-op and completed conflicts', async (t) => {
+  let planWrites = 0;
+  let caseSubmits = 0;
+  const { service } = await fixture(t, {
+    fetch: (url, options) => {
+      const pathname = new URL(url).pathname;
+      if (pathname === '/api/plans/write' && options.method === 'POST') {
+        planWrites += 1;
+        if (planWrites === 1) {
+          return new Response(JSON.stringify({ code: 'validation_error', error: '覆盖率不足' }), { status: 400 });
+        }
+        return new Response(JSON.stringify({ ok: true, cases: 2 }), { status: 200 });
+      }
+      if (pathname === '/api/cases/submit' && options.method === 'POST') {
+        caseSubmits += 1;
+        if (caseSubmits === 1) {
+          return new Response(JSON.stringify({ code: 'validation_error', error: '缺少业务断言 assertions' }), { status: 400 });
+        }
+        return new Response(JSON.stringify({ ok: true, published_ids: ['TC-001'] }), { status: 200 });
+      }
+      return fetch(url, options);
+    },
+  });
+
+  // 1. plan.write fails with validation_error, then retries with modified payload on same request_id
+  const firstPlan = await service.task(agent('retry-sess'), {
+    operation: 'plan.write',
+    request_id: 'p1',
+    payload: { features: [], cases: [] },
+  });
+  assert.equal(firstPlan.request_state, 'failed');
+  assert.equal(firstPlan.error.code, 'validation_error');
+
+  const fixedPlan = await service.task(agent('retry-sess'), {
+    operation: 'plan.write',
+    request_id: 'p1',
+    payload: { features: [{ id: 'F1' }], cases: [{ id: 'TC-001' }] },
+  });
+  assert.equal(fixedPlan.request_state, 'completed');
+  assert.equal(fixedPlan.data.cases, 2);
+
+  // Completed request_id still rejects different parameters
+  await assert.rejects(
+    service.task(agent('retry-sess'), { operation: 'plan.write', request_id: 'p1', payload: { features: [{ id: 'F2' }], cases: [] } }),
+    { code: 'idempotency_conflict' },
+  );
+
+  // 2. case.submit fails with validation_error (e.g. missing assertions in draft), then retries with identical payload on same request_id
+  const submitArgs = { operation: 'case.submit', request_id: 's1', payload: { plan: 'TC-001', title: '登录' } };
+  const firstSubmit = await service.task(agent('retry-sess'), submitArgs);
+  assert.equal(firstSubmit.request_state, 'failed');
+  const secondSubmit = await service.task(agent('retry-sess'), submitArgs);
+  assert.equal(secondSubmit.request_state, 'completed');
+  assert.deepEqual(secondSubmit.data.published_ids, ['TC-001']);
+
+  // 3. Reusing a failed request_id for a DIFFERENT operation must still conflict
+  planWrites = 0; // reset so next POST /api/plans/write returns 400 again
+  const crossFirst = await service.task(agent('retry-sess'), { operation: 'plan.write', request_id: 'p-cross', payload: { features: [] } });
+  assert.equal(crossFirst.request_state, 'failed');
+  await assert.rejects(
+    service.task(agent('retry-sess'), { operation: 'case.submit', request_id: 'p-cross', payload: { title: 'x' } }),
+    { code: 'idempotency_conflict' },
+  );
+});
+

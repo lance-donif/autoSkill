@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import * as browserConfig from '../skills/autoskill/app/autoskill/browser-config.mjs';
 import * as browserDraft from '../skills/autoskill/app/autoskill/browser-draft.mjs';
 import * as builder from '../skills/autoskill/app/autoskill/builder.mjs';
+import * as candidatePublication from '../skills/autoskill/app/autoskill/candidate-publication.mjs';
 import * as paths from '../skills/autoskill/app/autoskill/paths.mjs';
 import * as projects from '../skills/autoskill/app/autoskill/projects.mjs';
 import * as runner from '../skills/autoskill/app/autoskill/runner.mjs';
@@ -776,3 +777,78 @@ test('cross-session CLI plan write + DSH /api/cases/submit top-level as_login & 
   assert.equal(shownJson.execution_gate, 'COMPLETE');
   assert.equal(shownJson.can_claim_done, true);
 });
+
+test('GET /api/cases?include_candidates=1 surfaces unpublished candidates with detail and direct rerun API', async (t) => {
+  const targetSite = createServer((req, res) => {
+    if (req.url === '/api/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"ok":true}');
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((done) => targetSite.listen(0, '127.0.0.1', done));
+  t.after(() => new Promise((done) => { targetSite.close(done); targetSite.closeIdleConnections?.(); }));
+  const targetUrl = `http://127.0.0.1:${targetSite.address().port}`;
+
+  const { origin, workspace } = await startServer(t);
+  const pid = paths.withWorkspace(workspace, () => {
+    const p = projects.createProject('候选可见项目', targetUrl, '核心', 'cand-vis', workspace);
+    return p.id;
+  });
+
+  const candCase = builder.api_case('TC-API-001', '健康探活候选', 'GET', '/api/health', { status: 200, json_equals: { '/ok': true } }, {
+    module: '监控',
+  });
+  const staged = paths.withWorkspace(workspace, () => (
+    candidatePublication.stage(pid, [candCase], {}, { source: 'case-submit-1' }, { root: workspace })
+  ));
+
+  // Default GET /api/cases keeps existing shape without candidates field
+  const baseCases = await apiJson(origin, `/api/cases?projects=${pid}`);
+  assert.equal(baseCases.status, 200);
+  assert.equal(baseCases.data.total, 0);
+  assert.equal(baseCases.data.candidates, undefined);
+
+  // include_candidates=1 returns unpublished candidate while published total stays 0
+  const withCandidates = await apiJson(origin, `/api/cases?projects=${pid}&include_candidates=1`);
+  assert.equal(withCandidates.status, 200);
+  assert.equal(withCandidates.data.total, 0);
+  assert.equal(withCandidates.data.candidates.length, 1);
+  assert.equal(withCandidates.data.candidates[0].case_id, 'TC-API-001');
+  assert.equal(withCandidates.data.candidates[0].is_candidate, true);
+  assert.equal(withCandidates.data.candidates[0].candidate_id, staged.id);
+  assert.equal(withCandidates.data.candidates[0].candidate_status, 'pending');
+
+  // Detail endpoint returns full case view + candidate metadata
+  const detail = await apiJson(origin, `/api/candidates/${staged.id}/cases/TC-API-001`);
+  assert.equal(detail.status, 200);
+  assert.equal(detail.data.is_candidate, true);
+  assert.equal(detail.data.title, '健康探活候选');
+  assert.equal(detail.data.request.path, '/api/health');
+
+  // Direct rerun endpoint queues candidate replay and auto-publishes upon pass
+  const rerunRes = await fetch(`${origin}/api/candidates/${staged.id}/rerun`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ case_ids: ['TC-API-001'] }),
+  });
+  assert.equal(rerunRes.status, 200);
+  const rerunOut = await rerunRes.json();
+  assert.ok(rerunOut.run_id);
+
+  // Wait briefly for queue worker to execute GET /api/health and publish TC-API-001
+  let publishedNow = [];
+  for (let i = 0; i < 60; i += 1) {
+    const afterCases = await apiJson(origin, `/api/cases?projects=${pid}&include_candidates=1`);
+    publishedNow = afterCases.data.items ?? [];
+    if (publishedNow.length > 0 && (afterCases.data.candidates ?? []).length === 0) break;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  assert.equal(publishedNow.length, 1, 'passed candidate rerun must publish into formal cases');
+  assert.equal(publishedNow[0].case_id, 'TC-API-001');
+  const finalCheck = await apiJson(origin, `/api/cases?projects=${pid}&include_candidates=1`);
+  assert.equal(finalCheck.data.candidates.length, 0);
+});
+

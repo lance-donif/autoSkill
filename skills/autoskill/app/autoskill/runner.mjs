@@ -1670,8 +1670,8 @@ export async function execute(runId, forceLogin = false, {
   }
   const report = result.deleted
     ? { status: 'skipped', reason: '运行已删除，报告已随记录清理', retryable: false }
-    : result.trigger === 'login'
-      ? { status: 'skipped', reason: '登录辅助运行不生成交付报告', retryable: false }
+    : (result.trigger === 'login' || result.trigger === 'candidate')
+      ? { status: 'skipped', reason: '内部验证运行不单独生成运行报告', retryable: false }
       : (typeof forRunFn === 'function'
         ? forRunFn(runId)
         : { status: 'skipped', reason: '报告模块未加载', retryable: false });

@@ -93,8 +93,11 @@ async function readBody(response) {
 }
 
 function failed(operation, requestId, identity, error, state) {
-  return { ...envelope(operation, requestId, identity, null, state), error: { code: error.code ?? 'transport_error', message: errorText(error) },
-    recovery: { resource: 'operation', query: { request_id: requestId }, note: '中断等待不代表业务已取消；先查询原操作，不要换键重复执行。' } };
+  // A definite rejection never ran: the model should fix and retry, not go looking for the original operation.
+  const recovery = state === 'failed'
+    ? { note: '请求已被拒绝、未执行；按报错修正后直接重试。' }
+    : { resource: 'operation', query: { request_id: requestId }, note: '中断等待不代表业务已取消；先查询原操作，不要换键重复执行。' };
+  return { ...envelope(operation, requestId, identity, null, state), error: { code: error.code ?? 'transport_error', message: errorText(error) }, recovery };
 }
 
 function identityHeader(name, value = '') {
@@ -240,11 +243,24 @@ export class HostService {
     if (!TASK_OPERATIONS.includes(args.operation)) throw problem('validation_error', '没有这个任务操作');
     const payload = object(args.payload ?? {});
     const fingerprint = hash({ operation: args.operation, binding_id: args.binding_id ?? null, payload });
+    const retryable = (saved) => saved.result?.request_state === 'failed'
+      && ['validation_error', 'selection_required'].includes(saved.result?.error?.code);
+    // These two act on server-side state the key cannot describe (the browser draft, the staged cases): the same key and payload
+    // can mean a different case or a second build, so they always run. A consumed draft cannot be submitted twice by the server.
+    const alwaysRun = args.operation === 'report.build'
+      || (args.operation === 'case.submit' && !JSON.stringify(payload).includes('"actions"'));
     return await this.journal.serial(id, requestId, async () => {
-      const previous = await this.journal.get(id, requestId);
+      const saved = await this.journal.get(id, requestId);
+      // A key already used by another operation is still a conflict.
+      const previous = alwaysRun && saved?.operation === args.operation ? null : saved;
       if (previous) {
-        if (previous.fingerprint !== fingerprint) throw problem('idempotency_conflict', '同一 request_id 已用于不同操作或参数');
-        return this.operation(agent, requestId, signal);
+        const retryableValidationFailure = previous.operation === args.operation && retryable(previous);
+        if (!retryableValidationFailure) {
+          if (previous.fingerprint !== fingerprint) {
+            throw problem('idempotency_conflict', '同一 request_id 已用于不同操作或参数；修改参数重试请更换新的 request_id（如 p2、s2）');
+          }
+          return this.operation(agent, requestId, signal);
+        }
       }
       signal?.throwIfAborted();
       return this.dispatch(agent, args, fingerprint, signal);
@@ -255,14 +271,14 @@ export class HostService {
     const id = hostSessionId(agent);
     const context = await this.context(agent, { binding_id: args.binding_id }, signal);
     const payload = object(args.payload ?? {});
-    const enriched = ['case.submit', 'plan.write', 'plan.append'].includes(args.operation)
+    const enriched = ['case.submit', 'plan.write', 'plan.append', 'report.build'].includes(args.operation)
       ? enrichCaseSubmitPayload(payload, this.browserContext.get(id))
       : payload;
     const supplied = args.operation === 'run.start' && payload.request
       ? { ...payload, ...payload.request, task_session_id: payload.request.session_id ?? payload.task_session_id }
       : enriched;
     const identity = identityOf(id, context.binding, supplied);
-    if (!args.operation.startsWith('binding.') && !['run.cancel', 'report.retry', 'case.submit', 'plan.write', 'plan.append'].includes(args.operation) && identity.task_session_id === undefined) {
+    if (!args.operation.startsWith('binding.') && !['run.cancel', 'report.retry', 'case.submit', 'plan.write', 'plan.append', 'report.build'].includes(args.operation) && identity.task_session_id === undefined) {
       throw problem('selection_required', '请先绑定并选中任务，或明确提供 task_session_id；不会按最近任务猜测');
     }
     const journal = { fingerprint, operation: args.operation, payload, identity, request_id: args.request_id,
@@ -273,8 +289,8 @@ export class HostService {
       const route = taskRoute(args.operation, enriched, identity, args.request_id);
       signal?.throwIfAborted();
       dispatched = true;
-      const reqTimeoutMs = args.operation === 'case.submit'
-        ? Math.round((Math.min(300, Number(enriched.wait_seconds ?? 180)) + 60) * 1000)
+      const reqTimeoutMs = args.operation === 'case.submit' || args.operation === 'report.build'
+        ? Math.round((Math.min(360, Number(enriched.wait_seconds ?? (args.operation === 'report.build' ? 300 : 180))) + 60) * 1000)
         : undefined;
       const data = await this.request(route.path, { body: route.body, signal, identity, bindingToken: payload.binding_token, ...(reqTimeoutMs ? { timeoutMs: reqTimeoutMs } : {}) });
       syncBrowserContextOnBinding(this.browserContext, id, args.operation, data, payload, context);

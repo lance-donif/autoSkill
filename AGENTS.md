@@ -28,6 +28,9 @@ node --test tests/agent-studio-range.test.mjs                # 3层智能体工�
 node --test tests/control-playbooks.test.mjs                 # 控件→5类必测标准套路自动展开、全局导航剥离与防浅层水用例审计单测
 node --test tests/progressive-plan-append.test.mjs           # 渐进式按页追加建表 plan.append、纵向新子页路由感知与历史入库绑定无损保留单测
 node --test tests/thousand-page-scope.test.mjs               # 千页级企业系统单模块会话路由隔离、跨页全局菜单自动降噪与存量用例靶向筛选单测
+node --test tests/dsh-flow-repro.test.mjs                    # DSH 直测流程回归（增删改查分类、随机值固定与反向模板化、request_id 复用、门禁出口、页面视图体积上限、会话摘要去重）单测
+node --test tests/dsh-crud-e2e.test.mjs                      # 真实 Chromium 按模型视角走完 登录+验证码→新增→编辑→查询→删除→report.build（三件套、14 列校验、二次冷启回放、Bug 开关）
+node --test tests/dsh-compaction-toggle.test.mjs             # 「DSH 压缩优化」开关：128K/256K/1M 三档阈值换算、宿主配置写入与失败原因回报、仪表盘「回放设置」菜单 Chromium E2E
 node --test tests/swarm-full-lifecycle-e2e.test.mjs          # Swarm全链路真实Chromium联合验收（千页隔离+剧本探测+三层plan.append+隐藏复选框+冷启回放入库+14列Excel+自动关窗）
 npm test                                                     # 全量回归测试（tests/*.test.mjs）
 npm run lint:landmines                                       # Oxlint 规则检查
@@ -63,9 +66,16 @@ npx -y @biomejs/biome@2.6.7 check
 node skills/autoskill/app/autoskill/main.mjs --help
 node skills/autoskill/app/autoskill/main.mjs dashboard --port 8787
 node skills/autoskill/examples/shop-demo/server.mjs --port 8792 --bugs all
+node skills/autoskill/examples/agent-studio/server.mjs --port 8793 --login --bugs delete_noop,edit_not_saved  # 智能体工作台靶场（可选登录+验证码与 Bug 开关）
+
+# 7. 本地 DSH 驱动：不依赖 DSH，原样暴露模型看到的三个工具（盲测/复现用）
+node scripts/dsh-harness.mjs prompt                                   # 输出模型能看到的全部引导（SKILL + 宿主引导 + 工具契约）
+node scripts/dsh-harness.mjs serve --workspace <临时目录> [--idle-ttl-ms N] [--pace-ms N] [--headed]
+node scripts/dsh-harness.mjs call autoskill_browser '{"args":["open","http://127.0.0.1:8793/"]}'
+node scripts/dsh-harness.mjs stop
 ```
 
-环境变量：`AUTOSKILL_CHROMIUM`（指定 Chromium）、`AUTOSKILL_AGENT_BROWSER`（指定录制器）、`AUTOSKILL_BROWSER=system`（回放用系统 Chrome）、`AUTOSKILL_DSH_SDK_ROOT`（启用真实 DSH SDK 集成测试）。
+环境变量：`AUTOSKILL_BROWSER_IDLE_TTL_MS`（浏览器空闲关窗时长，默认 30 分钟）、`AUTOSKILL_CHROMIUM`（指定 Chromium）、`AUTOSKILL_AGENT_BROWSER`（指定录制器）、`AUTOSKILL_BROWSER=system`（回放用系统 Chrome）、`AUTOSKILL_DSH_SDK_ROOT`（启用真实 DSH SDK 集成测试）。
 
 ## 硬性铁律（仅保留脚本无法替代的部分）
 
@@ -138,7 +148,15 @@ PY
 | 多需求交付目录迁移与工作簿防误覆盖保护（子目录已存在工作簿时拒覆盖并避让未追踪目录，即使传入 `--overwrite-delivery` 亦不替换旧工作簿） | [tests/plans-delivery.test.mjs](tests/plans-delivery.test.mjs) |
 | DeepSeek V4 (128K) 主 Skill 与 DSH 宿主引导去重瘦身、双宿主路由正交分流及 `plan.write`/`case.submit` 最小合法 JSON 载荷契约 | [skills/autoskill/SKILL.md](skills/autoskill/SKILL.md) / [tests/plugin.test.mjs](tests/plugin.test.mjs) |
 | DSH `invocation` 双布尔字段（`userInvocable`/`modelInvocable`）与技能注册失败原子回滚 | [plugin/index.mjs](plugin/index.mjs) / [tests/plugin.test.mjs](tests/plugin.test.mjs) |
+| DeepSeek-V4-Flash 128K 量化版 Skill 拆分、浅层 `payload` Schema、报错 `[最小合法示例]` 自愈、多处 `plan.write` 骨架统一校验、`browserConfig.chrome()` 系统浏览器回退、`HostService.task()` 同操作 `validation_error` 重试放行与 `case.submit` 零入库 `[未入库告警]` | [plugin/host-tools.mjs](plugin/host-tools.mjs) / [tests/plugin.test.mjs](tests/plugin.test.mjs) |
+| `#/cases` 展示待验真/阻塞/未通过候选用例（`GET /api/cases?include_candidates=1`）、详情抽屉（`GET /api/candidates/{id}/cases/{cid}`）与一键重跑转正（`POST /api/candidates/{id}/rerun`） | [skills/autoskill/app/ui/js/pages/cases.js](skills/autoskill/app/ui/js/pages/cases.js) / [tests/server-api.test.mjs](tests/server-api.test.mjs) / [tests/dashboard-e2e.test.mjs](tests/dashboard-e2e.test.mjs) |
+| 无计划直测闭环：移除 `#/case-plans` 设计页与 `plan_required` 前置门禁；登录用例全项目唯一去重（1 条）；DSH `case.submit` 秒级暂存并在收尾 `report.build` 执行唯一 1 次 `trigger='candidate'` 冷启验真（`#/runs` 保持为空，仅通过用例入正式库，失败留作候选并输出 14 列 Excel + 测试报告 `.md` + Bug 清单 `.md`） | [tests/direct-test-workflow-e2e.test.mjs](tests/direct-test-workflow-e2e.test.mjs) / [tests/dashboard-e2e.test.mjs](tests/dashboard-e2e.test.mjs) |
+| DSH 直测跑通与增删改查完整性：数据链（`{{random}}` 本轮固定 + 实际值反向模板化 + 后续用例自动挂 `setup_cases`）、按已录动作判定增删改查并在状态栏点名缺口、`report.build` 缺口只退回 1 次且同键可重入（验真超时续等/受阻重试）、顶层 `status`/`incomplete_reasons` 如实状态、登录重复提交自动复用、空闲 30 分钟关窗且任何调用都续期、连续 3 次浏览器超时转 `BLOCKED` 放行、模型工具面隐藏 `plan.*`、他会话旧计划不再拉回计划流程、仅有框架点击监听的裸元素（Vue 3 `_vei` / React props / Vue 2 组件根）进快照拿到 `@eN`、`snapshot`/`discover` 返回瘦身到 DSH 修剪阈值（8,192 字符）以下、会话摘要仅在实质变化时重发 | [tests/dsh-flow-repro.test.mjs](tests/dsh-flow-repro.test.mjs) / [tests/dsh-crud-e2e.test.mjs](tests/dsh-crud-e2e.test.mjs) / [scripts/dsh-harness.mjs](scripts/dsh-harness.mjs) |
+| 「回放设置」里的「DSH 压缩优化」开关与 128K / 256K / 1M 三档（`PUT /api/settings` 的 `dsh_compaction`）：插件每 5 秒读取选择，经 DSH 自带 `configEditor` 改写 `compaction-basic` 的 `headroomTokens`/`maxTokens`（16K/8K、32K/16K、64K/32K），关闭时只撤销本功能写入的值，结果经 `POST /api/host/compaction-state` 回报并显示在菜单里 | [plugin/host-compaction.mjs](plugin/host-compaction.mjs) / [tests/dsh-compaction-toggle.test.mjs](tests/dsh-compaction-toggle.test.mjs) |
 
 ## 未完成任务
+
+- **真实 DSH + 内网站点确认（本地靶场已通过，需人工在 DSH 内复核）**：同一句需求在真实 DSH 跑一遍，重点看每步是否还触发 DSH 压缩（DSH 默认在 `min(0.8×窗口, 窗口−输出上限−65536)` 处开始压缩，127K 窗口、32K 输出上限的模型只有约 2.9 万 token，基础提示词就占 1.7 万，越线后每步都压缩；已加「DSH 压缩优化」开关改 `headroomTokens`，但写入宿主配置这一步只用替身验证过，需在真实 DSH 里打开开关后确认菜单显示“已在 DSH 生效”且不再每步压缩）、Vue 2 普通元素上的 `@click` 仍无法识别（只能靠 `cursor`/类名启发）、验证码与真实弹窗遮挡、浏览器重开后是否仍变慢（本地未能复现，已用“连续 3 次超时转阻塞放行”兜底）、30 分钟空闲时长是否够用。
+- **Windows 本机无法运行的假浏览器用例**：`tests/single-track-autoclose.test.mjs`、`tests/progressive-plan-append.test.mjs`、`tests/swarm-full-lifecycle-e2e.test.mjs` 用无扩展名脚本冒充 `agent-browser`，Windows `spawn` 报 ENOENT（干净 HEAD 同样失败），仅 Linux/CI 可跑。
 
 - **星选商城零上下文盲测（R4–R6 归档与 R6 补跑待续）**：已完成并归档 R1–R3（[R1–R3 报告](reports/星选商城盲测报告-R1-R3.md)），并已落地 R4–R6 与 R1 试跑暴露的核心执行层修复（SQLite 瞬态只读安全重试、生产端 `case submit` 保留项目 `auth`、`captcha` 精确重试与断开自愈、`browser --no-snapshot/--delta` 前置参数归一与日志脱敏、盘符路径拦截、`run --async` 异步回放、`koffi` 直读 `MachineGuid`）；R4–R6 脱敏证据归档、R1–R6 汇总报告与 R6 零上下文盲测补跑留待下一独立阶段，详情见 [盲测方案](docs/blind-test-protocol.md) 与 [R3 PRD](docs/blind-test-checkout-order-prd.md)。

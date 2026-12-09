@@ -41,11 +41,11 @@ test('P0: HostService rejects oversized payloads (>2MB) to prevent host OOM', as
 test('P0: toolDefinitions render caps oversized output (>120KB) to protect chat context and memory', () => {
   const defs = toolDefinitions({});
   const browserTool = defs.find((d) => d.name === 'autoskill_browser');
-  const hugePayload = { ok: true, data: { snapshot: 'A'.repeat(150_000) } };
+  const hugePayload = { ok: true, data: { result: 'A'.repeat(150_000) } };
   const rendered = browserTool.output.render({}, hugePayload);
   assert.equal(rendered.length, 1);
-  assert.ok(rendered[0].text.includes('已截断：响应超过 120KB'));
-  assert.ok(rendered[0].text.length < 121_000);
+  assert.ok(rendered[0].text.includes('已截断：返回共 '), 'browser output is cut below the 8,192 chars at which the DSH pruner drops the middle of a result');
+  assert.ok(rendered[0].text.length < 5_500);
 });
 
 // --- P1: Windows Multi-Encoding Chinese Auto-Decoding ---
@@ -197,8 +197,8 @@ test('Hard Gate: autoskill_task exposes native plan.write operation and formats 
       browser_open: true,
     },
   });
-  assert.match(step1Rendered[0].text, /\[步骤状态\] 项目:proj-demo-local \| Excel计划:0条 \| 用例库:0条 \| 未入库写操作:0 \| 浏览器:开启/);
-  assert.match(step1Rendered[0].text, /plan\.write/);
+  assert.match(step1Rendered[0].text, /\[步骤状态\] 项目:proj-demo-local \| 暂存:0条 \| 用例库:0条 \| 未入库写操作:0 \| 浏览器:开启/);
+  assert.match(step1Rendered[0].text, /report\.build/);
 });
 
 function isLosslessDshJson(value) {
@@ -250,7 +250,7 @@ test('P0 DSH Lossless JSON & Pure-Text Contract: autoskill_browser returns stric
   // 2. Simulate DSH ToolExecutionPipeline: detach + deepFreeze candidate, then call render(exec.arguments, detachedValue)
   const detachedFrozen = Object.freeze(JSON.parse(JSON.stringify(candidate)));
   const renderedInDsh = browserTool.output.render(dshArgs, detachedFrozen);
-  assert.match(renderedInDsh[0].text, /\[步骤状态\] 项目:proj-dsh-lossless \| Excel计划:0条/);
+  assert.match(renderedInDsh[0].text, /\[步骤状态\] 项目:proj-dsh-lossless \| 暂存:0条/);
 
   // 3. Also support direct unit-test style render({}, candidate) AND double-cloned args+value fallback
   const renderedDirect = browserTool.output.render({}, candidate);

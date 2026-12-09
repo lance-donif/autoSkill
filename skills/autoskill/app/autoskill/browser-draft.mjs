@@ -112,11 +112,34 @@ function hydrateDraft(session, data = null) {
       }
       : null,
     blocker,
+    builtins: isRecord(rec.builtins) ? { ...rec.builtins } : null,
+    token_values: isRecord(rec.token_values) ? { ...rec.token_values } : {},
+    chain: Array.isArray(rec.chain) ? rec.chain.filter(isRecord) : [],
+    start_url_explicit: Boolean(rec.start_url_explicit),
+    env_failures: Number.isInteger(rec.env_failures) && rec.env_failures > 0 ? rec.env_failures : 0,
     updated_at: typeof rec.updated_at === 'string' ? rec.updated_at : '',
   };
 }
 
-function looksLikeLoginDraft(draft) {
+const TEMPLATE_SKIP_KEYS = new Set(['action', 'assertion', 'by', 'role', 'key', 'key_target', 'recording_result', 'oracle', 'url', 'files', 'response', 'mode', 'attribute']);
+
+// Store the live value of a builtin token back as its token so the step re-randomizes on replay.
+function templatizeStep(step, tokenValues) {
+  const pairs = Object.entries(isRecord(tokenValues) ? tokenValues : {})
+    .filter(([token, live]) => typeof live === 'string' && live.length >= 6 && /^\{\{[A-Za-z_][A-Za-z0-9_:]*\}\}$/.test(token))
+    .sort((a, b) => b[1].length - a[1].length);
+  if (!pairs.length) return step;
+  const visit = (value, key = '') => {
+    if (TEMPLATE_SKIP_KEYS.has(key)) return value;
+    if (typeof value === 'string') return pairs.reduce((text, [token, live]) => text.split(live).join(token), value);
+    if (Array.isArray(value)) return value.map((item) => visit(item));
+    if (isRecord(value)) return Object.fromEntries(Object.entries(value).map(([name, child]) => [name, visit(child, name)]));
+    return value;
+  };
+  return visit(step);
+}
+
+export function looksLikeLoginDraft(draft) {
   if (!draft || !Array.isArray(draft.steps) || draft.steps.length === 0) return false;
   if (/login|signin|sign-in|auth|passport|sso/i.test(String(draft.start_url || ''))) return true;
   return draft.steps.some((step) => isRecord(step) && (
@@ -157,6 +180,7 @@ export function clearDraft(session, { keepContext = false, projectId = '', root 
         write_ops: 0,
         login_draft: preservedLogin ?? null,
         blocker: null,
+        start_url_explicit: false,
         updated_at: new Date().toISOString(),
       });
       saveDraft(session, current, root);
@@ -205,6 +229,11 @@ function saveDraft(session, draft, root) {
       refs: draft.refs || {}, context: draft.context || [], secrets: draft.secrets || [],
       write_ops: draft.write_ops || 0, blocker: draft.blocker || null,
       ...(draft.login_draft ? { login_draft: draft.login_draft } : {}),
+      ...(draft.builtins ? { builtins: draft.builtins } : {}),
+      ...(draft.token_values && Object.keys(draft.token_values).length ? { token_values: draft.token_values } : {}),
+      ...(draft.chain?.length ? { chain: draft.chain } : {}),
+      ...(draft.start_url_explicit ? { start_url_explicit: true } : {}),
+      ...(draft.env_failures ? { env_failures: draft.env_failures } : {}),
       updated_at: draft.updated_at || new Date().toISOString(),
     };
     const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
@@ -262,17 +291,26 @@ export function updateRefs(session, result, args = ['snapshot'], { root = worksp
   }, root);
 }
 
-export function appendStep(session, step, { startUrl = '', isWrite = false, resetRefs = false, root = workspace(), ...meta } = {}) {
+// A failed expectation only stands when the case is submitted right after it; anything recorded later supersedes it.
+function supersedeFailedAsserts(current) {
+  const last = current.steps.length - 1;
+  current.steps = current.steps.filter((step, index) => index === last || step?.recording_result?.passed !== false);
+}
+
+export function appendStep(session, step, { startUrl = '', isWrite = false, resetRefs = false, tokenValues = null, root = workspace(), ...meta } = {}) {
   return withNamedLock('browser-draft', safeSessionKey(session), () => {
     const current = readDraft(session, { root });
     if (!current.start_url && startUrl) current.start_url = startUrl;
+    if (isRecord(tokenValues)) current.token_values = { ...current.token_values, ...tokenValues };
     if (step) {
-      current.steps.push(step);
+      current.steps.push(templatizeStep(step, current.token_values));
       current.start_url_inherited = false;
+      current.env_failures = 0;
     }
     if (isWrite) current.write_ops += 1;
     if (resetRefs) { current.refs = {}; current.context = []; }
     current.blocker = null;
+    supersedeFailedAsserts(current);
     current.actions = current.steps;
     current.step_count = current.steps.length;
     applyMeta(current, meta);
@@ -283,12 +321,14 @@ export function appendStep(session, step, { startUrl = '', isWrite = false, rese
 
 export function recordRawStep(session, args, {
   locators = null, imageLocators = null, found = null, startUrl = '',
-  recordedValue = null, focusHint = null, root = workspace(), ...meta
+  recordedValue = null, focusHint = null, tokenValues = null, root = workspace(), ...meta
 } = {}) {
   if (!session || !Array.isArray(args) || !args.length) return 0;
   return withNamedLock('browser-draft', safeSessionKey(session), () => {
   const op = String(args[0] || '').trim();
   const current = readDraft(session, { root });
+  if (isRecord(tokenValues)) current.token_values = { ...current.token_values, ...tokenValues };
+  const stepsBefore = current.steps.length;
   if (op === 'close') {
     if (current.write_ops > 0 || current.steps.some((item) => isRecord(item) && Object.hasOwn(item, 'assertion'))) {
       current.refs = {};
@@ -314,6 +354,7 @@ export function recordRawStep(session, args, {
       if (!current.start_url || (current.steps.length === 0 && current.start_url_inherited)) {
         current.start_url = url;
         current.start_url_inherited = false;
+        current.start_url_explicit = true;
       } else {
         current.steps.push({ action: 'goto', url });
       }
@@ -364,9 +405,14 @@ export function recordRawStep(session, args, {
   }
 
   if (changed) {
+    for (let index = stepsBefore; index < current.steps.length; index += 1) {
+      current.steps[index] = templatizeStep(current.steps[index], current.token_values);
+    }
     if (!['open', 'navigate', 'goto'].includes(op) && current.steps.length > 0) current.start_url_inherited = false;
     if (isWriteOperation(op, args, found)) current.write_ops += 1;
+    current.env_failures = 0;
     current.blocker = null;
+    supersedeFailedAsserts(current);
     current.actions = current.steps;
     current.step_count = current.steps.length;
     applyMeta(current, meta);
@@ -440,10 +486,56 @@ export function resetAfterSubmit(session, { consumedSteps = null, nextStartUrl =
       write_ops: remainingWrites,
       ...(clearLoginDraft ? { login_draft: null } : {}),
       blocker: null,
+      start_url_explicit: false,
       updated_at: new Date().toISOString(),
     });
     saveDraft(session, current, root);
     return current;
+  }, root);
+}
+
+// Keep one set of builtin values per draft so a name typed with {{random}} matches later asserts and searches.
+export function ensureBuiltins(session, create, { root = workspace() } = {}) {
+  if (!session) return null;
+  return withNamedLock('browser-draft', safeSessionKey(session), () => {
+    const current = readDraft(session, { root });
+    if (!current.builtins) {
+      current.builtins = create();
+      saveDraft(session, current, root);
+    }
+    return current.builtins;
+  }, root);
+}
+
+// Append one staged case to the continuous data chain that later cases replay as their prerequisite stages.
+export function extendChain(session, stage, { root = workspace() } = {}) {
+  if (!session || !isRecord(stage)) return [];
+  return withNamedLock('browser-draft', safeSessionKey(session), () => {
+    const current = readDraft(session, { root });
+    current.chain = [...current.chain, stage];
+    saveDraft(session, current, root);
+    return current.chain;
+  }, root);
+}
+
+// End the data chain and mint fresh builtin values for the next piece of test data.
+export function endChain(session, { root = workspace() } = {}) {
+  if (!session) return;
+  withNamedLock('browser-draft', safeSessionKey(session), () => {
+    const current = readDraft(session, { root });
+    Object.assign(current, { chain: [], builtins: null, token_values: {} });
+    saveDraft(session, current, root);
+  }, root);
+}
+
+// Count consecutive unresponsive-browser failures; any recorded step resets the streak.
+export function noteEnvFailure(session, { root = workspace() } = {}) {
+  if (!session) return 0;
+  return withNamedLock('browser-draft', safeSessionKey(session), () => {
+    const current = readDraft(session, { root });
+    current.env_failures += 1;
+    saveDraft(session, current, root);
+    return current.env_failures;
   }, root);
 }
 

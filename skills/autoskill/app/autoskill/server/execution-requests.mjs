@@ -14,19 +14,21 @@ import * as taskState from '../task-state.mjs';
 import { JSONResponse } from './http.mjs';
 import * as jobs from './jobs.mjs';
 
-function syncPrepare(projectId, options = {}) {
-  const chosenEngine = runner.replayEngine(options.engine || 'playwright');
-  const [frozen, manifest] = executionInputs.freeze(projectId, options.case_ids ?? null, chosenEngine, {
+// Same call shape as runner.prepare: the execution-request kernel passes (projectId, caseIds, engine, options).
+// The old (projectId, options) shape read `.engine` off the case list, so run.start without case_ids crashed.
+function syncPrepare(projectId, caseIds = null, engine = 'playwright', options = {}) {
+  const chosenEngine = runner.replayEngine(engine || 'playwright');
+  const [frozen, manifest] = executionInputs.freeze(projectId, caseIds ?? null, chosenEngine, {
     inputs: options.inputs ?? null,
-    environmentId: options.environment_id ?? null,
-    accountId: options.account_id ?? null,
-    strictVariables: options.strict_variables ?? true,
-    useActiveContext: options.use_active_context ?? false,
+    environmentId: options.environmentId ?? null,
+    accountId: options.accountId ?? null,
+    strictVariables: options.strictVariables ?? true,
+    useActiveContext: options.useActiveContext ?? false,
   });
   const chosen = manifest.selected;
-  const identity = (options.session_id === null || options.session_id === undefined ? taskContext.sessionId() : options.session_id) || '';
+  const identity = (options.sessionId === null || options.sessionId === undefined ? taskContext.sessionId() : options.sessionId) || '';
   const selectedPlan = taskContext.withSession(identity || null, () => (
-    options.plan_path ? runner.planFolder(options.plan_path) : paths.caseSkill()
+    options.planPath ? runner.planFolder(options.planPath) : paths.caseSkill()
   ));
   const env = manifest.environment ?? {};
   const acc = manifest.account ?? {};
@@ -36,17 +38,17 @@ function syncPrepare(projectId, options = {}) {
   const lockKey = sessions.accountLockKey({ platformId, environmentId: envId, accountId: resolvedAccountId });
   const prepared = {
     id: database.newId('run'),
-    batch_id: options.batch_id ?? null,
+    batch_id: options.batchId ?? null,
     project_id: projectId,
     engine: chosenEngine,
     trigger: options.trigger ?? 'manual',
-    task_id: options.task_id ?? null,
+    task_id: options.taskId ?? null,
     status: 'Queued',
     case_ids: chosen,
     total: chosen.length,
     created_at: database.now(),
     headed: Number(options.headed === null || options.headed === undefined ? defaultHeaded() : Boolean(options.headed)),
-    force_login: Number(Boolean(options.force_login)),
+    force_login: Number(Boolean(options.forceLogin)),
     session_id: identity,
     family: 'replay',
     plan_path: selectedPlan,

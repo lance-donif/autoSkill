@@ -77,7 +77,10 @@ export function stage(projectId, cases, auth, source, { candidateId = null, cand
       return existing;
     }
     const current = Object.fromEntries(projects.cases(projectId, { activeOnly: false, root }).map((c) => [c.id, c]));
-    const catalog = { ...current, ...Object.fromEntries(cases.map((c) => [c.id, c])) };
+    const stagedMap = Object.fromEntries(
+      listPendingStaged(projectId, root).flatMap((t) => (t.cases || []).map((c) => [c.id, c])),
+    );
+    const catalog = { ...current, ...stagedMap, ...Object.fromEntries(cases.map((c) => [c.id, c])) };
     const expectedHashes = Object.fromEntries(
       executionInputs.buildPlan(cases.map((c) => c.id), catalog)
         .map(([cid]) => [cid, Object.hasOwn(current, cid) ? executionInputs.contentHash(current[cid]) : null]),
@@ -325,6 +328,7 @@ export function pendingCompletions(rootDir = workspace()) {
   const pending = [];
   const nowSec = performance.now() / 1000;
   for (const task of listCandidateTasks(rootDir)) {
+    if (task.superseded_by) continue;
     for (const batch of task.batches ?? []) {
       if (batch.publication?.complete || !batch.run_ids?.length) continue;
       const runs = batch.run_ids.map((id) => one('SELECT * FROM runs WHERE id = ?', [id], rootDir));
@@ -367,7 +371,7 @@ export async function bindRun(run, { candidateId = null, planCase = null, sync =
 export async function queue(candidateId, {
   caseIds = null, engine = 'playwright', inputs = null, apiOnly = false, repetitions = 1,
   planCase = null, start = true, headed = null, sessionId = null, planPath = null,
-  runner = null, jobs = null, planMod = null, root = workspace(),
+  trigger = 'candidate', runner = null, jobs = null, planMod = null, root = workspace(),
 } = {}) {
   const runnerMod = runner ?? await import('./runner.mjs');
   const initialTask = read(candidateId, root);
@@ -419,7 +423,7 @@ export async function queue(candidateId, {
       for (let r = 0; r < repetitions; r += 1) {
         const run = await withWorkspace(root, () => runnerMod.prepare(taskSnapshot.project_id, job.ready, engine, {
           candidateCases: taskSnapshot.cases, candidateAuth: taskSnapshot.auth, apiOnly: job.kind === 'api',
-          inputs, forceLogin: true, headed, sessionId, planPath,
+          inputs, forceLogin: true, headed, sessionId, planPath, trigger,
         }));
         prepared.push(run);
       }
@@ -458,6 +462,227 @@ export async function queue(candidateId, {
     run_id: prepared.length ? batch.run_ids[0] : null, run_ids: batch.run_ids,
     worker_status: workerStatus, ...batch.publication, publication: batch.publication,
     note: '候选已保留；只有实际业务验证通过且依赖完整的用例才会进入可复用库',
+  };
+}
+
+function candidateRunMeta(task, caseId, root) {
+  const batches = Array.isArray(task.batches) ? task.batches : [];
+  const batch = batches.length ? batches[batches.length - 1] : null;
+  const pub = batch?.publication || null;
+  const runIds = Array.isArray(batch?.run_ids) ? batch.run_ids : [];
+  const lastRunId = runIds.length ? runIds[runIds.length - 1] : null;
+  const lastRun = lastRunId ? one('SELECT status, reason, started_at FROM runs WHERE id = ?', [lastRunId], root) : null;
+  const lastResult = lastRunId
+    ? one('SELECT status, reason, started_at FROM results WHERE run_id = ? AND case_id = ? ORDER BY id DESC LIMIT 1', [lastRunId, caseId], root)
+    : null;
+  const unpublishedReason = String(pub?.unpublished?.[caseId] || lastResult?.reason || lastRun?.reason || '').trim();
+  const isRunning = (pub && pub.complete === false) || ['Queued', 'Running'].includes(lastRun?.status);
+  const isBlocked = lastResult?.status === 'Blocked' || lastRun?.status === 'Blocked';
+  const isFailed = lastResult?.status === 'Fail' || lastRun?.status === 'Fail' || Boolean(unpublishedReason);
+  const candidateStatus = isRunning ? 'pending' : (isBlocked ? 'blocked' : (isFailed ? 'failed' : 'pending'));
+  return {
+    candidate_status: candidateStatus,
+    unpublished_reason: unpublishedReason,
+    last_run_id: lastRunId,
+    last_run_at: lastResult?.started_at || lastRun?.started_at || null,
+    last_status: lastResult?.status || lastRun?.status || null,
+    published_in_batch: Array.isArray(pub?.published_ids) && pub.published_ids.includes(caseId),
+  };
+}
+
+function isLoginCandidate(task, caseObj) {
+  const authKey = caseObj?.kind === 'api' ? 'api_case' : 'ui_case';
+  return Boolean(task?.auth?.[authKey] && task.auth[authKey] === caseObj?.id);
+}
+
+function projectMetaLookup(root) {
+  const activeIds = new Map();
+  const names = new Map();
+  const publishedLogin = new Map();
+  return (projectId) => {
+    if (!activeIds.has(projectId)) {
+      const row = one('SELECT id, name FROM projects WHERE id = ?', [projectId], root);
+      if (!row) {
+        activeIds.set(projectId, null);
+        names.set(projectId, projectId);
+        publishedLogin.set(projectId, { ui: false, api: false });
+      } else {
+        const active = new Set(projects.cases(projectId, { root }).map((c) => c.id));
+        const auth = projects.auth(projectId, root);
+        activeIds.set(projectId, active);
+        names.set(projectId, row.name || projectId);
+        publishedLogin.set(projectId, {
+          ui: Boolean(auth?.ui_case && active.has(auth.ui_case)),
+          api: Boolean(auth?.api_case && active.has(auth.api_case)),
+        });
+      }
+    }
+    return { active: activeIds.get(projectId), name: names.get(projectId), pubLogin: publishedLogin.get(projectId) };
+  };
+}
+
+function candidateRowState(meta) {
+  if (meta.candidate_status === 'pending') return { lifecycle: 'active', outcome: 'not_run', current: true };
+  return { lifecycle: 'settled', outcome: meta.candidate_status === 'blocked' ? 'blocked' : 'fail', current: true };
+}
+
+// Find the newest active staged login candidate for a project and kind.
+export function findStagedLogin(projectId, kind = 'ui', rootDir = workspace()) {
+  const authKey = kind === 'api' ? 'api_case' : 'ui_case';
+  const tasks = listCandidateTasks(rootDir)
+    .filter((t) => !t.superseded_by && t.project_id === projectId && t.auth?.[authKey])
+    .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+  for (const task of tasks) {
+    const loginId = task.auth[authKey];
+    const found = (task.cases || []).find((c) => c.id === loginId && (c.kind || 'ui') === kind);
+    if (found) return { task, candidate_id: task.id, case_id: found.id, case_obj: found };
+  }
+  return null;
+}
+
+// List unverified staged tasks for a project ordered oldest to newest.
+export function listPendingStaged(projectId, rootDir = workspace()) {
+  return listCandidateTasks(rootDir)
+    .filter((t) => t.project_id === projectId && !t.superseded_by && (!Array.isArray(t.batches) || t.batches.length === 0))
+    .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')));
+}
+
+// Every case still held by the project's live candidate tasks: staged, verifying, failed or blocked.
+export function projectCandidateCases(projectId, rootDir = workspace()) {
+  return listCandidateTasks(rootDir)
+    .filter((t) => t.project_id === projectId && !t.superseded_by)
+    .flatMap((t) => (Array.isArray(t.cases) ? t.cases : []));
+}
+
+const MAX_VERIFY_BATCHES = 3;
+
+// Find a verification worth rejoining: runs still in flight, or cases the environment blocked that deserve another try.
+export function resumable(projectId, { root = workspace() } = {}) {
+  const active = new Set(projects.cases(projectId, { root }).map((c) => c.id));
+  const tasks = listCandidateTasks(root)
+    .filter((t) => t.project_id === projectId && !t.superseded_by && Array.isArray(t.batches) && t.batches.length > 0)
+    .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+  for (const task of tasks) {
+    const runIds = Array.isArray(task.batches.at(-1).run_ids) ? task.batches.at(-1).run_ids : [];
+    const inFlight = runIds.some((id) => ['Queued', 'Running'].includes(one('SELECT status FROM runs WHERE id = ?', [id], root)?.status));
+    if (inFlight) return { task, run_ids: runIds, retry_ids: [] };
+    if (task.batches.length >= MAX_VERIFY_BATCHES) continue;
+    const retryIds = task.cases
+      .filter((c) => !active.has(c.id) && candidateRunMeta(task, c.id, root).candidate_status === 'blocked')
+      .map((c) => c.id);
+    if (retryIds.length) return { task, run_ids: [], retry_ids: retryIds };
+  }
+  return null;
+}
+
+function rewriteLoginDeps(caseObj, rewrites) {
+  if (!rewrites.size) return caseObj;
+  const next = structuredClone(caseObj);
+  const mapList = (arr) => [...new Set(arr.map((id) => rewrites.get(id) ?? id))];
+  if (Array.isArray(next.depends_on)) next.depends_on = mapList(next.depends_on);
+  if (Array.isArray(next.extensions?.depends_on)) next.extensions.depends_on = mapList(next.extensions.depends_on);
+  return next;
+}
+
+// Consolidate all unverified staged candidate tasks into one batch for single-shot verification.
+export function mergePending(projectId, { root = workspace() } = {}) {
+  return withProjectLock(projectId, () => {
+    const pending = listPendingStaged(projectId, root);
+    if (!pending.length) return null;
+    const casesMap = new Map();
+    const mergedAuth = { ...projects.auth(projectId, root) };
+    const loginByKind = {};
+    const rewrites = new Map();
+    for (const task of pending) {
+      for (const rawCase of Array.isArray(task.cases) ? task.cases : []) {
+        const cKind = rawCase.kind || 'ui';
+        if (isLoginCandidate(task, rawCase)) {
+          const prevId = loginByKind[cKind];
+          if (prevId && prevId !== rawCase.id) {
+            casesMap.delete(prevId);
+            rewrites.set(prevId, rawCase.id);
+          }
+          loginByKind[cKind] = rawCase.id;
+          mergedAuth[cKind === 'api' ? 'api_case' : 'ui_case'] = rawCase.id;
+        }
+        casesMap.set(rawCase.id, rewriteLoginDeps(rawCase, rewrites));
+      }
+    }
+    const mergedCases = [...casesMap.values()];
+    if (!mergedCases.length) return null;
+    const source = { kind: 'verify_pending', submission_id: randomUUID().replaceAll('-', ''), merged_ids: pending.map((t) => t.id) };
+    const mergedTask = stage(projectId, mergedCases, mergedAuth, source, { root });
+    for (const task of pending) {
+      executionInputs.writeJson(candidateFile(task.id, root), { ...task, superseded_by: mergedTask.id });
+    }
+    return mergedTask;
+  }, root);
+}
+
+// List the latest unpublished candidate cases per (project_id, case_id).
+export function listUnpublished({ projectIds = null, kind = null, root = workspace() } = {}) {
+  const filterProjects = Array.isArray(projectIds) && projectIds.length ? new Set(projectIds) : null;
+  const tasks = listCandidateTasks(root)
+    .filter((t) => !t.superseded_by)
+    .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+  const lookup = projectMetaLookup(root);
+  const seen = new Set();
+  const seenLogin = new Set();
+  const items = [];
+  for (const task of tasks) {
+    const pid = task?.project_id;
+    if (!pid || (filterProjects && !filterProjects.has(pid))) continue;
+    const { active, name, pubLogin } = lookup(pid);
+    if (!active) continue;
+    for (const c of Array.isArray(task.cases) ? task.cases : []) {
+      const cKind = c.kind || 'ui';
+      if (isLoginCandidate(task, c)) {
+        if (pubLogin[cKind] || seenLogin.has(`${pid}\0${cKind}`)) continue;
+        seenLogin.add(`${pid}\0${cKind}`);
+      }
+      const key = `${pid}\0${c.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (active.has(c.id)) continue;
+      if (kind && cKind !== kind) continue;
+      const meta = candidateRunMeta(task, c.id, root);
+      if (meta.published_in_batch) continue;
+      items.push({
+        project_id: pid,
+        project_name: name,
+        case_id: c.id,
+        kind: cKind,
+        title: c.title || c.id,
+        module: c.module || '',
+        priority: c.priority || 'P1',
+        category: c.extensions?.category || '',
+        replayable: 0,
+        depends_on: JSON.stringify(projects.dependsOn(c)),
+        created_at: task.created_at || null,
+        is_candidate: true,
+        candidate_id: task.id,
+        candidate_status: meta.candidate_status,
+        unpublished_reason: meta.unpublished_reason,
+        last_run_id: meta.last_run_id,
+        last_run_at: meta.last_run_at,
+        last_status: meta.last_status,
+        state: candidateRowState(meta),
+      });
+    }
+  }
+  return items;
+}
+
+// Read one staged candidate case definition with its latest verification status.
+export function getCandidateCase(candidateId, caseId, { root = workspace() } = {}) {
+  const task = read(candidateId, root);
+  const found = (task.cases ?? []).find((c) => c.id === caseId);
+  if (!found) throw new Error('候选用例不存在');
+  return {
+    project_id: task.project_id,
+    candidate_id: task.id,
+    case_obj: found,
+    ...candidateRunMeta(task, caseId, root),
   };
 }
 

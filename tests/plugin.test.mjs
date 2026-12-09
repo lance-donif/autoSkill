@@ -9,6 +9,8 @@ import { join } from 'node:path';
 import vm from 'node:vm';
 import { pathToFileURL } from 'node:url';
 import { bundledSkills, registerSkills, runtimeSpec, runtimeContext, proxyEnvironment, findSkillDir, PACKAGE_ROOT, SKILL_DIR } from '../plugin/index.mjs';
+import { toolDefinitions } from '../plugin/host-tools.mjs';
+import * as browserConfig from '../skills/autoskill/app/autoskill/browser-config.mjs';
 
 test('registers autoSkill and case-writing rules with independent resource bases', async () => {
   const skills = await bundledSkills();
@@ -114,7 +116,7 @@ test('host guidance accompanies the entry skill without rewriting a user case sk
     assert.ok(entry.indexOf('先调用 DSH 原生 subagent') < entry.indexOf('运行测试。'));
     assert.match(skills[0].content, /不要为 autoSkill 自动创建宿主待办/);
     assert.match(skills[0].content, /不调用 todo_write 展示测试计划/);
-    assert.match(skills[0].content, /test_report.status 为 ready/);
+    assert.match(skills[0].content, /report.build 返回 status 为 complete/);
     assert.match(skills[0].content, /present 工具/);
     assert.equal(skills[1].name, 'test-cases');
     assert.equal(skills[1].resourceBase.path, join(skill, 'references', 'test-cases'));
@@ -131,14 +133,9 @@ test('portable and registered skills retain project coverage, continuation and h
   const [registered] = await bundledSkills(SKILL_DIR, spec);
   for (const content of [portable, registered.content]) {
     const workflow = content.slice(content.indexOf('## 主工作流'), content.indexOf('## 登录：'));
-    assert.match(workflow, /入口 → 子页 → 功能 → 用例/);
-    assert.match(workflow, /正常、异常、状态变化，以及有明确规则的有效／无效等价类和边界/);
-    assert.match(workflow, /plan write/);
+    assert.match(workflow, /正常与异常分支/);
     assert.match(workflow, /继续不依赖该失败的功能/);
-    assert.match(workflow, /未执行、需重验或证据缺口/);
-    assert.match(workflow, /有可继续的项目就返回实测/);
-    assert.match(workflow, /不得用旧报告、局部通过或零用例报告代替全项目验收/);
-    assert.match(workflow, /ready.*只表示报告文件就绪，不代表项目测试完成/);
+    assert.match(workflow, /交付已有成果并如实说明/);
     assert.match(workflow, /case submit.*--wait/);
   }
   const token = runtimeContext(spec);
@@ -305,4 +302,108 @@ test('bundledSkills emit DSH boolean invocation flags and registerSkills rolls b
   };
   assert.throws(() => registerSkills(ctx, [{ name: 'first' }, { name: 'bad' }]), /boom/);
   assert.deepEqual(active, []);
+});
+
+test('main SKILL.md and host-tools enforce planless direct test workflow with unique login and report.build', async () => {
+  const mainSkill = await readFile(join(SKILL_DIR, 'SKILL.md'), 'utf8');
+  const hostToolsSrc = await readFile(join(PACKAGE_ROOT, 'plugin', 'host-tools.mjs'), 'utf8');
+  assert.match(mainSkill, /无需先写计划/);
+  assert.match(mainSkill, /as_login:true/);
+  assert.match(mainSkill, /operation:"report\.build"/);
+  assert.equal(mainSkill.includes('plan.write'), false, 'main SKILL.md must not instruct AI to call plan.write');
+  assert.match(hostToolsSrc, /"operation":"report\.build"/);
+  assert.equal(hostToolsSrc.includes('必须调 autoskill_task(operation="plan.write")'), false);
+});
+
+test('autoskill_task exposes shallow payload schema, inline fix_example on validation_error, and step templates', () => {
+  const defs = toolDefinitions({ read: async () => ({}), task: async () => ({}), browser: async () => ({}) });
+  const taskTool = defs.find((d) => d.name === 'autoskill_task');
+  assert.ok(taskTool);
+  assert.equal(taskTool.parameters.properties.payload.properties.plan, undefined, 'legacy plan fields are no longer advertised to the model');
+  assert.ok(taskTool.parameters.properties.payload.properties.expected);
+  assert.match(taskTool.parameters.properties.payload.properties.project_id.description, /dsh-*/);
+  assert.match(taskTool.parameters.properties.request_id.description, /request_id|p2/);
+
+  const errRendered = taskTool.output.render(
+    { operation: 'case.submit' },
+    { version: 1, request_state: 'failed', operation: 'case.submit', identity: {}, error: { code: 'validation_error', message: 'bad' } },
+  );
+  assert.match(errRendered[0].text, /[最小合法示例]/);
+  assert.match(errRendered[0].text, /"operation":"case\.submit"/);
+  assert.match(errRendered[0].text, /按报错修正后直接重试/);
+
+  const deferredRendered = taskTool.output.render(
+    { operation: 'case.submit' },
+    { version: 1, operation: 'case.submit', request_id: 's0', request_state: 'completed', identity: {}, data: { status: 'staged', deferred_verify: true, published_ids: [] } },
+  );
+  assert.equal(deferredRendered[0].text.includes('[未入库告警]'), false, 'deferred staging must not trigger failure warning');
+
+  const unpubRendered = taskTool.output.render(
+    { operation: 'case.submit' },
+    {
+      version: 1,
+      operation: 'case.submit',
+      request_id: 's1',
+      request_state: 'completed',
+      identity: {},
+      data: {
+        status: 'complete',
+        published_ids: [],
+        runs: [{ status: 'Blocked', failed_cases: [{ status: 'Blocked', reason: '找不到随包浏览器' }] }],
+      },
+    },
+  );
+  assert.match(unpubRendered[0].text, /\[未入库告警\]/);
+  assert.match(unpubRendered[0].text, /找不到随包浏览器/);
+
+  const zeroRendered = taskTool.output.render(
+    { operation: 'binding.select' },
+    { version: 1, request_state: 'settled', operation: 'binding.select', identity: { project_id: 'demo' },
+      _step_status: { project_id: 'demo', design_cases: 0, published_cases: 0, staged_cases: 0, unverified_writes: 0 } },
+  );
+  assert.match(zeroRendered[0].text, /暂存:0条/);
+  assert.match(zeroRendered[0].text, /report\.build/);
+
+  const stagedRendered = taskTool.output.render(
+    { operation: 'case.submit' },
+    { version: 1, request_state: 'completed', operation: 'case.submit', identity: { project_id: 'demo' },
+      data: { status: 'staged', deferred_verify: true, published_ids: [],
+        step_status: { project_id: 'demo', design_cases: 0, published_cases: 0, staged_cases: 2, unverified_writes: 0, gate: 'PENDING_VERIFY', can_stop: false } } },
+  );
+  assert.match(stagedRendered[0].text, /暂存:2条/);
+  assert.match(stagedRendered[0].text, /operation="report\.build"/);
+
+  const writeRendered = taskTool.output.render(
+    { operation: 'binding.select' },
+    { version: 1, request_state: 'settled', operation: 'binding.select', identity: { project_id: 'demo' },
+      _step_status: { project_id: 'demo', design_cases: 0, published_cases: 0, staged_cases: 0, unverified_writes: 2 } },
+  );
+  assert.match(writeRendered[0].text, /"operation":"case.submit"/);
+});
+
+test('browserConfig.chrome falls back to systemChrome when bundled Chrome is absent unless bundled=true', () => {
+  const ws = mkdtempSync(join(tmpdir(), 'autoskill-chrome-fallback-'));
+  mkdirSync(join(ws, '.local'), { recursive: true });
+  writeFileSync(join(ws, '.local', 'settings.json'), JSON.stringify({ browser: 'bundled' }));
+  const oldChromium = process.env.AUTOSKILL_CHROMIUM;
+  const oldBrowser = process.env.AUTOSKILL_BROWSER;
+  try {
+    delete process.env.AUTOSKILL_CHROMIUM;
+    delete process.env.AUTOSKILL_BROWSER;
+    const bundledOnly = browserConfig.chrome({ bundled: true, root: ws });
+    const using = browserConfig.chrome({ root: ws });
+    const sys = browserConfig.systemChrome();
+    if (!existsSync(browserConfig.bundledChromePath())) {
+      assert.equal(bundledOnly, null);
+      assert.equal(using, sys);
+    } else {
+      assert.equal(using, bundledOnly);
+    }
+  } finally {
+    if (oldChromium === undefined) delete process.env.AUTOSKILL_CHROMIUM;
+    else process.env.AUTOSKILL_CHROMIUM = oldChromium;
+    if (oldBrowser === undefined) delete process.env.AUTOSKILL_BROWSER;
+    else process.env.AUTOSKILL_BROWSER = oldBrowser;
+    rmSync(ws, { recursive: true, force: true });
+  }
 });

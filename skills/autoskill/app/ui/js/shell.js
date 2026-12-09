@@ -67,6 +67,41 @@ function projectText(s) {
   return names.length === 1 ? names[0] : `${names[0]} 等 ${names.length} 个项目`;
 }
 
+const COMPACTION_TIERS = [['128k', '128K'], ['256k', '256K'], ['1m', '1M']];
+
+function compactionNote(setting, live) {
+  if (!setting.enabled) return '模型每步都在压缩上下文时打开';
+  if (live?.enabled !== true || live.tier !== setting.tier) return '等待 DSH 应用（仅在 DSH 内生效）';
+  return live.ok ? '已在 DSH 生效' : '未生效：' + (live.reason ?? '原因未知');
+}
+
+/** DSH compaction switch and its context-window tier; the DSH plugin applies the saved choice within a few seconds. */
+async function compactionRows(host, toggle, row) {
+  let saved = await api('/settings');
+  const draw = () => {
+    const setting = saved.dsh_compaction ?? { enabled: false, tier: '128k' };
+    const save = async (next) => {
+      saved = await api('/settings', { method: 'PUT', body: { dsh_compaction: next, expected_data_id: preferenceDataId() } });
+      draw();
+      setTimeout(async () => {
+        if (!host.isConnected) return;
+        try { saved = await api('/settings'); draw(); } catch { /* the note keeps its last known state */ }
+      }, 6000);
+      return saved;
+    };
+    const tiers = h('div', { class: 'seg', role: 'group', 'aria-label': '模型上下文' }, COMPACTION_TIERS.map(([value, label]) => {
+      const button = h('button', { type: 'button', 'aria-pressed': String(setting.tier === value), disabled: !setting.enabled }, label);
+      button.addEventListener('click', () => attempt(() => save({ enabled: true, tier: value }), button));
+      return button;
+    }));
+    host.replaceChildren(
+      row('DSH 压缩优化', compactionNote(setting, saved.dsh_compaction_state),
+        toggle('DSH 压缩优化', setting.enabled, (on) => save({ enabled: on, tier: setting.tier }))),
+      row('模型上下文', '按所用模型的上下文窗口选档', tiers));
+  };
+  draw();
+}
+
 /** One place for how cases are replayed: visible window and browser. */
 export function runSettings() {
   const trigger = h('button', { class: 'btn sm', title: '回放设置' }, icon('sliders'), '回放设置');
@@ -92,6 +127,9 @@ export function runSettings() {
           state.status = { ...state.status, browser: saved.browser };
           return saved;
         })));
+    const compaction = h('div', {});
+    menu.append(compaction);
+    compactionRows(compaction, toggle, row).catch(() => compaction.remove());
   }, true);
 }
 

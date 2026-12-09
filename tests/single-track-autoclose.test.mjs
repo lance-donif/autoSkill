@@ -1216,7 +1216,7 @@ test('9. plaintext API credentials publish & edit cleanly, HAR compile preserves
   assert.equal(recordedAssert.stable_for_seconds, 0.05);
 });
 
-test('10. E2E hard gates: unbound open auto-binds project, blocks unplanned writes >4, native plan.write unlocks, recovers wrong project_id (dsh-xxx), and auto-closes browser on VERIFIED', async (t) => {
+test('10. E2E planless flow: unbound open auto-binds project, allows writes without plan_required, stages on case.submit, verifies once on report.build with empty #/runs, and auto-closes browser', async (t) => {
   const { workspace, origin, siteOrigin } = await setupHarness(t);
   const hostSession = 'dsh-sc10-unbound';
   const service = new HostService({ workspace, origin }, { runtimeContext: 'rt-ctx-sc10' });
@@ -1228,77 +1228,48 @@ test('10. E2E hard gates: unbound open auto-binds project, blocks unplanned writ
   const openVal = await tools.autoskill_browser.execute({ args: ['open', `${siteOrigin}/dsh-unbound`] }, execCtx());
   const openText = tools.autoskill_browser.output.render({ args: ['open', `${siteOrigin}/dsh-unbound`] }, openVal)[0].text;
   assert.match(openText, /\[步骤状态\] 项目:/);
-  assert.match(openText, /Excel计划:0条/);
+  assert.match(openText, /暂存:0条/);
 
   await tools.autoskill_browser.execute({ args: ['snapshot', '-i'] }, execCtx());
 
-  // 4 writes allowed (for login/setup), 5th write WITHOUT Excel plan MUST be hard-blocked!
-  for (let i = 1; i <= 4; i += 1) {
+  // 5 writes WITHOUT plan.write must succeed (no plan_required gate blocking execution!)
+  for (let i = 1; i <= 5; i += 1) {
     await tools.autoskill_browser.execute({ args: ['fill', '@e1', `setup_${i}`] }, execCtx());
   }
-  await assert.rejects(
-    () => tools.autoskill_browser.execute({ args: ['fill', '@e1', 'unplanned_5'] }, execCtx()),
-    /前置硬门禁拦截.*plan\.write/,
-  );
-
-  // Unlock via native autoskill_task(operation="plan.write") without touching CLI/PowerShell
-  const planRes = await tools.autoskill_task.execute({
-    operation: 'plan.write',
-    request_id: 'req-native-plan-10',
-    payload: {
-      features: [
-        {
-          id: 'F01',
-          module: '智能体管理',
-          name: '创建智能体',
-          kind: 'action',
-          controls: ['用户名', '密码', '提交', '同意协议'],
-          scenarios: [
-            { id: 'F01-S1', type: 'normal', name: '正常创建并验证' },
-            { id: 'F01-S2', type: 'invalid', name: '必填项校验' },
-          ],
-        },
-      ],
-      cases: [
-        {
-          id: 'TC-001',
-          feature_id: 'F01',
-          scenario_id: 'F01-S1',
-          covers: ['F01-S1', 'F01-S2'],
-          module: '智能体管理',
-          title: '创建智能体端到端闭环',
-          priority: 'P0',
-          preconditions: '已进入管理页',
-          steps: '1. 填写用户名\n2. 点击提交',
-          expected: '提示操作已成功保存',
-        },
-      ],
-      out_of_scope: [{ target: '瞬态按钮', reason: '页面内部临时调试控件' }],
-    },
-  }, execCtx());
-  assert.equal(planRes.request_state, 'completed', JSON.stringify(planRes));
-  assert.equal(planRes.data.cases, 1);
-
-  // Now 5th write is unlocked!
-  await tools.autoskill_browser.execute({ args: ['fill', '@e1', 'mock_planned_user'] }, execCtx());
   await tools.autoskill_browser.execute({ args: ['click', '@e4'] }, execCtx());
   await tools.autoskill_browser.execute({ args: ['assert', 'contains', '@e8', '操作已成功保存'] }, execCtx());
 
-  // Submit with hallucinated project_id ("dsh-24ff0ef7...") -> auto-recovers real bound project, publishes to library, and auto-closes browser!
+  // case.submit with wrong project_id ("dsh-24ff0ef7...") auto-recovers real bound project and stages without immediate run
   const subRes = await tools.autoskill_task.execute({
     operation: 'case.submit',
     request_id: 'req-sub-10',
     payload: {
       project_id: 'dsh-24ff0ef7c9dc85520feec645d1124',
       title: '创建智能体端到端闭环',
-      plan: 'TC-001',
       no_login: true,
-      wait_seconds: 15,
     },
   }, execCtx());
   assert.equal(subRes.request_state, 'completed');
-  assert.deepEqual(subRes.data.published_ids, ['TC-UI-001']);
-  assert.equal(subRes.data.step_status.gate, 'VERIFIED');
-  assert.equal(subRes.data.step_status.browser_auto_closed, true);
-  assert.equal(subRes.data.step_status.browser_open, false);
+  assert.equal(subRes.data.status, 'staged');
+  assert.equal(subRes.data.deferred_verify, true);
+  assert.deepEqual(subRes.data.run_ids, []);
+
+  // Finalize with report.build -> runs single candidate verification, publishes TC-UI-001, builds 3 deliverables, keeps #/runs empty, and closes browser!
+  const reportRes = await tools.autoskill_task.execute({
+    operation: 'report.build',
+    request_id: 'req-report-10',
+    payload: {},
+  }, execCtx());
+  assert.equal(reportRes.request_state, 'completed', JSON.stringify(reportRes));
+  assert.deepEqual(reportRes.data.verification.published_ids, ['TC-UI-001']);
+  assert.equal(reportRes.data.report.status, 'ready');
+  assert.ok(reportRes.data.delivery?.excel && existsSync(reportRes.data.delivery.excel));
+  assert.ok(reportRes.data.delivery?.markdown && existsSync(reportRes.data.delivery.markdown));
+  assert.ok(reportRes.data.delivery?.bugs && existsSync(reportRes.data.delivery.bugs));
+  assert.equal(reportRes.data.step_status.gate, 'VERIFIED');
+  assert.equal(reportRes.data.step_status.browser_auto_closed, true);
+  assert.equal(reportRes.data.step_status.browser_open, false);
+
+  const runsList = await (await fetch(`${origin}/api/runs`)).json();
+  assert.equal(runsList.total, 0, '#/runs must remain empty for candidate verification');
 });
