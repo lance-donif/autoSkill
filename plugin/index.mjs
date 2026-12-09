@@ -63,11 +63,15 @@ async function readSkill(skillDir, entry, runtime) {
     return val === 'true' ? true : (val === 'false' ? false : undefined);
   };
   const userInvocable = parseBoolFlag('user-invocable');
+  const modelInvocable = parseBoolFlag('model-invocable');
   const disableModelInvocation = parseBoolFlag('disable-model-invocation');
-  const invocation = (userInvocable !== undefined || disableModelInvocation !== undefined)
+  const resolvedModelInvocable = modelInvocable !== undefined
+    ? modelInvocable
+    : (disableModelInvocation !== undefined ? !disableModelInvocation : undefined);
+  const invocation = (userInvocable !== undefined || resolvedModelInvocable !== undefined)
     ? {
-      ...(userInvocable !== undefined ? { userInvocable } : {}),
-      ...(disableModelInvocation !== undefined ? { disableModelInvocation } : {}),
+      userInvocable: userInvocable ?? true,
+      modelInvocable: resolvedModelInvocable ?? true,
     }
     : undefined;
   const id = field('name');
@@ -162,6 +166,31 @@ export function killProcessTree(child, jobHandle = null, win32Mod = null) {
   try { child.kill('SIGKILL'); } catch { /* already exited */ }
 }
 
+function disposeSkills(disposers) {
+  while (disposers.length > 0) {
+    const dispose = disposers.pop();
+    try { if (typeof dispose === 'function') dispose(); } catch { /* ignore */ }
+  }
+}
+
+export function registerSkills(ctx, skills) {
+  const disposers = [];
+  try {
+    for (const skill of skills) {
+      let innerDispose;
+      const effectDispose = ctx.effect(() => {
+        innerDispose = ctx.skills.register(skill);
+        return innerDispose;
+      }, 'autoskill: ' + skill.name);
+      disposers.push(typeof effectDispose === 'function' ? effectDispose : innerDispose);
+    }
+    return disposers;
+  } catch (error) {
+    disposeSkills(disposers);
+    throw error;
+  }
+}
+
 // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: preserved tooling/test harness control flow
 export async function apply(ctx, config = {}) {
   const isHostContext = typeof ctx?.effect === 'function';
@@ -246,6 +275,7 @@ export async function apply(ctx, config = {}) {
     return closed;
   }
 
+  let skillDisposers = [];
   ctx.effect(() => stop, 'autoskill: dashboard process');
   try {
     for (let i = 0; i < 60 && !exited && !lifetime.signal.aborted; i++) {
@@ -259,7 +289,7 @@ export async function apply(ctx, config = {}) {
         const connected = { ...spec, workspace: body.workspace, caseSkill: body.case_skill };
         const skills = await bundledSkills(SKILL_DIR, connected);
         if (lifetime.signal.aborted) return;
-        for (const skill of skills) ctx.effect(() => ctx.skills.register(skill), 'autoskill: ' + skill.name);
+        skillDisposers = registerSkills(ctx, skills);
         const context = runtimeContext(connected);
         attachHostAdapter(ctx, connected, context);
         attachHostBackend(ctx, connected, { runtimeContext: context });
@@ -270,6 +300,7 @@ export async function apply(ctx, config = {}) {
       await delay(250);
     }
   } catch (error) {
+    disposeSkills(skillDisposers);
     emitRuntimeLog(spec.workspace, 'error', 'plugin.start_failed', { err: error?.message ?? String(error) });
     await stop();
     if (isHostContext) {

@@ -366,7 +366,10 @@ test('E2E 2: BUG-08 (YAML quotes & invocation), TOP-03 (engineIdentity cache), T
     assert.ok(loaded);
     assert.equal(loaded.description, 'Quoted description text');
     assert.equal(loaded.invocation?.userInvocable, false);
-    assert.equal(loaded.invocation?.disableModelInvocation, true);
+    assert.equal(loaded.invocation?.modelInvocable, false);
+    assert.equal('disableModelInvocation' in (loaded.invocation || {}), false);
+    const sub = skills.find((s) => s.name === 'test-cases');
+    assert.deepEqual(sub?.invocation, { userInvocable: false, modelInvocable: true });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -496,7 +499,10 @@ test('E2E 4: Wave-2 BUG-15/16/17/18/19/20/21/23/25 real dashboard + DSH E2E veri
   const realBundled = await bundledSkills();
   const subSkill = realBundled.find((sk) => sk.name === 'test-cases');
   assert.ok(subSkill, 'test-cases sub-skill must exist');
+  assert.equal(typeof subSkill.invocation?.userInvocable, 'boolean', 'BUG-21: userInvocable must be boolean');
+  assert.equal(typeof subSkill.invocation?.modelInvocable, 'boolean', 'BUG-21: modelInvocable must be boolean');
   assert.equal(subSkill.invocation?.userInvocable, false, 'BUG-21: test-cases sub-skill must have userInvocable === false');
+  assert.equal(subSkill.invocation?.modelInvocable, true, 'BUG-21: test-cases sub-skill must default modelInvocable === true');
 
   // BUG-17: Project A -> Project B -> Project A switching via open + binding.select updates selection cleanly without revision_conflict or stale project lock
   await tools.autoskill_browser.execute({ args: ['open', `${appA.origin}/login`], headed: false }, execCtx());

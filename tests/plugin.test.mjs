@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import vm from 'node:vm';
 import { pathToFileURL } from 'node:url';
-import { bundledSkills, runtimeSpec, runtimeContext, proxyEnvironment, findSkillDir, PACKAGE_ROOT, SKILL_DIR } from '../plugin/index.mjs';
+import { bundledSkills, registerSkills, runtimeSpec, runtimeContext, proxyEnvironment, findSkillDir, PACKAGE_ROOT, SKILL_DIR } from '../plugin/index.mjs';
 
 test('registers autoSkill and case-writing rules with independent resource bases', async () => {
   const skills = await bundledSkills();
@@ -282,4 +282,27 @@ test('package manifest points at files that exist', async () => {
   const manifest = JSON.parse(await readFile(join(PACKAGE_ROOT, 'package.json'), 'utf8'));
   for (const target of [manifest.main, manifest.exports['./client'], manifest.dsh.bundle.patch]) assert.ok(existsSync(join(PACKAGE_ROOT, target)), target);
   for (const entry of manifest.files) assert.ok(existsSync(join(PACKAGE_ROOT, entry)), entry);
+});
+
+test('bundledSkills emit DSH boolean invocation flags and registerSkills rolls back on partial failure', async () => {
+  const skills = await bundledSkills();
+  for (const skill of skills) {
+    if (skill.invocation === undefined) continue;
+    assert.equal(typeof skill.invocation.userInvocable, 'boolean', skill.name + ': userInvocable must be boolean');
+    assert.equal(typeof skill.invocation.modelInvocable, 'boolean', skill.name + ': modelInvocable must be boolean');
+    assert.equal('disableModelInvocation' in skill.invocation, false, skill.name + ': must not emit disableModelInvocation');
+  }
+  const active = [];
+  const ctx = {
+    effect: (fn) => fn(),
+    skills: {
+      register: (skill) => {
+        if (skill.name === 'bad') throw new Error('boom');
+        active.push(skill.name);
+        return () => { active.splice(active.indexOf(skill.name), 1); };
+      },
+    },
+  };
+  assert.throws(() => registerSkills(ctx, [{ name: 'first' }, { name: 'bad' }]), /boom/);
+  assert.deepEqual(active, []);
 });
