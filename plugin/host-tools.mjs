@@ -23,7 +23,7 @@ function capToolText(raw) {
 function nextActionHint(st, sum, design, published, executed, writes) {
   if (st?.required_next) return st.required_next;
   if (st?.unplanned_route) {
-    return `检测到进入新子页(${st.unplanned_route})：仅针对当前目标功能的纵向子页(配置页/详情页/发布页)，禁止直接退回列表！请先调 ["discover"] 扫全本页控件，再调 autoskill_task(operation="plan.append") 追加本页用例并继续往下测完闭环（严禁横向漫游其他无关一级菜单页面）`;
+    return `检测到进入新子页(${st.unplanned_route})：若属当前目标功能的纵向子页(配置/详情/发布)，先调 ["discover"] 再调 autoskill_task(operation="plan.append") 追加本页用例测完闭环；若仅为跨页创建上游前置数据，启用并 case.submit 后直接回原目标页（严禁横向漫游其他无关一级菜单页面）`;
   }
   if (design === 0) return '先探页(snapshot -c/discover)，随后必须调 autoskill_task(operation="plan.write") 生成14列Excel计划表';
   if (writes > 0) return '执行一条用例就保存一次：加完本条业务断言(["assert",...])后立即调 autoskill_task(operation="case.submit") 保存到用例库，严禁连跑多条后补交';
@@ -173,7 +173,7 @@ export function toolDefinitions(service) {
     presentResult: (args, result) => presentation(args, result),
   }, {
     name: 'autoskill_task',
-    description: '生成或增量追加当次会话14列Excel计划表与冷启验真入库（新 request_id 唯一，重试沿用）：首屏探页后调 {operation:"plan.write",request_id:"p1",payload:{features:[...],cases:[...],out_of_scope:[]}} 生成Excel；进入当前目标功能的纵向子页面（配置页/详情页/发布弹窗）发现新功能时调 {operation:"plan.append",request_id:"p2",payload:{features:[...],cases:[...],out_of_scope:[]}} 增量追加当次会话用例（完整保留已入库绑定，不影响项目库其他历史模块用例，严禁横向漫游无关一级菜单）；必须遵循“执行一条用例就保存一次”确保用例库实时入库：登录成功可立即 {operation:"case.submit",request_id:"s0",payload:{title:"账号登录",as_login:true}} 入库；每执行完 1 条计划用例并断言后，必须立即调 {operation:"case.submit",request_id:"s1",payload:{title:"...",plan:"TC-..."}} 自动冷启回放并保存到用例库（确认 published_ids 非空、用例库条数增加后再执行下一条，严禁连跑多条后批量补交；无需调 CLI qa batch 或 case submit --wait）。',
+    description: '建14列Excel计划表与逐条冷启验真入库（新 request_id 唯一，重试沿用）：探页后调 {operation:"plan.write",request_id:"p1",payload:{features:[{id:"F1",name:"...",kind:"action",scenarios:[{id:"S1",name:"...",type:"正常"},{id:"S2",name:"...",type:"异常"}]}],cases:[{id:"TC-001",module:"...",title:"...",preconditions:"已登录",covers:["S1"],steps:["1. ..."],expected:"1. ..."}],out_of_scope:[]}}；进目标功能纵向子页调 plan.append 增量补齐；登录成功立即调 {operation:"case.submit",request_id:"s0",payload:{title:"账号登录",as_login:true,steps:["1. 输入凭据登录"],expected:"1. 登录成功"}}；每测完1条并断言后立即调 {operation:"case.submit",request_id:"s1",payload:{plan:"TC-001",title:"...",steps:["1. ..."],expected:"1. ..."}} 自动从会话草稿编译定位器并冷启入库（确认 published_ids 非空再测下一条，无需调 CLI qa batch 或 case submit --wait）。',
     parameters: { type: 'object', properties: { operation: { type: 'string', enum: TASK_OPERATIONS }, binding_id: { type: 'string' },
       request_id: { type: 'string' }, payload: { type: 'object', additionalProperties: true } }, required: ['operation', 'request_id'], additionalProperties: false },
     output,

@@ -75,7 +75,7 @@ async function readSkill(skillDir, entry, runtime) {
   // The agent has to know where the entry point is; the skill text itself only says "this folder".
   const where = !entry ? `> 本 Skill 目录：\`${dirname(path)}\`。
 
-` : `> DSH 宿主快通道：日常测试直接调用原生工具 \`autoskill_browser\`、\`autoskill_task\`、\`autoskill_read\`（第 1 步直接调 \`autoskill_browser({ args: ["open", "<目标或登录网址>"] })\` 自动匹配/新建项目并打开页面，紧接 \`["snapshot", "-i"]\` 填表登录，无需查找技能目录、无需读取脚本文件、无需跑 PowerShell CLI；纯文本无视觉模型全程零图片调用，绝不调用任何读图或截图工具）。仅在手工滑块恢复等极少数终端回退场景使用目录 \`${dirname(path)}\` 下的命令行入口。
+` : `> 入口路由：DSH 环境全程直调原生工具 \`autoskill_browser\`、\`autoskill_task\`、\`autoskill_read\`（常规流程勿调终端 CLI）；仅恢复手工登录等场景回退 ` + `\`${dirname(path)}\` 下的命令行入口。
 
 `;
   const token = runtime ? runtimeContext(runtime) : null;

@@ -136,6 +136,7 @@ PY
 | 第 3 波 9 项用户可触发核心 Bug 全真 E2E 回归（`replay/api` `merge_cookies` 新登录 Cookie 覆盖旧录制 Cookie、中文金额/数量单位解析、`formula_equals`/`table_sum_equals` 读取表单 `<input>` 值、`settleFocus` 数组深度比较消除 1.5s 假卡顿、`wait_hidden`/`hidden` 元素卸载容错、`upload` 缺失变量精确归类、`Tabs.sync` 瞬时空 URL 容错、`POST /api/load-tests` `mode=performance` 兼容 `iterations`、Dashboard 用例编辑器支持 `upload`/`dialog`/`not_contains`/`enabled`/`disabled`） | [tests/wave3-user-bugs-e2e.test.mjs`, `tests/wave4-user-bugs-e2e.test.mjs](tests/wave3-user-bugs-e2e.test.mjs) |
 | 静态预览与 CLS/Core Web Vitals 稳定性 | [tests/dashboard-cls-mcp.mjs](tests/dashboard-cls-mcp.mjs) / [tests/dashboard-e2e.test.mjs](tests/dashboard-e2e.test.mjs) |
 | 多需求交付目录迁移与工作簿防误覆盖保护（子目录已存在工作簿时拒覆盖并避让未追踪目录，即使传入 `--overwrite-delivery` 亦不替换旧工作簿） | [tests/plans-delivery.test.mjs](tests/plans-delivery.test.mjs) |
+| DeepSeek V4 (128K) 主 Skill 与 DSH 宿主引导去重瘦身、双宿主路由正交分流及 `plan.write`/`case.submit` 最小合法 JSON 载荷契约 | [skills/autoskill/SKILL.md](skills/autoskill/SKILL.md) / [tests/plugin.test.mjs](tests/plugin.test.mjs) |
 
 ## 未完成任务
 
