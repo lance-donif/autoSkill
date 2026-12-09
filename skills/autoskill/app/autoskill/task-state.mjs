@@ -854,6 +854,17 @@ export function revision(root = workspace()) {
   return revisionSnapshot(root)[0];
 }
 
+export function clearCaches(root = workspace()) {
+  const key = String(root);
+  watched.delete(key);
+  loadedChecks.delete(key);
+  pendingChecks.delete(key);
+  pendingOutcomes.delete(key);
+  checks.clear();
+  outcomes.clear();
+  reportChecks.clear();
+}
+
 export const case_outcome = caseOutcome;
 export const attempt_record = attemptRecord;
 export const run_values = runValues;

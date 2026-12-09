@@ -1,7 +1,7 @@
 // Run history and the run report: what ran, what each case checked, and why something failed.
 import { Component, h as v } from '../../vendor/preact-10.29.1.js';
 import { h, icon, api, deleteSelection, scopeQuery, go, href, route, attempt, toast,
-  fmtTime, fmtDuration, CATEGORY, ENGINE, TRIGGER, refresh, live,
+  fmtTime, fmtDuration, CATEGORY, refresh, live,
   resolveRunScreenshot, setRunScreenshotResolver } from '../core.js';
 import { empty, confirm, menuItem, moreMenu } from '../ui.js';
 import { SectionNav } from '../navigation.js';
@@ -218,7 +218,7 @@ function RunTable({ items, params, update }) {
     v('thead', null, v('tr', null, v('th', { style: 'width:36px' }, v('input', {
       class: 'check', type: 'checkbox', checked: all, disabled: !eligible.length,
       indeterminate: !all && eligible.some((run) => selected.has(run.id)), 'aria-label': '选择本页全部运行', onChange: toggle,
-    })), ['状态', '项目', '结果', '触发', '引擎', '开始时间', '耗时'].map((text) => v('th', { key: text }, text)), v('th', { class: 'actions' }))),
+    })), ['状态', '项目', '结果', '开始时间', '耗时'].map((text) => v('th', { key: text }, text)), v('th', { class: 'actions' }))),
     v('tbody', null, items.map((run) => v(HistoryRow, { key: run.id, run, params, update }))));
 }
 
@@ -273,7 +273,7 @@ function HistoryRow({ run, params, update }) {
     else selected.delete(run.id);
     update();
   };
-  const note = run.deletion_error || (active(run) ? (run.current || '准备中') : (run.reason || `${run.total} 条用例`));
+  const note = run.deletion_error || (active(run) ? (run.current || '准备中') : `${run.total} 条用例`);
   const page = run.family === 'load' ? 'load-tests' : 'runs';
   const destination = href(page + '/' + run.id, { ...Object.fromEntries(params), return: location.hash });
   const errorPack = hasErrorPack(run);
@@ -293,7 +293,6 @@ function HistoryRow({ run, params, update }) {
     class: 'native-inline', version: JSON.stringify([run.status, run.done, run.executed, run.total, run.not_run, run.passed, run.failed, run.blocked]),
     build: () => runProgress(run),
   })),
-  v('td', { class: 'sub' }, TRIGGER[run.trigger] || run.trigger), v('td', { class: 'sub' }, ENGINE[run.engine] || run.engine || '未记录'),
   v('td', { class: 'sub num' }, fmtTime(run.created_at)),
   v('td', { class: 'sub num' }, run.finished_at && run.started_at ? fmtDuration(new Date(run.finished_at) - new Date(run.started_at)) : '—'),
   v('td', { class: 'actions' },
@@ -622,7 +621,7 @@ function resultBody(run, row, offline = false, eager = false) {
   const d = row.detail;
   const parts = [attemptHistory(d)];
   if (!offline) parts.push(recoveryActions(run, row));
-  if (row.state?.outcome !== 'pass') {
+  if (row.state?.outcome !== 'pass' && (row.state?.outcome === 'fail' || row.category || row.reason)) {
     parts.push(h('div', { class: 'banner ' + (row.state?.outcome === 'fail' ? 'bad' : '') }, icon(row.state?.outcome === 'fail' ? 'x' : 'warn'),
       h('span', {}, h('b', {}, categoryText(row.category, stateLabel(row.state?.outcome))), row.reason ? '：' + row.reason : '')));
   } else if (row.actual) {

@@ -584,14 +584,56 @@ function stepDisplay(step) {
   return { cls: 'action', label: '操作', body: step.text || '' };
 }
 
-// A control's human name is the accessible name of a role locator or the value of a label, placeholder or
-// visible-text locator. Test ids, CSS selectors and XPath are not names.
+// A control's human name is the accessible name of a role locator, the value of a label/placeholder/text
+// locator, or a readable text/label attribute embedded in an XPath or CSS locator.
 const NAMED_LOCATOR_RE = /^(?:[\w-]+「([\s\S]+)」|(?:标签|占位提示|文字) ([\s\S]+?))(?: 第\d+个)?$/;
+const XPATH_TEXT_ATTR_RE = /(?:normalize-space\((?:[^()]+|\([^()]*\))*\)|text\(\)|@(?:aria-label|title|placeholder|alt|value))\s*(?:=|,\s*)(concat\((?:[^()]+|'[^']*'|"[^"]*")*\)|'[^']*'|"[^"]*")/g;
+const CSS_TEXT_ATTR_RE = /(?:\[(?:aria-label|title|placeholder|alt|value)\s*=\s*('[^']*'|"[^"]*")\]|:has-text\(('[^']*'|"[^"]*")\))/g;
+
+function unquoteLiteral(raw) {
+  if (!raw) return '';
+  if (raw.startsWith('concat(') && raw.endsWith(')')) {
+    const parts = raw.slice(7, -1).match(/'[^']*'|"[^"]*"/g) || [];
+    return parts.map((part) => part.slice(1, -1)).join('');
+  }
+  return (raw.startsWith('\'') && raw.endsWith('\'')) || (raw.startsWith('"') && raw.endsWith('"'))
+    ? raw.slice(1, -1)
+    : raw;
+}
+
+function locatorHumanText(locator) {
+  const clean = String(locator || '').replace(/ 第\d+个$/, '').trim();
+  if (clean.startsWith('XPath ')) {
+    let expr = clean.slice(6).trim();
+    const business = /^\(([\s\S]+)\)\[count\([^)]*\)=1[^\]]*\]\s*\|\s*\(\/\)\[[^\]]+\]$/.exec(expr);
+    if (business) expr = business[1];
+    let last = '';
+    for (const match of expr.matchAll(XPATH_TEXT_ATTR_RE)) {
+      const text = unquoteLiteral(match[1]).trim();
+      if (text) last = text;
+    }
+    return last;
+  }
+  if (clean.startsWith('选择器 ')) {
+    const sel = clean.slice(4).trim();
+    let last = '';
+    for (const match of sel.matchAll(CSS_TEXT_ATTR_RE)) {
+      const text = unquoteLiteral(match[1] ?? match[2]).trim();
+      if (text) last = text;
+    }
+    return last;
+  }
+  return '';
+}
 
 function targetName(locators) {
   for (const locator of locators) {
     const match = NAMED_LOCATOR_RE.exec(locator);
     if (match) return match[1] ?? match[2];
+  }
+  for (const locator of locators) {
+    const extracted = locatorHumanText(locator);
+    if (extracted) return extracted;
   }
   return '';
 }

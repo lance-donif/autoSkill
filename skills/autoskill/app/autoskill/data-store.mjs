@@ -1,19 +1,21 @@
 // Initialize, inspect and transfer one complete external data root without replacing program files.
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, rmdirSync, statSync,
+  copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, rmdirSync, statSync, unlinkSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, posix, resolve, win32 } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { databasePath, hasTable, transaction, withConnection } from './database.mjs';
 import { resolve as resolveDataRef, UnmappedPathError } from './data-refs.mjs';
 import * as dataRuntime from './data-runtime.mjs';
 import * as dataTransfer from './data-transfer.mjs';
 import { isDirectory, isFile, isInside, isRecord } from './files.mjs';
 import { withNamedLock } from './locking.mjs';
 import * as maintenance from './maintenance.mjs';
-import { caseSkill, defaultWorkspace, SKILL, workspace } from './paths.mjs';
+import { caseSkill, defaultWorkspace, localPath, SKILL, workspace } from './paths.mjs';
 import * as runtimeIdentity from './runtime-identity.mjs';
+import * as taskState from './task-state.mjs';
 import { BadZipError } from './zip.mjs';
 
 export class DataError extends Error {
@@ -429,9 +431,234 @@ export function downloadFile(exportId, rootDir = workspace()) {
   return file;
 }
 
+const CLEAR_CASE_TABLES = [
+  'results',
+  'runs',
+  'deleted_runs',
+  'cases',
+  'case_definitions',
+  'deleted_cases',
+  'execution_requests',
+  'schedule_occurrences',
+  'schedule_requests',
+  'host_outbox',
+  'host_task_requests',
+  'host_task_selections',
+  'host_task_bindings',
+  'workflow_requests',
+  'workflow_items',
+  'workflow_attempts',
+  'workflow_operations',
+  'workflow_runtime',
+];
+
+const CLEAR_CACHE_SUBDIRS = [
+  'case-candidates',
+  'browser-drafts',
+  'browser-control',
+  'runs',
+  'error-packs',
+  'execution-inputs',
+  'deliveries',
+  'agent-io',
+  'host-operations',
+  'observed-testids',
+  'sessions',
+  'task-report-locations',
+  'case-plans',
+  'data-exports',
+  'patches',
+  'recordings',
+  'host-deliveries',
+  'logs',
+  'locks',
+];
+
+function removePathTree(target) {
+  // Node 24 on Windows silently leaves non-ASCII paths behind under fs.rmSync({ recursive: true }).
+  const st = lstatSync(target, { throwIfNoEntry: false });
+  if (!st) return;
+  if (st.isDirectory() && !st.isSymbolicLink()) {
+    for (const entry of readdirSync(target)) {
+      removePathTree(join(target, entry));
+    }
+    rmdirSync(target);
+  } else {
+    unlinkSync(target);
+  }
+}
+
+function clearDirectoryEntries(dir) {
+  if (!isDirectory(dir)) return 0;
+  let removed = 0;
+  for (const name of readdirSync(dir)) {
+    try {
+      removePathTree(join(dir, name));
+      removed += 1;
+    } catch {
+      // Skip files locked by an active OS handle such as runtime.jsonl.
+    }
+  }
+  return removed;
+}
+
+function tableCount(connection, table) {
+  if (!hasTable(connection, table)) return 0;
+  return Number(connection.prepare(`SELECT COUNT(*) AS count FROM "${table}"`).get()?.count ?? 0);
+}
+
+function clearDatabaseRecords(root, includeProjects) {
+  const counts = { cases: 0, runs: 0, results: 0, projects: 0 };
+  if (!isFile(databasePath(root))) return counts;
+  withConnection((connection) => transaction(connection, () => {
+    counts.cases = tableCount(connection, 'cases');
+    counts.runs = tableCount(connection, 'runs');
+    counts.results = tableCount(connection, 'results');
+    if (includeProjects) counts.projects = tableCount(connection, 'projects');
+    for (const table of CLEAR_CASE_TABLES) {
+      if (hasTable(connection, table)) connection.exec(`DELETE FROM "${table}"`);
+    }
+    if (includeProjects) {
+      for (const table of ['tasks', 'project_documents', 'projects', 'kb_files', 'kb_fts']) {
+        if (hasTable(connection, table)) connection.exec(`DELETE FROM "${table}"`);
+      }
+    } else if (hasTable(connection, 'tasks')) {
+      connection.exec("UPDATE tasks SET case_ids = '[]', last_run_id = NULL");
+    }
+    if (hasTable(connection, 'state_revision')) {
+      connection.exec('UPDATE state_revision SET revision = revision + 1 WHERE id = 1');
+    }
+  }), { root });
+  return counts;
+}
+
+function clearProjectArtifacts(root, includeProjects) {
+  const projRoot = join(root, 'projects');
+  if (!isDirectory(projRoot)) return 0;
+  if (includeProjects) return clearDirectoryEntries(projRoot);
+  let touched = 0;
+  for (const name of readdirSync(projRoot)) {
+    const dir = join(projRoot, name);
+    if (!isDirectory(dir)) continue;
+    for (const rel of ['testcases/functional-cases.json', 'testcases/api-cases.json']) {
+      const file = join(dir, rel);
+      if (isFile(file)) {
+        dataTransfer.writeJson(file, []);
+        touched += 1;
+      }
+    }
+    const reservedFile = join(dir, 'deleted-case-ids.json');
+    if (isFile(reservedFile)) {
+      removePathTree(reservedFile);
+      touched += 1;
+    }
+    for (const sub of ['reports', 'versions']) {
+      const folder = join(dir, sub);
+      if (isDirectory(folder)) {
+        removePathTree(folder);
+        touched += 1;
+      }
+    }
+  }
+  return touched;
+}
+
+function clearMaintenanceLocks(dir, activeGateFile) {
+  if (!isDirectory(dir)) return 0;
+  const activeKey = process.platform === 'win32' ? resolve(activeGateFile).toLowerCase() : resolve(activeGateFile);
+  let removed = 0;
+  for (const name of readdirSync(dir)) {
+    const file = join(dir, name);
+    const key = process.platform === 'win32' ? resolve(file).toLowerCase() : resolve(file);
+    if (key === activeKey) continue;
+    try {
+      removePathTree(file);
+      removed += 1;
+    } catch {
+      // Skip lock files currently held by another process.
+    }
+  }
+  return removed;
+}
+
+export function clearData({
+  includeProjects = false,
+  includeCredentials = false,
+  includeMaintenanceLocks = false,
+  expectedDataId = null,
+  maintenanceDir = join(homedir(), '.autoskill', 'maintenance'),
+} = {}, rootDir = workspace()) {
+  ensureInitialized(rootDir);
+  const root = resolve(rootDir);
+  const metadata = readMetadata(root);
+  if (expectedDataId !== null && expectedDataId !== undefined && expectedDataId !== metadata.data_id) {
+    throw new DataError('data_changed', '数据目录已变化，请刷新页面后重试');
+  }
+  return withGate(root, () => {
+    const latestMeta = readMetadata(root);
+    if (expectedDataId !== null && expectedDataId !== undefined && expectedDataId !== latestMeta.data_id) {
+      throw new DataError('data_changed', '数据目录已变化，请刷新页面后重试');
+    }
+    const dbCounts = clearDatabaseRecords(root, Boolean(includeProjects));
+    const local = localPath(root);
+    let cacheEntries = 0;
+    for (const suffix of ['', '-wal', '-shm']) {
+      const evFile = join(local, `evidence-checks.sqlite${suffix}`);
+      if (isFile(evFile)) {
+        try {
+          removePathTree(evFile);
+          cacheEntries += 1;
+        } catch {
+          // Best-effort cleanup if SQLite handle is momentarily busy.
+        }
+      }
+    }
+    taskState.clearCaches(root);
+    for (const sub of CLEAR_CACHE_SUBDIRS) {
+      cacheEntries += clearDirectoryEntries(join(local, sub));
+    }
+    let credentialsDeleted = false;
+    if (includeCredentials) {
+      const credFile = join(local, 'credentials.json');
+      if (isFile(credFile)) {
+        removePathTree(credFile);
+        credentialsDeleted = true;
+      }
+    }
+    const maintenanceLocks = includeMaintenanceLocks
+      ? clearMaintenanceLocks(maintenanceDir, maintenance.gatePath(root))
+      : 0;
+    const deliveries = clearDirectoryEntries(join(root, 'autoSkill交付'));
+    const projectArtifacts = clearProjectArtifacts(root, Boolean(includeProjects));
+    return {
+      status: 'cleared',
+      root,
+      data_id: latestMeta.data_id ?? null,
+      include_projects: Boolean(includeProjects),
+      include_credentials: Boolean(includeCredentials),
+      include_maintenance_locks: Boolean(includeMaintenanceLocks),
+      cleared: {
+        ...dbCounts,
+        cache_entries: cacheEntries,
+        deliveries,
+        project_artifacts: projectArtifacts,
+        credentials_deleted: credentialsDeleted,
+        maintenance_locks: maintenanceLocks,
+      },
+      preserved: [
+        'settings.json',
+        'data-root.json',
+        ...(includeCredentials ? [] : ['credentials.json']),
+        ...(includeProjects ? [] : ['projects']),
+      ],
+    };
+  });
+}
+
 export const _metadata = readMetadata;
 export const selected_workspace = selectedWorkspace;
 export const ensure_initialized = ensureInitialized;
 export const import_data = importData;
 export const export_data = exportData;
 export const download_file = downloadFile;
+export const clear_data = clearData;

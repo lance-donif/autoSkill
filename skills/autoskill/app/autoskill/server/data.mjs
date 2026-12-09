@@ -42,6 +42,31 @@ export function register(app) {
     return dataStore.exportData(body.destination ?? null);
   });
 
+  app.post('/api/data/clear', { body: { required: false } }, ({ body = {} }) => {
+    const payload = body && typeof body === 'object' && !Array.isArray(body) ? body : null;
+    if (!payload) throw new Error('清空请求体必须是 JSON 对象');
+    const allowed = new Set(['include_projects', 'include_credentials', 'include_maintenance_locks', 'expected_data_id']);
+    if (Object.keys(payload).some((k) => !allowed.has(k))) {
+      throw new Error('清空接口仅接受 include_projects、include_credentials、include_maintenance_locks 和 expected_data_id');
+    }
+    for (const key of ['include_projects', 'include_credentials', 'include_maintenance_locks']) {
+      if (Object.hasOwn(payload, key) && typeof payload[key] !== 'boolean') {
+        throw new Error(`${key} 必须是布尔值`);
+      }
+    }
+    if (Object.hasOwn(payload, 'expected_data_id') && payload.expected_data_id !== null && typeof payload.expected_data_id !== 'string') {
+      throw new Error('expected_data_id 必须是字符串');
+    }
+    const receipt = dataStore.clearData({
+      includeProjects: Boolean(payload.include_projects),
+      includeCredentials: Boolean(payload.include_credentials),
+      includeMaintenanceLocks: Boolean(payload.include_maintenance_locks),
+      expectedDataId: Object.hasOwn(payload, 'expected_data_id') ? payload.expected_data_id : null,
+    });
+    app.state.clearRuntimeCaches?.();
+    return receipt;
+  });
+
   app.get('/api/data/exports/{export_id}', ({ request }) => {
     const file = dataStore.downloadFile(request.path_params.export_id);
     return new FileResponse(file, { filename: basename(String(file)), media_type: 'application/zip' });

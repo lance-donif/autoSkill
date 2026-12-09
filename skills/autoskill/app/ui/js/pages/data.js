@@ -1,7 +1,7 @@
 // Move complete data roots through the kernel; a copied root is not an activated runtime.
 import { h, icon, replace, api, copyText, toast, refresh } from '../core.js';
-import { empty, errorState } from '../ui.js';
-import { projectIndex } from '../shell.js';
+import { empty, errorState, confirm } from '../ui.js';
+import { projectIndex, refreshShell } from '../shell.js';
 import { openConflictDrawer } from '../sync-conflict-drawer.js';
 
 function field(id, label, value, placeholder) {
@@ -310,6 +310,83 @@ export async function refreshView(view, isCurrent) {
   return true;
 }
 
+function clearSummaryParts(withProjects, withExtras) {
+  const scopeParts = [
+    '全部用例、候选用例、运行与缓存记录、浏览器草稿/会话、证据缓存与交付物',
+    withProjects && '全部项目及知识库（projects/*）',
+    withExtras && '全局锁缓存（~/.autoskill/maintenance）与 credentials.json',
+  ].filter(Boolean);
+  const keepParts = [
+    'settings.json',
+    !withProjects && '项目配置与知识库',
+    !withExtras && 'credentials.json',
+  ].filter(Boolean);
+  return { scopeParts, keepParts };
+}
+
+function clearReceiptText(receipt, withProjects, withExtras) {
+  const c = receipt?.cleared || {};
+  return `已清空：用例 ${c.cases ?? 0} 条、运行 ${c.runs ?? 0} 条、缓存 ${c.cache_entries ?? 0} 项、交付 ${c.deliveries ?? 0} 项`
+    + (withProjects ? `、项目 ${c.projects ?? 0} 个` : '')
+    + (withExtras ? `、锁缓存 ${c.maintenance_locks ?? 0} 个` : '');
+}
+
+function clearPanel(status, { actions, setBusy }) {
+  const includeProjects = h('input', { id: 'clear-include-projects', class: 'check', type: 'checkbox', checked: true });
+  const includeExtras = h('input', { id: 'clear-include-extras', class: 'check', type: 'checkbox', checked: true });
+  const error = h('p', { class: 'error', role: 'alert', hidden: true });
+  const result = h('div', { class: 'stack', 'aria-live': 'polite' });
+  const clearBtn = h('button', {
+    class: 'btn danger',
+    type: 'button',
+    'data-testid': 'clear-data-btn',
+  }, icon('trash'), '清空用例与缓存');
+  actions.push(clearBtn);
+  clearBtn.addEventListener('click', async () => {
+    const withProjects = includeProjects.checked;
+    const withExtras = includeExtras.checked;
+    const { scopeParts, keepParts } = clearSummaryParts(withProjects, withExtras);
+    const ok = await confirm({
+      title: '确认清空用例与缓存',
+      text: `将删除：${scopeParts.join('、')}；保留：${keepParts.join('、')}。`,
+      action: '确认清空',
+      danger: true,
+    });
+    if (!ok) return;
+    error.hidden = true;
+    result.replaceChildren();
+    setBusy(true);
+    try {
+      const body = {
+        include_projects: withProjects,
+        include_credentials: withExtras,
+        include_maintenance_locks: withExtras,
+      };
+      if (status?.data_id) body.expected_data_id = status.data_id;
+      const receipt = await api('/data/clear', { method: 'POST', body });
+      const msg = clearReceiptText(receipt, withProjects, withExtras);
+      toast(msg);
+      replace(result, h('div', { class: 'stack', role: 'status', 'data-testid': 'clear-data-receipt' },
+        h('h3', {}, '已完成清空'),
+        h('p', { class: 'sub' }, msg + `（已保留 ${keepParts.join('、')}）`)));
+      await refreshShell();
+    } catch (problem) {
+      error.textContent = problem.message || '清空失败，请重试';
+      error.hidden = false;
+    } finally {
+      setBusy(false);
+    }
+  });
+  return card('清空用例与缓存', [
+    h('p', { class: 'sub' }, '清理全部用例、候选用例、运行与缓存记录、浏览器草稿/会话、证据缓存及交付物；保留 settings.json。'),
+    h('label', { class: 'row', htmlFor: 'clear-include-projects' }, includeProjects, '同时删除全部项目目录与知识库（projects/*）'),
+    h('label', { class: 'row', htmlFor: 'clear-include-extras' }, includeExtras, '同时清除 credentials.json 与全局锁缓存（~/.autoskill/maintenance）'),
+    error,
+    h('div', { class: 'row wrap' }, clearBtn),
+    result,
+  ]);
+}
+
 export async function render(view) {
   let status;
   try { status = await api('/data/status'); }
@@ -338,5 +415,5 @@ export async function render(view) {
       typeof caseSkill === 'string' && h('p', { class: 'sub' }, '用例设计表：' + caseSkill),
     ]),
     h('div', { class: 'data-grid' }, syncCard(sync, projects, status),
-      h('div', { class: 'stack' }, patchPanel(patchStatus, shared), exportPanel(shared), importPanel(status, shared))));
+      h('div', { class: 'stack' }, patchPanel(patchStatus, shared), exportPanel(shared), importPanel(status, shared), clearPanel(status, shared))));
 }

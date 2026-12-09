@@ -386,3 +386,83 @@ test('dataTransfer.inventory walks deeply nested directories cleanly with bigint
     rmSync(exportDir, { recursive: true, force: true });
   }
 });
+
+test('dataStore.clearData clears cases, runs, caches and deliveries while preserving settings, credentials and optional projects', () => {
+  const root = makeRoot('autoskill-clear-');
+  try {
+    dataStore.ensureInitialized(root);
+    dataPreferences.update({ browser: 'system' }, root);
+    secrets.setSecret('MOCK_API_TOKEN', 'mock-token-001', root);
+    projects.createProject('清空验证项目', 'https://clear.example.test', 'web', 'clear-proj', root);
+    const sampleCase = makeUiCase('TC-UI-001', '待清空用例');
+    sampleCase.requirement_ids = [];
+    projects.saveCases('clear-proj', [sampleCase], { root });
+
+    // Seed caches, candidate cases, browser drafts, evidence sqlite, and delivery artifacts.
+    const local = paths.localPath(root);
+    for (const sub of ['case-candidates/cand-1', 'browser-drafts', 'browser-control', 'runs/run-1', 'error-packs', 'logs']) {
+      mkdirSync(join(local, sub), { recursive: true });
+    }
+    writeFileSync(join(local, 'case-candidates/cand-1/candidate.json'), '{"id":"cand-1"}', 'utf8');
+    writeFileSync(join(local, 'browser-drafts/dsh-1.json'), '{"steps":[]}', 'utf8');
+    writeFileSync(join(local, 'browser-control/dsh-1.target'), 'http://127.0.0.1:8793', 'utf8');
+    writeFileSync(join(local, 'runs/run-1/log.txt'), 'run log', 'utf8');
+    writeFileSync(join(local, 'error-packs/run-1.zip'), 'zip', 'utf8');
+    writeFileSync(join(local, 'evidence-checks.sqlite'), 'sqlite-cache', 'utf8');
+    mkdirSync(join(root, 'autoSkill交付'), { recursive: true });
+    writeFileSync(join(root, 'autoSkill交付/功能测试用例.xlsx'), 'xlsx', 'utf8');
+    mkdirSync(join(root, 'projects/clear-proj/reports/r1'), { recursive: true });
+    writeFileSync(join(root, 'projects/clear-proj/reports/r1/report.md'), '# report', 'utf8');
+
+    // Mismatched expectedDataId must reject without modifying data.
+    assert.throws(
+      () => dataStore.clearData({ includeProjects: false, expectedDataId: 'wrong-id' }, root),
+      (err) => err?.code === 'data_changed',
+    );
+    assert.equal(projects.cases('clear-proj', { root }).length, 1);
+
+    // Clear cases and caches while preserving projects, settings, and credentials.
+    const res1 = dataStore.clearData({ includeProjects: false }, root);
+    assert.equal(res1.status, 'cleared');
+    assert.equal(res1.cleared.cases, 1);
+    assert.equal(projects.cases('clear-proj', { root }).length, 0);
+    assert.equal(projects.listProjects(root).length, 1);
+    assert.equal(existsSync(join(local, 'case-candidates/cand-1')), false);
+    assert.equal(existsSync(join(local, 'browser-drafts/dsh-1.json')), false);
+    assert.equal(existsSync(join(local, 'browser-control/dsh-1.target')), false);
+    assert.equal(existsSync(join(local, 'runs/run-1')), false);
+    assert.equal(existsSync(join(local, 'error-packs/run-1.zip')), false);
+    assert.equal(existsSync(join(local, 'evidence-checks.sqlite')), false);
+    assert.equal(existsSync(join(root, 'autoSkill交付/功能测试用例.xlsx')), false);
+    assert.equal(existsSync(join(root, 'projects/clear-proj/reports')), false);
+    assert.equal(dataPreferences.read(root).browser.mode, 'system');
+    assert.equal(secrets.getSecret('MOCK_API_TOKEN', root), 'mock-token-001');
+
+    // Clear again with includeProjects + includeCredentials + includeMaintenanceLocks deletes them while keeping settings.json.
+    const fakeMaintDir = mkdtempSync(join(tmpdir(), 'autoskill-maint-'));
+    try {
+      writeFileSync(join(fakeMaintDir, 'stale-1.lock'), '', 'utf8');
+      writeFileSync(join(fakeMaintDir, 'stale-2.lock'), '', 'utf8');
+      const res2 = dataStore.clearData({
+        includeProjects: true,
+        includeCredentials: true,
+        includeMaintenanceLocks: true,
+        maintenanceDir: fakeMaintDir,
+      }, root);
+      assert.equal(res2.status, 'cleared');
+      assert.equal(res2.cleared.projects, 1);
+      assert.equal(res2.cleared.credentials_deleted, true);
+      assert.equal(res2.cleared.maintenance_locks, 2);
+      assert.equal(projects.listProjects(root).length, 0);
+      assert.equal(existsSync(join(local, 'credentials.json')), false);
+      assert.equal(existsSync(join(fakeMaintDir, 'stale-1.lock')), false);
+      assert.equal(existsSync(join(fakeMaintDir, 'stale-2.lock')), false);
+      assert.equal(dataPreferences.read(root).browser.mode, 'system');
+      assert.deepEqual(secrets.names(root), []);
+    } finally {
+      rmSync(fakeMaintDir, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

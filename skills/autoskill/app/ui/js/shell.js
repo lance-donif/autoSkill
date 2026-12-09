@@ -1,7 +1,7 @@
 // The frame around every page: navigation, and the scope bar that says what the numbers below cover.
 import { Component, h as v, render } from '../vendor/preact-10.29.1.js';
-import { h, icon, api, attempt, route, scope, setScope, isDefaultScope, rangeText, RANGES, DEFAULT_RANGE } from './core.js';
-import { menuButton, menuItem, preferredHeaded, setHeaded } from './ui.js';
+import { h, icon, api, attempt, route, scope, setScope, isDefaultScope, rangeText, RANGES, DEFAULT_RANGE, refresh, toast } from './core.js';
+import { menuButton, menuItem, preferredHeaded, setHeaded, confirm } from './ui.js';
 import { preferenceDataId } from './preferences.js';
 import { Glyph } from './ui-components.js';
 import { renderNavigation } from './navigation.js';
@@ -105,7 +105,7 @@ async function compactionRows(host, toggle, row) {
 /** One place for how cases are replayed: visible window and browser. */
 export function runSettings() {
   const trigger = h('button', { class: 'btn sm', title: '回放设置' }, icon('sliders'), '回放设置');
-  return menuButton(trigger, (menu) => {
+  return menuButton(trigger, (menu, close) => {
     const browser = state.status?.browser ?? {};
     const toggle = (label, on, onChange) => {
       const button = h('button', { class: 'switch', role: 'switch', 'aria-checked': String(on), 'aria-label': label });
@@ -130,6 +130,36 @@ export function runSettings() {
     const compaction = h('div', {});
     menu.append(compaction);
     compactionRows(compaction, toggle, row).catch(() => compaction.remove());
+    const clearBtn = h('button', {
+      class: 'btn danger sm',
+      type: 'button',
+      'data-testid': 'settings-clear-data-btn',
+    }, icon('trash'), '清空');
+    clearBtn.addEventListener('click', async () => {
+      close();
+      if (document.documentElement.dataset.autoskillPreview === 'true') {
+        toast('预览模式仅演示界面，不会清理本地数据');
+        return;
+      }
+      const ok = await confirm({
+        title: '确认清空用例与缓存',
+        text: '将清空全部用例、运行与缓存记录、交付物、全部项目及知识库（projects/*）、全局锁缓存（~/.autoskill/maintenance）与 credentials.json；保留 settings.json。',
+        action: '确认清空',
+        danger: true,
+      });
+      if (!ok) return;
+      const body = { include_projects: true, include_credentials: true, include_maintenance_locks: true };
+      const dataId = preferenceDataId();
+      if (dataId) body.expected_data_id = dataId;
+      await attempt(async () => {
+        const receipt = await api('/data/clear', { method: 'POST', body });
+        const c = receipt?.cleared || {};
+        toast(`已清空：用例 ${c.cases ?? 0} 条、运行 ${c.runs ?? 0} 条、缓存 ${c.cache_entries ?? 0} 项、项目 ${c.projects ?? 0} 个`);
+        await refreshShell();
+        refresh();
+      }, clearBtn);
+    });
+    menu.append(h('div', { class: 'menu-sep' }), row('用例与缓存', '清除全部用例、运行记录与本地缓存', clearBtn));
   }, true);
 }
 
@@ -197,7 +227,6 @@ function ScopeBar({ page, selection, projects }) {
   const timeless = page === 'schedules';
   const reset = timeless ? selection.projects.length > 0 : !isDefaultScope(selection);
   return [
-    v('span', { key: 'label', class: 'scope-label' }, '当前范围'),
     v(ScopeMenu, {
       key: 'projects', name: '筛选项目', glyph: 'folder', label: projectText(selection),
       build: (menu, close) => projectMenu(menu, close, selection.projects, projects),

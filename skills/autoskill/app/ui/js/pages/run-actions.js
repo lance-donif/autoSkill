@@ -5,7 +5,6 @@ import { preferredHeaded } from '../ui.js';
 import { startOperation, operationRequest, classifyStartError } from '../start-operation.js';
 
 const receipts = new Map();
-const notices = new Map();
 
 export function returnToRuns() {
   const params = route().params;
@@ -34,16 +33,13 @@ export function recoveryActions(run, row) {
 }
 
 export function runActionVersion(id, caseId) {
-  return caseId ? receipts.get(id + ':rerun:case:' + caseId) : JSON.stringify([
-    notices.get(id), [...receipts].filter(([key]) => key.startsWith(id + ':')),
-  ]);
+  return caseId ? receipts.get(id + ':rerun:case:' + caseId) : JSON.stringify([...receipts].filter(([key]) => key.startsWith(id + ':')));
 }
 
 export function runActionFeedback(run) {
   const entries = [...receipts].filter(([key]) => key.startsWith(run.id + ':')).map(([, value]) => value);
-  const created = notices.get(run.id);
-  if (!created && !entries.length) return null;
-  return h('div', { class: 'stack', 'aria-live': 'polite' }, created && h('div', { class: 'banner' }, created),
+  if (!entries.length) return null;
+  return h('div', { class: 'stack', 'aria-live': 'polite' },
     entries.map((entry) => h('div', { class: 'banner' + (['unknown', 'rejected'].includes(entry.status) ? ' bad' : ''), role: 'status' },
       entry.message, entry.status === 'unknown' && h('a', { class: 'btn sm', href: returnToRuns() }, '查看执行记录'))));
 }
@@ -70,9 +66,7 @@ export function rerunCaseButton(run, caseId) {
       const body = { headed: preferredHeaded(), case_id: caseId };
       const result = await startOperation('rerun:' + run.id + ':' + JSON.stringify(body), () => operationRequest(
         '/runs/' + encodeURIComponent(run.id) + '/rerun', body, (value) => typeof value?.id === 'string' && value.id.length > 0));
-      const message = '已使用当前用例定义提交重新运行，运行编号 ' + result.id;
-      receipts.set(key, { status: 'success', message });
-      notices.set(result.id, message);
+      receipts.set(key, { status: 'success', message: '已提交重新运行' });
       go('runs/' + result.id);
     } catch (error) { actionError(key, error); refresh(); }
   } }, icon('play'), pending ? '正在提交…' : '只重跑这一条');

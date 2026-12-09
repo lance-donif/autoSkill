@@ -94,7 +94,7 @@ function readPackageVersion() {
       // Try next package manifest.
     }
   }
-  return '3.4.0';
+  return '3.4.1';
 }
 
 const __version__ = readPackageVersion();
@@ -3785,6 +3785,13 @@ export function createApp(port = 8787, { startWorker = true, role = 'dev' } = {}
     },
   });
   app.state.role = role;
+  app.state.clearRuntimeCaches = () => {
+    _discoveredPlaybooksCache.clear();
+    pageViews.clear();
+    recentNotices.clear();
+    replayRetries.clear();
+    metricsCache.close(paths.workspace());
+  };
 
   registerHttpHandlers(app, port);
   registerOverviewRoutes(app);

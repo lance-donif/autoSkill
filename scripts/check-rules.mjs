@@ -105,7 +105,7 @@ function checkIterationAgentsSync(strict) {
 
 function checkGitRemote() {
   const errors = [];
-  const branches = spawnSync('git', ['branch', '-r', '--format=%(refname:short)'], {
+  const branches = spawnSync('git', ['branch', '-r', '--format=%(refname)'], {
     cwd: ROOT,
     encoding: 'utf8',
     windowsHide: true,
@@ -114,7 +114,7 @@ function checkGitRemote() {
     const extra = branches.stdout
       .split(/\r?\n/)
       .map((s) => s.trim())
-      .filter((s) => s && s !== 'origin/HEAD' && s !== 'origin/main');
+      .filter((s) => s && s !== 'refs/remotes/origin/HEAD' && s !== 'refs/remotes/origin/main');
     if (extra.length > 0) {
       errors.push(`Remote must keep only origin/main; found extra branches: ${extra.join(', ')}`);
     }

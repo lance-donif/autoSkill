@@ -16,6 +16,7 @@ import * as paths from '../skills/autoskill/app/autoskill/paths.mjs';
 import * as projects from '../skills/autoskill/app/autoskill/projects.mjs';
 import * as runner from '../skills/autoskill/app/autoskill/runner.mjs';
 import * as runtimeLog from '../skills/autoskill/app/autoskill/runtime-log.mjs';
+import * as secrets from '../skills/autoskill/app/autoskill/secrets.mjs';
 import { createApp, demoSite } from '../skills/autoskill/app/autoskill/server/app.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -850,5 +851,55 @@ test('GET /api/cases?include_candidates=1 surfaces unpublished candidates with d
   assert.equal(publishedNow[0].case_id, 'TC-API-001');
   const finalCheck = await apiJson(origin, `/api/cases?projects=${pid}&include_candidates=1`);
   assert.equal(finalCheck.data.candidates.length, 0);
+});
+
+test('HTTP POST /api/data/clear validates inputs, clears cases/projects/credentials/caches and preserves settings', async (t) => {
+  const { origin, workspace } = await startServer(t, { role: 'center' });
+  const pid = 'api-clear-proj';
+  projects.createProject('API 清空验证', 'https://clear-api.example.test', 'web', pid, workspace);
+  const c = builder.ui_case('TC-API-CLR-1', '待清理 UI 用例', {
+    start_url: 'https://clear-api.example.test',
+    actions: [{ action: 'goto', url: 'https://clear-api.example.test' }],
+    assertions: [{ assertion: 'url_contains', expected: 'clear-api.example.test' }],
+  });
+  projects.saveCases(pid, [c], { root: workspace });
+  secrets.setSecret('MOCK_CLEAR_TOKEN', 'mock-val-1', workspace);
+
+  const badKey = await fetch(`${origin}/api/data/clear`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ unknown: true }),
+  });
+  assert.equal(badKey.status, 400);
+
+  const conflict = await fetch(`${origin}/api/data/clear`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ include_projects: true, expected_data_id: 'stale-id' }),
+  });
+  assert.equal(conflict.status, 409);
+
+  const statusRes = await apiJson(origin, '/api/data/status');
+  const clearedRes = await fetch(`${origin}/api/data/clear`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      include_projects: true,
+      include_credentials: true,
+      expected_data_id: statusRes.data.data_id,
+    }),
+  });
+  assert.equal(clearedRes.status, 200);
+  const body = await clearedRes.json();
+  assert.equal(body.status, 'cleared');
+  assert.equal(body.cleared.cases, 1);
+  assert.equal(body.cleared.projects, 1);
+  assert.equal(body.cleared.credentials_deleted, true);
+
+  const afterCases = await apiJson(origin, '/api/cases');
+  assert.equal(afterCases.data.total, 0);
+  const afterProjects = await apiJson(origin, '/api/projects');
+  assert.equal(afterProjects.data.length, 0);
+  assert.deepEqual(secrets.names(workspace), []);
 });
 

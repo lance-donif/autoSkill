@@ -8,14 +8,14 @@ const SHARED = [
   ['cases', '用例库', 'cases'],
   ['project-materials', '知识库', 'folder'],
 ];
-const DEV = [...SHARED, ['runs', '执行记录', 'runs']];
+const DATA = ['data', '数据与同步', 'folder'];
+const DEV = [...SHARED, ['runs', '执行记录', 'runs'], DATA];
 const CENTER = [
   ...SHARED,
   ['runs', '执行与压测', 'runs'],
   ['schedules', '定时巡检', 'clock'],
   ['data', '同步与数据', 'folder'],
 ];
-const DATA = ['data', '数据与同步', 'folder'];
 const EXECUTION = [['runs', '功能回归记录'], ['load-tests', '接口压测记录']];
 const GROUPS = {
   runs: EXECUTION,
@@ -44,8 +44,7 @@ function NavLink({ entry: [id, label, glyph], current, active, onNavigate }) {
 function Sidebar({ page, active, online, center, expanded, onToggle, onNavigate }) {
   const entries = center ? CENTER : DEV;
   const current = GROUPS[page]?.[0][0] ?? page;
-  const allEntries = center ? entries : [...entries, DATA];
-  const label = PAGE_LABELS[page] ?? allEntries.find(([id]) => id === current)?.[1] ?? '总览';
+  const label = PAGE_LABELS[page] ?? entries.find(([id]) => id === current)?.[1] ?? '总览';
   const dark = document.documentElement.dataset.theme === 'dark';
   const themeLabel = dark ? '浅色' : '深色';
   return [
@@ -63,9 +62,6 @@ function Sidebar({ page, active, online, center, expanded, onToggle, onNavigate 
         h(NavLink, { key: entry[0], entry, current, active, onNavigate }))),
       h('div', { class: 'side-foot' },
         document.documentElement.dataset.autoskillPreview === 'true' && h('span', null, '预览操作仅在当前页面有效，刷新后还原'),
-        !center && h('details', { class: 'side-more', open: current === 'data' ? true : undefined },
-          h('summary', null, h(Glyph, { name: 'chevron' }), '更多'),
-          h('nav', { class: 'nav', 'aria-label': '更多功能' }, h(NavLink, { entry: DATA, current, active, onNavigate }))),
         h('div', { class: 'line service-status', title: '连不上本机服务', hidden: online },
           h('i', { class: 'dot off' }), h('span', { class: 'text' }, '服务已断开')),
         h('button', {

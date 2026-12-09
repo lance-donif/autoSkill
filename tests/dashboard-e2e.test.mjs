@@ -1,10 +1,10 @@
 // Chromium E2E tests for Pages static preview and live Dashboard flows.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { extname, join, resolve } from 'node:path';
+import { dirname, extname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { chromium } from 'playwright-core';
 import * as builder from '../skills/autoskill/app/autoskill/builder.mjs';
@@ -525,6 +525,71 @@ test('Live dashboard #/cases Chromium E2E: unpublished candidate rows display, o
     assert.ok(page.url().includes('#/cases'));
     const runsBody = await (await fetch(`${srv.origin}/api/runs`)).json();
     assert.equal(runsBody.total, 0, 'candidate rerun must not pollute #/runs');
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await context.close();
+  }
+});
+
+test('dashboard clear button in #/data and 回放设置 menu confirms scope and clears cases and caches', { timeout: 120_000 }, async (t) => {
+  const executablePath = findChromium();
+  if (!executablePath) {
+    t.skip('Chromium executable not found; set AUTOSKILL_CHROMIUM');
+    return;
+  }
+  const srv = await startDashboardServer(t);
+  projects.createProject('清空设置页测试', 'https://clear-ui.example.test', 'web', 'clear-ui', srv.workspace);
+  const c1 = builder.ui_case('TC-CLR-001', '设置页待清用例', {
+    start_url: 'https://clear-ui.example.test',
+    actions: [{ action: 'goto', url: 'https://clear-ui.example.test' }],
+    assertions: [{ assertion: 'url_contains', expected: 'clear-ui.example.test' }],
+  });
+  projects.saveCases('clear-ui', [c1], { root: srv.workspace });
+  const draftFile = join(paths.localPath(srv.workspace), 'browser-drafts', 'dsh-clear.json');
+  mkdirSync(dirname(draftFile), { recursive: true });
+  writeFileSync(draftFile, '{"steps":[]}', 'utf8');
+
+  const browser = await chromium.launch({ executablePath, headless: true, args: ['--no-sandbox', '--disable-gpu'] });
+  t.after(() => browser.close());
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await context.newPage();
+  const pageErrors = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  try {
+    // 1. Trigger full clear from 回放设置 menu on #/cases.
+    await page.goto(`${srv.origin}/#/cases?range=all`, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+    await page.getByText('设置页待清用例').waitFor({ state: 'visible', timeout: 15_000 });
+    await page.getByRole('button', { name: '回放设置' }).click();
+    await page.getByTestId('settings-clear-data-btn').click();
+    const dlg1 = page.getByRole('alertdialog', { name: '确认清空用例与缓存' });
+    await dlg1.waitFor({ state: 'visible', timeout: 10_000 });
+    const [resp1] = await Promise.all([
+      page.waitForResponse((res) => res.url().endsWith('/api/data/clear') && res.request().method() === 'POST'),
+      dlg1.getByRole('button', { name: '确认清空' }).click(),
+    ]);
+    assert.equal(resp1.status(), 200);
+    assert.equal(projects.listProjects(srv.workspace).length, 0);
+    assert.equal(existsSync(draftFile), false);
+
+    // 2. Seed another project/case, then clear from #/data (uncheck extras to preserve projects).
+    projects.createProject('清空设置页测试2', 'https://clear-ui.example.test', 'web', 'clear-ui-2', srv.workspace);
+    projects.saveCases('clear-ui-2', [c1], { root: srv.workspace });
+    await page.goto(`${srv.origin}/#/data`, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+    await page.getByRole('heading', { name: '清空用例与缓存' }).waitFor({ state: 'visible', timeout: 15_000 });
+    await page.locator('#clear-include-projects').uncheck();
+    await page.locator('#clear-include-extras').uncheck();
+    await page.getByTestId('clear-data-btn').click();
+    const dlg2 = page.getByRole('alertdialog', { name: '确认清空用例与缓存' });
+    await dlg2.waitFor({ state: 'visible', timeout: 10_000 });
+    const [resp2] = await Promise.all([
+      page.waitForResponse((res) => res.url().endsWith('/api/data/clear') && res.request().method() === 'POST'),
+      dlg2.getByRole('button', { name: '确认清空' }).click(),
+    ]);
+    assert.equal(resp2.status(), 200);
+    await page.getByTestId('clear-data-receipt').waitFor({ state: 'visible', timeout: 15_000 });
+    assert.equal(projects.listProjects(srv.workspace).length, 1);
+    assert.equal(projects.cases('clear-ui-2', { root: srv.workspace }).length, 0);
     assert.deepEqual(pageErrors, []);
   } finally {
     await context.close();
