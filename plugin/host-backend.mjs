@@ -1,6 +1,8 @@
 // DSH-specific adapters share the portable application's existing HTTP service.
 import { HostService } from './host-service.mjs';
 import { registerTools } from './host-tools.mjs';
+import { registerSwarmTool } from './host-swarm-tool.mjs';
+import { attachSwarmLifecycle } from './swarm-lifecycle.mjs';
 import { attachContext } from './host-context.mjs';
 import { registerCommands } from './host-commands.mjs';
 import { registerRoutes } from './host-routes.mjs';
@@ -20,6 +22,8 @@ export function attachHostBackend(ctx, spec, options = {}) {
     }, 'autoskill: host filesystem');
   });
   ctx.inject(['tools'], (host) => registerTools(host, service));
+  ctx.inject(['agents','agentTeams','subagents'], (host) => attachSwarmLifecycle(host, service));
+  ctx.inject(['tools','agentTeams','subagents'], (host) => registerSwarmTool(host, service));
   ctx.inject(['agents'], (host) => attachContext(host, service));
   ctx.inject(['commands', 'skills', 'workingDirectory'], (host) => registerCommands(host));
   ctx.inject(['connection'], (host) => registerRoutes(host, service));

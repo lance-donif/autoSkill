@@ -43,6 +43,27 @@ autoskill --session "需求测试" qa finish --title "用例标题" --wait
 - [设计与需求维护](docs/设计与需求维护.md) · [接口压测使用](docs/接口压测使用.md) · [升级与数据保留](docs/升级与数据保留.md) · [平台与第三方支持](docs/平台与第三方支持.md)
 - [交付验证报告](reports/交付验证报告.md) — 历史验收边界与发布校验记录
 
+## 源码目录索引
+
+| 目录 | 职责与入口 |
+| --- | --- |
+| 宿主插件 | [宿主插件契约](./plugin/README.md)说明技能注册、模型工具和宿主 HTTP 接口。包还通过 `./client` 导出客户端入口。[package.json:exports] |
+| 技能包 | [目录索引](./skills/README.md)连接模型使用的技能说明、CLI 与仪表盘入口。 |
+| 工程脚本 | [工程脚本契约](./scripts/README.md)记录检查与构建入口，其中[测试入口](./scripts/run-tests.mjs)对应 `npm test`。[package.json:scripts.test] |
+| 静态预览 | [仪表盘预览](./preview/dashboard.html)使用[预览构建器](./scripts/build-pages-preview.mjs)生成的页面和样例数据。 |
+
+本轮独立源码审读仅覆盖部分目录。插件契约列出了尚待复核的文件。运行引擎、仪表盘、静态预览、技能示例与参考工具的分区审读因限流或并发名额不足中断。
+
+### 运行约束
+
+- 包要求 Node.js 24 或以上版本。[package.json:engines.node]
+- 一批技能注册中途抛错时，插件按注册的逆序调用已收集的清理函数。[plugin/index.mjs:registerSkills]
+
+### 运行时副作用
+
+- 启动仪表盘服务会创建 HTTP 服务器并监听配置的主机和端口。[skills/autoskill/app/autoskill/server/app.mjs:serve]
+- 写测试报告时，程序先写入同目录的临时文件并核对内容，重命名到目标路径后再次读回核对。[skills/autoskill/app/autoskill/task-markdown.mjs:writeText]
+
 ## 开发与检查
 
 需要 Node.js 24+，详见 [AGENTS.md](AGENTS.md)：

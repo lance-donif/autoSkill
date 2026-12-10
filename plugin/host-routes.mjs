@@ -1,6 +1,7 @@
 // Authenticated DSH routes proxy the configured local instance, never arbitrary URLs or paths.
 import { hostSessionId } from './host-service.mjs';
 import { object } from './host-operations.mjs';
+import { interactSwarm } from './host-swarm-tool.mjs';
 
 function queryOf(request) {
   const query = Object.fromEntries(new URL(request.url).searchParams);
@@ -21,6 +22,16 @@ export function registerRoutes(ctx, service) {
   const pending = new Set();
   const handlers = {
     '/api/autoskill.host': ['GET', () => Promise.resolve(json({ version: 1, dashboard_origin: service.spec.origin }))],
+    '/api/autoskill.swarm': [['GET','POST'], async (request) => {
+      if (request.method === 'GET') {
+        const {session_id,run_id} = queryOf(request);
+        return json(await service.swarm(hostSessionId(session_id), {op:'lookup',run_id}, request.signal));
+      }
+      const {session_id,run_id,body,request_id,mentions,recipients} = object(await request.json());
+      return json(await interactSwarm(service, hostSessionId(session_id), {
+        op:'post',run_id,body,request_id,mentions,recipients,
+      }, request.signal));
+    }],
     '/api/autoskill.context': ['GET', async (request) => {
       const { session_id: sessionId, ...query } = queryOf(request);
       return json(await service.context(hostSessionId(sessionId), query, request.signal));
@@ -39,7 +50,7 @@ export function registerRoutes(ctx, service) {
     }],
   };
   for (const [path, [method, handler]] of Object.entries(handlers)) {
-    ctx.effect(() => ctx.connection.fetch.register({ path, methods: [method], requestBody: 'buffered', fetch(request) {
+    ctx.effect(() => ctx.connection.fetch.register({ path, methods: Array.isArray(method) ? method : [method], requestBody: 'buffered', fetch(request) {
       const scoped = new Request(request, { signal: AbortSignal.any([request.signal, lifetime.signal]) });
       const task = handler(scoped).catch((error) => json({ error: String(error.message ?? error), code: error.code ?? 'host_error' }, error.status ?? 400));
       pending.add(task);

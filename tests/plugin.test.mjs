@@ -112,8 +112,8 @@ test('host guidance accompanies the entry skill without rewriting a user case sk
     const skills = await bundledSkills(skill);
     assert.equal(skills.length, 3);
     const entry = skills[0].content;
-    assert.match(entry, /用户明确要求多智能体协作时[^\n]+先调用 DSH 原生 subagent/);
-    assert.ok(entry.indexOf('先调用 DSH 原生 subagent') < entry.indexOf('运行测试。'));
+    assert.match(entry, /autoSkill 调用会自动组队/);
+    assert.ok(entry.indexOf('autoskill_swarm') < entry.indexOf('运行测试。'));
     assert.match(skills[0].content, /不要为 autoSkill 自动创建宿主待办/);
     assert.match(skills[0].content, /不调用 todo_write 展示测试计划/);
     assert.match(skills[0].content, /report.build 返回 status 为 complete/);

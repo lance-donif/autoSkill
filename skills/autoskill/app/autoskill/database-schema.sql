@@ -84,3 +84,21 @@ CREATE TABLE IF NOT EXISTS execution_requests (
   id TEXT PRIMARY KEY, scope TEXT NOT NULL, idempotency_key TEXT NOT NULL,
   payload_hash TEXT NOT NULL, payload TEXT NOT NULL, run_id TEXT NOT NULL UNIQUE,
   created_at TEXT NOT NULL, UNIQUE(scope,idempotency_key));
+
+CREATE TABLE IF NOT EXISTS swarm_runs (
+  id TEXT PRIMARY KEY, root_session_id TEXT NOT NULL, invocation_id TEXT NOT NULL, title TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'starting', created_at TEXT NOT NULL, UNIQUE(root_session_id,invocation_id));
+CREATE TABLE IF NOT EXISTS swarm_members (
+  run_id TEXT NOT NULL REFERENCES swarm_runs(id) ON DELETE CASCADE, id TEXT NOT NULL, name TEXT NOT NULL,
+  role TEXT NOT NULL, session_id TEXT NOT NULL, parent_session_id TEXT, mode TEXT NOT NULL, status TEXT NOT NULL,
+  PRIMARY KEY(run_id,id), UNIQUE(run_id,session_id));
+CREATE INDEX IF NOT EXISTS swarm_members_session ON swarm_members(session_id,run_id);
+CREATE UNIQUE INDEX IF NOT EXISTS swarm_child_session ON swarm_members(session_id) WHERE role != 'coordinator';
+CREATE TABLE IF NOT EXISTS swarm_posts (
+  run_id TEXT NOT NULL REFERENCES swarm_runs(id) ON DELETE CASCADE, seq INTEGER NOT NULL, author TEXT NOT NULL,
+  recipients TEXT NOT NULL, mentions TEXT NOT NULL, body TEXT NOT NULL, at TEXT NOT NULL, kind TEXT NOT NULL,
+  request_id TEXT NOT NULL, fingerprint TEXT NOT NULL, PRIMARY KEY(run_id,seq), UNIQUE(run_id,author,request_id));
+CREATE TABLE IF NOT EXISTS swarm_items (
+  run_id TEXT NOT NULL REFERENCES swarm_runs(id) ON DELETE CASCADE, id TEXT NOT NULL, title TEXT NOT NULL,
+  expected TEXT NOT NULL, assignee TEXT NOT NULL, version INTEGER NOT NULL, status TEXT NOT NULL,
+  PRIMARY KEY(run_id,id));

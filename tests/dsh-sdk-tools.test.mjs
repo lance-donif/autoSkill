@@ -1,4 +1,5 @@
-// Real DSH 0.2.2-rc.1 SDK integration, without a remote model or DSH Web UI.
+// Real DSH SDK integration without a remote model or DSH Web UI.
+// The original suite targets rc.1. Set AUTOSKILL_DSH_DESKTOP_SDK_ROOT for the separate rc.5 checks.
 // Set AUTOSKILL_DSH_SDK_ROOT to a provisioned directory containing node_modules.
 // This file also exports fixtures for dsh-session-context.test.mjs; imports do not rerun its tests.
 import test from 'node:test';
@@ -12,6 +13,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { runInNewContext } from 'node:vm';
 import { setTimeout as delay } from 'node:timers/promises';
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -267,7 +269,368 @@ async function finishedRun(service, owner, runId) {
   assert.fail('the real queued run did not finish with a ready report: ' + JSON.stringify({ id: runId, status: finished?.status }));
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Export a disposable local plugin only when requested. The test runner never installs it.
+async function writeDesktopProbe() {
+  const id = 'dsh-plugin-mock-host-probe';
+  const root = await mkdtemp(join(tmpdir(), id + '-'));
+  const manifest = {
+    name: id, version: '0.0.3', private: true, type: 'module', main: './index.mjs',
+    exports: { '.': './index.mjs', './client': './client.js', './package.json': './package.json',
+      './cordis.patch.yml': './cordis.patch.yml' },
+    dsh: { bundle: { patch: './cordis.patch.yml' }, client: { platform: 'web', inject: [
+      '@deepseek-ai/dsh-client-ui-sidebar-right', '@deepseek-ai/dsh-client-ui-subagent', '@deepseek-ai/dsh-client-ui-tool',
+    ] } },
+  };
+  function apply(ctx) {
+    ctx.skills.register({ name: 'mock-other', description: '只读调用来源探针', source: 'mock-probe', content: '只回复 mock。' });
+    ctx.tools.register({
+      name: 'mock_host_probe', description: '读取当前测试会话的结构化标识，显示右栏与成员入口。',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+      output: { schema: { type: 'object', properties: {}, additionalProperties: true },
+        render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }] },
+      execute(_args, { agent }) {
+        const events = agent.session.snapshotEvents();
+        const children = events.filter((e) => e.type === 'subagent/catalog' && e.data.mode !== 'external')
+          .map(({ data }) => ({ childSessionId: data.childId, parentSessionId: agent.id, mode: data.mode }));
+        const signals = [];
+        for (const event of events) {
+          const { type, seq, data } = event;
+          if (type === 'tool/call' && data.name === 'skill') {
+            let skill;
+            try { skill = JSON.parse(data.arguments).name; } catch { /* Incomplete tool arguments. */ }
+            signals.push({ seq, type, callId: data.callId, skill: skill ?? null });
+          } else if (type === 'tool/result') {
+            signals.push({ seq, type, callId: data.callId, isError: data.result?.isError ?? null });
+          } else if (type === 'user/message') {
+            const source = data.source;
+            if (source?.kind === 'skill-invocation' || source?.kind === 'user') {
+              signals.push({ seq, type, id: data.id, origin: source.kind, skill: source.name ?? null, rpcId: source.rpcId ?? null });
+            }
+          } else if (type === 'agent/inbox/spliced') {
+            for (const m of data.inserted ?? []) {
+              if (m.source.kind === 'agent-message') signals.push({ seq, id: m.id, sender: m.source.senderSessionId });
+            }
+          } else if (type === 'turn/end') signals.push({ seq, type, reason: data.reason.kind });
+        }
+        return { sessionId: agent.id, rootId: ctx.subagents.rootOf(agent).id, status: agent.status,
+          parentSession: agent.session.header.parentSession ?? null, children, signals: signals.slice(-40) };
+      },
+    });
+  }
+  function clientFactory(require) {
+    const React = require('react');
+    const h = React.createElement;
+    return { inject: ['slots', 'sidebarRight', 'sidebarRightTabs', 'uiWorkspace', 'sessions'], apply(ctx) {
+      function MemberPanel({ sessionId, useCatalog }) {
+        const catalog = useCatalog((state) => state.projectionsBySession[sessionId]);
+        const [attempt, setAttempt] = React.useState(0);
+        const [error, setError] = React.useState('');
+        React.useEffect(() => {
+          let mounted = true;
+          setError('');
+          ctx.sessions.refreshProjections(sessionId).catch(() => {
+            if (mounted) setError('成员列表读取失败');
+          });
+          return () => { mounted = false; };
+        }, [sessionId, attempt]);
+        let rows;
+        if (error || catalog?.state === 'error' || catalog?.state === 'migration-required') {
+          rows = h('p', null, error || '此会话的成员列表暂不可用', ' ',
+            h('button', { type: 'button', onClick: () => setAttempt(attempt + 1) }, '重试'));
+        } else if (catalog?.state !== 'ready') {
+          rows = h('p', { role: 'status' }, '正在读取成员…');
+        } else {
+          const members = (catalog.values.subagentCatalog ?? []).filter((entry) => entry.mode !== 'external');
+          rows = members.length ? h('ul', null, ...members.map((entry) =>
+            h('li', { key: entry.id }, h('button', {
+              type: 'button',
+              onClick: () => ctx.uiWorkspace.openSession({
+                parentSessionId: sessionId, childSessionId: entry.id, mode: entry.mode,
+              }),
+            }, entry.name || entry.label || entry.id), ' ', h('code', null, entry.id)))) : h('p', null, '暂无成员');
+        }
+        return h('section', null, h('p', null, '右栏探针 · ' + sessionId), h('h3', null, '本地成员'), rows);
+      }
+      const kind = 'mock-host-probe';
+      const id = 'dsh-plugin-mock-host-probe';
+      const title = () => 'autoSkill 宿主探针';
+      ctx.effect(() => ctx.sidebarRightTabs.register({
+        id, kind, title, multiple: false,
+        guide: [{ id: 'open', order: 30, title }],
+      }));
+      ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register(
+        { name: 'sidebar.right.pane.tab', key: id, inject: (sessionId) => ({ sessionId, hooks: { catalog: ctx.sessions.list } }) },
+        (props) => h(MemberPanel, { ...props, key: props.sessionId }),
+      )));
+      ctx.effect(() => ctx.slots.inject('tool.call.toolview', () => ctx.slots.register(
+        { name: 'tool.call.toolview', key: 'mock_host_probe' }, ({ phase, block }) => {
+          if (phase !== 'result') return h('span', null, '正在读取探针');
+          const part = block?.content?.find((item) => item.type === 'text');
+          let receipt;
+          try { receipt = JSON.parse(part?.text); } catch { return h('span', null, '探针回执不可解析'); }
+          return h('section', null,
+            h('button', { onClick: () => ctx.sidebarRight.openTabIn(receipt.sessionId, kind) }, '打开测试右栏'),
+            ...receipt.children.map((address) => h('button', { key: address.childSessionId,
+              onClick: () => ctx.uiWorkspace.openSession(address) }, '打开成员 ' + address.childSessionId)),
+            h('pre', null, JSON.stringify(receipt, null, 2)));
+        },
+      )));
+    } };
+  }
+  await Promise.all([
+    writeFile(join(root, 'package.json'), JSON.stringify(manifest, null, 2)),
+    writeFile(join(root, 'cordis.patch.yml'), '- insert:\n    - id: mock-host-probe\n      name: ' + id + '\n'),
+    writeFile(join(root, 'index.mjs'), "export const inject = ['tools', 'skills', 'subagents'];\nexport " + apply.toString()),
+    writeFile(join(root, 'client.js'), 'window.__ModuleLoader__.load({id:' + JSON.stringify(id) + ',factory:' + clientFactory.toString() + '});'),
+  ]);
+  return root;
+}
+
+const direct = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (direct && process.argv[2] === '--write-desktop-probe') {
+  console.log(await writeDesktopProbe());
+} else if (direct) {
+  test('空白会话：探针启用时注册右栏开始页入口及对应页面', async (t) => {
+    const root = await writeDesktopProbe();
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const source = await readFile(join(root, 'client.js'), 'utf8');
+    const tabs = [];
+    const slots = [];
+    const refreshes = [];
+    const opened = [];
+    const state = { projectionsBySession: {
+      'mock-empty': { state: 'ready', values: {} },
+      'mock-parent': { state: 'ready', values: { subagentCatalog: [
+        { id: 'mock-child', name: '成员 A', mode: 'continuable' }, { id: 'mock-external', mode: 'external' },
+      ] } },
+    } };
+    const react = {
+      createElement: (type, props, ...children) => ({ type, props, children }),
+      useEffect: (effect) => effect(),
+      useState: (value) => [value, () => {}],
+    };
+    const context = {
+      effect: (register) => register(),
+      sidebarRightTabs: { register: (tab) => tabs.push(tab) },
+      sessions: { list: { getSnapshot: () => state }, refreshProjections: async (id) => { refreshes.push(id); } },
+      uiWorkspace: { openSession: (address) => opened.push({ ...address }) },
+      slots: {
+        inject: (_name, register) => register(),
+        register: (definition, render) => slots.push({ definition, render }),
+      },
+    };
+    runInNewContext(source, {
+      window: { __ModuleLoader__: { load: ({ factory }) => factory(() => react).apply(context) } },
+    });
+    assert.equal(tabs.length, 1);
+    const [tab] = tabs;
+    assert.equal(tab.guide[0].title(), 'autoSkill 宿主探针');
+    const body = slots.find(({ definition }) => definition.name === 'sidebar.right.pane.tab' && definition.key === tab.id);
+    assert.ok(body);
+    function panel(sessionId) {
+      const { hooks } = body.definition.inject(sessionId);
+      const view = body.render({ sessionId, useCatalog: (select) => select(hooks.catalog.getSnapshot()) });
+      return view.type(view.props);
+    }
+    assert.match(JSON.stringify(panel('mock-empty')), /暂无成员/);
+    assert.match(JSON.stringify(panel('mock-loading')), /正在读取成员/);
+    const view = panel('mock-parent');
+    assert.doesNotMatch(JSON.stringify(view), /mock-external/);
+    const button = view.children[2].children[0].children[0];
+    assert.equal(button.children[0], '成员 A');
+    button.props.onClick();
+    assert.deepEqual(opened, [{ parentSessionId: 'mock-parent', childSessionId: 'mock-child', mode: 'continuable' }]);
+    assert.deepEqual(refreshes, ['mock-empty', 'mock-loading', 'mock-parent']);
+  });
+
+  // The desktop probes have their own SDK pin. The rc.1 acceptance above remains independent.
+  const desktopRoot = process.env.AUTOSKILL_DSH_DESKTOP_SDK_ROOT;
+  const desktopSkip = desktopRoot ? false : '请指定解包后的 rc.5 dsh 目录，以运行桌面 SDK 探针。';
+  async function desktopSdk(name) {
+    const requireDesktop = createRequire(join(resolve(desktopRoot), 'package.json'));
+    const id = '@deepseek-ai/' + name;
+    if (name.startsWith('dsh-')) {
+      const manifest = requireDesktop(id + '/package.json');
+      assert.equal(manifest.version, '0.2.2-rc.5', id);
+    }
+    return import(pathToFileURL(requireDesktop.resolve(id)).href);
+  }
+
+  test('rc.5 桌面 SDK：用户手势、模型工具及重复执行的消息身份', { skip: desktopSkip }, async (t) => {
+    const workspace = await mkdtemp(join(tmpdir(), 'mock-skill-probe-'));
+    t.after(() => rm(workspace, { recursive: true, force: true }));
+    const { Context } = await desktopSdk('cordis');
+    const ctx = new Context();
+    t.after(() => ctx.fiber.dispose());
+    for (const name of ['dsh-session-projection', 'dsh-system-prompt', 'dsh-tools', 'dsh-agent',
+      'dsh-session', 'dsh-llm', 'dsh-agent-loop', 'dsh-fs-local', 'dsh-working-directory',
+      'dsh-skill', 'dsh-tool-skill', 'dsh-tool-executor-native']) {
+      const module = await desktopSdk(name);
+      await ctx.plugin(module.default ?? module, name === 'dsh-fs-local' ? { cwd: workspace }
+        : name === 'dsh-working-directory' ? { defaultDirectory: workspace } : {});
+    }
+    const { agent } = await ctx.agents.create({ sessionId: 'mock-lead', meta: { cwd: workspace } });
+    const { createUserMessage } = await desktopSdk('dsh-llm');
+    const signal = new AbortController().signal;
+    for (const name of ['autoskill', 'mock-other']) {
+      ctx.skills.register({ name, source: 'mock-probe', description: 'Mock probe', content: 'mock instructions' });
+    }
+    const gesture = (name) => createUserMessage({
+      source: { kind: 'user' }, content: [{ type: 'text', text: '/' + name }],
+    });
+    async function prepare(...messages) {
+      const decision = await agent.dispatch.waterfall('agent/pre-step', {
+        messages, turn: 1, step: 1, signal,
+      }, async () => ({ kind: 'enter', messages }));
+      return decision.messages.filter((item) => item.source.kind === 'skill-invocation');
+    }
+    const original = gesture('autoskill');
+    const first = await prepare(original);
+    const repeated = await prepare(original);
+    assert.equal((await prepare(original, gesture('autoskill'))).length, 1);
+    assert.deepEqual(first.map((m) => m.source.name), ['autoskill']);
+    assert.deepEqual(repeated.map((m) => m.source.name), ['autoskill']);
+    assert.notEqual(repeated[0].id, first[0].id);
+    assert.notEqual(gesture('autoskill').id, original.id);
+    assert.deepEqual((await prepare(gesture('mock-other'))).map((m) => m.source.name), ['mock-other']);
+    const callId = 'mock-skill-call';
+    const batch = await ctx.tools.execute({ agent, signal, calls: [
+      { type: 'tool_call', id: callId, name: 'skill', arguments: JSON.stringify({ name: 'autoskill' }) },
+    ] });
+    assert.equal(batch.results[0].callId, callId);
+    assert.equal(batch.results[0].result.value.name, 'autoskill');
+  });
+
+  test('rc.5 正式 Swarm：调用、真实成员、定向派工和公开消息', {skip:desktopSkip}, async (t) => {
+    const kernel = await kernelFixture(t);
+    const {Context} = await desktopSdk('cordis');
+    const ctx = new Context();
+    t.after(() => ctx.fiber.dispose());
+    for (const name of ['dsh-session-projection','dsh-system-prompt','dsh-tools','dsh-agent','dsh-session',
+      'dsh-llm','dsh-agent-loop','dsh-fs-local','dsh-working-directory','dsh-session-persistence-jsonl',
+      'dsh-session-query','dsh-subagent','dsh-agent-team','dsh-skill','dsh-tool-executor-native','dsh-subagent-spawn-in-process']) {
+      const mod = await desktopSdk(name);
+      const config = name === 'dsh-subagent-spawn-in-process' ? {providerName:'spawn'}
+        : name === 'dsh-session-persistence-jsonl' ? {root:kernel.workspace}
+        : name === 'dsh-working-directory' ? {defaultDirectory:kernel.workspace}
+        : name === 'dsh-fs-local' ? {cwd:kernel.workspace} : {};
+      await ctx.plugin(mod.default ?? mod,config);
+    }
+    const {HostService} = await import('../plugin/host-service.mjs');
+    const {attachSwarmLifecycle} = await import('../plugin/swarm-lifecycle.mjs');
+    const {registerSwarmTool} = await import('../plugin/host-swarm-tool.mjs');
+    const svc = new HostService({origin:kernel.origin,workspace:kernel.workspace});
+    attachSwarmLifecycle(ctx,svc);
+    registerSwarmTool(ctx,svc);
+    const {agent} = await ctx.agents.create({sessionId:'mock-team-root',meta:{cwd:kernel.workspace}});
+    const {createUserMessage} = await desktopSdk('dsh-llm');
+    const inject = (name) => createUserMessage({source:{kind:'skill-invocation',name,form:'instructions'},content:[{type:'text',text:'mock instructions'}]});
+    agent.session.append('user/message',inject('mock-other'),{surfaceOp:'append'});
+    assert.equal((await svc.swarm(agent,{op:'lookup'})).team,null);
+    const invocation = inject('autoskill');
+    agent.session.append('user/message',invocation,{surfaceOp:'append'});
+    await svc.waitForSwarm(agent.id);
+    const lookup = await svc.swarm(agent,{op:'lookup'});
+    assert.equal(lookup.team?.status,'active',JSON.stringify(lookup));
+    assert.equal(lookup.members.length,4);
+    assert.equal(agent.session.snapshotEvents().filter((e) => e.type === 'subagent/catalog').length,3);
+    agent.session.append('user/message',invocation,{surfaceOp:'append'});
+    await svc.waitForSwarm(agent.id);
+    assert.equal((await svc.swarm(agent,{op:'lookup'})).teams.length,1);
+    const signal = new AbortController().signal;
+    const send = async (owner,input) => {
+      const batch = await ctx.tools.execute({agent:owner,signal,calls:[{type:'tool_call',id:'mock-'+input.request_id,name:'autoskill_swarm',arguments:JSON.stringify(input)}]});
+      assert.equal(Boolean(batch.results[0].result.isError),false,JSON.stringify(batch.results[0]));
+      return batch.results[0].result.value;
+    };
+    const task = await send(agent,{op:'assign',request_id:'mock-assign',item_id:'mock-item',assignee:'worker-a',title:'mock title',expected:'mock expected'});
+    assert.equal(task.items[0].assignee,'worker-a');
+    assert.ok(!task.warnings?.length,JSON.stringify(task.warnings));
+    const target = task.members.find((m) => m.id === 'worker-a');
+    const childSnapshot = await svc.swarm(target.session_id,{op:'lookup'});
+    assert.equal(childSnapshot.team.id,task.team.id);
+    assert.ok(childSnapshot.posts.some((p) => p.author === 'coordinator' && p.mentions.includes('worker-a')));
+    const repeated = await send(agent,{op:'assign',request_id:'mock-assign',item_id:'mock-item',assignee:'worker-a',title:'mock title',expected:'mock expected'});
+    assert.equal(repeated.posts.length,task.posts.length);
+    agent.session.append('user/message',inject('autoskill'),{surfaceOp:'append'});
+    await svc.waitForSwarm(agent.id);
+    assert.equal((await svc.swarm(agent,{op:'lookup'})).teams.length,2);
+  });
+
+  test('rc.5 桌面 SDK：团队投影、任务读取及额度分类', { skip: desktopSkip }, async (t) => {
+    const { Context } = await desktopSdk('cordis');
+    const workspace = await mkdtemp(join(tmpdir(), 'mock-team-probe-'));
+    const ctx = new Context();
+    t.after(async () => {
+      await ctx.fiber.dispose();
+      await rm(workspace, { recursive: true, force: true, maxRetries: 3 });
+    });
+    for (const name of ['dsh-session-projection', 'dsh-system-prompt', 'dsh-tools', 'dsh-agent',
+      'dsh-session', 'dsh-llm', 'dsh-agent-loop', 'dsh-fs-local', 'dsh-working-directory',
+      'dsh-session-persistence-jsonl', 'dsh-subagent', 'dsh-agent-team', 'dsh-skill', 'dsh-tool-executor-native']) {
+      const module = await desktopSdk(name);
+      const config = name === 'dsh-session-persistence-jsonl' ? { root: workspace }
+        : name === 'dsh-fs-local' ? { cwd: workspace }
+          : name === 'dsh-working-directory' ? { defaultDirectory: workspace } : {};
+      await ctx.plugin(module.default ?? module, config);
+    }
+    const { agent } = await ctx.agents.create({ sessionId: 'mock-root', meta: { cwd: workspace } });
+    assert.equal(ctx.subagents.rootOf(agent).id, agent.id);
+    assert.equal(agent.status, 'idle');
+    await ctx.agentTeams.setEnabled(agent, true);
+    assert.equal(ctx.agentTeams.isEnabled(agent), true);
+    assert.deepEqual(ctx.agentTeams.listTasks(agent), []);
+    const signal = new AbortController().signal;
+    await ctx.agentTeams.createTask(agent, { subject: 'mock-task', description: 'mock check' }, signal);
+    assert.deepEqual(ctx.agentTeams.listTasks(agent).map((task) => task.subject), ['mock-task']);
+    const spawnProvider = await desktopSdk('dsh-subagent-spawn-in-process');
+    await ctx.plugin(spawnProvider, { providerName: 'mock-spawn' });
+    const worker = await ctx.subagents.startActivation({
+      parent: agent, provider: 'mock-spawn', name: 'mock-worker', label: 'mock worker',
+      childId: 'mock-child', prompt: [{ type: 'text', text: 'mock task' }], signal, delivery: 'parent',
+    });
+    assert.equal(worker.name, 'mock-worker');
+    const child = ctx.agents.get('mock-child');
+    async function waitForIdle() {
+      const deadline = Date.now() + 3000;
+      while (child.status !== 'idle' && Date.now() < deadline) await delay(10);
+      assert.equal(child.status, 'idle');
+    }
+    await waitForIdle();
+    const before = child.session.snapshotEvents().length;
+    assert.equal(ctx.subagents.rootOf(child), agent);
+    const delivery = await ctx.subagents.sendMessage(agent, child.id, [{ type: 'text', text: 'mock-relay' }], { signal });
+    assert.equal(typeof delivery, 'string');
+    await waitForIdle();
+    const events = child.session.snapshotEvents().slice(before);
+    const relay = events.flatMap((event) => event.data.inserted ?? []).find((message) => message.id === delivery);
+    assert.equal(relay.source.senderSessionId, agent.id);
+    assert.equal(relay.source.kind, 'agent-message');
+    assert.ok(relay.content.some((block) => block.text === 'mock-relay'));
+    assert.ok(events.some((event) => event.type === 'turn/start'));
+    assert.ok(events.some((event) => event.type === 'turn/end'));
+    assert.equal(ctx.agentTeams.listTasks(agent).length, 1);
+    const request = { childSessionId: child.id, requestId: 'mock-repeat', delivery: 'queue',
+      content: [{ type: 'text', text: 'mock repeat' }] };
+    const copies = await Promise.all([ctx.subagents.prompt(request, signal), ctx.subagents.prompt(request, signal)]);
+    assert.notEqual(copies[0].messageId, copies[1].messageId);
+    const { isQuotaExceededError } = await desktopSdk('dsh-llm');
+    assert.equal(isQuotaExceededError('insufficient quota'), true);
+    assert.equal(isQuotaExceededError('rate limit'), false);
+
+    const probeDir = await writeDesktopProbe();
+    t.after(() => rm(probeDir, { recursive: true, force: true }));
+    const probe = await import(pathToFileURL(join(probeDir, 'index.mjs')).href);
+    await ctx.plugin(probe);
+    const batch = await ctx.tools.execute({ agent, signal, calls: [
+      { type: 'tool_call', id: 'mock-probe-call', name: 'mock_host_probe', arguments: '{}' },
+    ] });
+    const receipt = batch.results[0].result.value;
+    assert.ok(receipt, JSON.stringify(batch.results[0]));
+    assert.equal(receipt.rootId, agent.id);
+    assert.ok(receipt.children.some((address) => address.childSessionId === child.id && address.parentSessionId === agent.id));
+  });
+
   test('real DSH native and Node PTC run_code share one kernel request and preserve business failure', { skip: sdkSkip }, async (t) => {
     const { kernel, ctx, owner, call, ptc, requests, agent } = await toolFixture(t);
     for (const name of ['autoskill_read', 'autoskill_task']) {

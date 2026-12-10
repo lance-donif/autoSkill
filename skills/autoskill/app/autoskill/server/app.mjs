@@ -24,6 +24,7 @@ import * as planMod from '../plan.mjs';
 import * as dataPreferences from '../data-preferences.mjs';
 import * as dataStore from '../data-store.mjs';
 import * as database from '../database.mjs';
+import { swarmAssignment, swarmBrowserSession, swarmRequest } from '../swarm-store.mjs';
 import * as deletion from '../deletion.mjs';
 import * as demo from '../demo.mjs';
 import * as executionInputs from '../execution-inputs.mjs';
@@ -118,7 +119,7 @@ const RAW_INTERACTIVE_OPS = new Set([
 const SUBMIT_ENVELOPE_KEYS = new Set([
   'project_id', 'from_browser_draft', 'browser_session', 'wait', 'wait_seconds',
   'plan', 'update', 'update_expected', 'headed', 'idempotency_key', 'request_id',
-  'binding_id', 'binding_token', 'task_session_id', 'host', 'host_session_id', 'item', 'bug', 'defer_verify',
+  'binding_id', 'binding_token', 'task_session_id', 'host', 'host_session_id', 'item', 'bug', 'defer_verify', 'swarm_item_id',
 ]);
 
 export function deleteCasesPayload(items) {
@@ -2557,6 +2558,10 @@ function registerOverviewRoutes(app) {
   });
 
   app.post('/api/browser/raw', { body: { required: true } }, async ({ request, body }) => {
+    if (request.headers.get('x-autoskill-host') === 'dsh') {
+      const owned = swarmBrowserSession(identityHeader(request,'x-autoskill-host-session'),body.session);
+      if (owned) body.session = owned;
+    }
     const out = await executeBrowserRaw(body, request);
     if (request.headers.get('x-autoskill-host') !== 'dsh' || out instanceof Response) return out;
     const hostSess = identityHeader(request, 'x-autoskill-host-session') || '';
@@ -2888,6 +2893,9 @@ function registerDeletionRoutes(app) {
     const hostSessionId = identityHeader(request, 'x-autoskill-host-session') || '';
     const taskSessionId = identityHeader(request, 'x-autoskill-session') || '';
     const rawPid = String(body.project_id || '').trim();
+    const swarmItem = swarmAssignment(hostSessionId,body.swarm_item_id);
+    const memberSession = swarmBrowserSession(hostSessionId,body.browser_session);
+    if (memberSession) body.browser_session = memberSession;
     const fallbackDraftForPid = browserDraft.findDraftForHostSession(hostSessionId, { taskSessionId });
     const projectId = resolveOrAutoBindProject({
       projectId: rawPid,
@@ -3214,6 +3222,14 @@ function registerDeletionRoutes(app) {
         });
         receipt.data_chain = { ended: false, stages: chainLength };
       }
+    }
+    if (swarmItem && receipt.candidate_id) {
+      const replay = receipt.run_ids?.length ? receipt.run_ids.join('、') : '待回放';
+      const note = receipt.verdict?.message || receipt.status || '已保存';
+      const evidence = '工作项 '+swarmItem.item_id+'（指派版本 '+swarmItem.version+'），候选 '+receipt.candidate_id+'，用例 '+(receipt.case_ids ?? [stagedId]).join('、')+'，冷回放 '+replay+'。'+note;
+      swarmRequest({op:'post',session_id:hostSessionId,run_id:swarmItem.run_id,kind:'evidence',
+        request_id:'case-'+receipt.candidate_id,body:evidence});
+      receipt.swarm = {...swarmItem,candidate_id:receipt.candidate_id,run_ids:receipt.run_ids ?? []};
     }
     const settled = deferred || (Boolean(verdict) && !redo);
     let shouldResetDraft = publishedCount > 0 && !body.as_login;
@@ -3714,6 +3730,14 @@ function registerContextRoutes(app) {
 let hostCompactionState = null;
 
 function registerHostRoutes(app) {
+  app.post('/api/host/swarm', { body: { required: true } }, ({ request, body }) => {
+    const session = identityHeader(request, 'x-autoskill-host-session');
+    if (request.headers.get('x-autoskill-host') !== 'dsh' || !session || session !== body.session_id) {
+      return Response.json({error: 'Swarm 需要当前 DSH 会话'}, {status: 403});
+    }
+    try { return swarmRequest(body); }
+    catch (error) { return Response.json({error: error.message}, {status: 400}); }
+  });
   app.post('/api/host/compaction-state', { body: { required: true } }, ({ body }) => {
     hostCompactionState = { ok: body.ok === true, enabled: body.enabled === true, tier: typeof body.tier === 'string' ? body.tier : null,
       reason: typeof body.reason === 'string' ? body.reason.slice(0, 200) : null, at: new Date().toISOString() };

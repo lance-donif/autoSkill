@@ -89,6 +89,8 @@ edit("apps/server/src/b.ts", [
 ])
 PY
 
+目录维护入口见[仓库 README 的源码目录索引](README.md#源码目录索引)。
+
 ## 规则对应脚本
 
 | 规则类别 | 执行脚本 |
@@ -120,9 +122,13 @@ PY
 | 设置页与数据管理页一键「清空用例与缓存」（`POST /api/data/clear` → `dataStore.clearData`）：弹窗确认范围后清空数据库用例/运行/结果/宿主绑定、`.local/*` 缓存与证据库、`autoSkill交付/`，并按选项清理 `projects/*`、`credentials.json` 与 `~/.autoskill/maintenance` 锁缓存（保留 `settings.json` 与 `data-root.json`，Windows 中文路径使用 `unlinkSync`/`rmdirSync` 递归删除规避 Node 24 `rmSync` 静默跳过） | [skills/autoskill/app/autoskill/data-store.mjs](skills/autoskill/app/autoskill/data-store.mjs) / [tests/data-sync-share.test.mjs](tests/data-sync-share.test.mjs) |
 | `#/cases` XPath/CSS 控件名提取、`#/runs` 行与详情冗余提示清理、`最近执行` 胶囊等宽对齐、窄屏桌面顶部导航栏与手机端折叠切换 | [skills/autoskill/app/ui/js/pages/cases.js](skills/autoskill/app/ui/js/pages/cases.js) / [skills/autoskill/app/ui/css/base.css](skills/autoskill/app/ui/css/base.css) / [tests/ui-feedback-fixes-e2e.test.mjs](tests/ui-feedback-fixes-e2e.test.mjs) |
 
+## DSH Swarm 的开发验证
+
+正式插件的 `autoskill_swarm` 工具与会话右栏共用服务端团队记录。设置 `AUTOSKILL_DSH_DESKTOP_SDK_ROOT` 指向 rc.5 SDK 后，用 `node --test --test-name-pattern="rc.5 正式 Swarm" tests/dsh-sdk-tools.test.mjs` 核对 Skill 触发、真实子会话、公开帖子和定向派工。普通 CLI 不创建团队。
+
 ## 未完成任务
 
-- DSH 调用 autoSkill 自动启动 Swarm 的分工、看板和实机验收范围见[正式设计](docs/designs/autoskill-swarm.md)与[概念评审](concepts_brief.md)。
+- DSH 调用 autoSkill 自动启动 Swarm 的分工、看板和实机验收范围见[正式设计](docs/designs/autoskill-swarm.md)、[概念评审](concepts_brief.md)与[设计审查报告（第5轮已处理）](goldfish_review_report.md)。
 
 - **真实 DSH + 内网站点确认（本地靶场已通过，需人工在 DSH 内复核）**：同一句需求在真实 DSH 跑一遍，重点看每步是否还触发 DSH 压缩（DSH 默认在 `min(0.8×窗口, 窗口−输出上限−65536)` 处开始压缩，127K 窗口、32K 输出上限的模型只有约 2.9 万 token，基础提示词就占 1.7 万，越线后每步都压缩；已加「DSH 压缩优化」开关改 `headroomTokens`，但写入宿主配置这一步只用替身验证过，需在真实 DSH 里打开开关后确认菜单显示“已在 DSH 生效”且不再每步压缩）、Vue 2 普通元素上的 `@click` 仍拿不到 `@eN`（带文字的快照里能看到文字，用 `text=` 点）、点“确定”后结果里是否带出校验文字 / 提示消息 / 弹窗消失（若页面什么都不显示只会得到“页面没有变化”，接口静默失败还看不到，需要再加失败请求反馈）、业务域这类被占位文字盖住的下拉框是否一次点开、配置页点“返回”出现“离开此网站？”后是否直接回到列表并在 `messages` 里看到“已自动选择离开”（本地回环页面已通过；非 DSH 的 CLI 录制路径在弹窗打开时仍可能卡在 `get url`）、“页面上还有 N 项没测”的点名是否把模型带去测发布/下线等状态切换和配置页的各项配置（本地未跑；点名里会混进不值得测的控件，配置项多时一轮调用数会明显变多，是否需要按页面/模块收窄待定）、每个动作多出的 1–2 秒（内部快照）是否可接受、验证码、浏览器重开后是否仍变慢（本地未能复现，已用“连续 3 次超时转阻塞放行”兜底）、30 分钟空闲时长是否够用、模型是否会在拿到用例表/需求文档后先调 `scope.set` 并在 `case.submit` 带 `item`（本地只用驱动脚本走通过，未经模型实测）、中断后新会话是否照 `saved_cases` 与清单进度续测而不重测、空闲关窗后的自动验真是否符合预期（默认在模型停下约 40 分钟后自己回放一遍已保存用例；若模型在这之后才回来，`report.build` 只验证并列出之后新保存的用例，报告和用例库仍是全部）。
 - **保存即回放带来的待确认项（需在真实 DSH 里看）**：每次 `case.submit` 会用同一账号在另一个浏览器里重新登录回放——若被测系统只允许一个账号单点登录，正在录制的浏览器可能被踢下线（本地靶场无此限制，未验证；出现时可在 payload 传 `defer_verify:true` 退回收尾整批验）；每次保存多出一次回放的时间（本地 7–16 秒，带登录和验证码的真实系统会更长，数据链越长越慢）；回放会在被测系统里留下它自己新建的数据（删除用例的回放会删掉自己的那条）。

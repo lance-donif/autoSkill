@@ -179,6 +179,13 @@ export class HostService {
     return parsed;
   }
 
+  async swarm(agent, args, signal) {
+    const session = hostSessionId(agent);
+    return this.request('/api/host/swarm', {
+      body: { ...args, session_id: session }, identity: { host_session_id: session }, signal,
+    });
+  }
+
   async context(agent, query = {}, signal = undefined) {
     const id = hostSessionId(agent);
     const allowed = Object.fromEntries(['binding_id', 'limit', 'cursor', 'runs_limit', 'runs_cursor', 'revision_only'].filter((key) => query[key] !== undefined).map((key) => [key, query[key]]));

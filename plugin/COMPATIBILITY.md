@@ -2,6 +2,39 @@
 
 官方项目：`deepseek-ai/deepseek-harness`
 
+## autoSkill Swarm 第一步：Windows 桌面宿主核实（2026-12-10）
+
+核实版本为本机 DeepSeek Harness Desktop **0.2.2-rc.5**。在临时目录加载该安装包中的真实 SDK，用隔离的测试会话运行。调用来源和主会话重送另用离线模型驱动完整回合。用户提供的桌面截图已确认探针标签打开并显示宿主传入的会话 ID。成员页跳转仍待实机验证。原有 `0.2.2-rc.1` 测试保持独立。
+
+| 能力 | 核实结果 | 对 Swarm 的影响 |
+| --- | --- | --- |
+| 辨认 Skill 和调用来源 | **SDK 已运行。** 显式输入 `/autoskill` 与 `/mock-other`，注入的 `user/message` 分别有对应的 `source.name`，且 `source.kind` 均为 `skill-invocation`。模型主动加载时，在助手消息、`tool/call`、成功的 `tool/result` 之间核对 `skill` 的参数和调用 ID。程序直接执行工具也会触发结果钩子。 | 可以只识别 autoSkill。用户主动选择与模型加载是两条路径；同一回合可同时出现。用助手发出的工具调用判断模型来源。桌面选择器最终发出哪个事件仍需采样。 |
+| 请求重送与去重 | **SDK 已运行。** 主会话 `sessionController.prompt` 同一 `requestId` 并发重送、完成后重送及关闭 JSONL 会话再恢复后重送，均只产生一次注入。另一回合换新 ID 发送相同文本，可见第二次注入。成员 `subagents.prompt` 以同一 `requestId` 并发重送，返回两个不同的 `messageId`，原始消息携带相同 `source.rpcId`。 | 宿主没有经验证的跨入口通用去重键。可用「会话 ID + 事件序号」识别已落盘事件的重读；按原始请求 ID 处理成员重送。两次同名输入若在同一步合并，可能只注入一次。模型 `callId` 跨回合可重复；PTC 子调用还需区分 `subCallId`。不能按注入 ID 或 Skill 名直接计团队数。 |
+| 识别与跳转到成员 | **归属已运行，跳转待点击。** 真实子会话的 `header.parentSession`、`subagents.rootOf(agent).id` 和团队开关可读。同一根会话可承载多次独立调用。桌面自带成员组件使用 `uiWorkspace.openSession({ parentSessionId, childSessionId, mode })`。 | 可定位本地成员及其父会话。探针 0.0.3 的右栏读取当前会话的 subagentCatalog，显示已有本地成员的名称和 ID；成员列表和跳转地址已用夹具验证，真实桌面切换待验。外部成员不在本次导航验证范围内。 |
+| 会话右栏注册和打开 | **右栏标签和会话 ID 渲染已通过桌面实测。** 内置组件通过 `sidebarRightTabs.register` 注册标签类型，再用相同 ID 为 `sidebar.right.pane.tab` 注册内容。`sidebarRight.openTabIn(sessionId, kind)` 的实现依赖已挂载的会话布局。 | 探针 0.0.2 在客户端启用时通过标签类型的 `guide` 注册「autoSkill 宿主探针」。空白会话即可从右栏“开始”页打开；原有结果卡按钮仍可用于验证第二种入口。普通 Markdown 链接、非当前会话打开、面板恢复均未获得实机证据。 |
+| 团队帖子 | **任务和定向消息已运行。** 通过 `agentTeams.listTasks` 读回刚创建的任务。通过 `subagents.sendMessage` 发送后，收件成员的 `agent/inbox/spliced` 能读回同一消息 ID、发送会话和内容；任务数保持原值。所查 `agentTeam` 投影未提供统一公开帖子列表。 | 原生能力够做点对点投递。尚无经验证的全队公开帖子读取接口。若要实现 Board，可由插件单独记录明确发到公共板的帖子、收件人和序号，仅将定向投递用作通知。成员私聊保留在原会话。 |
+| 待命、提及与恢复 | **运行中已观察到唤醒。** 成员空闲后收到定向消息，其日志出现新的 `turn/start` 与 `turn/end`，最终回到 `idle`。宿主循环在状态切换时发出 `agent/status`。 | 可用定向投递唤醒空闲成员。输入普通 `@名字` 是否触发同一路径、重启后未驻留成员能否收到提醒，仍待桌面验证。`idle` 本身不能区分等任务、等人、额度不足。 |
+| 额度耗尽与恢复 | **只验证了错误分类。** 真实 SDK 将额度不足文字与限流文字区分。内置 DeepSeek 提供方将 402 或额度错误映射为 `QUOTA`，普通 429 映射为 `RATE_LIMIT`。未验证全队额度耗尽或补充额度后的主动通知。 | 有明确额度错误时可记录暂停原因。若宿主无恢复通知，由用户显式恢复；一次普通 429 不作为额度耗尽。没有通过消耗真实额度制造故障。 |
+
+### 重跑 SDK 检查
+
+Windows 使用 Node.js 24。将对应安装版本的 `resources/app.asar` 中的 `dsh/` 解包至临时目录，合并 `resources/app.asar.unpacked/dsh/` 中的原生模块；将目录指向包含 `package.json` 和 `node_modules` 的那一层。下面第一行替换为本机的解包路径。
+
+```powershell
+$env:AUTOSKILL_DSH_DESKTOP_SDK_ROOT = '<rc.5 解包后的 dsh 目录>'
+node --test --test-name-pattern='rc.5 桌面 SDK' tests/dsh-sdk-tools.test.mjs
+```
+
+仓库两项 rc.5 回归覆盖 Skill 身份、重处理、真实模型工具执行器、团队任务、定向投递及空闲唤醒、成员请求重送、额度分类和探针服务端回执。主会话请求恢复、模型归因和 PTC 的结果来自本轮单独运行的隔离 SDK 核实。旧版 `AUTOSKILL_DSH_SDK_ROOT` 用于 rc.1；输出 `SKIP` 不能作为通过记录。[SDK 测试与临时桌面探针](../tests/dsh-sdk-tools.test.mjs)
+
+### 需要在 DSH 桌面配合的操作
+
+1. 在仓库根目录执行 `node tests/dsh-sdk-tools.test.mjs --write-desktop-probe`，记下输出的临时目录。在 DSH 插件管理器的安装框粘贴输出的完整目录路径（选包含 package.json 的目录）。需要单文件时，在该目录执行 `npm pack --ignore-scripts`，把生成的 .tgz 文件的绝对路径粘贴到同一安装框。直接填写 package.json 文件路径会报“路径不是有效包”。安装探针，启用后按宿主提示重新加载。使用新的测试会话。探针显示会话、帖子及调用标识，不显示提示词和消息正文。
+2. **先验证默认入口。** 确认插件版本为 0.0.3，打开一个空白会话，展开右侧栏，在“开始”页点「autoSkill 宿主探针」。若当前显示其他标签页，打开右栏的新标签页进入“开始”。预期出现「右栏探针」和当前会话 ID，消息列表仍为空。
+3. 如需另验调用来源，分两轮从桌面选择 **autoSkill**、**mock-other**，随后在同一会话输入「只调用 mock_host_probe」。展开工具结果，分别记录 `origin=skill-invocation` 的 `skill`、事件序号、会话 ID。再用普通文字要求模型加载 autoSkill，检查成功的工具调用；若经 PTC，保留宿主工具详情。验证桌面传输重送需要从发送侧重试**原请求 ID**。重新输入相同文字会产生独立请求；若客户端无法重送同一 ID，请标为未测。
+4. 验证成员跳转时，直接在已有本地成员的协调者会话打开右栏，记下当前会话 ID 和目标成员 ID，点击成员名称。在目标页打开同一探针，核对当前 ID 与目标成员 ID 相同；用宿主导航切回协调者，再核对原 ID。空会话显示「暂无成员」。此项可独立执行，无需完成上一步、发送消息或创建成员。
+5. 给待命成员发送带唯一 Mock 标记的定向消息，再试普通 `@成员名`。记录成员是否开始新回合、发送和接收的消息 ID。若桌面另有全队公开帖子视图，记录入口和该帖的可见范围。仅在已有额度错误时记录错误类型及恢复后是否收到通知。提供 DSH 版本、探针卡和右栏或成员页的截图即可。核实后从 DSH 移除临时探针。
+
 ## 插件做什么
 
 把 `skills/autoskill` 注册为 DSH 技能，启动本机仪表盘，在侧边栏注册两个面板（仪表盘、定时任务），并将工作区及宿主上下文传给技能。面板内容是 `http://127.0.0.1:<端口>` 的页面。

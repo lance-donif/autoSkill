@@ -432,6 +432,7 @@ export function downloadFile(exportId, rootDir = workspace()) {
 }
 
 const CLEAR_CASE_TABLES = [
+  'swarm_items', 'swarm_posts', 'swarm_members', 'swarm_runs',
   'results',
   'runs',
   'deleted_runs',
