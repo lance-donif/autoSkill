@@ -332,17 +332,18 @@ class AssertionDriver {
       if (value) await this.wd.cmd('POST', '/element/' + eid + '/value', { text: String(value) });
     } else if (op === 'select') {
       const ok = await this.wd.executeScript(
-        'const sel = arguments[0], val = arguments[1];'
-        + 'const byVal = Array.from(sel.options).find(o => o.value === val);'
-        + 'const byTxt = Array.from(sel.options).find(o => o.text.trim() === val);'
-        + 'const chosen = byVal || byTxt;'
-        + 'if (!chosen) return false;'
-        + 'sel.value = chosen.value;'
+        'const sel = arguments[0], values = arguments[1];'
+        + 'const opts = Array.from(sel.options);'
+        + 'const chosen = (sel.multiple ? values : values.slice(0, 1)).map(val =>'
+        + 'opts.find(o => o.value === val) || opts.find(o => o.text.trim() === val));'
+        + 'if ((!sel.multiple && !chosen.length) || chosen.some(option => !option)) return false;'
+        + 'if (sel.multiple) for (const option of opts) option.selected = chosen.includes(option);'
+        + 'else sel.value = chosen[0].value;'
         + 'sel.dispatchEvent(new Event("input", { bubbles: true }));'
         + 'sel.dispatchEvent(new Event("change", { bubbles: true }));'
         + 'return true;',
         node,
-        String(value),
+        (Array.isArray(value) ? value : [value]).map(String),
       );
       if (!ok) throw new Error('下拉选项不存在：' + value);
     } else if (op === 'upload') {

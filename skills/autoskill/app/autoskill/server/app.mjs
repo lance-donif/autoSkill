@@ -1460,7 +1460,13 @@ async function prepareInteractiveAction(browserSession, args, draft, draftMeta) 
         execArgs[1] = hitCss(found) || locatorCss(found?.locators) || execArgs[1];
       }
     }
-    if (RAW_TARGETED_WITH_VAL.has(op)) {
+    if (op === 'select' && args.length > 3) {
+      const values = args.slice(2);
+      const options = values.map((value) => secretValue(recCtx, plainSecretRef(value), false));
+      execArgs.splice(2, options.length, ...options.map(([live]) => live));
+      recordedValue = options.map(([, recorded]) => recorded);
+      tokenValues = Object.assign({}, ...values.map((value) => builtinTokenValues(String(value), recCtx.builtins)));
+    } else if (RAW_TARGETED_WITH_VAL.has(op)) {
       const [liveVal, recVal] = secretValue(recCtx, plainSecretRef(args[2]), false);
       execArgs[2] = liveVal;
       recordedValue = recVal;
@@ -1551,7 +1557,8 @@ async function actInFrame(browserSession, prepared, op) {
         await agent.callAsync(browserSession, ['mouse', 'up'], { timeout: 10 });
       }
     } else {
-      const value = op === 'upload' ? execArgs.slice(2) : (execArgs.length > 2 ? execArgs[2] : null);
+      const takesList = op === 'upload' || (op === 'select' && execArgs.length > 3);
+      const value = takesList ? execArgs.slice(2) : (execArgs.length > 2 ? execArgs[2] : null);
       await AttachedPage.open(browserSession, rec, (attached) => attached.act(locator, op, value), { useAsync: true });
     }
   } catch (error) {

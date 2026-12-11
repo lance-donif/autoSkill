@@ -517,7 +517,8 @@ export function recordRawStep(session, args, {
   } else if (TARGETED_WITH_VAL.has(op) && args.length >= 3) {
     const targetObj = normalizeStepTarget(args[1], locators, current.refs);
     if (targetObj) {
-      let value = recordedValue !== null ? String(recordedValue) : String(args[2]);
+      const options = op === 'select' && args.length > 3 ? (recordedValue ?? args.slice(2)).map(String) : null;
+      let value = options ?? String(recordedValue ?? args[2]);
       if (op !== 'select' && value.startsWith('secret:') && secrets.NAME.test(value.slice(7))) {
         value = `\${ENV:${value.slice(7)}}`;
       }

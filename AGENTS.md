@@ -126,6 +126,7 @@ PY
 
 | 数据链前置按原提交顺序展平保存：保留已验证的菜单/iframe 入口，复用同版本路径时不重复执行，前置回放详情保留动作轨迹。续录 iframe 时保留首个前置的起始页导航 | [server/app.mjs](skills/autoskill/app/autoskill/server/app.mjs) / [browser-draft.mjs](skills/autoskill/app/autoskill/browser-draft.mjs) / [replay/ui.mjs](skills/autoskill/app/autoskill/replay/ui.mjs) |
 | 回放点击关闭弹窗：没有显式标签页变更记录时，已关闭的页面回到仍打开的所属窗口，后续步骤从其主页面重新定位 | [replay/playwright-driver.mjs](skills/autoskill/app/autoskill/replay/playwright-driver.mjs) |
+| 多选下拉保留各个选项值，单选仍使用一个值 | [browser-draft.mjs](skills/autoskill/app/autoskill/browser-draft.mjs) / [server/app.mjs](skills/autoskill/app/autoskill/server/app.mjs) / [replay/selenium-export.mjs](skills/autoskill/app/autoskill/replay/selenium-export.mjs) |
 
 ## 未完成任务
 
