@@ -16,11 +16,21 @@ function json(value, status = 200) {
   return Response.json(value, { status, headers: { 'Cache-Control': 'no-store' } });
 }
 
-export function registerRoutes(ctx, service) {
+export function registerHostRoute(ctx, getHostStatus) {
+  ctx.effect(() => ctx.connection.fetch.register({
+    path: '/api/autoskill.host', methods: ['GET'], requestBody: 'buffered',
+    fetch() {
+      const { status, ...body } = getHostStatus();
+      return Promise.resolve(json({ version: 1, ...body }, status));
+    },
+  }), 'autoskill: /api/autoskill.host');
+}
+
+export function registerRoutes(ctx, service, { includeHost = true } = {}) {
   const lifetime = new AbortController();
   const pending = new Set();
+  if (includeHost) registerHostRoute(ctx, () => ({ dashboard_origin: service.spec.origin }));
   const handlers = {
-    '/api/autoskill.host': ['GET', () => Promise.resolve(json({ version: 1, dashboard_origin: service.spec.origin }))],
     '/api/autoskill.context': ['GET', async (request) => {
       const { session_id: sessionId, ...query } = queryOf(request);
       return json(await service.context(hostSessionId(sessionId), query, request.signal));

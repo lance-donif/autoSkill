@@ -64,6 +64,19 @@ window.__ModuleLoader__.load({ id: 'dsh-plugin-autoskill', factory: (require) =>
     return origin.origin;
   }
 
+  function waitForHostRetry(signal) {
+    return new Promise((resolve) => {
+      if (signal.aborted) { resolve(); return; }
+      function finish() {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', finish);
+        resolve();
+      }
+      const timer = setTimeout(finish, 1000);
+      signal.addEventListener('abort', finish, { once: true });
+    });
+  }
+
   function navigation(ctx) {
     const routes = new Map([['autoskill-dashboard', 'dashboard'], ['autoskill-schedules', 'schedules']]);
     const listeners = new Set();
@@ -72,14 +85,27 @@ window.__ModuleLoader__.load({ id: 'dsh-plugin-autoskill', factory: (require) =>
     let disposed = false;
     const emit = () => { for (const fn of listeners) fn(); };
     async function loadHost(current) {
+      const deadline = AbortSignal.timeout(125000);
+      const signal = AbortSignal.any([current.controller.signal, deadline]);
       try {
-        const response = await fetch(routeUrl('host'), { credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.any([current.controller.signal, AbortSignal.timeout(15000)]) });
-        const value = await responseJson(response);
-        const origin = dashboardOrigin(value, response.ok);
-        if (!disposed && !current.controller.signal.aborted) host = { origin, loading: false, error: null };
+        while (!signal.aborted) {
+          const response = await fetch(routeUrl('host'), { credentials: 'same-origin', cache: 'no-store', signal });
+          if (response.status !== 404) {
+            const value = await responseJson(response);
+            if (value?.code !== 'dashboard_starting' || response.status !== 503) {
+              const origin = dashboardOrigin(value, response.ok);
+              if (!disposed && !signal.aborted) host = { origin, loading: false, error: null };
+              return;
+            }
+          }
+          await waitForHostRetry(signal);
+        }
       } catch (error) {
-        if (!disposed && !current.controller.signal.aborted) host = { origin: null, loading: false, error: message(error) };
+        if (!deadline.aborted && !disposed && !signal.aborted) host = { origin: null, loading: false, error: message(error) };
       } finally {
+        if (deadline.aborted && !disposed && !current.controller.signal.aborted) {
+          host = { origin: null, loading: false, error: '等待 autoSkill 仪表盘启动超时，请检查插件是否已启用。' };
+        }
         if (request === current) { request = null; emit(); }
       }
     }

@@ -14,7 +14,7 @@ const context = (sessionId, extra = {}) => ({ version: 1, host_session_id: sessi
   bindings: { items: [{ id: 'binding-a', label: '原任务' }, { id: 'binding-b', label: '第二任务' }], page: {} },
   runs: { items: [], page: {} }, reports: [], ...extra });
 
-function harness(fetcher, hostOrigin = 'http://127.0.0.1:8788', config = { port: 8788 }) {
+function harness(fetcher, hostOrigin = 'http://127.0.0.1:8788', config = { port: 8788 }, hostFetcher) {
   let registration;
   const slots = [];
   const disposers = [];
@@ -35,7 +35,9 @@ function harness(fetcher, hostOrigin = 'http://127.0.0.1:8788', config = { port:
     fetch: (url, options) => {
       const request = { url: new URL(url, 'http://dsh.test/nested/'), options };
       requests.push(request);
-      if (request.url.pathname.endsWith('/api/autoskill.host')) return Promise.resolve(response({ version: 1, dashboard_origin: hostOrigin }));
+      if (request.url.pathname.endsWith('/api/autoskill.host')) {
+        return Promise.resolve(hostFetcher ? hostFetcher() : response({ version: 1, dashboard_origin: hostOrigin }));
+      }
       return Promise.resolve(fetcher ? fetcher(request) : response(context(request.url.searchParams.get('session_id'))));
     },
     setTimeout: (fn, delay) => { const id = ++timerId; timers.set(id, { fn, delay }); return id; },
@@ -149,6 +151,32 @@ test('panels resolve the actual host runtime port before loading any iframe', as
   assert.equal(app.requests[0].url.pathname, '/nested/api/autoskill.host');
   app.events.get('connection/reset')();
   assert.equal(panel.component().tag, 'div');
+  app.dispose();
+});
+
+test('panels wait through legacy 404 and startup 503, then show the dashboard or the startup failure', async () => {
+  const replies = [
+    response(null, 404),
+    response({ code: 'dashboard_starting' }, 503),
+    response({ dashboard_origin: 'http://127.0.0.1:8788' }),
+    response({ code: 'dashboard_start_failed', error: '仪表盘进程提前退出' }, 503),
+  ];
+  const app = harness(undefined, undefined, undefined, () => replies.shift());
+  const { navigation } = app.injected().autoskill;
+  const panel = app.slots.find((entry) => entry.options.key === 'autoskill-dashboard');
+  const pending = navigation.refreshHost();
+  for (let index = 0; index < 2; index++) {
+    await setImmediate();
+    assert.match(text(panel.component()), /正在连接/);
+    const [timer] = app.timers.values();
+    assert.equal(timer.delay, 1000);
+    timer.fn();
+  }
+  await pending;
+  assert.equal(panel.component().tag, 'iframe');
+  await navigation.refreshHost();
+  assert.match(text(panel.component()), /仪表盘进程提前退出/);
+  assert.equal(app.timers.size, 0);
   app.dispose();
 });
 

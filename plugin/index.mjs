@@ -12,6 +12,7 @@ import { defaultWorkspace, workspaceFor } from './data-root.mjs';
 import { attachHostAdapter } from './host-adapter.mjs';
 import { attachHostBackend } from './host-backend.mjs';
 import { hostGuidance } from './host-guidance.mjs';
+import { registerHostRoute } from './host-routes.mjs';
 import { emitRuntimeLog } from './runtime-log.mjs';
 
 export { defaultWorkspace } from './data-root.mjs';
@@ -141,6 +142,7 @@ function missingRuntimeError(spec, skillDir) {
 }
 
 export const FORCE_KILL_TIMEOUT_MS = 3000;
+const DASHBOARD_STARTUP_TIMEOUT_MS = 120_000;
 
 let win32JobPromise = null;
 function loadWin32Job(skillDir) {
@@ -194,12 +196,18 @@ export function registerSkills(ctx, skills) {
 // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: preserved tooling/test harness control flow
 export async function apply(ctx, config = {}) {
   const isHostContext = typeof ctx?.effect === 'function';
+  let hostStatus = { status: 503, code: 'dashboard_starting' };
+  function startupFailed(message) {
+    hostStatus = { status: 503, code: 'dashboard_start_failed', error: message };
+    ctx.logger?.warn?.(message);
+  }
+  ctx?.inject?.(['connection'], (host) => registerHostRoute(host, () => hostStatus));
   let spec;
   try {
     spec = runtimeSpec(config);
   } catch (error) {
     if (isHostContext) {
-      ctx.logger?.warn?.('autoSkill 配置无效，已静默跳过启动：' + (error?.message ?? String(error)));
+      startupFailed('autoSkill 配置无效：' + (error?.message ?? String(error)));
       return;
     }
     throw error;
@@ -208,7 +216,7 @@ export async function apply(ctx, config = {}) {
     const err = missingRuntimeError(spec, SKILL_DIR);
     if (isHostContext) {
       emitRuntimeLog(spec.workspace, 'warn', 'plugin.start_skipped', { err: err.message });
-      ctx.logger?.warn?.(err.message);
+      startupFailed(err.message);
       return;
     }
     throw err;
@@ -233,6 +241,7 @@ export async function apply(ctx, config = {}) {
     }
   };
   let exited = false;
+  let exitReason;
   let force;
   const onHostExit = () => {
     if (!exited || jobHandle) killProcessTree(child, jobHandle, win32Mod);
@@ -247,6 +256,10 @@ export async function apply(ctx, config = {}) {
       releaseJob();
       const unexpected = !lifetime.signal.aborted;
       const failed = codeOrError instanceof Error || (typeof codeOrError === 'number' && codeOrError !== 0);
+      exitReason = codeOrError instanceof Error ? codeOrError.message : signal ?? codeOrError;
+      if (unexpected && hostStatus.dashboard_origin) {
+        startupFailed('autoSkill 仪表盘进程已退出，请重新启用插件。');
+      }
       emitRuntimeLog(spec.workspace, unexpected || failed ? 'warn' : 'info', 'plugin.exit', {
         status: codeOrError instanceof Error ? undefined : codeOrError,
         err: codeOrError instanceof Error ? codeOrError.message : undefined,
@@ -277,34 +290,38 @@ export async function apply(ctx, config = {}) {
 
   let skillDisposers = [];
   ctx.effect(() => stop, 'autoskill: dashboard process');
+  const deadline = performance.now() + DASHBOARD_STARTUP_TIMEOUT_MS;
+  const startup = AbortSignal.any([lifetime.signal, AbortSignal.timeout(DASHBOARD_STARTUP_TIMEOUT_MS)]);
   try {
-    for (let i = 0; i < 60 && !exited && !lifetime.signal.aborted; i++) {
+    while (!exited && !startup.aborted && performance.now() < deadline) {
       let body;
       try {
-        const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(500)]);
+        const signal = AbortSignal.any([startup, AbortSignal.timeout(2000)]);
         const response = await fetch(spec.origin + '/api/status', { signal });
         if (response.ok) body = await response.json();
       } catch { /* not up yet */ }
-      if (body?.name === 'autoSkill' && body.instance === instance) {
+      if (!exited && !startup.aborted && performance.now() < deadline && body?.name === 'autoSkill' && body.instance === instance) {
         const connected = { ...spec, workspace: body.workspace, caseSkill: body.case_skill };
         const skills = await bundledSkills(SKILL_DIR, connected);
         if (lifetime.signal.aborted) return;
+        if (exited) break;
         skillDisposers = registerSkills(ctx, skills);
         const context = runtimeContext(connected);
         attachHostAdapter(ctx, connected, context);
-        attachHostBackend(ctx, connected, { runtimeContext: context });
+        attachHostBackend(ctx, connected, { runtimeContext: context, includeHost: false });
+        hostStatus = { dashboard_origin: connected.origin };
         emitRuntimeLog(connected.workspace, 'info', 'plugin.start', { meta: { port: spec.port } });
         ctx.logger?.info?.('autoSkill dashboard ready at ' + spec.origin);
         return;
       }
-      await delay(250);
+      if (!exited && !startup.aborted) await delay(500, undefined, { signal: startup }).catch(() => undefined);
     }
   } catch (error) {
     disposeSkills(skillDisposers);
     emitRuntimeLog(spec.workspace, 'error', 'plugin.start_failed', { err: error?.message ?? String(error) });
     await stop();
     if (isHostContext) {
-      ctx.logger?.warn?.('autoSkill 启动异常，已静默降级以保护宿主：' + (error?.message ?? String(error)));
+      startupFailed('autoSkill 启动失败：' + (error?.message ?? String(error)));
       return;
     }
     throw error;
@@ -312,11 +329,12 @@ export async function apply(ctx, config = {}) {
   if (lifetime.signal.aborted) return;
   const exitedAtStartup = exited;
   await stop();
-  const message = 'autoSkill：仪表盘没有在端口 ' + spec.port + ' 上启动。'
-    + (exitedAtStartup ? '运行时进程启动后立即退出，运行 autoskill verify 检查包完整性，再用 doctor --launch 检查系统依赖。' : '这个端口可能被别的程序占用；可在插件配置里换一个 port。');
+  const message = exitedAtStartup
+    ? 'autoSkill 仪表盘进程在握手前退出（' + (exitReason ?? '无退出信息') + '），请检查运行日志后重新启用插件。'
+    : 'autoSkill 仪表盘在 ' + (DASHBOARD_STARTUP_TIMEOUT_MS / 1000) + ' 秒内未完成端口 ' + spec.port + ' 的启动握手，请检查运行日志后重新启用插件。';
   emitRuntimeLog(spec.workspace, 'error', 'plugin.start_failed', { err: message, meta: { port: spec.port, exitedAtStartup } });
   if (isHostContext) {
-    ctx.logger?.warn?.(message);
+    startupFailed(message);
     return;
   }
   throw new Error(message);
