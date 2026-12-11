@@ -125,6 +125,7 @@ PY
 | 子 iframe 就绪等待与第二层 iframe：回放在进入子 iframe（`frame_enter`）后、以及每次点击/输入/按键前，对页面上每个可见且还没等过的子 iframe 等它加载完成（`load`，再等网络空闲最多 5 秒；每个 iframe 文档只等一次，单次动作最多 10 秒并给动作留 3 秒，一直轮询的 iframe 只等一次空闲），导出的 Playwright 脚本同步带这段等待；DSH 快照把第二层同源 iframe（如 Layui 弹窗里的表单页）里的控件追加在末尾，编号从 `@e900001` 起并带两层 iframe 路径，对这些编号或第二层里的 `text=`/选择器：点击/悬停按元素在顶层视口的位置走真实鼠标，输入/选择/勾选/按键/上传走已连接的页面，录成两层 `frame_enter`；`["snapshot","-s","@eN"]` 报错时提示改用 CSS 选择器 | [replay/playwright-driver.mjs](skills/autoSkill/app/autoSkill/replay/playwright-driver.mjs) / [replay/codegen.mjs](skills/autoSkill/app/autoSkill/replay/codegen.mjs) / [server/app.mjs](skills/autoSkill/app/autoSkill/server/app.mjs) / [recorder/session.mjs](skills/autoSkill/app/autoSkill/recorder/session.mjs) / [recorder/context.mjs](skills/autoSkill/app/autoSkill/recorder/context.mjs) |
 
 | 数据链前置按原提交顺序展平保存：保留已验证的菜单/iframe 入口，复用同版本路径时不重复执行，前置回放详情保留动作轨迹。续录 iframe 时保留首个前置的起始页导航 | [server/app.mjs](skills/autoskill/app/autoskill/server/app.mjs) / [browser-draft.mjs](skills/autoskill/app/autoskill/browser-draft.mjs) / [replay/ui.mjs](skills/autoskill/app/autoskill/replay/ui.mjs) |
+| 回放点击关闭弹窗：没有显式标签页变更记录时，已关闭的页面回到仍打开的所属窗口，后续步骤从其主页面重新定位 | [replay/playwright-driver.mjs](skills/autoskill/app/autoskill/replay/playwright-driver.mjs) |
 
 ## 未完成任务
 

@@ -821,6 +821,7 @@ export class PlaywrightDriver {
     const skipAutoFollow = this._skipAutoFollowTab;
     this._skipAutoFollowTab = false;
     const watchPopup = !skipAutoFollow && (op === 'click' || op === 'dblclick') && Boolean(this.context);
+    const actionPage = this.page;
     let openedPage = null;
     let resolvePopup = null;
     const onPage = (page) => {
@@ -928,6 +929,14 @@ export class PlaywrightDriver {
           }
           this.tabs.current = openedPage;
         }
+      }
+    } else if (watchPopup && succeeded && actionPage.isClosed()) {
+      // Some popup closes are observed after the recorder samples the click's tab changes.
+      const opener = await actionPage.opener();
+      if (opener && !opener.isClosed()) {
+        this.page = opener;
+        this._frameStack = [];
+        if (this.tabs) this.tabs.current = opener;
       }
     }
   }
