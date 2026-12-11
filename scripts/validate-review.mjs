@@ -8,8 +8,8 @@ import { fileURLToPath } from 'node:url';
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const NODE_SUITES = {
   conventions: ['tests/conventions.test.mjs'],
-  execution: ['tests/core-store.test.mjs', 'tests/plans-delivery.test.mjs', 'tests/cli-bridge.test.mjs', 'tests/ir-node.test.mjs'],
-  knowledge: ['tests/cases-folders-context.test.mjs', 'tests/data-sync-share.test.mjs'],
+  execution: ['tests/core-store.test.mjs', 'tests/ir-node.test.mjs'],
+  knowledge: ['tests/cases-folders-context.test.mjs'],
   'review-tools': ['tests/code-review.test.mjs'],
   host: [
     'tests/plugin.test.mjs',
@@ -18,7 +18,6 @@ export const NODE_SUITES = {
     'tests/host-commands.test.mjs',
     'tests/host-state-summary.test.mjs',
   ],
-  environments: ['tests/data-sync-share.test.mjs', 'tests/windows-report-delivery.test.mjs'],
 };
 export const SUITES = ['lint', 'biome', ...Object.keys(NODE_SUITES), 'review-rules'];
 

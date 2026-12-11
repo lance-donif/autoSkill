@@ -25,11 +25,24 @@ function validateCompaction(value) {
 
 // TypeSafe Jev: fast exploration in the DSH browser and replay locator self-heal. The key is stored in plain text by design.
 const JEV_MODEL_RE = /^jev-[a-z0-9.-]{1,80}$/;
+export const DEFAULT_JEV_URL = 'https://api.typesafe.ai/v1/systemone';
+
+function jevUrl(value) {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  try {
+    const url = new URL(value.trim());
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : null;
+  } catch {
+    return null;
+  }
+}
 
 export function jevSetting(value) {
   const saved = isRecord(value) ? value : {};
   return {
-    enabled: saved.enabled !== false && typeof saved.api_key === 'string' && saved.api_key.trim() !== '',
+    // The switch itself; Jev is only used when it is on and a key is present.
+    enabled: saved.enabled !== false,
+    url: jevUrl(saved.url) ?? DEFAULT_JEV_URL,
     api_key: typeof saved.api_key === 'string' ? saved.api_key.trim() : '',
     model: typeof saved.model === 'string' && JEV_MODEL_RE.test(saved.model) ? saved.model : 'jev-latest',
     auto: saved.auto !== false,
@@ -38,9 +51,9 @@ export function jevSetting(value) {
 }
 
 function validateJev(value, current) {
-  const keys = new Set(['enabled', 'api_key', 'model', 'auto', 'heal']);
+  const keys = new Set(['enabled', 'url', 'api_key', 'model', 'auto', 'heal']);
   if (!isRecord(value) || Object.keys(value).some((key) => !keys.has(key))) {
-    throw new Error('jev 只接受 enabled、api_key、model、auto、heal');
+    throw new Error('jev 只接受 enabled、url、api_key、model、auto、heal');
   }
   for (const key of ['enabled', 'auto', 'heal']) {
     if (Object.hasOwn(value, key) && typeof value[key] !== 'boolean') throw new Error(`jev.${key} 必须是布尔值`);
@@ -48,11 +61,21 @@ function validateJev(value, current) {
   if (Object.hasOwn(value, 'api_key') && (typeof value.api_key !== 'string' || /[\s\0]/.test(value.api_key.trim()))) {
     throw new Error('jev.api_key 必须是不含空白的字符串');
   }
+  if (Object.hasOwn(value, 'url') && value.url !== '' && !jevUrl(value.url)) {
+    throw new Error('jev.url 必须是 http:// 或 https:// 开头的地址');
+  }
   if (Object.hasOwn(value, 'model') && (typeof value.model !== 'string' || !JEV_MODEL_RE.test(value.model))) {
     throw new Error('jev.model 必须形如 jev-latest');
   }
   const merged = { ...current, ...value };
-  return { enabled: merged.enabled !== false, api_key: String(merged.api_key ?? '').trim(), model: merged.model, auto: merged.auto, heal: merged.heal };
+  return {
+    enabled: merged.enabled !== false,
+    url: jevUrl(merged.url) ?? DEFAULT_JEV_URL,
+    api_key: String(merged.api_key ?? '').trim(),
+    model: merged.model,
+    auto: merged.auto,
+    heal: merged.heal,
+  };
 }
 
 function folderSetting(value, name) {

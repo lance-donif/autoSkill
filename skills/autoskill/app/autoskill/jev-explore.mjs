@@ -60,7 +60,7 @@ function cleanTitle(item) {
  * Returns { status, steps, handoff, ms, decisions }.
  */
 export async function explore({ goal, maxSteps = 12, maxMs = 45000, minConfidence = 0.55, exec, cfg = jev.config() }) {
-  if (!cfg || !cfg.auto) return { status: 'disabled', steps: [], handoff: '未启用 Jev 快速探索：在「回放设置」里填写 Jev 密钥，或照常一步步操作' };
+  if (!cfg?.auto) return { status: 'disabled', steps: [], handoff: '未启用 Jev，请用 click 一步步操作' };
   const started = performance.now();
   const steps = [];
   const history = [];

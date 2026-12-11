@@ -74,6 +74,7 @@ export async function healLocator(driver, step, candidates) {
   runtimeLog.info('replay', 'heal.decision', { meta: { choice: picked?.name ?? 'NONE', confidence: decision.confidence, elements: elements.length, ms: decision.ms } });
   if (!picked || decision.confidence < MIN_CONFIDENCE) return null;
   const locator = { by: 'xpath', value: picked.xpath, ...(context.length ? { context } : {}) };
-  (driver.healedLog ??= []).push({ from: was, to: picked.xpath, name: picked.name, confidence: decision.confidence });
+  driver.healedLog ??= [];
+  driver.healedLog.push({ from: was, to: picked.xpath, name: picked.name, confidence: decision.confidence });
   return locator;
 }

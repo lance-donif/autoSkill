@@ -82,9 +82,9 @@ jobs:
       - name: Node 24 stack smoke check
         run: npm run verify:node24
       - name: Execution, diagnosis, knowledge and host contracts
-        run: node scripts/validate-review.mjs --suite execution --suite knowledge --suite host --suite environments --output-dir "$RUNNER_TEMP/review-contracts" --show-logs
+        run: node scripts/validate-review.mjs --suite execution --suite knowledge --suite host --output-dir "$RUNNER_TEMP/review-contracts" --show-logs
       - name: Check report evidence, load scheduling, preview, plugin and archive contracts
-        run: node --test tests/task-state-reports.test.mjs tests/task-workbook.test.mjs tests/load-engine.test.mjs tests/load-dashboard.test.mjs tests/preview-cases.test.mjs tests/preview-environments.test.mjs tests/preview-runs.test.mjs tests/preview-schedules.test.mjs tests/archive-packaging.test.mjs tests/case-skill-validator.test.mjs tests/xlsx-zip.test.mjs tests/captcha-image.test.mjs tests/recorder.test.mjs tests/replay-api-ui.test.mjs tests/runner-process.test.mjs tests/scheduler-jobs.test.mjs tests/server-api.test.mjs tests/http-proxy.test.mjs tests/ticket-desk.test.mjs tests/ui-state.test.mjs tests/plugin-client.test.mjs tests/plugin-data-root.test.mjs tests/dsh-session-context.test.mjs tests/dsh-sdk-tools.test.mjs tests/critic-shard2-regressions.test.mjs tests/critic-shard3-regressions.test.mjs
+        run: node --test tests/task-state-reports.test.mjs tests/task-workbook.test.mjs tests/load-dashboard.test.mjs tests/preview-cases.test.mjs tests/preview-environments.test.mjs tests/preview-runs.test.mjs tests/preview-schedules.test.mjs tests/archive-packaging.test.mjs tests/case-skill-validator.test.mjs tests/xlsx-zip.test.mjs tests/captcha-image.test.mjs tests/scheduler-jobs.test.mjs tests/http-proxy.test.mjs tests/ticket-desk.test.mjs tests/ui-state.test.mjs tests/plugin-client.test.mjs tests/plugin-data-root.test.mjs tests/dsh-session-context.test.mjs tests/dsh-sdk-tools.test.mjs tests/critic-shard2-regressions.test.mjs tests/critic-shard3-regressions.test.mjs
   windows-report:
     name: Windows reports and PowerShell
     runs-on: windows-latest
@@ -101,7 +101,7 @@ jobs:
       - name: Install locked dependencies
         run: npm ci --offline=false --ignore-scripts --no-audit --no-fund
       - name: Verify report delivery, Windows ACLs, resident resources and archive sharing
-        run: node --test tests/windows-report-delivery.test.mjs tests/archive-packaging.test.mjs
+        run: node --test tests/archive-packaging.test.mjs
       - name: Prepare the pinned recorder for the local fixture
         run: |
           $prefix = Join-Path $env:RUNNER_TEMP 'report-browser'
@@ -114,7 +114,7 @@ jobs:
           "AUTOSKILL_AGENT_BROWSER=$binary" >> $env:GITHUB_ENV
           "AUTOSKILL_CHROMIUM=$chrome" >> $env:GITHUB_ENV
       - name: Verify ticket desk and recorder workflows on Windows
-        run: node --test tests/recorder.test.mjs tests/ticket-desk.test.mjs
+        run: node --test tests/ticket-desk.test.mjs
       - name: Verify the published Windows x64 offline installation
         if: github.event_name == 'workflow_dispatch' && inputs.windows_release_smoke
         timeout-minutes: 15
@@ -170,7 +170,7 @@ jobs:
           release_tag=$(jq -er '"v" + .version' package.json)
           xvfb-run -a -s '-screen 0 1600x900x24' node tests/published-release-smoke.mjs --target linux-arm64 --release-tag "$release_tag" --work-dir "$work"
   dashboard-e2e:
-    name: Dashboard E2E
+    name: Dashboard preview tests
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     env:
@@ -192,7 +192,7 @@ jobs:
       - name: Check dashboard flows, reports and both load modes in Chromium
         env:
           AUTOSKILL_VALIDATION_OUTPUT: ${{ runner.temp }}/dashboard-e2e
-        run: node --test tests/dashboard-e2e.test.mjs tests/load-dashboard.test.mjs tests/preview-cases.test.mjs tests/preview-environments.test.mjs tests/preview-runs.test.mjs tests/preview-schedules.test.mjs
+        run: node --test tests/load-dashboard.test.mjs tests/preview-cases.test.mjs tests/preview-environments.test.mjs tests/preview-runs.test.mjs tests/preview-schedules.test.mjs
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

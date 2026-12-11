@@ -169,7 +169,7 @@ export class AttachedPage {
           };
         }).catch(() => null);
         if (!rect) {
-          await handle.dispose().catch(() => {});
+          await handle.dispose().catch(() => null);
           continue;
         }
         frameEntries.push({ handle, rect });
@@ -212,7 +212,7 @@ export class AttachedPage {
           } catch (error) {
             if (depth === 0) throw error;
           } finally {
-            await docHandle.dispose().catch(() => {});
+            await docHandle.dispose().catch(() => null);
           }
         }
       }
@@ -244,7 +244,7 @@ export class AttachedPage {
       return item ? { ...item, context: [] } : null;
     } finally {
       for (const entry of frameEntries) {
-        await entry.handle.dispose().catch(() => {});
+        await entry.handle.dispose().catch(() => null);
       }
     }
   }
@@ -257,7 +257,7 @@ export class AttachedPage {
     const parts = [];
     for (const frame of this.page.frames()) {
       try {
-        const text = await frame.evaluate(() => document.body?.innerText || '');
+        const text = await frame.evaluate(() => document.body?.textContent || '');
         if (text) parts.push(text);
       } catch { /* Ignore detached or inaccessible frames. */ }
     }
@@ -278,7 +278,7 @@ export class AttachedPage {
           if (state?.busy) busy = true;
           if (state?.text) texts.push(state.text);
         } catch { /* Ignore detached or inaccessible frames. */ } finally {
-          if (docHandle) await docHandle.dispose().catch(() => {});
+          if (docHandle) await docHandle.dispose().catch(() => null);
         }
       }
       const combined = texts.join('\n').trim();

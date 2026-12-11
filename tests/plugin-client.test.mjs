@@ -14,7 +14,7 @@ const context = (sessionId, extra = {}) => ({ version: 1, host_session_id: sessi
   bindings: { items: [{ id: 'binding-a', label: '原任务' }, { id: 'binding-b', label: '第二任务' }], page: {} },
   runs: { items: [], page: {} }, reports: [], ...extra });
 
-function harness(fetcher, hostOrigin = 'http://127.0.0.1:8788', config = { port: 8788 }, hostFetcher) {
+function harness(fetcher, hostOrigin = 'http://127.0.0.1:8788', config = { port: 8788 }, hostFetcher = undefined) {
   let registration;
   const slots = [];
   const disposers = [];

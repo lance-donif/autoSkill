@@ -19,6 +19,7 @@ export function cases() {
       start_url: '/',
       actions: [
         { action: 'fill', locators: [...testid('login-username'), ...label('账号')], value: 'mock_admin' },
+        // biome-ignore lint/suspicious/noTemplateCurlyInString: ${ENV:...} is the case placeholder syntax, not a template
         { action: 'fill', locators: [...testid('login-password'), ...label('密码')], value: '${ENV:TD_PASSWORD}' },
         { action: 'click', locators: [...testid('login-submit'), ...button('登录')] },
       ],
@@ -73,6 +74,7 @@ export function cases() {
     }, {
       module: '登录',
       category: '登录',
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: ${ENV:...} is the case placeholder syntax, not a template
       json: { username: 'mock_admin', password: '${ENV:TD_PASSWORD}' },
       extract: { token: '/token' },
     }),

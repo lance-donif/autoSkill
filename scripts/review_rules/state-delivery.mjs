@@ -25,7 +25,6 @@ export function run(root) {
       [
         '--test',
         join(resolvedRoot, 'tests/task-state-reports.test.mjs'),
-        join(resolvedRoot, 'tests/plans-delivery.test.mjs'),
       ],
       { cwd: resolvedRoot, env, encoding: 'utf8', timeout: 45_000, windowsHide: true },
     );

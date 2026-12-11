@@ -84,6 +84,7 @@ window.__ModuleLoader__.load({ id: 'dsh-plugin-autoskill', factory: (require) =>
     let request = null;
     let disposed = false;
     const emit = () => { for (const fn of listeners) fn(); };
+    // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: one retry loop that covers every host startup state
     async function loadHost(current) {
       const deadline = AbortSignal.timeout(125000);
       const signal = AbortSignal.any([current.controller.signal, deadline]);

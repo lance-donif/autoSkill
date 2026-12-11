@@ -97,7 +97,7 @@ function readPackageVersion() {
       // Try next package manifest.
     }
   }
-  return '3.4.2';
+  return '3.4.3';
 }
 
 const __version__ = readPackageVersion();
@@ -3277,8 +3277,8 @@ function registerSettingsRoutes(app) {
     return { saved: name };
   });
 
-  app.get('/api/settings', () => ({ ...dataPreferences.read(), dsh_compaction_state: hostCompactionState, jev_state: jev.status() }));
-  app.put('/api/settings', { body: { required: true } }, ({ body }) => ({ ...dataPreferences.update(body), dsh_compaction_state: hostCompactionState, jev_state: jev.status() }));
+  app.get('/api/settings', () => ({ ...dataPreferences.read(), dsh_compaction_state: hostCompactionState, jev_state: { ...jev.status(), available: jev.available() } }));
+  app.put('/api/settings', { body: { required: true } }, ({ body }) => ({ ...dataPreferences.update(body), dsh_compaction_state: hostCompactionState, jev_state: { ...jev.status(), available: jev.available() } }));
 }
 
 // What has to be true before a directly tested case starts, in the tester's words. The delivered workbook shows this text.

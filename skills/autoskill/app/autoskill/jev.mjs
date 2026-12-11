@@ -2,7 +2,6 @@
 // Same request contract as browser-use/jev-ultrafast; reimplemented here because the repository is Node-only.
 import * as dataPreferences from './data-preferences.mjs';
 
-const ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
 const MODEL_RE = /^jev-[a-z0-9.-]{1,80}$/;
 const RETRY_STATUS = new Set([429, 503, 529]);
 
@@ -16,7 +15,7 @@ export class JevError extends Error {
   }
 }
 
-/** Effective configuration, or null when Jev is not configured. The env key wins over the saved one. */
+/** Effective configuration, or null when Jev is switched off or has no key/URL. Env values win over saved ones. */
 export function config() {
   let saved;
   try {
@@ -24,9 +23,16 @@ export function config() {
   } catch {
     saved = dataPreferences.jevSetting({});
   }
+  if (saved.enabled === false) return null;
   const key = (process.env.AUTOSKILL_JEV_API_KEY || '').trim() || saved.api_key;
-  if (!key || saved.enabled === false && !process.env.AUTOSKILL_JEV_API_KEY) return null;
-  return { key, model: saved.model, auto: saved.auto, heal: saved.heal };
+  const url = (process.env.AUTOSKILL_JEV_URL || '').trim() || saved.url;
+  if (!key || !url) return null;
+  return { key, url, model: saved.model, auto: saved.auto, heal: saved.heal };
+}
+
+/** Whether Jev is usable right now: switched on, with a request URL and a key. */
+export function available() {
+  return config() !== null;
 }
 
 export function status() {
@@ -55,7 +61,7 @@ function validAnswer(answer, criteria) {
  * Returns { choice, confidence, probabilities, model, ms }.
  */
 export async function decide({ goal, state, criteria, instructions, timeoutMs = 20000, cfg = config() }) {
-  if (!cfg) throw new JevError('disabled', '未启用 Jev：在「回放设置」里填写 Jev 密钥');
+  if (!cfg) throw new JevError('disabled', '未启用 Jev：在「回放设置」里打开 Jev 并填写请求地址和密钥');
   if (!MODEL_RE.test(cfg.model)) throw new JevError('config', 'Jev 模型名无效');
   const body = JSON.stringify({ model: cfg.model, state: { goal, browser: state }, questions: { next: { type: 'choice', instructions, criteria } } });
   if (body.includes(cfg.key)) throw new JevError('leak', '请求内容里出现了 Jev 密钥，已拒绝发送');
@@ -63,7 +69,7 @@ export async function decide({ goal, state, criteria, instructions, timeoutMs = 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     let response;
     try {
-      response = await fetch(ENDPOINT, {
+      response = await fetch(cfg.url, {
         method: 'POST',
         redirect: 'error',
         signal: AbortSignal.timeout(timeoutMs),

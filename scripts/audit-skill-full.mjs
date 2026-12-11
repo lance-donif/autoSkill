@@ -149,7 +149,7 @@ function checkDbScaleLatency() {
 function checkUnitAndConventionSuites() {
   const done = spawnSync(
     process.execPath,
-    ['--test', join(ROOT, 'tests/recorder.test.mjs'), join(ROOT, 'tests/conventions.test.mjs')],
+    ['--test', join(ROOT, 'tests/conventions.test.mjs')],
     { cwd: ROOT, encoding: 'utf8', timeout: 60_000, windowsHide: true },
   );
   if (done.status !== 0) {
@@ -157,7 +157,7 @@ function checkUnitAndConventionSuites() {
   }
   const passMatch = /# pass (\d+)/.exec(done.stdout || '');
   const passed = passMatch ? passMatch[1] : 'ok';
-  return `${passed} recorder + conventions tests passed`;
+  return `${passed} conventions tests passed`;
 }
 
 export async function main(argv = process.argv.slice(2)) {

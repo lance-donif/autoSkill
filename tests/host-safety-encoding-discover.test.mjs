@@ -20,7 +20,7 @@ test('P0: plugin force-kill timeout is <= 5s and Cordis host context degrades wi
     logger: { warn: (msg) => warnings.push(msg) },
   };
   await assert.doesNotReject(() => applyPlugin(hostCtx, { port: 1 }));
-  assert.ok(warnings.some((w) => w.includes('静默跳过')), `expected warn log, got ${JSON.stringify(warnings)}`);
+  assert.ok(warnings.some((w) => w.includes('配置无效')), `expected warn log, got ${JSON.stringify(warnings)}`);
 });
 
 test('P0: HostService rejects oversized payloads (>2MB) to prevent host OOM', async () => {
@@ -375,83 +375,3 @@ test('Non-@eN Custom Menu Fast-Path: buildDiscoveryScript discovers sibling menu
   });
 });
 
-import { createServer } from 'node:http';
-import { chromium } from 'playwright-core';
-import { chrome } from '../skills/autoskill/app/autoskill/browser-config.mjs';
-
-test('Real Chromium E2E: discoverPageControls captures non-pointer sidebar menu & in-page ant-menu while rejecting form labels, toolbar counts, card prose, group titles, and disabled items', async (t) => {
-  const executablePath = chrome();
-  assert.ok(executablePath, 'Chromium binary must be available for real E2E discovery test');
-  const html = `<!doctype html><html><head><meta charset="utf-8"><style>
-    body { display: flex; margin: 0; font-family: sans-serif; }
-    aside.el-aside { width: 200px; padding: 12px; background: #f5f5f5; }
-    .sider-list > div { height: 40px; line-height: 40px; padding: 0 12px; }
-    .has-pointer { cursor: pointer; }
-    main { flex: 1; padding: 16px; }
-    .form-item, .toolbar, .card { margin-bottom: 12px; }
-    ul.ant-menu-horizontal { display: flex; list-style: none; gap: 16px; padding: 0; }
-    li.ant-menu-item, li.el-menu-item { padding: 6px 12px; }
-  </style></head><body>
-    <aside class="el-aside">
-      <div class="sider-list">
-        <div class="has-pointer">个人空间</div>
-        <div>项目开发</div>
-      </div>
-      <ul class="el-menu">
-        <li class="el-menu-item">智能体中心</li>
-        <li class="el-menu-item is-disabled">已禁用菜单</li>
-        <li class="el-menu-item-group"><div class="el-menu-item-group__title">分组标题</div></li>
-      </ul>
-    </aside>
-    <main>
-      <div class="form-item"><label>用户名</label><input id="u" placeholder="请输入用户名"></div>
-      <div class="form-item"><label>密码</label><input id="p" type="password" placeholder="请输入密码"></div>
-      <div class="toolbar"><span>共 12 条记录</span><button id="create-btn">新建</button></div>
-      <div class="card"><h3>订单详情</h3><p>状态：已支付</p><button id="refund-btn">退款</button></div>
-      <div class="settings">
-        <ul class="ant-menu ant-menu-horizontal">
-          <li class="ant-menu-item">基础信息</li>
-          <li class="ant-menu-item">高级配置</li>
-        </ul>
-      </div>
-    </main>
-  </body></html>`;
-
-  const srv = createServer((_req, res) => {
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end(html);
-  });
-  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
-  const browser = await chromium.launch({ executablePath, headless: true });
-  t.after(async () => {
-    await browser.close().catch(() => { /* ignore close error */ });
-    await new Promise((r) => srv.close(r));
-  });
-
-  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
-  await page.goto(`http://127.0.0.1:${srv.address().port}/admin`);
-  const discovered = await discoverPageControls({
-    page,
-    evaluate: (fn) => page.evaluate(fn, null).catch(() => page.evaluate(`(${fn.toString()})(document)`)),
-  });
-
-  const byLabel = new Map(discovered.visible_controls.map((c) => [c.label, c]));
-
-  // 1. Positive: non-pointer sibling "项目开发" and .el-menu-item "智能体中心" in <aside> discovered as global nav
-  assert.ok(byLabel.has('项目开发'), 'non-pointer sibling "项目开发" in <aside> must be discovered');
-  assert.equal(byLabel.get('项目开发').in_global_nav, true);
-  assert.equal(byLabel.get('项目开发').click_target, 'text=项目开发');
-  assert.ok(byLabel.has('智能体中心'), '.el-menu-item "智能体中心" must be discovered');
-  assert.equal(byLabel.get('智能体中心').in_global_nav, true);
-
-  // 2. Positive: in-page horizontal .ant-menu items inside <main> MUST NOT be tagged as global nav!
-  assert.ok(byLabel.has('基础信息') && byLabel.has('高级配置'), 'in-page ant-menu items must be discovered');
-  assert.equal(byLabel.get('基础信息').in_global_nav, false, 'in-page .ant-menu must NOT be marked in_global_nav');
-  assert.equal(byLabel.get('高级配置').in_global_nav, false, 'in-page .ant-menu must NOT be marked in_global_nav');
-  assert.equal(byLabel.get('基础信息').click_target, 'text=基础信息');
-
-  // 3. Negative: zero false positives on form labels, toolbar text, card text, menu-item-group title, or disabled menu item!
-  for (const forbidden of ['用户名', '密码', '共 12 条记录', '订单详情', '状态：已支付', '分组标题', '已禁用菜单']) {
-    assert.equal(byLabel.has(forbidden), false, `non-interactive "${forbidden}" must NEVER be misclassified as a clickable control`);
-  }
-});

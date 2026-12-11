@@ -169,8 +169,8 @@ export function paletteValidation(rgbData, grayData, width, height, histogram, t
       const r = rgbData[p];
       const gr = rgbData[p + 1];
       const b = rgbData[p + 2];
-      const maxC = r >= gr ? (r >= b ? r : b) : (gr >= b ? gr : b);
-      const minC = r <= gr ? (r <= b ? r : b) : (gr <= b ? gr : b);
+      const maxC = r >= gr ? (Math.max(r , b)) : (Math.max(gr , b));
+      const minC = r <= gr ? (Math.min(r , b)) : (Math.min(gr , b));
       if (maxC - minC <= 16) {
         if (g === a0) hasLow = true;
         if (g === a1) hasMid = true;
@@ -206,7 +206,7 @@ export function restorePixels(grayData, thresholds, a1, a2) {
       continue;
     }
     const scaled = (255 * (g - a1)) / span;
-    const clamped = scaled < 0 ? 0 : scaled > 255 ? 255 : scaled;
+    const clamped = scaled < 0 ? 0 : Math.min(scaled , 255);
     recovered[i] = rint(clamped);
   }
   return recovered;
@@ -250,8 +250,8 @@ export function sparseGrayLine(tensor, height = 48, maxWidth = 320) {
       const r0 = rint(scale * (data[c0 + off] + 1));
       const r1 = rint(scale * (data[c1 + off] + 1));
       const r2 = rint(scale * (data[c2 + off] + 1));
-      const maxR = r0 >= r1 ? (r0 >= r2 ? r0 : r2) : (r1 >= r2 ? r1 : r2);
-      const minR = r0 <= r1 ? (r0 <= r2 ? r0 : r2) : (r1 <= r2 ? r1 : r2);
+      const maxR = r0 >= r1 ? (Math.max(r0 , r2)) : (Math.max(r1 , r2));
+      const minR = r0 <= r1 ? (Math.min(r0 , r2)) : (Math.min(r1 , r2));
       if (maxR < 128 && (maxR - minR) <= 16) {
         pixels += 1;
         colDark = true;

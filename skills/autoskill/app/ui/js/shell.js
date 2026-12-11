@@ -105,11 +105,12 @@ async function compactionRows(host, toggle, row) {
 const JEV_STATES = { ok: '最近调用：成功', auth: '最近调用：密钥无效', network: '最近调用：连不上服务', http: '最近调用：服务异常', schema: '最近调用：返回格式不对' };
 
 function jevNote(setting, live) {
-  if (!setting.api_key) return '填写 TypeSafe 密钥后启用';
+  if (!setting.enabled) return '关闭时不调用 Jev';
+  if (!setting.api_key) return '填写密钥后生效';
   return JEV_STATES[live?.state] ?? '已保存，尚未调用';
 }
 
-/** TypeSafe Jev: key, fast exploration (DSH ["auto"]) and replay locator self-heal. */
+/** TypeSafe Jev: switch, request URL, key, fast exploration (DSH ["auto"]) and replay locator self-heal. */
 async function jevRows(host, toggle, row) {
   let saved = await api('/settings');
   const save = async (patch) => {
@@ -118,13 +119,20 @@ async function jevRows(host, toggle, row) {
     return saved;
   };
   const draw = () => {
-    const setting = saved.jev ?? { api_key: '', auto: true, heal: true };
-    const key = h('input', { class: 'input mono', value: setting.api_key, placeholder: 'apikey_…', 'aria-label': 'Jev 密钥', spellcheck: false });
-    key.addEventListener('change', () => attempt(() => save({ api_key: key.value.trim(), enabled: true }), key));
-    host.replaceChildren(
-      row('Jev 密钥', jevNote(setting, saved.jev_state), key),
-      row('快速探索', 'DSH 里用 ["auto","目标"] 连续点击进页面', toggle('快速探索', setting.auto, (on) => save({ auto: on }))),
-      row('回放自愈', '定位失效时按步骤意图重找元素，断言不自愈', toggle('回放自愈', setting.heal, (on) => save({ heal: on }))));
+    const setting = saved.jev ?? { enabled: false, url: '', api_key: '', auto: true, heal: true };
+    const rows = [row('Jev', jevNote(setting, saved.jev_state), toggle('Jev', setting.enabled, (on) => save({ enabled: on })))];
+    if (setting.enabled) {
+      const url = h('input', { class: 'input mono', value: setting.url, placeholder: 'https://…', 'aria-label': 'Jev 请求地址', spellcheck: false });
+      url.addEventListener('change', () => attempt(() => save({ url: url.value.trim() }), url));
+      const key = h('input', { class: 'input mono', value: setting.api_key, placeholder: 'apikey_…', 'aria-label': 'Jev 密钥', spellcheck: false });
+      key.addEventListener('change', () => attempt(() => save({ api_key: key.value.trim() }), key));
+      rows.push(
+        row('请求地址', null, url),
+        row('密钥', null, key),
+        row('快速探索', 'DSH 里用 ["auto","目标"] 连续点击进页面', toggle('快速探索', setting.auto, (on) => save({ auto: on }))),
+        row('回放自愈', '定位失效时按步骤意图重找元素，断言不自愈', toggle('回放自愈', setting.heal, (on) => save({ heal: on }))));
+    }
+    host.replaceChildren(...rows);
   };
   draw();
 }

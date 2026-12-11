@@ -132,7 +132,7 @@ const READ_AI_STATE_FN = (target, busyPattern) => {
   if (!scope) return { busy: false, text: '', length: 0 };
   const busyRe = new RegExp(busyPattern, 'i');
   const isVisible = (el) => {
-    if (!el || el.nodeType !== 1) return false;
+    if (el?.nodeType !== 1) return false;
     const style = win.getComputedStyle(el);
     if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
     const rect = el.getBoundingClientRect();
@@ -604,7 +604,7 @@ export class PlaywrightDriver {
     }
   }
 
-  async exitFrame(to = 'top') {
+  exitFrame(to = 'top') {
     if (to === 'parent' && this._frameStack.length > 0) {
       this._frameStack.pop();
     } else {

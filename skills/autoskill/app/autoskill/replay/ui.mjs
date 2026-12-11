@@ -1046,7 +1046,8 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
           }
           if ((driver.healedLog?.length ?? 0) > healMark) {
             row.healed = driver.healedLog.at(-1);
-            (outcome.healed ??= []).push({ step: actionIdx + 1, text: row.text, ...row.healed });
+            outcome.healed ??= [];
+            outcome.healed.push({ step: actionIdx + 1, text: row.text, ...row.healed });
           }
         } catch (err) {
           if (!scope?.canSwallow?.(err)) throw err;

@@ -249,6 +249,7 @@ export async function apply(ctx, config = {}) {
   };
   process.once('exit', onHostExit);
   const closed = new Promise((resolveDone) => {
+    // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: one exit handler for every way the host process ends
     function done(codeOrError, signal) {
       exited = true;
       clearTimeout(force);
