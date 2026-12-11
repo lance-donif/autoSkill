@@ -784,6 +784,11 @@ function canKickQueuedRun(runRow, runnerMod, rootDir) {
   return true;
 }
 
+// Another executor (the queue worker or a spawned child) already holds this run: keep polling for its result instead of failing the submit.
+function ignoreHeldRun(error) {
+  if (!/正在执行中/.test(String(error?.message ?? ''))) throw error;
+}
+
 export async function awaitCandidateRuns(runIds, waitSeconds, {
   workerStatus = 'running', allowInProcessFallback = false, runner = null, cliMod = null, root = workspace(),
 } = {}) {
@@ -813,7 +818,7 @@ export async function awaitCandidateRuns(runIds, waitSeconds, {
           [rid], root,
         );
         const prevHeaded = process.env.AUTOSKILL_HEADED;
-        try { await withWorkspace(root, () => runnerMod.execute(rid)); }
+        try { await withWorkspace(root, () => runnerMod.execute(rid)).catch(ignoreHeldRun); }
         finally {
           if (prevHeaded === undefined) delete process.env.AUTOSKILL_HEADED;
           else process.env.AUTOSKILL_HEADED = prevHeaded;
@@ -840,7 +845,7 @@ export async function awaitCandidateRuns(runIds, waitSeconds, {
                 [rid], root,
               );
               const prevHeaded = process.env.AUTOSKILL_HEADED;
-              try { await withWorkspace(root, () => runnerMod.execute(rid)); }
+              try { await withWorkspace(root, () => runnerMod.execute(rid)).catch(ignoreHeldRun); }
               finally {
                 if (prevHeaded === undefined) delete process.env.AUTOSKILL_HEADED;
                 else process.env.AUTOSKILL_HEADED = prevHeaded;

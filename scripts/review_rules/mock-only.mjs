@@ -74,7 +74,8 @@ function walkRepo(dir, root, out = []) {
     const full = join(dir, entry.name);
     const rel = relative(root, full).replaceAll('\\', '/');
     if (entry.isDirectory()) {
-      if (rel === 'vendor' || rel.endsWith('/node_modules')) continue;
+      // vendor/ and dsh/ (a local DeepSeek Harness checkout) are git-ignored third-party trees, not repository content.
+      if (rel === 'vendor' || rel === 'dsh' || rel.endsWith('/node_modules')) continue;
       walkRepo(full, root, out);
     } else if (entry.isFile()) {
       out.push({ full, rel });
@@ -256,7 +257,12 @@ function scanXlsxFile(rel, full, findings) {
   }
   for (const name of archive.namelist()) {
     if (!name.endsWith('.xml') && !name.endsWith('.rels')) continue;
-    const text = archive.readText(name);
+    let text;
+    try {
+      text = archive.readText(name);
+    } catch {
+      continue;
+    }
     scanTextContent(rel, text, false, findings);
   }
 }

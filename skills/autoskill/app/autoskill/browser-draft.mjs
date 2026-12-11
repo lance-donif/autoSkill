@@ -4,6 +4,7 @@ import { withNamedLock } from './locking.mjs';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { isRecord } from './files.mjs';
+import { routeKey } from './observed-testids.mjs';
 import { workspace } from './paths.mjs';
 import * as projects from './projects.mjs';
 import { compactReplaySteps, mergeDeltaRefs, parseSnapshotArgs } from './recorder/session.mjs';
@@ -102,6 +103,7 @@ function hydrateDraft(session, data = null) {
     step_count: steps.length,
     refs: isRecord(rec.refs) ? { ...rec.refs } : {},
     context: Array.isArray(rec.context) ? [...rec.context] : [],
+    active_frames: Array.isArray(rec.active_frames) ? rec.active_frames.filter(isRecord) : [],
     secrets: Array.isArray(rec.secrets) ? [...rec.secrets] : [],
     write_ops: Number.isInteger(rec.write_ops) && rec.write_ops > 0 ? rec.write_ops : 0,
     login_draft: isRecord(rec.login_draft) && Array.isArray(rec.login_draft.steps) && rec.login_draft.steps.length > 0
@@ -115,6 +117,10 @@ function hydrateDraft(session, data = null) {
     builtins: isRecord(rec.builtins) ? { ...rec.builtins } : null,
     token_values: isRecord(rec.token_values) ? { ...rec.token_values } : {},
     chain: Array.isArray(rec.chain) ? rec.chain.filter(isRecord) : [],
+    path: isRecord(rec.path) && typeof rec.path.case_id === 'string' && rec.path.case_id ? { ...rec.path } : null,
+    entry: isRecord(rec.entry) && typeof rec.entry.route === 'string' && Array.isArray(rec.entry.actions)
+      ? { route: rec.entry.route, actions: rec.entry.actions.filter(isRecord) }
+      : null,
     start_url_explicit: Boolean(rec.start_url_explicit),
     env_failures: Number.isInteger(rec.env_failures) && rec.env_failures > 0 ? rec.env_failures : 0,
     unreported: Number.isInteger(rec.unreported) && rec.unreported > 0 ? rec.unreported : 0,
@@ -122,7 +128,58 @@ function hydrateDraft(session, data = null) {
   };
 }
 
-const TEMPLATE_SKIP_KEYS = new Set(['action', 'assertion', 'by', 'role', 'key', 'key_target', 'recording_result', 'oracle', 'url', 'files', 'response', 'mode', 'attribute']);
+const TEMPLATE_SKIP_KEYS = new Set(['action', 'assertion', 'by', 'role', 'key', 'key_target', 'recording_result', 'oracle', 'url', 'frame_url', 'files', 'response', 'mode', 'attribute']);
+
+function sameFrameSegment(a, b) {
+  if (!isRecord(a) || !isRecord(b)) return false;
+  const urlA = typeof a.frame_url === 'string' ? a.frame_url.trim() : '';
+  const urlB = typeof b.frame_url === 'string' ? b.frame_url.trim() : '';
+  if (urlA && urlB) return urlA === urlB;
+  const valA = Array.isArray(a.locators) && a.locators[0]?.value ? String(a.locators[0].value) : '';
+  const valB = Array.isArray(b.locators) && b.locators[0]?.value ? String(b.locators[0].value) : '';
+  return Boolean(valA && valB && valA === valB);
+}
+
+// Emit explicit frame_enter / frame_exit steps when transitioning between frame scopes, returning only non-frame context.
+function syncActiveFrames(current, fullContext) {
+  const ctx = Array.isArray(fullContext) ? fullContext.filter(isRecord) : [];
+  const nextFrames = ctx
+    .filter((seg) => seg.kind === 'frame')
+    .map((seg) => ({
+      locators: structuredClone(Array.isArray(seg.locators) ? seg.locators : []),
+      ...(typeof seg.frame_url === 'string' && seg.frame_url ? { frame_url: seg.frame_url } : {}),
+    }));
+  const nonFrameContext = ctx.filter((seg) => seg.kind !== 'frame');
+  const active = Array.isArray(current.active_frames) ? current.active_frames : [];
+
+  let common = 0;
+  while (common < active.length && common < nextFrames.length && sameFrameSegment(active[common], nextFrames[common])) {
+    common += 1;
+  }
+
+  if (common < active.length) {
+    current.steps.push({ action: 'frame_exit', to: 'top' });
+    for (const seg of nextFrames) {
+      current.steps.push({
+        action: 'frame_enter',
+        locators: structuredClone(seg.locators),
+        ...(seg.frame_url ? { frame_url: seg.frame_url } : {}),
+      });
+    }
+  } else if (common < nextFrames.length) {
+    for (let i = common; i < nextFrames.length; i += 1) {
+      const seg = nextFrames[i];
+      current.steps.push({
+        action: 'frame_enter',
+        locators: structuredClone(seg.locators),
+        ...(seg.frame_url ? { frame_url: seg.frame_url } : {}),
+      });
+    }
+  }
+
+  current.active_frames = nextFrames;
+  return nonFrameContext;
+}
 
 // Store the live value of a builtin token back as its token so the step re-randomizes on replay.
 function templatizeStep(step, tokenValues) {
@@ -192,11 +249,15 @@ export function clearDraft(session, { keepContext = false, projectId = '', root 
         steps: [],
         actions: [],
         context: [],
+        active_frames: [],
         step_count: 0,
         write_ops: 0,
         login_draft: preservedLogin ?? null,
         blocker: null,
         start_url_explicit: false,
+        ...(current.path?.via_frame ? { path: null } : {}),
+        // The start page is reloaded: the sub-frames the last saved case opened are gone.
+        entry: null,
         updated_at: new Date().toISOString(),
       });
       saveDraft(session, current, root);
@@ -242,13 +303,17 @@ function saveDraft(session, draft, root) {
       project_id: draft.project_id || '', start_url: draft.start_url || '', last_url: draft.last_url || '',
       ...(draft.start_url_inherited ? { start_url_inherited: true } : {}),
       steps: draft.steps, actions: draft.steps,
-      refs: draft.refs || {}, context: draft.context || [], secrets: draft.secrets || [],
+      refs: draft.refs || {}, context: draft.context || [],
+      ...(draft.active_frames?.length ? { active_frames: draft.active_frames } : {}),
+      secrets: draft.secrets || [],
       write_ops: draft.write_ops || 0, blocker: draft.blocker || null,
       ...(draft.unreported ? { unreported: draft.unreported } : {}),
       ...(draft.login_draft ? { login_draft: draft.login_draft } : {}),
       ...(draft.builtins ? { builtins: draft.builtins } : {}),
       ...(draft.token_values && Object.keys(draft.token_values).length ? { token_values: draft.token_values } : {}),
       ...(draft.chain?.length ? { chain: draft.chain } : {}),
+      ...(draft.path ? { path: draft.path } : {}),
+      ...(draft.entry ? { entry: draft.entry } : {}),
       ...(draft.start_url_explicit ? { start_url_explicit: true } : {}),
       ...(draft.env_failures ? { env_failures: draft.env_failures } : {}),
       updated_at: draft.updated_at || new Date().toISOString(),
@@ -300,7 +365,13 @@ export function updateRefs(session, result, args = ['snapshot'], { root = worksp
     const current = readDraft(session, { root });
     let parsed;
     try { parsed = parseSnapshotArgs(Array.isArray(args) ? args.slice(1) : true); }
-    catch { parsed = { delta: Array.isArray(args) && args.includes('--delta'), full: Array.isArray(args) && args.includes('--full') }; }
+    catch {
+      parsed = {
+        delta: Array.isArray(args) && args.includes('--delta'),
+        full: Array.isArray(args) && args.includes('--full'),
+        selector: Array.isArray(args) && (args.includes('-s') || args.some((a) => String(a).startsWith('--selector'))) ? '1' : null,
+      };
+    }
     mergeDeltaRefs(current, result, parsed);
     applyMeta(current, meta);
     saveDraft(session, current, root);
@@ -320,12 +391,20 @@ export function appendStep(session, step, { startUrl = '', isWrite = false, rese
     if (!current.start_url && startUrl) current.start_url = startUrl;
     if (isRecord(tokenValues)) current.token_values = { ...current.token_values, ...tokenValues };
     if (step) {
-      current.steps.push(templatizeStep(step, current.token_values));
+      const isFrameSensitive = Array.isArray(step.locators) || Array.isArray(step.context);
+      if (isFrameSensitive) {
+        const { context: stepContext, ...restStep } = step;
+        const nonFrame = syncActiveFrames(current, Array.isArray(stepContext) ? stepContext : []);
+        const finalStep = nonFrame.length ? { ...restStep, context: structuredClone(nonFrame) } : restStep;
+        current.steps.push(templatizeStep(finalStep, current.token_values));
+      } else {
+        current.steps.push(templatizeStep(step, current.token_values));
+      }
       current.start_url_inherited = false;
       current.env_failures = 0;
     }
     if (isWrite) current.write_ops += 1;
-    if (resetRefs) { current.refs = {}; current.context = []; }
+    if (resetRefs) { current.refs = {}; current.context = []; current.active_frames = []; }
     current.blocker = null;
     supersedeFailedAsserts(current);
     current.actions = current.steps;
@@ -338,7 +417,7 @@ export function appendStep(session, step, { startUrl = '', isWrite = false, rese
 
 export function recordRawStep(session, args, {
   locators = null, imageLocators = null, found = null, startUrl = '', context = null,
-  recordedValue = null, focusHint = null, tokenValues = null, root = workspace(), ...meta
+  recordedValue = null, focusHint = null, tokenValues = null, aiWait = null, root = workspace(), ...meta
 } = {}) {
   if (!session || !Array.isArray(args) || !args.length) return 0;
   return withNamedLock('browser-draft', safeSessionKey(session), () => {
@@ -350,6 +429,8 @@ export function recordRawStep(session, args, {
     if (current.write_ops > 0 || current.steps.some((item) => isRecord(item) && Object.hasOwn(item, 'assertion'))) {
       current.refs = {};
       current.context = [];
+      current.active_frames = [];
+      current.entry = null;
       applyMeta(current, meta);
       saveDraft(session, current, root);
       return current.steps.length;
@@ -365,12 +446,16 @@ export function recordRawStep(session, args, {
   }
   // A target resolved inside an iframe brings its own frame path; otherwise the session-wide context applies.
   const framePath = Array.isArray(context) && context.length ? context : current.context;
-  const withContext = (step) => (framePath.length ? { ...step, context: structuredClone(framePath) } : step);
+  const pushScopedStep = (step, stepContext = framePath) => {
+    const nonFrame = syncActiveFrames(current, stepContext);
+    current.steps.push(nonFrame.length ? { ...step, context: structuredClone(nonFrame) } : step);
+  };
 
   if (op === 'open' || op === 'navigate' || op === 'goto') {
     const url = String(args[1] || '').trim();
     if (url) {
-      if (!current.start_url || (current.steps.length === 0 && current.start_url_inherited)) {
+      // Nothing recorded yet: the opened page is where this case starts, not a goto step after the old start.
+      if (!current.start_url || current.steps.length === 0) {
         current.start_url = url;
         current.start_url_inherited = false;
         current.start_url_explicit = true;
@@ -380,16 +465,39 @@ export function recordRawStep(session, args, {
       current.last_url = url;
       current.refs = {};
       current.context = [];
+      current.active_frames = [];
+      // The recorded path only leads to its own page (and reloading resets sub-iframe tabs).
+      if (current.path && (current.path.via_frame || routeKey(url) !== current.path.route)) current.path = null;
+      // A freshly loaded page has none of the sub-frames the last saved case opened.
+      current.entry = null;
       changed = true;
     }
   } else if (op === 'reload') {
     current.steps.push({ action: 'reload' });
     current.refs = {};
+    current.active_frames = [];
+    current.entry = null;
+    changed = true;
+  } else if (op === 'wait' && ['ai', 'ai_idle', 'thinking'].includes(String(args[1] || '').toLowerCase()) && isRecord(aiWait)) {
+    const aiLocators = Array.isArray(aiWait.locators) && aiWait.locators.length ? aiWait.locators : (Array.isArray(locators) && locators.length ? locators : null);
+    const aiContext = Array.isArray(aiWait.context) && aiWait.context.length ? aiWait.context : (Array.isArray(context) && context.length ? context : null);
+    const waitStep = {
+      action: 'wait_ai_idle',
+      ...(aiLocators ? { locators: aiLocators } : {}),
+      observed_seconds: Number(aiWait.observed_seconds || 1),
+      timeout_seconds: Number(aiWait.timeout_seconds || 120),
+      quiet_ms: Number(aiWait.quiet_ms || 2000),
+    };
+    if (aiContext?.length || aiLocators) {
+      pushScopedStep(waitStep, aiContext || []);
+    } else {
+      current.steps.push(waitStep);
+    }
     changed = true;
   } else if (op === 'press' && args[1]) {
     if (args.length >= 3) {
       const targetObj = normalizeStepTarget(args[1], locators, current.refs);
-      if (targetObj) { current.steps.push({ action: 'press', ...targetObj, key: String(args[2]) }); changed = true; }
+      if (targetObj) { pushScopedStep({ action: 'press', ...targetObj, key: String(args[2]) }); changed = true; }
     } else {
       current.steps.push({ action: 'press', key: String(args[1]), key_target: 'active', ...(focusHint ? { focus_hint: focusHint } : {}) });
       changed = true;
@@ -405,7 +513,7 @@ export function recordRawStep(session, args, {
     changed = true;
   } else if (TARGETED_NO_VAL.has(op)) {
     const targetObj = normalizeStepTarget(args[1], locators, current.refs);
-    if (targetObj) { current.steps.push(withContext({ action: op, ...targetObj })); changed = true; }
+    if (targetObj) { pushScopedStep({ action: op, ...targetObj }); changed = true; }
   } else if (TARGETED_WITH_VAL.has(op) && args.length >= 3) {
     const targetObj = normalizeStepTarget(args[1], locators, current.refs);
     if (targetObj) {
@@ -413,14 +521,14 @@ export function recordRawStep(session, args, {
       if (op !== 'select' && value.startsWith('secret:') && secrets.NAME.test(value.slice(7))) {
         value = `\${ENV:${value.slice(7)}}`;
       }
-      current.steps.push(withContext({ action: op, ...targetObj, value }));
+      pushScopedStep({ action: op, ...targetObj, value });
       changed = true;
     }
   } else if (op === 'upload' && args.length >= 3) {
     const targetObj = normalizeStepTarget(args[1], locators, current.refs);
-    if (targetObj) { current.steps.push(withContext({ action: 'upload', ...targetObj, files: args.slice(2).map(String) })); changed = true; }
+    if (targetObj) { pushScopedStep({ action: 'upload', ...targetObj, files: args.slice(2).map(String) }); changed = true; }
   } else if (op === 'captcha' && locators?.length && imageLocators?.length) {
-    current.steps.push(withContext({ action: 'captcha', locators, image: imageLocators }));
+    pushScopedStep({ action: 'captcha', locators, image: imageLocators });
     changed = true;
   }
 
@@ -502,6 +610,7 @@ export function resetAfterSubmit(session, { consumedSteps = null, nextStartUrl =
       steps: remaining,
       actions: remaining,
       context: [],
+      active_frames: [],
       step_count: remaining.length,
       write_ops: remainingWrites,
       ...(clearLoginDraft ? { login_draft: null } : {}),
@@ -563,6 +672,43 @@ export function extendChain(session, stage, { root = workspace() } = {}) {
     current.chain = [...current.chain, stage];
     saveDraft(session, current, root);
     return current.chain;
+  }, root);
+}
+
+// Remember the passed navigation case that leads to the current page; later cases on that page replay it as their first stage.
+export function setPath(session, stage, { root = workspace() } = {}) {
+  if (!session || !isRecord(stage) || !stage.case_id) return;
+  withNamedLock('browser-draft', safeSessionKey(session), () => {
+    const current = readDraft(session, { root });
+    current.path = { ...stage };
+    saveDraft(session, current, root);
+  }, root);
+}
+
+export function clearPath(session, { root = workspace() } = {}) {
+  if (!session) return;
+  withNamedLock('browser-draft', safeSessionKey(session), () => {
+    const current = readDraft(session, { root });
+    if (!current.path) return;
+    current.path = null;
+    saveDraft(session, current, root);
+  }, root);
+}
+
+// Remember the actions the case saved last replays from its start page, while the browser stays where that case ended.
+// A case recorded next may start inside a sub-frame those actions opened; pass null once the page is left.
+export function setEntry(session, entry, { root = workspace() } = {}) {
+  if (!session) return;
+  withNamedLock('browser-draft', safeSessionKey(session), () => {
+    const file = draftFile(session, root);
+    if (!existsSync(file)) return;
+    const current = readDraft(session, { root });
+    const next = isRecord(entry) && typeof entry.route === 'string' && entry.route && Array.isArray(entry.actions) && entry.actions.length
+      ? { route: entry.route, actions: entry.actions.filter(isRecord) }
+      : null;
+    if (!next && !current.entry) return;
+    current.entry = next;
+    saveDraft(session, current, root);
   }, root);
 }
 

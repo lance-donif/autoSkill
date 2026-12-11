@@ -218,6 +218,33 @@
     }
     return null;
   }
+  function isIconNode(child) {
+    if (!child || child.nodeType !== 1) return false;
+    if (child.tagName === 'SVG' || child.getAttribute('aria-hidden') === 'true') return true;
+    const rawText = norm(child.textContent);
+    if (!rawText || child.children.length) return false;
+    const cls = typeof child.className === 'string' ? child.className : String(child.getAttribute('class') || '');
+    let font = '';
+    try {
+      const win = child.ownerDocument && child.ownerDocument.defaultView;
+      font = win ? (win.getComputedStyle(child).fontFamily || '') : '';
+    } catch { /* ignore */ }
+    const iconFont = /icon|glyph|awesome|symbol/i.test(font);
+    const iconClass = /(?:^|\s)(?:layui-icon|iconfont|el-icon(?:-[\w-]+)?|anticon(?:-[\w-]+)?|fa|fa-[\w-]+|ri-[\w-]+|bi-[\w-]+|icon(?:-[\w-]+)?)(?=\s|$)/i.test(cls);
+    if (!iconFont && !iconClass) return false;
+    return iconFont || (rawText.length <= 3 && !/[\u4E00-\u9FFF]/.test(rawText));
+  }
+  function cleanText(target) {
+    const walk = (n) => {
+      if (n.nodeType === 3) return String(n.nodeValue || '').replace(/[\uE000-\uF8FF]/g, '').replace(/[\uDB80-\uDBFF][\uDC00-\uDFFF]/g, '');
+      if (n.nodeType !== 1 || /^(SCRIPT|STYLE|TEMPLATE|NOSCRIPT)$/.test(n.tagName)) return '';
+      if (n !== target && isIconNode(n)) return '';
+      let out = '';
+      for (const child of n.childNodes) out += walk(child);
+      return out;
+    };
+    return norm(walk(target));
+  }
   // XPath candidates for a recorded element, most meaningful first. Each one is kept only when, right now, it selects
   // exactly this element (among all matches, or among the rendered ones), so replay can never land on a namesake.
   function xpathLocators(el) {
@@ -246,8 +273,32 @@
       if (value && value.length <= 80 && !/\d{4,}/.test(value)) tests.push('@' + attribute + '=' + xpathLiteral(value));
     }
     const own = norm(el.textContent);
-    if (!FIELD.test(el.tagName) && own && own.length <= 60) tests.push('normalize-space(.)=' + xpathLiteral(own));
+    const cleanOwn = !FIELD.test(el.tagName) && own ? cleanText(el) : '';
+    const hasCleanDiff = Boolean(cleanOwn && cleanOwn !== own && cleanOwn.length <= 60);
+    if (!FIELD.test(el.tagName) && own && own.length <= 60 && !hasCleanDiff) {
+      tests.push('normalize-space(.)=' + xpathLiteral(own));
+    }
     for (const test of tests) add('//' + node + '[' + test + ']');
+    if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
+      const rawSrc = (el.getAttribute('src') || '').trim();
+      if (rawSrc && !/^(about:|javascript:|data:|blob:)/i.test(rawSrc)) {
+        let stablePath = '';
+        if (/^(https?:)?\/\//i.test(rawSrc)) {
+          try {
+            stablePath = new URL(rawSrc, 'http://localhost/').pathname || '';
+          } catch {
+            stablePath = rawSrc.split(/[?#]/)[0];
+          }
+        } else {
+          stablePath = rawSrc.split(/[?#]/)[0];
+        }
+        stablePath = stablePath.replace(/\/+$/, '');
+        if (stablePath && stablePath !== '/' && !/\d{4,}/.test(stablePath)) {
+          add('//' + node + '[contains(@src,' + xpathLiteral(stablePath) + ')]');
+        }
+      }
+      add('//' + node);
+    }
     const label = FIELD.test(el.tagName) ? labelText(el) : '';
     if (label && label.length <= 60) add('//label[normalize-space(.)=' + xpathLiteral(label) + ']/following::' + node + '[1]');
     const scopes = [];
@@ -258,6 +309,17 @@
     }
     for (const scope of scopes) {
       for (const test of tests) add(scope + '//' + node + '[' + test + ']');
+    }
+    if (hasCleanDiff) {
+      const cleanTest = 'contains(normalize-space(.), ' + xpathLiteral(cleanOwn) + ')';
+      const before = strong.length;
+      add('//' + node + '[' + cleanTest + ']');
+      for (const scope of scopes) add(scope + '//' + node + '[' + cleanTest + ']');
+      if (strong.length === before) {
+        const rawTest = 'normalize-space(.)=' + xpathLiteral(own);
+        add('//' + node + '[' + rawTest + ']');
+        for (const scope of scopes) add(scope + '//' + node + '[' + rawTest + ']');
+      }
     }
     const out = strong.slice(0, 4);
     if (anchored && !out.some((item) => item.value === anchored.value)) out.push(anchored);
@@ -381,10 +443,34 @@
   // The element an agent-browser ref points at: same role and name, nearest to the ref's box.
   function fromRef(ref) {
     let pool = ref.role ? find({ by: 'role', role: ref.role, name: ref.name || null }) : [];
+    // Snapshots mark <a> action buttons (e.g. Layui modal buttons without href) as role="link", while role(el) requires href.
+    if (!pool.length && ref.role === 'link') {
+      const wanted = ref.name == null ? null : norm(ref.name);
+      pool = all().filter((el) => (
+        el.tagName === 'A'
+        && !el.hasAttribute('href')
+        && exposed(el)
+        && (wanted === null || accessibleName(el) === wanted || cleanText(el) === wanted)
+      ));
+    }
     if (pool.length === 1) return pool[0];
     if (ref.strictBox && !ref.box) return null;
     if (!pool.length && ref.box) {
-      const hit = root.elementFromPoint(ref.box.x + ref.box.width / 2, ref.box.y + ref.box.height / 2);
+      const doc = root.nodeType === 9 ? root : (root.ownerDocument || document);
+      const win = doc.defaultView;
+      let cx = ref.box.x + ref.box.width / 2;
+      let cy = ref.box.y + ref.box.height / 2;
+      if (win && (cx < 0 || cy < 0 || cx >= win.innerWidth || cy >= win.innerHeight)) {
+        const prevX = win.scrollX;
+        const prevY = win.scrollY;
+        win.scrollBy(cx - win.innerWidth / 2, cy - win.innerHeight / 2);
+        cx -= (win.scrollX - prevX);
+        cy -= (win.scrollY - prevY);
+      }
+      // A modal mask lying on top is not what the ref was taken from: skip whatever is larger than the ref's own box.
+      const stack = typeof root.elementsFromPoint === 'function' ? root.elementsFromPoint(cx, cy) : [];
+      const fits = (el) => { const b = el.getBoundingClientRect(); return b.width <= ref.box.width + 2 && b.height <= ref.box.height + 2; };
+      const hit = stack.find(fits) || root.elementFromPoint(cx, cy);
       if (hit) pool = [hit];
     }
     if (!pool.length) return null;
@@ -408,6 +494,26 @@
     const hit = (box.width || box.height) && el.ownerDocument.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
     return Boolean(hit && (hit === el || el.contains(hit)));
   }
+  // Whether the element spans (nearly) the whole viewport, the way a modal mask does.
+  function blankets(el) {
+    const win = el.ownerDocument.defaultView;
+    const box = el.getBoundingClientRect();
+    return Boolean(win) && box.width >= win.innerWidth * 0.9 && box.height >= win.innerHeight * 0.9;
+  }
+  // The dialog a page-wide mask belongs to. Wider than layer(): it only names what blocks a click, it never scopes a lookup.
+  function maskOwner() {
+    const boxes = Array.from(root.querySelectorAll(LAYER + ',.layui-layer-dialog:not(.layui-layer-msg),.layui-layer-page,.layui-layer-iframe'))
+      .filter((el) => rendered(el) && getComputedStyle(el).visibility !== 'hidden');
+    const el = boxes.at(-1);
+    if (!el) return { title: '', buttons: [] };
+    const heading = el.querySelector('.layui-layer-title,.el-dialog__title,.el-drawer__title,.el-message-box__title,.ant-modal-title,.ant-drawer-title,[role="heading"],h1,h2,h3,h4');
+    const buttons = [];
+    for (const item of el.querySelectorAll('button,[role="button"],.layui-layer-btn a')) {
+      const name = norm(item.textContent);
+      if (name && name.length <= 12 && rendered(item) && !buttons.includes(name)) buttons.push(name);
+    }
+    return { title: norm(heading?.textContent || el.getAttribute('aria-label') || '').slice(0, 40), buttons: buttons.slice(0, 4) };
+  }
   // What a failed click ran into: the same widget (click that instead), or something in front of the page.
   function cover(spec) {
     const el = spec.ref ? fromRef(spec.ref) : find(spec.locator)[spec.locator.nth || 0];
@@ -420,7 +526,9 @@
     let widget = el;
     for (let depth = 0; depth < 3 && widget.parentElement; depth += 1) widget = widget.parentElement;
     const sameLayer = !top || top.el.contains(hit) === top.el.contains(el);
-    if (hit && sameLayer && widget !== root.body && widget.contains(hit)) {
+    // A page-wide mask is never a part of the widget it covers, and a mask itself is not a control to click through.
+    const masked = blankets(el) || Boolean(hit && blankets(hit));
+    if (hit && sameLayer && !masked && widget !== root.body && widget.contains(hit)) {
       const instead = describe(hit);
       if (spec.xpathOnly) {
         const paths = xpathLocators(hit);
@@ -429,7 +537,7 @@
       if (spec.mark) instead.mark = tag(hit, spec.mark);
       return { instead };
     }
-    return { layer: top ? { title: top.title, selector: top.selector } : null };
+    return { layer: top ? { title: top.title, selector: top.selector } : null, ...(masked ? { mask: maskOwner() } : {}) };
   }
   function target(spec) {
     const matches = spec.locator ? find(spec.locator) : [];

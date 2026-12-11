@@ -53,6 +53,26 @@ const CHAT = PAGE('智能体平台', `<div id="app"><div class="side">
 </div><p>智能体对话页</p></div>
 <script>document.querySelectorAll('.nav')[1].addEventListener('click', () => { location.href = '/platform/list'; });</script>`);
 
+// With login on: the chat page also offers a sample question that answers in place, a feature to test on the page reached.
+const CHAT_SIGNED_IN = CHAT.replace('<p>智能体对话页</p>', '<p>智能体对话页</p><button class="sample">示例问题</button><p class="answer"></p>')
+  .replace('</script>', "document.querySelector('.sample').addEventListener('click', () => { document.querySelector('.answer').textContent = '示例回答：你好'; });</script>");
+
+// Shown in place of any page until the mock account signs in; the session cookie carries the login to every page.
+const LOGIN = PAGE('登录', `<main><h3>账号登录</h3>
+  <div><label for="mock-user">账号</label><input id="mock-user"></div>
+  <div><label for="mock-pass">密码</label><input id="mock-pass" type="password"></div>
+  <p class="error"></p><button class="login">登录</button>
+</main>
+<script>
+  document.querySelector('.login').addEventListener('click', async () => {
+    const reply = await fetch('/api/login', { method: 'POST', body: JSON.stringify({ username: document.getElementById('mock-user').value, password: document.getElementById('mock-pass').value }) });
+    if (reply.ok) location.reload();
+    else document.querySelector('.error').textContent = '账号或密码错误';
+  });
+</script>`);
+
+export const MOCK_PORTAL_LOGIN = Object.freeze({ username: 'mock_user', password: 'MockPass!001' });
+
 const LIST = PAGE('智能体列表', `<div id="app"><main>
   <div class="tabs"><div class="tab active">智能体</div><div class="tab">同步的智能体</div></div>
   <div class="header_right">
@@ -157,7 +177,7 @@ async function readJson(request) {
 }
 
 /** Start the range on a loopback port; `server.agents` exposes the records it holds. */
-export function makePortal(port = 0, host = '127.0.0.1') {
+export function makePortal(port = 0, host = '127.0.0.1', { login = false } = {}) {
   const agents = [];
   // Record ids differ on every run, like server-generated ids do.
   let nextId = 429_000_000_000 + Math.floor(Math.random() * 1_000_000);
@@ -170,8 +190,16 @@ export function makePortal(port = 0, host = '127.0.0.1') {
     const html = (body) => send(response, 200, 'text/html; charset=utf-8', body);
     const json = (body, status = 200) => send(response, status, 'application/json; charset=utf-8', JSON.stringify(body));
     const id = Number(url.pathname.split('/').at(-1));
+    if (login && url.pathname === '/api/login' && request.method === 'POST') {
+      const body = await readJson(request);
+      if (body.username !== MOCK_PORTAL_LOGIN.username || body.password !== MOCK_PORTAL_LOGIN.password) return json({ ok: false }, 401);
+      response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'set-cookie': 'mock_session=mock-token-001; Path=/; SameSite=Lax' });
+      return response.end('{"ok":true}');
+    }
+    const signedIn = !login || /(?:^|;\s*)mock_session=mock-token-001/.test(request.headers.cookie || '');
+    if (!signedIn && (url.pathname === '/' || url.pathname.startsWith('/platform/'))) return html(LOGIN);
     if (url.pathname === '/') return html(HOME);
-    if (url.pathname === '/platform/chat') return html(CHAT);
+    if (url.pathname === '/platform/chat') return html(login ? CHAT_SIGNED_IN : CHAT);
     if (url.pathname === '/platform/list') return html(LIST);
     if (url.pathname === '/platform/config') return html(CONFIG(Number(url.searchParams.get('appId'))));
     if (url.pathname === '/platform/config-inner') {

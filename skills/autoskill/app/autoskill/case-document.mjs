@@ -87,6 +87,24 @@ export function functionalExpected(caseObj) {
   return legacy;
 }
 
+// Expand each setup stage (e.g. a shared navigation path) into human-readable steps shown before the case's own steps.
+export function setupSteps(caseObj, findCase = () => null) {
+  const stages = caseObj?.extensions?.automation?.setup_cases;
+  if (!Array.isArray(stages)) return [];
+  return stages.filter(isRecord).map((stage) => {
+    const caseId = String(stage.case_id ?? '');
+    const found = caseId ? findCase(caseId) : null;
+    if (isRecord(found)) {
+      return { case_id: caseId, title: String(found.title ?? caseId), steps: functionalSteps(found), expected: functionalExpected(found) };
+    }
+    const actions = Array.isArray(stage.automation?.actions) ? stage.automation.actions : [];
+    const steps = actions
+      .filter((step) => isRecord(step) && Object.hasOwn(step, 'action'))
+      .map((step) => step.name || ir.describe(step));
+    return { case_id: caseId, title: caseId, steps, expected: null };
+  });
+}
+
 export function functionalDescription(caseObj) {
   const declared = document(caseObj).description;
   if (typeof declared === 'string' && declared.trim()) return declared;

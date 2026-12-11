@@ -98,8 +98,11 @@ test('what the model records on a portal with an iframe, a short-lived toast and
   const located = createSteps.flatMap((step) => step.locators ?? []).filter((loc) => !(loc.by === 'css' && loc.value === 'body'));
   assert.ok(located.length > 0 && located.every((loc) => loc.by === 'xpath'), `only XPath locators are recorded: ${JSON.stringify(located)}`);
   assert.match(createSteps[0].locators[0].value, /@id='menus'/, 'the header menu item is told apart from the shelf tab of the same name');
-  const inFrame = createSteps.find((step) => JSON.stringify(step.locators).includes('保存草稿'));
-  assert.equal(inFrame?.context?.[0]?.kind, 'frame', `a control inside the iframe carries its frame path: ${JSON.stringify(inFrame)}`);
+  const inFrameIndex = createSteps.findIndex((step) => JSON.stringify(step.locators).includes('保存草稿'));
+  const inFrame = inFrameIndex >= 0 ? createSteps[inFrameIndex] : null;
+  const hasFrameContext = inFrame?.context?.[0]?.kind === 'frame';
+  const hasFrameEnter = inFrameIndex > 0 && createSteps.slice(0, inFrameIndex).some((step) => step.action === 'frame_enter');
+  assert.ok(hasFrameContext || hasFrameEnter, `a control inside the iframe is scoped by frame_enter or frame context: ${JSON.stringify(createSteps)}`);
   assertInLibrary(await task('case.submit', 's1', caseBody('验证新增智能体并保存草稿', ['1. 点击创建智能体', '2. 填写名称和描述后确定', '3. 在配置页点击保存草稿'], ['1. 提示保存成功'])), 'create');
 
   // --- query: a text target inside the iframe; a check that does not hold cannot be saved as a passing case

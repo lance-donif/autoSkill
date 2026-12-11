@@ -26,6 +26,9 @@ export const ACTIONS = {
   captcha: [true, ['image']],
   upload: [true, ['files']],
   dialog: [false, ['response']],
+  frame_enter: [true, []],
+  frame_exit: [false, []],
+  wait_ai_idle: [false, []],
 };
 export const ASSERTIONS = {
   visible: [true, []],
@@ -52,6 +55,7 @@ export const ACTION_NAMES = {
   select: '选择', wait_visible: '等待出现', wait_hidden: '等待消失', tab_new: '新建标签页',
   tab_switch: '切换标签页', tab_close: '关闭标签页', tab_sync: '跟随新窗口或关闭返回', captcha: '识别验证码并填入',
   upload: '上传文件', dialog: '处理弹窗',
+  frame_enter: '进入 iframe', frame_exit: '离开 iframe', wait_ai_idle: '等待 AI 回复完成',
 };
 export const ASSERTION_NAMES = {
   visible: '可见', hidden: '不可见', enabled: '可用', disabled: '禁用', count: '数量为', min_count: '数量至少为', text: '文本为', contains: '文本包含', not_contains: '文本不包含',
@@ -311,6 +315,17 @@ export function describe(step) {
       const extra = step.prompt_text ? `并输入「${display(step.prompt_text)}」` : '';
       return `${text}（${act}${extra}）`;
     }
+    if (op === 'frame_enter') return where ? `进入 iframe：${where}` : '进入 iframe';
+    if (op === 'frame_exit') return step.to === 'parent' ? '离开当前 iframe（返回上级）' : '离开 iframe（返回主页面）';
+    if (op === 'wait_ai_idle') {
+      const hasObs = Object.hasOwn(step, 'observed_seconds') && step.observed_seconds !== undefined;
+      const hasTimeout = Object.hasOwn(step, 'timeout_seconds') && step.timeout_seconds !== undefined;
+      let detail = '';
+      if (hasObs && hasTimeout) detail = `（录制耗时 ${step.observed_seconds} 秒，超时 ${step.timeout_seconds} 秒）`;
+      else if (hasTimeout) detail = `（最多 ${step.timeout_seconds} 秒）`;
+      else if (hasObs) detail = `（录制耗时 ${step.observed_seconds} 秒）`;
+      return where ? `${where} ${text}${detail}` : `${text}${detail}`;
+    }
     if (['fill', 'type', 'select'].includes(op)) return `在 ${where} ${text}「${display(get(step, 'value'))}」`;
     if (op === 'press') {
       const focus = where || (step.key_target === 'active' ? '当前焦点' : '');
@@ -408,6 +423,41 @@ function checkDialog(step, where) {
   }
 }
 
+function checkFrameEnter(step, where) {
+  if (Object.hasOwn(step, 'frame_url') && step.frame_url !== undefined && step.frame_url !== null && typeof step.frame_url !== 'string') {
+    throw new ValueError(`${where}：frame_enter 的 frame_url 必须是字符串`);
+  }
+}
+
+function checkFrameExit(step, where) {
+  if (Object.hasOwn(step, 'to') && step.to !== undefined && !['parent', 'top'].includes(step.to)) {
+    throw new ValueError(`${where}：frame_exit 的 to 必须是 parent 或 top`);
+  }
+}
+
+function checkWaitAiIdle(step, where) {
+  if (Object.hasOwn(step, 'timeout_seconds') && step.timeout_seconds !== undefined) {
+    if (!Number.isFinite(step.timeout_seconds) || step.timeout_seconds <= 0 || step.timeout_seconds > 600) {
+      throw new ValueError(`${where}：wait_ai_idle 的 timeout_seconds 必须在 (0, 600] 之间`);
+    }
+  }
+  if (Object.hasOwn(step, 'observed_seconds') && step.observed_seconds !== undefined) {
+    if (!Number.isFinite(step.observed_seconds) || step.observed_seconds < 0) {
+      throw new ValueError(`${where}：wait_ai_idle 的 observed_seconds 必须是有限的非负数字`);
+    }
+  }
+  if (Object.hasOwn(step, 'quiet_ms') && step.quiet_ms !== undefined) {
+    if (!Number.isFinite(step.quiet_ms) || step.quiet_ms < 200 || step.quiet_ms > 30000) {
+      throw new ValueError(`${where}：wait_ai_idle 的 quiet_ms 必须在 200 到 30000 之间`);
+    }
+  }
+  if (Object.hasOwn(step, 'busy_text') && step.busy_text !== undefined) {
+    if (!Array.isArray(step.busy_text) || !step.busy_text.every(isNonemptyString)) {
+      throw new ValueError(`${where}：wait_ai_idle 的 busy_text 必须是非空字符串数组`);
+    }
+  }
+}
+
 function checkCaptcha(step, context, where) {
   if (!Object.hasOwn(step, 'image')) throw new KeyError("'image'");
   if (!Array.isArray(step.image) || step.image.length === 0) {
@@ -436,6 +486,9 @@ function checkStep(step, table, key, where) {
   if (step.action === 'captcha') checkCaptcha(step, context, where);
   if (step.action === 'upload') checkUpload(step, where);
   if (step.action === 'dialog') checkDialog(step, where);
+  if (step.action === 'frame_enter') checkFrameEnter(step, where);
+  if (step.action === 'frame_exit') checkFrameExit(step, where);
+  if (step.action === 'wait_ai_idle') checkWaitAiIdle(step, where);
   if (op === 'count' || op === 'min_count') {
     const dynamic = typeof step.expected === 'string' && /^\$\{ENV:[A-Za-z_][A-Za-z0-9_]*\}$/.test(step.expected);
     if (!isIndex(step.expected) && !dynamic) throw new ValueError(`${where}：count 断言需要非负整数`);

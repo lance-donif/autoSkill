@@ -53,7 +53,7 @@ export const MARK_CLICKABLES_JS = String.raw`(() => {
 // Toasts and alerts vanish within seconds, long before the model looks again. One observer per document keeps their
 // text until the next call drains it, so a "created" or "name already exists" notice is never lost between two calls.
 export const PAGE_FEED_JS = String.raw`(() => {
-  const LIVE = '[role="alert"],[role="status"],[aria-live="polite"],[aria-live="assertive"],.el-message,.el-notification,.el-message-box__message,.ant-message-notice,.ant-notification-notice,.n-message,.van-toast';
+  const LIVE = '[role="alert"],[role="status"],[aria-live="polite"],[aria-live="assertive"],.el-message,.el-notification,.el-message-box__message,.ant-message-notice,.ant-notification-notice,.n-message,.van-toast,.layui-layer-msg,.layui-layer-tips';
   const feed = window.__autoskillFeed || (window.__autoskillFeed = { last: new WeakMap(), unread: [] });
   if (!feed.watched) feed.watched = new WeakSet();
   const note = (node) => {

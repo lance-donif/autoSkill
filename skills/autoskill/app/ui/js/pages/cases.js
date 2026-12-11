@@ -17,6 +17,7 @@ let handledEntry = '';
 onChange(() => { if (route().page !== 'cases') handledEntry = ''; });
 
 const keyOf = (item) => item.project_id + '/' + item.case_id;
+const caseTitles = new Map();  // "project/case" -> title, from the loaded case list (names setup stages in the drawer)
 const kindTag = (value) => h('span', { class: 'tag' }, icon(value === 'ui' ? 'globe' : 'api'), value === 'ui' ? '页面' : '接口');
 const caseFolder = (tree, id) => tree && Object.hasOwn(tree.assignments, id) ? folderPath(tree, tree.assignments[id]) : '';
 const searchText = (value) => value.trim().toLowerCase().replace(/\s*\/\s*/g, '/');
@@ -142,6 +143,7 @@ export async function readView({ isCurrent }) {
   }
   const byProject = new Map();
   for (const item of [...data.items, ...candidates]) {
+    if (item.title) caseTitles.set(keyOf(item), item.title);
     if (!byProject.has(item.project_id)) byProject.set(item.project_id, []);
     byProject.get(item.project_id).push({ ...item, workspace_identity: data.workspace_identity });
   }
@@ -663,16 +665,37 @@ function candidateDrawerBanner(item) {
   return h('div', { class: cls }, icon('info'), h('span', {}, `待验真候选用例（通过冷启回放后自动转入正式用例库）${reason}`));
 }
 
+function stepItems(steps) {
+  return steps.map((step) => {
+    const badge = stepDisplay(step);
+    return h('li', { class: step.check ? 'is-check' : '' },
+      h('span', { class: 'step-text' }, h('span', { class: 'tag ' + badge.cls }, badge.label), ' ', stepBody(step, badge.label, badge.body)));
+  });
+}
+
+const openItem = (url) => h('li', {}, h('span', { class: 'step-text' }, h('span', { class: 'tag nav' }, '打开'), ' ', url));
+
+// Setup stages (shared navigation paths) replay first, so they lead the list; numbering continues across groups.
+function uiStepGroups(projectId, item) {
+  const groups = [];
+  let count = 0;
+  for (const stage of Array.isArray(item.setup_cases) ? item.setup_cases : []) {
+    const id = String(stage?.case_id || '');
+    const title = stage?.title || caseTitles.get(projectId + '/' + id) || '';
+    const children = [stage?.start_url && openItem(resolveStartUrl(projectId, stage.start_url)), ...stepItems(stage?.steps || [])].filter(Boolean);
+    groups.push(h('div', { class: 'sub' }, title ? `前置：${title}（${id}）` : `前置：${id}`),
+      h('ol', { class: 'steps', style: `counter-reset:step ${count}` }, children));
+    count += children.length;
+  }
+  // After a setup stage the case continues on the page it reached instead of reopening its start URL.
+  const own = [!groups.length && openItem(resolveStartUrl(projectId, item.start_url)), ...stepItems(item.steps || [])].filter(Boolean);
+  if (groups.length) groups.push(h('div', { class: 'sub' }, '本条步骤'));
+  groups.push(h('ol', { class: 'steps', style: `counter-reset:step ${count}` }, own));
+  return groups;
+}
+
 function uiDrawerSections(projectId, item, caseUrl, isCandidate) {
-  const startUrl = resolveStartUrl(projectId, item.start_url);
-  const sections = [h('div', { class: 'stack', style: 'gap:8px' }, h('h3', {}, '回放步骤'),
-    h('ol', { class: 'steps' },
-      h('li', {}, h('span', { class: 'step-text' }, h('span', { class: 'tag nav' }, '打开'), ' ', startUrl)),
-      (item.steps || []).map((step) => {
-        const badge = stepDisplay(step);
-        return h('li', { class: step.check ? 'is-check' : '' },
-          h('span', { class: 'step-text' }, h('span', { class: 'tag ' + badge.cls }, badge.label), ' ', stepBody(step, badge.label, badge.body)));
-      })))];
+  const sections = [h('div', { class: 'stack', style: 'gap:8px' }, h('h3', {}, '回放步骤'), uiStepGroups(projectId, item))];
   if (!item.replayable) sections.push(h('div', { class: 'banner' }, icon('warn'), '这条用例没有可回放的步骤。'));
   else if (!isCandidate) {
     sections.push(h('div', { class: 'row wrap' }, h('span', { class: 'sub' }, '独立脚本（不依赖 autoSkill）：'),

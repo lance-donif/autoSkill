@@ -505,6 +505,57 @@ export async function perform(driver, step, baseUrl, allowed, timeout, rebase = 
     await driver.handleDialog(step.response, promptText);
     return false;
   }
+  if (op === 'frame_enter') {
+    const [locator, fallback] = await chooseLocator(driver, step, stepTimeout, false);
+    await driver.enterFrame(locator, stepTimeout * 1000, step);
+    return Boolean(fallback);
+  }
+  if (op === 'frame_exit') {
+    await driver.exitFrame(step.to ?? 'top');
+    return false;
+  }
+  if (op === 'wait_ai_idle') {
+    const effectiveTimeout = Number(step.timeout_seconds) || Math.max(stepTimeout, 60);
+    const quietMs = Number(step.quiet_ms) || 2000;
+    const initialGraceMs = Math.min(quietMs, 1500);
+    let locator = null;
+    let fallback = 0;
+    if (ir.locators(step).length > 0) {
+      [locator, fallback] = await chooseLocator(driver, step, Math.min(stepTimeout, effectiveTimeout), false);
+    }
+    const startedAt = performance.now();
+    const deadline = startedAt + effectiveTimeout * 1000;
+    let initialText = null;
+    let lastText = null;
+    let sawBusy = false;
+    let sawChange = false;
+    let stableSince = null;
+    while (true) {
+      checkCancel(driver);
+      const state = await driver.readAiState(locator, { context: step.context ?? [], busyText: step.busy_text });
+      const now = performance.now();
+      if (initialText === null) {
+        initialText = state.text;
+        lastText = state.text;
+      }
+      if (state.busy) {
+        sawBusy = true;
+        stableSince = null;
+      } else if (state.text !== lastText) {
+        if (state.text !== initialText) sawChange = true;
+        lastText = state.text;
+        stableSince = now;
+      } else {
+        if (stableSince === null) stableSince = now;
+        if (now - stableSince >= quietMs && (sawBusy || sawChange || now - startedAt >= initialGraceMs)) break;
+      }
+      if (now >= deadline) {
+        throw new StepError(TIMEOUT, `等待 AI 回复完成超时：${ir.describe(step)}`);
+      }
+      await sleepMs(POLL * 1000);
+    }
+    return Boolean(fallback);
+  }
   const actionDeadline = performance.now() + stepTimeout * 1000;
   const need = op !== 'wait_hidden';
   let [locator, fallback] = await chooseLocator(driver, step, stepTimeout, need);
@@ -616,15 +667,16 @@ async function failureEvidence(driver, result, folder, name, index, outcome) {
   }
 }
 
-export async function runSetup(driver, stages, config, evidenceDir, screenshotName) {
+export async function runSetup(driver, stages, config, evidenceDir, screenshotName, { keepFirst = false, postEnterActions = null } = {}) {
   const receipts = [];
   const stem = parsePath(basename(String(screenshotName))).name;
   for (let index = 0; index < stages.length; index += 1) {
     const stage = stages[index];
     const name = `${stem}-setup-${index + 1}.png`;
     const result = await _runFlow(driver, stage.automation, config, evidenceDir, name, {
-      keepPage: index > 0,
+      keepPage: index > 0 || keepFirst,
       stopOnFailedCheck: true,
+      ...(index === 0 && postEnterActions?.length ? { postEnterActions } : {}),
     });
     const receipt = {
       case_id: stage.case_id,
@@ -644,7 +696,7 @@ export async function runSetup(driver, stages, config, evidenceDir, screenshotNa
   return receipts;
 }
 
-function entryActive(entry) {
+export function entryActive(entry) {
   if (!entry || typeof entry !== 'object') return false;
   const mode = String(entry.mode || 'direct').trim();
   if (mode === 'redirect' || mode === 'nav') return true;
@@ -877,7 +929,34 @@ function sameUrl(left, right) {
   return left.replace(/\/+$/, '') === right.replace(/\/+$/, '');
 }
 
-async function prepareEntryAndEnter(driver, startUrl, config, steps, timeout, { keepPage, stopOnFailedCheck, entry }) {
+async function dismissPostEnterActions(driver, postEnterActions) {
+  if (!Array.isArray(postEnterActions) || !postEnterActions.length) return;
+  for (const step of postEnterActions) {
+    const rawLocs = ir.locators(step);
+    if (!rawLocs.length) continue;
+    let candidates;
+    try {
+      candidates = _require_resolved(ir.expand(rawLocs)).map((loc) => (
+        Object.hasOwn(step, 'context') ? { ...loc, context: _require_resolved(ir.expand(step.context)) } : loc
+      ));
+    } catch {
+      continue;
+    }
+    for (const loc of candidates) {
+      try {
+        const nth = loc.nth ?? 0;
+        if ((await driver.count(loc)) <= nth) continue;
+        if (!(await driver.read(loc, 'visible'))) continue;
+        await driver.act(loc, 'click', null);
+        break;
+      } catch {
+        // Best-effort dismissal of an optional post-login landing modal.
+      }
+    }
+  }
+}
+
+async function prepareEntryAndEnter(driver, startUrl, config, steps, timeout, { keepPage, stopOnFailedCheck, entry, postEnterActions = null }) {
   const allowed = [...(config.allowed_origins ?? [])];
   const activeEntry = !stopOnFailedCheck && entryActive(entry) ? entry : null;
   const entryMode = activeEntry ? String(activeEntry.mode || 'direct').trim() : 'direct';
@@ -891,6 +970,9 @@ async function prepareEntryAndEnter(driver, startUrl, config, steps, timeout, { 
     }
   }
   await enterPage(driver, startUrl, allowed, steps, { keepPage: effectiveKeepPage, setupStage: stopOnFailedCheck });
+  if (!effectiveKeepPage && postEnterActions?.length) {
+    await dismissPostEnterActions(driver, postEnterActions);
+  }
   if (activeEntry && entryMode === 'direct' && !activeEntry.target_url) {
     captureShot = true;
     await verifyEntryTarget(driver, activeEntry, Math.min(timeout, 5.0));
@@ -902,6 +984,7 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
   keepPage = false,
   stopOnFailedCheck = false,
   entry = null,
+  postEnterActions = null,
 } = {}) {
   const timeout = Number(config.timeout_seconds ?? 20);
   const allowed = [...(config.allowed_origins ?? [])];
@@ -917,12 +1000,14 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
   try {
     checkCancel(driver);
     ir.validate(automation);
+    if (keepPage && typeof driver.exitFrame === 'function') await driver.exitFrame('top');
     const startUrl = ir.absolute_url(_require_resolved(ir.expand(automation.start_url)), baseUrl, rebase);
     captureShot = Boolean(!stopOnFailedCheck && entryActive(entry));
     await prepareEntryAndEnter(driver, startUrl, config, steps, timeout, {
       keepPage,
       stopOnFailedCheck,
       entry,
+      postEnterActions,
     });
     acted = true;
 
@@ -1062,19 +1147,19 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
   return outcome;
 }
 
-export async function runCase(driver, caseObj, config, evidenceDir, screenshotName, { entry = null } = {}) {
+export async function runCase(driver, caseObj, config, evidenceDir, screenshotName, { entry = null, keepPage = false, postEnterActions = null } = {}) {
   const automation = caseObj.extensions?.automation;
   const setup = automation && typeof automation === 'object' ? automation.setup_cases : null;
   if (!setup) {
-    return _runFlow(driver, automation, config, evidenceDir, screenshotName, { entry });
+    return _runFlow(driver, automation, config, evidenceDir, screenshotName, { entry, keepPage, postEnterActions });
   }
   try {
     ir.validate(automation);
   } catch (err) {
     if (err?.name !== 'ValueError') throw err;
-    return _runFlow(driver, automation, config, evidenceDir, screenshotName, { entry });
+    return _runFlow(driver, automation, config, evidenceDir, screenshotName, { entry, keepPage, postEnterActions });
   }
-  const receipts = await runSetup(driver, setup, config, evidenceDir, screenshotName);
+  const receipts = await runSetup(driver, setup, config, evidenceDir, screenshotName, { keepFirst: keepPage, postEnterActions });
   const last = receipts.at(-1);
   let outcome;
   if (last.status === 'Pass') {

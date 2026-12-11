@@ -822,12 +822,14 @@ export function crudProfile(automation, { title = '' } = {}) {
 const FEATURE_ROLES = new Set(['button', 'switch', 'checkbox', 'radio', 'tab', 'combobox', 'textbox', 'searchbox', 'menuitem', 'slider', 'spinbutton']);
 const FEATURE_SKIP_RE = /^(?:取消|关闭|返回|确定|确认|刷新|重置|收起|展开|更多|上一页|下一页|首页|尾页|\d+|cancel|close|back|ok)$|关闭此对话框|条\/页|前往|登录|退出|注销|验证码/i;
 const featureName = (value) => cleanText(value).replace(/\s*[*:：]\s*$/, '');
+// Status text that flickers while the page works ("processing...", "done (3 s)") is not a control to test.
+const TRANSIENT_LABEL_RES = [/^(处理中|加载中|思考中|生成中)[.…]*$/, /^已完成[（(]\d+\s*秒[)）]$/];
 
 /**
  * Per visited page, the controls no saved case has operated yet. The four CRUD verbs call a module done after one edit;
  * a page with twenty settings, or a record with several statuses, is covered only when each of those controls has been used.
  */
-export function untestedControls(controlsByRoute, cases, { perPage = 8 } = {}) {
+export function untestedControls(controlsByRoute, cases, { perPage = 8, activePage = '' } = {}) {
   const used = (Array.isArray(cases) ? cases : [])
     .flatMap((item) => (Array.isArray(item?.extensions?.automation?.actions) ? item.extensions.automation.actions : []))
     .filter((step) => isRecord(step) && typeof step.action === 'string')
@@ -840,11 +842,13 @@ export function untestedControls(controlsByRoute, cases, { perPage = 8 } = {}) {
     for (const ctrl of Array.isArray(list) ? list : []) {
       const name = featureName(ctrl?.name);
       if (!FEATURE_ROLES.has(ctrl?.role) || name.length < 2 || name.length > 24 || FEATURE_SKIP_RE.test(name)) continue;
+      if (TRANSIENT_LABEL_RES.some((re) => re.test(name))) continue;
       if (used.some((label) => label.includes(name.toLowerCase()))) touched.add(name);
       else names.add(name);
     }
     // A page the flow only passed through (one click to move on) is not under test: naming its controls sends the model off task.
-    if (names.size && touched.size >= 2) rows.push({ page, missing: [...names].slice(0, perPage), total: names.size });
+    // The page the browser is on is under test by definition.
+    if (names.size && (page === activePage || touched.size >= 2)) rows.push({ page, missing: [...names].slice(0, perPage), total: names.size });
   }
   return rows;
 }

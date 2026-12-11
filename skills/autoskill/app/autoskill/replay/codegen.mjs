@@ -652,6 +652,56 @@ async function performAction(driver, step, baseUrl, timeout) {
   if (op === 'goto') { await driver.goto(ir.absoluteUrl(step.url, baseUrl)); return false; }
   if (op === 'reload') { await driver.reload(); return false; }
   if (op === 'dialog') { await driver.handleDialog(step.response, step.prompt_text ?? null); return false; }
+  if (op === 'frame_enter') {
+    const [locator, fallback] = await chooseLocator(driver, step, stepTimeout, false);
+    await driver.enterFrame(locator, stepTimeout * 1000, step);
+    return Boolean(fallback);
+  }
+  if (op === 'frame_exit') {
+    await driver.exitFrame(step.to ?? 'top');
+    return false;
+  }
+  if (op === 'wait_ai_idle') {
+    const effectiveTimeout = Number(step.timeout_seconds) || Math.max(stepTimeout, 60);
+    const quietMs = Number(step.quiet_ms) || 2000;
+    const initialGraceMs = Math.min(quietMs, 1500);
+    let locator = null;
+    let fallback = 0;
+    if (ir.locators(step).length > 0) {
+      [locator, fallback] = await chooseLocator(driver, step, Math.min(stepTimeout, effectiveTimeout), false);
+    }
+    const startedAt = performance.now();
+    const deadline = startedAt + effectiveTimeout * 1000;
+    let initialText = null;
+    let lastText = null;
+    let sawBusy = false;
+    let sawChange = false;
+    let stableSince = null;
+    while (true) {
+      const state = await driver.readAiState(locator, { context: step.context ?? [], busyText: step.busy_text });
+      const now = performance.now();
+      if (initialText === null) {
+        initialText = state.text;
+        lastText = state.text;
+      }
+      if (state.busy) {
+        sawBusy = true;
+        stableSince = null;
+      } else if (state.text !== lastText) {
+        if (state.text !== initialText) sawChange = true;
+        lastText = state.text;
+        stableSince = now;
+      } else {
+        if (stableSince === null) stableSince = now;
+        if (now - stableSince >= quietMs && (sawBusy || sawChange || now - startedAt >= initialGraceMs)) break;
+      }
+      if (now >= deadline) {
+        throw new StepError(STEP_TIMEOUT, '等待 AI 回复完成超时：' + ir.describe(step));
+      }
+      await sleepMs(POLL * 1000);
+    }
+    return Boolean(fallback);
+  }
   const actionDeadline = performance.now() + stepTimeout * 1000;
   const need = op !== 'wait_hidden';
   let [locator, fallback] = await chooseLocator(driver, step, stepTimeout, need);
@@ -777,12 +827,244 @@ async function playwrightTabs(page) {
 }
 
 const pendingDialogs = new WeakMap();
+const pageFrameStacks = new WeakMap();
+const pageFrameWatches = new WeakMap();
+
+const within = (promise, ms) => {
+  let timer = null;
+  const late = new Promise((resolve) => { timer = setTimeout(() => resolve(null), ms); });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+};
+
+const frameHostState = async (frame) => {
+  let host = null;
+  try {
+    host = await frame.frameElement();
+    return await host.evaluate((el) => {
+      const src = (el.getAttribute('src') || '').trim();
+      return {
+        shown: el.getClientRects().length > 0,
+        named: Boolean(src) && !/^(about:|javascript:)/i.test(src) && el.getAttribute('loading') !== 'lazy',
+      };
+    });
+  } catch {
+    return null;
+  } finally {
+    if (host) await host.dispose().catch(() => {});
+  }
+};
+
+// A child frame shows its buttons before its scripts have bound them: give its document time to finish loading, once.
+const settleFrame = async (frame, watch, budgetMs, entered = false) => {
+  const until = performance.now() + budgetMs;
+  const left = () => Math.max(1, Math.ceil(until - performance.now()));
+  const host = (await within(frameHostState(frame), Math.min(left(), 2000))) ?? { shown: true, named: false };
+  if (!host.shown && !entered) return;
+  try {
+    const blank = () => !frame.url() || /^about:blank$/i.test(frame.url());
+    const commitBy = performance.now() + Math.min(budgetMs, 2000);
+    while (host.named && blank() && !frame.isDetached() && performance.now() < commitBy) await sleepMs(50);
+    await frame.waitForLoadState('load', { timeout: left() });
+    if (!watch.busy.has(frame)) {
+      try {
+        await frame.waitForLoadState('networkidle', { timeout: Math.min(left(), 5000) });
+      } catch {
+        watch.busy.add(frame);
+      }
+    }
+  } catch {
+    // Not loaded within the budget: the action goes ahead and reports what it finds.
+  }
+  if (!frame.isDetached()) watch.settled.add(frame);
+};
 const DOM_FIND_FN = new Function('root', 'locator', 'return (' + DOM_JS + ')(root).find(locator);');
+const DEFAULT_AI_BUSY_PATTERN = '思考中|正在思考|处理中|正在生成|生成中|深度思考|努力思考|Thinking|Generating|停止生成|Stop generating';
+
+function normalizeFramePath(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  try {
+    return (new URL(trimmed, 'http://localhost/').pathname || '').replace(/\\/+$/, '');
+  } catch {
+    return trimmed.split(/[?#]/)[0].replace(/\\/+$/, '');
+  }
+}
+
+function extractFrameIdentity(candidates, explicitFrameUrl) {
+  let frameUrl = String(explicitFrameUrl || '').trim();
+  let srcHint = '';
+  let hasIdentity = Boolean(frameUrl);
+  for (const cand of candidates) {
+    if (!cand || typeof cand !== 'object') continue;
+    if (!frameUrl && typeof cand.frame_url === 'string' && cand.frame_url.trim()) {
+      frameUrl = cand.frame_url.trim();
+      hasIdentity = true;
+    }
+    const val = String(cand.value || '');
+    if (cand.by === 'testid') {
+      hasIdentity = true;
+      continue;
+    }
+    if (!srcHint) {
+      const match = val.match(/(?:@src|\\[src[*^$]?)[\\s]*(?:=|,)[\\s]*['"]([^'"]+)['"]/i);
+      if (match && match[1]) srcHint = match[1].trim();
+    }
+    if (/(?:iframe|frame)\\[[^\\]]*(?:@src|@id|@name|@data-testid)|(?:iframe|frame)(?:#|\\[(?:src|id|name|data-testid))/i.test(val)) {
+      hasIdentity = true;
+    }
+  }
+  const wantedPath = normalizeFramePath(frameUrl || srcHint);
+  return { wantedPath, srcHint, hasIdentity: hasIdentity || Boolean(wantedPath) };
+}
+
+function buildAiBusyPattern(customList) {
+  const extras = Array.isArray(customList)
+    ? customList.filter((item) => typeof item === 'string' && item.trim())
+      .map((item) => item.trim().replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&'))
+    : [];
+  return extras.length ? DEFAULT_AI_BUSY_PATTERN + '|' + extras.join('|') : DEFAULT_AI_BUSY_PATTERN;
+}
+
+const READ_AI_STATE_FN = (target, busyPattern) => {
+  const isDoc = target && target.nodeType === 9;
+  const doc = isDoc ? target : (target && target.ownerDocument) || document;
+  const win = doc.defaultView || window;
+  const scope = isDoc ? (doc.body || doc.documentElement) : target;
+  if (!scope) return { busy: false, text: '', length: 0 };
+  const busyRe = new RegExp(busyPattern, 'i');
+  const isVisible = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const style = win.getComputedStyle(el);
+    if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+  let busy = false;
+  const busySelector = '[aria-busy="true"], [role="progressbar"], .loading, .thinking, .generating';
+  if (scope.nodeType === 1 && scope.matches && scope.matches(busySelector) && isVisible(scope)) busy = true;
+  if (!busy) {
+    for (const el of scope.querySelectorAll(busySelector)) {
+      if (isVisible(el)) { busy = true; break; }
+    }
+  }
+  if (!busy) {
+    for (const el of scope.querySelectorAll('button, [role="button"], [role="status"], span')) {
+      if (!isVisible(el)) continue;
+      const txt = (el.innerText || el.textContent || '').trim();
+      if (txt && txt.length <= 40 && busyRe.test(txt)) { busy = true; break; }
+    }
+  }
+  const text = (scope.innerText || scope.textContent || '').replace(/\\s+/g, ' ').trim();
+  return { busy, text, length: text.length };
+};
 
 class AssertionDriver {
   constructor(page) {
     this.page = page;
     this.timeoutMs = Math.round(TIMEOUT * 1000);
+  }
+
+  get _frameStack() {
+    let stack = pageFrameStacks.get(this.page);
+    if (!stack) {
+      stack = [];
+      pageFrameStacks.set(this.page, stack);
+    }
+    return stack;
+  }
+
+  set _frameStack(value) {
+    pageFrameStacks.set(this.page, value);
+  }
+
+  _activeFrame() {
+    const stack = this._frameStack;
+    while (stack.length && stack.at(-1)?.isDetached?.()) stack.pop();
+    return stack.length ? stack.at(-1) : this.page.mainFrame();
+  }
+
+  async _settleFrames(deadline = performance.now() + this.timeoutMs, only = null) {
+    try {
+      const page = this.page;
+      let watch = pageFrameWatches.get(page);
+      if (!watch) {
+        watch = { settled: new WeakSet(), busy: new WeakSet() };
+        pageFrameWatches.set(page, watch);
+        page.on('framenavigated', (frame) => { watch.settled.delete(frame); });
+      }
+      const main = page.mainFrame();
+      const fresh = (only ? [only] : page.frames()).filter((frame) => frame !== main && !frame.isDetached() && !watch.settled.has(frame));
+      if (!fresh.length) return;
+      const budget = Math.min(10000, deadline - performance.now() - 3000);
+      if (budget <= 0) return;
+      await Promise.all(fresh.map((frame) => settleFrame(frame, watch, budget, frame === only)));
+    } catch {
+      // Waiting is best-effort; the action itself reports what is wrong with the page.
+    }
+  }
+
+  async goto(url) {
+    this._frameStack = [];
+    await this.page.goto(url, { waitUntil: 'domcontentloaded', timeout: this.timeoutMs });
+  }
+
+  async reload() {
+    this._frameStack = [];
+    await this.page.reload({ waitUntil: 'domcontentloaded', timeout: this.timeoutMs });
+  }
+
+  async enterFrame(locator, timeoutMs = 20000, step = null) {
+    const deadline = performance.now() + Math.max(0, Number(timeoutMs) || 0);
+    const candidates = [];
+    if (locator) candidates.push(locator);
+    for (const item of (step && step.locators) || []) {
+      if (item !== locator) candidates.push(item);
+    }
+    const { wantedPath, srcHint, hasIdentity } = extractFrameIdentity(candidates, (locator && locator.frame_url) || (step && step.frame_url) || '');
+    while (true) {
+      const currentFrame = this._activeFrame();
+      if (candidates.length) {
+        let root = null;
+        try {
+          root = await currentFrame.evaluateHandle(() => document);
+          for (const cand of candidates) {
+            const matches = await AssertionDriver._query(root, cand);
+            const wanted = cand.nth ?? 0;
+            const node = matches.length > wanted ? matches[wanted] : null;
+            for (const m of matches) { if (m !== node) await m.dispose(); }
+            if (!node) continue;
+            try {
+              const target = await node.contentFrame();
+              if (target && !target.isDetached()) {
+                this._frameStack.push(target);
+                await this._settleFrames(deadline, target);
+                return;
+              }
+            } finally { await node.dispose(); }
+          }
+        } catch {
+          // Retry or fall back to mounted child frames.
+        } finally {
+          if (root) await root.dispose().catch(() => {});
+        }
+      }
+      const nonBlank = currentFrame.childFrames().filter((f) => !f.isDetached() && f.url() && !/^about:blank$/i.test(f.url()));
+      if (wantedPath || srcHint) {
+        const matched = nonBlank.find((f) => (
+          (wantedPath && normalizeFramePath(f.url()) === wantedPath)
+          || (srcHint && f.url().includes(srcHint))
+        ));
+        if (matched) { this._frameStack.push(matched); await this._settleFrames(deadline, matched); return; }
+      }
+      if (!hasIdentity && nonBlank.length === 1) { this._frameStack.push(nonBlank[0]); await this._settleFrames(deadline, nonBlank[0]); return; }
+      if (performance.now() >= deadline) throw new StepError(LOCATOR, '找不到目标 iframe');
+      await sleepMs(100);
+    }
+  }
+
+  async exitFrame(to = 'top') {
+    if (to === 'parent' && this._frameStack.length > 0) this._frameStack.pop();
+    else this._frameStack = [];
   }
 
   static async _query(root, locator) {
@@ -808,7 +1090,7 @@ class AssertionDriver {
   }
 
   async _root(path) {
-    let frame = this.page.mainFrame();
+    let frame = path.length === 0 ? this._activeFrame() : this.page.mainFrame();
     let root;
     try {
       root = await frame.evaluateHandle(() => document);
@@ -854,8 +1136,68 @@ class AssertionDriver {
   }
 
   async _all(locator) {
-    const [, root] = await this._root(locator.context || []);
-    try { return await AssertionDriver._query(root, locator); } finally { await root.dispose(); }
+    const context = locator.context || [];
+    const hasFrameContext = context.some((seg) => seg && seg.kind === 'frame');
+    let savedRootError = null;
+    try {
+      const [, root] = await this._root(context);
+      try {
+        const found = await AssertionDriver._query(root, locator);
+        if (found.length > 0) return found;
+        if (context.length && !hasFrameContext) return [];
+      } finally { await root.dispose(); }
+    } catch (error) {
+      if (error instanceof StepError && error.category === LOCATOR && hasFrameContext) savedRootError = error;
+      else throw error;
+    }
+    const main = this.page.mainFrame();
+    for (const frame of this.page.frames()) {
+      if (frame === main) continue;
+      try {
+        const subRoot = await frame.evaluateHandle(() => document);
+        try {
+          const found = await AssertionDriver._query(subRoot, locator);
+          if (found.length > 0) return found;
+        } finally { await subRoot.dispose(); }
+      } catch {
+        // Ignore detached frames during fallback scan.
+      }
+    }
+    if (savedRootError) throw savedRootError;
+    return [];
+  }
+
+  async readAiState(locator = null, options = {}) {
+    const busyPattern = buildAiBusyPattern(options.busyText);
+    if (locator) {
+      const node = await this._one(locator);
+      try { return await node.evaluate(READ_AI_STATE_FN, busyPattern); } finally { await node.dispose(); }
+    }
+    const context = options.context || [];
+    const [, root] = await this._root(context);
+    let state;
+    try { state = await root.evaluate(READ_AI_STATE_FN, busyPattern); } finally { await root.dispose(); }
+    if (!context.length && this._frameStack.length === 0) {
+      const main = this.page.mainFrame();
+      const parts = state.text ? [state.text] : [];
+      let busy = state.busy;
+      for (const frame of this.page.frames()) {
+        if (frame === main || frame.isDetached()) continue;
+        try {
+          const subRoot = await frame.evaluateHandle(() => document);
+          try {
+            const child = await subRoot.evaluate(READ_AI_STATE_FN, busyPattern);
+            if (child.busy) busy = true;
+            if (child.text && (child.busy || child.length > state.length)) parts.push(child.text);
+          } finally { await subRoot.dispose(); }
+        } catch {
+          // Ignore detached or inaccessible child frames.
+        }
+      }
+      const combined = parts.join('\\n');
+      return { busy, text: combined, length: combined.length };
+    }
+    return state;
   }
 
   async _one(locator) {
@@ -885,6 +1227,7 @@ class AssertionDriver {
   }
 
   async act(locator, op, value, deadline = performance.now() + this.timeoutMs) {
+    await this._settleFrames(deadline);
     const node = await this._one(locator);
     const remaining = () => Math.max(1, Math.ceil(deadline - performance.now()));
     try {
@@ -929,7 +1272,8 @@ const RESERVED_CASE_FN_NAMES = new Set([
   'pick', 'findInDom', 'matchText', 'sameOrigin', 'destinationUrl', 'safeRegex', 'urlExpr',
   'checkUrl', 'waitCondition', 'chromium', 'spawn', 'randomBytes', 'randomUUID', 'net', 'createInterface',
   'createBuiltins', 'resetBuiltins', 'builtinVar', 'parseTargetLoc', 'parseNumVal', 'parseDeclaredTotalVal',
-  'calcTolerance', 'evalArithExpr', 'pageNumberSeparators', 'pendingDialogs', 'ROLE_SHORTHAND_SET', 'ensureReady',
+  'calcTolerance', 'evalArithExpr', 'pageNumberSeparators', 'pendingDialogs', 'pageFrameStacks', 'pageFrameWatches', 'within', 'frameHostState', 'settleFrame',
+  'ROLE_SHORTHAND_SET', 'ensureReady',
 ]);
 
 function sanitizeCaseFnName(rawId, usedNames) {
@@ -966,7 +1310,11 @@ function buildCaseFunction(caseObj, engine, usedNames) {
   if (engine === 'playwright') {
     body.push('  await page.bringToFront();');
   }
-  for (const flow of flows) {
+  for (let flowIdx = 0; flowIdx < flows.length; flowIdx += 1) {
+    const flow = flows[flowIdx];
+    if (flowIdx > 0 && engine === 'playwright') {
+      body.push(`  await new AssertionDriver(${arg}).exitFrame('top');`);
+    }
     for (const step of [...(flow.actions ?? []), ...(flow.assertions ?? [])]) {
       for (const line of ir.describe(step).split(/\r?\n/)) {
         body.push(`  // ${line}`);

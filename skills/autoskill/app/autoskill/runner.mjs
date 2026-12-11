@@ -572,6 +572,33 @@ function emptyAccountSummary(mode) {
   };
 }
 
+function sameUrl(left, right) {
+  const a = String(left || '').trim().replace(/\/+$/, '');
+  const b = String(right || '').trim().replace(/\/+$/, '');
+  return Boolean(a && b && a === b);
+}
+
+function postLoginTailActions(loginCase) {
+  const actions = loginCase?.extensions?.automation?.actions ?? [];
+  let submitIdx = -1;
+  for (let i = 0; i < actions.length; i += 1) {
+    if (['fill', 'type', 'captcha'].includes(actions[i]?.action)) submitIdx = i;
+  }
+  if (submitIdx < 0) return [];
+  let afterSubmit = submitIdx + 1;
+  if (afterSubmit < actions.length && ['click', 'press'].includes(actions[afterSubmit]?.action)) {
+    afterSubmit += 1;
+  }
+  return actions.slice(afterSubmit).filter((s) => s?.action === 'click' && ir.locators(s).length > 0);
+}
+
+function flowStartsWithAction(flow, targetSteps) {
+  const first = flow?.actions?.[0];
+  if (!first || !Array.isArray(targetSteps) || !targetSteps.length) return false;
+  const firstVals = new Set(ir.locators(first).map((loc) => `${loc.by}:${loc.value}`));
+  return targetSteps.some((step) => ir.locators(step).some((loc) => firstVals.has(`${loc.by}:${loc.value}`)));
+}
+
 export class Session {
   constructor(run, forceLogin = false) {
     this.run = run;
@@ -609,6 +636,7 @@ export class Session {
     this.relogged = false;
     this.attempts = new Map();
     this.caseContexts = new Map();
+    this._postLoginLive = null;
     this._cancelled = Boolean(run.cancel);
   }
 
@@ -840,11 +868,12 @@ export class Session {
   }
 
   async _resetDriver(driver, state, automation = null) {
+    this._postLoginLive = null;
     const targetUrl = this._targetUrl(automation);
     await driver.reset(state, { targetUrl });
   }
 
-  async replay(caseObj, state = null, { entry = null } = {}) {
+  async replay(caseObj, state = null, { entry = null, keepPage = false, postEnterActions = null } = {}) {
     const automation = caseObj.extensions.automation;
     const actions = automation.actions ?? [];
     const firstCaptcha = actions.findIndex((s) => s.action === 'captcha');
@@ -852,11 +881,13 @@ export class Session {
     let outcome = null;
     for (let index = 0; index < attempts; index += 1) {
       if (this.cancelRequested()) return cancelled();
-      try {
-        await this._resetDriver(this.driver, state, automation);
-      } catch (error) {
-        const [, detail] = ui.classify(error, this.driver);
-        return blocked(`浏览器重启失败：${detail}`, 'environment');
+      if (!(keepPage && index === 0)) {
+        try {
+          await this._resetDriver(this.driver, state, automation);
+        } catch (error) {
+          const [, detail] = ui.classify(error, this.driver);
+          return blocked(`浏览器重启失败：${detail}`, 'environment');
+        }
       }
       outcome = await this.attempt(
         caseObj,
@@ -867,7 +898,11 @@ export class Session {
           this.config,
           evidenceDir(this.run.id),
           this.shot(attemptId),
-          entry ? { entry } : {},
+          {
+            ...(entry ? { entry } : {}),
+            ...(keepPage && index === 0 ? { keepPage: true } : {}),
+            ...(postEnterActions?.length ? { postEnterActions } : {}),
+          },
         ),
       );
       if (outcome.status !== 'Fail' || this.cancelRequested()) break;
@@ -887,6 +922,7 @@ export class Session {
     const bucket = saved ?? this.saved;
     const state = bucket?.ui;
     const probes = caseObj.extensions.automation.assertions ?? [];
+    const tail = postLoginTailActions(caseObj);
     if (state && probes.length && !force) {
       const probeUrl = this._loginProbeUrl(caseObj.extensions.automation);
       await this._resetDriver(driver, state, caseObj.extensions.automation);
@@ -896,8 +932,27 @@ export class Session {
         for (const step of probes) {
           rows.push(await ui.check(driver, step, 3.0));
         }
+        const passed = rows.every((r) => r.passed);
+        if (passed && tail.length) {
+          for (const step of tail) {
+            for (const loc of ir.locators(step)) {
+              try {
+                const resolved = ui._require_resolved(ir.expand(loc));
+                const scoped = Object.hasOwn(step, 'context')
+                  ? { ...resolved, context: ui._require_resolved(ir.expand(step.context)) }
+                  : resolved;
+                if ((await driver.count(scoped)) > (scoped.nth ?? 0) && await driver.read(scoped, 'visible')) {
+                  await driver.act(scoped, 'click', null);
+                  break;
+                }
+              } catch {
+                // Best-effort dismissal of an optional post-login modal on cached probe.
+              }
+            }
+          }
+        }
         return {
-          status: rows.every((r) => r.passed) ? 'Pass' : 'Fail',
+          status: passed ? 'Pass' : 'Fail',
           actual: '检查已保存的登录态',
           reason: '',
           category: '',
@@ -906,7 +961,13 @@ export class Session {
           reused: true,
         };
       });
-      if (trial.status === 'Pass') return trial;
+      if (trial.status === 'Pass') {
+        this._postLoginLive = {
+          url: await Promise.resolve().then(() => driver.url()).catch(() => ''),
+          scopeKey: JSON.stringify(scope ?? this.sessionScope),
+        };
+        return trial;
+      }
     }
     const outcome = await this.replay(caseObj);
     if (outcome.status === 'Pass') {
@@ -916,6 +977,12 @@ export class Session {
         await this.client.close();
         this.client = api.newClient(this.config, bucket.ui);
       }
+      this._postLoginLive = {
+        url: await Promise.resolve().then(() => driver.url()).catch(() => ''),
+        scopeKey: JSON.stringify(scope ?? this.sessionScope),
+      };
+    } else {
+      this._postLoginLive = null;
     }
     return outcome;
   }
@@ -1075,6 +1142,60 @@ export class Session {
     return outcome;
   }
 
+  async _firstStepReadyOnLivePage(driver, flow) {
+    const first = flow?.actions?.[0] || flow?.assertions?.[0] || null;
+    if (!first) return true;
+    if (first.action === 'navigate' || first.action === 'dialog') return false;
+    const rawLocs = ir.locators(first);
+    if (!rawLocs.length) return true;
+    let expanded;
+    try {
+      expanded = ui._require_resolved(ir.expand(rawLocs));
+    } catch {
+      return false;
+    }
+    const ctx = Object.hasOwn(first, 'context') ? ui._require_resolved(ir.expand(first.context)) : null;
+    for (const item of expanded) {
+      const loc = ctx?.length && !item.context ? { ...item, context: ctx } : item;
+      try {
+        if ((await driver.count(loc)) <= (loc.nth ?? 0)) continue;
+        if (first.action === 'wait_hidden' || await driver.read(loc, 'visible')) return true;
+      } catch {
+        // Try remaining fallback locators.
+      }
+    }
+    return false;
+  }
+
+  async _replayWithLoginReuse(driver, caseObj, state, { entry = null, scope = null, signedIn = false, login = null } = {}) {
+    const livePost = this._postLoginLive;
+    this._postLoginLive = null;
+    const firstFlow = Array.isArray(caseObj.extensions?.automation?.setup_cases) && caseObj.extensions.automation.setup_cases.length
+      ? caseObj.extensions.automation.setup_cases[0]?.automation
+      : caseObj.extensions?.automation;
+    const firstStartUrl = firstFlow?.start_url ? this.absolute(ir.expand(firstFlow.start_url)) : (this.config.base_url || '');
+    const scopeKey = JSON.stringify(scope ?? this.sessionScope);
+    let keepPage = false;
+    if (
+      livePost
+      && livePost.scopeKey === scopeKey
+      && !ui.entryActive(entry)
+      && sameUrl(livePost.url, firstStartUrl)
+      && (await this._firstStepReadyOnLivePage(driver, firstFlow))
+    ) {
+      keepPage = true;
+    }
+    let postEnterActions = null;
+    if (!keepPage && signedIn && login && !ui.entryActive(entry)) {
+      const tail = postLoginTailActions(login);
+      const loginLanding = this.absolute(this._loginProbeUrl(login.extensions.automation, firstStartUrl));
+      if (tail.length && sameUrl(firstStartUrl, loginLanding) && !flowStartsWithAction(firstFlow, tail)) {
+        postEnterActions = tail;
+      }
+    }
+    return this.replay(caseObj, state, { entry, keepPage, postEnterActions });
+  }
+
   async _runUiCase(caseObj, authMode, accountMeta, scope) {
     const caseId = caseObj.id;
     const entry = this._effectiveEntry(caseObj, authMode);
@@ -1106,17 +1227,17 @@ export class Session {
         this._overrideLoggedUi.add(oid);
       }
       const state = signedIn || this.environment?.login_required ? savedBucket.ui : null;
-      return this.replay(caseObj, state, { entry });
+      return this._replayWithLoginReuse(driver, caseObj, state, { entry, scope, signedIn, login });
     }
     const useState = signedIn || this.environment?.login_required ? this.saved?.ui : null;
-    let outcome = await this.replay(caseObj, useState, { entry });
+    let outcome = await this._replayWithLoginReuse(driver, caseObj, useState, { entry, scope, signedIn, login });
     if (outcome.status === 'Fail' && signedIn && !this.relogged && !this.cancelRequested() && !(await this.stillSignedIn(login, caseObj?.extensions?.automation?.start_url || ''))) {
       this.relogged = true;
       const relogin = await this.uiLogin(login, true);
       if (relogin.status !== 'Pass') {
         return blocked('登录已过期，重新登录没有成功', 'session_expired');
       }
-      outcome = await this.replay(caseObj, this.saved?.ui, { entry });
+      outcome = await this._replayWithLoginReuse(driver, caseObj, this.saved?.ui, { entry, scope, signedIn, login });
       outcome.relogin = true;
     }
     return outcome;

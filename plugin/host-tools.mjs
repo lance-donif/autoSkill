@@ -148,6 +148,9 @@ function directHint(st, sum, published, staged) {
   const pages = pageGapText(st);
   // Saved cases the session has not delivered yet: staged ones, and ones already replayed into the library.
   const open = staged > 0 || Number(st?.report_due ?? 0) > 0;
+  if (st?.business_cases === 0 && published > 0) {
+    return '目前只有登录用例：进入要测的页面，先保存「进入XX页」，再按页面功能逐条测试并 case.submit';
+  }
   if (open && gaps.length) {
     return `增删改查还没测完（${gaps.map((row) => `${row.module} 未测 ${row.missing.join('、')}`).join('；')}）：继续按 新增→查询→编辑→删除 实测并逐条 case.submit（module 沿用同一名称）${pages ? `；页面上没用过的功能也各测一条（${pages}）` : ''}；全部测完后调 autoskill_task(operation="report.build") 出报告`;
   }
@@ -191,6 +194,8 @@ function briefProgress(st, staged, published, writes) {
   let now = '';
   if (st?.assert_failed) now = '断言没通过：看页面实际显示后改对再断言；确认是产品缺陷才 case.submit 并加 bug 说明';
   else if (st?.required_next) now = '断言已通过，现在调 case.submit 保存本条';
+  else if (st?.unsaved_after_pass) now = '上一条已断言通过还没保存：先 case.submit，再测下一个功能';
+  else if (st?.path_hint) now = '已进入新页面：断言页面标题后 case.submit 保存为「进入XX页」，本页后续用例会自动复用这段路径';
   else if (writes >= UNSAVED_REMINDER_STEPS) now = '本条已操作 ' + writes + ' 步还没保存：做完了就加 assert 再 case.submit；只是在摸索就 ["restart"] 重做本条';
   else if (writes > 0) now = '本条已操作 ' + writes + ' 步';
   else if (st?.scope?.remaining?.length) now = '清单 ' + st.scope.done + '/' + st.scope.total + '，现在测第 ' + st.scope.remaining[0].n + ' 条：' + String(st.scope.remaining[0].title).slice(0, 40);
@@ -461,7 +466,7 @@ export function toolDefinitions(service) {
     parameters: {
       type: 'object',
       properties: {
-        session: { type: 'string', description: '省略时复用当前会话浏览器。' },
+        session: { type: 'string', description: '一般省略（复用当前会话浏览器）；不要传宿主会话 ID。' },
         args: { type: 'array', items: { type: 'string' }, description: '命令数组：如 ["open","<URL>"]、["snapshot"]（整页；只看一块加 "-s","<CSS 选择器>"）、["discover"]；无 @eN 的菜单或文字直接 ["click","text=目标文字"] 或用 discover 的 click_target（禁 eval .click()、禁 evaluate 与截图）。' },
         stdin: { type: 'string', description: 'eval --stdin 的完整 JS 表达式。' },
         headed: { type: 'boolean', description: '首次启动显隐，日常省略。' },

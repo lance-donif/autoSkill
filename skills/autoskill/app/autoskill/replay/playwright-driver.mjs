@@ -14,6 +14,153 @@ const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 export const DOM_JS = readFileSync(join(THIS_DIR, 'dom.js'), 'utf-8');
 const DOM_FIND_FN = new Function('root', 'locator', `return (${DOM_JS})(root).find(locator);`);
 const DOM_FOCUS_HINT_FN = new Function(`return (${DOM_JS})().focusHint();`);
+const DEFAULT_AI_BUSY_PATTERN = '思考中|正在思考|处理中|正在生成|生成中|深度思考|努力思考|Thinking|Generating|停止生成|Stop generating';
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// The longest one action waits for freshly loaded child frames, and what it always leaves for the action itself.
+const FRAME_SETTLE_MS = 10000;
+const FRAME_SETTLE_RESERVE_MS = 3000;
+// A frame element that names a document gets this long to start loading it.
+const FRAME_COMMIT_MS = 2000;
+// After its load event a frame gets this long for script-loaded modules and first data requests to finish.
+const FRAME_IDLE_MS = 5000;
+
+function within(promise, ms) {
+  let timer = null;
+  const late = new Promise((resolve) => { timer = setTimeout(() => resolve(null), ms); });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
+/** How the element hosting a child frame stands: shown at all, and naming a document the frame should be loading. */
+async function frameHostState(frame) {
+  let host = null;
+  try {
+    host = await frame.frameElement();
+    return await host.evaluate((el) => {
+      const src = (el.getAttribute('src') || '').trim();
+      return {
+        shown: el.getClientRects().length > 0,
+        named: Boolean(src) && !/^(about:|javascript:)/i.test(src) && el.getAttribute('loading') !== 'lazy',
+      };
+    });
+  } catch {
+    return null;
+  } finally {
+    if (host) await host.dispose().catch(() => { /* ignore */ });
+  }
+}
+
+/** Give one child frame's current document time to finish loading; a frame that never does is used as it is. */
+async function settleFrame(frame, watch, budgetMs, entered = false) {
+  const until = performance.now() + budgetMs;
+  const left = () => Math.max(1, Math.ceil(until - performance.now()));
+  const host = (await within(frameHostState(frame), Math.min(left(), FRAME_COMMIT_MS))) ?? { shown: true, named: false };
+  // A hidden frame is not what the step acts on, unless the step entered it; it is looked at again once it shows.
+  if (!host.shown && !entered) return;
+  try {
+    const blank = () => !frame.url() || /^about:blank$/i.test(frame.url());
+    const commitBy = performance.now() + Math.min(budgetMs, FRAME_COMMIT_MS);
+    while (host.named && blank() && !frame.isDetached() && performance.now() < commitBy) await sleepMs(50);
+    await frame.waitForLoadState('load', { timeout: left() });
+    if (!watch.busy.has(frame)) {
+      try {
+        await frame.waitForLoadState('networkidle', { timeout: Math.min(left(), FRAME_IDLE_MS) });
+      } catch {
+        // A frame that keeps polling never goes quiet: that is waited for only once.
+        watch.busy.add(frame);
+      }
+    }
+  } catch {
+    // Not loaded within the budget: the action goes ahead and reports what it finds.
+  }
+  if (!frame.isDetached()) watch.settled.add(frame);
+}
+
+function normalizePathname(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  try {
+    return (new URL(trimmed, 'http://localhost/').pathname || '').replace(/\/+$/, '');
+  } catch {
+    return trimmed.split(/[?#]/)[0].replace(/\/+$/, '');
+  }
+}
+
+function extractFrameIdentity(candidates, explicitFrameUrl = '') {
+  let frameUrl = String(explicitFrameUrl || '').trim();
+  let srcHint = '';
+  let hasIdentity = Boolean(frameUrl);
+  for (const cand of candidates) {
+    if (!cand || typeof cand !== 'object') continue;
+    if (!frameUrl && typeof cand.frame_url === 'string' && cand.frame_url.trim()) {
+      frameUrl = cand.frame_url.trim();
+      hasIdentity = true;
+    }
+    const val = String(cand.value || '');
+    if (cand.by === 'testid') {
+      hasIdentity = true;
+      continue;
+    }
+    if (!srcHint) {
+      const match = val.match(/(?:@src|\[src[*^$]?)[\s]*(?:=|,)[\s]*['"]([^'"]+)['"]/i);
+      if (match?.[1]) srcHint = match[1].trim();
+    }
+    if (/(?:iframe|frame)\[[^\]]*(?:@src|@id|@name|@data-testid)|(?:iframe|frame)(?:#|\[(?:src|id|name|data-testid))/i.test(val)) {
+      hasIdentity = true;
+    }
+  }
+  const wantedPath = normalizePathname(frameUrl || srcHint);
+  return { wantedPath, srcHint, hasIdentity: hasIdentity || Boolean(wantedPath) };
+}
+
+function buildAiBusyPattern(customList) {
+  const extras = Array.isArray(customList)
+    ? customList.filter((item) => typeof item === 'string' && item.trim())
+      .map((item) => item.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    : [];
+  return extras.length ? `${DEFAULT_AI_BUSY_PATTERN}|${extras.join('|')}` : DEFAULT_AI_BUSY_PATTERN;
+}
+
+const READ_AI_STATE_FN = (target, busyPattern) => {
+  const isDoc = target && target.nodeType === 9;
+  const doc = isDoc ? target : (target?.ownerDocument || document);
+  const win = doc.defaultView || window;
+  const scope = isDoc ? (doc.body || doc.documentElement) : target;
+  if (!scope) return { busy: false, text: '', length: 0 };
+  const busyRe = new RegExp(busyPattern, 'i');
+  const isVisible = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const style = win.getComputedStyle(el);
+    if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+  let busy = false;
+  const busySelector = '[aria-busy="true"], [role="progressbar"], .loading, .thinking, .generating';
+  if (scope.nodeType === 1 && scope.matches?.(busySelector) && isVisible(scope)) {
+    busy = true;
+  }
+  if (!busy) {
+    for (const el of scope.querySelectorAll(busySelector)) {
+      if (isVisible(el)) { busy = true; break; }
+    }
+  }
+  if (!busy) {
+    for (const el of scope.querySelectorAll('button, [role="button"], [role="status"], span')) {
+      if (!isVisible(el)) continue;
+      const txt = (el.innerText || el.textContent || '').trim();
+      if (txt && txt.length <= 40 && busyRe.test(txt)) {
+        busy = true;
+        break;
+      }
+    }
+  }
+  const text = (scope.innerText || scope.textContent || '').replace(/\s+/g, ' ').trim();
+  return { busy, text, length: text.length };
+};
 
 const SCROLL_INTO_VIEW_FN = (el) => {
   const rect = el.getBoundingClientRect();
@@ -114,6 +261,9 @@ export class PlaywrightDriver {
     this.tabs = null;
     this.blocked = [];
     this._tempFolder = null;
+    this._frameStack = [];
+    this._frameWatches = new WeakMap();
+    this._skipAutoFollowTab = false;
   }
 
   static async create(config, headless = null) {
@@ -239,6 +389,8 @@ export class PlaywrightDriver {
     this.page = await this.context.newPage();
     this.tabs = await playwrightTabs(this.page);
     this.blocked = [];
+    this._frameStack = [];
+    this._skipAutoFollowTab = false;
   }
 
   async storageState() {
@@ -280,21 +432,27 @@ export class PlaywrightDriver {
 
   async tabAction(step, timeout) {
     this.page = await this.tabs.action(step, timeout);
+    this._frameStack = [];
   }
 
   async syncTabs(change, timeout) {
+    this._skipAutoFollowTab = false;
     this.page = await this.tabs.sync(change, timeout);
+    this._frameStack = [];
   }
 
   actionScope(step) {
+    this._skipAutoFollowTab = Boolean(step?.tabs);
     return new PlaywrightAction(this.page, this.tabs, step.tabs);
   }
 
   async goto(url) {
+    this._frameStack = [];
     await this.page.goto(url, { waitUntil: 'domcontentloaded', timeout: this.loadMs });
   }
 
   async reload() {
+    this._frameStack = [];
     await this.page.reload({ waitUntil: 'domcontentloaded', timeout: this.loadMs });
   }
 
@@ -338,8 +496,124 @@ export class PlaywrightDriver {
     }
   }
 
+  _activeFrame() {
+    while (this._frameStack.length && this._frameStack.at(-1)?.isDetached?.()) {
+      this._frameStack.pop();
+    }
+    return this._frameStack.length ? this._frameStack.at(-1) : this.page.mainFrame();
+  }
+
+  /** Per page: the child frames whose current document has already been given time to finish loading. */
+  _frameWatch() {
+    const page = this.page;
+    let watch = this._frameWatches.get(page);
+    if (!watch) {
+      watch = { settled: new WeakSet(), busy: new WeakSet() };
+      this._frameWatches.set(page, watch);
+      // A frame that loads another document has to be waited for again.
+      if (typeof page.on === 'function') page.on('framenavigated', (frame) => { watch.settled.delete(frame); });
+    }
+    return watch;
+  }
+
+  /**
+   * Child frames load on their own clock. A list page inside an iframe shows its buttons before its scripts have bound
+   * them, and a dialog button can reach into a form iframe that is still loading: acting then does nothing, and the next
+   * step fails to find what the action should have opened. Every shown child frame is waited for once per document.
+   */
+  async _settleFrames(deadline = performance.now() + this.timeoutMs, only = null) {
+    try {
+      const page = this.page;
+      if (!page || typeof page.frames !== 'function') return;
+      const main = page.mainFrame();
+      const watch = this._frameWatch();
+      const fresh = (only ? [only] : page.frames()).filter((frame) => frame !== main && !frame.isDetached() && !watch.settled.has(frame));
+      if (!fresh.length) return;
+      const budget = Math.min(FRAME_SETTLE_MS, deadline - performance.now() - FRAME_SETTLE_RESERVE_MS);
+      if (budget <= 0) return;
+      await Promise.all(fresh.map((frame) => settleFrame(frame, watch, budget, frame === only)));
+    } catch {
+      // Waiting is best-effort; the action itself reports what is wrong with the page.
+    }
+  }
+
+  async enterFrame(locator, timeoutMs = 20000, step = null) {
+    const deadline = performance.now() + Math.max(0, Number(timeoutMs) || 0);
+    const candidates = [];
+    if (locator) candidates.push(locator);
+    for (const item of step?.locators ?? []) {
+      if (item !== locator) candidates.push(item);
+    }
+    const { wantedPath, srcHint, hasIdentity } = extractFrameIdentity(candidates, locator?.frame_url || step?.frame_url || '');
+    while (true) {
+      const currentFrame = this._activeFrame();
+      if (candidates.length) {
+        let root = null;
+        try {
+          root = await currentFrame.evaluateHandle(() => document);
+          for (const cand of candidates) {
+            const matches = await PlaywrightDriver._query(root, cand);
+            const wanted = cand.nth ?? 0;
+            const node = matches.length > wanted ? matches[wanted] : null;
+            for (const m of matches) {
+              if (m !== node) await m.dispose();
+            }
+            if (!node) continue;
+            try {
+              const target = await node.contentFrame();
+              if (target && !target.isDetached()) {
+                this._frameStack.push(target);
+                await this._settleFrames(deadline, target);
+                return;
+              }
+            } finally {
+              await node.dispose();
+            }
+          }
+        } catch {
+          // Retry until deadline or fall back to mounted child frames.
+        } finally {
+          if (root) await root.dispose().catch(() => { /* ignore */ });
+        }
+      }
+      const children = currentFrame.childFrames().filter((f) => !f.isDetached());
+      const nonBlank = children.filter((f) => {
+        const u = f.url();
+        return Boolean(u) && !/^about:blank$/i.test(u);
+      });
+      if (wantedPath || srcHint) {
+        const matched = nonBlank.find((f) => (
+          (wantedPath && normalizePathname(f.url()) === wantedPath)
+          || (srcHint && f.url().includes(srcHint))
+        ));
+        if (matched) {
+          this._frameStack.push(matched);
+          await this._settleFrames(deadline, matched);
+          return;
+        }
+      }
+      if (!hasIdentity && nonBlank.length === 1) {
+        this._frameStack.push(nonBlank[0]);
+        await this._settleFrames(deadline, nonBlank[0]);
+        return;
+      }
+      if (performance.now() >= deadline) {
+        throw new StepError(LOCATOR, '找不到目标 iframe');
+      }
+      await sleepMs(100);
+    }
+  }
+
+  async exitFrame(to = 'top') {
+    if (to === 'parent' && this._frameStack.length > 0) {
+      this._frameStack.pop();
+    } else {
+      this._frameStack = [];
+    }
+  }
+
   async _root(path) {
-    let frame = this.page.mainFrame();
+    let frame = path.length === 0 ? this._activeFrame() : this.page.mainFrame();
     let root;
     try {
       root = await frame.evaluateHandle(() => document);
@@ -394,14 +668,26 @@ export class PlaywrightDriver {
   }
 
   async _all(locator) {
-    const [, root] = await this._root(locator.context ?? []);
+    const context = locator.context ?? [];
+    const hasFrameContext = context.some((seg) => seg?.kind === 'frame');
+    let savedRootError = null;
     try {
-      const found = await PlaywrightDriver._query(root, locator);
-      if (found.length > 0 || (locator.context?.length)) return found;
-    } finally {
-      await root.dispose();
+      const [, root] = await this._root(context);
+      try {
+        const found = await PlaywrightDriver._query(root, locator);
+        if (found.length > 0) return found;
+        if (context.length && !hasFrameContext) return [];
+      } finally {
+        await root.dispose();
+      }
+    } catch (error) {
+      if (error instanceof StepError && error.category === LOCATOR && hasFrameContext) {
+        savedRootError = error;
+      } else {
+        throw error;
+      }
     }
-    // Fall back across mounted child frames when no explicit frame context was specified.
+    // Fall back across mounted child frames (including cross-origin OOPIFs).
     const main = this.page.mainFrame();
     for (const frame of this.page.frames()) {
       if (frame === main) continue;
@@ -414,9 +700,10 @@ export class PlaywrightDriver {
           await subRoot.dispose();
         }
       } catch {
-        // Ignore detached or cross-origin frames during fallback scan.
+        // Ignore detached frames during fallback scan.
       }
     }
+    if (savedRootError) throw savedRootError;
     return [];
   }
 
@@ -484,8 +771,68 @@ export class PlaywrightDriver {
     }
   }
 
+  async readAiState(locator = null, options = {}) {
+    const busyPattern = buildAiBusyPattern(options.busyText);
+    let state = { busy: false, text: '', length: 0 };
+    if (locator) {
+      const node = await this._one(locator);
+      try {
+        state = await node.evaluate(READ_AI_STATE_FN, busyPattern);
+      } finally {
+        await node.dispose();
+      }
+      return state;
+    }
+    const context = options.context ?? [];
+    const [, root] = await this._root(context);
+    try {
+      state = await root.evaluate(READ_AI_STATE_FN, busyPattern);
+    } finally {
+      await root.dispose();
+    }
+    if (!context.length && this._frameStack.length === 0) {
+      const main = this.page.mainFrame();
+      const parts = state.text ? [state.text] : [];
+      let busy = state.busy;
+      for (const frame of this.page.frames()) {
+        if (frame === main || frame.isDetached()) continue;
+        try {
+          const subRoot = await frame.evaluateHandle(() => document);
+          try {
+            const child = await subRoot.evaluate(READ_AI_STATE_FN, busyPattern);
+            if (child.busy) busy = true;
+            if (child.text && (child.busy || child.length > state.length)) {
+              parts.push(child.text);
+            }
+          } finally {
+            await subRoot.dispose();
+          }
+        } catch {
+          // Ignore detached or inaccessible child frames.
+        }
+      }
+      const combined = parts.join('\n');
+      return { busy, text: combined, length: combined.length };
+    }
+    return state;
+  }
+
   async act(locator, op, value, deadline = performance.now() + this.timeoutMs) {
+    const skipAutoFollow = this._skipAutoFollowTab;
+    this._skipAutoFollowTab = false;
+    const watchPopup = !skipAutoFollow && (op === 'click' || op === 'dblclick') && Boolean(this.context);
+    let openedPage = null;
+    let resolvePopup = null;
+    const onPage = (page) => {
+      if (!openedPage && page !== this.page) {
+        openedPage = page;
+        if (resolvePopup) resolvePopup(page);
+      }
+    };
+    await this._settleFrames(deadline);
     const node = await this._one(locator);
+    let succeeded = false;
+    if (watchPopup) this.context.on('page', onPage);
     try {
       await scrollTargetIntoView(node);
       if (op === 'fill') {
@@ -507,12 +854,25 @@ export class PlaywrightDriver {
         } catch (actErr) {
           if (!canRecover) throw actErr;
           const handled = await node.evaluate((el, actionOp) => {
-            // Never synthesize interaction with a natively disabled control (including a disabled fieldset).
+            // Never synthesize interaction with a natively disabled control (including a disabled fieldset)
+            // or non-toggle elements blocked by an overlay/modal.
             if (el.matches(':disabled')) return false;
-            const doc = el.ownerDocument || document;
             const isToggleInput = el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio');
+            const isRoleToggle = ['checkbox', 'radio', 'switch'].includes(el.getAttribute('role') || '');
+            if (!isToggleInput && !isRoleToggle) return false;
+            const doc = el.ownerDocument || document;
             const labelEl = (el.id && doc.querySelector(`label[for="${CSS.escape(el.id)}"]`))
               || el.closest('label, .ant-checkbox-wrapper, .el-checkbox, .ant-radio-wrapper, .el-radio, [role="checkbox"], [role="switch"]');
+            const hitHost = labelEl && labelEl !== el ? labelEl : el;
+            const rect = hitHost.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) {
+              const vw = doc.documentElement?.clientWidth || 0;
+              const vh = doc.documentElement?.clientHeight || 0;
+              const cx = vw > 0 ? Math.min(Math.max(rect.left + rect.width / 2, 0), vw - 1) : rect.left + rect.width / 2;
+              const cy = vh > 0 ? Math.min(Math.max(rect.top + rect.height / 2, 0), vh - 1) : rect.top + rect.height / 2;
+              const hit = doc.elementFromPoint(cx, cy);
+              if (hit && !hitHost.contains(hit) && !el.contains(hit)) return false;
+            }
             if (labelEl && labelEl !== el) {
               labelEl.click();
               return true;
@@ -540,8 +900,35 @@ export class PlaywrightDriver {
       } else {
         throw new Error(`不支持的动作：${op}`);
       }
+      succeeded = true;
     } finally {
       await node.dispose();
+      if (watchPopup) {
+        if (succeeded && !openedPage) {
+          await new Promise((resolve) => {
+            resolvePopup = resolve;
+            setTimeout(() => resolve(null), 300);
+          });
+          resolvePopup = null;
+        }
+        this.context.off('page', onPage);
+      }
+    }
+    if (watchPopup && succeeded && openedPage && !openedPage.isClosed()) {
+      await openedPage.waitForLoadState('domcontentloaded', { timeout: Math.min(this.loadMs, 15000) }).catch(() => { /* ignore */ });
+      if (!openedPage.isClosed()) {
+        this.page = openedPage;
+        this._frameStack = [];
+        if (this.tabs?.known) {
+          const existing = Object.values(this.tabs.known).includes(openedPage);
+          if (!existing) {
+            let nextId = Object.keys(this.tabs.known).length + 1;
+            while (Object.hasOwn(this.tabs.known, `t${nextId}`)) nextId += 1;
+            this.tabs.known[`t${nextId}`] = openedPage;
+          }
+          this.tabs.current = openedPage;
+        }
+      }
     }
   }
 
@@ -558,6 +945,7 @@ export class PlaywrightDriver {
   }
 
   async press(locator, key) {
+    await this._settleFrames();
     if (locator) {
       const node = await this._one(locator);
       try {

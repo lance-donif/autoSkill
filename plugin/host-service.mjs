@@ -370,7 +370,9 @@ export class HostService {
 
   buildBrowserRequest(id, args) {
     const remembered = this.browserContext.get(id) || {};
-    const session = args.session ?? remembered.session ?? ('dsh-' + hash(id).slice(0, 12));
+    // The model sometimes passes the host conversation id as session: that names no browser, so it means "the current one".
+    const asked = typeof args.session === 'string' ? args.session.trim() : '';
+    const session = asked && asked !== id ? asked : (remembered.session ?? ('dsh-' + hash(id).slice(0, 12)));
     const projectId = args.project_id ?? remembered.projectId ?? remembered.project_id;
     const body = { args: args.args, session };
     for (const field of ['stdin', 'headed', 'timeout', 'insecure_tls']) {

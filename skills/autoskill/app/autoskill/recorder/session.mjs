@@ -25,7 +25,7 @@ import * as taskContext from '../task-context.mjs';
 import * as agent from './agent.mjs';
 import * as capture from './capture.mjs';
 import * as compiler from './compile.mjs';
-import { AttachedPage, ElementLookupError } from './context.mjs';
+import { AttachedPage, ElementLookupError, waitForAiIdle } from './context.mjs';
 import * as networkEvidence from './network-evidence.mjs';
 import * as screenshots from './screenshots.mjs';
 
@@ -329,7 +329,7 @@ export function parseSnapshotArgs(input = true) {
 }
 
 export function mergeDeltaRefs(rec, data, parsed = {}) {
-  if (!parsed.delta || parsed.full || data?.full === true) {
+  if ((!parsed.delta && !parsed.selector) || parsed.full || data?.full === true) {
     rec.refs = data?.refs && typeof data.refs === 'object' ? { ...data.refs } : {};
     return rec.refs;
   }
@@ -434,10 +434,28 @@ function deepTargetScript(spec) {
 
 async function describeSpec(spec, rec = null, { browserSession = null, useAsync = false } = {}) {
   const sess = browserSession || sessionName();
+  if (spec?.framePath?.length) {
+    // The element is looked up in the frame its ref was read from, never in a namesake higher up.
+    const { framePath, preferTop: _preferTop, ...plain } = spec;
+    try {
+      const item = await AttachedPage.open(sess, { ...rec, context: framePath }, (attached) => attached.target({ ...plain, xpathOnly: true }), { useAsync });
+      return item ? { ...item, context: structuredClone(framePath) } : null;
+    } catch (error) {
+      if (error instanceof ui.StepError) return null;
+      throw error;
+    }
+  }
   if (rec?.context?.length) return await AttachedPage.open(sess, rec, (attached) => attached.target(spec), { useAsync });
   const script = rec?.deep ? deepTargetScript(spec) : `JSON.stringify((${DOM_JS})().target(${JSON.stringify(spec)}))`;
   const result = (await callBrowser(sess, ['eval', '--stdin'], { stdinText: script, timeout: 15 }, { useAsync }))?.result;
-  return typeof result === 'string' && result !== 'null' ? JSON.parse(result) : null;
+  const parsed = typeof result === 'string' && result !== 'null' ? JSON.parse(result) : null;
+  if (rec?.deep && (!parsed || /^i?frame$/i.test(parsed.tag || ''))) {
+    try {
+      const deep = await AttachedPage.open(sess, rec, (attached) => attached.deepTarget({ ...spec, xpathOnly: true }), { useAsync });
+      if (deep) return deep;
+    } catch { /* Degrade gracefully when CDP attach is unavailable. */ }
+  }
+  return parsed;
 }
 
 function isUniqueRef(rec, token) {
@@ -456,6 +474,10 @@ async function parseSpec(rec, token, rich = false, { fetchBox = true, browserSes
     const ref = rec.refs?.[token.slice(1)];
     if (!ref) throw new RecordError(`引用 ${token} 已失效；先运行 snapshot 更新引用后再操作`, { code: 'stale_ref' });
     if (Object.hasOwn(ref, 'locators')) {
+      // A ref read out of a nested iframe on the deep path names its own frames.
+      if (rec.deep && !rec.context?.length && ref.context?.length && ref.context.every((segment) => segment?.kind === 'frame')) {
+        return { locator: ref.locators[0], framePath: ref.context };
+      }
       if (JSON.stringify(ref.context ?? []) !== JSON.stringify(rec.context ?? [])) {
         throw new RecordError(`引用 ${token} 来自其他定位上下文；请重新运行 snapshot`, { code: 'stale_ref' });
       }
@@ -584,6 +606,7 @@ export function secretValue(rec, text, _isSecretField = false) {
 
 const PAGE_TEXT_JS = `JSON.stringify((() => {
   const parts = [];
+  let blocked = false;
   const walk = (doc, depth) => {
     if (!doc || !doc.body) return;
     parts.push(doc.body.innerText || '');
@@ -592,10 +615,11 @@ const PAGE_TEXT_JS = `JSON.stringify((() => {
       let inner = null;
       try { inner = frame.contentDocument; } catch { inner = null; }
       if (inner) walk(inner, depth + 1);
+      else if (frame.getClientRects().length > 0) blocked = true;
     }
   };
   walk(document, 0);
-  return parts.join('\\n');
+  return { text: parts.join('\\n'), blocked };
 })())`;
 
 // One reading inside same-origin frames, following the recorded frame path from the top document.
@@ -612,7 +636,7 @@ function frameReadScript(locator, what, arg, context) {
       }
       let inner = null;
       try { inner = host && host.contentDocument; } catch { inner = null; }
-      if (!inner) return ${what === 'count' ? '0' : 'null'};
+      if (!inner) return null;
       doc = inner;
     }
     return make(doc).read(${JSON.stringify(locator)}, ${JSON.stringify(what)}, ${JSON.stringify(arg)});
@@ -637,13 +661,31 @@ export class PageProbe {
       const result = (await callBrowser(this._session(), ['eval', '--stdin'], { stdinText: script, timeout: 10 }, { useAsync: this.useAsync }))?.result;
       return typeof result === 'string' ? JSON.parse(result) : null;
     };
-    // The whole page as replay reads it: the top document and every same-origin frame.
+    // The whole page as replay reads it: the top document and every accessible frame (CDP fallback for cross-origin OOPIFs).
     if (this.rec.deep && what === 'text' && !context?.length && locator.by === 'css' && /^(body|html)$/i.test(String(locator.value || '').trim())) {
-      return await evalJson(PAGE_TEXT_JS);
+      const res = await evalJson(PAGE_TEXT_JS);
+      if (res && typeof res === 'object') {
+        if (res.blocked) {
+          try {
+            const full = await AttachedPage.open(this._session(), this.rec, (attached) => attached.deepPageText(), { useAsync: this.useAsync });
+            if (typeof full === 'string') return full;
+          } catch { /* Degrade gracefully to same-origin text when CDP attach is unavailable. */ }
+        }
+        return res.text ?? '';
+      }
+      return res;
     }
     if (this.rec.deep && context?.length && context.every((segment) => segment?.kind === 'frame')) {
       const { context: _dropped, ...plain } = locator;
-      return await evalJson(frameReadScript(plain, what, arg, context));
+      const res = await evalJson(frameReadScript(plain, what, arg, context));
+      if (res === null) {
+        try {
+          return await AttachedPage.open(this._session(), this.rec, (attached) => attached.read(plain, what, arg, context), { useAsync: this.useAsync });
+        } catch {
+          return what === 'count' ? 0 : null;
+        }
+      }
+      return res;
     }
     if (context?.length) {
       return await AttachedPage.open(this._session(), this.rec, (attached) => attached.read(locator, what, arg, context), { useAsync: this.useAsync });
@@ -1731,6 +1773,45 @@ async function runRecordedCommand(rec, args, config, { batch = false, includeSna
     const doc = await currentDoc(rec);
     return after(rec, { result: { [rest[0]]: doc[rest[0]], doc } });
   }
+  if (command === 'wait' && rest.length && ['ai', 'ai_idle', 'thinking'].includes(String(rest[0] || '').toLowerCase())) {
+    const subRest = rest.slice(1);
+    let targetToken = null;
+    let timeoutSec = 300;
+    for (const tok of subRest) {
+      if (/^\d+(?:\.\d+)?$/.test(String(tok))) timeoutSec = Math.max(1, Number(tok));
+      else if (!targetToken) targetToken = String(tok);
+    }
+    let found = null;
+    if (targetToken) found = await resolveTarget(rec, targetToken, true);
+    const locator = found?.locators?.[0] ?? null;
+    const context = found?.context?.length ? found.context : (rec.context ?? []);
+    const waited = await AttachedPage.open(sessionName(), rec, (attached) => waitForAiIdle(attached, {
+      locator,
+      context,
+      timeoutSeconds: timeoutSec,
+      quietMs: 2000,
+      initialGraceMs: 1500,
+    }));
+    const step = {
+      action: 'wait_ai_idle',
+      ...(found?.locators?.length ? { locators: found.locators } : {}),
+      ...(context.length ? { context: structuredClone(context) } : {}),
+      observed_seconds: waited.observedSeconds,
+      timeout_seconds: waited.replayTimeoutSeconds,
+      quiet_ms: waited.quietMs,
+    };
+    rec.steps.push(step);
+    saveRec(rec);
+    const result = {
+      waited: 'ai_idle',
+      elapsed_ms: waited.elapsedMs,
+      observed_seconds: waited.observedSeconds,
+      replay_timeout_seconds: waited.replayTimeoutSeconds,
+      saw_busy: waited.sawBusy,
+      text_changed: waited.textChanged,
+    };
+    return batch ? { result } : after(rec, { result });
+  }
   if (['get', 'is', 'wait', 'screenshot', 'scroll', 'scrollintoview'].includes(command)) {
     const isTargeted = (['get', 'is'].includes(command) && rest.length && !['url', 'title', 'cdp-url'].includes(rest[0]))
       || command === 'scrollintoview' || (command === 'wait' && rest.length && !/^\d+$/.test(rest[0]));
@@ -1806,6 +1887,7 @@ export async function assertionLocators(rec, kind, tgt, { browserSession = null,
   const specified = parsed.locator;
   const explicit = !tgt.startsWith('@') ? specified : null;
   if (kind === 'count' || kind === 'min_count' || kind === 'table_sum_equals' || (kind === 'hidden' && specified)) {
+    if (specified && located && parsed.framePath?.length) located.context = parsed.framePath;
     if (specified) return [specified];
     if (tgt.startsWith('@') && parsed.ref?.role) {
       return [{ by: 'role', role: parsed.ref.role, ...(parsed.ref.name ? { name: parsed.ref.name } : {}) }];

@@ -4,6 +4,7 @@ import * as caseDocument from './case-document.mjs';
 import * as dataRefs from './data-refs.mjs';
 import * as executionInputs from './execution-inputs.mjs';
 import { isRecord } from './files.mjs';
+import * as projects from './projects.mjs';
 import * as taskReportData from './task-report-data.mjs';
 
 export const STATUS = Object.freeze({ NotRun: '未执行', Pass: '通过', Fail: '失败' });
@@ -265,9 +266,27 @@ function formatNumbered(values, identity, field, data) {
   return lines.join('\n');
 }
 
-function buildProcedure(caseObj, identity, gaps, data) {
-  const [steps, mapping] = numberSteps(caseDocument.functionalSteps(caseObj));
-  const expected = mapExpected(caseObj, mapping, steps.length, gaps);
+function buildProcedure(caseObj, identity, gaps, data, findCase) {
+  // Setup stages (shared navigation paths) come first so every row reads as one complete, continuously numbered flow.
+  const steps = [];
+  const setupExpected = {};
+  for (const stage of caseDocument.setupSteps(caseObj, findCase)) {
+    if (!stage.steps.length) continue;
+    steps.push(...numberSteps(stage.steps)[0]);
+    if (stage.expected) {
+      const value = splitExpectedParts(stage.expected).map(([, part]) => part.trim()).filter(Boolean).join('；');
+      if (value) setupExpected[steps.length] = value;
+    }
+  }
+  const offset = steps.length;
+  const [ownSteps, ownMapping] = numberSteps(caseDocument.functionalSteps(caseObj));
+  steps.push(...ownSteps);
+  const mapping = Object.fromEntries(Object.entries(ownMapping).map(([old, num]) => [old, num + offset]));
+  const ownExpected = mapExpected(caseObj, mapping, steps.length, gaps);
+  const expected = {};
+  for (const num of [...new Set([...Object.keys(setupExpected), ...Object.keys(ownExpected)].map(Number))].sort((a, b) => a - b)) {
+    expected[num] = [setupExpected[num], ownExpected[num]].filter(Boolean).join('；');
+  }
   const numberedSteps = {};
   steps.forEach((s, idx) => { numberedSteps[idx + 1] = s; });
   let stepText = formatNumbered(numberedSteps, identity, '步骤', data);
@@ -350,11 +369,11 @@ function buildScreenshots(group) {
   return [...new Set(found)];
 }
 
-function buildRow(group, identity, data, snapshot = null) {
+function buildRow(group, identity, data, snapshot = null, findCase = () => null) {
   const caseObj = group.definition;
   const gaps = group.gaps;
   const metadata = document(caseObj);
-  const [steps, expected, mapping] = buildProcedure(caseObj, identity, gaps, data);
+  const [steps, expected, mapping] = buildProcedure(caseObj, identity, gaps, data, findCase);
   const author = metadata.author || '【待确认：用例编制人】';
   if (!metadata.author) gaps.push(author);
   const preconditions = caseDocument.functionalPreconditions(caseObj);
@@ -433,6 +452,25 @@ function buildRow(group, identity, data, snapshot = null) {
   };
 }
 
+// Resolve setup stage case ids: delivered definitions first, then the project's case library.
+function setupCaseLookup(snapshot) {
+  const known = new Map((snapshot.cases ?? []).map((item) => [item.definition?.id, item.definition]));
+  const projectId = snapshot.project_id || snapshot.project?.id || '';
+  return (caseId) => {
+    if (known.has(caseId)) return known.get(caseId);
+    let found = null;
+    if (projectId) {
+      try {
+        found = projects.getCase(projectId, caseId);
+      } catch {
+        found = null; // Unknown project: fall back to the stage's own recorded actions.
+      }
+    }
+    known.set(caseId, found);
+    return found;
+  };
+}
+
 export function rows(snapshot) {
   const groups = taskReportData.logicalCases(snapshot);
   assignPaths(groups, snapshot.project, snapshot.sources?.report_business_paths ?? null);
@@ -440,12 +478,13 @@ export function rows(snapshot) {
   const sequences = new Map();
   const data = [];
   const result = [];
+  const findCase = setupCaseLookup(snapshot);
   for (const group of groups) {
     const pathKey = JSON.stringify(group.business_path);
     const seq = (sequences.get(pathKey) ?? 0) + 1;
     sequences.set(pathKey, seq);
     const identity = `FT-${prefixes.get(pathKey)}-${String(seq).padStart(3, '0')}`;
-    result.push(buildRow(group, identity, data, snapshot));
+    result.push(buildRow(group, identity, data, snapshot, findCase));
   }
   return [result, data];
 }

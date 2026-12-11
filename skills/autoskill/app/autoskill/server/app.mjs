@@ -35,6 +35,7 @@ import * as paths from '../paths.mjs';
 import * as platformAccounts from '../platform-accounts.mjs';
 import * as projects from '../projects.mjs';
 import * as agent from '../recorder/agent.mjs';
+import { AttachedPage, waitForAiIdle } from '../recorder/context.mjs';
 import * as screenshots from '../recorder/screenshots.mjs';
 import {
   createRecordingBuiltins,
@@ -236,7 +237,7 @@ export function caseView(projectId, caseObj) {
     view.start_url = rawStart && baseUrl && !rawStart.includes('{{')
       ? ir.absolute_url(rawStart, baseUrl)
       : rawStart;
-    view.steps = [...(automation.actions || []), ...(automation.assertions || [])].map((s) => {
+    const stepView = (stageAutomation) => [...(stageAutomation.actions || []), ...(stageAutomation.assertions || [])].map((s) => {
       const isCheck = 'assertion' in s;
       const text = s.name || ir.describe(s);
       const action = s.action;
@@ -244,6 +245,17 @@ export function caseView(projectId, caseObj) {
       const label = isCheck ? '断言' : (ir.ACTION_NAMES[action] || action || '操作');
       const detail = !isCheck && text.startsWith(`${label} `) ? text.slice(label.length + 1) : text;
       return { text, check: isCheck, kind, label, detail, locators: ir.locators(s).map((loc) => ir.describe_locator(loc)) };
+    });
+    view.steps = stepView(automation);
+    // Setup stages (a shared navigation path, a data chain) replay first; the detail drawer lists them before the case's own steps.
+    view.setup_cases = (Array.isArray(automation.setup_cases) ? automation.setup_cases : []).filter(isRecord).map((stage) => {
+      const found = stage.case_id ? projects.cases(projectId).find((item) => item.id === stage.case_id) : null;
+      return {
+        case_id: stage.case_id,
+        ...(found?.title ? { title: found.title } : {}),
+        start_url: stage.automation?.start_url || '',
+        steps: stepView(isRecord(stage.automation) ? stage.automation : {}),
+      };
     });
   } else {
     view.request = {};
@@ -517,6 +529,8 @@ function browserErrorResponse(error, { code = 'browser_error' } = {}) {
     text += error?.autoskillHint ?? '；目标被别的元素挡住：先 ["snapshot"] 看挡在前面的是什么，保持原会话，不关闭重开浏览器。';
   } else if (error?.autoskillHint) {
     text += error.autoskillHint;
+  } else if (/Invalid selector '@e\d+'/.test(text)) {
+    text += '；-s 后面写 CSS 选择器，不能写 @编号。iframe 里的内容已经在 ["snapshot"] 结果里：第二层 iframe 的控件单列在末尾，直接用那里的 @编号 操作。';
   } else if (text.includes('Illegal return statement')) {
     text += '；eval --stdin 传完整表达式，多语句使用 (() => { ... })()。';
   }
@@ -1265,8 +1279,18 @@ async function executeRawInlineAssertion(browserSession, args, timeout, draftMet
     }
     throw error;
   }
-  const { kind, attribute, tgt, expected, optTimeout, optStable, optMode } = parsed;
+  let { kind, attribute, tgt, expected, optTimeout, optStable, optMode } = parsed;
   const draft = browserDraft.readDraft(browserSession);
+  // A whole iframe has no text of its own: look for the text inside it, which records the frame context and replays through frame_enter.
+  let iframeNote = '';
+  const refId = typeof tgt === 'string' ? tgt.trim().replace(/^@/, '') : '';
+  if (kind === 'contains' && /^e\d+$/.test(refId) && typeof expected === 'string' && expected
+    && String(draft.refs?.[refId]?.role ?? '').toLowerCase() === 'iframe') {
+    iframeNote = `@${refId} 是整块 iframe，已改为在其中查找文字「${expected}」`;
+    kind = 'visible';
+    tgt = `text=${expected}`;
+    expected = null;
+  }
   const preStartUrl = draft.start_url ? '' : await readCurrentBrowserUrl(browserSession);
   let projTimeout = 20;
   if (draftMeta.projectId) {
@@ -1324,6 +1348,7 @@ async function executeRawInlineAssertion(browserSession, args, timeout, draftMet
       ok: true,
       data: { passed: true, actual: outcome.actual },
       draft_steps: updated.steps.length,
+      ...(iframeNote ? { note: iframeNote } : {}),
       ...(gateInfo.can_stop === false || gateInfo.gate === 'BLOCKED' ? { gate: gateInfo.gate, can_stop: gateInfo.can_stop } : {}),
     };
   }
@@ -1373,6 +1398,7 @@ async function executeRawInlineAssertion(browserSession, args, timeout, draftMet
       expected: outcome.expected,
     },
     ...(draftSteps > 0 ? { draft_steps: draftSteps } : {}),
+    ...(iframeNote ? { note: iframeNote } : {}),
   };
 }
 
@@ -1388,6 +1414,7 @@ async function prepareInteractiveAction(browserSession, args, draft, draftMeta) 
     deep: true,
   };
   let framePoint = '';
+  let frameAct = false;
   let execArgs = [...args];
   let draftArgs = [...args];
   let found = null;
@@ -1416,14 +1443,22 @@ async function prepareInteractiveAction(browserSession, args, draft, draftMeta) 
       execArgs[1] = toAgentSelector(args[1]);
     }
     found = await resolveTarget(recCtx, args[1], true, { browserSession, useAsync: true, preferTop: true });
-    if (!String(args[1]).startsWith('@')) {
+    // A ref read out of a nested iframe is ours, not agent-browser's: it cannot be handed over as it is.
+    const nestedRef = String(args[1]).startsWith('@') && Object.hasOwn(draft.refs?.[String(args[1]).slice(1)] ?? {}, 'locators');
+    if (nestedRef || !String(args[1]).startsWith('@')) {
       const depth = found?.context?.length ?? 0;
+      const refused = () => new Error('这个元素在 iframe 里：先 ["snapshot"]，再用快照里它的 @编号 操作');
       // Native selectors only search the top document; inside an iframe a pointer action goes to the element's coordinates.
-      if (depth > 0 && !(depth === 1 && found.mark && ['click', 'hover'].includes(op))) {
-        throw new Error('这个元素在 iframe 里：先 ["snapshot"]，再用快照里它的 @编号 操作');
+      if (depth === 1 && !nestedRef) {
+        if (!(found.mark && ['click', 'hover'].includes(op))) throw refused();
+        framePoint = found.mark;
+      } else if (depth > 0) {
+        // Two iframes down nothing native reaches: the action goes through the attached page along the recorded frame path.
+        if (!found.locators?.length || !found.context.every((segment) => segment?.kind === 'frame')) throw refused();
+        frameAct = true;
+      } else {
+        execArgs[1] = hitCss(found) || locatorCss(found?.locators) || execArgs[1];
       }
-      if (depth === 1) framePoint = found.mark;
-      else execArgs[1] = hitCss(found) || locatorCss(found?.locators) || execArgs[1];
     }
     if (RAW_TARGETED_WITH_VAL.has(op)) {
       const [liveVal, recVal] = secretValue(recCtx, plainSecretRef(args[2]), false);
@@ -1450,7 +1485,7 @@ async function prepareInteractiveAction(browserSession, args, draft, draftMeta) 
     focusHint = out?.result ?? null;
   }
 
-  return { execArgs, draftArgs, found, framePoint, recordedValue, focusHint, preStartUrl, tokenValues, secretsList: recCtx.secrets };
+  return { execArgs, draftArgs, found, framePoint, frameAct, recordedValue, focusHint, preStartUrl, tokenValues, secretsList: recCtx.secrets };
 }
 
 
@@ -1491,6 +1526,41 @@ async function pointInFrame(browserSession, mark, op) {
   await agent.callAsync(browserSession, ['mouse', 'down'], { timeout: 10 });
   await agent.callAsync(browserSession, ['mouse', 'up'], { timeout: 10 });
   return { clicked: true };
+}
+
+const FRAME_ACT_DONE = {
+  click: 'clicked', dblclick: 'clicked', hover: 'hovered', fill: 'filled', type: 'typed',
+  select: 'selected', check: 'checked', uncheck: 'unchecked', press: 'pressed', upload: 'uploaded',
+};
+
+/**
+ * Act on an element two iframes down, where neither a native selector nor a native ref reaches. A click or hover goes to
+ * the element's place in the top viewport with the real mouse, as a user's would; other input goes through the attached page.
+ */
+async function actInFrame(browserSession, prepared, op) {
+  const { found, execArgs } = prepared;
+  const rec = { context: found.context };
+  const locator = found.locators[0];
+  try {
+    if (op === 'click' || op === 'hover') {
+      const point = await AttachedPage.open(browserSession, rec, (attached) => attached.point(locator), { useAsync: true });
+      if (!point) throw new agent.AgentError('iframe 里的这个元素现在不可见，点不到');
+      await agent.callAsync(browserSession, ['mouse', 'move', String(Math.round(point.x)), String(Math.round(point.y))], { timeout: 10 });
+      if (op === 'click') {
+        await agent.callAsync(browserSession, ['mouse', 'down'], { timeout: 10 });
+        await agent.callAsync(browserSession, ['mouse', 'up'], { timeout: 10 });
+      }
+    } else {
+      const value = op === 'upload' ? execArgs.slice(2) : (execArgs.length > 2 ? execArgs[2] : null);
+      await AttachedPage.open(browserSession, rec, (attached) => attached.act(locator, op, value), { useAsync: true });
+    }
+  } catch (error) {
+    if (error instanceof agent.AgentError) throw error;
+    const failure = new agent.AgentError(`iframe 里的这一步没有做成：${String(error?.message ?? error).split(/\r?\n/)[0]}`);
+    failure.autoskillHint = '；先 ["snapshot"] 看这个 iframe 现在的内容，再用里面的 @编号 操作，保持原会话，不关闭重开浏览器。';
+    throw failure;
+  }
+  return { [FRAME_ACT_DONE[op] ?? 'done']: execArgs[1] };
 }
 
 /** The selector agent-browser can use for a described element. */
@@ -1547,10 +1617,140 @@ async function pageLevelContains(browserSession, outcome) {
   return { failed: true, elsewhere: onPage };
 }
 
+/**
+ * agent-browser's snapshot opens one level of iframes. A dialog that hosts its form in a second iframe (a Layui type-2 layer
+ * inside a tab page that is itself an iframe) shows up as a bare "Iframe" line: nothing in it can be seen, and nothing in it
+ * has a ref. Those frames are read from the page here and appended to the snapshot, each control with a ref of its own that
+ * carries its frame path, so the model can act on it and the step is recorded with frame_enter steps for both levels.
+ */
+const NESTED_FRAMES_JS = String.raw`JSON.stringify((() => {
+  const make = ${DOM_JS};
+  const shown = (el) => el.getClientRects().length > 0;
+  const tidy = (text, max) => String(text || '').replace(/\s+/g, ' ').trim().slice(0, max);
+  const SKIP = /^(HTML|HEAD|BODY|SCRIPT|STYLE|NOSCRIPT|TEMPLATE|IFRAME|FRAME|OPTION)$/;
+  const CONTROL = /^(INPUT|TEXTAREA|SELECT|BUTTON|A)$/;
+  const ownText = (el) => Array.from(el.childNodes).some((node) => node.nodeType === 3 && node.nodeValue.trim());
+  const read = (doc) => {
+    const dom = make(doc);
+    const rows = [];
+    let examined = 0;
+    let lastControl = null;
+    for (const el of doc.body.querySelectorAll('*')) {
+      if (rows.length >= 60 || examined >= 400) break;
+      if (SKIP.test(el.tagName) || !shown(el)) continue;
+      const control = CONTROL.test(el.tagName) || el.hasAttribute('role') || el.isContentEditable;
+      if (!control && !ownText(el)) continue;
+      // The caption inside a button or link is that control, not a second line.
+      if (!control && lastControl && lastControl.contains(el)) continue;
+      examined += 1;
+      let item = null;
+      try { item = dom.describe(el); } catch { item = null; }
+      if (!item) continue;
+      const name = tidy(item.name || el.textContent, 60);
+      const active = item.editable || item.checkable || el.tagName === 'SELECT' || /^(button|link|combobox|slider|tab|switch|menuitem|option)$/.test(item.role || '');
+      if (!active && (!name || /^[*:：·•|/-]+$/.test(name))) continue;
+      let locators = [];
+      try { locators = dom.xpathLocators(el); } catch { locators = []; }
+      if (!locators.length) continue;
+      if (active) lastControl = el;
+      const row = { role: item.role || (item.editable ? 'textbox' : 'text'), name, locators };
+      if (item.checkable) row.checked = Boolean(dom.checkedState(el));
+      if (el.tagName === 'SELECT') row.value = tidy(el.selectedOptions[0] ? el.selectedOptions[0].textContent : '', 60);
+      else if (item.editable && !item.secret && typeof el.value === 'string') row.value = tidy(el.value, 60);
+      rows.push(row);
+    }
+    return rows;
+  };
+  const out = [];
+  let loading = false;
+  // A frame element that names a document starts out on an empty one that already reports itself complete.
+  const unfinished = (frame, doc) => {
+    const src = (frame.getAttribute('src') || '').trim();
+    return !doc.body || doc.readyState !== 'complete' || (doc.location.href === 'about:blank' && Boolean(src) && !/^(about:|javascript:)/i.test(src));
+  };
+  for (const outer of document.querySelectorAll('iframe,frame')) {
+    if (!shown(outer)) continue;
+    let mid = null;
+    try { mid = outer.contentDocument; } catch { mid = null; }
+    if (!mid || !mid.body) continue;
+    let outerPath = null;
+    for (const inner of mid.querySelectorAll('iframe,frame')) {
+      if (!shown(inner)) continue;
+      let doc = null;
+      try { doc = inner.contentDocument; } catch { doc = null; }
+      if (!doc) continue;
+      if (unfinished(inner, doc)) { loading = true; continue; }
+      if (!outerPath) outerPath = make(document).xpathLocators(outer);
+      const innerPath = make(mid).xpathLocators(inner);
+      if (!outerPath.length || !innerPath.length) continue;
+      const rows = read(doc);
+      if (!rows.length) continue;
+      const src = tidy((inner.getAttribute('src') || '').split(/[?#]/)[0] || inner.getAttribute('name') || inner.id, 60);
+      out.push({ src, path: [{ kind: 'frame', locators: outerPath }, { kind: 'frame', locators: innerPath }], rows });
+      if (out.length >= 4) return { frames: out, loading };
+    }
+  }
+  return { frames: out, loading };
+})())`;
+// Refs handed out here start far above anything agent-browser counts up to, and stay the same for the same control.
+const NESTED_REF_BASE = 900000;
+const nestedRefIds = new Map();
+
+function nestedRefKey(browserSession, signature) {
+  if (!nestedRefIds.has(browserSession) && nestedRefIds.size >= 50) nestedRefIds.clear();
+  let ids = nestedRefIds.get(browserSession);
+  if (!ids || ids.size >= 5000) {
+    ids = new Map();
+    nestedRefIds.set(browserSession, ids);
+  }
+  if (!ids.has(signature)) ids.set(signature, NESTED_REF_BASE + ids.size + 1);
+  return `e${ids.get(signature)}`;
+}
+
+/** True when the snapshot lists an iframe with nothing under it. */
+function hasUnopenedFrame(text) {
+  const indent = (line) => line.length - line.trimStart().length;
+  const lines = text.split('\n');
+  return lines.some((line, index) => /^\s*- Iframe\b/.test(line) && !(index + 1 < lines.length && indent(lines[index + 1]) > indent(line)));
+}
+
+async function appendNestedFrames(browserSession, snap) {
+  if (!isRecord(snap) || typeof snap.snapshot !== 'string' || !hasUnopenedFrame(snap.snapshot)) return;
+  let report = null;
+  // A dialog's form iframe is still loading right after the click that opened it: give it a moment before reading it.
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const out = await agent.callAsync(browserSession, ['eval', '--stdin'], { stdinText: NESTED_FRAMES_JS, check: false, timeout: 8 }).catch(() => null);
+    try { report = typeof out?.result === 'string' ? JSON.parse(out.result) : null; } catch { report = null; }
+    if (!report?.loading) break;
+    await pause(500);
+  }
+  const frames = report?.frames;
+  if (!Array.isArray(frames) || !frames.length) return;
+  const refs = isRecord(snap.refs) ? { ...snap.refs } : {};
+  const lines = [];
+  const quote = (text) => String(text ?? '').replace(/"/g, "'");
+  for (const frame of frames) {
+    if (!isRecord(frame) || !Array.isArray(frame.path) || !Array.isArray(frame.rows)) continue;
+    const trail = frame.path.map((segment) => segment?.locators?.[0]?.value ?? '');
+    lines.push(`- Iframe "${quote(frame.src) || '二级 iframe'}" (第二层 iframe 里的内容，用这里的 @编号 操作):`);
+    for (const row of frame.rows) {
+      if (!isRecord(row) || !Array.isArray(row.locators) || !row.locators.length) continue;
+      const key = nestedRefKey(browserSession, JSON.stringify([trail, row.locators[0].value]));
+      refs[key] = { role: row.role, name: row.name, locators: row.locators, context: frame.path };
+      const state = typeof row.checked === 'boolean' ? `checked=${row.checked}, ` : '';
+      lines.push(`  - ${row.role} "${quote(row.name)}" [${state}ref=${key}]${row.value ? `: ${row.value}` : ''}`);
+    }
+  }
+  if (!lines.length) return;
+  snap.snapshot = `${snap.snapshot.replace(/\n+$/, '')}\n${lines.join('\n')}`;
+  snap.refs = refs;
+}
+
 async function readPageText(browserSession, draftMeta) {
   const messages = await drainPageFeed(browserSession);
   const snap = await agent.callAsync(browserSession, ['snapshot', '-c'], { check: false, timeout: 15 }).catch(() => null);
   if (!isRecord(snap) || typeof snap.snapshot !== 'string') return null;
+  await appendNestedFrames(browserSession, snap);
   browserDraft.updateRefs(browserSession, snap, ['snapshot', '-c'], draftMeta);
   return { url: typeof snap.origin === 'string' ? snap.origin : '', lines: snap.snapshot.split('\n'), messages };
 }
@@ -1926,13 +2126,29 @@ function projectCrud(projectId) {
   return { modules: rows, gaps };
 }
 
+const CRUD_ENTRY_RE = /^(?:新增|新建|创建|添加)/;
+
+/** The CRUD reminder speaks only for a project that manages records: a case already marked CRUD, or an add button on the page under test. */
+function crudApplies(projectId, activePage = '') {
+  if (!projectId) return false;
+  try {
+    const recorded = [...projects.cases(projectId), ...candidatePublication.projectCandidateCases(projectId)];
+    if (recorded.some((item) => item?.extensions?.crud?.ops?.length)) return true;
+    if (!activePage) return false;
+    const list = observedTestIds.loadObservedControls(projectId).controls?.[activePage];
+    return Array.isArray(list) && list.some((ctrl) => ctrl?.role === 'button' && CRUD_ENTRY_RE.test(String(ctrl?.name ?? '').trim()));
+  } catch {
+    return false;
+  }
+}
+
 /** What the visited pages offer that no saved case has operated yet, the page the browser is on first. */
 function projectPageGaps(projectId, session = '', currentUrl = '') {
   if (!projectId) return [];
   try {
     const observed = observedTestIds.loadObservedControls(projectId, session ? { session } : {});
-    const rows = untestedControls(observed.controls, [...projects.cases(projectId), ...candidatePublication.projectCandidateCases(projectId)]);
     const here = currentUrl ? observedTestIds.routeKey(currentUrl) : '';
+    const rows = untestedControls(observed.controls, [...projects.cases(projectId), ...candidatePublication.projectCandidateCases(projectId)], { activePage: here });
     return rows.sort((a, b) => Number(b.page === here) - Number(a.page === here));
   } catch {
     return [];
@@ -1951,8 +2167,131 @@ function projectScope(projectId, next = 3) {
   }
 }
 
+/** Library cases plus candidates still worth counting: waiting for or blocked from replay, or recorded as product defects. Cases that failed replay are ours to fix, not saved work. */
 function savedCases(projectId) {
-  return [...projects.cases(projectId), ...candidatePublication.projectCandidateCases(projectId)].filter((item) => item?.title);
+  const saved = [...projects.cases(projectId)];
+  for (const row of candidatePublication.listUnpublished({ projectIds: [projectId] })) {
+    let caseObj = null;
+    try { caseObj = candidatePublication.getCandidateCase(row.candidate_id, row.case_id).case_obj; } catch { continue; }
+    const defect = caseObj?.extensions?.recording_result?.status === 'Fail';
+    if (row.candidate_status === 'pending' || row.candidate_status === 'blocked' || defect) saved.push(caseObj);
+  }
+  return saved.filter((item) => item?.title);
+}
+
+/** Saved cases that test the product rather than signing in. */
+function businessCaseCount(projectId) {
+  if (!projectId) return 0;
+  const loginIds = new Set([projects.auth(projectId)?.ui_case, candidatePublication.findStagedLogin(projectId, 'ui')?.case_id].filter(Boolean));
+  return savedCases(projectId).filter((item) => !loginIds.has(item.id) && !item.as_login).length;
+}
+
+const PATH_NAV_ACTIONS = new Set(['click', 'dblclick', 'press']);
+const PATH_INPUT_ACTIONS = new Set(['fill', 'type', 'select', 'check', 'uncheck', 'upload', 'captcha']);
+
+function extractFrameHintKey(step) {
+  if (!isRecord(step)) return '';
+  if (typeof step.frame_url === 'string' && step.frame_url.trim()) {
+    return observedTestIds.routeKey(step.frame_url.trim());
+  }
+  const locs = Array.isArray(step.locators) ? step.locators : [];
+  for (const loc of locs) {
+    if (typeof loc?.frame_url === 'string' && loc.frame_url.trim()) {
+      return observedTestIds.routeKey(loc.frame_url.trim());
+    }
+    const val = String(loc?.value || '');
+    const m = val.match(/(?:@src|\[src[*^$]?)\s*(?:=|,)\s*['"]([^'"]+)['"]/i);
+    if (m?.[1]) return observedTestIds.routeKey(m[1].trim());
+  }
+  return locs[0]?.value ? String(locs[0].value) : '';
+}
+
+function caseFrameKeys(item) {
+  const keys = [];
+  const push = (k) => { if (k && !keys.includes(k)) keys.push(k); };
+  for (const step of Array.isArray(item?.actions) ? item.actions : []) {
+    if (step?.action === 'frame_enter') push(extractFrameHintKey(step));
+    if (Array.isArray(step?.context)) {
+      for (const seg of step.context) {
+        if (seg?.kind === 'frame') push(extractFrameHintKey(seg));
+      }
+    }
+  }
+  for (const step of Array.isArray(item?.assertions) ? item.assertions : []) {
+    if (Array.isArray(step?.context)) {
+      for (const seg of step.context) {
+        if (seg?.kind === 'frame') push(extractFrameHintKey(seg));
+      }
+    }
+  }
+  return keys;
+}
+
+/** Frame keys one recorded step carries: the frame it enters, or the frames its target sits in. */
+function stepFrameKeys(step) {
+  const keys = [];
+  if (step?.action === 'frame_enter') keys.push(extractFrameHintKey(step));
+  for (const seg of Array.isArray(step?.context) ? step.context : []) {
+    if (seg?.kind === 'frame') keys.push(extractFrameHintKey(seg));
+  }
+  return keys.filter(Boolean);
+}
+
+/** Whether the steps open the sub-frame themselves: a click comes before the first step that touches it. */
+function navigatesIntoFrame(actions, frameKey) {
+  const list = (Array.isArray(actions) ? actions : []).filter(isRecord);
+  const at = list.findIndex((step) => stepFrameKeys(step).includes(frameKey));
+  return list.slice(0, at === -1 ? list.length : at).some((step) => PATH_NAV_ACTIONS.has(step.action));
+}
+
+/** Every action a saved case replays from its start page, stage by stage, without the checks. */
+function replayedActions(payload) {
+  const stages = Array.isArray(payload?.automation?.setup_cases) ? payload.automation.setup_cases : [];
+  const out = [];
+  for (const flow of [...stages.map((stage) => stage?.automation?.actions), payload?.actions]) {
+    const steps = (Array.isArray(flow) ? flow : []).filter((step) => isRecord(step) && !Object.hasOwn(step, 'assertion'));
+    if (!steps.length) continue;
+    // Replay leaves every frame between two flows, so each flow starts in the top document.
+    if (out.some((step) => step.action === 'frame_enter')) out.push({ action: 'frame_exit', to: 'top' });
+    out.push(...steps);
+  }
+  return structuredClone(out);
+}
+
+/**
+ * The steps of the case saved last that opened a sub-frame. A case recorded right after it starts inside that frame while
+ * the URL stays the same, so nothing but those steps leads there: its replay has to repeat them first.
+ */
+function frameLeadIn(actions, frameKey) {
+  const list = (Array.isArray(actions) ? actions : []).filter(isRecord);
+  const at = frameKey ? list.findIndex((step) => step.action === 'frame_enter' && extractFrameHintKey(step) === frameKey) : -1;
+  if (at <= 0) return [];
+  const lead = list.slice(0, at);
+  while (lead.length && ['frame_enter', 'frame_exit'].includes(lead.at(-1).action)) lead.pop();
+  if (!lead.some((step) => PATH_NAV_ACTIONS.has(step.action))) return [];
+  // Values minted per run belong to the data chain, not to the way into a page.
+  if (JSON.stringify(lead).includes('{{')) return [];
+  if (lead.some((step) => step.action === 'frame_enter')) lead.push({ action: 'frame_exit', to: 'top' });
+  return structuredClone(lead);
+}
+
+/** A case that only navigates (clicks, no input) to another route or sub-frame/multi-tab shell page: later cases replay it as their path. */
+function isPathCase(item, startUrl, landedUrl, activePath = null) {
+  if (!startUrl || !landedUrl || item?.as_login) return false;
+  const actions = Array.isArray(item?.actions) ? item.actions.filter(isRecord) : [];
+  if (!actions.some((step) => PATH_NAV_ACTIONS.has(step.action))) return false;
+  if (actions.some((step) => PATH_INPUT_ACTIONS.has(step.action))) return false;
+  if (observedTestIds.routeKey(landedUrl) !== observedTestIds.routeKey(startUrl)) return true;
+  const title = String(item?.title || '').trim();
+  const isNavTitle = /^(?:进入|打开|切换|访问)/.test(title);
+  const frameKeys = caseFrameKeys(item);
+  if (!frameKeys.length) return isNavTitle;
+  const targetFrameKey = frameKeys.at(-1);
+  // Clicks inside a sub-frame that was already open lead nowhere new: only a title that says so makes them a path.
+  if (!navigatesIntoFrame(actions, targetFrameKey)) return isNavTitle;
+  if (!activePath?.via_frame) return true;
+  if (activePath.frame_key && activePath.frame_key !== targetFrameKey) return true;
+  return isNavTitle;
 }
 
 /** Tick every item an already saved case covers, so a list registered or resumed after an interruption shows the real progress. */
@@ -1995,6 +2334,7 @@ async function finishAbandonedSession(browserSession) {
 }
 
 const _crudBounced = new Set();
+const _zeroBounced = new Set();
 
 async function computeDshStepStatus(hostSessionId, projectId, browserSession) {
   if (!hostSessionId) return null;
@@ -2040,6 +2380,24 @@ async function computeDshStepStatus(hostSessionId, projectId, browserSession) {
     const baseGate = sum.gate || 'READ_ONLY';
     // Cases verified at save time leave nothing staged, yet the session still owes the report that delivers them.
     const reportDue = designCases === 0 && baseGate !== 'BLOCKED' ? Number(activeDraft?.unreported ?? 0) : 0;
+    const activeRoute = activeDraft?.last_url ? observedTestIds.routeKey(activeDraft.last_url) : '';
+    const draftSteps = Array.isArray(activeDraft?.steps) ? activeDraft.steps.filter(isRecord) : [];
+    // Navigated to another page (or sub-frame tab) by clicks only, and no saved path leads there yet.
+    const draftFrameKeys = caseFrameKeys({ actions: draftSteps });
+    const activeFrameKey = draftFrameKeys.at(-1) || '';
+    const pathHint = Boolean(
+      activeRoute && activeDraft?.start_url
+      && draftSteps.some((step) => PATH_NAV_ACTIONS.has(step.action))
+      && !draftSteps.some((step) => PATH_INPUT_ACTIONS.has(step.action))
+      && (
+        (activeRoute !== observedTestIds.routeKey(activeDraft.start_url) && activeDraft.path?.route !== activeRoute)
+        || (activeRoute === observedTestIds.routeKey(activeDraft.start_url) && activeFrameKey && activeDraft.path?.frame_key !== activeFrameKey
+          && navigatesIntoFrame(draftSteps, activeFrameKey))
+      ),
+    );
+    // A check already passed and more was done after it: that earlier case is still unsaved.
+    const firstPass = draftSteps.findIndex((step) => Object.hasOwn(step, 'assertion') && step.recording_result?.passed === true);
+    const unsavedAfterPass = firstPass >= 0 && draftSteps.slice(firstPass + 1).some((step) => ['click', 'fill', 'press', 'select'].includes(step.action));
     return {
       project_id: effectiveProjectId,
       design_cases: designCases,
@@ -2049,13 +2407,17 @@ async function computeDshStepStatus(hostSessionId, projectId, browserSession) {
       // A registered checklist is the scope of the task; without one the pages themselves say what is left.
       ...(scope ? { scope } : {}),
       ...(!scope && effectiveProjectId && (stagedCases > 0 || Number(sum.published_cases ?? 0) > 0) ? {
-        crud_gaps: projectCrud(effectiveProjectId).gaps.slice(0, 3),
+        crud_gaps: crudApplies(effectiveProjectId, activeRoute) ? projectCrud(effectiveProjectId).gaps.slice(0, 3) : [],
         page_gaps: projectPageGaps(
           effectiveProjectId,
           resolveBoundTaskSession(hostSessionId, taskSessionId, browserSession || '', effectiveProjectId),
           activeDraft?.last_url || activeDraft?.start_url || '',
         ).slice(0, 2),
       } : {}),
+      ...(effectiveProjectId ? { business_cases: businessCaseCount(effectiveProjectId) } : {}),
+      ...(activeDraft?.path ? { path: { case_id: activeDraft.path.case_id, route: activeDraft.path.route } } : {}),
+      ...(pathHint ? { path_hint: true } : {}),
+      ...(unsavedAfterPass ? { unsaved_after_pass: true } : {}),
       unverified_writes: Number(sum.unverified_writes ?? 0),
       gate: reportDue > 0 && baseGate !== 'PENDING_VERIFY' ? 'PENDING_REPORT' : baseGate,
       can_stop: Boolean(sum.can_stop && !unplannedRoute && reportDue === 0),
@@ -2204,6 +2566,88 @@ async function executeBrowserRaw(body, request) {
     if (isInlineAssertCommand(args)) {
       return await executeRawInlineAssertion(browserSession, args, timeout, draftMeta, { recordFailure: isDshHost });
     }
+    if (args[0] === 'wait' && ['ai', 'ai_idle', 'thinking'].includes(String(args[1] || '').toLowerCase())) {
+      const subArgs = args.slice(2);
+      let targetToken = null;
+      let maxWaitSec = 300;
+      for (const tok of subArgs) {
+        if (/^\d+(?:\.\d+)?$/.test(String(tok))) maxWaitSec = Math.max(1, Number(tok));
+        else if (!targetToken) targetToken = String(tok);
+      }
+      const curDraft = browserDraft.readDraft(browserSession);
+      const preStartUrl = curDraft.start_url ? '' : await readCurrentBrowserUrl(browserSession);
+      let found = null;
+      if (targetToken) {
+        try {
+          const recCtx = {
+            project_id: draftMeta.projectId || curDraft.project_id || 'default',
+            refs: curDraft.refs,
+            context: curDraft.context,
+            deep: true,
+          };
+          found = await resolveTarget(recCtx, targetToken, true, { browserSession, useAsync: true, preferTop: true });
+        } catch (error) {
+          if (error instanceof RecordError) {
+            return new JSONResponse(
+              { ok: false, code: error.code || 'validation_error', error: error.message, detail: error.message },
+              { status_code: 400 },
+            );
+          }
+          if (error instanceof agent.AgentError) return browserErrorResponse(error);
+          throw error;
+        }
+      }
+      const locators = found?.locators ?? null;
+      const locator = locators?.[0] ?? null;
+      const context = found?.context?.length ? found.context : (curDraft.context ?? []);
+      let waited;
+      try {
+        waited = await AttachedPage.open(
+          browserSession,
+          { project_id: draftMeta.projectId || curDraft.project_id || 'default', context: curDraft.context },
+          (attached) => waitForAiIdle(attached, {
+            locator,
+            context,
+            timeoutSeconds: maxWaitSec,
+            quietMs: 2000,
+            initialGraceMs: 1500,
+          }),
+          { useAsync: true },
+        );
+      } catch (error) {
+        if (error instanceof agent.AgentError) return browserErrorResponse(error);
+        return new JSONResponse(
+          { ok: false, code: 'browser_error', error: error?.message || String(error), detail: error?.message || String(error) },
+          { status_code: 500 },
+        );
+      }
+      touchBrowserIdleTimer(browserSession);
+      const draftSteps = browserDraft.recordRawStep(browserSession, args, {
+        locators,
+        context: found?.context ?? null,
+        startUrl: preStartUrl,
+        aiWait: {
+          observed_seconds: waited.observedSeconds,
+          timeout_seconds: waited.replayTimeoutSeconds,
+          quiet_ms: waited.quietMs,
+          locators,
+          context: found?.context ?? null,
+        },
+        ...draftMeta,
+      });
+      let data = {
+        waited: 'ai_idle',
+        elapsed_ms: waited.elapsedMs,
+        observed_seconds: waited.observedSeconds,
+        replay_timeout_seconds: waited.replayTimeoutSeconds,
+        saw_busy: waited.sawBusy,
+        text_changed: waited.textChanged,
+      };
+      if (isDshHost) {
+        data = { ...data, ...await observePageChange(browserSession, 'wait', draftMeta, false) };
+      }
+      return { ok: true, data, draft_steps: draftSteps };
+    }
 
     const draft = browserDraft.readDraft(browserSession);
     // A case whose first step happens inside an open dialog cannot be replayed: replay enters by URL and the dialog is not there.
@@ -2254,9 +2698,11 @@ async function executeBrowserRaw(body, request) {
       try {
         if (args[0] === 'snapshot' && !launch) pageMessages = await drainPageFeed(browserSession);
         if (NOTICE_RESET_OPS.has(args[0])) recentNotices.delete(browserSession);
-        const run = prepared?.framePoint
-          ? () => pointInFrame(browserSession, prepared.framePoint, args[0])
-          : () => agent.callAsync(browserSession, prepared ? prepared.execArgs : callArgs, { launch, stdinText, timeout });
+        const native = () => agent.callAsync(browserSession, prepared ? prepared.execArgs : callArgs, { launch, stdinText, timeout });
+        const framed = prepared?.frameAct
+          ? () => actInFrame(browserSession, prepared, args[0])
+          : () => pointInFrame(browserSession, prepared.framePoint, args[0]);
+        const run = prepared?.frameAct || prepared?.framePoint ? framed : native;
         result = await run().catch(async (error) => {
           if (args[0] === 'dialog' || !(await clearedBlockingDialog(browserSession, error, leaveNotices))) throw error;
           return run();
@@ -2264,6 +2710,8 @@ async function executeBrowserRaw(body, request) {
         if (restarting) await agent.callAsync(browserSession, ['reload'], { check: false, timeout: Math.min(timeout, 30) }).catch(() => { /* the reopened page is still usable */ });
       } catch (innerErr) {
         if (!(innerErr instanceof agent.AgentError)) throw innerErr;
+        // The fallbacks below look the target up in the top document, where a nested-frame path could hit a namesake.
+        if (prepared?.frameAct) throw innerErr;
         const message = String(innerErr.message);
         if (['reload', 'back', 'forward'].includes(args[0])) {
           // The same question can hang these; once answered the page has moved on.
@@ -2289,9 +2737,13 @@ async function executeBrowserRaw(body, request) {
             prepared = { ...prepared, found: probe.instead, execArgs: [args[0], instead], draftArgs: [args[0], instead] };
           } else {
             const layerCss = locatorCss(probe?.layer?.selector ? [probe.layer.selector] : null);
+            const maskButtons = Array.isArray(probe?.mask?.buttons) ? probe.mask.buttons.filter((name) => typeof name === 'string' && name) : [];
+            const maskHint = probe?.mask
+              ? `；这一下没有点：目标被整页遮罩挡住${probe.mask.title ? `，页面上开着弹窗「${probe.mask.title}」` : '（页面上有弹窗或加载层）'}。先把弹窗点掉${maskButtons.length ? `（它上面的按钮：${maskButtons.join('、')}，如 ["click","text=${maskButtons[0]}"]）` : '（["snapshot"] 找它上面的按钮，通常在快照末尾）'}，再操作背后的页面；保持原会话，不要关闭重开浏览器。`
+              : '；目标被页面上别的元素挡住（已滚动到可见仍被挡）：先 ["snapshot"] 看挡在前面的是什么。';
             innerErr.autoskillHint = probe?.layer
               ? `；目标在弹窗「${probe.layer.title}」后面，点不到。要操作弹窗里的控件：用快照里弹窗部分的 @eN${layerCss ? `，或 ["click","css=${layerCss} <你的选择器>"]` : ''}；要操作背后的页面先关闭弹窗。`
-              : '；目标被页面上别的元素挡住（已滚动到可见仍被挡）：先 ["snapshot"] 看挡在前面的是什么。';
+              : maskHint;
             throw innerErr;
           }
         } else if (scope !== -1 && message.includes('did not match any element')) {
@@ -2353,6 +2805,7 @@ async function executeBrowserRaw(body, request) {
     }
 
     if (args[0] === 'snapshot' && isRecord(result)) {
+      if (isDshHost) await appendNestedFrames(browserSession, result);
       const mergedRefs = browserDraft.updateRefs(browserSession, result, callArgs, draftMeta);
       await collectRawObserved(browserSession, projectId, { ...result, refs: mergedRefs }, draftMeta);
       let snapUrl = typeof result.url === 'string' && /^https?:\/\//i.test(result.url) ? result.url : '';
@@ -2797,7 +3250,7 @@ function registerSettingsRoutes(app) {
 }
 
 // What has to be true before a directly tested case starts, in the tester's words. The delivered workbook shows this text.
-function directPreconditions(projectId, payload, chain) {
+function directPreconditions(projectId, payload, chain, pathStage = null) {
   if (payload.as_login) return '已有可用的测试账号';
   const parts = [];
   if (!payload.no_login) {
@@ -2805,6 +3258,11 @@ function directPreconditions(projectId, payload, chain) {
     const login = loginId ? projects.cases(projectId).find((item) => item.id === loginId) : null;
     const account = login ? caseDocument.loginAccount(login) : '';
     parts.push(login ? `已按登录用例 ${login.id} 登录系统${account ? `（账号 ${account}）` : ''}` : '已登录系统');
+  }
+  if (pathStage) {
+    const pathCase = projects.cases(projectId).find((item) => item.id === pathStage.case_id);
+    const page = String(pathCase?.title ?? '').replace(/^进入/, '').trim();
+    parts.push(`已通过前置用例 ${pathStage.case_id} 进入${page || '被测页面'}`);
   }
   if (chain.length) parts.push(`已完成前置用例 ${chain.map((stage) => stage.case_id).join('、')}，沿用其创建的测试数据`);
   return parts.join('；') || '打开被测页面即可，无其他前置条件';
@@ -3096,12 +3554,51 @@ function registerDeletionRoutes(app) {
         };
       }
     }
+    // Path reuse: a case that starts on the page (or matching sub-frame) a passed navigation case leads to replays that navigation first.
+    let attachedPath = false;
+    let attachedFrameKey = '';
+    if (
+      request.headers.get('x-autoskill-host') === 'dsh' && useDraft && draftSession && draft?.path && !body.plan
+      && isRecord(payload) && !Array.isArray(payload) && !payload.as_login && Array.isArray(payload.actions)
+      && payload.start_url && observedTestIds.routeKey(payload.start_url) === draft.path.route
+    ) {
+      const payloadFrames = caseFrameKeys(payload);
+      const firstFrameKey = payloadFrames[0] || '';
+      const frameMatches = !draft.path.via_frame || !firstFrameKey || !draft.path.frame_key || firstFrameKey === draft.path.frame_key;
+      if (frameMatches) {
+        const { case_id, revision, content_hash, automation } = draft.path;
+        const pathStage = { case_id, revision, content_hash, automation };
+        const chainStages = Array.isArray(payload.automation?.setup_cases) ? payload.automation.setup_cases : [];
+        payload = {
+          ...payload,
+          automation: { ...(isRecord(payload.automation) ? payload.automation : {}), setup_cases: [structuredClone(pathStage), ...chainStages] },
+        };
+        attachedPath = true;
+        attachedFrameKey = firstFrameKey;
+      } else if (draft.path.via_frame && firstFrameKey && draft.path.frame_key && firstFrameKey !== draft.path.frame_key) {
+        browserDraft.clearPath(draftSession);
+      }
+    }
+    // Frame lead-in: a case recorded straight after another one starts inside the sub-frame that case opened. The URL never
+    // changed, so a replay that begins at start_url finds no such frame: repeat the clicks that opened it as this case's first steps.
+    const recordedActions = isRecord(payload) && !Array.isArray(payload) && Array.isArray(payload.actions) ? payload.actions : null;
+    if (
+      request.headers.get('x-autoskill-host') === 'dsh' && useDraft && draftSession && draft?.entry && !body.plan && recordedActions
+      && !payload.as_login && !payload.automation?.setup_cases?.length && recordedActions[0]?.action === 'frame_enter'
+      && payload.start_url && observedTestIds.routeKey(payload.start_url) === draft.entry.route
+    ) {
+      let depth = 0;
+      while (recordedActions[depth]?.action === 'frame_enter') depth += 1;
+      const lead = frameLeadIn(draft.entry.actions, extractFrameHintKey(recordedActions[depth - 1]));
+      if (lead.length) payload = { ...payload, actions: [...lead, ...recordedActions] };
+    }
     if (
       request.headers.get('x-autoskill-host') === 'dsh' && !body.plan && isRecord(payload) && !Array.isArray(payload)
       && String(payload.kind ?? 'ui').trim().toLowerCase() === 'ui' && !payload.preconditions
     ) {
-      const stages = payload.automation?.setup_cases;
-      payload = { ...payload, preconditions: directPreconditions(projectId, payload, Array.isArray(stages) ? stages : []) };
+      const stages = Array.isArray(payload.automation?.setup_cases) ? payload.automation.setup_cases : [];
+      const pathStage = attachedPath ? stages[0] : null;
+      payload = { ...payload, preconditions: directPreconditions(projectId, payload, pathStage ? stages.slice(1) : stages, pathStage) };
     }
 
     if (!Array.isArray(payload) && isRecord(payload) && String(payload.kind ?? 'ui').trim().toLowerCase() === 'ui' && !payload.as_login && !payload.no_login && hasStashedLogin) {
@@ -3215,21 +3712,58 @@ function registerDeletionRoutes(app) {
         receipt.data_chain = { ended: false, stages: chainLength };
       }
     }
+    let curUrlRead = null;
+    const currentUrl = async () => {
+      curUrlRead ??= await agent.callAsync(draftSession, ['get', 'url'], { check: false, timeout: 2 })
+        .then((r) => (typeof r?.url === 'string' && /^https?:/i.test(r.url) ? r.url : ''))
+        .catch(() => '');
+      return curUrlRead;
+    };
+    if (isDshHost && !plannedSubmit && verdict && !redo && useDraft && draftSession && isRecord(payload) && !Array.isArray(payload)) {
+      const landedUrl = await currentUrl();
+      // Judged by what the model recorded: a lead-in added above is not this case's own navigation.
+      if (isPathCase(recordedActions ? { ...payload, actions: recordedActions } : payload, payload.start_url || '', landedUrl, draft?.path)) {
+        const saved = verdict.kind === 'pass' ? projects.cases(projectId).find((item) => item.id === stagedId) : null;
+        const stageAutomation = saved ? chainStageAutomation(saved, false) : null;
+        const route = observedTestIds.routeKey(landedUrl);
+        const viaFrame = route === observedTestIds.routeKey(payload.start_url || '');
+        const frameKey = viaFrame ? (caseFrameKeys(payload).at(-1) || '') : '';
+        if (stageAutomation) {
+          browserDraft.setPath(draftSession, {
+            case_id: saved.id, revision: saved.revision, content_hash: executionInputs.contentHash(saved), automation: stageAutomation, route,
+            ...(viaFrame ? { via_frame: true, frame_key: frameKey } : {}),
+          });
+          receipt.path = { case_id: saved.id, route, ...(viaFrame && frameKey ? { frame_key: frameKey } : {}) };
+        } else if (draft?.path && (draft.path.route !== route || (viaFrame && draft.path.via_frame && draft.path.frame_key && draft.path.frame_key !== frameKey))) {
+          // The browser moved on to a page the old path does not lead to, and this navigation cannot replace it.
+          browserDraft.clearPath(draftSession);
+        }
+      } else if (attachedPath && verdict.kind === 'pass' && draft?.path?.via_frame && !draft.path.frame_key && attachedFrameKey) {
+        browserDraft.setPath(draftSession, { ...draft.path, frame_key: attachedFrameKey });
+      }
+    }
     const settled = deferred || (Boolean(verdict) && !redo);
     let shouldResetDraft = publishedCount > 0 && !body.as_login;
     if (redo) shouldResetDraft = false;
     else if (useDraft) shouldResetDraft = settled || shouldResetDraftAfterSubmit(receipt, { hasPlanBinding: Boolean(body.plan) });
     if (draftSession && (shouldResetDraft || ((usedStashedLogin || body.as_login) && (publishedCount > 0 || deferred || loginHeld)))) {
-      const curUrl = await agent.callAsync(draftSession, ['get', 'url'], { check: false, timeout: 2 })
-        .then((r) => (typeof r?.url === 'string' && /^https?:/i.test(r.url) ? r.url : ''))
-        .catch(() => '');
+      const curUrl = await currentUrl();
       browserDraft.resetAfterSubmit(draftSession, {
         consumedSteps: shouldResetDraft ? (draft?.steps?.length ?? null) : 0,
-        nextStartUrl: curUrl,
+        // last_url keeps the full route; the page view only knows the page it last rendered.
+        nextStartUrl: curUrl || draft?.last_url || pageViews.get(draftSession)?.url || '',
         clearLoginDraft: Boolean((usedStashedLogin || body.as_login) && (publishedCount > 0 || deferred || loginHeld)),
         savedCase: isDshHost && settled,
       });
       if (curUrl) browserDraft.updateSnapshot(draftSession, { url: curUrl, projectId });
+      if (isDshHost && shouldResetDraft && !body.plan && isRecord(payload) && !Array.isArray(payload) && !payload.as_login && Array.isArray(payload.actions)) {
+        // The browser stays where this case ended: keep how it got into the sub-frames it touched for the cases recorded next.
+        const startRoute = payload.start_url ? observedTestIds.routeKey(payload.start_url) : '';
+        const landedRoute = startRoute ? observedTestIds.routeKey(curUrl || draft?.last_url || payload.start_url) : '';
+        const replayed = startRoute && landedRoute === startRoute ? replayedActions(payload) : [];
+        if (!startRoute || landedRoute !== startRoute) browserDraft.setEntry(draftSession, null);
+        else if (caseFrameKeys({ actions: replayed }).length) browserDraft.setEntry(draftSession, { route: startRoute, actions: replayed });
+      }
     }
     let stepStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession || '');
     if (
@@ -3324,10 +3858,41 @@ function registerDeletionRoutes(app) {
     // With a checklist the open items are what is missing; the CRUD verbs and page controls only speak for a task without one.
     const scopeBefore = isDshHost ? projectScope(projectId, 8) : null;
     const scopeOpen = scopeBefore ? scopeBefore.total - scopeBefore.done : 0;
-    const gapsBefore = isDshHost && !scopeBefore ? projectCrud(projectId).gaps : [];
+    const activePage = fallbackDraft?.last_url ? observedTestIds.routeKey(fallbackDraft.last_url) : '';
+    const gapsBefore = isDshHost && !scopeBefore && crudApplies(projectId, activePage) ? projectCrud(projectId).gaps : [];
     const pagesBefore = isDshHost && !scopeBefore
       ? projectPageGaps(projectId, resolveBoundTaskSession(hostSessionId, taskSessionId, draftSession || '', projectId), fallbackDraft?.last_url || '').slice(0, 3)
       : [];
+    const liveDraft = fallbackDraft || (draftSession ? browserDraft.readDraft(draftSession) : null);
+    const draftBlocked = Boolean(liveDraft?.blocker);
+    // Steps still in the browser would be lost by the report: they are saved or dropped first, and this never counts as the one bounce.
+    if (isDshHost && liveDraft && !draftBlocked && browserDraft.gateOfDraft(liveDraft).write_ops > 0) {
+      const unsavedStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession);
+      return {
+        ok: false,
+        project_id: projectId,
+        status: 'unsaved_steps',
+        message: '浏览器里还有没保存的操作：这条测完了就先断言再 case.submit 保存；不打算保存就先 ["restart"] 清掉，然后再调 report.build。',
+        ...(unsavedStatus ? { step_status: unsavedStatus } : {}),
+      };
+    }
+    // Only the login case (or zero cases) saved: ask once whatever the reason says; the second call goes through and the report says so.
+    if (isDshHost && body.verify !== false && !draftBlocked && businessCaseCount(projectId) === 0 && !_zeroBounced.has(bounceKey)) {
+      _zeroBounced.add(bounceKey);
+      const hasAnySaved = savedCases(projectId).length > 0;
+      const untested = projectPageGaps(projectId, resolveBoundTaskSession(hostSessionId, taskSessionId, draftSession || '', projectId), fallbackDraft?.last_url || '').slice(0, 3);
+      const zeroStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession);
+      return {
+        ok: false,
+        project_id: projectId,
+        status: 'no_business_cases',
+        untested_controls: untested,
+        message: (hasAnySaved ? '目前只保存了登录用例，' : '目前') + '还没有任何业务功能用例：进入要测的页面，先保存「进入XX页」，再按页面功能逐条测试并 case.submit，测完再调 report.build。'
+          + (untested.length ? `页面上没用过的功能：${pageGapText(untested)}。` : '')
+          + '确实只需要登录用例时再调一次 report.build（第二次不再拦截）。',
+        ...(zeroStatus ? { step_status: zeroStatus } : {}),
+      };
+    }
     // Ask once for the missing operations; the second call always goes through so the model can never loop here.
     if (isDshHost && body.verify !== false && !coverageReason && (gapsBefore.length || pagesBefore.length || scopeOpen) && !_crudBounced.has(bounceKey)) {
       _crudBounced.add(bounceKey);
@@ -3376,7 +3941,8 @@ function registerDeletionRoutes(app) {
       ...(leftovers.some((item) => item.candidate_status === 'blocked') ? ['cases_blocked：有用例受阻未能验真，详见测试报告'] : []),
       ...(!verification?.timed_out && leftovers.some((item) => item.candidate_status === 'pending') ? ['cases_not_verified：有用例尚未验真'] : []),
       ...(scopeLeft && !coverageReason ? [`scope_remaining：清单还有 ${scopeLeft} 条没测（${scopeAfter.remaining.map(scopeLine).join('；')}${scopeLeft > scopeAfter.remaining.length ? ' 等' : ''}）`] : []),
-      ...(crudAfter.gaps.length && !coverageReason && !scopeAfter ? [`crud_gaps：${crudAfter.gaps.map((row) => `${row.module} 未测 ${row.missing.join('、')}`).join('；')}`] : []),
+      ...(projects.cases(projectId).length + leftovers.length > 0 && businessCaseCount(projectId) === 0 ? ['no_business_cases：只保存了登录用例'] : []),
+      ...(crudAfter.gaps.length && !coverageReason && !scopeAfter && crudApplies(projectId, activePage) ? [`crud_gaps：${crudAfter.gaps.map((row) => `${row.module} 未测 ${row.missing.join('、')}`).join('；')}`] : []),
       ...(sessionBlocker ? [`environment_blocker：${String(sessionBlocker.reason || sessionBlocker.category || '')}`] : []),
       ...(report.status !== 'ready' ? ['report_not_ready：报告文件未生成'] : []),
     ];
