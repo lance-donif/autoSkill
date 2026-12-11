@@ -1,46 +1,9 @@
 {
-  "tag": "v3.4.2",
-  "source_commit": "8da5f9d0bb4bd53e9819795cbc23ba44702793c7",
-  "status": "published",
-  "run_id": "48746413040",
-  "recorded_at": "2026-12-11T08:40:55.665Z",
-  "run_url": "https://github.com/lance-donif/autoSkill/actions/runs/48746413040",
-  "bytes": 258384033,
-  "sha256": "0054b77e5a2c009ab4d5c818444bb424bc984ff5ef77dd0f540c56b55da05b14",
-  "release_url": "https://github.com/lance-donif/autoSkill/releases/tag/v3.4.2",
-  "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.2/autoSkill-Windows-x64-Offline.zip",
-  "asset_id": 864495695,
-  "verification": {
-    "mode": "native-offline-smoke",
-    "functional_tests_run": true,
-    "zip_crc_ok": true,
-    "uploaded_digest_verified": true
-  },
-  "packages": [
-    {
-      "target": "windows-x64",
-      "file": "autoSkill-Windows-x64-Offline.zip",
-      "bytes": 258384033,
-      "sha256": "0054b77e5a2c009ab4d5c818444bb424bc984ff5ef77dd0f540c56b55da05b14",
-      "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.2/autoSkill-Windows-x64-Offline.zip",
-      "asset_id": 864495695
-    },
-    {
-      "target": "linux-x64",
-      "file": "autoSkill-Linux-x64-Offline.zip",
-      "bytes": 254095585,
-      "sha256": "8b493b7fe95ea71d7cc264cebd3b5247369d531f7a7db5599b9dece97a72748c",
-      "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.2/autoSkill-Linux-x64-Offline.zip",
-      "asset_id": 864496269
-    },
-    {
-      "target": "linux-arm64",
-      "file": "autoSkill-Linux-arm64-Offline.zip",
-      "bytes": 257682623,
-      "sha256": "b2a6e6270d536eb145a1d074d9bcb337e049a3934e9c840a60b1a0a431dc05a0",
-      "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.2/autoSkill-Linux-arm64-Offline.zip",
-      "asset_id": 864496742
-    }
-  ],
-  "package_count": 3
+  "tag": "v3.4.3",
+  "source_commit": "47064be11a85b4a9429ca79d4fd457b9afb3abba",
+  "status": "running",
+  "stage": "building",
+  "run_id": "48751488934",
+  "run_url": "https://github.com/lance-donif/autoSkill/actions/runs/48751488934",
+  "recorded_at": "2026-12-11T09:10:30.620Z"
 }
