@@ -1,0 +1,901 @@
+[
+  {
+    "target": "windows-x64",
+    "autoskill": "3.4.2",
+    "node": "24.15.0",
+    "package_lock_sha256": "afe87d7b21b8a898a2be807074d3be03c8f98deb281cc5974fb78f41989d52f9",
+    "deps_lock_sha256": "5d0da4fea18940f752fa136c8afa4b1a2bfd9a0c0e0a6cd038cc7504c5f7361d",
+    "chrome_for_testing": "157.0.8103.78",
+    "agent_browser": "0.43.0",
+    "packages": [
+      {
+        "name": "@koromix/koffi-win32-x64",
+        "version": "3.4.0",
+        "file": "@koromix__koffi-win32-x64.tgz",
+        "sha256": "e3a953d973ae86244bcca03d3826af9d9b18164af1dcc7004cca0c32d66d6ac8"
+      },
+      {
+        "name": "@protobufjs/aspromise",
+        "version": "1.1.2",
+        "file": "@protobufjs__aspromise.tgz",
+        "sha256": "0041878b8209f2fa4bcc5e0666355ebc96ff97f360c3054ffe83dbb78ee1c119"
+      },
+      {
+        "name": "@protobufjs/base64",
+        "version": "1.1.2",
+        "file": "@protobufjs__base64.tgz",
+        "sha256": "d67e6ee6e1445512478cdfc34c12144f579bdd9f06529eef3ef8d88f84031a6a"
+      },
+      {
+        "name": "@protobufjs/codegen",
+        "version": "2.0.5",
+        "file": "@protobufjs__codegen.tgz",
+        "sha256": "20bafed1221bcba23a2450a841998edaef9a56bc2101d6e38c2117dd58a13a01"
+      },
+      {
+        "name": "@protobufjs/eventemitter",
+        "version": "1.1.1",
+        "file": "@protobufjs__eventemitter.tgz",
+        "sha256": "5536b98cb7062e771c1dadd1828e352ebe40034f1480836f21c776ec372a797c"
+      },
+      {
+        "name": "@protobufjs/fetch",
+        "version": "1.1.1",
+        "file": "@protobufjs__fetch.tgz",
+        "sha256": "54481d9c62debce1c38b0239f2358eeb3b73f7bb1ba3105bd6123fd81b8b7268"
+      },
+      {
+        "name": "@protobufjs/float",
+        "version": "1.0.2",
+        "file": "@protobufjs__float.tgz",
+        "sha256": "20b3d612d53281b754602d52a8e6a6e09032169d5399e515f6f5e8b7d3de712d"
+      },
+      {
+        "name": "@protobufjs/path",
+        "version": "1.1.2",
+        "file": "@protobufjs__path.tgz",
+        "sha256": "cc364ee910173c36d5734535a2bb53b8e7e86d2d219f27218158ab3f3dca328c"
+      },
+      {
+        "name": "@protobufjs/pool",
+        "version": "1.1.0",
+        "file": "@protobufjs__pool.tgz",
+        "sha256": "f721dbd27282d2c7d1c2bf1ae9f7a03cc3ef9cf882fe469a32c14d1dae732703"
+      },
+      {
+        "name": "@protobufjs/utf8",
+        "version": "1.1.2",
+        "file": "@protobufjs__utf8.tgz",
+        "sha256": "512bce48e5bb53d4351a415be21c6430e33103ecca831439e7e6cfb7aa3fca7d"
+      },
+      {
+        "name": "@types/node",
+        "version": "26.6.11",
+        "file": "@types__node.tgz",
+        "sha256": "b845405ef37a1f40a7eec48ad379c7f4dab16c3afa053545b741e2d59cd6ddf8"
+      },
+      {
+        "name": "ajv",
+        "version": "8.20.0",
+        "file": "ajv.tgz",
+        "sha256": "b2f0b3a893bbb8cc5efb6814f08b1499e19e31d5dd73683f5893382f48f6e7b3"
+      },
+      {
+        "name": "argparse",
+        "version": "2.0.1",
+        "file": "argparse.tgz",
+        "sha256": "27903847fc8215e6fc5a33e81490f7baba66403f8aade33771b988cca097728c"
+      },
+      {
+        "name": "fast-deep-equal",
+        "version": "3.1.3",
+        "file": "fast-deep-equal.tgz",
+        "sha256": "b019a0980f27638dc3f85836b0e478f188e00d7a6e5852c0819fa86f56e47b8f"
+      },
+      {
+        "name": "fast-uri",
+        "version": "3.1.9",
+        "file": "fast-uri.tgz",
+        "sha256": "4f5a67f7b61110aae7b3ad38e806627f5712f4c150bd38eb804a562e69a9ee5e"
+      },
+      {
+        "name": "flatbuffers",
+        "version": "25.9.23",
+        "file": "flatbuffers.tgz",
+        "sha256": "484129ef89da43decec3d004810863a70fad9b2aa6df6246602e58d9ba207d26"
+      },
+      {
+        "name": "guid-typescript",
+        "version": "1.0.9",
+        "file": "guid-typescript.tgz",
+        "sha256": "29775e81a4855bc391f853e9285508a465ee50da0ccb562559ae09412a3ababc"
+      },
+      {
+        "name": "jpeg-js",
+        "version": "0.4.4",
+        "file": "jpeg-js.tgz",
+        "sha256": "269f988267bc71efe58baf97e8b2da064b5bbbbb8b0eab11e2149049935e1160"
+      },
+      {
+        "name": "json-schema-traverse",
+        "version": "1.0.0",
+        "file": "json-schema-traverse.tgz",
+        "sha256": "023222622df29fc274bde5d3590e47aa1d4a8e3c1d6e2aba029948ed79799b21"
+      },
+      {
+        "name": "koffi",
+        "version": "3.4.0",
+        "file": "koffi.tgz",
+        "sha256": "89148fc3a95ee106d29aae20cdb3b5575338f1812015d85d356ab353748db728"
+      },
+      {
+        "name": "long",
+        "version": "5.3.2",
+        "file": "long.tgz",
+        "sha256": "68033e466773df7d52c9e59341bb729d83716cd920c56460395724456d646b26"
+      },
+      {
+        "name": "onnxruntime-common",
+        "version": "1.31.1",
+        "file": "onnxruntime-common.tgz",
+        "sha256": "967acac0c2a22122461e526aeda07305da7289d94f276920d8a6919483f07bfc"
+      },
+      {
+        "name": "onnxruntime-web",
+        "version": "1.31.1",
+        "file": "onnxruntime-web.tgz",
+        "sha256": "bdccdb9fbb9ab537247c0c734e9b1d2b1b338b4f2a09faa58f0dc1cfa27c312c"
+      },
+      {
+        "name": "platform",
+        "version": "1.3.6",
+        "file": "platform.tgz",
+        "sha256": "b40fbd3dd0cb7a7e1a1204a56ea08bd2b3c89d6487b2969915a4176c1b2ad7df"
+      },
+      {
+        "name": "playwright-core",
+        "version": "1.65.2",
+        "file": "playwright-core.tgz",
+        "sha256": "7430e43aaff66666975cef27e2268c670d79ad35da50215e654d9cb7be53643e"
+      },
+      {
+        "name": "pngjs",
+        "version": "7.0.0",
+        "file": "pngjs.tgz",
+        "sha256": "c4b71873d48a692dd5eeb1dcb62185c7aafe40f2180c7cc7f30ec71e89a080be"
+      },
+      {
+        "name": "protobufjs",
+        "version": "7.6.6",
+        "file": "protobufjs.tgz",
+        "sha256": "df0241b3046b505d27396da6eef107f14dffb108f77aa89cfd9611a928eb6dfe"
+      },
+      {
+        "name": "require-from-string",
+        "version": "2.0.2",
+        "file": "require-from-string.tgz",
+        "sha256": "cb694a4965908f7775a0c757f00cf4e624d193cd71d77988fbcca0f597b88d82"
+      },
+      {
+        "name": "tldts",
+        "version": "7.6.4",
+        "file": "tldts.tgz",
+        "sha256": "238277d11177dc599bf8e4e12fc2f266a6613ac1956c042590e22ae9ab8a507f"
+      },
+      {
+        "name": "tldts-core",
+        "version": "7.6.4",
+        "file": "tldts-core.tgz",
+        "sha256": "65b36e2a76189c163e44f81ca662ec77ee06e3252d8620b38a9a809691de98f5"
+      },
+      {
+        "name": "tough-cookie",
+        "version": "6.1.0",
+        "file": "tough-cookie.tgz",
+        "sha256": "e1e5627d3651f97ba6e760bf4628cb0736ad1a2fed3e371fa3b6e2af5b850676"
+      },
+      {
+        "name": "undici",
+        "version": "8.14.1",
+        "file": "undici.tgz",
+        "sha256": "9819815615cee4bb63cdab40ae6cc46b5956970c001ba6b27670338de42c1979"
+      },
+      {
+        "name": "undici-types",
+        "version": "8.9.0",
+        "file": "undici-types.tgz",
+        "sha256": "3a587851ccbf1021b20eac8a38eb819d7e2a1ab77aa477cb24cae5473a3e78c6"
+      }
+    ],
+    "sources": {
+      "node": {
+        "file": "node.zip",
+        "url": "https://nodejs.org/dist/v24.15.0/node-v24.15.0-win-x64.zip",
+        "bytes": 36465163,
+        "sha256": "cc5149eabd53779ce1e7bdc5401643622d0c7e6800ade18928a767e940bb0e62",
+        "version": "24.15.0",
+        "archive": "node-v24.15.0-win-x64.zip"
+      },
+      "chrome": {
+        "file": "chrome.zip",
+        "url": "https://storage.googleapis.com/chrome-for-testing-public/157.0.8103.78/win64/chrome-win64.zip",
+        "bytes": 209854321,
+        "sha256": "5f6ec40206407112702e163bf694d07f9fdc8ccbd346c70ce61fa62f716493f9"
+      },
+      "agent_browser": {
+        "file": "agent-browser.tgz",
+        "url": "https://registry.npmjs.org/agent-browser/-/agent-browser-0.43.0.tgz",
+        "bytes": 107190,
+        "sha256": "e45d3b95c112da0858f8a7c836d55dbc0b7858fac47df1509d740adff65e0abb"
+      },
+      "agent_browser_native": {
+        "file": "agent-browser-native.tgz",
+        "url": "https://registry.npmjs.org/@agent-browser/cli-win32-x64-msvc/-/cli-win32-x64-msvc-0.43.0.tgz",
+        "bytes": 8716963,
+        "sha256": "6a5a02516281d619d05534d8817989481c405d8c242ea94029737ed1c703e5b3"
+      }
+    },
+    "network_install": false,
+    "telemetry": false,
+    "auto_update": false,
+    "runtime_files": 84,
+    "file": "autoSkill-Windows-x64-Offline.zip",
+    "bytes": 258384033,
+    "sha256": "0054b77e5a2c009ab4d5c818444bb424bc984ff5ef77dd0f540c56b55da05b14",
+    "ui_files": {
+      "autoskill/app/ui/css/base.css": "ea87583b1d9c2343d7b3eef1e61c31fd3ceeecbbb413262ea7eb254e22902269",
+      "autoskill/app/ui/css/components.css": "9450b443390bc5023f796539785eed986e13d709a672485383fc6baa051d4148",
+      "autoskill/app/ui/css/load-dashboard.css": "56789e53874c98a70ea0ade8dcdb86e74a1ccf95b05a888866ae885da7d84bcd",
+      "autoskill/app/ui/css/tokens.css": "130baddb2bdd4829a3739c1b17457101a18f6dfc09e742fd8e475b6daccc4e08",
+      "autoskill/app/ui/css/views.css": "7d74e6cc0f43b0ace19a00bfa7b9ff4b4afff9a4556013c3a78a5fe4a875ff07",
+      "autoskill/app/ui/index.html": "336617648a8fc0caeab953373c2ef1363eadc2aa57aea9e8103588f4ea1fee97",
+      "autoskill/app/ui/js/case-api-editor.js": "a7eb83744f9c21d324f7652f654b20b0619be9e32eda4e9f524bf78d9ea8f779",
+      "autoskill/app/ui/js/case-editor.js": "9ae9f11a7b87777972a502fa1aae851b2928228f8deee60eecb5670ef39b5301",
+      "autoskill/app/ui/js/case-ui-editor.js": "fc7951a108b4b162b0edaeb430cea62b6907cc9de145b405a98f0a1efd7d42e7",
+      "autoskill/app/ui/js/charts.js": "a21f589e7fe5502ea4a2e04b99d92c0f1ae473e3244a40028ee1f83b2590accf",
+      "autoskill/app/ui/js/core.js": "03c02e98bf2c5d46f36f6d45fb9210afa71e33b92e6f16b2213cd2606bfa4f8a",
+      "autoskill/app/ui/js/editor-fields.js": "8653cf18f0478859889f2adefc02f7be6de394be52ca4083969367742d7f5796",
+      "autoskill/app/ui/js/folders.js": "49ddb41ab21fc7f9d8277a5d9005adc368ff524ebca295586c15ef0707822e21",
+      "autoskill/app/ui/js/locator-editor.js": "06abf33f29b9c121f3a744eb61f608d549b5926ea34477cb0d59248d3fb28a12",
+      "autoskill/app/ui/js/main.js": "4f40b63df55c9638ba796b7145b7f26c47558601f51bcf5e7714eccecd9fb1db",
+      "autoskill/app/ui/js/navigation.js": "31161079434580fdae56d1e2e44c0da93797272cc2d50c367d20ea6ae2b2a9c3",
+      "autoskill/app/ui/js/pages/cases.js": "960a2dcdfb0b23659c4b5153255d1d29af7e385c0f80574cfdca881b89ef6219",
+      "autoskill/app/ui/js/pages/dashboard.js": "015ef53205f75d2fa6fc253d21ef0d31b7faa03e010c651de0886b0508b9cd78",
+      "autoskill/app/ui/js/pages/data.js": "cb15a7e7fd18ad2f3bdfbafff6b98aab2636177b765a27658b3a30fdb5d15e81",
+      "autoskill/app/ui/js/pages/diagnostics.js": "daacc21ade3a0358f8bc25db9924c235f5288a0abddb1bf38823701d1b46fdd6",
+      "autoskill/app/ui/js/pages/knowledge-panel.js": "e9f2c7676507a001152d6b04fe80b27a6171089124eecb24d73e425e2319ce9b",
+      "autoskill/app/ui/js/pages/load-dashboard.js": "39ffcccbb8110d30fb6030054c40419ffd84d3cf80f3ea53e9c0c49f52427243",
+      "autoskill/app/ui/js/pages/load-tests.js": "efc4e241f1ca2e99aef910c82a77445aba5134200793664988aef074a48e1a7e",
+      "autoskill/app/ui/js/pages/project-materials.js": "28f5db4c1e308784292759f9e8a3566429a7388835371b095b485b49206a816c",
+      "autoskill/app/ui/js/pages/report-controls.js": "b0c3acdc65f973de6ffac9f3129077ff54c0802c727362a66dbfe32e93b96d44",
+      "autoskill/app/ui/js/pages/run-actions.js": "51f038b1cb22f1cf0fcc57f862e01322c3c8c91b84f8367c48dc80fab973fb3d",
+      "autoskill/app/ui/js/pages/run-export.js": "2f90c6df604b50b46035085be38574fb3a5d492f6e8644e5c2ac9d7ed7427297",
+      "autoskill/app/ui/js/pages/runs.js": "5e107596b7b386117f6f98ffbfe849d66fdcb11b2fae741de3ea81bda8561c7f",
+      "autoskill/app/ui/js/pages/schedules.js": "833f63229817185b39729323e0ff1908493480ddf44f0419184aec815c3cab16",
+      "autoskill/app/ui/js/preferences.js": "8e3371558a9f2655e5c85c0cba97b83e3d07127b0d3aa395c1a82eb59f20e2b2",
+      "autoskill/app/ui/js/project-settings.js": "88ed066454d9b2a140944fc3f218b9422081e3dce2fe6200ece09c7ec213438e",
+      "autoskill/app/ui/js/run-launcher.js": "e86b40f25db5b46df9e822b58096724ce82660061ecb9d351c17cda1e869a775",
+      "autoskill/app/ui/js/shell.js": "fffb26eac5af3711344d63cc6e536e7d49e097c60004d2ff3a414ff5a39c7f51",
+      "autoskill/app/ui/js/start-operation.js": "b83a1ec5610ead75d906fc5bea220185431d9c8d4cd157066baa8890508c2c71",
+      "autoskill/app/ui/js/status-view.js": "80572a86ec8437c59979e37a0c8050d0879f75b02bb5bacd21c12858ae44a19d",
+      "autoskill/app/ui/js/sync-conflict-drawer.js": "8d96d2063cdc8e5ae525f4f5e4506fcdf281afbc725396c2f9e6eb9c8a34028f",
+      "autoskill/app/ui/js/ui-components.js": "d0b380733f784d5e2cc295fadafd6d1f3524cdd06aa20ad1f80fa6d67b7a0499",
+      "autoskill/app/ui/js/ui.js": "174893c52035c6e7a8892d72de1b8193f293c4de9499ade11b9e83ccdf8562c1",
+      "autoskill/app/ui/js/value-editor.js": "e3476d2ffa522b66318645bce616dabcc5482b32b10f884121868b41453e2c33",
+      "autoskill/app/ui/js/workspace-events.js": "bbb8129880293eafc34aa8926ed28ae80f0a1cb0eec1e7f53edfd3ab5cf6957f",
+      "autoskill/app/ui/vendor/markdown-it-15.0.3.mjs": "94e1cf15a217869d53afe3e33623007fe3836a94c87c0658611cae09695b1088",
+      "autoskill/app/ui/vendor/markdown-it-LICENSE.txt": "ae29471fcac05fdc306b926f74653aef93962cae6d498e8cf796dd95bf98e0f7",
+      "autoskill/app/ui/vendor/preact-10.29.1.js": "f39a47842628769d2f11b72f257316b79078367a841e6d1ebf7d4e3392b66873",
+      "autoskill/app/ui/vendor/preact-LICENSE.txt": "1fe6958409c8c257a70c587a18b6f7f412b179b456630790d30b2ec9a8e4b7d4"
+    },
+    "verification": {
+      "mode": "native-offline-smoke",
+      "functional_tests_run": true,
+      "zip_crc_ok": true,
+      "ui_source_verified": true,
+      "runtime_files_verified": 84
+    }
+  },
+  {
+    "target": "linux-x64",
+    "autoskill": "3.4.2",
+    "node": "24.15.0",
+    "package_lock_sha256": "afe87d7b21b8a898a2be807074d3be03c8f98deb281cc5974fb78f41989d52f9",
+    "deps_lock_sha256": "5d0da4fea18940f752fa136c8afa4b1a2bfd9a0c0e0a6cd038cc7504c5f7361d",
+    "chrome_for_testing": "157.0.8103.78",
+    "agent_browser": "0.43.0",
+    "packages": [
+      {
+        "name": "@koromix/koffi-linux-x64",
+        "version": "3.4.0",
+        "file": "@koromix__koffi-linux-x64.tgz",
+        "sha256": "f93a411e8275266980722e36f2f826364958839cfbaf2d0da19377f1e20c39d3"
+      },
+      {
+        "name": "@protobufjs/aspromise",
+        "version": "1.1.2",
+        "file": "@protobufjs__aspromise.tgz",
+        "sha256": "0041878b8209f2fa4bcc5e0666355ebc96ff97f360c3054ffe83dbb78ee1c119"
+      },
+      {
+        "name": "@protobufjs/base64",
+        "version": "1.1.2",
+        "file": "@protobufjs__base64.tgz",
+        "sha256": "d67e6ee6e1445512478cdfc34c12144f579bdd9f06529eef3ef8d88f84031a6a"
+      },
+      {
+        "name": "@protobufjs/codegen",
+        "version": "2.0.5",
+        "file": "@protobufjs__codegen.tgz",
+        "sha256": "20bafed1221bcba23a2450a841998edaef9a56bc2101d6e38c2117dd58a13a01"
+      },
+      {
+        "name": "@protobufjs/eventemitter",
+        "version": "1.1.1",
+        "file": "@protobufjs__eventemitter.tgz",
+        "sha256": "5536b98cb7062e771c1dadd1828e352ebe40034f1480836f21c776ec372a797c"
+      },
+      {
+        "name": "@protobufjs/fetch",
+        "version": "1.1.1",
+        "file": "@protobufjs__fetch.tgz",
+        "sha256": "54481d9c62debce1c38b0239f2358eeb3b73f7bb1ba3105bd6123fd81b8b7268"
+      },
+      {
+        "name": "@protobufjs/float",
+        "version": "1.0.2",
+        "file": "@protobufjs__float.tgz",
+        "sha256": "20b3d612d53281b754602d52a8e6a6e09032169d5399e515f6f5e8b7d3de712d"
+      },
+      {
+        "name": "@protobufjs/path",
+        "version": "1.1.2",
+        "file": "@protobufjs__path.tgz",
+        "sha256": "cc364ee910173c36d5734535a2bb53b8e7e86d2d219f27218158ab3f3dca328c"
+      },
+      {
+        "name": "@protobufjs/pool",
+        "version": "1.1.0",
+        "file": "@protobufjs__pool.tgz",
+        "sha256": "f721dbd27282d2c7d1c2bf1ae9f7a03cc3ef9cf882fe469a32c14d1dae732703"
+      },
+      {
+        "name": "@protobufjs/utf8",
+        "version": "1.1.2",
+        "file": "@protobufjs__utf8.tgz",
+        "sha256": "512bce48e5bb53d4351a415be21c6430e33103ecca831439e7e6cfb7aa3fca7d"
+      },
+      {
+        "name": "@types/node",
+        "version": "26.6.11",
+        "file": "@types__node.tgz",
+        "sha256": "b845405ef37a1f40a7eec48ad379c7f4dab16c3afa053545b741e2d59cd6ddf8"
+      },
+      {
+        "name": "ajv",
+        "version": "8.20.0",
+        "file": "ajv.tgz",
+        "sha256": "b2f0b3a893bbb8cc5efb6814f08b1499e19e31d5dd73683f5893382f48f6e7b3"
+      },
+      {
+        "name": "argparse",
+        "version": "2.0.1",
+        "file": "argparse.tgz",
+        "sha256": "27903847fc8215e6fc5a33e81490f7baba66403f8aade33771b988cca097728c"
+      },
+      {
+        "name": "fast-deep-equal",
+        "version": "3.1.3",
+        "file": "fast-deep-equal.tgz",
+        "sha256": "b019a0980f27638dc3f85836b0e478f188e00d7a6e5852c0819fa86f56e47b8f"
+      },
+      {
+        "name": "fast-uri",
+        "version": "3.1.9",
+        "file": "fast-uri.tgz",
+        "sha256": "4f5a67f7b61110aae7b3ad38e806627f5712f4c150bd38eb804a562e69a9ee5e"
+      },
+      {
+        "name": "flatbuffers",
+        "version": "25.9.23",
+        "file": "flatbuffers.tgz",
+        "sha256": "484129ef89da43decec3d004810863a70fad9b2aa6df6246602e58d9ba207d26"
+      },
+      {
+        "name": "guid-typescript",
+        "version": "1.0.9",
+        "file": "guid-typescript.tgz",
+        "sha256": "29775e81a4855bc391f853e9285508a465ee50da0ccb562559ae09412a3ababc"
+      },
+      {
+        "name": "jpeg-js",
+        "version": "0.4.4",
+        "file": "jpeg-js.tgz",
+        "sha256": "269f988267bc71efe58baf97e8b2da064b5bbbbb8b0eab11e2149049935e1160"
+      },
+      {
+        "name": "json-schema-traverse",
+        "version": "1.0.0",
+        "file": "json-schema-traverse.tgz",
+        "sha256": "023222622df29fc274bde5d3590e47aa1d4a8e3c1d6e2aba029948ed79799b21"
+      },
+      {
+        "name": "koffi",
+        "version": "3.4.0",
+        "file": "koffi.tgz",
+        "sha256": "89148fc3a95ee106d29aae20cdb3b5575338f1812015d85d356ab353748db728"
+      },
+      {
+        "name": "long",
+        "version": "5.3.2",
+        "file": "long.tgz",
+        "sha256": "68033e466773df7d52c9e59341bb729d83716cd920c56460395724456d646b26"
+      },
+      {
+        "name": "onnxruntime-common",
+        "version": "1.31.1",
+        "file": "onnxruntime-common.tgz",
+        "sha256": "967acac0c2a22122461e526aeda07305da7289d94f276920d8a6919483f07bfc"
+      },
+      {
+        "name": "onnxruntime-web",
+        "version": "1.31.1",
+        "file": "onnxruntime-web.tgz",
+        "sha256": "bdccdb9fbb9ab537247c0c734e9b1d2b1b338b4f2a09faa58f0dc1cfa27c312c"
+      },
+      {
+        "name": "platform",
+        "version": "1.3.6",
+        "file": "platform.tgz",
+        "sha256": "b40fbd3dd0cb7a7e1a1204a56ea08bd2b3c89d6487b2969915a4176c1b2ad7df"
+      },
+      {
+        "name": "playwright-core",
+        "version": "1.65.2",
+        "file": "playwright-core.tgz",
+        "sha256": "7430e43aaff66666975cef27e2268c670d79ad35da50215e654d9cb7be53643e"
+      },
+      {
+        "name": "pngjs",
+        "version": "7.0.0",
+        "file": "pngjs.tgz",
+        "sha256": "c4b71873d48a692dd5eeb1dcb62185c7aafe40f2180c7cc7f30ec71e89a080be"
+      },
+      {
+        "name": "protobufjs",
+        "version": "7.6.6",
+        "file": "protobufjs.tgz",
+        "sha256": "df0241b3046b505d27396da6eef107f14dffb108f77aa89cfd9611a928eb6dfe"
+      },
+      {
+        "name": "require-from-string",
+        "version": "2.0.2",
+        "file": "require-from-string.tgz",
+        "sha256": "cb694a4965908f7775a0c757f00cf4e624d193cd71d77988fbcca0f597b88d82"
+      },
+      {
+        "name": "tldts",
+        "version": "7.6.4",
+        "file": "tldts.tgz",
+        "sha256": "238277d11177dc599bf8e4e12fc2f266a6613ac1956c042590e22ae9ab8a507f"
+      },
+      {
+        "name": "tldts-core",
+        "version": "7.6.4",
+        "file": "tldts-core.tgz",
+        "sha256": "65b36e2a76189c163e44f81ca662ec77ee06e3252d8620b38a9a809691de98f5"
+      },
+      {
+        "name": "tough-cookie",
+        "version": "6.1.0",
+        "file": "tough-cookie.tgz",
+        "sha256": "e1e5627d3651f97ba6e760bf4628cb0736ad1a2fed3e371fa3b6e2af5b850676"
+      },
+      {
+        "name": "undici",
+        "version": "8.14.1",
+        "file": "undici.tgz",
+        "sha256": "9819815615cee4bb63cdab40ae6cc46b5956970c001ba6b27670338de42c1979"
+      },
+      {
+        "name": "undici-types",
+        "version": "8.9.0",
+        "file": "undici-types.tgz",
+        "sha256": "3a587851ccbf1021b20eac8a38eb819d7e2a1ab77aa477cb24cae5473a3e78c6"
+      }
+    ],
+    "sources": {
+      "node": {
+        "file": "node.tar.gz",
+        "url": "https://nodejs.org/dist/v24.15.0/node-v24.15.0-linux-x64.tar.gz",
+        "bytes": 56579517,
+        "sha256": "44836872d9aec49f1e6b52a9a922872db9a2b02d235a616a5681b6a85fec8d89",
+        "version": "24.15.0",
+        "archive": "node-v24.15.0-linux-x64.tar.gz"
+      },
+      "chrome": {
+        "file": "chrome.zip",
+        "url": "https://storage.googleapis.com/chrome-for-testing-public/157.0.8103.78/linux64/chrome-linux64.zip",
+        "bytes": 203266906,
+        "sha256": "9223832977a13db3646201b1341c1f9cf08afa3ceae92540116d7b0c062364fb"
+      },
+      "agent_browser": {
+        "file": "agent-browser.tgz",
+        "url": "https://registry.npmjs.org/agent-browser/-/agent-browser-0.43.0.tgz",
+        "bytes": 107190,
+        "sha256": "e45d3b95c112da0858f8a7c836d55dbc0b7858fac47df1509d740adff65e0abb"
+      },
+      "agent_browser_native": {
+        "file": "agent-browser-native.tgz",
+        "url": "https://registry.npmjs.org/@agent-browser/cli-linux-x64-gnu/-/cli-linux-x64-gnu-0.43.0.tgz",
+        "bytes": 8815814,
+        "sha256": "aa00b14ee8294edfeb1bc01bc6418cf4b7e50d75b046a9ab497c10384207383f"
+      }
+    },
+    "network_install": false,
+    "telemetry": false,
+    "auto_update": false,
+    "runtime_files": 89,
+    "system_dependencies_bundled": false,
+    "glibc_minimum_runtime": "2.28",
+    "uos_hardware_verified": false,
+    "browser_compatibility": "Chrome requires system shared libraries; older UOS may need its own Chromium",
+    "file": "autoSkill-Linux-x64-Offline.zip",
+    "bytes": 254095585,
+    "sha256": "8b493b7fe95ea71d7cc264cebd3b5247369d531f7a7db5599b9dece97a72748c",
+    "ui_files": {
+      "autoskill/app/ui/css/base.css": "ea87583b1d9c2343d7b3eef1e61c31fd3ceeecbbb413262ea7eb254e22902269",
+      "autoskill/app/ui/css/components.css": "9450b443390bc5023f796539785eed986e13d709a672485383fc6baa051d4148",
+      "autoskill/app/ui/css/load-dashboard.css": "56789e53874c98a70ea0ade8dcdb86e74a1ccf95b05a888866ae885da7d84bcd",
+      "autoskill/app/ui/css/tokens.css": "130baddb2bdd4829a3739c1b17457101a18f6dfc09e742fd8e475b6daccc4e08",
+      "autoskill/app/ui/css/views.css": "7d74e6cc0f43b0ace19a00bfa7b9ff4b4afff9a4556013c3a78a5fe4a875ff07",
+      "autoskill/app/ui/index.html": "336617648a8fc0caeab953373c2ef1363eadc2aa57aea9e8103588f4ea1fee97",
+      "autoskill/app/ui/js/case-api-editor.js": "a7eb83744f9c21d324f7652f654b20b0619be9e32eda4e9f524bf78d9ea8f779",
+      "autoskill/app/ui/js/case-editor.js": "9ae9f11a7b87777972a502fa1aae851b2928228f8deee60eecb5670ef39b5301",
+      "autoskill/app/ui/js/case-ui-editor.js": "fc7951a108b4b162b0edaeb430cea62b6907cc9de145b405a98f0a1efd7d42e7",
+      "autoskill/app/ui/js/charts.js": "a21f589e7fe5502ea4a2e04b99d92c0f1ae473e3244a40028ee1f83b2590accf",
+      "autoskill/app/ui/js/core.js": "03c02e98bf2c5d46f36f6d45fb9210afa71e33b92e6f16b2213cd2606bfa4f8a",
+      "autoskill/app/ui/js/editor-fields.js": "8653cf18f0478859889f2adefc02f7be6de394be52ca4083969367742d7f5796",
+      "autoskill/app/ui/js/folders.js": "49ddb41ab21fc7f9d8277a5d9005adc368ff524ebca295586c15ef0707822e21",
+      "autoskill/app/ui/js/locator-editor.js": "06abf33f29b9c121f3a744eb61f608d549b5926ea34477cb0d59248d3fb28a12",
+      "autoskill/app/ui/js/main.js": "4f40b63df55c9638ba796b7145b7f26c47558601f51bcf5e7714eccecd9fb1db",
+      "autoskill/app/ui/js/navigation.js": "31161079434580fdae56d1e2e44c0da93797272cc2d50c367d20ea6ae2b2a9c3",
+      "autoskill/app/ui/js/pages/cases.js": "960a2dcdfb0b23659c4b5153255d1d29af7e385c0f80574cfdca881b89ef6219",
+      "autoskill/app/ui/js/pages/dashboard.js": "015ef53205f75d2fa6fc253d21ef0d31b7faa03e010c651de0886b0508b9cd78",
+      "autoskill/app/ui/js/pages/data.js": "cb15a7e7fd18ad2f3bdfbafff6b98aab2636177b765a27658b3a30fdb5d15e81",
+      "autoskill/app/ui/js/pages/diagnostics.js": "daacc21ade3a0358f8bc25db9924c235f5288a0abddb1bf38823701d1b46fdd6",
+      "autoskill/app/ui/js/pages/knowledge-panel.js": "e9f2c7676507a001152d6b04fe80b27a6171089124eecb24d73e425e2319ce9b",
+      "autoskill/app/ui/js/pages/load-dashboard.js": "39ffcccbb8110d30fb6030054c40419ffd84d3cf80f3ea53e9c0c49f52427243",
+      "autoskill/app/ui/js/pages/load-tests.js": "efc4e241f1ca2e99aef910c82a77445aba5134200793664988aef074a48e1a7e",
+      "autoskill/app/ui/js/pages/project-materials.js": "28f5db4c1e308784292759f9e8a3566429a7388835371b095b485b49206a816c",
+      "autoskill/app/ui/js/pages/report-controls.js": "b0c3acdc65f973de6ffac9f3129077ff54c0802c727362a66dbfe32e93b96d44",
+      "autoskill/app/ui/js/pages/run-actions.js": "51f038b1cb22f1cf0fcc57f862e01322c3c8c91b84f8367c48dc80fab973fb3d",
+      "autoskill/app/ui/js/pages/run-export.js": "2f90c6df604b50b46035085be38574fb3a5d492f6e8644e5c2ac9d7ed7427297",
+      "autoskill/app/ui/js/pages/runs.js": "5e107596b7b386117f6f98ffbfe849d66fdcb11b2fae741de3ea81bda8561c7f",
+      "autoskill/app/ui/js/pages/schedules.js": "833f63229817185b39729323e0ff1908493480ddf44f0419184aec815c3cab16",
+      "autoskill/app/ui/js/preferences.js": "8e3371558a9f2655e5c85c0cba97b83e3d07127b0d3aa395c1a82eb59f20e2b2",
+      "autoskill/app/ui/js/project-settings.js": "88ed066454d9b2a140944fc3f218b9422081e3dce2fe6200ece09c7ec213438e",
+      "autoskill/app/ui/js/run-launcher.js": "e86b40f25db5b46df9e822b58096724ce82660061ecb9d351c17cda1e869a775",
+      "autoskill/app/ui/js/shell.js": "fffb26eac5af3711344d63cc6e536e7d49e097c60004d2ff3a414ff5a39c7f51",
+      "autoskill/app/ui/js/start-operation.js": "b83a1ec5610ead75d906fc5bea220185431d9c8d4cd157066baa8890508c2c71",
+      "autoskill/app/ui/js/status-view.js": "80572a86ec8437c59979e37a0c8050d0879f75b02bb5bacd21c12858ae44a19d",
+      "autoskill/app/ui/js/sync-conflict-drawer.js": "8d96d2063cdc8e5ae525f4f5e4506fcdf281afbc725396c2f9e6eb9c8a34028f",
+      "autoskill/app/ui/js/ui-components.js": "d0b380733f784d5e2cc295fadafd6d1f3524cdd06aa20ad1f80fa6d67b7a0499",
+      "autoskill/app/ui/js/ui.js": "174893c52035c6e7a8892d72de1b8193f293c4de9499ade11b9e83ccdf8562c1",
+      "autoskill/app/ui/js/value-editor.js": "e3476d2ffa522b66318645bce616dabcc5482b32b10f884121868b41453e2c33",
+      "autoskill/app/ui/js/workspace-events.js": "bbb8129880293eafc34aa8926ed28ae80f0a1cb0eec1e7f53edfd3ab5cf6957f",
+      "autoskill/app/ui/vendor/markdown-it-15.0.3.mjs": "94e1cf15a217869d53afe3e33623007fe3836a94c87c0658611cae09695b1088",
+      "autoskill/app/ui/vendor/markdown-it-LICENSE.txt": "ae29471fcac05fdc306b926f74653aef93962cae6d498e8cf796dd95bf98e0f7",
+      "autoskill/app/ui/vendor/preact-10.29.1.js": "f39a47842628769d2f11b72f257316b79078367a841e6d1ebf7d4e3392b66873",
+      "autoskill/app/ui/vendor/preact-LICENSE.txt": "1fe6958409c8c257a70c587a18b6f7f412b179b456630790d30b2ec9a8e4b7d4"
+    },
+    "verification": {
+      "mode": "native-offline-smoke",
+      "functional_tests_run": true,
+      "zip_crc_ok": true,
+      "ui_source_verified": true,
+      "runtime_files_verified": 89
+    }
+  },
+  {
+    "target": "linux-arm64",
+    "autoskill": "3.4.2",
+    "node": "24.15.0",
+    "package_lock_sha256": "afe87d7b21b8a898a2be807074d3be03c8f98deb281cc5974fb78f41989d52f9",
+    "deps_lock_sha256": "5d0da4fea18940f752fa136c8afa4b1a2bfd9a0c0e0a6cd038cc7504c5f7361d",
+    "chrome_for_testing": "157.0.8103.78",
+    "agent_browser": "0.43.0",
+    "packages": [
+      {
+        "name": "@koromix/koffi-linux-arm64",
+        "version": "3.4.0",
+        "file": "@koromix__koffi-linux-arm64.tgz",
+        "sha256": "a213b2c726bf1d5978cf1fe5cf6b60e338e737b26ba534d2d99f54ae7e94e64b"
+      },
+      {
+        "name": "@protobufjs/aspromise",
+        "version": "1.1.2",
+        "file": "@protobufjs__aspromise.tgz",
+        "sha256": "0041878b8209f2fa4bcc5e0666355ebc96ff97f360c3054ffe83dbb78ee1c119"
+      },
+      {
+        "name": "@protobufjs/base64",
+        "version": "1.1.2",
+        "file": "@protobufjs__base64.tgz",
+        "sha256": "d67e6ee6e1445512478cdfc34c12144f579bdd9f06529eef3ef8d88f84031a6a"
+      },
+      {
+        "name": "@protobufjs/codegen",
+        "version": "2.0.5",
+        "file": "@protobufjs__codegen.tgz",
+        "sha256": "20bafed1221bcba23a2450a841998edaef9a56bc2101d6e38c2117dd58a13a01"
+      },
+      {
+        "name": "@protobufjs/eventemitter",
+        "version": "1.1.1",
+        "file": "@protobufjs__eventemitter.tgz",
+        "sha256": "5536b98cb7062e771c1dadd1828e352ebe40034f1480836f21c776ec372a797c"
+      },
+      {
+        "name": "@protobufjs/fetch",
+        "version": "1.1.1",
+        "file": "@protobufjs__fetch.tgz",
+        "sha256": "54481d9c62debce1c38b0239f2358eeb3b73f7bb1ba3105bd6123fd81b8b7268"
+      },
+      {
+        "name": "@protobufjs/float",
+        "version": "1.0.2",
+        "file": "@protobufjs__float.tgz",
+        "sha256": "20b3d612d53281b754602d52a8e6a6e09032169d5399e515f6f5e8b7d3de712d"
+      },
+      {
+        "name": "@protobufjs/path",
+        "version": "1.1.2",
+        "file": "@protobufjs__path.tgz",
+        "sha256": "cc364ee910173c36d5734535a2bb53b8e7e86d2d219f27218158ab3f3dca328c"
+      },
+      {
+        "name": "@protobufjs/pool",
+        "version": "1.1.0",
+        "file": "@protobufjs__pool.tgz",
+        "sha256": "f721dbd27282d2c7d1c2bf1ae9f7a03cc3ef9cf882fe469a32c14d1dae732703"
+      },
+      {
+        "name": "@protobufjs/utf8",
+        "version": "1.1.2",
+        "file": "@protobufjs__utf8.tgz",
+        "sha256": "512bce48e5bb53d4351a415be21c6430e33103ecca831439e7e6cfb7aa3fca7d"
+      },
+      {
+        "name": "@types/node",
+        "version": "26.6.11",
+        "file": "@types__node.tgz",
+        "sha256": "b845405ef37a1f40a7eec48ad379c7f4dab16c3afa053545b741e2d59cd6ddf8"
+      },
+      {
+        "name": "ajv",
+        "version": "8.20.0",
+        "file": "ajv.tgz",
+        "sha256": "b2f0b3a893bbb8cc5efb6814f08b1499e19e31d5dd73683f5893382f48f6e7b3"
+      },
+      {
+        "name": "argparse",
+        "version": "2.0.1",
+        "file": "argparse.tgz",
+        "sha256": "27903847fc8215e6fc5a33e81490f7baba66403f8aade33771b988cca097728c"
+      },
+      {
+        "name": "fast-deep-equal",
+        "version": "3.1.3",
+        "file": "fast-deep-equal.tgz",
+        "sha256": "b019a0980f27638dc3f85836b0e478f188e00d7a6e5852c0819fa86f56e47b8f"
+      },
+      {
+        "name": "fast-uri",
+        "version": "3.1.9",
+        "file": "fast-uri.tgz",
+        "sha256": "4f5a67f7b61110aae7b3ad38e806627f5712f4c150bd38eb804a562e69a9ee5e"
+      },
+      {
+        "name": "flatbuffers",
+        "version": "25.9.23",
+        "file": "flatbuffers.tgz",
+        "sha256": "484129ef89da43decec3d004810863a70fad9b2aa6df6246602e58d9ba207d26"
+      },
+      {
+        "name": "guid-typescript",
+        "version": "1.0.9",
+        "file": "guid-typescript.tgz",
+        "sha256": "29775e81a4855bc391f853e9285508a465ee50da0ccb562559ae09412a3ababc"
+      },
+      {
+        "name": "jpeg-js",
+        "version": "0.4.4",
+        "file": "jpeg-js.tgz",
+        "sha256": "269f988267bc71efe58baf97e8b2da064b5bbbbb8b0eab11e2149049935e1160"
+      },
+      {
+        "name": "json-schema-traverse",
+        "version": "1.0.0",
+        "file": "json-schema-traverse.tgz",
+        "sha256": "023222622df29fc274bde5d3590e47aa1d4a8e3c1d6e2aba029948ed79799b21"
+      },
+      {
+        "name": "koffi",
+        "version": "3.4.0",
+        "file": "koffi.tgz",
+        "sha256": "89148fc3a95ee106d29aae20cdb3b5575338f1812015d85d356ab353748db728"
+      },
+      {
+        "name": "long",
+        "version": "5.3.2",
+        "file": "long.tgz",
+        "sha256": "68033e466773df7d52c9e59341bb729d83716cd920c56460395724456d646b26"
+      },
+      {
+        "name": "onnxruntime-common",
+        "version": "1.31.1",
+        "file": "onnxruntime-common.tgz",
+        "sha256": "967acac0c2a22122461e526aeda07305da7289d94f276920d8a6919483f07bfc"
+      },
+      {
+        "name": "onnxruntime-web",
+        "version": "1.31.1",
+        "file": "onnxruntime-web.tgz",
+        "sha256": "bdccdb9fbb9ab537247c0c734e9b1d2b1b338b4f2a09faa58f0dc1cfa27c312c"
+      },
+      {
+        "name": "platform",
+        "version": "1.3.6",
+        "file": "platform.tgz",
+        "sha256": "b40fbd3dd0cb7a7e1a1204a56ea08bd2b3c89d6487b2969915a4176c1b2ad7df"
+      },
+      {
+        "name": "playwright-core",
+        "version": "1.65.2",
+        "file": "playwright-core.tgz",
+        "sha256": "7430e43aaff66666975cef27e2268c670d79ad35da50215e654d9cb7be53643e"
+      },
+      {
+        "name": "pngjs",
+        "version": "7.0.0",
+        "file": "pngjs.tgz",
+        "sha256": "c4b71873d48a692dd5eeb1dcb62185c7aafe40f2180c7cc7f30ec71e89a080be"
+      },
+      {
+        "name": "protobufjs",
+        "version": "7.6.6",
+        "file": "protobufjs.tgz",
+        "sha256": "df0241b3046b505d27396da6eef107f14dffb108f77aa89cfd9611a928eb6dfe"
+      },
+      {
+        "name": "require-from-string",
+        "version": "2.0.2",
+        "file": "require-from-string.tgz",
+        "sha256": "cb694a4965908f7775a0c757f00cf4e624d193cd71d77988fbcca0f597b88d82"
+      },
+      {
+        "name": "tldts",
+        "version": "7.6.4",
+        "file": "tldts.tgz",
+        "sha256": "238277d11177dc599bf8e4e12fc2f266a6613ac1956c042590e22ae9ab8a507f"
+      },
+      {
+        "name": "tldts-core",
+        "version": "7.6.4",
+        "file": "tldts-core.tgz",
+        "sha256": "65b36e2a76189c163e44f81ca662ec77ee06e3252d8620b38a9a809691de98f5"
+      },
+      {
+        "name": "tough-cookie",
+        "version": "6.1.0",
+        "file": "tough-cookie.tgz",
+        "sha256": "e1e5627d3651f97ba6e760bf4628cb0736ad1a2fed3e371fa3b6e2af5b850676"
+      },
+      {
+        "name": "undici",
+        "version": "8.14.1",
+        "file": "undici.tgz",
+        "sha256": "9819815615cee4bb63cdab40ae6cc46b5956970c001ba6b27670338de42c1979"
+      },
+      {
+        "name": "undici-types",
+        "version": "8.9.0",
+        "file": "undici-types.tgz",
+        "sha256": "3a587851ccbf1021b20eac8a38eb819d7e2a1ab77aa477cb24cae5473a3e78c6"
+      }
+    ],
+    "sources": {
+      "node": {
+        "file": "node.tar.gz",
+        "url": "https://nodejs.org/dist/v24.15.0/node-v24.15.0-linux-arm64.tar.gz",
+        "bytes": 56333323,
+        "sha256": "73afc234d558c24919875f51c2d1ea002a2ada4ea6f83601a383869fefa64eed",
+        "version": "24.15.0",
+        "archive": "node-v24.15.0-linux-arm64.tar.gz"
+      },
+      "chrome": {
+        "file": "chrome.zip",
+        "url": "https://storage.googleapis.com/chrome-for-testing-public/157.0.8103.78/linux-arm64/chrome-linux-arm64.zip",
+        "bytes": 203144198,
+        "sha256": "f354d666822a11d8fe99e923c44be77dd226fab2750c5b5947e6318818bf10f1"
+      },
+      "agent_browser": {
+        "file": "agent-browser.tgz",
+        "url": "https://registry.npmjs.org/agent-browser/-/agent-browser-0.43.0.tgz",
+        "bytes": 107190,
+        "sha256": "e45d3b95c112da0858f8a7c836d55dbc0b7858fac47df1509d740adff65e0abb"
+      },
+      "agent_browser_native": {
+        "file": "agent-browser-native.tgz",
+        "url": "https://registry.npmjs.org/@agent-browser/cli-linux-arm64-gnu/-/cli-linux-arm64-gnu-0.43.0.tgz",
+        "bytes": 8300261,
+        "sha256": "465823648aef4a94d20bc2ae91beffdef8f68d6750a795dddbc2d13928209435"
+      }
+    },
+    "network_install": false,
+    "telemetry": false,
+    "auto_update": false,
+    "runtime_files": 89,
+    "system_dependencies_bundled": false,
+    "glibc_minimum_runtime": "2.28",
+    "uos_hardware_verified": false,
+    "browser_compatibility": "Chrome requires system shared libraries; older UOS may need its own Chromium",
+    "file": "autoSkill-Linux-arm64-Offline.zip",
+    "bytes": 257682623,
+    "sha256": "b2a6e6270d536eb145a1d074d9bcb337e049a3934e9c840a60b1a0a431dc05a0",
+    "ui_files": {
+      "autoskill/app/ui/css/base.css": "ea87583b1d9c2343d7b3eef1e61c31fd3ceeecbbb413262ea7eb254e22902269",
+      "autoskill/app/ui/css/components.css": "9450b443390bc5023f796539785eed986e13d709a672485383fc6baa051d4148",
+      "autoskill/app/ui/css/load-dashboard.css": "56789e53874c98a70ea0ade8dcdb86e74a1ccf95b05a888866ae885da7d84bcd",
+      "autoskill/app/ui/css/tokens.css": "130baddb2bdd4829a3739c1b17457101a18f6dfc09e742fd8e475b6daccc4e08",
+      "autoskill/app/ui/css/views.css": "7d74e6cc0f43b0ace19a00bfa7b9ff4b4afff9a4556013c3a78a5fe4a875ff07",
+      "autoskill/app/ui/index.html": "336617648a8fc0caeab953373c2ef1363eadc2aa57aea9e8103588f4ea1fee97",
+      "autoskill/app/ui/js/case-api-editor.js": "a7eb83744f9c21d324f7652f654b20b0619be9e32eda4e9f524bf78d9ea8f779",
+      "autoskill/app/ui/js/case-editor.js": "9ae9f11a7b87777972a502fa1aae851b2928228f8deee60eecb5670ef39b5301",
+      "autoskill/app/ui/js/case-ui-editor.js": "fc7951a108b4b162b0edaeb430cea62b6907cc9de145b405a98f0a1efd7d42e7",
+      "autoskill/app/ui/js/charts.js": "a21f589e7fe5502ea4a2e04b99d92c0f1ae473e3244a40028ee1f83b2590accf",
+      "autoskill/app/ui/js/core.js": "03c02e98bf2c5d46f36f6d45fb9210afa71e33b92e6f16b2213cd2606bfa4f8a",
+      "autoskill/app/ui/js/editor-fields.js": "8653cf18f0478859889f2adefc02f7be6de394be52ca4083969367742d7f5796",
+      "autoskill/app/ui/js/folders.js": "49ddb41ab21fc7f9d8277a5d9005adc368ff524ebca295586c15ef0707822e21",
+      "autoskill/app/ui/js/locator-editor.js": "06abf33f29b9c121f3a744eb61f608d549b5926ea34477cb0d59248d3fb28a12",
+      "autoskill/app/ui/js/main.js": "4f40b63df55c9638ba796b7145b7f26c47558601f51bcf5e7714eccecd9fb1db",
+      "autoskill/app/ui/js/navigation.js": "31161079434580fdae56d1e2e44c0da93797272cc2d50c367d20ea6ae2b2a9c3",
+      "autoskill/app/ui/js/pages/cases.js": "960a2dcdfb0b23659c4b5153255d1d29af7e385c0f80574cfdca881b89ef6219",
+      "autoskill/app/ui/js/pages/dashboard.js": "015ef53205f75d2fa6fc253d21ef0d31b7faa03e010c651de0886b0508b9cd78",
+      "autoskill/app/ui/js/pages/data.js": "cb15a7e7fd18ad2f3bdfbafff6b98aab2636177b765a27658b3a30fdb5d15e81",
+      "autoskill/app/ui/js/pages/diagnostics.js": "daacc21ade3a0358f8bc25db9924c235f5288a0abddb1bf38823701d1b46fdd6",
+      "autoskill/app/ui/js/pages/knowledge-panel.js": "e9f2c7676507a001152d6b04fe80b27a6171089124eecb24d73e425e2319ce9b",
+      "autoskill/app/ui/js/pages/load-dashboard.js": "39ffcccbb8110d30fb6030054c40419ffd84d3cf80f3ea53e9c0c49f52427243",
+      "autoskill/app/ui/js/pages/load-tests.js": "efc4e241f1ca2e99aef910c82a77445aba5134200793664988aef074a48e1a7e",
+      "autoskill/app/ui/js/pages/project-materials.js": "28f5db4c1e308784292759f9e8a3566429a7388835371b095b485b49206a816c",
+      "autoskill/app/ui/js/pages/report-controls.js": "b0c3acdc65f973de6ffac9f3129077ff54c0802c727362a66dbfe32e93b96d44",
+      "autoskill/app/ui/js/pages/run-actions.js": "51f038b1cb22f1cf0fcc57f862e01322c3c8c91b84f8367c48dc80fab973fb3d",
+      "autoskill/app/ui/js/pages/run-export.js": "2f90c6df604b50b46035085be38574fb3a5d492f6e8644e5c2ac9d7ed7427297",
+      "autoskill/app/ui/js/pages/runs.js": "5e107596b7b386117f6f98ffbfe849d66fdcb11b2fae741de3ea81bda8561c7f",
+      "autoskill/app/ui/js/pages/schedules.js": "833f63229817185b39729323e0ff1908493480ddf44f0419184aec815c3cab16",
+      "autoskill/app/ui/js/preferences.js": "8e3371558a9f2655e5c85c0cba97b83e3d07127b0d3aa395c1a82eb59f20e2b2",
+      "autoskill/app/ui/js/project-settings.js": "88ed066454d9b2a140944fc3f218b9422081e3dce2fe6200ece09c7ec213438e",
+      "autoskill/app/ui/js/run-launcher.js": "e86b40f25db5b46df9e822b58096724ce82660061ecb9d351c17cda1e869a775",
+      "autoskill/app/ui/js/shell.js": "fffb26eac5af3711344d63cc6e536e7d49e097c60004d2ff3a414ff5a39c7f51",
+      "autoskill/app/ui/js/start-operation.js": "b83a1ec5610ead75d906fc5bea220185431d9c8d4cd157066baa8890508c2c71",
+      "autoskill/app/ui/js/status-view.js": "80572a86ec8437c59979e37a0c8050d0879f75b02bb5bacd21c12858ae44a19d",
+      "autoskill/app/ui/js/sync-conflict-drawer.js": "8d96d2063cdc8e5ae525f4f5e4506fcdf281afbc725396c2f9e6eb9c8a34028f",
+      "autoskill/app/ui/js/ui-components.js": "d0b380733f784d5e2cc295fadafd6d1f3524cdd06aa20ad1f80fa6d67b7a0499",
+      "autoskill/app/ui/js/ui.js": "174893c52035c6e7a8892d72de1b8193f293c4de9499ade11b9e83ccdf8562c1",
+      "autoskill/app/ui/js/value-editor.js": "e3476d2ffa522b66318645bce616dabcc5482b32b10f884121868b41453e2c33",
+      "autoskill/app/ui/js/workspace-events.js": "bbb8129880293eafc34aa8926ed28ae80f0a1cb0eec1e7f53edfd3ab5cf6957f",
+      "autoskill/app/ui/vendor/markdown-it-15.0.3.mjs": "94e1cf15a217869d53afe3e33623007fe3836a94c87c0658611cae09695b1088",
+      "autoskill/app/ui/vendor/markdown-it-LICENSE.txt": "ae29471fcac05fdc306b926f74653aef93962cae6d498e8cf796dd95bf98e0f7",
+      "autoskill/app/ui/vendor/preact-10.29.1.js": "f39a47842628769d2f11b72f257316b79078367a841e6d1ebf7d4e3392b66873",
+      "autoskill/app/ui/vendor/preact-LICENSE.txt": "1fe6958409c8c257a70c587a18b6f7f412b179b456630790d30b2ec9a8e4b7d4"
+    },
+    "verification": {
+      "mode": "native-offline-smoke",
+      "functional_tests_run": true,
+      "zip_crc_ok": true,
+      "ui_source_verified": true,
+      "runtime_files_verified": 89
+    }
+  }
+]
