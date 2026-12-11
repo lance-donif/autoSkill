@@ -6,6 +6,8 @@ __pycache__/
 node_modules/
 *.tgz
 *.har
+# local DeepSeek Harness source checkout
+/dsh/
 # bundled runtime: only in the offline package, never in git
 skills/autoskill/vendor/
 # machine-private data and anything a user records

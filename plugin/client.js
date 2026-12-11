@@ -408,9 +408,7 @@ window.__ModuleLoader__.load({ id: 'dsh-plugin-autoskill', factory: (require) =>
   }
 
   exports.inject = ['slots', 'layout'];
-  exports.apply = (ctx, config = {}) => {
-    const port = config.port ?? 8787;
-    if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Invalid autoSkill port');
+  exports.apply = (ctx) => {
     activationCount += 1;
     // Keep the public cache key stable during one activation, without clearing user storage.
     const loadId = Date.now().toString(36) + '-' + activationCount.toString(36) + '-' + Math.random().toString(36).slice(2);

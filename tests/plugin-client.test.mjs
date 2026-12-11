@@ -14,7 +14,7 @@ const context = (sessionId, extra = {}) => ({ version: 1, host_session_id: sessi
   bindings: { items: [{ id: 'binding-a', label: '原任务' }, { id: 'binding-b', label: '第二任务' }], page: {} },
   runs: { items: [], page: {} }, reports: [], ...extra });
 
-function harness(fetcher, hostOrigin = 'http://127.0.0.1:8788') {
+function harness(fetcher, hostOrigin = 'http://127.0.0.1:8788', config = { port: 8788 }) {
   let registration;
   const slots = [];
   const disposers = [];
@@ -55,7 +55,7 @@ function harness(fetcher, hostOrigin = 'http://127.0.0.1:8788') {
     } },
   };
   const plugin = registration.factory((name) => { assert.equal(name, 'react'); return React; });
-  plugin.apply(ctx, { port: 8788 });
+  plugin.apply(ctx, config);
   const taskCard = slots.find((entry) => entry.options.key === 'autoskill_task');
   const injected = (sessionId = 'session-a') => taskCard.options.inject(sessionId);
   return { slots, requests, notifications, panels, events, timers, taskCard, injected, dependencies: plugin.inject,
@@ -136,7 +136,7 @@ test('empty conversations show one activation status from their own latest succe
 });
 
 test('panels resolve the actual host runtime port before loading any iframe', async () => {
-  const app = harness(undefined, 'http://127.0.0.1:49667');
+  const app = harness(undefined, 'http://127.0.0.1:49667', { port: { get: () => undefined } });
   const props = app.injected();
   const panel = app.slots.find((entry) => entry.options.key === 'autoskill-dashboard');
   assert.equal(panel.component().tag, 'div');
