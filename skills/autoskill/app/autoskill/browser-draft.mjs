@@ -664,12 +664,12 @@ export function ensureBuiltins(session, create, { root = workspace() } = {}) {
   }, root);
 }
 
-// Append one staged case to the continuous data chain that later cases replay as their prerequisite stages.
-export function extendChain(session, stage, { root = workspace() } = {}) {
+// Keep the verified setup order, including navigation that was not yet part of the data chain.
+export function extendChain(session, stage, { prerequisites = null, root = workspace() } = {}) {
   if (!session || !isRecord(stage)) return [];
   return withNamedLock('browser-draft', safeSessionKey(session), () => {
     const current = readDraft(session, { root });
-    current.chain = [...current.chain, stage];
+    current.chain = [...(prerequisites ?? current.chain), stage];
     saveDraft(session, current, root);
     return current.chain;
   }, root);

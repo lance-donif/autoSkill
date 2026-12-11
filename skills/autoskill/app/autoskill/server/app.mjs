@@ -3556,6 +3556,7 @@ function registerDeletionRoutes(app) {
     }
     // Path reuse: a case that starts on the page (or matching sub-frame) a passed navigation case leads to replays that navigation first.
     let attachedPath = false;
+    let attachedPathStage = null;
     let attachedFrameKey = '';
     if (
       request.headers.get('x-autoskill-host') === 'dsh' && useDraft && draftSession && draft?.path && !body.plan
@@ -3569,11 +3570,19 @@ function registerDeletionRoutes(app) {
         const { case_id, revision, content_hash, automation } = draft.path;
         const pathStage = { case_id, revision, content_hash, automation };
         const chainStages = Array.isArray(payload.automation?.setup_cases) ? payload.automation.setup_cases : [];
+        // A retained chain already includes its original entry path. Never move that path ahead of a different chain.
+        const setup = [...chainStages];
+        for (const stage of [...(draft.path.prerequisites ?? []), pathStage]) {
+          if (!setup.some((prior) => prior.case_id === stage.case_id && prior.revision === stage.revision && prior.content_hash === stage.content_hash)) {
+            setup.push(structuredClone(stage));
+          }
+        }
         payload = {
           ...payload,
-          automation: { ...(isRecord(payload.automation) ? payload.automation : {}), setup_cases: [structuredClone(pathStage), ...chainStages] },
+          automation: { ...(isRecord(payload.automation) ? payload.automation : {}), setup_cases: setup },
         };
         attachedPath = true;
+        attachedPathStage = pathStage;
         attachedFrameKey = firstFrameKey;
       } else if (draft.path.via_frame && firstFrameKey && draft.path.frame_key && firstFrameKey !== draft.path.frame_key) {
         browserDraft.clearPath(draftSession);
@@ -3597,8 +3606,9 @@ function registerDeletionRoutes(app) {
       && String(payload.kind ?? 'ui').trim().toLowerCase() === 'ui' && !payload.preconditions
     ) {
       const stages = Array.isArray(payload.automation?.setup_cases) ? payload.automation.setup_cases : [];
-      const pathStage = attachedPath ? stages[0] : null;
-      payload = { ...payload, preconditions: directPreconditions(projectId, payload, pathStage ? stages.slice(1) : stages, pathStage) };
+      const dataStages = attachedPathStage ? stages.filter((stage) => stage.case_id !== attachedPathStage.case_id
+        || stage.revision !== attachedPathStage.revision || stage.content_hash !== attachedPathStage.content_hash) : stages;
+      payload = { ...payload, preconditions: directPreconditions(projectId, payload, dataStages, attachedPathStage) };
     }
 
     if (!Array.isArray(payload) && isRecord(payload) && String(payload.kind ?? 'ui').trim().toLowerCase() === 'ui' && !payload.as_login && !payload.no_login && hasStashedLogin) {
@@ -3701,14 +3711,16 @@ function registerDeletionRoutes(app) {
       const staged = stagedId ? candidatePublication.getCandidateCase(receipt.candidate_id, stagedId).case_obj : null;
       const stageAutomation = chainStageAutomation(staged, recordedFailure);
       const stageValid = Boolean(stageAutomation);
-      const chainLength = (draft?.chain?.length ?? 0) + 1;
+      // The flattened setup must be the one this exact case was submitted with, not the mutable live path.
+      const prerequisites = staged?.extensions?.automation?.setup_cases ?? [];
+      const chainLength = prerequisites.length + 1;
       if (!stageValid || staged.extensions?.crud?.ops?.includes('delete') || chainLength >= MAX_DATA_CHAIN_STAGES) {
         browserDraft.endChain(draftSession);
         receipt.data_chain = { ended: true, reason: !stageValid ? 'stage_not_replayable' : (chainLength >= MAX_DATA_CHAIN_STAGES ? 'max_stages' : 'data_deleted') };
       } else {
         browserDraft.extendChain(draftSession, {
           case_id: staged.id, revision: staged.revision, content_hash: executionInputs.contentHash(staged), automation: stageAutomation,
-        });
+        }, { prerequisites });
         receipt.data_chain = { ended: false, stages: chainLength };
       }
     }
@@ -3731,6 +3743,7 @@ function registerDeletionRoutes(app) {
         if (stageAutomation) {
           browserDraft.setPath(draftSession, {
             case_id: saved.id, revision: saved.revision, content_hash: executionInputs.contentHash(saved), automation: stageAutomation, route,
+            prerequisites: saved.extensions.automation.setup_cases ?? [],
             ...(viaFrame ? { via_frame: true, frame_key: frameKey } : {}),
           });
           receipt.path = { case_id: saved.id, route, ...(viaFrame && frameKey ? { frame_key: frameKey } : {}) };

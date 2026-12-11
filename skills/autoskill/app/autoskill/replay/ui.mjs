@@ -684,6 +684,7 @@ export async function runSetup(driver, stages, config, evidenceDir, screenshotNa
       content_hash: stage.content_hash,
       status: result.status,
       reason: result.reason,
+      steps: result.steps,
       assertions: result.assertions,
       screenshots: result.screenshots,
       duration_ms: result.duration_ms,
