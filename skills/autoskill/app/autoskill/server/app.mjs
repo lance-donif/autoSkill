@@ -2248,6 +2248,9 @@ function navigatesIntoFrame(actions, frameKey) {
 function replayedActions(payload) {
   const stages = Array.isArray(payload?.automation?.setup_cases) ? payload.automation.setup_cases : [];
   const out = [];
+  // The first setup flow opens its own page; preserve that navigation when flattening its actions.
+  const setupStart = stages[0]?.automation?.start_url;
+  if (setupStart && setupStart !== payload.start_url) out.push({ action: 'goto', url: setupStart });
   for (const flow of [...stages.map((stage) => stage?.automation?.actions), payload?.actions]) {
     const steps = (Array.isArray(flow) ? flow : []).filter((step) => isRecord(step) && !Object.hasOwn(step, 'assertion'));
     if (!steps.length) continue;
