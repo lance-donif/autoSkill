@@ -607,6 +607,8 @@ function resultHeading(row) {
     row.detail.reused ? h('span', { class: 'tag', style: 'margin-left:6px' }, '复用登录态') : null,
     row.detail.relogin ? h('span', { class: 'tag', style: 'margin-left:6px' }, '已自动重新登录') : null,
     row.detail.fallbacks ? h('span', { class: 'tag', style: 'margin-left:6px', title: '首选定位没有匹配，用了备选定位' }, '定位已降级') : null,
+    row.detail.healed?.length ? h('span', { class: 'tag', style: 'margin-left:6px',
+      title: row.detail.healed.map((item) => `第 ${item.step} 步「${item.name}」：${item.from} → ${item.to}`).join('\n') }, 'AI 自愈') : null,
     caseAccountTag(row),
     stateResults(row)),
   kindTag(row.kind), h('span', { class: 'sub num', style: 'min-width:72px;text-align:right' }, fmtDuration(row.duration_ms))];

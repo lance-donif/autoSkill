@@ -538,6 +538,8 @@ export function caseOutcome(row, detail, options = {}) {
     }
     return started ? 'fail' : 'not_run';
   }
+  // A login case that reused a still-valid saved session passed its probe; it is not a failure.
+  if (status === 'pass' && evidenceValid && d.reused === true) return 'pass';
   if (status !== 'pass' || !evidenceValid || (d.business_status !== 'Pass' && d.execution_only_pass !== true)) {
     return 'fail';
   }

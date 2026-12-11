@@ -17,6 +17,8 @@ let handledEntry = '';
 onChange(() => { if (route().page !== 'cases') handledEntry = ''; });
 
 const keyOf = (item) => item.project_id + '/' + item.case_id;
+// Unverified candidates live in their own key space: their case ids are not in the case library yet.
+const selKey = (item) => (item.is_candidate ? `cand:${item.candidate_id}/${item.case_id}` : keyOf(item));
 const caseTitles = new Map();  // "project/case" -> title, from the loaded case list (names setup stages in the drawer)
 const kindTag = (value) => h('span', { class: 'tag' }, icon(value === 'ui' ? 'globe' : 'api'), value === 'ui' ? '页面' : '接口');
 const caseFolder = (tree, id) => tree && Object.hasOwn(tree.assignments, id) ? folderPath(tree, tree.assignments[id]) : '';
@@ -155,7 +157,7 @@ export async function readView({ isCurrent }) {
 
 function picked(items, on) {
   for (const item of items) {
-    const key = keyOf(item);
+    const key = selKey(item);
     if (on) selected.set(key, item);
     else selected.delete(key);
   }
@@ -195,23 +197,27 @@ function clearSelection(items, update, control) {
 function CaseSelection({ visibleKeys, trees, scopedProjects, update }) {
   const items = [...selected.values()];
   if (!items.length) return null;
+  const cands = items.filter((item) => item.is_candidate);
+  const published = items.filter((item) => !item.is_candidate);
   const grouped = targets(items, runTargetFor);
-  const apiTargets = targets(items.filter((item) => item.kind === 'api'), (project_id, case_ids) => ({ project_id, case_ids }));
-  const hidden = items.filter((item) => !visibleKeys.has(keyOf(item)));
-  const scopeReady = items.every((item) => !scopedProjects.has(item.project_id) || !!trees.get(item.project_id)?.data);
-  const version = JSON.stringify([items.map(keyOf), scopeReady]);
+  const apiTargets = targets(published.filter((item) => item.kind === 'api'), (project_id, case_ids) => ({ project_id, case_ids }));
+  const hidden = items.filter((item) => !visibleKeys.has(selKey(item)));
+  const scopeReady = published.every((item) => !scopedProjects.has(item.project_id) || !!trees.get(item.project_id)?.data);
+  const version = JSON.stringify([published.map(keyOf), scopeReady]);
   return v('div', { class: 'select-bar' },
     v('span', { class: 'grow' }, v('b', null, `已选 ${items.length} 条用例`), grouped.length > 1 ? ` · ${grouped.length} 个项目` : '',
       hidden.length > 0 && v('span', { class: 'muted' }, `　其中 ${hidden.length} 条不在当前显示范围，运行所选仍会包含它们。`)),
     hidden.length > 0 && v('button', { class: 'btn', onClick: (event) => clearSelection(hidden, update, event.currentTarget) }, `清除隐藏的 ${hidden.length} 条`),
     v('button', { class: 'btn ghost', onClick: (event) => clearSelection(null, update, event.currentTarget) }, '清除'),
     v(DeleteCases, { items }),
-    v('button', { class: 'btn', disabled: !scopeReady, onClick: () => moveCases(items) }, v(Glyph, { name: 'folder' }), '移动到文件夹'),
+    published.length > 0 && v('button', { class: 'btn', disabled: !scopeReady, onClick: () => moveCases(published) }, v(Glyph, { name: 'folder' }), '移动到文件夹'),
     apiTargets.length > 0 && v('button', { class: 'btn', type: 'button', onClick: () => {
       void import('./load-tests.js').then(({ openLoadTest }) => openLoadTest(apiTargets));
     } }, v(Glyph, { name: 'sliders' }), '压测所选'),
-    v(NativeRegion, { class: 'native-inline', version, build: () =>
-      runButton(`运行所选 ${items.length} 条`, () => targets(items, runTargetFor),
+    cands.length > 0 && v('button', { class: published.length ? 'btn' : 'btn primary', title: '重新冷启回放验真，通过后自动入库',
+      onClick: (event) => { void rerunCandidates(cands, event.currentTarget); } }, v(Glyph, { name: 'play' }), `重新验真 ${cands.length} 条`),
+    published.length > 0 && v(NativeRegion, { class: 'native-inline', version, build: () =>
+      runButton(`运行所选 ${published.length} 条`, () => targets(published, runTargetFor),
         { disabled: !scopeReady, title: scopeReady ? '运行所有勾选的用例，包含当前筛选隐藏的用例' : '文件夹范围尚未加载，请刷新后再运行' }) }));
 }
 
@@ -284,7 +290,7 @@ export class View extends Component {
         return (folderId === ALL_FOLDERS || (tree && folderId === folder)) && (!current || item.kind === current)
           && (!search || searchText([item.case_id, item.title, item.module, place].join(' ')).includes(search));
       });
-      for (const item of items) if (!item.is_candidate) visibleKeys.add(keyOf(item));
+      for (const item of items) visibleKeys.add(selKey(item));
       return v(ProjectCard, { key: project.id, project, items, candidateCount, result, folderId, update: this.updateSelection,
         retry: () => this.loadTree(project),
         choose: (id) => { folderSelection.set(project.id, id); this.forceUpdate(); } });
@@ -367,15 +373,31 @@ async function rerunCandidate(item, button) {
   return started;
 }
 
+async function rerunCandidates(items, button) {
+  const groups = new Map();
+  for (const item of items) {
+    if (!groups.has(item.candidate_id)) groups.set(item.candidate_id, []);
+    groups.get(item.candidate_id).push(item.case_id);
+  }
+  const started = await attempt(() => Promise.all([...groups].map(([id, caseIds]) =>
+    api(`/candidates/${encodeURIComponent(id)}/rerun`, { method: 'POST', body: { case_ids: caseIds, headed: preferredHeaded() } }))), button);
+  if (!started) return;
+  for (const item of items) selected.delete(selKey(item));
+  toast(`已启动 ${items.length} 条候选验真回放，通过后自动入库`);
+  await refreshShell();
+  refresh();
+}
+
 function CandidateActions({ item }) {
   return v('td', { class: 'actions case-actions', onClick: (event) => event.stopPropagation() },
     v('div', { class: 'row-action-controls' },
       v('button', { class: 'btn primary sm', title: '重新启动冷启回放验真',
         onClick: (event) => { void rerunCandidate(item, event.currentTarget); } },
         v(Glyph, { name: 'play' }), '重新验真'),
-      item.last_run_id && v(MoreMenu, { label: `更多操作 ${item.case_id}`, floating: true, build: (menu, close) => {
-        menu.append(h('a', { class: 'menu-item', role: 'menuitem', href: href('runs', { run: item.last_run_id }), onClick: close },
-          icon('info'), '查看最近运行'));
+      v(MoreMenu, { label: `更多操作 ${item.case_id}`, floating: true, build: (menu, close) => {
+        if (item.last_run_id) menu.append(h('a', { class: 'menu-item', role: 'menuitem', href: href('runs', { run: item.last_run_id }), onClick: close },
+          icon('info'), '查看最近运行'), h('div', { class: 'menu-sep', role: 'separator' }));
+        menu.append(menuItem('删除', { glyph: 'trash', onPick: () => { close(); void deleteCases([item], null, false); } }));
       } })));
 }
 
@@ -404,17 +426,15 @@ function CaseActions({ item, tree }) {
 
 function CaseRow({ item, tree, update }) {
   const key = keyOf(item);
-  const checked = !item.is_candidate && selected.has(key);
+  const checked = selected.has(selKey(item));
   const openDetail = () => caseDrawer(item.project_id, item.case_id, item.last_run_at, item.is_candidate ? item : null);
   const statusVersion = item.is_candidate ? `${item.candidate_status}:${item.unpublished_reason || ''}` : JSON.stringify(item.state);
   return v('tr', { class: checked ? 'selected' : '', 'data-case': key, ...(item.is_candidate ? { 'data-candidate': item.candidate_id } : {}), onClick: openDetail },
-    v('td', null, item.is_candidate
-      ? v('input', { class: 'check', type: 'checkbox', disabled: true, 'aria-label': `待验真候选 ${item.case_id}`,
-        onClick: (event) => event.stopPropagation() })
-      : v('input', { class: 'check', type: 'checkbox', checked, 'aria-label': `选择 ${item.case_id}`,
-        onClick: (event) => event.stopPropagation(),
-        onChange: (event) => { picked([item], event.currentTarget.checked); update(); },
-      })),
+    v('td', null, v('input', { class: 'check', type: 'checkbox', checked,
+      'aria-label': item.is_candidate ? `选择待验真候选 ${item.case_id}` : `选择 ${item.case_id}`,
+      onClick: (event) => event.stopPropagation(),
+      onChange: (event) => { picked([item], event.currentTarget.checked); update(); },
+    })),
     v('td', null, v('button', { class: 'title case-title', type: 'button', 'aria-haspopup': 'dialog',
       onClick: (event) => { event.stopPropagation(); openDetail(); } }, item.title),
     v('div', { class: 'row wrap', style: 'gap:6px' },
@@ -429,9 +449,9 @@ function CaseRow({ item, tree, update }) {
 
 function ProjectTable({ project, items, tree, update }) {
   if (!items.length) return tree && v(EmptyCases, { glyph: 'cases', title: '暂无匹配用例' });
-  const published = items.filter((item) => !item.is_candidate);
-  const checked = published.length > 0 && published.every((item) => selected.has(keyOf(item)));
-  const indeterminate = !checked && published.some((item) => selected.has(keyOf(item)));
+  const published = items;
+  const checked = published.length > 0 && published.every((item) => selected.has(selKey(item)));
+  const indeterminate = !checked && published.some((item) => selected.has(selKey(item)));
   return v('table', { class: 'table' },
     v('thead', null, v('tr', null, v('th', { class: 'case-check' }, v('input', {
       class: 'check', type: 'checkbox', checked, indeterminate, disabled: !published.length,
@@ -487,9 +507,25 @@ async function deleteCases(items, button, bulk) {
       : `将删除「${first.title || first.case_id}」（${first.case_id}）的用例定义。已有执行记录会保留。`,
     action: bulk ? '删除所选' : '删除用例', danger: true });
   if (!agreed) return;
-  const result = await attempt(() => bulk
-    ? deleteSelection('/cases/delete', items, { method: 'POST', body: { items: items.map(({ project_id, case_id }) => ({ project_id, case_id })) } })
-    : deleteSelection(`/projects/${encodeURIComponent(first.project_id)}/cases/${encodeURIComponent(first.case_id)}`, items), button);
+  const cands = items.filter((item) => item.is_candidate);
+  const library = items.filter((item) => !item.is_candidate);
+  const result = await attempt(async () => {
+    const out = { deleted: [], errors: [] };
+    if (cands.length) {
+      const res = await api('/candidates/delete', { method: 'POST', body: { items: cands.map(({ candidate_id, case_id }) => ({ candidate_id, case_id })) } });
+      out.deleted.push(...(res.deleted || []));
+      out.errors.push(...(res.errors || []));
+    }
+    if (library.length) {
+      const res = library.length > 1 || bulk
+        ? await deleteSelection('/cases/delete', library, { method: 'POST', body: { items: library.map(({ project_id, case_id }) => ({ project_id, case_id })) } })
+        : await deleteSelection(`/projects/${encodeURIComponent(library[0].project_id)}/cases/${encodeURIComponent(library[0].case_id)}`, library);
+      if (!res) return null;
+      out.deleted.push(...(res.deleted || []));
+      out.errors.push(...(res.errors || []));
+    }
+    return out;
+  }, button);
   if (!result) return;
   selected.clear();
   deletionErrors = result.errors || [];

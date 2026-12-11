@@ -6,6 +6,7 @@ import * as executionInputs from '../execution-inputs.mjs';
 import * as inPageAsserter from '../in-page-asserter.mjs';
 import { scrubText } from '../runtime-log.mjs';
 import * as secrets from '../secrets.mjs';
+import { healLocator } from './heal.mjs';
 import * as ir from './ir.mjs';
 
 export const LOCATOR = 'locator_not_found';
@@ -109,6 +110,8 @@ export async function chooseLocator(driver, step, timeout, need = true) {
     }
     if (!need || elapsed >= timeout) {
       if (need) {
+        const healed = await healLocator(driver, step, candidates);
+        if (healed && (await driver.count(healed).catch(() => 0)) === 1) return [healed, candidates.length];
         if (lastError) throw lastError;
         throw new StepError(LOCATOR, `页面上找不到：${candidates.map((c) => ir.describe_locator(c)).join(' / ')}`);
       }
@@ -691,6 +694,7 @@ export async function runSetup(driver, stages, config, evidenceDir, screenshotNa
     };
     if (result.screenshot_warnings) receipt.screenshot_warnings = result.screenshot_warnings;
     if (result.healing_actions?.length) receipt.healing_actions = result.healing_actions;
+    if (result.healed?.length) receipt.healed = result.healed;
     receipts.push(receipt);
     if (receipt.status !== 'Pass') break;
   }
@@ -1034,10 +1038,15 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
           continue;
         }
         const scope = typeof driver.actionScope === 'function' ? driver.actionScope(step) : null;
+        const healMark = driver.healedLog?.length ?? 0;
         try {
           if (await perform(driver, step, baseUrl, allowed, timeout, rebase)) {
             row.fallback = true;
             outcome.fallbacks += 1;
+          }
+          if ((driver.healedLog?.length ?? 0) > healMark) {
+            row.healed = driver.healedLog.at(-1);
+            (outcome.healed ??= []).push({ step: actionIdx + 1, text: row.text, ...row.healed });
           }
         } catch (err) {
           if (!scope?.canSwallow?.(err)) throw err;
@@ -1192,9 +1201,11 @@ export async function runCase(driver, caseObj, config, evidenceDir, screenshotNa
     ...receipts.flatMap((item) => item.healing_actions ?? []),
     ...(outcome.healing_actions ?? []),
   ];
+  const mergedHealed = [...receipts.flatMap((item) => item.healed ?? []), ...(outcome.healed ?? [])];
   return {
     ...outcome,
     ...(mergedHealing.length ? { healing_actions: mergedHealing } : {}),
+    ...(mergedHealed.length ? { healed: mergedHealed } : {}),
     setup_cases: receipts,
     steps: [...setupSteps, ...outcome.steps.map((item) => ({ ...item, index: item.index + setupSteps.length }))],
     screenshots: [...receipts.flatMap((item) => item.screenshots), ...outcome.screenshots],

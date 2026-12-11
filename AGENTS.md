@@ -36,7 +36,7 @@ node scripts/dsh-harness.mjs call autoskill_browser '{"args":["open","http://127
 node scripts/dsh-harness.mjs stop
 ```
 
-环境变量：`AUTOSKILL_BROWSER_IDLE_TTL_MS`（浏览器空闲关窗时长，默认 30 分钟）、`AUTOSKILL_CHROMIUM`（指定 Chromium）、`AUTOSKILL_AGENT_BROWSER`（指定录制器）、`AUTOSKILL_BROWSER=system`（回放用系统 Chrome）、`AUTOSKILL_DSH_SDK_ROOT`（启用真实 DSH SDK 集成测试）。
+环境变量：`AUTOSKILL_BROWSER_IDLE_TTL_MS`（浏览器空闲关窗时长，默认 30 分钟）、`AUTOSKILL_CHROMIUM`（指定 Chromium）、`AUTOSKILL_AGENT_BROWSER`（指定录制器）、`AUTOSKILL_BROWSER=system`（回放用系统 Chrome）、`AUTOSKILL_DSH_SDK_ROOT`（启用真实 DSH SDK 集成测试）、`AUTOSKILL_JEV_API_KEY`（TypeSafe Jev 密钥，优先于「回放设置」里保存的值；密钥不进仓库）。
 
 ## 硬性铁律（仅保留脚本无法替代的部分）
 
@@ -94,6 +94,7 @@ PY
 | 规则类别 | 执行脚本 |
 | --- | --- |
 | 版本一致、文档链接、`AGENTS.md` 命令有效性、远端单分支 | [scripts/check-rules.mjs](scripts/check-rules.mjs) |
+| TypeSafe Jev：DSH `["auto","目标"]` 连续点击（复用 click 录制链路，输入框、删除/提交类按钮、到达目标时交回）与回放自愈（仅操作步骤、置信度 ≥ 0.8、断言不自愈、不回写用例，运行详情标「AI 自愈」）；密钥在「回放设置」或环境变量 | [jev.mjs](skills/autoskill/app/autoskill/jev.mjs) / [jev-explore.mjs](skills/autoskill/app/autoskill/jev-explore.mjs) / [replay/heal.mjs](skills/autoskill/app/autoskill/replay/heal.mjs) |
 | 多阶段并行动态工作流编排（Discover → Parallel Audit → Verify） | [scripts/run-workflow.mjs](scripts/run-workflow.mjs) / [dynamic-workflow.mjs](skills/autoskill/app/autoskill/dynamic-workflow.mjs) |
 | 严禁非 Mock 域名、非回环 IPv4、非 Mock 账号密码/密钥与个人邮箱 | [scripts/review_rules/mock-only.mjs](scripts/review_rules/mock-only.mjs) |
 | 严禁生产模块假落地孤岛与 IR 动作/断言三端未闭环（多智能体防作弊门禁） | [scripts/review_rules/no-fake-wiring.mjs](scripts/review_rules/no-fake-wiring.mjs) |

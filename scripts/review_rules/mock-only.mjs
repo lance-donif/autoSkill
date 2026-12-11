@@ -120,6 +120,7 @@ function isAllowedInfraUrl(rel, rawUrl, host) {
   if (SCHEMA_HOSTS.has(host)) return true;
   if (rel === 'biome.json' && host === 'biomejs.dev') return true;
   if (rel.endsWith('PaddleOCR-LICENSE') && host === 'www.apache.org') return true;
+  if (rel === 'skills/autoskill/app/autoskill/jev.mjs' && host === 'api.typesafe.ai') return true;
   if (rawUrl.startsWith('https://github.com/lance-donif/autoSkill')
       || rawUrl.startsWith('https://lance-donif.github.io/autoSkill')) {
     return true;
@@ -136,6 +137,7 @@ function isAllowedBareDomain(rel, line, host) {
   if (host === 'users.noreply.github.com') return true;
   if (rel === 'biome.json' && host === 'biomejs.dev') return true;
   if (rel.endsWith('PaddleOCR-LICENSE') && host === 'www.apache.org') return true;
+  if (rel === 'skills/autoskill/app/autoskill/jev.mjs' && host === 'api.typesafe.ai') return true;
   if ((host === 'github.com' || host === 'lance-donif.github.io')
       && (line.includes('github.com/lance-donif/autoSkill') || line.includes('lance-donif.github.io/autoSkill'))) {
     return true;

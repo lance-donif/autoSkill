@@ -1,0 +1,113 @@
+// TypeSafe Jev client: one typed choice per request (operation or element), never selectors, text or code.
+// Same request contract as browser-use/jev-ultrafast; reimplemented here because the repository is Node-only.
+import * as dataPreferences from './data-preferences.mjs';
+
+const ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
+const MODEL_RE = /^jev-[a-z0-9.-]{1,80}$/;
+const RETRY_STATUS = new Set([429, 503, 529]);
+
+let lastStatus = { state: 'idle', at: '', message: '' };
+
+export class JevError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = 'JevError';
+    this.code = code;
+  }
+}
+
+/** Effective configuration, or null when Jev is not configured. The env key wins over the saved one. */
+export function config() {
+  let saved;
+  try {
+    saved = dataPreferences.read().jev;
+  } catch {
+    saved = dataPreferences.jevSetting({});
+  }
+  const key = (process.env.AUTOSKILL_JEV_API_KEY || '').trim() || saved.api_key;
+  if (!key || saved.enabled === false && !process.env.AUTOSKILL_JEV_API_KEY) return null;
+  return { key, model: saved.model, auto: saved.auto, heal: saved.heal };
+}
+
+export function status() {
+  return { ...lastStatus };
+}
+
+function remember(state, message = '') {
+  lastStatus = { state, at: new Date().toISOString(), message };
+}
+
+function validAnswer(answer, criteria) {
+  const ids = Object.keys(criteria);
+  const probabilities = answer?.probabilities;
+  if (answer?.type !== 'choice' || !ids.includes(answer.choice) || !Number.isFinite(answer.confidence)
+    || answer.confidence < 0 || answer.confidence > 1 || !probabilities || typeof probabilities !== 'object') return false;
+  const keys = Object.keys(probabilities);
+  if (keys.length !== ids.length || keys.some((key) => !Object.hasOwn(criteria, key))) return false;
+  const values = Object.values(probabilities);
+  if (values.some((value) => !Number.isFinite(value) || value < 0 || value > 1)) return false;
+  if (Math.abs(values.reduce((sum, value) => sum + value, 0) - 1) > 0.02) return false;
+  return probabilities[answer.choice] >= Math.max(...values) - 1e-6;
+}
+
+/**
+ * Ask Jev one choice question. `criteria` maps choice ids to descriptions of what each choice means.
+ * Returns { choice, confidence, probabilities, model, ms }.
+ */
+export async function decide({ goal, state, criteria, instructions, timeoutMs = 20000, cfg = config() }) {
+  if (!cfg) throw new JevError('disabled', '未启用 Jev：在「回放设置」里填写 Jev 密钥');
+  if (!MODEL_RE.test(cfg.model)) throw new JevError('config', 'Jev 模型名无效');
+  const body = JSON.stringify({ model: cfg.model, state: { goal, browser: state }, questions: { next: { type: 'choice', instructions, criteria } } });
+  if (body.includes(cfg.key)) throw new JevError('leak', '请求内容里出现了 Jev 密钥，已拒绝发送');
+  const started = performance.now();
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let response;
+    try {
+      response = await fetch(ENDPOINT, {
+        method: 'POST',
+        redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: { Authorization: `Bearer ${cfg.key}`, 'Content-Type': 'application/json' },
+        body,
+      });
+    } catch (error) {
+      const code = error?.cause?.code ?? error?.name ?? 'Error';
+      if (attempt === 0 && code !== 'TimeoutError') continue;
+      remember('network', `连不上 Jev 服务（${code}）`);
+      throw new JevError('network', `连不上 Jev 服务（${code}）`);
+    }
+    if (RETRY_STATUS.has(response.status) && attempt === 0) {
+      await new Promise((done) => setTimeout(done, 600));
+      continue;
+    }
+    if (response.status === 401 || response.status === 403) {
+      remember('auth', 'Jev 密钥无效或没有权限');
+      throw new JevError('auth', 'Jev 密钥无效或没有权限');
+    }
+    if (!response.ok) {
+      remember('http', `Jev 服务返回 HTTP ${response.status}`);
+      throw new JevError('http', `Jev 服务返回 HTTP ${response.status}`);
+    }
+    let result;
+    try {
+      result = await response.json();
+    } catch {
+      result = null;
+    }
+    const answer = result?.answers?.next;
+    if (!validAnswer(answer, criteria) || typeof result.model !== 'string' || !MODEL_RE.test(result.model)) {
+      remember('schema', 'Jev 返回格式不对');
+      throw new JevError('schema', 'Jev 返回格式不对');
+    }
+    remember('ok');
+    return {
+      choice: answer.choice,
+      confidence: answer.confidence,
+      probabilities: answer.probabilities,
+      model: result.model,
+      ms: Math.round(performance.now() - started),
+    };
+  }
+  remember('http', 'Jev 服务暂时不可用');
+  throw new JevError('http', 'Jev 服务暂时不可用');
+}

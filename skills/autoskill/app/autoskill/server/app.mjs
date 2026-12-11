@@ -81,6 +81,8 @@ import * as scheduler from './scheduler.mjs';
 import { register as registerStateEvents } from './state-events.mjs';
 import { register as registerSync } from './sync.mjs';
 import { mountUi } from './ui-assets.mjs';
+import * as jev from '../jev.mjs';
+import * as jevExplore from '../jev-explore.mjs';
 
 const THIS_DIR = fileURLToPath(new URL('.', import.meta.url));
 const MAIN_MJS = resolve(THIS_DIR, '..', 'main.mjs');
@@ -516,7 +518,7 @@ function browserErrorResponse(error, { code = 'browser_error' } = {}) {
   let text = String(error?.message || error);
   let outCode = code;
   if (text.startsWith('Unknown command:')) {
-    text += '；使用 open/navigate、snapshot、discover、click、fill、press、assert、wait、restart、eval、get url、tab list；不要猜命令。';
+    text += '；使用 open/navigate、snapshot、auto、discover、click、fill、press、assert、wait、restart、eval、get url、tab list；不要猜命令。';
   } else if (text.includes('Unknown ref')) {
     outCode = 'stale_ref';
     text += '；先 ["snapshot"] 更新引用并检查弹窗，保持原会话，不关闭重开浏览器。';
@@ -2493,6 +2495,16 @@ async function fallbackDomToggleClick(browserSession, prepared, op) {
   return out?.result?.ok ? out.result : null;
 }
 
+async function runJevAuto(body, request, args) {
+  const goal = String(args[1] ?? '').trim();
+  if (!goal) throw new Error('auto 需要目标：["auto","进入商品管理的商品列表"]');
+  const maxSteps = Math.min(Math.max(Number.parseInt(args[2] ?? '12', 10) || 12, 1), 20);
+  const exec = (next) => executeBrowserRaw({ ...body, args: next }, request);
+  const auto = await jevExplore.explore({ goal, maxSteps, exec });
+  const view = auto.steps.length ? await exec(['snapshot', '--full']).catch(() => null) : null;
+  return { ok: true, data: { auto, ...(isRecord(view?.data) ? view.data : {}) } };
+}
+
 async function executeBrowserRaw(body, request) {
   const [requestArgs, browserSession, stdinText, headed, insecureTls, rawProjectId, timeout] = parseBrowserRawRequest(body, request);
   let args = requestArgs;
@@ -2504,6 +2516,8 @@ async function executeBrowserRaw(body, request) {
     ? resolveOrAutoBindProject({ projectId: rawProjectId, hostSessionId, taskSessionId, browserSession, targetUrl: navUrl, dshHost: true })
     : rawProjectId;
   const draftMeta = { hostSessionId, taskSessionId, projectId: projectId || '' };
+  // ["auto", goal, maxSteps?]: Jev clicks through the page by re-entering this handler, so every click is recorded as usual.
+  if (args[0] === 'auto') return await runJevAuto(body, request, args);
 
   return await withRawBrowserQueue(browserSession, async () => {
     if (args[0] === 'draft') {
@@ -3146,6 +3160,14 @@ function registerProjectRoutes(app, state) {
     return caseView(projectId, projects.getCase(projectId, caseId));
   });
 
+  app.post('/api/candidates/delete', { body: { required: true } }, ({ body }) => {
+    const items = Array.isArray(body?.items) ? body.items : null;
+    if (!items?.length || !items.every((item) => isRecord(item) && typeof item.candidate_id === 'string' && typeof item.case_id === 'string')) {
+      throw new HttpException(400, 'items 需要 [{candidate_id, case_id}]');
+    }
+    return candidatePublication.discardCases(items);
+  });
+
   app.get('/api/candidates/{candidate_id}/cases/{case_id}', ({ request }) => {
     const { candidate_id: candidateId, case_id: caseId } = request.path_params;
     let found;
@@ -3255,8 +3277,8 @@ function registerSettingsRoutes(app) {
     return { saved: name };
   });
 
-  app.get('/api/settings', () => ({ ...dataPreferences.read(), dsh_compaction_state: hostCompactionState }));
-  app.put('/api/settings', { body: { required: true } }, ({ body }) => ({ ...dataPreferences.update(body), dsh_compaction_state: hostCompactionState }));
+  app.get('/api/settings', () => ({ ...dataPreferences.read(), dsh_compaction_state: hostCompactionState, jev_state: jev.status() }));
+  app.put('/api/settings', { body: { required: true } }, ({ body }) => ({ ...dataPreferences.update(body), dsh_compaction_state: hostCompactionState, jev_state: jev.status() }));
 }
 
 // What has to be true before a directly tested case starts, in the tester's words. The delivered workbook shows this text.

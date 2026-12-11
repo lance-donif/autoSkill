@@ -563,6 +563,37 @@ export function discard(candidateId, { root = workspace() } = {}) {
   }, root);
 }
 
+// Delete chosen unverified candidate cases: drop them from every open task of their project so no older task lists them again.
+export function discardCases(items, { root = workspace() } = {}) {
+  const deleted = [];
+  const errors = [];
+  const byProject = new Map();
+  for (const { candidate_id: candidateId, case_id: caseId } of items) {
+    let projectId;
+    try {
+      projectId = read(candidateId, root).project_id;
+    } catch (error) {
+      errors.push({ candidate_id: candidateId, case_id: caseId, message: error.message });
+      continue;
+    }
+    if (!byProject.has(projectId)) byProject.set(projectId, new Set());
+    byProject.get(projectId).add(caseId);
+  }
+  for (const [projectId, caseIds] of byProject) {
+    withProjectLock(projectId, () => {
+      for (const task of listCandidateTasks(root)) {
+        if (task.project_id !== projectId || task.superseded_by || !Array.isArray(task.cases)) continue;
+        const rest = task.cases.filter((c) => !caseIds.has(c.id));
+        if (rest.length === task.cases.length) continue;
+        const next = rest.length ? { ...task, cases: rest } : { ...task, cases: rest, superseded_by: 'discarded' };
+        executionInputs.writeJson(candidateFile(task.id, root), next);
+      }
+    }, root);
+    for (const caseId of caseIds) deleted.push({ project_id: projectId, case_id: caseId });
+  }
+  return { deleted, errors };
+}
+
 // Put the unpublished cases of a verified task back in line, so the next verification runs them with whatever is staged by then.
 export function restage(candidateId, { root = workspace() } = {}) {
   const task = read(candidateId, root);

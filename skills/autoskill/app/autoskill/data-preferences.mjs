@@ -23,6 +23,38 @@ function validateCompaction(value) {
   return { enabled: value.enabled, tier: value.tier };
 }
 
+// TypeSafe Jev: fast exploration in the DSH browser and replay locator self-heal. The key is stored in plain text by design.
+const JEV_MODEL_RE = /^jev-[a-z0-9.-]{1,80}$/;
+
+export function jevSetting(value) {
+  const saved = isRecord(value) ? value : {};
+  return {
+    enabled: saved.enabled !== false && typeof saved.api_key === 'string' && saved.api_key.trim() !== '',
+    api_key: typeof saved.api_key === 'string' ? saved.api_key.trim() : '',
+    model: typeof saved.model === 'string' && JEV_MODEL_RE.test(saved.model) ? saved.model : 'jev-latest',
+    auto: saved.auto !== false,
+    heal: saved.heal !== false,
+  };
+}
+
+function validateJev(value, current) {
+  const keys = new Set(['enabled', 'api_key', 'model', 'auto', 'heal']);
+  if (!isRecord(value) || Object.keys(value).some((key) => !keys.has(key))) {
+    throw new Error('jev 只接受 enabled、api_key、model、auto、heal');
+  }
+  for (const key of ['enabled', 'auto', 'heal']) {
+    if (Object.hasOwn(value, key) && typeof value[key] !== 'boolean') throw new Error(`jev.${key} 必须是布尔值`);
+  }
+  if (Object.hasOwn(value, 'api_key') && (typeof value.api_key !== 'string' || /[\s\0]/.test(value.api_key.trim()))) {
+    throw new Error('jev.api_key 必须是不含空白的字符串');
+  }
+  if (Object.hasOwn(value, 'model') && (typeof value.model !== 'string' || !JEV_MODEL_RE.test(value.model))) {
+    throw new Error('jev.model 必须形如 jev-latest');
+  }
+  const merged = { ...current, ...value };
+  return { enabled: merged.enabled !== false, api_key: String(merged.api_key ?? '').trim(), model: merged.model, auto: merged.auto, heal: merged.heal };
+}
+
 function folderSetting(value, name) {
   if (typeof value !== 'string' || /[\0\r\n]/.test(value)) {
     throw new Error(`${name} 必须是有效的目录路径`);
@@ -45,6 +77,7 @@ export function read(root = workspace()) {
     configured_fields: Object.keys(dashboard).sort(),
     browser: browserInfo(root),
     dsh_compaction: compactionSetting(saved.dsh_compaction),
+    jev: jevSetting(saved.jev),
     legacy_dashboard_import_eligible: Boolean(metadata.legacy_dashboard_import_eligible && !saved.dashboard_legacy_imported),
   };
 }
@@ -67,7 +100,7 @@ function validateDashboard(value) {
 }
 
 export function update(body, root = workspace()) {
-  const allowedFields = new Set(['browser', 'dashboard', 'dsh_compaction', 'expected_data_id', 'legacy_dashboard_import', 'sync_dir', 'error_dir']);
+  const allowedFields = new Set(['browser', 'dashboard', 'dsh_compaction', 'jev', 'expected_data_id', 'legacy_dashboard_import', 'sync_dir', 'error_dir']);
   if (!isRecord(body) || Object.keys(body).some((k) => !allowedFields.has(k))) {
     throw new Error('设置包含不支持的字段');
   }
@@ -89,6 +122,7 @@ export function update(body, root = workspace()) {
     const values = {};
     if (Object.hasOwn(body, 'browser')) values.browser = body.browser;
     if (compaction !== null) values.dsh_compaction = compaction;
+    if (Object.hasOwn(body, 'jev')) values.jev = validateJev(body.jev, jevSetting(settings(root).jev));
     if (syncDir !== null) values.sync_dir = syncDir;
     if (errorDir !== null) values.error_dir = errorDir;
     if (legacy) {

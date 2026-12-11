@@ -102,6 +102,33 @@ async function compactionRows(host, toggle, row) {
   draw();
 }
 
+const JEV_STATES = { ok: '最近调用：成功', auth: '最近调用：密钥无效', network: '最近调用：连不上服务', http: '最近调用：服务异常', schema: '最近调用：返回格式不对' };
+
+function jevNote(setting, live) {
+  if (!setting.api_key) return '填写 TypeSafe 密钥后启用';
+  return JEV_STATES[live?.state] ?? '已保存，尚未调用';
+}
+
+/** TypeSafe Jev: key, fast exploration (DSH ["auto"]) and replay locator self-heal. */
+async function jevRows(host, toggle, row) {
+  let saved = await api('/settings');
+  const save = async (patch) => {
+    saved = await api('/settings', { method: 'PUT', body: { jev: patch, expected_data_id: preferenceDataId() } });
+    draw();
+    return saved;
+  };
+  const draw = () => {
+    const setting = saved.jev ?? { api_key: '', auto: true, heal: true };
+    const key = h('input', { class: 'input mono', value: setting.api_key, placeholder: 'apikey_…', 'aria-label': 'Jev 密钥', spellcheck: false });
+    key.addEventListener('change', () => attempt(() => save({ api_key: key.value.trim(), enabled: true }), key));
+    host.replaceChildren(
+      row('Jev 密钥', jevNote(setting, saved.jev_state), key),
+      row('快速探索', 'DSH 里用 ["auto","目标"] 连续点击进页面', toggle('快速探索', setting.auto, (on) => save({ auto: on }))),
+      row('回放自愈', '定位失效时按步骤意图重找元素，断言不自愈', toggle('回放自愈', setting.heal, (on) => save({ heal: on }))));
+  };
+  draw();
+}
+
 /** One place for how cases are replayed: visible window and browser. */
 export function runSettings() {
   const trigger = h('button', { class: 'btn sm', title: '回放设置' }, icon('sliders'), '回放设置');
@@ -130,6 +157,9 @@ export function runSettings() {
     const compaction = h('div', {});
     menu.append(compaction);
     compactionRows(compaction, toggle, row).catch(() => compaction.remove());
+    const jevHost = h('div', {});
+    menu.append(jevHost);
+    jevRows(jevHost, toggle, row).catch(() => jevHost.remove());
     const clearBtn = h('button', {
       class: 'btn danger sm',
       type: 'button',

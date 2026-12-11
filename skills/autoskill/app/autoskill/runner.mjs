@@ -364,7 +364,7 @@ export const DETAIL_KEYS = [
   'screenshot_warnings', 'fallbacks', 'reused', 'relogin', 'extracted', 'attempts', 'verification',
   'business_status', 'business_verified', 'performance_status', 'performance_assertions',
   'execution_status', 'execution_blocker', 'last_attempt_status', 'load_user', 'load_iteration',
-  'postcondition_source', 'postcondition_results', 'setup_cases', 'healing_actions', 'environment', 'account',
+  'postcondition_source', 'postcondition_results', 'setup_cases', 'healing_actions', 'healed', 'environment', 'account',
 ];
 
 function completedReplay(caseObj, outcome) {

@@ -731,6 +731,53 @@ export class PlaywrightDriver {
     }
   }
 
+  /** Visible interactive elements of one frame context with a unique xpath each, for the replay self-heal. */
+  async indexElements(context = [], limit = 200) {
+    const [, root] = await this._root(context);
+    try {
+      return await root.evaluate((doc, max) => {
+        const selector = 'a,button,input,select,textarea,summary,[role=button],[role=link],[role=tab],[role=menuitem],'
+          + '[role=checkbox],[role=switch],[role=radio],[role=option],[role=treeitem],[role=combobox],[onclick],[contenteditable=true]';
+        const win = doc.defaultView;
+        const roleOf = (el) => el.getAttribute('role') || ({ a: 'link', button: 'button', select: 'combobox', textarea: 'textbox', summary: 'button' })[el.localName]
+          || (el.localName === 'input' ? ({ checkbox: 'checkbox', radio: 'radio', submit: 'button', button: 'button' })[el.type] || 'textbox' : 'generic');
+        const nameOf = (el) => (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.innerText || el.getAttribute('title')
+          || (el.localName === 'input' && ['submit', 'button'].includes(el.type) ? el.value : '') || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+        const count = (xp) => doc.evaluate(`count(${xp})`, doc, null, win.XPathResult.NUMBER_TYPE, null).numberValue;
+        const pathOf = (el) => {
+          if (el.id && !/['"]/.test(el.id) && count(`//*[@id='${el.id}']`) === 1) return `//*[@id='${el.id}']`;
+          const parts = [];
+          for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
+            let index = 1;
+            for (let sib = node.previousElementSibling; sib; sib = sib.previousElementSibling) if (sib.localName === node.localName) index += 1;
+            parts.unshift(`${node.localName}[${index}]`);
+          }
+          return `/${parts.join('/')}`;
+        };
+        const out = [];
+        const seen = new Set();
+        for (const el of doc.querySelectorAll(selector)) {
+          if (out.length >= max) break;
+          const box = el.getBoundingClientRect();
+          const style = win.getComputedStyle(el);
+          if (box.width < 1 || box.height < 1 || style.visibility === 'hidden' || style.display === 'none' || el.disabled) continue;
+          const name = nameOf(el);
+          const role = roleOf(el);
+          if (!name && role !== 'textbox') continue;
+          const key = `${role}|${name}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const xpath = pathOf(el);
+          if (count(xpath) !== 1) continue;
+          out.push({ role, name, value: 'value' in el && typeof el.value === 'string' ? el.value.slice(0, 40) : '', xpath });
+        }
+        return out;
+      }, limit);
+    } finally {
+      await root.dispose();
+    }
+  }
+
   async read(locator, what, arg = null) {
     if (
       what === 'text'
