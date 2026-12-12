@@ -117,6 +117,9 @@ function rowQualification(c, run, row, { coldApi, taskStateMod = null, root = wo
   if (!evidenceValid) return [false, '实际执行证据缺失或与候选版本不一致', ''];
   const outcome = taskStateMod?.caseOutcome ? taskStateMod.caseOutcome(row, detail, { evidenceValid }) : fallbackCaseOutcome(row, detail, evidenceValid);
   if (outcome !== 'pass') return [false, row.reason || '用例没有通过', ''];
+  if (c.kind === 'ui' && c.extensions?.verification === 'unverified') {
+    return [false, '录制缺少业务断言，不能发布', ''];
+  }
   if (c.extensions?.oracle?.source === 'observation' || c.extensions?.functional_design?.state === 'unmapped') {
     return [false, '候选缺少已关联的独立业务预期', ''];
   }

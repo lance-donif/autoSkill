@@ -153,7 +153,7 @@ function directHint(st, sum, published, staged) {
   // Saved cases the session has not delivered yet: staged ones, and ones already replayed into the library.
   const open = staged > 0 || Number(st?.report_due ?? 0) > 0;
   if (st?.business_cases === 0 && published > 0) {
-    return '目前只有登录用例：进入要测的页面，先保存「进入XX页」，再按页面功能逐条测试并 case.submit';
+    return '目前只有登录用例：进入目标页面，核对实际业务结果后逐条 case.submit';
   }
   if (open && gaps.length) {
     return `增删改查还没测完（${gaps.map((row) => `${row.module} 未测 ${row.missing.join('、')}`).join('；')}）：仅在授权范围内按 新增→查询→编辑→删除 实测，冒烟范围外的操作注明原因后交付并逐条 case.submit（module 沿用同一名称）${pages ? `；页面上没用过的功能也各测一条（${pages}）` : ''}；全部测完后调 autoskill_task(operation="report.build") 出报告`;
@@ -199,7 +199,7 @@ function briefProgress(st, staged, published, writes) {
   if (st?.assert_failed) now = '断言没通过：看页面实际显示后改对再断言；确认是产品缺陷才 case.submit 并加 bug 说明';
   else if (st?.required_next) now = '断言已通过，现在调 case.submit 保存本条';
   else if (st?.unsaved_after_pass) now = '上一条已断言通过还没保存：先 case.submit，再测下一个功能';
-  else if (st?.path_hint) now = '已进入新页面：断言页面标题后 case.submit 保存为「进入XX页」，本页后续用例会自动复用这段路径';
+  else if (st?.path_hint) now = '已进入新页面：继续操作并断言业务结果，导航作为本条用例的前置步骤';
   else if (writes >= UNSAVED_REMINDER_STEPS) now = '本条已操作 ' + writes + ' 步还没保存：做完了就加 assert 再 case.submit；只是在摸索就 ["restart"] 重做本条';
   else if (writes > 0) now = '本条已操作 ' + writes + ' 步';
   else if (st?.scope?.remaining?.length) now = '清单 ' + st.scope.done + '/' + st.scope.total + '，现在测第 ' + st.scope.remaining[0].n + ' 条：' + String(st.scope.remaining[0].title).slice(0, 40);
@@ -422,7 +422,7 @@ export function toolDefinitions(service, ctx) {
     presentResult: (args, result) => presentation(args, result),
   }, {
     name: 'autoskill_task',
-    description: '逐条保存用例（保存时当场回放，通过即入用例库），收尾出报告；用户给了测试用例或需求文档时先调 scope.set 登记清单（payload.file 传文件绝对路径，或 payload.items 传标题数组），之后每条 case.submit 带 item:<编号>（每次新调用用唯一 request_id，同参数超时重试沿用，改参数请换新键如 s2；project_id 默认省略，严禁传 dsh-* 会话 ID 或中文名）：无需先写计划表，直接测功能；登录成功（含 ["captcha","auto","@eN"]）后仅需调 1 次 {operation:"case.submit",request_id:"s0",payload:{title:"账号登录",as_login:true,steps:["1. 输入凭据登录"],expected:["1. 登录成功"]}}；冒烟只抽测核心路径，共享环境只读。完整测试获准写入后每个模块按 新增（名称填 "前缀{{random}}"）→查询→编辑→删除→异常 的顺序实测，每做完 1 项并用 ["assert",...] 核实后，立即调 {operation:"case.submit",request_id:"s1",payload:{module:"模块",title:"验证...",steps:["1. ..."],expected:["1. ..."]}} 保存本条（DSH 下禁传 actions/assertions）；断言没通过不能保存：改对断言，或确认是产品缺陷时在 payload 加 bug:"实际现象"；全部测完调 1 次 {operation:"report.build",request_id:"r1",payload:{}} 生成 14 列 Excel、测试报告与 Bug 清单。',
+    description: '逐条保存用例（保存时当场回放，通过即入用例库），收尾出报告；用户给了测试用例或需求文档时先调 scope.set 登记清单（payload.file 传文件绝对路径，或 payload.items 传标题数组），之后每条 case.submit 带 item:<编号>（每次新调用用唯一 request_id，同参数超时重试沿用，改参数请换新键如 s2；project_id 默认省略，严禁传 dsh-* 会话 ID 或中文名）：完整测试先盘点子页并用 scope.set 登记业务场景，冒烟直接测功能；登录成功（含 ["captcha","auto","@eN"]）后仅需调 1 次 {operation:"case.submit",request_id:"s0",payload:{title:"账号登录",as_login:true,steps:["1. 输入凭据登录"],expected:["1. 登录成功"]}}；冒烟只抽测核心路径，共享环境只读。完整测试获准写入后每个模块按 新增（名称填 "前缀{{random}}"）→查询→编辑→删除→异常 的顺序实测，每做完 1 项并用 ["assert",...] 核实后，立即调 {operation:"case.submit",request_id:"s1",payload:{module:"模块",title:"验证...",steps:["1. ..."],expected:["1. ..."]}} 保存本条（DSH 下禁传 actions/assertions）；断言没通过不能保存：改对断言，或确认是产品缺陷时在 payload 加 bug:"实际现象"；全部测完调 1 次 {operation:"report.build",request_id:"r1",payload:{}} 生成 14 列 Excel、测试报告与 Bug 清单。',
     parameters: {
       type: 'object',
       properties: {

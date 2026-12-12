@@ -1106,6 +1106,14 @@
     "options": [
       [
         [
+          "--design"
+        ],
+        {
+          "help": "功能设计 JSON，含 module、preconditions、steps、expected。绑定设计表时省略"
+        }
+      ],
+      [
+        [
           "--title"
         ],
         {
@@ -1555,6 +1563,15 @@
         ],
         {
           "help": "输出目录"
+        }
+      ],
+      [
+        [
+          "--full"
+        ],
+        {
+          "action": "store_true",
+          "help": "对照当前项目设计表审查完整覆盖，未满足时返回 1"
         }
       ],
       [
@@ -2346,6 +2363,14 @@
     "name": "qa finish",
     "help": "自动净化脏探路步骤并触发冷启回放",
     "options": [
+      [
+        [
+          "--design"
+        ],
+        {
+          "help": "功能设计 JSON，含 module、preconditions、steps、expected。绑定设计表时省略"
+        }
+      ],
       [
         [
           "--title"

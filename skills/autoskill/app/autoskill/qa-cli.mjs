@@ -169,6 +169,7 @@ export async function finish(opts = {}) {
     ? Boolean(headed)
     : Boolean(cur?.explicit_headed || process.env.AUTOSKILL_HEADED === '1');
   const summary = await qaCall(() => session.stop(title, {
+    design: opts.design,
     module,
     category,
     planCase: opts.planCase ?? opts.plan_case ?? null,

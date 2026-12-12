@@ -7,6 +7,7 @@ import * as browserConfig from '../browser-config.mjs';
 import { chrome, displayProblem, headed } from '../browser-config.mjs';
 import { recordTurn, turnCommand } from './turn.mjs';
 import * as candidatePublication from '../candidate-publication.mjs';
+import { extractSteps, missingFunctionalFields, technicalSteps } from '../case-document.mjs';
 import * as dataRefs from '../data-refs.mjs';
 import * as database from '../database.mjs';
 import * as executionInputs from '../execution-inputs.mjs';
@@ -1018,7 +1019,9 @@ export async function start(projectId, {
   if (reuse && (url || asLogin)) throw new RecordError('使用 --reuse 时从已有用例开始，不能同时指定 --url 或 --as-login');
   const loginCase = auth.ui_case ?? null;
   const [stages, managedLogin] = reuse ? reuseStages(projectId, reuse, loginCase, login) : [[], login && !asLogin ? loginCase : null];
-  const startUrl = ir.absolute_url(stages.length ? stages[0].automation.start_url : (url || info.start_url), config.base_url);
+  const landing = managedLogin && !stages.length && !url && !planCase
+    ? projects.getCase(projectId, managedLogin)?.extensions?.login_landing_path : null;
+  const startUrl = ir.absolute_url(stages.length ? stages[0].automation.start_url : (url || landing || info.start_url), config.base_url);
   ir.check_origin(startUrl, config.allowed_origins);
   let approvedEntry = null;
   if (planCase) {
@@ -2170,7 +2173,7 @@ async function planDesign(rec, planCase, { planMod = null, planExecMod = null } 
     if (!sheet) throw new Error('开始录制时还没有设计表，未将后来创建的表绑定到这次录制');
     if (sheet.project && sheet.project !== rec.project_id) throw new Error('用例设计表属于其他项目，未将其功能描述套用到本次录制');
     const row = sheet.cases.find((item) => item.id === planCase);
-    if (!row) throw new Error('设计表中未找到所选用例，录制仍保存，功能设计待补充');
+    if (!row) throw new Error('设计表中未找到所选用例，录制仍在进行，请检查编号');
     rec.test_case_document = buildPlanCaseDocument(rec.project_id, sheet, row, plan, planExec);
     if (Array.isArray(row.covers) && row.covers.length) {
       rec.planned_covers = [...row.covers];
@@ -2179,6 +2182,30 @@ async function planDesign(rec, planCase, { planMod = null, planExecMod = null } 
   } catch (error) {
     return `功能设计未能关联：${error.message}`;
   }
+}
+
+function requireDesign(rec, title, module, planCase, input) {
+  if (planCase && input != null) throw new RecordError('已绑定设计表，不能再提供 --design');
+  if (!planCase) {
+    let draft;
+    try { draft = typeof input === 'string' ? JSON.parse(input) : input; }
+    catch { throw new RecordError('--design 需要合法 JSON 对象，录制仍在进行'); }
+    if (module && draft?.module && module !== draft.module) throw new RecordError('--module 与 --design 中的模块不一致');
+    rec.test_case_document = {
+      module: module || draft?.module || (rec.as_login ? '登录' : ''),
+      description: title, preconditions: draft?.preconditions, steps: draft?.steps, expected: draft?.expected,
+    };
+  }
+  const doc = rec.test_case_document;
+  const missing = missingFunctionalFields({ ...doc, extensions: { test_case_document: doc } });
+  if (missing.length) {
+    throw new RecordError(`缺少 ${missing.join('、')}，录制仍在进行。使用 --design JSON 提供 module、preconditions、steps、expected 或绑定设计表`);
+  }
+  const steps = extractSteps(doc.steps);
+  const [actions] = compiler.splitSteps(compactReplaySteps(rec));
+  const automation = { start_url: rec.start_url, actions };
+  if (technicalSteps({ extensions: { automation } }, steps)) throw new RecordError('请用业务语言描述操作步骤');
+  if (!planCase) doc.source = { kind: 'recording_design', design_sha256: executionInputs.contentHash(doc) };
 }
 
 export async function stop(title, optionsOrModule = {}, maybeCategory = '', maybePlanCase = null) {
@@ -2193,18 +2220,29 @@ export async function stop(title, optionsOrModule = {}, maybeCategory = '', mayb
   const rec = current();
   let effectivePlanCase = planCase;
   if (rec.planned_case) {
-    if (!rec.steps.some((step) => Boolean(step.assertion))) throw new RecordError('请先用 check 核对该用例的预期；受阻时保留证据并记录原因');
     if (effectivePlanCase && effectivePlanCase !== rec.planned_case) throw new RecordError('结束录制时的用例编号与开始录制时不同');
     effectivePlanCase = rec.planned_case;
   }
   if (!(title || '').trim()) throw new RecordError('请用 --title 给这条用例起一个说明业务含义的名字');
   if (!rec.steps.length) throw new RecordError('还没有记录任何步骤；先用 autoskill browser 操作页面，或运行 autoskill record cancel 放弃');
+  if (!rec.steps.some(step => step.assertion)) throw new RecordError('请先用 check 核对业务预期，纯导航不能入库。录制仍在进行');
   const designNote = await planDesign(rec, effectivePlanCase, { planMod, planExecMod });
+  if (designNote) throw new RecordError(designNote);
+  requireDesign(rec, title.trim(), module, effectivePlanCase, opts.design);
   const harFile = join(recordingDir(), 'recording.har');
   const stateFile = join(recordingDir(), 'recording-state.json');
   let [har, state, captures] = [{ log: { entries: [] } }, null, null];
 
   try {
+    if (rec.as_login) {
+      const current = pageState().url;
+      const base = new URL(projects.config(rec.project_id).base_url);
+      const landed = URL.canParse(current) ? new URL(current) : null;
+      if (landed?.origin === base.origin && !landed.pathname.startsWith("//") &&
+          landed.pathname !== new URL(rec.start_url, base).pathname) {
+        rec.login_landing_path = landed.pathname;
+      }
+    }
     rec.network_evidence = await capture.stop(rec.network_capture);
     saveRec(rec);
     if (agent.call(sessionName(), ['state', 'save', stateFile], { check: false }) !== null && existsSync(stateFile)) {
@@ -2225,16 +2263,14 @@ export async function stop(title, optionsOrModule = {}, maybeCategory = '', mayb
   let planFolderPath = null;
   const summary = withProjectLock(rec.project_id, () => {
     const replaySource = networkEvidence.compilerSource(har, rec.network_evidence);
-    const built = compiler.build(rec.project_id, { ...rec, steps: compactReplaySteps(rec), raw_steps: rec.steps }, replaySource, state, title.trim(), module, category);
-    candidatePublication.stage(rec.project_id, built.candidates, built.candidate_auth, built.candidate_source, { candidateId: built.candidate_id });
+    const { observed_api, ...built } = compiler.build(rec.project_id, { ...rec, steps: compactReplaySteps(rec), raw_steps: rec.steps }, replaySource, state, title.trim(), module, category);
+    candidatePublication.stage(rec.project_id, built.candidates, built.candidate_auth, { ...built.candidate_source, observed_api }, { candidateId: built.candidate_id });
     built.test_report = (taskReports.forRecording ?? taskReports.for_recording)(rec.project_id, rec, built.candidates);
-    if (effectivePlanCase && !designNote) {
+    if (effectivePlanCase) {
       planFolderPath = dirname(runner.planFolder(rec.test_case_document.source.file));
       built.plan = (plan.bindExecution ?? plan.bind_execution)(effectivePlanCase, rec.project_id, built.candidates[0], null, {
         folder: planFolderPath, candidateId: built.candidate_id, sync: false,
       });
-    } else if (designNote) {
-      built.plan = { case: effectivePlanCase, error: designNote };
     }
     return built;
   });
@@ -2249,7 +2285,6 @@ export async function stop(title, optionsOrModule = {}, maybeCategory = '', mayb
   unlinkIfPresent(recFile());
   summary.project = rec.project_id;
   summary.network_capture = { ...captures, ...(summary.network_capture ?? {}) };
-  if (designNote) summary.notes = [...(summary.notes ?? []), designNote];
   const queued = await candidatePublication.queue(summary.candidate_id, {
     headed: replayHeaded !== null && replayHeaded !== undefined ? Boolean(replayHeaded) : (rec.headed ?? headed()),
     runner, planMod: plan,

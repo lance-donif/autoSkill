@@ -3885,7 +3885,7 @@ function registerDeletionRoutes(app) {
         project_id: projectId,
         status: 'no_business_cases',
         untested_controls: untested,
-        message: (hasAnySaved ? '目前只保存了登录用例，' : '目前') + '还没有任何业务功能用例：进入要测的页面，先保存「进入XX页」，再按页面功能逐条测试并 case.submit，测完再调 report.build。'
+        message: (hasAnySaved ? '目前只保存了登录用例，' : '目前') + '还没有任何业务功能用例：进入目标页面并验证业务结果，按功能逐条 case.submit，测完再调 report.build。'
           + (untested.length ? `页面上没用过的功能：${pageGapText(untested)}。` : '')
           + '确实只需要登录用例时再调一次 report.build（第二次不再拦截）。',
         ...(zeroStatus ? { step_status: zeroStatus } : {}),

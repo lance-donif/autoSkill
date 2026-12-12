@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import * as candidatePublication from './candidate-publication.mjs';
+import { missingFunctionalFields } from './case-document.mjs';
 import * as caseFolders from './case-folders.mjs';
 import * as dataRefs from './data-refs.mjs';
 import { now } from './database.mjs';
@@ -205,13 +206,33 @@ function readRegisteredPlanStatus(projectId, root) {
   return null;
 }
 
-export function build(projectId, out = null, { root = workspace(), allowPartial = false } = {}) {
-  return withWorkspace(root, () => withProjectLock(projectId, () => buildInternal(projectId, out, root, { allowPartial }), root));
+export function assessScope(projectId, cases, sheet) {
+  const incomplete = cases.filter(c => {
+    if (c.kind !== 'ui') return false;
+    const auto = c.extensions?.automation;
+    const checked = auto?.assertions?.length || auto?.actions?.some(step => step.assertion);
+    return !checked || missingFunctionalFields(c).length > 0;
+  }).map(c => c.id);
+  const current = sheet?.project === projectId ? sheet : null;
+  const coverage = current?.coverage;
+  const counts = coverage?.counts;
+  const complete = Boolean(cases.length && !incomplete.length && current?.cases?.length && current.can_claim_done
+    && coverage?.measured && coverage.passed && counts?.features_in_scope > 0 && counts.scenarios_in_scope > 0
+    && counts.features_in_scope === counts.features_covered && counts.scenarios_in_scope === counts.scenarios_covered
+    && counts.scenarios_missing_required === 0 && counts.out_of_scope === 0
+    && counts.controls_observed === counts.controls_attributed);
+  return { complete, incomplete_ids: incomplete, counts: counts ?? null, execution_gate: current?.execution_gate ?? null,
+    gaps: coverage?.uncovered_scenarios ?? [], excluded: coverage?.out_of_scope ?? [] };
 }
 
-function buildInternal(projectId, out, root, { allowPartial = false } = {}) {
+export function build(projectId, out = null, { root = workspace(), allowPartial = false, sheet = null } = {}) {
+  return withWorkspace(root, () => withProjectLock(projectId, () => buildInternal(projectId, out, root, { allowPartial, sheet }), root));
+}
+
+function buildInternal(projectId, out, root, { allowPartial, sheet }) {
   const info = projects.get(projectId, { root });
   const activeCases = projects.cases(projectId, { root });
+  const scope = assessScope(projectId, activeCases, sheet);
   const replayableCount = activeCases.filter((c) => ir.is_replayable(c)).length;
   const unpublishedCount = candidatePublication.listUnpublished({ projectIds: [projectId], root }).length;
   if (!allowPartial && replayableCount === 0 && unpublishedCount === 0) {
@@ -250,6 +271,7 @@ function buildInternal(projectId, out, root, { allowPartial = false } = {}) {
       excel: xlsx,
       markdown,
       bugs,
+      scope: { ...scope, complete: false },
       cases: stats.total,
       passed: stats.passed,
       failed: stats.failed,
@@ -265,6 +287,7 @@ function buildInternal(projectId, out, root, { allowPartial = false } = {}) {
   for (const key of Object.keys(STATUS)) {
     counts[key] = rows.filter((r) => r.status === key).length;
   }
+  if (counts.NotRun || counts.Blocked || unpublishedCount) scope.complete = false;
   const judged = counts.Pass + counts.Fail;
   const functional = exportCases(projectId, activeCases.map((c) => c.id), { outFile: xlsx, root });
   const mdCell = (val) => String(val).replaceAll('|', '\\|').replaceAll('\n', ' ');
@@ -273,6 +296,9 @@ function buildInternal(projectId, out, root, { allowPartial = false } = {}) {
     '',
     `- 被测地址：${info.base_url}`,
     `- 生成时间：${localDisplayTime()}`,
+    scope.complete ? '- 已执行登记范围内的全部场景' : '- 仅汇总已登记用例，尚未证明完整覆盖',
+    ...(scope.incomplete_ids.length ? [`- 缺少功能设计或断言的用例共 ${scope.incomplete_ids.length} 条，涉及 ${scope.incomplete_ids.join('、')}`] : []),
+    ...(scope.counts ? [`- 已设计场景 ${scope.counts.scenarios_covered}/${scope.counts.scenarios_in_scope}，范围外 ${scope.counts.out_of_scope} 项`] : []),
     `- 用例 ${rows.length} 条：通过 ${counts.Pass}，失败 ${counts.Fail}，未执行 ${counts.NotRun}`,
     judged
       ? `- 通过率：${((counts.Pass / judged) * 100).toFixed(1)}%（通过 ÷（通过 + 失败），未执行不计入）`
@@ -289,6 +315,7 @@ function buildInternal(projectId, out, root, { allowPartial = false } = {}) {
     excel: xlsx,
     markdown,
     bugs,
+    scope,
     cases: rows.length,
     passed: counts.Pass,
     failed: counts.Fail,

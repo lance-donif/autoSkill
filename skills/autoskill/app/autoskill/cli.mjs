@@ -545,7 +545,19 @@ function dispatchSecret(args) {
 
 async function dispatchReport(args) {
   const reporting = await import('./reporting.mjs');
-  return [reporting.build(args.project, args.out ?? null, { allowPartial: Boolean(args.allow_partial) }), 0];
+  let sheet = null;
+  if (args.full) {
+    try { sheet = plan.show({ projectId: args.project }); }
+    catch (error) {
+      if (!error.message.includes('还没有用例表')) throw error;
+    }
+  }
+  const result = reporting.build(args.project, args.out ?? null, { allowPartial: Boolean(args.allow_partial), sheet });
+  if (args.full && !result.scope.complete) {
+    result.next_action = '检查 plan coverage、plan show --strict 以及 scope.incomplete_ids，补充未覆盖项或交付部分结果';
+    return [result, 1];
+  }
+  return [result, 0];
 }
 
 async function dispatchTaskReport(args) {
@@ -613,6 +625,7 @@ async function dispatchQa(args) {
   }
   if (args.action === 'finish') {
     const summary = await qaCli.finish({
+      design: args.design,
       title: args.title,
       module: args.module || '',
       category: args.category || '',
@@ -992,6 +1005,7 @@ async function dispatchRecording(args) {
     }
     if (action === 'stop') {
       const summary = await session.stop(args.title, {
+        design: args.design,
         module: args.module || '',
         category: args.category || '',
         planCase: args.plan ?? null,
@@ -1006,6 +1020,9 @@ async function dispatchRecording(args) {
     return [session.status(), 0];
   }
   if (command === 'browser') {
+    if (args.args?.length === 2 && args.args[0] === 'snapshot' && args.args[1] === '--help') {
+      return [{ help: 'browser snapshot [-i] [-c] [--all] [-u] [-d <深度>] [-s <选择器>] [--delta | --full]' }, 0];
+    }
     if (args.args?.[0] === 'batch') {
       const { steps, includeSnapshot, delta } = readBatchInvocation(args);
       return await session.browserBatch(steps, { includeSnapshot, delta });

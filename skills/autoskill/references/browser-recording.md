@@ -7,4 +7,4 @@
 
 ## 录制可复用的自动登录
 
-`secret set` → `record start <项目> --as-login` → `fill` `secret:U/P`（文字码 `browser captcha @图 @框`，滑块 `--headed`）→ `check url_contains` → `record stop --title "登录" --wait`；跨源 `["auth-transfer","<B>"]`。
+`secret set` → `record start <项目> --as-login` → `fill` `secret:U/P`（文字码 `browser captcha @图 @框`，滑块 `--headed`）→ `check url_contains` → `record stop --title "登录" --design '{"module":"登录","preconditions":"未登录且账号有效","steps":["输入有效凭据并登录"],"expected":"进入授权首页"}' --wait`；跨源 `["auth-transfer","<B>"]`。

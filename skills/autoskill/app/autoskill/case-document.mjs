@@ -130,6 +130,15 @@ export function functionalPreconditions(caseObj) {
   return caseObj?.preconditions || '【待确认：必要前置条件】';
 }
 
+export function missingFunctionalFields(c) {
+  const fields = {
+    module: [c.module], preconditions: [functionalPreconditions(c)],
+    steps: functionalSteps(c), expected: [functionalExpected(c)],
+  };
+  return Object.keys(fields).filter(key => !fields[key].length || fields[key].some(value =>
+    typeof value !== 'string' || !value.trim() || /待确认|^未分组$|^TBD$/i.test(value.trim())));
+}
+
 export function apply(caseObj, value) {
   if (value === null || value === undefined) return caseObj;
   if (!isRecord(value)) throw new Error('功能用例设计必须是对象');

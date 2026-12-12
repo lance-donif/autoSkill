@@ -1,7 +1,7 @@
 // Immutable local execution inputs and content-bound receipts for replay evidence.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { chrome } from './browser-config.mjs';
 import * as store from './core/store.mjs';
@@ -106,14 +106,23 @@ export function writeJson(file, value) {
   }
 }
 
-function writeObject(data, root = workspace()) {
+function writeObject(data, root = workspace(), immutableSource = null) {
   const digest = createHash('sha256').update(data).digest('hex');
   const file = join(folder(root), 'objects', digest);
   if (!isFile(file)) {
     mkdirSync(dirname(file), { recursive: true });
     const tmp = join(dirname(file), `.${digest}.${randomUUID().replaceAll('-', '')}.tmp`);
     try {
-      writeFileSync(tmp, data);
+      if (immutableSource) {
+        try {
+          linkSync(immutableSource, tmp);
+        } catch (error) {
+          if (!['EXDEV', 'EPERM', 'EACCES', 'ENOTSUP', 'EMLINK', 'ENOSYS'].includes(error.code)) throw error;
+          writeFileSync(tmp, data);
+        }
+      } else {
+        writeFileSync(tmp, data);
+      }
       renameSync(tmp, file);
     } finally {
       try { unlinkSync(tmp); } catch { /* ignore */ }
@@ -277,7 +286,9 @@ function collectSources(projectId, persist, root = workspace()) {
     const projected = name.startsWith('workflows/') && ['definition.json', 'materialization.json'].includes(name.split('/').pop());
     const data = persist || projected ? domain.readFile(projectId, name, head) : null;
     if (persist) {
-      const frozen = writeObject(data, root);
+      // Both stores address immutable objects by SHA-256. Unlinking either path preserves the other.
+      const source = join(projects.path(projectId, root), 'domain', 'objects', ref.sha256);
+      const frozen = writeObject(data, root, source);
       if (frozen.sha256 !== ref.sha256) throw new Error('来源内容与指定版本不一致');
     }
     files[`domain/${name}`] = { sha256: ref.sha256, size: ref.size };

@@ -78,7 +78,7 @@ function skillText(documents, cases) {
     'autoskill knowledge list ' + pid + '   # 先看索引，再按需 knowledge read',
     'autoskill run ' + pid + '              # 回放全部用例；前置用例自动先执行',
     'autoskill run ' + pid + ' --case <编号>',
-    'autoskill record start ' + pid + '     # 录制新场景，结束时 autoskill record stop --title <标题>',
+    'autoskill record start ' + pid + '     # 录制新场景，结束时 autoskill record stop --title <标题> --design <设计JSON> --wait',
     fence, '', '## 用例', '', '| 编号 | 类型 | 标题 | 前置 |', '| --- | --- | --- | --- |'];
   for (const item of active.slice(0, 20)) {
     const prerequisites = (item.extensions?.depends_on ?? []).join('、');

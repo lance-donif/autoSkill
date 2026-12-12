@@ -774,6 +774,11 @@ async function buildCandidateCase(projectId, payload, {
       c.extensions.covers = [...rowCovers];
     }
   }
+  if (kind === 'ui') {
+    if (payload.as_login && c.module === '未分组') c.module = '登录';
+    const missing = caseDocument.missingFunctionalFields(c);
+    if (missing.length) throw new Error(`请补齐功能用例字段 ${missing.join('、')} 后重试，不能用自动化指令或占位文字代替`);
+  }
   if (current) checkOracleSafety(current, c, { updateExpected: Boolean(updateExpected || autoReuseLogin) });
   // Plaintext credentials allowed directly per AGENTS.md rule #4.
   return [c, current, planFolderPath, designNote];

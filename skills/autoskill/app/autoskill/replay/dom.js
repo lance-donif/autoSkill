@@ -125,8 +125,13 @@
   function find(locator) {
     const value = locator.value;
     switch (locator.by) {
-      case 'css':
-        return Array.from(root.querySelectorAll(value));
+      case 'css': {
+        const match = /^(.*):has-text\((["'])(.*?)\2\)$/.exec(value);
+        if (!match) return Array.from(root.querySelectorAll(value));
+        const needle = norm(match[3]).toLowerCase();
+        if (!needle || !match[1]) throw new Error('请使用 标签:has-text("文字") 或 check contains <目标> <文字>');
+        return Array.from(root.querySelectorAll(match[1])).filter(el => norm(el.textContent).toLowerCase().includes(needle));
+      }
       case 'xpath':
         return xpath(locator);
       case 'testid':

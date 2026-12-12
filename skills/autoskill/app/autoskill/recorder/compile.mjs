@@ -301,7 +301,7 @@ export class Compiler {
         if (cks) headers.Cookie = cks;
         continue;
       }
-      if (DROP_HEADERS.test(name)) continue;
+      if (name.startsWith(':') || DROP_HEADERS.test(name)) continue;
       const shown = name.split('-').map((p) => (p ? p[0].toUpperCase() + p.slice(1).toLowerCase() : '')).join('-');
       if (name.toLowerCase() === 'authorization') {
         const schemeMatch = SCHEME.exec(value);
@@ -572,6 +572,7 @@ export function build(projectId, rec, har, state, title, moduleName = '', catego
   });
   if (moduleName) uiCase.module = moduleName;
   Object.assign(uiCase.extensions, recordingVerification(rec));
+  if (rec.as_login && rec.login_landing_path) uiCase.extensions.login_landing_path = rec.login_landing_path;
   if (Array.isArray(rec.planned_covers) && rec.planned_covers.length) {
     uiCase.extensions.covers = [...rec.planned_covers];
   }
@@ -617,9 +618,10 @@ export function build(projectId, rec, har, state, title, moduleName = '', catego
   if (!rec.steps.some((step) => Object.hasOwn(step, 'assertion'))) {
     compiler.notes.push('没有记录断言：这条 UI 用例只验证动作可以完成；建议用 autoskill check 补充期望');
   }
-  // Captured traffic is provenance. Only a reviewed flow can substitute it for UI.
-  if (compiler.cases.length) uiCase.extensions.recorded_api_ids = compiler.cases.map(c => c.id);
-  const candidates = [uiCase, ...compiler.cases];
+  // Replaying observed requests can repeat writes. Only an independently asserted UI case is submitted here.
+  const candidates = [uiCase];
+  const candidateAuth = { ...auth, ...(rec.as_login ? { ui_case: uiId } : {}) };
+  if (compiler.cases.length) compiler.notes.push('已保留接口观察记录，未自动重发或入库。请先确认业务预期及副作用。');
   candidateVersions(projectId, candidates);
   const source = {
     kind: 'recording',
@@ -633,7 +635,8 @@ export function build(projectId, rec, har, state, title, moduleName = '', catego
   return {
     candidate_id: candidatePublication.identity(projectId, source),
     candidates,
-    candidate_auth: compiler.auth,
+    candidate_auth: candidateAuth,
+    observed_api: compiler.cases,
     candidate_source: source,
     published_ids: [],
     ui_case: {
@@ -645,9 +648,8 @@ export function build(projectId, rec, har, state, title, moduleName = '', catego
       verification: uiCase.extensions.verification,
       recording_status: uiCase.extensions.recording_result?.status ?? 'Unverified',
       depends_on: projects.dependsOn(uiCase),
-      recorded_api_ids: uiCase.extensions.recorded_api_ids ?? [],
     },
-    api_cases: compiler.cases.map((c) => ({ id: c.id, title: c.title, depends_on: projects.dependsOn(c) })),
+    api_cases: [],
     api_traffic: compiler.cases.length ? 'business' : 'none',
     api_new: counts.new,
     api_reused: counts.reused,
@@ -657,8 +659,8 @@ export function build(projectId, rec, har, state, title, moduleName = '', catego
       business_candidates: business.length,
       generated_api_cases: compiler.cases.length,
     },
-    login: Object.fromEntries(['ui_case', 'api_case'].filter((k) => compiler.auth[k]).map((k) => [k, compiler.auth[k]])),
-    secrets: [...secrets.references([uiCase, ...compiler.cases])].sort(),
+    login: Object.fromEntries(['ui_case', 'api_case'].filter((k) => candidateAuth[k]).map((k) => [k, candidateAuth[k]])),
+    secrets: [...secrets.references(candidates)].sort(),
     notes: [...new Set(compiler.notes)],
   };
 }
