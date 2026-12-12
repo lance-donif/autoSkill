@@ -95,7 +95,10 @@ function runFile(file, shardTmp, idx) {
     const err = openSync(errors, 'w');
     let child;
     try {
-      child = spawn(process.execPath, ['--test', '--test-isolation=none', file],
+      // On Windows this Chromium suite can stall after its last hook with zero active resources.
+      // Node still computes its normal test result and exit status before terminating this isolated file.
+      const finish = process.platform === 'win32' && file === 'tests/unit/flow.test.mjs' ? ['--test-force-exit'] : [];
+      child = spawn(process.execPath, ['--test', '--test-isolation=none', ...finish, file],
         { cwd: ROOT, env, stdio: ['ignore', out, err], windowsHide: true });
     } finally {
       closeSync(out);

@@ -1,4 +1,3 @@
-import { createHook } from 'node:async_hooks';
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { createServer } from 'node:http';
@@ -21,19 +20,16 @@ import { explore } from '../../skills/autoskill/app/autoskill/jev-explore.mjs';
 import * as scope from '../../skills/autoskill/app/autoskill/test-scope.mjs';
 import { validate } from '../../skills/autoskill/app/autoskill/replay/ir.mjs';
 
-const pipes = new Map();
-if (process.platform === 'win32') {
-  createHook({
-    init(id, type) {
-      if (type === 'PIPEWRAP') pipes.set(id, new Error('Pipe opened').stack);
-    },
-    destroy(id) { pipes.delete(id); },
-  }).enable();
-}
-
-after(() => {
-  // Emit a diagnostic only if something is keeping this test process alive after all assertions.
-  setTimeout(() => process.stderr.write('Flow resources still active: ' + JSON.stringify(process.getActiveResourcesInfo()) + '\n' + [...pipes.values()].join('\n') + '\n'), 5000).unref();
+after(async () => {
+  if (process.platform !== 'win32') return;
+  // Check for leaked browser and server handles before the Windows test runner exits.
+  const pending = () => process.getActiveResourcesInfo().filter(name =>
+    ['ProcessWrap', 'TCPServerWrap', 'TCPSocketWrap', 'PipeWrap'].includes(name));
+  const deadline = Date.now() + 5000;
+  while (pending().length && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  assert.deepEqual(pending(), []);
 });
 
 const executablePath = process.env.AUTOSKILL_CHROMIUM || '/usr/bin/chromium';
