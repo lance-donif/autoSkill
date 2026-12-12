@@ -53,7 +53,11 @@ jobs:
             node scripts/landmines-summary.mjs "$RUNNER_TEMP/landmines.json" >> "$GITHUB_STEP_SUMMARY"
           fi
   windows-tear:
-    name: Windows Tear layered verification
+    name: Windows Tear ${{ matrix.layer }}
+    strategy:
+      fail-fast: false
+      matrix:
+        layer: [unit, pbt, mbt]
     runs-on: windows-latest
     timeout-minutes: 20
     env:
@@ -70,14 +74,15 @@ jobs:
       - name: Install locked dependencies
         run: npm ci --offline=false --ignore-scripts --no-audit --no-fund
       - name: Select installed Chrome
+        if: matrix.layer == 'unit'
         run: |
           $chrome = Join-Path $env:ProgramFiles 'Google/Chrome/Application/chrome.exe'
           if (!(Test-Path $chrome)) { throw 'Chrome missing' }
           "AUTOSKILL_CHROMIUM=$chrome" >> $env:GITHUB_ENV
-      - name: Run Tear layered suites on Windows
-        run: npm test
+      - name: Run Tear layer on Windows
+        run: npm run test:${{ matrix.layer }}
       - name: Verify the published Windows x64 offline installation
-        if: github.event_name == 'workflow_dispatch' && inputs.windows_release_smoke
+        if: matrix.layer == 'unit' && github.event_name == 'workflow_dispatch' && inputs.windows_release_smoke
         timeout-minutes: 15
         run: |
           $version = (Get-Content -Raw package.json | ConvertFrom-Json).version

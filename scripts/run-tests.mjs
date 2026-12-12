@@ -144,6 +144,7 @@ export async function main(argv = process.argv.slice(2)) {
     );
     let failed = false;
     for (const res of results) {
+      if (res.code === 0 && process.env.GITHUB_ACTIONS) process.stdout.write(res.stdout);
       if (res.code !== 0) {
         failed = true;
         process.stderr.write(`[shard s${res.idx} failed: code=${res.code} signal=${res.signal ?? 'none'}] files=${res.files.join(',')}\n`);

@@ -98,7 +98,8 @@ export function runTearHost(hostFile, {
     cwd: REPO_ROOT,
     env,
     encoding: 'utf8',
-    timeout: 90_000,
+    // Each MBT trial starts a fresh host. Keep the short replay budget independent of trial count.
+    timeout: replay || plantBug ? 90_000 : Math.max(90_000, runs * 3_000),
     windowsHide: true,
   });
   const stdout = (proc.stdout || '').trim();
@@ -116,7 +117,7 @@ export function runTearHost(hostFile, {
     status: proc.status,
     signal: proc.signal,
     stdout,
-    stderr: proc.stderr || '',
+    stderr: [proc.error?.message, proc.stderr].filter(Boolean).join('\n'),
     report: parsed,
   };
 }
