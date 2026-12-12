@@ -91,6 +91,7 @@ function hydrateDraft(session, data = null) {
     ? rec.blocker
     : (typeof rec.blocker === 'string' && rec.blocker ? { category: 'environment', reason: rec.blocker } : null);
   return {
+    turn: rec.turn ?? null,
     session: typeof rec.session === 'string' && rec.session ? rec.session : String(session || ''),
     host_session_id: typeof rec.host_session_id === 'string' ? rec.host_session_id : '',
     task_session_id: typeof rec.task_session_id === 'string' ? rec.task_session_id : '',
@@ -247,6 +248,7 @@ export function clearDraft(session, { keepContext = false, projectId = '', root 
         last_url: current.last_url || nextStart,
         start_url_inherited: Boolean(nextStart),
         steps: [],
+        turn: null,
         actions: [],
         context: [],
         active_frames: [],
@@ -385,11 +387,12 @@ function supersedeFailedAsserts(current) {
   current.steps = current.steps.filter((step, index) => index === last || step?.recording_result?.passed !== false);
 }
 
-export function appendStep(session, step, { startUrl = '', isWrite = false, resetRefs = false, tokenValues = null, root = workspace(), ...meta } = {}) {
+export function appendStep(session, step, { startUrl = '', isWrite = false, resetRefs = false, turn = undefined, tokenValues = null, root = workspace(), ...meta } = {}) {
   return withNamedLock('browser-draft', safeSessionKey(session), () => {
     const current = readDraft(session, { root });
     if (!current.start_url && startUrl) current.start_url = startUrl;
     if (isRecord(tokenValues)) current.token_values = { ...current.token_values, ...tokenValues };
+    if (turn !== undefined) current.turn = turn;
     if (step) {
       const isFrameSensitive = Array.isArray(step.locators) || Array.isArray(step.context);
       if (isFrameSensitive) {
@@ -417,7 +420,7 @@ export function appendStep(session, step, { startUrl = '', isWrite = false, rese
 
 export function recordRawStep(session, args, {
   locators = null, imageLocators = null, found = null, startUrl = '', context = null,
-  recordedValue = null, focusHint = null, tokenValues = null, aiWait = null, root = workspace(), ...meta
+  recordedValue = null, focusHint = null, tokenValues = null, root = workspace(), ...meta
 } = {}) {
   if (!session || !Array.isArray(args) || !args.length) return 0;
   return withNamedLock('browser-draft', safeSessionKey(session), () => {
@@ -477,22 +480,6 @@ export function recordRawStep(session, args, {
     current.refs = {};
     current.active_frames = [];
     current.entry = null;
-    changed = true;
-  } else if (op === 'wait' && ['ai', 'ai_idle', 'thinking'].includes(String(args[1] || '').toLowerCase()) && isRecord(aiWait)) {
-    const aiLocators = Array.isArray(aiWait.locators) && aiWait.locators.length ? aiWait.locators : (Array.isArray(locators) && locators.length ? locators : null);
-    const aiContext = Array.isArray(aiWait.context) && aiWait.context.length ? aiWait.context : (Array.isArray(context) && context.length ? context : null);
-    const waitStep = {
-      action: 'wait_ai_idle',
-      ...(aiLocators ? { locators: aiLocators } : {}),
-      observed_seconds: Number(aiWait.observed_seconds || 1),
-      timeout_seconds: Number(aiWait.timeout_seconds || 120),
-      quiet_ms: Number(aiWait.quiet_ms || 2000),
-    };
-    if (aiContext?.length || aiLocators) {
-      pushScopedStep(waitStep, aiContext || []);
-    } else {
-      current.steps.push(waitStep);
-    }
     changed = true;
   } else if (op === 'press' && args[1]) {
     if (args.length >= 3) {
@@ -608,6 +595,7 @@ export function resetAfterSubmit(session, { consumedSteps = null, nextStartUrl =
     Object.assign(current, {
       start_url: preservedUrl,
       start_url_inherited: Boolean(preservedUrl) && remaining.length === 0,
+      turn: remaining.length ? current.turn : null,
       steps: remaining,
       actions: remaining,
       context: [],

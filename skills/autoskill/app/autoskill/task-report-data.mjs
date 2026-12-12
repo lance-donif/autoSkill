@@ -692,11 +692,13 @@ function overallProjectStatus(cases) {
 }
 
 export function projectDeliverySnapshot(projectId, {
+  checklist = null,
   includeCandidates = true, verificationRunIds = [], coverageReason = '', blocker = null, root = workspace(),
 } = {}) {
   const projectInfo = readProjectInfo(projectId, root);
-  const definitions = projects.cases(projectId, { root });
-  const latest = latestPublishedResults(projectId, definitions, root);
+  const ids = checklist ? new Set(checklist.items.map(item => item.done).filter(Boolean)) : null;
+  const definitions = projects.cases(projectId, { root }).filter(c => !ids || ids.has(c.id));
+  const latest = latestPublishedResults(projectId, definitions, root, { runIds: ids ? verificationRunIds : null });
   const cases = [];
   const runIds = new Set(Array.isArray(verificationRunIds) ? verificationRunIds.filter(Boolean) : []);
   for (const c of definitions) {
@@ -706,6 +708,7 @@ export function projectDeliverySnapshot(projectId, {
   }
   if (includeCandidates) {
     for (const candMeta of candidatePublication.listUnpublished({ projectIds: [projectId], root })) {
+      if (ids && !ids.has(candMeta.case_id)) continue;
       const item = candidateDeliveryItem(candMeta, { root });
       cases.push(item);
       if (item.run_id) runIds.add(item.run_id);
@@ -730,7 +733,8 @@ export function projectDeliverySnapshot(projectId, {
     cases,
     results: summaryRows,
     environment,
-    notes: ['通过冷启验真的用例已入正式用例库，未通过或受阻用例留作候选并写入本报告与 Bug 清单。'],
+    notes: [...(checklist ? ['本次清单共 ' + checklist.items.length + ' 项，已提交 ' + checklist.items.filter(i => i.done).length + ' 项。',
+      ...checklist.items.filter(i => !i.done).map(i => '未提交：' + i.title)] : []), '通过冷启验真的用例已入正式用例库，未通过或受阻用例留作候选并写入本报告与 Bug 清单。'],
     crud: { modules: crudCoverage(cases.map((item) => item.definition)), reason: String(coverageReason || '').trim() },
     ...(isRecord(blocker) ? { blocker: { category: String(blocker.category || ''), reason: String(blocker.reason || '') } } : {}),
     metadata: {

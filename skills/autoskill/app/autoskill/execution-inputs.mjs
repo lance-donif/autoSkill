@@ -194,7 +194,7 @@ export function engineIdentity(engine, browser, root = workspace()) {
   let runtime = {};
   if (browser) {
     if (engine !== 'playwright') throw new Error('旧执行器已下线，请用 Playwright 重新运行');
-    implementations.push('replay/ui.mjs', 'replay/tabs.mjs', 'replay/playwright-driver.mjs', 'in-page-asserter.mjs');
+    implementations.push('replay/ui.mjs', 'replay/ai-turn.mjs', 'replay/tabs.mjs', 'replay/playwright-driver.mjs', 'in-page-asserter.mjs');
     libraries.push('playwright-core');
     runtime = {
       browser: binaryInfo(chrome({ root }), root),
@@ -227,39 +227,7 @@ export function validatePostconditions(casesMap, selected = null) {
   return runner.validatePostconditions(casesMap, selected);
 }
 
-export function buildPlan(chosen, casesMap) {
-  const order = [];
-  const visiting = new Set();
-  const targets = [...new Set(chosen)];
-
-  const visit = (caseId, trail) => {
-    if (order.includes(caseId)) return;
-    if (visiting.has(caseId)) {
-      throw new Error('前置用例形成了循环：' + [...trail, caseId].join(' → '));
-    }
-    if (!Object.hasOwn(casesMap, caseId)) {
-      throw new Error(`前置用例 ${caseId} 不存在或已归档`);
-    }
-    visiting.add(caseId);
-    for (const dep of projects.dependsOn(casesMap[caseId])) {
-      visit(dep, [...trail, caseId]);
-    }
-    visiting.delete(caseId);
-    order.push(caseId);
-  };
-
-  for (let i = 0; i < targets.length; i += 1) {
-    visit(targets[i], []);
-    runner.validatePostconditions(casesMap, order);
-    for (const identity of order) {
-      for (const target of casesMap[identity].extensions?.postconditions ?? []) {
-        if (!targets.includes(target)) targets.push(target);
-      }
-    }
-  }
-  const targetSet = new Set(targets);
-  return order.map((caseId) => [caseId, !targetSet.has(caseId)]);
-}
+export const buildPlan = runner.buildPlan;
 
 function closure(chosen, casesMap) {
   return buildPlan(chosen, casesMap).map(([caseId]) => caseId);
@@ -557,7 +525,7 @@ function seedVariables(environment, account, values) {
   return seed;
 }
 
-function selectCaptureCases(projectId, chosen, candidateCases, candidateAuth, apiOnly, root = workspace()) {
+function selectCaptureCases(projectId, chosen, candidateCases, candidateAuth, apiOnly, uiOnly, mixed, root = workspace()) {
   const active = Object.fromEntries(projects.cases(projectId, { root }).map((c) => [c.id, c]));
   if (candidateCases !== null && candidateCases !== undefined) {
     validateCandidates(candidateCases);
@@ -575,13 +543,15 @@ function selectCaptureCases(projectId, chosen, candidateCases, candidateAuth, ap
   if (!selected.length) throw new Error('项目里还没有可回放的用例；先录制一条');
 
   let auth = candidateAuth == null ? projects.auth(projectId, root) : jsonMapping(candidateAuth, '候选登录配置');
-  const resolvedApiOnly = apiOnly || defaultApiOnly(selected, active);
+  if (uiOnly) auth = Object.fromEntries(Object.entries(auth).filter(([k]) => k !== 'api_case'));
+  const resolvedApiOnly = apiOnly || (!mixed && defaultApiOnly(selected, active));
   if (resolvedApiOnly) {
     auth = Object.fromEntries(Object.entries(auth).filter(([k]) => k !== 'ui_case' && k !== 'state_variables'));
   }
   const extras = authCases(auth, active, resolvedApiOnly);
   const included = closure([...new Set([...selected, ...extras])], active);
   const casesMap = Object.fromEntries(included.map((k) => [k, active[k]]));
+  if (uiOnly && Object.values(casesMap).some(c => c.kind !== 'ui')) throw new Error('纯 UI 路径包含接口依赖');
   if (resolvedApiOnly) {
     const uiCases = Object.entries(casesMap).filter(([, c]) => c.kind === 'ui').map(([k]) => k);
     if (uiCases.length) {
@@ -626,7 +596,7 @@ function attachContextFields(manifest, environment, accountFull, accountSummary,
 }
 
 export function capture(projectId, chosen, engine, {
-  candidateCases = null, candidateAuth = null, apiOnly = false, inputs = null,
+  candidateCases = null, candidateAuth = null, apiOnly = false, uiOnly = false, mixed = false, inputs = null,
   environmentId = null, accountId = null, strictVariables = false, useActiveContext = true, persist = true,
   root = workspace(),
 } = {}) {
@@ -634,7 +604,7 @@ export function capture(projectId, chosen, engine, {
   const values = cleanInputs(inputs);
   return withProjectLock(projectId, () => {
     const [selected, casesMap, auth, resolvedApiOnly] = selectCaptureCases(
-      projectId, chosen, candidateCases, candidateAuth, apiOnly, root,
+      projectId, chosen, candidateCases, candidateAuth, apiOnly, uiOnly, mixed, root,
     );
     const cfg = projects.config(projectId, root);
     const environment = environmentOf(cfg, environmentId, { useActive: useActiveContext });
@@ -654,6 +624,10 @@ export function capture(projectId, chosen, engine, {
       ? loadScopedSession(projectId, platformId, envId, resolvedAccountId, root)
       : {};
     if (strictVariables) {
+      if (environment?.login_required && !accountFull && selected.some(id =>
+        id !== auth.ui_case && id !== auth.api_case && (casesMap[id].extensions?.auth_override?.mode ?? 'inherit') === 'inherit')) {
+        throw new Error('当前环境需要登录，但未配置可用账号');
+      }
       const check = findMissingVariables(casesMap, selected, config, values, {
         auth, account: accountFull, savedSession,
       });
@@ -689,6 +663,9 @@ export function capture(projectId, chosen, engine, {
       credentials,
       saved_session: savedSession,
       api_only: resolvedApiOnly,
+      ui_only: uiOnly,
+      mixed: mixed || (!resolvedApiOnly && Object.values(casesMap).some(c =>
+        projects.dependsOn(c).some(id => casesMap[id]?.kind !== c.kind && id !== auth.ui_case && id !== auth.api_case))),
       inputs: values,
       variables: { ...seed, ...(persist ? { RAND: randomUUID().replaceAll('-', '').slice(0, 6) } : {}) },
     };
@@ -700,13 +677,13 @@ export function capture(projectId, chosen, engine, {
 }
 
 export function freeze(projectId, chosen, engine, {
-  candidateCases = null, candidateAuth = null, apiOnly = false, inputs = null,
+  candidateCases = null, candidateAuth = null, apiOnly = false, uiOnly = false, mixed = false, inputs = null,
   environmentId = null, accountId = null, strictVariables = false, useActiveContext = true, load: loadSpec = null,
   root = workspace(),
 } = {}) {
   return withProjectLock(projectId, () => withNamedLock('input-store', 'replay', () => {
     const manifest = capture(projectId, chosen, engine, {
-      candidateCases, candidateAuth, apiOnly, inputs, environmentId, accountId,
+      candidateCases, candidateAuth, apiOnly, uiOnly, mixed, inputs, environmentId, accountId,
       strictVariables, useActiveContext, persist: true, root,
     });
     if (loadSpec !== null && loadSpec !== undefined) {

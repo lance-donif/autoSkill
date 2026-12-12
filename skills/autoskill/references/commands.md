@@ -1,5 +1,7 @@
 # CLI 命令速查
 
+[流程、并发和逐轮回复断言](flow.md)
+
 前置：`--session <ID>` `--runtime-context <令牌>` `--host-session <ID>`；JSON 输出（退出 `0/1/2`）。
 
 - `context` `<项目>` | `project` `list|create --name <名> [--url]|update|env|account`
@@ -10,7 +12,7 @@
 - `record` `start [--as-login|--no-login|--plan|--headed|--headless]|status|undo|cancel|stop --title <名> [--wait]`
 - `browser` `[--no-snapshot|--delta]` `open|reload|click|fill|select|check|press|upload|dialog|captcha|tab|frame|shadow|links|get|is|describe|wait|screenshot|batch|snapshot [-i|-c|-s|-d|--delta]`
 - `check` `<类型> [目标] [期望] [--attribute|--timeout|--stable-for]` | `login` `<项目> [--force]` | `captcha` `<图>`
-- `run` `<项目> [--case <ID>]... [--kind ui|api] [--candidate <ID>] [--api-only] [--async]` | `run-status` `<ID> [--brief] [--wait]`
+- `run` `<项目> [--case <ID>]... [--kind ui|api] [--candidate <ID>] [--mode selected|ui|api|mixed] [--pool --parallel 2] [--async]` | `run-status` `<ID> [--brief] [--wait]`
 - `report` `<ID>` | `task-report` `<ID> [--retry]` | `failure-context` `<项目|ID> [--case]` | `verify`
 - `export` `postman|scripts <项目>` | `pack` `[--full] [--out]` | `import` `<zip>` | `sync`
 - `schedule` `list|add|remove|run` | `dashboard` `[--port]` | `settings` | `data` `status|migrate` | `doctor` `[--launch]` | `logs` | `demo`

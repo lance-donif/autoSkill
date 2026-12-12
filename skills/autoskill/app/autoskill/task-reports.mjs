@@ -717,6 +717,7 @@ function relinkDelivered(files, sourceExcel) {
 }
 
 export async function forProject(projectId, {
+  checklist = null,
   requirement = null,
   deliveryDir = null,
   verificationRunIds = [],
@@ -726,6 +727,7 @@ export async function forProject(projectId, {
   root = workspace(),
 } = {}) {
   const snapshot = taskReportData.projectDeliverySnapshot(projectId, {
+    checklist,
     includeCandidates,
     verificationRunIds,
     coverageReason,

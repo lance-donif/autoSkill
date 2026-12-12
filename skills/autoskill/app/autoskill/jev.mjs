@@ -1,8 +1,7 @@
-// TypeSafe Jev client: one typed choice per request (operation or element), never selectors, text or code.
-// Same request contract as browser-use/jev-ultrafast; reimplemented here because the repository is Node-only.
+// Private Jev client: one typed choice per request (operation or element), never selectors, text or code.
 import * as dataPreferences from './data-preferences.mjs';
 
-const MODEL_RE = /^jev-[a-z0-9.-]{1,80}$/;
+const MODEL_RE = /^[a-zA-Z0-9_./-]{1,120}$/;
 const RETRY_STATUS = new Set([429, 503, 529]);
 
 let lastStatus = { state: 'idle', at: '', message: '' };
@@ -23,11 +22,12 @@ export function config() {
   } catch {
     saved = dataPreferences.jevSetting({});
   }
-  if (saved.enabled === false) return null;
-  const key = (process.env.AUTOSKILL_JEV_API_KEY || '').trim() || saved.api_key;
-  const url = (process.env.AUTOSKILL_JEV_URL || '').trim() || saved.url;
+  if (!saved.enabled) return null;
+  const fromEnv = process.env.AUTOSKILL_JEV_URL?.trim();
+  const key = fromEnv ? process.env.AUTOSKILL_JEV_API_KEY?.trim() : saved.api_key;
+  const url = fromEnv || saved.url;
   if (!key || !url) return null;
-  return { key, url, model: saved.model, auto: saved.auto, heal: saved.heal };
+  return { key, url, model: saved.model, auto: saved.auto };
 }
 
 /** Whether Jev is usable right now: switched on, with a request URL and a key. */
@@ -66,13 +66,14 @@ export async function decide({ goal, state, criteria, instructions, timeoutMs = 
   const body = JSON.stringify({ model: cfg.model, state: { goal, browser: state }, questions: { next: { type: 'choice', instructions, criteria } } });
   if (body.includes(cfg.key)) throw new JevError('leak', '请求内容里出现了 Jev 密钥，已拒绝发送');
   const started = performance.now();
+  const signal = AbortSignal.timeout(Math.max(1, Math.floor(timeoutMs)));
   for (let attempt = 0; attempt < 2; attempt += 1) {
     let response;
     try {
       response = await fetch(cfg.url, {
         method: 'POST',
         redirect: 'error',
-        signal: AbortSignal.timeout(timeoutMs),
+        signal,
         headers: { Authorization: `Bearer ${cfg.key}`, 'Content-Type': 'application/json' },
         body,
       });

@@ -35,7 +35,8 @@ import * as paths from '../paths.mjs';
 import * as platformAccounts from '../platform-accounts.mjs';
 import * as projects from '../projects.mjs';
 import * as agent from '../recorder/agent.mjs';
-import { AttachedPage, waitForAiIdle } from '../recorder/context.mjs';
+import { recordTurn, turnCommand } from '../recorder/turn.mjs';
+import { AttachedPage } from '../recorder/context.mjs';
 import * as screenshots from '../recorder/screenshots.mjs';
 import {
   createRecordingBuiltins,
@@ -82,6 +83,7 @@ import { register as registerStateEvents } from './state-events.mjs';
 import { register as registerSync } from './sync.mjs';
 import { mountUi } from './ui-assets.mjs';
 import * as jev from '../jev.mjs';
+import { navigationCommands } from '../recorder/navigation.mjs';
 import * as jevExplore from '../jev-explore.mjs';
 
 const THIS_DIR = fileURLToPath(new URL('.', import.meta.url));
@@ -1387,7 +1389,7 @@ async function executeRawInlineAssertion(browserSession, args, timeout, draftMet
     draftSteps = updated.steps.length;
     errMsg += lenient?.elsewhere
       ? `。页面上别处有「${outcome.expected}」：用 ["snapshot"] 找到那个元素的 @编号 重新断言（会替换本条）。`
-      : '。先用 ["snapshot"] 看页面实际显示了什么，改对目标或预期后重新断言（会替换本条）；确认是产品缺陷（页面行为确实不符合需求）时，调 case.submit 并在 payload 里加 "bug":"实际现象"，本条会进入 Bug 清单。';
+      : '。先用 ["snapshot"] 看页面实际显示了什么，按原需求校正定位后重新断言（会替换本条）；确认是产品缺陷（页面行为确实不符合需求）时，调 case.submit 并在 payload 里加 "bug":"实际现象"，本条会进入 Bug 清单。';
   }
   return {
     ok: false,
@@ -2306,9 +2308,18 @@ function isPathCase(item, startUrl, landedUrl, activePath = null) {
   return isNavTitle;
 }
 
-/** Tick every item an already saved case covers, so a list registered or resumed after an interruption shows the real progress. */
-function syncScopeWithCases(projectId) {
-  for (const item of savedCases(projectId)) testScope.tickScope(projectId, { title: item.title, caseId: item.id ?? '' });
+function scopeKey(projectId, hostId, taskId) {
+  const session = taskId || (hostId ? resolveBoundTaskSession(hostId) : '');
+  return testScope.taskKey(projectId, hostId, session);
+}
+
+function checklistIds(checklist) {
+  return checklist ? new Set(checklist.items.map(row => row.done).filter(Boolean)) : null;
+}
+
+function verificationIds(verification, checklist) {
+  const recorded = checklist?.items.flatMap(row => row.run_ids ?? []) ?? [];
+  return [...new Set([...(verification?.run_ids ?? []), ...recorded])];
 }
 
 const scopeLine = (item) => `${item.n}. ${item.title}`;
@@ -2328,11 +2339,13 @@ async function finishAbandonedSession(browserSession) {
     const owed = left?.unreported > 0 || (projectId && candidatePublication.listPendingStaged(projectId).length > 0);
     if (!projectId || _finishing.has(projectId) || !owed) return;
     _finishing.add(projectId);
-    const verification = await caseSubmission.verifyPending(projectId, { headed: null, waitSeconds: 300, allowInProcessFallback: true });
+    const checklist = testScope.readScope(scopeKey(projectId, left.host_session_id, left.task_session_id));
+    const verification = await caseSubmission.verifyPending(projectId, { caseIds: checklistIds(checklist), headed: null, waitSeconds: 300, allowInProcessFallback: true });
     await taskReports.forProject(projectId, {
       requirement: null,
       deliveryDir: null,
-      verificationRunIds: verification?.run_ids ?? [],
+      verificationRunIds: verificationIds(verification, checklist),
+      checklist,
       coverageReason: '会话在出报告前中断：系统已自动验证已保存的用例；没测到的部分下次打开同一网址接着测',
       blocker: null,
     });
@@ -2388,7 +2401,7 @@ async function computeDshStepStatus(hostSessionId, projectId, browserSession) {
     const requiredNext = designCases > 0
       ? '当前单条用例已完成断言：严格遵循“执行一条用例就保存一次”，禁止继续操作下一条！请立即调 autoskill_task(operation="case.submit", request_id="...", payload={title:"...", plan:"TC-..."}) 冷启验真保存到用例库（确认 published_ids 非空、用例库条数增加后再测下一条）'
       : '当前单条用例已完成断言：请立即调 autoskill_task(operation="case.submit", request_id="...", payload={title:"...", steps:["1. ..."], expected:["1. ..."]}) 保存本条用例后再测下一条';
-    const scope = projectScope(effectiveProjectId);
+    const scope = projectScope(scopeKey(effectiveProjectId, hostSessionId, taskSessionId));
     const baseGate = sum.gate || 'READ_ONLY';
     // Cases verified at save time leave nothing staged, yet the session still owes the report that delivers them.
     const reportDue = designCases === 0 && baseGate !== 'BLOCKED' ? Number(activeDraft?.unreported ?? 0) : 0;
@@ -2495,14 +2508,25 @@ async function fallbackDomToggleClick(browserSession, prepared, op) {
   return out?.result?.ok ? out.result : null;
 }
 
-async function runJevAuto(body, request, args) {
+async function runJevAuto(session, request, args, meta) {
   const goal = String(args[1] ?? '').trim();
   if (!goal) throw new Error('auto 需要目标：["auto","进入商品管理的商品列表"]');
   const maxSteps = Math.min(Math.max(Number.parseInt(args[2] ?? '12', 10) || 12, 1), 20);
-  const exec = (next) => executeBrowserRaw({ ...body, args: next }, request);
-  const auto = await jevExplore.explore({ goal, maxSteps, exec });
-  const view = auto.steps.length ? await exec(['snapshot', '--full']).catch(() => null) : null;
-  return { ok: true, data: { auto, ...(isRecord(view?.data) ? view.data : {}) } };
+  const cfg = jev.config();
+  if (!cfg?.auto) return { ok: false, error: '请先配置私有 Jev 服务并启用快速导航' };
+  const draft = browserDraft.readDraft(session);
+  if (draft.context?.length) return { ok: false, error: '请先返回主页面再使用快速导航' };
+  return AttachedPage.open(session, draft, async attached => {
+    const commands = navigationCommands(attached.page, (step, startUrl, url, isWrite) => {
+      browserDraft.appendStep(session, step, { ...meta, startUrl, isWrite, resetRefs: true });
+      browserDraft.updateSnapshot(session, { url, projectId: meta.projectId });
+      pageViews.delete(session);
+    }, () => request._res?.destroyed);
+    try {
+      const auto = await jevExplore.explore({ goal, maxSteps, exec: commands.exec, cfg });
+      return { ok: true, data: { auto, url: attached.page.url() } };
+    } finally { await commands.release(); }
+  }, { useAsync: true });
 }
 
 async function executeBrowserRaw(body, request) {
@@ -2516,10 +2540,12 @@ async function executeBrowserRaw(body, request) {
     ? resolveOrAutoBindProject({ projectId: rawProjectId, hostSessionId, taskSessionId, browserSession, targetUrl: navUrl, dshHost: true })
     : rawProjectId;
   const draftMeta = { hostSessionId, taskSessionId, projectId: projectId || '' };
-  // ["auto", goal, maxSteps?]: Jev clicks through the page by re-entering this handler, so every click is recorded as usual.
-  if (args[0] === 'auto') return await runJevAuto(body, request, args);
-
   return await withRawBrowserQueue(browserSession, async () => {
+    if (args[0] === 'auto') {
+      cancelBrowserIdleTimer(browserSession);
+      try { return await runJevAuto(browserSession, request, args, draftMeta); }
+      finally { touchBrowserIdleTimer(browserSession); }
+    }
     if (args[0] === 'draft') {
       if (/^(clear|reset)$/i.test(args[1] ?? '')) pageViews.delete(browserSession);
       return handleDraftCommand(browserSession, args);
@@ -2587,92 +2613,26 @@ async function executeBrowserRaw(body, request) {
         throw err;
       }
     }
+    if (args[0] === 'assert' || (args[0] === 'wait' && args[1] === 'ai')) {
+      const draft = browserDraft.readDraft(browserSession);
+      if (turnCommand(args)) {
+        cancelBrowserIdleTimer(browserSession);
+        try {
+          const connect = fn => AttachedPage.open(browserSession, draft, fn, { useAsync: true });
+          const { step, turn, data } = await recordTurn(args, draft, connect, () => {
+            if (request._res?.destroyed) throw new Error('等待已断开，请核对原任务');
+          });
+          const updated = browserDraft.appendStep(browserSession, step, {
+            ...draftMeta, turn, startUrl: draft.start_url || draft.last_url,
+          });
+          return { ok: data.passed !== false, data, draft_steps: updated.steps.length,
+            ...(data.passed === false ? { code: 'assertion_failed', error: '本轮回复不符合预期' } : {}) };
+        } finally { touchBrowserIdleTimer(browserSession); }
+      }
+    }
     if (isInlineAssertCommand(args)) {
       return await executeRawInlineAssertion(browserSession, args, timeout, draftMeta, { recordFailure: isDshHost });
     }
-    if (args[0] === 'wait' && ['ai', 'ai_idle', 'thinking'].includes(String(args[1] || '').toLowerCase())) {
-      const subArgs = args.slice(2);
-      let targetToken = null;
-      let maxWaitSec = 300;
-      for (const tok of subArgs) {
-        if (/^\d+(?:\.\d+)?$/.test(String(tok))) maxWaitSec = Math.max(1, Number(tok));
-        else if (!targetToken) targetToken = String(tok);
-      }
-      const curDraft = browserDraft.readDraft(browserSession);
-      const preStartUrl = curDraft.start_url ? '' : await readCurrentBrowserUrl(browserSession);
-      let found = null;
-      if (targetToken) {
-        try {
-          const recCtx = {
-            project_id: draftMeta.projectId || curDraft.project_id || 'default',
-            refs: curDraft.refs,
-            context: curDraft.context,
-            deep: true,
-          };
-          found = await resolveTarget(recCtx, targetToken, true, { browserSession, useAsync: true, preferTop: true });
-        } catch (error) {
-          if (error instanceof RecordError) {
-            return new JSONResponse(
-              { ok: false, code: error.code || 'validation_error', error: error.message, detail: error.message },
-              { status_code: 400 },
-            );
-          }
-          if (error instanceof agent.AgentError) return browserErrorResponse(error);
-          throw error;
-        }
-      }
-      const locators = found?.locators ?? null;
-      const locator = locators?.[0] ?? null;
-      const context = found?.context?.length ? found.context : (curDraft.context ?? []);
-      let waited;
-      try {
-        waited = await AttachedPage.open(
-          browserSession,
-          { project_id: draftMeta.projectId || curDraft.project_id || 'default', context: curDraft.context },
-          (attached) => waitForAiIdle(attached, {
-            locator,
-            context,
-            timeoutSeconds: maxWaitSec,
-            quietMs: 2000,
-            initialGraceMs: 1500,
-          }),
-          { useAsync: true },
-        );
-      } catch (error) {
-        if (error instanceof agent.AgentError) return browserErrorResponse(error);
-        return new JSONResponse(
-          { ok: false, code: 'browser_error', error: error?.message || String(error), detail: error?.message || String(error) },
-          { status_code: 500 },
-        );
-      }
-      touchBrowserIdleTimer(browserSession);
-      const draftSteps = browserDraft.recordRawStep(browserSession, args, {
-        locators,
-        context: found?.context ?? null,
-        startUrl: preStartUrl,
-        aiWait: {
-          observed_seconds: waited.observedSeconds,
-          timeout_seconds: waited.replayTimeoutSeconds,
-          quiet_ms: waited.quietMs,
-          locators,
-          context: found?.context ?? null,
-        },
-        ...draftMeta,
-      });
-      let data = {
-        waited: 'ai_idle',
-        elapsed_ms: waited.elapsedMs,
-        observed_seconds: waited.observedSeconds,
-        replay_timeout_seconds: waited.replayTimeoutSeconds,
-        saw_busy: waited.sawBusy,
-        text_changed: waited.textChanged,
-      };
-      if (isDshHost) {
-        data = { ...data, ...await observePageChange(browserSession, 'wait', draftMeta, false) };
-      }
-      return { ok: true, data, draft_steps: draftSteps };
-    }
-
     const draft = browserDraft.readDraft(browserSession);
     // A case whose first step happens inside an open dialog cannot be replayed: replay enters by URL and the dialog is not there.
     const startsInLayer = isDshHost && existingPid !== null && draft.steps.length === 0 && PAGE_CHANGE_OPS.has(args[0])
@@ -2906,7 +2866,7 @@ async function executeBrowserRaw(body, request) {
       const resumed = projectId || browserDraft.readDraft(browserSession).project_id || '';
       const titles = resumed ? [...new Set(savedCases(resumed).map((item) => String(item.title).slice(0, 30)))] : [];
       if (titles.length) {
-        result = { ...result, saved_cases: titles.slice(0, 15), ...(titles.length > 15 ? { saved_total: titles.length } : {}), note: '这些用例已保存，不用重测；接着状态栏“下一步”点名的往下测' };
+        result = { ...result, saved_cases: titles.slice(0, 15), ...(titles.length > 15 ? { saved_total: titles.length } : {}), note: '历史资产仅供复用，本轮按清单执行，复测优先处理未通过项' };
       }
     }
     if (isDshHost && args[0] === 'eval' && isRecord(result)) {
@@ -3277,8 +3237,12 @@ function registerSettingsRoutes(app) {
     return { saved: name };
   });
 
-  app.get('/api/settings', () => ({ ...dataPreferences.read(), dsh_compaction_state: hostCompactionState, jev_state: { ...jev.status(), available: jev.available() } }));
-  app.put('/api/settings', { body: { required: true } }, ({ body }) => ({ ...dataPreferences.update(body), dsh_compaction_state: hostCompactionState, jev_state: { ...jev.status(), available: jev.available() } }));
+  const publicSettings = settings => {
+    const { api_key, ...jevSettings } = settings.jev;
+    return { ...settings, jev: { ...jevSettings, configured: Boolean(api_key) } };
+  };
+  app.get('/api/settings', () => ({ ...publicSettings(dataPreferences.read()), dsh_compaction_state: hostCompactionState, jev_state: { ...jev.status(), available: jev.available() } }));
+  app.put('/api/settings', { body: { required: true } }, ({ body }) => ({ ...publicSettings(dataPreferences.update(body)), dsh_compaction_state: hostCompactionState, jev_state: { ...jev.status(), available: jev.available() } }));
 }
 
 // What has to be true before a directly tested case starts, in the tester's words. The delivered workbook shows this text.
@@ -3324,7 +3288,7 @@ function verdictNote(verdict, { redo = false } = {}) {
   if (verdict.kind === 'pending') return { result: 'pending', message: `已保存；回放还没有结果${why}，出报告时再验证；继续测下一条` };
   if (!redo) return { result: 'needs_fix', message: `回放仍未通过${why}，已记为待修复并写进报告；继续测下一条` };
   return verdict.category === 'assertion_failed'
-    ? { result: 'redo', message: `这条还没保存：重新回放时断言没通过${why}。本条操作还在：看页面实际显示，重新 ["assert",...]（会替换没通过的那条，预期不要写会随数据变化的内容）后再 case.submit；页面确实有缺陷就在 payload 加 "bug":"实际现象"` }
+    ? { result: 'redo', message: `这条还没保存：重新回放时断言没通过${why}。本条操作还在：看页面实际显示，重新 ["assert",...]（会替换没通过的那条，保持原需求预期）后再 case.submit；页面确实有缺陷就在 payload 加 "bug":"实际现象"` }
     : { result: 'redo', message: `这条还没保存：重新回放没走通${why}。本条操作还在：先 ["restart"] 回到本条起点，换一种点法重做（优先用快照里的 @编号），再 case.submit` };
 }
 
@@ -3390,7 +3354,7 @@ function registerDeletionRoutes(app) {
     if (!projectId) throw new Error('case.submit 需要提供有效的 project_id（或先用 autoskill_browser 打开被测网址自动建项）');
     // A checklist item supplies whatever the call leaves out, so `item: N` alone saves the case the way the user wrote it.
     if (body.item !== undefined && body.item !== null && !body.as_login) {
-      const entry = testScope.readScope(projectId)?.items[Number(body.item) - 1];
+      const entry = testScope.readScope(scopeKey(projectId, hostSessionId, taskSessionId))?.items[Number(body.item) - 1];
       if (!entry) throw new Error(`清单里没有第 ${body.item} 条；条目编号见状态栏“下一步”`);
       for (const field of ['title', 'module', 'steps', 'expected']) {
         if (body[field] === undefined && entry[field] !== undefined) body[field] = entry[field];
@@ -3563,7 +3527,7 @@ function registerDeletionRoutes(app) {
     // A case whose check did not hold is either a mistake in the check or a defect; only the model can say which, and it must say so.
     // Cases bound to a design plan keep the older contract: a failed expectation is recorded as a Fail result of that plan case.
     if (recordedFailure && request.headers.get('x-autoskill-host') === 'dsh' && !body.plan && !String(body.bug ?? '').trim()) {
-      throw new Error('本条最后一个断言没通过，不能当作通过的用例保存。页面行为其实正常：改对目标或预期重新 ["assert",...] 后再提交；确认是产品缺陷：在 payload 里加 "bug":"实际现象" 后重新提交');
+      throw new Error('本条最后一个断言没通过，不能当作通过的用例保存。页面行为其实正常：按原需求校正定位后重新 ["assert",...] 后再提交；确认是产品缺陷：在 payload 里加 "bug":"实际现象" 后重新提交');
     }
     if (request.headers.get('x-autoskill-host') === 'dsh' && String(body.bug ?? '').trim() && isRecord(payload) && !Array.isArray(payload)) {
       payload = { ...payload, recorded_defect: String(body.bug).trim().slice(0, 500) };
@@ -3736,7 +3700,9 @@ function registerDeletionRoutes(app) {
     }
     if (!body.as_login && !redo) {
       try {
-        testScope.tickScope(projectId, { item: body.item ?? null, title: String(body.title ?? ''), caseId: String(receipt?.case_id ?? '') });
+        testScope.tickScope(scopeKey(projectId, hostSessionId, taskSessionId), {
+          item: body.item ?? null, title: String(body.title ?? ''), caseId: stagedId, runIds: receipt.run_ids ?? [],
+        });
       } catch { /* the checklist is bookkeeping: it must never fail a case that is already saved */ }
     }
     if (joinsDataChain && receipt?.candidate_id && !redo && (deferred || verdict)) {
@@ -3865,9 +3831,9 @@ function registerDeletionRoutes(app) {
       items = read.items;
       source = 'cases';
     }
-    testScope.setScope(projectId, items, { source, append: Boolean(body.append) });
-    syncScopeWithCases(projectId);
-    const scope = projectScope(projectId, 10);
+    const key = scopeKey(projectId, hostSessionId, taskSessionId);
+    testScope.setScope(key, items, { source, append: Boolean(body.append) });
+    const scope = projectScope(key, 10);
     const stepStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession || '');
     return {
       ok: true,
@@ -3901,7 +3867,10 @@ function registerDeletionRoutes(app) {
     const coverageReason = String(body.reason ?? '').trim();
     const bounceKey = `${hostSessionId}\0${projectId}`;
     // With a checklist the open items are what is missing; the CRUD verbs and page controls only speak for a task without one.
-    const scopeBefore = isDshHost ? projectScope(projectId, 8) : null;
+    const key = scopeKey(projectId, hostSessionId, taskSessionId);
+    const checklist = isDshHost ? testScope.readScope(key) : null;
+    const scopeBefore = testScope.scopeProgress(checklist, { next: 8 });
+    const caseIds = checklistIds(checklist);
     const scopeOpen = scopeBefore ? scopeBefore.total - scopeBefore.done : 0;
     const activePage = fallbackDraft?.last_url ? observedTestIds.routeKey(fallbackDraft.last_url) : '';
     const gapsBefore = isDshHost && !scopeBefore && crudApplies(projectId, activePage) ? projectCrud(projectId).gaps : [];
@@ -3964,6 +3933,7 @@ function registerDeletionRoutes(app) {
     if (draftSession && agent.controllerPid(draftSession) !== null) cancelBrowserIdleTimer(draftSession);
     const verification = body.verify !== false
       ? await caseSubmission.verifyPending(projectId, {
+        caseIds,
         headed: body.headed ?? null,
         waitSeconds: Number(body.wait_seconds ?? 300),
         allowInProcessFallback: true,
@@ -3972,15 +3942,16 @@ function registerDeletionRoutes(app) {
     const report = await taskReports.forProject(projectId, {
       requirement: body.requirement ?? null,
       deliveryDir: body.delivery_dir ?? null,
-      verificationRunIds: verification?.run_ids ?? [],
+      verificationRunIds: verificationIds(verification, checklist),
+      checklist,
       coverageReason,
       blocker: sessionBlocker,
     });
-    const leftovers = candidatePublication.listUnpublished({ projectIds: [projectId] });
+    const leftovers = candidatePublication.listUnpublished({ projectIds: [projectId] }).filter(item => !caseIds || caseIds.has(item.case_id));
     const crudAfter = projectCrud(projectId);
-    const scopeAfter = projectScope(projectId, 8);
+    const scopeAfter = projectScope(key, 8);
     const scopeLeft = scopeAfter ? scopeAfter.total - scopeAfter.done : 0;
-    const inLibrary = projects.cases(projectId).length;
+    const inLibrary = projects.cases(projectId).filter(c => !caseIds || caseIds.has(c.id)).length;
     const incompleteReasons = [
       ...(inLibrary + leftovers.length === 0 ? ['no_cases：尚未提交任何用例'] : []),
       ...(verification?.timed_out ? ['verification_timeout：冷启验真仍在进行，请稍后再调一次 report.build 等待结果'] : []),
@@ -4013,6 +3984,7 @@ function registerDeletionRoutes(app) {
     const needsFix = leftovers.filter((item) => !defects.includes(item));
     const outcome = {
       in_library: inLibrary,
+      ...(scopeAfter ? { checklist: { total: scopeAfter.total, submitted: scopeAfter.done, remaining: scopeLeft } } : {}),
       product_bugs: defects.map((item) => item.case_id),
       needs_fix: needsFix.map((item) => item.case_id),
       message: `已入用例库 ${inLibrary} 条（可重复回放）；产品缺陷 ${defects.length} 条${defects.length ? '（见 Bug 清单）' : ''}；没通过回放的用例 ${needsFix.length} 条${needsFix.length ? `（${needsFix.map((item) => item.case_id).join('、')}，不是产品缺陷，原因见测试报告）` : ''}。向用户汇报时照这组数字说${needsFix.length ? '，不要说成全部通过' : ''}。`,

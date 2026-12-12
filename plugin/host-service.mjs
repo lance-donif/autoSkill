@@ -381,7 +381,9 @@ export class HostService {
     if (projectId !== undefined) body.project_id = projectId;
     const rawSeconds = typeof args.timeout === 'number' && Number.isFinite(args.timeout) && args.timeout > 0
       ? Math.min(120, args.timeout) : 60;
-    return { body, projectId, timeoutMs: Math.round((rawSeconds + 30) * 1000) };
+    const waiting = body.args[0] === 'wait' && body.args[1] === 'ai' && body.args[2] !== 'arm';
+    const seconds = waiting ? Math.min(86400, Number(body.args.slice(2).find(v => /^\d+(?:\.\d+)?$/.test(v)) ?? 300)) : rawSeconds;
+    return { body, projectId, timeoutMs: Math.round((seconds + 30) * 1000) };
   }
 
   async browser(agent, args, signal) {

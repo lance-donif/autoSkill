@@ -321,24 +321,24 @@ export async function startQueued() {
   const candidates = database.withConnection((conn) => {
     conn.exec('BEGIN');
     try {
-      const active = conn.prepare("SELECT family, project_id, account_lock_key FROM runs WHERE status = 'Running'").all();
+      const active = conn.prepare("SELECT family, project_id, batch_id, account_id, account_lock_key FROM runs WHERE status = 'Running'").all();
       const slots = runner.parallelLimit() - active.length;
       if (slots <= 0) {
         conn.exec('COMMIT');
         return [];
       }
-      const replayProjects = new Set(active.filter((r) => r.family === 'replay').map((r) => r.project_id));
-      const replayAccounts = new Set(active.filter((r) => r.family === 'replay' && r.account_lock_key).map((r) => r.account_lock_key));
+      const replay = active.filter(row => row.family === 'replay');
       const picked = [];
       const queued = conn.prepare(
-        "SELECT id, family, project_id, account_lock_key FROM runs WHERE status = 'Queued' AND cancel = 0 AND delete_requested = 0 ORDER BY created_at, rowid",
+        "SELECT id, family, project_id, batch_id, account_id, account_lock_key FROM runs WHERE status = 'Queued' AND cancel = 0 AND delete_requested = 0 ORDER BY created_at, rowid",
       ).all();
       for (const row of queued) {
         if (row.family === 'replay') {
-          const lockKey = row.account_lock_key || '';
-          if (replayProjects.has(row.project_id) || (lockKey && replayAccounts.has(lockKey))) continue;
-          replayProjects.add(row.project_id);
-          if (lockKey) replayAccounts.add(lockKey);
+          if (replay.some(other =>
+            (row.account_lock_key && row.account_lock_key === other.account_lock_key) ||
+            (row.project_id === other.project_id && !(row.batch_id?.startsWith('flow-') &&
+              row.batch_id === other.batch_id && row.account_id && other.account_id && row.account_id !== other.account_id)))) continue;
+          replay.push(row);
         }
         picked.push(row.id);
         if (picked.length === slots) break;

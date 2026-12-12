@@ -11,6 +11,10 @@
 2. **交付正式用例与报告**：自动生成 14 列 Excel 测试用例表、Markdown 测试简报与 Bug 清单（输出至 `autoSkill交付/`），保留真实 Pass / Fail / Blocked / NotRun / Flaky / Unverified 计数与失败错误包。
 3. **沉淀资产与知识库**：冷启回放通过的 UI 与接口用例自动入库复用（无需再调 AI），支持多环境/多账号切换、接口压测、定时巡检，并用项目知识库保存业务流与路由知识。
 
+## 无模型回放
+
+在回放设置中选择原用例、纯 UI、纯接口或混合路径。独立流程可用环境账号池并发，依赖步骤按顺序传值。同一对话每轮只检查新回复，可等待长任务完成。私有 Jev 只用于可选的录制导航。详见[流程配置与验证示例](skills/autoskill/references/flow.md)。
+
 ## 快速开始（离线包）
 
 Windows 解压即用；Linux / UOS 先按 [Linux-DSH.md](docs/Linux-DSH.md) 运行 `sh setup-linux.sh`。

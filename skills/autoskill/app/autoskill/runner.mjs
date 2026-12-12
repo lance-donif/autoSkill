@@ -73,7 +73,7 @@ export async function prepare(projectId, caseIds = null, engine = 'playwright', 
   candidateCases = null,
   planPath = null,
   candidateAuth = null,
-  apiOnly = false,
+  apiOnly = false, uiOnly = false, mixed = false,
   inputs = null,
   environmentId = null,
   accountId = null,
@@ -85,7 +85,7 @@ export async function prepare(projectId, caseIds = null, engine = 'playwright', 
   const [frozen, manifest] = executionInputs.freeze(projectId, caseIds, chosenEngine, {
     candidateCases,
     candidateAuth,
-    apiOnly,
+    apiOnly, uiOnly, mixed,
     inputs,
     environmentId,
     accountId,
@@ -296,11 +296,12 @@ export function validatePostconditions(casesMap, selected = null) {
 
 export function buildPlan(chosen, casesMap) {
   const order = [];
+  const visited = new Set();
   const visiting = new Set();
-  const targets = [...new Set(chosen)];
+  const targetSet = new Set(chosen);
 
   const visit = (caseId, trail) => {
-    if (order.includes(caseId)) return;
+    if (visited.has(caseId)) return;
     if (visiting.has(caseId)) {
       throw new Error(`前置用例形成了循环：${[...trail, caseId].join(' → ')}`);
     }
@@ -312,19 +313,19 @@ export function buildPlan(chosen, casesMap) {
       visit(dep, [...trail, caseId]);
     }
     visiting.delete(caseId);
+    visited.add(caseId);
     order.push(caseId);
   };
 
-  for (let i = 0; i < targets.length; i += 1) {
-    visit(targets[i], []);
-    validatePostconditions(casesMap, order);
-    for (const identity of order) {
-      for (const target of casesMap[identity].extensions?.postconditions ?? []) {
-        if (!targets.includes(target)) targets.push(target);
-      }
+  for (const id of targetSet) {
+    const first = order.length;
+    visit(id, []);
+    const added = order.slice(first);
+    validatePostconditions(casesMap, added);
+    for (const key of added) {
+      for (const target of casesMap[key].extensions?.postconditions ?? []) targetSet.add(target);
     }
   }
-  const targetSet = new Set(targets);
   return order.map((caseId) => [caseId, !targetSet.has(caseId)]);
 }
 
@@ -364,7 +365,7 @@ export const DETAIL_KEYS = [
   'screenshot_warnings', 'fallbacks', 'reused', 'relogin', 'extracted', 'attempts', 'verification',
   'business_status', 'business_verified', 'performance_status', 'performance_assertions',
   'execution_status', 'execution_blocker', 'last_attempt_status', 'load_user', 'load_iteration',
-  'postcondition_source', 'postcondition_results', 'setup_cases', 'healing_actions', 'healed', 'environment', 'account',
+  'postcondition_source', 'postcondition_results', 'setup_cases', 'healing_actions', 'environment', 'account',
 ];
 
 function completedReplay(caseObj, outcome) {
@@ -616,6 +617,7 @@ export class Session {
     this.accountCredentials = this.manifest._account_credentials || {};
     this.overrideAccounts = this.manifest.override_accounts || {};
     this.apiOnly = Boolean(this.manifest.api_only);
+    this.mixed = Boolean(this.manifest.mixed);
     this.forceLogin = forceLogin || this.apiOnly;
     this.saved = this.apiOnly ? {} : this.manifest.saved_session;
     this._overrideSessions = this.apiOnly ? {} : structuredClone(this.manifest.override_sessions || {});
@@ -892,7 +894,8 @@ export class Session {
       outcome = await this.attempt(
         caseObj,
         index ? 'captcha_retry' : 'case',
-        (attemptId) => ui.runCase(
+        async (attemptId) => {
+          const result = await ui.runCase(
           this.driver,
           caseObj,
           this.config,
@@ -903,7 +906,21 @@ export class Session {
             ...(keepPage && index === 0 ? { keepPage: true } : {}),
             ...(postEnterActions?.length ? { postEnterActions } : {}),
           },
-        ),
+          );
+          if (result.status === 'Pass' && caseObj.extensions?.extract) {
+            const values = Object.create(null);
+            for (const [name, selector] of Object.entries(caseObj.extensions.extract)) {
+              const loc = { by: 'css', value: ui._require_resolved(ir.expand(selector)) };
+              if (await this.driver.count(loc) !== 1) return blocked('提取目标不唯一或不存在：' + name, 'missing_variable');
+              const value = String(await this.driver.read(loc, 'text') ?? '').trim();
+              if (!value) return blocked('页面没有返回：' + name, 'missing_variable');
+              values[name] = value;
+            }
+            this.variables = { ...this.variables, ...values, ...this.explicitInputs };
+            result.extracted = Object.keys(values);
+          }
+          return result;
+        },
       );
       if (outcome.status !== 'Fail' || this.cancelRequested()) break;
       if (firstCaptcha >= 0) {
@@ -1113,7 +1130,7 @@ export class Session {
       }
       return this.apiLogin(caseObj, this.forceLogin);
     }
-    if (!projects.dependsOn(caseObj).length) {
+    if (!this.mixed && !projects.dependsOn(caseObj).length) {
       const fresh = api.newClient(this.config);
       try {
         const outcome = await this.apiReplay(fresh, caseObj, this.variables);
@@ -1229,8 +1246,24 @@ export class Session {
       const state = signedIn || this.environment?.login_required ? savedBucket.ui : null;
       return this._replayWithLoginReuse(driver, caseObj, state, { entry, scope, signedIn, login });
     }
-    const useState = signedIn || this.environment?.login_required ? this.saved?.ui : null;
+    let useState = signedIn || this.environment?.login_required ? this.saved?.ui : null;
+    if (this.mixed && projects.dependsOn(caseObj).length) {
+      const state = this.flowState ?? useState ?? {};
+      const cookies = this.client.jar.serializeSync().cookies.map(c => ({
+        name: c.key, value: c.value, path: c.path || '/', domain: c.hostOnly ? c.domain : '.' + c.domain,
+        secure: Boolean(c.secure), httpOnly: Boolean(c.httpOnly),
+        expires: c.expires && c.expires !== 'Infinity' ? Date.parse(c.expires) / 1000 : -1,
+        sameSite: ({ strict: 'Strict', lax: 'Lax', none: 'None' })[c.sameSite] ?? 'Lax',
+      }));
+      useState = { ...state, origins: state.origins ?? [], cookies };
+      this._postLoginLive = null;
+    }
     let outcome = await this._replayWithLoginReuse(driver, caseObj, useState, { entry, scope, signedIn, login });
+    if (this.mixed && outcome.status === 'Pass') {
+      this.flowState = await driver.storageState();
+      await this.client.close();
+      this.client = api.newClient(this.config, this.flowState);
+    }
     if (outcome.status === 'Fail' && signedIn && !this.relogged && !this.cancelRequested() && !(await this.stillSignedIn(login, caseObj?.extensions?.automation?.start_url || ''))) {
       this.relogged = true;
       const relogin = await this.uiLogin(login, true);

@@ -1,3 +1,4 @@
+import { exportedTurnSupport } from './ai-turn.mjs';
 // Export UI cases as standalone Node 24 (.mjs) scripts that need only playwright-core or ChromeDriver, not autoSkill.
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -126,6 +127,7 @@ export function seStep(step) {
 
 function sharedSupport() {
   return `
+${exportedTurnSupport()}
 function env(name) {
   const value = process.env[name];
   if (value === undefined) throw new Error('缺少凭据环境变量：' + name);
@@ -499,6 +501,10 @@ async function isLocatorVisible(driver, locator) {
 async function evaluateAssertion(driver, step, locator) {
   const op = step.assertion;
   const expected = step.expected;
+  if (op === 'reply_contains' || op === 'reply_equals' || op === 'reply_json') {
+    const reply = turnStates.get(driver.page ?? driver.wd ?? driver)?.reply;
+    return [testReply(op, reply, expected), reply ?? '没有本轮回复'];
+  }
   if (op === 'url') { const u = await driver.url(); return [u === expected, u]; }
   if (op === 'url_contains') { const u = await driver.url(); return [String(u).includes(String(expected)), u]; }
   if (op === 'title') { const t = await driver.title(); return [sameText(expected, t), t]; }
@@ -661,46 +667,10 @@ async function performAction(driver, step, baseUrl, timeout) {
     await driver.exitFrame(step.to ?? 'top');
     return false;
   }
-  if (op === 'wait_ai_idle') {
-    const effectiveTimeout = Number(step.timeout_seconds) || Math.max(stepTimeout, 60);
-    const quietMs = Number(step.quiet_ms) || 2000;
-    const initialGraceMs = Math.min(quietMs, 1500);
-    let locator = null;
-    let fallback = 0;
-    if (ir.locators(step).length > 0) {
-      [locator, fallback] = await chooseLocator(driver, step, Math.min(stepTimeout, effectiveTimeout), false);
-    }
-    const startedAt = performance.now();
-    const deadline = startedAt + effectiveTimeout * 1000;
-    let initialText = null;
-    let lastText = null;
-    let sawBusy = false;
-    let sawChange = false;
-    let stableSince = null;
-    while (true) {
-      const state = await driver.readAiState(locator, { context: step.context ?? [], busyText: step.busy_text });
-      const now = performance.now();
-      if (initialText === null) {
-        initialText = state.text;
-        lastText = state.text;
-      }
-      if (state.busy) {
-        sawBusy = true;
-        stableSince = null;
-      } else if (state.text !== lastText) {
-        if (state.text !== initialText) sawChange = true;
-        lastText = state.text;
-        stableSince = now;
-      } else {
-        if (stableSince === null) stableSince = now;
-        if (now - stableSince >= quietMs && (sawBusy || sawChange || now - startedAt >= initialGraceMs)) break;
-      }
-      if (now >= deadline) {
-        throw new StepError(STEP_TIMEOUT, '等待 AI 回复完成超时：' + ir.describe(step));
-      }
-      await sleepMs(POLL * 1000);
-    }
-    return Boolean(fallback);
+  if (op === 'ai_begin' || op === 'wait_ai_idle') {
+    const result = await replayTurn(driver, step);
+    if (result?.timedOut) throw new StepError(STEP_TIMEOUT, '未确认本轮回复完成，等待超时');
+    return false;
   }
   const actionDeadline = performance.now() + stepTimeout * 1000;
   const need = op !== 'wait_hidden';
@@ -878,7 +848,7 @@ const settleFrame = async (frame, watch, budgetMs, entered = false) => {
   if (!frame.isDetached()) watch.settled.add(frame);
 };
 const DOM_FIND_FN = new Function('root', 'locator', 'return (' + DOM_JS + ')(root).find(locator);');
-const DEFAULT_AI_BUSY_PATTERN = '思考中|正在思考|处理中|正在生成|生成中|深度思考|努力思考|Thinking|Generating|停止生成|Stop generating';
+
 
 function normalizeFramePath(raw) {
   const trimmed = String(raw || '').trim();
@@ -916,47 +886,6 @@ function extractFrameIdentity(candidates, explicitFrameUrl) {
   const wantedPath = normalizeFramePath(frameUrl || srcHint);
   return { wantedPath, srcHint, hasIdentity: hasIdentity || Boolean(wantedPath) };
 }
-
-function buildAiBusyPattern(customList) {
-  const extras = Array.isArray(customList)
-    ? customList.filter((item) => typeof item === 'string' && item.trim())
-      .map((item) => item.trim().replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&'))
-    : [];
-  return extras.length ? DEFAULT_AI_BUSY_PATTERN + '|' + extras.join('|') : DEFAULT_AI_BUSY_PATTERN;
-}
-
-const READ_AI_STATE_FN = (target, busyPattern) => {
-  const isDoc = target && target.nodeType === 9;
-  const doc = isDoc ? target : (target && target.ownerDocument) || document;
-  const win = doc.defaultView || window;
-  const scope = isDoc ? (doc.body || doc.documentElement) : target;
-  if (!scope) return { busy: false, text: '', length: 0 };
-  const busyRe = new RegExp(busyPattern, 'i');
-  const isVisible = (el) => {
-    if (!el || el.nodeType !== 1) return false;
-    const style = win.getComputedStyle(el);
-    if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
-    const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
-  };
-  let busy = false;
-  const busySelector = '[aria-busy="true"], [role="progressbar"], .loading, .thinking, .generating';
-  if (scope.nodeType === 1 && scope.matches && scope.matches(busySelector) && isVisible(scope)) busy = true;
-  if (!busy) {
-    for (const el of scope.querySelectorAll(busySelector)) {
-      if (isVisible(el)) { busy = true; break; }
-    }
-  }
-  if (!busy) {
-    for (const el of scope.querySelectorAll('button, [role="button"], [role="status"], span')) {
-      if (!isVisible(el)) continue;
-      const txt = (el.innerText || el.textContent || '').trim();
-      if (txt && txt.length <= 40 && busyRe.test(txt)) { busy = true; break; }
-    }
-  }
-  const text = (scope.innerText || scope.textContent || '').replace(/\\s+/g, ' ').trim();
-  return { busy, text, length: text.length };
-};
 
 class AssertionDriver {
   constructor(page) {
@@ -1165,39 +1094,6 @@ class AssertionDriver {
     }
     if (savedRootError) throw savedRootError;
     return [];
-  }
-
-  async readAiState(locator = null, options = {}) {
-    const busyPattern = buildAiBusyPattern(options.busyText);
-    if (locator) {
-      const node = await this._one(locator);
-      try { return await node.evaluate(READ_AI_STATE_FN, busyPattern); } finally { await node.dispose(); }
-    }
-    const context = options.context || [];
-    const [, root] = await this._root(context);
-    let state;
-    try { state = await root.evaluate(READ_AI_STATE_FN, busyPattern); } finally { await root.dispose(); }
-    if (!context.length && this._frameStack.length === 0) {
-      const main = this.page.mainFrame();
-      const parts = state.text ? [state.text] : [];
-      let busy = state.busy;
-      for (const frame of this.page.frames()) {
-        if (frame === main || frame.isDetached()) continue;
-        try {
-          const subRoot = await frame.evaluateHandle(() => document);
-          try {
-            const child = await subRoot.evaluate(READ_AI_STATE_FN, busyPattern);
-            if (child.busy) busy = true;
-            if (child.text && (child.busy || child.length > state.length)) parts.push(child.text);
-          } finally { await subRoot.dispose(); }
-        } catch {
-          // Ignore detached or inaccessible child frames.
-        }
-      }
-      const combined = parts.join('\\n');
-      return { busy, text: combined, length: combined.length };
-    }
-    return state;
   }
 
   async _one(locator) {

@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as browserConfig from '../browser-config.mjs';
 import { chrome, displayProblem, headed } from '../browser-config.mjs';
+import { recordTurn, turnCommand } from './turn.mjs';
 import * as candidatePublication from '../candidate-publication.mjs';
 import * as dataRefs from '../data-refs.mjs';
 import * as database from '../database.mjs';
@@ -25,7 +26,7 @@ import * as taskContext from '../task-context.mjs';
 import * as agent from './agent.mjs';
 import * as capture from './capture.mjs';
 import * as compiler from './compile.mjs';
-import { AttachedPage, ElementLookupError, waitForAiIdle } from './context.mjs';
+import { AttachedPage, ElementLookupError } from './context.mjs';
 import * as networkEvidence from './network-evidence.mjs';
 import * as screenshots from './screenshots.mjs';
 
@@ -1773,44 +1774,13 @@ async function runRecordedCommand(rec, args, config, { batch = false, includeSna
     const doc = await currentDoc(rec);
     return after(rec, { result: { [rest[0]]: doc[rest[0]], doc } });
   }
-  if (command === 'wait' && rest.length && ['ai', 'ai_idle', 'thinking'].includes(String(rest[0] || '').toLowerCase())) {
-    const subRest = rest.slice(1);
-    let targetToken = null;
-    let timeoutSec = 300;
-    for (const tok of subRest) {
-      if (/^\d+(?:\.\d+)?$/.test(String(tok))) timeoutSec = Math.max(1, Number(tok));
-      else if (!targetToken) targetToken = String(tok);
-    }
-    let found = null;
-    if (targetToken) found = await resolveTarget(rec, targetToken, true);
-    const locator = found?.locators?.[0] ?? null;
-    const context = found?.context?.length ? found.context : (rec.context ?? []);
-    const waited = await AttachedPage.open(sessionName(), rec, (attached) => waitForAiIdle(attached, {
-      locator,
-      context,
-      timeoutSeconds: timeoutSec,
-      quietMs: 2000,
-      initialGraceMs: 1500,
-    }));
-    const step = {
-      action: 'wait_ai_idle',
-      ...(found?.locators?.length ? { locators: found.locators } : {}),
-      ...(context.length ? { context: structuredClone(context) } : {}),
-      observed_seconds: waited.observedSeconds,
-      timeout_seconds: waited.replayTimeoutSeconds,
-      quiet_ms: waited.quietMs,
-    };
+  if (turnCommand(args)) {
+    const { step, turn, data } = await recordTurn(args, rec, fn => AttachedPage.open(sessionName(), rec, fn));
     rec.steps.push(step);
+    rec.turn = turn;
     saveRec(rec);
-    const result = {
-      waited: 'ai_idle',
-      elapsed_ms: waited.elapsedMs,
-      observed_seconds: waited.observedSeconds,
-      replay_timeout_seconds: waited.replayTimeoutSeconds,
-      saw_busy: waited.sawBusy,
-      text_changed: waited.textChanged,
-    };
-    return batch ? { result } : after(rec, { result });
+    if (data.passed === false) throw new RecordError('本轮回复不符合预期', { code: 'assertion_failed' });
+    return batch ? { result: data } : after(rec, { result: data });
   }
   if (['get', 'is', 'wait', 'screenshot', 'scroll', 'scrollintoview'].includes(command)) {
     const isTargeted = (['get', 'is'].includes(command) && rest.length && !['url', 'title', 'cdp-url'].includes(rest[0]))

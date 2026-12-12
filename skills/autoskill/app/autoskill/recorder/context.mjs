@@ -12,44 +12,6 @@ export const DOM_JS = readFileSync(join(THIS_DIR, '..', 'replay', 'dom.js'), 'ut
 const DOM_TARGET_FN = new Function('root', 'spec', `return (${DOM_JS})(root).target(spec);`);
 const DOM_READ_FN = new Function('root', 'args', `return (${DOM_JS})(root).read(...args);`);
 const DOM_XPATH_LOCATORS_FN = new Function('el', `return (${DOM_JS})(el.ownerDocument).xpathLocators(el);`);
-const DEFAULT_AI_BUSY_PATTERN = '思考中|正在思考|处理中|正在生成|生成中|深度思考|努力思考|Thinking|Generating|停止生成|Stop generating';
-const DOM_AI_STATE_FN = new Function(
-  'root', 'args',
-  `const [locator, busyPattern, busyText] = args;
-  const dom = (${DOM_JS})(root);
-  const scope = locator ? (dom.find(locator)[locator.nth || 0] || null) : (root.body || root);
-  if (!scope) return { busy: false, text: '', length: 0 };
-  const isVisible = (el) => {
-    if (!el || !el.getClientRects || !el.getClientRects().length) return false;
-    const win = el.ownerDocument && el.ownerDocument.defaultView;
-    if (!win) return true;
-    const style = win.getComputedStyle(el);
-    return style.visibility !== 'hidden' && style.display !== 'none' && Number.parseFloat(style.opacity || '1') > 0;
-  };
-  const regex = new RegExp(busyPattern, 'i');
-  const busySel = '[aria-busy="true"], [role="progressbar"], .loading, .thinking, .generating';
-  let busy = false;
-  if (scope.matches && scope.matches(busySel) && isVisible(scope)) busy = true;
-  if (!busy && scope.querySelectorAll) {
-    for (const el of scope.querySelectorAll(busySel)) {
-      if (isVisible(el)) { busy = true; break; }
-    }
-  }
-  const hasBusyText = (el) => {
-    if (!isVisible(el)) return false;
-    const raw = (el.innerText || el.textContent || '').trim();
-    if (!raw || raw.length > 40) return false;
-    return regex.test(raw) || Boolean(busyText && raw.includes(busyText));
-  };
-  if (!busy && hasBusyText(scope)) busy = true;
-  if (!busy && scope.querySelectorAll) {
-    for (const el of scope.querySelectorAll('*')) {
-      if (hasBusyText(el)) { busy = true; break; }
-    }
-  }
-  const norm = String(scope.innerText || scope.textContent || '').replace(/\\s+/g, ' ').trim();
-  return { busy, text: norm, length: norm.length };`,
-);
 const DOM_ELEMENT_FN = new Function(
   'root', '[loc, unique]',
   `const matches = (${DOM_JS})(root).find(loc); return unique && loc.nth === undefined && matches.length > 1 ? false : matches[loc.nth || 0] ?? null;`,
@@ -264,30 +226,6 @@ export class AttachedPage {
     return parts.join('\n');
   }
 
-  async readAiState(locator = null, context = [], options = {}) {
-    const busyText = typeof options?.busyText === 'string' && options.busyText.trim() ? options.busyText.trim() : '';
-    const hasContext = Array.isArray(context) && context.length > 0;
-    if (!locator && !hasContext) {
-      let busy = false;
-      const texts = [];
-      for (const frame of this.page.frames()) {
-        let docHandle = null;
-        try {
-          docHandle = await frame.evaluateHandle(() => document);
-          const state = await docHandle.evaluate(DOM_AI_STATE_FN, [null, DEFAULT_AI_BUSY_PATTERN, busyText]);
-          if (state?.busy) busy = true;
-          if (state?.text) texts.push(state.text);
-        } catch { /* Ignore detached or inaccessible frames. */ } finally {
-          if (docHandle) await docHandle.dispose().catch(() => null);
-        }
-      }
-      const combined = texts.join('\n').trim();
-      return { busy, text: combined, length: combined.length };
-    }
-    const state = await this.evaluate(DOM_AI_STATE_FN, [locator, DEFAULT_AI_BUSY_PATTERN, busyText], hasContext ? context : []);
-    return state || { busy: false, text: '', length: 0 };
-  }
-
   read(locator, what, arg = null, context = null) { return this.evaluate(DOM_READ_FN, [locator, what, arg], context); }
 
   async element(locator, context = null, { unique = false } = {}) {
@@ -342,58 +280,4 @@ export class AttachedPage {
     });
     return [lines.join('\n'), refs];
   }
-}
-
-// Wait until AI thinking/streaming stops and visible text stays quiet, returning observed timing for replay.
-export async function waitForAiIdle(attached, {
-  locator = null,
-  context = [],
-  timeoutSeconds = 300,
-  quietMs = 2000,
-  initialGraceMs = 1500,
-  busyText = '',
-} = {}) {
-  const startedAt = Date.now();
-  const maxMs = Math.max(1000, Math.round(Number(timeoutSeconds || 300) * 1000));
-  const deadline = startedAt + maxMs;
-  const pollMs = 300;
-  const initial = await attached.readAiState(locator, context, { busyText });
-  let lastText = initial.text;
-  let lastChangeAt = startedAt;
-  let sawBusy = Boolean(initial.busy);
-  let textChanged = false;
-  let timedOut = false;
-
-  while (Date.now() < deadline) {
-    await new Promise((done) => { setTimeout(done, pollMs); });
-    const now = Date.now();
-    const state = await attached.readAiState(locator, context, { busyText });
-    if (state.busy) {
-      sawBusy = true;
-      lastChangeAt = now;
-    }
-    if (state.text !== lastText) {
-      textChanged = true;
-      lastText = state.text;
-      lastChangeAt = now;
-    }
-    const elapsed = now - startedAt;
-    const quietFor = now - lastChangeAt;
-    if (!state.busy && quietFor >= quietMs && (sawBusy || textChanged || elapsed >= initialGraceMs + quietMs)) {
-      break;
-    }
-  }
-  const elapsedMs = Date.now() - startedAt;
-  if (Date.now() >= deadline) timedOut = true;
-  const observedSeconds = Math.max(1, Math.ceil(elapsedMs / 1000));
-  const replayTimeoutSeconds = Math.min(600, observedSeconds + 120);
-  return {
-    elapsedMs,
-    observedSeconds,
-    replayTimeoutSeconds,
-    quietMs,
-    sawBusy,
-    textChanged,
-    timedOut,
-  };
 }

@@ -28,9 +28,13 @@ export const ACTIONS = {
   dialog: [false, ['response']],
   frame_enter: [true, []],
   frame_exit: [false, []],
+  ai_begin: [false, ['reply_selector']],
   wait_ai_idle: [false, []],
 };
 export const ASSERTIONS = {
+  reply_contains: [false, ['expected']],
+  reply_equals: [false, ['expected']],
+  reply_json: [false, ['expected']],
   visible: [true, []],
   hidden: [true, []],
   enabled: [true, []],
@@ -55,9 +59,10 @@ export const ACTION_NAMES = {
   select: '选择', wait_visible: '等待出现', wait_hidden: '等待消失', tab_new: '新建标签页',
   tab_switch: '切换标签页', tab_close: '关闭标签页', tab_sync: '跟随新窗口或关闭返回', captcha: '识别验证码并填入',
   upload: '上传文件', dialog: '处理弹窗',
-  frame_enter: '进入 iframe', frame_exit: '离开 iframe', wait_ai_idle: '等待 AI 回复完成',
+  frame_enter: '进入 iframe', frame_exit: '离开 iframe', ai_begin: '记录本轮起点', wait_ai_idle: '等待 AI 回复完成',
 };
 export const ASSERTION_NAMES = {
+  reply_contains: '本轮回复包含', reply_equals: '本轮回复等于', reply_json: '本轮 JSON 包含',
   visible: '可见', hidden: '不可见', enabled: '可用', disabled: '禁用', count: '数量为', min_count: '数量至少为', text: '文本为', contains: '文本包含', not_contains: '文本不包含',
   value: '输入值为', checked: '勾选状态为', attribute: '属性', url: '地址为', url_contains: '地址包含', title: '页面标题为',
   table_sum_equals: '明细累加等于汇总', formula_equals: '公式计算等于',
@@ -437,8 +442,8 @@ function checkFrameExit(step, where) {
 
 function checkWaitAiIdle(step, where) {
   if (Object.hasOwn(step, 'timeout_seconds') && step.timeout_seconds !== undefined) {
-    if (!Number.isFinite(step.timeout_seconds) || step.timeout_seconds <= 0 || step.timeout_seconds > 600) {
-      throw new ValueError(`${where}：wait_ai_idle 的 timeout_seconds 必须在 (0, 600] 之间`);
+    if (!Number.isFinite(step.timeout_seconds) || step.timeout_seconds <= 0 || step.timeout_seconds > 86400) {
+      throw new ValueError(`${where}：wait_ai_idle 的 timeout_seconds 必须在 (0, 86400] 之间`);
     }
   }
   if (Object.hasOwn(step, 'observed_seconds') && step.observed_seconds !== undefined) {
@@ -451,11 +456,7 @@ function checkWaitAiIdle(step, where) {
       throw new ValueError(`${where}：wait_ai_idle 的 quiet_ms 必须在 200 到 30000 之间`);
     }
   }
-  if (Object.hasOwn(step, 'busy_text') && step.busy_text !== undefined) {
-    if (!Array.isArray(step.busy_text) || !step.busy_text.every(isNonemptyString)) {
-      throw new ValueError(`${where}：wait_ai_idle 的 busy_text 必须是非空字符串数组`);
-    }
-  }
+
 }
 
 function checkCaptcha(step, context, where) {
@@ -488,6 +489,12 @@ function checkStep(step, table, key, where) {
   if (step.action === 'dialog') checkDialog(step, where);
   if (step.action === 'frame_enter') checkFrameEnter(step, where);
   if (step.action === 'frame_exit') checkFrameExit(step, where);
+  if (op === 'ai_begin') {
+    for (const field of ['reply_selector','busy_selector','done_selector','error_selector']) {
+      if (Object.hasOwn(step, field) && !isNonemptyString(step[field])) throw new ValueError(where + '：请填写有效的 ' + field);
+    }
+  }
+  if (op.startsWith('reply_') && !isNonemptyString(step.expected)) throw new ValueError(where + '：本轮预期不能为空');
   if (step.action === 'wait_ai_idle') checkWaitAiIdle(step, where);
   if (op === 'count' || op === 'min_count') {
     const dynamic = typeof step.expected === 'string' && /^\$\{ENV:[A-Za-z_][A-Za-z0-9_]*\}$/.test(step.expected);
@@ -602,6 +609,19 @@ export function validate(automation) {
   const actions = get(automation, 'actions', []);
   const assertions = get(automation, 'assertions', []);
   if (!Array.isArray(actions) || !Array.isArray(assertions)) throw new ValueError('actions 与 assertions 必须是数组');
+  let turn = 'none';
+  for (const step of [...actions, ...assertions]) {
+    if (step?.action === 'ai_begin') {
+      if (turn === 'pending') throw new ValueError('上一轮缺少等待步骤');
+      turn = 'pending';
+    } else if (step?.action === 'wait_ai_idle') {
+      if (turn !== 'pending') throw new ValueError('等待前缺少本轮起点 ai_begin，请重新录制');
+      turn = 'ready';
+    } else if (String(step?.assertion).startsWith('reply_') && turn !== 'ready') {
+      throw new ValueError('本轮断言前必须记录起点并等待回复完成');
+    } else if (step?.action && turn === 'ready') turn = 'none';
+  }
+  if (turn === 'pending') throw new ValueError('本轮缺少 wait_ai_idle');
   for (const [index, step] of actions.entries()) {
     const where = `第 ${index + 1} 步`;
     if (isObject(step) && Object.hasOwn(step, 'assertion')) checkStep(step, ASSERTIONS, 'assertion', where);

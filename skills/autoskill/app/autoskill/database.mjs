@@ -300,7 +300,10 @@ export function claimRun(runId, pid, maximum, token = '', root = workspace()) {
     AND NOT EXISTS (SELECT 1 FROM runs active
     WHERE active.status = 'Running'
     AND active.family = 'replay' AND runs.family = 'replay'
-    AND (active.project_id = runs.project_id
+    AND ((active.project_id = runs.project_id AND NOT (
+      runs.batch_id IS NOT NULL AND runs.batch_id GLOB 'flow-????????????'
+      AND active.batch_id IS runs.batch_id AND active.account_id != '' AND runs.account_id != ''
+      AND active.account_id != runs.account_id))
     OR (runs.account_lock_key != '' AND active.account_lock_key = runs.account_lock_key)))`, [now(), pid, token, ownerIdentity(pid, root), runId, maximum], root).changes);
 }
 

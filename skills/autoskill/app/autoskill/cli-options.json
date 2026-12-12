@@ -1397,6 +1397,9 @@
           "help": "验证 record stop 或工作流返回的候选任务标识，通过后发布可复用用例"
         }
       ],
+      [["--mode"], {"choices":["ui","api","mixed","selected"],"help":"纯 UI、纯接口、混合或按所选用例回放"}],
+      [["--parallel"], {"type":"int","help":"独立流程的最大并发数，配合账号池使用"}],
+      [["--pool"], {"action":"store_true","help":"从当前环境分配账号"}],
       [
         [
           "--api-only"

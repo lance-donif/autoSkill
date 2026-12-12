@@ -607,8 +607,6 @@ function resultHeading(row) {
     row.detail.reused ? h('span', { class: 'tag', style: 'margin-left:6px' }, '复用登录态') : null,
     row.detail.relogin ? h('span', { class: 'tag', style: 'margin-left:6px' }, '已自动重新登录') : null,
     row.detail.fallbacks ? h('span', { class: 'tag', style: 'margin-left:6px', title: '首选定位没有匹配，用了备选定位' }, '定位已降级') : null,
-    row.detail.healed?.length ? h('span', { class: 'tag', style: 'margin-left:6px',
-      title: row.detail.healed.map((item) => `第 ${item.step} 步「${item.name}」：${item.from} → ${item.to}`).join('\n') }, 'AI 自愈') : null,
     caseAccountTag(row),
     stateResults(row)),
   kindTag(row.kind), h('span', { class: 'sub num', style: 'min-width:72px;text-align:right' }, fmtDuration(row.duration_ms))];
@@ -707,7 +705,8 @@ function stepTimeline(steps, definition = false) {
     const state = definition ? null : step.status;
     const observed = !definition && state !== 'not_run';
     const elapsed = observed && step.ms != null && !(step.error && step.ms === 0) ? fmtDuration(step.ms) : '';
-    const facts = [stepStates[state], elapsed, observed && step.error].filter(Boolean);
+    const first = observed && step.wait?.first_ms != null ? '首段回复 ' + fmtDuration(step.wait.first_ms) : '';
+    const facts = [stepStates[state], first, elapsed, observed && step.error].filter(Boolean);
     const badge = runStepBadge(step);
     return h('li', { class: state || '' },
       h('span', { class: 'step-text' }, badge.cls && [h('span', { class: 'tag ' + badge.cls }, badge.label), ' '], badge.body,

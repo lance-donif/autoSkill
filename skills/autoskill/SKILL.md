@@ -11,7 +11,7 @@ description: 离线直测闭环：读取记忆复用、无计划按上下文自�
 
 1. **打开与绑项**：首步 `autoskill_browser({args:["open","<网址>"]})` 自动建/绑项目（默认省略 `project_id`，严禁传 `dsh-*` 会话 ID 或中文名）。
 2. **复用检查**：已有 `active` 用例全覆盖目标功能时，直接调 `run.start`。
-3. **探页与登录（全项目唯一 1 条）**：用 `["snapshot"]` 看整页文字和可点元素（只看一块加 `"-s","<CSS 选择器>"`）；每个动作返回的 `changes` 是页面刚发生的变化（新行里的 `@eN` 可直接用）、`messages` 是页面弹出的提示，`changes` 为“页面没有变化”说明这一步没生效，据此判断成败，不必每步重新快照；返回里有 `dialog` 说明浏览器确认框挡住了页面，先 `["dialog","accept"]`（确定）或 `["dialog","dismiss"]`（取消）再继续（无 `@eN` 文字菜单用 `click "text=名称"`，自定义组件/悬停/隐藏上传调 `discover` 取 `click_target`，禁 `eval` 注入 `.click()`）；跨 iframe 操作会自动录制 `frame_enter`/`frame_exit`；AI 对话/思考/流式回复用 `["wait","ai"]` 等待生成结束（自动录制 `wait_ai_idle`，回放超时按实测耗时 + 120s 计算）；验证码用 `["captcha","auto","@eN"]`（禁手拼缺 `image` 的 `captcha` 动作）。登录成功后提交 1 次；浏览器被关闭后重新 `open` 并重新登录的，登录成功后照常再调一次（自动复用已有登录用例，不会重复入库）：
+3. **探页与登录（全项目唯一 1 条）**：用 `["snapshot"]` 看整页文字和可点元素（只看一块加 `"-s","<CSS 选择器>"`）；每个动作返回的 `changes` 是页面刚发生的变化（新行里的 `@eN` 可直接用）、`messages` 是页面弹出的提示，`changes` 为“页面没有变化”说明这一步没生效，据此判断成败，不必每步重新快照；返回里有 `dialog` 说明浏览器确认框挡住了页面，先 `["dialog","accept"]`（确定）或 `["dialog","dismiss"]`（取消）再继续（无 `@eN` 文字菜单用 `click "text=名称"`，自定义组件/悬停/隐藏上传调 `discover` 取 `click_target`，禁 `eval` 注入 `.click()`）；跨 iframe 操作会自动录制 `frame_enter`/`frame_exit`；AI 对话每轮先标记回复起点，再发送并等待本轮结束（见下文）；验证码用 `["captcha","auto","@eN"]`（禁手拼缺 `image` 的 `captcha` 动作）。登录成功后提交 1 次；浏览器被关闭后重新 `open` 并重新登录的，登录成功后照常再调一次（自动复用已有登录用例，不会重复入库）：
    `autoskill_task({operation:"case.submit",request_id:"s0",payload:{title:"账号登录",as_login:true,steps:["1. 输入账号密码并登录"],expected:["1. 登录成功进入系统"]}})`
 4. **定测试范围（不写计划、不建待办，读完直接测）**：
    - **给了测试用例文件**：`autoskill_task({operation:"scope.set",request_id:"c1",payload:{file:"<用例表的绝对路径>"}})`，系统读出每条用例登记成清单；之后按状态栏点名的编号逐条执行，每条断言后 `case.submit` 只需带 `item:<编号>`（标题、步骤、预期沿用原文）。
@@ -30,7 +30,9 @@ description: 离线直测闭环：读取记忆复用、无计划按上下文自�
    每次 `case.submit` 会当场重新回放这条用例，结果在返回的 `[回放]` 行：通过即已入用例库；提示“这条还没保存”时照提示改一次（重新断言，或 `["restart"]` 后重做）再提交。
    断言没通过的用例不能直接保存：页面其实正常就改对断言再提交；确认是产品缺陷才在 payload 加 `"bug":"实际现象"` 提交，它会进 Bug 清单。
    进入一个新页面，先只做导航并断言页面标题，保存为「进入XX页」；之后本页每个功能各存一条，系统自动复用这段路径，Excel 里仍显示完整步骤。
-   AI 对话：发送后 `["wait","ai"]`，再两条断言——生成完成（如“已完成”状态）与回复内容。
+   AI 对话每轮发送前用 `["wait","ai","arm",".assistant",".done"]`（换成真实回复与完成标记 CSS），发送后用 `["wait","ai","3600"]` 和 `["assert","reply_contains","原需求预期"]`。只验本轮，超时先核对，禁止重发或放宽断言。
+
+   批量回放、接口与页面联动、账号池或长任务先读 [流程回放](references/flow.md)。仅按已确认的业务路径串联，接口失败不得换 UI 掩盖。
 6. **收尾三件套交付**：全部测完后调 `report.build`：
    `autoskill_task({operation:"report.build",request_id:"r1",payload:{}})`
    返回 `status:"coverage_incomplete"` 表示还有没测的：按返回的 `scope`（清单里没测的）、`missing`（增删改查）和 `untested_controls`（页面上没用过的功能）补测后再调；不在本次范围或页面确实没有该功能时再调一次并写 `payload:{reason:"原因"}`。返回 `status:"complete"` 才算完成；`status:"incomplete"` 时按 `incomplete_reasons` 处理或如实说明。

@@ -6,7 +6,7 @@ const CLICKABLE = new Set(['button', 'link', 'tab', 'menuitem', 'menuitemcheckbo
   'radio', 'option', 'treeitem']);
 const TYPEABLE = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton']);
 // Consequential controls stay with the test model: it decides whether and how to test them.
-const DENY = /删除|移除|清空|支付|付款|提交|发布|退出|注销|logout|log\s*out|sign\s*out|delete|remove|pay/i;
+const DENY = /删除|移除|清空|支付|付款|提交|发布|退出|注销|logout|log\s*out|sign\s*out|delete|remove|pay|confirm|submit|publish|保存|确认|同意|购买|发送|下单|重置|save|send|buy|reset/i;
 const LINE = /^\s*-\s+(\w+)(?:\s+"((?:[^"\\]|\\.)*)")?[^\n]*?\bref=(e\d+)/;
 const TEXT_LINE = /^\s*-\s+StaticText\s+"((?:[^"\\]|\\.)*)"/;
 
@@ -82,6 +82,9 @@ export async function explore({ goal, maxSteps = 12, maxMs = 45000, minConfidenc
     }
     lastText = text;
     const page = parseSnapshot(text);
+    const words = goal.toLowerCase().match(/[a-z0-9]+|[\u4e00-\u9fff]{2}/g) ?? [];
+    const score = item => words.filter(word => item.name.toLowerCase().includes(word)).length;
+    page.clickable.sort((a, b) => score(b) - score(a));
     const criteria = {};
     page.clickable.slice(0, 120).forEach((item, index) => { criteria[`a${index}`] = `点击 ${cleanTitle(item)}`; });
     criteria.NEED_INPUT = page.fields.length
@@ -95,6 +98,7 @@ export async function explore({ goal, maxSteps = 12, maxMs = 45000, minConfidenc
         goal,
         cfg,
         instructions: INSTRUCTIONS,
+        timeoutMs: Math.max(1, Math.min(20000, maxMs - (performance.now() - started))),
         criteria,
         state: {
           url: snap.data.origin ?? '',
@@ -108,6 +112,7 @@ export async function explore({ goal, maxSteps = 12, maxMs = 45000, minConfidenc
       return finish('decision_error', `${error.message}；照常一步步操作`);
     }
     decisions += 1;
+    if (performance.now() - started >= maxMs) return finish('budget', '已到时间上限');
     if (decision.confidence < minConfidence) {
       const top = Object.entries(decision.probabilities).sort((a, b) => b[1] - a[1]).slice(0, 3)
         .map(([id, p]) => `${criteria[id]}（${Math.round(p * 100)}%）`).join('、');

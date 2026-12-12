@@ -1,3 +1,4 @@
+import { validateRoutes } from './flow.mjs';
 // Declarative case submission and safe self-update engine backed by cold replay.
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -479,6 +480,19 @@ function normalizeExpectedProse(value) {
 }
 
 function applyMetadata(c, payload, current) {
+  const flow = payload.extensions?.flow ?? current?.extensions?.flow;
+  if (flow) c.extensions.flow = validateRoutes(flow);
+  if (c.kind === 'ui') {
+    const outputs = payload.extract ?? current?.extensions?.extract;
+    if (outputs != null) {
+      if (!isRecord(outputs)) throw new Error('页面提取规则必须为对象');
+      for (const [key, value] of Object.entries(outputs)) {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || ['__proto__','constructor','prototype','RAND','password','username'].includes(key)
+          || typeof value !== 'string' || !value.trim()) throw new Error('页面提取需要变量名和唯一 CSS 选择器');
+      }
+      c.extensions.extract = structuredClone(outputs);
+    }
+  }
   if (Object.hasOwn(payload.extensions ?? {}, 'postconditions')) {
     const checks = payload.extensions.postconditions;
     if (!Array.isArray(checks) || !checks.length || checks.some((id) => typeof id !== 'string' || !id.trim())
@@ -1063,15 +1077,16 @@ export function replayRow(runIds, caseId, { root = workspace() } = {}) {
 }
 
 export async function verifyPending(projectId, {
+  caseIds = null,
   engine = 'playwright', headed = null, waitSeconds = 300, allowInProcessFallback = true,
   runner = null, jobs = null, planMod = null, cliMod = null, root = workspace(),
 } = {}) {
-  let merged = candidatePublication.mergePending(projectId, { root });
+  let merged = candidatePublication.mergePending(projectId, { root, caseIds });
   let queued = null;
   let retryIds = null;
   if (!merged) {
     // Nothing newly staged: rejoin a verification cut short by a timeout, or retry cases the environment blocked.
-    const resume = candidatePublication.resumable(projectId, { root });
+    const resume = candidatePublication.resumable(projectId, { root, caseIds });
     if (!resume) {
       return { verified: 0, candidate_id: null, run_id: null, run_ids: [], status: 'noop', published_ids: [], unpublished: {} };
     }

@@ -610,18 +610,19 @@ export function restage(candidateId, { root = workspace() } = {}) {
 const MAX_VERIFY_BATCHES = 3;
 
 // Find a verification worth rejoining: runs still in flight, or cases the environment blocked that deserve another try.
-export function resumable(projectId, { root = workspace() } = {}) {
+export function resumable(projectId, { caseIds = null, root = workspace() } = {}) {
   const active = new Set(projects.cases(projectId, { root }).map((c) => c.id));
   const tasks = listCandidateTasks(root)
     .filter((t) => t.project_id === projectId && !t.superseded_by && Array.isArray(t.batches) && t.batches.length > 0)
     .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
   for (const task of tasks) {
+    if (caseIds && !task.cases.some(c => caseIds.has(c.id))) continue;
     const runIds = Array.isArray(task.batches.at(-1).run_ids) ? task.batches.at(-1).run_ids : [];
     const inFlight = runIds.some((id) => ['Queued', 'Running'].includes(one('SELECT status FROM runs WHERE id = ?', [id], root)?.status));
     if (inFlight) return { task, run_ids: runIds, retry_ids: [] };
     if (task.batches.length >= MAX_VERIFY_BATCHES) continue;
     const retryIds = task.cases
-      .filter((c) => !active.has(c.id) && candidateRunMeta(task, c.id, root).candidate_status === 'blocked')
+      .filter((c) => (!caseIds || caseIds.has(c.id)) && !active.has(c.id) && candidateRunMeta(task, c.id, root).candidate_status === 'blocked')
       .map((c) => c.id);
     if (retryIds.length) return { task, run_ids: [], retry_ids: retryIds };
   }
@@ -638,9 +639,19 @@ function rewriteLoginDeps(caseObj, rewrites) {
 }
 
 // Consolidate all unverified staged candidate tasks into one batch for single-shot verification.
-export function mergePending(projectId, { root = workspace() } = {}) {
+export function mergePending(projectId, { caseIds = null, root = workspace() } = {}) {
   return withProjectLock(projectId, () => {
-    const pending = listPendingStaged(projectId, root);
+    const all = listPendingStaged(projectId, root);
+    const required = new Set(caseIds);
+    if (caseIds) {
+      const owners = new Map(all.flatMap(task => task.cases.map(c => [c.id, task])));
+      for (const id of required) {
+        for (const c of owners.get(id)?.cases ?? []) {
+          for (const dep of projects.dependsOn(c)) required.add(dep);
+        }
+      }
+    }
+    const pending = caseIds ? all.filter(t => t.cases.some(c => required.has(c.id))) : all;
     if (!pending.length) return null;
     const casesMap = new Map();
     const mergedAuth = { ...projects.auth(projectId, root) };

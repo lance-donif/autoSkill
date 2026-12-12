@@ -1,5 +1,6 @@
 // The list of things one task has to test, owned by the server: registered once, ticked off by saved cases.
 // A weak model loses track of a long scope held only in its context; a countdown it is shown after every step keeps it going.
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join } from 'node:path';
 import { localPath, workspace } from './paths.mjs';
@@ -38,7 +39,10 @@ function scopeFile(projectId, root = workspace()) {
   return join(localPath(root), 'test-scope', `${String(projectId || '').replace(SAFE_ID, '_') || 'default'}.json`);
 }
 
-// The list belongs to the project, not to a host session: a run that was interrupted is picked up by the next session.
+export function taskKey(projectId, hostId, sessionId) {
+  const task = sessionId || hostId;
+  return task ? createHash('sha256').update(JSON.stringify([projectId, task])).digest('hex') : projectId;
+}
 function readStored(projectId, root) {
   try {
     const data = JSON.parse(readFileSync(scopeFile(projectId, root), 'utf8'));
@@ -86,15 +90,17 @@ export function setScope(projectId, rawItems, { source = 'items', append = false
   const incoming = (Array.isArray(rawItems) ? rawItems : []).map(normalizeItem).filter(Boolean);
   if (!incoming.length) throw new ScopeError('scope.set 需要 items（要测的条目标题数组）或 file（用例/需求文件的绝对路径）');
   const stored = readStored(projectId, root);
-  const known = new Map((stored?.items ?? []).map((item) => [titleKey(item.title), item]));
+  const definition = ({ done, run_ids, ...spec }) => JSON.stringify(spec);
   const items = append ? [...(stored?.items ?? [])] : [];
-  const seen = new Set(items.map((item) => titleKey(item.title)));
+  const seen = new Set(items.map(definition));
   for (const item of incoming) {
-    const key = titleKey(item.title);
+    const key = definition(item);
     if (seen.has(key)) continue;
     seen.add(key);
-    const before = known.get(key);
-    items.push(before?.done ? { ...item, done: before.done } : item);
+    items.push(item);
+  }
+  if (!append && stored && JSON.stringify(items.map(definition)) === JSON.stringify(stored.items.map(definition))) {
+    return readScope(projectId, { root });
   }
   if (items.length > MAX_SCOPE_ITEMS) throw new ScopeError(`清单最多 ${MAX_SCOPE_ITEMS} 条，这次共 ${items.length} 条：先按模块分批测`);
   writeStored(projectId, append && stored?.source ? stored.source : source, items, root);
@@ -105,22 +111,18 @@ export function setScope(projectId, rawItems, { source = 'items', append = false
  * Mark the item a saved case covers: by its number when given, otherwise the first open item whose title says the same thing.
  * Returns the item, or null when the case is outside the list.
  */
-export function tickScope(projectId, { item = null, title = '', caseId = '' } = {}, { root = workspace() } = {}) {
+export function tickScope(projectId, { item = null, title = '', caseId = '', runIds = [] } = {}, { root = workspace() } = {}) {
   const stored = projectId ? readStored(projectId, root) : null;
   if (!stored) return null;
   const number = Number(item);
   let index = item !== null && item !== '' && Number.isInteger(number) && number >= 1 && number <= stored.items.length ? number - 1 : -1;
   if (index < 0) {
     const wanted = titleKey(title);
-    if (wanted.length >= 4) {
-      index = stored.items.findIndex((candidate) => {
-        const known = titleKey(candidate.title);
-        return !candidate.done && known.length >= 4 && (known === wanted || known.includes(wanted) || wanted.includes(known));
-      });
-    }
+    const matches = stored.items.filter(c => titleKey(c.title) === wanted);
+    if (matches.length === 1) index = stored.items.indexOf(matches[0]);
   }
-  if (index < 0) return null;
-  stored.items[index] = { ...stored.items[index], done: String(caseId || stored.items[index].done || 'saved') };
+  if (index < 0 || !caseId) return null;
+  stored.items[index] = { ...stored.items[index], done: caseId, run_ids: runIds };
   writeStored(projectId, stored.source, stored.items, root);
   return { n: index + 1, ...stored.items[index] };
 }

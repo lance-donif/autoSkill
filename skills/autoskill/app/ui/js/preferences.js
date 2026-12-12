@@ -89,3 +89,15 @@ function savePreference(key, value) {
 
 export const setTheme = (theme) => savePreference('theme', theme);
 export const setHeaded = (headed) => savePreference('headed', headed);
+
+const replayKey = () => 'autoskill.replay.' + preferenceDataId();
+export function replayOptions() {
+  let value;
+  try { value = JSON.parse(sessionStorage.getItem(replayKey())); } catch { value = null; }
+  const mode = ['ui','api','mixed'].includes(value?.mode) ? value.mode : 'selected';
+  const pool = value?.pool === true;
+  return { mode, pool, parallel: pool && [2,4,8,16,32].includes(value.parallel) ? value.parallel : 1 };
+}
+export function updateReplay(patch) {
+  sessionStorage.setItem(replayKey(), JSON.stringify({ ...replayOptions(), ...patch }));
+}

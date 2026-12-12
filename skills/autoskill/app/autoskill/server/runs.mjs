@@ -5,6 +5,7 @@ import * as database from '../database.mjs';
 import * as executionInputs from '../execution-inputs.mjs';
 import * as projects from '../projects.mjs';
 import * as ir from '../replay/ir.mjs';
+import { queueFlow } from '../flow.mjs';
 import * as runner from '../runner.mjs';
 import * as taskReports from '../task-reports.mjs';
 import * as taskState from '../task-state.mjs';
@@ -141,6 +142,14 @@ async function createRuns(body) {
   let firstError = null;
   for (const item of items) {
     try {
+      if (body.mode || body.pool || body.parallel != null) {
+        const runs = await queueFlow(item.project_id, item.case_ids, engine, {
+          mode: body.mode, pool: body.pool, parallel: body.parallel, headed: body.headed,
+          environmentId: item.environment_id, accountId: item.account_id, inputs: item.inputs, batchId: batch,
+        });
+        created.push(...runs);
+        continue;
+      }
       if (batchRequest) {
         const check = _preflightCheck(item.project_id, item);
         if (!check.ok) {
@@ -181,9 +190,10 @@ async function createRuns(body) {
     throw new Error('没有可运行的用例');
   }
   return {
-    batch_id: batch,
+    batch_id: batch ?? created[0]?.batch_id ?? null,
     runs: created.map((r) => ({
       id: r.id,
+      batch_id: r.batch_id,
       project_id: r.project_id,
       total: r.total,
       environment_id: r.environment_id || '',
@@ -282,6 +292,8 @@ export function register(app) {
       planPath: run.plan_path,
       inputs: manifest.inputs ?? null,
       apiOnly: Boolean(manifest.api_only),
+      uiOnly: Boolean(manifest.ui_only),
+      mixed: Boolean(manifest.mixed),
       environmentId: run.environment_id || null,
       accountId: run.account_id || null,
     });

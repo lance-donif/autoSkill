@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe } from 'node:test';
@@ -167,7 +167,8 @@ describe('Layer 2 PBT — ZIP, XLSX, cursor paging, and portable path-ref invari
         const full = join(root, ...rel.split('/'));
         const stored = dataRefs.store(full, root);
         assert.equal(stored, rel);
-        assert.equal(dataRefs.resolve(stored, root), full);
+        // Windows TEMP may use an 8.3 alias. Resolve the directory, as the leaf need not exist.
+        assert.equal(dataRefs.resolve(stored, root), join(realpathSync.native(root), ...rel.split('/')));
         assert.throws(() => dataRefs.resolve(`../${rel}`, root), /离开当前数据根|以外/);
       } finally {
         rmSync(root, { recursive: true, force: true });

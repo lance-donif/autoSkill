@@ -617,6 +617,8 @@ export function build(projectId, rec, har, state, title, moduleName = '', catego
   if (!rec.steps.some((step) => Object.hasOwn(step, 'assertion'))) {
     compiler.notes.push('没有记录断言：这条 UI 用例只验证动作可以完成；建议用 autoskill check 补充期望');
   }
+  // Captured traffic is provenance. Only a reviewed flow can substitute it for UI.
+  if (compiler.cases.length) uiCase.extensions.recorded_api_ids = compiler.cases.map(c => c.id);
   const candidates = [uiCase, ...compiler.cases];
   candidateVersions(projectId, candidates);
   const source = {
@@ -643,6 +645,7 @@ export function build(projectId, rec, har, state, title, moduleName = '', catego
       verification: uiCase.extensions.verification,
       recording_status: uiCase.extensions.recording_result?.status ?? 'Unverified',
       depends_on: projects.dependsOn(uiCase),
+      recorded_api_ids: uiCase.extensions.recorded_api_ids ?? [],
     },
     api_cases: compiler.cases.map((c) => ({ id: c.id, title: c.title, depends_on: projects.dependsOn(c) })),
     api_traffic: compiler.cases.length ? 'business' : 'none',

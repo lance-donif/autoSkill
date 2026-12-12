@@ -805,6 +805,7 @@ async function dispatchDashboard(args) {
 }
 
 async function dispatchCandidateRun(args) {
+  if (args.mode || args.pool || args.parallel != null) throw new Error('候选验真使用已录制路径，入库后可选择回放模式和账号池');
   const task = candidatePublication.read(args.candidate);
   if (task.project_id !== args.project) throw new Error('候选任务属于其他项目');
   const taskIds = new Set(task.cases.map((c) => c.id));
@@ -865,7 +866,21 @@ async function dispatchExecution(args) {
       environmentId: args.environment ?? null,
       ...(args.account ? { accountId: args.account } : {}),
     };
-    run = await runner.create(args.project, chosen, args.engine, opts);
+    if (args.mode || args.pool || args.parallel != null) {
+      if (args.api_only && args.mode && args.mode !== 'api') throw new Error('--api-only 不能和其他回放模式同时使用');
+      if (args.parallel > 1 && !args.async) throw new Error('并发任务请使用 --async 在后台执行');
+      const { queueFlow } = await import('./flow.mjs');
+      const runs = await queueFlow(args.project, chosen, args.engine, {
+        ...opts, mode: args.api_only ? 'api' : args.mode, pool: Boolean(args.pool), parallel: args.parallel ?? 1,
+      });
+      run = runs[0];
+      if (runs.length > 1) {
+        const worker = await (await import('./server/jobs.mjs')).ensureWorker();
+        return [{ batch_id: run.batch_id, run_ids: runs.map(r => r.id), worker }, 0];
+      }
+    } else {
+      run = await runner.create(args.project, chosen, args.engine, opts);
+    }
     if (args.async) {
       const jobsMod = await import('./server/jobs.mjs');
       jobsMod.ensureWorker();

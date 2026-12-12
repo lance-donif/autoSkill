@@ -2,7 +2,7 @@
 import { Component, h as v, render } from '../vendor/preact-10.29.1.js';
 import { h, icon, api, attempt, route, scope, setScope, isDefaultScope, rangeText, RANGES, DEFAULT_RANGE, refresh, toast } from './core.js';
 import { menuButton, menuItem, preferredHeaded, setHeaded, confirm } from './ui.js';
-import { preferenceDataId } from './preferences.js';
+import { preferenceDataId, replayOptions, updateReplay } from './preferences.js';
 import { Glyph } from './ui-components.js';
 import { renderNavigation } from './navigation.js';
 
@@ -106,11 +106,11 @@ const JEV_STATES = { ok: '最近调用：成功', auth: '最近调用：密钥�
 
 function jevNote(setting, live) {
   if (!setting.enabled) return '关闭时不调用 Jev';
-  if (!setting.api_key) return '填写密钥后生效';
+  if (!setting.configured && !live?.available) return '请填写私有服务地址和密钥';
   return JEV_STATES[live?.state] ?? '已保存，尚未调用';
 }
 
-/** TypeSafe Jev: switch, request URL, key, fast exploration (DSH ["auto"]) and replay locator self-heal. */
+/** Private service for recording. Replay never calls a model. */
 async function jevRows(host, toggle, row) {
   let saved = await api('/settings');
   const save = async (patch) => {
@@ -119,18 +119,23 @@ async function jevRows(host, toggle, row) {
     return saved;
   };
   const draw = () => {
-    const setting = saved.jev ?? { enabled: false, url: '', api_key: '', auto: true, heal: true };
+    const setting = saved.jev ?? { enabled: false, url: '', api_key: '', auto: true };
     const rows = [row('Jev', jevNote(setting, saved.jev_state), toggle('Jev', setting.enabled, (on) => save({ enabled: on })))];
     if (setting.enabled) {
       const url = h('input', { class: 'input mono', value: setting.url, placeholder: 'https://…', 'aria-label': 'Jev 请求地址', spellcheck: false });
-      url.addEventListener('change', () => attempt(() => save({ url: url.value.trim() }), url));
-      const key = h('input', { class: 'input mono', value: setting.api_key, placeholder: 'apikey_…', 'aria-label': 'Jev 密钥', spellcheck: false });
-      key.addEventListener('change', () => attempt(() => save({ api_key: key.value.trim() }), key));
-      rows.push(
-        row('请求地址', null, url),
-        row('密钥', null, key),
-        row('快速探索', 'DSH 里用 ["auto","目标"] 连续点击进页面', toggle('快速探索', setting.auto, (on) => save({ auto: on }))),
-        row('回放自愈', '定位失效时按步骤意图重找元素，断言不自愈', toggle('回放自愈', setting.heal, (on) => save({ heal: on }))));
+      const model = h('input', { class: 'input mono', value: setting.model, 'aria-label': '模型名称' });
+      const key = h('input', { type: 'password', class: 'input mono', autocomplete: 'new-password',
+        placeholder: setting.configured ? '已配置，留空保留' : '输入密钥', 'aria-label': 'Jev 密钥' });
+      const apply = h('button', { class: 'btn sm', onClick: () => attempt(async () => {
+        const patch = { url: url.value.trim(), model: model.value.trim() };
+        if (!patch.url || (!key.value.trim() && (!setting.configured || patch.url !== setting.url))) throw new Error('请输入地址和密钥');
+        if (key.value.trim()) patch.api_key = key.value.trim();
+        await save(patch);
+        toast('导航设置已保存');
+      }, apply) }, '保存连接');
+      rows.push(row('服务地址', null, url), row('模型', null, model), row('密钥', null, key),
+        row('仅录制时使用', '回放不调用模型', apply),
+        row('快速导航', null, toggle('快速导航', setting.auto, on => save({ auto: on }))));
     }
     host.replaceChildren(...rows);
   };
@@ -153,7 +158,20 @@ export function runSettings() {
     const row = (title, note, control) => h('div', { class: 'setting-row' },
       h('div', { class: 'grow' }, h('div', { class: 'setting-title' }, title), note && h('div', { class: 'setting-note' }, note)), control);
     menu.classList.add('settings');
-    menu.append(
+    const execution = h('div', { class: 'flow-settings' });
+    const select = (label, choices, value, change) => h('select', { class: 'input', 'aria-label': label,
+      onChange: event => change(event.target.value) }, choices.map(([id, name]) => h('option', { value: id, selected: id === value }, name)));
+    const draw = () => {
+      const { mode, pool, parallel } = replayOptions();
+        execution.replaceChildren(row('回放方式', '仅本窗口生效', select('回放方式',
+          [['selected','按所选用例'],['ui','纯 UI'],['api','纯接口'],['mixed','混合流程']], mode, next => updateReplay({ mode: next }))),
+          row('自动分配账号', pool ? '使用当前环境的账号池' : '沿用所选账号',
+            toggle('自动分配账号', pool, on => { updateReplay({ pool: on, parallel: on ? 2 : 1 }); draw(); })));
+        if (pool) execution.append(row('并发上限', '按可用账号和执行槽位分配', select('并发上限',
+          [1,2,4,8,16,32].map(n => [n, String(n)]), parallel, n => updateReplay({ parallel: Number(n) }))));
+    };
+    draw();
+    menu.append(execution, h('div', { class: 'menu-sep' }),
       row('显示浏览器窗口', null, toggle('显示浏览器窗口', preferredHeaded(), (on) => setHeaded(on))),
       row('使用本机 Chrome', browser.mode === 'system' ? (browser.system ? '启动失败时使用随包浏览器' : '没有找到本机 Chrome') : null,
         toggle('使用本机 Chrome', browser.mode === 'system', async (on) => {
@@ -163,10 +181,11 @@ export function runSettings() {
           return saved;
         })));
     const compaction = h('div', {});
-    menu.append(compaction);
+    const advanced = h('details', { class: 'flow-advanced' }, h('summary', {}, '录制与模型'), compaction);
+    menu.append(advanced);
     compactionRows(compaction, toggle, row).catch(() => compaction.remove());
     const jevHost = h('div', {});
-    menu.append(jevHost);
+    advanced.append(jevHost);
     jevRows(jevHost, toggle, row).catch(() => jevHost.remove());
     const clearBtn = h('button', {
       class: 'btn danger sm',

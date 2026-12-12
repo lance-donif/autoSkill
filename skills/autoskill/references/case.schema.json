@@ -120,6 +120,17 @@
         "oracle": {
           "$ref": "#/$defs/oracle"
         },
+        "flow": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "enum": ["ui", "api", "mixed"] },
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": { "type": "string", "pattern": "\\S" }
+          }
+        },
         "postconditions": {
           "type": "array",
           "minItems": 1,
@@ -301,6 +312,11 @@
     "uiStep": {
       "type": "object",
       "properties": {
+        "reply_selector": { "type": "string", "minLength": 1 },
+        "done_selector": { "type": "string", "minLength": 1 },
+        "busy_selector": { "type": "string", "minLength": 1 },
+        "error_selector": { "type": "string", "minLength": 1 },
+        "quiet_ms": { "type": "number", "minimum": 200, "maximum": 30000 },
         "timeout_seconds": {
           "type": "number",
           "minimum": 0,

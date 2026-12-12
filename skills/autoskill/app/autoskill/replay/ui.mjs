@@ -6,7 +6,7 @@ import * as executionInputs from '../execution-inputs.mjs';
 import * as inPageAsserter from '../in-page-asserter.mjs';
 import { scrubText } from '../runtime-log.mjs';
 import * as secrets from '../secrets.mjs';
-import { healLocator } from './heal.mjs';
+import { replayTurn, testReply, turnStates } from './ai-turn.mjs';
 import * as ir from './ir.mjs';
 
 export const LOCATOR = 'locator_not_found';
@@ -110,8 +110,6 @@ export async function chooseLocator(driver, step, timeout, need = true) {
     }
     if (!need || elapsed >= timeout) {
       if (need) {
-        const healed = await healLocator(driver, step, candidates);
-        if (healed && (await driver.count(healed).catch(() => 0)) === 1) return [healed, candidates.length];
         if (lastError) throw lastError;
         throw new StepError(LOCATOR, `页面上找不到：${candidates.map((c) => ir.describe_locator(c)).join(' / ')}`);
       }
@@ -204,6 +202,10 @@ function sameFocusHint(actual, expected) {
 export async function evaluate(driver, step, locator) {
   const op = step.assertion;
   const expected = ir.expand(step.expected);
+  if (op === 'reply_contains' || op === 'reply_equals' || op === 'reply_json') {
+    const reply = turnStates.get(driver.page ?? driver.wd ?? driver)?.reply;
+    return [testReply(op, reply, expected), reply ?? '没有本轮回复'];
+  }
   if (op === 'url') {
     const u = await driver.url();
     return [u === expected, u];
@@ -517,47 +519,11 @@ export async function perform(driver, step, baseUrl, allowed, timeout, rebase = 
     await driver.exitFrame(step.to ?? 'top');
     return false;
   }
-  if (op === 'wait_ai_idle') {
-    const effectiveTimeout = Number(step.timeout_seconds) || Math.max(stepTimeout, 60);
-    const quietMs = Number(step.quiet_ms) || 2000;
-    const initialGraceMs = Math.min(quietMs, 1500);
-    let locator = null;
-    let fallback = 0;
-    if (ir.locators(step).length > 0) {
-      [locator, fallback] = await chooseLocator(driver, step, Math.min(stepTimeout, effectiveTimeout), false);
-    }
-    const startedAt = performance.now();
-    const deadline = startedAt + effectiveTimeout * 1000;
-    let initialText = null;
-    let lastText = null;
-    let sawBusy = false;
-    let sawChange = false;
-    let stableSince = null;
-    while (true) {
-      checkCancel(driver);
-      const state = await driver.readAiState(locator, { context: step.context ?? [], busyText: step.busy_text });
-      const now = performance.now();
-      if (initialText === null) {
-        initialText = state.text;
-        lastText = state.text;
-      }
-      if (state.busy) {
-        sawBusy = true;
-        stableSince = null;
-      } else if (state.text !== lastText) {
-        if (state.text !== initialText) sawChange = true;
-        lastText = state.text;
-        stableSince = now;
-      } else {
-        if (stableSince === null) stableSince = now;
-        if (now - stableSince >= quietMs && (sawBusy || sawChange || now - startedAt >= initialGraceMs)) break;
-      }
-      if (now >= deadline) {
-        throw new StepError(TIMEOUT, `等待 AI 回复完成超时：${ir.describe(step)}`);
-      }
-      await sleepMs(POLL * 1000);
-    }
-    return Boolean(fallback);
+  if (op === 'ai_begin' || op === 'wait_ai_idle') {
+    const result = await replayTurn(driver, step, () => checkCancel(driver));
+    if (result) driver.lastWait = { elapsed_ms: result.elapsedMs, first_ms: result.firstMs, saw_busy: result.sawBusy };
+    if (result?.timedOut) throw new StepError(TIMEOUT, '未确认本轮回复完成，等待超时');
+    return false;
   }
   const actionDeadline = performance.now() + stepTimeout * 1000;
   const need = op !== 'wait_hidden';
@@ -694,7 +660,6 @@ export async function runSetup(driver, stages, config, evidenceDir, screenshotNa
     };
     if (result.screenshot_warnings) receipt.screenshot_warnings = result.screenshot_warnings;
     if (result.healing_actions?.length) receipt.healing_actions = result.healing_actions;
-    if (result.healed?.length) receipt.healed = result.healed;
     receipts.push(receipt);
     if (receipt.status !== 'Pass') break;
   }
@@ -1016,6 +981,7 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
     });
     acted = true;
 
+    turnStates.delete(driver.page ?? driver);
     const actionList = automation.actions ?? [];
     for (let actionIdx = 0; actionIdx < actionList.length; actionIdx += 1) {
       const step = actionList[actionIdx];
@@ -1038,16 +1004,11 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
           continue;
         }
         const scope = typeof driver.actionScope === 'function' ? driver.actionScope(step) : null;
-        const healMark = driver.healedLog?.length ?? 0;
+
         try {
           if (await perform(driver, step, baseUrl, allowed, timeout, rebase)) {
             row.fallback = true;
             outcome.fallbacks += 1;
-          }
-          if ((driver.healedLog?.length ?? 0) > healMark) {
-            row.healed = driver.healedLog.at(-1);
-            outcome.healed ??= [];
-            outcome.healed.push({ step: actionIdx + 1, text: row.text, ...row.healed });
           }
         } catch (err) {
           if (!scope?.canSwallow?.(err)) throw err;
@@ -1067,6 +1028,7 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
         ir.check_origin(await driver.url(), allowed);
         row.status = 'done';
       } finally {
+        if (step.action === 'wait_ai_idle' && driver.lastWait) row.wait = driver.lastWait;
         row.ms = Math.round(performance.now() - clock);
         if (headed()) {
           await sleepMs(WATCH_PAUSE * 1000);
@@ -1202,11 +1164,9 @@ export async function runCase(driver, caseObj, config, evidenceDir, screenshotNa
     ...receipts.flatMap((item) => item.healing_actions ?? []),
     ...(outcome.healing_actions ?? []),
   ];
-  const mergedHealed = [...receipts.flatMap((item) => item.healed ?? []), ...(outcome.healed ?? [])];
   return {
     ...outcome,
     ...(mergedHealing.length ? { healing_actions: mergedHealing } : {}),
-    ...(mergedHealed.length ? { healed: mergedHealed } : {}),
     setup_cases: receipts,
     steps: [...setupSteps, ...outcome.steps.map((item) => ({ ...item, index: item.index + setupSteps.length }))],
     screenshots: [...receipts.flatMap((item) => item.screenshots), ...outcome.screenshots],
