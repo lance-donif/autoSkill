@@ -1,6 +1,6 @@
 // Parallel LPT-sharded Node 24 runner over Tear's official layers (unit / pbt / mbt).
 import { spawn } from 'node:child_process';
-import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, closeSync, constants, openSync, readFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism, tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -87,30 +87,32 @@ function runFile(file, shardTmp, idx) {
       TMP: shardTmp,
       PBT_FAILURE_DIR: 'none',
     };
-    const child = spawn(
-      process.execPath,
-      // This child already isolates the file. Avoid a second runner process and inherited IPC pipes.
-      ['--test', '--test-isolation=none', file],
-      { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
-    );
-    const out = [];
-    const err = [];
+    // Browser subprocesses may inherit a Windows pipe. Capture logs in files so only the
+    // test process controls completion, and never wait for a descendant to close stdout.
+    const output = join(shardTmp, 'stdout.log');
+    const errors = join(shardTmp, 'stderr.log');
+    const out = openSync(output, 'w');
+    const err = openSync(errors, 'w');
+    let child;
+    try {
+      child = spawn(process.execPath, ['--test', '--test-isolation=none', file],
+        { cwd: ROOT, env, stdio: ['ignore', out, err], windowsHide: true });
+    } finally {
+      closeSync(out);
+      closeSync(err);
+    }
+    let failure = '';
     const timer = setTimeout(() => {
-      err.push(Buffer.from(`\n[shard s${idx} timeout after 180s] file=${file}\n`, 'utf8'));
+      failure = `[shard s${idx} timeout after 180s] file=${file}`;
       child.kill('SIGKILL');
     }, 180_000);
-    child.stdout.on('data', (c) => out.push(c));
-    child.stderr.on('data', (c) => err.push(c));
-    child.on('error', (error) => {
-      clearTimeout(timer);
-      resolveDone({ code: 127, signal: null, file, idx, stdout: '', stderr: error.message });
-    });
+    child.on('error', error => { failure = error.message; });
     child.on('close', (code, signal) => {
       clearTimeout(timer);
-      const stdout = Buffer.concat(out).toString('utf8');
-      const stderr = Buffer.concat(err).toString('utf8');
+      const stdout = readFileSync(output, 'utf8');
+      const stderr = [readFileSync(errors, 'utf8'), failure].filter(Boolean).join('\n');
       const hasSummary = /(?:ℹ|#)\s*tests\s+[1-9]\d*/.test(stdout);
-      const badExit = code !== 0 || Boolean(signal) || !hasSummary;
+      const badExit = Boolean(failure) || code !== 0 || Boolean(signal) || !hasSummary;
       resolveDone({ code: badExit ? (code || 1) : 0, signal, file, idx, stdout, stderr });
     });
   });

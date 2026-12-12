@@ -1,3 +1,4 @@
+import { createHook } from 'node:async_hooks';
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { createServer } from 'node:http';
@@ -20,9 +21,19 @@ import { explore } from '../../skills/autoskill/app/autoskill/jev-explore.mjs';
 import * as scope from '../../skills/autoskill/app/autoskill/test-scope.mjs';
 import { validate } from '../../skills/autoskill/app/autoskill/replay/ir.mjs';
 
+const pipes = new Map();
+if (process.platform === 'win32') {
+  createHook({
+    init(id, type) {
+      if (type === 'PIPEWRAP') pipes.set(id, new Error('Pipe opened').stack);
+    },
+    destroy(id) { pipes.delete(id); },
+  }).enable();
+}
+
 after(() => {
   // Emit a diagnostic only if something is keeping this test process alive after all assertions.
-  setTimeout(() => process.stderr.write('Flow resources still active: ' + JSON.stringify(process.getActiveResourcesInfo()) + '\n'), 5000).unref();
+  setTimeout(() => process.stderr.write('Flow resources still active: ' + JSON.stringify(process.getActiveResourcesInfo()) + '\n' + [...pipes.values()].join('\n') + '\n'), 5000).unref();
 });
 
 const executablePath = process.env.AUTOSKILL_CHROMIUM || '/usr/bin/chromium';
