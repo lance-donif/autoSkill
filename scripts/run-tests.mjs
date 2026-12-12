@@ -96,9 +96,9 @@ function runFile(file, shardTmp, idx) {
     let child;
     try {
       // On Windows this Chromium suite can stall after its last hook with zero active resources.
-      // Node still computes its normal test result and exit status before terminating this isolated file.
+      // Check TAP below as well as the exit code. Node 24 can report an after-hook failure with status 0.
       const finish = process.platform === 'win32' && file === 'tests/unit/flow.test.mjs' ? ['--test-force-exit'] : [];
-      child = spawn(process.execPath, ['--test', '--test-isolation=none', ...finish, file],
+      child = spawn(process.execPath, ['--test', '--test-reporter=tap', '--test-isolation=none', ...finish, file],
         { cwd: ROOT, env, stdio: ['ignore', out, err], windowsHide: true });
     } finally {
       closeSync(out);
@@ -114,8 +114,9 @@ function runFile(file, shardTmp, idx) {
       clearTimeout(timer);
       const stdout = readFileSync(output, 'utf8');
       const stderr = [readFileSync(errors, 'utf8'), failure].filter(Boolean).join('\n');
-      const hasSummary = /(?:ℹ|#)\s*tests\s+[1-9]\d*/.test(stdout);
-      const badExit = Boolean(failure) || code !== 0 || Boolean(signal) || !hasSummary;
+      const hasSummary = /^# tests [1-9]\d*\s*$/m.test(stdout);
+      const failedTest = /^\s*not ok \d+\b/m.test(stdout);
+      const badExit = Boolean(failure) || code !== 0 || Boolean(signal) || failedTest || !hasSummary;
       resolveDone({ code: badExit ? (code || 1) : 0, signal, file, idx, stdout, stderr });
     });
   });
