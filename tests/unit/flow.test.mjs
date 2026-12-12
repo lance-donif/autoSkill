@@ -22,7 +22,7 @@ import { validate } from '../../skills/autoskill/app/autoskill/replay/ir.mjs';
 
 after(() => {
   // Emit a diagnostic only if something is keeping this test process alive after all assertions.
-  setTimeout(() => console.error('Flow resources still active:', process.getActiveResourcesInfo()), 5000).unref();
+  setTimeout(() => process.stderr.write('Flow resources still active: ' + JSON.stringify(process.getActiveResourcesInfo()) + '\n'), 5000).unref();
 });
 
 const executablePath = process.env.AUTOSKILL_CHROMIUM || '/usr/bin/chromium';
