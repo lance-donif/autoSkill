@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { createServer } from 'node:http';
 import { existsSync } from 'node:fs';
 import { chromium } from 'playwright-core';
@@ -19,6 +19,11 @@ import { recordTurn } from '../../skills/autoskill/app/autoskill/recorder/turn.m
 import { explore } from '../../skills/autoskill/app/autoskill/jev-explore.mjs';
 import * as scope from '../../skills/autoskill/app/autoskill/test-scope.mjs';
 import { validate } from '../../skills/autoskill/app/autoskill/replay/ir.mjs';
+
+after(() => {
+  // Emit a diagnostic only if something is keeping this test process alive after all assertions.
+  setTimeout(() => console.error('Flow resources still active:', process.getActiveResourcesInfo()), 5000).unref();
+});
 
 const executablePath = process.env.AUTOSKILL_CHROMIUM || '/usr/bin/chromium';
 const browserTest = { skip: !existsSync(executablePath) && '需安装 Chromium' };

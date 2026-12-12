@@ -71,7 +71,13 @@ export function buildShards(files, shardCount) {
   return buckets.map((b) => b.files).filter((list) => list.length > 0);
 }
 
-function runShard(files, shardTmp, idx) {
+async function runShard(files, shardTmp, idx) {
+  const results = [];
+  for (const file of files) results.push(await runFile(file, shardTmp, idx));
+  return results;
+}
+
+function runFile(file, shardTmp, idx) {
   return new Promise((resolveDone) => {
     mkdirSync(shardTmp, { recursive: true });
     const env = {
@@ -83,20 +89,21 @@ function runShard(files, shardTmp, idx) {
     };
     const child = spawn(
       process.execPath,
-      ['--test', '--test-concurrency=1', ...files],
+      // This child already isolates the file. Avoid a second runner process and inherited IPC pipes.
+      ['--test', '--test-isolation=none', file],
       { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
     );
     const out = [];
     const err = [];
     const timer = setTimeout(() => {
-      err.push(Buffer.from(`\n[shard s${idx} timeout after 180s] files=${files.join(',')}\n`, 'utf8'));
+      err.push(Buffer.from(`\n[shard s${idx} timeout after 180s] file=${file}\n`, 'utf8'));
       child.kill('SIGKILL');
     }, 180_000);
     child.stdout.on('data', (c) => out.push(c));
     child.stderr.on('data', (c) => err.push(c));
     child.on('error', (error) => {
       clearTimeout(timer);
-      resolveDone({ code: 127, signal: null, files, idx, stdout: '', stderr: error.message });
+      resolveDone({ code: 127, signal: null, file, idx, stdout: '', stderr: error.message });
     });
     child.on('close', (code, signal) => {
       clearTimeout(timer);
@@ -104,7 +111,7 @@ function runShard(files, shardTmp, idx) {
       const stderr = Buffer.concat(err).toString('utf8');
       const hasSummary = /(?:ℹ|#)\s*tests\s+[1-9]\d*/.test(stdout);
       const badExit = code !== 0 || Boolean(signal) || !hasSummary;
-      resolveDone({ code: badExit ? (code || 1) : 0, signal, files, idx, stdout, stderr });
+      resolveDone({ code: badExit ? (code || 1) : 0, signal, file, idx, stdout, stderr });
     });
   });
 }
@@ -143,11 +150,11 @@ export async function main(argv = process.argv.slice(2)) {
       shards.map((list, idx) => runShard(list, join(tmpDir, `s${idx}`), idx)),
     );
     let failed = false;
-    for (const res of results) {
+    for (const res of results.flat()) {
       if (res.code === 0 && process.env.GITHUB_ACTIONS) process.stdout.write(res.stdout);
       if (res.code !== 0) {
         failed = true;
-        process.stderr.write(`[shard s${res.idx} failed: code=${res.code} signal=${res.signal ?? 'none'}] files=${res.files.join(',')}\n`);
+        process.stderr.write(`[shard s${res.idx} failed: code=${res.code} signal=${res.signal ?? 'none'}] file=${res.file}\n`);
         process.stdout.write(res.stdout);
         process.stderr.write(res.stderr);
       }

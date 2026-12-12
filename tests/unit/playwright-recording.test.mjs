@@ -27,9 +27,10 @@ test('Playwright CLI rejects gateway errors, then records and cold-replays in th
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const url = 'http://127.0.0.1:' + server.address().port;
   const cli = async (...args) => {
+    t.diagnostic(args.slice(0, 2).join(' '));
     const { stdout } = await promisify(execFile)(process.execPath,
       ['skills/autoskill/app/autoskill/main.mjs', '--session', 'demo', ...args],
-      { env: { ...process.env, AUTOSKILL_CHROMIUM: chrome, AUTOSKILL_BROWSER: 'system', AUTOSKILL_HEADED: '0',
+      { timeout: 45000, env: { ...process.env, AUTOSKILL_CHROMIUM: chrome, AUTOSKILL_BROWSER: 'system', AUTOSKILL_HEADED: '0',
         AUTOSKILL_WORKSPACE: root, AUTOSKILL_DELIVERY_DIR: join(root, 'delivery'), AUTOSKILL_BRIDGE: 'off' } });
     return JSON.parse(stdout);
   };
