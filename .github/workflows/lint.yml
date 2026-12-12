@@ -19,76 +19,39 @@ concurrency:
   group: static-checks-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  landmines:
-    name: Landmines
+  linux:
+    name: Linux full checks
     runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-          cache: npm
-          cache-dependency-path: .github/landmines/package-lock.json
-      - name: Install locked analysis tools
-        run: npm ci --prefix .github/landmines --offline=false --include=dev --ignore-scripts --no-audit --no-fund
-      - name: Scan JavaScript and TypeScript
-        id: scan
-        run: npm run --silent lint:landmines -- --format json > "$RUNNER_TEMP/landmines.json"
-      - name: Summarize findings
-        if: ${{ !cancelled() && steps.scan.outcome != 'skipped' }}
-        run: node scripts/landmines-summary.mjs "$RUNNER_TEMP/landmines.json" >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && steps.scan.outcome != 'skipped' }}
-        with:
-          name: landmines-report
-          path: ${{ runner.temp }}/landmines.json
-          if-no-files-found: error
-  lint:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-          cache: npm
-          cache-dependency-path: package-lock.json
-      - name: Install locked dependencies
-        run: npm ci --offline=false --ignore-scripts --no-audit --no-fund
-      - name: Provision pinned Biome for CI
-        env:
-          npm_config_offline: 'false'
-        run: npm install --prefix "$RUNNER_TEMP/review-tools" --no-audit --no-fund @biomejs/biome@2.6.7
-      - name: Lint, project conventions and review tooling
-        run: node scripts/validate-review.mjs --suite lint --suite conventions --suite review-rules --biome "$RUNNER_TEMP/review-tools/node_modules/.bin/biome" --output-dir "$RUNNER_TEMP/review-lint" --show-logs
-  tear-layers:
-    name: Tear layered tests (Unit + PBT + MBT)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     env:
       AUTOSKILL_HEADED: '0'
       AUTOSKILL_BRIDGE: 'off'
       PBT_FAILURE_DIR: 'none'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: '24'
           cache: npm
-          cache-dependency-path: package-lock.json
-      - name: Install locked dependencies
-        run: npm ci --offline=false --ignore-scripts --no-audit --no-fund
-      - name: Node 24 stack smoke check
-        run: npm run verify:node24
-      - name: Layer 1 - Unit & contract tests (node --test)
-        run: npm run test:unit
-      - name: Layer 2 - Property-based tests (@anomaly/tear/pbt/node)
-        run: npm run test:pbt
-      - name: Layer 3 - Model-based & concurrency tests (tear + node --test)
-        run: npm run test:mbt
-      - name: Audit settings orthogonality and skill compliance
+          cache-dependency-path: |
+            package-lock.json
+            .github/landmines/package-lock.json
+      - name: Install locked runtime and analysis tools
         run: |
-          node scripts/audit-settings-orthogonal.mjs
-          node scripts/audit-skill-full.mjs --skip-unit-suites
+          npm ci --offline=false --ignore-scripts --no-audit --no-fund
+          npm ci --prefix .github/landmines --offline=false --include=dev --ignore-scripts --no-audit --no-fund
+          echo "AUTOSKILL_CHROMIUM=$(command -v google-chrome)" >> "$GITHUB_ENV"
+          test -x "$(command -v google-chrome)"
+      - name: Run local verification including real Chromium, Tear, CLI and static checks
+        env:
+          LANDMINES_REPORT: ${{ runner.temp }}/landmines.json
+        run: npm run check -- --full
+      - name: Summarize findings
+        if: ${{ !cancelled() }}
+        run: |
+          if test -s "$RUNNER_TEMP/landmines.json"; then
+            node scripts/landmines-summary.mjs "$RUNNER_TEMP/landmines.json" >> "$GITHUB_STEP_SUMMARY"
+          fi
   windows-tear:
     name: Windows Tear layered verification
     runs-on: windows-latest
@@ -98,14 +61,19 @@ jobs:
       AUTOSKILL_BRIDGE: 'off'
       PBT_FAILURE_DIR: 'none'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: '24'
           cache: npm
           cache-dependency-path: package-lock.json
       - name: Install locked dependencies
         run: npm ci --offline=false --ignore-scripts --no-audit --no-fund
+      - name: Select installed Chrome
+        run: |
+          $chrome = Join-Path $env:ProgramFiles 'Google/Chrome/Application/chrome.exe'
+          if (!(Test-Path $chrome)) { throw 'Chrome missing' }
+          "AUTOSKILL_CHROMIUM=$chrome" >> $env:GITHUB_ENV
       - name: Run Tear layered suites on Windows
         run: npm test
       - name: Verify the published Windows x64 offline installation
@@ -120,13 +88,13 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           sparse-checkout: |
             scripts
             skills/autoskill/app/autoskill
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: '24'
       - name: Prepare the virtual display for the bundled browsers

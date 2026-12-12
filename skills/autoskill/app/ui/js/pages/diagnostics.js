@@ -15,7 +15,7 @@ function doctorResult(report) {
     h('div', { class: 'row wrap' }, flag(report.ok, '运行环境完整', '运行环境缺少组件'), h('span', { class: 'sub' }, report.bundled_runtime ? '随包运行时' : '开发环境')),
     report.missing?.length > 0 && h('div', { class: 'banner', role: 'alert' }, icon('warn'), '缺少或检查未通过：' + report.missing.join('、')),
     properties({ 'Node.js': report.node ?? report.python, 平台: report.platform, 浏览器: report.chrome,
-      页面录制器: report.agent_browser, 数据目录: report.workspace }),
+      页面录制器: report.recorder, 数据目录: report.workspace }),
     h('table', { class: 'table', 'aria-label': 'Node.js 运行时状态' },
       h('thead', {}, h('tr', {}, h('th', {}, '依赖'), h('th', {}, '状态'))),
       h('tbody', {}, Object.entries(report.modules || {}).map(([name, ok]) => h('tr', {}, h('td', { class: 'mono' }, name), h('td', {}, flag(ok)))))),

@@ -267,7 +267,7 @@ export async function exercise(install, root, target) {
   const doctor = await cli(skill, data, ['doctor', '--launch']);
   const vendor = resolve(skill, 'vendor');
   requireCond(doctor.ok && doctor.bundled_runtime && resolve(doctor.workspace) === resolve(data), 'Doctor selected another workspace or runtime');
-  requireCond(isInside(vendor, doctor.chrome) && isInside(vendor, doctor.agent_browser), 'Doctor selected a system tool');
+  requireCond(isInside(vendor, doctor.chrome) && doctor.recorder === 'playwright', 'Doctor selected a system tool');
   requireCond(JSON.stringify(doctor.browser_launch) === JSON.stringify({ playwright: 'ok' }), 'The bundled Playwright browser must launch');
   requireCond(!existsSync(join(vendor, target, 'chromedriver')), 'An obsolete browser runtime was bundled');
 

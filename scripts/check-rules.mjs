@@ -1,6 +1,6 @@
 // Executable repository guardrails: turns AGENTS.md and release rules into automated checks.
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -15,6 +15,9 @@ function runStepAsync(label, cmd, args) {
     child.stderr.on('data', (c) => err.push(c));
     child.on('error', (error) => rejectDone(new Error(`${label} failed: ${error.message}`)));
     child.on('close', (code) => {
+      if (label === 'lint:landmines' && process.env.LANDMINES_REPORT) {
+        writeFileSync(process.env.LANDMINES_REPORT, Buffer.concat(out));
+      }
       if (code !== 0) {
         const stdout = Buffer.concat(out).toString('utf8');
         const stderr = Buffer.concat(err).toString('utf8');
@@ -111,9 +114,11 @@ function buildCheckTasks(args) {
     ? ['scripts/audit-skill-full.mjs', '--skip-unit-suites']
     : ['scripts/audit-skill-full.mjs'];
   const tasks = [
+    runStepAsync('lint:biome', process.execPath, ['.github/landmines/node_modules/@biomejs/biome/bin/biome', 'lint']),
+    runStepAsync('verify:cli-matrix', process.execPath, ['scripts/verify-cli-matrix.mjs']),
     runStepAsync('verify:node24', process.execPath, ['scripts/node24-smoke.mjs']),
     ...(existsSync(join(ROOT, '.github/landmines/node_modules/oxlint/bin/oxlint'))
-      ? [runStepAsync('lint:landmines', process.execPath, ['.github/landmines/node_modules/oxlint/bin/oxlint', '--quiet', '.'])]
+      ? [runStepAsync('lint:landmines', process.execPath, ['.github/landmines/node_modules/oxlint/bin/oxlint', ...(process.env.LANDMINES_REPORT ? ['--format', 'json'] : ['--quiet']), '.'])]
       : [Promise.reject(new Error('Missing .github/landmines/node_modules; run: npm ci --prefix .github/landmines --offline=false --include=dev --ignore-scripts'))]),
     runStepAsync('audit-skill-full', process.execPath, auditArgs),
     runStepAsync('code-review', process.execPath, reviewArgs),
@@ -127,7 +132,7 @@ function buildCheckTasks(args) {
 function checkedLabels(args) {
   const list = ['version-parity', 'doc-links', 'agents-commands'];
   if (args.has('--git')) list.push('git-remote');
-  if (!args.has('--meta-only')) list.push('verify:node24', 'lint:landmines', 'code-review', 'audit-skill-full');
+  if (!args.has('--meta-only')) list.push('verify:node24', 'verify:cli-matrix', 'lint:biome', 'lint:landmines', 'code-review', 'audit-skill-full');
   if (args.has('--full') || args.has('--fast') || args.has('--changed')) list.push('tests');
   return list;
 }

@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { ArgumentParser } from 'argparse';
-import { agentBrowser } from '../app/autoskill/browser-config.mjs';
+
 import * as exportsMod from '../app/autoskill/core/project-exports.mjs';
 import * as replayMod from '../app/autoskill/core/project-replay.mjs';
 import * as store from '../app/autoskill/core/store.mjs';
@@ -79,7 +79,7 @@ export async function main(argv = process.argv.slice(2)) {
       undici: hasPkg('undici'),
       ajv: hasPkg('ajv'),
       'playwright-core': hasPkg('playwright-core'),
-      agent_browser_cli: agentBrowser() !== null,
+      recorder: 'playwright',
     })}\n`);
     return 0;
   }

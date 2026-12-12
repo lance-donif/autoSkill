@@ -2,7 +2,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AGENT_BROWSER, CHROME_VERSION, fetchFile, fetchLockedNpmPackages, fetchNode, isInside, NODE_VERSION, ROOT } from './offline-assets.mjs';
+import { CHROME_VERSION, fetchFile, fetchLockedNpmPackages, fetchNode, isInside, NODE_VERSION, ROOT } from './offline-assets.mjs';
 
 const CFT_INDEX = 'https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json';
 
@@ -32,24 +32,16 @@ export async function main(argv = process.argv.slice(2)) {
     version = index.channels.Stable.version;
   }
   const base = `https://storage.googleapis.com/chrome-for-testing-public/${version}/win64`;
-  const sources = {
-    node: await fetchNode(args.assets, 'win-x64'),
-    chrome: await fetchFile(`${base}/chrome-win64.zip`, join(args.assets, 'chrome', 'chrome.zip')),
-    agent_browser: await fetchFile(
-      `https://registry.npmjs.org/agent-browser/-/agent-browser-${AGENT_BROWSER}.tgz`,
-      join(args.assets, 'agent-browser', 'agent-browser.tgz'),
-    ),
-    agent_browser_native: await fetchFile(
-      `https://registry.npmjs.org/@agent-browser/cli-win32-x64-msvc/-/cli-win32-x64-msvc-${AGENT_BROWSER}.tgz`,
-      join(args.assets, 'agent-browser', 'agent-browser-native.tgz'),
-    ),
-  };
-  const { lockSha, packages } = await fetchLockedNpmPackages(args.assets, 'windows-x64');
+  const [node, chrome, { lockSha, packages }] = await Promise.all([
+    fetchNode(args.assets, 'win-x64'),
+    fetchFile(`${base}/chrome-win64.zip`, join(args.assets, 'chrome', 'chrome.zip')),
+    fetchLockedNpmPackages(args.assets, 'windows-x64'),
+  ]);
+  const sources = { node, chrome };
   const manifest = {
     target: 'windows-x64',
     node_version: NODE_VERSION,
     chrome_version: version,
-    agent_browser_version: AGENT_BROWSER,
     sources,
     package_lock_sha256: lockSha,
     packages,

@@ -3,7 +3,7 @@
 让 AI 帮你在开发后完成端到端测试：通过统一 CLI 执行测试、交付正式报告，并把通过的用例沉淀为可重复运行的自动化资产，减少后续 AI token 消耗。
 
 - **在线交互预览**：[打开 GitHub Pages 预览](https://lance-donif.github.io/autoSkill/preview/dashboard.html)
-- **离线包下载**：[最新 Release](https://github.com/lance-donif/autoSkill/releases/latest)（内置 Node.js 24、Chrome for Testing、agent-browser、Playwright、ONNX 验证码与压测运行时，支持 Windows x64 / Linux x64 / Linux ARM64）
+- **离线包下载**：[最新 Release](https://github.com/lance-donif/autoSkill/releases/latest)（内置 Node.js 24、Chrome for Testing、Playwright、ONNX 验证码与压测运行时，支持 Windows x64 / Linux x64 / Linux ARM64）
 
 ## 核心三件事
 
@@ -53,6 +53,7 @@ autoskill --session "需求测试" qa finish --title "用例标题" --wait
 
 ```sh
 npm ci --offline=false --ignore-scripts
-npm run check     # 一键运行全部规则与契约检查
-npm test          # 全量自动化回归测试
+npm ci --prefix .github/landmines --offline=false --include=dev --ignore-scripts
+npm run check -- --full    # 与 Linux CI 同一入口，含 Biome、Landmines 和 Tear
+npm test                   # 单独运行测试
 ```

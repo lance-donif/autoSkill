@@ -1,3 +1,4 @@
+import { contextBudget } from './context-budget.mjs';
 // Native and PTC executors consume these same public ToolDefinitions.
 import { MODEL_TASK_OPERATIONS, object, problem, READ_RESOURCES, TASK_OPERATIONS } from './host-operations.mjs';
 import { hostSessionId } from './host-service.mjs';
@@ -40,15 +41,18 @@ function slimSnapshotLine(line, nameChars = 40) {
 
 /** A page that does not fit keeps its head and its tail (dialogs and dropdowns are appended last) and says what is missing. */
 function fitPage(rows, budget) {
-  const total = rows.reduce((sum, row) => sum + row.length + 1, 0);
+  // Budget the escaped JSON the model receives, including each encoded newline.
+  const cost = row => JSON.stringify(row).length;
+  const total = rows.reduce((sum, row) => sum + cost(row), 0);
   if (total <= budget) return rows;
   const take = (list, room) => {
     const kept = [];
     let used = 0;
     for (const row of list) {
-      if (used + row.length + 1 > room) break;
+      const size = cost(row);
+      if (used + size > room) break;
       kept.push(row);
-      used += row.length + 1;
+      used += size;
     }
     return kept;
   };
@@ -152,7 +156,7 @@ function directHint(st, sum, published, staged) {
     return '目前只有登录用例：进入要测的页面，先保存「进入XX页」，再按页面功能逐条测试并 case.submit';
   }
   if (open && gaps.length) {
-    return `增删改查还没测完（${gaps.map((row) => `${row.module} 未测 ${row.missing.join('、')}`).join('；')}）：继续按 新增→查询→编辑→删除 实测并逐条 case.submit（module 沿用同一名称）${pages ? `；页面上没用过的功能也各测一条（${pages}）` : ''}；全部测完后调 autoskill_task(operation="report.build") 出报告`;
+    return `增删改查还没测完（${gaps.map((row) => `${row.module} 未测 ${row.missing.join('、')}`).join('；')}）：仅在授权范围内按 新增→查询→编辑→删除 实测，冒烟范围外的操作注明原因后交付并逐条 case.submit（module 沿用同一名称）${pages ? `；页面上没用过的功能也各测一条（${pages}）` : ''}；全部测完后调 autoskill_task(operation="report.build") 出报告`;
   }
   if (open && pages) {
     return `页面上还有没用过的功能（${pages}）：状态切换（发布/下线/启用/停用等）和每一项配置都算一个功能，各测一条并 case.submit（module 沿用同一名称）；全部测完后调 autoskill_task(operation="report.build") 出报告，确实不用测的在 payload.reason 里写明`;
@@ -335,7 +339,7 @@ function createTaskOutput(store) {
   return {
     schema: { type: 'object', properties: { version: { type: 'integer' }, request_state: { type: 'string' },
       operation: { type: 'string' }, identity: { type: 'object' } }, required: ['version', 'request_state', 'operation', 'identity'], additionalProperties: true },
-    render: (args, value) => renderWithGate(value, lookupStepStatus(args, value, store)),
+    render: (args, value) => renderWithGate(value, lookupStepStatus(args, value, store), (store.budgets.get(args) ?? contextBudget()).task),
     presentationMeta: (_args, value) => ({ autoskill: { version: 1, ...value.identity, operation: value.operation,
       request_id: value.request_id, request_state: value.request_state } }),
   };
@@ -344,8 +348,12 @@ function createTaskOutput(store) {
 function createBrowserOutput(store) {
   return {
     schema: { type: 'object', properties: { ok: { type: 'boolean' }, data: {} }, required: ['ok'], additionalProperties: true },
-    render: (args, value) => renderWithGate(value, lookupStepStatus(args, value, store), viewChars(value) + 900,
-      Array.isArray(args?.args) && !['open', 'navigate', 'goto'].includes(args.args[0])),
+    render: (args, value) => {
+      const limit = (store.budgets.get(args) ?? contextBudget()).page;
+      const view = Math.min(viewChars(value), limit);
+      return renderWithGate({ ...value, view_chars: view }, lookupStepStatus(args, value, store), view + 900,
+        Array.isArray(args?.args) && !['open', 'navigate', 'goto'].includes(args.args[0]));
+    },
     presentationMeta: (args) => ({ autoskill: { version: 1, operation: 'browser.' + (args?.args?.[0] ?? 'raw') } }),
   };
 }
@@ -383,9 +391,10 @@ function cancellationContent(exec, result, observed) {
   })];
 }
 
-export function toolDefinitions(service) {
+export function toolDefinitions(service, ctx) {
   const observed = new WeakMap();
   const statusStore = {
+    budgets: new WeakMap(),
     byArgs: new WeakMap(),
     byResult: new WeakMap(),
     byFingerprint: new Map(),
@@ -402,6 +411,7 @@ export function toolDefinitions(service) {
     async execute(args, exec) {
       validate(args, 'resource', READ_RESOURCES, ['resource', 'binding_id', 'query']);
       hostSessionId(exec.agent);
+      statusStore.budgets.set(args, contextBudget(exec.agent, ctx));
       const rawRes = await service.read(exec.agent, args, exec.signal);
       const cleanRes = canonical(rawRes);
       rememberStepStatus(args, rawRes, cleanRes, statusStore);
@@ -412,7 +422,7 @@ export function toolDefinitions(service) {
     presentResult: (args, result) => presentation(args, result),
   }, {
     name: 'autoskill_task',
-    description: '逐条保存用例（保存时当场回放，通过即入用例库），收尾出报告；用户给了测试用例或需求文档时先调 scope.set 登记清单（payload.file 传文件绝对路径，或 payload.items 传标题数组），之后每条 case.submit 带 item:<编号>（每次新调用用唯一 request_id，同参数超时重试沿用，改参数请换新键如 s2；project_id 默认省略，严禁传 dsh-* 会话 ID 或中文名）：无需先写计划表，直接测功能；登录成功（含 ["captcha","auto","@eN"]）后仅需调 1 次 {operation:"case.submit",request_id:"s0",payload:{title:"账号登录",as_login:true,steps:["1. 输入凭据登录"],expected:["1. 登录成功"]}}；每个模块按 新增（名称填 "前缀{{random}}"）→查询→编辑→删除→异常 的顺序实测，每做完 1 项并用 ["assert",...] 核实后，立即调 {operation:"case.submit",request_id:"s1",payload:{module:"模块",title:"验证...",steps:["1. ..."],expected:["1. ..."]}} 保存本条（DSH 下禁传 actions/assertions）；断言没通过不能保存：改对断言，或确认是产品缺陷时在 payload 加 bug:"实际现象"；全部测完调 1 次 {operation:"report.build",request_id:"r1",payload:{}} 生成 14 列 Excel、测试报告与 Bug 清单。',
+    description: '逐条保存用例（保存时当场回放，通过即入用例库），收尾出报告；用户给了测试用例或需求文档时先调 scope.set 登记清单（payload.file 传文件绝对路径，或 payload.items 传标题数组），之后每条 case.submit 带 item:<编号>（每次新调用用唯一 request_id，同参数超时重试沿用，改参数请换新键如 s2；project_id 默认省略，严禁传 dsh-* 会话 ID 或中文名）：无需先写计划表，直接测功能；登录成功（含 ["captcha","auto","@eN"]）后仅需调 1 次 {operation:"case.submit",request_id:"s0",payload:{title:"账号登录",as_login:true,steps:["1. 输入凭据登录"],expected:["1. 登录成功"]}}；冒烟只抽测核心路径，共享环境只读。完整测试获准写入后每个模块按 新增（名称填 "前缀{{random}}"）→查询→编辑→删除→异常 的顺序实测，每做完 1 项并用 ["assert",...] 核实后，立即调 {operation:"case.submit",request_id:"s1",payload:{module:"模块",title:"验证...",steps:["1. ..."],expected:["1. ..."]}} 保存本条（DSH 下禁传 actions/assertions）；断言没通过不能保存：改对断言，或确认是产品缺陷时在 payload 加 bug:"实际现象"；全部测完调 1 次 {operation:"report.build",request_id:"r1",payload:{}} 生成 14 列 Excel、测试报告与 Bug 清单。',
     parameters: {
       type: 'object',
       properties: {
@@ -447,6 +457,7 @@ export function toolDefinitions(service) {
     async execute(args, exec) {
       validate(args, 'operation', TASK_OPERATIONS, ['operation', 'binding_id', 'request_id', 'payload']);
       hostSessionId(exec.agent);
+      statusStore.budgets.set(args, contextBudget(exec.agent, ctx));
       const rawRes = await service.task(exec.agent, args, exec.signal);
       const result = canonical(rawRes);
       rememberStepStatus(args, rawRes, result, statusStore);
@@ -486,6 +497,7 @@ export function toolDefinitions(service) {
         throw problem('validation_error', 'args 需要是非空字符串数组');
       }
       hostSessionId(exec.agent);
+      statusStore.budgets.set(args, contextBudget(exec.agent, ctx));
       const rawRes = await service.browser(exec.agent, args, exec.signal);
       // DSH snapshotJsonValue enforces Reflect.ownKeys enumerable-only lossless JSON; never attach non-enumerable properties to cleanRes.
       const cleanRes = canonical(rawRes);
@@ -498,5 +510,5 @@ export function toolDefinitions(service) {
 }
 
 export function registerTools(ctx, service) {
-  for (const definition of toolDefinitions(service)) ctx.effect(() => ctx.tools.register(definition), 'autoskill: ' + definition.name);
+  for (const definition of toolDefinitions(service, ctx)) ctx.effect(() => ctx.tools.register(definition), 'autoskill: ' + definition.name);
 }

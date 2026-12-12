@@ -63,6 +63,8 @@ export function attachCompactionTuning(ctx, spec, { intervalMs = 5000, fetch: re
       const choice = (await response.json()).dsh_compaction ?? {};
       const signature = JSON.stringify([choice.enabled === true, choice.tier ?? null]);
       if (signature === handled) return;
+      // An untouched dashboard must never clear an identical preset configured by the host.
+      if (handled === null && !choice.enabled) { handled = signature; return; }
       const outcome = await applyCompactionChoice(ctx, choice);
       failures = outcome.ok ? 0 : failures + 1;
       // A row that is still loading at start-up deserves a few more tries; after that the reason stands until the choice changes.

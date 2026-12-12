@@ -21,10 +21,10 @@ window.__ModuleLoader__.load({ id: 'dsh-plugin-autoskill', factory: (require) =>
     valid: '有效', invalid: '已失效', generating: '生成中', dispatching: '投递中', delivered: '已送达',
   };
   const STYLE = {
-    card: { border: '1px solid currentColor', borderRadius: 12, padding: 12, margin: '8px 0', fontSize: 13, overflowWrap: 'anywhere' },
+    card: { border: '1px solid var(--dsw-alias-border-l2, currentColor)', borderRadius: 8, padding: '8px 12px', margin: '6px 0', fontSize: 'inherit', overflowWrap: 'anywhere' },
     row: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' },
     button: { font: 'inherit', color: 'inherit', cursor: 'pointer', border: '1px solid currentColor', borderRadius: 7, padding: '4px 9px', background: 'transparent' },
-    muted: { opacity: 0.75 },
+    muted: { color: 'var(--dsw-alias-label-secondary, currentColor)', marginBlock: 4 },
     pre: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: 320, overflow: 'auto', fontSize: 12 },
   };
   const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -405,8 +405,8 @@ window.__ModuleLoader__.load({ id: 'dsh-plugin-autoskill', factory: (require) =>
     const runUnavailable = record.operation === 'run.start' && ['deleted', 'missing'].includes(record.data?.state);
     const target = runUnavailable ? { ...identity, run_id: null, report_id: null } : identity;
     return h('details', { style: STYLE.card, 'aria-label': 'autoSkill 工具结果' },
-      h('summary', {}, toolName === 'autoskill_read' ? '查看 autoSkill 查询结果' : '查看 autoSkill 操作结果'),
-      h('p', {}, toolState(phase, state)),
+      h('summary', { style: { cursor: 'pointer' } },
+        (toolName === 'autoskill_read' ? '查询' : toolName === 'autoskill_browser' ? '浏览器' : '测试任务') + ' · ' + toolState(phase, state)),
       identity.project_id ? h('p', { style: STYLE.muted }, '项目：' + identity.project_id) : null,
       recordedFacts(record, run, runUnavailable),
       phase === 'result' ? identityControls(autoskill, snapshot, target, run) : null,
@@ -468,7 +468,11 @@ window.__ModuleLoader__.load({ id: 'dsh-plugin-autoskill', factory: (require) =>
         return h('iframe', { src: host.origin + '/?embed=1&activation=' + loadId + '#/' + destination, title,
           style: { width: '100%', height: '100%', border: 0, display: 'block' } });
       };
-      const Icon = () => h('span', { 'aria-hidden': true, style: { fontSize: 15 } }, page === 'dashboard' ? '▦' : '◷');
+      const Icon = () => h('svg', { 'aria-hidden': true, width: 18, height: 18, viewBox: '0 0 24 24',
+        fill: 'none', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round' },
+      h('path', { d: page === 'dashboard'
+        ? 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z'
+        : 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M12 7v5l3 2' }));
       ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key }, Panel)), 'autoskill: ' + key);
       ctx.effect(() => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: key, order: 30, label: () => title }, Icon)), 'autoskill: nav ' + key);
     }

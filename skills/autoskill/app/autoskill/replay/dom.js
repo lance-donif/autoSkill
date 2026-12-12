@@ -440,7 +440,7 @@
       href: el.closest('a[href]')?.href || '',
     };
   }
-  // The element an agent-browser ref points at: same role and name, nearest to the ref's box.
+  // The element an Playwright ref points at: same role and name, nearest to the ref's box.
   function fromRef(ref) {
     let pool = ref.role ? find({ by: 'role', role: ref.role, name: ref.name || null }) : [];
     // Snapshots mark <a> action buttons (e.g. Layui modal buttons without href) as role="link", while role(el) requires href.

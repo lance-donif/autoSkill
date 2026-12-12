@@ -420,23 +420,7 @@ function makeRequestGuardMiddleware(dashboard, port) {
 }
 
 function rawBrowserLaunch(headed, insecureTls = false) {
-  const useHeaded = headed === null || headed === undefined ? browserConfig.headed() : headed;
-  const launch = agent.launchArgs([], null, insecureTls, browserConfig.chrome());
-  const filtered = [];
-  for (let index = 0; index < launch.length; index += 1) {
-    const item = launch[index];
-    if (item === '--headed') continue;
-    if (item === '--args' && index + 1 < launch.length) {
-      const rawArgs = launch[index + 1].split(/\r?\n/).filter((line) => line && line !== '--start-maximized');
-      if (useHeaded) rawArgs.push('--start-maximized');
-      filtered.push('--args', rawArgs.join('\n'));
-      index += 1;
-      continue;
-    }
-    filtered.push(item);
-  }
-  if (useHeaded) filtered.unshift('--headed');
-  return filtered;
+  return { ...agent.launchArgs([], null, insecureTls), headed: headed ?? browserConfig.headed() };
 }
 
 const browserModeFile = (browserSession) => join(paths.browserControl(), `${browserSession}.mode.json`);
@@ -1447,7 +1431,7 @@ async function prepareInteractiveAction(browserSession, args, draft, draftMeta) 
       execArgs[1] = toAgentSelector(args[1]);
     }
     found = await resolveTarget(recCtx, args[1], true, { browserSession, useAsync: true, preferTop: true });
-    // A ref read out of a nested iframe is ours, not agent-browser's: it cannot be handed over as it is.
+    // A ref read out of a nested iframe is ours, not Playwright's: it cannot be handed over as it is.
     const nestedRef = String(args[1]).startsWith('@') && Object.hasOwn(draft.refs?.[String(args[1]).slice(1)] ?? {}, 'locators');
     if (nestedRef || !String(args[1]).startsWith('@')) {
       const depth = found?.context?.length ?? 0;
@@ -1574,7 +1558,7 @@ async function actInFrame(browserSession, prepared, op) {
   return { [FRAME_ACT_DONE[op] ?? 'done']: execArgs[1] };
 }
 
-/** The selector agent-browser can use for a described element. */
+/** The selector Playwright can use for a described element. */
 function locatorCss(locators) {
   const direct = Array.isArray(locators) ? locators.find((item) => item?.by === 'testid' || item?.by === 'id' || item?.by === 'css') : null;
   if (!direct) return '';
@@ -1629,7 +1613,7 @@ async function pageLevelContains(browserSession, outcome) {
 }
 
 /**
- * agent-browser's snapshot opens one level of iframes. A dialog that hosts its form in a second iframe (a Layui type-2 layer
+ * Playwright's snapshot opens one level of iframes. A dialog that hosts its form in a second iframe (a Layui type-2 layer
  * inside a tab page that is itself an iframe) shows up as a bare "Iframe" line: nothing in it can be seen, and nothing in it
  * has a ref. Those frames are read from the page here and appended to the snapshot, each control with a ref of its own that
  * carries its frame path, so the model can act on it and the step is recorded with frame_enter steps for both levels.
@@ -1703,7 +1687,7 @@ const NESTED_FRAMES_JS = String.raw`JSON.stringify((() => {
   }
   return { frames: out, loading };
 })())`;
-// Refs handed out here start far above anything agent-browser counts up to, and stay the same for the same control.
+// Refs handed out here start far above anything Playwright counts up to, and stay the same for the same control.
 const NESTED_REF_BASE = 900000;
 const nestedRefIds = new Map();
 
@@ -2508,7 +2492,7 @@ async function fallbackDomToggleClick(browserSession, prepared, op) {
   return out?.result?.ok ? out.result : null;
 }
 
-async function runJevAuto(session, request, args, meta) {
+function runJevAuto(session, request, args, meta) {
   const goal = String(args[1] ?? '').trim();
   if (!goal) throw new Error('auto 需要目标：["auto","进入商品管理的商品列表"]');
   const maxSteps = Math.min(Math.max(Number.parseInt(args[2] ?? '12', 10) || 12, 1), 20);
@@ -2929,14 +2913,14 @@ let _statusProbeCache = { key: '', expiresAt: 0, browser: null, recorder: false,
 function registerOverviewRoutes(app) {
   app.get('/api/status', () => {
     const now = Date.now();
-    const cacheKey = `${paths.workspace()}\0${process.env.AUTOSKILL_CHROMIUM || ''}\0${process.env.AUTOSKILL_BROWSER || ''}\0${process.env.AUTOSKILL_AGENT_BROWSER || ''}`;
+    const cacheKey = `${paths.workspace()}\0${process.env.AUTOSKILL_CHROMIUM || ''}\0${process.env.AUTOSKILL_BROWSER || ''}`;
     if (_statusProbeCache.key !== cacheKey || now >= _statusProbeCache.expiresAt) {
       const probedBrowser = browserConfig.browserInfo();
       _statusProbeCache = {
         key: cacheKey,
         expiresAt: now + 5000,
         browser: probedBrowser,
-        recorder: Boolean(browserConfig.agentBrowser()),
+        recorder: Boolean(browserConfig.chrome()),
         bundled: existsSync(paths.VENDOR),
       };
     }

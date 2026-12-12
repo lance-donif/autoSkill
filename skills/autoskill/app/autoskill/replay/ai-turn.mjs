@@ -16,7 +16,7 @@ export function readTurn(root, spec) {
 }
 
 export async function waitForReply(read, options = {}) {
-  const { baseline, timeoutSeconds = 300, quietMs = 2000, check = () => {},
+  const { baseline, timeoutSeconds = 300, quietMs = 2000, check = () => undefined,
     now = () => performance.now(), sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) } = options;
   if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0 || timeoutSeconds > 86400) throw new Error('等待上限应在 0 到 86400 秒之间');
   const start = now();

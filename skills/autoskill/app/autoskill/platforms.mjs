@@ -181,7 +181,7 @@ export function bundleIntegrity() {
     packages,
     missing_packages: missingPackages,
     chrome: browserConfig.chrome(),
-    agent_browser: browserConfig.agentBrowser(),
+    recorder: 'playwright',
   };
 }
 

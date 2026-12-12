@@ -1,7 +1,7 @@
-import { accessSync, closeSync, constants, openSync, readSync } from 'node:fs';
-import { delimiter, dirname, isAbsolute, join } from 'node:path';
+import { accessSync, constants } from 'node:fs';
+import { delimiter, isAbsolute, join } from 'node:path';
 import { canonicalPath, isFile, readJson } from './files.mjs';
-import { runtimeSettingsFile, runtimeTarget, SKILL, VENDOR, workspace } from './paths.mjs';
+import { runtimeSettingsFile, runtimeTarget, VENDOR, workspace } from './paths.mjs';
 import { settings } from './workspace-settings.mjs';
 
 export const QUIET_CHROME_ARGS = Object.freeze([
@@ -93,94 +93,6 @@ export function missingChromeMessage() {
 
 export function chromedriver(root = workspace()) {
   return configuredBinary('chromedriver', 'AUTOSKILL_CHROMEDRIVER', root, true);
-}
-
-const AGENT_BROWSER_PACKAGES = Object.freeze({
-  'linux-x64': 'cli-linux-x64-gnu',
-  'linux-arm64': 'cli-linux-arm64-gnu',
-  'windows-x64': 'cli-win32-x64-msvc',
-  'darwin-x64': 'cli-darwin-x64',
-  'darwin-arm64': 'cli-darwin-arm64',
-});
-
-function agentBrowserBinaryName(target = runtimeTarget()) {
-  return target.startsWith('windows-') ? 'agent-browser.exe' : 'agent-browser';
-}
-
-export function bundledAgentBrowserPath({ vendorDir = VENDOR, target = runtimeTarget() } = {}) {
-  return join(vendorDir, 'agent-browser', agentBrowserBinaryName(target));
-}
-
-export function missingAgentBrowserMessage({ skillDir = SKILL, vendorDir = VENDOR, target = runtimeTarget() } = {}) {
-  const bundled = bundledAgentBrowserPath({ vendorDir, target });
-  if (isFile(join(skillDir, '..', '..', 'package-lock.json'))) {
-    return `没有找到可用的 agent-browser（${bundled}）。源码开发请运行 npm ci --offline=false --ignore-scripts 安装开发依赖，或设置 AUTOSKILL_AGENT_BROWSER；日常使用请使用完整离线包（不会联网下载）`;
-  }
-  return `没有找到随包的 agent-browser（${bundled}）；请使用完整离线包（不会联网下载）`;
-}
-
-function nativeRecorder(file) {
-  if (!executable(file)) return null;
-  const header = Buffer.alloc(4);
-  try {
-    const descriptor = openSync(file, 'r');
-    try {
-      readSync(descriptor, header, 0, header.length, 0);
-    } finally {
-      closeSync(descriptor);
-    }
-  } catch {
-    return null;
-  }
-  const magic = header.toString('hex');
-  return magic.startsWith('4d5a') || ['7f454c46', 'cffaedfe', 'feedfacf', 'cafebabe'].includes(magic) ? file : null;
-}
-
-function recorderInNodeModules(modulesDir, target = runtimeTarget()) {
-  if (!modulesDir) return null;
-  const name = agentBrowserBinaryName(target);
-  const oldBinary = target === 'windows-x64' ? 'agent-browser-win32-x64.exe' : `agent-browser-${target}`;
-  const binary = AGENT_BROWSER_PACKAGES[target] ?? `cli-${target}`;
-  for (const candidate of [
-    join(modulesDir, '@agent-browser', binary, 'bin', name),
-    join(modulesDir, 'agent-browser', 'node_modules', '@agent-browser', binary, 'bin', name),
-  ]) {
-    const found = nativeRecorder(candidate);
-    if (found) return found;
-  }
-  return executable(join(modulesDir, 'agent-browser', 'bin', oldBinary));
-}
-
-function npmRecorder(shim, target = runtimeTarget()) {
-  const resolved = canonicalPath(shim);
-  const native = nativeRecorder(resolved);
-  if (native) return native;
-  const folder = dirname(resolved);
-  const oldBinary = target === 'windows-x64' ? 'agent-browser-win32-x64.exe' : `agent-browser-${target}`;
-  for (const bin of [folder, join(folder, 'node_modules', 'agent-browser', 'bin'), join(dirname(folder), 'agent-browser', 'bin')]) {
-    const legacy = executable(join(bin, oldBinary));
-    if (legacy) return legacy;
-    for (const modules of [join(bin, 'node_modules'), join(dirname(bin), 'node_modules'), dirname(dirname(bin))]) {
-      const found = recorderInNodeModules(modules, target);
-      if (found) return found;
-    }
-  }
-  return null;
-}
-
-export function agentBrowser({ skillDir = SKILL, vendorDir = VENDOR, env = process.env, target = runtimeTarget() } = {}) {
-  const prepared = executable(env.AUTOSKILL_AGENT_BROWSER) || executable(bundledAgentBrowserPath({ vendorDir, target }));
-  if (prepared) return prepared;
-  const moduleRoots = [join(skillDir, 'node_modules')];
-  if (isFile(join(skillDir, '..', '..', 'package-lock.json'))) {
-    moduleRoots.push(join(skillDir, '..', '..', 'node_modules'));
-  }
-  for (const modulesDir of moduleRoots) {
-    const local = recorderInNodeModules(modulesDir, target);
-    if (local) return local;
-  }
-  const shim = onPath(['agent-browser'], env);
-  return shim ? npmRecorder(shim, target) : null;
 }
 
 export function headed(root = workspace()) {

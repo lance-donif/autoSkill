@@ -1,0 +1,28 @@
+// One request per private local connection. A short-lived helper bridges synchronous CLI calls.
+import { connect } from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { readFileSync } from 'node:fs';
+
+export async function exchange({ endpoint, request }, signal) {
+  for (;;) {
+    signal?.throwIfAborted();
+    const socket = connect({ path: endpoint, signal });
+    try {
+      let data = '';
+      socket.setEncoding('utf8');
+      socket.once('connect', () => socket.write(JSON.stringify(request) + '\n'));
+      for await (const chunk of socket) data += chunk;
+      return JSON.parse(data);
+    } catch (error) {
+      if (error.code !== 'ENOENT' && error.code !== 'ECONNREFUSED') throw error;
+      if (Date.now() > request.deadline || !request.launch) throw new Error('录制器连接失败，请重新启动浏览器');
+      await delay(20, undefined, { signal });
+    } finally { socket.destroy(); }
+  }
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  try { process.stdout.write(JSON.stringify(await exchange(JSON.parse(readFileSync(0, 'utf8'))))); }
+  catch (error) { process.stdout.write(JSON.stringify({ error: error.message })); }
+}

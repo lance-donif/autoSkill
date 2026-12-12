@@ -1,6 +1,6 @@
 // Publish only after Windows verification. Never print or persist the API token.
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, openAsBlob, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openZip } from '../skills/autoskill/app/autoskill/zip.mjs';
@@ -16,9 +16,9 @@ export async function api(method, path, body = null, { binary = null, fetchFn = 
   };
   let data = null;
   if (binary !== null && binary !== undefined) {
-    data = typeof binary === 'string' ? readFileSync(binary) : binary;
+    data = typeof binary === 'string' ? await openAsBlob(binary) : binary;
     headers['Content-Type'] = 'application/zip';
-    headers['Content-Length'] = String(data.byteLength);
+    headers['Content-Length'] = String(data.size ?? data.byteLength);
   } else if (body !== null && body !== undefined) {
     data = Buffer.from(JSON.stringify(body), 'utf8');
     headers['Content-Type'] = 'application/json';

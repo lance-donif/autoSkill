@@ -1,4 +1,4 @@
-// High-level semantic QA CLI facade hiding low-level agent-browser syntax.
+// High-level semantic QA CLI facade hiding low-level Playwright syntax.
 import * as browserConfig from './browser-config.mjs';
 import * as projects from './projects.mjs';
 import * as agent from './recorder/agent.mjs';

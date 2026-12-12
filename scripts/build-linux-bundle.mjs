@@ -69,12 +69,10 @@ export function build(assets, output, arch) {
   const cft = arch === 'arm64' ? 'linux-arm64' : 'linux64';
   common.unzipArchive(join(assets, 'chrome', recorded.sources.chrome.file), join(vendor, 'chrome'));
   common.pruneChromeLocales(join(vendor, 'chrome', `chrome-${cft}`));
-  common.installAgentBrowser(assets, recorded, pkgDir, target);
 
   for (const file of [
     join(vendor, 'node/bin/node'),
     join(vendor, `chrome/chrome-${cft}/chrome`),
-    join(vendor, 'agent-browser/agent-browser'),
   ]) {
     elfCheck(file, arch);
   }
@@ -106,7 +104,6 @@ export function build(assets, output, arch) {
     package_lock_sha256: recorded.package_lock_sha256,
     deps_lock_sha256: computeDepsLockDigest(readFileSync(join(common.ROOT, 'package-lock.json'))),
     chrome_for_testing: recorded.chrome_version,
-    agent_browser: recorded.agent_browser_version,
     packages,
     sources: recorded.sources,
     network_install: false,

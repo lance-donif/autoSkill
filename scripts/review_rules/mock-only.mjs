@@ -28,7 +28,6 @@ const BUILD_ASSET_SCRIPTS = new Set([
   'scripts/offline-assets.mjs',
   'scripts/publish-release.mjs',
   'scripts/publish-windows-release.mjs',
-  'scripts/record-release-progress.mjs',
   'scripts/record-release-result.mjs',
   'scripts/release-smoke.mjs',
 ]);

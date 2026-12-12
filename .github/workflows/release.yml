@@ -27,10 +27,10 @@ jobs:
     outputs:
       commit: ${{ steps.source.outputs.commit }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ github.ref_type == 'tag' && github.sha || format('refs/tags/{0}', inputs.release_tag) }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: '24'
           cache: npm
@@ -62,21 +62,23 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ needs.staging.outputs.commit }}
-          fetch-depth: 0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: '24'
           cache: npm
           cache-dependency-path: package-lock.json
       - name: Install locked dependencies for release tooling
         run: npm ci --offline=false --ignore-scripts --no-audit --no-fund
+      - uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/autoskill-windows/assets
+          key: runtime-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.CHROME_VERSION }}-${{ hashFiles('package-lock.json', 'scripts/offline-assets.mjs', 'scripts/fetch-*-assets.mjs') }}
       - name: Build and verify the extracted Windows x64 package
         shell: pwsh
         run: |
-          node scripts/record-release-progress.mjs --stage building
           $build = Join-Path $env:RUNNER_TEMP 'autoskill-windows'
           node scripts/fetch-windows-assets.mjs --assets "$build/assets" --chrome-version "$env:CHROME_VERSION"
           if ($LASTEXITCODE -ne 0) { throw 'Asset fetch failed' }
@@ -103,16 +105,20 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ needs.staging.outputs.commit }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: '24'
           cache: npm
           cache-dependency-path: package-lock.json
       - name: Install locked dependencies for release tooling
         run: npm ci --offline=false --ignore-scripts --no-audit --no-fund
+      - uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/autoskill-linux/assets
+          key: runtime-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.CHROME_VERSION }}-${{ hashFiles('package-lock.json', 'scripts/offline-assets.mjs', 'scripts/fetch-*-assets.mjs') }}
       - name: Build native Linux package
         run: |
           node scripts/fetch-linux-assets.mjs --assets "$RUNNER_TEMP/autoskill-linux/assets" --arch '${{ matrix.arch }}' --chrome-version "$CHROME_VERSION"
@@ -154,11 +160,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ needs.staging.outputs.commit }}
-          fetch-depth: 0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: '24'
           cache: npm
@@ -180,7 +185,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          node scripts/record-release-progress.mjs --stage publishing
           node scripts/publish-release.mjs --build "$RUNNER_TEMP/autoskill-bundles" --proof "$RUNNER_TEMP/autoskill-release-proof" --result "$RUNNER_TEMP/autoskill-release-result"
       - name: Record publication result on main
         if: always()

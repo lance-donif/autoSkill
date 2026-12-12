@@ -12,7 +12,7 @@
 
 共 3 个包，UOS ARM64 与其他 glibc Linux ARM64 共用原生包。龙芯、申威、32 位 ARM、musl Linux 不属于这三个包的运行架构。第三方支持依据见 [平台与第三方支持.md](平台与第三方支持.md)。
 
-当前源码构建的 Linux 包包含原生 Node.js 24、agent-browser 0.43.0、Chrome for Testing 157.0.8103.78、playwright-core、onnxruntime-web 验证码和内置 Node 24 压测运行时。运行时不联网安装或更新，不需要系统 Node 或 Python。DSH 宿主单独安装，需 Node >= 24.9。已下载的旧离线包不会随源码更新，需要使用包含本次变更的新包。
+当前源码构建的 Linux 包包含原生 Node.js 24、Chrome for Testing 157.0.8103.78、playwright-core、onnxruntime-web 验证码和内置 Node 24 压测运行时。运行时不联网安装或更新，不需要系统 Node 或 Python。DSH 宿主单独安装，需 Node >= 24.9。已下载的旧离线包不会随源码更新，需要使用包含本次变更的新包。
 
 **系统前提：glibc >= 2.28，以及浏览器需要的系统共享库。** 原生 N-API 依赖（`@koromix/koffi`）与 wasm 运行时直接随锁定依赖打入包内，未把 Ubuntu 系统库塞进 UOS。包内新版 Chrome 可能需要高于 2.28 的 glibc 或其他库；旧版 UOS 可配置本机 Chromium。ARM64 离线包在 Ubuntu 原生运行器上验收，UOS ARM64 真机待验证。
 
@@ -33,7 +33,7 @@ autoskill/autoskill doctor --launch
 autoskill/autoskill dashboard
 ```
 
-`setup-linux.sh` 修复解压丢失的执行权限、识别 CPU、检查浏览器，并保存本机浏览器配置。`verify` 检查包内运行时 SHA-256；`doctor --launch` 在本机示例页实际启动 Playwright，同时检查 agent-browser 能否运行。这些命令的真实结果才是目标电脑的验收结果。仪表盘在 <http://127.0.0.1:8787>。如果文件系统以 `noexec` 挂载，请把目录放到允许执行程序的位置。
+`setup-linux.sh` 修复解压丢失的执行权限、识别 CPU、检查浏览器，并保存本机浏览器配置。`verify` 检查包内运行时 SHA-256；`doctor --launch` 在本机示例页实际验证 Playwright 启动和页面读取。这些命令的真实结果才是目标电脑的验收结果。仪表盘在 <http://127.0.0.1:8787>。如果文件系统以 `noexec` 挂载，请把目录放到允许执行程序的位置。
 
 若旧包的 Chrome 报 `Socket path too long`，给启动仪表盘或命令的进程设置较短的可写 `TMPDIR` 后重试。新版在 Linux 套接字地址超长时，为浏览器子进程创建仅当前用户可访问的短路径。临时文件仍存放在选定的目录，录制关闭或回放结束后清理短路径。
 
@@ -116,12 +116,11 @@ Restart=on-failure
 
 ```sh
 npm ci --offline=false --ignore-scripts
-npm install --prefix ../autoskill-linux-tools --offline=false @deepseek-ai/dsh@0.2.2-rc.1 pnpm@12.18.0 agent-browser@0.43.0
+npm install --prefix ../autoskill-linux-tools --offline=false @deepseek-ai/dsh@0.2.2-rc.1 pnpm@12.18.0
 ```
 
-0.43.0 的原生程序来自 `@agent-browser/cli-linux-x64-gnu` 或 `@agent-browser/cli-linux-arm64-gnu`，文件为该包的 `bin/agent-browser`。从 `node_modules/@agent-browser/cli-linux-<架构>-gnu/bin/agent-browser` 复制到 `skills/autoskill/vendor/linux-<架构>/agent-browser/agent-browser`，赋执行权限；也可用 `AUTOSKILL_AGENT_BROWSER` 指向原生程序。npm 全局安装可能把平台包放在 `agent-browser/node_modules/@agent-browser/`，程序也能识别这一布局。设置浏览器环境变量后执行 `skills/autoskill/autoskill doctor --launch`。源码部署无完整包清单，`verify` 不适用。通过 `sh scripts/run-dsh-linux.sh` 启动预装的 DSH Web。
 
-维护者的资源下载脚本分别获取核心资料包和目标 CPU 的原生包；组装时校验两者版本与平台，并用核心包重新生成离线技能文件和哈希。不会把 npm 安装器放进运行流程。
+录制和回放均由 playwright-core 控制 Chromium。源码运行时设置 `AUTOSKILL_BROWSER=system`，需要指定浏览器时设置 `AUTOSKILL_CHROMIUM`。离线构建并行下载各平台 Node、Chrome 和锁定的运行依赖，校验后组装。
 
 ## 离线包的验证记录
 

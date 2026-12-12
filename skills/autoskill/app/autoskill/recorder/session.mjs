@@ -258,6 +258,7 @@ async function openUrl(url, budget) {
       problem = '';
     } catch (error) {
       if (!(error instanceof agent.AgentError)) throw error;
+      if (error.message.startsWith('主文档 HTTP ')) throw new RecordError(error.message);
       problem = error.message;
     }
     const landed = agent.call(sessionName(), ['get', 'url'], { check: false, timeout: 30 })?.url ?? '';
@@ -732,19 +733,12 @@ function elementPng(locator, rec = null) {
 }
 
 export function launchBrowserArgs(config, stateFile, approvedEntry = null, browser = null) {
-  let launch = agent.launchArgs(config.allowed_origins, stateFile, ir.ignore_https_errors(config), browser);
-  let initial = ['open', 'about:blank'];
-  if (approvedEntry && !stateFile) {
-    // agent-browser rejects combining --allowed-domains with --state; checkPageScope/loadScopedUi still enforce origin bounds.
-    launch = ['--allowed-domains', new URL(approvedEntry).hostname, ...launch];
-    initial = ['tab', 'list'];
-  } else if (approvedEntry) {
-    initial = ['tab', 'list'];
-  }
-  return { launch, initial };
+  const launch = agent.launchArgs(config.allowed_origins, stateFile, ir.ignore_https_errors(config), browser);
+  if (approvedEntry) launch.origin = new URL(approvedEntry).origin;
+  return { launch, initial: ['tab', 'list'] };
 }
 
-function launchBrowser(config, stateFile, approvedEntry = null) {
+function launchBrowser(config, stateFile, approvedEntry = null, recordHar = null) {
   const problem = displayProblem(headed());
   if (problem) throw new RecordError(problem);
   const browsers = [...new Set([chrome(), chrome({ bundled: true })].filter(Boolean))];
@@ -752,7 +746,7 @@ function launchBrowser(config, stateFile, approvedEntry = null) {
   for (let i = 0; i < browsers.length; i += 1) {
     const { launch, initial } = launchBrowserArgs(config, stateFile, approvedEntry, browsers[i]);
     try {
-      agent.call(sessionName(), initial, { launch, timeout: 90 });
+      agent.call(sessionName(), initial, { launch: { ...launch, recordHar }, timeout: 90 });
       break;
     } catch (error) {
       if (!(error instanceof agent.AgentError)) throw error;
@@ -820,12 +814,11 @@ async function openRecording(rec, config, startUrl, stateFile) {
   let networkCapture = null;
   let page = null;
   try {
-    launchBrowser(config, stateFile, rec.approved_entry ?? null);
+    launchBrowser(config, stateFile, rec.approved_entry ?? null, join(recordingDir(), 'recording.har'));
     fitWindow();
     const reuse = Boolean(rec.setup_cases?.length);
     page = reuse ? await prepareReuse(rec, config) : null;
     networkCapture = await capture.start(sessionName(), recordingDir());
-    agent.call(sessionName(), ['network', 'har', 'start']);
     if (!reuse) page = await openUrl(startUrl, Number(config.page_load_seconds ?? 90));
   } catch (error) {
     await capture.stop(networkCapture);
@@ -2214,11 +2207,11 @@ export async function stop(title, optionsOrModule = {}, maybeCategory = '', mayb
   try {
     rec.network_evidence = await capture.stop(rec.network_capture);
     saveRec(rec);
-    agent.call(sessionName(), ['network', 'har', 'stop', harFile], { check: false });
-    if (existsSync(harFile)) har = JSON.parse(readFileSync(harFile, 'utf-8'));
     if (agent.call(sessionName(), ['state', 'save', stateFile], { check: false }) !== null && existsSync(stateFile)) {
       state = JSON.parse(readFileSync(stateFile, 'utf-8'));
     }
+    agent.call(sessionName(), ['close'], { timeout: 30 });
+    if (existsSync(harFile)) har = JSON.parse(readFileSync(harFile, 'utf-8'));
     captures = networkEvidence.capture(rec.project_id, rec, har, { sourceHar: existsSync(harFile) ? readFileSync(harFile) : null });
   } finally {
     agent.call(sessionName(), ['close'], { check: false, timeout: 30 });

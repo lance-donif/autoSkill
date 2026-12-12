@@ -219,20 +219,26 @@ export async function publish(files, notes, tag, commit, { request = legacy.api 
   const old = await request('GET', `/releases/${release.id}/assets`);
   const uploaded = [];
   const uploadBase = release.upload_url.split('{')[0];
-  for (const [path, local] of files) {
-    const fileName = path.split(/[\\/]/).pop();
-    const temporary = `${fileName}.${process.env.GITHUB_RUN_ID || 'new'}.upload`;
-    for (const asset of old) {
-      if (asset.name === temporary) await request('DELETE', `/releases/assets/${asset.id}`);
+  // Bound simultaneous large request bodies. Never replace a final asset before every digest matches.
+  const entries = Array.from(files);
+  const pending = entries.entries();
+  async function upload() {
+    for (const [index, [path, local]] of pending) {
+      const fileName = path.split(/[\\/]/).pop();
+      const temporary = `${fileName}.${process.env.GITHUB_RUN_ID || 'new'}.upload`;
+      for (const asset of old) {
+        if (asset.name === temporary) await request('DELETE', `/releases/assets/${asset.id}`);
+      }
+      const item = await request('POST', `${uploadBase}?name=${encodeURIComponent(temporary)}`, null, { binary: path });
+      item.name = temporary;
+      const checked = await request('GET', `/releases/assets/${item.id}`);
+      if (checked.size !== local.bytes || checked.digest !== `sha256:${local.sha256}`) {
+        throw new Error(`Uploaded size/digest mismatch; prior final assets retained: ${fileName}`);
+      }
+      uploaded[index] = [item, local];
     }
-    const item = await request('POST', `${uploadBase}?name=${encodeURIComponent(temporary)}`, null, { binary: path });
-    item.name = temporary;
-    const checked = await request('GET', `/releases/assets/${item.id}`);
-    if (checked.size !== local.bytes || checked.digest !== `sha256:${local.sha256}`) {
-      throw new Error(`Uploaded size/digest mismatch; prior final assets retained: ${fileName}`);
-    }
-    uploaded.push([item, local]);
   }
+  await Promise.all([upload(), upload(), upload()]);
   return legacy.replaceAssets(
     release,
     old,
@@ -319,7 +325,7 @@ export async function main(argv = process.argv.slice(2), { request = legacy.api 
     '| autoSkill-Linux-arm64-Offline.zip | Linux ARM64 / 统信 UOS ARM64（鲲鹏、飞腾等） |',
     '| autoSkill-Incremental.zip | 跨平台轻量增量升级包（约 1~2MB，在仪表盘「数据与同步 → 增量包升级」直接上传更新，免重下 245MB 离线包） |',
     '',
-    '各包均包含原生 Node.js 24、Chrome for Testing、agent-browser、Playwright、ONNX 验证码和原生压测运行时。解压根目录可作为 DSH 的本地插件目录。Linux / UOS 先运行 `sh setup-linux.sh`，详见包内 docs/Linux-DSH.md。',
+    '各包均包含原生 Node.js 24、Chrome for Testing、Playwright、ONNX 验证码和原生压测运行时。解压根目录可作为 DSH 的本地插件目录。Linux / UOS 先运行 `sh setup-linux.sh`，详见包内 docs/Linux-DSH.md。',
     '',
     'Linux / UOS 需要 glibc >= 2.28 和浏览器依赖的系统共享库。旧版 UOS 可通过 setup-linux.sh 指定系统 Chromium。本次 ARM64 验收使用 Ubuntu 24.04 原生运行器，统信 UOS 真机待验收。DSH 宿主需 Node >= 24.9。',
     '',

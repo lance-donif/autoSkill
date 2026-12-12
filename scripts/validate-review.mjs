@@ -151,7 +151,6 @@ export function validationEnvironment(output) {
   const runtimeKeys = new Set([
     'AUTOSKILL_CHROMIUM',
     'AUTOSKILL_CHROMEDRIVER',
-    'AUTOSKILL_AGENT_BROWSER',
     'AUTOSKILL_BROWSER',
     'AUTOSKILL_DSH_SDK_ROOT',
   ]);

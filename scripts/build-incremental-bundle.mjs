@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Build the universal cross-platform incremental update package (autoSkill-Incremental.zip).
-// Excludes ~245MB vendor binaries (Node/Chrome/agent-browser) and node_modules, packing only
+// Excludes ~245MB vendor binaries (Node/Chrome) and node_modules, packing only
 // verified JS/CSS/HTML/Skill/Plugin/Docs files (~1-2MB) with per-file SHA-256 patch-manifest.json.
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';

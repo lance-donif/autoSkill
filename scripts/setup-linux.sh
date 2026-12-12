@@ -19,7 +19,7 @@ if [ ! -f "$vendor/node/bin/node" ]; then
   exit 2
 fi
 # Some graphical ZIP extractors drop Unix executable bits. All paths are inside this bundle.
-chmod u+x "$skill/autoskill" "$vendor/node/bin/node" "$vendor/agent-browser/agent-browser"
+chmod u+x "$skill/autoskill" "$vendor/node/bin/node"
 for binary in "$vendor"/chrome/chrome-*/chrome "$vendor"/chrome/chrome-*/chrome_crashpad_handler \
   "$vendor"/chrome/chrome-*/chrome_sandbox; do
   if [ -f "$binary" ]; then chmod u+x "$binary"; fi

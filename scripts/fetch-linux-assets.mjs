@@ -1,8 +1,8 @@
-// Maintainer-only: fetch pinned native Linux Node 24, Chromium, agent-browser, and npm tarballs.
+// Maintainer-only: fetch pinned native Linux Node 24, Chromium, and npm tarballs.
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AGENT_BROWSER, CHROME_VERSION, fetchFile, fetchLockedNpmPackages, fetchNode, isInside, NODE_VERSION, ROOT } from './offline-assets.mjs';
+import { CHROME_VERSION, fetchFile, fetchLockedNpmPackages, fetchNode, isInside, NODE_VERSION, ROOT } from './offline-assets.mjs';
 
 function parseArgs(argv) {
   const opts = { assets: null, arch: null, chromeVersion: CHROME_VERSION };
@@ -27,24 +27,16 @@ export async function main(argv = process.argv.slice(2)) {
   const target = `linux-${args.arch}`;
   const cft = args.arch === 'arm64' ? 'linux-arm64' : 'linux64';
   const base = `https://storage.googleapis.com/chrome-for-testing-public/${args.chromeVersion}/${cft}`;
-  const sources = {
-    node: await fetchNode(args.assets, target),
-    chrome: await fetchFile(`${base}/chrome-${cft}.zip`, join(args.assets, 'chrome', 'chrome.zip')),
-    agent_browser: await fetchFile(
-      `https://registry.npmjs.org/agent-browser/-/agent-browser-${AGENT_BROWSER}.tgz`,
-      join(args.assets, 'agent-browser', 'agent-browser.tgz'),
-    ),
-    agent_browser_native: await fetchFile(
-      `https://registry.npmjs.org/@agent-browser/cli-linux-${args.arch}-gnu/-/cli-linux-${args.arch}-gnu-${AGENT_BROWSER}.tgz`,
-      join(args.assets, 'agent-browser', 'agent-browser-native.tgz'),
-    ),
-  };
-  const { lockSha, packages } = await fetchLockedNpmPackages(args.assets, target);
+  const [node, chrome, { lockSha, packages }] = await Promise.all([
+    fetchNode(args.assets, target),
+    fetchFile(`${base}/chrome-${cft}.zip`, join(args.assets, 'chrome', 'chrome.zip')),
+    fetchLockedNpmPackages(args.assets, target),
+  ]);
+  const sources = { node, chrome };
   const manifest = {
     target,
     node_version: NODE_VERSION,
     chrome_version: args.chromeVersion,
-    agent_browser_version: AGENT_BROWSER,
     sources,
     package_lock_sha256: lockSha,
     packages,

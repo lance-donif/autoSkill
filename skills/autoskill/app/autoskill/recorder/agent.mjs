@@ -1,16 +1,15 @@
-// Call the bundled agent-browser binary under a fixed offline policy.
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { agentBrowser, chrome, headed, missingAgentBrowserMessage, QUIET_CHROME_ARGS } from '../browser-config.mjs';
-import * as browserTemp from '../browser-temp.mjs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chrome, headed } from '../browser-config.mjs';
 import * as store from '../core/store.mjs';
 import { withNamedLock } from '../locking.mjs';
-import { browserControl, childEnv, localPath, restricted } from '../paths.mjs';
+import { browserControl, childEnv, restricted } from '../paths.mjs';
 import * as runtimeIdentity from '../runtime-identity.mjs';
 import * as runtimeLog from '../runtime-log.mjs';
+import { exchange } from './transport.mjs';
 
 export class AgentError extends Error {
   constructor(message) {
@@ -21,39 +20,6 @@ export class AgentError extends Error {
 
 function discard(file) {
   try { unlinkSync(file); } catch { /* Daemon may still hold handle. */ }
-}
-
-function scratch(session) {
-  const key = createHash('sha256').update(session, 'utf-8').digest('hex').slice(0, 32);
-  const folder = join(localPath(), 'agent-io', key, randomUUID().replaceAll('-', ''));
-  mkdirSync(folder, { recursive: true });
-  return folder;
-}
-
-function controlDirectory(session) {
-  const folder = browserControl();
-  mkdirSync(folder, { recursive: true });
-  if (process.platform === 'win32' || Buffer.byteLength(join(folder, `${session}.sock`), 'utf-8') <= 103) return folder;
-  let temporary = tmpdir();
-  if (Buffer.byteLength(temporary, 'utf-8') > 25) temporary = '/tmp';
-  const aliases = join(temporary, `asb-${process.getuid()}`);
-  mkdirSync(aliases, { recursive: true, mode: 0o700 });
-  const st = lstatSync(aliases);
-  if (st.isSymbolicLink() || st.uid !== process.getuid()) {
-    throw new AgentError(`浏览器临时连接目录不属于当前用户：${aliases}`);
-  }
-  chmodSync(aliases, 0o700);
-  const alias = join(aliases, createHash('sha256').update(Buffer.from(folder, 'utf-8')).digest('hex').slice(0, 20));
-  try {
-    symlinkSync(folder, alias, 'dir');
-  } catch (err) {
-    if (err.code !== 'EEXIST') throw err;
-    const info = lstatSync(alias);
-    if (!info.isSymbolicLink() || resolve(readlinkSync(alias)) !== resolve(folder)) {
-      throw new AgentError(`浏览器临时连接地址与当前数据目录不一致：${alias}`);
-    }
-  }
-  return alias;
 }
 
 function readControl(file) {
@@ -70,191 +36,56 @@ export function controllerPid(session) {
   } catch { return null; }
 }
 
-function prepareController(session) {
+function connection(session, args, { launch, stdinText, timeout = 60 }) {
+  if (!session || /[\\/\0]/.test(session)) throw new AgentError('无效的浏览器会话');
   const folder = browserControl();
-  return withNamedLock('browser-controller', session, () => {
-    const ownerFile = join(folder, `${session}.owner.json`);
-    const launchFile = join(folder, `${session}.launch.json`);
-    const pid = controllerPid(session);
-    if (runtimeIdentity.owns(pid, readControl(ownerFile))) return null;
-    const starter = runtimeIdentity.decode(readControl(launchFile).owner);
-    if (runtimeIdentity.owns(starter.pid, starter)) return null;
-    const pidFile = join(folder, `${session}.pid`);
-    if (existsSync(pidFile) || existsSync(ownerFile) || existsSync(launchFile)) {
-      const retained = join(localPath(), 'relocations', `browser-${randomUUID().replaceAll('-', '')}`, 'runtime', 'browser-control');
-      mkdirSync(retained, { recursive: true });
-      for (const suffix of ['.pid', '.sock', '.owner.json', '.launch.json', '.port']) {
-        const src = join(folder, `${session}${suffix}`);
-        if (existsSync(src)) {
-          try { renameSync(src, join(retained, `${session}${suffix}`)); } catch { /* Ignore missing/locked files. */ }
-        }
-      }
-      store.write(join(retained, '..', 'state.json'), {
-        state: 'unknown', session,
-        reason: '原浏览器控制记录的机器、数据位置或进程出生信息不匹配；已保留，未发送命令或进程信号',
-      });
-    }
-    const token = randomUUID().replaceAll('-', '');
-    store.write(launchFile, { owner: runtimeIdentity.current(), token });
-    return token;
-  });
-}
-
-function rememberController(session, token) {
-  const folder = browserControl();
-  withNamedLock('browser-controller', session, () => {
-    const ownerFile = join(folder, `${session}.owner.json`);
-    const launchFile = join(folder, `${session}.launch.json`);
-    const pid = controllerPid(session);
-    if (pid !== null) store.write(ownerFile, runtimeIdentity.current(pid));
-    else discard(ownerFile);
-    if (token !== null && readControl(launchFile).token === token) discard(launchFile);
-  });
-}
-
-function stripLifecycle(value) {
-  if (Array.isArray(value)) return value.map(stripLifecycle);
-  if (value !== null && typeof value === 'object') {
-    const out = {};
-    for (const [k, v] of Object.entries(value)) if (k !== 'lifecycle') out[k] = stripLifecycle(v);
-    return out;
-  }
-  return value;
-}
-
-function parseAgentOutput(raw, problem, status, { check, started, op }) {
-  let reply = null;
-  try { if (raw) reply = JSON.parse(raw); } catch { reply = null; }
-  if (Array.isArray(reply)) return stripLifecycle(reply);
-  if (!reply || typeof reply !== 'object' || !reply.success) {
-    if (!check) return null;
-    const message = String((reply && typeof reply === 'object' ? reply.error : '') || problem || raw || `浏览器命令失败（退出码 ${status}）`).slice(0, 400);
-    runtimeLog.warn('recorder', 'agent.failed', { ms: runtimeLog.elapsedMs(started), status, err: message, meta: { op } });
-    throw new AgentError(message);
-  }
-  return stripLifecycle(reply.data);
-}
-
-function beginCall(session, args, launch) {
-  const binary = agentBrowser();
-  if (!binary) throw new AgentError(missingAgentBrowserMessage());
-  const folder = scratch(session);
-  const token = randomUUID().replaceAll('-', '');
-  return {
-    session, args, launch, folder,
-    command: [binary, '--session', session, ...(launch ?? []), ...args, '--json'],
-    // The recorder's own auto-accept of alert / beforeunload leaves the page paused and reports no dialog (0.43.0):
-    // the next command waits 30 s and the tab is swapped for a blank one. Keep dialogs visible; the caller settles them.
-    environment: childEnv({ AGENT_BROWSER_SOCKET_DIR: controlDirectory(session), AGENT_BROWSER_NO_AUTO_DIALOG: '1' }),
-    tempKey: join(browserControl(), session),
-    launchToken: prepareController(session),
-    outPath: join(folder, `${token}.out`),
-    errPath: join(folder, `${token}.err`),
-    inPath: join(folder, `${token}.in`),
-    started: performance.now(),
-    op: args[0] ?? '',
-  };
-}
-
-function openIo(ctx, stdinText) {
-  if (ctx.launch) browserTemp.prepare(ctx.environment, ctx.tempKey);
-  if (stdinText !== null) writeFileSync(ctx.inPath, stdinText, 'utf-8');
-  return {
-    outFd: openSync(ctx.outPath, 'w'),
-    errFd: openSync(ctx.errPath, 'w'),
-    inFd: stdinText !== null ? openSync(ctx.inPath, 'r') : 'ignore',
-  };
-}
-
-function closeIo({ outFd, errFd, inFd }) {
-  closeSync(outFd);
-  closeSync(errFd);
-  if (inFd !== 'ignore') closeSync(inFd);
-}
-
-function readIo(ctx) {
-  return [
-    existsSync(ctx.outPath) ? readFileSync(ctx.outPath, 'utf-8').trim() : '',
-    existsSync(ctx.errPath) ? readFileSync(ctx.errPath, 'utf-8').trim() : '',
-  ];
-}
-
-function finishCall(ctx) {
-  try {
-    rememberController(ctx.session, ctx.launchToken);
-  } finally {
-    discard(ctx.outPath);
-    discard(ctx.errPath);
-    discard(ctx.inPath);
-    try { rmdirSync(ctx.folder); } catch { /* ignore */ }
-    if ((ctx.launch || (ctx.args.length === 1 && ctx.args[0] === 'close')) && controllerPid(ctx.session) === null) {
-      browserTemp.release(browserTemp.location(ctx.tempKey));
-    }
-  }
-}
-
-export function call(session, args, { launch = null, stdinText = null, timeout = 60, check = true } = {}) {
-  const ctx = beginCall(session, args, launch);
-  let done;
-  let raw = '';
-  let problem = '';
-  try {
-    const fds = openIo(ctx, stdinText);
-    try {
-      done = spawnSync(ctx.command[0], ctx.command.slice(1), {
-        env: ctx.environment, stdio: [fds.inFd, fds.outFd, fds.errFd], timeout: Math.round(timeout * 1000), windowsHide: true,
-      });
-    } finally { closeIo(fds); }
-    if (done.error?.code === 'ETIMEDOUT') {
-      runtimeLog.warn('recorder', 'agent.failed', { ms: runtimeLog.elapsedMs(ctx.started), err: '浏览器命令超时', meta: { op: ctx.op } });
-      throw new AgentError('浏览器命令超时');
-    }
-    if (done.error) throw new AgentError(done.error.message);
-    [raw, problem] = readIo(ctx);
-  } finally { finishCall(ctx); }
-  return parseAgentOutput(raw, problem, done.status, { check, started: ctx.started, op: ctx.op });
-}
-
-export async function callAsync(session, args, { launch = null, stdinText = null, timeout = 60, check = true, signal = null } = {}) {
-  const ctx = beginCall(session, args, launch);
-  let status = null;
-  let raw = '';
-  let problem = '';
-  try {
-    if (signal?.aborted) throw new AgentError('操作已取消');
-    const fds = openIo(ctx, stdinText);
-    let child;
-    try {
-      child = spawn(ctx.command[0], ctx.command.slice(1), {
-        env: ctx.environment, stdio: [fds.inFd, fds.outFd, fds.errFd], windowsHide: true,
-      });
-    } finally { closeIo(fds); }
-    status = await new Promise((resolvePromise, rejectPromise) => {
-      let settled = false;
-      const finish = (fn, val) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (signal) signal.removeEventListener('abort', onAbort);
-        fn(val);
-      };
-      const terminate = () => {
-        try { child.kill('SIGKILL'); } catch { try { child.kill(); } catch { /* ignore */ } }
-      };
-      const onAbort = () => { terminate(); finish(rejectPromise, new AgentError('操作已取消')); };
-      if (signal) signal.addEventListener('abort', onAbort, { once: true });
-      const timer = setTimeout(() => {
-        terminate();
-        runtimeLog.warn('recorder', 'agent.failed', { ms: runtimeLog.elapsedMs(ctx.started), err: '浏览器命令超时', meta: { op: ctx.op } });
-        finish(rejectPromise, new AgentError('浏览器命令超时'));
-      }, Math.max(1000, Math.round(timeout * 1000)));
-      timer.unref();
-      child.once('error', (err) => finish(rejectPromise, new AgentError(err.message)));
-      child.once('exit', (code) => finish(resolvePromise, code));
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
+  const endpoint = withNamedLock('browser-controller', session, () => {
+    const file = join(folder, session + '.owner.json');
+    const owner = readControl(file);
+    if (owner.endpoint && runtimeIdentity.owns(controllerPid(session), owner)) return owner.endpoint;
+    if (!launch) throw new AgentError('录制器未启动，请先打开页面');
+    const key = 'autoskill-' + randomUUID();
+    const address = process.platform === 'win32' ? '\\\\.\\pipe\\' + key : join('/tmp', key + '.sock');
+    const child = spawn(process.execPath, [fileURLToPath(new URL('./controller.mjs', import.meta.url)), session, address], {
+      detached: true, windowsHide: true, stdio: 'ignore', env: childEnv(),
     });
-    [raw, problem] = readIo(ctx);
-  } finally { finishCall(ctx); }
-  return parseAgentOutput(raw, problem, status, { check, started: ctx.started, op: ctx.op });
+    child.unref();
+    writeFileSync(join(folder, session + '.pid'), String(child.pid));
+    store.write(file, { ...runtimeIdentity.current(child.pid), endpoint: address });
+    return address;
+  });
+  return { endpoint, request: { launch, args, stdinText, deadline: Date.now() + timeout * 1000 } };
+}
+
+function fail(error, args, options) {
+  if (options.check === false) return null;
+  runtimeLog.warn('recorder', 'playwright.failed', { err: error.message, meta: { op: args[0] } });
+  throw new AgentError(error.message);
+}
+
+export function call(session, args, options = {}) {
+  try {
+    const input = JSON.stringify(connection(session, args, options));
+    const result = spawnSync(process.execPath, [fileURLToPath(new URL('./transport.mjs', import.meta.url))], {
+      input, encoding: 'utf8', timeout: (options.timeout ?? 60) * 1000, windowsHide: true, maxBuffer: 32 * 1024 * 1024,
+    });
+    if (result.error) throw result.error;
+    const reply = JSON.parse(result.stdout);
+    if (reply.error) throw new AgentError(reply.error);
+    return reply.data;
+  } catch (error) { return fail(error, args, options); }
+}
+
+export async function callAsync(session, args, options = {}) {
+  try {
+    const timer = AbortSignal.timeout(Math.ceil((options.timeout ?? 60) * 1000));
+    const signal = options.signal ? AbortSignal.any([timer, options.signal]) : timer;
+    signal.throwIfAborted();
+    const reply = await exchange(connection(session, args, options), signal);
+    if (reply.error) throw new AgentError(reply.error);
+    return reply.data;
+  } catch (error) { return fail(error, args, options); }
 }
 
 export const LAUNCH_SIGNS = [
@@ -278,14 +109,7 @@ export function launchProblem(error) {
 }
 
 export function launchArgs(_allowedOrigins, stateFile = null, insecureTls = false, browser = null) {
-  const quiet = QUIET_CHROME_ARGS.filter((arg) => !arg.includes(','));
-  let flags = ['--args', ['--no-startup-window', ...quiet, ...(headed() ? ['--start-maximized'] : [])].join('\n')];
-  const chosenBrowser = browser || chrome();
-  if (chosenBrowser) flags = ['--executable-path', chosenBrowser, ...flags];
-  if (stateFile) flags = ['--state', String(stateFile), ...flags];
-  if (insecureTls) flags = ['--ignore-https-errors', ...flags];
-  if (headed()) flags = ['--headed', ...flags];
-  return flags;
+  return { executablePath: browser || chrome(), stateFile, ignoreHTTPSErrors: insecureTls, headed: headed() };
 }
 
 export const launch_problem = launchProblem;

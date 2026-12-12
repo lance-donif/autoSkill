@@ -23,7 +23,7 @@ export function planFlow(cases, selected, mode, width, loginIds = []) {
   const byId = Object.fromEntries(cases.map(c => [c.id, c]));
   const requireCase = id => {
     const c = Object.hasOwn(byId, id) ? byId[id] : null;
-    if (!c || c.lifecycle !== 'active' || !is_replayable(c)) throw new Error('流程缺少可回放用例 ' + id);
+    if (c?.lifecycle !== 'active' || !is_replayable(c)) throw new Error('流程缺少可回放用例 ' + id);
     return c;
   };
   const roots = selected?.length ? [...new Set(selected)] : cases.filter(c => is_replayable(c)

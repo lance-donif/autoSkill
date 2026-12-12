@@ -1,3 +1,4 @@
+import { contextBudget } from './context-budget.mjs';
 // Publish small, source-labelled snapshots; reading a context never claims workflow work.
 import { randomUUID } from 'node:crypto';
 
@@ -13,7 +14,7 @@ export function formatGateNotice(summary) {
   if (!summary || typeof summary !== 'object') return '';
   if (summary.gate === 'BLOCKED') {
     const detail = typeof summary.blocker === 'string' ? summary.blocker : JSON.stringify(summary.blocker);
-    return '\n[阻塞放行] 当前存在真实阻塞（' + (detail || '环境受阻') + '），可如实记录受阻范围并交付“未完成”。';
+    return '\n[阻塞放行] 当前存在真实阻塞（' + (detail || '环境受阻').slice(0, 400) + '），可如实记录受阻范围并交付“未完成”。';
   }
   if (summary.can_stop !== false) return '';
   const stats = '设计 ' + countOf(summary.design_cases) + ' / 已执行 ' + countOf(summary.executed_cases)
@@ -25,18 +26,19 @@ export function formatGateNotice(summary) {
 
 // Every draft step changes context_revision; re-sending the summary on each one costs ~1.3K tokens per step.
 // Only material changes trigger a new snapshot; the CLI/manual-login continuation notes go out once per turn (resume).
-export function contextText(context, runtimeContext, { resume = true } = {}) {
-  const bindingRows = (context.bindings?.items ?? []).slice(0, 5).map((row) => pick(row, ['id', 'binding_id', 'label', 'task_session_id', 'project_id', 'workflow_id']));
+export function contextText(context, runtimeContext, { resume = true, rows = 5 } = {}) {
+  const bindingRows = (context.bindings?.items ?? []).slice(0, rows).map((row) => pick(row, ['id', 'binding_id', 'label', 'task_session_id', 'project_id', 'workflow_id']));
   const pending = Object.values(context.pending ?? {}).some((count) => Number(count) > 0) ? context.pending : null;
   const snapshot = {
     host_session_id: context.host_session_id, status: context.status,
     binding: pick(context.binding, ['id', 'binding_id', 'task_session_id', 'project_id', 'workflow_id', 'cycle_id', 'run_id', 'label']),
     ...(bindingRows.length > 1 ? { bindings: { items: bindingRows, total: context.bindings?.page?.total ?? bindingRows.length } } : {}),
     workflow: pick(context.workflow, ['id', 'workflow_id', 'cycle_id', 'current_cycle_id', 'stale_cycle', 'state', 'phase', 'current_phase', 'complete', 'revision']),
-    runs: { items: (context.runs?.items ?? []).slice(0, 5).map((row) => pick(row, ['id', 'run_id', 'state', 'family', 'can_cancel'])) },
+    runs: { items: (context.runs?.items ?? []).slice(0, rows).map((row) => pick(row, ['id', 'run_id', 'state', 'family', 'can_cancel'])) },
     ...(pending ? { pending } : {}),
-    reports: (context.reports ?? []).slice(0, 5).map((row) => pick(row, ['report_id', 'state', 'receipt_status', 'verification', 'read_url'])),
-    summary: context.summary ?? null,
+    reports: (context.reports ?? []).slice(0, rows).map((row) => pick(row, ['report_id', 'state', 'receipt_status', 'verification', 'read_url'])),
+    summary: pick(context.summary, ['gate', 'can_stop', 'design_cases', 'executed_cases', 'published_cases',
+      'unpublished_passed', 'unverified_writes', 'active_recording', 'staged_cases', 'phase', 'status']),
     ...(resume && context.cli_context ? { cli_context: context.cli_context } : {}),
   };
   const resumeHint = resume
@@ -67,6 +69,7 @@ function visibleSnapshot(agent, messages) {
   const proposed = messages.findLast((entry) => entry.source?.kind === 'autoskill-context');
   if (proposed) return proposed.source.context_key;
   const nodes = agent.session.surface?.nodes ?? [];
+  if (typeof agent.session.eventAt !== 'function') return null;
   for (let index = nodes.length - 1; index >= 0; index -= 1) {
     const event = agent.session.eventAt(nodes[index]);
     if (event?.type === 'user/message' && event.data.source?.kind === 'autoskill-context') return event.data.source.context_key;
@@ -80,7 +83,8 @@ export function attachContext(ctx, service, { timeoutMs = 1500 } = {}) {
     if (decision.kind === 'reject' || signal.aborted) return decision;
     try {
       const contextSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
-      const context = await service.context(agent, { limit: 5, runs_limit: 5 }, contextSignal);
+      const { rows } = contextBudget(agent, ctx);
+      const context = await service.context(agent, { limit: rows, runs_limit: rows }, contextSignal);
       contextSignal.throwIfAborted();
       if (!context.binding && !(context.bindings?.items?.length) && !context.summary) return decision;
       const key = JSON.stringify([turn, materialState(context), context.selection]);
@@ -89,7 +93,7 @@ export function attachContext(ctx, service, { timeoutMs = 1500 } = {}) {
       let resume = true;
       try { resume = JSON.parse(visible ?? '[]')[0] !== turn; } catch { /* foreign key shape: treat as a fresh turn */ }
       const prior = decision.messages.filter((entry) => entry.source?.kind !== 'autoskill-context');
-      return { ...decision, messages: [...prior, message(contextText(context, service.runtimeContext, { resume }), context.context_revision, key)] };
+      return { ...decision, messages: [...prior, message(contextText(context, service.runtimeContext, { resume, rows }), context.context_revision, key)] };
     } catch (error) {
       if (!signal.aborted) ctx.logger?.warn?.('autoSkill 恢复摘要暂不可用：' + String(error.message ?? error));
       return decision;

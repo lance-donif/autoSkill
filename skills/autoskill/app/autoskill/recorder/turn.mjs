@@ -6,7 +6,7 @@ export function turnCommand(args) {
   return args[0] === 'wait' && args[1] === 'ai';
 }
 
-export async function recordTurn(args, record, connect, check = () => {}) {
+export async function recordTurn(args, record, connect, check = () => undefined) {
   const context = record.context ?? [];
   if (args[0] === 'assert') {
     const [, assertion, expected] = args;

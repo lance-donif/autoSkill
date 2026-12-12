@@ -6,6 +6,7 @@ import {
   mkdirSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -16,7 +17,6 @@ import { gunzipSync } from 'node:zlib';
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const NODE_VERSION = '24.15.0';
 export const CHROME_VERSION = '157.0.8103.78';
-export const AGENT_BROWSER = '0.43.0';
 
 export function sha256(filePath) {
   return createHash('sha256').update(readFileSync(filePath)).digest('hex');
@@ -45,7 +45,7 @@ export async function fetchFile(url, target) {
     return {
       file: target.split(/[\\/]/).pop(),
       url,
-      bytes: readFileSync(target).length,
+      bytes: statSync(target).size,
       sha256: cached.sha256,
     };
   }
@@ -114,30 +114,34 @@ export async function fetchLockedNpmPackages(assets, target) {
   const seenPackages = new Set();
   const koffiVersion = lock.packages?.['node_modules/koffi']?.version || '3.4.0';
 
-  for (const [pkgPath, entry] of Object.entries(lock.packages || {})) {
-    if (!pkgPath.startsWith('node_modules/') || entry.dev || !entry.resolved) continue;
-    if (!matchesPlatform(entry, os, cpu)) continue;
-    const pkgName = pkgPath.slice('node_modules/'.length);
-    const safeFile = pkgName.replaceAll('/', '__') + '.tgz';
-    const fetched = await fetchFile(entry.resolved, join(npmDir, safeFile));
-    if (entry.integrity?.startsWith('sha512-')) {
-      const actualSri = 'sha512-' + createHash('sha512').update(readFileSync(join(npmDir, safeFile))).digest('base64');
-      if (actualSri !== entry.integrity) {
-        throw new Error(`npm tarball integrity mismatch: ${pkgName}`);
+  const pending = Object.entries(lock.packages || {}).entries();
+  async function download() {
+    for (const [index, [pkgPath, entry]] of pending) {
+      if (!pkgPath.startsWith('node_modules/') || entry.dev || !entry.resolved) continue;
+      if (!matchesPlatform(entry, os, cpu)) continue;
+      const pkgName = pkgPath.slice('node_modules/'.length);
+      const safeFile = pkgName.replaceAll('/', '__') + '.tgz';
+      const fetched = await fetchFile(entry.resolved, join(npmDir, safeFile));
+      if (entry.integrity?.startsWith('sha512-')) {
+        const actualSri = 'sha512-' + createHash('sha512').update(readFileSync(join(npmDir, safeFile))).digest('base64');
+        if (actualSri !== entry.integrity) {
+          throw new Error(`npm tarball integrity mismatch: ${pkgName}`);
+        }
       }
+      seenPackages.add(pkgName);
+      inventory[index] = {
+        package_path: pkgPath,
+        name: pkgName,
+        version: entry.version || '',
+        file: safeFile,
+        url: entry.resolved,
+        bytes: fetched.bytes,
+        sha256: fetched.sha256,
+        integrity: entry.integrity || '',
+      };
     }
-    seenPackages.add(pkgName);
-    inventory.push({
-      package_path: pkgPath,
-      name: pkgName,
-      version: entry.version || '',
-      file: safeFile,
-      url: entry.resolved,
-      bytes: fetched.bytes,
-      sha256: fetched.sha256,
-      integrity: entry.integrity || '',
-    });
   }
+  await Promise.all(Array.from({ length: 6 }, download));
 
   if (!seenPackages.has(koffi)) {
     const shortName = koffi.split('/')[1];
@@ -159,7 +163,7 @@ export async function fetchLockedNpmPackages(assets, target) {
   if (sha256(lockPath) !== lockSha) {
     throw new Error('package-lock.json changed during asset download');
   }
-  return { lockSha, packages: inventory };
+  return { lockSha, packages: inventory.filter(Boolean) };
 }
 
 function readTarString(buf, start, len) {

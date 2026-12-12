@@ -16,7 +16,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { computeDepsLockDigest } from '../skills/autoskill/app/autoskill/patch-update.mjs';
 import { openZip, packZip } from '../skills/autoskill/app/autoskill/zip.mjs';
-import { extractTarGz, isInside, readTarGzEntries, ROOT, sha256, sha256Bytes } from './offline-assets.mjs';
+import { extractTarGz, isInside, ROOT, sha256, sha256Bytes } from './offline-assets.mjs';
 
 export { ROOT, sha256 };
 
@@ -118,10 +118,7 @@ export function checkSources(assets) {
   if (recorded.package_lock_sha256 !== sha256(join(ROOT, 'package-lock.json'))) {
     throw new Error('Assets do not match package-lock.json; fetch the packages again');
   }
-  const folders = { node: 'node', chrome: 'chrome', agent_browser: 'agent-browser' };
-  if (recorded.sources.agent_browser_native) {
-    folders.agent_browser_native = 'agent-browser';
-  }
+  const folders = { node: 'node', chrome: 'chrome' };
   for (const [key, folder] of Object.entries(folders)) {
     const item = recorded.sources[key];
     if (sha256(join(assets, folder, item.file)) !== item.sha256) {
@@ -134,79 +131,6 @@ export function checkSources(assets) {
     }
   }
   return recorded;
-}
-
-// biome-ignore lint/complexity/noExcessiveCognitiveComplexity: preserved tooling/test harness control flow
-export function installAgentBrowser(assets, recorded, pkgDir, target) {
-  const version = recorded.agent_browser_version;
-  const coreFile = join(assets, 'agent-browser', recorded.sources.agent_browser.file);
-  const nativeSource = recorded.sources.agent_browser_native;
-  const nativeNames = {
-    'linux-x64': 'cli-linux-x64-gnu',
-    'linux-arm64': 'cli-linux-arm64-gnu',
-    'windows-x64': 'cli-win32-x64-msvc',
-  };
-  const nativeName = target === 'windows-x64' ? 'agent-browser.exe' : 'agent-browser';
-  const coreEntries = readTarGzEntries(coreFile);
-  const byName = new Map(coreEntries.map((e) => [e.name, e]));
-  const meta = JSON.parse(byName.get('package/package.json').data.toString('utf8'));
-  if (meta.name !== 'agent-browser' || meta.version !== version) {
-    throw new Error('agent-browser core archive does not match its recorded version');
-  }
-  const guideFiles = {};
-  const prefix = 'package/skill-data/core/';
-  for (const entry of coreEntries) {
-    if (entry.type !== 'file' || !entry.name.startsWith(prefix)) continue;
-    const rel = entry.name.slice(prefix.length);
-    if (rel.startsWith('/') || rel.includes('..') || rel.includes('\\')) {
-      throw new Error(`Unsafe agent-browser guide member: ${entry.name}`);
-    }
-    guideFiles[rel] = entry.data;
-  }
-  if (!Object.hasOwn(guideFiles, 'SKILL.md')) {
-    throw new Error('agent-browser core guide is missing SKILL.md');
-  }
-  const licenses = { LICENSE: byName.get('package/LICENSE').data };
-  for (const entry of coreEntries) {
-    if (entry.type === 'file' && entry.name.startsWith('package/cli/src/native/a11y/LICENSE-')) {
-      licenses[entry.name.split('/').pop()] = entry.data;
-    }
-  }
-  let binary;
-  if (nativeSource) {
-    const nativeEntries = new Map(readTarGzEntries(join(assets, 'agent-browser', nativeSource.file)).map((e) => [e.name, e]));
-    const nMeta = JSON.parse(nativeEntries.get('package/package.json').data.toString('utf8'));
-    if (nMeta.name !== `@agent-browser/${nativeNames[target]}` || nMeta.version !== version) {
-      throw new Error('agent-browser native archive does not match its platform or version');
-    }
-    binary = nativeEntries.get(`package/bin/${nativeName}`).data;
-  } else {
-    const legacyName = target === 'windows-x64' ? 'agent-browser-win32-x64.exe' : `agent-browser-${target}`;
-    binary = byName.get(`package/bin/${legacyName}`).data;
-  }
-
-  const agent = join(pkgDir, 'vendor', target, 'agent-browser');
-  mkdirSync(agent, { recursive: true });
-  const executable = join(agent, nativeName);
-  writeFileSync(executable, binary);
-  if (process.platform !== 'win32') chmodSync(executable, 0o755);
-  for (const [name, payload] of Object.entries(licenses)) {
-    writeFileSync(join(agent, name), payload);
-  }
-  const guide = join(pkgDir, 'references', 'agent-browser-core.offline');
-  if (existsSync(guide)) rmSync(guide, { recursive: true, force: true });
-  for (const [name, payload] of Object.entries(guideFiles)) {
-    const dest = join(guide, name);
-    mkdirSync(dirname(dest), { recursive: true });
-    writeFileSync(dest, payload);
-  }
-  const source = {
-    package: `agent-browser@${version}`,
-    source_path: 'skill-data/core',
-    license: 'Apache-2.0',
-    files: Object.fromEntries(Object.entries(guideFiles).sort().map(([n, p]) => [n, sha256Bytes(p)])),
-  };
-  writeFileSync(join(guide, 'source.json'), JSON.stringify(source, null, 2) + '\n', 'utf8');
 }
 
 export function installNpmPackages(assets, recorded, nodeModulesDir) {
@@ -408,9 +332,8 @@ export function build(assets, output) {
     const t = join(chrome, name);
     if (existsSync(t)) rmSync(t, { recursive: true, force: true });
   }
-  installAgentBrowser(assets, recorded, pkgDir, target);
 
-  for (const rel of ['node/node.exe', 'chrome/chrome-win64/chrome.exe', 'agent-browser/agent-browser.exe']) {
+  for (const rel of ['node/node.exe', 'chrome/chrome-win64/chrome.exe']) {
     peCheck(join(vendor, rel));
   }
   const koffiNative = join(nodeModulesDir, '@koromix', 'koffi-win32-x64', 'win32_x64', 'koffi.node');
@@ -434,7 +357,6 @@ export function build(assets, output) {
     package_lock_sha256: recorded.package_lock_sha256,
     deps_lock_sha256: computeDepsLockDigest(readFileSync(join(ROOT, 'package-lock.json'))),
     chrome_for_testing: recorded.chrome_version,
-    agent_browser: recorded.agent_browser_version,
     packages,
     sources: recorded.sources,
     network_install: false,
@@ -448,12 +370,14 @@ export function build(assets, output) {
 }
 
 export function zipFolder(folder, target) {
-  const entries = walkFiles(folder).map((file) => ({
-    name: relative(folder, file).replaceAll('\\', '/'),
-    data: readFileSync(file),
-    mode: statSync(file).mode,
-  }));
-  const bytes = packZip(entries);
+  function* entries() {
+    for (const file of walkFiles(folder)) yield {
+      name: relative(folder, file).replaceAll('\\', '/'),
+      data: readFileSync(file),
+      mode: statSync(file).mode,
+    };
+  }
+  const bytes = packZip(entries(), { compressLevel: 1, deterministic: true });
   writeFileSync(target, bytes);
   return { file: target.split(/[\\/]/).pop(), bytes: bytes.length, sha256: sha256Bytes(bytes) };
 }
@@ -478,7 +402,6 @@ export function main(argv = process.argv.slice(2)) {
     autoskill: manifest.autoskill,
     node: manifest.node,
     chrome_for_testing: manifest.chrome_for_testing,
-    agent_browser: manifest.agent_browser,
     runtime_files: manifest.runtime_files,
     folder_mb: Math.round(folderBytes / 1e5) / 10,
   };

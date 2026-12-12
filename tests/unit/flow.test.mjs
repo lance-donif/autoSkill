@@ -73,7 +73,7 @@ test('Chromium 中每轮只断言最新回复，仪表盘可配置混合回放�
       await page.evaluate(value => {
         const reply = document.createElement('div');
         reply.className = 'reply done';
-        reply.innerText = value;
+        reply.textContent = value;
         document.body.append(reply);
       }, text);
       await ui.perform(driver, { action: 'wait_ai_idle', quiet_ms: 200, timeout_seconds: 3 }, '', [], 1);
@@ -151,7 +151,7 @@ test('真实 API → UI → API 传递变量和双向 Cookie，失败时不走�
   } finally { await new Promise(resolve => server.close(resolve)); }
 }));
 
-test('同项目不同任务隔离，相同清单保留进度，同名不同预期不自动关联', () => withTempWorkspace(async () => {
+test('同项目不同任务隔离，相同清单保留进度，同名不同预期不自动关联', () => withTempWorkspace(() => {
   const key = scope.taskKey(project, 'host', 'first');
   const items = ['通过','不通过'].map(expected => ({ title: '校验订单', expected }));
   scope.setScope(key, items);
@@ -267,7 +267,7 @@ test('仪表盘提交 API 路径，项目报告保留此次执行结果', () => 
 
 test('完整 UI 用例回放两次发送、两次本轮断言，无起点的旧等待不再放行', browserTest, () => withTempWorkspace(async root => {
   assert.throws(() => validate({ start_url: '/', actions: [{ action: 'wait_ai_idle' }] }), /起点/);
-  const server = createServer((req, res) => {
+  const server = createServer((_req, res) => {
     res.writeHead(200, { 'content-type': 'text/html; charset=UTF-8' });
     res.end(`<button id="send">发送</button><script>
       let n = 0;

@@ -245,7 +245,7 @@ export async function doctor(launch = false) {
     platform: platformInfo,
     bundled_runtime: isDirectory(paths.VENDOR),
     chrome: browserConfig.chrome(),
-    agent_browser: browserConfig.agentBrowser(),
+    recorder: 'playwright',
     node: process.versions.node,
     modules,
     workspace: String(paths.workspace()),
@@ -263,16 +263,9 @@ export async function doctor(launch = false) {
     problems.push('chrome');
     report.browser_error = browserConfig.missingChromeMessage();
   }
-  if (!report.agent_browser) {
-    problems.push('agent_browser');
-    report.agent_browser_error = browserConfig.missingAgentBrowserMessage();
-  }
   if (launch && !problems.length) {
     report.browser_versions = platforms.binaryStatus(report.chrome);
-    report.agent_browser_version = platforms.binaryStatus(report.agent_browser);
-    if (!report.browser_versions.ok || !report.agent_browser_version.ok) {
-      problems.push('请查看 browser_versions 和 agent_browser_version');
-    }
+    if (!report.browser_versions.ok) problems.push('请查看 browser_versions');
   }
   if (launch && !problems.length) {
     report.browser_launch = await launchCheck();
@@ -1034,7 +1027,7 @@ async function dispatchRecording(args) {
   return [result, result.passed === false ? 1 : 0];
 }
 
-async function withAsyncSessionLock(callback) {
+async function withAsyncSessionLock(callback, reportBusy) {
   const root = paths.workspace();
   const maintFile = maintenancePath(root);
   const sessFile = namedLockPath('session', taskContext.sessionId(), root);
@@ -1049,6 +1042,7 @@ async function withAsyncSessionLock(callback) {
   let sessRelease = null;
   try {
     sessRelease = tryLock(sessFile, true);
+    if (!sessRelease && reportBusy) return [{ recording: null, busy: true, message: '同一会话有操作正在执行，请稍后查询' }, 0];
     while (!sessRelease) {
       await delay(50);
       sessRelease = tryLock(sessFile, true);
@@ -1092,7 +1086,7 @@ export async function dispatch(args) {
   };
   const handler = handlers[args.command] || dispatchRecording;
   if (args.command === 'record' || args.command === 'browser' || args.command === 'check' || args.command === 'qa') {
-    return withAsyncSessionLock(() => handler(args));
+    return withAsyncSessionLock(() => handler(args), args.command === 'record' && args.action === 'status');
   }
   return await handler(args);
 }

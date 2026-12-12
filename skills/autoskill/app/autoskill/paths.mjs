@@ -70,8 +70,7 @@ export function runtimeSettingsFile(root = workspace()) {
 }
 
 export function childEnv(extra = {}) {
-  const environment = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('AGENT_BROWSER_')));
-  return { ...environment, ...OFFLINE_ENV, AUTOSKILL_WORKSPACE: resolve(workspace()), ...extra };
+  return { ...process.env, ...OFFLINE_ENV, AUTOSKILL_WORKSPACE: resolve(workspace()), ...extra };
 }
 
 export function projectsDir(root = workspace()) {
