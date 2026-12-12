@@ -263,7 +263,10 @@ export async function doctor(launch = false) {
     problems.push('chrome');
     report.browser_error = browserConfig.missingChromeMessage();
   }
-  if (!report.agent_browser) problems.push('agent_browser');
+  if (!report.agent_browser) {
+    problems.push('agent_browser');
+    report.agent_browser_error = browserConfig.missingAgentBrowserMessage();
+  }
   if (launch && !problems.length) {
     report.browser_versions = platforms.binaryStatus(report.chrome);
     report.agent_browser_version = platforms.binaryStatus(report.agent_browser);

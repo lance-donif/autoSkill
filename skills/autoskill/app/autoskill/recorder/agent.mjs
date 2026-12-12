@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { agentBrowser, chrome, headed, QUIET_CHROME_ARGS } from '../browser-config.mjs';
+import { agentBrowser, chrome, headed, missingAgentBrowserMessage, QUIET_CHROME_ARGS } from '../browser-config.mjs';
 import * as browserTemp from '../browser-temp.mjs';
 import * as store from '../core/store.mjs';
 import { withNamedLock } from '../locking.mjs';
@@ -137,7 +137,7 @@ function parseAgentOutput(raw, problem, status, { check, started, op }) {
 
 function beginCall(session, args, launch) {
   const binary = agentBrowser();
-  if (!binary) throw new AgentError('没有找到随包的 agent-browser；请使用完整离线包（不会联网下载）');
+  if (!binary) throw new AgentError(missingAgentBrowserMessage());
   const folder = scratch(session);
   const token = randomUUID().replaceAll('-', '');
   return {
