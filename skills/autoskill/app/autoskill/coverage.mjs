@@ -1,5 +1,14 @@
 // Three-level test design normalization (feature -> scenario -> case) and non-blocking coverage evaluation.
 import { evaluatePlaybookCoverage } from './control-playbooks.mjs';
+import {
+  buildCoverageMatrix,
+  classifyGaps,
+  collectEvidence,
+  deriveObligations,
+  evaluateCompletionCoverageGate,
+  evaluateCoverageEngine,
+  evaluateDesignCoverageGate,
+} from './coverage/index.mjs';
 
 const FEATURE_KIND_ALIASES = Object.freeze({
   input: 'input',
@@ -277,6 +286,10 @@ export function normalizeDesign(payload, { strictStructure = true } = {}) {
     ...(Array.isArray(payload.discovered_playbooks)
       ? { discovered_playbooks: payload.discovered_playbooks }
       : {}),
+    ...(Array.isArray(payload.requirements) ? { requirements: payload.requirements } : {}),
+    ...(Array.isArray(payload.boundaries) ? { boundaries: payload.boundaries } : {}),
+    ...(Array.isArray(payload.equivalence_classes) ? { equivalence_classes: payload.equivalence_classes } : {}),
+    ...(Array.isArray(payload.unknown_constraints) ? { unknown_constraints: payload.unknown_constraints } : {}),
     featureMap,
     scenarioMap,
     caseScenarios,
@@ -510,36 +523,37 @@ function buildWarningsList({
   return warnings;
 }
 
-export function evaluate(
-  rawDesign,
-  { observed = null, threshold = 0.8, caseStatuses = {}, discoveredPlaybooks = null } = {},
-) {
-  if (!rawDesign || rawDesign.legacy || Array.isArray(rawDesign)) {
-    const warning = '旧版纯数组结构无法度量覆盖率，请改用功能点 → 场景 → 用例三级结构';
-    return {
-      measured: false,
-      passed: false,
-      threshold,
-      feature_coverage: null,
-      scenario_coverage: null,
-      control_attribution: null,
-      uncovered_features: [],
-      uncovered_scenarios: [],
-      unattributed_controls: [],
-      granularity_warnings: [],
-      out_of_scope: [],
-      fail_impacted_scenarios: [],
-      matrix: [],
-      warnings: [warning],
-      next_required_action: warning,
-    };
-  }
+function buildLegacyFallback(threshold) {
+  const warning = '旧版纯数组结构无法度量覆盖率，请改用功能点 → 场景 → 用例三级结构';
+  return {
+    measured: false,
+    passed: false,
+    threshold,
+    feature_coverage: null,
+    scenario_coverage: null,
+    control_attribution: null,
+    metrics: null,
+    metric_details: null,
+    pass_rate: { rate: null, passed: 0, failed: 0, judged: 0 },
+    blocked: { count: 0, case_ids: [], items: [] },
+    unverified: { count: 0, case_ids: [], items: [] },
+    unknown_scope: { count: 0, items: [] },
+    uncovered_features: [],
+    uncovered_scenarios: [],
+    unattributed_controls: [],
+    granularity_warnings: [],
+    out_of_scope: [],
+    fail_impacted_scenarios: [],
+    matrix: [],
+    traceability_matrix: [],
+    gaps: null,
+    gates: null,
+    warnings: [warning],
+    next_required_action: warning,
+  };
+}
 
-  const design = rawDesign.caseScenarios instanceof Map
-    ? rawDesign
-    : normalizeDesign(rawDesign, { strictStructure: true });
-
-  const outOfScope = design.out_of_scope || [];
+function indexCasesByScenario(design, caseStatuses) {
   const coveredScenarioIds = new Set();
   const casesByScenario = new Map();
   for (const item of design.cases) {
@@ -554,7 +568,10 @@ export function evaluate(
       });
     }
   }
+  return { coveredScenarioIds, casesByScenario };
+}
 
+function evaluateLegacyMatrix(design, outOfScope, coveredScenarioIds, casesByScenario) {
   let inScopeFeatures = 0;
   let coveredFeaturesCount = 0;
   const uncoveredFeatures = [];
@@ -603,14 +620,52 @@ export function evaluate(
     }
   }
 
-  const featureCoverage = inScopeFeatures > 0 ? Number((coveredFeaturesCount / inScopeFeatures).toFixed(4)) : 1;
-  const scenarioCoverage = inScopeScenarios > 0 ? Number((coveredScenariosCount / inScopeScenarios).toFixed(4)) : 1;
+  return {
+    inScopeFeatures,
+    coveredFeaturesCount,
+    uncoveredFeatures,
+    inScopeScenarios,
+    coveredScenariosCount,
+    missingRequiredCount,
+    uncoveredScenarios,
+    matrix,
+  };
+}
+
+export function evaluate(
+  rawDesign,
+  {
+    observed = null,
+    threshold = 0.8,
+    caseStatuses = {},
+    discoveredPlaybooks = null,
+    inventory = null,
+    scope = null,
+    requirements = null,
+    executions = null,
+    replays = null,
+  } = {},
+) {
+  if (!rawDesign || rawDesign.legacy || Array.isArray(rawDesign)) {
+    return buildLegacyFallback(threshold);
+  }
+
+  const design = rawDesign.caseScenarios instanceof Map
+    ? rawDesign
+    : normalizeDesign(rawDesign, { strictStructure: true });
+
+  const outOfScope = design.out_of_scope || [];
+  const { coveredScenarioIds, casesByScenario } = indexCasesByScenario(design, caseStatuses);
+  const stats = evaluateLegacyMatrix(design, outOfScope, coveredScenarioIds, casesByScenario);
+
+  const featureCoverage = stats.inScopeFeatures > 0 ? Number((stats.coveredFeaturesCount / stats.inScopeFeatures).toFixed(4)) : 1;
+  const scenarioCoverage = stats.inScopeScenarios > 0 ? Number((stats.coveredScenariosCount / stats.inScopeScenarios).toFixed(4)) : 1;
   const controlEval = evaluateControlAttribution(design, observed, outOfScope);
   const granularityWarnings = collectGranularityWarnings(design);
   const warnings = buildWarningsList({
-    uncoveredFeatures,
+    uncoveredFeatures: stats.uncoveredFeatures,
     scenarioCoverage,
-    uncoveredScenarios,
+    uncoveredScenarios: stats.uncoveredScenarios,
     controlEval,
     granularityWarnings,
     threshold,
@@ -622,11 +677,20 @@ export function evaluate(
   const playbookEval = Array.isArray(resolvedPlaybooks) && resolvedPlaybooks.length > 0
     ? evaluatePlaybookCoverage(design, resolvedPlaybooks)
     : null;
-  if (playbookEval && playbookEval.warnings.length > 0) {
+  if (playbookEval?.warnings?.length > 0) {
     warnings.push(...playbookEval.warnings);
   }
 
-  const failImpactedScenarios = matrix
+  const engine = evaluateCoverageEngine({
+    inventory,
+    scope,
+    design,
+    requirements,
+    executions: executions ?? caseStatuses,
+    replays,
+  });
+
+  const failImpactedScenarios = stats.matrix
     .filter((m) => m.fail_impacted === true && !m.excluded)
     .map((m) => m.scenario_id);
   const hasCaseStatuses = isRecord(caseStatuses) && Object.keys(caseStatuses).length > 0;
@@ -644,27 +708,46 @@ export function evaluate(
     feature_coverage: featureCoverage,
     scenario_coverage: scenarioCoverage,
     control_attribution: controlEval.attribution_rate,
+    metrics: engine.metrics,
+    metric_details: engine.metric_details,
+    pass_rate: engine.pass_rate,
+    blocked: engine.blocked,
+    unverified: engine.unverified,
+    unknown_scope: engine.unknown_scope,
     ...(playbookEval ? { playbook_coverage: playbookEval } : {}),
     counts: {
       features_total: design.features.length,
-      features_in_scope: inScopeFeatures,
-      features_covered: coveredFeaturesCount,
+      features_in_scope: stats.inScopeFeatures,
+      features_covered: stats.coveredFeaturesCount,
       scenarios_declared: design.scenarios.length,
-      scenarios_missing_required: missingRequiredCount,
-      scenarios_in_scope: inScopeScenarios,
-      scenarios_covered: coveredScenariosCount,
+      scenarios_missing_required: stats.missingRequiredCount,
+      scenarios_in_scope: stats.inScopeScenarios,
+      scenarios_covered: stats.coveredScenariosCount,
       controls_observed: controlEval.observed_count,
       controls_attributed: controlEval.attributed_count,
       out_of_scope: outOfScope.length,
     },
-    uncovered_features: uncoveredFeatures,
-    uncovered_scenarios: uncoveredScenarios,
+    uncovered_features: stats.uncoveredFeatures,
+    uncovered_scenarios: stats.uncoveredScenarios,
     unattributed_controls: controlEval.unattributed,
     granularity_warnings: granularityWarnings,
     out_of_scope: outOfScope,
     fail_impacted_scenarios: failImpactedScenarios,
-    matrix,
+    matrix: stats.matrix,
+    traceability_matrix: engine.matrix,
+    gaps: engine.gaps,
+    gates: engine.gates,
     warnings,
     next_required_action: `${baseAction}${failHint}`,
   };
 }
+
+export {
+  buildCoverageMatrix,
+  classifyGaps,
+  collectEvidence,
+  deriveObligations,
+  evaluateCompletionCoverageGate,
+  evaluateCoverageEngine,
+  evaluateDesignCoverageGate,
+};

@@ -1,0 +1,262 @@
+import { readFileSync, statSync } from 'node:fs';
+import { extname } from 'node:path';
+
+const REQ_ID_RE = /\b((?:REQ|FR|NFR|US|SR|AC|R)[-_]?\d+(?:\.\d+)?)\b/i;
+const ENDPOINT_RE = /\b(GET|POST|PUT|PATCH|DELETE)\s+(\/[A-Za-z0-9_/:{}-]+)/g;
+const ROUTE_RE = /(?:^|[\s(`'"：:])(\/[a-zA-Z][a-zA-Z0-9_/:{}-]*)/g;
+
+function pushUnique(list, value) {
+  if (value && !list.includes(value)) list.push(value);
+}
+
+function normalizeConstraint(raw) {
+  if (!raw || typeof raw !== 'object' || !raw.field) return null;
+  const item = { field: String(raw.field).trim(), source: 'requirement' };
+  if (raw.type) item.type = String(raw.type);
+  if (raw.required !== undefined) item.required = Boolean(raw.required);
+  if (raw.min !== undefined) item.min = Number(raw.min);
+  if (raw.max !== undefined) item.max = Number(raw.max);
+  if (raw.minlength !== undefined) item.minlength = Number(raw.minlength);
+  if (raw.maxlength !== undefined) item.maxlength = Number(raw.maxlength);
+  if (raw.pattern !== undefined) item.pattern = String(raw.pattern);
+  const enumVals = Array.isArray(raw.enum) ? raw.enum : (Array.isArray(raw.options) ? raw.options : null);
+  if (enumVals && enumVals.length > 0) item.enum = enumVals;
+  return item;
+}
+
+function parseInlineConstraintLine(line) {
+  const match = /^\s*(?:[-*]\s*)?(?:`?([a-zA-Z_][\w.]*)`?)\s*[:：]\s*(.+)$/.exec(line);
+  if (!match) return null;
+  const field = match[1];
+  const body = match[2];
+  if (!/(?:required|必填|min|max|minlength|maxlength|长度|pattern|enum|options|范围|类型)/i.test(body)) {
+    return null;
+  }
+  const raw = { field };
+  if (/\brequired\s*=\s*false\b|非必填|可选/i.test(body)) raw.required = false;
+  else if (/\brequired\b|必填/i.test(body)) raw.required = true;
+
+  const minLen = /\bminlength\s*[:=]\s*(\d+)/i.exec(body);
+  const maxLen = /\bmaxlength\s*[:=]\s*(\d+)/i.exec(body);
+  const lenRange = /(?:长度|length)\s*[:：=]?\s*(\d+)\s*[-~到]\s*(\d+)/i.exec(body);
+  if (minLen) raw.minlength = Number(minLen[1]);
+  if (maxLen) raw.maxlength = Number(maxLen[1]);
+  if (lenRange) {
+    raw.minlength = Number(lenRange[1]);
+    raw.maxlength = Number(lenRange[2]);
+  }
+
+  const minNum = /\bmin\s*[:=]\s*(-?\d+(?:\.\d+)?)/i.exec(body);
+  const maxNum = /\bmax\s*[:=]\s*(-?\d+(?:\.\d+)?)/i.exec(body);
+  if (minNum) raw.min = Number(minNum[1]);
+  if (maxNum) raw.max = Number(maxNum[1]);
+
+  const patternMatch = /\bpattern\s*[:=]\s*\/((?:\\.|[^/\\])+)\//.exec(body);
+  if (patternMatch) raw.pattern = patternMatch[1];
+
+  const enumMatch = /\b(?:enum|options)\s*[:=]\s*\[([^\]]+)\]/i.exec(body);
+  if (enumMatch) {
+    raw.enum = enumMatch[1].split(',').map((s) => s.trim().replace(/^['"`]|['"`]$/g, '')).filter(Boolean);
+  }
+  return normalizeConstraint(raw);
+}
+
+function extractRoutesAndEndpoints(text, target) {
+  for (const match of text.matchAll(ENDPOINT_RE)) {
+    pushUnique(target.endpoints, `${match[1].toUpperCase()} ${match[2]}`);
+  }
+  for (const match of text.matchAll(ROUTE_RE)) {
+    const candidate = match[1].replace(/[.,;)]+$/, '');
+    if (candidate.startsWith('/api/')) continue;
+    pushUnique(target.routes, candidate);
+  }
+}
+
+function createRequirement(index, partial = {}) {
+  const reqId = partial.req_id || partial.id || `REQ-${String(index).padStart(3, '0')}`;
+  return {
+    req_id: String(reqId).trim(),
+    title: String(partial.title ?? partial.name ?? '').trim(),
+    module: String(partial.module ?? partial.category ?? 'default').trim() || 'default',
+    description: String(partial.description ?? '').trim(),
+    routes: Array.isArray(partial.routes) ? [...partial.routes] : [],
+    endpoints: Array.isArray(partial.endpoints) ? [...partial.endpoints] : [],
+    acceptance_criteria: Array.isArray(partial.acceptance_criteria) ? [...partial.acceptance_criteria] : [],
+    constraints: Array.isArray(partial.constraints)
+      ? partial.constraints.map((c) => normalizeConstraint(c)).filter(Boolean)
+      : [],
+    source: 'requirement',
+  };
+}
+
+export function parseRequirementsJson(input) {
+  const parsed = typeof input === 'string' ? JSON.parse(input) : input;
+  const list = Array.isArray(parsed)
+    ? parsed
+    : (Array.isArray(parsed?.requirements) ? parsed.requirements : (parsed ? [parsed] : []));
+  const requirements = [];
+  let seq = 1;
+  for (const raw of list) {
+    if (!raw || typeof raw !== 'object') continue;
+    const ac = Array.isArray(raw.acceptance_criteria)
+      ? raw.acceptance_criteria
+      : (Array.isArray(raw.ac) ? raw.ac : []);
+    const item = createRequirement(seq, { ...raw, acceptance_criteria: ac });
+    extractRoutesAndEndpoints(`${item.title} ${item.description} ${item.acceptance_criteria.join(' ')}`, item);
+    requirements.push(item);
+    seq += 1;
+  }
+  return requirements;
+}
+
+function finalizeCurrent(current, list) {
+  if (!current) return;
+  current.description = current.description.trim();
+  if (current.title || current.acceptance_criteria.length > 0 || current.constraints.length > 0) {
+    list.push(current);
+  }
+}
+
+function handleMarkdownLine(line, state) {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+
+  const heading = /^(#{1,4})\s+(.+)$/.exec(trimmed);
+  if (heading) {
+    const level = heading[1].length;
+    const text = heading[2].trim();
+    const idMatch = REQ_ID_RE.exec(text);
+    if (level === 1 || (level === 2 && !idMatch)) {
+      finalizeCurrent(state.current, state.items);
+      state.current = null;
+      state.module = text;
+      state.inAc = false;
+      return;
+    }
+    finalizeCurrent(state.current, state.items);
+    const reqId = idMatch ? idMatch[1].toUpperCase() : `REQ-${String(state.seq).padStart(3, '0')}`;
+    state.seq += 1;
+    const title = idMatch ? text.replace(idMatch[0], '').replace(/^[\s:：-]+/, '').trim() : text;
+    state.current = createRequirement(state.seq - 1, { req_id: reqId, title: title || text, module: state.module });
+    state.inAc = false;
+    extractRoutesAndEndpoints(text, state.current);
+    return;
+  }
+
+  if (/^(?:acceptance criteria|验收标准|ac)\s*[:：]?$/i.test(trimmed)) {
+    state.inAc = true;
+    return;
+  }
+
+  const bulletReq = /^[-*]\s+((?:REQ|FR|NFR|US|SR|R)[-_]?\d+(?:\.\d+)?)\s*[:：-]\s*(.+)$/i.exec(trimmed);
+  if (bulletReq && !state.inAc) {
+    finalizeCurrent(state.current, state.items);
+    state.seq += 1;
+    state.current = createRequirement(state.seq - 1, {
+      req_id: bulletReq[1].toUpperCase(),
+      title: bulletReq[2].trim(),
+      module: state.module,
+    });
+    extractRoutesAndEndpoints(bulletReq[2], state.current);
+    return;
+  }
+
+  if (!state.current) return;
+  const constraint = parseInlineConstraintLine(trimmed);
+  if (constraint) {
+    state.current.constraints.push(constraint);
+    return;
+  }
+
+  const checkboxOrBullet = /^[-*]\s+(?:\[[ xX]\]\s*)?(.+)$/.exec(trimmed);
+  if (checkboxOrBullet && (state.inAc || /^\[[ xX]\]|^(?:given|when|then|当|如果|应该)/i.test(checkboxOrBullet[1]) || trimmed.startsWith('- ['))) {
+    pushUnique(state.current.acceptance_criteria, checkboxOrBullet[1].trim());
+  } else {
+    state.current.description = state.current.description
+      ? `${state.current.description}\n${trimmed}`
+      : trimmed;
+  }
+  extractRoutesAndEndpoints(trimmed, state.current);
+}
+
+export function parseRequirementsMarkdown(text, options = {}) {
+  const state = {
+    module: options.module ?? 'default',
+    current: null,
+    items: [],
+    seq: 1,
+    inAc: false,
+  };
+  for (const line of String(text ?? '').split(/\r?\n/)) {
+    handleMarkdownLine(line, state);
+  }
+  finalizeCurrent(state.current, state.items);
+  return state.items;
+}
+
+export function parseRequirementsText(text, options = {}) {
+  const items = [];
+  const moduleName = options.module ?? 'default';
+  let seq = 1;
+  for (const rawLine of String(text ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const idMatch = /^(?:[-*]\s*)?((?:REQ|FR|NFR|US|SR|R)[-_]?\d+(?:\.\d+)?)\s*[:：-]\s*(.+)$/i.exec(line);
+    const numMatch = /^\d+[.)、]\s+(.+)$/.exec(line);
+    if (!idMatch && !numMatch) {
+      if (items.length > 0) {
+        const last = items[items.length - 1];
+        const constraint = parseInlineConstraintLine(line);
+        if (constraint) last.constraints.push(constraint);
+        else pushUnique(last.acceptance_criteria, line);
+        extractRoutesAndEndpoints(line, last);
+      }
+      continue;
+    }
+    const reqId = idMatch ? idMatch[1].toUpperCase() : `REQ-${String(seq).padStart(3, '0')}`;
+    const title = idMatch ? idMatch[2].trim() : numMatch[1].trim();
+    const item = createRequirement(seq, { req_id: reqId, title, module: moduleName });
+    extractRoutesAndEndpoints(title, item);
+    items.push(item);
+    seq += 1;
+  }
+  return items;
+}
+
+function readTargetText(target, options) {
+  if (typeof target !== 'string') return { text: '', format: options.format ?? 'json', obj: target };
+  if (!options.raw) {
+    try {
+      if (statSync(target).isFile()) {
+        const ext = extname(target).toLowerCase();
+        const format = options.format ?? (ext === '.json' ? 'json' : (ext === '.md' ? 'markdown' : 'text'));
+        return { text: readFileSync(target, 'utf8'), format, obj: null };
+      }
+    } catch {
+      // Treat as inline text.
+    }
+  }
+  return { text: target, format: options.format ?? 'auto', obj: null };
+}
+
+export function parseRequirements(target, options = {}) {
+  const { text, format, obj } = readTargetText(target, options);
+  let requirements = [];
+  if (obj !== null) {
+    requirements = parseRequirementsJson(obj);
+  } else {
+    const trimmed = text.trim();
+    if (format === 'json' || (format === 'auto' && (trimmed.startsWith('[') || trimmed.startsWith('{')))) {
+      requirements = parseRequirementsJson(trimmed);
+    } else if (format === 'markdown' || (format === 'auto' && /^#{1,4}\s+/m.test(trimmed))) {
+      requirements = parseRequirementsMarkdown(trimmed, options);
+    } else {
+      requirements = parseRequirementsText(trimmed, options);
+    }
+  }
+  return {
+    source: 'requirement',
+    requirements,
+    count: requirements.length,
+  };
+}

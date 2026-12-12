@@ -10,6 +10,7 @@ import { withProjectLock } from './locking.mjs';
 import { localPath, withWorkspace, workspace } from './paths.mjs';
 import * as projects from './projects.mjs';
 import { elapsedMs, info as logInfo } from './runtime-log.mjs';
+import { hasBusinessActions, hasValidAssertions } from './testing/index.mjs';
 
 const completionBackoff = new Map();
 const rootFolder = (rootDir = workspace()) => join(localPath(rootDir), 'case-candidates');
@@ -113,12 +114,24 @@ function fallbackCaseOutcome(row, detail, evidenceValid) {
 
 function rowQualification(c, run, row, { coldApi, taskStateMod = null, root = workspace() }) {
   const detail = typeof row.detail === 'string' ? JSON.parse(row.detail) : (row.detail ?? {});
+  if (row.status === 'Fail' || detail.business_status === 'Fail' || detail.performance_status === 'Fail') {
+    return [false, row.reason || '失败用例禁止发布到用例库', ''];
+  }
+  if (!hasBusinessActions(c)) {
+    return [false, '用例缺少可执行业务步骤，不能发布', ''];
+  }
+  if (!hasValidAssertions(c)) {
+    return [false, '用例缺少有效业务断言，不能发布', ''];
+  }
   const evidenceValid = executionInputs.resultEvidence(run, row, c, { root });
   if (!evidenceValid) return [false, '实际执行证据缺失或与候选版本不一致', ''];
   const outcome = taskStateMod?.caseOutcome ? taskStateMod.caseOutcome(row, detail, { evidenceValid }) : fallbackCaseOutcome(row, detail, evidenceValid);
   if (outcome !== 'pass') return [false, row.reason || '用例没有通过', ''];
   if (c.kind === 'ui' && c.extensions?.verification === 'unverified') {
     return [false, '录制缺少业务断言，不能发布', ''];
+  }
+  if (c.extensions?.design_binding?.verified === false) {
+    return [false, '候选设计绑定未通过验证，不能发布', ''];
   }
   if (c.extensions?.oracle?.source === 'observation' || c.extensions?.functional_design?.state === 'unmapped') {
     return [false, '候选缺少已关联的独立业务预期', ''];
@@ -132,6 +145,12 @@ function rowQualification(c, run, row, { coldApi, taskStateMod = null, root = wo
 }
 
 function caseQualification(c, runs, repetitions, recordingObservations, coldApi, { taskStateMod = null, root = workspace() }) {
+  if (!hasBusinessActions(c)) {
+    return '用例缺少可执行业务步骤，不能发布';
+  }
+  if (!hasValidAssertions(c)) {
+    return '用例缺少有效业务断言，不能发布';
+  }
   if (recordingObservations && c.extensions?.recording_result?.status === 'Fail') {
     return '本批录制已观察到业务失败，后续通过不能覆盖原失败';
   }

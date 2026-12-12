@@ -1,6 +1,7 @@
 // Maintain a per-project registry of observed real data-testid attributes and interactive DOM controls from live snapshots.
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { ingestDiscovery } from './inventory/index.mjs';
 import { workspace } from './paths.mjs';
 import { sessionId } from './task-context.mjs';
 
@@ -317,7 +318,57 @@ export function loadObservedControls(projectId, {
   };
 }
 
-export function recordObservedControls(projectId, url, refs, { root = workspace(), session = null } = {}) {
+function buildObservedDiscoveryPayload(url, controls) {
+  if (!controls || typeof controls !== 'object') return null;
+  if (Array.isArray(controls.visible_controls)) {
+    return { ...controls, url: controls.url || url };
+  }
+  const items = Array.isArray(controls) ? controls : Object.values(controls);
+  const visibleControls = [];
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const label = String(item.label || item.name || '').trim();
+    const role = String(item.role || item.tag || '').trim().toLowerCase();
+    if (!label && !item.selector) continue;
+    visibleControls.push({
+      ...item,
+      role,
+      tag: String(item.tag || role || '').trim().toLowerCase(),
+      label,
+      in_global_nav: isGlobalNavRef(item),
+    });
+  }
+  if (!visibleControls.length) return null;
+  return { url, visible_controls: visibleControls };
+}
+
+export function syncObservedToInventory(projectId, url, controls, opts = {}) {
+  const cleanProjectId = String(projectId || '').trim();
+  if (!cleanProjectId) return null;
+  const payload = buildObservedDiscoveryPayload(url, controls);
+  if (!payload) return null;
+  try {
+    return ingestDiscovery(cleanProjectId, payload, {
+      url: url || payload.url || '/',
+      title: opts.title || '',
+      module: opts.module || '',
+      source: opts.source || 'observed',
+      provenance: opts.provenance || 'observed-testids',
+      root: opts.root || workspace(),
+    });
+  } catch {
+    // Non-blocking: snapshot and control observation must never fail on inventory persistence.
+    return null;
+  }
+}
+
+export function recordObservedControls(projectId, url, refs, {
+  root = workspace(),
+  session = null,
+  syncInventory = false,
+  title = '',
+  module = '',
+} = {}) {
   if (!projectId || !refs || typeof refs !== 'object' || Array.isArray(refs)) return null;
   const extracted = [];
   let skippedGlobalNav = false;
@@ -342,6 +393,9 @@ export function recordObservedControls(projectId, url, refs, { root = workspace(
   }
   recordSessionRoute(sessionRoutes, activeSession, key);
   writeRegistryData(projectId, routes, controls, sessionRoutes, root);
+  if (syncInventory) {
+    syncObservedToInventory(projectId, url, refs, { root, title, module });
+  }
   return loadObservedControls(projectId, { root, session: activeSession });
 }
 

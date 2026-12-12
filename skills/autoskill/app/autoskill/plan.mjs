@@ -20,6 +20,7 @@ import * as reporting from './reporting.mjs';
 import * as runtimeLog from './runtime-log.mjs';
 import { sessionId } from './task-context.mjs';
 import * as taskReportData from './task-report-data.mjs';
+import { bindDesignFreeze } from './testing/index.mjs';
 import { caseSkill } from './workspace-settings.mjs';
 import { Alignment, Font, PatternFill, Workbook, loadWorkbook } from './xlsx.mjs';
 
@@ -307,6 +308,123 @@ export function _source_hash(row) {
     picked[key] = String(row?.[key] ?? '');
   }
   return executionInputs.contentHash(picked);
+}
+
+const VOLATILE_DESIGN_KEYS = new Set([
+  'status', 'note', 'replay', 'execution_source', 'needs_reverify', 'reverify_reason',
+]);
+
+function canonicalDesignCase(item) {
+  if (!isRecord(item)) return item;
+  const out = {};
+  for (const [k, v] of Object.entries(item)) {
+    if (!VOLATILE_DESIGN_KEYS.has(k) && v !== undefined) out[k] = v;
+  }
+  return out;
+}
+
+export function computeDesignHash(designOrRows) {
+  if (Array.isArray(designOrRows)) {
+    return executionInputs.contentHash({ cases: designOrRows.map(canonicalDesignCase) });
+  }
+  if (isRecord(designOrRows)) {
+    const payload = {
+      ...(designOrRows.project_id ? { project_id: designOrRows.project_id } : {}),
+      ...(Array.isArray(designOrRows.features) ? { features: designOrRows.features } : {}),
+      ...(Array.isArray(designOrRows.cases) ? { cases: designOrRows.cases.map(canonicalDesignCase) } : {}),
+      ...(Array.isArray(designOrRows.out_of_scope) ? { out_of_scope: designOrRows.out_of_scope } : {}),
+    };
+    return executionInputs.contentHash(payload);
+  }
+  return executionInputs.contentHash(designOrRows ?? null);
+}
+
+function readDesignFreeze(folder) {
+  const file = join(folder, 'design-freeze.json');
+  if (!isFile(file)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function persistDesignFreeze(folder, projectId, designPayload, { designVersion = null, taskId = null, root = workspace() } = {}) {
+  const designHash = computeDesignHash(designPayload);
+  const previous = readDesignFreeze(folder);
+  let nextVersion;
+  if (designVersion !== null && designVersion !== undefined) {
+    nextVersion = designVersion;
+  } else if (previous?.design_hash === designHash && previous?.design_version) {
+    nextVersion = previous.design_version;
+  } else {
+    const prevNum = Number.isInteger(previous?.design_version) ? previous.design_version : 0;
+    nextVersion = prevNum + 1;
+  }
+  const frozenAt = new Date().toISOString();
+  const record = {
+    schema: 1,
+    project_id: projectId,
+    design_version: nextVersion,
+    design_hash: designHash,
+    frozen_at: frozenAt,
+  };
+  executionInputs.writeJson(join(folder, 'design-freeze.json'), record);
+  if (projectId) {
+    bindDesignFreeze(projectId, {
+      designVersion: nextVersion,
+      designHash,
+      taskId,
+      session: sessionId() || '',
+      root,
+    });
+  }
+  return record;
+}
+
+export function freezePlanDesign(projectId, { folder = null, designVersion = null, root = workspace() } = {}) {
+  const targetFolder = folder
+    ? resolve(String(folder))
+    : (resolveProjectPlanFolder(projectId, { root }) || _folder(root));
+  return useFolder(targetFolder, () => _sheet_lock(projectId, () => {
+    const [book, sheet, columns] = _open(root);
+    let rows;
+    try {
+      rows = _rows(sheet, columns).map(([, row]) => row);
+    } finally {
+      book.close();
+    }
+    let features = [];
+    const covFile = join(targetFolder, 'coverage.json');
+    if (isFile(covFile)) {
+      try {
+        const cov = JSON.parse(readFileSync(covFile, 'utf8'));
+        if (Array.isArray(cov?.features)) features = cov.features;
+      } catch { /* ignore unreadable coverage metadata */ }
+    }
+    const existingExec = planExecution._read({ root });
+    const freeze = persistDesignFreeze(
+      targetFolder,
+      projectId,
+      { project_id: projectId, features, cases: rows },
+      { designVersion, taskId: existingExec?.task_id ?? null, root },
+    );
+    if (existingExec && existingExec.project_id === projectId) {
+      const updatedExec = {
+        ...existingExec,
+        design_version: freeze.design_version,
+        design_hash: freeze.design_hash,
+      };
+      executionInputs.writeJson(planExecution._file(root), updatedExec);
+      planExecution._save(updatedExec, { root });
+    }
+    return {
+      project_id: projectId,
+      folder: targetFolder,
+      ...freeze,
+    };
+  }, root));
 }
 
 function sourceRowsFor(rows, root = workspace()) {
@@ -602,12 +720,13 @@ function resolveRowModule(item) {
   return '未分组';
 }
 
-function createInitialDelivery(projectId, info, items, folder, sourceDocHash, requirement, root = workspace()) {
+function createInitialDelivery(projectId, info, items, folder, sourceDocHash, requirement, root = workspace(), freeze = null) {
   const identity = executionInputs.contentHash(items);
   const destination = join(folder, 'exports', `functional-design-${identity.slice(0, 16)}-${randomUUID().replaceAll('-', '').slice(0, 8)}.xlsx`);
   return planExecution.initialize(projectId, info, items, destination, {
     sourceDocHash,
     requirement,
+    ...(freeze ? { designVersion: freeze.design_version, designHash: freeze.design_hash } : {}),
     root,
   });
 }
@@ -640,7 +759,7 @@ function buildExecutionDefinition(item, number) {
   };
 }
 
-function updateExistingDelivery(existingExec, projectId, info, items, sourceDocHash, requirement, root = workspace()) {
+function updateExistingDelivery(existingExec, projectId, info, items, sourceDocHash, requirement, root = workspace(), freeze = null) {
   const current = Object.fromEntries(readSheet(false, root).cases.map((r) => [r.id, r]));
   const oldRowById = new Map(
     (Array.isArray(existingExec.rows) ? existingExec.rows : [])
@@ -675,6 +794,7 @@ function updateExistingDelivery(existingExec, projectId, info, items, sourceDocH
     session: sessionId() || existingExec.session || '',
     requirement: cleanReq,
     content_hash: executionInputs.contentHash(items),
+    ...(freeze ? { design_version: freeze.design_version, design_hash: freeze.design_hash } : {}),
     source_doc_hash: sourceDocHash ?? existingExec.source_doc_hash ?? null,
     project: { id: projectId, name: info.name, base_url: info.base_url },
     bindings: Array.isArray(existingExec.bindings) ? [...existingExec.bindings] : [],
@@ -1079,10 +1199,18 @@ function writeInternal(projectId, file, {
       rows: sourceRows,
     });
   }
+  const freeze = delivery
+    ? persistDesignFreeze(
+      folder,
+      projectId,
+      { project_id: projectId, features: normalizedDesign.features ?? [], cases: items },
+      { taskId: existingExec?.task_id ?? null, root },
+    )
+    : null;
   const published = delivery
     ? (shouldPreserveExecution
-      ? updateExistingDelivery(existingExec, projectId, info, items, sourceDocHash, effectiveReq, root)
-      : createInitialDelivery(projectId, info, items, folder, sourceDocHash, effectiveReq, root))
+      ? updateExistingDelivery(existingExec, projectId, info, items, sourceDocHash, effectiveReq, root, freeze)
+      : createInitialDelivery(projectId, info, items, folder, sourceDocHash, effectiveReq, root, freeze))
     : planExecution.describe({ root });
   const publicFile = delivery ? published.delivery_excel : null;
   const skillContent = SKILL_TEMPLATE
@@ -1115,6 +1243,7 @@ function writeInternal(projectId, file, {
     excel_role: '内部编辑表（11 列），非用户交付 Excel',
     delivery_excel: publicFile,
     ...published,
+    ...(freeze ? { design_version: freeze.design_version, design_hash: freeze.design_hash } : {}),
     ...gate,
     coverage: coverageReport,
     dag_plan: dagPlan,
@@ -1506,7 +1635,12 @@ function readSheet(recording, root = workspace()) {
     for (const row of rows) {
       if (row.id in execSources) row.execution_source = execSources[row.id];
     }
+    const freezeMeta = readDesignFreeze(folder);
     const draft = recording && metadata && 'version' in metadata ? { design_version: metadata.version } : {};
+    if (freezeMeta) {
+      if (!('design_version' in draft) && freezeMeta.design_version != null) draft.design_version = freezeMeta.design_version;
+      if (freezeMeta.design_hash) draft.design_hash = freezeMeta.design_hash;
+    }
     if (recording && online && !isFile(planExecution._file(root))) {
       const revision = casePlans._revision(folder, metadata);
       const ref = planExecution._reference(_file(root), root);

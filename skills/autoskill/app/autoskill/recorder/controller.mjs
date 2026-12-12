@@ -1,22 +1,73 @@
 // Own one Playwright context across CLI invocations. Only the local recorder knows this pipe.
-import { createServer } from 'node:net';
 import { chmodSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
 import { QUIET_CHROME_ARGS, missingChromeMessage } from '../browser-config.mjs';
 import * as browserTemp from '../browser-temp.mjs';
-import { browserControl } from '../paths.mjs';
+import { classifyActionSafety } from '../exploration/safety.mjs';
+import { recordExplorationTransition } from '../exploration/transition.mjs';
 import { withNamedLock } from '../locking.mjs';
+import { browserControl } from '../paths.mjs';
 import { perform } from './page-actions.mjs';
 
 const [, , session, endpoint] = process.argv;
-const key = join(browserControl(), session);
-const state = { tabs: new Map(), dialog: null };
+const key = session ? join(browserControl(), session) : '';
+const state = { tabs: new Map(), dialog: null, explorationTransitions: [] };
 let profile;
 let stopping = false;
 let idle;
 let queue = Promise.resolve();
+let server = null;
+
+const MUTATING_CONTROLLER_OPS = new Set(['upload', 'fill', 'type', 'select', 'check', 'uncheck', 'drag']);
+
+export function evaluateExplorationGuard(request, controllerState = {}) {
+  const exploration = request?.exploration;
+  const safety = exploration?.safety;
+  if (!safety) return { allowed: true, level: 'safe', category: 'safe', reason: '' };
+  const safetyConfig = safety === true ? { mode: 'passive' } : safety;
+  if (safetyConfig.enabled === false) return { allowed: true, level: 'safe', category: 'safe', reason: '' };
+
+  const currentUrl = controllerState.page?.url?.() || '';
+  const origin = safetyConfig.origin || (currentUrl ? new URL(currentUrl).origin : '');
+  const [op, targetArg] = Array.isArray(request.args) ? request.args : [];
+
+  const action = {
+    name: String(exploration.action?.name || exploration.label || '').trim(),
+    role: String(exploration.action?.role || '').trim(),
+    href: ['open', 'navigate', 'goto'].includes(op) ? String(targetArg || '') : String(exploration.action?.href || ''),
+    method: MUTATING_CONTROLLER_OPS.has(op) ? 'POST' : String(exploration.action?.method || ''),
+    type: op === 'upload' ? 'file' : String(exploration.action?.type || ''),
+    download: Boolean(exploration.action?.download),
+    target: String(exploration.action?.target || ''),
+  };
+
+  return classifyActionSafety(action, { origin, ...safetyConfig });
+}
+
+export function recordControllerTransition(controllerState, request, beforeUrl, afterUrl, blockedDecision = null) {
+  if (!request?.exploration?.recordTransitions && !blockedDecision) return null;
+  if (!Array.isArray(controllerState.explorationTransitions)) {
+    controllerState.explorationTransitions = [];
+  }
+  const [op, targetArg] = Array.isArray(request.args) ? request.args : [];
+  const action = request.exploration?.action || {};
+  return recordExplorationTransition(controllerState.explorationTransitions, {
+    fromUrl: beforeUrl || '',
+    toUrl: afterUrl || beforeUrl || '',
+    kind: request.exploration?.kind,
+    trigger: {
+      name: String(action.name || request.exploration?.label || op || '').trim(),
+      role: String(action.role || '').trim(),
+      href: ['open', 'navigate', 'goto'].includes(op) ? String(targetArg || '') : String(action.href || ''),
+      ref: String(action.ref || (typeof targetArg === 'string' && targetArg.startsWith('@e') ? targetArg : '')),
+    },
+    blocked: Boolean(blockedDecision && !blockedDecision.allowed),
+    reason: blockedDecision && !blockedDecision.allowed ? blockedDecision.reason : '',
+  });
+}
 
 async function launch({ executablePath, stateFile, headed, ignoreHTTPSErrors, origin, recordHar }) {
   if (!executablePath) throw new Error(missingChromeMessage());
@@ -60,7 +111,7 @@ async function stop() {
   if (stopping) return;
   stopping = true;
   clearTimeout(idle);
-  server.close();
+  server?.close();
   try { await state.context?.close(); }
   finally {
     withNamedLock('browser-controller', session, () => {
@@ -76,17 +127,34 @@ async function stop() {
 
 async function execute(request) {
   if (request.args[0] === 'close') { await stop(); return {}; }
+  if (request.args[0] === 'exploration' && request.args[1] === 'transitions') {
+    return { transitions: [...state.explorationTransitions] };
+  }
   if (stopping || Date.now() >= request.deadline) throw new Error('浏览器命令已过期');
   if (!state.context) await launch(request.launch);
   const ms = Math.max(1, request.deadline - Date.now() - 200);
   state.context.setDefaultTimeout(Math.min(ms, 10000));
   state.context.setDefaultNavigationTimeout(ms);
+  const beforeUrl = state.page?.url() || '';
+  const safetyDecision = evaluateExplorationGuard(request, state);
+  if (!safetyDecision.allowed) {
+    recordControllerTransition(state, request, beforeUrl, beforeUrl, safetyDecision);
+    throw new Error(safetyDecision.reason);
+  }
   if (request.args[0] === 'dialog') return perform(state, request);
   if (state.dialog) throw new Error('请先处理浏览器对话框');
   let notify;
   const opened = new Promise(resolve => { notify = () => resolve({ hasDialog: true }); });
   state.context.once('dialog', notify);
-  try { return await Promise.race([perform(state, request), opened]); }
+  try {
+    const result = await Promise.race([perform(state, request), opened]);
+    const afterUrl = state.page?.url() || '';
+    const transition = recordControllerTransition(state, request, beforeUrl, afterUrl);
+    if (transition && result && typeof result === 'object') {
+      return { ...result, explorationTransition: transition };
+    }
+    return result;
+  }
   finally { state.context.off('dialog', notify); }
 }
 
@@ -95,29 +163,31 @@ function resetIdle() {
   if (!stopping) idle = setTimeout(stop, 30 * 60 * 1000);
 }
 
-const server = createServer(socket => {
-  socket.on('error', () => socket.destroy());
-  socket.setEncoding('utf8');
-  let buffer = '';
-  socket.on('data', part => {
-    buffer += part;
-    if (!buffer.endsWith('\n')) return;
-    socket.pause();
-    queue = queue.then(async () => {
-      if (socket.destroyed) return;
-      clearTimeout(idle);
-      try {
-        const request = JSON.parse(buffer);
-        socket.end(JSON.stringify({ data: await execute(request) ?? {} }));
-      } catch (error) {
-        if (!state.context) await stop();
-        socket.end(JSON.stringify({ error: error.message.slice(0, 1500) }));
-      } finally { resetIdle(); }
-    }).catch(() => socket.destroy());
+if (session && endpoint) {
+  server = createServer(socket => {
+    socket.on('error', () => socket.destroy());
+    socket.setEncoding('utf8');
+    let buffer = '';
+    socket.on('data', part => {
+      buffer += part;
+      if (!buffer.endsWith('\n')) return;
+      socket.pause();
+      queue = queue.then(async () => {
+        if (socket.destroyed) return;
+        clearTimeout(idle);
+        try {
+          const request = JSON.parse(buffer);
+          socket.end(JSON.stringify({ data: await execute(request) ?? {} }));
+        } catch (error) {
+          if (!state.context) await stop();
+          socket.end(JSON.stringify({ error: error.message.slice(0, 1500) }));
+        } finally { resetIdle(); }
+      }).catch(() => socket.destroy());
+    });
   });
-});
-server.listen(endpoint, () => {
-  if (process.platform !== 'win32') chmodSync(endpoint, 0o600);
-  resetIdle();
-});
-process.once('SIGTERM', stop);
+  server.listen(endpoint, () => {
+    if (process.platform !== 'win32') chmodSync(endpoint, 0o600);
+    resetIdle();
+  });
+  process.once('SIGTERM', stop);
+}

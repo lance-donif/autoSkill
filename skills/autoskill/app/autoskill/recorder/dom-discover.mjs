@@ -2,7 +2,7 @@
 // Covers standard ARIA/semantic elements, custom cursor:pointer clickables, UI framework menu/tab items,
 // strictly scoped sibling nav/menu/tab items lacking static cursor:pointer, hidden file inputs,
 // tabs/modals/more-menus, hover-revealed card/row actions, open Shadow DOM, iframes,
-// and tags global navigation chrome (nav/aside/sider) with in_global_nav: true.
+// DOM constraint attributes, and tags global navigation chrome (nav/aside/sider) with in_global_nav: true.
 import { synthesizePlaybooks } from '../control-playbooks.mjs';
 
 const MAX_HOVER_REVEALED = 30;
@@ -105,6 +105,7 @@ export function buildDiscoveryScript() {
     const MAX_GLOBAL_NAV_HOVER_HINTS = 5;
     const MAX_FILE_INPUTS = 15;
     const MAX_IFRAMES = 10;
+    const MAX_SELECT_OPTIONS = 30;
 
     const effectiveRoot = root || (typeof document !== 'undefined' ? document : null);
     const doc = effectiveRoot?.ownerDocument || effectiveRoot;
@@ -154,12 +155,101 @@ export function buildDiscoveryScript() {
       'ant-tabs-tab-disabled',
       'el-menu-item-disabled',
     ]);
+    const CONSTRAINT_TAGS = new Set(['input', 'select', 'textarea']);
+    const CONSTRAINT_ROLES = new Set([
+      'textbox', 'searchbox', 'combobox', 'spinbutton', 'slider',
+      'checkbox', 'radio', 'switch',
+    ]);
     const MORE_HINT_RE = /^(?:\.\.\.|…|⋯|⋮|更多|操作|展开|菜单|more|actions?)$/i;
     const HOVER_CLASS_RE = /(?:group-hover|hover:|card-action|row-action|item-action|hover-action|oper|toolbar)/i;
     const CARD_CONTAINER_RE = /(?:card|item|tile|row|agent|product|record|entry)/i;
 
     const normText = (v) => String(v || '').replace(/\s+/g, ' ').trim();
     const esc = (s) => (win.CSS?.escape ? win.CSS.escape(s) : String(s).replace(/([^\w-])/g, '\\$1'));
+
+    const readNonEmptyAttr = (el, name) => {
+      const val = el.getAttribute?.(name);
+      return val !== null && val !== undefined && String(val).trim() !== '' ? String(val).trim() : null;
+    };
+
+    const readLengthAttr = (el, attrName, propName, upperSentinel = Infinity) => {
+      const attrVal = readNonEmptyAttr(el, attrName);
+      if (attrVal !== null) {
+        const parsed = Number(attrVal);
+        return Number.isFinite(parsed) && parsed >= 0 ? Math.trunc(parsed) : null;
+      }
+      const propVal = el[propName];
+      if (typeof propVal === 'number' && Number.isFinite(propVal) && propVal >= 0 && propVal < upperSentinel) {
+        return Math.trunc(propVal);
+      }
+      return null;
+    };
+
+    const extractDomConstraints = (el) => {
+      const tag = el.localName || '';
+      const role = el.getAttribute?.('role') || '';
+      const isFormLike = CONSTRAINT_TAGS.has(tag)
+        || CONSTRAINT_ROLES.has(role)
+        || el.getAttribute?.('contenteditable') === 'true';
+      const hasExplicitAttrs = Boolean(
+        el.hasAttribute?.('required')
+        || el.hasAttribute?.('aria-required')
+        || el.hasAttribute?.('min')
+        || el.hasAttribute?.('max')
+        || el.hasAttribute?.('step')
+        || el.hasAttribute?.('minlength')
+        || el.hasAttribute?.('maxlength')
+        || el.hasAttribute?.('pattern')
+        || el.hasAttribute?.('accept')
+        || el.hasAttribute?.('multiple')
+        || el.hasAttribute?.('readonly')
+        || el.hasAttribute?.('aria-readonly')
+        || el.hasAttribute?.('aria-valuemin')
+        || el.hasAttribute?.('aria-valuemax'),
+      );
+      if (!isFormLike && !hasExplicitAttrs) return null;
+
+      const inputType = tag === 'input'
+        ? String(el.getAttribute?.('type') || el.type || 'text').trim().toLowerCase()
+        : (tag === 'select' || tag === 'textarea' ? tag : String(el.getAttribute?.('type') || '').trim().toLowerCase());
+      const required = Boolean(el.required || el.hasAttribute?.('required') || el.getAttribute?.('aria-required') === 'true');
+      const min = readNonEmptyAttr(el, 'min') ?? readNonEmptyAttr(el, 'aria-valuemin');
+      const max = readNonEmptyAttr(el, 'max') ?? readNonEmptyAttr(el, 'aria-valuemax');
+      const step = readNonEmptyAttr(el, 'step');
+      const minLength = readLengthAttr(el, 'minlength', 'minLength');
+      const maxLength = readLengthAttr(el, 'maxlength', 'maxLength', 524288);
+      const pattern = readNonEmptyAttr(el, 'pattern');
+      const disabled = Boolean(el.disabled || el.hasAttribute?.('disabled') || el.getAttribute?.('aria-disabled') === 'true');
+      const readOnly = Boolean(el.readOnly || el.hasAttribute?.('readonly') || el.getAttribute?.('aria-readonly') === 'true');
+      const accept = readNonEmptyAttr(el, 'accept');
+      const multiple = Boolean(el.multiple || el.hasAttribute?.('multiple'));
+
+      let options = null;
+      if (tag === 'select' && el.options) {
+        options = Array.from(el.options)
+          .slice(0, MAX_SELECT_OPTIONS)
+          .map((opt) => ({
+            value: String(opt.value ?? ''),
+            label: normText(opt.label || opt.textContent),
+          }));
+      }
+
+      return {
+        ...(inputType ? { type: inputType } : {}),
+        required,
+        min,
+        max,
+        step,
+        minLength,
+        maxLength,
+        pattern,
+        disabled,
+        readOnly,
+        accept,
+        multiple,
+        ...(options ? { options } : {}),
+      };
+    };
 
     const classTokens = (el) => {
       const raw = typeof el?.className === 'string' ? el.className : '';
@@ -362,13 +452,19 @@ export function buildDiscoveryScript() {
       recordedVisibleEls.add(el);
 
       const clickTarget = resolveClickTarget(el, label, selector);
+      const constraints = extractDomConstraints(el);
+      const inputType = constraints?.type || (el.localName === 'input'
+        ? String(el.getAttribute('type') || el.type || 'text').toLowerCase()
+        : '');
       visibleControls.push({
         tag: el.localName,
         role,
         label,
         selector,
+        ...(inputType ? { input_type: inputType } : {}),
         ...(clickTarget ? { click_target: clickTarget } : {}),
         ...(inDialog ? { in_dialog: true } : {}),
+        ...(constraints ? { constraints } : {}),
         source,
         in_shadow: inShadow,
         in_global_nav: inGlobalNav,

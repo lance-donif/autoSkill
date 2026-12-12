@@ -1,9 +1,36 @@
 // Share one transport adapter between native tools, human commands and authenticated UI routes.
 import { workspaceFor } from './data-root.mjs';
+import { compactionCheckpoint } from './host-compaction.mjs';
+import { REPORT_FORMATS, reportFiles } from './host-files.mjs';
 import { HostJournal, hash } from './host-journal.mjs';
-import { reportFiles, REPORT_FORMATS } from './host-files.mjs';
-import { identityOf, identifier, object, problem, queryPath, readRoute, receiptQuery, resultIdentity, taskRoute, TASK_OPERATIONS } from './host-operations.mjs';
+import {
+  COVERAGE_OPERATIONS,
+  identifier,
+  identityOf,
+  object,
+  problem,
+  queryPath,
+  READ_ONLY_TASK_OPERATIONS,
+  readRoute,
+  receiptQuery,
+  resultIdentity,
+  TASK_OPERATIONS,
+  taskRoute,
+} from './host-operations.mjs';
 import { emitRuntimeLog } from './runtime-log.mjs';
+
+const ENRICHED_PROJECT_OPERATIONS = new Set([
+  'case.submit', 'plan.write', 'plan.append', 'report.build', ...COVERAGE_OPERATIONS,
+]);
+
+const PROJECT_SCOPED_OPERATIONS = new Set([
+  'run.cancel', 'report.retry', 'scope.set', 'case.submit', 'plan.write', 'plan.append', 'report.build',
+  ...COVERAGE_OPERATIONS,
+]);
+
+const LONG_RUNNING_COVERAGE_OPERATIONS = new Set([
+  'inventory.scan', 'design.generate', 'design.review', 'regression.prepare',
+]);
 
 export function hostSessionId(agent) {
   return identifier(typeof agent === 'string' ? agent : agent?.session?.id, '当前 DSH 会话身份');
@@ -34,6 +61,18 @@ export function enrichCaseSubmitPayload(payload, savedBrowser) {
   const projectId = savedBrowser.projectId ?? savedBrowser.project_id;
   if (!next.project_id && projectId) next.project_id = projectId;
   return next;
+}
+
+function requestTimeoutMs(operation, enriched) {
+  if (operation === 'case.submit' || operation === 'report.build') {
+    const wait = Number(enriched.wait_seconds ?? (operation === 'report.build' ? 300 : 180));
+    return Math.round((Math.min(360, wait) + 60) * 1000);
+  }
+  if (LONG_RUNNING_COVERAGE_OPERATIONS.has(operation)) {
+    const wait = Number(enriched.wait_seconds ?? 120);
+    return Math.round((Math.min(300, wait) + 30) * 1000);
+  }
+  return undefined;
 }
 
 function envelope(operation, requestId, identity, data, requestState = 'completed') {
@@ -138,13 +177,14 @@ export class HostService {
     this.browserContext = new Map();
   }
 
-  async request(path, { body, signal, identity, bindingToken, timeoutMs = 20000 } = {}) {
+  async request(path, { method, body, signal, identity, bindingToken, timeoutMs = 20000 } = {}) {
     const deadline = AbortSignal.timeout(timeoutMs);
     const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    const resolvedMethod = method ?? (body === undefined ? 'GET' : 'POST');
     let response;
     try {
       response = await this.fetch(this.spec.origin + path, {
-        method: body === undefined ? 'GET' : 'POST', signal: requestSignal,
+        method: resolvedMethod, signal: requestSignal,
         headers: { 'Content-Type': 'application/json', 'X-Autoskill-Host': 'dsh',
           ...identityHeader('X-Autoskill-Host-Session', identity?.host_session_id), ...identityHeader('X-Autoskill-Session', identity?.task_session_id),
           'X-Autoskill-Workflow-Binding': bindingToken ?? '' },
@@ -191,7 +231,10 @@ export class HostService {
         capMap(this.browserContext, id, { ...prev, projectId, project_id: projectId });
       }
     }
-    return { version: 1, host_session_id: id, ...data };
+    const savedLifecycle = await this.journal.getLifecycle(id).catch(() => null);
+    const lifecycle = compactionCheckpoint(data, savedLifecycle);
+    await this.journal.saveLifecycle(id, data).catch(() => null);
+    return { version: 1, host_session_id: id, ...data, ...(lifecycle ? { lifecycle } : {}) };
   }
 
   async filesContext(agent, signal) {
@@ -245,13 +288,12 @@ export class HostService {
     const fingerprint = hash({ operation: args.operation, binding_id: args.binding_id ?? null, payload });
     const retryable = (saved) => saved.result?.request_state === 'failed'
       && ['validation_error', 'selection_required'].includes(saved.result?.error?.code);
-    // These two act on server-side state the key cannot describe (the browser draft, the staged cases): the same key and payload
-    // can mean a different case or a second build, so they always run. A consumed draft cannot be submitted twice by the server.
+    // Read-only coverage queries and server-stateful actions always execute fresh; cross-operation key reuse still conflicts.
     const alwaysRun = args.operation === 'report.build'
+      || READ_ONLY_TASK_OPERATIONS.includes(args.operation)
       || (args.operation === 'case.submit' && !JSON.stringify(payload).includes('"actions"'));
     return await this.journal.serial(id, requestId, async () => {
       const saved = await this.journal.get(id, requestId);
-      // A key already used by another operation is still a conflict.
       const previous = alwaysRun && saved?.operation === args.operation ? null : saved;
       if (previous) {
         const retryableValidationFailure = previous.operation === args.operation && retryable(previous);
@@ -271,14 +313,14 @@ export class HostService {
     const id = hostSessionId(agent);
     const context = await this.context(agent, { binding_id: args.binding_id }, signal);
     const payload = object(args.payload ?? {});
-    const enriched = ['case.submit', 'plan.write', 'plan.append', 'report.build'].includes(args.operation)
+    const enriched = ENRICHED_PROJECT_OPERATIONS.has(args.operation)
       ? enrichCaseSubmitPayload(payload, this.browserContext.get(id))
       : payload;
     const supplied = args.operation === 'run.start' && payload.request
       ? { ...payload, ...payload.request, task_session_id: payload.request.session_id ?? payload.task_session_id }
       : enriched;
     const identity = identityOf(id, context.binding, supplied);
-    if (!args.operation.startsWith('binding.') && !['run.cancel', 'report.retry', 'scope.set', 'case.submit', 'plan.write', 'plan.append', 'report.build'].includes(args.operation) && identity.task_session_id === undefined) {
+    if (!args.operation.startsWith('binding.') && !PROJECT_SCOPED_OPERATIONS.has(args.operation) && identity.task_session_id === undefined) {
       throw problem('selection_required', '请先绑定并选中任务，或明确提供 task_session_id；不会按最近任务猜测');
     }
     const journal = { fingerprint, operation: args.operation, payload, identity, request_id: args.request_id,
@@ -289,13 +331,15 @@ export class HostService {
       const route = taskRoute(args.operation, enriched, identity, args.request_id);
       signal?.throwIfAborted();
       dispatched = true;
-      const reqTimeoutMs = args.operation === 'case.submit' || args.operation === 'report.build'
-        ? Math.round((Math.min(360, Number(enriched.wait_seconds ?? (args.operation === 'report.build' ? 300 : 180))) + 60) * 1000)
-        : undefined;
-      const data = await this.request(route.path, { body: route.body, signal, identity, bindingToken: payload.binding_token, ...(reqTimeoutMs ? { timeoutMs: reqTimeoutMs } : {}) });
+      const reqTimeoutMs = requestTimeoutMs(args.operation, enriched);
+      const data = await this.request(route.path, {
+        method: route.method, body: route.body, signal, identity, bindingToken: payload.binding_token,
+        ...(reqTimeoutMs ? { timeoutMs: reqTimeoutMs } : {}),
+      });
       syncBrowserContextOnBinding(this.browserContext, id, args.operation, data, payload, context);
       const result = envelope(args.operation, args.request_id, identity, data);
       await this.journal.save(id, args.request_id, { ...journal, result });
+      await this.journal.saveLifecycle(id, { identity: result.identity, data, _step_status: data?._step_status }).catch(() => null);
       return result;
     } catch (error) {
       const uncertain = dispatched && (!error.status || error.status >= 500);
@@ -399,6 +443,7 @@ export class HostService {
       if (result?.ok !== false) this.browserFailures.delete(key);
       const effectiveProj = projectId ?? (result?._step_status?.project_id || undefined);
       this.rememberBrowser(id, body.session, effectiveProj, args.args[0] === 'close', Boolean(args.project_id));
+      await this.journal.saveLifecycle(id, result).catch(() => null);
       return result;
     } catch (error) {
       if (error.code === 'ABORTED' || error?.code === 'assertion_failed' || error?.code === 'stale_ref') throw error;

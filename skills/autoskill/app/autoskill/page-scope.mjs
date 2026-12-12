@@ -59,6 +59,9 @@ const DOWNSTREAM_ACTIONS = new Set([
 
 const DOWNSTREAM_STEP_RE = /^(?:step|wizard)[-_]?\d+$/i;
 const ENTITY_ID_SEGMENT_RE = /^(?:\d+|[0-9a-f]{8}-[0-9a-f-]{27}|[a-z]{1,6}_[a-z0-9]{4,})$/i;
+const DYNAMIC_DATE_SEGMENT_RE = /^\d{4}-\d{2}-\d{2}$/;
+const DYNAMIC_HEX_SEGMENT_RE = /^(?:[0-9a-f]{24,}|(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{16,})$/i;
+const DYNAMIC_DASH_ID_RE = /^(?!step-|wizard-)[a-z]{2,8}-\d{3,}$/i;
 const ENTITY_PARAM_KEY_RE = /^(?:id|[a-z0-9_]*?(?:_id|Id))$/;
 
 const GENERIC_KEYWORDS = new Set([
@@ -207,6 +210,51 @@ export function parseScopeUrl(rawUrlOrRoute) {
 
 export function normalizeRoute(rawUrlOrRoute) {
   return parseScopeUrl(rawUrlOrRoute).route;
+}
+
+export function isDynamicRouteSegment(segment) {
+  const token = String(segment || '').trim();
+  if (!token) return false;
+  if (DYNAMIC_DATE_SEGMENT_RE.test(token)) return true;
+  if (ENTITY_ID_SEGMENT_RE.test(token)) return true;
+  if (DYNAMIC_HEX_SEGMENT_RE.test(token)) return true;
+  return DYNAMIC_DASH_ID_RE.test(token);
+}
+
+function dynamicSegmentPlaceholder(segment) {
+  const token = String(segment || '').trim();
+  if (DYNAMIC_DATE_SEGMENT_RE.test(token)) return ':date';
+  return ':id';
+}
+
+export function extractRoutePatternInfo(rawUrlOrRoute, { includeQueryKeys = false } = {}) {
+  const parsed = parseScopeUrl(rawUrlOrRoute);
+  let dynamicCount = 0;
+  const patternSegments = parsed.segments.map((seg) => {
+    if (isDynamicRouteSegment(seg)) {
+      dynamicCount += 1;
+      return dynamicSegmentPlaceholder(seg);
+    }
+    return seg.toLowerCase();
+  });
+  const basePattern = patternSegments.length > 0 ? `/${patternSegments.join('/')}` : (parsed.route || '');
+  const queryKeys = [...new Set([...parsed.params.keys()])].sort();
+  const pattern = includeQueryKeys && queryKeys.length > 0 && basePattern
+    ? `${basePattern}?${queryKeys.join('&')}`
+    : basePattern;
+  return {
+    origin: parsed.origin,
+    route: parsed.route,
+    pattern,
+    isDynamic: dynamicCount > 0,
+    dynamicCount,
+    segments: patternSegments,
+    queryKeys,
+  };
+}
+
+export function normalizeDynamicRoute(rawUrlOrRoute, options = {}) {
+  return extractRoutePatternInfo(rawUrlOrRoute, options).pattern;
 }
 
 function singularize(word) {

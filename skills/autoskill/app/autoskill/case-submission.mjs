@@ -20,6 +20,7 @@ import { buildPlanCaseDocument } from './recorder/session.mjs';
 import * as ir from './replay/ir.mjs';
 import { elapsedMs, info as logInfo } from './runtime-log.mjs';
 import * as taskContext from './task-context.mjs';
+import { hasBusinessActions, hasValidAssertions, validateDesignBinding } from './testing/index.mjs';
 
 const ROLE_SHORTHANDS = new Set([
   'heading', 'button', 'link', 'textbox', 'tab', 'dialog', 'checkbox', 'combobox', 'radio', 'menuitem', 'option', 'switch', 'img',
@@ -282,13 +283,13 @@ function normalizeUiAutomation(payload, info, config, current) {
   const actions = rawActions.map((item) => normalizeStep(item, { isAssertion: isRecord(item) && Object.hasOwn(item, 'assertion') }));
   const assertions = rawAssertions.map((item) => normalizeStep(item, { isAssertion: true }));
   const automation = { start_url: startUrl, actions, assertions };
-  if (automation.actions.length === 0) {
+  if (automation.actions.length === 0 || !hasBusinessActions({ kind: 'ui', extensions: { automation } })) {
     throw new Error(
       'UI 用例缺少可执行 actions：只写 steps 文案无法回放。'
       + '请写入已在 snapshot 中核实的 click/fill/press 等动作，或使用 from_browser_draft:true',
     );
   }
-  if (uiBusinessAssertions(automation).size === 0) {
+  if (uiBusinessAssertions(automation).size === 0 || !hasValidAssertions({ kind: 'ui', extensions: { automation } })) {
     throw new Error('UI 用例缺少业务断言 assertions：点击成功不等于业务通过，请至少写一条对应原预期的断言');
   }
   const setupCases = Object.hasOwn(autoIn, 'setup_cases') ? autoIn.setup_cases : existingAuto.setup_cases;
@@ -568,6 +569,26 @@ function applyMetadata(c, payload, current) {
     c.extensions.covers = [...current.extensions.covers];
   }
   if (payload.update_reason) c.extensions.update_reason = String(payload.update_reason).trim();
+  const prevBinding = isRecord(current?.extensions?.design_binding) ? current.extensions.design_binding : {};
+  const rawBinding = isRecord(payload.design_binding) ? payload.design_binding : {};
+  const traceBinding = {
+    ...(prevBinding.design_id ? { design_id: prevBinding.design_id } : {}),
+    ...(prevBinding.design_version !== undefined ? { design_version: prevBinding.design_version } : {}),
+    ...(prevBinding.design_hash ? { design_hash: prevBinding.design_hash } : {}),
+    ...(prevBinding.feature_id ? { feature_id: prevBinding.feature_id } : {}),
+    ...(prevBinding.scenario_id ? { scenario_id: prevBinding.scenario_id } : {}),
+  };
+  const designId = String(payload.design_id ?? rawBinding.design_id ?? '').trim();
+  const featureId = String(payload.feature_id ?? rawBinding.feature_id ?? '').trim();
+  const scenarioId = String(payload.scenario_id ?? rawBinding.scenario_id ?? '').trim();
+  const designHash = String(payload.design_hash ?? rawBinding.design_hash ?? '').trim();
+  const designVersion = payload.design_version ?? rawBinding.design_version;
+  if (designId) traceBinding.design_id = designId;
+  if (featureId) traceBinding.feature_id = featureId;
+  if (scenarioId) traceBinding.scenario_id = scenarioId;
+  if (designHash) traceBinding.design_hash = designHash;
+  if (designVersion !== undefined && designVersion !== null && designVersion !== '') traceBinding.design_version = designVersion;
+  if (Object.keys(traceBinding).length) c.extensions.design_binding = traceBinding;
 }
 
 function assertLoginPrerequisite(projectId, parsedItems, { root = workspace() } = {}) {
@@ -773,6 +794,32 @@ async function buildCandidateCase(projectId, payload, {
     if (!c.extensions.covers?.length && Array.isArray(rowCovers) && rowCovers.length) {
       c.extensions.covers = [...rowCovers];
     }
+    const sheet = loadedPlan?.sheet;
+    const mergedBinding = {
+      ...(isRecord(c.extensions.design_binding) ? c.extensions.design_binding : {}),
+      design_id: c.extensions.design_binding?.design_id || planCase,
+      ...(planDoc?.feature_id && !c.extensions.design_binding?.feature_id ? { feature_id: planDoc.feature_id } : {}),
+      ...(planDoc?.scenario_id && !c.extensions.design_binding?.scenario_id ? { scenario_id: planDoc.scenario_id } : {}),
+      ...(sheet?.design_version !== undefined && c.extensions.design_binding?.design_version === undefined ? { design_version: sheet.design_version } : {}),
+      ...(sheet?.design_hash && !c.extensions.design_binding?.design_hash ? { design_hash: sheet.design_hash } : {}),
+    };
+    c.extensions.design_binding = mergedBinding;
+  }
+  const frozenSheet = loadedPlan?.sheet;
+  const hasExplicitBindingCheck = Boolean(
+    payload.design_version !== undefined
+    || payload.design_hash
+    || payload.design_binding?.design_version !== undefined
+    || payload.design_binding?.design_hash,
+  );
+  if (hasExplicitBindingCheck && frozenSheet && (frozenSheet.design_hash || frozenSheet.design_version !== undefined)) {
+    const check = validateDesignBinding(c, {
+      design_version: frozenSheet.design_version,
+      design_hash: frozenSheet.design_hash,
+    });
+    if (!check.valid) {
+      throw new Error(`设计绑定校验失败：${check.errors.join('；')}`);
+    }
   }
   if (kind === 'ui') {
     if (payload.as_login && c.module === '未分组') c.module = '登录';
@@ -922,10 +969,37 @@ export async function awaitCandidateRuns(runIds, waitSeconds, {
 async function submitKernel(projectId, items, {
   isBatch = false, planCase = null, updateCaseId = null, updateExpected = false,
   headed = null, waitSeconds = null, allowInProcessFallback = false, deferVerify = false,
+  idempotencyKey = null, submissionId: explicitSubmissionId = null,
   runner = null, jobs = null, planMod = null, planExecMod = null, cliMod = null, root = workspace(),
 } = {}) {
   const started = performance.now();
   if (isBatch && (!Array.isArray(items) || !items.length)) throw new Error('批量用例输入必须是非空 JSON 数组');
+  const rawSubId = String(explicitSubmissionId ?? idempotencyKey ?? items[0]?.submission_id ?? '').trim();
+  const idempotentCandidateId = rawSubId
+    ? candidatePublication.identity(projectId, { kind: 'idempotent_submission', submission_id: rawSubId })
+    : null;
+  if (idempotentCandidateId && deferVerify) {
+    try {
+      const existingTask = candidatePublication.read(idempotentCandidateId, root);
+      if (existingTask && existingTask.project_id === projectId && !existingTask.superseded_by) {
+        const tail = { run_id: null, run_ids: [], status: 'staged', deferred_verify: true, published_ids: [], unpublished: {}, idempotent: true };
+        return isBatch
+          ? {
+              candidate_id: existingTask.id,
+              case_ids: (existingTask.cases || []).map((c) => c.id),
+              cases: (existingTask.cases || []).map((c) => ({ case_id: c.id, action: 'create', revision: c.revision, plan: null })),
+              ...tail,
+            }
+          : {
+              candidate_id: existingTask.id,
+              case_id: existingTask.cases?.[0]?.id ?? null,
+              action: existingTask.source?.action ?? 'create',
+              revision: existingTask.cases?.[0]?.revision ?? 1,
+              ...tail,
+            };
+      }
+    } catch { /* No existing idempotent candidate yet; proceed with submission. */ }
+  }
   let loadedPlan = null;
   const ensureLoadedPlan = async () => {
     if (!loadedPlan) loadedPlan = await loadProjectPlanSheet(projectId, { planMod, planExecMod, root });
@@ -970,14 +1044,17 @@ async function submitKernel(projectId, items, {
   let task;
   withProjectLock(projectId, () => {
     for (const c of builtCases) ensureRequirementRecords(projectId, c, root);
-    const submissionId = randomUUID().replaceAll('-', '');
+    const submissionId = rawSubId || randomUUID().replaceAll('-', '');
     const source = isBatch
       ? { kind: 'case_submit_batch', case_ids: builtCases.map((c) => c.id), submission_id: submissionId }
       : {
           kind: 'case_submit', action: entries[0].action, case_id: builtCases[0].id, submission_id: submissionId,
           ...(items[0].update_reason ? { update_reason: String(items[0].update_reason).trim() } : {}),
         };
-    task = candidatePublication.stage(projectId, builtCases, candidateAuth, source, { root });
+    task = candidatePublication.stage(projectId, builtCases, candidateAuth, source, {
+      ...(idempotentCandidateId ? { candidateId: idempotentCandidateId } : {}),
+      root,
+    });
   }, root);
 
   const firstEntry = entries[0];

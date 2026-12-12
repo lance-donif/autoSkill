@@ -197,6 +197,150 @@ export function search(projectId, query, { limit = 50 } = {}) {
   }));
 }
 
+export const REGRESSION_HINTS_FILE = 'regression-hints.md';
+const HINT_MARKER_RE = /^<!--\s*regression-hint:(\{.*\})\s*-->$/;
+
+function normalizeStringList(values) {
+  if (!Array.isArray(values)) return [];
+  const seen = new Set();
+  for (const item of values) {
+    const clean = String(item ?? '').trim();
+    if (clean) seen.add(clean);
+  }
+  return [...seen].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+function normalizeHint(hint) {
+  if (!hint || typeof hint !== 'object') {
+    throw new Error('请提供有效的回归提示对象');
+  }
+  const feature = String(hint.feature ?? '').trim();
+  const route = String(hint.route ?? '').trim();
+  const moduleName = String(hint.module ?? '').trim();
+  if (!feature && !route && !moduleName) {
+    throw new Error('回归提示至少需要包含 feature、route 或 module 之一');
+  }
+  const key = String(hint.key ?? `${feature || moduleName || route}`).trim();
+  return {
+    key,
+    feature,
+    module: moduleName,
+    route,
+    case_ids: normalizeStringList(hint.case_ids),
+    replay_mode: String(hint.replay_mode ?? 'direct_replay').trim() || 'direct_replay',
+    status: String(hint.status ?? 'verified').trim() || 'verified',
+    summary: String(hint.summary ?? '').trim(),
+    tags: normalizeStringList(hint.tags),
+    verified_at: String(hint.verified_at ?? new Date().toISOString()).trim(),
+  };
+}
+
+function parseHintsMarkdown(markdown) {
+  if (typeof markdown !== 'string' || !markdown.trim()) return [];
+  const hints = [];
+  for (const rawLine of markdown.split(/\r?\n/)) {
+    const match = HINT_MARKER_RE.exec(rawLine.trim());
+    if (!match) continue;
+    try {
+      const parsed = JSON.parse(match[1]);
+      if (parsed && typeof parsed === 'object' && parsed.key) {
+        hints.push(parsed);
+      }
+    } catch {
+      // Ignore malformed marker lines.
+    }
+  }
+  return hints;
+}
+
+function formatHintsMarkdown(hints) {
+  const lines = ['# 回归与特性验证提示', ''];
+  const sorted = [...hints].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  for (const item of sorted) {
+    lines.push(`## ${item.key}`);
+    lines.push(`<!-- regression-hint:${JSON.stringify(item)} -->`);
+    if (item.feature) lines.push(`- 特性：${item.feature}`);
+    if (item.module) lines.push(`- 模块：${item.module}`);
+    if (item.route) lines.push(`- 路由：${item.route}`);
+    if (item.case_ids.length) lines.push(`- 用例：${item.case_ids.join(', ')}`);
+    lines.push(`- 回放策略：${item.replay_mode}`);
+    lines.push(`- 验证状态：${item.status}`);
+    if (item.summary) lines.push(`- 说明：${item.summary}`);
+    lines.push(`- 验证时间：${item.verified_at}`);
+    lines.push('');
+  }
+  return `${lines.join('\n').trimEnd()}\n`;
+}
+
+function readExistingHints(projectId, fileName) {
+  const full = filePath(projectId, fileName);
+  try {
+    const raw = readFileSync(full, 'utf8').replace(/^\uFEFF/, '');
+    const hash = createHash('sha256').update(raw, 'utf8').digest('hex');
+    return { hints: parseHintsMarkdown(raw), hash };
+  } catch (error) {
+    if (error.code === 'ENOENT') return { hints: [], hash: null };
+    throw error;
+  }
+}
+
+export async function recordRegressionHint(
+  projectId,
+  hint,
+  { fileName = REGRESSION_HINTS_FILE, expectedHash = null } = {},
+) {
+  const normalized = normalizeHint(hint);
+  const { hints, hash } = readExistingHints(projectId, fileName);
+  const byKey = new Map(hints.map((entry) => [entry.key, entry]));
+  byKey.set(normalized.key, normalized);
+  const nextMarkdown = formatHintsMarkdown([...byKey.values()]);
+  const lockHash = expectedHash !== null ? expectedHash : hash;
+  const written = await write(projectId, fileName, nextMarkdown, lockHash);
+  return {
+    file: fileName,
+    hint: normalized,
+    written,
+  };
+}
+
+function matchesHintFilter(entry, filters) {
+  const feature = String(filters.feature ?? '').trim().toLowerCase();
+  if (feature && entry.feature.toLowerCase() !== feature) return false;
+  const moduleName = String(filters.module ?? '').trim().toLowerCase();
+  if (moduleName && entry.module.toLowerCase() !== moduleName) return false;
+  const route = String(filters.route ?? '').trim().toLowerCase();
+  if (route && entry.route.toLowerCase() !== route) return false;
+  const status = String(filters.status ?? '').trim().toLowerCase();
+  if (status && entry.status.toLowerCase() !== status) return false;
+  const replayMode = String(filters.replay_mode ?? '').trim().toLowerCase();
+  if (replayMode && entry.replay_mode.toLowerCase() !== replayMode) return false;
+  const caseId = String(filters.case_id ?? '').trim();
+  if (caseId && !entry.case_ids.includes(caseId)) return false;
+  const query = String(filters.query ?? '').trim().toLowerCase();
+  if (query) {
+    const haystack = [
+      entry.key,
+      entry.feature,
+      entry.module,
+      entry.route,
+      entry.summary,
+      ...entry.tags,
+      ...entry.case_ids,
+    ].join(' ').toLowerCase();
+    if (!haystack.includes(query)) return false;
+  }
+  return true;
+}
+
+export function queryRegressionHints(
+  projectId,
+  filters = {},
+  { fileName = REGRESSION_HINTS_FILE } = {},
+) {
+  const { hints } = readExistingHints(projectId, fileName);
+  return hints.filter((entry) => matchesHintFilter(entry, filters));
+}
+
 export const relative_path = relativePath;
 export const file_path = filePath;
 export const file_id = fileId;

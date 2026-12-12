@@ -16,6 +16,9 @@ const KNOWLEDGE_TITLES = {
   'test-accounts.md': '测试账号',
   'test-data-rules.md': '测试数据规则',
   'user-roles.md': '用户角色',
+  'inventory.md': '功能清单',
+  'coverage.md': '覆盖矩阵',
+  'regression-hints.md': '回归提示',
 };
 const raw = (item) => item?.name.split('/')[0].toLowerCase() === 'raw';
 const markdown = (name) => name.toLowerCase().endsWith('.md');
@@ -187,13 +190,39 @@ function preferredFile(items, preferredId) {
     ?? items[0];
 }
 
+function summarizeHints(inventory, gaps) {
+  const pages = Array.isArray(inventory?.pages) ? inventory.pages : [];
+  const featureCount = pages.reduce((sum, page) => sum + (Array.isArray(page.features) ? page.features.length : 0), 0)
+    || (Array.isArray(inventory?.features) ? inventory.features.length : 0);
+  const gapItems = gaps?.gaps || gaps?.items || (Array.isArray(gaps) ? gaps : []);
+  const topGaps = Array.isArray(gapItems) ? gapItems.slice(0, 3) : [];
+  return { pageCount: pages.length, featureCount, gapCount: Array.isArray(gapItems) ? gapItems.length : 0, topGaps };
+}
+
+function VerifiedHintsBanner({ projectId, hints }) {
+  if (!hints || (!hints.pageCount && !hints.featureCount && !hints.gapCount)) return null;
+  return h('section', { class: 'card card-body', style: 'margin-bottom:16px', 'aria-label': '已验证清单与回归提示' },
+    h('div', { class: 'row wrap', style: 'gap:8px;align-items:center' },
+      h('span', { class: 'tag accent' }, h(Glyph, { name: 'spark' }), '已验证清单与回归提示'),
+      hints.pageCount > 0 && h('span', { class: 'tag' }, `${hints.pageCount} 个页面`),
+      hints.featureCount > 0 && h('span', { class: 'tag' }, `${hints.featureCount} 个功能点`),
+      hints.gapCount > 0 && h('span', { class: 'status blocked' }, `${hints.gapCount} 项回归/覆盖缺口`),
+      h('span', { class: 'grow' }),
+      h('a', { class: 'btn sm', href: href('inventory', { project: projectId }) }, h(Glyph, { name: 'table' }), '查看功能清单'),
+      h('a', { class: 'btn sm', href: href('coverage', { project: projectId }) }, h(Glyph, { name: 'spark' }), '查看覆盖矩阵')),
+    hints.topGaps.length > 0 && h('div', { class: 'stack', style: 'gap:4px;margin-top:8px' },
+      hints.topGaps.map((gap, index) => h('p', { key: gap.id || index, class: 'sub' },
+        `[${gap.priority || gap.severity || 'P2'}] ${gap.title || gap.summary || gap.message || '待补齐回归项'}`
+        + (gap.recommendation || gap.suggestion ? ` — ${gap.recommendation || gap.suggestion}` : '')))));
+}
+
 export class KnowledgePanel extends Component {
   constructor(props) {
     super(props);
     const items = props.data.items.filter((item) => item.category === 'knowledge');
     this.state = {
       items, item: preferredFile(items, props.initialFileId), document: null, editing: '', dirty: false,
-      query: '', matches: null, searchError: '', error: '', busy: false,
+      query: '', matches: null, searchError: '', error: '', busy: false, hints: null,
     };
     this.endpoint = '/project-materials/' + encodeURIComponent(props.data.project.id) + '/knowledge';
   }
@@ -210,6 +239,7 @@ export class KnowledgePanel extends Component {
       this.setState({ editing: '', dirty: false });
     });
     void this.read(this.state.item);
+    void this.loadHints();
   }
 
   componentDidUpdate(previous) {
@@ -220,6 +250,7 @@ export class KnowledgePanel extends Component {
     this.setState(changed ? { items, item, document: null } : { items, item });
     if (changed) void this.read(item);
     if (this.state.query) this.search(this.state.query);
+    if (previous.data.project.id !== this.props.data.project.id) void this.loadHints();
   }
 
   componentWillUnmount() {
@@ -227,9 +258,24 @@ export class KnowledgePanel extends Component {
     this.stopGuard();
     this.readRequest?.abort();
     this.searchRequest?.abort();
+    this.hintsRequest?.abort();
     clearTimeout(this.searchTimer);
     this.closed = true;
   }
+
+  loadHints = async () => {
+    this.hintsRequest?.abort();
+    const request = new AbortController();
+    this.hintsRequest = request;
+    const encoded = encodeURIComponent(this.props.data.project.id);
+    const [inventory, gaps] = await Promise.all([
+      api(`/projects/${encoded}/inventory`, { signal: request.signal }).catch(() => null),
+      api(`/projects/${encoded}/coverage/gaps`, { signal: request.signal }).catch(() => null),
+    ]);
+    if (!request.signal.aborted && !this.closed) {
+      this.setState({ hints: summarizeHints(inventory, gaps) });
+    }
+  };
 
   mayDiscard = () => !this.state.dirty || window.confirm('放弃未保存的修改？');
 
@@ -379,7 +425,7 @@ export class KnowledgePanel extends Component {
     ];
   }
 
-  render({ data, projects }, { items, item, document, editing, query, matches, searchError, error, busy }) {
+  render({ data, projects }, { items, item, document, editing, query, matches, searchError, error, busy, hints }) {
     const visible = matches ? items.filter((entry) => matches.has(entry.id)) : items;
     const tree = fileTree(visible);
     return [
@@ -397,6 +443,7 @@ export class KnowledgePanel extends Component {
           h('button', { class: 'btn', disabled: busy || !!editing, onClick: () => this.fileInput.click() }, '上传资料'),
           h('input', { type: 'file', 'aria-label': '资料文件', hidden: true, ref: (input) => { this.fileInput = input; }, onChange: this.upload }))),
       searchError && h('p', { class: 'error', role: 'alert' }, searchError),
+      h(VerifiedHintsBanner, { projectId: data.project.id, hints }),
       h('div', { class: 'knowledge-columns' },
         h('nav', { class: 'card card-body knowledge-tree', 'aria-label': '知识目录' },
           h('div', { class: 'knowledge-tree-head' },

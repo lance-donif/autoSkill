@@ -84,3 +84,61 @@ CREATE TABLE IF NOT EXISTS execution_requests (
   id TEXT PRIMARY KEY, scope TEXT NOT NULL, idempotency_key TEXT NOT NULL,
   payload_hash TEXT NOT NULL, payload TEXT NOT NULL, run_id TEXT NOT NULL UNIQUE,
   created_at TEXT NOT NULL, UNIQUE(scope,idempotency_key));
+CREATE TABLE IF NOT EXISTS inventory_pages (
+  project_id TEXT NOT NULL, page_id TEXT NOT NULL, route_pattern TEXT NOT NULL,
+  sample_url TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', module TEXT NOT NULL DEFAULT '',
+  state_hash TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'discovered',
+  first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}',
+  PRIMARY KEY (project_id, page_id));
+CREATE INDEX IF NOT EXISTS inventory_pages_by_route ON inventory_pages(project_id, route_pattern);
+CREATE INDEX IF NOT EXISTS inventory_pages_by_module ON inventory_pages(project_id, module, status);
+CREATE TABLE IF NOT EXISTS inventory_features (
+  project_id TEXT NOT NULL, feature_id TEXT NOT NULL, page_id TEXT NOT NULL DEFAULT '',
+  module TEXT NOT NULL DEFAULT '', name TEXT NOT NULL, category TEXT NOT NULL DEFAULT 'functional',
+  status TEXT NOT NULL DEFAULT 'pending', source TEXT NOT NULL DEFAULT 'dom',
+  constraints_json TEXT NOT NULL DEFAULT '{}', first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, feature_id));
+CREATE INDEX IF NOT EXISTS inventory_features_by_page ON inventory_features(project_id, page_id);
+CREATE INDEX IF NOT EXISTS inventory_features_by_status ON inventory_features(project_id, status, module);
+CREATE TABLE IF NOT EXISTS inventory_controls (
+  project_id TEXT NOT NULL, control_id TEXT NOT NULL, page_id TEXT NOT NULL,
+  feature_id TEXT NOT NULL DEFAULT '', label TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '',
+  tag TEXT NOT NULL DEFAULT '', input_type TEXT NOT NULL DEFAULT '', selector TEXT NOT NULL DEFAULT '',
+  click_target TEXT NOT NULL DEFAULT '', constraints_json TEXT NOT NULL DEFAULT '{}',
+  in_dialog INTEGER NOT NULL DEFAULT 0, in_global_nav INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL DEFAULT 'dom', last_seen_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, control_id));
+CREATE INDEX IF NOT EXISTS inventory_controls_by_page ON inventory_controls(project_id, page_id);
+CREATE INDEX IF NOT EXISTS inventory_controls_by_feature ON inventory_controls(project_id, feature_id);
+CREATE TABLE IF NOT EXISTS inventory_transitions (
+  project_id TEXT NOT NULL, transition_id TEXT NOT NULL, from_page_id TEXT NOT NULL,
+  to_page_id TEXT NOT NULL, trigger_control_id TEXT NOT NULL DEFAULT '',
+  action TEXT NOT NULL DEFAULT 'click', label TEXT NOT NULL DEFAULT '',
+  condition_json TEXT NOT NULL DEFAULT '{}', observed_count INTEGER NOT NULL DEFAULT 1,
+  last_seen_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, transition_id));
+CREATE INDEX IF NOT EXISTS inventory_transitions_by_from ON inventory_transitions(project_id, from_page_id);
+CREATE INDEX IF NOT EXISTS inventory_transitions_by_to ON inventory_transitions(project_id, to_page_id);
+CREATE TABLE IF NOT EXISTS inventory_revisions (
+  project_id TEXT NOT NULL, revision_id TEXT NOT NULL, summary_json TEXT NOT NULL DEFAULT '{}',
+  diff_json TEXT NOT NULL DEFAULT '{}', source TEXT NOT NULL DEFAULT 'dom', created_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, revision_id));
+CREATE INDEX IF NOT EXISTS inventory_revisions_by_time ON inventory_revisions(project_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS inventory_sources (
+  project_id TEXT NOT NULL, source_id TEXT NOT NULL, entity_type TEXT NOT NULL,
+  entity_id TEXT NOT NULL, source_type TEXT NOT NULL, provenance TEXT NOT NULL DEFAULT '',
+  confidence REAL NOT NULL DEFAULT 1.0, metadata_json TEXT NOT NULL DEFAULT '{}', recorded_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, source_id));
+CREATE INDEX IF NOT EXISTS inventory_sources_by_entity ON inventory_sources(project_id, entity_type, entity_id);
+CREATE TABLE IF NOT EXISTS task_lifecycles (
+  project_id TEXT NOT NULL, session_id TEXT NOT NULL, phase TEXT NOT NULL DEFAULT 'init',
+  design_version INTEGER NOT NULL DEFAULT 0, design_hash TEXT NOT NULL DEFAULT '',
+  active_case_id TEXT NOT NULL DEFAULT '', state_json TEXT NOT NULL DEFAULT '{}',
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, session_id));
+CREATE INDEX IF NOT EXISTS task_lifecycles_by_phase ON task_lifecycles(project_id, phase, updated_at DESC);
+CREATE TABLE IF NOT EXISTS coverage_snapshots (
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL, revision_id TEXT NOT NULL DEFAULT '',
+  metrics_json TEXT NOT NULL DEFAULT '{}', matrix_json TEXT NOT NULL DEFAULT '{}',
+  gaps_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS coverage_snapshots_by_project ON coverage_snapshots(project_id, created_at DESC);

@@ -8,6 +8,8 @@ import { loadPreferences, onPreferences, preferredTheme } from './preferences.js
 
 const PAGES = {
   dashboard: () => import('./pages/dashboard.js'),
+  inventory: () => import('./pages/inventory.js'),
+  coverage: () => import('./pages/coverage.js'),
   cases: () => import('./pages/cases.js'),
   'load-tests': () => import('./pages/load-tests.js'),
   'project-materials': () => import('./pages/project-materials.js'),
@@ -16,7 +18,7 @@ const PAGES = {
   schedules: () => import('./pages/schedules.js'),
   data: () => import('./pages/data.js'),
 };
-const EVENT_VIEWS = new Set(['dashboard', 'cases', 'runs', 'schedules', 'load-tests', 'project-materials', 'data']);
+const EVENT_VIEWS = new Set(['dashboard', 'inventory', 'coverage', 'cases', 'runs', 'schedules', 'load-tests', 'project-materials', 'data']);
 const view = document.getElementById('view');
 const loadingText = '正在加载页面…';
 // Keep the announcement outside the busy view so assistive technology can announce it immediately.
@@ -80,8 +82,23 @@ function kickstartLoadTests(id, params) {
   prefetchApi('/load-tests' + scopeQuery({ mode, limit: 50, offset, include_metrics: 'false' }));
 }
 
+function kickstartCoverage(_id, params) {
+  const projectId = params.get('project') || scope().projects[0];
+  if (!projectId) return;
+  const encoded = encodeURIComponent(projectId);
+  prefetchApi(`/projects/${encoded}/coverage/matrix`);
+  prefetchApi(`/projects/${encoded}/coverage/gaps`);
+}
+
+function kickstartInventory(_id, params) {
+  const projectId = params.get('project') || scope().projects[0];
+  if (projectId) prefetchApi(`/projects/${encodeURIComponent(projectId)}/inventory`);
+}
+
 const KICKSTARTS = {
   dashboard: () => prefetchApi('/dashboard' + scopeQuery({ limit: 6 })),
+  coverage: kickstartCoverage,
+  inventory: kickstartInventory,
   cases: () => prefetchApi('/cases' + scopeQuery()),
   schedules: () => prefetchApi('/tasks' + scopeQuery()),
   data: () => { prefetchApi('/data/status'); prefetchApi('/sync'); },

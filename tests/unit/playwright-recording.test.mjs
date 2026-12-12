@@ -63,15 +63,15 @@ test('Playwright CLI rejects gateway errors, then records and cold-replays in th
   const ref = start.snapshot.match(/button "Start".*ref=(e\d+)/)[1];
   assert.equal((await cli('browser', 'click', '@' + ref)).recorded, 1);
   assert.equal((await cli('check', 'contains', 'body:has-text("123")', '123')).passed, true);
-  await assert.rejects(cli('record', 'stop', '--title', 'start'), e => /--design/.test(e.stdout + e.stderr));
   const design = { module: '登录', preconditions: '访客未登录', steps: ['选择开始进入首页'], expected: '首页显示 123' };
-  const result = await cli('record', 'stop', '--title', 'start', '--design', JSON.stringify(design), '--wait');
+  await assert.rejects(cli('record', 'stop', '--title', 'start', '--design', JSON.stringify(design)), e => /禁止|--design/.test(e.stdout + e.stderr));
+  const result = await cli('record', 'stop', '--title', 'start', '--wait');
   assert.ok(result.api_compile_scope.generated_api_cases > 0);
   assert.equal(result.run_ids.length, 1);
   assert.match(JSON.stringify(result), /published_ids":\["[^"]+"/);
   const resumed = await cli("record", "start", "offline");
   assert.equal(resumed.url, url + "/home");
-  const close = () => cli('record', 'stop', '--title', '查看首页', '--design', JSON.stringify(design));
+  const close = () => cli('record', 'stop', '--title', '查看首页');
   await cli('browser', 'reload');
   await assert.rejects(close(), e => /check/.test(e.stdout + e.stderr));
   await cli('record', 'cancel');

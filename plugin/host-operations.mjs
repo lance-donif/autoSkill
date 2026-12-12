@@ -1,7 +1,40 @@
 // Map host gestures to existing application services; business state lives in the Node.js 24 backend.
 export const READ_RESOURCES = ['context', 'run', 'report', 'operation'];
-export const TASK_OPERATIONS = ['binding.put', 'binding.select', 'plan.write', 'plan.append', 'scope.set', 'case.submit', 'report.build', 'run.start', 'run.cancel', 'report.retry'];
-// The model only sees the direct-test operations; legacy plan operations stay callable but are not advertised.
+
+export const COVERAGE_GET_ROUTES = Object.freeze({
+  'inventory.next': '/inventory/next',
+  'coverage.status': '/coverage/matrix',
+  'coverage.gaps': '/coverage/gaps',
+});
+
+export const COVERAGE_POST_ROUTES = Object.freeze({
+  'inventory.scan': '/inventory/scan',
+  'design.generate': '/design/generate',
+  'design.review': '/design/review',
+  'design.append': '/design/append',
+  'regression.prepare': '/regression/prepare',
+});
+
+export const COVERAGE_OPERATIONS = Object.freeze([
+  'inventory.scan',
+  'inventory.next',
+  'design.generate',
+  'design.review',
+  'design.append',
+  'coverage.status',
+  'coverage.gaps',
+  'regression.prepare',
+]);
+
+export const READ_ONLY_TASK_OPERATIONS = Object.freeze(Object.keys(COVERAGE_GET_ROUTES));
+
+export const TASK_OPERATIONS = [
+  'binding.put', 'binding.select', 'plan.write', 'plan.append',
+  'scope.set', 'case.submit', 'report.build', 'run.start', 'run.cancel', 'report.retry',
+  ...COVERAGE_OPERATIONS,
+];
+
+// The model only sees the direct-test and coverage-driven operations; legacy plan operations stay callable but are not advertised.
 export const MODEL_TASK_OPERATIONS = TASK_OPERATIONS.filter((operation) => !operation.startsWith('plan.'));
 
 export function problem(code, message) {
@@ -33,6 +66,42 @@ export function queryPath(path, query = {}) {
 const encoded = (query, binding, field) => encodeURIComponent(target(query, binding, field));
 const pick = (query, fields) => Object.fromEntries(fields.filter((field) => query[field] !== undefined).map((field) => [field, query[field]]));
 
+function scalarQuery(payload) {
+  const query = {};
+  for (const [key, value] of Object.entries(payload ?? {})) {
+    if (['project_id', 'binding_id', 'binding_token', 'idempotency_key'].includes(key)) continue;
+    if (value === undefined || value === null || typeof value === 'object') continue;
+    query[key] = value;
+  }
+  return query;
+}
+
+function coverageRoute(operation, payload, identity, body) {
+  const getSuffix = COVERAGE_GET_ROUTES[operation];
+  if (getSuffix) {
+    const project = encoded(payload, identity, 'project_id');
+    return { method: 'GET', path: queryPath('/api/projects/' + project + getSuffix, scalarQuery(payload)) };
+  }
+  const postSuffix = COVERAGE_POST_ROUTES[operation];
+  if (postSuffix) {
+    const projectId = target(payload, identity, 'project_id');
+    return {
+      method: 'POST',
+      path: '/api/projects/' + encodeURIComponent(projectId) + postSuffix,
+      body: { ...body, project_id: projectId },
+    };
+  }
+  return null;
+}
+
+const DIRECT_PROJECT_ROUTES = Object.freeze({
+  'plan.write': '/api/plans/write',
+  'plan.append': '/api/plans/append',
+  'scope.set': '/api/scope/set',
+  'case.submit': '/api/cases/submit',
+  'report.build': '/api/reports/build',
+});
+
 export function readRoute(resource, query, binding) {
   const pages = pick(query, ['limit', 'cursor', 'all', 'case']);
   const routes = {
@@ -46,32 +115,31 @@ export function readRoute(resource, query, binding) {
 export function taskRoute(operation, payload, identity, requestId) {
   const body = { ...payload, idempotency_key: requestId };
   if (operation.startsWith('binding.')) {
-    return { path: '/api/host/bindings' + (operation === 'binding.select' ? '/select' : ''),
-      body: { ...body, host: 'dsh', host_session_id: identity.host_session_id } };
+    return {
+      method: 'POST',
+      path: '/api/host/bindings' + (operation === 'binding.select' ? '/select' : ''),
+      body: { ...body, host: 'dsh', host_session_id: identity.host_session_id },
+    };
   }
   if (operation === 'run.start') {
     const request = Object.fromEntries(Object.entries(object(payload.request ?? payload)).filter(([key]) => !['task_session_id', 'binding_token', 'binding_id'].includes(key)));
     if (request.family !== 'replay') throw problem('validation_error', '执行请求需要 family: replay');
-    return { path: '/api/execution-requests', body: { scope: JSON.stringify(['dsh', identity.host_session_id]), idempotency_key: requestId,
-      request: { ...request, project_id: request.project_id ?? identity.project_id, session_id: identity.task_session_id } } };
+    return {
+      method: 'POST',
+      path: '/api/execution-requests',
+      body: {
+        scope: JSON.stringify(['dsh', identity.host_session_id]),
+        idempotency_key: requestId,
+        request: { ...request, project_id: request.project_id ?? identity.project_id, session_id: identity.task_session_id },
+      },
+    };
   }
-  if (operation === 'run.cancel') return { path: '/api/runs/' + encoded(payload, identity, 'run_id') + '/cancel', body: {} };
-  if (operation === 'plan.write') {
-    return { path: '/api/plans/write', body: { ...body, project_id: payload.project_id ?? identity.project_id } };
-  }
-  if (operation === 'plan.append') {
-    return { path: '/api/plans/append', body: { ...body, project_id: payload.project_id ?? identity.project_id } };
-  }
-  if (operation === 'scope.set') {
-    return { path: '/api/scope/set', body: { ...body, project_id: payload.project_id ?? identity.project_id } };
-  }
-  if (operation === 'case.submit') {
-    return { path: '/api/cases/submit', body: { ...body, project_id: payload.project_id ?? identity.project_id } };
-  }
-  if (operation === 'report.build') {
-    return { path: '/api/reports/build', body: { ...body, project_id: payload.project_id ?? identity.project_id } };
-  }
-  if (operation === 'report.retry') return { path: '/api/task-reports/' + encoded(payload, identity, 'report_id') + '/retry', body: {} };
+  if (operation === 'run.cancel') return { method: 'POST', path: '/api/runs/' + encoded(payload, identity, 'run_id') + '/cancel', body: {} };
+  if (operation === 'report.retry') return { method: 'POST', path: '/api/task-reports/' + encoded(payload, identity, 'report_id') + '/retry', body: {} };
+  const directPath = DIRECT_PROJECT_ROUTES[operation];
+  if (directPath) return { method: 'POST', path: directPath, body: { ...body, project_id: payload.project_id ?? identity.project_id } };
+  const coverage = coverageRoute(operation, payload, identity, body);
+  if (coverage) return coverage;
   throw problem('validation_error', '没有这个任务操作');
 }
 
@@ -88,6 +156,7 @@ export function identityOf(hostSessionId, binding, payload = {}) {
 
 export function resultIdentity(identity, data) {
   const result = { ...identity };
+  if (data?.project_id) result.project_id = data.project_id;
   if (data?.workflow_id) result.workflow_id = data.workflow_id;
   if (data?.run_id) result.run_id = data.run_id;
   if (data?.report_id) result.report_id = data.report_id;

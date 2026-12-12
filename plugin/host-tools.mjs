@@ -1,10 +1,12 @@
-import { contextBudget } from './context-budget.mjs';
 // Native and PTC executors consume these same public ToolDefinitions.
-import { MODEL_TASK_OPERATIONS, object, problem, READ_RESOURCES, TASK_OPERATIONS } from './host-operations.mjs';
+import { boundItems, contextBudget, truncateText } from './context-budget.mjs';
+import { compactCoverageSummary, compactFeatureRef, extractLifecycleState } from './host-journal.mjs';
+import { COVERAGE_OPERATIONS, MODEL_TASK_OPERATIONS, object, problem, READ_RESOURCES, TASK_OPERATIONS } from './host-operations.mjs';
 import { hostSessionId } from './host-service.mjs';
 
 const text = (value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }];
 const canonical = (value) => JSON.parse(JSON.stringify(value));
+const COVERAGE_OPERATION_SET = new Set(COVERAGE_OPERATIONS);
 
 function gateSource(value) {
   if (!value || typeof value !== 'object') return null;
@@ -122,11 +124,90 @@ function slimPageView(source) {
   return value;
 }
 
+const COMPACT_ENTRY_KEYS = ['id', 'case_id', 'feature_id', 'module', 'title', 'name', 'status', 'priority', 'reason'];
+
+function slimCompactEntry(entry) {
+  if (typeof entry === 'string') return truncateText(entry, 120);
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+  const slim = {};
+  for (const key of COMPACT_ENTRY_KEYS) {
+    const val = entry[key];
+    if (typeof val === 'string' && val.trim()) slim[key] = truncateText(val.trim(), 100);
+    else if (typeof val === 'number' || typeof val === 'boolean') slim[key] = val;
+  }
+  return Object.keys(slim).length ? slim : truncateText(JSON.stringify(entry), 100);
+}
+
+const COVERAGE_NEXT_ACTION_DEFAULTS = Object.freeze({
+  'inventory.scan': '盘点完成后调 design.generate 生成结构化测试设计（先设计后执行）',
+  'inventory.next': '围绕当前待测功能先确认设计（design.generate / design.review），再逐条执行并 case.submit',
+  'design.generate': '调 design.review 评审并锁定 design_version / design_hash；遗漏场景用 design.append 补充',
+  'design.review': '评审通过后按 active_case_id / next_pending_feature 逐条执行并 case.submit',
+  'design.append': '追加后调 design.review 确认最新设计版本，再继续执行未测用例',
+  'coverage.status': '有缺口时调 coverage.gaps 查看优先补测项；覆盖达标后调 regression.prepare 或 report.build',
+  'coverage.gaps': '按缺口优先级补齐设计（design.append）并逐条实测 case.submit',
+  'regression.prepare': '回归集已就绪，按需调 run.start(family:"replay") 执行回归，全部完成后调 report.build',
+});
+
+function pickCompactList(data, keys, maxItems) {
+  for (const key of keys) {
+    if (Array.isArray(data[key])) return { key, ...boundItems(data[key], maxItems, slimCompactEntry) };
+  }
+  return null;
+}
+
+/** Never dump raw full inventory or full coverage matrices into chat context; project a bounded structured summary. */
+function copyScalarSummaryFields(summary, data) {
+  for (const field of ['status', 'approved', 'regression_id', 'run_id', 'message']) {
+    const val = data[field];
+    if (typeof val === 'string' && val.trim()) summary[field] = truncateText(val.trim(), 160);
+    else if (typeof val === 'boolean' || typeof val === 'number') summary[field] = val;
+  }
+}
+
+function buildLifecycleHeader(lifecycle, data) {
+  const header = {
+    phase: lifecycle.phase ?? (typeof data.phase === 'string' ? truncateText(data.phase, 60) : null),
+  };
+  if (lifecycle.design_version !== undefined) header.design_version = lifecycle.design_version;
+  if (lifecycle.design_hash) header.design_hash = lifecycle.design_hash;
+  if (lifecycle.active_case_id) header.active_case_id = lifecycle.active_case_id;
+  return header;
+}
+
+function slimCoverageResult(value, budget) {
+  if (!value || typeof value !== 'object' || !COVERAGE_OPERATION_SET.has(value.operation)) return value;
+  const data = value.data;
+  if (!data || typeof data !== 'object') return value;
+  const lifecycle = extractLifecycleState(value) ?? {};
+  const summary = buildLifecycleHeader(lifecycle, data);
+  const coverage = lifecycle.coverage_summary ?? compactCoverageSummary(data.coverage_summary ?? data.coverage ?? data.summary ?? data);
+  if (coverage) summary.progress = coverage;
+  const currentCase = compactFeatureRef(data.current_case ?? data.active_case ?? data.case);
+  if (currentCase) summary.current_case = currentCase;
+  const nextFeature = lifecycle.next_pending_feature ?? compactFeatureRef(data.next_pending_feature ?? data.next_feature ?? data.feature);
+  if (nextFeature) summary.next_pending_feature = nextFeature;
+  const list = pickCompactList(data, ['gaps', 'pending_features', 'cases', 'items', 'features', 'matrix', 'rows'], budget?.items ?? 5);
+  if (list) summary.sample = { kind: list.key, total: list.total, omitted: list.omitted, items: list.items };
+  copyScalarSummaryFields(summary, data);
+  const rawNext = data.next_action ?? data.recommended_action ?? COVERAGE_NEXT_ACTION_DEFAULTS[value.operation];
+  summary.next_action = truncateText(String(rawNext ?? ''), 220);
+  return { ...value, data: summary };
+}
+
 const FIX_EXAMPLES = {
   'case.submit': '{"operation":"case.submit","request_id":"s1","payload":{"module":"模块","title":"验证...","steps":["1. ..."],"expected":["1. ..."]}}（DSH 下禁传 actions/assertions，先调 autoskill_browser(["assert","contains","@eN","预期"]) 记下断言再提交）',
   'scope.set': '{"operation":"scope.set","request_id":"c1","payload":{"items":["验证新增...","验证发布..."]}}（用户给了文件就传 {"file":"<用例表或需求文档的绝对路径>"}）',
   'report.build': '{"operation":"report.build","request_id":"r1","payload":{}}',
   'run.start': '{"operation":"run.start","request_id":"r1","payload":{"request":{"family":"replay","headed":true}}}',
+  'inventory.scan': '{"operation":"inventory.scan","request_id":"inv1","payload":{}}',
+  'inventory.next': '{"operation":"inventory.next","request_id":"inv2","payload":{}}',
+  'design.generate': '{"operation":"design.generate","request_id":"des1","payload":{}}',
+  'design.review': '{"operation":"design.review","request_id":"rev1","payload":{"approved":true}}',
+  'design.append': '{"operation":"design.append","request_id":"app1","payload":{"cases":[{"module":"模块","title":"验证..."}]}}',
+  'coverage.status': '{"operation":"coverage.status","request_id":"cov1","payload":{}}',
+  'coverage.gaps': '{"operation":"coverage.gaps","request_id":"gap1","payload":{}}',
+  'regression.prepare': '{"operation":"regression.prepare","request_id":"reg1","payload":{}}',
 };
 
 function fixExampleFor(operation) {
@@ -169,8 +250,15 @@ function directHint(st, sum, published, staged) {
       ? '报告已生成：照 [交付] 行的数字如实汇报，没通过回放的用例不要说成通过；未要求清理时禁止删除已测数据'
       : '全部已验真入库，核对报告交付；未要求清理时禁止删除已测数据';
   }
-  return '直接使用 autoskill_browser 按页面上下文实测（无需先写计划）：登录成功调 case.submit(as_login:true)，每测完 1 条功能并 ["assert",...] 后立即 case.submit；全部测完调 report.build 出三件套报告';
+  return '先用 inventory.scan 盘点并调 design.generate → design.review 完成设计，再按设计逐条操作并 case.submit；全部测完调 report.build 出三件套报告';
 }
+
+const PHASE_HINTS = Object.freeze({
+  inventory: '当前处于盘点阶段：调 inventory.scan / inventory.next 登记功能清单后，调 design.generate 先设计后执行',
+  design: '当前处于设计阶段：先调 design.generate / design.append 完善用例设计，再调 design.review 确认后执行',
+  review: '当前处于设计评审阶段：调 design.review 锁定 design_version 与 design_hash 后再执行业务用例',
+  regression: '当前处于回归阶段：调 regression.prepare 准备回归集，再按需 run.start 并调 report.build 交付',
+});
 
 function nextActionHint(st, sum, design, published, executed, writes, staged = 0) {
   if (st?.required_next) return st.required_next;
@@ -179,6 +267,8 @@ function nextActionHint(st, sum, design, published, executed, writes, staged = 0
       ? '执行一条用例就保存一次：加完本条业务断言(["assert",...])后立即调 autoskill_task(operation="case.submit") 保存到用例库 示例：{"operation":"case.submit","request_id":"s1","payload":{"plan":"FT-MOD-001","title":"验证...","steps":["1. ..."],"expected":["1. ..."]}}'
       : '本条还没保存：加完本条业务断言(["assert",...])后调 autoskill_task(operation="case.submit") 保存，再测下一条 示例：{"operation":"case.submit","request_id":"s1","payload":{"module":"模块","title":"验证...","steps":["1. ..."],"expected":["1. ..."]}}';
   }
+  const phaseHint = PHASE_HINTS[st?.phase ?? sum?.phase];
+  if (phaseHint) return phaseHint;
   if (st?.scope?.total > 0) return scopeHint(st.scope);
   if (design > 0) return planHint(sum, design, published, executed);
   return directHint(st, sum, published, staged);
@@ -215,6 +305,7 @@ function formatStepStatusBar(value, extraStepStatus = null, brief = false) {
   const sum = st || value.data?.summary || value.summary || null;
   if (!sum || typeof sum !== 'object') return '';
   const proj = st?.project_id ?? value.identity?.project_id ?? value.data?.binding?.project_id ?? '未绑定';
+  const phase = st?.phase ?? sum.phase ?? value.data?.phase ?? null;
   const design = Number(sum.design_cases ?? 0);
   const executed = Number(sum.executed_cases ?? sum.published_cases ?? 0);
   const published = Number(sum.published_cases ?? 0);
@@ -224,7 +315,8 @@ function formatStepStatusBar(value, extraStepStatus = null, brief = false) {
   const browserOpen = st?.browser_open !== undefined ? (st.browser_open ? '开启' : '已关闭') : '就绪';
   const nextReq = nextActionHint(st, sum, design, published, executed, writes, staged);
   const progressCol = design > 0 ? `Excel计划:${design}条` : `暂存:${staged}条`;
-  return `\n[步骤状态] 项目:${proj} | ${progressCol} | 用例库:${published}条 | 未入库写操作:${writes} | 浏览器:${browserOpen} | 下一步:${nextReq}`;
+  const phaseCol = phase ? ` | 阶段:${phase}` : '';
+  return `\n[步骤状态] 项目:${proj}${phaseCol} | ${progressCol} | 用例库:${published}条 | 未入库写操作:${writes} | 浏览器:${browserOpen} | 下一步:${nextReq}`;
 }
 
 function firstRunFailureReason(runs) {
@@ -278,8 +370,13 @@ function gateStopNotice(value, extraStepStatus) {
   return '\n[未完成门禁] 本条操作还没保存，不要结束：加断言后调 autoskill_task(operation="case.submit") 保存当前用例。';
 }
 
-function renderWithGate(value, extraStepStatus = null, limit = MAX_TOOL_TEXT_CHARS, brief = false) {
-  const base = capToolText(typeof value === 'string' ? value : JSON.stringify(slimPageView(value)), limit);
+function renderWithGate(value, extraStepStatus = null, budgetOrLimit = MAX_TOOL_TEXT_CHARS, brief = false) {
+  const isCoverage = Boolean(value && typeof value === 'object' && COVERAGE_OPERATION_SET.has(value.operation));
+  const limit = typeof budgetOrLimit === 'number'
+    ? budgetOrLimit
+    : (isCoverage ? (budgetOrLimit?.summary ?? 1800) : (budgetOrLimit?.task ?? MAX_TOOL_TEXT_CHARS));
+  const projected = isCoverage ? slimCoverageResult(value, budgetOrLimit) : slimPageView(value);
+  const base = capToolText(typeof projected === 'string' ? projected : JSON.stringify(projected), limit);
   const statusBar = formatStepStatusBar(value, extraStepStatus, brief);
   const fix = value?.request_state === 'failed' && value?.error?.code === 'validation_error'
     ? fixExampleFor(value.operation)
@@ -339,7 +436,7 @@ function createTaskOutput(store) {
   return {
     schema: { type: 'object', properties: { version: { type: 'integer' }, request_state: { type: 'string' },
       operation: { type: 'string' }, identity: { type: 'object' } }, required: ['version', 'request_state', 'operation', 'identity'], additionalProperties: true },
-    render: (args, value) => renderWithGate(value, lookupStepStatus(args, value, store), (store.budgets.get(args) ?? contextBudget()).task),
+    render: (args, value) => renderWithGate(value, lookupStepStatus(args, value, store), store.budgets.get(args) ?? contextBudget()),
     presentationMeta: (_args, value) => ({ autoskill: { version: 1, ...value.identity, operation: value.operation,
       request_id: value.request_id, request_state: value.request_state } }),
   };
@@ -422,7 +519,7 @@ export function toolDefinitions(service, ctx) {
     presentResult: (args, result) => presentation(args, result),
   }, {
     name: 'autoskill_task',
-    description: '逐条保存用例（保存时当场回放，通过即入用例库），收尾出报告；用户给了测试用例或需求文档时先调 scope.set 登记清单（payload.file 传文件绝对路径，或 payload.items 传标题数组），之后每条 case.submit 带 item:<编号>（每次新调用用唯一 request_id，同参数超时重试沿用，改参数请换新键如 s2；project_id 默认省略，严禁传 dsh-* 会话 ID 或中文名）：完整测试先盘点子页并用 scope.set 登记业务场景，冒烟直接测功能；登录成功（含 ["captcha","auto","@eN"]）后仅需调 1 次 {operation:"case.submit",request_id:"s0",payload:{title:"账号登录",as_login:true,steps:["1. 输入凭据登录"],expected:["1. 登录成功"]}}；冒烟只抽测核心路径，共享环境只读。完整测试获准写入后每个模块按 新增（名称填 "前缀{{random}}"）→查询→编辑→删除→异常 的顺序实测，每做完 1 项并用 ["assert",...] 核实后，立即调 {operation:"case.submit",request_id:"s1",payload:{module:"模块",title:"验证...",steps:["1. ..."],expected:["1. ..."]}} 保存本条（DSH 下禁传 actions/assertions）；断言没通过不能保存：改对断言，或确认是产品缺陷时在 payload 加 bug:"实际现象"；全部测完调 1 次 {operation:"report.build",request_id:"r1",payload:{}} 生成 14 列 Excel、测试报告与 Bug 清单。',
+    description: '覆盖驱动任务操作（每次新调用用唯一 request_id，同参数超时重试沿用，改参数请换新键；project_id 默认省略，严禁传 dsh-* 会话 ID 或中文名）：先用 inventory.scan 盘点功能清单并用 inventory.next 取下一待测项（用户给了用例表或需求文档先调 scope.set）；正式执行前先调 design.generate → design.review 完成测试设计评审（遗漏场景用 design.append 追加）；登录成功后调 1 次 case.submit(as_login:true)，再按设计逐条在 autoskill_browser 操作并 ["assert",...] 后立即 case.submit（DSH 下禁传 actions/assertions；断言没通过且确认产品缺陷时加 bug）；用 coverage.status / coverage.gaps 核对覆盖缺口；回归前调 regression.prepare，全部测完调 report.build 生成 14 列 Excel、测试报告与 Bug 清单。',
     parameters: {
       type: 'object',
       properties: {
@@ -443,6 +540,15 @@ export function toolDefinitions(service, ctx) {
             item: { type: 'integer', description: '仅 case.submit：本条对应清单里的第几条。' },
             reason: { type: 'string', description: '仅 report.build：页面确实没有某项增删改查功能或无法测试时，写明原因。' },
             project_id: { type: 'string', description: '通常省略以复用绑定项目；严禁传 dsh-* 会话 ID 或中文名。' },
+            design_version: { type: ['integer', 'string'], description: '设计版本号（design.review / design.append / regression.prepare）。' },
+            design_hash: { type: 'string', description: '设计摘要哈希，用于评审锁定与压缩恢复核对。' },
+            feature_id: { type: 'string', description: '目标功能 ID（inventory.next / design.generate / design.append）。' },
+            case_id: { type: 'string', description: '目标用例 ID。' },
+            cases: { type: 'array', items: { type: 'object' }, description: '仅 design.append：追加的设计用例列表。' },
+            approved: { type: 'boolean', description: '仅 design.review：是否评审通过。' },
+            feedback: { type: 'string', description: '仅 design.review：评审意见。' },
+            limit: { type: 'integer' },
+            cursor: { type: 'string' },
             request: { type: 'object' },
             run_id: { type: 'string' },
             report_id: { type: 'string' },

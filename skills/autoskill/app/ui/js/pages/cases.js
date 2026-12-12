@@ -23,6 +23,7 @@ const caseTitles = new Map();  // "project/case" -> title, from the loaded case 
 const kindTag = (value) => h('span', { class: 'tag' }, icon(value === 'ui' ? 'globe' : 'api'), value === 'ui' ? '页面' : '接口');
 const caseFolder = (tree, id) => tree && Object.hasOwn(tree.assignments, id) ? folderPath(tree, tree.assignments[id]) : '';
 const searchText = (value) => value.trim().toLowerCase().replace(/\s*\/\s*/g, '/');
+const isDeterministicCase = (item) => Boolean(item?.deterministic || item?.design_source === 'deterministic' || item?.origin === 'deterministic' || item?.generated_by === 'deterministic');
 
 function activeEnvOf(project) {
   const envs = Array.isArray(project?.environments) ? project.environments : [];
@@ -288,7 +289,7 @@ export class View extends Component {
         const place = caseFolder(tree, item.case_id);
         const folder = tree?.assignments[item.case_id] || '';
         return (folderId === ALL_FOLDERS || (tree && folderId === folder)) && (!current || item.kind === current)
-          && (!search || searchText([item.case_id, item.title, item.module, place].join(' ')).includes(search));
+          && (!search || searchText([item.case_id, item.title, item.module, item.feature_id, item.scenario_id, place].join(' ')).includes(search));
       });
       for (const item of items) visibleKeys.add(selKey(item));
       return v(ProjectCard, { key: project.id, project, items, candidateCount, result, folderId, update: this.updateSelection,
@@ -439,6 +440,9 @@ function CaseRow({ item, tree, update }) {
       onClick: (event) => { event.stopPropagation(); openDetail(); } }, item.title),
     v('div', { class: 'row wrap', style: 'gap:6px' },
       v('span', { class: 'sub mono' }, item.case_id),
+      item.feature_id && v('span', { class: 'tag', title: '功能 ID' }, item.feature_id),
+      item.scenario_id && v('span', { class: 'tag', title: '场景 ID' }, item.scenario_id),
+      isDeterministicCase(item) && v('span', { class: 'tag accent', title: '确定性生成用例' }, '确定性'),
       item.is_candidate && v('span', { class: 'tag' }, '待验真')),
     item.is_candidate && item.unpublished_reason && v('div', { class: 'sub ellipsis', title: item.unpublished_reason }, item.unpublished_reason)),
     v('td', null, v(NativeRegion, { class: 'native-inline', version: item.kind, build: () => kindTag(item.kind) })),
@@ -772,6 +776,12 @@ async function caseDrawer(projectId, caseId, lastRunAt, candidateItem = null) {
   if (location.hash !== source) return;
   const body = [];
   if (isCandidate) body.push(candidateDrawerBanner(item));
+  if (item.feature_id || item.scenario_id || isDeterministicCase(item)) {
+    body.push(h('div', { class: 'row wrap', style: 'gap:6px' },
+      item.feature_id && h('span', { class: 'tag' }, `功能：${item.feature_id}`),
+      item.scenario_id && h('span', { class: 'tag' }, `场景：${item.scenario_id}`),
+      isDeterministicCase(item) && h('span', { class: 'tag accent' }, '确定性场景')));
+  }
   if (item.depends_on?.length) {
     body.push(h('div', { class: 'banner info' }, icon('link'), h('span', {}, `前置用例：${item.depends_on.join('、')}。运行这条用例时会自动先执行。`)));
   }

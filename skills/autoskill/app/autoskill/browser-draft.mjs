@@ -9,6 +9,7 @@ import { workspace } from './paths.mjs';
 import * as projects from './projects.mjs';
 import { compactReplaySteps, mergeDeltaRefs, parseSnapshotArgs } from './recorder/session.mjs';
 import * as secrets from './secrets.mjs';
+import { EXECUTION_MODES, classifyAction } from './testing/index.mjs';
 
 const SAFE_SESSION = /[^A-Za-z0-9._-]/g;
 const TARGETED_NO_VAL = new Set(['click', 'dblclick', 'hover', 'check', 'uncheck']);
@@ -96,6 +97,10 @@ function hydrateDraft(session, data = null) {
     host_session_id: typeof rec.host_session_id === 'string' ? rec.host_session_id : '',
     task_session_id: typeof rec.task_session_id === 'string' ? rec.task_session_id : '',
     project_id: typeof rec.project_id === 'string' ? rec.project_id : '',
+    mode: rec.mode === EXECUTION_MODES.EXECUTE ? EXECUTION_MODES.EXECUTE : (rec.mode === EXECUTION_MODES.EXPLORE ? EXECUTION_MODES.EXPLORE : ''),
+    design_id: typeof rec.design_id === 'string' ? rec.design_id : '',
+    scenario_id: typeof rec.scenario_id === 'string' ? rec.scenario_id : '',
+    design_hash: typeof rec.design_hash === 'string' ? rec.design_hash : '',
     start_url: typeof rec.start_url === 'string' ? rec.start_url : '',
     last_url: typeof rec.last_url === 'string' ? rec.last_url : '',
     start_url_inherited: Boolean(rec.start_url_inherited),
@@ -285,14 +290,73 @@ export function updateSnapshot(session, { refs = null, url = '', projectId = '',
   }, root);
 }
 
-function applyMeta(draft, { hostSessionId = '', taskSessionId = '', projectId = '', secretsList = null } = {}) {
+function applyMeta(draft, {
+  hostSessionId = '', taskSessionId = '', projectId = '', secretsList = null,
+  mode = '', designId = '', design_id = '', scenarioId = '', scenario_id = '', designHash = '', design_hash = '',
+} = {}) {
   if (typeof hostSessionId === 'string' && hostSessionId) draft.host_session_id = hostSessionId;
   if (typeof taskSessionId === 'string' && taskSessionId) draft.task_session_id = taskSessionId;
   if (typeof projectId === 'string' && projectId) draft.project_id = projectId;
+  if (mode === EXECUTION_MODES.EXPLORE || mode === EXECUTION_MODES.EXECUTE) draft.mode = mode;
+  const resolvedDesignId = String(designId || design_id || '').trim();
+  const resolvedScenarioId = String(scenarioId || scenario_id || '').trim();
+  const resolvedDesignHash = String(designHash || design_hash || '').trim();
+  if (resolvedDesignId) draft.design_id = resolvedDesignId;
+  if (resolvedScenarioId) draft.scenario_id = resolvedScenarioId;
+  if (resolvedDesignHash) draft.design_hash = resolvedDesignHash;
   if (Array.isArray(secretsList) && secretsList.length) {
     draft.secrets = [...new Set([...(draft.secrets || []), ...secretsList])].sort();
   }
   draft.updated_at = new Date().toISOString();
+}
+
+function resolveOperationMode(op, current, opts = {}) {
+  const requested = opts.mode || current.mode || '';
+  const isLogin = Boolean(opts.isLogin ?? opts.is_login);
+  const classified = classifyAction(op, { isLogin });
+  const effectiveMode = requested === EXECUTION_MODES.EXECUTE
+    ? EXECUTION_MODES.EXECUTE
+    : (requested === EXECUTION_MODES.EXPLORE ? EXECUTION_MODES.EXPLORE : classified);
+  if (requested === EXECUTION_MODES.EXECUTE && !isLogin && classified === EXECUTION_MODES.EXECUTE) {
+    const boundDesign = String(opts.designId ?? opts.design_id ?? current.design_id ?? '').trim()
+      || String(opts.scenarioId ?? opts.scenario_id ?? current.scenario_id ?? '').trim();
+    if (!boundDesign) {
+      throw new Error('正式业务执行录制（mode: execute）必须绑定非空 design_id 或 scenario_id');
+    }
+  }
+  return effectiveMode;
+}
+
+function tagStepMode(step, stepMode) {
+  if (!isRecord(step) || Object.hasOwn(step, 'assertion')) return step;
+  return { ...step, mode: stepMode };
+}
+
+export function setDraftExecutionContext(session, {
+  mode = EXECUTION_MODES.EXPLORE, designId = '', design_id = '', scenarioId = '', scenario_id = '',
+  designHash = '', design_hash = '', projectId = '', root = workspace(),
+} = {}) {
+  if (!session) throw new Error('session 不能为空');
+  if (mode !== EXECUTION_MODES.EXPLORE && mode !== EXECUTION_MODES.EXECUTE) {
+    throw new Error('mode 只能是 explore 或 execute');
+  }
+  const boundDesign = String(designId || design_id || '').trim();
+  const boundScenario = String(scenarioId || scenario_id || '').trim();
+  if (mode === EXECUTION_MODES.EXECUTE && !boundDesign && !boundScenario) {
+    throw new Error('正式业务录制（mode: execute）必须绑定非空 design_id 或 scenario_id');
+  }
+  return withNamedLock('browser-draft', safeSessionKey(session), () => {
+    const current = readDraft(session, { root });
+    applyMeta(current, {
+      projectId,
+      mode,
+      designId: boundDesign,
+      scenarioId: boundScenario,
+      designHash: String(designHash || design_hash || '').trim(),
+    });
+    saveDraft(session, current, root);
+    return current;
+  }, root);
 }
 
 function saveDraft(session, draft, root) {
@@ -302,7 +366,12 @@ function saveDraft(session, draft, root) {
     const payload = {
       schema: 2, session: draft.session || session,
       host_session_id: draft.host_session_id || '', task_session_id: draft.task_session_id || '',
-      project_id: draft.project_id || '', start_url: draft.start_url || '', last_url: draft.last_url || '',
+      project_id: draft.project_id || '',
+      ...(draft.mode ? { mode: draft.mode } : {}),
+      ...(draft.design_id ? { design_id: draft.design_id } : {}),
+      ...(draft.scenario_id ? { scenario_id: draft.scenario_id } : {}),
+      ...(draft.design_hash ? { design_hash: draft.design_hash } : {}),
+      start_url: draft.start_url || '', last_url: draft.last_url || '',
       ...(draft.start_url_inherited ? { start_url_inherited: true } : {}),
       steps: draft.steps, actions: draft.steps,
       refs: draft.refs || {}, context: draft.context || [],
@@ -394,14 +463,16 @@ export function appendStep(session, step, { startUrl = '', isWrite = false, rese
     if (isRecord(tokenValues)) current.token_values = { ...current.token_values, ...tokenValues };
     if (turn !== undefined) current.turn = turn;
     if (step) {
+      const stepOp = String(step.action || (Object.hasOwn(step, 'assertion') ? 'assert' : '')).trim();
+      const stepMode = resolveOperationMode(stepOp, current, meta);
       const isFrameSensitive = Array.isArray(step.locators) || Array.isArray(step.context);
       if (isFrameSensitive) {
         const { context: stepContext, ...restStep } = step;
         const nonFrame = syncActiveFrames(current, Array.isArray(stepContext) ? stepContext : []);
         const finalStep = nonFrame.length ? { ...restStep, context: structuredClone(nonFrame) } : restStep;
-        current.steps.push(templatizeStep(finalStep, current.token_values));
+        current.steps.push(tagStepMode(templatizeStep(finalStep, current.token_values), stepMode));
       } else {
-        current.steps.push(templatizeStep(step, current.token_values));
+        current.steps.push(tagStepMode(templatizeStep(step, current.token_values), stepMode));
       }
       current.start_url_inherited = false;
       current.env_failures = 0;
@@ -521,8 +592,9 @@ export function recordRawStep(session, args, {
   }
 
   if (changed) {
+    const stepMode = resolveOperationMode(op, current, meta);
     for (let index = stepsBefore; index < current.steps.length; index += 1) {
-      current.steps[index] = templatizeStep(current.steps[index], current.token_values);
+      current.steps[index] = tagStepMode(templatizeStep(current.steps[index], current.token_values), stepMode);
     }
     if (!['open', 'navigate', 'goto'].includes(op) && current.steps.length > 0) current.start_url_inherited = false;
     if (isWriteOperation(op, args, found)) current.write_ops += 1;
@@ -725,7 +797,12 @@ export function noteEnvFailure(session, { root = workspace() } = {}) {
 export function compileDraftSteps(draft, { startUrl = '', explicitAssertions = null } = {}) {
   const effectiveStartUrl = String(startUrl || draft?.start_url || '').trim();
   const rawSteps = Array.isArray(draft?.steps) ? draft.steps : (Array.isArray(draft?.actions) ? draft.actions : []);
-  const compacted = compactReplaySteps({ start_url: effectiveStartUrl, steps: rawSteps });
+  const stripActionMode = (step) => {
+    if (!isRecord(step) || Object.hasOwn(step, 'assertion') || !Object.hasOwn(step, 'mode')) return step;
+    const { mode: _ignoredMode, ...rest } = step;
+    return rest;
+  };
+  const compacted = compactReplaySteps({ start_url: effectiveStartUrl, steps: rawSteps }).map(stripActionMode);
   let tailStart = compacted.length;
   while (tailStart > 0 && isRecord(compacted[tailStart - 1]) && Object.hasOwn(compacted[tailStart - 1], 'assertion')) tailStart -= 1;
   const assertions = [...compacted.slice(tailStart), ...(Array.isArray(explicitAssertions) ? explicitAssertions : [])];

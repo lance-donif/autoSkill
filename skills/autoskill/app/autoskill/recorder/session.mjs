@@ -13,6 +13,8 @@ import * as database from '../database.mjs';
 import * as executionInputs from '../execution-inputs.mjs';
 import { withProjectLock } from '../locking.mjs';
 import * as observedTestIds from '../observed-testids.mjs';
+import * as inventoryCollector from '../inventory/collector.mjs';
+import { assertNoPostHocDesign } from '../testing/execution-policy.mjs';
 import * as paths from '../paths.mjs';
 import * as projects from '../projects.mjs';
 import { discoverPageControls, MARK_CLICKABLES_JS } from './dom-discover.mjs';
@@ -379,11 +381,26 @@ function collectObservedTestIds(rec) {
     globalNavNames = parsed.globalNavNames;
     if (parsed.testids.length) observedTestIds.recordObservedTestIds(rec.project_id, pageUrl, parsed.testids);
   } catch { /* Passive testid collection must never interrupt snapshot. */ }
-  observedTestIds.recordObservedControls(
-    rec.project_id,
-    pageUrl,
-    observedTestIds.tagGlobalNavRefs(rec.refs, globalNavNames),
-  );
+  const taggedRefs = observedTestIds.tagGlobalNavRefs(rec.refs, globalNavNames);
+  observedTestIds.recordObservedControls(rec.project_id, pageUrl, taggedRefs);
+  try {
+    const controls = Object.values(taggedRefs || {})
+      .filter((item) => item && typeof item === 'object')
+      .map((item) => ({
+        role: item.role || '',
+        label: item.name || '',
+        selector: item.selector || '',
+        in_global_nav: Boolean(item.in_global_nav),
+        constraints: item.constraints || undefined,
+      }));
+    if (controls.length) {
+      inventoryCollector.ingestDiscovery(
+        rec.project_id,
+        { visible_controls: controls, tabs_and_menus: [], dialogs: [], file_inputs: [] },
+        { url: pageUrl, source: 'dom' },
+      );
+    }
+  } catch { /* Passive inventory collection must never interrupt snapshot. */ }
 }
 
 async function settledSnapshot(rec) {
@@ -2185,27 +2202,37 @@ async function planDesign(rec, planCase, { planMod = null, planExecMod = null } 
 }
 
 function requireDesign(rec, title, module, planCase, input) {
-  if (planCase && input != null) throw new RecordError('已绑定设计表，不能再提供 --design');
+  if (input != null) {
+    try {
+      assertNoPostHocDesign(input);
+    } catch (err) {
+      throw new RecordError(err.message || '禁止在结束录制时通过 --design 补写设计，请先完成用例设计并绑定设计编号');
+    }
+    throw new RecordError('禁止在结束录制时通过 --design 补写设计，请先完成用例设计并绑定设计编号');
+  }
   if (!planCase) {
-    let draft;
-    try { draft = typeof input === 'string' ? JSON.parse(input) : input; }
-    catch { throw new RecordError('--design 需要合法 JSON 对象，录制仍在进行'); }
-    if (module && draft?.module && module !== draft.module) throw new RecordError('--module 与 --design 中的模块不一致');
-    rec.test_case_document = {
-      module: module || draft?.module || (rec.as_login ? '登录' : ''),
-      description: title, preconditions: draft?.preconditions, steps: draft?.steps, expected: draft?.expected,
-    };
+    if (rec.as_login) {
+      rec.test_case_document = {
+        module: module || '登录',
+        description: title,
+        preconditions: '访客未登录目标系统',
+        steps: ['输入登录凭据并完成登录进入系统首页'],
+        expected: '登录成功并进入已登录页面',
+      };
+    } else {
+      throw new RecordError('正式业务录制必须先完成用例设计并绑定已存在的设计编号（record start --plan <编号>），禁止跳过设计直接录制');
+    }
   }
   const doc = rec.test_case_document;
   const missing = missingFunctionalFields({ ...doc, extensions: { test_case_document: doc } });
   if (missing.length) {
-    throw new RecordError(`缺少 ${missing.join('、')}，录制仍在进行。使用 --design JSON 提供 module、preconditions、steps、expected 或绑定设计表`);
+    throw new RecordError(`缺少 ${missing.join('、')}，录制仍在进行。请先在设计表中补全 module、preconditions、steps、expected 后再绑定执行`);
   }
   const steps = extractSteps(doc.steps);
   const [actions] = compiler.splitSteps(compactReplaySteps(rec));
   const automation = { start_url: rec.start_url, actions };
   if (technicalSteps({ extensions: { automation } }, steps)) throw new RecordError('请用业务语言描述操作步骤');
-  if (!planCase) doc.source = { kind: 'recording_design', design_sha256: executionInputs.contentHash(doc) };
+  if (!planCase) doc.source = { kind: 'login_precondition', design_sha256: executionInputs.contentHash(doc) };
 }
 
 export async function stop(title, optionsOrModule = {}, maybeCategory = '', maybePlanCase = null) {

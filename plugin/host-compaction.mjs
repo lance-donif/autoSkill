@@ -3,6 +3,8 @@
 // leaves a 128K model with a 32K output reserve about 29K tokens, which the base prompt alone nearly fills, so the
 // host then compacts on every step. Each tier names the model's context window and sets a headroom that fits it.
 import { isDeepStrictEqual } from 'node:util';
+import { boundJson } from './context-budget.mjs';
+import { extractLifecycleState, LIFECYCLE_FIELDS, mergeLifecycleState } from './host-journal.mjs';
 
 export const COMPACTION_ROW = 'compaction-basic';
 export const COMPACTION_TIERS = Object.freeze({
@@ -10,11 +12,30 @@ export const COMPACTION_TIERS = Object.freeze({
   '256k': Object.freeze({ headroomTokens: 32_768, maxTokens: 16_384 }),
   '1m': Object.freeze({ headroomTokens: 65_536, maxTokens: 32_768 }),
 });
+export const LIFECYCLE_CHECKPOINT_FIELDS = LIFECYCLE_FIELDS;
 const OWN_FIELDS = Object.freeze(['headroomTokens', 'maxTokens']);
 
 const PRESET_REASON = '这个版本的 DSH 把自动压缩放在会话预设里，这个开关改不到；什么时候压缩由 DSH 里模型配置的上下文窗口决定（把窗口填成模型的真实大小即可）。页面内容上限仍按这里选的档位生效';
 
 const writtenByTier = (config) => Object.values(COMPACTION_TIERS).some((tier) => OWN_FIELDS.every((key) => config[key] === tier[key]));
+
+/** Build a compact lifecycle checkpoint preserved across DSH context compaction. */
+export function compactionCheckpoint(source, saved = null) {
+  const incoming = extractLifecycleState(source);
+  const merged = mergeLifecycleState(saved, incoming);
+  if (!merged) return null;
+  const checkpoint = {};
+  for (const field of LIFECYCLE_CHECKPOINT_FIELDS) {
+    if (merged[field] !== undefined && merged[field] !== null) checkpoint[field] = merged[field];
+  }
+  return Object.keys(checkpoint).length ? checkpoint : null;
+}
+
+/** Format the bounded recovery line re-injected when host compaction drops prior turns. */
+export function formatCompactionRecovery(checkpoint, maxChars = 1200) {
+  if (!checkpoint || typeof checkpoint !== 'object' || !Object.keys(checkpoint).length) return '';
+  return '\n[压缩恢复状态] ' + boundJson(checkpoint, maxChars);
+}
 
 /** Next raw config for the compaction row; switching off removes only a pair of values one of the tiers wrote. */
 export function nextCompactionConfig(current, choice) {

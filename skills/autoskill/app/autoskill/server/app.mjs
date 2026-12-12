@@ -65,6 +65,7 @@ import { checkStdinPipeAlive } from '../win32.mjs';
 import { register as registerCaseEditing } from './case-editing.mjs';
 import { register as registerCaseFolders } from './case-folders.mjs';
 import { register as registerCasePlans } from './case-plans.mjs';
+import { register as registerCoverageRoutes } from './coverage-routes.mjs';
 import { register as registerData } from './data.mjs';
 import { register as registerDiagnostics } from './diagnostics.mjs';
 import { register as registerExecutionRequests } from './execution-requests.mjs';
@@ -4366,6 +4367,7 @@ export function createApp(port = 8787, { startWorker = true, role = 'dev' } = {}
   registerProjectMaterials(app);
   registerCaseFolders(app);
   registerCasePlans(app);
+  registerCoverageRoutes(app);
   registerCaseEditing(app);
   registerLoadTesting(app);
   registerDiagnostics(app);

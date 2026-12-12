@@ -329,3 +329,143 @@ export function buildBoundedDag({
     out_of_scope: outOfScope,
   };
 }
+
+function normalizeNodeId(value) {
+  if (typeof value === 'string') return value.trim();
+  if (value && typeof value === 'object') {
+    const raw = value.id ?? value.case_id ?? value.node_id ?? value.feature_id ?? '';
+    return String(raw).trim();
+  }
+  return '';
+}
+
+function collectListIds(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const out = [];
+  for (const entry of rawList) {
+    const id = normalizeNodeId(entry);
+    if (id) out.push(id);
+  }
+  return out;
+}
+
+function addDirectedEdge(upstreamMap, downstreamMap, upstreamId, downstreamId) {
+  if (!upstreamId || !downstreamId || upstreamId === downstreamId) return;
+  if (!upstreamMap.has(downstreamId)) upstreamMap.set(downstreamId, new Set());
+  if (!downstreamMap.has(upstreamId)) downstreamMap.set(upstreamId, new Set());
+  upstreamMap.get(downstreamId).add(upstreamId);
+  downstreamMap.get(upstreamId).add(downstreamId);
+}
+
+function registerNodeDependencies(node, upstreamMap, downstreamMap) {
+  const nodeId = normalizeNodeId(node);
+  if (!nodeId) return;
+  const upstreamRefs = [
+    ...collectListIds(node.depends_on),
+    ...collectListIds(node.dependsOn),
+    ...collectListIds(node.upstream),
+    ...collectListIds(node.prerequisites),
+    ...collectListIds(node.setup_cases),
+    ...collectListIds(node.extensions?.automation?.setup_cases),
+  ];
+  for (const depId of upstreamRefs) {
+    addDirectedEdge(upstreamMap, downstreamMap, depId, nodeId);
+  }
+  const downstreamRefs = [
+    ...collectListIds(node.downstream),
+    ...collectListIds(node.dependents),
+    ...collectListIds(node.impacts),
+  ];
+  for (const childId of downstreamRefs) {
+    addDirectedEdge(upstreamMap, downstreamMap, nodeId, childId);
+  }
+}
+
+function buildAdjacencyMaps(casesOrGraph) {
+  const upstreamMap = new Map();
+  const downstreamMap = new Map();
+  const nodes = Array.isArray(casesOrGraph)
+    ? casesOrGraph
+    : Array.isArray(casesOrGraph?.nodes)
+      ? casesOrGraph.nodes
+      : [];
+  for (const node of nodes) {
+    if (node && typeof node === 'object') {
+      registerNodeDependencies(node, upstreamMap, downstreamMap);
+    }
+  }
+  const edges = Array.isArray(casesOrGraph?.edges) ? casesOrGraph.edges : [];
+  for (const edge of edges) {
+    if (!edge || typeof edge !== 'object') continue;
+    const fromId = normalizeNodeId(edge.from ?? edge.source ?? edge.upstream);
+    const toId = normalizeNodeId(edge.to ?? edge.target ?? edge.downstream);
+    addDirectedEdge(upstreamMap, downstreamMap, fromId, toId);
+  }
+  return { upstreamMap, downstreamMap };
+}
+
+function walkClosure(seeds, adjacency, direction) {
+  const visited = new Set(seeds);
+  const discovered = [];
+  const distances = new Map();
+  const traversedEdges = [];
+  const queue = [];
+  for (const seed of seeds) {
+    queue.push({ id: seed, depth: 0 });
+  }
+  let head = 0;
+  while (head < queue.length) {
+    const current = queue[head];
+    head += 1;
+    const neighbors = adjacency.get(current.id);
+    if (!neighbors) continue;
+    const sorted = [...neighbors].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    for (const nextId of sorted) {
+      traversedEdges.push({ from: current.id, to: nextId, direction });
+      if (visited.has(nextId)) continue;
+      visited.add(nextId);
+      discovered.push(nextId);
+      distances.set(nextId, current.depth + 1);
+      queue.push({ id: nextId, depth: current.depth + 1 });
+    }
+  }
+  return { discovered, distances, traversedEdges };
+}
+
+export function transitiveImpact(cases, seedIds = []) {
+  const rawSeeds = Array.isArray(seedIds) || seedIds instanceof Set ? [...seedIds] : [seedIds];
+  const seedSet = new Set();
+  for (const item of rawSeeds) {
+    const id = normalizeNodeId(item);
+    if (id) seedSet.add(id);
+  }
+  const seed = [...seedSet].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  if (seed.length === 0) {
+    return { seed: [], upstream: [], downstream: [], all: [], distances: {}, edges: [] };
+  }
+
+  const { upstreamMap, downstreamMap } = buildAdjacencyMaps(cases);
+  const up = walkClosure(seed, upstreamMap, 'upstream');
+  const down = walkClosure(seed, downstreamMap, 'downstream');
+
+  const distances = {};
+  for (const id of seed) {
+    distances[id] = 0;
+  }
+  for (const [id, dist] of up.distances.entries()) {
+    distances[id] = distances[id] === undefined ? dist : Math.min(distances[id], dist);
+  }
+  for (const [id, dist] of down.distances.entries()) {
+    distances[id] = distances[id] === undefined ? dist : Math.min(distances[id], dist);
+  }
+
+  const allSet = new Set([...seed, ...up.discovered, ...down.discovered]);
+  return {
+    seed,
+    upstream: up.discovered,
+    downstream: down.discovered,
+    all: [...allSet],
+    distances,
+    edges: [...up.traversedEdges, ...down.traversedEdges],
+  };
+}

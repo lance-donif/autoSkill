@@ -26,6 +26,17 @@ export const STATUS = Object.freeze({ NotRun: '未执行', Pass: '通过', Fail:
 // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional ASCII control-character sanitization
 export const BAD_CHARS = /[\x00-\x08\x0b\x0c\x0e-\x1f]/g;
 
+const EIGHT_METRIC_LABELS = Object.freeze([
+  ['feature_design_coverage', '功能点设计覆盖率'],
+  ['scenario_design_coverage', '必测场景设计覆盖率'],
+  ['boundary_coverage', '边界值验证覆盖率'],
+  ['equivalence_coverage', '等价类验证覆盖率'],
+  ['execution_coverage', '用例执行覆盖率（含失败）'],
+  ['assertion_coverage', '断言验证覆盖率'],
+  ['automation_coverage', '冷回放自动化覆盖率'],
+  ['requirement_coverage', '需求验证覆盖率'],
+]);
+
 export function latestResults(projectId, root = workspace(), definitions = projects.cases(projectId, { root })) {
   return latestPublishedResults(projectId, definitions, root);
 }
@@ -206,23 +217,104 @@ function readRegisteredPlanStatus(projectId, root) {
   return null;
 }
 
+function honestVerdictLabel(verdict) {
+  if (verdict === 'complete_pass') return '完整覆盖且已执行用例全部通过';
+  if (verdict === 'complete_with_failures') return '已执行登记范围内的全部场景（存在失败缺陷，未全部通过）';
+  if (verdict === 'blocked') return '存在阻塞项，尚未完成完整覆盖';
+  return '仅汇总已登记用例，尚未证明完整覆盖';
+}
+
+function resolveScopeVerdict({ complete, blockedCount, failCount }) {
+  if (complete) {
+    return failCount > 0 ? 'complete_with_failures' : 'complete_pass';
+  }
+  if (blockedCount > 0) return 'blocked';
+  return 'incomplete';
+}
+
 export function assessScope(projectId, cases, sheet) {
-  const incomplete = cases.filter(c => {
+  const incomplete = cases.filter((c) => {
     if (c.kind !== 'ui') return false;
     const auto = c.extensions?.automation;
-    const checked = auto?.assertions?.length || auto?.actions?.some(step => step.assertion);
+    const checked = auto?.assertions?.length || auto?.actions?.some((step) => step.assertion);
     return !checked || missingFunctionalFields(c).length > 0;
-  }).map(c => c.id);
+  }).map((c) => c.id);
   const current = sheet?.project === projectId ? sheet : null;
-  const coverage = current?.coverage;
-  const counts = coverage?.counts;
-  const complete = Boolean(cases.length && !incomplete.length && current?.cases?.length && current.can_claim_done
+  const coverage = current?.coverage ?? null;
+  const counts = coverage?.counts ?? null;
+  const completionGate = coverage?.gates?.completion ?? null;
+  const blocked = coverage?.blocked ?? { count: 0, case_ids: [], items: [] };
+  const unverified = coverage?.unverified ?? { count: 0, case_ids: [], items: [] };
+  const unknownScope = coverage?.unknown_scope ?? { count: 0, items: [] };
+  const baseComplete = Boolean(
+    cases.length && !incomplete.length && current?.cases?.length && current.can_claim_done
     && coverage?.measured && coverage.passed && counts?.features_in_scope > 0 && counts.scenarios_in_scope > 0
     && counts.features_in_scope === counts.features_covered && counts.scenarios_in_scope === counts.scenarios_covered
     && counts.scenarios_missing_required === 0 && counts.out_of_scope === 0
-    && counts.controls_observed === counts.controls_attributed);
-  return { complete, incomplete_ids: incomplete, counts: counts ?? null, execution_gate: current?.execution_gate ?? null,
-    gaps: coverage?.uncovered_scenarios ?? [], excluded: coverage?.out_of_scope ?? [] };
+    && counts.controls_observed === counts.controls_attributed,
+  );
+  const gateAllowsComplete = completionGate ? completionGate.can_claim_full_coverage === true : true;
+  const complete = baseComplete && gateAllowsComplete && blocked.count === 0 && unverified.count === 0;
+  const failCount = coverage?.pass_rate?.failed ?? 0;
+  const verdict = resolveScopeVerdict({ complete, blockedCount: blocked.count, failCount });
+
+  return {
+    complete,
+    verdict,
+    verdict_label: honestVerdictLabel(verdict),
+    incomplete_ids: incomplete,
+    counts,
+    metrics: coverage?.metrics ?? null,
+    metric_details: coverage?.metric_details ?? null,
+    pass_rate: coverage?.pass_rate ?? null,
+    blocked,
+    unverified,
+    unknown_scope: unknownScope,
+    completion_gate: completionGate,
+    execution_gate: current?.execution_gate ?? null,
+    gaps: coverage?.uncovered_scenarios ?? [],
+    excluded: coverage?.out_of_scope ?? [],
+  };
+}
+
+function formatMetricRate(rate, detail) {
+  if (rate === null || rate === undefined) return '—（无分母）';
+  const pct = `${(rate * 100).toFixed(1)}%`;
+  if (detail && typeof detail.numerator === 'number' && typeof detail.denominator === 'number') {
+    return `${pct}（${detail.numerator}/${detail.denominator}）`;
+  }
+  return pct;
+}
+
+export function formatCoverageSummaryMarkdown(scope) {
+  const lines = [];
+  if (scope?.metrics) {
+    lines.push('', '## 覆盖率拆分指标（8项）', '', '| 指标 | 覆盖率 |', '| --- | --- |');
+    for (const [key, label] of EIGHT_METRIC_LABELS) {
+      const detail = scope.metric_details?.[key] ?? null;
+      lines.push(`| ${label} (\`${key}\`) | ${formatMetricRate(scope.metrics[key], detail)} |`);
+    }
+    lines.push('', '> 口径说明：失败用例计入已执行与覆盖指标，但绝不计入通过率；阻塞、未验证与未知范围单独披露。');
+  }
+
+  const blockedItems = scope?.blocked?.items || [];
+  const unverifiedItems = scope?.unverified?.items || [];
+  const unknownItems = scope?.unknown_scope?.items || [];
+  if (scope?.metrics || blockedItems.length || unverifiedItems.length || unknownItems.length) {
+    lines.push('', '## 阻塞 / 未验证 / 未知范围披露');
+    lines.push(`- 阻塞项 (Blocked)：${blockedItems.length} 项${blockedItems.length ? ` — ${blockedItems.map((i) => `${i.case_id}(${i.reason || '受阻'})`).join('；')}` : ''}`);
+    lines.push(`- 未验证项 (Unverified)：${unverifiedItems.length} 项${unverifiedItems.length ? ` — ${unverifiedItems.map((i) => `${i.case_id}(${i.reason || '缺证据'})`).join('；')}` : ''}`);
+    lines.push(`- 未知范围/约束 (Unknown Scope)：${unknownItems.length} 项${unknownItems.length ? ` — ${unknownItems.map((i) => `${i.label || i.case_id || '未知'}(${i.reason || '待确认'})`).join('；')}` : ''}`);
+  }
+
+  const gateBlockers = scope?.completion_gate?.blockers || [];
+  if (gateBlockers.length > 0) {
+    lines.push('', '## 完整覆盖门禁阻断原因');
+    for (const blocker of gateBlockers) {
+      lines.push(`- ${blocker}`);
+    }
+  }
+  return lines;
 }
 
 export function build(projectId, out = null, { root = workspace(), allowPartial = false, sheet = null } = {}) {
@@ -267,11 +359,17 @@ function buildInternal(projectId, out, root, { allowPartial, sheet }) {
     const judged = stats.passed + stats.failed;
     const built = writeTask(snapshot, xlsx);
     taskMarkdown.writeTask(snapshot, markdown, { excelLink });
+    const candidateScope = { ...scope, complete: false, verdict: 'incomplete', verdict_label: honestVerdictLabel('incomplete') };
     return {
       excel: xlsx,
       markdown,
       bugs,
-      scope: { ...scope, complete: false },
+      scope: candidateScope,
+      verdict: candidateScope.verdict,
+      coverage_metrics: candidateScope.metrics,
+      blocked: candidateScope.blocked,
+      unverified: candidateScope.unverified,
+      unknown_scope: candidateScope.unknown_scope,
       cases: stats.total,
       passed: stats.passed,
       failed: stats.failed,
@@ -287,7 +385,15 @@ function buildInternal(projectId, out, root, { allowPartial, sheet }) {
   for (const key of Object.keys(STATUS)) {
     counts[key] = rows.filter((r) => r.status === key).length;
   }
-  if (counts.NotRun || counts.Blocked || unpublishedCount) scope.complete = false;
+  if (counts.NotRun || counts.Blocked || unpublishedCount) {
+    scope.complete = false;
+  }
+  scope.verdict = resolveScopeVerdict({
+    complete: scope.complete,
+    blockedCount: (scope.blocked?.count || 0) + (counts.Blocked || 0),
+    failCount: counts.Fail,
+  });
+  scope.verdict_label = honestVerdictLabel(scope.verdict);
   const judged = counts.Pass + counts.Fail;
   const functional = exportCases(projectId, activeCases.map((c) => c.id), { outFile: xlsx, root });
   const mdCell = (val) => String(val).replaceAll('|', '\\|').replaceAll('\n', ' ');
@@ -296,13 +402,14 @@ function buildInternal(projectId, out, root, { allowPartial, sheet }) {
     '',
     `- 被测地址：${info.base_url}`,
     `- 生成时间：${localDisplayTime()}`,
-    scope.complete ? '- 已执行登记范围内的全部场景' : '- 仅汇总已登记用例，尚未证明完整覆盖',
+    `- 覆盖结论：${scope.verdict_label}`,
     ...(scope.incomplete_ids.length ? [`- 缺少功能设计或断言的用例共 ${scope.incomplete_ids.length} 条，涉及 ${scope.incomplete_ids.join('、')}`] : []),
     ...(scope.counts ? [`- 已设计场景 ${scope.counts.scenarios_covered}/${scope.counts.scenarios_in_scope}，范围外 ${scope.counts.out_of_scope} 项`] : []),
     `- 用例 ${rows.length} 条：通过 ${counts.Pass}，失败 ${counts.Fail}，未执行 ${counts.NotRun}`,
     judged
       ? `- 通过率：${((counts.Pass / judged) * 100).toFixed(1)}%（通过 ÷（通过 + 失败），未执行不计入）`
       : '- 通过率：—（还没有可判定的结果）',
+    ...formatCoverageSummaryMarkdown(scope),
     '',
     '| 用例 | 类型 | 标题 | 最近结果 | 原因 |',
     '| --- | --- | --- | --- | --- |',
@@ -316,6 +423,11 @@ function buildInternal(projectId, out, root, { allowPartial, sheet }) {
     markdown,
     bugs,
     scope,
+    verdict: scope.verdict,
+    coverage_metrics: scope.metrics,
+    blocked: scope.blocked,
+    unverified: scope.unverified,
+    unknown_scope: scope.unknown_scope,
     cases: rows.length,
     passed: counts.Pass,
     failed: counts.Fail,
@@ -400,7 +512,8 @@ function taskRow(item) {
 export function _append_cells(sheet, values, longText) {
   const clean = [];
   const extended = [];
-  values.forEach((original, idx) => {
+  for (let idx = 0; idx < values.length; idx += 1) {
+    const original = values[idx];
     const index = idx + 1;
     let value = Array.isArray(original) || isRecord(original) ? JSON.stringify(original) : original;
     if (typeof value === 'string') {
@@ -411,13 +524,14 @@ export function _append_cells(sheet, values, longText) {
       }
     }
     clean.push(value);
-  });
+  }
   sheet.append(clean);
   for (const [index, value] of extended) {
     const reference = `${sheet.title}!R${sheet.max_row}C${index}`;
-    taskWorkbookData.textFragments(value).forEach((fragment, part) => {
-      longText.push([reference, part + 1, fragment]);
-    });
+    const fragments = taskWorkbookData.textFragments(value);
+    for (let part = 0; part < fragments.length; part += 1) {
+      longText.push([reference, part + 1, fragments[part]]);
+    }
     const c = sheet.cell(sheet.max_row, index, `全文见「长文本」：${reference}\n${value.slice(0, 1000)}`);
     c.data_type = 's';
     c.literalString = true;
@@ -433,19 +547,21 @@ export function _append_cells(sheet, values, longText) {
 function tableValues(sheet, row, columns, longText) {
   const values = [];
   const identityKeys = new Set(['id', 'case_id', 'run_id', 'display', 'original', 'version', 'ref', 'part']);
-  columns.forEach(([key, _label, width], idx) => {
+  for (let idx = 0; idx < columns.length; idx += 1) {
+    const [key, , width] = columns[idx];
     const index = idx + 1;
     const original = row[key] ?? '';
     let value = Array.isArray(original) || isRecord(original) ? JSON.stringify(original) : original;
     if (typeof value === 'string' && !identityKeys.has(key) && taskWorkbookData.displayLines(value, width) > 20) {
       const reference = `${sheet.title}!R${sheet.max_row + 1}C${index}`;
-      taskWorkbookData.textFragments(value).forEach((fragment, part) => {
-        longText.push([reference, part + 1, fragment]);
-      });
+      const fragments = taskWorkbookData.textFragments(value);
+      for (let part = 0; part < fragments.length; part += 1) {
+        longText.push([reference, part + 1, fragments[part]]);
+      }
       value = `${value.slice(0, 160)}\n全文见「长文本」：${reference}`;
     }
     values.push(value);
-  });
+  }
   return values;
 }
 
@@ -455,12 +571,13 @@ export function _table(book, title, columns, rows, longText) {
   for (const row of rows) {
     _append_cells(sheet, tableValues(sheet, row, columns, longText), longText);
   }
-  columns.forEach(([, , width], idx) => {
+  for (let idx = 0; idx < columns.length; idx += 1) {
+    const [, , width] = columns[idx];
     const cell = sheet.cell(1, idx + 1);
     cell.font = new Font({ name: '宋体', size: 11, color: 'FFFFFF', bold: true });
     cell.fill = new PatternFill('solid', '1C5CAB');
     sheet.column_dimensions[cell.column_letter].width = width;
-  });
+  }
   const align = new Alignment({ vertical: 'top', wrap_text: true });
   const bodyFont = new Font({ name: '宋体', size: 11 });
   for (let r = 1; r <= sheet.max_row; r += 1) {
@@ -594,6 +711,22 @@ export function _verify_task_workbook(file, expected, functional) {
   }
 }
 
+function buildCoverageOverviewRows(snapshot) {
+  const cov = snapshot.metadata?.coverage;
+  if (!cov?.metrics) return [];
+  const rows = [];
+  for (const [key, label] of EIGHT_METRIC_LABELS) {
+    rows.push([label, formatMetricRate(cov.metrics[key], cov.metric_details?.[key])]);
+  }
+  rows.push(['阻塞项数 (Blocked)', cov.blocked?.count ?? 0]);
+  rows.push(['未验证项数 (Unverified)', cov.unverified?.count ?? 0]);
+  rows.push(['未知范围项数 (Unknown Scope)', cov.unknown_scope?.count ?? 0]);
+  if (cov.gates?.completion?.verdict) {
+    rows.push(['完整覆盖结论', honestVerdictLabel(cov.gates.completion.verdict)]);
+  }
+  return rows;
+}
+
 export function writeTask(snapshot, destination) {
   const dest = String(destination);
   const book = new Workbook();
@@ -615,6 +748,7 @@ export function writeTask(snapshot, destination) {
     ['通过', summary.counts.Pass],
     ['失败', summary.counts.Fail],
     ['未执行', summary.counts.NotRun],
+    ...buildCoverageOverviewRows(snapshot),
     ['范围与说明', snapshot.notes],
     ['任务元数据', snapshot.metadata],
     ['统计口径', '仅本任务冻结范围。主表每个原始用例及冻结定义一行；各轮/重试在明细保留，曾经失败不会被后续通过覆盖。多轮对话属于同一用例。'],

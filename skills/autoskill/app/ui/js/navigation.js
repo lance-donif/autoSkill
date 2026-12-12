@@ -5,6 +5,8 @@ import { setTheme } from './preferences.js';
 
 const SHARED = [
   ['dashboard', '总览', 'dashboard'],
+  ['inventory', '功能清单', 'table'],
+  ['coverage', '覆盖矩阵', 'spark'],
   ['cases', '用例库', 'cases'],
   ['project-materials', '知识库', 'folder'],
 ];
@@ -22,6 +24,7 @@ const GROUPS = {
   'load-tests': EXECUTION,
 };
 const PAGE_LABELS = {
+  inventory: '功能清单', coverage: '覆盖矩阵',
   'load-tests': '接口压测记录', schedules: '定时巡检',
   diagnostics: '运行诊断',
 };

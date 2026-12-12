@@ -2,6 +2,9 @@
 // Maps discovered main-content/dialog/drawer DOM controls into mandatory test playbooks
 // (ignoring in_global_nav: true chrome) and flags shallow single-happy-path designs.
 
+import { generateDeterministicScenarios } from './design/generator.mjs';
+import { validateDesign } from './design/validator.mjs';
+
 const GLOBAL_NAV_SELECTOR_HINT_RE = /(?:^|[\s>+~])(?:nav|aside)(?:$|[\s>+~.:#[])|\.(?:ant-layout-sider|el-aside|global-sider)\b|\[role=["']?navigation["']?\]/i;
 const UPLOAD_CTRL_RE = /(?:上传|选择文件|导入文件|导入附件|添加附件|附件上传|上传附件|上传文件|点击上传|拖拽.*上传|upload|choose\s*file|select\s*file|file[-_]?picker|attach(?:ment)?)/i;
 const SEARCH_ONLY_RE = /(?:^(?:搜索|查询|检索|筛选|过滤|search|filter)\b|搜索关键词|请输入.*(?:搜索|查询|关键词)|search\s*(?:input|box|keyword))/i;
@@ -367,7 +370,30 @@ function buildSafeDeletePlaybook(allControls) {
   };
 }
 
-export function synthesizePlaybooks(discovery = {}) {
+function matchDeterministicScenariosForPlaybook(playbookId, scenarios) {
+  if (!Array.isArray(scenarios) || scenarios.length === 0) return [];
+  if (playbookId === 'file_upload_matrix') {
+    return scenarios.filter((sc) => /^file_/i.test(cleanText(sc.partition_key)) || /file/i.test(cleanText(sc.feature_id)));
+  }
+  if (playbookId === 'form_input_validation') {
+    return scenarios.filter((sc) => (
+      (sc.method === 'boundary' || sc.method === 'equivalence' || sc.method === 'decision_table')
+      && !/^file_/i.test(cleanText(sc.partition_key))
+    ));
+  }
+  if (playbookId === 'tabs_and_search_filter') {
+    return scenarios.filter((sc) => sc.method === 'pairwise' || SEARCH_CTRL_RE.test(cleanText(sc.feature_id)));
+  }
+  if (playbookId === 'hover_and_full_lifecycle') {
+    return scenarios.filter((sc) => sc.method === 'state_transition');
+  }
+  if (playbookId === 'safe_delete_confirmation') {
+    return scenarios.filter((sc) => DELETE_CTRL_RE.test(`${cleanText(sc.feature_id)} ${cleanText(sc.title)}`));
+  }
+  return [];
+}
+
+export function synthesizePlaybooks(discovery = {}, options = {}) {
   const safe = isRecord(discovery) ? discovery : {};
   // Ignore global portal navigation chrome (in_global_nav: true) so only current-page main/modal/drawer controls trigger playbooks.
   const fileInputs = filterBusinessControls(safe.file_inputs);
@@ -376,15 +402,35 @@ export function synthesizePlaybooks(discovery = {}) {
   const hoverCandidates = filterBusinessControls(safe.hover_candidates);
   const allControls = collectAllControls(safe);
 
+  const deterministic = generateDeterministicScenarios(safe, options);
+  const unknownBounds = deterministic.notes.filter((note) => note?.code === 'unknown_bound');
+
   const candidates = [
     buildFileUploadPlaybook(fileInputs, allControls),
     buildFormValidationPlaybook(allControls),
     buildTabsAndSearchPlaybook(tabsAndMenus, allControls),
     buildHoverLifecyclePlaybook(hoverRevealed, hoverCandidates, allControls),
     buildSafeDeletePlaybook(allControls),
-  ];
+  ].filter(Boolean);
 
-  return candidates.filter(Boolean);
+  return candidates.map((pb) => {
+    const matched = matchDeterministicScenariosForPlaybook(pb.id, deterministic.scenarios);
+    return {
+      ...pb,
+      deterministic_scenarios: matched,
+      ...(unknownBounds.length > 0 ? { unknown_bounds: unknownBounds } : {}),
+    };
+  });
+}
+
+export function synthesizeDeterministicDesign(discovery = {}, options = {}) {
+  const safe = isRecord(discovery) ? discovery : {};
+  const playbooks = synthesizePlaybooks(safe, options);
+  const deterministic = generateDeterministicScenarios(safe, options);
+  return {
+    playbooks,
+    ...deterministic,
+  };
 }
 
 function extractValidOutOfScope(rawList) {
@@ -731,6 +777,16 @@ export function evaluatePlaybookCoverage(design = {}, playbooks = []) {
     satisfied_playbooks: satisfiedPlaybooks,
     gaps,
     warnings,
+  };
+}
+
+export function auditDesignAgainstPlaybooks(design = {}, playbooks = [], context = {}) {
+  const playbookAudit = evaluatePlaybookCoverage(design, playbooks);
+  const designValidation = validateDesign(design, context);
+  return {
+    ...playbookAudit,
+    ok: playbookAudit.ok && designValidation.ok,
+    validation: designValidation,
   };
 }
 

@@ -11,7 +11,7 @@ import { downloadRunHtml } from './run-export.js';
 import { primaryState, stateResults, statePill, stateLabel } from '../status-view.js';
 import { Glyph, NativeRegion } from '../ui-components.js';
 import { rerunCaseButton, runActionFeedback, runActionVersion, recoveryActions, returnToRuns } from './run-actions.js';
-import { reportDownloadNotice, reportStats, reportVerdict } from './report-controls.js';
+import { coverageReportControls, reportDownloadNotice, reportStats, reportVerdict } from './report-controls.js';
 
 const PAGE = 50;
 const HISTORY_STATUSES = { NotRun: 'not_run', Pass: 'pass', Fail: 'fail' };
@@ -228,11 +228,33 @@ function hasErrorPack(run) {
   return !['load', 'native'].includes(run.family) && ((run.failed || 0) > 0 || (run.blocked || 0) > 0);
 }
 
+const REPLAY_MODE_LABELS = {
+  failed_first: '失败优先回归',
+  smoke: '冒烟回归',
+  full: '全量回归',
+  selected: '按所选用例',
+  targeted: '定向回归',
+  deterministic: '确定性回放',
+  ui: '纯 UI',
+  api: '纯接口',
+  mixed: '混合流程',
+};
+
+function replayModeInfo(run) {
+  const rawMode = String(run.replay_mode || run.execution_mode || run.mode || '').toLowerCase();
+  const failedFirst = Boolean(run.failed_first || run.regression_mode === 'failed_first' || run.strategy === 'failed_first' || rawMode === 'failed_first');
+  const modeLabel = rawMode && rawMode !== 'failed_first' ? (REPLAY_MODE_LABELS[rawMode] || rawMode) : '';
+  return { failedFirst, modeLabel };
+}
+
 function runContextTags(run) {
   const envLabel = run.environment_name || run.environment?.name || run.environment_id || '';
   const accLabel = run.account_label || run.account?.label || run.account?.username || run.account_id || '';
-  if (!envLabel && !accLabel) return null;
+  const { failedFirst, modeLabel } = replayModeInfo(run);
+  if (!envLabel && !accLabel && !failedFirst && !modeLabel) return null;
   return h('div', { class: 'row wrap run-context-tags' },
+    failedFirst && h('span', { class: 'tag accent', title: '优先回放历史失败用例' }, icon('spark'), '失败优先回归'),
+    modeLabel && h('span', { class: 'tag', title: '回放模式' }, `回放：${modeLabel}`),
     envLabel && h('span', { class: 'tag' }, icon('globe'), envLabel),
     accLabel && h('span', { class: 'tag' }, icon('lock'), accLabel));
 }
@@ -286,7 +308,7 @@ function HistoryRow({ run, params, update }) {
   v('td', null, v(NativeRegion, { class: 'native-inline', version: JSON.stringify([run.status, run.state, run.delete_requested, run.history_status]),
     build: () => active(run) ? primaryState(run) : historyVerdict(run) })),
   v('td', null, v(HistoryLink, { label, destination, identity: 'run:' + run.id }),
-    v(NativeRegion, { class: 'native-inline', version: JSON.stringify([run.environment_name, run.account_label, run.environment, run.account, run.environment_id, run.account_id]),
+    v(NativeRegion, { class: 'native-inline', version: JSON.stringify([run.environment_name, run.account_label, run.environment, run.account, run.environment_id, run.account_id, run.replay_mode, run.failed_first, run.regression_mode]),
       build: () => runContextTags(run) }),
     v('div', { class: 'sub ellipsis', style: 'max-width:360px', title: note }, note)),
   v('td', { style: 'min-width:170px' }, v(NativeRegion, {
@@ -496,7 +518,9 @@ class Summary extends Component {
     return v('section', { class: 'card run-summary' },
       v('div', { class: 'card-body stack report-summary' },
         v('div', { class: 'row wrap', style: 'gap:16px' },
-          v('div', { class: 'grow report-heading' }, v('h1', null, run.project_name), v('p', { class: 'sub' }, meta)),
+          v('div', { class: 'grow report-heading' }, v('h1', null, run.project_name), v('p', { class: 'sub' }, meta),
+            v(NativeRegion, { class: 'native-inline', version: JSON.stringify([run.replay_mode, run.failed_first, run.regression_mode]),
+              build: () => runContextTags({ replay_mode: run.replay_mode, execution_mode: run.execution_mode, mode: run.mode, strategy: run.strategy, failed_first: run.failed_first, regression_mode: run.regression_mode }) })),
           v(NativeRegion, { class: 'native-inline', version: statsVersion + run.status + run.state?.outcome, build: () => reportVerdict(run) })),
         v(NativeRegion, { class: 'native-inline', version: JSON.stringify(run.publication), build: () => publicationSummary(run, false) }),
         active(run) && v('div', { class: 'stack', style: 'gap:8px' },
@@ -507,7 +531,8 @@ class Summary extends Component {
         v(NativeRegion, { class: 'native-inline', version: statsVersion, build: () => reportStats(run, spent) }),
         v('section', { class: 'row wrap', 'aria-label': '本次报告' },
           v('button', { class: 'btn', disabled: exporting, onClick: this.export }, v(Glyph, { name: 'globe' }), '下载 HTML 报告'),
-          errorPack && v('a', { class: 'btn', href: errorPack, download: '' }, v(Glyph, { name: 'folder' }), '下载错误包 ZIP'))));
+          errorPack && v('a', { class: 'btn', href: errorPack, download: '' }, v(Glyph, { name: 'folder' }), '下载错误包 ZIP'),
+          v(NativeRegion, { class: 'native-inline', version: run.project_id || '', build: () => coverageReportControls(run.project_id) }))));
   }
 }
 
@@ -604,6 +629,7 @@ function resultHeading(row) {
   h('span', { class: 'grow' }, h('span', { class: 'title' }, row.case_title),
     h('span', { class: 'sub' }, `　${row.case_id}`),
     row.prerequisite ? h('span', { class: 'tag accent', style: 'margin-left:8px' }, '前置') : null,
+    (row.detail?.failed_first_priority || row.failed_first) ? h('span', { class: 'tag accent', style: 'margin-left:6px' }, '失败优先') : null,
     row.detail.reused ? h('span', { class: 'tag', style: 'margin-left:6px' }, '复用登录态') : null,
     row.detail.relogin ? h('span', { class: 'tag', style: 'margin-left:6px' }, '已自动重新登录') : null,
     row.detail.fallbacks ? h('span', { class: 'tag', style: 'margin-left:6px', title: '首选定位没有匹配，用了备选定位' }, '定位已降级') : null,
@@ -671,11 +697,11 @@ function uiAttemptSections(run, row, eager = false) {
     return h('section', { class: 'stack', 'aria-label': label, dataset: number ? { attempt: number } : {} },
       h('b', {}, label), contents);
   }
-  attempts.forEach((entry, index) => {
-    if (!entry.ui || entry.kind === 'postcondition') return;
+  for (const [index, entry] of attempts.entries()) {
+    if (!entry.ui || entry.kind === 'postcondition') continue;
     for (const name of entry.ui.screenshots || []) attributed.add(name);
     sections.push(section(`第 ${index + 1} 次`, entry.ui, index + 1));
-  });
+  }
   // Older or incomplete receipts may only have case-level facts. Their attempt is unknown.
   const summary = { screenshots: (detail.screenshots || []).filter((name) => !attributed.has(name)) };
   if (captures.some((entry) => entry.kind !== 'login_probe' && !entry.ui?.steps)) {
@@ -799,9 +825,9 @@ export { setRunScreenshotResolver };
 
 function appendScreenshots(parts, d, run, row, attemptLabel = '', eager = false) {
   const shots = d.screenshots || [];
-  shots.forEach((name, index) => {
+  for (const [index, name] of shots.entries()) {
     const url = resolveRunScreenshot(run, row, name);
-    if (!url) return;
+    if (!url) continue;
     const isPrimary = eager && index === 0;
     const check = attemptLabel && d.assertions?.find((entry) => entry.passed === false && entry.screenshot === name);
     const caption = (attemptLabel ? attemptLabel + ' · ' : '') + (check ? `断言「${check.name}」失败时的截图` : '结束时的页面截图');
@@ -809,13 +835,13 @@ function appendScreenshots(parts, d, run, row, attemptLabel = '', eager = false)
       h('img', { src: url, alt: `${row.case_title} ${caption}`, loading: isPrimary ? 'eager' : 'lazy', decoding: 'async',
         fetchpriority: isPrimary ? 'high' : undefined }),
       h('span', { class: 'sub' }, icon('image'), caption + '（密码输入框已遮盖）')));
-  });
+  }
 }
 
 function show(value) {
   if (value === true) return '是';
   if (value === false) return '否';
-  if (value == null) return '—';
+  if (value === null || value === undefined) return '—';
   const text = typeof value === 'object' ? JSON.stringify(value) : String(value);
   return text.length > 160 ? h('details', { class: 'more' }, h('summary', {}, text.slice(0, 160) + '…'), h('pre', { class: 'code' }, text)) : text;
 }

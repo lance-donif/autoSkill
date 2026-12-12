@@ -15,8 +15,50 @@ const DEFINITIONS = {
   failed: '已开始执行后步骤、断言或结果校验失败的用例条次。',
   trend: '每个时间段内的用例执行条次，按结果堆叠。范围不超过一天时按小时，否则按天。',
 };
+const LIFECYCLE_PHASES = {
+  discover: ['running', '探索盘点'],
+  inventory: ['running', '功能清单'],
+  design: ['running', '场景设计'],
+  execute: ['running', '执行回归'],
+  verify: ['blocked', '候选验真'],
+  regress: ['running', '失败优先回归'],
+  settled: ['pass', '已结案'],
+  idle: ['idle', '待启动'],
+};
+const COMPACT_METRICS = [
+  { key: 'feature_design', aliases: ['feature_design_coverage', 'feature_design', 'feature_coverage'], label: '功能设计' },
+  { key: 'scenario_design', aliases: ['scenario_design_coverage', 'scenario_design', 'scenario_coverage'], label: '场景设计' },
+  { key: 'boundary', aliases: ['boundary_coverage', 'boundary_value_coverage', 'boundary'], label: '边界值' },
+  { key: 'equivalence', aliases: ['equivalence_coverage', 'equivalence_class_coverage', 'equivalence'], label: '等价类' },
+  { key: 'execution', aliases: ['execution_coverage', 'execution'], label: '执行' },
+  { key: 'assertion', aliases: ['assertion_coverage', 'assertion'], label: '断言' },
+  { key: 'automation', aliases: ['automation_coverage', 'automation'], label: '自动化' },
+  { key: 'requirement', aliases: ['requirement_coverage', 'requirement'], label: '需求' },
+];
 let showTable = false;
 let currentOnly = false;
+
+function normalizeRatio(raw) {
+  if (typeof raw !== 'number' || Number.isNaN(raw)) return null;
+  return raw > 1 ? raw / 100 : raw;
+}
+
+function readCompactMetric(matrix, aliases) {
+  const bag = matrix?.metrics || matrix?.coverage || matrix || {};
+  for (const name of aliases) {
+    const entry = bag[name];
+    if (entry === undefined || entry === null) continue;
+    if (typeof entry === 'number') return normalizeRatio(entry);
+    if (typeof entry === 'object') {
+      const rate = normalizeRatio(entry.ratio ?? entry.rate ?? entry.percent ?? entry.value);
+      if (rate !== null) return rate;
+      if (typeof entry.covered === 'number' && typeof entry.total === 'number' && entry.total > 0) {
+        return entry.covered / entry.total;
+      }
+    }
+  }
+  return null;
+}
 
 function Empty({ glyph, title, actions }) {
   return h('div', { class: 'empty' }, h('div', { class: 'art' }, h(Glyph, { name: glyph })),
@@ -42,27 +84,55 @@ export async function readView() {
   const current = currentOnly;
   const query = scopeQuery();
   const data = await api('/dashboard' + scopeQuery({ current, limit: 6 }));
-  return { ...data, selection, current, query };
+  const coverageProjectId = selection.projects[0] || state.projects[0]?.id || state.allProjects[0]?.id || '';
+  let coverage = data.summary?.coverage_metrics || data.coverage || null;
+  if (!coverage && coverageProjectId) {
+    coverage = await api(`/projects/${encodeURIComponent(coverageProjectId)}/coverage/matrix`).catch(() => null);
+  }
+  return { ...data, selection, current, query, coverage, coverageProjectId };
 }
 
-export function View({ summary, failures, recent, selection, current, query }) {
+export function View({ summary, failures, recent, selection, current, query, coverage, coverageProjectId }) {
   const { results, cases, runs } = summary;
   const center = (state.status?.role ?? document.documentElement.dataset.role) === 'center';
+  const phase = summary.lifecycle_phase || summary.phase || coverage?.lifecycle_phase || null;
   if (isDefaultScope(selection) && !cases.total && !runs.total && !results.executions) {
-    return [h(PageHead), h('div', { class: 'card' }, h(Empty, {
+    return [h(PageHead, { phase }), h('div', { class: 'card' }, h(Empty, {
       glyph: 'spark', title: '暂无测试记录',
     }))];
   }
   const hasRecent = recent.items.length > 0;
   return [
-    h(PageHead),
+    h(PageHead, { phase }),
     summaryKpis(results, cases, runs.latest_batch, selection),
+    h(CoverageSummaryCard, { coverage, projectId: coverageProjectId }),
     h('div', { class: 'dash-grid' + (center ? '' : ' full') },
       h(TrendCard, { trend: summary.trend, selection, hasRuns: results.executions > 0 }),
       center && h(TasksCard, { tasks: summary.tasks })),
     h('div', { class: 'dash-grid' + (hasRecent ? ' even' : ''), style: hasRecent ? undefined : 'grid-template-columns:minmax(0, 1fr)' },
       h(FailuresCard, { key: query, failures, current }), hasRecent && h(RecentCard, { recent })),
   ];
+}
+
+function CoverageSummaryCard({ coverage, projectId }) {
+  const target = href('coverage', projectId ? { project: projectId } : {});
+  const summary = coverage?.summary || coverage?.execution_summary || coverage || {};
+  const blocked = summary.blocked ?? summary.blocked_count ?? 0;
+  const unverified = summary.unverified ?? summary.unverified_count ?? 0;
+  const unknownScope = summary.unknown_scope ?? summary.unknown_scope_count ?? 0;
+  return h('section', { class: 'card', style: 'margin-top:16px', 'aria-label': '8 项覆盖率摘要' },
+    h('div', { class: 'card-head' },
+      h('div', { class: 'grow row wrap', style: 'gap:8px;align-items:center' },
+        h('h2', null, '覆盖率矩阵摘要'),
+        coverage && h('span', { class: 'status blocked' }, `受阻 ${fmtNumber(blocked)}`),
+        coverage && h('span', { class: 'status idle' }, `待验真 ${fmtNumber(unverified)}`),
+        coverage && h('span', { class: 'tag action' }, `未知范围 ${fmtNumber(unknownScope)}`)),
+      h('a', { class: 'card-link', href: target }, '查看完整矩阵', h(Glyph, { name: 'right' }))),
+    h('div', { class: 'card-body' },
+      h('div', { class: 'stats', style: 'margin-top:0;gap:18px' },
+        COMPACT_METRICS.map((item) => h('div', { key: item.key, class: 'stat' },
+          h('span', { class: 'stat-value', style: 'font-size:var(--t-lg)' }, fmtPercent(readCompactMetric(coverage, item.aliases))),
+          h('span', { class: 'stat-label' }, item.label))))));
 }
 
 class TrendCard extends Component {
@@ -107,8 +177,13 @@ function summaryKpis(r, c, batch, s) {
       to: href('runs', { view: 'results', status: 'Fail' }) }));
 }
 
-function PageHead() {
-  return h('div', { class: 'page-head' }, h('h1', {}, '总览'));
+function PageHead({ phase }) {
+  const key = phase ? String(phase).toLowerCase() : '';
+  const [cls, label] = LIFECYCLE_PHASES[key] || (phase ? ['idle', String(phase)] : [null, null]);
+  return h('div', { class: 'page-head' },
+    h('div', { class: 'page-heading' },
+      h('h1', {}, '总览'),
+      label && h('span', { class: 'status ' + cls, title: '当前测试生命周期阶段' }, h(Glyph, { name: 'spark' }), `阶段：${label}`)));
 }
 
 function TasksCard({ tasks }) {

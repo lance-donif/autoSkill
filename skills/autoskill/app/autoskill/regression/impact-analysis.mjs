@@ -1,0 +1,215 @@
+// Incremental impact analysis across changed files, routes, features, services, and dependency graphs.
+import { transitiveImpact } from '../dependency-graph.mjs';
+
+function cleanToken(value) {
+  return String(value ?? '').trim();
+}
+
+function normalizePath(value) {
+  const raw = cleanToken(value).replaceAll('\\', '/');
+  if (!raw) return '';
+  const withoutOrigin = raw.replace(/^https?:\/\/[^/]+/i, '');
+  const withoutQuery = withoutOrigin.split(/[?#]/, 1)[0];
+  const trimmed = withoutQuery.replace(/\/+$/, '');
+  return trimmed || '/';
+}
+
+function normalizeList(values, transform = cleanToken) {
+  const items = Array.isArray(values) || values instanceof Set ? [...values] : (values ? [values] : []);
+  const seen = new Set();
+  for (const item of items) {
+    const token = transform(item);
+    if (token) seen.add(token);
+  }
+  return [...seen].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+function normalizeChanges(input = {}) {
+  const src = input?.changes && typeof input.changes === 'object' ? input.changes : input;
+  return {
+    files: normalizeList(src?.files ?? input?.changedFiles ?? [], (v) => cleanToken(v).replaceAll('\\', '/').replace(/^\.\//, '')),
+    routes: normalizeList(src?.routes ?? input?.changedRoutes ?? [], normalizePath),
+    features: normalizeList(src?.features ?? input?.changedFeatures ?? []),
+    services: normalizeList(src?.services ?? input?.changedServices ?? []),
+    modules: normalizeList(src?.modules ?? input?.changedModules ?? []),
+    apis: normalizeList(src?.apis ?? input?.changedApis ?? [], normalizePath),
+  };
+}
+
+function extractGraphNodes(graph) {
+  if (Array.isArray(graph)) return graph.filter((item) => item && typeof item === 'object');
+  if (Array.isArray(graph?.nodes)) return graph.nodes.filter((item) => item && typeof item === 'object');
+  return [];
+}
+
+function nodeIdOf(node) {
+  return cleanToken(node?.id ?? node?.case_id ?? node?.node_id ?? node?.feature_id ?? node?.name);
+}
+
+function collectNodeTokens(node, keys, transform = cleanToken) {
+  const values = [];
+  for (const key of keys) {
+    const raw = node?.[key];
+    if (Array.isArray(raw)) {
+      for (const item of raw) values.push(item);
+    } else if (raw !== undefined && raw !== null) {
+      values.push(raw);
+    }
+  }
+  return normalizeList(values, transform);
+}
+
+function fileMatches(changedFile, candidateFile) {
+  const a = changedFile.toLowerCase();
+  const b = candidateFile.toLowerCase();
+  if (!a || !b) return false;
+  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`) || a.endsWith(`/${b}`) || b.endsWith(`/${a}`);
+}
+
+function routeMatches(changedRoute, candidateRoute) {
+  const a = changedRoute.toLowerCase();
+  const b = candidateRoute.toLowerCase();
+  if (!a || !b) return false;
+  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+function matchNodeAgainstChanges(node, changes) {
+  const reasons = [];
+  const id = nodeIdOf(node);
+  const lowerFeatures = new Set([...changes.features, ...changes.modules].map((v) => v.toLowerCase()));
+  const nodeFeatures = collectNodeTokens(node, ['id', 'name', 'feature', 'features', 'module', 'modules', 'page_role']);
+  for (const token of nodeFeatures) {
+    if (lowerFeatures.has(token.toLowerCase())) {
+      reasons.push(`feature:${token}`);
+    }
+  }
+
+  const lowerServices = new Set(changes.services.map((v) => v.toLowerCase()));
+  const nodeServices = collectNodeTokens(node, ['service', 'services']);
+  for (const svc of nodeServices) {
+    if (lowerServices.has(svc.toLowerCase())) {
+      reasons.push(`service:${svc}`);
+    }
+  }
+
+  const nodeRoutes = collectNodeTokens(node, ['route', 'routes', 'url', 'start_url'], normalizePath);
+  for (const changedRoute of changes.routes) {
+    if (nodeRoutes.some((candidate) => routeMatches(changedRoute, candidate))) {
+      reasons.push(`route:${changedRoute}`);
+    }
+  }
+
+  const nodeApis = collectNodeTokens(node, ['api', 'apis', 'endpoint', 'endpoints'], normalizePath);
+  for (const changedApi of changes.apis) {
+    if (nodeApis.some((candidate) => routeMatches(changedApi, candidate))) {
+      reasons.push(`api:${changedApi}`);
+    }
+  }
+
+  const nodeFiles = collectNodeTokens(node, ['file', 'files', 'paths', 'source_files'], (v) => cleanToken(v).replaceAll('\\', '/').replace(/^\.\//, ''));
+  for (const changedFile of changes.files) {
+    if (nodeFiles.some((candidate) => fileMatches(changedFile, candidate))) {
+      reasons.push(`file:${changedFile}`);
+    }
+  }
+
+  if (id && lowerFeatures.has(id.toLowerCase()) && reasons.length === 0) {
+    reasons.push(`node:${id}`);
+  }
+  return [...new Set(reasons)];
+}
+
+function applyFeatureMap(changes, featureMap, directNodeReasons) {
+  if (!featureMap || typeof featureMap !== 'object') return [];
+  const mappedFeatures = new Set();
+  for (const [pattern, target] of Object.entries(featureMap)) {
+    const cleanPattern = cleanToken(pattern).replaceAll('\\', '/');
+    if (!cleanPattern) continue;
+    const hitFile = changes.files.some((file) => fileMatches(file, cleanPattern));
+    const hitRoute = changes.routes.some((route) => routeMatches(route, normalizePath(cleanPattern)));
+    const hitService = changes.services.some((svc) => svc.toLowerCase() === cleanPattern.toLowerCase());
+    if (!hitFile && !hitRoute && !hitService) continue;
+    const targets = Array.isArray(target) ? target : [target];
+    for (const item of targets) {
+      const id = cleanToken(item);
+      if (!id) continue;
+      mappedFeatures.add(id);
+      if (!directNodeReasons.has(id)) directNodeReasons.set(id, []);
+      directNodeReasons.get(id).push(`feature_map:${cleanPattern}`);
+    }
+  }
+  return [...mappedFeatures];
+}
+
+function collectFeatureIdentifiers(nodeIds, nodeById) {
+  const features = new Set();
+  for (const id of nodeIds) {
+    features.add(id);
+    const node = nodeById.get(id);
+    if (!node) continue;
+    const extras = collectNodeTokens(node, ['feature', 'module', 'page_role']);
+    for (const token of extras) features.add(token);
+  }
+  return [...features].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+export function analyzeImpact(input = {}) {
+  const changes = normalizeChanges(input);
+  const graph = input?.graph ?? null;
+  const nodes = extractGraphNodes(graph);
+  const nodeById = new Map();
+  const directReasons = new Map();
+
+  for (const node of nodes) {
+    const id = nodeIdOf(node);
+    if (!id) continue;
+    nodeById.set(id, node);
+    const matched = matchNodeAgainstChanges(node, changes);
+    if (matched.length > 0) {
+      directReasons.set(id, matched);
+    }
+  }
+
+  const mappedFeatures = applyFeatureMap(changes, input?.featureMap, directReasons);
+  const seedIds = [...new Set([
+    ...directReasons.keys(),
+    ...changes.features.filter((f) => nodeById.has(f)),
+    ...changes.modules.filter((m) => nodeById.has(m)),
+    ...mappedFeatures,
+  ])].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  const closure = transitiveImpact(graph ?? nodes, seedIds);
+  const directSet = new Set(closure.seed);
+  const transitiveNodes = [...new Set([...closure.upstream, ...closure.downstream])]
+    .filter((id) => !directSet.has(id))
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  const directFeatures = normalizeList([
+    ...changes.features,
+    ...changes.modules,
+    ...mappedFeatures,
+    ...collectFeatureIdentifiers(closure.seed, nodeById),
+  ]);
+  const directFeatureSet = new Set(directFeatures);
+  const transitiveFeatures = collectFeatureIdentifiers(transitiveNodes, nodeById)
+    .filter((token) => !directFeatureSet.has(token));
+
+  const reasons = {};
+  for (const [id, list] of directReasons.entries()) {
+    reasons[id] = [...new Set(list)];
+  }
+
+  return {
+    changes,
+    direct_nodes: closure.seed,
+    upstream_nodes: closure.upstream,
+    downstream_nodes: closure.downstream,
+    transitive_nodes: transitiveNodes,
+    all_impacted_nodes: closure.all,
+    direct_features: directFeatures,
+    transitive_features: transitiveFeatures,
+    distances: closure.distances,
+    edges: closure.edges,
+    reasons,
+  };
+}

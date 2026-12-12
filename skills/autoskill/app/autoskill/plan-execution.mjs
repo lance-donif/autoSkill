@@ -255,6 +255,8 @@ export function executionSources(rows, { root = workspace() } = {}) {
         case_id: row.id,
         task_id: value.task_id,
         business_row_hash: plan._source_hash(row),
+        ...(value.design_version != null ? { design_version: value.design_version } : {}),
+        ...(value.design_hash ? { plan_design_hash: value.design_hash } : {}),
         ...(row.source ? { upstream: structuredClone(row.source) } : {}),
       };
     }
@@ -263,7 +265,10 @@ export function executionSources(rows, { root = workspace() } = {}) {
 }
 
 export function initialize(projectId, info, items, destination, options = {}) {
-  const { taskId = null, sourceDocHash = null, requirement = null, root = workspace() } = options;
+  const {
+    taskId = null, sourceDocHash = null, requirement = null,
+    designVersion = null, designHash = null, root = workspace(),
+  } = options;
   const tid = taskId || `plan-${randomUUID().replaceAll('-', '')}`;
   const destStr = String(destination);
   const dotIdx = destStr.lastIndexOf('.');
@@ -278,6 +283,8 @@ export function initialize(projectId, info, items, destination, options = {}) {
     session: sessionId() || '',
     requirement: cleanReq,
     content_hash: executionInputs.contentHash(items),
+    design_version: designVersion ?? 1,
+    design_hash: designHash || plan.computeDesignHash(items),
     source_doc_hash: sourceDocHash,
     project: { id: projectId, name: info.name, base_url: info.base_url },
     delivery_excel: _reference(destination, root),
@@ -350,6 +357,8 @@ export function recordMark(planCase, normalizedStatus, note = '', rawStatus = no
     note: String(note || ''),
     row_hash: plan._source_hash(row),
     design_hash: _design_hash(row),
+    design_version: value.design_version ?? null,
+    plan_design_hash: value.design_hash ?? null,
     marked_at: now(),
   };
   _save(value, { root });
@@ -418,8 +427,11 @@ function checkSource(declared, row, shown, root = workspace()) {
   if (declared.design_hash && declared.design_hash !== _design_hash(row)) {
     throw new Error('录制期间功能设计已经变化，未将旧候选绑定到新设计');
   }
-  if ('design_version' in declared && declared.design_version !== shown.design_version) {
+  if ('design_version' in declared && shown.design_version !== undefined && String(declared.design_version) !== String(shown.design_version)) {
     throw new Error('录制期间在线设计版本已经变化，未将旧候选绑定到新版本');
+  }
+  if (declared.plan_design_hash && shown.design_hash && declared.plan_design_hash !== shown.design_hash) {
+    throw new Error('录制期间冻结设计哈希已经变化，未将旧候选绑定到新设计');
   }
   if ((declared.upstream || null) !== (row.source || null)) {
     throw new Error('录制期间设计来源已经变化，未将旧候选绑定为当前设计结果');
@@ -729,6 +741,8 @@ function deliveryView(value, report, root = workspace()) {
     initial_report_id: initialReportId,
     test_report: report,
     task_id: value.task_id,
+    ...(value.design_version != null ? { design_version: value.design_version } : {}),
+    ...(value.design_hash ? { design_hash: value.design_hash } : {}),
     ...(value.requirement ? { requirement: value.requirement } : {}),
   };
 }
@@ -792,6 +806,35 @@ export function previousDeliveries(projectId, session, { root = workspace() } = 
     rows.push({ task_id: value.task_id, title, report });
   }
   return rows.sort((a, b) => String(b.report?.generated_at || '').localeCompare(String(a.report?.generated_at || '')));
+}
+
+export function verifyDesignAlignment(expected = {}, { root = workspace() } = {}) {
+  const value = _read({ root });
+  if (!value) {
+    return {
+      aligned: false,
+      task_id: null,
+      design_version: null,
+      design_hash: null,
+      reasons: ['当前会话没有已冻结的设计执行绑定'],
+    };
+  }
+  const reasons = [];
+  const expectedVersion = expected.design_version ?? expected.designVersion ?? null;
+  const expectedHash = String(expected.design_hash ?? expected.designHash ?? '').trim();
+  if (expectedVersion !== null && expectedVersion !== undefined && String(value.design_version ?? '') !== String(expectedVersion)) {
+    reasons.push(`冻结设计版本不一致：期望 ${expectedVersion}，实际 ${value.design_version ?? '无'}`);
+  }
+  if (expectedHash && String(value.design_hash ?? '') !== expectedHash) {
+    reasons.push(`冻结设计哈希不一致：期望 ${expectedHash}，实际 ${value.design_hash ?? '无'}`);
+  }
+  return {
+    aligned: reasons.length === 0,
+    task_id: value.task_id,
+    design_version: value.design_version ?? null,
+    design_hash: value.design_hash ?? null,
+    reasons,
+  };
 }
 
 export const for_run = forRun;
