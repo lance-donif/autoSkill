@@ -1,23 +1,30 @@
-// Parallel LPT-sharded Node 24 test runner sharing warm V8 module caches per shard.
-import { spawn, spawnSync } from 'node:child_process';
+// Parallel LPT-sharded Node 24 runner over Tear's official layers (unit / pbt / mbt).
+import { spawn } from 'node:child_process';
 import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism, tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-
-export const LIVE_BROWSER_TESTS = new Set([
-]);
+export const LAYERS = Object.freeze(['unit', 'pbt', 'mbt']);
 
 const WEIGHTS = {
-  'shop-demo.test.mjs': 45,
-  'task-workbook.test.mjs': 28,
-  'scheduler-jobs.test.mjs': 28,
-  'code-review.test.mjs': 22,
-  'critic-shard2-regressions.test.mjs': 21,
-  'blind-fixes-regressions.test.mjs': 17,
+  'mbt': 25,
+  'pbt': 15,
+  'unit': 8,
 };
+
+function layerOf(relPath) {
+  const parts = relPath.replaceAll('\\', '/').split('/');
+  return parts[0] === 'tests' && LAYERS.includes(parts[1]) ? parts[1] : 'unit';
+}
+
+function weightOf(relPath) {
+  const base = basename(relPath);
+  if (base.endsWith('.mbt.test.mjs')) return WEIGHTS.mbt;
+  if (base.endsWith('.prop.test.mjs')) return WEIGHTS.pbt;
+  return WEIGHTS[layerOf(relPath)] ?? 8;
+}
 
 function ensureExecTmpBase() {
   const base = tmpdir();
@@ -36,16 +43,30 @@ function ensureExecTmpBase() {
   }
 }
 
+export function discoverTests(selectedLayers = LAYERS) {
+  const out = [];
+  for (const layer of selectedLayers) {
+    const folder = join(ROOT, 'tests', layer);
+    if (!existsSync(folder)) continue;
+    for (const entry of readdirSync(folder, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.isFile() && entry.name.endsWith('.test.mjs')) {
+        out.push(relative(ROOT, join(folder, entry.name)).replaceAll('\\', '/'));
+      }
+    }
+  }
+  return out;
+}
+
 export function buildShards(files, shardCount) {
   const ranked = [...files].sort((a, b) => {
-    const diff = (WEIGHTS[basename(b)] ?? 5) - (WEIGHTS[basename(a)] ?? 5);
+    const diff = weightOf(b) - weightOf(a);
     return diff !== 0 ? diff : a.localeCompare(b);
   });
   const buckets = Array.from({ length: shardCount }, () => ({ load: 0, files: [] }));
   for (const file of ranked) {
     buckets.sort((a, b) => a.load - b.load);
     buckets[0].files.push(file);
-    buckets[0].load += WEIGHTS[basename(file)] ?? 5;
+    buckets[0].load += weightOf(file);
   }
   return buckets.map((b) => b.files).filter((list) => list.length > 0);
 }
@@ -53,10 +74,16 @@ export function buildShards(files, shardCount) {
 function runShard(files, shardTmp, idx) {
   return new Promise((resolveDone) => {
     mkdirSync(shardTmp, { recursive: true });
-    const env = { ...process.env, TMPDIR: shardTmp, TEMP: shardTmp, TMP: shardTmp };
+    const env = {
+      ...process.env,
+      TMPDIR: shardTmp,
+      TEMP: shardTmp,
+      TMP: shardTmp,
+      PBT_FAILURE_DIR: 'none',
+    };
     const child = spawn(
       process.execPath,
-      ['--test', '--test-isolation=none', '--test-concurrency=1', ...files],
+      ['--test', '--test-concurrency=1', ...files],
       { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
     );
     const out = [];
@@ -75,77 +102,40 @@ function runShard(files, shardTmp, idx) {
       clearTimeout(timer);
       const stdout = Buffer.concat(out).toString('utf8');
       const stderr = Buffer.concat(err).toString('utf8');
-      const hasTestSummary = /ℹ tests [1-9]\d*/.test(stdout);
-      const badExit = code !== 0 || Boolean(signal) || !hasTestSummary;
+      const hasSummary = /(?:ℹ|#)\s*tests\s+[1-9]\d*/.test(stdout);
+      const badExit = code !== 0 || Boolean(signal) || !hasSummary;
       resolveDone({ code: badExit ? (code || 1) : 0, signal, files, idx, stdout, stderr });
     });
   });
 }
 
-const HOST_SUITES = [
-  'tests/plugin.test.mjs',
-  'tests/host-adapter.test.mjs',
-  'tests/host-backend.test.mjs',
-  'tests/host-commands.test.mjs',
-  'tests/host-state-summary.test.mjs',
-  'tests/dsh-sdk-tools.test.mjs',
-  'tests/dsh-session-context.test.mjs',
-];
-
-function classifyChangedFile(file) {
-  if (file.startsWith('tests/') && file.endsWith('.test.mjs')) return [file];
-  if (file.startsWith('plugin/')) return HOST_SUITES;
-  if (file.endsWith('/host-context.mjs') || file.endsWith('/host-bindings.mjs')) {
-    return [...HOST_SUITES, 'tests/cases-folders-context.test.mjs', 'tests/task-state-reports.test.mjs'];
+function parseSelection(argv) {
+  const layers = [];
+  const explicit = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--layer') {
+      const target = argv[++i];
+      if (!LAYERS.includes(target)) throw new Error(`Unknown Tear layer: ${String(target)}`);
+      layers.push(target);
+    } else if (arg === '--fast' || arg === '--changed') {
+      // Fast/changed flags run the full deterministic Tear layers without external browser deps.
+    } else if (!arg.startsWith('-')) {
+      explicit.push(arg);
+    }
   }
-  if (file.startsWith('scripts/')) {
-    return ['tests/code-review.test.mjs', 'tests/archive-packaging.test.mjs', 'tests/dynamic-workflow.test.mjs'];
-  }
-  if (file === 'package.json' || file === 'biome.json') {
-    return ['tests/code-review.test.mjs', 'tests/archive-packaging.test.mjs'];
-  }
-  if (file.includes('references/test-cases/')) {
-    return ['tests/plugin.test.mjs', 'tests/case-skill-validator.test.mjs', 'tests/task-workbook.test.mjs'];
-  }
-  if (file.endsWith('.md') || file.endsWith('source.json')) return ['tests/plugin.test.mjs'];
-  return null;
-}
-
-function mapChangedToTests(fast) {
-  const git = spawnSync('git', ['status', '--porcelain'], { cwd: ROOT, encoding: 'utf8', windowsHide: true });
-  if (git.status !== 0) return null;
-  const changed = git.stdout
-    .split(/\r?\n/)
-    .flatMap((l) => l.slice(3).trim().split(' -> '))
-    .map((item) => item.replace(/^"|"$/g, '').trim())
-    .filter(Boolean);
-  const picked = new Set(['tests/conventions.test.mjs']);
-  for (const file of changed) {
-    const mapped = classifyChangedFile(file);
-    if (!mapped) return null;
-    for (const item of mapped) picked.add(item);
-  }
-  return [...picked].filter((f) => existsSync(join(ROOT, f)) && (!fast || !LIVE_BROWSER_TESTS.has(basename(f)))).sort();
-}
-
-function selectFiles(argv) {
-  const fast = argv.includes('--fast');
-  const explicit = argv.filter((arg) => !arg.startsWith('-'));
-  if (explicit.length > 0) return fast ? explicit.filter((f) => !LIVE_BROWSER_TESTS.has(basename(f))) : explicit;
-  if (argv.includes('--changed')) {
-    const mapped = mapChangedToTests(fast);
-    if (mapped) return mapped;
-  }
-  return readdirSync(join(ROOT, 'tests'))
-    .filter((f) => f.endsWith('.test.mjs') && (!fast || !LIVE_BROWSER_TESTS.has(f)))
-    .sort()
-    .map((f) => join('tests', f));
+  if (explicit.length > 0) return explicit;
+  return discoverTests(layers.length > 0 ? layers : LAYERS);
 }
 
 export async function main(argv = process.argv.slice(2)) {
   const t0 = performance.now();
-  const files = selectFiles(argv);
-  const workers = Math.min(files.length, Math.max(4, availableParallelism() * 2), 8);
+  const files = parseSelection(argv);
+  if (files.length === 0) {
+    process.stderr.write('No test files matched selection.\n');
+    return 1;
+  }
+  const workers = Math.min(files.length, Math.max(2, availableParallelism()), 8);
   const shards = buildShards(files, workers);
   const tmpDir = ensureExecTmpBase();
   try {

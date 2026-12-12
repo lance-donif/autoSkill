@@ -68,33 +68,35 @@ function fileTree(items) {
     const leaf = parts.pop();
     let branch = root;
     for (const name of parts) {
-      if (!branch.has(name)) branch.set(name, { children: new Map() });
-      branch = branch.get(name).children;
+      if (!branch.has(name)) branch.set(name, { children: new Map(), ids: new Set() });
+      const node = branch.get(name);
+      node.ids.add(item.id);
+      branch = node.children;
     }
     branch.set(leaf, { item });
   }
   return root;
 }
 
-function FileTree({ tree, active, disabled, filtering, onSelect }) {
-  return h('ul', null, [...tree].map(([name, { children, item }]) => h('li', { key: name },
+function FileTree({ tree, activeId, disabled, filtering, onSelect }) {
+  return h('ul', null, [...tree].map(([name, { children, ids, item }]) => h('li', { key: item ? item.id : name },
     children
-      ? h('details', { open: name.toLowerCase() !== 'raw' || filtering || active?.toLowerCase().startsWith('raw/') },
-        h('summary', null, folderLabel(name)), h(FileTree, { tree: children, active, disabled, filtering, onSelect }))
+      ? h('details', { open: name.toLowerCase() !== 'raw' || filtering || ids?.has(activeId) },
+        h('summary', null, folderLabel(name)), h(FileTree, { tree: children, activeId, disabled, filtering, onSelect }))
       : h('button', {
-        type: 'button', disabled, 'aria-current': item.name === active ? 'true' : undefined,
+        type: 'button', disabled, 'aria-current': item.id === activeId ? 'true' : undefined,
         title: displayTitle(item), onClick: () => onSelect(item),
       }, displayTitle(item)))));
 }
 
-function relatedFile(source, target, items) {
+function relatedFile(source, target, byName) {
   try {
     const root = 'https://knowledge.invalid/';
     const from = root + source.split('/').map(encodeURIComponent).join('/');
     const url = new URL(target, from);
     if (url.origin !== new URL(root).origin || target.startsWith('#')) return null;
-    const name = decodeURIComponent(url.pathname.slice(1));
-    return items.find((item) => item.name === name);
+    const resolvedPath = decodeURIComponent(url.pathname.slice(1));
+    return byName.get(resolvedPath) ?? null;
   } catch {
     return null;
   }
@@ -125,10 +127,10 @@ parser.renderer.rules.heading_close = nestedHeading;
 parser.renderer.rules.image = (tokens, index) => parser.utils.escapeHtml(tokens[index].content);
 parser.renderer.rules.link_open = (tokens, index, options, environment, renderer) => {
   const token = tokens[index];
-  const item = relatedFile(environment.source, token.attrGet('href'), environment.items);
+  const item = relatedFile(environment.source, token.attrGet('href'), environment.byName);
   if (item) {
-    token.attrSet('data-knowledge-file', item.name);
-    token.attrSet('href', href('project-materials', { project: environment.project, file: item.name }));
+    token.attrSet('data-knowledge-id', item.id);
+    token.attrSet('href', href('project-materials', { project: environment.project, file_id: item.id }));
   }
   return renderer.renderToken(tokens, index, options);
 };
@@ -141,14 +143,16 @@ class FilePreview extends Component {
   render({ item, text, items, project, onSelect }) {
     if (!item.text) return null;
     if (!markdown(item.name)) return h('pre', { class: 'knowledge-preview' }, text);
+    const byId = new Map(items.map((entry) => [entry.id, entry]));
+    const byName = new Map(items.map((entry) => [entry.name, entry]));
     const body = stripLeadingHeading(text);
-    const html = parser.render(body, { source: item.name, project, items, ids: new Set() });
+    const html = parser.render(body, { source: item.name, project, byName, ids: new Set() });
     const onClick = (event) => {
       const link = event.target.closest('a');
       if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-      if (link.dataset.knowledgeFile) {
+      if (link.dataset.knowledgeId) {
         event.preventDefault();
-        onSelect(items.find((file) => file.name === link.dataset.knowledgeFile));
+        onSelect(byId.get(link.dataset.knowledgeId));
         return;
       }
       const fragment = link.getAttribute('href');
@@ -157,7 +161,6 @@ class FilePreview extends Component {
         const slug = decodeURIComponent(fragment.slice(1));
         const heading = document.getElementById('knowledge-' + slug);
         if (event.currentTarget.contains(heading)) heading.scrollIntoView({ block: 'start' });
-        return;
       }
     };
     return h('div', { class: 'knowledge-preview', onClick, dangerouslySetInnerHTML: { __html: html } });
@@ -178,8 +181,8 @@ function FileEditor({ item, text, busy, error, onSave, onCancel, onDirty }) {
       h('button', { type: 'button', class: 'btn', disabled: busy, onClick: onCancel }, '取消')));
 }
 
-function preferredFile(items, preferred) {
-  return items.find((item) => item.name === preferred)
+function preferredFile(items, preferredId) {
+  return (preferredId ? items.find((item) => item.id === preferredId) : null)
     ?? items.find((item) => item.name === 'index.md')
     ?? items[0];
 }
@@ -189,7 +192,7 @@ export class KnowledgePanel extends Component {
     super(props);
     const items = props.data.items.filter((item) => item.category === 'knowledge');
     this.state = {
-      items, item: preferredFile(items, props.initialFile), document: null, editing: '', dirty: false,
+      items, item: preferredFile(items, props.initialFileId), document: null, editing: '', dirty: false,
       query: '', matches: null, searchError: '', error: '', busy: false,
     };
     this.endpoint = '/project-materials/' + encodeURIComponent(props.data.project.id) + '/knowledge';
@@ -212,8 +215,8 @@ export class KnowledgePanel extends Component {
   componentDidUpdate(previous) {
     if (previous.data === this.props.data || this.state.editing) return;
     const items = this.props.data.items.filter((item) => item.category === 'knowledge');
-    const item = preferredFile(items, this.state.item?.name);
-    const changed = item?.name !== this.state.item?.name || item?.sha256 !== this.state.item?.sha256;
+    const item = preferredFile(items, this.state.item?.id);
+    const changed = item?.id !== this.state.item?.id || item?.sha256 !== this.state.item?.sha256;
     this.setState(changed ? { items, item, document: null } : { items, item });
     if (changed) void this.read(item);
     if (this.state.query) this.search(this.state.query);
@@ -231,7 +234,7 @@ export class KnowledgePanel extends Component {
   mayDiscard = () => !this.state.dirty || window.confirm('放弃未保存的修改？');
 
   select = (item) => {
-    if (!item || (!this.state.editing && item.name === this.state.item?.name) || !this.mayDiscard()) return;
+    if (!item || (!this.state.editing && item.id === this.state.item?.id) || !this.mayDiscard()) return;
     this.setState({ item, document: null, editing: '', dirty: false, error: '' });
     void this.read(item);
   };
@@ -243,11 +246,11 @@ export class KnowledgePanel extends Component {
 
   read = async (item) => {
     this.readRequest?.abort();
-    if (!item?.text) return;
+    if (!item?.text || !item?.id) return;
     const request = new AbortController();
     this.readRequest = request;
     try {
-      const document = await api(this.endpoint + '?file=' + encodeURIComponent(item.name) + '&all=1', { signal: request.signal });
+      const document = await api(this.endpoint + '/' + encodeURIComponent(item.id) + '?all=1', { signal: request.signal });
       if (!request.signal.aborted) this.setState({ document });
     } catch (error) {
       if (!request.signal.aborted) this.setState({ error: error.message });
@@ -266,7 +269,7 @@ export class KnowledgePanel extends Component {
     this.searchTimer = setTimeout(async () => {
       try {
         const result = await api('/projects/' + project + '/knowledge-search?q=' + encodeURIComponent(term), { signal: search.signal });
-        if (!search.signal.aborted) this.setState({ matches: new Set(result.matches.map((item) => item.path)) });
+        if (!search.signal.aborted) this.setState({ matches: new Set(result.matches.map((item) => item.id)) });
       } catch (error) {
         if (!search.signal.aborted) this.setState({ searchError: error.message });
       }
@@ -282,16 +285,25 @@ export class KnowledgePanel extends Component {
       return;
     }
     const content = String(form.get('content'));
-    const previous = this.state.editing === 'edit' ? this.state.document.content_revision : null;
+    const isEdit = this.state.editing === 'edit';
+    const previous = isEdit ? this.state.document.content_revision : null;
     this.setState({ busy: true, error: '' });
     try {
       const identity = this.props.data.workspace_identity;
       const query = identity ? '?' + new URLSearchParams({ expected_workspace: identity }) : '';
-      const item = await api(this.endpoint + query, { method: 'PUT', body: { file, content, expected_hash: previous } });
+      const item = isEdit
+        ? await api(this.endpoint + '/' + encodeURIComponent(this.state.item.id) + query, {
+          method: 'PUT',
+          body: { content, expected_hash: previous },
+        })
+        : await api(this.endpoint + query, {
+          method: 'POST',
+          body: { name: file, content },
+        });
       if (this.closed) return;
       this.setState(({ items }) => ({
-        items: [...items.filter((entry) => entry.name !== item.name), item], item, editing: '', dirty: false,
-        document: { content, content_revision: item.sha256 },
+        items: [...items.filter((entry) => entry.id !== item.id), item], item, editing: '', dirty: false,
+        document: { id: item.id, file: 'knowledge/' + item.name, content, content_revision: item.sha256 },
       }));
       this.search(this.state.query);
       toast('知识已保存');
@@ -309,9 +321,13 @@ export class KnowledgePanel extends Component {
     if (!agreed || this.closed) return;
     this.setState({ busy: true, error: '' });
     try {
-      await deleteSelection(this.endpoint, [data], { body: { file: item.name, expected_hash: expectedHash } });
+      await deleteSelection(
+        this.endpoint + '/' + encodeURIComponent(item.id),
+        [data],
+        { body: { expected_hash: expectedHash } },
+      );
       if (this.closed) return;
-      const items = this.state.items.filter((entry) => entry.name !== item.name);
+      const items = this.state.items.filter((entry) => entry.id !== item.id);
       this.setState({ items });
       const next = preferredFile(items);
       this.setState({ item: next, document: null });
@@ -336,7 +352,7 @@ export class KnowledgePanel extends Component {
     try {
       const item = await api(this.endpoint + '/raw?' + query, { method: 'POST', body });
       if (this.closed) return;
-      this.setState(({ items }) => ({ items: [...items.filter((entry) => entry.name !== item.name), item] }));
+      this.setState(({ items }) => ({ items: [...items.filter((entry) => entry.id !== item.id), item] }));
       this.select(item);
       toast('资料已上传');
     } catch (error) {
@@ -364,7 +380,7 @@ export class KnowledgePanel extends Component {
   }
 
   render({ data, projects }, { items, item, document, editing, query, matches, searchError, error, busy }) {
-    const visible = matches ? items.filter((entry) => matches.has(entry.name)) : items;
+    const visible = matches ? items.filter((entry) => matches.has(entry.id)) : items;
     const tree = fileTree(visible);
     return [
       h('div', { class: 'page-head knowledge-head' }, h('h1', null, '知识库'),
@@ -389,7 +405,7 @@ export class KnowledgePanel extends Component {
               type: 'button', class: 'btn sm icon', 'aria-label': '新建文档', title: '新建文档',
               disabled: busy || !!editing, onClick: () => this.setState({ editing: 'new', error: '' }),
             }, h(Glyph, { name: 'plus' }))),
-          tree.size ? h(FileTree, { tree, active: item?.name, disabled: busy, filtering: !!matches, onSelect: this.select })
+          tree.size ? h(FileTree, { tree, activeId: item?.id, disabled: busy, filtering: !!matches, onSelect: this.select })
             : matches && h('div', { class: 'empty', role: 'status' },
               h('div', { class: 'art' }, h(Glyph, { name: 'folder' })), h('h3', null, '暂无匹配文档'))),
         h('section', { class: 'card card-body knowledge-reader', 'aria-label': '知识文件' },

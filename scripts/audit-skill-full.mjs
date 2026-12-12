@@ -40,9 +40,9 @@ function checkViewportAndBrowserDefaults() {
   const td = mkdtempSync(join(tmpdir(), 'autoskill-audit-vp-'));
   try {
     process.env.AUTOSKILL_WORKSPACE = td;
-    delete process.env.AUTOSKILL_BROWSER;
-    delete process.env.AUTOSKILL_CHROMIUM;
-    delete process.env.AUTOSKILL_HEADED;
+    Reflect.deleteProperty(process.env, 'AUTOSKILL_BROWSER');
+    Reflect.deleteProperty(process.env, 'AUTOSKILL_CHROMIUM');
+    Reflect.deleteProperty(process.env, 'AUTOSKILL_HEADED');
     assert.equal(browserConfig.browserMode(), 'bundled');
     assert.equal(browserConfig.headed(), true);
     workspaceSettings.saveSettings({ browser: 'system', dashboard: { headed: false } }, td);
@@ -53,7 +53,7 @@ function checkViewportAndBrowserDefaults() {
     assert.equal(browserConfig.headed(), true);
   } finally {
     for (const k of keys) {
-      if (saved[k] === undefined) delete process.env[k];
+      if (saved[k] === undefined) Reflect.deleteProperty(process.env, k);
       else process.env[k] = saved[k];
     }
     rmSync(td, { recursive: true, force: true });
@@ -85,9 +85,9 @@ function checkRealCliPlanAndQaLinkage() {
       return 'project create -> plan write -> config/environment linkage verified';
     });
   } finally {
-    if (oldWs === undefined) delete process.env.AUTOSKILL_WORKSPACE;
+    if (oldWs === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_WORKSPACE');
     else process.env.AUTOSKILL_WORKSPACE = oldWs;
-    if (oldCaseSkill === undefined) delete process.env.AUTOSKILL_CASE_SKILL;
+    if (oldCaseSkill === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_CASE_SKILL');
     else process.env.AUTOSKILL_CASE_SKILL = oldCaseSkill;
     rmSync(td, { recursive: true, force: true });
   }
@@ -140,7 +140,7 @@ function checkDbScaleLatency() {
     assert.ok(qMs < 50, `Indexed SQLite query too slow: ${qMs.toFixed(2)}ms`);
     return `500 results indexed agg+lookup in ${qMs.toFixed(2)} ms`;
   } finally {
-    if (oldWs === undefined) delete process.env.AUTOSKILL_WORKSPACE;
+    if (oldWs === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_WORKSPACE');
     else process.env.AUTOSKILL_WORKSPACE = oldWs;
     rmSync(td, { recursive: true, force: true });
   }
@@ -149,13 +149,13 @@ function checkDbScaleLatency() {
 function checkUnitAndConventionSuites() {
   const done = spawnSync(
     process.execPath,
-    ['--test', join(ROOT, 'tests/conventions.test.mjs')],
+    ['--test', join(ROOT, 'tests/unit/conventions.test.mjs')],
     { cwd: ROOT, encoding: 'utf8', timeout: 60_000, windowsHide: true },
   );
   if (done.status !== 0) {
     throw new Error((done.stderr || done.stdout || `exit ${done.status}`).slice(-1000));
   }
-  const passMatch = /# pass (\d+)/.exec(done.stdout || '');
+  const passMatch = /(?:ℹ|#)\s*pass\s+(\d+)/.exec(done.stdout || '');
   const passed = passMatch ? passMatch[1] : 'ok';
   return `${passed} conventions tests passed`;
 }

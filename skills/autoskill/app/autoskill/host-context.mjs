@@ -60,16 +60,13 @@ export function computeGate({
 }
 
 function queryPublishedCases(connection, projectId) {
-  if (!projectId || !bindings.hasTable(connection, 'case_definitions')) {
+  if (!projectId || !bindings.hasTable(connection, 'cases')) {
     return { publishedCases: 0, activeCaseIds: new Set() };
   }
-  const publishedCases = Number(connection.prepare(
-    "SELECT COUNT(*) AS n FROM case_definitions WHERE project_id = ? AND json_extract(payload, '$.lifecycle') = 'active'",
-  ).get(projectId)?.n ?? 0);
   const rows = connection.prepare(
-    "SELECT case_id FROM case_definitions WHERE project_id = ? AND json_extract(payload, '$.lifecycle') = 'active'",
+    "SELECT case_id FROM cases WHERE project_id = ? AND lifecycle = 'active'",
   ).all(projectId);
-  return { publishedCases, activeCaseIds: new Set(rows.map((row) => row.case_id)) };
+  return { publishedCases: rows.length, activeCaseIds: new Set(rows.map((row) => row.case_id)) };
 }
 
 function findRegisteredPlan(projectId, taskSessionId, root) {

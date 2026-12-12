@@ -54,7 +54,10 @@ const TASK_COLUMNS = {
 };
 const RESULT_COLUMNS = { case_content_hash: "TEXT NOT NULL DEFAULT ''", input_hash: "TEXT NOT NULL DEFAULT ''" };
 const INDICES = [
+  'CREATE INDEX IF NOT EXISTS cases_by_project_lifecycle ON cases(project_id,lifecycle,kind)',
   'CREATE INDEX IF NOT EXISTS runs_by_session ON runs(session_id,created_at,id)',
+  "CREATE INDEX IF NOT EXISTS runs_by_task_status ON runs(task_id,status) WHERE task_id != ''",
+  'CREATE INDEX IF NOT EXISTS runs_by_family_created ON runs(family,created_at DESC,id DESC)',
   "CREATE INDEX IF NOT EXISTS runs_active_status ON runs(status,created_at) WHERE status = 'Queued' OR status = 'Running'",
   'CREATE INDEX IF NOT EXISTS runs_pending_delete ON runs(delete_requested) WHERE delete_requested = 1',
   'CREATE INDEX IF NOT EXISTS tasks_enabled_due ON tasks(next_due) WHERE enabled = 1 AND next_due IS NOT NULL',

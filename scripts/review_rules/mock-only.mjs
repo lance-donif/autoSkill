@@ -1,9 +1,9 @@
-// Enforce AGENTS.md hard rule: zero non-mock URLs/domains, non-loopback IPv4s, or non-mock credentials/emails.
+// Enforce hard rule: zero non-mock URLs/domains, non-loopback IPv4s, or non-mock credentials/emails.
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { openZip } from '../../skills/autoskill/app/autoskill/zip.mjs';
 
-const SKIP_DIRS = new Set(['.git', '.local', '.venv', '__pycache__', 'node_modules', 'workspace']);
+const SKIP_DIRS = new Set(['.git', '.local', '.venv', '__pycache__', 'node_modules', 'workspace', '.tear-failures']);
 const BINARY_EXTS = new Set(['.onnx', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.woff', '.woff2', '.ttf', '.zip', '.tgz', '.gz']);
 const LOCKFILES = new Set(['package-lock.json', '.github/landmines/package-lock.json']);
 
@@ -30,7 +30,7 @@ const BUILD_ASSET_SCRIPTS = new Set([
   'scripts/publish-windows-release.mjs',
   'scripts/record-release-progress.mjs',
   'scripts/record-release-result.mjs',
-  'tests/published-release-smoke.mjs',
+  'scripts/release-smoke.mjs',
 ]);
 
 const BUILD_INFRA_HOSTS = new Set([
@@ -74,7 +74,6 @@ function walkRepo(dir, root, out = []) {
     const full = join(dir, entry.name);
     const rel = relative(root, full).replaceAll('\\', '/');
     if (entry.isDirectory()) {
-      // vendor/ and dsh/ (a local DeepSeek Harness checkout) are git-ignored third-party trees, not repository content.
       if (rel === 'vendor' || rel === 'dsh' || rel.endsWith('/node_modules')) continue;
       walkRepo(full, root, out);
     } else if (entry.isFile()) {
@@ -224,7 +223,7 @@ function checkCredentialLine(rel, lineNo, line, isLockfile, findings) {
   if (tok) {
     findings.push(finding(rel, lineNo, `检测到疑似真实密钥或私钥片段：${tok[0].slice(0, 20)}...`));
   }
-  if (rel !== 'scripts/review_rules/mock-only.mjs' && rel !== 'tests/code-review.test.mjs') {
+  if (rel !== 'scripts/review_rules/mock-only.mjs') {
     const hist = FORBIDDEN_HISTORICAL_RE.exec(line);
     if (hist) {
       findings.push(finding(rel, lineNo, `禁止出现非 Mock 历史账号或密码标识：${hist[0]}`));

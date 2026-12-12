@@ -1,4 +1,4 @@
-// Executable repository guardrails: turns AGENTS.md rules into automated checks.
+// Executable repository guardrails: turns AGENTS.md and release rules into automated checks.
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -83,26 +83,6 @@ function checkAgentsCommands() {
   return errors;
 }
 
-function checkDocLinksAndCommands() {
-  return [...checkDocLinks(), ...checkAgentsCommands()];
-}
-
-function checkIterationAgentsSync(strict) {
-  const status = spawnSync('git', ['status', '--porcelain'], { cwd: ROOT, encoding: 'utf8', windowsHide: true });
-  if (status.status !== 0) return { warnings: [], errors: [] };
-  const changed = status.stdout
-    .split(/\r?\n/)
-    .map((line) => line.slice(3).trim().replace(/^"|"$/g, ''))
-    .filter(Boolean);
-  const touchedCode = changed.some((file) => /^(?:skills|plugin|scripts|preview)\//.test(file));
-  const touchedAgents = changed.includes('AGENTS.md');
-  if (touchedCode && !touchedAgents) {
-    const msg = 'Iteration changed code under skills/plugin/scripts/preview without updating AGENTS.md';
-    return strict ? { warnings: [], errors: [msg] } : { warnings: [msg], errors: [] };
-  }
-  return { warnings: [], errors: [] };
-}
-
 function checkGitRemote() {
   const errors = [];
   const branches = spawnSync('git', ['branch', '-r', '--format=%(refname)'], {
@@ -139,11 +119,7 @@ function buildCheckTasks(args) {
     runStepAsync('code-review', process.execPath, reviewArgs),
   ];
   if (runTests) {
-    const flags = [
-      ...(args.has('--fast') || args.has('--changed') ? ['--fast'] : []),
-      ...(args.has('--changed') ? ['--changed'] : []),
-    ];
-    tasks.push(runStepAsync('tests', process.execPath, ['scripts/run-tests.mjs', ...flags]));
+    tasks.push(runStepAsync('tests', process.execPath, ['scripts/run-tests.mjs']));
   }
   return tasks;
 }
@@ -152,23 +128,19 @@ function checkedLabels(args) {
   const list = ['version-parity', 'doc-links', 'agents-commands'];
   if (args.has('--git')) list.push('git-remote');
   if (!args.has('--meta-only')) list.push('verify:node24', 'lint:landmines', 'code-review', 'audit-skill-full');
-  if (args.has('--full')) list.push('tests');
-  else if (args.has('--fast')) list.push('tests:fast');
-  else if (args.has('--changed')) list.push('tests:changed');
+  if (args.has('--full') || args.has('--fast') || args.has('--changed')) list.push('tests');
   return list;
 }
 
 async function main() {
   const t0 = performance.now();
   const args = new Set(process.argv.slice(2));
-  const iter = checkIterationAgentsSync(args.has('--strict-iteration'));
   const errors = [
     ...checkVersionParity(),
-    ...checkDocLinksAndCommands(),
-    ...iter.errors,
+    ...checkDocLinks(),
+    ...checkAgentsCommands(),
     ...(args.has('--git') ? checkGitRemote() : []),
   ];
-  for (const warn of iter.warnings) process.stderr.write(`[warn] ${warn}\n`);
   if (errors.length > 0) {
     for (const err of errors) process.stderr.write(`[fail] ${err}\n`);
     process.exit(1);

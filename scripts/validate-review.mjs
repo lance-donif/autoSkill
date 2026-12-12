@@ -7,16 +7,19 @@ import { fileURLToPath } from 'node:url';
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const NODE_SUITES = {
-  conventions: ['tests/conventions.test.mjs'],
-  execution: ['tests/core-store.test.mjs', 'tests/ir-node.test.mjs'],
-  knowledge: ['tests/cases-folders-context.test.mjs'],
-  'review-tools': ['tests/code-review.test.mjs'],
-  host: [
-    'tests/plugin.test.mjs',
-    'tests/host-adapter.test.mjs',
-    'tests/host-backend.test.mjs',
-    'tests/host-commands.test.mjs',
-    'tests/host-state-summary.test.mjs',
+  conventions: ['tests/unit/conventions.test.mjs'],
+  unit: [
+    'tests/unit/store-projects.test.mjs',
+    'tests/unit/id-queries-and-materials.test.mjs',
+    'tests/unit/http-plugin.test.mjs',
+  ],
+  pbt: [
+    'tests/pbt/codecs.prop.test.mjs',
+    'tests/pbt/ir-and-schedules.prop.test.mjs',
+  ],
+  mbt: [
+    'tests/mbt/delivery-outbox.mbt.test.mjs',
+    'tests/mbt/knowledge-optimistic-lock.mbt.test.mjs',
   ],
 };
 export const SUITES = ['lint', 'biome', ...Object.keys(NODE_SUITES), 'review-rules'];
@@ -168,6 +171,7 @@ export function validationEnvironment(output) {
     TMPDIR: temporary,
     TEMP: temporary,
     TMP: temporary,
+    PBT_FAILURE_DIR: 'none',
     AUTOSKILL_WORKSPACE: useShortTmp ? join(temporary, 'workspace') : join(output, 'workspace'),
     AUTOSKILL_CASE_SKILL: useShortTmp ? join(temporary, 'case-sheet') : join(output, 'case-sheet'),
     AUTOSKILL_BRIDGE: 'off',

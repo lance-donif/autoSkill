@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as builder from '../skills/autoskill/app/autoskill/builder.mjs';
 import * as caseFolders from '../skills/autoskill/app/autoskill/case-folders.mjs';
+import * as dataPreferences from '../skills/autoskill/app/autoskill/data-preferences.mjs';
 import * as database from '../skills/autoskill/app/autoskill/database.mjs';
 import * as demo from '../skills/autoskill/app/autoskill/demo.mjs';
 import * as domain from '../skills/autoskill/app/autoskill/domain.mjs';
@@ -498,7 +499,7 @@ async function fetchFixtures(baseUrl) {
     for (const item of (await read(`/project-materials/${pid}`)).items) {
       await file(item.download_url.replace(/^\/api/, ''), item.name.split('/').pop());
       if (item.category === 'knowledge' && item.text) {
-        await read(`/project-materials/${pid}/knowledge?file=${encodeURIComponent(item.name)}&all=1`);
+        await read(`/project-materials/${pid}/knowledge/${encodeURIComponent(item.id)}?all=1`);
       }
     }
     if (project.cases.api) {
@@ -547,7 +548,8 @@ async function render(root, pages, observed, mocks) {
   data = JSON.parse(
     JSON.stringify(data)
       .replaceAll(mocks.ticketsUrl, 'https://tickets.example.invalid')
-      .replaceAll(mocks.stockUrl, 'https://stock.example.invalid'),
+      .replaceAll(mocks.stockUrl, 'https://stock.example.invalid')
+      .replaceAll(dataPreferences.DEFAULT_JEV_URL, 'https://jev.example.invalid/v1/systemone'),
   );
   if (observed) addObservations(data, observed);
   addSampleEnvironmentsAndSync(data);

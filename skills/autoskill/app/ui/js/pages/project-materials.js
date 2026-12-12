@@ -11,11 +11,11 @@ export async function readView() {
   const selected = params.get('project') || scope().projects[0];
   const project = projects.find((item) => item.id === selected) ?? projects[0];
   const data = project && await api('/project-materials/' + encodeURIComponent(project.id) + '?category=knowledge');
-  return { projects, data, initialFile: params.get('file') };
+  return { projects, data, initialFileId: params.get('file_id') };
 }
 
-export function View({ projects, data, initialFile }) {
-  if (data) return h(KnowledgePanel, { key: data.project.id + '/' + (initialFile || ''), projects, data, initialFile });
+export function View({ projects, data, initialFileId }) {
+  if (data) return h(KnowledgePanel, { key: data.project.id + '/' + (initialFileId || ''), projects, data, initialFileId });
   return [
     h('div', { class: 'page-head' }, h('h1', null, '知识库')),
     h('section', { class: 'card empty' }, h('div', { class: 'art' }, h(Glyph, { name: 'folder' })),

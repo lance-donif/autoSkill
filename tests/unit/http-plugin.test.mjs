@@ -1,0 +1,114 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import * as hostOps from '../../plugin/host-operations.mjs';
+import * as pluginIndex from '../../plugin/index.mjs';
+import * as builder from '../../skills/autoskill/app/autoskill/builder.mjs';
+import * as projects from '../../skills/autoskill/app/autoskill/projects.mjs';
+import { DashboardApp } from '../../skills/autoskill/app/autoskill/server/http.mjs';
+import { startTestServer, withTempWorkspace } from '../support/tear-runner.mjs';
+
+describe('HTTP static/parameterized routing, case folders, and DSH plugin contracts', () => {
+  it('dispatches staticRoutes in O(1), preserves 405 Method Not Allowed, and handles ETag state-revision', async () => {
+    const mini = new DashboardApp();
+    mini.get('/api/ping', () => ({ pong: true }));
+    mini.post('/api/items/{item_id}', ({ request }) => ({ id: request.path_params.item_id }));
+    assert.equal(mini.staticRoutes.has('/api/ping'), true);
+    assert.equal(mini.paramRoutes.length, 1);
+
+    await withTempWorkspace(async (root) => {
+      const srv = await startTestServer(root);
+      try {
+        const statusRes = await srv.request('/api/status');
+        assert.equal(statusRes.status, 200);
+        assert.equal(statusRes.json.name, 'autoSkill');
+
+        const methodMismatch = await srv.request('/api/projects', { method: 'DELETE' });
+        assert.equal(methodMismatch.status, 405);
+
+        const revRes = await srv.request('/api/state-revision');
+        assert.equal(revRes.status, 200);
+        const etag = revRes.headers.get('etag');
+        assert.ok(etag);
+
+        const cachedRes = await srv.request('/api/state-revision', {
+          headers: { 'If-None-Match': etag },
+        });
+        assert.equal(cachedRes.status, 304);
+      } finally {
+        await srv.close();
+      }
+    });
+  });
+
+  it('manages project case folders strictly by folder_id with revision conflict protection', async () => {
+    await withTempWorkspace(async (root) => {
+      projects.createProject('工单中心', 'https://tickets.example.test', '客服', 'ticket-hub', root);
+      projects.saveCases('ticket-hub', [
+        builder.api_case('TC-API-001', '创建工单', 'POST', '/api/tickets', { status: 201 }, {
+          module: '工单',
+          requirement_ids: ['REQ-001'],
+        }),
+      ], {
+        requirementRecords: [{ id: 'REQ-001', module: '工单', title: '工单流转', source: 'spec' }],
+        root,
+      });
+
+      const srv = await startTestServer(root);
+      try {
+        const initial = await srv.request('/api/projects/ticket-hub/folders');
+        assert.equal(initial.status, 200);
+
+        const created = await srv.request('/api/projects/ticket-hub/folders', {
+          method: 'POST',
+          body: { name: '核心回归', expected_revision: initial.json.revision },
+        });
+        assert.equal(created.status, 200);
+        const folder = created.json.folders.find((f) => f.name === '核心回归');
+        assert.ok(folder?.id);
+
+        const stale = await srv.request(`/api/projects/ticket-hub/folders/${folder.id}`, {
+          method: 'PATCH',
+          body: { name: '过期重命名', expected_revision: initial.json.revision },
+        });
+        assert.equal(stale.status, 409);
+
+        const moved = await srv.request('/api/projects/ticket-hub/folders/move-cases', {
+          method: 'POST',
+          body: {
+            case_ids: ['TC-API-001'],
+            folder_id: folder.id,
+            expected_revision: created.json.revision,
+          },
+        });
+        assert.equal(moved.status, 200);
+        assert.equal(moved.json.assignments['TC-API-001'], folder.id);
+      } finally {
+        await srv.close();
+      }
+    });
+  });
+
+  it('maps DSH plugin host operations and bundled skill metadata deterministically', async () => {
+    assert.equal(pluginIndex.name, 'autoskill');
+    const skills = await pluginIndex.bundledSkills();
+    assert.ok(Array.isArray(skills) && skills.length >= 2);
+    assert.equal(skills[0].name, 'autoskill');
+
+    const binding = { id: 'bind-1', project_id: 'proj-alpha', task_session_id: 'sess-1', run_id: 'run-42', report_id: 'rep-9' };
+    const identity = hostOps.identityOf('host-sess-1', binding, {});
+    assert.equal(identity.project_id, 'proj-alpha');
+    assert.equal(identity.binding_id, 'bind-1');
+
+    assert.equal(hostOps.readRoute('run', { limit: 10 }, binding), '/api/runs/run-42?limit=10');
+    assert.equal(hostOps.readRoute('report', {}, binding), '/api/task-reports/rep-9');
+
+    const startSpec = hostOps.taskRoute('run.start', { family: 'replay', case_ids: ['TC-API-001'] }, identity, 'req-key-1');
+    assert.equal(startSpec.path, '/api/execution-requests');
+    assert.equal(startSpec.body.idempotency_key, 'req-key-1');
+    assert.equal(startSpec.body.request.project_id, 'proj-alpha');
+    assert.throws(
+      () => hostOps.taskRoute('run.start', { family: 'invalid' }, identity, 'req-key-2'),
+      /family: replay/,
+    );
+  });
+});

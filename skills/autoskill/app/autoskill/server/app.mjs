@@ -251,7 +251,7 @@ export function caseView(projectId, caseObj) {
     view.steps = stepView(automation);
     // Setup stages (a shared navigation path, a data chain) replay first; the detail drawer lists them before the case's own steps.
     view.setup_cases = (Array.isArray(automation.setup_cases) ? automation.setup_cases : []).filter(isRecord).map((stage) => {
-      const found = stage.case_id ? projects.cases(projectId).find((item) => item.id === stage.case_id) : null;
+      const found = stage.case_id ? projects.findCase(projectId, stage.case_id) : null;
       return {
         case_id: stage.case_id,
         ...(found?.title ? { title: found.title } : {}),
@@ -3287,12 +3287,12 @@ function directPreconditions(projectId, payload, chain, pathStage = null) {
   const parts = [];
   if (!payload.no_login) {
     const loginId = projects.auth(projectId)?.ui_case;
-    const login = loginId ? projects.cases(projectId).find((item) => item.id === loginId) : null;
+    const login = loginId ? projects.findCase(projectId, loginId) : null;
     const account = login ? caseDocument.loginAccount(login) : '';
     parts.push(login ? `已按登录用例 ${login.id} 登录系统${account ? `（账号 ${account}）` : ''}` : '已登录系统');
   }
   if (pathStage) {
-    const pathCase = projects.cases(projectId).find((item) => item.id === pathStage.case_id);
+    const pathCase = projects.findCase(projectId, pathStage.case_id);
     const page = String(pathCase?.title ?? '').replace(/^进入/, '').trim();
     parts.push(`已通过前置用例 ${pathStage.case_id} 进入${page || '被测页面'}`);
   }
@@ -3671,7 +3671,7 @@ function registerDeletionRoutes(app) {
     const declaredBug = String(body.bug ?? '').trim();
     const loginPublished = () => {
       const auth = projects.auth(projectId);
-      return Boolean(auth?.ui_case && projects.cases(projectId).some((item) => item.id === auth.ui_case));
+      return Boolean(auth?.ui_case && projects.findCase(projectId, auth.ui_case));
     };
     const submitted = (Array.isArray(payload) ? payload : [payload]).filter(isRecord);
     const carriesLogin = submitted.some((item) => item.as_login);
@@ -3767,7 +3767,7 @@ function registerDeletionRoutes(app) {
       const landedUrl = await currentUrl();
       // Judged by what the model recorded: a lead-in added above is not this case's own navigation.
       if (isPathCase(recordedActions ? { ...payload, actions: recordedActions } : payload, payload.start_url || '', landedUrl, draft?.path)) {
-        const saved = verdict.kind === 'pass' ? projects.cases(projectId).find((item) => item.id === stagedId) : null;
+        const saved = verdict.kind === 'pass' ? projects.findCase(projectId, stagedId) : null;
         const stageAutomation = saved ? chainStageAutomation(saved, false) : null;
         const route = observedTestIds.routeKey(landedUrl);
         const viaFrame = route === observedTestIds.routeKey(payload.start_url || '');
@@ -3980,13 +3980,14 @@ function registerDeletionRoutes(app) {
     const crudAfter = projectCrud(projectId);
     const scopeAfter = projectScope(projectId, 8);
     const scopeLeft = scopeAfter ? scopeAfter.total - scopeAfter.done : 0;
+    const inLibrary = projects.cases(projectId).length;
     const incompleteReasons = [
-      ...(projects.cases(projectId).length + leftovers.length === 0 ? ['no_cases：尚未提交任何用例'] : []),
+      ...(inLibrary + leftovers.length === 0 ? ['no_cases：尚未提交任何用例'] : []),
       ...(verification?.timed_out ? ['verification_timeout：冷启验真仍在进行，请稍后再调一次 report.build 等待结果'] : []),
       ...(leftovers.some((item) => item.candidate_status === 'blocked') ? ['cases_blocked：有用例受阻未能验真，详见测试报告'] : []),
       ...(!verification?.timed_out && leftovers.some((item) => item.candidate_status === 'pending') ? ['cases_not_verified：有用例尚未验真'] : []),
       ...(scopeLeft && !coverageReason ? [`scope_remaining：清单还有 ${scopeLeft} 条没测（${scopeAfter.remaining.map(scopeLine).join('；')}${scopeLeft > scopeAfter.remaining.length ? ' 等' : ''}）`] : []),
-      ...(projects.cases(projectId).length + leftovers.length > 0 && businessCaseCount(projectId) === 0 ? ['no_business_cases：只保存了登录用例'] : []),
+      ...(inLibrary + leftovers.length > 0 && businessCaseCount(projectId) === 0 ? ['no_business_cases：只保存了登录用例'] : []),
       ...(crudAfter.gaps.length && !coverageReason && !scopeAfter && crudApplies(projectId, activePage) ? [`crud_gaps：${crudAfter.gaps.map((row) => `${row.module} 未测 ${row.missing.join('、')}`).join('；')}`] : []),
       ...(sessionBlocker ? [`environment_blocker：${String(sessionBlocker.reason || sessionBlocker.category || '')}`] : []),
       ...(report.status !== 'ready' ? ['report_not_ready：报告文件未生成'] : []),
@@ -4010,7 +4011,6 @@ function registerDeletionRoutes(app) {
     };
     const defects = leftovers.filter(isDefect);
     const needsFix = leftovers.filter((item) => !defects.includes(item));
-    const inLibrary = projects.cases(projectId).length;
     const outcome = {
       in_library: inLibrary,
       product_bugs: defects.map((item) => item.case_id),
@@ -4305,20 +4305,6 @@ function registerContextRoutes(app) {
   app.get('/api/projects/{project_id}/knowledge-search', {
     query: { q: { type: 'str' }, limit: { type: 'int', default: 50 } },
   }, ({ request, q, limit }) => knowledgeMod.search(request.path_params.project_id, q, { limit }));
-
-  app.get('/api/projects/{project_id}/knowledge/{path:path}', ({ request }) => {
-    const q = request.query_params;
-    return contextServiceMod.readKnowledge(request.path_params.project_id, `knowledge/${request.path_params.path}`, {
-      offset: Number.parseInt(q.get('offset', '0'), 10),
-      length: Number.parseInt(q.get('length', '12000'), 10),
-      contentRevision: q.get('revision'),
-      allItems: q.get('all') === '1',
-    });
-  });
-
-  app.put('/api/projects/{project_id}/knowledge/{path:path}', { body: { required: true } }, async ({ request, body }) => (
-    await knowledgeMod.write(request.path_params.project_id, request.path_params.path, body.content, body.expected_hash ?? null)
-  ));
 }
 
 // Whether the DSH plugin got the compaction choice into the running host; it describes that host, so it is not persisted.

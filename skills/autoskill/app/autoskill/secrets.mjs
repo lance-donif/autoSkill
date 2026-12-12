@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { join } from 'node:path';
+import { statSync } from 'node:fs';
+import { join, resolve as resolvePath } from 'node:path';
 import { isRecord, readJson, writeJson } from './files.mjs';
 import { withNamedLock } from './locking.mjs';
 import { localPath, workspace } from './paths.mjs';
@@ -7,13 +8,36 @@ import { localPath, workspace } from './paths.mjs';
 export const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const REF = /\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}/g;
 const snapshots = new AsyncLocalStorage();
+const fileSnapshots = new Map();
 
 export function withValues(values, callback) {
   return snapshots.run(values, callback);
 }
 
+function credentialsFile(root) {
+  return resolvePath(join(localPath(root), 'credentials.json'));
+}
+
+function stampOf(file) {
+  const st = statSync(file, { throwIfNoEntry: false });
+  return st?.isFile() ? `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}` : null;
+}
+
+function updateCache(file, values) {
+  const stamp = stampOf(file);
+  if (stamp === null) {
+    fileSnapshots.delete(file);
+    return;
+  }
+  if (fileSnapshots.size > 64 && !fileSnapshots.has(file)) {
+    const oldest = fileSnapshots.keys().next().value;
+    if (oldest !== undefined) fileSnapshots.delete(oldest);
+  }
+  fileSnapshots.set(file, { stamp, values: { ...values } });
+}
+
 function edit(root, callback) {
-  const file = join(localPath(root), 'credentials.json');
+  const file = credentialsFile(root);
   return withNamedLock('credentials', 'store', () => {
     const values = readJson(file);
     if (!isRecord(values)) throw new Error('凭据文件必须是 JSON 对象');
@@ -21,12 +45,40 @@ function edit(root, callback) {
   }, root);
 }
 
+function readSnapshot(root) {
+  const frozen = snapshots.getStore();
+  if (frozen != null) return { values: frozen, frozen: true };
+  const file = credentialsFile(root);
+  const stamp = stampOf(file);
+  if (stamp !== null) {
+    const cached = fileSnapshots.get(file);
+    if (cached && cached.stamp === stamp) {
+      return { values: cached.values, frozen: false };
+    }
+  }
+  const values = edit(root, (current, target) => {
+    updateCache(target, current);
+    return current;
+  });
+  return { values, frozen: false };
+}
+
+function lookupFromSnapshot(snap, name) {
+  if (snap.frozen) return Object.hasOwn(snap.values, name) ? snap.values[name] ?? null : null;
+  const saved = Object.hasOwn(snap.values, name) ? snap.values[name] : null;
+  return saved ?? process.env[name] ?? null;
+}
+
 export function setSecret(name, value, root = workspace()) {
   if (typeof name !== 'string' || !NAME.test(name)) {
     throw new Error('凭据名称只能使用字母、数字和下划线，且不能以数字开头');
   }
   if (typeof value !== 'string') throw new TypeError('凭据值需要是文字');
-  edit(root, (values, file) => writeJson(file, { ...values, [name]: value }));
+  edit(root, (values, file) => {
+    const next = { ...values, [name]: value };
+    writeJson(file, next);
+    updateCache(file, next);
+  });
 }
 
 export function deleteSecret(name, root = workspace()) {
@@ -34,18 +86,25 @@ export function deleteSecret(name, root = workspace()) {
     if (!Object.hasOwn(values, name)) return;
     const rest = Object.fromEntries(Object.entries(values).filter(([key]) => key !== name));
     writeJson(file, rest);
+    updateCache(file, rest);
   });
 }
 
 export function names(root = workspace()) {
-  return edit(root, (values) => Object.keys(values).sort());
+  return Object.keys(readSnapshot(root).values).sort();
 }
 
 export function getSecret(name, root = workspace()) {
-  const frozen = snapshots.getStore();
-  if (frozen != null) return Object.hasOwn(frozen, name) ? frozen[name] ?? null : null;
-  const saved = edit(root, (values) => Object.hasOwn(values, name) ? values[name] : null);
-  return saved ?? process.env[name] ?? null;
+  return lookupFromSnapshot(readSnapshot(root), name);
+}
+
+export function getSecrets(wanted, root = workspace()) {
+  const snap = readSnapshot(root);
+  const out = {};
+  for (const name of wanted) {
+    out[name] = lookupFromSnapshot(snap, name);
+  }
+  return out;
 }
 
 export function references(value) {
@@ -61,16 +120,22 @@ export function references(value) {
   return found;
 }
 
-export function resolve(value, root = workspace()) {
+function resolveWithSnapshot(value, snap) {
   if (typeof value === 'string') {
     return value.replace(REF, (_match, name) => {
-      const found = getSecret(name, root);
+      const found = lookupFromSnapshot(snap, name);
       if (found === null) throw new Error(`缺少凭据 ${name}：请运行 autoskill secret set ${name}`);
       if (typeof found !== 'string') throw new TypeError(`凭据 ${name} 需要是文字`);
       return found;
     });
   }
-  if (Array.isArray(value)) return value.map((item) => resolve(item, root));
-  if (isRecord(value)) return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, resolve(item, root)]));
+  if (Array.isArray(value)) return value.map((item) => resolveWithSnapshot(item, snap));
+  if (isRecord(value)) {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, resolveWithSnapshot(item, snap)]));
+  }
   return value;
+}
+
+export function resolve(value, root = workspace()) {
+  return resolveWithSnapshot(value, readSnapshot(root));
 }

@@ -337,6 +337,14 @@ function archiveLink(bytes, name, note) {
 
 const caseFileKinds = new Map([['api-cases.json', 'api'], ['functional-cases.json', 'ui']]);
 
+function validateKnowledgeName(rawName) {
+  const clean = typeof rawName === 'string' ? rawName.replace(/^knowledge\//, '').trim() : '';
+  if (!clean || clean.split(/[\\/]/).some((part) => !part || part === '.' || part === '..' || ['__proto__', 'constructor', 'prototype'].includes(part))) {
+    throw new Error('请输入有效的知识文件名');
+  }
+  return clean;
+}
+
 async function updatedCaseFile(ctx, pid, item, definitions) {
   const source = fixtureFile(ctx.fixtures[item.download_url.slice(4)]);
   if (!source) return null;
@@ -377,12 +385,13 @@ async function materialIndex(ctx, pid) {
   }
   for (const [name, record] of Object.entries(edited)) {
     if (record === null) continue;
-    const id = await digest(bytesOf('knowledge/' + name));
+    const reference = 'projects/' + pid + '/knowledge/' + name;
+    const id = await digest(bytesOf(reference));
     const bytes = 'raw' in record ? Uint8Array.from(atob(record.raw), (char) => char.charCodeAt(0)) : bytesOf(record.content);
     files.set(id, file(bytes, name.split('/').at(-1), record.type || 'text/markdown; charset=utf-8'));
     const text = !('raw' in record) || /\.(md|txt|json|csv|yml|yaml)$/i.test(name);
     items.push({ id, name, category: 'knowledge', text, bytes: bytes.length, sha256: record.hash,
-      download_url: '/api' + key + '/files/' + id, reference: 'projects/' + pid + '/knowledge/' + name });
+      download_url: '/api' + key + '/files/' + id, reference });
   }
   return { index: { ...base, items, project }, files, definitions };
 }
@@ -401,7 +410,9 @@ async function searchMaterials(ctx, projectId) {
     if (item.category !== 'knowledge' || !item.name.toLowerCase().endsWith('.md')) continue;
     const response = materialFile(ctx, item, materials.files);
     const content = response.ok ? await response.text() : '';
-    if (item.name.toLowerCase().includes(query) || content.toLowerCase().includes(query)) matches.push({ path: item.name });
+    if (item.name.toLowerCase().includes(query) || content.toLowerCase().includes(query)) {
+      matches.push({ id: item.id, path: item.name });
+    }
   }
   return { matches };
 }
@@ -524,27 +535,46 @@ async function materialsApi(ctx) {
   }
   if (section === 'knowledge') {
     if (id === 'raw' && method === 'POST') return uploadRawMaterial(ctx, index, pid);
-    if (method === 'DELETE' || (method === 'PUT' && params.has('expected_workspace'))) {
+    if (method === 'DELETE' || ((method === 'PUT' || method === 'POST') && params.has('expected_workspace'))) {
       const changed = workspaceConflict(ctx);
       if (changed) return changed;
     }
-    const name = method === 'GET' ? params.get('file') : body.file;
-    if (!name || name.split(/[\\/]/).some((part) => !part || part === '.' || part === '..' || ['__proto__', 'constructor', 'prototype'].includes(part))) throw new Error('请输入有效的知识文件名');
-    const item = index.items.find((entry) => entry.category === 'knowledge' && entry.name === name);
-    if (method === 'GET') {
-      const response = materialFile(ctx, item, files);
-      return response.ok ? { file: name, content: await response.text(), content_revision: item.sha256 } : response;
-    }
-    if (name.split('/')[0].toLowerCase() === 'raw') return conflict('原始资料只读');
-    if ((item?.sha256 || null) !== (body.expected_hash || null)) return conflict('文件已更新，请重新打开');
-    const knowledge = ((db.knowledgeFiles ||= {})[pid] ||= {});
-    if (method === 'PUT') {
-      if (typeof body.content !== 'string') throw new Error('缺少知识文件内容');
+    if (!id && method === 'POST') {
+      const name = validateKnowledgeName(body?.name);
+      if (name.split('/')[0].toLowerCase() === 'raw') return conflict('原始资料只读');
+      if (!name.toLowerCase().endsWith('.md')) throw new Error('知识文件名需要以 .md 结尾');
+      if (typeof body?.content !== 'string') throw new Error('缺少知识文件内容');
+      if (index.items.some((entry) => entry.category === 'knowledge' && entry.name === name)) {
+        return conflict('知识文件已存在');
+      }
+      const knowledge = ((db.knowledgeFiles ||= {})[pid] ||= {});
       knowledge[name] = { content: body.content, hash: await digest(bytesOf(body.content)) };
       const updated = await materialIndex(ctx, pid);
       return updated.index.items.find((entry) => entry.category === 'knowledge' && entry.name === name);
     }
-    if (method === 'DELETE' && item) { knowledge[name] = null; return { deleted: name }; }
+    if (!id || !/^[a-f0-9]{64}$/.test(id)) return notFound('知识文件标识无效');
+    const item = index.items.find((entry) => entry.category === 'knowledge' && entry.id === id);
+    if (!item) return notFound('知识文件不存在');
+    if (method === 'GET') {
+      const response = materialFile(ctx, item, files);
+      return response.ok
+        ? { id: item.id, file: 'knowledge/' + item.name, content: await response.text(), content_revision: item.sha256 }
+        : response;
+    }
+    if (item.name.split('/')[0].toLowerCase() === 'raw') return conflict('原始资料只读');
+    const expectedHash = body?.expected_hash ?? params.get('expected_hash') ?? null;
+    if (item.sha256 !== expectedHash) return conflict('文件已更新，请重新打开');
+    const knowledge = ((db.knowledgeFiles ||= {})[pid] ||= {});
+    if (method === 'PUT') {
+      if (typeof body?.content !== 'string') throw new Error('缺少知识文件内容');
+      knowledge[item.name] = { content: body.content, hash: await digest(bytesOf(body.content)) };
+      const updated = await materialIndex(ctx, pid);
+      return updated.index.items.find((entry) => entry.category === 'knowledge' && entry.id === id);
+    }
+    if (method === 'DELETE') {
+      knowledge[item.name] = null;
+      return { deleted: true, id: item.id, file: 'knowledge/' + item.name };
+    }
     return notFound('知识文件不存在');
   }
   return fixtures[path];

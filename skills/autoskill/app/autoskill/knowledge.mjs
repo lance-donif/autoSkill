@@ -1,6 +1,8 @@
 // Project Markdown files and their disposable SQLite search index.
+import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { extname, join, posix, relative, win32 } from 'node:path';
+import * as dataRefs from './data-refs.mjs';
 import { withConnection } from './database.mjs';
 import { fileStamp, reusable } from './file-changes.mjs';
 import { withProjectLock } from './locking.mjs';
@@ -73,6 +75,11 @@ export function filePath(projectId, name) {
     if (isSymlinkOrJunction(cur)) throw new Error('知识文件路径不能包含链接');
   }
   return cur;
+}
+
+export function fileId(projectId, name) {
+  const reference = dataRefs.store(filePath(projectId, name));
+  return createHash('sha256').update(reference, 'utf8').digest('hex');
 }
 
 export function files(projectId) {
@@ -186,9 +193,10 @@ export function search(projectId, query, { limit = 50 } = {}) {
         + 'FROM kb_fts WHERE kb_fts MATCH ? AND project_id=? ORDER BY rank, path LIMIT ?',
       ).all(phrase, projectId, limit);
     }
-    return { matches: rows.map((row) => ({ ...row })) };
+    return { matches: rows.map((row) => ({ id: fileId(projectId, row.path), ...row })) };
   }));
 }
 
 export const relative_path = relativePath;
 export const file_path = filePath;
+export const file_id = fileId;

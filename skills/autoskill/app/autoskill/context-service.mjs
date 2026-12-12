@@ -91,6 +91,7 @@ function knowledgeIndex(projectId) {
       if (isStarterOrStub(name, text)) continue;
     }
     found.push({
+      id: knowledgeFiles.fileId(projectId, name),
       file: `knowledge/${name}`,
       bytes: size,
       content_revision: contentHash,
@@ -149,6 +150,7 @@ export function readKnowledge(projectId, file, {
   const nextOffset = allItems ? total : Math.min(total, offset + length);
   const more = nextOffset < total;
   return {
+    id: knowledgeFiles.fileId(projectId, relative),
     file: `knowledge/${relative.replaceAll('\\', '/')}`,
     content,
     offset,
@@ -275,18 +277,19 @@ export function context(projectId, {
   prdPath = null,
   targetUrl = '',
 } = {}) {
-  const { meta, config, auth, pool } = withProjectLock(projectId, () => ({
-    meta: projects.meta(projectId),
-    config: projects.config(projectId),
-    auth: projects.auth(projectId),
+  const { documents, pool } = withProjectLock(projectId, () => ({
+    documents: projects.projectDocuments(projectId),
     pool: projects.cases(projectId),
   }));
+  const { metadata: meta, config, auth } = documents;
   const login = pool.find((item) => item.id === auth.ui_case) ?? null;
   const wanted = new Set();
   for (const item of pool) {
     for (const name of secrets.references(item)) wanted.add(name);
   }
-  const missing = [...wanted].sort().filter((name) => secrets.getSecret(name) === null);
+  const wantedNames = [...wanted].sort();
+  const resolvedSecrets = wantedNames.length ? secrets.getSecrets(wantedNames) : {};
+  const missing = wantedNames.filter((name) => resolvedSecrets[name] === null);
   const saved = sessions.summary(projectId);
 
   const inferredScope = pageScope.inferTargetScope({ prompt, targetUrl });
@@ -387,42 +390,6 @@ function urlOriginAndSite(value) {
   return ['', ''];
 }
 
-function projectUrls(project) {
-  const urls = [String(project.base_url ?? ''), String(project.start_url ?? '')];
-  for (const env of project.environments ?? []) {
-    if (isRecord(env) && env.base_url) urls.push(String(env.base_url));
-  }
-  return urls.filter((item) => item.trim());
-}
-
-function matchProject(query, allProjects) {
-  const active = allProjects.filter((p) => !p.broken);
-  if (!query) return [null, null];
-  for (const p of active) {
-    if (p.id === query) return [p.id, 'id'];
-  }
-  const [queryOrigin, querySite] = urlOriginAndSite(query);
-  if (queryOrigin || querySite) {
-    if (queryOrigin) {
-      for (const p of active) {
-        const origins = new Set(projectUrls(p).map((u) => urlOriginAndSite(u)[0]).filter(Boolean));
-        if (origins.has(queryOrigin)) return [p.id, 'url'];
-      }
-    }
-    if (querySite) {
-      for (const p of active) {
-        const sites = new Set(projectUrls(p).map((u) => urlOriginAndSite(u)[1]).filter(Boolean));
-        if (sites.has(querySite)) return [p.id, 'url'];
-      }
-    }
-  }
-  const folded = query.toLowerCase();
-  for (const p of active) {
-    if (String(p.name ?? '').trim().toLowerCase() === folded) return [p.id, 'name'];
-  }
-  return [null, null];
-}
-
 export function resolveContext(projectOrUrl, {
   limit = 50,
   cursor = null,
@@ -434,10 +401,33 @@ export function resolveContext(projectOrUrl, {
   targetUrl = '',
 } = {}) {
   const query = String(projectOrUrl ?? '').trim();
-  const allProjects = projects.list_all();
-  const [matchedId, matchedBy] = matchProject(query, allProjects);
+  if (!query) throw new Error(`项目 ${projectOrUrl} 不存在`);
+
+  // O(1) direct ID lookup — never scan or match by project display name.
+  if (projects.ID.test(query) && projects.exists(query)) {
+    return {
+      ...context(query, {
+        limit,
+        cursor,
+        knowledgeLimit,
+        knowledgeCursor,
+        allItems,
+        prompt,
+        prdPath,
+        targetUrl,
+      }),
+      matched: true,
+      matched_by: 'id',
+    };
+  }
+
+  const [queryOrigin, querySite] = urlOriginAndSite(query);
+  if (!(queryOrigin || querySite)) {
+    throw new Error(`项目 ${projectOrUrl} 不存在`);
+  }
+
+  const matchedId = projects.resolveSiteUrl({ origin: queryOrigin, site: querySite });
   if (matchedId !== null) {
-    const resolvedTargetUrl = targetUrl || (matchedBy === 'url' ? query : '');
     return {
       ...context(matchedId, {
         limit,
@@ -447,25 +437,17 @@ export function resolveContext(projectOrUrl, {
         allItems,
         prompt,
         prdPath,
-        targetUrl: resolvedTargetUrl,
+        targetUrl: targetUrl || query,
       }),
       matched: true,
-      matched_by: matchedBy,
+      matched_by: 'url',
     };
   }
-  const [queryOrigin, querySite] = urlOriginAndSite(query);
-  if (!(queryOrigin || querySite)) {
-    throw new Error(`项目 ${projectOrUrl} 不存在`);
-  }
+
   return {
     matched: false,
     query: projectOrUrl,
-    projects: allProjects.filter((p) => !p.broken).map((p) => ({
-      id: p.id,
-      name: p.name ?? p.id,
-      base_url: p.base_url ?? '',
-      start_url: p.start_url ?? '',
-    })),
+    projects: projects.listProjectSummaries(),
     next_steps: ['未匹配到已有项目；用 autoskill project create --name <名称> --url <地址> 创建后继续'],
   };
 }

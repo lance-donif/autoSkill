@@ -12,7 +12,9 @@ import { sharedProjects } from './platform-accounts.mjs';
 import { publishExports, readRequirementRecords, seedProject } from './project-files.mjs';
 import { ignore_https_errors, origin_of, validate as validateIr } from './replay/ir.mjs';
 import { elapsedMs, info as logInfo } from './runtime-log.mjs';
-import { getSecret, references } from './secrets.mjs';
+import { getSecret, getSecrets, references } from './secrets.mjs';
+
+export const ID = /^[a-z0-9][a-z0-9-]{0,47}$/;
 
 function hasCatalog(root) {
   return isFile(databasePath(root)) || isDirectory(join(root, 'projects'));
@@ -21,6 +23,11 @@ function hasCatalog(root) {
 function withProject(id, callback, root) {
   catalog.checkProjectId(id);
   return withNamedLock('project', id, callback, root);
+}
+
+export function projectExists(id, root = workspace()) {
+  if (typeof id !== 'string' || !ID.test(id) || !hasCatalog(root)) return false;
+  return storage(2, (connection) => catalog.projectExists(connection, id), { root });
 }
 
 export function projectPath(id, root = workspace()) {
@@ -32,30 +39,48 @@ export function projectPath(id, root = workspace()) {
 }
 
 export function siteOf(url) {
-  return origin_of(url ?? '').split('://')[1].toLowerCase().replace(/^www\./, '');
+  const origin = origin_of(url ?? '');
+  const parts = origin.split('://');
+  return parts[1] ? parts[1].toLowerCase().replace(/^www\./, '') : '';
 }
 
-function projectSites(connection, row) {
+function projectOriginsAndSites(row, parsedDocs = null) {
+  const origins = new Set();
   const sites = new Set();
-  if (row?.base_url) sites.add(siteOf(row.base_url));
-  try {
-    const cfg = typeof row?.config === 'string' ? JSON.parse(row.config) : row?.config;
-    for (const origin of cfg?.allowed_origins ?? []) {
-      if (origin) sites.add(siteOf(origin));
+  const addUrl = (raw) => {
+    if (!raw || typeof raw !== 'string' || !raw.trim()) return;
+    try {
+      const origin = origin_of(raw);
+      if (origin) {
+        origins.add(origin.toLowerCase());
+        const site = siteOf(origin);
+        if (site) sites.add(site);
+      }
+    } catch {
+      // Ignore malformed candidate URLs when scanning project sites.
     }
-    const docs = catalog.getProject(connection, row.id);
-    if (docs?.metadata?.start_url) sites.add(siteOf(docs.metadata.start_url));
+  };
+  addUrl(row?.base_url);
+  try {
+    const cfg = parsedDocs?.config ?? (typeof row?.config === 'string' ? JSON.parse(row.config) : row?.config);
+    addUrl(cfg?.base_url);
+    for (const origin of cfg?.allowed_origins ?? []) addUrl(origin);
+    for (const env of cfg?.environments ?? []) {
+      if (isRecord(env) && env.base_url) addUrl(env.base_url);
+    }
+    const meta = parsedDocs?.metadata ?? (typeof row?.metadata === 'string' ? JSON.parse(row.metadata) : null);
+    addUrl(meta?.start_url);
   } catch {
     // Ignore malformed metadata when scanning sites.
   }
-  sites.delete('');
-  return sites;
+  return { origins, sites };
 }
 
 function siteOwner(connection, url, except = '') {
   const target = siteOf(url);
   if (!target) return null;
-  return catalog.listProjects(connection).find((row) => row.id !== except && projectSites(connection, row).has(target))?.id ?? null;
+  return catalog.listProjectDocuments(connection)
+    .find((row) => row.id !== except && projectOriginsAndSites(row).sites.has(target))?.id ?? null;
 }
 
 function slug(name, url, root, connection) {
@@ -75,10 +100,27 @@ function initialDocuments(id, name, category, url, origin) {
       approvals: [], timeout_seconds: 20, cleanup_status: '未执行；未创建数据' }, auth: {} };
 }
 
-function chooseExisting(connection, origin) {
+function chooseExisting(connection, origin, { exactOrigin = '' } = {}) {
   const target = siteOf(origin);
-  const stored = connection.prepare("SELECT COUNT(*) AS count FROM case_definitions WHERE project_id=? AND json_extract(payload, '$.lifecycle')='active'");
-  const matching = catalog.listProjects(connection).filter((probe) => projectSites(connection, probe).has(target))
+  const exact = exactOrigin ? exactOrigin.toLowerCase() : '';
+  const stored = connection.prepare("SELECT COUNT(*) AS count FROM cases WHERE project_id=? AND lifecycle='active'");
+  const rows = catalog.listProjectDocuments(connection);
+  if (exact) {
+    const exactMatches = rows
+      .filter((probe) => projectOriginsAndSites(probe).origins.has(exact))
+      .map((probe) => ({
+        ...probe,
+        count: stored.get(probe.id).count,
+        primaryBase: origin_of(probe.base_url ?? '').toLowerCase() === exact ? 1 : 0,
+      }));
+    if (exactMatches.length > 0) {
+      exactMatches.sort((left, right) => right.count - left.count || right.primaryBase - left.primaryBase || left.id.localeCompare(right.id, 'en'));
+      return exactMatches[0].id;
+    }
+  }
+  if (!target) return null;
+  const matching = rows
+    .filter((probe) => projectOriginsAndSites(probe).sites.has(target))
     .map((probe) => ({ ...probe, count: stored.get(probe.id).count, primaryBase: siteOf(probe.base_url) === target ? 1 : 0 }));
   // Prefer most active cases, then direct base_url match, then canonical non-suffixed ID.
   matching.sort((left, right) => right.count - left.count || right.primaryBase - left.primaryBase || left.id.localeCompare(right.id, 'en'));
@@ -139,23 +181,32 @@ function projectCount(cases) {
 
 function credentialsNeeded(cases, root) {
   const names = [...references(cases)].sort();
-  return names.filter((name) => getSecret(name, root) === null);
+  if (!names.length) return [];
+  const resolved = getSecrets(names, root);
+  return names.filter((name) => resolved[name] === null);
 }
 
-function projectView(id, documents, cases, options) {
-  const { includePassword = false, includeShared = false, root } = options;
+function buildProjectView(id, documents, caseCounts, missing, options) {
+  const { includePassword = false, includeShared = false, root, sharedMap = null } = options;
   const { metadata, config, auth } = documents;
   const views = environmentList(config).map((item) => environmentView(item, options));
   const selected = environmentOf(config);
   const environment = views.find((item) => item.id === selected?.id) ?? null;
   const account = accountOf(config, selected, null, { root, includePassword });
-  if (account && includeShared) account.shared_projects = sharedProjects(root).get(account.id) ?? [];
+  if (account && includeShared) {
+    const lookup = sharedMap ?? sharedProjects(root);
+    account.shared_projects = lookup.get(account.id) ?? [];
+  }
   return { id, name: metadata.name || id, category: metadata.category ?? '', base_url: config.base_url ?? '',
     start_url: metadata.start_url || config.base_url || '', allowed_origins: config.allowed_origins ?? [], environments: views,
     active_environment_id: config.active_environment_id || environment?.id || '', active_account_id: account?.id || '',
     environment, account, timeout_seconds: config.timeout_seconds ?? 20, page_load_seconds: config.page_load_seconds ?? 90,
-    ignore_https_errors: ignore_https_errors(withEnvironment(config, selected)), cases: projectCount(cases),
-    login: { ui_case: auth.ui_case ?? null, api_case: auth.api_case ?? null }, missing_secrets: credentialsNeeded(cases, root) };
+    ignore_https_errors: ignore_https_errors(withEnvironment(config, selected)), cases: caseCounts,
+    login: { ui_case: auth.ui_case ?? null, api_case: auth.api_case ?? null }, missing_secrets: missing };
+}
+
+function projectView(id, documents, cases, options) {
+  return buildProjectView(id, documents, projectCount(cases), credentialsNeeded(cases, options.root), options);
 }
 
 export function getProject(id, { root = workspace(), ...options } = {}) {
@@ -169,13 +220,79 @@ export function getProject(id, { root = workspace(), ...options } = {}) {
 
 export function listProjects(root = workspace()) {
   if (!hasCatalog(root)) return [];
-  return storage(2, catalog.listProjects, { root }).map(({ id, name }) => {
+  const { rows, countsByProject, envRefsByProject } = storage(3, (connection) => {
+    const docRows = catalog.listProjectDocuments(connection);
+    const counts = new Map();
+    for (const row of connection.prepare("SELECT project_id, kind, COUNT(*) AS n FROM cases WHERE lifecycle = 'active' GROUP BY project_id, kind").all()) {
+      const bucket = counts.get(row.project_id) ?? { total: 0, ui: 0, api: 0 };
+      if (row.kind === 'ui') bucket.ui += row.n;
+      else bucket.api += row.n;
+      bucket.total += row.n;
+      counts.set(row.project_id, bucket);
+    }
+    const envRefs = new Map();
+    const secretPayloads = connection.prepare(
+      `SELECT d.project_id, d.payload FROM case_definitions d
+       JOIN cases c ON c.project_id = d.project_id AND c.case_id = d.case_id
+       WHERE c.lifecycle = 'active' AND instr(d.payload, '\${ENV:') > 0`,
+    ).all();
+    for (const { project_id: pid, payload } of secretPayloads) {
+      let names = envRefs.get(pid);
+      if (!names) {
+        names = new Set();
+        envRefs.set(pid, names);
+      }
+      for (const name of references(payload)) names.add(name);
+    }
+    return { rows: docRows, countsByProject: counts, envRefsByProject: envRefs };
+  }, { root });
+
+  const allWanted = new Set();
+  for (const names of envRefsByProject.values()) {
+    for (const name of names) allWanted.add(name);
+  }
+  const secretValues = allWanted.size > 0 ? getSecrets(allWanted, root) : {};
+
+  return rows.map(({ id, name, metadata, config, auth }) => {
     try {
-      return getProject(id, { root });
+      const documents = {
+        metadata: JSON.parse(metadata),
+        config: JSON.parse(config),
+        auth: JSON.parse(auth),
+      };
+      if (!isRecord(documents.metadata) || !isRecord(documents.config) || !isRecord(documents.auth)) {
+        throw new Error('项目配置文档必须是 JSON 对象');
+      }
+      const counts = countsByProject.get(id) ?? { total: 0, ui: 0, api: 0 };
+      const wanted = [...(envRefsByProject.get(id) ?? [])].sort();
+      const missing = wanted.filter((secretName) => secretValues[secretName] === null);
+      return buildProjectView(id, documents, counts, missing, { root });
     } catch (error) {
       return { id, name, broken: error.message.slice(0, 200) };
     }
   });
+}
+
+export function listProjectSummaries(root = workspace()) {
+  if (!hasCatalog(root)) return [];
+  const rows = storage(2, catalog.listProjectDocuments, { root });
+  const summaries = [];
+  for (const row of rows) {
+    try {
+      const metadata = JSON.parse(row.metadata);
+      const config = JSON.parse(row.config);
+      if (!isRecord(metadata) || !isRecord(config)) continue;
+      summaries.push({
+        id: row.id,
+        name: metadata.name || row.name || row.id,
+        base_url: config.base_url ?? '',
+        start_url: metadata.start_url || config.base_url || '',
+      });
+    } catch {
+      // Skip broken project rows in lightweight summary listings.
+    }
+  }
+  return summaries;
 }
 
 export function countProjects(root = workspace()) {
@@ -264,6 +381,14 @@ export function getCase(projectId, caseId, root = workspace()) {
   }, { root });
 }
 
+export function findCase(projectId, caseId, root = workspace()) {
+  if (typeof caseId !== 'string' || !caseId) return null;
+  return storage(3, (connection) => {
+    if (!catalog.projectExists(connection, projectId)) throw new Error('项目 ' + projectId + ' 不存在');
+    return catalog.findActiveCase(connection, projectId, caseId);
+  }, { root });
+}
+
 export function dependsOn(item) {
   return [...(item?.extensions?.depends_on ?? [])];
 }
@@ -283,7 +408,9 @@ export function auth(projectId, root = workspace()) {
 export function credentials(projectId, root = workspace()) {
   const active = cases(projectId, { root });
   const wanted = [...references(active)].sort();
-  return Object.fromEntries(wanted.map((name) => [name, getSecret(name, root)]));
+  if (!wanted.length) return {};
+  const resolved = getSecrets(wanted, root);
+  return Object.fromEntries(wanted.map((name) => [name, resolved[name] ?? getSecret(name, root)]));
 }
 
 export function missingSecrets(projectId, root = workspace()) {
@@ -291,8 +418,16 @@ export function missingSecrets(projectId, root = workspace()) {
 }
 
 export function sameSite(url, root = workspace()) {
-  if (!isFile(databasePath(root)) && !isDirectory(join(root, 'projects'))) return null;
-  return storage(3, (connection) => chooseExisting(connection, originAddress(url)), { root });
+  if (!hasCatalog(root)) return null;
+  const origin = originAddress(url);
+  return storage(3, (connection) => chooseExisting(connection, origin, { exactOrigin: origin }), { root });
+}
+
+export function resolveSiteUrl( { origin = '', site = '' }, root = workspace()) {
+  if (!hasCatalog(root)) return null;
+  const probeUrl = origin || (site ? `https://${site}` : '');
+  if (!probeUrl) return null;
+  return storage(3, (connection) => chooseExisting(connection, originAddress(probeUrl), { exactOrigin: origin }), { root });
 }
 
 export class CaseConflictError extends Error {
@@ -570,14 +705,16 @@ export function deleteProject(projectId, root = workspace()) {
   }, root);
 }
 
-export const ID = /^[a-z0-9][a-z0-9-]{0,47}$/;
 export {
+  projectExists as exists,
   projectPath as path,
   getCase as case,
+  findCase as find_case,
   dependsOn as depends_on,
   createProject as create,
   getProject as get,
   listProjects as list_all,
+  listProjectSummaries as list_summaries,
   countProjects as count,
   updateProject as update,
   setConfig as set_config,
@@ -591,6 +728,7 @@ export {
   requirementRecordsCurrent as requirement_records_current,
   siteOf as site_of,
   sameSite as same_site,
+  resolveSiteUrl as resolve_site_url,
   environmentOf as environment_of,
   accountOf as account_of,
   withEnvironment as with_environment,

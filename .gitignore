@@ -6,6 +6,7 @@ __pycache__/
 node_modules/
 *.tgz
 *.har
+.tear-failures/
 # local DeepSeek Harness source checkout
 /dsh/
 # bundled runtime: only in the offline package, never in git

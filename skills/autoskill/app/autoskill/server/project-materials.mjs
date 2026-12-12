@@ -1,9 +1,10 @@
-// Project materials, editable knowledge and downloadable project-share endpoints.
+// Project materials, ID-addressed editable knowledge, and downloadable project-share endpoints.
 import { createHash, randomUUID } from 'node:crypto';
 import {
   existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
-import { basename, extname, join, relative, resolve } from 'node:path';
+import { basename, dirname, extname, join, relative, resolve } from 'node:path';
+import * as contextServiceModule from '../context-service.mjs';
 import * as dataRefs from '../data-refs.mjs';
 import * as dataStore from '../data-store.mjs';
 import * as database from '../database.mjs';
@@ -18,6 +19,7 @@ import { FileResponse } from './http.mjs';
 
 const CATEGORIES = ['knowledge', 'testcases', 'reports'];
 const TEXT_SUFFIXES = new Set(['.md', '.txt', '.json', '.csv', '.yaml', '.yml']);
+const FILE_ID = /^[a-f0-9]{64}$/;
 const KNOWLEDGE_TITLES = {
   'index.md': '知识总览',
   'glossary.md': '名词词典',
@@ -30,6 +32,46 @@ const KNOWLEDGE_TITLES = {
   'test-data-rules.md': '测试数据规则',
   'user-roles.md': '用户角色',
 };
+
+const digestCache = new Map();
+const materialRefIndex = new Map();
+
+function indexScopeKey(projectId) {
+  return `${resolve(paths.workspace())}\0${projectId}`;
+}
+
+function getProjectIndex(projectId, { create = false } = {}) {
+  const key = indexScopeKey(projectId);
+  let bucket = materialRefIndex.get(key);
+  if (!bucket && create) {
+    if (materialRefIndex.size >= 128) {
+      const oldest = materialRefIndex.keys().next().value;
+      if (oldest !== undefined) materialRefIndex.delete(oldest);
+    }
+    bucket = new Map();
+    materialRefIndex.set(key, bucket);
+  }
+  return bucket ?? null;
+}
+
+function statStamp(st) {
+  return `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+}
+
+function digestFile(file, knownStat = null) {
+  const resolved = resolve(file);
+  const st = knownStat ?? statSync(resolved);
+  const stamp = statStamp(st);
+  const cached = digestCache.get(resolved);
+  if (cached && cached.stamp === stamp) return cached.sha256;
+  const sha256 = createHash('sha256').update(readFileSync(resolved)).digest('hex');
+  if (digestCache.size >= 4096 && !digestCache.has(resolved)) {
+    const oldest = digestCache.keys().next().value;
+    if (oldest !== undefined) digestCache.delete(oldest);
+  }
+  digestCache.set(resolved, { stamp, sha256 });
+  return sha256;
+}
 
 function knowledgeTitle(file, name) {
   if (name.split('/', 1)[0].toLowerCase() === 'raw') return basename(name);
@@ -51,10 +93,6 @@ function knowledgeTitle(file, name) {
   }
   const lower = basename(file).toLowerCase();
   return KNOWLEDGE_TITLES[lower] || (extname(file).toLowerCase() === '.md' ? basename(file, extname(file)) : basename(file));
-}
-
-function digestFile(file) {
-  return createHash('sha256').update(readFileSync(file)).digest('hex');
 }
 
 function walkProjectFiles(folder) {
@@ -113,13 +151,14 @@ function makeEntry(projectId, category, file, name, { historical = false } = {})
     category,
     name,
     bytes: st.size,
-    sha256: digestFile(file),
+    sha256: digestFile(file, st),
     text: TEXT_SUFFIXES.has(extname(file).toLowerCase()),
     historical,
     download_url: `/api/project-materials/${encodeURIComponent(projectId)}/files/${identity}`,
     reference,
   };
   if (category === 'knowledge') entry.title = knowledgeTitle(file, name);
+  getProjectIndex(projectId, { create: true }).set(identity, { reference, category, name });
   return entry;
 }
 
@@ -129,6 +168,14 @@ function inventory(projectId, category = null) {
     const info = projects.get(projectId);
     if (category !== null && category !== undefined && !CATEGORIES.includes(category)) {
       throw new Error('项目资料分类无效');
+    }
+    const bucket = getProjectIndex(projectId, { create: true });
+    if (!category) {
+      bucket.clear();
+    } else {
+      for (const [id, meta] of bucket.entries()) {
+        if (meta.category === category) bucket.delete(id);
+      }
     }
     const items = [];
     const cats = category ? [category] : CATEGORIES;
@@ -157,24 +204,57 @@ function inventory(projectId, category = null) {
   });
 }
 
-function fileFor(projectId, identity) {
-  if (typeof identity !== 'string' || !/^[a-f0-9]{64}$/.test(identity)) {
-    throw new Error('资料文件标识无效');
+function resolveMaterialEntry(projectId, identity, { category = null } = {}) {
+  const invalidMsg = category === 'knowledge' ? '知识文件标识无效' : '资料文件标识无效';
+  const missingMsg = category === 'knowledge' ? '知识文件不存在或已移除' : '资料文件不存在或已移除';
+  if (typeof identity !== 'string' || !FILE_ID.test(identity)) {
+    throw new Error(invalidMsg);
   }
-  const item = inventory(projectId).items.find((entry) => entry.id === identity);
-  if (!item) throw new Error('资料文件不存在或已移除');
-  return dataRefs.resolve(item.reference);
+  const tryCached = () => {
+    const hit = getProjectIndex(projectId)?.get(identity);
+    if (!hit || (category && hit.category !== category)) return null;
+    try {
+      const resolved = dataRefs.resolve(hit.reference);
+      if (isFile(resolved)) return { ...hit, id: identity, file: resolved };
+    } catch {
+      // Stale reference; fall through to refresh.
+    }
+    getProjectIndex(projectId)?.delete(identity);
+    return null;
+  };
+  const fast = tryCached();
+  if (fast) return fast;
+  inventory(projectId, category);
+  const refreshed = tryCached();
+  if (!refreshed) throw new Error(missingMsg);
+  return refreshed;
+}
+
+function fileFor(projectId, identity) {
+  return resolveMaterialEntry(projectId, identity).file;
 }
 
 function knowledgePath(projectId, name) {
   return knowledgeMod.filePath(projectId, typeof name === 'string' ? name.replace(/^knowledge\//, '') : name);
 }
 
-function writeKnowledge(projectId, name, content, expectedHash = null, { delete: del = false } = {}) {
-  if (typeof content !== 'string') throw new Error('知识内容需要是文字');
-  if (expectedHash !== null && expectedHash !== undefined && (typeof expectedHash !== 'string' || !/^[a-f0-9]{64}$/.test(expectedHash))) {
-    throw new Error('知识内容版本无效，请重新读取文件');
+function atomicWriteKnowledgeFile(file, data) {
+  mkdirSync(dirname(file), { recursive: true });
+  const temp = join(dirname(file), `.knowledge-${randomUUID().replaceAll('-', '')}.tmp`);
+  try {
+    writeFileSync(temp, data);
+    renameSync(temp, file);
+  } finally {
+    try {
+      if (existsSync(temp)) unlinkSync(temp);
+    } catch {
+      // Ignore cleanup error.
+    }
   }
+}
+
+function createKnowledge(projectId, name, content) {
+  if (typeof content !== 'string') throw new Error('知识内容需要是文字');
   return withProjectLock(projectId, () => {
     const file = knowledgePath(projectId, name);
     const baseKnowledge = join(projects.path(projectId), 'knowledge');
@@ -182,30 +262,67 @@ function writeKnowledge(projectId, name, content, expectedHash = null, { delete:
     if (rel.split('/', 1)[0].toLowerCase() === 'raw') {
       throw new Error('原始资料只读');
     }
-    const current = isFile(file) ? digestFile(file) : null;
+    if (extname(file).toLowerCase() !== '.md') {
+      throw new Error('知识文件名需要以 .md 结尾');
+    }
+    if (isFile(file)) {
+      throw new Error('知识文件已存在，请通过文件 ID 更新');
+    }
+    atomicWriteKnowledgeFile(file, Buffer.from(content, 'utf8'));
+    database.markChanged();
+    return makeEntry(projectId, 'knowledge', file, rel);
+  });
+}
+
+function updateKnowledgeById(projectId, fileId, content, expectedHash) {
+  if (typeof content !== 'string') throw new Error('知识内容需要是文字');
+  if (typeof expectedHash !== 'string' || !FILE_ID.test(expectedHash)) {
+    throw new Error('知识内容版本无效，请重新读取文件');
+  }
+  const target = resolveMaterialEntry(projectId, fileId, { category: 'knowledge' });
+  return withProjectLock(projectId, () => {
+    if (target.name.split('/', 1)[0].toLowerCase() === 'raw') {
+      throw new Error('原始资料只读');
+    }
+    if (extname(target.file).toLowerCase() !== '.md') {
+      throw new Error('仅支持编辑 Markdown 知识文件');
+    }
+    const current = isFile(target.file) ? digestFile(target.file) : null;
+    if (current === null) {
+      getProjectIndex(projectId)?.delete(fileId);
+      throw new Error('知识文件不存在或已移除');
+    }
     if (current !== expectedHash) {
       throw new Error('知识文件已变化，请重新读取后再保存；原内容未覆盖');
     }
-    if (del) {
-      if (current === null) throw new Error('知识文件不存在');
-      unlinkSync(file);
-      database.markChanged();
-      return { deleted: true, file: `knowledge/${rel}` };
-    }
-    mkdirSync(dirname(file), { recursive: true });
-    const temp = join(dirname(file), `.knowledge-${randomUUID().replaceAll('-', '')}.tmp`);
-    try {
-      writeFileSync(temp, Buffer.from(content, 'utf8'));
-      renameSync(temp, file);
-    } finally {
-      try {
-        if (existsSync(temp)) unlinkSync(temp);
-      } catch {
-        // Ignore cleanup error.
-      }
-    }
+    atomicWriteKnowledgeFile(target.file, Buffer.from(content, 'utf8'));
     database.markChanged();
-    return makeEntry(projectId, 'knowledge', file, rel);
+    return makeEntry(projectId, 'knowledge', target.file, target.name);
+  });
+}
+
+function deleteKnowledgeById(projectId, fileId, expectedHash) {
+  if (typeof expectedHash !== 'string' || !FILE_ID.test(expectedHash)) {
+    throw new Error('知识内容版本无效，请重新读取文件');
+  }
+  const target = resolveMaterialEntry(projectId, fileId, { category: 'knowledge' });
+  return withProjectLock(projectId, () => {
+    if (target.name.split('/', 1)[0].toLowerCase() === 'raw') {
+      throw new Error('原始资料只读');
+    }
+    const current = isFile(target.file) ? digestFile(target.file) : null;
+    if (current === null) {
+      getProjectIndex(projectId)?.delete(fileId);
+      throw new Error('知识文件不存在或已移除');
+    }
+    if (current !== expectedHash) {
+      throw new Error('知识文件已变化，请重新读取后再保存；原内容未覆盖');
+    }
+    unlinkSync(target.file);
+    digestCache.delete(resolve(target.file));
+    getProjectIndex(projectId)?.delete(fileId);
+    database.markChanged();
+    return { deleted: true, id: fileId, file: `knowledge/${target.name}` };
   });
 }
 
@@ -217,18 +334,7 @@ function uploadKnowledge(projectId, filename, data) {
   return withProjectLock(projectId, () => {
     const file = knowledgePath(projectId, rel);
     if (existsSync(file)) throw new Error('原始资料已存在');
-    mkdirSync(dirname(file), { recursive: true });
-    const temp = join(dirname(file), `.knowledge-${randomUUID().replaceAll('-', '')}.tmp`);
-    try {
-      writeFileSync(temp, data);
-      renameSync(temp, file);
-    } finally {
-      try {
-        if (existsSync(temp)) unlinkSync(temp);
-      } catch {
-        // Ignore cleanup error.
-      }
-    }
+    atomicWriteKnowledgeFile(file, data);
     database.markChanged();
     return makeEntry(projectId, 'knowledge', file, rel);
   });
@@ -259,7 +365,7 @@ function exportReceipt(identity, file, extra = {}) {
     export_id: identity,
     file: String(file),
     bytes: st.size,
-    sha256: digestFile(file),
+    sha256: digestFile(file, st),
     download_url: `/api/project-materials/exports/${identity}`,
     ...extra,
   };
@@ -394,35 +500,12 @@ export function register(app) {
     exportProjectArchive(request.path_params.project_id)
   ));
 
-  app.get('/api/project-materials/{project_id}/knowledge', ({ request }) => {
-    const projectId = request.path_params.project_id;
-    const query = request.query_params;
-    const file = query.get('file', '');
-    knowledgePath(projectId, file);
-    const contextService = requireContextService();
-    return contextService.readKnowledge(projectId, file, {
-      offset: Number.parseInt(query.get('offset', '0'), 10),
-      length: Number.parseInt(query.get('length', '12000'), 10),
-      contentRevision: query.get('revision'),
-      allItems: query.get('all') === '1',
-    });
-  });
-
-  app.put('/api/project-materials/{project_id}/knowledge', {
+  app.post('/api/project-materials/{project_id}/knowledge', {
     query: { expected_workspace: { type: 'str', default: null } },
     body: { required: true },
   }, ({ request, body, expected_workspace: expectedWorkspace }) => (
     dataStore.selectedWorkspace(expectedWorkspace, () => (
-      writeKnowledge(request.path_params.project_id, body.file, body.content, body.expected_hash ?? null)
-    ))
-  ));
-
-  app.delete('/api/project-materials/{project_id}/knowledge', {
-    query: { expected_workspace: { type: 'str', default: null } },
-    body: { required: true },
-  }, ({ request, body, expected_workspace: expectedWorkspace }) => (
-    dataStore.selectedWorkspace(expectedWorkspace, () => (
-      writeKnowledge(request.path_params.project_id, body.file, '', body.expected_hash ?? null, { delete: true })
+      createKnowledge(request.path_params.project_id, body.name, body.content)
     ))
   ));
 
@@ -439,6 +522,47 @@ export function register(app) {
     }
     return dataStore.selectedWorkspace(expectedWorkspace, () => uploadKnowledge(projectId, file.filename, file.data));
   });
+
+  app.get('/api/project-materials/{project_id}/knowledge/{file_id}', ({ request }) => {
+    const projectId = request.path_params.project_id;
+    const fileId = request.path_params.file_id;
+    const entry = resolveMaterialEntry(projectId, fileId, { category: 'knowledge' });
+    const query = request.query_params;
+    return {
+      ...contextServiceModule.readKnowledge(projectId, entry.name, {
+        offset: Number.parseInt(query.get('offset', '0'), 10),
+        length: Number.parseInt(query.get('length', '12000'), 10),
+        contentRevision: query.get('revision'),
+        allItems: query.get('all') === '1',
+      }),
+      id: fileId,
+    };
+  });
+
+  app.put('/api/project-materials/{project_id}/knowledge/{file_id}', {
+    query: { expected_workspace: { type: 'str', default: null } },
+    body: { required: true },
+  }, ({ request, body, expected_workspace: expectedWorkspace }) => (
+    dataStore.selectedWorkspace(expectedWorkspace, () => (
+      updateKnowledgeById(request.path_params.project_id, request.path_params.file_id, body.content, body.expected_hash ?? null)
+    ))
+  ));
+
+  app.delete('/api/project-materials/{project_id}/knowledge/{file_id}', {
+    query: {
+      expected_workspace: { type: 'str', default: null },
+      expected_hash: { type: 'str', default: null },
+    },
+    body: { required: false },
+  }, ({ request, body = {}, expected_workspace: expectedWorkspace, expected_hash: queryHash }) => (
+    dataStore.selectedWorkspace(expectedWorkspace, () => (
+      deleteKnowledgeById(
+        request.path_params.project_id,
+        request.path_params.file_id,
+        body?.expected_hash ?? queryHash ?? null,
+      )
+    ))
+  ));
 
   app.post('/api/shares/export', { body: { required: true } }, ({ body }) => exportShareArchive(body));
 
@@ -463,11 +587,4 @@ export function register(app) {
       }
     }
   });
-}
-
-import * as contextServiceModule from '../context-service.mjs';
-import { dirname } from 'node:path';
-
-function requireContextService() {
-  return contextServiceModule;
 }

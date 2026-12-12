@@ -620,6 +620,8 @@ export class DashboardApp {
     this.lifespan = lifespan;
     this.state = {};
     this.routes = [];
+    this.staticRoutes = new Map();
+    this.paramRoutes = [];
     this.mounts = [];
     this.middlewares = [];
     this.exceptionHandlers = new Map();
@@ -648,7 +650,7 @@ export class DashboardApp {
     const { methods = ['GET'], includeInSchema = true, name = null, schema = null } = options ?? {};
     const compiled = compilePath(path);
     const methodSet = new Set(methods.map((m) => m.toUpperCase()));
-    this.routes.push({
+    const route = {
       path,
       ...compiled,
       methods: methodSet,
@@ -656,7 +658,18 @@ export class DashboardApp {
       name: name || endpoint.name || path,
       schema,
       endpoint,
-    });
+    };
+    this.routes.push(route);
+    if (compiled.names.length === 0) {
+      let bucket = this.staticRoutes.get(path);
+      if (!bucket) {
+        bucket = [];
+        this.staticRoutes.set(path, bucket);
+      }
+      bucket.push(route);
+    } else {
+      this.paramRoutes.push(route);
+    }
     return endpoint;
   }
 
@@ -735,7 +748,18 @@ export class DashboardApp {
     const method = request.method;
     let pathMatched = false;
 
-    for (const route of this.routes) {
+    const exact = this.staticRoutes.get(reqPath);
+    if (exact) {
+      pathMatched = true;
+      for (const route of exact) {
+        if (!route.methods.has(method)) continue;
+        request.path_params = {};
+        request.pathParams = {};
+        return await this._bindAndInvoke(route, request);
+      }
+    }
+
+    for (const route of this.paramRoutes) {
       const match = route.regex.exec(reqPath);
       if (!match) continue;
       pathMatched = true;

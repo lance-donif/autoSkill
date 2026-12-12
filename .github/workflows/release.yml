@@ -83,7 +83,7 @@ jobs:
           node scripts/build-windows-bundle.mjs --assets "$build/assets" --output "$build/package" --zip
           if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
           New-Item -ItemType Directory -Path "$build/fresh" | Out-Null
-          node tests/published-release-smoke.mjs --target windows-x64 --archive "$build/autoSkill-Windows-x64-Offline.zip" --work-dir "$build/fresh" --proof-output "$build/windows-x64-smoke.json"
+          node scripts/release-smoke.mjs --target windows-x64 --archive "$build/autoSkill-Windows-x64-Offline.zip" --work-dir "$build/fresh" --proof-output "$build/windows-x64-smoke.json"
           if ($LASTEXITCODE -ne 0) { throw 'Package verification failed' }
       - name: Stage Windows package
         shell: bash
@@ -141,7 +141,7 @@ jobs:
           }
           PROFILE
           fi
-          xvfb-run -a -s '-screen 0 1600x900x24' node tests/published-release-smoke.mjs --target "linux-$ARCH" --archive "$build/autoSkill-Linux-$ARCH-Offline.zip" --work-dir "$build/fresh" --proof-output "$build/linux-$ARCH-smoke.json"
+          xvfb-run -a -s '-screen 0 1600x900x24' node scripts/release-smoke.mjs --target "linux-$ARCH" --archive "$build/autoSkill-Linux-$ARCH-Offline.zip" --work-dir "$build/fresh" --proof-output "$build/linux-$ARCH-smoke.json"
       - name: Stage the Linux package and verification receipt
         env:
           GH_TOKEN: ${{ github.token }}

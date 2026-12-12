@@ -30,6 +30,11 @@ export function listProjects(connection) {
     JOIN projects p ON p.id=d.project_id ORDER BY p.id`).all().map((row) => ({ ...row }));
 }
 
+export function listProjectDocuments(connection) {
+  return connection.prepare(`SELECT p.id,p.name,p.base_url,d.metadata,d.config,d.auth FROM project_documents d
+    JOIN projects p ON p.id=d.project_id ORDER BY p.id`).all().map((row) => ({ ...row }));
+}
+
 export function putProject(connection, projectId, { metadata, config, auth }, stamp) {
   checkProjectId(projectId);
   const summary = connection.prepare(`INSERT INTO projects (id,name,category,base_url,created_at,updated_at) VALUES(?,?,?,?,?,?)
@@ -78,6 +83,16 @@ export function getCase(connection, projectId, caseId) {
   const row = connection.prepare('SELECT payload FROM case_definitions WHERE project_id=? AND case_id=?').get(projectId, caseId);
   if (!row) throw new Error(`用例 ${caseId} 不存在`);
   return JSON.parse(row.payload);
+}
+
+export function findActiveCase(connection, projectId, caseId) {
+  if (typeof caseId !== 'string' || !caseId) return null;
+  const row = connection.prepare(
+    `SELECT d.payload FROM cases c
+     JOIN case_definitions d ON d.project_id=c.project_id AND d.case_id=c.case_id
+     WHERE c.project_id=? AND c.case_id=? AND c.lifecycle='active'`,
+  ).get(projectId, caseId);
+  return row ? JSON.parse(row.payload) : null;
 }
 
 export function reservedIds(connection, projectId) {

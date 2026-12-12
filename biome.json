@@ -13,7 +13,7 @@
       "skills/autoskill/examples/shop-demo/captcha-png.mjs",
       "plugin/**",
       "scripts/**/*.mjs",
-      "tests/*.mjs"
+      "tests/**/*.mjs"
     ]
   },
   "formatter": { "enabled": false },
