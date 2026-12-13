@@ -1,6 +1,6 @@
 ---
 name: autoskill
-description: 用 autoSkill 做网页与接口测试、无模型回归和正式交付。先复用资产，盘点并冻结新用例，绑定实测、冷启验真，生成 14 列 Excel、覆盖率报告与 Bug 清单。
+description: 网页与接口测试、无模型回归。复用资产，冻结设计，实测并冷启验真，交付 Excel、覆盖率和 Bug 清单。
 ---
 
 # autoSkill
@@ -22,7 +22,7 @@ DSH 只用原生工具，终端见 CLI。任务内复用会话。无写授权只
 
 ### 2. 定范围、登录、盘点
 
-完整测试列全入口与子页功能，分批盘点→设计等价类和适用边界→冻结→执行→再盘下一批。可达不算功能通过。
+完整测试等异步列表加载，分页去重列全入口与子页功能。分批盘点→等价类选代表值、适用边界测界上及内外→冻结→执行。可达不算功能通过。
 按用户目标归组控件，逐例断言实际结果。禁用焦点、Esc、离页消失代替功能验证。
 
 - 限量勿扩项或重复 scope.set。文件先 `scope.set` 传 `{file:"<绝对路径>"}`；返 `document` 按 `next_offset` 用原文件和新 `offset` 读完，再传 `{items:["验证…"]}`。已有清单勿覆盖，沿用 `scope.remaining` 编号。
@@ -55,18 +55,18 @@ DSH 只用原生工具，终端见 CLI。任务内复用会话。无写授权只
 
 补测后按第 1 步回归。核 `coverage.status`、`coverage.gaps` 后调 `report.build`；`coverage_incomplete` 先补缺口，确不能测才传 `{reason:"原因"}`。
 
-核 `checklist.remaining`，有剩余须说明，勿报全覆盖。仅 `complete` 算完成，`incomplete` 披露 `incomplete_reasons`。按 `[交付]` 分报覆盖率、入库、缺陷与待修项。
+按入口逐例核断言、证据和回放，查 `checklist.remaining`。未测、阻塞、缺证或回放失败禁报全过。仅 `complete` 算完成，`incomplete` 披露 `incomplete_reasons`。按 `[交付]` 分报覆盖率、入库、缺陷与待修项。
 
 用本次 `data.report_id` 和 `data.report.task_id` 调 `autoskill_read({resource:"report",query:{report_id,task_id}})`。
 仅 `host_files.status` 为 `verified` 时把 `host_files.present_input` 交宿主 `present`，成功后才称已交付 `autoSkill交付/` 下 14 列 Excel、覆盖率报告和 Bug 清单。
 
 ## 非 DSH 终端
 
-按[CLI 命令与设计示例](references/commands.md)固定 `--session`，先查项目与资产。登录用 `record start <项目> --as-login`；业务先 `plan write` 冻结再 `record start <项目> --plan <TC-编号>`。
-均须 `check` 后 `record stop --title <名> --wait`，禁事后传 `--design`。回归后核覆盖率与完整报告。
+按[CLI 示例](references/commands.md)固定 `--session`，先查项目与资产。登录用 `record start <项目> --as-login`；业务先 `plan write` 冻结再 `record start <项目> --plan <TC-编号>`。
+均须 `check` 后 `record stop --title <名> --wait`，禁事后传 `--design`。回归核覆盖与报告。
 
-## 按需读取（勿开局全量读取）
+## 按需读取
 
-- [UI 定位、断言与批量提交](references/browser-recording.md) · [流程、并发与逐轮回复](references/flow.md)
+- [UI 录制与断言](references/browser-recording.md) · [流程与对话](references/flow.md)
 - [用例拆分与工作簿](references/test-cases/SKILL.md) · [API、回放与资产](references/replay-and-assets.md)
-- [失败取证与知识](references/diagnosis-knowledge.md) · [状态与报告恢复](references/state-contract.md)
+- [失败取证](references/diagnosis-knowledge.md) · [状态恢复](references/state-contract.md)
