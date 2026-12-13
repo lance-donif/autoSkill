@@ -92,12 +92,12 @@ export function auditStaticAst() {
 
   const dbSrc = readFileSync(join(ROOT, 'skills/autoskill/app/autoskill/database.mjs'), 'utf8');
   const schemaSrc = readFileSync(join(ROOT, 'skills/autoskill/app/autoskill/database-schema.sql'), 'utf8');
-  for (const token of ['PRAGMA synchronous=NORMAL', 'PRAGMA temp_store=MEMORY', 'PRAGMA cache_size=-32000']) {
+  for (const token of ['PRAGMA synchronous=NORMAL', 'PRAGMA temp_store=MEMORY', 'PRAGMA cache_size=-65536']) {
     if (!dbSrc.includes(token)) {
       issues.push(`database.mjs missing performance optimization: ${token}`);
     }
   }
-  for (const idx of ['results_by_project_case_id', 'results_by_project_status']) {
+  for (const idx of ['results_latest_cover', 'results_by_run_cover']) {
     if (!schemaSrc.includes(idx)) {
       issues.push(`database-schema.sql missing covering index: ${idx}`);
     }
@@ -226,7 +226,7 @@ export function auditDbPragmasAndIndexes() {
       const idxs = new Set(conn.prepare("SELECT name FROM sqlite_master WHERE type='index'").all().map((r) => r.name));
       if (jm !== 'wal') issues.push(`SQLite journal_mode is ${jm}, expected wal`);
       if (sync !== 1) issues.push(`SQLite synchronous is ${sync}, expected 1 (NORMAL)`);
-      for (const reqIdx of ['results_by_project_case_id', 'results_by_project_status']) {
+      for (const reqIdx of ['results_latest_cover', 'results_by_run_cover']) {
         if (!idxs.has(reqIdx)) issues.push(`Missing SQLite covering index: ${reqIdx}`);
       }
     }, { root: td });

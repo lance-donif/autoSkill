@@ -152,6 +152,9 @@ const COVERAGE_NEXT_ACTION_DEFAULTS = Object.freeze({
 function pickCompactList(data, keys, maxItems) {
   for (const key of keys) {
     if (Array.isArray(data[key])) return { key, ...boundItems(data[key], maxItems, slimCompactEntry) };
+    if (data[key] && typeof data[key] === 'object' && Array.isArray(data[key].items)) {
+      return { key, ...boundItems(data[key].items, maxItems, slimCompactEntry) };
+    }
   }
   return null;
 }
@@ -187,6 +190,9 @@ function slimCoverageResult(value, budget) {
   if (currentCase) summary.current_case = currentCase;
   const nextFeature = lifecycle.next_pending_feature ?? compactFeatureRef(data.next_pending_feature ?? data.next_feature ?? data.feature);
   if (nextFeature) summary.next_pending_feature = nextFeature;
+  if (data.gaps && !Array.isArray(data.gaps) && typeof data.gaps === 'object' && data.gaps.by_priority) {
+    summary.gaps = { total: data.gaps.total ?? 0, by_priority: data.gaps.by_priority };
+  }
   const list = pickCompactList(data, ['gaps', 'pending_features', 'cases', 'items', 'features', 'matrix', 'rows'], budget?.items ?? 5);
   if (list) summary.sample = { kind: list.key, total: list.total, omitted: list.omitted, items: list.items };
   copyScalarSummaryFields(summary, data);

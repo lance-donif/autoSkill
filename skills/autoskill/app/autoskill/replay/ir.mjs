@@ -23,6 +23,7 @@ export const CONTRACT_ASSERTIONS = {
   changed: [true, []],
   transition: [false, []],
   persisted: [false, []],
+  count: [false, []],
   delta: [true, []],
   response: [false, []],
   task_completed: [false, []],

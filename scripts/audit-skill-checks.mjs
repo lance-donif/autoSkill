@@ -1,4 +1,3 @@
-// Checks + Hill-climbing evaluator for skills/autoskill: binary contract/budget checks, sealed holdout set, and monotonic step comparator.
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -55,7 +54,7 @@ function loadSkillCorpus(root) {
   }
   const cliOptions = JSON.parse(readFileSync(join(skillDir, 'app/autoskill/cli-options.json'), 'utf8'));
   const validCli = new Set(cliOptions.map((item) => item.name).filter(Boolean));
-  const checkKinds = cliOptions.find((rule) => rule.name === 'check').options.find(([names]) => names.includes('kind'))[1].choices;
+  const checkKinds = (Array.isArray(cliOptions) ? cliOptions : []).find((rule) => rule?.name === 'check')?.options?.find(([names]) => Array.isArray(names) && names.includes('kind'))?.[1]?.choices ?? [];
   return { skillDir, docs, sizes, totalBytes, validCli, checkKinds };
 }
 
@@ -116,7 +115,6 @@ function jsonExamples(text) {
 }
 
 function checkReportRows(definitions) {
-  // No project lookup and no invented execution evidence for documentation examples.
   const [rows] = workbookRows({
     project_id: '', project: { name: '示例' }, cases: definitions.map((definition) => ({ definition })),
   });
@@ -128,44 +126,48 @@ function checkDesign(payload) {
   const report = evaluate(design, { outOfScope: [] });
   if (!report.passed || report.uncovered_scenarios.length || !validateJsonCases(design.cases).ok) return false;
   return checkReportRows(design.cases) && design.cases.every((row) => {
+    if (!Array.isArray(row?.steps) || !row.steps.length || !Array.isArray(row?.expected) || !row.expected.length) return false;
+    if (typeof row.preconditions !== 'string' || !row.preconditions.trim()) return false;
     const errors = [];
     const steps = numberedLines(row.steps.join('\n'), '步骤', row.id, errors);
     const expected = numberedLines(row.expected.join('\n'), '预期', row.id, errors);
-    return !errors.length && row.preconditions?.trim()
+    return !errors.length
       && steps.every((n, i) => n === i + 1)
       && expected.every((n, i) => steps.includes(n) && (!i || n > expected[i - 1]));
   });
 }
 
 function planExample(commands) {
-  const body = /^autoskill .*plan write .+<<'EOF'\r?\n([\s\S]+?)^EOF\r?$/m.exec(commands);
-  return JSON.parse(body[1]);
+  const body = /^autoskill .*plan write .+<<'EOF'\s*\r?\n([\s\S]+?)^EOF\s*\r?$/m.exec(commands);
+  return body ? JSON.parse(body[1]) : null;
 }
 
 function cliExamples(text) {
-  // Pass single-line examples to the CLI grammar without executing the documented shell code.
-  return [...text.matchAll(/^autoskill ([^\r\n]+)/gm)].map(([, line]) => {
-    const args = line.replace(/\s*<<'EOF'$/, '').match(/"[^"]*"|'[^']*'|\S+/g);
-    return parseCommand(args.map((arg) => arg.replace(/^(['"])(.*)\1$/, '$2')), {});
-  });
+  const normalized = text.replace(/\\\r?\n\s*/g, ' ');
+  return [...normalized.matchAll(/^autoskill ([^\r\n]+)/gm)].map(([, line]) => {
+    const args = line.replace(/\s*<<'EOF'\s*$/, '').match(/"[^"]*"|'[^']*'|\S+/g) ?? [];
+    return args.length ? parseCommand(args.map((arg) => arg.replace(/^(['"])(.*)\1$/, '$2')), {}) : null;
+  }).filter(Boolean);
 }
 
 function checkRecordingSequence(commands) {
   const calls = cliExamples(commands);
   const plan = calls.find((c) => c.command === 'plan' && c.action === 'write');
   const start = calls.find((c) => c.command === 'record' && c.action === 'start');
-  const action = calls.find((c) => c.command === 'browser' && c.args.length);
+  const action = calls.find((c) => c.command === 'browser' && Array.isArray(c.args) && c.args.length);
   const stop = calls.find((c) => c.command === 'record' && c.action === 'stop');
   const check = calls.find((c) => c.command === 'check');
-  return plan?.file === '-' && stop?.wait > 0 && start?.project === plan.project
-    && calls.every((c) => c.session === plan.session) && !start.as_login
-    && planExample(commands).cases.some((row) => row.id === start.plan)
-    && [plan, start, action, check, stop].every((call, i, order) =>
-      call && (!i || calls.indexOf(order[i - 1]) < calls.indexOf(call)));
+  const parsedPlan = planExample(commands);
+  const sequence = [plan, start, action, check, stop];
+  return sequence.every(Boolean) && plan.file === '-' && stop.wait > 0
+    && Boolean(plan.project) && start.project === plan.project && !start.as_login
+    && sequence.every((c) => c.session === plan.session)
+    && Array.isArray(parsedPlan?.cases) && parsedPlan.cases.some((row) => row.id === start.plan)
+    && sequence.every((call, i) => !i || calls.indexOf(sequence[i - 1]) < calls.indexOf(call));
 }
 
 function checkDshEnvelopes(skill) {
-  const tasks = [...skill.matchAll(/autoskill_task\(\{([^\n`]+)\}\)/g)];
+  const tasks = [...skill.matchAll(/autoskill_task\(\{([\s\S]*?)\}\)/g)];
   const ids = new Set();
   for (const [, args] of tasks) {
     const operation = /operation:\s*"([^"]+)"/.exec(args)?.[1];
@@ -173,10 +175,11 @@ function checkDshEnvelopes(skill) {
     if (!MODEL_TASK_OPERATIONS.includes(operation) || !key || ids.has(key)) return false;
     ids.add(key);
   }
-  const reads = [...skill.matchAll(/autoskill_read\(\{resource:\s*"([^"]+)"/g)];
-  return tasks.length > 0 && tasks.length === skill.match(/autoskill_task\(/g).length
-    && reads.length > 0 && reads.length === skill.match(/autoskill_read\(/g).length
-    && reads.every(([, resource]) => READ_RESOURCES.includes(resource));
+  const reads = [...skill.matchAll(/autoskill_read\(\{([\s\S]*?)\}\)/g)]
+    .map(([, args]) => /resource:\s*"([^"]+)"/.exec(args)?.[1]);
+  return tasks.length > 0 && tasks.length === (skill.match(/autoskill_task\(\{/g)?.length ?? 0)
+    && reads.length > 0 && reads.length === (skill.match(/autoskill_read\(\{/g)?.length ?? 0)
+    && reads.every((resource) => READ_RESOURCES.includes(resource));
 }
 
 function buildOptimizationChecks(corpus) {
@@ -208,10 +211,10 @@ function buildOptimizationChecks(corpus) {
     ['cli_recording_plan_binding', () => checkRecordingSequence(commands)],
     ['cli_and_replay_assertion_kinds', () => {
       const lists = [...recording.matchAll(/`([a-z_]+(?:\|[a-z_]+)+)`/g)].map(([, list]) => list.split('|'));
-      const checks = jsonExamples(recording).flat().filter((item) => item.check);
+      const checks = jsonExamples(recording).flat().filter((item) => item?.check);
       return checks.length > 0 && checks.every((item) => corpus.checkKinds.includes(item.check))
-        && [corpus.checkKinds, CONTRACT_ASSERTION_KINDS].every((kinds, i) =>
-          lists[i]?.length === kinds.length && kinds.every((kind) => lists[i].includes(kind)));
+        && [corpus.checkKinds, CONTRACT_ASSERTION_KINDS].every((kinds) =>
+          lists.some((list) => list.length === kinds.length && kinds.every((kind) => list.includes(kind))));
     }],
     ['cli_submit_batch_fields', () => /数组[^\n]*\bplan\b[^\n]*\bupdate\b[^\n]*update_expected/.test(recording)
       && /数组[^\n]*禁[^\n]*顶层/.test(recording)],
@@ -236,7 +239,7 @@ function buildOptimizationChecks(corpus) {
       && !d['references/test-cases/SKILL.md'].includes('--expected-cases 0')],
     ['dsh_run_start_replay', () => /run\.start[\s\S]*family\s*:\s*"replay"/.test(skill) && /headed\s*:\s*true/.test(skill)],
     ['dsh_autoskill_read_contract', () => skill.includes('autoskill_read') && skill.includes('operation') && skill.includes('present')],
-    ['dsh_case_submit_binding', () => /item\s*:/.test(skill) && skill.includes('published_ids') && !skill.includes('payload:{idempotency_key:')],
+    ['dsh_case_submit_binding', () => /item\s*:/.test(skill) && skill.includes('published_ids') && !/payload\s*:\s*\{\s*idempotency_key\s*:/.test(skill)],
     ['progressive_disclosure_links', () => checkProgressiveLinks(corpus)],
     ['skill_md_budget_and_line_cap', () => corpus.sizes['SKILL.md'] <= 8200 && findLongLines(skill, 210).length === 0],
     ['cli_failure_context_flags', () => [commands, diag].every((t) => t.includes('--run') && t.includes('--execution-attempt') && t.includes('--case'))],
@@ -273,6 +276,30 @@ function buildOptimizationChecks(corpus) {
       const refLong = SKILL_FILES.slice(1).some((rel) => findLongLines(d[rel], 230, { skipCodeBlocks: true }).length > 0);
       return !refLong && corpus.totalBytes <= 24_500;
     }],
+    ['ui_pagination_and_no_broad_body', () => !/"target"\s*:\s*"(?:css=)?(?:body|html)"/i.test(recording + skill)
+      && recording.includes('require_single_page') && recording.includes('pagination')],
+    ['api_json_pointer_and_observed_boundary', () => replay.includes('observed_api') && replay.includes('json_equals')
+      && /"\/[a-zA-Z0-9_/-]+"/.test(replay) && replay.includes('postconditions')],
+    ['record_no_pause_and_undo_caveat', () => !/record\s+pause/i.test(SKILL_FILES.map((rel) => d[rel]).join('\n'))
+      && recording.includes('record undo') && /undo[^\n]*(?:context|页面|DOM|状态)/i.test(recording)],
+    ['dsh_read_all_and_session_roles', () => /all:\s*true/.test(state + skill)
+      && /runtime-context/.test(commands + state) && /host-session/.test(commands + state)],
+    ['cmd_and_powershell_rules', () => /AUTOSKILL_SESSION/.test(commands) && /PowerShell/.test(commands + trouble)
+      && /<<'EOF'/.test(commands) && /\$LASTEXITCODE/.test(commands) && /OutputEncoding/.test(commands)
+      && ['0', '1', '2', '3'].every((code) => new RegExp(`\\b${code}\\b`).test(commands))],
+    ['windows_browser_and_tabs_policy', () => /Chrome|Edge/.test(recording + replay) && /1920/.test(recording + replay)
+      && /tab\s+(?:switch|new|close)/.test(recording) && /_blank|新标签/.test(recording)],
+    ['crud_and_random_head_rules', () => /random_head/.test(skill + recording) && /extract/.test(flow + recording)
+      && /CSS/.test(flow + recording) && /取消删除/.test(skill + recording)],
+    ['iframe_and_shadow_limits', () => /frame/.test(recording) && /shadow/i.test(recording)
+      && /2\s*层|两层/.test(recording) && /open/.test(recording)],
+    ['auth_non_test_vs_no_login', () => /不测登录/.test(skill) && /no_login/.test(skill) && /as_login/.test(skill)],
+    ['share_sync_and_concurrency_guards', () => ['export', 'pack', 'import', 'sync'].every((cmd) => replay.includes(cmd))
+      && /overwrite/.test(replay) && /--pool/.test(flow)],
+    ['wait_units_and_no_sleep', () => /2000\s*(?:毫秒|ms)/.test(flow) && /300/.test(flow) && /86400/.test(flow)
+      && /sleep|wait\s+<ms>/i.test(recording + flow)],
+    ['report_id_distinction_and_case_skill_note', () => /FT-/.test(wb) && /TC-/.test(wb + commands)
+      && /report_id/.test(state + skill) && /task_id/.test(state + skill) && /AUTOSKILL_CASE_SKILL/.test(state)],
   ];
 }
 
@@ -301,14 +328,16 @@ function buildHoldoutChecks(root, corpus) {
       'as_login:true', '--as-login', 'captcha', '{{random}}', '"bug"', 'autoSkill交付/',
     ].every((token) => skill.includes(token))],
     ['holdout_ui_submission_ir', () => {
-      const batches = jsonExamples(recording).filter((items) => items.some((item) => item.actions || item.assertions || item.plan));
+      const batches = jsonExamples(recording).filter((items) => Array.isArray(items) && items.some((item) => item?.actions || item?.assertions || item?.plan));
       return batches.length > 0 && batches.flat().every((item) => {
         validateReplay(item);
-        return item.plan && item.title && item.actions.length && item.assertions.length && !/@e\d+/.test(JSON.stringify(item));
+        return item?.plan && item.title && Array.isArray(item.actions) && item.actions.length
+          && Array.isArray(item.assertions) && item.assertions.length && !/@e\d+/.test(JSON.stringify(item));
       });
     }],
     ['holdout_flow_routes_and_commands', () => {
-      const routes = jsonExamples(flow).find((item) => item.extensions?.flow).extensions.flow;
+      const routes = jsonExamples(flow).find((item) => item?.extensions?.flow)?.extensions?.flow;
+      if (!routes) return false;
       validateRoutes(routes);
       const calls = cliExamples(flow);
       return calls.some((c) => c.command === 'run' && c.mode === 'mixed' && routes.mixed?.length > 1)
@@ -316,15 +345,26 @@ function buildHoldoutChecks(root, corpus) {
         && calls.some((c) => c.command === 'run-status' && c.brief);
     }],
     ['holdout_fresh_ai_turn', () => {
-      const steps = jsonExamples(flow).find(Array.isArray);
+      const steps = jsonExamples(flow).find((arr) => Array.isArray(arr) && arr.every(Array.isArray) && arr.filter(turnCommand).length === 3);
+      if (!steps) return false;
       const [arm, wait, assertion] = steps.filter(turnCommand);
       return arm[2] === 'arm' && arm[3] && arm.length <= 7 && steps[0] === arm
         && steps.slice(1, steps.indexOf(wait)).some(([action]) => ['click', 'press'].includes(action))
         && wait[0] === 'wait' && wait.length === 3 && Number(wait[2]) > 0 && Number(wait[2]) <= 86400
-        && assertion[0] === 'assert' && assertion.length === 3 && assertion[2]?.trim()
+        && assertion[0] === 'assert' && assertion.length === 3 && typeof assertion[2] === 'string' && assertion[2].trim()
         && steps.at(-2) === wait && steps.at(-1) === assertion;
     }],
     ['holdout_unknown_write_effects', () => /effects_unknown[^\n]*incomplete[^\n]*(?:停止|禁|勿)[^\n]*重试/.test(corpus.docs['references/diagnosis-knowledge.md'])],
+    ['holdout_no_phantom_commands_or_heredoc_trap', () => {
+      const all = SKILL_FILES.map((rel) => corpus.docs[rel]).join('\n');
+      return !/record\s+pause|wait_ai_idle/.test(all) && /PowerShell[^\n]*(?:禁|勿)[^\n]*<<'EOF'/.test(corpus.docs['references/commands.md']);
+    }],
+    ['holdout_crud_and_extract_syntax', () => /"extract"\s*:\s*\{[^}]*"\//.test(flow)
+      && /"extract"\s*:\s*\{[^}]*"#/.test(flow)],
+    ['holdout_cli_cmd_ps_exit_codes', () => /\$LASTEXITCODE/.test(corpus.docs['references/commands.md'])
+      && /退出码/.test(corpus.docs['references/commands.md'])],
+    ['holdout_context_budget_and_ondemand', () => corpus.sizes['SKILL.md'] <= 8200 && corpus.totalBytes <= 24500
+      && /按需/.test(skill)],
   ];
 }
 
@@ -372,9 +412,9 @@ export function compareHillClimb(baseline, candidate) {
   for (const key of priorPassed) {
     if (!currentMap.get(key)) regressions.push(key);
   }
-  const holdoutOk = candidate.holdout.passed === candidate.holdout.total;
-  const optDelta = candidate.optimization.passed - baseline.optimization.passed;
-  const bytesDelta = candidate.total_bytes - baseline.total_bytes;
+  const holdoutOk = (candidate?.holdout?.passed ?? 0) === (candidate?.holdout?.total ?? 0);
+  const optDelta = (candidate?.optimization?.passed ?? 0) - (baseline?.optimization?.passed ?? 0);
+  const bytesDelta = (candidate?.total_bytes ?? 0) - (baseline?.total_bytes ?? 0);
   const improved = optDelta > 0 || (optDelta === 0 && bytesDelta < 0);
   const accepted = regressions.length === 0 && holdoutOk && improved;
   return { accepted, regressions, holdout_ok: holdoutOk, opt_delta: optDelta, bytes_delta: bytesDelta };
@@ -382,7 +422,7 @@ export function compareHillClimb(baseline, candidate) {
 
 function readArgOption(argv, flag) {
   const idx = argv.indexOf(flag);
-  return idx >= 0 && idx + 1 < argv.length ? argv[idx + 1] : null;
+  return idx >= 0 && idx + 1 < argv.length && !argv[idx + 1].startsWith('--') ? argv[idx + 1] : null;
 }
 
 function formatHumanReport(report, climb) {

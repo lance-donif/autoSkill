@@ -160,14 +160,22 @@ function readPlanWorkbook(xlsx, projectId, { requireMatchingMeta = false } = {})
 }
 
 function collectPlanWorkbookCandidates(projectId, root) {
-  const candidates = [];
+  const candidates = [
+    { xlsx: join(caseSkill(root), 'cases.xlsx'), requireMatchingMeta: true },
+  ];
   const byProjectFile = join(localPath(root), 'case-plans', 'by-project.json');
   if (existsSync(byProjectFile)) {
     try {
       const map = JSON.parse(readFileSync(byProjectFile, 'utf8'));
       const entry = isRecord(map) ? map[projectId] : null;
       if (entry?.folder) {
-        candidates.push({ xlsx: join(String(entry.folder), 'cases.xlsx'), requireMatchingMeta: true });
+        let folder;
+        try {
+          folder = dataRefs.resolve(entry.folder, root);
+        } catch {
+          folder = expandHome(String(entry.folder));
+        }
+        candidates.push({ xlsx: join(folder, 'cases.xlsx'), requireMatchingMeta: true });
       }
     } catch {
       // Ignore unreadable index file.
@@ -209,7 +217,6 @@ function collectPlanWorkbookCandidates(projectId, root) {
       // Ignore unreadable design-plans directory.
     }
   }
-  candidates.push({ xlsx: join(caseSkill(root), 'cases.xlsx'), requireMatchingMeta: true });
   return candidates;
 }
 

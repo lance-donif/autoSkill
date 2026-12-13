@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { statSync } from 'node:fs';
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve as resolvePath } from 'node:path';
 import { isRecord, readJson, writeJson } from './files.mjs';
 import { withNamedLock } from './locking.mjs';
@@ -12,6 +13,44 @@ const fileSnapshots = new Map();
 
 export function withValues(values, callback) {
   return snapshots.run(values, callback);
+}
+
+
+function keyFile(root) {
+  return resolvePath(join(localPath(root), '.credentials.key'));
+}
+
+function loadOrCreateKey(root) {
+  const kf = keyFile(root);
+  if (existsSync(kf)) {
+    const raw = Buffer.from(readFileSync(kf, 'utf8').trim(), 'hex');
+    if (raw.length === 32) return raw;
+  }
+  const key = randomBytes(32);
+  writeFileSync(kf, key.toString('hex'), { encoding: 'utf8', mode: 0o600 });
+  try { chmodSync(kf, 0o600); } catch { /* ignore on win32 */ }
+  return key;
+}
+
+function encryptSecretValue(value, root) {
+  if (typeof value !== 'string' || value.startsWith('enc:v1:')) return value;
+  const key = loadOrCreateKey(root);
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  const enc = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `enc:v1:${iv.toString('hex')}:${tag.toString('hex')}:${enc.toString('hex')}`;
+}
+
+function decryptSecretValue(value, root) {
+  if (typeof value !== 'string' || !value.startsWith('enc:v1:')) return value;
+  const parts = value.slice(7).split(':');
+  if (parts.length !== 3) return value;
+  const [ivHex, tagHex, encHex] = parts;
+  const key = loadOrCreateKey(root);
+  const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'));
+  decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+  return Buffer.concat([decipher.update(Buffer.from(encHex, 'hex')), decipher.final()]).toString('utf8');
 }
 
 function credentialsFile(root) {
@@ -63,9 +102,10 @@ function readSnapshot(root) {
   return { values, frozen: false };
 }
 
-function lookupFromSnapshot(snap, name) {
+function lookupFromSnapshot(snap, name, root = workspace()) {
   if (snap.frozen) return Object.hasOwn(snap.values, name) ? snap.values[name] ?? null : null;
-  const saved = Object.hasOwn(snap.values, name) ? snap.values[name] : null;
+  const raw = Object.hasOwn(snap.values, name) ? snap.values[name] : null;
+  const saved = raw === null ? null : decryptSecretValue(raw, root);
   return saved ?? process.env[name] ?? null;
 }
 
@@ -75,8 +115,9 @@ export function setSecret(name, value, root = workspace()) {
   }
   if (typeof value !== 'string') throw new TypeError('凭据值需要是文字');
   edit(root, (values, file) => {
-    const next = { ...values, [name]: value };
+    const next = { ...values, [name]: encryptSecretValue(value, root) };
     writeJson(file, next);
+    try { chmodSync(file, 0o600); } catch { /* ignore on win32 */ }
     updateCache(file, next);
   });
 }
@@ -95,14 +136,14 @@ export function names(root = workspace()) {
 }
 
 export function getSecret(name, root = workspace()) {
-  return lookupFromSnapshot(readSnapshot(root), name);
+  return lookupFromSnapshot(readSnapshot(root), name, root);
 }
 
 export function getSecrets(wanted, root = workspace()) {
   const snap = readSnapshot(root);
   const out = {};
   for (const name of wanted) {
-    out[name] = lookupFromSnapshot(snap, name);
+    out[name] = lookupFromSnapshot(snap, name, root);
   }
   return out;
 }
@@ -120,22 +161,22 @@ export function references(value) {
   return found;
 }
 
-function resolveWithSnapshot(value, snap) {
+function resolveWithSnapshot(value, snap, root = workspace()) {
   if (typeof value === 'string') {
     return value.replace(REF, (_match, name) => {
-      const found = lookupFromSnapshot(snap, name);
+      const found = lookupFromSnapshot(snap, name, root);
       if (found === null) throw new Error(`缺少凭据 ${name}：请运行 autoskill secret set ${name}`);
       if (typeof found !== 'string') throw new TypeError(`凭据 ${name} 需要是文字`);
       return found;
     });
   }
-  if (Array.isArray(value)) return value.map((item) => resolveWithSnapshot(item, snap));
+  if (Array.isArray(value)) return value.map((item) => resolveWithSnapshot(item, snap, root));
   if (isRecord(value)) {
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, resolveWithSnapshot(item, snap)]));
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, resolveWithSnapshot(item, snap, root)]));
   }
   return value;
 }
 
 export function resolve(value, root = workspace()) {
-  return resolveWithSnapshot(value, readSnapshot(root));
+  return resolveWithSnapshot(value, readSnapshot(root), root);
 }

@@ -38,11 +38,11 @@ DSH 只用原生工具，终端见 CLI。任务内复用会话。无写授权只
 
 ### 4. 一例一验一提交
 
-- 从干净状态按冻结编号操作，草稿混乱用 `["restart"]`。获准全测时同模块按新增（唯一值加 `{{random}}`）→ 查询同值、排除和清空 → 编辑 → 状态与配置 → 异常、边界、取消 → 删除。刷新重查落库、库存、金额和状态，勿只看 Toast。
+- 从干净状态按冻结编号操作，草稿混乱用 `["restart"]`。获准全测时同模块按新增（唯一值 `{{random}}`，截断字段 `{{random_head:N}}`）→ 查询同值、排除和清空 → 编辑 → 状态与配置 → 异常、边界、取消删除 → 确认删除。刷新重查落库、库存、金额和状态，勿只看 Toast。
 - 业务断言如 `["assert","contains","@eN","预期"]`。对话每轮先 `["wait","ai","arm",".assistant",".done"]`，发送后 `["wait","ai","3600"]` 再 `["assert","reply_contains","预期"]`。
 - 断言后立即提交草稿，禁传 `actions/assertions`。
   `autoskill_task({operation:"case.submit",request_id:"s1",payload:{case_id:"TC-001",module:"订单",title:"验证订单状态",steps:["1. 重开详情"],expected:["1. 显示已支付"]}})`
-  清单用 `item:1`（填 `n`）沿用原文。免登录才加 `no_login:true`。确认产品缺陷保留断言并加 `"bug":"实际现象"`，禁改松预期。
+  清单用 `item:1`（填 `n`）沿用原文。不测登录但业务需登录时仍须提交 `as_login:true`；仅全站免登录才加 `no_login:true`。确认产品缺陷保留断言并加 `"bug":"实际现象"`，禁改松预期。
 - 看 `[回放]` 和入库的 `published_ids`。空列表勿报通过，按[排障](references/troubleshooting.md)区分待验、复用和失败。
 
 ### 5. 核对并交付
@@ -59,7 +59,7 @@ DSH 只用原生工具，终端见 CLI。任务内复用会话。无写授权只
 按[CLI 命令与设计示例](references/commands.md)固定 `--session`，先查项目和资产。登录前置用 `record start <项目> --as-login`。业务先 `plan write` 冻结，再 `record start <项目> --plan <TC-编号>`。
 均须 `check` 后 `record stop --title <名> --wait`，禁事后传 `--design`。回归后核对覆盖率和完整报告。
 
-## 按需读取
+## 按需读取（勿开局全量读取）
 
 - [UI 定位、断言与批量提交](references/browser-recording.md) · [流程、并发与逐轮回复](references/flow.md)
 - [用例拆分与工作簿](references/test-cases/SKILL.md) · [API、回放与资产](references/replay-and-assets.md)

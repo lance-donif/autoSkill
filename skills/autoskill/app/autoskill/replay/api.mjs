@@ -390,12 +390,27 @@ function checks(caseObj, response, parsed, elapsedMs) {
       actual,
     });
   }
-  for (const wanted of rules.body_contains ?? []) {
+  const bodyContains = Array.isArray(rules.body_contains)
+    ? rules.body_contains
+    : (typeof rules.body_contains === 'string' && rules.body_contains ? [rules.body_contains] : []);
+  for (const wanted of bodyContains) {
     rows.push({
       name: '响应内容包含',
       passed: response.text.includes(wanted),
       expected: wanted,
       actual: response.text.includes(wanted) ? '已包含' : '未包含',
+    });
+  }
+  const bodyNotContains = Array.isArray(rules.body_not_contains)
+    ? rules.body_not_contains
+    : (typeof rules.body_not_contains === 'string' && rules.body_not_contains ? [rules.body_not_contains] : []);
+  for (const unwanted of bodyNotContains) {
+    const absent = !response.text.includes(unwanted);
+    rows.push({
+      name: '响应内容不包含',
+      passed: absent,
+      expected: `不包含 ${unwanted}`,
+      actual: absent ? '未包含' : '意外包含',
     });
   }
   if (Object.hasOwn(rules, 'max_ms')) {

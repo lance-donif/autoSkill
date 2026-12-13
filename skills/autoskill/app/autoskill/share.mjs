@@ -349,10 +349,17 @@ function _importProject(zip, projectId, members, overwrite, rootDir) {
   const requirementRecords = members.includes(`${prefix}analysis/requirements.json`)
     ? readJsonMember(zip, `${prefix}analysis/requirements.json`)
     : null;
+  let backupDir = null;
   if (hasProject && overwrite) {
     _keepLocalReports(projectId, rootDir);
+    const existingDir = projectPath(projectId, rootDir);
+    if (existsSync(existingDir)) {
+      backupDir = `${existingDir}.import-backup-${Date.now()}`;
+      renameSync(existingDir, backupDir);
+    }
     deleteProject(projectId, rootDir);
   }
+  try {
   createProject(
     meta.name || projectId,
     meta.start_url || meta.url || config.base_url || '',
@@ -390,12 +397,21 @@ function _importProject(zip, projectId, members, overwrite, rootDir) {
   const configured = new Set(listSecretNames(rootDir));
   const missingSecrets = projectSecretRefs({ auth, config, cases: normalizedCases }).filter((name) => !configured.has(name));
 
+  if (backupDir && existsSync(backupDir)) rmSync(backupDir, { recursive: true, force: true });
   return {
     id: projectId,
     name: meta.name || projectId,
     cases: normalizedCases.length,
     missing_secrets: missingSecrets,
   };
+  } catch (err) {
+    if (backupDir && existsSync(backupDir)) {
+      const targetDir = projectPath(projectId, rootDir);
+      if (existsSync(targetDir)) rmSync(targetDir, { recursive: true, force: true });
+      renameSync(backupDir, targetDir);
+    }
+    throw err;
+  }
 }
 
 export function importPack(archivePath, { overwrite = false, root = workspace() } = {}) {

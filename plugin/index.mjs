@@ -241,10 +241,12 @@ export async function apply(ctx, config = {}) {
     }
   };
   let exited = false;
+  let respawnCount = 0;
+  let activeChild = child;
   let exitReason;
   let force;
   const onHostExit = () => {
-    if (!exited || jobHandle) killProcessTree(child, jobHandle, win32Mod);
+    if (!exited || jobHandle) killProcessTree(activeChild, jobHandle, win32Mod);
     jobHandle = null;
   };
   process.once('exit', onHostExit);
@@ -258,8 +260,16 @@ export async function apply(ctx, config = {}) {
       const unexpected = !lifetime.signal.aborted;
       const failed = codeOrError instanceof Error || (typeof codeOrError === 'number' && codeOrError !== 0);
       exitReason = codeOrError instanceof Error ? codeOrError.message : signal ?? codeOrError;
-      if (unexpected && hostStatus.dashboard_origin) {
-        startupFailed('autoSkill 仪表盘进程已退出，请重新启用插件。');
+      if (unexpected && hostStatus.dashboard_origin && !lifetime.signal.aborted) {
+        startupFailed('autoSkill 仪表盘进程已退出，正在尝试自动拉起...');
+        if (respawnCount < 3) {
+          respawnCount += 1;
+          setTimeout(() => {
+            if (!lifetime.signal.aborted) {
+              void respawnDashboard().catch(() => undefined);
+            }
+          }, 500).unref();
+        }
       }
       emitRuntimeLog(spec.workspace, unexpected || failed ? 'warn' : 'info', 'plugin.exit', {
         status: codeOrError instanceof Error ? undefined : codeOrError,
@@ -276,9 +286,9 @@ export async function apply(ctx, config = {}) {
     if (!lifetime.signal.aborted) {
       lifetime.abort();
       if (!exited) {
-        try { child.stdin.end(); } catch { /* ignore */ }
+        try { activeChild.stdin.end(); } catch { /* ignore */ }
         force = setTimeout(() => {
-          killProcessTree(child, jobHandle, win32Mod);
+          killProcessTree(activeChild, jobHandle, win32Mod);
           jobHandle = null;
         }, FORCE_KILL_TIMEOUT_MS);
         force.unref();
@@ -287,6 +297,36 @@ export async function apply(ctx, config = {}) {
       }
     }
     return closed;
+  }
+
+  async function respawnDashboard() {
+    if (lifetime.signal.aborted) return;
+    const nextChild = spawn(spec.node, spec.args, { cwd: spec.cwd, windowsHide: true, stdio: ['pipe', 'ignore', 'inherit'],
+      env: { ...process.env, ...spec.env, AUTOSKILL_INSTANCE_ID: instance, AUTOSKILL_HOST_PIPE: '1' } });
+    activeChild = nextChild;
+    exited = false;
+    if (jobHandle && nextChild.pid && win32Mod?.assignPidToJob) {
+      try { win32Mod.assignPidToJob(jobHandle, nextChild.pid); } catch { /* ignore */ }
+    }
+    nextChild.once('error', (err) => { exited = true; startupFailed('autoSkill 仪表盘重连失败：' + err.message); });
+    nextChild.once('exit', () => { exited = true; });
+    nextChild.stdin.on('error', () => undefined);
+    const retryDeadline = performance.now() + 15000;
+    while (!exited && !lifetime.signal.aborted && performance.now() < retryDeadline) {
+      try {
+        const res = await fetch(spec.origin + '/api/status', { signal: AbortSignal.timeout(1500) });
+        if (res.ok) {
+          const b = await res.json();
+          if (b?.name === 'autoSkill' && b.instance === instance) {
+            hostStatus = { dashboard_origin: spec.origin };
+            respawnCount = 0;
+            emitRuntimeLog(spec.workspace, 'info', 'plugin.respawn', { meta: { port: spec.port } });
+            return;
+          }
+        }
+      } catch { /* waiting */ }
+      await delay(300, undefined, { signal: lifetime.signal }).catch(() => undefined);
+    }
   }
 
   let skillDisposers = [];

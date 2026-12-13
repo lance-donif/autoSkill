@@ -40,3 +40,33 @@ test('DSH compaction re-injects a lost task snapshot exactly once, retaining the
   assert.equal(restored.length, 1);
   assert.match(restored[0].content[0].text, /"published_cases":2/);
 });
+
+test('DSH coverage.gaps projection preserves gaps.by_priority and gap sample items', async () => {
+  const agent = { session: { id: 'test', requestContext: () => ({ contextWindow: 128000 }) } };
+  const host = { get: () => ({ measure: () => ({ totalTokens: 0 }) }) };
+  const payload = {
+    ok: true,
+    operation: 'coverage.gaps',
+    request_state: 'completed',
+    data: {
+      lifecycle_phase: 'DESIGNING',
+      gaps: {
+        total: 2,
+        by_priority: { P0: 1, P1: 1, P2: 0 },
+        items: [
+          { feature_id: 'F1', priority: 'P0', reason: '缺少异常场景' },
+          { feature_id: 'F2', priority: 'P1', reason: '缺少边界场景' },
+        ],
+      },
+    },
+  };
+  const taskTool = toolDefinitions({ task: async () => payload }, host)
+    .find(item => item.name === 'autoskill_task');
+  const args = { operation: 'coverage.gaps', request_id: 'gap1', payload: {} };
+  const value = await taskTool.execute(args, { agent });
+  const rendered = JSON.parse(taskTool.output.render(args, structuredClone(value))[0].text);
+  assert.deepEqual(rendered.data.gaps, { total: 2, by_priority: { P0: 1, P1: 1, P2: 0 } });
+  assert.equal(rendered.data.sample.kind, 'gaps');
+  assert.equal(rendered.data.sample.total, 2);
+  assert.equal(rendered.data.sample.items[0].feature_id, 'F1');
+});

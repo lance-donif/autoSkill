@@ -35,7 +35,7 @@ export function pendingDeliveries(host = 'dsh', { offset = 0, limit = 50 } = {})
     try {
       const total = conn.prepare("SELECT COUNT(*) AS n FROM host_outbox WHERE host = ? AND state != 'delivered'").get(host).n;
       const rows = offset < total
-        ? conn.prepare("SELECT * FROM host_outbox WHERE host = ? AND state != 'delivered' ORDER BY created_at, id LIMIT ? OFFSET ?").all(host, limit, offset)
+        ? conn.prepare("SELECT h.* FROM (SELECT id FROM host_outbox WHERE host = ? AND state != 'delivered' ORDER BY created_at, id LIMIT ? OFFSET ?) k JOIN host_outbox h ON h.id = k.id ORDER BY h.created_at, h.id").all(host, limit, offset)
         : [];
       const items = rows.map((r) => view({ ...r }));
       conn.exec('COMMIT');

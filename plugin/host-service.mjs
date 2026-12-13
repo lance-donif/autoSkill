@@ -238,7 +238,7 @@ function replayPage(value, query) {
 
 function extractCompactionPatch(operation, requestId, payload, data, identity) {
   const frozenCases = [];
-  for (const list of [payload?.cases, payload?.scenarios, data?.scenarios, data?.scope?.remaining]) {
+  for (const list of [payload?.cases, payload?.scenarios, data?.scenarios, data?.scope?.remaining, data?.freeze?.design?.cases]) {
     if (!Array.isArray(list)) continue;
     for (const item of list) {
       const cid = item?.case_id ?? item?.id ?? item?.scenario_id;
@@ -256,7 +256,7 @@ function extractCompactionPatch(operation, requestId, payload, data, identity) {
     identity,
     data,
     _step_status: data?._step_status,
-    ...(frozenCases.length ? { frozen_case_ids: frozenCases } : {}),
+    ...(frozenCases.length ? { frozen_case_ids: [...new Set(frozenCases)] } : {}),
     ...(failedCases.length ? { failed_cases: failedCases } : {}),
   };
 }
@@ -466,8 +466,7 @@ export class HostService {
       && ['validation_error', 'selection_required'].includes(saved.result?.error?.code);
     const alwaysRun =
       args.operation === 'report.build'
-      || READ_ONLY_TASK_OPERATIONS.includes(args.operation)
-      || (args.operation === 'case.submit' && !JSON.stringify(payload).includes('"actions"'));
+      || READ_ONLY_TASK_OPERATIONS.includes(args.operation);
     return await this.journal.serial(id, requestId, async () => {
       const saved = await this.journal.get(id, requestId);
       const previous = alwaysRun && saved?.operation === args.operation ? null : saved;

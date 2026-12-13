@@ -49,7 +49,10 @@ async function tabCommand(state, command, value) {
     const ids = await Promise.all(tabs.values());
     const page = target == null ? state.page : [...tabs.keys()][ids.includes(target) ? ids.indexOf(target) : Number(target)];
     if (!page) throw new Error('找不到指定标签页');
-    if (command === 'close') await page.close();
+    if (command === 'close') {
+      if (tabs.size <= 1) throw new Error('至少保留一个标签页，无法关闭最后一个标签页');
+      await page.close();
+    }
     else { await page.bringToFront(); state.page = page; }
   }
   return { tabs: await Promise.all([...tabs].map(async ([page, id], index) => ({

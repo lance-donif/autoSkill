@@ -235,7 +235,11 @@ export function register(app) {
       if (!saved) throw new HttpException(404, '运行不存在');
       const run = { ...saved };
       const rows = connection.prepare('SELECT * FROM results WHERE run_id = ? ORDER BY id').all(runId).map((r) => ({ ...r }));
-      const missing = connection.prepare(`${metrics.PLANNED_RESULTS} AND plan.id=? ORDER BY target.key`).all(runId).map((r) => ({ ...r }));
+      const nonPrereqCount = rows.filter((r) => !r.prerequisite).length;
+      const needsPlanned = run.family === 'replay' && Number(run.total || 0) > 0 && nonPrereqCount < Number(run.total || 0);
+      const missing = needsPlanned
+        ? connection.prepare(`${metrics.PLANNED_RESULTS} AND plan.id=? ORDER BY target.key`).all(runId).map((r) => ({ ...r }))
+        : [];
       const results = rows.map((row) => resultView(row, { connection }));
       for (const row of missing) results.push(resultView(row, { connection }));
       supplementUiSteps(run, results);

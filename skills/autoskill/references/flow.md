@@ -7,7 +7,7 @@
   "mixed":["TC-API-002","TC-UI-002","TC-API-003"]}}}
 ```
 
-上游用 `"extract":{"order_id":"/id"}`（API 的 JSON 指针）或 `"extract":{"receipt":"#receipt"}`（UI 唯一元素文本）。下游用 `{{order_id}}`、`{{receipt}}`。`{{RAND}}` 由运行生成。
+上游提取：API 用 JSON Pointer `"extract":{"order_id":"/id"}`，UI 仅接受唯一 CSS 选择器 `"extract":{"receipt":"#receipt"}`。下游用 `{{order_id}}`、`{{receipt}}`。`{{RAND}}` 由运行生成。
 
 ```sh
 autoskill run shop --case TC-UI-001 --mode mixed --async

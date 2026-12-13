@@ -1250,6 +1250,15 @@ export function undo() {
   const rec = current();
   if (!rec.steps.length) throw new RecordError('还没有记录任何步骤');
   const removed = rec.steps.pop();
+  if (removed?.op === 'ai_turn' || removed?.turn_id) {
+    Reflect.deleteProperty(rec, 'turn');
+  }
+  const prevWithCtx = [...rec.steps].reverse().find((step) => Array.isArray(step?.context));
+  if (!rec.steps.length) {
+    rec.context = [];
+  } else if (Array.isArray(removed?.context)) {
+    rec.context = prevWithCtx ? structuredClone(prevWithCtx.context) : [];
+  }
   saveRec(rec);
   return { removed: ir.describe(removed), remaining: rec.steps.length, note: '只撤销了记录；页面上已经发生的操作不会回退' };
 }

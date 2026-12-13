@@ -40,3 +40,8 @@ autoskill --session qa1 record stop --title 验证支付状态 --wait
 ## 在受限沙箱里
 
 启动失败用 `autoskill doctor --launch` 诊断。在获准宿主运行 `autoskill dashboard`，沿用宿主绑定或设 `AUTOSKILL_BRIDGE=on`。其他参数查子命令 `--help`。
+
+## CMD 与 PowerShell（退出码 0/1/2/3）
+
+- 退出码：`0` 通过，`1` 门禁/用例未过，`2` 参数/阻塞/超时，`3` 缺运行时。`--runtime-context` 桥接、`--host-session` 宿主、`--session` 任务。
+- PowerShell 禁 `<<'EOF'`（改 `@'...'@ |` 或 `.json`），`'@e5'` 加引号，含 `$` 用单引号；PS 5.1 设 `$OutputEncoding=[Text.UTF8Encoding]::new($false)`，看 `$LASTEXITCODE`。

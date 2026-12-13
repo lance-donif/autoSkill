@@ -29,3 +29,11 @@
   "actions":[{"action":"fill","target":"testid=name","value":""},{"action":"click","target":"testid=save"}],
   "assertions":[{"assertion":"contains","target":"testid=err","expected":"请输入名称"}]}]
 ```
+
+## 窗口、iframe 与稳定性边界
+
+- 浏览器：`AUTOSKILL_CHROMIUM` > `system`（Chrome > Edge）> 内置；headless 固定 `1920x1080`，headed `--start-maximized`。
+- `tab new|list|switch|close` 切页；`target="_blank"` 新标签自动聚焦，勿关末页。
+- `frame`/`shadow` 自动穿透 2 层（≥3 层用 `browser frame <定位>`），Shadow 仅 `open`；切 `frame`/`shadow`/`tab` 后重跑 `snapshot`。
+- `record undo` 仅退步骤记录，不回滚 DOM/`context`/`turn`；禁 `record stop --design` 及固定 `sleep`/`wait <ms>` 断言。
+- `table_sum_equals` 遇分页判 `Blocked`，需单页或 `pagination.mode:"require_single_page"`。

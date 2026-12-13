@@ -26,3 +26,9 @@
 `Draft → Recorded → Verified → Stable`。异常分 `Flaky / Broken / Blocked`，禁删败充过。
 
 窗口优先级 `--headed/--headless` > `AUTOSKILL_HEADED` > 偏好。
+
+- `observed_api` 仅观察候选；正式 `api` 须补 `json_equals`（JSON Pointer 如 `"/data/id"`）或 `schema`。
+
+## 导出与同步
+
+- `export postman|scripts`、`pack [--full]`（去 `SENSITIVE_KEYS`）、`import`（`overwrite` 先删原项目）、`sync scan|status|export|import`（仅 `passed`）。

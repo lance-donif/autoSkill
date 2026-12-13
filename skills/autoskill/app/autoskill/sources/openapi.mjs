@@ -228,7 +228,7 @@ function buildConstraint(field, schema, meta) {
 function extractSchemaConstraints(root, schemaObj, meta, prefix = '', depth = 0) {
   if (depth > 6) return [];
   const schema = derefObject(root, schemaObj);
-  if (!schema || !schema.properties) return [];
+  if (!schema?.properties) return [];
   const requiredSet = new Set(Array.isArray(schema.required) ? schema.required : []);
   const out = [];
   for (const [key, rawProp] of Object.entries(schema.properties)) {
@@ -268,7 +268,7 @@ function extractOperationParameters(root, rawParams, endpointId) {
 
 function extractRequestBodyConstraints(root, requestBody, endpointId) {
   const body = derefObject(root, requestBody);
-  if (!body || !body.content) return [];
+  if (!body?.content) return [];
   const jsonMedia = body.content['application/json'] ?? Object.values(body.content)[0];
   if (!jsonMedia?.schema) return [];
   return extractSchemaConstraints(root, jsonMedia.schema, { endpoint: endpointId, location: 'body' });

@@ -3875,8 +3875,8 @@ function registerDeletionRoutes(app) {
         ...(unsavedStatus ? { step_status: unsavedStatus } : {}),
       };
     }
-    // Only the login case (or zero cases) saved: ask once whatever the reason says; the second call goes through and the report says so.
-    if (isDshHost && body.verify !== false && !draftBlocked && businessCaseCount(projectId) === 0 && !_zeroBounced.has(bounceKey)) {
+    // Only the login case (or zero cases) saved: require explicit payload.reason to build without business cases.
+    if (isDshHost && body.verify !== false && !draftBlocked && !coverageReason && businessCaseCount(projectId) === 0) {
       _zeroBounced.add(bounceKey);
       const hasAnySaved = savedCases(projectId).length > 0;
       const untested = projectPageGaps(projectId, resolveBoundTaskSession(hostSessionId, taskSessionId, draftSession || '', projectId), fallbackDraft?.last_url || '').slice(0, 3);

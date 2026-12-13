@@ -18,6 +18,7 @@ export const PLANNED_RESULTS = `
     FROM runs plan JOIN json_each(CASE WHEN json_valid(plan.case_ids) THEN plan.case_ids ELSE '[]' END) target
     LEFT JOIN cases c ON c.project_id=plan.project_id AND c.case_id=target.value
     WHERE plan.family='replay' AND plan.total > 0 AND plan.trigger NOT IN ('login', 'candidate') AND target.type='text'
+      AND (SELECT COUNT(DISTINCT actual.case_id) FROM results actual WHERE actual.run_id=plan.id AND actual.prerequisite=0) < json_array_length(plan.case_ids)
       AND NOT EXISTS (SELECT 1 FROM results actual WHERE actual.run_id=plan.id AND actual.case_id=target.value AND actual.prerequisite=0)
 `;
 export const RESULTS = `FROM (SELECT ${RESULT_FIELDS} FROM results UNION ALL ${PLANNED_RESULTS}) r `
@@ -239,8 +240,14 @@ export function caseCounts(scope) {
 }
 
 function latestSql(scope) {
-  return 'r.id IN (SELECT MAX(x.id) FROM results x JOIN runs xu ON xu.id=x.run_id WHERE x.prerequisite=0 '
-    + `AND xu.trigger!='login' AND xu.family!='load' AND ${_cycle(scope, 'xu')} GROUP BY x.project_id, x.case_id)`;
+  const projFilter = scope.projects.length
+    ? ` AND x.project_id IN (${scope.projects.map(() => '?').join(',')})`
+    : '';
+  return [
+    'r.id IN (SELECT MAX(x.id) FROM results x JOIN runs xu ON xu.id=x.run_id WHERE x.prerequisite=0 '
+    + `AND xu.trigger!='login' AND xu.family!='load'${projFilter} AND ${_cycle(scope, 'xu')} GROUP BY x.project_id, x.case_id)`,
+    [...scope.projects],
+  ];
 }
 
 function resultVerdict(scope, row, parent = null) {
@@ -371,9 +378,21 @@ function candidates(scope, entity, status, trigger, currentOnly, runTime, exclud
     where += ' AND u.trigger=?';
     args.push(trigger);
   }
-  if (currentOnly) where += ` AND ${latestSql(scope)}`;
+  if (currentOnly) {
+    const [latestCond, latestArgs] = latestSql(scope);
+    where += ` AND ${latestCond}`;
+    args.push(...latestArgs);
+  }
   [where, args] = prefilter(scope, entity, status, where, args);
-  const source = isResult ? RESULTS : 'FROM runs u LEFT JOIN projects p ON p.id=u.project_id';
+  let source = 'FROM runs u LEFT JOIN projects p ON p.id=u.project_id';
+  if (isResult) {
+    const hasPlanned = !currentOnly && Boolean(queryOne(
+      scope,
+      "SELECT 1 AS hit FROM runs plan WHERE plan.family='replay' AND plan.total > 0 AND plan.trigger NOT IN ('login', 'candidate') "
+      + "AND (plan.status IN ('Queued','Running') OR plan.done < plan.total) LIMIT 1",
+    ));
+    source = hasPlanned ? RESULTS : 'FROM results r JOIN runs u ON u.id = r.run_id LEFT JOIN projects p ON p.id = r.project_id';
+  }
   const alias = isResult ? 'r' : 'u';
   const order = isResult ? 'COALESCE(r.started_at,u.created_at) DESC,r.id DESC' : 'u.created_at DESC,u.id DESC';
   return [alias, `${source} WHERE ${where}`, args, order];
@@ -588,8 +607,17 @@ export function taskStatus(scope) {
     const [runWhere, runArgs] = whereClause(scope, 'u.created_at', 'u.project_id', 'run');
     const fired = queryOne(scope, `SELECT COUNT(*) n FROM runs u WHERE trigger = 'schedule' AND ${runWhere}`, runArgs)?.n ?? 0;
     const enabled = tasks.filter((t) => Boolean(t.enabled)).length;
-    for (const task of tasks.slice(0, 5)) {
-      const run = task.last_run_id ? queryOne(scope, 'SELECT * FROM runs WHERE id=?', [task.last_run_id]) : null;
+    const topTasks = tasks.slice(0, 5);
+    const runIds = [...new Set(topTasks.map((t) => t.last_run_id).filter(Boolean))];
+    const topRuns = new Map();
+    if (runIds.length) {
+      const marks = runIds.map(() => '?').join(',');
+      const fetched = queryRows(scope, `SELECT * FROM runs WHERE id IN (${marks})`, runIds);
+      prefetchChildren(scope, fetched, scope._snapshot.connection);
+      for (const r of fetched) topRuns.set(r.id, r);
+    }
+    for (const task of topTasks) {
+      const run = task.last_run_id ? (topRuns.get(task.last_run_id) ?? null) : null;
       task.last_run_state = run ? historyItem(scope, 'run', run).state : null;
     }
     const upcoming = tasks.filter((t) => t.enabled && t.next_due);
@@ -635,16 +663,12 @@ function historyPage(scope, entity, status, limit, offset, { trigger = null, cur
       counts = stateCounts(sel).state_counts;
     } else {
       const [alias, source, args, order] = candidates(scope, entity, status, trigger, currentOnly, false, excludeLoad);
-      total = queryOne(scope, `SELECT COUNT(*) n ${source}`, args)?.n ?? 0;
       const timeline = entity === 'result' ? ',u.created_at planned_at' : '';
-      rowsList = queryRows(
-        scope,
-        `SELECT ${alias}.*${timeline},COALESCE(p.name,${alias}.project_id) project_name ${source} ORDER BY ${order} LIMIT ? OFFSET ?`,
-        [...args, limit, offset],
-      );
-      const allCandidates = rowsList.length === total
-        ? rowsList
-        : snap.connection.prepare(`SELECT ${alias}.* ${source}`).all(...args).map((r) => ({ ...r }));
+      const allCandidates = snap.connection.prepare(
+        `SELECT ${alias}.*${timeline},COALESCE(p.name,${alias}.project_id) project_name ${source} ORDER BY ${order}`,
+      ).all(...args).map((r) => ({ ...r }));
+      total = allCandidates.length;
+      rowsList = allCandidates.slice(offset, offset + limit);
       if (entity === 'run') prefetchChildren(scope, allCandidates, snap.connection);
       else prefetchParents(scope, allCandidates);
       counts = taskState.counts([]).state_counts;
@@ -704,9 +728,20 @@ export const cases = cached('cases', (scope, kind = null, addedOnly = false) => 
     let definitions = {};
     const captureByProjEngine = new Map();
     const runById = new Map();
-    const selectRun = connection.prepare('SELECT * FROM runs WHERE id = ?');
     for (const group of batched(items, 64)) {
       const latestMap = latestCases(connection, group, cycleWhere);
+      const missingRunIds = [...new Set(
+        [...latestMap.values()].map((r) => r.run_id).filter((id) => id && !runById.has(id)),
+      )];
+      if (missingRunIds.length) {
+        const marks = missingRunIds.map(() => '?').join(',');
+        for (const row of connection.prepare(`SELECT * FROM runs WHERE id IN (${marks})`).all(...missingRunIds)) {
+          runById.set(row.id, { ...row });
+        }
+        for (const id of missingRunIds) {
+          if (!runById.has(id)) runById.set(id, null);
+        }
+      }
       for (const item of group) {
         const pid = item.project_id;
         const cid = item.case_id;
@@ -721,11 +756,7 @@ export const cases = cached('cases', (scope, kind = null, addedOnly = false) => 
             }
             loaded = pid;
           }
-          let runRow = runById.get(latest.run_id);
-          if (runRow === undefined) {
-            runRow = selectRun.get(latest.run_id) ?? null;
-            runById.set(latest.run_id, runRow);
-          }
+          const runRow = runById.get(latest.run_id) ?? null;
           const caseDef = definitions[cid] ?? null;
           let currentCapture = null;
           if (caseDef && runRow) {

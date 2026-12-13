@@ -181,7 +181,7 @@ export class AttachedPage {
 
       if (item && !/^i?frame$/i.test(item.tag || '')) return { ...item, context: [] };
 
-      if (depth < 2) {
+      if (depth < 5) {
         const candidates = hostEntry ? [hostEntry] : frameEntries;
         for (const entry of candidates) {
           const childFrame = await entry.handle.contentFrame().catch(() => null);

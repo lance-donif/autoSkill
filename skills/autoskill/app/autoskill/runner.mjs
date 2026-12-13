@@ -513,7 +513,9 @@ function countApiRuleObjectChecks(rules) {
   const bodyCount = Array.isArray(rules.body_contains)
     ? rules.body_contains.length
     : Number(typeof rules.body_contains === 'string' && rules.body_contains.length > 0);
-  const bodyNotCount = Array.isArray(rules.body_not_contains) ? rules.body_not_contains.length : 0;
+  const bodyNotCount = Array.isArray(rules.body_not_contains)
+    ? rules.body_not_contains.length
+    : Number(typeof rules.body_not_contains === 'string' && rules.body_not_contains.length > 0);
   const jsonCount = rules.json_equals && typeof rules.json_equals === 'object'
     ? Object.keys(rules.json_equals).length
     : 0;
@@ -1142,7 +1144,14 @@ export class Session {
       const outcome = await api.runCase(client, caseObj, this.config, variables);
       this._applyExplicitInputs(variables);
       const status = outcome.response?.status;
-      if (managedSession && outcome.category === 'assertion_failed' && (status === 401 || status === 403)
+      const respUrl = String(outcome.response?.url || '');
+      const respLoc = String(outcome.response?.headers?.location || outcome.response?.headers?.Location || '');
+      const respBody = typeof outcome.response?.body === 'string'
+        ? outcome.response.body
+        : (outcome.response?.body ? JSON.stringify(outcome.response.body) : '');
+      const softExpired = ((status === 301 || status === 302 || status === 303 || status === 307) && /login|signin|auth/i.test(respLoc))
+        || (status === 200 && (/[/#](login|signin)(\?|$|#)/i.test(respUrl) || /"(session_expired|token_expired|not_logged_in|unauthorized)"/i.test(respBody)));
+      if (managedSession && outcome.category === 'assertion_failed' && ((status === 401 || status === 403) || softExpired)
         && ![401, 403].includes(caseObj.assertions.status)) {
         outcome.status = 'Blocked';
         outcome.category = 'session_expired';

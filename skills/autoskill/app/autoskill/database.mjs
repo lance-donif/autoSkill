@@ -54,10 +54,19 @@ const TASK_COLUMNS = {
 };
 const RESULT_COLUMNS = { case_content_hash: "TEXT NOT NULL DEFAULT ''", input_hash: "TEXT NOT NULL DEFAULT ''" };
 const INDICES = [
+  'DROP INDEX IF EXISTS results_by_time',
+  'DROP INDEX IF EXISTS results_by_case',
+  'DROP INDEX IF EXISTS results_by_project_case_id',
+  'DROP INDEX IF EXISTS results_by_project_status',
+  'DROP INDEX IF EXISTS runs_by_project',
+  'CREATE INDEX IF NOT EXISTS runs_by_project ON runs(project_id,created_at DESC,id DESC)',
+  'CREATE INDEX IF NOT EXISTS tasks_by_project ON tasks(project_id,enabled DESC,next_due,created_at DESC)',
   'CREATE INDEX IF NOT EXISTS cases_by_project_lifecycle ON cases(project_id,lifecycle,kind)',
   'CREATE INDEX IF NOT EXISTS runs_by_session ON runs(session_id,created_at,id)',
   "CREATE INDEX IF NOT EXISTS runs_by_task_status ON runs(task_id,status) WHERE task_id != ''",
   'CREATE INDEX IF NOT EXISTS runs_by_family_created ON runs(family,created_at DESC,id DESC)',
+  "CREATE INDEX IF NOT EXISTS runs_planned_replay ON runs(family,trigger,total,status,done,id) WHERE family = 'replay' AND total > 0 AND trigger NOT IN ('login', 'candidate')",
+  "CREATE INDEX IF NOT EXISTS runs_load_by_mode ON runs(family,load_mode,created_at DESC) WHERE family = 'load'",
   "CREATE INDEX IF NOT EXISTS runs_active_status ON runs(status,created_at) WHERE status = 'Queued' OR status = 'Running'",
   'CREATE INDEX IF NOT EXISTS runs_pending_delete ON runs(delete_requested) WHERE delete_requested = 1',
   'CREATE INDEX IF NOT EXISTS tasks_enabled_due ON tasks(next_due) WHERE enabled = 1 AND next_due IS NOT NULL',
@@ -95,9 +104,12 @@ export function schemaVersion(connection) {
   return version;
 }
 
-function configure(connection) {
-  if (connection.prepare('PRAGMA journal_mode').get().journal_mode !== 'wal') connection.exec('PRAGMA journal_mode=WAL');
-  connection.exec('PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-32000');
+function configure(connection, readOnly = false) {
+  connection.exec('PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536; PRAGMA mmap_size=268435456');
+  if (!readOnly) {
+    if (connection.prepare('PRAGMA journal_mode').get().journal_mode !== 'wal') connection.exec('PRAGMA journal_mode=WAL');
+    connection.exec('PRAGMA synchronous=NORMAL');
+  }
 }
 
 export function withConnection(callback, { root = workspace(), readOnly = false } = {}) {
@@ -112,7 +124,7 @@ export function withConnection(callback, { root = workspace(), readOnly = false 
         connection = new DatabaseSync(file, { readOnly, timeout: DATABASE_TIMEOUT, enableForeignKeyConstraints: true });
         stage = 'configure';
         schemaVersion(connection);
-        if (!readOnly) configure(connection);
+        configure(connection, readOnly);
         stage = 'callback';
         return assertSynchronous(callback(connection));
       } catch (error) {

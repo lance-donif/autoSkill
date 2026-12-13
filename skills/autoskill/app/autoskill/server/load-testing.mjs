@@ -104,7 +104,7 @@ export function register(app) {
     const total = database.one(`SELECT COUNT(*) n ${base}`, args)?.n ?? 0;
     const clampedLimit = Math.max(1, Math.min(limit, 200));
     const clampedOffset = Math.max(0, offset);
-    const rows = database.rows(`SELECT * ${base} ORDER BY created_at DESC LIMIT ? OFFSET ?`, [...args, clampedLimit, clampedOffset]);
+    const rows = database.rows(`SELECT u.* FROM (SELECT id ${base} ORDER BY created_at DESC LIMIT ? OFFSET ?) k JOIN runs u ON u.id = k.id ORDER BY u.created_at DESC`, [...args, clampedLimit, clampedOffset]);
     const items = [];
     for (const run of rows) {
       items.push(await loadTesting.summary(run, { includeMetrics }));

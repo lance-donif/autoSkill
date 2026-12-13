@@ -138,13 +138,23 @@ export async function chooseLocator(driver, step, timeout, need = true, { forAct
     const pool = need && elapsed < PRIMARY_GRACE ? candidates.slice(0, 1) : candidates;
     const scan = await matchCandidatePool(driver, pool, candidates, forAction);
     if (scan.matched) return scan.matched;
-    if (scan.ambiguousMatch && pool.length === candidates.length) return scan.ambiguousMatch;
+    if (scan.ambiguousMatch && pool.length === candidates.length) {
+      if (forAction && need) {
+        throw new StepError(TARGET_AMBIGUOUS, `页面上存在多个匹配目标：${ir.describe_locator(scan.ambiguousMatch[0])}`);
+      }
+      return scan.ambiguousMatch;
+    }
     if (scan.lastError) {
       if (!need) throw scan.lastError;
       lastError = scan.lastError;
     }
     if (!need || elapsed >= timeout) {
-      if (scan.ambiguousMatch) return scan.ambiguousMatch;
+      if (scan.ambiguousMatch) {
+        if (forAction && need) {
+          throw new StepError(TARGET_AMBIGUOUS, `页面上存在多个匹配目标：${ir.describe_locator(scan.ambiguousMatch[0])}`);
+        }
+        return scan.ambiguousMatch;
+      }
       if (need) {
         if (lastError) throw lastError;
         throw new StepError(LOCATOR, `页面上找不到：${candidates.map((c) => ir.describe_locator(c)).join(' / ')}`);

@@ -338,7 +338,7 @@ export function page(projectIds = null, { offset = 0, limit = 50, allItems = fal
   return database.withConnection((conn) => {
     conn.exec('BEGIN');
     try {
-      const total = conn.prepare(`SELECT COUNT(*) AS n ${query}`).get(...args).n;
+      const total = conn.prepare(`SELECT COUNT(*) AS n FROM tasks t WHERE ${where}`).get(...args).n;
       const pagingSql = readAll ? ' LIMIT -1 OFFSET ?' : ' LIMIT ? OFFSET ?';
       const bindings = readAll ? [...args, offset] : [...args, limit, offset];
       const rowsList = conn.prepare(
