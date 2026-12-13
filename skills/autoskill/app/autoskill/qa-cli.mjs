@@ -1,4 +1,4 @@
-// High-level semantic QA CLI facade hiding low-level Playwright syntax.
+// High-level semantic QA CLI facade hiding low-level Playwright syntax while enforcing design-before-execution.
 import * as browserConfig from './browser-config.mjs';
 import * as projects from './projects.mjs';
 import * as agent from './recorder/agent.mjs';
@@ -6,14 +6,32 @@ import * as screenshots from './recorder/screenshots.mjs';
 import * as session from './recorder/session.mjs';
 import * as ir from './replay/ir.mjs';
 import { StepError } from './replay/ui.mjs';
+import {
+  assertFormalRecordingStart,
+  assertFormalRecordingStop,
+  assertNoPostHocDesign,
+} from './testing/index.mjs';
 
-const BARE_TAGS = new Set(['body', 'html', 'main', 'article', 'form', 'table', 'h1', 'h2', 'h3', 'button', 'input', 'a']);
+const BARE_TAGS = new Set([
+  'body',
+  'html',
+  'main',
+  'article',
+  'form',
+  'table',
+  'h1',
+  'h2',
+  'h3',
+  'button',
+  'input',
+  'a',
+]);
 
 export function _normalize_target(raw) {
   const val = String(raw ?? '').trim();
   if (!val) throw new session.RecordError('目标不能为空');
   if (/^[@#./[]/.test(val) || val.includes('=') || BARE_TAGS.has(val.toLowerCase())) return val;
-  return ([...val].some((ch) => ch.charCodeAt(0) > 127) || val.includes(' ')) ? `text=${val}` : val;
+  return [...val].some((ch) => ch.charCodeAt(0) > 127) || val.includes(' ') ? `text=${val}` : val;
 }
 
 async function qaCall(fn) {
@@ -35,35 +53,62 @@ function isWholePageTarget(selector) {
   const unprefixed = trimmed.startsWith('css=') ? trimmed.slice(4).trim() : trimmed;
   if (/^(?:html\s*(?:>\s*)?)?body$|^html$/.test(unprefixed)) return true;
   if (trimmed.startsWith('xpath=')) {
-    return /^\/{1,2}(?:html(?:\/body)?|body)$/.test(trimmed.slice(6).trim().replace(/\[\s*1\s*\]/g, ''));
+    return /^\/{1,2}(?:html(?:\/body)?|body)$/.test(
+      trimmed.slice(6).trim().replace(/\[\s*1\s*\]/g, ''),
+    );
   }
   return false;
 }
 
-export async function start(projectId, opts = {}) {
-  let selectedPlan = opts.planCase ?? opts.plan_case ?? null;
-  if (!selectedPlan) {
-    let sheet = null;
-    try {
-      sheet = (opts.planMod ?? await import('./plan.mjs')).show({ recording: true });
-    } catch { /* ignore absent sheet */ }
-    if (sheet?.project === projectId && Array.isArray(sheet.cases) && sheet.cases.length > 0) {
-      const nextRow = sheet.cases.find((row) => !row.status || row.status === '未执行' || row.status === 'NotRun');
-      if (nextRow) {
-        selectedPlan = nextRow.id;
-      } else if (sheet.cases.length === 1) {
-        selectedPlan = sheet.cases[0].id;
-      } else {
-        const available = sheet.cases.map((row) => row.id).join(', ');
-        throw new session.RecordError(
-          `当前会话 ${sheet.cases.length} 条正式用例均已执行（${available}），重跑请执行 autoskill qa start ${projectId} --plan <用例编号>`,
-        );
-      }
+function resolveStartPlanBinding(projectId, requestedPlan, sheet) {
+  let selectedPlan = requestedPlan;
+  if (!selectedPlan && sheet?.project === projectId && Array.isArray(sheet.cases) && sheet.cases.length > 0) {
+    const nextRow = sheet.cases.find(
+      (row) => !row.status || row.status === '未执行' || row.status === 'NotRun',
+    );
+    if (nextRow) {
+      selectedPlan = nextRow.id;
+    } else if (sheet.cases.length === 1) {
+      selectedPlan = sheet.cases[0].id;
+    } else {
+      const available = sheet.cases.map((row) => row.id).join(', ');
+      throw new session.RecordError(
+        `当前会话 ${sheet.cases.length} 条正式用例均已执行（${available}），重跑请执行 autoskill qa start ${projectId} --plan <用例编号>`,
+      );
     }
   }
+  try {
+    assertFormalRecordingStart({
+      projectId,
+      planCase: selectedPlan,
+      sheet,
+    });
+  } catch (err) {
+    throw new session.RecordError(err.message, { code: err.code || 'DESIGN_GATE_FAILED' });
+  }
+  return selectedPlan;
+}
+
+export async function start(projectId, opts = {}) {
+  let sheet = null;
+  try {
+    sheet = (opts.planMod ?? (await import('./plan.mjs'))).show({
+      recording: true,
+      projectId,
+    });
+  } catch {
+    sheet = null;
+  }
+  const selectedPlan = resolveStartPlanBinding(
+    projectId,
+    opts.planCase ?? opts.plan_case ?? null,
+    sheet,
+  );
   const config = projects.config(projectId);
   const activeEnv = projects.environment_of(config) || {};
-  const login = !(opts.noLogin || opts.no_login) && Boolean(activeEnv.login_required ?? config.login_required ?? true);
+  const login =
+    !(opts.noLogin || opts.no_login)
+    && Boolean(activeEnv.login_required ?? config.login_required ?? true);
   const res = await session.start(projectId, {
     login,
     planCase: selectedPlan,
@@ -103,13 +148,48 @@ export function act(opts = {}) {
   if ([click, fill, press, resolvedOpen].filter((item) => item !== null && item !== undefined).length !== 1) {
     throw new session.RecordError('qa act 每次只接受一个动作：--click、--fill、--press 或 --open');
   }
-  if (click !== null && click !== undefined) return qaCall(() => session.browser(['click', _normalize_target(click)], { includeSnapshot: snap }));
-  if (fill !== null && fill !== undefined) {
-    if (value === null || value === undefined) throw new session.RecordError('qa act --fill 需要配合 --value 使用');
-    return qaCall(() => session.browser(['fill', _normalize_target(fill), value], { includeSnapshot: snap }));
+  if (click !== null && click !== undefined) {
+    return qaCall(() => session.browser(['click', _normalize_target(click)], { includeSnapshot: snap }));
   }
-  if (press !== null && press !== undefined) return qaCall(() => session.browser(['press', String(press).trim()], { includeSnapshot: snap }));
+  if (fill !== null && fill !== undefined) {
+    if (value === null || value === undefined) {
+      throw new session.RecordError('qa act --fill 需要配合 --value 使用');
+    }
+    return qaCall(() =>
+      session.browser(['fill', _normalize_target(fill), value], { includeSnapshot: snap }),
+    );
+  }
+  if (press !== null && press !== undefined) {
+    return qaCall(() => session.browser(['press', String(press).trim()], { includeSnapshot: snap }));
+  }
   return qaCall(() => session.browser(['open', resolvedOpen || ''], { includeSnapshot: snap }));
+}
+
+async function captureVerifiedScreenshot(shotTarget) {
+  try {
+    await session.browser(['scrollintoview', shotTarget], { includeSnapshot: false });
+  } catch (error) {
+    if (
+      !(error instanceof session.RecordError)
+      && !(error instanceof agent.AgentError)
+      && !(error instanceof StepError)
+    ) {
+      throw error;
+    }
+  }
+  const shot = await session.browser(['screenshot', shotTarget], { includeSnapshot: false });
+  const proof = shot.result ?? shot;
+  if (!proof?.path) throw new session.RecordError('浏览器未返回截图证据');
+  const verified = {};
+  for (const key of ['path', 'width', 'height', 'scale', 'element_box', 'doc']) {
+    if (Object.hasOwn(proof, key)) verified[key] = proof[key];
+  }
+  const size = proof.size ?? 0;
+  if (proof.reference) session.retainScreenshot(shotTarget, proof);
+  return {
+    screenshot: proof,
+    screenshot_verified: { ...verified, target: shotTarget, bytes: size, non_empty: size > 0 },
+  };
 }
 
 export async function verify({ contains, target = 'body', screenshot = null } = {}) {
@@ -136,24 +216,7 @@ export async function verify({ contains, target = 'body', screenshot = null } = 
     }
     outcome.checks = checks;
     if (shotTarget && outcome.passed) {
-      try {
-        await session.browser(['scrollintoview', shotTarget], { includeSnapshot: false });
-      } catch (error) {
-        if (!(error instanceof session.RecordError) && !(error instanceof agent.AgentError) && !(error instanceof StepError)) {
-          throw error;
-        }
-      }
-      const shot = await session.browser(['screenshot', shotTarget], { includeSnapshot: false });
-      const proof = shot.result ?? shot;
-      if (!proof?.path) throw new session.RecordError('浏览器未返回截图证据');
-      outcome.screenshot = proof;
-      const verified = {};
-      for (const key of ['path', 'width', 'height', 'scale', 'element_box', 'doc']) {
-        if (Object.hasOwn(proof, key)) verified[key] = proof[key];
-      }
-      const size = proof.size ?? 0;
-      outcome.screenshot_verified = { ...verified, target: shotTarget, bytes: size, non_empty: size > 0 };
-      if (proof.reference) session.retainScreenshot(shotTarget, proof);
+      Object.assign(outcome, await captureVerifiedScreenshot(shotTarget));
     }
   } catch (error) {
     if (recBefore !== null) session.rollbackVerification(recBefore);
@@ -163,21 +226,44 @@ export async function verify({ contains, target = 'body', screenshot = null } = 
 }
 
 export async function finish(opts = {}) {
+  if (opts.design !== undefined && opts.design !== null) {
+    try {
+      assertNoPostHocDesign(opts.design);
+    } catch (err) {
+      throw new session.RecordError(err.message, { code: err.code || 'POST_HOC_DESIGN_FORBIDDEN' });
+    }
+  }
   const { title, module = '', category = '', headed = null, wait = false } = opts;
   const cur = session.current(false);
-  const replayHeaded = headed !== null && headed !== undefined
-    ? Boolean(headed)
-    : Boolean(cur?.explicit_headed || process.env.AUTOSKILL_HEADED === '1');
-  const summary = await qaCall(() => session.stop(title, {
-    design: opts.design,
-    module,
-    category,
-    planCase: opts.planCase ?? opts.plan_case ?? null,
-    replayHeaded,
-  }));
+  if (cur) {
+    try {
+      assertFormalRecordingStop({
+        rec: cur,
+        planCase: opts.planCase ?? opts.plan_case ?? null,
+      });
+    } catch (err) {
+      throw new session.RecordError(err.message, { code: err.code || 'DESIGN_GATE_FAILED' });
+    }
+  }
+  const replayHeaded =
+    headed !== null && headed !== undefined
+      ? Boolean(headed)
+      : Boolean(cur?.explicit_headed || process.env.AUTOSKILL_HEADED === '1');
+  const summary = await qaCall(() =>
+    session.stop(title, {
+      design: opts.design,
+      module,
+      category,
+      planCase: opts.planCase ?? opts.plan_case ?? null,
+      replayHeaded,
+    }),
+  );
   if (wait && summary.run_ids?.length) {
     const cli = await import('./cli.mjs');
-    await cli.settleRuns(summary, typeof wait === 'number' ? wait : 180, { assignAll: true, ensureReport: true });
+    await cli.settleRuns(summary, typeof wait === 'number' ? wait : 180, {
+      assignAll: true,
+      ensureReport: true,
+    });
     summary.run_status = summary.runs[summary.runs.length - 1];
   }
   return summary;

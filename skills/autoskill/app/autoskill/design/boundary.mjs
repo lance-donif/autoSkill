@@ -1,16 +1,68 @@
-// Deterministic boundary value analysis (BVA) generator.
-// Covers numeric (integer & decimal/step), string length, date, and quantity/file-size boundaries.
-// Never fabricates unknown limits; emits explicit unknown_bound notes instead.
+// Deterministic boundary value analysis (BVA) and unified control constraint unwrapper.
+// Covers numeric (integer & decimal/step), string length, date/datetime/date-range, file-size, and pagination boundaries.
+// Never fabricates unknown limits; unwraps { value, source } envelopes and emits explicit unknown_bound notes.
 
-const UNKNOWN_TOKENS = new Set(['unknown', '?', 'tbd', 'unspecified']);
-const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const UNKNOWN_TOKENS = new Set(['unknown', '?', 'tbd', 'unspecified', '未知', '待确认']);
+const ISO_DATE_TIME_RE = /^(\d{4})-(\d{2})-(\d{2})(?:([T\s])(\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?))?$/;
+const BYTE_SIZE_RE = /^(\d+(?:\.\d+)?)\s*(b|bytes?|kb|k|mb|m|gb|g)?$/i;
+const DATE_RANGE_HINT_RE = /(?:区间|范围|起止|开始.*结束|date[-_\s]*range|period)/i;
+const SEARCH_HINT_RE = /(?:^(?:搜索|查询|检索|search)\b|搜索关键词|请输入.*(?:搜索|查询|关键词)|search\s*(?:input|box|keyword))/i;
+const FILTER_HINT_RE = /(?:筛选|过滤|(?:^|\b|[\s_-])filter(?:$|\b|[\s_-]))/i;
+const SORT_HINT_RE = /(?:排序|\bsort(?:ing|_by|_order)?\b|升序|降序)/i;
+const PAGINATION_HINT_RE = /(?:上一页|下一页|首页|末页|尾页|跳至|分页|翻页|页码|每页条数|\b(?:prev(?:ious)?|next)\s*page\b|\bpagination\b|\bpager\b|\bpage[-_]?size\b)/i;
+const PAGE_SIZE_SELECT_RE = /(?:每页条数|条\/页|\bpage[-_\s]*size\b)/i;
 const MAX_INLINE_STRING_LEN = 4096;
+const TEXTBOX_INPUT_TYPES = new Set(['text', 'password', 'email', 'url', 'tel']);
 
-function isRecord(value) {
+const EXPLICIT_KIND_MAP = new Map([
+  ['textbox', 'textbox'],
+  ['text', 'textbox'],
+  ['email', 'textbox'],
+  ['url', 'textbox'],
+  ['tel', 'textbox'],
+  ['password', 'textbox'],
+  ['textarea', 'textbox'],
+  ['number', 'number'],
+  ['numeric', 'number'],
+  ['integer', 'number'],
+  ['decimal', 'number'],
+  ['float', 'number'],
+  ['quantity', 'number'],
+  ['spinbutton', 'number'],
+  ['date', 'date'],
+  ['datetime', 'date'],
+  ['datetime-local', 'date'],
+  ['date_range', 'date'],
+  ['daterange', 'date'],
+  ['enum', 'enum'],
+  ['select', 'enum'],
+  ['radio', 'enum'],
+  ['combobox', 'enum'],
+  ['listbox', 'enum'],
+  ['switch', 'switch'],
+  ['checkbox', 'switch'],
+  ['toggle', 'switch'],
+  ['boolean', 'switch'],
+  ['search', 'search'],
+  ['searchbox', 'search'],
+  ['filter', 'filter'],
+  ['sort', 'sort'],
+  ['pagination', 'pagination'],
+  ['file', 'file'],
+  ['upload', 'file'],
+  ['state_transition', 'state_transition'],
+  ['permission', 'permission'],
+  ['permissions', 'permission'],
+  ['roles', 'permission'],
+  ['rbac', 'permission'],
+  ['permission_gate', 'permission'],
+]);
+
+export function isRecord(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-function cleanText(value) {
+export function cleanText(value) {
   return String(value ?? '').replace(/\s+/g, ' ').trim();
 }
 
@@ -30,13 +82,379 @@ export function isUnknownBound(value) {
   return UNKNOWN_TOKENS.has(value.trim().toLowerCase());
 }
 
-function toFiniteNumber(value) {
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
-  if (typeof value === 'string' && value.trim() !== '' && !isUnknownBound(value)) {
-    const parsed = Number(value);
+function isWrappedConstraintEntry(entry) {
+  if (!isRecord(entry) || !Object.hasOwn(entry, 'value')) return false;
+  return Object.hasOwn(entry, 'source') || !Object.hasOwn(entry, 'label');
+}
+
+export function unwrapConstraint(rawEntry, fallbackSource = 'dom') {
+  if (isWrappedConstraintEntry(rawEntry)) {
+    const source = cleanText(rawEntry.source) || fallbackSource;
+    const inner = rawEntry.value;
+    if (inner === null || inner === undefined || inner === '' || isUnknownBound(inner)) {
+      return { value: undefined, source, isUnknown: isUnknownBound(inner) };
+    }
+    return { value: inner, source, isUnknown: false };
+  }
+  if (rawEntry === null || rawEntry === undefined || rawEntry === '') {
+    return { value: undefined, source: fallbackSource, isUnknown: false };
+  }
+  if (isUnknownBound(rawEntry)) {
+    return { value: undefined, source: fallbackSource, isUnknown: true };
+  }
+  return { value: rawEntry, source: fallbackSource, isUnknown: false };
+}
+
+export function unwrapConstraintValue(rawEntry) {
+  return unwrapConstraint(rawEntry).value;
+}
+
+function coerceBoolean(raw) {
+  if (typeof raw === 'boolean') return raw;
+  if (raw === 1 || raw === '1' || raw === 'true') return true;
+  if (raw === 0 || raw === '0' || raw === 'false') return false;
+  return undefined;
+}
+
+export function toFiniteNumber(value) {
+  const unwrapped = unwrapConstraintValue(value);
+  if (typeof unwrapped === 'number' && Number.isFinite(unwrapped)) return unwrapped;
+  if (typeof unwrapped === 'string' && unwrapped.trim() !== '' && !isUnknownBound(unwrapped)) {
+    const parsed = Number(unwrapped);
     if (Number.isFinite(parsed)) return parsed;
   }
   return null;
+}
+
+export function parseByteSize(raw) {
+  const unwrapped = unwrapConstraintValue(raw);
+  if (typeof unwrapped === 'number' && Number.isFinite(unwrapped) && unwrapped >= 0) {
+    return Math.trunc(unwrapped);
+  }
+  if (typeof unwrapped !== 'string') return null;
+  const match = BYTE_SIZE_RE.exec(unwrapped.trim());
+  if (!match) return null;
+  const amount = Number(match[1]);
+  if (!Number.isFinite(amount) || amount < 0) return null;
+  const unit = (match[2] || 'b').toLowerCase();
+  if (unit === 'gb' || unit === 'g') return Math.round(amount * 1024 * 1024 * 1024);
+  if (unit === 'mb' || unit === 'm') return Math.round(amount * 1024 * 1024);
+  if (unit === 'kb' || unit === 'k') return Math.round(amount * 1024);
+  return Math.round(amount);
+}
+
+function normalizeSingleOptionItem(item) {
+  if (isRecord(item)) {
+    const rawVal = item.value ?? item.label ?? item.text;
+    if (rawVal === undefined || rawVal === null || cleanText(rawVal) === '') return null;
+    const valStr = String(rawVal).trim();
+    const labelStr = cleanText(item.label ?? item.text ?? valStr) || valStr;
+    return { value: valStr, label: labelStr };
+  }
+  if (item === undefined || item === null || cleanText(item) === '') return null;
+  const text = String(item).trim();
+  return { value: text, label: text };
+}
+
+export function normalizeOptionsList(rawOptions) {
+  const unwrapped = unwrapConstraintValue(rawOptions);
+  if (!Array.isArray(unwrapped) || unwrapped.length === 0) return undefined;
+  const normalized = [];
+  for (const item of unwrapped) {
+    const parsed = normalizeSingleOptionItem(item);
+    if (parsed) normalized.push(parsed);
+  }
+  return normalized.length > 0 ? normalized : undefined;
+}
+
+function probeObjectKey(holder, key, fallbackSource) {
+  if (!Object.hasOwn(holder, key)) return null;
+  return unwrapConstraint(holder[key], fallbackSource);
+}
+
+function pickFromControlAndConstraints(rawControl, constraints, keys, fallbackSource) {
+  let unknownHit = null;
+  for (const key of keys) {
+    for (const holder of [rawControl, constraints]) {
+      const res = probeObjectKey(holder, key, fallbackSource);
+      if (!res) continue;
+      if (res.value !== undefined) return res;
+      if (res.isUnknown && !unknownHit) unknownHit = res;
+    }
+  }
+  return unknownHit || { value: undefined, source: fallbackSource, isUnknown: false };
+}
+
+const SOURCE_RANK = new Map([['requirement', 4], ['source', 3], ['dom', 2], ['observed', 1]]);
+
+function pickHighestRankedSource(sourcesObj) {
+  if (!isRecord(sourcesObj)) return '';
+  let best = '';
+  let bestRank = 0;
+  for (const raw of Object.values(sourcesObj)) {
+    const src = cleanText(raw).toLowerCase();
+    const rank = SOURCE_RANK.get(src) || 0;
+    if (rank > bestRank) {
+      bestRank = rank;
+      best = src;
+    }
+  }
+  return best;
+}
+
+function resolveDefaultSource(rawControl, constraints) {
+  const direct = cleanText(rawControl.constraint_source);
+  if (direct) return direct;
+  const fromMap = pickHighestRankedSource(rawControl.constraint_sources);
+  if (fromMap) return fromMap;
+  if (typeof constraints.source === 'string' && cleanText(constraints.source)) {
+    return cleanText(constraints.source);
+  }
+  for (const val of Object.values(constraints)) {
+    if (isWrappedConstraintEntry(val) && cleanText(val.source)) {
+      return cleanText(val.source);
+    }
+  }
+  return cleanText(rawControl.source) || 'dom';
+}
+
+function resolveInputType(rawControl, constraints, fallbackSource) {
+  const explicitInput = pickFromControlAndConstraints(rawControl, constraints, ['input_type', 'inputType', 'dataType'], fallbackSource).value;
+  const rawType = pickFromControlAndConstraints(rawControl, constraints, ['type'], fallbackSource).value;
+  const inputStr = cleanText(explicitInput).toLowerCase();
+  const typeStr = cleanText(rawType).toLowerCase();
+  if (inputStr && inputStr !== 'input') return inputStr;
+  if (typeStr && typeStr !== 'input') return typeStr;
+  return inputStr || typeStr;
+}
+
+function normalizeAcceptString(rawAccept) {
+  if (typeof rawAccept !== 'string') return undefined;
+  const trimmed = cleanText(rawAccept);
+  if (!trimmed || isUnknownBound(trimmed)) return undefined;
+  return trimmed;
+}
+
+function normalizeNonEmptyArray(rawVal) {
+  return Array.isArray(rawVal) && rawVal.length > 0 ? rawVal : undefined;
+}
+
+function detectDateRangeFlag(rangeFlag, controlKind, startDateField, endDateField, inputType, textBlob) {
+  if (rangeFlag || controlKind === 'date_range' || controlKind === 'daterange') return true;
+  if (startDateField || endDateField) return true;
+  return (inputType.startsWith('date') || controlKind === 'date') && DATE_RANGE_HINT_RE.test(textBlob);
+}
+
+export function normalizeDesignControl(rawControl) {
+  if (!isRecord(rawControl)) return null;
+  if (rawControl.__normalized_design_control === true) return rawControl;
+
+  const constraints = isRecord(rawControl.constraints) ? rawControl.constraints : {};
+  const source = resolveDefaultSource(rawControl, constraints);
+  const pick = (...keys) => pickFromControlAndConstraints(rawControl, constraints, keys, source);
+
+  const featureId = normalizeFeatureId(rawControl);
+  const label = cleanText(pick('label').value);
+  const name = cleanText(pick('name').value);
+  const field = cleanText(pick('field').value || name || label || featureId.toLowerCase());
+  const tag = cleanText(pick('tag').value).toLowerCase();
+  const role = cleanText(pick('role').value).toLowerCase();
+  const controlKind = cleanText(pick('control_kind').value).toLowerCase();
+  const inputType = resolveInputType(rawControl, constraints, source);
+  const accept = normalizeAcceptString(pick('accept').value);
+  const patternVal = pick('pattern').value;
+  const pattern = typeof patternVal === 'string' && cleanText(patternVal) && !isUnknownBound(patternVal)
+    ? cleanText(patternVal)
+    : undefined;
+  const options = normalizeOptionsList(pick('options').value);
+
+  const startDateField = cleanText(pick('startDateField', 'start_date_field', 'start_field').value);
+  const endDateField = cleanText(pick('endDateField', 'end_date_field', 'end_field').value);
+  const rangeFlag = coerceBoolean(pick('isDateRange', 'is_date_range', 'date_range', 'is_range').value);
+  const isDateRange = detectDateRangeFlag(rangeFlag, controlKind, startDateField, endDateField, inputType, `${label} ${name} ${field}`);
+
+  return {
+    __normalized_design_control: true,
+    feature_id: featureId,
+    raw_feature_id: cleanText(rawControl.feature_id || rawControl.id),
+    control_id: cleanText(rawControl.control_id),
+    page_id: cleanText(rawControl.page_id),
+    module: cleanText(rawControl.module),
+    field,
+    label,
+    name,
+    title: cleanText(pick('title').value),
+    selector: cleanText(rawControl.selector),
+    tag,
+    role,
+    control_kind: controlKind,
+    input_type: inputType,
+    type: inputType || cleanText(pick('type').value).toLowerCase(),
+    constraint_source: source,
+    in_global_nav: Boolean(rawControl.in_global_nav),
+    in_dialog: Boolean(rawControl.in_dialog),
+    dialog_label: cleanText(rawControl.dialog_label),
+    required: coerceBoolean(pick('required').value),
+    multiple: coerceBoolean(pick('multiple').value),
+    disabled: coerceBoolean(pick('disabled').value),
+    readonly: coerceBoolean(pick('readonly', 'readOnly').value),
+    clearable: coerceBoolean(pick('clearable').value),
+    exclusiveMin: Boolean(pick('exclusiveMin', 'exclusive_min').value),
+    exclusiveMax: Boolean(pick('exclusiveMax', 'exclusive_max').value),
+    min: pick('min').value,
+    max: pick('max').value,
+    step: pick('step').value,
+    minlength: pick('minlength', 'minLength', 'min_length').value,
+    maxlength: pick('maxlength', 'maxLength', 'max_length').value,
+    minDate: pick('minDate', 'min_date').value,
+    maxDate: pick('maxDate', 'max_date').value,
+    isDateRange,
+    startDateField: startDateField || 'start_date',
+    endDateField: endDateField || 'end_date',
+    accept,
+    minSize: pick('minSize', 'min_size', 'min_size_bytes').value,
+    maxSize: pick('maxSize', 'max_size', 'max_size_bytes').value,
+    maxFiles: pick('maxFiles', 'max_files').value,
+    pattern,
+    options,
+    defaultValue: pick('defaultValue', 'default_value', 'default').value,
+    valid_sample: pick('valid_sample', 'validSample').value,
+    sortable: coerceBoolean(pick('sortable').value),
+    sortField: cleanText(pick('sortField', 'sort_field', 'sortBy', 'sort_by').value),
+    pageSizeOptions: normalizeOptionsList(pick('pageSizeOptions', 'page_size_options').value),
+    pageSize: toFiniteNumber(pick('pageSize', 'page_size').value),
+    totalItems: toFiniteNumber(pick('totalItems', 'total_items').value),
+    totalPages: toFiniteNumber(pick('totalPages', 'total_pages', 'maxPage', 'max_page').value),
+    maxPageUnknown: pick('totalPages', 'total_pages', 'maxPage', 'max_page').isUnknown,
+    filters: normalizeNonEmptyArray(pick('filters').value),
+    parameters: normalizeNonEmptyArray(pick('parameters').value),
+    criticalRules: normalizeNonEmptyArray(pick('criticalRules', 'critical_rules').value),
+    states: normalizeNonEmptyArray(pick('states').value),
+    transitions: normalizeNonEmptyArray(pick('transitions').value),
+    initial_state: cleanText(pick('initial_state', 'initialState').value),
+    invalid_transitions: normalizeNonEmptyArray(pick('invalid_transitions', 'invalidTransitions').value),
+    permissions: pick('permissions').value,
+    roles: pick('roles').value,
+    allowed_roles: normalizeNonEmptyArray(pick('allowed_roles', 'allowedRoles').value),
+    readonly_roles: normalizeNonEmptyArray(pick('readonly_roles', 'readonlyRoles').value),
+    denied_roles: normalizeNonEmptyArray(pick('denied_roles', 'deniedRoles').value),
+  };
+}
+
+function isNonEmptyCollection(val) {
+  if (Array.isArray(val)) return val.length > 0;
+  if (isRecord(val)) return Object.keys(val).length > 0;
+  return false;
+}
+
+export function hasKnownPermissionRules(rawControl) {
+  const ctrl = normalizeDesignControl(rawControl);
+  if (!ctrl) return false;
+  if (ctrl.allowed_roles || ctrl.readonly_roles || ctrl.denied_roles) return true;
+  return isNonEmptyCollection(ctrl.permissions) || isNonEmptyCollection(ctrl.roles);
+}
+
+function isFileControl(ctrl) {
+  if (ctrl.input_type === 'file' || ctrl.role === 'file') return true;
+  if (typeof ctrl.accept === 'string' && ctrl.accept.length > 0) return true;
+  return ctrl.maxSize !== undefined || ctrl.minSize !== undefined || ctrl.maxFiles !== undefined;
+}
+
+function isSwitchControl(ctrl) {
+  return ['checkbox', 'switch', 'boolean'].includes(ctrl.input_type)
+    || ctrl.role === 'switch'
+    || ctrl.role === 'checkbox';
+}
+
+function isDateValue(val) {
+  return typeof val === 'string' && ISO_DATE_TIME_RE.test(val.trim());
+}
+
+function isDateControl(ctrl) {
+  if (['date', 'datetime', 'datetime-local'].includes(ctrl.input_type)) return true;
+  if (ctrl.minDate !== undefined || ctrl.maxDate !== undefined || ctrl.isDateRange) return true;
+  return isDateValue(ctrl.min) || isDateValue(ctrl.max);
+}
+
+function isNumberControl(ctrl) {
+  if (['number', 'integer', 'decimal', 'float', 'quantity', 'range'].includes(ctrl.input_type)) return true;
+  if (ctrl.role === 'spinbutton' || ctrl.role === 'slider') return true;
+  return toFiniteNumber(ctrl.min) !== null || toFiniteNumber(ctrl.max) !== null || toFiniteNumber(ctrl.step) !== null;
+}
+
+function isEnumControl(ctrl) {
+  if (ctrl.tag === 'select' || ['select', 'radio'].includes(ctrl.input_type)) return true;
+  if (['combobox', 'listbox', 'radiogroup', 'radio'].includes(ctrl.role)) return true;
+  return Boolean(ctrl.options);
+}
+
+function isNonInputActionElement(ctrl) {
+  const nonInputTypes = new Set(['button', 'submit', 'reset', 'hidden', 'image']);
+  if (nonInputTypes.has(ctrl.input_type)) return true;
+  if (['button', 'a', 'nav'].includes(ctrl.tag) && ctrl.role !== 'textbox' && ctrl.role !== 'combobox') return true;
+  return ['button', 'link', 'tab', 'menuitem'].includes(ctrl.role);
+}
+
+function isPaginationControl(ctrl, blob) {
+  if (ctrl.role === 'pagination' || ctrl.pageSizeOptions || ctrl.totalPages !== null || ctrl.pageSize !== null) {
+    return true;
+  }
+  return PAGINATION_HINT_RE.test(blob) && !['textbox', 'spinbutton'].includes(ctrl.role);
+}
+
+function isSortControl(ctrl, blob) {
+  if (ctrl.sortable === true || ctrl.sortField) return true;
+  return SORT_HINT_RE.test(blob) && (ctrl.role === 'columnheader' || ctrl.role === 'button' || !ctrl.tag);
+}
+
+function detectSpecializedListKind(ctrl, blob) {
+  if (isPaginationControl(ctrl, blob)) return 'pagination';
+  if (isSortControl(ctrl, blob)) return 'sort';
+  if (ctrl.input_type === 'search' || ctrl.role === 'searchbox') return 'search';
+  if (SEARCH_HINT_RE.test(blob) && !ctrl.options && ctrl.tag !== 'select') return 'search';
+  if (ctrl.filters) return 'filter';
+  if (FILTER_HINT_RE.test(blob) && (ctrl.options || ctrl.parameters || ctrl.tag === 'select' || !ctrl.tag)) {
+    return 'filter';
+  }
+  return null;
+}
+
+function isTextboxControl(ctrl) {
+  if (ctrl.tag === 'textarea' || ctrl.tag === 'input' || ctrl.role === 'textbox') return true;
+  if (TEXTBOX_INPUT_TYPES.has(ctrl.input_type)) return true;
+  return ctrl.minlength !== undefined || ctrl.maxlength !== undefined || ctrl.pattern !== undefined || ctrl.required === true;
+}
+
+function refineExplicitEnumKind(mappedKind, blob) {
+  if (mappedKind !== 'enum') return mappedKind;
+  if (PAGE_SIZE_SELECT_RE.test(blob)) return 'pagination';
+  if (FILTER_HINT_RE.test(blob)) return 'filter';
+  return 'enum';
+}
+
+export function detectControlDesignKind(rawControl) {
+  const ctrl = normalizeDesignControl(rawControl);
+  if (!ctrl) return null;
+
+  const blob = `${ctrl.label} ${ctrl.name} ${ctrl.title} ${ctrl.field}`.trim();
+  if (ctrl.control_kind && EXPLICIT_KIND_MAP.has(ctrl.control_kind)) {
+    return refineExplicitEnumKind(EXPLICIT_KIND_MAP.get(ctrl.control_kind), blob);
+  }
+  if (ctrl.transitions) return 'state_transition';
+  if (isFileControl(ctrl)) return 'file';
+  if (isSwitchControl(ctrl)) return 'switch';
+
+  const listKind = detectSpecializedListKind(ctrl, blob);
+  if (listKind) return listKind;
+
+  if (isDateControl(ctrl)) return 'date';
+  if (isNumberControl(ctrl)) return 'number';
+  if (isEnumControl(ctrl)) return 'enum';
+  if (isNonInputActionElement(ctrl)) {
+    return hasKnownPermissionRules(ctrl) ? 'permission' : null;
+  }
+  if (isTextboxControl(ctrl)) return 'textbox';
+  return hasKnownPermissionRules(ctrl) ? 'permission' : null;
 }
 
 function decimalPlaces(num) {
@@ -50,7 +468,7 @@ function roundToPrecision(value, precision) {
   return Math.round(value * factor) / factor;
 }
 
-function makeUnknownNote(featureId, field, bound, source) {
+export function makeUnknownNote(featureId, field, bound, source) {
   return {
     code: 'unknown_bound',
     feature_id: featureId,
@@ -61,14 +479,14 @@ function makeUnknownNote(featureId, field, bound, source) {
   };
 }
 
-function buildScenario({ featureId, field, suffix, partitionKey, title, value, expected, outcome, source, meta }) {
+function buildScenario({ featureId, field, suffix, partitionKey, title, value, expected, outcome, source, meta, rawInput }) {
   return {
     scenario_id: `${featureId}.BOUNDARY.${suffix}`,
     feature_id: featureId,
     method: 'boundary',
     partition_key: partitionKey,
     title,
-    input: { [field]: value },
+    input: rawInput || { [field]: value },
     expected,
     expect_outcome: outcome,
     priority: 'P1',
@@ -78,31 +496,53 @@ function buildScenario({ featureId, field, suffix, partitionKey, title, value, e
   };
 }
 
-function resolveNumericBounds(spec) {
-  const minRaw = spec.min;
-  const maxRaw = spec.max;
-  const minUnknown = isUnknownBound(minRaw);
-  const maxUnknown = isUnknownBound(maxRaw);
-  const min = minUnknown ? null : toFiniteNumber(minRaw);
-  const max = maxUnknown ? null : toFiniteNumber(maxRaw);
-  const rawStep = toFiniteNumber(spec.step);
-  const isDecimal = spec.type === 'decimal' || spec.type === 'float' || (rawStep !== null && !Number.isInteger(rawStep));
+function resolveNumericBounds(ctrl) {
+  const min = toFiniteNumber(ctrl.min);
+  const max = toFiniteNumber(ctrl.max);
+  const rawStep = toFiniteNumber(ctrl.step);
+  const isDecimal = ctrl.input_type === 'decimal'
+    || ctrl.input_type === 'float'
+    || (rawStep !== null && !Number.isInteger(rawStep))
+    || (min !== null && !Number.isInteger(min))
+    || (max !== null && !Number.isInteger(max));
   const step = rawStep !== null && rawStep > 0 ? rawStep : (isDecimal ? 0.01 : 1);
   const precision = Math.max(decimalPlaces(step), min !== null ? decimalPlaces(min) : 0, max !== null ? decimalPlaces(max) : 0);
-  return { min, max, minUnknown, maxUnknown, step, precision };
+  return { min, max, step, precision };
 }
 
-export function generateNumericBoundaries(spec = {}) {
-  const featureId = normalizeFeatureId(spec);
-  const field = cleanText(spec.field || spec.name || spec.label || featureId.toLowerCase());
-  const source = cleanText(spec.constraint_source) || 'schema';
-  const { min, max, minUnknown, maxUnknown, step, precision } = resolveNumericBounds(spec);
+function appendMinNumericPoints(pushPoint, ctrl, min, max, step, precision) {
+  pushPoint('MIN_MINUS_1', 'min_minus_1', min - step, 'reject', `Reject value below minimum (${min})`);
+  const minOutcome = ctrl.exclusiveMin ? 'reject' : 'accept';
+  const minMsg = ctrl.exclusiveMin ? `Reject exclusive minimum (${min})` : `Accept minimum value (${min})`;
+  pushPoint('MIN', 'min', min, minOutcome, minMsg);
+  const minPlus = roundToPrecision(min + step, precision);
+  if (max === null || minPlus < max) {
+    pushPoint('MIN_PLUS_1', 'min_plus_1', minPlus, 'accept', `Accept just-above-minimum value (${minPlus})`);
+  }
+}
+
+function appendMaxNumericPoints(pushPoint, ctrl, min, max, step, precision) {
+  const maxMinus = roundToPrecision(max - step, precision);
+  if (min === null || maxMinus > min) {
+    pushPoint('MAX_MINUS_1', 'max_minus_1', maxMinus, 'accept', `Accept just-below-maximum value (${maxMinus})`);
+  }
+  const maxOutcome = ctrl.exclusiveMax ? 'reject' : 'accept';
+  const maxMsg = ctrl.exclusiveMax ? `Reject exclusive maximum (${max})` : `Accept maximum value (${max})`;
+  pushPoint('MAX', 'max', max, maxOutcome, maxMsg);
+  pushPoint('MAX_PLUS_1', 'max_plus_1', max + step, 'reject', `Reject value above maximum (${max})`);
+}
+
+export function generateNumericBoundaries(rawSpec = {}) {
+  const ctrl = normalizeDesignControl(rawSpec);
+  if (!ctrl) return { scenarios: [], notes: [] };
+  const { feature_id: featureId, field, constraint_source: source } = ctrl;
+  const { min, max, step, precision } = resolveNumericBounds(ctrl);
   const notes = [];
   const scenarios = [];
   const seenValues = new Set();
 
-  if (minUnknown) notes.push(makeUnknownNote(featureId, field, 'min', source));
-  if (maxUnknown) notes.push(makeUnknownNote(featureId, field, 'max', source));
+  if (min === null) notes.push(makeUnknownNote(featureId, field, 'min', source));
+  if (max === null) notes.push(makeUnknownNote(featureId, field, 'max', source));
 
   const pushPoint = (suffix, partitionKey, val, outcome, expected) => {
     const rounded = roundToPrecision(val, precision);
@@ -122,53 +562,30 @@ export function generateNumericBoundaries(spec = {}) {
     }));
   };
 
-  if (min !== null) {
-    pushPoint('MIN_MINUS_1', 'min_minus_1', min - step, 'reject', `Reject value below minimum (${min})`);
-    const minOutcome = spec.exclusiveMin ? 'reject' : 'accept';
-    const minMsg = spec.exclusiveMin ? `Reject exclusive minimum (${min})` : `Accept minimum value (${min})`;
-    pushPoint('MIN', 'min', min, minOutcome, minMsg);
-    const minPlus = roundToPrecision(min + step, precision);
-    if (max === null || minPlus < max) {
-      pushPoint('MIN_PLUS_1', 'min_plus_1', minPlus, 'accept', `Accept just-above-minimum value (${minPlus})`);
-    }
-  }
-
-  if (max !== null) {
-    const maxMinus = roundToPrecision(max - step, precision);
-    if (min === null || maxMinus > min) {
-      pushPoint('MAX_MINUS_1', 'max_minus_1', maxMinus, 'accept', `Accept just-below-maximum value (${maxMinus})`);
-    }
-    const maxOutcome = spec.exclusiveMax ? 'reject' : 'accept';
-    const maxMsg = spec.exclusiveMax ? `Reject exclusive maximum (${max})` : `Accept maximum value (${max})`;
-    pushPoint('MAX', 'max', max, maxOutcome, maxMsg);
-    pushPoint('MAX_PLUS_1', 'max_plus_1', max + step, 'reject', `Reject value above maximum (${max})`);
-  }
-
+  if (min !== null) appendMinNumericPoints(pushPoint, ctrl, min, max, step, precision);
+  if (max !== null) appendMaxNumericPoints(pushPoint, ctrl, min, max, step, precision);
   return { scenarios, notes };
 }
 
 function makeStringSample(length) {
   if (length <= 0) return '';
   if (length <= MAX_INLINE_STRING_LEN) return 'a'.repeat(length);
-  return { length, fill_char: 'a', preview: 'a'.repeat(32) };
+  return { fill_char: 'a', length, preview: 'a'.repeat(32) };
 }
 
-export function generateStringLengthBoundaries(spec = {}) {
-  const featureId = normalizeFeatureId(spec);
-  const field = cleanText(spec.field || spec.name || spec.label || featureId.toLowerCase());
-  const source = cleanText(spec.constraint_source) || 'schema';
-  const minRaw = spec.minlength ?? spec.minLength;
-  const maxRaw = spec.maxlength ?? spec.maxLength;
-  const minUnknown = isUnknownBound(minRaw);
-  const maxUnknown = isUnknownBound(maxRaw);
-  const minLen = minUnknown ? null : toFiniteNumber(minRaw);
-  const maxLen = maxUnknown ? null : toFiniteNumber(maxRaw);
+export function generateStringLengthBoundaries(rawSpec = {}) {
+  const ctrl = normalizeDesignControl(rawSpec);
+  if (!ctrl) return { scenarios: [], notes: [] };
+  const { feature_id: featureId, field, constraint_source: source } = ctrl;
+  const minLen = toFiniteNumber(ctrl.minlength);
+  const maxLen = toFiniteNumber(ctrl.maxlength);
   const notes = [];
   const scenarios = [];
   const seenLengths = new Set();
 
-  if (minUnknown) notes.push(makeUnknownNote(featureId, field, 'minlength', source));
-  if (maxUnknown) notes.push(makeUnknownNote(featureId, field, 'maxlength', source));
+  if (maxLen === null) {
+    notes.push(makeUnknownNote(featureId, field, 'maxlength', source));
+  }
 
   const pushLen = (suffix, partitionKey, len, outcome, expected) => {
     if (len < 0) return;
@@ -210,33 +627,94 @@ export function generateStringLengthBoundaries(spec = {}) {
   return { scenarios, notes };
 }
 
-function shiftIsoDate(isoDate, deltaDays) {
-  const match = ISO_DATE_RE.exec(cleanText(isoDate));
+export function shiftIsoDateOrDateTime(isoValue, deltaDays) {
+  const match = ISO_DATE_TIME_RE.exec(cleanText(isoValue));
   if (!match) return null;
   const year = Number(match[1]);
   const month = Number(match[2]) - 1;
   const day = Number(match[3]);
+  const sep = match[4] || '';
+  const timePart = match[5] || '';
   const date = new Date(Date.UTC(year, month, day + deltaDays));
   const y = String(date.getUTCFullYear()).padStart(4, '0');
   const m = String(date.getUTCMonth() + 1).padStart(2, '0');
   const d = String(date.getUTCDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+  return timePart ? `${y}-${m}-${d}${sep}${timePart}` : `${y}-${m}-${d}`;
 }
 
-export function generateDateBoundaries(spec = {}) {
-  const featureId = normalizeFeatureId(spec);
-  const field = cleanText(spec.field || spec.name || spec.label || featureId.toLowerCase());
-  const source = cleanText(spec.constraint_source) || 'schema';
-  const minRaw = spec.minDate ?? spec.min;
-  const maxRaw = spec.maxDate ?? spec.max;
-  const minUnknown = isUnknownBound(minRaw);
-  const maxUnknown = isUnknownBound(maxRaw);
+export function buildDateOrderScenarios({ featureId, startField, endField, baseDate, source }) {
+  const anchor = isDateValue(baseDate) ? cleanText(baseDate) : '2026-06-15';
+  const nextDay = shiftIsoDateOrDateTime(anchor, 1) || '2026-06-16';
+  return [
+    buildScenario({
+      featureId,
+      field: startField,
+      suffix: 'DATE_ORDER_EQUAL',
+      partitionKey: 'date_order_equal',
+      title: `${startField} equals ${endField} (${anchor})`,
+      rawInput: { [endField]: anchor, [startField]: anchor },
+      expected: `Accept date range when ${startField} equals ${endField}`,
+      outcome: 'accept',
+      source,
+    }),
+    buildScenario({
+      featureId,
+      field: startField,
+      suffix: 'DATE_ORDER_VALID',
+      partitionKey: 'date_order_valid',
+      title: `${startField} (${anchor}) before ${endField} (${nextDay})`,
+      rawInput: { [endField]: nextDay, [startField]: anchor },
+      expected: `Accept date range when ${startField} <= ${endField}`,
+      outcome: 'accept',
+      source,
+    }),
+    buildScenario({
+      featureId,
+      field: startField,
+      suffix: 'DATE_ORDER_REVERSED',
+      partitionKey: 'date_order_reversed',
+      title: `${startField} (${nextDay}) after ${endField} (${anchor})`,
+      rawInput: { [endField]: anchor, [startField]: nextDay },
+      expected: `Reject date range when ${startField} > ${endField}`,
+      outcome: 'reject',
+      source,
+    }),
+  ];
+}
+
+function appendKnownDateBounds(pushDate, minExact, maxExact) {
+  if (minExact) {
+    pushDate('DATE_MIN_MINUS_1', 'date_min_minus_1', shiftIsoDateOrDateTime(minExact, -1), 'reject', `Reject date before minimum (${minExact})`);
+    pushDate('DATE_MIN', 'date_min', minExact, 'accept', `Accept minimum date (${minExact})`);
+    const plusOne = shiftIsoDateOrDateTime(minExact, 1);
+    if (!maxExact || plusOne <= maxExact) {
+      pushDate('DATE_MIN_PLUS_1', 'date_min_plus_1', plusOne, 'accept', `Accept date one day after minimum (${plusOne})`);
+    }
+  }
+  if (maxExact) {
+    const minusOne = shiftIsoDateOrDateTime(maxExact, -1);
+    if (!minExact || minusOne >= minExact) {
+      pushDate('DATE_MAX_MINUS_1', 'date_max_minus_1', minusOne, 'accept', `Accept date one day before maximum (${minusOne})`);
+    }
+    pushDate('DATE_MAX', 'date_max', maxExact, 'accept', `Accept maximum date (${maxExact})`);
+    pushDate('DATE_MAX_PLUS_1', 'date_max_plus_1', shiftIsoDateOrDateTime(maxExact, 1), 'reject', `Reject date after maximum (${maxExact})`);
+  }
+}
+
+export function generateDateBoundaries(rawSpec = {}) {
+  const ctrl = normalizeDesignControl(rawSpec);
+  if (!ctrl) return { scenarios: [], notes: [] };
+  const { feature_id: featureId, field, constraint_source: source } = ctrl;
+  const minRaw = ctrl.minDate ?? ctrl.min;
+  const maxRaw = ctrl.maxDate ?? ctrl.max;
+  const minExact = isDateValue(minRaw) ? cleanText(minRaw) : null;
+  const maxExact = isDateValue(maxRaw) ? cleanText(maxRaw) : null;
   const notes = [];
   const scenarios = [];
   const seen = new Set();
 
-  if (minUnknown) notes.push(makeUnknownNote(featureId, field, 'minDate', source));
-  if (maxUnknown) notes.push(makeUnknownNote(featureId, field, 'maxDate', source));
+  if (!minExact) notes.push(makeUnknownNote(featureId, field, 'minDate', source));
+  if (!maxExact) notes.push(makeUnknownNote(featureId, field, 'maxDate', source));
 
   const pushDate = (suffix, partitionKey, value, outcome, expected) => {
     if (!value) return;
@@ -256,46 +734,37 @@ export function generateDateBoundaries(spec = {}) {
     }));
   };
 
-  if (!minUnknown && typeof minRaw === 'string' && ISO_DATE_RE.test(minRaw.trim())) {
-    const exact = minRaw.trim();
-    pushDate('DATE_MIN_MINUS_1', 'date_min_minus_1', shiftIsoDate(exact, -1), 'reject', `Reject date before minimum (${exact})`);
-    pushDate('DATE_MIN', 'date_min', exact, 'accept', `Accept minimum date (${exact})`);
-    const plusOne = shiftIsoDate(exact, 1);
-    if (typeof maxRaw !== 'string' || !ISO_DATE_RE.test(maxRaw.trim()) || plusOne < maxRaw.trim()) {
-      pushDate('DATE_MIN_PLUS_1', 'date_min_plus_1', plusOne, 'accept', `Accept date just after minimum (${plusOne})`);
-    }
-  }
+  appendKnownDateBounds(pushDate, minExact, maxExact);
 
-  if (!maxUnknown && typeof maxRaw === 'string' && ISO_DATE_RE.test(maxRaw.trim())) {
-    const exact = maxRaw.trim();
-    const minusOne = shiftIsoDate(exact, -1);
-    if (typeof minRaw !== 'string' || !ISO_DATE_RE.test(minRaw.trim()) || minusOne > minRaw.trim()) {
-      pushDate('DATE_MAX_MINUS_1', 'date_max_minus_1', minusOne, 'accept', `Accept date just before maximum (${minusOne})`);
-    }
-    pushDate('DATE_MAX', 'date_max', exact, 'accept', `Accept maximum date (${exact})`);
-    pushDate('DATE_MAX_PLUS_1', 'date_max_plus_1', shiftIsoDate(exact, 1), 'reject', `Reject date after maximum (${exact})`);
+  if (ctrl.isDateRange) {
+    const fallbackAnchor = ctrl.input_type === 'datetime-local' ? '2026-06-15T09:00' : '2026-06-15';
+    const baseDate = minExact || maxExact || fallbackAnchor;
+    const rangeScenarios = buildDateOrderScenarios({
+      featureId,
+      startField: ctrl.startDateField || 'start_date',
+      endField: ctrl.endDateField || 'end_date',
+      baseDate,
+      source,
+    });
+    scenarios.push(...rangeScenarios);
   }
 
   return { scenarios, notes };
 }
 
-export function generateFileSizeBoundaries(spec = {}) {
-  const featureId = normalizeFeatureId(spec);
-  const field = cleanText(spec.field || spec.name || spec.label || 'file');
-  const source = cleanText(spec.constraint_source) || 'dom';
-  const minRaw = spec.minSize ?? spec.min_size_bytes;
-  const maxRaw = spec.maxSize ?? spec.max_size_bytes;
-  const maxFilesRaw = spec.maxFiles ?? spec.max_files;
+export function generateFileSizeBoundaries(rawSpec = {}) {
+  const ctrl = normalizeDesignControl(rawSpec);
+  if (!ctrl) return { scenarios: [], notes: [] };
+  const { feature_id: featureId, field, constraint_source: source } = ctrl;
+  const minBytes = parseByteSize(ctrl.minSize);
+  const maxBytes = parseByteSize(ctrl.maxSize);
+  const maxFiles = toFiniteNumber(ctrl.maxFiles);
   const notes = [];
   const scenarios = [];
 
-  if (isUnknownBound(minRaw)) notes.push(makeUnknownNote(featureId, field, 'minSize', source));
-  if (isUnknownBound(maxRaw)) notes.push(makeUnknownNote(featureId, field, 'maxSize', source));
-  if (isUnknownBound(maxFilesRaw)) notes.push(makeUnknownNote(featureId, field, 'maxFiles', source));
-
-  const minBytes = isUnknownBound(minRaw) ? null : toFiniteNumber(minRaw);
-  const maxBytes = isUnknownBound(maxRaw) ? null : toFiniteNumber(maxRaw);
-  const maxFiles = isUnknownBound(maxFilesRaw) ? null : toFiniteNumber(maxFilesRaw);
+  if (maxBytes === null) {
+    notes.push(makeUnknownNote(featureId, field, 'maxSize', source));
+  }
 
   scenarios.push(buildScenario({
     featureId,
@@ -303,7 +772,7 @@ export function generateFileSizeBoundaries(spec = {}) {
     suffix: 'FILE_SIZE_ZERO',
     partitionKey: 'file_size_zero',
     title: `${field} 0-byte empty file`,
-    value: { size_bytes: 0, filename: 'empty.txt' },
+    value: { filename: 'empty.txt', size_bytes: 0 },
     expected: 'Reject 0-byte empty file upload',
     outcome: 'reject',
     source,
@@ -316,7 +785,7 @@ export function generateFileSizeBoundaries(spec = {}) {
       suffix: 'FILE_SIZE_MIN_MINUS_1',
       partitionKey: 'file_size_min_minus_1',
       title: `${field} below minimum size (${minBytes - 1} bytes)`,
-      value: { size_bytes: minBytes - 1, filename: 'under_min.bin' },
+      value: { filename: 'under_min.bin', size_bytes: minBytes - 1 },
       expected: `Reject file smaller than minimum size (${minBytes} bytes)`,
       outcome: 'reject',
       source,
@@ -327,7 +796,7 @@ export function generateFileSizeBoundaries(spec = {}) {
       suffix: 'FILE_SIZE_MIN',
       partitionKey: 'file_size_min',
       title: `${field} at minimum size (${minBytes} bytes)`,
-      value: { size_bytes: minBytes, filename: 'exact_min.bin' },
+      value: { filename: 'exact_min.bin', size_bytes: minBytes },
       expected: `Accept file at minimum size (${minBytes} bytes)`,
       outcome: 'accept',
       source,
@@ -341,7 +810,7 @@ export function generateFileSizeBoundaries(spec = {}) {
       suffix: 'FILE_SIZE_MAX',
       partitionKey: 'file_size_max',
       title: `${field} at maximum size (${maxBytes} bytes)`,
-      value: { size_bytes: maxBytes, filename: 'exact_max.bin' },
+      value: { filename: 'exact_max.bin', size_bytes: maxBytes },
       expected: `Accept file at maximum size (${maxBytes} bytes)`,
       outcome: 'accept',
       source,
@@ -352,7 +821,7 @@ export function generateFileSizeBoundaries(spec = {}) {
       suffix: 'FILE_SIZE_MAX_PLUS_1',
       partitionKey: 'file_size_max_plus_1',
       title: `${field} exceeding maximum size (${maxBytes + 1} bytes)`,
-      value: { size_bytes: maxBytes + 1, filename: 'oversize.bin' },
+      value: { filename: 'oversize.bin', size_bytes: maxBytes + 1 },
       expected: `Reject file exceeding maximum size (${maxBytes} bytes)`,
       outcome: 'reject',
       source,
@@ -387,43 +856,97 @@ export function generateFileSizeBoundaries(spec = {}) {
   return { scenarios, notes };
 }
 
-function detectBoundaryKind(control) {
-  const type = cleanText(control.type || control.inputType || control.dataType).toLowerCase();
-  const role = cleanText(control.role).toLowerCase();
-  if (type === 'file' || control.accept !== undefined || control.maxSize !== undefined || control.max_size_bytes !== undefined) {
-    return 'file';
-  }
-  if (type === 'date' || type === 'datetime' || type === 'datetime-local' || control.minDate !== undefined || control.maxDate !== undefined) {
-    return 'date';
-  }
-  if (type === 'number' || type === 'integer' || type === 'decimal' || type === 'float' || type === 'quantity' || type === 'range' || role === 'spinbutton' || role === 'slider') {
-    return 'numeric';
-  }
-  if (control.minlength !== undefined || control.maxlength !== undefined || control.minLength !== undefined || control.maxLength !== undefined) {
-    return 'string_length';
-  }
-  if (control.min !== undefined || control.max !== undefined) {
-    if (typeof control.min === 'string' && ISO_DATE_RE.test(control.min.trim())) return 'date';
-    if (typeof control.max === 'string' && ISO_DATE_RE.test(control.max.trim())) return 'date';
-    return 'numeric';
+function resolveMaxPage(ctrl) {
+  if (ctrl.totalPages !== null && ctrl.totalPages >= 1) return Math.trunc(ctrl.totalPages);
+  if (ctrl.totalItems !== null && ctrl.pageSize !== null && ctrl.pageSize > 0) {
+    return Math.max(1, Math.ceil(ctrl.totalItems / ctrl.pageSize));
   }
   return null;
 }
 
-function normalizeBoundaryControl(control) {
-  const c = isRecord(control.constraints) ? control.constraints : {};
-  const merged = { ...c, ...control };
-  if (!merged.type && merged.input_type) merged.type = merged.input_type;
-  return merged;
+export function generatePaginationBoundaries(rawSpec = {}) {
+  const ctrl = normalizeDesignControl(rawSpec);
+  if (!ctrl) return { scenarios: [], notes: [] };
+  const { feature_id: featureId, field, constraint_source: source } = ctrl;
+  const maxPage = resolveMaxPage(ctrl);
+  const notes = [];
+  if (maxPage === null && ctrl.maxPageUnknown) {
+    notes.push(makeUnknownNote(featureId, field, 'totalPages', source));
+  }
+
+  const sizeSource = ctrl.pageSizeOptions || ctrl.options;
+  const sizeValues = sizeSource ? sizeSource.map((o) => Number(o.value) || o.value) : null;
+  const targetSize = sizeValues && sizeValues.length > 0 ? sizeValues[sizeValues.length - 1] : 'next_available_page_size';
+
+  const scenarios = [
+    buildScenario({
+      featureId,
+      field,
+      suffix: 'PAGE_FIRST',
+      partitionKey: 'page_first',
+      title: `${field} first page (page=1)`,
+      value: { page: 1 },
+      expected: 'Render first page data with previous-page button disabled at lower boundary',
+      outcome: 'accept',
+      source,
+    }),
+    buildScenario({
+      featureId,
+      field,
+      suffix: 'PAGE_LAST',
+      partitionKey: 'page_last',
+      title: `${field} last page (page=${maxPage ?? 'last'})`,
+      value: { page: maxPage ?? 'last' },
+      expected: 'Render last page data with next-page button disabled at upper boundary',
+      outcome: 'accept',
+      source,
+    }),
+    buildScenario({
+      featureId,
+      field,
+      suffix: 'PAGE_SIZE_SWITCH',
+      partitionKey: 'page_size_switch',
+      title: `${field} switch page capacity (${targetSize})`,
+      value: { action: 'change_page_size', page_size: targetSize },
+      expected: 'Recalculate total pages and clamp current page within valid range after pageSize change',
+      outcome: 'accept',
+      source,
+    }),
+    buildScenario({
+      featureId,
+      field,
+      suffix: 'PAGE_OUT_OF_RANGE_LOW',
+      partitionKey: 'page_out_of_range_low',
+      title: `${field} invalid lower out-of-range page (page=0)`,
+      value: { page: 0 },
+      expected: 'Reject or prevent jumping to non-positive page number (page <= 0)',
+      outcome: 'reject',
+      source,
+    }),
+    buildScenario({
+      featureId,
+      field,
+      suffix: 'PAGE_OUT_OF_RANGE_HIGH',
+      partitionKey: 'page_out_of_range_high',
+      title: `${field} invalid upper out-of-range page (page=${maxPage !== null ? maxPage + 1 : 'last_plus_1'})`,
+      value: { page: maxPage !== null ? maxPage + 1 : 'last_plus_1' },
+      expected: 'Reject or clamp out-of-bounds page number exceeding last page',
+      outcome: 'reject',
+      source,
+    }),
+  ];
+
+  return { scenarios, notes };
 }
 
-export function generateBoundaryScenarios(control) {
-  if (!isRecord(control)) return { scenarios: [], notes: [] };
-  const normalized = normalizeBoundaryControl(control);
-  const kind = detectBoundaryKind(normalized);
-  if (kind === 'numeric') return generateNumericBoundaries(normalized);
-  if (kind === 'string_length') return generateStringLengthBoundaries(normalized);
-  if (kind === 'date') return generateDateBoundaries(normalized);
-  if (kind === 'file') return generateFileSizeBoundaries(normalized);
+export function generateBoundaryScenarios(rawControl) {
+  const ctrl = normalizeDesignControl(rawControl);
+  if (!ctrl) return { scenarios: [], notes: [] };
+  const kind = detectControlDesignKind(ctrl);
+  if (kind === 'number') return generateNumericBoundaries(ctrl);
+  if (kind === 'textbox') return generateStringLengthBoundaries(ctrl);
+  if (kind === 'date') return generateDateBoundaries(ctrl);
+  if (kind === 'file') return generateFileSizeBoundaries(ctrl);
+  if (kind === 'pagination') return generatePaginationBoundaries(ctrl);
   return { scenarios: [], notes: [] };
 }

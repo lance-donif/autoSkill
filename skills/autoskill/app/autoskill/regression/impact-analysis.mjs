@@ -10,8 +10,11 @@ function normalizePath(value) {
   if (!raw) return '';
   const withoutOrigin = raw.replace(/^https?:\/\/[^/]+/i, '');
   const withoutQuery = withoutOrigin.split(/[?#]/, 1)[0];
-  const trimmed = withoutQuery.replace(/\/+$/, '');
-  return trimmed || '/';
+  return withoutQuery.replace(/\/+$/, '') || '/';
+}
+
+function normalizeRelFile(value) {
+  return cleanToken(value).replaceAll('\\', '/').replace(/^\.\//, '');
 }
 
 function normalizeList(values, transform = cleanToken) {
@@ -27,7 +30,7 @@ function normalizeList(values, transform = cleanToken) {
 function normalizeChanges(input = {}) {
   const src = input?.changes && typeof input.changes === 'object' ? input.changes : input;
   return {
-    files: normalizeList(src?.files ?? input?.changedFiles ?? [], (v) => cleanToken(v).replaceAll('\\', '/').replace(/^\.\//, '')),
+    files: normalizeList(src?.files ?? input?.changedFiles ?? [], normalizeRelFile),
     routes: normalizeList(src?.routes ?? input?.changedRoutes ?? [], normalizePath),
     features: normalizeList(src?.features ?? input?.changedFeatures ?? []),
     services: normalizeList(src?.services ?? input?.changedServices ?? []),
@@ -50,11 +53,8 @@ function collectNodeTokens(node, keys, transform = cleanToken) {
   const values = [];
   for (const key of keys) {
     const raw = node?.[key];
-    if (Array.isArray(raw)) {
-      for (const item of raw) values.push(item);
-    } else if (raw !== undefined && raw !== null) {
-      values.push(raw);
-    }
+    if (Array.isArray(raw)) values.push(...raw);
+    else if (raw !== undefined && raw !== null) values.push(raw);
   }
   return normalizeList(values, transform);
 }
@@ -73,50 +73,70 @@ function routeMatches(changedRoute, candidateRoute) {
   return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
 }
 
+function collectTokenMatches(candidates, targetLowerSet, prefix) {
+  const hits = [];
+  for (const token of candidates) {
+    if (targetLowerSet.has(token.toLowerCase())) hits.push(`${prefix}:${token}`);
+  }
+  return hits;
+}
+
+function collectPairMatches(changedItems, candidates, matcher, prefix) {
+  const hits = [];
+  for (const changed of changedItems) {
+    if (candidates.some((cand) => matcher(changed, cand))) hits.push(`${prefix}:${changed}`);
+  }
+  return hits;
+}
+
 function matchNodeAgainstChanges(node, changes) {
-  const reasons = [];
   const id = nodeIdOf(node);
   const lowerFeatures = new Set([...changes.features, ...changes.modules].map((v) => v.toLowerCase()));
-  const nodeFeatures = collectNodeTokens(node, ['id', 'name', 'feature', 'features', 'module', 'modules', 'page_role']);
-  for (const token of nodeFeatures) {
-    if (lowerFeatures.has(token.toLowerCase())) {
-      reasons.push(`feature:${token}`);
-    }
-  }
-
   const lowerServices = new Set(changes.services.map((v) => v.toLowerCase()));
-  const nodeServices = collectNodeTokens(node, ['service', 'services']);
-  for (const svc of nodeServices) {
-    if (lowerServices.has(svc.toLowerCase())) {
-      reasons.push(`service:${svc}`);
-    }
-  }
+
+  const featureTokens = collectNodeTokens(node, [
+    'id', 'case_id', 'name', 'feature', 'feature_id', 'features', 'module', 'modules', 'page_role', 'tags',
+  ]);
+  if (node?.extensions?.feature_id) featureTokens.push(cleanToken(node.extensions.feature_id));
+  if (node?.extensions?.category) featureTokens.push(cleanToken(node.extensions.category));
 
   const nodeRoutes = collectNodeTokens(node, ['route', 'routes', 'url', 'start_url'], normalizePath);
-  for (const changedRoute of changes.routes) {
-    if (nodeRoutes.some((candidate) => routeMatches(changedRoute, candidate))) {
-      reasons.push(`route:${changedRoute}`);
-    }
+  if (node?.extensions?.automation?.start_url) {
+    nodeRoutes.push(normalizePath(node.extensions.automation.start_url));
   }
+  const nodeApis = collectNodeTokens(node, ['api', 'apis', 'endpoint', 'endpoints', 'path'], normalizePath);
+  if (node?.request?.path) nodeApis.push(normalizePath(node.request.path));
+  const nodeFiles = collectNodeTokens(node, ['file', 'files', 'paths', 'source_files'], normalizeRelFile);
+  const nodeServices = collectNodeTokens(node, ['service', 'services']);
 
-  const nodeApis = collectNodeTokens(node, ['api', 'apis', 'endpoint', 'endpoints'], normalizePath);
-  for (const changedApi of changes.apis) {
-    if (nodeApis.some((candidate) => routeMatches(changedApi, candidate))) {
-      reasons.push(`api:${changedApi}`);
-    }
-  }
-
-  const nodeFiles = collectNodeTokens(node, ['file', 'files', 'paths', 'source_files'], (v) => cleanToken(v).replaceAll('\\', '/').replace(/^\.\//, ''));
-  for (const changedFile of changes.files) {
-    if (nodeFiles.some((candidate) => fileMatches(changedFile, candidate))) {
-      reasons.push(`file:${changedFile}`);
-    }
-  }
-
+  const reasons = [
+    ...collectTokenMatches(featureTokens, lowerFeatures, 'feature'),
+    ...collectTokenMatches(nodeServices, lowerServices, 'service'),
+    ...collectPairMatches(changes.routes, nodeRoutes, routeMatches, 'route'),
+    ...collectPairMatches(changes.apis, nodeApis, routeMatches, 'api'),
+    ...collectPairMatches(changes.files, nodeFiles, fileMatches, 'file'),
+  ];
   if (id && lowerFeatures.has(id.toLowerCase()) && reasons.length === 0) {
     reasons.push(`node:${id}`);
   }
   return [...new Set(reasons)];
+}
+
+function matchesFeatureMapPattern(changes, cleanPattern) {
+  return changes.files.some((file) => fileMatches(file, cleanPattern))
+    || changes.routes.some((route) => routeMatches(route, normalizePath(cleanPattern)))
+    || changes.services.some((svc) => svc.toLowerCase() === cleanPattern.toLowerCase());
+}
+
+function registerMappedTargets(target, cleanPattern, mappedFeatures, directNodeReasons) {
+  const targets = Array.isArray(target) ? target : [target];
+  for (const item of targets) {
+    const id = cleanToken(item);
+    if (!id) continue;
+    mappedFeatures.add(id);
+    if (!directNodeReasons.has(id)) directNodeReasons.set(id, []);
+    directNodeReasons.get(id).push(`feature_map:${cleanPattern}`);
+  }
 }
 
 function applyFeatureMap(changes, featureMap, directNodeReasons) {
@@ -124,18 +144,8 @@ function applyFeatureMap(changes, featureMap, directNodeReasons) {
   const mappedFeatures = new Set();
   for (const [pattern, target] of Object.entries(featureMap)) {
     const cleanPattern = cleanToken(pattern).replaceAll('\\', '/');
-    if (!cleanPattern) continue;
-    const hitFile = changes.files.some((file) => fileMatches(file, cleanPattern));
-    const hitRoute = changes.routes.some((route) => routeMatches(route, normalizePath(cleanPattern)));
-    const hitService = changes.services.some((svc) => svc.toLowerCase() === cleanPattern.toLowerCase());
-    if (!hitFile && !hitRoute && !hitService) continue;
-    const targets = Array.isArray(target) ? target : [target];
-    for (const item of targets) {
-      const id = cleanToken(item);
-      if (!id) continue;
-      mappedFeatures.add(id);
-      if (!directNodeReasons.has(id)) directNodeReasons.set(id, []);
-      directNodeReasons.get(id).push(`feature_map:${cleanPattern}`);
+    if (cleanPattern && matchesFeatureMapPattern(changes, cleanPattern)) {
+      registerMappedTargets(target, cleanPattern, mappedFeatures, directNodeReasons);
     }
   }
   return [...mappedFeatures];
@@ -147,15 +157,16 @@ function collectFeatureIdentifiers(nodeIds, nodeById) {
     features.add(id);
     const node = nodeById.get(id);
     if (!node) continue;
-    const extras = collectNodeTokens(node, ['feature', 'module', 'page_role']);
-    for (const token of extras) features.add(token);
+    for (const token of collectNodeTokens(node, ['feature', 'feature_id', 'module', 'page_role'])) {
+      features.add(token);
+    }
   }
   return [...features].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
 export function analyzeImpact(input = {}) {
   const changes = normalizeChanges(input);
-  const graph = input?.graph ?? null;
+  const graph = input?.graph ?? input?.cases ?? null;
   const nodes = extractGraphNodes(graph);
   const nodeById = new Map();
   const directReasons = new Map();
@@ -165,9 +176,7 @@ export function analyzeImpact(input = {}) {
     if (!id) continue;
     nodeById.set(id, node);
     const matched = matchNodeAgainstChanges(node, changes);
-    if (matched.length > 0) {
-      directReasons.set(id, matched);
-    }
+    if (matched.length > 0) directReasons.set(id, matched);
   }
 
   const mappedFeatures = applyFeatureMap(changes, input?.featureMap, directReasons);

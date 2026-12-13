@@ -1,7 +1,12 @@
 // Deterministic control-to-playbook synthesis and deep test design quality audit.
-// Maps discovered main-content/dialog/drawer DOM controls into mandatory test playbooks
-// (ignoring in_global_nav: true chrome) and flags shallow single-happy-path designs.
+// Maps discovered main-content/dialog/drawer DOM or inventory controls across all 12 control types
+// into mandatory test playbooks (ignoring in_global_nav: true chrome) and flags shallow designs.
 
+import {
+  detectControlDesignKind,
+  hasKnownPermissionRules,
+  normalizeDesignControl,
+} from './design/boundary.mjs';
 import { generateDeterministicScenarios } from './design/generator.mjs';
 import { validateDesign } from './design/validator.mjs';
 
@@ -22,11 +27,29 @@ const ATTACHMENT_REMOVE_ONLY_RE = /(?:移除附件|删除附件|移除文件|移
 const BLANKET_OOS_RE = /^(?:\*|all|全部|所有|全部功能|所有功能|全部用例|none|n\/a)$/i;
 const LOGIN_PRECONDITION_OOS_RE = /^(?:登录|账号登录|用户登录|login|sign\s*in)$/i;
 
+export const CONTROL_PLAYBOOK_MATRIX = Object.freeze({
+  textbox: Object.freeze(['valid_text', 'empty_check', 'whitespace_only', 'length_boundary_or_unknown', 'format_validation']),
+  number: Object.freeze(['min_minus_1', 'min', 'min_plus_1', 'valid_mid', 'max_minus_1', 'max', 'max_plus_1', 'invalid_decimal', 'invalid_non_numeric']),
+  date: Object.freeze(['valid_date', 'range_boundaries_or_unknown', 'date_order_start_le_end', 'date_order_reversed_reject']),
+  enum: Object.freeze(['all_valid_options', 'clear_or_required_empty', 'default_value_check', 'invalid_option']),
+  switch: Object.freeze(['toggle_on', 'toggle_off', 'toggle_repeat_idempotent', 'toggle_refresh_persisted']),
+  search: Object.freeze(['search_hit', 'search_miss_empty', 'search_clear_restore']),
+  filter: Object.freeze(['filter_single_condition', 'filter_multi_pairwise', 'filter_reset_restore']),
+  sort: Object.freeze(['sort_asc', 'sort_desc', 'sort_tie_stability']),
+  pagination: Object.freeze(['page_first', 'page_last', 'page_size_switch', 'page_out_of_range']),
+  file: Object.freeze(['valid_file_type', 'invalid_file_type', 'file_size_zero_and_known_max', 'file_remove_selected']),
+  state_transition: Object.freeze(['valid_transitions', 'forbidden_transitions', 'repeat_operation_idempotent_or_reject']),
+  permission: Object.freeze(['role_visibility', 'role_write_allow_or_403_readonly']),
+});
+
 const PLAYBOOK_OOS_ALIASES = Object.freeze({
   file_upload_matrix: ['file_upload_matrix', 'file_upload', '文件上传', '附件上传', '上传文件', '上传组件'],
   form_input_validation: ['form_input_validation', 'form_validation', '表单校验', '表单输入校验', '输入校验'],
   tabs_and_search_filter: ['tabs_and_search_filter', 'navigation_and_filter', 'tab切换与搜索', '页签与搜索过滤'],
+  toggle_switch_persistence: ['toggle_switch_persistence', 'toggle_switch', '开关切换', '勾选持久化'],
+  table_sort_and_pagination: ['table_sort_and_pagination', 'sort_and_pagination', '排序与分页', '表格排序分页'],
   hover_and_full_lifecycle: ['hover_and_full_lifecycle', 'entity_lifecycle', '悬停与全生命周期', '全生命周期闭环'],
+  role_permission_guard: ['role_permission_guard', 'permission', '角色权限', '权限控制'],
   safe_delete_confirmation: ['safe_delete_confirmation', 'data_safety', '删除二次确认', '安全删除'],
 });
 
@@ -39,10 +62,15 @@ const SCENARIO_OOS_ALIASES = Object.freeze({
   required_empty_check: ['required_empty_check', '必填留空', '必填项校验', '纯空格校验'],
   boundary_or_format_check: ['boundary_or_format_check', '长度边界校验', '超长字符校验', '格式非法校验'],
   tab_switch_effect: ['tab_switch_effect', 'tab切换', '页签切换', '版本tab'],
-  search_match_and_clear_restore: ['search_match_and_clear_restore', '搜索过滤', '搜索与清空恢复', '搜索框'],
+  search_match_and_clear_restore: ['search_match_and_clear_restore', '搜索过滤', '搜索与清空恢复', '搜索框', '未命中空结果'],
+  toggle_on_off_and_repeat: ['toggle_on_off_and_repeat', '开关开启关闭', '重复切换幂等'],
+  toggle_refresh_persisted: ['toggle_refresh_persisted', '刷新持久化', '开关持久化'],
+  sort_asc_desc_and_stable: ['sort_asc_desc_and_stable', '升序降序排序', '相同值稳定排序'],
+  pagination_bounds_and_size: ['pagination_bounds_and_size', '首页尾页分页', '切换每页条数', '越界页码'],
   hover_action_trigger: ['hover_action_trigger', '悬停操作', '卡片悬停', '悬浮隐藏按钮', 'hover操作'],
   downstream_config_and_publish: ['downstream_config_and_publish', '下游配置与发布', '配置并发布', '发布上架'],
   state_toggle_cycle: ['state_toggle_cycle', '状态往返', '启用停用切换', '上下架切换', '停用', '下架'],
+  role_visibility_and_write_guard: ['role_visibility_and_write_guard', '角色可见性', '越权403拦截', '只读权限拦截'],
   delete_cancel_keeps_data: ['delete_cancel_keeps_data', '取消删除', '删除取消保留数据'],
   delete_dedicated_item_only: ['delete_dedicated_item_only', '确认删除专用数据', '单条测试数据删除'],
 });
@@ -62,9 +90,10 @@ function flattenText(value) {
 }
 
 function describeControl(ctrl) {
-  const label = cleanText(ctrl?.label || ctrl?.name || ctrl?.title);
-  const selector = cleanText(ctrl?.selector);
-  const role = cleanText(ctrl?.role || ctrl?.tag);
+  const norm = normalizeDesignControl(ctrl) || ctrl;
+  const label = cleanText(norm?.label || norm?.name || norm?.title);
+  const selector = cleanText(norm?.selector);
+  const role = cleanText(norm?.role || norm?.tag);
   if (label) return label;
   if (selector) return role ? `${role}(${selector})` : selector;
   return role || 'control';
@@ -98,6 +127,7 @@ function filterBusinessControls(list) {
 
 function collectAllControls(discovery) {
   const buckets = [
+    discovery?.controls,
     discovery?.visible_controls,
     discovery?.hover_revealed,
     discovery?.hover_candidates,
@@ -114,21 +144,25 @@ function collectAllControls(discovery) {
 }
 
 function controlSearchBlob(ctrl) {
-  return `${cleanText(ctrl?.label)} ${cleanText(ctrl?.name)} ${cleanText(ctrl?.title)} ${cleanText(ctrl?.selector)}`;
+  const norm = normalizeDesignControl(ctrl) || ctrl;
+  return `${cleanText(norm?.label)} ${cleanText(norm?.name)} ${cleanText(norm?.title)} ${cleanText(norm?.selector)}`;
 }
 
 function isPureSearchField(ctrl) {
+  const kind = detectControlDesignKind(ctrl);
+  if (kind === 'search' || kind === 'filter') return true;
   const role = cleanText(ctrl?.role).toLowerCase();
   if (role === 'searchbox') return true;
-  const blob = controlSearchBlob(ctrl);
-  return SEARCH_ONLY_RE.test(blob);
+  return SEARCH_ONLY_RE.test(controlSearchBlob(ctrl));
 }
 
 function isFormFieldControl(ctrl) {
+  const kind = detectControlDesignKind(ctrl);
+  if (['textbox', 'number', 'date', 'enum'].includes(kind)) return true;
+  if (['file', 'switch', 'search', 'filter', 'sort', 'pagination'].includes(kind)) return false;
   const tag = cleanText(ctrl?.tag).toLowerCase();
   const role = cleanText(ctrl?.role).toLowerCase();
-  if (NON_TEXT_INPUT_ROLES.has(role)) return false;
-  if (isPureSearchField(ctrl)) return false;
+  if (NON_TEXT_INPUT_ROLES.has(role) || isPureSearchField(ctrl)) return false;
   if (FORM_FIELD_TAG_SET.has(tag) || FORM_FIELD_ROLE_SET.has(role)) return true;
   return FORM_FIELD_HINT_RE.test(controlSearchBlob(ctrl));
 }
@@ -137,38 +171,57 @@ function isFormSubmitControl(ctrl) {
   const tag = cleanText(ctrl?.tag).toLowerCase();
   const role = cleanText(ctrl?.role).toLowerCase();
   if (tag === 'textarea' || tag === 'select' || role === 'textbox' || role === 'searchbox') return false;
-  const label = cleanText(ctrl?.label || ctrl?.name);
-  const selector = cleanText(ctrl?.selector);
+  const norm = normalizeDesignControl(ctrl) || ctrl;
+  const label = cleanText(norm?.label || norm?.name);
+  const selector = cleanText(norm?.selector);
   return FORM_SUBMIT_RE.test(label) || FORM_SUBMIT_RE.test(selector);
 }
 
+function collectUploadTargets(fileInputs, allControls) {
+  const explicitFileControls = allControls.filter((ctrl) => detectControlDesignKind(ctrl) === 'file');
+  const mergedInputs = [...fileInputs, ...explicitFileControls];
+  const uploadButtons = allControls.filter(
+    (ctrl) => detectControlDesignKind(ctrl) !== 'file' && UPLOAD_CTRL_RE.test(controlSearchBlob(ctrl)),
+  );
+  return { mergedInputs, uploadButtons };
+}
+
+function inspectSingleUploadInput(rawInput, state) {
+  const norm = normalizeDesignControl(rawInput);
+  if (!norm) return;
+  const accept = cleanText(norm.accept || '');
+  if (accept && accept !== '*' && accept !== '*/*') state.rawAccepts.push(accept);
+  if (norm.multiple) state.allowMultiple = true;
+  if (norm.maxSize !== undefined) state.hasKnownMaxSize = true;
+  const selector = cleanText(norm.selector) || 'input[type="file"]';
+  state.fileDescriptors.push(`${selector}(accept=${accept || 'unknown'}, multiple=${Boolean(norm.multiple)})`);
+}
+
+function summarizeUploadInputs(mergedInputs, uploadButtons) {
+  const state = {
+    allowMultiple: mergedInputs.length > 1 || uploadButtons.some((btn) => /批量上传|多文件|multiple/i.test(controlSearchBlob(btn))),
+    fileDescriptors: [],
+    hasKnownMaxSize: false,
+    rawAccepts: [],
+  };
+  for (const rawInput of mergedInputs) {
+    inspectSingleUploadInput(rawInput, state);
+  }
+  return {
+    acceptSummary: uniqueStrings(state.rawAccepts).join(', '),
+    allowMultiple: state.allowMultiple,
+    hasKnownMaxSize: state.hasKnownMaxSize,
+    triggerControls: uniqueStrings([...state.fileDescriptors, ...uploadButtons.map(describeControl)]),
+  };
+}
+
 function buildFileUploadPlaybook(fileInputs, allControls) {
-  const uploadButtons = allControls.filter((ctrl) => UPLOAD_CTRL_RE.test(controlSearchBlob(ctrl)));
-  if (fileInputs.length === 0 && uploadButtons.length === 0) return null;
+  const { mergedInputs, uploadButtons } = collectUploadTargets(fileInputs, allControls);
+  if (mergedInputs.length === 0 && uploadButtons.length === 0) return null;
 
-  const rawAccepts = [];
-  let allowMultiple = fileInputs.length > 1;
-  const fileDescriptors = [];
-
-  for (const input of fileInputs) {
-    if (!isRecord(input)) continue;
-    const accept = cleanText(input.accept || '*');
-    if (accept && accept !== '*' && accept !== '*/*') rawAccepts.push(accept);
-    if (input.multiple) allowMultiple = true;
-    const selector = cleanText(input.selector) || 'input[type="file"]';
-    fileDescriptors.push(`${selector}(accept=${accept || '*'}, multiple=${Boolean(input.multiple)})`);
-  }
-
-  for (const btn of uploadButtons) {
-    if (/批量上传|多文件|multiple/i.test(controlSearchBlob(btn))) allowMultiple = true;
-  }
-
-  const acceptSummary = uniqueStrings(rawAccepts).join(', ');
+  const { acceptSummary, allowMultiple, hasKnownMaxSize, triggerControls } = summarizeUploadInputs(mergedInputs, uploadButtons);
   const hasSpecificAccept = Boolean(acceptSummary);
-  const triggerControls = uniqueStrings([
-    ...fileDescriptors,
-    ...uploadButtons.map(describeControl),
-  ]);
+  const sizeHint = hasKnownMaxSize ? '已知体积上限超限拦截' : '未知大小上限标记 unknown_bound（不编造固定 MB 上限）';
 
   return {
     id: 'file_upload_matrix',
@@ -180,43 +233,37 @@ function buildFileUploadPlaybook(fileInputs, allControls) {
         type: '正常',
         name: hasSpecificAccept
           ? `支持格式（${acceptSummary}）${allowMultiple ? '单/多文件' : ''}正常上传预览`
-          : `支持格式文件${allowMultiple ? '单/多文件' : ''}正常上传预览`,
+          : `安全合成样本${allowMultiple ? '单/多文件' : ''}正常上传预览（格式约束未知）`,
         description: hasSpecificAccept
-          ? `上传符合 accept="${acceptSummary}" 的合法文件${allowMultiple ? '（含多选上传）' : ''}，验证上传成功与文件列表/预览展示`
-          : '上传受支持格式的合法文件，验证上传成功与预览/附件列表回显',
+          ? `上传符合 accept="${acceptSummary}" 的合法文件${allowMultiple ? '（含多选上传）' : ''}，验证上传成功与预览回显`
+          : 'accept 未知时使用安全合成样本文件验证上传预览回显，并记录未知格式约束',
       },
       {
         id: 'invalid_format_rejected',
         type: '无效',
         name: hasSpecificAccept
           ? `不支持后缀（非 ${acceptSummary}）拦截提示`
-          : '不支持文件后缀拦截提示',
+          : '不支持或高危文件后缀拦截提示',
         description: hasSpecificAccept
-          ? `上传不在 ${acceptSummary} 白名单内的后缀文件，验证前端或接口拦截并给出明确格式错误提示`
-          : '上传不受支持或高危后缀文件（如 .exe/.bat 或非法扩展名），验证拦截与错误提示',
+          ? `上传不在 ${acceptSummary} 白名单内的后缀文件，验证拦截并给出格式错误提示`
+          : '上传不受支持或可执行高危后缀文件（如 .exe/.bat），验证拦截与错误提示',
       },
       {
         id: 'boundary_empty_or_oversize',
         type: '边界',
         name: allowMultiple
-          ? '0字节空文件或单文件体积/多文件数量超限拦截'
-          : '0字节空文件或文件体积超限拦截',
-        description: allowMultiple
-          ? '上传 0 字节空文件、超出体积上限文件或超出 multiple 数量上限的批量文件，验证边界拦截提示'
-          : '上传 0 字节空文件或超出大小上限的文件（multiple=false 单文件限制），验证边界拦截提示',
+          ? `0字节空文件、${sizeHint}及多文件数量边界`
+          : `0字节空文件及${sizeHint}`,
+        description: `上传 0 字节空文件验证拒绝；${sizeHint}`,
       },
       {
         id: 'remove_attachment',
         type: '正常',
-        name: allowMultiple
-          ? '移除已选附件及多附件混合提交'
-          : '移除已选附件及重新选择提交',
-        description: allowMultiple
-          ? '选择多个文件后移除其中部分附件，验证附件列表同步移除且剩余合法附件可正常混合提交'
-          : '上传或选择附件后点击移除/清空，验证附件状态归零且重新选入合法附件后可正常提交',
+        name: allowMultiple ? '移除已选附件及多附件混合提交' : '移除已选附件及重新选择提交',
+        description: '选择文件后移除已选附件，验证附件列表清空归零且不会残留旧文件',
       },
     ],
-    anti_shallow_rule: '严禁仅写 1 条正向上传用例草率结案；必须展开合法格式上传预览、非法后缀拦截、0字节/超限边界及移除附件至少 3 个独立上传维度（不测项须显式写入 out_of_scope）。',
+    anti_shallow_rule: '严禁仅写 1 条正向上传用例或编造未知的固定 MB 大小上限；必须覆盖合法上传、非法后缀拦截、0字节/已知大小边界及移除已选文件。',
   };
 }
 
@@ -225,36 +272,31 @@ function buildFormValidationPlaybook(allControls) {
   const submitControls = allControls.filter(isFormSubmitControl);
   if (formFields.length === 0 || submitControls.length === 0) return null;
 
-  const triggerControls = uniqueStrings([
-    ...formFields.map(describeControl),
-    ...submitControls.map(describeControl),
-  ]);
-
   return {
     id: 'form_input_validation',
     category: 'form_validation',
-    trigger_controls: triggerControls,
+    trigger_controls: uniqueStrings([...formFields.map(describeControl), ...submitControls.map(describeControl)]),
     required_scenarios: [
       {
         id: 'normal_submit_with_dynamic_var',
         type: '正常',
-        name: '唯一字段使用 {{timestamp}}/{{random}} 动态变量正常提交',
-        description: '填写合法表单数据，名称/编码等唯一性字段必须使用 {{timestamp}} 或 {{random}} 动态变量防重名冲突，验证保存/提交成功',
+        name: '唯一字段使用 {{timestamp}}/{{random}} 动态变量正常提交（含枚举默认值/有效选项核对）',
+        description: '填写合法表单数据（文本框/数字框/日期/枚举有效项），唯一性字段使用 {{timestamp}} 或 {{random}} 防重名冲突，验证提交成功',
       },
       {
         id: 'required_empty_check',
         type: '无效',
-        name: '必填项留空或纯空格提交拦截',
-        description: '必填输入框/下拉框留空或仅输入纯空格后点击提交/保存/确定，验证必填校验提示与请求拦截',
+        name: '必填项留空/清空或纯空格提交拦截（选填允许留空）',
+        description: '必填输入框/数字框/日期/下拉枚举留空或仅输入纯空格提交验证拒绝；选填项验证清空重置',
       },
       {
         id: 'boundary_or_format_check',
         type: '边界',
-        name: '超长字符或非法格式输入拦截',
-        description: '输入超出最大长度限制的字符或不符合格式约束的内容，验证长度截断/报错或格式非法拦截',
+        name: '已知数值/长度/日期区间顺序边界或非法格式拦截',
+        description: '基于已知 min/max/minlength/maxlength/日期起止顺序覆盖边界内外与非法类型/格式拦截（未知边界标记 unknown_bound 不臆造）',
       },
     ],
-    anti_shallow_rule: '表单校验禁止只测静态写死的正向提交；唯一标识字段必须注入 {{timestamp}}/{{random}}，并完整覆盖必填留空/纯空格与超长/格式非法边界。',
+    anti_shallow_rule: '表单校验禁止只测静态正向提交或编造未知最大长度；必须覆盖正常值、空值/纯空格、已知边界（数值/长度/日期顺序）与格式异常。',
   };
 }
 
@@ -266,43 +308,107 @@ function buildTabsAndSearchPlaybook(tabsAndMenus, allControls) {
       return role === 'tab' || role === 'menuitem' || TAB_OR_MENU_RE.test(controlSearchBlob(ctrl));
     }),
   ];
-  const searchControls = allControls.filter((ctrl) => {
+  const searchOrFilterControls = allControls.filter((ctrl) => {
+    const kind = detectControlDesignKind(ctrl);
+    if (kind === 'search' || kind === 'filter') return true;
     const role = cleanText(ctrl?.role).toLowerCase();
     return role === 'searchbox' || SEARCH_CTRL_RE.test(controlSearchBlob(ctrl));
   });
 
-  if (tabControls.length === 0 && searchControls.length === 0) return null;
+  if (tabControls.length === 0 && searchOrFilterControls.length === 0) return null;
 
-  const triggerControls = uniqueStrings([
-    ...tabControls.map(describeControl),
-    ...searchControls.map(describeControl),
-  ]);
+  const requiredScenarios = [];
+  if (tabControls.length > 0) {
+    requiredScenarios.push({
+      id: 'tab_switch_effect',
+      type: '选项',
+      name: '切换各 Tab / 版本页签 / 更多菜单验证内容联动',
+      description: '依次切换页面各 Tab 页签、版本视图或展开更多操作菜单，验证列表/面板内容随激活态同步刷新',
+    });
+  }
+  if (searchOrFilterControls.length > 0) {
+    requiredScenarios.push({
+      id: 'search_match_and_clear_restore',
+      type: '正常',
+      name: '搜索命中/未命中空结果提示、单/多条件 Pairwise 筛选及清空重置恢复全量列表',
+      description: '覆盖命中关键词、未命中空状态提示、单条件与多条件组合筛选，并验证清空/重置后完整原列表恢复',
+    });
+  }
 
   return {
     id: 'tabs_and_search_filter',
     category: 'navigation_and_filter',
-    trigger_controls: triggerControls,
-    required_scenarios: [
-      {
-        id: 'tab_switch_effect',
-        type: '选项',
-        name: '切换各 Tab / 版本页签 / 更多菜单验证内容联动',
-        description: '依次切换页面各 Tab 页签、版本视图或展开更多操作菜单，验证列表/面板内容随激活态同步刷新',
-      },
-      {
-        id: 'search_match_and_clear_restore',
-        type: '正常',
-        name: '关键词搜索过滤匹配与清空恢复原列表',
-        description: '输入关键词触发精确/模糊过滤并验证结果匹配，随后清空搜索条件验证完整原列表恢复',
-      },
-    ],
-    anti_shallow_rule: '导航与检索禁止只点一下不验数据联动；Tab 切换必须验证面板/列表内容变化，搜索过滤必须包含清空后恢复原列表闭环。',
+    trigger_controls: uniqueStrings([...tabControls.map(describeControl), ...searchOrFilterControls.map(describeControl)]),
+    required_scenarios: requiredScenarios,
+    anti_shallow_rule: '检索与筛选必须覆盖命中、未命中空结果提示、多条件 Pairwise 组合及清空/重置恢复原列表闭环。',
   };
 }
 
-function buildHoverLifecyclePlaybook(hoverRevealed, hoverCandidates, allControls) {
-  const lifecycleControls = allControls.filter((ctrl) => LIFECYCLE_CTRL_RE.test(controlSearchBlob(ctrl)));
-  if (hoverRevealed.length === 0 && hoverCandidates.length === 0 && lifecycleControls.length === 0) {
+function buildToggleSwitchPlaybook(allControls) {
+  const switches = allControls.filter((ctrl) => detectControlDesignKind(ctrl) === 'switch');
+  if (switches.length === 0) return null;
+
+  return {
+    id: 'toggle_switch_persistence',
+    category: 'toggle_state',
+    trigger_controls: uniqueStrings(switches.map(describeControl)),
+    required_scenarios: [
+      {
+        id: 'toggle_on_off_and_repeat',
+        type: '开启',
+        name: '开关开启、关闭及重复操作幂等/防抖校验',
+        description: '覆盖开启、关闭双向状态切换，并验证连续重复点击时的防抖/幂等表现',
+      },
+      {
+        id: 'toggle_refresh_persisted',
+        type: '正常',
+        name: '开关状态刷新持久化（persisted）核验',
+        description: '切换开关后执行页面刷新，验证开关状态持久化保持不变（persisted）',
+      },
+    ],
+    anti_shallow_rule: '开关与勾选控件禁止只点一次不验持久化；必须覆盖开启、关闭、重复操作幂等与刷新持久化。',
+  };
+}
+
+function buildSortAndPaginationPlaybook(allControls) {
+  const sortControls = allControls.filter((ctrl) => detectControlDesignKind(ctrl) === 'sort');
+  const pageControls = allControls.filter((ctrl) => detectControlDesignKind(ctrl) === 'pagination');
+  if (sortControls.length === 0 && pageControls.length === 0) return null;
+
+  const requiredScenarios = [];
+  if (sortControls.length > 0) {
+    requiredScenarios.push({
+      id: 'sort_asc_desc_and_stable',
+      type: '正常',
+      name: '升序、降序切换与相同值稳定排序核验',
+      description: '覆盖字段升序、降序排列及存在相同字段值时的相对顺序稳定性',
+    });
+  }
+  if (pageControls.length > 0) {
+    requiredScenarios.push({
+      id: 'pagination_bounds_and_size',
+      type: '边界',
+      name: '分页首页、尾页、切换 pageSize 容量与越界页码拦截',
+      description: '覆盖首页/尾页按钮禁用边界、切换每页条数重新计算总页数及 0/超尾页越界页码处理',
+    });
+  }
+
+  return {
+    id: 'table_sort_and_pagination',
+    category: 'list_mechanics',
+    trigger_controls: uniqueStrings([...sortControls.map(describeControl), ...pageControls.map(describeControl)]),
+    required_scenarios: requiredScenarios,
+    anti_shallow_rule: '列表排序与分页必须覆盖升序/降序/相同值稳定排序，以及首页/尾页/pageSize切换/越界页码边界。',
+  };
+}
+
+function buildHoverLifecyclePlaybook(hoverRevealed, hoverCandidates, allControls, stateGraphs) {
+  const lifecycleControls = allControls.filter((ctrl) => {
+    if (detectControlDesignKind(ctrl) === 'state_transition') return true;
+    return LIFECYCLE_CTRL_RE.test(controlSearchBlob(ctrl));
+  });
+  const hasGraphs = Array.isArray(stateGraphs) && stateGraphs.length > 0;
+  if (hoverRevealed.length === 0 && hoverCandidates.length === 0 && lifecycleControls.length === 0 && !hasGraphs) {
     return null;
   }
 
@@ -310,6 +416,7 @@ function buildHoverLifecyclePlaybook(hoverRevealed, hoverCandidates, allControls
     ...hoverRevealed.map(describeControl),
     ...hoverCandidates.map(describeControl),
     ...lifecycleControls.map(describeControl),
+    ...(hasGraphs ? ['state_graph'] : []),
   ]);
 
   return {
@@ -326,17 +433,41 @@ function buildHoverLifecyclePlaybook(hoverRevealed, hoverCandidates, allControls
       {
         id: 'downstream_config_and_publish',
         type: '正常',
-        name: '创建后穿透进入配置页保存并完成发布/上架',
-        description: '创建实体后严禁停留在草稿态结案，必须继续进入下游配置页完成关键参数保存并执行发布/上架',
+        name: '合法状态流转：创建后穿透配置保存并完成发布/上架',
+        description: '覆盖完整合法状态转换路径，严禁仅停留在初始草稿态结案',
       },
       {
         id: 'state_toggle_cycle',
         type: '开启',
-        name: '发布/启用 ↔ 停用/下架状态往返核验',
-        description: '对已发布/已启用实体执行停用/下架，再重新启用/上架，核验状态标签与可执行操作往返一致',
+        name: '状态往返、禁止逆向流转拦截与重复操作幂等/防重提交',
+        description: '覆盖启用↔停用切换、禁止流转（如终态逆转/已发货取消拒绝）及重复提交幂等或拒绝校验',
       },
     ],
-    anti_shallow_rule: '严禁创建后停留在草稿态结案或遗漏卡片/行悬停隐藏操作；必须穿透覆盖下游配置保存、发布/上架及启用↔停用/下架完整状态机闭环。',
+    anti_shallow_rule: '状态流转必须覆盖合法转换、禁止转换拦截及重复操作（幂等或拒绝重复提交）闭环。',
+  };
+}
+
+function buildRolePermissionPlaybook(allControls, discovery) {
+  const permControls = allControls.filter((ctrl) => hasKnownPermissionRules(ctrl));
+  const explicitRules = Array.isArray(discovery?.permission_rules) ? discovery.permission_rules.filter(hasKnownPermissionRules) : [];
+  if (permControls.length === 0 && explicitRules.length === 0) return null;
+
+  return {
+    id: 'role_permission_guard',
+    category: 'permission',
+    trigger_controls: uniqueStrings([
+      ...permControls.map(describeControl),
+      ...explicitRules.map((r) => cleanText(r.feature_id || r.name || 'permission_rule')),
+    ]),
+    required_scenarios: [
+      {
+        id: 'role_visibility_and_write_guard',
+        type: '无权限',
+        name: '已知角色可见性与业务写操作允许/403只读拒绝核验',
+        description: '仅依据已知 permissions/roles 规则验证授权角色可写、只读角色可见但写被拒（403/只读）、无权限角色隐藏并拦截',
+      },
+    ],
+    anti_shallow_rule: '权限测试仅根据已知角色规则生成可见性与写操作 403/只读校验，无已知规则时绝不凭空编造角色。',
   };
 }
 
@@ -372,30 +503,29 @@ function buildSafeDeletePlaybook(allControls) {
 
 function matchDeterministicScenariosForPlaybook(playbookId, scenarios) {
   if (!Array.isArray(scenarios) || scenarios.length === 0) return [];
-  if (playbookId === 'file_upload_matrix') {
-    return scenarios.filter((sc) => /^file_/i.test(cleanText(sc.partition_key)) || /file/i.test(cleanText(sc.feature_id)));
-  }
-  if (playbookId === 'form_input_validation') {
-    return scenarios.filter((sc) => (
+  const matchers = {
+    file_upload_matrix: (sc) => /^file_|valid_file_type|invalid_file_type/i.test(cleanText(sc.partition_key)),
+    toggle_switch_persistence: (sc) => /^toggle_|required_unchecked/i.test(cleanText(sc.partition_key)),
+    table_sort_and_pagination: (sc) => /^(?:sort_|page_)/i.test(cleanText(sc.partition_key)),
+    role_permission_guard: (sc) => /^role:/i.test(cleanText(sc.partition_key)),
+    tabs_and_search_filter: (sc) => (
+      sc.method === 'pairwise'
+      || /^(?:search_|filter_)/i.test(cleanText(sc.partition_key))
+      || SEARCH_CTRL_RE.test(cleanText(sc.feature_id))
+    ),
+    hover_and_full_lifecycle: (sc) => sc.method === 'state_transition',
+    safe_delete_confirmation: (sc) => DELETE_CTRL_RE.test(`${cleanText(sc.feature_id)} ${cleanText(sc.title)}`),
+    form_input_validation: (sc) => (
       (sc.method === 'boundary' || sc.method === 'equivalence' || sc.method === 'decision_table')
-      && !/^file_/i.test(cleanText(sc.partition_key))
-    ));
-  }
-  if (playbookId === 'tabs_and_search_filter') {
-    return scenarios.filter((sc) => sc.method === 'pairwise' || SEARCH_CTRL_RE.test(cleanText(sc.feature_id)));
-  }
-  if (playbookId === 'hover_and_full_lifecycle') {
-    return scenarios.filter((sc) => sc.method === 'state_transition');
-  }
-  if (playbookId === 'safe_delete_confirmation') {
-    return scenarios.filter((sc) => DELETE_CTRL_RE.test(`${cleanText(sc.feature_id)} ${cleanText(sc.title)}`));
-  }
-  return [];
+      && !/^(?:file_|valid_file_|invalid_file_|toggle_|sort_|page_|search_|filter_|role:)/i.test(cleanText(sc.partition_key))
+    ),
+  };
+  const fn = matchers[playbookId];
+  return fn ? scenarios.filter(fn) : [];
 }
 
 export function synthesizePlaybooks(discovery = {}, options = {}) {
   const safe = isRecord(discovery) ? discovery : {};
-  // Ignore global portal navigation chrome (in_global_nav: true) so only current-page main/modal/drawer controls trigger playbooks.
   const fileInputs = filterBusinessControls(safe.file_inputs);
   const tabsAndMenus = filterBusinessControls(safe.tabs_and_menus);
   const hoverRevealed = filterBusinessControls(safe.hover_revealed);
@@ -409,7 +539,10 @@ export function synthesizePlaybooks(discovery = {}, options = {}) {
     buildFileUploadPlaybook(fileInputs, allControls),
     buildFormValidationPlaybook(allControls),
     buildTabsAndSearchPlaybook(tabsAndMenus, allControls),
-    buildHoverLifecyclePlaybook(hoverRevealed, hoverCandidates, allControls),
+    buildToggleSwitchPlaybook(allControls),
+    buildSortAndPaginationPlaybook(allControls),
+    buildHoverLifecyclePlaybook(hoverRevealed, hoverCandidates, allControls, safe.state_graphs),
+    buildRolePermissionPlaybook(allControls, safe),
     buildSafeDeletePlaybook(allControls),
   ].filter(Boolean);
 
@@ -452,33 +585,55 @@ function extractValidOutOfScope(rawList) {
   return entries;
 }
 
+function matchesSingleOosTarget(target, tok) {
+  if (tok === target) return true;
+  return target.length >= 2 && tok.length >= 2 && (tok.includes(target) || target.includes(tok));
+}
+
 function isExemptedByOutOfScope(outOfScope, tokens) {
   if (!outOfScope.length) return false;
   const normalizedTokens = tokens.map((tok) => cleanText(tok).toLowerCase()).filter(Boolean);
   for (const entry of outOfScope) {
-    const target = entry.target;
-    for (const tok of normalizedTokens) {
-      if (tok === target) return true;
-      if (target.length >= 2 && tok.length >= 2 && (tok.includes(target) || target.includes(tok))) {
-        return true;
-      }
+    if (normalizedTokens.some((tok) => matchesSingleOosTarget(entry.target, tok))) {
+      return true;
     }
   }
   return false;
 }
 
-function buildCaseRecords(design) {
-  const features = Array.isArray(design?.features) ? design.features : [];
-  const cases = Array.isArray(design?.cases) ? design.cases : [];
+function indexDeclaredScenarios(features) {
   const scenarioLookup = new Map();
-
   for (const feat of features) {
     if (!isRecord(feat) || !Array.isArray(feat.scenarios)) continue;
     for (const sc of feat.scenarios) {
-      if (!isRecord(sc) || !sc.id) continue;
-      scenarioLookup.set(cleanText(sc.id), { feature: feat, scenario: sc });
+      if (isRecord(sc) && sc.id) {
+        scenarioLookup.set(cleanText(sc.id), { feature: feat, scenario: sc });
+      }
     }
   }
+  return scenarioLookup;
+}
+
+function formatLinkedScenarioText(linked) {
+  return linked.map(({ feature, scenario }) => [
+    feature.id,
+    feature.module,
+    feature.name,
+    feature.kind,
+    flattenText(feature.controls),
+    feature.rules,
+    scenario.id,
+    scenario.type,
+    scenario.raw_type,
+    scenario.name,
+    scenario.option,
+  ].map(cleanText).filter(Boolean).join(' ')).join(' ');
+}
+
+function buildCaseRecords(design) {
+  const features = Array.isArray(design?.features) ? design.features : [];
+  const cases = Array.isArray(design?.cases) ? design.cases : [];
+  const scenarioLookup = indexDeclaredScenarios(features);
 
   return cases.filter(isRecord).map((item, idx) => {
     const rawRefs = item.covers ?? item.scenario ?? item.scenario_id ?? item.scenarios;
@@ -499,20 +654,7 @@ function buildCaseRecords(design) {
       item.remarks,
     ].map(cleanText).filter(Boolean).join(' ');
 
-    const linkedText = linked.map(({ feature, scenario }) => [
-      feature.id,
-      feature.module,
-      feature.name,
-      feature.kind,
-      flattenText(feature.controls),
-      feature.rules,
-      scenario.id,
-      scenario.type,
-      scenario.raw_type,
-      scenario.name,
-      scenario.option,
-    ].map(cleanText).filter(Boolean).join(' ')).join(' ');
-
+    const linkedText = formatLinkedScenarioText(linked);
     const scenarioTypes = uniqueStrings([
       item.scenario_type,
       ...linked.map(({ scenario }) => scenario.type ?? scenario.kind),
@@ -532,17 +674,23 @@ const UPLOAD_CASE_RE = /(?:上传|附件|选择文件|导入文件|文件格式|
 const UPLOAD_INVALID_FORMAT_RE = /(?:valid_file_upload_never_match|invalid_format_rejected|不支持.*(?:格式|后缀|扩展名|类型|文件)|非法(?:格式|后缀|扩展名|文件|类型)|错误(?:格式|后缀|扩展名|类型)|非允许(?:格式|后缀)|非白名单|后缀.*(?:拦截|拒绝|报错|错误|提示|不支持)|格式.*(?:拦截|拒绝|报错|错误|不符|不支持)|invalid\s*(?:format|file\s*type|extension)|unsupported\s*(?:format|file|extension)|\.(?:exe|bat|sh|cmd|dll)\b)/i;
 const UPLOAD_BOUNDARY_RE = /(?:boundary_empty_or_oversize|0\s*字节|零字节|空文件|内容为空.*文件|体积超限|大小超限|文件过大|超大文件|超过.*(?:\d+\s*(?:mb|kb|gb|b|m\b)|上限|限制|大小|数量)|数量超限|超出数量|最多上传|批量上限|empty\s*file|0[-_\s]*byte|oversize|too\s*large|size\s*limit|count\s*limit|max\s*files)/i;
 const UPLOAD_REMOVE_RE = /(?:remove_attachment|(?:移除|删除|取消|清空).*(?:附件|已选文件|已上传|上传文件)|(?:附件|已选文件|上传文件).*(?:移除|删除|清空)|混合提交|重新选择文件|替换已选文件|remove\s*(?:attachment|selected\s*file)|delete\s*attachment)/i;
-const UPLOAD_POSITIVE_RE = /(?:valid_file_upload|正常上传|成功上传|上传成功|预览|附件回显|文件列表显示|合法文件|支持格式|有效文件|upload\s*success|preview)/i;
+const UPLOAD_POSITIVE_RE = /(?:valid_file_upload|正常上传|成功上传|上传成功|预览|附件回显|文件列表显示|合法文件|支持格式|有效文件|安全合成样本|upload\s*success|preview)/i;
 const PURE_NEGATIVE_HINT_RE = /(?:不支持|非法|超限|过大|0\s*字节|空文件|拦截|拒绝|失败|报错)/i;
 
 const DYNAMIC_VAR_RE = /(?:\{\{\s*(?:timestamp|random|rand|uuid|now|unique|seq)[^}]*\}\}|\$\{\s*(?:timestamp|random|rand|Date\.now)[^}]*\}|normal_submit_with_dynamic_var|动态变量|时间戳后缀|随机后缀)/i;
 const FORM_ACTION_RE = /(?:提交|保存|确定|确认|创建|新建|新增|修改|更新|输入|填写|submit|save|create|fill)/i;
 const REQUIRED_EMPTY_RE = /(?:required_empty_check|必填.*(?:留空|为空|未填|不填|空值|拦截|校验|提示)|(?:留空|为空|不填|未填写|纯空格|全空格|空白字符).*(?:提交|保存|确定|创建|拦截|校验|提示|禁用)|required.*empty|empty.*required|whitespace\s*only|blank\s*field)/i;
-const FORM_BOUNDARY_FORMAT_RE = /(?:boundary_or_format_check|超长|最大长度|字符上限|长度限制|字数超限|边界长度|超过\s*\d+\s*个?字符?|特殊字符|非法字符|格式(?:非法|错误|不正确|不合法|校验|拦截)|邮箱格式|手机(?:号)?格式|正则校验|max\s*length|too\s*long|invalid\s*format|special\s*characters?)/i;
+const FORM_BOUNDARY_FORMAT_RE = /(?:boundary_or_format_check|超长|最大长度|字符上限|长度限制|字数超限|边界长度|超过\s*\d+\s*个?字符?|边界|日期顺序|开始日期.*结束日期|特殊字符|非法字符|格式(?:非法|错误|不正确|不合法|校验|拦截)|邮箱格式|手机(?:号)?格式|正则校验|max\s*length|too\s*long|invalid\s*format|special\s*characters?)/i;
 
 const TAB_SWITCH_RE = /(?:tab_switch_effect|切换.*(?:tab|标签|页签|版本|视图|状态页签|菜单)|(?:tab|标签页|页签|版本\s*v?\d|更多菜单|操作菜单).*(?:切换|联动|刷新|筛选|内容|展示|展开)|switch\s*tab|tab\s*switch)/i;
 const SEARCH_FILTER_RE = /(?:search_match_and_clear_restore|搜索|查询|检索|筛选|过滤|关键词|search|filter)/i;
 const SEARCH_CLEAR_RESTORE_RE = /(?:search_match_and_clear_restore|清空|清除|重置|恢复|还原|删除关键词|clear|reset|restore)/i;
+
+const TOGGLE_SWITCH_RE = /(?:toggle_on_off_and_repeat|开启|关闭|勾选|取消勾选|重复点击|防抖|幂等|switch|toggle|idempotent)/i;
+const TOGGLE_PERSISTED_RE = /(?:toggle_refresh_persisted|persisted|持久化|刷新.*(?:保持|一致|不变)|reload.*persist)/i;
+const SORT_SCENARIO_RE = /(?:sort_asc_desc_and_stable|升序|降序|稳定排序|asc|desc|stable\s*sort)/i;
+const PAGINATION_SCENARIO_RE = /(?:pagination_bounds_and_size|首页|尾页|每页条数|pageSize|越界页码|page_size|out_of_range)/i;
+const PERMISSION_SCENARIO_RE = /(?:role_visibility_and_write_guard|403|只读|无权限|越权|角色可见|forbidden|readonly)/i;
 
 const HOVER_ACTION_RE = /(?:hover_action_trigger|悬停|悬浮|鼠标移[入到上]|移入卡片|移入行|隐藏操作|浮现按钮|悬浮菜单|hover|mouseover)/i;
 const DRAFT_OR_CREATE_RE = /(?:创建|新建|新增|草稿|draft|create)/i;
@@ -557,26 +705,20 @@ const DELETE_BAD_CLEANUP_RE = /(?:批量删除全部|回删主流程|删除主�
 const DELETE_DEDICATED_CONFIRM_RE = /(?:delete_dedicated_item_only|(?:专用|专门|待删|独立新建|单独新建|单条测试).*(?:删除|移除)|(?:确认删除|确定删除|执行删除).*(?:专用|专门|待删|独立|单条|新建))/i;
 const DELETE_CONFIRM_GENERIC_RE = /(?:确认删除|确定删除|点击确定.*删除|删除成功|列表.*移除|记录消失|confirm\s*delete)/i;
 
+function isPositiveUploadCase(c) {
+  if (c.fullText.includes('valid_file_upload')) return true;
+  const hasPositive = UPLOAD_POSITIVE_RE.test(c.fullText)
+    || c.scenarioTypes.some((t) => ['正常', '成功', 'normal', 'success'].includes(t));
+  const onlyNegative = PURE_NEGATIVE_HINT_RE.test(c.ownText) && !/预览|上传成功|正常上传|成功上传|混合提交/i.test(c.ownText);
+  return hasPositive && !onlyNegative;
+}
+
 function matchUploadScenario(scenarioId, caseRecords) {
   const uploadCases = caseRecords.filter((c) => UPLOAD_CASE_RE.test(c.fullText));
-  if (scenarioId === 'valid_file_upload') {
-    return uploadCases.some((c) => {
-      if (c.fullText.includes('valid_file_upload')) return true;
-      const hasPositive = UPLOAD_POSITIVE_RE.test(c.fullText)
-        || c.scenarioTypes.some((t) => t === '正常' || t === '成功' || t === 'normal' || t === 'success');
-      const onlyNegative = PURE_NEGATIVE_HINT_RE.test(c.ownText) && !/预览|上传成功|正常上传|成功上传|混合提交/i.test(c.ownText);
-      return hasPositive && !onlyNegative;
-    });
-  }
-  if (scenarioId === 'invalid_format_rejected') {
-    return uploadCases.some((c) => UPLOAD_INVALID_FORMAT_RE.test(c.fullText));
-  }
-  if (scenarioId === 'boundary_empty_or_oversize') {
-    return uploadCases.some((c) => UPLOAD_BOUNDARY_RE.test(c.fullText));
-  }
-  if (scenarioId === 'remove_attachment') {
-    return uploadCases.some((c) => UPLOAD_REMOVE_RE.test(c.fullText));
-  }
+  if (scenarioId === 'valid_file_upload') return uploadCases.some(isPositiveUploadCase);
+  if (scenarioId === 'invalid_format_rejected') return uploadCases.some((c) => UPLOAD_INVALID_FORMAT_RE.test(c.fullText));
+  if (scenarioId === 'boundary_empty_or_oversize') return uploadCases.some((c) => UPLOAD_BOUNDARY_RE.test(c.fullText));
+  if (scenarioId === 'remove_attachment') return uploadCases.some((c) => UPLOAD_REMOVE_RE.test(c.fullText));
   return false;
 }
 
@@ -598,14 +740,11 @@ function matchTabsSearchScenario(scenarioId, caseRecords) {
     return caseRecords.some((c) => TAB_SWITCH_RE.test(c.fullText));
   }
   if (scenarioId === 'search_match_and_clear_restore') {
-    const singleCombined = caseRecords.some(
-      (c) => SEARCH_FILTER_RE.test(c.fullText) && SEARCH_CLEAR_RESTORE_RE.test(c.fullText),
-    );
-    if (singleCombined) return true;
+    if (caseRecords.some((c) => SEARCH_FILTER_RE.test(c.fullText) && SEARCH_CLEAR_RESTORE_RE.test(c.fullText))) {
+      return true;
+    }
     const hasSearch = caseRecords.some((c) => SEARCH_FILTER_RE.test(c.ownText));
-    const hasClear = caseRecords.some(
-      (c) => SEARCH_FILTER_RE.test(c.fullText) && SEARCH_CLEAR_RESTORE_RE.test(c.ownText),
-    );
+    const hasClear = caseRecords.some((c) => SEARCH_FILTER_RE.test(c.fullText) && SEARCH_CLEAR_RESTORE_RE.test(c.ownText));
     return hasSearch && hasClear;
   }
   return false;
@@ -624,9 +763,8 @@ function matchHoverLifecycleScenario(scenarioId, caseRecords, outOfScope) {
   }
   if (scenarioId === 'state_toggle_cycle') {
     if (caseRecords.some((c) => c.fullText.includes('state_toggle_cycle'))) return true;
-    const hasOn = caseRecords.some((c) => STATE_ON_RE.test(c.fullText));
-    const hasOff = caseRecords.some((c) => STATE_OFF_RE.test(c.fullText));
-    return hasOn && hasOff;
+    return caseRecords.some((c) => STATE_ON_RE.test(c.fullText))
+      && caseRecords.some((c) => STATE_OFF_RE.test(c.fullText));
   }
   return false;
 }
@@ -647,65 +785,91 @@ function matchSafeDeleteScenario(scenarioId, caseRecords) {
   return false;
 }
 
+function matchExtendedControlScenario(playbookId, scenarioId, caseRecords) {
+  if (playbookId === 'toggle_switch_persistence') {
+    const rx = scenarioId === 'toggle_refresh_persisted' ? TOGGLE_PERSISTED_RE : TOGGLE_SWITCH_RE;
+    return caseRecords.some((c) => rx.test(c.fullText));
+  }
+  if (playbookId === 'table_sort_and_pagination') {
+    const rx = scenarioId === 'sort_asc_desc_and_stable' ? SORT_SCENARIO_RE : PAGINATION_SCENARIO_RE;
+    return caseRecords.some((c) => rx.test(c.fullText));
+  }
+  if (playbookId === 'role_permission_guard') {
+    return caseRecords.some((c) => PERMISSION_SCENARIO_RE.test(c.fullText));
+  }
+  return null;
+}
+
 function isScenarioCoveredByCases(playbookId, scenarioId, caseRecords, outOfScope) {
-  if (playbookId === 'file_upload_matrix') {
-    return matchUploadScenario(scenarioId, caseRecords);
-  }
-  if (playbookId === 'form_input_validation') {
-    return matchFormScenario(scenarioId, caseRecords);
-  }
-  if (playbookId === 'tabs_and_search_filter') {
-    return matchTabsSearchScenario(scenarioId, caseRecords);
-  }
-  if (playbookId === 'hover_and_full_lifecycle') {
-    return matchHoverLifecycleScenario(scenarioId, caseRecords, outOfScope);
-  }
-  if (playbookId === 'safe_delete_confirmation') {
-    return matchSafeDeleteScenario(scenarioId, caseRecords);
-  }
+  if (playbookId === 'file_upload_matrix') return matchUploadScenario(scenarioId, caseRecords);
+  if (playbookId === 'form_input_validation') return matchFormScenario(scenarioId, caseRecords);
+  if (playbookId === 'tabs_and_search_filter') return matchTabsSearchScenario(scenarioId, caseRecords);
+  if (playbookId === 'hover_and_full_lifecycle') return matchHoverLifecycleScenario(scenarioId, caseRecords, outOfScope);
+  if (playbookId === 'safe_delete_confirmation') return matchSafeDeleteScenario(scenarioId, caseRecords);
+
+  const extended = matchExtendedControlScenario(playbookId, scenarioId, caseRecords);
+  if (extended !== null) return extended;
+
   return caseRecords.some((c) => c.fullText.toLowerCase().includes(String(scenarioId).toLowerCase()));
+}
+
+function buildUploadPlaybookWarning(playbook, missingText, missingScenarios, caseRecords, outOfScope) {
+  const uploadCases = caseRecords.filter((c) => UPLOAD_CASE_RE.test(c.fullText));
+  const exemptedCount = (playbook.required_scenarios || []).filter((sc) => (
+    isExemptedByOutOfScope(outOfScope, [sc.id, sc.name, ...(SCENARIO_OOS_ALIASES[sc.id] || [])])
+  )).length;
+  if (uploadCases.length + exemptedCount < 3) {
+    const detail = missingText ? `；缺失上传边界维度：${missingText}` : '；请将正常上传、非法后缀拦截、0字节/超限边界、移除附件拆分为至少 3 条独立用例';
+    return `必测套路 [file_upload_matrix] 浅层漏测告警：当前上传相关用例仅 ${uploadCases.length} 条（要求 >= 3 条独立多维用例且未声明 out_of_scope）${detail}`;
+  }
+  return missingScenarios.length > 0 ? `必测套路 [file_upload_matrix] 维度未覆盖：缺失 ${missingText}` : null;
+}
+
+function buildLifecyclePlaybookWarning(missingText, caseRecords) {
+  const touchedCreateOrDraft = caseRecords.some((c) => DRAFT_OR_CREATE_RE.test(c.fullText));
+  const coveredFullLoop = caseRecords.some((c) => CONFIG_SAVE_RE.test(c.fullText))
+    && caseRecords.some((c) => PUBLISH_ENABLE_RE.test(c.fullText))
+    && caseRecords.some((c) => STATE_OFF_RE.test(c.fullText));
+  if (touchedCreateOrDraft && !coveredFullLoop) {
+    return `必测套路 [hover_and_full_lifecycle] 浅层结案告警：检测到用例仅停留在“创建/草稿”阶段，未完整穿透“配置保存 → 发布/上架 → 悬停触发 → 停用/下架往返”闭环；缺失维度：${missingText}`;
+  }
+  return `必测套路 [hover_and_full_lifecycle] 生命周期或悬停维度未覆盖：缺失 ${missingText}`;
 }
 
 function buildPlaybookWarning(playbook, missingScenarios, caseRecords, outOfScope) {
   const missingText = missingScenarios.map((sc) => `${sc.id}（${sc.name}）`).join('、');
 
   if (playbook.id === 'file_upload_matrix') {
-    const uploadCases = caseRecords.filter((c) => UPLOAD_CASE_RE.test(c.fullText));
-    const exemptedCount = (playbook.required_scenarios || []).filter((sc) => (
-      isExemptedByOutOfScope(outOfScope, [sc.id, sc.name, ...(SCENARIO_OOS_ALIASES[sc.id] || [])])
-    )).length;
-    if (uploadCases.length + exemptedCount < 3) {
-      const detail = missingText ? `；缺失上传边界维度：${missingText}` : '；请将正常上传、非法后缀拦截、0字节/超限边界、移除附件拆分为至少 3 条独立用例';
-      return `必测套路 [file_upload_matrix] 浅层漏测告警：当前上传相关用例仅 ${uploadCases.length} 条（要求 >= 3 条独立多维用例且未声明 out_of_scope）${detail}`;
-    }
-    if (missingScenarios.length > 0) {
-      return `必测套路 [file_upload_matrix] 维度未覆盖：缺失 ${missingText}`;
-    }
-    return null;
+    return buildUploadPlaybookWarning(playbook, missingText, missingScenarios, caseRecords, outOfScope);
   }
-
   if (playbook.id === 'hover_and_full_lifecycle' && missingScenarios.length > 0) {
-    const touchedCreateOrDraft = caseRecords.some((c) => DRAFT_OR_CREATE_RE.test(c.fullText));
-    const coveredConfig = caseRecords.some((c) => CONFIG_SAVE_RE.test(c.fullText));
-    const coveredPublish = caseRecords.some((c) => PUBLISH_ENABLE_RE.test(c.fullText));
-    const coveredDisable = caseRecords.some((c) => STATE_OFF_RE.test(c.fullText));
-    if (touchedCreateOrDraft && (!coveredConfig || !coveredPublish || !coveredDisable)) {
-      return `必测套路 [hover_and_full_lifecycle] 浅层结案告警：检测到用例仅停留在“创建/草稿”阶段，未完整穿透“配置保存 → 发布/上架 → 悬停触发 → 停用/下架往返”闭环；缺失维度：${missingText}`;
-    }
-    return `必测套路 [hover_and_full_lifecycle] 生命周期或悬停维度未覆盖：缺失 ${missingText}`;
+    return buildLifecyclePlaybookWarning(missingText, caseRecords);
   }
+  if (playbook.id === 'safe_delete_confirmation' && caseRecords.some((c) => DELETE_BAD_CLEANUP_RE.test(c.fullText))) {
+    return `必测套路 [safe_delete_confirmation] 数据安全违规告警：检测到收尾批量删除或回删主流程测试数据；仅允许删除独立准备的单条专用测试数据${missingText ? `（未满足维度：${missingText}）` : ''}`;
+  }
+  return missingScenarios.length > 0 ? `必测套路 [${playbook.id}] 存在漏测维度：缺失 ${missingText}` : null;
+}
 
-  if (playbook.id === 'safe_delete_confirmation') {
-    const hasBadCleanup = caseRecords.some((c) => DELETE_BAD_CLEANUP_RE.test(c.fullText));
-    if (hasBadCleanup) {
-      return `必测套路 [safe_delete_confirmation] 数据安全违规告警：检测到收尾批量删除或回删主流程测试数据；仅允许删除独立准备的单条专用测试数据${missingText ? `（未满足维度：${missingText}）` : ''}`;
+function findMissingPlaybookScenarios(pb, caseRecords, outOfScope) {
+  const scenarios = Array.isArray(pb.required_scenarios) ? pb.required_scenarios : [];
+  const missing = [];
+  for (const sc of scenarios) {
+    if (!isRecord(sc) || !sc.id) continue;
+    const scTokens = [sc.id, sc.name, ...(SCENARIO_OOS_ALIASES[sc.id] || [])];
+    if (isExemptedByOutOfScope(outOfScope, scTokens)) continue;
+    if (!isScenarioCoveredByCases(pb.id, sc.id, caseRecords, outOfScope)) {
+      missing.push(sc);
     }
   }
+  return missing;
+}
 
-  if (missingScenarios.length > 0) {
-    return `必测套路 [${playbook.id}] 存在漏测维度：缺失 ${missingText}`;
-  }
-  return null;
+function isPlaybookExempted(pb, outOfScope) {
+  const pbTokens = [pb.id, pb.category, ...(PLAYBOOK_OOS_ALIASES[pb.id] || [])];
+  if (isExemptedByOutOfScope(outOfScope, pbTokens)) return true;
+  const triggerList = Array.isArray(pb.trigger_controls) ? pb.trigger_controls.filter(Boolean) : [];
+  return triggerList.length > 0 && triggerList.every((ctrl) => isExemptedByOutOfScope(outOfScope, [ctrl]));
 }
 
 export function evaluatePlaybookCoverage(design = {}, playbooks = []) {
@@ -727,35 +891,12 @@ export function evaluatePlaybookCoverage(design = {}, playbooks = []) {
   let satisfiedPlaybooks = 0;
 
   for (const pb of playbookList) {
-    const pbTokens = [
-      pb.id,
-      pb.category,
-      ...(PLAYBOOK_OOS_ALIASES[pb.id] || []),
-    ];
-    const triggerList = Array.isArray(pb.trigger_controls) ? pb.trigger_controls.filter(Boolean) : [];
-    const allTriggersExempted = triggerList.length > 0
-      && triggerList.every((ctrl) => isExemptedByOutOfScope(outOfScope, [ctrl]));
-    if (isExemptedByOutOfScope(outOfScope, pbTokens) || allTriggersExempted) {
+    if (isPlaybookExempted(pb, outOfScope)) {
       satisfiedPlaybooks += 1;
       continue;
     }
 
-    const scenarios = Array.isArray(pb.required_scenarios) ? pb.required_scenarios : [];
-    const missingScenarios = [];
-
-    for (const sc of scenarios) {
-      if (!isRecord(sc) || !sc.id) continue;
-      const scTokens = [
-        sc.id,
-        sc.name,
-        ...(SCENARIO_OOS_ALIASES[sc.id] || []),
-      ];
-      if (isExemptedByOutOfScope(outOfScope, scTokens)) continue;
-      if (!isScenarioCoveredByCases(pb.id, sc.id, caseRecords, outOfScope)) {
-        missingScenarios.push(sc);
-      }
-    }
-
+    const missingScenarios = findMissingPlaybookScenarios(pb, caseRecords, outOfScope);
     const warning = buildPlaybookWarning(pb, missingScenarios, caseRecords, outOfScope);
     if (warning) {
       warnings.push(warning);
@@ -783,9 +924,11 @@ export function evaluatePlaybookCoverage(design = {}, playbooks = []) {
 export function auditDesignAgainstPlaybooks(design = {}, playbooks = [], context = {}) {
   const playbookAudit = evaluatePlaybookCoverage(design, playbooks);
   const designValidation = validateDesign(design, context);
+  const isOk = playbookAudit.ok && designValidation.ok;
   return {
     ...playbookAudit,
-    ok: playbookAudit.ok && designValidation.ok,
+    ok: isOk,
+    valid: isOk,
     validation: designValidation,
   };
 }
@@ -812,10 +955,6 @@ const CRUD_TITLE_RES = Object.freeze({
   delete: /(?:删除|移除|\bdelete\b|\bremove\b)/i,
 });
 
-/**
- * What the title says the case does, accepted only when the recorded flow could have done it. Icon-only buttons and
- * fields named by a placeholder carry no verb, so the actions alone cannot tell a delete or a search from any other click.
- */
 function declaredOps(title, flow) {
   const text = cleanText(title);
   if (!text) return [];
@@ -825,11 +964,51 @@ function declaredOps(title, flow) {
   return CRUD_OPS.filter((op) => possible[op] && CRUD_TITLE_RES[op].test(text));
 }
 
-/**
- * Classify which create/read/update/delete operations a recorded UI flow really performs.
- * Recorded actions decide; the title only names an operation the flow could have performed. A flow whose assertions
- * expect an error is a negative case and covers nothing.
- */
+function isClickFlowItem(item) {
+  return item.step.action === 'click' || item.step.action === 'dblclick';
+}
+
+function isDeleteClickItem(item) {
+  return isClickFlowItem(item) && DELETE_CTRL_RE.test(item.label) && !ATTACHMENT_REMOVE_ONLY_RE.test(item.label);
+}
+
+function isSubmitClickItem(item) {
+  return isClickFlowItem(item) && CRUD_SUBMIT_RE.test(item.label) && !CRUD_CANCEL_RE.test(item.label) && !isDeleteClickItem(item);
+}
+
+function isCreateEntryItem(item) {
+  return isClickFlowItem(item) && CRUD_CREATE_RE.test(item.label) && !isDeleteClickItem(item);
+}
+
+function collectDeleteOps(flow, ops) {
+  for (const item of flow.filter(isDeleteClickItem)) {
+    const next = flow.find((other) => other.index > item.index && (isClickFlowItem(other) || other.step.action === 'dialog'));
+    const cancelled = next && (next.step.action === 'dialog' ? next.step.response === 'dismiss' : CRUD_CANCEL_RE.test(next.label));
+    if (!cancelled) ops.add('delete');
+  }
+}
+
+function resolveWriteBlockOp(flow, blockStart, firstWrite, submitItem) {
+  const entered = flow.some((other) => other.index >= blockStart && other.index < firstWrite && isCreateEntryItem(other));
+  return entered || CRUD_CREATE_RE.test(submitItem.label) ? 'create' : 'update';
+}
+
+function collectWriteAndReadOps(flow, ops) {
+  let blockStart = 0;
+  let firstWrite = -1;
+  for (const item of flow) {
+    if (CRUD_WRITE_ACTIONS.has(item.step.action)) {
+      if (SEARCH_CTRL_RE.test(item.label)) ops.add('read');
+      else if (firstWrite < 0) firstWrite = item.index;
+    } else if (firstWrite >= 0 && isSubmitClickItem(item)) {
+      ops.add(resolveWriteBlockOp(flow, blockStart, firstWrite, item));
+      blockStart = item.index + 1;
+      firstWrite = -1;
+    }
+  }
+  if (flow.some((item) => isClickFlowItem(item) && CRUD_READ_RE.test(item.label))) ops.add('read');
+}
+
 export function crudProfile(automation, { title = '' } = {}) {
   const rawActions = Array.isArray(automation?.actions) ? automation.actions.filter(isRecord) : [];
   const assertions = [
@@ -843,73 +1022,57 @@ export function crudProfile(automation, { title = '' } = {}) {
   const isAuthFlow = flow.some((item) => item.step.action === 'captcha' || (CRUD_WRITE_ACTIONS.has(item.step.action) && CRUD_AUTH_RE.test(item.label)));
   if (!assertions.length || negative || isAuthFlow) return { ops: [], negative };
 
-  const isClick = (item) => item.step.action === 'click' || item.step.action === 'dblclick';
-  const isDeleteClick = (item) => isClick(item) && DELETE_CTRL_RE.test(item.label) && !ATTACHMENT_REMOVE_ONLY_RE.test(item.label);
-  const isSubmitClick = (item) => isClick(item) && CRUD_SUBMIT_RE.test(item.label) && !CRUD_CANCEL_RE.test(item.label) && !isDeleteClick(item);
-  const isCreateEntry = (item) => isClick(item) && CRUD_CREATE_RE.test(item.label) && !isDeleteClick(item);
   const ops = new Set();
-
-  for (const item of flow.filter(isDeleteClick)) {
-    const next = flow.find((other) => other.index > item.index && (isClick(other) || other.step.action === 'dialog'));
-    const cancelled = next && (next.step.action === 'dialog' ? next.step.response === 'dismiss' : CRUD_CANCEL_RE.test(next.label));
-    if (!cancelled) ops.add('delete');
-  }
-  // Walk the flow as write blocks, each closed by its submit click; the entry button may itself read like a submit (a "create agent" label).
-  let blockStart = 0;
-  let firstWrite = -1;
-  for (const item of flow) {
-    if (CRUD_WRITE_ACTIONS.has(item.step.action)) {
-      if (SEARCH_CTRL_RE.test(item.label)) ops.add('read');
-      else if (firstWrite < 0) firstWrite = item.index;
-      continue;
-    }
-    if (firstWrite < 0 || !isSubmitClick(item)) continue;
-    const entered = flow.some((other) => other.index >= blockStart && other.index < firstWrite && isCreateEntry(other));
-    ops.add(entered || CRUD_CREATE_RE.test(item.label) ? 'create' : 'update');
-    blockStart = item.index + 1;
-    firstWrite = -1;
-  }
-  if (flow.some((item) => isClick(item) && CRUD_READ_RE.test(item.label))) ops.add('read');
+  collectDeleteOps(flow, ops);
+  collectWriteAndReadOps(flow, ops);
   for (const op of declaredOps(title, flow)) ops.add(op);
   return { ops: CRUD_OPS.filter((op) => ops.has(op)), negative };
 }
 
-// Controls a case is expected to exercise; links and options are navigation and data rather than functions of the page.
 const FEATURE_ROLES = new Set(['button', 'switch', 'checkbox', 'radio', 'tab', 'combobox', 'textbox', 'searchbox', 'menuitem', 'slider', 'spinbutton']);
 const FEATURE_SKIP_RE = /^(?:取消|关闭|返回|确定|确认|刷新|重置|收起|展开|更多|上一页|下一页|首页|尾页|\d+|cancel|close|back|ok)$|关闭此对话框|条\/页|前往|登录|退出|注销|验证码/i;
 const featureName = (value) => cleanText(value).replace(/\s*[*:：]\s*$/, '');
-// Status text that flickers while the page works ("processing...", "done (3 s)") is not a control to test.
 const TRANSIENT_LABEL_RES = [/^(处理中|加载中|思考中|生成中)[.…]*$/, /^已完成[（(]\d+\s*秒[)）]$/];
 
-/**
- * Per visited page, the controls no saved case has operated yet. The four CRUD verbs call a module done after one edit;
- * a page with twenty settings, or a record with several statuses, is covered only when each of those controls has been used.
- */
-export function untestedControls(controlsByRoute, cases, { perPage = 8, activePage = '' } = {}) {
-  const used = (Array.isArray(cases) ? cases : [])
+function isCandidatePageControlName(ctrl, name) {
+  if (!FEATURE_ROLES.has(ctrl?.role) || name.length < 2 || name.length > 24) return false;
+  if (FEATURE_SKIP_RE.test(name)) return false;
+  return !TRANSIENT_LABEL_RES.some((re) => re.test(name));
+}
+
+function extractUsedStepLabels(cases) {
+  const safeCases = Array.isArray(cases) ? cases : [];
+  return safeCases
     .flatMap((item) => (Array.isArray(item?.extensions?.automation?.actions) ? item.extensions.automation.actions : []))
     .filter((step) => isRecord(step) && typeof step.action === 'string')
     .map((step) => crudStepLabel(step).toLowerCase())
     .filter(Boolean);
+}
+
+function partitionPageControls(list, used) {
+  const names = new Set();
+  const touched = new Set();
+  for (const ctrl of Array.isArray(list) ? list : []) {
+    const name = featureName(ctrl?.name);
+    if (!isCandidatePageControlName(ctrl, name)) continue;
+    if (used.some((label) => label.includes(name.toLowerCase()))) touched.add(name);
+    else names.add(name);
+  }
+  return { names, touched };
+}
+
+export function untestedControls(controlsByRoute, cases, { perPage = 8, activePage = '' } = {}) {
+  const used = extractUsedStepLabels(cases);
   const rows = [];
   for (const [page, list] of Object.entries(isRecord(controlsByRoute) ? controlsByRoute : {})) {
-    const names = new Set();
-    const touched = new Set();
-    for (const ctrl of Array.isArray(list) ? list : []) {
-      const name = featureName(ctrl?.name);
-      if (!FEATURE_ROLES.has(ctrl?.role) || name.length < 2 || name.length > 24 || FEATURE_SKIP_RE.test(name)) continue;
-      if (TRANSIENT_LABEL_RES.some((re) => re.test(name))) continue;
-      if (used.some((label) => label.includes(name.toLowerCase()))) touched.add(name);
-      else names.add(name);
+    const { names, touched } = partitionPageControls(list, used);
+    if (names.size && (page === activePage || touched.size >= 2)) {
+      rows.push({ page, missing: [...names].slice(0, perPage), total: names.size });
     }
-    // A page the flow only passed through (one click to move on) is not under test: naming its controls sends the model off task.
-    // The page the browser is on is under test by definition.
-    if (names.size && (page === activePage || touched.size >= 2)) rows.push({ page, missing: [...names].slice(0, perPage), total: names.size });
   }
   return rows;
 }
 
-/** Summarize per-module CRUD coverage from cases carrying `extensions.crud`; only modules with at least one tested operation are listed. */
 export function crudCoverage(cases) {
   const byModule = new Map();
   for (const item of Array.isArray(cases) ? cases : []) {

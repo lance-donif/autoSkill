@@ -1,18 +1,9 @@
-// Compute inventory diffs (added/modified/removed pages, features, controls) and persist revisions.
+// Compute inventory diffs (added/modified/removed pages, features, controls, constraint changes) and persist revisions.
 import { createHash } from 'node:crypto';
 import { init, newId, now, one, rows, withConnection } from '../database.mjs';
 import { workspace } from '../paths.mjs';
-import { getInventory } from './catalog.mjs';
-import { normalizeConstraintSource } from './constraints.mjs';
-
-function parseJson(raw, fallback) {
-  if (typeof raw !== 'string' || !raw.trim()) return fallback;
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return fallback;
-  }
-}
+import { getInventory, parseInventoryJson } from './catalog.mjs';
+import { InventoryError, normalizeConstraintSource, unwrapConstraints } from './constraints.mjs';
 
 function stableStringify(value) {
   if (value === null || value === undefined || typeof value !== 'object') {
@@ -30,6 +21,7 @@ function entityDigest(value) {
 }
 
 function pageSignature(page) {
+  const meta = page.metadata && typeof page.metadata === 'object' ? page.metadata : {};
   return {
     page_id: page.page_id,
     route_pattern: page.route_pattern || '',
@@ -37,6 +29,10 @@ function pageSignature(page) {
     module: page.module || '',
     state_hash: page.state_hash || '',
     status: page.status || '',
+    state_kind: meta.state_kind || 'page',
+    active_tab: meta.active_tab || '',
+    business_state: meta.business_state || '',
+    dialog_label: meta.dialog_label || '',
   };
 }
 
@@ -48,7 +44,8 @@ function featureSignature(feature) {
     name: feature.name || '',
     category: feature.category || '',
     status: feature.status || '',
-    constraints: feature.constraints || {},
+    constraints: unwrapConstraints(feature.constraints_meta || feature.constraints || {}),
+    constraint_sources: feature.constraint_sources || {},
   };
 }
 
@@ -57,11 +54,18 @@ function controlSignature(control) {
     control_id: control.control_id,
     page_id: control.page_id || '',
     feature_id: control.feature_id || '',
+    name: control.name || '',
     label: control.label || '',
+    field: control.field || '',
     role: control.role || '',
+    tag: control.tag || '',
     input_type: control.input_type || '',
+    control_kind: control.control_kind || '',
     selector: control.selector || '',
-    constraints: control.constraints || {},
+    constraints: unwrapConstraints(control.constraints_meta || control.constraints || {}, {
+      inputType: control.input_type || '',
+    }),
+    constraint_sources: control.constraint_sources || {},
     in_dialog: Boolean(control.in_dialog),
     in_global_nav: Boolean(control.in_global_nav),
   };
@@ -102,6 +106,68 @@ function diffDigestMaps(beforeMap = {}, afterMap = {}) {
   return { added, modified, removed };
 }
 
+function diffConstraintObjects(beforeCtrl, afterCtrl) {
+  const beforeClean = unwrapConstraints(beforeCtrl?.constraints_meta || beforeCtrl?.constraints || {}, {
+    inputType: beforeCtrl?.input_type || '',
+  });
+  const afterClean = unwrapConstraints(afterCtrl?.constraints_meta || afterCtrl?.constraints || {}, {
+    inputType: afterCtrl?.input_type || '',
+  });
+  const beforeSrc = beforeCtrl?.constraint_sources || {};
+  const afterSrc = afterCtrl?.constraint_sources || {};
+  const keys = [...new Set([...Object.keys(beforeClean), ...Object.keys(afterClean)])].sort();
+  const changed = [];
+  for (const key of keys) {
+    const prevVal = beforeClean[key];
+    const nextVal = afterClean[key];
+    const prevSource = beforeSrc[key] || null;
+    const nextSource = afterSrc[key] || null;
+    if (stableStringify(prevVal) !== stableStringify(nextVal) || prevSource !== nextSource) {
+      changed.push({
+        key,
+        before: prevVal,
+        after: nextVal,
+        before_source: prevSource,
+        after_source: nextSource,
+      });
+    }
+  }
+  return changed;
+}
+
+function computeConstraintChanges(beforeSnapshot, afterSnapshot, modifiedControlIds) {
+  if (!Array.isArray(beforeSnapshot?.controls) || !Array.isArray(afterSnapshot?.controls)) {
+    return [];
+  }
+  const beforeById = new Map(beforeSnapshot.controls.map((c) => [c.control_id, c]));
+  const afterById = new Map(afterSnapshot.controls.map((c) => [c.control_id, c]));
+  const changes = [];
+  for (const id of modifiedControlIds) {
+    const prev = beforeById.get(id);
+    const next = afterById.get(id);
+    if (!prev || !next) continue;
+    const deltas = diffConstraintObjects(prev, next);
+    if (deltas.length > 0) {
+      changes.push({
+        control_id: id,
+        field: next.field || next.label || id,
+        changes: deltas,
+      });
+    }
+  }
+  return changes;
+}
+
+function collectRoutesByPageIds(snapshot, pageIds) {
+  if (!Array.isArray(snapshot?.pages) || !pageIds.length) return [];
+  const wanted = new Set(pageIds);
+  const routes = new Set();
+  for (const p of snapshot.pages) {
+    if (wanted.has(p.page_id) && p.route_pattern) routes.add(p.route_pattern);
+  }
+  return [...routes].sort();
+}
+
 export function diffInventorySnapshots(beforeSnapshot, afterSnapshot) {
   const beforeDigests = beforeSnapshot?.digests || indexSnapshotDigests(beforeSnapshot);
   const afterDigests = afterSnapshot?.digests || indexSnapshotDigests(afterSnapshot);
@@ -109,6 +175,7 @@ export function diffInventorySnapshots(beforeSnapshot, afterSnapshot) {
   const pages = diffDigestMaps(beforeDigests.pages, afterDigests.pages);
   const features = diffDigestMaps(beforeDigests.features, afterDigests.features);
   const controls = diffDigestMaps(beforeDigests.controls, afterDigests.controls);
+  const constraintChanges = computeConstraintChanges(beforeSnapshot, afterSnapshot, controls.modified);
 
   const summary = {
     pages_added: pages.added.length,
@@ -120,6 +187,7 @@ export function diffInventorySnapshots(beforeSnapshot, afterSnapshot) {
     controls_added: controls.added.length,
     controls_modified: controls.modified.length,
     controls_removed: controls.removed.length,
+    constraint_changes: constraintChanges.length,
     has_changes: (
       pages.added.length + pages.modified.length + pages.removed.length
       + features.added.length + features.modified.length + features.removed.length
@@ -127,13 +195,26 @@ export function diffInventorySnapshots(beforeSnapshot, afterSnapshot) {
     ) > 0,
   };
 
-  return { pages, features, controls, summary, digests: afterDigests };
+  return {
+    pages,
+    features,
+    controls,
+    constraint_changes: constraintChanges,
+    removed_features: features.removed,
+    modified_features: features.modified,
+    removed_controls: controls.removed,
+    modified_controls: controls.modified,
+    removed_routes: collectRoutesByPageIds(beforeSnapshot, pages.removed),
+    modified_routes: collectRoutesByPageIds(afterSnapshot, pages.modified),
+    summary,
+    digests: afterDigests,
+  };
 }
 
 function hydrateRevision(row) {
   if (!row) return null;
-  const summaryPayload = parseJson(row.summary_json, {});
-  const diffPayload = parseJson(row.diff_json, {});
+  const summaryPayload = parseInventoryJson(row.summary_json, {}, `revision:${row.revision_id}:summary`);
+  const diffPayload = parseInventoryJson(row.diff_json, {}, `revision:${row.revision_id}:diff`);
   return {
     project_id: row.project_id,
     revision_id: row.revision_id,
@@ -146,30 +227,34 @@ function hydrateRevision(row) {
 }
 
 export function getLatestRevision(projectId, opts = {}) {
+  const cleanProjectId = String(projectId || '').trim();
+  if (!cleanProjectId) throw new InventoryError('INVALID_PROJECT_ID', 'projectId is required');
   const root = opts.root || workspace();
   init(root);
   const row = one(
     'SELECT * FROM inventory_revisions WHERE project_id = ? ORDER BY created_at DESC, revision_id DESC LIMIT 1',
-    [projectId],
+    [cleanProjectId],
     root,
   );
   return hydrateRevision(row);
 }
 
 export function listRevisions(projectId, opts = {}) {
+  const cleanProjectId = String(projectId || '').trim();
+  if (!cleanProjectId) throw new InventoryError('INVALID_PROJECT_ID', 'projectId is required');
   const root = opts.root || workspace();
   init(root);
   const limit = Number.isInteger(opts.limit) && opts.limit > 0 ? opts.limit : 50;
   return rows(
     'SELECT * FROM inventory_revisions WHERE project_id = ? ORDER BY created_at DESC, revision_id DESC LIMIT ?',
-    [projectId, limit],
+    [cleanProjectId, limit],
     root,
   ).map(hydrateRevision);
 }
 
 export function createRevision(projectId, opts = {}) {
   const cleanProjectId = String(projectId || '').trim();
-  if (!cleanProjectId) throw new Error('projectId is required');
+  if (!cleanProjectId) throw new InventoryError('INVALID_PROJECT_ID', 'projectId is required');
   const root = opts.root || workspace();
   init(root);
 
@@ -194,6 +279,7 @@ export function createRevision(projectId, opts = {}) {
     pages: computed.pages,
     features: computed.features,
     controls: computed.controls,
+    constraint_changes: computed.constraint_changes,
   };
 
   withConnection((connection) => {

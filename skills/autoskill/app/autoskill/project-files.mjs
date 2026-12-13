@@ -1,17 +1,46 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { caseDocuments } from './catalog.mjs';
-import { atomicWrite, isFile, stableJson } from './files.mjs';
+import { isAbsolute, join } from 'node:path';
+import { caseDocuments, checkProjectId } from './catalog.mjs';
+import { atomicWrite, isDirectory, isFile, stableJson } from './files.mjs';
+import { workspace } from './paths.mjs';
+
+const PROJECT_ID_RE = /^[a-z0-9][a-z0-9-]{0,47}$/;
 
 const KNOWLEDGE = {
-  "index.md": "# 知识库\n\n- [业务流与上下游依赖](flows.md)\n- [名词词典](glossary.md)\n- [页面路径](routes.md)\n- [系统坑点](quirks.md)\n",
-  "flows.md": "# 业务流与上下游依赖\n\n- 模块入口与核心页面：\n- 上游造数 -> 下游消费链与前置用例（TC-*）：\n- 跨项目依赖与环境/账号约定：\n",
-  "glossary.md": "# 名词词典\n",
-  "routes.md": "# 页面路径\n",
-  "quirks.md": "# 系统坑点\n"
+  'index.md': '# 知识库\n\n- [业务流与上下游依赖](flows.md)\n- [名词词典](glossary.md)\n- [页面路径](routes.md)\n- [系统坑点](quirks.md)\n',
+  'flows.md': '# 业务流与上下游依赖\n\n- 模块入口与核心页面：\n- 上游造数 -> 下游消费链与前置用例（TC-*）：\n- 跨项目依赖与环境/账号约定：\n',
+  'glossary.md': '# 名词词典\n',
+  'routes.md': '# 页面路径\n',
+  'quirks.md': '# 系统坑点\n',
 };
 
-export function ensureAnalysisFiles(folder) {
+function isExistingProjectFolder(candidate) {
+  return isFile(join(candidate, 'project.json')) || isDirectory(join(candidate, 'analysis'));
+}
+
+export function resolveProjectFolder(folderOrProjectId, root = workspace()) {
+  if (typeof folderOrProjectId !== 'string' || !folderOrProjectId.trim()) {
+    throw new Error('项目目录或项目 ID 不能为空');
+  }
+  const target = folderOrProjectId.trim();
+  const hasSeparator = target.includes('/') || target.includes('\\');
+  if (!hasSeparator && !isAbsolute(target)) {
+    if (PROJECT_ID_RE.test(target)) {
+      return join(root, 'projects', target);
+    }
+    if (isExistingProjectFolder(target)) {
+      return target;
+    }
+    checkProjectId(target);
+  }
+  if (isAbsolute(target) || isExistingProjectFolder(target)) {
+    return target;
+  }
+  throw new Error(`项目目录不存在且不是合法项目标识：${target}`);
+}
+
+export function ensureAnalysisFiles(folderOrProjectId, root = workspace()) {
+  const folder = resolveProjectFolder(folderOrProjectId, root);
   mkdirSync(join(folder, 'analysis'), { recursive: true });
   for (const name of ['analysis/requirements.json', 'analysis/api-inventory.json']) {
     const target = join(folder, name);
@@ -22,17 +51,26 @@ export function ensureAnalysisFiles(folder) {
       if (error?.code !== 'EEXIST') throw error;
     }
   }
+  return folder;
 }
 
-export function readRequirementRecords(folder) {
+export function readRequirementRecords(folderOrProjectId, root = workspace()) {
+  let folder;
+  try {
+    folder = resolveProjectFolder(folderOrProjectId, root);
+  } catch {
+    return [];
+  }
   const file = join(folder, 'analysis', 'requirements.json');
   if (!isFile(file)) {
+    if (!isDirectory(folder)) return [];
     try {
-      ensureAnalysisFiles(folder);
+      ensureAnalysisFiles(folder, root);
     } catch {
       return [];
     }
   }
+  if (!isFile(file)) return [];
   const raw = readFileSync(file, 'utf8').replace(/^\uFEFF+/, '');
   const parsed = JSON.parse(raw);
   return Array.isArray(parsed) ? parsed : [];
@@ -73,12 +111,12 @@ function skillText(documents, cases) {
     '- 业务知识：' + code + 'knowledge/' + code + '（业务规则、角色、测试数据；确认过的事实可以写回这里）',
     '- 登录：' + (login.length ? '用例 ' + login.join('、') + '，回放和录制时自动执行，不需要手动登录' : '未定义登录用例'),
     '', '## 怎么用', '', fence,
-    'autoskill context ' + pid + '          # 登录方式、分页用例与知识索引',
-    'autoskill cases ' + pid + ' --limit 50 # 按 next_cursor 继续读取；--case <编号> 读取完整定义',
-    'autoskill knowledge list ' + pid + '   # 先看索引，再按需 knowledge read',
-    'autoskill run ' + pid + '              # 回放全部用例；前置用例自动先执行',
+    'autoskill context ' + pid + '                        # 登录方式、分页用例与知识索引',
+    'autoskill cases ' + pid + ' --limit 50               # 按 next_cursor 继续读取；--case <编号> 读取完整定义',
+    'autoskill knowledge list ' + pid + '                 # 先看索引，再按需 knowledge read',
+    'autoskill run ' + pid + '                            # 回放全部用例；前置用例自动先执行',
     'autoskill run ' + pid + ' --case <编号>',
-    'autoskill record start ' + pid + '     # 录制新场景，结束时 autoskill record stop --title <标题> --design <设计JSON> --wait',
+    'autoskill record start ' + pid + ' --plan <用例编号> # 先设计后执行，结束时 autoskill record stop --wait',
     fence, '', '## 用例', '', '| 编号 | 类型 | 标题 | 前置 |', '| --- | --- | --- | --- |'];
   for (const item of active.slice(0, 20)) {
     const prerequisites = (item.extensions?.depends_on ?? []).join('、');

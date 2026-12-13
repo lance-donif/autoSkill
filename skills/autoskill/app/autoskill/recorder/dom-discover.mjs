@@ -10,7 +10,7 @@ const MAX_HOVER_REVEALED = 30;
 // Framework click listeners (Vue 3 _vei, React props, Vue 2 component roots) are invisible to cursor/role heuristics:
 // a menu item rendered as a bare <div> never reaches the snapshot. A no-op onclick property makes the native
 // snapshot list it with a real ref, without touching attributes, styles or behaviour.
-export const MARK_CLICKABLES_JS = String.raw`(() => {
+export const MARK_CLICKABLES_JS = `(() => {
   const NATIVE = /^(a|button|input|select|textarea|option|summary|html|body)$/;
   const HANDLER = /^on(Click|Mousedown|Mouseup|Pointerdown)/;
   const noop = function autoskillClickable() {};
@@ -68,7 +68,6 @@ export const PAGE_FEED_JS = String.raw`(() => {
     if (node.matches(LIVE)) note(node);
     for (const el of node.querySelectorAll(LIVE)) note(el);
   };
-  // Same-origin frames are watched too: a page that hosts its real content in an iframe shows its toasts there.
   const watch = (doc, depth) => {
     if (!doc || !doc.documentElement) return;
     if (!feed.watched.has(doc)) {
@@ -97,614 +96,942 @@ export const PAGE_FEED_JS = String.raw`(() => {
 // One round trip before every page read: mark framework-only clickables, then drain the message feed.
 export const PAGE_PREP_JS = '(() => { ' + MARK_CLICKABLES_JS + '; return ' + PAGE_FEED_JS + '; })()';
 
-export function buildDiscoveryScript() {
-  return (root) => {
-    const MAX_VISIBLE = 80;
-    const MAX_GLOBAL_NAV_VISIBLE = 25;
-    const MAX_HOVER_HINTS = 30;
-    const MAX_GLOBAL_NAV_HOVER_HINTS = 5;
-    const MAX_FILE_INPUTS = 15;
-    const MAX_IFRAMES = 10;
-    const MAX_SELECT_OPTIONS = 30;
-
-    const effectiveRoot = root || (typeof document !== 'undefined' ? document : null);
-    const doc = effectiveRoot?.ownerDocument || effectiveRoot;
-    const win = doc?.defaultView;
-    if (!doc || !win) {
-      return {
-        visible_controls: [],
-        hover_candidates: [],
-        file_inputs: [],
-        tabs_and_menus: [],
-        dialogs: [],
-        iframes: [],
-        shadow_roots: 0,
-        global_nav_count: 0,
-      };
-    }
-
-    const SEMANTIC_SELECTOR = [
+function createDomConfig() {
+  return {
+    MAX_VISIBLE: 80,
+    MAX_GLOBAL_NAV_VISIBLE: 25,
+    MAX_HOVER_HINTS: 30,
+    MAX_GLOBAL_NAV_HOVER_HINTS: 5,
+    MAX_FILE_INPUTS: 15,
+    MAX_IFRAMES: 10,
+    MAX_SELECT_OPTIONS: 30,
+    SEMANTIC_SELECTOR: [
       'button', 'a[href]', 'input', 'select', 'textarea', 'summary',
       '[role="button"]', '[role="link"]', '[role="tab"]', '[role="menuitem"]',
       '[role="switch"]', '[role="checkbox"]', '[role="radio"]', '[role="combobox"]',
-      '[role="slider"]', '[role="option"]', '[data-testid]', '[contenteditable="true"]',
-    ].join(',');
-    const DIALOG_SELECTOR = '[role="dialog"],[aria-modal="true"],dialog,.ant-modal,.ant-drawer,.el-dialog,.el-drawer,.el-message-box';
-    const GLOBAL_NAV_SELECTOR = 'nav, aside, [role="navigation"], .ant-layout-sider, .el-aside, .global-sider';
-    const MENU_OR_TAB_CONTAINER_RE = /(?:^|\s)(?:el-menu|ant-menu|el-tabs__nav|ant-tabs-nav|nav-list|menu-list|tab-list|sidebar-menu|sider-menu)(?:\s|$)/i;
-    const EXACT_UI_ITEM_CLASSES = new Set([
-      'el-menu-item',
-      'el-sub-menu__title',
-      'el-submenu__title',
-      'el-tabs__item',
-      'el-dropdown-menu__item',
-      'el-segmented__item',
-      'el-radio-button',
-      'ant-menu-item',
-      'ant-menu-submenu-title',
-      'ant-tabs-tab',
-      'ant-dropdown-menu-item',
-      'ant-segmented-item',
-    ]);
-    const CUSTOM_UI_ITEM_TOKEN_RE = /^(?:[a-z0-9]+-)?(?:menu-item|nav-item|tab-item|sidebar-item|sider-item)$/i;
-    const NON_CLICKABLE_TOKEN_RE = /(?:group|divider|title|header|icon|badge|extra|content|wrapper|container|panel|pane)(?:$|__|--|-)/i;
-    const DISABLED_CLASS_SET = new Set([
-      'is-disabled',
-      'disabled',
-      'ant-menu-item-disabled',
-      'ant-tabs-tab-disabled',
-      'el-menu-item-disabled',
-    ]);
-    const CONSTRAINT_TAGS = new Set(['input', 'select', 'textarea']);
-    const CONSTRAINT_ROLES = new Set([
-      'textbox', 'searchbox', 'combobox', 'spinbutton', 'slider',
-      'checkbox', 'radio', 'switch',
-    ]);
-    const MORE_HINT_RE = /^(?:\.\.\.|…|⋯|⋮|更多|操作|展开|菜单|more|actions?)$/i;
-    const HOVER_CLASS_RE = /(?:group-hover|hover:|card-action|row-action|item-action|hover-action|oper|toolbar)/i;
-    const CARD_CONTAINER_RE = /(?:card|item|tile|row|agent|product|record|entry)/i;
-
-    const normText = (v) => String(v || '').replace(/\s+/g, ' ').trim();
-    const esc = (s) => (win.CSS?.escape ? win.CSS.escape(s) : String(s).replace(/([^\w-])/g, '\\$1'));
-
-    const readNonEmptyAttr = (el, name) => {
-      const val = el.getAttribute?.(name);
-      return val !== null && val !== undefined && String(val).trim() !== '' ? String(val).trim() : null;
-    };
-
-    const readLengthAttr = (el, attrName, propName, upperSentinel = Infinity) => {
-      const attrVal = readNonEmptyAttr(el, attrName);
-      if (attrVal !== null) {
-        const parsed = Number(attrVal);
-        return Number.isFinite(parsed) && parsed >= 0 ? Math.trunc(parsed) : null;
-      }
-      const propVal = el[propName];
-      if (typeof propVal === 'number' && Number.isFinite(propVal) && propVal >= 0 && propVal < upperSentinel) {
-        return Math.trunc(propVal);
-      }
-      return null;
-    };
-
-    const extractDomConstraints = (el) => {
-      const tag = el.localName || '';
-      const role = el.getAttribute?.('role') || '';
-      const isFormLike = CONSTRAINT_TAGS.has(tag)
-        || CONSTRAINT_ROLES.has(role)
-        || el.getAttribute?.('contenteditable') === 'true';
-      const hasExplicitAttrs = Boolean(
-        el.hasAttribute?.('required')
-        || el.hasAttribute?.('aria-required')
-        || el.hasAttribute?.('min')
-        || el.hasAttribute?.('max')
-        || el.hasAttribute?.('step')
-        || el.hasAttribute?.('minlength')
-        || el.hasAttribute?.('maxlength')
-        || el.hasAttribute?.('pattern')
-        || el.hasAttribute?.('accept')
-        || el.hasAttribute?.('multiple')
-        || el.hasAttribute?.('readonly')
-        || el.hasAttribute?.('aria-readonly')
-        || el.hasAttribute?.('aria-valuemin')
-        || el.hasAttribute?.('aria-valuemax'),
-      );
-      if (!isFormLike && !hasExplicitAttrs) return null;
-
-      const inputType = tag === 'input'
-        ? String(el.getAttribute?.('type') || el.type || 'text').trim().toLowerCase()
-        : (tag === 'select' || tag === 'textarea' ? tag : String(el.getAttribute?.('type') || '').trim().toLowerCase());
-      const required = Boolean(el.required || el.hasAttribute?.('required') || el.getAttribute?.('aria-required') === 'true');
-      const min = readNonEmptyAttr(el, 'min') ?? readNonEmptyAttr(el, 'aria-valuemin');
-      const max = readNonEmptyAttr(el, 'max') ?? readNonEmptyAttr(el, 'aria-valuemax');
-      const step = readNonEmptyAttr(el, 'step');
-      const minLength = readLengthAttr(el, 'minlength', 'minLength');
-      const maxLength = readLengthAttr(el, 'maxlength', 'maxLength', 524288);
-      const pattern = readNonEmptyAttr(el, 'pattern');
-      const disabled = Boolean(el.disabled || el.hasAttribute?.('disabled') || el.getAttribute?.('aria-disabled') === 'true');
-      const readOnly = Boolean(el.readOnly || el.hasAttribute?.('readonly') || el.getAttribute?.('aria-readonly') === 'true');
-      const accept = readNonEmptyAttr(el, 'accept');
-      const multiple = Boolean(el.multiple || el.hasAttribute?.('multiple'));
-
-      let options = null;
-      if (tag === 'select' && el.options) {
-        options = Array.from(el.options)
-          .slice(0, MAX_SELECT_OPTIONS)
-          .map((opt) => ({
-            value: String(opt.value ?? ''),
-            label: normText(opt.label || opt.textContent),
-          }));
-      }
-
-      return {
-        ...(inputType ? { type: inputType } : {}),
-        required,
-        min,
-        max,
-        step,
-        minLength,
-        maxLength,
-        pattern,
-        disabled,
-        readOnly,
-        accept,
-        multiple,
-        ...(options ? { options } : {}),
-      };
-    };
-
-    const classTokens = (el) => {
-      const raw = typeof el?.className === 'string' ? el.className : '';
-      return raw ? raw.trim().split(/\s+/).filter(Boolean) : [];
-    };
-
-    const NON_INTERACTIVE_STRUCT_RE = /(?:item-group|menu-group|group__title|group-title|divider|separator)/i;
-
-    const isDisabledOrStructuralEl = (el) => {
-      if (el?.nodeType !== 1) return false;
-      if (el.hasAttribute?.('disabled') || el.getAttribute?.('aria-disabled') === 'true') return true;
-      const role = el.getAttribute?.('role') || '';
-      if (role === 'separator' || role === 'presentation' || role === 'none' || role === 'group') return true;
-      const tokens = classTokens(el);
-      return tokens.some((tok) => DISABLED_CLASS_SET.has(tok) || NON_INTERACTIVE_STRUCT_RE.test(tok));
-    };
-
-    const hasUiItemClass = (el) => {
-      const tokens = classTokens(el);
-      if (!tokens.length) return false;
-      for (const tok of tokens) {
-        if (EXACT_UI_ITEM_CLASSES.has(tok)) return true;
-        if (CUSTOM_UI_ITEM_TOKEN_RE.test(tok) && !NON_CLICKABLE_TOKEN_RE.test(tok)) return true;
-      }
-      return false;
-    };
-
-    const checkInGlobalNav = (el, inheritedInNav = false) => {
-      if (!el || typeof el.closest !== 'function') return Boolean(inheritedInNav);
-      if (el.closest(DIALOG_SELECTOR)) return false;
-      if (el.closest(GLOBAL_NAV_SELECTOR)) return true;
-      return Boolean(inheritedInNav);
-    };
-
-    const buildSelector = (el) => {
-      if (el?.nodeType !== 1) return '';
-      const testid = el.getAttribute('data-testid');
-      if (testid) return `[data-testid="${esc(testid)}"]`;
-      if (el.id) {
-        const idSel = `#${esc(el.id)}`;
-        try {
-          if (doc.querySelectorAll(idSel).length === 1) return idSel;
-        } catch { /* ignore */ }
-      }
-      const parts = [];
-      let cur = el;
-      let depth = 0;
-      while (cur && cur.nodeType === 1 && cur !== doc.body && depth < 6) {
-        const tag = cur.localName || cur.tagName.toLowerCase();
-        const parent = cur.parentElement;
-        if (!parent) {
-          parts.unshift(tag);
-          break;
-        }
-        const siblings = Array.from(parent.children || []).filter((c) => c.tagName === cur.tagName);
-        const idx = siblings.indexOf(cur) + 1;
-        parts.unshift(siblings.length > 1 ? `${tag}:nth-of-type(${idx})` : tag);
-        cur = parent;
-        depth += 1;
-      }
-      return parts.join(' > ');
-    };
-
-    const getLabel = (el) => {
-      const candidates = [
-        el.getAttribute('aria-label'),
-        el.getAttribute('title'),
-        el.getAttribute('placeholder'),
-        el.getAttribute('alt'),
-        el.getAttribute('data-testid'),
-        el.textContent,
-      ];
-      for (const item of candidates) {
-        const cleaned = normText(item);
-        if (cleaned) return cleaned.slice(0, 80);
-      }
-      return '';
-    };
-
-    const isHiddenByOpacity = (el) => {
-      let cur = el;
-      let depth = 0;
-      while (cur && cur.nodeType === 1 && cur !== doc.body && depth < 6) {
-        const cs = win.getComputedStyle(cur);
-        if (Number.parseFloat(cs.opacity || '1') <= 0.05) return true;
-        cur = cur.parentElement;
-        depth += 1;
-      }
-      return false;
-    };
-
-    const isVisible = (el) => {
-      const style = win.getComputedStyle(el);
-      if (style.display === 'none' || style.visibility === 'hidden') return false;
-      if (isHiddenByOpacity(el)) return false;
-      const rect = el.getBoundingClientRect();
-      return rect.width > 1 && rect.height > 1;
-    };
-
-    // Index leaf text owners in O(T) via TreeWalker(SHOW_TEXT) without layout calls,
-    // checking visibility lazily only for discovered controls.
-    const leafTextOwners = new Map();
-    const recordTextOwner = (owner, textVal) => {
-      if (owner?.nodeType !== 1 || /^(SCRIPT|STYLE|NOSCRIPT)$/.test(owner.tagName)) return;
-      const cleaned = normText(textVal);
-      if (!cleaned || cleaned.length > 40) return;
-      if (normText(owner.textContent) !== cleaned) return;
-      const list = leafTextOwners.get(cleaned);
-      if (!list) {
-        leafTextOwners.set(cleaned, [owner]);
-      } else if (list.length < 3 && !list.includes(owner)) {
-        list.push(owner);
-      }
-    };
-
-    if (typeof doc.createTreeWalker === 'function') {
-      const walker = doc.createTreeWalker(effectiveRoot, 4);
-      let tNode = walker.nextNode();
-      while (tNode) {
-        const val = normText(tNode.nodeValue);
-        if (val && val.length <= 40) recordTextOwner(tNode.parentElement, val);
-        tNode = walker.nextNode();
-      }
-    } else if (effectiveRoot && typeof effectiveRoot.querySelectorAll === 'function') {
-      for (const node of effectiveRoot.querySelectorAll('*')) {
-        if ((node.children?.length || 0) === 0) recordTextOwner(node, node.textContent);
-      }
-    }
-
-    const isUniqueVisibleText = (txt) => {
-      const owners = leafTextOwners.get(txt);
-      if (!owners?.length) return false;
-      let visCount = 0;
-      for (const node of owners) {
-        if (isVisible(node)) visCount += 1;
-        if (visCount > 1) return false;
-      }
-      return visCount === 1;
-    };
-
-    const resolveClickTarget = (el, label, selector) => {
-      const testid = el.getAttribute?.('data-testid');
-      if (testid) return `testid=${testid}`;
-      const exactText = normText(el.textContent);
-      if (exactText && exactText === label && exactText.length <= 40 && isUniqueVisibleText(exactText)) {
-        return `text=${exactText}`;
-      }
-      return selector ? `css=${selector}` : '';
-    };
-
-    const isMenuOrTabParent = (parent, pointerChildCount, inheritedInNav = false) => {
-      if (!parent || parent === doc.body) return false;
-      const children = Array.from(parent.children || []);
-      if (children.length < 2 || children.length > 25) return false;
-      // Never infer sibling menu items inside form rows or button toolbars
-      if (children.some((ch) => /^(INPUT|TEXTAREA|SELECT|BUTTON|LABEL)$/.test(ch.tagName))) return false;
-      const pRole = parent.getAttribute?.('role') || '';
-      if (['menu', 'menubar', 'tablist', 'navigation'].includes(pRole)) return true;
-      const pCls = typeof parent.className === 'string' ? parent.className : '';
-      if (MENU_OR_TAB_CONTAINER_RE.test(pCls)) return true;
-      if (checkInGlobalNav(parent, inheritedInNav) && pointerChildCount >= 1) return true;
-      return pointerChildCount >= 2;
-    };
-
-    const visibleControls = [];
-    const seenKeys = new Set();
-    const recordedVisibleEls = new WeakSet();
-    const hoverCandidates = [];
-    const fileInputs = [];
-    const tabsAndMenus = [];
-    const dialogs = [];
-    const iframes = [];
-    const hoverContainers = [];
-    let mainVisibleCount = 0;
-    let navVisibleCount = 0;
-    let mainHoverHintCount = 0;
-    let navHoverHintCount = 0;
-    let globalNavCount = 0;
-    let shadowRoots = 0;
-
-    const pushVisible = (el, source, inShadow = false, inheritedInNav = false, isMenuOrTabHint = false) => {
-      const inGlobalNav = checkInGlobalNav(el, inheritedInNav);
-      // Controls of an open dialog sit last in the DOM; the page behind must not use up the budget before them.
-      const inDialog = Boolean(el.closest(DIALOG_SELECTOR));
-      if (!inGlobalNav && !inDialog && mainVisibleCount >= MAX_VISIBLE) return;
-      const selector = buildSelector(el);
-      const label = getLabel(el);
-      const role = el.getAttribute('role') || el.localName;
-      const key = `${role}|${label}|${selector}`;
-      if (seenKeys.has(key)) return;
-      seenKeys.add(key);
-
-      if (inGlobalNav) {
-        globalNavCount += 1;
-        if (navVisibleCount >= MAX_GLOBAL_NAV_VISIBLE) return;
-        navVisibleCount += 1;
-      } else {
-        mainVisibleCount += 1;
-      }
-      recordedVisibleEls.add(el);
-
-      const clickTarget = resolveClickTarget(el, label, selector);
-      const constraints = extractDomConstraints(el);
-      const inputType = constraints?.type || (el.localName === 'input'
-        ? String(el.getAttribute('type') || el.type || 'text').toLowerCase()
-        : '');
-      visibleControls.push({
-        tag: el.localName,
-        role,
-        label,
-        selector,
-        ...(inputType ? { input_type: inputType } : {}),
-        ...(clickTarget ? { click_target: clickTarget } : {}),
-        ...(inDialog ? { in_dialog: true } : {}),
-        ...(constraints ? { constraints } : {}),
-        source,
-        in_shadow: inShadow,
-        in_global_nav: inGlobalNav,
-      });
-      if (isMenuOrTabHint || role === 'tab' || role === 'menuitem' || MORE_HINT_RE.test(label) || el.getAttribute('aria-haspopup')) {
-        tabsAndMenus.push({
-          role,
-          label,
-          selector,
-          ...(clickTarget ? { click_target: clickTarget } : {}),
-          in_global_nav: inGlobalNav,
-        });
-      }
-    };
-
-    const walk = (container, inShadow = false, inheritedInNav = false) => {
-      if (!container || typeof container.querySelectorAll !== 'function') return;
-
-      // 1. File inputs (including visually hidden ones used behind custom upload buttons)
-      for (const input of container.querySelectorAll('input[type="file"]')) {
-        if (fileInputs.length >= MAX_FILE_INPUTS) break;
-        fileInputs.push({
-          accept: input.getAttribute('accept') || '*',
-          multiple: Boolean(input.multiple),
-          selector: buildSelector(input),
-          in_shadow: inShadow,
-          in_global_nav: checkInGlobalNav(input, inheritedInNav),
-        });
-      }
-
-      // 2. Dialogs / drawers
-      for (const dlg of container.querySelectorAll(DIALOG_SELECTOR)) {
-        if (isVisible(dlg)) {
-          // The title names the dialog; its whole text ran field labels and counters together into one misleading string.
-          const heading = dlg.querySelector('.el-dialog__title,.el-drawer__title,.el-message-box__title,.ant-modal-title,.ant-drawer-title,[role="heading"],h1,h2,h3,h4');
-          dialogs.push({
-            selector: buildSelector(dlg),
-            label: (normText(heading?.textContent) || normText(dlg.getAttribute('aria-label')) || getLabel(dlg)).slice(0, 60),
-          });
-        }
-      }
-
-      // 3. Iframes
-      for (const frame of container.querySelectorAll('iframe')) {
-        if (iframes.length >= MAX_IFRAMES) break;
-        iframes.push({
-          src: frame.getAttribute('src') || '',
-          name: frame.getAttribute('name') || '',
-          title: frame.getAttribute('title') || '',
-          selector: buildSelector(frame),
-        });
-      }
-
-      // 4. Standard semantic elements + hidden hover-action candidates
-      const recordedSemantic = new WeakSet();
-      const pointerCountByParent = new Map();
-      const bumpParentCount = (parent) => {
-        if (parent && parent !== doc.body) {
-          pointerCountByParent.set(parent, (pointerCountByParent.get(parent) || 0) + 1);
-        }
-      };
-
-      for (const el of container.querySelectorAll(SEMANTIC_SELECTOR)) {
-        if (el.tagName === 'INPUT' && el.type === 'file') continue;
-        if (isDisabledOrStructuralEl(el)) continue;
-        const inGlobalNav = checkInGlobalNav(el, inheritedInNav);
-        if (isVisible(el)) {
-          recordedSemantic.add(el);
-          const role = el.getAttribute('role') || '';
-          if (el.tagName === 'A' || role === 'menuitem' || role === 'tab') {
-            bumpParentCount(el.parentElement);
-          }
-          pushVisible(el, 'semantic', inShadow, inheritedInNav);
-        } else {
-          const canRecordHint = inGlobalNav
-            ? navHoverHintCount < MAX_GLOBAL_NAV_HOVER_HINTS
-            : mainHoverHintCount < MAX_HOVER_HINTS;
-          if (!canRecordHint) continue;
-          const style = win.getComputedStyle(el);
-          const cls = `${el.className || ''} ${el.parentElement?.className || ''}`;
-          const hiddenByHoverStyle = isHiddenByOpacity(el)
-            || style.visibility === 'hidden'
-            || HOVER_CLASS_RE.test(cls);
-          const label = getLabel(el);
-          if (hiddenByHoverStyle && label) {
-            if (inGlobalNav) navHoverHintCount += 1;
-            else mainHoverHintCount += 1;
-            hoverCandidates.push({
-              tag: el.localName,
-              role: el.getAttribute('role') || el.localName,
-              label,
-              selector: buildSelector(el),
-              in_global_nav: inGlobalNav,
-            });
-          }
-        }
-      }
-
-      // 5. Custom non-ARIA clickable controls (cursor:pointer, onclick, tabindex, exact UI menu/tab classes,
-      // and strictly scoped sibling items inside menu/nav/tab containers)
-      const allEls = Array.from(container.querySelectorAll('div,span,li,svg,i,a,label,p,img'));
-      const directInteractive = new WeakSet();
-      const uiClassInteractive = new WeakSet();
-      for (const el of allEls) {
-        if (recordedSemantic.has(el) || isDisabledOrStructuralEl(el) || !isVisible(el)) continue;
-        const style = win.getComputedStyle(el);
-        const uiItem = hasUiItemClass(el);
-        const hasPointer = style.cursor === 'pointer';
-        const hasTabIndex = el.hasAttribute('tabindex') && el.getAttribute('tabindex') !== '-1';
-        const hasOnClick = el.hasAttribute('onclick') || typeof el.onclick === 'function';
-        if (hasPointer || hasTabIndex || hasOnClick || uiItem) {
-          directInteractive.add(el);
-          if (uiItem) uiClassInteractive.add(el);
-          bumpParentCount(el.parentElement);
-        }
-      }
-
-      const eligibleSiblingParents = new WeakSet();
-      for (const [parent, cnt] of pointerCountByParent.entries()) {
-        if (isMenuOrTabParent(parent, cnt, inheritedInNav)) {
-          eligibleSiblingParents.add(parent);
-        }
-      }
-
-      for (const el of allEls) {
-        if (mainVisibleCount >= MAX_VISIBLE && navVisibleCount >= MAX_GLOBAL_NAV_VISIBLE) break;
-        if (recordedSemantic.has(el) || isDisabledOrStructuralEl(el)) continue;
-        const isDirect = directInteractive.has(el);
-        const hasEligibleParent = !isDirect && Boolean(el.parentElement && eligibleSiblingParents.has(el.parentElement));
-        if (!isDirect && !hasEligibleParent) continue;
-        if (!isVisible(el)) continue;
-        const rect = el.getBoundingClientRect();
-        if (rect.width > 520 && rect.height > 180) continue;
-        const isUiItem = uiClassInteractive.has(el);
-        const label = getLabel(el);
-        const isSiblingNavOrTab = hasEligibleParent
-          && (el.localName === 'div' || el.localName === 'li' || el.localName === 'a' || el.localName === 'span')
-          && rect.width >= 24 && rect.width <= 420
-          && rect.height >= 16 && rect.height <= 84
-          && (el.children?.length || 0) <= 4
-          && Boolean(label && label.length <= 32)
-          && !el.querySelector?.('input,textarea,select,button,label');
-        if (!isDirect && !isSiblingNavOrTab) continue;
-        if (el.parentElement && (recordedSemantic.has(el.parentElement) || recordedVisibleEls.has(el.parentElement))) {
-          const parentLabel = getLabel(el.parentElement);
-          if (parentLabel === label) continue;
-        }
-        if (!label && el.localName !== 'svg' && el.localName !== 'i') continue;
-        pushVisible(
-          el,
-          isSiblingNavOrTab ? 'sibling_menu_item' : 'custom_clickable',
-          inShadow,
-          inheritedInNav,
-          isUiItem || isSiblingNavOrTab,
-        );
-      }
-
-      // 6. Representative hoverable business cards / table rows for live hover-diff (exclude global nav)
-      if (!inShadow && hoverContainers.length < 3) {
-        const candidates = container.querySelectorAll('tbody tr, [role="row"], [class*="card"], [class*="Card"], [class*="item"], [class*="Item"]');
-        const seenClasses = new Set();
-        for (const box of candidates) {
-          if (hoverContainers.length >= 3) break;
-          if (checkInGlobalNav(box, inheritedInNav)) continue;
-          if (!isVisible(box)) continue;
-          const rect = box.getBoundingClientRect();
-          if (rect.width < 80 || rect.height < 30 || rect.height > 480) continue;
-          const cls = String(box.className || box.localName);
-          if (box.localName !== 'tr' && !CARD_CONTAINER_RE.test(cls)) continue;
-          const sig = `${box.localName}:${cls.slice(0, 60)}`;
-          if (seenClasses.has(sig)) continue;
-          seenClasses.add(sig);
-          hoverContainers.push({
-            selector: buildSelector(box),
-            x: Math.round(rect.left + rect.width / 2),
-            y: Math.round(rect.top + rect.height / 2),
-            label: getLabel(box).slice(0, 50),
-          });
-        }
-      }
-
-      // 7. Open Shadow DOM recursion (propagate enclosing global-nav context across shadow boundary)
-      for (const el of container.querySelectorAll('*')) {
-        if (el.shadowRoot) {
-          shadowRoots += 1;
-          walk(el.shadowRoot, true, checkInGlobalNav(el, inheritedInNav));
-        }
-      }
-    };
-
-    walk(effectiveRoot, false, false);
-
-    return {
-      url: doc.URL,
-      visible_controls: visibleControls,
-      hover_candidates: hoverCandidates,
-      hover_containers: hoverContainers,
-      file_inputs: fileInputs,
-      tabs_and_menus: tabsAndMenus.slice(0, 30),
-      dialogs: dialogs.slice(0, 10),
-      iframes,
-      shadow_roots: shadowRoots,
-      global_nav_count: globalNavCount,
-    };
+      '[role="listbox"]', '[role="spinbutton"]', '[role="searchbox"]',
+      '[role="slider"]', '[role="option"]', '[aria-sort]', '[data-sort-field]',
+      '[data-testid]', '[contenteditable="true"]',
+    ].join(','),
+    DIALOG_SELECTOR: '[role="dialog"],[aria-modal="true"],dialog,.ant-modal,.ant-drawer,.el-dialog,.el-drawer,.el-message-box',
+    GLOBAL_NAV_SELECTOR: 'nav, aside, [role="navigation"], .ant-layout-sider, .el-aside, .global-sider',
+    PAGINATION_CONTAINER_SELECTOR: '.ant-pagination,.el-pagination,[role="pagination"],nav[aria-label*="分页"],nav[aria-label*="pagination" i],[role="navigation"][aria-label*="分页"],[role="navigation"][aria-label*="pagination" i]',
+    MENU_OR_TAB_CONTAINER_RE: /(?:^|\s)(?:el-menu|ant-menu|el-tabs__nav|ant-tabs-nav|nav-list|menu-list|tab-list|sidebar-menu|sider-menu)(?:\s|$)/i,
+    EXACT_UI_ITEM_CLASSES: new Set([
+      'el-menu-item', 'el-sub-menu__title', 'el-submenu__title', 'el-tabs__item',
+      'el-dropdown-menu__item', 'el-segmented__item', 'el-radio-button',
+      'ant-menu-item', 'ant-menu-submenu-title', 'ant-tabs-tab',
+      'ant-dropdown-menu-item', 'ant-segmented-item',
+    ]),
+    CUSTOM_UI_ITEM_TOKEN_RE: /^(?:[a-z0-9]+-)?(?:menu-item|nav-item|tab-item|sidebar-item|sider-item)$/i,
+    NON_CLICKABLE_TOKEN_RE: /(?:group|divider|title|header|icon|badge|extra|content|wrapper|container|panel|pane)(?:$|__|--|-)/i,
+    NON_INTERACTIVE_STRUCT_RE: /(?:item-group|menu-group|group__title|group-title|divider|separator)/i,
+    DISABLED_CLASS_SET: new Set(['is-disabled', 'disabled', 'ant-menu-item-disabled', 'ant-tabs-tab-disabled', 'el-menu-item-disabled']),
+    CONSTRAINT_TAGS: new Set(['input', 'select', 'textarea']),
+    CONSTRAINT_ROLES: new Set(['textbox', 'searchbox', 'combobox', 'listbox', 'spinbutton', 'slider', 'checkbox', 'radio', 'switch']),
+    BUTTON_INPUT_TYPES: new Set(['button', 'submit', 'reset', 'image']),
+    DATE_INPUT_TYPES: new Set(['date', 'datetime', 'datetime-local', 'month', 'time', 'week']),
+    NUMBER_INPUT_TYPES: new Set(['number', 'range', 'integer', 'decimal', 'float']),
+    ICON_TAGS: new Set(['svg', 'i']),
+    SIBLING_TAGS: new Set(['div', 'li', 'a', 'span']),
+    ROLE_TO_TYPE: {
+      spinbutton: 'number',
+      slider: 'range',
+      searchbox: 'search',
+      combobox: 'select',
+      listbox: 'select',
+      checkbox: 'checkbox',
+      switch: 'checkbox',
+      radio: 'radio',
+      textbox: 'text',
+    },
+    INPUT_TYPE_TO_ROLE: {
+      number: 'spinbutton',
+      range: 'slider',
+      search: 'searchbox',
+      checkbox: 'checkbox',
+      radio: 'radio',
+      file: 'file',
+    },
+    CONSTRAINT_ATTRS: [
+      'required', 'aria-required', 'min', 'max', 'step', 'minlength', 'maxlength',
+      'pattern', 'accept', 'multiple', 'readonly', 'aria-readonly', 'aria-valuemin', 'aria-valuemax',
+    ],
+    MORE_HINT_RE: /^(?:\.\.\.|…|⋯|⋮|更多|操作|展开|菜单|more|actions?)$/i,
+    HOVER_CLASS_RE: /(?:group-hover|hover:|card-action|row-action|item-action|hover-action|oper|toolbar)/i,
+    CARD_CONTAINER_RE: /(?:card|item|tile|row|agent|product|record|entry)/i,
+    SEARCH_HINT_RE: /(?:^(?:搜索|查询|检索|search)\b|搜索关键词|请输入.*(?:搜索|查询|关键词)|search\s*(?:input|box|keyword))/i,
+    PAGINATION_HINT_RE: /(?:上一页|下一页|首页|末页|尾页|跳至|分页|\b(?:prev(?:ious)?|next)\s*page\b|\bpagination\b|\bpager\b)/i,
+    SORT_HINT_RE: /(?:^|\b|[\s_-])(?:排序|升序|降序|sort(?:[-_\s]*by)?)(?:$|\b|[\s_-])/i,
+    FILTER_HINT_RE: /(?:^|\b|[\s_-])(?:筛选|过滤|重置筛选|filter)(?:$|\b|[\s_-])/i,
+    PERMISSION_HINT_RE: /(?:权限|授权|审批|角色分配|访问控制|登录解锁|\b(?:permission|authorize|role[-_\s]*guard|access[-_\s]*control)\b)/i,
+    STATE_ACTION_HINT_RE: /(?:发布|上架|下架|启用|停用|禁用|激活|归档|撤回|审核|驳回|提交审核|开启|关闭|\b(?:publish|unpublish|enable|disable|activate|deactivate|archive|approve|reject)\b)/i,
   };
+}
+
+function domNormText(v) {
+  return String(v || '').replace(/\s+/g, ' ').trim();
+}
+
+function domEsc(win, s) {
+  return win.CSS?.escape ? win.CSS.escape(s) : String(s).replace(/([^\w-])/g, '\\$1');
+}
+
+function domReadAttr(el, name) {
+  const val = el.getAttribute?.(name);
+  if (val === null || val === undefined) return null;
+  const trimmed = String(val).trim();
+  return trimmed !== '' ? trimmed : null;
+}
+
+function domParseBound(raw) {
+  if (raw === null) return undefined;
+  if (!/^-?\d+(?:\.\d+)?$/.test(raw)) return raw;
+  const num = Number(raw);
+  return Number.isFinite(num) ? num : undefined;
+}
+
+function domReadLength(el, attrName) {
+  const attrVal = domReadAttr(el, attrName);
+  if (attrVal === null) return undefined;
+  const parsed = Number(attrVal);
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.trunc(parsed) : undefined;
+}
+
+function domResolveInputType(cfg, el) {
+  const tag = el.localName || '';
+  if (tag === 'input') {
+    const rawType = String(el.getAttribute?.('type') || el.type || 'text').trim().toLowerCase();
+    return cfg.BUTTON_INPUT_TYPES.has(rawType) ? '' : rawType;
+  }
+  if (tag === 'select' || tag === 'textarea') return tag;
+  const role = String(el.getAttribute?.('role') || '').trim().toLowerCase();
+  if (cfg.ROLE_TO_TYPE[role]) return cfg.ROLE_TO_TYPE[role];
+  return el.getAttribute?.('contenteditable') === 'true' ? 'text' : '';
+}
+
+function domResolveRole(cfg, el, inputType) {
+  const explicitRole = domNormText(el.getAttribute?.('role')).toLowerCase();
+  if (explicitRole) return explicitRole;
+  const tag = el.localName || '';
+  if (tag === 'th') return 'columnheader';
+  if (tag === 'a' && el.hasAttribute?.('href')) return 'link';
+  if (tag === 'button') return 'button';
+  if (tag === 'textarea') return 'textbox';
+  if (tag === 'select') return el.multiple || Number(el.size) > 1 ? 'listbox' : 'combobox';
+  if (tag !== 'input') return tag;
+  const rawType = String(el.getAttribute?.('type') || el.type || 'text').trim().toLowerCase();
+  if (cfg.BUTTON_INPUT_TYPES.has(rawType)) return 'button';
+  return cfg.INPUT_TYPE_TO_ROLE[inputType] || 'textbox';
+}
+
+function domExtractNativeSelectOptions(cfg, el) {
+  const opts = [];
+  for (const opt of Array.from(el.options || [])) {
+    if (opts.length >= cfg.MAX_SELECT_OPTIONS) break;
+    const val = String(opt.value ?? '').trim();
+    const lbl = domNormText(opt.label || opt.textContent);
+    if (opt.disabled && !val) continue;
+    if (val || lbl) opts.push({ value: val || lbl, label: lbl || val });
+  }
+  return opts.length ? opts : undefined;
+}
+
+function domExtractAriaOptions(cfg, el) {
+  const opts = [];
+  for (const optEl of el.querySelectorAll?.('[role="option"]') || []) {
+    if (opts.length >= cfg.MAX_SELECT_OPTIONS) break;
+    const val = domNormText(optEl.getAttribute('data-value') || optEl.getAttribute('value') || optEl.textContent);
+    const lbl = domNormText(optEl.textContent || val);
+    if (val || lbl) opts.push({ value: val || lbl, label: lbl || val });
+  }
+  return opts.length ? opts : undefined;
+}
+
+function domExtractOptions(cfg, el) {
+  if (el.localName === 'select') return domExtractNativeSelectOptions(cfg, el);
+  const role = String(el.getAttribute?.('role') || '').toLowerCase();
+  if (role === 'listbox' || role === 'combobox') return domExtractAriaOptions(cfg, el);
+  return undefined;
+}
+
+function domShouldExtractConstraints(cfg, el) {
+  const tag = el.localName || '';
+  if (tag === 'input') {
+    const rawType = String(el.getAttribute?.('type') || el.type || 'text').toLowerCase();
+    if (cfg.BUTTON_INPUT_TYPES.has(rawType)) return false;
+  }
+  const role = String(el.getAttribute?.('role') || '').toLowerCase();
+  if (cfg.CONSTRAINT_TAGS.has(tag) || cfg.CONSTRAINT_ROLES.has(role)) return true;
+  if (el.getAttribute?.('contenteditable') === 'true') return true;
+  return cfg.CONSTRAINT_ATTRS.some((attr) => Boolean(el.hasAttribute?.(attr)));
+}
+
+function domAssignOptionalBounds(cfg, el, out) {
+  const pairs = [
+    ['min', domParseBound(domReadAttr(el, 'min') ?? domReadAttr(el, 'aria-valuemin'))],
+    ['max', domParseBound(domReadAttr(el, 'max') ?? domReadAttr(el, 'aria-valuemax'))],
+    ['step', domParseBound(domReadAttr(el, 'step'))],
+    ['minlength', domReadLength(el, 'minlength')],
+    ['maxlength', domReadLength(el, 'maxlength')],
+    ['options', domExtractOptions(cfg, el)],
+  ];
+  for (const [k, v] of pairs) {
+    if (v !== undefined) out[k] = v;
+  }
+  const pattern = domReadAttr(el, 'pattern');
+  if (pattern !== null) out.pattern = pattern;
+}
+
+function domExtractConstraints(cfg, el, inputType) {
+  if (!domShouldExtractConstraints(cfg, el)) return null;
+  const tag = el.localName || '';
+  const out = {};
+  if (inputType) out.type = inputType;
+  out.required = Boolean(el.required || el.hasAttribute?.('required') || el.getAttribute?.('aria-required') === 'true');
+  out.disabled = Boolean(el.disabled || el.hasAttribute?.('disabled') || el.getAttribute?.('aria-disabled') === 'true');
+  out.readonly = Boolean(el.readOnly || el.hasAttribute?.('readonly') || el.getAttribute?.('aria-readonly') === 'true');
+  domAssignOptionalBounds(cfg, el, out);
+
+  const isMulti = Boolean(el.multiple || el.hasAttribute?.('multiple'));
+  if (inputType === 'file') {
+    out.accept = domReadAttr(el, 'accept') || '*';
+    out.multiple = isMulti;
+  } else if ((tag === 'select' || inputType === 'email') && isMulti) {
+    out.multiple = true;
+  }
+  return out;
+}
+
+function domInferActionKind(cfg, el, blob) {
+  if (cfg.PAGINATION_HINT_RE.test(blob)) return 'pagination';
+  if (el.hasAttribute?.('aria-sort') || el.hasAttribute?.('data-sort-field') || cfg.SORT_HINT_RE.test(blob)) return 'sort';
+  if (cfg.FILTER_HINT_RE.test(blob)) return 'filter';
+  if (cfg.PERMISSION_HINT_RE.test(blob)) return 'permission_gate';
+  if (cfg.STATE_ACTION_HINT_RE.test(blob)) return 'state_action';
+  return 'action';
+}
+
+function domIsEnumControl(tag, role, inputType, constraints) {
+  if (tag === 'select' || inputType === 'select' || inputType === 'radio') return true;
+  if (role === 'combobox' || role === 'listbox' || role === 'radio') return true;
+  return Array.isArray(constraints?.options);
+}
+
+function domInferControlKind(cfg, el, meta) {
+  const { tag, role, inputType, label, name, selector, constraints } = meta;
+  const blob = [label, name, selector].filter(Boolean).join(' ');
+  if (inputType === 'file' || role === 'file') return 'file';
+  if (cfg.NUMBER_INPUT_TYPES.has(inputType) || role === 'spinbutton' || role === 'slider') return 'number';
+  if (cfg.DATE_INPUT_TYPES.has(inputType)) return 'date';
+  if (role === 'switch' || role === 'checkbox' || inputType === 'checkbox') return 'switch';
+  if (inputType === 'search' || role === 'searchbox' || ((tag === 'input' || role === 'textbox') && cfg.SEARCH_HINT_RE.test(blob))) {
+    return 'search';
+  }
+  if (domIsEnumControl(tag, role, inputType, constraints)) return 'enum';
+  if (tag === 'textarea' || role === 'textbox' || (tag === 'input' && Boolean(inputType))) return 'textbox';
+  return domInferActionKind(cfg, el, blob);
+}
+
+function domClassTokens(el) {
+  const raw = typeof el?.className === 'string' ? el.className : '';
+  return raw ? raw.trim().split(/\s+/).filter(Boolean) : [];
+}
+
+function domIsDisabledOrStructural(cfg, el) {
+  if (el?.nodeType !== 1) return false;
+  if (el.hasAttribute?.('disabled') || el.getAttribute?.('aria-disabled') === 'true') return true;
+  const role = el.getAttribute?.('role') || '';
+  if (role === 'separator' || role === 'presentation' || role === 'none' || role === 'group') return true;
+  return domClassTokens(el).some((tok) => cfg.DISABLED_CLASS_SET.has(tok) || cfg.NON_INTERACTIVE_STRUCT_RE.test(tok));
+}
+
+function domHasUiItemClass(cfg, el) {
+  for (const tok of domClassTokens(el)) {
+    if (cfg.EXACT_UI_ITEM_CLASSES.has(tok)) return true;
+    if (cfg.CUSTOM_UI_ITEM_TOKEN_RE.test(tok) && !cfg.NON_CLICKABLE_TOKEN_RE.test(tok)) return true;
+  }
+  return false;
+}
+
+function domIsHiddenByOpacity(doc, win, el) {
+  let cur = el;
+  let depth = 0;
+  while (cur && cur.nodeType === 1 && cur !== doc.body && depth < 6) {
+    if (Number.parseFloat(win.getComputedStyle(cur).opacity || '1') <= 0.05) return true;
+    cur = cur.parentElement;
+    depth += 1;
+  }
+  return false;
+}
+
+function domIsVisible(doc, win, el) {
+  if (el?.nodeType !== 1) return false;
+  if (el.localName === 'dialog' && !el.open) return false;
+  const style = win.getComputedStyle(el);
+  if (style.display === 'none' || style.visibility === 'hidden') return false;
+  if (domIsHiddenByOpacity(doc, win, el)) return false;
+  const rect = el.getBoundingClientRect();
+  return rect.width > 1 && rect.height > 1;
+}
+
+function domFindOpenDialog(cfg, doc, win, el) {
+  const dlg = el?.closest?.(cfg.DIALOG_SELECTOR);
+  return dlg && domIsVisible(doc, win, dlg) ? dlg : null;
+}
+
+function domCheckInGlobalNav(cfg, el, inheritedInNav) {
+  if (!el || typeof el.closest !== 'function') return Boolean(inheritedInNav);
+  if (el.closest(cfg.DIALOG_SELECTOR)) return false;
+  if (el.closest(cfg.PAGINATION_CONTAINER_SELECTOR)) return false;
+  if (el.closest(cfg.GLOBAL_NAV_SELECTOR)) return true;
+  return Boolean(inheritedInNav);
+}
+
+function domBuildPathFallback(doc, el) {
+  const parts = [];
+  let cur = el;
+  let depth = 0;
+  while (cur && cur.nodeType === 1 && cur !== doc.body && depth < 6) {
+    const tag = cur.localName || cur.tagName.toLowerCase();
+    const parent = cur.parentElement;
+    if (!parent) {
+      parts.unshift(tag);
+      break;
+    }
+    const siblings = Array.from(parent.children || []).filter((c) => c.tagName === cur.tagName);
+    const idx = siblings.indexOf(cur) + 1;
+    parts.unshift(siblings.length > 1 ? `${tag}:nth-of-type(${idx})` : tag);
+    cur = parent;
+    depth += 1;
+  }
+  return parts.join(' > ');
+}
+
+function domBuildSelector(doc, win, el) {
+  if (el?.nodeType !== 1) return '';
+  const testid = el.getAttribute('data-testid');
+  if (testid) return `[data-testid="${domEsc(win, testid)}"]`;
+  if (el.id) {
+    const idSel = `#${domEsc(win, el.id)}`;
+    try {
+      if (doc.querySelectorAll(idSel).length === 1) return idSel;
+    } catch { /* ignore */ }
+  }
+  return domBuildPathFallback(doc, el);
+}
+
+function domReadAssociatedLabel(doc, win, el) {
+  const byIds = domReadAttr(el, 'aria-labelledby');
+  if (byIds) {
+    const parts = byIds.split(/\s+/).map((id) => domNormText(doc.getElementById?.(id)?.textContent)).filter(Boolean);
+    if (parts.length) return parts.join(' ');
+  }
+  const labelEl = el.labels?.[0] || (el.id ? doc.querySelector?.(`label[for="${domEsc(win, el.id)}"]`) : null);
+  if (!labelEl) return '';
+  const clone = labelEl.cloneNode(true);
+  for (const nested of clone.querySelectorAll?.('select,textarea,input,button') || []) nested.remove();
+  return domNormText(clone.textContent);
+}
+
+function domGetLabel(doc, win, el) {
+  const tag = el.localName || '';
+  const candidates = [
+    el.getAttribute?.('aria-label'),
+    domReadAssociatedLabel(doc, win, el),
+    el.getAttribute?.('title'),
+    el.getAttribute?.('placeholder'),
+    el.getAttribute?.('alt'),
+    el.getAttribute?.('data-testid'),
+    el.getAttribute?.('name'),
+    tag !== 'select' ? el.textContent : '',
+  ];
+  for (const item of candidates) {
+    const cleaned = domNormText(item);
+    if (cleaned) return cleaned.slice(0, 80);
+  }
+  return '';
+}
+
+function domGetDialogHeading(doc, win, dlg) {
+  if (!dlg) return '';
+  const heading = dlg.querySelector('.el-dialog__title,.el-drawer__title,.el-message-box__title,.ant-modal-title,.ant-drawer-title,[role="heading"],h1,h2,h3,h4');
+  return (domNormText(heading?.textContent) || domNormText(dlg.getAttribute('aria-label')) || domGetLabel(doc, win, dlg)).slice(0, 60);
+}
+
+function domIndexLeafTextOwners(doc, effectiveRoot) {
+  const leafTextOwners = new Map();
+  const recordOwner = (owner, textVal) => {
+    if (owner?.nodeType !== 1 || /^(SCRIPT|STYLE|NOSCRIPT)$/.test(owner.tagName)) return;
+    const cleaned = domNormText(textVal);
+    if (!cleaned || cleaned.length > 40 || domNormText(owner.textContent) !== cleaned) return;
+    const list = leafTextOwners.get(cleaned);
+    if (!list) leafTextOwners.set(cleaned, [owner]);
+    else if (list.length < 3 && !list.includes(owner)) list.push(owner);
+  };
+  if (typeof doc.createTreeWalker === 'function') {
+    const walker = doc.createTreeWalker(effectiveRoot, 4);
+    for (let tNode = walker.nextNode(); tNode; tNode = walker.nextNode()) {
+      recordOwner(tNode.parentElement, tNode.nodeValue);
+    }
+  } else {
+    for (const node of effectiveRoot?.querySelectorAll?.('*') || []) {
+      if ((node.children?.length || 0) === 0) recordOwner(node, node.textContent);
+    }
+  }
+  return leafTextOwners;
+}
+
+function domIsUniqueVisibleText(doc, win, leafTextOwners, txt) {
+  const owners = leafTextOwners.get(txt);
+  if (!owners?.length) return false;
+  let visCount = 0;
+  for (const node of owners) {
+    if (domIsVisible(doc, win, node)) visCount += 1;
+    if (visCount > 1) return false;
+  }
+  return visCount === 1;
+}
+
+function domResolveClickTarget(env, el, label, selector) {
+  const testid = el.getAttribute?.('data-testid');
+  if (testid) return `testid=${testid}`;
+  const exactText = el.localName !== 'select' ? domNormText(el.textContent) : '';
+  if (exactText && exactText === label && exactText.length <= 40 && domIsUniqueVisibleText(env.doc, env.win, env.leafTextOwners, exactText)) {
+    return `text=${exactText}`;
+  }
+  return selector ? `css=${selector}` : '';
+}
+
+function domBuildLocator(el, role, label, selector, clickTarget) {
+  const testid = domNormText(el.getAttribute?.('data-testid'));
+  if (testid) return { by: 'testid', value: testid };
+  if (clickTarget.startsWith('text=')) return { by: 'text', value: clickTarget.slice('text='.length) };
+  if (selector) return { by: 'css', value: selector };
+  return role && label ? { by: 'role', role, name: label } : {};
+}
+
+function domIsMenuOrTabParent(env, parent, pointerChildCount, inheritedInNav) {
+  if (!parent || parent === env.doc.body) return false;
+  const children = Array.from(parent.children || []);
+  if (children.length < 2 || children.length > 25) return false;
+  if (children.some((ch) => /^(INPUT|TEXTAREA|SELECT|BUTTON|LABEL)$/.test(ch.tagName))) return false;
+  const pRole = parent.getAttribute?.('role') || '';
+  if (['menu', 'menubar', 'tablist', 'navigation'].includes(pRole)) return true;
+  const pCls = typeof parent.className === 'string' ? parent.className : '';
+  if (env.cfg.MENU_OR_TAB_CONTAINER_RE.test(pCls)) return true;
+  if (domCheckInGlobalNav(env.cfg, parent, inheritedInNav) && pointerChildCount >= 1) return true;
+  return pointerChildCount >= 2;
+}
+
+function domDetectActiveTab(env) {
+  const sel = '[role="tab"][aria-selected="true"], .ant-tabs-tab-active, .el-tabs__item.is-active, [role="tab"][data-state="active"]';
+  for (const tabEl of env.doc.querySelectorAll?.(sel) || []) {
+    if (!domIsVisible(env.doc, env.win, tabEl) || domCheckInGlobalNav(env.cfg, tabEl, false)) continue;
+    const lbl = domGetLabel(env.doc, env.win, tabEl);
+    if (lbl) return lbl;
+  }
+  return '';
+}
+
+function domDetectBusinessState(env) {
+  const stateEl = env.doc.querySelector?.('[data-business-state],[data-page-state]');
+  if (stateEl) {
+    const val = domNormText(stateEl.getAttribute('data-business-state') || stateEl.getAttribute('data-page-state'));
+    if (val) return val;
+  }
+  const emptyEl = env.doc.querySelector?.('[data-empty-state], .ant-empty, .el-empty');
+  return emptyEl && domIsVisible(env.doc, env.win, emptyEl) ? 'empty' : '';
+}
+
+function domBuildFieldNames(el, label) {
+  const attrName = domNormText(el.getAttribute?.('name'));
+  const field = domNormText(
+    el.getAttribute?.('name')
+    || el.getAttribute?.('data-field')
+    || el.getAttribute?.('data-sort-field')
+    || el.getAttribute?.('data-testid')
+    || el.id,
+  ) || label;
+  const name = attrName || label || field;
+  return { name, field };
+}
+
+function domBuildSortProps(el) {
+  const sortField = domNormText(el.getAttribute?.('data-sort-field'));
+  if (!el.hasAttribute?.('aria-sort') && !sortField) return {};
+  return sortField ? { sortable: true, sortField } : { sortable: true };
+}
+
+function domReserveVisibleBudget(state, cfg, inGlobalNav, inDialog) {
+  if (!inGlobalNav && !inDialog && state.mainVisibleCount >= cfg.MAX_VISIBLE) return false;
+  if (!inGlobalNav) {
+    state.mainVisibleCount += 1;
+    return true;
+  }
+  state.globalNavCount += 1;
+  if (state.navVisibleCount >= cfg.MAX_GLOBAL_NAV_VISIBLE) return false;
+  state.navVisibleCount += 1;
+  return true;
+}
+
+function domBuildDialogProps(inDialog, dialogLabel) {
+  if (!inDialog) return {};
+  return dialogLabel ? { in_dialog: true, dialog_label: dialogLabel } : { in_dialog: true };
+}
+
+function domShouldRecordTabOrMenu(cfg, el, role, label, isMenuOrTabHint) {
+  if (isMenuOrTabHint || role === 'tab' || role === 'menuitem') return true;
+  return cfg.MORE_HINT_RE.test(label) || Boolean(el.getAttribute?.('aria-haspopup'));
+}
+
+function domPushVisible(env, state, el, opts) {
+  const { cfg, doc, win } = env;
+  const inGlobalNav = domCheckInGlobalNav(cfg, el, opts.inheritedInNav);
+  const openDlg = domFindOpenDialog(cfg, doc, win, el);
+  const inDialog = Boolean(openDlg);
+  const selector = domBuildSelector(doc, win, el);
+  const label = domGetLabel(doc, win, el);
+  const inputType = domResolveInputType(cfg, el);
+  const role = domResolveRole(cfg, el, inputType);
+  const key = `${inDialog ? 'dlg' : 'page'}|${role}|${label}|${selector}`;
+  if (state.seenKeys.has(key) || !domReserveVisibleBudget(state, cfg, inGlobalNav, inDialog)) return;
+  state.seenKeys.add(key);
+  state.recordedVisibleEls.add(el);
+
+  const { name, field } = domBuildFieldNames(el, label);
+  const clickTarget = domResolveClickTarget(env, el, label, selector);
+  const constraints = domExtractConstraints(cfg, el, inputType);
+  const controlKind = domInferControlKind(cfg, el, { tag: el.localName, role, inputType, label, name, selector, constraints });
+  const dialogProps = domBuildDialogProps(inDialog, inDialog ? domGetDialogHeading(doc, win, openDlg) : '');
+  const sortProps = domBuildSortProps(el);
+
+  state.visibleControls.push({
+    tag: el.localName,
+    role,
+    name,
+    label,
+    field,
+    selector,
+    input_type: inputType,
+    control_kind: controlKind,
+    locator: domBuildLocator(el, role, label, selector, clickTarget),
+    ...(clickTarget ? { click_target: clickTarget } : {}),
+    ...dialogProps,
+    ...sortProps,
+    ...(constraints ? { constraints } : {}),
+    ...(Array.isArray(constraints?.options) ? { options: constraints.options } : {}),
+    source: opts.source,
+    in_shadow: opts.inShadow,
+    in_global_nav: inGlobalNav,
+  });
+
+  if (domShouldRecordTabOrMenu(cfg, el, role, label, opts.isMenuOrTabHint)) {
+    state.tabsAndMenus.push({
+      tag: el.localName,
+      role,
+      name,
+      label,
+      field,
+      control_kind: controlKind,
+      selector,
+      ...(clickTarget ? { click_target: clickTarget } : {}),
+      ...dialogProps,
+      in_global_nav: inGlobalNav,
+    });
+  }
+}
+
+function domCollectFileInputs(env, state, container, inShadow, inheritedInNav) {
+  const { cfg, doc, win } = env;
+  for (const input of container.querySelectorAll('input[type="file"]')) {
+    if (state.fileInputs.length >= cfg.MAX_FILE_INPUTS) break;
+    const enclosingDlg = input.closest?.(cfg.DIALOG_SELECTOR);
+    if (enclosingDlg && !domIsVisible(doc, win, enclosingDlg)) continue;
+    const inDialog = Boolean(enclosingDlg);
+    const selector = domBuildSelector(doc, win, input);
+    const label = domGetLabel(doc, win, input) || 'file_upload';
+    const { name, field } = domBuildFieldNames(input, label);
+    const constraints = domExtractConstraints(cfg, input, 'file');
+    const dialogProps = domBuildDialogProps(inDialog, inDialog ? domGetDialogHeading(doc, win, enclosingDlg) : '');
+    state.fileInputs.push({
+      tag: 'input',
+      role: 'file',
+      input_type: 'file',
+      control_kind: 'file',
+      name,
+      label,
+      field,
+      selector,
+      locator: domBuildLocator(input, 'file', label, selector, ''),
+      accept: constraints?.accept || '*',
+      multiple: Boolean(input.multiple),
+      ...(constraints ? { constraints } : {}),
+      ...dialogProps,
+      in_shadow: inShadow,
+      in_global_nav: domCheckInGlobalNav(cfg, input, inheritedInNav),
+    });
+  }
+}
+
+function domCollectDialogsAndIframes(env, state, container) {
+  for (const dlg of container.querySelectorAll(env.cfg.DIALOG_SELECTOR)) {
+    if (domIsVisible(env.doc, env.win, dlg)) {
+      state.dialogs.push({ selector: domBuildSelector(env.doc, env.win, dlg), label: domGetDialogHeading(env.doc, env.win, dlg) });
+    }
+  }
+  for (const frame of container.querySelectorAll('iframe')) {
+    if (state.iframes.length >= env.cfg.MAX_IFRAMES) break;
+    state.iframes.push({
+      src: frame.getAttribute('src') || '',
+      name: frame.getAttribute('name') || '',
+      title: frame.getAttribute('title') || '',
+      selector: domBuildSelector(env.doc, env.win, frame),
+    });
+  }
+}
+
+function domMaybeRecordHoverHint(env, state, el, inGlobalNav) {
+  const { cfg, doc, win } = env;
+  const underCap = inGlobalNav
+    ? state.navHoverHintCount < cfg.MAX_GLOBAL_NAV_HOVER_HINTS
+    : state.mainHoverHintCount < cfg.MAX_HOVER_HINTS;
+  if (!underCap) return;
+  const style = win.getComputedStyle(el);
+  const cls = `${el.className || ''} ${el.parentElement?.className || ''}`;
+  const hiddenByHover = domIsHiddenByOpacity(doc, win, el) || style.visibility === 'hidden' || cfg.HOVER_CLASS_RE.test(cls);
+  const label = domGetLabel(doc, win, el);
+  if (!hiddenByHover || !label) return;
+  if (inGlobalNav) state.navHoverHintCount += 1;
+  else state.mainHoverHintCount += 1;
+  const inputType = domResolveInputType(cfg, el);
+  state.hoverCandidates.push({
+    tag: el.localName,
+    role: domResolveRole(cfg, el, inputType),
+    label,
+    selector: domBuildSelector(doc, win, el),
+    in_global_nav: inGlobalNav,
+  });
+}
+
+function domScanSemanticElements(env, state, container, inShadow, inheritedInNav) {
+  const recordedSemantic = new WeakSet();
+  const pointerCountByParent = new Map();
+  const bumpParent = (parent) => {
+    if (parent && parent !== env.doc.body) {
+      pointerCountByParent.set(parent, (pointerCountByParent.get(parent) || 0) + 1);
+    }
+  };
+  for (const el of container.querySelectorAll(env.cfg.SEMANTIC_SELECTOR)) {
+    if (el.tagName === 'INPUT' && (el.type === 'file' || el.type === 'hidden')) continue;
+    if (domIsDisabledOrStructural(env.cfg, el)) continue;
+    const inGlobalNav = domCheckInGlobalNav(env.cfg, el, inheritedInNav);
+    if (!domIsVisible(env.doc, env.win, el)) {
+      domMaybeRecordHoverHint(env, state, el, inGlobalNav);
+      continue;
+    }
+    recordedSemantic.add(el);
+    const role = el.getAttribute('role') || '';
+    if (el.tagName === 'A' || role === 'menuitem' || role === 'tab') bumpParent(el.parentElement);
+    domPushVisible(env, state, el, { source: 'semantic', inShadow, inheritedInNav, isMenuOrTabHint: false });
+  }
+  return { recordedSemantic, pointerCountByParent, bumpParent };
+}
+
+function domMarkDirectInteractive(env, allEls, recordedSemantic, bumpParent) {
+  const directInteractive = new WeakSet();
+  const uiClassInteractive = new WeakSet();
+  for (const el of allEls) {
+    if (recordedSemantic.has(el) || domIsDisabledOrStructural(env.cfg, el) || !domIsVisible(env.doc, env.win, el)) continue;
+    const uiItem = domHasUiItemClass(env.cfg, el);
+    const hasPointer = env.win.getComputedStyle(el).cursor === 'pointer';
+    const hasTabIndex = el.hasAttribute('tabindex') && el.getAttribute('tabindex') !== '-1';
+    const hasOnClick = el.hasAttribute('onclick') || typeof el.onclick === 'function';
+    if (hasPointer || hasTabIndex || hasOnClick || uiItem) {
+      directInteractive.add(el);
+      if (uiItem) uiClassInteractive.add(el);
+      bumpParent(el.parentElement);
+    }
+  }
+  return { directInteractive, uiClassInteractive };
+}
+
+function domIsEligibleSiblingItem(cfg, el, rect, label) {
+  if (!cfg.SIBLING_TAGS.has(el.localName)) return false;
+  if (rect.width < 24 || rect.width > 420 || rect.height < 16 || rect.height > 84) return false;
+  if ((el.children?.length || 0) > 4 || !label || label.length > 32) return false;
+  return !el.querySelector?.('input,textarea,select,button,label');
+}
+
+function domShouldSkipDuplicateChild(env, state, recordedSemantic, el, label) {
+  const parent = el.parentElement;
+  if (!parent || (!recordedSemantic.has(parent) && !state.recordedVisibleEls.has(parent))) return false;
+  return domGetLabel(env.doc, env.win, parent) === label;
+}
+
+function domClassifyCustomCandidate(env, state, ctx, el) {
+  if (!domCanEvaluateCustomCandidate(env, ctx, el)) return null;
+  const isDirect = ctx.directInteractive.has(el);
+  const hasParent = !isDirect && Boolean(el.parentElement && ctx.eligibleParents.has(el.parentElement));
+  if (!isDirect && !hasParent) return null;
+  const rect = el.getBoundingClientRect();
+  if (rect.width > 520 && rect.height > 180) return null;
+  const label = domGetLabel(env.doc, env.win, el);
+  const isSibling = hasParent && domIsEligibleSiblingItem(env.cfg, el, rect, label);
+  if (!isDirect && !isSibling) return null;
+  if (domShouldSkipDuplicateChild(env, state, ctx.recordedSemantic, el, label)) return null;
+  if (!label && !env.cfg.ICON_TAGS.has(el.localName)) return null;
+  return { isSibling };
+}
+
+function domTryRecordCustomEl(env, state, ctx, el) {
+  const match = domClassifyCustomCandidate(env, state, ctx, el);
+  if (!match) return;
+  domPushVisible(env, state, el, {
+    source: match.isSibling ? 'sibling_menu_item' : 'custom_clickable',
+    inShadow: ctx.inShadow,
+    inheritedInNav: ctx.inheritedInNav,
+    isMenuOrTabHint: ctx.uiClassInteractive.has(el) || match.isSibling,
+  });
+}
+
+function domScanCustomClickables(env, state, container, semInfo, inShadow, inheritedInNav) {
+  const allEls = Array.from(container.querySelectorAll('div,span,li,th,svg,i,a,label,p,img'));
+  const { directInteractive, uiClassInteractive } = domMarkDirectInteractive(env, allEls, semInfo.recordedSemantic, semInfo.bumpParent);
+  const eligibleParents = new WeakSet();
+  for (const [parent, cnt] of semInfo.pointerCountByParent.entries()) {
+    if (domIsMenuOrTabParent(env, parent, cnt, inheritedInNav)) eligibleParents.add(parent);
+  }
+  const ctx = { recordedSemantic: semInfo.recordedSemantic, directInteractive, uiClassInteractive, eligibleParents, inShadow, inheritedInNav };
+  for (const el of allEls) {
+    if (state.mainVisibleCount >= env.cfg.MAX_VISIBLE && state.navVisibleCount >= env.cfg.MAX_GLOBAL_NAV_VISIBLE) break;
+    domTryRecordCustomEl(env, state, ctx, el);
+  }
+}
+
+function domMatchHoverContainerBox(env, box, inheritedInNav) {
+  if (domCheckInGlobalNav(env.cfg, box, inheritedInNav) || !domIsVisible(env.doc, env.win, box)) return null;
+  const rect = box.getBoundingClientRect();
+  if (rect.width < 80 || rect.height < 30 || rect.height > 480) return null;
+  const cls = String(box.className || box.localName);
+  if (box.localName !== 'tr' && !env.cfg.CARD_CONTAINER_RE.test(cls)) return null;
+  return { rect, sig: `${box.localName}:${cls.slice(0, 60)}` };
+}
+
+function domCollectHoverContainers(env, state, container, inShadow, inheritedInNav) {
+  if (inShadow || state.hoverContainers.length >= 3) return;
+  const candidates = container.querySelectorAll('tbody tr, [role="row"], [class*="card"], [class*="Card"], [class*="item"], [class*="Item"]');
+  const seenClasses = new Set();
+  for (const box of candidates) {
+    if (state.hoverContainers.length >= 3) break;
+    const matched = domMatchHoverContainerBox(env, box, inheritedInNav);
+    if (!matched || seenClasses.has(matched.sig)) continue;
+    seenClasses.add(matched.sig);
+    state.hoverContainers.push({
+      selector: domBuildSelector(env.doc, env.win, box),
+      x: Math.round(matched.rect.left + matched.rect.width / 2),
+      y: Math.round(matched.rect.top + matched.rect.height / 2),
+      label: domGetLabel(env.doc, env.win, box).slice(0, 50),
+    });
+  }
+}
+
+function domWalkContainer(env, state, container, inShadow, inheritedInNav) {
+  if (!container || typeof container.querySelectorAll !== 'function') return;
+  domCollectFileInputs(env, state, container, inShadow, inheritedInNav);
+  domCollectDialogsAndIframes(env, state, container);
+  const semInfo = domScanSemanticElements(env, state, container, inShadow, inheritedInNav);
+  domScanCustomClickables(env, state, container, semInfo, inShadow, inheritedInNav);
+  domCollectHoverContainers(env, state, container, inShadow, inheritedInNav);
+
+  for (const el of container.querySelectorAll('*')) {
+    if (el.shadowRoot) {
+      state.shadowRoots += 1;
+      domWalkContainer(env, state, el.shadowRoot, true, domCheckInGlobalNav(env.cfg, el, inheritedInNav));
+    }
+  }
+}
+
+function domRunDiscovery(root) {
+  const effectiveRoot = root || (typeof document !== 'undefined' ? document : null);
+  const doc = effectiveRoot?.ownerDocument || effectiveRoot;
+  const win = doc?.defaultView;
+  if (!doc || !win) {
+    return {
+      url: '',
+      title: '',
+      active_tab: '',
+      business_state: '',
+      visible_controls: [],
+      hover_candidates: [],
+      file_inputs: [],
+      tabs_and_menus: [],
+      dialogs: [],
+      iframes: [],
+      shadow_roots: 0,
+      global_nav_count: 0,
+    };
+  }
+  const cfg = createDomConfig();
+  const leafTextOwners = domIndexLeafTextOwners(doc, effectiveRoot);
+  const env = { cfg, doc, win, leafTextOwners };
+  const state = {
+    visibleControls: [],
+    seenKeys: new Set(),
+    recordedVisibleEls: new WeakSet(),
+    hoverCandidates: [],
+    fileInputs: [],
+    tabsAndMenus: [],
+    dialogs: [],
+    iframes: [],
+    hoverContainers: [],
+    mainVisibleCount: 0,
+    navVisibleCount: 0,
+    mainHoverHintCount: 0,
+    navHoverHintCount: 0,
+    globalNavCount: 0,
+    shadowRoots: 0,
+  };
+
+  domWalkContainer(env, state, effectiveRoot, false, false);
+
+  return {
+    url: doc.URL,
+    title: domNormText(doc.title || ''),
+    active_tab: domDetectActiveTab(env),
+    business_state: domDetectBusinessState(env),
+    visible_controls: state.visibleControls,
+    hover_candidates: state.hoverCandidates,
+    hover_containers: state.hoverContainers,
+    file_inputs: state.fileInputs,
+    tabs_and_menus: state.tabsAndMenus.slice(0, 30),
+    dialogs: state.dialogs.slice(0, 10),
+    iframes: state.iframes,
+    shadow_roots: state.shadowRoots,
+    global_nav_count: state.globalNavCount,
+  };
+}
+
+function domCanEvaluateCustomCandidate(env, ctx, el) {
+  return !ctx.recordedSemantic.has(el)
+    && !domIsDisabledOrStructural(env.cfg, el)
+    && domIsVisible(env.doc, env.win, el);
+}
+
+const SERIALIZED_DISCOVERY_HELPERS = [
+  createDomConfig,
+  domNormText,
+  domEsc,
+  domReadAttr,
+  domParseBound,
+  domReadLength,
+  domResolveInputType,
+  domResolveRole,
+  domExtractNativeSelectOptions,
+  domExtractAriaOptions,
+  domExtractOptions,
+  domShouldExtractConstraints,
+  domAssignOptionalBounds,
+  domExtractConstraints,
+  domInferActionKind,
+  domIsEnumControl,
+  domInferControlKind,
+  domClassTokens,
+  domIsDisabledOrStructural,
+  domHasUiItemClass,
+  domIsHiddenByOpacity,
+  domIsVisible,
+  domFindOpenDialog,
+  domCheckInGlobalNav,
+  domBuildPathFallback,
+  domBuildSelector,
+  domReadAssociatedLabel,
+  domGetLabel,
+  domGetDialogHeading,
+  domIndexLeafTextOwners,
+  domIsUniqueVisibleText,
+  domResolveClickTarget,
+  domBuildLocator,
+  domIsMenuOrTabParent,
+  domDetectActiveTab,
+  domDetectBusinessState,
+  domBuildFieldNames,
+  domBuildSortProps,
+  domReserveVisibleBudget,
+  domBuildDialogProps,
+  domShouldRecordTabOrMenu,
+  domPushVisible,
+  domCollectFileInputs,
+  domCollectDialogsAndIframes,
+  domMaybeRecordHoverHint,
+  domScanSemanticElements,
+  domMarkDirectInteractive,
+  domIsEligibleSiblingItem,
+  domShouldSkipDuplicateChild,
+  domCanEvaluateCustomCandidate,
+  domClassifyCustomCandidate,
+  domTryRecordCustomEl,
+  domScanCustomClickables,
+  domMatchHoverContainerBox,
+  domCollectHoverContainers,
+  domWalkContainer,
+  domRunDiscovery,
+].map((fn) => fn.toString()).join('\n');
+
+const DISCOVERY_SCRIPT_FN = new Function('root', `${SERIALIZED_DISCOVERY_HELPERS}\nreturn domRunDiscovery(root);`);
+
+export function buildDiscoveryScript() {
+  return DISCOVERY_SCRIPT_FN;
+}
+
+function controlVisitKey(ctrl) {
+  return `${ctrl.in_dialog ? 'dlg' : 'page'}|${ctrl.role}|${ctrl.label}|${ctrl.selector}`;
+}
+
+async function probeHoverBox(attachedPage, script, box, baseKeys, hoverRevealed) {
+  try {
+    await attachedPage.page.mouse.move(box.x, box.y);
+    await attachedPage.page.waitForTimeout(150);
+    const after = await attachedPage.evaluate(script);
+    for (const ctrl of after.visible_controls || []) {
+      const key = controlVisitKey(ctrl);
+      if (baseKeys.has(key)) continue;
+      baseKeys.add(key);
+      hoverRevealed.push({
+        container: box.label || box.selector,
+        container_selector: box.selector,
+        ...ctrl,
+      });
+      if (hoverRevealed.length >= MAX_HOVER_REVEALED) break;
+    }
+  } catch { /* non-fatal hover probe */ }
+}
+
+async function collectHoverRevealed(attachedPage, script, base) {
+  if (!attachedPage.page || !Array.isArray(base.hover_containers) || base.hover_containers.length === 0) {
+    return [];
+  }
+  const baseKeys = new Set((base.visible_controls || []).map(controlVisitKey));
+  const hoverRevealed = [];
+  for (const box of base.hover_containers.slice(0, 3)) {
+    if (hoverRevealed.length >= MAX_HOVER_REVEALED) break;
+    await probeHoverBox(attachedPage, script, box, baseKeys, hoverRevealed);
+  }
+  try {
+    await attachedPage.page.mouse.move(0, 0);
+  } catch { /* ignore */ }
+  return hoverRevealed;
 }
 
 export async function discoverPageControls(attachedPage) {
   const script = buildDiscoveryScript();
   const base = await attachedPage.evaluate(script);
-  const baseKeys = new Set((base.visible_controls || []).map((c) => `${c.role}|${c.label}|${c.selector}`));
-  const hoverRevealed = [];
-
-  if (attachedPage.page && Array.isArray(base.hover_containers) && base.hover_containers.length > 0) {
-    for (const box of base.hover_containers.slice(0, 3)) {
-      if (hoverRevealed.length >= MAX_HOVER_REVEALED) break;
-      try {
-        await attachedPage.page.mouse.move(box.x, box.y);
-        await attachedPage.page.waitForTimeout(150);
-        const after = await attachedPage.evaluate(script);
-        for (const ctrl of after.visible_controls || []) {
-          const key = `${ctrl.role}|${ctrl.label}|${ctrl.selector}`;
-          if (!baseKeys.has(key)) {
-            baseKeys.add(key);
-            hoverRevealed.push({
-              container: box.label || box.selector,
-              container_selector: box.selector,
-              ...ctrl,
-            });
-            if (hoverRevealed.length >= MAX_HOVER_REVEALED) break;
-          }
-        }
-      } catch { /* non-fatal hover probe */ }
-    }
-    try {
-      await attachedPage.page.mouse.move(0, 0);
-    } catch { /* ignore */ }
-  }
+  const hoverRevealed = await collectHoverRevealed(attachedPage, script, base);
 
   const discoveryPayload = {
+    title: base.title || '',
+    active_tab: base.active_tab || '',
+    business_state: base.business_state || '',
     visible_controls: base.visible_controls || [],
     hover_revealed: hoverRevealed,
     hover_candidates: base.hover_candidates || [],

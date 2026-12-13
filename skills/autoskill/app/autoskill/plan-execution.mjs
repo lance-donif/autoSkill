@@ -382,6 +382,8 @@ function makeBinding(value, row, candidate, runId, candidateId = null) {
     plan_case: row.id,
     row_hash: plan._source_hash(row),
     design_hash: _design_hash(row),
+    design_version: value.design_version ?? null,
+    plan_design_hash: value.design_hash ?? null,
     candidate_id: candidateId,
     case_id: candidate.id,
     candidate_hash: executionInputs.contentHash(candidate),
@@ -447,6 +449,24 @@ export function bind(planCase, projectId, candidateCase, runId, { candidateId = 
   const row = shown.cases.find((item) => item.id === planCase);
   if (!row) throw new Error('设计表中没有该用例，未绑定执行');
   const declared = candidateCase.extensions?.test_case_document?.source || {};
+  const extBinding = isRecord(candidateCase.extensions?.design_binding)
+    ? candidateCase.extensions.design_binding
+    : {};
+  if (
+    extBinding.design_version !== undefined
+    && extBinding.design_version !== null
+    && shown.design_version !== undefined
+    && String(extBinding.design_version) !== String(shown.design_version)
+  ) {
+    const err = new Error('设计版本已升级，旧 design_version 的执行结果不能充当新版通过证据');
+    err.code = 'STALE_DESIGN_VERSION_EVIDENCE';
+    throw err;
+  }
+  if (extBinding.design_hash && shown.design_hash && extBinding.design_hash !== shown.design_hash) {
+    const err = new Error('冻结设计哈希已变化，旧候选结果不能绑定到新版设计');
+    err.code = 'DESIGN_HASH_MISMATCH';
+    throw err;
+  }
   let value = _read({ root });
   const digest = executionInputs.contentHash(candidateCase);
   checkSource(declared, row, shown, root);
@@ -492,11 +512,21 @@ export function bind(planCase, projectId, candidateCase, runId, { candidateId = 
 
 function buildItem(binding, definition, root = workspace()) {
   const observed = binding.candidate.extensions?.recording_result ?? null;
+  const candidateHash = binding.candidate_hash || executionInputs.contentHash(binding.candidate);
+  const boundDefinition = {
+    ...definition,
+    ...(binding.design_version != null && definition?.design_version == null
+      ? { design_version: binding.design_version }
+      : {}),
+    expected_case_content_hash: candidateHash,
+    bound_case_content_hash: candidateHash,
+  };
   const item = {
-    definition,
+    definition: boundDefinition,
     result: null,
     run_id: binding.run_id,
     case_id: binding.case_id,
+    bound_case_content_hash: candidateHash,
     evidence_valid: false,
     recording_result: structuredClone(observed),
     note: '',
@@ -519,6 +549,17 @@ function buildItem(binding, definition, root = workspace()) {
   const res = rows.find((r) => r.status === 'Fail') ?? rows[rows.length - 1];
   res.detail = JSON.parse(res.detail);
   const valid = executionInputs.resultEvidence(run, res, binding.candidate, { root });
+  const enrichedRes = {
+    ...res,
+    expected_case_content_hash: candidateHash,
+    bound_case_content_hash: candidateHash,
+    ...(binding.design_version != null && res.design_version == null
+      ? { design_version: binding.design_version }
+      : {}),
+    ...(binding.candidate?.revision != null && res.case_revision == null
+      ? { case_revision: binding.candidate.revision }
+      : {}),
+  };
   binding.last_result = {
     status: res.status,
     business_status: res.detail.business_status ?? null,
@@ -526,7 +567,7 @@ function buildItem(binding, definition, root = workspace()) {
   };
   return {
     ...item,
-    result: res,
+    result: enrichedRes,
     evidence_valid: valid,
     note: valid ? '' : '指定运行的执行证据不足或已变化，不能作为通过证明',
   };

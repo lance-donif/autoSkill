@@ -1,58 +1,58 @@
 ---
 name: autoskill
-description: 离线直测闭环：读取记忆复用、无计划按上下文自由实测、逐条保存并当场回放入库、收尾交付三件套报告。
+description: 强制先设计后执行的离线自动化测试闭环：识别复用已有项目与无模型批量回归、探页盘点模块与输入约束、先设计并冻结用例、绑定设计编号实测并冷启回放验真入库、收尾交付 14 列正式 Excel 与覆盖率报告。
 ---
 
 # autoSkill
 
-固定 `--session` 单窗口，临时覆盖不改写保存的窗口偏好；凭据明文录制回放（可选 `secret`），不手写脚本绕过入库。
+固定 `--session` 单窗口（跨轮保持相同 `--session` 与 `--host-session`），临时覆盖不改写保存的窗口偏好；凭据明文录制回放（可选 `secret`），严禁手写脚本绕过入库、严禁跳过设计盲测、严禁事后补写预期。
 
 ## DSH 原生主路径（优先，勿退回终端 CLI）
 
-1. **打开与绑项**：首步 `autoskill_browser({args:["open","<网址>"]})` 自动建/绑项目（默认省略 `project_id`，严禁传 `dsh-*` 会话 ID 或中文名）。
-2. **复用检查**：已有 `active` 用例全覆盖目标功能时，直接调 `run.start`。
-3. **探页与登录（全项目唯一 1 条）**：用 `["snapshot"]` 看整页文字和可点元素（只看一块加 `"-s","<CSS 选择器>"`）；每个动作返回的 `changes` 是页面刚发生的变化（新行里的 `@eN` 可直接用）、`messages` 是页面弹出的提示，`changes` 为“页面没有变化”说明这一步没生效，据此判断成败，不必每步重新快照；返回里有 `dialog` 说明浏览器确认框挡住了页面，先 `["dialog","accept"]`（确定）或 `["dialog","dismiss"]`（取消）再继续（无 `@eN` 文字菜单用 `click "text=名称"`，自定义组件/悬停/隐藏上传调 `discover` 取 `click_target`，禁 `eval` 注入 `.click()`）；跨 iframe 操作会自动录制 `frame_enter`/`frame_exit`；AI 对话每轮先标记回复起点，再发送并等待本轮结束（见下文）；验证码用 `["captcha","auto","@eN"]`（禁手拼缺 `image` 的 `captcha` 动作）。登录成功后提交 1 次；浏览器被关闭后重新 `open` 并重新登录的，登录成功后照常再调一次（自动复用已有登录用例，不会重复入库）：
-   `autoskill_task({operation:"case.submit",request_id:"s0",payload:{title:"账号登录",as_login:true,steps:["1. 输入账号密码并登录"],expected:["1. 登录成功进入系统"]}})`
-4. **定测试范围（按任务范围选择，不建宿主待办）**：
-   - **给了测试用例文件**：`autoskill_task({operation:"scope.set",request_id:"c1",payload:{file:"<用例表的绝对路径>"}})`，系统读出每条用例登记成清单；之后按状态栏点名的编号逐条执行，每条断言后 `case.submit` 只需带 `item:<编号>`（标题、步骤、预期沿用原文）。
-   - **给了需求文档或改动说明**：文件同样用 `scope.set` 的 `file` 读出文字（对话里直接贴的就不用读），把每个功能点列成标题（一条正常、一条异常，受影响的老功能各回归一条），再调 `scope.set` 并带 `items:["验证...","验证..."]` 登记。
-   - **中断后接着做**：重新 `open` 同一个网址，返回里的 `saved_cases` 是已经保存的用例、状态栏有清单进度，接着没测的往下做，已保存的不重测。
-   - **冒烟、简单看看，或只给网址且范围不明确**：先看实际入口和登录后页面，按用户最常用路径抽取少量不同功能。登录成功、核心列表展示、查询后结果符合条件、清空条件后恢复等各有独立验收点，按实际可见功能取舍。逐条验证、保存并回放，先交付冒烟结果，写明未覆盖范围。共享后台只读，未经授权不造数、删除或触发外部业务。主文档 5xx、网络超时或没有可操作页面时如实报阻塞，不能把错误页录成通过用例。
-   - **明确完整测试**：先用 snapshot 和 discover 逐层盘点模块、子页面、详情、设置及控件，按独立业务结果列清单。每个输入核对有效与无效等价类、有依据的边界内外值；枚举覆盖选项，状态覆盖允许和禁止的转换。无边界依据时说明原因。DSH 用 scope.set 登记并逐项提交，终端按 [完整测试](references/commands.md) 建表、增补与核对覆盖。既有用例须对照清单查漏。
-   登记了清单就以清单为准（状态栏倒数“清单已测 3/12”）；没有清单时状态栏点名还没测的操作和页面功能，照着补。点名里不在本次范围的不用测，收尾时在 `report.build` 的 `payload.reason` 写明。
-5. **只执行本次范围内的功能（以下增删改查顺序适用于获准写入的完整测试）**：每做完下面 1 项，就用 `autoskill_browser({args:["assert","contains","@eN","预期"]})` 核实结果，并立即调用 `case.submit` 保存 1 条（`module` 全程沿用同一名称，`request_id` 依次用 s1、s2、s3…；DSH 免传 `actions`/`assertions`，自动取本条录到的操作）；每条用例从页面初始状态开始（先关掉上一条留下的弹窗），操作乱了用 `["restart"]` 重做本条；启用 Jev 时连续点菜单、标签进页面可用 `["auto","进入商品列表"]` 一次走完（照常录制，遇到输入框、删除/提交类按钮或已到目标就停下交回）：
-   `autoskill_task({operation:"case.submit",request_id:"s1",payload:{module:"所属模块",title:"验证...",steps:["1. ..."],expected:["1. ..."]}})`
-   1. **新增**：名称等唯一字段填 `前缀{{random}}`（如 `["fill","@eN","测试数据{{random}}"]`），保存后断言新数据出现。
-   2. **查询**：搜索框填同一个 `测试数据{{random}}`（本轮内它始终是刚才新增的那个值），断言结果里有它。
-   3. **编辑**：修改刚新增的那条数据并保存，断言成功提示或新值。
-   4. **删除**：删除刚新增的那条数据（确认弹窗点确定），断言提示已删除或列表里已没有它。
-   5. **状态切换与各项配置**：同一条数据能切的每个状态各测一条（发布/下线、启用/停用、提交/撤回等，切完断言状态文字变了）；配置页的每一项配置各测一条（改这一项→保存→重新进入页面断言值还在）。这一步在删除之前做，删除放最后。
-   6. **异常**：再补必填为空、重名、取消删除等，各自断言提示后提交。
-   每次 `case.submit` 会当场重新回放这条用例，结果在返回的 `[回放]` 行：通过即已入用例库；提示“这条还没保存”时照提示改一次（重新断言，或 `["restart"]` 后重做）再提交。
-   断言没通过的用例不能直接保存：页面其实正常就改对断言再提交；确认是产品缺陷才在 payload 加 `"bug":"实际现象"` 提交，它会进 Bug 清单。
-   导航作为业务步骤，进入后检查数据或操作结果；仅在用户明确要求验证入口时独立测试导航。只核对标题不能代表功能完成。
-   AI 对话每轮发送前用 `["wait","ai","arm",".assistant",".done"]`（换成真实回复与完成标记 CSS），发送后用 `["wait","ai","3600"]` 和 `["assert","reply_contains","原需求预期"]`。只验本轮，超时先核对，禁止重发或放宽断言。
+1. **打开与识别已有项目（严禁重复建项、重复设计、重复录制已通过用例）**：
+   - 首步 `autoskill_browser({args:["open","<网址>"]})` 自动识别或绑定项目（默认省略 `project_id`，严禁传 `dsh-*` 会话 ID 或中文名）。
+   - **复测与回归优先**：查看返回中的 `saved_cases`、状态栏进度，以及 `autoskill_task` 的 `coverage.status` / `regression.prepare`。已有 `active` 用例覆盖的范围优先调 `run.start` 无模型批量回放，只补测失败项、受影响项和新增未覆盖项，绝不重复建项、不重复设计、不重复录制已通过用例。
+2. **登录前置与页面探索盘点（验证码用内置 `captcha auto`，禁外部视觉）**：
+   - 用 `["snapshot"]` 看整页文字和可交互元素（局部加 `"-s","<CSS 选择器>"`）；每次动作看返回的 `changes`（新增 `@eN` 可直接用）与 `messages`（页面提示），遇 `dialog` 先 `["dialog","accept"]` 或 `["dialog","dismiss"]`；无 `@eN` 文字菜单用 `click "text=名称"`，自定义组件/悬停/隐藏上传调 `["discover"]` 取 `click_target`（禁 `eval` 注入 `.click()`）；跨 iframe 自动录制 `frame_enter`/`frame_exit`；验证码统一用内置 `["captcha","auto","@eN"]`（严禁调用外部读图/视觉工具或手拼缺 `image` 的 `captcha`）。
+   - **全量功能盘点**：用 `snapshot` + `discover` 配合 `autoskill_task({operation:"inventory.scan",request_id:"inv1",payload:{...}})` 逐层盘点所有模块、子页面、详情、弹窗及输入约束（有效/无效等价类、有依据的边界内外值、枚举选项、允许与禁止的状态转换；无边界依据时注明原因）。探索阶段允许只读导航看页，但**绝不允许把探索阶段录制的操作事后直接包装提交为正式通过用例**。
+   - **登录前置（全项目唯一 1 条，允许在正式业务设计冻结前提交）**：登录成功后提交 1 次（浏览器关闭重开重登后可照常再调，自动复用已有登录用例不重复入库）：
+     `autoskill_task({operation:"case.submit",request_id:"s0",payload:{title:"账号登录",as_login:true,steps:["1. 输入账号密码并登录"],expected:["1. 登录成功进入系统"]}})`
+3. **先设计并冻结用例（正式业务写操作与提交的硬前置闸门）**：
+   - **结构化设计生成、追加与冻结**：在发送任何正式业务写操作或正式 `case.submit` 前，必须先完成测试设计并冻结，锁定 `design_version` 与 `design_hash`，拿到 `TC-*` 编号：
+     1. `autoskill_task({operation:"design.generate",request_id:"dg1",payload:{}})` 基于盘点清单生成初始结构化设计；
+     2. `autoskill_task({operation:"design.append",request_id:"da1",payload:{idempotency_key:"da1",features:[...],scenarios:[...],cases:[...]}})` 补齐各模块的正常、异常、边界、权限与状态转换用例（含完整 `case_id`、`feature_id`、`scenario_id`、`module`、`title`、`preconditions`、`steps`、`expected`）；
+     3. `autoskill_task({operation:"design.review",request_id:"dr1",payload:{freeze:true}})` 校验并冻结设计（进入 `READY` 阶段）。
+   - **外部用例表或需求文档**：用户给了用例文件或需求说明时，调 `autoskill_task({operation:"scope.set",request_id:"c1",payload:{file:"<绝对路径>"}})` 或 `payload:{items:["验证..."]}` 登记并同步冻结清单。不在本次范围或受权限限制的功能明确记入 `out_of_scope` 说明原因，严禁悄悄删范围。
+   - **冒烟与共享环境**：冒烟同样先为抽测的核心路径冻结最小设计再执行；共享后台未经授权只读，不造数、不删除、不触发外部业务；主文档 5xx 或无页面如实报阻塞，严禁将错误页录成通过用例。
+4. **绑定冻结设计执行与真实业务持久化验证（严禁修改断言迎合缺陷）**：
+   - 每条用例从页面干净初始态开始（先关上一条残留弹窗，操作乱了用 `["restart"]` 重做本条；启用 Jev 时连续点菜单进页可用 `["auto","进入商品列表"]`）。获准写入的完整测试每个模块按以下顺序逐条执行：
+     1. **新增**：唯一字段填 `前缀{{random}}` 或 `{{timestamp}}`（如 `["fill","@eN","测试商品{{random}}"]`），保存后刷新或查列表核实落库；
+     2. **查询**：搜索同一个 `测试商品{{random}}`，同时核对命中目标与排除无关项、清空条件后恢复列表；
+     3. **编辑**：修改刚新增的数据并保存，刷新或重开详情核实新值持久化；
+     4. **状态切换与配置项**：在删除前逐一覆盖允许/禁止的状态转换（启用/停用、上架/下架、提交/撤回）及每项配置（修改→保存→重进页面断言值仍在）；
+     5. **异常与边界**：覆盖必填为空、重名唯一性冲突、越界值、无权限、取消删除等分支；
+     6. **删除**：放最后执行（确认弹窗点确定），刷新列表核实数据已移除且统计扣减一致。
+   - **真实业务断言（拒绝只看 Toast 或页面标题）**：不仅核对提示语，还必须刷新页面、回查列表、核对库存/金额/状态持久化，用 `autoskill_browser({args:["assert","contains","@eN","预期"]})` 等完成业务断言；AI 对话每轮发送前 `["wait","ai","arm",".assistant",".done"]`，发送后 `["wait","ai","3600"]` 与 `["assert","reply_contains","原需求预期"]`。
+   - **绑定 `case_id` 提交并当场冷启回放验真**：每做完 1 条断言，立即绑定冻结设计的 `case_id`（或清单 `item:<编号>`）调 `case.submit`（`request_id` 依次用 `s1`、`s2`…，DSH 免传 `actions`/`assertions`）：
+     `autoskill_task({operation:"case.submit",request_id:"s1",payload:{case_id:"TC-001",module:"所属模块",title:"验证...",steps:["1. ..."],expected:["1. ..."]}})`
+     查看返回 `[回放]` 行确认冷启动回放通过并入库。执行期间发现新子页或新弹窗时，先调 `design.append` + `design.review(freeze:true)` 增量升版设计，再绑定新 `TC-*` 执行（修改了设计的用例必须在新 `design_version` 下重新验证，旧版结果不能冒充新版通过；未修改的已验证用例保持有效）。
+   - **真实缺陷诚实记录红线**：断言未通过时，若页面功能正常仅选择器写错可修正定位重试；**一旦确认是真实产品缺陷（如报错、金额库存算错、刷新后未持久化、越界值未拦截），严禁修改或放宽断言去迎合错误结果**！必须保留正确的业务预期断言，并在 `case.submit` 的 `payload` 中加 `"bug":"实际错误现象"` 如实提交失败/缺陷结果进入 Bug 清单。
+   - **上下文压缩恢复**：对话发生压缩或中断重连后，严格按 `[压缩恢复状态]` 中的 `project_id`、`task_id`、`phase`、`design_version`、`design_hash`、`frozen_case_ids`、`failed_cases` 与 `write_receipts` 续做当前阶段，不重复生成已冻结用例、不遗忘失败项、不重复发送已有幂等收据的写操作。批量串联、接口联动与长任务细则查 [流程回放](references/flow.md)。
+5. **收尾批量回放与三件套交付**：
+   - 回归复核先调 `regression.prepare` 再 `run.start`；核对 `coverage.status` 与 `coverage.gaps` 无遗漏后调 `autoskill_task({operation:"report.build",request_id:"r1",payload:{}})`。
+   - 返回 `status:"coverage_incomplete"` 时按提示补齐缺口（确属范围外或无该功能时在 `payload:{reason:"原因"}` 如实说明）；`status:"complete"` 才算完成，`status:"incomplete"` 时按 `incomplete_reasons` 如实说明未完成范围。
+   - 照 `[交付]` 行如实汇报入库条数、覆盖率指标与产品缺陷，交付 **14 列正式 Excel 用例 + 覆盖率测试报告 `.md` + Bug 清单 `.md`** 至 `autoSkill交付/`。
 
-   批量回放、接口与页面联动、账号池或长任务先读 [流程回放](references/flow.md)。仅按已确认的业务路径串联，接口失败不得换 UI 掩盖。
-6. **收尾三件套交付**：全部测完后调 `report.build`：
-   `autoskill_task({operation:"report.build",request_id:"r1",payload:{}})`
-   返回 `status:"coverage_incomplete"` 表示还有没测的：按返回的 `scope`（清单里没测的）、`missing`（增删改查）和 `untested_controls`（页面上没用过的功能）补测后再调；不在本次范围或页面确实没有该功能时再调一次并写 `payload:{reason:"原因"}`。返回 `status:"complete"` 才算完成；`status:"incomplete"` 时按 `incomplete_reasons` 处理或如实说明。
-   补验还没验证的用例（通过进正式用例库，不污染执行记录页），自动关闭浏览器；向用户汇报时照返回的 `[交付]` 行如实说明入库条数、产品缺陷和没通过回放的用例。交付 **14 列 Excel 用例 + 测试报告 `.md` + Bug 清单 `.md`** 至 `autoSkill交付/`。
+## CLI 路径（仅非 DSH 终端环境，同样强制先设计后执行）
 
-## 主工作流
-
-1. **实测与造数（仅限允许写入的功能测试，冒烟范围同上）**：隔离无关全局菜单，优先覆盖当前上下文内的核心增删改查、正常与异常分支（上传拆格式/空或超限/移除）。缺上游数据时去上游创建并保持启用/上架态，存前置用例后即回原页（勿停用/删除上游数据）；受阻平滑降级，未要求清理不回删。
-在终端录制 UI 时，每条用例使用 `record start <项目>`（登录用例加 `--as-login`），`browser snapshot` 定位，`browser click @eN` 等执行，`check visible <目标>` 等断言，`record stop --title <标题> --design <设计JSON> --wait` 保存并关闭窗口。已建表用 --plan <编号> 代替 --design；缺少断言或设计时原地补齐再提交。下一条重新启动录制。终端断言使用顶层 `check`，`["assert", ...]` 仅用于 DSH。保留原命令退出码，分别核对 UI 与接口回放结果。
-2. **CLI 通道（仅非 DSH 终端环境）**：先查 `project list` / `context <项目>` / `cases <项目>`（已全覆盖直跑 `run <项目> [--headless]`）；新测依次跑 `project create --name <名> --url <网址>` → 按上方终端步骤录制登录前置和业务用例 → 逐条回放入库 → `run <项目> --headless` 批量复核 → `report <项目>`（完整测试加 `--full`，未通过时继续补测或明确交付未完成范围）、`autoskill knowledge write <项目> <路径> --file -`。
-3. **唯一字段与显式入库**：唯一字段实测与入库均用 `{{timestamp}}`/`{{random}}` 防冷启重放撞唯一性；仅非 DSH 的 CLI `case submit <项目> --file - --wait` 需传显式 `actions`/`assertions`（`target` 禁写 `@eN`）。
-4. **失败续测与终态验收**：失败后继续不依赖该失败的功能；DSH 确认 `report.build` 返回 `status:"complete"` 且 `delivery` 三件套路径就绪；状态栏出现“阻塞放行”时不再重试，调 `report.build` 交付已有成果并如实说明。
-
-- `needs_login`：保持打开原 `--session`，不要 `record cancel` / 再 `record start`。
-
-## 登录：
-
-滑块用 `autoskill record start <项目> --headed`；恢复后保持原 `--host-session` 与 `--session`，先 `autoskill browser snapshot`、新页先 `autoskill browser tab list`（`browser_session` 不能拿它替换 `--session`）；手工登录只恢复当前浏览器。
-
-## 接口候选
-
-捕获的接口候选按需验真入库，产物交付 `autoSkill交付/`；细则查 `references/`。
+1. **识别与复用已有项目**：全程带相同 `--session <ID>`（及 `--host-session <ID>`）。先查 `autoskill project list`、`autoskill context <项目>`、`autoskill cases <项目>`、`autoskill plan coverage <项目>`；若属复测/回归（`autoskill plan retest <项目>`），优先跑 `autoskill run <项目> --headless` 无模型批量回放，绝不重复建项、不重复设计、不重复录制已通过用例；仅全新项目执行 `autoskill project create --name <名> --url <网址>`。
+2. **登录前置与页面盘点**：
+   - 录制登录前置：`autoskill record start <项目> --as-login`（滑块加 `--headed`；文字验证码用内置 `autoskill browser captcha auto @eN`，禁外部视觉；遇 `needs_login` 保持原 `--session`，勿 `record cancel`）→ `autoskill browser ...` 输入登录 → `autoskill check ...` 断言登录态 → `autoskill record stop --title "账号登录" --wait`。
+   - 页面探索盘点：通过 `browser snapshot` 与 `browser discover` 盘点所有模块、子页面、弹窗及输入约束；缺失上游前置数据时先去上游建好并保持启用/上架态，未要求清理不回删。
+3. **先设计并冻结计划表（拿到 `TC-*` 编号）**：
+   - 正式业务录制前，必须先用 `autoskill plan write <项目> --file -`（发现新模块增量补充用 `autoskill plan append <项目> --file -`）写入包含 `features`、`scenarios`、`cases`、`out_of_scope` 的三级结构化设计并冻结，拿到 `TC-001` 等用例编号（每条含完整 `id`、`scenario`、`module`、`title`、`preconditions`、`steps`、`expected`）。
+4. **绑定 `--plan <TC-编号>` 执行、真实持久化断言与冷启回放验真**：
+   - **硬闸门红线**：**严禁无 `--plan` 启动正式业务录制、严禁录制结束时才首次选择 `--plan` 编号、严禁使用已禁用的 `record stop --design` 事后补写设计**！
+   - 标准单条闭环：`autoskill record start <项目> --plan <TC-编号>` → `autoskill browser ...` 执行操作（唯一字段填 `{{random}}`/`{{timestamp}}`）→ 用顶层 `autoskill check ...` 做真实业务持久化断言（刷新/查列表/核对库存金额状态；**发现真实产品缺陷时严禁修改断言迎合错误结果，必须保留正确业务断言如实暴露失败/缺陷**）→ `autoskill record stop --title <标题> --wait` 冷启动回放验真入库。
+   - 显式 JSON 提交：`autoskill case submit <项目> --plan <TC-编号> --file - --wait` 同样必须绑定已冻结编号并传稳定定位（`target` 禁写 `@eN`）的 `actions`/`assertions`。捕获的接口候选按需验真入库；命令参数与录制语法细则查 [CLI 命令速查](references/commands.md) 与 [UI 录制与自动化](references/browser-recording.md)。
+5. **批量复核与正式报告交付**：执行 `autoskill plan coverage <项目>`、`autoskill plan show <项目> --strict` 核对覆盖缺口，运行 `autoskill run <项目> --headless` 批量复核，最后执行 `autoskill report <项目> --full`（仅遇真实外部阻塞才加 `--allow-partial` 并如实披露受阻/未完成范围）及按需 `autoskill knowledge write <项目> <路径> --file -`，交付 **14 列正式 Excel、覆盖率报告与缺陷清单** 至 `autoSkill交付/`。

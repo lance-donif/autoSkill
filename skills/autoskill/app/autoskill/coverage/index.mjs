@@ -1,9 +1,18 @@
 // Barrel export and top-level orchestrator for the P0 Coverage Matrix & 8-Metric Coverage Engine.
 
-import { collectEvidence, evaluateAssertionVerification, evaluateReplayEvidence, isExecutedStatus, normalizeExecutionStatus } from './evidence.mjs';
+import {
+  buildStructuredEvidence,
+  collectEvidence,
+  evaluateAssertionVerification,
+  evaluateReplayEvidence,
+  isExecutedStatus,
+  isStaleCaseEvidence,
+  normalizeExecutionStatus,
+  toCanonicalExecutionLabel,
+} from './evidence.mjs';
 import { classifyGaps, GAP_CATEGORIES, GAP_PRIORITIES } from './gaps.mjs';
 import { evaluateCompletionCoverageGate, evaluateDesignCoverageGate } from './gate.mjs';
-import { buildCoverageMatrix } from './matrix.mjs';
+import { buildCoverageMatrix, EIGHT_METRIC_DEFS, EIGHT_METRIC_KEYS } from './matrix.mjs';
 import {
   deriveBoundaryObligations,
   deriveEquivalenceObligations,
@@ -59,9 +68,28 @@ export function evaluateCoverageEngine({
     thresholds: completionThresholds,
   });
 
+  const summary = {
+    metrics: matrixResult.metrics,
+    metric_details: matrixResult.metric_details,
+    pass_rate: matrixResult.pass_rate?.rate ?? null,
+    passed_count: evidence.buckets.passed.length,
+    failed_count: evidence.buckets.failed.length,
+    executed_count: evidence.buckets.executed.length,
+    not_run_count: evidence.buckets.not_run.length,
+    blocked_count: matrixResult.blocked.count,
+    unverified_count: matrixResult.unverified.count,
+    unknown_scope_count: matrixResult.unknown_scope.count,
+    excluded_count: matrixResult.excluded.count,
+    evidence_complete_count: evidence.buckets.evidence_complete.length,
+    stale_evidence_count: evidence.buckets.stale_evidence.length,
+    cases_total: evidence.cases.filter((c) => !c.out_of_scope).length,
+    cases_evidence: evidence.structured,
+  };
+
   return {
     obligations,
     evidence,
+    summary,
     matrix: matrixResult.matrix,
     metrics: matrixResult.metrics,
     metric_details: matrixResult.metric_details,
@@ -69,6 +97,7 @@ export function evaluateCoverageEngine({
     blocked: matrixResult.blocked,
     unverified: matrixResult.unverified,
     unknown_scope: matrixResult.unknown_scope,
+    excluded: matrixResult.excluded,
     gaps,
     gates: {
       design: designGate,
@@ -79,6 +108,7 @@ export function evaluateCoverageEngine({
 
 export {
   buildCoverageMatrix,
+  buildStructuredEvidence,
   classifyGaps,
   collectEvidence,
   deriveBoundaryObligations,
@@ -88,6 +118,8 @@ export {
   deriveRequirementObligations,
   deriveScenarioObligations,
   deriveUnknownConstraints,
+  EIGHT_METRIC_DEFS,
+  EIGHT_METRIC_KEYS,
   evaluateAssertionVerification,
   evaluateCompletionCoverageGate,
   evaluateDesignCoverageGate,
@@ -96,7 +128,9 @@ export {
   GAP_CATEGORIES,
   GAP_PRIORITIES,
   isExecutedStatus,
+  isStaleCaseEvidence,
   isValidOutOfScopeReason,
   normalizeExecutionStatus,
   normalizeOutOfScopeList,
+  toCanonicalExecutionLabel,
 };

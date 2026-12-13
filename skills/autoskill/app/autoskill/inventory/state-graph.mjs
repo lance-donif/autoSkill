@@ -1,32 +1,64 @@
-// Record and query page, modal, and tab state transitions in SQLite.
+// Record and query page, modal, tab, and business-state transitions in SQLite.
 import { createHash } from 'node:crypto';
 import { init, now, rows, withConnection } from '../database.mjs';
 import { workspace } from '../paths.mjs';
+import { parseInventoryJson } from './catalog.mjs';
+import { InventoryError } from './constraints.mjs';
 import { canonicalizePageId, normalizeRoutePattern } from './deduplicate.mjs';
 
-function parseJson(raw, fallback) {
-  if (typeof raw !== 'string' || !raw.trim()) return fallback;
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return fallback;
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function requireProjectId(projectId) {
+  const clean = String(projectId || '').trim();
+  if (!clean) {
+    throw new InventoryError('INVALID_PROJECT_ID', 'projectId is required');
   }
+  return clean;
 }
 
 function hydrateTransition(row) {
   if (!row) return null;
   const out = {
     ...row,
-    condition: parseJson(row.condition_json, {}),
+    condition: parseInventoryJson(row.condition_json, {}, `transition:${row.transition_id}:condition`),
   };
   Reflect.deleteProperty(out, 'condition_json');
   return out;
 }
 
-function resolvePageId(pageId, rawUrl, moduleName = '') {
+function hydratePageNode(row) {
+  const metadata = parseInventoryJson(row.metadata, {}, `page:${row.page_id}:metadata`);
+  return {
+    page_id: row.page_id,
+    route_pattern: row.route_pattern,
+    sample_url: row.sample_url,
+    title: row.title,
+    module: row.module,
+    status: row.status,
+    state_kind: metadata.state_kind || 'page',
+    active_tab: metadata.active_tab || '',
+    business_state: metadata.business_state || '',
+    dialog_label: metadata.dialog_label || '',
+    metadata,
+  };
+}
+
+function resolvePageId(pageId, rawUrl, moduleName = '', stateContext = null) {
   if (pageId) return String(pageId).trim();
-  if (rawUrl) return canonicalizePageId(normalizeRoutePattern(rawUrl), moduleName);
+  if (rawUrl) return canonicalizePageId(normalizeRoutePattern(rawUrl), moduleName, stateContext);
   return '';
+}
+
+function extractTransitionState(transition, prefix) {
+  const rawState = transition[`${prefix}_state`];
+  if (isPlainObject(rawState)) return rawState;
+  return {
+    activeTab: transition[`${prefix}_tab`],
+    businessState: transition[`${prefix}_business_state`] ?? rawState,
+    dialog: transition[`${prefix}_dialog`],
+  };
 }
 
 function canonicalTransitionId(fromPageId, toPageId, triggerControlId, action, label) {
@@ -35,21 +67,25 @@ function canonicalTransitionId(fromPageId, toPageId, triggerControlId, action, l
 }
 
 export function recordTransition(projectId, transition = {}, opts = {}) {
-  const cleanProjectId = String(projectId || '').trim();
-  if (!cleanProjectId) throw new Error('projectId is required');
-  const fromPageId = resolvePageId(transition.from_page_id, transition.from_url, opts.module);
-  const toPageId = resolvePageId(transition.to_page_id, transition.to_url, opts.module);
+  const cleanProjectId = requireProjectId(projectId);
+  if (!isPlainObject(transition)) {
+    throw new InventoryError('INVALID_TRANSITION_RECORD', 'transition must be a plain object');
+  }
+  const fromState = extractTransitionState(transition, 'from');
+  const toState = extractTransitionState(transition, 'to');
+  const fromPageId = resolvePageId(transition.from_page_id ?? transition.from, transition.from_url, opts.module, fromState);
+  const toPageId = resolvePageId(transition.to_page_id ?? transition.to, transition.to_url, opts.module, toState);
   if (!fromPageId || !toPageId) {
-    throw new Error('from_page_id/from_url and to_page_id/to_url are required');
+    throw new InventoryError('INVALID_TRANSITION_ENDPOINTS', 'from_page_id/from_url and to_page_id/to_url are required');
   }
 
   const root = opts.root || workspace();
   init(root);
   const stamp = opts.timestamp || now();
   const triggerControlId = String(transition.trigger_control_id || '').trim();
-  const action = String(transition.action || 'click').trim().toLowerCase();
+  const action = String(transition.action || transition.event || 'click').trim().toLowerCase();
   const label = String(transition.label || '').trim();
-  const condition = transition.condition && typeof transition.condition === 'object' ? transition.condition : {};
+  const condition = isPlainObject(transition.condition) ? transition.condition : {};
   const transitionId = transition.transition_id || canonicalTransitionId(
     fromPageId,
     toPageId,
@@ -87,17 +123,30 @@ export function recordTransition(projectId, transition = {}, opts = {}) {
   }, { root });
 }
 
+function makeInferredNode(pageId) {
+  return {
+    page_id: pageId,
+    route_pattern: '',
+    title: '',
+    module: '',
+    status: 'inferred',
+    state_kind: 'inferred',
+    metadata: {},
+  };
+}
+
 export function getStateGraph(projectId, opts = {}) {
+  const cleanProjectId = requireProjectId(projectId);
   const root = opts.root || workspace();
   init(root);
   const pageRows = rows(
-    'SELECT page_id, route_pattern, sample_url, title, module, status FROM inventory_pages WHERE project_id = ? ORDER BY page_id ASC',
-    [projectId],
+    'SELECT page_id, route_pattern, sample_url, title, module, status, metadata FROM inventory_pages WHERE project_id = ? ORDER BY page_id ASC',
+    [cleanProjectId],
     root,
-  );
+  ).map(hydratePageNode);
 
   const clauses = ['project_id = ?'];
-  const args = [projectId];
+  const args = [cleanProjectId];
   if (opts.fromPageId) {
     clauses.push('from_page_id = ?');
     args.push(opts.fromPageId);
@@ -114,26 +163,20 @@ export function getStateGraph(projectId, opts = {}) {
 
   const nodeMap = new Map();
   for (const page of pageRows) nodeMap.set(page.page_id, page);
-  for (const edge of edges) {
-    if (!nodeMap.has(edge.from_page_id)) {
-      nodeMap.set(edge.from_page_id, { page_id: edge.from_page_id, route_pattern: '', title: '', module: '', status: 'inferred' });
-    }
-    if (!nodeMap.has(edge.to_page_id)) {
-      nodeMap.set(edge.to_page_id, { page_id: edge.to_page_id, route_pattern: '', title: '', module: '', status: 'inferred' });
-    }
-  }
-
   const adjacency = {};
   for (const edge of edges) {
+    if (!nodeMap.has(edge.from_page_id)) nodeMap.set(edge.from_page_id, makeInferredNode(edge.from_page_id));
+    if (!nodeMap.has(edge.to_page_id)) nodeMap.set(edge.to_page_id, makeInferredNode(edge.to_page_id));
     if (!adjacency[edge.from_page_id]) adjacency[edge.from_page_id] = [];
     adjacency[edge.from_page_id].push(edge);
   }
 
   const nodes = [...nodeMap.values()];
   return {
-    project_id: projectId,
+    project_id: cleanProjectId,
     nodes,
     edges,
+    transitions: edges,
     adjacency,
     summary: {
       node_count: nodes.length,

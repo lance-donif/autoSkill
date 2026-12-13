@@ -35,6 +35,10 @@ import * as secrets from './secrets.mjs';
 import * as taskContext from './task-context.mjs';
 import * as taskReports from './task-reports.mjs';
 import * as taskState from './task-state.mjs';
+import {
+  assertFormalRecordingStop,
+  assertNoPostHocDesign,
+} from './testing/index.mjs';
 
 export { parser } from './cli-arguments.mjs';
 export { runner };
@@ -377,6 +381,15 @@ export async function settleRuns(target, waitSeconds, { assignAll = false, ensur
   for (const [idx, runId] of target.run_ids.entries()) {
     const [run, oneTimeout] = await waitForRun(runId, deadlineMs);
     timedOut = timedOut || oneTimeout;
+    if (!oneTimeout && run && database.FINISHED.includes(run.status)) {
+      try {
+        for (const [, , folder] of candidatePublication.designBindings(run)) {
+          if (folder) plan.sync({ quiet: true, folder: String(folder), runId: run.id });
+        }
+      } catch {
+        // Worker sync handles non-plan runs; ignore unmapped folders.
+      }
+    }
     const pubRun = await runner.publicRun(run);
     if (ensureReport && idx === lastIndex) {
       try {
@@ -1004,6 +1017,25 @@ async function dispatchRecording(args) {
       }), 0];
     }
     if (action === 'stop') {
+      if (args.design !== undefined && args.design !== null) {
+        try {
+          assertNoPostHocDesign(args.design);
+        } catch (err) {
+          throw new session.RecordError(err.message, { code: err.code || 'POST_HOC_DESIGN_FORBIDDEN' });
+        }
+      }
+      const curRec = session.current(false);
+      if (curRec && !curRec.as_login && !curRec.explore && Array.isArray(curRec.steps) && curRec.steps.some((s) => s?.assertion)) {
+        try {
+          assertFormalRecordingStop({
+            rec: curRec,
+            startBoundCase: curRec.plan_case_id || curRec.planned_case || null,
+            planCase: args.plan ?? null,
+          });
+        } catch (err) {
+          throw new session.RecordError(err.message, { code: err.code || 'DESIGN_GATE_FAILED' });
+        }
+      }
       const summary = await session.stop(args.title, {
         design: args.design,
         module: args.module || '',

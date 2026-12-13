@@ -1,17 +1,9 @@
 // Deterministic decision table expansion generator.
-// Expands multi-condition business rules into deterministic combinations and prunes impossible rules.
+// Expands multi-condition business rules into canonical order-independent combinations and prunes impossible rules.
 
-import { normalizeFeatureId } from './boundary.mjs';
+import { cleanText, isRecord, normalizeFeatureId } from './boundary.mjs';
 
 const DEFAULT_MAX_COMBINATIONS = 64;
-
-function isRecord(value) {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
-function cleanText(value) {
-  return String(value ?? '').replace(/\s+/g, ' ').trim();
-}
 
 function matchesPartial(combo, matcher) {
   if (typeof matcher === 'function') return Boolean(matcher(combo));
@@ -60,9 +52,18 @@ function resolveRuleAction(combo, rules, defaultAction, defaultOutcome) {
 }
 
 function formatComboKey(combo) {
-  return Object.entries(combo)
-    .map(([k, v]) => `${k}=${String(v)}`)
+  return Object.keys(combo)
+    .sort((a, b) => a.localeCompare(b))
+    .map((k) => `${k}=${String(combo[k])}`)
     .join('&');
+}
+
+function normalizeConditions(rawConditions) {
+  if (!Array.isArray(rawConditions)) return [];
+  return rawConditions
+    .filter((c) => isRecord(c) && cleanText(c.name) && Array.isArray(c.values) && c.values.length > 0)
+    .map((c) => ({ name: cleanText(c.name), values: c.values }))
+    .sort((a, b) => a.name.localeCompare(b.name));
 }
 
 export function generateDecisionTableScenarios(ruleSpec = {}, options = {}) {
@@ -70,11 +71,7 @@ export function generateDecisionTableScenarios(ruleSpec = {}, options = {}) {
     return { scenarios: [], pruned_rules: [], table: [] };
   }
 
-  const rawConditions = Array.isArray(ruleSpec.conditions) ? ruleSpec.conditions : [];
-  const conditions = rawConditions
-    .filter((c) => isRecord(c) && cleanText(c.name) && Array.isArray(c.values) && c.values.length > 0)
-    .map((c) => ({ name: cleanText(c.name), values: c.values }));
-
+  const conditions = normalizeConditions(ruleSpec.conditions);
   if (conditions.length === 0) {
     return { scenarios: [], pruned_rules: [], table: [] };
   }

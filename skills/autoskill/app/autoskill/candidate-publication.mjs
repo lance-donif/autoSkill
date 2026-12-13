@@ -12,8 +12,312 @@ import * as projects from './projects.mjs';
 import { elapsedMs, info as logInfo } from './runtime-log.mjs';
 import { hasBusinessActions, hasValidAssertions } from './testing/index.mjs';
 
+export const STABILITY_GRADES = Object.freeze({
+  DRAFT: 'Draft',
+  RECORDED: 'Recorded',
+  VERIFIED: 'Verified',
+  STABLE: 'Stable',
+  FLAKY: 'Flaky',
+  BROKEN: 'Broken',
+  BLOCKED: 'Blocked',
+});
+
+export const ADMISSION_TYPES = Object.freeze({
+  READONLY: 'readonly',
+  CORE: 'core',
+  CI_BLOCKING: 'ci_blocking',
+  SIDE_EFFECT: 'side_effect',
+});
+
+export const VALID_STABILITY_TRANSITIONS = Object.freeze({
+  Draft: Object.freeze(['Draft', 'Recorded', 'Broken', 'Blocked']),
+  Recorded: Object.freeze(['Recorded', 'Verified', 'Stable', 'Flaky', 'Broken', 'Blocked']),
+  Verified: Object.freeze(['Verified', 'Stable', 'Flaky', 'Broken', 'Blocked']),
+  Stable: Object.freeze(['Stable', 'Flaky', 'Broken', 'Blocked']),
+  Flaky: Object.freeze(['Recorded', 'Verified', 'Stable', 'Flaky', 'Broken', 'Blocked']),
+  Broken: Object.freeze(['Draft', 'Recorded', 'Verified', 'Broken', 'Blocked']),
+  Blocked: Object.freeze(['Recorded', 'Verified', 'Stable', 'Flaky', 'Broken', 'Blocked']),
+});
+
+const ADMISSION_TOKEN_MAP = Object.freeze({
+  readonly: ADMISSION_TYPES.READONLY,
+  read_only: ADMISSION_TYPES.READONLY,
+  'read-only': ADMISSION_TYPES.READONLY,
+  core: ADMISSION_TYPES.CORE,
+  p0: ADMISSION_TYPES.CORE,
+  ci_blocking: ADMISSION_TYPES.CI_BLOCKING,
+  'ci-blocking': ADMISSION_TYPES.CI_BLOCKING,
+  gate: ADMISSION_TYPES.CI_BLOCKING,
+  side_effect: ADMISSION_TYPES.SIDE_EFFECT,
+  'side-effect': ADMISSION_TYPES.SIDE_EFFECT,
+  mutating: ADMISSION_TYPES.SIDE_EFFECT,
+});
+
+const ADMISSION_DEFAULTS = Object.freeze({
+  [ADMISSION_TYPES.READONLY]: [1, STABILITY_GRADES.VERIFIED],
+  [ADMISSION_TYPES.CORE]: [3, STABILITY_GRADES.VERIFIED],
+  [ADMISSION_TYPES.CI_BLOCKING]: [5, STABILITY_GRADES.STABLE],
+});
+
 const completionBackoff = new Map();
 const rootFolder = (rootDir = workspace()) => join(localPath(rootDir), 'case-candidates');
+const stabilityFile = (projectId, rootDir = workspace()) => (
+  join(localPath(rootDir), 'case-stability', `${String(projectId).replace(/[^A-Za-z0-9._-]/g, '_')}.json`)
+);
+
+export function canTransitionStability(fromGrade, toGrade) {
+  const allowed = VALID_STABILITY_TRANSITIONS[fromGrade];
+  return Array.isArray(allowed) && allowed.includes(toGrade);
+}
+
+export function transitionStabilityGrade(fromGrade, toGrade) {
+  if (!canTransitionStability(fromGrade, toGrade)) {
+    throw new Error(`非法的用例稳定性状态迁移：${String(fromGrade)} -> ${String(toGrade)}`);
+  }
+  return toGrade;
+}
+
+export function formatStabilityRatio(passed, total) {
+  if (!Number.isInteger(total) || total <= 0) return '0/0 = 0%';
+  const pct = Number(((passed / total) * 100).toFixed(2));
+  return `${passed}/${total} = ${pct}%`;
+}
+
+function collectAdmissionHints(caseObj, explicitType) {
+  const ext = caseObj?.extensions ?? {};
+  const stab = isRecord(ext.stability) ? ext.stability : {};
+  const tags = Array.isArray(caseObj?.tags) ? caseObj.tags : [];
+  return [
+    explicitType,
+    stab.type,
+    stab.admission_type,
+    ext.admission_type,
+    caseObj?.admission_type,
+    caseObj?.case_type,
+    ext.category,
+    ...tags,
+  ];
+}
+
+export function classifyAdmissionType(caseObj, explicitType = null) {
+  for (const raw of collectAdmissionHints(caseObj, explicitType)) {
+    const token = String(raw ?? '').trim().toLowerCase();
+    if (token && Object.hasOwn(ADMISSION_TOKEN_MAP, token)) {
+      return ADMISSION_TOKEN_MAP[token];
+    }
+  }
+  const ext = caseObj?.extensions ?? {};
+  if (ext.side_effect === true || ext.mutating === true || ext.stability?.mutating === true || caseObj?.mutating === true) {
+    return ADMISSION_TYPES.SIDE_EFFECT;
+  }
+  if (['delete', 'payment', 'refund'].includes(String(caseObj?.risk ?? '').toLowerCase())) {
+    return ADMISSION_TYPES.SIDE_EFFECT;
+  }
+  if (String(caseObj?.priority ?? '').trim().toUpperCase() === 'P0') {
+    return ADMISSION_TYPES.CORE;
+  }
+  return ADMISSION_TYPES.READONLY;
+}
+
+function isIsolatedResettable(caseObj, options = {}) {
+  const flag = Boolean(
+    options.isolatedResettable
+    ?? options.isolated_resettable
+    ?? caseObj?.extensions?.stability?.isolated_resettable
+    ?? caseObj?.extensions?.execution?.isolated_resettable
+    ?? caseObj?.extensions?.isolated_resettable
+    ?? caseObj?.isolated_resettable,
+  );
+  const hook = options.resetHook ?? options.reset_hook ?? null;
+  return flag && typeof hook === 'function';
+}
+
+function resolveSideEffectPolicy(caseObj, options, requested, hasExplicitReps) {
+  const resettable = isIsolatedResettable(caseObj, options);
+  if (!resettable) {
+    if (hasExplicitReps && requested > 1) {
+      throw new Error('有副作用写用例未声明可重置隔离环境（isolated_resettable + resetHook），禁止重复验证产生脏数据');
+    }
+    return {
+      type: ADMISSION_TYPES.SIDE_EFFECT,
+      required_repetitions: 1,
+      target_grade: STABILITY_GRADES.VERIFIED,
+      isolated_resettable: false,
+      dirty_repetition_blocked: true,
+    };
+  }
+  const reps = hasExplicitReps ? requested : 3;
+  return {
+    type: ADMISSION_TYPES.SIDE_EFFECT,
+    required_repetitions: reps,
+    target_grade: reps >= 5 ? STABILITY_GRADES.STABLE : STABILITY_GRADES.VERIFIED,
+    isolated_resettable: true,
+    dirty_repetition_blocked: false,
+  };
+}
+
+function resolveNonMutatingTargetGrade(type, reps, defaultTarget) {
+  if (reps >= 20) return STABILITY_GRADES.STABLE;
+  if (type === ADMISSION_TYPES.CI_BLOCKING && reps >= 5) return STABILITY_GRADES.STABLE;
+  return defaultTarget;
+}
+
+export function resolveAdmissionPolicy(caseObj, options = {}) {
+  const type = classifyAdmissionType(caseObj, options.admissionType ?? options.admission_type ?? null);
+  const requested = options.repetitions ?? null;
+  const hasExplicitReps = Number.isInteger(requested) && requested >= 1;
+  if (type === ADMISSION_TYPES.SIDE_EFFECT) {
+    return resolveSideEffectPolicy(caseObj, options, requested, hasExplicitReps);
+  }
+  const [defaultReps, defaultTarget] = ADMISSION_DEFAULTS[type] ?? [1, STABILITY_GRADES.VERIFIED];
+  const reps = hasExplicitReps ? requested : defaultReps;
+  return {
+    type,
+    required_repetitions: reps,
+    target_grade: resolveNonMutatingTargetGrade(type, reps, defaultTarget),
+    isolated_resettable: false,
+    dirty_repetition_blocked: false,
+  };
+}
+
+function readStabilityLedger(projectId, root = workspace()) {
+  const file = stabilityFile(projectId, root);
+  if (!isFile(file)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    return isRecord(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function getCaseStability(projectId, caseId, { root = workspace() } = {}) {
+  const ledger = readStabilityLedger(projectId, root);
+  return ledger[caseId] ? structuredClone(ledger[caseId]) : null;
+}
+
+export function recordCaseStability(projectId, caseId, entry, { root = workspace() } = {}) {
+  return withProjectLock(projectId, () => {
+    const ledger = readStabilityLedger(projectId, root);
+    const prev = ledger[caseId] ?? null;
+    const fromGrade = prev?.grade ?? null;
+    const nextGrade = entry.grade;
+    if (fromGrade && !canTransitionStability(fromGrade, nextGrade)) {
+      throw new Error(`非法的用例稳定性状态迁移 (${caseId})：${fromGrade} -> ${nextGrade}`);
+    }
+    const stamp = now();
+    const history = Array.isArray(prev?.history) ? [...prev.history] : [];
+    history.push({
+      from: fromGrade,
+      to: nextGrade,
+      at: stamp,
+      total: entry.total ?? 0,
+      passed: entry.passed ?? 0,
+      failed: entry.failed ?? 0,
+      blocked: entry.blocked ?? 0,
+      stability_ratio: entry.stability_ratio ?? formatStabilityRatio(entry.passed ?? 0, entry.total ?? 0),
+    });
+    const saved = {
+      case_id: caseId,
+      project_id: projectId,
+      ...entry,
+      previous_grade: fromGrade,
+      updated_at: stamp,
+      history,
+    };
+    ledger[caseId] = saved;
+    executionInputs.writeJson(stabilityFile(projectId, root), ledger);
+    return structuredClone(saved);
+  }, root);
+}
+
+export function registerDraftCase(projectId, caseId, { admissionType = null, root = workspace() } = {}) {
+  return recordCaseStability(projectId, caseId, {
+    grade: STABILITY_GRADES.DRAFT,
+    admission_type: admissionType ?? ADMISSION_TYPES.READONLY,
+    total: 0,
+    passed: 0,
+    failed: 0,
+    blocked: 0,
+    pass_rate: 0,
+    stability_ratio: '0/0 = 0%',
+    intermittent_failure: false,
+    first_failure_index: null,
+  }, { root });
+}
+
+function classifySingleOutcome(item) {
+  if (!item) return 'blocked';
+  const status = String(item.status ?? '').trim().toLowerCase();
+  const biz = String(item.business_status ?? item.detail?.business_status ?? '').trim().toLowerCase();
+  if (status === 'fail' || status === 'failed' || biz === 'fail') return 'fail';
+  if (status === 'pass' && (biz === '' || biz === 'pass')) return 'pass';
+  return 'blocked';
+}
+
+function abnormalEvaluatedGrade({ total, passed, failed, blocked, recordingFailed }) {
+  const effectiveFailed = failed + (recordingFailed ? 1 : 0);
+  if (passed > 0 && effectiveFailed > 0) return STABILITY_GRADES.FLAKY;
+  if (passed === 0 && effectiveFailed > 0) return STABILITY_GRADES.BROKEN;
+  if (blocked > 0 && total > 0) return STABILITY_GRADES.BLOCKED;
+  return null;
+}
+
+function decideEvaluatedGrade(state) {
+  if (!state.validDesign) return state.total > 0 ? STABILITY_GRADES.BROKEN : STABILITY_GRADES.DRAFT;
+  const abnormal = abnormalEvaluatedGrade(state);
+  if (abnormal) return abnormal;
+  if (state.passed === state.total && state.total >= state.requiredRuns) {
+    return state.total >= 20 ? STABILITY_GRADES.STABLE : state.targetGrade;
+  }
+  return state.previousGrade || STABILITY_GRADES.RECORDED;
+}
+
+export function evaluateStabilityRuns(caseObj, outcomes = [], {
+  requiredRuns = 1,
+  targetGrade = STABILITY_GRADES.VERIFIED,
+  previousGrade = STABILITY_GRADES.RECORDED,
+  checkRecordingFailure = false,
+} = {}) {
+  const validDesign = hasBusinessActions(caseObj) && hasValidAssertions(caseObj);
+  const recordingFailed = checkRecordingFailure && caseObj?.extensions?.recording_result?.status === 'Fail';
+  let passed = 0;
+  let failed = 0;
+  let blocked = 0;
+  let firstFailureIndex = recordingFailed ? 0 : null;
+
+  for (let i = 0; i < outcomes.length; i += 1) {
+    const kind = classifySingleOutcome(outcomes[i]);
+    if (kind === 'pass') {
+      passed += 1;
+    } else if (kind === 'fail') {
+      failed += 1;
+      if (firstFailureIndex === null) firstFailureIndex = i + 1;
+    } else {
+      blocked += 1;
+    }
+  }
+
+  const total = outcomes.length;
+  const grade = decideEvaluatedGrade({
+    validDesign, total, passed, failed, blocked, recordingFailed, requiredRuns, targetGrade, previousGrade,
+  });
+  const passRate = total > 0 ? Number((passed / total).toFixed(4)) : 0;
+
+  return {
+    case_id: caseObj?.id ?? '',
+    previous_grade: previousGrade,
+    grade,
+    total,
+    passed,
+    failed,
+    blocked,
+    pass_rate: passRate,
+    stability_ratio: formatStabilityRatio(passed, total),
+    intermittent_failure: grade === STABILITY_GRADES.FLAKY,
+    first_failure_index: firstFailureIndex,
+  };
+}
 
 function candidateFile(candidateId, rootDir = workspace()) {
   if (typeof candidateId !== 'string' || !/^candidate-[a-f0-9]{32}$/.test(candidateId)) throw new Error('候选任务标识无效');
@@ -66,6 +370,28 @@ export function unresolvedCredentials(rootDir = workspace()) {
   return names;
 }
 
+function initializeStagedCaseStability(projectId, cases, root) {
+  for (const c of cases) {
+    const valid = hasBusinessActions(c) && hasValidAssertions(c);
+    const prev = getCaseStability(projectId, c.id, { root });
+    const targetGrade = valid ? STABILITY_GRADES.RECORDED : STABILITY_GRADES.DRAFT;
+    if (!prev || canTransitionStability(prev.grade, targetGrade)) {
+      recordCaseStability(projectId, c.id, {
+        grade: targetGrade,
+        admission_type: classifyAdmissionType(c),
+        total: 0,
+        passed: 0,
+        failed: 0,
+        blocked: 0,
+        pass_rate: 0,
+        stability_ratio: '0/0 = 0%',
+        intermittent_failure: false,
+        first_failure_index: null,
+      }, { root });
+    }
+  }
+}
+
 export function stage(projectId, cases, auth, source, { candidateId = null, candidate_id = null, root = workspace() } = {}) {
   const taskId = (candidateId ?? candidate_id) || identity(projectId, source);
   return withProjectLock(projectId, () => {
@@ -92,6 +418,7 @@ export function stage(projectId, cases, auth, source, { candidateId = null, cand
       source: structuredClone(source), batches: [], expected_hashes: expectedHashes,
     };
     executionInputs.writeJson(file, task);
+    initializeStagedCaseStability(projectId, cases, root);
     logInfo('task', 'candidate.stage', { project_id: projectId, meta: { candidate_id: taskId, cases: cases.length } });
     return task;
   }, root);
@@ -112,96 +439,152 @@ function fallbackCaseOutcome(row, detail, evidenceValid) {
   return String(row.status || 'unverified').toLowerCase();
 }
 
+function validateCaseDesignMetadata(c) {
+  if (!hasBusinessActions(c)) return '用例缺少可执行业务步骤，不能发布';
+  if (!hasValidAssertions(c)) return '用例缺少有效业务断言，不能发布';
+  if (c.kind === 'ui' && c.extensions?.verification === 'unverified') return '录制缺少业务断言，不能发布';
+  if (c.extensions?.design_binding?.verified === false) return '候选设计绑定未通过验证，不能发布';
+  if (c.extensions?.oracle?.source === 'observation' || c.extensions?.functional_design?.state === 'unmapped') {
+    return '候选缺少已关联的独立业务预期';
+  }
+  return '';
+}
+
 function rowQualification(c, run, row, { coldApi, taskStateMod = null, root = workspace() }) {
   const detail = typeof row.detail === 'string' ? JSON.parse(row.detail) : (row.detail ?? {});
   if (row.status === 'Fail' || detail.business_status === 'Fail' || detail.performance_status === 'Fail') {
-    return [false, row.reason || '失败用例禁止发布到用例库', ''];
+    return [false, row.reason || '失败用例禁止发布到用例库', '', 'fail'];
   }
-  if (!hasBusinessActions(c)) {
-    return [false, '用例缺少可执行业务步骤，不能发布', ''];
-  }
-  if (!hasValidAssertions(c)) {
-    return [false, '用例缺少有效业务断言，不能发布', ''];
-  }
+  const designErr = validateCaseDesignMetadata(c);
+  if (designErr) return [false, designErr, '', 'fail'];
   const evidenceValid = executionInputs.resultEvidence(run, row, c, { root });
-  if (!evidenceValid) return [false, '实际执行证据缺失或与候选版本不一致', ''];
-  const outcome = taskStateMod?.caseOutcome ? taskStateMod.caseOutcome(row, detail, { evidenceValid }) : fallbackCaseOutcome(row, detail, evidenceValid);
-  if (outcome !== 'pass') return [false, row.reason || '用例没有通过', ''];
-  if (c.kind === 'ui' && c.extensions?.verification === 'unverified') {
-    return [false, '录制缺少业务断言，不能发布', ''];
-  }
-  if (c.extensions?.design_binding?.verified === false) {
-    return [false, '候选设计绑定未通过验证，不能发布', ''];
-  }
-  if (c.extensions?.oracle?.source === 'observation' || c.extensions?.functional_design?.state === 'unmapped') {
-    return [false, '候选缺少已关联的独立业务预期', ''];
-  }
-  if (attemptFailed(detail, root)) return [false, '本批已有业务或性能失败，后续重试不能覆盖原失败', ''];
+  if (!evidenceValid) return [false, '实际执行证据缺失或与候选版本不一致', '', 'blocked'];
+  const outcome = taskStateMod?.caseOutcome
+    ? taskStateMod.caseOutcome(row, detail, { evidenceValid })
+    : fallbackCaseOutcome(row, detail, evidenceValid);
+  if (outcome !== 'pass') return [false, row.reason || '用例没有通过', '', outcome === 'fail' ? 'fail' : 'blocked'];
+  if (attemptFailed(detail, root)) return [false, '本批已有业务或性能失败，后续重试不能覆盖原失败', '', 'fail'];
   const manifest = executionInputs.load(run, { root });
   if (coldApi && c.kind === 'api' && !manifest.api_only) {
-    return [false, '尚无独立 HTTP 冷启动证据；请对这些接口候选执行 --api-only', ''];
+    return [false, '尚无独立 HTTP 冷启动证据；请对这些接口候选执行 --api-only', '', 'blocked'];
   }
-  return [true, '', manifest.scope_hashes[c.id]];
+  return [true, '', manifest.scope_hashes[c.id], 'pass'];
 }
 
-function caseQualification(c, runs, repetitions, recordingObservations, coldApi, { taskStateMod = null, root = workspace() }) {
-  if (!hasBusinessActions(c)) {
-    return '用例缺少可执行业务步骤，不能发布';
+function inspectNonApiColdRows(rows, root) {
+  for (const row of rows) {
+    const detail = JSON.parse(row.detail);
+    if (detail.business_status === 'Fail' || detail.performance_status === 'Fail' || attemptFailed(detail, root)) {
+      return { outcomes: [{ status: 'Fail' }], firstError: row.reason || '本批已有失败结果，不能被后续冷启动通过覆盖' };
+    }
   }
-  if (!hasValidAssertions(c)) {
-    return '用例缺少有效业务断言，不能发布';
+  return { skipped: true };
+}
+
+function evaluateQualifiedRows(c, run, rows, options) {
+  const outcomes = [];
+  const scopes = [];
+  let firstError = '';
+  for (const row of rows) {
+    const [ok, reason, scope, kind] = rowQualification(c, run, row, options);
+    outcomes.push({ status: ok ? 'Pass' : (kind === 'fail' ? 'Fail' : 'Blocked') });
+    if (ok) scopes.push(scope);
+    else if (!firstError) firstError = reason;
   }
+  return { outcomes, scopes, firstError };
+}
+
+function inspectRunRowsForCase(c, run, { coldApi, taskStateMod, root }) {
+  const manifest = executionInputs.load(run, { root });
+  const executed = new Set(executionInputs.buildPlan(manifest.selected, manifest.cases).map(([id]) => id));
+  const rows = queryRows('SELECT * FROM results WHERE run_id = ? AND case_id = ? ORDER BY id', [run.id, c.id], root);
+  if (!executed.has(c.id) && !rows.length) return { skipped: true };
+  if (!FINISHED.includes(run.status)) return { pendingReason: '等待本批全部执行完成' };
+  if (run.status === 'Cancelled') return { pendingReason: '本批执行已取消，保留已执行结果但不发布候选' };
+  if (!rows.length) {
+    const detail = String(run.reason || '').trim();
+    const reason = detail ? `本批冷启运行被阻塞（${detail}），未产出该用例的执行结果` : '本批缺少这条用例的实际执行结果';
+    return { outcomes: [{ status: 'Blocked' }], firstError: reason };
+  }
+  if (coldApi && c.kind === 'api' && !manifest.api_only) {
+    return inspectNonApiColdRows(rows, root);
+  }
+  return evaluateQualifiedRows(c, run, rows, { coldApi, taskStateMod, root });
+}
+
+function qualificationFailureMessage(c, report, repetitions, recordingObservations, coldApi, firstError, scopeCount) {
   if (recordingObservations && c.extensions?.recording_result?.status === 'Fail') {
     return '本批录制已观察到业务失败，后续通过不能覆盖原失败';
   }
-  let passed = 0;
-  const scopes = new Set();
-  for (const run of runs) {
-    const manifest = executionInputs.load(run, { root });
-    const executed = new Set(executionInputs.buildPlan(manifest.selected, manifest.cases).map(([id]) => id));
-    const rows = queryRows('SELECT * FROM results WHERE run_id = ? AND case_id = ? ORDER BY id', [run.id, c.id], root);
-    if (!executed.has(c.id) && !rows.length) continue;
-    if (!FINISHED.includes(run.status)) return '等待本批全部执行完成';
-    if (run.status === 'Cancelled') return '本批执行已取消，保留已执行结果但不发布候选';
-    if (!rows.length) {
-      const detail = String(run.reason || '').trim();
-      return detail
-        ? `本批冷启运行被阻塞（${detail}），未产出该用例的执行结果`
-        : '本批缺少这条用例的实际执行结果';
-    }
-    if (coldApi && c.kind === 'api' && !manifest.api_only) {
-      for (const row of rows) {
-        const detail = JSON.parse(row.detail);
-        if (detail.business_status === 'Fail' || detail.performance_status === 'Fail' || attemptFailed(detail, root)) {
-          return row.reason || '本批已有失败结果，不能被后续冷启动通过覆盖';
-        }
-      }
-      continue;
-    }
-    for (const row of rows) {
-      const [ok, reason, scope] = rowQualification(c, run, row, { coldApi, taskStateMod, root });
-      if (!ok) return reason;
-      passed += 1;
-      scopes.add(scope);
-    }
+  if (report.grade === STABILITY_GRADES.FLAKY) {
+    return `检测到间歇性失败（Flaky，稳定性 ${report.stability_ratio}）：${firstError || '禁止将间歇失败用例作为稳定用例入库'}`;
   }
-  if (passed < repetitions) {
-    return !passed && coldApi && c.kind === 'api'
+  if (firstError) return firstError;
+  if (report.passed < repetitions) {
+    return !report.passed && coldApi && c.kind === 'api'
       ? '尚无独立 HTTP 冷启动通过证据；请对这些接口候选执行 --api-only'
-      : `需要 ${repetitions} 次通过的实际执行证据，目前只有 ${passed} 次`;
+      : `需要 ${repetitions} 次通过的实际执行证据，目前只有 ${report.passed} 次`;
   }
-  return scopes.size !== 1 ? '本批执行输入范围变化，不能合并为同一次验证' : '';
+  return scopeCount !== 1 ? '本批执行输入范围变化，不能合并为同一次验证' : '';
+}
+
+function checkPreDesignErrors(c) {
+  if (!hasBusinessActions(c)) return '用例缺少可执行业务步骤，不能发布';
+  if (!hasValidAssertions(c)) return '用例缺少有效业务断言，不能发布';
+  return '';
+}
+
+function collectOutcomesAcrossRuns(c, runs, options) {
+  const collectedOutcomes = [];
+  const scopes = new Set();
+  let firstError = '';
+  for (const run of runs) {
+    const inspected = inspectRunRowsForCase(c, run, options);
+    if (inspected.skipped) continue;
+    if (inspected.pendingReason) return { pendingReason: inspected.pendingReason };
+    if (inspected.outcomes) collectedOutcomes.push(...inspected.outcomes);
+    for (const sc of inspected.scopes ?? []) scopes.add(sc);
+    if (inspected.firstError && !firstError) firstError = inspected.firstError;
+  }
+  return { collectedOutcomes, scopes, firstError, pendingReason: '' };
+}
+
+function evaluateCaseQualification(c, runs, repetitions, recordingObservations, coldApi, {
+  targetGrade = STABILITY_GRADES.VERIFIED, previousGrade = STABILITY_GRADES.RECORDED, taskStateMod = null, root = workspace(),
+}) {
+  const preDesignErr = checkPreDesignErrors(c);
+  if (preDesignErr) {
+    return [preDesignErr, evaluateStabilityRuns(c, [], { requiredRuns: repetitions, targetGrade, previousGrade })];
+  }
+  const agg = collectOutcomesAcrossRuns(c, runs, { coldApi, taskStateMod, root });
+  if (agg.pendingReason) return [agg.pendingReason, null];
+
+  const report = evaluateStabilityRuns(c, agg.collectedOutcomes, {
+    requiredRuns: repetitions,
+    targetGrade,
+    previousGrade,
+    checkRecordingFailure: recordingObservations,
+  });
+  const reason = qualificationFailureMessage(
+    c, report, repetitions, recordingObservations, coldApi, agg.firstError, agg.scopes.size,
+  );
+  return [reason, report];
+}
+
+function findBlockedDependencies(casesMap, remaining, eligible) {
+  const blocked = {};
+  for (const id of remaining) {
+    const deps = [...projects.dependsOn(casesMap[id]), ...(casesMap[id].extensions?.postconditions ?? [])];
+    const bad = deps.find((d) => !eligible.has(d)) ?? null;
+    if (bad) blocked[id] = bad;
+  }
+  return blocked;
 }
 
 function dependencyClosure(casesMap, chosen, eligible, rejected) {
   const remaining = new Set(chosen);
   while (true) {
-    const blocked = {};
-    for (const id of remaining) {
-      const deps = [...projects.dependsOn(casesMap[id]), ...(casesMap[id].extensions?.postconditions ?? [])];
-      const bad = deps.find((d) => !eligible.has(d)) ?? null;
-      if (bad) blocked[id] = bad;
-    }
+    const blocked = findBlockedDependencies(casesMap, remaining, eligible);
     const removed = Object.keys(blocked);
     if (!removed.length) return remaining;
     for (const id of removed) {
@@ -214,61 +597,129 @@ function dependencyClosure(casesMap, chosen, eligible, rejected) {
   }
 }
 
+function resolvePublishCaseOrder(orderedCandidates, candidates, current, runs, root) {
+  const source = Object.fromEntries((orderedCandidates || candidates).map((c) => [c.id, c]));
+  if (orderedCandidates) {
+    return {
+      source,
+      sourceOrder: executionInputs.buildPlan(Object.keys(source), { ...current, ...source })
+        .map(([id]) => id)
+        .filter((id) => Object.hasOwn(source, id)),
+    };
+  }
+  const sourceOrder = [];
+  for (const run of runs) {
+    const man = executionInputs.load(run, { root });
+    for (const [id] of executionInputs.buildPlan(man.selected, man.cases)) {
+      if (Object.hasOwn(source, id) && !sourceOrder.includes(id)) sourceOrder.push(id);
+    }
+  }
+  return { source, sourceOrder };
+}
+
+function persistStabilityReports(projectId, candidateIds, stabilityReports, chosen, reasons, root) {
+  for (const cid of candidateIds) {
+    const report = stabilityReports[cid];
+    if (!report) continue;
+    const isDepBlocked = !chosen.has(cid)
+      && Object.hasOwn(reasons, cid)
+      && [STABILITY_GRADES.VERIFIED, STABILITY_GRADES.STABLE].includes(report.grade);
+    const finalReport = isDepBlocked ? { ...report, grade: STABILITY_GRADES.BLOCKED } : report;
+    stabilityReports[cid] = finalReport;
+    const prev = getCaseStability(projectId, cid, { root });
+    if (!prev || canTransitionStability(prev.grade, finalReport.grade)) {
+      recordCaseStability(projectId, cid, finalReport, { root });
+    }
+  }
+}
+
+function resolveCaseQualificationTargets(projectId, id, c, isCand, repetitions, policyByCase, root) {
+  const casePolicy = policyByCase?.[id] ?? resolveAdmissionPolicy(c, { repetitions });
+  const reqReps = isCand ? (casePolicy.required_repetitions ?? repetitions) : repetitions;
+  const targetGrade = casePolicy.target_grade ?? (reqReps >= 5 ? STABILITY_GRADES.STABLE : STABILITY_GRADES.VERIFIED);
+  const prevGrade = getCaseStability(projectId, id, { root })?.grade ?? STABILITY_GRADES.RECORDED;
+  return { casePolicy, reqReps, targetGrade, prevGrade };
+}
+
+function qualifyRequiredCases({
+  projectId, required, definitions, candidateIds, runs, repetitions,
+  recordingObservations, coldApi, policyByCase, taskStateMod, root,
+}) {
+  const reasons = {};
+  const stabilityReports = {};
+  for (const id of required) {
+    const c = definitions[id];
+    const isCand = candidateIds.has(id);
+    const { casePolicy, reqReps, targetGrade, prevGrade } = resolveCaseQualificationTargets(
+      projectId, id, c, isCand, repetitions, policyByCase, root,
+    );
+    try {
+      const [reason, report] = evaluateCaseQualification(
+        c, runs, reqReps, recordingObservations && isCand, coldApi,
+        { targetGrade, previousGrade: prevGrade, taskStateMod, root },
+      );
+      if (report && isCand) stabilityReports[c.id] = { ...report, admission_type: casePolicy.type };
+      if (reason) reasons[c.id] = reason;
+    } catch {
+      reasons[c.id] = '本批冻结输入或执行证据不可用';
+    }
+  }
+  return { reasons, stabilityReports };
+}
+
+function saveQualifiedCases({
+  projectId, candidates, current, definitions, chosen, expectedHashes, orderedCandidates, runs, reasons, root,
+}) {
+  const closure = new Set(executionInputs.buildPlan([...chosen].sort(), definitions).map(([id]) => id));
+  const expected = Object.fromEntries([...closure].filter((id) => Object.hasOwn(expectedHashes, id)).map((id) => [id, expectedHashes[id]]));
+  const ready = candidates.filter((c) => chosen.has(c.id));
+  const unchanged = new Set(ready.filter((c) => Object.hasOwn(current, c.id) && stableJson(current[c.id]) === stableJson(c)).map((c) => c.id));
+  const changed = ready.filter((c) => !unchanged.has(c.id));
+  const { source, sourceOrder } = resolvePublishCaseOrder(orderedCandidates, candidates, current, runs, root);
+  const after = { ...current, ...Object.fromEntries(ready.map((c) => [c.id, c])) };
+  const caseOrder = sourceOrder.filter((id) => Object.hasOwn(after, id) && stableJson(after[id]) === stableJson(source[id]));
+  const reordered = stableJson(Object.keys(after).filter((id) => caseOrder.includes(id))) !== stableJson(caseOrder);
+  for (const id of unchanged) expected[id] = executionInputs.contentHash(current[id]);
+  try {
+    if (changed.length || reordered) projects.saveCases(projectId, changed, { expectedHashes: expected, caseOrder, root });
+    return { finalChosen: chosen, conflict: false };
+  } catch (error) {
+    for (const c of changed) reasons[c.id] = error.message;
+    return { finalChosen: unchanged, conflict: error instanceof projects.CaseConflictError };
+  }
+}
+
 export function publish(projectId, candidates, runIds, {
   repetitions = 1, expectedHashes, recordingObservations = true, coldApi = true,
-  orderedCandidates = null, taskStateMod = null, root = workspace(),
+  orderedCandidates = null, policyByCase = null, taskStateMod = null, root = workspace(),
 } = {}) {
   return withProjectLock(projectId, () => {
     const runs = [...new Set(runIds)].map((rid) => one('SELECT * FROM runs WHERE id = ?', [rid], root));
     if (runs.some((r) => !r)) {
-      return { published_ids: [], unpublished: Object.fromEntries(candidates.map((c) => [c.id, '本批执行记录缺失'])) };
+      return {
+        published_ids: [],
+        unpublished: Object.fromEntries(candidates.map((c) => [c.id, '本批执行记录缺失'])),
+        stability: {},
+      };
     }
     const current = Object.fromEntries(projects.cases(projectId, { activeOnly: false, root }).map((c) => [c.id, c]));
     const definitions = { ...current, ...Object.fromEntries(candidates.map((c) => [c.id, c])) };
     const candidateIds = new Set(candidates.map((c) => c.id));
     const required = new Set(executionInputs.buildPlan([...candidateIds].sort(), definitions).map(([id]) => id));
-    const reasons = {};
-    for (const id of required) {
-      const c = definitions[id];
-      try {
-        const reason = caseQualification(c, runs, repetitions, recordingObservations && candidateIds.has(id), coldApi, { taskStateMod, root });
-        if (reason) reasons[c.id] = reason;
-      } catch { reasons[c.id] = '本批冻结输入或执行证据不可用'; }
-    }
+    const { reasons, stabilityReports } = qualifyRequiredCases({
+      projectId, required, definitions, candidateIds, runs, repetitions,
+      recordingObservations, coldApi, policyByCase, taskStateMod, root,
+    });
     const eligible = new Set([...required].filter((id) => !Object.hasOwn(reasons, id)));
-    let chosen = dependencyClosure(definitions, new Set([...candidateIds].filter((id) => !Object.hasOwn(reasons, id))), eligible, reasons);
-    const closure = new Set(executionInputs.buildPlan([...chosen].sort(), definitions).map(([id]) => id));
-    const expected = Object.fromEntries([...closure].filter((id) => Object.hasOwn(expectedHashes, id)).map((id) => [id, expectedHashes[id]]));
-    const ready = candidates.filter((c) => chosen.has(c.id));
-    const unchanged = new Set(ready.filter((c) => Object.hasOwn(current, c.id) && stableJson(current[c.id]) === stableJson(c)).map((c) => c.id));
-    const changed = ready.filter((c) => !unchanged.has(c.id));
-    const source = Object.fromEntries((orderedCandidates || candidates).map((c) => [c.id, c]));
-    let sourceOrder;
-    if (orderedCandidates) {
-      sourceOrder = executionInputs.buildPlan(Object.keys(source), { ...current, ...source }).map(([id]) => id).filter((id) => Object.hasOwn(source, id));
-    } else {
-      sourceOrder = [];
-      for (const run of runs) {
-        const man = executionInputs.load(run, { root });
-        for (const [id] of executionInputs.buildPlan(man.selected, man.cases)) {
-          if (Object.hasOwn(source, id) && !sourceOrder.includes(id)) sourceOrder.push(id);
-        }
-      }
-    }
-    const after = { ...current, ...Object.fromEntries(ready.map((c) => [c.id, c])) };
-    const caseOrder = sourceOrder.filter((id) => Object.hasOwn(after, id) && stableJson(after[id]) === stableJson(source[id]));
-    const reordered = stableJson(Object.keys(after).filter((id) => caseOrder.includes(id))) !== stableJson(caseOrder);
-    for (const id of unchanged) expected[id] = executionInputs.contentHash(current[id]);
-    let conflict = false;
-    try {
-      if (changed.length || reordered) projects.saveCases(projectId, changed, { expectedHashes: expected, caseOrder, root });
-    } catch (error) {
-      for (const c of changed) reasons[c.id] = error.message;
-      chosen = unchanged;
-      conflict = error instanceof projects.CaseConflictError;
+    const initialChosen = dependencyClosure(definitions, new Set([...candidateIds].filter((id) => !Object.hasOwn(reasons, id))), eligible, reasons);
+    const { finalChosen, conflict } = saveQualifiedCases({
+      projectId, candidates, current, definitions, chosen: initialChosen, expectedHashes, orderedCandidates, runs, reasons, root,
+    });
+    if (runs.every((r) => FINISHED.includes(r.status))) {
+      persistStabilityReports(projectId, candidateIds, stabilityReports, finalChosen, reasons, root);
     }
     const unpublished = Object.fromEntries(Object.entries(reasons).filter(([id]) => candidateIds.has(id)));
-    return { published_ids: [...chosen].sort(), unpublished, conflict };
+    return { published_ids: [...finalChosen].sort(), unpublished, conflict, stability: stabilityReports };
   }, root);
 }
 
@@ -320,7 +771,7 @@ export async function completeRun(run, { root = workspace(), taskStateMod = null
     const batchIds = new Set(batch.case_ids);
     const res = publish(task.project_id, task.cases.filter((c) => batchIds.has(c.id)), batch.run_ids, {
       repetitions: batch.repetitions, expectedHashes: task.expected_hashes, recordingObservations: batch.recording_observations,
-      orderedCandidates: task.cases, taskStateMod: tsMod, root,
+      orderedCandidates: task.cases, policyByCase: batch.policy_by_case ?? null, taskStateMod: tsMod, root,
     });
     Object.assign(res.unpublished, batch.preparation_errors);
     const complete = batch.run_ids.every((id) => FINISHED.includes(one('SELECT status FROM runs WHERE id = ?', [id], root)?.status));
@@ -346,17 +797,22 @@ export function receipt(runId, rootDir = workspace()) {
   return { candidate_id: task.id, batch_id: batch.id, ...batch.publication };
 }
 
+function appendReadyBatchRuns(batch, nowSec, pending, rootDir) {
+  if (batch.publication?.complete || !batch.run_ids?.length) return;
+  const runs = batch.run_ids.map((id) => one('SELECT * FROM runs WHERE id = ?', [id], rootDir));
+  if (!runs.every((r) => r && FINISHED.includes(r.status))) return;
+  for (const r of runs) {
+    if (nowSec >= (completionBackoff.get(r.id)?.[1] ?? 0)) pending.push(r);
+  }
+}
+
 export function pendingCompletions(rootDir = workspace()) {
   const pending = [];
   const nowSec = performance.now() / 1000;
   for (const task of listCandidateTasks(rootDir)) {
     if (task.superseded_by) continue;
     for (const batch of task.batches ?? []) {
-      if (batch.publication?.complete || !batch.run_ids?.length) continue;
-      const runs = batch.run_ids.map((id) => one('SELECT * FROM runs WHERE id = ?', [id], rootDir));
-      if (runs.every((r) => r && FINISHED.includes(r.status))) {
-        for (const r of runs) if (nowSec >= (completionBackoff.get(r.id)?.[1] ?? 0)) pending.push(r);
-      }
+      appendReadyBatchRuns(batch, nowSec, pending, rootDir);
     }
   }
   return pending;
@@ -390,67 +846,140 @@ export async function bindRun(run, { candidateId = null, planCase = null, sync =
   return receipts;
 }
 
+function computeBatchPolicies(selectedTargets, repetitions, policyOptions) {
+  const policyByCase = {};
+  let effectiveRepetitions = repetitions ?? 1;
+  let cappedByNonResettableSideEffect = false;
+
+  for (const c of selectedTargets) {
+    const policy = resolveAdmissionPolicy(c, { ...policyOptions, repetitions });
+    policyByCase[c.id] = policy;
+    if (policy.dirty_repetition_blocked) cappedByNonResettableSideEffect = true;
+    if (repetitions === null || repetitions === undefined) {
+      effectiveRepetitions = Math.max(effectiveRepetitions, policy.required_repetitions);
+    }
+  }
+  if (cappedByNonResettableSideEffect && (repetitions === null || repetitions === undefined)) {
+    effectiveRepetitions = 1;
+  }
+  if (!Number.isInteger(effectiveRepetitions) || effectiveRepetitions < 1) {
+    throw new Error('验证次数必须为正整数');
+  }
+  return { policyByCase, effectiveRepetitions };
+}
+
+function collectQueuePrepareJobs(task, selected, requestedIds, engine, inputs, root) {
+  const prepareJobs = [];
+  const preparationErrors = {};
+  for (const kind of ['ui', 'api']) {
+    const targets = selected.filter((c) => c.kind === kind && requestedIds.has(c.id)).map((c) => c.id);
+    if (!targets.length) continue;
+    const ready = [];
+    for (const id of targets) {
+      try {
+        executionInputs.capture(task.project_id, [id], engine, {
+          candidateCases: task.cases, candidateAuth: task.auth, apiOnly: kind === 'api', inputs, persist: false, root,
+        });
+        ready.push(id);
+      } catch (error) {
+        preparationErrors[id] = error.message;
+      }
+    }
+    if (ready.length) prepareJobs.push({ kind, ready });
+  }
+  return { prepareJobs, preparationErrors };
+}
+
+function selectQueueCandidates(task, caseIds, apiOnly, root) {
+  const caseIdSet = caseIds ? new Set(caseIds) : null;
+  let selected = task.cases.filter((c) => (!caseIdSet || caseIdSet.has(c.id)) && (!apiOnly || c.kind === 'api'));
+  if (!selected.length) throw new Error('没有符合条件的候选用例');
+  if (caseIdSet) {
+    const selectedSet = new Set(selected.map((c) => c.id));
+    for (const cid of caseIdSet) if (!selectedSet.has(cid)) throw new Error('选择包含不在当前候选任务中的用例');
+  }
+  const requestedTargets = [...selected];
+  const requestedIds = new Set(selected.map((c) => c.id));
+  const catalog = Object.fromEntries([...projects.cases(task.project_id, { root }), ...task.cases].map((c) => [c.id, c]));
+  const required = new Set(executionInputs.buildPlan(selected.map((c) => c.id), catalog).map(([id]) => id));
+  selected = task.cases.filter((c) => required.has(c.id) && (!apiOnly || c.kind === 'api'));
+  return { selected, requestedTargets, requestedIds };
+}
+
+async function prepareCandidateRuns({
+  prepareJobs, effectiveRepetitions, taskSnapshot, engine, inputs, headed, sessionId, planPath, trigger, batch, runnerMod, root,
+}) {
+  const prepared = [];
+  for (const job of prepareJobs) {
+    try {
+      for (let r = 0; r < effectiveRepetitions; r += 1) {
+        const run = await withWorkspace(root, () => runnerMod.prepare(taskSnapshot.project_id, job.ready, engine, {
+          candidateCases: taskSnapshot.cases, candidateAuth: taskSnapshot.auth, apiOnly: job.kind === 'api',
+          inputs, forceLogin: true, headed, sessionId, planPath, trigger,
+          repetitionIndex: r + 1, repetitionTotal: effectiveRepetitions,
+        }));
+        prepared.push(run);
+      }
+    } catch (error) {
+      for (const id of job.ready) batch.preparation_errors[id] = error.message;
+    }
+  }
+  return prepared;
+}
+
+async function syncQueuedPlanFolders(prepared, syncFolders, candidateId, planCase, runnerMod, planMod, root) {
+  if (!prepared.length || !syncFolders.size) return;
+  const plan = planMod ?? await import('./plan.mjs');
+  for (const run of prepared) {
+    await bindRun(run, { candidateId, planCase, sync: false, runner: runnerMod, planMod: plan, root });
+  }
+  for (const [folder, lastRunId] of syncFolders.entries()) {
+    plan.sync({ quiet: true, folder, runId: lastRunId });
+  }
+}
+
 export async function queue(candidateId, {
-  caseIds = null, engine = 'playwright', inputs = null, apiOnly = false, repetitions = 1,
+  caseIds = null, engine = 'playwright', inputs = null, apiOnly = false, repetitions = null,
+  admissionType = null, isolatedResettable = false, isolated_resettable = false, resetHook = null,
   planCase = null, start = true, headed = null, sessionId = null, planPath = null,
   trigger = 'candidate', runner = null, jobs = null, planMod = null, root = workspace(),
 } = {}) {
   const runnerMod = runner ?? await import('./runner.mjs');
   const initialTask = read(candidateId, root);
   const syncFolders = new Map();
-  const prepared = [];
-  const prepareJobs = [];
+  let prepareJobs = [];
   let batch;
   let taskSnapshot;
+  let effectiveRepetitions = 1;
 
   withProjectLock(initialTask.project_id, () => {
     const task = read(candidateId, root);
-    const caseIdSet = caseIds ? new Set(caseIds) : null;
-    let selected = task.cases.filter((c) => (!caseIdSet || caseIdSet.has(c.id)) && (!apiOnly || c.kind === 'api'));
-    if (!selected.length) throw new Error('没有符合条件的候选用例');
-    if (caseIdSet) {
-      const selectedSet = new Set(selected.map((c) => c.id));
-      for (const cid of caseIdSet) if (!selectedSet.has(cid)) throw new Error('选择包含不在当前候选任务中的用例');
-    }
-    const requestedIds = new Set(selected.map((c) => c.id));
-    const catalog = Object.fromEntries([...projects.cases(task.project_id, { root }), ...task.cases].map((c) => [c.id, c]));
-    const required = new Set(executionInputs.buildPlan(selected.map((c) => c.id), catalog).map(([id]) => id));
-    selected = task.cases.filter((c) => required.has(c.id) && (!apiOnly || c.kind === 'api'));
-    if (!Number.isInteger(repetitions) || repetitions < 1) throw new Error('验证次数必须为正整数');
+    const { selected, requestedTargets, requestedIds } = selectQueueCandidates(task, caseIds, apiOnly, root);
+    const computed = computeBatchPolicies(requestedTargets, repetitions, {
+      admissionType,
+      isolatedResettable: Boolean(isolatedResettable || isolated_resettable),
+      resetHook,
+    });
+    effectiveRepetitions = computed.effectiveRepetitions;
     projects.syncRequirementRecords(task.project_id, [], { candidateCases: task.cases, root });
+    const collected = collectQueuePrepareJobs(task, selected, requestedIds, engine, inputs, root);
+    prepareJobs = collected.prepareJobs;
     batch = {
       id: `validation-${randomUUID().replaceAll('-', '')}`,
-      case_ids: selected.map((c) => c.id), run_ids: [], repetitions,
-      recording_observations: !task.batches.length, preparation_errors: {},
+      case_ids: selected.map((c) => c.id),
+      run_ids: [],
+      repetitions: effectiveRepetitions,
+      policy_by_case: computed.policyByCase,
+      recording_observations: !task.batches.length,
+      preparation_errors: collected.preparationErrors,
     };
-    for (const kind of ['ui', 'api']) {
-      const targets = selected.filter((c) => c.kind === kind && requestedIds.has(c.id)).map((c) => c.id);
-      if (!targets.length) continue;
-      const ready = [];
-      for (const id of targets) {
-        try {
-          executionInputs.capture(task.project_id, [id], engine, {
-            candidateCases: task.cases, candidateAuth: task.auth, apiOnly: kind === 'api', inputs, persist: false, root,
-          });
-          ready.push(id);
-        } catch (error) { batch.preparation_errors[id] = error.message; }
-      }
-      if (ready.length) prepareJobs.push({ kind, ready });
-    }
     taskSnapshot = task;
   }, root);
 
-  for (const job of prepareJobs) {
-    try {
-      for (let r = 0; r < repetitions; r += 1) {
-        const run = await withWorkspace(root, () => runnerMod.prepare(taskSnapshot.project_id, job.ready, engine, {
-          candidateCases: taskSnapshot.cases, candidateAuth: taskSnapshot.auth, apiOnly: job.kind === 'api',
-          inputs, forceLogin: true, headed, sessionId, planPath, trigger,
-        }));
-        prepared.push(run);
-      }
-    } catch (error) { for (const id of job.ready) batch.preparation_errors[id] = error.message; }
-  }
+  const prepared = await prepareCandidateRuns({
+    prepareJobs, effectiveRepetitions, taskSnapshot, engine, inputs, headed, sessionId, planPath, trigger, batch, runnerMod, root,
+  });
+
   withProjectLock(initialTask.project_id, () => {
     const task = read(candidateId, root);
     batch.run_ids = prepared.map((run) => run.id);
@@ -467,12 +996,8 @@ export async function queue(candidateId, {
   }, root);
 
   for (const run of prepared) await withWorkspace(root, () => runnerMod.enqueue(run));
+  await syncQueuedPlanFolders(prepared, syncFolders, candidateId, planCase, runnerMod, planMod, root);
 
-  if (prepared.length && syncFolders.size) {
-    const plan = planMod ?? await import('./plan.mjs');
-    for (const run of prepared) await bindRun(run, { candidateId, planCase, sync: false, runner: runnerMod, planMod: plan, root });
-    for (const [folder, lastRunId] of syncFolders.entries()) plan.sync({ quiet: true, folder, runId: lastRunId });
-  }
   let workerStatus = 'running';
   if (start && prepared.length) {
     const jobsMod = jobs ?? await import('./server/jobs.mjs');
@@ -480,35 +1005,174 @@ export async function queue(candidateId, {
     jobsMod.wakeWorkers?.();
   }
   return {
-    candidate_id: candidateId, batch_id: batch.id,
+    candidate_id: candidateId, batch_id: batch.id, repetitions: effectiveRepetitions,
     run_id: prepared.length ? batch.run_ids[0] : null, run_ids: batch.run_ids,
     worker_status: workerStatus, ...batch.publication, publication: batch.publication,
     note: '候选已保留；只有实际业务验证通过且依赖完整的用例才会进入可复用库',
   };
 }
 
-function candidateRunMeta(task, caseId, root) {
-  const batches = Array.isArray(task.batches) ? task.batches : [];
-  const batch = batches.length ? batches[batches.length - 1] : null;
-  const pub = batch?.publication || null;
+export async function admitCandidate(candidateId, {
+  caseIds = null, engine = 'playwright', inputs = null, apiOnly = false, repetitions = null,
+  admissionType = null, isolatedResettable = false, isolated_resettable = false, resetHook = null,
+  headed = false, runner = null, root = workspace(),
+} = {}) {
+  const runnerMod = runner ?? await import('./runner.mjs');
+  const queued = await queue(candidateId, {
+    caseIds, engine, inputs, apiOnly, repetitions, admissionType,
+    isolatedResettable, isolated_resettable, resetHook,
+    headed, start: false, runner: runnerMod, root,
+  });
+  const completedRuns = [];
+  for (let i = 0; i < queued.run_ids.length; i += 1) {
+    if (typeof resetHook === 'function') {
+      await resetHook({
+        repetitionIndex: i + 1,
+        totalRepetitions: queued.run_ids.length,
+        projectId: read(candidateId, root).project_id,
+        candidateId,
+        runId: queued.run_ids[i],
+      });
+    }
+    const finished = await withWorkspace(root, () => runnerMod.execute(queued.run_ids[i]));
+    completedRuns.push(finished);
+  }
+  const finalReceipt = queued.run_ids.length
+    ? (receipt(queued.run_ids[queued.run_ids.length - 1], root) ?? queued.publication)
+    : queued.publication;
+  return {
+    candidate_id: candidateId,
+    batch_id: queued.batch_id,
+    repetitions: queued.repetitions,
+    run_ids: queued.run_ids,
+    runs: completedRuns,
+    ...finalReceipt,
+  };
+}
+
+function collectObservedCaseOutcomes(runIds, caseId, root) {
+  return runIds.map((rid) => {
+    const row = one('SELECT status, detail FROM results WHERE run_id = ? AND case_id = ? ORDER BY id DESC LIMIT 1', [rid, caseId], root);
+    if (!row) return { status: 'Blocked' };
+    const detail = typeof row.detail === 'string' ? JSON.parse(row.detail) : (row.detail ?? {});
+    return { status: row.status, business_status: detail.business_status };
+  });
+}
+
+export async function observeCaseStability(projectId, caseIds = null, {
+  repetitions = 20,
+  engine = 'playwright',
+  inputs = null,
+  environmentId = null,
+  accountId = null,
+  headed = false,
+  isolatedResettable = false,
+  isolated_resettable = false,
+  resetHook = null,
+  runner = null,
+  root = workspace(),
+} = {}) {
+  if (!Number.isInteger(repetitions) || repetitions < 1) {
+    throw new Error('稳定性观察运行次数必须为正整数');
+  }
+  const runnerMod = runner ?? await import('./runner.mjs');
+  const activeCases = projects.cases(projectId, { root });
+  const caseById = new Map(activeCases.map((c) => [c.id, c]));
+  const targets = (caseIds?.length ? caseIds : activeCases.map((c) => c.id)).map((id) => {
+    const c = caseById.get(id);
+    if (!c) throw new Error(`待观察用例 ${id} 不存在或未入库`);
+    return c;
+  });
+  for (const c of targets) {
+    resolveAdmissionPolicy(c, {
+      repetitions,
+      isolatedResettable: Boolean(isolatedResettable || isolated_resettable),
+      resetHook,
+    });
+  }
+
+  const targetIds = targets.map((c) => c.id);
+  const runIds = [];
+  for (let r = 0; r < repetitions; r += 1) {
+    if (typeof resetHook === 'function') {
+      await resetHook({ repetitionIndex: r + 1, totalRepetitions: repetitions, projectId, caseIds: targetIds });
+    }
+    const prepared = await withWorkspace(root, () => runnerMod.prepare(projectId, targetIds, engine, {
+      trigger: 'stability_observation',
+      forceLogin: true,
+      headed,
+      inputs,
+      environmentId,
+      accountId,
+      repetitionIndex: r + 1,
+      repetitionTotal: repetitions,
+    }));
+    await withWorkspace(root, () => runnerMod.enqueue(prepared));
+    await withWorkspace(root, () => runnerMod.execute(prepared.id));
+    runIds.push(prepared.id);
+  }
+
+  const reports = {};
+  for (const c of targets) {
+    const prevGrade = getCaseStability(projectId, c.id, { root })?.grade ?? STABILITY_GRADES.VERIFIED;
+    const outcomes = collectObservedCaseOutcomes(runIds, c.id, root);
+    const evaluated = evaluateStabilityRuns(c, outcomes, {
+      requiredRuns: repetitions,
+      targetGrade: repetitions >= 20 ? STABILITY_GRADES.STABLE : STABILITY_GRADES.VERIFIED,
+      previousGrade: prevGrade,
+    });
+    reports[c.id] = recordCaseStability(projectId, c.id, {
+      ...evaluated,
+      admission_type: classifyAdmissionType(c),
+      observation_runs: runIds,
+    }, { root });
+  }
+
+  return {
+    project_id: projectId,
+    repetitions,
+    run_ids: runIds,
+    cases: reports,
+  };
+}
+
+function resolveCandidateStatus(isRunning, isBlocked, isFailed) {
+  if (isRunning) return 'pending';
+  if (isBlocked) return 'blocked';
+  return isFailed ? 'failed' : 'pending';
+}
+
+function lastBatchAndRunId(task) {
+  const batch = Array.isArray(task.batches) && task.batches.length ? task.batches.at(-1) : null;
   const runIds = Array.isArray(batch?.run_ids) ? batch.run_ids : [];
-  const lastRunId = runIds.length ? runIds[runIds.length - 1] : null;
-  const lastRun = lastRunId ? one('SELECT status, reason, started_at FROM runs WHERE id = ?', [lastRunId], root) : null;
-  const lastResult = lastRunId
-    ? one('SELECT status, reason, started_at FROM results WHERE run_id = ? AND case_id = ? ORDER BY id DESC LIMIT 1', [lastRunId, caseId], root)
-    : null;
+  return { batch, lastRunId: runIds.length ? runIds.at(-1) : null };
+}
+
+function queryLastRunAndResult(lastRunId, caseId, root) {
+  if (!lastRunId) return { lastRun: null, lastResult: null };
+  return {
+    lastRun: one('SELECT status, reason, started_at FROM runs WHERE id = ?', [lastRunId], root),
+    lastResult: one('SELECT status, reason, started_at FROM results WHERE run_id = ? AND case_id = ? ORDER BY id DESC LIMIT 1', [lastRunId, caseId], root),
+  };
+}
+
+function candidateRunMeta(task, caseId, root) {
+  const { batch, lastRunId } = lastBatchAndRunId(task);
+  const pub = batch?.publication || null;
+  const { lastRun, lastResult } = queryLastRunAndResult(lastRunId, caseId, root);
   const unpublishedReason = String(pub?.unpublished?.[caseId] || lastResult?.reason || lastRun?.reason || '').trim();
-  const isRunning = (pub && pub.complete === false) || ['Queued', 'Running'].includes(lastRun?.status);
+  const isRunning = pub?.complete === false || ['Queued', 'Running'].includes(lastRun?.status);
   const isBlocked = lastResult?.status === 'Blocked' || lastRun?.status === 'Blocked';
   const isFailed = lastResult?.status === 'Fail' || lastRun?.status === 'Fail' || Boolean(unpublishedReason);
-  const candidateStatus = isRunning ? 'pending' : (isBlocked ? 'blocked' : (isFailed ? 'failed' : 'pending'));
+  const stability = getCaseStability(task.project_id, caseId, { root });
   return {
-    candidate_status: candidateStatus,
+    candidate_status: resolveCandidateStatus(isRunning, isBlocked, isFailed),
+    stability_grade: pub?.stability?.[caseId]?.grade ?? stability?.grade ?? STABILITY_GRADES.RECORDED,
     unpublished_reason: unpublishedReason,
     last_run_id: lastRunId,
     last_run_at: lastResult?.started_at || lastRun?.started_at || null,
     last_status: lastResult?.status || lastRun?.status || null,
-    published_in_batch: Array.isArray(pub?.published_ids) && pub.published_ids.includes(caseId),
+    published_in_batch: Boolean(pub?.published_ids?.includes(caseId)),
   };
 }
 
@@ -548,7 +1212,6 @@ function candidateRowState(meta) {
   return { lifecycle: 'settled', outcome: meta.candidate_status === 'blocked' ? 'blocked' : 'fail', current: true };
 }
 
-// Find the newest active staged login candidate for a project and kind.
 export function findStagedLogin(projectId, kind = 'ui', rootDir = workspace()) {
   const authKey = kind === 'api' ? 'api_case' : 'ui_case';
   const tasks = listCandidateTasks(rootDir)
@@ -562,21 +1225,18 @@ export function findStagedLogin(projectId, kind = 'ui', rootDir = workspace()) {
   return null;
 }
 
-// List unverified staged tasks for a project ordered oldest to newest.
 export function listPendingStaged(projectId, rootDir = workspace()) {
   return listCandidateTasks(rootDir)
     .filter((t) => t.project_id === projectId && !t.superseded_by && (!Array.isArray(t.batches) || t.batches.length === 0))
     .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')));
 }
 
-// Every case still held by the project's live candidate tasks: staged, verifying, failed or blocked.
 export function projectCandidateCases(projectId, rootDir = workspace()) {
   return listCandidateTasks(rootDir)
     .filter((t) => t.project_id === projectId && !t.superseded_by)
     .flatMap((t) => (Array.isArray(t.cases) ? t.cases : []));
 }
 
-// Withdraw a candidate task: nothing in it is listed, verified or reported again.
 export function discard(candidateId, { root = workspace() } = {}) {
   const projectId = read(candidateId, root).project_id;
   withProjectLock(projectId, () => {
@@ -585,38 +1245,38 @@ export function discard(candidateId, { root = workspace() } = {}) {
   }, root);
 }
 
-// Delete chosen unverified candidate cases: drop them from every open task of their project so no older task lists them again.
+function removeDiscardedFromProject(projectId, caseIds, root) {
+  withProjectLock(projectId, () => {
+    for (const task of listCandidateTasks(root)) {
+      if (task.project_id !== projectId || task.superseded_by || !Array.isArray(task.cases)) continue;
+      const rest = task.cases.filter((c) => !caseIds.has(c.id));
+      if (rest.length === task.cases.length) continue;
+      const next = rest.length ? { ...task, cases: rest } : { ...task, cases: rest, superseded_by: 'discarded' };
+      executionInputs.writeJson(candidateFile(task.id, root), next);
+    }
+  }, root);
+}
+
 export function discardCases(items, { root = workspace() } = {}) {
   const deleted = [];
   const errors = [];
   const byProject = new Map();
   for (const { candidate_id: candidateId, case_id: caseId } of items) {
-    let projectId;
     try {
-      projectId = read(candidateId, root).project_id;
+      const projectId = read(candidateId, root).project_id;
+      if (!byProject.has(projectId)) byProject.set(projectId, new Set());
+      byProject.get(projectId).add(caseId);
     } catch (error) {
       errors.push({ candidate_id: candidateId, case_id: caseId, message: error.message });
-      continue;
     }
-    if (!byProject.has(projectId)) byProject.set(projectId, new Set());
-    byProject.get(projectId).add(caseId);
   }
   for (const [projectId, caseIds] of byProject) {
-    withProjectLock(projectId, () => {
-      for (const task of listCandidateTasks(root)) {
-        if (task.project_id !== projectId || task.superseded_by || !Array.isArray(task.cases)) continue;
-        const rest = task.cases.filter((c) => !caseIds.has(c.id));
-        if (rest.length === task.cases.length) continue;
-        const next = rest.length ? { ...task, cases: rest } : { ...task, cases: rest, superseded_by: 'discarded' };
-        executionInputs.writeJson(candidateFile(task.id, root), next);
-      }
-    }, root);
+    removeDiscardedFromProject(projectId, caseIds, root);
     for (const caseId of caseIds) deleted.push({ project_id: projectId, case_id: caseId });
   }
   return { deleted, errors };
 }
 
-// Put the unpublished cases of a verified task back in line, so the next verification runs them with whatever is staged by then.
 export function restage(candidateId, { root = workspace() } = {}) {
   const task = read(candidateId, root);
   const active = new Set(projects.cases(task.project_id, { root }).map((c) => c.id));
@@ -631,14 +1291,13 @@ export function restage(candidateId, { root = workspace() } = {}) {
 
 const MAX_VERIFY_BATCHES = 3;
 
-// Find a verification worth rejoining: runs still in flight, or cases the environment blocked that deserve another try.
 export function resumable(projectId, { caseIds = null, root = workspace() } = {}) {
   const active = new Set(projects.cases(projectId, { root }).map((c) => c.id));
   const tasks = listCandidateTasks(root)
     .filter((t) => t.project_id === projectId && !t.superseded_by && Array.isArray(t.batches) && t.batches.length > 0)
     .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
   for (const task of tasks) {
-    if (caseIds && !task.cases.some(c => caseIds.has(c.id))) continue;
+    if (caseIds && !task.cases.some((c) => caseIds.has(c.id))) continue;
     const runIds = Array.isArray(task.batches.at(-1).run_ids) ? task.batches.at(-1).run_ids : [];
     const inFlight = runIds.some((id) => ['Queued', 'Running'].includes(one('SELECT status FROM runs WHERE id = ?', [id], root)?.status));
     if (inFlight) return { task, run_ids: runIds, retry_ids: [] };
@@ -660,41 +1319,55 @@ function rewriteLoginDeps(caseObj, rewrites) {
   return next;
 }
 
-// Consolidate all unverified staged candidate tasks into one batch for single-shot verification.
+function expandRequiredStagedIds(allTasks, caseIds) {
+  const required = new Set(caseIds);
+  const owners = new Map(allTasks.flatMap((task) => task.cases.map((c) => [c.id, task])));
+  for (const id of required) {
+    for (const c of owners.get(id)?.cases ?? []) {
+      for (const dep of projects.dependsOn(c)) required.add(dep);
+    }
+  }
+  return required;
+}
+
+function absorbStagedCase(task, rawCase, casesMap, mergedAuth, loginByKind, rewrites) {
+  const cKind = rawCase.kind || 'ui';
+  if (isLoginCandidate(task, rawCase)) {
+    const prevId = loginByKind[cKind];
+    if (prevId && prevId !== rawCase.id) {
+      casesMap.delete(prevId);
+      rewrites.set(prevId, rawCase.id);
+    }
+    loginByKind[cKind] = rawCase.id;
+    mergedAuth[cKind === 'api' ? 'api_case' : 'ui_case'] = rawCase.id;
+  }
+  casesMap.set(rawCase.id, rewriteLoginDeps(rawCase, rewrites));
+}
+
+function mergePendingCaseList(pending, projectId, root) {
+  const casesMap = new Map();
+  const mergedAuth = { ...projects.auth(projectId, root) };
+  const loginByKind = {};
+  const rewrites = new Map();
+  for (const task of pending) {
+    for (const rawCase of task.cases ?? []) {
+      absorbStagedCase(task, rawCase, casesMap, mergedAuth, loginByKind, rewrites);
+    }
+  }
+  return { mergedCases: [...casesMap.values()], mergedAuth };
+}
+
 export function mergePending(projectId, { caseIds = null, root = workspace() } = {}) {
   return withProjectLock(projectId, () => {
     const all = listPendingStaged(projectId, root);
-    const required = new Set(caseIds);
-    if (caseIds) {
-      const owners = new Map(all.flatMap(task => task.cases.map(c => [c.id, task])));
-      for (const id of required) {
-        for (const c of owners.get(id)?.cases ?? []) {
-          for (const dep of projects.dependsOn(c)) required.add(dep);
-        }
-      }
-    }
-    const pending = caseIds ? all.filter(t => t.cases.some(c => required.has(c.id))) : all;
+    const pending = caseIds
+      ? all.filter((t) => {
+          const req = expandRequiredStagedIds(all, caseIds);
+          return t.cases.some((c) => req.has(c.id));
+        })
+      : all;
     if (!pending.length) return null;
-    const casesMap = new Map();
-    const mergedAuth = { ...projects.auth(projectId, root) };
-    const loginByKind = {};
-    const rewrites = new Map();
-    for (const task of pending) {
-      for (const rawCase of Array.isArray(task.cases) ? task.cases : []) {
-        const cKind = rawCase.kind || 'ui';
-        if (isLoginCandidate(task, rawCase)) {
-          const prevId = loginByKind[cKind];
-          if (prevId && prevId !== rawCase.id) {
-            casesMap.delete(prevId);
-            rewrites.set(prevId, rawCase.id);
-          }
-          loginByKind[cKind] = rawCase.id;
-          mergedAuth[cKind === 'api' ? 'api_case' : 'ui_case'] = rawCase.id;
-        }
-        casesMap.set(rawCase.id, rewriteLoginDeps(rawCase, rewrites));
-      }
-    }
-    const mergedCases = [...casesMap.values()];
+    const { mergedCases, mergedAuth } = mergePendingCaseList(pending, projectId, root);
     if (!mergedCases.length) return null;
     const source = { kind: 'verify_pending', submission_id: randomUUID().replaceAll('-', ''), merged_ids: pending.map((t) => t.id) };
     const mergedTask = stage(projectId, mergedCases, mergedAuth, source, { root });
@@ -705,7 +1378,52 @@ export function mergePending(projectId, { caseIds = null, root = workspace() } =
   }, root);
 }
 
-// List the latest unpublished candidate cases per (project_id, case_id).
+function buildUnpublishedItem(pid, name, task, c, meta) {
+  return {
+    project_id: pid,
+    project_name: name,
+    case_id: c.id,
+    kind: c.kind || 'ui',
+    title: c.title || c.id,
+    module: c.module || '',
+    priority: c.priority || 'P1',
+    category: c.extensions?.category || '',
+    replayable: 0,
+    depends_on: JSON.stringify(projects.dependsOn(c)),
+    created_at: task.created_at || null,
+    is_candidate: true,
+    candidate_id: task.id,
+    candidate_status: meta.candidate_status,
+    stability_grade: meta.stability_grade,
+    unpublished_reason: meta.unpublished_reason,
+    last_run_id: meta.last_run_id,
+    last_run_at: meta.last_run_at,
+    last_status: meta.last_status,
+    state: candidateRowState(meta),
+  };
+}
+
+function shouldSkipUnpublishedCase({ pid, task, c, active, pubLogin, kind, seen, seenLogin }) {
+  const cKind = c.kind || 'ui';
+  if (isLoginCandidate(task, c)) {
+    const loginKey = `${pid}\0${cKind}`;
+    if (pubLogin[cKind] || seenLogin.has(loginKey)) return true;
+    seenLogin.add(loginKey);
+  }
+  const key = `${pid}\0${c.id}`;
+  if (seen.has(key)) return true;
+  seen.add(key);
+  return active.has(c.id) || Boolean(kind && cKind !== kind);
+}
+
+function collectTaskUnpublishedItems({ task, pid, active, name, pubLogin, kind, seen, seenLogin, items, root }) {
+  for (const c of task.cases ?? []) {
+    if (shouldSkipUnpublishedCase({ pid, task, c, active, pubLogin, kind, seen, seenLogin })) continue;
+    const meta = candidateRunMeta(task, c.id, root);
+    if (!meta.published_in_batch) items.push(buildUnpublishedItem(pid, name, task, c, meta));
+  }
+}
+
 export function listUnpublished({ projectIds = null, kind = null, root = workspace() } = {}) {
   const filterProjects = Array.isArray(projectIds) && projectIds.length ? new Set(projectIds) : null;
   const tasks = listCandidateTasks(root)
@@ -719,47 +1437,11 @@ export function listUnpublished({ projectIds = null, kind = null, root = workspa
     const pid = task?.project_id;
     if (!pid || (filterProjects && !filterProjects.has(pid))) continue;
     const { active, name, pubLogin } = lookup(pid);
-    if (!active) continue;
-    for (const c of Array.isArray(task.cases) ? task.cases : []) {
-      const cKind = c.kind || 'ui';
-      if (isLoginCandidate(task, c)) {
-        if (pubLogin[cKind] || seenLogin.has(`${pid}\0${cKind}`)) continue;
-        seenLogin.add(`${pid}\0${cKind}`);
-      }
-      const key = `${pid}\0${c.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      if (active.has(c.id)) continue;
-      if (kind && cKind !== kind) continue;
-      const meta = candidateRunMeta(task, c.id, root);
-      if (meta.published_in_batch) continue;
-      items.push({
-        project_id: pid,
-        project_name: name,
-        case_id: c.id,
-        kind: cKind,
-        title: c.title || c.id,
-        module: c.module || '',
-        priority: c.priority || 'P1',
-        category: c.extensions?.category || '',
-        replayable: 0,
-        depends_on: JSON.stringify(projects.dependsOn(c)),
-        created_at: task.created_at || null,
-        is_candidate: true,
-        candidate_id: task.id,
-        candidate_status: meta.candidate_status,
-        unpublished_reason: meta.unpublished_reason,
-        last_run_id: meta.last_run_id,
-        last_run_at: meta.last_run_at,
-        last_status: meta.last_status,
-        state: candidateRowState(meta),
-      });
-    }
+    if (active) collectTaskUnpublishedItems({ task, pid, active, name, pubLogin, kind, seen, seenLogin, items, root });
   }
   return items;
 }
 
-// Read one staged candidate case definition with its latest verification status.
 export function getCandidateCase(candidateId, caseId, { root = workspace() } = {}) {
   const task = read(candidateId, root);
   const found = (task.cases ?? []).find((c) => c.id === caseId);

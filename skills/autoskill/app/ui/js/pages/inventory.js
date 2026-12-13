@@ -1,8 +1,9 @@
-// Feature Inventory: discovered pages, features, controls, constraint provenance/unknown tags, and state transitions.
+// Feature Inventory: discovered pages, features, controls, constraint provenance/unknown tags, and 8-dimension coverage bar.
 import { Component, h } from '../../vendor/preact-10.29.1.js';
-import { api, attempt, fmtNumber, go, href, refresh, route, scope, toast } from '../core.js';
+import { api, attempt, fmtNumber, fmtPercent, go, href, refresh, route, scope, toast } from '../core.js';
 import { projectIndex } from '../shell.js';
 import { Glyph } from '../ui-components.js';
+import { EIGHT_METRICS, readMetricDetail } from './dashboard.js';
 
 const PROVENANCE_META = {
   dom: ['accent', 'DOM'],
@@ -11,9 +12,9 @@ const PROVENANCE_META = {
   observed: ['', '实测'],
 };
 
-async function fetchInventory(projectId) {
+async function fetchOptional(path) {
   try {
-    return await api(`/projects/${encodeURIComponent(projectId)}/inventory`);
+    return await api(path);
   } catch (error) {
     if (error.status === 404 || error.status === 405) return null;
     throw error;
@@ -27,10 +28,14 @@ export async function readView({ isCurrent }) {
   if (!isCurrent()) return null;
   const preferred = params.get('project') || scope().projects[0];
   const project = projects.find((item) => item.id === preferred) ?? projects[0] ?? null;
-  if (!project) return { projects, project: null, inventory: null };
-  const inventory = await fetchInventory(project.id);
+  if (!project) return { projects, project: null, inventory: null, coverage: null };
+  const encoded = encodeURIComponent(project.id);
+  const [inventory, coverage] = await Promise.all([
+    fetchOptional(`/projects/${encoded}/inventory`),
+    fetchOptional(`/projects/${encoded}/coverage/matrix`),
+  ]);
   if (!isCurrent()) return null;
-  return { projects, project, inventory };
+  return { projects, project, inventory, coverage };
 }
 
 function isUnknownConstraint(constraint) {
@@ -41,32 +46,31 @@ function isUnknownConstraint(constraint) {
   return val === 'unknown' || val === '未知' || val === '';
 }
 
+function normalizeObjectConstraints(obj) {
+  return Object.entries(obj).map(([name, val]) => ({
+    key: name,
+    name,
+    value: typeof val === 'object' && val !== null ? (val.limit ?? val.value ?? '') : String(val ?? ''),
+    provenance: typeof val === 'object' && val !== null ? String(val.provenance || val.source || '').toLowerCase() : '',
+    unknown: isUnknownConstraint(val),
+  }));
+}
+
 function normalizeConstraints(raw) {
   if (!raw) return [];
-  if (Array.isArray(raw)) {
-    return raw.map((item, index) => {
-      if (typeof item === 'string') {
-        return { key: `${item}-${index}`, name: item, value: '', provenance: '', unknown: isUnknownConstraint(item) };
-      }
-      return {
-        key: `${item.name || item.key || 'c'}-${index}`,
-        name: item.name || item.key || item.type || '约束',
-        value: item.limit ?? item.value ?? item.rule ?? '',
-        provenance: String(item.provenance || item.source || '').toLowerCase(),
-        unknown: isUnknownConstraint(item),
-      };
-    });
-  }
-  if (typeof raw === 'object') {
-    return Object.entries(raw).map(([name, val]) => ({
-      key: name,
-      name,
-      value: typeof val === 'object' && val !== null ? (val.limit ?? val.value ?? '') : String(val ?? ''),
-      provenance: typeof val === 'object' && val !== null ? String(val.provenance || val.source || '').toLowerCase() : '',
-      unknown: isUnknownConstraint(val),
-    }));
-  }
-  return [];
+  if (!Array.isArray(raw)) return typeof raw === 'object' ? normalizeObjectConstraints(raw) : [];
+  return raw.map((item, index) => {
+    if (typeof item === 'string') {
+      return { key: `${item}-${index}`, name: item, value: '', provenance: '', unknown: isUnknownConstraint(item) };
+    }
+    return {
+      key: `${item.name || item.key || 'c'}-${index}`,
+      name: item.name || item.key || item.type || '约束',
+      value: item.limit ?? item.value ?? item.rule ?? '',
+      provenance: String(item.provenance || item.source || '').toLowerCase(),
+      unknown: isUnknownConstraint(item),
+    };
+  });
 }
 
 function normalizePages(inventory) {
@@ -117,7 +121,7 @@ function countInventory(pages, transitions) {
 function ProvenanceTag({ provenance }) {
   if (!provenance) return null;
   const [cls, label] = PROVENANCE_META[provenance] || ['', provenance];
-  return h('span', { class: 'tag' + (cls ? ' ' + cls : ''), title: `来源：${label}` }, label);
+  return h('span', { class: cls ? `tag ${cls}` : 'tag', title: `来源：${label}` }, label);
 }
 
 function ConstraintTags({ constraints }) {
@@ -141,28 +145,31 @@ function ControlRow({ control }) {
     h('td', null, h(ConstraintTags, { constraints })));
 }
 
+function collectPageControls(features, directControls) {
+  const nested = [];
+  for (const feat of features) {
+    for (const ctrl of Array.isArray(feat.controls) ? feat.controls : []) {
+      nested.push({ ...ctrl, name: ctrl.name || ctrl.label || feat.name });
+    }
+  }
+  return [...directControls, ...nested];
+}
+
+function filterPageItems(list, page, onlyUnknown, keyword, constraintField) {
+  return list.filter((item) => {
+    const constraints = normalizeConstraints(item[constraintField] || item.limits || item.rules);
+    if (onlyUnknown && !constraints.some((c) => c.unknown)) return false;
+    if (!keyword) return true;
+    return [page.name, page.url, item.name, item.id, item.type, item.kind].join(' ').toLowerCase().includes(keyword);
+  });
+}
+
 function PageSection({ page, onlyUnknown, keyword }) {
   const features = Array.isArray(page.features) ? page.features : [];
   const directControls = Array.isArray(page.controls) ? page.controls : [];
-  const allControls = [
-    ...directControls,
-    ...features.flatMap((feat) => (Array.isArray(feat.controls) ? feat.controls : []).map((ctrl) => ({
-      ...ctrl,
-      name: ctrl.name || ctrl.label || feat.name,
-    }))),
-  ];
-  const visibleControls = allControls.filter((ctrl) => {
-    const constraints = normalizeConstraints(ctrl.constraints || ctrl.limits);
-    if (onlyUnknown && !constraints.some((c) => c.unknown)) return false;
-    if (!keyword) return true;
-    return [page.name, page.url, ctrl.name, ctrl.id, ctrl.type].join(' ').toLowerCase().includes(keyword);
-  });
-  const visibleFeatures = features.filter((feat) => {
-    const constraints = normalizeConstraints(feat.constraints || feat.rules);
-    if (onlyUnknown && !constraints.some((c) => c.unknown)) return false;
-    if (!keyword) return true;
-    return [page.name, page.url, feat.id, feat.name, feat.kind].join(' ').toLowerCase().includes(keyword);
-  });
+  const allControls = collectPageControls(features, directControls);
+  const visibleControls = filterPageItems(allControls, page, onlyUnknown, keyword, 'constraints');
+  const visibleFeatures = filterPageItems(features, page, onlyUnknown, keyword, 'constraints');
   if ((onlyUnknown || keyword) && !visibleControls.length && !visibleFeatures.length) return null;
   const prov = String(page.provenance || page.source || '').toLowerCase();
   return h('section', { class: 'card' },
@@ -175,15 +182,37 @@ function PageSection({ page, onlyUnknown, keyword }) {
     visibleFeatures.length > 0 && h('div', { class: 'card-body stack', style: 'gap:8px;padding-bottom:8px' },
       h('div', { class: 'sub' }, '已发现功能点'),
       h('div', { class: 'row wrap', style: 'gap:8px' }, visibleFeatures.map((feat, idx) => {
-        const constraints = normalizeConstraints(feat.constraints || feat.rules);
-        const hasUnknown = constraints.some((c) => c.unknown);
-        return h('span', { key: feat.id || idx, class: hasUnknown ? 'status blocked' : 'tag' },
-          feat.id ? `${feat.id} · ${feat.name || ''}` : (feat.name || '功能点'));
+        const hasUnknown = normalizeConstraints(feat.constraints || feat.rules).some((c) => c.unknown);
+        const label = feat.feature_id || feat.id
+          ? `${feat.feature_id || feat.id} · ${feat.name || ''}`
+          : (feat.name || '功能点');
+        return h('span', { key: feat.feature_id || feat.id || idx, class: hasUnknown ? 'status blocked' : 'tag' }, label);
       }))),
     visibleControls.length > 0 && h('div', { class: 'table-scroll', style: 'margin-top:8px' },
       h('table', { class: 'table' },
         h('thead', null, h('tr', null, ['控件', '类型', '来源', '约束与未知边界'].map((head) => h('th', { key: head }, head)))),
         h('tbody', null, visibleControls.map((ctrl, idx) => h(ControlRow, { key: ctrl.id || idx, control: ctrl }))))));
+}
+
+function InventoryCoverageStrip({ coverage }) {
+  if (!coverage) return null;
+  const blocked = coverage?.blocked?.count ?? coverage?.summary?.blocked_count ?? 0;
+  const unverified = coverage?.unverified?.count ?? coverage?.summary?.unverified_count ?? 0;
+  const complete = coverage?.summary?.evidence_complete_count ?? 0;
+  const total = coverage?.summary?.cases_total ?? 0;
+  return h('section', { class: 'card card-body', 'aria-label': '清单关联覆盖率' },
+    h('div', { class: 'row wrap', style: 'gap:8px;margin-bottom:10px;align-items:center' },
+      h('b', { style: 'font-size:var(--t-sm)' }, '八维覆盖与证据摘要'),
+      h('span', { class: 'status blocked' }, h(Glyph, { name: 'blocked' }), `受阻 ${fmtNumber(blocked)}`),
+      h('span', { class: 'status idle' }, h(Glyph, { name: 'info' }), `未验证 ${fmtNumber(unverified)}`),
+      h('span', { class: 'tag accent' }, `证据完整 ${fmtNumber(complete)} / ${fmtNumber(total)}`)),
+    h('div', { class: 'stats', style: 'margin-top:0;gap:18px' },
+      EIGHT_METRICS.map((spec) => {
+        const m = readMetricDetail(coverage, spec.aliases);
+        return h('div', { key: spec.key, class: 'stat' },
+          h('span', { class: 'stat-value', style: 'font-size:var(--t-md)' }, m.unknown || m.rate === null ? '未知' : fmtPercent(m.rate)),
+          h('span', { class: 'stat-label' }, spec.label));
+      })));
 }
 
 function TransitionsCard({ transitions }) {
@@ -217,7 +246,7 @@ export class View extends Component {
     refresh();
   };
 
-  render({ projects, project, inventory }, { query, onlyUnknown }) {
+  render({ projects, project, inventory, coverage }, { query, onlyUnknown }) {
     if (!project) {
       return [
         h('div', { class: 'page-head' }, h('h1', null, '功能清单')),
@@ -225,9 +254,8 @@ export class View extends Component {
       ];
     }
     const pages = normalizePages(inventory);
-    const transitions = Array.isArray(inventory?.transitions || inventory?.state_transitions)
-      ? (inventory.transitions || inventory.state_transitions)
-      : [];
+    const rawTrans = inventory?.transitions || inventory?.state_transitions;
+    const transitions = Array.isArray(rawTrans) ? rawTrans : [];
     const stats = countInventory(pages, transitions);
     const keyword = query.trim().toLowerCase();
     const hasData = pages.length > 0 || transitions.length > 0;
@@ -241,6 +269,7 @@ export class View extends Component {
           h('a', { class: 'btn', href: href('coverage', { project: project.id }) }, h(Glyph, { name: 'spark' }), '覆盖矩阵'),
           h('button', { class: 'btn primary', type: 'button', onClick: (event) => this.generateDesign(project.id, event.currentTarget) },
             h(Glyph, { name: 'spark' }), '生成确定性场景'))),
+      h(InventoryCoverageStrip, { coverage }),
       hasData ? [
         h('section', { class: 'card card-body' },
           h('div', { class: 'row wrap', style: 'justify-content:space-between;gap:12px' },

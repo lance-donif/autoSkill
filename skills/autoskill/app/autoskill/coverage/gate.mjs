@@ -4,31 +4,31 @@
 
 import { isValidOutOfScopeReason } from './obligations.mjs';
 
+function collectOutOfScopeCandidates(obligations) {
+  const entries = (obligations.out_of_scope || []).map((item) => [item.target, item.reason, 'out_of_scope']);
+  const groups = [
+    [obligations.features || [], 'feature_id', 'feature'],
+    [obligations.scenarios || [], 'scenario_id', 'scenario'],
+    [obligations.boundaries || [], 'id', 'boundary'],
+    [obligations.requirements || [], 'id', 'requirement'],
+  ];
+  for (const [list, idKey, kind] of groups) {
+    for (const item of list) {
+      if (item.out_of_scope) entries.push([item[idKey], item.out_of_scope_reason, kind]);
+    }
+  }
+  return entries;
+}
+
 function collectInvalidOutOfScope(obligations) {
   const invalid = [];
   const seen = new Set();
-  const check = (target, reason, kind) => {
-    if (isValidOutOfScopeReason(reason)) return;
+  for (const [target, reason, kind] of collectOutOfScopeCandidates(obligations)) {
+    if (isValidOutOfScopeReason(reason)) continue;
     const key = `${kind}:${target}`.toLowerCase();
-    if (seen.has(key)) return;
+    if (seen.has(key)) continue;
     seen.add(key);
     invalid.push({ kind, target, reason: reason || '未说明原因' });
-  };
-
-  for (const item of obligations.out_of_scope || []) {
-    check(item.target, item.reason, 'out_of_scope');
-  }
-  for (const feat of obligations.features || []) {
-    if (feat.out_of_scope) check(feat.feature_id, feat.out_of_scope_reason, 'feature');
-  }
-  for (const sc of obligations.scenarios || []) {
-    if (sc.out_of_scope) check(sc.scenario_id, sc.out_of_scope_reason, 'scenario');
-  }
-  for (const b of obligations.boundaries || []) {
-    if (b.out_of_scope) check(b.id, b.out_of_scope_reason, 'boundary');
-  }
-  for (const r of obligations.requirements || []) {
-    if (r.out_of_scope) check(r.id, r.out_of_scope_reason, 'requirement');
   }
   return invalid;
 }
@@ -48,13 +48,13 @@ export function evaluateDesignCoverageGate({
   const fMetric = matrixResult.metric_details.feature_design_coverage;
   const sMetric = matrixResult.metric_details.scenario_design_coverage;
 
-  if (fMetric.denominator === 0) {
+  if (fMetric.denominator === 0 || fMetric.rate === null) {
     blockers.push('未发现任何有效范围内的功能点，无法判定设计覆盖就绪');
   } else if (fMetric.rate < minFeatureDesign) {
     blockers.push(`功能点设计覆盖率 ${Math.round(fMetric.rate * 100)}% 低于要求 ${Math.round(minFeatureDesign * 100)}%（${fMetric.numerator}/${fMetric.denominator}）`);
   }
 
-  if (sMetric.denominator > 0 && sMetric.rate < minScenarioDesign) {
+  if (sMetric.denominator > 0 && sMetric.rate !== null && sMetric.rate < minScenarioDesign) {
     blockers.push(`必测场景设计覆盖率 ${Math.round(sMetric.rate * 100)}% 低于要求 ${Math.round(minScenarioDesign * 100)}%（${sMetric.numerator}/${sMetric.denominator}）`);
   }
 
@@ -87,42 +87,54 @@ export function evaluateDesignCoverageGate({
   };
 }
 
+function checkMetricBelowThreshold(detail, threshold, messagePrefix, blockers) {
+  if (detail.denominator > 0 && detail.rate !== null && detail.rate < threshold) {
+    blockers.push(`${messagePrefix}（${detail.numerator}/${detail.denominator}）`);
+  }
+}
+
 function checkCompletionMetricBlockers(matrixResult, thresholds, blockers) {
   const details = matrixResult.metric_details;
-  const minExecution = thresholds.execution_coverage ?? 1;
-  const minAssertion = thresholds.assertion_coverage ?? 1;
-  const minBoundary = thresholds.boundary_coverage ?? 1;
-  const minEquivalence = thresholds.equivalence_coverage ?? 1;
-  const minRequirement = thresholds.requirement_coverage ?? 1;
-
   if (details.feature_design_coverage.denominator === 0 && details.execution_coverage.denominator === 0) {
     blockers.push('没有可度量的功能点或用例，禁止宣称完整覆盖');
     return;
   }
-  if (details.feature_design_coverage.denominator > 0 && details.feature_design_coverage.rate < 1) {
-    blockers.push(`存在未设计功能点（${details.feature_design_coverage.numerator}/${details.feature_design_coverage.denominator}）`);
+  checkMetricBelowThreshold(details.feature_design_coverage, 1, '存在未设计功能点', blockers);
+  checkMetricBelowThreshold(details.scenario_design_coverage, 1, '存在未设计必测场景', blockers);
+  checkMetricBelowThreshold(details.boundary_coverage, thresholds.boundary_coverage ?? 1, '必测边界验证覆盖不足', blockers);
+  if (thresholds.require_equivalence !== false) {
+    checkMetricBelowThreshold(details.equivalence_coverage, thresholds.equivalence_coverage ?? 1, '等价类验证覆盖不足', blockers);
   }
-  if (details.scenario_design_coverage.denominator > 0 && details.scenario_design_coverage.rate < 1) {
-    blockers.push(`存在未设计必测场景（${details.scenario_design_coverage.numerator}/${details.scenario_design_coverage.denominator}）`);
-  }
-  if (details.boundary_coverage.denominator > 0 && details.boundary_coverage.rate < minBoundary) {
-    blockers.push(`必测边界验证覆盖不足（${details.boundary_coverage.numerator}/${details.boundary_coverage.denominator}）`);
-  }
-  if (thresholds.require_equivalence !== false
-    && details.equivalence_coverage.denominator > 0
-    && details.equivalence_coverage.rate < minEquivalence) {
-    blockers.push(`等价类验证覆盖不足（${details.equivalence_coverage.numerator}/${details.equivalence_coverage.denominator}）`);
-  }
-  if (details.execution_coverage.denominator === 0) {
+  if (details.execution_coverage.denominator === 0 || details.execution_coverage.rate === null) {
     blockers.push('没有已计划的用例，无法证明完整覆盖');
-  } else if (details.execution_coverage.rate < minExecution) {
+  } else if (details.execution_coverage.rate < (thresholds.execution_coverage ?? 1)) {
     blockers.push(`存在未执行用例（已执行 ${details.execution_coverage.numerator}/${details.execution_coverage.denominator}）`);
   }
-  if (details.assertion_coverage.denominator > 0 && details.assertion_coverage.rate < minAssertion) {
-    blockers.push(`存在缺少有效断言验证的已执行用例（${details.assertion_coverage.numerator}/${details.assertion_coverage.denominator}）`);
+  checkMetricBelowThreshold(details.assertion_coverage, thresholds.assertion_coverage ?? 1, '存在缺少独立断言验证的用例', blockers);
+  checkMetricBelowThreshold(details.requirement_coverage, thresholds.requirement_coverage ?? 1, '已登记需求缺少完整验证证据', blockers);
+}
+
+function checkCompletionContextBlockers(matrixResult, gaps, invalidOutOfScope, thresholds, blockers, warnings) {
+  const uncoveredFeatures = gaps?.by_category?.uncovered_features || [];
+  if (uncoveredFeatures.length > 0) {
+    blockers.push(`有 ${uncoveredFeatures.length} 个已知功能点未覆盖用例`);
   }
-  if (details.requirement_coverage.denominator > 0 && details.requirement_coverage.rate < minRequirement) {
-    blockers.push(`已登记需求缺少完整验证证据（${details.requirement_coverage.numerator}/${details.requirement_coverage.denominator}）`);
+  if (matrixResult.blocked.count > 0) {
+    blockers.push(`存在 ${matrixResult.blocked.count} 条阻塞用例，未完成完整验证`);
+  }
+  if (matrixResult.unverified.count > 0) {
+    blockers.push(`存在 ${matrixResult.unverified.count} 条未验证用例（缺少独立断言或有效执行证据）`);
+  }
+  if (invalidOutOfScope.length > 0) {
+    blockers.push(`有 ${invalidOutOfScope.length} 项 out_of_scope 缺少有效理由，不能免检`);
+  }
+  if (matrixResult.unknown_scope.count > 0) {
+    warnings.push(`存在 ${matrixResult.unknown_scope.count} 项未知约束或范围外未归属项，报告需如实披露`);
+  }
+  const replayDetails = matrixResult.metric_details.automated_replay_coverage;
+  const requireReplay = thresholds.require_automation === true || thresholds.require_replay === true;
+  if (requireReplay && replayDetails.denominator > 0 && (replayDetails.rate ?? 0) < 1) {
+    blockers.push(`冷回放自动化验证未全部通过（${replayDetails.numerator}/${replayDetails.denominator}）`);
   }
 }
 
@@ -138,42 +150,16 @@ export function evaluateCompletionCoverageGate({
   const invalidOutOfScope = collectInvalidOutOfScope(obligations);
 
   checkCompletionMetricBlockers(matrixResult, thresholds, blockers);
-
-  const uncoveredFeatures = gaps?.by_category?.uncovered_features || [];
-  if (uncoveredFeatures.length > 0) {
-    blockers.push(`有 ${uncoveredFeatures.length} 个已知功能点未覆盖用例`);
-  }
-
-  if (matrixResult.blocked.count > 0) {
-    blockers.push(`存在 ${matrixResult.blocked.count} 条阻塞用例，未完成完整验证`);
-  }
-  if (matrixResult.unverified.count > 0) {
-    blockers.push(`存在 ${matrixResult.unverified.count} 条未验证用例（缺少有效执行证据）`);
-  }
-  if (invalidOutOfScope.length > 0) {
-    blockers.push(`有 ${invalidOutOfScope.length} 项 out_of_scope 缺少有效理由，不能免检`);
-  }
-  if (matrixResult.unknown_scope.count > 0) {
-    warnings.push(`存在 ${matrixResult.unknown_scope.count} 项未知约束或范围外未归属项，报告需如实披露`);
-  }
-
-  const autoDetails = matrixResult.metric_details.automation_coverage;
-  if (thresholds.require_automation === true && autoDetails.denominator > 0 && autoDetails.rate < 1) {
-    blockers.push(`冷回放自动化验证未全部通过（${autoDetails.numerator}/${autoDetails.denominator}）`);
-  }
+  checkCompletionContextBlockers(matrixResult, gaps, invalidOutOfScope, thresholds, blockers, warnings);
 
   const canClaimFullCoverage = blockers.length === 0;
   const failedCount = evidence?.buckets?.failed?.length ?? matrixResult.pass_rate?.failed ?? 0;
   const canClaimAllPassed = canClaimFullCoverage && failedCount === 0 && (matrixResult.pass_rate?.judged ?? 0) > 0;
 
   let verdict = 'incomplete';
-  if (canClaimAllPassed) {
-    verdict = 'complete_pass';
-  } else if (canClaimFullCoverage) {
-    verdict = 'complete_with_failures';
-  } else if (matrixResult.blocked.count > 0) {
-    verdict = 'blocked';
-  }
+  if (canClaimAllPassed) verdict = 'complete_pass';
+  else if (canClaimFullCoverage) verdict = 'complete_with_failures';
+  else if (matrixResult.blocked.count > 0) verdict = 'blocked';
 
   return {
     gate: 'completion_coverage',

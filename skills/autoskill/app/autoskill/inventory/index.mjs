@@ -1,6 +1,10 @@
-// Public API surface for P0 Feature Inventory & SQLite Schema.
+// Public API surface for Feature Inventory & SQLite Schema.
 export {
+  deleteAsset,
   getInventory,
+  hydrateControl,
+  hydrateFeature,
+  hydratePage,
   listControls,
   listFeatures,
   listPages,
@@ -15,13 +19,24 @@ export {
 export {
   ALL_CONSTRAINT_KEYS,
   BOUND_CONSTRAINT_KEYS,
+  buildControlLocator,
   CONSTRAINT_SOURCES,
+  CONTROL_KINDS,
+  constraintSourceRank,
+  deriveInputType,
+  EXTENDED_CONSTRAINT_KEYS,
+  extractConstraintSources,
   extractControlConstraints,
+  InventoryError,
+  inferControlKind,
   mergeConstraints,
   normalizeConstraintSource,
   normalizeConstraints,
+  pickHigherConstraintSource,
   summarizeUnknownBounds,
   UNKNOWN_BOUND,
+  unwrapConstraints,
+  unwrapConstraintValue,
 } from './constraints.mjs';
 export {
   canonicalizeControlId,

@@ -2,9 +2,12 @@
 import { evaluatePlaybookCoverage } from './control-playbooks.mjs';
 import {
   buildCoverageMatrix,
+  buildStructuredEvidence,
   classifyGaps,
   collectEvidence,
   deriveObligations,
+  EIGHT_METRIC_DEFS,
+  EIGHT_METRIC_KEYS,
   evaluateCompletionCoverageGate,
   evaluateCoverageEngine,
   evaluateDesignCoverageGate,
@@ -160,6 +163,35 @@ function scenarioListForCase(item, index) {
   throw new Error(`第 ${index + 1} 条用例（${item.id || item.title}）缺少 scenario 字段，必须关联到 features[].scenarios[].id`);
 }
 
+function validateFeatureScenarios(feat, fid, fname, scenarioMap) {
+  if (!Array.isArray(feat.scenarios) || feat.scenarios.length === 0) {
+    throw new Error(`功能点 ${fid}（${fname}）缺少非空 scenarios 场景数组`);
+  }
+  const scenarios = [];
+  for (let j = 0; j < feat.scenarios.length; j += 1) {
+    const sc = feat.scenarios[j];
+    if (!isRecord(sc) || !String(sc.id || '').trim() || !String(sc.name || '').trim()) {
+      throw new Error(`功能点 ${fid} 的第 ${j + 1} 个场景缺少 id 或 name`);
+    }
+    const sid = String(sc.id).trim();
+    if (scenarioMap.has(sid)) throw new Error(`场景 id 重复：${sid}`);
+    const rawType = sc.type ?? sc.kind;
+    const normalizedSc = {
+      id: sid,
+      type: normalizeScenarioType(rawType),
+      raw_type: String(rawType ?? '').trim(),
+      name: String(sc.name).trim(),
+      option: sc.option !== undefined && sc.option !== null ? String(sc.option).trim() : '',
+      feature_id: fid,
+      feature_name: fname,
+      module: String(feat.module || '未分组').trim() || '未分组',
+    };
+    scenarioMap.set(sid, normalizedSc);
+    scenarios.push(normalizedSc);
+  }
+  return scenarios;
+}
+
 function validateFeatures(rawFeatures) {
   if (!Array.isArray(rawFeatures) || rawFeatures.length === 0) {
     throw new Error('三级结构要求提供非空 features 功能点数组');
@@ -176,31 +208,7 @@ function validateFeatures(rawFeatures) {
     if (!fid || !fname) throw new Error(`第 ${i + 1} 个功能点缺少 id 或 name`);
     if (featureMap.has(fid)) throw new Error(`功能点 id 重复：${fid}`);
     const kind = normalizeFeatureKind(feat.kind);
-    if (!Array.isArray(feat.scenarios) || feat.scenarios.length === 0) {
-      throw new Error(`功能点 ${fid}（${fname}）缺少非空 scenarios 场景数组`);
-    }
-    const scenarios = [];
-    for (let j = 0; j < feat.scenarios.length; j += 1) {
-      const sc = feat.scenarios[j];
-      if (!isRecord(sc) || !String(sc.id || '').trim() || !String(sc.name || '').trim()) {
-        throw new Error(`功能点 ${fid} 的第 ${j + 1} 个场景缺少 id 或 name`);
-      }
-      const sid = String(sc.id).trim();
-      if (scenarioMap.has(sid)) throw new Error(`场景 id 重复：${sid}`);
-      const rawType = sc.type ?? sc.kind;
-      const normalizedSc = {
-        id: sid,
-        type: normalizeScenarioType(rawType),
-        raw_type: String(rawType ?? '').trim(),
-        name: String(sc.name).trim(),
-        option: sc.option !== undefined && sc.option !== null ? String(sc.option).trim() : '',
-        feature_id: fid,
-        feature_name: fname,
-        module: String(feat.module || '未分组').trim() || '未分组',
-      };
-      scenarioMap.set(sid, normalizedSc);
-      scenarios.push(normalizedSc);
-    }
+    const scenarios = validateFeatureScenarios(feat, fid, fname, scenarioMap);
     const normalizedFeat = {
       id: fid,
       module: String(feat.module || '未分组').trim() || '未分组',
@@ -262,7 +270,7 @@ export function normalizeDesign(payload, { strictStructure = true } = {}) {
     const primary = scenarioMap.get(scIds[0]);
     const id = String(item.id || `TC-${String(idx + 1).padStart(3, '0')}`).trim();
     if (Array.isArray(item.covers)) explicitCoversIds.add(id);
-    const row = {
+    cases.push({
       ...item,
       id,
       module: String(item.module || primary.module || '未分组').trim() || '未分组',
@@ -273,8 +281,7 @@ export function normalizeDesign(payload, { strictStructure = true } = {}) {
       scenario_id: primary.id,
       scenario_type: primary.type,
       scenario_name: primary.name,
-    };
-    cases.push(row);
+    });
     caseScenarios.set(id, scIds);
   }
   return {
@@ -332,6 +339,26 @@ function missingToggleScenarios(feature, scenarios) {
   return missing;
 }
 
+function requiredEnumScenarios(feature, scenarios) {
+  const missing = [];
+  const opts = Array.isArray(feature.options) ? feature.options : [];
+  if (!opts.length) {
+    if (!hasScenarioType(scenarios, '选项')) missing.push({ key: `${feature.id}:选项`, label: `${feature.id}:选项(缺失)` });
+    return missing;
+  }
+  for (const opt of opts) {
+    const target = opt.toLowerCase();
+    const matched = scenarios.some((sc) => (
+      (sc.option && sc.option.toLowerCase() === target)
+      || sc.name.toLowerCase().includes(target)
+    ));
+    if (!matched) {
+      missing.push({ key: `${feature.id}:选项:${opt}`, label: `${feature.id}:选项:${opt}(缺失)` });
+    }
+  }
+  return missing;
+}
+
 export function requiredScenarios(feature) {
   const kind = normalizeFeatureKind(feature.kind);
   const scenarios = (Array.isArray(feature.scenarios) ? feature.scenarios : []).map((sc) => ({
@@ -350,27 +377,8 @@ export function requiredScenarios(feature) {
     }
     return missing;
   }
-  if (kind === 'enum') {
-    const opts = Array.isArray(feature.options) ? feature.options : [];
-    if (!opts.length) {
-      if (!hasScenarioType(scenarios, '选项')) missing.push({ key: `${feature.id}:选项`, label: `${feature.id}:选项(缺失)` });
-      return missing;
-    }
-    for (const opt of opts) {
-      const target = opt.toLowerCase();
-      const matched = scenarios.some((sc) => (
-        (sc.option && sc.option.toLowerCase() === target)
-        || sc.name.toLowerCase().includes(target)
-      ));
-      if (!matched) {
-        missing.push({ key: `${feature.id}:选项:${opt}`, label: `${feature.id}:选项:${opt}(缺失)` });
-      }
-    }
-    return missing;
-  }
-  if (kind === 'toggle') {
-    return missingToggleScenarios(feature, scenarios);
-  }
+  if (kind === 'enum') return requiredEnumScenarios(feature, scenarios);
+  if (kind === 'toggle') return missingToggleScenarios(feature, scenarios);
   const byKind = {
     action: ['成功', '失败'],
     flow: ['正常', '异常'],
@@ -488,7 +496,7 @@ function collectGranularityWarnings(design) {
 }
 
 function formatPct(value) {
-  if (value === null || value === undefined) return '未采集';
+  if (value === null || value === undefined) return '未知';
   return `${Math.round(value * 100)}%`;
 }
 
@@ -504,7 +512,7 @@ function buildWarningsList({
   if (uncoveredFeatures.length) {
     warnings.push(`有 ${uncoveredFeatures.length} 个功能点尚无对应用例：${uncoveredFeatures.join('、')}`);
   }
-  if (scenarioCoverage < threshold) {
+  if (scenarioCoverage !== null && scenarioCoverage < threshold) {
     const sample = uncoveredScenarios.slice(0, 6).join('、');
     const suffix = uncoveredScenarios.length > 6 ? ` 等共 ${uncoveredScenarios.length} 项` : '';
     warnings.push(
@@ -538,6 +546,7 @@ function buildLegacyFallback(threshold) {
     blocked: { count: 0, case_ids: [], items: [] },
     unverified: { count: 0, case_ids: [], items: [] },
     unknown_scope: { count: 0, items: [] },
+    excluded: { count: 0, items: [] },
     uncovered_features: [],
     uncovered_scenarios: [],
     unattributed_controls: [],
@@ -642,6 +651,7 @@ export function evaluate(
     inventory = null,
     scope = null,
     requirements = null,
+    outOfScope = null,
     executions = null,
     replays = null,
   } = {},
@@ -654,13 +664,21 @@ export function evaluate(
     ? rawDesign
     : normalizeDesign(rawDesign, { strictStructure: true });
 
-  const outOfScope = design.out_of_scope || [];
+  const resolvedOutOfScope = [
+    ...(Array.isArray(design.out_of_scope) ? design.out_of_scope : []),
+    ...(Array.isArray(outOfScope) ? outOfScope.map((o) => (typeof o === 'string' ? { target: o, reason: '范围排除' } : o)) : []),
+  ];
   const { coveredScenarioIds, casesByScenario } = indexCasesByScenario(design, caseStatuses);
-  const stats = evaluateLegacyMatrix(design, outOfScope, coveredScenarioIds, casesByScenario);
+  const stats = evaluateLegacyMatrix(design, resolvedOutOfScope, coveredScenarioIds, casesByScenario);
 
-  const featureCoverage = stats.inScopeFeatures > 0 ? Number((stats.coveredFeaturesCount / stats.inScopeFeatures).toFixed(4)) : 1;
-  const scenarioCoverage = stats.inScopeScenarios > 0 ? Number((stats.coveredScenariosCount / stats.inScopeScenarios).toFixed(4)) : 1;
-  const controlEval = evaluateControlAttribution(design, observed, outOfScope);
+  // Zero denominator NEVER fabricates 1 (100%): unknown/empty denominator strictly yields null.
+  const featureCoverage = stats.inScopeFeatures > 0
+    ? Number((stats.coveredFeaturesCount / stats.inScopeFeatures).toFixed(4))
+    : null;
+  const scenarioCoverage = stats.inScopeScenarios > 0
+    ? Number((stats.coveredScenariosCount / stats.inScopeScenarios).toFixed(4))
+    : null;
+  const controlEval = evaluateControlAttribution(design, observed, resolvedOutOfScope);
   const granularityWarnings = collectGranularityWarnings(design);
   const warnings = buildWarningsList({
     uncoveredFeatures: stats.uncoveredFeatures,
@@ -686,6 +704,7 @@ export function evaluate(
     scope,
     design,
     requirements,
+    outOfScope: resolvedOutOfScope,
     executions: executions ?? caseStatuses,
     replays,
   });
@@ -703,7 +722,7 @@ export function evaluate(
 
   return {
     measured: true,
-    passed: warnings.length === 0,
+    passed: warnings.length === 0 && featureCoverage !== null && scenarioCoverage !== null,
     threshold,
     feature_coverage: featureCoverage,
     scenario_coverage: scenarioCoverage,
@@ -714,6 +733,8 @@ export function evaluate(
     blocked: engine.blocked,
     unverified: engine.unverified,
     unknown_scope: engine.unknown_scope,
+    excluded: engine.excluded,
+    structured_evidence: engine.evidence.structured,
     ...(playbookEval ? { playbook_coverage: playbookEval } : {}),
     counts: {
       features_total: design.features.length,
@@ -744,9 +765,12 @@ export function evaluate(
 
 export {
   buildCoverageMatrix,
+  buildStructuredEvidence,
   classifyGaps,
   collectEvidence,
   deriveObligations,
+  EIGHT_METRIC_DEFS,
+  EIGHT_METRIC_KEYS,
   evaluateCompletionCoverageGate,
   evaluateCoverageEngine,
   evaluateDesignCoverageGate,

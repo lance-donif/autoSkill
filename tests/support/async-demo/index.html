@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>离线多轮对话与异步长任务靶场 (async-demo)</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: system-ui, -apple-system, sans-serif;
+    }
+    body {
+      margin: 0;
+      padding: 20px;
+      background: #f6f8fa;
+      color: #1f2328;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 16px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid #d0d7de;
+    }
+    .badge {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: #eaeef2;
+    }
+    .badge[data-sse-status="connected"] {
+      background: #dafbe1;
+      color: #1a7f37;
+    }
+    .badge[data-sse-status="reconnecting"] {
+      background: #fff8c5;
+      color: #9a6700;
+    }
+    .workbench {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 20px;
+    }
+    section {
+      background: #ffffff;
+      border: 1px solid #d0d7de;
+      border-radius: 8px;
+      padding: 16px;
+    }
+    h1 {
+      font-size: 18px;
+      margin: 0;
+    }
+    h2 {
+      font-size: 15px;
+      margin: 0 0 12px;
+    }
+    .controls {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    input, select, button {
+      font-size: 13px;
+      padding: 6px 10px;
+      border: 1px solid #d0d7de;
+      border-radius: 6px;
+    }
+    input[type="text"] {
+      flex: 1;
+      min-width: 180px;
+    }
+    button {
+      cursor: pointer;
+      background: #0969da;
+      color: #ffffff;
+      border-color: #0969da;
+    }
+    button.secondary {
+      background: #f6f8fa;
+      color: #24292f;
+      border-color: #d0d7de;
+    }
+    .message-list, .job-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      min-height: 160px;
+    }
+    .msg-card, .job-card {
+      padding: 10px 12px;
+      border-radius: 6px;
+      border: 1px solid #d8dee4;
+      background: #f6f8fa;
+      font-size: 13px;
+    }
+    .msg-card[data-card-role="assistant"] {
+      background: #ddf4ff;
+      border-color: #54aeff;
+    }
+    .meta {
+      font-size: 11px;
+      color: #57606a;
+      margin-bottom: 4px;
+    }
+    .artifact-box {
+      margin-top: 8px;
+      padding: 8px;
+      background: #dafbe1;
+      border-radius: 4px;
+      font-size: 12px;
+    }
+    pre {
+      margin: 8px 0 0;
+      padding: 8px;
+      background: #1f2328;
+      color: #f6f8fa;
+      border-radius: 4px;
+      font-size: 12px;
+      overflow-x: auto;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>离线多轮对话与异步长任务工作台</h1>
+    <div>
+      <span id="sse-status" class="badge" data-testid="sse-status" data-sse-status="connecting">SSE 连接中</span>
+      <span id="dup-counter" class="badge" data-testid="duplicate-count">重复提交: 0</span>
+    </div>
+  </header>
+
+  <main class="workbench">
+    <section aria-label="多轮对话面板">
+      <h2>AI 多轮流式对话 (唯一 turn_id / message_id)</h2>
+      <div id="chat-status" class="meta" data-testid="chat-status" data-turn-status="idle" aria-busy="false">
+        当前对话状态: 空闲
+      </div>
+      <div class="controls">
+        <input id="chat-input" type="text" aria-label="对话输入框" placeholder="输入消息（支持 [append] [delay:800] [pause-auto] [drop-sse] [json]）" />
+        <button id="chat-send-btn" type="button">发送消息</button>
+        <button id="chat-pause-btn" type="button" class="secondary">暂停生成</button>
+        <button id="chat-resume-btn" type="button" class="secondary">继续生成</button>
+      </div>
+      <div id="chat-messages" class="message-list" data-testid="chat-messages"></div>
+    </section>
+
+    <section aria-label="异步长任务面板">
+      <h2>异步长任务队列 (唯一 job_id / 进度 / 结果文件)</h2>
+      <div class="controls">
+        <input id="job-name-input" type="text" aria-label="任务名称" value="离线全量数据核验" />
+        <select id="job-scenario-select" aria-label="任务剧本">
+          <option value="standard">标准成功 (0%→30%→70%→100%)</option>
+          <option value="long-305s">超长等待 (>300s 真实计时)</option>
+          <option value="drop-sse">中途 SSE 断线恢复</option>
+          <option value="fail">执行失败终态</option>
+          <option value="cancellable">可取消长任务</option>
+        </select>
+        <input id="job-duration-input" type="number" aria-label="任务耗时毫秒" placeholder="默认耗时(ms)" />
+        <button id="job-submit-btn" type="button">提交长任务</button>
+      </div>
+      <div id="job-list" class="job-list" data-testid="job-list"></div>
+      <pre id="artifact-preview" data-testid="artifact-preview" hidden></pre>
+    </section>
+  </main>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

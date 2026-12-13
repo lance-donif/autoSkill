@@ -1,269 +1,316 @@
-// Dashboard: every figure, chart and list is computed from the same scope.
-import { Component, h } from '../../vendor/preact-10.29.1.js';
-import { api, scope, scopeQuery, bounds, go, href,
-  fmtNumber, fmtPercent, fmtTime, fmtUntil, fmtDuration, CATEGORY, ENGINE, TRIGGER, isDefaultScope } from '../core.js';
-import { errorState } from '../ui.js';
-import { trendChart, trendTable, legend, fillBuckets, splitBar } from '../charts.js';
-import { activeState, stateResults } from '../status-view.js';
+// Dashboard: DSH native minimalist workbench card with authentic 8-dimension coverage and zero fabricated 100%.
+import { h } from '../../vendor/preact-10.29.1.js';
+import { api, attempt, fmtNumber, fmtPercent, fmtTime, go, href, scope, scopeQuery, toast } from '../core.js';
+import { replayOptions } from '../preferences.js';
+import { projectIndex, state } from '../shell.js';
+import { stateResults } from '../status-view.js';
+import { startRun } from '../ui.js';
 import { Glyph, NativeRegion } from '../ui-components.js';
-import { state } from '../shell.js';
 
-const DEFINITIONS = {
-  rate: '最近一批运行通过的目标用例数 ÷ 该批目标用例数。',
-  cases: '截至所选时间范围结束时仍然有效（未归档）的用例数。',
-  passed: '全部步骤成功且所有适用断言通过的用例条次。没有断言时按步骤执行结果判断。',
-  failed: '已开始执行后步骤、断言或结果校验失败的用例条次。',
-  trend: '每个时间段内的用例执行条次，按结果堆叠。范围不超过一天时按小时，否则按天。',
+const MODE_LABELS = {
+  selected: '完整测试',
+  full: '完整测试',
+  ui: '页面测试',
+  api: '接口测试',
+  mixed: '混合流程测试',
 };
-const LIFECYCLE_PHASES = {
+
+const LIFECYCLE_LABELS = {
+  initialized: ['idle', '待启动'],
+  discovering: ['running', '探索盘点'],
   discover: ['running', '探索盘点'],
   inventory: ['running', '功能清单'],
+  designing: ['running', '场景设计'],
   design: ['running', '场景设计'],
+  ready: ['pass', '设计就绪'],
+  executing: ['running', '执行验证'],
   execute: ['running', '执行回归'],
+  verifying: ['blocked', '候选验真'],
   verify: ['blocked', '候选验真'],
-  regress: ['running', '失败优先回归'],
+  regress: ['running', '增量回归'],
+  completed: ['pass', '已完成'],
   settled: ['pass', '已结案'],
   idle: ['idle', '待启动'],
 };
-const COMPACT_METRICS = [
-  { key: 'feature_design', aliases: ['feature_design_coverage', 'feature_design', 'feature_coverage'], label: '功能设计' },
-  { key: 'scenario_design', aliases: ['scenario_design_coverage', 'scenario_design', 'scenario_coverage'], label: '场景设计' },
-  { key: 'boundary', aliases: ['boundary_coverage', 'boundary_value_coverage', 'boundary'], label: '边界值' },
-  { key: 'equivalence', aliases: ['equivalence_coverage', 'equivalence_class_coverage', 'equivalence'], label: '等价类' },
-  { key: 'execution', aliases: ['execution_coverage', 'execution'], label: '执行' },
-  { key: 'assertion', aliases: ['assertion_coverage', 'assertion'], label: '断言' },
-  { key: 'automation', aliases: ['automation_coverage', 'automation'], label: '自动化' },
-  { key: 'requirement', aliases: ['requirement_coverage', 'requirement'], label: '需求' },
+
+export const EIGHT_METRICS = [
+  { key: 'feature_design_coverage', aliases: ['feature_design_coverage'], label: '功能设计' },
+  { key: 'scenario_design_coverage', aliases: ['scenario_design_coverage'], label: '场景设计' },
+  { key: 'equivalence_coverage', aliases: ['equivalence_coverage'], label: '等价类' },
+  { key: 'boundary_coverage', aliases: ['boundary_coverage'], label: '边界值' },
+  { key: 'execution_coverage', aliases: ['execution_coverage'], label: '执行' },
+  { key: 'assertion_coverage', aliases: ['assertion_coverage'], label: '断言' },
+  { key: 'automated_replay_coverage', aliases: ['automated_replay_coverage', 'replay_coverage', 'automation_coverage'], label: '自动化回放' },
+  { key: 'requirement_coverage', aliases: ['requirement_coverage'], label: '需求' },
 ];
-let showTable = false;
-let currentOnly = false;
 
-function normalizeRatio(raw) {
-  if (typeof raw !== 'number' || Number.isNaN(raw)) return null;
-  return raw > 1 ? raw / 100 : raw;
-}
+const UNKNOWN_METRIC = Object.freeze({ rate: null, numerator: 0, denominator: 0, unknown: true });
 
-function readCompactMetric(matrix, aliases) {
-  const bag = matrix?.metrics || matrix?.coverage || matrix || {};
-  for (const name of aliases) {
-    const entry = bag[name];
-    if (entry === undefined || entry === null) continue;
-    if (typeof entry === 'number') return normalizeRatio(entry);
-    if (typeof entry === 'object') {
-      const rate = normalizeRatio(entry.ratio ?? entry.rate ?? entry.percent ?? entry.value);
-      if (rate !== null) return rate;
-      if (typeof entry.covered === 'number' && typeof entry.total === 'number' && entry.total > 0) {
-        return entry.covered / entry.total;
-      }
-    }
+function parseStructuredMetricObject(detail) {
+  if (!detail || typeof detail !== 'object') return null;
+  const denom = typeof detail.denominator === 'number' ? detail.denominator : 0;
+  const num = typeof detail.numerator === 'number' ? detail.numerator : 0;
+  if (detail.unknown || denom <= 0 || typeof detail.rate !== 'number') {
+    return UNKNOWN_METRIC;
   }
-  return null;
+  return { rate: detail.rate, numerator: num, denominator: denom, unknown: false };
 }
 
-function Empty({ glyph, title, actions }) {
-  return h('div', { class: 'empty' }, h('div', { class: 'art' }, h(Glyph, { name: glyph })),
-    h('h3', null, title), actions && h('div', { class: 'row wrap' }, actions));
+function parseRawMetricNumber(raw) {
+  if (typeof raw !== 'number' || Number.isNaN(raw)) return null;
+  const ratio = raw > 1 ? raw / 100 : raw;
+  return { rate: ratio, numerator: null, denominator: null, unknown: false };
 }
 
-function Definition({ text }) {
-  return h('span', { class: 'def', tabIndex: 0, role: 'note', 'aria-label': '统计口径：' + text },
-    h(Glyph, { name: 'info' }), h('span', { class: 'def-text' }, text));
+export function readMetricDetail(coverage, aliases) {
+  const detailsBag = coverage?.metric_details || coverage?.summary?.metric_details || {};
+  const metricsBag = coverage?.metrics || coverage?.summary?.metrics || {};
+  for (const name of aliases) {
+    const parsed = parseStructuredMetricObject(detailsBag[name]) || parseRawMetricNumber(metricsBag[name]);
+    if (parsed) return parsed;
+  }
+  return UNKNOWN_METRIC;
 }
 
-function Kpi({ label, value, note, def, to, batch }) {
-  return h('a', { class: 'kpi' + (batch ? ' hero' : ''), href: to },
-    h('span', { class: 'kpi-label' }, label, h(Definition, { text: def })),
-    h('span', { class: 'kpi-value' }, value),
-    batch && h(NativeRegion, { tag: 'span', class: 'native-inline', version: JSON.stringify(batch), build: () => splitBar(batch) }),
-    note && h('span', { class: 'kpi-note' }, note),
-    h('span', { class: 'kpi-go' }, h(Glyph, { name: 'right' })));
+export function formatMetricDisplay(metric) {
+  if (!metric || metric.unknown || metric.rate === null) return '未知';
+  return fmtPercent(metric.rate);
+}
+
+function pickActiveProject(selection, projects) {
+  if (selection.projects.length > 0) {
+    const found = projects.find((item) => item.id === selection.projects[0]);
+    if (found) return found;
+  }
+  return projects.find((item) => (item.cases?.total ?? 0) > 0) || projects[0] || null;
 }
 
 export async function readView() {
   const selection = scope();
-  const current = currentOnly;
-  const query = scopeQuery();
-  const data = await api('/dashboard' + scopeQuery({ current, limit: 6 }));
-  const coverageProjectId = selection.projects[0] || state.projects[0]?.id || state.allProjects[0]?.id || '';
+  const [data, allProjects] = await Promise.all([
+    api(`/dashboard${scopeQuery({ limit: 5 })}`),
+    projectIndex().catch(() => state.allProjects || []),
+  ]);
+  const validProjects = Array.isArray(allProjects) ? allProjects.filter((p) => !p.broken) : [];
+  const project = pickActiveProject(selection, validProjects);
   let coverage = data.summary?.coverage_metrics || data.coverage || null;
-  if (!coverage && coverageProjectId) {
-    coverage = await api(`/projects/${encodeURIComponent(coverageProjectId)}/coverage/matrix`).catch(() => null);
+  if (!coverage && project?.id) {
+    coverage = await api(`/projects/${encodeURIComponent(project.id)}/coverage/matrix`).catch(() => null);
   }
-  return { ...data, selection, current, query, coverage, coverageProjectId };
+  return { ...data, selection, project, projects: validProjects, coverage };
 }
 
-export function View({ summary, failures, recent, selection, current, query, coverage, coverageProjectId }) {
-  const { results, cases, runs } = summary;
-  const center = (state.status?.role ?? document.documentElement.dataset.role) === 'center';
-  const phase = summary.lifecycle_phase || summary.phase || coverage?.lifecycle_phase || null;
-  if (isDefaultScope(selection) && !cases.total && !runs.total && !results.executions) {
-    return [h(PageHead, { phase }), h('div', { class: 'card' }, h(Empty, {
-      glyph: 'spark', title: '暂无测试记录',
-    }))];
-  }
-  const hasRecent = recent.items.length > 0;
-  return [
-    h(PageHead, { phase }),
-    summaryKpis(results, cases, runs.latest_batch, selection),
-    h(CoverageSummaryCard, { coverage, projectId: coverageProjectId }),
-    h('div', { class: 'dash-grid' + (center ? '' : ' full') },
-      h(TrendCard, { trend: summary.trend, selection, hasRuns: results.executions > 0 }),
-      center && h(TasksCard, { tasks: summary.tasks })),
-    h('div', { class: 'dash-grid' + (hasRecent ? ' even' : ''), style: hasRecent ? undefined : 'grid-template-columns:minmax(0, 1fr)' },
-      h(FailuresCard, { key: query, failures, current }), hasRecent && h(RecentCard, { recent })),
+function deriveOverviewFacts(summary, project, coverage) {
+  const featDetail = readMetricDetail(coverage, ['feature_design_coverage']);
+  const execDetail = readMetricDetail(coverage, ['execution_coverage']);
+  const covSummary = coverage?.summary || {};
+  const results = summary?.results || {};
+  const casesTotal = covSummary.cases_total ?? project?.cases?.total ?? summary?.cases?.total ?? 0;
+
+  const featTotal = featDetail.unknown ? 0 : featDetail.denominator;
+  const featCovered = featDetail.unknown ? 0 : featDetail.numerator;
+  const execTotal = execDetail.unknown ? casesTotal : execDetail.denominator;
+  const execCovered = execDetail.unknown ? (covSummary.executed_count ?? 0) : execDetail.numerator;
+
+  const passed = covSummary.passed_count ?? coverage?.pass_rate?.passed ?? results.passed ?? 0;
+  const failed = covSummary.failed_count ?? coverage?.pass_rate?.failed ?? results.failed ?? 0;
+  const blocked = coverage?.blocked?.count ?? covSummary.blocked_count ?? results.blocked ?? 0;
+  const unverified = coverage?.unverified?.count ?? covSummary.unverified_count ?? 0;
+  const excluded = coverage?.excluded?.count ?? covSummary.excluded_count ?? 0;
+  const evidenceComplete = covSummary.evidence_complete_count ?? 0;
+
+  const denomSum = featTotal + execTotal;
+  const numSum = featCovered + execCovered;
+  const progressRatio = denomSum > 0 ? Math.min(1, Math.max(0, numSum / denomSum)) : null;
+
+  return {
+    featCovered,
+    featTotal,
+    execCovered,
+    execTotal,
+    casesTotal,
+    passed,
+    failed,
+    blocked,
+    unverified,
+    excluded,
+    evidenceComplete,
+    progressRatio,
+  };
+}
+
+function derivePendingTodos(coverage, facts) {
+  const byCat = coverage?.gaps?.by_category || {};
+  const uncoveredFeatures = byCat.uncovered_features?.length || Math.max(0, facts.featTotal - facts.featCovered);
+  const unexecuted = byCat.unexecuted_cases?.length
+    || Math.max(0, facts.execTotal - facts.execCovered - facts.blocked - facts.unverified);
+  const entries = [
+    [uncoveredFeatures, 'fail', `${uncoveredFeatures} 个功能未验证`],
+    [byCat.missing_boundaries?.length ?? 0, 'fail', `${byCat.missing_boundaries?.length ?? 0} 个边界场景缺失`],
+    [byCat.missing_equivalence?.length ?? 0, 'blocked', `${byCat.missing_equivalence?.length ?? 0} 个等价类场景缺失`],
+    [facts.unverified, 'blocked', `${facts.unverified} 条用例缺少独立断言或版本证据`],
+    [unexecuted, 'idle', `${unexecuted} 条用例待执行`],
+    [facts.blocked, 'blocked', `${facts.blocked} 条用例执行受阻`],
+    [byCat.unknown_constraints?.length ?? (coverage?.unknown_scope?.count ?? 0), 'idle', `${byCat.unknown_constraints?.length ?? (coverage?.unknown_scope?.count ?? 0)} 项未知约束待确认`],
   ];
+  return entries.filter(([count]) => count > 0).map(([, tone, text]) => ({ tone, text }));
 }
 
-function CoverageSummaryCard({ coverage, projectId }) {
-  const target = href('coverage', projectId ? { project: projectId } : {});
-  const summary = coverage?.summary || coverage?.execution_summary || coverage || {};
-  const blocked = summary.blocked ?? summary.blocked_count ?? 0;
-  const unverified = summary.unverified ?? summary.unverified_count ?? 0;
-  const unknownScope = summary.unknown_scope ?? summary.unknown_scope_count ?? 0;
-  return h('section', { class: 'card', style: 'margin-top:16px', 'aria-label': '8 项覆盖率摘要' },
+async function handleExportReport(project, button) {
+  if (!project?.id) {
+    toast('暂无可导出的项目', { bad: true });
+    return;
+  }
+  const encoded = encodeURIComponent(project.id);
+  const res = await attempt(
+    () => api(`/projects/${encoded}/report`, { method: 'POST', body: { verify: false } }),
+    button,
+  );
+  const downloadUrl = res?.report?.download_url
+    ? `/api${res.report.download_url}`
+    : `/api/projects/${encoded}/report`;
+  const link = document.createElement('a');
+  link.href = downloadUrl;
+  link.download = '';
+  document.body.append(link);
+  link.click();
+  link.remove();
+  toast('正式测试报告已导出');
+}
+
+function handleContinueTesting(project, casesTotal, button) {
+  if (!project?.id) {
+    go('cases');
+    return;
+  }
+  if (casesTotal > 0) {
+    void startRun([{ project_id: project.id, name: project.name }], button);
+    return;
+  }
+  go('inventory', { project: project.id });
+}
+
+function PhaseBadge({ phase }) {
+  if (!phase) return null;
+  const key = String(phase).toLowerCase();
+  const [cls, label] = LIFECYCLE_LABELS[key] || ['idle', String(phase)];
+  return h('span', { class: `status ${cls}` }, h(Glyph, { name: 'spark' }), label);
+}
+
+function PendingSection({ todos, hasScope }) {
+  const emptyText = hasScope
+    ? '当前范围内全部必测项均已具备独立证据。'
+    : '尚未建立功能清单或用例，点击「继续测试」开始盘点。';
+  return h('div', { class: 'stack', style: 'gap:8px;padding-top:12px;border-top:1px solid var(--line)', 'data-dashboard-pending': '' },
+    h('div', { class: 'sub', style: 'font-weight:600;color:var(--ink-2)' }, '待处理'),
+    todos.length > 0
+      ? h('div', { class: 'row wrap', style: 'gap:8px' },
+        todos.map((item) => h('span', { key: item.text, class: `status ${item.tone}` },
+          h(Glyph, { name: item.tone === 'fail' ? 'warn' : 'info' }), item.text)))
+      : h('p', { class: 'sub', style: 'margin:0' }, emptyText));
+}
+
+function PrimaryWorkbenchCard({ project, coverage, summary }) {
+  const modeKey = replayOptions()?.mode || 'selected';
+  const modeLabel = MODE_LABELS[modeKey] || '完整测试';
+  const phase = summary?.lifecycle_phase || coverage?.lifecycle_phase || null;
+  const facts = deriveOverviewFacts(summary, project, coverage);
+  const todos = derivePendingTodos(coverage, facts);
+  const pctText = facts.progressRatio === null ? '未知' : fmtPercent(facts.progressRatio);
+  const barWidth = facts.progressRatio === null ? 0 : Math.round(facts.progressRatio * 100);
+  const featText = facts.featTotal > 0 ? `${fmtNumber(facts.featCovered)} / ${fmtNumber(facts.featTotal)}` : '0 / 未知';
+  const execText = `${fmtNumber(facts.execCovered)} / ${fmtNumber(facts.execTotal)}`;
+  const covHref = href('coverage', project?.id ? { project: project.id } : {});
+
+  return h('section', { class: 'card', 'aria-label': '项目测试概览', 'data-dashboard-overview': '' },
     h('div', { class: 'card-head' },
       h('div', { class: 'grow row wrap', style: 'gap:8px;align-items:center' },
-        h('h2', null, '覆盖率矩阵摘要'),
-        coverage && h('span', { class: 'status blocked' }, `受阻 ${fmtNumber(blocked)}`),
-        coverage && h('span', { class: 'status idle' }, `待验真 ${fmtNumber(unverified)}`),
-        coverage && h('span', { class: 'tag action' }, `未知范围 ${fmtNumber(unknownScope)}`)),
-      h('a', { class: 'card-link', href: target }, '查看完整矩阵', h(Glyph, { name: 'right' }))),
+        h('h1', { style: 'font-size:var(--t-xl);margin:0' }, project?.name || '全部项目'),
+        h('span', { class: 'tag accent' }, `测试模式：${modeLabel}`),
+        h(PhaseBadge, { phase }),
+        facts.unverified > 0 && h('span', { class: 'status idle' }, h(Glyph, { name: 'info' }), `未验证 ${fmtNumber(facts.unverified)}`),
+        facts.excluded > 0 && h('span', { class: 'tag' }, `排除 ${fmtNumber(facts.excluded)}`)),
+      h('span', { class: 'mono', style: 'font-weight:700;font-size:var(--t-lg)', 'data-dashboard-progress-pct': '' },
+        `总进度 ${pctText}`)),
+    h('div', { class: 'card-body stack', style: 'gap:16px' },
+      h('div', { class: 'progress', role: 'progressbar', 'aria-label': '总体测试进度',
+        'aria-valuenow': facts.progressRatio === null ? undefined : barWidth, 'aria-valuemin': 0, 'aria-valuemax': 100 },
+      h('i', { style: `width:${barWidth}%` })),
+      h('div', { class: 'stats', style: 'margin-top:0;gap:24px' },
+        h('div', { class: 'stat' },
+          h('span', { class: 'stat-value' }, featText),
+          h('span', { class: 'stat-label' }, '功能覆盖')),
+        h('div', { class: 'stat' },
+          h('span', { class: 'stat-value' }, execText),
+          h('span', { class: 'stat-label' }, '用例执行')),
+        h('div', { class: 'stat pass' },
+          h('span', { class: 'stat-value' }, fmtNumber(facts.passed)),
+          h('span', { class: 'stat-label' }, '通过')),
+        h('div', { class: 'stat fail' },
+          h('span', { class: 'stat-value' }, fmtNumber(facts.failed)),
+          h('span', { class: 'stat-label' }, '失败')),
+        h('div', { class: 'stat blocked' },
+          h('span', { class: 'stat-value' }, fmtNumber(facts.blocked)),
+          h('span', { class: 'stat-label' }, '受阻'))),
+      h(PendingSection, { todos, hasScope: facts.featTotal > 0 || facts.execTotal > 0 }),
+      h('div', { class: 'row wrap', style: 'gap:10px;padding-top:4px', 'data-dashboard-actions': '' },
+        h('button', {
+          class: 'btn primary',
+          type: 'button',
+          onClick: (event) => handleContinueTesting(project, facts.casesTotal, event.currentTarget),
+        }, h(Glyph, { name: 'play' }), '继续测试'),
+        h('a', { class: 'btn', href: covHref }, h(Glyph, { name: 'spark' }), '查看覆盖'),
+        h('button', {
+          class: 'btn',
+          type: 'button',
+          disabled: !project?.id,
+          onClick: (event) => { void handleExportReport(project, event.currentTarget); },
+        }, h(Glyph, { name: 'table' }), '导出报告'))));
+}
+
+function EightMetricsCard({ coverage, project }) {
+  const target = href('coverage', project?.id ? { project: project.id } : {});
+  const covSummary = coverage?.summary || {};
+  const unknownCount = coverage?.unknown_scope?.count ?? covSummary.unknown_scope_count ?? 0;
+  const completeCount = covSummary.evidence_complete_count ?? 0;
+  const totalCases = covSummary.cases_total ?? 0;
+
+  return h('section', { class: 'card', 'aria-label': '八维覆盖率明细' },
+    h('div', { class: 'card-head' },
+      h('div', { class: 'grow row wrap', style: 'gap:8px;align-items:center' },
+        h('h2', null, '八维覆盖率'),
+        h('span', { class: 'tag' }, `证据完整 ${fmtNumber(completeCount)} / ${fmtNumber(totalCases)}`),
+        unknownCount > 0 && h('span', { class: 'tag action' }, `未知范围 ${fmtNumber(unknownCount)}`)),
+      h('a', { class: 'card-link', href: target }, '覆盖矩阵详情', h(Glyph, { name: 'right' }))),
     h('div', { class: 'card-body' },
-      h('div', { class: 'stats', style: 'margin-top:0;gap:18px' },
-        COMPACT_METRICS.map((item) => h('div', { key: item.key, class: 'stat' },
-          h('span', { class: 'stat-value', style: 'font-size:var(--t-lg)' }, fmtPercent(readCompactMetric(coverage, item.aliases))),
-          h('span', { class: 'stat-label' }, item.label))))));
+      h('div', { class: 'stats', style: 'margin-top:0;gap:20px' },
+        EIGHT_METRICS.map((spec) => {
+          const metric = readMetricDetail(coverage, spec.aliases);
+          return h('div', { key: spec.key, class: 'stat' },
+            h('span', { class: 'stat-value', style: 'font-size:var(--t-lg)' }, formatMetricDisplay(metric)),
+            h('span', { class: 'stat-label' }, spec.label));
+        }))));
 }
 
-class TrendCard extends Component {
-  state = { table: showTable };
-
-  choose(table) {
-    showTable = table;
-    this.setState({ table });
-  }
-
-  render({ trend, selection, hasRuns }, { table }) {
-    const { start, end } = bounds(selection);
-    const points = fillBuckets(trend.points, trend.unit, start, end);
-    const open = (point) => {
-      const day = point.bucket.slice(0, 10);
-      go('runs', { view: 'results', range: 'custom', from: day, to: day });
-    };
-    return h('section', { class: 'card' },
-      h('div', { class: 'card-head' },
-        h('h2', { class: 'grow row' }, '执行趋势', h(Definition, { text: DEFINITIONS.trend })),
-        hasRuns && h(NativeRegion, { class: 'native-inline', build: legend }),
-        hasRuns && h('div', { class: 'seg', role: 'group', 'aria-label': '趋势展示方式' },
-          h('button', { 'aria-pressed': String(!table), onClick: () => this.choose(false) }, '图表'),
-          h('button', { 'aria-pressed': String(table), onClick: () => this.choose(true) }, '表格'))),
-      hasRuns
-        ? h(NativeRegion, { class: 'card-body', version: JSON.stringify([points, trend.unit, table]),
-          build: () => table ? trendTable(points, trend.unit) : trendChart(points, trend.unit, open) })
-        : h(Empty, { glyph: 'runs', title: '暂无执行记录',
-          actions: h('a', { class: 'btn primary', href: href('cases') }, h(Glyph, { name: 'play' }), '选择用例重新运行') }));
-  }
-}
-
-function summaryKpis(r, c, batch, s) {
-  return h('section', { class: 'kpis', 'aria-label': '汇总指标' },
-    h(Kpi, { label: '最近一批通过率', value: fmtPercent(batch?.pass_rate), def: DEFINITIONS.rate,
-      batch: batch || {}, to: href('runs') }),
-    h(Kpi, { label: '用例总数', value: fmtNumber(c.total), def: DEFINITIONS.cases,
-      note: [`页面 ${c.ui} · 接口 ${c.api}`, s.range !== 'all' && c.added ? ` · 新增 ${c.added}` : ''], to: href('cases') }),
-    h(Kpi, { label: '通过', value: fmtNumber(r.passed), def: DEFINITIONS.passed,
-      to: href('runs', { view: 'results', status: 'Pass' }) }),
-    h(Kpi, { label: '失败', value: fmtNumber(r.failed), def: DEFINITIONS.failed,
-      to: href('runs', { view: 'results', status: 'Fail' }) }));
-}
-
-function PageHead({ phase }) {
-  const key = phase ? String(phase).toLowerCase() : '';
-  const [cls, label] = LIFECYCLE_PHASES[key] || (phase ? ['idle', String(phase)] : [null, null]);
-  return h('div', { class: 'page-head' },
-    h('div', { class: 'page-heading' },
-      h('h1', {}, '总览'),
-      label && h('span', { class: 'status ' + cls, title: '当前测试生命周期阶段' }, h(Glyph, { name: 'spark' }), `阶段：${label}`)));
-}
-
-function TasksCard({ tasks }) {
-  const body = tasks.total
-    ? h('div', { class: 'list' }, tasks.tasks.map((task) => h('a', { key: task.id, class: 'list-row', href: href('schedules') },
-      h('span', { class: 'grow' },
-        h('div', { class: 'primary-text ellipsis' }, task.title),
-        h('div', { class: 'secondary-text ellipsis' }, `${task.project_name} · ${task.enabled ? '下次 ' + fmtUntil(task.next_due) : '已暂停'}`)),
-      h(NativeRegion, { class: 'stack', version: JSON.stringify([task.last_status, task.last_run_state]),
-        build: () => [task.last_status && activeState({ state: task.last_run_state }), stateResults({ state: task.last_run_state })] }))))
-    : h(Empty, { glyph: 'clock', title: '还没有定时任务',
-      actions: h('a', { class: 'btn', href: href('schedules', { new: 1 }) }, h(Glyph, { name: 'plus' }), '新建定时任务') });
+function RecentFailuresCard({ failures }) {
+  if (!failures?.items?.length) return null;
   return h('section', { class: 'card' },
     h('div', { class: 'card-head' },
-      h('div', { class: 'grow' }, h('h2', {}, '定时任务'),
-        tasks.total > 0 && h('p', { class: 'sub' }, `启用 ${tasks.enabled} · 暂停 ${tasks.paused}`)),
-      tasks.total > 0 && h('a', { class: 'card-link', href: href('schedules') }, '全部', h(Glyph, { name: 'right' }))),
-    body);
+      h('h2', { class: 'grow' }, '待修复失败'),
+      h('a', { class: 'card-link', href: href('runs', { view: 'results', status: 'Fail' }) }, '全部', h(Glyph, { name: 'right' }))),
+    h('div', { class: 'list' }, failures.items.slice(0, 4).map((item) =>
+      h('a', { key: `${item.run_id}/${item.case_id}`, class: 'list-row', href: href(`runs/${item.run_id}`, { case: item.case_id }) },
+        h(NativeRegion, { class: 'stack', style: 'gap:4px', version: JSON.stringify(item.state), build: () => stateResults(item) }),
+        h('span', { class: 'grow' },
+          h('div', { class: 'primary-text ellipsis' }, item.case_title),
+          h('div', { class: 'secondary-text ellipsis' }, `${item.project_name} · ${item.reason || item.actual || '断言未通过'}`)),
+        h('span', { class: 'secondary-text num' }, fmtTime(item.started_at))))));
 }
 
-function failuresBody(failures, current) {
-  return [failures.items.length
-    ? h('div', { class: 'list' }, failures.items.map((item) => h('a', { key: item.run_id + '/' + item.case_id, class: 'list-row', href: href('runs/' + item.run_id, { case: item.case_id }) },
-      h(NativeRegion, { class: 'stack', style: 'gap:4px', version: JSON.stringify(item.state), build: () => stateResults(item) }),
-      h('span', { class: 'grow' },
-        h('div', { class: 'primary-text ellipsis' }, item.case_title),
-        h('div', { class: 'secondary-text ellipsis' }, `${item.project_name} · ${CATEGORY[item.category] || '未分类'} · ${item.reason || item.actual}`)),
-      h('span', { class: 'secondary-text num' }, fmtTime(item.started_at)))))
-    : h(Empty, { glyph: 'check', title: current ? '没有仍在失败的用例' : '没有失败' }),
-  failures.total > failures.items.length && h('div', { class: 'card-body', style: 'padding-top:8px' },
-    h('a', { class: 'card-link', href: href('runs', { view: 'results', status: 'Fail' }) }, '查看全部', h(Glyph, { name: 'right' })))];
-}
-
-class FailuresCard extends Component {
-  state = { active: currentOnly, busy: false, override: null, error: null };
-  request = 0;
-
-  componentWillUnmount() { this.request += 1; }
-
-  async choose(active) {
-    currentOnly = active;
-    const source = this.props.failures;
-    const mine = ++this.request;
-    this.setState({ active, busy: true, error: null });
-    try {
-      const data = await api('/dashboard' + scopeQuery({ current: active, limit: 6 }));
-      if (mine === this.request) this.setState({ override: { data: data.failures, source } });
-    } catch (error) {
-      if (mine === this.request) this.setState({ error });
-    } finally {
-      if (mine === this.request) this.setState({ busy: false });
-    }
-  }
-
-  render({ failures, current }, { active, busy, override, error }) {
-    const data = override && (current !== active || failures === override.source) ? override.data : failures;
-    return h('section', { class: 'card' },
-      h('div', { class: 'card-head' }, h('h2', { class: 'grow' }, '失败用例'),
-        h('div', { class: 'seg', role: 'group', 'aria-label': '失败列表范围' },
-          h('button', { 'aria-pressed': String(!active), onClick: () => this.choose(false) }, '全部'),
-          h('button', { 'aria-pressed': String(active), onClick: () => this.choose(true) }, '当前仍失败'))),
-      h('div', { 'data-dashboard-failures': '', 'aria-busy': busy ? 'true' : undefined },
-        error ? h(NativeRegion, { version: error, build: () => errorState(error, () => this.choose(active)) })
-          : failuresBody(data, active)));
-  }
-}
-
-function RecentCard({ recent }) {
-  const body = h('div', { class: 'list' }, recent.items.map((run) => h('a', { key: run.id, class: 'list-row', href: href('runs/' + run.id) },
-      h(NativeRegion, { class: 'stack', style: 'gap:4px', version: JSON.stringify([run.state, run.delete_requested]),
-        build: () => [activeState(run), stateResults(run)] }),
-      h('span', { class: 'grow' },
-        h('div', { class: 'primary-text ellipsis' }, run.project_name),
-        h('div', { class: 'secondary-text ellipsis' }, ['Queued', 'Running'].includes(run.status)
-          ? `${run.done}/${run.total} · ${run.current || '准备中'}`
-          : `${run.passed}/${run.total} 通过 · ${TRIGGER[run.trigger] || run.trigger} · ${ENGINE[run.engine] || run.engine || '未记录'}${run.finished_at && run.started_at ? ' · ' + fmtDuration(new Date(run.finished_at) - new Date(run.started_at)) : ''}`)),
-      h('span', { class: 'secondary-text num' }, fmtTime(run.created_at)))));
-  return h('section', { class: 'card' },
-    h('div', { class: 'card-head' },
-      h('h2', { class: 'grow' }, '最近执行'),
-      recent.total > 0 && h('a', { class: 'card-link', href: href('runs') }, '全部', h(Glyph, { name: 'right' }))),
-    body);
+export function View({ summary, failures, project, coverage }) {
+  return [
+    h(PrimaryWorkbenchCard, { project, coverage, summary }),
+    h(EightMetricsCard, { coverage, project }),
+    h(RecentFailuresCard, { failures }),
+  ];
 }

@@ -6,7 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { chrome } from './browser-config.mjs';
 import * as store from './core/store.mjs';
 import { resolve as resolveDataRef } from './data-refs.mjs';
-import { one } from './database.mjs';
+import { databasePath, one, rows as queryRows } from './database.mjs';
 import * as domain from './domain.mjs';
 import { accountOf, environmentOf, withEnvironment } from './environments.mjs';
 import * as fileChanges from './file-changes.mjs';
@@ -15,13 +15,19 @@ import { withNamedLock, withProjectLock } from './locking.mjs';
 import { localPath, SKILL, workspace } from './paths.mjs';
 import * as platformAccounts from './platform-accounts.mjs';
 import * as projects from './projects.mjs';
+import { buildRegressionExecutionOrder } from './regression/scheduler.mjs';
 import * as ir from './replay/ir.mjs';
 import * as runner from './runner.mjs';
 import * as secrets from './secrets.mjs';
 import * as sessions from './sessions.mjs';
 
 function readPackageJson() {
-  for (const candidate of [join(SKILL, '..', 'package.json'), join(SKILL, '..', '..', 'package.json'), join(SKILL, 'app', 'package.json')]) {
+  const candidates = [
+    join(SKILL, '..', 'package.json'),
+    join(SKILL, '..', '..', 'package.json'),
+    join(SKILL, 'app', 'package.json'),
+  ];
+  for (const candidate of candidates) {
     try {
       return JSON.parse(readFileSync(candidate, 'utf8'));
     } catch {
@@ -97,12 +103,26 @@ function folder(root = workspace()) {
 export function writeJson(file, value) {
   const f = String(file);
   mkdirSync(dirname(f), { recursive: true });
-  const tmp = join(dirname(f), `.${dirname(f) ? f.split(/[\\/]/).pop() : 'file'}.${randomUUID().replaceAll('-', '')}.tmp`);
+  const baseName = dirname(f) ? f.split(/[\\/]/).pop() : 'file';
+  const tmp = join(dirname(f), `.${baseName}.${randomUUID().replaceAll('-', '')}.tmp`);
   try {
     writeFileSync(tmp, canonical(value));
     renameSync(tmp, f);
   } finally {
     try { unlinkSync(tmp); } catch { /* ignore */ }
+  }
+}
+
+function linkOrWriteTemp(immutableSource, tmp, data) {
+  if (!immutableSource) {
+    writeFileSync(tmp, data);
+    return;
+  }
+  try {
+    linkSync(immutableSource, tmp);
+  } catch (error) {
+    if (!['EXDEV', 'EPERM', 'EACCES', 'ENOTSUP', 'EMLINK', 'ENOSYS'].includes(error.code)) throw error;
+    writeFileSync(tmp, data);
   }
 }
 
@@ -113,16 +133,7 @@ function writeObject(data, root = workspace(), immutableSource = null) {
     mkdirSync(dirname(file), { recursive: true });
     const tmp = join(dirname(file), `.${digest}.${randomUUID().replaceAll('-', '')}.tmp`);
     try {
-      if (immutableSource) {
-        try {
-          linkSync(immutableSource, tmp);
-        } catch (error) {
-          if (!['EXDEV', 'EPERM', 'EACCES', 'ENOTSUP', 'EMLINK', 'ENOSYS'].includes(error.code)) throw error;
-          writeFileSync(tmp, data);
-        }
-      } else {
-        writeFileSync(tmp, data);
-      }
+      linkOrWriteTemp(immutableSource, tmp, data);
       renameSync(tmp, file);
     } finally {
       try { unlinkSync(tmp); } catch { /* ignore */ }
@@ -211,9 +222,7 @@ export function engineIdentity(engine, browser, root = workspace()) {
     };
   }
   const versions = {};
-  for (const name of libraries) {
-    versions[name] = packageJson.dependencies?.[name] ?? null;
-  }
+  for (const name of libraries) versions[name] = packageJson.dependencies?.[name] ?? null;
   const implementation = {};
   for (const name of implementations) {
     const file = join(appDir, name);
@@ -257,23 +266,63 @@ function validateCandidates(items) {
   }
 }
 
+const WORKFLOW_PROJECTION_FIELDS = Object.freeze({
+  'definition.json': ['goal', 'validation'],
+  'materialization.json': ['bindings'],
+});
+
+function pickProjectedFields(data, fields) {
+  const doc = JSON.parse(data.toString('utf8'));
+  const picked = {};
+  for (const key of fields) {
+    if (Object.hasOwn(doc, key)) picked[key] = doc[key];
+  }
+  return { sha256: contentHash(picked) };
+}
+
 function sourceScope(name, ref, data) {
   const parts = name.split('/');
-  if (parts.length && parts[0] === 'knowledge') return null;
+  if (parts[0] === 'knowledge') return null;
   if (parts.length >= 3 && parts[0] === 'workflows') {
-    if (parts[2] === 'knowledge.json' || parts[2] === 'diagnosis.json') return null;
-    const fieldsMap = { 'definition.json': ['goal', 'validation'], 'materialization.json': ['bindings'] };
-    const fields = fieldsMap[parts[2]];
-    if (fields) {
-      const doc = JSON.parse(data.toString('utf8'));
-      const picked = {};
-      for (const key of fields) {
-        if (Object.hasOwn(doc, key)) picked[key] = doc[key];
-      }
-      return { sha256: contentHash(picked) };
-    }
+    const leaf = parts[2];
+    if (leaf === 'knowledge.json' || leaf === 'diagnosis.json') return null;
+    const fields = WORKFLOW_PROJECTION_FIELDS[leaf];
+    if (fields) return pickProjectedFields(data, fields);
   }
   return { sha256: ref.sha256, size: ref.size };
+}
+
+function recordProjectFile(full, projectFolder, relDir, persist, files, scope, root) {
+  const data = readFileSync(full);
+  const relPosix = full.slice(projectFolder.length + 1).replaceAll('\\', '/');
+  files[relPosix] = persist
+    ? writeObject(data, root)
+    : { sha256: createHash('sha256').update(data).digest('hex'), size: data.length };
+  if (relDir !== 'knowledge') scope[relPosix] = files[relPosix];
+}
+
+function walkProjectDir(cur, projectFolder, relDir, persist, files, scope, root) {
+  for (const entry of readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    const full = join(cur, entry.name);
+    if (entry.isDirectory()) walkProjectDir(full, projectFolder, relDir, persist, files, scope, root);
+    else if (entry.isFile()) recordProjectFile(full, projectFolder, relDir, persist, files, scope, root);
+  }
+}
+
+function collectProjectDirectoryFiles(projectFolder, relDir, persist, files, scope, root) {
+  const dir = join(projectFolder, relDir);
+  if (existsSync(dir)) walkProjectDir(dir, projectFolder, relDir, persist, files, scope, root);
+}
+
+function collectDomainFileEntry(projectId, projectFolder, name, ref, head, persist, root) {
+  const projected = name.startsWith('workflows/') && Object.hasOwn(WORKFLOW_PROJECTION_FIELDS, name.split('/').pop());
+  const data = persist || projected ? domain.readFile(projectId, name, head) : null;
+  if (persist) {
+    const source = join(projectFolder, 'domain', 'objects', ref.sha256);
+    const frozen = writeObject(data, root, source);
+    if (frozen.sha256 !== ref.sha256) throw new Error('来源内容与指定版本不一致');
+  }
+  return sourceScope(name, ref, data);
 }
 
 function collectSources(projectId, persist, root = workspace()) {
@@ -281,39 +330,15 @@ function collectSources(projectId, persist, root = workspace()) {
   const head = generation.head ?? null;
   const files = {};
   const scope = {};
+  const projectFolder = projects.path(projectId, root);
   for (const [name, ref] of Object.entries(generation.files ?? {})) {
     if (name === 'case-folders.json') continue;
-    const projected = name.startsWith('workflows/') && ['definition.json', 'materialization.json'].includes(name.split('/').pop());
-    const data = persist || projected ? domain.readFile(projectId, name, head) : null;
-    if (persist) {
-      // Both stores address immutable objects by SHA-256. Unlinking either path preserves the other.
-      const source = join(projects.path(projectId, root), 'domain', 'objects', ref.sha256);
-      const frozen = writeObject(data, root, source);
-      if (frozen.sha256 !== ref.sha256) throw new Error('来源内容与指定版本不一致');
-    }
     files[`domain/${name}`] = { sha256: ref.sha256, size: ref.size };
-    const relevant = sourceScope(name, ref, data);
+    const relevant = collectDomainFileEntry(projectId, projectFolder, name, ref, head, persist, root);
     if (relevant !== null) scope[`domain/${name}`] = relevant;
   }
-  const folder = projects.path(projectId, root);
   for (const relDir of ['analysis', 'knowledge']) {
-    const dir = join(folder, relDir);
-    if (!existsSync(dir)) continue;
-    const visit = (cur) => {
-      for (const entry of readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-        const full = join(cur, entry.name);
-        if (entry.isDirectory()) visit(full);
-        else if (entry.isFile()) {
-          const data = readFileSync(full);
-          const relPosix = full.slice(folder.length + 1).replaceAll('\\', '/');
-          files[relPosix] = persist
-            ? writeObject(data, root)
-            : { sha256: createHash('sha256').update(data).digest('hex'), size: data.length };
-          if (relDir !== 'knowledge') scope[relPosix] = files[relPosix];
-        }
-      }
-    };
-    visit(dir);
+    collectProjectDirectoryFiles(projectFolder, relDir, persist, files, scope, root);
   }
   return { head, files, scope };
 }
@@ -346,70 +371,80 @@ function defaultApiOnly(selected, casesMap) {
   });
 }
 
-function captureIds(value) {
+function captureIdsFromString(str) {
   const out = new Set();
-  if (isRecord(value)) {
-    for (const item of Object.values(value)) for (const id of captureIds(item)) out.add(id);
-  } else if (Array.isArray(value)) {
-    for (const item of value) for (const id of captureIds(item)) out.add(id);
-  } else if (typeof value === 'string') {
-    if (/^capture-[A-Za-z0-9_-]+$/.test(value)) {
-      out.add(value);
-    } else {
-      const parts = value.replaceAll('\\', '/').split('/');
-      for (let i = 0; i < parts.length - 1; i += 1) {
-        if (parts[i] === 'conversations' && (i === 0 || parts[i - 1] === 'domain')) {
-          for (const id of captureIds(parts[i + 1])) out.add(id);
-          break;
-        }
-      }
+  if (/^capture-[A-Za-z0-9_-]+$/.test(str)) {
+    out.add(str);
+    return out;
+  }
+  const parts = str.replaceAll('\\', '/').split('/');
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    if (parts[i] === 'conversations' && (i === 0 || parts[i - 1] === 'domain')) {
+      for (const id of captureIds(parts[i + 1])) out.add(id);
+      break;
     }
   }
   return out;
 }
 
-function caseSources(casesMap, scope) {
+function captureIds(value) {
+  if (typeof value === 'string') return captureIdsFromString(value);
+  const out = new Set();
+  const list = isRecord(value) ? Object.values(value) : (Array.isArray(value) ? value : []);
+  for (const item of list) {
+    for (const id of captureIds(item)) out.add(id);
+  }
+  return out;
+}
+
+function collectReferencedCaptures(casesMap) {
   const referenced = new Set();
   for (const c of Object.values(casesMap)) {
     const ext = c.extensions ?? {};
-    const doc = ext.test_case_document;
-    for (const candidate of [c.source_capture, c.source, c.source_ref, ext.source_capture, isRecord(doc) ? doc.source : null]) {
+    const docSource = isRecord(ext.test_case_document) ? ext.test_case_document.source : null;
+    for (const candidate of [c.source_capture, c.source, c.source_ref, ext.source_capture, docSource]) {
       for (const id of captureIds(candidate)) referenced.add(id);
     }
   }
+  return referenced;
+}
+
+function caseSources(casesMap, scope) {
+  const referenced = collectReferencedCaptures(casesMap);
   const out = {};
   for (const [name, ref] of Object.entries(scope)) {
-    if (!name.startsWith('domain/recordings/') && !name.startsWith('domain/conversations/')) {
-      out[name] = ref;
-    } else if (referenced.has(name.split('/')[2])) {
-      out[name] = ref;
-    }
+    const isCapture = name.startsWith('domain/recordings/') || name.startsWith('domain/conversations/');
+    if (!isCapture || referenced.has(name.split('/')[2])) out[name] = ref;
   }
   return out;
+}
+
+function appendUniqueVars(found, value) {
+  for (const name of ir.unresolved_variables(value)) {
+    if (!found.includes(name)) found.push(name);
+  }
+}
+
+function collectApiVariableRefs(c, found) {
+  for (const field of ['path', 'headers', 'params', 'json', 'form']) {
+    if (Object.hasOwn(c, field)) appendUniqueVars(found, c[field]);
+  }
+  const assertions = c.assertions ?? {};
+  for (const field of ['json_equals', 'header_contains', 'body_contains']) {
+    if (assertions[field]) appendUniqueVars(found, assertions[field]);
+  }
 }
 
 function caseVariableReferences(c, envEntry = null) {
   const found = [];
-  const add = (value) => {
-    for (const name of ir.unresolved_variables(value)) {
-      if (!found.includes(name)) found.push(name);
-    }
-  };
   if (c.kind === 'api') {
-    for (const field of ['path', 'headers', 'params', 'json', 'form']) {
-      if (Object.hasOwn(c, field)) add(c[field]);
-    }
-    const assertions = c.assertions ?? {};
-    for (const field of ['json_equals', 'header_contains', 'body_contains']) {
-      if (assertions[field]) add(assertions[field]);
-    }
-  } else {
-    const ext = c.extensions ?? {};
-    add(ext.automation);
-    const override = ext.auth_override ?? {};
-    const entry = isRecord(ext.entry) ? ext.entry : (override.mode === 'none' ? null : envEntry);
-    if (entry) add(entry);
+    collectApiVariableRefs(c, found);
+    return found;
   }
+  const ext = c.extensions ?? {};
+  appendUniqueVars(found, ext.automation);
+  const entry = isRecord(ext.entry) ? ext.entry : ((ext.auth_override?.mode === 'none') ? null : envEntry);
+  if (entry) appendUniqueVars(found, entry);
   return found;
 }
 
@@ -496,6 +531,12 @@ function loadScopedSession(projectId, platformId, environmentId, accountId, root
   return sessions.load(projectId, {}, root);
 }
 
+function extractOverrideAccountId(c) {
+  const override = c.extensions?.auth_override;
+  if (!isRecord(override) || override.mode !== 'account') return '';
+  return String(override.account_id ?? '').trim();
+}
+
 function freezeOverrideAccounts(projectId, casesMap, environment, { persist, apiOnly, root = workspace() }) {
   const summaries = {};
   const creds = {};
@@ -503,9 +544,7 @@ function freezeOverrideAccounts(projectId, casesMap, environment, { persist, api
   const envId = String(environment?.id ?? '');
   const envPlatform = String(environment?.platform_id ?? '');
   for (const c of Object.values(casesMap)) {
-    const override = c.extensions?.auth_override;
-    if (!isRecord(override) || override.mode !== 'account') continue;
-    const oid = String(override.account_id ?? '').trim();
+    const oid = extractOverrideAccountId(c);
     if (!oid || Object.hasOwn(summaries, oid)) continue;
     const account = platformAccounts.getAccount(oid, { includePassword: true, root });
     if (!account) continue;
@@ -536,12 +575,68 @@ function seedVariables(environment, account, values) {
   return seed;
 }
 
-function selectCaptureCases(projectId, chosen, candidateCases, candidateAuth, apiOnly, uiOnly, mixed, root = workspace()) {
-  const active = Object.fromEntries(projects.cases(projectId, { root }).map((c) => [c.id, c]));
-  if (candidateCases !== null && candidateCases !== undefined) {
-    validateCandidates(candidateCases);
-    for (const c of candidateCases) active[c.id] = structuredClone(c);
+export function latestProjectHistory(projectId, root = workspace()) {
+  if (!isFile(databasePath(root))) return [];
+  try {
+    return queryRows(
+      `SELECT r.case_id, r.status, r.category, r.reason
+       FROM results r
+       INNER JOIN (
+         SELECT case_id, MAX(id) AS max_id FROM results WHERE project_id = ? GROUP BY case_id
+       ) latest ON latest.max_id = r.id
+       WHERE r.project_id = ?`,
+      [projectId, projectId],
+      root,
+    );
+  } catch {
+    return [];
   }
+}
+
+function applyRegressionOrdering({
+  projectId, active, selected, auth, resolvedApiOnly, regression, trigger, root,
+}) {
+  const regSpec = isRecord(regression) ? regression : {};
+  const history = regSpec.history ?? latestProjectHistory(projectId, root);
+  const replayableCases = Object.values(active).filter(
+    (c) => c.lifecycle === 'active' && ir.is_replayable(c) && (!resolvedApiOnly || c.kind === 'api'),
+  );
+  const ordered = buildRegressionExecutionOrder({
+    cases: replayableCases,
+    selectedIds: selected,
+    auth,
+    history,
+    impact: regSpec.impact ?? regSpec,
+    inventoryDiff: regSpec.inventoryDiff ?? regSpec.inventory_diff ?? null,
+    modelFreeOnly: true,
+  });
+  const nextSelected = ordered.ordered_selected_ids.length ? ordered.ordered_selected_ids : selected;
+  const meta = {
+    trigger: trigger || 'regression',
+    model_free_only: true,
+    ordered_selected_ids: nextSelected,
+    ordered_all_ids: ordered.ordered_all_ids,
+    by_case_id: ordered.by_case_id,
+    summary: ordered.schedule.summary,
+  };
+  return [nextSelected, meta];
+}
+
+function assertApiOnlyCompatibility(casesMap, selected, active) {
+  const uiCases = Object.entries(casesMap).filter(([, c]) => c.kind === 'ui').map(([k]) => k);
+  if (uiCases.length) {
+    throw new Error(`独立接口运行包含页面用例或页面依赖：${uiCases.join('、')}；请先补齐对应的 HTTP 登录或前置请求`);
+  }
+  const unresolved = closure(selected, active).filter((k) => {
+    const exec = active[k].extensions?.execution;
+    return isRecord(exec) && exec.unresolved_recorded_credentials;
+  });
+  if (unresolved.length) {
+    throw new Error(`独立接口运行仍依赖录制捕获的临时凭据：${unresolved.join('、')}；请补齐 API 登录或明确输入来源后重新生成候选`);
+  }
+}
+
+function resolveInitialSelection(active, chosen, apiOnly) {
   const selected = chosen?.length
     ? [...new Set(chosen)]
     : Object.entries(active)
@@ -552,31 +647,42 @@ function selectCaptureCases(projectId, chosen, candidateCases, candidateAuth, ap
   const notReady = selected.filter((k) => !ir.is_replayable(active[k]));
   if (notReady.length) throw new Error(`这些用例还没有可回放的步骤：${notReady.join('、')}`);
   if (!selected.length) throw new Error('项目里还没有可回放的用例；先录制一条');
+  return selected;
+}
 
+function resolveCaptureAuth(projectId, candidateAuth, uiOnly, resolvedApiOnly, root) {
   let auth = candidateAuth == null ? projects.auth(projectId, root) : jsonMapping(candidateAuth, '候选登录配置');
   if (uiOnly) auth = Object.fromEntries(Object.entries(auth).filter(([k]) => k !== 'api_case'));
-  const resolvedApiOnly = apiOnly || (!mixed && defaultApiOnly(selected, active));
   if (resolvedApiOnly) {
     auth = Object.fromEntries(Object.entries(auth).filter(([k]) => k !== 'ui_case' && k !== 'state_variables'));
   }
-  const extras = authCases(auth, active, resolvedApiOnly);
-  const included = closure([...new Set([...selected, ...extras])], active);
-  const casesMap = Object.fromEntries(included.map((k) => [k, active[k]]));
-  if (uiOnly && Object.values(casesMap).some(c => c.kind !== 'ui')) throw new Error('纯 UI 路径包含接口依赖');
-  if (resolvedApiOnly) {
-    const uiCases = Object.entries(casesMap).filter(([, c]) => c.kind === 'ui').map(([k]) => k);
-    if (uiCases.length) {
-      throw new Error(`独立接口运行包含页面用例或页面依赖：${uiCases.join('、')}；请先补齐对应的 HTTP 登录或前置请求`);
-    }
-    const unresolved = closure(selected, active).filter((k) => {
-      const exec = active[k].extensions?.execution;
-      return isRecord(exec) && exec.unresolved_recorded_credentials;
-    });
-    if (unresolved.length) {
-      throw new Error(`独立接口运行仍依赖录制捕获的临时凭据：${unresolved.join('、')}；请补齐 API 登录或明确输入来源后重新生成候选`);
-    }
+  return auth;
+}
+
+function selectCaptureCases(projectId, chosen, candidateCases, candidateAuth, apiOnly, uiOnly, mixed, {
+  regression = null, trigger = 'manual', root = workspace(),
+} = {}) {
+  const active = Object.fromEntries(projects.cases(projectId, { root }).map((c) => [c.id, c]));
+  if (candidateCases != null) {
+    validateCandidates(candidateCases);
+    for (const c of candidateCases) active[c.id] = structuredClone(c);
   }
-  return [selected, casesMap, auth, resolvedApiOnly];
+  let selected = resolveInitialSelection(active, chosen, apiOnly);
+  const resolvedApiOnly = apiOnly || (!mixed && defaultApiOnly(selected, active));
+  const auth = resolveCaptureAuth(projectId, candidateAuth, uiOnly, resolvedApiOnly, root);
+
+  let regressionSchedule = null;
+  if (candidateCases == null && (Boolean(regression) || trigger === 'regression' || !chosen?.length)) {
+    [selected, regressionSchedule] = applyRegressionOrdering({
+      projectId, active, selected, auth, resolvedApiOnly, regression, trigger, root,
+    });
+  }
+
+  const included = closure([...new Set([...selected, ...authCases(auth, active, resolvedApiOnly)])], active);
+  const casesMap = Object.fromEntries(included.map((k) => [k, active[k]]));
+  if (uiOnly && Object.values(casesMap).some((c) => c.kind !== 'ui')) throw new Error('纯 UI 路径包含接口依赖');
+  if (resolvedApiOnly) assertApiOnlyCompatibility(casesMap, selected, active);
+  return [selected, casesMap, auth, resolvedApiOnly, regressionSchedule];
 }
 
 function attachContextFields(manifest, environment, accountFull, accountSummary, platformId,
@@ -606,96 +712,147 @@ function attachContextFields(manifest, environment, accountFull, accountSummary,
   return manifest;
 }
 
+function enforceStrictVariables({
+  environment, accountFull, selected, auth, casesMap, config, values, savedSession,
+}) {
+  const needsInheritedLogin = selected.some(
+    (id) => id !== auth.ui_case && id !== auth.api_case && (casesMap[id].extensions?.auth_override?.mode ?? 'inherit') === 'inherit',
+  );
+  if (environment?.login_required && !accountFull && needsInheritedLogin) {
+    throw new Error('当前环境需要登录，但未配置可用账号');
+  }
+  const check = findMissingVariables(casesMap, selected, config, values, {
+    auth, account: accountFull, savedSession,
+  });
+  if (check.missing.length) throw new MissingVariablesError(check.missing, check.by_case);
+}
+
+function hasCrossKindDependency(casesMap, auth) {
+  return Object.values(casesMap).some((c) => (
+    projects.dependsOn(c).some((id) => casesMap[id]?.kind !== c.kind && id !== auth.ui_case && id !== auth.api_case)
+  ));
+}
+
+function resolveEnvironmentAndAccount(projectId, environmentId, accountId, useActiveContext, persist, resolvedApiOnly, root) {
+  const cfg = projects.config(projectId, root);
+  const environment = environmentOf(cfg, environmentId, { useActive: useActiveContext });
+  const config = withEnvironment(cfg, environment);
+  config.ignore_https_errors = ir.ignore_https_errors(config);
+  if (!config.base_url) {
+    throw new Error('项目还没有被测地址；开发完成后用 autoskill project update <项目> --url <地址> 补充，再执行');
+  }
+  const accountFull = accountOf(cfg, environment, accountId, {
+    useActive: useActiveContext, includePassword: true, root,
+  });
+  const accountSummary = accountFull ? platformAccounts.summaryForResult(accountFull, { mode: 'account' }) : null;
+  const envId = String(environment?.id ?? '');
+  const platformId = String(accountFull?.platform_id || environment?.platform_id || '');
+  const resolvedAccountId = String(accountFull?.id ?? '');
+  const savedSession = persist && !resolvedApiOnly
+    ? loadScopedSession(projectId, platformId, envId, resolvedAccountId, root)
+    : {};
+  return { environment, config, accountFull, accountSummary, platformId, savedSession };
+}
+
+function buildCaseScopeHashes(casesMap, config, auth, sources, identities, credentials, resolvedApiOnly, values, accountSummary) {
+  const scopes = {};
+  for (const key of Object.keys(casesMap)) {
+    scopes[key] = computeScope(casesMap, key, config, auth, sources, identities, credentials, {
+      apiOnly: resolvedApiOnly, inputs: values, account: accountSummary,
+    });
+  }
+  return scopes;
+}
+
+function normalizePositiveCount(val) {
+  return Number.isInteger(val) && val >= 1 ? val : 1;
+}
+
+function buildCapturedManifest({
+  projectId, selected, casesMap, auth, resolvedApiOnly, uiOnly, mixed, values,
+  ctx, persist, engine, repetitionIndex, repetitionTotal, designVersion, regressionSchedule, root,
+}) {
+  const hasUi = Object.values(casesMap).some((c) => c.kind === 'ui');
+  const identity = engineIdentity(resolvedApiOnly ? 'http' : engine, hasUi, root);
+  const identities = { ui: identity, api: hasUi ? engineIdentity(engine, false, root) : identity };
+  const sources = collectSources(projectId, persist, root);
+  const names = secrets.references([casesMap, ctx.config, auth, values]);
+  const credentials = Object.fromEntries([...names].sort().map((n) => [n, secrets.getSecret(n, root)]));
+  const scopes = buildCaseScopeHashes(
+    casesMap, ctx.config, auth, sources, identities, credentials, resolvedApiOnly, values, ctx.accountSummary,
+  );
+  const seed = seedVariables(ctx.environment, ctx.accountFull, values);
+  const [overrideSummaries, overrideCreds, overrideSessions] = freezeOverrideAccounts(
+    projectId, casesMap, ctx.environment, { persist, apiOnly: resolvedApiOnly, root },
+  );
+  const manifest = {
+    schema_version: 1,
+    project_id: projectId,
+    selected,
+    cases: casesMap,
+    case_hashes: Object.fromEntries(Object.entries(casesMap).map(([k, c]) => [k, contentHash(c)])),
+    scope_hashes: scopes,
+    config: ctx.config,
+    auth,
+    sources,
+    engine: identity,
+    credentials,
+    saved_session: ctx.savedSession,
+    api_only: resolvedApiOnly,
+    ui_only: uiOnly,
+    mixed: mixed || (!resolvedApiOnly && hasCrossKindDependency(casesMap, auth)),
+    inputs: values,
+    variables: { ...seed, ...(persist ? { RAND: randomUUID().replaceAll('-', '').slice(0, 6) } : {}) },
+    repetition_index: normalizePositiveCount(repetitionIndex),
+    repetition_total: normalizePositiveCount(repetitionTotal),
+  };
+  if (designVersion !== null && designVersion !== undefined) manifest.design_version = designVersion;
+  if (regressionSchedule) manifest.regression_schedule = regressionSchedule;
+  return attachContextFields(
+    manifest, ctx.environment, ctx.accountFull, ctx.accountSummary, ctx.platformId,
+    overrideSummaries, overrideCreds, overrideSessions, root,
+  );
+}
+
 export function capture(projectId, chosen, engine, {
   candidateCases = null, candidateAuth = null, apiOnly = false, uiOnly = false, mixed = false, inputs = null,
   environmentId = null, accountId = null, strictVariables = false, useActiveContext = true, persist = true,
+  trigger = 'manual', regression = null, repetitionIndex = 1, repetitionTotal = 1, designVersion = null,
   root = workspace(),
 } = {}) {
   if (typeof apiOnly !== 'boolean') throw new Error('api_only 必须是布尔值');
   const values = cleanInputs(inputs);
   return withProjectLock(projectId, () => {
-    const [selected, casesMap, auth, resolvedApiOnly] = selectCaptureCases(
-      projectId, chosen, candidateCases, candidateAuth, apiOnly, uiOnly, mixed, root,
+    const [selected, casesMap, auth, resolvedApiOnly, regressionSchedule] = selectCaptureCases(
+      projectId, chosen, candidateCases, candidateAuth, apiOnly, uiOnly, mixed, { regression, trigger, root },
     );
-    const cfg = projects.config(projectId, root);
-    const environment = environmentOf(cfg, environmentId, { useActive: useActiveContext });
-    const config = withEnvironment(cfg, environment);
-    config.ignore_https_errors = ir.ignore_https_errors(config);
-    if (!config.base_url) {
-      throw new Error('项目还没有被测地址；开发完成后用 autoskill project update <项目> --url <地址> 补充，再执行');
-    }
-    const accountFull = accountOf(cfg, environment, accountId, {
-      useActive: useActiveContext, includePassword: true, root,
-    });
-    const accountSummary = accountFull ? platformAccounts.summaryForResult(accountFull, { mode: 'account' }) : null;
-    const envId = String(environment?.id ?? '');
-    const platformId = String(accountFull?.platform_id || environment?.platform_id || '');
-    const resolvedAccountId = String(accountFull?.id ?? '');
-    const savedSession = persist && !resolvedApiOnly
-      ? loadScopedSession(projectId, platformId, envId, resolvedAccountId, root)
-      : {};
+    const ctx = resolveEnvironmentAndAccount(
+      projectId, environmentId, accountId, useActiveContext, persist, resolvedApiOnly, root,
+    );
     if (strictVariables) {
-      if (environment?.login_required && !accountFull && selected.some(id =>
-        id !== auth.ui_case && id !== auth.api_case && (casesMap[id].extensions?.auth_override?.mode ?? 'inherit') === 'inherit')) {
-        throw new Error('当前环境需要登录，但未配置可用账号');
-      }
-      const check = findMissingVariables(casesMap, selected, config, values, {
-        auth, account: accountFull, savedSession,
-      });
-      if (check.missing.length) throw new MissingVariablesError(check.missing, check.by_case);
-    }
-    const hasUi = Object.values(casesMap).some((c) => c.kind === 'ui');
-    const identity = engineIdentity(resolvedApiOnly ? 'http' : engine, hasUi, root);
-    const identities = { ui: identity, api: hasUi ? engineIdentity(engine, false, root) : identity };
-    const sources = collectSources(projectId, persist, root);
-    const names = secrets.references([casesMap, config, auth, values]);
-    const credentials = Object.fromEntries([...names].sort().map((n) => [n, secrets.getSecret(n, root)]));
-    const scopes = {};
-    for (const key of Object.keys(casesMap)) {
-      scopes[key] = computeScope(casesMap, key, config, auth, sources, identities, credentials, {
-        apiOnly: resolvedApiOnly, inputs: values, account: accountSummary,
+      enforceStrictVariables({
+        environment: ctx.environment, accountFull: ctx.accountFull, selected, auth, casesMap,
+        config: ctx.config, values, savedSession: ctx.savedSession,
       });
     }
-    const seed = seedVariables(environment, accountFull, values);
-    const [overrideSummaries, overrideCreds, overrideSessions] = freezeOverrideAccounts(
-      projectId, casesMap, environment, { persist, apiOnly: resolvedApiOnly, root },
-    );
-    const manifest = {
-      schema_version: 1,
-      project_id: projectId,
-      selected,
-      cases: casesMap,
-      case_hashes: Object.fromEntries(Object.entries(casesMap).map(([k, c]) => [k, contentHash(c)])),
-      scope_hashes: scopes,
-      config,
-      auth,
-      sources,
-      engine: identity,
-      credentials,
-      saved_session: savedSession,
-      api_only: resolvedApiOnly,
-      ui_only: uiOnly,
-      mixed: mixed || (!resolvedApiOnly && Object.values(casesMap).some(c =>
-        projects.dependsOn(c).some(id => casesMap[id]?.kind !== c.kind && id !== auth.ui_case && id !== auth.api_case))),
-      inputs: values,
-      variables: { ...seed, ...(persist ? { RAND: randomUUID().replaceAll('-', '').slice(0, 6) } : {}) },
-    };
-    return attachContextFields(
-      manifest, environment, accountFull, accountSummary, platformId,
-      overrideSummaries, overrideCreds, overrideSessions, root,
-    );
+    return buildCapturedManifest({
+      projectId, selected, casesMap, auth, resolvedApiOnly, uiOnly, mixed, values,
+      ctx, persist, engine, repetitionIndex, repetitionTotal, designVersion, regressionSchedule, root,
+    });
   }, root);
 }
 
 export function freeze(projectId, chosen, engine, {
   candidateCases = null, candidateAuth = null, apiOnly = false, uiOnly = false, mixed = false, inputs = null,
   environmentId = null, accountId = null, strictVariables = false, useActiveContext = true, load: loadSpec = null,
+  trigger = 'manual', regression = null, repetitionIndex = 1, repetitionTotal = 1, designVersion = null,
   root = workspace(),
 } = {}) {
   return withProjectLock(projectId, () => withNamedLock('input-store', 'replay', () => {
     const manifest = capture(projectId, chosen, engine, {
       candidateCases, candidateAuth, apiOnly, uiOnly, mixed, inputs, environmentId, accountId,
-      strictVariables, useActiveContext, persist: true, root,
+      strictVariables, useActiveContext, persist: true, trigger, regression,
+      repetitionIndex, repetitionTotal, designVersion, root,
     });
     if (loadSpec !== null && loadSpec !== undefined) {
       manifest.load = structuredClone(loadSpec);
@@ -716,35 +873,79 @@ function readBytes(file, observe, { within = null } = {}) {
   return readFileSync(resolved);
 }
 
+function lookupCachedSourceMatch(fileStr, key, cache) {
+  const localHit = cache?.get(fileStr);
+  if (localHit && localHit[0] === key) return localHit[1];
+  const sharedHit = sourceObjectCache.get(fileStr);
+  if (sharedHit && sharedHit[0] === key) {
+    if (cache) cache.set(fileStr, sharedHit);
+    return sharedHit[1];
+  }
+  return null;
+}
+
+function saveSourceObjectCache(fileStr, key, valid, cache) {
+  const entry = [key, valid];
+  if (cache) cache.set(fileStr, entry);
+  if (sourceObjectCache.size >= SOURCE_OBJECT_LIMIT && !sourceObjectCache.has(fileStr)) {
+    sourceObjectCache.delete(sourceObjectCache.keys().next().value);
+  }
+  sourceObjectCache.set(fileStr, entry);
+}
+
 function sourceMatches(file, reference, cache, { stamp = null } = {}) {
   const fileStr = String(file);
   const observed = Array.isArray(stamp) ? stamp : cachedFileStamp(fileStr);
   const canShare = fileChanges.reusable(observed);
-  let key;
+  const key = canShare ? stableJson([observed, reference.sha256, reference.size]) : '';
   if (canShare) {
-    key = stableJson([observed, reference.sha256, reference.size]);
-    if (cache) {
-      const saved = cache.get(fileStr);
-      if (saved && saved[0] === key) return saved[1];
-    }
-    const saved = sourceObjectCache.get(fileStr);
-    if (saved && saved[0] === key) {
-      if (cache) cache.set(fileStr, saved);
-      return saved[1];
-    }
+    const hit = lookupCachedSourceMatch(fileStr, key, cache);
+    if (hit !== null) return hit;
   }
   const data = readFileSync(fileStr);
   const valid = data.length === reference.size && createHash('sha256').update(data).digest('hex') === reference.sha256;
   if (canShare) {
     if (stableJson(fileChanges.fileStamp(fileStr)) !== stableJson(observed)) return false;
-    const entry = [key, valid];
-    if (cache) cache.set(fileStr, entry);
-    if (sourceObjectCache.size >= SOURCE_OBJECT_LIMIT && !sourceObjectCache.has(fileStr)) {
-      sourceObjectCache.delete(sourceObjectCache.keys().next().value);
-    }
-    sourceObjectCache.set(fileStr, entry);
+    saveSourceObjectCache(fileStr, key, valid, cache);
   }
   return valid;
+}
+
+function readCachedManifest(saved, observe) {
+  if (!saved) return null;
+  const [cachedManifest, cachedStamps] = saved;
+  for (const [f, expectedStamp] of cachedStamps.entries()) {
+    if (stableJson(observe(f)) !== stableJson(expectedStamp)) return null;
+  }
+  return structuredClone(cachedManifest);
+}
+
+function verifyManifestEngine(manifest, engine, root) {
+  const hasUi = Object.values(manifest.cases).some((c) => c.kind === 'ui');
+  const current = engineIdentity(engine, hasUi, root);
+  current.runtime = Object.fromEntries(
+    Object.entries(manifest.engine.runtime ?? {}).map(([k, ref]) => [k, ref ? binaryInfo(ref.path, root) : null]),
+  );
+  if (stableJson(current) !== stableJson(manifest.engine)) {
+    throw new Error('执行引擎已在排队期间变更，请用当前引擎重新创建运行');
+  }
+}
+
+function verifyManifestIntegrity(manifest, run, observe, sourceChecks, root) {
+  if (contentHash(manifest) !== run.input_hash || manifest.project_id !== run.project_id) {
+    throw new Error('执行输入摘要不匹配');
+  }
+  const chosen = typeof run.case_ids === 'string' ? JSON.parse(run.case_ids) : run.case_ids;
+  if (chosen != null && stableJson(chosen) !== stableJson(manifest.selected)) {
+    throw new Error('运行选择的用例与冻结输入不一致');
+  }
+  const objects = join(root, '.local/execution-inputs/objects');
+  for (const ref of Object.values(manifest.sources.files)) {
+    const file = join(objects, ref.sha256);
+    if (!sourceMatches(file, ref, sourceChecks, { stamp: observe(file) })) {
+      throw new Error('执行来源证据已损坏');
+    }
+  }
 }
 
 export function load(run, { checkEngine = false, observe: observeHook = null, sourceChecks = null, root = workspace() } = {}) {
@@ -761,48 +962,15 @@ export function load(run, { checkEngine = false, observe: observeHook = null, so
     return s;
   };
   try {
-    const saved = sourceChecks && !checkEngine ? sourceChecks.get(cacheKey) : null;
-    if (saved) {
-      const [cachedManifest, cachedStamps] = saved;
-      let allMatch = true;
-      for (const [f, expectedStamp] of cachedStamps.entries()) {
-        if (stableJson(observe(f)) !== stableJson(expectedStamp)) {
-          allMatch = false;
-          break;
-        }
-      }
-      if (allMatch) return cachedManifest;
-    }
+    const cached = !checkEngine && sourceChecks ? readCachedManifest(sourceChecks.get(cacheKey), observe) : null;
+    if (cached) return cached;
     const manifest = JSON.parse(readBytes(resolveDataRef(run.input_manifest, root), observe).toString('utf8'));
-    if (contentHash(manifest) !== run.input_hash || manifest.project_id !== run.project_id) {
-      throw new Error('执行输入摘要不匹配');
-    }
-    const chosen = typeof run.case_ids === 'string' ? JSON.parse(run.case_ids) : run.case_ids;
-    if (chosen != null && stableJson(chosen) !== stableJson(manifest.selected)) {
-      throw new Error('运行选择的用例与冻结输入不一致');
-    }
-    const objects = join(root, '.local/execution-inputs/objects');
-    for (const ref of Object.values(manifest.sources.files)) {
-      const file = join(objects, ref.sha256);
-      const stamp = observe(file);
-      if (!sourceMatches(file, ref, sourceChecks, { stamp })) {
-        throw new Error('执行来源证据已损坏');
-      }
-    }
-    if (checkEngine) {
-      const hasUi = Object.values(manifest.cases).some((c) => c.kind === 'ui');
-      const current = engineIdentity(run.engine, hasUi, root);
-      current.runtime = Object.fromEntries(
-        Object.entries(manifest.engine.runtime ?? {}).map(([k, ref]) => [k, ref ? binaryInfo(ref.path, root) : null]),
-      );
-      if (stableJson(current) !== stableJson(manifest.engine)) {
-        throw new Error('执行引擎已在排队期间变更，请用当前引擎重新创建运行');
-      }
-    }
+    verifyManifestIntegrity(manifest, run, observe, sourceChecks, root);
+    if (checkEngine) verifyManifestEngine(manifest, run.engine, root);
     if (sourceChecks && !checkEngine && [...stamps.values()].every((s) => fileChanges.reusable(s))) {
       sourceChecks.set(cacheKey, [manifest, stamps]);
     }
-    return manifest;
+    return structuredClone(manifest);
   } catch (error) {
     throw new Error('执行输入或来源证据缺失，不能将旧历史作为当前验证', { cause: error });
   }
@@ -830,6 +998,56 @@ function postconditionOrder(source, targets, outcome, observe, root) {
     return false;
   }
   return original === null || following.every((iv) => iv === null || iv[0] >= original[1]);
+}
+
+function matchesReceiptMetadata(receipt, ref, run, result, expectedScopeHash) {
+  return isRecord(receipt)
+    && contentHash(receipt) === ref.sha256
+    && receipt.run_id === run.id
+    && receipt.id === ref.id
+    && receipt.input_hash === run.input_hash
+    && receipt.case_content_hash === result.case_content_hash
+    && receipt.case_id === result.case_id
+    && receipt.state === 'completed'
+    && receipt.case_scope_hash === expectedScopeHash;
+}
+
+function matchesReceiptOutcomeFields(ref, receipt) {
+  const outcome = receipt.outcome;
+  return isRecord(outcome)
+    && ref.status === outcome.status
+    && ref.business_status === outcome.business_status
+    && ref.kind === receipt.kind;
+}
+
+function matchesDetailOutcome(resultStatus, detail, outcomes) {
+  const failed = outcomes.find((o) => o.business_status === 'Fail') ?? null;
+  const last = outcomes[outcomes.length - 1];
+  const selected = failed || last;
+  const expectedStatus = failed ? 'Fail' : last.status;
+  const expectedBusiness = failed ? 'Fail' : (last.business_status ?? 'Unverified');
+  const targetStartedMatches = last.target_started == null
+    || ['steps', 'request', 'response'].every((k) => stableJson(detail[k] ?? null) === stableJson(last[k] || null));
+  return resultStatus === expectedStatus
+    && detail.business_status === expectedBusiness
+    && detail.business_verified === (expectedBusiness === 'Pass')
+    && detail.execution_status === last.execution_status
+    && detail.target_started === last.target_started
+    && detail.execution_only_pass === last.execution_only_pass
+    && targetStartedMatches
+    && detail.performance_status === last.performance_status
+    && stableJson(detail.assertions ?? []) === stableJson(selected.assertions ?? [])
+    && stableJson(detail.performance_assertions ?? []) === stableJson(last.performance_assertions ?? [])
+    && ['postcondition_source', 'postcondition_results', 'setup_cases'].every(
+      (k) => contentHash(detail[k] ?? null) === contentHash(last[k] ?? null),
+    );
+}
+
+function extractValidDetailAttempts(detail, expectedScopeHash) {
+  if (!isRecord(detail) || detail.case_scope_hash !== expectedScopeHash) return null;
+  const attempts = detail.attempts;
+  if (!Array.isArray(attempts) || !attempts.length || attempts.some((r) => !isRecord(r))) return null;
+  return attempts;
 }
 
 export class ReplayEvidence {
@@ -860,58 +1078,45 @@ export class ReplayEvidence {
     runner.validatePostconditions(this.manifest.cases, [caseObj.id]);
     const attempts = references.map((ref, i) => ({ ref, outcome: outcomes[i] }));
     const expectedSource = runner.summarizeOutcomes(caseObj, attempts, outcomes[outcomes.length - 1]);
-    if (contentHash(source) !== contentHash(expectedSource)) {
-      return false;
-    }
+    if (contentHash(source) !== contentHash(expectedSource)) return false;
     if (targets.some((t) => !this.result(t, null, { seen }))) return false;
     return postconditionOrder(references, targets, outcome, this._observe, this.root)
       && contentHash(outcome) === contentHash(runner.postconditionOutcomeSync(caseObj, source, targets));
   }
 
+  _verifyReceiptArtifacts(artifacts, folder, resolvedFolder) {
+    for (const artifact of artifacts ?? []) {
+      const artFile = join(folder, artifact.path);
+      const bytes = readBytes(artFile, this._observe, { within: resolvedFolder });
+      if (createHash('sha256').update(bytes).digest('hex') !== artifact.sha256) return false;
+    }
+    return true;
+  }
+
+  _verifyPostconditionKind(receipt, frozen, attempts, position, outcomes, seen) {
+    if (receipt.kind === 'postcondition') {
+      return this._postconditionEvidence(frozen, receipt.outcome, attempts.slice(0, position), outcomes, seen);
+    }
+    return !Object.hasOwn(receipt.outcome, 'postcondition_source')
+      && !Object.hasOwn(receipt.outcome, 'postcondition_results');
+  }
+
   _attemptOutcomes(result, attempts, seen) {
-    const run = this.run;
-    const manifest = this.manifest;
-    const frozen = manifest.cases[result.case_id];
-    const folder = join(this.root, '.local/runs', run.id);
+    const frozen = this.manifest.cases[result.case_id];
+    const folder = join(this.root, '.local/runs', this.run.id);
     const resolvedFolder = resolve(folder);
+    const expectedScopeHash = this.manifest.scope_hashes[result.case_id];
     const outcomes = [];
     for (let position = 0; position < attempts.length; position += 1) {
       const ref = attempts[position];
       const file = resolveDataRef(ref.path, this.root);
       const receipt = JSON.parse(readBytes(file, this._observe, { within: join(resolvedFolder, 'attempts') }).toString('utf8'));
-      if (!isRecord(receipt)) return [];
-      if (
-        contentHash(receipt) !== ref.sha256
-        || receipt.run_id !== run.id
-        || receipt.id !== ref.id
-        || receipt.input_hash !== run.input_hash
-        || receipt.case_content_hash !== result.case_content_hash
-        || receipt.case_id !== result.case_id
-        || receipt.state !== 'completed'
-        || receipt.case_scope_hash !== manifest.scope_hashes[result.case_id]
-      ) {
-        return [];
-      }
-      const outcome = receipt.outcome;
-      if (!isRecord(outcome)) return [];
-      if (
-        ref.status !== outcome.status
-        || ref.business_status !== outcome.business_status
-        || ref.kind !== receipt.kind
-      ) {
-        return [];
-      }
-      if (receipt.kind === 'postcondition') {
-        if (!this._postconditionEvidence(frozen, outcome, attempts.slice(0, position), outcomes, seen)) return [];
-      } else if (Object.hasOwn(outcome, 'postcondition_source') || Object.hasOwn(outcome, 'postcondition_results')) {
-        return [];
-      }
-      outcomes.push(outcome);
-      for (const artifact of receipt.artifacts ?? []) {
-        const artFile = join(folder, artifact.path);
-        const bytes = readBytes(artFile, this._observe, { within: resolvedFolder });
-        if (createHash('sha256').update(bytes).digest('hex') !== artifact.sha256) return [];
-      }
+      const validReceipt = matchesReceiptMetadata(receipt, ref, this.run, result, expectedScopeHash)
+        && matchesReceiptOutcomeFields(ref, receipt)
+        && this._verifyPostconditionKind(receipt, frozen, attempts, position, outcomes, seen)
+        && this._verifyReceiptArtifacts(receipt.artifacts, folder, resolvedFolder);
+      if (!validReceipt) return [];
+      outcomes.push(receipt.outcome);
     }
     return outcomes;
   }
@@ -921,45 +1126,16 @@ export class ReplayEvidence {
     const manifest = this.manifest;
     try {
       if (result.run_id !== run.id || !result.input_hash || result.input_hash !== run.input_hash) return false;
-      if (!fresh && !this._shareInputs) {
-        load(run, { observe: this._observeInputs, root: this.root });
-      }
+      if (!fresh && !this._shareInputs) load(run, { observe: this._observeInputs, root: this.root });
       const frozen = manifest.cases[result.case_id];
       if (!frozen || seen.has(result.case_id)) return false;
-      const nextSeen = new Set([...seen, result.case_id]);
-      if (
-        result.case_content_hash !== contentHash(caseObj || frozen)
-        || contentHash(frozen) !== result.case_content_hash
-      ) {
-        return false;
-      }
+      const expectedCaseHash = contentHash(caseObj || frozen);
+      if (result.case_content_hash !== expectedCaseHash || contentHash(frozen) !== result.case_content_hash) return false;
       const detail = typeof result.detail === 'string' ? JSON.parse(result.detail) : result.detail;
-      if (!isRecord(detail)) return false;
-      if (detail.case_scope_hash !== manifest.scope_hashes[result.case_id]) return false;
-      const attempts = detail.attempts ?? [];
-      if (!Array.isArray(attempts) || !attempts.length || attempts.some((r) => !isRecord(r))) return false;
-      const outcomes = this._attemptOutcomes(result, attempts, nextSeen);
-      if (!outcomes.length) return false;
-      const failed = outcomes.find((o) => o.business_status === 'Fail') ?? null;
-      const last = outcomes[outcomes.length - 1];
-      const selected = failed || last;
-      const expectedStatus = failed ? 'Fail' : last.status;
-      const expectedBusiness = failed ? 'Fail' : (last.business_status ?? 'Unverified');
-      const targetStartedMatches = last.target_started == null
-        || ['steps', 'request', 'response'].every((k) => stableJson(detail[k] ?? null) === stableJson(last[k] || null));
-      return result.status === expectedStatus
-        && detail.business_status === expectedBusiness
-        && detail.business_verified === (expectedBusiness === 'Pass')
-        && detail.execution_status === last.execution_status
-        && detail.target_started === last.target_started
-        && detail.execution_only_pass === last.execution_only_pass
-        && targetStartedMatches
-        && detail.performance_status === last.performance_status
-        && stableJson(detail.assertions ?? []) === stableJson(selected.assertions ?? [])
-        && stableJson(detail.performance_assertions ?? []) === stableJson(last.performance_assertions ?? [])
-        && ['postcondition_source', 'postcondition_results', 'setup_cases'].every(
-          (k) => contentHash(detail[k] ?? null) === contentHash(last[k] ?? null),
-        );
+      const attempts = extractValidDetailAttempts(detail, manifest.scope_hashes[result.case_id]);
+      if (!attempts) return false;
+      const outcomes = this._attemptOutcomes(result, attempts, new Set([...seen, result.case_id]));
+      return outcomes.length > 0 && matchesDetailOutcome(result.status, detail, outcomes);
     } catch {
       return false;
     }
@@ -974,26 +1150,32 @@ function evidenceKey(root, run, result, caseObj) {
   return contentHash([String(root), scope, row, caseObj ? contentHash(caseObj) : null]);
 }
 
+function matchesEvidenceCache(cached, observe) {
+  if (!cached) return null;
+  const [signature, valid] = cached;
+  for (const expected of signature) {
+    const path = expected[0];
+    const custom = observe ? observe(path) : null;
+    const current = Array.isArray(custom) ? custom : cachedFileStamp(path);
+    if (stableJson(current) !== stableJson(expected)) return null;
+  }
+  return valid;
+}
+
+function canCacheSignature(valid, signature, observedStamps) {
+  return valid
+    && signature.length <= 128
+    && signature.every((s) => s.length === 2 || fileChanges.reusable(s))
+    && [...observedStamps.entries()].every(([f, s]) => stableJson(fileChanges.fileStamp(f)) === stableJson(s));
+}
+
 export function resultEvidence(run, result, caseObj = null, { observe = null, sourceChecks = null, root = workspace() } = {}) {
   try {
     if (result.run_id !== run.id || !result.input_hash || result.input_hash !== run.input_hash) return false;
     const key = evidenceKey(root, run, result, caseObj);
-    const cached = evidenceCache.get(key);
-    if (cached) {
-      const [signature, valid] = cached;
-      let matched = true;
-      for (const expected of signature) {
-        const path = expected[0];
-        const custom = observe ? observe(path) : null;
-        const current = Array.isArray(custom) ? custom : cachedFileStamp(path);
-        if (stableJson(current) !== stableJson(expected)) {
-          matched = false;
-          break;
-        }
-      }
-      if (matched) return valid;
-    }
-    const mapping = join(root, 'data-root.json');
+    const hit = matchesEvidenceCache(evidenceCache.get(key), observe);
+    if (hit !== null) return hit;
+
     const observedStamps = new Map();
     const record = (file) => {
       const f = String(file);
@@ -1003,16 +1185,11 @@ export function resultEvidence(run, result, caseObj = null, { observe = null, so
       }
       return observedStamps.get(f);
     };
-    record(mapping);
+    record(join(root, 'data-root.json'));
     const valid = new ReplayEvidence(run, { observeInputs: record, observeReceipt: record, sourceChecks, root })
       .result(result, caseObj, { fresh: true });
     const signature = [...observedStamps.values()];
-    if (
-      valid
-      && signature.length <= 128
-      && signature.every((s) => s.length === 2 || fileChanges.reusable(s))
-      && [...observedStamps.entries()].every(([f, s]) => stableJson(fileChanges.fileStamp(f)) === stableJson(s))
-    ) {
+    if (canCacheSignature(valid, signature, observedStamps)) {
       if (evidenceCache.size >= EVIDENCE_CACHE_LIMIT && !evidenceCache.has(key)) {
         evidenceCache.delete(evidenceCache.keys().next().value);
       }

@@ -89,7 +89,7 @@ import * as jevExplore from '../jev-explore.mjs';
 
 const THIS_DIR = fileURLToPath(new URL('.', import.meta.url));
 const MAIN_MJS = resolve(THIS_DIR, '..', 'main.mjs');
-const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
+const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', ...(browserConfig.isManagedLoopbackBlocked() ? [browserConfig.LOOPBACK_IPV4_ALIAS, browserConfig.LOOPBACK_LOCALHOST_ALIAS] : [])]);
 
 function readPackageVersion() {
   for (const candidate of [join(paths.SKILL, '..', 'package.json'), join(paths.SKILL, '..', '..', 'package.json'), join(paths.APP, 'package.json')]) {

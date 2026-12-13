@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname, join } from 'node:path';
 import { ingestDiscovery } from './inventory/index.mjs';
 import { workspace } from './paths.mjs';
+import { warn as logWarn } from './runtime-log.mjs';
 import { sessionId } from './task-context.mjs';
 
 const SAFE_PROJECT_ID = /[^A-Za-z0-9._-]/g;
@@ -14,6 +15,7 @@ export const INTERACTIVE_ROLES = new Set([
   'textbox',
   'searchbox',
   'combobox',
+  'listbox',
   'checkbox',
   'radio',
   'switch',
@@ -149,8 +151,7 @@ function writeRegistryData(projectId, routes, controls, sessionRoutes = {}, root
   }
 }
 
-export function loadObservedTestIds(projectId, { root = workspace() } = {}) {
-  const { routes } = readRegistryData(projectId, root);
+function collectAllRouteTestIds(routes) {
   const all = new Set();
   for (const ids of Object.values(routes)) {
     if (!Array.isArray(ids)) continue;
@@ -159,7 +160,12 @@ export function loadObservedTestIds(projectId, { root = workspace() } = {}) {
       if (clean) all.add(clean);
     }
   }
-  return { routes, all: [...all].sort() };
+  return [...all].sort();
+}
+
+export function loadObservedTestIds(projectId, { root = workspace() } = {}) {
+  const { routes } = readRegistryData(projectId, root);
+  return { routes, all: collectAllRouteTestIds(routes) };
 }
 
 export function recordObservedTestIds(projectId, url, testIds, { root = workspace(), session = null } = {}) {
@@ -196,20 +202,14 @@ function isGlobalNavRef(item) {
     item.selector,
     item.dom_path,
   ];
-  for (const hint of containerHints) {
-    if (typeof hint === 'string' && hint.trim() && GLOBAL_NAV_CONTAINER_RE.test(hint)) {
-      return true;
-    }
-  }
-  return false;
+  return containerHints.some((hint) => typeof hint === 'string' && hint.trim() && GLOBAL_NAV_CONTAINER_RE.test(hint));
 }
 
 function normalizeControlList(items) {
   if (!Array.isArray(items)) return [];
   const map = new Map();
   for (const item of items) {
-    if (!item || typeof item !== 'object') continue;
-    if (isGlobalNavRef(item)) continue;
+    if (!item || typeof item !== 'object' || isGlobalNavRef(item)) continue;
     const role = String(item.role || '').trim().toLowerCase();
     const name = String(item.name || '').trim();
     if (!INTERACTIVE_ROLES.has(role) || !name) continue;
@@ -269,31 +269,7 @@ function detectGlobalChromeControls(routes, allNormalizedByRoute) {
   return { globalChromeSet, globalChromeControls };
 }
 
-export function loadObservedControls(projectId, {
-  root = workspace(),
-  activeRoutes = null,
-  session = null,
-} = {}) {
-  const { routes, controls, sessionRoutes } = readRegistryData(projectId, root);
-  const testids = new Set();
-  for (const ids of Object.values(routes)) {
-    if (!Array.isArray(ids)) continue;
-    for (const id of ids) {
-      const clean = String(id || '').trim();
-      if (clean) testids.add(clean);
-    }
-  }
-
-  const allNormalizedByRoute = {};
-  for (const [route, list] of Object.entries(controls)) {
-    const cleanList = normalizeControlList(list);
-    if (cleanList.length) allNormalizedByRoute[route] = cleanList;
-  }
-
-  const activeSession = session ?? sessionId();
-  const targetRouteSet = resolveTargetRouteSet(activeRoutes, activeSession, sessionRoutes);
-  const { globalChromeSet, globalChromeControls } = detectGlobalChromeControls(routes, allNormalizedByRoute);
-
+function filterRouteControls(allNormalizedByRoute, targetRouteSet, globalChromeSet) {
   const normalizedControls = {};
   const allControls = [];
   for (const [route, cleanList] of Object.entries(allNormalizedByRoute)) {
@@ -307,14 +283,48 @@ export function loadObservedControls(projectId, {
       allControls.push({ route, role: entry.role, name: entry.name });
     }
   }
+  return { normalizedControls, allControls };
+}
+
+export function loadObservedControls(projectId, {
+  root = workspace(),
+  activeRoutes = null,
+  session = null,
+} = {}) {
+  const { routes, controls, sessionRoutes } = readRegistryData(projectId, root);
+  const allNormalizedByRoute = {};
+  for (const [route, list] of Object.entries(controls)) {
+    const cleanList = normalizeControlList(list);
+    if (cleanList.length) allNormalizedByRoute[route] = cleanList;
+  }
+
+  const activeSession = session ?? sessionId();
+  const targetRouteSet = resolveTargetRouteSet(activeRoutes, activeSession, sessionRoutes);
+  const { globalChromeSet, globalChromeControls } = detectGlobalChromeControls(routes, allNormalizedByRoute);
+  const { normalizedControls, allControls } = filterRouteControls(allNormalizedByRoute, targetRouteSet, globalChromeSet);
 
   return {
     routes,
-    all_testids: [...testids].sort(),
+    all_testids: collectAllRouteTestIds(routes),
     controls: normalizedControls,
     all_controls: allControls,
     global_chrome_controls: globalChromeControls,
     session_routes: sessionRoutes,
+  };
+}
+
+function mapObservedControlItem(item) {
+  if (!item || typeof item !== 'object') return null;
+  const label = String(item.label || item.name || '').trim();
+  if (!label && !item.selector) return null;
+  const role = String(item.role || item.tag || '').trim().toLowerCase();
+  const tag = item.tag ? String(item.tag).trim().toLowerCase() : '';
+  return {
+    ...item,
+    role,
+    tag,
+    label,
+    in_global_nav: isGlobalNavRef(item),
   };
 }
 
@@ -324,22 +334,8 @@ function buildObservedDiscoveryPayload(url, controls) {
     return { ...controls, url: controls.url || url };
   }
   const items = Array.isArray(controls) ? controls : Object.values(controls);
-  const visibleControls = [];
-  for (const item of items) {
-    if (!item || typeof item !== 'object') continue;
-    const label = String(item.label || item.name || '').trim();
-    const role = String(item.role || item.tag || '').trim().toLowerCase();
-    if (!label && !item.selector) continue;
-    visibleControls.push({
-      ...item,
-      role,
-      tag: String(item.tag || role || '').trim().toLowerCase(),
-      label,
-      in_global_nav: isGlobalNavRef(item),
-    });
-  }
-  if (!visibleControls.length) return null;
-  return { url, visible_controls: visibleControls };
+  const visibleControls = items.map(mapObservedControlItem).filter(Boolean);
+  return visibleControls.length ? { url, visible_controls: visibleControls } : null;
 }
 
 export function syncObservedToInventory(projectId, url, controls, opts = {}) {
@@ -356,20 +352,17 @@ export function syncObservedToInventory(projectId, url, controls, opts = {}) {
       provenance: opts.provenance || 'observed-testids',
       root: opts.root || workspace(),
     });
-  } catch {
-    // Non-blocking: snapshot and control observation must never fail on inventory persistence.
+  } catch (error) {
+    logWarn('observed-testids', 'inventory.sync.failed', {
+      code: error?.code || 'INVENTORY_SYNC_ERROR',
+      err: error?.message || String(error),
+      meta: { projectId: cleanProjectId, url: String(url || '') },
+    });
     return null;
   }
 }
 
-export function recordObservedControls(projectId, url, refs, {
-  root = workspace(),
-  session = null,
-  syncInventory = false,
-  title = '',
-  module = '',
-} = {}) {
-  if (!projectId || !refs || typeof refs !== 'object' || Array.isArray(refs)) return null;
+function extractInteractiveObservedRefs(refs) {
   const extracted = [];
   let skippedGlobalNav = false;
   for (const item of Object.values(refs)) {
@@ -383,8 +376,21 @@ export function recordObservedControls(projectId, url, refs, {
     }
     extracted.push({ role, name });
   }
-  const activeSession = session ?? sessionId();
+  return { extracted, skippedGlobalNav };
+}
+
+export function recordObservedControls(projectId, url, refs, {
+  root = workspace(),
+  session = null,
+  syncInventory = false,
+  title = '',
+  module = '',
+} = {}) {
+  if (!projectId || !refs || typeof refs !== 'object' || Array.isArray(refs)) return null;
+  const { extracted, skippedGlobalNav } = extractInteractiveObservedRefs(refs);
   if (!extracted.length && !skippedGlobalNav) return null;
+
+  const activeSession = session ?? sessionId();
   const { routes, controls, sessionRoutes } = readRegistryData(projectId, root);
   const key = routeKey(url);
   if (extracted.length) {

@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, openSync, closeSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { restoreLoopbackAliasText } from '../browser-config.mjs';
 import * as dataRefs from '../data-refs.mjs';
 import { childEnv } from '../paths.mjs';
 import * as runtimeIdentity from '../runtime-identity.mjs';
@@ -576,7 +577,7 @@ export class Observer {
         });
         this.ws.addEventListener('message', (event) => {
           try {
-            const payload = JSON.parse(typeof event.data === 'string' ? event.data : String(event.data));
+            const payload = JSON.parse(restoreLoopbackAliasText(typeof event.data === 'string' ? event.data : String(event.data)));
             this.receive(payload);
           } catch {
             // Ignore malformed event payloads.

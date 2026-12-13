@@ -10,6 +10,7 @@ import * as projects from '../../skills/autoskill/app/autoskill/projects.mjs';
 import * as runner from '../../skills/autoskill/app/autoskill/runner.mjs';
 import { upsertAccount } from '../../skills/autoskill/app/autoskill/platform-accounts.mjs';
 import { planFlow, queueFlow } from '../../skills/autoskill/app/autoskill/flow.mjs';
+import { fromBrowserLoopbackUrl, QUIET_CHROME_ARGS, toBrowserLoopbackUrl } from '../../skills/autoskill/app/autoskill/browser-config.mjs';
 import { PlaywrightDriver } from '../../skills/autoskill/app/autoskill/replay/playwright-driver.mjs';
 import { waitForReply, testReply } from '../../skills/autoskill/app/autoskill/replay/ai-turn.mjs';
 import * as ui from '../../skills/autoskill/app/autoskill/replay/ui.mjs';
@@ -75,7 +76,7 @@ test('长任务等到本轮结束，旧回复不通过，取消立即终止', as
 
 test('Chromium 中每轮只断言最新回复，仪表盘可配置混合回放和账号池', browserTest, () => withTempWorkspace(async root => {
   const server = await startTestServer(root);
-  const browser = await chromium.launch({ executablePath, headless: true });
+  const browser = await chromium.launch({ executablePath, headless: true, args: [...QUIET_CHROME_ARGS] });
   try {
     const page = await browser.newPage();
     const driver = await PlaywrightDriver.attached(page, { timeout_seconds: 4 });
@@ -92,7 +93,7 @@ test('Chromium 中每轮只断言最新回复，仪表盘可配置混合回放�
       assert.deepEqual(await ui.evaluate(driver, { assertion: 'reply_equals', expected: text }), [true, text]);
       assert.equal((await ui.evaluate(driver, { assertion: 'reply_contains', expected: '旧答案' }))[0], false);
     }
-    await page.goto(server.baseUrl);
+    await page.goto(toBrowserLoopbackUrl(server.baseUrl));
     await page.getByTitle('回放设置', { exact: true }).click();
     await page.getByLabel('回放方式').selectOption('mixed');
     await page.getByRole('switch', { name: '自动分配账号' }).click();
@@ -193,10 +194,10 @@ test('私有 Jev 测试服务只选可用站内入口，录制步骤能在无模
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = 'http://127.0.0.1:' + server.address().port;
-  const browser = await chromium.launch({ executablePath, headless: true });
+  const browser = await chromium.launch({ executablePath, headless: true, args: [...QUIET_CHROME_ARGS] });
   try {
     const page = await browser.newPage();
-    await page.goto(base);
+    await page.goto(toBrowserLoopbackUrl(base));
     const steps = [];
     const nav = navigationCommands(page, step => steps.push(step));
     const result = await explore({ goal: '打开订单', exec: nav.exec,
@@ -205,10 +206,10 @@ test('私有 Jev 测试服务只选可用站内入口，录制步骤能在无模
     assert.equal(result.status, 'done', JSON.stringify(result));
     assert.deepEqual(Object.keys(requests[0]).filter(key => /^a/.test(key)), ['a0']);
     assert.equal(steps.length, 1);
-    await page.goto(base);
+    await page.goto(toBrowserLoopbackUrl(base));
     const driver = await PlaywrightDriver.attached(page, { timeout_seconds: 3 });
     await ui.perform(driver, steps[0], base, [base], 3);
-    assert.equal(page.url(), base + '/orders');
+    assert.equal(fromBrowserLoopbackUrl(page.url()), base + '/orders');
     assert.equal(requests.length, 2);
 
     const attachment = new AttachedPage('local', {});

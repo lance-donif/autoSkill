@@ -1,14 +1,14 @@
-// Projects and cases: see what exists, run one case or a batch, open a case to read its steps.
+// Projects and cases: see what exists, run one case or a batch, open a case to read its steps, and view 8-dimension coverage & evidence.
 import { Component, h as v } from '../../vendor/preact-10.29.1.js';
-import { h, icon, api, href, deleteSelection, scope, scopeQuery, attempt, toast, fmtTime, route, refresh, onChange } from '../core.js';
-import { runButton, startRun, preferredHeaded, drawer, closeOverlay, confirm, menuButton, menuItem, moreMenu } from '../ui.js';
-import { state, caseProjects, refreshShell } from '../shell.js';
-import { ALL_FOLDERS, folderSelection, FolderTree, folderPath, folderEditor, moveCases } from '../folders.js';
+import { api, attempt, deleteSelection, fmtNumber, fmtPercent, fmtTime, h, href, icon, onChange, refresh, route, scope, scopeQuery, toast } from '../core.js';
+import { ALL_FOLDERS, FolderTree, folderEditor, folderPath, folderSelection, moveCases } from '../folders.js';
+import { caseProjects, refreshShell, state } from '../shell.js';
+import { statePill, stateResults } from '../status-view.js';
+import { closeOverlay, confirm, drawer, menuButton, menuItem, moreMenu, preferredHeaded, runButton, startRun } from '../ui.js';
 import { Glyph, NativeRegion } from '../ui-components.js';
-import { stateResults } from '../status-view.js';
+import { EIGHT_METRICS, readMetricDetail } from './dashboard.js';
 
-
-const selected = new Map();  // "project/case" -> {project_id, case_id}
+const selected = new Map(); // "project/case" -> {project_id, case_id}
 let kind = '';
 let query = '';
 let deletionErrors = [];
@@ -16,12 +16,11 @@ let deletionWarnings = [];
 let handledEntry = '';
 onChange(() => { if (route().page !== 'cases') handledEntry = ''; });
 
-const keyOf = (item) => item.project_id + '/' + item.case_id;
-// Unverified candidates live in their own key space: their case ids are not in the case library yet.
+const keyOf = (item) => `${item.project_id}/${item.case_id}`;
 const selKey = (item) => (item.is_candidate ? `cand:${item.candidate_id}/${item.case_id}` : keyOf(item));
-const caseTitles = new Map();  // "project/case" -> title, from the loaded case list (names setup stages in the drawer)
+const caseTitles = new Map();
 const kindTag = (value) => h('span', { class: 'tag' }, icon(value === 'ui' ? 'globe' : 'api'), value === 'ui' ? '页面' : '接口');
-const caseFolder = (tree, id) => tree && Object.hasOwn(tree.assignments, id) ? folderPath(tree, tree.assignments[id]) : '';
+const caseFolder = (tree, id) => (tree && Object.hasOwn(tree.assignments, id) ? folderPath(tree, tree.assignments[id]) : '');
 const searchText = (value) => value.trim().toLowerCase().replace(/\s*\/\s*/g, '/');
 const isDeterministicCase = (item) => Boolean(item?.deterministic || item?.design_source === 'deterministic' || item?.origin === 'deterministic' || item?.generated_by === 'deterministic');
 
@@ -79,7 +78,7 @@ function projectEnvPicker(project, activeEnv) {
     icon('globe'), activeEnv?.name || '选择环境', icon('chevron'));
   return menuButton(button, (menu, close) => {
     for (const item of project.environments) {
-      menu.append(menuItem(item.name + (item.is_default ? '（默认）' : ''), {
+      menu.append(menuItem(`${item.name}${item.is_default ? '（默认）' : ''}`, {
         checked: activeEnv?.id === item.id,
         meta: item.base_url || '',
         onPick: async () => {
@@ -119,10 +118,28 @@ function projectAccountPicker(project, activeEnv) {
   });
 }
 
+function pruneStaleFolderSelections(treeEntries) {
+  for (const [projectId, result] of treeEntries) {
+    const pickedFolder = folderSelection.get(projectId);
+    const missing = result.data && pickedFolder && pickedFolder !== ALL_FOLDERS && !result.data.folders.some((f) => f.id === pickedFolder);
+    if (missing) folderSelection.delete(projectId);
+  }
+}
+
+function groupCasesByProject(items, candidates, workspaceIdentity) {
+  const byProject = new Map();
+  for (const item of [...items, ...candidates]) {
+    if (item.title) caseTitles.set(keyOf(item), item.title);
+    if (!byProject.has(item.project_id)) byProject.set(item.project_id, []);
+    byProject.get(item.project_id).push({ ...item, workspace_identity: workspaceIdentity });
+  }
+  return byProject;
+}
+
 export async function readView({ isCurrent }) {
   const scopeIds = scope().projects;
   const { params } = route();
-  const [data, allPublished] = await Promise.all([api('/cases' + scopeQuery({ include_candidates: '1' })), caseProjects()]);
+  const [data, allPublished] = await Promise.all([api(`/cases${scopeQuery({ include_candidates: '1' })}`), caseProjects()]);
   if (isCurrent() && [...selected.values()].some((item) => item.workspace_identity !== data.workspace_identity)) {
     selected.clear();
     folderSelection.clear();
@@ -133,26 +150,27 @@ export async function readView({ isCurrent }) {
     ? state.allProjects.filter((project) => (project.cases?.total > 0) || candProjIds.has(project.id))
     : allPublished;
   const projects = scopeIds.length ? available.filter((project) => scopeIds.includes(project.id)) : available;
-  const treeEntries = await Promise.all(projects.map((project) =>
-    api(`/projects/${encodeURIComponent(project.id)}/folders`)
-      .then((tree) => [project.id, { data: tree }])
-      .catch((error) => [project.id, { error }])));
+  const [treeEntries, coverageEntries] = await Promise.all([
+    Promise.all(projects.map((project) =>
+      api(`/projects/${encodeURIComponent(project.id)}/folders`)
+        .then((tree) => [project.id, { data: tree }])
+        .catch((error) => [project.id, { error }]))),
+    Promise.all(projects.map((project) =>
+      api(`/projects/${encodeURIComponent(project.id)}/coverage/matrix`)
+        .then((cov) => [project.id, cov])
+        .catch(() => [project.id, null]))),
+  ]);
   if (!isCurrent()) return null;
-  for (const [projectId, result] of treeEntries) {
-    const pickedFolder = folderSelection.get(projectId);
-    if (result.data && pickedFolder && pickedFolder !== ALL_FOLDERS && !result.data.folders.some((folder) => folder.id === pickedFolder)) {
-      folderSelection.delete(projectId);
-    }
-  }
-  const byProject = new Map();
-  for (const item of [...data.items, ...candidates]) {
-    if (item.title) caseTitles.set(keyOf(item), item.title);
-    if (!byProject.has(item.project_id)) byProject.set(item.project_id, []);
-    byProject.get(item.project_id).push({ ...item, workspace_identity: data.workspace_identity });
-  }
+  pruneStaleFolderSelections(treeEntries);
   return {
-    data, projects, byProject, initialTrees: new Map(treeEntries),
-    hasProjects: !!available.length, candidateTotal: candidates.length, settings: params.get('settings'),
+    data,
+    projects,
+    byProject: groupCasesByProject(data.items || [], candidates, data.workspace_identity),
+    initialTrees: new Map(treeEntries),
+    coverageByProject: new Map(coverageEntries),
+    hasProjects: !!available.length,
+    candidateTotal: candidates.length,
+    settings: params.get('settings'),
   };
 }
 
@@ -222,30 +240,43 @@ function CaseSelection({ visibleKeys, trees, scopedProjects, update }) {
         { disabled: !scopeReady, title: scopeReady ? '运行所有勾选的用例，包含当前筛选隐藏的用例' : '文件夹范围尚未加载，请刷新后再运行' }) }));
 }
 
+function handleSettingsEntry(settings) {
+  const entry = settings ? `settings:${settings}` : '';
+  if (entry === handledEntry) return;
+  handledEntry = entry;
+  if (settings && !document.querySelector('#layer [role="dialog"]')) {
+    void projectSettings(settings);
+  }
+}
+
 export class View extends Component {
   state = { trees: this.props.initialTrees || new Map(), query, kind };
   requests = new Map();
 
   componentDidMount() { this.updateWorkspace(null); }
   componentDidUpdate(previous) { this.updateWorkspace(previous); }
-  componentWillUnmount() { for (const request of this.requests.values()) request.abort(); }
+  componentWillUnmount() { this.abortPendingRequests(); }
+
+  abortPendingRequests() {
+    for (const request of this.requests.values()) request.abort();
+    this.requests.clear();
+  }
+
+  syncProjectTrees(projects, initialTrees) {
+    this.abortPendingRequests();
+    const nextTrees = initialTrees ? new Map(initialTrees) : new Map();
+    this.setState({ trees: nextTrees });
+    for (const project of projects) {
+      if (!nextTrees.has(project.id)) void this.loadTree(project);
+    }
+  }
 
   updateWorkspace(previous) {
     const { data, projects, initialTrees, settings } = this.props;
     if (previous && previous.data !== data) {
-      for (const request of this.requests.values()) request.abort();
-      this.requests.clear();
-      const nextTrees = initialTrees ? new Map(initialTrees) : new Map();
-      this.setState({ trees: nextTrees });
-      for (const project of projects) {
-        if (!nextTrees.has(project.id)) void this.loadTree(project);
-      }
+      this.syncProjectTrees(projects, initialTrees);
     }
-    const entry = settings ? 'settings:' + settings : '';
-    if (entry !== handledEntry) {
-      handledEntry = entry;
-      if (settings && !document.querySelector('#layer [role="dialog"]')) void projectSettings(settings);
-    }
+    handleSettingsEntry(settings);
   }
 
   async loadTree(project) {
@@ -276,7 +307,7 @@ export class View extends Component {
 
   updateSelection = () => this.forceUpdate();
 
-  render({ data, projects, byProject, hasProjects, candidateTotal = 0 }, { trees, query: typed, kind: current }) {
+  render({ data, projects, byProject, coverageByProject, hasProjects, candidateTotal = 0 }, { trees, query: typed, kind: current }) {
     const search = searchText(typed);
     const visibleKeys = new Set();
     const cards = projects.map((project) => {
@@ -285,16 +316,20 @@ export class View extends Component {
       const folderId = folderSelection.get(project.id) ?? ALL_FOLDERS;
       const allItems = byProject.get(project.id) || [];
       const candidateCount = allItems.filter((item) => item.is_candidate).length;
-      const items = allItems.filter((item) => {
-        const place = caseFolder(tree, item.case_id);
-        const folder = tree?.assignments[item.case_id] || '';
-        return (folderId === ALL_FOLDERS || (tree && folderId === folder)) && (!current || item.kind === current)
-          && (!search || searchText([item.case_id, item.title, item.module, item.feature_id, item.scenario_id, place].join(' ')).includes(search));
-      });
+      const items = allItems.filter((item) => matchesCaseFilter(item, tree, folderId, current, search));
       for (const item of items) visibleKeys.add(selKey(item));
-      return v(ProjectCard, { key: project.id, project, items, candidateCount, result, folderId, update: this.updateSelection,
+      return v(ProjectCard, {
+        key: project.id,
+        project,
+        items,
+        candidateCount,
+        coverage: coverageByProject?.get(project.id) || null,
+        result,
+        folderId,
+        update: this.updateSelection,
         retry: () => this.loadTree(project),
-        choose: (id) => { folderSelection.set(project.id, id); this.forceUpdate(); } });
+        choose: (id) => { folderSelection.set(project.id, id); this.forceUpdate(); },
+      });
     });
     const card = hasProjects ? { title: '暂无匹配项目' } : { glyph: 'spark', title: '暂无测试用例' };
     return [
@@ -307,6 +342,15 @@ export class View extends Component {
       v(CaseSelection, { visibleKeys, trees, scopedProjects: new Set(projects.map((project) => project.id)), update: this.updateSelection }),
     ];
   }
+}
+
+function matchesCaseFilter(item, tree, folderId, current, search) {
+  const folder = tree?.assignments[item.case_id] || '';
+  if (folderId !== ALL_FOLDERS && (!tree || folderId !== folder)) return false;
+  if (current && item.kind !== current) return false;
+  if (!search) return true;
+  const place = caseFolder(tree, item.case_id);
+  return searchText([item.case_id, item.title, item.module, item.feature_id, item.scenario_id, place].join(' ')).includes(search);
 }
 
 class MoreMenu extends Component {
@@ -348,6 +392,27 @@ function ProjectHeader({ project, candidateCount = 0 }) {
     } }));
 }
 
+function ProjectCoverageStrip({ project, coverage }) {
+  if (!coverage) return null;
+  const summary = coverage.summary || {};
+  const blocked = coverage.blocked?.count ?? summary.blocked_count ?? 0;
+  const unverified = coverage.unverified?.count ?? summary.unverified_count ?? 0;
+  const excluded = coverage.excluded?.count ?? summary.excluded_count ?? 0;
+  const complete = summary.evidence_complete_count ?? 0;
+  const total = summary.cases_total ?? 0;
+  return v('div', { class: 'card-body row wrap', style: 'gap:8px;padding-top:10px;padding-bottom:10px;border-bottom:1px solid var(--line);align-items:center' },
+    EIGHT_METRICS.map((spec) => {
+      const m = readMetricDetail(coverage, spec.aliases);
+      const val = m.unknown || m.rate === null ? '未知' : fmtPercent(m.rate);
+      return v('span', { key: spec.key, class: 'tag' }, `${spec.label} ${val}`);
+    }),
+    v('span', { class: 'tag accent' }, `证据完整 ${fmtNumber(complete)}/${fmtNumber(total)}`),
+    blocked > 0 && v('span', { class: 'status blocked' }, `受阻 ${fmtNumber(blocked)}`),
+    unverified > 0 && v('span', { class: 'status idle' }, `未验证 ${fmtNumber(unverified)}`),
+    excluded > 0 && v('span', { class: 'tag' }, `排除 ${fmtNumber(excluded)}`),
+    v('a', { class: 'card-link', style: 'margin-left:auto', href: href('coverage', { project: project.id }) }, '覆盖矩阵', v(Glyph, { name: 'right' })));
+}
+
 const CANDIDATE_STATUS = {
   blocked: ['blocked', '验真阻塞', 'info'],
   failed: ['fail', '验真未通过', 'x'],
@@ -356,7 +421,7 @@ const CANDIDATE_STATUS = {
 
 function candidatePill(item) {
   const [cls, text, glyph] = CANDIDATE_STATUS[item.candidate_status] || CANDIDATE_STATUS.pending;
-  return h('span', { class: 'status ' + cls, title: item.unpublished_reason || text }, icon(glyph), text);
+  return h('span', { class: `status ${cls}`, title: item.unpublished_reason || text }, icon(glyph), text);
 }
 
 async function rerunCandidate(item, button) {
@@ -394,7 +459,7 @@ function CandidateActions({ item }) {
     v('div', { class: 'row-action-controls' },
       v('button', { class: 'btn primary sm', title: '重新启动冷启回放验真',
         onClick: (event) => { void rerunCandidate(item, event.currentTarget); } },
-        v(Glyph, { name: 'play' }), '重新验真'),
+      v(Glyph, { name: 'play' }), '重新验真'),
       v(MoreMenu, { label: `更多操作 ${item.case_id}`, floating: true, build: (menu, close) => {
         if (item.last_run_id) menu.append(h('a', { class: 'menu-item', role: 'menuitem', href: href('runs', { run: item.last_run_id }), onClick: close },
           icon('info'), '查看最近运行'), h('div', { class: 'menu-sep', role: 'separator' }));
@@ -425,11 +490,34 @@ function CaseActions({ item, tree }) {
       } })));
 }
 
-function CaseRow({ item, tree, update }) {
+function CaseEvidenceTags({ evidence }) {
+  if (!evidence || evidence.execution === 'not_run') return null;
+  return [
+    v('span', { class: 'tag', title: '独立断言通过数 / 总断言数' }, `断言 ${evidence.assertions_passed}/${evidence.assertions_total}`),
+    evidence.cold_replay && v('span', { class: 'tag accent', title: '已通过无模型冷启动回放' }, '冷启回放'),
+    evidence.evidence_complete && v('span', { class: 'tag accent', title: '结构化执行与断言证据完整' }, '证据完整'),
+    evidence.stale_evidence && v('span', { class: 'tag', title: '用例版本已升级，旧证据不再有效' }, '证据过期'),
+  ];
+}
+
+function renderCaseRowVerdict(item, evidence) {
+  if (item.is_candidate) return candidatePill(item);
+  if (evidence?.execution === 'unverified') {
+    return statePill('unverified', '', evidence.stale_evidence ? '证据过期' : '未验证');
+  }
+  if (evidence?.execution === 'blocked') {
+    return statePill('blocked', '', '受阻');
+  }
+  return stateResults(item);
+}
+
+function CaseRow({ item, evidence, tree, update }) {
   const key = keyOf(item);
   const checked = selected.has(selKey(item));
-  const openDetail = () => caseDrawer(item.project_id, item.case_id, item.last_run_at, item.is_candidate ? item : null);
-  const statusVersion = item.is_candidate ? `${item.candidate_status}:${item.unpublished_reason || ''}` : JSON.stringify(item.state);
+  const openDetail = () => caseDrawer(item.project_id, item.case_id, item.last_run_at, item.is_candidate ? item : null, evidence);
+  const statusVersion = item.is_candidate
+    ? `${item.candidate_status}:${item.unpublished_reason || ''}`
+    : JSON.stringify([item.state, evidence?.execution, evidence?.stale_evidence]);
   return v('tr', { class: checked ? 'selected' : '', 'data-case': key, ...(item.is_candidate ? { 'data-candidate': item.candidate_id } : {}), onClick: openDetail },
     v('td', null, v('input', { class: 'check', type: 'checkbox', checked,
       'aria-label': item.is_candidate ? `选择待验真候选 ${item.case_id}` : `选择 ${item.case_id}`,
@@ -443,36 +531,50 @@ function CaseRow({ item, tree, update }) {
       item.feature_id && v('span', { class: 'tag', title: '功能 ID' }, item.feature_id),
       item.scenario_id && v('span', { class: 'tag', title: '场景 ID' }, item.scenario_id),
       isDeterministicCase(item) && v('span', { class: 'tag accent', title: '确定性生成用例' }, '确定性'),
-      item.is_candidate && v('span', { class: 'tag' }, '待验真')),
+      item.is_candidate ? v('span', { class: 'tag' }, '待验真') : v(CaseEvidenceTags, { evidence })),
     item.is_candidate && item.unpublished_reason && v('div', { class: 'sub ellipsis', title: item.unpublished_reason }, item.unpublished_reason)),
     v('td', null, v(NativeRegion, { class: 'native-inline', version: item.kind, build: () => kindTag(item.kind) })),
     v('td', null, v(NativeRegion, { class: 'native-inline', version: statusVersion,
-      build: () => (item.is_candidate ? candidatePill(item) : stateResults(item)) })),
+      build: () => renderCaseRowVerdict(item, evidence) })),
     v(CaseActions, { item, tree }));
 }
 
-function ProjectTable({ project, items, tree, update }) {
+function ProjectTable({ project, items, evidenceByCase, tree, update }) {
   if (!items.length) return tree && v(EmptyCases, { glyph: 'cases', title: '暂无匹配用例' });
-  const published = items;
-  const checked = published.length > 0 && published.every((item) => selected.has(selKey(item)));
-  const indeterminate = !checked && published.some((item) => selected.has(selKey(item)));
+  const checked = items.length > 0 && items.every((item) => selected.has(selKey(item)));
+  const indeterminate = !checked && items.some((item) => selected.has(selKey(item)));
   return v('table', { class: 'table' },
     v('thead', null, v('tr', null, v('th', { class: 'case-check' }, v('input', {
-      class: 'check', type: 'checkbox', checked, indeterminate, disabled: !published.length,
-      'aria-label': `选择「${project.name}」当前显示的 ${published.length} 条用例`,
-      onChange: (event) => { picked(published, event.currentTarget.checked); update(); },
+      class: 'check', type: 'checkbox', checked, indeterminate, disabled: !items.length,
+      'aria-label': `选择「${project.name}」当前显示的 ${items.length} 条用例`,
+      onChange: (event) => { picked(items, event.currentTarget.checked); update(); },
     })), ['用例名称', '类型', '最近结果', '操作'].map((text) => v('th', { key: text, class: text === '操作' ? 'actions' : undefined }, text)))),
     v('tbody', null, items.map((item) => v(CaseRow, {
       key: item.is_candidate ? `cand:${item.candidate_id}/${item.case_id}` : keyOf(item),
-      item, tree, update,
+      item,
+      evidence: evidenceByCase.get(item.case_id) || null,
+      tree,
+      update,
     }))));
 }
 
-function ProjectCard({ project, items, candidateCount, result, folderId, update, retry, choose }) {
+function buildEvidenceIndex(coverage) {
+  const list = coverage?.summary?.cases_evidence || coverage?.evidence?.structured || [];
+  const map = new Map();
+  if (!Array.isArray(list)) return map;
+  for (const ev of list) {
+    if (ev?.case_id) map.set(ev.case_id, ev);
+  }
+  return map;
+}
+
+function ProjectCard({ project, items, candidateCount, coverage, result, folderId, update, retry, choose }) {
   const { error, data: tree } = result || {};
   const missing = project.missing_secrets || [];
+  const evidenceByCase = buildEvidenceIndex(coverage);
   return v('section', { class: 'card', 'data-project-card': project.id },
     v(ProjectHeader, { project, candidateCount }),
+    v(ProjectCoverageStrip, { project, coverage }),
     missing.length > 0 && v('div', { class: 'card-body', style: 'padding-bottom:0' },
       v('div', { class: 'banner' }, v(Glyph, { name: 'lock' }), v('span', null, `缺少凭据 ${missing.join('、')}：依赖它的用例会被阻塞。`),
         v('button', { class: 'btn sm', onClick: () => projectSettings(project.id) }, '去填写'))),
@@ -484,7 +586,7 @@ function ProjectCard({ project, items, candidateCount, result, folderId, update,
       v('div', { class: 'folder-content' }, !error && (tree || folderId === ALL_FOLDERS) &&
         v(ProjectFolderTools, { project, tree, folderId, count: items.length }),
       v('div', { class: 'table-scroll', role: 'region', tabIndex: 0, 'aria-label': `${project.name}用例表格` },
-        v(ProjectTable, { project, items, tree, update })))));
+        v(ProjectTable, { project, items, evidenceByCase, tree, update })))));
 }
 
 function ProjectFolderTools({ project, tree, folderId, count }) {
@@ -504,38 +606,44 @@ function DeleteCases({ items }) {
     v(Glyph, { name: 'trash' }), '删除所选');
 }
 
+async function performCaseDeletions(cands, library, bulk) {
+  const out = { deleted: [], errors: [] };
+  if (cands.length) {
+    const res = await api('/candidates/delete', { method: 'POST', body: { items: cands.map(({ candidate_id, case_id }) => ({ candidate_id, case_id })) } });
+    out.deleted.push(...(res.deleted || []));
+    out.errors.push(...(res.errors || []));
+  }
+  if (library.length) {
+    const res = library.length > 1 || bulk
+      ? await deleteSelection('/cases/delete', library, { method: 'POST', body: { items: library.map(({ project_id, case_id }) => ({ project_id, case_id })) } })
+      : await deleteSelection(`/projects/${encodeURIComponent(library[0].project_id)}/cases/${encodeURIComponent(library[0].case_id)}`, library);
+    if (!res) return null;
+    out.deleted.push(...(res.deleted || []));
+    out.errors.push(...(res.errors || []));
+  }
+  return out;
+}
+
 async function deleteCases(items, button, bulk) {
   const first = items[0];
-  const agreed = await confirm({ title: bulk ? `删除所选的 ${items.length} 条用例？` : '删除这条用例？',
+  const agreed = await confirm({
+    title: bulk ? `删除所选的 ${items.length} 条用例？` : '删除这条用例？',
     text: bulk ? `将删除所选的 ${items.length} 条用例定义。已有执行记录会保留。`
       : `将删除「${first.title || first.case_id}」（${first.case_id}）的用例定义。已有执行记录会保留。`,
-    action: bulk ? '删除所选' : '删除用例', danger: true });
+    action: bulk ? '删除所选' : '删除用例',
+    danger: true,
+  });
   if (!agreed) return;
   const cands = items.filter((item) => item.is_candidate);
   const library = items.filter((item) => !item.is_candidate);
-  const result = await attempt(async () => {
-    const out = { deleted: [], errors: [] };
-    if (cands.length) {
-      const res = await api('/candidates/delete', { method: 'POST', body: { items: cands.map(({ candidate_id, case_id }) => ({ candidate_id, case_id })) } });
-      out.deleted.push(...(res.deleted || []));
-      out.errors.push(...(res.errors || []));
-    }
-    if (library.length) {
-      const res = library.length > 1 || bulk
-        ? await deleteSelection('/cases/delete', library, { method: 'POST', body: { items: library.map(({ project_id, case_id }) => ({ project_id, case_id })) } })
-        : await deleteSelection(`/projects/${encodeURIComponent(library[0].project_id)}/cases/${encodeURIComponent(library[0].case_id)}`, library);
-      if (!res) return null;
-      out.deleted.push(...(res.deleted || []));
-      out.errors.push(...(res.errors || []));
-    }
-    return out;
-  }, button);
+  const result = await attempt(() => performCaseDeletions(cands, library, bulk), button);
   if (!result) return;
   selected.clear();
   deletionErrors = result.errors || [];
   deletionWarnings = (result.deleted || []).flatMap((item) => (item.warnings || []).map((message) => ({ ...item, message })));
   const count = (result.deleted || []).length;
-  toast(`已删除 ${count} 条用例` + (deletionErrors.length ? `，${deletionErrors.length} 条未删除` : ''), { bad: deletionErrors.length > 0 });
+  const errSuffix = deletionErrors.length ? `，${deletionErrors.length} 条未删除` : '';
+  toast(`已删除 ${count} 条用例${errSuffix}`, { bad: deletionErrors.length > 0 });
   await refreshShell();
   refresh();
 }
@@ -559,7 +667,7 @@ async function projectSettings(projectId) {
   try {
     [settingsMod, project, platformStore] = await Promise.all([
       import('../project-settings.js'),
-      api('/projects/' + projectId),
+      api(`/projects/${projectId}`),
       api('/platform-accounts').catch(() => null),
     ]);
   } catch (error) { toast(error.message, { bad: true }); return; }
@@ -589,7 +697,7 @@ async function projectSettings(projectId) {
       const changes = { ...runtime.changes(), ...tabs.changes() };
       if (name.value.trim() !== project.name.trim()) changes.name = name.value.trim();
       await tabs.saveAccounts();
-      return Object.keys(changes).length ? api('/projects/' + projectId, { method: 'PATCH', body: changes }) : true;
+      return Object.keys(changes).length ? api(`/projects/${projectId}`, { method: 'PATCH', body: changes }) : true;
     }, save);
     if (done) { await refreshShell(); closeOverlay(); toast('已保存'); refresh(); }
   });
@@ -626,8 +734,6 @@ function stepDisplay(step) {
   return { cls: 'action', label: '操作', body: step.text || '' };
 }
 
-// A control's human name is the accessible name of a role locator, the value of a label/placeholder/text
-// locator, or a readable text/label attribute embedded in an XPath or CSS locator.
 const NAMED_LOCATOR_RE = /^(?:[\w-]+「([\s\S]+)」|(?:标签|占位提示|文字) ([\s\S]+?))(?: 第\d+个)?$/;
 const XPATH_TEXT_ATTR_RE = /(?:normalize-space\((?:[^()]+|\([^()]*\))*\)|text\(\)|@(?:aria-label|title|placeholder|alt|value))\s*(?:=|,\s*)(concat\((?:[^()]+|'[^']*'|"[^"]*")*\)|'[^']*'|"[^"]*")/g;
 const CSS_TEXT_ATTR_RE = /(?:\[(?:aria-label|title|placeholder|alt|value)\s*=\s*('[^']*'|"[^"]*")\]|:has-text\(('[^']*'|"[^"]*")\))/g;
@@ -643,27 +749,24 @@ function unquoteLiteral(raw) {
     : raw;
 }
 
+function extractLastRegexQuotedText(source, regex) {
+  let last = '';
+  for (const match of source.matchAll(regex)) {
+    const text = unquoteLiteral(match[1] ?? match[2]).trim();
+    if (text) last = text;
+  }
+  return last;
+}
+
 function locatorHumanText(locator) {
   const clean = String(locator || '').replace(/ 第\d+个$/, '').trim();
   if (clean.startsWith('XPath ')) {
-    let expr = clean.slice(6).trim();
-    const business = /^\(([\s\S]+)\)\[count\([^)]*\)=1[^\]]*\]\s*\|\s*\(\/\)\[[^\]]+\]$/.exec(expr);
-    if (business) expr = business[1];
-    let last = '';
-    for (const match of expr.matchAll(XPATH_TEXT_ATTR_RE)) {
-      const text = unquoteLiteral(match[1]).trim();
-      if (text) last = text;
-    }
-    return last;
+    const rawExpr = clean.slice(6).trim();
+    const business = /^\(([\s\S]+)\)\[count\([^)]*\)=1[^\]]*\]\s*\|\s*\(\/\)\[[^\]]+\]$/.exec(rawExpr);
+    return extractLastRegexQuotedText(business ? business[1] : rawExpr, XPATH_TEXT_ATTR_RE);
   }
   if (clean.startsWith('选择器 ')) {
-    const sel = clean.slice(4).trim();
-    let last = '';
-    for (const match of sel.matchAll(CSS_TEXT_ATTR_RE)) {
-      const text = unquoteLiteral(match[1] ?? match[2]).trim();
-      if (text) last = text;
-    }
-    return last;
+    return extractLastRegexQuotedText(clean.slice(4).trim(), CSS_TEXT_ATTR_RE);
   }
   return '';
 }
@@ -680,8 +783,6 @@ function targetName(locators) {
   return '';
 }
 
-// The read-only drawer never shows locators: a generated step description embeds its primary locator, which
-// is replaced by the control's human name when one was recorded and dropped otherwise.
 function stepBody(step, label, body) {
   const text = String(body ?? '');
   const where = step.locators?.[0];
@@ -689,7 +790,6 @@ function stepBody(step, label, body) {
   if (at < 0) return text;
   let before = text.slice(0, at).trimEnd();
   let after = text.slice(at + where.length).trimStart();
-  // What follows a table-sum check is the locator of its summary element.
   if (after.startsWith('明细累加等于汇总 ')) after = '明细累加等于汇总';
   const name = targetName(step.locators);
   if (name) return `${before}「${name}」${after}`;
@@ -709,25 +809,23 @@ function stepItems(steps) {
   return steps.map((step) => {
     const badge = stepDisplay(step);
     return h('li', { class: step.check ? 'is-check' : '' },
-      h('span', { class: 'step-text' }, h('span', { class: 'tag ' + badge.cls }, badge.label), ' ', stepBody(step, badge.label, badge.body)));
+      h('span', { class: 'step-text' }, h('span', { class: `tag ${badge.cls}` }, badge.label), ' ', stepBody(step, badge.label, badge.body)));
   });
 }
 
 const openItem = (url) => h('li', {}, h('span', { class: 'step-text' }, h('span', { class: 'tag nav' }, '打开'), ' ', url));
 
-// Setup stages (shared navigation paths) replay first, so they lead the list; numbering continues across groups.
 function uiStepGroups(projectId, item) {
   const groups = [];
   let count = 0;
   for (const stage of Array.isArray(item.setup_cases) ? item.setup_cases : []) {
     const id = String(stage?.case_id || '');
-    const title = stage?.title || caseTitles.get(projectId + '/' + id) || '';
+    const title = stage?.title || caseTitles.get(`${projectId}/${id}`) || '';
     const children = [stage?.start_url && openItem(resolveStartUrl(projectId, stage.start_url)), ...stepItems(stage?.steps || [])].filter(Boolean);
     groups.push(h('div', { class: 'sub' }, title ? `前置：${title}（${id}）` : `前置：${id}`),
       h('ol', { class: 'steps', style: `counter-reset:step ${count}` }, children));
     count += children.length;
   }
-  // After a setup stage the case continues on the page it reached instead of reopening its start URL.
   const own = [!groups.length && openItem(resolveStartUrl(projectId, item.start_url)), ...stepItems(item.steps || [])].filter(Boolean);
   if (groups.length) groups.push(h('div', { class: 'sub' }, '本条步骤'));
   groups.push(h('ol', { class: 'steps', style: `counter-reset:step ${count}` }, own));
@@ -748,7 +846,7 @@ function uiDrawerSections(projectId, item, caseUrl, isCandidate) {
 function apiDrawerSections(item) {
   const request = item.request;
   const sections = [h('div', { class: 'stack', style: 'gap:8px' }, h('h3', {}, '请求'),
-    h('div', { class: 'req-line' }, h('span', { class: 'method ' + request.method.toLowerCase() }, request.method), h('span', { class: 'mono' }, request.path)),
+    h('div', { class: 'req-line' }, h('span', { class: `method ${request.method.toLowerCase()}` }, request.method), h('span', { class: 'mono' }, request.path)),
     ['headers', 'params', 'json', 'form'].filter((part) => hasRequestValue(request[part])).map((part) => h('div', {},
       h('div', { class: 'sub', style: 'margin:6px 0 4px' }, { headers: '请求头', params: '查询参数', json: '请求体', form: '表单' }[part]),
       h('pre', { class: 'code' }, JSON.stringify(request[part], null, 2)))))];
@@ -758,14 +856,45 @@ function apiDrawerSections(item) {
       h('table', { class: 'table kv' }, h('tbody', {}, rows.map(([label, value]) => h('tr', {}, h('td', { class: 'sub' }, label), h('td', { class: 'mono' }, String(value))))))));
   }
   const extract = Object.entries(item.extract || {});
-  if (extract.length) sections.push(h('p', { class: 'sub' }, '为后续用例提供变量：' + extract.map(([name, pointer]) => `{{${name}}} ← ${pointer}`).join('，')));
+  if (extract.length) sections.push(h('p', { class: 'sub' }, `为后续用例提供变量：${extract.map(([name, pointer]) => `{{${name}}} ← ${pointer}`).join('，')}`));
   if (item.traffic === 'resource' || item.traffic === 'static') {
     sections.push(h('div', { class: 'banner info' }, icon('info'), '这是「页面资源或静态数据文件可访问」检查，不是业务接口测试。'));
   }
   return sections;
 }
 
-async function caseDrawer(projectId, caseId, lastRunAt, candidateItem = null) {
+function buildCaseDrawerEvidenceBanner(evidence) {
+  if (!evidence) return null;
+  const replayText = evidence.cold_replay ? '冷启回放已通过' : '未冷启回放';
+  const completeText = evidence.evidence_complete ? '证据完整' : (evidence.execution === 'unverified' ? '断言未验证' : '证据未完成');
+  const cls = evidence.evidence_complete ? 'banner info' : 'banner';
+  return h('div', { class: cls },
+    icon(evidence.evidence_complete ? 'check' : 'info'),
+    h('span', {}, `结构化证据（v${evidence.design_version}）：动作 ${evidence.actions_verified}/${evidence.actions_total} · 断言 ${evidence.assertions_passed}/${evidence.assertions_total} · ${replayText} · ${completeText}`));
+}
+
+function buildCaseDrawerHeaders(item, isCandidate, evidence) {
+  const nodes = [];
+  if (isCandidate) nodes.push(candidateDrawerBanner(item));
+  const evBanner = !isCandidate ? buildCaseDrawerEvidenceBanner(evidence) : null;
+  if (evBanner) nodes.push(evBanner);
+  if (item.feature_id || item.scenario_id || isDeterministicCase(item)) {
+    nodes.push(h('div', { class: 'row wrap', style: 'gap:6px' },
+      item.feature_id && h('span', { class: 'tag' }, `功能：${item.feature_id}`),
+      item.scenario_id && h('span', { class: 'tag' }, `场景：${item.scenario_id}`),
+      isDeterministicCase(item) && h('span', { class: 'tag accent' }, '确定性场景')));
+  }
+  if (item.depends_on?.length) {
+    nodes.push(h('div', { class: 'banner info' }, icon('link'), h('span', {}, `前置用例：${item.depends_on.join('、')}。运行这条用例时会自动先执行。`)));
+  }
+  if (item.sync?.file) {
+    const syncTime = item.sync.synced_at ? `，同步于 ${fmtTime(item.sync.synced_at)}` : '';
+    nodes.push(h('div', { class: 'banner info' }, icon('folder'), h('span', {}, `来自同步目录：${item.sync.file}${syncTime}`)));
+  }
+  return nodes;
+}
+
+async function caseDrawer(projectId, caseId, lastRunAt, candidateItem = null, evidence = null) {
   const source = location.hash;
   const isCandidate = Boolean(candidateItem?.is_candidate);
   const caseUrl = isCandidate
@@ -774,21 +903,10 @@ async function caseDrawer(projectId, caseId, lastRunAt, candidateItem = null) {
   let item;
   try { item = await api(caseUrl); } catch (error) { toast(error.message, { bad: true }); return; }
   if (location.hash !== source) return;
-  const body = [];
-  if (isCandidate) body.push(candidateDrawerBanner(item));
-  if (item.feature_id || item.scenario_id || isDeterministicCase(item)) {
-    body.push(h('div', { class: 'row wrap', style: 'gap:6px' },
-      item.feature_id && h('span', { class: 'tag' }, `功能：${item.feature_id}`),
-      item.scenario_id && h('span', { class: 'tag' }, `场景：${item.scenario_id}`),
-      isDeterministicCase(item) && h('span', { class: 'tag accent' }, '确定性场景')));
-  }
-  if (item.depends_on?.length) {
-    body.push(h('div', { class: 'banner info' }, icon('link'), h('span', {}, `前置用例：${item.depends_on.join('、')}。运行这条用例时会自动先执行。`)));
-  }
-  if (item.sync?.file) {
-    body.push(h('div', { class: 'banner info' }, icon('folder'), h('span', {}, `来自同步目录：${item.sync.file}` + (item.sync.synced_at ? `，同步于 ${fmtTime(item.sync.synced_at)}` : ''))));
-  }
-  body.push(...(item.kind === 'ui' ? uiDrawerSections(projectId, item, caseUrl, isCandidate) : apiDrawerSections(item)));
+  const body = [
+    ...buildCaseDrawerHeaders(item, isCandidate, evidence),
+    ...(item.kind === 'ui' ? uiDrawerSections(projectId, item, caseUrl, isCandidate) : apiDrawerSections(item)),
+  ];
   const run = h('button', { class: 'btn primary' }, icon('play'), isCandidate ? '重新验真回放' : '运行这条用例');
   run.addEventListener('click', async () => {
     const started = isCandidate
@@ -796,9 +914,15 @@ async function caseDrawer(projectId, caseId, lastRunAt, candidateItem = null) {
       : await startRun([runTargetFor(projectId, [caseId])], run);
     if (started) closeOverlay();
   });
-  const subtitle = `${item.id} · ${item.kind === 'ui' ? '页面用例' : '接口用例'} · 菜单名 ${item.module} · 第 ${item.revision} 版 · 最近执行 ${fmtTime(lastRunAt)}`;
-  drawer({ title: item.title, subtitle, body, wide: true,
-    foot: [h('button', { class: 'btn', onClick: () => closeOverlay() }, '关闭'), (isCandidate || item.replayable) && run] });
+  const kindText = item.kind === 'ui' ? '页面用例' : '接口用例';
+  const subtitle = `${item.id} · ${kindText} · 菜单名 ${item.module} · 第 ${item.revision} 版 · 最近执行 ${fmtTime(lastRunAt)}`;
+  drawer({
+    title: item.title,
+    subtitle,
+    body,
+    wide: true,
+    foot: [h('button', { class: 'btn', onClick: () => closeOverlay() }, '关闭'), (isCandidate || item.replayable) && run],
+  });
 }
 
 function hasRequestValue(value) {
@@ -811,6 +935,6 @@ function apiAssertionRows(rules) {
   for (const [name, value] of Object.entries(rules.header_contains || {})) rows.push([`响应头 ${name} 包含`, value]);
   for (const value of rules.body_contains || []) rows.push(['响应内容包含', value]);
   if (rules.schema) rows.push(['响应结构', '与录制时一致（字段和类型）']);
-  if (rules.max_ms) rows.push(['响应时间不超过', rules.max_ms + ' ms']);
+  if (rules.max_ms) rows.push(['响应时间不超过', `${rules.max_ms} ms`]);
   return rows;
 }

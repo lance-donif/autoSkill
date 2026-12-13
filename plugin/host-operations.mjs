@@ -29,25 +29,36 @@ export const COVERAGE_OPERATIONS = Object.freeze([
 export const READ_ONLY_TASK_OPERATIONS = Object.freeze(Object.keys(COVERAGE_GET_ROUTES));
 
 export const TASK_OPERATIONS = [
-  'binding.put', 'binding.select', 'plan.write', 'plan.append',
-  'scope.set', 'case.submit', 'report.build', 'run.start', 'run.cancel', 'report.retry',
+  'binding.put',
+  'binding.select',
+  'plan.write',
+  'plan.append',
+  'scope.set',
+  'case.submit',
+  'report.build',
+  'run.start',
+  'run.cancel',
+  'report.retry',
   ...COVERAGE_OPERATIONS,
 ];
 
-// The model only sees the direct-test and coverage-driven operations; legacy plan operations stay callable but are not advertised.
-export const MODEL_TASK_OPERATIONS = TASK_OPERATIONS.filter((operation) => !operation.startsWith('plan.'));
+export const MODEL_TASK_OPERATIONS = TASK_OPERATIONS.filter(
+  (operation) => !operation.startsWith('plan.'),
+);
 
 export function problem(code, message) {
   return Object.assign(new Error(message), { code });
 }
 
 export function object(value, label = '参数') {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw problem('validation_error', label + '需要是对象');
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw problem('validation_error', `${label}需要是对象`);
+  }
   return value;
 }
 
 export function identifier(value, label) {
-  if (typeof value !== 'string' || !value) throw problem('validation_error', '请明确提供' + label);
+  if (typeof value !== 'string' || !value) throw problem('validation_error', `请明确提供${label}`);
   return value;
 }
 
@@ -58,37 +69,59 @@ export function target(query, binding, field) {
 export function queryPath(path, query = {}) {
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries(query)) {
-    if (value !== undefined && value !== null) params.set(key, typeof value === 'boolean' ? (value ? '1' : '0') : String(value));
+    if (value !== undefined && value !== null) {
+      params.set(key, typeof value === 'boolean' ? (value ? '1' : '0') : String(value));
+    }
   }
-  return path + (params.size ? '?' + params : '');
+  return path + (params.size ? `?${params}` : '');
 }
 
 const encoded = (query, binding, field) => encodeURIComponent(target(query, binding, field));
-const pick = (query, fields) => Object.fromEntries(fields.filter((field) => query[field] !== undefined).map((field) => [field, query[field]]));
+const pick = (query, fields) =>
+  Object.fromEntries(
+    fields.filter((field) => query[field] !== undefined).map((field) => [field, query[field]]),
+  );
 
-function scalarQuery(payload) {
+function scalarQuery(payload, identity = null) {
   const query = {};
   for (const [key, value] of Object.entries(payload ?? {})) {
     if (['project_id', 'binding_id', 'binding_token', 'idempotency_key'].includes(key)) continue;
     if (value === undefined || value === null || typeof value === 'object') continue;
     query[key] = value;
   }
+  if (!query.session && !query.task_id && identity?.task_session_id) {
+    query.session = identity.task_session_id;
+  }
   return query;
+}
+
+function sessionEnvelope(payload, identity) {
+  return {
+    ...(identity?.host_session_id && !payload?.host_session_id
+      ? { host_session_id: identity.host_session_id }
+      : {}),
+    ...(identity?.task_session_id && !payload?.task_session_id
+      ? { task_session_id: identity.task_session_id }
+      : {}),
+  };
 }
 
 function coverageRoute(operation, payload, identity, body) {
   const getSuffix = COVERAGE_GET_ROUTES[operation];
   if (getSuffix) {
     const project = encoded(payload, identity, 'project_id');
-    return { method: 'GET', path: queryPath('/api/projects/' + project + getSuffix, scalarQuery(payload)) };
+    return {
+      method: 'GET',
+      path: queryPath(`/api/projects/${project}${getSuffix}`, scalarQuery(payload, identity)),
+    };
   }
   const postSuffix = COVERAGE_POST_ROUTES[operation];
   if (postSuffix) {
     const projectId = target(payload, identity, 'project_id');
     return {
       method: 'POST',
-      path: '/api/projects/' + encodeURIComponent(projectId) + postSuffix,
-      body: { ...body, project_id: projectId },
+      path: `/api/projects/${encodeURIComponent(projectId)}${postSuffix}`,
+      body: { ...sessionEnvelope(payload, identity), ...body, project_id: projectId },
     };
   }
   return null;
@@ -105,8 +138,8 @@ const DIRECT_PROJECT_ROUTES = Object.freeze({
 export function readRoute(resource, query, binding) {
   const pages = pick(query, ['limit', 'cursor', 'all', 'case']);
   const routes = {
-    run: () => queryPath('/api/runs/' + encoded(query, binding, 'run_id'), pages),
-    report: () => '/api/task-reports/' + encoded(query, binding, 'report_id'),
+    run: () => queryPath(`/api/runs/${encoded(query, binding, 'run_id')}`, pages),
+    report: () => `/api/task-reports/${encoded(query, binding, 'report_id')}`,
   };
   if (!routes[resource]) throw problem('validation_error', '没有这个读取资源');
   return routes[resource]();
@@ -117,12 +150,16 @@ export function taskRoute(operation, payload, identity, requestId) {
   if (operation.startsWith('binding.')) {
     return {
       method: 'POST',
-      path: '/api/host/bindings' + (operation === 'binding.select' ? '/select' : ''),
+      path: `/api/host/bindings${operation === 'binding.select' ? '/select' : ''}`,
       body: { ...body, host: 'dsh', host_session_id: identity.host_session_id },
     };
   }
   if (operation === 'run.start') {
-    const request = Object.fromEntries(Object.entries(object(payload.request ?? payload)).filter(([key]) => !['task_session_id', 'binding_token', 'binding_id'].includes(key)));
+    const request = Object.fromEntries(
+      Object.entries(object(payload.request ?? payload)).filter(
+        ([key]) => !['task_session_id', 'binding_token', 'binding_id'].includes(key),
+      ),
+    );
     if (request.family !== 'replay') throw problem('validation_error', '执行请求需要 family: replay');
     return {
       method: 'POST',
@@ -130,14 +167,40 @@ export function taskRoute(operation, payload, identity, requestId) {
       body: {
         scope: JSON.stringify(['dsh', identity.host_session_id]),
         idempotency_key: requestId,
-        request: { ...request, project_id: request.project_id ?? identity.project_id, session_id: identity.task_session_id },
+        request: {
+          ...request,
+          project_id: request.project_id ?? identity.project_id,
+          session_id: identity.task_session_id,
+        },
       },
     };
   }
-  if (operation === 'run.cancel') return { method: 'POST', path: '/api/runs/' + encoded(payload, identity, 'run_id') + '/cancel', body: {} };
-  if (operation === 'report.retry') return { method: 'POST', path: '/api/task-reports/' + encoded(payload, identity, 'report_id') + '/retry', body: {} };
+  if (operation === 'run.cancel') {
+    return {
+      method: 'POST',
+      path: `/api/runs/${encoded(payload, identity, 'run_id')}/cancel`,
+      body: {},
+    };
+  }
+  if (operation === 'report.retry') {
+    return {
+      method: 'POST',
+      path: `/api/task-reports/${encoded(payload, identity, 'report_id')}/retry`,
+      body: {},
+    };
+  }
   const directPath = DIRECT_PROJECT_ROUTES[operation];
-  if (directPath) return { method: 'POST', path: directPath, body: { ...body, project_id: payload.project_id ?? identity.project_id } };
+  if (directPath) {
+    return {
+      method: 'POST',
+      path: directPath,
+      body: {
+        ...sessionEnvelope(payload, identity),
+        ...body,
+        project_id: payload.project_id ?? identity.project_id,
+      },
+    };
+  }
   const coverage = coverageRoute(operation, payload, identity, body);
   if (coverage) return coverage;
   throw problem('validation_error', '没有这个任务操作');
@@ -145,9 +208,23 @@ export function taskRoute(operation, payload, identity, requestId) {
 
 export function identityOf(hostSessionId, binding, payload = {}) {
   const identity = { host: 'dsh', host_session_id: hostSessionId };
-  for (const field of ['task_session_id', 'project_id', 'workflow_id', 'cycle_id', 'run_id', 'report_id']) {
+  for (const field of [
+    'task_session_id',
+    'project_id',
+    'workflow_id',
+    'cycle_id',
+    'run_id',
+    'report_id',
+  ]) {
     const value = payload[field] ?? binding?.[field];
-    if (field === 'task_session_id' && value !== undefined && value !== null && typeof value !== 'string') throw problem('validation_error', 'task_session_id 需要是文字');
+    if (
+      field === 'task_session_id'
+      && value !== undefined
+      && value !== null
+      && typeof value !== 'string'
+    ) {
+      throw problem('validation_error', 'task_session_id 需要是文字');
+    }
     if (value !== undefined && value !== null) identity[field] = value;
   }
   if (binding) identity.binding_id = binding.id ?? binding.binding_id;

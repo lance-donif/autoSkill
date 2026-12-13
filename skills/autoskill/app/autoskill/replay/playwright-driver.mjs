@@ -3,30 +3,43 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
-import { chrome, displayProblem, headed, missingChromeMessage, QUIET_CHROME_ARGS } from '../browser-config.mjs';
+import {
+  chrome,
+  displayProblem,
+  fromBrowserLoopbackUrl,
+  fromBrowserStorageState,
+  headed,
+  missingChromeMessage,
+  QUIET_CHROME_ARGS,
+  toBrowserLoopbackUrl,
+  toBrowserStorageState,
+} from '../browser-config.mjs';
 import * as browserTemp from '../browser-temp.mjs';
 import * as sessions from '../sessions.mjs';
+import {
+  LOCATOR,
+  StepError,
+  TARGET_AMBIGUOUS,
+  TARGET_NOT_ACTIONABLE,
+  TARGET_OCCLUDED,
+} from './action-contract.mjs';
 import * as ir from './ir.mjs';
 import { playwrightTabs } from './tabs.mjs';
-import { LOCATOR, StepError } from './ui.mjs';
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 export const DOM_JS = readFileSync(join(THIS_DIR, 'dom.js'), 'utf-8');
 const DOM_FIND_FN = new Function('root', 'locator', `return (${DOM_JS})(root).find(locator);`);
 const DOM_FOCUS_HINT_FN = new Function(`return (${DOM_JS})().focusHint();`);
 
-
 function sleepMs(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// The longest one action waits for freshly loaded child frames, and what it always leaves for the action itself.
 const FRAME_SETTLE_MS = 10000;
 const FRAME_SETTLE_RESERVE_MS = 3000;
-// A frame element that names a document gets this long to start loading it.
 const FRAME_COMMIT_MS = 2000;
-// After its load event a frame gets this long for script-loaded modules and first data requests to finish.
 const FRAME_IDLE_MS = 5000;
+const ACTIONABILITY_BUDGET_MS = 1200;
 
 function within(promise, ms) {
   let timer = null;
@@ -34,7 +47,6 @@ function within(promise, ms) {
   return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 }
 
-/** How the element hosting a child frame stands: shown at all, and naming a document the frame should be loading. */
 async function frameHostState(frame) {
   let host = null;
   try {
@@ -53,12 +65,10 @@ async function frameHostState(frame) {
   }
 }
 
-/** Give one child frame's current document time to finish loading; a frame that never does is used as it is. */
 async function settleFrame(frame, watch, budgetMs, entered = false) {
   const until = performance.now() + budgetMs;
   const left = () => Math.max(1, Math.ceil(until - performance.now()));
   const host = (await within(frameHostState(frame), Math.min(left(), FRAME_COMMIT_MS))) ?? { shown: true, named: false };
-  // A hidden frame is not what the step acts on, unless the step entered it; it is looked at again once it shows.
   if (!host.shown && !entered) return;
   try {
     const blank = () => !frame.url() || /^about:blank$/i.test(frame.url());
@@ -69,12 +79,11 @@ async function settleFrame(frame, watch, budgetMs, entered = false) {
       try {
         await frame.waitForLoadState('networkidle', { timeout: Math.min(left(), FRAME_IDLE_MS) });
       } catch {
-        // A frame that keeps polling never goes quiet: that is waited for only once.
         watch.busy.add(frame);
       }
     }
   } catch {
-    // Not loaded within the budget: the action goes ahead and reports what it finds.
+    // Frame did not settle in budget; action reports page state directly.
   }
   if (!frame.isDetached()) watch.settled.add(frame);
 }
@@ -172,6 +181,94 @@ export async function scrollTargetIntoView(node) {
   }
 }
 
+const INSPECT_ACTIONABILITY_FN = (el, actionOp) => {
+  const doc = el.ownerDocument || document;
+  const win = doc.defaultView || window;
+  if (el.matches?.(':disabled') || el.getAttribute('aria-disabled') === 'true' || el.closest?.('fieldset[disabled]')) {
+    return { state: 'disabled', detail: '元素处于禁用状态' };
+  }
+  if (actionOp === 'upload') return { state: 'ok' };
+
+  const isToggleInput = el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio');
+  const isRoleToggle = ['checkbox', 'radio', 'switch'].includes(el.getAttribute('role') || '');
+  const isToggle = isToggleInput || isRoleToggle;
+  const labelEl = isToggle
+    ? ((el.id && doc.querySelector(`label[for="${win.CSS?.escape ? win.CSS.escape(el.id) : el.id}"]`))
+      || el.closest('label, .ant-checkbox-wrapper, .el-checkbox, .ant-radio-wrapper, .el-radio, [role="checkbox"], [role="switch"]'))
+    : null;
+
+  const elStyle = win.getComputedStyle(el);
+  const elRect = el.getBoundingClientRect();
+  const elDirectlyVisible = (elRect.width > 0 && elRect.height > 0)
+    && elStyle.display !== 'none'
+    && elStyle.visibility !== 'hidden'
+    && Number(elStyle.opacity) > 0;
+
+  const hitHost = (!elDirectlyVisible && labelEl) ? labelEl : el;
+  const hostStyle = win.getComputedStyle(hitHost);
+  const rect = hitHost.getBoundingClientRect();
+  const vw = win.innerWidth || doc.documentElement?.clientWidth || 0;
+  const vh = win.innerHeight || doc.documentElement?.clientHeight || 0;
+  const cx = rect.left + rect.width / 2;
+  const cy = rect.top + rect.height / 2;
+  const canHover = rect.width > 0 && rect.height > 0 && hostStyle.display !== 'none'
+    && (vw <= 0 || vh <= 0 || (cx >= 0 && cy >= 0 && cx < vw && cy < vh));
+  if (
+    rect.width <= 0
+    || rect.height <= 0
+    || hostStyle.display === 'none'
+    || hostStyle.visibility === 'hidden'
+    || Number(hostStyle.opacity) === 0
+    || hostStyle.pointerEvents === 'none'
+  ) {
+    return {
+      state: 'hidden',
+      detail: '元素不可见或不可交互',
+      hoverPoint: canHover ? { x: cx, y: cy } : null,
+    };
+  }
+  if (vw > 0 && vh > 0 && (cx < 0 || cy < 0 || cx >= vw || cy >= vh)) {
+    return { state: 'hidden', detail: '元素中心点在视口范围外' };
+  }
+
+  let hit = doc.elementFromPoint(cx, cy);
+  while (hit?.shadowRoot && typeof hit.shadowRoot.elementFromPoint === 'function') {
+    const inner = hit.shadowRoot.elementFromPoint(cx, cy);
+    if (!inner || inner === hit) break;
+    hit = inner;
+  }
+  const associatedLabel = hit?.closest?.('label');
+  const sameControl = Boolean(
+    hit
+    && (hit === hitHost
+      || hit === el
+      || hitHost.contains(hit)
+      || el.contains(hit)
+      || (associatedLabel && (associatedLabel.control === el || associatedLabel.contains(el)))),
+  );
+  if (!sameControl) {
+    const tag = hit ? hit.tagName.toLowerCase() : 'none';
+    const idPart = hit?.id ? `#${hit.id}` : '';
+    const cls = typeof hit?.className === 'string' && hit.className.trim()
+      ? `.${hit.className.trim().split(/\s+/)[0]}`
+      : '';
+    return { state: 'occluded', blocker: `${tag}${idPart}${cls}` };
+  }
+  return { state: 'ok' };
+};
+
+async function isElementRenderedVisible(node) {
+  try {
+    return await node.evaluate((el) => {
+      if (el.tagName === 'OPTION') return true;
+      const style = (el.ownerDocument?.defaultView || window).getComputedStyle(el);
+      return el.getClientRects().length > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+    });
+  } catch {
+    return false;
+  }
+}
+
 export class PlaywrightAction {
   constructor(page, tabs, change) {
     this.page = page;
@@ -218,6 +315,10 @@ export class PlaywrightDriver {
     this._frameStack = [];
     this._frameWatches = new WeakMap();
     this._skipAutoFollowTab = false;
+    this._networkSeq = 0;
+    this._networkEntries = [];
+    this._inFlightRequests = new Set();
+    this._trackedPages = new WeakSet();
   }
 
   static async create(config, headless = null) {
@@ -234,9 +335,86 @@ export class PlaywrightDriver {
     page.on('dialog', (dialog) => {
       dialog.accept().catch(() => { /* ignore */ });
     });
+    driver._bindPageNetwork(page);
     driver.tabs = await playwrightTabs(page);
     driver.blocked = [];
     return driver;
+  }
+
+  ensureNetworkTracker() {
+    if (this.page) this._bindPageNetwork(this.page);
+  }
+
+  networkCursor() {
+    this.ensureNetworkTracker();
+    return this._networkSeq;
+  }
+
+  responsesSince(seq = 0) {
+    return this._networkEntries.filter((entry) => entry.seq > seq);
+  }
+
+  inFlightCount() {
+    return this._inFlightRequests.size;
+  }
+
+  _bindPageNetwork(page) {
+    if (!page || this._trackedPages.has(page) || typeof page.on !== 'function') return;
+    this._trackedPages.add(page);
+    page.on('request', (req) => {
+      const rType = req.resourceType?.() || '';
+      if (rType === 'xhr' || rType === 'fetch') {
+        const headers = req.headers?.() || {};
+        if (!String(headers.accept || '').includes('text/event-stream')) {
+          this._inFlightRequests.add(req);
+        }
+      }
+    });
+    const clearReq = (req) => { this._inFlightRequests.delete(req); };
+    page.on('requestfinished', clearReq);
+    page.on('requestfailed', clearReq);
+    page.on('response', async (res) => {
+      const req = res.request();
+      clearReq(req);
+      const headers = res.headers?.() || {};
+      const contentType = String(headers['content-type'] || '').toLowerCase();
+      const resourceType = req.resourceType?.() || '';
+      const isSse = contentType.includes('text/event-stream');
+      const isTextLike = !isSse && (
+        contentType.includes('json')
+        || contentType.startsWith('text/')
+        || resourceType === 'xhr'
+        || resourceType === 'fetch'
+      );
+      let bodyText = '';
+      let json = null;
+      if (isTextLike) {
+        const raw = await within(res.text().catch(() => ''), 3000);
+        if (typeof raw === 'string' && raw.length <= 262144) {
+          bodyText = raw;
+          const trimmed = raw.trim();
+          if (contentType.includes('json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
+            try { json = JSON.parse(trimmed); } catch { json = null; }
+          }
+        }
+      }
+      this._networkSeq += 1;
+      this._networkEntries.push({
+        seq: this._networkSeq,
+        url: fromBrowserLoopbackUrl(res.url()),
+        method: req.method?.() || 'GET',
+        resourceType,
+        status: res.status(),
+        ok: res.ok(),
+        contentType,
+        bodyText,
+        json,
+        timestamp_ms: Date.now(),
+      });
+      if (this._networkEntries.length > 400) {
+        this._networkEntries.splice(0, this._networkEntries.length - 400);
+      }
+    });
   }
 
   async launch() {
@@ -311,12 +489,13 @@ export class PlaywrightDriver {
       cleanState = Object.fromEntries(Object.entries(prepared).filter(([k]) => k !== '_session_storage'));
     }
     this.context = await this.browser.newContext({
-      storageState: cleanState ?? undefined,
+      storageState: cleanState ? toBrowserStorageState(cleanState) : undefined,
       ignoreHTTPSErrors: ir.ignore_https_errors(this.config, resolvedTarget),
       viewport: this.headless ? { width: 1920, height: 1080 } : null,
     });
-    if (sessionStorageMap && typeof sessionStorageMap === 'object' && Object.keys(sessionStorageMap).length) {
-      const payload = JSON.stringify(sessionStorageMap);
+    const mappedSessionStorage = sessionStorageMap ? toBrowserStorageState({ _session_storage: sessionStorageMap })._session_storage : null;
+    if (mappedSessionStorage && typeof mappedSessionStorage === 'object' && Object.keys(mappedSessionStorage).length) {
+      const payload = JSON.stringify(mappedSessionStorage);
       await this.context.addInitScript(
         `(() => {
           const data = ${payload};
@@ -339,8 +518,13 @@ export class PlaywrightDriver {
         dialog.accept(promptText !== null && promptText !== undefined ? String(promptText) : undefined).catch(() => { /* ignore */ });
       }
     });
+    this.context.on('page', (p) => this._bindPageNetwork(p));
     this.context.setDefaultTimeout(this.timeoutMs);
+    this._networkSeq = 0;
+    this._networkEntries = [];
+    this._inFlightRequests.clear();
     this.page = await this.context.newPage();
+    this._bindPageNetwork(this.page);
     this.tabs = await playwrightTabs(this.page);
     this.blocked = [];
     this._frameStack = [];
@@ -371,7 +555,7 @@ export class PlaywrightDriver {
         // Ignore cross-origin / closed page errors.
       }
     }
-    return state;
+    return fromBrowserStorageState(state);
   }
 
   async close() {
@@ -386,12 +570,14 @@ export class PlaywrightDriver {
 
   async tabAction(step, timeout) {
     this.page = await this.tabs.action(step, timeout);
+    this._bindPageNetwork(this.page);
     this._frameStack = [];
   }
 
   async syncTabs(change, timeout) {
     this._skipAutoFollowTab = false;
     this.page = await this.tabs.sync(change, timeout);
+    this._bindPageNetwork(this.page);
     this._frameStack = [];
   }
 
@@ -402,7 +588,7 @@ export class PlaywrightDriver {
 
   async goto(url) {
     this._frameStack = [];
-    await this.page.goto(url, { waitUntil: 'domcontentloaded', timeout: this.loadMs });
+    await this.page.goto(toBrowserLoopbackUrl(url), { waitUntil: 'domcontentloaded', timeout: this.loadMs });
   }
 
   async reload() {
@@ -411,7 +597,7 @@ export class PlaywrightDriver {
   }
 
   url() {
-    return this.page.url();
+    return fromBrowserLoopbackUrl(this.page.url());
   }
 
   title() {
@@ -445,6 +631,7 @@ export class PlaywrightDriver {
       let message = String(error?.message ?? error).split(/\r?\n/)[0];
       if (message.includes('业务目标不唯一：')) {
         message = message.slice(message.indexOf('业务目标不唯一：'));
+        throw new StepError(TARGET_AMBIGUOUS, message);
       }
       throw new StepError(LOCATOR, `定位读取失败：${message}`);
     }
@@ -457,24 +644,17 @@ export class PlaywrightDriver {
     return this._frameStack.length ? this._frameStack.at(-1) : this.page.mainFrame();
   }
 
-  /** Per page: the child frames whose current document has already been given time to finish loading. */
   _frameWatch() {
     const page = this.page;
     let watch = this._frameWatches.get(page);
     if (!watch) {
       watch = { settled: new WeakSet(), busy: new WeakSet() };
       this._frameWatches.set(page, watch);
-      // A frame that loads another document has to be waited for again.
       if (typeof page.on === 'function') page.on('framenavigated', (frame) => { watch.settled.delete(frame); });
     }
     return watch;
   }
 
-  /**
-   * Child frames load on their own clock. A list page inside an iframe shows its buttons before its scripts have bound
-   * them, and a dialog button can reach into a form iframe that is still loading: acting then does nothing, and the next
-   * step fails to find what the action should have opened. Every shown child frame is waited for once per document.
-   */
   async _settleFrames(deadline = performance.now() + this.timeoutMs, only = null) {
     try {
       const page = this.page;
@@ -487,7 +667,7 @@ export class PlaywrightDriver {
       if (budget <= 0) return;
       await Promise.all(fresh.map((frame) => settleFrame(frame, watch, budget, frame === only)));
     } catch {
-      // Waiting is best-effort; the action itself reports what is wrong with the page.
+      // Best-effort child frame settle.
     }
   }
 
@@ -572,7 +752,6 @@ export class PlaywrightDriver {
     try {
       root = await frame.evaluateHandle(() => document);
     } catch (error) {
-      // A navigation in flight destroys the context; the caller polls again once the new page is there.
       throw new StepError(LOCATOR, `定位上下文读取失败：${error?.name || 'Error'}`);
     }
     try {
@@ -641,7 +820,6 @@ export class PlaywrightDriver {
         throw error;
       }
     }
-    // Fall back across mounted child frames (including cross-origin OOPIFs).
     const main = this.page.mainFrame();
     for (const frame of this.page.frames()) {
       if (frame === main) continue;
@@ -661,8 +839,42 @@ export class PlaywrightDriver {
     return [];
   }
 
-  async _one(locator) {
+  async visibleCount(locator) {
     const found = await this._all(locator);
+    let visible = 0;
+    try {
+      for (const node of found) {
+        if (await isElementRenderedVisible(node)) visible += 1;
+      }
+      return visible;
+    } finally {
+      for (const node of found) await node.dispose();
+    }
+  }
+
+  async _one(locator, { requireUnique = false } = {}) {
+    const found = await this._all(locator);
+    const hasExplicitNth = Object.hasOwn(locator, 'nth') && locator.nth !== undefined && locator.nth !== null;
+    if (requireUnique && !hasExplicitNth && found.length > 1) {
+      const visibleNodes = [];
+      for (const item of found) {
+        if (await isElementRenderedVisible(item)) visibleNodes.push(item);
+      }
+      if (visibleNodes.length >= 2) {
+        for (const item of found) await item.dispose();
+        throw new StepError(
+          TARGET_AMBIGUOUS,
+          `目标不唯一（target_ambiguous）：定位器「${ir.describe_locator(locator)}」匹配到 ${visibleNodes.length} 个可见可交互元素，拒绝盲点操作`,
+        );
+      }
+      if (visibleNodes.length === 1) {
+        const chosen = visibleNodes[0];
+        for (const item of found) {
+          if (item !== chosen) await item.dispose();
+        }
+        return chosen;
+      }
+    }
     const index = locator.nth ?? 0;
     const node = found.length > index ? found[index] : null;
     for (const item of found) {
@@ -695,6 +907,7 @@ export class PlaywrightDriver {
       const chunks = [];
       for (const frame of this.page.frames()) {
         try {
+          // biome-ignore lint/performance/useDomNodeTextContent: rendered text required
           const text = await frame.evaluate(() => document.body?.innerText ?? document.documentElement?.textContent ?? '');
           if (text && String(text).trim()) chunks.push(String(text));
         } catch {
@@ -710,6 +923,7 @@ export class PlaywrightDriver {
       if (what === 'enabled') return await node.isEnabled();
       if (what === 'value') return await node.inputValue();
       if (what === 'attribute') return await node.getAttribute(arg);
+      // biome-ignore lint/performance/useDomNodeTextContent: rendered text required
       return await node.evaluate((el) => el.innerText ?? el.textContent ?? '');
     } finally {
       await node.dispose();
@@ -722,6 +936,117 @@ export class PlaywrightDriver {
       return await node.screenshot();
     } finally {
       await node.dispose();
+    }
+  }
+
+  async _ensureActionable(node, op, deadline) {
+    const remainingMs = Math.max(80, Math.ceil(deadline - performance.now()));
+    const checkDeadline = performance.now() + Math.min(remainingMs, ACTIONABILITY_BUDGET_MS);
+    let lastVerdict = { state: 'ok' };
+    for (;;) {
+      await scrollTargetIntoView(node);
+      lastVerdict = await node.evaluate(INSPECT_ACTIONABILITY_FN, op);
+      if (lastVerdict.state === 'ok') return;
+      if (lastVerdict.hoverPoint && this.page?.mouse) {
+        await this.page.mouse.move(lastVerdict.hoverPoint.x, lastVerdict.hoverPoint.y).catch(() => null);
+      }
+      if (performance.now() >= checkDeadline) break;
+      await sleepMs(60);
+    }
+    if (lastVerdict.state === 'occluded') {
+      throw new StepError(
+        TARGET_OCCLUDED,
+        `目标被遮挡（target_occluded）：元素中心点被遮罩或弹窗（${lastVerdict.blocker}）拦截，拒绝绕过遮挡层假点击`,
+      );
+    }
+    if (lastVerdict.state === 'disabled') {
+      throw new StepError(TARGET_NOT_ACTIONABLE, `目标不可操作：${lastVerdict.detail}`);
+    }
+    throw new StepError(TARGET_NOT_ACTIONABLE, `目标不可操作：${lastVerdict.detail || '不可见'}`);
+  }
+
+  async _executeNodeAction(node, op, value, deadline) {
+    if (op === 'fill') {
+      await node.fill(value);
+      return;
+    }
+    if (op === 'type') {
+      await node.pressSequentially(value);
+      return;
+    }
+    if (op === 'select') {
+      await node.selectOption(value);
+      return;
+    }
+    if (op === 'upload') {
+      await node.setInputFiles(value);
+      return;
+    }
+    if (typeof node[op] !== 'function') {
+      throw new Error(`不支持的动作：${op}`);
+    }
+    const remainingMs = Math.max(1, Math.ceil(deadline - performance.now()));
+    const isToggleOp = ['click', 'check', 'uncheck'].includes(op);
+    const timeout = isToggleOp ? Math.min(remainingMs, 6000) : remainingMs;
+    try {
+      await node[op]({ timeout });
+    } catch (actErr) {
+      const errMsg = String(actErr?.message ?? '').toLowerCase();
+      if (errMsg.includes('intercepts pointer events') || errMsg.includes('subtree intercepts')) {
+        throw new StepError(TARGET_OCCLUDED, '目标被遮挡（target_occluded）：指针事件被上层遮罩或弹窗拦截');
+      }
+      if (!isToggleOp) throw actErr;
+      const handled = await node.evaluate((el, actionOp) => {
+        if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true' || el.closest('fieldset[disabled]')) {
+          return false;
+        }
+        const isToggleInput = el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio');
+        const isRoleToggle = ['checkbox', 'radio', 'switch'].includes(el.getAttribute('role') || '');
+        if (!isToggleInput && !isRoleToggle) return false;
+        const doc = el.ownerDocument || document;
+        const labelEl = (el.id && doc.querySelector(`label[for="${CSS.escape(el.id)}"]`))
+          || el.closest('label, .ant-checkbox-wrapper, .el-checkbox, .ant-radio-wrapper, .el-radio, [role="checkbox"], [role="switch"]');
+        if (!labelEl || labelEl === el) return false;
+        const rect = labelEl.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        const hit = doc.elementFromPoint(cx, cy);
+        if (!hit || (!labelEl.contains(hit) && !el.contains(hit))) return false;
+        if (isToggleInput && actionOp === 'check' && el.checked) return true;
+        if (isToggleInput && actionOp === 'uncheck' && !el.checked) return true;
+        labelEl.click();
+        return true;
+      }, op).catch(() => false);
+      if (!handled) throw actErr;
+    }
+  }
+
+  async _adoptPopupIfOpened(watchPopup, succeeded, openedPage, actionPage) {
+    if (watchPopup && succeeded && openedPage && !openedPage.isClosed()) {
+      this._bindPageNetwork(openedPage);
+      await openedPage.waitForLoadState('domcontentloaded', { timeout: Math.min(this.loadMs, 15000) }).catch(() => { /* ignore */ });
+      if (!openedPage.isClosed()) {
+        this.page = openedPage;
+        this._frameStack = [];
+        if (this.tabs?.known) {
+          const existing = Object.values(this.tabs.known).includes(openedPage);
+          if (!existing) {
+            let nextId = Object.keys(this.tabs.known).length + 1;
+            while (Object.hasOwn(this.tabs.known, `t${nextId}`)) nextId += 1;
+            this.tabs.known[`t${nextId}`] = openedPage;
+          }
+          this.tabs.current = openedPage;
+        }
+      }
+    } else if (watchPopup && succeeded && actionPage.isClosed()) {
+      const opener = await actionPage.opener();
+      if (opener && !opener.isClosed()) {
+        this.page = opener;
+        this._bindPageNetwork(opener);
+        this._frameStack = [];
+        if (this.tabs) this.tabs.current = opener;
+      }
     }
   }
 
@@ -739,76 +1064,12 @@ export class PlaywrightDriver {
       }
     };
     await this._settleFrames(deadline);
-    const node = await this._one(locator);
+    const node = await this._one(locator, { requireUnique: true });
     let succeeded = false;
     if (watchPopup) this.context.on('page', onPage);
     try {
-      await scrollTargetIntoView(node);
-      if (op === 'fill') {
-        await node.fill(value);
-      } else if (op === 'type') {
-        await node.pressSequentially(value);
-      } else if (op === 'select') {
-        await node.selectOption(value);
-      } else if (op === 'upload') {
-        await node.setInputFiles(value);
-      } else if (typeof node[op] === 'function') {
-        // Lookup and browser actionability consume the same step budget; Playwright uses 0 for unlimited.
-        const remainingMs = Math.max(1, Math.ceil(deadline - performance.now()));
-        const canRecover = ['click', 'check', 'uncheck'].includes(op);
-        // Retain the early styled-control fallback when the configured budget is longer.
-        const timeout = canRecover ? Math.min(remainingMs, 6000) : remainingMs;
-        try {
-          await node[op]({ timeout });
-        } catch (actErr) {
-          if (!canRecover) throw actErr;
-          const handled = await node.evaluate((el, actionOp) => {
-            // Never synthesize interaction with a natively disabled control (including a disabled fieldset)
-            // or non-toggle elements blocked by an overlay/modal.
-            if (el.matches(':disabled')) return false;
-            const isToggleInput = el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio');
-            const isRoleToggle = ['checkbox', 'radio', 'switch'].includes(el.getAttribute('role') || '');
-            if (!isToggleInput && !isRoleToggle) return false;
-            const doc = el.ownerDocument || document;
-            const labelEl = (el.id && doc.querySelector(`label[for="${CSS.escape(el.id)}"]`))
-              || el.closest('label, .ant-checkbox-wrapper, .el-checkbox, .ant-radio-wrapper, .el-radio, [role="checkbox"], [role="switch"]');
-            const hitHost = labelEl && labelEl !== el ? labelEl : el;
-            const rect = hitHost.getBoundingClientRect();
-            if (rect.width > 0 && rect.height > 0) {
-              const vw = doc.documentElement?.clientWidth || 0;
-              const vh = doc.documentElement?.clientHeight || 0;
-              const cx = vw > 0 ? Math.min(Math.max(rect.left + rect.width / 2, 0), vw - 1) : rect.left + rect.width / 2;
-              const cy = vh > 0 ? Math.min(Math.max(rect.top + rect.height / 2, 0), vh - 1) : rect.top + rect.height / 2;
-              const hit = doc.elementFromPoint(cx, cy);
-              if (hit && !hitHost.contains(hit) && !el.contains(hit)) return false;
-            }
-            if (labelEl && labelEl !== el) {
-              labelEl.click();
-              return true;
-            }
-            if (isToggleInput) {
-              if (actionOp === 'check' && el.checked) return true;
-              if (actionOp === 'uncheck' && !el.checked) return true;
-              el.click();
-              if (actionOp === 'check' && !el.checked) {
-                el.checked = true;
-                el.dispatchEvent(new Event('input', { bubbles: true }));
-                el.dispatchEvent(new Event('change', { bubbles: true }));
-              } else if (actionOp === 'uncheck' && el.checked) {
-                el.checked = false;
-                el.dispatchEvent(new Event('input', { bubbles: true }));
-                el.dispatchEvent(new Event('change', { bubbles: true }));
-              }
-              return true;
-            }
-            el.click();
-            return true;
-          }, op).catch(() => false);
-          if (!handled) throw actErr;
-        }
-      } else {
-        throw new Error(`不支持的动作：${op}`);
-      }
+      await this._ensureActionable(node, op, deadline);
+      await this._executeNodeAction(node, op, value, deadline);
       succeeded = true;
     } finally {
       await node.dispose();
@@ -823,30 +1084,7 @@ export class PlaywrightDriver {
         this.context.off('page', onPage);
       }
     }
-    if (watchPopup && succeeded && openedPage && !openedPage.isClosed()) {
-      await openedPage.waitForLoadState('domcontentloaded', { timeout: Math.min(this.loadMs, 15000) }).catch(() => { /* ignore */ });
-      if (!openedPage.isClosed()) {
-        this.page = openedPage;
-        this._frameStack = [];
-        if (this.tabs?.known) {
-          const existing = Object.values(this.tabs.known).includes(openedPage);
-          if (!existing) {
-            let nextId = Object.keys(this.tabs.known).length + 1;
-            while (Object.hasOwn(this.tabs.known, `t${nextId}`)) nextId += 1;
-            this.tabs.known[`t${nextId}`] = openedPage;
-          }
-          this.tabs.current = openedPage;
-        }
-      }
-    } else if (watchPopup && succeeded && actionPage.isClosed()) {
-      // Some popup closes are observed after the recorder samples the click's tab changes.
-      const opener = await actionPage.opener();
-      if (opener && !opener.isClosed()) {
-        this.page = opener;
-        this._frameStack = [];
-        if (this.tabs) this.tabs.current = opener;
-      }
-    }
+    await this._adoptPopupIfOpened(watchPopup, succeeded, openedPage, actionPage);
   }
 
   async focusHint() {
@@ -864,8 +1102,9 @@ export class PlaywrightDriver {
   async press(locator, key) {
     await this._settleFrames();
     if (locator) {
-      const node = await this._one(locator);
+      const node = await this._one(locator, { requireUnique: true });
       try {
+        await this._ensureActionable(node, 'press', performance.now() + this.timeoutMs);
         await node.press(key);
       } finally {
         await node.dispose();

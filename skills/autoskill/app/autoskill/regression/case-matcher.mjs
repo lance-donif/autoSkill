@@ -53,6 +53,8 @@ function extractCaseSignals(caseObj, caseId) {
     caseId,
     caseObj?.feature,
     caseObj?.feature_id,
+    caseObj?.extensions?.feature_id,
+    caseObj?.extensions?.category,
     caseObj?.module,
     caseObj?.page_role,
     caseObj?.service,
@@ -75,6 +77,7 @@ function extractCaseSignals(caseObj, caseId) {
     [
       caseObj?.api,
       caseObj?.endpoint,
+      caseObj?.path,
       caseObj?.http?.url,
       caseObj?.http?.path,
       caseObj?.request?.url,
@@ -101,26 +104,31 @@ function isCoreRegressionCase(caseObj) {
   if (priority === 'P0' || priority === '高' || priority === 'CRITICAL') return true;
   const tags = Array.isArray(caseObj?.tags) ? caseObj.tags : [];
   if (tags.some((tag) => CORE_TAG_RE.test(cleanText(tag)))) return true;
-  const category = cleanText(caseObj?.category ?? caseObj?.module ?? caseObj?.feature);
+  const category = cleanText(caseObj?.category ?? caseObj?.extensions?.category ?? caseObj?.module ?? caseObj?.feature);
   if (CORE_TAG_RE.test(category)) return true;
-  const title = cleanText(caseObj?.title ?? caseObj?.name);
-  return CORE_TITLE_RE.test(title);
+  return CORE_TITLE_RE.test(cleanText(caseObj?.title ?? caseObj?.name));
+}
+
+function hasAutomationSteps(automation) {
+  if (!automation || typeof automation !== 'object') return false;
+  if (Array.isArray(automation.actions) && automation.actions.length > 0) return true;
+  if (cleanText(automation.start_url) && Array.isArray(automation.assertions) && automation.assertions.length > 0) {
+    return true;
+  }
+  return Boolean(automation.http && typeof automation.http === 'object');
 }
 
 function hasExecutableReplayPayload(caseObj) {
   if (caseObj?.replayable === true) return true;
   if (caseObj?.replayable === false) return false;
-  const automation = caseObj?.extensions?.automation;
-  if (Array.isArray(automation?.actions) && automation.actions.length > 0) return true;
-  if (automation?.http && typeof automation.http === 'object') return true;
+  if (hasAutomationSteps(caseObj?.extensions?.automation)) return true;
   if (caseObj?.extensions?.http && typeof caseObj.extensions.http === 'object') return true;
   if (caseObj?.http && typeof caseObj.http === 'object') return true;
   if (caseObj?.request && typeof caseObj.request === 'object') return true;
   if (Array.isArray(caseObj?.actions) && caseObj.actions.length > 0) return true;
-  const script = cleanText(caseObj?.script ?? caseObj?.playwright_script ?? caseObj?.replay_script);
-  if (script.length > 0) return true;
-  if (cleanText(caseObj?.kind).toLowerCase() === 'api' && cleanText(caseObj?.endpoint ?? caseObj?.url)) return true;
-  return false;
+  if (cleanText(caseObj?.script ?? caseObj?.playwright_script ?? caseObj?.replay_script).length > 0) return true;
+  return cleanText(caseObj?.kind).toLowerCase() === 'api'
+    && Boolean(cleanText(caseObj?.path ?? caseObj?.endpoint ?? caseObj?.url));
 }
 
 export function isEligibleForModelFreeReplay(caseObj, invalidationStatus = null) {
@@ -157,26 +165,26 @@ function buildImpactSets(impact = {}) {
   };
 }
 
+function collectPathHits(candidates, changedSet, prefix) {
+  const hits = [];
+  for (const cand of candidates) {
+    for (const changed of changedSet) {
+      if (pathMatches(cand, changed)) hits.push(`${prefix}:${changed}`);
+    }
+  }
+  return hits;
+}
+
 function findDirectReasons(signals, sets) {
   const reasons = [];
   for (const token of signals.featureTokens) {
     if (sets.directTokens.has(token)) reasons.push(`direct:${token}`);
   }
-  for (const route of signals.routeTokens) {
-    for (const changed of sets.changedRoutes) {
-      if (pathMatches(route, changed)) reasons.push(`route:${changed}`);
-    }
-  }
-  for (const api of signals.apiTokens) {
-    for (const changed of sets.changedApis) {
-      if (pathMatches(api, changed)) reasons.push(`api:${changed}`);
-    }
-  }
-  for (const file of signals.fileTokens) {
-    for (const changed of sets.changedFiles) {
-      if (pathMatches(file, changed)) reasons.push(`file:${changed}`);
-    }
-  }
+  reasons.push(
+    ...collectPathHits(signals.routeTokens, sets.changedRoutes, 'route'),
+    ...collectPathHits(signals.apiTokens, sets.changedApis, 'api'),
+    ...collectPathHits(signals.fileTokens, sets.changedFiles, 'file'),
+  );
   return [...new Set(reasons)];
 }
 
@@ -186,6 +194,21 @@ function findTransitiveReasons(signals, sets) {
     if (sets.transitiveTokens.has(token)) reasons.push(`transitive:${token}`);
   }
   return [...new Set(reasons)];
+}
+
+function classifyImpactLevel(caseObj, signals, sets) {
+  const directReasons = findDirectReasons(signals, sets);
+  if (directReasons.length > 0) {
+    return { impactLevel: IMPACT_LEVELS.DIRECT, matchReasons: directReasons };
+  }
+  const transitiveReasons = findTransitiveReasons(signals, sets);
+  if (transitiveReasons.length > 0) {
+    return { impactLevel: IMPACT_LEVELS.TRANSITIVE, matchReasons: transitiveReasons };
+  }
+  if (isCoreRegressionCase(caseObj)) {
+    return { impactLevel: IMPACT_LEVELS.CORE, matchReasons: ['core_regression'] };
+  }
+  return { impactLevel: IMPACT_LEVELS.UNIMPACTED, matchReasons: [] };
 }
 
 export function matchImpactedCases(cases = [], impact = {}, options = {}) {
@@ -208,25 +231,7 @@ export function matchImpactedCases(cases = [], impact = {}, options = {}) {
     if (!caseObj || typeof caseObj !== 'object') continue;
     const caseId = caseIdOf(caseObj, i);
     const signals = extractCaseSignals(caseObj, caseId);
-
-    const directReasons = findDirectReasons(signals, sets);
-    let impactLevel = IMPACT_LEVELS.UNIMPACTED;
-    let matchReasons = [];
-
-    if (directReasons.length > 0) {
-      impactLevel = IMPACT_LEVELS.DIRECT;
-      matchReasons = directReasons;
-    } else {
-      const transitiveReasons = findTransitiveReasons(signals, sets);
-      if (transitiveReasons.length > 0) {
-        impactLevel = IMPACT_LEVELS.TRANSITIVE;
-        matchReasons = transitiveReasons;
-      } else if (isCoreRegressionCase(caseObj)) {
-        impactLevel = IMPACT_LEVELS.CORE;
-        matchReasons = ['core_regression'];
-      }
-    }
-
+    const { impactLevel, matchReasons } = classifyImpactLevel(caseObj, signals, sets);
     const invStatus = invalidationByCaseId[caseId]?.status ?? null;
     const replayMode = isEligibleForModelFreeReplay(caseObj, invStatus)
       ? REPLAY_MODES.DIRECT_REPLAY

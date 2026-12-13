@@ -1,4 +1,4 @@
-// Barrel re-export for the P0 design-before-execution lifecycle and gates.
+// Barrel re-export for the 9-state design-before-execution lifecycle and gates.
 export * from './completion-gate.mjs';
 export * from './design-gate.mjs';
 export * from './execution-policy.mjs';

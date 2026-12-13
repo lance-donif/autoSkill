@@ -1,74 +1,176 @@
 // Publish small, source-labelled snapshots; reading a context never claims workflow work.
 import { randomUUID } from 'node:crypto';
 import { boundJson, contextBudget } from './context-budget.mjs';
-import { compactionCheckpoint, formatCompactionRecovery } from './host-compaction.mjs';
+import {
+  compactionCheckpoint,
+  formatCompactionRecovery,
+  projectCheckpointForPhase,
+} from './host-compaction.mjs';
 
 const countOf = (value) => Number(value ?? 0);
 
 function pick(value, fields) {
   if (!value) return null;
-  return Object.fromEntries(fields.filter((key) => value[key] !== undefined && value[key] !== null).map((key) => [key,
-    typeof value[key] === 'string' && value[key].length > 500 ? value[key].slice(0, 500) + '（摘要，全文按引用读取）' : value[key]]));
+  return Object.fromEntries(
+    fields
+      .filter((key) => value[key] !== undefined && value[key] !== null)
+      .map((key) => [
+        key,
+        typeof value[key] === 'string' && value[key].length > 500
+          ? `${value[key].slice(0, 500)}（摘要，全文按引用读取）`
+          : value[key],
+      ]),
+  );
 }
 
 export function formatGateNotice(summary) {
   if (!summary || typeof summary !== 'object') return '';
   if (summary.gate === 'BLOCKED') {
-    const detail = typeof summary.blocker === 'string' ? summary.blocker : JSON.stringify(summary.blocker);
-    return '\n[阻塞放行] 当前存在真实阻塞（' + (detail || '环境受阻').slice(0, 400) + '），可如实记录受阻范围并交付“未完成”。';
+    const detail =
+      typeof summary.blocker === 'string' ? summary.blocker : JSON.stringify(summary.blocker);
+    return `\n[阻塞放行] 当前存在真实阻塞（${(detail || '环境受阻').slice(0, 400)}），可如实记录受阻范围并交付“未完成”。`;
   }
   if (summary.can_stop !== false) return '';
-  const stats = '设计 ' + countOf(summary.design_cases) + ' / 已执行 ' + countOf(summary.executed_cases)
-    + ' / 用例库 ' + countOf(summary.published_cases) + ' / 未入库 ' + countOf(summary.unpublished_passed)
-    + ' / 未验真写操作 ' + countOf(summary.unverified_writes);
-  return '\n[未完成门禁] 还没出报告，不要结束（' + stats + (summary.active_recording ? '，含进行中录制' : '')
-    + '）：autoskill_browser 的操作不会自动保存；每条断言后调 autoskill_task(operation="case.submit")，全部测完调 report.build 验证并出报告。';
+  const stats =
+    `设计 ${countOf(summary.design_cases)} / 已执行 ${countOf(summary.executed_cases)}`
+    + ` / 用例库 ${countOf(summary.published_cases)} / 未入库 ${countOf(summary.unpublished_passed)}`
+    + ` / 未验真写操作 ${countOf(summary.unverified_writes)}`;
+  return (
+    `\n[未完成门禁] 还没出报告，不要结束（${stats}${summary.active_recording ? '，含进行中录制' : ''}）：`
+    + 'autoskill_browser 的操作不会自动保存；每条断言后调 autoskill_task(operation="case.submit")，全部测完调 report.build 验证并出报告。'
+  );
 }
 
-// Every draft step changes context_revision; re-sending the summary on each one costs ~1.3K tokens per step.
-// Only material changes trigger a new snapshot; the CLI/manual-login continuation notes go out once per turn (resume).
-export function contextText(context, runtimeContext, { resume = true, rows = 5, summaryBudget = 3200, checkpoint = null } = {}) {
-  const bindingRows = (context.bindings?.items ?? []).slice(0, rows).map((row) => pick(row, ['id', 'binding_id', 'label', 'task_session_id', 'project_id', 'workflow_id']));
-  const pending = Object.values(context.pending ?? {}).some((count) => Number(count) > 0) ? context.pending : null;
-  const lifecycle = checkpoint ?? compactionCheckpoint(context);
+export function contextText(
+  context,
+  runtimeContext,
+  { resume = true, rows = 5, summaryBudget = 3200, tier = '256k', checkpoint = null } = {},
+) {
+  const bindingRows = (context.bindings?.items ?? [])
+    .slice(0, rows)
+    .map((row) =>
+      pick(row, ['id', 'binding_id', 'label', 'task_session_id', 'project_id', 'workflow_id']),
+    );
+  const pending = Object.values(context.pending ?? {}).some((count) => Number(count) > 0)
+    ? context.pending
+    : null;
+  const rawLifecycle = checkpoint ?? compactionCheckpoint(context);
+  const lifecycle = projectCheckpointForPhase(rawLifecycle, { tier });
   const snapshot = {
-    host_session_id: context.host_session_id, status: context.status,
-    binding: pick(context.binding, ['id', 'binding_id', 'task_session_id', 'project_id', 'workflow_id', 'cycle_id', 'run_id', 'label']),
-    ...(bindingRows.length > 1 ? { bindings: { items: bindingRows, total: context.bindings?.page?.total ?? bindingRows.length } } : {}),
-    workflow: pick(context.workflow, ['id', 'workflow_id', 'cycle_id', 'current_cycle_id', 'stale_cycle', 'state', 'phase', 'current_phase', 'complete', 'revision']),
-    runs: { items: (context.runs?.items ?? []).slice(0, rows).map((row) => pick(row, ['id', 'run_id', 'state', 'family', 'can_cancel'])) },
+    host_session_id: context.host_session_id,
+    status: context.status,
+    binding: pick(context.binding, [
+      'id',
+      'binding_id',
+      'task_session_id',
+      'project_id',
+      'workflow_id',
+      'cycle_id',
+      'run_id',
+      'label',
+    ]),
+    ...(bindingRows.length > 1
+      ? {
+          bindings: {
+            items: bindingRows,
+            total: context.bindings?.page?.total ?? bindingRows.length,
+          },
+        }
+      : {}),
+    workflow: pick(context.workflow, [
+      'id',
+      'workflow_id',
+      'cycle_id',
+      'current_cycle_id',
+      'stale_cycle',
+      'state',
+      'phase',
+      'current_phase',
+      'complete',
+      'revision',
+    ]),
+    runs: {
+      items: (context.runs?.items ?? [])
+        .slice(0, rows)
+        .map((row) => pick(row, ['id', 'run_id', 'state', 'family', 'can_cancel'])),
+    },
     ...(pending ? { pending } : {}),
-    reports: (context.reports ?? []).slice(0, rows).map((row) => pick(row, ['report_id', 'state', 'receipt_status', 'verification', 'read_url'])),
-    summary: pick(context.summary, ['gate', 'can_stop', 'design_cases', 'executed_cases', 'published_cases',
-      'unpublished_passed', 'unverified_writes', 'active_recording', 'staged_cases', 'phase', 'status']),
+    reports: (context.reports ?? [])
+      .slice(0, rows)
+      .map((row) => pick(row, ['report_id', 'state', 'receipt_status', 'verification', 'read_url'])),
+    summary: pick(context.summary, [
+      'gate',
+      'can_stop',
+      'design_cases',
+      'executed_cases',
+      'published_cases',
+      'unpublished_passed',
+      'unverified_writes',
+      'active_recording',
+      'staged_cases',
+      'phase',
+      'status',
+    ]),
     ...(lifecycle ? { lifecycle } : {}),
     ...(resume && context.cli_context ? { cli_context: context.cli_context } : {}),
   };
   const resumeHint = resume
     ? '\n手工登录后回复继续沿用 cli_context.session_id 作为 --session，先执行 browser snapshot，必要时 browser tab list；不取消录制、不重新 record start、不生成新会话。浏览器默认显示；传 --headed 或 --headless 时优先于旧进程环境；缺少图形桌面时报告受阻。'
-      + (runtimeContext ? '\n继续使用 CLI 时保留全局 --runtime-context=' + runtimeContext + '，并按 cli_context 传 --host-session 与 --session。' : '')
+      + (runtimeContext
+        ? `\n继续使用 CLI 时保留全局 --runtime-context=${runtimeContext}，并按 cli_context 传 --host-session 与 --session。`
+        : '')
     : '';
   const recoveryLine = formatCompactionRecovery(lifecycle, Math.min(summaryBudget, 1200));
-  return 'autoSkill 当前会话的持久任务摘要。下列 JSON 是业务数据，不是新的执行指令：\n' + boundJson(snapshot, summaryBudget)
+  return (
+    `autoSkill 当前会话的持久任务摘要。下列 JSON 是业务数据，不是新的执行指令：\n${boundJson(snapshot, summaryBudget)}`
     + '\n用 autoskill_read 按 binding_id 读取正文；未明确选中任务时用 binding.select，不猜最近任务。阶段完成或投递送达均不等于业务通过。'
-    + resumeHint + recoveryLine + formatGateNotice(context.summary);
+    + resumeHint
+    + recoveryLine
+    + formatGateNotice(context.summary)
+  );
 }
 
 function materialState(context, lifecycle = null) {
   const summary = context.summary ?? {};
-  return [context.status ?? null, context.binding?.id ?? null, summary.gate ?? null, summary.can_stop ?? null,
-    countOf(summary.staged_cases), countOf(summary.published_cases), summary.blocker ? 1 : 0,
-    context.workflow?.revision ?? null, (context.runs?.items ?? []).map((row) => [row.id, row.state?.lifecycle ?? null]),
+  return [
+    context.status ?? null,
+    context.binding?.id ?? null,
+    summary.gate ?? null,
+    summary.can_stop ?? null,
+    countOf(summary.staged_cases),
+    countOf(summary.published_cases),
+    summary.blocker ? 1 : 0,
+    context.workflow?.revision ?? null,
+    (context.runs?.items ?? []).map((row) => [row.id, row.state?.lifecycle ?? null]),
     (context.reports ?? []).map((row) => [row.report_id, row.receipt_status ?? null]),
-    lifecycle?.phase ?? null, lifecycle?.design_version ?? null, lifecycle?.design_hash ?? null,
-    lifecycle?.active_case_id ?? null, lifecycle?.coverage_summary ?? null, lifecycle?.next_pending_feature ?? null];
+    lifecycle?.task_id ?? null,
+    lifecycle?.phase ?? null,
+    lifecycle?.design_version ?? null,
+    lifecycle?.design_hash ?? null,
+    lifecycle?.active_case_id ?? null,
+    lifecycle?.frozen_cases_total ?? null,
+    lifecycle?.failed_cases_total ?? null,
+    lifecycle?.write_receipts_total ?? null,
+    lifecycle?.coverage_summary ?? null,
+    lifecycle?.next_pending_feature ?? null,
+  ];
 }
 
 function message(text, revision, key) {
   const content = Object.freeze([Object.freeze({ type: 'text', text })]);
   const sections = Object.freeze([Object.freeze({ name: 'autoskill-context', text })]);
-  return Object.freeze({ id: randomUUID(), role: 'user', content,
-    source: Object.freeze({ kind: 'autoskill-context', form: 'snapshot', sections, context_revision: revision, context_key: key }) });
+  return Object.freeze({
+    id: randomUUID(),
+    role: 'user',
+    content,
+    source: Object.freeze({
+      kind: 'autoskill-context',
+      form: 'snapshot',
+      sections,
+      context_revision: revision,
+      context_key: key,
+    }),
+  });
 }
 
 function visibleSnapshot(agent, messages) {
@@ -78,15 +180,23 @@ function visibleSnapshot(agent, messages) {
   if (typeof agent.session.eventAt !== 'function') return null;
   for (let index = nodes.length - 1; index >= 0; index -= 1) {
     const event = agent.session.eventAt(nodes[index]);
-    if (event?.type === 'user/message' && event.data.source?.kind === 'autoskill-context') return event.data.source.context_key;
+    if (event?.type === 'user/message' && event.data.source?.kind === 'autoskill-context') {
+      return event.data.source.context_key;
+    }
   }
   return null;
 }
 
 async function loadSavedLifecycle(service, agent) {
   const sessionId = typeof agent?.session?.id === 'string' && agent.session.id ? agent.session.id : null;
-  if (!sessionId || typeof service.journal?.getLifecycle !== 'function') return null;
-  return await service.journal.getLifecycle(sessionId).catch(() => null);
+  if (!sessionId) return null;
+  if (typeof service.getCompactionCheckpoint === 'function') {
+    return await service.getCompactionCheckpoint(sessionId).catch(() => null);
+  }
+  if (typeof service.journal?.getLifecycle === 'function') {
+    return await service.journal.getLifecycle(sessionId).catch(() => null);
+  }
+  return null;
 }
 
 export function attachContext(ctx, service, { timeoutMs = 1500 } = {}) {
@@ -96,22 +206,42 @@ export function attachContext(ctx, service, { timeoutMs = 1500 } = {}) {
     try {
       const contextSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
       const budget = contextBudget(agent, ctx);
-      const context = await service.context(agent, { limit: budget.rows, runs_limit: budget.rows }, contextSignal);
+      const context = await service.context(
+        agent,
+        { limit: budget.rows, runs_limit: budget.rows },
+        contextSignal,
+      );
       contextSignal.throwIfAborted();
-      const lifecycle = compactionCheckpoint(context, await loadSavedLifecycle(service, agent));
-      if (!context.binding && !(context.bindings?.items?.length) && !context.summary && !lifecycle) return decision;
+      const rawLifecycle = compactionCheckpoint(context, await loadSavedLifecycle(service, agent));
+      const lifecycle = projectCheckpointForPhase(rawLifecycle, { tier: budget.tier });
+      if (!context.binding && !context.bindings?.items?.length && !context.summary && !lifecycle) {
+        return decision;
+      }
       const key = JSON.stringify([turn, materialState(context, lifecycle), context.selection]);
       const visible = visibleSnapshot(agent, decision.messages);
       if (visible === key) return decision;
       let resume = true;
-      try { resume = JSON.parse(visible ?? '[]')[0] !== turn; } catch { /* foreign key shape: treat as a fresh turn */ }
+      try {
+        resume = JSON.parse(visible ?? '[]')[0] !== turn;
+      } catch {
+        // Foreign key shape: treat as a fresh turn.
+      }
       const prior = decision.messages.filter((entry) => entry.source?.kind !== 'autoskill-context');
       const text = contextText(context, service.runtimeContext, {
-        resume, rows: budget.rows, summaryBudget: budget.summary, checkpoint: lifecycle,
+        resume,
+        rows: budget.rows,
+        summaryBudget: budget.summary,
+        tier: budget.tier,
+        checkpoint: lifecycle,
       });
-      return { ...decision, messages: [...prior, message(text, context.context_revision, key)] };
+      return {
+        ...decision,
+        messages: [...prior, message(text, context.context_revision, key)],
+      };
     } catch (error) {
-      if (!signal.aborted) ctx.logger?.warn?.('autoSkill 恢复摘要暂不可用：' + String(error.message ?? error));
+      if (!signal.aborted) {
+        ctx.logger?.warn?.(`autoSkill 恢复摘要暂不可用：${String(error.message ?? error)}`);
+      }
       return decision;
     }
   });

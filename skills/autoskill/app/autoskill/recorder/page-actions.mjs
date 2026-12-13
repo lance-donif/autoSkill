@@ -1,4 +1,11 @@
+import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import {
+  fromBrowserLoopbackUrl,
+  fromBrowserStorageState,
+  isManagedLoopbackBlocked,
+  toBrowserLoopbackUrl,
+} from '../browser-config.mjs';
 
 function locator(page, token) {
   if (/^@?e\d+$/.test(token)) return page.locator('aria-ref=' + token.replace(/^@/, ''));
@@ -9,7 +16,7 @@ function locator(page, token) {
 }
 
 function option(args, ...names) {
-  const index = args.findIndex(value => names.includes(value));
+  const index = args.findIndex((value) => names.includes(value));
   return index < 0 ? undefined : args[index + 1];
 }
 
@@ -29,14 +36,14 @@ async function snapshot(state, args) {
   const text = lines.length ? lines.join('\n') : tree;
   const unchanged = args.includes('--delta') && state.lastSnapshot === text;
   state.lastSnapshot = text;
-  return { origin: state.page.url(), refs, ...(unchanged ? { unchanged } : { snapshot: text, full: !args.includes('-s') }) };
+  return { origin: fromBrowserLoopbackUrl(state.page.url()), refs, ...(unchanged ? { unchanged } : { snapshot: text, full: !args.includes('-s') }) };
 }
 
 async function tabCommand(state, command, value) {
   const { context, tabs } = state;
   if (command === 'new') {
     const page = await context.newPage();
-    if (value) await page.goto(value, { waitUntil: 'domcontentloaded' });
+    if (value) await page.goto(toBrowserLoopbackUrl(value), { waitUntil: 'domcontentloaded' });
   } else if (command && command !== 'list') {
     const target = command === 'close' || command === 'switch' ? value : command;
     const ids = await Promise.all(tabs.values());
@@ -46,7 +53,7 @@ async function tabCommand(state, command, value) {
     else { await page.bringToFront(); state.page = page; }
   }
   return { tabs: await Promise.all([...tabs].map(async ([page, id], index) => ({
-    index, tabId: await id, targetId: await id, title: await page.title(), url: page.url(), active: state.page === page,
+    index, tabId: await id, targetId: await id, title: await page.title(), url: fromBrowserLoopbackUrl(page.url()), active: state.page === page,
   }))) };
 }
 
@@ -74,23 +81,31 @@ export async function perform(state, { args, stdinText }) {
     state.dialog = null;
     return a === 'accept' ? dialog.accept(b) : dialog.dismiss();
   }
-  if (op === 'state' && a === 'save') { await context.storageState({ path: b }); return { path: b }; }
+  if (op === 'state' && a === 'save') {
+    if (isManagedLoopbackBlocked() && b) {
+      const captured = await context.storageState();
+      writeFileSync(b, JSON.stringify(fromBrowserStorageState(captured), null, 2), 'utf8');
+    } else {
+      await context.storageState({ path: b });
+    }
+    return { path: b };
+  }
   if (op === 'get' && a === 'cdp-url') return { cdpUrl: state.cdpUrl };
   if (!page) throw new Error('请先打开页面');
   if (['open', 'navigate', 'goto', 'reload', 'back', 'forward'].includes(op)) {
     const options = { waitUntil: 'domcontentloaded' };
     const response = await ({
       reload: () => page.reload(options), back: () => page.goBack(options), forward: () => page.goForward(options),
-    }[op] ?? (() => page.goto(a, options)))();
+    }[op] ?? (() => page.goto(toBrowserLoopbackUrl(a), options)))();
     if (response?.status() >= 500) throw new Error('主文档 HTTP ' + response.status() + ' ' + response.statusText() + '，请检查目标服务或网络');
-    return { url: page.url(), title: await page.title(), status: response?.status() };
+    return { url: fromBrowserLoopbackUrl(page.url()), title: await page.title(), status: response?.status() };
   }
   if (op === 'eval') return { result: await page.evaluate(stdinText ?? a) };
   if (op === 'snapshot') return snapshot(state, args);
   if (op === 'screenshot') return screenshot(page, args.slice(1));
   if (op === 'set' && a === 'viewport') return page.setViewportSize({ width: Number(b), height: Number(c) });
   if (op === 'get' || op === 'is') {
-    if (a === 'url') return { url: page.url() };
+    if (a === 'url') return { url: fromBrowserLoopbackUrl(page.url()) };
     if (a === 'title') return { title: await page.title() };
     const node = locator(page, b || 'body');
     if (a === 'attr' || a === 'attribute') return { [a]: await node.getAttribute(c) };
@@ -101,7 +116,7 @@ export async function perform(state, { args, stdinText }) {
   if (op === 'wait') {
     if (/^\d+$/.test(a)) return page.waitForTimeout(Number(a));
     if (a === '--load') return page.waitForLoadState(b);
-    if (a === '--url') return page.waitForURL(b);
+    if (a === '--url') return page.waitForURL(typeof b === 'string' ? toBrowserLoopbackUrl(b) : b);
     if (a === '--text') return page.getByText(b).first().waitFor();
     return locator(page, a).waitFor();
   }

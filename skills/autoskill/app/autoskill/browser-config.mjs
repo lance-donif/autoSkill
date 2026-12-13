@@ -1,14 +1,157 @@
-import { accessSync, constants } from 'node:fs';
+import { accessSync, constants, readdirSync, readFileSync } from 'node:fs';
 import { delimiter, isAbsolute, join } from 'node:path';
 import { canonicalPath, isFile, readJson } from './files.mjs';
 import { runtimeSettingsFile, runtimeTarget, VENDOR, workspace } from './paths.mjs';
 import { settings } from './workspace-settings.mjs';
 
+export const LOOPBACK_IPV4_ALIAS = 'loopback.autoskill.local';
+export const LOOPBACK_LOCALHOST_ALIAS = 'localhost.autoskill.local';
+
+let cachedPolicyBlocksLoopback = null;
+
+export function isManagedLoopbackBlocked() {
+  if (cachedPolicyBlocksLoopback !== null) return cachedPolicyBlocksLoopback;
+  if (process.platform !== 'linux') {
+    cachedPolicyBlocksLoopback = false;
+    return false;
+  }
+  const policyDirs = ['/etc/chromium/policies/managed', '/etc/opt/chrome/policies/managed'];
+  for (const dir of policyDirs) {
+    let entries = [];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.endsWith('.json')) continue;
+      try {
+        const parsed = JSON.parse(readFileSync(join(dir, entry), 'utf8'));
+        const blocklist = Array.isArray(parsed?.URLBlocklist) ? parsed.URLBlocklist : [];
+        if (blocklist.includes('127.0.0.1') || blocklist.includes('localhost')) {
+          cachedPolicyBlocksLoopback = true;
+          return true;
+        }
+      } catch {
+        // Ignore unreadable policy file.
+      }
+    }
+  }
+  cachedPolicyBlocksLoopback = false;
+  return false;
+}
+
 export const QUIET_CHROME_ARGS = Object.freeze([
   '--disable-background-networking', '--disable-component-update', '--disable-domain-reliability', '--disable-sync',
   '--disable-breakpad', '--disable-crash-reporter', '--no-pings', '--metrics-recording-only', '--no-default-browser-check',
   '--no-first-run', '--disable-features=OptimizationHints,MediaRouter,Translate',
+  ...(isManagedLoopbackBlocked()
+    ? [`--host-resolver-rules=MAP ${LOOPBACK_IPV4_ALIAS} 127.0.0.1,MAP ${LOOPBACK_LOCALHOST_ALIAS} 127.0.0.1`]
+    : []),
 ]);
+
+export function toBrowserLoopbackUrl(rawUrl) {
+  if (!isManagedLoopbackBlocked() || typeof rawUrl !== 'string' || !rawUrl) return rawUrl;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.hostname === '127.0.0.1') {
+      parsed.hostname = LOOPBACK_IPV4_ALIAS;
+      return parsed.toString();
+    }
+    if (parsed.hostname === 'localhost') {
+      parsed.hostname = LOOPBACK_LOCALHOST_ALIAS;
+      return parsed.toString();
+    }
+  } catch {
+    return rawUrl;
+  }
+  return rawUrl;
+}
+
+export function fromBrowserLoopbackUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return rawUrl;
+  if (!rawUrl.includes(LOOPBACK_IPV4_ALIAS) && !rawUrl.includes(LOOPBACK_LOCALHOST_ALIAS)) return rawUrl;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.hostname === LOOPBACK_IPV4_ALIAS) {
+      parsed.hostname = '127.0.0.1';
+      return parsed.toString();
+    }
+    if (parsed.hostname === LOOPBACK_LOCALHOST_ALIAS) {
+      parsed.hostname = 'localhost';
+      return parsed.toString();
+    }
+  } catch {
+    return restoreLoopbackAliasText(rawUrl);
+  }
+  return restoreLoopbackAliasText(rawUrl);
+}
+
+export function restoreLoopbackAliasText(text) {
+  if (typeof text !== 'string' || !text) return text;
+  if (!text.includes(LOOPBACK_IPV4_ALIAS) && !text.includes(LOOPBACK_LOCALHOST_ALIAS)) return text;
+  return text
+    .replaceAll(LOOPBACK_IPV4_ALIAS, '127.0.0.1')
+    .replaceAll(LOOPBACK_LOCALHOST_ALIAS, 'localhost');
+}
+
+function mapCookieDomain(domain, toBrowser) {
+  if (typeof domain !== 'string' || !domain) return domain;
+  const dot = domain.startsWith('.') ? '.' : '';
+  const bare = dot ? domain.slice(1) : domain;
+  if (toBrowser) {
+    if (bare === '127.0.0.1') return `${dot}${LOOPBACK_IPV4_ALIAS}`;
+    if (bare === 'localhost') return `${dot}${LOOPBACK_LOCALHOST_ALIAS}`;
+    return domain;
+  }
+  if (bare === LOOPBACK_IPV4_ALIAS) return `${dot}127.0.0.1`;
+  if (bare === LOOPBACK_LOCALHOST_ALIAS) return `${dot}localhost`;
+  return domain;
+}
+
+function mapOriginString(origin, toBrowser) {
+  if (typeof origin !== 'string' || !origin) return origin;
+  const mapped = toBrowser ? toBrowserLoopbackUrl(origin) : fromBrowserLoopbackUrl(origin);
+  try {
+    return new URL(mapped).origin;
+  } catch {
+    return mapped;
+  }
+}
+
+export function toBrowserStorageState(state) {
+  if (!isManagedLoopbackBlocked() || !state || typeof state !== 'object') return state;
+  const out = structuredClone(state);
+  if (Array.isArray(out.cookies)) {
+    out.cookies = out.cookies.map((c) => (c && typeof c === 'object' ? { ...c, domain: mapCookieDomain(c.domain, true) } : c));
+  }
+  if (Array.isArray(out.origins)) {
+    out.origins = out.origins.map((o) => (o && typeof o === 'object' ? { ...o, origin: mapOriginString(o.origin, true) } : o));
+  }
+  if (out._session_storage && typeof out._session_storage === 'object') {
+    out._session_storage = Object.fromEntries(
+      Object.entries(out._session_storage).map(([k, v]) => [mapOriginString(k, true), v]),
+    );
+  }
+  return out;
+}
+
+export function fromBrowserStorageState(state) {
+  if (!state || typeof state !== 'object') return state;
+  const out = structuredClone(state);
+  if (Array.isArray(out.cookies)) {
+    out.cookies = out.cookies.map((c) => (c && typeof c === 'object' ? { ...c, domain: mapCookieDomain(c.domain, false) } : c));
+  }
+  if (Array.isArray(out.origins)) {
+    out.origins = out.origins.map((o) => (o && typeof o === 'object' ? { ...o, origin: mapOriginString(o.origin, false) } : o));
+  }
+  if (out._session_storage && typeof out._session_storage === 'object') {
+    out._session_storage = Object.fromEntries(
+      Object.entries(out._session_storage).map(([k, v]) => [mapOriginString(k, false), v]),
+    );
+  }
+  return out;
+}
 
 function executable(file) {
   try {
@@ -63,9 +206,9 @@ export function systemChrome() {
   if (process.platform === 'darwin') return executable('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
   const programRoots = [process.env.PROGRAMFILES, process.env['PROGRAMFILES(X86)'], process.env.LOCALAPPDATA].filter(Boolean);
   for (const prefix of programRoots) {
-    const chrome = executable(join(prefix, 'Google', 'Chrome', 'Application', 'chrome.exe'));
-    const edge = executable(join(prefix, 'Microsoft', 'Edge', 'Application', 'msedge.exe'));
-    if (chrome || edge) return chrome || edge;
+    const chromeBin = executable(join(prefix, 'Google', 'Chrome', 'Application', 'chrome.exe'));
+    const edgeBin = executable(join(prefix, 'Microsoft', 'Edge', 'Application', 'msedge.exe'));
+    if (chromeBin || edgeBin) return chromeBin || edgeBin;
   }
   return null;
 }

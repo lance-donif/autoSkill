@@ -4,14 +4,14 @@ import { runTearHost } from '../support/tear-runner.mjs';
 
 const HOST_FILE = 'tests/mbt/testing-lifecycle.host.mjs';
 
-describe('Layer 3 Tear MBT — Testing Lifecycle State Machine & Design-Before-Execution Gate', () => {
-  it('passes 35 randomized lifecycle traces including incremental discovery loops', () => {
-    const res = runTearHost(HOST_FILE, { runs: 35 });
+describe('Layer 3 Tear MBT — 9-State Testing Lifecycle, Multi-Task Isolation & Design-Before-Execution Gate', () => {
+  it('passes 40 randomized 9-state lifecycle traces covering multi-task isolation, incremental rollback, and stale evidence invalidation', () => {
+    const res = runTearHost(HOST_FILE, { runs: 40 });
     assert.equal(res.status, 0, `Tear Lifecycle MBT failed:\n${res.stdout}\n${res.stderr}`);
     assert.equal(res.report?.status, 'pass');
   });
 
-  it('catches planted bypass of design-before-execution gate, replays --twice, and passes --fixed', () => {
+  it('catches planted bypass of design-before-execution gate, replays --twice deterministically, and passes --fixed', () => {
     const buggy = runTearHost(HOST_FILE, { runs: 40, plantBug: true });
     assert.equal(buggy.status, 1, 'Expected planted design-gate bypass to be caught by Tear');
     assert.equal(buggy.report?.failure?.kind?.kind, 'assert');

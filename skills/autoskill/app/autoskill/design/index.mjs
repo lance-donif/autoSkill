@@ -1,19 +1,38 @@
-// Barrel re-export for the deterministic P0 test design engine.
+// Barrel re-export for the deterministic test design engine.
 
 export {
+  buildDateOrderScenarios,
+  detectControlDesignKind,
   generateBoundaryScenarios,
   generateDateBoundaries,
   generateFileSizeBoundaries,
   generateNumericBoundaries,
+  generatePaginationBoundaries,
   generateStringLengthBoundaries,
+  hasKnownPermissionRules,
   isUnknownBound,
+  normalizeDesignControl,
   normalizeFeatureId,
+  normalizeOptionsList,
+  parseByteSize,
+  shiftIsoDateOrDateTime,
+  unwrapConstraint,
+  unwrapConstraintValue,
 } from './boundary.mjs';
 export { generateDecisionTableScenarios } from './decision-table.mjs';
-export { buildScenarioSignature, deduplicateScenarios } from './deduplicate.mjs';
-export { generateEquivalenceScenarios } from './equivalence.mjs';
-export { generateDeterministicScenarios } from './generator.mjs';
-export { generatePairwiseCombinations, generatePairwiseScenarios } from './pairwise.mjs';
+export { buildScenarioSignature, canonicalizeInput, deduplicateScenarios } from './deduplicate.mjs';
+export {
+  computeNumericMidpoint,
+  generateEquivalenceScenarios,
+  generatePermissionScenarios,
+} from './equivalence.mjs';
+export { computeDesignSummaryHash, generateDeterministicScenarios } from './generator.mjs';
+export {
+  generatePairwiseCombinations,
+  generatePairwiseScenarios,
+  normalizePairwiseParameters,
+  verifyAllPairsCovered,
+} from './pairwise.mjs';
 export { assignPriorities, scoreScenarioPriority } from './priority.mjs';
 export { generateStateTransitionScenarios } from './state-transition.mjs';
 export { validateDesign } from './validator.mjs';

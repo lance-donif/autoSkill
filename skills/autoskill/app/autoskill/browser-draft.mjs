@@ -6,10 +6,18 @@ import { dirname, join } from 'node:path';
 import { isRecord } from './files.mjs';
 import { routeKey } from './observed-testids.mjs';
 import { workspace } from './paths.mjs';
+import * as candidatePublication from './candidate-publication.mjs';
 import * as projects from './projects.mjs';
 import { compactReplaySteps, mergeDeltaRefs, parseSnapshotArgs } from './recorder/session.mjs';
 import * as secrets from './secrets.mjs';
-import { EXECUTION_MODES, classifyAction } from './testing/index.mjs';
+import * as testScope from './test-scope.mjs';
+import {
+  assertNoExploratoryPackaging,
+  classifyAction,
+  EXECUTION_MODES,
+  EXPLORATION_ACTIONS,
+  getLifecycle,
+} from './testing/index.mjs';
 
 const SAFE_SESSION = /[^A-Za-z0-9._-]/g;
 const TARGETED_NO_VAL = new Set(['click', 'dblclick', 'hover', 'check', 'uncheck']);
@@ -310,21 +318,187 @@ function applyMeta(draft, {
   draft.updated_at = new Date().toISOString();
 }
 
-function resolveOperationMode(op, current, opts = {}) {
-  const requested = opts.mode || current.mode || '';
-  const isLogin = Boolean(opts.isLogin ?? opts.is_login);
-  const classified = classifyAction(op, { isLogin });
-  const effectiveMode = requested === EXECUTION_MODES.EXECUTE
-    ? EXECUTION_MODES.EXECUTE
-    : (requested === EXECUTION_MODES.EXPLORE ? EXECUTION_MODES.EXPLORE : classified);
-  if (requested === EXECUTION_MODES.EXECUTE && !isLogin && classified === EXECUTION_MODES.EXECUTE) {
-    const boundDesign = String(opts.designId ?? opts.design_id ?? current.design_id ?? '').trim()
-      || String(opts.scenarioId ?? opts.scenario_id ?? current.scenario_id ?? '').trim();
-    if (!boundDesign) {
-      throw new Error('正式业务执行录制（mode: execute）必须绑定非空 design_id 或 scenario_id');
+const LOGIN_HINT_RE = /账号|用户名|邮箱|手机|密码|口令|登录|登\s*录|验证码|username|account|user|email|phone|pass|pwd|login|sign[-\s]*in|captcha/i;
+const NAV_CLICK_ROLES = new Set(['link', 'tab', 'menuitem', 'treeitem']);
+
+function hasSavedOrStagedLogin(projectId, root) {
+  if (!projectId) return false;
+  try {
+    const auth = projects.auth(projectId, root);
+    if (auth?.ui_case && projects.findCase(projectId, auth.ui_case, root)) return true;
+    if (candidatePublication.findStagedLogin(projectId, 'ui', root)) return true;
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function pageHasLoginFormRefs(refs) {
+  if (!isRecord(refs)) return false;
+  return Object.values(refs).some((entry) => {
+    if (!isRecord(entry)) return false;
+    const label = String(entry.name || '').trim();
+    const role = String(entry.role || '').trim().toLowerCase();
+    if (/密码|口令|password|passwd|pwd|验证码|captcha/i.test(`${label} ${role}`)) return true;
+    return role === 'button' && /^(?:登\s*录|立即登录|账号登录|安全登录|sign\s*in|log\s*in|sso\s*login)$/i.test(label);
+  });
+}
+
+export function isLoginInteraction(op, args = [], found = null, current = null, opts = {}) {
+  if (opts.isLogin ?? opts.is_login ?? opts.as_login) return true;
+  if (op === 'captcha' || looksLikeLoginDraft(current)) return true;
+  const curUrl = String(current?.last_url || current?.start_url || '');
+  if (/login|signin|sign-in|auth|passport|sso/i.test(curUrl)) return true;
+  const projectId = String(opts.projectId || current?.project_id || '').trim();
+  const root = opts.root ?? workspace();
+  if (hasSavedOrStagedLogin(projectId, root)) return false;
+  if (pageHasLoginFormRefs(current?.refs)) return true;
+  const rawTgt = String(args[1] || '');
+  const refEntry = /^@?e\d+$/i.test(rawTgt) ? current?.refs?.[rawTgt.replace(/^@/, '')] : null;
+  const combined = `${rawTgt} ${found?.name || ''} ${refEntry?.name || ''}`;
+  return LOGIN_HINT_RE.test(combined);
+}
+
+function isPureNavigationStep(op, args = [], found = null, current = null) {
+  if (EXPLORATION_ACTIONS.has(String(op || '').toLowerCase())) return true;
+  if (op === 'assert') return false;
+  if (!isWriteOperation(op, args, found)) return true;
+  if (op !== 'click') return false;
+  const foundRole = String(found?.role || '').toLowerCase();
+  if (NAV_CLICK_ROLES.has(foundRole)) return true;
+  const rawTgt = String(args[1] || '').trim();
+  if (/^@?e\d+$/i.test(rawTgt)) {
+    const refRole = String(current?.refs?.[rawTgt.replace(/^@/, '')]?.role || '').toLowerCase();
+    if (NAV_CLICK_ROLES.has(refRole)) return true;
+  }
+  return false;
+}
+
+export function resolveFrozenDraftDesign(projectId, opts = {}) {
+  const pid = String(projectId || '').trim();
+  if (!pid) return null;
+  const root = opts.root ?? workspace();
+  const candidates = [
+    opts.taskId,
+    opts.task_id,
+    opts.taskSessionId,
+    opts.task_session_id,
+    opts.hostSessionId,
+    opts.host_session_id,
+    opts.session,
+    'default',
+  ]
+    .map((v) => String(v || '').trim())
+    .filter(Boolean);
+  const seen = new Set();
+  for (const tid of candidates) {
+    if (seen.has(tid)) continue;
+    seen.add(tid);
+    const lc = getLifecycle(pid, { taskId: tid, session: tid, root });
+    if (lc.design_hash && lc.design_version && (lc.frozen_at || ['READY', 'EXECUTING', 'VERIFYING', 'AUDITING'].includes(lc.phase))) {
+      return {
+        project_id: pid,
+        task_id: lc.task_id,
+        design_version: lc.design_version,
+        design_hash: lc.design_hash,
+        active_case_id: lc.active_case_id,
+      };
     }
   }
-  return effectiveMode;
+  const hostId = String(opts.hostSessionId ?? opts.host_session_id ?? '').trim();
+  const taskSess = String(opts.taskSessionId ?? opts.task_session_id ?? '').trim();
+  const scoped =
+    (hostId || taskSess
+      ? testScope.readScope(testScope.taskKey(pid, hostId, taskSess), { root })
+      : null) ?? testScope.readScope(pid, { root });
+  if (scoped?.items?.length) {
+    return {
+      project_id: pid,
+      task_id: taskSess || hostId || 'default',
+      design_version: 1,
+      design_hash: 'scope-registered',
+      active_case_id: scoped.items.find((i) => !i.done)?.case_id ?? null,
+    };
+  }
+  return null;
+}
+
+export function assertFormalBrowserWriteAllowed(sessionOrArgs, opOrOpts, maybeArgs = [], maybeOpts = {}) {
+  let session = sessionOrArgs;
+  let op = opOrOpts;
+  let args = maybeArgs;
+  let opts = maybeOpts;
+  if (Array.isArray(sessionOrArgs)) {
+    args = sessionOrArgs;
+    op = String(sessionOrArgs[0] || '').trim().toLowerCase();
+    opts = isRecord(opOrOpts) ? opOrOpts : {};
+    session = String(opts.session || '').trim();
+  }
+  const root = opts.root ?? workspace();
+  const current = opts.draft ?? (session ? readDraft(session, { root }) : hydrateDraft(''));
+  const requested = String(opts.mode || current.mode || '').trim().toLowerCase();
+  if (requested === EXECUTION_MODES.EXPLORE) {
+    return { allowed: true, mode: EXECUTION_MODES.EXPLORE };
+  }
+  if (isLoginInteraction(op, args, opts.found ?? null, current, { ...opts, root })) {
+    return { allowed: true, mode: 'login', login: true };
+  }
+  if (op === 'assert') {
+    const hasPriorLoginSteps = current.steps.some((s) => isRecord(s) && s.mode === 'login');
+    if (hasPriorLoginSteps) return { allowed: true, mode: 'login', login: true };
+  }
+  if (requested !== EXECUTION_MODES.EXECUTE && isPureNavigationStep(op, args, opts.found ?? null, current)) {
+    return { allowed: true, mode: EXECUTION_MODES.EXPLORE };
+  }
+  const projectId = String(opts.projectId || current.project_id || '').trim();
+  const explicitHash = String(opts.designHash ?? opts.design_hash ?? current.design_hash ?? '').trim();
+  const frozen = projectId
+    ? resolveFrozenDraftDesign(projectId, {
+        ...opts,
+        taskSessionId: opts.taskSessionId || current.task_session_id,
+        hostSessionId: opts.hostSessionId || current.host_session_id,
+        session: current.session || session,
+        root,
+      })
+    : null;
+
+  if (requested === EXECUTION_MODES.EXECUTE) {
+    const boundDesign =
+      String(opts.designId ?? opts.design_id ?? current.design_id ?? '').trim()
+      || String(opts.scenarioId ?? opts.scenario_id ?? current.scenario_id ?? '').trim()
+      || String(frozen?.active_case_id ?? '').trim();
+    if (!boundDesign) {
+      const err = new Error('正式业务执行录制（mode: execute）必须绑定非空 case_id / design_id 或 scenario_id');
+      err.code = 'MISSING_DESIGN_BINDING';
+      throw err;
+    }
+  }
+  if ((projectId || requested === EXECUTION_MODES.EXECUTE) && !frozen && !explicitHash) {
+    const err = new Error(
+      '禁止在未冻结测试设计的情况下对页面执行正式业务写操作；请先通过 design.generate -> design.append -> design.review(freeze:true)（或 scope.set / plan.write）冻结测试设计并绑定用例后再执行。',
+    );
+    err.code = 'DESIGN_NOT_FROZEN';
+    throw err;
+  }
+  return { allowed: true, mode: EXECUTION_MODES.EXECUTE, frozen };
+}
+
+function resolveOperationMode(op, current, opts = {}, args = [], found = null) {
+  const requested = opts.mode || current.mode || '';
+  const isLogin = Boolean(opts.isLogin ?? opts.is_login);
+  const verdict = assertFormalBrowserWriteAllowed(current.session, op, args, {
+    ...opts,
+    draft: current,
+    found,
+    mode: requested,
+    isLogin,
+  });
+  if (verdict.mode === 'login') return 'login';
+  if (verdict.mode === EXECUTION_MODES.EXPLORE) return EXECUTION_MODES.EXPLORE;
+  if (verdict.frozen?.design_hash && !current.design_hash) {
+    current.design_hash = verdict.frozen.design_hash;
+  }
+  return classifyAction(op, { mode: EXECUTION_MODES.EXECUTE, isLogin: false });
 }
 
 function tagStepMode(step, stepMode) {
@@ -592,7 +766,7 @@ export function recordRawStep(session, args, {
   }
 
   if (changed) {
-    const stepMode = resolveOperationMode(op, current, meta);
+    const stepMode = resolveOperationMode(op, current, meta, args, found);
     for (let index = stepsBefore; index < current.steps.length; index += 1) {
       current.steps[index] = tagStepMode(templatizeStep(current.steps[index], current.token_values), stepMode);
     }
@@ -794,9 +968,18 @@ export function noteEnvFailure(session, { root = workspace() } = {}) {
   }, root);
 }
 
-export function compileDraftSteps(draft, { startUrl = '', explicitAssertions = null } = {}) {
+export function compileDraftSteps(draft, { startUrl = '', explicitAssertions = null, allowLogin = false } = {}) {
   const effectiveStartUrl = String(startUrl || draft?.start_url || '').trim();
   const rawSteps = Array.isArray(draft?.steps) ? draft.steps : (Array.isArray(draft?.actions) ? draft.actions : []);
+  const isLoginDraft = allowLogin || looksLikeLoginDraft(draft) || rawSteps.some((s) => isRecord(s) && s.mode === 'login');
+  if (!isLoginDraft) {
+    assertNoExploratoryPackaging({
+      mode: draft?.mode || '',
+      steps: rawSteps,
+      asLogin: false,
+      hasStartBinding: Boolean(draft?.design_id || draft?.scenario_id || draft?.design_hash),
+    });
+  }
   const stripActionMode = (step) => {
     if (!isRecord(step) || Object.hasOwn(step, 'assertion') || !Object.hasOwn(step, 'mode')) return step;
     const { mode: _ignoredMode, ...rest } = step;
@@ -903,7 +1086,7 @@ export function clearProjectDrafts(projectId, { sites = [], session = '', root =
       const draft = readDraft(key, { root });
       const site = draftSiteKey(draft.last_url || draft.start_url);
       const matched = Boolean(projectId && draft.project_id === projectId)
-        || Boolean(safeSess && (key === safeSess || draft.session === session))
+        || Boolean(safeSess && (key === safeSess || key === `dsh_${safeSess}` || draft.session === session || draft.host_session_id === session || draft.task_session_id === session))
         || Boolean(site && wantedSites.has(site));
       if (!matched) continue;
       const hadSteps = draft.steps.length > 0;

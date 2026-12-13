@@ -1,21 +1,50 @@
-// Full traceability matrix builder and 8-metric coverage engine.
-// Traceability chain: source -> feature_id -> scenario_id -> method -> input -> expected -> case_id -> execution -> assertion_verified -> replay -> status
+// Full traceability matrix builder and authentic 8-dimension coverage engine.
+// CRITICAL RULES:
+// 1. When denominator === 0 or denominator is unknown, rate & percentage MUST be null (NEVER 1 / 100%).
+// 2. Failed cases count in execution_coverage, NEVER in pass_rate.
+// 3. Blocked, unknown, unverified, and excluded (out_of_scope) items are tracked separately.
+
+export const EIGHT_METRIC_KEYS = Object.freeze([
+  'feature_design_coverage',
+  'scenario_design_coverage',
+  'equivalence_coverage',
+  'boundary_coverage',
+  'execution_coverage',
+  'assertion_coverage',
+  'automated_replay_coverage',
+  'requirement_coverage',
+]);
+
+export const EIGHT_METRIC_DEFS = Object.freeze([
+  { key: 'feature_design_coverage', label: '功能设计覆盖率' },
+  { key: 'scenario_design_coverage', label: '场景设计覆盖率' },
+  { key: 'equivalence_coverage', label: '等价类覆盖率' },
+  { key: 'boundary_coverage', label: '边界值覆盖率' },
+  { key: 'execution_coverage', label: '执行覆盖率' },
+  { key: 'assertion_coverage', label: '断言覆盖率' },
+  { key: 'automated_replay_coverage', label: '自动化回放覆盖率' },
+  { key: 'requirement_coverage', label: '需求覆盖率' },
+]);
 
 function ratio(numerator, denominator) {
-  if (!denominator || denominator <= 0) return null;
+  if (!Number.isFinite(denominator) || denominator <= 0) return null;
   return Number((numerator / denominator).toFixed(4));
 }
 
-function metricEntry(numerator, denominator) {
+function metricEntry(numerator, denominator, { unknown = false } = {}) {
+  const validDenom = !unknown && Number.isFinite(denominator) && denominator > 0;
+  const rate = validDenom ? ratio(numerator, denominator) : null;
   return {
-    rate: ratio(numerator, denominator),
-    numerator,
-    denominator,
+    rate,
+    percentage: rate !== null ? Number((rate * 100).toFixed(2)) : null,
+    numerator: validDenom ? numerator : 0,
+    denominator: validDenom ? denominator : 0,
+    unknown: !validDenom,
   };
 }
 
 function deriveRowStatus(scenario, caseEv) {
-  if (scenario.out_of_scope) return 'out_of_scope';
+  if (scenario.out_of_scope || caseEv?.out_of_scope) return 'out_of_scope';
   if (!scenario.designed) return 'missing_scenario';
   if (!caseEv) return 'missing_case';
   if (caseEv.passed) return 'covered_pass';
@@ -25,57 +54,78 @@ function deriveRowStatus(scenario, caseEv) {
   return 'not_run';
 }
 
+function createUnlinkedScenarioRow(sc) {
+  return {
+    source: sc.source,
+    feature_id: sc.feature_id,
+    feature_name: sc.feature_name,
+    scenario_id: sc.scenario_id,
+    scenario_name: sc.name,
+    scenario_type: sc.scenario_type,
+    method: sc.method || 'functional',
+    input: sc.input || '',
+    expected: sc.expected || '',
+    case_id: null,
+    execution: sc.designed ? 'not_run' : 'undesigned',
+    assertion_verified: false,
+    assertion: 'not_run',
+    cold_replay: false,
+    replay: 'not_replayed',
+    evidence_complete: false,
+    status: deriveRowStatus(sc, null),
+    out_of_scope: sc.out_of_scope,
+    out_of_scope_reason: sc.out_of_scope_reason,
+  };
+}
+
+function createLinkedScenarioRow(sc, caseEv) {
+  let assertionStatus = 'unverified';
+  if (caseEv.execution_status === 'not_run') assertionStatus = 'not_run';
+  else if (caseEv.assertion_verified && caseEv.passed) assertionStatus = 'passed';
+  else if (caseEv.failed && caseEv.assertion_verified) assertionStatus = 'failed';
+  return {
+    source: sc.source,
+    feature_id: sc.feature_id,
+    feature_name: sc.feature_name,
+    scenario_id: sc.scenario_id,
+    scenario_name: sc.name,
+    scenario_type: sc.scenario_type,
+    method: caseEv.method || sc.method || 'functional',
+    input: caseEv.input || sc.input || '',
+    expected: caseEv.expected || sc.expected || '',
+    case_id: caseEv.case_id,
+    design_version: caseEv.design_version,
+    execution: caseEv.execution,
+    execution_status: caseEv.execution_status,
+    assertion_verified: caseEv.assertion_verified,
+    assertion: assertionStatus,
+    cold_replay: caseEv.cold_replay,
+    replay: caseEv.replay_status,
+    evidence_complete: caseEv.evidence_complete,
+    stale_evidence: caseEv.stale_evidence,
+    status: deriveRowStatus(sc, caseEv),
+    out_of_scope: sc.out_of_scope || caseEv.out_of_scope,
+    out_of_scope_reason: sc.out_of_scope_reason,
+  };
+}
+
 function buildMatrixRows(obligations, evidence) {
   const rows = [];
   for (const sc of obligations.scenarios) {
     const linked = evidence.byScenarioId.get(sc.scenario_id) || [];
     if (linked.length === 0) {
-      rows.push({
-        source: sc.source,
-        feature_id: sc.feature_id,
-        feature_name: sc.feature_name,
-        scenario_id: sc.scenario_id,
-        scenario_name: sc.name,
-        scenario_type: sc.scenario_type,
-        method: sc.method || 'functional',
-        input: sc.input || '',
-        expected: sc.expected || '',
-        case_id: null,
-        execution: sc.designed ? 'not_run' : 'undesigned',
-        assertion_verified: false,
-        replay: 'not_replayed',
-        status: deriveRowStatus(sc, null),
-        out_of_scope: sc.out_of_scope,
-        out_of_scope_reason: sc.out_of_scope_reason,
-      });
+      rows.push(createUnlinkedScenarioRow(sc));
       continue;
     }
     for (const caseEv of linked) {
-      rows.push({
-        source: sc.source,
-        feature_id: sc.feature_id,
-        feature_name: sc.feature_name,
-        scenario_id: sc.scenario_id,
-        scenario_name: sc.name,
-        scenario_type: sc.scenario_type,
-        method: caseEv.method || sc.method || 'functional',
-        input: caseEv.input || sc.input || '',
-        expected: caseEv.expected || sc.expected || '',
-        case_id: caseEv.case_id,
-        execution: caseEv.execution_status,
-        assertion_verified: caseEv.assertion_verified,
-        replay: caseEv.replay_status,
-        status: deriveRowStatus(sc, caseEv),
-        out_of_scope: sc.out_of_scope || caseEv.out_of_scope,
-        out_of_scope_reason: sc.out_of_scope_reason,
-      });
+      rows.push(createLinkedScenarioRow(sc, caseEv));
     }
   }
   return rows;
 }
 
 function hasVerifiedExecution(caseList) {
-  return caseList.some((c) => c.executed && c.assertion_verified);
+  return caseList.some((c) => c.executed && c.assertion_verified && !c.stale_evidence);
 }
 
 function casesForBoundary(boundary, evidence, scenarios) {
@@ -86,7 +136,7 @@ function casesForBoundary(boundary, evidence, scenarios) {
     if (bySc.length > 0) return bySc;
   }
   const boundaryScenarios = scenarios.filter(
-    (sc) => sc.feature_id === boundary.feature_id && (sc.scenario_type === '边界' || sc.method.toUpperCase() === 'BVA'),
+    (sc) => sc.feature_id === boundary.feature_id && (sc.scenario_type === '边界' || String(sc.method || '').toUpperCase() === 'BVA'),
   );
   const collected = [];
   for (const sc of boundaryScenarios) {
@@ -114,8 +164,7 @@ function casesForEquivalence(eq, evidence, scenarios) {
 }
 
 function casesForRequirement(req, evidence) {
-  const direct = evidence.byRequirementId.get(req.id) || [];
-  const collected = [...direct];
+  const collected = [...(evidence.byRequirementId.get(req.id) || [])];
   for (const cid of req.case_ids || []) {
     const found = evidence.byCaseId.get(cid);
     if (found) collected.push(found);
@@ -129,6 +178,16 @@ function casesForRequirement(req, evidence) {
   return collected;
 }
 
+function countVerifiedObligations(items, resolver) {
+  let verified = 0;
+  const unverified = [];
+  for (const item of items) {
+    if (hasVerifiedExecution(resolver(item))) verified += 1;
+    else unverified.push(item);
+  }
+  return { verified, unverified };
+}
+
 function computeEightMetrics(obligations, evidence) {
   const inScopeFeatures = obligations.features.filter((f) => !f.out_of_scope);
   const designedFeatures = inScopeFeatures.filter((f) => f.designed).length;
@@ -137,66 +196,89 @@ function computeEightMetrics(obligations, evidence) {
   const designedMandatoryScenarios = inScopeMandatoryScenarios.filter((s) => s.designed).length;
 
   const inScopeBoundaries = obligations.boundaries.filter((b) => !b.out_of_scope);
-  let verifiedBoundaries = 0;
-  const unverifiedBoundaries = [];
-  for (const b of inScopeBoundaries) {
-    const linked = casesForBoundary(b, evidence, obligations.scenarios);
-    if (hasVerifiedExecution(linked)) verifiedBoundaries += 1;
-    else unverifiedBoundaries.push(b);
-  }
+  const boundaryEval = countVerifiedObligations(
+    inScopeBoundaries,
+    (b) => casesForBoundary(b, evidence, obligations.scenarios),
+  );
 
   const inScopeEquivalence = obligations.equivalence_classes.filter((eq) => !eq.out_of_scope);
-  let verifiedEquivalence = 0;
-  const unverifiedEquivalence = [];
-  for (const eq of inScopeEquivalence) {
-    const linked = casesForEquivalence(eq, evidence, obligations.scenarios);
-    if (hasVerifiedExecution(linked)) verifiedEquivalence += 1;
-    else unverifiedEquivalence.push(eq);
-  }
+  const equivalenceEval = countVerifiedObligations(
+    inScopeEquivalence,
+    (eq) => casesForEquivalence(eq, evidence, obligations.scenarios),
+  );
 
   const plannedCases = evidence.cases.filter((c) => !c.out_of_scope);
   const executedCases = plannedCases.filter((c) => c.executed);
-  const assertionVerifiedCases = executedCases.filter((c) => c.assertion_verified);
+  const assertionVerifiedCases = plannedCases.filter((c) => c.executed && c.assertion_verified);
   const automatableCases = plannedCases.filter((c) => c.automatable);
   const replayVerifiedCases = automatableCases.filter((c) => c.replay_verified);
 
   const inScopeRequirements = obligations.requirements.filter((r) => !r.out_of_scope);
-  let verifiedRequirements = 0;
-  const unverifiedRequirements = [];
-  for (const req of inScopeRequirements) {
-    const linked = casesForRequirement(req, evidence);
-    if (hasVerifiedExecution(linked)) verifiedRequirements += 1;
-    else unverifiedRequirements.push(req);
-  }
+  const requirementEval = countVerifiedObligations(
+    inScopeRequirements,
+    (req) => casesForRequirement(req, evidence),
+  );
 
+  const replayDetail = metricEntry(replayVerifiedCases.length, automatableCases.length);
   const metric_details = {
     feature_design_coverage: metricEntry(designedFeatures, inScopeFeatures.length),
     scenario_design_coverage: metricEntry(designedMandatoryScenarios, inScopeMandatoryScenarios.length),
-    boundary_coverage: metricEntry(verifiedBoundaries, inScopeBoundaries.length),
-    equivalence_coverage: metricEntry(verifiedEquivalence, inScopeEquivalence.length),
+    equivalence_coverage: metricEntry(equivalenceEval.verified, inScopeEquivalence.length),
+    boundary_coverage: metricEntry(boundaryEval.verified, inScopeBoundaries.length),
     execution_coverage: metricEntry(executedCases.length, plannedCases.length),
-    assertion_coverage: metricEntry(assertionVerifiedCases.length, executedCases.length),
-    automation_coverage: metricEntry(replayVerifiedCases.length, automatableCases.length),
-    requirement_coverage: metricEntry(verifiedRequirements, inScopeRequirements.length),
+    assertion_coverage: metricEntry(assertionVerifiedCases.length, plannedCases.length),
+    automated_replay_coverage: replayDetail,
+    replay_coverage: replayDetail,
+    automation_coverage: replayDetail,
+    requirement_coverage: metricEntry(requirementEval.verified, inScopeRequirements.length),
   };
 
   const metrics = {
     feature_design_coverage: metric_details.feature_design_coverage.rate,
     scenario_design_coverage: metric_details.scenario_design_coverage.rate,
-    boundary_coverage: metric_details.boundary_coverage.rate,
     equivalence_coverage: metric_details.equivalence_coverage.rate,
+    boundary_coverage: metric_details.boundary_coverage.rate,
     execution_coverage: metric_details.execution_coverage.rate,
     assertion_coverage: metric_details.assertion_coverage.rate,
-    automation_coverage: metric_details.automation_coverage.rate,
+    automated_replay_coverage: replayDetail.rate,
+    replay_coverage: replayDetail.rate,
+    automation_coverage: replayDetail.rate,
     requirement_coverage: metric_details.requirement_coverage.rate,
   };
 
   return {
     metrics,
     metric_details,
-    unverifiedBoundaries,
-    unverifiedEquivalence,
-    unverifiedRequirements,
+    unverifiedBoundaries: boundaryEval.unverified,
+    unverifiedEquivalence: equivalenceEval.unverified,
+    unverifiedRequirements: requirementEval.unverified,
+  };
+}
+
+function collectExcludedSummary(obligations, evidence) {
+  const excludedFeatures = obligations.features.filter((f) => f.out_of_scope);
+  const excludedScenarios = obligations.scenarios.filter((s) => s.out_of_scope);
+  const excludedCases = evidence.buckets.excluded || [];
+  const declared = obligations.out_of_scope || [];
+  const items = [
+    ...declared.map((d) => ({ kind: 'declared', id: d.target, label: d.target, reason: d.reason })),
+    ...excludedFeatures.map((f) => ({ kind: 'feature', id: f.feature_id, label: `${f.feature_id}(${f.name})`, reason: f.out_of_scope_reason })),
+    ...excludedCases.map((c) => ({ kind: 'case', id: c.case_id, label: `${c.case_id}(${c.title})`, reason: c.reason || '范围外排除' })),
+  ];
+  const unique = [];
+  const seen = new Set();
+  for (const item of items) {
+    const key = `${item.kind}:${item.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(item);
+  }
+  return {
+    count: unique.length,
+    features_count: excludedFeatures.length,
+    scenarios_count: excludedScenarios.length,
+    cases_count: excludedCases.length,
+    items: unique,
   };
 }
 
@@ -216,12 +298,14 @@ export function buildCoverageMatrix({ obligations, evidence }) {
     title: c.title,
     feature_id: c.feature_id,
     scenario_ids: c.scenario_ids,
-    reason: c.reason || '缺少有效执行或断言证据',
+    stale_evidence: c.stale_evidence,
+    reason: c.reason || '缺少独立断言或有效执行证据',
   }));
   const unknownScopeItems = [
     ...obligations.unknown_constraints.map((u) => ({ kind: 'unknown_constraint', ...u })),
     ...evidence.buckets.unknown_scope,
   ];
+  const excluded = collectExcludedSummary(obligations, evidence);
 
   return {
     matrix,
@@ -242,6 +326,7 @@ export function buildCoverageMatrix({ obligations, evidence }) {
       count: unknownScopeItems.length,
       items: unknownScopeItems,
     },
+    excluded,
     unverified_boundaries: computed.unverifiedBoundaries,
     unverified_equivalence: computed.unverifiedEquivalence,
     unverified_requirements: computed.unverifiedRequirements,

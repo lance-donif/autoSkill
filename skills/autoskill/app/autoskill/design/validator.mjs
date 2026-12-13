@@ -1,48 +1,67 @@
 // Deterministic test design quality and omission validator.
-// Checks missing assertions, missing boundary/equivalence coverage for constrained controls,
-// shallow happy-path-only design, unmapped feature_id/scenario_id, and unknown constraints.
+// Always returns both `ok: boolean` and `valid: boolean` (ok === valid) to align all upstream callers.
+// Unwraps { value, source } envelopes accurately so unknown bounds never trigger false constraint errors.
 
-import { isUnknownBound, normalizeFeatureId } from './boundary.mjs';
+import {
+  cleanText,
+  detectControlDesignKind,
+  hasKnownPermissionRules,
+  isRecord,
+  normalizeDesignControl,
+  normalizeFeatureId,
+  parseByteSize,
+  toFiniteNumber,
+} from './boundary.mjs';
 
-function isRecord(value) {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+function hasBoundaryConstraint(rawCtrl) {
+  const ctrl = normalizeDesignControl(rawCtrl);
+  if (!ctrl || ctrl.in_global_nav) return false;
+  const kind = detectControlDesignKind(ctrl);
+  if (kind === 'number') {
+    return toFiniteNumber(ctrl.min) !== null || toFiniteNumber(ctrl.max) !== null;
+  }
+  if (kind === 'textbox') {
+    return toFiniteNumber(ctrl.minlength) !== null || toFiniteNumber(ctrl.maxlength) !== null;
+  }
+  if (kind === 'date') {
+    return Boolean(ctrl.minDate || ctrl.maxDate || ctrl.min || ctrl.max || ctrl.isDateRange);
+  }
+  if (kind === 'file') {
+    return true;
+  }
+  if (kind === 'pagination') {
+    return true;
+  }
+  return parseByteSize(ctrl.maxSize) !== null || parseByteSize(ctrl.minSize) !== null;
 }
 
-function cleanText(value) {
-  return String(value ?? '').replace(/\s+/g, ' ').trim();
+function requiredMethodForKind(ctrl, kind) {
+  if (!kind) return null;
+  if (kind === 'state_transition') return ['state_transition'];
+  if (kind === 'permission') {
+    return hasKnownPermissionRules(ctrl) ? ['decision_table', 'equivalence'] : null;
+  }
+  if (kind === 'filter') return ['equivalence', 'pairwise'];
+  return ['equivalence'];
 }
 
-function hasBoundaryConstraint(control) {
-  if (!isRecord(control)) return false;
-  const boundFields = [
-    control.min,
-    control.max,
-    control.minlength,
-    control.maxlength,
-    control.minLength,
-    control.maxLength,
-    control.minDate,
-    control.maxDate,
-    control.minSize,
-    control.maxSize,
-    control.min_size_bytes,
-    control.max_size_bytes,
-    control.maxFiles,
-    control.max_files,
-  ];
-  return boundFields.some((val) => val !== undefined && val !== null && val !== '' && !isUnknownBound(val));
-}
-
-function hasEquivalenceConstraint(control) {
-  if (!isRecord(control)) return false;
-  const type = cleanText(control.type || control.inputType || control.dataType).toLowerCase();
-  return Boolean(
-    control.required
-    || control.pattern
-    || control.accept
-    || Array.isArray(control.options)
-    || ['number', 'integer', 'decimal', 'email', 'url', 'date', 'file', 'select'].includes(type),
-  );
+function requiresRejectScenario(rawCtrl) {
+  const ctrl = normalizeDesignControl(rawCtrl);
+  if (!ctrl || ctrl.in_global_nav) return false;
+  const kind = detectControlDesignKind(ctrl);
+  if (['number', 'date', 'enum', 'file', 'pagination', 'state_transition'].includes(kind)) return true;
+  if (kind === 'permission') return hasKnownPermissionRules(ctrl);
+  if (kind === 'switch') return Boolean(ctrl.required);
+  if (kind === 'textbox') {
+    return Boolean(
+      ctrl.required
+      || ctrl.pattern
+      || ['email', 'url', 'tel'].includes(ctrl.input_type)
+      || toFiniteNumber(ctrl.minlength) > 0
+      || toFiniteNumber(ctrl.maxlength) !== null,
+    );
+  }
+  return false;
 }
 
 function checkScenarioIntegrity(scenarios, issues) {
@@ -92,19 +111,59 @@ function checkScenarioIntegrity(scenarios, issues) {
   }
 }
 
-function checkControlCoverage(scenarios, controls, issues) {
-  if (!Array.isArray(controls) || controls.length === 0) return;
+function recordMethodForFeature(methodsByFeature, fid, method) {
+  if (!fid || !method) return;
+  if (!methodsByFeature.has(fid)) methodsByFeature.set(fid, new Set());
+  methodsByFeature.get(fid).add(method);
+}
 
+const SCENARIO_METHOD_TOKENS = ['BOUNDARY', 'EQUIVALENCE', 'DECISION_TABLE', 'STATE_TRANSITION', 'PAIRWISE'];
+
+function recordMethodsFromScenarioRef(sid, methodsByFeature) {
+  const upper = sid.toUpperCase();
+  for (const token of SCENARIO_METHOD_TOKENS) {
+    const pos = upper.indexOf(`.${token}.`);
+    if (pos > 0) {
+      recordMethodForFeature(methodsByFeature, normalizeFeatureId(upper.slice(0, pos)), token.toLowerCase());
+    }
+  }
+}
+
+function inferMethodsFromExistingCase(item, methodsByFeature) {
+  if (!isRecord(item)) return;
+  const binding = isRecord(item.extensions?.design_binding) ? item.extensions.design_binding : {};
+  const rawFid = cleanText(item.feature_id || binding.feature_id);
+  const directMethod = cleanText(item.method).toLowerCase();
+  if (rawFid && directMethod) {
+    recordMethodForFeature(methodsByFeature, normalizeFeatureId(rawFid), directMethod);
+  }
+  const covers = Array.isArray(item.covers) ? item.covers : [item.covers];
+  const refs = [item.scenario_id, binding.scenario_id, ...covers].map(cleanText).filter(Boolean);
+  for (const sid of refs) {
+    recordMethodsFromScenarioRef(sid, methodsByFeature);
+  }
+}
+
+function collectMethodsByFeature(scenarios, existingCases) {
   const methodsByFeature = new Map();
   for (const sc of scenarios) {
-    const fid = normalizeFeatureId(sc.feature_id);
-    if (!methodsByFeature.has(fid)) methodsByFeature.set(fid, new Set());
-    methodsByFeature.get(fid).add(cleanText(sc.method).toLowerCase());
+    recordMethodForFeature(methodsByFeature, normalizeFeatureId(sc.feature_id), cleanText(sc.method).toLowerCase());
   }
+  for (const existing of existingCases) {
+    inferMethodsFromExistingCase(existing, methodsByFeature);
+  }
+  return methodsByFeature;
+}
 
-  for (const ctrl of controls) {
-    if (!isRecord(ctrl)) continue;
-    const fid = normalizeFeatureId(ctrl);
+function checkControlCoverage(scenarios, controls, existingCases, issues) {
+  if (!Array.isArray(controls) || controls.length === 0) return;
+  const methodsByFeature = collectMethodsByFeature(scenarios, existingCases);
+
+  for (const rawCtrl of controls) {
+    const ctrl = normalizeDesignControl(rawCtrl);
+    if (!ctrl || ctrl.in_global_nav) continue;
+    const fid = ctrl.feature_id;
+    const kind = detectControlDesignKind(ctrl);
     const coveredMethods = methodsByFeature.get(fid) || new Set();
 
     if (hasBoundaryConstraint(ctrl) && !coveredMethods.has('boundary')) {
@@ -116,27 +175,50 @@ function checkControlCoverage(scenarios, controls, issues) {
       });
     }
 
-    if (hasEquivalenceConstraint(ctrl) && !coveredMethods.has('equivalence')) {
+    const wantedMethods = requiredMethodForKind(ctrl, kind);
+    if (wantedMethods && !wantedMethods.some((m) => coveredMethods.has(m))) {
       issues.push({
         code: 'missing_equivalence_coverage',
         severity: 'error',
         feature_id: fid,
-        message: `Constrained control "${fid}" lacks equivalence partition scenarios.`,
+        message: `Control "${fid}" (${kind}) lacks ${wantedMethods[0]} partition scenarios.`,
       });
     }
   }
 }
 
-function checkShallowHappyPath(scenarios, controls, issues) {
-  if (scenarios.length === 0) return;
-  const rejectCount = scenarios.filter((sc) => sc.expect_outcome === 'reject').length;
-  const hasConstrainedControls = Array.isArray(controls)
-    && controls.some((ctrl) => hasBoundaryConstraint(ctrl) || hasEquivalenceConstraint(ctrl));
+function hasNonHappyEdgePartition(scenarios) {
+  return scenarios.some((sc) => {
+    const pk = cleanText(sc.partition_key).toLowerCase();
+    return pk.includes('miss_empty')
+      || pk.includes('reset_restore')
+      || pk.includes('tie_stability')
+      || pk.includes('repeat_idempotent')
+      || pk.includes('clear_restore');
+  });
+}
 
-  if (rejectCount === 0 && (hasConstrainedControls || scenarios.length >= 2)) {
+function checkShallowHappyPath(scenarios, controls, existingCases, issues) {
+  if (scenarios.length === 0) return;
+  if (Array.isArray(existingCases) && existingCases.length > 0) return;
+
+  const rejectCount = scenarios.filter((sc) => sc.expect_outcome === 'reject').length;
+  if (rejectCount > 0) return;
+
+  const mustHaveReject = Array.isArray(controls) && controls.some((ctrl) => requiresRejectScenario(ctrl));
+  if (mustHaveReject) {
     issues.push({
       code: 'shallow_happy_path_only',
-      severity: hasConstrainedControls ? 'error' : 'warning',
+      severity: 'error',
+      message: `Design contains ${scenarios.length} scenario(s) with 0 reject/negative cases for constrained controls.`,
+    });
+    return;
+  }
+
+  if (scenarios.length >= 2 && !hasNonHappyEdgePartition(scenarios)) {
+    issues.push({
+      code: 'shallow_happy_path_only',
+      severity: 'warning',
       message: `Design contains ${scenarios.length} scenario(s) with 0 reject/negative cases (shallow happy-path-only design).`,
     });
   }
@@ -157,29 +239,40 @@ function checkUnknownConstraints(notes, issues) {
   }
 }
 
+function resolveValidationControls(designOrScenarios, context) {
+  if (Array.isArray(context.controls)) return context.controls;
+  if (Array.isArray(designOrScenarios?.controls)) return designOrScenarios.controls;
+  if (Array.isArray(context.inventory?.controls)) return context.inventory.controls;
+  return [];
+}
+
 export function validateDesign(designOrScenarios, context = {}) {
+  const safeContext = isRecord(context) ? context : {};
   const scenarios = Array.isArray(designOrScenarios)
     ? designOrScenarios.filter(isRecord)
     : (Array.isArray(designOrScenarios?.scenarios) ? designOrScenarios.scenarios.filter(isRecord) : []);
-  const controls = Array.isArray(context.controls)
-    ? context.controls
-    : (Array.isArray(designOrScenarios?.controls) ? designOrScenarios.controls : []);
-  const notes = Array.isArray(context.notes)
-    ? context.notes
+  const controls = resolveValidationControls(designOrScenarios, safeContext);
+  const existingCases = Array.isArray(safeContext.cases)
+    ? safeContext.cases
+    : (Array.isArray(safeContext.existingCases) ? safeContext.existingCases : []);
+  const notes = Array.isArray(safeContext.notes)
+    ? safeContext.notes
     : (Array.isArray(designOrScenarios?.notes) ? designOrScenarios.notes : []);
 
   const issues = [];
   checkScenarioIntegrity(scenarios, issues);
-  checkControlCoverage(scenarios, controls, issues);
-  checkShallowHappyPath(scenarios, controls, issues);
+  checkControlCoverage(scenarios, controls, existingCases, issues);
+  checkShallowHappyPath(scenarios, controls, existingCases, issues);
   checkUnknownConstraints(notes, issues);
 
   const errorCount = issues.filter((item) => item.severity === 'error').length;
   const warningCount = issues.filter((item) => item.severity === 'warning').length;
   const score = Math.max(0, 100 - errorCount * 20 - warningCount * 5);
+  const isValid = errorCount === 0;
 
   return {
-    ok: errorCount === 0,
+    ok: isValid,
+    valid: isValid,
     score,
     issues,
     summary: {

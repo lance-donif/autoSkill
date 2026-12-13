@@ -7,7 +7,16 @@ import * as designEngine from '../../skills/autoskill/app/autoskill/design/index
 import * as inventoryDedup from '../../skills/autoskill/app/autoskill/inventory/deduplicate.mjs';
 import * as regression from '../../skills/autoskill/app/autoskill/regression/index.mjs';
 
-describe('Layer 2 PBT — Boundary, Coverage Matrix, Regression Priority, and Route Normalization Invariants', () => {
+function reverseRecordKeys(obj) {
+  const out = {};
+  for (const key of Object.keys(obj).reverse()) {
+    const val = obj[key];
+    out[key] = val && typeof val === 'object' && !Array.isArray(val) ? reverseRecordKeys(val) : val;
+  }
+  return out;
+}
+
+describe('Layer 2 PBT — Boundary, Design Determinism, Pairwise Coverage, Coverage Matrix, and Regression Invariants', () => {
   propTest(
     'integer boundary generator always rejects min-1/max+1 and accepts min/max without fabricating unknown bounds',
     property(
@@ -30,6 +39,113 @@ describe('Layer 2 PBT — Boundary, Coverage Matrix, Regression Priority, and Ro
         assert.equal(byValue.get(maxVal + 1)?.expect_outcome, 'reject');
       },
     ).withOptions({ maxRuns: 80 }),
+  );
+
+  propTest(
+    'deterministic scenario generator is idempotent, order-independent, isomorphic across wrapped constraints, and incremental on existingCases',
+    property(
+      gen.int({ min: 0, max: 200 }),
+      gen.int({ min: 5, max: 300 }),
+      gen.int({ min: 2, max: 20 }),
+      gen.constantFrom(true, false),
+      (minNum, spanNum, maxLen, isRequired) => {
+        const maxNum = minNum + spanNum;
+        const rawControls = [
+          {
+            feature_id: 'PBT.FORM_NUM',
+            label: '库存值',
+            tag: 'input',
+            role: 'spinbutton',
+            input_type: 'number',
+            constraints: { min: minNum, max: maxNum, step: 1, required: isRequired, source: 'dom' },
+          },
+          {
+            feature_id: 'PBT.FORM_TEXT',
+            label: '标题文本',
+            tag: 'input',
+            role: 'textbox',
+            input_type: 'text',
+            constraints: { minlength: 1, maxlength: maxLen, required: isRequired, source: 'dom' },
+          },
+        ];
+
+        const wrappedPermuted = [
+          reverseRecordKeys({
+            ...rawControls[1],
+            constraints: {
+              minlength: { value: 1, source: 'dom' },
+              maxlength: { value: maxLen, source: 'dom' },
+              required: { value: isRequired, source: 'dom' },
+              accept: { value: 'unknown', source: 'dom' },
+              options: { value: 'unknown', source: 'dom' },
+            },
+          }),
+          reverseRecordKeys({
+            ...rawControls[0],
+            constraints: {
+              min: { value: minNum, source: 'dom' },
+              max: { value: maxNum, source: 'dom' },
+              step: { value: 1, source: 'dom' },
+              required: { value: isRequired, source: 'dom' },
+              accept: { value: 'unknown', source: 'dom' },
+              options: { value: 'unknown', source: 'dom' },
+            },
+          }),
+        ];
+
+        const first = designEngine.generateDeterministicScenarios(rawControls);
+        const second = designEngine.generateDeterministicScenarios(wrappedPermuted);
+
+        assert.equal(first.summary_hash, second.summary_hash);
+        assert.deepEqual(first.scenarios.map((s) => s.scenario_id), second.scenarios.map((s) => s.scenario_id));
+        assert.equal(first.validation.ok, first.validation.valid);
+        assert.equal(first.validation.ok, true);
+
+        const incremental = designEngine.generateDeterministicScenarios(rawControls, { existingCases: first.scenarios });
+        assert.equal(incremental.scenarios.length, 0);
+        assert.equal(incremental.matched_existing.length, first.scenarios.length);
+      },
+    ).withOptions({ maxRuns: 60 }),
+  );
+
+  propTest(
+    'pairwise generator covers 100% of 2-way pairs, never drops criticalRules, and stays invariant to parameter order',
+    property(
+      gen.array(gen.int({ min: 2, max: 4 }), { minLength: 2, maxLength: 5 }),
+      gen.int({ min: 0, max: 10 }),
+      (arities, seedOffset) => {
+        const parameters = arities.map((count, idx) => ({
+          name: `p_${idx + 1}`,
+          values: Array.from({ length: count }, (_, v) => `v${idx + 1}_${v}`),
+        }));
+        const criticalCombo = {};
+        for (let i = 0; i < parameters.length; i += 1) {
+          const vals = parameters[i].values;
+          criticalCombo[parameters[i].name] = vals[(seedOffset + i) % vals.length];
+        }
+        const criticalRules = [{ id: 'CRIT_HIGH_RISK', when: criticalCombo, priority: 'P0' }];
+
+        const forward = designEngine.generatePairwiseScenarios({
+          feature_id: 'PBT.PAIRWISE',
+          parameters,
+          criticalRules,
+        });
+        const reversed = designEngine.generatePairwiseScenarios({
+          feature_id: 'PBT.PAIRWISE',
+          parameters: [...parameters].reverse(),
+          criticalRules,
+        });
+
+        assert.equal(forward.verification.ok, true);
+        assert.equal(forward.covered_pairs, forward.total_pairs);
+        assert.deepEqual(forward.scenarios, reversed.scenarios);
+
+        const hasCritical = forward.combinations.some((row) => (
+          parameters.every((p) => row[p.name] === criticalCombo[p.name])
+        ));
+        assert.equal(hasCritical, true, 'criticalRule combination must always be retained');
+      },
+    ).withOptions({ maxRuns: 60 }),
   );
 
   propTest(

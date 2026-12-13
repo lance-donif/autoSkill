@@ -177,13 +177,13 @@ async function observeTabs(rec, settle = 0) {
   const ids = rec.tab_map;
   const base = projects.config(rec.project_id).base_url;
   const change = {
-    opened: tabs.filter((t) => opened.includes(t.tabId)).map((t) => ({ id: ids[t.tabId], url: relative(Tabs.destination(t.url || ''), base) })),
+    opened: tabs.filter((t) => opened.includes(t.tabId)).map((t) => ({ id: ids[t.tabId], url: relative(Tabs.destination(browserConfig.fromBrowserLoopbackUrl(t.url || '')), base) })),
     closed: closed.map((t) => ids[t]),
     active: ids[active],
   };
   rec.live_tabs = live;
   rec.active_tab = active;
-  rec.tab_info = tabs.map((t) => ({ id: ids[t.tabId], active: t.tabId === active, url: t.url ?? '', title: t.title ?? '' }));
+  rec.tab_info = tabs.map((t) => ({ id: ids[t.tabId], active: t.tabId === active, url: browserConfig.fromBrowserLoopbackUrl(t.url ?? ''), title: t.title ?? '' }));
   if (active !== oldActive) {
     rec.context = [];
     rec.refs = {};
@@ -226,7 +226,8 @@ function pageState() {
   let info = {};
   const raw = agent.call(sessionName(), ['eval', '--stdin'], { stdinText: PAGE_STATE_JS, check: false, timeout: 15 })?.result;
   try { info = typeof raw === 'string' ? JSON.parse(raw) : {}; } catch { info = {}; }
-  const url = info.url || agent.call(sessionName(), ['get', 'url'], { check: false, timeout: 15 })?.url || '';
+  const rawUrl = info.url || agent.call(sessionName(), ['get', 'url'], { check: false, timeout: 15 })?.url || '';
+  const url = browserConfig.fromBrowserLoopbackUrl(rawUrl);
   return { url, state: /^https?:\/\//i.test(url) ? (info.state ?? '') : '', password: Boolean(info.password) };
 }
 
@@ -721,9 +722,9 @@ export class PageProbe {
 
   url() {
     if (this.useAsync && typeof agent.callAsync === 'function') {
-      return agent.callAsync(this._session(), ['get', 'url'], { timeout: 10 }).then((o) => o?.url ?? '');
+      return agent.callAsync(this._session(), ['get', 'url'], { timeout: 10 }).then((o) => browserConfig.fromBrowserLoopbackUrl(o?.url ?? ''));
     }
-    return agent.call(this._session(), ['get', 'url'])?.url ?? '';
+    return browserConfig.fromBrowserLoopbackUrl(agent.call(this._session(), ['get', 'url'])?.url ?? '');
   }
 
   title() {
@@ -740,14 +741,102 @@ function fitWindow() {
   catch { /* Small viewport is non-fatal. */ }
 }
 
-function elementPng(locator, rec = null) {
+const AUTO_CAPTCHA_JS = `(() => {
+  const kw = /captcha|验证码|code|verify|kaptcha|checkcode|vcode|yzm|authcode|imgcode/i;
+  const esc = (s) => (window.CSS && CSS.escape) ? CSS.escape(s) : String(s).replace(/([^a-zA-Z0-9_-])/g, '\\\\$1');
+  const cssPath = (el) => {
+    if (!el || el.nodeType !== 1) return '';
+    if (el.id && document.querySelectorAll('#' + esc(el.id)).length === 1) return '#' + esc(el.id);
+    const tid = el.getAttribute('data-testid');
+    if (tid && document.querySelectorAll('[data-testid="' + esc(tid) + '"]').length === 1) return '[data-testid="' + tid.replace(/"/g, '\\"') + '"]';
+    const parts = [];
+    let cur = el;
+    while (cur && cur.nodeType === 1 && cur !== document.body && parts.length < 6) {
+      if (cur.id && document.querySelectorAll('#' + esc(cur.id)).length === 1) { parts.unshift('#' + esc(cur.id)); break; }
+      const tag = cur.tagName.toLowerCase();
+      let idx = 1;
+      let sib = cur.previousElementSibling;
+      while (sib) { if (sib.tagName === cur.tagName) idx += 1; sib = sib.previousElementSibling; }
+      parts.unshift(tag + ':nth-of-type(' + idx + ')');
+      cur = cur.parentElement;
+    }
+    const sel = parts.join(' > ');
+    try { return (sel && document.querySelector(sel) === el) ? sel : ''; } catch (_e) { return ''; }
+  };
+  const isVis = (el, minW, minH, maxW, maxH) => {
+    const r = el.getBoundingClientRect();
+    if (!r || r.width < minW || r.height < minH || r.width > maxW || r.height > maxH) return false;
+    const st = window.getComputedStyle(el);
+    if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) return false;
+    if (el.tagName === 'IMG' && (!el.complete || (el.naturalWidth === 0 && r.width === 0))) return false;
+    return true;
+  };
+  let captchaInput = null;
+  for (const inp of document.querySelectorAll('input')) {
+    const t = (inp.type || 'text').toLowerCase();
+    if (['hidden', 'submit', 'button', 'checkbox', 'radio', 'password', 'file'].includes(t)) continue;
+    if (!isVis(inp, 30, 14, 600, 120)) continue;
+    const labelText = inp.id ? ((document.querySelector('label[for="' + esc(inp.id) + '"]') || {}).textContent || '') : '';
+    const text = [inp.placeholder, inp.name, inp.id, inp.className, inp.getAttribute('aria-label'), inp.getAttribute('data-testid'), labelText].join(' ');
+    if (kw.test(text)) { captchaInput = inp; break; }
+  }
+  const nearSet = new Set();
+  if (captchaInput) {
+    let box = captchaInput.parentElement;
+    for (let depth = 0; box && depth < 4; depth += 1, box = box.parentElement) {
+      for (const el of box.querySelectorAll('img, canvas')) nearSet.add(el);
+      if (nearSet.size > 0) break;
+    }
+  }
+  let best = null;
+  let bestScore = 0;
+  for (const el of document.querySelectorAll('img, canvas')) {
+    if (!isVis(el, 20, 12, 600, 250)) continue;
+    const r = el.getBoundingClientRect();
+    const src = el.tagName === 'IMG' ? (el.getAttribute('src') || '') : '';
+    const hay = [el.alt, el.title, el.className, el.id, el.getAttribute('name'), el.getAttribute('aria-label'), el.getAttribute('data-testid'), src].join(' ');
+    let score = (kw.test(hay) ? 100 : 0) + (nearSet.has(el) ? 80 : 0) + (el.tagName === 'CANVAS' ? 40 : 0);
+    if (el.tagName === 'IMG' && (src.startsWith('data:image/') || src.startsWith('blob:'))) score += 35;
+    const ratio = r.width / Math.max(1, r.height);
+    if (ratio >= 1.2 && ratio <= 6.0 && r.width <= 320 && r.height <= 120) score += 20;
+    if (score > bestScore) { bestScore = score; best = el; }
+  }
+  return JSON.stringify({
+    imageSelector: best && bestScore >= 35 ? cssPath(best) : '',
+    inputSelector: captchaInput ? cssPath(captchaInput) : '',
+  });
+})()`;
+
+function discoverCaptchaSelectors() {
+  const raw = agent.call(sessionName(), ['eval', '--stdin'], { stdinText: AUTO_CAPTCHA_JS, check: false, timeout: 10 })?.result;
+  if (typeof raw !== 'string' || !raw) return { imageSelector: '', inputSelector: '' };
+  try {
+    const parsed = JSON.parse(raw);
+    return {
+      imageSelector: String(parsed?.imageSelector || ''),
+      inputSelector: String(parsed?.inputSelector || ''),
+    };
+  } catch {
+    return { imageSelector: '', inputSelector: '' };
+  }
+}
+
+async function elementPng(locator, rec = null) {
   if (rec?.context?.length) return AttachedPage.open(sessionName(), rec, (attached) => attached.image(locator));
   const script = `(() => { const el = (${DOM_JS})().find(${JSON.stringify(locator)})[${locator.nth ?? 0}];`
-    + "const c = document.createElement('canvas'); c.width = el.naturalWidth || el.width; c.height = el.naturalHeight || el.height;"
+    + "if (!el) return ''; if (el.tagName === 'CANVAS') return el.toDataURL('image/png');"
+    + "const r = el.getBoundingClientRect(); const w = el.naturalWidth || el.width || Math.round(r.width); const h = el.naturalHeight || el.height || Math.round(r.height);"
+    + "const c = document.createElement('canvas'); c.width = w; c.height = h;"
     + "c.getContext('2d').drawImage(el, 0, 0, c.width, c.height); return c.toDataURL('image/png'); })()";
   const result = agent.call(sessionName(), ['eval', '--stdin'], { stdinText: script, check: false })?.result;
-  if (typeof result === 'string' && result.startsWith('data:image/png;base64,')) return Buffer.from(result.split(',', 2)[1], 'base64');
-  throw new RecordError('读不到验证码图片的像素（目标不是图片或画布，或图片来自其他站点）；这一次请用户手动输入验证码');
+  if (typeof result === 'string' && result.startsWith('data:image/png;base64,')) {
+    return Buffer.from(result.split(',', 2)[1], 'base64');
+  }
+  try {
+    return await AttachedPage.open(sessionName(), rec, (attached) => attached.image(locator));
+  } catch {
+    throw new RecordError('读不到验证码图片的像素（目标不是图片或画布，或图片来自其他站点）；这一次请用户手动输入验证码');
+  }
 }
 
 export function launchBrowserArgs(config, stateFile, approvedEntry = null, browser = null) {
@@ -900,7 +989,7 @@ async function snapshotPlan(planMod = null) {
     const plan = planMod ?? await import('../plan.mjs');
     const sheet = plan.show({ recording: true });
     const out = {};
-    for (const key of ['task_id', 'draft_task_id', 'design_version', 'excel', 'project', 'cases']) {
+    for (const key of ['task_id', 'draft_task_id', 'design_version', 'design_hash', 'excel', 'project', 'cases']) {
       if (Object.hasOwn(sheet, key)) out[key] = sheet[key];
     }
     return out;
@@ -936,11 +1025,8 @@ export function checkPageScope(rec, url) {
 function checkDirectNavigation(rec, url) {
   const entry = rec.approved_entry;
   if (!entry) return;
-  const targetNorm = normUrl(url);
-  if (targetNorm === normUrl(entry)) return;
-  const visited = new Set((rec.visited_urls ?? []).map((item) => normUrl(item)));
-  if (ir.origin_of(url) === ir.origin_of(entry) && visited.has(targetNorm)) return;
-  throw new RecordError('不能直接导航到未授权的子页。请从当前页面实际出现的站内链接或控件继续，或返回本次会话已访问过的候选页');
+  if (ir.origin_of(url) === ir.origin_of(entry)) return;
+  throw new RecordError('不能直接导航到未授权站点的页面。请在项目允许的站点范围内继续操作');
 }
 
 function recordCandidateHub(rec, curUrl, items) {
@@ -999,13 +1085,48 @@ function after(rec, result, { url = null } = {}) {
   return result;
 }
 
+async function handlePreviousRecordingOnStart(projectId, { planCase, asLogin, isExplore }, notes) {
+  const previous = current(false);
+  if (!previous) return;
+  if (['running', 'verified', 'interrupted'].includes(previous.setup_status)) {
+    throw new RecordError('上次录制尚未就绪。请先用 record status 核对前置回执和现场，避免重复操作');
+  }
+  const hasLivePage = /^https?:\/\//i.test(pageState().url);
+  const prevUnbound = !previous.as_login && !(previous.plan_case_id || previous.planned_case);
+  const canAutoTransition = prevUnbound && previous.project_id === projectId && Boolean(planCase || asLogin || isExplore);
+  if (hasLivePage && !canAutoTransition) {
+    throw new RecordError(
+      '已有进行中的录制；运行 autoskill browser snapshot 接续当前浏览器，完成后运行 record stop（或运行 record cancel 放弃当前录制）',
+    );
+  }
+  let evidence = null;
+  try {
+    evidence = await capture.stop(previous.network_capture);
+  } finally {
+    if (hasLivePage) agent.call(sessionName(), ['close'], { check: false, timeout: 30 });
+  }
+  previous.network_evidence = evidence;
+  if (canAutoTransition) {
+    capture.discard(previous.network_capture, recordingDir());
+    unlinkIfPresent(recFile());
+    notes.push(`已自动关闭上一轮未绑定的探索会话（共 ${previous.steps.length} 步）并切换至当前录制`);
+    return;
+  }
+  const retained = retainRecording(previous);
+  unlinkIfPresent(recFile());
+  notes.push(`上次录制的浏览器已关闭；原 ${previous.steps.length} 步和网络来源已保留：${retained}`);
+}
+
 export async function start(projectId, {
-  login = true, asLogin = false, url = null, reuse = null, planCase = null,
-  explicitHeaded = false, planMod = null, runnerMod = null,
+  login = true, asLogin = false, explore = false, mode = null, url = null, reuse = null, planCase = null,
+  explicitHeaded = false, planMod = null, planExecMod = null, runnerMod = null,
 } = {}) {
   const started = performance.now();
+  const isExplore = Boolean(explore || mode === 'explore');
   const planAtStart = await snapshotPlan(planMod);
   let plannedRow = null;
+  let boundDesignHash = null;
+  let boundRowHash = null;
   if (planCase) {
     if (!planAtStart || planAtStart.project !== projectId) {
       throw new RecordError('当前会话没有该项目的用例草稿，请保留 plan write 所用的 --session');
@@ -1014,38 +1135,33 @@ export async function start(projectId, {
     if (!plannedRow) {
       throw new RecordError(`用例草稿中没有编号 ${planCase}；可用编号：${planAtStart.cases.map((row) => row.id).join(', ')}`);
     }
+    const planExec = planExecMod ?? await import('../plan-execution.mjs');
+    boundRowHash = typeof planExec._design_hash === 'function'
+      ? planExec._design_hash(plannedRow)
+      : executionInputs.contentHash(plannedRow);
+    boundDesignHash = planAtStart.design_hash || boundRowHash;
   }
   const notes = [];
-  const previous = current(false);
-  if (previous) {
-    if (['running', 'verified', 'interrupted'].includes(previous.setup_status)) {
-      throw new RecordError('上次录制尚未就绪。请先用 record status 核对前置回执和现场，避免重复操作');
-    }
-    if (/^https?:\/\//i.test(pageState().url)) {
-      throw new RecordError('已有进行中的录制；运行 autoskill browser snapshot 接续当前浏览器；完成后再运行 record stop');
-    }
-    previous.network_evidence = await capture.stop(previous.network_capture);
-    const retained = retainRecording(previous);
-    unlinkIfPresent(recFile());
-    notes.push(`上次录制的浏览器已关闭；原 ${previous.steps.length} 步和网络来源已保留：${retained}`);
-  }
+  await handlePreviousRecordingOnStart(projectId, { planCase, asLogin, isExplore }, notes);
 
   const info = projects.get(projectId);
   const config = projects.config(projectId);
   const auth = projects.auth(projectId);
   if (reuse && (url || asLogin)) throw new RecordError('使用 --reuse 时从已有用例开始，不能同时指定 --url 或 --as-login');
+  if (planCase && asLogin) throw new RecordError('录制登录流程（--as-login）时，不能同时指定业务用例编号 --plan');
   const loginCase = auth.ui_case ?? null;
   const [stages, managedLogin] = reuse ? reuseStages(projectId, reuse, loginCase, login) : [[], login && !asLogin ? loginCase : null];
-  const landing = managedLogin && !stages.length && !url && !planCase
+  const landing = managedLogin && !stages.length && !url
     ? projects.getCase(projectId, managedLogin)?.extensions?.login_landing_path : null;
   const startUrl = ir.absolute_url(stages.length ? stages[0].automation.start_url : (url || landing || info.start_url), config.base_url);
   ir.check_origin(startUrl, config.allowed_origins);
   let approvedEntry = null;
   if (planCase) {
-    approvedEntry = ir.absolute_url(info.start_url, config.base_url);
-    if (reuse || asLogin) throw new RecordError('按授权入口录制时，不能同时使用 --reuse 或 --as-login');
-    if (!/^https?:\/\//i.test(approvedEntry) || startUrl.replace(/\/+$/, '') !== approvedEntry.replace(/\/+$/, '')) {
-      throw new RecordError('首测必须从项目登记的用户授权入口开始，不能猜测其他页面地址');
+    const baseEntry = ir.absolute_url(info.start_url, config.base_url);
+    const landingEntry = landing ? ir.absolute_url(landing, config.base_url) : null;
+    approvedEntry = landingEntry || baseEntry;
+    if (!/^https?:\/\//i.test(approvedEntry) || ir.origin_of(startUrl) !== ir.origin_of(approvedEntry)) {
+      throw new RecordError('正式用例录制必须从项目允许的同源站点地址开始');
     }
   }
 
@@ -1076,8 +1192,13 @@ export async function start(projectId, {
     rand: randomBytes(3).toString('hex'), builtins, plan_at_start: planAtStart, headed: headed(),
   };
   if (explicitHeaded) rec.explicit_headed = true;
+  if (isExplore) rec.explore = true;
   if (planCase) {
     rec.planned_case = planCase;
+    rec.plan_case_id = planCase;
+    rec.design_version = planAtStart?.design_version ?? null;
+    rec.design_hash = boundDesignHash;
+    rec.row_design_hash = boundRowHash;
     rec.approved_entry = approvedEntry;
     if (plannedRow) {
       rec.planned_title = String(plannedRow.title || '');
@@ -1106,7 +1227,15 @@ export async function start(projectId, {
   const result = {
     recording: true, project: projectId, url: page.url, title: new PageProbe().title(),
     login: note || (asLogin ? '本次录制的就是登录流程' : '未登录状态'), snapshot: tree,
-    ...(planCase && plannedRow ? { planned_case: { id: plannedRow.id, title: String(plannedRow.title || ''), expected: String(plannedRow.expected || '') } } : {}),
+    ...(planCase && plannedRow ? {
+      planned_case: {
+        id: plannedRow.id,
+        title: String(plannedRow.title || ''),
+        expected: String(plannedRow.expected || ''),
+        design_version: rec.design_version,
+        design_hash: rec.design_hash,
+      },
+    } : {}),
     ...identity(rec), ...setupSummary(rec),
   };
   annotateStartResult(result, page, rec, config, stages, startUrl, asLogin, usedLogin, notes);
@@ -1181,7 +1310,7 @@ async function tabCommand(rec, rest) {
   if (op === 'new' && rest.length <= 2) {
     const config = projects.config(rec.project_id);
     const url = rest.length === 2 ? ir.absolute_url(rest[1], config.base_url) : 'about:blank';
-    if (rec.approved_entry) throw new RecordError('按用例录制时，从页面已出现的链接打开标签页');
+    if (rec.approved_entry && url !== 'about:blank') checkDirectNavigation(rec, url);
     ir.check_origin(url, config.allowed_origins);
     agent.call(sessionName(), ['tab', 'new', 'about:blank']);
     await observeTabs(rec);
@@ -1325,6 +1454,55 @@ async function targetedStep(rec, command, rest, argv) {
   return [step, earlyChange];
 }
 
+async function resolveCaptchaTargets(rec, rest) {
+  if (rest.length > 2) {
+    throw new RecordError('captcha 用法：autoskill browser captcha [图片目标|auto] [输入框目标|auto]');
+  }
+  let imgArg = rest[0] ?? 'auto';
+  let inputArg = rest[1] ?? 'auto';
+  if (rest.length === 1 && String(rest[0]).toLowerCase() !== 'auto') {
+    const probe = await resolveTarget(rec, rest[0], true);
+    if (probe.editable) {
+      imgArg = 'auto';
+      inputArg = rest[0];
+    } else {
+      imgArg = rest[0];
+      inputArg = 'auto';
+    }
+  }
+  const wantAutoImg = String(imgArg).toLowerCase() === 'auto';
+  const wantAutoInput = String(inputArg).toLowerCase() === 'auto';
+  const discovered = wantAutoImg || wantAutoInput ? discoverCaptchaSelectors() : { imageSelector: '', inputSelector: '' };
+  if (wantAutoImg) {
+    if (!discovered.imageSelector) {
+      throw new RecordError('页面上未能自动定位到验证码图片；请先运行 snapshot 确认并显式传入图片 @编号');
+    }
+    imgArg = `css=${discovered.imageSelector}`;
+  }
+  if (wantAutoInput) {
+    if (!discovered.inputSelector) {
+      throw new RecordError('页面上未能自动定位到验证码输入框；请先运行 snapshot 确认并显式传入输入框 @编号');
+    }
+    inputArg = `css=${discovered.inputSelector}`;
+  }
+  const picture = await resolveTarget(rec, imgArg, true);
+  const field = await resolveTarget(rec, inputArg, true);
+  return { picture, field, inputArg };
+}
+
+async function executeCaptchaStep(rec, rest) {
+  const captcha = await import('../captcha.mjs');
+  const { picture, field, inputArg } = await resolveCaptchaTargets(rec, rest);
+  const recognized = await captcha.solve(await elementPng(picture.locators[0], rec));
+  const useScoped = Boolean(rec.context?.length || richTarget(inputArg) || !String(inputArg).startsWith('@'));
+  const earlyChange = useScoped
+    ? await scopedAct(rec, 'fill', field.locators[0], recognized)
+    : await dispatch(rec, ['fill', inputArg, recognized]);
+  const step = { action: 'captcha', locators: field.locators, image: picture.locators };
+  if (rec.context?.length) step.context = structuredClone(rec.context);
+  return [step, earlyChange, recognized];
+}
+
 async function browserAction(rec, command, rest, argv, config) {
   let earlyChange = null;
   let recognized = null;
@@ -1353,16 +1531,7 @@ async function browserAction(rec, command, rest, argv, config) {
     step = { action: 'press', key: rest[0], key_target: 'active' };
     if (observation?.result) step.focus_hint = observation.result;
   } else if (command === 'captcha') {
-    if (rest.length < 2) throw new RecordError('captcha 需要两个目标：验证码图片和输入框，例如 autoskill browser captcha @e4 @e5');
-    const captcha = await import('../captcha.mjs');
-    const picture = await resolveTarget(rec, rest[0], true);
-    const field = await resolveTarget(rec, rest[1], true);
-    recognized = await captcha.solve(await elementPng(picture.locators[0], rec));
-    earlyChange = rec.context?.length || richTarget(rest[1])
-      ? await scopedAct(rec, 'fill', field.locators[0], recognized)
-      : await dispatch(rec, ['fill', rest[1], recognized]);
-    step = { action: 'captcha', locators: field.locators, image: picture.locators };
-    if (rec.context?.length) step.context = structuredClone(rec.context);
+    [step, earlyChange, recognized] = await executeCaptchaStep(rec, rest);
   } else if (command === 'upload') {
     if (rest.length < 2) throw new RecordError('upload 需要目标与文件路径，例如 autoskill browser upload @e4 ./fixture.png');
     const targetArg = rest[0];
@@ -1918,10 +2087,13 @@ export async function evaluateAssertion(rec, kind, tgt, expected, attribute = nu
   }
   if (!Object.hasOwn(ir.ASSERTIONS, kind)) throw new RecordError(`断言类型只能是：${Object.keys(ir.ASSERTIONS).join(' ')}`);
   const [needsTarget, required] = ir.ASSERTIONS[kind];
+  const optionalTargetKinds = new Set(['appears', 'disappears', 'persisted', 'transition', 'task_completed']);
   let [actualTarget, actualExpected] = [tgt, expected];
-  if (!needsTarget && (actualExpected === null || actualExpected === undefined)) [actualExpected, actualTarget] = [actualTarget, null];
+  if (!needsTarget && !optionalTargetKinds.has(kind) && (actualExpected === null || actualExpected === undefined)) {
+    [actualExpected, actualTarget] = [actualTarget, null];
+  }
   const step = { assertion: kind };
-  if (needsTarget) {
+  if (needsTarget || (optionalTargetKinds.has(kind) && actualTarget)) {
     if (!actualTarget) throw new RecordError(`${kind} 断言需要目标，例如 @e5、testid=toast 或 CSS 选择器`);
     const hasNonAscii = [...actualTarget].some((ch) => ch.codePointAt(0) > 127);
     if (!actualTarget.startsWith('@') && !actualTarget.includes('=')
@@ -1958,6 +2130,14 @@ export async function evaluateAssertion(rec, kind, tgt, expected, attribute = nu
     if (variablesTargets && typeof variablesTargets === 'object') step.variables_targets = variablesTargets;
     if (variables && typeof variables === 'object') step.variables = variables;
     if (tolerance !== null && tolerance !== undefined) step.tolerance = tolerance;
+  } else if (kind === 'delta') {
+    if (actualExpected === null || actualExpected === undefined || !/^[+-]?\d+$/.test(String(actualExpected).trim())) {
+      throw new RecordError('delta 断言需要整数变化量，例如 -1 或 +1');
+    }
+    step.expected = Number.parseInt(String(actualExpected).trim(), 10);
+  } else if (['changed', 'persisted', 'appears', 'disappears', 'reply_completed', 'task_completed'].includes(kind)
+    && actualExpected !== null && actualExpected !== undefined) {
+    step.expected = actualExpected;
   } else if (kind === 'checked' && actualExpected !== null && actualExpected !== undefined) {
     step.expected = typeof actualExpected === 'boolean' ? actualExpected : !['false', '0', 'no'].includes(String(actualExpected).toLowerCase());
   }
@@ -2179,6 +2359,16 @@ export function buildPlanCaseDocument(projectId, sheet, row, plan, planExec, roo
   return document;
 }
 
+function rejectPostHocDesignFlag(input) {
+  if (input == null) return;
+  try {
+    assertNoPostHocDesign({ createDesignOnStop: true });
+  } catch {
+    // Emit unified Chinese RecordError containing "禁止" and "--design".
+  }
+  throw new RecordError('禁止在结束录制时通过 --design 事后补写用例设计，请先冻结设计并在 record start --plan <编号> 绑定');
+}
+
 async function planDesign(rec, planCase, { planMod = null, planExecMod = null } = {}) {
   if (!planCase) return null;
   Reflect.deleteProperty(rec, 'test_case_document');
@@ -2191,6 +2381,12 @@ async function planDesign(rec, planCase, { planMod = null, planExecMod = null } 
     if (sheet.project && sheet.project !== rec.project_id) throw new Error('用例设计表属于其他项目，未将其功能描述套用到本次录制');
     const row = sheet.cases.find((item) => item.id === planCase);
     if (!row) throw new Error('设计表中未找到所选用例，录制仍在进行，请检查编号');
+    if (rec.row_design_hash && typeof planExec._design_hash === 'function') {
+      const currentHash = planExec._design_hash(row);
+      if (currentHash !== rec.row_design_hash) {
+        throw new Error('已绑定的用例设计在录制期间发生变更（design_hash 不一致），请重新绑定冻结设计');
+      }
+    }
     rec.test_case_document = buildPlanCaseDocument(rec.project_id, sheet, row, plan, planExec);
     if (Array.isArray(row.covers) && row.covers.length) {
       rec.planned_covers = [...row.covers];
@@ -2202,25 +2398,18 @@ async function planDesign(rec, planCase, { planMod = null, planExecMod = null } 
 }
 
 function requireDesign(rec, title, module, planCase, input) {
-  if (input != null) {
-    try {
-      assertNoPostHocDesign(input);
-    } catch (err) {
-      throw new RecordError(err.message || '禁止在结束录制时通过 --design 补写设计，请先完成用例设计并绑定设计编号');
-    }
-    throw new RecordError('禁止在结束录制时通过 --design 补写设计，请先完成用例设计并绑定设计编号');
-  }
+  rejectPostHocDesignFlag(input);
   if (!planCase) {
-    if (rec.as_login) {
+    if (rec.as_login || rec.explore) {
       rec.test_case_document = {
-        module: module || '登录',
+        module: module || (rec.as_login ? '登录' : '探索'),
         description: title,
-        preconditions: '访客未登录目标系统',
-        steps: ['输入登录凭据并完成登录进入系统首页'],
-        expected: '登录成功并进入已登录页面',
+        preconditions: rec.as_login ? '访客未登录目标系统' : '页面可正常访问',
+        steps: [rec.as_login ? '输入登录凭据并完成登录进入系统首页' : '在授权范围内完成页面探索检查'],
+        expected: rec.as_login ? '登录成功并进入已登录页面' : '页面状态与探索预期一致',
       };
     } else {
-      throw new RecordError('正式业务录制必须先完成用例设计并绑定已存在的设计编号（record start --plan <编号>），禁止跳过设计直接录制');
+      throw new RecordError('正式业务录制必须先完成用例设计并在 record start --plan <编号> 绑定已冻结的设计，禁止跳过设计直接录制');
     }
   }
   const doc = rec.test_case_document;
@@ -2232,7 +2421,33 @@ function requireDesign(rec, title, module, planCase, input) {
   const [actions] = compiler.splitSteps(compactReplaySteps(rec));
   const automation = { start_url: rec.start_url, actions };
   if (technicalSteps({ extensions: { automation } }, steps)) throw new RecordError('请用业务语言描述操作步骤');
-  if (!planCase) doc.source = { kind: 'login_precondition', design_sha256: executionInputs.contentHash(doc) };
+  if (!planCase) doc.source = { kind: rec.as_login ? 'login_precondition' : 'exploration', design_sha256: executionInputs.contentHash(doc) };
+}
+
+function buildCandidateQueueOptions(rec, replayHeaded, effectivePlanCase, planFolderPath, runner, plan) {
+  const isHeaded = replayHeaded !== null && replayHeaded !== undefined
+    ? Boolean(replayHeaded)
+    : (rec.headed ?? headed());
+  return {
+    headed: isHeaded,
+    planCase: effectivePlanCase,
+    planPath: planFolderPath,
+    sessionId: rec.session_id || taskContext.sessionId(),
+    runner,
+    planMod: plan,
+  };
+}
+
+function resolveStopPlanBinding(rec, planCase) {
+  const prebound = rec.plan_case_id || rec.planned_case || rec.workflow_binding?.plan_case_id || null;
+  if (!rec.as_login && !rec.explore && planCase && !prebound) {
+    throw new RecordError('禁止在录制结束时才首次选择用例编号，请在 record start 时通过 --plan <用例编号> 绑定已冻结的设计');
+  }
+  if (prebound) {
+    if (planCase && planCase !== prebound) throw new RecordError('结束录制时的用例编号与开始录制时不同');
+    return prebound;
+  }
+  return planCase;
 }
 
 export async function stop(title, optionsOrModule = {}, maybeCategory = '', maybePlanCase = null) {
@@ -2245,14 +2460,12 @@ export async function stop(title, optionsOrModule = {}, maybeCategory = '', mayb
   } = opts;
   const started = performance.now();
   const rec = current();
-  let effectivePlanCase = planCase;
-  if (rec.planned_case) {
-    if (effectivePlanCase && effectivePlanCase !== rec.planned_case) throw new RecordError('结束录制时的用例编号与开始录制时不同');
-    effectivePlanCase = rec.planned_case;
-  }
+  rejectPostHocDesignFlag(opts.design);
+  const effectivePlanCase = resolveStopPlanBinding(rec, planCase);
   if (!(title || '').trim()) throw new RecordError('请用 --title 给这条用例起一个说明业务含义的名字');
   if (!rec.steps.length) throw new RecordError('还没有记录任何步骤；先用 autoskill browser 操作页面，或运行 autoskill record cancel 放弃');
-  if (!rec.steps.some(step => step.assertion)) throw new RecordError('请先用 check 核对业务预期，纯导航不能入库。录制仍在进行');
+  const hasAssertion = rec.steps.some((step) => step.assertion || (step.expect && typeof step.expect === 'object'));
+  if (!hasAssertion) throw new RecordError('请先用 check 核对业务预期，纯导航不能入库。录制仍在进行');
   const designNote = await planDesign(rec, effectivePlanCase, { planMod, planExecMod });
   if (designNote) throw new RecordError(designNote);
   requireDesign(rec, title.trim(), module, effectivePlanCase, opts.design);
@@ -2265,9 +2478,11 @@ export async function stop(title, optionsOrModule = {}, maybeCategory = '', mayb
       const current = pageState().url;
       const base = new URL(projects.config(rec.project_id).base_url);
       const landed = URL.canParse(current) ? new URL(current) : null;
-      if (landed?.origin === base.origin && !landed.pathname.startsWith("//") &&
-          landed.pathname !== new URL(rec.start_url, base).pathname) {
-        rec.login_landing_path = landed.pathname;
+      const startObj = new URL(rec.start_url, base);
+      const landedRoute = landed ? `${landed.pathname}${landed.hash}` : '';
+      const startRoute = `${startObj.pathname}${startObj.hash}`;
+      if (landed?.origin === base.origin && !landed.pathname.startsWith('//') && landedRoute !== startRoute) {
+        rec.login_landing_path = landedRoute;
       }
     }
     rec.network_evidence = await capture.stop(rec.network_capture);
@@ -2312,10 +2527,10 @@ export async function stop(title, optionsOrModule = {}, maybeCategory = '', mayb
   unlinkIfPresent(recFile());
   summary.project = rec.project_id;
   summary.network_capture = { ...captures, ...(summary.network_capture ?? {}) };
-  const queued = await candidatePublication.queue(summary.candidate_id, {
-    headed: replayHeaded !== null && replayHeaded !== undefined ? Boolean(replayHeaded) : (rec.headed ?? headed()),
-    runner, planMod: plan,
-  });
+  const queued = await candidatePublication.queue(
+    summary.candidate_id,
+    buildCandidateQueueOptions(rec, replayHeaded, effectivePlanCase, planFolderPath, runner, plan),
+  );
   Object.assign(summary, queued);
   if (planFolderPath !== null && !(summary.run_ids?.length)) summary.plan.sync = plan.sync({ quiet: true, folder: planFolderPath });
   runtimeLog.info('recorder', 'record.stop', {

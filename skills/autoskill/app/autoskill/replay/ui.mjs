@@ -1,4 +1,4 @@
-// Engine-independent UI replay: one step loop, async drivers.
+// Engine-independent UI replay: one step loop, async drivers, and Shopify action-expectation contract.
 import { existsSync, mkdirSync } from 'node:fs';
 import { basename, join, parse as parsePath, resolve } from 'node:path';
 import { headed } from '../browser-config.mjs';
@@ -6,12 +6,33 @@ import * as executionInputs from '../execution-inputs.mjs';
 import * as inPageAsserter from '../in-page-asserter.mjs';
 import { scrubText } from '../runtime-log.mjs';
 import * as secrets from '../secrets.mjs';
+import {
+  ACTION_FAILURE_CATEGORIES,
+  ASSERTION,
+  captureBeforeAction,
+  createContractTracker,
+  evaluateStandaloneContractAssertion,
+  LOCATOR,
+  StepError,
+  summarizeFlowEvidence,
+  TARGET_AMBIGUOUS,
+  TARGET_NOT_ACTIONABLE,
+  TARGET_OCCLUDED,
+  TIMEOUT,
+  verifyPostActionAndBuildEvidence,
+} from './action-contract.mjs';
 import { replayTurn, testReply, turnStates } from './ai-turn.mjs';
 import * as ir from './ir.mjs';
 
-export const LOCATOR = 'locator_not_found';
-export const ASSERTION = 'assertion_failed';
-export const TIMEOUT = 'timeout';
+export {
+  ASSERTION,
+  LOCATOR,
+  StepError,
+  TARGET_AMBIGUOUS,
+  TARGET_NOT_ACTIONABLE,
+  TARGET_OCCLUDED,
+  TIMEOUT,
+};
 export const BLOCKED_ORIGIN = 'unauthorized_origin';
 export const ENVIRONMENT = 'environment';
 export const SECRET = 'missing_secret';
@@ -23,15 +44,7 @@ export const PRIMARY_GRACE = 1.5;
 export const WATCH_PAUSE = 0.3;
 
 function sleepMs(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-export class StepError extends Error {
-  constructor(category, message) {
-    super(message);
-    this.name = 'StepError';
-    this.category = category;
-  }
+  return new Promise((resolveFn) => setTimeout(resolveFn, ms));
 }
 
 export function _require_resolved(value) {
@@ -70,7 +83,33 @@ export function _recorded_field(candidates) {
   return [{ ...label, conflict_role: role.role }, guarded];
 }
 
-export async function chooseLocator(driver, step, timeout, need = true) {
+async function matchCandidatePool(driver, pool, candidates, forAction) {
+  let ambiguousMatch = null;
+  let lastError = null;
+  for (let index = 0; index < pool.length; index += 1) {
+    const locator = pool[index];
+    try {
+      const count = await driver.count(locator);
+      if (count > (locator.nth ?? 0)) {
+        const hasNth = Object.hasOwn(locator, 'nth') && locator.nth !== undefined && locator.nth !== null;
+        if (forAction && candidates.length > 1 && !hasNth && count > 1 && typeof driver.visibleCount === 'function') {
+          if ((await driver.visibleCount(locator)) >= 2) {
+            if (!ambiguousMatch) ambiguousMatch = [locator, index];
+            continue;
+          }
+        }
+        return { matched: [locator, index], ambiguousMatch: null, lastError: null };
+      }
+    } catch (error) {
+      if (!(error instanceof StepError)) throw error;
+      if (error.category === TARGET_AMBIGUOUS && candidates.length === 1) throw error;
+      lastError = error;
+    }
+  }
+  return { matched: null, ambiguousMatch, lastError };
+}
+
+export async function chooseLocator(driver, step, timeout, need = true, { forAction = false } = {}) {
   let candidates = _require_resolved(ir.expand(ir.locators(step)));
   if (Object.hasOwn(step, 'context')) {
     const expandedContext = _require_resolved(ir.expand(step.context));
@@ -97,18 +136,15 @@ export async function chooseLocator(driver, step, timeout, need = true) {
       }
     }
     const pool = need && elapsed < PRIMARY_GRACE ? candidates.slice(0, 1) : candidates;
-    for (let index = 0; index < pool.length; index += 1) {
-      const locator = pool[index];
-      try {
-        if ((await driver.count(locator)) > (locator.nth ?? 0)) {
-          return [locator, index];
-        }
-      } catch (error) {
-        if (!need || !(error instanceof StepError)) throw error;
-        lastError = error;
-      }
+    const scan = await matchCandidatePool(driver, pool, candidates, forAction);
+    if (scan.matched) return scan.matched;
+    if (scan.ambiguousMatch && pool.length === candidates.length) return scan.ambiguousMatch;
+    if (scan.lastError) {
+      if (!need) throw scan.lastError;
+      lastError = scan.lastError;
     }
     if (!need || elapsed >= timeout) {
+      if (scan.ambiguousMatch) return scan.ambiguousMatch;
       if (need) {
         if (lastError) throw lastError;
         throw new StepError(LOCATOR, `页面上找不到：${candidates.map((c) => ir.describe_locator(c)).join(' / ')}`);
@@ -125,7 +161,7 @@ const SHORTHAND_ROLES = new Set([
 
 export function parseTargetLocator(spec, context = null) {
   if (spec && typeof spec === 'object' && !Array.isArray(spec)) {
-    const loc = { ...spec };
+    const loc = ir.parse_target_locator(spec);
     if (Array.isArray(context) && context.length && !loc.context) loc.context = context;
     return loc;
   }
@@ -199,6 +235,83 @@ function sameFocusHint(actual, expected) {
   return actual.every((item, idx) => item === expected[idx]);
 }
 
+async function evaluateTableSum(driver, step, locator, count, stepContext) {
+  const rowValues = [];
+  for (let idx = 0; idx < count; idx += 1) {
+    rowValues.push(await readNumericText(driver, { ...locator, nth: idx }));
+  }
+  const summaryLocator = parseTargetLocator(ir.expand(step.summary_target), stepContext);
+  if ((await driver.count(summaryLocator)) <= (summaryLocator.nth ?? 0)) {
+    return [false, `未找到汇总元素：${ir.describe_locator(summaryLocator)}`];
+  }
+  const summaryValue = await readNumericText(driver, summaryLocator);
+  const rawPagination = step.pagination && typeof step.pagination === 'object' ? ir.expand(step.pagination) : {};
+  let has_next_page = Boolean(rawPagination.has_next_page);
+  if (rawPagination.next_page_target) {
+    const nextLoc = parseTargetLocator(rawPagination.next_page_target, stepContext);
+    if ((await driver.count(nextLoc)) > (nextLoc.nth ?? 0)) {
+      const vis = await driver.read(nextLoc, 'visible');
+      const en = await driver.read(nextLoc, 'enabled');
+      const ariaDis = await driver.read(nextLoc, 'attribute', 'aria-disabled');
+      const cls = await driver.read(nextLoc, 'attribute', 'class');
+      has_next_page = vis !== false
+        && en !== false
+        && String(ariaDis ?? '').toLowerCase() !== 'true'
+        && !(typeof cls === 'string' && /\bdisabled\b/i.test(cls));
+    }
+  }
+  let declared_total = Number(rawPagination.declared_total || 0);
+  if (rawPagination.total_count_target) {
+    const totalLoc = parseTargetLocator(rawPagination.total_count_target, stepContext);
+    if ((await driver.count(totalLoc)) > (totalLoc.nth ?? 0)) {
+      const parsedTotal = inPageAsserter.parseDeclaredTotal(await driver.read(totalLoc, 'text'));
+      if (parsedTotal !== null) declared_total = parsedTotal;
+    }
+  }
+  const res = inPageAsserter.evaluateTableSumEquals({
+    rowValues,
+    summaryValue,
+    separators: await inPageAsserter.pageNumberSeparators(driver, parseTargetLocator('css=html', stepContext)),
+    valueKind: step.value_kind || 'currency',
+    tolerance: step.tolerance ?? null,
+    pagination: {
+      ...rawPagination,
+      has_next_page,
+      declared_total,
+      current_row_count: count,
+    },
+  });
+  return [res.passed, res.actual, res.skipped ? res.skipped_reason : null];
+}
+
+async function evaluateFormula(driver, step, locator, stepContext) {
+  const actualValue = await readNumericText(driver, locator);
+  const resolvedVars = {};
+  for (const [k, v] of Object.entries(ir.expand(step.variables ?? {}))) {
+    resolvedVars[k] = v;
+  }
+  for (const [varName, targetSpec] of Object.entries(ir.expand(step.variables_targets ?? {}))) {
+    const varLoc = parseTargetLocator(targetSpec, stepContext);
+    if ((await driver.count(varLoc)) <= (varLoc.nth ?? 0)) {
+      return [false, `未找到公式变量 ${varName} 元素：${ir.describe_locator(varLoc)}`];
+    }
+    resolvedVars[varName] = await readNumericText(driver, varLoc);
+  }
+  try {
+    const res = inPageAsserter.evaluatePrdFormula({
+      expression: String(ir.expand(step.expression)),
+      variables: resolvedVars,
+      actualValue,
+      separators: await inPageAsserter.pageNumberSeparators(driver, parseTargetLocator('css=html', stepContext)),
+      valueKind: step.value_kind || 'currency',
+      tolerance: step.tolerance ?? null,
+    });
+    return [res.passed, res.actual];
+  } catch (err) {
+    return [false, `公式计算失败：${err?.message || 'Error'}`];
+  }
+}
+
 export async function evaluate(driver, step, locator) {
   const op = step.assertion;
   const expected = ir.expand(step.expected);
@@ -219,89 +332,24 @@ export async function evaluate(driver, step, locator) {
     return [_same(expected, t), t];
   }
   const count = await driver.count(locator);
-  if (op === 'count') return [count === expected, count];
+  if (op === 'count') {
+    if (expected && typeof expected === 'object') {
+      const eqOk = !Number.isInteger(expected.eq) || count === expected.eq;
+      const minOk = !Number.isInteger(expected.min) || count >= expected.min;
+      const maxOk = !Number.isInteger(expected.max) || count <= expected.max;
+      return [eqOk && minOk && maxOk, count];
+    }
+    return [count === expected, count];
+  }
   if (op === 'min_count') return [count >= expected, count];
   const stepContext = locator?.context ?? (step.context ? ir.expand(step.context) : null);
-  if (op === 'table_sum_equals') {
-    const rowValues = [];
-    for (let idx = 0; idx < count; idx += 1) {
-      rowValues.push(await readNumericText(driver, { ...locator, nth: idx }));
-    }
-    const summaryLocator = parseTargetLocator(ir.expand(step.summary_target), stepContext);
-    if ((await driver.count(summaryLocator)) <= (summaryLocator.nth ?? 0)) {
-      return [false, `未找到汇总元素：${ir.describe_locator(summaryLocator)}`];
-    }
-    const summaryValue = await readNumericText(driver, summaryLocator);
-    const rawPagination = step.pagination && typeof step.pagination === 'object' ? ir.expand(step.pagination) : {};
-    let has_next_page = Boolean(rawPagination.has_next_page);
-    if (rawPagination.next_page_target) {
-      const nextLoc = parseTargetLocator(rawPagination.next_page_target, stepContext);
-      if ((await driver.count(nextLoc)) > (nextLoc.nth ?? 0)) {
-        const vis = await driver.read(nextLoc, 'visible');
-        const en = await driver.read(nextLoc, 'enabled');
-        const ariaDis = await driver.read(nextLoc, 'attribute', 'aria-disabled');
-        const cls = await driver.read(nextLoc, 'attribute', 'class');
-        has_next_page = vis !== false
-          && en !== false
-          && String(ariaDis ?? '').toLowerCase() !== 'true'
-          && !(typeof cls === 'string' && /\bdisabled\b/i.test(cls));
-      }
-    }
-    let declared_total = Number(rawPagination.declared_total || 0);
-    if (rawPagination.total_count_target) {
-      const totalLoc = parseTargetLocator(rawPagination.total_count_target, stepContext);
-      if ((await driver.count(totalLoc)) > (totalLoc.nth ?? 0)) {
-        const parsedTotal = inPageAsserter.parseDeclaredTotal(await driver.read(totalLoc, 'text'));
-        if (parsedTotal !== null) declared_total = parsedTotal;
-      }
-    }
-    const res = inPageAsserter.evaluateTableSumEquals({
-      rowValues,
-      summaryValue,
-      separators: await inPageAsserter.pageNumberSeparators(driver, parseTargetLocator('css=html', stepContext)),
-      valueKind: step.value_kind || 'currency',
-      tolerance: step.tolerance ?? null,
-      pagination: {
-        ...rawPagination,
-        has_next_page,
-        declared_total,
-        current_row_count: count,
-      },
-    });
-    return [res.passed, res.actual, res.skipped ? res.skipped_reason : null];
-  }
+  if (op === 'table_sum_equals') return evaluateTableSum(driver, step, locator, count, stepContext);
   if (op === 'hidden') {
     const visible = await isLocatorVisible(driver, locator);
     return [!visible, visible ? '可见' : '不可见'];
   }
   if (count <= (locator.nth ?? 0)) return [false, '未找到元素'];
-  if (op === 'formula_equals') {
-    const actualValue = await readNumericText(driver, locator);
-    const resolvedVars = {};
-    for (const [k, v] of Object.entries(ir.expand(step.variables ?? {}))) {
-      resolvedVars[k] = v;
-    }
-    for (const [varName, targetSpec] of Object.entries(ir.expand(step.variables_targets ?? {}))) {
-      const varLoc = parseTargetLocator(targetSpec, stepContext);
-      if ((await driver.count(varLoc)) <= (varLoc.nth ?? 0)) {
-        return [false, `未找到公式变量 ${varName} 元素：${ir.describe_locator(varLoc)}`];
-      }
-      resolvedVars[varName] = await readNumericText(driver, varLoc);
-    }
-    try {
-      const res = inPageAsserter.evaluatePrdFormula({
-        expression: String(ir.expand(step.expression)),
-        variables: resolvedVars,
-        actualValue,
-        separators: await inPageAsserter.pageNumberSeparators(driver, parseTargetLocator('css=html', stepContext)),
-        valueKind: step.value_kind || 'currency',
-        tolerance: step.tolerance ?? null,
-      });
-      return [res.passed, res.actual];
-    } catch (err) {
-      return [false, `公式计算失败：${err?.message || 'Error'}`];
-    }
-  }
+  if (op === 'formula_equals') return evaluateFormula(driver, step, locator, stepContext);
   if (op === 'visible') {
     const visible = Boolean(await driver.read(locator, 'visible'));
     return [visible, visible ? '可见' : '不可见'];
@@ -382,10 +430,20 @@ async function readAssertion(driver, step) {
   }
 }
 
+function stepStableSeconds(step) {
+  if (Number.isFinite(step.stable_for_ms) && step.stable_for_ms > 0) return Number(step.stable_for_ms) / 1000;
+  return Number(step.stable_for_seconds ?? 0);
+}
+
+function stepTimeoutSeconds(step, fallback) {
+  if (Number.isFinite(step.timeout_ms) && step.timeout_ms > 0) return Number(step.timeout_ms) / 1000;
+  return Number(step.timeout_seconds ?? fallback);
+}
+
 async function pollAssertion(driver, step, timeout) {
   const started = performance.now();
-  const stable = Number(step.stable_for_seconds ?? 0);
-  const budget = Math.max(Number(step.timeout_seconds ?? timeout), stable);
+  const stable = stepStableSeconds(step);
+  const budget = Math.max(stepTimeoutSeconds(step, timeout), stable);
   const source = step.transition_from;
   let phase = source ? 'transition_from' : 'postcondition';
   let since = null;
@@ -452,7 +510,10 @@ async function pollAssertion(driver, step, timeout) {
   return row;
 }
 
-export async function check(driver, step, timeout) {
+export async function check(driver, step, timeout, tracker = null) {
+  if (Object.hasOwn(ir.CONTRACT_ASSERTIONS, step.assertion)) {
+    return evaluateStandaloneContractAssertion(driver, step, tracker, timeout, () => checkCancel(driver));
+  }
   const name = step.name || ir.describe(step);
   const result = await pollAssertion(driver, _prepare_assertion(step), timeout);
   return { name, ...result, oracle: step.oracle ?? { source: 'explicit' } };
@@ -483,7 +544,7 @@ async function settleFocus(driver, hint, timeout) {
 export async function perform(driver, step, baseUrl, allowed, timeout, rebase = null) {
   checkCancel(driver);
   const op = step.action;
-  const stepTimeout = Number(step.timeout_seconds ?? timeout);
+  const stepTimeout = stepTimeoutSeconds(step, timeout);
   if (op.startsWith('tab_')) {
     const tabStep = { ...step };
     if (op === 'tab_new') {
@@ -526,15 +587,16 @@ export async function perform(driver, step, baseUrl, allowed, timeout, rebase = 
     return false;
   }
   const actionDeadline = performance.now() + stepTimeout * 1000;
+  const isWaitOp = op === 'wait_visible' || op === 'wait_hidden';
   const need = op !== 'wait_hidden';
-  let [locator, fallback] = await chooseLocator(driver, step, stepTimeout, need);
+  let [locator, fallback] = await chooseLocator(driver, step, stepTimeout, need, { forAction: !isWaitOp });
   if (op === 'press') {
     if (locator === null && step.key_target === 'active' && step.focus_hint) {
       await settleFocus(driver, step.focus_hint, stepTimeout);
     }
     await driver.press(locator, step.key);
   } else if (op === 'fill' || op === 'type' || op === 'select') {
-    await driver.act(locator, op, secrets.resolve(_require_resolved(ir.expand(step.value))));
+    await driver.act(locator, op, secrets.resolve(_require_resolved(ir.expand(step.value))), actionDeadline);
   } else if (op === 'upload') {
     const rawFiles = Array.isArray(step.files) ? step.files : [step.files];
     const resolvedFiles = rawFiles.map((item) => {
@@ -548,7 +610,7 @@ export async function perform(driver, step, baseUrl, allowed, timeout, rebase = 
       }
       return abs;
     });
-    await driver.act(locator, 'upload', resolvedFiles);
+    await driver.act(locator, 'upload', resolvedFiles, actionDeadline);
   } else if (op === 'captcha') {
     const captcha = await import('../captcha.mjs');
     const [picture] = await chooseLocator(
@@ -558,8 +620,8 @@ export async function perform(driver, step, baseUrl, allowed, timeout, rebase = 
     );
     const imgBytes = await driver.image(picture);
     const code = await captcha.solve(imgBytes);
-    await driver.act(locator, 'fill', code);
-  } else if (op === 'wait_visible' || op === 'wait_hidden') {
+    await driver.act(locator, 'fill', code, actionDeadline);
+  } else if (isWaitOp) {
     const wanted = op === 'wait_visible';
     const deadline = performance.now() + stepTimeout * 1000;
     while (true) {
@@ -736,7 +798,7 @@ async function enterProjectEntry(driver, entry, config, steps, timeout) {
       steps.push(row);
       let locator;
       try {
-        [locator] = await chooseLocator(driver, { locators: candidates }, entryTimeout, true);
+        [locator] = await chooseLocator(driver, { locators: candidates }, entryTimeout, true, { forAction: true });
       } catch (error) {
         row.status = 'failed';
         row.ms = Math.round(performance.now() - clock);
@@ -807,7 +869,6 @@ async function readStockNumber(driver, candidates, timeout) {
   return [parsed, rawText, fb];
 }
 
-// Execute same-page auto-publish and auto-restock fallback actions when product readiness is enabled.
 async function applyEnsureReady(driver, ensureReady, { baseUrl, allowed, timeout, rebase, outcome }) {
   const healing = [];
   if (ensureReady.status_target) {
@@ -962,6 +1023,7 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
   const rebase = config._environment?.recorded_base_url || null;
   const steps = [];
   const assertions = [];
+  const actionEvidenceList = [];
   const outcome = { status: 'Blocked', actual: '', reason: '', category: '', fallbacks: 0, screenshots: [] };
   const started = performance.now();
   let acted = false;
@@ -982,6 +1044,7 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
     acted = true;
 
     turnStates.delete(driver.page ?? driver);
+    const tracker = createContractTracker(driver, automation);
     const actionList = automation.actions ?? [];
     for (let actionIdx = 0; actionIdx < actionList.length; actionIdx += 1) {
       const step = actionList[actionIdx];
@@ -991,7 +1054,7 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
       const clock = performance.now();
       try {
         if (Object.hasOwn(step, 'assertion')) {
-          const result = await check(driver, step, timeout);
+          const result = await check(driver, step, timeout, tracker);
           assertions.push(result);
           await failureEvidence(driver, result, evidenceDir, screenshotName, assertions.length, outcome);
           outcome.fallbacks += result.fallback ? 1 : 0;
@@ -1003,6 +1066,7 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
           }
           continue;
         }
+        const beforeSnap = await captureBeforeAction(driver, step, tracker);
         const scope = typeof driver.actionScope === 'function' ? driver.actionScope(step) : null;
 
         try {
@@ -1026,6 +1090,23 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
           await driver.syncTabs(change, Number(config.page_load_seconds ?? 90));
         }
         ir.check_origin(await driver.url(), allowed);
+        const evidence = await verifyPostActionAndBuildEvidence(
+          driver,
+          step,
+          actionIdx,
+          beforeSnap,
+          tracker,
+          timeout,
+          () => checkCancel(driver),
+          clock,
+        );
+        row.before = evidence.before;
+        row.after = evidence.after;
+        row.verified = evidence.verified;
+        row.duration_ms = evidence.duration_ms;
+        row.network_receipt = evidence.network_receipt;
+        if (evidence.expect_result) row.expect_result = evidence.expect_result;
+        actionEvidenceList.push(evidence);
         row.status = 'done';
       } finally {
         if (step.action === 'wait_ai_idle' && driver.lastWait) row.wait = driver.lastWait;
@@ -1037,7 +1118,7 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
     }
 
     for (const step of automation.assertions ?? []) {
-      const result = await check(driver, step, timeout);
+      const result = await check(driver, step, timeout, tracker);
       outcome.fallbacks += result.fallback ? 1 : 0;
       assertions.push(result);
       await failureEvidence(driver, result, evidenceDir, screenshotName, assertions.length, outcome);
@@ -1067,9 +1148,10 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
         if (healed.length) outcome.healing_actions = healed;
       }
       const done = steps.filter((r) => !r.check).length;
+      const totalChecked = assertions.length + actionEvidenceList.filter((e) => e.expect_kind).length;
       outcome.status = 'Pass';
-      outcome.actual = assertions.length
-        ? `${done} 个步骤完成，${assertions.length} 条断言通过`
+      outcome.actual = totalChecked
+        ? `${done} 个步骤完成，${totalChecked} 条断言通过`
         : `${done} 个步骤完成`;
     }
   } catch (error) {
@@ -1088,10 +1170,16 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
       outcome.status = 'Cancelled';
       outcome.reason = message;
       outcome.category = category;
-    } else if (acted && (category === LOCATOR || category === TIMEOUT || category === ENVIRONMENT)) {
-      assertions.push({ name: '全部动作可以完成', passed: false, expected: true, actual: message });
+    } else if (acted && ACTION_FAILURE_CATEGORIES.has(category)) {
+      assertions.push({
+        name: category === ASSERTION ? '动作预期契约验证' : '全部动作可以完成',
+        passed: false,
+        expected: true,
+        actual: message,
+        oracle: { source: 'explicit' },
+      });
       outcome.status = 'Fail';
-      outcome.actual = '动作未能完成';
+      outcome.actual = category === ASSERTION ? '动作预期契约未通过' : '动作未能完成';
       outcome.reason = message;
       outcome.category = category;
     } else {
@@ -1105,9 +1193,12 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
     await takeScreenshot(driver, evidenceDir, screenshotName, outcome);
   }
   const definition = automation && typeof automation === 'object' ? automation : {};
+  const hasInlineExpect = (definition.actions ?? []).some((s) => s && typeof s === 'object' && s.expect && typeof s.expect === 'object');
   const declared = (definition.actions ?? []).some((s) => s && typeof s === 'object' && Object.hasOwn(s, 'assertion'))
-    || Boolean((definition.assertions ?? []).length);
-  const independent = assertions.some((a) => !a.skipped && Object.hasOwn(a, 'oracle') && a.oracle?.source !== 'observation');
+    || Boolean((definition.assertions ?? []).length)
+    || hasInlineExpect;
+  const independent = assertions.some((a) => !a.skipped && Object.hasOwn(a, 'oracle') && a.oracle?.source !== 'observation')
+    || (hasInlineExpect && actionEvidenceList.some((e) => e.expect_kind));
   const verified = (declared && independent) || (!declared && Boolean(steps.length) && steps.every((s) => s.status === 'done'));
   outcome.verification = verified ? 'verified' : 'unverified';
   outcome.business_status = verified && (outcome.status === 'Pass' || outcome.status === 'Fail')
@@ -1116,6 +1207,15 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
   outcome.target_started = steps.some((step) => !step.entry);
   outcome.steps = steps;
   outcome.assertions = assertions;
+  outcome.action_evidence = actionEvidenceList;
+  const evidenceSummary = summarizeFlowEvidence(definition, actionEvidenceList, assertions, outcome.status);
+  outcome.actions_total = evidenceSummary.actions_total;
+  outcome.actions_verified = evidenceSummary.actions_verified;
+  outcome.assertions_total = evidenceSummary.assertions_total;
+  outcome.assertions_passed = evidenceSummary.assertions_passed;
+  outcome.cold_replay = !keepPage;
+  outcome.evidence_complete = evidenceSummary.evidence_complete;
+  outcome.summary = evidenceSummary;
   outcome.duration_ms = Math.round(performance.now() - started);
   return outcome;
 }
@@ -1148,6 +1248,13 @@ export async function runCase(driver, caseObj, config, evidenceDir, screenshotNa
       business_status: 'Unverified',
       steps: [],
       assertions: [],
+      action_evidence: [],
+      actions_total: 0,
+      actions_verified: 0,
+      assertions_total: 0,
+      assertions_passed: 0,
+      cold_replay: !keepPage,
+      evidence_complete: false,
       screenshots: [],
       fallbacks: 0,
       duration_ms: 0,
@@ -1166,6 +1273,7 @@ export async function runCase(driver, caseObj, config, evidenceDir, screenshotNa
   ];
   return {
     ...outcome,
+    cold_replay: !keepPage,
     ...(mergedHealing.length ? { healing_actions: mergedHealing } : {}),
     setup_cases: receipts,
     steps: [...setupSteps, ...outcome.steps.map((item) => ({ ...item, index: item.index + setupSteps.length }))],

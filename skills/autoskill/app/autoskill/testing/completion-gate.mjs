@@ -1,4 +1,4 @@
-// Task completion gate blocking COMPLETED when coverage, verification, defect, or permission rules are unmet.
+// Task completion gate blocking COMPLETED when coverage, verification, version lineage, defect, or permission rules are unmet.
 import { isRecord } from '../files.mjs';
 import { hasValidAssertions } from './design-gate.mjs';
 
@@ -14,35 +14,42 @@ function normStatus(value) {
 function itemId(item, fallbackPrefix, index) {
   if (typeof item === 'string') return item.trim();
   if (isRecord(item)) {
-    return String(item.id ?? item.case_id ?? item.feature_id ?? item.name ?? `${fallbackPrefix}-${index + 1}`).trim();
+    return String(
+      item.id ?? item.case_id ?? item.feature_id ?? item.name ?? `${fallbackPrefix}-${index + 1}`,
+    ).trim();
   }
   return `${fallbackPrefix}-${index + 1}`;
+}
+
+function isFeatureCovered(feat) {
+  const status = normStatus(feat.status);
+  return (
+    feat.verified === true
+    || feat.tested === true
+    || PASS_STATUSES.has(status)
+    || BLOCKED_STATUSES.has(status)
+    || feat.out_of_scope === true
+  );
 }
 
 function collectUntestedFeatures(discoveredFeatures, mandatoryBoundaries, coverage) {
   const untested = [];
   for (let i = 0; i < discoveredFeatures.length; i += 1) {
     const feat = discoveredFeatures[i];
-    if (isRecord(feat)) {
-      const status = normStatus(feat.status);
-      const covered = feat.verified === true || feat.tested === true || PASS_STATUSES.has(status) || BLOCKED_STATUSES.has(status) || feat.out_of_scope === true;
-      if (!covered) untested.push(itemId(feat, 'feature', i));
+    if (isRecord(feat) && !isFeatureCovered(feat)) {
+      untested.push(itemId(feat, 'feature', i));
     }
   }
   for (let i = 0; i < mandatoryBoundaries.length; i += 1) {
     const boundary = mandatoryBoundaries[i];
-    if (isRecord(boundary)) {
-      const status = normStatus(boundary.status);
-      const covered = boundary.verified === true || boundary.tested === true || PASS_STATUSES.has(status) || BLOCKED_STATUSES.has(status);
-      if (!covered) untested.push(itemId(boundary, 'boundary', i));
+    if (isRecord(boundary) && !isFeatureCovered(boundary)) {
+      untested.push(itemId(boundary, 'boundary', i));
     }
   }
   if (isRecord(coverage)) {
-    if (Array.isArray(coverage.uncovered_scenarios)) {
-      for (const sc of coverage.uncovered_scenarios) {
-        const id = String(sc ?? '').trim();
-        if (id && !untested.includes(id)) untested.push(id);
-      }
+    for (const sc of Array.isArray(coverage.uncovered_scenarios) ? coverage.uncovered_scenarios : []) {
+      const id = String(sc ?? '').trim();
+      if (id && !untested.includes(id)) untested.push(id);
     }
     if (coverage.passed === false && untested.length === 0) {
       untested.push('coverage_gap');
@@ -77,12 +84,49 @@ function isExplicitlyFailedOrUnresolved(c) {
 }
 
 function hasReplayVerification(c) {
-  return c.replay_verified === true || c.evidence_valid === true || c.verified === true;
+  return (
+    c.replay_verified === true
+    || c.cold_replay === true
+    || c.evidence_valid === true
+    || c.verified === true
+  );
 }
 
-function inspectCases(cases, publishedSet) {
+function isStaleDesignEvidence(c, cid, { currentDesignVersion, currentDesignHash, caseLineage }) {
+  const evVersion =
+    c.evidence_design_version
+    ?? c.verified_design_version
+    ?? c.result_design_version
+    ?? c.design_version
+    ?? null;
+  const evHash = String(
+    c.evidence_design_hash
+      ?? c.verified_design_hash
+      ?? c.result_design_hash
+      ?? c.design_hash
+      ?? '',
+  ).trim();
+  const evCaseHash = String(c.evidence_case_hash ?? c.verified_case_hash ?? '').trim();
+  const lineage = isRecord(caseLineage) ? caseLineage[cid] : null;
+
+  if (lineage) {
+    if (evVersion !== null && Number(evVersion) < Number(lineage.design_version)) return true;
+    if (evCaseHash && lineage.case_hash && evCaseHash !== lineage.case_hash) return true;
+    return false;
+  }
+  if (evVersion !== null && currentDesignVersion !== null && currentDesignVersion !== undefined) {
+    if (Number(evVersion) < Number(currentDesignVersion) && c.design_unchanged !== true) return true;
+  }
+  if (evHash && currentDesignHash && evHash !== String(currentDesignHash).trim() && c.design_unchanged !== true) {
+    return true;
+  }
+  return false;
+}
+
+function inspectCases(cases, publishedSet, versionContext) {
   const assertionless = [];
   const unverified = [];
+  const staleVersion = [];
   const publishedFailed = [];
   const unmarkedFailed = [];
   const unmarkedPermission = [];
@@ -106,10 +150,54 @@ function inspectCases(cases, publishedSet) {
     if (isExecutedCase(c)) {
       if (!hasValidAssertions(c)) assertionless.push(cid);
       if (!hasReplayVerification(c)) unverified.push(cid);
+      if (isStaleDesignEvidence(c, cid, versionContext)) staleVersion.push(cid);
     }
   }
 
-  return { assertionless, unverified, publishedFailed, unmarkedFailed, unmarkedPermission };
+  return { assertionless, unverified, staleVersion, publishedFailed, unmarkedFailed, unmarkedPermission };
+}
+
+function buildBlockers(untestedFeatures, caseAudit, unmarkedPermission) {
+  const specs = [
+    [
+      untestedFeatures,
+      'UNTESTED_FEATURES_OR_BOUNDARIES',
+      'Known discovered features or mandatory boundaries remain untested/unverified',
+    ],
+    [caseAudit.assertionless, 'EXECUTED_CASES_MISSING_ASSERTIONS', 'Executed cases lack valid assertions'],
+    [
+      caseAudit.unverified,
+      'EXECUTED_CASES_MISSING_REPLAY_VERIFICATION',
+      'Executed cases lack replay verification',
+    ],
+    [
+      caseAudit.staleVersion,
+      'STALE_DESIGN_VERSION_EVIDENCE',
+      'Cases verified on an older design_version cannot satisfy upgraded design without re-verification',
+    ],
+    [
+      caseAudit.publishedFailed,
+      'FAILED_CASES_IN_PUBLISHED_LIBRARY',
+      'Failing cases must never be published to the case library',
+    ],
+    [
+      caseAudit.unmarkedFailed,
+      'UNMARKED_FAILED_CASES',
+      'Failing cases must be explicitly marked failed or unresolved',
+    ],
+    [
+      unmarkedPermission,
+      'UNMARKED_PERMISSION_BLOCKERS',
+      'Insufficient-permission items must be explicitly marked blocked',
+    ],
+  ];
+  return specs
+    .filter(([items]) => items.length > 0)
+    .map(([items, code, prefix]) => ({
+      code,
+      message: `${prefix}: ${items.join(', ')}`,
+      items,
+    }));
 }
 
 export function evaluateCompletionGate({
@@ -117,81 +205,51 @@ export function evaluateCompletionGate({
   mandatoryBoundaries = [],
   coverage = null,
   cases = [],
+  executions = [],
   publishedCaseIds = [],
   permissionItems = [],
+  currentDesignVersion = null,
+  currentDesignHash = null,
+  caseLineage = null,
 } = {}) {
   const publishedSet = new Set(
-    (Array.isArray(publishedCaseIds) ? publishedCaseIds : []).map((id) => String(id ?? '').trim()).filter(Boolean),
+    (Array.isArray(publishedCaseIds) ? publishedCaseIds : [])
+      .map((id) => String(id ?? '').trim())
+      .filter(Boolean),
   );
   const untestedFeatures = collectUntestedFeatures(
     Array.isArray(discoveredFeatures) ? discoveredFeatures : [],
     Array.isArray(mandatoryBoundaries) ? mandatoryBoundaries : [],
     coverage,
   );
-  const caseAudit = inspectCases(Array.isArray(cases) ? cases : [], publishedSet);
+  const effectiveCases = Array.isArray(cases) && cases.length > 0 ? cases : (Array.isArray(executions) ? executions : []);
+  const caseAudit = inspectCases(effectiveCases, publishedSet, {
+    currentDesignVersion,
+    currentDesignHash,
+    caseLineage,
+  });
 
   const unmarkedPermission = [...caseAudit.unmarkedPermission];
-  for (let i = 0; i < (Array.isArray(permissionItems) ? permissionItems.length : 0); i += 1) {
-    const item = permissionItems[i];
-    if (!isRecord(item)) continue;
-    if (!BLOCKED_STATUSES.has(normStatus(item.status))) {
+  const permList = Array.isArray(permissionItems) ? permissionItems : [];
+  for (let i = 0; i < permList.length; i += 1) {
+    const item = permList[i];
+    if (isRecord(item) && !BLOCKED_STATUSES.has(normStatus(item.status))) {
       unmarkedPermission.push(itemId(item, 'permission', i));
     }
   }
 
-  const blockers = [];
-  if (untestedFeatures.length > 0) {
-    blockers.push({
-      code: 'UNTESTED_FEATURES_OR_BOUNDARIES',
-      message: `Known discovered features or mandatory boundaries remain untested/unverified: ${untestedFeatures.join(', ')}`,
-      items: untestedFeatures,
-    });
-  }
-  if (caseAudit.assertionless.length > 0) {
-    blockers.push({
-      code: 'EXECUTED_CASES_MISSING_ASSERTIONS',
-      message: `Executed cases lack valid assertions: ${caseAudit.assertionless.join(', ')}`,
-      items: caseAudit.assertionless,
-    });
-  }
-  if (caseAudit.unverified.length > 0) {
-    blockers.push({
-      code: 'EXECUTED_CASES_MISSING_REPLAY_VERIFICATION',
-      message: `Executed cases lack replay verification: ${caseAudit.unverified.join(', ')}`,
-      items: caseAudit.unverified,
-    });
-  }
-  if (caseAudit.publishedFailed.length > 0) {
-    blockers.push({
-      code: 'FAILED_CASES_IN_PUBLISHED_LIBRARY',
-      message: `Failing cases must never be published to the case library: ${caseAudit.publishedFailed.join(', ')}`,
-      items: caseAudit.publishedFailed,
-    });
-  }
-  if (caseAudit.unmarkedFailed.length > 0) {
-    blockers.push({
-      code: 'UNMARKED_FAILED_CASES',
-      message: `Failing cases must be explicitly marked failed or unresolved: ${caseAudit.unmarkedFailed.join(', ')}`,
-      items: caseAudit.unmarkedFailed,
-    });
-  }
-  if (unmarkedPermission.length > 0) {
-    blockers.push({
-      code: 'UNMARKED_PERMISSION_BLOCKERS',
-      message: `Insufficient-permission items must be explicitly marked blocked: ${unmarkedPermission.join(', ')}`,
-      items: unmarkedPermission,
-    });
-  }
-
+  const blockers = buildBlockers(untestedFeatures, caseAudit, unmarkedPermission);
   const canComplete = blockers.length === 0;
   return {
     can_complete: canComplete,
     allowed: canComplete,
     blockers,
+    blocker_codes: blockers.map((b) => b.code),
     summary: {
       untested_features: untestedFeatures,
       assertionless_cases: caseAudit.assertionless,
       unverified_cases: caseAudit.unverified,
+      stale_version_cases: caseAudit.staleVersion,
       published_failed_cases: caseAudit.publishedFailed,
       unmarked_failed_cases: caseAudit.unmarkedFailed,
       unmarked_permission_items: unmarkedPermission,

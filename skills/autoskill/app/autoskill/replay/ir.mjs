@@ -4,6 +4,31 @@ import { isIP } from 'node:net';
 
 export const LOCATOR_KINDS = ['testid', 'role', 'label', 'placeholder', 'text', 'css', 'xpath'];
 
+export const CONTRACT_ASSERTION_KINDS = [
+  'appears',
+  'disappears',
+  'changed',
+  'transition',
+  'persisted',
+  'count',
+  'delta',
+  'response',
+  'task_completed',
+  'reply_completed',
+];
+
+export const CONTRACT_ASSERTIONS = {
+  appears: [false, []],
+  disappears: [false, []],
+  changed: [true, []],
+  transition: [false, []],
+  persisted: [false, []],
+  delta: [true, []],
+  response: [false, []],
+  task_completed: [false, []],
+  reply_completed: [false, []],
+};
+
 // Each entry is [needs a target, required field names].
 export const ACTIONS = {
   goto: [false, ['url']],
@@ -32,6 +57,7 @@ export const ACTIONS = {
   wait_ai_idle: [false, []],
 };
 export const ASSERTIONS = {
+  ...CONTRACT_ASSERTIONS,
   reply_contains: [false, ['expected']],
   reply_equals: [false, ['expected']],
   reply_json: [false, ['expected']],
@@ -62,6 +88,8 @@ export const ACTION_NAMES = {
   frame_enter: '进入 iframe', frame_exit: '离开 iframe', ai_begin: '记录本轮起点', wait_ai_idle: '等待 AI 回复完成',
 };
 export const ASSERTION_NAMES = {
+  appears: '新出现', disappears: '消失', changed: '发生变化', transition: '状态跃迁', persisted: '刷新后仍保持',
+  delta: '数量变化为', response: '接口业务响应通过', task_completed: '异步长任务完成', reply_completed: '本轮回复完成',
   reply_contains: '本轮回复包含', reply_equals: '本轮回复等于', reply_json: '本轮 JSON 包含',
   visible: '可见', hidden: '不可见', enabled: '可用', disabled: '禁用', count: '数量为', min_count: '数量至少为', text: '文本为', contains: '文本包含', not_contains: '文本不包含',
   value: '输入值为', checked: '勾选状态为', attribute: '属性', url: '地址为', url_contains: '地址包含', title: '页面标题为',
@@ -73,6 +101,9 @@ const BUILTIN_DYNAMIC_RE = /^(timestamp|timestamp_ms|random(?::(\d+))?|uuid|run_
 // The first N characters of a builtin value: what a page shows when it cuts a generated name short.
 const BUILTIN_HEAD_RE = /^(random|timestamp|timestamp_ms|uuid)_head:(\d+)$/;
 export const VARIABLE = /\{\{([A-Za-z_][A-Za-z0-9_:]*)\}\}/g;
+const SHORTHAND_ROLES = new Set([
+  'heading', 'button', 'link', 'textbox', 'tab', 'dialog', 'checkbox', 'combobox', 'radio', 'menuitem', 'option', 'switch', 'img',
+]);
 
 function createBuiltinVariables(seq = 1, seed = null) {
   const nowMs = Date.now();
@@ -185,19 +216,6 @@ function display(value, nested = false) {
   return String(value);
 }
 
-/**
- * Enter an isolated expansion scope for each parallel run or case before calling set_rand and set_variables,
- * and run the async callback inside it.
- * The scope starts empty and restores the outer scope when nested calls finish; return values or Promises
- * are passed through unchanged. set_variables keeps a reference to non-empty objects, so callers should
- * supply a separate variables map for each parallel run.
- * @example
- * await with_expansion_scope(async () => {
- *   set_rand(caseToken);
- *   set_variables(caseInputs);
- *   return replay(expand(automation));
- * });
- */
 export function with_expansion_scope(callback, options = null) {
   const opts = isObject(options) ? options : {};
   const seq = opts.seq !== undefined && opts.seq !== null ? opts.seq : 1;
@@ -265,7 +283,7 @@ function iterable(value) {
 }
 
 function copyLocator(value) {
-  if (isObject(value)) return { ...value };
+  if (isObject(value)) return normalizeObjectLocator(value);
   // Saved locators are objects. Legacy dict-style conversion also accepts key/value pairs.
   return Object.fromEntries(Array.from(iterable(value), (entry, index) => {
     if (entry == null || ['boolean', 'number'].includes(typeof entry)) {
@@ -278,11 +296,89 @@ function copyLocator(value) {
   }));
 }
 
+function copyLocatorExtras(source, target) {
+  for (const key of ['nth', 'unique', 'anchor', 'xpath_anchor', 'visible', 'fragile', 'conflict_role', 'context']) {
+    if (Object.hasOwn(source, key)) target[key] = source[key];
+  }
+  return target;
+}
+
+function normalizeObjectLocator(obj) {
+  if (Object.hasOwn(obj, 'by')) {
+    const loc = { by: obj.by };
+    if (obj.by === 'role') {
+      loc.role = obj.role ?? obj.value;
+      if (Object.hasOwn(obj, 'name')) loc.name = obj.name;
+    } else if (Object.hasOwn(obj, 'value')) {
+      loc.value = obj.value;
+    }
+    return copyLocatorExtras(obj, loc);
+  }
+  if (isNonemptyString(obj.role)) {
+    const loc = { by: 'role', role: obj.role };
+    if (Object.hasOwn(obj, 'name')) loc.name = obj.name;
+    return copyLocatorExtras(obj, loc);
+  }
+  for (const kind of ['testid', 'label', 'placeholder', 'text', 'css', 'xpath']) {
+    if (Object.hasOwn(obj, kind)) return copyLocatorExtras(obj, { by: kind, value: obj[kind] });
+  }
+  if (Object.hasOwn(obj, 'selector') && typeof obj.selector === 'string') {
+    const sel = obj.selector;
+    const loc = sel.startsWith('xpath=') ? { by: 'xpath', value: sel.slice(6) } : { by: 'css', value: sel };
+    return copyLocatorExtras(obj, loc);
+  }
+  return { ...obj };
+}
+
+function parseRoleExpression(value) {
+  const bracketMatch = /^([a-z0-9_-]+)\[\s*name\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\]]*))\s*\]$/i.exec(value);
+  if (bracketMatch) {
+    const role = bracketMatch[1];
+    const name = bracketMatch[2] ?? bracketMatch[3] ?? bracketMatch[4]?.trim() ?? null;
+    return name ? { by: 'role', role, name } : { by: 'role', role };
+  }
+  const colonIdx = value.indexOf(':');
+  const role = colonIdx === -1 ? value : value.slice(0, colonIdx);
+  const name = colonIdx === -1 ? null : (value.slice(colonIdx + 1) || null);
+  return name !== null ? { by: 'role', role, name } : { by: 'role', role };
+}
+
+export function parse_target_locator(spec) {
+  if (isObject(spec)) return normalizeObjectLocator(spec);
+  if (typeof spec !== 'string') throw new ValueError('target 定位必须是字符串或对象');
+  const raw = strip(spec);
+  if (!raw) throw new ValueError('target 定位不能为空字符串');
+  const eqIdx = raw.indexOf('=');
+  if (eqIdx > 0) {
+    const kind = strip(raw.slice(0, eqIdx));
+    const rawVal = spec.slice(spec.indexOf('=') + 1);
+    const value = kind === 'text' ? rawVal : strip(rawVal);
+    if (['testid', 'text', 'label', 'placeholder', 'xpath', 'css'].includes(kind) && value) {
+      return { by: kind, value };
+    }
+    if (SHORTHAND_ROLES.has(kind) && value) return { by: 'role', role: kind, name: value };
+    if (kind === 'role' && value) return parseRoleExpression(value);
+  }
+  if (raw.startsWith('//') || raw.startsWith('.//')) return { by: 'xpath', value: raw };
+  return { by: 'css', value: raw };
+}
+
+function targetLocatorsFromField(targetValue) {
+  if (Array.isArray(targetValue)) return targetValue.map((item) => parse_target_locator(item));
+  return [parse_target_locator(targetValue)];
+}
+
 export function locators(step) {
   const found = Array.from(iterable(get(step, 'locators', [])), copyLocator);
+  if (isObject(step) && Object.hasOwn(step, 'target') && step.target !== null && step.target !== undefined) {
+    found.push(...targetLocatorsFromField(step.target));
+  }
   if (Object.hasOwn(step, 'selector')) {
     const selector = step.selector;
     found.push(startsWith(selector, 'xpath=') ? { by: 'xpath', value: selector.slice(6) } : { by: 'css', value: selector });
+  }
+  if (!found.length && isObject(step) && isNonemptyString(step.by)) {
+    found.push(normalizeObjectLocator(step));
   }
   if (Object.hasOwn(step, 'placeholder')) found.push({ by: 'placeholder', value: step.placeholder });
   if (Object.hasOwn(step, 'role')) found.push({ by: 'role', role: step.role, name: get(step, 'name') });
@@ -300,54 +396,65 @@ export function describe_locator(locator) {
   return `${display(get(LOCATOR_LABELS, kind, kind))} ${display(get(locator, 'value'))}${suffix}`;
 }
 
+function describeActionStep(step, where) {
+  const op = step.action;
+  const text = get(ACTION_NAMES, op, op);
+  if (startsWith(op, 'tab_')) {
+    const active = get(get(step, 'tabs', {}), 'active', '');
+    return strip(`${text} ${display(get(step, 'tab', active))}`);
+  }
+  if (op === 'goto') return `${text} ${display(get(step, 'url'))}`;
+  if (op === 'upload') {
+    const files = Array.isArray(step.files) ? step.files.join('、') : display(get(step, 'files'));
+    return `在 ${where} ${text}「${files}」`;
+  }
+  if (op === 'dialog') {
+    const act = step.response === 'dismiss' ? '取消' : '确认';
+    const extra = step.prompt_text ? `并输入「${display(step.prompt_text)}」` : '';
+    return `${text}（${act}${extra}）`;
+  }
+  if (op === 'frame_enter') return where ? `进入 iframe：${where}` : '进入 iframe';
+  if (op === 'frame_exit') return step.to === 'parent' ? '离开当前 iframe（返回上级）' : '离开 iframe（返回主页面）';
+  if (op === 'wait_ai_idle') return describeWaitAiIdle(step, where, text);
+  if (['fill', 'type', 'select'].includes(op)) return `在 ${where} ${text}「${display(get(step, 'value'))}」`;
+  if (op === 'press') {
+    const focus = where || (step.key_target === 'active' ? '当前焦点' : '');
+    return `${text} ${display(get(step, 'key'))}` + (focus ? `（${focus}）` : '');
+  }
+  return strip(`${text} ${where}`);
+}
+
+function describeWaitAiIdle(step, where, text) {
+  const hasObs = Object.hasOwn(step, 'observed_seconds') && step.observed_seconds !== undefined;
+  const hasTimeout = Object.hasOwn(step, 'timeout_seconds') && step.timeout_seconds !== undefined;
+  let detail = '';
+  if (hasObs && hasTimeout) detail = `（录制耗时 ${step.observed_seconds} 秒，超时 ${step.timeout_seconds} 秒）`;
+  else if (hasTimeout) detail = `（最多 ${step.timeout_seconds} 秒）`;
+  else if (hasObs) detail = `（录制耗时 ${step.observed_seconds} 秒）`;
+  return where ? `${where} ${text}${detail}` : `${text}${detail}`;
+}
+
 export function describe(step) {
   const [target] = locators(step);
   const where = target ? describe_locator(target) : '';
-  if (Object.hasOwn(step, 'action')) {
-    const op = step.action;
-    const text = get(ACTION_NAMES, op, op);
-    if (startsWith(op, 'tab_')) {
-      const active = get(get(step, 'tabs', {}), 'active', '');
-      return strip(`${text} ${display(get(step, 'tab', active))}`);
-    }
-    if (op === 'goto') return `${text} ${display(get(step, 'url'))}`;
-    if (op === 'upload') {
-      const files = Array.isArray(step.files) ? step.files.join('、') : display(get(step, 'files'));
-      return `在 ${where} ${text}「${files}」`;
-    }
-    if (op === 'dialog') {
-      const act = step.response === 'dismiss' ? '取消' : '确认';
-      const extra = step.prompt_text ? `并输入「${display(step.prompt_text)}」` : '';
-      return `${text}（${act}${extra}）`;
-    }
-    if (op === 'frame_enter') return where ? `进入 iframe：${where}` : '进入 iframe';
-    if (op === 'frame_exit') return step.to === 'parent' ? '离开当前 iframe（返回上级）' : '离开 iframe（返回主页面）';
-    if (op === 'wait_ai_idle') {
-      const hasObs = Object.hasOwn(step, 'observed_seconds') && step.observed_seconds !== undefined;
-      const hasTimeout = Object.hasOwn(step, 'timeout_seconds') && step.timeout_seconds !== undefined;
-      let detail = '';
-      if (hasObs && hasTimeout) detail = `（录制耗时 ${step.observed_seconds} 秒，超时 ${step.timeout_seconds} 秒）`;
-      else if (hasTimeout) detail = `（最多 ${step.timeout_seconds} 秒）`;
-      else if (hasObs) detail = `（录制耗时 ${step.observed_seconds} 秒）`;
-      return where ? `${where} ${text}${detail}` : `${text}${detail}`;
-    }
-    if (['fill', 'type', 'select'].includes(op)) return `在 ${where} ${text}「${display(get(step, 'value'))}」`;
-    if (op === 'press') {
-      const focus = where || (step.key_target === 'active' ? '当前焦点' : '');
-      return `${text} ${display(get(step, 'key'))}` + (focus ? `（${focus}）` : '');
-    }
-    return strip(`${text} ${where}`);
-  }
+  if (Object.hasOwn(step, 'action')) return describeActionStep(step, where);
   const op = get(step, 'assertion');
   const text = display(get(ASSERTION_NAMES, op, op));
-  if (['visible', 'hidden', 'enabled', 'disabled'].includes(op)) return `${where} ${text}`;
+  if (['visible', 'hidden', 'enabled', 'disabled', 'appears', 'disappears'].includes(op)) {
+    const label = where || display(get(step, 'text', get(step, 'expected', '')));
+    return strip(`${label} ${text}`);
+  }
+  if (op === 'transition' || op === 'response' || op === 'task_completed' || op === 'reply_completed') {
+    return where ? `${where} ${text}` : text;
+  }
   if (op === 'checked') return `${where} ${truthy(get(step, 'expected', true)) ? '已勾选' : '未勾选'}`;
   if (op === 'table_sum_equals') return `${where} ${text} ${display(get(step, 'summary_target'))}`;
   if (op === 'formula_equals') return `${where} ${text}「${display(get(step, 'expression'))}」`;
-  const expected = display(get(step, 'expected'));
+  if (op === 'delta') return `${where} ${text}「${display(get(step, 'expected', get(step, 'delta')))}」`;
+  const expected = display(get(step, 'expected', get(step, 'to', '')));
   if (['url', 'url_contains', 'title'].includes(op)) return `${text}「${expected}」`;
   if (op === 'attribute') return `${where} 的属性 ${display(get(step, 'attribute'))} 为「${expected}」`;
-  return `${where} ${text}「${expected}」`;
+  return strip(`${where} ${text}${expected !== 'None' && expected !== '' ? `「${expected}」` : ''}`);
 }
 
 function checkFieldIdentity(locator, where) {
@@ -456,7 +563,6 @@ function checkWaitAiIdle(step, where) {
       throw new ValueError(`${where}：wait_ai_idle 的 quiet_ms 必须在 200 到 30000 之间`);
     }
   }
-
 }
 
 function checkCaptcha(step, context, where) {
@@ -466,6 +572,66 @@ function checkCaptcha(step, context, where) {
   }
   for (const locator of step.image) _check_locator(locator, where + ' 验证码图片');
   checkContext(get(step, 'image_context', context), where + ' 验证码图片');
+}
+
+function isValidCountExpected(expected) {
+  const dynamic = typeof expected === 'string' && /^\$\{ENV:[A-Za-z_][A-Za-z0-9_]*\}$/.test(expected);
+  if (isIndex(expected) || dynamic) return true;
+  if (!isObject(expected)) return false;
+  const keys = ['eq', 'min', 'max'].filter((k) => Object.hasOwn(expected, k) && expected[k] !== undefined && expected[k] !== null);
+  return keys.length > 0 && keys.every((k) => isIndex(expected[k]));
+}
+
+function checkContractAssertionFields(spec, op, target, where) {
+  if ((op === 'appears' || op === 'disappears') && target.length === 0 && !isNonemptyString(spec.text) && !isNonemptyString(spec.expected)) {
+    throw new ValueError(`${where}（${op}）需要 target/locators 或 text`);
+  }
+  if (op === 'transition') {
+    if (!isObject(spec.before) && !isObject(spec.after)) {
+      throw new ValueError(`${where}（transition）需要 before 或 after 状态定义`);
+    }
+  }
+  if (op === 'persisted' && target.length === 0 && !isObject(spec.after) && !isNonemptyString(spec.text)) {
+    throw new ValueError(`${where}（persisted）需要 target/locators 或 after 状态`);
+  }
+  if (op === 'delta') {
+    const rawDelta = Object.hasOwn(spec, 'delta') ? spec.delta : spec.expected;
+    if (!Number.isInteger(rawDelta)) throw new ValueError(`${where}（delta）需要整数变化量 delta 或 expected`);
+  }
+}
+
+function checkActionExpect(expectSpec, where) {
+  if (!isObject(expectSpec)) throw new ValueError(`${where}：expect 必须是结构化对象`);
+  const kind = get(expectSpec, 'kind', get(expectSpec, 'assertion'));
+  if (!isNonemptyString(kind) || !Object.hasOwn(ASSERTIONS, kind)) {
+    throw new ValueError(`${where}：expect.kind 必须是受支持的断言类型（${CONTRACT_ASSERTION_KINDS.join(' / ')}）`);
+  }
+  const expLocators = locators(expectSpec);
+  for (const loc of expLocators) _check_locator(loc, `${where} expect`);
+  if (['changed', 'count', 'delta'].includes(kind) && expLocators.length === 0) {
+    throw new ValueError(`${where}：expect（${kind}）需要 target 或 locators`);
+  }
+  if (kind === 'count') {
+    const countVal = Object.hasOwn(expectSpec, 'expected')
+      ? expectSpec.expected
+      : (Object.hasOwn(expectSpec, 'count') ? expectSpec.count : { eq: expectSpec.eq, min: expectSpec.min, max: expectSpec.max });
+    if (!isValidCountExpected(countVal)) throw new ValueError(`${where}：expect（count）需要非负整数或 { eq, min, max }`);
+  }
+  checkContractAssertionFields(expectSpec, kind, expLocators, `${where} expect`);
+  checkTiming(expectSpec, 'expect', `${where} expect`);
+}
+
+function checkAiAndReplyFields(step, op, where) {
+  if (op === 'ai_begin') {
+    for (const field of ['reply_selector', 'busy_selector', 'done_selector', 'error_selector']) {
+      if (Object.hasOwn(step, field) && !isNonemptyString(step[field])) {
+        throw new ValueError(`${where}：请填写有效的 ${field}`);
+      }
+    }
+  }
+  if (['reply_contains', 'reply_equals', 'reply_json'].includes(op) && !isNonemptyString(step.expected)) {
+    throw new ValueError(`${where}：本轮预期不能为空`);
+  }
 }
 
 function checkStep(step, table, key, where) {
@@ -489,19 +655,21 @@ function checkStep(step, table, key, where) {
   if (step.action === 'dialog') checkDialog(step, where);
   if (step.action === 'frame_enter') checkFrameEnter(step, where);
   if (step.action === 'frame_exit') checkFrameExit(step, where);
-  if (op === 'ai_begin') {
-    for (const field of ['reply_selector','busy_selector','done_selector','error_selector']) {
-      if (Object.hasOwn(step, field) && !isNonemptyString(step[field])) throw new ValueError(where + '：请填写有效的 ' + field);
-    }
-  }
-  if (op.startsWith('reply_') && !isNonemptyString(step.expected)) throw new ValueError(where + '：本轮预期不能为空');
+  checkAiAndReplyFields(step, op, where);
   if (step.action === 'wait_ai_idle') checkWaitAiIdle(step, where);
-  if (op === 'count' || op === 'min_count') {
+  if (op === 'count' && !isValidCountExpected(step.expected)) {
+    throw new ValueError(`${where}：count 断言需要非负整数或 { eq, min, max }`);
+  }
+  if (op === 'min_count') {
     const dynamic = typeof step.expected === 'string' && /^\$\{ENV:[A-Za-z_][A-Za-z0-9_]*\}$/.test(step.expected);
     if (!isIndex(step.expected) && !dynamic) throw new ValueError(`${where}：count 断言需要非负整数`);
   }
+  if (Object.hasOwn(CONTRACT_ASSERTIONS, op)) checkContractAssertionFields(step, op, target, where);
   if (op === 'table_sum_equals') checkTableSumStep(step, where);
   if (op === 'formula_equals') checkFormulaStep(step, where);
+  if (key === 'action' && Object.hasOwn(step, 'expect') && step.expect !== null && step.expect !== undefined) {
+    checkActionExpect(step.expect, where);
+  }
   checkTiming(step, key, where);
   checkTabFields(step, where);
 }
@@ -512,7 +680,7 @@ function checkTargetSpec(spec, where, fieldName) {
     return;
   }
   if (isObject(spec)) {
-    _check_locator(spec, `${where} ${fieldName}`);
+    _check_locator(parse_target_locator(spec), `${where} ${fieldName}`);
     return;
   }
   throw new ValueError(`${where}：${fieldName} 必须是非空选择器字符串或定位对象`);
@@ -548,12 +716,12 @@ function checkFormulaStep(step, where) {
   }
 }
 
-const TIMING_FIELDS = ['timeout_seconds', 'stable_for_seconds'];
+const TIMING_FIELDS = ['timeout_seconds', 'stable_for_seconds', 'timeout_ms', 'stable_for_ms'];
 
 function checkTiming(step, key, where) {
   for (const field of TIMING_FIELDS) {
-    if (Object.hasOwn(step, field) && (!Number.isFinite(step[field]) || step[field] < 0)) {
-      throw new ValueError(`${where}：${field} 必须是有限的非负秒数`);
+    if (Object.hasOwn(step, field) && step[field] !== undefined && (!Number.isFinite(step[field]) || step[field] < 0)) {
+      throw new ValueError(`${where}：${field} 必须是有限的非负数值`);
     }
   }
   if (key !== 'assertion') return;
@@ -569,7 +737,6 @@ function checkTiming(step, key, where) {
 }
 
 function checkDecimalLength(length) {
-  // The baseline decimal conversion uses Python 3.12's default digit limit.
   const limit = 4300;
   if (length > limit) {
     throw new ValueError(`Exceeds the limit (${limit} digits) for integer string conversion: value has ${length} digits; use sys.set_int_max_str_digits() to increase the limit`);
@@ -603,13 +770,9 @@ function checkTabFields(step, where) {
   if (!closed.every(isTabId)) throw new ValueError(`${where}：关闭标签页格式无效`);
 }
 
-export function validate(automation) {
-  if (!isObject(automation)) throw new ValueError('用例没有可回放的自动化步骤');
-  if (!isNonemptyString(automation.start_url)) throw new ValueError('自动化步骤缺少 start_url');
-  const actions = get(automation, 'actions', []);
-  const assertions = get(automation, 'assertions', []);
-  if (!Array.isArray(actions) || !Array.isArray(assertions)) throw new ValueError('actions 与 assertions 必须是数组');
+function validateTurnSequence(actions, assertions) {
   let turn = 'none';
+  let sawBusinessAction = false;
   for (const step of [...actions, ...assertions]) {
     if (step?.action === 'ai_begin') {
       if (turn === 'pending') throw new ValueError('上一轮缺少等待步骤');
@@ -617,11 +780,47 @@ export function validate(automation) {
     } else if (step?.action === 'wait_ai_idle') {
       if (turn !== 'pending') throw new ValueError('等待前缺少本轮起点 ai_begin，请重新录制');
       turn = 'ready';
-    } else if (String(step?.assertion).startsWith('reply_') && turn !== 'ready') {
-      throw new ValueError('本轮断言前必须记录起点并等待回复完成');
-    } else if (step?.action && turn === 'ready') turn = 'none';
+    } else if (step?.assertion === 'reply_completed') {
+      if (turn === 'pending') turn = 'ready';
+      else if (turn !== 'ready' && !sawBusinessAction) {
+        throw new ValueError('本轮断言前必须记录起点并等待回复完成');
+      }
+    } else if (['reply_contains', 'reply_equals', 'reply_json'].includes(String(step?.assertion))) {
+      if (turn !== 'ready') throw new ValueError('本轮断言前必须记录起点并等待回复完成');
+    } else if (step?.action) {
+      sawBusinessAction = true;
+      if (step.expect?.kind === 'reply_completed' && turn === 'pending') turn = 'ready';
+      else if (turn === 'ready') turn = 'none';
+    }
   }
   if (turn === 'pending') throw new ValueError('本轮缺少 wait_ai_idle');
+}
+
+function validateEnsureReady(er) {
+  if (!isObject(er)) throw new ValueError('ensure_ready 必须是对象');
+  if (Object.hasOwn(er, 'status_target') && er.status_target !== null && er.status_target !== undefined) {
+    checkTargetSpec(er.status_target, 'ensure_ready', 'status_target');
+  }
+  if (Object.hasOwn(er, 'stock_target') && er.stock_target !== null && er.stock_target !== undefined) {
+    checkTargetSpec(er.stock_target, 'ensure_ready', 'stock_target');
+  }
+  for (const [field, label] of [['publish_actions', 'ensure_ready.publish_actions'], ['restock_actions', 'ensure_ready.restock_actions']]) {
+    if (Object.hasOwn(er, field) && er[field] !== null && er[field] !== undefined) {
+      if (!Array.isArray(er[field])) throw new ValueError(`${label} 必须是动作数组`);
+      for (const [idx, actStep] of er[field].entries()) {
+        checkStep(actStep, ACTIONS, 'action', `${label}[${idx + 1}]`);
+      }
+    }
+  }
+}
+
+export function validate(automation) {
+  if (!isObject(automation)) throw new ValueError('用例没有可回放的自动化步骤');
+  if (!isNonemptyString(automation.start_url)) throw new ValueError('自动化步骤缺少 start_url');
+  const actions = get(automation, 'actions', []);
+  const assertions = get(automation, 'assertions', []);
+  if (!Array.isArray(actions) || !Array.isArray(assertions)) throw new ValueError('actions 与 assertions 必须是数组');
+  validateTurnSequence(actions, assertions);
   for (const [index, step] of actions.entries()) {
     const where = `第 ${index + 1} 步`;
     if (isObject(step) && Object.hasOwn(step, 'assertion')) checkStep(step, ASSERTIONS, 'assertion', where);
@@ -631,29 +830,14 @@ export function validate(automation) {
   const setup = get(automation, 'setup_cases', []);
   if (!Array.isArray(setup)) throw new ValueError('setup_cases 必须是按执行顺序排列的已保存用例版本');
   for (const item of setup) {
-    if (!isObject(item) || !isNonemptyString(item.case_id) || !isIndex(item.revision) || item.revision < 1 ||
-        typeof item.content_hash !== 'string' || !/^[a-f0-9]{64}$/.test(item.content_hash)) {
+    if (!isObject(item) || !isNonemptyString(item.case_id) || !isIndex(item.revision) || item.revision < 1
+      || typeof item.content_hash !== 'string' || !/^[a-f0-9]{64}$/.test(item.content_hash)) {
       throw new ValueError('前置用例需要编号、版本和内容哈希');
     }
     validate_setup(item.automation);
   }
   if (Object.hasOwn(automation, 'ensure_ready') && automation.ensure_ready !== null && automation.ensure_ready !== undefined) {
-    const er = automation.ensure_ready;
-    if (!isObject(er)) throw new ValueError('ensure_ready 必须是对象');
-    if (Object.hasOwn(er, 'status_target') && er.status_target !== null && er.status_target !== undefined) {
-      checkTargetSpec(er.status_target, 'ensure_ready', 'status_target');
-    }
-    if (Object.hasOwn(er, 'stock_target') && er.stock_target !== null && er.stock_target !== undefined) {
-      checkTargetSpec(er.stock_target, 'ensure_ready', 'stock_target');
-    }
-    for (const [field, label] of [['publish_actions', 'ensure_ready.publish_actions'], ['restock_actions', 'ensure_ready.restock_actions']]) {
-      if (Object.hasOwn(er, field) && er[field] !== null && er[field] !== undefined) {
-        if (!Array.isArray(er[field])) throw new ValueError(`${label} 必须是动作数组`);
-        for (const [idx, actStep] of er[field].entries()) {
-          checkStep(actStep, ACTIONS, 'action', `${label}[${idx + 1}]`);
-        }
-      }
-    }
+    validateEnsureReady(automation.ensure_ready);
   }
 }
 
@@ -667,15 +851,15 @@ export function validate_setup(automation) {
   if (actions.some((step) => startsWith(get(step, 'action', ''), 'tab_') || truthy(step.tabs))) {
     throw new ValueError('同页前置用例暂只支持单标签页操作');
   }
-  if (![...actions, ...assertions].some((step) => Object.hasOwn(step, 'assertion') && get(get(step, 'oracle', {}), 'source') !== 'observation')) {
+  const hasExplicitAssertion = [...actions, ...assertions].some(
+    (step) => (Object.hasOwn(step, 'assertion') && get(get(step, 'oracle', {}), 'source') !== 'observation')
+      || (isObject(step.expect) && get(get(step.expect, 'oracle', {}), 'source') !== 'observation'),
+  );
+  if (!hasExplicitAssertion) {
     throw new ValueError('前置用例需要独立页面断言');
   }
 }
 
-/** Check catalog case replayability: API returns true directly; UI checks extensions.automation.
- * @param {object} caseObject
- * @returns {boolean}
- */
 export function is_replayable(caseObject) {
   if (get(caseObject, 'kind') === 'api') return true;
   try {
@@ -735,12 +919,10 @@ function checkAuthority(authority) {
   const comparable = authority.replace(/[@:#?]/g, '');
   const normalized = comparable.normalize('NFKC');
   if (normalized !== comparable && /[/?#@:]/.test(normalized)) {
-    // Keep userinfo out of errors persisted by callers.
     throw new ValueError(`netloc '${hostPort(authority)}' contains invalid characters under NFKC normalization`);
   }
 }
 
-// Raw authorities and paths are observable in the replay contract.
 function splitUrl(value, defaultScheme = '') {
   // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional ASCII control-character sanitization
   let rest = value.replace(/^[\x00-\x20]+|[\t\n\r]/g, '');
@@ -810,8 +992,8 @@ export function absolute_url(url, base_url, rebase = null) {
   const parts = splitUrl(url);
   if (parts.scheme) {
     const recorded = rebase ? splitUrl(rebase) : null;
-    if (recorded && base_url && WEB_SCHEMES.includes(parts.scheme) &&
-        parts.scheme === recorded.scheme && parts.authority === recorded.authority) {
+    if (recorded && base_url && WEB_SCHEMES.includes(parts.scheme)
+      && parts.scheme === recorded.scheme && parts.authority === recorded.authority) {
       const { scheme, authority } = splitUrl(base_url);
       return assembleUrl({ ...parts, scheme, authority });
     }
@@ -840,8 +1022,8 @@ function hostDetails(authority) {
 }
 
 function ipv4Local(first, second) {
-  return first === 10 || first === 127 || (first === 172 && second >= 16 && second <= 31) ||
-    (first === 192 && second === 168) || (first === 169 && second === 254);
+  return first === 10 || first === 127 || (first === 172 && second >= 16 && second <= 31)
+    || (first === 192 && second === 168) || (first === 169 && second === 254);
 }
 
 function ipv6Words(host) {
@@ -852,7 +1034,7 @@ function ipv6Words(host) {
     address = address.slice(0, lastColon + 1) + ((a << 8) | b).toString(16) + ':' + ((c << 8) | d).toString(16);
   }
   const [before, after] = splitOnce(address, '::');
-  const words = (part) => part ? part.split(':').map((word) => Number.parseInt(word, 16)) : [];
+  const words = (part) => (part ? part.split(':').map((word) => Number.parseInt(word, 16)) : []);
   const head = words(before);
   const tail = words(after);
   return [...head, ...Array(8 - head.length - tail.length).fill(0), ...tail];
@@ -874,11 +1056,10 @@ export function ignore_https_errors(config, url = null) {
   if (words.slice(0, 5).every((word) => word === 0) && words[5] === 0xffff) {
     return ipv4Local(words[6] >> 8, words[6] & 0xff);
   }
-  return (words.slice(0, 7).every((word) => word === 0) && words[7] === 1) ||
-    (words[0] & 0xffc0) === 0xfe80 || (words[0] & 0xfe00) === 0xfc00;
+  return (words.slice(0, 7).every((word) => word === 0) && words[7] === 1)
+    || (words[0] & 0xffc0) === 0xfe80 || (words[0] & 0xfe00) === 0xfc00;
 }
 
-// The legacy allowed argument remains accepted. The policy checks the URL shape.
 export function check_origin(url, _allowed) {
   const { scheme, authority } = splitUrl(url);
   if (['about', 'data', 'blob'].includes(scheme)) return;

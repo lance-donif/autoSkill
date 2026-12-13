@@ -18,9 +18,9 @@ import * as planExecution from './plan-execution.mjs';
 import * as projects from './projects.mjs';
 import * as reporting from './reporting.mjs';
 import * as runtimeLog from './runtime-log.mjs';
-import { sessionId } from './task-context.mjs';
+import { sessionId, withSession } from './task-context.mjs';
 import * as taskReportData from './task-report-data.mjs';
-import { bindDesignFreeze } from './testing/index.mjs';
+import { freezeDesignPlan } from './testing/index.mjs';
 import { caseSkill } from './workspace-settings.mjs';
 import { Alignment, Font, PatternFill, Workbook, loadWorkbook } from './xlsx.mjs';
 
@@ -331,6 +331,9 @@ export function computeDesignHash(designOrRows) {
     const payload = {
       ...(designOrRows.project_id ? { project_id: designOrRows.project_id } : {}),
       ...(Array.isArray(designOrRows.features) ? { features: designOrRows.features } : {}),
+      ...(Array.isArray(designOrRows.scenarios)
+        ? { scenarios: designOrRows.scenarios.map(canonicalDesignCase) }
+        : {}),
       ...(Array.isArray(designOrRows.cases) ? { cases: designOrRows.cases.map(canonicalDesignCase) } : {}),
       ...(Array.isArray(designOrRows.out_of_scope) ? { out_of_scope: designOrRows.out_of_scope } : {}),
     };
@@ -372,13 +375,23 @@ function persistDesignFreeze(folder, projectId, designPayload, { designVersion =
   };
   executionInputs.writeJson(join(folder, 'design-freeze.json'), record);
   if (projectId) {
-    bindDesignFreeze(projectId, {
-      designVersion: nextVersion,
-      designHash,
-      taskId,
-      session: sessionId() || '',
-      root,
-    });
+    const effectiveTask = String(sessionId() || '').trim() || 'default';
+    freezeDesignPlan(
+      projectId,
+      {
+        features: Array.isArray(designPayload?.features) ? designPayload.features : [],
+        scenarios: Array.isArray(designPayload?.scenarios) ? designPayload.scenarios : [],
+        cases: Array.isArray(designPayload?.cases) ? designPayload.cases : [],
+        designVersion: nextVersion,
+        designHash,
+        designId: taskId,
+      },
+      {
+        taskId: effectiveTask,
+        session: effectiveTask,
+        root,
+      },
+    );
   }
   return record;
 }
@@ -945,6 +958,41 @@ function saveCoverageMetadata(folder, projectId, design, extraMeta = {}) {
   });
 }
 
+function buildPlanRowExecutions(folder, pid, rows, root) {
+  if (!pid || !Array.isArray(rows) || !rows.length) return {};
+  const out = {};
+  let latestByCase = null;
+  useFolder(folder, () => {
+    for (const row of rows) {
+      if (!row?.id) continue;
+      const ev = planExecution.evidence(pid, row, { root });
+      if (ev?.result) {
+        out[row.id] = {
+          ...ev.result,
+          case_id: row.id,
+          ...(ev.current === false ? { stale_evidence: true } : {}),
+        };
+        continue;
+      }
+      const [refProj, replayCase] = splitReplayRef(row.replay);
+      if (replayCase && (!refProj || refProj === pid)) {
+        if (!latestByCase) latestByCase = reporting.latestResults(pid, root);
+        const latest = latestByCase[replayCase];
+        if (latest) {
+          out[row.id] = {
+            ...latest,
+            case_id: row.id,
+            ...(latest.case_content_hash ? { expected_case_content_hash: latest.case_content_hash } : {}),
+          };
+          continue;
+        }
+      }
+      out[row.id] = { case_id: row.id, status: row.status || '未执行' };
+    }
+  });
+  return out;
+}
+
 export function evaluateSavedCoverage(folder, projectId, rows = [], root = workspace()) {
   const file = join(folder, 'coverage.json');
   if (!isFile(file)) return null;
@@ -965,7 +1013,17 @@ export function evaluateSavedCoverage(folder, projectId, rows = [], root = works
       : { all_testids: [], all_controls: [] };
     const observed = filterObservedForRoutes(rawObserved, saved.visited_routes);
     const caseStatuses = Object.fromEntries((rows || []).map((r) => [r.id, r.status || '未执行']));
-    return coverage.evaluate(design, { observed, caseStatuses });
+    const executions = buildPlanRowExecutions(folder, pid, rows, root);
+    const designOutOfScope = Array.isArray(design.out_of_scope) ? design.out_of_scope : [];
+    return coverage.evaluate(
+      { ...design, out_of_scope: [] },
+      {
+        observed,
+        caseStatuses,
+        ...(Object.keys(executions).length > 0 ? { executions } : {}),
+        outOfScope: designOutOfScope,
+      },
+    );
   } catch {
     return null;
   }
@@ -1047,9 +1105,14 @@ function writeInternal(projectId, file, {
   const normalizedDesign = coverage.normalizeDesign(rawInput, { strictStructure });
   let items = buildDesignRows(normalizedDesign.cases).map((row) => ({ ...row, priority: normalizePriority(row.priority) }));
   const rawObserved = observedTestIds.loadObservedControls(projectId, { root });
-  const coverageReport = coverage.evaluate(normalizedDesign, {
-    observed: filterObservedForRoutes(rawObserved, effectiveVisitedRoutes),
-  });
+  const normalizedOutOfScope = Array.isArray(normalizedDesign.out_of_scope) ? normalizedDesign.out_of_scope : [];
+  const coverageReport = coverage.evaluate(
+    { ...normalizedDesign, out_of_scope: [] },
+    {
+      observed: filterObservedForRoutes(rawObserved, effectiveVisitedRoutes),
+      outOfScope: normalizedOutOfScope,
+    },
+  );
   if (strictStructure && !normalizedDesign.legacy && !coverageReport.passed) {
     const lines = ['设计覆盖不完整，已拒绝写入：', ...(coverageReport.warnings || [])];
     if (coverageReport.uncovered_scenarios?.length) {
@@ -1264,6 +1327,10 @@ function writeInternal(projectId, file, {
 }
 
 export function write(projectId, file, options = {}) {
+  const explicitSess = String(options.session ?? options.taskId ?? options.task_id ?? '').trim();
+  if (explicitSess && explicitSess !== String(sessionId() || '').trim()) {
+    return withSession(explicitSess, () => write(projectId, file, { ...options, session: '', taskId: '' }));
+  }
   const delivery = options.delivery ?? true;
   const sourceDoc = options.sourceDoc ?? options.source_doc ?? null;
   const prdPath = options.prdPath ?? options.prd ?? options.prd_path ?? null;
@@ -1521,14 +1588,19 @@ function resolveSessionPlanFolder(projectId, curSess = sessionId() || '', root =
   if (!projectId) return null;
   const cleanSess = String(curSess || '').trim();
   if (cleanSess) {
-    const [chosen] = planExecution.registered(projectId, cleanSess, { root });
+    const [chosen, matches] = planExecution.registered(projectId, cleanSess, { root });
     if (chosen?.folder && hasWorkbookInFolder(chosen.folder, root)) return chosen.folder;
+    if (matches.length === 1 && hasWorkbookInFolder(matches[0]?.folder, root)) return matches[0].folder;
     return null;
   }
   return resolveProjectPlanFolder(projectId, { root });
 }
 
 export function append(projectId, deltaPayload, options = {}) {
+  const explicitSess = String(options.session ?? options.taskId ?? options.task_id ?? '').trim();
+  if (explicitSess && explicitSess !== String(sessionId() || '').trim()) {
+    return withSession(explicitSess, () => append(projectId, deltaPayload, { ...options, session: '', taskId: '' }));
+  }
   const delivery = options.delivery ?? true;
   const sourceDoc = options.sourceDoc ?? options.source_doc ?? null;
   const prdPath = options.prdPath ?? options.prd ?? options.prd_path ?? null;
@@ -1999,15 +2071,18 @@ function rememberProjectPlanFolder(projectId, folder, root = workspace(), { visi
       const file = join(localPath(root), 'case-plans', 'by-project.json');
       const current = isFile(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
       const next = isRecord(current) ? current : {};
+      const curSess = String(sessionId() || '').trim();
       const cleanRoutes = Array.isArray(visitedRoutes)
         ? [...new Set(visitedRoutes.map((r) => normalizeRoutePath(r)).filter(Boolean))]
         : [];
-      next[projectId] = {
+      const entry = {
         folder: resolve(String(folder)),
-        session: sessionId() || '',
+        session: curSess,
         ...(cleanRoutes.length ? { visited_routes: cleanRoutes } : {}),
         updated_at: new Date().toISOString(),
       };
+      if (curSess) next[`${projectId}::${curSess}`] = entry;
+      next[projectId] = entry;
       executionInputs.writeJson(file, next);
     }, root);
   } catch {
@@ -2112,12 +2187,23 @@ function hasWorkbookInFolder(folder, root = workspace()) {
   return isFile(useFolder(folder, () => _file(root)));
 }
 
-function readRememberedPlanEntry(projectId, root = workspace()) {
+function readRememberedPlanEntry(projectId, root = workspace(), session = null) {
   const file = join(localPath(root), 'case-plans', 'by-project.json');
   if (!isFile(file)) return null;
   try {
     const map = JSON.parse(readFileSync(file, 'utf8'));
-    const entry = isRecord(map) ? map[projectId] : null;
+    if (!isRecord(map)) return null;
+    const cleanSess = typeof session === 'string' ? session.trim() : '';
+    if (cleanSess) {
+      const scoped = map[`${projectId}::${cleanSess}`];
+      if (scoped?.folder && hasWorkbookInFolder(scoped.folder, root)) return scoped;
+      const fallback = map[projectId];
+      if (fallback?.session === cleanSess && fallback?.folder && hasWorkbookInFolder(fallback.folder, root)) {
+        return fallback;
+      }
+      return null;
+    }
+    const entry = map[projectId];
     if (entry?.folder && hasWorkbookInFolder(entry.folder, root)) return entry;
   } catch {
     // Ignore malformed index file.
@@ -2149,22 +2235,26 @@ export function resolveProjectPlanFolder(projectId, { folder = null, taskId = nu
       const exec = planExecution._read({ root });
       taskOk = exec?.task_id === taskId;
     }
-    if (projectOk && taskOk) return currentFolder;
+    const curSessForCurrent = String(sessionId() || '').trim();
+    const sessOk = !curSessForCurrent || isSameTaskSession(planExecution._read({ root }), curSessForCurrent);
+    if (projectOk && taskOk && sessOk) return currentFolder;
   }
   if (projectId) {
-    const sess = sessionId() || '';
+    const sess = String(sessionId() || '').trim();
     const [chosen, matches] = planExecution.registered(projectId, sess, { root });
     if (taskId) {
       const byTask = matches.find((item) => item?.task_id === taskId && hasWorkbookInFolder(item.folder, root));
       if (byTask) return byTask.folder;
       return null;
     }
-    const remembered = readRememberedPlanEntry(projectId, root);
-    if (sess && chosen?.folder && hasWorkbookInFolder(chosen.folder, root)) {
-      if (!remembered || String(chosen.updated_at || '') >= String(remembered.updated_at || '')) {
-        return chosen.folder;
-      }
+    if (sess) {
+      if (chosen?.folder && hasWorkbookInFolder(chosen.folder, root)) return chosen.folder;
+      const scopedRemembered = readRememberedPlanEntry(projectId, root, sess);
+      if (scopedRemembered?.folder) return scopedRemembered.folder;
+      if (matches.length === 1 && hasWorkbookInFolder(matches[0]?.folder, root)) return matches[0].folder;
+      return null;
     }
+    const remembered = readRememberedPlanEntry(projectId, root);
     const latestReg = matches.find((item) => hasWorkbookInFolder(item?.folder, root)) ?? null;
     if (latestReg && remembered) {
       return String(remembered.updated_at || '') > String(latestReg.updated_at || '')
@@ -2243,3 +2333,43 @@ export function projectProgress(projectId, { folder = null, root = workspace() }
 
 export const bind_execution = bindExecution;
 export const capture_linked_execution = captureLinkedExecution;
+
+const SAFE_PLAN_KEY_RE = /[^A-Za-z0-9._-]/g;
+
+function taskDesignSnapshotFile(projectId, taskId, root = workspace()) {
+  const safeProj = String(projectId || 'default').trim().replace(SAFE_PLAN_KEY_RE, '_');
+  const safeTask = String(taskId || 'default').trim().replace(SAFE_PLAN_KEY_RE, '_');
+  return join(localPath(root), 'design-plans', safeProj, `${safeTask}.json`);
+}
+
+export function persistTaskDesignSnapshot(projectId, designPlan, { session = '', taskId = '', root = workspace() } = {}) {
+  const effectiveTask = String(taskId || session || sessionId() || 'default').trim() || 'default';
+  const file = taskDesignSnapshotFile(projectId, effectiveTask, root);
+  const record = {
+    schema: 1,
+    project_id: projectId,
+    task_id: effectiveTask,
+    design_version: designPlan?.design_version ?? null,
+    design_hash: designPlan?.design_hash ?? null,
+    frozen_at: designPlan?.frozen_at ?? null,
+    features: Array.isArray(designPlan?.features) ? designPlan.features : [],
+    scenarios: Array.isArray(designPlan?.scenarios) ? designPlan.scenarios : [],
+    cases: Array.isArray(designPlan?.cases) ? designPlan.cases : [],
+    out_of_scope: Array.isArray(designPlan?.out_of_scope) ? designPlan.out_of_scope : [],
+    updated_at: new Date().toISOString(),
+  };
+  executionInputs.writeJson(file, record);
+  return record;
+}
+
+export function readTaskDesignSnapshot(projectId, { session = '', taskId = '', root = workspace() } = {}) {
+  const effectiveTask = String(taskId || session || sessionId() || 'default').trim() || 'default';
+  const file = taskDesignSnapshotFile(projectId, effectiveTask, root);
+  if (!isFile(file)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}

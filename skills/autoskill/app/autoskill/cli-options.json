@@ -1070,7 +1070,7 @@
           "--plan"
         ],
         {
-          "help": "首测用例编号；从已登记入口开始录制并限制站内导航"
+          "help": "必绑定的已冻结设计表用例编号（如 TC-001）；登录前置录制加 --as-login"
         }
       ],
       [
@@ -1109,7 +1109,7 @@
           "--design"
         ],
         {
-          "help": "功能设计 JSON，含 module、preconditions、steps、expected。绑定设计表时省略"
+          "help": "==SUPPRESS=="
         }
       ],
       [
@@ -1135,7 +1135,7 @@
           "--plan"
         ],
         {
-          "help": "这次录制执行的是用例表里的哪一条，例如 TC-003；结果会写回用例表"
+          "help": "核对录制启动时绑定的用例编号（如 TC-001），结果写回冻结用例表"
         }
       ],
       [
@@ -1405,9 +1405,38 @@
           "help": "验证 record stop 或工作流返回的候选任务标识，通过后发布可复用用例"
         }
       ],
-      [["--mode"], {"choices":["ui","api","mixed","selected"],"help":"纯 UI、纯接口、混合或按所选用例回放"}],
-      [["--parallel"], {"type":"int","help":"独立流程的最大并发数，配合账号池使用"}],
-      [["--pool"], {"action":"store_true","help":"从当前环境分配账号"}],
+      [
+        [
+          "--mode"
+        ],
+        {
+          "choices": [
+            "ui",
+            "api",
+            "mixed",
+            "selected"
+          ],
+          "help": "纯 UI、纯接口、混合或按所选用例回放"
+        }
+      ],
+      [
+        [
+          "--parallel"
+        ],
+        {
+          "type": "int",
+          "help": "独立流程的最大并发数，配合账号池使用"
+        }
+      ],
+      [
+        [
+          "--pool"
+        ],
+        {
+          "action": "store_true",
+          "help": "从当前环境分配账号"
+        }
+      ],
       [
         [
           "--api-only"
@@ -2368,7 +2397,7 @@
           "--design"
         ],
         {
-          "help": "功能设计 JSON，含 module、preconditions、steps、expected。绑定设计表时省略"
+          "help": "==SUPPRESS=="
         }
       ],
       [

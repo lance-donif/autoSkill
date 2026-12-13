@@ -196,14 +196,14 @@ function slimCoverageResult(value, budget) {
 }
 
 const FIX_EXAMPLES = {
-  'case.submit': '{"operation":"case.submit","request_id":"s1","payload":{"module":"模块","title":"验证...","steps":["1. ..."],"expected":["1. ..."]}}（DSH 下禁传 actions/assertions，先调 autoskill_browser(["assert","contains","@eN","预期"]) 记下断言再提交）',
+  'case.submit': '{"operation":"case.submit","request_id":"s1","payload":{"case_id":"TC-001","module":"模块","title":"验证...","steps":["1. ..."],"expected":["1. ..."]}}（DSH 下禁传 actions/assertions，先调 autoskill_browser(["assert","contains","@eN","预期"]) 记下断言再提交）',
   'scope.set': '{"operation":"scope.set","request_id":"c1","payload":{"items":["验证新增...","验证发布..."]}}（用户给了文件就传 {"file":"<用例表或需求文档的绝对路径>"}）',
   'report.build': '{"operation":"report.build","request_id":"r1","payload":{}}',
   'run.start': '{"operation":"run.start","request_id":"r1","payload":{"request":{"family":"replay","headed":true}}}',
   'inventory.scan': '{"operation":"inventory.scan","request_id":"inv1","payload":{}}',
   'inventory.next': '{"operation":"inventory.next","request_id":"inv2","payload":{}}',
   'design.generate': '{"operation":"design.generate","request_id":"des1","payload":{}}',
-  'design.review': '{"operation":"design.review","request_id":"rev1","payload":{"approved":true}}',
+  'design.review': '{"operation":"design.review","request_id":"rev1","payload":{"freeze":true}}',
   'design.append': '{"operation":"design.append","request_id":"app1","payload":{"cases":[{"module":"模块","title":"验证..."}]}}',
   'coverage.status': '{"operation":"coverage.status","request_id":"cov1","payload":{}}',
   'coverage.gaps': '{"operation":"coverage.gaps","request_id":"gap1","payload":{}}',
@@ -264,7 +264,7 @@ function nextActionHint(st, sum, design, published, executed, writes, staged = 0
   if (st?.required_next) return st.required_next;
   if (writes > 0) {
     return design > 0
-      ? '执行一条用例就保存一次：加完本条业务断言(["assert",...])后立即调 autoskill_task(operation="case.submit") 保存到用例库 示例：{"operation":"case.submit","request_id":"s1","payload":{"plan":"FT-MOD-001","title":"验证...","steps":["1. ..."],"expected":["1. ..."]}}'
+      ? '执行一条用例就保存一次：加完本条业务断言(["assert",...])后立即调 autoskill_task(operation="case.submit") 保存到用例库 示例：{"operation":"case.submit","request_id":"s1","payload":{"case_id":"TC-001","module":"模块","title":"验证...","steps":["1. ..."],"expected":["1. ..."]}}'
       : '本条还没保存：加完本条业务断言(["assert",...])后调 autoskill_task(operation="case.submit") 保存，再测下一条 示例：{"operation":"case.submit","request_id":"s1","payload":{"module":"模块","title":"验证...","steps":["1. ..."],"expected":["1. ..."]}}';
   }
   const phaseHint = PHASE_HINTS[st?.phase ?? sum?.phase];
@@ -545,7 +545,8 @@ export function toolDefinitions(service, ctx) {
             feature_id: { type: 'string', description: '目标功能 ID（inventory.next / design.generate / design.append）。' },
             case_id: { type: 'string', description: '目标用例 ID。' },
             cases: { type: 'array', items: { type: 'object' }, description: '仅 design.append：追加的设计用例列表。' },
-            approved: { type: 'boolean', description: '仅 design.review：是否评审通过。' },
+            freeze: { type: 'boolean', description: '仅 design.review：评审通过并冻结设计版本与 design_hash。' },
+            approved: { type: 'boolean', description: '仅 design.review：是否评审通过（同 freeze）。' },
             feedback: { type: 'string', description: '仅 design.review：评审意见。' },
             limit: { type: 'integer' },
             cursor: { type: 'string' },

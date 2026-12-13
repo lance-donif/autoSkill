@@ -102,9 +102,11 @@ CREATE INDEX IF NOT EXISTS inventory_features_by_page ON inventory_features(proj
 CREATE INDEX IF NOT EXISTS inventory_features_by_status ON inventory_features(project_id, status, module);
 CREATE TABLE IF NOT EXISTS inventory_controls (
   project_id TEXT NOT NULL, control_id TEXT NOT NULL, page_id TEXT NOT NULL,
-  feature_id TEXT NOT NULL DEFAULT '', label TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '',
-  tag TEXT NOT NULL DEFAULT '', input_type TEXT NOT NULL DEFAULT '', selector TEXT NOT NULL DEFAULT '',
-  click_target TEXT NOT NULL DEFAULT '', constraints_json TEXT NOT NULL DEFAULT '{}',
+  feature_id TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', label TEXT NOT NULL DEFAULT '',
+  field TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '', tag TEXT NOT NULL DEFAULT '',
+  input_type TEXT NOT NULL DEFAULT '', control_kind TEXT NOT NULL DEFAULT '',
+  selector TEXT NOT NULL DEFAULT '', click_target TEXT NOT NULL DEFAULT '',
+  locator_json TEXT NOT NULL DEFAULT '{}', constraints_json TEXT NOT NULL DEFAULT '{}',
   in_dialog INTEGER NOT NULL DEFAULT 0, in_global_nav INTEGER NOT NULL DEFAULT 0,
   source TEXT NOT NULL DEFAULT 'dom', last_seen_at TEXT NOT NULL,
   PRIMARY KEY (project_id, control_id));

@@ -12,6 +12,8 @@ import { isFile } from '../files.mjs';
 import { withMaintenance, withNamedLock } from '../locking.mjs';
 import { tryLock } from '../native-locks.mjs';
 import * as paths from '../paths.mjs';
+import * as projects from '../projects.mjs';
+import { buildRegressionExecutionOrder } from '../regression/scheduler.mjs';
 import * as runner from '../runner.mjs';
 import * as runtimeIdentity from '../runtime-identity.mjs';
 import * as runtimeLog from '../runtime-log.mjs';
@@ -106,6 +108,21 @@ function reapExecutors() {
   return _executors.size > 0;
 }
 
+async function handleSpawnFailure(runId, token, error) {
+  runtimeLog.error('runner', 'run.spawn_failed', { exc: error, run_id: runId });
+  database.execute(
+    "UPDATE runs SET status = CASE WHEN cancel = 1 THEN 'Cancelled' ELSE 'Blocked' END, "
+    + "reason = CASE WHEN cancel = 1 THEN '' ELSE ? END, finished_at = ?, claim_token = '', pid = NULL "
+    + "WHERE id = ? AND status = 'Running' AND claim_token = ?",
+    [`无法启动运行进程：${error?.name || 'Error'}`, database.now(), runId, token],
+  );
+  const current = database.one('SELECT * FROM runs WHERE id = ?', [runId]);
+  if (current && !current.delete_requested) {
+    await runner.syncPlan(current);
+    taskReports.forRun(runId);
+  }
+}
+
 async function spawnRun(runId) {
   const token = randomUUID().replaceAll('-', '');
   if (!database.claimRun(runId, process.pid, runner.parallelLimit(), token)) {
@@ -120,23 +137,13 @@ async function spawnRun(runId) {
       windowsHide: true,
     });
   } catch (error) {
-    runtimeLog.error('runner', 'run.spawn_failed', { exc: error, run_id: runId });
-    database.execute(
-      "UPDATE runs SET status = CASE WHEN cancel = 1 THEN 'Cancelled' ELSE 'Blocked' END, "
-      + "reason = CASE WHEN cancel = 1 THEN '' ELSE ? END, finished_at = ?, claim_token = '', pid = NULL "
-      + "WHERE id = ? AND status = 'Running' AND claim_token = ?",
-      [`无法启动运行进程：${error?.name || 'Error'}`, database.now(), runId, token],
-    );
-    const current = database.one('SELECT * FROM runs WHERE id = ?', [runId]);
-    if (current && !current.delete_requested) {
-      await runner.syncPlan(current);
-      taskReports.forRun(runId);
-    }
+    await handleSpawnFailure(runId, token, error);
     return null;
   }
   _executors.set(child.pid, child);
   child.once('exit', () => {
     _executors.delete(child.pid);
+    wakeWorkers();
   });
   const owner = runtimeIdentity.current(child.pid);
   const ownerJson = `{${Object.entries(owner).map(([k, v]) => `${JSON.stringify(k)}: ${JSON.stringify(v)}`).join(', ')}}`;
@@ -155,55 +162,67 @@ function reapDispatchers() {
   }
 }
 
+function checkExistingWorkerOrLock() {
+  let freeLock = false;
+  const early = withWorkerLock((free) => {
+    freeLock = free;
+    const state = readState();
+    if (!free && runner.processAlive(state.pid)) {
+      return { status: 'running', pid: state.pid, reason: '' };
+    }
+    if (free) unlinkQuiet(stateFile());
+    return null;
+  });
+  return { early, freeLock };
+}
+
+function tryStartOrConfirmDispatcher(entry, token) {
+  if (entry === null) {
+    const { early, freeLock } = checkExistingWorkerOrLock();
+    if (early) return { done: early, entry: null };
+    if (!freeLock) return { done: null, entry: null };
+    try {
+      return { done: null, entry: launchDispatcher(token) };
+    } catch (error) {
+      runtimeLog.error('worker', 'worker.start_failed', { exc: error });
+      return { done: { status: 'unavailable', pid: null, reason: `后台队列无法启动：${error.name || 'Error'}` }, entry: null };
+    }
+  }
+  const state = readState();
+  if (state.token === token && runner.processAlive(state.pid) && !entry.exited) {
+    return { done: { status: 'started', pid: state.pid, reason: '' }, entry };
+  }
+  return { done: null, entry };
+}
+
+function pollEnsureWorkerStartup() {
+  const preState = readState();
+  if (preState.pid === process.pid) {
+    return { status: 'running', pid: preState.pid, reason: '' };
+  }
+  const deadline = performance.now() + 10_000;
+  const token = randomUUID().replaceAll('-', '');
+  let entry = null;
+  while (performance.now() < deadline) {
+    const step = tryStartOrConfirmDispatcher(entry, token);
+    if (step.done) return step.done;
+    entry = step.entry;
+    if (entry !== null && (entry.exited || !runner.processAlive(entry.pid))) {
+      runtimeLog.error('worker', 'worker.start_failed', { status: entry.status, err: '后台队列在启动期间退出' });
+      return { status: 'unavailable', pid: null, reason: '后台队列在启动期间退出；运行已保存，可重试启动现有队列' };
+    }
+    sleepSync(20);
+  }
+  runtimeLog.error('worker', 'worker.start_failed', { err: '后台队列启动未确认' });
+  return { status: 'unavailable', pid: null, reason: '后台队列启动未确认；运行已保存，可重试启动现有队列' };
+}
+
 export function ensureWorker() {
   if (_inProcessWorkers > 0) {
     return { status: 'running', pid: process.pid, reason: '' };
   }
   reapDispatchers();
-  return withNamedLock('queue-dispatcher', 'startup', () => {
-    const deadline = performance.now() + 10_000;
-    let entry = null;
-    const token = randomUUID().replaceAll('-', '');
-    const preState = readState();
-    if (preState.pid === process.pid) {
-      return { status: 'running', pid: preState.pid, reason: '' };
-    }
-    while (performance.now() < deadline) {
-      if (entry === null) {
-        let freeLock = false;
-        const early = withWorkerLock((free) => {
-          freeLock = free;
-          const state = readState();
-          if (!free && runner.processAlive(state.pid)) {
-            return { status: 'running', pid: state.pid, reason: '' };
-          }
-          if (free) unlinkQuiet(stateFile());
-          return null;
-        });
-        if (early) return early;
-        if (freeLock) {
-          try {
-            entry = launchDispatcher(token);
-          } catch (error) {
-            runtimeLog.error('worker', 'worker.start_failed', { exc: error });
-            return { status: 'unavailable', pid: null, reason: `后台队列无法启动：${error.name || 'Error'}` };
-          }
-        }
-      } else {
-        const state = readState();
-        if (state.token === token && runner.processAlive(state.pid) && !entry.exited) {
-          return { status: 'started', pid: state.pid, reason: '' };
-        }
-      }
-      if (entry !== null && (entry.exited || !runner.processAlive(entry.pid))) {
-        runtimeLog.error('worker', 'worker.start_failed', { status: entry.status, err: '后台队列在启动期间退出' });
-        return { status: 'unavailable', pid: null, reason: '后台队列在启动期间退出；运行已保存，可重试启动现有队列' };
-      }
-      sleepSync(20);
-    }
-    runtimeLog.error('worker', 'worker.start_failed', { err: '后台队列启动未确认' });
-    return { status: 'unavailable', pid: null, reason: '后台队列启动未确认；运行已保存，可重试启动现有队列' };
-  });
+  return withNamedLock('queue-dispatcher', 'startup', pollEnsureWorkerStartup);
 }
 
 function hasPending() {
@@ -218,6 +237,39 @@ function idleSeconds() {
   return Number.isFinite(parsed) ? Math.max(0.1, parsed) : 3.0;
 }
 
+function shouldExitOnIdle(idleSince) {
+  if ((performance.now() - idleSince) / 1000 < idleSeconds()) return false;
+  return withNamedLock('queue-dispatcher', 'startup', () => {
+    if (!hasPending() && !runner.reapChildren() && !reapExecutors()) {
+      unlinkQuiet(stateFile());
+      return true;
+    }
+    return false;
+  });
+}
+
+async function runDispatcherLoop(dbPath) {
+  let initialized = false;
+  let idleSince = performance.now();
+  let stamp = null;
+  let deadline = 0;
+  while (true) {
+    if (!isFile(dbPath)) return 'missing_db';
+    try {
+      if (!initialized) {
+        database.init();
+        initialized = true;
+      }
+      [stamp, deadline] = await serviceQueue(stamp, deadline);
+      if (Number.isFinite(deadline)) idleSince = performance.now();
+      else if (shouldExitOnIdle(idleSince)) return 'idle';
+    } catch (error) {
+      runtimeLog.emitDedup('error', 'worker', 'loop_error', { exc: error });
+    }
+    await delay(200);
+  }
+}
+
 export async function _dispatch(token) {
   const dbPath = join(paths.localPath(), 'autoskill.db');
   if (!isFile(dbPath)) return;
@@ -229,45 +281,7 @@ export async function _dispatch(token) {
   try {
     executionInputs.writeJson(stateFile(), { pid: process.pid, token });
     runtimeLog.info('worker', 'worker.start');
-    let initialized = false;
-    let idleSince = performance.now();
-    let stamp = null;
-    let deadline = 0;
-    while (true) {
-      if (!isFile(dbPath)) {
-        exitReason = 'missing_db';
-        return;
-      }
-      try {
-        if (!initialized) {
-          database.init();
-          initialized = true;
-        }
-        [stamp, deadline] = await serviceQueue(stamp, deadline);
-        if (!Number.isFinite(deadline)) {
-          if ((performance.now() - idleSince) / 1000 >= idleSeconds()) {
-            const shouldExit = withNamedLock('queue-dispatcher', 'startup', () => {
-              if (!hasPending() && !runner.reapChildren() && !reapExecutors()) {
-                unlinkQuiet(stateFile());
-                return true;
-              }
-              return false;
-            });
-            if (shouldExit) {
-              exitReason = 'idle';
-              return;
-            }
-          }
-        } else {
-          idleSince = performance.now();
-        }
-      } catch (error) {
-        runtimeLog.emitDedup('error', 'worker', 'loop_error', { exc: error });
-        await delay(200);
-        continue;
-      }
-      await delay(200);
-    }
+    exitReason = await runDispatcherLoop(dbPath);
   } finally {
     try {
       if (readState().token === token) unlinkQuiet(stateFile());
@@ -285,6 +299,7 @@ export function alive(pid) {
 
 export async function sweep({ fromDeletion = false } = {}) {
   reapDispatchers();
+  reapExecutors();
   await runner.recoverRuns();
   if (!fromDeletion) {
     await deletion.sweep({ deps: { jobs: { sweep: () => 0 } } });
@@ -305,11 +320,80 @@ function checkpointIfLarge(nowMs) {
     }
   } catch (error) {
     if (error?.code && error.code !== 'ENOENT') throw error;
-    // Ignore vanished WAL file.
   }
 }
 
+function replayRunsConflict(row, other) {
+  if (row.account_lock_key && row.account_lock_key === other.account_lock_key) return true;
+  if (row.project_id !== other.project_id) return false;
+  const distinctFlowAccounts = Boolean(
+    row.batch_id?.startsWith('flow-')
+    && row.batch_id === other.batch_id
+    && row.account_id
+    && other.account_id
+    && row.account_id !== other.account_id,
+  );
+  return !distinctFlowAccounts;
+}
+
+function computeRunRegressionRank(row, rankCache) {
+  if (row.family !== 'replay' || row.trigger !== 'regression') return 999;
+  if (!rankCache.has(row.project_id)) {
+    try {
+      const projectCases = projects.cases(row.project_id);
+      const auth = projects.auth(row.project_id);
+      const history = executionInputs.latestProjectHistory(row.project_id);
+      const ordered = buildRegressionExecutionOrder({ cases: projectCases, auth, history, modelFreeOnly: true });
+      rankCache.set(row.project_id, ordered.by_case_id);
+    } catch {
+      rankCache.set(row.project_id, {});
+    }
+  }
+  const byCaseId = rankCache.get(row.project_id) ?? {};
+  let caseIds = [];
+  try {
+    caseIds = typeof row.case_ids === 'string' ? JSON.parse(row.case_ids) : (row.case_ids ?? []);
+  } catch {
+    caseIds = [];
+  }
+  let best = 999;
+  for (const cid of caseIds) {
+    const order = byCaseId[cid]?.execution_order;
+    if (Number.isInteger(order) && order < best) best = order;
+  }
+  return best;
+}
+
+function prioritizeQueuedRuns(queued) {
+  if (queued.length <= 1 || !queued.some((r) => r.trigger === 'regression')) return queued;
+  const rankCache = new Map();
+  const decorated = queued.map((row, index) => ({
+    row,
+    index,
+    regRank: computeRunRegressionRank(row, rankCache),
+  }));
+  decorated.sort((a, b) => (a.regRank !== b.regRank ? a.regRank - b.regRank : a.index - b.index));
+  return decorated.map((d) => d.row);
+}
+
+function selectQueuedCandidates(queuedRows, activeRows, slots) {
+  const replay = activeRows.filter((row) => row.family === 'replay');
+  const picked = [];
+  for (const row of prioritizeQueuedRuns(queuedRows)) {
+    if (row.family === 'replay') {
+      if (replay.some((other) => replayRunsConflict(row, other))) continue;
+      replay.push(row);
+    }
+    picked.push(row.id);
+    if (picked.length === slots) break;
+  }
+  return picked;
+}
+
 export async function startQueued() {
+  reapExecutors();
+  await runner.recoverRuns();
+
   const cancelled = database.withConnection((conn) => (
     conn.prepare("UPDATE runs SET status = 'Cancelled', finished_at = ? WHERE status = 'Queued' AND cancel = 1 RETURNING id")
       .all(database.now())
@@ -321,28 +405,19 @@ export async function startQueued() {
   const candidates = database.withConnection((conn) => {
     conn.exec('BEGIN');
     try {
-      const active = conn.prepare("SELECT family, project_id, batch_id, account_id, account_lock_key FROM runs WHERE status = 'Running'").all();
+      const active = conn.prepare(
+        "SELECT family, project_id, batch_id, account_id, account_lock_key FROM runs WHERE status = 'Running'",
+      ).all();
       const slots = runner.parallelLimit() - active.length;
       if (slots <= 0) {
         conn.exec('COMMIT');
         return [];
       }
-      const replay = active.filter(row => row.family === 'replay');
-      const picked = [];
       const queued = conn.prepare(
-        "SELECT id, family, project_id, batch_id, account_id, account_lock_key FROM runs WHERE status = 'Queued' AND cancel = 0 AND delete_requested = 0 ORDER BY created_at, rowid",
+        'SELECT id, family, trigger, case_ids, project_id, batch_id, account_id, account_lock_key '
+        + "FROM runs WHERE status = 'Queued' AND cancel = 0 AND delete_requested = 0 ORDER BY created_at, rowid",
       ).all();
-      for (const row of queued) {
-        if (row.family === 'replay') {
-          if (replay.some(other =>
-            (row.account_lock_key && row.account_lock_key === other.account_lock_key) ||
-            (row.project_id === other.project_id && !(row.batch_id?.startsWith('flow-') &&
-              row.batch_id === other.batch_id && row.account_id && other.account_id && row.account_id !== other.account_id)))) continue;
-          replay.push(row);
-        }
-        picked.push(row.id);
-        if (picked.length === slots) break;
-      }
+      const picked = selectQueuedCandidates(queued, active, slots);
       conn.exec('COMMIT');
       return picked;
     } catch (error) {
@@ -405,10 +480,36 @@ export function cancel(runId) {
     + "WHERE id = ? AND status IN ('Queued', 'Running')",
     [database.now(), runId],
   );
+  runner.notifyCancel(runId);
+  wakeWorkers();
   const result = database.one('SELECT * FROM runs WHERE id = ?', [runId]);
   if (!result) throw new Error('运行已删除');
   runtimeLog.info('runner', 'run.cancel', { run_id: runId, project_id: result.project_id, status: result.status });
   return { ...result, test_report: taskReports.forRun(runId) };
+}
+
+function waitForNextWorkerWake(abortSignal) {
+  return new Promise((resolve, reject) => {
+    let timer = null;
+    const onWake = () => {
+      if (timer) clearTimeout(timer);
+      abortSignal.removeEventListener('abort', onAbort);
+      resolve();
+    };
+    const onAbort = () => {
+      if (timer) clearTimeout(timer);
+      _workerWakeWaiters.delete(onWake);
+      reject(new Error('aborted'));
+    };
+    if (abortSignal.aborted) {
+      onAbort();
+      return;
+    }
+    abortSignal.addEventListener('abort', onAbort, { once: true });
+    _workerWakeWaiters.add(onWake);
+    timer = setTimeout(onWake, 200);
+    timer.unref?.();
+  });
 }
 
 export class Worker {
@@ -433,24 +534,7 @@ export class Worker {
         }
         if (this._stopped) break;
         try {
-          await new Promise((resolve, reject) => {
-            let timer = null;
-            const onAbort = () => {
-              if (timer) clearTimeout(timer);
-              _workerWakeWaiters.delete(onWake);
-              reject(new Error('aborted'));
-            };
-            const onWake = () => {
-              if (timer) clearTimeout(timer);
-              this._abort.signal.removeEventListener('abort', onAbort);
-              resolve();
-            };
-            if (this._abort.signal.aborted) { onAbort(); return; }
-            this._abort.signal.addEventListener('abort', onAbort, { once: true });
-            _workerWakeWaiters.add(onWake);
-            timer = setTimeout(onWake, 200);
-            timer.unref?.();
-          });
+          await waitForNextWorkerWake(this._abort.signal);
         } catch {
           break;
         }

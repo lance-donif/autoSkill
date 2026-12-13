@@ -5,13 +5,16 @@ import { join } from 'node:path';
 import * as candidatePublication from './candidate-publication.mjs';
 import { loginAccount } from './case-document.mjs';
 import { crudCoverage } from './control-playbooks.mjs';
+import { buildStructuredEvidence, evaluateCoverageEngine } from './coverage/index.mjs';
 import { store as storeDataRef } from './data-refs.mjs';
 import { one, rows as queryRows } from './database.mjs';
 import * as executionInputs from './execution-inputs.mjs';
 import { isRecord } from './files.mjs';
+import * as inventoryMod from './inventory/index.mjs';
 import { localPath, workspace } from './paths.mjs';
+import { readRequirementRecords } from './project-files.mjs';
 import * as projects from './projects.mjs';
-import { latestPublishedResults } from './published-case-results.mjs';
+import { isStalePublishedResult, latestPublishedResults } from './published-case-results.mjs';
 import * as runtimeLog from './runtime-log.mjs';
 import * as taskState from './task-state.mjs';
 
@@ -40,11 +43,109 @@ function formatTargetUrl(startUrl, baseUrl, projectId = '') {
 }
 
 export const STATUS = Object.freeze({ NotRun: '未执行', Pass: '通过', Fail: '失败' });
+export const CONCLUSION_STATUS = Object.freeze({
+  NotRun: '未执行',
+  Pass: '通过',
+  Fail: '失败',
+  Blocked: '受阻',
+  Unverified: '未验证',
+});
 export const OUTCOME_STATUS = Object.freeze({ not_run: 'NotRun', pass: 'Pass', fail: 'Fail' });
 
 function parseJson(value, fallback) {
   if (typeof value === 'string') return JSON.parse(value);
   return value !== null && value !== undefined ? value : fallback;
+}
+
+function resolveRequirementModuleMap(projectId, root) {
+  if (!projectId) return new Map();
+  try {
+    const records = readRequirementRecords(projects.path(projectId, root));
+    const map = new Map();
+    for (const rec of Array.isArray(records) ? records : []) {
+      const id = String(rec?.id || '').trim();
+      const mod = String(rec?.module || '').trim();
+      if (id && mod && mod !== '未分组') map.set(id, mod);
+    }
+    return map;
+  } catch {
+    return new Map();
+  }
+}
+
+function inferModuleFromRequirements(caseObj, reqModuleMap) {
+  const current = String(caseObj?.module || '').trim();
+  if (current && current !== '未分组') return current;
+  const reqIds = Array.isArray(caseObj?.requirement_ids) ? caseObj.requirement_ids : [];
+  for (const rid of reqIds) {
+    const found = reqModuleMap.get(String(rid || '').trim());
+    if (found) return found;
+  }
+  return current;
+}
+
+const TRANSIENT_BINDING_KEYS = new Set([
+  'expected_case_content_hash',
+  'bound_case_content_hash',
+  'candidate_hash',
+  'bound_case_id',
+]);
+
+function stripTransientDefinitionBinding(definition) {
+  if (!isRecord(definition)) return definition;
+  let found = false;
+  for (const key of TRANSIENT_BINDING_KEYS) {
+    if (Object.hasOwn(definition, key)) {
+      found = true;
+      break;
+    }
+  }
+  if (!found) return definition;
+  const cleaned = {};
+  for (const [k, v] of Object.entries(definition)) {
+    if (!TRANSIENT_BINDING_KEYS.has(k)) cleaned[k] = v;
+  }
+  return cleaned;
+}
+
+function resolveItemExpectedCaseHash(item, definition) {
+  const candidates = [
+    item?.expected_case_content_hash,
+    item?.bound_case_content_hash,
+    item?.candidate_hash,
+    item?.result?.expected_case_content_hash,
+    item?.result?.bound_case_content_hash,
+    item?.result?.candidate_hash,
+    definition?.expected_case_content_hash,
+    definition?.bound_case_content_hash,
+    definition?.candidate_hash,
+    definition?.extensions?.design_binding?.candidate_hash,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+  }
+  if (isRecord(item?.candidate)) return executionInputs.contentHash(item.candidate);
+  return '';
+}
+
+export function evaluateItemStructuredEvidence(item) {
+  const definition = item?.definition || {};
+  const fallbackId = String(definition.id || 'TC-001');
+  if (!item?.result) {
+    return buildStructuredEvidence(definition, null, item?.replay ?? null, fallbackId);
+  }
+  const detail = parseJson(item.result.detail, {});
+  const expectedHash = resolveItemExpectedCaseHash(item, definition);
+  const boundCaseId = String(item?.case_id ?? definition?.bound_case_id ?? '').trim();
+  const execInput = {
+    ...item.result,
+    detail,
+    ...(expectedHash ? { expected_case_content_hash: expectedHash } : {}),
+    ...(boundCaseId ? { bound_case_id: boundCaseId } : {}),
+    evidence_valid: item.evidence_valid !== false,
+    stale_evidence: Boolean(item.stale_evidence || item.result.stale_evidence),
+  };
+  return buildStructuredEvidence(definition, execInput, item?.replay ?? execInput.replay ?? null, fallbackId);
 }
 
 export function resultStatus(row, options = {}) {
@@ -55,35 +156,114 @@ export function resultStatus(row, options = {}) {
   return OUTCOME_STATUS[outcome];
 }
 
-export function currentCaseItem(projectId, caseObj, resultRow, { root = workspace() } = {}) {
-  const item = { definition: caseObj, result: null, run_id: '', evidence_valid: false, note: '' };
-  if (!resultRow) return item;
-  if (!executionInputs.resultScopeCurrent(projectId, caseObj, resultRow, { root })) {
-    return { ...item, run_id: resultRow.run_id, note: '执行输入已经变化，需重新回放；历史结果保留在原运行中' };
-  }
+export function currentCaseItem(projectId, caseObj, resultRow, { root = workspace(), reqModuleMap = null } = {}) {
+  const map = reqModuleMap ?? resolveRequirementModuleMap(projectId, root);
+  const resolvedModule = inferModuleFromRequirements(caseObj, map);
+  const base = {
+    definition: caseObj,
+    result: null,
+    run_id: '',
+    evidence_valid: false,
+    stale_evidence: false,
+    note: '',
+    ...(resolvedModule && resolvedModule !== '未分组' ? { resolved_module: resolvedModule } : {}),
+  };
+  if (!resultRow) return base;
   const runRow = one('SELECT * FROM runs WHERE id = ?', [resultRow.run_id], root);
+  const stale = isStalePublishedResult(caseObj, resultRow);
+  let scopeCurrent = !stale && executionInputs.resultScopeCurrent(projectId, caseObj, resultRow, { run: runRow, root });
+  if (!stale && !scopeCurrent && runRow && caseObj?.kind === 'api') {
+    const apiCapture = executionInputs.capture(projectId, [caseObj.id], runRow.engine, { apiOnly: true, persist: false, root });
+    scopeCurrent = executionInputs.resultScopeCurrent(projectId, caseObj, resultRow, { current: apiCapture, run: runRow, root });
+  }
+  if (stale || !scopeCurrent) {
+    return {
+      ...base,
+      run_id: resultRow.run_id,
+      stale_evidence: true,
+      note: '执行输入或用例版本已经变化，需重新回放；旧版本通过证据不能证明当前定义已通过',
+    };
+  }
   const valid = Boolean(runRow && executionInputs.resultEvidence(runRow, resultRow, caseObj, { root }));
   return {
-    ...item,
-    result: { ...resultRow, detail: parseJson(resultRow.detail, {}) },
+    ...base,
+    result: {
+      ...resultRow,
+      run_trigger: resultRow.run_trigger ?? runRow?.trigger ?? '',
+      detail: parseJson(resultRow.detail, {}),
+    },
     run_id: resultRow.run_id,
     evidence_valid: valid,
     note: valid ? '' : '执行证据不足或已变化',
   };
 }
 
-export function caseVerdict(item) {
-  if (item?.manual_mark && ['Pass', 'Fail', 'NotRun'].includes(item.manual_status)) {
-    return item.manual_status;
+function assertNoForcedPassWithoutEvidence(item, hasVerifiedPass) {
+  const forcedManualPass = Boolean(item?.manual_mark && item?.manual_status === 'Pass');
+  const forcedConclusionPass = item?.force_pass === true || item?.force_conclusion === '通过' || item?.definition?.force_conclusion === '通过';
+  if ((forcedManualPass || forcedConclusionPass) && !hasVerifiedPass) {
+    const cid = item?.definition?.id || '未知用例';
+    throw new Error(`正式报告质量门禁拦截：用例 ${cid} 未执行或缺少独立断言证据，禁止标记为「通过」`);
   }
-  const result = item?.result || {};
+}
+
+export function caseConclusionStatus(item) {
   const historical = item?.historical_result || {};
   if (historical.business_status === 'Fail' || historical.status === 'Fail') return 'Fail';
   const observed = item?.recording_result || {};
   if (observed.status === 'Fail') return 'Fail';
-  return item?.result
-    ? resultStatus(result, { evidenceValid: Boolean(item.evidence_valid) })
-    : 'NotRun';
+  if (item?.manual_mark && item.manual_status === 'Fail') return 'Fail';
+  if (item?.manual_mark && item.manual_status === 'NotRun') return 'NotRun';
+
+  const result = item?.result;
+  if (!result) {
+    assertNoForcedPassWithoutEvidence(item, false);
+    return item?.execution_blocked ? 'Blocked' : 'NotRun';
+  }
+
+  const detail = parseJson(result.detail, {});
+  const rawStatus = String(result.status || '').trim();
+  if (rawStatus === 'Blocked' || result.category === 'blocked' || detail?.execution_blocker) {
+    assertNoForcedPassWithoutEvidence(item, false);
+    return 'Blocked';
+  }
+
+  const ev = evaluateItemStructuredEvidence(item);
+  if (ev.execution_status === 'fail' || detail?.business_status === 'Fail') {
+    assertNoForcedPassWithoutEvidence(item, false);
+    return 'Fail';
+  }
+  if (Array.isArray(detail?.assertions) && detail.assertions.some((a) => isRecord(a) && a.passed === false)) {
+    assertNoForcedPassWithoutEvidence(item, false);
+    return 'Fail';
+  }
+  if (ev.execution_status === 'blocked') {
+    assertNoForcedPassWithoutEvidence(item, false);
+    return 'Blocked';
+  }
+  if (ev.execution_status === 'not_run') {
+    assertNoForcedPassWithoutEvidence(item, false);
+    return 'NotRun';
+  }
+
+  const verifiedPass = ev.execution_status === 'pass'
+    && ev.assertion_verified
+    && item.evidence_valid !== false
+    && !ev.stale_evidence;
+  assertNoForcedPassWithoutEvidence(item, verifiedPass);
+  return verifiedPass ? 'Pass' : 'Unverified';
+}
+
+export function caseVerdict(item) {
+  const conclusion = caseConclusionStatus(item);
+  if (conclusion === 'Pass') return 'Pass';
+  if (conclusion === 'Fail') return 'Fail';
+  return 'NotRun';
+}
+
+export function observationConclusionStatus(item) {
+  if (item?.result) return caseConclusionStatus({ ...item, recording_result: null });
+  return caseConclusionStatus(item);
 }
 
 export function observationVerdict(item) {
@@ -91,25 +271,72 @@ export function observationVerdict(item) {
   return caseVerdict(item);
 }
 
+function resolveGroupStatuses(group, isLoadRun) {
+  const conclusions = group.items.map((item) => caseConclusionStatus(item));
+  const verdicts = conclusions.map((c) => (c === 'Pass' ? 'Pass' : (c === 'Fail' ? 'Fail' : 'NotRun')));
+  const last = group.items[group.items.length - 1];
+  const finalConclusion = observationConclusionStatus(last);
+  const finalVerdict = finalConclusion === 'Pass' ? 'Pass' : (finalConclusion === 'Fail' ? 'Fail' : 'NotRun');
+  const latestVerdict = verdicts[verdicts.length - 1];
+  const latestConclusion = conclusions[conclusions.length - 1];
+  const loadFailed = isLoadRun && verdicts.includes('Fail');
+
+  let status;
+  let conclusionStatus;
+  if (loadFailed) {
+    status = 'Fail';
+    conclusionStatus = 'Fail';
+  } else if (latestVerdict === 'Pass') {
+    status = 'Pass';
+    conclusionStatus = 'Pass';
+  } else if (latestVerdict === 'NotRun' && last?.manual_mark) {
+    status = 'NotRun';
+    conclusionStatus = 'NotRun';
+  } else if (verdicts.includes('Fail')) {
+    status = 'Fail';
+    conclusionStatus = 'Fail';
+  } else {
+    status = latestVerdict;
+    conclusionStatus = latestConclusion;
+  }
+
+  group.status = status;
+  group.conclusion_status = conclusionStatus;
+  group.has_historical_failure = verdicts.slice(0, -1).includes('Fail');
+  group.first_status = verdicts[0];
+  group.final_status = loadFailed ? 'Fail' : finalVerdict;
+  group.final_conclusion_status = loadFailed ? 'Fail' : finalConclusion;
+  group.structured_evidence = evaluateItemStructuredEvidence(last).structured;
+}
+
 export function logicalCases(snapshot) {
+  const reqMap = resolveRequirementModuleMap(snapshot.project_id || snapshot.project?.id || '', workspace());
   const groups = new Map();
   for (const item of snapshot.cases) {
-    const definition = item.definition;
-    const version = executionInputs.contentHash(definition);
-    const key = executionInputs.contentHash([snapshot.project_id, definition.id, version]);
+    const rawDefinition = item.definition;
+    const canonicalDefinition = stripTransientDefinitionBinding(rawDefinition);
+    const version = executionInputs.contentHash(canonicalDefinition);
+    const key = executionInputs.contentHash([snapshot.project_id, canonicalDefinition.id, version]);
     let group = groups.get(key);
     if (!group) {
-      group = { key, definition_hash: version, definition, items: [] };
+      const resolvedMod = item.resolved_module || inferModuleFromRequirements(canonicalDefinition, reqMap);
+      group = {
+        key,
+        definition_hash: version,
+        definition: canonicalDefinition,
+        items: [],
+        ...(resolvedMod && resolvedMod !== '未分组' ? { resolved_module: resolvedMod } : {}),
+      };
       groups.set(key, group);
+    } else if (!group.resolved_module && item.resolved_module) {
+      group.resolved_module = item.resolved_module;
     }
     group.items.push(item);
   }
   const isLoadRun = snapshot.metadata?.family === 'load' || Boolean(snapshot.sources?.load);
   const out = [...groups.values()];
   for (const group of out) {
-    const verdicts = group.items.map((item) => caseVerdict(item));
-    const last = group.items[group.items.length - 1];
-    const finalStatus = observationVerdict(last);
+    resolveGroupStatuses(group, isLoadRun);
     const runIds = [];
     const seen = new Set();
     for (const item of group.items) {
@@ -118,18 +345,6 @@ export function logicalCases(snapshot) {
         runIds.push(item.run_id);
       }
     }
-    const latestVerdict = verdicts[verdicts.length - 1];
-    const loadFailed = isLoadRun && verdicts.includes('Fail');
-    group.status = loadFailed
-      ? 'Fail'
-      : (latestVerdict === 'Pass'
-        ? 'Pass'
-        : (latestVerdict === 'NotRun' && last?.manual_mark
-          ? 'NotRun'
-          : (verdicts.includes('Fail') ? 'Fail' : latestVerdict)));
-    group.has_historical_failure = verdicts.slice(0, -1).includes('Fail');
-    group.first_status = verdicts[0];
-    group.final_status = loadFailed ? 'Fail' : finalStatus;
     group.run_ids = runIds;
   }
   return out;
@@ -160,6 +375,7 @@ function sanitizeAccount(account) {
 }
 
 function isBlocked(group, snapshot) {
+  if (group.conclusion_status === 'Blocked') return true;
   if (group.status !== 'NotRun') return false;
   for (const item of group.items) {
     const res = item.result || {};
@@ -172,7 +388,6 @@ function isBlocked(group, snapshot) {
 
 const SCRIPT_LOCATOR_CATEGORIES = new Set(['locator_not_found', 'entry_not_found', 'missing_variable']);
 const EXECUTION_CATEGORIES = new Set(['timeout', 'environment', 'missing_secret', 'unauthorized_origin', 'blocked']);
-// Kinds that say something about the product; every other kind is a problem with the case, its data or its environment.
 export const PRODUCT_ISSUE_KINDS = new Set(['business', 'unverified', 'recording', 'historical']);
 
 function replayIssueKind(item) {
@@ -181,10 +396,11 @@ function replayIssueKind(item) {
   if (SCRIPT_LOCATOR_CATEGORIES.has(category)) return 'script_locator';
   if (EXECUTION_CATEGORIES.has(category) || result.status === 'Blocked') return 'execution';
   if (!item.result) return item.execution_blocked ? 'execution' : null;
+  const conclusion = observationConclusionStatus(item);
+  if (conclusion === 'Unverified' && result.status === 'Pass') return 'evidence';
   if (observationVerdict(item) !== 'Fail') return null;
   const business = result.detail?.business_status === 'Fail' || category === 'assertion_failed' || Boolean(item.manual_mark);
   if (business) return item.evidence_valid ? 'business' : 'unverified';
-  // A replay that reported Pass but whose evidence no longer matches proves nothing about the product.
   return item.evidence_valid || result.status !== 'Pass' ? 'execution' : 'evidence';
 }
 
@@ -194,12 +410,10 @@ export function issueKinds(item) {
   const kinds = [];
   const replayed = replayIssueKind(item);
   if (replayed) kinds.push(replayed);
-  // A failure the tester recorded stays a finding even when the replay itself could not run.
   if (item.recording_result?.status === 'Fail') kinds.push('recording');
   return kinds;
 }
 
-/** Every case version with a failing or blocked observation, split into product defects and case problems. */
 export function caseProblems(snapshot, groups = null) {
   const found = [];
   for (const group of groups ?? logicalCases(snapshot)) {
@@ -230,10 +444,11 @@ function repairCases(snapshot, groups) {
     }));
 }
 
-function istqbConclusion(total, executed, failed, blocked, notRun) {
+function istqbConclusion(total, executed, failed, blocked, unverified, notRun) {
   if (failed > 0 && blocked > 0) return '存在失败与受阻用例';
   if (failed > 0) return '存在失败用例';
   if (blocked > 0) return '存在受阻用例';
+  if (unverified > 0) return `存在 ${unverified} 条缺少独立断言证据的未验证用例`;
   if (total === 0) return '暂无用例';
   if (executed === 0) return '尚未执行';
   if (notRun > 0) return `本次已执行 ${executed}/${total} 条通过，另有 ${notRun} 条未执行`;
@@ -247,18 +462,21 @@ export function istqbSummary(snapshot, groups = null) {
   const failed = list.filter((g) => g.status === 'Fail').length;
   const blockedGroups = list.filter((g) => isBlocked(g, snapshot));
   const blocked = blockedGroups.length;
-  const notRun = Math.max(0, total - passed - failed - blocked);
+  const unverified = list.filter((g) => g.conclusion_status === 'Unverified').length;
+  const notRun = Math.max(0, total - passed - failed - blocked - unverified);
   const executed = passed + failed + blockedGroups.filter((g) => g.items.some((item) => Boolean(item.result))).length;
-  const allPassed = total > 0 && passed === total && failed === 0 && blocked === 0 && notRun === 0;
+  const allPassed = total > 0 && passed === total && failed === 0 && blocked === 0 && unverified === 0 && notRun === 0;
   return {
     total,
     executed,
     passed,
     failed,
     blocked,
-    not_run: notRun,
+    unverified,
+    not_run: notRun + unverified,
+    strictly_not_run: notRun,
     all_passed: allPassed,
-    conclusion: istqbConclusion(total, executed, failed, blocked, notRun),
+    conclusion: istqbConclusion(total, executed, failed, blocked, unverified, notRun),
   };
 }
 
@@ -284,6 +502,56 @@ function snapshotAccounts(snapshot, groups) {
     }
   }
   return accounts;
+}
+
+export function evaluateSnapshotCoverage(snapshot, { root = workspace() } = {}) {
+  const existing = snapshot?.coverage ?? snapshot?.metadata?.coverage;
+  if (isRecord(existing) && isRecord(existing.metric_details) && isRecord(existing.evidence)) {
+    return existing;
+  }
+  const projectId = snapshot?.project_id || snapshot?.project?.id || '';
+  let inventory = snapshot?.inventory ?? snapshot?.sources?.inventory ?? null;
+  if (!inventory && projectId) {
+    try {
+      inventory = inventoryMod.getInventory(projectId, { root });
+    } catch {
+      inventory = null;
+    }
+  }
+  let requirements = snapshot?.requirements ?? snapshot?.sources?.requirements ?? null;
+  if (!requirements && projectId) {
+    try {
+      requirements = readRequirementRecords(projects.path(projectId, root));
+    } catch {
+      requirements = [];
+    }
+  }
+  const caseItems = Array.isArray(snapshot?.cases) ? snapshot.cases : [];
+  const definitions = caseItems.map((item) => stripTransientDefinitionBinding(item.definition)).filter(isRecord);
+  const executions = [];
+  for (const item of caseItems) {
+    if (!item?.result || !item?.definition?.id) continue;
+    const expectedHash = resolveItemExpectedCaseHash(item, item.definition);
+    const boundCaseId = String(item?.case_id ?? item.definition?.bound_case_id ?? '').trim();
+    executions.push({
+      ...item.result,
+      case_id: item.definition.id,
+      ...(expectedHash ? { expected_case_content_hash: expectedHash } : {}),
+      ...(boundCaseId ? { bound_case_id: boundCaseId } : {}),
+      evidence_valid: item.evidence_valid !== false,
+      stale_evidence: Boolean(item.stale_evidence || item.result.stale_evidence),
+    });
+  }
+  return evaluateCoverageEngine({
+    inventory,
+    scope: snapshot?.scope ?? snapshot?.sources?.scope ?? null,
+    design: snapshot?.design ?? snapshot?.sources?.design ?? { cases: definitions },
+    requirements,
+    outOfScope: snapshot?.out_of_scope ?? snapshot?.sources?.out_of_scope ?? null,
+    cases: definitions,
+    executions,
+    replays: snapshot?.replays ?? null,
+  });
 }
 
 export function taskSummary(snapshot) {
@@ -312,8 +580,9 @@ export function taskSummary(snapshot) {
     if (group.status !== 'Pass' || reasons.length) {
       issues.push({
         case_id: group.definition.id,
-        status: group.status,
+        status: group.conclusion_status ?? group.status,
         blocked: isBlocked(group, snapshot),
+        unverified: group.conclusion_status === 'Unverified',
         reason: [...new Set(reasons)].join('；'),
         run_ids: group.run_ids,
       });
@@ -341,13 +610,14 @@ export function taskSummary(snapshot) {
     passed: istqb.passed,
     failed: istqb.failed,
     blocked: istqb.blocked,
+    unverified: istqb.unverified,
     not_run: istqb.not_run,
     conclusion: istqb.conclusion,
     accounts,
     account: accounts.join('、'),
     repair_cases: repairCases(snapshot, groups),
     issues,
-    coverage: snapshot.coverage || null,
+    coverage: snapshot.coverage || snapshot.metadata?.coverage || null,
     run_ids: snapshot.run_ids || [],
     environment: [...new Set(environments)],
   };
@@ -443,6 +713,7 @@ function replaySnapshotCases(run, results, root = workspace()) {
       ...(runAccount ? { account: runAccount } : {}),
     },
   };
+  const reqMap = resolveRequirementModuleMap(run.project_id, root);
   let cases;
   if (evidence && run.family === 'load') {
     cases = loadLoadCases(run, results, evidence);
@@ -451,18 +722,20 @@ function replaySnapshotCases(run, results, root = workspace()) {
   } else {
     const byCase = new Map();
     for (const row of results) {
-      if (!row.prerequisite) byCase.set(row.case_id, row);
+      if (!row.prerequisite) byCase.set(row.case_id, { ...row, run_trigger: run.trigger });
     }
     cases = [];
     for (const identity of manifest.selected) {
       const res = byCase.get(identity) ?? null;
       const definition = manifest.cases[identity] ?? { id: identity, title: res ? res.case_title : identity };
+      const resolvedMod = inferModuleFromRequirements(definition, reqMap);
       cases.push({
         definition,
         result: res,
         run_id: run.id,
         evidence_valid: Boolean(evidence && res && evidence.result(res)),
         note: res ? '' : `任务结束时没有此用例的实际结果；${run.reason || run.status}`,
+        ...(resolvedMod && resolvedMod !== '未分组' ? { resolved_module: resolvedMod } : {}),
       });
     }
   }
@@ -579,6 +852,7 @@ export function recordingIdentity(projectId, recording, cases) {
 
 export function recordingSnapshot(projectId, recording, cases, { root = workspace() } = {}) {
   const identity = recordingIdentity(projectId, recording, cases);
+  const reqMap = resolveRequirementModuleMap(projectId, root);
   return {
     schema: 1,
     kind: 'recording',
@@ -589,15 +863,19 @@ export function recordingSnapshot(projectId, recording, cases, { root = workspac
     status: 'Unverified',
     session_id: recording.session_id || '',
     run_ids: [],
-    cases: cases.map((c) => ({
-      definition: structuredClone(c),
-      result: null,
-      evidence_valid: false,
-      recording_result: c.extensions?.recording_result || {
-        status: 'Unverified',
-        reason: '录制候选尚未回放，未证明可复用',
-      },
-    })),
+    cases: cases.map((c) => {
+      const resolvedMod = inferModuleFromRequirements(c, reqMap);
+      return {
+        definition: structuredClone(c),
+        result: null,
+        evidence_valid: false,
+        ...(resolvedMod && resolvedMod !== '未分组' ? { resolved_module: resolvedMod } : {}),
+        recording_result: c.extensions?.recording_result || {
+          status: 'Unverified',
+          reason: '录制候选尚未回放，未证明可复用',
+        },
+      };
+    }),
     results: [],
     sources: Object.fromEntries(['started_at', 'start_url', 'workflow_binding', 'operations'].map((k) => [k, recording[k] ?? null])),
     notes: ['这是本次录制候选的定义快照，尚未回放，不等于已入库的可复用案例。录制中的断言观察单独保留，不借用其他任务的最近结果。'],
@@ -644,9 +922,11 @@ export function _unexecuted(documents, covered) {
   return rows;
 }
 
-function candidateDeliveryItem(candMeta, { root = workspace() } = {}) {
+function candidateDeliveryItem(candMeta, { root = workspace(), reqModuleMap = new Map() } = {}) {
   const found = candidatePublication.getCandidateCase(candMeta.candidate_id, candMeta.case_id, { root });
   const caseObj = found.case_obj;
+  const resolvedMod = inferModuleFromRequirements(caseObj, reqModuleMap);
+  const modExtra = resolvedMod && resolvedMod !== '未分组' ? { resolved_module: resolvedMod } : {};
   if (found.last_run_id) {
     const resRow = one(
       'SELECT * FROM results WHERE run_id = ? AND case_id = ? ORDER BY id DESC LIMIT 1',
@@ -658,10 +938,10 @@ function candidateDeliveryItem(candMeta, { root = workspace() } = {}) {
       const valid = Boolean(runRow && executionInputs.resultEvidence(runRow, resRow, caseObj, { root }));
       return {
         definition: caseObj,
-        result: { ...resRow, detail: parseJson(resRow.detail, {}) },
+        result: { ...resRow, run_trigger: runRow?.trigger ?? '', detail: parseJson(resRow.detail, {}) },
         run_id: resRow.run_id,
         evidence_valid: valid,
-        // What the tester saw while recording stays with the case, whatever the replay shows.
+        ...modExtra,
         ...(caseObj.extensions?.recording_result ? { recording_result: caseObj.extensions.recording_result } : {}),
         note: found.unpublished_reason || (valid ? '' : '执行证据不足或未通过冷启验真'),
       };
@@ -673,6 +953,7 @@ function candidateDeliveryItem(candMeta, { root = workspace() } = {}) {
     result: null,
     run_id: found.last_run_id || '',
     evidence_valid: false,
+    ...modExtra,
     note: fallbackReason,
     ...(found.unpublished_reason ? { recording_result: { status: 'Fail', reason: found.unpublished_reason } } : {}),
   };
@@ -682,10 +963,10 @@ function overallProjectStatus(cases) {
   let hasBlocked = false;
   let hasPass = false;
   for (const item of cases) {
-    const v = observationVerdict(item);
-    if (v === 'Fail') return 'Fail';
-    if (item.result?.status === 'Blocked' || item.result?.category === 'blocked') hasBlocked = true;
-    if (v === 'Pass') hasPass = true;
+    const c = observationConclusionStatus(item);
+    if (c === 'Fail') return 'Fail';
+    if (c === 'Blocked') hasBlocked = true;
+    if (c === 'Pass') hasPass = true;
   }
   if (hasBlocked) return 'Blocked';
   return hasPass ? 'Pass' : 'Unverified';
@@ -693,30 +974,34 @@ function overallProjectStatus(cases) {
 
 export function projectDeliverySnapshot(projectId, {
   checklist = null,
-  includeCandidates = true, verificationRunIds = [], coverageReason = '', blocker = null, root = workspace(),
+  includeCandidates = true,
+  verificationRunIds = [],
+  coverageReason = '',
+  blocker = null,
+  root = workspace(),
 } = {}) {
   const projectInfo = readProjectInfo(projectId, root);
-  const ids = checklist ? new Set(checklist.items.map(item => item.done).filter(Boolean)) : null;
-  const definitions = projects.cases(projectId, { root }).filter(c => !ids || ids.has(c.id));
+  const reqModuleMap = resolveRequirementModuleMap(projectId, root);
+  const ids = checklist ? new Set(checklist.items.map((item) => item.done).filter(Boolean)) : null;
+  const definitions = projects.cases(projectId, { root }).filter((c) => !ids || ids.has(c.id));
   const latest = latestPublishedResults(projectId, definitions, root, { runIds: ids ? verificationRunIds : null });
   const cases = [];
   const runIds = new Set(Array.isArray(verificationRunIds) ? verificationRunIds.filter(Boolean) : []);
   for (const c of definitions) {
-    const item = currentCaseItem(projectId, c, latest[c.id] ?? null, { root });
+    const item = currentCaseItem(projectId, c, latest[c.id] ?? null, { root, reqModuleMap });
     cases.push(item);
     if (item.run_id) runIds.add(item.run_id);
   }
   if (includeCandidates) {
     for (const candMeta of candidatePublication.listUnpublished({ projectIds: [projectId], root })) {
       if (ids && !ids.has(candMeta.case_id)) continue;
-      const item = candidateDeliveryItem(candMeta, { root });
+      const item = candidateDeliveryItem(candMeta, { root, reqModuleMap });
       cases.push(item);
       if (item.run_id) runIds.add(item.run_id);
     }
   }
   const targetUrl = formatTargetUrl(projectInfo.start_url, projectInfo.base_url, projectId);
   const environment = targetUrl ? [`被测地址：${targetUrl}`] : [];
-  // The account under test is the one the project's login case signs in with.
   const loginId = projects.auth(projectId, root)?.ui_case;
   const account = loginAccount(loginId ? definitions.find((c) => c.id === loginId) : null);
   const summaryRows = cases.map((item) => item.result).filter(Boolean);
@@ -733,8 +1018,15 @@ export function projectDeliverySnapshot(projectId, {
     cases,
     results: summaryRows,
     environment,
-    notes: [...(checklist ? ['本次清单共 ' + checklist.items.length + ' 项，已提交 ' + checklist.items.filter(i => i.done).length + ' 项。',
-      ...checklist.items.filter(i => !i.done).map(i => '未提交：' + i.title)] : []), '通过冷启验真的用例已入正式用例库，未通过或受阻用例留作候选并写入本报告与 Bug 清单。'],
+    notes: [
+      ...(checklist
+        ? [
+            `本次清单共 ${checklist.items.length} 项，已提交 ${checklist.items.filter((i) => i.done).length} 项。`,
+            ...checklist.items.filter((i) => !i.done).map((i) => `未提交：${i.title}`),
+          ]
+        : []),
+      '通过冷启验真且具备独立断言证据的用例已入正式用例库；缺少断言证据的通过记录标记为未验证。',
+    ],
     crud: { modules: crudCoverage(cases.map((item) => item.definition)), reason: String(coverageReason || '').trim() },
     ...(isRecord(blocker) ? { blocker: { category: String(blocker.category || ''), reason: String(blocker.reason || '') } } : {}),
     metadata: {

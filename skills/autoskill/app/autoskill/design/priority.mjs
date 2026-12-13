@@ -1,7 +1,7 @@
 // Deterministic risk and priority scorer (P0 | P1 | P2).
-// Scores scenarios based on domain risk (auth, payment, delete, write, boundary, required, state-transition).
+// Scores scenarios based on domain risk (auth, payment, delete, write, boundary, required, state-transition, critical rule).
 
-const AUTH_RE = /(?:auth|login|signin|sign_in|password|passwd|token|jwt|session|otp|captcha|permission|role|rbac|access|登录|密码|权限|验证码)/i;
+const AUTH_RE = /(?:auth|login|signin|sign_in|password|passwd|token|jwt|session|otp|captcha|permission|role|rbac|access|403|forbidden|登录|密码|权限|角色|验证码)/i;
 const PAYMENT_RE = /(?:pay|payment|checkout|billing|invoice|price|amount|refund|order|balance|wallet|credit|charge|支付|结算|金额|退款|订单|余额)/i;
 const DELETE_RE = /(?:delete|destroy|remove|purge|revoke|drop|archive|删除|销毁|作废|注销)/i;
 const WRITE_RE = /(?:create|update|edit|save|submit|publish|upload|import|enable|disable|创建|新增|编辑|修改|保存|提交|发布|上传)/i;
@@ -52,21 +52,21 @@ function scoreMethodRisk(scenario, reasons) {
   const partition = cleanText(scenario.partition_key).toLowerCase();
   let score = 0;
 
-  if (method === 'state_transition') {
-    score += 30;
-    reasons.push('method:state_transition');
-  } else if (method === 'boundary') {
-    score += 25;
-    reasons.push('method:boundary');
-  } else if (method === 'decision_table') {
-    score += 25;
-    reasons.push('method:decision_table');
-  } else if (method === 'equivalence') {
-    score += 15;
-    reasons.push('method:equivalence');
-  } else if (method === 'pairwise') {
-    score += 10;
-    reasons.push('method:pairwise');
+  if (scenario.meta?.critical_rule === true) {
+    score += 50;
+    reasons.push('rule:critical_rule');
+  }
+
+  const methodScores = {
+    state_transition: 30,
+    boundary: 25,
+    decision_table: 25,
+    equivalence: 15,
+    pairwise: 10,
+  };
+  if (Object.hasOwn(methodScores, method)) {
+    score += methodScores[method];
+    reasons.push(`method:${method}`);
   }
 
   if (partition.includes('required')) {
@@ -88,6 +88,10 @@ export function scoreScenarioPriority(scenario = {}, context = {}) {
   const reasons = [];
   const blob = scenarioTextBlob(scenario, isRecord(context) ? context : {});
   const score = scoreDomainRisk(blob, reasons) + scoreMethodRisk(scenario, reasons);
+
+  if (scenario.meta?.critical_rule === true && ['P0', 'P1', 'P2'].includes(scenario.priority)) {
+    return { priority: scenario.priority, score, reasons };
+  }
 
   let priority = 'P2';
   if (score >= 50) priority = 'P0';

@@ -1,20 +1,22 @@
 // The list of things one task has to test, owned by the server: registered once, ticked off by saved cases.
-// Supports both simple title checklists and structured feature_id/scenario_id/page/source entries.
+// Supports both simple title checklists and structured case_id/feature_id/scenario_id/page/source entries,
+// and synchronizes frozen design bindings with the task lifecycle engine.
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join } from 'node:path';
 import { localPath, workspace } from './paths.mjs';
 import { is_safe_upload_path } from './replay/ir.mjs';
+import { freezeDesignPlan } from './testing/lifecycle.mjs';
 import { decodeXmlEntities, loadWorkbook } from './xlsx.mjs';
 import { openZip } from './zip.mjs';
 
 const SAFE_ID = /[^A-Za-z0-9._-]/g;
 export const MAX_SCOPE_ITEMS = 2000;
 const MAX_FILE_BYTES = 20 * 1024 * 1024;
-// One page of a requirement document, sized to stay under the host's 8,192-character pruning threshold with the envelope.
 export const DOCUMENT_PAGE_CHARS = 6000;
 const CASE_SHEET = '功能测试用例';
 const COLUMN_PATTERNS = {
+  case_id: /用例编号|用例ID|case[_\s-]?id/i,
   title: /用例名称|用例标题|测试项|标题|名称|title|name/i,
   module: /功能需求追踪|所属模块|子项目|模块|module/i,
   feature_id: /功能点编号|功能编号|feature[_\s-]?id/i,
@@ -27,6 +29,8 @@ const COLUMN_PATTERNS = {
   expected: /预期结果|期望结果|预期|expected/i,
 };
 
+const scopeIdentityRegistry = new Map();
+
 export class ScopeError extends Error {
   constructor(message) {
     super(message);
@@ -36,41 +40,77 @@ export class ScopeError extends Error {
 }
 
 const clean = (value) => String(value ?? '').replace(/\s+/g, ' ').trim();
-const multiline = (value) => String(value ?? '').replace(/\r\n?/g, '\n').split('\n').map((line) => line.trim()).filter(Boolean);
-// Titles are compared without the words every case title starts with and without punctuation.
-const titleKey = (value) => clean(value).toLowerCase().replace(/^(?:验证|测试|检查|校验)/, '').replace(/[\s，。、；：,.;:!！?？()（）【】[\]"'“”‘’\-_/]/g, '');
+const multiline = (value) =>
+  String(value ?? '')
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+const titleKey = (value) =>
+  clean(value)
+    .toLowerCase()
+    .replace(/^(?:验证|测试|检查|校验)/, '')
+    .replace(/[\s，。、；：,.;:!！?？()（）【】[\]"'“”‘’\-_/]/g, '');
 
-function scopeFile(projectId, root = workspace()) {
-  return join(localPath(root), 'test-scope', `${String(projectId || '').replace(SAFE_ID, '_') || 'default'}.json`);
+function scopeFile(scopeId, root = workspace()) {
+  return join(
+    localPath(root),
+    'test-scope',
+    `${String(scopeId || '').replace(SAFE_ID, '_') || 'default'}.json`,
+  );
 }
 
 export function taskKey(projectId, hostId, sessionId) {
-  const task = sessionId || hostId;
-  return task ? createHash('sha256').update(JSON.stringify([projectId, task])).digest('hex') : projectId;
+  const task = clean(sessionId) || clean(hostId);
+  const key = task
+    ? createHash('sha256').update(JSON.stringify([projectId, task])).digest('hex')
+    : projectId;
+  if (projectId) {
+    if (scopeIdentityRegistry.size >= 512 && !scopeIdentityRegistry.has(key)) {
+      scopeIdentityRegistry.delete(scopeIdentityRegistry.keys().next().value);
+    }
+    scopeIdentityRegistry.set(key, {
+      projectId: clean(projectId),
+      hostId: clean(hostId),
+      sessionId: clean(sessionId),
+      taskId: task || 'default',
+    });
+  }
+  return key;
 }
 
-function readStored(projectId, root) {
+function readStored(scopeId, root) {
   try {
-    const data = JSON.parse(readFileSync(scopeFile(projectId, root), 'utf8'));
+    const data = JSON.parse(readFileSync(scopeFile(scopeId, root), 'utf8'));
     return data && typeof data === 'object' && Array.isArray(data.items) ? data : null;
   } catch {
     return null;
   }
 }
 
-function writeStored(projectId, source, items, root) {
-  const file = scopeFile(projectId, root);
+function writeStored(scopeId, source, items, meta, root) {
+  const file = scopeFile(scopeId, root);
   mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(`${file}.tmp`, JSON.stringify({ schema: 2, project_id: projectId, source, items, updated_at: new Date().toISOString() }, null, 2));
+  const payload = {
+    schema: 2,
+    project_id: meta.projectId || scopeId,
+    ...(meta.taskId ? { task_id: meta.taskId } : {}),
+    ...(meta.hostId ? { host_session_id: meta.hostId } : {}),
+    source,
+    items,
+    updated_at: new Date().toISOString(),
+  };
+  writeFileSync(`${file}.tmp`, JSON.stringify(payload, null, 2));
   renameSync(`${file}.tmp`, file);
 }
 
 function optionalStructuredFields(source) {
   const fields = {};
   const pairs = [
+    ['case_id', clean(source.case_id ?? source.id), 120],
     ['feature_id', clean(source.feature_id), 120],
     ['feature_name', clean(source.feature_name), 200],
-    ['scenario_id', clean(source.scenario_id), 120],
+    ['scenario_id', clean(source.scenario_id ?? source.scenario), 120],
     ['scenario_type', clean(source.scenario_type), 60],
     ['requirement_id', clean(source.requirement_id), 120],
     ['page', clean(source.page ?? source.route ?? source.url), 200],
@@ -94,56 +134,166 @@ function normalizeItem(raw) {
   if (!source || typeof source !== 'object') return null;
   const structured = optionalStructuredFields(source);
   const fallbackTitle = clean(`${structured.feature_id || ''} ${structured.scenario_id || ''}`);
-  const title = clean(source.title ?? source.name ?? structured.feature_name ?? fallbackTitle).slice(0, 200);
+  const title = clean(
+    source.title ?? source.name ?? structured.feature_name ?? fallbackTitle,
+  ).slice(0, 200);
   if (!title) return null;
-  const steps = Array.isArray(source.steps) ? source.steps.map(clean).filter(Boolean) : multiline(source.steps);
-  const expected = Array.isArray(source.expected) ? source.expected.map(clean).filter(Boolean) : multiline(source.expected);
+  const steps = Array.isArray(source.steps)
+    ? source.steps.map(clean).filter(Boolean)
+    : multiline(source.steps);
+  const expected = Array.isArray(source.expected)
+    ? source.expected.map(clean).filter(Boolean)
+    : multiline(source.expected);
   return {
     title,
     ...structured,
     ...(clean(source.module) ? { module: clean(source.module).slice(0, 80) } : {}),
-    ...(clean(source.preconditions) ? { preconditions: clean(source.preconditions).slice(0, 300) } : {}),
+    ...(clean(source.preconditions)
+      ? { preconditions: clean(source.preconditions).slice(0, 300) }
+      : {}),
     ...(steps.length ? { steps: steps.slice(0, 30) } : {}),
     ...(expected.length ? { expected: expected.slice(0, 30) } : {}),
   };
 }
 
-/** The checklist of a project, or null when none was registered. Items are numbered from 1. */
+function itemSpecSignature(item) {
+  const {
+    done: _done,
+    run_ids: _runs,
+    case_id: cid,
+    feature_id: fid,
+    scenario_id: sid,
+    auto_ids: autoIds,
+    ...spec
+  } = item;
+  return JSON.stringify({
+    ...spec,
+    case_id: autoIds?.case_id ? '' : (cid ?? ''),
+    feature_id: autoIds?.feature_id ? '' : (fid ?? ''),
+    scenario_id: autoIds?.scenario_id ? '' : (sid ?? ''),
+  });
+}
+
+function assignDeterministicScopeIds(items) {
+  return items.map((item, idx) => {
+    const num = String(idx + 1).padStart(3, '0');
+    const prevAuto = item.auto_ids || {};
+    const autoCase = Boolean(prevAuto.case_id || !item.case_id);
+    const autoFeat = Boolean(prevAuto.feature_id || !item.feature_id);
+    const autoScen = Boolean(prevAuto.scenario_id || !item.scenario_id);
+    return {
+      ...item,
+      case_id: autoCase ? `TC-${num}` : item.case_id,
+      feature_id: autoFeat ? `F-${num}` : item.feature_id,
+      scenario_id: autoScen ? `S-${num}` : item.scenario_id,
+      ...(autoCase || autoFeat || autoScen
+        ? { auto_ids: { ...(autoCase ? { case_id: true } : {}), ...(autoFeat ? { feature_id: true } : {}), ...(autoScen ? { scenario_id: true } : {}) } }
+        : {}),
+    };
+  });
+}
+
+function syncScopeToLifecycleFreeze(scopeId, items, root) {
+  const identity = scopeIdentityRegistry.get(scopeId) || {
+    projectId: /^[0-9a-f]{64}$/.test(String(scopeId || '')) ? '' : clean(scopeId),
+    hostId: '',
+    sessionId: '',
+    taskId: 'default',
+  };
+  if (!identity.projectId) return identity;
+  const cases = items
+    .filter((item) => !item.out_of_scope)
+    .map((item) => ({
+      id: item.case_id,
+      case_id: item.case_id,
+      feature_id: item.feature_id,
+      scenario_id: item.scenario_id,
+      title: item.title,
+      module: item.module || '默认模块',
+      priority: item.priority || 'P1',
+      preconditions: item.preconditions || '已进入目标页面',
+      steps: item.steps?.length ? item.steps : [item.title],
+      expected: item.expected?.length ? item.expected : [`${item.title} 符合预期`],
+    }));
+  if (!cases.length) return identity;
+  const targets = new Set([identity.taskId || 'default']);
+  if (identity.sessionId) targets.add(identity.sessionId);
+  if (identity.hostId) targets.add(identity.hostId);
+  for (const tid of targets) {
+    freezeDesignPlan(
+      identity.projectId,
+      { cases },
+      { taskId: tid, session: tid, root },
+    );
+  }
+  return identity;
+}
+
 export function readScope(projectId, { root = workspace() } = {}) {
   const stored = projectId ? readStored(projectId, root) : null;
   if (!stored?.items.length) return null;
-  return { source: String(stored.source || 'items'), items: stored.items.map((item, index) => ({ n: index + 1, ...item })) };
+  return {
+    project_id: stored.project_id || projectId,
+    ...(stored.task_id ? { task_id: stored.task_id } : {}),
+    source: String(stored.source || 'items'),
+    items: stored.items.map((item, index) => ({ n: index + 1, ...item })),
+  };
 }
 
-/**
- * Register the checklist. The same list sent again keeps what was already ticked; `append` adds to the existing list;
- * a different list replaces it, because it describes a new task.
- */
-export function setScope(projectId, rawItems, { source = 'items', append = false, root = workspace() } = {}) {
+export function setScope(
+  projectId,
+  rawItems,
+  { source = 'items', append = false, syncLifecycle = true, root = workspace() } = {},
+) {
   const incoming = (Array.isArray(rawItems) ? rawItems : []).map(normalizeItem).filter(Boolean);
-  if (!incoming.length) throw new ScopeError('scope.set 需要 items（要测的条目标题或结构化条目数组）或 file（用例/需求文件的绝对路径）');
+  if (!incoming.length) {
+    throw new ScopeError(
+      'scope.set 需要 items（要测的条目标题或结构化条目数组）或 file（用例/需求文件的绝对路径）',
+    );
+  }
   const stored = readStored(projectId, root);
-  const definition = ({ done, run_ids, ...spec }) => JSON.stringify(spec);
-  const items = append ? [...(stored?.items ?? [])] : [];
-  const seen = new Set(items.map(definition));
+  const prevBySig = new Map();
+  for (const prev of stored?.items ?? []) {
+    const sig = itemSpecSignature(prev);
+    if (!prevBySig.has(sig)) prevBySig.set(sig, prev);
+  }
+  const baseItems = append ? [...(stored?.items ?? [])] : [];
+  const seen = new Set(baseItems.map(itemSpecSignature));
   for (const item of incoming) {
-    const key = definition(item);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    items.push(item);
+    const sig = itemSpecSignature(item);
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+    const matchedPrev = !append ? prevBySig.get(sig) : null;
+    baseItems.push(
+      matchedPrev
+        ? {
+            ...item,
+            ...(matchedPrev.done !== undefined ? { done: matchedPrev.done } : {}),
+            ...(matchedPrev.run_ids !== undefined ? { run_ids: matchedPrev.run_ids } : {}),
+          }
+        : item,
+    );
   }
-  if (!append && stored && JSON.stringify(items.map(definition)) === JSON.stringify(stored.items.map(definition))) {
-    return readScope(projectId, { root });
+  const items = assignDeterministicScopeIds(baseItems);
+  if (items.length > MAX_SCOPE_ITEMS) {
+    throw new ScopeError(`清单最多 ${MAX_SCOPE_ITEMS} 条，这次共 ${items.length} 条：先按模块分批测`);
   }
-  if (items.length > MAX_SCOPE_ITEMS) throw new ScopeError(`清单最多 ${MAX_SCOPE_ITEMS} 条，这次共 ${items.length} 条：先按模块分批测`);
-  writeStored(projectId, append && stored?.source ? stored.source : source, items, root);
+  const identity = syncLifecycle
+    ? syncScopeToLifecycleFreeze(projectId, items, root)
+    : (scopeIdentityRegistry.get(projectId) || { projectId });
+  writeStored(projectId, append && stored?.source ? stored.source : source, items, identity, root);
   return readScope(projectId, { root });
 }
 
-function findTickIndex(items, { item, title, scenarioId, featureId }) {
+function findTickIndex(items, { item, title, caseId, scenarioId, featureId }) {
   const number = Number(item);
   if (item !== null && item !== '' && Number.isInteger(number) && number >= 1 && number <= items.length) {
     return number - 1;
+  }
+  const cleanCid = clean(caseId);
+  if (cleanCid) {
+    const cMatches = items.filter((entry) => entry.case_id === cleanCid);
+    if (cMatches.length === 1) return items.indexOf(cMatches[0]);
   }
   const cleanSc = clean(scenarioId);
   if (cleanSc) {
@@ -163,13 +313,19 @@ function findTickIndex(items, { item, title, scenarioId, featureId }) {
   return -1;
 }
 
-/**
- * Mark the item a saved case covers: by its number, unique scenario_id/feature_id, or unique title.
- * Returns the item, or null when the case is outside the list.
- */
 export function tickScope(
   projectId,
-  { item = null, title = '', scenarioId = '', scenario_id = '', featureId = '', feature_id = '', caseId = '', runIds = [] } = {},
+  {
+    item = null,
+    title = '',
+    designCaseId = '',
+    scenarioId = '',
+    scenario_id = '',
+    featureId = '',
+    feature_id = '',
+    caseId = '',
+    runIds = [],
+  } = {},
   { root = workspace() } = {},
 ) {
   const stored = projectId ? readStored(projectId, root) : null;
@@ -177,16 +333,21 @@ export function tickScope(
   const index = findTickIndex(stored.items, {
     item,
     title,
+    caseId: designCaseId,
     scenarioId: scenarioId || scenario_id,
     featureId: featureId || feature_id,
   });
   if (index < 0) return null;
   stored.items[index] = { ...stored.items[index], done: caseId, run_ids: runIds };
-  writeStored(projectId, stored.source, stored.items, root);
+  const identity = scopeIdentityRegistry.get(projectId) || {
+    projectId: stored.project_id || projectId,
+    taskId: stored.task_id || '',
+    hostId: stored.host_session_id || '',
+  };
+  writeStored(projectId, stored.source, stored.items, identity, root);
   return { n: index + 1, ...stored.items[index] };
 }
 
-/** Counts and the next open items, for the status line and the report gate. */
 export function scopeProgress(scope, { next = 3 } = {}) {
   if (!scope) return null;
   const open = scope.items.filter((item) => !item.done && !item.out_of_scope);
@@ -195,6 +356,7 @@ export function scopeProgress(scope, { next = 3 } = {}) {
     done: scope.items.filter((item) => Boolean(item.done)).length,
     remaining: open.slice(0, next).map((item) => ({
       n: item.n,
+      ...(item.case_id ? { case_id: item.case_id } : {}),
       title: item.title,
       ...(item.feature_id ? { feature_id: item.feature_id } : {}),
       ...(item.scenario_id ? { scenario_id: item.scenario_id } : {}),
@@ -210,16 +372,22 @@ export function scopeProgress(scope, { next = 3 } = {}) {
 function workbookCases(file) {
   const book = loadWorkbook(file);
   const sheet = book.has(CASE_SHEET) ? book.getSheet(CASE_SHEET) : book.worksheets[0];
-  const rows = [...sheet.iter_rows({ values_only: true })].map((row) => row.map((cell) => String(cell ?? '').trim()));
-  // The header is the first of the leading rows that names a title column; anything above it is a banner.
-  const headerAt = rows.slice(0, 6).findIndex((row) => row.some((cell) => cell && cell.length <= 12 && COLUMN_PATTERNS.title.test(cell)));
+  const rows = [...sheet.iter_rows({ values_only: true })].map((row) =>
+    row.map((cell) => String(cell ?? '').trim()),
+  );
+  const headerAt = rows
+    .slice(0, 6)
+    .findIndex((row) => row.some((cell) => cell && cell.length <= 12 && COLUMN_PATTERNS.title.test(cell)));
   if (headerAt < 0) return { cases: [], rows };
   const columns = {};
   for (const [field, pattern] of Object.entries(COLUMN_PATTERNS)) {
-    const at = rows[headerAt].findIndex((cell, index) => cell && pattern.test(cell) && !Object.values(columns).includes(index));
+    const at = rows[headerAt].findIndex(
+      (cell, index) => cell && pattern.test(cell) && !Object.values(columns).includes(index),
+    );
     if (at >= 0) columns[field] = at;
   }
-  const cases = rows.slice(headerAt + 1)
+  const cases = rows
+    .slice(headerAt + 1)
     .map((row) => Object.fromEntries(Object.entries(columns).map(([field, at]) => [field, row[at] ?? ''])))
     .filter((item) => clean(item.title));
   return { cases, rows };
@@ -227,18 +395,26 @@ function workbookCases(file) {
 
 function wordText(file) {
   const xml = openZip(file).readText('word/document.xml');
-  return xml.split(/<\/w:p>/).map((paragraph) => decodeXmlEntities(
-    paragraph.replace(/<w:tab\b[^>]*\/>/g, '\t').replace(/<w:br\b[^>]*\/>/g, '\n').replace(/<\/w:tc>/g, ' | ').replace(/<[^>]+>/g, ''),
-  ).trim()).filter(Boolean).join('\n');
+  return xml
+    .split(/<\/w:p>/)
+    .map((paragraph) =>
+      decodeXmlEntities(
+        paragraph
+          .replace(/<w:tab\b[^>]*\/>/g, '\t')
+          .replace(/<w:br\b[^>]*\/>/g, '\n')
+          .replace(/<\/w:tc>/g, ' | ')
+          .replace(/<[^>]+>/g, ''),
+      ).trim(),
+    )
+    .filter(Boolean)
+    .join('\n');
 }
 
-/**
- * Read a file the user supplied. A test-case workbook becomes checklist items directly; a requirement document comes back
- * as text, one page at a time, for the model to turn into items.
- */
 export function readScopeSource(path, { offset = 0 } = {}) {
   const file = String(path || '').trim();
-  if (!file || !isAbsolute(file)) throw new ScopeError('file 需要是用户给的文件的绝对路径（.xlsx 用例表，或 .docx / .md / .txt 需求文档）');
+  if (!file || !isAbsolute(file)) {
+    throw new ScopeError('file 需要是用户给的文件的绝对路径（.xlsx 用例表，或 .docx / .md / .txt 需求文档）');
+  }
   if (!is_safe_upload_path(file)) throw new ScopeError('这个路径不能读取');
   if (!existsSync(file) || !statSync(file).isFile()) throw new ScopeError(`找不到文件：${file}`);
   if (statSync(file).size > MAX_FILE_BYTES) throw new ScopeError('文件超过 20MB，先拆小再读');
@@ -248,7 +424,10 @@ export function readScopeSource(path, { offset = 0 } = {}) {
     if (kind === '.xlsx') {
       const { cases, rows } = workbookCases(file);
       if (cases.length) return { kind: 'cases', items: cases };
-      text = rows.filter((row) => row.some(Boolean)).map((row) => row.filter(Boolean).join(' | ')).join('\n');
+      text = rows
+        .filter((row) => row.some(Boolean))
+        .map((row) => row.filter(Boolean).join(' | '))
+        .join('\n');
     } else if (kind === '.docx') {
       text = wordText(file);
     } else if (['.md', '.txt', '.csv', '.json'].includes(kind)) {
@@ -258,10 +437,17 @@ export function readScopeSource(path, { offset = 0 } = {}) {
     }
   } catch (error) {
     if (error instanceof ScopeError) throw error;
-    throw new ScopeError(`文件读不出来（${String(error?.message || error).slice(0, 160)}）：确认它没有损坏、没有加密`);
+    throw new ScopeError(
+      `文件读不出来（${String(error?.message || error).slice(0, 160)}）：确认它没有损坏、没有加密`,
+    );
   }
   const start = Math.max(0, Math.min(Number(offset) || 0, text.length));
   const page = text.slice(start, start + DOCUMENT_PAGE_CHARS);
   const nextOffset = start + page.length;
-  return { kind: 'text', text: page, total_chars: text.length, ...(nextOffset < text.length ? { next_offset: nextOffset } : {}) };
+  return {
+    kind: 'text',
+    text: page,
+    total_chars: text.length,
+    ...(nextOffset < text.length ? { next_offset: nextOffset } : {}),
+  };
 }

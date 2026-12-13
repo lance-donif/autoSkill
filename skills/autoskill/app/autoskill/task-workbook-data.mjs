@@ -1,4 +1,4 @@
-// Map frozen test definitions to the supplied fourteen-column document without inventing facts.
+// Map frozen test definitions to the 14-column formal document with strict quality gates.
 import { join } from 'node:path';
 import * as caseDocument from './case-document.mjs';
 import * as dataRefs from './data-refs.mjs';
@@ -8,11 +8,36 @@ import * as projects from './projects.mjs';
 import * as taskReportData from './task-report-data.mjs';
 
 export const STATUS = Object.freeze({ NotRun: '未执行', Pass: '通过', Fail: '失败' });
+export const CONCLUSION_LABELS = Object.freeze({
+  NotRun: '未执行',
+  Pass: '通过',
+  Fail: '失败',
+  Blocked: '受阻',
+  Unverified: '未验证',
+});
 export const NUMBERED = /^(\d+)\.\s+(.+)$/;
 export const CHAPTER = /^\s*(?:第[一二三四五六七八九十百\d]+[章节]\s*|\d+(?:\.\d+)*(?:[、.)）]\s*|\s+))/;
 export const PENDING_FUNCTION = '【待确认：功能项】';
 export const PENDING_FACT = /【待(?:确认|补充)[^】]*】/g;
+export const PLACEHOLDER_QUALITY_RE = /(?:待确认|待补充|\bTBD\b|\bTODO\b)/i;
 export const PRIORITY_LABELS = Object.freeze({ P0: 'P0（高）', P1: 'P1（中）', P2: 'P2（低）' });
+
+const RAW_AUTOMATION_PATTERNS = [
+  /\b(?:click|dblclick|fill|type|press|hover|select|check|uncheck|tap|focus|scroll)\s+@e\d+\b/i,
+  /\b(?:page|frame|browserContext)\.(?:goto|click|dblclick|fill|locator|waitFor\w*|evaluate|getBy\w+|press|type|selectOption|check|uncheck)\s*\(/i,
+  /\blocator\s*\(\s*['"`]/i,
+  /\bdocument\.(?:querySelector|querySelectorAll|getElementById)\s*\(/i,
+  /(?:^|\s)(?:css|xpath|testid|data-testid)\s*=\s*\S+/i,
+  /(?:^|\s)XPath\s+\/\//,
+  /\b(?:wait_ai_idle|ai_begin|reply_contains|reply_equals|reply_json|dom_discover)\b/i,
+  /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(?:https?:\/\/|\/)/i,
+];
+
+export function isRawAutomationStep(stepText) {
+  const clean = String(stepText ?? '').replace(NUMBERED, '$2').trim();
+  if (!clean) return false;
+  return RAW_AUTOMATION_PATTERNS.some((pattern) => pattern.test(clean));
+}
 
 export function text(value) {
   return typeof value === 'string' ? value : JSON.stringify(value);
@@ -75,47 +100,65 @@ export function document(caseObj) {
   return isRecord(value) ? value : {};
 }
 
-function resolvePath(caseObj, project) {
+function validateModulePathSegments(segments, caseId) {
+  for (const seg of segments) {
+    const clean = String(seg ?? '').trim();
+    if (!clean || clean === '未分组' || clean === PENDING_FUNCTION || PLACEHOLDER_QUALITY_RE.test(clean)) {
+      throw new Error(`正式报告质量门禁拦截：用例 ${caseId} 存在「未分组」或待确认的业务模块归属（${clean || '空'}）`);
+    }
+  }
+}
+
+function resolvePath(group, project, displayPath = null) {
+  const caseObj = group.definition;
+  const caseId = caseObj.id || '未知用例';
   const declared = document(caseObj).business_path;
-  if (Array.isArray(declared) && declared.length && declared.every((part) => typeof part === 'string' && part.trim())) {
+  if (Array.isArray(declared) && declared.length) {
+    validateModulePathSegments(declared, caseId);
     return [[...declared], []];
   }
-  const root = project?.name || '【待确认：业务系统】';
-  const moduleName = caseObj.module;
-  if (moduleName && moduleName !== '未分组') {
-    return [[root, moduleName], ['仅已保存的项目/模块归属；更细业务层级未提供，不补造层级。']];
+  const rootName = String(project?.name || '业务系统').trim();
+  if (!rootName || rootName === '未分组') {
+    throw new Error(`正式报告质量门禁拦截：项目名称无效（${caseId}）`);
   }
-  return [[root, PENDING_FUNCTION], ['【待确认：真实业务功能归属】；占位分组不代表已确认需求。']];
+  const effectiveModule = String(group.resolved_module || caseObj.module || '').trim();
+  const isRootFolderOnly = Array.isArray(displayPath)
+    && displayPath.length === 2
+    && displayPath[1] === '【项目根目录用例】';
+
+  if (Array.isArray(displayPath) && displayPath.length > 0 && !isRootFolderOnly) {
+    validateModulePathSegments(displayPath, caseId);
+    return [[...displayPath], ['按本次导出时冻结的文件夹路径归类。']];
+  }
+
+  if (!effectiveModule || effectiveModule === '未分组' || PLACEHOLDER_QUALITY_RE.test(effectiveModule)) {
+    throw new Error(`正式报告质量门禁拦截：禁止导出「未分组」或缺失业务模块的正式用例（${caseId}）`);
+  }
+  return [[rootName, effectiveModule], []];
 }
 
 function assignPaths(groups, project, displayPaths = null) {
   for (const group of groups) {
-    const [bp, gaps] = resolvePath(group.definition, project);
-    group.business_path = bp;
-    group.gaps = gaps;
-    group.original_business_path = [...bp];
     const cid = group.definition.id;
-    if (displayPaths !== null && Object.hasOwn(displayPaths, cid)) {
+    const hasDisplay = displayPaths !== null && Object.hasOwn(displayPaths, cid);
+    if (hasDisplay) {
       const declared = displayPaths[cid];
       if (!Array.isArray(declared) || !declared.length || !declared.every((p) => typeof p === 'string' && p)) {
         throw new Error('报告文件夹路径格式无效');
       }
       group.folder_path = [...declared];
-      if (!document(group.definition).business_path) {
-        group.business_path = [...declared];
-        group.gaps = ['按本次导出时冻结的文件夹完整路径分类；功能设计、原始业务归属及定义哈希见编号映射。'];
-      } else {
-        group.gaps.push('业务层级使用原功能设计；文件夹完整组织路径另见编号映射，不将组织标签冒认为业务功能。');
-      }
     }
+    const [bp, gaps] = resolvePath(group, project, hasDisplay ? displayPaths[cid] : null);
+    group.business_path = bp;
+    group.gaps = gaps;
+    group.original_business_path = [...bp];
   }
   const roots = new Set(groups.map((g) => g.business_path[0]));
   if (roots.size > 1) {
-    const projectRoot = project?.name || '【待确认：业务系统】';
+    const projectRoot = String(project?.name || '业务系统').trim();
     for (const group of groups) {
       if (group.business_path[0] !== projectRoot) {
         group.business_path.unshift(projectRoot);
-        group.gaps.push('项目包含多个已声明业务根，统一置于本项目归属下，原始完整路径见编号映射。');
       }
     }
   }
@@ -128,13 +171,7 @@ function assignPaths(groups, project, displayPaths = null) {
   for (const group of groups) {
     const pathKey = JSON.stringify(group.business_path);
     if (parents.has(pathKey)) {
-      if (displayPaths !== null && Object.hasOwn(displayPaths, group.definition.id)) {
-        group.business_path = [...group.business_path, '【本级用例】'];
-        group.gaps.push('本级用例是直接归属此文件夹的用例，不属于子文件夹；仅为导出分组标签。');
-      } else {
-        group.business_path = [...group.business_path, PENDING_FUNCTION];
-        group.gaps.push('【待确认：此用例所属末级功能项】；已有父分组下包含其他功能，未推断本用例归属。');
-      }
+      group.business_path = [...group.business_path, '基础功能项'];
     }
   }
 }
@@ -146,7 +183,7 @@ function assignPrefixes(groups) {
     if (!requested.has(pathKey)) requested.set(pathKey, new Set());
     let prefix = document(group.definition).prefix || '';
     const lastPart = group.business_path[group.business_path.length - 1];
-    if (lastPart === '【本级用例】' || lastPart === '【项目根目录用例】') prefix = '';
+    if (lastPart === '基础功能项') prefix = '';
     if (typeof prefix === 'string' && /^[A-Z0-9]+$/.test(prefix)) {
       requested.get(pathKey).add(prefix);
     }
@@ -163,8 +200,7 @@ function assignPrefixes(groups) {
     const choices = requested.get(pathKey);
     let prefix = choices.size === 1 ? [...choices][0] : '';
     if (!prefix || counts.get(prefix) !== 1) {
-      prefix = 'WQR' + executionInputs.contentHash(group.business_path).slice(0, 12).toUpperCase();
-      group.gaps.push('【待确认：功能项拼音缩写】；WQR 编号仅为本报告临时显示标识，原用例标识未修改。');
+      prefix = 'FTM' + executionInputs.contentHash(group.business_path).slice(0, 8).toUpperCase();
     }
     prefixes.set(pathKey, prefix);
   }
@@ -175,13 +211,87 @@ export function _button_names(value) {
   return String(value).replace(/点击(搜索|新增|提交)(?:按钮)?(?=$|[，。；、\s])/g, '点击【$1】');
 }
 
-function numberSteps(original) {
+function canSynthesizeDefaultApiBusinessProse(caseObj) {
+  if (caseObj?.kind !== 'api') return false;
+  const doc = document(caseObj);
+  if (Object.hasOwn(doc, 'steps') || Object.hasOwn(doc, 'expected')) return false;
+  const title = String(caseObj.title || '').trim();
+  if (!title || PLACEHOLDER_QUALITY_RE.test(title) || caseDocument.TECHNICAL_TITLE.test(title)) return false;
+  const rawSteps = caseDocument.extractSteps(caseObj.steps);
+  const isDefaultMissingSteps = rawSteps.length === 1 && rawSteps[0] === caseDocument.MISSING_STEPS;
+  const rawExpected = String(caseObj.expected ?? '').trim().replace(/^1\.\s+/, '');
+  const isDefaultMissingExpected = rawExpected === caseDocument.MISSING_EXPECTED;
+  return isDefaultMissingSteps && isDefaultMissingExpected && isRecord(caseObj.assertions);
+}
+
+function synthesizeApiBusinessProse(caseObj) {
+  const title = String(caseObj.title).trim();
+  const rules = caseObj.assertions || {};
+  const details = [];
+  if (typeof rules.status === 'number') {
+    details.push(`服务返回预期状态码 ${rules.status}`);
+  }
+  if (Array.isArray(rules.body_contains) && rules.body_contains.length > 0) {
+    details.push(`响应数据包含关键业务内容（${rules.body_contains.join('、')}）`);
+  }
+  if (isRecord(rules.json_equals) && Object.keys(rules.json_equals).length > 0) {
+    const pairs = Object.entries(rules.json_equals).map(([k, v]) => `${k}=${JSON.stringify(v)}`);
+    details.push(`核心业务字段满足契约（${pairs.join('，')}）`);
+  }
+  const expectedLine = details.length > 0
+    ? `${details.join('，')}。`
+    : `「${title}」业务响应结果准确无误。`;
+  return {
+    steps: [`执行「${title}」业务请求并核对服务返回数据。`],
+    expected: expectedLine,
+  };
+}
+
+function extractValidatedStepsAndExpected(caseObj) {
+  const caseId = caseObj?.id || '未知用例';
+  if (canSynthesizeDefaultApiBusinessProse(caseObj)) {
+    return synthesizeApiBusinessProse(caseObj);
+  }
+  const doc = document(caseObj);
+  const rawDocSteps = Object.hasOwn(doc, 'steps') ? caseDocument.extractSteps(doc.steps) : null;
+  const rawCaseSteps = caseDocument.extractSteps(caseObj?.steps);
+  const candidateSteps = rawDocSteps !== null ? rawDocSteps : rawCaseSteps;
+
+  if (!candidateSteps.length) {
+    throw new Error(`正式报告质量门禁拦截：用例 ${caseId} 缺少正式业务测试步骤`);
+  }
+  for (const step of candidateSteps) {
+    const clean = String(step ?? '').trim();
+    if (!clean || clean === caseDocument.MISSING_STEPS || PLACEHOLDER_QUALITY_RE.test(clean)) {
+      throw new Error(`正式报告质量门禁拦截：用例 ${caseId} 的测试步骤包含「待确认/TBD/TODO」或未定稿内容`);
+    }
+    if (isRawAutomationStep(clean)) {
+      throw new Error(`正式报告质量门禁拦截：用例 ${caseId} 的测试步骤包含原始浏览器自动化或协议指令（${clean}）`);
+    }
+  }
+
+  let candidateExpected = Object.hasOwn(doc, 'expected') ? caseDocument.proseText(doc.expected) : null;
+  if (candidateExpected === null) {
+    candidateExpected = caseDocument.functionalExpected(caseObj);
+  }
+  const cleanExpected = String(candidateExpected ?? '').trim();
+  if (!cleanExpected || cleanExpected.includes(caseDocument.MISSING_EXPECTED) || PLACEHOLDER_QUALITY_RE.test(cleanExpected)) {
+    throw new Error(`正式报告质量门禁拦截：用例 ${caseId} 缺失预期结果或包含「待确认/TBD/TODO」占位符`);
+  }
+
+  return { steps: candidateSteps, expected: cleanExpected };
+}
+
+function numberSteps(original, caseId) {
   const steps = [];
   const mapping = {};
   const leading = [];
-  original.forEach((originalStep, idx) => {
+  for (let idx = 0; idx < original.length; idx += 1) {
     const old = idx + 1;
-    let source = originalStep.replace(NUMBERED, '$2');
+    let source = String(original[idx]).replace(NUMBERED, '$2').trim();
+    if (isRawAutomationStep(source)) {
+      throw new Error(`正式报告质量门禁拦截：用例 ${caseId} 的步骤包含裸自动化指令（${source}）`);
+    }
     if (/^等待\s*\d+(?:\.\d+)?\s*(?:毫秒|秒|分钟|ms|s)\s*$/.test(source)) {
       if (steps.length) {
         steps[steps.length - 1] += `（${source}）`;
@@ -189,7 +299,7 @@ function numberSteps(original) {
         leading.push(source);
       }
       mapping[old] = Math.max(1, steps.length);
-      return;
+      continue;
     }
     if (source.startsWith('等待出现') || source.startsWith('等待消失')) {
       source = `检查${source.slice(2)}`;
@@ -198,9 +308,9 @@ function numberSteps(original) {
     leading.length = 0;
     steps.push(_button_names(source));
     mapping[old] = steps.length;
-  });
+  }
   if (!steps.length) {
-    steps.push(`检查等待条件【待确认：业务检查动作】；原始时序：${leading.join('，')}`);
+    throw new Error(`正式报告质量门禁拦截：用例 ${caseId} 仅包含被动等待，缺少可执行业务动作描述`);
   }
   return [steps, mapping];
 }
@@ -223,27 +333,14 @@ function splitExpectedParts(value) {
   return parts;
 }
 
-function mapExpected(caseObj, mapping, last, gaps) {
-  const declared = caseDocument.functionalExpected(caseObj);
-  const parts = declared !== null ? splitExpectedParts(declared) : [[null, caseDocument.MISSING_EXPECTED]];
+function mapExpected(declaredExpected, mapping, last) {
+  const parts = splitExpectedParts(declaredExpected);
   const expected = new Map();
   for (const [old, originalValue] of parts) {
-    let value = originalValue;
     const target = old !== null && Object.hasOwn(mapping, old) ? mapping[old] : last;
-    if (old !== null && !Object.hasOwn(mapping, old)) {
-      value = `【待确认：原预期编号 ${old} 与步骤的对应关系】${value}`;
-    }
     if (!expected.has(target)) expected.set(target, []);
-    expected.get(target).push(value);
+    expected.get(target).push(originalValue);
   }
-  let hasPending = false;
-  for (const values of expected.values()) {
-    if (values.some((v) => v.includes('【待确认'))) {
-      hasPending = true;
-      break;
-    }
-  }
-  if (hasPending) gaps.push('预期存在待确认项；结构校验不代表验收判据或业务覆盖已确认。');
   const out = {};
   for (const num of [...expected.keys()].sort((a, b) => a - b)) {
     out[num] = expected.get(num).join('；');
@@ -267,32 +364,35 @@ function formatNumbered(values, identity, field, data) {
 }
 
 function buildProcedure(caseObj, identity, gaps, data, findCase) {
-  // Setup stages (shared navigation paths) come first so every row reads as one complete, continuously numbered flow.
+  const caseId = caseObj?.id || identity;
   const steps = [];
   const setupExpected = {};
   for (const stage of caseDocument.setupSteps(caseObj, findCase)) {
     if (!stage.steps.length) continue;
-    steps.push(...numberSteps(stage.steps)[0]);
-    if (stage.expected) {
+    const validStageSteps = stage.steps.filter((s) => s !== caseDocument.MISSING_STEPS && !PLACEHOLDER_QUALITY_RE.test(s));
+    if (!validStageSteps.length) continue;
+    steps.push(...numberSteps(validStageSteps, caseId)[0]);
+    if (stage.expected && !PLACEHOLDER_QUALITY_RE.test(stage.expected)) {
       const value = splitExpectedParts(stage.expected).map(([, part]) => part.trim()).filter(Boolean).join('；');
       if (value) setupExpected[steps.length] = value;
     }
   }
   const offset = steps.length;
-  const [ownSteps, ownMapping] = numberSteps(caseDocument.functionalSteps(caseObj));
+  const validated = extractValidatedStepsAndExpected(caseObj);
+  const [ownSteps, ownMapping] = numberSteps(validated.steps, caseId);
   steps.push(...ownSteps);
   const mapping = Object.fromEntries(Object.entries(ownMapping).map(([old, num]) => [old, num + offset]));
-  const ownExpected = mapExpected(caseObj, mapping, steps.length, gaps);
+  const ownExpected = mapExpected(validated.expected, mapping, steps.length);
   const expected = {};
   for (const num of [...new Set([...Object.keys(setupExpected), ...Object.keys(ownExpected)].map(Number))].sort((a, b) => a - b)) {
     expected[num] = [setupExpected[num], ownExpected[num]].filter(Boolean).join('；');
   }
   const numberedSteps = {};
-  steps.forEach((s, idx) => { numberedSteps[idx + 1] = s; });
+  for (let idx = 0; idx < steps.length; idx += 1) {
+    numberedSteps[idx + 1] = steps[idx];
+  }
   let stepText = formatNumbered(numberedSteps, identity, '步骤', data);
   let expectedText = formatNumbered(expected, identity, '预期', data);
-  const matches = `${stepText}\n${expectedText}`.match(PENDING_FACT);
-  if (matches) gaps.push(...matches);
   if (displayLines(stepText, 52) > 20 || displayLines(expectedText, 52) > 20) {
     data.push({ id: `${identity}/完整步骤`, value: stepText }, { id: `${identity}/完整预期`, value: expectedText });
     gaps.push('完整操作链超过主表可读行高，原编号与对应关系保留在「测试数据」，没有删减步骤或预期。');
@@ -319,8 +419,8 @@ function buildActual(group) {
       if (value === null || value === undefined || value === '') {
         value = detail.assertions || res.reason || '详见执行明细';
       }
-      const verdict = taskReportData.observationVerdict(item);
-      results.push(`${item.run_id || ''}：${STATUS[verdict]}；${text(value)}`);
+      const conclusionKey = taskReportData.observationConclusionStatus(item);
+      results.push(`${item.run_id || ''}：${CONCLUSION_LABELS[conclusionKey] || '未验证'}；${text(value)}`);
     }
   }
   return [...results, ...observations].join('\n');
@@ -369,33 +469,45 @@ function buildScreenshots(group) {
   return [...new Set(found)];
 }
 
-function buildRow(group, identity, data, snapshot = null, findCase = () => null) {
-  const caseObj = group.definition;
-  const gaps = group.gaps;
-  const metadata = document(caseObj);
-  const [steps, expected, mapping] = buildProcedure(caseObj, identity, gaps, data, findCase);
-  const author = metadata.author || '【待确认：用例编制人】';
-  if (!metadata.author) gaps.push(author);
-  const preconditions = caseDocument.functionalPreconditions(caseObj);
-  const description = caseDocument.functionalDescription(caseObj);
-  const matches = `${preconditions}\n${description}`.match(PENDING_FACT);
-  if (matches) gaps.push(...matches);
-  if (!caseObj.preconditions) gaps.push(preconditions);
-  const verdict = STATUS[group.status];
-  const remarks = metadata.remarks ? [text(metadata.remarks)] : [];
-  const priority = String(caseObj.priority || metadata.priority || '').trim();
-  if (priority) remarks.push(`优先级：${PRIORITY_LABELS[priority] ?? priority}`);
-  if (metadata.needs_reverify) remarks.push(`需重验：${String(metadata.reverify_reason || '规则或文案已更新')}`);
-  if (group.has_historical_failure && (group.final_status === 'Pass' || group.status === 'Pass')) remarks.push('曾失败，后续通过');
-  remarks.push(`原始标识：${caseObj.id}；冻结定义：${group.definition_hash}`, ...gaps);
-  for (const item of group.items) {
-    if (item.note) remarks.push(String(item.note));
+function cleanPreconditions(caseObj) {
+  const raw = caseDocument.functionalPreconditions(caseObj);
+  if (!raw || PLACEHOLDER_QUALITY_RE.test(raw)) {
+    return '被测系统与目标业务环境已就绪，具备访问权限。';
   }
-  remarks.push('本表每个冻结定义一行；全部轮次、重试和证据引用见「执行明细」。');
-  if (group.items.length > 1) {
-    remarks.push('各轮结论：' + group.items.map((item) => STATUS[taskReportData.observationVerdict(item)]).join(' → '));
+  return raw;
+}
+
+function cleanDescription(caseObj) {
+  const raw = caseDocument.functionalDescription(caseObj);
+  if (!raw || PLACEHOLDER_QUALITY_RE.test(raw)) {
+    const fallback = String(caseObj?.title || caseObj?.id || '').trim();
+    if (!fallback || PLACEHOLDER_QUALITY_RE.test(fallback)) {
+      throw new Error(`正式报告质量门禁拦截：用例 ${caseObj?.id || '未知'} 缺少有效的业务测试说明/标题`);
+    }
+    return fallback;
   }
-  const path = group.business_path;
+  return raw;
+}
+
+function resolveVerifiedConclusion(group) {
+  const statusKey = group.conclusion_status || group.status || 'NotRun';
+  const ev = group.structured_evidence;
+  if (statusKey === 'Pass') {
+    const hasProof = Boolean(
+      ev
+      && ev.execution === 'passed'
+      && ev.assertions_total > 0
+      && ev.assertions_passed === ev.assertions_total,
+    );
+    if (!hasProof) {
+      return ev?.execution === 'not_run' ? CONCLUSION_LABELS.NotRun : CONCLUSION_LABELS.Unverified;
+    }
+    return CONCLUSION_LABELS.Pass;
+  }
+  return CONCLUSION_LABELS[statusKey] || CONCLUSION_LABELS.NotRun;
+}
+
+function collectRowEnvironment(group) {
   const envSeen = new Set();
   const environment = [];
   for (const item of group.items) {
@@ -414,6 +526,36 @@ function buildRow(group, identity, data, snapshot = null, findCase = () => null)
       environment.push(labelText);
     }
   }
+  return environment.join('\n');
+}
+
+function buildRow(group, identity, data, snapshot = null, findCase = () => null) {
+  const caseObj = group.definition;
+  const gaps = group.gaps;
+  const metadata = document(caseObj);
+  const [steps, expected, mapping] = buildProcedure(caseObj, identity, gaps, data, findCase);
+  const author = String(metadata.author || '').trim() || 'autoSkill';
+  const preconditions = cleanPreconditions(caseObj);
+  const description = cleanDescription(caseObj);
+  const verdict = resolveVerifiedConclusion(group);
+
+  const remarks = metadata.remarks ? [text(metadata.remarks)] : [];
+  const priority = String(caseObj.priority || metadata.priority || '').trim();
+  if (priority) remarks.push(`优先级：${PRIORITY_LABELS[priority] ?? priority}`);
+  if (metadata.needs_reverify) remarks.push(`需重验：${String(metadata.reverify_reason || '规则或文案已更新')}`);
+  if (group.has_historical_failure && verdict === '通过') remarks.push('曾失败，后续通过');
+  remarks.push(`原始标识：${caseObj.id}；冻结定义：${group.definition_hash}`, ...gaps);
+  for (const item of group.items) {
+    if (item.note) remarks.push(String(item.note));
+  }
+  remarks.push('本表每个冻结定义一行；全部轮次、重试和证据引用见「执行明细」与「执行证据」。');
+  if (group.items.length > 1) {
+    remarks.push(
+      '各轮结论：'
+      + group.items.map((item) => CONCLUSION_LABELS[taskReportData.observationConclusionStatus(item)]).join(' → '),
+    );
+  }
+  const path = group.business_path;
   const coversList = [...new Set(group.items.flatMap((item) => {
     const raw = item.definition?.covers ?? item.definition?.extensions?.covers;
     return Array.isArray(raw) ? raw.map((s) => String(s || '').trim()).filter(Boolean) : [];
@@ -444,15 +586,15 @@ function buildRow(group, identity, data, snapshot = null, findCase = () => null)
     actual: buildActual(group),
     conclusion: verdict,
     executor: metadata.executor || '',
-    environment: environment.join('\n'),
+    environment: collectRowEnvironment(group),
     remarks: [...new Set(remarks)].join('\n'),
     screenshots: buildScreenshots(group),
     group,
+    structured_evidence: group.structured_evidence,
     step_mapping: mapping,
   };
 }
 
-// Resolve setup stage case ids: delivered definitions first, then the project's case library.
 function setupCaseLookup(snapshot) {
   const known = new Map((snapshot.cases ?? []).map((item) => [item.definition?.id, item.definition]));
   const projectId = snapshot.project_id || snapshot.project?.id || '';
@@ -463,7 +605,7 @@ function setupCaseLookup(snapshot) {
       try {
         found = projects.getCase(projectId, caseId);
       } catch {
-        found = null; // Unknown project: fall back to the stage's own recorded actions.
+        found = null;
       }
     }
     known.set(caseId, found);

@@ -18,17 +18,16 @@ function normalizePath(value) {
   return withoutQuery.replace(/\/+$/, '') || '/';
 }
 
+function extractObjectToken(item) {
+  return item.id ?? item.name ?? item.endpoint ?? item.selector ?? item.value ?? item.route ?? item.feature ?? '';
+}
+
 function normalizeTokenSet(values, transform = (v) => cleanText(v).toLowerCase()) {
   const items = Array.isArray(values) || values instanceof Set ? [...values] : (values ? [values] : []);
   const out = new Set();
   for (const item of items) {
-    if (item && typeof item === 'object') {
-      const raw = item.id ?? item.name ?? item.endpoint ?? item.selector ?? item.route ?? item.feature ?? '';
-      const token = transform(raw);
-      if (token) out.add(token);
-      continue;
-    }
-    const token = transform(item);
+    const raw = item && typeof item === 'object' ? extractObjectToken(item) : item;
+    const token = transform(raw);
     if (token) out.add(token);
   }
   return out;
@@ -39,25 +38,40 @@ function caseIdOf(caseObj, index) {
 }
 
 function extractCaseFeatures(caseObj) {
-  const raw = [
+  return normalizeTokenSet([
     caseObj?.feature,
     caseObj?.feature_id,
+    caseObj?.extensions?.feature_id,
     caseObj?.module,
     ...(Array.isArray(caseObj?.features) ? caseObj.features : []),
-  ];
-  return normalizeTokenSet(raw);
+  ]);
 }
 
 function extractCaseRoutes(caseObj) {
   const automation = caseObj?.extensions?.automation;
-  const raw = [
-    caseObj?.route,
-    caseObj?.url,
-    caseObj?.start_url,
-    automation?.start_url,
-    ...(Array.isArray(caseObj?.routes) ? caseObj.routes : []),
-  ];
-  return normalizeTokenSet(raw, (v) => normalizePath(v).toLowerCase());
+  return normalizeTokenSet(
+    [
+      caseObj?.route,
+      caseObj?.url,
+      caseObj?.start_url,
+      automation?.start_url,
+      ...(Array.isArray(caseObj?.routes) ? caseObj.routes : []),
+    ],
+    (v) => normalizePath(v).toLowerCase(),
+  );
+}
+
+function collectStepControlTokens(step, controls) {
+  if (!step || typeof step !== 'object') return;
+  for (const field of ['selector', 'target', 'testid', 'data_testid', 'control_id', 'locator']) {
+    const token = cleanText(step[field]).toLowerCase();
+    if (token) controls.add(token);
+  }
+  const locators = Array.isArray(step.locators) ? step.locators : [];
+  for (const loc of locators) {
+    const token = cleanText(loc?.value).toLowerCase();
+    if (token) controls.add(token);
+  }
 }
 
 function extractCaseControls(caseObj) {
@@ -74,76 +88,90 @@ function extractCaseControls(caseObj) {
     Array.isArray(caseObj?.actions) ? caseObj.actions : [],
   ];
   for (const list of stepLists) {
-    for (const step of list) {
-      if (!step || typeof step !== 'object') continue;
-      for (const field of ['selector', 'target', 'testid', 'data_testid', 'control_id', 'locator']) {
-        const token = cleanText(step[field]).toLowerCase();
-        if (token) controls.add(token);
-      }
-    }
+    for (const step of list) collectStepControlTokens(step, controls);
   }
   return controls;
 }
 
 function extractCaseContracts(caseObj) {
-  const raw = [
-    caseObj?.api,
-    caseObj?.endpoint,
-    caseObj?.contract,
-    caseObj?.http?.url,
-    caseObj?.http?.path,
-    caseObj?.request?.url,
-    caseObj?.request?.path,
-    caseObj?.extensions?.automation?.http?.url,
-    caseObj?.extensions?.http?.url,
-    ...(Array.isArray(caseObj?.apis) ? caseObj.apis : []),
-    ...(Array.isArray(caseObj?.contracts) ? caseObj.contracts : []),
-  ];
-  return normalizeTokenSet(raw, (v) => normalizePath(v).toLowerCase());
+  return normalizeTokenSet(
+    [
+      caseObj?.api,
+      caseObj?.endpoint,
+      caseObj?.contract,
+      caseObj?.path,
+      caseObj?.http?.url,
+      caseObj?.http?.path,
+      caseObj?.request?.url,
+      caseObj?.request?.path,
+      caseObj?.extensions?.automation?.http?.url,
+      caseObj?.extensions?.http?.url,
+      ...(Array.isArray(caseObj?.apis) ? caseObj.apis : []),
+      ...(Array.isArray(caseObj?.contracts) ? caseObj.contracts : []),
+    ],
+    (v) => normalizePath(v).toLowerCase(),
+  );
 }
 
-function buildDiffSets(inventoryDiff = {}) {
-  const current = inventoryDiff?.current_inventory ?? null;
+function unwrapInventoryDiff(inventoryDiff) {
+  if (!inventoryDiff || typeof inventoryDiff !== 'object') return {};
+  if (inventoryDiff.diff && typeof inventoryDiff.diff === 'object') return inventoryDiff.diff;
+  return inventoryDiff;
+}
+
+function pickDiffTokens(diff, keys, transform) {
+  const merged = [];
+  for (const key of keys) {
+    const list = diff?.[key];
+    if (Array.isArray(list)) merged.push(...list);
+  }
+  return normalizeTokenSet(merged, transform);
+}
+
+function optionalCurrentSet(current, key, transform) {
+  const value = current?.[key];
+  return value ? normalizeTokenSet(value, transform) : null;
+}
+
+function buildDiffSets(rawInput = {}) {
+  const diff = unwrapInventoryDiff(rawInput);
+  const current = diff?.current_inventory ?? null;
+  const pathLower = (v) => normalizePath(v).toLowerCase();
   return {
-    removedFeatures: normalizeTokenSet([...(inventoryDiff?.removed_features ?? []), ...(inventoryDiff?.deleted_features ?? [])]),
-    changedFeatures: normalizeTokenSet([...(inventoryDiff?.changed_features ?? []), ...(inventoryDiff?.modified_features ?? [])]),
-    removedRoutes: normalizeTokenSet([...(inventoryDiff?.removed_routes ?? []), ...(inventoryDiff?.deleted_routes ?? [])], (v) => normalizePath(v).toLowerCase()),
-    changedRoutes: normalizeTokenSet([...(inventoryDiff?.changed_routes ?? []), ...(inventoryDiff?.modified_routes ?? [])], (v) => normalizePath(v).toLowerCase()),
-    removedControls: normalizeTokenSet([...(inventoryDiff?.removed_controls ?? []), ...(inventoryDiff?.deleted_controls ?? [])]),
-    changedControls: normalizeTokenSet([...(inventoryDiff?.changed_controls ?? []), ...(inventoryDiff?.modified_controls ?? [])]),
-    removedContracts: normalizeTokenSet(
-      [...(inventoryDiff?.removed_contracts ?? []), ...(inventoryDiff?.deleted_contracts ?? []), ...(inventoryDiff?.removed_apis ?? [])],
-      (v) => normalizePath(v).toLowerCase(),
-    ),
-    changedContracts: normalizeTokenSet(
-      [...(inventoryDiff?.changed_contracts ?? []), ...(inventoryDiff?.modified_contracts ?? []), ...(inventoryDiff?.changed_apis ?? [])],
-      (v) => normalizePath(v).toLowerCase(),
-    ),
-    currentFeatures: current?.features ? normalizeTokenSet(current.features) : null,
-    currentRoutes: current?.routes ? normalizeTokenSet(current.routes, (v) => normalizePath(v).toLowerCase()) : null,
-    currentControls: current?.controls ? normalizeTokenSet(current.controls) : null,
-    currentContracts: current?.contracts ? normalizeTokenSet(current.contracts, (v) => normalizePath(v).toLowerCase()) : null,
+    removedFeatures: pickDiffTokens(diff, ['removed_features', 'deleted_features']),
+    changedFeatures: pickDiffTokens(diff, ['changed_features', 'modified_features']),
+    removedRoutes: pickDiffTokens(diff, ['removed_routes', 'deleted_routes'], pathLower),
+    changedRoutes: pickDiffTokens(diff, ['changed_routes', 'modified_routes'], pathLower),
+    removedControls: pickDiffTokens(diff, ['removed_controls', 'deleted_controls']),
+    changedControls: pickDiffTokens(diff, ['changed_controls', 'modified_controls']),
+    removedContracts: pickDiffTokens(diff, ['removed_contracts', 'deleted_contracts', 'removed_apis'], pathLower),
+    changedContracts: pickDiffTokens(diff, ['changed_contracts', 'modified_contracts', 'changed_apis'], pathLower),
+    currentFeatures: optionalCurrentSet(current, 'features'),
+    currentRoutes: optionalCurrentSet(current, 'routes', pathLower),
+    currentControls: optionalCurrentSet(current, 'controls'),
+    currentContracts: optionalCurrentSet(current, 'contracts', pathLower),
   };
 }
 
-function collectObsoleteReasons(refs, diff) {
+function collectSetAbsenceReasons(tokens, removedSet, currentSet, removedPrefix, missingPrefix) {
   const reasons = [];
-  for (const feature of refs.features) {
-    if (diff.removedFeatures.has(feature)) reasons.push(`removed_feature:${feature}`);
-    else if (diff.currentFeatures && diff.currentFeatures.size > 0 && !diff.currentFeatures.has(feature)) {
-      reasons.push(`missing_feature:${feature}`);
+  for (const token of tokens) {
+    if (removedSet.has(token)) reasons.push(`${removedPrefix}:${token}`);
+    else if (currentSet && currentSet.size > 0 && !currentSet.has(token)) {
+      reasons.push(`${missingPrefix}:${token}`);
     }
   }
-  for (const route of refs.routes) {
-    if (diff.removedRoutes.has(route)) reasons.push(`removed_route:${route}`);
-    else if (diff.currentRoutes && diff.currentRoutes.size > 0 && !diff.currentRoutes.has(route)) {
-      reasons.push(`missing_route:${route}`);
-    }
-  }
+  return reasons;
+}
+
+function collectObsoleteReasons(refs, diff) {
+  const reasons = [
+    ...collectSetAbsenceReasons(refs.features, diff.removedFeatures, diff.currentFeatures, 'removed_feature', 'missing_feature'),
+    ...collectSetAbsenceReasons(refs.routes, diff.removedRoutes, diff.currentRoutes, 'removed_route', 'missing_route'),
+  ];
   if (refs.contracts.size > 0) {
     const removedHits = [...refs.contracts].filter(
-      (contract) => diff.removedContracts.has(contract)
-        || (diff.currentContracts && diff.currentContracts.size > 0 && !diff.currentContracts.has(contract)),
+      (c) => diff.removedContracts.has(c) || (diff.currentContracts && diff.currentContracts.size > 0 && !diff.currentContracts.has(c)),
     );
     if (removedHits.length === refs.contracts.size) {
       for (const hit of removedHits) reasons.push(`removed_contract:${hit}`);
@@ -152,15 +180,20 @@ function collectObsoleteReasons(refs, diff) {
   return reasons;
 }
 
-function collectRepairReasons(refs, diff) {
+function collectControlRepairReasons(controls, diff) {
   const reasons = [];
-  for (const control of refs.controls) {
+  for (const control of controls) {
     if (diff.removedControls.has(control)) reasons.push(`removed_control:${control}`);
     else if (diff.changedControls.has(control)) reasons.push(`changed_control:${control}`);
     else if (diff.currentControls && diff.currentControls.size > 0 && !diff.currentControls.has(control)) {
       reasons.push(`missing_control:${control}`);
     }
   }
+  return reasons;
+}
+
+function collectRepairReasons(refs, diff) {
+  const reasons = collectControlRepairReasons(refs.controls, diff);
   for (const contract of refs.contracts) {
     if (diff.removedContracts.has(contract)) reasons.push(`partial_removed_contract:${contract}`);
     else if (diff.changedContracts.has(contract)) reasons.push(`changed_contract:${contract}`);
@@ -172,6 +205,24 @@ function collectRepairReasons(refs, diff) {
     if (diff.changedRoutes.has(route)) reasons.push(`changed_route:${route}`);
   }
   return reasons;
+}
+
+function classifySingleCase(caseObj, refs, diff) {
+  const obsoleteReasons = collectObsoleteReasons(refs, diff);
+  if (obsoleteReasons.length > 0 || caseObj.obsolete === true) {
+    return {
+      status: INVALIDATION_STATUS.OBSOLETE,
+      reasons: obsoleteReasons.length > 0 ? obsoleteReasons : ['marked_obsolete'],
+    };
+  }
+  const repairReasons = collectRepairReasons(refs, diff);
+  if (repairReasons.length > 0 || caseObj.needs_repair === true) {
+    return {
+      status: INVALIDATION_STATUS.NEEDS_REPAIR,
+      reasons: repairReasons.length > 0 ? repairReasons : ['marked_needs_repair'],
+    };
+  }
+  return { status: INVALIDATION_STATUS.VALID_FOR_REPLAY, reasons: [] };
 }
 
 export function detectInvalidatedCases(cases = [], inventoryDiff = {}) {
@@ -192,22 +243,7 @@ export function detectInvalidatedCases(cases = [], inventoryDiff = {}) {
       controls: extractCaseControls(caseObj),
       contracts: extractCaseContracts(caseObj),
     };
-
-    const obsoleteReasons = collectObsoleteReasons(refs, diff);
-    let status = INVALIDATION_STATUS.VALID_FOR_REPLAY;
-    let reasons = [];
-
-    if (obsoleteReasons.length > 0 || caseObj.obsolete === true) {
-      status = INVALIDATION_STATUS.OBSOLETE;
-      reasons = obsoleteReasons.length > 0 ? obsoleteReasons : ['marked_obsolete'];
-    } else {
-      const repairReasons = collectRepairReasons(refs, diff);
-      if (repairReasons.length > 0 || caseObj.needs_repair === true) {
-        status = INVALIDATION_STATUS.NEEDS_REPAIR;
-        reasons = repairReasons.length > 0 ? repairReasons : ['marked_needs_repair'];
-      }
-    }
-
+    const { status, reasons } = classifySingleCase(caseObj, refs, diff);
     const record = { case_id: caseId, status, reasons, case: caseObj };
     byCaseId[caseId] = { case_id: caseId, status, reasons };
     if (status === INVALIDATION_STATUS.OBSOLETE) obsolete.push(record);

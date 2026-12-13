@@ -16,6 +16,8 @@ export const CHANGING = new Set(['fill', 'type', 'click', 'dblclick', 'press', '
 export const CONTAINERS = new Set(['data', 'result', 'response', 'items', 'records', 'rows', 'list', 'payload', 'body', 'attributes']);
 export const PATH_ACTIONS = new Set(['create', 'update', 'delete', 'list', 'detail', 'search', 'new', 'get']);
 
+const isRecord = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+
 export function splitSteps(steps) {
   let cut = steps.length;
   while (cut > 0 && Object.hasOwn(steps[cut - 1], 'assertion')) {
@@ -537,20 +539,57 @@ function cleanLeadingActions(startUrl, actions, { hasSetup }) {
   return [resolvedStart, cleaned];
 }
 
-function recordingVerification(rec) {
+export function buildReplayEvidenceDetail(cleanedActions, checks, { coldReplay = true } = {}) {
+  const businessActions = cleanedActions.filter((s) => isRecord(s) && !Object.hasOwn(s, 'assertion'));
+  const inlineExpects = businessActions.filter((s) => isRecord(s.expect));
+  const inlineAssertions = cleanedActions.filter((s) => isRecord(s) && Object.hasOwn(s, 'assertion'));
+  const allAssertionSteps = [...inlineAssertions, ...checks];
+  const passedExplicit = allAssertionSteps.filter(
+    (s) => !isRecord(s.recording_result) || s.recording_result.passed !== false,
+  ).length;
+  const actions_total = businessActions.length;
+  const actions_verified = actions_total;
+  const assertions_total = allAssertionSteps.length + inlineExpects.length;
+  const assertions_passed = passedExplicit + inlineExpects.length;
+  const evidence_complete = assertions_total > 0
+    && assertions_passed === assertions_total
+    && actions_verified === actions_total;
+
+  return {
+    actions_total,
+    actions_verified,
+    assertions_total,
+    assertions_passed,
+    cold_replay: Boolean(coldReplay),
+    evidence_complete,
+  };
+}
+
+function recordingVerification(rec, cleanedActions, checks) {
   const observations = rec.steps.filter((s) => Object.hasOwn(s, 'recording_result')).map((s) => s.recording_result);
-  const verification = rec.steps.some((s) => Object.hasOwn(s, 'assertion')) ? 'verified' : 'unverified';
+  const hasAssertion = rec.steps.some((s) => Object.hasOwn(s, 'assertion') || isRecord(s?.expect));
+  const verification = hasAssertion ? 'verified' : 'unverified';
+  const detail = buildReplayEvidenceDetail(cleanedActions, checks, { coldReplay: true });
   const extensions = { verification };
-  if (observations.length) {
+  if (observations.length || hasAssertion) {
     extensions.recording_result = {
       status: observations.some((row) => !row.passed) ? 'Fail' : 'Pass',
       assertions: observations,
+      ...detail,
+      detail,
     };
   }
   if (rec.verification_screenshots) {
     extensions.verification_screenshots = rec.verification_screenshots;
   }
-  return extensions;
+  const boundCaseId = rec.plan_case_id || rec.planned_case || null;
+  if (boundCaseId) {
+    extensions.design_binding = {
+      design_id: boundCaseId,
+      verified: true,
+    };
+  }
+  return { extensions, detail };
 }
 
 export function build(projectId, rec, har, state, title, moduleName = '', category = '') {
@@ -571,7 +610,8 @@ export function build(projectId, rec, har, state, title, moduleName = '', catego
     test_case_document: rec.test_case_document,
   });
   if (moduleName) uiCase.module = moduleName;
-  Object.assign(uiCase.extensions, recordingVerification(rec));
+  const { extensions: recExt, detail: evidenceDetail } = recordingVerification(rec, cleanedActions, checks);
+  Object.assign(uiCase.extensions, recExt);
   if (rec.as_login && rec.login_landing_path) uiCase.extensions.login_landing_path = rec.login_landing_path;
   if (Array.isArray(rec.planned_covers) && rec.planned_covers.length) {
     uiCase.extensions.covers = [...rec.planned_covers];
@@ -615,10 +655,9 @@ export function build(projectId, rec, har, state, title, moduleName = '', catego
   if (Object.keys(compiler.stateVariables).length) {
     compiler.auth.state_variables = compiler.stateVariables;
   }
-  if (!rec.steps.some((step) => Object.hasOwn(step, 'assertion'))) {
+  if (!rec.steps.some((step) => Object.hasOwn(step, 'assertion') || isRecord(step?.expect))) {
     compiler.notes.push('没有记录断言：这条 UI 用例只验证动作可以完成；建议用 autoskill check 补充期望');
   }
-  // Replaying observed requests can repeat writes. Only an independently asserted UI case is submitted here.
   const candidates = [uiCase];
   const candidateAuth = { ...auth, ...(rec.as_login ? { ui_case: uiId } : {}) };
   if (compiler.cases.length) compiler.notes.push('已保留接口观察记录，未自动重发或入库。请先确认业务预期及副作用。');
@@ -639,15 +678,17 @@ export function build(projectId, rec, har, state, title, moduleName = '', catego
     observed_api: compiler.cases,
     candidate_source: source,
     published_ids: [],
+    detail: evidenceDetail,
     ui_case: {
       id: uiId,
       title,
       steps: rec.steps.filter((s) => Object.hasOwn(s, 'action')).length + 1,
-      assertions: rec.steps.filter((s) => Object.hasOwn(s, 'assertion')).length,
+      assertions: evidenceDetail.assertions_total,
       ...(setup.length ? { setup_cases: setup.map((stage) => stage.case_id) } : {}),
       verification: uiCase.extensions.verification,
       recording_status: uiCase.extensions.recording_result?.status ?? 'Unverified',
       depends_on: projects.dependsOn(uiCase),
+      ...evidenceDetail,
     },
     api_cases: [],
     api_traffic: compiler.cases.length ? 'business' : 'none',

@@ -1,7 +1,8 @@
 // Run cases: resolve prerequisites, reuse or renew the login, record every result.
 import { spawn as spawnChild } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, isAbsolute, join, parse as parsePath, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { headed } from './browser-config.mjs';
@@ -24,16 +25,52 @@ import * as runtimeLog from './runtime-log.mjs';
 import * as secrets from './secrets.mjs';
 import * as sessions from './sessions.mjs';
 import * as taskContext from './task-context.mjs';
-import { caseOutcome } from './task-state.mjs';
+import * as taskState from './task-state.mjs';
 import { isProcessAlive } from './win32.mjs';
 
+const { caseOutcome } = taskState;
 const THIS_FILE = fileURLToPath(import.meta.url);
 export const ENGINES = ['playwright'];
 export const MAX_PARALLEL = 2;
 const children = new Map();
+const activeSessions = new Map();
+let browserLaunchChain = Promise.resolve();
+let lastWorkerStartedAt = 0;
 
 function sleepMs(ms) {
   return new Promise((resolveFn) => setTimeout(resolveFn, ms));
+}
+
+export function nextWorkerStartedAt() {
+  const raw = Number((performance.timeOrigin + performance.now()).toFixed(6));
+  const monotonic = raw > lastWorkerStartedAt ? raw : Number((lastWorkerStartedAt + 0.001).toFixed(6));
+  lastWorkerStartedAt = monotonic;
+  return monotonic;
+}
+
+export function browserProfileTempDir(runId) {
+  const safeId = String(runId ?? 'default').replace(/[^A-Za-z0-9_.-]/g, '_');
+  const rootTmp = process.platform === 'linux' ? '/tmp' : tmpdir();
+  return join(rootTmp, `as-pw-${safeId}`);
+}
+
+export function releaseBrowserProfileTempDir(runId) {
+  if (!runId) return;
+  const dir = browserProfileTempDir(runId);
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    if (!existsSync(dir)) return;
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 });
+      if (!existsSync(dir)) return;
+    } catch {
+      // Retry when dying Chromium utility subprocesses briefly recreate files (ENOTEMPTY).
+    }
+  }
+}
+
+export function notifyCancel(runId) {
+  const active = activeSessions.get(runId);
+  if (active) active.abortActiveIo();
 }
 
 export function replayEngine(engine) {
@@ -63,6 +100,27 @@ export function planReference(value) {
   }
 }
 
+function resolveAccountLockAndBatch(projectId, envId, platformId, resolvedAccountId, batchId) {
+  const lockKey = sessions.accountLockKey({
+    platformId,
+    environmentId: envId,
+    accountId: resolvedAccountId,
+  }) || (resolvedAccountId ? `account:${projectId}:${envId || 'default'}:${resolvedAccountId}` : '');
+  const effectiveBatchId = batchId ?? (
+    resolvedAccountId
+      ? `flow-${createHash('sha256').update(`${projectId}:${envId}`).digest('hex').slice(0, 12)}`
+      : null
+  );
+  return { lockKey, effectiveBatchId };
+}
+
+async function capturePlanLinkIfNeeded(candidateCases, planMod, prepared, manifest) {
+  if (candidateCases !== null) return;
+  const plan = planMod ?? await import('./plan.mjs').catch(() => null);
+  const capFn = plan?.captureLinkedExecution ?? plan?.capture_linked_execution;
+  if (typeof capFn === 'function') capFn(prepared, manifest);
+}
+
 export async function prepare(projectId, caseIds = null, engine = 'playwright', {
   trigger = 'manual',
   taskId = null,
@@ -79,6 +137,10 @@ export async function prepare(projectId, caseIds = null, engine = 'playwright', 
   accountId = null,
   strictVariables = false,
   useActiveContext = true,
+  regression = null,
+  repetitionIndex = 1,
+  repetitionTotal = 1,
+  designVersion = null,
   planMod = null,
 } = {}) {
   const chosenEngine = replayEngine(engine);
@@ -91,6 +153,11 @@ export async function prepare(projectId, caseIds = null, engine = 'playwright', 
     accountId,
     strictVariables,
     useActiveContext,
+    trigger,
+    regression,
+    repetitionIndex,
+    repetitionTotal,
+    designVersion,
   });
   const chosen = manifest.selected;
   const identity = (sessionId === null || sessionId === undefined ? taskContext.sessionId() : sessionId) || '';
@@ -102,14 +169,12 @@ export async function prepare(projectId, caseIds = null, engine = 'playwright', 
   const envId = String(env.id || '');
   const resolvedAccountId = String(acc.account_id || '');
   const platformId = String(acc.platform_id || env.platform_id || '');
-  const lockKey = sessions.accountLockKey({
-    platformId,
-    environmentId: envId,
-    accountId: resolvedAccountId,
-  });
+  const { lockKey, effectiveBatchId } = resolveAccountLockAndBatch(
+    projectId, envId, platformId, resolvedAccountId, batchId,
+  );
   const prepared = {
     id: database.newId('run'),
-    batch_id: batchId,
+    batch_id: effectiveBatchId,
     project_id: projectId,
     engine: chosenEngine,
     trigger,
@@ -130,13 +195,7 @@ export async function prepare(projectId, caseIds = null, engine = 'playwright', 
     account_lock_key: lockKey,
     ...frozen,
   };
-  if (candidateCases === null) {
-    const plan = planMod ?? await import('./plan.mjs').catch(() => null);
-    if (plan) {
-      const capFn = plan.captureLinkedExecution ?? plan.capture_linked_execution;
-      if (typeof capFn === 'function') capFn(prepared, manifest);
-    }
-  }
+  await capturePlanLinkIfNeeded(candidateCases, planMod, prepared, manifest);
   return prepared;
 }
 
@@ -159,43 +218,41 @@ export function publicRunSync(run, { state = null, taskStateMod = null } = {}) {
     }
   }
   if (Object.hasOwn(run, 'status') && Object.hasOwn(run, 'input_hash') && Object.hasOwn(run, 'total')) {
-    if (state !== null) {
-      result.state = state;
-    } else if (taskStateMod && typeof taskStateMod.run === 'function') {
-      result.state = taskStateMod.run(run);
-    }
+    const mod = taskStateMod ?? taskState;
+    if (state !== null) result.state = state;
+    else if (mod && typeof mod.run === 'function') result.state = mod.run(run);
   }
   return result;
 }
 
-export async function publicRun(run, { state = null, taskStateMod = null } = {}) {
-  const taskState = taskStateMod ?? (state === null ? await import('./task-state.mjs').catch(() => null) : null);
-  return publicRunSync(run, { state, taskStateMod: taskState });
+export function publicRun(run, { state = null, taskStateMod = null } = {}) {
+  return Promise.resolve(publicRunSync(run, { state, taskStateMod: taskStateMod ?? taskState }));
+}
+
+function insertRunRecord(conn, prepared) {
+  const deleted = conn.prepare('SELECT 1 FROM deleted_runs WHERE id = ?').get(prepared.id);
+  if (deleted) throw new Error('此执行记录已删除，请新建运行');
+  const cols = new Set(conn.prepare('PRAGMA table_info(runs)').all().map((row) => row.name));
+  const stored = {};
+  for (const [k, v] of Object.entries(prepared)) {
+    if (cols.has(k)) stored[k] = v;
+  }
+  if (stored.input_manifest) stored.input_manifest = dataRefs.store(stored.input_manifest);
+  if (stored.plan_path) stored.plan_path = planReference(stored.plan_path);
+  const keys = Object.keys(stored);
+  const marks = keys.map(() => '?').join(', ');
+  const values = keys.map((k) => {
+    const val = stored[k];
+    return val !== null && typeof val === 'object' ? JSON.stringify(val) : val;
+  });
+  conn.prepare(`INSERT INTO runs (${keys.join(', ')}) VALUES (${marks})`).run(...values);
+  return stored;
 }
 
 export function enqueue(prepared, { connection = null, taskStateMod = null } = {}) {
-  const runInsert = (conn) => {
-    const deleted = conn.prepare('SELECT 1 FROM deleted_runs WHERE id = ?').get(prepared.id);
-    if (deleted) throw new Error('此执行记录已删除，请新建运行');
-    const cols = new Set(conn.prepare('PRAGMA table_info(runs)').all().map((row) => row.name));
-    const stored = {};
-    for (const [k, v] of Object.entries(prepared)) {
-      if (cols.has(k)) stored[k] = v;
-    }
-    if (stored.input_manifest) stored.input_manifest = dataRefs.store(stored.input_manifest);
-    if (stored.plan_path) stored.plan_path = planReference(stored.plan_path);
-    const keys = Object.keys(stored);
-    const marks = keys.map(() => '?').join(', ');
-    const values = keys.map((k) => {
-      const val = stored[k];
-      return val !== null && typeof val === 'object' ? JSON.stringify(val) : val;
-    });
-    conn.prepare(`INSERT INTO runs (${keys.join(', ')}) VALUES (${marks})`).run(...values);
-    return stored;
-  };
   const stored = connection
-    ? runInsert(connection)
-    : database.withConnection((conn) => runInsert(conn));
+    ? insertRunRecord(connection, prepared)
+    : database.withConnection((conn) => insertRunRecord(conn, prepared));
   runtimeLog.info('runner', 'run.queued', {
     run_id: stored.id,
     project_id: stored.project_id,
@@ -220,11 +277,60 @@ export function evidenceDir(runId) {
   return join(paths.localPath(), 'runs', runId);
 }
 
-export function makeDriver(engine, config) {
+export function makeDriver(engine, config, { headless = null } = {}) {
   if (!ENGINES.includes(engine)) {
     throw new Error('旧执行器已下线，请用 Playwright 重新运行');
   }
-  return PlaywrightDriver.create(config, !headed());
+  const resolvedHeadless = headless === null ? !headed() : Boolean(headless);
+  return PlaywrightDriver.create(config, resolvedHeadless);
+}
+
+async function waitBrowserProcessExit(proc, budgetMs = 250) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  try {
+    proc.kill('SIGKILL');
+  } catch {
+    return;
+  }
+  await Promise.race([
+    new Promise((resolveFn) => proc.once('exit', resolveFn)),
+    sleepMs(budgetMs),
+  ]);
+}
+
+async function closeDriverBounded(driver, timeoutMs = 2500) {
+  if (!driver) return;
+  const proc = typeof driver.browser?.process === 'function' ? driver.browser.process() : null;
+  let timer = null;
+  try {
+    await Promise.race([
+      driver.close().catch(() => { /* ignore */ }),
+      new Promise((resolveFn) => {
+        timer = setTimeout(resolveFn, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  await waitBrowserProcessExit(proc);
+}
+
+function launchDriverInIsolatedTemp(engine, config, { headless, profileDir }) {
+  const next = browserLaunchChain.then(async () => {
+    mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+    const hadTmp = Object.hasOwn(process.env, 'TMPDIR');
+    const prevTmp = process.env.TMPDIR;
+    process.env.TMPDIR = profileDir;
+    try {
+      return await makeDriver(engine, config, { headless });
+    } finally {
+      if (hadTmp) process.env.TMPDIR = prevTmp;
+      else Reflect.deleteProperty(process.env, 'TMPDIR');
+    }
+  });
+  browserLaunchChain = next.catch(() => null);
+  return next;
 }
 
 export function blocked(reason, category) {
@@ -263,6 +369,27 @@ export function needs(caseId, target, casesMap) {
   return false;
 }
 
+function validateSinglePostcondition(identity, target, casesMap) {
+  const check = casesMap[target];
+  if (target === identity || !check || check.lifecycle !== 'active' || check.kind !== 'api') {
+    throw new Error(`${identity} 的后置验证 ${target} 必须指向另一个存在且启用的 API 用例`);
+  }
+  if (!apiAssertion(check) || check.extensions?.oracle?.source === 'observation') {
+    throw new Error(`${identity} 的后置验证 ${target} 缺少独立业务断言`);
+  }
+  if (!needs(target, identity, casesMap)) {
+    throw new Error(`${identity} 的后置验证 ${target} 必须通过 depends_on 依赖该动作`);
+  }
+}
+
+function isValidPostconditionList(c, targets) {
+  return c.kind === 'api'
+    && Array.isArray(targets)
+    && targets.length > 0
+    && targets.every((t) => typeof t === 'string' && Boolean(t))
+    && new Set(targets).size === targets.length;
+}
+
 export function validatePostconditions(casesMap, selected = null) {
   const keys = selected === null ? Object.keys(casesMap) : selected;
   for (const identity of keys) {
@@ -270,26 +397,11 @@ export function validatePostconditions(casesMap, selected = null) {
     const ext = c.extensions ?? {};
     if (!Object.hasOwn(ext, 'postconditions')) continue;
     const targets = ext.postconditions;
-    if (
-      c.kind !== 'api'
-      || !Array.isArray(targets)
-      || !targets.length
-      || targets.some((t) => typeof t !== 'string' || !t)
-      || new Set(targets).size !== targets.length
-    ) {
+    if (!isValidPostconditionList(c, targets)) {
       throw new Error(`${identity}.extensions.postconditions 必须是非空且不重复的 API 用例编号列表`);
     }
     for (const target of targets) {
-      const check = casesMap[target];
-      if (target === identity || !check || check.lifecycle !== 'active' || check.kind !== 'api') {
-        throw new Error(`${identity} 的后置验证 ${target} 必须指向另一个存在且启用的 API 用例`);
-      }
-      if (!apiAssertion(check) || check.extensions?.oracle?.source === 'observation') {
-        throw new Error(`${identity} 的后置验证 ${target} 缺少独立业务断言`);
-      }
-      if (!needs(target, identity, casesMap)) {
-        throw new Error(`${identity} 的后置验证 ${target} 必须通过 depends_on 依赖该动作`);
-      }
+      validateSinglePostcondition(identity, target, casesMap);
     }
   }
 }
@@ -329,6 +441,39 @@ export function buildPlan(chosen, casesMap) {
   return order.map((caseId) => [caseId, !targetSet.has(caseId)]);
 }
 
+function buildExecutionPlanForSession(chosen, session) {
+  const basePlan = buildPlan(chosen, session.cases);
+  const regSchedule = session.manifest?.regression_schedule;
+  if (!regSchedule || !Array.isArray(regSchedule.ordered_all_ids) || !regSchedule.ordered_all_ids.length) {
+    return basePlan;
+  }
+  const prereqFlagById = new Map(basePlan);
+  const ordered = [];
+  const placed = new Set();
+  const placeWithDeps = (id) => {
+    if (placed.has(id) || !prereqFlagById.has(id)) return;
+    for (const dep of projects.dependsOn(session.cases[id])) {
+      placeWithDeps(dep);
+    }
+    placed.add(id);
+    ordered.push([id, prereqFlagById.get(id)]);
+  };
+  for (const id of regSchedule.ordered_all_ids) placeWithDeps(id);
+  for (const [id] of basePlan) placeWithDeps(id);
+  return ordered;
+}
+
+function stripMissingScreenshots(outcome, missing) {
+  for (const result of [outcome, ...(outcome.setup_cases ?? [])]) {
+    result.screenshots = (result.screenshots ?? []).filter((n) => !missing.has(n));
+    for (const assertion of result.assertions ?? []) {
+      if (missing.has(assertion.screenshot)) {
+        Reflect.deleteProperty(assertion, 'screenshot');
+      }
+    }
+  }
+}
+
 function registerScreenshots(folder, outcome) {
   const artifacts = [];
   const missing = new Set();
@@ -347,56 +492,98 @@ function registerScreenshots(folder, outcome) {
       outcome.screenshot_warnings.push({ path: name, operation: 'read', error: error?.name || 'Error' });
     }
   }
-  if (missing.size) {
-    for (const result of [outcome, ...(outcome.setup_cases ?? [])]) {
-      result.screenshots = (result.screenshots ?? []).filter((n) => !missing.has(n));
-      for (const assertion of result.assertions ?? []) {
-        if (missing.has(assertion.screenshot)) {
-          Reflect.deleteProperty(assertion, 'screenshot');
-        }
-      }
-    }
-  }
+  if (missing.size) stripMissingScreenshots(outcome, missing);
   return artifacts;
 }
 
 export const DETAIL_KEYS = [
-  'target_started', 'execution_only_pass', 'steps', 'assertions', 'request', 'response', 'screenshots',
-  'screenshot_warnings', 'fallbacks', 'reused', 'relogin', 'extracted', 'attempts', 'verification',
+  'target_started', 'execution_only_pass', 'steps', 'assertions', 'action_evidence', 'request', 'response', 'screenshots',
+  'screenshot_warnings', 'fallbacks', 'reused', 'relogin', 'write_deduplicated', 'extracted', 'attempts', 'verification',
   'business_status', 'business_verified', 'performance_status', 'performance_assertions',
   'execution_status', 'execution_blocker', 'last_attempt_status', 'load_user', 'load_iteration',
   'postcondition_source', 'postcondition_results', 'setup_cases', 'healing_actions', 'environment', 'account',
 ];
 
-function completedReplay(caseObj, outcome) {
-  if (!outcome.target_started || outcome.reused || outcome.status !== 'Pass') return false;
-  const assertions = outcome.assertions ?? [];
-  if (assertions.some((row) => row.passed !== true)) return false;
-  const postconditions = caseObj.extensions?.postconditions ?? [];
-  if (postconditions.length
-    && JSON.stringify((outcome.postcondition_results ?? []).map((r) => r.case_id)) !== JSON.stringify(postconditions)) {
-    return false;
+function countApiRuleObjectChecks(rules) {
+  if (!rules || typeof rules !== 'object' || Array.isArray(rules)) return 0;
+  const statusCount = Number(Object.hasOwn(rules, 'status') && rules.status !== null && rules.status !== undefined);
+  const headerCount = rules.header_contains && typeof rules.header_contains === 'object'
+    ? Object.keys(rules.header_contains).length
+    : 0;
+  const bodyCount = Array.isArray(rules.body_contains)
+    ? rules.body_contains.length
+    : Number(typeof rules.body_contains === 'string' && rules.body_contains.length > 0);
+  const bodyNotCount = Array.isArray(rules.body_not_contains) ? rules.body_not_contains.length : 0;
+  const jsonCount = rules.json_equals && typeof rules.json_equals === 'object'
+    ? Object.keys(rules.json_equals).length
+    : 0;
+  const schemaCount = Number(Object.hasOwn(rules, 'schema') && rules.schema !== null && rules.schema !== undefined);
+  const maxMsCount = Number(Object.hasOwn(rules, 'max_ms') && rules.max_ms !== null && rules.max_ms !== undefined);
+  return statusCount + headerCount + bodyCount + bodyNotCount + jsonCount + schemaCount + maxMsCount;
+}
+
+function countApiDeclaredChecks(caseObj) {
+  const rawAssertions = caseObj.assertions;
+  const rawExpect = caseObj.expect;
+  if (Array.isArray(rawAssertions)) return rawAssertions.length;
+  if (rawAssertions && typeof rawAssertions === 'object') {
+    const base = countApiRuleObjectChecks(rawAssertions);
+    if (base > 0) return base;
   }
+  if (Array.isArray(rawExpect)) return rawExpect.length;
+  return countApiRuleObjectChecks(rawExpect);
+}
+
+function countUiInlineExpects(caseObj) {
+  if (caseObj.kind === 'api') return 0;
+  const actions = caseObj.extensions?.automation?.actions ?? [];
+  return actions.filter(
+    (s) => s && typeof s === 'object' && !Object.hasOwn(s, 'assertion') && s.expect && typeof s.expect === 'object',
+  ).length;
+}
+
+function expectedAssertionCount(caseObj) {
+  const postconditions = caseObj.extensions?.postconditions ?? [];
   if (caseObj.kind === 'api') {
-    const rules = caseObj.assertions ?? {};
-    const expectedChecks = 1
-      + ['header_contains', 'body_contains', 'json_equals'].reduce((s, k) => s + Object.keys(rules[k] ?? {}).length, 0)
-      + Number(Object.hasOwn(rules, 'schema'))
-      + Number(Object.hasOwn(rules, 'max_ms'))
-      + postconditions.length;
-    return Boolean(outcome.request)
-      && outcome.response?.status === rules.status
-      && assertions.length === expectedChecks;
+    return countApiDeclaredChecks(caseObj) + postconditions.length;
   }
   const automation = caseObj.extensions?.automation ?? {};
   const actions = automation.actions ?? [];
-  const expectedChecks = (automation.assertions ?? []).length
-    + actions.filter((s) => Object.hasOwn(s, 'assertion')).length;
+  return (automation.assertions ?? []).length
+    + actions.filter((s) => Object.hasOwn(s, 'assertion')).length
+    + postconditions.length;
+}
+
+function postconditionsMatch(caseObj, outcome) {
+  const postconditions = caseObj.extensions?.postconditions ?? [];
+  if (!postconditions.length) return true;
+  const observedIds = (outcome.postcondition_results ?? []).map((r) => r.case_id);
+  return JSON.stringify(observedIds) === JSON.stringify(postconditions);
+}
+
+function completedUiReplay(caseObj, outcome, assertions, expectedChecks) {
+  const automation = caseObj.extensions?.automation ?? {};
   const steps = outcome.steps ?? [];
+  const allStepsDone = steps.every((step) => step.status === 'done');
+  if (outcome.write_deduplicated) {
+    return allStepsDone && assertions.length === (automation.assertions ?? []).length;
+  }
   const businessSteps = steps.filter((step) => !step.entry && !step.healing);
-  return assertions.length === expectedChecks
-    && businessSteps.length === 1 + actions.length + (automation.setup_cases ?? []).length
-    && steps.every((step) => step.status === 'done');
+  const expectedStepCount = 1 + (automation.actions ?? []).length + (automation.setup_cases ?? []).length;
+  return allStepsDone && assertions.length === expectedChecks && businessSteps.length === expectedStepCount;
+}
+
+function completedReplay(caseObj, outcome) {
+  if (!outcome.target_started || outcome.reused || outcome.status !== 'Pass') return false;
+  const assertions = outcome.assertions ?? [];
+  if (assertions.some((row) => row.passed !== true) || !postconditionsMatch(caseObj, outcome)) return false;
+  const expectedChecks = expectedAssertionCount(caseObj);
+  if (caseObj.kind === 'api') {
+    return Boolean(outcome.request)
+      && outcome.response?.status === caseObj.assertions?.status
+      && assertions.length === expectedChecks;
+  }
+  return completedUiReplay(caseObj, outcome, assertions, expectedChecks);
 }
 
 function postconditionDetail(result) {
@@ -405,86 +592,98 @@ function postconditionDetail(result) {
 
 function postconditionBusiness(caseObj, source, results) {
   const ownExt = Object.fromEntries(Object.entries(caseObj.extensions ?? {}).filter(([k]) => k !== 'postconditions'));
-  const ownCase = { ...caseObj, extensions: ownExt };
-  const own = verification(ownCase, source);
+  const own = verification({ ...caseObj, extensions: ownExt }, source);
   if (own.business_status === 'Fail' || results.some((row) => postconditionDetail(row).business_status === 'Fail')) {
     return 'Fail';
   }
   const expected = caseObj.extensions?.postconditions ?? [];
-  if (
-    JSON.stringify(results.map((r) => r.case_id)) !== JSON.stringify(expected)
+  const invalidSource = JSON.stringify(results.map((r) => r.case_id)) !== JSON.stringify(expected)
     || source.status !== 'Pass'
     || source.reused
     || source.category === 'session_expired'
-    || caseObj.extensions?.oracle?.source === 'observation'
-  ) {
-    return 'Unverified';
-  }
+    || caseObj.extensions?.oracle?.source === 'observation';
+  if (invalidSource) return 'Unverified';
   return results.every((row) => postconditionDetail(row).business_status === 'Pass') ? 'Pass' : 'Unverified';
 }
 
-export function verification(caseObj, outcome, { probe = false } = {}) {
-  const extensions = caseObj.extensions ?? {};
-  const automation = extensions.automation ?? {};
-  const declared = caseObj.kind === 'api'
-    ? apiAssertion(caseObj)
-    : Boolean((automation.assertions ?? []).length || (automation.actions ?? []).some((s) => Object.hasOwn(s, 'assertion')));
-  const independent = extensions.oracle?.source !== 'observation';
-  const trusted = declared && independent;
-  const perf = (outcome.assertions ?? []).filter((row) => row.scope === 'performance');
-  const perfStatus = perf.length
-    ? (perf.some((row) => row.passed === false) ? 'Fail' : 'Pass')
-    : 'Unverified';
-  const rows = (outcome.assertions ?? []).filter((row) => row.scope !== 'performance');
-  const checked = trusted && rows.length && !(probe || outcome.reused || outcome.category === 'session_expired');
-  let business = 'Unverified';
-  if (checked) {
-    if (outcome.business_status === 'Fail'
-      || ([undefined, null, '', 'assertion_failed'].includes(outcome.category) && rows.some((r) => r.passed === false))) {
-      business = 'Fail';
-    } else if (
-      (outcome.status === 'Pass' || (caseObj.kind === 'api' && perfStatus === 'Fail' && outcome.category === 'assertion_failed'))
-      && rows.every((r) => r.passed === true)
-    ) {
-      business = 'Pass';
-    }
+function evaluateInitialBusinessStatus(caseObj, outcome, rows, perfStatus, checked) {
+  if (!checked) return 'Unverified';
+  const hasFailedRow = rows.some((r) => r.passed === false);
+  if (outcome.business_status === 'Fail' || ([undefined, null, '', 'assertion_failed'].includes(outcome.category) && hasFailedRow)) {
+    return 'Fail';
   }
-  const complete = !probe && completedReplay(caseObj, outcome);
-  if (complete && !declared && independent) business = 'Pass';
+  const apiPerfOnlyFail = caseObj.kind === 'api' && perfStatus === 'Fail' && outcome.category === 'assertion_failed';
+  if ((outcome.status === 'Pass' || apiPerfOnlyFail) && rows.every((r) => r.passed === true)) {
+    return 'Pass';
+  }
+  return 'Unverified';
+}
+
+function resolveExecutionState(outcome) {
+  const interrupted = outcome.category === 'cancelled' || outcome.execution_blocker?.category === 'cancelled';
+  if (interrupted || outcome.status === 'Cancelled') return 'cancelled';
+  return outcome.execution_blocker || outcome.status === 'Blocked' ? 'blocked' : 'completed';
+}
+
+function hasDeclaredAssertions(caseObj) {
+  if (caseObj.kind === 'api') {
+    return apiAssertion(caseObj) || countApiRuleObjectChecks(caseObj.expect) > 0 || Array.isArray(caseObj.expect);
+  }
+  const automation = caseObj.extensions?.automation ?? {};
+  return Boolean(
+    (automation.assertions ?? []).length
+    || (automation.actions ?? []).some((s) => Object.hasOwn(s, 'assertion'))
+    || countUiInlineExpects(caseObj) > 0,
+  );
+}
+
+function refineBusinessWithPostconditionsAndCompleteness(caseObj, outcome, initialBusiness, complete, declared, independent, probe) {
+  const extensions = caseObj.extensions ?? {};
+  let business = complete && !declared && independent ? 'Pass' : initialBusiness;
   if (extensions.postconditions?.length) {
-    const source = outcome.postcondition_source;
-    const results = outcome.postcondition_results;
-    if (source !== undefined && source !== null && Array.isArray(results)) {
-      business = postconditionBusiness(caseObj, source, results);
+    if (outcome.postcondition_source != null && Array.isArray(outcome.postcondition_results)) {
+      business = postconditionBusiness(caseObj, outcome.postcondition_source, outcome.postcondition_results);
     } else if (business === 'Pass') {
       business = 'Unverified';
     }
   }
-  if (
-    outcome.target_started
+  const incompleteTargetPass = outcome.target_started
     && outcome.status === 'Pass'
     && !complete
     && !probe
     && !outcome.reused
-    && (!extensions.postconditions?.length || outcome.postcondition_results !== undefined)
-  ) {
-    business = 'Fail';
-  }
-  const interrupted = outcome.category === 'cancelled' || outcome.execution_blocker?.category === 'cancelled';
-  const execution = interrupted || outcome.status === 'Cancelled'
-    ? 'cancelled'
-    : outcome.execution_blocker || outcome.status === 'Blocked'
-      ? 'blocked'
-      : 'completed';
-  if (business === 'Pass' && extensions.functional_design?.state === 'unmapped') {
-    business = 'Unverified';
-  }
+    && (!extensions.postconditions?.length || outcome.postcondition_results !== undefined);
+  if (incompleteTargetPass) business = 'Fail';
+  if (business === 'Pass' && extensions.functional_design?.state === 'unmapped') business = 'Unverified';
+  return business;
+}
+
+function collectVerificationRows(outcome) {
+  const explicitRows = (outcome.assertions ?? []).filter((row) => row.scope !== 'performance');
+  const inlineRows = Array.isArray(outcome.action_evidence)
+    ? outcome.action_evidence.filter((e) => Boolean(e?.expect_kind)).map((e) => ({ passed: e.verified === true }))
+    : [];
+  return [...explicitRows, ...inlineRows];
+}
+
+export function verification(caseObj, outcome, { probe = false } = {}) {
+  const declared = hasDeclaredAssertions(caseObj);
+  const independent = caseObj.extensions?.oracle?.source !== 'observation';
+  const perf = (outcome.assertions ?? []).filter((row) => row.scope === 'performance');
+  const perfStatus = perf.length ? (perf.some((row) => row.passed === false) ? 'Fail' : 'Pass') : 'Unverified';
+  const rows = collectVerificationRows(outcome);
+  const checked = declared && independent && rows.length > 0 && !(probe || outcome.reused || outcome.category === 'session_expired');
+  const initialBusiness = evaluateInitialBusinessStatus(caseObj, outcome, rows, perfStatus, checked);
+  const complete = !probe && completedReplay(caseObj, outcome);
+  const business = refineBusinessWithPostconditionsAndCompleteness(
+    caseObj, outcome, initialBusiness, complete, declared, independent, probe,
+  );
   return {
     ...(complete && business === 'Unverified' ? { execution_only_pass: true } : {}),
     verification: business !== 'Unverified' ? 'verified' : 'unverified',
     business_status: business,
     business_verified: business === 'Pass',
-    execution_status: execution,
+    execution_status: resolveExecutionState(outcome),
     performance_status: perfStatus,
     performance_assertions: perf,
   };
@@ -517,7 +716,6 @@ export function summarizeOutcomes(caseObj, attempts, outcome) {
 
 export function postconditionOutcomeSync(caseObj, source, results, { taskStateMod = null } = {}) {
   const caseOutcomeFn = taskStateMod?.caseOutcome ?? taskStateMod?.case_outcome ?? caseOutcome;
-
   const outcome = structuredClone(source);
   Reflect.deleteProperty(outcome, 'attempts');
   outcome.duration_ms = 0;
@@ -579,6 +777,56 @@ function sameUrl(left, right) {
   return Boolean(a && b && a === b);
 }
 
+function normalizePathname(url) {
+  const raw = String(url || '').trim();
+  if (!raw) return '';
+  try {
+    return new URL(raw, 'http://localhost').pathname.replace(/\/+$/, '') || '/';
+  } catch {
+    return raw.split(/[?#]/)[0].replace(/\/+$/, '') || '/';
+  }
+}
+
+function isRedirectedToLoginUrl(currentUrl, loginCase, targetCase) {
+  const loginStart = loginCase?.extensions?.automation?.start_url;
+  const loginPath = normalizePathname(loginStart);
+  const currentPath = normalizePathname(currentUrl);
+  const targetPath = normalizePathname(targetCase?.extensions?.automation?.start_url);
+  if (!loginPath || !currentPath) return false;
+  return currentPath === loginPath && targetPath !== loginPath;
+}
+
+function attachUiWriteAndAuthMonitor(page, loginCase) {
+  if (!page || typeof page.on !== 'function') {
+    return { detach() { /* noop */ }, sawAuthFailure: () => false, writeCommitted: () => false };
+  }
+  const loginPath = normalizePathname(loginCase?.extensions?.automation?.start_url);
+  let authFailed = false;
+  let committed = false;
+  const onResponse = (resp) => {
+    try {
+      const status = resp.status();
+      if (status === 401) authFailed = true;
+      const method = resp.request().method().toUpperCase();
+      if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) && status >= 200 && status < 300) {
+        const respPath = normalizePathname(resp.url());
+        const isLoginEndpoint = (loginPath && respPath === loginPath) || /(?:^|\/)(?:login|signin|auth)(?:\/|$)/i.test(respPath);
+        if (!isLoginEndpoint) committed = true;
+      }
+    } catch {
+      // Ignore detached response inspection errors.
+    }
+  };
+  page.on('response', onResponse);
+  return {
+    detach() {
+      try { page.off('response', onResponse); } catch { /* ignore */ }
+    },
+    sawAuthFailure: () => authFailed,
+    writeCommitted: () => committed,
+  };
+}
+
 function postLoginTailActions(loginCase) {
   const actions = loginCase?.extensions?.automation?.actions ?? [];
   let submitIdx = -1;
@@ -600,11 +848,27 @@ function flowStartsWithAction(flow, targetSteps) {
   return targetSteps.some((step) => ir.locators(step).some((loc) => firstVals.has(`${loc.by}:${loc.value}`)));
 }
 
+function formatDriverLaunchError(error) {
+  const msg = String(error?.message ?? error);
+  if (error?.name === 'Error' && !msg.includes('launch')) return msg;
+  const reason = paths.restricted();
+  const detail = msg.trim().split(/\r?\n/)[0].slice(0, 200);
+  return `浏览器无法启动：${error?.name || 'Error'}`
+    + (detail ? `（${detail}）` : '')
+    + (reason ? `。当前进程受限：${reason}` : '。运行 autoskill doctor --launch 可以单独检查浏览器');
+}
+
+function shouldRetryCaptchaAttempt(outcome, firstCaptcha) {
+  if (outcome.status !== 'Fail') return false;
+  if (firstCaptcha < 0) return false;
+  return (outcome.steps ?? []).some((r) => Number.isInteger(r.action_index) && r.action_index >= firstCaptcha);
+}
+
 export class Session {
   constructor(run, forceLogin = false) {
     this.run = run;
     this.pid = run.project_id;
-    this.manifest = executionInputs.load(run, { checkEngine: true });
+    this.manifest = structuredClone(executionInputs.load(run, { checkEngine: true }));
     this.config = this.manifest.config;
     this.config._execution_runtime = Object.fromEntries(
       Object.entries(this.manifest.engine.runtime ?? {}).map(([k, v]) => [k, v ? v.path : null]),
@@ -619,7 +883,7 @@ export class Session {
     this.apiOnly = Boolean(this.manifest.api_only);
     this.mixed = Boolean(this.manifest.mixed);
     this.forceLogin = forceLogin || this.apiOnly;
-    this.saved = this.apiOnly ? {} : this.manifest.saved_session;
+    this.saved = this.apiOnly ? {} : structuredClone(this.manifest.saved_session || {});
     this._overrideSessions = this.apiOnly ? {} : structuredClone(this.manifest.override_sessions || {});
     this._overrideClients = new Map();
     this._overrideLoggedApi = new Set();
@@ -634,12 +898,39 @@ export class Session {
     this.variables = structuredClone(this.manifest.variables);
     this.driver = null;
     this.driverError = '';
+    this.tempProfileDir = browserProfileTempDir(run.id);
     this.client = api.newClient(this.config, this.saved?.ui);
-    this.relogged = false;
+    this._reloggedCases = new Set();
     this.attempts = new Map();
     this.caseContexts = new Map();
     this._postLoginLive = null;
     this._cancelled = Boolean(run.cancel);
+    this._abortedClients = false;
+    this._abortedDriver = false;
+    this._cancelWatchTimer = null;
+  }
+
+  startCancelWatch() {
+    if (this._cancelWatchTimer) return;
+    this._cancelWatchTimer = setInterval(() => {
+      if (this.cancelRequested()) this.abortActiveIo();
+    }, 80);
+    this._cancelWatchTimer.unref?.();
+  }
+
+  abortActiveIo() {
+    this._cancelled = true;
+    if (!this._abortedClients) {
+      this._abortedClients = true;
+      this.client.close().catch(() => { /* ignore */ });
+      for (const c of this._overrideClients.values()) {
+        c.close().catch(() => { /* ignore */ });
+      }
+    }
+    if (!this._abortedDriver && this.driver?.browser) {
+      this._abortedDriver = true;
+      this._driverAbortPromise = this.driver.browser.close().catch(() => { /* ignore */ });
+    }
   }
 
   _applyExplicitInputs(target = null) {
@@ -681,9 +972,7 @@ export class Session {
     const override = caseObj.extensions?.auth_override;
     const effective = override && typeof override === 'object' ? override : { mode: 'inherit' };
     const mode = String(effective.mode || 'inherit');
-    if (mode === 'none') {
-      return ['none', emptyAccountSummary('none'), null, ''];
-    }
+    if (mode === 'none') return ['none', emptyAccountSummary('none'), null, ''];
     if (mode === 'account') {
       const oid = String(effective.account_id || '').trim();
       if (this.account && this.account.account_id === oid) {
@@ -697,9 +986,7 @@ export class Session {
       const pid = String(summary.platform_id || this.environment?.platform_id || '');
       return ['account', structuredClone(summary), [pid, envId, oid], ''];
     }
-    if (this.account) {
-      return ['account', structuredClone(this.account), this.sessionScope, ''];
-    }
+    if (this.account) return ['account', structuredClone(this.account), this.sessionScope, ''];
     return ['inherit', emptyAccountSummary('inherit'), this.sessionScope, ''];
   }
 
@@ -720,44 +1007,55 @@ export class Session {
   }
 
   async close() {
-    await this.client.close();
+    if (this._cancelWatchTimer) {
+      clearInterval(this._cancelWatchTimer);
+      this._cancelWatchTimer = null;
+    }
+    await this.client.close().catch(() => { /* ignore */ });
     for (const c of this._overrideClients.values()) {
-      try {
-        await c.close();
-      } catch {
-        // Ignore.
-      }
+      await c.close().catch(() => { /* ignore */ });
     }
     this._overrideClients.clear();
+    if (this._driverAbortPromise) {
+      await this._driverAbortPromise;
+      this._driverAbortPromise = null;
+    }
     if (this.driver) {
-      if (headed()) {
-        await sleepMs(1500);
-      }
-      try {
-        await this.driver.close();
-      } catch {
-        // Driver cleanup must not override case result.
-      }
+      const drv = this.driver;
+      this.driver = null;
+      if (this.run.headed && !this._cancelled) await sleepMs(1500);
+      await closeDriverBounded(drv);
+    }
+    if (this._browserProc) {
+      await waitBrowserProcessExit(this._browserProc);
+      this._browserProc = null;
+    }
+    if (this._abortedDriver) await sleepMs(60);
+    releaseBrowserProfileTempDir(this.run.id);
+    for (let i = 0; i < 8 && existsSync(this.tempProfileDir); i += 1) {
+      await sleepMs(80);
+      releaseBrowserProfileTempDir(this.run.id);
     }
   }
 
   async browser() {
     if (this.apiOnly) throw new Error('独立接口运行不能启动浏览器');
+    if (this.cancelRequested()) return null;
     if (this.driver === null && !this.driverError) {
       try {
-        this.driver = await makeDriver(this.run.engine, this.config);
-        this.driver.cancel_requested = () => this.cancelRequested();
-      } catch (error) {
-        const msg = String(error?.message ?? error);
-        if (error?.name === 'Error' && !msg.includes('launch')) {
-          this.driverError = msg;
-        } else {
-          const reason = paths.restricted();
-          const detail = msg.trim().split(/\r?\n/)[0].slice(0, 200);
-          this.driverError = `浏览器无法启动：${error?.name || 'Error'}`
-            + (detail ? `（${detail}）` : '')
-            + (reason ? `。当前进程受限：${reason}` : '。运行 autoskill doctor --launch 可以单独检查浏览器');
+        const launched = await launchDriverInIsolatedTemp(this.run.engine, this.config, {
+          headless: !this.run.headed,
+          profileDir: this.tempProfileDir,
+        });
+        if (this.cancelRequested()) {
+          await closeDriverBounded(launched);
+          return null;
         }
+        launched.cancel_requested = () => this.cancelRequested();
+        this._browserProc = typeof launched.browser?.process === 'function' ? launched.browser.process() : null;
+        this.driver = launched;
+      } catch (error) {
+        this.driverError = formatDriverLaunchError(error);
       }
     }
     return this.driver;
@@ -801,11 +1099,13 @@ export class Session {
         this.cancelRequested() ? cancelled() : invoke(attemptId)
       ));
     } catch (error) {
-      outcome = error instanceof ui.StepError && error.category === 'cancelled'
+      outcome = (this.cancelRequested() || (error instanceof ui.StepError && error.category === 'cancelled'))
         ? cancelled()
         : blocked(`执行器出错：${error?.name || 'Error'}`, 'environment');
     }
-    if (receipt.target_started) {
+    if (this.cancelRequested() && outcome.status !== 'Pass') {
+      outcome = cancelled();
+    } else if (receipt.target_started) {
       outcome.target_started = true;
       if (outcome.status === 'Pass' && this.cancelRequested()) {
         outcome.status = 'Cancelled';
@@ -844,6 +1144,7 @@ export class Session {
       const status = outcome.response?.status;
       if (managedSession && outcome.category === 'assertion_failed' && (status === 401 || status === 403)
         && ![401, 403].includes(caseObj.assertions.status)) {
+        outcome.status = 'Blocked';
         outcome.category = 'session_expired';
       }
       return outcome;
@@ -875,62 +1176,193 @@ export class Session {
     await driver.reset(state, { targetUrl });
   }
 
-  async replay(caseObj, state = null, { entry = null, keepPage = false, postEnterActions = null } = {}) {
-    const automation = caseObj.extensions.automation;
-    const actions = automation.actions ?? [];
-    const firstCaptcha = actions.findIndex((s) => s.action === 'captcha');
-    const attempts = firstCaptcha >= 0 ? 5 : 1;
-    let outcome = null;
-    for (let index = 0; index < attempts; index += 1) {
-      if (this.cancelRequested()) return cancelled();
-      if (!(keepPage && index === 0)) {
-        try {
-          await this._resetDriver(this.driver, state, automation);
-        } catch (error) {
-          const [, detail] = ui.classify(error, this.driver);
-          return blocked(`浏览器重启失败：${detail}`, 'environment');
+  async _extractUiVariables(caseObj) {
+    const values = Object.create(null);
+    for (const [name, selector] of Object.entries(caseObj.extensions.extract)) {
+      const loc = { by: 'css', value: ui._require_resolved(ir.expand(selector)) };
+      if (await this.driver.count(loc) !== 1) return blocked('提取目标不唯一或不存在：' + name, 'missing_variable');
+      const value = String(await this.driver.read(loc, 'text') ?? '').trim();
+      if (!value) return blocked('页面没有返回：' + name, 'missing_variable');
+      values[name] = value;
+    }
+    this.variables = { ...this.variables, ...values, ...this.explicitInputs };
+    return Object.keys(values);
+  }
+
+  async _hasVisibleLoginInput(loginCase) {
+    const actions = loginCase?.extensions?.automation?.actions ?? [];
+    const fillStep = actions.find((s) => ['fill', 'type'].includes(s?.action) && ir.locators(s).length > 0);
+    if (!fillStep || !this.driver) return false;
+    try {
+      for (const rawLoc of ir.locators(fillStep)) {
+        const resolved = ui._require_resolved(ir.expand(rawLoc));
+        if ((await this.driver.count(resolved)) > 0 && await this.driver.read(resolved, 'visible')) {
+          return true;
         }
       }
-      outcome = await this.attempt(
+    } catch {
+      return false;
+    }
+    return false;
+  }
+
+  async _checkUiSessionExpired(caseObj, loginCase, monitor) {
+    if (monitor.sawAuthFailure()) return true;
+    const curUrl = await Promise.resolve().then(() => this.driver.url()).catch(() => '');
+    if (isRedirectedToLoginUrl(curUrl, loginCase, caseObj)) return true;
+    return this._hasVisibleLoginInput(loginCase);
+  }
+
+  async _executeSingleUiAttempt(attemptId, caseObj, {
+    entry, keepPage, postEnterActions, signedIn, login, isReloginRetry,
+  }) {
+    const monitor = signedIn && login && !isReloginRetry
+      ? attachUiWriteAndAuthMonitor(this.driver?.page, login)
+      : null;
+    let result;
+    try {
+      result = await ui.runCase(
+        this.driver,
         caseObj,
-        index ? 'captcha_retry' : 'case',
-        async (attemptId) => {
-          const result = await ui.runCase(
-          this.driver,
-          caseObj,
-          this.config,
-          evidenceDir(this.run.id),
-          this.shot(attemptId),
-          {
-            ...(entry ? { entry } : {}),
-            ...(keepPage && index === 0 ? { keepPage: true } : {}),
-            ...(postEnterActions?.length ? { postEnterActions } : {}),
-          },
-          );
-          if (result.status === 'Pass' && caseObj.extensions?.extract) {
-            const values = Object.create(null);
-            for (const [name, selector] of Object.entries(caseObj.extensions.extract)) {
-              const loc = { by: 'css', value: ui._require_resolved(ir.expand(selector)) };
-              if (await this.driver.count(loc) !== 1) return blocked('提取目标不唯一或不存在：' + name, 'missing_variable');
-              const value = String(await this.driver.read(loc, 'text') ?? '').trim();
-              if (!value) return blocked('页面没有返回：' + name, 'missing_variable');
-              values[name] = value;
-            }
-            this.variables = { ...this.variables, ...values, ...this.explicitInputs };
-            result.extracted = Object.keys(values);
-          }
-          return result;
+        this.config,
+        evidenceDir(this.run.id),
+        this.shot(attemptId),
+        {
+          ...(entry ? { entry } : {}),
+          ...(keepPage ? { keepPage: true } : {}),
+          ...(postEnterActions?.length ? { postEnterActions } : {}),
         },
       );
-      if (outcome.status !== 'Fail' || this.cancelRequested()) break;
-      if (firstCaptcha >= 0) {
-        const reachedCaptcha = (outcome.steps ?? []).some(
-          (row) => Number.isInteger(row.action_index) && row.action_index >= firstCaptcha,
-        );
-        if (!reachedCaptcha) break;
+    } finally {
+      monitor?.detach();
+    }
+    if (result.status === 'Pass' && caseObj.extensions?.extract) {
+      const extracted = await this._extractUiVariables(caseObj);
+      if (!Array.isArray(extracted)) return extracted;
+      result.extracted = extracted;
+    }
+    if (result.status === 'Fail' && monitor && !this.cancelRequested()) {
+      if (await this._checkUiSessionExpired(caseObj, login, monitor)) {
+        result.status = 'Blocked';
+        result.category = 'session_expired';
+        result.reason = '会话已过期，等待前置登录自动恢复';
+        result.write_committed = monitor.writeCommitted();
       }
     }
+    return result;
+  }
+
+  async _prepareDriverForAttempt(state, automation, useLivePage) {
+    if (useLivePage) return null;
+    try {
+      await this._resetDriver(this.driver, state, automation);
+      return null;
+    } catch (error) {
+      const [, detail] = ui.classify(error, this.driver);
+      return blocked(`浏览器重启失败：${detail}`, 'environment');
+    }
+  }
+
+  _resolveUiAttemptKind(index, isReloginRetry) {
+    if (isReloginRetry) return 'relogin_retry';
+    return index > 0 ? 'captcha_retry' : 'case';
+  }
+
+  async replay(caseObj, state = null, options = {}) {
+    const {
+      entry = null, keepPage = false, postEnterActions = null,
+      signedIn = false, login = null, isReloginRetry = false,
+    } = options;
+    const automation = caseObj.extensions.automation;
+    const firstCaptcha = (automation.actions ?? []).findIndex((s) => s.action === 'captcha');
+    const maxAttempts = firstCaptcha >= 0 ? 5 : 1;
+    let outcome = null;
+    for (let index = 0; index < maxAttempts; index += 1) {
+      if (this.cancelRequested()) return cancelled();
+      const useLivePage = keepPage && index === 0;
+      const resetErr = await this._prepareDriverForAttempt(state, automation, useLivePage);
+      if (resetErr) return resetErr;
+      const kind = this._resolveUiAttemptKind(index, isReloginRetry);
+      outcome = await this.attempt(caseObj, kind, (attemptId) => this._executeSingleUiAttempt(
+        attemptId,
+        caseObj,
+        { entry, keepPage: useLivePage, postEnterActions, signedIn, login, isReloginRetry },
+      ));
+      if (!shouldRetryCaptchaAttempt(outcome, firstCaptcha)) break;
+    }
     return outcome;
+  }
+
+  async _verifyCommittedUiWrite(caseObj, state) {
+    const automation = caseObj.extensions.automation ?? {};
+    await this._resetDriver(this.driver, state, automation);
+    return this.attempt(caseObj, 'relogin_retry', async () => {
+      const targetUrl = this._targetUrl(automation);
+      executionInputs.markTargetStarted();
+      await this.driver.goto(targetUrl);
+      const rows = [];
+      for (const step of automation.assertions ?? []) {
+        rows.push(await ui.check(this.driver, step, Number(this.config.timeout_seconds ?? 10)));
+      }
+      const passed = rows.every((r) => r.passed);
+      return {
+        status: passed ? 'Pass' : 'Fail',
+        category: passed ? '' : 'assertion_failed',
+        reason: passed ? '' : '重登恢复后断言未通过（未重复提交已成功写操作）',
+        actual: '重登后仅校验已提交写操作结果',
+        steps: [{ index: 0, text: `打开 ${targetUrl}`, status: 'done', ms: 0 }],
+        assertions: rows,
+        duration_ms: 0,
+        relogin: true,
+        write_deduplicated: true,
+      };
+    });
+  }
+
+  async _dismissLoginTailModals(driver, tail) {
+    for (const step of tail) {
+      for (const loc of ir.locators(step)) {
+        try {
+          const resolved = ui._require_resolved(ir.expand(loc));
+          const scoped = Object.hasOwn(step, 'context')
+            ? { ...resolved, context: ui._require_resolved(ir.expand(step.context)) }
+            : resolved;
+          if ((await driver.count(scoped)) > (scoped.nth ?? 0) && await driver.read(scoped, 'visible')) {
+            await driver.act(scoped, 'click', null);
+            break;
+          }
+        } catch {
+          // Best-effort dismissal of optional post-login modal on cached probe.
+        }
+      }
+    }
+  }
+
+  async _probeSavedUiLogin(driver, caseObj, state, probes, tail, scope) {
+    const probeUrl = this._loginProbeUrl(caseObj.extensions.automation);
+    await this._resetDriver(driver, state, caseObj.extensions.automation);
+    const trial = await this.attempt(caseObj, 'login_probe', async () => {
+      await driver.goto(this.absolute(probeUrl));
+      const rows = [];
+      for (const step of probes) rows.push(await ui.check(driver, step, 3.0));
+      const passed = rows.every((r) => r.passed);
+      if (passed && tail.length) await this._dismissLoginTailModals(driver, tail);
+      return {
+        status: passed ? 'Pass' : 'Fail',
+        actual: '检查已保存的登录态',
+        reason: '',
+        category: '',
+        assertions: rows,
+        duration_ms: 0,
+        reused: true,
+      };
+    });
+    if (trial.status !== 'Pass') return null;
+    this._postLoginLive = {
+      url: await Promise.resolve().then(() => driver.url()).catch(() => ''),
+      scopeKey: JSON.stringify(scope ?? this.sessionScope),
+    };
+    return trial;
   }
 
   async uiLogin(caseObj, force, { saved = null, scope = null, updateDefaultClient = true } = {}) {
@@ -941,50 +1373,8 @@ export class Session {
     const probes = caseObj.extensions.automation.assertions ?? [];
     const tail = postLoginTailActions(caseObj);
     if (state && probes.length && !force) {
-      const probeUrl = this._loginProbeUrl(caseObj.extensions.automation);
-      await this._resetDriver(driver, state, caseObj.extensions.automation);
-      const trial = await this.attempt(caseObj, 'login_probe', async () => {
-        await driver.goto(this.absolute(probeUrl));
-        const rows = [];
-        for (const step of probes) {
-          rows.push(await ui.check(driver, step, 3.0));
-        }
-        const passed = rows.every((r) => r.passed);
-        if (passed && tail.length) {
-          for (const step of tail) {
-            for (const loc of ir.locators(step)) {
-              try {
-                const resolved = ui._require_resolved(ir.expand(loc));
-                const scoped = Object.hasOwn(step, 'context')
-                  ? { ...resolved, context: ui._require_resolved(ir.expand(step.context)) }
-                  : resolved;
-                if ((await driver.count(scoped)) > (scoped.nth ?? 0) && await driver.read(scoped, 'visible')) {
-                  await driver.act(scoped, 'click', null);
-                  break;
-                }
-              } catch {
-                // Best-effort dismissal of an optional post-login modal on cached probe.
-              }
-            }
-          }
-        }
-        return {
-          status: passed ? 'Pass' : 'Fail',
-          actual: '检查已保存的登录态',
-          reason: '',
-          category: '',
-          assertions: rows,
-          duration_ms: 0,
-          reused: true,
-        };
-      });
-      if (trial.status === 'Pass') {
-        this._postLoginLive = {
-          url: await Promise.resolve().then(() => driver.url()).catch(() => ''),
-          scopeKey: JSON.stringify(scope ?? this.sessionScope),
-        };
-        return trial;
-      }
+      const reused = await this._probeSavedUiLogin(driver, caseObj, state, probes, tail, scope);
+      if (reused) return reused;
     }
     const outcome = await this.replay(caseObj);
     if (outcome.status === 'Pass') {
@@ -1004,42 +1394,48 @@ export class Session {
     return outcome;
   }
 
-  async apiLogin(caseObj, force, { client = null, variables = null, saved = null, scope = null } = {}) {
+  async _tryReuseApiLogin(caseObj, wanted, kept, targetClient, targetVars) {
+    if (!wanted.length || !wanted.every((name) => Object.hasOwn(kept, name))) return null;
+    const probe = this.cases[this.auth.api_check_case ?? ''];
+    const probeRes = probe
+      ? await this.apiReplay(targetClient, probe, { ...kept }, { kind: 'login_probe', managedSession: true })
+      : { status: 'Pass' };
+    if (probeRes.status !== 'Pass') return null;
+    for (const name of wanted) targetVars[name] = kept[name];
+    this._applyExplicitInputs(targetVars);
+    return this.attempt(caseObj, 'session_reuse', () => ({
+      status: 'Pass',
+      actual: '复用已保存的登录信息',
+      reason: '',
+      category: '',
+      assertions: [],
+      duration_ms: 0,
+      reused: true,
+    }));
+  }
+
+  _persistExtractedApiVariables(wanted, targetVars, bucket, scope) {
+    if (!wanted.length) return;
+    const extracted = {};
+    for (const name of wanted) {
+      if (Object.hasOwn(targetVars, name)) extracted[name] = targetVars[name];
+    }
+    bucket.variables = extracted;
+    if (!this.apiOnly) this._saveScopedSession({ variables: bucket.variables, scope });
+  }
+
+  async apiLogin(caseObj, force, options = {}) {
     const wanted = Object.keys(caseObj.extensions?.extract ?? {});
-    const bucket = saved ?? this.saved;
-    const targetVars = variables ?? this.variables;
-    const targetClient = client ?? this.client;
-    const kept = bucket?.variables ?? {};
-    if (!force && wanted.length && wanted.every((name) => Object.hasOwn(kept, name))) {
-      const probe = this.cases[this.auth.api_check_case ?? ''];
-      const trial = { ...kept };
-      const probeRes = probe
-        ? await this.apiReplay(targetClient, probe, trial, { kind: 'login_probe', managedSession: true })
-        : { status: 'Pass' };
-      if (probeRes.status === 'Pass') {
-        for (const name of wanted) targetVars[name] = kept[name];
-        this._applyExplicitInputs(targetVars);
-        return this.attempt(caseObj, 'session_reuse', () => ({
-          status: 'Pass',
-          actual: '复用已保存的登录信息',
-          reason: '',
-          category: '',
-          assertions: [],
-          duration_ms: 0,
-          reused: true,
-        }));
-      }
+    const bucket = options.saved ?? this.saved;
+    const targetVars = options.variables ?? this.variables;
+    const targetClient = options.client ?? this.client;
+    if (!force) {
+      const reused = await this._tryReuseApiLogin(caseObj, wanted, bucket?.variables ?? {}, targetClient, targetVars);
+      if (reused) return reused;
     }
     const outcome = await this.apiReplay(targetClient, caseObj, targetVars, { managedSession: true });
-    if (outcome.status === 'Pass' && wanted.length) {
-      const extracted = {};
-      for (const name of wanted) {
-        if (Object.hasOwn(targetVars, name)) extracted[name] = targetVars[name];
-      }
-      bucket.variables = extracted;
-      if (!this.apiOnly) {
-        this._saveScopedSession({ variables: bucket.variables, scope });
-      }
+    if (outcome.status === 'Pass') {
+      this._persistExtractedApiVariables(wanted, targetVars, bucket, options.scope ?? null);
     }
     return outcome;
   }
@@ -1077,10 +1473,7 @@ export class Session {
     const needsApiLogin = Boolean(login) && needs(caseId, login.id, this.cases);
     if (needsApiLogin && !this._overrideLoggedApi.has(oid)) {
       const loginRes = await this.apiLogin(login, this.forceLogin, {
-        client,
-        variables: caseVars,
-        saved: savedBucket,
-        scope,
+        client, variables: caseVars, saved: savedBucket, scope,
       });
       if (loginRes.status !== 'Pass') {
         return blocked(`账号「${accountMeta.label}」登录失败：${loginRes.reason || loginRes.status}`, 'session_expired');
@@ -1089,74 +1482,96 @@ export class Session {
     }
     let outcome = await this.apiReplay(client, caseObj, caseVars, { managedSession: needsApiLogin });
     if (outcome.category === 'session_expired' && needsApiLogin && !this.cancelRequested()) {
-      const relogin = await this.apiLogin(login, true, {
-        client,
-        variables: caseVars,
-        saved: savedBucket,
-        scope,
-      });
-      if (relogin.status !== 'Pass') {
-        return blocked('登录已过期，重新登录没有成功', 'session_expired');
-      }
-      outcome = await this.apiReplay(client, caseObj, caseVars, { kind: 'relogin_retry', managedSession: true });
+      const relogin = await this.apiLogin(login, true, { client, variables: caseVars, saved: savedBucket, scope });
+      if (relogin.status !== 'Pass') return blocked('登录已过期，重新登录没有成功', 'session_expired');
+      outcome = await this.apiReplay(client, caseObj, caseVars, { kind: 'relogin_retry', managedSession: false });
       outcome.relogin = true;
     }
     return outcome;
   }
 
-  async _runApiCase(caseObj, authMode, accountMeta, scope) {
-    const caseId = caseObj.id;
-    if (authMode === 'none') {
-      const anonymousVars = { ...this.variables };
-      const fresh = api.newClient(this.config);
-      try {
-        return await this.apiReplay(fresh, caseObj, anonymousVars);
-      } finally {
-        await fresh.close();
-      }
-    }
-    if (scope !== null && JSON.stringify(scope) !== JSON.stringify(this.sessionScope)) {
-      return this._runOverrideApiCase(caseObj, accountMeta, scope);
-    }
-    if (!this.apiOnly) this.stateVariables();
-    if (caseId === this.auth.api_case) {
-      const accId = accountMeta?.account_id || '';
-      if (accId) {
-        const extra = this._accountRuntimeVars(accId);
-        for (const [k, v] of Object.entries(extra)) {
-          if (!Object.hasOwn(this.variables, k)) this.variables[k] = v;
-        }
-        this._applyExplicitInputs(this.variables);
-      }
-      return this.apiLogin(caseObj, this.forceLogin);
-    }
-    if (!this.mixed && !projects.dependsOn(caseObj).length) {
-      const fresh = api.newClient(this.config);
-      try {
-        const outcome = await this.apiReplay(fresh, caseObj, this.variables);
+  async _runStandaloneApiCase(caseObj, anonymous = false) {
+    const fresh = api.newClient(this.config);
+    try {
+      const vars = anonymous ? { ...this.variables } : this.variables;
+      const outcome = await this.apiReplay(fresh, caseObj, vars);
+      if (!anonymous) {
         const cookies = fresh.jar.store.getAllCookiesSync?.() ?? [];
         for (const cookie of cookies) {
           this.client.jar.setCookieSync(cookie, `${cookie.secure ? 'https' : 'http'}://${cookie.domain}${cookie.path || '/'}`);
         }
-        return outcome;
-      } finally {
-        await fresh.close();
       }
+      return outcome;
+    } finally {
+      await fresh.close();
     }
-    const login = this.cases[this.auth.api_case ?? ''];
-    const needsApiLogin = Boolean(login) && needs(caseId, login.id, this.cases);
-    const managedSession = needsApiLogin || needs(caseId, this.auth.ui_case, this.cases);
-    let outcome = await this.apiReplay(this.client, caseObj, this.variables, { managedSession });
-    if (outcome.category === 'session_expired' && needsApiLogin && !this.relogged && !this.cancelRequested()) {
-      this.relogged = true;
-      const relogin = await this.apiLogin(login, true);
-      if (relogin.status !== 'Pass') {
-        return blocked('登录已过期，重新登录没有成功', 'session_expired');
+  }
+
+  _runDirectApiLoginCase(caseObj, accountMeta) {
+    const accId = accountMeta?.account_id || '';
+    if (accId) {
+      for (const [k, v] of Object.entries(this._accountRuntimeVars(accId))) {
+        if (!Object.hasOwn(this.variables, k)) this.variables[k] = v;
       }
-      outcome = await this.apiReplay(this.client, caseObj, this.variables, { kind: 'relogin_retry', managedSession: true });
-      outcome.relogin = true;
+      this._applyExplicitInputs(this.variables);
+    }
+    return this.apiLogin(caseObj, this.forceLogin);
+  }
+
+  async _recoverApiSession(caseObj, needsApiLogin, needsUiLogin) {
+    if (needsApiLogin) {
+      const login = this.cases[this.auth.api_case ?? ''];
+      const relogin = await this.apiLogin(login, true);
+      if (relogin.status !== 'Pass') return blocked('登录已过期，重新登录没有成功', 'session_expired');
+    } else if (needsUiLogin) {
+      const uiLoginCase = this.cases[this.auth.ui_case ?? ''];
+      const relogin = await this.uiLogin(uiLoginCase, true);
+      if (relogin.status !== 'Pass') return blocked('登录已过期，重新登录没有成功', 'session_expired');
+    } else {
+      return null;
+    }
+    const retried = await this.apiReplay(this.client, caseObj, this.variables, { kind: 'relogin_retry', managedSession: false });
+    retried.relogin = true;
+    return retried;
+  }
+
+  _apiAuthDependencyFlags(caseId) {
+    const needsApiLogin = Boolean(this.cases[this.auth.api_case ?? '']) && needs(caseId, this.auth.api_case, this.cases);
+    const needsUiLogin = Boolean(this.cases[this.auth.ui_case ?? '']) && needs(caseId, this.auth.ui_case, this.cases);
+    return { needsApiLogin, needsUiLogin, managedSession: needsApiLogin || needsUiLogin };
+  }
+
+  async _runManagedApiCase(caseObj) {
+    const caseId = caseObj.id;
+    const { needsApiLogin, needsUiLogin, managedSession } = this._apiAuthDependencyFlags(caseId);
+    const outcome = await this.apiReplay(this.client, caseObj, this.variables, { managedSession });
+    if (outcome.category === 'session_expired' && managedSession && !this._reloggedCases.has(caseId) && !this.cancelRequested()) {
+      this._reloggedCases.add(caseId);
+      const recovered = await this._recoverApiSession(caseObj, needsApiLogin, needsUiLogin);
+      if (recovered) return recovered;
     }
     return outcome;
+  }
+
+  _runApiCase(caseObj, authMode, accountMeta, scope) {
+    if (authMode === 'none') return this._runStandaloneApiCase(caseObj, true);
+    if (scope !== null && JSON.stringify(scope) !== JSON.stringify(this.sessionScope)) {
+      return this._runOverrideApiCase(caseObj, accountMeta, scope);
+    }
+    if (!this.apiOnly) this.stateVariables();
+    if (caseObj.id === this.auth.api_case) return this._runDirectApiLoginCase(caseObj, accountMeta);
+    if (!this.mixed && !projects.dependsOn(caseObj).length) return this._runStandaloneApiCase(caseObj, false);
+    return this._runManagedApiCase(caseObj);
+  }
+
+  async _isCandidateLocatorReady(driver, item, ctx, actionName) {
+    const loc = ctx?.length && !item.context ? { ...item, context: ctx } : item;
+    try {
+      if ((await driver.count(loc)) <= (loc.nth ?? 0)) return false;
+      return actionName === 'wait_hidden' || Boolean(await driver.read(loc, 'visible'));
+    } catch {
+      return false;
+    }
   }
 
   async _firstStepReadyOnLivePage(driver, flow) {
@@ -1166,25 +1581,22 @@ export class Session {
     const rawLocs = ir.locators(first);
     if (!rawLocs.length) return true;
     let expanded;
+    let ctx = null;
     try {
       expanded = ui._require_resolved(ir.expand(rawLocs));
+      if (Object.hasOwn(first, 'context')) ctx = ui._require_resolved(ir.expand(first.context));
     } catch {
       return false;
     }
-    const ctx = Object.hasOwn(first, 'context') ? ui._require_resolved(ir.expand(first.context)) : null;
     for (const item of expanded) {
-      const loc = ctx?.length && !item.context ? { ...item, context: ctx } : item;
-      try {
-        if ((await driver.count(loc)) <= (loc.nth ?? 0)) continue;
-        if (first.action === 'wait_hidden' || await driver.read(loc, 'visible')) return true;
-      } catch {
-        // Try remaining fallback locators.
-      }
+      if (await this._isCandidateLocatorReady(driver, item, ctx, first.action)) return true;
     }
     return false;
   }
 
-  async _replayWithLoginReuse(driver, caseObj, state, { entry = null, scope = null, signedIn = false, login = null } = {}) {
+  async _replayWithLoginReuse(driver, caseObj, state, {
+    entry = null, scope = null, signedIn = false, login = null, isReloginRetry = false,
+  } = {}) {
     const livePost = this._postLoginLive;
     this._postLoginLive = null;
     const firstFlow = Array.isArray(caseObj.extensions?.automation?.setup_cases) && caseObj.extensions.automation.setup_cases.length
@@ -1210,68 +1622,96 @@ export class Session {
         postEnterActions = tail;
       }
     }
-    return this.replay(caseObj, state, { entry, keepPage, postEnterActions });
+    return this.replay(caseObj, state, { entry, keepPage, postEnterActions, signedIn, login, isReloginRetry });
+  }
+
+  async _runOverrideUiCase(driver, caseObj, accountMeta, scope, entry, signedIn, login) {
+    const oid = accountMeta.account_id;
+    if (!Object.hasOwn(this._overrideSessions, oid)) this._overrideSessions[oid] = {};
+    const savedBucket = this._overrideSessions[oid];
+    if (signedIn && !this._overrideLoggedUi.has(oid)) {
+      const extra = this._accountRuntimeVars(oid);
+      ir.set_variables({ ...this.variables, ...extra, ...this.explicitInputs });
+      const loginRes = await this.uiLogin(login, this.forceLogin, {
+        saved: savedBucket, scope, updateDefaultClient: false,
+      });
+      if (loginRes.status !== 'Pass') {
+        return blocked(`账号「${accountMeta.label}」登录失败：${loginRes.reason || loginRes.status}`, 'session_expired');
+      }
+      this._overrideLoggedUi.add(oid);
+    }
+    const state = signedIn || this.environment?.login_required ? savedBucket.ui : null;
+    return this._replayWithLoginReuse(driver, caseObj, state, { entry, scope, signedIn, login });
+  }
+
+  _buildMixedUiState(useState) {
+    const state = this.flowState ?? useState ?? {};
+    const cookies = this.client.jar.serializeSync().cookies.map((c) => ({
+      name: c.key,
+      value: c.value,
+      path: c.path || '/',
+      domain: c.hostOnly ? c.domain : '.' + c.domain,
+      secure: Boolean(c.secure),
+      httpOnly: Boolean(c.httpOnly),
+      expires: c.expires && c.expires !== 'Infinity' ? Date.parse(c.expires) / 1000 : -1,
+      sameSite: ({ strict: 'Strict', lax: 'Lax', none: 'None' })[c.sameSite] ?? 'Lax',
+    }));
+    this._postLoginLive = null;
+    return { ...state, origins: state.origins ?? [], cookies };
+  }
+
+  async _recoverExpiredUiCase(driver, caseObj, login, { entry, scope, signedIn, writeCommitted }) {
+    const relogin = await this.uiLogin(login, true);
+    if (relogin.status !== 'Pass') {
+      return blocked('登录已过期，重新登录没有成功', 'session_expired');
+    }
+    if (writeCommitted) {
+      return this._verifyCommittedUiWrite(caseObj, this.saved?.ui);
+    }
+    const retried = await this._replayWithLoginReuse(driver, caseObj, this.saved?.ui, {
+      entry, scope, signedIn, login, isReloginRetry: true,
+    });
+    retried.relogin = true;
+    return retried;
+  }
+
+  async _syncMixedFlowClient(driver, outcome) {
+    if (!this.mixed || outcome.status !== 'Pass') return;
+    this.flowState = await driver.storageState();
+    await this.client.close();
+    this.client = api.newClient(this.config, this.flowState);
+  }
+
+  _resolveUiInitialState(caseObj, signedIn) {
+    const baseState = signedIn || this.environment?.login_required ? this.saved?.ui : null;
+    if (this.mixed && projects.dependsOn(caseObj).length) {
+      return this._buildMixedUiState(baseState);
+    }
+    return baseState;
   }
 
   async _runUiCase(caseObj, authMode, accountMeta, scope) {
+    if (this.cancelRequested()) return cancelled();
     const caseId = caseObj.id;
     const entry = this._effectiveEntry(caseObj, authMode);
-    if (caseId === this.auth.ui_case) {
-      return this.uiLogin(caseObj, this.forceLogin);
-    }
+    if (caseId === this.auth.ui_case) return this.uiLogin(caseObj, this.forceLogin);
     const driver = await this.browser();
+    if (this.cancelRequested()) return cancelled();
     if (!driver) return blocked(this.driverError, 'environment');
-    if (authMode === 'none') {
-      return this.replay(caseObj, null, { entry });
-    }
+    if (authMode === 'none') return this.replay(caseObj, null, { entry });
     const login = this.cases[this.auth.ui_case ?? ''];
     const signedIn = Boolean(login) && needs(caseId, login.id, this.cases);
     if (scope !== null && JSON.stringify(scope) !== JSON.stringify(this.sessionScope)) {
-      const oid = accountMeta.account_id;
-      if (!Object.hasOwn(this._overrideSessions, oid)) this._overrideSessions[oid] = {};
-      const savedBucket = this._overrideSessions[oid];
-      if (signedIn && !this._overrideLoggedUi.has(oid)) {
-        const extra = this._accountRuntimeVars(oid);
-        ir.set_variables({ ...this.variables, ...extra, ...this.explicitInputs });
-        const loginRes = await this.uiLogin(login, this.forceLogin, {
-          saved: savedBucket,
-          scope,
-          updateDefaultClient: false,
-        });
-        if (loginRes.status !== 'Pass') {
-          return blocked(`账号「${accountMeta.label}」登录失败：${loginRes.reason || loginRes.status}`, 'session_expired');
-        }
-        this._overrideLoggedUi.add(oid);
-      }
-      const state = signedIn || this.environment?.login_required ? savedBucket.ui : null;
-      return this._replayWithLoginReuse(driver, caseObj, state, { entry, scope, signedIn, login });
+      return this._runOverrideUiCase(driver, caseObj, accountMeta, scope, entry, signedIn, login);
     }
-    let useState = signedIn || this.environment?.login_required ? this.saved?.ui : null;
-    if (this.mixed && projects.dependsOn(caseObj).length) {
-      const state = this.flowState ?? useState ?? {};
-      const cookies = this.client.jar.serializeSync().cookies.map(c => ({
-        name: c.key, value: c.value, path: c.path || '/', domain: c.hostOnly ? c.domain : '.' + c.domain,
-        secure: Boolean(c.secure), httpOnly: Boolean(c.httpOnly),
-        expires: c.expires && c.expires !== 'Infinity' ? Date.parse(c.expires) / 1000 : -1,
-        sameSite: ({ strict: 'Strict', lax: 'Lax', none: 'None' })[c.sameSite] ?? 'Lax',
-      }));
-      useState = { ...state, origins: state.origins ?? [], cookies };
-      this._postLoginLive = null;
-    }
+    const useState = this._resolveUiInitialState(caseObj, signedIn);
     let outcome = await this._replayWithLoginReuse(driver, caseObj, useState, { entry, scope, signedIn, login });
-    if (this.mixed && outcome.status === 'Pass') {
-      this.flowState = await driver.storageState();
-      await this.client.close();
-      this.client = api.newClient(this.config, this.flowState);
-    }
-    if (outcome.status === 'Fail' && signedIn && !this.relogged && !this.cancelRequested() && !(await this.stillSignedIn(login, caseObj?.extensions?.automation?.start_url || ''))) {
-      this.relogged = true;
-      const relogin = await this.uiLogin(login, true);
-      if (relogin.status !== 'Pass') {
-        return blocked('登录已过期，重新登录没有成功', 'session_expired');
-      }
-      outcome = await this._replayWithLoginReuse(driver, caseObj, this.saved?.ui, { entry, scope, signedIn, login });
-      outcome.relogin = true;
+    await this._syncMixedFlowClient(driver, outcome);
+    if (outcome.category === 'session_expired' && signedIn && !this._reloggedCases.has(caseId) && !this.cancelRequested()) {
+      this._reloggedCases.add(caseId);
+      outcome = await this._recoverExpiredUiCase(driver, caseObj, login, {
+        entry, scope, signedIn, writeCommitted: Boolean(outcome.write_committed),
+      });
     }
     return outcome;
   }
@@ -1331,18 +1771,144 @@ export class Session {
   }
 }
 
-export function record(run, caseObj, outcome, prerequisite, startedAt, { caseContext = null } = {}) {
-  const manifest = executionInputs.load(run);
-  if (executionInputs.contentHash(caseObj) !== manifest.case_hashes[caseObj.id]) {
-    throw new Error('结果用例内容与实际冻结输入不一致');
+function computeUiFallbackActionCounts(caseObj, outcome) {
+  const rawActions = caseObj.extensions?.automation?.actions ?? [];
+  const idxSet = new Set();
+  for (let i = 0; i < rawActions.length; i += 1) {
+    if (!Object.hasOwn(rawActions[i] ?? {}, 'assertion')) idxSet.add(i);
   }
-  const detail = {};
-  for (const k of DETAIL_KEYS) {
-    const val = outcome[k];
-    if (val !== undefined && val !== null && val !== '' && !(Array.isArray(val) && !val.length)) {
-      detail[k] = val;
-    }
+  const steps = Array.isArray(outcome.steps) ? outcome.steps : [];
+  if (idxSet.size > 0) {
+    const doneCount = steps.filter((r) => idxSet.has(r?.action_index) && r.status === 'done').length;
+    return { actionsTotal: idxSet.size, actionsVerified: doneCount };
   }
+  const navDone = steps.some((r) => !r?.entry && !r?.healing && r?.status === 'done') ? 1 : 0;
+  return { actionsTotal: 1, actionsVerified: navDone };
+}
+
+function computeActionCounts(caseObj, outcome) {
+  if (caseObj.kind === 'api') {
+    const verified = outcome.request && typeof outcome.response?.status === 'number' ? 1 : 0;
+    return { actionsTotal: 1, actionsVerified: verified };
+  }
+  if (Number.isInteger(outcome.actions_total) && outcome.actions_total > 0) {
+    const rawVerified = Number.isInteger(outcome.actions_verified) ? outcome.actions_verified : 0;
+    return {
+      actionsTotal: outcome.actions_total,
+      actionsVerified: Math.min(outcome.actions_total, Math.max(0, rawVerified)),
+    };
+  }
+  return computeUiFallbackActionCounts(caseObj, outcome);
+}
+
+function computeAssertionCounts(caseObj, outcome) {
+  const inlineDeclared = countUiInlineExpects(caseObj);
+  const expectedTotal = expectedAssertionCount(caseObj) + inlineDeclared;
+  const assertionRows = Array.isArray(outcome.assertions) ? outcome.assertions : [];
+  const explicitRows = assertionRows.filter((r) => !r?._from_action_expect);
+  const explicitPassed = explicitRows.filter((r) => r?.passed === true).length;
+  const inlinePassed = Array.isArray(outcome.action_evidence)
+    ? outcome.action_evidence.filter((e) => e?.expect_kind && e?.verified === true).length
+    : 0;
+  const reportedTotal = Number.isInteger(outcome.assertions_total) ? outcome.assertions_total : 0;
+  const assertionsTotal = Math.max(expectedTotal, explicitRows.length + inlineDeclared, reportedTotal);
+  const assertionsPassed = Math.min(assertionsTotal, explicitPassed + inlinePassed);
+  return { assertionsTotal, assertionsPassed };
+}
+
+function resolveColdReplayStatus(outcome) {
+  if (outcome.reused || outcome.cold_replay === false) return 'reused';
+  if (outcome.status === 'Pass' && outcome.target_started) return 'passed';
+  if (outcome.status === 'Fail') return 'failed';
+  if (outcome.status === 'Cancelled') return 'cancelled';
+  return 'blocked';
+}
+
+function resolveCanonicalExecution(outcome, ver, assertionsTotal, assertionsPassed) {
+  if (outcome.status === 'Blocked' || outcome.status === 'Cancelled' || ver.execution_status !== 'completed') {
+    return 'blocked';
+  }
+  if (outcome.status === 'Fail' || ver.business_status === 'Fail') return 'failed';
+  const assertionsComplete = assertionsTotal > 0 && assertionsPassed === assertionsTotal;
+  if (outcome.status === 'Pass' && ver.business_status === 'Pass' && assertionsComplete) return 'passed';
+  return 'unverified';
+}
+
+function resolveDetailStabilityGrade(projectId, caseObj, outcome, ver, run = null) {
+  const stored = candidatePublication.getCaseStability(projectId, caseObj.id);
+  if (outcome.status === 'Blocked' || outcome.status === 'Cancelled') return 'Blocked';
+  if (run?.batch_id) {
+    const batchRows = database.rows(
+      `SELECT r.status FROM results r JOIN runs u ON u.id = r.run_id
+       WHERE r.project_id = ? AND r.case_id = ? AND r.prerequisite = 0 AND u.batch_id = ?
+       ORDER BY r.id DESC LIMIT 19`,
+      [projectId, caseObj.id, run.batch_id],
+    );
+    const batchStatuses = [...batchRows.map((r) => r.status), outcome.status];
+    if (batchStatuses.includes('Pass') && batchStatuses.includes('Fail')) return 'Flaky';
+  }
+  if (outcome.status === 'Fail') return 'Broken';
+  if (stored?.grade === 'Flaky') return 'Flaky';
+  if (stored?.grade === 'Stable') return 'Stable';
+  return ver.business_verified ? 'Verified' : 'Recorded';
+}
+
+function resolveDesignVersion(caseObj, manifest) {
+  return caseObj.design_version
+    ?? caseObj.extensions?.design_version
+    ?? caseObj.extensions?.design_binding?.design_version
+    ?? caseObj.extensions?.test_case_document?.source?.design_version
+    ?? manifest.design_version
+    ?? caseObj.revision
+    ?? 1;
+}
+
+function isCompleteColdReplayEvidence({ outcome, ver, coldReplay, attemptsPresent, actionsTotal, actionsVerified, assertionsTotal, assertionsPassed }) {
+  const actionsOk = actionsTotal > 0 && actionsVerified === actionsTotal;
+  const assertionsOk = assertionsTotal > 0 && assertionsPassed === assertionsTotal;
+  return Boolean(
+    outcome.status === 'Pass'
+    && ver.verification === 'verified'
+    && coldReplay
+    && attemptsPresent
+    && actionsOk
+    && assertionsOk,
+  );
+}
+
+function attachStructuredEvidence(detail, { run, manifest, caseObj, outcome, ver, workerStartedAt }) {
+  const { actionsTotal, actionsVerified } = computeActionCounts(caseObj, outcome);
+  const { assertionsTotal, assertionsPassed } = computeAssertionCounts(caseObj, outcome);
+  const coldReplayStatus = resolveColdReplayStatus(outcome);
+  const coldReplay = Boolean(
+    outcome.target_started && !outcome.reused && outcome.cold_replay !== false && outcome.status === 'Pass',
+  );
+  const attemptsPresent = Array.isArray(detail.attempts) && detail.attempts.length > 0;
+
+  detail.case_id = caseObj.id;
+  detail.design_version = resolveDesignVersion(caseObj, manifest);
+  detail.execution = resolveCanonicalExecution(outcome, ver, assertionsTotal, assertionsPassed);
+  detail.actions_total = actionsTotal;
+  detail.actions_verified = actionsVerified;
+  detail.assertions_total = assertionsTotal;
+  detail.assertions_passed = assertionsPassed;
+  detail.cold_replay = coldReplay;
+  detail.cold_replay_status = coldReplayStatus;
+  detail.evidence_complete = isCompleteColdReplayEvidence({
+    outcome, ver, coldReplay, attemptsPresent, actionsTotal, actionsVerified, assertionsTotal, assertionsPassed,
+  });
+  detail.stability_grade = resolveDetailStabilityGrade(run.project_id, caseObj, outcome, ver, run);
+  detail.repetition_index = Number.isInteger(manifest.repetition_index) ? manifest.repetition_index : 1;
+  detail.worker_started_at = typeof workerStartedAt === 'number' ? workerStartedAt : nextWorkerStartedAt();
+
+  const regItem = manifest.regression_schedule?.by_case_id?.[caseObj.id];
+  if (regItem) {
+    detail.regression_layer = regItem.layer;
+    detail.execution_strategy = regItem.execution_strategy;
+  }
+}
+
+function attachEnvironmentAndAccount(detail, manifest, caseContext) {
   if (caseContext !== null) {
     detail.environment = caseContext[0];
     const ctxAcc = caseContext[1] ?? emptyAccountSummary('inherit');
@@ -1364,12 +1930,31 @@ export function record(run, caseObj, outcome, prerequisite, startedAt, { caseCon
   } else if (detail.account && typeof detail.account === 'object') {
     detail.account = Object.fromEntries(Object.entries(detail.account).filter(([k]) => k !== 'password'));
   }
+}
+
+export function record(run, caseObj, outcome, prerequisite, startedAt, {
+  caseContext = null, workerStartedAt = null,
+} = {}) {
+  const manifest = executionInputs.load(run);
+  if (executionInputs.contentHash(caseObj) !== manifest.case_hashes[caseObj.id]) {
+    throw new Error('结果用例内容与实际冻结输入不一致');
+  }
+  const detail = {};
+  for (const k of DETAIL_KEYS) {
+    const val = outcome[k];
+    if (val !== undefined && val !== null && val !== '' && !(Array.isArray(val) && !val.length)) {
+      detail[k] = val;
+    }
+  }
+  attachEnvironmentAndAccount(detail, manifest, caseContext);
   const ver = verification(caseObj, outcome);
   if (!Object.hasOwn(detail, 'verification')) detail.verification = ver.verification;
   for (const [key, value] of Object.entries(ver)) {
     if (!Object.hasOwn(detail, key)) detail[key] = value;
   }
   detail.case_scope_hash = manifest.scope_hashes[caseObj.id];
+  attachStructuredEvidence(detail, { run, manifest, caseObj, outcome, ver, workerStartedAt });
+
   database.insert('results', {
     run_id: run.id,
     project_id: run.project_id,
@@ -1398,7 +1983,7 @@ export function parallelLimit() {
 
 export function reapChildren() {
   for (const [pid, child] of children.entries()) {
-    if (child.exitCode !== null || child.signalCode !== null) {
+    if (child.exitCode !== null || child.signalCode !== null || !processAlive(pid)) {
       children.delete(pid);
     }
   }
@@ -1406,7 +1991,60 @@ export function reapChildren() {
 }
 
 export function processAlive(pid) {
-  return isProcessAlive(pid);
+  if (!isProcessAlive(pid)) return false;
+  if (process.platform === 'linux') {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const closeParen = stat.lastIndexOf(')');
+      if (closeParen >= 0) {
+        const state = stat.slice(closeParen + 2, closeParen + 3);
+        if (state === 'Z' || state === 'X') return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isValidInterruptedReceipt(receipt, name, run, manifest, identity) {
+  return Boolean(receipt)
+    && receipt.target_started === true
+    && receipt.run_id === run.id
+    && parsePath(name).name === receipt.id
+    && receipt.input_hash === run.input_hash
+    && receipt.case_content_hash === manifest.case_hashes[identity]
+    && receipt.case_scope_hash === manifest.scope_hashes[identity]
+    && typeof receipt.started_at === 'string';
+}
+
+function insertInterruptedCaseResult(conn, run, caseObj, identity, receipt) {
+  const detail = {
+    target_started: true,
+    case_scope_hash: receipt.case_scope_hash,
+    interrupted_attempt: receipt.id,
+  };
+  conn.prepare(
+    'INSERT INTO results (run_id,project_id,case_id,case_title,kind,engine,status,category,reason,started_at,'
+    + "case_revision,case_content_hash,input_hash,detail) VALUES (?,?,?,?,?,?,'Fail','environment',?,?,?,?,?,?)",
+  ).run(
+    run.id, run.project_id, identity, caseObj.title, caseObj.kind,
+    caseObj.kind === 'api' ? 'http' : run.engine,
+    '执行中断，缺少完整结果记录', receipt.started_at, caseObj.revision, receipt.case_content_hash,
+    run.input_hash, JSON.stringify(detail),
+  );
+  conn.prepare(
+    'UPDATE runs SET done=(SELECT count(*) FROM results WHERE run_id=? AND prerequisite=0), '
+    + "failed=(SELECT count(*) FROM results WHERE run_id=? AND prerequisite=0 AND status='Fail') WHERE id=?",
+  ).run(run.id, run.id, run.id);
+}
+
+function readReceiptJsonSafe(file) {
+  try {
+    return JSON.parse(readFileSync(file, 'utf-8'));
+  } catch {
+    return null;
+  }
 }
 
 function recoverInterruptedTargets(conn, run) {
@@ -1420,50 +2058,16 @@ function recoverInterruptedTargets(conn, run) {
   const existingIds = new Set(conn.prepare('SELECT case_id FROM results WHERE run_id=?').all(run.id).map((r) => r.case_id));
   const missing = new Set(manifest.selected.filter((id) => !existingIds.has(id)));
   const attemptsDir = join(evidenceDir(run.id), 'attempts');
-  if (!existsSync(attemptsDir)) return;
+  if (!existsSync(attemptsDir) || !missing.size) return;
   for (const name of readdirSync(attemptsDir).sort()) {
     if (!missing.size) break;
     if (!name.endsWith('.json')) continue;
-    const file = join(attemptsDir, name);
-    let receipt;
-    try {
-      receipt = JSON.parse(readFileSync(file, 'utf-8'));
-    } catch {
-      continue;
-    }
+    const receipt = readReceiptJsonSafe(join(attemptsDir, name));
     const identity = receipt?.case_id;
-    if (!receipt || typeof identity !== 'string' || !missing.has(identity)) continue;
-    if (
-      receipt.target_started !== true
-      || receipt.run_id !== run.id
-      || parsePath(name).name !== receipt.id
-      || receipt.input_hash !== run.input_hash
-      || receipt.case_content_hash !== manifest.case_hashes[identity]
-      || receipt.case_scope_hash !== manifest.scope_hashes[identity]
-      || typeof receipt.started_at !== 'string'
-    ) {
-      continue;
+    if (typeof identity === 'string' && missing.has(identity) && isValidInterruptedReceipt(receipt, name, run, manifest, identity)) {
+      insertInterruptedCaseResult(conn, run, manifest.cases[identity], identity, receipt);
+      missing.delete(identity);
     }
-    const caseObj = manifest.cases[identity];
-    const detail = {
-      target_started: true,
-      case_scope_hash: receipt.case_scope_hash,
-      interrupted_attempt: receipt.id,
-    };
-    conn.prepare(
-      'INSERT INTO results (run_id,project_id,case_id,case_title,kind,engine,status,category,reason,started_at,'
-      + "case_revision,case_content_hash,input_hash,detail) VALUES (?,?,?,?,?,?,'Fail','environment',?,?,?,?,?,?)",
-    ).run(
-      run.id, run.project_id, identity, caseObj.title, caseObj.kind,
-      caseObj.kind === 'api' ? 'http' : run.engine,
-      '执行中断，缺少完整结果记录', receipt.started_at, caseObj.revision, receipt.case_content_hash,
-      run.input_hash, JSON.stringify(detail),
-    );
-    conn.prepare(
-      'UPDATE runs SET done=(SELECT count(*) FROM results WHERE run_id=? AND prerequisite=0), '
-      + "failed=(SELECT count(*) FROM results WHERE run_id=? AND prerequisite=0 AND status='Fail') WHERE id=?",
-    ).run(run.id, run.id, run.id);
-    missing.delete(identity);
   }
 }
 
@@ -1481,42 +2085,75 @@ export function archiveFailures(runId) {
   }
 }
 
-export async function syncPlan(run, { planMod = null } = {}) {
-  if (run.family === 'load') return;
-  let publication = null;
+function collectPlanSyncFolders(run) {
+  const folders = new Set([run.plan_path ? planFolder(run.plan_path) : paths.caseSkill()]);
+  if (run.family === 'replay') {
+    try {
+      const bindFn = candidatePublication.designBindings ?? candidatePublication.design_bindings;
+      for (const [, , folder] of bindFn(run)) folders.add(String(folder));
+    } catch {
+      // Ignore unmapped bindings.
+    }
+  }
+  return folders;
+}
+
+async function completeCandidateForSync(run) {
   try {
     const fn = candidatePublication.completeRun ?? candidatePublication.complete_run;
-    publication = await fn(run);
+    const publication = await fn(run);
+    if (publication !== null && publication !== undefined) run.publication = publication;
   } catch (error) {
     const noteFn = candidatePublication.noteCompletionFailure ?? candidatePublication.note_completion_failure;
     noteFn(run.id);
     run.publication_error = error.message;
     runtimeLog.warn('report', 'sync_plan.failed', { exc: error, run_id: run.id, project_id: run.project_id });
   }
-  if (publication !== null && publication !== undefined) run.publication = publication;
+}
 
-  const folders = new Set([run.plan_path ? planFolder(run.plan_path) : paths.caseSkill()]);
-  if (run.family === 'replay') {
-    try {
-      const bindFn = candidatePublication.designBindings ?? candidatePublication.design_bindings;
-      for (const [, , folder] of bindFn(run)) {
-        folders.add(String(folder));
-      }
-    } catch {
-      // Ignore unmapped bindings.
-    }
-  }
+export async function syncPlan(run, { planMod = null } = {}) {
+  if (run.family === 'load') return;
+  await completeCandidateForSync(run);
   const plan = planMod ?? await import('./plan.mjs').catch(() => null);
   if (!plan || typeof plan.sync !== 'function') return;
-  for (const folder of folders) {
+  for (const folder of collectPlanSyncFolders(run)) {
     if (!existsSync(folder)) continue;
     try {
-      const hasXlsx = readdirSync(folder).some((f) => f.endsWith('.xlsx'));
-      if (hasXlsx) plan.sync({ quiet: true, folder, runId: run.id, run_id: run.id });
+      if (readdirSync(folder).some((f) => f.endsWith('.xlsx'))) {
+        plan.sync({ quiet: true, folder, runId: run.id, run_id: run.id });
+      }
     } catch (error) {
       runtimeLog.warn('report', 'sync_plan.failed', { exc: error, run_id: run.id, project_id: run.project_id });
     }
   }
+}
+
+function markOrphanRunRecovered(run) {
+  return database.withConnection((conn) => {
+    const res = conn.prepare(
+      "UPDATE runs SET status = CASE WHEN cancel = 1 THEN 'Cancelled' ELSE 'Blocked' END, "
+      + "current = '', finished_at = ?, claim_token = '', pid = NULL, "
+      + "reason = CASE WHEN cancel = 1 THEN '' ELSE ? END "
+      + "WHERE id = ? AND status = 'Running' AND pid IS ? AND claim_token = ? AND owner_identity = ?",
+    ).run(
+      database.now(),
+      '运行进程已结束或不属于当前数据位置，未自动重放未确认的操作',
+      run.id,
+      run.pid,
+      run.claim_token,
+      run.owner_identity,
+    );
+    if (res.changes) recoverInterruptedTargets(conn, run);
+    return res.changes;
+  });
+}
+
+async function finalizeRecoveredRun(runId, forRunFn, planMod) {
+  const current = database.one('SELECT * FROM runs WHERE id = ?', [runId]);
+  if (!current || current.delete_requested) return;
+  await syncPlan(current, { planMod });
+  if (typeof forRunFn === 'function') forRunFn(runId);
+  archiveFailures(runId);
 }
 
 export async function recoverRuns({ taskReportsMod = null, planMod = null } = {}) {
@@ -1526,42 +2163,20 @@ export async function recoverRuns({ taskReportsMod = null, planMod = null } = {}
 
   for (const run of database.rows("SELECT * FROM runs WHERE status = 'Running'")) {
     if (processAlive(run.pid) && runtimeIdentity.owns(run.pid, run.owner_identity)) continue;
-    const recovered = database.withConnection((conn) => {
-      const res = conn.prepare(
-        "UPDATE runs SET status = CASE WHEN cancel = 1 THEN 'Cancelled' ELSE 'Blocked' END, "
-        + "current = '', finished_at = ?, claim_token = '', "
-        + "reason = CASE WHEN cancel = 1 THEN '' ELSE ? END "
-        + "WHERE id = ? AND status = 'Running' AND pid IS ? AND claim_token = ? AND owner_identity = ?",
-      ).run(
-        database.now(),
-        '运行进程已结束或不属于当前数据位置，未自动重放未确认的操作',
-        run.id,
-        run.pid,
-        run.claim_token,
-        run.owner_identity,
-      );
-      if (res.changes) recoverInterruptedTargets(conn, run);
-      return res.changes;
+    if (!markOrphanRunRecovered(run)) continue;
+    releaseBrowserProfileTempDir(run.id);
+    runtimeLog.warn('runner', 'run.recovered', {
+      run_id: run.id,
+      project_id: run.project_id,
+      meta: { dead_pid: run.pid },
     });
-    if (recovered) {
-      runtimeLog.warn('runner', 'run.recovered', {
-        run_id: run.id,
-        project_id: run.project_id,
-        meta: { dead_pid: run.pid },
-      });
-      const current = database.one('SELECT * FROM runs WHERE id = ?', [run.id]);
-      if (current && !current.delete_requested) {
-        await syncPlan(current, { planMod });
-        if (typeof forRunFn === 'function') forRunFn(run.id);
-        await archiveFailures(run.id);
-      }
-    }
+    await finalizeRecoveredRun(run.id, forRunFn, planMod);
   }
   const pendingFn = candidatePublication.pendingCompletions ?? candidatePublication.pending_completions;
   for (const completed of pendingFn()) {
     await syncPlan(completed, { planMod });
     if (typeof forRunFn === 'function') forRunFn(completed.id);
-    await archiveFailures(completed.id);
+    archiveFailures(completed.id);
   }
 }
 
@@ -1595,7 +2210,7 @@ async function withRunExecutionGuard(runId, callback) {
   }
 }
 
-function logCaseOutcome(run, caseObj, outcome, prerequisite) {
+function logCaseOutcome(run, caseObj, outcome, prerequisite, workerStartedAt) {
   const status = outcome.status ?? 'Blocked';
   const level = status === 'Pass' ? 'info' : 'warn';
   const err = status === 'Pass' ? null : (outcome.reason || outcome.actual || '');
@@ -1606,47 +2221,16 @@ function logCaseOutcome(run, caseObj, outcome, prerequisite) {
     status,
     ms: Math.round(outcome.duration_ms ?? 0),
     err,
-    meta: { kind: caseObj.kind, prereq: Boolean(prerequisite), steps: (outcome.steps ?? []).length },
+    meta: {
+      kind: caseObj.kind,
+      prereq: Boolean(prerequisite),
+      steps: (outcome.steps ?? []).length,
+      worker_started_at: workerStartedAt,
+    },
   });
 }
 
-async function runCases(run, chosen, session, counts, { taskStateMod = null } = {}) {
-  const outcomes = new Map();
-  const pending = new Map();
-  let interrupted = false;
-  const plan = buildPlan(chosen, session.cases);
-  const statusMap = { Pass: 'passed', Fail: 'failed' };
-
-  for (const [caseId, prerequisite] of plan) {
-    const live = database.one('SELECT cancel FROM runs WHERE id = ?', [run.id]);
-    if (!live || live.cancel) {
-      interrupted = true;
-      break;
-    }
-    const caseObj = session.cases[caseId];
-    const label = `${prerequisite ? '前置：' : !chosen.includes(caseId) ? '后置验证：' : ''}${caseObj.title}`;
-    database.update('runs', run.id, { current: label });
-    const startedAt = database.now();
-    const broken = projects.dependsOn(caseObj).find((dep) => outcomes.get(dep)?.status !== 'Pass');
-    let outcome = broken
-      ? blocked(`前置用例 ${broken}「${session.cases[broken].title}」未通过，本用例没有执行`, 'prerequisite_failed')
-      : await session.runOne(caseObj);
-    outcome = await session.summarize(caseObj, outcome);
-    outcomes.set(caseId, outcome);
-    if (caseObj.extensions?.postconditions?.length) {
-      pending.set(caseId, [prerequisite, startedAt]);
-    } else {
-      record(run, caseObj, outcome, prerequisite, startedAt, { caseContext: session.caseContexts.get(caseId) ?? null });
-      logCaseOutcome(run, caseObj, outcome, prerequisite);
-    }
-    if (chosen.includes(caseId)) {
-      counts.done += 1;
-      const bucket = statusMap[outcome.status] ?? 'blocked';
-      counts[bucket] += 1;
-      database.update('runs', run.id, counts);
-    }
-  }
-
+async function finalizePendingPostconditions(run, plan, pending, outcomes, session, taskStateMod) {
   for (const [caseId] of [...plan].reverse()) {
     if (!pending.has(caseId)) continue;
     const caseObj = session.cases[caseId];
@@ -1658,11 +2242,17 @@ async function runCases(run, chosen, session, counts, { taskStateMod = null } = 
       const derived = await session.attempt(caseObj, 'postcondition', () => postconditionOutcome(caseObj, source, rows, { taskStateMod }));
       outcomes.set(caseId, await session.summarize(caseObj, derived));
     }
-    const [prerequisite, startedAt] = pending.get(caseId);
-    record(run, caseObj, outcomes.get(caseId), prerequisite, startedAt, { caseContext: session.caseContexts.get(caseId) ?? null });
-    logCaseOutcome(run, caseObj, outcomes.get(caseId), prerequisite);
+    const [prerequisite, startedAt, workerStartedAt] = pending.get(caseId);
+    record(run, caseObj, outcomes.get(caseId), prerequisite, startedAt, {
+      caseContext: session.caseContexts.get(caseId) ?? null,
+      workerStartedAt,
+    });
+    logCaseOutcome(run, caseObj, outcomes.get(caseId), prerequisite, workerStartedAt);
   }
+}
 
+function recomputeRunCounts(chosen, outcomes, counts) {
+  const statusMap = { Pass: 'passed', Fail: 'failed' };
   counts.done = chosen.filter((id) => outcomes.has(id)).length;
   counts.passed = 0;
   counts.failed = 0;
@@ -1673,16 +2263,89 @@ async function runCases(run, chosen, session, counts, { taskStateMod = null } = 
       counts[bucket] += 1;
     }
   }
-  database.update('runs', run.id, counts);
+}
+
+function caseRunLabel(caseObj, prerequisite, isChosen) {
+  if (prerequisite) return `前置：${caseObj.title}`;
+  if (!isChosen) return `后置验证：${caseObj.title}`;
+  return caseObj.title;
+}
+
+async function executeSinglePlannedCase({ run, caseId, prerequisite, isChosen, session, outcomes, pending, counts }) {
+  const caseObj = session.cases[caseId];
+  database.update('runs', run.id, { current: caseRunLabel(caseObj, prerequisite, isChosen) });
+  const startedAt = database.now();
+  const workerStartedAt = nextWorkerStartedAt();
+  const broken = projects.dependsOn(caseObj).find((dep) => outcomes.get(dep)?.status !== 'Pass');
+  const rawOutcome = broken
+    ? blocked(`前置用例 ${broken}「${session.cases[broken].title}」未通过，本用例没有执行`, 'prerequisite_failed')
+    : await session.runOne(caseObj);
+  const outcome = await session.summarize(caseObj, rawOutcome);
+  outcomes.set(caseId, outcome);
+  if (caseObj.extensions?.postconditions?.length) {
+    pending.set(caseId, [prerequisite, startedAt, workerStartedAt]);
+  } else {
+    record(run, caseObj, outcome, prerequisite, startedAt, {
+      caseContext: session.caseContexts.get(caseId) ?? null,
+      workerStartedAt,
+    });
+    logCaseOutcome(run, caseObj, outcome, prerequisite, workerStartedAt);
+  }
+  if (isChosen) {
+    const statusMap = { Pass: 'passed', Fail: 'failed' };
+    counts.done += 1;
+    counts[statusMap[outcome.status] ?? 'blocked'] += 1;
+    database.update('runs', run.id, counts);
+  }
+}
+
+function resolveFinalRunStatus(interrupted, counts) {
   if (interrupted) return 'Cancelled';
-  return counts.failed ? 'Fail' : counts.blocked ? 'Blocked' : 'Pass';
+  if (counts.failed) return 'Fail';
+  return counts.blocked ? 'Blocked' : 'Pass';
+}
+
+async function runCases(run, chosen, session, counts, { taskStateMod = null } = {}) {
+  const outcomes = new Map();
+  const pending = new Map();
+  const chosenSet = new Set(chosen);
+  let interrupted = false;
+  const plan = buildExecutionPlanForSession(chosen, session);
+
+  for (const [caseId, prerequisite] of plan) {
+    const live = database.one('SELECT cancel FROM runs WHERE id = ?', [run.id]);
+    if (!live || live.cancel) {
+      interrupted = true;
+      break;
+    }
+    await executeSinglePlannedCase({
+      run, caseId, prerequisite, isChosen: chosenSet.has(caseId), session, outcomes, pending, counts,
+    });
+  }
+
+  await finalizePendingPostconditions(run, plan, pending, outcomes, session, taskStateMod);
+  recomputeRunCounts(chosen, outcomes, counts);
+  database.update('runs', run.id, counts);
+  return resolveFinalRunStatus(interrupted, counts);
+}
+
+function classifyRunnerException(error, runId, projectId, started) {
+  if (error?.name === 'Error' && !error.stack?.includes('TypeError')) {
+    return error.message;
+  }
+  runtimeLog.error('runner', 'run.exception', {
+    exc: error,
+    run_id: runId,
+    project_id: projectId,
+    ms: runtimeLog.elapsedMs(started),
+  });
+  return `运行器出错：${error?.name || 'Error'}`;
 }
 
 async function executeClaimed(run, { taskStateMod = null } = {}) {
   const started = performance.now();
   const runId = run.id;
   const chosen = typeof run.case_ids === 'string' ? JSON.parse(run.case_ids) : run.case_ids;
-  process.env.AUTOSKILL_HEADED = run.headed ? '1' : '0';
   const counts = { done: 0, passed: 0, failed: 0, blocked: 0 };
   let final = 'Pass';
   let reason = '';
@@ -1704,11 +2367,8 @@ async function executeClaimed(run, { taskStateMod = null } = {}) {
     if (run.cancel) {
       database.finishRun(runId, process.pid, counts, 'Cancelled', '');
       runtimeLog.warn('runner', 'run.finish', {
-        run_id: runId,
-        project_id: run.project_id,
-        status: 'Cancelled',
-        ms: runtimeLog.elapsedMs(started),
-        meta: counts,
+        run_id: runId, project_id: run.project_id, status: 'Cancelled',
+        ms: runtimeLog.elapsedMs(started), meta: counts,
       });
       return database.one('SELECT * FROM runs WHERE id = ?', [runId]);
     }
@@ -1718,39 +2378,22 @@ async function executeClaimed(run, { taskStateMod = null } = {}) {
       Object.assign(run, frozen);
     }
     session = new Session(run, Boolean(run.force_login));
+    activeSessions.set(runId, session);
+    session.startCancelWatch();
     final = await secrets.withValues(session.manifest.credentials, () => runCases(run, chosen, session, counts, { taskStateMod }));
   } catch (error) {
-    if (error?.name === 'Error' && !error.stack?.includes('TypeError')) {
-      final = 'Blocked';
-      reason = error.message;
-    } else {
-      final = 'Blocked';
-      reason = `运行器出错：${error?.name || 'Error'}`;
-      runtimeLog.error('runner', 'run.exception', {
-        exc: error,
-        run_id: runId,
-        project_id: run.project_id,
-        ms: runtimeLog.elapsedMs(started),
-      });
-    }
+    final = 'Blocked';
+    reason = classifyRunnerException(error, runId, run.project_id, started);
   } finally {
-    if (session) {
-      try {
-        await session.close();
-      } catch {
-        // Ignore cleanup failures.
-      }
-    }
+    activeSessions.delete(runId);
+    if (session) await session.close().catch(() => { /* ignore */ });
+    else releaseBrowserProfileTempDir(runId);
   }
 
   if (!database.one('SELECT id FROM runs WHERE id = ?', [runId])) {
     runtimeLog.warn('runner', 'run.finish', {
-      run_id: runId,
-      project_id: run.project_id,
-      task_id: run.task_id,
-      status: 'Deleted',
-      ms: runtimeLog.elapsedMs(started),
-      err: '运行已删除',
+      run_id: runId, project_id: run.project_id, task_id: run.task_id, status: 'Deleted',
+      ms: runtimeLog.elapsedMs(started), err: '运行已删除',
       meta: { total_ms: runtimeLog.sinceIsoMs(run.created_at), ...counts },
     });
     return { id: runId, project_id: run.project_id, status: 'Deleted', deleted: true, trigger: run.trigger };
@@ -1767,12 +2410,8 @@ async function executeClaimed(run, { taskStateMod = null } = {}) {
   }
   database.finishRun(runId, process.pid, counts, final, reason);
   runtimeLog.emit(final === 'Pass' ? 'info' : 'warn', 'runner', 'run.finish', {
-    run_id: runId,
-    project_id: run.project_id,
-    task_id: run.task_id,
-    status: final,
-    ms: runtimeLog.elapsedMs(started),
-    err: reason,
+    run_id: runId, project_id: run.project_id, task_id: run.task_id, status: final,
+    ms: runtimeLog.elapsedMs(started), err: reason,
     meta: { total_ms: runtimeLog.sinceIsoMs(run.created_at), ...counts },
   });
   return database.one('SELECT * FROM runs WHERE id = ?', [runId])
@@ -1803,6 +2442,18 @@ function executeGuarded(runId, forceLogin, claimToken, { loadTestingMod = null, 
   });
 }
 
+function buildExecutionReport(result, runId, forRunFn) {
+  if (result.deleted) {
+    return { status: 'skipped', reason: '运行已删除，报告已随记录清理', retryable: false };
+  }
+  if (result.trigger === 'login' || result.trigger === 'candidate' || result.trigger === 'stability_observation') {
+    return { status: 'skipped', reason: '内部验证运行不单独生成运行报告', retryable: false };
+  }
+  return typeof forRunFn === 'function'
+    ? forRunFn(runId)
+    : { status: 'skipped', reason: '报告模块未加载', retryable: false };
+}
+
 export async function execute(runId, forceLogin = false, {
   claimToken = null,
   taskReportsMod = null,
@@ -1820,18 +2471,11 @@ export async function execute(runId, forceLogin = false, {
     }));
     if (result !== null) break;
     await recoverRuns({ taskReportsMod, planMod });
-    await sleepMs(100);
+    await sleepMs(60);
   }
-  const report = result.deleted
-    ? { status: 'skipped', reason: '运行已删除，报告已随记录清理', retryable: false }
-    : (result.trigger === 'login' || result.trigger === 'candidate')
-      ? { status: 'skipped', reason: '内部验证运行不单独生成运行报告', retryable: false }
-      : (typeof forRunFn === 'function'
-        ? forRunFn(runId)
-        : { status: 'skipped', reason: '报告模块未加载', retryable: false });
-  result = { ...result, test_report: report };
+  result = { ...result, test_report: buildExecutionReport(result, runId, forRunFn) };
   if (!result.deleted) {
-    await archiveFailures(runId);
+    archiveFailures(runId);
     if (!database.one('SELECT id FROM runs WHERE id = ?', [runId])) {
       result.test_report = { status: 'skipped', reason: '运行已删除，报告已随记录清理', retryable: false };
     }

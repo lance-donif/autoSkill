@@ -1,20 +1,44 @@
-// Run history and the run report: what ran, what each case checked, and why something failed.
+// Run history and the run report: what ran, structured evidence completeness, 8-dimension coverage, and why something failed.
 import { Component, h as v } from '../../vendor/preact-10.29.1.js';
-import { h, icon, api, deleteSelection, scopeQuery, go, href, route, attempt, toast,
-  fmtTime, fmtDuration, CATEGORY, refresh, live,
-  resolveRunScreenshot, setRunScreenshotResolver } from '../core.js';
-import { empty, confirm, menuItem, moreMenu } from '../ui.js';
-import { SectionNav } from '../navigation.js';
 import { splitBar } from '../charts.js';
+import {
+  api,
+  attempt,
+  CATEGORY,
+  deleteSelection,
+  fmtDuration,
+  fmtTime,
+  go,
+  h,
+  href,
+  icon,
+  live,
+  refresh,
+  resolveRunScreenshot,
+  route,
+  scopeQuery,
+  setRunScreenshotResolver,
+  toast,
+} from '../core.js';
+import { SectionNav } from '../navigation.js';
 import { refreshShell } from '../shell.js';
-import { downloadRunHtml } from './run-export.js';
-import { primaryState, stateResults, statePill, stateLabel } from '../status-view.js';
+import { primaryState, stateLabel, statePill, stateResults } from '../status-view.js';
+import { confirm, empty, menuItem, moreMenu } from '../ui.js';
 import { Glyph, NativeRegion } from '../ui-components.js';
-import { rerunCaseButton, runActionFeedback, runActionVersion, recoveryActions, returnToRuns } from './run-actions.js';
-import { coverageReportControls, reportDownloadNotice, reportStats, reportVerdict } from './report-controls.js';
+import {
+  coverageReportControls,
+  isCoverageReportEnabled,
+  renderCoverageMiniStrip,
+  reportDownloadNotice,
+  reportStats,
+  reportVerdict,
+} from './report-controls.js';
+import { recoveryActions, rerunCaseButton, returnToRuns, runActionFeedback, runActionVersion } from './run-actions.js';
+import { downloadRunHtml } from './run-export.js';
 
 const PAGE = 50;
 const HISTORY_STATUSES = { NotRun: 'not_run', Pass: 'pass', Fail: 'fail' };
+const COLD_REPLAY_TRIGGERS = new Set(['cold_replay', 'candidate_verify', 'verify', 'regression', 'schedule']);
 const isHistoryStatus = (value) => Object.hasOwn(HISTORY_STATUSES, value);
 const kindTag = (value) => value && h('span', { class: 'tag' }, icon(value === 'ui' ? 'globe' : 'api'), value === 'ui' ? '页面' : '接口');
 const active = (run) => ['Queued', 'Running'].includes(run.status);
@@ -26,8 +50,16 @@ let deletionTimer = null;
 let checkingDeletions = false;
 const deleting = (run) => !!run.delete_requested && !run.deletion_error;
 const changeHistory = (patch) => go('runs', { ...Object.fromEntries(route().params), ...patch, offset: null });
-const stateAxes = { phase: '执行阶段', outcome: '综合结果', business: '业务验证', performance: '性能目标',
-  quality: '质量', evidence: '证据', report: '报告交付', delivery: '投递' };
+const stateAxes = {
+  phase: '执行阶段',
+  outcome: '综合结果',
+  business: '业务验证',
+  performance: '性能目标',
+  quality: '质量',
+  evidence: '证据',
+  report: '报告交付',
+  delivery: '投递',
+};
 const historyPositions = new Map();
 
 function HistoryLink({ label, destination, identity }) {
@@ -51,16 +83,20 @@ function restoreHistoryPosition() {
 
 async function readRun(id, params, isCurrent) {
   let run;
-  try { run = await api('/runs/' + encodeURIComponent(id)); }
+  try { run = await api(`/runs/${encodeURIComponent(id)}`); }
   catch (error) {
     if (pendingDeletions.has(id)) return { deletingReport: true };
     throw error;
   }
   if (!isCurrent()) return null;
-  if (run.family === 'load') { go('load-tests/' + id, Object.fromEntries(params)); return null; }
+  if (run.family === 'load') { go(`load-tests/${id}`, Object.fromEntries(params)); return null; }
+  const coverage = run.project_id
+    ? await api(`/projects/${encodeURIComponent(run.project_id)}/coverage/matrix`).catch(() => null)
+    : null;
+  if (!isCurrent()) return null;
   watchDeletion(run);
   if (active(run)) live.until = Date.now() + 8000;
-  return { run, focus: params.get('case') };
+  return { run, coverage, focus: params.get('case') };
 }
 
 export async function readView({ id, isCurrent }) {
@@ -71,9 +107,8 @@ export async function readView({ id, isCurrent }) {
   const status = bookmarked === 'NotPassed' ? 'Fail' : bookmarked || '';
   const filters = Object.fromEntries(Object.keys(stateAxes).filter((key) => params.get(key)).map((key) => [key, params.get(key)]));
   const offset = Number(params.get('offset') || 0);
-  const data = await api((mode === 'results' ? '/results' : '/runs') + scopeQuery({
-    status, cycle: params.get('cycle'), ...filters, limit: PAGE, offset,
-  }));
+  const endpoint = mode === 'results' ? '/results' : '/runs';
+  const data = await api(`${endpoint}${scopeQuery({ status, cycle: params.get('cycle'), ...filters, limit: PAGE, offset })}`);
   if (!isCurrent()) return null;
   if (offset > 0 && offset >= data.total) {
     go('runs', { ...Object.fromEntries(params), offset: Math.max(0, Math.floor((data.total - 1) / PAGE) * PAGE) || null });
@@ -96,10 +131,13 @@ function removeFilter(event, name) {
 }
 
 function HistoryFilters({ filters, status }) {
-  const chips = Object.entries(filters).map(([key, value]) => [key, stateAxes[key] + '：' + stateLabel(value)]);
-  if (status && !isHistoryStatus(status)) chips.push(['status', '状态：' + stateLabel(status.toLowerCase())]);
+  const chips = Object.entries(filters).map(([key, value]) => [key, `${stateAxes[key]}：${stateLabel(value)}`]);
+  if (status && !isHistoryStatus(status)) chips.push(['status', `状态：${stateLabel(status.toLowerCase())}`]);
   return chips.length > 0 && v('div', { class: 'folder-toolbar row wrap', role: 'group', 'aria-label': '已应用的筛选' },
-    chips.map(([key, label]) => v('button', { key, class: 'btn sm', 'aria-label': '清除' + label,
+    chips.map(([key, label]) => v('button', {
+      key,
+      class: 'btn sm',
+      'aria-label': `清除${label}`,
       onClick: (event) => removeFilter(event, key),
     }, label, v(Glyph, { name: 'x' }))));
 }
@@ -143,35 +181,43 @@ class HistoryView extends Component {
 }
 
 function emptyHistory(filtered) {
-  return empty({ glyph: 'runs', title: filtered ? '暂无匹配记录' : '暂无执行记录',
-    actions: h('a', { class: 'btn', href: href('cases') }, '查看测试用例') });
+  return empty({
+    glyph: 'runs',
+    title: filtered ? '暂无匹配记录' : '暂无执行记录',
+    actions: h('a', { class: 'btn', href: href('cases') }, '查看测试用例'),
+  });
 }
 
 function historyVerdict(item) {
+  if (item.status === 'Blocked' || item.state?.outcome === 'blocked') {
+    return statePill('blocked', '', '受阻');
+  }
+  if (item.status === 'Unverified' || item.state?.checks?.business === 'unverified') {
+    return statePill('unverified', '', '未验证');
+  }
   const value = HISTORY_STATUSES[item.history_status] || item.state?.outcome || 'not_run';
   const pill = statePill(value);
-  if (item.state?.scope?.historical) pill.title = '历史执行 · ' + pill.title;
+  if (item.state?.scope?.historical) pill.title = `历史执行 · ${pill.title}`;
   return pill;
 }
 
 function resultDestination(item, params) {
-  // A planned target can acquire a result ID between the list and report reads.
-  const focus = String(item.id).startsWith('planned:') ? item.case_id : 'result:' + item.id;
-  return href('runs/' + item.run_id, { ...Object.fromEntries(params), case: focus, return: location.hash });
+  const focus = String(item.id).startsWith('planned:') ? item.case_id : `result:${item.id}`;
+  return href(`runs/${item.run_id}`, { ...Object.fromEntries(params), case: focus, return: location.hash });
 }
 
 function ResultTable({ items, params }) {
   return v('table', { class: 'table' },
-      v('thead', {}, v('tr', {}, ['结果', '用例', '类型', '项目', '原因', '时间', '耗时'].map((t) => v('th', {}, t)))),
-      v('tbody', {}, items.map((item) => v('tr', { key: item.id, 'data-history-verdict': item.history_status || '', 'data-history-raw-status': item.status },
-        v('td', {}, v(NativeRegion, { class: 'native-inline', version: JSON.stringify([item.history_status, item.state]), build: () => historyVerdict(item) })),
-        v('td', {}, v(HistoryLink, { label: item.case_title, destination: resultDestination(item, params), identity: 'result:' + item.id }), v('div', { class: 'sub mono' }, item.case_id)),
-        v('td', {}, v(NativeRegion, { class: 'native-inline', version: item.kind, build: () => kindTag(item.kind) })),
-        v('td', { class: 'sub' }, item.project_name),
-        v('td', { class: 'sub', style: 'max-width:340px' }, item.state?.outcome === 'pass' || (!item.category && !item.reason) ? '—'
-          : v('div', { class: 'ellipsis', title: item.reason }, v('b', {}, categoryText(item.category, '未分类')), item.reason ? '：' + item.reason : '')),
-        v('td', { class: 'sub num' }, fmtTime(item.started_at)),
-        v('td', { class: 'sub num' }, fmtDuration(item.duration_ms))))));
+    v('thead', {}, v('tr', {}, ['结果', '用例', '类型', '项目', '原因', '时间', '耗时'].map((t) => v('th', {}, t)))),
+    v('tbody', {}, items.map((item) => v('tr', { key: item.id, 'data-history-verdict': item.history_status || '', 'data-history-raw-status': item.status },
+      v('td', {}, v(NativeRegion, { class: 'native-inline', version: JSON.stringify([item.history_status, item.status, item.state]), build: () => historyVerdict(item) })),
+      v('td', {}, v(HistoryLink, { label: item.case_title, destination: resultDestination(item, params), identity: `result:${item.id}` }), v('div', { class: 'sub mono' }, item.case_id)),
+      v('td', {}, v(NativeRegion, { class: 'native-inline', version: item.kind, build: () => kindTag(item.kind) })),
+      v('td', { class: 'sub' }, item.project_name),
+      v('td', { class: 'sub', style: 'max-width:340px' }, item.state?.outcome === 'pass' || (!item.category && !item.reason) ? '—'
+        : v('div', { class: 'ellipsis', title: item.reason }, v('b', {}, categoryText(item.category, '未分类')), item.reason ? `：${item.reason}` : '')),
+      v('td', { class: 'sub num' }, fmtTime(item.started_at)),
+      v('td', { class: 'sub num' }, fmtDuration(item.duration_ms))))));
 }
 
 function HistoryToolbar({ mode, status }) {
@@ -198,9 +244,11 @@ function updateSelection({ items, workspace_identity }, params, mode) {
     if (available.has(id)) selected.set(id, available.get(id));
     else selected.delete(id);
   }
-  if (mode === 'runs') for (const run of items) {
-    run.workspace_identity = workspace_identity;
-    watchDeletion(run);
+  if (mode === 'runs') {
+    for (const run of items) {
+      run.workspace_identity = workspace_identity;
+      watchDeletion(run);
+    }
   }
 }
 
@@ -281,11 +329,13 @@ function runProgress(run) {
   const passed = run.passed || 0;
   const failed = run.failed || 0;
   const blocked = run.blocked || 0;
+  const unverified = run.unverified || 0;
   const notRun = run.not_run || 0;
   const total = run.total ?? 0;
-  const executed = run.executed ?? (passed + failed + blocked);
+  const executed = run.executed ?? (passed + failed + blocked + unverified);
+  const unverifiedPart = unverified > 0 ? ` · ${unverified} 未验证` : '';
   return h('div', { class: 'stack', style: 'gap:4px' }, splitBar(run),
-    h('span', { class: 'sub num' }, `总 ${total} · 执行 ${executed} · ${notRun} 未执行 · ${passed} 通过 · ${failed} 失败 · ${blocked} 受阻`));
+    h('span', { class: 'sub num' }, `总 ${total} · 执行 ${executed} · ${notRun} 未执行 · ${passed} 通过 · ${failed} 失败 · ${blocked} 受阻${unverifiedPart}`));
 }
 
 function HistoryRow({ run, params, update }) {
@@ -297,7 +347,7 @@ function HistoryRow({ run, params, update }) {
   };
   const note = run.deletion_error || (active(run) ? (run.current || '准备中') : `${run.total} 条用例`);
   const page = run.family === 'load' ? 'load-tests' : 'runs';
-  const destination = href(page + '/' + run.id, { ...Object.fromEntries(params), return: location.hash });
+  const destination = href(`${page}/${run.id}`, { ...Object.fromEntries(params), return: location.hash });
   const errorPack = hasErrorPack(run);
   const label = [run.project_name, run.family === 'load' && v('span', { class: 'tag' }, '压测')];
   return v('tr', {
@@ -306,13 +356,13 @@ function HistoryRow({ run, params, update }) {
   v('td', null, v('input', { class: 'check', type: 'checkbox', checked, disabled: deleting(run),
     'aria-label': `选择运行 ${run.id}`, onChange: toggle })),
   v('td', null, v(NativeRegion, { class: 'native-inline', version: JSON.stringify([run.status, run.state, run.delete_requested, run.history_status]),
-    build: () => active(run) ? primaryState(run) : historyVerdict(run) })),
-  v('td', null, v(HistoryLink, { label, destination, identity: 'run:' + run.id }),
+    build: () => (active(run) ? primaryState(run) : historyVerdict(run)) })),
+  v('td', null, v(HistoryLink, { label, destination, identity: `run:${run.id}` }),
     v(NativeRegion, { class: 'native-inline', version: JSON.stringify([run.environment_name, run.account_label, run.environment, run.account, run.environment_id, run.account_id, run.replay_mode, run.failed_first, run.regression_mode]),
       build: () => runContextTags(run) }),
     v('div', { class: 'sub ellipsis', style: 'max-width:360px', title: note }, note)),
   v('td', { style: 'min-width:170px' }, v(NativeRegion, {
-    class: 'native-inline', version: JSON.stringify([run.status, run.done, run.executed, run.total, run.not_run, run.passed, run.failed, run.blocked]),
+    class: 'native-inline', version: JSON.stringify([run.status, run.done, run.executed, run.total, run.not_run, run.passed, run.failed, run.blocked, run.unverified]),
     build: () => runProgress(run),
   })),
   v('td', { class: 'sub num' }, fmtTime(run.created_at)),
@@ -342,22 +392,16 @@ function deleteRunLabel(runs, bulk) {
 function DeleteRun({ runs, bulk, small }) {
   const first = runs[0];
   const label = deleteRunLabel(runs, bulk);
-  return v('button', { class: 'btn danger' + (small ? ' sm' : ''), disabled: !runs.length || (!bulk && deleting(first)),
-    title: label, 'aria-label': small ? `${label} ${first.id}` : label,
+  return v('button', {
+    class: `btn danger${small ? ' sm' : ''}`,
+    disabled: !runs.length || (!bulk && deleting(first)),
+    title: label,
+    'aria-label': small ? `${label} ${first.id}` : label,
     onClick: (event) => deleteRuns(runs, event.currentTarget, bulk),
   }, v(Glyph, { name: 'trash' }), label);
 }
 
-async function deleteRuns(runs, button, bulk) {
-  const cancelling = runs.some(active);
-  const action = cancelling ? '取消并删除' : '删除运行';
-  if (!(await confirm({ title: bulk ? `删除所选的 ${runs.length} 次运行？` : '删除这次运行？',
-    text: `将删除${bulk ? `所选的 ${runs.length} 次` : '这次'}运行记录、结果和附件。`
-      + (cancelling ? '正在执行的运行会先取消，待执行器退出并完成清理后删除。' : ''), action, danger: true }))) return;
-  const result = await attempt(() => bulk
-    ? deleteSelection('/runs/delete', runs, { method: 'POST', body: { run_ids: runs.map((run) => run.id) } })
-    : deleteSelection('/runs/' + encodeURIComponent(runs[0].id), runs), button);
-  if (!result) return;
+function applyRunDeletionReceipt(result) {
   selected.clear();
   deletionErrors = result.errors || [];
   const deleted = result.deleted || [];
@@ -369,6 +413,26 @@ async function deleteRuns(runs, button, bulk) {
   if (pending.length) messages.push(`${pending.length} 次正在取消并删除`);
   if (deletionErrors.length) messages.push(`${deletionErrors.length} 次未删除`);
   toast(messages.join('，') || '没有运行被删除', { bad: deletionErrors.length > 0 });
+  return deleted;
+}
+
+async function deleteRuns(runs, button, bulk) {
+  const cancelling = runs.some(active);
+  const action = cancelling ? '取消并删除' : '删除运行';
+  const scopeWord = bulk ? `所选的 ${runs.length} 次` : '这次';
+  const cancelNote = cancelling ? '正在执行的运行会先取消，待执行器退出并完成清理后删除。' : '';
+  const confirmed = await confirm({
+    title: bulk ? `删除所选的 ${runs.length} 次运行？` : '删除这次运行？',
+    text: `将删除${scopeWord}运行记录、结果和附件。${cancelNote}`,
+    action,
+    danger: true,
+  });
+  if (!confirmed) return;
+  const result = await attempt(() => (bulk
+    ? deleteSelection('/runs/delete', runs, { method: 'POST', body: { run_ids: runs.map((run) => run.id) } })
+    : deleteSelection(`/runs/${encodeURIComponent(runs[0].id)}`, runs)), button);
+  if (!result) return;
+  const deleted = applyRunDeletionReceipt(result);
   scheduleDeletionCheck();
   returnToHistory(deleted.map((item) => item.run_id));
   await refreshShell();
@@ -395,8 +459,7 @@ function scheduleDeletionCheck() {
 
 async function deletionState(id) {
   try {
-    // Only an explicit API 404 proves removal; connection failures remain pending.
-    const response = await fetch('/api/runs/' + encodeURIComponent(id), { cache: 'no-store' });
+    const response = await fetch(`/api/runs/${encodeURIComponent(id)}`, { cache: 'no-store' });
     if (response.status === 404) return { id, deleted: true };
     if (response.ok) return { id, run: await response.json() };
   } catch { /* Keep the request pending until the service answers. */ }
@@ -474,19 +537,19 @@ class RunView extends Component {
     if (focus && this.focused !== focus && focusRunResult(run, focus)) this.focused = focus;
   }
 
-  render({ run, focus }) {
+  render({ run, coverage, focus }) {
     const running = active(run);
     const firstExpanded = run.results.findIndex((row) => {
       const key = resultKey(row);
-      const selected = focus === (focus?.startsWith('result:') ? 'result:' + key : row.case_id);
-      return focus ? selected : !row.prerequisite && row.state?.outcome !== 'pass';
+      const isSelected = focus === (focus?.startsWith('result:') ? `result:${key}` : row.case_id);
+      return focus ? isSelected : !row.prerequisite && row.state?.outcome !== 'pass';
     });
     return [
       v('a', { class: 'back', href: returnToRuns() }, v(Glyph, { name: 'right' }), '返回执行记录'),
       v(DeletionNotices),
       run.deletion_error && !deletionErrors.some((error) => error.run_id === run.id) &&
         v('div', { class: 'banner bad', role: 'alert' }, v(Glyph, { name: 'warn' }), `删除未完成：${run.deletion_error}。可以重试删除。`),
-      v(Summary, { run }),
+      v(Summary, { run, coverage }),
       v(NativeRegion, { class: 'native-inline', version: runActionVersion(run.id), build: () => runActionFeedback(run) }),
       v(NativeRegion, { class: 'native-inline', version: JSON.stringify([focus, run.results.map((row) => [row.id, row.case_id, row.state?.outcome])]),
         build: () => focusNotice(run, focus) }),
@@ -494,34 +557,39 @@ class RunView extends Component {
         v('div', { class: 'card-head' }, v('div', { class: 'grow' }, v('h2', null, '用例结果'),
           run.results.some((row) => row.prerequisite) && v('p', { class: 'sub' }, '自动执行的前置用例不计入统计。'))),
         run.results.length ? v('div', { class: 'result-list' }, run.results.map((row, index) =>
-          v(Result, { key: resultKey(row) + '/' + focus, run, row, focus, eager: index === firstExpanded })))
+          v(Result, { key: `${resultKey(row)}/${focus}`, run, row, focus, eager: index === firstExpanded })))
           : v(NativeRegion, { version: running, build: () => empty({ glyph: 'clock', title: running ? '正在准备' : '没有结果' }) })),
     ];
   }
 }
 
 class Summary extends Component {
-  state = { exporting: false };
+  state = { exporting: false, includeCoverage: isCoverageReportEnabled() };
 
   export = async () => {
     if (this.state.exporting) return;
-    const { run } = this.props;
+    const { run, coverage } = this.props;
     this.setState({ exporting: true });
-    try { reportDownloadNotice(await attempt(() => downloadRunHtml(run, offlineReport(run)))); }
+    try { reportDownloadNotice(await attempt(() => downloadRunHtml(run, offlineReport(run, coverage)))); }
     finally { this.setState({ exporting: false }); }
   };
 
-  render({ run }, { exporting }) {
+  toggleCoverage = (next) => {
+    this.setState({ includeCoverage: next });
+  };
+
+  render({ run, coverage }, { exporting, includeCoverage }) {
     const { spent, meta } = summaryFacts(run);
     const errorPack = hasErrorPack(run) ? `/api/runs/${encodeURIComponent(run.id)}/error-pack` : '';
-    const statsVersion = JSON.stringify([spent, run.total, run.done, run.executed, run.passed, run.failed, run.blocked, run.not_run]);
+    const statsVersion = JSON.stringify([spent, run.total, run.done, run.executed, run.passed, run.failed, run.blocked, run.unverified, run.not_run]);
+    const coverageVersion = JSON.stringify([includeCoverage, coverage?.summary]);
     return v('section', { class: 'card run-summary' },
       v('div', { class: 'card-body stack report-summary' },
         v('div', { class: 'row wrap', style: 'gap:16px' },
           v('div', { class: 'grow report-heading' }, v('h1', null, run.project_name), v('p', { class: 'sub' }, meta),
             v(NativeRegion, { class: 'native-inline', version: JSON.stringify([run.replay_mode, run.failed_first, run.regression_mode]),
               build: () => runContextTags({ replay_mode: run.replay_mode, execution_mode: run.execution_mode, mode: run.mode, strategy: run.strategy, failed_first: run.failed_first, regression_mode: run.regression_mode }) })),
-          v(NativeRegion, { class: 'native-inline', version: statsVersion + run.status + run.state?.outcome, build: () => reportVerdict(run) })),
+          v(NativeRegion, { class: 'native-inline', version: `${statsVersion}:${run.status}:${run.state?.outcome}`, build: () => reportVerdict(run) })),
         v(NativeRegion, { class: 'native-inline', version: JSON.stringify(run.publication), build: () => publicationSummary(run, false) }),
         active(run) && v('div', { class: 'stack', style: 'gap:8px' },
           v('div', { class: 'progress' }, v('i', { style: `width:${run.total ? (run.done / run.total) * 100 : 0}%` })),
@@ -529,10 +597,15 @@ class Summary extends Component {
             v('span', { class: 'grow' }), v('span', { class: 'num' }, `${run.done} / ${run.total}`))),
         run.reason && v('div', { class: 'banner bad' }, v(Glyph, { name: 'warn' }), run.reason),
         v(NativeRegion, { class: 'native-inline', version: statsVersion, build: () => reportStats(run, spent) }),
+        includeCoverage && coverage && v(NativeRegion, { class: 'native-inline', version: coverageVersion, build: () => renderCoverageMiniStrip(coverage) }),
         v('section', { class: 'row wrap', 'aria-label': '本次报告' },
           v('button', { class: 'btn', disabled: exporting, onClick: this.export }, v(Glyph, { name: 'globe' }), '下载 HTML 报告'),
           errorPack && v('a', { class: 'btn', href: errorPack, download: '' }, v(Glyph, { name: 'folder' }), '下载错误包 ZIP'),
-          v(NativeRegion, { class: 'native-inline', version: run.project_id || '', build: () => coverageReportControls(run.project_id) }))));
+          v(NativeRegion, {
+            class: 'native-inline',
+            version: `${run.project_id || ''}:${includeCoverage}`,
+            build: () => coverageReportControls(run.project_id, { includeCoverage, onToggle: this.toggleCoverage }),
+          }))));
   }
 }
 
@@ -541,14 +614,14 @@ class Result extends Component {
 
   render({ run, row, focus, eager }, { expanded }) {
     const key = resultKey(row);
-    const selected = focus === (focus?.startsWith('result:') ? 'result:' + key : row.case_id);
-    const open = expanded ?? (focus ? selected : !row.prerequisite && row.state?.outcome !== 'pass');
-    const summaryVersion = JSON.stringify([row.case_title, row.case_id, row.prerequisite, row.detail?.reused,
-      row.detail?.relogin, row.detail?.fallbacks, row.detail?.account, row.state, row.kind, row.duration_ms]);
+    const isSelected = focus === (focus?.startsWith('result:') ? `result:${key}` : row.case_id);
+    const open = expanded ?? (focus ? isSelected : !row.prerequisite && row.state?.outcome !== 'pass');
+    const summaryVersion = JSON.stringify([row.case_title, row.case_id, row.status, row.prerequisite, row.detail?.reused,
+      row.detail?.relogin, row.detail?.fallbacks, row.detail?.account, row.detail?.assertions, row.detail?.cold_replay, row.state, row.kind, row.duration_ms]);
     const detailVersion = JSON.stringify([row, runActionVersion(run.id, row.case_id), !!eager]);
-    return v('div', { class: 'result' + (open ? ' open' : ''), 'data-case': row.case_id, 'data-result': key },
+    return v('div', { class: `result${open ? ' open' : ''}`, 'data-case': row.case_id, 'data-result': key },
       v('button', { class: 'result-head', 'aria-expanded': String(open), onClick: () => this.setState({ expanded: !open }) },
-        v(NativeRegion, { tag: 'span', class: 'native-inline', version: summaryVersion, build: () => resultHeading(row) })),
+        v(NativeRegion, { tag: 'span', class: 'native-inline', version: summaryVersion, build: () => resultHeading(row, run) })),
       open && v(NativeRegion, { class: 'native-inline', version: detailVersion, build: () => resultBody(run, row, false, !!eager) }));
   }
 }
@@ -573,17 +646,20 @@ const resultKey = (row) => String(row.id ?? row.case_id);
 
 function focusNotice(run, focus) {
   if (!focus) return null;
-  if (focus.startsWith('result:')) return run.results.some((row) => String(row.id) === focus.slice(7)) ? null
-    : h('div', { class: 'banner', role: 'status' }, '本次运行没有该结果记录，请在下方选择实际结果。');
+  if (focus.startsWith('result:')) {
+    return run.results.some((row) => String(row.id) === focus.slice(7))
+      ? null
+      : h('div', { class: 'banner', role: 'status' }, '本次运行没有该结果记录，请在下方选择实际结果。');
+  }
   const matches = run.results.filter((row) => row.case_id === focus);
   if (matches.length < 2) return null;
   return h('div', { class: 'banner', role: 'status' }, '此用例编号有多条执行结果，请选择要查看的记录：',
-    matches.map((row) => h('a', { class: 'btn sm', href: href('runs/' + run.id, { ...Object.fromEntries(route().params), case: 'result:' + row.id }) },
+    matches.map((row) => h('a', { class: 'btn sm', href: href(`runs/${run.id}`, { ...Object.fromEntries(route().params), case: `result:${row.id}` }) },
       `结果 ${row.id} · ${stateLabel(row.state?.outcome)}`)));
 }
 
-function offlineReport(run) {
-  return h('main', { class: 'view report-document', id: 'view' }, runSummary(run, true), reportRows(run, true));
+function offlineReport(run, coverage = null) {
+  return h('main', { class: 'view report-document', id: 'view' }, runSummary(run, true, coverage), reportRows(run, true));
 }
 
 function summaryFacts(run) {
@@ -594,7 +670,7 @@ function summaryFacts(run) {
   return { spent, meta };
 }
 
-function runSummary(run, offline) {
+function runSummary(run, offline, coverage = null) {
   const { spent, meta } = summaryFacts(run);
   return h('section', { class: 'card run-summary' },
     h('div', { class: 'card-body stack report-summary' },
@@ -603,11 +679,12 @@ function runSummary(run, offline) {
           h('p', { class: 'sub' }, meta)), reportVerdict(run)),
       publicationSummary(run, offline),
       active(run) && h('div', { class: 'stack', style: 'gap:8px' },
-          h('div', { class: 'progress' }, h('i', { style: `width:${run.total ? (run.done / run.total) * 100 : 0}%` })),
-          h('div', { class: 'row sub' }, h('i', { class: 'spin' }), run.status === 'Queued' ? '排队中，等待前一个运行结束' : run.current && `正在执行：${run.current}`,
-            h('span', { class: 'grow' }), h('span', { class: 'num' }, `${run.done} / ${run.total}`))),
+        h('div', { class: 'progress' }, h('i', { style: `width:${run.total ? (run.done / run.total) * 100 : 0}%` })),
+        h('div', { class: 'row sub' }, h('i', { class: 'spin' }), run.status === 'Queued' ? '排队中，等待前一个运行结束' : run.current && `正在执行：${run.current}`,
+          h('span', { class: 'grow' }), h('span', { class: 'num' }, `${run.done} / ${run.total}`))),
       run.reason && h('div', { class: 'banner bad' }, icon('warn'), run.reason),
-      reportStats(run, spent)));
+      reportStats(run, spent),
+      coverage && renderCoverageMiniStrip(coverage)));
 }
 
 function publicationSummary(run, offline) {
@@ -617,42 +694,90 @@ function publicationSummary(run, offline) {
   const unpublished = Object.entries(receipt.unpublished || {});
   return h('div', { class: 'stack', 'aria-label': '本批候选入库结果' },
     h('p', { class: 'sub' }, receipt.complete ? `本批候选已入库 ${published.length} 条` : '候选入库结果待确认',
-      published.length > 0 && '：' + published.join('、'),
+      published.length > 0 && `：${published.join('、')}`,
       unpublished.length > 0 && `；${unpublished.length} 条未入库`,
       !offline && published.length > 0 && [' · ', h('a', { href: href('cases', { projects: run.project_id }) }, '查看本项目测试用例')]),
     unpublished.length > 0 && h('details', { class: 'more' }, h('summary', {}, '查看未入库原因'),
       unpublished.map(([id, reason]) => h('p', { class: 'sub' }, `${id}：${reason}`))));
 }
 
-function resultHeading(row) {
+function deriveRowEvidenceSummary(row, run) {
+  const detail = row.detail || {};
+  const rawStatus = String(row.status || '').toLowerCase();
+  const isNotRun = !rawStatus || rawStatus === 'notrun' || rawStatus === 'not_run';
+  const checks = Array.isArray(detail.assertions) ? detail.assertions.filter((c) => c && typeof c.passed === 'boolean') : [];
+  const assertionsTotal = typeof detail.assertions_total === 'number' ? detail.assertions_total : checks.length;
+  const assertionsPassed = typeof detail.assertions_passed === 'number'
+    ? detail.assertions_passed
+    : checks.filter((c) => c.passed === true).length;
+  const assertionsVerified = assertionsTotal > 0 && assertionsPassed === assertionsTotal;
+  const trigger = String(detail.trigger || run?.trigger || '').toLowerCase();
+  const coldSignal = detail.cold_replay === true || COLD_REPLAY_TRIGGERS.has(trigger);
+  const isBlocked = rawStatus === 'blocked' || row.state?.outcome === 'blocked';
+  const isFail = rawStatus === 'fail' || row.state?.outcome === 'fail';
+  const isUnverified = !isNotRun && !isBlocked && !isFail && (!assertionsVerified || row.state?.checks?.business === 'unverified');
+  const coldReplay = !isNotRun && !isBlocked && !isFail && assertionsVerified && coldSignal;
+  const evidenceComplete = !isNotRun && !isBlocked && !isFail && assertionsVerified;
+  return { isNotRun, isBlocked, isUnverified, assertionsTotal, assertionsPassed, coldReplay, evidenceComplete };
+}
+
+function renderRowEvidenceTags(ev) {
+  if (ev.isNotRun) return null;
+  return [
+    h('span', { class: 'tag', style: 'margin-left:6px', title: '独立断言核验计数' }, `断言 ${ev.assertionsPassed}/${ev.assertionsTotal}`),
+    ev.coldReplay ? h('span', { class: 'tag accent', style: 'margin-left:6px' }, '冷启回放') : null,
+    ev.evidenceComplete ? h('span', { class: 'tag accent', style: 'margin-left:6px' }, '证据完整') : null,
+  ];
+}
+
+function renderRowVerdictPill(row, ev) {
+  if (ev.isBlocked) return statePill('blocked', '', '受阻');
+  if (ev.isUnverified) return statePill('unverified', '', '未验证');
+  return stateResults(row);
+}
+
+function resultHeading(row, run = null) {
+  const detail = row.detail || {};
+  const ev = deriveRowEvidenceSummary(row, run);
   return [icon('right', 'icon-svg caret'),
-  h('span', { class: 'grow' }, h('span', { class: 'title' }, row.case_title),
-    h('span', { class: 'sub' }, `　${row.case_id}`),
-    row.prerequisite ? h('span', { class: 'tag accent', style: 'margin-left:8px' }, '前置') : null,
-    (row.detail?.failed_first_priority || row.failed_first) ? h('span', { class: 'tag accent', style: 'margin-left:6px' }, '失败优先') : null,
-    row.detail.reused ? h('span', { class: 'tag', style: 'margin-left:6px' }, '复用登录态') : null,
-    row.detail.relogin ? h('span', { class: 'tag', style: 'margin-left:6px' }, '已自动重新登录') : null,
-    row.detail.fallbacks ? h('span', { class: 'tag', style: 'margin-left:6px', title: '首选定位没有匹配，用了备选定位' }, '定位已降级') : null,
-    caseAccountTag(row),
-    stateResults(row)),
-  kindTag(row.kind), h('span', { class: 'sub num', style: 'min-width:72px;text-align:right' }, fmtDuration(row.duration_ms))];
+    h('span', { class: 'grow' }, h('span', { class: 'title' }, row.case_title),
+      h('span', { class: 'sub' }, `　${row.case_id}`),
+      row.prerequisite ? h('span', { class: 'tag accent', style: 'margin-left:8px' }, '前置') : null,
+      (detail.failed_first_priority || row.failed_first) ? h('span', { class: 'tag accent', style: 'margin-left:6px' }, '失败优先') : null,
+      detail.reused ? h('span', { class: 'tag', style: 'margin-left:6px' }, '复用登录态') : null,
+      detail.relogin ? h('span', { class: 'tag', style: 'margin-left:6px' }, '已自动重新登录') : null,
+      detail.fallbacks ? h('span', { class: 'tag', style: 'margin-left:6px', title: '首选定位没有匹配，用了备选定位' }, '定位已降级') : null,
+      caseAccountTag(row),
+      renderRowEvidenceTags(ev),
+      renderRowVerdictPill(row, ev)),
+    kindTag(row.kind), h('span', { class: 'sub num', style: 'min-width:72px;text-align:right' }, fmtDuration(row.duration_ms))];
 }
 
 function resultRow(run, row, offline) {
-  const head = h('button', { class: 'result-head', 'aria-expanded': 'true' }, resultHeading(row));
+  const head = h('button', { class: 'result-head', 'aria-expanded': 'true' }, resultHeading(row, run));
   return h('div', { class: 'result open', dataset: { case: row.case_id, result: resultKey(row) } }, head, resultBody(run, row, offline));
 }
 
+function renderResultStatusBanner(row, ev) {
+  if (ev.isUnverified) {
+    return h('div', { class: 'banner' }, icon('warn'),
+      h('span', {}, h('b', {}, '断言未验证'), '：缺少独立断言执行通过记录，不计入断言覆盖率与通过率。'));
+  }
+  const outcome = row.state?.outcome;
+  if (outcome !== 'pass' && (outcome === 'fail' || row.category || row.reason)) {
+    const isFail = outcome === 'fail';
+    return h('div', { class: isFail ? 'banner bad' : 'banner' }, icon(isFail ? 'x' : 'warn'),
+      h('span', {}, h('b', {}, categoryText(row.category, stateLabel(outcome))), row.reason ? `：${row.reason}` : ''));
+  }
+  return row.actual ? h('p', { class: 'sub' }, row.actual) : null;
+}
+
 function resultBody(run, row, offline = false, eager = false) {
-  const d = row.detail;
+  const d = row.detail || {};
+  const ev = deriveRowEvidenceSummary(row, run);
   const parts = [attemptHistory(d)];
   if (!offline) parts.push(recoveryActions(run, row));
-  if (row.state?.outcome !== 'pass' && (row.state?.outcome === 'fail' || row.category || row.reason)) {
-    parts.push(h('div', { class: 'banner ' + (row.state?.outcome === 'fail' ? 'bad' : '') }, icon(row.state?.outcome === 'fail' ? 'x' : 'warn'),
-      h('span', {}, h('b', {}, categoryText(row.category, stateLabel(row.state?.outcome))), row.reason ? '：' + row.reason : '')));
-  } else if (row.actual) {
-    parts.push(h('p', { class: 'sub' }, row.actual));
-  }
+  parts.push(renderResultStatusBanner(row, ev));
   const exchanges = httpExchanges(d, row.duration_ms);
   parts.push(exchanges.map(({ label, line }) => line.length > 0 && h('div', { class: 'req-line' },
     label && h('b', {}, label), line)));
@@ -681,36 +806,39 @@ function attemptHistory(detail) {
     h('li', {}, h('span', { class: 'step-text' }, `第 ${index + 1} 次`, entry.outcome && statePill(entry.outcome)))));
 }
 
-function uiAttemptSections(run, row, eager = false) {
-  const detail = row.detail;
-  if (row.kind !== 'ui' || !Array.isArray(detail.attempts)) return null;
-  const attempts = detail.attempts;
-  const captures = attempts.filter((entry) => entry.kind !== 'postcondition');
-  if (captures.length < 2) return null;
-  const sections = [];
-  const attributed = new Set();
-  function section(label, evidence, number) {
-    const contents = [];
-    appendAssertionResults(contents, evidence);
-    contents.push(stepTimelines(evidence));
-    appendScreenshots(contents, evidence, run, row, number ? label : '', eager && sections.length === 0);
-    return h('section', { class: 'stack', 'aria-label': label, dataset: number ? { attempt: number } : {} },
-      h('b', {}, label), contents);
-  }
-  for (const [index, entry] of attempts.entries()) {
-    if (!entry.ui || entry.kind === 'postcondition') continue;
-    for (const name of entry.ui.screenshots || []) attributed.add(name);
-    sections.push(section(`第 ${index + 1} 次`, entry.ui, index + 1));
-  }
-  // Older or incomplete receipts may only have case-level facts. Their attempt is unknown.
+function buildUiAttemptSection(label, evidence, run, row, number, isEager) {
+  const contents = [];
+  appendAssertionResults(contents, evidence);
+  contents.push(stepTimelines(evidence));
+  appendScreenshots(contents, evidence, run, row, number ? label : '', isEager);
+  return h('section', { class: 'stack', 'aria-label': label, dataset: number ? { attempt: number } : {} },
+    h('b', {}, label), contents);
+}
+
+function buildUnattributedAttemptSummary(detail, captures, attributed) {
   const summary = { screenshots: (detail.screenshots || []).filter((name) => !attributed.has(name)) };
   if (captures.some((entry) => entry.kind !== 'login_probe' && !entry.ui?.steps)) {
     Object.assign(summary, { steps: detail.steps, pending_steps: detail.pending_steps, definition_steps: detail.definition_steps });
   }
   if (captures.some((entry) => !entry.ui?.assertions)) summary.assertions = detail.assertions;
-  if (['steps', 'pending_steps', 'definition_steps', 'assertions', 'screenshots'].some((key) => summary[key]?.length)) {
-    sections.push(section('用例结果', summary));
+  const hasFacts = ['steps', 'pending_steps', 'definition_steps', 'assertions', 'screenshots'].some((k) => summary[k]?.length);
+  return hasFacts ? summary : null;
+}
+
+function uiAttemptSections(run, row, eager = false) {
+  const detail = row.detail || {};
+  if (row.kind !== 'ui' || !Array.isArray(detail.attempts)) return null;
+  const captures = detail.attempts.filter((entry) => entry.kind !== 'postcondition');
+  if (captures.length < 2) return null;
+  const sections = [];
+  const attributed = new Set();
+  for (const [index, entry] of detail.attempts.entries()) {
+    if (!entry.ui || entry.kind === 'postcondition') continue;
+    for (const name of entry.ui.screenshots || []) attributed.add(name);
+    sections.push(buildUiAttemptSection(`第 ${index + 1} 次`, entry.ui, run, row, index + 1, eager && sections.length === 0));
   }
+  const summary = buildUnattributedAttemptSummary(detail, captures, attributed);
+  if (summary) sections.push(buildUiAttemptSection('用例结果', summary, run, row, 0, eager && sections.length === 0));
   return sections;
 }
 
@@ -728,14 +856,14 @@ function runStepBadge(step) {
 function stepTimeline(steps, definition = false) {
   if (!steps.length) return null;
   return h('ol', { class: 'steps timeline', 'aria-label': definition ? '用例定义步骤' : '操作步骤' }, steps.map((step) => {
-    const state = definition ? null : step.status;
-    const observed = !definition && state !== 'not_run';
+    const stepState = definition ? null : step.status;
+    const observed = !definition && stepState !== 'not_run';
     const elapsed = observed && step.ms != null && !(step.error && step.ms === 0) ? fmtDuration(step.ms) : '';
-    const first = observed && step.wait?.first_ms != null ? '首段回复 ' + fmtDuration(step.wait.first_ms) : '';
-    const facts = [stepStates[state], first, elapsed, observed && step.error].filter(Boolean);
+    const first = observed && step.wait?.first_ms != null ? `首段回复 ${fmtDuration(step.wait.first_ms)}` : '';
+    const facts = [stepStates[stepState], first, elapsed, observed && step.error].filter(Boolean);
     const badge = runStepBadge(step);
-    return h('li', { class: state || '' },
-      h('span', { class: 'step-text' }, badge.cls && [h('span', { class: 'tag ' + badge.cls }, badge.label), ' '], badge.body,
+    return h('li', { class: stepState || '' },
+      h('span', { class: 'step-text' }, badge.cls && [h('span', { class: `tag ${badge.cls}` }, badge.label), ' '], badge.body,
         observed && step.fallback && h('span', { class: 'tag' }, '备选定位')),
       facts.length > 0 && h('span', { class: 'step-sub' }, facts.join(' · ')));
   }));
@@ -752,7 +880,7 @@ function stepTimelines(detail) {
 
 function assertionMark(check) {
   if (typeof check.passed !== 'boolean') return check.status === 'not_run' ? '未执行' : '—';
-  return h('span', { class: 'mark ' + (check.passed ? 'ok' : 'no'), 'aria-label': check.passed ? '通过' : '失败' },
+  return h('span', { class: `mark ${check.passed ? 'ok' : 'no'}`, 'aria-label': check.passed ? '通过' : '失败' },
     icon(check.passed ? 'check' : 'x'));
 }
 
@@ -781,11 +909,11 @@ function httpFields(fields) {
 function httpExchange(entry) {
   const { request, response } = entry;
   const method = request?.method;
-  const nonempty = (value) => value && Object.keys(value).length ? value : null;
+  const nonempty = (value) => (value && Object.keys(value).length ? value : null);
   const line = [
-    method && h('span', { class: 'method ' + method.toLowerCase() }, method),
+    method && h('span', { class: `method ${method.toLowerCase()}` }, method),
     request?.url && h('span', { class: 'mono request-url' }, request.url),
-    response?.status != null && h('span', { class: 'tag' + (response.status < 400 ? ' accent' : '') }, 'HTTP ' + response.status),
+    response?.status != null && h('span', { class: `tag${response.status < 400 ? ' accent' : ''}` }, `HTTP ${response.status}`),
   ].filter(Boolean);
   const body = response?.body === '' || (response?.body == null && response?.bytes === 0) ? '（空）' : response?.body;
   const fields = [
@@ -793,7 +921,7 @@ function httpExchange(entry) {
       ['请求体', request?.json ?? request?.body], ['表单', request?.form]]),
     httpFields([['响应头', nonempty(response?.headers)], ['响应体', body]]),
   ].filter(Boolean);
-  if (!fields.length && response?.status != null) fields.push(httpFields([['响应状态', 'HTTP ' + response.status]]));
+  if (!fields.length && response?.status != null) fields.push(httpFields([['响应状态', `HTTP ${response.status}`]]));
   if (!line.length && !fields.length && response?.bytes == null) return null;
   if (entry.duration_ms != null) line.push(h('span', { class: 'sub num' }, fmtDuration(entry.duration_ms)));
   if (response?.bytes != null) line.push(h('span', { class: 'sub num' }, `${response.bytes} B`));
@@ -803,14 +931,18 @@ function httpExchange(entry) {
 function httpExchanges(detail, duration) {
   const attempts = (detail.attempts || []).map((entry, index) => ({ entry, number: index + 1 }))
     .filter(({ entry }) => entry.kind !== 'postcondition');
-  const records = attempts.map(({ entry, number }) => ({ number,
-    exchange: httpExchange({ ...entry, duration_ms: entry.duration_ms ?? (attempts.length === 1 ? duration : null) }) }));
+  const records = attempts.map(({ entry, number }) => ({
+    number,
+    exchange: httpExchange({ ...entry, duration_ms: entry.duration_ms ?? (attempts.length === 1 ? duration : null) }),
+  }));
   if (!records.at(-1)?.exchange) {
     records.push({ exchange: httpExchange({ ...detail, duration_ms: attempts.length <= 1 ? duration : null }) });
   }
   const captured = records.filter(({ exchange }) => exchange);
-  return captured.map(({ number, exchange }) => ({ ...exchange,
-    label: attempts.length > 1 ? number ? `第 ${number} 次` : '用例结果' : '' }));
+  return captured.map(({ number, exchange }) => ({
+    ...exchange,
+    label: attempts.length > 1 ? (number ? `第 ${number} 次` : '用例结果') : '',
+  }));
 }
 
 function httpDetails(exchanges, row) {
@@ -830,11 +962,18 @@ function appendScreenshots(parts, d, run, row, attemptLabel = '', eager = false)
     if (!url) continue;
     const isPrimary = eager && index === 0;
     const check = attemptLabel && d.assertions?.find((entry) => entry.passed === false && entry.screenshot === name);
-    const caption = (attemptLabel ? attemptLabel + ' · ' : '') + (check ? `断言「${check.name}」失败时的截图` : '结束时的页面截图');
+    const prefix = attemptLabel ? `${attemptLabel} · ` : '';
+    const desc = check ? `断言「${check.name}」失败时的截图` : '结束时的页面截图';
+    const caption = `${prefix}${desc}`;
     parts.push(h('a', { class: 'shot', href: url, target: '_blank', rel: 'noreferrer', title: '在新标签页查看原图' },
-      h('img', { src: url, alt: `${row.case_title} ${caption}`, loading: isPrimary ? 'eager' : 'lazy', decoding: 'async',
-        fetchpriority: isPrimary ? 'high' : undefined }),
-      h('span', { class: 'sub' }, icon('image'), caption + '（密码输入框已遮盖）')));
+      h('img', {
+        src: url,
+        alt: `${row.case_title} ${caption}`,
+        loading: isPrimary ? 'eager' : 'lazy',
+        decoding: 'async',
+        fetchpriority: isPrimary ? 'high' : undefined,
+      }),
+      h('span', { class: 'sub' }, icon('image'), `${caption}（密码输入框已遮盖）`)));
   }
 }
 
@@ -843,5 +982,5 @@ function show(value) {
   if (value === false) return '否';
   if (value === null || value === undefined) return '—';
   const text = typeof value === 'object' ? JSON.stringify(value) : String(value);
-  return text.length > 160 ? h('details', { class: 'more' }, h('summary', {}, text.slice(0, 160) + '…'), h('pre', { class: 'code' }, text)) : text;
+  return text.length > 160 ? h('details', { class: 'more' }, h('summary', {}, `${text.slice(0, 160)}…`), h('pre', { class: 'code' }, text)) : text;
 }

@@ -20,7 +20,16 @@ import { buildPlanCaseDocument } from './recorder/session.mjs';
 import * as ir from './replay/ir.mjs';
 import { elapsedMs, info as logInfo } from './runtime-log.mjs';
 import * as taskContext from './task-context.mjs';
-import { hasBusinessActions, hasValidAssertions, validateDesignBinding } from './testing/index.mjs';
+import * as testScope from './test-scope.mjs';
+import {
+  assertNoExploratoryPackaging,
+  buildFormalDesignBinding,
+  getDesignPlan,
+  getLifecycle,
+  hasBusinessActions,
+  hasValidAssertions,
+  validateDesignBinding,
+} from './testing/index.mjs';
 
 const ROLE_SHORTHANDS = new Set([
   'heading', 'button', 'link', 'textbox', 'tab', 'dialog', 'checkbox', 'combobox', 'radio', 'menuitem', 'option', 'switch', 'img',
@@ -715,6 +724,247 @@ async function resolvePlanDocument(projectId, planCase, { loadedPlan = null, pla
   }
 }
 
+
+function makeDesignGateError(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+function resolveTaskLifecycleFrozen(projectId, payload, root) {
+  const explicitTask = String(
+    payload.task_id
+      ?? payload.taskId
+      ?? payload.design_binding?.task_id
+      ?? payload.task_session_id
+      ?? payload.session_id
+      ?? taskContext.sessionId()
+      ?? '',
+  ).trim();
+  const hostId = String(payload.host_session_id ?? '').trim();
+
+  const readForKey = (tid) => {
+    const lc = getLifecycle(projectId, { taskId: tid, session: tid, root });
+    if (!lc.design_hash || !lc.design_version) return null;
+    if (!lc.frozen_at && !['READY', 'EXECUTING', 'VERIFYING', 'AUDITING'].includes(lc.phase)) return null;
+    const dp = getDesignPlan(projectId, { taskId: tid, session: tid, root });
+    return {
+      project_id: projectId,
+      task_id: lc.task_id,
+      design_version: lc.design_version,
+      design_hash: lc.design_hash,
+      active_case_id: lc.active_case_id,
+      cases: dp.cases,
+      scenarios: dp.scenarios,
+    };
+  };
+
+  if (explicitTask) {
+    const exact = readForKey(explicitTask);
+    if (exact) return exact;
+    if (hostId) {
+      const byHost = readForKey(hostId);
+      if (byHost) return byHost;
+    }
+    const scoped = testScope.readScope(testScope.taskKey(projectId, hostId, explicitTask), { root });
+    if (scoped?.items?.length) {
+      return {
+        project_id: projectId,
+        task_id: explicitTask,
+        design_version: 1,
+        design_hash: `scope-${explicitTask}`,
+        active_case_id: null,
+        cases: scoped.items,
+        scenarios: [],
+      };
+    }
+    return null;
+  }
+
+  for (const candidate of [hostId, 'default'].filter(Boolean)) {
+    const hit = readForKey(candidate);
+    if (hit) return hit;
+  }
+  const latestRow = database.one(
+    "SELECT session_id FROM task_lifecycles WHERE project_id = ? AND design_hash != '' ORDER BY updated_at DESC LIMIT 1",
+    [projectId],
+    root,
+  );
+  if (latestRow?.session_id) {
+    const hit = readForKey(latestRow.session_id);
+    if (hit) return hit;
+  }
+  const directScope = testScope.readScope(projectId, { root });
+  if (directScope?.items?.length) {
+    return {
+      project_id: projectId,
+      task_id: 'default',
+      design_version: 1,
+      design_hash: 'scope-default',
+      active_case_id: null,
+      cases: directScope.items,
+      scenarios: [],
+    };
+  }
+  return null;
+}
+
+function resolveSheetFrozen(projectId, loadedPlan) {
+  const sheet = loadedPlan?.sheet;
+  if (!sheet || (sheet.project && sheet.project !== projectId)) return null;
+  if (!sheet.design_hash && (!Array.isArray(sheet.cases) || !sheet.cases.length)) return null;
+  return {
+    project_id: projectId,
+    task_id: sheet.task_id || sheet.draft_task_id || String(taskContext.sessionId() || 'default'),
+    design_version: sheet.design_version ?? 1,
+    design_hash: sheet.design_hash || 'sheet-frozen',
+    active_case_id: null,
+    cases: Array.isArray(sheet.cases) ? sheet.cases : [],
+    scenarios: [],
+  };
+}
+
+function matchDesignEntry(frozen, payload, planCase) {
+  const norm = (s) => String(s || '').trim().toLowerCase();
+  const explicitCase = String(
+    planCase
+      ?? payload.case_id
+      ?? payload.design_id
+      ?? payload.design_binding?.case_id
+      ?? payload.design_binding?.design_id
+      ?? '',
+  ).trim();
+  const explicitScenario = String(
+    payload.scenario_id
+      ?? payload.scenario
+      ?? payload.design_binding?.scenario_id
+      ?? '',
+  ).trim();
+  const itemIdx = Number(payload.item);
+  if (Number.isInteger(itemIdx) && itemIdx >= 1 && itemIdx <= frozen.cases.length) {
+    return frozen.cases[itemIdx - 1];
+  }
+  if (explicitCase) {
+    const byId = frozen.cases.find((item) => norm(item.case_id ?? item.id) === norm(explicitCase));
+    if (byId) return byId;
+  }
+  if (explicitScenario) {
+    const bySc =
+      frozen.cases.find((item) => norm(item.scenario_id ?? item.scenario) === norm(explicitScenario))
+      ?? frozen.scenarios.find((sc) => norm(sc.scenario_id ?? sc.id) === norm(explicitScenario));
+    if (bySc) return bySc;
+  }
+  if (frozen.active_case_id) {
+    const byActive = frozen.cases.find(
+      (item) => norm(item.case_id ?? item.id) === norm(frozen.active_case_id),
+    );
+    if (byActive) return byActive;
+  }
+  const wantedTitle = norm(payload.title);
+  if (wantedTitle) {
+    const byTitle = frozen.cases.filter((item) => norm(item.title) === wantedTitle);
+    if (byTitle.length === 1) return byTitle[0];
+  }
+  return null;
+}
+
+function enforceFormalCaseDesignGate(projectId, payload, c, { planCase, current, loadedPlan, root }) {
+  if (payload.as_login) return;
+  if (String(payload.mode || '').trim().toLowerCase() === 'explore' || payload.from_explore === true) {
+    assertNoExploratoryPackaging({ mode: 'explore', asLogin: false, hasStartBinding: false });
+  }
+
+  const frozen =
+    resolveSheetFrozen(projectId, loadedPlan)
+    ?? resolveTaskLifecycleFrozen(projectId, payload, root);
+
+  if (!frozen) {
+    if (current?.extensions?.design_binding?.design_hash) return;
+    throw makeDesignGateError(
+      'DESIGN_NOT_FROZEN',
+      '禁止在未绑定冻结测试设计的情况下提交正式业务用例：请先通过 design.append + design.review(freeze:true)、plan write 或 scope.set 冻结测试设计并绑定 case_id 后再提交。',
+    );
+  }
+
+  const declaredVer = payload.design_version ?? payload.design_binding?.design_version ?? null;
+  if (
+    declaredVer !== null
+    && declaredVer !== undefined
+    && declaredVer !== ''
+    && String(declaredVer) !== String(frozen.design_version)
+  ) {
+    throw makeDesignGateError(
+      'DESIGN_VERSION_MISMATCH',
+      `设计已升版（提交携带 design_version=${declaredVer}，当前冻结 design_version=${frozen.design_version}）：旧版本的执行结果不能充当新版通过证据。`,
+    );
+  }
+  const declaredHash = String(
+    payload.design_hash ?? payload.design_binding?.design_hash ?? '',
+  ).trim();
+  if (declaredHash && frozen.design_hash && declaredHash !== String(frozen.design_hash)) {
+    throw makeDesignGateError(
+      'DESIGN_HASH_MISMATCH',
+      `设计哈希不匹配（提交携带 ${declaredHash}，当前冻结 ${frozen.design_hash}）：旧设计结果不能冒充当前冻结设计通过证据。`,
+    );
+  }
+
+  const matched = matchDesignEntry(frozen, payload, planCase);
+  const explicitCaseId = String(
+    planCase
+      ?? payload.case_id
+      ?? payload.design_id
+      ?? payload.design_binding?.case_id
+      ?? payload.design_binding?.design_id
+      ?? matched?.case_id
+      ?? matched?.id
+      ?? '',
+  ).trim();
+  const explicitScenarioId = String(
+    payload.scenario_id
+      ?? payload.scenario
+      ?? payload.design_binding?.scenario_id
+      ?? matched?.scenario_id
+      ?? matched?.scenario
+      ?? '',
+  ).trim();
+
+  if (frozen.cases.length > 0 && !matched && current === null) {
+    throw makeDesignGateError(
+      explicitCaseId || explicitScenarioId ? 'UNKNOWN_DESIGN_CASE' : 'MISSING_DESIGN_BINDING',
+      explicitCaseId || explicitScenarioId
+        ? `冻结测试设计中未找到用例/场景 ${explicitCaseId || explicitScenarioId}，禁止提交未登记的正式用例。`
+        : '正式业务用例提交必须绑定已冻结设计中的 case_id（或 plan / scenario_id / item），禁止无设计绑定直接落库。',
+    );
+  }
+
+  c.extensions.design_binding = buildFormalDesignBinding(c, frozen, {
+    project_id: projectId,
+    task_id: frozen.task_id,
+    case_id: explicitCaseId || c.id,
+    scenario_id: explicitScenarioId || `S-${explicitCaseId || c.id}`,
+    feature_id:
+      String(
+        payload.feature_id
+          ?? payload.design_binding?.feature_id
+          ?? matched?.feature_id
+          ?? 'F-001',
+      ).trim() || 'F-001',
+    design_version: frozen.design_version,
+    design_hash: frozen.design_hash,
+  });
+
+  const check = validateDesignBinding(c, {
+    design_version: frozen.design_version,
+    design_hash: frozen.design_hash,
+  });
+  if (!check.valid) {
+    throw makeDesignGateError(
+      'DESIGN_GATE_FAILED',
+      `设计绑定校验失败：${check.errors.join('；')}`,
+    );
+  }
+}
+
 async function buildCandidateCase(projectId, payload, {
   title, kind, updateCaseId, updateExpected, planCase, reservedIds = null, extraActiveIds = null,
   batchAuth = null, loadedPlan = null, planMod = null, planExecMod = null, runnerMod = null, root = workspace(),
@@ -805,22 +1055,12 @@ async function buildCandidateCase(projectId, payload, {
     };
     c.extensions.design_binding = mergedBinding;
   }
-  const frozenSheet = loadedPlan?.sheet;
-  const hasExplicitBindingCheck = Boolean(
-    payload.design_version !== undefined
-    || payload.design_hash
-    || payload.design_binding?.design_version !== undefined
-    || payload.design_binding?.design_hash,
-  );
-  if (hasExplicitBindingCheck && frozenSheet && (frozenSheet.design_hash || frozenSheet.design_version !== undefined)) {
-    const check = validateDesignBinding(c, {
-      design_version: frozenSheet.design_version,
-      design_hash: frozenSheet.design_hash,
-    });
-    if (!check.valid) {
-      throw new Error(`设计绑定校验失败：${check.errors.join('；')}`);
-    }
-  }
+  enforceFormalCaseDesignGate(projectId, payload, c, {
+    planCase,
+    current,
+    loadedPlan,
+    root,
+  });
   if (kind === 'ui') {
     if (payload.as_login && c.module === '未分组') c.module = '登录';
     const missing = caseDocument.missingFunctionalFields(c);
