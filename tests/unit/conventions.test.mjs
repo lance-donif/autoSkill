@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { compareHillClimb, evaluateSkillChecks } from '../../scripts/audit-skill-checks.mjs';
 import * as mockOnly from '../../scripts/review_rules/mock-only.mjs';
 import * as noFakeWiring from '../../scripts/review_rules/no-fake-wiring.mjs';
 import * as repositoryRule from '../../scripts/review_rules/repository.mjs';
@@ -48,6 +49,7 @@ describe('Repository conventions & Tear layered architecture', () => {
     const agentsDoc = readFileSync(join(REPO_ROOT, 'AGENTS.md'), 'utf8');
     assert.ok(agentsDoc.includes('不要保留向后兼容性'));
     assert.ok(agentsDoc.includes('node --test'));
+    assert.ok(agentsDoc.includes('Checks + Hill-climbing'));
   });
 
   it('passes static repository, wiring, read-only user-flow, and mock-only guardrails', () => {
@@ -55,5 +57,28 @@ describe('Repository conventions & Tear layered architecture', () => {
     assert.deepEqual(noFakeWiring.run(REPO_ROOT), []);
     assert.deepEqual(userFlow.run(REPO_ROOT), []);
     assert.deepEqual(mockOnly.run(REPO_ROOT), []);
+  });
+
+  it('enforces Skill Checks + Hill-climbing binary checks, holdouts, and monotonic comparator', async () => {
+    const report = await evaluateSkillChecks({ root: REPO_ROOT });
+    assert.equal(report.ok, true);
+    assert.equal(report.optimization.passed, report.optimization.total);
+    assert.equal(report.holdout.passed, report.holdout.total);
+
+    const worseBase = {
+      ...report,
+      optimization: {
+        passed: report.optimization.passed - 1,
+        total: report.optimization.total,
+        results: report.optimization.results.map((r, i) => (i === 0 ? { ...r, ok: false } : r)),
+      },
+      total_bytes: report.total_bytes + 500,
+    };
+    assert.equal(compareHillClimb(worseBase, report).accepted, true);
+    assert.equal(compareHillClimb(report, worseBase).accepted, false);
+
+    const equalLeaner = { ...report, total_bytes: report.total_bytes - 120 };
+    assert.equal(compareHillClimb(report, equalLeaner).accepted, true);
+    assert.equal(compareHillClimb(report, report).accepted, false);
   });
 });

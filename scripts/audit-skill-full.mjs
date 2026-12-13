@@ -1,4 +1,4 @@
-// Ultra-fast whole-skill audit: static, orthogonal settings, CLI linkage, viewport, DB perf, and unit tests.
+// Ultra-fast whole-skill audit: static, orthogonal settings, CLI linkage, viewport, DB perf, skill checks, and unit tests.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -12,6 +12,7 @@ import * as projects from '../skills/autoskill/app/autoskill/projects.mjs';
 import * as taskContext from '../skills/autoskill/app/autoskill/task-context.mjs';
 import * as workspaceSettings from '../skills/autoskill/app/autoskill/workspace-settings.mjs';
 import { auditOrthogonalMatrix, auditStaticAst } from './audit-settings-orthogonal.mjs';
+import { evaluateSkillChecks } from './audit-skill-checks.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -146,6 +147,16 @@ function checkDbScaleLatency() {
   }
 }
 
+async function checkSkillChecksAndHoldouts() {
+  const report = await evaluateSkillChecks({ root: ROOT });
+  const failed = [
+    ...report.optimization.results.filter((r) => !r.ok).map((r) => `opt:${r.id}`),
+    ...report.holdout.results.filter((r) => !r.ok).map((r) => `holdout:${r.id}`),
+  ];
+  assert.deepEqual(failed, []);
+  return `opt ${report.optimization.passed}/${report.optimization.total}, holdout ${report.holdout.passed}/${report.holdout.total}, total ${report.total_bytes}B`;
+}
+
 function checkUnitAndConventionSuites() {
   const done = spawnSync(
     process.execPath,
@@ -177,7 +188,8 @@ export async function main(argv = process.argv.slice(2)) {
     ['3. 1080p Viewport & Bundled/System Browser Defaults', checkViewportAndBrowserDefaults],
     ['4. Real CLI Project + Plan + Config Linkage', checkRealCliPlanAndQaLinkage],
     ['5. SQLite WAL + Covering Index Scale Latency (500 rows)', checkDbScaleLatency],
-    ...(skipSuites ? [] : [['6. Recorder + Repo Conventions Unit Suite', checkUnitAndConventionSuites]]),
+    ['6. Skill Checks + Holdout Regression Gate', checkSkillChecksAndHoldouts],
+    ...(skipSuites ? [] : [['7. Recorder + Repo Conventions Unit Suite', checkUnitAndConventionSuites]]),
   ];
 
   let allOk = true;

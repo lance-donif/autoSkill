@@ -15,3 +15,5 @@
 - 从长远角度做出架构决策。不要接受仅能暂时凑合、日后注定要被替换的权宜之计。
 
 - `node --test` 作为底层 runner，按 tear 官方分层落地
+
+- 优化 Skill 采用 Checks + Hill-climbing：先沉淀二元检查与留出回归集（`node scripts/audit-skill-checks.mjs`），仅保留得分提升或等分减负且零回归的修改。
