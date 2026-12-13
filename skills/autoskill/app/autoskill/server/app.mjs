@@ -4234,13 +4234,30 @@ function readerOptions(request) {
 }
 
 function registerContextRoutes(app) {
-  app.get('/api/context/{project_id}', ({ request }) => (
-    contextServiceMod.context(request.path_params.project_id, {
+  app.get('/api/context/{project_id}', ({ request }) => {
+    const projectId = request.path_params.project_id;
+    const opts = {
       ...readerOptions(request),
       knowledgeLimit: Number.parseInt(request.query_params.get('knowledge_limit', '5'), 10),
       knowledgeCursor: request.query_params.get('knowledge_cursor'),
-    })
-  ));
+    };
+    return metricsCache.reading((cache) => {
+      if (!cache) return contextServiceMod.context(projectId, opts);
+      const revRow = database.one('SELECT revision FROM state_revision WHERE id=1');
+      const localDir = paths.localPath();
+      const version = [
+        revRow?.revision ?? 0,
+        fileChanges.fileStamp(database.databasePath()),
+        fileChanges.fileStamp(join(localDir, 'credentials.json')),
+        fileChanges.fileStamp(join(localDir, 'sessions', `${projectId}.json`)),
+      ];
+      return cache.read(
+        ['project.context', version, projectId, opts.limit, opts.cursor, opts.allItems, opts.knowledgeLimit, opts.knowledgeCursor],
+        () => contextServiceMod.context(projectId, opts),
+        { public: true },
+      );
+    });
+  });
 
   app.get('/api/case-definitions/{project_id}', ({ request }) => {
     const q = request.query_params;

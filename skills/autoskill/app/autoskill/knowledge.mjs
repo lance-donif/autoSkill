@@ -4,7 +4,7 @@ import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { extname, join, posix, relative, win32 } from 'node:path';
 import * as dataRefs from './data-refs.mjs';
 import { withConnection } from './database.mjs';
-import { fileStamp, reusable } from './file-changes.mjs';
+import { fileStamp, observe, reusable } from './file-changes.mjs';
 import { withProjectLock } from './locking.mjs';
 import { projectPath } from './projects.mjs';
 
@@ -86,6 +86,7 @@ export function files(projectId) {
   const root = folder(projectId);
   const found = [];
   const visit = (dir) => {
+    observe(dir);
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));

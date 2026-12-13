@@ -6,7 +6,7 @@ import { caseProjects, refreshShell, state } from '../shell.js';
 import { statePill, stateResults } from '../status-view.js';
 import { closeOverlay, confirm, drawer, menuButton, menuItem, moreMenu, preferredHeaded, runButton, startRun } from '../ui.js';
 import { Glyph, NativeRegion } from '../ui-components.js';
-import { EIGHT_METRICS, readMetricDetail } from './dashboard.js';
+import { EIGHT_METRICS, readMetricDetail } from '../coverage-metrics.js';
 
 const selected = new Map(); // "project/case" -> {project_id, case_id}
 let kind = '';

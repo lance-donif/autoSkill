@@ -3,7 +3,7 @@ import { Component, h } from '../../vendor/preact-10.29.1.js';
 import { api, fmtNumber, fmtPercent, go, href, route, scope } from '../core.js';
 import { projectIndex } from '../shell.js';
 import { Glyph } from '../ui-components.js';
-import { readMetricDetail } from './dashboard.js';
+import { readMetricDetail } from '../coverage-metrics.js';
 
 const COVERAGE_METRICS = [
   { key: 'feature_design_coverage', aliases: ['feature_design_coverage'], label: '功能设计覆盖率', def: '已设计场景的功能点数 ÷ 范围内功能点总数。' },

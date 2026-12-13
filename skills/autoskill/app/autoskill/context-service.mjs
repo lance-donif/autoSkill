@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
 import * as dependencyGraph from './dependency-graph.mjs';
+import * as fileChanges from './file-changes.mjs';
 import { isRecord } from './files.mjs';
 import * as inPageAsserter from './in-page-asserter.mjs';
 import * as knowledgeFiles from './knowledge.mjs';
@@ -84,12 +85,14 @@ function isStarterOrStub(name, text) {
 function knowledgeIndex(projectId) {
   const found = [];
   for (const [name, file] of knowledgeFiles.files(projectId)) {
-    const size = statSync(file).size;
-    const contentHash = createHash('sha256').update(readFileSync(file)).digest('hex');
+    fileChanges.observe(file);
+    const raw = readFileSync(file);
+    const size = raw.length;
+    const contentHash = createHash('sha256').update(raw).digest('hex');
     const lower = file.toLowerCase();
     const readable = ['.md', '.txt', '.json', '.csv'].some((ext) => lower.endsWith(ext));
     if (readable && size < 1024) {
-      const text = readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+      const text = raw.toString('utf8').replace(/^\uFEFF/, '');
       if (isStarterOrStub(name, text)) continue;
     }
     found.push({

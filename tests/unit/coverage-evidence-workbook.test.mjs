@@ -524,7 +524,7 @@ test('正式 14 列 Excel 解包包含覆盖率矩阵/未覆盖缺口/执行证�
   }
 }));
 
-test('真实无头 Chromium 打开 Dashboard 验证简洁原生布局、未知分母显示未知且不破坏顶栏回放设置', browserTest, () => withTempWorkspace(async (root) => {
+test('真实无头 Chromium 打开 Dashboard 原版总览与 Coverage/Cases/Runs 验证覆盖率及顶栏回放设置', browserTest, () => withTempWorkspace(async (root) => {
   const projectId = 'dsh-ui-proj';
   projects.createProject('DSH 简洁工作台项目', 'https://dsh.example.test', '电商', projectId, root);
   const c1 = makeFormalUiCase('TC-UI-001', { title: '订单提交校验' });
@@ -556,36 +556,27 @@ test('真实无头 Chromium 打开 Dashboard 验证简洁原生布局、未知�
     const pageErrors = [];
     page.on('pageerror', (err) => pageErrors.push(err.message));
     await page.goto(toBrowserLoopbackUrl(server.baseUrl));
-    await page.locator('[data-dashboard-overview]').waitFor({ state: 'visible' });
+    await page.locator('[aria-label="汇总指标"]').waitFor({ state: 'visible' });
 
-    const overviewText = await page.locator('[data-dashboard-overview]').textContent();
-    assert.ok(overviewText.includes('DSH 简洁工作台项目'), overviewText);
-    assert.ok(overviewText.includes('测试模式：'), overviewText);
-    assert.ok(overviewText.includes('功能覆盖'), overviewText);
-    assert.ok(overviewText.includes('用例执行'), overviewText);
-    assert.ok(overviewText.includes('通过'), overviewText);
-    assert.ok(overviewText.includes('失败'), overviewText);
-    assert.ok(overviewText.includes('受阻'), overviewText);
-    assert.ok(overviewText.includes('待处理'), overviewText);
-
-    // Verify 3 primary action buttons
-    await page.getByRole('button', { name: '继续测试' }).waitFor({ state: 'visible' });
-    await page.getByRole('link', { name: '查看覆盖' }).waitFor({ state: 'visible' });
-    await page.getByRole('button', { name: '导出报告' }).waitFor({ state: 'visible' });
-
-    // Verify 8-dimension card shows '未知' for 0-denominator metrics and NEVER fabricates '100%'
-    const eightCardText = await page.locator('[aria-label="八维覆盖率明细"]').textContent();
-    assert.ok(eightCardText.includes('未知'), eightCardText);
-    assert.ok(!eightCardText.includes('100%'), `0 分母严禁显示 100%: ${eightCardText}`);
+    const overviewText = await page.locator('#view').textContent();
+    assert.ok(overviewText.includes('总览'), overviewText);
+    assert.ok(overviewText.includes('最近一批通过率'), overviewText);
+    assert.ok(overviewText.includes('用例总数'), overviewText);
+    assert.ok(overviewText.includes('执行趋势'), overviewText);
+    assert.ok(overviewText.includes('失败用例'), overviewText);
+    assert.ok(overviewText.includes('最近执行'), overviewText);
 
     // Verify shell.js top bar 回放设置 compatibility remains intact
     await page.getByTitle('回放设置', { exact: true }).click();
     assert.equal(await page.getByLabel('回放方式').isVisible(), true);
     await page.keyboard.press('Escape');
 
-    // Click 查看覆盖 link on Dashboard to open Coverage page and verify 8 dimensions + 未知 + 受阻/未验证 independent badges
-    await page.getByRole('link', { name: '查看覆盖' }).click();
+    // Navigate to Coverage page and verify 8 dimensions + 未知 + zero fabricated 100% + 受阻/未验证
+    await page.evaluate(() => { location.hash = '#coverage'; });
     await page.locator('[aria-label="8 项覆盖率指标"]').waitFor({ state: 'visible', timeout: 5000 });
+    const covMetricsText = await page.locator('[aria-label="8 项覆盖率指标"]').textContent();
+    assert.ok(covMetricsText.includes('未知'), covMetricsText);
+    assert.ok(!covMetricsText.includes('100%'), `0 分母严禁显示 100%: ${covMetricsText}`);
     const covPageText = await page.locator('#view').textContent();
     assert.ok(covPageText.includes('自动化回放覆盖率'), covPageText);
     assert.ok(covPageText.includes('受阻'), covPageText);

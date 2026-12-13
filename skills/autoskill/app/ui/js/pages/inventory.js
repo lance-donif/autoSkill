@@ -3,7 +3,7 @@ import { Component, h } from '../../vendor/preact-10.29.1.js';
 import { api, attempt, fmtNumber, fmtPercent, go, href, refresh, route, scope, toast } from '../core.js';
 import { projectIndex } from '../shell.js';
 import { Glyph } from '../ui-components.js';
-import { EIGHT_METRICS, readMetricDetail } from './dashboard.js';
+import { EIGHT_METRICS, readMetricDetail } from '../coverage-metrics.js';
 
 const PROVENANCE_META = {
   dom: ['accent', 'DOM'],

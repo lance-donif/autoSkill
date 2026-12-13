@@ -1,7 +1,7 @@
 // Execution reports share the verdict, ISTQB + unverified/blocked summary counts, HTML/Excel download, and 8-metric coverage controls.
 import { api, attempt, fmtDuration, fmtNumber, fmtPercent, h, href, icon, toast } from '../core.js';
 import { statePill } from '../status-view.js';
-import { EIGHT_METRICS, readMetricDetail } from './dashboard.js';
+import { EIGHT_METRICS, readMetricDetail } from '../coverage-metrics.js';
 
 let includeCoverageSummary = true;
 

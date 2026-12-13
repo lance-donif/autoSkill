@@ -59,8 +59,10 @@ export class ProjectionCache {
     if (eventType === 'rename') {
       const sep = process.platform === 'win32' ? '\\' : '/';
       const dirPrefix = key.endsWith(sep) ? key : `${key}${sep}`;
+      const parentDir = dirname(key);
+      if (this.versions.has(parentDir)) affected.push(parentDir);
       for (const name of this.versions.keys()) {
-        if (name.startsWith(dirPrefix) || dirname(key) === dirname(name)) {
+        if (name.startsWith(dirPrefix) || parentDir === dirname(name)) {
           affected.push(name);
         }
       }
