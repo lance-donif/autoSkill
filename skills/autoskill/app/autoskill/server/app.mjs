@@ -55,6 +55,7 @@ import * as codegen from '../replay/codegen.mjs';
 import * as ir from '../replay/ir.mjs';
 import * as postman from '../replay/postman.mjs';
 import * as reporting from '../reporting.mjs';
+import * as requestReceipts from '../request-receipts.mjs';
 import * as runner from '../runner.mjs';
 import * as runtimeLog from '../runtime-log.mjs';
 import * as secrets from '../secrets.mjs';
@@ -112,17 +113,29 @@ const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 const RAW_DENIED = new Set([
   'install', 'upgrade', 'update', 'doctor', 'skills', 'connect', 'dashboard', 'auth', 'state', 'cookies',
-  'storage', 'network', 'record', 'flow', 'mcp', 'chat', 'batch', 'pdf', 'download',
+  'storage', 'network', 'record', 'flow', 'mcp', 'chat', 'batch', 'pdf', 'har', 'download',
+]);
+const RAW_ALLOWED_COMMANDS = new Set([
+  'open', 'navigate', 'goto', 'reload', 'back', 'forward',
+  'snapshot', 'discover', 'click', 'dblclick', 'hover', 'focus',
+  'fill', 'type', 'select', 'check', 'uncheck', 'press',
+  'upload', 'drag', 'wait', 'assert', 'dialog', 'captcha',
+  'auth-transfer', 'tab', 'scroll', 'scrollintoview', 'mouse',
+  'get', 'is', 'set', 'screenshot', 'eval', 'draft',
+  'restart', 'auto', 'close',
 ]);
 const RAW_DENIED_FLAGS = new Set([
   '--provider', '-p', '--proxy', '--cdp', '--auto-connect', '--config', '--executable-path', '--args',
   '--allowed-domains', '--state', '--profile', '--session', '--headers', '--extension', '--init-script',
   '--restore', '--capture', '--namespace', '--engine',
 ]);
-const RAW_TARGETED_NO_VAL = new Set(['click', 'dblclick', 'hover', 'check', 'uncheck']);
+const RAW_BARE_REF_RE = /^(?:f\d+)?e\d+$/i;
+const RAW_TARGETED_NO_VAL = new Set(['click', 'dblclick', 'hover', 'focus', 'check', 'uncheck', 'scrollintoview']);
 const RAW_TARGETED_WITH_VAL = new Set(['fill', 'type', 'select']);
+const RAW_FIXED_THREE_ARG_OPS = new Set(['fill', 'type']);
 const RAW_INTERACTIVE_OPS = new Set([
-  'click', 'dblclick', 'hover', 'check', 'uncheck', 'fill', 'type', 'select', 'upload', 'captcha', 'dialog', 'press',
+  'click', 'dblclick', 'hover', 'focus', 'check', 'uncheck', 'scrollintoview',
+  'fill', 'type', 'select', 'upload', 'captcha', 'dialog', 'press',
 ]);
 const SUBMIT_ENVELOPE_KEYS = new Set([
   'project_id', 'from_browser_draft', 'browser_session', 'wait', 'wait_seconds',
@@ -371,6 +384,140 @@ function logHttp(method, path, status, started, { errorCode = null, errorMsg = n
   }
 }
 
+const _workflowTableReady = new Set();
+
+function ensureWorkflowRequestsTable() {
+  const dbFile = database.databasePath();
+  if (_workflowTableReady.has(dbFile) && isFile(dbFile)) return;
+  const exists = database.withConnection((conn) => database.hasTable(conn, 'workflow_requests'));
+  if (!exists) {
+    database.withConnection((conn) => {
+      conn.exec(requestReceipts.SCHEMA);
+    });
+    database.init();
+  }
+  _workflowTableReady.add(dbFile);
+}
+
+const WORKFLOW_DIRECT_ACTIONS = Object.freeze({
+  '/api/plans/write': 'plan.write',
+  '/api/plans/append': 'plan.append',
+  '/api/scope/set': 'scope.set',
+  '/api/cases/submit': 'case.submit',
+  '/api/reports/build': 'report.build',
+});
+
+function matchWorkflowReceiptAction(method, trimmedPath) {
+  if (method !== 'POST') return null;
+  if (Object.hasOwn(WORKFLOW_DIRECT_ACTIONS, trimmedPath)) return WORKFLOW_DIRECT_ACTIONS[trimmedPath];
+  const projMatch = /^\/api\/projects\/[^/]+\/(cases\/submit|inventory\/scan|design\/generate|design\/review|design\/append|regression\/prepare)$/.exec(trimmedPath);
+  if (projMatch) {
+    return projMatch[1] === 'cases/submit' ? 'case.submit' : projMatch[1].replace('/', '.');
+  }
+  if (/^\/api\/runs\/[^/]+\/cancel$/.test(trimmedPath)) return 'run.cancel';
+  if (/^\/api\/task-reports\/[^/]+\/retry$/.test(trimmedPath)) return 'report.retry';
+  return null;
+}
+
+async function beginWorkflowReceipt(request, trimmedPath, wfAction, hostSessionId, agentId) {
+  let rawBuf = null;
+  try {
+    rawBuf = await request.body();
+  } catch {
+    return { track: null, earlyResponse: null };
+  }
+  if (!rawBuf?.length) return { track: null, earlyResponse: null };
+  let parsedBody = null;
+  try {
+    parsedBody = JSON.parse(rawBuf.toString('utf8'));
+  } catch {
+    return { track: null, earlyResponse: null };
+  }
+  const rawKey = isRecord(parsedBody) && typeof parsedBody.idempotency_key === 'string'
+    ? parsedBody.idempotency_key.trim()
+    : '';
+  if (!rawKey) return { track: null, earlyResponse: null };
+
+  const effectiveAgent = agentId && agentId !== 'main' ? agentId : '';
+  const receiptScope = effectiveAgent
+    ? JSON.stringify(['dsh', hostSessionId, effectiveAgent])
+    : JSON.stringify(['dsh', hostSessionId]);
+  const { idempotency_key: _dropKey, ...hashPayload } = parsedBody;
+  const payloadForHash = { path: trimmedPath, body: hashPayload };
+  ensureWorkflowRequestsTable();
+
+  try {
+    const existing = database.withConnection((conn) =>
+      database.transaction(conn, () => {
+        if (wfAction === 'report.build') {
+          const fp = requestReceipts.digest({ action: wfAction, payload: payloadForHash });
+          conn.prepare(
+            'INSERT INTO workflow_requests(scope,request_key,payload_hash,action,state,created_at) VALUES(?,?,?,?,?,?) '
+            + "ON CONFLICT(scope,request_key) DO UPDATE SET payload_hash=excluded.payload_hash,action=excluded.action,state='pending'",
+          ).run(receiptScope, rawKey, fp, wfAction, 'pending', database.now());
+          return null;
+        }
+        return requestReceipts.request(conn, receiptScope, rawKey, wfAction, payloadForHash);
+      }),
+    );
+    if (existing && existing.state === 'completed') {
+      return {
+        track: null,
+        earlyResponse: new JSONResponse(requestReceipts.replay(existing), {
+          status_code: 200,
+          headers: { 'Cache-Control': 'no-store' },
+        }),
+      };
+    }
+    return { track: { scope: receiptScope, key: rawKey }, earlyResponse: null };
+  } catch (error) {
+    if (error?.code === 'idempotency_conflict') {
+      const msg = String(error.message || error);
+      return {
+        track: null,
+        errorCode: 'idempotency_conflict',
+        errorMsg: msg,
+        earlyResponse: new JSONResponse(
+          { detail: msg, error: msg, code: 'idempotency_conflict', details: error.details || {} },
+          { status_code: 409, headers: { 'Cache-Control': 'no-store' } },
+        ),
+      };
+    }
+    throw error;
+  }
+}
+
+function clearPendingWorkflowReceipt(track) {
+  if (!track) return;
+  try {
+    database.execute(
+      "DELETE FROM workflow_requests WHERE scope = ? AND request_key = ? AND state = 'pending'",
+      [track.scope, track.key],
+    );
+  } catch {
+    // Ignore cleanup errors on degraded handles.
+  }
+}
+
+function finalizeWorkflowReceipt(track, response) {
+  if (!track) return;
+  const status = response?.status_code ?? 200;
+  if (status >= 200 && status < 300 && response?.content?.length) {
+    try {
+      const parsedOut = JSON.parse(response.content.toString('utf8'));
+      database.withConnection((conn) =>
+        database.transaction(conn, () => requestReceipts.receipt(conn, track.scope, track.key, parsedOut)),
+      );
+      return;
+    } catch {
+      // Fall through if response payload is non-JSON.
+    }
+  }
+  if (status >= 400) {
+    clearPendingWorkflowReceipt(track);
+  }
+}
+
 function makeRequestGuardMiddleware(dashboard, port) {
   return async (request, next) => {
     const started = performance.now();
@@ -440,10 +587,25 @@ function makeRequestGuardMiddleware(dashboard, port) {
       }
     }
 
+    let receiptTrack = null;
+    const wfAction = guardHostSessionId ? matchWorkflowReceiptAction(request.method, trimmedPath) : null;
+    if (wfAction) {
+      const preflight = await beginWorkflowReceipt(request, trimmedPath, wfAction, guardHostSessionId, guardAgentId);
+      if (preflight.earlyResponse) {
+        logHttp(request.method, reqPath, preflight.earlyResponse.status_code, started, {
+          errorCode: preflight.errorCode ?? null,
+          errorMsg: preflight.errorMsg ?? null,
+        });
+        return preflight.earlyResponse;
+      }
+      receiptTrack = preflight.track;
+    }
+
     let response;
     try {
       response = await taskContext.withSession(sessionId ?? null, () => next());
     } catch (error) {
+      clearPendingWorkflowReceipt(receiptTrack);
       logHttp(request.method, reqPath, 500, started, {
         errorCode: request.state.error_code ?? null,
         errorMsg: request.state.error_msg ?? null,
@@ -451,6 +613,8 @@ function makeRequestGuardMiddleware(dashboard, port) {
       });
       throw error;
     }
+
+    finalizeWorkflowReceipt(receiptTrack, response);
 
     if (reqPath.startsWith('/api/') && response) {
       for (const existing of Object.keys(response.headers)) {
@@ -1123,7 +1287,15 @@ function parseBrowserRawRequest(body, request) {
     if (!args.length || !args[0]) throw new Error('args 必须是非空字符串数组');
   }
   if (RAW_DENIED.has(args[0]) || args.some((a) => RAW_DENIED_FLAGS.has(a.split('=', 1)[0]))) {
-    throw new Error(`不允许通过 raw 接口执行 ${args[0]} 或受限参数`);
+    throw new RecordError(`不允许通过 raw 接口执行 ${args[0]} 或受限参数`, { code: 'validation_error' });
+  }
+  if (!RAW_ALLOWED_COMMANDS.has(args[0])) {
+    throw new RecordError(`不支持的浏览器命令：${args[0]}`, { code: 'validation_error' });
+  }
+  if (isInlineAssertCommand(args)) {
+    parseInlineAssertArgs(args);
+  } else {
+    validateInteractiveActionArgs(args);
   }
   const rawSession = body.session;
   let browserSession;
@@ -1241,9 +1413,121 @@ function handleDraftCommand(browserSession, args) {
   throw new Error('draft 命令仅支持 ["draft", "clear"] 或 ["draft", "show"]');
 }
 
+function isCheckboxTargetToken(token) {
+  const trimmed = String(token ?? '').trim();
+  if (!trimmed) return true;
+  return (
+    /^@?(?:f\d+)?e\d+$/i.test(trimmed)
+    || /^(?:css|xpath|text|testid|label|placeholder|id|role)=/i.test(trimmed)
+    || /^[#.[]/.test(trimmed)
+  );
+}
+
 function isInlineAssertCommand(args) {
-  return args[0] === 'assert'
-    || (args[0] === 'check' && (Object.hasOwn(ir.ASSERTIONS, args[1] ?? '') || args.length !== 2));
+  if (args[0] === 'assert') return true;
+  if (args[0] !== 'check') return false;
+  if (Object.hasOwn(ir.ASSERTIONS, args[1] ?? '')) return true;
+  if (args.length < 2 || isCheckboxTargetToken(args[1])) return false;
+  return args.length !== 2;
+}
+
+function assertValidRawTarget(op, rawTarget) {
+  const trimmed = typeof rawTarget === 'string' ? rawTarget.trim() : '';
+  if (!trimmed) {
+    throw new RecordError(`${op} 命令的目标不能为空；请传入快照中的 @编号 或选择器`, { code: 'validation_error' });
+  }
+  if (RAW_BARE_REF_RE.test(trimmed)) {
+    throw new RecordError(`元素引用不能省略 @ 前缀：请将 "${trimmed}" 改为 "@${trimmed}"`, { code: 'validation_error' });
+  }
+  return trimmed;
+}
+
+function validateInteractiveActionArgs(args) {
+  const op = args[0];
+  if (RAW_TARGETED_NO_VAL.has(op)) {
+    if (args.length < 2) throw new RecordError(`${op} 命令需要目标选择器或 @编号`, { code: 'validation_error' });
+    assertValidRawTarget(op, args[1]);
+    if (args.length > 2) {
+      throw new RecordError(
+        `${op} 命令不支持额外参数（收到 ${JSON.stringify(args.slice(2))}），超时请通过顶层 timeout 字段设置`,
+        { code: 'validation_error' },
+      );
+    }
+    return;
+  }
+  if (RAW_FIXED_THREE_ARG_OPS.has(op)) {
+    if (args.length < 3) throw new RecordError(`${op} 命令需要目标与输入内容`, { code: 'validation_error' });
+    assertValidRawTarget(op, args[1]);
+    if (args.length > 3) {
+      throw new RecordError(
+        `${op} 命令不支持额外参数（收到 ${JSON.stringify(args.slice(3))}），超时请通过顶层 timeout 字段设置`,
+        { code: 'validation_error' },
+      );
+    }
+    return;
+  }
+  if (op === 'select' || op === 'upload') {
+    if (args.length < 3) {
+      throw new RecordError(
+        op === 'upload' ? 'upload 命令需要目标与文件路径' : 'select 命令需要目标与选项值',
+        { code: 'validation_error' },
+      );
+    }
+    assertValidRawTarget(op, args[1]);
+    return;
+  }
+  if (op === 'drag') {
+    if (args.length < 3) throw new RecordError('drag 命令需要源目标与终点目标', { code: 'validation_error' });
+    assertValidRawTarget('drag', args[1]);
+    assertValidRawTarget('drag', args[2]);
+    if (args.length > 3) {
+      throw new RecordError(
+        `drag 命令不支持额外参数（收到 ${JSON.stringify(args.slice(3))}），超时请通过顶层 timeout 字段设置`,
+        { code: 'validation_error' },
+      );
+    }
+    return;
+  }
+  if (op === 'press') {
+    if (args.length < 2) throw new RecordError('press 命令需要按键名，例如 Enter', { code: 'validation_error' });
+    if (args.length > 3) {
+      throw new RecordError(
+        `press 命令不支持额外参数（收到 ${JSON.stringify(args.slice(3))}），超时请通过顶层 timeout 字段设置`,
+        { code: 'validation_error' },
+      );
+    }
+    if (args.length === 3) {
+      assertValidRawTarget('press', args[1]);
+      if (!args[2].trim()) throw new RecordError('press 命令需要非空按键名，例如 Enter', { code: 'validation_error' });
+      return;
+    }
+    const key = args[1].trim();
+    if (!key) throw new RecordError('press 命令需要非空按键名，例如 Enter', { code: 'validation_error' });
+    if (key.startsWith('@') || RAW_BARE_REF_RE.test(key)) {
+      throw new RecordError(
+        'press 命令缺少按键名，格式为 ["press", "Enter"] 或 ["press", "@e12", "Enter"]',
+        { code: 'validation_error' },
+      );
+    }
+    return;
+  }
+  if (op === 'dialog') {
+    const response = String(args[1] || '').toLowerCase();
+    if (!['accept', 'dismiss', 'status'].includes(response)) {
+      throw new RecordError('dialog 只接受 accept [提示文字]、dismiss 或 status', { code: 'validation_error' });
+    }
+    return;
+  }
+  if (op === 'wait' && args.length >= 2 && args[1] !== 'ai' && !['--load', '--url', '--text'].includes(args[1]) && !/^\d+$/.test(args[1])) {
+    assertValidRawTarget('wait', args[1]);
+    return;
+  }
+  if ((op === 'get' || op === 'is') && args.length >= 3 && !['url', 'title', 'cdp-url'].includes(args[1])) {
+    const trimmed = args[2].trim();
+    if (trimmed && RAW_BARE_REF_RE.test(trimmed)) {
+      throw new RecordError(`元素引用不能省略 @ 前缀：请将 "${trimmed}" 改为 "@${trimmed}"`, { code: 'validation_error' });
+    }
+  }
 }
 
 function parsePositiveSeconds(raw, flagName, allowZero = false) {
@@ -1286,6 +1570,15 @@ function parseInlineAssertArgs(args) {
   let [tgt, expected] = [positional[0] ?? null, positional.length > 1 ? positional[1] : null];
   if (kind === 'attribute' && attribute === null && positional.length >= 3) {
     [tgt, attribute, expected] = [positional[0], positional[1], positional[2]];
+  }
+  const assertDef = Object.hasOwn(ir.ASSERTIONS, kind) ? ir.ASSERTIONS[kind] : null;
+  const optionalTargetKinds = new Set(['appears', 'disappears', 'persisted', 'transition', 'task_completed']);
+  if (assertDef && typeof tgt === 'string' && RAW_BARE_REF_RE.test(tgt.trim())) {
+    const [needsTarget] = assertDef;
+    if (needsTarget || (optionalTargetKinds.has(kind) && tgt.trim())) {
+      const bare = tgt.trim();
+      throw new RecordError(`元素引用不能省略 @ 前缀：请将 "${bare}" 改为 "@${bare}"`, { code: 'validation_error' });
+    }
   }
   return { kind, attribute, tgt, expected, optTimeout, optStable, optMode };
 }
@@ -1439,6 +1732,7 @@ async function executeRawInlineAssertion(browserSession, args, timeout, draftMet
 }
 
 async function prepareInteractiveAction(browserSession, args, draft, draftMeta) {
+  validateInteractiveActionArgs(args);
   const op = args[0];
   const preStartUrl = draft.start_url ? '' : await readCurrentBrowserUrl(browserSession);
   const recCtx = {
@@ -1510,7 +1804,9 @@ async function prepareInteractiveAction(browserSession, args, draft, draftMeta) 
     }
   } else if (op === 'dialog') {
     const response = String(args[1] || '').toLowerCase();
-    if (!['accept', 'dismiss'].includes(response)) throw new Error('dialog 只接受 accept [提示文字] 或 dismiss');
+    if (!['accept', 'dismiss', 'status'].includes(response)) {
+      throw new RecordError('dialog 只接受 accept [提示文字] 或 dismiss', { code: 'validation_error' });
+    }
     if (response === 'accept' && args.length > 2) {
       const [livePrompt, recPrompt] = secretValue(recCtx, plainSecretRef(args.slice(2).join(' ')), false);
       execArgs = ['dialog', args[1], livePrompt];
@@ -1705,8 +2001,9 @@ async function pointInFrame(browserSession, mark, op) {
 }
 
 const FRAME_ACT_DONE = {
-  click: 'clicked', dblclick: 'clicked', hover: 'hovered', fill: 'filled', type: 'typed',
-  select: 'selected', check: 'checked', uncheck: 'unchecked', press: 'pressed', upload: 'uploaded',
+  click: 'clicked', dblclick: 'clicked', hover: 'hovered', focus: 'focused', scrollintoview: 'scrolled',
+  fill: 'filled', type: 'typed', select: 'selected', check: 'checked', uncheck: 'unchecked',
+  press: 'pressed', upload: 'uploaded',
 };
 
 /**
@@ -1729,7 +2026,8 @@ async function actInFrame(browserSession, prepared, op) {
     } else {
       const takesList = op === 'upload' || (op === 'select' && execArgs.length > 3);
       const value = takesList ? execArgs.slice(2) : (execArgs.length > 2 ? execArgs[2] : null);
-      await AttachedPage.open(browserSession, rec, (attached) => attached.act(locator, op, value), { useAsync: true });
+      const actOp = op === 'scrollintoview' ? 'scrollIntoViewIfNeeded' : op;
+      await AttachedPage.open(browserSession, rec, (attached) => attached.act(locator, actOp, value), { useAsync: true });
     }
   } catch (error) {
     if (error instanceof agent.AgentError) throw error;
@@ -3203,7 +3501,7 @@ function registerHttpHandlers(app, port) {
     let status = 400;
     const reqPath = request.url.path;
     const structuredRoute = reqPath.startsWith('/api/failure-context/') || reqPath.endsWith('/diagnostic-context') || reqPath.endsWith('/coverage/gaps');
-    if (structuredRoute && ['revision_conflict', 'idempotency_conflict', 'source_revision_conflict', 'cursor_expired'].includes(code)) {
+    if (code === 'idempotency_conflict' || (structuredRoute && ['revision_conflict', 'source_revision_conflict', 'cursor_expired'].includes(code))) {
       status = 409;
     } else if (structuredRoute && ['not_found', 'knowledge_not_found'].includes(code)) {
       status = 404;
@@ -3211,6 +3509,7 @@ function registerHttpHandlers(app, port) {
     request.state.error_code = code;
     request.state.error_msg = String(error.message || error).slice(0, 200);
     const payload = {
+      ...(reqPath === '/api/browser/raw' ? { ok: false } : {}),
       detail: String(error.message || error),
       error: String(error.message || error),
       code,
@@ -4704,6 +5003,7 @@ export function createApp(port = 8787, { startWorker = true, role = 'dev' } = {}
   if (role !== 'dev' && role !== 'center') throw new Error('仪表盘角色需要是 dev 或 center');
   dataStore.ensureInitialized();
   database.init();
+  ensureWorkflowRequestsTable();
   const worker = new jobs.Worker();
   const state = { demo_site: null };
 

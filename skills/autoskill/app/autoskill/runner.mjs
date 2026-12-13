@@ -870,7 +870,9 @@ export class Session {
   constructor(run, forceLogin = false) {
     this.run = run;
     this.pid = run.project_id;
-    this.manifest = structuredClone(executionInputs.load(run, { checkEngine: true }));
+    const loadedManifest = executionInputs.load(run, { checkEngine: true });
+    this.frozenManifest = loadedManifest;
+    this.manifest = structuredClone(loadedManifest);
     this.config = this.manifest.config;
     this.config._execution_runtime = Object.fromEntries(
       Object.entries(this.manifest.engine.runtime ?? {}).map(([k, v]) => [k, v ? v.path : null]),
@@ -1942,9 +1944,9 @@ function attachEnvironmentAndAccount(detail, manifest, caseContext) {
 }
 
 export function record(run, caseObj, outcome, prerequisite, startedAt, {
-  caseContext = null, workerStartedAt = null,
+  caseContext = null, workerStartedAt = null, manifest: cachedManifest = null,
 } = {}) {
-  const manifest = executionInputs.load(run);
+  const manifest = cachedManifest ?? executionInputs.load(run);
   if (executionInputs.contentHash(caseObj) !== manifest.case_hashes[caseObj.id]) {
     throw new Error('结果用例内容与实际冻结输入不一致');
   }
@@ -2056,13 +2058,15 @@ function readReceiptJsonSafe(file) {
   }
 }
 
-function recoverInterruptedTargets(conn, run) {
+function recoverInterruptedTargets(conn, run, cachedManifest = null) {
   if (run.family !== 'replay' || !run.input_manifest) return;
-  let manifest;
-  try {
-    manifest = executionInputs.load(run);
-  } catch {
-    return;
+  let manifest = cachedManifest;
+  if (!manifest) {
+    try {
+      manifest = executionInputs.load(run);
+    } catch {
+      return;
+    }
   }
   const existingIds = new Set(conn.prepare('SELECT case_id FROM results WHERE run_id=?').all(run.id).map((r) => r.case_id));
   const missing = new Set(manifest.selected.filter((id) => !existingIds.has(id)));
@@ -2255,6 +2259,7 @@ async function finalizePendingPostconditions(run, plan, pending, outcomes, sessi
     record(run, caseObj, outcomes.get(caseId), prerequisite, startedAt, {
       caseContext: session.caseContexts.get(caseId) ?? null,
       workerStartedAt,
+      manifest: session.frozenManifest ?? session.manifest,
     });
     logCaseOutcome(run, caseObj, outcomes.get(caseId), prerequisite, workerStartedAt);
   }
@@ -2297,6 +2302,7 @@ async function executeSinglePlannedCase({ run, caseId, prerequisite, isChosen, s
     record(run, caseObj, outcome, prerequisite, startedAt, {
       caseContext: session.caseContexts.get(caseId) ?? null,
       workerStartedAt,
+      manifest: session.frozenManifest ?? session.manifest,
     });
     logCaseOutcome(run, caseObj, outcome, prerequisite, workerStartedAt);
   }
@@ -2409,7 +2415,7 @@ async function executeClaimed(run, { taskStateMod = null } = {}) {
   }
   if (reason) {
     database.withConnection((conn) => {
-      recoverInterruptedTargets(conn, run);
+      recoverInterruptedTargets(conn, run, session?.frozenManifest ?? null);
       const row = conn.prepare('SELECT done, failed FROM runs WHERE id=?').get(runId);
       if (row) {
         counts.done = row.done;

@@ -7,8 +7,21 @@ import {
   toBrowserLoopbackUrl,
 } from '../browser-config.mjs';
 
+const BARE_REF_RE = /^(?:f\d+)?e\d+$/i;
+const AT_REF_RE = /^@(?:f\d+)?e\d+$/i;
+
 function locator(page, token) {
-  if (/^@?(?:f\d+)?e\d+$/.test(token)) return page.locator('aria-ref=' + token.replace(/^@/, ''));
+  if (typeof token !== 'string' || !token.trim()) {
+    throw Object.assign(new Error('目标选择器不能为空'), { code: 'validation_error' });
+  }
+  const trimmed = token.trim();
+  if (BARE_REF_RE.test(trimmed)) {
+    throw Object.assign(
+      new Error(`元素引用不能省略 @ 前缀：请将 "${trimmed}" 改为 "@${trimmed}"`),
+      { code: 'validation_error' },
+    );
+  }
+  if (AT_REF_RE.test(trimmed)) return page.locator('aria-ref=' + trimmed.slice(1));
   if (token.startsWith('testid=')) return page.getByTestId(token.slice(7));
   if (token.startsWith('label=')) return page.getByLabel(token.slice(6));
   if (token.startsWith('placeholder=')) return page.getByPlaceholder(token.slice(12));
@@ -239,13 +252,14 @@ export async function perform(state, { args, stdinText }) {
     return ['up', 'down'].includes(a) ? page.mouse.wheel(0, delta) : page.mouse.wheel(delta, 0);
   }
   if (op === 'press') return b ? locator(page, a).press(b) : page.keyboard.press(a);
-  const node = locator(page, a || 'body');
-  if (['click', 'dblclick', 'hover', 'check', 'uncheck', 'focus'].includes(op)) return node[op]();
-  if (op === 'scrollintoview') return node.scrollIntoViewIfNeeded();
-  if (op === 'fill') return node.fill(b);
-  if (op === 'type') return node.pressSequentially(b);
-  if (op === 'select') return { values: await node.selectOption(args.slice(2)) };
-  if (op === 'upload') return node.setInputFiles(args.slice(2));
-  if (op === 'drag') return node.dragTo(locator(page, b));
+  if (['click', 'dblclick', 'hover', 'check', 'uncheck', 'focus'].includes(op)) {
+    return locator(page, a)[op]();
+  }
+  if (op === 'scrollintoview') return locator(page, a).scrollIntoViewIfNeeded();
+  if (op === 'fill') return locator(page, a).fill(b);
+  if (op === 'type') return locator(page, a).pressSequentially(b);
+  if (op === 'select') return { values: await locator(page, a).selectOption(args.slice(2)) };
+  if (op === 'upload') return locator(page, a).setInputFiles(args.slice(2));
+  if (op === 'drag') return locator(page, a).dragTo(locator(page, b));
   throw new Error('不支持的浏览器命令：' + op);
 }

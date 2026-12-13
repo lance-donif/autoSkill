@@ -20,6 +20,8 @@ import {
   resultIdentity,
   TASK_OPERATIONS,
   taskRoute,
+  validateBrowserCommandArgs,
+  workflowReceiptScope,
 } from './host-operations.mjs';
 import { emitRuntimeLog } from './runtime-log.mjs';
 
@@ -798,10 +800,65 @@ export class HostService {
     }).catch(() => null);
   }
 
+  async probeRemoteReceiptWithoutJournal(id, agentId, scopeKey, requestId, signal) {
+    if (!this.spec?.origin) return null;
+    const cached = this.browserContext.get(scopeKey) || null;
+    const identity = applyCachedIdentity(identityOf(id, null), cached, agentId);
+    const reqOpts = {
+      signal,
+      identity,
+      agentId,
+      bindingToken: cached?.bindingToken || identity.binding_id,
+      projectId: identity.project_id,
+      timeoutMs: 5000,
+    };
+    const wfQuery = {
+      host: 'dsh',
+      host_session_id: id,
+      kind: 'workflow',
+      key: requestId,
+      scope: workflowReceiptScope(identity),
+    };
+    const wf = await this.request(queryPath('/api/host/requests', wfQuery), reqOpts).catch(() => null);
+    if (wf?.state === 'completed') {
+      return envelope('operation', requestId, identity, wf.response);
+    }
+    if (wf?.state === 'pending') {
+      return envelope('operation', requestId, identity, null, 'unknown');
+    }
+    const bindQuery = { host: 'dsh', host_session_id: id, kind: 'binding', key: requestId };
+    const bind = await this.request(queryPath('/api/host/requests', bindQuery), reqOpts).catch(() => null);
+    if (bind?.state === 'completed') {
+      return envelope('binding.put', requestId, identity, bind.response);
+    }
+    const execPath = queryPath('/api/execution-requests', {
+      scope: JSON.stringify(['dsh', id]),
+      idempotency_key: requestId,
+    });
+    const execData = await this.request(execPath, reqOpts).catch(() => null);
+    if (execData?.run_id) {
+      return envelope('run.start', requestId, identity, execData);
+    }
+    return null;
+  }
+
   async operation(agent, requestId, signal) {
     const { hostSessionId: id, agentId, scopeKey } = resolveScope(agent);
     const saved = await this.journal.get(scopeKey, requestId);
     if (!saved) {
+      const remoteRecovered = await this.probeRemoteReceiptWithoutJournal(
+        id,
+        agentId,
+        scopeKey,
+        requestId,
+        signal,
+      );
+      if (remoteRecovered) {
+        if (remoteRecovered.request_state === 'completed') {
+          await this.clearUnknownWriteCheckpoint(scopeKey, agentId, remoteRecovered.identity, requestId);
+        }
+        return remoteRecovered;
+      }
       return failed(
         'operation',
         requestId,
@@ -857,14 +914,14 @@ export class HostService {
       if (saved.operation === 'run.start') {
         const data = await this.request(
           queryPath('/api/execution-requests', {
-            scope: JSON.stringify(['dsh', saved.identity.host_session_id]),
+            scope: JSON.stringify(['dsh', identity.host_session_id]),
             idempotency_key: saved.request_id,
           }),
           reqOpts,
         );
         return { data, confirmedMissing: false };
       }
-      const query = receiptQuery(saved);
+      const query = receiptQuery({ ...saved, identity });
       if (!query) return { data: null, confirmedMissing: false };
       const receipt = await this.request(queryPath('/api/host/requests', query), reqOpts);
       if (receipt.state === 'completed') return { data: receipt.response, confirmedMissing: false };
@@ -987,7 +1044,7 @@ export class HostService {
     return false;
   }
 
-  async assertBrowserPreSendGate(agentOrScopeKey, body, projectId, args, signal) {
+  async assertBrowserPreSendGate(agentOrScopeKey, body, projectId, signal) {
     const op = String(body.args[0] || '').trim().toLowerCase();
     if (!op) return;
     const { hostSessionId: id, agentId, scopeKey } = resolveScope(agentOrScopeKey);
@@ -1004,8 +1061,6 @@ export class HostService {
         hostSessionId: id,
         agentId,
         agent_id: agentId,
-        mode: args.mode || '',
-        isLogin: Boolean(args.as_login || args.is_login),
         ...(cachedFrozenHash ? { designHash: cachedFrozenHash } : {}),
         root: this.workspace,
       });
@@ -1023,15 +1078,9 @@ export class HostService {
   async browser(agent, args, signal) {
     object(args);
     const { hostSessionId: id, agentId, scopeKey } = resolveScope(agent);
-    if (
-      !Array.isArray(args.args)
-      || !args.args.length
-      || !args.args.every((item) => typeof item === 'string')
-    ) {
-      throw problem('validation_error', 'args 需要是非空字符串数组');
-    }
+    validateBrowserCommandArgs(args.args);
     const { body, projectId, timeoutMs } = this.buildBrowserRequest(agent, args);
-    await this.assertBrowserPreSendGate(agent, body, projectId, args, signal);
+    await this.assertBrowserPreSendGate(agent, body, projectId, signal);
 
     const cached = this.browserContext.get(scopeKey) || {};
     const identity = applyCachedIdentity(identityOf(id, null), cached, agentId, projectId);

@@ -1,6 +1,6 @@
 import { validateRoutes } from './flow.mjs';
 // Declarative case submission and safe self-update engine backed by cold replay.
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -8,6 +8,7 @@ import * as builder from './builder.mjs';
 import * as candidatePublication from './candidate-publication.mjs';
 import * as caseDocument from './case-document.mjs';
 import { crudProfile } from './control-playbooks.mjs';
+import { resolve as resolveDataRef } from './data-refs.mjs';
 import * as database from './database.mjs';
 import { isFile, isRecord, stableJson } from './files.mjs';
 import { withProjectLock } from './locking.mjs';
@@ -1236,49 +1237,339 @@ export async function awaitCandidateRuns(runIds, waitSeconds, {
   return { runs: runsOut, publication, diagnostics: buildWaitDiagnostics(runsOut), timed_out: timedOut };
 }
 
+async function settleFinishedTaskBatches(initialTask, candidateId, root) {
+  let currentTask = initialTask;
+  for (const batch of currentTask.batches ?? []) {
+    if (batch?.publication?.complete || !Array.isArray(batch?.run_ids) || !batch.run_ids.length) continue;
+    const rows = batch.run_ids.map((rid) => database.one('SELECT * FROM runs WHERE id = ?', [rid], root));
+    if (rows.every((r) => Boolean(r) && database.FINISHED.includes(r.status))) {
+      for (const r of rows) await candidatePublication.completeRun(r, { root });
+      currentTask = candidatePublication.read(candidateId, root);
+    }
+  }
+  return currentTask;
+}
+
+function collectExistingPublishedState(existingTask, projectId, root) {
+  const existingCases = Array.isArray(existingTask.cases) ? existingTask.cases : [];
+  const existingIdsList = existingCases.map((c) => c.id).filter(Boolean);
+  const publishedSet = new Set();
+  if (existingTask.status === 'published') {
+    for (const id of existingIdsList) publishedSet.add(id);
+  }
+  for (const batch of existingTask.batches ?? []) {
+    for (const pid of batch?.publication?.published_ids ?? []) {
+      if (pid) publishedSet.add(pid);
+    }
+  }
+  if (existingCases.length > 0 && publishedSet.size < existingIdsList.length) {
+    const activeById = new Map(projects.cases(projectId, { root }).map((c) => [c.id, c]));
+    for (const c of existingCases) {
+      const active = activeById.get(c.id);
+      if (active && stableJson(active) === stableJson(c)) publishedSet.add(c.id);
+    }
+  }
+  const lastBatch = Array.isArray(existingTask.batches) && existingTask.batches.length
+    ? existingTask.batches.at(-1)
+    : null;
+  const lastRunIds = Array.isArray(lastBatch?.run_ids) ? [...lastBatch.run_ids] : [];
+  const lastPub = lastBatch?.publication ?? null;
+  const allCasesPublished = existingIdsList.length > 0 && existingIdsList.every((id) => publishedSet.has(id));
+  const settledWithPublished = publishedSet.size > 0 && (!lastPub || lastPub.complete !== false);
+  const isPublished = existingTask.status === 'published' || allCasesPublished || settledWithPublished;
+  const publishedList = existingTask.status === 'published' && !publishedSet.size
+    ? existingIdsList
+    : existingIdsList.filter((id) => publishedSet.has(id));
+  return { existingCases, existingIdsList, publishedList, lastBatch, lastRunIds, lastPub, isPublished };
+}
+
+function resolveExistingCaseAction(existingTask, caseObj, isBatch) {
+  if (!isBatch && existingTask.source?.action) return existingTask.source.action;
+  return (caseObj?.revision ?? 1) > 1 ? 'update' : 'create';
+}
+
+function extractExistingCasePlanMeta(caseObj, isBatch, fallbackPlanCase, runnerMod, root) {
+  const docSource = isRecord(caseObj?.extensions?.test_case_document?.source)
+    ? caseObj.extensions.test_case_document.source
+    : null;
+  if (docSource?.kind === 'case_plan') {
+    const planId = docSource.case_id ?? null;
+    let folderPath = null;
+    if (docSource.file) {
+      try {
+        const resolved = runnerMod?.planFolder
+          ? runnerMod.planFolder(docSource.file)
+          : resolveDataRef(docSource.file, root);
+        folderPath = String(resolved).toLowerCase().endsWith('.xlsx') ? dirname(resolved) : resolved;
+      } catch { /* Keep null folderPath when external plan ref is unmapped. */ }
+    }
+    return { planId, folderPath };
+  }
+  return { planId: !isBatch ? fallbackPlanCase : null, folderPath: null };
+}
+
+function buildIdempotentTaskReceipt(existingTask, {
+  isBatch, status, deferredVerify = null, publishedIds = [], existingIdsList = [], unpublished = {}, runIds = [],
+}) {
+  const tail = {
+    run_id: runIds[0] ?? null,
+    run_ids: [...runIds],
+    status,
+    ...(deferredVerify !== null ? { deferred_verify: deferredVerify } : {}),
+    published_ids: [...publishedIds],
+    resolved_case_ids: existingIdsList,
+    unpublished: { ...unpublished },
+    idempotent: true,
+  };
+  if (isBatch) {
+    return {
+      candidate_id: existingTask.id,
+      case_ids: (existingTask.cases || []).map((c) => c.id),
+      cases: (existingTask.cases || []).map((c) => {
+        const docSource = isRecord(c.extensions?.test_case_document?.source)
+          ? c.extensions.test_case_document.source
+          : null;
+        return {
+          case_id: c.id,
+          action: status === 'staged' ? 'create' : resolveExistingCaseAction(existingTask, c, true),
+          revision: c.revision,
+          plan: status === 'staged' ? null : (docSource?.kind === 'case_plan' ? (docSource.case_id ?? null) : null),
+        };
+      }),
+      ...tail,
+    };
+  }
+  return {
+    candidate_id: existingTask.id,
+    case_id: existingIdsList[0] ?? existingTask.cases?.[0]?.id ?? null,
+    action: existingTask.source?.action ?? resolveExistingCaseAction(existingTask, existingTask.cases?.[0], false),
+    revision: existingTask.cases?.[0]?.revision ?? 1,
+    ...tail,
+  };
+}
+
+function buildEntriesFromExistingTask(existingTask, { isBatch, planCase, runnerMod, root }) {
+  const entries = [];
+  const planFolders = [];
+  for (const c of existingTask.cases ?? []) {
+    const { planId, folderPath } = extractExistingCasePlanMeta(c, isBatch, planCase, runnerMod, root);
+    if (folderPath && !planFolders.includes(folderPath)) planFolders.push(folderPath);
+    entries.push({
+      case: c,
+      action: resolveExistingCaseAction(existingTask, c, isBatch),
+      auto_allocated: false,
+      explicit_design_case: Boolean(planId),
+      plan_case: planId,
+      plan_folder_path: folderPath,
+      design_note: null,
+    });
+  }
+  return { entries, planFolders };
+}
+
+function findInFlightQueuedState(existingTask, root) {
+  const lastBatch = Array.isArray(existingTask.batches) && existingTask.batches.length
+    ? existingTask.batches.at(-1)
+    : null;
+  const runIds = Array.isArray(lastBatch?.run_ids) ? lastBatch.run_ids : [];
+  if (!runIds.length) return null;
+  const inFlight = runIds.some((rid) => (
+    ['Queued', 'Running'].includes(database.one('SELECT status FROM runs WHERE id = ?', [rid], root)?.status)
+  ));
+  if (!inFlight) return null;
+  return {
+    candidate_id: existingTask.id,
+    batch_id: lastBatch.id,
+    run_id: runIds[0] ?? null,
+    run_ids: [...runIds],
+    publication: lastBatch.publication ?? {},
+    worker_status: 'running',
+  };
+}
+
+async function verifyAndPublish(projectId, task, entries, planFolders, preflightWarnings, {
+  isBatch, headed, waitSeconds, allowInProcessFallback, reusedExistingTask = false,
+  existingQueued = null, runner, jobs, planMod, cliMod, started, root,
+}) {
+  const firstEntry = entries[0];
+  const resolvedCaseIds = entries.map((e) => e.case.id);
+  let singlePlanReceipt = null;
+  for (const entry of entries) {
+    if (entry.plan_case && entry.plan_folder_path) {
+      const plan = planMod ?? await import('./plan.mjs');
+      const bound = plan.bindExecution(entry.plan_case, projectId, entry.case, null, {
+        folder: entry.plan_folder_path, candidateId: task.id, sync: false,
+      });
+      if (!isBatch) singlePlanReceipt = bound;
+      if (!planFolders.includes(entry.plan_folder_path)) planFolders.push(entry.plan_folder_path);
+    } else if (!isBatch && entry.plan_case && entry.design_note) {
+      singlePlanReceipt = { case: entry.plan_case, error: entry.design_note };
+    }
+  }
+
+  const queued = existingQueued ?? await candidatePublication.queue(task.id, {
+    headed: headed === null ? false : headed,
+    planCase: !isBatch && firstEntry?.plan_folder_path ? firstEntry.plan_case : null,
+    planPath: isBatch ? (planFolders[0] ?? null) : (firstEntry?.plan_folder_path ?? null),
+    runner, jobs, planMod, root,
+  });
+  if (planFolders.length && !queued.run_ids?.length) {
+    const plan = planMod ?? await import('./plan.mjs');
+    if (isBatch) for (const folder of planFolders) plan.sync({ quiet: true, folder });
+    else if (singlePlanReceipt) singlePlanReceipt.sync = plan.sync({ quiet: true, folder: planFolders[0] });
+  }
+
+  let [pub, runsOut, diagnostics, timedOut] = [queued.publication ?? {}, null, [], false];
+  if (waitSeconds !== null && waitSeconds !== undefined && Number(waitSeconds) > 0 && queued.run_ids?.length) {
+    const awaited = await awaitCandidateRuns(queued.run_ids, waitSeconds, {
+      workerStatus: queued.worker_status ?? 'running', allowInProcessFallback, runner, cliMod, root,
+    });
+    [runsOut, diagnostics, timedOut] = [awaited.runs, awaited.diagnostics, awaited.timed_out];
+    if (awaited.publication) pub = awaited.publication;
+  }
+
+  const commonTail = {
+    run_id: queued.run_id ?? null,
+    run_ids: [...(queued.run_ids ?? [])],
+    status: pub.status ?? 'pending',
+    published_ids: [...(pub.published_ids ?? [])],
+    resolved_case_ids: resolvedCaseIds,
+    unpublished: { ...(pub.unpublished ?? {}) },
+    ...(reusedExistingTask ? { idempotent: true } : {}),
+  };
+  const receipt = isBatch
+    ? {
+        candidate_id: task.id, case_ids: entries.map((e) => e.case.id),
+        cases: entries.map((e) => ({
+          case_id: e.case.id, action: e.action, revision: e.case.revision, plan: e.plan_case,
+          ...(e.design_note ? { plan_error: e.design_note } : {}),
+        })),
+        ...commonTail,
+      }
+    : {
+        candidate_id: task.id,
+        case_id: firstEntry?.case.id ?? null,
+        action: firstEntry?.action ?? 'create',
+        revision: firstEntry?.case.revision ?? 1,
+        ...commonTail,
+      };
+
+  if (!isBatch && singlePlanReceipt !== null) receipt.plan = singlePlanReceipt;
+  if (runsOut !== null) {
+    receipt.runs = runsOut;
+    if (diagnostics.length) receipt.diagnostics = diagnostics;
+  }
+  if (preflightWarnings.length) receipt.warnings = preflightWarnings;
+  if (timedOut) receipt.timed_out = true;
+  const planProgress = await readPlanProgressSafe(projectId, {
+    folder: planFolders[0] ?? firstEntry?.plan_folder_path ?? null,
+    sync: runsOut !== null && !timedOut,
+    planMod,
+    root,
+  });
+  if (planProgress) receipt.plan_progress = planProgress;
+
+  logInfo('task', isBatch ? 'case.submit_batch' : 'case.submit', {
+    project_id: projectId, ms: elapsedMs(started), status: receipt.status,
+    meta: isBatch
+      ? { case_ids: receipt.case_ids, count: entries.length, run_ids: receipt.run_ids }
+      : { case_id: receipt.case_id, action: receipt.action, run_ids: receipt.run_ids },
+  });
+  return receipt;
+}
+
 async function submitKernel(projectId, items, {
   isBatch = false, planCase = null, updateCaseId = null, updateExpected = false,
   headed = null, waitSeconds = null, allowInProcessFallback = false, deferVerify = false,
-  idempotencyKey = null, submissionId: explicitSubmissionId = null,
+  idempotencyKey = null, idempotency_key: snakeIdempotencyKey = null,
+  submissionId: explicitSubmissionId = null, submission_id: snakeSubmissionId = null,
   runner = null, jobs = null, planMod = null, planExecMod = null, cliMod = null, root = workspace(),
 } = {}) {
   const started = performance.now();
   if (isBatch && (!Array.isArray(items) || !items.length)) throw new Error('批量用例输入必须是非空 JSON 数组');
-  const rawSubId = String(explicitSubmissionId ?? idempotencyKey ?? items[0]?.submission_id ?? '').trim();
+  const rawSubId = String(
+    explicitSubmissionId
+      ?? snakeSubmissionId
+      ?? idempotencyKey
+      ?? snakeIdempotencyKey
+      ?? items[0]?.submission_id
+      ?? items[0]?.idempotency_key
+      ?? '',
+  ).trim();
   const idempotentCandidateId = rawSubId
     ? candidatePublication.identity(projectId, { kind: 'idempotent_submission', submission_id: rawSubId })
     : null;
-  if (idempotentCandidateId && deferVerify) {
+  const TRANSPORT_ENVELOPE_KEYS = new Set([
+    'project_id', 'binding_id', 'binding_token', 'host_session_id', 'task_session_id',
+    'browser_session', 'from_browser_draft', 'idempotency_key', 'submission_id',
+    'wait', 'wait_seconds', 'defer_verify', 'headed', 'allow_in_process_fallback',
+  ]);
+  const stripEnvelope = (entry) => (
+    isRecord(entry)
+      ? Object.fromEntries(Object.entries(entry).filter(([k]) => !TRANSPORT_ENVELOPE_KEYS.has(k)))
+      : entry
+  );
+  const inputPayloadHash = rawSubId
+    ? createHash('sha256').update(stableJson(items.map(stripEnvelope))).digest('hex')
+    : null;
+  let supersededExisting = false;
+  if (idempotentCandidateId) {
+    let existingTask = null;
+    let resolvedCandidateId = idempotentCandidateId;
     try {
-      const existingTask = candidatePublication.read(idempotentCandidateId, root);
-      if (existingTask && existingTask.project_id === projectId && !existingTask.superseded_by) {
-        const existingIdsList = (existingTask.cases || []).map((c) => c.id).filter(Boolean);
-        const tail = {
-          run_id: null,
-          run_ids: [],
-          status: 'staged',
-          deferred_verify: true,
-          published_ids: [],
-          resolved_case_ids: existingIdsList,
-          unpublished: {},
-          idempotent: true,
-        };
-        return isBatch
-          ? {
-              candidate_id: existingTask.id,
-              case_ids: (existingTask.cases || []).map((c) => c.id),
-              cases: (existingTask.cases || []).map((c) => ({ case_id: c.id, action: 'create', revision: c.revision, plan: null })),
-              ...tail,
-            }
-          : {
-              candidate_id: existingTask.id,
-              case_id: existingTask.cases?.[0]?.id ?? null,
-              action: existingTask.source?.action ?? 'create',
-              revision: existingTask.cases?.[0]?.revision ?? 1,
-              ...tail,
-            };
-      }
+      existingTask = candidatePublication.read(idempotentCandidateId, root);
     } catch { /* No existing idempotent candidate yet; proceed with submission. */ }
+    const visitedIds = new Set([idempotentCandidateId]);
+    while (
+      existingTask?.superseded_by
+      && existingTask.superseded_by !== 'discarded'
+      && !visitedIds.has(existingTask.superseded_by)
+    ) {
+      visitedIds.add(existingTask.superseded_by);
+      try {
+        resolvedCandidateId = existingTask.superseded_by;
+        existingTask = candidatePublication.read(resolvedCandidateId, root);
+      } catch {
+        break;
+      }
+    }
+    if (existingTask?.superseded_by) {
+      supersededExisting = true;
+    } else if (existingTask && existingTask.project_id === projectId) {
+      if (existingTask.source?.payload_hash && existingTask.source.payload_hash !== inputPayloadHash) {
+        throw Object.assign(new Error('同一 idempotency_key 已绑定不同提交内容'), { code: 'idempotency_conflict' });
+      }
+      existingTask = await settleFinishedTaskBatches(existingTask, resolvedCandidateId, root);
+      const state = collectExistingPublishedState(existingTask, projectId, root);
+      if (state.isPublished) {
+        return buildIdempotentTaskReceipt(existingTask, {
+          isBatch,
+          status: 'published',
+          publishedIds: state.publishedList,
+          existingIdsList: state.existingIdsList,
+          unpublished: state.lastPub?.unpublished ?? {},
+          runIds: state.lastRunIds,
+        });
+      }
+      if (deferVerify) {
+        return buildIdempotentTaskReceipt(existingTask, {
+          isBatch,
+          status: 'staged',
+          deferredVerify: true,
+          publishedIds: [],
+          existingIdsList: state.existingIdsList,
+        });
+      }
+      const { entries: reusedEntries, planFolders: reusedFolders } = buildEntriesFromExistingTask(existingTask, {
+        isBatch, planCase, runnerMod: runner, root,
+      });
+      const existingQueued = findInFlightQueuedState(existingTask, root);
+      return verifyAndPublish(projectId, existingTask, reusedEntries, reusedFolders, [], {
+        isBatch, headed, waitSeconds, allowInProcessFallback,
+        reusedExistingTask: true, existingQueued,
+        runner, jobs, planMod, cliMod, started, root,
+      });
+    }
   }
   let loadedPlan = null;
   const ensureLoadedPlan = async () => {
@@ -1333,7 +1624,18 @@ async function submitKernel(projectId, items, {
 
   const preflightWarnings = inspectUiCases(projectId, builtCases, { root });
   let task;
+  let racedExistingTask = null;
   withProjectLock(projectId, () => {
+    if (idempotentCandidateId && !supersededExisting) {
+      try {
+        const concurrent = candidatePublication.read(idempotentCandidateId, root);
+        if (concurrent && concurrent.project_id === projectId && !concurrent.superseded_by) {
+          racedExistingTask = concurrent;
+          task = concurrent;
+          return;
+        }
+      } catch { /* Proceed to stage under project lock. */ }
+    }
     const existingIds = new Set([
       ...projects.cases(projectId, { activeOnly: false, root }).map((item) => item.id),
       ...candidatePublication.projectCandidateCases(projectId, root).map((item) => item.id),
@@ -1352,18 +1654,60 @@ async function submitKernel(projectId, items, {
       }
     }
     for (const c of builtCases) ensureRequirementRecords(projectId, c, root);
-    const submissionId = rawSubId || randomUUID().replaceAll('-', '');
+    const submissionId = (rawSubId && !supersededExisting) ? rawSubId : randomUUID().replaceAll('-', '');
     const source = isBatch
-      ? { kind: 'case_submit_batch', case_ids: builtCases.map((c) => c.id), submission_id: submissionId }
+      ? {
+          kind: 'case_submit_batch',
+          case_ids: builtCases.map((c) => c.id),
+          submission_id: submissionId,
+          ...(inputPayloadHash ? { payload_hash: inputPayloadHash } : {}),
+        }
       : {
           kind: 'case_submit', action: entries[0].action, case_id: builtCases[0].id, submission_id: submissionId,
+          ...(inputPayloadHash ? { payload_hash: inputPayloadHash } : {}),
           ...(items[0].update_reason ? { update_reason: String(items[0].update_reason).trim() } : {}),
         };
     task = candidatePublication.stage(projectId, builtCases, candidateAuth, source, {
-      ...(idempotentCandidateId ? { candidateId: idempotentCandidateId } : {}),
+      ...(idempotentCandidateId && !supersededExisting ? { candidateId: idempotentCandidateId } : {}),
       root,
     });
+    if (idempotentCandidateId && supersededExisting) {
+      candidatePublication.linkSuperseded(idempotentCandidateId, task.id, { root });
+    }
   }, root);
+
+  if (racedExistingTask) {
+    const settledRace = await settleFinishedTaskBatches(racedExistingTask, idempotentCandidateId, root);
+    const raceState = collectExistingPublishedState(settledRace, projectId, root);
+    if (raceState.isPublished) {
+      return buildIdempotentTaskReceipt(settledRace, {
+        isBatch,
+        status: 'published',
+        publishedIds: raceState.publishedList,
+        existingIdsList: raceState.existingIdsList,
+        unpublished: raceState.lastPub?.unpublished ?? {},
+        runIds: raceState.lastRunIds,
+      });
+    }
+    if (deferVerify) {
+      return buildIdempotentTaskReceipt(settledRace, {
+        isBatch,
+        status: 'staged',
+        deferredVerify: true,
+        publishedIds: [],
+        existingIdsList: raceState.existingIdsList,
+      });
+    }
+    const { entries: raceEntries, planFolders: raceFolders } = buildEntriesFromExistingTask(settledRace, {
+      isBatch, planCase, runnerMod: runner, root,
+    });
+    const existingQueued = findInFlightQueuedState(settledRace, root);
+    return verifyAndPublish(projectId, settledRace, raceEntries, raceFolders, [], {
+      isBatch, headed, waitSeconds, allowInProcessFallback,
+      reusedExistingTask: true, existingQueued,
+      runner, jobs, planMod, cliMod, started, root,
+    });
+  }
 
   const firstEntry = entries[0];
   const resolvedCaseIds = entries.map((e) => e.case.id);
@@ -1396,75 +1740,10 @@ async function submitKernel(projectId, items, {
     return stagedReceipt;
   }
 
-  let singlePlanReceipt = null;
-  for (const entry of entries) {
-    if (entry.plan_case && entry.plan_folder_path) {
-      const plan = planMod ?? await import('./plan.mjs');
-      const bound = plan.bindExecution(entry.plan_case, projectId, entry.case, null, { folder: entry.plan_folder_path, candidateId: task.id, sync: false });
-      if (!isBatch) singlePlanReceipt = bound;
-      if (!planFolders.includes(entry.plan_folder_path)) planFolders.push(entry.plan_folder_path);
-    } else if (!isBatch && entry.plan_case && entry.design_note) {
-      singlePlanReceipt = { case: entry.plan_case, error: entry.design_note };
-    }
-  }
-
-  const queued = await candidatePublication.queue(task.id, {
-    headed: headed === null ? false : headed,
-    planCase: !isBatch && firstEntry.plan_folder_path ? firstEntry.plan_case : null,
-    planPath: isBatch ? (planFolders[0] ?? null) : firstEntry.plan_folder_path,
-    runner, jobs, planMod, root,
+  return verifyAndPublish(projectId, task, entries, planFolders, preflightWarnings, {
+    isBatch, headed, waitSeconds, allowInProcessFallback,
+    runner, jobs, planMod, cliMod, started, root,
   });
-  if (planFolders.length && !queued.run_ids?.length) {
-    const plan = planMod ?? await import('./plan.mjs');
-    if (isBatch) for (const folder of planFolders) plan.sync({ quiet: true, folder });
-    else if (singlePlanReceipt) singlePlanReceipt.sync = plan.sync({ quiet: true, folder: planFolders[0] });
-  }
-
-  let [pub, runsOut, diagnostics, timedOut] = [queued.publication ?? {}, null, [], false];
-  if (waitSeconds !== null && waitSeconds !== undefined && Number(waitSeconds) > 0 && queued.run_ids?.length) {
-    const awaited = await awaitCandidateRuns(queued.run_ids, waitSeconds, {
-      workerStatus: queued.worker_status ?? 'running', allowInProcessFallback, runner, cliMod, root,
-    });
-    [runsOut, diagnostics, timedOut] = [awaited.runs, awaited.diagnostics, awaited.timed_out];
-    if (awaited.publication) pub = awaited.publication;
-  }
-
-  const commonTail = {
-    run_id: queued.run_id ?? null,
-    run_ids: [...(queued.run_ids ?? [])],
-    status: pub.status ?? 'pending',
-    published_ids: [...(pub.published_ids ?? [])],
-    resolved_case_ids: resolvedCaseIds,
-    unpublished: { ...(pub.unpublished ?? {}) },
-  };
-  const receipt = isBatch
-    ? {
-        candidate_id: task.id, case_ids: entries.map((e) => e.case.id),
-        cases: entries.map((e) => ({
-          case_id: e.case.id, action: e.action, revision: e.case.revision, plan: e.plan_case,
-          ...(e.design_note ? { plan_error: e.design_note } : {}),
-        })),
-        ...commonTail,
-      }
-    : { candidate_id: task.id, case_id: firstEntry.case.id, action: firstEntry.action, revision: firstEntry.case.revision, ...commonTail };
-
-  if (!isBatch && singlePlanReceipt !== null) receipt.plan = singlePlanReceipt;
-  if (runsOut !== null) {
-    receipt.runs = runsOut;
-    if (diagnostics.length) receipt.diagnostics = diagnostics;
-  }
-  if (preflightWarnings.length) receipt.warnings = preflightWarnings;
-  if (timedOut) receipt.timed_out = true;
-  const planProgress = await readPlanProgressSafe(projectId, { folder: planFolders[0] ?? firstEntry.plan_folder_path ?? null, sync: runsOut !== null && !timedOut, planMod, root });
-  if (planProgress) receipt.plan_progress = planProgress;
-
-  logInfo('task', isBatch ? 'case.submit_batch' : 'case.submit', {
-    project_id: projectId, ms: elapsedMs(started), status: receipt.status,
-    meta: isBatch
-      ? { case_ids: receipt.case_ids, count: entries.length, run_ids: receipt.run_ids }
-      : { case_id: firstEntry.case.id, action: receipt.action, run_ids: receipt.run_ids },
-  });
-  return receipt;
 }
 
 /** The result a verification left for one case, or null when no run got as far as that case. */

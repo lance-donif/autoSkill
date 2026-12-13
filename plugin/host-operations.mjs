@@ -1,6 +1,82 @@
 // Map host gestures to existing application services; business state lives in the Node.js 24 backend.
 export const READ_RESOURCES = ['context', 'run', 'report', 'operation'];
 
+export const ALLOWED_BROWSER_COMMANDS = Object.freeze([
+  'open',
+  'navigate',
+  'goto',
+  'reload',
+  'back',
+  'forward',
+  'snapshot',
+  'discover',
+  'click',
+  'dblclick',
+  'hover',
+  'focus',
+  'fill',
+  'type',
+  'select',
+  'check',
+  'uncheck',
+  'press',
+  'upload',
+  'drag',
+  'wait',
+  'assert',
+  'dialog',
+  'captcha',
+  'auth-transfer',
+  'tab',
+  'scroll',
+  'scrollintoview',
+  'mouse',
+  'get',
+  'is',
+  'set',
+  'screenshot',
+  'eval',
+  'draft',
+  'restart',
+  'auto',
+  'close',
+]);
+
+const ALLOWED_BROWSER_COMMAND_SET = new Set(ALLOWED_BROWSER_COMMANDS);
+const DENIED_BROWSER_COMMAND_SET = new Set([
+  'install',
+  'upgrade',
+  'update',
+  'doctor',
+  'skills',
+  'connect',
+  'dashboard',
+  'auth',
+  'state',
+  'cookies',
+  'storage',
+  'network',
+  'record',
+  'flow',
+  'mcp',
+  'chat',
+  'batch',
+  'pdf',
+  'har',
+  'download',
+]);
+const BARE_ELEMENT_REF_RE = /^(?:f\d+)?e\d+$/i;
+const FIXED_TWO_ARG_BROWSER_OPS = new Set([
+  'click',
+  'dblclick',
+  'hover',
+  'focus',
+  'uncheck',
+  'scrollintoview',
+]);
+const FIXED_THREE_ARG_BROWSER_OPS = new Set(['fill', 'type']);
+const MULTI_ARG_TARGETED_BROWSER_OPS = new Set(['select', 'upload']);
+
 export const COVERAGE_GET_ROUTES = Object.freeze({
   'inventory.next': '/inventory/next',
   'coverage.status': '/coverage/matrix',
@@ -64,6 +140,129 @@ export function identifier(value, label) {
 
 export function target(query, binding, field) {
   return identifier(query[field] ?? binding?.[field], field);
+}
+
+function assertNonEmptyTarget(op, rawTarget) {
+  const trimmed = typeof rawTarget === 'string' ? rawTarget.trim() : '';
+  if (!trimmed) {
+    throw problem('validation_error', `${op} 命令的目标不能为空；请传入快照中的 @编号 或选择器`);
+  }
+  if (BARE_ELEMENT_REF_RE.test(trimmed)) {
+    throw problem('validation_error', `元素引用不能省略 @ 前缀：请将 "${trimmed}" 改为 "@${trimmed}"`);
+  }
+}
+
+function looksLikeCheckboxSelector(token) {
+  const trimmed = String(token ?? '').trim();
+  if (!trimmed) return true;
+  return (
+    /^@?(?:f\d+)?e\d+$/i.test(trimmed)
+    || /^(?:css|xpath|text|testid|label|placeholder|id|role)=/i.test(trimmed)
+    || /^[#.[]/.test(trimmed)
+  );
+}
+
+function validateCheckBrowserArgs(args) {
+  if (args.length < 2) throw problem('validation_error', 'check 命令需要目标选择器或 @编号');
+  if (!looksLikeCheckboxSelector(args[1])) return;
+  assertNonEmptyTarget('check', args[1]);
+  if (args.length > 2) {
+    throw problem(
+      'validation_error',
+      `check 命令不支持额外参数（收到 ${JSON.stringify(args.slice(2))}），超时请通过顶层 timeout 字段设置`,
+    );
+  }
+}
+
+function validatePressOrDragArgs(op, args) {
+  if (op === 'drag') {
+    if (args.length < 3) throw problem('validation_error', 'drag 命令需要源目标与终点目标');
+    assertNonEmptyTarget('drag', args[1]);
+    assertNonEmptyTarget('drag', args[2]);
+    if (args.length > 3) {
+      throw problem(
+        'validation_error',
+        `drag 命令不支持额外参数（收到 ${JSON.stringify(args.slice(3))}），超时请通过顶层 timeout 字段设置`,
+      );
+    }
+    return;
+  }
+  if (args.length < 2) throw problem('validation_error', 'press 命令需要按键名，例如 Enter');
+  if (args.length > 3) {
+    throw problem(
+      'validation_error',
+      `press 命令不支持额外参数（收到 ${JSON.stringify(args.slice(3))}），超时请通过顶层 timeout 字段设置`,
+    );
+  }
+  if (args.length === 3) {
+    assertNonEmptyTarget('press', args[1]);
+    if (!args[2].trim()) throw problem('validation_error', 'press 命令需要非空按键名，例如 Enter');
+    return;
+  }
+  const key = args[1].trim();
+  if (!key) throw problem('validation_error', 'press 命令需要非空按键名，例如 Enter');
+  if (key.startsWith('@') || BARE_ELEMENT_REF_RE.test(key)) {
+    throw problem(
+      'validation_error',
+      'press 命令缺少按键名，格式为 ["press", "Enter"] 或 ["press", "@e12", "Enter"]',
+    );
+  }
+}
+
+export function validateBrowserCommandArgs(rawArgs) {
+  if (!Array.isArray(rawArgs) || !rawArgs.length || !rawArgs.every((item) => typeof item === 'string')) {
+    throw problem('validation_error', 'args 需要是非空字符串数组');
+  }
+  const args = rawArgs.filter((item) => item !== '--ignore-https-errors');
+  if (!args.length || !args[0].trim()) {
+    throw problem('validation_error', 'args 需要是非空字符串数组');
+  }
+  const op = args[0];
+  if (DENIED_BROWSER_COMMAND_SET.has(op)) {
+    throw problem('validation_error', `不允许通过 raw 接口执行 ${op} 或受限参数`);
+  }
+  if (!ALLOWED_BROWSER_COMMAND_SET.has(op)) {
+    throw problem('validation_error', `不支持的浏览器命令：${op}`);
+  }
+  if (FIXED_TWO_ARG_BROWSER_OPS.has(op)) {
+    if (args.length < 2) throw problem('validation_error', `${op} 命令需要目标选择器或 @编号`);
+    assertNonEmptyTarget(op, args[1]);
+    if (args.length > 2) {
+      throw problem(
+        'validation_error',
+        `${op} 命令不支持额外参数（收到 ${JSON.stringify(args.slice(2))}），超时请通过顶层 timeout 字段设置`,
+      );
+    }
+    return;
+  }
+  if (op === 'check') {
+    validateCheckBrowserArgs(args);
+    return;
+  }
+  if (FIXED_THREE_ARG_BROWSER_OPS.has(op)) {
+    if (args.length < 3) throw problem('validation_error', `${op} 命令需要目标与输入内容`);
+    assertNonEmptyTarget(op, args[1]);
+    if (args.length > 3) {
+      throw problem(
+        'validation_error',
+        `${op} 命令不支持额外参数（收到 ${JSON.stringify(args.slice(3))}），超时请通过顶层 timeout 字段设置`,
+      );
+    }
+    return;
+  }
+  if (MULTI_ARG_TARGETED_BROWSER_OPS.has(op)) {
+    if (args.length < 3) {
+      throw problem(
+        'validation_error',
+        op === 'upload' ? 'upload 命令需要目标与文件路径' : 'select 命令需要目标与选项值',
+      );
+    }
+    assertNonEmptyTarget(op, args[1]);
+    return;
+  }
+  if (op === 'press' || op === 'drag') {
+    validatePressOrDragArgs(op, args);
+  }
 }
 
 export function queryPath(path, query = {}) {
@@ -208,14 +407,14 @@ export function taskRoute(operation, payload, identity, requestId) {
     return {
       method: 'POST',
       path: `/api/runs/${encoded(payload, identity, 'run_id')}/cancel`,
-      body: {},
+      body: { idempotency_key: requestId },
     };
   }
   if (operation === 'report.retry') {
     return {
       method: 'POST',
       path: `/api/task-reports/${encoded(payload, identity, 'report_id')}/retry`,
-      body: {},
+      body: { idempotency_key: requestId },
     };
   }
   const directPath = DIRECT_PROJECT_ROUTES[operation];
@@ -270,9 +469,26 @@ export function resultIdentity(identity, data) {
   return result;
 }
 
+export function workflowReceiptScope(identity) {
+  const host = identity?.host || 'dsh';
+  const session = identifier(identity?.host_session_id, 'host_session_id');
+  const agentId = typeof identity?.agent_id === 'string' ? identity.agent_id.trim() : '';
+  return agentId && agentId !== 'main'
+    ? JSON.stringify([host, session, agentId])
+    : JSON.stringify([host, session]);
+}
+
 export function receiptQuery(saved) {
+  if (!saved || typeof saved !== 'object') return null;
   const { operation, identity, request_id: key } = saved;
+  if (typeof operation !== 'string' || !identity?.host_session_id || typeof key !== 'string' || !key) {
+    return null;
+  }
   const base = { host: 'dsh', host_session_id: identity.host_session_id, key };
   if (operation.startsWith('binding.')) return { ...base, kind: 'binding' };
+  if (operation === 'run.start' || READ_ONLY_TASK_OPERATIONS.includes(operation)) return null;
+  if (TASK_OPERATIONS.includes(operation)) {
+    return { ...base, kind: 'workflow', scope: workflowReceiptScope(identity) };
+  }
   return null;
 }

@@ -12,6 +12,8 @@ import { createServer as createNetServer } from 'node:net';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { contextBudget } from '../plugin/context-budget.mjs';
+import { attachContext } from '../plugin/host-context.mjs';
 import { hostGuidance } from '../plugin/host-guidance.mjs';
 import { HostService } from '../plugin/host-service.mjs';
 import { toolDefinitions } from '../plugin/host-tools.mjs';
@@ -43,14 +45,63 @@ async function invoke(definition, args, agent) {
   }
 }
 
+async function waitForDashboard(spec, instance, isExited) {
+  for (let i = 0; i < 120 && !isExited(); i += 1) {
+    try {
+      const response = await fetch(`${spec.origin}/api/status`, { signal: AbortSignal.timeout(500) });
+      const body = response.ok ? await response.json() : null;
+      if (body?.name === 'autoSkill' && body.instance === instance) {
+        return { ...spec, workspace: body.workspace };
+      }
+    } catch {
+      /* not up yet */
+    }
+    await delay(250);
+  }
+  return null;
+}
+
+function createHarnessContext(budgetState) {
+  const preStepHandlers = [];
+  const tokenMeter = {
+    measure: () => ({ totalTokens: budgetState.usedTokens }),
+  };
+  const ctx = {
+    tokenMeter,
+    logger: {
+      info: () => undefined,
+      warn: () => undefined,
+      error: () => undefined,
+    },
+    get: (name) => (name === 'tokenMeter' ? tokenMeter : undefined),
+    on(eventName, handler) {
+      if (eventName === 'agent/pre-step') preStepHandlers.push(handler);
+      return () => {
+        const idx = preStepHandlers.indexOf(handler);
+        if (idx >= 0) preStepHandlers.splice(idx, 1);
+      };
+    },
+  };
+  return { ctx, preStepHandlers };
+}
+
 /** Boot the real dashboard child on a temp workspace and return a caller for the DSH tool surface. */
 export async function startHarness({
-  workspace, port = null, idleTtlMs = null, paceMs = 0, headed = false, sessionId = null, env = {},
+  workspace,
+  port = null,
+  idleTtlMs = null,
+  paceMs = 0,
+  headed = false,
+  sessionId = null,
+  agentId = 'main',
+  contextWindow = 128_000,
+  initialUsedTokens = 0,
+  env = {},
 } = {}) {
   if (!workspace) throw new Error('startHarness 需要 workspace 目录');
   const root = resolve(workspace);
   mkdirSync(root, { recursive: true });
-  const spec = runtimeSpec({ port: port ?? await freePort(), workspace: root });
+  const spec = runtimeSpec({ port: port ?? (await freePort()), workspace: root });
   if (!spec.node) throw new Error('找不到可用的 Node 运行时（需源码依赖或随包 Node）');
   const instance = randomUUID();
   const child = spawn(spec.node, spec.args, {
@@ -58,7 +109,9 @@ export async function startHarness({
     windowsHide: true,
     stdio: ['pipe', 'ignore', 'inherit'],
     env: {
-      ...process.env, ...spec.env, ...env,
+      ...process.env,
+      ...spec.env,
+      ...env,
       AUTOSKILL_WORKSPACE: root,
       AUTOSKILL_INSTANCE_ID: instance,
       AUTOSKILL_HOST_PIPE: '1',
@@ -67,59 +120,139 @@ export async function startHarness({
     },
   });
   let exited = false;
-  const closed = new Promise((done) => { child.once('exit', () => { exited = true; done(); }); child.once('error', () => { exited = true; done(); }); });
+  const closed = new Promise((done) => {
+    child.once('exit', () => {
+      exited = true;
+      done();
+    });
+    child.once('error', () => {
+      exited = true;
+      done();
+    });
+  });
   child.stdin.on('error', () => undefined);
 
-  let connected = null;
-  for (let i = 0; i < 120 && !exited; i += 1) {
-    try {
-      const response = await fetch(`${spec.origin}/api/status`, { signal: AbortSignal.timeout(500) });
-      const body = response.ok ? await response.json() : null;
-      if (body?.name === 'autoSkill' && body.instance === instance) { connected = { ...spec, workspace: body.workspace }; break; }
-    } catch { /* not up yet */ }
-    await delay(250);
-  }
+  const connected = await waitForDashboard(spec, instance, () => exited);
   if (!connected) {
-    try { child.kill(); } catch { /* ignore */ }
+    try {
+      child.kill();
+    } catch {
+      /* ignore */
+    }
     throw new Error('仪表盘子进程未能启动');
   }
 
+  const budgetState = {
+    contextWindow: Math.max(1000, Number(contextWindow) || 128_000),
+    usedTokens: Math.max(0, Number(initialUsedTokens) || 0),
+  };
+  const { ctx, preStepHandlers } = createHarnessContext(budgetState);
   const service = new HostService(connected, { runtimeContext: runtimeContext(connected) });
-  const tools = Object.fromEntries(toolDefinitions(service).map((definition) => [definition.name, definition]));
-  const agent = { session: { id: sessionId ?? `session-harness-${randomUUID()}`, surface: { nodes: [] }, eventAt: (n) => n } };
+  attachContext(ctx, service);
+  const tools = Object.fromEntries(
+    toolDefinitions(service, ctx).map((definition) => [definition.name, definition]),
+  );
+  const agent = {
+    id: agentId,
+    agentId,
+    session: {
+      id: sessionId ?? `session-harness-${randomUUID()}`,
+      agentId,
+      requestContext: () => ({ contextWindow: budgetState.contextWindow }),
+      surface: { nodes: [] },
+      eventAt: (n) => n,
+    },
+  };
   const transcript = join(root, 'harness-transcript.jsonl');
   let sequence = 0;
+  let turnCounter = 0;
 
   async function call(tool, args = {}) {
     const definition = tools[tool];
-    if (!definition) return { text: `Error: 没有这个工具：${tool}（可用：${Object.keys(tools).join('、')}）`, isError: true };
+    if (!definition) {
+      return { text: `Error: 没有这个工具：${tool}（可用：${Object.keys(tools).join('、')}）`, isError: true };
+    }
     if (paceMs > 0) await delay(paceMs);
     const started = Date.now();
     const result = await invoke(definition, args, agent);
     sequence += 1;
-    appendFileSync(transcript, `${JSON.stringify({ seq: sequence, ts: new Date(started).toISOString(), ms: Date.now() - started, tool, args, is_error: result.isError, text: result.text })}\n`, 'utf8');
+    appendFileSync(
+      transcript,
+      `${JSON.stringify({ seq: sequence, ts: new Date(started).toISOString(), ms: Date.now() - started, tool, args, is_error: result.isError, text: result.text })}\n`,
+      'utf8',
+    );
     return result;
+  }
+
+  async function runPreStep({ turn = null, commitToSurface = true } = {}) {
+    turnCounter = turn ?? turnCounter + 1;
+    let decision = { kind: 'accept', messages: [] };
+    for (const handler of preStepHandlers) {
+      const prev = decision;
+      decision = await handler(
+        { agent, turn: turnCounter, signal: new AbortController().signal },
+        async () => {
+          await Promise.resolve();
+          return prev;
+        },
+      );
+    }
+    const injected = decision.messages.findLast((m) => m?.source?.kind === 'autoskill-context') ?? null;
+    if (commitToSurface && injected) {
+      agent.session.surface.nodes.push({ type: 'user/message', data: injected });
+    }
+    return decision;
   }
 
   async function close() {
     if (!exited) {
-      try { child.stdin.end(); } catch { /* ignore */ }
-      const forced = setTimeout(() => { try { child.kill(); } catch { /* ignore */ } }, 8000);
+      try {
+        child.stdin.end();
+      } catch {
+        /* ignore */
+      }
+      const forced = setTimeout(() => {
+        try {
+          child.kill();
+        } catch {
+          /* ignore */
+        }
+      }, 8000);
       forced.unref();
       await closed;
       clearTimeout(forced);
     }
   }
 
-  return { call, close, tools, service, agent, origin: connected.origin, workspace: connected.workspace, transcript, pid: child.pid };
+  return {
+    call,
+    close,
+    tools,
+    service,
+    agent,
+    ctx,
+    runPreStep,
+    setUsedTokens(tokens) {
+      budgetState.usedTokens = Math.max(0, Math.trunc(Number(tokens) || 0));
+      return contextBudget(agent, ctx);
+    },
+    getUsedTokens: () => budgetState.usedTokens,
+    origin: connected.origin,
+    workspace: connected.workspace,
+    transcript,
+    pid: child.pid,
+  };
 }
 
 /** Everything a blind-test model is allowed to read: main skill, host guidance, and the three tool contracts. */
 export function blindPrompt() {
   const skill = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf8');
-  const tools = toolDefinitions({}).map((definition) => (
-    `### ${definition.name}\n${definition.description}\n参数 JSON Schema：${JSON.stringify(definition.parameters)}`
-  )).join('\n\n');
+  const tools = toolDefinitions({})
+    .map(
+      (definition) =>
+        `### ${definition.name}\n${definition.description}\n参数 JSON Schema：${JSON.stringify(definition.parameters)}`,
+    )
+    .join('\n\n');
   return `# autoSkill Skill\n\n${skill}\n\n# DSH 宿主引导\n\n${hostGuidance}\n\n# 可用工具\n\n${tools}\n`;
 }
 
@@ -139,21 +272,32 @@ async function serve(argv) {
   const control = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
-    const send = (status, body) => { response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }); response.end(JSON.stringify(body)); };
+    const send = (status, body) => {
+      response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+      response.end(JSON.stringify(body));
+    };
     if (request.method === 'POST' && request.url === '/stop') {
       send(200, { ok: true });
       control.close();
       await harness.close();
       return;
     }
-    if (request.method !== 'POST' || request.url !== '/call') return send(404, { text: 'Error: 只支持 POST /call 与 POST /stop', isError: true });
+    if (request.method !== 'POST' || request.url !== '/call') {
+      return send(404, { text: 'Error: 只支持 POST /call 与 POST /stop', isError: true });
+    }
     let body;
-    try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return send(400, { text: 'Error: 请求体不是合法 JSON', isError: true }); }
+    try {
+      body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    } catch {
+      return send(400, { text: 'Error: 请求体不是合法 JSON', isError: true });
+    }
     const result = await harness.call(body.tool, body.args ?? {});
     return send(200, { text: result.text, isError: result.isError });
   });
   control.listen(controlPort, '127.0.0.1', () => {
-    process.stdout.write(`${JSON.stringify({ ready: true, control_port: controlPort, dashboard: harness.origin, workspace: harness.workspace, transcript: harness.transcript })}\n`);
+    process.stdout.write(
+      `${JSON.stringify({ ready: true, control_port: controlPort, dashboard: harness.origin, workspace: harness.workspace, transcript: harness.transcript })}\n`,
+    );
   });
 }
 
@@ -161,14 +305,19 @@ async function callOnce(argv) {
   const controlPort = Number(option(argv, '--control-port', DEFAULT_CONTROL_PORT));
   const tool = argv[1];
   const file = option(argv, '--file');
-  const raw = file ? readFileSync(file, 'utf8') : (argv[2] && !argv[2].startsWith('--') ? argv[2] : '{}');
+  const raw = file ? readFileSync(file, 'utf8') : argv[2] && !argv[2].startsWith('--') ? argv[2] : '{}';
   let args;
-  try { args = JSON.parse(raw); } catch (error) {
+  try {
+    args = JSON.parse(raw);
+  } catch (error) {
     process.stdout.write(`Error: 工具参数不是合法 JSON：${error.message}\n`);
     process.exitCode = 2;
     return;
   }
-  const response = await fetch(`http://127.0.0.1:${controlPort}/call`, { method: 'POST', body: JSON.stringify({ tool, args }) });
+  const response = await fetch(`http://127.0.0.1:${controlPort}/call`, {
+    method: 'POST',
+    body: JSON.stringify({ tool, args }),
+  });
   const body = await response.json();
   process.stdout.write(`${body.text}\n`);
   if (body.isError) process.exitCode = 1;
@@ -180,7 +329,9 @@ async function main(argv) {
   if (command === 'call') return callOnce(argv);
   if (command === 'prompt') return void process.stdout.write(blindPrompt());
   if (command === 'stop') {
-    await fetch(`http://127.0.0.1:${Number(option(argv, '--control-port', DEFAULT_CONTROL_PORT))}/stop`, { method: 'POST' });
+    await fetch(`http://127.0.0.1:${Number(option(argv, '--control-port', DEFAULT_CONTROL_PORT))}/stop`, {
+      method: 'POST',
+    });
     return undefined;
   }
   process.stdout.write('用法：node scripts/dsh-harness.mjs serve|call|prompt|stop（详见文件头注释）\n');
