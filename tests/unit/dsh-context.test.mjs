@@ -519,3 +519,19 @@ test('T09: consecutive context compactions preserve project/task/design, clear r
   assert.match(round3.recoveryText, /"design_version":2/);
   assert.match(round3.recoveryText, /"design_hash":"hash-order-v2"/);
 });
+
+test('design.review shows the blocking validation error even when the coverage gate passes', async () => {
+  const args = { operation: 'design.review', request_id: 'review-1', payload: { freeze: true } };
+  const issue = { severity: 'error', code: 'missing_equivalence_coverage', feature_id: 'F01', message: 'Missing equivalence partition' };
+  const data = {
+    approved: false, design_gate: { passed: true },
+    validation: { issues: [{ severity: 'warning', message: 'notice' }, issue] },
+  };
+  const tool = toolDefinitions({ task: async () => ({ ...args, data, request_state: 'completed' }) }, {})
+    .find((item) => item.name === 'autoskill_task');
+  const agent = { session: { id: 'review' } };
+  const value = await tool.execute(args, { agent });
+  const summary = JSON.parse(tool.output.render(args, value)[0].text).data;
+  assert.deepEqual(summary.validation.issues, [issue]);
+  assert.match(summary.next_action, /重审/);
+});

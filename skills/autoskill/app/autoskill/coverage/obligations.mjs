@@ -6,6 +6,11 @@ const FEATURE_KIND_MAP = Object.freeze({
   number: 'input',
   spinbutton: 'input',
   textbox: 'input',
+  searchbox: 'input',
+  heading: 'display',
+  img: 'display',
+  paragraph: 'display',
+  link: 'link',
   输入: 'input',
   enum: 'enum',
   select: 'enum',
@@ -281,7 +286,7 @@ function ingestInventoryControls(map, inventory) {
     upsertFeature(map, {
       feature_id: fid,
       name: ctrlLabel || fid,
-      kind: ctrl.input_type || ctrl.role || ctrl.tag,
+      kind: ctrl.role === 'text' && !ctrl.input_type ? 'display' : (ctrl.role === 'textbox' ? 'input' : ctrl.input_type || ctrl.role || ctrl.tag),
       page_id: ctrl.page_id,
       controls: ctrlLabel ? [ctrlLabel] : [],
       options: ctrl.options,
@@ -401,6 +406,7 @@ function requiredSlotsForFeature(feature) {
     ];
   }
   const byKind = {
+    link: ['成功'],
     action: ['成功', '失败'],
     flow: ['正常', '异常'],
     display: ['正常'],

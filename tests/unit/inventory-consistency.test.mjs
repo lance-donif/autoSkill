@@ -705,3 +705,21 @@ describe('Inventory Persistence Fidelity, Constraint Unwrapping, State Dedup & R
     });
   });
 });
+
+it('inventory.scan ingests page batches atomically and keeps each control on its own page', async () => {
+  await withIsolatedWorkspace((root) => {
+    const id = 'batch-pages';
+    projects.createProject('Batch', 'https://example.test', '', id, root);
+    const pages = ['first', 'second'].map((name) => ({
+      url: 'https://example.test/' + name, module: name,
+      visible_controls: [{ role: 'button', selector: '#apply', label: 'Apply', feature_id: name }],
+    }));
+    const scan = () => inventoryMod.ingestDiscovery(id, { pages }, { root });
+    assert.deepEqual(scan().counts, { pages: 2, features: 2, controls: 2 });
+    assert.equal(new Set(scan().controls.map(c => c.page_id)).size, 2);
+    assert.throws(() => inventoryMod.ingestDiscovery(id, {
+      pages: [{ url: 'https://example.test/third' }, { url: 'https://example.test/fourth', visible_controls: 'bad' }],
+    }, { root }));
+    assert.equal(inventoryMod.getInventory(id, { root }).pages.length, 2);
+  });
+});

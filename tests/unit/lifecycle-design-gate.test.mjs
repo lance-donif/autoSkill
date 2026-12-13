@@ -499,6 +499,23 @@ describe('Agent 03 Acceptance — 9-State Lifecycle, Design Persistence/Idempote
       // Pre-freeze exploratory steps were cleared while preserving context URL
       assert.equal(browserDraft.readDraft('dsh-flow', { root }).steps.length, 0);
 
+      const opts = { projectId: proj.id, taskSessionId: 'task-gate', root };
+      const bind = id => browserDraft.planOpenMetadata('bound', id, opts);
+      assert.throws(() => bind('TC-999'), { code: 'UNKNOWN_DESIGN_CASE' });
+      const open = ['open', 'https://gate.example.test/products'];
+      browserDraft.recordRawStep('bound', open, { ...opts, ...bind('TC-002') });
+      browserDraft.recordRawStep('bound', ['click', 'link=商品管理'], { ...opts, found: { role: 'link' } });
+      const bound = browserDraft.readDraft('bound', { root });
+      assert.equal(bound.design_id, 'TC-002');
+      assert.equal(bound.steps[0].mode, 'execute');
+      assert.throws(() => bind('TC-001'), /草稿/);
+      assert.throws(() => browserDraft.compileDraftSteps(bound, { caseId: 'TC-001' }), /TC-002/);
+      browserDraft.clearDraft('bound', { keepContext: true, root });
+      const cleared = browserDraft.readDraft('bound', { root });
+      assert.equal(cleared.design_id, '');
+      assert.equal(cleared.design_hash, '');
+      assert.equal(cleared.mode, '');
+
       browserDraft.recordRawStep('dsh-flow', ['fill', 'testid=product-name', '苹果'], {
         projectId: proj.id,
         taskSessionId: 'task-gate',

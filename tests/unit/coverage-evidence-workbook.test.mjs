@@ -14,6 +14,7 @@ import {
   evaluateCoverageEngine,
   evaluateReplayEvidence,
 } from '../../skills/autoskill/app/autoskill/coverage/index.mjs';
+import { handleDesignAppend } from '../../skills/autoskill/app/autoskill/server/coverage-routes.mjs';
 import * as db from '../../skills/autoskill/app/autoskill/database.mjs';
 import { sha256, stableJson } from '../../skills/autoskill/app/autoskill/files.mjs';
 import * as executionInputs from '../../skills/autoskill/app/autoskill/execution-inputs.mjs';
@@ -202,7 +203,7 @@ test('仅有 status=Pass 而无独立断言/冷启回放证据时严禁计入断
   assert.equal(staleEval.structured.evidence_complete, false);
 });
 
-test('已入库用例修改定义导致 case_content_hash 变化时，旧执行结果被标记为 stale_evidence', () => withTempWorkspace((root) => {
+test('已入库用例修改定义导致 case_content_hash 变化时，旧执行结果被标记为 stale_evidence', () => withTempWorkspace(async (root) => {
   const projectId = 'hash-guard-proj';
   projects.createProject('哈希防伪项目', 'https://guard.example.test', '电商', projectId, root);
   const initialCase = makeFormalUiCase('TC-UI-001', { expected: '显示旧版金额 ¥88.00' });
@@ -256,6 +257,14 @@ test('已入库用例修改定义导致 case_content_hash 变化时，旧执行�
   assert.equal(evAfterUpgrade.stale_evidence, true);
   assert.equal(evAfterUpgrade.structured.execution, 'unverified');
   assert.equal(evAfterUpgrade.structured.evidence_complete, false);
+  const server = await startTestServer(root);
+  try {
+    const { json } = await server.request('/api/projects/' + projectId + '/coverage/matrix');
+    assert.equal(json.summary.passed_count, 0);
+    assert.equal(json.summary.unverified_count, 1);
+  } finally {
+    await server.close();
+  }
 }));
 
 test('分母为 0 或未知时八维覆盖率全部返回 null，严禁伪造 1 或 100%', () => {
@@ -831,3 +840,37 @@ test('精确兼容 Agent 06 runner.mjs 12 字段 detail（无 UI 动作的 API �
   assert.equal(flowEval.structured.cold_replay, true);
   assert.equal(flowEval.structured.evidence_complete, true);
 });
+
+test('first publication preserves pending cases, reads nested bindings and isolates other tasks', () => withTempWorkspace(async root => {
+  const server = await startTestServer(root);
+  try {
+    const project = 'publish-partial';
+    projects.createProject('Orders', 'https://example.test', '', project, root);
+    const scenarios = [1, 2].map(i => ({
+      feature_id: 'F' + i, scenario_id: 'S' + i, type: '正常', expected: '显示' + i,
+    }));
+    const cases = scenarios.map((item, i) => ({ ...item, title: '查询' + i, case_id: 'PLAN-' + i, steps: ['查询'] }));
+    const plan = handleDesignAppend(project, {
+      features: scenarios.map(({ feature_id }) => ({ feature_id, kind: 'display' })), scenarios, cases,
+    }, 'first');
+    const asset = makeFormalUiCase('TC-UI-001');
+    asset.extensions = { automation: asset.extensions.automation };
+    asset.extensions.design_binding = {
+      task_id: 'first', case_id: 'PLAN-0', design_hash: plan.design_hash, feature_id: 'F1', scenario_id: 'S1',
+    };
+    const other = structuredClone(asset);
+    other.id = 'TC-UI-002';
+    other.title = '其他任务的用例';
+    other.extensions.design_binding.task_id = 'second';
+    projects.saveCases(project, [asset, other], {
+      requirementRecords: [{ id: 'REQ-ORDER-01', module: '订单结算', title: '结算校验', source: 'spec' }], root,
+    });
+    const { json: result } = await server.request('/api/projects/' + project + '/coverage/matrix?session=first');
+    assert.equal(result.summary.not_run_count, 2);
+    assert.equal(result.summary.executed_count, 0);
+    assert.equal(result.summary.unknown_scope_count, 0);
+    assert.equal(result.gaps.items.filter(g => g.category === 'missing_scenario').length, 0);
+  } finally {
+    await server.close();
+  }
+}));

@@ -36,6 +36,7 @@ import * as paths from '../paths.mjs';
 import * as platformAccounts from '../platform-accounts.mjs';
 import * as projects from '../projects.mjs';
 import * as agent from '../recorder/agent.mjs';
+import { DIALOG_BLOCKED } from '../recorder/transport.mjs';
 import * as pageActions from '../recorder/page-actions.mjs';
 import { recordTurn, turnCommand } from '../recorder/turn.mjs';
 import { AttachedPage } from '../recorder/context.mjs';
@@ -720,7 +721,7 @@ function browserErrorResponse(error, { code = 'browser_error' } = {}) {
   } else if (text.includes('Unknown ref')) {
     outCode = 'stale_ref';
     text += '；先 ["snapshot"] 更新引用并检查弹窗，保持原会话，不关闭重开浏览器。';
-  } else if (text.includes('dialog is blocking the page')) {
+  } else if (text === DIALOG_BLOCKED) {
     text = error?.autoskillHint ? text.replace(/\s*Resolve it with.*$/s, '') + error.autoskillHint
       : text + '；浏览器确认框正挡着页面，先处理它：["dialog","accept"] 点确定，["dialog","dismiss"] 点取消。';
   } else if (text.includes('No dialog is showing')) {
@@ -2270,7 +2271,7 @@ async function leaveGuardedPage(browserSession) {
 
 /** True when the failure was a dialog that needed no choice and is now answered; one that needs a choice is named on the error. */
 async function clearedBlockingDialog(browserSession, error, notices) {
-  if (!(error instanceof agent.AgentError) || !String(error.message).includes('dialog is blocking the page')) return false;
+  if (!(error instanceof agent.AgentError) || error.message !== DIALOG_BLOCKED) return false;
   const settled = await settleNativeDialogs(browserSession);
   notices.push(...settled.notices);
   if (settled.pending) error.autoskillHint = `；${pendingDialogText(settled.pending)}`;
@@ -3022,6 +3023,13 @@ async function executeBrowserRaw(body, request) {
   };
   const viewKey = browserSession;
   return await withRawBrowserQueue(browserSession, async () => {
+    let openBinding = null;
+    if (isDshHost && args[0] === 'open' && args.includes('--plan')) {
+      const at = args.indexOf('--plan');
+      if (at !== 2 || args.length !== 4) throw new Error('用法 open <网址> --plan <case_id>');
+      openBinding = browserDraft.planOpenMetadata(browserSession, args[3], draftMeta);
+      args = args.slice(0, 2);
+    }
     if (agentId && args[0] !== 'close' && typeof browserDraft.recordDraftMetadata === 'function') {
       browserDraft.recordDraftMetadata(browserSession, draftMeta);
     }
@@ -3429,6 +3437,7 @@ async function executeBrowserRaw(body, request) {
         tokenValues: prepared?.tokenValues ?? null,
         secretsList: prepared?.secretsList ?? null,
         ...draftMeta,
+        ...openBinding,
       });
       let postUrl = isRecord(result) && typeof result.url === 'string' && /^https?:\/\//i.test(result.url) ? result.url : '';
       // On the DSH path the page view read below supplies the URL: `get url` waits 30 s when the action raised a native dialog.
@@ -4035,6 +4044,7 @@ function registerDeletionRoutes(app) {
         ? item.assertions
         : (Array.isArray(item.automation?.assertions) ? item.automation.assertions : null);
       const compiled = browserDraft.compileDraftSteps(srcDraft, {
+        caseId: item.case_id ?? body.plan,
         startUrl: item.start_url || item.automation?.start_url || '',
         explicitAssertions,
       });

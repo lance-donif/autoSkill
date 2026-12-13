@@ -577,24 +577,45 @@ export function ingestDiscovery(projectId, discoveryPayload, opts = {}) {
 
   const stamp = opts.timestamp || now();
   const source = normalizeConstraintSource(opts.source, 'dom');
-  const provenance = String(opts.provenance || opts.url || discoveryPayload?.url || 'dom-discover');
-  const extracted = extractFromDiscovery(cleanProjectId, discoveryPayload, { ...opts, timestamp: stamp, source });
-
+  const batch = discoveryPayload.pages;
+  if (batch !== undefined && (!Array.isArray(batch) || !batch.length || ARRAY_BUCKETS.some(key => discoveryPayload[key]?.length))) {
+    throw new InventoryError('INVALID_DISCOVERY_PAYLOAD', 'Provide a non-empty pages array with controls inside each page.');
+  }
+  const inputs = (batch ?? [discoveryPayload]).map(payload => {
+    if (batch && (typeof payload?.url !== 'string' || !payload.url.trim() || payload.pages !== undefined)) {
+      throw new InventoryError('INVALID_DISCOVERY_PAYLOAD', 'Each page needs its own URL and cannot contain nested pages.');
+    }
+    const options = batch ? { ...opts, url: payload.url, title: payload.title, module: payload.module ?? opts.module } : opts;
+    return {
+      extracted: extractFromDiscovery(cleanProjectId, payload, { ...options, timestamp: stamp, source }),
+      provenance: String(options.provenance || options.url || payload.url || 'dom-discover'),
+    };
+  });
   return withConnection((connection) => transaction(connection, () => {
-    const pages = extracted.pages.map((p) => upsertPageRow(connection, p));
-    const features = extracted.features.map((feat) => upsertFeatureRow(connection, feat));
-    const controls = extracted.controls.map((ctrl) => persistControlRow(connection, cleanProjectId, ctrl, stamp));
-    for (const trn of extracted.transitions) {
-      upsertAutoTransition(connection, cleanProjectId, trn, stamp);
+    const result = { project_id: cleanProjectId, pages: [], features: [], controls: [] };
+    for (const { extracted, provenance } of inputs) {
+      const rows = persistDiscovery(connection, cleanProjectId, extracted, opts, stamp, source, provenance);
+      for (const key of ['pages', 'features', 'controls']) result[key].push(...rows[key]);
     }
-    if (opts.pruneRemoved === true) {
-      const pageIds = pages.map((p) => p.page_id);
-      const keptIds = new Set(controls.map((c) => c.control_id));
-      pruneRemovedPageEntities(connection, cleanProjectId, pageIds, keptIds);
-    }
-    const primaryPage = pages[0];
-    const counts = { pages: pages.length, features: features.length, controls: controls.length };
-    recordProvenance(connection, cleanProjectId, primaryPage.page_id, source, provenance, stamp, counts);
-    return { project_id: cleanProjectId, page: primaryPage, pages, features, controls, counts };
+    const counts = { pages: result.pages.length, features: result.features.length, controls: result.controls.length };
+    return { ...result, page: result.pages[0], counts };
   }), { root });
+}
+
+function persistDiscovery(connection, cleanProjectId, extracted, opts, stamp, source, provenance) {
+  const pages = extracted.pages.map((p) => upsertPageRow(connection, p));
+  const features = extracted.features.map((feat) => upsertFeatureRow(connection, feat));
+  const controls = extracted.controls.map((ctrl) => persistControlRow(connection, cleanProjectId, ctrl, stamp));
+  for (const trn of extracted.transitions) {
+    upsertAutoTransition(connection, cleanProjectId, trn, stamp);
+  }
+  if (opts.pruneRemoved === true) {
+    const pageIds = pages.map((p) => p.page_id);
+    const keptIds = new Set(controls.map((c) => c.control_id));
+    pruneRemovedPageEntities(connection, cleanProjectId, pageIds, keptIds);
+  }
+  const primaryPage = pages[0];
+  const counts = { pages: pages.length, features: features.length, controls: controls.length };
+  recordProvenance(connection, cleanProjectId, primaryPage.page_id, source, provenance, stamp, counts);
+  return { pages, features, controls };
 }

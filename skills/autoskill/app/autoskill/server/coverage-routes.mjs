@@ -87,7 +87,7 @@ function hostSessionFrom(request, body = null) {
 
 function latestExecutionsForProject(projectId) {
   const resultRows = database.rows(
-    `SELECT r.case_id, r.status, r.reason, r.actual, r.detail, r.run_id, r.started_at
+    `SELECT r.case_id, r.status, r.reason, r.actual, r.detail, r.run_id, r.started_at, r.case_revision, r.case_content_hash
      FROM results r
      INNER JOIN (
        SELECT case_id, MAX(id) AS max_id FROM results WHERE project_id = ? AND prerequisite = 0 GROUP BY case_id
@@ -109,6 +109,8 @@ function latestExecutionsForProject(projectId) {
     const coldReplay = detail?.cold_replay === true;
     return {
       case_id: row.case_id,
+      case_revision: row.case_revision,
+      case_content_hash: row.case_content_hash,
       status: row.status,
       reason: row.reason,
       actual: row.actual,
@@ -124,17 +126,21 @@ function latestExecutionsForProject(projectId) {
 
 function resolveCoverageDesign(projectId, session, inventory, projectCases) {
   const persisted = testingMod.getDesignPlan(projectId, { taskId: session, session });
-  const generated = designEngine.generateDeterministicScenarios(inventory, {
-    existingCases: projectCases,
-  });
-  const scenarios =
-    persisted.scenarios.length > 0 ? persisted.scenarios : (generated.scenarios ?? []);
-  const mergedCases =
-    projectCases.length > 0
-      ? projectCases
-      : persisted.cases.length > 0
-        ? persisted.cases
-        : [];
+  const scenarios = persisted.scenarios.length
+    ? persisted.scenarios
+    : designEngine.generateDeterministicScenarios(inventory, { existingCases: projectCases }).scenarios ?? [];
+  // Publishing assigns a library ID. Match its original plan slot without losing pending siblings.
+  const mergedCases = [];
+  const published = new Set();
+  for (const asset of projectCases) {
+    const binding = asset.extensions?.design_binding;
+    if (persisted.cases.length && binding?.task_id && binding.task_id !== persisted.task_id) continue;
+    published.add(binding?.case_id || asset.id);
+    mergedCases.push(asset);
+  }
+  for (const planned of persisted.cases) {
+    if (!published.has(planned.case_id ?? planned.id)) mergedCases.push(planned);
+  }
   return { persisted, scenarios, mergedCases };
 }
 
@@ -149,7 +155,7 @@ function computeProjectCoverage(projectId, { session = 'default', hostSessionId 
   const scope = testScope.readScope(scopedKey) ?? testScope.readScope(projectId) ?? null;
   const requirements = readRequirementRecords(projectId) ?? [];
   const lifecycle = testingMod.getLifecycle(projectId, { taskId: session, session });
-  const { scenarios, mergedCases } = resolveCoverageDesign(
+  const { persisted, scenarios, mergedCases } = resolveCoverageDesign(
     projectId,
     session,
     inventory,
@@ -159,7 +165,7 @@ function computeProjectCoverage(projectId, { session = 'default', hostSessionId 
   const evaluation = coverageEngine.evaluateCoverageEngine({
     inventory,
     scope,
-    design: { scenarios, cases: mergedCases },
+    design: { features: persisted.features, scenarios, cases: mergedCases, out_of_scope: persisted.out_of_scope },
     requirements,
     cases: mergedCases,
     executions,

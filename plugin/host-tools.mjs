@@ -231,6 +231,9 @@ const COMPACT_ENTRY_KEYS = [
   'feature_id',
   'scenario_id',
   'category',
+  'code',
+  'severity',
+  'message',
   'module',
   'label',
   'title',
@@ -438,6 +441,16 @@ function slimCoverageResult(value, budget, args = null) {
   );
   if (list) summary.sample = { kind: list.key, total: list.total, omitted: list.omitted, items: list.items };
   copyScalarSummaryFields(summary, data);
+  return finishCoverageSummary(value, data, summary);
+}
+
+function finishCoverageSummary(value, data, summary) {
+  if (value.operation === 'design.review' && data.approved === false) {
+    const issues = Array.isArray(data.validation?.issues) ? data.validation.issues : [];
+    summary.validation = { issues: issues.filter((issue) => issue?.severity === 'error').slice(0, 3).map(slimCompactEntry) };
+    summary.next_action = '修正 validation.issues 和设计缺口后重审 design.review，获批前勿执行';
+    return { ...value, data: summary };
+  }
   const rawNext = data.next_action ?? data.recommended_action ?? COVERAGE_NEXT_ACTION_DEFAULTS[value.operation];
   summary.next_action = truncateText(String(rawNext ?? ''), 220);
   return {
@@ -872,7 +885,7 @@ export function toolDefinitions(service, ctx) {
             plan: { type: ['string', 'object'] },
             bug: { type: 'string', description: '仅 case.submit：断言没通过且确认是产品缺陷时，写实际现象；页面正常时不要传。' },
             as_login: { type: 'boolean' },
-            no_login: { type: 'boolean' },
+            no_login: { type: 'boolean', description: '仅 case.submit，登录前校验或公开页无需登录前置时传 true。' },
             update: { type: 'string' },
             update_expected: { type: 'boolean' },
             wait: { type: ['boolean', 'number'] },
@@ -893,7 +906,8 @@ export function toolDefinitions(service, ctx) {
             reason: { type: 'string', description: '仅 report.build：页面确实没有某项增删改查功能或无法测试时，写明原因。' },
             design_version: { type: ['integer', 'string'], description: '设计版本号（design.review / design.append / regression.prepare）。' },
             design_hash: { type: 'string', description: '设计摘要哈希，用于评审锁定与压缩恢复核对。' },
-            feature_id: { type: 'string', description: '目标功能 ID（inventory.next / design.generate / design.append）。' },
+            feature_id: { type: 'string', description: '目标功能 ID（含 case.submit 的冻结功能）。' },
+            scenario_id: { type: 'string', description: 'case.submit 对应的冻结场景 ID。' },
             feature_ids: { type: 'array', items: { type: 'string' }, description: '按功能 ID 列表过滤缺口或设计项（如 ["F04", "F37", "F59"]）。' },
             priority: { type: 'string', description: '按单个优先级过滤（如 P0 / P1 / P2）。' },
             priorities: { type: 'array', items: { type: 'string' }, description: '按多个优先级过滤（如 ["P0", "P1"]）。' },
@@ -969,7 +983,7 @@ export function toolDefinitions(service, ctx) {
     presentResult: (args, result) => presentation(args, result),
   }, {
     name: 'autoskill_browser',
-    description: 'DSH 原生纯文本看页、登录与操作录制（首步 ["open","<目标或登录URL>"] 自动建/绑项目，紧接 ["snapshot"] 看整页文字和可点元素的 @eN）：click/fill 等动作的返回里 changes 是页面刚发生的变化（+ 新出现、- 消失，新行里的 @eN 可直接用），messages 是页面弹出的提示，changes 为“页面没有变化”说明这一步没生效；返回里有 dialog 说明浏览器确认框挡住了页面，先 ["dialog","accept"]（确定）或 ["dialog","dismiss"]（取消）再继续；点击/悬停优先 @eN，若 snapshot 中无 @eN 编号（如 StaticText "项目开发"、el-menu/ant-menu/自定义 div 菜单或标签）直接传 ["click","text=项目开发"] 或 ["click","css=选择器"] 一步真鼠标点击并录制（严禁用 eval 手写 .click() 或退回 CLI）；操作乱了想重做当前这条用例用 ["restart"]；启用 Jev 时连续点菜单/标签进页面可用 ["auto","进入商品列表"] 一次走完（照常录制，返回 auto.status 与 handoff，need_input/blocked/done 时交回你继续）；AI 每轮发送前 ["wait","ai","arm","回复CSS","本轮完成CSS"]，发送后 ["wait","ai","3600"] 再 ["assert","reply_contains","预期"]；支持 discover/hover/fill/press/wait/close、断言 ["assert","contains","@e8","预期"]、验证码 ["captcha","auto","@e14"]、跨源 ["auth-transfer","<URL>"]。',
+    description: 'DSH 原生纯文本看页、登录与操作录制（首步 ["open","<目标或登录URL>"] 自动建/绑项目，紧接 ["snapshot"] 看整页文字和可点元素的 @eN）：click/fill 等动作的返回里 changes 是页面刚发生的变化（+ 新出现、- 消失，新行里的 @eN 可直接用），messages 是页面弹出的提示，changes 为“页面没有变化”说明这一步没生效；返回里有 dialog 说明浏览器确认框挡住了页面，先 ["dialog","accept"]（确定）或 ["dialog","dismiss"]（取消）再继续；点击/悬停优先 @eN，若 snapshot 中无 @eN 编号（如 StaticText "项目开发"、el-menu/ant-menu/自定义 div 菜单或标签）直接传 ["click","text=项目开发"] 或 ["click","css=选择器"] 一步真鼠标点击并录制（严禁用 eval 手写 .click() 或退回 CLI）；操作乱了想重做当前这条用例用 ["restart"]；启用 Jev 时连续点菜单/标签进页面可用 ["auto","进入商品列表"] 一次走完（照常录制，返回 auto.status 与 handoff，need_input/blocked/done 时交回你继续）；AI 每轮发送前 ["wait","ai","arm","回复CSS","本轮完成CSS"]，发送后 ["wait","ai","3600"] 再 ["assert","reply_contains","预期"]；支持 discover/hover/fill/press/wait/close、断言 ["assert","contains","@e8","预期"]、验证码 ["captcha","auto","@e14"]（输入框编号，非图片）、跨源 ["auth-transfer","<URL>"]。',
     parameters: {
       type: 'object',
       properties: {

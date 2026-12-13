@@ -12,6 +12,7 @@ import { compactReplaySteps, mergeDeltaRefs, parseSnapshotArgs, RecordError } fr
 import * as secrets from './secrets.mjs';
 import * as testScope from './test-scope.mjs';
 import {
+  assertFormalRecordingStart,
   assertNoExploratoryPackaging,
   classifyAction,
   EXECUTION_MODES,
@@ -270,6 +271,8 @@ export function readDraft(session, { root = workspace() } = {}) {
   try { return hydrateDraft(session, JSON.parse(readFileSync(file, 'utf8'))); } catch { return hydrateDraft(session); }
 }
 
+const EMPTY_CASE_CONTEXT = { mode: '', design_id: '', scenario_id: '', design_hash: '' };
+
 export function clearDraft(session, { keepContext = false, projectId = '', root = workspace() } = {}) {
   if (keepContext) {
     return withNamedLock('browser-draft', safeSessionKey(session), () => {
@@ -287,6 +290,7 @@ export function clearDraft(session, { keepContext = false, projectId = '', root 
         start_url: nextStart,
         last_url: current.last_url || nextStart,
         start_url_inherited: Boolean(nextStart),
+        ...EMPTY_CASE_CONTEXT,
         steps: [],
         turn: null,
         actions: [],
@@ -711,6 +715,14 @@ function tagStepMode(step, stepMode) {
   return { ...step, mode: stepMode };
 }
 
+export function planOpenMetadata(session, caseId, { projectId, taskSessionId, root = workspace() }) {
+  if (readDraft(session, { root }).steps.length) {
+    throw new Error('已有未提交草稿，请先提交或 restart，再绑定用例。');
+  }
+  const { binding, mode } = assertFormalRecordingStart({ projectId, taskId: taskSessionId, caseId, root });
+  return { mode, designId: binding.case_id, scenarioId: binding.scenario_id, designHash: binding.design_hash };
+}
+
 export function setDraftExecutionContext(session, {
   mode = EXECUTION_MODES.EXPLORE, designId = '', design_id = '', scenarioId = '', scenario_id = '',
   designHash = '', design_hash = '', projectId = '', root = workspace(), ...meta
@@ -1079,6 +1091,7 @@ export function resetAfterSubmit(session, { consumedSteps = null, nextStartUrl =
       start_url: preservedUrl,
       start_url_inherited: Boolean(preservedUrl) && remaining.length === 0,
       turn: remaining.length ? current.turn : null,
+      ...(!remaining.length ? EMPTY_CASE_CONTEXT : {}),
       steps: remaining,
       actions: remaining,
       context: [],
@@ -1205,7 +1218,10 @@ export function noteEnvFailure(session, { root = workspace() } = {}) {
   }, root);
 }
 
-export function compileDraftSteps(draft, { startUrl = '', explicitAssertions = null, allowLogin = false } = {}) {
+export function compileDraftSteps(draft, { startUrl = '', explicitAssertions = null, allowLogin = false, caseId = '' } = {}) {
+  if (draft?.design_id && draft.design_id !== caseId) {
+    throw new Error('草稿已绑定 ' + draft.design_id + '，提交时须使用同一 case_id。');
+  }
   const effectiveStartUrl = String(startUrl || draft?.start_url || '').trim();
   const rawSteps = Array.isArray(draft?.steps) ? draft.steps : (Array.isArray(draft?.actions) ? draft.actions : []);
   const isLoginDraft = allowLogin || looksLikeLoginDraft(draft) || rawSteps.some((s) => isRecord(s) && s.mode === 'login');

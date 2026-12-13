@@ -293,6 +293,16 @@ function buildOptimizationChecks(corpus) {
       && /CSS/.test(flow + recording) && /取消删除/.test(skill + recording)],
     ['iframe_and_shadow_limits', () => /frame/.test(recording) && /shadow/i.test(recording)
       && /2\s*层|两层/.test(recording) && /open/.test(recording)],
+    ['captcha_fill_target', () => /captcha","auto"[^\n]*输入框[^\n]*图/.test(skill)],
+    ['pre_auth_negative_case', () => /登录前[^\n]*no_login:true/.test(skill)],
+    ['negative_partition_method', () => skill.includes('method:"equivalence"') && skill.includes('expect_outcome:"reject"')],
+    ['review_failure_recovery', () => /approved:false[^\n]*validation\.issues/.test(skill)],
+    ['full_site_function_denominator', () => /完整测试.*子页.*等价类.*边界/.test(skill) && /可达.*不算功能/.test(skill)],
+    ['saved_cases_in_open_receipt', () => /open[^\n]*回执[^\n]*saved_cases/.test(skill) && !READ_RESOURCES.includes('saved_cases')],
+    ['bind_dsh_before_action', () => /"open","[^"]+","--plan","TC-001"/.test(skill) && /case_id:"TC-001"/.test(skill)],
+    ['full_site_business_outcomes', () => /分批.*冻结.*执行/.test(skill) && /实际结果.*焦点.*Esc/.test(skill)],
+    ['scoped_design_count', () => /限量[^\n]*scope\.set/.test(skill) && /checklist\.remaining/.test(skill)],
+    ['assert_exact_message', () => /"assert","contains","text=([^"]+)","\1"/.test(skill)],
     ['auth_non_test_vs_no_login', () => /不测登录/.test(skill) && /no_login/.test(skill) && /as_login/.test(skill)],
     ['share_sync_and_concurrency_guards', () => ['export', 'pack', 'import', 'sync'].every((cmd) => replay.includes(cmd))
       && /overwrite/.test(replay) && /--pool/.test(flow)],
@@ -316,6 +326,9 @@ function buildHoldoutChecks(root, corpus) {
   const recording = corpus.docs['references/browser-recording.md'];
   const skillDir = join(root, 'skills/autoskill');
   return [
+    ['holdout_authenticated_flow_still_requires_login', () => /需登录[^\n]*as_login:true/.test(skill)],
+    ['holdout_dsh_freeze_and_publish', () => /approved:true[^\n]*design_hash/.test(skill)
+      && /published_ids[^\n]*空列表勿报通过/.test(skill)],
     ['holdout_bundled_skills_load', async () => {
       const loaded = await bundledSkills(skillDir);
       return loaded.length >= 2

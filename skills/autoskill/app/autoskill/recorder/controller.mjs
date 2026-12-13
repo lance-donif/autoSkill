@@ -4,6 +4,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
+import { DIALOG_BLOCKED } from './transport.mjs';
 import {
   fromBrowserLoopbackUrl,
   isManagedLoopbackBlocked,
@@ -168,7 +169,7 @@ async function execute(request) {
     throw new Error(safetyDecision.reason);
   }
   if (request.args[0] === 'dialog') return perform(state, request);
-  if (state.dialog) throw new Error('请先处理浏览器对话框');
+  if (state.dialog) throw new Error(DIALOG_BLOCKED);
   let notify;
   const opened = new Promise((resolve) => { notify = () => resolve({ hasDialog: true }); });
   state.context.once('dialog', notify);

@@ -275,7 +275,9 @@ export function setScope(
     );
   }
   const items = assignDeterministicScopeIds(baseItems);
-  if (items.length > MAX_SCOPE_ITEMS) {
+  // A persisted design is projected cumulatively after each append, not imported again.
+  const designProjection = source === 'design' && !syncLifecycle;
+  if (!designProjection && items.length > MAX_SCOPE_ITEMS) {
     throw new ScopeError(`清单最多 ${MAX_SCOPE_ITEMS} 条，这次共 ${items.length} 条：先按模块分批测`);
   }
   const identity = syncLifecycle

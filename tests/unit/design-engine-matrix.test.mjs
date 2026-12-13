@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { deriveObligations } from '../../skills/autoskill/app/autoskill/coverage/obligations.mjs';
 import * as database from '../../skills/autoskill/app/autoskill/database.mjs';
 import * as inventoryMod from '../../skills/autoskill/app/autoskill/inventory/index.mjs';
 import * as paths from '../../skills/autoskill/app/autoskill/paths.mjs';
@@ -592,4 +593,24 @@ describe('Inventory <-> Design Cross-Module Contract (SQLite Roundtrip, StateGra
       rmSync(root, { recursive: true, force: true, maxRetries: 4 });
     }
   });
+});
+
+it('static content, navigation and actionable controls require different evidence', () => {
+  const controls = ['heading', 'text', 'link', 'button', 'textbox'].map(role => ({ feature_id: role, role }));
+  const { scenarios } = deriveObligations({ inventory: { controls } });
+  const types = id => scenarios.filter(s => s.feature_id === id).map(s => s.scenario_type);
+  assert.deepEqual(types('heading'), ['正常']);
+  assert.deepEqual(types('text'), ['正常']);
+  assert.deepEqual(types('link'), ['成功']);
+  assert.deepEqual(types('button'), ['成功', '失败']);
+  assert.deepEqual(types('textbox'), ['正常', '无效']);
+});
+
+it('labels alone cannot turn a navigation link or submit button into a list widget', () => {
+  const kind = (role, label) => designEngine.detectControlDesignKind({ feature_id: 'control', role, label });
+  assert.equal(kind('link', 'Click here for next page'), null);
+  assert.equal(kind('button', 'Search'), null);
+  assert.equal(kind('button', '下一页'), 'pagination');
+  assert.equal(kind('link', 'Next page'), 'pagination');
+  assert.equal(kind('searchbox', 'Search'), 'search');
 });

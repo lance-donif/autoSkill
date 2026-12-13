@@ -17,6 +17,7 @@ import * as ui from '../../skills/autoskill/app/autoskill/replay/ui.mjs';
 import { navigationCommands } from '../../skills/autoskill/app/autoskill/recorder/navigation.mjs';
 import { AttachedPage } from '../../skills/autoskill/app/autoskill/recorder/context.mjs';
 import { recordTurn } from '../../skills/autoskill/app/autoskill/recorder/turn.mjs';
+import { perform } from '../../skills/autoskill/app/autoskill/recorder/page-actions.mjs';
 import { explore } from '../../skills/autoskill/app/autoskill/jev-explore.mjs';
 import * as scope from '../../skills/autoskill/app/autoskill/test-scope.mjs';
 import { validate } from '../../skills/autoskill/app/autoskill/replay/ir.mjs';
@@ -310,4 +311,88 @@ test('完整 UI 用例回放两次发送、两次本轮断言，无起点的旧�
     assert.equal(waits.length, 2);
     assert.ok(waits.every(s => s.wait.first_ms < s.wait.elapsed_ms));
   } finally { await new Promise(resolve => server.close(resolve)); }
+}));
+
+test('默认快照可读取 frameset，指定选择器仍限定在原区域', browserTest, async () => {
+  const browser = await chromium.launch({ executablePath, headless: true, args: [...QUIET_CHROME_ARGS] });
+  try {
+    const page = await browser.newPage();
+    await page.setContent('<frameset><frame name="child"></frameset>');
+    await page.frame({ name: 'child' }).setContent('<button>Inside frame</button>');
+    const result = await perform({ page }, { args: ['snapshot'] });
+    assert.match(result.snapshot, /Inside frame/);
+    await page.setContent('<main><button>Keep</button></main><button>Outside</button>');
+    const scoped = await perform({ page }, { args: ['snapshot', '-s', 'main'] });
+    assert.match(scoped.snapshot, /Keep/);
+    assert.doesNotMatch(scoped.snapshot, /Outside/);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('快照处理加载提示并保留原文，不替用户选择确认框', browserTest, () => withTempWorkspace(async root => {
+  const srv = await startTestServer(root);
+  const site = createServer((req, res) => {
+    res.setHeader('content-type', 'text/html');
+    res.end(`<body>Ready<script>${req.url === '/alert' ? 'alert' : 'confirm'}('Notice')</script></body>`);
+  });
+  await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
+  const url = toBrowserLoopbackUrl(`http://127.0.0.1:${site.address().port}`);
+  const raw = (...args) => srv.request('/api/browser/raw', {
+    method: 'POST', headers: { 'x-autoskill-bridge': '1' }, body: { args, session: 'load-dialog', headed: false },
+  });
+  try {
+    const opened = await raw('open', url + '/alert');
+    assert.equal(opened.status, 200, opened.text);
+    const view = await raw('snapshot');
+    assert.equal(view.status, 200, view.text);
+    assert.match(view.text, /Ready/);
+    assert.match(opened.text + view.text, /Notice/);
+    await raw('open', url + '/confirm');
+    const pending = await raw('snapshot');
+    assert.match(pending.text, /Notice/);
+    assert.match((await raw('dialog', 'status')).text, /"hasDialog":true/);
+  } finally {
+    await raw('close');
+    site.close();
+    await srv.close();
+  }
+}));
+
+test('已持久化的大型设计可完整投影，外部清单仍需按批次提交', () => withTempWorkspace(root => {
+  const cases = Array.from({ length: 2023 }, (_, i) => ({ title: '操作 ' + i, case_id: 'TC-' + i }));
+  assert.throws(() => scope.setScope('external-list', cases, { root }), /清单最多/);
+  const options = { source: 'design', append: true, syncLifecycle: false, root };
+  const key = scope.taskKey('work', 'host', 'task');
+  scope.setScope(key, cases.slice(0, 1907), options);
+  const result = scope.setScope(key, cases, options);
+  assert.equal(result.items.length, 2023);
+  assert.equal(result.items.at(-1).case_id, 'TC-2022');
+}));
+
+test('generic 同名提示按快照引用定位到指定元素，不误读相邻提示', browserTest, () => withTempWorkspace(async root => {
+  const srv = await startTestServer(root);
+  const site = createServer((_req, res) => {
+    res.setHeader('content-type', 'text/html');
+    res.end('<main><div>First notice</div><div>Second notice</div></main>');
+  });
+  await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
+  const url = toBrowserLoopbackUrl(`http://127.0.0.1:${site.address().port}`);
+  const raw = (...args) => srv.request('/api/browser/raw', {
+    method: 'POST', headers: { 'x-autoskill-bridge': '1' }, body: { args, session: 'generic-target', headed: false },
+  });
+  try {
+    const opened = await raw('open', url);
+    assert.equal(opened.status, 200, opened.text);
+    const view = await raw('snapshot', '--full');
+    const ref = /generic \[ref=(e\d+)\]: Second notice/.exec(view.json?.data?.snapshot)?.[1];
+    assert.ok(ref, view.text);
+    const result = await raw('assert', 'contains', '@' + ref, 'Second notice');
+    assert.equal(result.status, 200, result.text);
+    assert.equal(result.json.data.actual, 'Second notice');
+  } finally {
+    await raw('close');
+    site.close();
+    await srv.close();
+  }
 }));

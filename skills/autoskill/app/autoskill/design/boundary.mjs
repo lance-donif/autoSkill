@@ -399,6 +399,9 @@ function isPaginationControl(ctrl, blob) {
   if (ctrl.role === 'pagination' || ctrl.pageSizeOptions || ctrl.totalPages !== null || ctrl.pageSize !== null) {
     return true;
   }
+  if (ctrl.role === 'link' || ctrl.tag === 'a') {
+    return /^(?:(?:prev(?:ious)?|next)\s*page|上一页|下一页|首页|末页|尾页)$/i.test(ctrl.label);
+  }
   return PAGINATION_HINT_RE.test(blob) && !['textbox', 'spinbutton'].includes(ctrl.role);
 }
 
@@ -411,7 +414,7 @@ function detectSpecializedListKind(ctrl, blob) {
   if (isPaginationControl(ctrl, blob)) return 'pagination';
   if (isSortControl(ctrl, blob)) return 'sort';
   if (ctrl.input_type === 'search' || ctrl.role === 'searchbox') return 'search';
-  if (SEARCH_HINT_RE.test(blob) && !ctrl.options && ctrl.tag !== 'select') return 'search';
+  if (!isNonInputActionElement(ctrl) && SEARCH_HINT_RE.test(blob) && !ctrl.options && ctrl.tag !== 'select') return 'search';
   if (ctrl.filters) return 'filter';
   if (FILTER_HINT_RE.test(blob) && (ctrl.options || ctrl.parameters || ctrl.tag === 'select' || !ctrl.tag)) {
     return 'filter';

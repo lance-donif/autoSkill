@@ -583,7 +583,11 @@ async function parseSpec(rec, token, rich = false, { fetchBox = true, browserSes
       return { locator: ref.locators[0] };
     }
     const sess = browserSession || sessionName();
-    const box = fetchBox ? await callBrowser(sess, ['get', 'box', token], { check: false, timeout: 10 }, { useAsync }) : null;
+    const reply = fetchBox ? await callBrowser(sess, ['get', 'box', token], { check: false, timeout: 10 }, { useAsync }) : null;
+    const box = reply?.box ?? null;
+    if (fetchBox && ![box?.x, box?.y, box?.width, box?.height].every(Number.isFinite)) {
+      throw new RecordError(`引用 ${token} 无有效位置，先刷新快照并确认元素可见`, { code: 'stale_ref' });
+    }
     return { ref: { role: ref.role, name: ref.name, box, ...(fetchBox ? {} : { strictBox: true }) } };
   }
   if (rich) {

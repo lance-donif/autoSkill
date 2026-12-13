@@ -115,7 +115,7 @@ export function filterSnapshotLines(fullText, { grep = null, context = 0, offset
 
 async function snapshot(state, args) {
   const rawSelector = option(args, '-s', '--selector');
-  const selector = rawSelector || 'body';
+  const selector = rawSelector || 'html > :is(body, frameset)';
   const depth = option(args, '-d', '--depth');
   const grep = option(args, '--grep');
   const contextOpt = option(args, '--context', '-C');

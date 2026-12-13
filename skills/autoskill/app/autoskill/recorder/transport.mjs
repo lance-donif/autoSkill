@@ -4,6 +4,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { readFileSync } from 'node:fs';
 
+export const DIALOG_BLOCKED = '请先处理浏览器对话框';
+
 export async function exchange({ endpoint, request }, signal) {
   for (;;) {
     signal?.throwIfAborted();

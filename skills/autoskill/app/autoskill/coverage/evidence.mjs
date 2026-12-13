@@ -748,8 +748,8 @@ function pushRecordToBuckets(buckets, record) {
 function extractCaseCoverageLinks(item) {
   const ext = isRecord(item.extensions) ? item.extensions : {};
   return {
-    feature_id: cleanText(item.feature_id ?? ext.feature_id),
-    scenario_ids: toStringList(item.covers ?? item.scenarios ?? item.scenario ?? item.scenario_id ?? ext.covers ?? ext.scenario_id),
+    feature_id: cleanText(item.feature_id ?? ext.feature_id ?? ext.design_binding?.feature_id),
+    scenario_ids: toStringList(item.covers ?? item.scenarios ?? item.scenario ?? item.scenario_id ?? ext.covers ?? ext.scenario_id ?? ext.design_binding?.scenario_id),
     boundary_ids: toStringList(item.boundary_ids ?? item.boundary_id ?? ext.boundary_ids),
     equivalence_ids: toStringList(item.equivalence_ids ?? item.equivalence_id ?? ext.equivalence_ids),
     requirement_ids: toStringList(item.requirement_ids ?? item.requirement_id ?? ext.requirement_ids),
