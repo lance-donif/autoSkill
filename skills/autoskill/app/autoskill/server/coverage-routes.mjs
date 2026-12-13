@@ -1,14 +1,15 @@
 // Coverage-driven HTTP routes: inventory, deterministic design, 8-metric coverage matrix/gaps,
 // 9-state lifecycle state machine, SQLite-persisted design.append with idempotency, and regression endpoints.
+import { randomUUID } from 'node:crypto';
 import * as browserDraft from '../browser-draft.mjs';
 import * as coverageEngine from '../coverage/index.mjs';
 import * as database from '../database.mjs';
 import * as designEngine from '../design/index.mjs';
 import * as explorationMod from '../exploration/index.mjs';
 import * as fileChanges from '../file-changes.mjs';
-import { isRecord } from '../files.mjs';
+import { isRecord, sha256, stableJson } from '../files.mjs';
 import * as inventoryMod from '../inventory/index.mjs';
-import * as metricsCache from './metrics-cache.mjs';
+import { PageError } from '../paging.mjs';
 import * as planMod from '../plan.mjs';
 import { readRequirementRecords } from '../project-files.mjs';
 import * as projects from '../projects.mjs';
@@ -17,6 +18,39 @@ import * as servicesMod from '../services/index.mjs';
 import * as sourcesMod from '../sources/index.mjs';
 import * as testScope from '../test-scope.mjs';
 import * as testingMod from '../testing/index.mjs';
+import * as metricsCache from './metrics-cache.mjs';
+
+const GAP_SNAPSHOT_TTL_MS = 120_000;
+const GAP_SNAPSHOT_MAX_SIZE = 64;
+const GAP_DEFAULT_LIMIT = 50;
+const GAP_DSH_FORCED_ALL_LIMIT = 100;
+const GAP_MAX_LIMIT = 500;
+const MATRIX_COMPACT_GAP_PREVIEW = 50;
+const DSH_MATRIX_PREVIEW_ROWS = 200;
+
+const CATEGORY_ALIASES = Object.freeze({
+  uncovered_features: 'uncovered_feature',
+  missing_scenarios: 'missing_scenario',
+  missing_boundaries: 'missing_boundary',
+  unexecuted_cases: 'unexecuted_case',
+  assertionless_cases: 'assertionless_case',
+  unreplayed_cases: 'unreplayed_case',
+  blocked_items: 'blocked_item',
+  unverified_items: 'unverified_item',
+  uncovered_requirements: 'uncovered_requirement',
+  unknown_constraints: 'unknown_constraint',
+  permission_insufficient_items: 'permission_insufficient',
+});
+
+const gapSnapshotPool = new Map();
+
+export function clearGapSnapshots() {
+  gapSnapshotPool.clear();
+}
+
+function isDshRequest(request) {
+  return request?.headers?.get?.('x-autoskill-host') === 'dsh';
+}
 
 function decodeIdentityHeader(request, name) {
   if (!request?.headers || typeof request.headers.get !== 'function') return '';
@@ -151,7 +185,74 @@ function computeProjectCoverage(projectId, { session = 'default', hostSessionId 
   };
 }
 
-function buildProjectCoverage(projectId, { session = 'default', hostSessionId = '', summaryOnly = false } = {}) {
+function ensureGapCounts(fullGaps) {
+  const items = Array.isArray(fullGaps?.items) ? fullGaps.items : [];
+  const byPriorityCounts = fullGaps?.by_priority_counts ?? {
+    P0: Array.isArray(fullGaps?.by_priority?.P0) ? fullGaps.by_priority.P0.length : 0,
+    P1: Array.isArray(fullGaps?.by_priority?.P1) ? fullGaps.by_priority.P1.length : 0,
+    P2: Array.isArray(fullGaps?.by_priority?.P2) ? fullGaps.by_priority.P2.length : 0,
+  };
+  const byCategoryCounts = fullGaps?.by_category_counts
+    ?? Object.fromEntries(
+      Object.entries(fullGaps?.by_category ?? {}).map(([key, list]) => [
+        key,
+        Array.isArray(list) ? list.length : 0,
+      ]),
+    );
+  return {
+    items,
+    total: fullGaps?.total ?? items.length,
+    by_priority_counts: byPriorityCounts,
+    by_category_counts: byCategoryCounts,
+  };
+}
+
+function compactMatrixGaps(fullGaps) {
+  const { items, total, by_priority_counts, by_category_counts } = ensureGapCounts(fullGaps);
+  return {
+    total,
+    by_priority: by_priority_counts,
+    by_priority_counts,
+    by_category_counts,
+    items: items.slice(0, MATRIX_COMPACT_GAP_PREVIEW),
+  };
+}
+
+function boundDshBucket(bucket, cap = MATRIX_COMPACT_GAP_PREVIEW) {
+  if (!isRecord(bucket) || !Array.isArray(bucket.items) || bucket.items.length <= cap) return bucket;
+  return { ...bucket, items: bucket.items.slice(0, cap), omitted: bucket.items.length - cap };
+}
+
+function slimDshMatrixPayload(compacted) {
+  const next = { ...compacted };
+  if (Array.isArray(next.matrix) && next.matrix.length > DSH_MATRIX_PREVIEW_ROWS) {
+    next.matrix_total = next.matrix.length;
+    next.matrix = next.matrix.slice(0, DSH_MATRIX_PREVIEW_ROWS);
+  }
+  if (
+    isRecord(next.summary)
+    && Array.isArray(next.summary.cases_evidence)
+    && next.summary.cases_evidence.length > DSH_MATRIX_PREVIEW_ROWS
+  ) {
+    next.summary = {
+      ...next.summary,
+      cases_evidence_total: next.summary.cases_evidence.length,
+      cases_evidence: next.summary.cases_evidence.slice(0, DSH_MATRIX_PREVIEW_ROWS),
+    };
+  }
+  next.blocked = boundDshBucket(next.blocked);
+  next.unverified = boundDshBucket(next.unverified);
+  next.unknown_scope = boundDshBucket(next.unknown_scope);
+  if (Array.isArray(next.unknown_constraints) && next.unknown_constraints.length > MATRIX_COMPACT_GAP_PREVIEW) {
+    next.unknown_constraints = next.unknown_constraints.slice(0, MATRIX_COMPACT_GAP_PREVIEW);
+  }
+  return next;
+}
+
+function buildProjectCoverage(
+  projectId,
+  { session = 'default', hostSessionId = '', summaryOnly = false, compactGaps = false, dshCompact = false } = {},
+) {
   const full = metricsCache.reading((cache) => {
     if (!cache) return computeProjectCoverage(projectId, { session, hostSessionId });
     const revRow = database.one('SELECT revision FROM state_revision WHERE id=1');
@@ -162,9 +263,503 @@ function buildProjectCoverage(projectId, { session = 'default', hostSessionId = 
       { public: true },
     );
   });
-  if (!summaryOnly) return full;
-  const { matrix: _m, gaps: _g, ...rest } = full;
-  return rest;
+  if (summaryOnly) {
+    const { matrix: _m, gaps: _g, ...rest } = full;
+    return rest;
+  }
+  if (!compactGaps && !dshCompact) return full;
+  const compacted = { ...full, gaps: compactMatrixGaps(full.gaps) };
+  return dshCompact ? slimDshMatrixPayload(compacted) : compacted;
+}
+
+function splitRawTokens(raw) {
+  if (raw === undefined || raw === null) return [];
+  if (Array.isArray(raw)) return raw.flatMap(splitRawTokens);
+  const text = String(raw).trim();
+  if (!text) return [];
+  if (text.startsWith('[') && text.endsWith(']')) {
+    let parsed = null;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+    if (Array.isArray(parsed)) return parsed.flatMap(splitRawTokens);
+  }
+  return text
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+function readQueryValues(queryParams, key) {
+  if (!queryParams) return [];
+  if (typeof queryParams.getlist === 'function') return queryParams.getlist(key);
+  if (typeof queryParams.get === 'function') {
+    const val = queryParams.get(key, null);
+    return val === null || val === undefined ? [] : [val];
+  }
+  return [];
+}
+
+function hasExplicitEmptyArrayInput(request, body, singularKey, pluralKey) {
+  const qp = request?.query_params;
+  const rec = isRecord(body) ? body : {};
+  const nested = isRecord(rec.filter) ? rec.filter : (isRecord(rec.query) ? rec.query : {});
+  const candidates = [
+    ...readQueryValues(qp, singularKey),
+    ...readQueryValues(qp, pluralKey),
+    rec[singularKey],
+    rec[pluralKey],
+    nested[singularKey],
+    nested[pluralKey],
+  ];
+  return candidates.some(
+    (val) =>
+      (Array.isArray(val) && splitRawTokens(val).length === 0)
+      || (typeof val === 'string' && val.trim() === '[]'),
+  );
+}
+
+function collectFilterValues(request, body, singularKey, pluralKey) {
+  const qp = request?.query_params;
+  const rec = isRecord(body) ? body : {};
+  const nested = isRecord(rec.filter) ? rec.filter : (isRecord(rec.query) ? rec.query : {});
+  return splitRawTokens([
+    ...readQueryValues(qp, singularKey),
+    ...readQueryValues(qp, pluralKey),
+    rec[singularKey],
+    rec[pluralKey],
+    nested[singularKey],
+    nested[pluralKey],
+  ]);
+}
+
+function parseOptionalBoolean(rawVal, fallback = undefined) {
+  if (rawVal === undefined || rawVal === null || rawVal === '') return fallback;
+  if (typeof rawVal === 'boolean') return rawVal;
+  const text = String(rawVal).trim().toLowerCase();
+  if (['1', 'true', 't', 'yes', 'y', 'on'].includes(text)) return true;
+  if (['0', 'false', 'f', 'no', 'n', 'off'].includes(text)) return false;
+  return fallback;
+}
+
+function pickScalarParam(request, body, key) {
+  const rec = isRecord(body) ? body : {};
+  if (rec[key] !== undefined && rec[key] !== null && rec[key] !== '') return rec[key];
+  const nested = isRecord(rec.filter) ? rec.filter : (isRecord(rec.query) ? rec.query : {});
+  if (nested[key] !== undefined && nested[key] !== null && nested[key] !== '') return nested[key];
+  if (request?.query_params?.has?.(key)) return request.query_params.get(key);
+  return undefined;
+}
+
+function parseExplicitLimit(rawLimit) {
+  if (rawLimit === undefined) return null;
+  const text = String(rawLimit).trim();
+  if (!/^[+-]?[0-9]+$/.test(text)) {
+    throw new PageError('每页数量 limit 需要是正整数', 'validation_error');
+  }
+  const parsed = Number.parseInt(text, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new PageError('每页数量 limit 需要是正整数', 'validation_error');
+  }
+  return Math.min(GAP_MAX_LIMIT, parsed);
+}
+
+function extractGapQueryOptions(request, body) {
+  const prioritySet = new Set(
+    collectFilterValues(request, body, 'priority', 'priorities').map((t) => t.toUpperCase()),
+  );
+  const categorySet = new Set(
+    collectFilterValues(request, body, 'category', 'categories').map((t) => {
+      const lower = t.toLowerCase();
+      return CATEGORY_ALIASES[lower] || lower;
+    }),
+  );
+  const featureSet = new Set(collectFilterValues(request, body, 'feature_id', 'feature_ids'));
+  const hasPriorityFilter =
+    prioritySet.size > 0 || hasExplicitEmptyArrayInput(request, body, 'priority', 'priorities');
+  const hasCategoryFilter =
+    categorySet.size > 0 || hasExplicitEmptyArrayInput(request, body, 'category', 'categories');
+  const hasFeatureFilter =
+    featureSet.size > 0 || hasExplicitEmptyArrayInput(request, body, 'feature_id', 'feature_ids');
+  const hasFilter = hasPriorityFilter || hasCategoryFilter || hasFeatureFilter;
+  const filterKey = sha256(
+    stableJson({
+      hasPriorityFilter,
+      hasCategoryFilter,
+      hasFeatureFilter,
+      priorities: [...prioritySet].sort(),
+      categories: [...categorySet].sort(),
+      feature_ids: [...featureSet].sort(),
+    }),
+  ).slice(0, 12);
+
+  const rawCursor = pickScalarParam(request, body, 'cursor');
+  const hasCursor =
+    isRecord(rawCursor) || (rawCursor !== undefined && String(rawCursor).trim() !== '');
+  const explicitLimit = parseExplicitLimit(pickScalarParam(request, body, 'limit'));
+  const allFlag = parseOptionalBoolean(pickScalarParam(request, body, 'all'), false);
+  const compactGaps = parseOptionalBoolean(pickScalarParam(request, body, 'compact_gaps'), false);
+  const strictRevision = parseOptionalBoolean(
+    pickScalarParam(request, body, 'strict_revision'),
+    undefined,
+  );
+  const autoResetOnChange = parseOptionalBoolean(
+    pickScalarParam(request, body, 'auto_reset_on_change'),
+    undefined,
+  );
+  const forceRefresh = parseOptionalBoolean(
+    pickScalarParam(request, body, 'force_refresh'),
+    false,
+  );
+
+  return {
+    isDsh: isDshRequest(request),
+    prioritySet,
+    categorySet,
+    featureSet,
+    hasPriorityFilter,
+    hasCategoryFilter,
+    hasFeatureFilter,
+    hasFilter,
+    filterKey,
+    rawCursor: hasCursor ? rawCursor : null,
+    hasCursor,
+    explicitLimit,
+    allFlag,
+    compactGaps,
+    strictRevision,
+    autoResetOnChange,
+    forceRefresh,
+  };
+}
+
+function matchesGapFilters(
+  item,
+  { prioritySet, categorySet, featureSet, hasPriorityFilter, hasCategoryFilter, hasFeatureFilter },
+) {
+  if (hasPriorityFilter && !prioritySet.has(String(item.priority || '').toUpperCase())) {
+    return false;
+  }
+  if (hasCategoryFilter) {
+    const itemCat = String(item.category || '').toLowerCase();
+    const matchedCat =
+      categorySet.has(itemCat)
+      || (categorySet.has('permission_insufficient') && item.permission_insufficient === true);
+    if (!matchedCat) return false;
+  }
+  if (hasFeatureFilter && !featureSet.has(String(item.feature_id || '').trim())) {
+    return false;
+  }
+  return true;
+}
+
+function resolveGapPagingMode({ isDsh, explicitLimit, hasCursor, allFlag, filteredCount }) {
+  if (allFlag && hasCursor) {
+    throw new PageError('all 不能与分页游标 cursor 同时使用', 'validation_error');
+  }
+  if (allFlag) {
+    if (isDsh && filteredCount > GAP_MAX_LIMIT) {
+      return { isPaged: true, limit: explicitLimit ?? GAP_DSH_FORCED_ALL_LIMIT };
+    }
+    return { isPaged: false, limit: filteredCount };
+  }
+  if (isDsh || explicitLimit !== null || hasCursor) {
+    return { isPaged: true, limit: explicitLimit ?? GAP_DEFAULT_LIMIT };
+  }
+  return { isPaged: false, limit: filteredCount };
+}
+
+function computeGapRevision(cov, totalGaps, filteredItems) {
+  const itemsFingerprint = sha256(JSON.stringify(filteredItems));
+  return sha256(
+    JSON.stringify({
+      design_version: cov.design_version ?? null,
+      design_hash: cov.design_hash ?? null,
+      gaps_total: totalGaps,
+      filtered_count: filteredItems.length,
+      items_sha256: itemsFingerprint,
+    }),
+  ).slice(0, 16);
+}
+
+function encodeGapCursor(payload) {
+  return Buffer.from(
+    JSON.stringify({
+      snapshot_id: payload.snapshot_id,
+      revision: payload.revision,
+      offset: payload.offset,
+      filter_key: payload.filter_key,
+    }),
+    'utf8',
+  ).toString('base64url');
+}
+
+function parseRawCursorObject(rawCursor) {
+  if (isRecord(rawCursor)) return rawCursor;
+  if (typeof rawCursor !== 'string') return null;
+  const text = rawCursor.trim();
+  if (!text) return null;
+  if (text.startsWith('{')) return JSON.parse(text);
+  if (!/^[A-Za-z0-9+/_=-]+$/.test(text)) return null;
+  return JSON.parse(Buffer.from(text, 'base64url').toString('utf8'));
+}
+
+function isValidDecodedCursor(parsed) {
+  return (
+    isRecord(parsed)
+    && typeof parsed.snapshot_id === 'string'
+    && Boolean(parsed.snapshot_id.trim())
+    && typeof parsed.revision === 'string'
+    && Boolean(parsed.revision.trim())
+    && Number.isSafeInteger(parsed.offset)
+    && parsed.offset >= 0
+    && typeof parsed.filter_key === 'string'
+    && Boolean(parsed.filter_key.trim())
+  );
+}
+
+function decodeGapCursor(rawCursor, expectedFilterKey) {
+  let parsed = null;
+  try {
+    parsed = parseRawCursorObject(rawCursor);
+  } catch {
+    parsed = null;
+  }
+  if (!isValidDecodedCursor(parsed)) {
+    throw new PageError(
+      'cursor_invalid: 分页游标格式非法，请不带 cursor 从第一页重新查询',
+      'cursor_invalid',
+    );
+  }
+  if (parsed.filter_key !== expectedFilterKey) {
+    throw new PageError(
+      'cursor_invalid: 分页游标与当前过滤条件不匹配，请不带 cursor 从第一页重新查询',
+      'cursor_invalid',
+    );
+  }
+  return parsed;
+}
+
+function pruneGapSnapshots(now) {
+  for (const [id, entry] of gapSnapshotPool) {
+    if (now >= entry.expires_at) gapSnapshotPool.delete(id);
+  }
+}
+
+function saveGapSnapshot({ snapshotId = null, projectId, filterKey, revision, counts, filteredItems, now }) {
+  pruneGapSnapshots(now);
+  const id = snapshotId || `s_${randomUUID().replaceAll('-', '').slice(0, 10)}`;
+  if (!gapSnapshotPool.has(id) && gapSnapshotPool.size >= GAP_SNAPSHOT_MAX_SIZE) {
+    const oldestKey = gapSnapshotPool.keys().next().value;
+    if (oldestKey !== undefined) gapSnapshotPool.delete(oldestKey);
+  }
+  const entry = {
+    snapshot_id: id,
+    project_id: projectId,
+    filter_key: filterKey,
+    revision,
+    created_at: now,
+    expires_at: now + GAP_SNAPSHOT_TTL_MS,
+    total: counts.total,
+    by_priority_counts: counts.by_priority_counts,
+    by_category_counts: counts.by_category_counts,
+    items: filteredItems,
+  };
+  gapSnapshotPool.set(id, entry);
+  return entry;
+}
+
+function findMatchingSnapshot(cursorObj, projectId, filterKey, now) {
+  pruneGapSnapshots(now);
+  const existing = gapSnapshotPool.get(cursorObj.snapshot_id);
+  if (!existing) return null;
+  if (existing.project_id !== projectId || existing.filter_key !== filterKey) return null;
+  if (existing.revision !== cursorObj.revision) return null;
+  return existing;
+}
+
+function resolveCursorSnapshot({
+  cursorObj,
+  projectId,
+  filterKey,
+  currentRevision,
+  counts,
+  filteredItems,
+  opts,
+  now,
+}) {
+  const validSnap = findMatchingSnapshot(cursorObj, projectId, filterKey, now);
+  if (validSnap && !opts.forceRefresh && !(opts.strictRevision === true && currentRevision !== validSnap.revision)) {
+    return {
+      snap: validSnap,
+      offset: cursorObj.offset,
+      revisionChanged: currentRevision !== validSnap.revision,
+    };
+  }
+  if (currentRevision === cursorObj.revision) {
+    const rehydrated = saveGapSnapshot({
+      snapshotId: cursorObj.snapshot_id,
+      projectId,
+      filterKey,
+      revision: currentRevision,
+      counts,
+      filteredItems,
+      now,
+    });
+    return { snap: rehydrated, offset: cursorObj.offset, revisionChanged: false };
+  }
+  if (opts.strictRevision === false) {
+    const relaxed = saveGapSnapshot({ projectId, filterKey, revision: currentRevision, counts, filteredItems, now });
+    return { snap: relaxed, offset: Math.min(cursorObj.offset, filteredItems.length), revisionChanged: true };
+  }
+  if (opts.forceRefresh && opts.autoResetOnChange !== false) {
+    const refreshed = saveGapSnapshot({ projectId, filterKey, revision: currentRevision, counts, filteredItems, now });
+    return { snap: refreshed, offset: 0, revisionChanged: true };
+  }
+  throw new PageError(
+    'cursor_expired: 覆盖缺口版本已更新，请不带 cursor 从第一页重新查询',
+    'cursor_expired',
+  );
+}
+
+function groupItemsByPriority(items) {
+  const grouped = { P0: [], P1: [], P2: [] };
+  for (const item of items) {
+    if (grouped[item.priority]) grouped[item.priority].push(item);
+  }
+  return grouped;
+}
+
+function buildGapsResponseObject({ fullGaps, activeSnap, pageItems, useCompactGaps, hasFilter }) {
+  if (useCompactGaps) {
+    return {
+      total: activeSnap.total,
+      filtered_total: activeSnap.items.length,
+      by_priority: activeSnap.by_priority_counts,
+      by_priority_counts: activeSnap.by_priority_counts,
+      by_category_counts: activeSnap.by_category_counts,
+      items: pageItems,
+    };
+  }
+  if (!hasFilter) {
+    return {
+      ...fullGaps,
+      by_priority_counts: activeSnap.by_priority_counts,
+      by_category_counts: activeSnap.by_category_counts,
+      filtered_total: activeSnap.items.length,
+      items: pageItems,
+    };
+  }
+  return {
+    ...fullGaps,
+    total: activeSnap.total,
+    filtered_total: activeSnap.items.length,
+    by_priority: groupItemsByPriority(pageItems),
+    by_priority_counts: activeSnap.by_priority_counts,
+    by_category_counts: activeSnap.by_category_counts,
+    items: pageItems,
+  };
+}
+
+export function paginateCoverageGaps(cov, { request = null, body = null, now = Date.now() } = {}) {
+  const fullGaps = cov.gaps ?? { total: 0, by_priority: { P0: [], P1: [], P2: [] }, by_category: {}, items: [] };
+  const counts = ensureGapCounts(fullGaps);
+  const opts = extractGapQueryOptions(request, body);
+  const filtered = opts.hasFilter
+    ? counts.items.filter((item) => matchesGapFilters(item, opts))
+    : counts.items;
+  const pagingMode = resolveGapPagingMode({
+    isDsh: opts.isDsh,
+    explicitLimit: opts.explicitLimit,
+    hasCursor: opts.hasCursor,
+    allFlag: opts.allFlag,
+    filteredCount: filtered.length,
+  });
+  const currentRevision = computeGapRevision(cov, counts.total, filtered);
+
+  let activeSnap;
+  let offset = 0;
+  let revisionChanged = false;
+  if (opts.hasCursor) {
+    const cursorObj = decodeGapCursor(opts.rawCursor, opts.filterKey);
+    const resolved = resolveCursorSnapshot({
+      cursorObj,
+      projectId: cov.project_id,
+      filterKey: opts.filterKey,
+      currentRevision,
+      counts,
+      filteredItems: filtered,
+      opts,
+      now,
+    });
+    activeSnap = resolved.snap;
+    offset = resolved.offset;
+    revisionChanged = resolved.revisionChanged;
+  } else {
+    activeSnap = saveGapSnapshot({
+      projectId: cov.project_id,
+      filterKey: opts.filterKey,
+      revision: currentRevision,
+      counts,
+      filteredItems: filtered,
+      now,
+    });
+  }
+
+  const activeList = activeSnap.items;
+  const pageItems = pagingMode.isPaged
+    ? activeList.slice(offset, offset + pagingMode.limit)
+    : activeList;
+  const nextOffset = offset + pageItems.length;
+  const hasMore = pagingMode.isPaged && nextOffset < activeList.length;
+  const nextCursor = hasMore
+    ? encodeGapCursor({
+        snapshot_id: activeSnap.snapshot_id,
+        revision: activeSnap.revision,
+        offset: nextOffset,
+        filter_key: opts.filterKey,
+      })
+    : null;
+  const useCompactGaps = opts.isDsh || pagingMode.isPaged || opts.compactGaps;
+
+  return {
+    project_id: cov.project_id,
+    task_id: cov.task_id,
+    lifecycle_phase: cov.lifecycle_phase,
+    design_version: cov.design_version ?? null,
+    design_hash: cov.design_hash ?? null,
+    gaps: buildGapsResponseObject({
+      fullGaps,
+      activeSnap,
+      pageItems,
+      useCompactGaps,
+      hasFilter: opts.hasFilter,
+    }),
+    page: {
+      snapshot_id: activeSnap.snapshot_id,
+      total: activeList.length,
+      returned: pageItems.length,
+      offset,
+      limit: pagingMode.limit,
+      has_more: hasMore,
+      next_cursor: nextCursor,
+      revision: activeSnap.revision,
+      latest_revision: currentRevision,
+      revision_changed: revisionChanged,
+    },
+    metrics: cov.metrics,
+    completion_gate: cov.completion_gate,
+  };
+}
+
+export function handleCoverageGaps(projectId, request, body = null) {
+  const cov = buildProjectCoverage(projectId, {
+    session: sessionFrom(request, body),
+    hostSessionId: hostSessionFrom(request, body),
+  });
+  return paginateCoverageGaps(cov, { request, body });
 }
 
 export function handleInventoryScan(projectId, body) {
@@ -264,7 +859,7 @@ function resolveDesignGateReady(validationPassed, coverage, inventory, body, has
   return coverage.design_gate?.passed !== false;
 }
 
-export function handleDesignReview(projectId, body, session, hostSessionId = '') {
+export function handleDesignReview(projectId, body, session, hostSessionId = '', { dshHost = false } = {}) {
   projects.get(projectId);
   const inventory = inventoryMod.getInventory(projectId);
   const existingCases = projects.cases(projectId, { activeOnly: true });
@@ -330,7 +925,7 @@ export function handleDesignReview(projectId, body, session, hostSessionId = '')
     validation,
     design_gate: coverage.design_gate,
     metrics: coverage.metrics,
-    gaps: coverage.gaps,
+    gaps: dshHost ? compactMatrixGaps(coverage.gaps) : coverage.gaps,
     freeze,
     ...(freeze
       ? {
@@ -417,7 +1012,7 @@ export function register(app) {
 
   app.post(
     '/api/projects/{project_id}/inventory/scan',
-    { body: { required: false } },
+    { body: { required: false, default: {} } },
     ({ request, body }) => handleInventoryScan(request.path_params.project_id, body ?? {}),
   );
 
@@ -450,7 +1045,7 @@ export function register(app) {
 
   app.post(
     '/api/projects/{project_id}/design/generate',
-    { body: { required: false } },
+    { body: { required: false, default: {} } },
     ({ request, body }) =>
       handleDesignGenerate(
         request.path_params.project_id,
@@ -461,19 +1056,20 @@ export function register(app) {
 
   app.post(
     '/api/projects/{project_id}/design/review',
-    { body: { required: false } },
+    { body: { required: false, default: {} } },
     ({ request, body }) =>
       handleDesignReview(
         request.path_params.project_id,
         body ?? {},
         sessionFrom(request, body),
         hostSessionFrom(request, body),
+        { dshHost: isDshRequest(request) },
       ),
   );
 
   app.post(
     '/api/projects/{project_id}/design/append',
-    { body: { required: false } },
+    { body: { required: false, default: {} } },
     ({ request, body }) =>
       handleDesignAppend(
         request.path_params.project_id,
@@ -484,33 +1080,35 @@ export function register(app) {
   );
 
   app.get('/api/projects/{project_id}/coverage/matrix', {
-    query: { summary_only: { type: 'bool', default: false } },
-  }, ({ request, summary_only: summaryOnly }) =>
-    buildProjectCoverage(request.path_params.project_id, {
+    query: {
+      summary_only: { type: 'bool', default: false },
+      compact_gaps: { type: 'bool', default: false },
+    },
+  }, ({ request, summary_only: summaryOnly, compact_gaps: compactGaps }) => {
+    const dshCompact = isDshRequest(request);
+    return buildProjectCoverage(request.path_params.project_id, {
       session: sessionFrom(request),
       hostSessionId: hostSessionFrom(request),
       summaryOnly,
-    }),
+      compactGaps: compactGaps || dshCompact,
+      dshCompact,
+    });
+  });
+
+  app.get('/api/projects/{project_id}/coverage/gaps', ({ request }) =>
+    handleCoverageGaps(request.path_params.project_id, request, null),
   );
 
-  app.get('/api/projects/{project_id}/coverage/gaps', ({ request }) => {
-    const cov = buildProjectCoverage(request.path_params.project_id, {
-      session: sessionFrom(request),
-      hostSessionId: hostSessionFrom(request),
-    });
-    return {
-      project_id: cov.project_id,
-      task_id: cov.task_id,
-      lifecycle_phase: cov.lifecycle_phase,
-      gaps: cov.gaps,
-      metrics: cov.metrics,
-      completion_gate: cov.completion_gate,
-    };
-  });
+  app.post(
+    '/api/projects/{project_id}/coverage/gaps',
+    { body: { required: false, default: {} } },
+    ({ request, body }) =>
+      handleCoverageGaps(request.path_params.project_id, request, body ?? {}),
+  );
 
   app.post(
     '/api/projects/{project_id}/regression/prepare',
-    { body: { required: false } },
+    { body: { required: false, default: {} } },
     ({ request, body }) => handleRegressionPrepare(request.path_params.project_id, body ?? {}),
   );
 
@@ -547,7 +1145,7 @@ export function register(app) {
 
   app.post(
     '/api/projects/{project_id}/services/impact',
-    { body: { required: false } },
+    { body: { required: false, default: {} } },
     ({ request, body }) => {
       const projectId = request.path_params.project_id;
       projects.get(projectId);
@@ -560,7 +1158,7 @@ export function register(app) {
 
   app.post(
     '/api/projects/{project_id}/sources/reconcile',
-    { body: { required: false } },
+    { body: { required: false, default: {} } },
     ({ request, body }) => {
       const projectId = request.path_params.project_id;
       projects.get(projectId);

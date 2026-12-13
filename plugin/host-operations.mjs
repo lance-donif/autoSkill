@@ -82,11 +82,25 @@ const pick = (query, fields) =>
     fields.filter((field) => query[field] !== undefined).map((field) => [field, query[field]]),
   );
 
+function serializeArrayQueryValue(list) {
+  const scalars = list
+    .filter((item) => item !== undefined && item !== null && typeof item !== 'object')
+    .map((item) => String(item).trim())
+    .filter(Boolean);
+  return scalars.length ? scalars.join(',') : '[]';
+}
+
 function scalarQuery(payload, identity = null) {
   const query = {};
   for (const [key, value] of Object.entries(payload ?? {})) {
     if (['project_id', 'binding_id', 'binding_token', 'idempotency_key'].includes(key)) continue;
-    if (value === undefined || value === null || typeof value === 'object') continue;
+    if (value === undefined || value === null) continue;
+    if (Array.isArray(value)) {
+      const joined = serializeArrayQueryValue(value);
+      if (joined !== undefined) query[key] = joined;
+      continue;
+    }
+    if (typeof value === 'object') continue;
     query[key] = value;
   }
   if (!query.session && !query.task_id && identity?.task_session_id) {
@@ -107,12 +121,27 @@ function sessionEnvelope(payload, identity) {
 }
 
 function coverageRoute(operation, payload, identity, body) {
+  if (operation === 'coverage.gaps') {
+    const projectId = target(payload, identity, 'project_id');
+    return {
+      method: 'POST',
+      path: queryPath(
+        `/api/projects/${encodeURIComponent(projectId)}/coverage/gaps`,
+        scalarQuery(payload, identity),
+      ),
+      body: { ...sessionEnvelope(payload, identity), ...payload, project_id: projectId },
+    };
+  }
   const getSuffix = COVERAGE_GET_ROUTES[operation];
   if (getSuffix) {
     const project = encoded(payload, identity, 'project_id');
+    const query = scalarQuery(payload, identity);
+    if (operation === 'coverage.status' && query.compact_gaps === undefined) {
+      query.compact_gaps = 'true';
+    }
     return {
       method: 'GET',
-      path: queryPath(`/api/projects/${project}${getSuffix}`, scalarQuery(payload, identity)),
+      path: queryPath(`/api/projects/${project}${getSuffix}`, query),
     };
   }
   const postSuffix = COVERAGE_POST_ROUTES[operation];

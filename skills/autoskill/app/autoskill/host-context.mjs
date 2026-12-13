@@ -173,9 +173,17 @@ function queryDesignProgress(connection, projectId, taskSessionId, activeCaseIds
   return { designCases: rows.length, executedCases, unpublishedPassed };
 }
 
-function matchesDraftScope(parsed, hostSessionId, projectId, taskSessionId, isDefaultName) {
+function matchesDraftScope(parsed, hostSessionId, projectId, taskSessionId, isDefaultName, agentId = '') {
   if (!isRecord(parsed)) return false;
   if (projectId && parsed.project_id && parsed.project_id !== projectId) return false;
+  const cleanAgent = typeof agentId === 'string' ? agentId.trim() : '';
+  const draftAgent = typeof parsed.agent_id === 'string' ? parsed.agent_id.trim() : '';
+  if (cleanAgent && cleanAgent !== 'main') {
+    if (draftAgent && draftAgent !== cleanAgent) return false;
+    if (!draftAgent && !isDefaultName) return false;
+  } else if (draftAgent && draftAgent !== 'main') {
+    return false;
+  }
   const hostOk = Boolean(hostSessionId)
     && (parsed.host_session_id === hostSessionId || (isDefaultName && !parsed.host_session_id));
   const taskOk = Boolean(taskSessionId)
@@ -184,14 +192,17 @@ function matchesDraftScope(parsed, hostSessionId, projectId, taskSessionId, isDe
   return hostOk || taskOk;
 }
 
-function readDraftSummary(hostSessionId, projectId, taskSessionId, root) {
+function readDraftSummary(hostSessionId, projectId, taskSessionId, root, agentId = '') {
   const dir = join(paths.localPath(root), 'browser-drafts');
   if ((!hostSessionId && !taskSessionId) || !isDirectory(dir)) return { unverifiedWrites: 0, blocker: null };
+  const cleanAgent = typeof agentId === 'string' ? agentId.trim() : '';
   const defaults = hostSessionId
-    ? new Set([
-      `dsh-${sha256(JSON.stringify(hostSessionId)).slice(0, 12)}.json`,
-      `dsh-${sha256(String(hostSessionId)).slice(0, 12)}.json`,
-    ])
+    ? (cleanAgent && cleanAgent !== 'main'
+      ? new Set([`dsh-${sha256(JSON.stringify([hostSessionId, cleanAgent])).slice(0, 12)}.json`])
+      : new Set([
+        `dsh-${sha256(JSON.stringify(hostSessionId)).slice(0, 12)}.json`,
+        `dsh-${sha256(String(hostSessionId)).slice(0, 12)}.json`,
+      ]))
     : new Set();
   let files = [];
   try {
@@ -202,7 +213,7 @@ function readDraftSummary(hostSessionId, projectId, taskSessionId, root) {
   const matched = [];
   for (const name of files) {
     const parsed = readJsonQuiet(join(dir, name));
-    if (matchesDraftScope(parsed, hostSessionId, projectId, taskSessionId, defaults.has(name))) {
+    if (matchesDraftScope(parsed, hostSessionId, projectId, taskSessionId, defaults.has(name), cleanAgent)) {
       matched.push(parsed);
     }
   }
@@ -242,7 +253,7 @@ function hasActiveRecording(projectId, taskSessionId, hostSessionId, root) {
   return false;
 }
 
-export function projectSummary(connection, binding, hostSessionId, root = paths.workspace()) {
+export function projectSummary(connection, binding, hostSessionId, root = paths.workspace(), agentId = '') {
   const projectId = binding?.project_id || null;
   const taskSessionId = binding?.task_session_id || '';
   const { publishedCases, activeCaseIds } = queryPublishedCases(connection, projectId);
@@ -253,7 +264,7 @@ export function projectSummary(connection, binding, hostSessionId, root = paths.
     activeCaseIds,
     root,
   );
-  const { unverifiedWrites, blocker } = readDraftSummary(hostSessionId, projectId, taskSessionId, root);
+  const { unverifiedWrites, blocker } = readDraftSummary(hostSessionId, projectId, taskSessionId, root, agentId);
   const activeRecording = hasActiveRecording(projectId, taskSessionId, hostSessionId, root);
   const stagedCases = projectId
     ? candidatePublication.listPendingStaged(projectId, root).reduce((sum, task) => sum + (Array.isArray(task.cases) ? task.cases.length : 0), 0)
@@ -472,7 +483,7 @@ function emptyResult(bindingPage, selected) {
 
 export async function read(host, hostSessionId, {
   bindingId = null, limit = 20, cursor = null, runsLimit = 10, runsCursor = null, revisionOnly = false,
-  root = paths.workspace(), deps = null,
+  agentId = '', root = paths.workspace(), deps = null,
 } = {}) {
   bindings.identity(host, hostSessionId);
   let helpers = deps;
@@ -523,7 +534,7 @@ export async function read(host, hostSessionId, {
         pending: pendingSummary(connection, value, workflow, counts),
         reports,
         refs: buildReferences(value, workflow, runs),
-        summary: projectSummary(connection, value, hostSessionId, root),
+        summary: projectSummary(connection, value, hostSessionId, root, agentId),
         cli_context: {
           session_id: value.task_session_id,
           host,
@@ -534,7 +545,7 @@ export async function read(host, hostSessionId, {
         },
       });
     } else {
-      const unboundSummary = projectSummary(connection, null, hostSessionId, root);
+      const unboundSummary = projectSummary(connection, null, hostSessionId, root, agentId);
       if (unboundSummary.gate !== 'READ_ONLY') result.summary = unboundSummary;
     }
     return { ...result, context_revision: paging.revision(result), state_revision: rev };

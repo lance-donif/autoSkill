@@ -27,6 +27,13 @@ function ordered(value) {
 
 export const hash = (value) => createHash('sha256').update(typeof value === 'string' ? value : JSON.stringify(ordered(value))).digest('hex');
 
+export function scopeKeyFor(hostSessionId, agentId = 'main') {
+  const cleanAgent = typeof agentId === 'string' ? agentId.trim() : '';
+  return cleanAgent && cleanAgent !== 'main'
+    ? JSON.stringify([hostSessionId, cleanAgent])
+    : hostSessionId;
+}
+
 export function compactCoverageSummary(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const compact = {};
@@ -94,6 +101,8 @@ export function extractLifecycleState(source) {
 
   const projectId = firstDefined(sources, ['project_id']) ?? source?.identity?.project_id ?? source?.binding?.project_id;
   assignTextField(result, 'project_id', projectId, 120);
+  const agentId = firstDefined(sources, ['agent_id']) ?? source?.identity?.agent_id;
+  assignTextField(result, 'agent_id', agentId, 120);
   assignTextField(result, 'phase', firstDefined(sources, ['phase', 'current_phase', 'lifecycle_phase']), 60);
 
   const designVersion = firstDefined(sources, ['design_version']) ?? dataDesign?.version;
@@ -118,11 +127,14 @@ export function mergeLifecycleState(saved, incoming) {
   const patch = incoming && typeof incoming === 'object' ? incoming : null;
   if (!base && !patch) return null;
   if (!patch) return { ...base };
-  if (!base || (patch.project_id && base.project_id && patch.project_id !== base.project_id)) {
+  const differentProject = Boolean(patch.project_id && base?.project_id && patch.project_id !== base.project_id);
+  const differentAgent = Boolean(patch.agent_id && base?.agent_id && patch.agent_id !== base.agent_id);
+  if (!base || differentProject || differentAgent) {
     return { ...patch };
   }
   const merged = { ...base };
   if (patch.project_id) merged.project_id = patch.project_id;
+  if (patch.agent_id) merged.agent_id = patch.agent_id;
   for (const field of LIFECYCLE_FIELDS) {
     if (patch[field] !== undefined && patch[field] !== null) merged[field] = patch[field];
   }
@@ -135,54 +147,54 @@ export class HostJournal {
     this.pending = new Map();
   }
 
-  path(hostSessionId, requestId) {
-    return join(this.folder, hash([hostSessionId, requestId]) + '.json');
+  path(scopeKey, requestId) {
+    return join(this.folder, hash([scopeKey, requestId]) + '.json');
   }
 
-  lifecyclePath(hostSessionId) {
-    return join(this.folder, 'lifecycle-' + hash(hostSessionId) + '.json');
+  lifecyclePath(scopeKey) {
+    return join(this.folder, 'lifecycle-' + hash(scopeKey) + '.json');
   }
 
-  async get(hostSessionId, requestId) {
-    try { return JSON.parse(await readFile(this.path(hostSessionId, requestId), 'utf8')); }
+  async get(scopeKey, requestId) {
+    try { return JSON.parse(await readFile(this.path(scopeKey, requestId), 'utf8')); }
     catch (error) {
       if (error.code === 'ENOENT') return null;
       throw error;
     }
   }
 
-  async save(hostSessionId, requestId, value) {
+  async save(scopeKey, requestId, value) {
     await mkdir(this.folder, { recursive: true });
-    const file = this.path(hostSessionId, requestId);
+    const file = this.path(scopeKey, requestId);
     const temporary = file + '.' + randomUUID() + '.tmp';
     await writeFile(temporary, JSON.stringify(value), { encoding: 'utf8', flag: 'wx' });
     await rename(temporary, file);
     return value;
   }
 
-  async getLifecycle(hostSessionId) {
-    try { return JSON.parse(await readFile(this.lifecyclePath(hostSessionId), 'utf8')); }
+  async getLifecycle(scopeKey) {
+    try { return JSON.parse(await readFile(this.lifecyclePath(scopeKey), 'utf8')); }
     catch (error) {
       if (error.code === 'ENOENT') return null;
       throw error;
     }
   }
 
-  async saveLifecycle(hostSessionId, patch) {
+  async saveLifecycle(scopeKey, patch) {
     const extracted = extractLifecycleState(patch);
     if (!extracted) return null;
-    const existing = await this.getLifecycle(hostSessionId);
+    const existing = await this.getLifecycle(scopeKey);
     const merged = { ...mergeLifecycleState(existing, extracted), updated_at: new Date().toISOString() };
     await mkdir(this.folder, { recursive: true });
-    const file = this.lifecyclePath(hostSessionId);
+    const file = this.lifecyclePath(scopeKey);
     const temporary = file + '.' + randomUUID() + '.tmp';
     await writeFile(temporary, JSON.stringify(merged), { encoding: 'utf8', flag: 'wx' });
     await rename(temporary, file);
     return merged;
   }
 
-  async serial(hostSessionId, requestId, action) {
-    const key = hash([hostSessionId, requestId]);
+  async serial(scopeKey, requestId, action) {
+    const key = hash([scopeKey, requestId]);
     const before = this.pending.get(key);
     const promise = (before ? before.catch(() => undefined) : Promise.resolve()).then(action);
     this.pending.set(key, promise);

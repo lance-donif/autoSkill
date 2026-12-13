@@ -150,7 +150,7 @@ function CoverageMetricCard({ spec, metric }) {
   const isUnknown = metric.unknown || metric.ratio === null;
   const hasCounts = metric.covered !== null && metric.total !== null;
   const note = isUnknown
-    ? '分母未知或暂无样本（不计 100%）'
+    ? '分母未知或暂无样本（不计满分）'
     : (hasCounts ? `${fmtNumber(metric.covered)} / ${fmtNumber(metric.total)}` : '实测覆盖');
   return h('div', { class: 'kpi' },
     h('span', { class: 'kpi-label' }, spec.label,

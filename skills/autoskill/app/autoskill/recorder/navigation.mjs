@@ -41,20 +41,93 @@ export function navigationCommands(page, save, cancelled = () => false, options 
     const nodes = await page.$$(navigation);
     const lines = [];
     try {
-      const rows = await page.evaluate(list => list.map(el => {
-        if (!el.isConnected || !el.getClientRects().length || el.matches(':disabled,[aria-disabled=true]') ||
-          getComputedStyle(el).visibility !== 'visible' || el.closest('[inert],[aria-hidden=true]')) return null;
-        const link = el.closest('a[href]');
-        if (link && (link.origin !== location.origin || link.download || link.target && link.target !== '_self')) return null;
-        if (el.form && /submit|reset|image/.test(el.type)) return null;
-        const role = el.getAttribute('role') || (link ? 'link' : el.tagName === 'BUTTON' ? 'button' : 'textbox');
-        const name = (el.getAttribute('aria-label') || el.innerText || el.placeholder || el.title || '').trim().replace(/\s+/g, ' ').slice(0, 100);
-        return name ? { name, role, href: link?.href || '' } : null;
-      }), nodes);
+      const rows = await page.evaluate(list => {
+        const CELL_SEL = 'td, th, [role="cell"], [role="gridcell"], [role="rowheader"]';
+        const DIALOG_SEL = 'dialog, [role="dialog"], [aria-modal="true"]';
+        const REGION_SEL = 'dialog, [role="dialog"], [aria-modal="true"], nav, [role="navigation"], section, [role="region"]';
+        const ACTION_SEL = 'button, a[href], [role="button"], [role="link"], [role="menuitem"], input, select, textarea';
+        const cleanMeta = (raw, max) => String(raw || '')
+          .replace(/[\uE000-\uF8FF]/g, '')
+          .replace(/[\r\n\t"'`[\]\\]+/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, max);
+        const labelOfContainer = box => {
+          if (!box) return '';
+          const ariaLabel = cleanMeta(box.getAttribute('aria-label'), 24);
+          if (ariaLabel) return ariaLabel;
+          const labelledBy = (box.getAttribute('aria-labelledby') || '').trim();
+          if (labelledBy) {
+            const doc = box.ownerDocument;
+            const joined = labelledBy.split(/\s+/).map(id => doc.getElementById(id)?.innerText || '').join(' ');
+            const resolved = cleanMeta(joined, 24);
+            if (resolved) return resolved;
+          }
+          const heading = box.querySelector('h1, h2, h3, h4, [role="heading"]');
+          return cleanMeta(heading?.innerText || heading?.textContent || '', 24);
+        };
+        const extractRowCtx = (el, buttonName) => {
+          const row = el.closest('tr, [role="row"]');
+          if (!row) return '';
+          let cells = [...row.children].filter(c => c.matches(CELL_SEL));
+          if (!cells.length) {
+            cells = [...row.querySelectorAll(CELL_SEL)].filter(c =>
+              c.closest('tr, [role="row"]') === row && !c.parentElement?.closest(CELL_SEL));
+          }
+          const cleanBtn = cleanMeta(buttonName, 100);
+          const picked = [];
+          for (const cell of cells) {
+            const rawText = cleanMeta(cell.innerText || cell.textContent || '', 100);
+            if (!rawText) continue;
+            if (cell.contains(el)) {
+              if (rawText === cleanBtn) continue;
+              const clone = cell.cloneNode(true);
+              for (const act of clone.querySelectorAll(ACTION_SEL)) act.remove();
+              if (!cleanMeta(clone.textContent || '', 20)) continue;
+            }
+            const cellVal = rawText.slice(0, 20).trim();
+            if (!cellVal) continue;
+            picked.push(cellVal);
+            if (picked.length >= 3) break;
+          }
+          let out = '';
+          for (const val of picked) {
+            const next = out ? `${out} / ${val}` : val;
+            if (next.length <= 50) {
+              out = next;
+            } else {
+              const remain = 50 - (out ? out.length + 3 : 0);
+              if (remain >= 2) out = out ? `${out} / ${val.slice(0, remain).trim()}` : val.slice(0, 50).trim();
+              break;
+            }
+          }
+          return out;
+        };
+        return list.map(el => {
+          if (typeof el?.closest !== 'function' || !el.isConnected || !el.getClientRects().length || el.matches(':disabled,[aria-disabled=true]') ||
+            getComputedStyle(el).visibility !== 'visible' || el.closest('[inert],[aria-hidden=true]')) return null;
+          const link = el.closest('a[href]');
+          if (link && (link.origin !== location.origin || link.download || link.target && link.target !== '_self')) return null;
+          if (el.form && /submit|reset|image/.test(el.type)) return null;
+          const role = el.getAttribute('role') || (link ? 'link' : el.tagName === 'BUTTON' ? 'button' : 'textbox');
+          const name = (el.getAttribute('aria-label') || el.innerText || el.placeholder || el.title || '').trim().replace(/\s+/g, ' ').slice(0, 100);
+          if (!name) return null;
+          const ctx = extractRowCtx(el, name);
+          const dialogEl = el.closest(DIALOG_SEL);
+          const regionEl = el.closest(REGION_SEL);
+          const inDialog = Boolean(dialogEl);
+          const region = labelOfContainer(regionEl) || (dialogEl !== regionEl ? labelOfContainer(dialogEl) : '');
+          return { name, role, href: link?.href || '', ctx, region, inDialog };
+        });
+      }, nodes);
       for (const [i, item] of rows.entries()) {
         if (!item) continue;
         targets.push({ ...item, node: nodes[i] });
-        lines.push('- ' + item.role + ' ' + JSON.stringify(item.name) + ' [ref=e' + targets.length + ']');
+        let line = '- ' + item.role + ' ' + JSON.stringify(item.name) + ' [ref=e' + targets.length + ']';
+        if (item.ctx) line += ' [ctx=' + JSON.stringify(item.ctx) + ']';
+        if (item.region) line += ' [region=' + JSON.stringify(item.region) + ']';
+        if (item.inDialog) line += ' [dialog=true]';
+        lines.push(line);
       }
       const headings = await page.locator('h1,h2,[role=heading]').allInnerTexts();
       lines.push(...headings.slice(0, 15).map(t => '- StaticText ' + JSON.stringify(t.slice(0, 120))));

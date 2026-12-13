@@ -29,8 +29,10 @@ import * as taskContext from '../task-context.mjs';
 import * as agent from './agent.mjs';
 import * as capture from './capture.mjs';
 import * as compiler from './compile.mjs';
+import * as browserDraft from '../browser-draft.mjs';
 import { AttachedPage, ElementLookupError } from './context.mjs';
 import * as networkEvidence from './network-evidence.mjs';
+import { filterSnapshotLines } from './page-actions.mjs';
 import * as screenshots from './screenshots.mjs';
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -187,6 +189,7 @@ async function observeTabs(rec, settle = 0) {
   if (active !== oldActive) {
     rec.context = [];
     rec.refs = {};
+    Reflect.deleteProperty(rec, 'exposed_refs');
     Reflect.deleteProperty(rec, 'last_probe');
   }
   return opened.length || closed.length || active !== oldActive ? change : null;
@@ -201,12 +204,12 @@ async function syncTabs(rec) {
   const change = await observeTabs(rec);
   if (!change) return;
   if (!rec.steps.length && isBlankTabReset(change)) {
-    await snapshot(rec);
+    await snapshot(rec, true, { silent: true });
     saveRec(rec);
     return;
   }
   recordStep(rec, { action: 'tab_sync', tabs: change });
-  await snapshot(rec);
+  await snapshot(rec, true, { silent: true });
 }
 
 async function dispatch(rec, argv) {
@@ -273,10 +276,22 @@ async function openUrl(url, budget) {
   return page;
 }
 
-function parseSnapshotDepth(raw, label, strictStr = false) {
-  const parsed = Number.parseInt(String(raw ?? ''), 10);
-  if (!Number.isInteger(parsed) || parsed <= 0 || (strictStr && String(parsed) !== String(raw ?? '').trim())) {
-    throw new RecordError(`snapshot ${label} 需要正整数深度`);
+const _lastSnapshotMeta = new WeakMap();
+
+function parseSnapshotPositiveInt(raw, label, noun = '深度') {
+  const text = String(raw ?? '').trim();
+  const parsed = Number.parseInt(text, 10);
+  if (!/^(?:0|[1-9]\d*)$/.test(text) || !Number.isInteger(parsed) || parsed <= 0) {
+    throw new RecordError(`snapshot ${label} 需要正整数${noun}`);
+  }
+  return parsed;
+}
+
+function parseSnapshotNonNegInt(raw, label) {
+  const text = String(raw ?? '').trim();
+  const parsed = Number.parseInt(text, 10);
+  if (!/^(?:0|[1-9]\d*)$/.test(text) || !Number.isInteger(parsed) || parsed < 0) {
+    throw new RecordError(`snapshot ${label} 需要非负整数`);
   }
   return parsed;
 }
@@ -284,6 +299,15 @@ function parseSnapshotDepth(raw, label, strictStr = false) {
 function parseSnapshotSelector(raw, label) {
   const trimmed = String(raw ?? '').trim();
   if (!trimmed) throw new RecordError(`snapshot ${label} 需要非空 CSS 选择器`);
+  return trimmed;
+}
+
+function parseSnapshotGrep(raw, label = '--grep') {
+  if (raw === undefined || raw === null || typeof raw === 'boolean') {
+    throw new RecordError(`snapshot ${label} 需要非空匹配关键词`);
+  }
+  const trimmed = String(raw).trim();
+  if (!trimmed) throw new RecordError(`snapshot ${label} 需要非空匹配关键词`);
   return trimmed;
 }
 
@@ -303,26 +327,43 @@ export function parseSnapshotArgs(input = true) {
       else if (tok === '--delta') spec.delta = true;
       else if (tok === '--full') spec.full = true;
       else if (tok === '-d' || tok === '--depth' || tok.startsWith('--depth=')) {
-        spec.depth = parseSnapshotDepth(tok.includes('=') ? tok.slice(tok.indexOf('=') + 1) : input[++idx], '-d/--depth', true);
+        spec.depth = parseSnapshotPositiveInt(tok.includes('=') ? tok.slice(tok.indexOf('=') + 1) : input[++idx], '-d/--depth', '深度');
       } else if (tok === '-s' || tok === '--selector' || tok.startsWith('--selector=')) {
         spec.selector = parseSnapshotSelector(tok.includes('=') ? tok.slice(tok.indexOf('=') + 1) : input[++idx], '-s/--selector');
+      } else if (tok === '--grep' || tok.startsWith('--grep=')) {
+        spec.grep = parseSnapshotGrep(tok.includes('=') ? tok.slice(tok.indexOf('=') + 1) : input[++idx], '--grep');
+      } else if (tok === '--context' || tok === '-C' || tok.startsWith('--context=') || tok.startsWith('-C=')) {
+        spec.context = parseSnapshotNonNegInt(tok.includes('=') ? tok.slice(tok.indexOf('=') + 1) : input[++idx], '--context/-C');
+      } else if (tok === '--offset' || tok.startsWith('--offset=')) {
+        spec.offset = parseSnapshotNonNegInt(tok.includes('=') ? tok.slice(tok.indexOf('=') + 1) : input[++idx], '--offset');
+      } else if (tok === '--limit' || tok.startsWith('--limit=')) {
+        spec.limit = parseSnapshotPositiveInt(tok.includes('=') ? tok.slice(tok.indexOf('=') + 1) : input[++idx], '--limit', '行数');
       } else {
-        throw new RecordError(`未知 snapshot 参数 ${tok}；支持 -i -c --all -u -d <n> -s <selector> --delta --full`);
+        throw new RecordError(`未知 snapshot 参数 ${tok}；支持 -i -c --all -u -d <n> -s <selector> --delta --full --grep <pattern> --context/-C <n> --offset <n> --limit <n>`);
       }
     }
     if (spec.compact && !explicitInteractive && !sawAll) spec.interactive = false;
   } else if (input && typeof input === 'object') {
     spec = { ...input };
-    if (spec.depth !== undefined && spec.depth !== null) spec.depth = parseSnapshotDepth(spec.depth, 'depth');
+    if (spec.depth !== undefined && spec.depth !== null) spec.depth = parseSnapshotPositiveInt(spec.depth, 'depth', '深度');
     if (spec.selector !== undefined && spec.selector !== null) spec.selector = parseSnapshotSelector(spec.selector, 'selector');
+    if (spec.grep !== undefined && spec.grep !== null) spec.grep = parseSnapshotGrep(spec.grep, '--grep');
+    if (spec.context !== undefined && spec.context !== null) spec.context = parseSnapshotNonNegInt(spec.context, '--context');
+    if (spec.offset !== undefined && spec.offset !== null) spec.offset = parseSnapshotNonNegInt(spec.offset, '--offset');
+    if (spec.limit !== undefined && spec.limit !== null) spec.limit = parseSnapshotPositiveInt(spec.limit, '--limit', '行数');
   }
   const compact = Boolean(spec.compact);
   const interactive = Object.hasOwn(spec, 'interactive') ? Boolean(spec.interactive) : !compact;
   const urls = Boolean(spec.urls);
   const delta = Boolean(spec.delta);
-  const full = Boolean(spec.full);
   const depth = spec.depth ?? null;
   const selector = spec.selector ?? null;
+  const grep = spec.grep ?? null;
+  const context = spec.context ?? 0;
+  const offset = spec.offset ?? null;
+  const limit = spec.limit ?? null;
+  const partial = Boolean(spec.partial || grep !== null || offset !== null || limit !== null);
+  const full = partial ? false : Boolean(spec.full);
   const argv = ['snapshot'];
   if (interactive) argv.push('-i');
   if (compact) argv.push('-c');
@@ -331,20 +372,49 @@ export function parseSnapshotArgs(input = true) {
   if (selector !== null) argv.push('-s', selector);
   if (delta) argv.push('--delta');
   if (full) argv.push('--full');
-  return { argv, interactive, compact, urls, delta, full, depth, selector };
+  if (grep !== null) argv.push('--grep', grep);
+  if (context > 0) argv.push('--context', String(context));
+  if (offset !== null) argv.push('--offset', String(offset));
+  if (limit !== null) argv.push('--limit', String(limit));
+  return { argv, interactive, compact, urls, delta, full, partial, depth, selector, grep, context, offset, limit };
+}
+
+function normalizeIncomingRefs(refs) {
+  if (!refs || typeof refs !== 'object') return {};
+  const normalized = {};
+  for (const [key, val] of Object.entries(refs)) {
+    normalized[String(key).replace(/^@/, '')] = val;
+  }
+  return normalized;
 }
 
 export function mergeDeltaRefs(rec, data, parsed = {}) {
-  if ((!parsed.delta && !parsed.selector) || parsed.full || data?.full === true) {
-    rec.refs = data?.refs && typeof data.refs === 'object' ? { ...data.refs } : {};
+  const incoming = normalizeIncomingRefs(data?.refs);
+  if (data?.unchanged === true && !Object.keys(incoming).length) {
+    rec.refs = rec.refs && typeof rec.refs === 'object' ? rec.refs : {};
+    return rec.refs;
+  }
+  const isPartial = Boolean(parsed?.partial || data?.partial);
+  const isScoped = Boolean(parsed?.delta || parsed?.selector || isPartial);
+  if (!isScoped || (!isPartial && (parsed?.full || data?.full === true))) {
+    rec.refs = incoming;
     return rec.refs;
   }
   const merged = { ...(rec.refs ?? {}) };
   const removed = Array.isArray(data?.removedRefs) ? data.removedRefs : (Array.isArray(data?.removed_refs) ? data.removed_refs : []);
-  for (const key of removed) Reflect.deleteProperty(merged, key);
-  if (data?.refs && typeof data.refs === 'object') Object.assign(merged, data.refs);
+  for (const key of removed) Reflect.deleteProperty(merged, String(key).replace(/^@/, ''));
+  Object.assign(merged, incoming);
   rec.refs = merged;
   return rec.refs;
+}
+
+function extractSnapshotSliceMeta(source) {
+  if (!source || typeof source !== 'object' || source.partial !== true) return {};
+  const out = { partial: true, full: false };
+  for (const key of ['total_lines', 'matched_count', 'grep', 'offset', 'limit', 'has_more', 'next_offset']) {
+    if (Object.hasOwn(source, key)) out[key] = source[key];
+  }
+  return out;
 }
 
 function snapshotTreeText(data) {
@@ -355,19 +425,27 @@ function snapshotTreeText(data) {
   return '';
 }
 
-export function snapshot(rec, options = true) {
+export function snapshot(rec, options = true, { silent = false } = {}) {
   const parsed = parseSnapshotArgs(options);
   if (rec.context?.length) {
     return AttachedPage.open(sessionName(), rec, async (attached) => {
-      const [tree, refs] = await attached.snapshot(parsed.interactive);
-      rec.refs = refs;
-      if (rec?.project_id) observedTestIds.recordObservedControls(rec.project_id, activeTabUrl(rec) || '/', refs);
+      const [tree, refs, meta] = await attached.snapshot(parsed);
+      const snapPayload = { refs, snapshot: tree, ...(meta ?? {}) };
+      mergeDeltaRefs(rec, snapPayload, parsed);
+      browserDraft.syncExposedRefs(rec, snapPayload, parsed, { silent, url: activeTabUrl(rec) || '' });
+      _lastSnapshotMeta.set(rec, extractSnapshotSliceMeta(meta));
+      if (rec?.project_id) observedTestIds.recordObservedControls(rec.project_id, activeTabUrl(rec) || '/', rec.refs);
       return tree;
     });
   }
   try { agent.call(sessionName(), ['eval', '--stdin'], { stdinText: MARK_CLICKABLES_JS, check: false, timeout: 5 }); } catch { /* marking is best-effort */ }
   const data = agent.call(sessionName(), parsed.argv) ?? {};
+  if (parsed.partial && !data.partial && typeof data.snapshot === 'string') {
+    Object.assign(data, filterSnapshotLines(data.snapshot, parsed));
+  }
   mergeDeltaRefs(rec, data, parsed);
+  browserDraft.syncExposedRefs(rec, data, parsed, { silent, url: data.origin || activeTabUrl(rec) || '' });
+  _lastSnapshotMeta.set(rec, extractSnapshotSliceMeta(data));
   collectObservedTestIds(rec);
   return snapshotTreeText(data);
 }
@@ -559,7 +637,14 @@ async function looseTextTarget(rec, token, callOpts) {
   return await describeSpec({ locator: { by: 'xpath', value }, only: true }, rec, callOpts);
 }
 
-export async function resolveTarget(rec, token, rich = false, { browserSession = null, useAsync = false, preferTop = false } = {}) {
+export async function resolveTarget(rec, token, rich = false, { browserSession = null, useAsync = false, preferTop = false, currentUrl = '' } = {}) {
+  if (/^@(?:f\d+)?e\d+$/i.test(String(token || '').trim())) {
+    const liveUrl = currentUrl || activeTabUrl(rec) || '';
+    if (browserSession && browserDraft.hasDraft(browserSession)) {
+      browserDraft.validateActionRef(browserSession, token, { currentUrl: liveUrl });
+    }
+    browserDraft.validateActionRef(rec, token, { currentUrl: liveUrl });
+  }
   const callOpts = { browserSession, useAsync };
   let spec;
   let found;
@@ -1383,6 +1468,7 @@ async function tabCommand(rec, rest) {
   }
   const result = recordStep(rec, step);
   rec.refs = {};
+  Reflect.deleteProperty(rec, 'exposed_refs');
   result.snapshot = await snapshot(rec);
   result.tabs = rec.tab_info;
   saveRec(rec);
@@ -1409,6 +1495,7 @@ async function contextCommand(rec, command, rest) {
   if (JSON.stringify(path) !== JSON.stringify(rec.context ?? [])) Reflect.deleteProperty(rec, 'last_probe');
   rec.context = path;
   rec.refs = {};
+  Reflect.deleteProperty(rec, 'exposed_refs');
   const tree = await snapshot(rec);
   saveRec(rec);
   return { context: path, snapshot: tree, note: '后续操作和断言使用此定位上下文；browser context top 返回主文档' };
@@ -1564,10 +1651,13 @@ async function browserAction(rec, command, rest, argv, config) {
     await openUrl(url, Number(config.page_load_seconds ?? 90));
     rec.context = [];
     rec.refs = {};
+    Reflect.deleteProperty(rec, 'exposed_refs');
     step = { action: 'goto', url: relative(url, config.base_url) };
   } else if (command === 'reload') {
     agent.call(sessionName(), ['reload'], { timeout: 90 });
     await waitReady(Number(config.page_load_seconds ?? 90));
+    rec.refs = {};
+    Reflect.deleteProperty(rec, 'exposed_refs');
     step = { action: 'reload' };
   } else if (command === 'press') {
     if (rest.length !== 1 || rest[0].startsWith('@')) {
@@ -1987,9 +2077,10 @@ async function runRecordedCommand(rec, args, config, { batch = false, includeSna
   if (command === 'frame' || command === 'shadow' || command === 'context') return await contextCommand(rec, command, rest);
   if (command === 'snapshot') {
     const tree = await snapshot(rec, rest);
-    if (batch) return { snapshot: tree };
+    const snapMeta = _lastSnapshotMeta.get(rec) ?? {};
+    if (batch) return { snapshot: tree, ...snapMeta };
     saveRec(rec);
-    return after(rec, { snapshot: tree, doc: await currentDoc(rec) });
+    return after(rec, { snapshot: tree, ...snapMeta, doc: await currentDoc(rec) });
   }
   if (!batch && command === 'describe') {
     if (!rest.length) throw new RecordError('describe 需要目标，例如 @e5');

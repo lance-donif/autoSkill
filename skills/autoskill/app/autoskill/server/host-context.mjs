@@ -22,6 +22,7 @@ export function register(app) {
     query: {
       host: { type: 'str' },
       host_session_id: { type: 'str' },
+      agent_id: { type: 'str', default: null },
       binding_id: { type: 'str', default: null },
       limit: { type: 'int', default: 20 },
       cursor: { type: 'str', default: null },
@@ -30,22 +31,39 @@ export function register(app) {
       revision_only: { type: 'bool', default: false },
     },
   }, async ({
+    request,
     host,
     host_session_id: hostSessionId,
+    agent_id: queryAgentId,
     binding_id: bindingId,
     limit,
     cursor,
     runs_limit: runsLimit,
     runs_cursor: runsCursor,
     revision_only: revisionOnly,
-  }) => await hostContext.read(host, hostSessionId, {
-    bindingId,
-    limit,
-    cursor,
-    runsLimit,
-    runsCursor,
-    revisionOnly,
-  }));
+  }) => {
+    let headerAgentId = '';
+    const b64 = request?.headers?.get?.('x-autoskill-agent-id-b64');
+    if (b64) {
+      try {
+        headerAgentId = Buffer.from(String(b64).trim(), 'base64url').toString('utf8').trim();
+      } catch {
+        headerAgentId = '';
+      }
+    }
+    if (!headerAgentId) {
+      headerAgentId = String(request?.headers?.get?.('x-autoskill-agent-id') || '').trim();
+    }
+    return await hostContext.read(host, hostSessionId, {
+      bindingId,
+      limit,
+      cursor,
+      runsLimit,
+      runsCursor,
+      revisionOnly,
+      agentId: headerAgentId || String(queryAgentId || '').trim(),
+    });
+  });
 
   app.get('/api/host/requests', {
     query: {

@@ -15,28 +15,135 @@ function locator(page, token) {
   return page.locator(token);
 }
 
+const VALUE_TAKING_FLAGS = new Set([
+  '-s', '--selector', '-d', '--depth', '--grep', '--context', '-C', '--offset', '--limit',
+  '--screenshot-dir', '--screenshot-format', '--screenshot-quality',
+]);
+
 function option(args, ...names) {
-  const index = args.findIndex((value) => names.includes(value));
-  return index < 0 ? undefined : args[index + 1];
+  for (let i = 0; i < args.length; i += 1) {
+    const value = String(args[i]);
+    if (names.includes(value)) return i + 1 < args.length ? args[i + 1] : undefined;
+    for (const name of names) {
+      if (value.startsWith(name + '=')) return value.slice(name.length + 1);
+    }
+    if (VALUE_TAKING_FLAGS.has(value)) i += 1;
+  }
+  return undefined;
+}
+
+export function filterSnapshotLines(fullText, { grep = null, context = 0, offset = null, limit = null } = {}) {
+  const text = typeof fullText === 'string' ? fullText : '';
+  const allLines = text.length > 0 ? text.split('\n') : [];
+  const rawGrep = typeof grep === 'string' ? grep.trim() : '';
+  const hasGrep = rawGrep.length > 0;
+  const hasSlice = (offset !== null && offset !== undefined) || (limit !== null && limit !== undefined);
+  if (!hasGrep && !hasSlice) {
+    return { snapshot: text, partial: false, total_lines: allLines.length };
+  }
+
+  let workingLines = allLines;
+  const meta = { partial: true, full: false, total_lines: allLines.length };
+
+  if (hasGrep) {
+    const terms = rawGrep.toLowerCase().split(/\s+/).filter(Boolean);
+    const hitIndices = [];
+    const stack = [];
+    for (let i = 0; i < allLines.length; i += 1) {
+      const line = allLines[i];
+      if (!line.trim()) continue;
+      const indent = line.length - line.trimStart().length;
+      while (stack.length > 0 && stack[stack.length - 1].indent >= indent) {
+        stack.pop();
+      }
+      const lineLower = line.toLowerCase();
+      const directHit = terms.every((term) => lineLower.includes(term));
+      let contextHit = false;
+      if (!directHit && terms.length > 1 && stack.length > 0 && terms.some((term) => lineLower.includes(term))) {
+        const chainLower = stack.map((item) => item.text).join(' ') + ' ' + lineLower;
+        contextHit = terms.every((term) => chainLower.includes(term));
+      }
+      if (directHit || contextHit) hitIndices.push(i);
+      stack.push({ indent, text: lineLower });
+    }
+    const ctx = Math.max(0, Number.parseInt(String(context ?? 0), 10) || 0);
+    const kept = [];
+    if (hitIndices.length > 0) {
+      const keepMask = new Uint8Array(allLines.length);
+      for (const hit of hitIndices) {
+        const lo = Math.max(0, hit - ctx);
+        const hi = Math.min(allLines.length - 1, hit + ctx);
+        for (let k = lo; k <= hi; k += 1) keepMask[k] = 1;
+      }
+      for (let k = 0; k < allLines.length; k += 1) {
+        if (keepMask[k]) kept.push(allLines[k]);
+      }
+    }
+    workingLines = kept;
+    meta.matched_count = hitIndices.length;
+    meta.grep = rawGrep;
+  }
+
+  if (hasSlice) {
+    const basisTotal = workingLines.length;
+    const start = Math.max(0, Number(offset) || 0);
+    const count = Number(limit) > 0 ? Number(limit) : 50;
+    const sliced = workingLines.slice(start, start + count);
+    const hasMore = start + count < basisTotal;
+    workingLines = sliced;
+    meta.offset = start;
+    meta.limit = count;
+    meta.has_more = hasMore;
+    meta.next_offset = hasMore ? start + count : null;
+  }
+
+  return { snapshot: workingLines.join('\n'), ...meta };
 }
 
 async function snapshot(state, args) {
-  const selector = option(args, '-s', '--selector') || 'body';
+  const rawSelector = option(args, '-s', '--selector');
+  const selector = rawSelector || 'body';
   const depth = option(args, '-d', '--depth');
+  const grep = option(args, '--grep');
+  const contextOpt = option(args, '--context', '-C');
+  const offsetOpt = option(args, '--offset');
+  const limitOpt = option(args, '--limit');
   const tree = await locator(state.page, selector).ariaSnapshot({ mode: 'ai', depth: depth ? Number(depth) : undefined });
   const interactive = args.includes('-i') || args.includes('--interactive');
   const refs = {};
+  const fallbackRefs = {};
   const lines = [];
   for (const line of tree.split('\n')) {
     const match = line.match(/^\s*- ([\w-]+)(?: "((?:\\.|[^"\\])*)")?.*?\[ref=((?:f\d+)?e\d+)\]/);
+    if (match) fallbackRefs[match[3]] = { role: match[1], name: (match[2] || '').replaceAll('\\"', '"') };
     if (interactive && !(/- (button|link|textbox|searchbox|combobox|checkbox|radio|menuitem\w*|option|tab|switch|slider|spinbutton|treeitem|listbox|iframe)\b|\[cursor=pointer\]/.test(line))) continue;
-    if (match) refs[match[3]] = { role: match[1], name: (match[2] || '').replaceAll('\\"', '"') };
+    if (match) refs[match[3]] = fallbackRefs[match[3]];
     lines.push(line);
   }
-  const text = lines.length ? lines.join('\n') : tree;
-  const unchanged = args.includes('--delta') && state.lastSnapshot === text;
-  state.lastSnapshot = text;
-  return { origin: fromBrowserLoopbackUrl(state.page.url()), refs, ...(unchanged ? { unchanged } : { snapshot: text, full: !args.includes('-s') }) };
+  const fullText = lines.length ? lines.join('\n') : tree;
+  const effectiveRefs = lines.length ? refs : fallbackRefs;
+  const hasFilter = grep !== undefined || offsetOpt !== undefined || limitOpt !== undefined;
+  if (hasFilter) {
+    const filtered = filterSnapshotLines(fullText, {
+      grep: grep ?? null,
+      context: contextOpt !== undefined ? Number(contextOpt) : 0,
+      offset: offsetOpt !== undefined ? Number(offsetOpt) : null,
+      limit: limitOpt !== undefined ? Number(limitOpt) : null,
+    });
+    state.lastSnapshot = fullText;
+    return { origin: fromBrowserLoopbackUrl(state.page.url()), refs: effectiveRefs, ...filtered };
+  }
+  const hasSelector = Boolean(rawSelector);
+  const forceFull = args.includes('--full') && !hasSelector;
+  const unchanged = !forceFull && args.includes('--delta') && state.lastSnapshot === fullText;
+  state.lastSnapshot = fullText;
+  return {
+    origin: fromBrowserLoopbackUrl(state.page.url()),
+    refs: effectiveRefs,
+    ...(unchanged
+      ? { unchanged }
+      : { snapshot: fullText, full: !hasSelector, ...(hasSelector ? { partial: true } : {}) }),
+  };
 }
 
 async function tabCommand(state, command, value) {
@@ -52,8 +159,10 @@ async function tabCommand(state, command, value) {
     if (command === 'close') {
       if (tabs.size <= 1) throw new Error('至少保留一个标签页，无法关闭最后一个标签页');
       await page.close();
+    } else {
+      await page.bringToFront();
+      state.page = page;
     }
-    else { await page.bringToFront(); state.page = page; }
   }
   return { tabs: await Promise.all([...tabs].map(async ([page, id], index) => ({
     index, tabId: await id, targetId: await id, title: await page.title(), url: fromBrowserLoopbackUrl(page.url()), active: state.page === page,

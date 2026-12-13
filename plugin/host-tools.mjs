@@ -1,37 +1,39 @@
 // Native and PTC executors consume these same public ToolDefinitions.
-import { boundItems, contextBudget, truncateText } from './context-budget.mjs';
+import { boundItems, contextBudget, fitJsonObject, truncateText } from './context-budget.mjs';
 import { compactCoverageSummary, compactFeatureRef, extractLifecycleState } from './host-journal.mjs';
 import { COVERAGE_OPERATIONS, MODEL_TASK_OPERATIONS, object, problem, READ_RESOURCES, TASK_OPERATIONS } from './host-operations.mjs';
 import { hostSessionId } from './host-service.mjs';
 
 const text = (value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }];
 const canonical = (value) => JSON.parse(JSON.stringify(value));
+const isObject = (val) => Boolean(val && typeof val === 'object' && !Array.isArray(val));
 const COVERAGE_OPERATION_SET = new Set(COVERAGE_OPERATIONS);
+const BROWSER_PRESERVE_KEYS = new Set(['snapshot']);
 
-function gateSource(value) {
+function hasGateFields(obj) {
+  return Boolean(obj && typeof obj === 'object' && (obj.can_stop !== undefined || obj.gate !== undefined));
+}
+
+function gateSource(value, extraStepStatus = null) {
+  if (hasGateFields(extraStepStatus)) return extraStepStatus;
   if (!value || typeof value !== 'object') return null;
-  if (value.can_stop !== undefined || value.gate !== undefined) return value;
+  if (hasGateFields(value)) return value;
+  if (hasGateFields(value._step_status)) return value._step_status;
+  if (hasGateFields(value.step_status)) return value.step_status;
   const data = value.data;
   if (!data || typeof data !== 'object') return null;
   // Task receipts carry the gate inside step_status; without it the stop notice vanished right after case.submit.
-  return data.can_stop !== undefined || data.gate !== undefined ? data : (data.step_status ?? data.summary ?? null);
+  return hasGateFields(data) ? data : (data.step_status ?? data.summary ?? null);
 }
 
 const MAX_TOOL_TEXT_CHARS = 120_000;
-
-function capToolText(raw, limit = MAX_TOOL_TEXT_CHARS) {
-  if (raw.length <= limit) return raw;
-  if (limit < MAX_TOOL_TEXT_CHARS) return raw.slice(0, limit) + '\n[已截断：返回共 ' + raw.length + ' 字符，仅显示前 ' + limit + '；缩小范围后重试]';
-  return raw.slice(0, MAX_TOOL_TEXT_CHARS) + '\n[已截断：响应超过 120KB，避免撑爆对话上下文与内存]';
-}
-
-// DSH compacts once the request passes min(0.8 * window, window - output reserve - headroom) tokens: only ~29K on a
-// 127K model with the default 65,536 headroom, and its pruner then cuts any tool result over 8,192 chars. The server
-// sends a larger budget (view_chars) once the compaction switch has raised that threshold; without it views stay small.
 const PAGE_VIEW_CHARS = 3600;
 const PAGE_CHANGE_CHARS = 2500;
 const UNSAVED_REMINDER_STEPS = 12;
-const viewChars = (value) => (Number.isInteger(value?.view_chars) && value.view_chars > PAGE_VIEW_CHARS ? value.view_chars : PAGE_VIEW_CHARS);
+const SECTION_ROLE_RE = /^\s*(?:-\s*)?(?:heading|navigation|region|table)\s+"((?:[^"\\]|\\.)+)"/i;
+const SNAPSHOT_SLICE_HINT = '可用 ["snapshot","--grep","关键词"] 或 ["snapshot","--offset","起点","--limit","数量"] 按需查看';
+
+const viewChars = (value) => (Number.isInteger(value?.view_chars) && value.view_chars > 0 ? value.view_chars : PAGE_VIEW_CHARS);
 
 function slimSnapshotLine(line, nameChars = 40) {
   const bare = line.replace(/ clickable \[[^\]]*\]\s*$/, '');
@@ -41,27 +43,52 @@ function slimSnapshotLine(line, nameChars = 40) {
   return named[1] + name + (name ? named[3].replace(/ hint="[^"]*"/, '') : named[3]);
 }
 
-/** A page that does not fit keeps its head and its tail (dialogs and dropdowns are appended last) and says what is missing. */
+function extractMiddleSections(middleRows, maxCount = 5) {
+  const names = [];
+  for (const row of middleRows) {
+    const match = SECTION_ROLE_RE.exec(row);
+    if (!match) continue;
+    const label = truncateText(match[1].trim(), 24);
+    if (label && !names.includes(label)) {
+      names.push(label);
+      if (names.length >= maxCount) break;
+    }
+  }
+  return names;
+}
+
+function takeRowsWithinRoom(list, room, costFn) {
+  const kept = [];
+  let used = 0;
+  for (const row of list) {
+    const size = costFn(row);
+    if (used + size > room) break;
+    kept.push(row);
+    used += size;
+  }
+  return { kept, used };
+}
+
+/** A page that does not fit keeps its head (60%) and its tail (40%), plus an overview of omitted middle sections. */
 function fitPage(rows, budget) {
   // Budget the escaped JSON the model receives, including each encoded newline.
-  const cost = row => JSON.stringify(row).length;
+  const cost = (row) => JSON.stringify(row).length;
   const total = rows.reduce((sum, row) => sum + cost(row), 0);
   if (total <= budget) return rows;
-  const take = (list, room) => {
-    const kept = [];
-    let used = 0;
-    for (const row of list) {
-      const size = cost(row);
-      if (used + size > room) break;
-      kept.push(row);
-      used += size;
-    }
-    return kept;
-  };
-  const head = take(rows, Math.floor(budget * 0.6));
-  const tail = take(rows.slice(head.length).reverse(), budget - Math.floor(budget * 0.6) - 80).reverse();
+  const baseNoticeCost = cost(`… 中间省略 ${rows.length} 行；${SNAPSHOT_SLICE_HINT}`);
+  const provisionalUsable = Math.max(0, budget - baseNoticeCost - 8);
+  const { kept: head, used: headUsed } = takeRowsWithinRoom(rows, Math.floor(provisionalUsable * 0.6), cost);
+  const revRest = rows.slice(head.length).reverse();
+  const { kept: provTailRev } = takeRowsWithinRoom(revRest, Math.max(0, provisionalUsable - headUsed), cost);
+  const previewSections = extractMiddleSections(rows.slice(head.length, rows.length - provTailRev.length), 5);
+  const previewText = previewSections.length ? `（中间区域：${previewSections.join('、')}）` : '';
+  const estNoticeCost = cost(`… 中间省略 ${rows.length} 行${previewText}；${SNAPSHOT_SLICE_HINT}`);
+  const tailRoom = Math.max(0, budget - headUsed - estNoticeCost - 4);
+  const tail = takeRowsWithinRoom(revRest, tailRoom, cost).kept.reverse();
+  const finalSections = extractMiddleSections(rows.slice(head.length, rows.length - tail.length), 5);
+  const sectionText = finalSections.length ? `（中间区域：${finalSections.join('、')}）` : '';
   const omitted = rows.length - head.length - tail.length;
-  return [...head, '… 中间省略 ' + omitted + ' 行；用 ["snapshot","-s","<CSS 选择器>"] 只看某一块', ...tail];
+  return [...head, `… 中间省略 ${omitted} 行${sectionText}；${SNAPSHOT_SLICE_HINT}`, ...tail];
 }
 
 /** What the last action changed, as the server's [mark, line] rows: "+" appeared, "-" disappeared, "=" unchanged parent. */
@@ -92,7 +119,40 @@ function fitRows(rows, budget, hint) {
   return kept;
 }
 
-/** Page views as the model reads them: same JSON envelope, without the fields that only cost context. */
+function slimDiscoveryControls(value, data, budget) {
+  const row = (item) => (item.role || item.tag || '') + ' "' + String(item.label ?? '').slice(0, 30) + '" → ' + (item.click_target || item.selector || '');
+  const page = data.visible_controls.filter((item) => item?.in_global_nav !== true);
+  const main = [
+    ...page.filter((item) => item.in_dialog === true).map((item) => '[弹窗] ' + row(item)),
+    ...page.filter((item) => item.in_dialog !== true).map(row),
+  ];
+  const nav = data.visible_controls.filter((item) => item?.in_global_nav === true).map(row);
+  const revealed = (data.hover_revealed ?? []).map((item) => '[悬停 ' + String(item.container ?? '').slice(0, 20) + '] ' + row(item));
+  const controls = fitRows(
+    [...main, ...revealed, ...nav.map((entry) => '[导航] ' + entry)],
+    Math.max(400, budget - 600),
+    '用 ["snapshot"] 看整页和可点的 @eN 编号',
+  );
+  return {
+    ...value,
+    data: {
+      url: data.url,
+      controls,
+      ...(data.file_inputs?.length ? { file_inputs: data.file_inputs } : {}),
+      ...(data.dialogs?.length ? { dialogs: data.dialogs } : {}),
+      ...(data.required_playbooks?.length
+        ? {
+            required_playbooks: data.required_playbooks
+              .slice(0, 4)
+              .map((book) => String(book.id ?? '') + '：' + (book.required_scenarios ?? []).map((sc) => sc.name).join('；')),
+          }
+        : {}),
+      summary: data.summary,
+    },
+  };
+}
+
+/** Page views as the model reads them: Strategy B returns normal pages 100% intact; Strategy C compacts oversized snapshots. */
 function slimPageView(source) {
   if (!source || typeof source !== 'object') return source;
   // Bookkeeping the model cannot act on; the gate notice is derived from the original value, not from this view.
@@ -102,29 +162,38 @@ function slimPageView(source) {
   const budget = viewChars(source);
   if (typeof data.snapshot === 'string') {
     const { removedRefs: _removed, removed_refs: _removedAlt, snapshot, ...rest } = data;
-    const rows = fitPage(snapshot.split('\n').map((line) => slimSnapshotLine(line, budget > PAGE_VIEW_CHARS ? 80 : 40)), budget);
+    if (snapshot.length <= budget) {
+      return { ...value, data: { ...rest, snapshot } };
+    }
+    const rows = fitPage(
+      snapshot.split('\n').map((line) => slimSnapshotLine(line, budget > PAGE_VIEW_CHARS ? 80 : 40)),
+      budget,
+    );
     return { ...value, data: { ...rest, snapshot: rows.join('\n') } };
   }
   if (data.changes !== undefined) return { ...value, data: { ...data, changes: changeRows(data.changes) } };
-  if (Array.isArray(data.visible_controls)) {
-    const row = (item) => (item.role || item.tag || '') + ' "' + String(item.label ?? '').slice(0, 30) + '" → ' + (item.click_target || item.selector || '');
-    const page = data.visible_controls.filter((item) => item?.in_global_nav !== true);
-    const main = [...page.filter((item) => item.in_dialog === true).map((item) => '[弹窗] ' + row(item)), ...page.filter((item) => item.in_dialog !== true).map(row)];
-    const nav = data.visible_controls.filter((item) => item?.in_global_nav === true).map(row);
-    const revealed = (data.hover_revealed ?? []).map((item) => '[悬停 ' + String(item.container ?? '').slice(0, 20) + '] ' + row(item));
-    const controls = fitRows([...main, ...revealed, ...nav.map((text) => '[导航] ' + text)], budget - 600,
-      '用 ["snapshot"] 看整页和可点的 @eN 编号');
-    return { ...value, data: { url: data.url, controls,
-      ...(data.file_inputs?.length ? { file_inputs: data.file_inputs } : {}),
-      ...(data.dialogs?.length ? { dialogs: data.dialogs } : {}),
-      ...(data.required_playbooks?.length ? { required_playbooks: data.required_playbooks.slice(0, 4).map((book) => String(book.id ?? '') + '：'
-        + (book.required_scenarios ?? []).map((scenario) => scenario.name).join('；')) } : {}),
-      summary: data.summary } };
-  }
+  if (Array.isArray(data.visible_controls)) return slimDiscoveryControls(value, data, budget);
   return value;
 }
 
-const COMPACT_ENTRY_KEYS = ['id', 'case_id', 'feature_id', 'module', 'title', 'name', 'status', 'priority', 'reason'];
+const COMPACT_ENTRY_KEYS = [
+  'id',
+  'case_id',
+  'feature_id',
+  'scenario_id',
+  'category',
+  'module',
+  'label',
+  'title',
+  'name',
+  'method',
+  'status',
+  'priority',
+  'reason',
+];
+
+const PAGE_META_KEYS = ['total', 'returned', 'offset', 'limit', 'has_more', 'next_cursor', 'revision_changed'];
+const PRIORITY_BUCKETS = ['P0', 'P1', 'P2', 'P3'];
 
 function slimCompactEntry(entry) {
   if (typeof entry === 'string') return truncateText(entry, 120);
@@ -149,22 +218,108 @@ const COVERAGE_NEXT_ACTION_DEFAULTS = Object.freeze({
   'regression.prepare': '回归集已就绪，按需调 run.start(family:"replay") 执行回归，全部完成后调 report.build',
 });
 
+function extractGapEntries(rawGaps) {
+  if (Array.isArray(rawGaps)) return rawGaps;
+  if (!isObject(rawGaps)) return null;
+  if (Array.isArray(rawGaps.items)) return rawGaps.items;
+  if (isObject(rawGaps.by_priority) && Object.values(rawGaps.by_priority).some(Array.isArray)) {
+    return Object.values(rawGaps.by_priority).filter(Array.isArray).flat();
+  }
+  if (PRIORITY_BUCKETS.some((k) => Array.isArray(rawGaps[k]))) {
+    return PRIORITY_BUCKETS.flatMap((k) => (Array.isArray(rawGaps[k]) ? rawGaps[k] : []));
+  }
+  return null;
+}
+
 function pickCompactList(data, keys, maxItems) {
   for (const key of keys) {
+    if (key === 'gaps') {
+      const gapList = extractGapEntries(data.gaps);
+      if (gapList) return { key, ...boundItems(gapList, maxItems, slimCompactEntry) };
+      continue;
+    }
     if (Array.isArray(data[key])) return { key, ...boundItems(data[key], maxItems, slimCompactEntry) };
-    if (data[key] && typeof data[key] === 'object' && Array.isArray(data[key].items)) {
+    if (isObject(data[key]) && Array.isArray(data[key].items)) {
       return { key, ...boundItems(data[key].items, maxItems, slimCompactEntry) };
     }
   }
   return null;
 }
 
-/** Never dump raw full inventory or full coverage matrices into chat context; project a bounded structured summary. */
+function normalizeGapsCounts(rawGaps) {
+  if (!isObject(rawGaps)) return undefined;
+  const directPri =
+    !isObject(rawGaps.by_priority)
+    && !isObject(rawGaps.by_priority_counts)
+    && PRIORITY_BUCKETS.some((k) => Object.hasOwn(rawGaps, k))
+      ? Object.fromEntries(PRIORITY_BUCKETS.filter((k) => Object.hasOwn(rawGaps, k)).map((k) => [k, rawGaps[k]]))
+      : null;
+  const rawByPri = isObject(rawGaps.by_priority_counts)
+    ? rawGaps.by_priority_counts
+    : (isObject(rawGaps.by_priority) ? rawGaps.by_priority : directPri);
+  const normByPri = isObject(rawByPri)
+    ? Object.fromEntries(
+        Object.entries(rawByPri).map(([k, v]) => [k, Array.isArray(v) ? v.length : (Number(v) || 0)]),
+      )
+    : undefined;
+  const total =
+    rawGaps.total !== undefined
+      ? Number(rawGaps.total) || 0
+      : Array.isArray(rawGaps.items)
+        ? rawGaps.items.length
+        : normByPri
+          ? Object.values(normByPri).reduce((sum, count) => sum + count, 0)
+          : undefined;
+  if (!normByPri && total === undefined) return undefined;
+  return {
+    total: total ?? 0,
+    ...(normByPri ? { by_priority: normByPri } : {}),
+  };
+}
+
+function compactPageMeta(rawPage) {
+  if (!isObject(rawPage)) return undefined;
+  const out = {};
+  for (const key of PAGE_META_KEYS) {
+    const val = rawPage[key];
+    if (typeof val === 'number' || typeof val === 'boolean' || val === null) out[key] = val;
+    else if (typeof val === 'string') out[key] = truncateText(val, 160);
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+function compactGateSummary(gate) {
+  if (!isObject(gate)) return undefined;
+  const out = {};
+  for (const key of ['passed', 'ready', 'can_complete', 'can_claim_full_coverage', 'verdict', 'status', 'reason', 'message']) {
+    const val = gate[key];
+    if (typeof val === 'boolean' || typeof val === 'number') out[key] = val;
+    else if (typeof val === 'string' && val.trim()) out[key] = truncateText(val.trim(), 180);
+  }
+  if (Array.isArray(gate.blocker_codes) && gate.blocker_codes.length) {
+    out.blocker_codes = gate.blocker_codes.slice(0, 8).map((code) => truncateText(String(code), 80));
+  }
+  if (Array.isArray(gate.blockers) && gate.blockers.length) {
+    out.blockers = gate.blockers.slice(0, 5).map((item) =>
+      typeof item === 'string' ? truncateText(item, 120) : slimCompactEntry(item),
+    );
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 function copyScalarSummaryFields(summary, data) {
-  for (const field of ['status', 'approved', 'regression_id', 'run_id', 'message']) {
+  for (const field of ['status', 'approved', 'ready', 'regression_id', 'run_id', 'message', 'reason']) {
     const val = data[field];
-    if (typeof val === 'string' && val.trim()) summary[field] = truncateText(val.trim(), 160);
+    if (typeof val === 'string' && val.trim()) summary[field] = truncateText(val.trim(), 200);
     else if (typeof val === 'boolean' || typeof val === 'number') summary[field] = val;
+  }
+  if (typeof data.error === 'string' && data.error.trim()) {
+    summary.error = truncateText(data.error.trim(), 220);
+  } else if (isObject(data.error)) {
+    const errObj = {};
+    if (data.error.code) errObj.code = truncateText(String(data.error.code), 80);
+    if (data.error.message) errObj.message = truncateText(String(data.error.message), 220);
+    if (Object.keys(errObj).length) summary.error = errObj;
   }
 }
 
@@ -172,13 +327,46 @@ function buildLifecycleHeader(lifecycle, data) {
   const header = {
     phase: lifecycle.phase ?? (typeof data.phase === 'string' ? truncateText(data.phase, 60) : null),
   };
+  if (typeof data.lifecycle_phase === 'string' && data.lifecycle_phase.trim()) {
+    header.lifecycle_phase = truncateText(data.lifecycle_phase.trim(), 60);
+  }
   if (lifecycle.design_version !== undefined) header.design_version = lifecycle.design_version;
   if (lifecycle.design_hash) header.design_hash = lifecycle.design_hash;
   if (lifecycle.active_case_id) header.active_case_id = lifecycle.active_case_id;
   return header;
 }
 
-function slimCoverageResult(value, budget) {
+function hasExplicitPageArgs(args) {
+  const payload = args?.payload;
+  if (!isObject(payload)) return false;
+  return (
+    payload.limit !== undefined
+    || payload.cursor !== undefined
+    || Boolean(payload.feature_id || payload.priority || payload.category)
+    || Array.isArray(payload.feature_ids)
+    || Array.isArray(payload.priorities)
+    || Array.isArray(payload.categories)
+  );
+}
+
+function resolveCoverageSampleLimit(budget, args, data) {
+  const defaultLimit = budget?.items ?? 5;
+  if (!hasExplicitPageArgs(args)) return defaultLimit;
+  const requested = Number(args?.payload?.limit) || Number(data?.page?.returned) || defaultLimit;
+  return Math.max(1, Math.min(requested, 50));
+}
+
+function attachGatesAndPage(summary, data) {
+  const pageMeta = compactPageMeta(data.page ?? data.gaps?.page);
+  if (pageMeta) summary.page = pageMeta;
+  const designGate = compactGateSummary(data.design_gate ?? data.gates?.design);
+  if (designGate) summary.design_gate = designGate;
+  const completionGate = compactGateSummary(data.completion_gate ?? data.gates?.completion);
+  if (completionGate) summary.completion_gate = completionGate;
+}
+
+/** Never dump raw full inventory or full coverage matrices into chat context; project a bounded structured summary. */
+function slimCoverageResult(value, budget, args = null) {
   if (!value || typeof value !== 'object' || !COVERAGE_OPERATION_SET.has(value.operation)) return value;
   const data = value.data;
   if (!data || typeof data !== 'object') return value;
@@ -190,15 +378,24 @@ function slimCoverageResult(value, budget) {
   if (currentCase) summary.current_case = currentCase;
   const nextFeature = lifecycle.next_pending_feature ?? compactFeatureRef(data.next_pending_feature ?? data.next_feature ?? data.feature);
   if (nextFeature) summary.next_pending_feature = nextFeature;
-  if (data.gaps && !Array.isArray(data.gaps) && typeof data.gaps === 'object' && data.gaps.by_priority) {
-    summary.gaps = { total: data.gaps.total ?? 0, by_priority: data.gaps.by_priority };
-  }
-  const list = pickCompactList(data, ['gaps', 'pending_features', 'cases', 'items', 'features', 'matrix', 'rows'], budget?.items ?? 5);
+  const gapsSummary = normalizeGapsCounts(data.gaps);
+  if (gapsSummary) summary.gaps = gapsSummary;
+  attachGatesAndPage(summary, data);
+  const maxItems = resolveCoverageSampleLimit(budget, args, data);
+  const list = pickCompactList(
+    data,
+    ['gaps', 'scenarios', 'pending_features', 'cases', 'items', 'features', 'matrix', 'rows'],
+    maxItems,
+  );
   if (list) summary.sample = { kind: list.key, total: list.total, omitted: list.omitted, items: list.items };
   copyScalarSummaryFields(summary, data);
   const rawNext = data.next_action ?? data.recommended_action ?? COVERAGE_NEXT_ACTION_DEFAULTS[value.operation];
   summary.next_action = truncateText(String(rawNext ?? ''), 220);
-  return { ...value, data: summary };
+  return {
+    ...value,
+    ...(typeof value.reason === 'string' ? { reason: truncateText(value.reason, 220) } : {}),
+    data: summary,
+  };
 }
 
 const FIX_EXAMPLES = {
@@ -330,10 +527,10 @@ function firstRunFailureReason(runs) {
   for (const run of runs) {
     const failedCases = Array.isArray(run?.failed_cases) ? run.failed_cases : [];
     for (const fc of failedCases) {
-      const text = [fc?.status, fc?.reason || fc?.actual].filter(Boolean).join(': ');
-      if (text) return text;
+      const msg = [fc?.status, fc?.reason || fc?.actual].filter(Boolean).join(': ');
+      if (msg) return truncateText(msg, 240);
     }
-    if (run?.reason) return `${run.status || 'Blocked'}: ${run.reason}`;
+    if (run?.reason) return truncateText(`${run.status || 'Blocked'}: ${run.reason}`, 240);
   }
   return '';
 }
@@ -342,7 +539,7 @@ function firstUnpublishedReason(unpublished) {
   if (!unpublished || typeof unpublished !== 'object') return '';
   for (const [cid, info] of Object.entries(unpublished)) {
     const msg = typeof info === 'string' ? info : (info?.reason || info?.status || JSON.stringify(info));
-    if (msg) return `${cid}: ${msg}`;
+    if (msg) return truncateText(`${cid}: ${msg}`, 240);
   }
   return '';
 }
@@ -350,11 +547,11 @@ function firstUnpublishedReason(unpublished) {
 function unpublishedSubmitWarning(value) {
   const data = value?.data;
   if (value?.operation === 'report.build' && value?.request_state === 'completed' && data?.outcome?.message && data?.report_id) {
-    return `\n[交付] ${data.outcome.message}`;
+    return `\n[交付] ${truncateText(String(data.outcome.message), 300)}`;
   }
   if (value?.operation !== 'case.submit' || value?.request_state !== 'completed') return '';
   // A save that was replayed on the spot says in one line how it came out and what to do next.
-  if (data?.verdict?.message) return `\n[回放] ${data.verdict.message}`;
+  if (data?.verdict?.message) return `\n[回放] ${truncateText(String(data.verdict.message), 300)}`;
   if (!data || data.deferred_verify === true || data.reused_login === true) return '';
   if (!Array.isArray(data.published_ids) || data.published_ids.length > 0) return '';
   const detail = firstRunFailureReason(data.runs) || firstUnpublishedReason(data.unpublished)
@@ -376,33 +573,50 @@ function gateStopNotice(value, extraStepStatus) {
   return '\n[未完成门禁] 本条操作还没保存，不要结束：加断言后调 autoskill_task(operation="case.submit") 保存当前用例。';
 }
 
-function renderWithGate(value, extraStepStatus = null, budgetOrLimit = MAX_TOOL_TEXT_CHARS, brief = false) {
-  const isCoverage = Boolean(value && typeof value === 'object' && COVERAGE_OPERATION_SET.has(value.operation));
-  const limit = typeof budgetOrLimit === 'number'
-    ? budgetOrLimit
-    : (isCoverage ? (budgetOrLimit?.summary ?? 1800) : (budgetOrLimit?.task ?? MAX_TOOL_TEXT_CHARS));
-  const projected = isCoverage ? slimCoverageResult(value, budgetOrLimit) : slimPageView(value);
-  const base = capToolText(typeof projected === 'string' ? projected : JSON.stringify(projected), limit);
-  const statusBar = formatStepStatusBar(value, extraStepStatus, brief);
-  const fix = value?.request_state === 'failed' && value?.error?.code === 'validation_error'
-    ? fixExampleFor(value.operation)
-    : null;
-  const fixLine = fix ? '\n[最小合法示例] ' + fix + '（按报错修正后直接重试）' : '';
-  const unpubLine = unpublishedSubmitWarning(value);
-  const src = gateSource(value);
+function buildGateLine(value, extraStepStatus, statusBar, brief) {
+  const src = gateSource(value, extraStepStatus);
   // Browser steps of the direct flow carry the one-line progress only; the stop notice comes with task results.
   const direct = brief && statusBar.startsWith('\n[进度]');
   if (src?.can_stop === false && !direct) {
-    return [{ type: 'text', text: base + fixLine + unpubLine + statusBar + gateStopNotice(value, extraStepStatus) }];
+    return gateStopNotice(value, extraStepStatus);
   }
   if (src?.gate === 'BLOCKED') {
     const stagedLeft = Number((extraStepStatus ?? src)?.staged_cases ?? 0);
     const deliver = stagedLeft > 0
       ? `先调 autoskill_task(operation="report.build") 交付已暂存的 ${stagedLeft} 条用例，再如实说明阻塞范围并停止，不要反复重试。`
       : '可如实说明阻塞范围并交付“未完成”，不要反复重试。';
-    return [{ type: 'text', text: base + fixLine + unpubLine + statusBar + '\n[阻塞放行] 当前会话已记录真实阻塞，' + deliver }];
+    return '\n[阻塞放行] 当前会话已记录真实阻塞，' + deliver;
   }
-  return [{ type: 'text', text: base + fixLine + unpubLine + statusBar }];
+  return '';
+}
+
+function resolveRawJsonLimit(isCoverage, budgetOrLimit, args, value) {
+  if (typeof budgetOrLimit === 'number') return budgetOrLimit;
+  if (!isCoverage) return budgetOrLimit?.task ?? MAX_TOOL_TEXT_CHARS;
+  const summaryLimit = budgetOrLimit?.summary ?? 1800;
+  if (!hasExplicitPageArgs(args)) return summaryLimit;
+  const sampleLimit = resolveCoverageSampleLimit(budgetOrLimit, args, value?.data);
+  return Math.min(budgetOrLimit?.task ?? 7200, Math.max(summaryLimit, sampleLimit * 220));
+}
+
+function renderWithGate(value, extraStepStatus = null, budgetOrLimit = MAX_TOOL_TEXT_CHARS, brief = false, args = null, isBrowser = false) {
+  const isCoverage = Boolean(value && typeof value === 'object' && COVERAGE_OPERATION_SET.has(value.operation));
+  const statusBar = formatStepStatusBar(value, extraStepStatus, brief);
+  const fix = value?.request_state === 'failed' && value?.error?.code === 'validation_error'
+    ? fixExampleFor(value.operation)
+    : null;
+  const fixLine = fix ? '\n[最小合法示例] ' + fix + '（按报错修正后直接重试）' : '';
+  const unpubLine = unpublishedSubmitWarning(value);
+  const gateLine = buildGateLine(value, extraStepStatus, statusBar, brief);
+  const trailer = fixLine + unpubLine + statusBar + gateLine;
+
+  const rawLimit = resolveRawJsonLimit(isCoverage, budgetOrLimit, args, value);
+  const jsonBudget = Math.max(256, Math.min(rawLimit, MAX_TOOL_TEXT_CHARS - trailer.length));
+  const projected = isCoverage ? slimCoverageResult(value, budgetOrLimit, args) : slimPageView(value);
+  const base = typeof projected === 'string'
+    ? truncateText(projected, jsonBudget)
+    : fitJsonObject(projected, jsonBudget, isBrowser ? { preserveKeys: BROWSER_PRESERVE_KEYS } : undefined);
+  return [{ type: 'text', text: base + trailer }];
 }
 
 function stepFingerprint(args, value) {
@@ -438,11 +652,25 @@ function lookupStepStatus(args, value, store) {
   return fp && store.byFingerprint.has(fp) ? store.byFingerprint.get(fp) : null;
 }
 
+function rememberInvocationBudget(args, agent, store, cleanRes = null) {
+  if (agent) store.lastAgent = agent;
+  const budget = contextBudget(agent, store.ctx);
+  if (args && typeof args === 'object') store.budgets.set(args, budget);
+  if (cleanRes && typeof cleanRes === 'object') store.resultBudgets.set(cleanRes, budget);
+  return budget;
+}
+
+function resolveRenderBudget(args, value, store) {
+  if (args && typeof args === 'object' && store.budgets.has(args)) return store.budgets.get(args);
+  if (value && typeof value === 'object' && store.resultBudgets.has(value)) return store.resultBudgets.get(value);
+  return contextBudget(store.lastAgent, store.ctx);
+}
+
 function createTaskOutput(store) {
   return {
     schema: { type: 'object', properties: { version: { type: 'integer' }, request_state: { type: 'string' },
       operation: { type: 'string' }, identity: { type: 'object' } }, required: ['version', 'request_state', 'operation', 'identity'], additionalProperties: true },
-    render: (args, value) => renderWithGate(value, lookupStepStatus(args, value, store), store.budgets.get(args) ?? contextBudget()),
+    render: (args, value) => renderWithGate(value, lookupStepStatus(args, value, store), resolveRenderBudget(args, value, store), false, args, false),
     presentationMeta: (_args, value) => ({ autoskill: { version: 1, ...value.identity, operation: value.operation,
       request_id: value.request_id, request_state: value.request_state } }),
   };
@@ -452,10 +680,18 @@ function createBrowserOutput(store) {
   return {
     schema: { type: 'object', properties: { ok: { type: 'boolean' }, data: {} }, required: ['ok'], additionalProperties: true },
     render: (args, value) => {
-      const limit = (store.budgets.get(args) ?? contextBudget()).page;
-      const view = Math.min(viewChars(value), limit);
-      return renderWithGate({ ...value, view_chars: view }, lookupStepStatus(args, value, store), view + 900,
-        Array.isArray(args?.args) && !['open', 'navigate', 'goto'].includes(args.args[0]));
+      const budget = resolveRenderBudget(args, value, store);
+      const limit = Number.isInteger(value?.view_chars) && value.view_chars > 0
+        ? Math.min(value.view_chars, budget.page)
+        : budget.page;
+      return renderWithGate(
+        { ...value, view_chars: limit },
+        lookupStepStatus(args, value, store),
+        limit + 900,
+        Array.isArray(args?.args) && !['open', 'navigate', 'goto'].includes(args.args[0]),
+        args,
+        true,
+      );
     },
     presentationMeta: (args) => ({ autoskill: { version: 1, operation: 'browser.' + (args?.args?.[0] ?? 'raw') } }),
   };
@@ -497,7 +733,10 @@ function cancellationContent(exec, result, observed) {
 export function toolDefinitions(service, ctx) {
   const observed = new WeakMap();
   const statusStore = {
+    ctx,
+    lastAgent: null,
     budgets: new WeakMap(),
+    resultBudgets: new WeakMap(),
     byArgs: new WeakMap(),
     byResult: new WeakMap(),
     byFingerprint: new Map(),
@@ -514,9 +753,10 @@ export function toolDefinitions(service, ctx) {
     async execute(args, exec) {
       validate(args, 'resource', READ_RESOURCES, ['resource', 'binding_id', 'query']);
       hostSessionId(exec.agent);
-      statusStore.budgets.set(args, contextBudget(exec.agent, ctx));
+      rememberInvocationBudget(args, exec.agent, statusStore);
       const rawRes = await service.read(exec.agent, args, exec.signal);
       const cleanRes = canonical(rawRes);
+      rememberInvocationBudget(args, exec.agent, statusStore, cleanRes);
       rememberStepStatus(args, rawRes, cleanRes, statusStore);
       return cleanRes;
     },
@@ -549,6 +789,11 @@ export function toolDefinitions(service, ctx) {
             design_version: { type: ['integer', 'string'], description: '设计版本号（design.review / design.append / regression.prepare）。' },
             design_hash: { type: 'string', description: '设计摘要哈希，用于评审锁定与压缩恢复核对。' },
             feature_id: { type: 'string', description: '目标功能 ID（inventory.next / design.generate / design.append）。' },
+            feature_ids: { type: 'array', items: { type: 'string' }, description: '按功能 ID 列表过滤缺口或设计项（如 ["F04", "F37", "F59"]）。' },
+            priority: { type: 'string', description: '按单个优先级过滤（如 P0 / P1 / P2）。' },
+            priorities: { type: 'array', items: { type: 'string' }, description: '按多个优先级过滤（如 ["P0", "P1"]）。' },
+            category: { type: 'string', description: '按缺口或场景分类过滤。' },
+            categories: { type: 'array', items: { type: 'string' }, description: '按多个缺口或场景分类过滤。' },
             case_id: { type: 'string', description: '目标用例 ID。' },
             cases: { type: 'array', items: { type: 'object' }, description: '仅 design.append：追加的设计用例列表。' },
             freeze: { type: 'boolean', description: '仅 design.review：评审通过并冻结设计版本与 design_hash。' },
@@ -570,9 +815,10 @@ export function toolDefinitions(service, ctx) {
     async execute(args, exec) {
       validate(args, 'operation', TASK_OPERATIONS, ['operation', 'binding_id', 'request_id', 'payload']);
       hostSessionId(exec.agent);
-      statusStore.budgets.set(args, contextBudget(exec.agent, ctx));
+      rememberInvocationBudget(args, exec.agent, statusStore);
       const rawRes = await service.task(exec.agent, args, exec.signal);
       const result = canonical(rawRes);
+      rememberInvocationBudget(args, exec.agent, statusStore, result);
       rememberStepStatus(args, rawRes, result, statusStore);
       observed.set(exec, result);
       return result;
@@ -591,7 +837,7 @@ export function toolDefinitions(service, ctx) {
       type: 'object',
       properties: {
         session: { type: 'string', description: '一般省略（复用当前会话浏览器）；不要传宿主会话 ID。' },
-        args: { type: 'array', items: { type: 'string' }, description: '命令数组：如 ["open","<URL>"]、["snapshot"]（整页；只看一块加 "-s","<CSS 选择器>"）、["discover"]；无 @eN 的菜单或文字直接 ["click","text=目标文字"] 或用 discover 的 click_target（禁 eval .click()、禁 evaluate 与截图）。' },
+        args: { type: 'array', items: { type: 'string' }, description: '命令数组：如 ["open","<URL>"]、["snapshot"]（整页；超长页支持 "--grep","关键词" 或 "--offset","起点","--limit","数量" 或 "-s","<CSS 选择器>"）、["discover"]；无 @eN 的菜单或文字直接 ["click","text=目标文字"] 或用 discover 的 click_target（禁 eval .click()、禁 evaluate 与截图）。' },
         stdin: { type: 'string', description: 'eval --stdin 的完整 JS 表达式。' },
         headed: { type: 'boolean', description: '首次启动显隐，日常省略。' },
         timeout: { type: 'number' },
@@ -610,10 +856,11 @@ export function toolDefinitions(service, ctx) {
         throw problem('validation_error', 'args 需要是非空字符串数组');
       }
       hostSessionId(exec.agent);
-      statusStore.budgets.set(args, contextBudget(exec.agent, ctx));
+      rememberInvocationBudget(args, exec.agent, statusStore);
       const rawRes = await service.browser(exec.agent, args, exec.signal);
       // DSH snapshotJsonValue enforces Reflect.ownKeys enumerable-only lossless JSON; never attach non-enumerable properties to cleanRes.
       const cleanRes = canonical(rawRes);
+      rememberInvocationBudget(args, exec.agent, statusStore, cleanRes);
       rememberStepStatus(args, rawRes, cleanRes, statusStore);
       return cleanRes;
     },

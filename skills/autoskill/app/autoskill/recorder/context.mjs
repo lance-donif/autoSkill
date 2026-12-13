@@ -6,6 +6,7 @@ import { chromium } from 'playwright-core';
 import { PlaywrightDriver, scrollTargetIntoView } from '../replay/playwright-driver.mjs';
 import { LOCATOR, StepError } from '../replay/ui.mjs';
 import * as agent from './agent.mjs';
+import { filterSnapshotLines } from './page-actions.mjs';
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 export const DOM_JS = readFileSync(join(THIS_DIR, '..', 'replay', 'dom.js'), 'utf-8');
@@ -17,9 +18,12 @@ const DOM_ELEMENT_FN = new Function(
   `const matches = (${DOM_JS})(root).find(loc); return unique && loc.nth === undefined && matches.length > 1 ? false : matches[loc.nth || 0] ?? null;`,
 );
 const DOM_SNAPSHOT_FN = new Function(
-  'root', 'interactive',
+  'root', '[interactive, selector]',
   `const dom = (${DOM_JS})(root);
-  return Array.from(root.querySelectorAll('*')).flatMap(el => {
+  const scope = selector ? (root.querySelector(selector) || null) : root;
+  if (!scope) return [];
+  const candidates = scope === root ? Array.from(root.querySelectorAll('*')) : [scope, ...Array.from(scope.querySelectorAll('*'))];
+  return candidates.flatMap(el => {
     if (/^(HTML|HEAD|BODY|SCRIPT|STYLE|NOSCRIPT)$/.test(el.tagName) || !el.getClientRects().length) return [];
     const item = dom.describe(el);
     const frame = /^(IFRAME|FRAME)$/.test(el.tagName), shadow = !!el.shadowRoot;
@@ -269,8 +273,13 @@ export class AttachedPage {
     try { return await node.screenshot(); } finally { await node.dispose(); }
   }
 
-  async snapshot(interactive = true) {
-    const rows = await this.evaluate(DOM_SNAPSHOT_FN, interactive);
+  async snapshot(interactive = true, filterOpts = null) {
+    const opts = typeof interactive === 'object' && interactive !== null
+      ? interactive
+      : { interactive: Boolean(interactive), ...(filterOpts && typeof filterOpts === 'object' ? filterOpts : {}) };
+    const wantInteractive = opts.interactive ?? true;
+    const selector = typeof opts.selector === 'string' && opts.selector.trim() ? opts.selector.trim() : null;
+    const rows = await this.evaluate(DOM_SNAPSHOT_FN, [wantInteractive, selector]);
     const refs = {};
     const lines = rows.map((row, idx) => {
       const key = `e${idx + 1}`;
@@ -278,6 +287,21 @@ export class AttachedPage {
       const kind = row.frame ? 'iframe' : row.shadow ? 'open shadow' : (row.role || row.tag);
       return `- ${kind} "${row.name ?? ''}" [ref=${key}]`;
     });
-    return [lines.join('\n'), refs];
+    const fullText = lines.join('\n');
+    const hasFilter = Boolean(opts.grep)
+      || (opts.offset !== undefined && opts.offset !== null)
+      || (opts.limit !== undefined && opts.limit !== null);
+    if (!hasFilter) {
+      const isFull = !selector;
+      return [fullText, refs, { full: isFull, partial: !isFull, total_lines: lines.length }];
+    }
+    const filtered = filterSnapshotLines(fullText, {
+      grep: opts.grep ?? null,
+      context: opts.context ?? 0,
+      offset: opts.offset ?? null,
+      limit: opts.limit ?? null,
+    });
+    const { snapshot: filteredText, ...meta } = filtered;
+    return [filteredText, refs, meta];
   }
 }

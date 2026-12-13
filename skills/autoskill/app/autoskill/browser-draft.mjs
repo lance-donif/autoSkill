@@ -8,7 +8,7 @@ import { routeKey } from './observed-testids.mjs';
 import { workspace } from './paths.mjs';
 import * as candidatePublication from './candidate-publication.mjs';
 import * as projects from './projects.mjs';
-import { compactReplaySteps, mergeDeltaRefs, parseSnapshotArgs } from './recorder/session.mjs';
+import { compactReplaySteps, mergeDeltaRefs, parseSnapshotArgs, RecordError } from './recorder/session.mjs';
 import * as secrets from './secrets.mjs';
 import * as testScope from './test-scope.mjs';
 import {
@@ -20,6 +20,8 @@ import {
 } from './testing/index.mjs';
 
 const SAFE_SESSION = /[^A-Za-z0-9._-]/g;
+const REF_TOKEN_RE = /^@?((?:f\d+)?e\d+)$/i;
+const EXPOSED_REF_RE = /\[[^\]]*?\bref=((?:f\d+)?e\d+)\b[^\]]*\]/gi;
 const TARGETED_NO_VAL = new Set(['click', 'dblclick', 'hover', 'check', 'uncheck']);
 const TARGETED_WITH_VAL = new Set(['fill', 'type', 'select']);
 const PREFIX_LOCATORS = new Set(['testid', 'text', 'label', 'placeholder', 'xpath', 'css']);
@@ -27,6 +29,21 @@ const ROLE_SHORTHANDS = new Set([
   'heading', 'button', 'link', 'textbox', 'tab', 'dialog',
   'checkbox', 'combobox', 'radio', 'menuitem', 'option', 'switch', 'img',
 ]);
+
+const normRefRole = (entry) => String(entry?.role ?? '').trim();
+const normRefName = (entry) => String(entry?.name ?? '');
+
+function urlOriginPath(rawUrl) {
+  const text = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!/^https?:\/\//i.test(text)) return '';
+  try {
+    const parsed = new URL(text);
+    const pathname = (parsed.pathname || '/').replace(/\/+$/, '') || '/';
+    return `${parsed.origin.toLowerCase()}${pathname}`;
+  } catch {
+    return '';
+  }
+}
 
 function normalizeSavedRefs(rawRefs) {
   if (!isRecord(rawRefs)) return {};
@@ -82,6 +99,7 @@ function parseExplicitTarget(text) {
   if (text.startsWith('//') || text.startsWith('.//')) return { locators: [{ by: 'xpath', value: text }] };
   return { locators: [{ by: 'css', value: text }] };
 }
+
 const ALWAYS_WRITE_OPS = new Set(['fill', 'type', 'select', 'check', 'uncheck', 'upload', 'captcha', 'dialog']);
 const NON_BLOCKER_PATTERNS = /Unknown command:|Unknown ref|covered by|intercepts pointer events|Illegal return statement|已失效|找不到|不是有效元素选择器/i;
 const LAUNCH_BLOCKER_PATTERNS = /crashpad|openprocess|failed to launch|chrome exited|browser process|target closed|browser has been closed|browser disconnected|os error 5|access is denied|拒绝访问|当前进程受限|没有找到随包|没有找到.*chrome|图形界面|桌面显示|DISPLAY|WAYLAND_DISPLAY/i;
@@ -91,6 +109,10 @@ const AUTH_401_403_PATTERNS = /\bHTTP\s+40[13]\b|\b401\s+Unauthorized\b|\b403\s+
 const safeSessionKey = (session) => String(session || '').replace(SAFE_SESSION, '_') || 'default';
 const draftsDir = (root = workspace()) => join(root, '.local', 'browser-drafts');
 const draftFile = (session, root = workspace()) => join(draftsDir(root), `${safeSessionKey(session)}.json`);
+
+export function hasDraft(session, { root = workspace() } = {}) {
+  return Boolean(session) && existsSync(draftFile(session, root));
+}
 
 function hydrateDraft(session, data = null) {
   const rec = isRecord(data) ? data : {};
@@ -104,6 +126,8 @@ function hydrateDraft(session, data = null) {
     session: typeof rec.session === 'string' && rec.session ? rec.session : String(session || ''),
     host_session_id: typeof rec.host_session_id === 'string' ? rec.host_session_id : '',
     task_session_id: typeof rec.task_session_id === 'string' ? rec.task_session_id : '',
+    agent_id: typeof rec.agent_id === 'string' ? rec.agent_id : '',
+    binding_id: typeof rec.binding_id === 'string' ? rec.binding_id : '',
     project_id: typeof rec.project_id === 'string' ? rec.project_id : '',
     mode: rec.mode === EXECUTION_MODES.EXECUTE ? EXECUTION_MODES.EXECUTE : (rec.mode === EXECUTION_MODES.EXPLORE ? EXECUTION_MODES.EXPLORE : ''),
     design_id: typeof rec.design_id === 'string' ? rec.design_id : '',
@@ -116,6 +140,9 @@ function hydrateDraft(session, data = null) {
     actions: steps,
     step_count: steps.length,
     refs: isRecord(rec.refs) ? { ...rec.refs } : {},
+    snapshot_rev: Number.isInteger(rec.snapshot_rev) && rec.snapshot_rev >= 0 ? rec.snapshot_rev : 0,
+    exposed_rev: Number.isInteger(rec.exposed_rev) && rec.exposed_rev >= 0 ? rec.exposed_rev : 0,
+    exposed_refs: isRecord(rec.exposed_refs) ? { ...rec.exposed_refs } : {},
     context: Array.isArray(rec.context) ? [...rec.context] : [],
     active_frames: Array.isArray(rec.active_frames) ? rec.active_frames.filter(isRecord) : [],
     secrets: Array.isArray(rec.secrets) ? [...rec.secrets] : [],
@@ -233,7 +260,7 @@ export function looksLikeLoginDraft(draft) {
     step.action === 'captcha'
     || (['fill', 'type'].includes(step.action)
       && Array.isArray(step.locators)
-      && step.locators.some((loc) => /pass|pwd|密码|口令/i.test(`${loc?.value || ""} ${loc?.name || ""}`)))
+      && step.locators.some((loc) => /pass|pwd|密码|口令/i.test(`${loc?.value || ''} ${loc?.name || ''}`)))
   ));
 }
 
@@ -284,27 +311,55 @@ export function clearDraft(session, { keepContext = false, projectId = '', root 
   return 0;
 }
 
-export function updateSnapshot(session, { refs = null, url = '', projectId = '', root = workspace() } = {}) {
+function markCrossPathExposedStale(draft, cleanUrl) {
+  const curPath = urlOriginPath(cleanUrl);
+  if (!curPath || !isRecord(draft.exposed_refs)) return;
+  for (const [id, exp] of Object.entries(draft.exposed_refs)) {
+    if (!isRecord(exp)) continue;
+    const expPath = urlOriginPath(exp.url);
+    if (expPath && expPath !== curPath) {
+      draft.exposed_refs[id] = { ...exp, stale: true, stale_reason: 'url_changed' };
+    }
+  }
+}
+
+export function updateSnapshot(session, { refs = null, url = '', projectId = '', root = workspace(), ...meta } = {}) {
   if (!session) return;
   withNamedLock('browser-draft', safeSessionKey(session), () => {
     const current = readDraft(session, { root });
     const cleanUrl = typeof url === 'string' && /^https?:\/\//i.test(url.trim()) ? url.trim() : '';
-    if (typeof projectId === 'string' && projectId.trim()) current.project_id = projectId.trim();
+    applyMeta(current, { projectId, ...meta });
     if (refs && isRecord(refs)) current.refs = normalizeSavedRefs(refs);
     if (!current.start_url && current.steps.length === 0 && cleanUrl) current.start_url = cleanUrl;
-    if (cleanUrl) current.last_url = cleanUrl;
+    if (cleanUrl) {
+      current.last_url = cleanUrl;
+      markCrossPathExposedStale(current, cleanUrl);
+    }
     current.updated_at = new Date().toISOString();
     saveDraft(session, current, root);
   }, root);
 }
 
 function applyMeta(draft, {
-  hostSessionId = '', taskSessionId = '', projectId = '', secretsList = null,
+  hostSessionId = '', host_session_id = '',
+  taskSessionId = '', task_session_id = '',
+  agentId = '', agent_id = '',
+  bindingId = '', binding_id = '',
+  projectId = '', project_id = '',
+  secretsList = null,
   mode = '', designId = '', design_id = '', scenarioId = '', scenario_id = '', designHash = '', design_hash = '',
+  startUrl = '', start_url = '', lastUrl = '', last_url = '',
 } = {}) {
-  if (typeof hostSessionId === 'string' && hostSessionId) draft.host_session_id = hostSessionId;
-  if (typeof taskSessionId === 'string' && taskSessionId) draft.task_session_id = taskSessionId;
-  if (typeof projectId === 'string' && projectId) draft.project_id = projectId;
+  const resolvedHost = String(hostSessionId || host_session_id || '').trim();
+  const resolvedTask = String(taskSessionId || task_session_id || '').trim();
+  const resolvedAgent = String(agentId || agent_id || '').trim();
+  const resolvedBinding = String(bindingId || binding_id || '').trim();
+  const resolvedProject = String(projectId || project_id || '').trim();
+  if (resolvedHost) draft.host_session_id = resolvedHost;
+  if (resolvedTask) draft.task_session_id = resolvedTask;
+  if (resolvedAgent) draft.agent_id = resolvedAgent;
+  if (resolvedBinding) draft.binding_id = resolvedBinding;
+  if (resolvedProject) draft.project_id = resolvedProject;
   if (mode === EXECUTION_MODES.EXPLORE || mode === EXECUTION_MODES.EXECUTE) draft.mode = mode;
   const resolvedDesignId = String(designId || design_id || '').trim();
   const resolvedScenarioId = String(scenarioId || scenario_id || '').trim();
@@ -312,10 +367,160 @@ function applyMeta(draft, {
   if (resolvedDesignId) draft.design_id = resolvedDesignId;
   if (resolvedScenarioId) draft.scenario_id = resolvedScenarioId;
   if (resolvedDesignHash) draft.design_hash = resolvedDesignHash;
+  const cleanStart = String(startUrl || start_url || '').trim();
+  if (!draft.start_url && /^https?:\/\//i.test(cleanStart)) draft.start_url = cleanStart;
+  const cleanLast = String(lastUrl || last_url || '').trim();
+  if (/^https?:\/\//i.test(cleanLast)) {
+    draft.last_url = cleanLast;
+    markCrossPathExposedStale(draft, cleanLast);
+  }
   if (Array.isArray(secretsList) && secretsList.length) {
     draft.secrets = [...new Set([...(draft.secrets || []), ...secretsList])].sort();
   }
   draft.updated_at = new Date().toISOString();
+}
+
+export function recordDraftMetadata(session, { root = workspace(), ...meta } = {}) {
+  if (!session) return null;
+  return withNamedLock('browser-draft', safeSessionKey(session), () => {
+    const current = readDraft(session, { root });
+    applyMeta(current, meta);
+    saveDraft(session, current, root);
+    return current;
+  }, root);
+}
+
+export function syncExposedRefs(target, result, parsed = {}, { silent = false, url = '' } = {}) {
+  if (!isRecord(target)) return {};
+  const isPartial = Boolean(parsed?.partial || result?.partial || parsed?.delta || parsed?.selector);
+  const nextRev = (Number.isInteger(target.snapshot_rev) && target.snapshot_rev >= 0 ? target.snapshot_rev : 0) + 1;
+  target.snapshot_rev = nextRev;
+
+  const rawUrl = url || result?.url || result?.origin || target.last_url || '';
+  const cleanUrl = typeof rawUrl === 'string' && /^https?:\/\//i.test(rawUrl.trim()) ? rawUrl.trim() : '';
+  const curPath = urlOriginPath(cleanUrl);
+  const currentRefs = isRecord(target.refs) ? target.refs : {};
+  const prevExposed = isRecord(target.exposed_refs) ? target.exposed_refs : {};
+  const nextExposed = {};
+
+  for (const [id, exp] of Object.entries(prevExposed)) {
+    if (!isRecord(exp)) continue;
+    const expPath = urlOriginPath(exp.url);
+    if (curPath && expPath && expPath !== curPath) {
+      nextExposed[id] = { ...exp, stale: true, stale_reason: 'url_changed' };
+    } else if (!isPartial && !Object.hasOwn(currentRefs, id)) {
+      nextExposed[id] = { ...exp, stale: true, stale_reason: 'missing_in_dom' };
+    } else if (Object.hasOwn(currentRefs, id)) {
+      const live = currentRefs[id];
+      if (normRefRole(exp) !== normRefRole(live) || normRefName(exp) !== normRefName(live)) {
+        nextExposed[id] = { ...exp, stale: true, stale_reason: 'target_drifted' };
+      } else {
+        nextExposed[id] = { ...exp };
+      }
+    } else {
+      nextExposed[id] = { ...exp };
+    }
+  }
+
+  if (!silent) {
+    target.exposed_rev = nextRev;
+    if (result?.unchanged === true) {
+      target.exposed_refs = nextExposed;
+      return target.exposed_refs;
+    }
+    const exposedIds = new Set();
+    if (typeof result?.snapshot === 'string') {
+      for (const match of result.snapshot.matchAll(EXPOSED_REF_RE)) {
+        exposedIds.add(match[1]);
+      }
+    } else if (isRecord(result?.refs)) {
+      for (const id of Object.keys(result.refs)) {
+        exposedIds.add(String(id).replace(/^@/, ''));
+      }
+    }
+    const refreshed = isPartial ? nextExposed : {};
+    for (const id of exposedIds) {
+      const live = currentRefs[id];
+      if (!isRecord(live)) continue;
+      refreshed[id] = {
+        role: normRefRole(live),
+        name: normRefName(live),
+        url: cleanUrl,
+        rev: nextRev,
+      };
+    }
+    target.exposed_refs = refreshed;
+    return target.exposed_refs;
+  }
+
+  target.exposed_refs = nextExposed;
+  return target.exposed_refs;
+}
+
+export function validateActionRef(sessionOrDraft, token, { currentUrl = '', root = workspace() } = {}) {
+  const text = String(token ?? '').trim();
+  const match = REF_TOKEN_RE.exec(text);
+  if (!match) return { ok: true, is_ref: false, id: null, ref: null };
+  const id = match[1];
+  const display = `@${id}`;
+  const draft = typeof sessionOrDraft === 'string'
+    ? readDraft(sessionOrDraft, { root })
+    : (isRecord(sessionOrDraft) ? sessionOrDraft : hydrateDraft(''));
+  const refs = isRecord(draft?.refs) ? draft.refs : {};
+  const live = refs[id];
+  if (!isRecord(live)) {
+    throw new RecordError(
+      `引用 ${display} 已失效或不存在；请先重新运行 snapshot 或 snapshot --grep 获取最新 @编号`,
+      { code: 'stale_ref', details: { ref: display, reason: 'missing_ref', snapshot_rev: draft?.snapshot_rev ?? 0 } },
+    );
+  }
+  const exposedMap = isRecord(draft?.exposed_refs) ? draft.exposed_refs : null;
+  const exposed = exposedMap && isRecord(exposedMap[id]) ? exposedMap[id] : null;
+  if (exposed) {
+    const roleMismatch = normRefRole(exposed) !== normRefRole(live);
+    const nameMismatch = normRefName(exposed) !== normRefName(live);
+    const expPath = urlOriginPath(exposed.url);
+    const effectiveUrl = currentUrl || draft?.last_url || '';
+    const curPath = urlOriginPath(effectiveUrl);
+    const urlChanged = Boolean(expPath && curPath && expPath !== curPath);
+
+    if (urlChanged || exposed.stale_reason === 'url_changed') {
+      throw new RecordError(
+        `引用 ${display} 来自旧页面 ${expPath || exposed.url}（当前位于 ${curPath || effectiveUrl || '新路径'}），跨路径导航后旧 @编号已失效；请先重新运行 snapshot 或 snapshot --grep`,
+        {
+          code: 'stale_ref',
+          details: {
+            ref: display,
+            reason: 'url_changed',
+            snapshot_url: exposed.url || '',
+            current_url: effectiveUrl,
+            exposed_rev: exposed.rev ?? draft?.exposed_rev ?? 0,
+            snapshot_rev: draft?.snapshot_rev ?? 0,
+          },
+        },
+      );
+    }
+
+    if (exposed.stale === true || roleMismatch || nameMismatch) {
+      const prevDesc = `${normRefRole(exposed) || 'element'}「${normRefName(exposed)}」`;
+      const currDesc = `${normRefRole(live) || 'element'}「${normRefName(live)}」`;
+      const detailMsg = roleMismatch || nameMismatch
+        ? `引用 ${display} 已失效：快照中为 ${prevDesc}，页面更新后已漂移为 ${currDesc}；请先重新运行 snapshot 或 snapshot --grep 确认最新 @编号`
+        : `引用 ${display}（原 ${prevDesc}）在页面更新后已失效；请先重新运行 snapshot 或 snapshot --grep 确认最新 @编号`;
+      throw new RecordError(detailMsg, {
+        code: 'stale_ref',
+        details: {
+          ref: display,
+          reason: exposed.stale_reason || 'target_drifted',
+          expected: { role: normRefRole(exposed), name: normRefName(exposed) },
+          actual: { role: normRefRole(live), name: normRefName(live) },
+          exposed_rev: exposed.rev ?? draft?.exposed_rev ?? 0,
+          snapshot_rev: draft?.snapshot_rev ?? 0,
+        },
+      });
+    }
+  }
+  return { ok: true, is_ref: true, id, ref: live, snapshot_rev: draft?.snapshot_rev ?? 0 };
 }
 
 const LOGIN_HINT_RE = /账号|用户名|邮箱|手机|密码|口令|登录|登\s*录|验证码|username|account|user|email|phone|pass|pwd|login|sign[-\s]*in|captcha/i;
@@ -354,7 +559,7 @@ export function isLoginInteraction(op, args = [], found = null, current = null, 
   if (hasSavedOrStagedLogin(projectId, root)) return false;
   if (pageHasLoginFormRefs(current?.refs)) return true;
   const rawTgt = String(args[1] || '');
-  const refEntry = /^@?e\d+$/i.test(rawTgt) ? current?.refs?.[rawTgt.replace(/^@/, '')] : null;
+  const refEntry = REF_TOKEN_RE.test(rawTgt) ? current?.refs?.[rawTgt.replace(/^@/, '')] : null;
   const combined = `${rawTgt} ${found?.name || ''} ${refEntry?.name || ''}`;
   return LOGIN_HINT_RE.test(combined);
 }
@@ -367,7 +572,7 @@ function isPureNavigationStep(op, args = [], found = null, current = null) {
   const foundRole = String(found?.role || '').toLowerCase();
   if (NAV_CLICK_ROLES.has(foundRole)) return true;
   const rawTgt = String(args[1] || '').trim();
-  if (/^@?e\d+$/i.test(rawTgt)) {
+  if (REF_TOKEN_RE.test(rawTgt)) {
     const refRole = String(current?.refs?.[rawTgt.replace(/^@/, '')]?.role || '').toLowerCase();
     if (NAV_CLICK_ROLES.has(refRole)) return true;
   }
@@ -508,7 +713,7 @@ function tagStepMode(step, stepMode) {
 
 export function setDraftExecutionContext(session, {
   mode = EXECUTION_MODES.EXPLORE, designId = '', design_id = '', scenarioId = '', scenario_id = '',
-  designHash = '', design_hash = '', projectId = '', root = workspace(),
+  designHash = '', design_hash = '', projectId = '', root = workspace(), ...meta
 } = {}) {
   if (!session) throw new Error('session 不能为空');
   if (mode !== EXECUTION_MODES.EXPLORE && mode !== EXECUTION_MODES.EXECUTE) {
@@ -522,6 +727,7 @@ export function setDraftExecutionContext(session, {
   return withNamedLock('browser-draft', safeSessionKey(session), () => {
     const current = readDraft(session, { root });
     applyMeta(current, {
+      ...meta,
       projectId,
       mode,
       designId: boundDesign,
@@ -540,6 +746,8 @@ function saveDraft(session, draft, root) {
     const payload = {
       schema: 2, session: draft.session || session,
       host_session_id: draft.host_session_id || '', task_session_id: draft.task_session_id || '',
+      ...(draft.agent_id ? { agent_id: draft.agent_id } : {}),
+      ...(draft.binding_id ? { binding_id: draft.binding_id } : {}),
       project_id: draft.project_id || '',
       ...(draft.mode ? { mode: draft.mode } : {}),
       ...(draft.design_id ? { design_id: draft.design_id } : {}),
@@ -549,6 +757,9 @@ function saveDraft(session, draft, root) {
       ...(draft.start_url_inherited ? { start_url_inherited: true } : {}),
       steps: draft.steps, actions: draft.steps,
       refs: draft.refs || {}, context: draft.context || [],
+      ...(draft.snapshot_rev ? { snapshot_rev: draft.snapshot_rev } : {}),
+      ...(draft.exposed_rev ? { exposed_rev: draft.exposed_rev } : {}),
+      ...(draft.exposed_refs && Object.keys(draft.exposed_refs).length ? { exposed_refs: draft.exposed_refs } : {}),
       ...(draft.active_frames?.length ? { active_frames: draft.active_frames } : {}),
       secrets: draft.secrets || [],
       write_ops: draft.write_ops || 0, blocker: draft.blocker || null,
@@ -573,7 +784,7 @@ function normalizeStepTarget(rawTarget, locators, refs = {}) {
   if (Array.isArray(locators) && locators.length > 0) return { locators };
   const text = String(rawTarget || '').trim();
   if (!text) return null;
-  if (/^@?e\d+$/i.test(text)) {
+  if (REF_TOKEN_RE.test(text)) {
     const entry = isRecord(refs) ? refs[text.replace(/^@/, '')] : null;
     if (entry?.role && typeof entry.name === 'string' && entry.name.trim()) {
       return {
@@ -604,20 +815,30 @@ export function isWriteOperation(op, args = [], found = null) {
   return false;
 }
 
-export function updateRefs(session, result, args = ['snapshot'], { root = workspace(), ...meta } = {}) {
+export function updateRefs(session, result, args = ['snapshot'], { root = workspace(), silent = false, url = '', ...meta } = {}) {
   if (!session || !isRecord(result)) return {};
   return withNamedLock('browser-draft', safeSessionKey(session), () => {
     const current = readDraft(session, { root });
     let parsed;
-    try { parsed = parseSnapshotArgs(Array.isArray(args) ? args.slice(1) : true); }
-    catch {
+    try {
+      parsed = parseSnapshotArgs(Array.isArray(args) ? args.slice(1) : true);
+    } catch {
+      const hasSliceFlag = Array.isArray(args) && args.some((a) => /^(--grep|--offset|--limit)(?:=|$)/.test(String(a)));
+      const partial = Boolean(result?.partial) || hasSliceFlag;
       parsed = {
         delta: Array.isArray(args) && args.includes('--delta'),
-        full: Array.isArray(args) && args.includes('--full'),
+        partial,
+        full: !partial && Array.isArray(args) && args.includes('--full'),
         selector: Array.isArray(args) && (args.includes('-s') || args.some((a) => String(a).startsWith('--selector'))) ? '1' : null,
       };
     }
     mergeDeltaRefs(current, result, parsed);
+    const snapUrl = url || (typeof result.url === 'string' ? result.url : '') || (typeof result.origin === 'string' ? result.origin : '');
+    if (typeof snapUrl === 'string' && /^https?:\/\//i.test(snapUrl.trim())) {
+      current.last_url = snapUrl.trim();
+      if (!current.start_url && current.steps.length === 0) current.start_url = snapUrl.trim();
+    }
+    syncExposedRefs(current, result, parsed, { silent: Boolean(silent), url: snapUrl });
     applyMeta(current, meta);
     saveDraft(session, current, root);
     return current.refs;
@@ -652,7 +873,12 @@ export function appendStep(session, step, { startUrl = '', isWrite = false, rese
       current.env_failures = 0;
     }
     if (isWrite) current.write_ops += 1;
-    if (resetRefs) { current.refs = {}; current.context = []; current.active_frames = []; }
+    if (resetRefs) {
+      current.refs = {};
+      current.exposed_refs = {};
+      current.context = [];
+      current.active_frames = [];
+    }
     current.blocker = null;
     supersedeFailedAsserts(current);
     current.actions = current.steps;
@@ -669,118 +895,129 @@ export function recordRawStep(session, args, {
 } = {}) {
   if (!session || !Array.isArray(args) || !args.length) return 0;
   return withNamedLock('browser-draft', safeSessionKey(session), () => {
-  const op = String(args[0] || '').trim();
-  const current = readDraft(session, { root });
-  if (isRecord(tokenValues)) current.token_values = { ...current.token_values, ...tokenValues };
-  const stepsBefore = current.steps.length;
-  if (op === 'close') {
-    if (current.write_ops > 0 || current.steps.some((item) => isRecord(item) && Object.hasOwn(item, 'assertion'))) {
+    const op = String(args[0] || '').trim();
+    const current = readDraft(session, { root });
+    if (isRecord(tokenValues)) current.token_values = { ...current.token_values, ...tokenValues };
+    const stepsBefore = current.steps.length;
+    if (op === 'close') {
+      if (current.write_ops > 0 || current.steps.some((item) => isRecord(item) && Object.hasOwn(item, 'assertion'))) {
+        current.refs = {};
+        current.exposed_refs = {};
+        current.context = [];
+        current.active_frames = [];
+        current.entry = null;
+        applyMeta(current, meta);
+        saveDraft(session, current, root);
+        return current.steps.length;
+      }
+      clearDraft(session, { root });
+      return 0;
+    }
+
+    const isTargetedOp = (op === 'press' && args.length >= 3)
+      || TARGETED_NO_VAL.has(op)
+      || (TARGETED_WITH_VAL.has(op) && args.length >= 3)
+      || (op === 'upload' && args.length >= 3);
+    if (isTargetedOp && REF_TOKEN_RE.test(String(args[1] || '').trim())) {
+      validateActionRef(current, args[1], { currentUrl: current.last_url, root });
+    }
+
+    let changed = false;
+    if (!current.start_url && startUrl && !['open', 'navigate', 'goto'].includes(op)) {
+      current.start_url = startUrl;
+      changed = true;
+    }
+    // A target resolved inside an iframe brings its own frame path; otherwise the session-wide context applies.
+    const framePath = Array.isArray(context) && context.length ? context : current.context;
+    const pushScopedStep = (step, stepContext = framePath) => {
+      const nonFrame = syncActiveFrames(current, stepContext);
+      current.steps.push(nonFrame.length ? { ...step, context: structuredClone(nonFrame) } : step);
+    };
+
+    if (op === 'open' || op === 'navigate' || op === 'goto') {
+      const url = String(args[1] || '').trim();
+      if (url) {
+        // Nothing recorded yet: the opened page is where this case starts, not a goto step after the old start.
+        if (!current.start_url || current.steps.length === 0) {
+          current.start_url = url;
+          current.start_url_inherited = false;
+          current.start_url_explicit = true;
+        } else {
+          current.steps.push({ action: 'goto', url });
+        }
+        current.last_url = url;
+        current.refs = {};
+        current.exposed_refs = {};
+        current.context = [];
+        current.active_frames = [];
+        // The recorded path only leads to its own page (and reloading resets sub-iframe tabs).
+        if (current.path && (current.path.via_frame || routeKey(url) !== current.path.route)) current.path = null;
+        // A freshly loaded page has none of the sub-frames the last saved case opened.
+        current.entry = null;
+        changed = true;
+      }
+    } else if (op === 'reload') {
+      current.steps.push({ action: 'reload' });
       current.refs = {};
-      current.context = [];
+      current.exposed_refs = {};
       current.active_frames = [];
       current.entry = null;
+      changed = true;
+    } else if (op === 'press' && args[1]) {
+      if (args.length >= 3) {
+        const targetObj = normalizeStepTarget(args[1], locators, current.refs);
+        if (targetObj) { pushScopedStep({ action: 'press', ...targetObj, key: String(args[2]) }); changed = true; }
+      } else {
+        current.steps.push({ action: 'press', key: String(args[1]), key_target: 'active', ...(focusHint ? { focus_hint: focusHint } : {}) });
+        changed = true;
+      }
+    } else if (op === 'dialog' && ['accept', 'dismiss'].includes(String(args[1] || '').toLowerCase())) {
+      const response = String(args[1]).toLowerCase();
+      const step = { action: 'dialog', response };
+      if (response === 'accept' && (recordedValue !== null || args.length > 2)) {
+        step.prompt_text = recordedValue !== null ? String(recordedValue) : args.slice(2).join(' ');
+      }
+      // The dialog is answered after the action that raised it, but replay must know the answer before that action runs.
+      current.steps.splice(Math.max(0, current.steps.length - 1), 0, step);
+      changed = true;
+    } else if (TARGETED_NO_VAL.has(op)) {
+      const targetObj = normalizeStepTarget(args[1], locators, current.refs);
+      if (targetObj) { pushScopedStep({ action: op, ...targetObj }); changed = true; }
+    } else if (TARGETED_WITH_VAL.has(op) && args.length >= 3) {
+      const targetObj = normalizeStepTarget(args[1], locators, current.refs);
+      if (targetObj) {
+        const options = op === 'select' && args.length > 3 ? (recordedValue ?? args.slice(2)).map(String) : null;
+        let value = options ?? String(recordedValue ?? args[2]);
+        if (op !== 'select' && value.startsWith('secret:') && secrets.NAME.test(value.slice(7))) {
+          value = `\${ENV:${value.slice(7)}}`;
+        }
+        pushScopedStep({ action: op, ...targetObj, value });
+        changed = true;
+      }
+    } else if (op === 'upload' && args.length >= 3) {
+      const targetObj = normalizeStepTarget(args[1], locators, current.refs);
+      if (targetObj) { pushScopedStep({ action: 'upload', ...targetObj, files: args.slice(2).map(String) }); changed = true; }
+    } else if (op === 'captcha' && locators?.length && imageLocators?.length) {
+      pushScopedStep({ action: 'captcha', locators, image: imageLocators });
+      changed = true;
+    }
+
+    if (changed) {
+      const stepMode = resolveOperationMode(op, current, meta, args, found);
+      for (let index = stepsBefore; index < current.steps.length; index += 1) {
+        current.steps[index] = tagStepMode(templatizeStep(current.steps[index], current.token_values), stepMode);
+      }
+      if (!['open', 'navigate', 'goto'].includes(op) && current.steps.length > 0) current.start_url_inherited = false;
+      if (isWriteOperation(op, args, found)) current.write_ops += 1;
+      current.env_failures = 0;
+      current.blocker = null;
+      supersedeFailedAsserts(current);
+      current.actions = current.steps;
+      current.step_count = current.steps.length;
       applyMeta(current, meta);
       saveDraft(session, current, root);
-      return current.steps.length;
     }
-    clearDraft(session, { root });
-    return 0;
-  }
-
-  let changed = false;
-  if (!current.start_url && startUrl && !['open', 'navigate', 'goto'].includes(op)) {
-    current.start_url = startUrl;
-    changed = true;
-  }
-  // A target resolved inside an iframe brings its own frame path; otherwise the session-wide context applies.
-  const framePath = Array.isArray(context) && context.length ? context : current.context;
-  const pushScopedStep = (step, stepContext = framePath) => {
-    const nonFrame = syncActiveFrames(current, stepContext);
-    current.steps.push(nonFrame.length ? { ...step, context: structuredClone(nonFrame) } : step);
-  };
-
-  if (op === 'open' || op === 'navigate' || op === 'goto') {
-    const url = String(args[1] || '').trim();
-    if (url) {
-      // Nothing recorded yet: the opened page is where this case starts, not a goto step after the old start.
-      if (!current.start_url || current.steps.length === 0) {
-        current.start_url = url;
-        current.start_url_inherited = false;
-        current.start_url_explicit = true;
-      } else {
-        current.steps.push({ action: 'goto', url });
-      }
-      current.last_url = url;
-      current.refs = {};
-      current.context = [];
-      current.active_frames = [];
-      // The recorded path only leads to its own page (and reloading resets sub-iframe tabs).
-      if (current.path && (current.path.via_frame || routeKey(url) !== current.path.route)) current.path = null;
-      // A freshly loaded page has none of the sub-frames the last saved case opened.
-      current.entry = null;
-      changed = true;
-    }
-  } else if (op === 'reload') {
-    current.steps.push({ action: 'reload' });
-    current.refs = {};
-    current.active_frames = [];
-    current.entry = null;
-    changed = true;
-  } else if (op === 'press' && args[1]) {
-    if (args.length >= 3) {
-      const targetObj = normalizeStepTarget(args[1], locators, current.refs);
-      if (targetObj) { pushScopedStep({ action: 'press', ...targetObj, key: String(args[2]) }); changed = true; }
-    } else {
-      current.steps.push({ action: 'press', key: String(args[1]), key_target: 'active', ...(focusHint ? { focus_hint: focusHint } : {}) });
-      changed = true;
-    }
-  } else if (op === 'dialog' && ['accept', 'dismiss'].includes(String(args[1] || '').toLowerCase())) {
-    const response = String(args[1]).toLowerCase();
-    const step = { action: 'dialog', response };
-    if (response === 'accept' && (recordedValue !== null || args.length > 2)) {
-      step.prompt_text = recordedValue !== null ? String(recordedValue) : args.slice(2).join(' ');
-    }
-    // The dialog is answered after the action that raised it, but replay must know the answer before that action runs.
-    current.steps.splice(Math.max(0, current.steps.length - 1), 0, step);
-    changed = true;
-  } else if (TARGETED_NO_VAL.has(op)) {
-    const targetObj = normalizeStepTarget(args[1], locators, current.refs);
-    if (targetObj) { pushScopedStep({ action: op, ...targetObj }); changed = true; }
-  } else if (TARGETED_WITH_VAL.has(op) && args.length >= 3) {
-    const targetObj = normalizeStepTarget(args[1], locators, current.refs);
-    if (targetObj) {
-      const options = op === 'select' && args.length > 3 ? (recordedValue ?? args.slice(2)).map(String) : null;
-      let value = options ?? String(recordedValue ?? args[2]);
-      if (op !== 'select' && value.startsWith('secret:') && secrets.NAME.test(value.slice(7))) {
-        value = `\${ENV:${value.slice(7)}}`;
-      }
-      pushScopedStep({ action: op, ...targetObj, value });
-      changed = true;
-    }
-  } else if (op === 'upload' && args.length >= 3) {
-    const targetObj = normalizeStepTarget(args[1], locators, current.refs);
-    if (targetObj) { pushScopedStep({ action: 'upload', ...targetObj, files: args.slice(2).map(String) }); changed = true; }
-  } else if (op === 'captcha' && locators?.length && imageLocators?.length) {
-    pushScopedStep({ action: 'captcha', locators, image: imageLocators });
-    changed = true;
-  }
-
-  if (changed) {
-    const stepMode = resolveOperationMode(op, current, meta, args, found);
-    for (let index = stepsBefore; index < current.steps.length; index += 1) {
-      current.steps[index] = tagStepMode(templatizeStep(current.steps[index], current.token_values), stepMode);
-    }
-    if (!['open', 'navigate', 'goto'].includes(op) && current.steps.length > 0) current.start_url_inherited = false;
-    if (isWriteOperation(op, args, found)) current.write_ops += 1;
-    current.env_failures = 0;
-    current.blocker = null;
-    supersedeFailedAsserts(current);
-    current.actions = current.steps;
-    current.step_count = current.steps.length;
-    applyMeta(current, meta);
-    saveDraft(session, current, root);
-  }
-  return current.steps.length;
+    return current.steps.length;
   }, root);
 }
 
@@ -1003,11 +1240,19 @@ export function gateOfDraft(draft) {
   return { gate: 'READ_ONLY', can_stop: true, write_ops: 0, step_count: hydrated.steps.length, blocker: null, session: hydrated.session };
 }
 
-export function findDraftForHostSession(hostSessionId, { taskSessionId = null, projectId = null, root = workspace() } = {}) {
+export function findDraftForHostSession(hostSessionId, {
+  taskSessionId = null, task_session_id = null,
+  agentId = null, agent_id = null,
+  bindingId = null, binding_id = null,
+  projectId = null, project_id = null,
+  root = workspace(),
+} = {}) {
   const hostId = String(hostSessionId || '').trim();
-  const taskId = String(taskSessionId || '').trim();
-  const projId = String(projectId || '').trim();
-  if (!hostId && !taskId) return null;
+  const taskId = String(taskSessionId ?? task_session_id ?? '').trim();
+  const wantedAgentId = String(agentId ?? agent_id ?? '').trim();
+  const wantedBindingId = String(bindingId ?? binding_id ?? '').trim();
+  const projId = String(projectId ?? project_id ?? '').trim();
+  if (!hostId && !taskId && !wantedAgentId && !wantedBindingId) return null;
   const folder = draftsDir(root);
   if (!existsSync(folder)) return null;
   const expectedDshSess = hostId ? `dsh-${createHash('sha256').update(JSON.stringify(hostId)).digest('hex').slice(0, 12)}` : '';
@@ -1016,11 +1261,21 @@ export function findDraftForHostSession(hostSessionId, { taskSessionId = null, p
     if (!name.endsWith('.json')) continue;
     let draft;
     try { draft = hydrateDraft(name.slice(0, -5), JSON.parse(readFileSync(join(folder, name), 'utf8'))); } catch { continue; }
+    if (wantedAgentId && draft.agent_id !== wantedAgentId) continue;
+    if (wantedBindingId && draft.binding_id && draft.binding_id !== wantedBindingId) continue;
     if (projId && draft.project_id && draft.project_id !== projId) continue;
-    const hostMatched = Boolean(hostId) && (draft.host_session_id === hostId || (!draft.host_session_id && draft.session === expectedDshSess));
+    const hostMatched = Boolean(hostId) && (
+      draft.host_session_id === hostId
+      || (!draft.host_session_id && !wantedAgentId && draft.session === expectedDshSess)
+    );
     const taskMatched = Boolean(taskId) && draft.task_session_id === taskId && (!hostId || !draft.host_session_id || draft.host_session_id === hostId);
-    if (!hostMatched && !taskMatched) continue;
-    const activeScore = (draft.write_ops > 0 || draft.blocker ? 4 : 0) + (draft.steps.length > 0 ? 2 : 0) + (taskId && draft.task_session_id === taskId ? 1 : 0);
+    const agentMatched = Boolean(wantedAgentId) && draft.agent_id === wantedAgentId && (!hostId || !draft.host_session_id || draft.host_session_id === hostId);
+    const bindingMatched = Boolean(wantedBindingId) && draft.binding_id === wantedBindingId && (!hostId || !draft.host_session_id || draft.host_session_id === hostId);
+    if (!hostMatched && !taskMatched && !agentMatched && !bindingMatched) continue;
+    const activeScore = (draft.write_ops > 0 || draft.blocker ? 4 : 0)
+      + (draft.steps.length > 0 ? 2 : 0)
+      + (wantedBindingId && draft.binding_id === wantedBindingId ? 3 : 0)
+      + (taskId && draft.task_session_id === taskId ? 1 : 0);
     candidates.push({ draft, activeScore, updatedAt: draft.updated_at || '' });
   }
   if (!candidates.length) return null;
@@ -1028,17 +1283,18 @@ export function findDraftForHostSession(hostSessionId, { taskSessionId = null, p
   return candidates[0].draft;
 }
 
-export function clearDraftWritesForScope({ projectId = '', taskSessionId = '', root = workspace() } = {}) {
+export function clearDraftWritesForScope({ projectId = '', taskSessionId = '', agentId = '', root = workspace() } = {}) {
   const folder = draftsDir(root);
-  if (!existsSync(folder) || (!projectId && !taskSessionId)) return 0;
+  if (!existsSync(folder) || (!projectId && !taskSessionId && !agentId)) return 0;
   let cleared = 0;
   for (const name of readdirSync(folder)) {
     if (!name.endsWith('.json')) continue;
     const sess = name.slice(0, -5);
     const draft = readDraft(sess, { root });
+    if (agentId && draft.agent_id !== agentId) continue;
     if (projectId && draft.project_id && draft.project_id !== projectId) continue;
     if (taskSessionId && draft.task_session_id && draft.task_session_id !== taskSessionId) continue;
-    if (!draft.project_id && !draft.task_session_id) continue;
+    if (!draft.project_id && !draft.task_session_id && !draft.agent_id) continue;
     if (draft.write_ops > 0) {
       resetAfterSubmit(sess, { root });
       cleared += 1;
@@ -1054,6 +1310,12 @@ export function recordCaptchaStep(session, {
   return withNamedLock('browser-draft', safeSessionKey(session), () => {
     const current = readDraft(session, { root });
     if (projectId && !current.project_id) current.project_id = projectId;
+    if (REF_TOKEN_RE.test(String(target || '').trim())) {
+      validateActionRef(current, target, { currentUrl: current.last_url, root });
+    }
+    if (REF_TOKEN_RE.test(String(image || '').trim())) {
+      validateActionRef(current, image, { currentUrl: current.last_url, root });
+    }
     const fieldTarget = normalizeStepTarget(target, targetLocators, current.refs);
     const imgTarget = normalizeStepTarget(image, imageLocators, current.refs);
     if (!fieldTarget?.locators?.length || !imgTarget?.locators?.length) return current.steps.length;
@@ -1073,19 +1335,51 @@ function draftSiteKey(url) {
   try { return new URL(url.trim()).host.toLowerCase().replace(/^www\./, ''); } catch { return ''; }
 }
 
-export function clearProjectDrafts(projectId, { sites = [], session = '', root = workspace() } = {}) {
+export function clearProjectDrafts(projectId, {
+  sites = [], session = '',
+  hostSessionId = '', host_session_id = '',
+  taskSessionId = '', task_session_id = '',
+  agentId = '', agent_id = '',
+  bindingId = '', binding_id = '',
+  keepSession = '', keep_session = '',
+  root = workspace(),
+} = {}) {
   const dir = draftsDir(root);
   if (!existsSync(dir)) return 0;
   const wantedSites = new Set((sites || []).map((s) => String(s || '').toLowerCase().replace(/^www\./, '')).filter(Boolean));
   const safeSess = session ? String(session).replace(SAFE_SESSION, '_') : '';
+  const wantedHostId = String(hostSessionId || host_session_id || '').trim();
+  const safeWantedHost = wantedHostId ? wantedHostId.replace(SAFE_SESSION, '_') : '';
+  const wantedTaskId = String(taskSessionId || task_session_id || '').trim();
+  const safeWantedTask = wantedTaskId ? wantedTaskId.replace(SAFE_SESSION, '_') : '';
+  const wantedAgentId = String(agentId || agent_id || '').trim();
+  const wantedBindingId = String(bindingId || binding_id || '').trim();
+  const keepSess = String(keepSession || keep_session || '').trim();
+  const safeKeepSess = keepSess ? keepSess.replace(SAFE_SESSION, '_') : '';
   let cleared = 0;
   try {
     for (const name of readdirSync(dir)) {
       if (!name.endsWith('.json') || name.endsWith('.tmp')) continue;
       const key = name.slice(0, -5);
       const draft = readDraft(key, { root });
+      if (keepSess && (key === safeKeepSess || draft.session === keepSess)) continue;
+      if (wantedAgentId && draft.agent_id !== wantedAgentId) continue;
+      if (wantedTaskId) {
+        if (draft.task_session_id) {
+          if (draft.task_session_id !== wantedTaskId) continue;
+        } else if (draft.session !== wantedTaskId && key !== safeWantedTask) {
+          continue;
+        }
+      }
+      if (wantedBindingId && draft.binding_id !== wantedBindingId) continue;
+      if (wantedHostId && draft.host_session_id && draft.host_session_id !== wantedHostId) continue;
       const site = draftSiteKey(draft.last_url || draft.start_url);
+      if (projectId && draft.project_id && draft.project_id !== projectId && !(site && wantedSites.has(site))) continue;
       const matched = Boolean(projectId && draft.project_id === projectId)
+        || Boolean(wantedAgentId && draft.agent_id === wantedAgentId)
+        || Boolean(wantedTaskId && (draft.task_session_id === wantedTaskId || draft.session === wantedTaskId || key === safeWantedTask))
+        || Boolean(wantedHostId && (draft.host_session_id === wantedHostId || draft.session === wantedHostId || key === safeWantedHost || key === `dsh_${safeWantedHost}`))
+        || Boolean(wantedBindingId && draft.binding_id === wantedBindingId)
         || Boolean(safeSess && (key === safeSess || key === `dsh_${safeSess}` || draft.session === session || draft.host_session_id === session || draft.task_session_id === session))
         || Boolean(site && wantedSites.has(site));
       if (!matched) continue;

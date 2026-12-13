@@ -300,6 +300,13 @@ function buildOptimizationChecks(corpus) {
       && /sleep|wait\s+<ms>/i.test(recording + flow)],
     ['report_id_distinction_and_case_skill_note', () => /FT-/.test(wb) && /TC-/.test(wb + commands)
       && /report_id/.test(state + skill) && /task_id/.test(state + skill) && /AUTOSKILL_CASE_SKILL/.test(state)],
+    ['snapshot_ondemand_bc_modes', () => ['--grep', '--offset', '--limit', '-s'].every((flag) => skill.includes(flag))
+      && ['--full', '--grep', '--context', '--offset', '--limit', '-s', '--delta'].every((flag) => recording.includes(flag))],
+    ['stale_ref_refresh_and_no_blind_write', () => skill.includes('stale_ref') && recording.includes('stale_ref')
+      && /@eN/.test(recording) && /stale_ref[^\n]*(?:snapshot|--grep)/.test(recording)
+      && /(?:写操作|写入)[^\n]*(?:禁|勿)[^\n]*盲猜/.test(recording)],
+    ['coverage_gaps_filter_and_cursor', () => skill.includes('coverage.gaps')
+      && ['feature_ids', 'priority', 'cursor'].every((field) => skill.includes(field))],
   ];
 }
 
@@ -365,6 +372,14 @@ function buildHoldoutChecks(root, corpus) {
       && /退出码/.test(corpus.docs['references/commands.md'])],
     ['holdout_context_budget_and_ondemand', () => corpus.sizes['SKILL.md'] <= 8200 && corpus.totalBytes <= 24500
       && /按需/.test(skill)],
+    ['holdout_snapshot_7modes_and_stale_ref_guard', () => /\["snapshot",\s*"--grep"/.test(skill)
+      && /\["snapshot",\s*"--offset"[^\n]*"--limit"/.test(skill)
+      && /B\/C/.test(recording)
+      && /--grep[^\n]*--context/.test(recording)
+      && /--offset[^\n]*--limit/.test(recording)
+      && /(?:跨页|DOM)[^\n]*@eN/.test(recording)
+      && findLongLines(recording, 210).length === 0],
+    ['holdout_coverage_gaps_paginated_query', () => /coverage\.gaps[^\n]*feature_ids[^\n]*priority[^\n]*cursor/.test(skill)],
   ];
 }
 

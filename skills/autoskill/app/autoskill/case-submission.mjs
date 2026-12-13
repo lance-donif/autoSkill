@@ -355,7 +355,10 @@ function normalizeApiFields(payload, current) {
     }
   }
   if (!pathText.startsWith('/')) pathText = `/${pathText}`;
-  const assertions = pickCloned(payload, 'assertions', current, null, 'expect');
+  let assertions = pickCloned(payload, 'assertions', current, null, 'expect');
+  if (Array.isArray(assertions) && assertions.length > 0 && assertions.every(isRecord)) {
+    assertions = Object.assign({}, ...assertions);
+  }
   if (!isRecord(assertions) || !Number.isInteger(assertions.status)) {
     throw new Error('API 用例缺少有效的 assertions（至少包含整数 status）');
   }
@@ -985,6 +988,7 @@ async function buildCandidateCase(projectId, payload, {
   let current = null;
   let caseId;
   let autoReuseLogin = false;
+  let autoAllocated = false;
   if (updateCaseId) {
     current = projects.case(projectId, updateCaseId, root);
     if (current.kind !== kind) throw new Error(`不能修改已有用例类型：${updateCaseId} 是 ${current.kind}，提交为 ${kind}`);
@@ -1000,11 +1004,17 @@ async function buildCandidateCase(projectId, payload, {
       autoReuseLogin = true;
     } else {
       const stagedLogin = candidatePublication.findStagedLogin(projectId, kind, root);
-      caseId = stagedLogin ? stagedLogin.case_id : allocateCaseId(projectId, kind, reservedIds, root);
+      if (stagedLogin) {
+        caseId = stagedLogin.case_id;
+      } else {
+        caseId = allocateCaseId(projectId, kind, reservedIds, root);
+        autoAllocated = true;
+      }
     }
     if (reservedIds) reservedIds.add(caseId);
   } else {
     caseId = allocateCaseId(projectId, kind, reservedIds, root);
+    autoAllocated = true;
   }
   const dependsOn = resolveDependsOn(projectId, kind, caseId, payload, auth, current, { extraActiveIds, root });
   const moduleName = Object.hasOwn(payload, 'module') && payload.module !== null ? String(payload.module).trim() : (current ? (current.module ?? '') : '');
@@ -1068,7 +1078,27 @@ async function buildCandidateCase(projectId, payload, {
   }
   if (current) checkOracleSafety(current, c, { updateExpected: Boolean(updateExpected || autoReuseLogin) });
   // Plaintext credentials allowed directly per AGENTS.md rule #4.
-  return [c, current, planFolderPath, designNote];
+  return [c, current, planFolderPath, designNote, autoAllocated];
+}
+
+function remapAllocatedCaseId(entry, allCases, authObj, oldId, freshId) {
+  entry.case.id = freshId;
+  const binding = entry.case.extensions?.design_binding;
+  if (!entry.explicit_design_case && isRecord(binding)) {
+    if (binding.case_id === oldId) binding.case_id = freshId;
+    if (binding.design_id === oldId) binding.design_id = freshId;
+    if (binding.scenario_id === `S-${oldId}`) binding.scenario_id = `S-${freshId}`;
+  }
+  if (authObj.ui_case === oldId) authObj.ui_case = freshId;
+  if (authObj.api_case === oldId) authObj.api_case = freshId;
+  for (const other of allCases) {
+    if (Array.isArray(other.depends_on) && other.depends_on.includes(oldId)) {
+      other.depends_on = other.depends_on.map((dep) => (dep === oldId ? freshId : dep));
+    }
+    if (Array.isArray(other.extensions?.depends_on) && other.extensions.depends_on.includes(oldId)) {
+      other.extensions.depends_on = other.extensions.depends_on.map((dep) => (dep === oldId ? freshId : dep));
+    }
+  }
 }
 
 function isQueueWorkerAlive(rootDir, runnerMod) {
@@ -1222,7 +1252,17 @@ async function submitKernel(projectId, items, {
     try {
       const existingTask = candidatePublication.read(idempotentCandidateId, root);
       if (existingTask && existingTask.project_id === projectId && !existingTask.superseded_by) {
-        const tail = { run_id: null, run_ids: [], status: 'staged', deferred_verify: true, published_ids: [], unpublished: {}, idempotent: true };
+        const existingIdsList = (existingTask.cases || []).map((c) => c.id).filter(Boolean);
+        const tail = {
+          run_id: null,
+          run_ids: [],
+          status: 'staged',
+          deferred_verify: true,
+          published_ids: [],
+          resolved_case_ids: existingIdsList,
+          unpublished: {},
+          idempotent: true,
+        };
         return isBatch
           ? {
               candidate_id: existingTask.id,
@@ -1267,7 +1307,7 @@ async function submitKernel(projectId, items, {
 
   for (const [item, title, kind, itemPlan, itemUpdate, itemUpdateExp] of parsedItems) {
     if (itemPlan) await ensureLoadedPlan();
-    const [c, current, planFolderPath, designNote] = await buildCandidateCase(projectId, item, {
+    const [c, current, planFolderPath, designNote, autoAllocated] = await buildCandidateCase(projectId, item, {
       title, kind, updateCaseId: itemUpdate, updateExpected: itemUpdateExp, planCase: itemPlan,
       reservedIds: isBatch ? reservedIds : null, extraActiveIds: isBatch ? batchActiveIds : null,
       batchAuth: isBatch ? candidateAuth : null, loadedPlan, planMod, planExecMod, runnerMod: runner, root,
@@ -1276,13 +1316,41 @@ async function submitKernel(projectId, items, {
     seenCaseIds.add(c.id);
     batchActiveIds.add(c.id);
     if (item.as_login) candidateAuth[kind === 'ui' ? 'ui_case' : 'api_case'] = c.id;
+    const explicitDesignCase = Boolean(
+      itemPlan || item.case_id || item.design_id || item.design_binding?.case_id || item.design_binding?.design_id,
+    );
     builtCases.push(c);
-    entries.push({ case: c, action: current ? 'update' : 'create', plan_case: itemPlan, plan_folder_path: planFolderPath, design_note: designNote });
+    entries.push({
+      case: c,
+      action: current ? 'update' : 'create',
+      auto_allocated: Boolean(autoAllocated),
+      explicit_design_case: explicitDesignCase,
+      plan_case: itemPlan,
+      plan_folder_path: planFolderPath,
+      design_note: designNote,
+    });
   }
 
   const preflightWarnings = inspectUiCases(projectId, builtCases, { root });
   let task;
   withProjectLock(projectId, () => {
+    const existingIds = new Set([
+      ...projects.cases(projectId, { activeOnly: false, root }).map((item) => item.id),
+      ...candidatePublication.projectCandidateCases(projectId, root).map((item) => item.id),
+    ]);
+    for (const entry of entries) {
+      if (!entry.auto_allocated && entry.case?.id) existingIds.add(entry.case.id);
+    }
+    for (const entry of entries) {
+      if (!entry.auto_allocated) continue;
+      const oldId = entry.case.id;
+      if (existingIds.has(oldId)) {
+        const freshId = allocateCaseId(projectId, entry.case.kind, existingIds, root);
+        remapAllocatedCaseId(entry, builtCases, candidateAuth, oldId, freshId);
+      } else {
+        existingIds.add(oldId);
+      }
+    }
     for (const c of builtCases) ensureRequirementRecords(projectId, c, root);
     const submissionId = rawSubId || randomUUID().replaceAll('-', '');
     const source = isBatch
@@ -1298,8 +1366,17 @@ async function submitKernel(projectId, items, {
   }, root);
 
   const firstEntry = entries[0];
+  const resolvedCaseIds = entries.map((e) => e.case.id);
   if (deferVerify) {
-    const tail = { run_id: null, run_ids: [], status: 'staged', deferred_verify: true, published_ids: [], unpublished: {} };
+    const tail = {
+      run_id: null,
+      run_ids: [],
+      status: 'staged',
+      deferred_verify: true,
+      published_ids: [],
+      resolved_case_ids: resolvedCaseIds,
+      unpublished: {},
+    };
     const stagedReceipt = isBatch
       ? {
           candidate_id: task.id,
@@ -1353,8 +1430,12 @@ async function submitKernel(projectId, items, {
   }
 
   const commonTail = {
-    run_id: queued.run_id ?? null, run_ids: [...(queued.run_ids ?? [])],
-    status: pub.status ?? 'pending', published_ids: [...(pub.published_ids ?? [])], unpublished: { ...(pub.unpublished ?? {}) },
+    run_id: queued.run_id ?? null,
+    run_ids: [...(queued.run_ids ?? [])],
+    status: pub.status ?? 'pending',
+    published_ids: [...(pub.published_ids ?? [])],
+    resolved_case_ids: resolvedCaseIds,
+    unpublished: { ...(pub.unpublished ?? {}) },
   };
   const receipt = isBatch
     ? {

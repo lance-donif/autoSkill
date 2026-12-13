@@ -36,6 +36,7 @@ import * as paths from '../paths.mjs';
 import * as platformAccounts from '../platform-accounts.mjs';
 import * as projects from '../projects.mjs';
 import * as agent from '../recorder/agent.mjs';
+import * as pageActions from '../recorder/page-actions.mjs';
 import { recordTurn, turnCommand } from '../recorder/turn.mjs';
 import { AttachedPage } from '../recorder/context.mjs';
 import * as screenshots from '../recorder/screenshots.mjs';
@@ -344,6 +345,15 @@ function identityHeader(request, name) {
   }
 }
 
+function decodeIdentityHeader(request, name) {
+  if (!request?.headers || typeof request.headers.get !== 'function') return '';
+  try {
+    return String(identityHeader(request, name) || '').trim();
+  } catch {
+    return String(request.headers.get(name) || '').trim();
+  }
+}
+
 function logHttp(method, path, status, started, { errorCode = null, errorMsg = null, exc = null } = {}) {
   const ms = runtimeLog.elapsedMs(started);
   const req = `${method} ${path}`;
@@ -388,11 +398,46 @@ function makeRequestGuardMiddleware(dashboard, port) {
       }
     }
     let sessionId;
+    let guardHostSessionId = '';
+    let guardAgentId = '';
     try {
       sessionId = identityHeader(request, 'x-autoskill-session');
-      identityHeader(request, 'x-autoskill-host-session');
+      guardHostSessionId = identityHeader(request, 'x-autoskill-host-session') || '';
+      guardAgentId = identityHeader(request, 'x-autoskill-agent-id') || '';
     } catch (error) {
       return new JSONResponse({ detail: error.message, code: 'validation_error' }, { status_code: 400 });
+    }
+
+    if (guardAgentId && (guardHostSessionId || sessionId) && reqPath.startsWith('/api/projects/')) {
+      const bindingHdr = String(request.headers.get('x-autoskill-workflow-binding') || '').trim();
+      const existingDraft =
+        browserDraft.findDraftForHostSession(guardHostSessionId, {
+          taskSessionId: sessionId || '',
+          agentId: guardAgentId,
+          ...(bindingHdr ? { bindingId: bindingHdr } : {}),
+        })
+        || (sessionId
+          ? browserDraft.findDraftForHostSession(guardHostSessionId, { taskSessionId: sessionId })
+          : null);
+      if (existingDraft?.session && (!existingDraft.agent_id || existingDraft.agent_id === guardAgentId)) {
+        if (typeof browserDraft.recordDraftMetadata === 'function') {
+          browserDraft.recordDraftMetadata(existingDraft.session, {
+            hostSessionId: guardHostSessionId,
+            taskSessionId: sessionId || existingDraft.task_session_id || '',
+            agentId: guardAgentId,
+            ...(bindingHdr ? { bindingId: bindingHdr } : {}),
+          });
+        } else {
+          browserDraft.updateSnapshot(existingDraft.session, {
+            url: existingDraft.last_url || existingDraft.start_url || '',
+            projectId: existingDraft.project_id || '',
+            hostSessionId: guardHostSessionId,
+            taskSessionId: sessionId || existingDraft.task_session_id || '',
+            agentId: guardAgentId,
+            agent_id: guardAgentId,
+          });
+        }
+      }
     }
 
     let response;
@@ -516,8 +561,8 @@ function browserErrorResponse(error, { code = 'browser_error' } = {}) {
       : text + '；浏览器确认框正挡着页面，先处理它：["dialog","accept"] 点确定，["dialog","dismiss"] 点取消。';
   } else if (text.includes('No dialog is showing')) {
     text = '现在没有浏览器确认框。页面里的弹窗是普通元素，直接点它上面的按钮；用 ["snapshot"] 看页面。';
-  } else if (text.includes('covered by')) {
-    text += error?.autoskillHint ?? '；目标被别的元素挡住：先 ["snapshot"] 看挡在前面的是什么，保持原会话，不关闭重开浏览器。';
+  } else if (text.includes('covered by') || text.includes('intercepts pointer events')) {
+    text += error?.autoskillHint ?? '；目标被遮罩或弹窗挡住：请先 ["snapshot"] 查看并关闭遮罩/弹窗后再操作目标元素，保持原会话，严禁盲猜改点其他元素。';
   } else if (error?.autoskillHint) {
     text += error.autoskillHint;
   } else if (/Invalid selector '@e\d+'/.test(text)) {
@@ -1499,6 +1544,140 @@ function pageViewBudget() {
   return choice?.enabled ? { view_chars: PAGE_VIEW_CHARS[choice.tier] ?? PAGE_VIEW_CHARS['128k'] } : {};
 }
 
+const REF_VALIDATED_WRITE_OPS = new Set([
+  'click', 'dblclick', 'fill', 'type', 'select', 'check', 'uncheck', 'press',
+]);
+const PAGE_VIEW_INVALIDATING_OPS = new Set([
+  'open', 'navigate', 'goto', 'reload', 'back', 'forward', 'tab', 'close', 'auth-transfer',
+]);
+
+function sameSnapshotViewUrl(urlA, urlB) {
+  const norm = (u) => browserConfig.fromBrowserLoopbackUrl(String(u || '').trim()).replace(/\/+$/, '');
+  return norm(urlA) === norm(urlB);
+}
+
+function parseRawSnapshotQuery(args) {
+  let full = false;
+  let hasSelector = false;
+  let interactive = false;
+  let delta = false;
+  let hasDepth = false;
+  let grep = null;
+  let context = 0;
+  let offset = null;
+  let limit = null;
+  const rest = args.slice(1);
+  for (let i = 0; i < rest.length; i += 1) {
+    const tok = rest[i];
+    if (tok === '--full') {
+      full = true;
+    } else if (tok === '-s' || tok === '--selector' || tok.startsWith('--selector=')) {
+      hasSelector = true;
+      if (tok === '-s' || tok === '--selector') i += 1;
+    } else if (tok === '-i' || tok === '--interactive') {
+      interactive = true;
+    } else if (tok === '--delta') {
+      delta = true;
+    } else if (tok === '-d' || tok === '--depth' || tok.startsWith('--depth=')) {
+      hasDepth = true;
+      if (tok === '-d' || tok === '--depth') i += 1;
+    } else if (tok === '--grep') {
+      if (i + 1 >= rest.length) throw new Error('--grep 需要提供匹配词');
+      grep = String(rest[++i]);
+      if (!grep.trim()) throw new Error('--grep 匹配词不能为空');
+    } else if (tok.startsWith('--grep=')) {
+      grep = tok.slice('--grep='.length);
+      if (!grep.trim()) throw new Error('--grep 匹配词不能为空');
+    } else if (tok === '--context' || tok === '-C') {
+      if (i + 1 >= rest.length) throw new Error(`${tok} 需要提供非负整数行数`);
+      const n = Number.parseInt(rest[++i], 10);
+      if (!Number.isInteger(n) || n < 0) throw new Error(`${tok} 参数必须是非负整数`);
+      context = n;
+    } else if (tok.startsWith('--context=')) {
+      const n = Number.parseInt(tok.slice('--context='.length), 10);
+      if (!Number.isInteger(n) || n < 0) throw new Error('--context 参数必须是非负整数');
+      context = n;
+    } else if (tok === '--offset') {
+      if (i + 1 >= rest.length) throw new Error('--offset 需要提供非负整数偏移');
+      const n = Number.parseInt(rest[++i], 10);
+      if (!Number.isInteger(n) || n < 0) throw new Error('--offset 参数必须是非负整数');
+      offset = n;
+    } else if (tok.startsWith('--offset=')) {
+      const n = Number.parseInt(tok.slice('--offset='.length), 10);
+      if (!Number.isInteger(n) || n < 0) throw new Error('--offset 参数必须是非负整数');
+      offset = n;
+    } else if (tok === '--limit') {
+      if (i + 1 >= rest.length) throw new Error('--limit 需要提供正整数行数');
+      const n = Number.parseInt(rest[++i], 10);
+      if (!Number.isInteger(n) || n < 1) throw new Error('--limit 参数必须是正整数');
+      limit = n;
+    } else if (tok.startsWith('--limit=')) {
+      const n = Number.parseInt(tok.slice('--limit='.length), 10);
+      if (!Number.isInteger(n) || n < 1) throw new Error('--limit 参数必须是正整数');
+      limit = n;
+    }
+  }
+  const hasSliceOrGrep = grep !== null || offset !== null || limit !== null;
+  const isPartialSlice = !hasSelector && !interactive && !hasDepth && hasSliceOrGrep;
+  return { full, hasSelector, interactive, delta, hasDepth, grep, context, offset, limit, isPartialSlice };
+}
+
+function fallbackFilterSnapshotText(fullText, { grep = null, context = 0, offset = null, limit = null } = {}) {
+  const text = typeof fullText === 'string' ? fullText : '';
+  const allLines = text.length > 0 ? text.split('\n') : [];
+  const rawGrep = typeof grep === 'string' ? grep.trim() : '';
+  const hasGrep = rawGrep.length > 0;
+  const hasSlice = (offset !== null && offset !== undefined) || (limit !== null && limit !== undefined);
+  let working = allLines;
+  const meta = { partial: true, full: false, total_lines: allLines.length };
+  if (hasGrep) {
+    const terms = rawGrep.toLowerCase().split(/\s+/).filter(Boolean);
+    const hits = [];
+    for (let i = 0; i < allLines.length; i += 1) {
+      const lower = allLines[i].toLowerCase();
+      if (terms.every((t) => lower.includes(t))) hits.push(i);
+    }
+    const ctx = Math.max(0, Number.parseInt(String(context ?? 0), 10) || 0);
+    const mask = new Uint8Array(allLines.length);
+    for (const hit of hits) {
+      const lo = Math.max(0, hit - ctx);
+      const hi = Math.min(allLines.length - 1, hit + ctx);
+      for (let k = lo; k <= hi; k += 1) mask[k] = 1;
+    }
+    working = allLines.filter((_, idx) => mask[idx] === 1);
+    meta.matched_count = hits.length;
+    meta.grep = rawGrep;
+  }
+  if (hasSlice) {
+    const total = working.length;
+    const start = Math.max(0, Number(offset) || 0);
+    const count = Number(limit) > 0 ? Number(limit) : 50;
+    working = working.slice(start, start + count);
+    const hasMore = start + count < total;
+    meta.offset = start;
+    meta.limit = count;
+    meta.has_more = hasMore;
+    meta.next_offset = hasMore ? start + count : null;
+  }
+  return { snapshot: working.join('\n'), ...meta };
+}
+
+function sliceSnapshotInMemory(fullText, snapQuery) {
+  const opts = {
+    grep: snapQuery.grep,
+    context: snapQuery.context,
+    offset: snapQuery.offset,
+    limit: snapQuery.limit,
+  };
+  if (typeof pageActions.filterSnapshotLines === 'function') {
+    const out = pageActions.filterSnapshotLines(fullText, opts);
+    if (isRecord(out) && typeof out.snapshot === 'string') {
+      return { ...out, partial: true, full: false };
+    }
+  }
+  return fallbackFilterSnapshotText(fullText, opts);
+}
+
 /** The selector of the element a deep target resolved to, wherever its recorded paths point. */
 function hitCss(found) {
   return found?.mark ? `[data-autoskill-hit="${found.mark}"]` : '';
@@ -1749,8 +1928,13 @@ async function readPageText(browserSession, draftMeta) {
   const snap = await agent.callAsync(browserSession, ['snapshot', '-c'], { check: false, timeout: 15 }).catch(() => null);
   if (!isRecord(snap) || typeof snap.snapshot !== 'string') return null;
   await appendNestedFrames(browserSession, snap);
-  browserDraft.updateRefs(browserSession, snap, ['snapshot', '-c'], draftMeta);
-  return { url: typeof snap.origin === 'string' ? snap.origin : '', lines: snap.snapshot.split('\n'), messages };
+  browserDraft.updateRefs(browserSession, snap, ['snapshot', '-c'], { silent: true, ...draftMeta });
+  return {
+    url: typeof snap.origin === 'string' ? snap.origin : '',
+    lines: snap.snapshot.split('\n'),
+    text: snap.snapshot,
+    messages,
+  };
 }
 
 /**
@@ -1836,7 +2020,7 @@ async function observePageChange(browserSession, op, draftMeta, dialogOpened = f
       rows = diff();
     }
   }
-  pageViews.set(browserSession, { url: view.url, lines: view.lines, seen: known?.seen ?? null });
+  pageViews.set(browserSession, { url: view.url, lines: view.lines, text: view.text, seen: known?.seen ?? null });
   return {
     ...(known ? { changes: rows ?? '已进入新页面，用 ["snapshot"] 查看' } : {}),
     ...(known && known.url !== view.url ? { url: view.url } : {}),
@@ -2049,7 +2233,7 @@ function parseDiscoveryEvalResult(out) {
   return {};
 }
 
-async function rawBrowserDiscover(browserSession, timeout = 20, { projectId = '' } = {}) {
+async function rawBrowserDiscover(browserSession, timeout = 20, { projectId = '', ...draftMeta } = {}) {
   await agent.callAsync(browserSession, ['eval', '--stdin'], { stdinText: MARK_CLICKABLES_JS, check: false, timeout: 5 }).catch(() => { /* marking is best effort */ });
   const scriptFnSrc = buildDiscoveryScript().toString();
   const evalJs = `JSON.stringify((${scriptFnSrc})(document))`;
@@ -2089,7 +2273,7 @@ async function rawBrowserDiscover(browserSession, timeout = 20, { projectId = ''
     iframes: base.iframes || [],
   };
   if (assembled.url) {
-    browserDraft.updateSnapshot(browserSession, { url: assembled.url, projectId });
+    browserDraft.updateSnapshot(browserSession, { url: assembled.url, projectId, ...draftMeta });
   }
   const requiredPlaybooks = synthesizePlaybooks(assembled);
   const routePath = planMod.normalizeRoutePath(assembled.url) || '/';
@@ -2348,10 +2532,10 @@ async function finishAbandonedSession(browserSession) {
 const _crudBounced = new Set();
 const _zeroBounced = new Set();
 
-async function computeDshStepStatus(hostSessionId, projectId, browserSession) {
+async function computeDshStepStatus(hostSessionId, projectId, browserSession, agentId = '') {
   if (!hostSessionId) return null;
   try {
-    const ctx = await hostContextMod.read('dsh', hostSessionId);
+    const ctx = await hostContextMod.read('dsh', hostSessionId, { agentId });
     const sum = ctx?.summary || {};
     const effectiveProjectId = projectId || ctx?.binding?.project_id || '';
     const taskSessionId = ctx?.binding?.task_session_id || '';
@@ -2363,6 +2547,7 @@ async function computeDshStepStatus(hostSessionId, projectId, browserSession) {
       activeDraft = browserDraft.findDraftForHostSession(hostSessionId, {
         taskSessionId,
         projectId: effectiveProjectId,
+        ...(agentId ? { agentId, agent_id: agentId } : {}),
       }) || activeDraft;
     }
     if (effectiveProjectId && designCases > 0) {
@@ -2519,15 +2704,29 @@ function runJevAuto(session, request, args, meta) {
 async function executeBrowserRaw(body, request) {
   const [requestArgs, browserSession, stdinText, headed, insecureTls, rawProjectId, timeout] = parseBrowserRawRequest(body, request);
   let args = requestArgs;
-  const hostSessionId = identityHeader(request, 'x-autoskill-host-session') || '';
-  const taskSessionId = identityHeader(request, 'x-autoskill-session') || '';
+  const hostSessionId = decodeIdentityHeader(request, 'x-autoskill-host-session') || '';
+  const taskSessionId = decodeIdentityHeader(request, 'x-autoskill-session') || '';
+  const agentId = decodeIdentityHeader(request, 'x-autoskill-agent-id') || '';
+  const bindingId = String(request.headers.get('x-autoskill-workflow-binding') || '').trim();
+  const headerProjectId = decodeIdentityHeader(request, 'x-autoskill-project-id') || '';
   const isDshHost = request.headers.get('x-autoskill-host') === 'dsh';
   const navUrl = ['open', 'navigate', 'goto'].includes(args[0]) && typeof args[1] === 'string' ? args[1] : '';
+  const candidateProjectId = rawProjectId || headerProjectId;
   const projectId = isDshHost
-    ? resolveOrAutoBindProject({ projectId: rawProjectId, hostSessionId, taskSessionId, browserSession, targetUrl: navUrl, dshHost: true })
-    : rawProjectId;
-  const draftMeta = { hostSessionId, taskSessionId, projectId: projectId || '' };
+    ? resolveOrAutoBindProject({ projectId: candidateProjectId, hostSessionId, taskSessionId, browserSession, targetUrl: navUrl, dshHost: true })
+    : (rawProjectId ?? (headerProjectId || null));
+  const draftMeta = {
+    hostSessionId,
+    taskSessionId,
+    projectId: projectId || '',
+    ...(agentId ? { agentId, agent_id: agentId } : {}),
+    ...(bindingId ? { bindingId, binding_id: bindingId } : {}),
+  };
+  const viewKey = browserSession;
   return await withRawBrowserQueue(browserSession, async () => {
+    if (agentId && args[0] !== 'close' && typeof browserDraft.recordDraftMetadata === 'function') {
+      browserDraft.recordDraftMetadata(browserSession, draftMeta);
+    }
     if (args[0] === 'auto') {
       cancelBrowserIdleTimer(browserSession);
       try { return await runJevAuto(browserSession, request, args, draftMeta); }
@@ -2593,7 +2792,7 @@ async function executeBrowserRaw(body, request) {
     if (args[0] === 'discover') {
       try {
         touchBrowserIdleTimer(browserSession);
-        const discovered = await rawBrowserDiscover(browserSession, timeout, { projectId: projectId || '' });
+        const discovered = await rawBrowserDiscover(browserSession, timeout, draftMeta);
         return { ok: true, data: discovered };
       } catch (err) {
         if (err instanceof agent.AgentError) return browserErrorResponse(err);
@@ -2621,12 +2820,80 @@ async function executeBrowserRaw(body, request) {
       return await executeRawInlineAssertion(browserSession, args, timeout, draftMeta, { recordFailure: isDshHost });
     }
     const draft = browserDraft.readDraft(browserSession);
+    const snapQuery = args[0] === 'snapshot' ? parseRawSnapshotQuery(args) : null;
+    if (snapQuery?.isPartialSlice && launch === null) {
+      const cached = pageViews.get(viewKey);
+      const currentKnownUrl = draft.last_url || draft.start_url || '';
+      const cacheHit =
+        Boolean(cached && typeof cached.text === 'string')
+        && (!currentKnownUrl || !cached.url || sameSnapshotViewUrl(cached.url, currentKnownUrl));
+      if (cacheHit) {
+        const sliced = sliceSnapshotInMemory(cached.text, snapQuery);
+        const viewOrigin = cached.url || currentKnownUrl || '';
+        const slicePayload = {
+          ...(viewOrigin ? { origin: viewOrigin } : {}),
+          ...sliced,
+          partial: true,
+          full: false,
+        };
+        browserDraft.updateRefs(browserSession, slicePayload, args, {
+          url: viewOrigin,
+          ...draftMeta,
+        });
+        return { ok: true, data: slicePayload, ...pageViewBudget() };
+      }
+    }
+
+    if (REF_VALIDATED_WRITE_OPS.has(args[0]) && typeof browserDraft.validateActionRef === 'function') {
+      const rawRefTarget =
+        args[0] === 'press'
+          ? (args.length >= 3 || /^@(?:f\d+)?e\d+$/i.test(String(args[1] || '').trim()) ? args[1] : '')
+          : args[1];
+      const trimmedRefTarget = typeof rawRefTarget === 'string' ? rawRefTarget.trim() : '';
+      if (/^@(?:f\d+)?e\d+$/i.test(trimmedRefTarget)) {
+        try {
+          const check = browserDraft.validateActionRef(draft, trimmedRefTarget, {
+            currentUrl: pageViews.get(viewKey)?.url || draft.last_url || draft.start_url || '',
+          });
+          if (
+            check === false
+            || (isRecord(check) && (check.ok === false || check.stale === true || check.valid === false))
+          ) {
+            const msg = String(
+              (isRecord(check) && (check.message || check.error))
+              || `引用 ${trimmedRefTarget} 已失效，请先重新运行 ["snapshot"]`,
+            );
+            return new JSONResponse({ ok: false, code: 'stale_ref', error: msg, detail: msg }, { status_code: 400 });
+          }
+        } catch (refError) {
+          const msg = String(refError?.message || refError);
+          return new JSONResponse(
+            {
+              ok: false,
+              code: refError?.code || 'stale_ref',
+              error: msg,
+              detail: msg,
+              ...(isRecord(refError?.details) ? { details: refError.details } : {}),
+            },
+            { status_code: 400 },
+          );
+        }
+      }
+    }
+
     // A case whose first step happens inside an open dialog cannot be replayed: replay enters by URL and the dialog is not there.
     const startsInLayer = isDshHost && existingPid !== null && draft.steps.length === 0 && PAGE_CHANGE_OPS.has(args[0])
       ? await readOpenLayer(browserSession) : null;
-    // A plain snapshot is the whole page as text; only an explicit -i / -s / --delta asks for something narrower.
-    const fullView = isDshHost && args[0] === 'snapshot' && args.slice(1).every((flag) => flag === '-c' || flag === '--full');
-    const callArgs = fullView ? ['snapshot', '-c'] : args;
+    // A plain snapshot, --full, or partial --grep/--offset/--limit miss fetches the full page snapshot (-c) first.
+    const forceFullFetch = Boolean(
+      snapQuery
+      && !snapQuery.hasSelector
+      && (snapQuery.full || snapQuery.isPartialSlice || (isDshHost && args.slice(1).every((flag) => flag === '-c' || flag === '--full'))),
+    );
+    const fullView = Boolean(
+      snapQuery && !snapQuery.hasSelector && !snapQuery.isPartialSlice && !snapQuery.interactive && !snapQuery.hasDepth && !snapQuery.delta,
+    );
+    const callArgs = forceFullFetch ? ['snapshot', '-c'] : args;
     let pageMessages = [];
     let leaveNotices = [];
     if (args[0] === 'captcha') {
@@ -2695,28 +2962,21 @@ async function executeBrowserRaw(body, request) {
         const scope = args[0] === 'snapshot' ? args.indexOf('-s') : -1;
         if (toggled) {
           result = { clicked: true, fallback: toggled.via };
-        } else if (prepared?.found?.locators?.length && ['click', 'dblclick', 'hover'].includes(args[0]) && message.includes('covered by')) {
+        } else if (
+          prepared?.found?.locators?.length
+          && ['click', 'dblclick', 'hover'].includes(args[0])
+          && (message.includes('covered by') || message.includes('intercepts pointer events'))
+        ) {
           const probe = await probeCoveredTarget(browserSession, prepared.found.locators);
-          const instead = hitCss(probe?.instead) || locatorCss(probe?.instead?.locators);
-          if (probe?.retry) {
-            // A ref whose name the page computes differently was already resolved by its box to the element on top: click that one.
-            const onTop = String(args[1]).startsWith('@') ? (hitCss(prepared.found) || locatorCss(prepared.found.locators)) : '';
-            result = await agent.callAsync(browserSession, onTop ? [args[0], onTop] : prepared.execArgs, { timeout });
-          } else if (instead) {
-            // Part of the same widget lies on top (a placeholder over its input): a user's click lands there, so click and record that.
-            result = await agent.callAsync(browserSession, [args[0], instead], { timeout });
-            prepared = { ...prepared, found: probe.instead, execArgs: [args[0], instead], draftArgs: [args[0], instead] };
-          } else {
-            const layerCss = locatorCss(probe?.layer?.selector ? [probe.layer.selector] : null);
-            const maskButtons = Array.isArray(probe?.mask?.buttons) ? probe.mask.buttons.filter((name) => typeof name === 'string' && name) : [];
-            const maskHint = probe?.mask
-              ? `；这一下没有点：目标被整页遮罩挡住${probe.mask.title ? `，页面上开着弹窗「${probe.mask.title}」` : '（页面上有弹窗或加载层）'}。先把弹窗点掉${maskButtons.length ? `（它上面的按钮：${maskButtons.join('、')}，如 ["click","text=${maskButtons[0]}"]）` : '（["snapshot"] 找它上面的按钮，通常在快照末尾）'}，再操作背后的页面；保持原会话，不要关闭重开浏览器。`
-              : '；目标被页面上别的元素挡住（已滚动到可见仍被挡）：先 ["snapshot"] 看挡在前面的是什么。';
-            innerErr.autoskillHint = probe?.layer
-              ? `；目标在弹窗「${probe.layer.title}」后面，点不到。要操作弹窗里的控件：用快照里弹窗部分的 @eN${layerCss ? `，或 ["click","css=${layerCss} <你的选择器>"]` : ''}；要操作背后的页面先关闭弹窗。`
-              : maskHint;
-            throw innerErr;
-          }
+          const layerCss = locatorCss(probe?.layer?.selector ? [probe.layer.selector] : null);
+          const maskButtons = Array.isArray(probe?.mask?.buttons) ? probe.mask.buttons.filter((name) => typeof name === 'string' && name) : [];
+          const maskHint = probe?.mask
+            ? `；这一下没有点：目标被整页遮罩挡住${probe.mask.title ? `，页面上开着弹窗「${probe.mask.title}」` : '（页面上有弹窗或加载层）'}。先把弹窗或遮罩关闭${maskButtons.length ? `（它上面的按钮：${maskButtons.join('、')}，如 ["click","text=${maskButtons[0]}"]）` : '（["snapshot"] 找它上面的关闭按钮，通常在快照末尾）'}，再操作背后的目标元素；保持原会话，不要关闭重开浏览器。`
+            : '；目标元素被遮罩或弹窗挡住（禁止猜测改点其他元素）：请先 ["snapshot"] 查看并关闭遮罩/弹窗后再操作目标元素。';
+          innerErr.autoskillHint = probe?.layer
+            ? `；目标在弹窗「${probe.layer.title}」后面，已被遮挡未执行点击。要操作弹窗里的控件：用快照里弹窗部分的 @eN${layerCss ? `，或 ["click","css=${layerCss} <你的选择器>"]` : ''}；要操作背后的页面请先关闭弹窗。`
+            : maskHint;
+          throw innerErr;
         } else if (scope !== -1 && message.includes('did not match any element')) {
           const top = await readOpenLayer(browserSession);
           const layerCss = locatorCss(top?.selector ? [top.selector] : null);
@@ -2777,31 +3037,81 @@ async function executeBrowserRaw(body, request) {
 
     if (args[0] === 'snapshot' && isRecord(result)) {
       if (isDshHost) await appendNestedFrames(browserSession, result);
-      const mergedRefs = browserDraft.updateRefs(browserSession, result, callArgs, draftMeta);
-      await collectRawObserved(browserSession, projectId, { ...result, refs: mergedRefs }, draftMeta);
       let snapUrl = typeof result.url === 'string' && /^https?:\/\//i.test(result.url) ? result.url : '';
+      if (!snapUrl && typeof result.origin === 'string' && /^https?:\/\//i.test(result.origin)) {
+        snapUrl = result.origin;
+      }
       if (!snapUrl) {
         snapUrl = await agent.callAsync(browserSession, ['get', 'url'], { check: false, timeout: 2 })
           .then((r) => (typeof r?.url === 'string' && /^https?:\/\//i.test(r.url) ? r.url : ''))
           .catch(() => '');
       }
+      const viewUrl = typeof result.origin === 'string' && result.origin ? result.origin : snapUrl;
+      const noticed = leaveNotices.length + pageMessages.length ? { messages: [...leaveNotices, ...pageMessages] } : {};
+
+      if (snapQuery?.isPartialSlice && typeof result.snapshot === 'string') {
+        const known = pageViews.get(viewKey);
+        const mergedRefs = browserDraft.updateRefs(browserSession, result, ['snapshot', '-c'], {
+          silent: true,
+          url: viewUrl,
+          ...draftMeta,
+        });
+        await collectRawObserved(browserSession, projectId, { ...result, refs: mergedRefs }, draftMeta);
+        if (snapUrl) {
+          browserDraft.updateSnapshot(browserSession, { url: snapUrl, ...draftMeta });
+        }
+        pageViews.set(viewKey, {
+          url: viewUrl,
+          lines: result.snapshot.split('\n'),
+          text: result.snapshot,
+          seen: known?.seen ?? null,
+        });
+        const sliced = sliceSnapshotInMemory(result.snapshot, snapQuery);
+        const slicePayload = {
+          ...(result.origin ? { origin: result.origin } : (viewUrl ? { origin: viewUrl } : {})),
+          ...sliced,
+          partial: true,
+          full: false,
+        };
+        browserDraft.updateRefs(browserSession, slicePayload, args, {
+          silent: false,
+          url: viewUrl,
+          ...draftMeta,
+        });
+        return { ok: true, data: { ...noticed, ...slicePayload }, ...pageViewBudget() };
+      }
+
+      const mergedRefs = browserDraft.updateRefs(
+        browserSession,
+        result,
+        snapQuery?.full ? ['snapshot', '--full'] : callArgs,
+        { url: viewUrl, ...draftMeta },
+      );
+      await collectRawObserved(browserSession, projectId, { ...result, refs: mergedRefs }, draftMeta);
       if (snapUrl) {
-        browserDraft.updateSnapshot(browserSession, { url: snapUrl, projectId: projectId || '' });
+        browserDraft.updateSnapshot(browserSession, { url: snapUrl, ...draftMeta });
       }
       if (Object.hasOwn(result, 'refs')) {
         const { refs: _omitted, ...clean } = result;
         result = clean;
       }
-      const noticed = leaveNotices.length + pageMessages.length ? { messages: [...leaveNotices, ...pageMessages] } : {};
       if (fullView && typeof result.snapshot === 'string') {
-        const known = pageViews.get(browserSession);
-        const viewUrl = typeof result.origin === 'string' ? result.origin : snapUrl;
-        pageViews.set(browserSession, { url: viewUrl, lines: result.snapshot.split('\n'), seen: result.snapshot });
-        if (!args.includes('--full') && known?.seen === result.snapshot && known.url === viewUrl) {
+        const known = pageViews.get(viewKey);
+        pageViews.set(viewKey, {
+          url: viewUrl,
+          lines: result.snapshot.split('\n'),
+          text: result.snapshot,
+          seen: result.snapshot,
+        });
+        if (isDshHost && !snapQuery?.full && !args.includes('--full') && known?.seen === result.snapshot && known.url === viewUrl) {
           return { ok: true, data: { origin: result.origin, unchanged: true, note: '页面与上次快照相同；要重看全文用 ["snapshot","--full"]', ...noticed } };
         }
       }
-      return { ok: true, data: { ...noticed, ...result }, ...pageViewBudget() };
+      return {
+        ok: true,
+        data: { ...noticed, ...result, ...(snapQuery?.full ? { full: true } : {}) },
+        ...pageViewBudget(),
+      };
     }
 
     const landedUrl = ['open', 'navigate', 'goto'].includes(args[0]) && isRecord(result) && typeof result.url === 'string'
@@ -2830,8 +3140,11 @@ async function executeBrowserRaw(body, request) {
           .catch(() => '');
       }
       if (postUrl) {
-        browserDraft.updateSnapshot(browserSession, { url: postUrl, projectId: projectId || '' });
+        browserDraft.updateSnapshot(browserSession, { url: postUrl, ...draftMeta });
       }
+    }
+    if (PAGE_VIEW_INVALIDATING_OPS.has(args[0]) || (!isDshHost && PAGE_CHANGE_OPS.has(args[0]))) {
+      pageViews.delete(viewKey);
     }
 
     if (restarting && isRecord(result)) result = { ...result, restarted: true };
@@ -2844,8 +3157,8 @@ async function executeBrowserRaw(body, request) {
         ...await observePageChange(browserSession, args[0], draftMeta, dialogOpened === true),
         ...(startsInLayer ? { note: `本条从弹窗「${startsInLayer.title}」已打开的状态开始；回放会从页面网址重新进入、没有这个弹窗。先 ["restart"] 再从头做本条。` } : {}),
       };
-      const seenUrl = pageViews.get(browserSession)?.url ?? '';
-      if (/^https?:\/\//i.test(seenUrl)) browserDraft.updateSnapshot(browserSession, { url: seenUrl, projectId: projectId || '' });
+      const seenUrl = pageViews.get(viewKey)?.url ?? '';
+      if (/^https?:\/\//i.test(seenUrl)) browserDraft.updateSnapshot(browserSession, { url: seenUrl, ...draftMeta });
     }
     if (leaveNotices.length && isRecord(result)) result = { ...result, messages: [...leaveNotices, ...(result.messages ?? [])] };
     // Opening a project that already has saved cases is a task being continued: name them so they are not tested again.
@@ -2889,7 +3202,7 @@ function registerHttpHandlers(app, port) {
     const code = error.code || 'validation_error';
     let status = 400;
     const reqPath = request.url.path;
-    const structuredRoute = reqPath.startsWith('/api/failure-context/') || reqPath.endsWith('/diagnostic-context');
+    const structuredRoute = reqPath.startsWith('/api/failure-context/') || reqPath.endsWith('/diagnostic-context') || reqPath.endsWith('/coverage/gaps');
     if (structuredRoute && ['revision_conflict', 'idempotency_conflict', 'source_revision_conflict', 'cursor_expired'].includes(code)) {
       status = 409;
     } else if (structuredRoute && ['not_found', 'knowledge_not_found'].includes(code)) {
@@ -2983,9 +3296,10 @@ function registerOverviewRoutes(app) {
   app.post('/api/browser/raw', { body: { required: true } }, async ({ request, body }) => {
     const out = await executeBrowserRaw(body, request);
     if (request.headers.get('x-autoskill-host') !== 'dsh' || out instanceof Response) return out;
-    const hostSess = identityHeader(request, 'x-autoskill-host-session') || '';
+    const hostSess = decodeIdentityHeader(request, 'x-autoskill-host-session') || '';
+    const agentId = decodeIdentityHeader(request, 'x-autoskill-agent-id') || '';
     const bSess = String(body?.session || '').trim();
-    const step = await computeDshStepStatus(hostSess, '', bSess);
+    const step = await computeDshStepStatus(hostSess, '', bSess, agentId);
     if (!step) return out;
     const encoded = Buffer.from(JSON.stringify(step), 'utf8').toString('base64url');
     return new JSONResponse(out, { headers: { 'X-Autoskill-Step-Status': encoded } });
@@ -3340,10 +3654,16 @@ function registerDeletionRoutes(app) {
     if (!isTrusted || request.headers.get('origin')) {
       throw new HttpException(403, '只接受本地受信任宿主或命令行的提交请求');
     }
-    const hostSessionId = identityHeader(request, 'x-autoskill-host-session') || '';
-    const taskSessionId = identityHeader(request, 'x-autoskill-session') || '';
+    const hostSessionId = decodeIdentityHeader(request, 'x-autoskill-host-session') || '';
+    const taskSessionId = decodeIdentityHeader(request, 'x-autoskill-session') || '';
+    const agentId = decodeIdentityHeader(request, 'x-autoskill-agent-id') || '';
+    const bindingId = String(request.headers.get('x-autoskill-workflow-binding') || '').trim();
     const rawPid = String(body.project_id || '').trim();
-    const fallbackDraftForPid = browserDraft.findDraftForHostSession(hostSessionId, { taskSessionId });
+    const fallbackDraftForPid = browserDraft.findDraftForHostSession(hostSessionId, {
+      taskSessionId,
+      ...(agentId ? { agentId } : {}),
+      ...(bindingId ? { bindingId } : {}),
+    });
     const projectId = resolveOrAutoBindProject({
       projectId: rawPid,
       hostSessionId,
@@ -3397,7 +3717,12 @@ function registerDeletionRoutes(app) {
       : null;
     let draft = draftSession
       ? browserDraft.readDraft(draftSession)
-      : browserDraft.findDraftForHostSession(hostSessionId, { taskSessionId, projectId });
+      : browserDraft.findDraftForHostSession(hostSessionId, {
+          taskSessionId,
+          projectId,
+          ...(agentId ? { agentId } : {}),
+          ...(bindingId ? { bindingId } : {}),
+        });
     if (!draft && !hostSessionId) {
       const fallbackSess = sessionNameFallback();
       const fallbackDraft = browserDraft.readDraft(fallbackSess);
@@ -3500,7 +3825,7 @@ function registerDeletionRoutes(app) {
             if (existingLoginId) {
               // Logging in again after the browser was reopened is not a new case: drop those steps so they never leak into the next business case.
               if (draft?.steps?.length) browserDraft.clearDraft(draftSession, { keepContext: true, projectId });
-              const stepStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession || '');
+              const stepStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession || '', agentId);
               return {
                 project_id: projectId,
                 case_id: existingLoginId,
@@ -3509,6 +3834,7 @@ function registerDeletionRoutes(app) {
                 run_id: null,
                 run_ids: [],
                 published_ids: publishedLoginId ? [publishedLoginId] : [],
+                resolved_case_ids: [existingLoginId],
                 unpublished: {},
                 note: `项目已有登录用例（${existingLoginId}），无需重复提交，请直接开始测试业务功能`,
                 ...(stepStatus ? { step_status: stepStatus } : {}),
@@ -3664,6 +3990,7 @@ function registerDeletionRoutes(app) {
         waitSeconds: shouldWait ? Number(waitSeconds) : null,
         allowInProcessFallback: true,
         deferVerify,
+        idempotencyKey: body.idempotency_key ?? body.request_id ?? null,
       });
     } catch (error) {
       if (draftSession && agent.controllerPid(draftSession) !== null) touchBrowserIdleTimer(draftSession);
@@ -3777,7 +4104,7 @@ function registerDeletionRoutes(app) {
         else if (caseFrameKeys({ actions: replayed }).length) browserDraft.setEntry(draftSession, { route: startRoute, actions: replayed });
       }
     }
-    let stepStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession || '');
+    let stepStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession || '', agentId);
     if (
       draftSession
       && stepStatus
@@ -3801,9 +4128,15 @@ function registerDeletionRoutes(app) {
     if (!isTrusted || request.headers.get('origin')) {
       throw new HttpException(403, '只接受本地受信任宿主或命令行的清单登记请求');
     }
-    const hostSessionId = identityHeader(request, 'x-autoskill-host-session') || '';
-    const taskSessionId = identityHeader(request, 'x-autoskill-session') || '';
-    const fallbackDraft = browserDraft.findDraftForHostSession(hostSessionId, { taskSessionId });
+    const hostSessionId = decodeIdentityHeader(request, 'x-autoskill-host-session') || '';
+    const taskSessionId = decodeIdentityHeader(request, 'x-autoskill-session') || '';
+    const agentId = decodeIdentityHeader(request, 'x-autoskill-agent-id') || '';
+    const bindingId = String(request.headers.get('x-autoskill-workflow-binding') || '').trim();
+    const fallbackDraft = browserDraft.findDraftForHostSession(hostSessionId, {
+      taskSessionId,
+      ...(agentId ? { agentId } : {}),
+      ...(bindingId ? { bindingId } : {}),
+    });
     const draftSession = String(body.browser_session || fallbackDraft?.session || '');
     const projectId = resolveOrAutoBindProject({
       projectId: String(body.project_id || '').trim(),
@@ -3835,7 +4168,7 @@ function registerDeletionRoutes(app) {
     const key = scopeKey(projectId, hostSessionId, taskSessionId);
     testScope.setScope(key, items, { source, append: Boolean(body.append) });
     const scope = projectScope(key, 10);
-    const stepStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession || '');
+    const stepStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession || '', agentId);
     return {
       ok: true,
       project_id: projectId,
@@ -3851,9 +4184,15 @@ function registerDeletionRoutes(app) {
     if (!isTrusted || request.headers.get('origin')) {
       throw new HttpException(403, '只接受本地受信任宿主或命令行的报告生成请求');
     }
-    const hostSessionId = identityHeader(request, 'x-autoskill-host-session') || '';
-    const taskSessionId = identityHeader(request, 'x-autoskill-session') || '';
-    const fallbackDraft = browserDraft.findDraftForHostSession(hostSessionId, { taskSessionId });
+    const hostSessionId = decodeIdentityHeader(request, 'x-autoskill-host-session') || '';
+    const taskSessionId = decodeIdentityHeader(request, 'x-autoskill-session') || '';
+    const agentId = decodeIdentityHeader(request, 'x-autoskill-agent-id') || '';
+    const bindingId = String(request.headers.get('x-autoskill-workflow-binding') || '').trim();
+    const fallbackDraft = browserDraft.findDraftForHostSession(hostSessionId, {
+      taskSessionId,
+      ...(agentId ? { agentId } : {}),
+      ...(bindingId ? { bindingId } : {}),
+    });
     const draftSession = String(body.browser_session || fallbackDraft?.session || '');
     const projectId = resolveOrAutoBindProject({
       projectId: String(body.project_id || '').trim(),
@@ -3882,7 +4221,7 @@ function registerDeletionRoutes(app) {
     const draftBlocked = Boolean(liveDraft?.blocker);
     // Steps still in the browser would be lost by the report: they are saved or dropped first, and this never counts as the one bounce.
     if (isDshHost && liveDraft && !draftBlocked && browserDraft.gateOfDraft(liveDraft).write_ops > 0) {
-      const unsavedStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession);
+      const unsavedStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession, agentId);
       return {
         ok: false,
         project_id: projectId,
@@ -3896,7 +4235,7 @@ function registerDeletionRoutes(app) {
       _zeroBounced.add(bounceKey);
       const hasAnySaved = savedCases(projectId).length > 0;
       const untested = projectPageGaps(projectId, resolveBoundTaskSession(hostSessionId, taskSessionId, draftSession || '', projectId), fallbackDraft?.last_url || '').slice(0, 3);
-      const zeroStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession);
+      const zeroStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession, agentId);
       return {
         ok: false,
         project_id: projectId,
@@ -3916,7 +4255,7 @@ function registerDeletionRoutes(app) {
         ...gapsBefore.map((row) => `${row.module} 未测 ${row.missing.join('、')}`),
         ...(pagesBefore.length ? [`页面上没用过的功能（状态切换、各项配置都算）：${pageGapText(pagesBefore)}`] : []),
       ].join('；');
-      const bounceStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession);
+      const bounceStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession, agentId);
       return {
         ok: false,
         project_id: projectId,
@@ -3972,8 +4311,16 @@ function registerDeletionRoutes(app) {
         closedBrowser = true;
       }
       browserDraft.clearDraft(draftSession, { keepContext: false, projectId });
+      pageViews.delete(draftSession);
+    } else if (agentId) {
+      browserDraft.clearProjectDrafts(projectId, {
+        hostSessionId,
+        taskSessionId,
+        agentId,
+        ...(bindingId ? { bindingId } : {}),
+      });
     }
-    let stepStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession);
+    let stepStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession, agentId);
     if (closedBrowser && stepStatus) {
       stepStatus = { ...stepStatus, browser_open: false, browser_auto_closed: true };
     }
@@ -4012,10 +4359,16 @@ function registerDeletionRoutes(app) {
     if (!isTrusted || request.headers.get('origin')) {
       throw new HttpException(403, '只接受本地受信任宿主或命令行的计划写入请求');
     }
-    const hostSessionId = identityHeader(request, 'x-autoskill-host-session') || '';
-    const taskSessionId = identityHeader(request, 'x-autoskill-session') || '';
+    const hostSessionId = decodeIdentityHeader(request, 'x-autoskill-host-session') || '';
+    const taskSessionId = decodeIdentityHeader(request, 'x-autoskill-session') || '';
+    const agentId = decodeIdentityHeader(request, 'x-autoskill-agent-id') || '';
+    const bindingId = String(request.headers.get('x-autoskill-workflow-binding') || '').trim();
     const explicitBrowserSession = String(body.browser_session || '').trim();
-    const fallbackDraft = browserDraft.findDraftForHostSession(hostSessionId, { taskSessionId });
+    const fallbackDraft = browserDraft.findDraftForHostSession(hostSessionId, {
+      taskSessionId,
+      ...(agentId ? { agentId } : {}),
+      ...(bindingId ? { bindingId } : {}),
+    });
     let foundDraft = explicitBrowserSession ? browserDraft.readDraft(explicitBrowserSession) : fallbackDraft;
     if (foundDraft && !foundDraft.last_url && !foundDraft.start_url && fallbackDraft) {
       foundDraft = fallbackDraft;
@@ -4044,11 +4397,11 @@ function registerDeletionRoutes(app) {
     }
     if (!effectiveSess) effectiveSess = browserSession || `task-${projectId}`;
     const currentRoute = planMod.normalizeRoutePath(String(body.route || draftUrl || body.base_url || ''));
-    return { hostSessionId, projectId, browserSession, effectiveSess, currentRoute };
+    return { hostSessionId, taskSessionId, agentId, bindingId, projectId, browserSession, effectiveSess, currentRoute };
   };
 
   app.post('/api/plans/write', { body: { required: true } }, async ({ request, body }) => {
-    const { hostSessionId, projectId, browserSession, effectiveSess, currentRoute } = resolvePlanRequestScope(
+    const { hostSessionId, taskSessionId, agentId, bindingId, projectId, browserSession, effectiveSess, currentRoute } = resolvePlanRequestScope(
       request,
       body,
       'plan.write',
@@ -4071,8 +4424,17 @@ function registerDeletionRoutes(app) {
     }));
     const activePlaybooks = getDiscoveredPlaybooks(browserSession, written?.visited_routes || null);
     const playbookAudit = activePlaybooks.length > 0 ? evaluatePlaybookCoverage(designPayload, activePlaybooks) : null;
+    if (agentId) {
+      browserDraft.clearProjectDrafts(projectId, {
+        session: browserSession || effectiveSess,
+        hostSessionId,
+        taskSessionId,
+        agentId,
+        ...(bindingId ? { bindingId } : {}),
+      });
+    }
     const stepStatus = attachPlaybookHintToStepStatus(
-      await computeDshStepStatus(hostSessionId, projectId, browserSession),
+      await computeDshStepStatus(hostSessionId, projectId, browserSession, agentId),
       playbookAudit,
     );
     return {
@@ -4084,7 +4446,7 @@ function registerDeletionRoutes(app) {
   });
 
   app.post('/api/plans/append', { body: { required: true } }, async ({ request, body }) => {
-    const { hostSessionId, projectId, browserSession, effectiveSess, currentRoute } = resolvePlanRequestScope(
+    const { hostSessionId, agentId, projectId, browserSession, effectiveSess, currentRoute } = resolvePlanRequestScope(
       request,
       body,
       'plan.append',
@@ -4113,7 +4475,7 @@ function registerDeletionRoutes(app) {
       : null;
     const playbookAudit = activePlaybooks.length > 0 ? evaluatePlaybookCoverage(mergedDesign, activePlaybooks) : null;
     const stepStatus = attachPlaybookHintToStepStatus(
-      await computeDshStepStatus(hostSessionId, projectId, browserSession),
+      await computeDshStepStatus(hostSessionId, projectId, browserSession, agentId),
       playbookAudit,
     );
     return {

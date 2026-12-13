@@ -6,6 +6,7 @@ import {
   formatCompactionRecovery,
   projectCheckpointForPhase,
 } from './host-compaction.mjs';
+import { agentIdentity, agentScopeKey } from './host-service.mjs';
 
 const countOf = (value) => Number(value ?? 0);
 
@@ -58,6 +59,7 @@ export function contextText(
   const lifecycle = projectCheckpointForPhase(rawLifecycle, { tier });
   const snapshot = {
     host_session_id: context.host_session_id,
+    ...(context.agent_id && context.agent_id !== 'main' ? { agent_id: context.agent_id } : {}),
     status: context.status,
     binding: pick(context.binding, [
       'id',
@@ -144,10 +146,15 @@ function materialState(context, lifecycle = null) {
     (context.runs?.items ?? []).map((row) => [row.id, row.state?.lifecycle ?? null]),
     (context.reports ?? []).map((row) => [row.report_id, row.receipt_status ?? null]),
     lifecycle?.task_id ?? null,
+    lifecycle?.binding_id ?? null,
+    lifecycle?.agent_id ?? null,
+    lifecycle?.goal ?? null,
     lifecycle?.phase ?? null,
     lifecycle?.design_version ?? null,
     lifecycle?.design_hash ?? null,
     lifecycle?.active_case_id ?? null,
+    lifecycle?.remaining_gaps_counts ?? null,
+    lifecycle?.pending_unknown_writes?.length ?? 0,
     lifecycle?.frozen_cases_total ?? null,
     lifecycle?.failed_cases_total ?? null,
     lifecycle?.write_receipts_total ?? null,
@@ -187,14 +194,20 @@ function visibleSnapshot(agent, messages) {
   return null;
 }
 
+function resolveOptionalScopeKey(agent) {
+  if (typeof agent?.session?.id !== 'string' || !agent.session.id.trim()) return null;
+  const { hostSessionId, agentId } = agentIdentity(agent);
+  return { scopeKey: agentScopeKey(hostSessionId, agentId), agentId };
+}
+
 async function loadSavedLifecycle(service, agent) {
-  const sessionId = typeof agent?.session?.id === 'string' && agent.session.id ? agent.session.id : null;
-  if (!sessionId) return null;
+  const resolved = resolveOptionalScopeKey(agent);
+  if (!resolved) return null;
   if (typeof service.getCompactionCheckpoint === 'function') {
-    return await service.getCompactionCheckpoint(sessionId).catch(() => null);
+    return await service.getCompactionCheckpoint(resolved.scopeKey).catch(() => null);
   }
   if (typeof service.journal?.getLifecycle === 'function') {
-    return await service.journal.getLifecycle(sessionId).catch(() => null);
+    return await service.journal.getLifecycle(resolved.scopeKey).catch(() => null);
   }
   return null;
 }
@@ -212,12 +225,24 @@ export function attachContext(ctx, service, { timeoutMs = 1500 } = {}) {
         contextSignal,
       );
       contextSignal.throwIfAborted();
-      const rawLifecycle = compactionCheckpoint(context, await loadSavedLifecycle(service, agent));
+      const resolvedScope = resolveOptionalScopeKey(agent);
+      const contextWithAgent =
+        resolvedScope?.agentId && !context?.agent_id
+          ? { ...context, agent_id: resolvedScope.agentId }
+          : context;
+      const rawLifecycle = compactionCheckpoint(
+        contextWithAgent,
+        await loadSavedLifecycle(service, agent),
+      );
       const lifecycle = projectCheckpointForPhase(rawLifecycle, { tier: budget.tier });
       if (!context.binding && !context.bindings?.items?.length && !context.summary && !lifecycle) {
         return decision;
       }
-      const key = JSON.stringify([turn, materialState(context, lifecycle), context.selection]);
+      const key = JSON.stringify([
+        turn,
+        materialState(contextWithAgent, lifecycle),
+        context.selection,
+      ]);
       const visible = visibleSnapshot(agent, decision.messages);
       if (visible === key) return decision;
       let resume = true;
@@ -227,7 +252,7 @@ export function attachContext(ctx, service, { timeoutMs = 1500 } = {}) {
         // Foreign key shape: treat as a fresh turn.
       }
       const prior = decision.messages.filter((entry) => entry.source?.kind !== 'autoskill-context');
-      const text = contextText(context, service.runtimeContext, {
+      const text = contextText(contextWithAgent, service.runtimeContext, {
         resume,
         rows: budget.rows,
         summaryBudget: budget.summary,

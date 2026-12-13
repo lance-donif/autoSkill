@@ -27,6 +27,22 @@ function isPermissionBlocked(reason) {
   return PERMISSION_PATTERN.test(String(reason || ''));
 }
 
+export function compareGapItems(a, b) {
+  const priorityDiff = (PRIORITY_ORDER[a.priority] ?? 9) - (PRIORITY_ORDER[b.priority] ?? 9);
+  if (priorityDiff !== 0) return priorityDiff;
+  const categoryDiff = String(a.category || '').localeCompare(String(b.category || ''));
+  if (categoryDiff !== 0) return categoryDiff;
+  const featureDiff = String(a.feature_id || '').localeCompare(String(b.feature_id || ''));
+  if (featureDiff !== 0) return featureDiff;
+  const scenarioDiff = String(a.scenario_id || a.case_id || '').localeCompare(
+    String(b.scenario_id || b.case_id || ''),
+  );
+  if (scenarioDiff !== 0) return scenarioDiff;
+  const idDiff = String(a.id || '').localeCompare(String(b.id || ''));
+  if (idDiff !== 0) return idDiff;
+  return String(a.reason || '').localeCompare(String(b.reason || ''));
+}
+
 function isFeatureLinkedToCase(feat, obligations, evidence) {
   if ((evidence.byFeatureId.get(feat.feature_id) || []).length > 0) return true;
   const featScenarios = obligations.scenarios.filter((s) => s.feature_id === feat.feature_id && !s.out_of_scope);
@@ -197,30 +213,55 @@ export function classifyGaps({ obligations, evidence, matrixResult }) {
     ...execGaps.unreplayedCases,
     ...execGaps.blockedItems,
     ...unknownConstraints,
-  ].sort((a, b) => (PRIORITY_ORDER[a.priority] ?? 9) - (PRIORITY_ORDER[b.priority] ?? 9));
+  ].sort(compareGapItems);
 
   const by_priority = { P0: [], P1: [], P2: [] };
   for (const item of allItems) {
     if (by_priority[item.priority]) by_priority[item.priority].push(item);
   }
 
+  const by_category = {
+    uncovered_features: uncoveredFeatures,
+    missing_scenarios: missingScenarios,
+    missing_boundaries: missingBoundaries,
+    missing_equivalence: missingEquivalence,
+    unexecuted_cases: execGaps.unexecutedCases,
+    assertionless_cases: execGaps.assertionlessCases,
+    unreplayed_cases: execGaps.unreplayedCases,
+    blocked_items: execGaps.blockedItems,
+    permission_insufficient_items: execGaps.permissionInsufficientItems,
+    unverified_items: execGaps.unverifiedItems,
+    uncovered_requirements: uncoveredRequirements,
+    unknown_constraints: unknownConstraints,
+  };
+
+  const by_priority_counts = {
+    P0: by_priority.P0.length,
+    P1: by_priority.P1.length,
+    P2: by_priority.P2.length,
+  };
+
+  const by_category_counts = {
+    uncovered_features: uncoveredFeatures.length,
+    missing_scenarios: missingScenarios.length,
+    missing_boundaries: missingBoundaries.length,
+    missing_equivalence: missingEquivalence.length,
+    unexecuted_cases: execGaps.unexecutedCases.length,
+    assertionless_cases: execGaps.assertionlessCases.length,
+    unreplayed_cases: execGaps.unreplayedCases.length,
+    blocked_items: execGaps.blockedItems.length,
+    permission_insufficient_items: execGaps.permissionInsufficientItems.length,
+    unverified_items: execGaps.unverifiedItems.length,
+    uncovered_requirements: uncoveredRequirements.length,
+    unknown_constraints: unknownConstraints.length,
+  };
+
   return {
     total: allItems.length,
     by_priority,
-    by_category: {
-      uncovered_features: uncoveredFeatures,
-      missing_scenarios: missingScenarios,
-      missing_boundaries: missingBoundaries,
-      missing_equivalence: missingEquivalence,
-      unexecuted_cases: execGaps.unexecutedCases,
-      assertionless_cases: execGaps.assertionlessCases,
-      unreplayed_cases: execGaps.unreplayedCases,
-      blocked_items: execGaps.blockedItems,
-      permission_insufficient_items: execGaps.permissionInsufficientItems,
-      unverified_items: execGaps.unverifiedItems,
-      uncovered_requirements: uncoveredRequirements,
-      unknown_constraints: unknownConstraints,
-    },
+    by_priority_counts,
+    by_category,
+    by_category_counts,
     items: allItems,
   };
 }

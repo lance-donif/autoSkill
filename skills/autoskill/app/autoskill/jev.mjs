@@ -46,14 +46,17 @@ function remember(state, message = '') {
 function validAnswer(answer, criteria) {
   const ids = Object.keys(criteria);
   const probabilities = answer?.probabilities;
-  if (answer?.type !== 'choice' || !ids.includes(answer.choice) || !Number.isFinite(answer.confidence)
-    || answer.confidence < 0 || answer.confidence > 1 || !probabilities || typeof probabilities !== 'object') return false;
+  if (answer?.type !== 'choice' || typeof answer.choice !== 'string' || !Object.hasOwn(criteria, answer.choice)
+    || !Number.isFinite(answer.confidence) || answer.confidence < 0 || answer.confidence > 1
+    || !probabilities || typeof probabilities !== 'object') return false;
   const keys = Object.keys(probabilities);
   if (keys.length !== ids.length || keys.some((key) => !Object.hasOwn(criteria, key))) return false;
   const values = Object.values(probabilities);
   if (values.some((value) => !Number.isFinite(value) || value < 0 || value > 1)) return false;
-  if (Math.abs(values.reduce((sum, value) => sum + value, 0) - 1) > 0.02) return false;
-  return probabilities[answer.choice] >= Math.max(...values) - 1e-6;
+  const sumTolerance = Math.max(0.02, ids.length * 5e-4);
+  if (Math.abs(values.reduce((sum, value) => sum + value, 0) - 1) > sumTolerance) return false;
+  const peak = values.reduce((max, value) => (value > max ? value : max), -Infinity);
+  return probabilities[answer.choice] >= peak - 1e-6;
 }
 
 /**

@@ -1,8 +1,11 @@
 // Synchronize the shared platform and account catalog through its SQLite transaction.
-import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { databasePath, now, storage, transaction } from './database.mjs';
 import { listProjects } from './catalog.mjs';
-import { isDirectory, isFile, isRecord, stableJson } from './files.mjs';
+import { canonicalPath, isDirectory, isFile, isRecord, stableJson } from './files.mjs';
+import { withNamedLock } from './locking.mjs';
 import { localPath, workspace } from './paths.mjs';
 
 export const ACCOUNT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -10,6 +13,7 @@ export const AUTH_MODES = Object.freeze(['none', 'account_password']);
 const VARIABLE_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const empty = () => ({ schema: 1, platforms: {}, accounts: {} });
 const own = (record, key) => Object.hasOwn(record, key) ? record[key] : undefined;
+const memoryLeasesByRoot = new Map();
 
 export function cleanVariables(value, where) {
   if (value == null) return {};
@@ -223,6 +227,251 @@ export function sharedProjectsFor(accountId, root = workspace()) {
   return sharedProjects(root).get(accountId) ?? [];
 }
 
+function accountLeasesFile(root = workspace()) {
+  return join(localPath(root), 'account-leases.json');
+}
+
+function rootCacheKey(root = workspace()) {
+  const resolved = canonicalPath(root);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function emptyLeaseStore() {
+  return { schema: 1, projects: {} };
+}
+
+function readLeaseStoreUnlocked(root) {
+  const file = accountLeasesFile(root);
+  const mem = memoryLeasesByRoot.get(rootCacheKey(root));
+  if (isFile(file)) {
+    try {
+      const parsed = JSON.parse(readFileSync(file, 'utf8'));
+      if (isRecord(parsed) && isRecord(parsed.projects)) {
+        memoryLeasesByRoot.set(rootCacheKey(root), structuredClone(parsed));
+        return parsed;
+      }
+    } catch {
+      // Fall back to in-memory mirror or fresh store when file is unreadable.
+    }
+  }
+  return isRecord(mem) && isRecord(mem.projects) ? structuredClone(mem) : emptyLeaseStore();
+}
+
+function writeLeaseStoreUnlocked(root, store) {
+  const normalized = isRecord(store) && isRecord(store.projects) ? store : emptyLeaseStore();
+  memoryLeasesByRoot.set(rootCacheKey(root), structuredClone(normalized));
+  const file = accountLeasesFile(root);
+  mkdirSync(dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(normalized, null, 2)}\n`, 'utf8');
+  renameSync(tmp, file);
+}
+
+function pruneExpiredLeases(store, nowMs) {
+  let changed = false;
+  for (const [proj, leases] of Object.entries(store.projects)) {
+    if (!isRecord(leases)) {
+      Reflect.deleteProperty(store.projects, proj);
+      changed = true;
+      continue;
+    }
+    for (const [accId, rec] of Object.entries(leases)) {
+      const expMs = Number(rec?.expires_at_ms ?? Date.parse(rec?.expires_at ?? ''));
+      if (!isRecord(rec) || !Number.isFinite(expMs) || expMs <= nowMs) {
+        Reflect.deleteProperty(leases, accId);
+        changed = true;
+      }
+    }
+    if (Object.keys(leases).length === 0) {
+      Reflect.deleteProperty(store.projects, proj);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function collectProjectAccountIds(projectId, data, root) {
+  if (!projectId || (!isFile(databasePath(root)) && !isDirectory(join(root, 'projects')))) return [];
+  let row = null;
+  try {
+    row = storage(2, listProjects, { root }).find((p) => p.id === projectId) ?? null;
+  } catch {
+    return [];
+  }
+  if (!row?.config) return [];
+  let cfg;
+  try { cfg = JSON.parse(row.config); } catch { return []; }
+  if (!isRecord(cfg)) return [];
+  const ids = [];
+  const push = (id) => {
+    const clean = typeof id === 'string' ? id.trim() : '';
+    if (clean && !ids.includes(clean)) ids.push(clean);
+  };
+  const envs = Array.isArray(cfg.environments) ? cfg.environments.filter(isRecord) : [];
+  const activeEnvId = typeof cfg.active_environment_id === 'string' ? cfg.active_environment_id.trim() : '';
+  const orderedEnvs = activeEnvId
+    ? [...envs.filter((e) => e.id === activeEnvId), ...envs.filter((e) => e.id !== activeEnvId)]
+    : envs;
+  push(cfg.active_account_id);
+  const platformIds = new Set();
+  let hadExplicitEnvAccounts = false;
+  for (const env of orderedEnvs) {
+    if (Array.isArray(env.account_ids) && env.account_ids.length > 0) {
+      hadExplicitEnvAccounts = true;
+      for (const accId of env.account_ids) push(accId);
+    }
+    push(env.default_account_id);
+    if (typeof env.platform_id === 'string' && env.platform_id.trim()) platformIds.add(env.platform_id.trim());
+  }
+  if (!hadExplicitEnvAccounts && platformIds.size > 0) {
+    for (const accId of Object.keys(data.accounts).sort()) {
+      const acc = data.accounts[accId];
+      if (isRecord(acc) && platformIds.has(String(acc.platform_id || '').trim())) push(accId);
+    }
+  }
+  return ids;
+}
+
+function resolveLeaseCandidatePool(projectId, accountIds, root) {
+  const data = load(root);
+  if (Array.isArray(accountIds)) {
+    const seen = new Set();
+    const explicitPool = [];
+    for (const rawId of accountIds) {
+      const id = String(rawId || '').trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const account = accountView(data, id, { includePassword: true }) ?? { id, label: id, username: id };
+      explicitPool.push({ id, account });
+    }
+    return explicitPool;
+  }
+  const candidateIds = collectProjectAccountIds(projectId, data, root);
+  const pool = [];
+  for (const id of candidateIds) {
+    const account = accountView(data, id, { includePassword: true });
+    if (account) pool.push({ id, account });
+  }
+  return pool;
+}
+
+export function acquireAccountLease(
+  projectId,
+  holderId,
+  { accountIds = null, ttlMs = 300_000, root = workspace() } = {},
+) {
+  const proj = String(projectId || '').trim();
+  const holder = String(holderId || '').trim();
+  if (!proj) throw new Error('projectId 不能为空');
+  if (!holder) throw new Error('holderId 不能为空');
+  const effectiveTtl =
+    Number.isFinite(Number(ttlMs)) && Number(ttlMs) > 0 ? Math.round(Number(ttlMs)) : 300_000;
+
+  return withNamedLock('accounts', 'lease', () => {
+    const nowMs = Date.now();
+    const store = readLeaseStoreUnlocked(root);
+    const pruned = pruneExpiredLeases(store, nowMs);
+    const pool = resolveLeaseCandidatePool(proj, accountIds, root);
+    if (pool.length === 0) {
+      if (pruned) writeLeaseStoreUnlocked(root, store);
+      return { leased: false, reason: 'no_free_account', total_accounts: 0 };
+    }
+    const projLeases = isRecord(store.projects[proj]) ? store.projects[proj] : {};
+    store.projects[proj] = projLeases;
+
+    let chosen = pool.find((item) => projLeases[item.id]?.holder_id === holder) ?? null;
+    if (!chosen) {
+      chosen = pool.find((item) => !Object.hasOwn(projLeases, item.id)) ?? null;
+    }
+    if (!chosen) {
+      if (Object.keys(projLeases).length === 0) Reflect.deleteProperty(store.projects, proj);
+      if (pruned) writeLeaseStoreUnlocked(root, store);
+      return { leased: false, reason: 'no_free_account', total_accounts: pool.length };
+    }
+
+    const expiresAtMs = nowMs + effectiveTtl;
+    const expiresAt = new Date(expiresAtMs).toISOString();
+    const existing = projLeases[chosen.id];
+    projLeases[chosen.id] = {
+      project_id: proj,
+      account_id: chosen.id,
+      holder_id: holder,
+      acquired_at: existing?.acquired_at || new Date(nowMs).toISOString(),
+      expires_at: expiresAt,
+      expires_at_ms: expiresAtMs,
+    };
+    writeLeaseStoreUnlocked(root, store);
+    return {
+      leased: true,
+      account_id: chosen.id,
+      holder_id: holder,
+      expires_at: expiresAt,
+      account: chosen.account,
+    };
+  }, root);
+}
+
+export function releaseAccountLease(
+  projectId,
+  holderId,
+  { accountId = null, root = workspace() } = {},
+) {
+  const proj = String(projectId || '').trim();
+  const holder = String(holderId || '').trim();
+  if (!proj || !holder) return { released: false, account_ids: [] };
+  const targetAcc = accountId !== null && accountId !== undefined ? String(accountId).trim() : '';
+
+  return withNamedLock('accounts', 'lease', () => {
+    const nowMs = Date.now();
+    const store = readLeaseStoreUnlocked(root);
+    let dirty = pruneExpiredLeases(store, nowMs);
+    const projLeases = store.projects[proj];
+    const releasedIds = [];
+    if (isRecord(projLeases)) {
+      for (const [accId, rec] of Object.entries(projLeases)) {
+        if (rec?.holder_id !== holder) continue;
+        if (targetAcc && accId !== targetAcc) continue;
+        Reflect.deleteProperty(projLeases, accId);
+        releasedIds.push(accId);
+        dirty = true;
+      }
+      if (Object.keys(projLeases).length === 0) {
+        Reflect.deleteProperty(store.projects, proj);
+        dirty = true;
+      }
+    }
+    if (dirty) writeLeaseStoreUnlocked(root, store);
+    return { released: releasedIds.length > 0, account_ids: releasedIds };
+  }, root);
+}
+
+export function listAccountLeases(projectId, root = workspace()) {
+  const proj = projectId !== null && projectId !== undefined ? String(projectId).trim() : '';
+  return withNamedLock('accounts', 'lease', () => {
+    const nowMs = Date.now();
+    const store = readLeaseStoreUnlocked(root);
+    if (pruneExpiredLeases(store, nowMs)) writeLeaseStoreUnlocked(root, store);
+    const out = [];
+    const targetProjects = proj ? [proj] : Object.keys(store.projects).sort();
+    for (const pid of targetProjects) {
+      const projLeases = store.projects[pid];
+      if (!isRecord(projLeases)) continue;
+      for (const accId of Object.keys(projLeases).sort()) {
+        const rec = projLeases[accId];
+        if (!isRecord(rec)) continue;
+        out.push({
+          project_id: pid,
+          account_id: rec.account_id || accId,
+          holder_id: rec.holder_id,
+          acquired_at: rec.acquired_at,
+          expires_at: rec.expires_at,
+        });
+      }
+    }
+    return out;
+  }, root);
+}
+
 export const summary_for_result = summaryForResult;
 export const redact_account = redactAccount;
 export const shared_projects_for = sharedProjectsFor;
@@ -236,3 +485,6 @@ export const upsert_account = upsertAccount;
 export const put_account = putAccount;
 export const delete_account = deleteAccount;
 export const resolve_accounts = resolveAccounts;
+export const acquire_account_lease = acquireAccountLease;
+export const release_account_lease = releaseAccountLease;
+export const list_account_leases = listAccountLeases;
