@@ -105,6 +105,7 @@ describe('Repository conventions & Tear layered architecture', () => {
       change('references/test-cases/references/workbook-rules.md', '用例标识|用例名称', '用例名称|用例标识');
       change('references/browser-recording.md', /"check":\s*"[^"]+"/, '"check":"delta"');
       change('references/browser-recording.md', /("actions":\s*\[[\s\S]*?"target":\s*)"[^"]+"/, '$1"@e1"');
+      change('references/replay-and-assets.md', /"module":\s*"[^"]+",/, '');
       change('references/flow.md', /(--parallel \d+) --async/, '$1');
       change('references/flow.md', /(\s*\["wait","ai","arm".*],)(\s*\["fill".*],)/, '$2$1');
       const candidate = await evaluateSkillChecks({ root });
@@ -114,7 +115,7 @@ describe('Repository conventions & Tear layered architecture', () => {
       assert.deepEqual(new Set(verdict.regressions), new Set([
         'opt:dsh_task_keys_and_tools', 'opt:dsh_report_bound_to_task',
         'opt:cli_plan_example_coverage', 'opt:cli_recording_plan_binding', 'opt:cli_and_replay_assertion_kinds',
-        'opt:workbook_design_example_coverage', 'opt:workbook_header_order',
+        'opt:api_submission_and_workbook', 'opt:workbook_design_example_coverage', 'opt:workbook_header_order',
         'hold:holdout_ui_submission_ir', 'hold:holdout_flow_routes_and_commands', 'hold:holdout_fresh_ai_turn',
       ]));
     });

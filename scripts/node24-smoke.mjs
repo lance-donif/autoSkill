@@ -72,7 +72,7 @@ async function smoke() {
   const apiCase = builder.api_case('TC-SMOKE-001', '健康检查', 'GET', '/health', {
     status: 200,
     json_equals: { '/ok': true },
-  });
+  }, { module: '服务健康检查' });
   assert.equal(apiCase.schema_version, '1.1.0');
   assert.equal(apiCase.kind, 'api');
   assert.equal(ir.is_replayable(apiCase), true);

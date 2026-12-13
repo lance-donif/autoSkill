@@ -4,11 +4,14 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MODEL_TASK_OPERATIONS, READ_RESOURCES } from '../plugin/host-operations.mjs';
 import { bundledSkills } from '../plugin/index.mjs';
+import { api_case } from '../skills/autoskill/app/autoskill/builder.mjs';
 import { parseCommand } from '../skills/autoskill/app/autoskill/cli-arguments.mjs';
 import { evaluate, normalizeDesign } from '../skills/autoskill/app/autoskill/coverage.mjs';
 import { validateRoutes } from '../skills/autoskill/app/autoskill/flow.mjs';
 import { turnCommand } from '../skills/autoskill/app/autoskill/recorder/turn.mjs';
 import { CONTRACT_ASSERTION_KINDS, validate as validateReplay } from '../skills/autoskill/app/autoskill/replay/ir.mjs';
+import { CONCLUSION_LABELS, rows as workbookRows } from '../skills/autoskill/app/autoskill/task-workbook-data.mjs';
+import { hasBusinessActions, hasValidAssertions } from '../skills/autoskill/app/autoskill/testing/design-gate.mjs';
 import { HEADERS, numberedLines, validateJsonCases } from '../skills/autoskill/references/test-cases/scripts/validate-test-cases.mjs';
 import { blindPrompt } from './dsh-harness.mjs';
 
@@ -112,15 +115,23 @@ function jsonExamples(text) {
   return [...text.matchAll(/^\s*```json\s*\n([\s\S]*?)^\s*```\s*$/gm)].map(([, code]) => JSON.parse(code));
 }
 
+function checkReportRows(definitions) {
+  // No project lookup and no invented execution evidence for documentation examples.
+  const [rows] = workbookRows({
+    project_id: '', project: { name: '示例' }, cases: definitions.map((definition) => ({ definition })),
+  });
+  return rows.length === definitions.length && rows.every((row) => row.conclusion === CONCLUSION_LABELS.NotRun);
+}
+
 function checkDesign(payload) {
   const design = normalizeDesign(payload, { strictStructure: true });
   const report = evaluate(design, { outOfScope: [] });
   if (!report.passed || report.uncovered_scenarios.length || !validateJsonCases(design.cases).ok) return false;
-  return design.cases.every((row) => {
+  return checkReportRows(design.cases) && design.cases.every((row) => {
     const errors = [];
     const steps = numberedLines(row.steps.join('\n'), '步骤', row.id, errors);
     const expected = numberedLines(row.expected.join('\n'), '预期', row.id, errors);
-    return !errors.length && row.module !== '未分组' && row.preconditions?.trim()
+    return !errors.length && row.preconditions?.trim()
       && steps.every((n, i) => n === i + 1)
       && expected.every((n, i) => steps.includes(n) && (!i || n > expected[i - 1]));
   });
@@ -205,6 +216,15 @@ function buildOptimizationChecks(corpus) {
     ['cli_submit_batch_fields', () => /数组[^\n]*\bplan\b[^\n]*\bupdate\b[^\n]*update_expected/.test(recording)
       && /数组[^\n]*禁[^\n]*顶层/.test(recording)],
     ['cli_retest_selection', () => ['--task-id', 'replay_case_ids', 'needs_recording', 'candidate_id'].every((key) => (commands + replay).includes(key))],
+    ['api_submission_and_workbook', () => {
+      const submissions = jsonExamples(replay);
+      return submissions.length > 0 && submissions.every((item) => {
+        const { plan, title, kind, method, path, assertions, module } = item;
+        return kind === 'api' && plan && title && hasBusinessActions(item) && hasValidAssertions(item)
+          && Object.keys(assertions.json_equals ?? {}).some((key) => key.startsWith('/'))
+          && checkReportRows([api_case(plan, title, method, path, assertions, { module })]);
+      });
+    }],
     ['failure_evidence_identity', () => diag.includes('state.scope.attempt_id') && diag.includes('--execution-attempt <execution_attempt_id>')
       && diag.includes('receipt_sha256') && diag.includes('missing_artifacts')],
     ['workbook_design_example_coverage', () => {
