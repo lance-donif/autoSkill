@@ -5,11 +5,11 @@ description: 网页与接口测试、无模型回归。复用资产，冻结设�
 
 # autoSkill
 
-DSH 只用原生工具，终端见 CLI。任务内复用会话。无写授权只读，回放也核范围。凭据可能明文落盘，勿写进说明、知识或回复。
+DSH 只用原生工具，复用会话。无写授权只读，回放也核范围。凭据可能明文落盘，勿写进说明、知识或回复。
 
 ## DSH 调用约定
 
-- `autoskill_browser({args:["open","<网址>"]})` 绑定项目。数组传 `args`；默认省 `session`、`project_id`，勿填宿主 ID、`dsh-*` 或中文名。
+- `autoskill_browser({args:["open","<网址>"]})` 绑定项目。数组传 `args`，省 `session`、`project_id`，勿填宿主 ID、`dsh-*` 或中文名。
 - `autoskill_task({operation:"coverage.status",request_id:"q1",payload:{}})`。新调用换键，查 `request_state` 与 `data`。
 - 超时或缺字段用原键 `autoskill_read({resource:"operation",query:{request_id}})` 查 `data.request_state` 和 `data.data`；完成勿重发，`unknown` 查无副作用后原键同参重试。
 
@@ -23,10 +23,10 @@ DSH 只用原生工具，终端见 CLI。任务内复用会话。无写授权只
 ### 2. 定范围、登录、盘点
 
 完整测试等异步列表加载，分页去重列全入口与子页功能。分批盘点→等价类选代表值、适用边界测界上及内外→冻结→执行。可达不算功能通过。
-按目标分组，逐例断言实际结果。禁用焦点、Esc、离页消失代替功能验证。
+逐例断言实际结果。禁用焦点、Esc、离页消失代替功能验证。
 无控件也验表格值、图片替代文本。空白核预期，未登记入口计缺口。
 
-- 限量勿扩项或重复 scope.set。文件先 `scope.set` 传 `{file:"<绝对路径>"}`；返 `document` 按 `next_offset` 用原文件和新 `offset` 读完，再传 `{items:["验证…"]}`。已有清单勿覆盖，沿用 `scope.remaining` 编号。
+- 限量勿扩项或重复 scope.set。文件先 `scope.set` 传 `{file:"<绝对路径>"}`；返 `document` 按 `next_offset` 用原文件与 `offset` 读完，再传 `{items:["验证…"]}`。勿覆盖已有清单，沿用 `scope.remaining` 编号。
 - 登录后断言落地页，前置只交一次
   `autoskill_task({operation:"case.submit",request_id:"l1",payload:{as_login:true,title:"账号登录",steps:["1. 登录"],expected:["1. 进入首页"]}})`。验证码 `["captcha","auto","@eN"]`，@eN 指验证码输入框，勿指图片，禁外部视觉。
 - 看 `changes/messages`；大页用 `["snapshot","--grep","关键词"]`、`["snapshot","--offset","100","--limit","50"]` 或 `["snapshot","-s","<CSS>"]` 查， `stale_ref` 重取快照。
@@ -34,13 +34,15 @@ DSH 只用原生工具，终端见 CLI。任务内复用会话。无写授权只
 - 拖拽 `["drag","css=#from","css=#to"]`，断言落点内容或顺序变化。
 - 各页调 `inventory.scan` 传实测 `{url,module,visible_controls:[{feature_id,role,label,selector}]}`，`inventory.next` 查漏。未知约束注原因。
 
-### 3. 先冻结再执行
+### 3. 冻结设计
+
+冻结前逐例写明控件、输入或动作、可观察的具体预期。禁套模板凑数，按目标去重，不适用项列依据。
 
 1. `design.generate` 后 `design.append` 传 `{features,scenarios,cases}` 补漏。同批关联。场景含 `scenario_id,feature_id,type,method,expected`，据实测成功、失败、权限及状态转换。
-   输入分区用 `method:"equivalence"`，边界用 `method:"boundary"`，负例加 `expect_outcome:"reject"`。
-   每例写 `case_id,feature_id,scenario_id,module,title,preconditions,steps,expected`，预期取自需求；排除列 `out_of_scope:[{target,reason}]`。
+   分区 `method:"equivalence"`，边界 `method:"boundary"`，负例加 `expect_outcome:"reject"`。
+   用例 `case_id,feature_id,scenario_id,module,title,preconditions,steps,expected`，预期取自需求；排除列 `out_of_scope:[{target,reason}]`。
 2. `autoskill_task({operation:"design.review",request_id:"d1",payload:{freeze:true}})` 须见 `approved:true`、`READY`、`design_version`、`design_hash`。
-   `approved:false` 先修 `validation.issues`，缺详情查原键，再看 `coverage.gaps` 的 `gaps.by_priority`；大量缺口用 `coverage.gaps` 传 `feature_ids`/`priority`/`cursor` 分页查。冒烟也须冻结，禁探索代执行或事后补预期。
+   `approved:false` 查原键修 `validation.issues`。`coverage.gaps` 看 `gaps.by_priority`，传 `feature_ids`/`priority`/`cursor` 分页查。冒烟也须冻结，禁探索代执行或事后补预期。
 3. 新增重审冻结，变更重验。压缩后按 `project_id,task_id,phase,design_version,design_hash,frozen_case_ids,failed_cases,write_receipts` 续做，勿重复冻结。
 
 ### 4. 一例一验一提交
@@ -63,8 +65,8 @@ DSH 只用原生工具，终端见 CLI。任务内复用会话。无写授权只
 
 ## 非 DSH 终端
 
-按[CLI 示例](references/commands.md)固定 `--session`，先查项目与资产。登录用 `record start <项目> --as-login`；业务先 `plan write` 冻结再 `record start <项目> --plan <TC-编号>`。
-均须 `check` 后 `record stop --title <名> --wait`，禁事后传 `--design`。回归核覆盖与报告。
+[CLI](references/commands.md) 固定 `--session`，先查项目与资产。登录 `record start <项目> --as-login`；业务 `plan write` 后 `record start <项目> --plan <TC-编号>`。
+均 `check` 后 `record stop --title <名> --wait`，禁事后传 `--design`。
 
 ## 按需读取
 
