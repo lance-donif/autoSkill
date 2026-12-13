@@ -822,7 +822,7 @@ export function capture(projectId, chosen, engine, {
 } = {}) {
   if (typeof apiOnly !== 'boolean') throw new Error('api_only 必须是布尔值');
   const values = cleanInputs(inputs);
-  return withProjectLock(projectId, () => {
+  const runCapture = () => {
     const [selected, casesMap, auth, resolvedApiOnly, regressionSchedule] = selectCaptureCases(
       projectId, chosen, candidateCases, candidateAuth, apiOnly, uiOnly, mixed, { regression, trigger, root },
     );
@@ -839,7 +839,8 @@ export function capture(projectId, chosen, engine, {
       projectId, selected, casesMap, auth, resolvedApiOnly, uiOnly, mixed, values,
       ctx, persist, engine, repetitionIndex, repetitionTotal, designVersion, regressionSchedule, root,
     });
-  }, root);
+  };
+  return persist ? withProjectLock(projectId, runCapture, root) : runCapture();
 }
 
 export function freeze(projectId, chosen, engine, {

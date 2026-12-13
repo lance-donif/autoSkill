@@ -845,7 +845,7 @@ export function launchBrowserArgs(config, stateFile, approvedEntry = null, brows
   return { launch, initial: ['tab', 'list'] };
 }
 
-function launchBrowser(config, stateFile, approvedEntry = null, recordHar = null) {
+function launchBrowser(config, stateFile, approvedEntry = null) {
   const problem = displayProblem(headed());
   if (problem) throw new RecordError(problem);
   const browsers = [...new Set([chrome(), chrome({ bundled: true })].filter(Boolean))];
@@ -853,7 +853,7 @@ function launchBrowser(config, stateFile, approvedEntry = null, recordHar = null
   for (let i = 0; i < browsers.length; i += 1) {
     const { launch, initial } = launchBrowserArgs(config, stateFile, approvedEntry, browsers[i]);
     try {
-      agent.call(sessionName(), initial, { launch: { ...launch, recordHar }, timeout: 90 });
+      agent.call(sessionName(), initial, { launch, timeout: 90 });
       break;
     } catch (error) {
       if (!(error instanceof agent.AgentError)) throw error;
@@ -917,11 +917,35 @@ const setupSummary = (rec) => (rec.setup_cases?.length
   : {});
 
 async function openRecording(rec, config, startUrl, stateFile) {
-  agent.call(sessionName(), ['close'], { check: false, timeout: 30 });
+  const canReuseLive = !rec.as_login && !rec.setup_cases?.length
+    && agent.call(sessionName(), ['tab', 'list'], { check: false, timeout: 10 }) !== null;
   let networkCapture = null;
   let page = null;
+  if (canReuseLive) {
+    try {
+      const cur = pageState();
+      const curUrl = String(cur?.url || '');
+      const onSameSite = /^https?:\/\//i.test(curUrl) && sameOriginOrHttpsUpgrade(curUrl, config.base_url);
+      if (onSameSite) {
+        networkCapture = await capture.start(sessionName(), recordingDir());
+        if (rec.explicit_url) {
+          page = await openUrl(startUrl, Number(config.page_load_seconds ?? 90));
+        } else {
+          rec.start_url = relative(curUrl, config.base_url);
+          page = cur;
+        }
+        if (stateFile) unlinkIfPresent(stateFile);
+        rec.network_capture = networkCapture;
+        return page;
+      }
+    } catch {
+      await capture.stop(networkCapture);
+      networkCapture = null;
+    }
+  }
+  agent.call(sessionName(), ['close'], { check: false, timeout: 30 });
   try {
-    launchBrowser(config, stateFile, rec.approved_entry ?? null, join(recordingDir(), 'recording.har'));
+    launchBrowser(config, stateFile, rec.approved_entry ?? null);
     fitWindow();
     const reuse = Boolean(rec.setup_cases?.length);
     page = reuse ? await prepareReuse(rec, config) : null;
@@ -1007,6 +1031,19 @@ function activeTabUrl(rec) {
   return '';
 }
 
+function sameOriginOrHttpsUpgrade(actual, expected) {
+  const aOrigin = ir.origin_of(actual);
+  const eOrigin = ir.origin_of(expected);
+  if (aOrigin === eOrigin) return true;
+  try {
+    const a = new URL(actual);
+    const e = new URL(expected);
+    return e.protocol === 'http:' && !e.port && a.protocol === 'https:' && !a.port && a.hostname === e.hostname;
+  } catch {
+    return false;
+  }
+}
+
 export function checkPageScope(rec, url) {
   const entry = rec.approved_entry;
   if (!entry) return;
@@ -1017,7 +1054,7 @@ export function checkPageScope(rec, url) {
       { code: 'browser_session_lost', details: { url: trimmed || 'about:blank', approved_entry: entry } },
     );
   }
-  if (!/^https?:\/\//i.test(trimmed) || ir.origin_of(trimmed) !== ir.origin_of(entry)) {
+  if (!/^https?:\/\//i.test(trimmed) || !sameOriginOrHttpsUpgrade(trimmed, entry)) {
     throw new RecordError(`当前页面已超出录制授权站点，请执行 qa act --open ${entry}（或 browser open ${entry}）返回授权首页，改用 qa find 查找站内栏目`);
   }
 }
@@ -1025,7 +1062,7 @@ export function checkPageScope(rec, url) {
 function checkDirectNavigation(rec, url) {
   const entry = rec.approved_entry;
   if (!entry) return;
-  if (ir.origin_of(url) === ir.origin_of(entry)) return;
+  if (sameOriginOrHttpsUpgrade(url, entry)) return;
   throw new RecordError('不能直接导航到未授权站点的页面。请在项目允许的站点范围内继续操作');
 }
 
@@ -1103,7 +1140,7 @@ async function handlePreviousRecordingOnStart(projectId, { planCase, asLogin, is
   try {
     evidence = await capture.stop(previous.network_capture);
   } finally {
-    if (hasLivePage) agent.call(sessionName(), ['close'], { check: false, timeout: 30 });
+    if (hasLivePage && !canAutoTransition) agent.call(sessionName(), ['close'], { check: false, timeout: 30 });
   }
   previous.network_evidence = evidence;
   if (canAutoTransition) {
@@ -1153,14 +1190,16 @@ export async function start(projectId, {
   const [stages, managedLogin] = reuse ? reuseStages(projectId, reuse, loginCase, login) : [[], login && !asLogin ? loginCase : null];
   const landing = managedLogin && !stages.length && !url
     ? projects.getCase(projectId, managedLogin)?.extensions?.login_landing_path : null;
-  const startUrl = ir.absolute_url(stages.length ? stages[0].automation.start_url : (url || landing || info.start_url), config.base_url);
+  const sessionUrl = !url && !asLogin && !stages.length ? taskContext.getTargetUrl(paths.localPath(), projectId) : null;
+  const validSessionUrl = sessionUrl && sameOriginOrHttpsUpgrade(sessionUrl, config.base_url) ? sessionUrl : null;
+  const startUrl = ir.absolute_url(stages.length ? stages[0].automation.start_url : (url || validSessionUrl || landing || info.start_url), config.base_url);
   ir.check_origin(startUrl, config.allowed_origins);
   let approvedEntry = null;
   if (planCase) {
     const baseEntry = ir.absolute_url(info.start_url, config.base_url);
     const landingEntry = landing ? ir.absolute_url(landing, config.base_url) : null;
     approvedEntry = landingEntry || baseEntry;
-    if (!/^https?:\/\//i.test(approvedEntry) || ir.origin_of(startUrl) !== ir.origin_of(approvedEntry)) {
+    if (!/^https?:\/\//i.test(approvedEntry) || !sameOriginOrHttpsUpgrade(startUrl, approvedEntry)) {
       throw new RecordError('正式用例录制必须从项目允许的同源站点地址开始');
     }
   }
@@ -1192,6 +1231,7 @@ export async function start(projectId, {
     rand: randomBytes(3).toString('hex'), builtins, plan_at_start: planAtStart, headed: headed(),
   };
   if (explicitHeaded) rec.explicit_headed = true;
+  if (url) rec.explicit_url = true;
   if (isExplore) rec.explore = true;
   if (planCase) {
     rec.planned_case = planCase;
@@ -1446,7 +1486,7 @@ async function targetedStep(rec, command, rest, argv) {
           try { return await node.evaluate((el) => el.closest('a[href]')?.href || ''); }
           finally { await node.dispose(); }
         });
-    if (destination) checkPageScope(rec, destination);
+    if (destination && !/^javascript:/i.test(destination.trim())) checkPageScope(rec, destination);
   }
   let earlyChange;
   if (rec.context?.length || richTarget(rest[0]) || locator.unique) {
@@ -2478,9 +2518,8 @@ export async function stop(title, optionsOrModule = {}, maybeCategory = '', mayb
   const designNote = await planDesign(rec, effectivePlanCase, { planMod, planExecMod });
   if (designNote) throw new RecordError(designNote);
   requireDesign(rec, title.trim(), module, effectivePlanCase, opts.design);
-  const harFile = join(recordingDir(), 'recording.har');
   const stateFile = join(recordingDir(), 'recording-state.json');
-  let [har, state, captures] = [{ log: { entries: [] } }, null, null];
+  let [state, captures] = [null, null];
 
   try {
     if (rec.as_login) {
@@ -2499,12 +2538,10 @@ export async function stop(title, optionsOrModule = {}, maybeCategory = '', mayb
     if (agent.call(sessionName(), ['state', 'save', stateFile], { check: false }) !== null && existsSync(stateFile)) {
       state = JSON.parse(readFileSync(stateFile, 'utf-8'));
     }
-    agent.call(sessionName(), ['close'], { timeout: 30 });
-    if (existsSync(harFile)) har = JSON.parse(readFileSync(harFile, 'utf-8'));
-    captures = networkEvidence.capture(rec.project_id, rec, har, { sourceHar: existsSync(harFile) ? readFileSync(harFile) : null });
+    if (rec.as_login) agent.call(sessionName(), ['close'], { check: false, timeout: 30 });
+    captures = networkEvidence.capture(rec.project_id, rec, null, { sourceHar: null });
   } finally {
-    agent.call(sessionName(), ['close'], { check: false, timeout: 30 });
-    if (captures !== null) unlinkIfPresent(harFile);
+    if (rec.as_login) agent.call(sessionName(), ['close'], { check: false, timeout: 30 });
     unlinkIfPresent(stateFile);
   }
 
@@ -2513,7 +2550,7 @@ export async function stop(title, optionsOrModule = {}, maybeCategory = '', mayb
   const taskReports = taskReportsMod ?? await import('../task-reports.mjs');
   let planFolderPath = null;
   const summary = withProjectLock(rec.project_id, () => {
-    const replaySource = networkEvidence.compilerSource(har, rec.network_evidence);
+    const replaySource = networkEvidence.compilerSource(null, rec.network_evidence);
     const { observed_api, ...built } = compiler.build(rec.project_id, { ...rec, steps: compactReplaySteps(rec), raw_steps: rec.steps }, replaySource, state, title.trim(), module, category);
     candidatePublication.stage(rec.project_id, built.candidates, built.candidate_auth, { ...built.candidate_source, observed_api }, { candidateId: built.candidate_id });
     built.test_report = (taskReports.forRecording ?? taskReports.for_recording)(rec.project_id, rec, built.candidates);

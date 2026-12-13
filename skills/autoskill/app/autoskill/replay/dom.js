@@ -448,6 +448,10 @@
   // The element an Playwright ref points at: same role and name, nearest to the ref's box.
   function fromRef(ref) {
     let pool = ref.role ? find({ by: 'role', role: ref.role, name: ref.name || null }) : [];
+    if (!pool.length && ref.role && ref.name) {
+      const plain = norm(ref.name.replace(/[\uE000-\uF8FF]/g, ''));
+      if (plain && plain !== norm(ref.name)) pool = find({ by: 'role', role: ref.role, name: plain });
+    }
     // Snapshots mark <a> action buttons (e.g. Layui modal buttons without href) as role="link", while role(el) requires href.
     if (!pool.length && ref.role === 'link') {
       const wanted = ref.name == null ? null : norm(ref.name);
@@ -460,7 +464,7 @@
     }
     if (pool.length === 1) return pool[0];
     if (ref.strictBox && !ref.box) return null;
-    if (!pool.length && ref.box) {
+    if (!pool.length && ref.box && Number.isFinite(ref.box.x) && Number.isFinite(ref.box.y) && Number.isFinite(ref.box.width) && Number.isFinite(ref.box.height)) {
       const doc = root.nodeType === 9 ? root : (root.ownerDocument || document);
       const win = doc.defaultView;
       let cx = ref.box.x + ref.box.width / 2;

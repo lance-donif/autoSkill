@@ -220,7 +220,7 @@ function networkSources(evidence) {
 }
 
 export function capture(projectId, rec, har, { sourceHar = null } = {}) {
-  const originalHar = sourceHar ?? domain.canonicalBytes(har);
+  const originalHar = sourceHar ?? domain.canonicalBytes(har ?? {});
   const observed = rec.network_evidence ?? {};
   const originalEntries = observed.original_entries ?? observed.entries ?? [];
   const filteredHarObj = traffic.filteredHar(har);

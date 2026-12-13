@@ -24,6 +24,7 @@ import * as planMod from '../plan.mjs';
 import * as dataPreferences from '../data-preferences.mjs';
 import * as dataStore from '../data-store.mjs';
 import * as database from '../database.mjs';
+import * as fileChanges from '../file-changes.mjs';
 import * as deletion from '../deletion.mjs';
 import * as demo from '../demo.mjs';
 import * as executionInputs from '../execution-inputs.mjs';
@@ -63,6 +64,7 @@ import * as testScope from '../test-scope.mjs';
 import * as taskState from '../task-state.mjs';
 import { checkStdinPipeAlive } from '../win32.mjs';
 import { register as registerCaseEditing } from './case-editing.mjs';
+import * as caseFolders from '../case-folders.mjs';
 import { register as registerCaseFolders } from './case-folders.mjs';
 import { register as registerCasePlans } from './case-plans.mjs';
 import { register as registerCoverageRoutes } from './coverage-routes.mjs';
@@ -3037,10 +3039,15 @@ function registerOverviewRoutes(app) {
       const base = metrics.cases(sc, kind, added);
       const out = { ...base, workspace_identity: identity };
       if (includeCandidates) {
-        out.candidates = candidatePublication.listUnpublished({
-          projectIds: sc.projects.length ? sc.projects : null,
-          kind,
-        });
+        const candIds = sc.projects.length ? sc.projects : null;
+        out.candidates = metricsCache.reading((cache) => (
+          cache
+            ? cache.read(['cases.unpublished', candIds, kind], () => candidatePublication.listUnpublished({
+                projectIds: candIds,
+                kind,
+              }), { public: true })
+            : candidatePublication.listUnpublished({ projectIds: candIds, kind })
+        ));
       }
       return out;
     })
@@ -3102,7 +3109,16 @@ function registerProjectRoutes(app, state) {
 
   app.get('/api/projects/{project_id}/cases/{case_id}', ({ request }) => {
     const { project_id: projectId, case_id: caseId } = request.path_params;
-    return caseView(projectId, projects.getCase(projectId, caseId));
+    return metricsCache.reading((cache) => {
+      if (!cache) return caseView(projectId, projects.getCase(projectId, caseId));
+      const revRow = database.one('SELECT revision FROM state_revision WHERE id=1');
+      const version = [revRow?.revision ?? 0, fileChanges.fileStamp(database.databasePath())];
+      return cache.read(
+        ['case.view', version, projectId, caseId],
+        () => caseView(projectId, projects.getCase(projectId, caseId)),
+        { public: true },
+      );
+    });
   });
 
   app.post('/api/candidates/delete', { body: { required: true } }, ({ body }) => {
@@ -4403,6 +4419,23 @@ export async function serve(port = null, { role = null, host = null } = {}) {
 
   const address = chosenHost.includes(':') ? `[${chosenHost}]` : chosenHost;
   process.stdout.write(`autoSkill 仪表盘：http://${address}:${chosenPort}  （Ctrl+C 停止）\n`);
+
+  setTimeout(() => {
+    try {
+      metricsCache.reading((cache) => {
+        metrics.cases(new metrics.Scope());
+        metrics.runs(new metrics.Scope(), { limit: 20, offset: 0 });
+        const unpublished = cache
+          ? cache.read(['cases.unpublished', null, null], () => candidatePublication.listUnpublished({}), { public: true })
+          : [];
+        const candProjs = new Set(unpublished.map((c) => c.project_id));
+        const list = projects.listProjects().filter((p) => (p.cases?.total > 0) || candProjs.has(p.id));
+        for (const p of list) {
+          if (cache) cache.read(['folders', p.id], () => caseFolders.listFolders(p.id), { public: true });
+        }
+      });
+    } catch { /* Best-effort warm-up must never crash the dashboard. */ }
+  }, 50).unref();
 
   await new Promise((resolveExit) => {
     let closing = false;

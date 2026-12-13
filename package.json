@@ -47,7 +47,8 @@
     "test:pbt": "node scripts/run-tests.mjs --layer pbt",
     "test:mbt": "node scripts/run-tests.mjs --layer mbt",
     "verify:node24": "node scripts/node24-smoke.mjs",
-    "verify:cli-matrix": "node scripts/verify-cli-matrix.mjs"
+    "verify:cli-matrix": "node scripts/verify-cli-matrix.mjs",
+    "verify:api-perf": "node scripts/audit-api-perf.mjs"
   },
   "dependencies": {
     "ajv": "8.20.0",

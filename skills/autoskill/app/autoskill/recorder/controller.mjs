@@ -22,7 +22,7 @@ import { perform } from './page-actions.mjs';
 
 const [, , session, endpoint] = process.argv;
 const key = session ? join(browserControl(), session) : '';
-const state = { tabs: new Map(), dialog: null, explorationTransitions: [], recordHarPath: '' };
+const state = { tabs: new Map(), dialog: null, explorationTransitions: [], origin: null };
 let profile;
 let stopping = false;
 let idle;
@@ -77,27 +77,31 @@ export function recordControllerTransition(controllerState, request, beforeUrl, 
   });
 }
 
-async function launch({ executablePath, stateFile, headed, ignoreHTTPSErrors, origin, recordHar }) {
+async function launch({ executablePath, stateFile, headed, ignoreHTTPSErrors, origin }) {
   if (!executablePath) throw new Error(missingChromeMessage());
   const env = { ...process.env };
   browserTemp.prepare(env, key);
   profile = mkdtempSync(join(tmpdir(), 'autoskill-pw-'));
-  state.recordHarPath = recordHar || '';
+  state.origin = origin || null;
   const context = await chromium.launchPersistentContext(profile, {
     executablePath, env, headless: !headed, ignoreHTTPSErrors,
     viewport: headed ? null : { width: 1920, height: 1080 },
     args: [...QUIET_CHROME_ARGS, '--remote-debugging-port=0', ...(headed ? ['--start-maximized'] : [])],
-    ...(recordHar ? { recordHar: { path: recordHar } } : {}),
   });
   state.context = context;
   const [port, path] = readFileSync(join(profile, 'DevToolsActivePort'), 'utf8').trim().split(/\r?\n/);
   state.cdpUrl = 'ws://127.0.0.1:' + port + path;
   if (origin) {
-    const allowedBrowserOrigin = new URL(toBrowserLoopbackUrl(origin)).origin;
+    const allowedUrl = new URL(toBrowserLoopbackUrl(origin));
+    const allowedOrigins = new Set([allowedUrl.origin]);
+    if (allowedUrl.protocol === 'http:' && !allowedUrl.port) {
+      allowedOrigins.add(`https://${allowedUrl.hostname}`);
+    }
     await context.route('**/*', (route) => {
       const request = route.request();
-      if (request.isNavigationRequest() && !request.frame().parentFrame() && new URL(request.url()).origin !== allowedBrowserOrigin) {
-        return route.abort();
+      if (request.isNavigationRequest() && !request.frame().parentFrame()) {
+        const reqOrigin = new URL(request.url()).origin;
+        if (!allowedOrigins.has(reqOrigin)) return route.abort();
       }
       return route.continue();
     });
@@ -135,15 +139,6 @@ async function stop() {
   server?.close();
   try {
     await state.context?.close();
-    if (isManagedLoopbackBlocked() && state.recordHarPath && existsSync(state.recordHarPath)) {
-      try {
-        const rawHar = readFileSync(state.recordHarPath, 'utf8');
-        const restoredHar = restoreLoopbackAliasText(rawHar);
-        if (restoredHar !== rawHar) writeFileSync(state.recordHarPath, restoredHar, 'utf8');
-      } catch {
-        // Ignore HAR post-processing error.
-      }
-    }
   } finally {
     withNamedLock('browser-controller', session, () => {
       try {

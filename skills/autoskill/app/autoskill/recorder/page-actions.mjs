@@ -8,7 +8,7 @@ import {
 } from '../browser-config.mjs';
 
 function locator(page, token) {
-  if (/^@?e\d+$/.test(token)) return page.locator('aria-ref=' + token.replace(/^@/, ''));
+  if (/^@?(?:f\d+)?e\d+$/.test(token)) return page.locator('aria-ref=' + token.replace(/^@/, ''));
   if (token.startsWith('testid=')) return page.getByTestId(token.slice(7));
   if (token.startsWith('label=')) return page.getByLabel(token.slice(6));
   if (token.startsWith('placeholder=')) return page.getByPlaceholder(token.slice(12));
@@ -28,7 +28,7 @@ async function snapshot(state, args) {
   const refs = {};
   const lines = [];
   for (const line of tree.split('\n')) {
-    const match = line.match(/^\s*- ([\w-]+)(?: "((?:\\.|[^"\\])*)")?.*?\[ref=(e\d+)\]/);
+    const match = line.match(/^\s*- ([\w-]+)(?: "((?:\\.|[^"\\])*)")?.*?\[ref=((?:f\d+)?e\d+)\]/);
     if (interactive && !(/- (button|link|textbox|searchbox|combobox|checkbox|radio|menuitem\w*|option|tab|switch|slider|spinbutton|treeitem|listbox|iframe)\b|\[cursor=pointer\]/.test(line))) continue;
     if (match) refs[match[3]] = { role: match[1], name: (match[2] || '').replaceAll('\\"', '"') };
     lines.push(line);

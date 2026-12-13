@@ -16,6 +16,7 @@ import * as projects from '../projects.mjs';
 import * as share from '../share.mjs';
 import { packZip } from '../zip.mjs';
 import { FileResponse } from './http.mjs';
+import * as metricsCache from './metrics-cache.mjs';
 
 const CATEGORIES = ['knowledge', 'testcases', 'reports'];
 const TEXT_SUFFIXES = new Set(['.md', '.txt', '.json', '.csv', '.yaml', '.yml']);
@@ -486,7 +487,11 @@ export function register(app) {
   }, ({ request, category }) => {
     const projectId = request.path_params.project_id;
     return dataStore.selectedWorkspace((identity) => ({
-      ...inventory(projectId, category),
+      ...metricsCache.reading((cache) => (
+        cache
+          ? cache.read(['project-materials', projectId, category], () => inventory(projectId, category), { public: true })
+          : inventory(projectId, category)
+      )),
       workspace_identity: identity,
     }));
   });

@@ -95,7 +95,7 @@ export async function readView() {
   const project = pickActiveProject(selection, validProjects);
   let coverage = data.summary?.coverage_metrics || data.coverage || null;
   if (!coverage && project?.id) {
-    coverage = await api(`/projects/${encodeURIComponent(project.id)}/coverage/matrix`).catch(() => null);
+    coverage = await api(`/projects/${encodeURIComponent(project.id)}/coverage/matrix?summary_only=1`).catch(() => null);
   }
   return { ...data, selection, project, projects: validProjects, coverage };
 }

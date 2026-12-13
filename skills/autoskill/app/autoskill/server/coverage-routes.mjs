@@ -5,8 +5,10 @@ import * as coverageEngine from '../coverage/index.mjs';
 import * as database from '../database.mjs';
 import * as designEngine from '../design/index.mjs';
 import * as explorationMod from '../exploration/index.mjs';
+import * as fileChanges from '../file-changes.mjs';
 import { isRecord } from '../files.mjs';
 import * as inventoryMod from '../inventory/index.mjs';
+import * as metricsCache from './metrics-cache.mjs';
 import * as planMod from '../plan.mjs';
 import { readRequirementRecords } from '../project-files.mjs';
 import * as projects from '../projects.mjs';
@@ -102,7 +104,7 @@ function resolveCoverageDesign(projectId, session, inventory, projectCases) {
   return { persisted, scenarios, mergedCases };
 }
 
-function buildProjectCoverage(projectId, { session = 'default', hostSessionId = '' } = {}) {
+function computeProjectCoverage(projectId, { session = 'default', hostSessionId = '' } = {}) {
   projects.get(projectId);
   const inventory = inventoryMod.getInventory(projectId);
   const projectCases = projects.cases(projectId, { activeOnly: true });
@@ -147,6 +149,22 @@ function buildProjectCoverage(projectId, { session = 'default', hostSessionId = 
     completion_gate: evaluation.gates?.completion ?? null,
     unknown_constraints: evaluation.obligations?.unknownConstraints ?? [],
   };
+}
+
+function buildProjectCoverage(projectId, { session = 'default', hostSessionId = '', summaryOnly = false } = {}) {
+  const full = metricsCache.reading((cache) => {
+    if (!cache) return computeProjectCoverage(projectId, { session, hostSessionId });
+    const revRow = database.one('SELECT revision FROM state_revision WHERE id=1');
+    const version = [revRow?.revision ?? 0, fileChanges.fileStamp(database.databasePath())];
+    return cache.read(
+      ['coverage.matrix', version, projectId, session, hostSessionId],
+      () => computeProjectCoverage(projectId, { session, hostSessionId }),
+      { public: true },
+    );
+  });
+  if (!summaryOnly) return full;
+  const { matrix: _m, gaps: _g, ...rest } = full;
+  return rest;
 }
 
 export function handleInventoryScan(projectId, body) {
@@ -386,10 +404,15 @@ function handleRegressionPrepare(projectId, body) {
 export function register(app) {
   app.get('/api/projects/{project_id}/inventory', ({ request }) => {
     const projectId = request.path_params.project_id;
-    projects.get(projectId);
-    const inventory = inventoryMod.getInventory(projectId);
-    const graph = inventoryMod.getStateGraph(projectId);
-    return { project_id: projectId, ...inventory, state_graph: graph };
+    return metricsCache.reading((cache) => {
+      const build = () => {
+        projects.get(projectId);
+        const inventory = inventoryMod.getInventory(projectId);
+        const graph = inventoryMod.getStateGraph(projectId);
+        return { project_id: projectId, ...inventory, state_graph: graph };
+      };
+      return cache ? cache.read(['inventory', projectId], build, { public: true }) : build();
+    });
   });
 
   app.post(
@@ -400,17 +423,22 @@ export function register(app) {
 
   app.get('/api/projects/{project_id}/inventory/next', ({ request }) => {
     const projectId = request.path_params.project_id;
-    projects.get(projectId);
-    const next = inventoryMod.nextPendingFeature(projectId);
-    const inventory = inventoryMod.getInventory(projectId);
-    return {
-      project_id: projectId,
-      next_feature: next,
-      remaining: inventory.features.filter(
-        (f) => f.status !== 'verified' && f.status !== 'out_of_scope',
-      ).length,
-      total_features: inventory.features.length,
-    };
+    return metricsCache.reading((cache) => {
+      const build = () => {
+        projects.get(projectId);
+        const next = inventoryMod.nextPendingFeature(projectId);
+        const inventory = inventoryMod.getInventory(projectId);
+        return {
+          project_id: projectId,
+          next_feature: next,
+          remaining: inventory.features.filter(
+            (f) => f.status !== 'verified' && f.status !== 'out_of_scope',
+          ).length,
+          total_features: inventory.features.length,
+        };
+      };
+      return cache ? cache.read(['inventory.next', projectId], build, { public: true }) : build();
+    });
   });
 
   app.get('/api/projects/{project_id}/design', ({ request }) => {
@@ -455,10 +483,13 @@ export function register(app) {
       ),
   );
 
-  app.get('/api/projects/{project_id}/coverage/matrix', ({ request }) =>
+  app.get('/api/projects/{project_id}/coverage/matrix', {
+    query: { summary_only: { type: 'bool', default: false } },
+  }, ({ request, summary_only: summaryOnly }) =>
     buildProjectCoverage(request.path_params.project_id, {
       session: sessionFrom(request),
       hostSessionId: hostSessionFrom(request),
+      summaryOnly,
     }),
   );
 

@@ -9,10 +9,12 @@ import * as knowledgeFiles from './knowledge.mjs';
 import { withProjectLock } from './locking.mjs';
 import * as pageScope from './page-scope.mjs';
 import * as paging from './paging.mjs';
+import * as paths from './paths.mjs';
 import * as projects from './projects.mjs';
 import * as ir from './replay/ir.mjs';
 import * as secrets from './secrets.mjs';
 import * as sessions from './sessions.mjs';
+import * as taskContext from './task-context.mjs';
 
 const KNOWLEDGE_PRIORITY = ['flows.md', 'routes.md', 'quirks.md', 'glossary.md'];
 const KNOWLEDGE_RANK = new Map(KNOWLEDGE_PRIORITY.map((n, i) => [n, i]));
@@ -428,6 +430,8 @@ export function resolveContext(projectOrUrl, {
 
   const matchedId = projects.resolveSiteUrl({ origin: queryOrigin, site: querySite });
   if (matchedId !== null) {
+    const resolvedTarget = targetUrl || query;
+    taskContext.setTargetUrl(paths.localPath(), matchedId, resolvedTarget);
     return {
       ...context(matchedId, {
         limit,
@@ -437,7 +441,7 @@ export function resolveContext(projectOrUrl, {
         allItems,
         prompt,
         prdPath,
-        targetUrl: targetUrl || query,
+        targetUrl: resolvedTarget,
       }),
       matched: true,
       matched_by: 'url',

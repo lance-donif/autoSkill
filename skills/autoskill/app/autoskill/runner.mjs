@@ -2146,7 +2146,7 @@ function markOrphanRunRecovered(run) {
       + "WHERE id = ? AND status = 'Running' AND pid IS ? AND claim_token = ? AND owner_identity = ?",
     ).run(
       database.now(),
-      '运行进程已结束或不属于当前数据位置，未自动重放未确认的操作',
+      '运行进程已结束或不属于当前数据位置，未自动重放未确认的操作（若在独立命令中使用 --async 且未运行 autoskill dashboard，子进程会在命令结束时被系统清理；请改用同步 run 或保持 dashboard 运行）',
       run.id,
       run.pid,
       run.claim_token,
@@ -2502,16 +2502,22 @@ export async function spawn(runId, forceLogin = false, { taskReportsMod = null, 
   }
   let child;
   try {
-    child = spawnChild(
-      process.execPath,
-      [THIS_FILE, runId, '--claim-token', token],
-      {
-        cwd: paths.APP,
-        env: paths.childEnv(),
-        stdio: 'ignore',
-        windowsHide: true,
-      },
-    );
+    const baseOpts = {
+      cwd: paths.APP,
+      env: paths.childEnv(),
+      stdio: 'ignore',
+      windowsHide: true,
+    };
+    try {
+      child = spawnChild(process.execPath, [THIS_FILE, runId, '--claim-token', token], { ...baseOpts, detached: true });
+    } catch (err) {
+      if (process.platform === 'win32' && (err?.code === 'EACCES' || err?.code === 'EPERM')) {
+        child = spawnChild(process.execPath, [THIS_FILE, runId, '--claim-token', token], { ...baseOpts, detached: false });
+      } else {
+        throw err;
+      }
+    }
+    child.unref();
   } catch (error) {
     runtimeLog.error('runner', 'run.spawn_failed', { exc: error, run_id: runId });
     database.execute(

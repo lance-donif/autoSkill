@@ -3,6 +3,7 @@ import * as caseFolders from '../case-folders.mjs';
 import { withProjectLock } from '../locking.mjs';
 import * as reporting from '../reporting.mjs';
 import { FileResponse, JSONResponse } from './http.mjs';
+import * as metricsCache from './metrics-cache.mjs';
 
 export function register(app) {
   app.addExceptionHandler(caseFolders.FolderConflictError, (_request, error) => (
@@ -15,7 +16,12 @@ export function register(app) {
   ));
 
   app.get('/api/projects/{project_id}/folders', ({ request }) => {
-    return caseFolders.listFolders(request.path_params.project_id);
+    const projectId = request.path_params.project_id;
+    return metricsCache.reading((cache) => (
+      cache
+        ? cache.read(['folders', projectId], () => caseFolders.listFolders(projectId), { public: true })
+        : caseFolders.listFolders(projectId)
+    ));
   });
 
   app.get('/api/projects/{project_id}/folders/export', {

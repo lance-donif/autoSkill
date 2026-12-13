@@ -139,6 +139,25 @@ function groupCasesByProject(items, candidates, workspaceIdentity) {
 export async function readView({ isCurrent }) {
   const scopeIds = scope().projects;
   const { params } = route();
+  const knownProjects = state.allProjects.length
+    ? (scopeIds.length ? state.allProjects.filter((project) => scopeIds.includes(project.id)) : state.allProjects)
+    : [];
+  const prefetchedTrees = new Map();
+  const prefetchedCov = new Map();
+  for (const project of knownProjects) {
+    prefetchedTrees.set(
+      project.id,
+      api(`/projects/${encodeURIComponent(project.id)}/folders`)
+        .then((tree) => [project.id, { data: tree }])
+        .catch((error) => [project.id, { error }]),
+    );
+    prefetchedCov.set(
+      project.id,
+      api(`/projects/${encodeURIComponent(project.id)}/coverage/matrix?summary_only=1`)
+        .then((cov) => [project.id, cov])
+        .catch(() => [project.id, null]),
+    );
+  }
   const [data, allPublished] = await Promise.all([api(`/cases${scopeQuery({ include_candidates: '1' })}`), caseProjects()]);
   if (isCurrent() && [...selected.values()].some((item) => item.workspace_identity !== data.workspace_identity)) {
     selected.clear();
@@ -151,14 +170,18 @@ export async function readView({ isCurrent }) {
     : allPublished;
   const projects = scopeIds.length ? available.filter((project) => scopeIds.includes(project.id)) : available;
   const [treeEntries, coverageEntries] = await Promise.all([
-    Promise.all(projects.map((project) =>
-      api(`/projects/${encodeURIComponent(project.id)}/folders`)
+    Promise.all(projects.map((project) => (
+      prefetchedTrees.get(project.id)
+      || api(`/projects/${encodeURIComponent(project.id)}/folders`)
         .then((tree) => [project.id, { data: tree }])
-        .catch((error) => [project.id, { error }]))),
-    Promise.all(projects.map((project) =>
-      api(`/projects/${encodeURIComponent(project.id)}/coverage/matrix`)
+        .catch((error) => [project.id, { error }])
+    ))),
+    Promise.all(projects.map((project) => (
+      prefetchedCov.get(project.id)
+      || api(`/projects/${encodeURIComponent(project.id)}/coverage/matrix?summary_only=1`)
         .then((cov) => [project.id, cov])
-        .catch(() => [project.id, null]))),
+        .catch(() => [project.id, null])
+    ))),
   ]);
   if (!isCurrent()) return null;
   pruneStaleFolderSelections(treeEntries);

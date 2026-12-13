@@ -44,7 +44,12 @@ function connection(session, args, { launch, stdinText, timeout = 60 }) {
     const file = join(folder, session + '.owner.json');
     const owner = readControl(file);
     if (owner.endpoint && runtimeIdentity.owns(controllerPid(session), owner)) return owner.endpoint;
-    if (!launch) throw new AgentError('录制器未启动，请先打开页面');
+    if (!launch) {
+      if (owner.endpoint && runtimeIdentity.isLocal(owner)) {
+        throw new AgentError('浏览器进程已退出（若在独立命令间调用且未运行 autoskill dashboard，浏览器会在命令结束时被系统清理；请在同一命令中串联 record/browser 操作，或先启动 autoskill dashboard）');
+      }
+      throw new AgentError('录制器未启动，请先打开页面');
+    }
     const key = 'autoskill-' + randomUUID();
     const address = process.platform === 'win32' ? '\\\\.\\pipe\\' + key : join('/tmp', key + '.sock');
     const child = spawn(process.execPath, [fileURLToPath(new URL('./controller.mjs', import.meta.url)), session, address], {

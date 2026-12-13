@@ -91,7 +91,7 @@ async function readRun(id, params, isCurrent) {
   if (!isCurrent()) return null;
   if (run.family === 'load') { go(`load-tests/${id}`, Object.fromEntries(params)); return null; }
   const coverage = run.project_id
-    ? await api(`/projects/${encodeURIComponent(run.project_id)}/coverage/matrix`).catch(() => null)
+    ? await api(`/projects/${encodeURIComponent(run.project_id)}/coverage/matrix?summary_only=1`).catch(() => null)
     : null;
   if (!isCurrent()) return null;
   watchDeletion(run);

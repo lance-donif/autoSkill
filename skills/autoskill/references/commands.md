@@ -5,9 +5,9 @@
 ## 先查再录
 
 - `project list` 查项目。无匹配才 `project create --name <名> --url <网址>`，用返回的 `created.id`。
-- 查 `context <项目>`、`cases <项目> --kind ui`（`--limit`、`--cursor` 分页）和 `plan coverage <项目>`。
+- 查 `context <URL或项目>`、`cases <项目> --kind ui`（`--limit`、`--cursor` 分页）和 `plan coverage <项目>`。
 - 已有设计用 `plan retest <项目>`，按 `matches` 选 `--task-id <ID>`，见[回归分流](replay-and-assets.md)。
-- 无 `--plan` 的 `record start <项目>` 仅探页。用 `browser snapshot`、`browser discover`，`record cancel` 丢弃草稿。[登录与正式录制](browser-recording.md)的 `--as-login` 和 `--plan` 互斥。
+- 无 `--plan` 的 `record start <项目>` 仅探页（子路径与项目默认入口不同时加 `--url <网址>`）。用 `browser snapshot`、`browser discover`，`record cancel` 丢弃草稿。[登录与正式录制](browser-recording.md)的 `--as-login` 和 `--plan` 互斥。
 
 ## 最小示例
 

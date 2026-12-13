@@ -229,7 +229,7 @@ export function selected(entries) {
 }
 
 export function filteredHar(value) {
-  const result = structuredClone(value);
+  const result = value && typeof value === 'object' ? structuredClone(value) : {};
   if (!result.log) result.log = {};
   const log = result.log;
   const [kept, scope] = selected(log.entries ?? []);
@@ -241,7 +241,7 @@ export function filteredHar(value) {
 }
 
 export function filteredCdp(value) {
-  const result = structuredClone(value);
+  const result = value && typeof value === 'object' ? structuredClone(value) : {};
   const [kept, scope] = selected(result.entries ?? []);
   result.entries = kept;
   const previous = result.capture_scope ?? {};

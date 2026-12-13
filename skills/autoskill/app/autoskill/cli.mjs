@@ -1217,6 +1217,14 @@ async function runMain(args, argv) {
     if (args.command !== 'dashboard' && mode !== 'off' && !localData) {
       const reason = mode === 'on' ? '已设置 AUTOSKILL_BRIDGE=on' : paths.restricted();
       if (reason) return await delegate(args, argv, reason);
+      const statefulCommand = args.command === 'record' || args.command === 'browser'
+        || args.command === 'qa' || args.command === 'check'
+        || args.command === 'run-status' || (args.command === 'run' && args.async);
+      if (statefulCommand) {
+        const bridge = await import('./bridge.mjs');
+        const [port] = await bridge.service();
+        if (port !== null) return await delegate(args, argv, '已检测到正在运行的 autoSkill 后台服务');
+      }
     }
     const countedPlan = args.command === 'plan' && args.action === 'write'
       && args.expected_cases !== null && args.expected_cases !== undefined;
