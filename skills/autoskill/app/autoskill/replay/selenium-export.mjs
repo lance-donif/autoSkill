@@ -351,6 +351,16 @@ class AssertionDriver {
       await this.wd.cmd('POST', '/element/' + eid + '/value', { text: files });
     } else if (op === 'click') {
       await this.wd.cmd('POST', '/element/' + eid + '/click', {});
+    } else if (op === 'drag') {
+      const destination = await this._one(value);
+      await this.wd.cmd('POST', '/actions', {
+        actions: [{ type: 'pointer', id: 'mouse', parameters: { pointerType: 'mouse' }, actions: [
+          { type: 'pointerMove', origin: node, x: 0, y: 0 },
+          { type: 'pointerDown', button: 0 },
+          { type: 'pointerMove', origin: destination, x: 0, y: 0, duration: 350 },
+          { type: 'pointerUp', button: 0 },
+        ] }],
+      });
     } else if (op === 'dblclick') {
       await this.wd.cmd('POST', '/actions', {
         actions: [{

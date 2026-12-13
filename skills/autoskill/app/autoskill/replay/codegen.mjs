@@ -1,3 +1,4 @@
+import { dragBetween } from './drag.mjs';
 import { exportedTurnSupport } from './ai-turn.mjs';
 // Export UI cases as standalone Node 24 (.mjs) scripts that need only playwright-core or ChromeDriver, not autoSkill.
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -677,6 +678,10 @@ async function performAction(driver, step, baseUrl, timeout) {
   let [locator, fallback] = await chooseLocator(driver, step, stepTimeout, need);
   if (op === 'press') {
     await driver.press(locator, step.key);
+  } else if (op === 'drag') {
+    const [destination, alt] = await chooseLocator(driver, { locators: step.destination, context: step.context ?? [] }, stepTimeout, true, { forAction: true });
+    fallback ||= alt;
+    await driver.act(locator, op, destination, actionDeadline);
   } else if (op === 'fill' || op === 'type' || op === 'select') {
     await driver.act(locator, op, step.value);
   } else if (op === 'upload') {
@@ -887,6 +892,7 @@ function extractFrameIdentity(candidates, explicitFrameUrl) {
   return { wantedPath, srcHint, hasIdentity: hasIdentity || Boolean(wantedPath) };
 }
 
+${dragBetween.toString()}
 class AssertionDriver {
   constructor(page) {
     this.page = page;
@@ -1131,6 +1137,10 @@ class AssertionDriver {
       if (op === 'fill') await node.fill(value);
       else if (op === 'type') await node.pressSequentially(value);
       else if (op === 'select') await node.selectOption(value);
+      else if (op === 'drag') {
+        const target = await this._one(value);
+        try { await dragBetween(this.page, node, target); } finally { await target.dispose(); }
+      }
       else if (op === 'upload') await node.setInputFiles(value);
       else await node[op]({ timeout: remaining() });
     } finally { await node.dispose(); }

@@ -1829,7 +1829,7 @@ async function prepareInteractiveAction(browserSession, args, draft, draftMeta) 
 
 
 // Actions whose result carries what they changed on the page.
-const PAGE_CHANGE_OPS = new Set(['fill', 'type', 'select', 'check', 'uncheck', 'upload', 'click', 'dblclick', 'press', 'hover']);
+const PAGE_CHANGE_OPS = new Set(['drag', 'fill', 'type', 'select', 'check', 'uncheck', 'upload', 'click', 'dblclick', 'press', 'hover']);
 // Characters of one page view, by the context tier of the DSH compaction switch; off keeps the small default.
 const PAGE_VIEW_CHARS = { '128k': 8000, '256k': 16000, '1m': 16000 };
 // Per browser session: the page text last read (to diff against) and the text last handed to the model in full.
@@ -3207,6 +3207,10 @@ async function executeBrowserRaw(body, request) {
       return await rawBrowserCaptcha(browserSession, args, timeout, { draft, preStartUrl, ...draftMeta });
     }
 
+    if (args[0] === 'drag') {
+      browserDraft.assertFormalBrowserWriteAllowed(args, { ...draftMeta, draft, session: browserSession });
+      browserDraft.dragStep(draft, args);
+    }
     let prepared = null;
     if (RAW_INTERACTIVE_OPS.has(args[0])) {
       try {

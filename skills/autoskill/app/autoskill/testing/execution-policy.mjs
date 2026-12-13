@@ -54,6 +54,7 @@ export const FORMAL_EXECUTION_ACTIONS = Object.freeze(
     'submit',
     'click',
     'dblclick',
+    'drag',
     'fill',
     'type',
     'select',

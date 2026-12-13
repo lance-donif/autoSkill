@@ -1,3 +1,4 @@
+import { dragBetween } from './drag.mjs';
 // Playwright driver for the shared UI replay loop.
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -966,6 +967,16 @@ export class PlaywrightDriver {
   }
 
   async _executeNodeAction(node, op, value, deadline) {
+    if (op === 'drag') {
+      const target = await this._one(value, { requireUnique: true });
+      try {
+        await this._ensureActionable(target, op, deadline);
+        await dragBetween(this.page, node, target);
+      } finally {
+        await target.dispose();
+      }
+      return;
+    }
     if (op === 'fill') {
       await node.fill(value);
       return;

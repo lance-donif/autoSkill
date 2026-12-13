@@ -41,6 +41,7 @@ export const ACTIONS = {
   fill: [true, ['value']],
   type: [true, ['value']],
   click: [true, []],
+  drag: [true, ['destination']],
   dblclick: [true, []],
   hover: [true, []],
   press: [false, ['key']],
@@ -82,7 +83,7 @@ export const ASSERTIONS = {
 };
 export const ACTION_NAMES = {
   goto: '打开', reload: '刷新页面', fill: '输入', type: '逐字输入', click: '点击',
-  dblclick: '双击', hover: '悬停', press: '按键', check: '勾选', uncheck: '取消勾选',
+  drag: '拖拽', dblclick: '双击', hover: '悬停', press: '按键', check: '勾选', uncheck: '取消勾选',
   select: '选择', wait_visible: '等待出现', wait_hidden: '等待消失', tab_new: '新建标签页',
   tab_switch: '切换标签页', tab_close: '关闭标签页', tab_sync: '跟随新窗口或关闭返回', captcha: '识别验证码并填入',
   upload: '上传文件', dialog: '处理弹窗',
@@ -651,6 +652,10 @@ function checkStep(step, table, key, where) {
   for (const locator of target) _check_locator(locator, where);
   const context = get(step, 'context', []);
   checkContext(context, where);
+  if (step.action === 'drag') {
+    if (!Array.isArray(step.destination) || !step.destination.length) throw new ValueError(where + ' 缺少拖拽终点定位');
+    for (const dst of step.destination) _check_locator(dst, where + ' 拖拽终点');
+  }
   if (step.action === 'captcha') checkCaptcha(step, context, where);
   if (step.action === 'upload') checkUpload(step, where);
   if (step.action === 'dialog') checkDialog(step, where);

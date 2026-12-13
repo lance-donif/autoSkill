@@ -30,6 +30,7 @@ DSH 只用原生工具，终端见 CLI。任务内复用会话。无写授权只
   `autoskill_task({operation:"case.submit",request_id:"l1",payload:{as_login:true,title:"账号登录",steps:["1. 登录"],expected:["1. 进入首页"]}})`。验证码 `["captcha","auto","@eN"]`，@eN 指验证码输入框，勿指图片，禁外部视觉。
 - 看 `changes/messages`；大页用 `["snapshot","--grep","关键词"]`、`["snapshot","--offset","100","--limit","50"]` 或 `["snapshot","-s","<CSS>"]` 查， `stale_ref` 重取快照。
 - 弹窗 `["dialog","dismiss"]` 或 `accept`；无编号 `["click","text=名称"]`，悬停或隐藏上传查 `["discover"]`。禁 eval、脚本点击和截图绕行。
+- 拖拽 `["drag","css=#from","css=#to"]`，断言落点内容或顺序变化。
 - 各页调 `inventory.scan` 传实测 `{url,module,visible_controls:[{feature_id,role,label,selector}]}`，`inventory.next` 查漏。未知约束注原因。
 
 ### 3. 先冻结再执行

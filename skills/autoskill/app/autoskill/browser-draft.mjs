@@ -101,7 +101,7 @@ function parseExplicitTarget(text) {
   return { locators: [{ by: 'css', value: text }] };
 }
 
-const ALWAYS_WRITE_OPS = new Set(['fill', 'type', 'select', 'check', 'uncheck', 'upload', 'captcha', 'dialog']);
+const ALWAYS_WRITE_OPS = new Set(['drag', 'fill', 'type', 'select', 'check', 'uncheck', 'upload', 'captcha', 'dialog']);
 const NON_BLOCKER_PATTERNS = /Unknown command:|Unknown ref|covered by|intercepts pointer events|Illegal return statement|已失效|找不到|不是有效元素选择器/i;
 const LAUNCH_BLOCKER_PATTERNS = /crashpad|openprocess|failed to launch|chrome exited|browser process|target closed|browser has been closed|browser disconnected|os error 5|access is denied|拒绝访问|当前进程受限|没有找到随包|没有找到.*chrome|图形界面|桌面显示|DISPLAY|WAYLAND_DISPLAY/i;
 const NETWORK_BLOCKER_PATTERNS = /chrome-error:|ERR_CONNECTION|ERR_NAME_NOT_RESOLVED|ERR_ADDRESS_UNREACHABLE|ERR_INTERNET_DISCONNECTED|ERR_TUNNEL_CONNECTION_FAILED|ERR_SSL_|ERR_CERT_|ERR_HTTP_RESPONSE_CODE_FAILURE|\bHTTP\s+5\d\d\b|\b50[0234]\s+(?:Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)\b/i;
@@ -813,6 +813,16 @@ function normalizeStepTarget(rawTarget, locators, refs = {}) {
   return parseExplicitTarget(text);
 }
 
+export function dragStep(draft, args) {
+  const [from, to] = args.slice(1, 3).map(token => {
+    if (REF_TOKEN_RE.test(token)) validateActionRef(draft, token, { currentUrl: draft.last_url });
+    const target = normalizeStepTarget(token, null, draft.refs);
+    if (!target) throw new RecordError('拖拽两端都需要可回放的定位，请使用明确的选择器');
+    return target.locators;
+  });
+  return { action: 'drag', locators: from, destination: to };
+}
+
 export function isWriteOperation(op, args = [], found = null) {
   if (ALWAYS_WRITE_OPS.has(op)) return true;
   if (op === 'click' || op === 'dblclick') {
@@ -974,6 +984,9 @@ export function recordRawStep(session, args, {
       current.exposed_refs = {};
       current.active_frames = [];
       current.entry = null;
+      changed = true;
+    } else if (op === 'drag') {
+      pushScopedStep(dragStep(current, args));
       changed = true;
     } else if (op === 'press' && args[1]) {
       if (args.length >= 3) {

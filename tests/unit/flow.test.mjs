@@ -415,3 +415,35 @@ test('generic 同名提示按快照引用定位到指定元素，不误读相邻
     await srv.close();
   }
 }));
+
+test('拖拽保留两端定位，冷启后校验落点，重复目标拒绝拖动', browserTest, () => withTempWorkspace(async root => {
+  const draft = await import('../../skills/autoskill/app/autoskill/browser-draft.mjs');
+  const browser = await chromium.launch({ executablePath, headless: true, args: [...QUIET_CHROME_ARGS] });
+  const html = '<div id="from" draggable="true" ondragstart="event.dataTransfer.setData(\'text/plain\',\'A\')">A</div>'
+    + '<div class="to" ondragover="event.preventDefault()" ondrop="event.preventDefault(); this.textContent=event.dataTransfer.getData(\'text/plain\')">empty</div>';
+  try {
+    const page = await browser.newPage();
+    await page.setContent(html);
+    const args = ['drag', 'css=#from', 'css=.to'];
+    await perform({ page }, { args });
+    assert.equal(await page.locator('.to').textContent(), 'A');
+    draft.recordRawStep('drag-test', args, { root });
+    const recorded = draft.readDraft('drag-test', { root });
+    assert.equal(recorded.write_ops, 1);
+    const [step] = recorded.steps;
+    assert.equal(step.action, 'drag');
+    validate({ start_url: '/', actions: [step] });
+    assert.throws(() => validate({ start_url: '/', actions: [{ ...step, destination: [] }] }), /终点/);
+    await page.close();
+    const fresh = await browser.newPage();
+    await fresh.setContent(html);
+    const driver = await PlaywrightDriver.attached(fresh, { timeout_seconds: 3 });
+    await ui.perform(driver, step, '', [], 3);
+    assert.equal(await fresh.locator('.to').textContent(), 'A');
+    await fresh.setContent(html + '<div class="to">other</div>');
+    await assert.rejects(ui.perform(driver, step, '', [], 2), /target_ambiguous|不唯一/);
+    assert.equal(await fresh.locator('.to').first().textContent(), 'empty');
+  } finally {
+    await browser.close();
+  }
+}));

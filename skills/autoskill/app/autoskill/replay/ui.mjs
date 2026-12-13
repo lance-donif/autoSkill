@@ -605,6 +605,10 @@ export async function perform(driver, step, baseUrl, allowed, timeout, rebase = 
       await settleFocus(driver, step.focus_hint, stepTimeout);
     }
     await driver.press(locator, step.key);
+  } else if (op === 'drag') {
+    const [destination, alt] = await chooseLocator(driver, { locators: step.destination, context: step.context ?? [] }, stepTimeout, true, { forAction: true });
+    fallback ||= alt;
+    await driver.act(locator, op, destination, actionDeadline);
   } else if (op === 'fill' || op === 'type' || op === 'select') {
     await driver.act(locator, op, secrets.resolve(_require_resolved(ir.expand(step.value))), actionDeadline);
   } else if (op === 'upload') {

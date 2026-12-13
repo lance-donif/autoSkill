@@ -214,7 +214,7 @@ export function engineIdentity(engine, browser, root = workspace()) {
   let runtime = {};
   if (browser) {
     if (engine !== 'playwright') throw new Error('旧执行器已下线，请用 Playwright 重新运行');
-    implementations.push('replay/ui.mjs', 'replay/ai-turn.mjs', 'replay/tabs.mjs', 'replay/playwright-driver.mjs', 'in-page-asserter.mjs');
+    implementations.push('replay/ui.mjs', 'replay/drag.mjs', 'replay/ai-turn.mjs', 'replay/tabs.mjs', 'replay/playwright-driver.mjs', 'in-page-asserter.mjs');
     libraries.push('playwright-core');
     runtime = {
       browser: binaryInfo(chrome({ root }), root),
