@@ -153,7 +153,7 @@ describe('Multi-Agent Isolation, Jev Sliding Bigram Disambiguation, Stale-Ref Gu
     const mockPageState = {
       page: {
         url: () => 'https://shop.test/refunds',
-        locator: () => ({ ariaSnapshot: async () => fullSnapshot }),
+        locator: () => ({ waitFor: ({ state }) => assert.equal(state, 'attached'), ariaSnapshot: async () => fullSnapshot }),
       },
     };
     const perfOut = await pageActions.perform(mockPageState, {

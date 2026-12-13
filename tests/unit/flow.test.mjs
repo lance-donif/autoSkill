@@ -313,6 +313,25 @@ test('完整 UI 用例回放两次发送、两次本轮断言，无起点的旧�
   } finally { await new Promise(resolve => server.close(resolve)); }
 }));
 
+test('导航已提交但正文尚未到达时快照等待首个主体', browserTest, async () => {
+  const site = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.write('<!doctype html><html><head><title>Opening</title>');
+    setTimeout(() => res.end('</head><body><button>Late button</button></body></html>'), 700);
+  });
+  await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
+  const browser = await chromium.launch({ executablePath, headless: true, args: [...QUIET_CHROME_ARGS] });
+  try {
+    const page = await browser.newPage();
+    await page.goto(toBrowserLoopbackUrl(`http://127.0.0.1:${site.address().port}/`), { waitUntil: 'commit' });
+    const result = await perform({ page }, { args: ['snapshot'] });
+    assert.match(result.snapshot, /Late button/);
+  } finally {
+    await browser.close();
+    site.close();
+  }
+});
+
 test('默认快照可读取 frameset，指定选择器仍限定在原区域', browserTest, async () => {
   const browser = await chromium.launch({ executablePath, headless: true, args: [...QUIET_CHROME_ARGS] });
   try {

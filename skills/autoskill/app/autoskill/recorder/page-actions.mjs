@@ -121,7 +121,10 @@ async function snapshot(state, args) {
   const contextOpt = option(args, '--context', '-C');
   const offsetOpt = option(args, '--offset');
   const limitOpt = option(args, '--limit');
-  const tree = await locator(state.page, selector).ariaSnapshot({ mode: 'ai', depth: depth ? Number(depth) : undefined });
+  const target = locator(state.page, selector);
+  // Chromium can commit navigation while a blocking script still holds the parser in <head>.
+  if (!rawSelector) await target.waitFor({ state: 'attached', timeout: 5000 });
+  const tree = await target.ariaSnapshot({ mode: 'ai', depth: depth ? Number(depth) : undefined });
   const interactive = args.includes('-i') || args.includes('--interactive');
   const refs = {};
   const fallbackRefs = {};
