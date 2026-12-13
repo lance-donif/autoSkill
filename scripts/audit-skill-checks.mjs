@@ -301,6 +301,7 @@ function buildOptimizationChecks(corpus) {
     ['freeze_concrete_oracles', () => /冻结前.*控件.*输入.*可观察.*预期/.test(skill)
       && /模板.*去重.*不适用.*依据/.test(skill)],
     ['dynamic_entry_inventory', () => /异步.*分页.*去重.*入口/.test(skill)],
+    ['dsh_discrete_controls', () => /枚举.*逐项.*开关.*开.*关/.test(skill)],
     ['partition_oracles', () => /等价类.*代表值/.test(skill) && /边界.*内.*外/.test(skill)],
     ['case_evidence_reconciliation', () => /逐例.*断言.*证据.*回放/.test(skill) && /未测.*阻塞.*缺证.*禁报/.test(skill)],
     ['full_site_function_denominator', () => /完整测试.*子页.*等价类.*边界/.test(skill) && /可达.*不算功能/.test(skill)],

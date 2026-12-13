@@ -4,9 +4,9 @@
 
 - 登录复用：`record start <项目> --as-login`，`check url_contains /home`，`record stop --title 账号登录 --wait`。验证码 `browser captcha auto @eN`，滑块 `--headed` 人工过。
 - 录制：`record start <项目> --plan <编号>` 或 `qa start <项目> --plan <编号>`（免登录加 `--no-login`）。稳定目标 `browser --no-snapshot click testid=details`。
-- `snapshot` 7 种用法：①默认 `snapshot` 自动 B/C（B 小页全返；C 大页返头尾省中间行） ②`--full` 全页不截断 ③`--grep <词> [--context N]` 搜词带上下文
+- `snapshot`：①默认 `snapshot` 自动 B/C（B 全返，C 仅头尾） ②`--full` 全页不截断 ③`--grep <词> [--context N]` 搜词带上下文
   ④`--offset <起点> --limit <数量>` 按行分段 ⑤`-s "<selector>"` 限 CSS 子树 ⑥`--delta` 仅看增量 ⑦`-i|-c|--all|-d <n>` 控粒度与深度。
-- `stale_ref` 防误点：禁跨页或 DOM 替换硬套旧 `@eN`；遇 `stale_ref` 先 `snapshot` 或 `snapshot --grep` 刷新，写操作禁止盲猜替代元素。
+- 跨页或 DOM 替换后禁复用 `@eN`；遇 `stale_ref` 先 `snapshot` 或 `snapshot --grep` 刷新，写操作禁盲猜。
 - 无编号用 `testid=`、`role=button:名称`、`label=`、`placeholder=`、`text=`、`css=`、`xpath=`；隐藏或悬停查 `browser discover`；弹窗先 `browser dialog accept` 或 `dismiss`（DSH 按返回 dialog 处理）。
 
 ## 断言分层
