@@ -300,6 +300,7 @@ function buildOptimizationChecks(corpus) {
     ['noninteractive_page_oracles', () => /无控件.*表格.*图.*空白/.test(skill) && /未登记.*缺口/.test(skill)],
     ['freeze_concrete_oracles', () => /冻结前.*控件.*输入.*可观察.*预期/.test(skill)
       && /模板.*去重.*不适用.*依据/.test(skill)],
+    ['entry_feature_identity', () => /各页.*inventory\.scan.*url.*feature_id/.test(skill) && /不同入口.*禁共用.*feature_id/.test(skill)],
     ['dynamic_entry_inventory', () => /异步.*分页.*去重.*入口/.test(skill)],
     ['dsh_discrete_controls', () => /枚举.*逐项.*开关.*开.*关/.test(skill)],
     ['partition_oracles', () => /等价类.*代表值/.test(skill) && /边界.*内.*外/.test(skill)],

@@ -13,7 +13,7 @@ DSH 只用原生工具，复用会话。无写授权只读，回放也核范围�
 - `autoskill_task({operation:"coverage.status",request_id:"q1",payload:{}})`。新调用换键，查 `request_state` 与 `data`。
 - 超时或缺字段用原键 `autoskill_read({resource:"operation",query:{request_id}})` 查 `data.request_state` 和 `data.data`；完成勿重发，`unknown` 查无副作用后原键同参重试。
 
-### 1. 复用还是补测
+### 1. 复用与补测
 
 读 `open` 回执的 `saved_cases`（非资源），再查 `["snapshot"]`、`coverage.status`。回归先 `regression.prepare`，已有 `active` 直接回放，仅补新增、变更和失败项。
 
@@ -32,7 +32,7 @@ DSH 只用原生工具，复用会话。无写授权只读，回放也核范围�
 - 看 `changes/messages`；大页用 `["snapshot","--grep","关键词"]`、`["snapshot","--offset","100","--limit","50"]` 或 `["snapshot","-s","<CSS>"]` 查， `stale_ref` 重取快照。
 - 弹窗 `["dialog","dismiss"]` 或 `accept`；无编号 `["click","text=名称"]`，悬停或隐藏上传查 `["discover"]`。禁 eval、脚本点击和截图绕行。
 - 拖拽 `["drag","css=#from","css=#to"]`，断言落点内容或顺序变化。
-- 各页调 `inventory.scan` 传实测 `{url,module,visible_controls:[{feature_id,role,label,selector}]}`，`inventory.next` 查漏。未知约束注原因。
+- 各页 `inventory.scan` 传实测 `{url,module,visible_controls:[{feature_id,role,label,selector}]}`，`inventory.next` 查漏。不同入口的独立功能禁共用 `feature_id`。未知约束注原因。
 
 ### 3. 冻结设计
 
@@ -68,7 +68,7 @@ DSH 只用原生工具，复用会话。无写授权只读，回放也核范围�
 ## 非 DSH 终端
 
 [CLI](references/commands.md) 固定 `--session`，先查项目与资产。登录 `record start <项目> --as-login`；业务 `plan write` 后 `record start <项目> --plan <TC-编号>`。
-均 `check` 后 `record stop --title <名> --wait`，禁事后传 `--design`。
+`check` 后 `record stop --title <名> --wait`，禁事后传 `--design`。
 
 ## 按需读取
 
