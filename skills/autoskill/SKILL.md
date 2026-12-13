@@ -48,10 +48,12 @@ DSH 只用原生工具，复用会话。无写授权只读，回放也核范围�
 ### 4. 一例一验一提交
 
 - 每例先用 `["open","<起始网址>","--plan","TC-001"]` 绑定冻结编号，提交同一 case_id。草稿乱用 `["restart"]`。获准全测按新增（唯一 `{{random}}`，截断 `{{random_head:N}}`）→ 查同值/排除/清空 → 编辑 → 状态配置 → 异常/边界/取消删除 → 确认删除。刷新核落库、库存、金额和状态，勿只看 Toast。
-- 提示文案优先 `["assert","contains","text=预期","预期"]`，控件用 `["assert","contains","@eN","预期"]`。对话每轮先 `["wait","ai","arm",".assistant",".done"]`，发后 `["wait","ai","3600"]` 再 `["assert","reply_contains","预期"]`。
+- 整句 `["assert","contains","text=预期","预期"]`，局部 `["assert","contains","@eN","预期"]`。
+- 值 `["assert","value","@eN","abc"]`，跳转 `["assert","url_contains","/done"]`。
+- 对话每轮先 `["wait","ai","arm",".assistant",".done"]`，发后 `["wait","ai","3600"]` 再 `["assert","reply_contains","预期"]`。
 - 断言后即交草稿，禁传 `actions/assertions`：
   `autoskill_task({operation:"case.submit",request_id:"s1",payload:{case_id:"TC-001",feature_id:"F01",scenario_id:"S01",module:"订单",title:"验证订单状态",steps:["1. 重开详情"],expected:["1. 显示已支付"]}})`
-  清单用 `item:1`（填 `n`）沿用原文。不测登录但需登录仍交 `as_login:true`；登录前校验、公开页等无需登录前置的用例加 `no_login:true`。真缺陷留断言加 `"bug":"实际现象"`，禁改松预期。
+  清单 `item:1`（填 `n`）沿用原文。不测登录但需登录交 `as_login:true`；登录前校验及公开页用 `no_login:true`。真缺陷留断言加 `"bug":"实际现象"`，禁改松预期。
 - 核 `[回放]` 与 `published_ids`；空列表勿报通过，按[排障](references/troubleshooting.md)区分待验、复用与失败。
 
 ### 5. 核对并交付

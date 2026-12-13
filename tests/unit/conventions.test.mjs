@@ -100,6 +100,7 @@ describe('Repository conventions & Tear layered architecture', () => {
       change('SKILL.md', /request_id:\s*"[^"]+"/g, 'request_id:"x"');
       change('SKILL.md', '未登记入口计缺口', '');
       change('SKILL.md', '可观察的具体预期', '预期');
+      change('SKILL.md', '"url_contains","/done"', '"url_contains"');
       change('SKILL.md', '分页去重', '分页');
       change('SKILL.md', '代表值', '值');
       change('SKILL.md', '逐例核断言', '核断言');
@@ -119,7 +120,7 @@ describe('Repository conventions & Tear layered architecture', () => {
       assert.equal(verdict.accepted, false);
       assert.deepEqual(new Set(verdict.regressions), new Set([
         'opt:freeze_concrete_oracles', 'opt:noninteractive_page_oracles', 'opt:dynamic_entry_inventory', 'opt:partition_oracles', 'opt:case_evidence_reconciliation',
-        'opt:dsh_task_keys_and_tools', 'opt:dsh_report_bound_to_task',
+        'opt:dsh_assertion_shapes', 'opt:dsh_task_keys_and_tools', 'opt:dsh_report_bound_to_task',
         'opt:cli_plan_example_coverage', 'opt:cli_recording_plan_binding', 'opt:cli_and_replay_assertion_kinds',
         'opt:api_submission_and_workbook', 'opt:workbook_design_example_coverage', 'opt:workbook_header_order',
         'hold:holdout_ui_submission_ir', 'hold:holdout_flow_routes_and_commands', 'hold:holdout_fresh_ai_turn',

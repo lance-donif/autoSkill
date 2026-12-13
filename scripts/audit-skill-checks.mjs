@@ -8,7 +8,7 @@ import { parseCommand } from '../skills/autoskill/app/autoskill/cli-arguments.mj
 import { evaluate, normalizeDesign } from '../skills/autoskill/app/autoskill/coverage.mjs';
 import { validateRoutes } from '../skills/autoskill/app/autoskill/flow.mjs';
 import { turnCommand } from '../skills/autoskill/app/autoskill/recorder/turn.mjs';
-import { CONTRACT_ASSERTION_KINDS, validate as validateReplay } from '../skills/autoskill/app/autoskill/replay/ir.mjs';
+import { ASSERTIONS, CONTRACT_ASSERTION_KINDS, validate as validateReplay } from '../skills/autoskill/app/autoskill/replay/ir.mjs';
 import { CONCLUSION_LABELS, rows as workbookRows } from '../skills/autoskill/app/autoskill/task-workbook-data.mjs';
 import { hasBusinessActions, hasValidAssertions } from '../skills/autoskill/app/autoskill/testing/design-gate.mjs';
 import { HEADERS, numberedLines, validateJsonCases } from '../skills/autoskill/references/test-cases/scripts/validate-test-cases.mjs';
@@ -309,6 +309,14 @@ function buildOptimizationChecks(corpus) {
     ['bind_dsh_before_action', () => /"open","[^"]+","--plan","TC-001"/.test(skill) && /case_id:"TC-001"/.test(skill)],
     ['full_site_business_outcomes', () => /分批.*冻结.*执行/.test(skill) && /实际结果.*焦点.*Esc/.test(skill)],
     ['scoped_design_count', () => /限量[^\n]*scope\.set/.test(skill) && /checklist\.remaining/.test(skill)],
+    ['dsh_assertion_shapes', () => {
+      const examples = [...skill.matchAll(/`(\["assert",[^\n`]+\])`/g)].map(([, code]) => JSON.parse(code));
+      return ['contains', 'value', 'url_contains'].every((kind) => examples.some((args) => args[1] === kind))
+        && examples.every(([, kind, ...args]) => {
+          const [needsTarget, required] = ASSERTIONS[kind];
+          return args.length === Number(needsTarget) + required.length && args.every((arg) => arg.trim());
+        });
+    }],
     ['assert_exact_message', () => /"assert","contains","text=([^"]+)","\1"/.test(skill)],
     ['auth_non_test_vs_no_login', () => /不测登录/.test(skill) && /no_login/.test(skill) && /as_login/.test(skill)],
     ['share_sync_and_concurrency_guards', () => ['export', 'pack', 'import', 'sync'].every((cmd) => replay.includes(cmd))
