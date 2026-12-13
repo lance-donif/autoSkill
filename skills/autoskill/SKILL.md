@@ -15,15 +15,16 @@ DSH 只用原生工具，终端见 CLI。任务内复用会话。无写授权只
 
 ### 1. 复用还是补测
 
-读 `open` 回执的 `saved_cases`（非资源），再查 `["snapshot"]`、`coverage.status`。回归先 `regression.prepare`，已有 `active` 直接回放，仅补测新增、变更和失败项。
+读 `open` 回执的 `saved_cases`（非资源），再查 `["snapshot"]`、`coverage.status`。回归先 `regression.prepare`，已有 `active` 直接回放，仅补新增、变更和失败项。
 
-- `autoskill_task({operation:"run.start",request_id:"r1",payload:{request:{family:"replay",case_ids:["TC-UI-001"]}}})`。填实际 ID，全量省 `case_ids`，看窗口加 `headed:true`。
+- `autoskill_task({operation:"run.start",request_id:"r1",payload:{request:{family:"replay",case_ids:["TC-UI-001"]}}})`。填资产ID，全量省 `case_ids`，显窗加 `headed:true`。
 - 取 `run_id` 调 `autoskill_read({resource:"run",query:{run_id}})`。`Queued/Running` 续查勿重启；终态核失败与阻塞，纯回归转第 5 步。
 
 ### 2. 定范围、登录、盘点
 
 完整测试等异步列表加载，分页去重列全入口与子页功能。分批盘点→等价类选代表值、适用边界测界上及内外→冻结→执行。可达不算功能通过。
-按用户目标归组控件，逐例断言实际结果。禁用焦点、Esc、离页消失代替功能验证。
+按目标分组，逐例断言实际结果。禁用焦点、Esc、离页消失代替功能验证。
+无控件也验表格值、图片替代文本。空白核预期，未登记入口计缺口。
 
 - 限量勿扩项或重复 scope.set。文件先 `scope.set` 传 `{file:"<绝对路径>"}`；返 `document` 按 `next_offset` 用原文件和新 `offset` 读完，再传 `{items:["验证…"]}`。已有清单勿覆盖，沿用 `scope.remaining` 编号。
 - 登录后断言落地页，前置只交一次
@@ -40,7 +41,7 @@ DSH 只用原生工具，终端见 CLI。任务内复用会话。无写授权只
    每例写 `case_id,feature_id,scenario_id,module,title,preconditions,steps,expected`，预期取自需求；排除列 `out_of_scope:[{target,reason}]`。
 2. `autoskill_task({operation:"design.review",request_id:"d1",payload:{freeze:true}})` 须见 `approved:true`、`READY`、`design_version`、`design_hash`。
    `approved:false` 先修 `validation.issues`，缺详情查原键，再看 `coverage.gaps` 的 `gaps.by_priority`；大量缺口用 `coverage.gaps` 传 `feature_ids`/`priority`/`cursor` 分页查。冒烟也须冻结，禁探索代执行或事后补预期。
-3. 新增功能重审冻结，变更重验。压缩后按 `project_id,task_id,phase,design_version,design_hash,frozen_case_ids,failed_cases,write_receipts` 续做，勿重复冻结。
+3. 新增重审冻结，变更重验。压缩后按 `project_id,task_id,phase,design_version,design_hash,frozen_case_ids,failed_cases,write_receipts` 续做，勿重复冻结。
 
 ### 4. 一例一验一提交
 
@@ -57,7 +58,7 @@ DSH 只用原生工具，终端见 CLI。任务内复用会话。无写授权只
 
 按入口逐例核断言、证据和回放，查 `checklist.remaining`。未测、阻塞、缺证或回放失败禁报全过。仅 `complete` 算完成，`incomplete` 披露 `incomplete_reasons`。按 `[交付]` 分报覆盖率、入库、缺陷与待修项。
 
-用本次 `data.report_id` 和 `data.report.task_id` 调 `autoskill_read({resource:"report",query:{report_id,task_id}})`。
+取本次 `data.report_id` 和 `data.report.task_id` 调 `autoskill_read({resource:"report",query:{report_id,task_id}})`。
 仅 `host_files.status` 为 `verified` 时把 `host_files.present_input` 交宿主 `present`，成功后才称已交付 `autoSkill交付/` 下 14 列 Excel、覆盖率报告和 Bug 清单。
 
 ## 非 DSH 终端
