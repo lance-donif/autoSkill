@@ -1,9 +1,16 @@
-# 排障速查
+# 按返回值排障
 
-- **`DESIGN_NOT_FROZEN` / `MISSING_DESIGN_BINDING` / `DESIGN_GATE_FAILED`**：未冻结设计、缺 `case_id`/`--plan` 或缺有效预期。DSH 走 `design.generate` → `design.append` → `design.review(freeze:true)`；CLI 先 `plan write` 再带 `--plan <TC-编号>` 录制。
-- **`COMPLETION_GATE_BLOCKED` / `EXECUTED_CASES_MISSING_ASSERTIONS` / `coverage_incomplete`**：有覆盖缺口或用例缺独立业务断言。先查 `coverage.gaps`（CLI：`plan coverage`/`plan show --strict`）补齐；范围外或无权限项记入 `out_of_scope` 或传 `reason`，禁删范围。
-- **`target_ambiguous` / `target_occluded` / `target_not_actionable`**：定位命中多元素、被浮层遮挡或不可交互。先关遮挡弹窗或 `hover` 展开操作栏，改用唯一 `testid=`/`role=` 或局部 `snapshot -s "<容器>"` 的 `@eN`。
-- **沙箱 / `browser_session_lost` / `about:blank`**：确认启动 `autoskill dashboard` + `AUTOSKILL_BRIDGE=on`，或改用 `browser batch`/`case submit`；本机跑 `autoskill doctor --launch` 诊断。
-- **`needs_login` / 401 / 403**：保持原 `--session` 勿 `record cancel`，先用 `--as-login`（DSH：`as_login:true`）补录唯一登录前置；必要时 `secret set` 并用 `autoskill login <项目> --force` 排查。
-- **`@eN` 失效 / iframe / 超时 / 证书**：页面变化后重跑 `snapshot` 或 `wait`；iframe 内控件必须用最新快照 `@eN` 禁手拼裸选择器；慢页或自签证书用 `project update --page-load 180 --insecure-tls on`；PowerShell 给 `'@e5'` 加单引号。
-- **断言失败 / `[未入库告警]`**：`published_ids` 为空表示冷启回放未过；数据冲突改用 `{{random}}`/`{{timestamp}}`/`{{RAND}}`；真实产品缺陷（算错、未落库、越界未拦截）**严禁改松断言**，保留正确预期并带 `"bug":"实际现象"` 提报。
+## 启动与设计
+
+- `selection_required` 查 `context` 核对绑定，勿猜最近项目。`idempotency_conflict` 查原回执，改参才按新操作换键。
+- `DESIGN_NOT_FROZEN / DESIGN_GATE_FAILED` 查 `coverage.gaps`，补场景和预期后重新评审。`MISSING_PRE_EXECUTION_CASE_BINDING / MISSING_DESIGN_BINDING` 用冻结编号启动或提交，禁在结束时补绑。
+- `UNKNOWN_DESIGN_CASE / DESIGN_VERSION_MISMATCH / DESIGN_HASH_MISMATCH` 对照当前设计，变更项重新执行。
+- `browser_session_lost` 查[桥接](commands.md)和会话。主文档 5xx 或空白页记阻塞。`needs_login` 或 401 查登录前置，403 核对权限。
+- `target_ambiguous` 缩小范围，`target_occluded` 关浮层，`target_not_actionable` 查禁用、悬停和时机。页面变化或进入 iframe 后重新 snapshot 取 `@eN`。PowerShell 写 `'@e5'`。
+
+## 提交与收尾
+
+- 查 `verdict.result`。`redo` 保留草稿，定位错误重断言，路径错误用 `["restart"]`。`needs_fix` 记待修，`bug` 记缺陷，禁改松断言。
+- `reused_login` 沿用前置。`deferred_verify` 或 `pending` 待验，`blocked` 查前置。收尾核对验真结果和 `published_ids`。
+- `unsaved_steps` 先断言并提交，确定丢弃才 restart。`no_business_cases` 仅有登录或零业务用例，先补测。
+- `coverage_incomplete / COMPLETION_GATE_BLOCKED / EXECUTED_CASES_MISSING_ASSERTIONS` 核对范围、独立断言与冷启证据，补测后重建报告，禁靠反复提交绕过。

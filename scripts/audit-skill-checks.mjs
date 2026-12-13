@@ -2,7 +2,14 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { MODEL_TASK_OPERATIONS, READ_RESOURCES } from '../plugin/host-operations.mjs';
 import { bundledSkills } from '../plugin/index.mjs';
+import { parseCommand } from '../skills/autoskill/app/autoskill/cli-arguments.mjs';
+import { evaluate, normalizeDesign } from '../skills/autoskill/app/autoskill/coverage.mjs';
+import { validateRoutes } from '../skills/autoskill/app/autoskill/flow.mjs';
+import { turnCommand } from '../skills/autoskill/app/autoskill/recorder/turn.mjs';
+import { CONTRACT_ASSERTION_KINDS, validate as validateReplay } from '../skills/autoskill/app/autoskill/replay/ir.mjs';
+import { HEADERS, numberedLines, validateJsonCases } from '../skills/autoskill/references/test-cases/scripts/validate-test-cases.mjs';
 import { blindPrompt } from './dsh-harness.mjs';
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -17,6 +24,7 @@ export const SKILL_FILES = Object.freeze([
   'references/state-contract.md',
   'references/troubleshooting.md',
   'references/test-cases/SKILL.md',
+  'references/test-cases/ADAPTATION.md',
   'references/test-cases/references/workbook-rules.md',
 ]);
 
@@ -44,7 +52,8 @@ function loadSkillCorpus(root) {
   }
   const cliOptions = JSON.parse(readFileSync(join(skillDir, 'app/autoskill/cli-options.json'), 'utf8'));
   const validCli = new Set(cliOptions.map((item) => item.name).filter(Boolean));
-  return { skillDir, docs, sizes, totalBytes, validCli };
+  const checkKinds = cliOptions.find((rule) => rule.name === 'check').options.find(([names]) => names.includes('kind'))[1].choices;
+  return { skillDir, docs, sizes, totalBytes, validCli, checkKinds };
 }
 
 function findLongLines(text, maxChars, { skipCodeBlocks = false } = {}) {
@@ -99,6 +108,66 @@ function checkZeroPhantomCli(corpus) {
   return true;
 }
 
+function jsonExamples(text) {
+  return [...text.matchAll(/^\s*```json\s*\n([\s\S]*?)^\s*```\s*$/gm)].map(([, code]) => JSON.parse(code));
+}
+
+function checkDesign(payload) {
+  const design = normalizeDesign(payload, { strictStructure: true });
+  const report = evaluate(design, { outOfScope: [] });
+  if (!report.passed || report.uncovered_scenarios.length || !validateJsonCases(design.cases).ok) return false;
+  return design.cases.every((row) => {
+    const errors = [];
+    const steps = numberedLines(row.steps.join('\n'), '步骤', row.id, errors);
+    const expected = numberedLines(row.expected.join('\n'), '预期', row.id, errors);
+    return !errors.length && row.module !== '未分组' && row.preconditions?.trim()
+      && steps.every((n, i) => n === i + 1)
+      && expected.every((n, i) => steps.includes(n) && (!i || n > expected[i - 1]));
+  });
+}
+
+function planExample(commands) {
+  const body = /^autoskill .*plan write .+<<'EOF'\r?\n([\s\S]+?)^EOF\r?$/m.exec(commands);
+  return JSON.parse(body[1]);
+}
+
+function cliExamples(text) {
+  // Pass single-line examples to the CLI grammar without executing the documented shell code.
+  return [...text.matchAll(/^autoskill ([^\r\n]+)/gm)].map(([, line]) => {
+    const args = line.replace(/\s*<<'EOF'$/, '').match(/"[^"]*"|'[^']*'|\S+/g);
+    return parseCommand(args.map((arg) => arg.replace(/^(['"])(.*)\1$/, '$2')), {});
+  });
+}
+
+function checkRecordingSequence(commands) {
+  const calls = cliExamples(commands);
+  const plan = calls.find((c) => c.command === 'plan' && c.action === 'write');
+  const start = calls.find((c) => c.command === 'record' && c.action === 'start');
+  const action = calls.find((c) => c.command === 'browser' && c.args.length);
+  const stop = calls.find((c) => c.command === 'record' && c.action === 'stop');
+  const check = calls.find((c) => c.command === 'check');
+  return plan?.file === '-' && stop?.wait > 0 && start?.project === plan.project
+    && calls.every((c) => c.session === plan.session) && !start.as_login
+    && planExample(commands).cases.some((row) => row.id === start.plan)
+    && [plan, start, action, check, stop].every((call, i, order) =>
+      call && (!i || calls.indexOf(order[i - 1]) < calls.indexOf(call)));
+}
+
+function checkDshEnvelopes(skill) {
+  const tasks = [...skill.matchAll(/autoskill_task\(\{([^\n`]+)\}\)/g)];
+  const ids = new Set();
+  for (const [, args] of tasks) {
+    const operation = /operation:\s*"([^"]+)"/.exec(args)?.[1];
+    const key = /request_id:\s*"([^"]+)"/.exec(args)?.[1];
+    if (!MODEL_TASK_OPERATIONS.includes(operation) || !key || ids.has(key)) return false;
+    ids.add(key);
+  }
+  const reads = [...skill.matchAll(/autoskill_read\(\{resource:\s*"([^"]+)"/g)];
+  return tasks.length > 0 && tasks.length === skill.match(/autoskill_task\(/g).length
+    && reads.length > 0 && reads.length === skill.match(/autoskill_read\(/g).length
+    && reads.every(([, resource]) => READ_RESOURCES.includes(resource));
+}
+
 function buildOptimizationChecks(corpus) {
   const d = corpus.docs;
   const skill = d['SKILL.md'];
@@ -112,6 +181,39 @@ function buildOptimizationChecks(corpus) {
   const wb = `${d['references/test-cases/SKILL.md']}\n${d['references/test-cases/references/workbook-rules.md']}`;
 
   return [
+    ['dsh_task_keys_and_tools', () => checkDshEnvelopes(skill) && /resource:\s*"operation",\s*query:\s*\{request_id/.test(skill)],
+    ['dsh_document_to_scope', () => /scope\.set[\s\S]*document[\s\S]*next_offset[\s\S]*\boffset\b[\s\S]*items/.test(skill)],
+    ['dsh_inventory_inputs', () => /inventory\.scan[^\n]*visible_controls/.test(skill) && skill.includes('inventory.next')],
+    ['dsh_freeze_confirmed', () => /design\.review[^\n]*freeze:\s*true/.test(skill)
+      && ['approved:true', 'READY', 'design_version', 'design_hash', 'gaps.by_priority'].every((key) => skill.includes(key))],
+    ['dsh_replay_result_lookup', () => /payload:\s*\{request:\s*\{family:\s*"replay"/.test(skill)
+      && skill.includes('case_ids') && /resource:\s*"run",\s*query:\s*\{run_id/.test(skill)],
+    ['dsh_report_bound_to_task', () => skill.includes('data.report_id') && skill.includes('data.report.task_id')
+      && /resource:\s*"report",\s*query:\s*\{report_id,\s*task_id\}/.test(skill)
+      && /host_files\.status[^\n]*verified[^\n]*present_input/.test(skill)],
+    ['report_blockers_and_pending', () => ['unsaved_steps', 'no_business_cases', 'coverage_incomplete', 'deferred_verify', 'reused_login']
+      .every((code) => (skill + trouble).includes(code))],
+    ['cli_plan_example_coverage', () => checkDesign(planExample(commands))],
+    ['cli_recording_plan_binding', () => checkRecordingSequence(commands)],
+    ['cli_and_replay_assertion_kinds', () => {
+      const lists = [...recording.matchAll(/`([a-z_]+(?:\|[a-z_]+)+)`/g)].map(([, list]) => list.split('|'));
+      const checks = jsonExamples(recording).flat().filter((item) => item.check);
+      return checks.length > 0 && checks.every((item) => corpus.checkKinds.includes(item.check))
+        && [corpus.checkKinds, CONTRACT_ASSERTION_KINDS].every((kinds, i) =>
+          lists[i]?.length === kinds.length && kinds.every((kind) => lists[i].includes(kind)));
+    }],
+    ['cli_submit_batch_fields', () => /数组[^\n]*\bplan\b[^\n]*\bupdate\b[^\n]*update_expected/.test(recording)
+      && /数组[^\n]*禁[^\n]*顶层/.test(recording)],
+    ['cli_retest_selection', () => ['--task-id', 'replay_case_ids', 'needs_recording', 'candidate_id'].every((key) => (commands + replay).includes(key))],
+    ['failure_evidence_identity', () => diag.includes('state.scope.attempt_id') && diag.includes('--execution-attempt <execution_attempt_id>')
+      && diag.includes('receipt_sha256') && diag.includes('missing_artifacts')],
+    ['workbook_design_example_coverage', () => {
+      const plans = jsonExamples(d['references/test-cases/SKILL.md']);
+      return plans.length > 0 && plans.every(checkDesign);
+    }],
+    ['workbook_header_order', () => d['references/test-cases/references/workbook-rules.md'].includes(HEADERS.join('|'))],
+    ['plan_count_vs_empty_workbook', () => /--expected-cases[^\n]*正整数/.test(wb)
+      && !d['references/test-cases/SKILL.md'].includes('--expected-cases 0')],
     ['dsh_run_start_replay', () => /run\.start[\s\S]*family\s*:\s*"replay"/.test(skill) && /headed\s*:\s*true/.test(skill)],
     ['dsh_autoskill_read_contract', () => skill.includes('autoskill_read') && skill.includes('operation') && skill.includes('present')],
     ['dsh_case_submit_binding', () => /item\s*:/.test(skill) && skill.includes('published_ids') && !skill.includes('payload:{idempotency_key:')],
@@ -156,6 +258,8 @@ function buildOptimizationChecks(corpus) {
 
 function buildHoldoutChecks(root, corpus) {
   const skill = corpus.docs['SKILL.md'];
+  const flow = corpus.docs['references/flow.md'];
+  const recording = corpus.docs['references/browser-recording.md'];
   const skillDir = join(root, 'skills/autoskill');
   return [
     ['holdout_bundled_skills_load', async () => {
@@ -167,7 +271,7 @@ function buildHoldoutChecks(root, corpus) {
     }],
     ['holdout_dsh_blind_prompt', () => {
       const prompt = blindPrompt();
-      return ['autoskill_read', 'autoskill_task', 'autoskill_browser'].every((tool) => prompt.includes(tool));
+      return ['autoskill_read', 'autoskill_task', 'autoskill_browser'].every((tool) => prompt.includes(tool) && skill.includes(tool));
     }],
     ['holdout_compaction_checkpoint_fields', () => [
       'project_id', 'task_id', 'phase', 'design_version',
@@ -176,6 +280,31 @@ function buildHoldoutChecks(root, corpus) {
     ['holdout_core_qa_safety_invariants', () => [
       'as_login:true', '--as-login', 'captcha', '{{random}}', '"bug"', 'autoSkill交付/',
     ].every((token) => skill.includes(token))],
+    ['holdout_ui_submission_ir', () => {
+      const batches = jsonExamples(recording).filter((items) => items.some((item) => item.actions || item.assertions || item.plan));
+      return batches.length > 0 && batches.flat().every((item) => {
+        validateReplay(item);
+        return item.plan && item.title && item.actions.length && item.assertions.length && !/@e\d+/.test(JSON.stringify(item));
+      });
+    }],
+    ['holdout_flow_routes_and_commands', () => {
+      const routes = jsonExamples(flow).find((item) => item.extensions?.flow).extensions.flow;
+      validateRoutes(routes);
+      const calls = cliExamples(flow);
+      return calls.some((c) => c.command === 'run' && c.mode === 'mixed' && routes.mixed?.length > 1)
+        && calls.some((c) => c.command === 'run' && c.pool && c.parallel > 1 && c.parallel <= 32 && c.async && !c.account)
+        && calls.some((c) => c.command === 'run-status' && c.brief);
+    }],
+    ['holdout_fresh_ai_turn', () => {
+      const steps = jsonExamples(flow).find(Array.isArray);
+      const [arm, wait, assertion] = steps.filter(turnCommand);
+      return arm[2] === 'arm' && arm[3] && arm.length <= 7 && steps[0] === arm
+        && steps.slice(1, steps.indexOf(wait)).some(([action]) => ['click', 'press'].includes(action))
+        && wait[0] === 'wait' && wait.length === 3 && Number(wait[2]) > 0 && Number(wait[2]) <= 86400
+        && assertion[0] === 'assert' && assertion.length === 3 && assertion[2]?.trim()
+        && steps.at(-2) === wait && steps.at(-1) === assertion;
+    }],
+    ['holdout_unknown_write_effects', () => /effects_unknown[^\n]*incomplete[^\n]*(?:停止|禁|勿)[^\n]*重试/.test(corpus.docs['references/diagnosis-knowledge.md'])],
   ];
 }
 

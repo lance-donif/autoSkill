@@ -1,6 +1,8 @@
-# 状态契约与报告恢复
+# 状态与报告恢复
 
-- **9 态生命周期**：任务严格按 `INITIALIZED → DISCOVERING → DESIGNING → REVIEWING → READY → EXECUTING → VERIFYING → AUDITING → COMPLETED` 演进；未冻结进入 `READY` 前内核硬拦截正式业务写操作。
-- **状态投影与真证据**：统一读取 `state`（`lifecycle/phase`、`outcome`、`checks.business|performance|quality`、`evidence`、`report`、`delivery`、`scope/revision`）；无独立断言与冷启回放证据严禁把原始 `Pass` 当通过，分母为 `0` 时覆盖率记为 `null`。
-- **版本时效**：早期失败不被覆盖掩盖；设计、配置或证据变更后旧结果置 `current=false` 并保留 `historical_outcome`，未修改的已验用例保持有效。
-- **只读查询与报告重试**：`autoskill_read`（`context|run|report|operation`）、`GET /api/state-revision`、`coverage.status`、`plan coverage`、`task-report <ID>` 均为无副作用只读查询；报告阶段失败调 `report.retry` 或 `autoskill task-report <ID> --retry` 重试，无需重跑用例。
+设计流程 `INITIALIZED → DISCOVERING → DESIGNING → REVIEWING → READY → EXECUTING → VERIFYING → AUDITING → COMPLETED`。评审未过先补设计。升版按哈希重验变更项，保留历史失败。
+
+- DSH 恢复先 `autoskill_read({resource:"context"})` 核对绑定与回执。运行明细按 `page.next_cursor` 传 `query.cursor` 翻页，单条用 `query.case:"result:<结果ID>"`。`cursor_expired` 从首页重取。
+- `state.lifecycle/phase` 看进度，另查 `outcome`、`checks`、`evidence`、`scope`。`current=false` 仅作历史。缺独立断言或冷启证据不得判通过。分母为零记 `null`。
+- 仅报告生成失败时用 `report.retry`（`{report_id}`）或 `task-report <报告ID> --retry`，勿重跑业务。`ready` 仍须核对实际交付。DSH 文件 `unavailable` 查原因，勿提交旧文件。
+- CLI 从 `plan show` 取 `test_report.report_id`。设交付目录后 `task-report` 也会复制文件。查 `delivery.status`，`conflict` 时保留用户修改，改交空目录或确认合并。

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { cpSync, existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { compareHillClimb, evaluateSkillChecks } from '../../scripts/audit-skill-checks.mjs';
@@ -8,7 +8,7 @@ import * as noFakeWiring from '../../scripts/review_rules/no-fake-wiring.mjs';
 import * as repositoryRule from '../../scripts/review_rules/repository.mjs';
 import * as userFlow from '../../scripts/review_rules/user-flow.mjs';
 import { discoverTests, LAYERS } from '../../scripts/run-tests.mjs';
-import { REPO_ROOT } from '../support/tear-runner.mjs';
+import { REPO_ROOT, withTempWorkspace } from '../support/tear-runner.mjs';
 
 describe('Repository conventions & Tear layered architecture', () => {
   it('maintains exact version parity across package manifests and runtime', () => {
@@ -80,5 +80,43 @@ describe('Repository conventions & Tear layered architecture', () => {
     const equalLeaner = { ...report, total_bytes: report.total_bytes - 120 };
     assert.equal(compareHillClimb(report, equalLeaner).accepted, true);
     assert.equal(compareHillClimb(report, report).accepted, false);
+  });
+
+  it('rejects shorter Skill examples that break real execution and delivery contracts', async () => {
+    await withTempWorkspace(async (root) => {
+      const dir = join(root, 'skills/autoskill');
+      for (const file of ['SKILL.md', 'app/autoskill/cli-options.json', 'references']) {
+        cpSync(join(REPO_ROOT, 'skills/autoskill', file), join(dir, file), { recursive: true });
+      }
+      const baseline = await evaluateSkillChecks({ root });
+      assert.equal(baseline.ok, true);
+      function change(file, pattern, replacement) {
+        const path = join(dir, file);
+        const original = readFileSync(path, 'utf8');
+        const edited = original.replace(pattern, replacement);
+        assert.notEqual(edited, original, file);
+        writeFileSync(path, edited);
+      }
+      change('SKILL.md', /request_id:\s*"[^"]+"/g, 'request_id:"x"');
+      change('SKILL.md', 'data.report.task_id', 'data.task_id');
+      change('references/commands.md', /"kind":\s*"[^"]+"/, '"kind":"query"');
+      change('references/commands.md', /--plan TC-\d+/, '--plan X');
+      change('references/test-cases/SKILL.md', /"covers":\s*\["[^"]+"\]/, '"covers":["?"]');
+      change('references/test-cases/references/workbook-rules.md', '用例标识|用例名称', '用例名称|用例标识');
+      change('references/browser-recording.md', /"check":\s*"[^"]+"/, '"check":"delta"');
+      change('references/browser-recording.md', /("actions":\s*\[[\s\S]*?"target":\s*)"[^"]+"/, '$1"@e1"');
+      change('references/flow.md', /(--parallel \d+) --async/, '$1');
+      change('references/flow.md', /(\s*\["wait","ai","arm".*],)(\s*\["fill".*],)/, '$2$1');
+      const candidate = await evaluateSkillChecks({ root });
+      const verdict = compareHillClimb(baseline, candidate);
+      assert.ok(verdict.bytes_delta < 0);
+      assert.equal(verdict.accepted, false);
+      assert.deepEqual(new Set(verdict.regressions), new Set([
+        'opt:dsh_task_keys_and_tools', 'opt:dsh_report_bound_to_task',
+        'opt:cli_plan_example_coverage', 'opt:cli_recording_plan_binding', 'opt:cli_and_replay_assertion_kinds',
+        'opt:workbook_design_example_coverage', 'opt:workbook_header_order',
+        'hold:holdout_ui_submission_ir', 'hold:holdout_flow_routes_and_commands', 'hold:holdout_fresh_ai_turn',
+      ]));
+    });
   });
 });

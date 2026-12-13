@@ -1,24 +1,31 @@
-# UI 录制与自动化
+# UI 录制与断言
 
-- **前置绑定硬闸门**：正式录制启动须带 `record start <项目> --plan <TC-编号>`（或 `qa start --plan`），结束用 `record stop --title "<名>" --wait` 冷启验真；禁盲录或事后传 `--design`。
-- **探页与交互**：用 `snapshot -i`/`-c -s "#main" -d 4`/`--delta` 及 `discover` 盘点自定义控件、`:hover` 悬停栏与隐藏上传；已知定位加 `--no-snapshot`，动态值用 `{{random}}`/`{{timestamp}}`/`{{RAND}}`。
-- **弹窗、验证码与透传**：`dialog accept|dismiss` 点击前声明；验证码用内置 `browser captcha auto @eN`（禁外部视觉）；支持 `upload`、`tab`、`frame|shadow` 及 `back/forward/drag/scroll/focus`（截图禁 `body/html`）。
-- **定位与 7 阶段回放契约**：支持 `@eN|testid=|label=|placeholder=|role=|text=|css=|xpath=`；回放校验唯一性（`target_ambiguous`）与遮挡（`target_occluded`），写操作单次提交禁自动重发。
-- **CLI `check` 与 10 类声明式断言**：
-  - CLI `check`：`visible|hidden|enabled|disabled|count|min_count|text|contains|not_contains|value|checked|attribute|url|url_contains|title|delta|table_sum_equals|formula_equals`；
-  - 声明式契约：`appears|disappears|changed|transition|persisted|count|delta|response|task_completed|reply_completed`；
-  - 写操作须 `reload` 或查列表核实持久化；真缺陷禁改松断言。
-- **`qa batch`（已 `qa start --plan TC-001`）**：
-  ```json
-  [{"action":"fill","target":"testid=t","value":"测试{{random}}"},{"action":"click","target":"testid=b"},{"check":"contains","target":"h1","expected":"保存成功"}]
-  ```
-- **`case submit --wait` 与安全更新**：`target` 禁写 `@eN`；更新传 `--update <ID>`（改预期须加 `--update-expected`，禁把真 Bug 改绿）：
-  ```json
-  [{"plan":"TC-002","title":"拦截空名称","start_url":"/p","actions":[{"action":"fill","target":"testid=t","value":""},{"action":"click","target":"testid=save"}],"assertions":[{"assertion":"contains","target":"testid=err","expected":"请输入名称"}]}]
-  ```
+## CLI 录制
 
-## 自动登录前置
+- 登录前置全项目复用。`record start <项目> --as-login`，登录后 `check url_contains /home` 验落地页，`record stop --title 账号登录 --wait`。文字验证码用 `browser captcha auto @eN`，滑块用 `--headed` 人工处理。
+- `record start <项目> --plan <编号>` 或 `qa start <项目> --plan <编号>`，免登录加 `--no-login`。用 `browser snapshot -i` 或 `browser snapshot -c -s "#main" -d 4`。已知目标用 `browser --no-snapshot click testid=details`，变化后更新 `@eN`。
+- 无编号用 `testid=`、`role=button:名称`、`label=`、`placeholder=`、`text=`、`css=` 或 `xpath=`。`browser discover` 找隐藏上传、悬停项。CLI 触发确认框前 `browser dialog accept` 或 `dismiss`，DSH 按返回的 dialog 处理。
 
-登录前置可在设计冻结前独立录制（全项目唯一 1 条）：
-- `secret set`（可选）→ `autoskill record start <项目> --as-login` → 输入登录（文字验证码 `autoskill browser captcha auto @eN`，滑块加 `--headed`）；
-- `autoskill check url_contains /home` → `autoskill record stop --title "账号登录" --wait`；跨源传递用 `["auth-transfer","<目标源>"]`。
+## 断言分层
+
+- CLI `check` 只接受以下类型，`browser check` 是勾选动作。
+  `visible|hidden|enabled|disabled|count|min_count|text|contains|not_contains|value|checked|attribute|url|url_contains|title|table_sum_equals|formula_equals`
+- 回放契约用动作的 `expect.kind` 或独立 `assertion`，如 `{"kind":"delta","by":"css","value":".row","delta":1}`。
+  `appears|disappears|changed|transition|persisted|count|delta|response|task_completed|reply_completed`
+- 回放核对定位唯一、可操作、动作前状态、单次执行、动作后状态、业务断言和证据。`target_ambiguous` 或 `target_occluded` 先消歧或移除遮挡。写入后重查持久化，勿因超时重复写。
+
+`qa batch --file -` 输入示例，失败即停，查 `failed_index`。结束用 `qa finish --title <名> --wait`（record 路径用 `record stop`）。
+
+```json
+[{"action":"click","target":"testid=details"},{"check":"text","target":"testid=order-status","expected":"已支付"}]
+```
+
+## 显式提交（仅 CLI）
+
+`case submit <项目> --file - --wait` 禁用临时 `@eN`。单对象可传 `--plan`、`--update`，需求变更才加 `--update-expected`。数组禁用这三个顶层参数，逐项写 `plan`、按需写 `update`、`update_expected`。仅免登录保留 `no_login`。
+
+```json
+[{"plan":"TC-002","no_login":true,"title":"验证空名称拦截","start_url":"/p",
+  "actions":[{"action":"fill","target":"testid=name","value":""},{"action":"click","target":"testid=save"}],
+  "assertions":[{"assertion":"contains","target":"testid=err","expected":"请输入名称"}]}]
+```

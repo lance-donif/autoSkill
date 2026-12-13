@@ -1,27 +1,30 @@
 ---
 name: test-cases
-description: 生成、迁移与校验 14 列功能测试用例及覆盖率附表，支持四级分层、三级场景拆解与结果保护。
+description: 将功能需求拆成可冻结的三级设计，校验 14 列工作簿和覆盖证据。
 user-invocable: false
 ---
 
-# 测试用例规范
+# 功能用例设计
 
-工作簿由 autoSkill 内核报告渲染器离线生成与校验，含 14 列主表及 `覆盖率矩阵`、`未覆盖缺口`、`执行证据` 附表（见 [workbook-rules.md](references/workbook-rules.md)、[ADAPTATION.md](ADAPTATION.md)）。
+CLI `plan write` 传对象。各 `features[]` 含非空 `scenarios[]`，功能和场景 ID 各自全局唯一。`cases[]` 用 `scenario` 引用场景，或用 `covers` 数组关联同一流程（建议最多 8 项，明细入 M 列）。独立目标分开。`--expected-cases` 须为与用例数相等的正整数。
 
-## 层级与字段
+按 `kind` 选场景 `type`，每个场景都要有用例。
 
-- **编号**：四级分组（域→模块→子模块→功能项）+明细。`A` 为 `FT-<拼音>-<至少三位序号>`（`001` 起唯一，兼容 `TC-*` 追踪）；`B` 用 `-` 拼分组路径（去章节号，不加目标）；`C` 等于末级原名。
-- **D–G 与保护**：`D` 以“验证……”写目标；`E` 列必要前置；`F` 用 `1. ` 换行，按钮 `【原文】`（禁被动等待）；`G` 对应步骤号写可观察判据（可跳号，禁只写“正常”）。缺口标 `【待确认：…】` 入 `M`；迁移按标识保留结果、颜色与截图。
-
-## 三级拆分与多对多覆盖（`plan write`：`features → scenarios → cases`，支持 `covers`）
-
-- `input`→`正常,无效,边界(有rules)` | `enum`→每项 `options` 各 1 条 `选项` | `toggle`→`开启,关闭` | `action`→`成功,失败` | `flow`→`正常,异常` | `display`→`正常` | `api`→`正常,异常` | `permission`→`正常,无权限`（无入口或范围外项入 `out_of_scope`，阻塞传 `--expected-cases 0`）。
-- 端到端闭环用例可用 `covers:["F1-S1","F2-S1"]`（最多 8 项）一次覆盖多场景，保持 `C` 列等于末级原名，多场景明细在 `M` 列备注留痕。
+- `input` 正常、无效，有 `rules` 再测边界。`enum` 对 `options` 逐项建“选项”，填 `option`。
+- `toggle` 开启、关闭。`action` 成功、失败。`flow` 和 `api` 正常、异常。`display` 正常。`permission` 正常、无权限。
 
 ```json
-{"features":[{"id":"F1","module":"域-模块","name":"项","kind":"action","scenarios":[{"id":"F1-S1","name":"正常","type":"正常"},{"id":"F1-S2","name":"异常","type":"异常"}]}],"cases":[{"id":"FT-MOD-001","module":"域-模块","title":"验证…","preconditions":"已登录","covers":["F1-S1"],"steps":["1. …"],"expected":["1. …"]}],"out_of_scope":[]}
+{
+  "features":[{"id":"F1","name":"保存名称","module":"资料","kind":"action","scenarios":[
+    {"id":"S1","type":"成功","name":"名称有效"},
+    {"id":"S2","type":"失败","name":"名称为空"}]}],
+  "cases":[
+    {"id":"TC-001","scenario":"S1","title":"验证新名称持久化","preconditions":"可编辑资料",
+     "steps":["1. 填新名称并点击【保存】","2. 重开资料"],"expected":["2. 显示新名称"]},
+    {"id":"TC-002","covers":["S2"],"title":"验证空名称拦截","preconditions":"已有名称",
+     "steps":["1. 清空名称并点击【保存】"],"expected":["1. 提示请输入名称"]}],
+  "out_of_scope":[]
+}
 ```
 
-## 校验
-
-`node <本目录>/scripts/validate-test-cases.mjs <表.xlsx> --expected-items <项> --expected-cases <例>`
+用业务语言写步骤和可观察预期。禁未分组、TBD、裸自动化指令、仅等待或只写“正常”。缺口留在覆盖报告，范围外列 `{target,reason}`。交付前核对[工作簿规则](references/workbook-rules.md)，[来源](ADAPTATION.md)仅溯源时读。

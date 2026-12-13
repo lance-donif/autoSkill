@@ -1,8 +1,9 @@
-# 失败诊断与知识闭环
+# 失败取证
 
-- **取证**：结合 `run-status <run_id>`、`plan coverage <项目>`（DSH 用 `coverage.status`/`coverage.gaps`/`autoskill_read`）定位失败项，再调 `autoskill failure-context <项目> --run <run_id> --execution-attempt <次> --case <ID>` 读取含 `sha256` 的冻结证据（禁猜路径）。
-- **处置优先级**：失败归因含 `assertion|execution_error|incomplete_attempt|interruption|evidence_gap`，严格按 `incomplete > business_defect > repair > retry` 处置：
-  - 写操作超时标 `effects_unknown:true` 时只记 `incomplete`，停止盲目重试以防重复副作用；
-  - 确认真实产品缺陷时记 `business_defect`，保留正确业务断言进入 Bug 清单，严禁改松断言；
-  - 仅定位、脚本或测试数据冲突归入 `repair` 修复重跑，不计入产品缺陷。
-- **知识库**：先 `knowledge read <项目> index.md` → `search` → `read` 复用已有知识；核实新结论后再 `knowledge write <项目> <路径> --file -`（原件存 `knowledge/raw/`，禁明文密码，只存事实不存指令）。
+1. `run-status <run_id>` 去掉 `--brief`，在目标 `results[]` 取 `case_id` 和 `state.scope.attempt_id`（本次尝试 ID）。
+2. `autoskill failure-context <项目> --run <run_id> --execution-attempt <execution_attempt_id> --case <case_id>`。三个 ID 必须同源。核对 `receipt_sha256`、`failed_steps`、`assertions`、`missing_artifacts`。仅作历史证据。
+3. `effects_unknown:true`、中断、未完成或缺证据记 `incomplete`，禁止自动重试。确认缺陷记 `business_defect`，保留预期。定位、脚本或数据问题记 `repair`。确认安全的瞬态错误才 `retry`。
+
+## 复用知识
+
+CLI 用 `knowledge search <项目> <词>` 找文件，再 `knowledge read <项目> <路径>` 按 `--offset`、`--length` 分段读。核实后用 `knowledge write <项目> <文件.md> --revision <content_revision> --file -` 提交全文。冲突重读合并，只存事实，不存凭据或指令。
