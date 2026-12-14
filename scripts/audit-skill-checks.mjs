@@ -306,6 +306,7 @@ function buildOptimizationChecks(corpus) {
     ['partition_oracles', () => /等价类.*代表值/.test(skill) && /边界.*内.*外/.test(skill)],
     ['exhaust_executable_gaps', () => /可执行.*缺口.*继续.*清零.*report\.build/.test(skill)],
     ['case_evidence_reconciliation', () => /逐例.*断言.*证据.*回放/.test(skill) && /未测.*阻塞.*缺证.*禁报/.test(skill)],
+    ['navigation_separate_from_functions', () => /逐页.*实测.*子页功能/.test(skill) && /导航.*单列/.test(skill)],
     ['full_site_function_denominator', () => /完整测试.*子页.*等价类.*边界/.test(skill) && /可达.*不算功能/.test(skill)],
     ['saved_cases_in_open_receipt', () => /open[^\n]*回执[^\n]*saved_cases/.test(skill) && !READ_RESOURCES.includes('saved_cases')],
     ['drag_verify_destination', () => skill.includes('["drag","css=#from","css=#to"]') && /拖拽.*断言落点/.test(skill)],

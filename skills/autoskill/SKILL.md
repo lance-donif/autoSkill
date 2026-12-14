@@ -22,7 +22,7 @@ DSH 只用原生工具，复用会话。无写授权只读，回放也核范围�
 
 ### 2. 定范围、登录、盘点
 
-完整测试等异步列表加载，分页去重列全入口与子页功能。分批盘点→等价类选代表值、适用边界测界上及内外→冻结→执行。枚举逐项测，开关测开和关。可达不算功能通过。
+完整测试等异步列表加载，分页去重列全入口。逐页实测子页功能，导航单列，可达不算功能通过。分批盘点→等价类选代表值、适用边界测界上及内外→冻结→执行。枚举逐项测，开关测开和关。
 逐例断言实际结果，禁用焦点、Esc、离页消失代替功能验证。
 无控件也验表格值、图片替代文本。空白核预期，未登记入口计缺口。
 
@@ -45,9 +45,9 @@ DSH 只用原生工具，复用会话。无写授权只读，回放也核范围�
    `approved:false` 查原键修 `validation.issues`。`coverage.gaps` 看 `gaps.by_priority`，传 `feature_ids`/`priority`/`cursor` 分页查。冒烟也须冻结，禁探索代执行或事后补预期。
 3. 新增重审冻结，变更重验。压缩后按 `project_id,task_id,phase,design_version,design_hash,frozen_case_ids,failed_cases,write_receipts` 续做，勿重复冻结。
 
-### 4. 一例一验一提交
+### 4. 执行
 
-- 每例先用 `["open","<起始网址>","--plan","TC-001"]` 绑定冻结编号，提交同一 case_id。草稿乱用 `["restart"]`。获准全测按新增（唯一 `{{random}}`，截断 `{{random_head:N}}`）→ 查同值/排除/清空 → 编辑 → 状态配置 → 异常/边界/取消删除 → 确认删除。刷新核落库、库存、金额和状态，勿只看 Toast。
+- 每例先 `["open","<起始网址>","--plan","TC-001"]` 绑定冻结编号，同号提交。草稿乱用 `["restart"]`。获准全测按新增（唯一 `{{random}}`，截断 `{{random_head:N}}`）→ 查同值/排除/清空 → 编辑 → 状态配置 → 异常/边界/取消删除 → 确认删除。刷新核落库、库存、金额和状态，勿只看 Toast。
 - 整句 `["assert","contains","text=预期","预期"]`，局部 `["assert","contains","@eN","预期"]`。
 - 值 `["assert","value","@eN","abc"]`，跳转 `["assert","url_contains","/done"]`。
 - 对话每轮先 `["wait","ai","arm",".assistant",".done"]`，发后 `["wait","ai","3600"]` 再 `["assert","reply_contains","预期"]`。
@@ -67,8 +67,8 @@ DSH 只用原生工具，复用会话。无写授权只读，回放也核范围�
 
 ## 非 DSH 终端
 
-[CLI](references/commands.md) 固定 `--session`，先查项目与资产。登录 `record start <项目> --as-login`；业务 `plan write` 后 `record start <项目> --plan <TC-编号>`。
-`check` 后 `record stop --title <名> --wait`，禁事后传 `--design`。
+[CLI](references/commands.md) 固定 `--session`，查项目与资产。登录 `record start <项目> --as-login`；业务 `plan write` 后 `record start <项目> --plan <TC-编号>`。
+`check` 后 `record stop --title <名> --wait`，禁传 `--design`。
 
 ## 按需读取
 
