@@ -205,6 +205,7 @@ function buildOptimizationChecks(corpus) {
     ['dsh_report_bound_to_task', () => skill.includes('data.report_id') && skill.includes('data.report.task_id')
       && /resource:\s*"report",\s*query:\s*\{report_id,\s*task_id\}/.test(skill)
       && /host_files\.status[^\n]*verified[^\n]*present_input/.test(skill)],
+    ['pending_retry_order', () => /report\.build.*先验暂存.*无暂存.*重试.*受阻.*未发布.*禁.*update/.test(trouble)],
     ['report_blockers_and_pending', () => ['unsaved_steps', 'no_business_cases', 'coverage_incomplete', 'deferred_verify', 'reused_login']
       .every((code) => (skill + trouble).includes(code))],
     ['cli_plan_example_coverage', () => checkDesign(planExample(commands))],
