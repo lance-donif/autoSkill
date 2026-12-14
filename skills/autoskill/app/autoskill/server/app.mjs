@@ -4838,10 +4838,25 @@ function registerDeletionRoutes(app) {
         ...(zeroStatus ? { step_status: zeroStatus } : {}),
       };
     }
-    // Ask once for CRUD/scope gaps; keep blocking while untested page controls remain unless reason is given.
-    if (isDshHost && body.verify !== false && !coverageReason && (pagesBefore.length || ((gapsBefore.length || scopeOpen) && !_crudBounced.has(bounceKey)))) {
+    // Check same-origin links on active browser page against covered case routes
+    let untestedLinks = [];
+    if (isDshHost && body.verify !== false && !coverageReason && draftSession && agent.controllerPid(draftSession) !== null) {
+      try {
+        const evalRes = await agent.run(draftSession, ['eval', '--stdin'], {
+          stdin: `(() => { const o = location.origin; return Array.from(document.querySelectorAll('a[href]')).map(a => { try { const u = new URL(a.getAttribute('href'), location.href); return u.origin === o && !u.hash ? u.pathname : null; } catch { return null; } }).filter(Boolean); })()`,
+        });
+        const links = Array.isArray(evalRes?.result) ? [...new Set(evalRes.result)] : [];
+        if (links.length > 5) {
+          const coveredRoutes = new Set((store.listCases(projectId) || []).map((c) => String(c.route || c.start_route || '').split('?')[0]).filter(Boolean));
+          untestedLinks = links.filter((p) => !coveredRoutes.has(p));
+        }
+      } catch { /* ignore eval errors */ }
+    }
+    // Ask once for CRUD/scope gaps; keep blocking while untested page controls or links remain unless reason is given.
+    if (isDshHost && body.verify !== false && !coverageReason && (pagesBefore.length || untestedLinks.length || ((gapsBefore.length || scopeOpen) && !_crudBounced.has(bounceKey)))) {
       if (gapsBefore.length || scopeOpen) _crudBounced.add(bounceKey);
       const gapText = [
+        ...(untestedLinks.length ? [`当前目录页还有 ${untestedLinks.length} 个未测同源入口（如：${untestedLinks.slice(0, 10).join('、')}）`] : []),
         ...(scopeOpen ? [`清单还有 ${scopeOpen} 条没测：${scopeBefore.remaining.map(scopeLine).join('；')}${scopeOpen > scopeBefore.remaining.length ? ' 等' : ''}`] : []),
         ...gapsBefore.map((row) => `${row.module} 未测 ${row.missing.join('、')}`),
         ...(pagesBefore.length ? [`页面上没用过的功能（状态切换、各项配置都算）：${pageGapText(pagesBefore)}`] : []),
