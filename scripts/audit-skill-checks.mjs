@@ -9,7 +9,7 @@ import { evaluate, normalizeDesign } from '../skills/autoskill/app/autoskill/cov
 import { validateRoutes } from '../skills/autoskill/app/autoskill/flow.mjs';
 import { turnCommand } from '../skills/autoskill/app/autoskill/recorder/turn.mjs';
 import { ASSERTIONS, CONTRACT_ASSERTION_KINDS, validate as validateReplay } from '../skills/autoskill/app/autoskill/replay/ir.mjs';
-import { CONCLUSION_LABELS, rows as workbookRows } from '../skills/autoskill/app/autoskill/task-workbook-data.mjs';
+import { CONCLUSION_LABELS, isRawAutomationStep, rows as workbookRows } from '../skills/autoskill/app/autoskill/task-workbook-data.mjs';
 import { hasBusinessActions, hasValidAssertions } from '../skills/autoskill/app/autoskill/testing/design-gate.mjs';
 import { HEADERS, numberedLines, validateJsonCases } from '../skills/autoskill/references/test-cases/scripts/validate-test-cases.mjs';
 import { blindPrompt } from './dsh-harness.mjs';
@@ -231,6 +231,11 @@ function buildOptimizationChecks(corpus) {
     }],
     ['failure_evidence_identity', () => diag.includes('state.scope.attempt_id') && diag.includes('--execution-attempt <execution_attempt_id>')
       && diag.includes('receipt_sha256') && diag.includes('missing_artifacts')],
+    ['dsh_workbook_steps', () => {
+      const steps = [...skill.matchAll(/steps:(\[[^\n]*?\]),expected:/g)].flatMap(([, value]) => JSON.parse(value));
+      return /步骤.*控件名.*禁.*css=.*xpath=/.test(skill)
+        && steps.length >= 2 && !steps.some(isRawAutomationStep);
+    }],
     ['workbook_design_example_coverage', () => {
       const plans = jsonExamples(d['references/test-cases/SKILL.md']);
       return plans.length > 0 && plans.every(checkDesign);
