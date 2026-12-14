@@ -30,9 +30,9 @@ DSH 只用原生工具，复用会话。无写授权只读，回放也核范围�
 无控件也验表格值、图片替代文本。空白核预期，未登记入口计缺口。
 
 - 限量勿扩项或重复 scope.set。文件先 `scope.set` 传 `{file:"<绝对路径>"}`；返 `document` 按 `next_offset` 用原文件与 `offset` 读完，再传 `{items:["验证…"]}`。勿覆盖已有清单，沿用 `scope.remaining` 编号。
-- 登录后断言落地页，前置只交一次
+- 登录验落地页，前置交一次
   `autoskill_task({operation:"case.submit",request_id:"l1",payload:{as_login:true,title:"账号登录",steps:["1. 登录"],expected:["1. 进入首页"]}})`。验证码 `["captcha","auto","@eN"]`，@eN 指输入框，勿指图片，禁外部视觉。
-- 看 `changes/messages`；大页用 `["snapshot","--grep","关键词"]`、`["snapshot","--offset","100","--limit","50"]` 或 `["snapshot","-s","<CSS>"]` 查，`stale_ref` 重取快照。
+- 看 `changes/messages`。已知目标 `["snapshot","--grep","词"]`，勿重复翻页。分页 `["snapshot","--offset","50","--limit","50"]` 或 `["snapshot","-s","<CSS>"]`。`stale_ref` 刷新快照。
 - 弹窗 `["dialog","dismiss"]` 或 `accept`；无编号 `["click","text=名称"]`，悬停或隐藏上传查 `["discover"]`。禁 eval、脚本点击和截图绕行。
 - 拖拽 `["drag","css=#from","css=#to"]`（或 `@eN`），断言落点变化。
 - 各页 `inventory.scan` 传 `{url,module,visible_controls:[{feature_id,role,label,selector}]}`，`inventory.next` 查漏。不同入口功能禁共用 `feature_id`。未知约束注原因。
@@ -50,7 +50,7 @@ DSH 只用原生工具，复用会话。无写授权只读，回放也核范围�
 
 ### 4. 执行
 
-- 每例先 `["open","<起始网址>","--plan","TC-001"]` 绑定冻结号，同号提交。草稿乱用 `["restart"]`。获准全测按新增（唯一 `{{random}}`，截断 `{{random_head:N}}`）→ 查同值/排除/清空 → 编辑 → 状态配置 → 异常/边界/取消删除 → 确认删除。刷新核落库、库存、金额和状态，勿只看 Toast。
+- 每例 `["open","<起始网址>","--plan","TC-001"]` 绑定冻结号，同号提交。草稿乱用 `["restart"]`。获准全测按新增（唯一 `{{random}}`，截断 `{{random_head:N}}`）→ 查同值/排除/清空 → 编辑 → 状态配置 → 异常/边界/取消删除 → 确认删除。刷新核落库、库存、金额和状态，勿只看 Toast。
 - 整句 `["assert","contains","text=预期","预期"]`，局部 `["assert","contains","@eN","预期"]`。
 - 值 `["assert","value","@eN","abc"]`，跳转 `["assert","url_contains","/done"]`。
 - 对话每轮先 `["wait","ai","arm",".assistant",".done"]`，发后 `["wait","ai","3600"]` 再 `["assert","reply_contains","预期"]`。
@@ -61,7 +61,7 @@ DSH 只用原生工具，复用会话。无写授权只读，回放也核范围�
 
 ### 5. 交付
 
-查 `coverage.status`、`coverage.gaps`。有可执行缺口继续分批补测，清零后按第 1 步回归再调 `report.build`。`coverage_incomplete` 仅无法测时传 `{reason:"原因"}`。
+查 `coverage.status`、`coverage.gaps`。有可执行缺口继续分批补测，清零后按第 1 步回归再调 `report.build`。`coverage_incomplete` 无法测才传 `{reason:"原因"}`。
 
 按入口逐例核断言、证据和回放，查 `checklist.remaining`。未测、阻塞、缺证或回放失败禁报全过。仅 `complete` 算完成，`incomplete` 披露 `incomplete_reasons`。按 `[交付]` 分报覆盖率、入库、缺陷与待修项。
 

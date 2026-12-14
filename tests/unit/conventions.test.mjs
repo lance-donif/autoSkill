@@ -103,6 +103,7 @@ describe('Repository conventions & Tear layered architecture', () => {
       change('SKILL.md', '"url_contains","/done"', '"url_contains"');
       change('SKILL.md', '分页去重', '分页');
       change('SKILL.md', '代表值', '值');
+      change('SKILL.md', '勿重复翻页', '重复翻页');
       change('SKILL.md', '导航单列', '导航');
       change('SKILL.md', '清零后', '随后');
       change('SKILL.md', '禁共用', '共用');
@@ -123,7 +124,7 @@ describe('Repository conventions & Tear layered architecture', () => {
       assert.ok(verdict.bytes_delta < 0);
       assert.equal(verdict.accepted, false);
       assert.deepEqual(new Set(verdict.regressions), new Set([
-        'opt:freeze_concrete_oracles', 'opt:noninteractive_page_oracles', 'opt:dynamic_entry_inventory', 'opt:entry_feature_identity', 'opt:navigation_separate_from_functions', 'opt:dsh_discrete_controls', 'opt:partition_oracles', 'opt:exhaust_executable_gaps', 'opt:case_evidence_reconciliation',
+        'opt:freeze_concrete_oracles', 'opt:noninteractive_page_oracles', 'opt:dynamic_entry_inventory', 'opt:entry_feature_identity', 'opt:known_target_snapshot', 'opt:navigation_separate_from_functions', 'opt:dsh_discrete_controls', 'opt:partition_oracles', 'opt:exhaust_executable_gaps', 'opt:case_evidence_reconciliation',
         'opt:dsh_assertion_shapes', 'opt:dsh_task_keys_and_tools', 'opt:dsh_report_bound_to_task',
         'opt:cli_plan_example_coverage', 'opt:cli_recording_plan_binding', 'opt:cli_and_replay_assertion_kinds',
         'opt:api_submission_and_workbook', 'opt:workbook_design_example_coverage', 'opt:workbook_header_order',

@@ -330,6 +330,7 @@ function buildOptimizationChecks(corpus) {
       && /sleep|wait\s+<ms>/i.test(recording + flow)],
     ['report_id_distinction_and_case_skill_note', () => /FT-/.test(wb) && /TC-/.test(wb + commands)
       && /report_id/.test(state + skill) && /task_id/.test(state + skill) && /AUTOSKILL_CASE_SKILL/.test(state)],
+    ['known_target_snapshot', () => /已知目标.*--grep.*勿重复翻页/.test(skill)],
     ['snapshot_ondemand_bc_modes', () => ['--grep', '--offset', '--limit', '-s'].every((flag) => skill.includes(flag))
       && ['--full', '--grep', '--context', '--offset', '--limit', '-s', '--delta'].every((flag) => recording.includes(flag))],
     ['stale_ref_refresh_and_no_blind_write', () => skill.includes('stale_ref') && recording.includes('stale_ref')
