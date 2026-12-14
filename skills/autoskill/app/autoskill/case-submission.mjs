@@ -1506,6 +1506,7 @@ async function verifyAndPublish(projectId, task, entries, planFolders, preflight
 }
 
 async function submitKernel(projectId, items, {
+  apiRequest = null,
   isBatch = false, planCase = null, updateCaseId = null, updateExpected = false,
   headed = null, waitSeconds = null, allowInProcessFallback = false, deferVerify = false,
   idempotencyKey = null, idempotency_key: snakeIdempotencyKey = null,
@@ -1538,7 +1539,7 @@ async function submitKernel(projectId, items, {
       : entry
   );
   const inputPayloadHash = rawSubId
-    ? createHash('sha256').update(stableJson(items.map(stripEnvelope))).digest('hex')
+    ? createHash('sha256').update(stableJson((apiRequest && !isBatch ? [apiRequest] : items).map(stripEnvelope))).digest('hex')
     : null;
   let supersededExisting = false;
   if (idempotentCandidateId) {

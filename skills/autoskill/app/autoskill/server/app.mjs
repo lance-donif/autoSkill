@@ -4193,6 +4193,7 @@ function registerDeletionRoutes(app) {
       throw new Error('case.submit 需要提供 case 对象或 cases 数组');
     }
 
+    let apiRequest;
     const mergeEnvelopeFields = (item) => {
       if (!isRecord(item)) return item;
       const inherited = {};
@@ -4203,6 +4204,8 @@ function registerDeletionRoutes(app) {
       for (const linkKey of ['feature_id', 'scenario_id', 'covers', 'boundary_ids', 'equivalence_ids', 'requirement_ids']) {
         if (body[linkKey] !== undefined && item[linkKey] === undefined) inherited[linkKey] = body[linkKey];
       }
+      // Hash the caller's API request before enriching it with frozen design defaults.
+      if (item.kind === 'api') apiRequest = { ...item, ...inherited };
       if (!body.as_login && !item.as_login) {
         const entry = resolveFrozenDesignEntry(item.case_id ?? item.plan ?? body.case_id ?? body.plan ?? fallbackDraftForPid?.design_id ?? '');
         if (entry) {
@@ -4517,6 +4520,7 @@ function registerDeletionRoutes(app) {
     try {
       receipt = await caseSubmission.submit(projectId, payload, {
         planCase: topPlanCase,
+        apiRequest,
         updateCaseId: body.update ?? null,
         updateExpected: Boolean(body.update_expected),
         headed: body.headed ?? null,

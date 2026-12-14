@@ -1078,6 +1078,11 @@ describe('Layer 2 Tear PBT — 16-Class AI Parameter Mutations, IPO/IPOG-t Cover
           }),
         );
         assert.equal(directFirst.status, 'published');
+        await assert.rejects(
+          paths.withWorkspace(root, () => caseSubmission.submit(projectId,
+            { ...submitPayload, preconditions: '显式修改前置条件' }, { idempotencyKey: reqId, root })),
+          { code: 'idempotency_conflict' },
+        );
 
         const casesCountAfterFirst = paths.withWorkspace(
           root,
