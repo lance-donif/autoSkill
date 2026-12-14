@@ -208,10 +208,12 @@ const INSPECT_ACTIONABILITY_FN = (el, actionOp) => {
   const hitHost = (!elDirectlyVisible && labelEl) ? labelEl : el;
   const hostStyle = win.getComputedStyle(hitHost);
   const rect = hitHost.getBoundingClientRect();
+  const clientRects = Array.from(hitHost.getClientRects?.() || []).filter((r) => r.width > 0 && r.height > 0);
+  const sampleRect = clientRects.length > 1 ? clientRects[0] : rect;
   const vw = win.innerWidth || doc.documentElement?.clientWidth || 0;
   const vh = win.innerHeight || doc.documentElement?.clientHeight || 0;
-  const cx = rect.left + rect.width / 2;
-  const cy = rect.top + rect.height / 2;
+  const cx = sampleRect.left + sampleRect.width / 2;
+  const cy = sampleRect.top + sampleRect.height / 2;
   const canHover = rect.width > 0 && rect.height > 0 && hostStyle.display !== 'none'
     && (vw <= 0 || vh <= 0 || (cx >= 0 && cy >= 0 && cx < vw && cy < vh));
   if (
@@ -589,7 +591,15 @@ export class PlaywrightDriver {
 
   async goto(url) {
     this._frameStack = [];
-    await this.page.goto(toBrowserLoopbackUrl(url), { waitUntil: 'domcontentloaded', timeout: this.loadMs });
+    try {
+      await this.page.goto(toBrowserLoopbackUrl(url), { waitUntil: 'domcontentloaded', timeout: this.loadMs });
+    } catch (err) {
+      if (String(err?.message || '').includes('ERR_ABORTED')) {
+        await this.page.waitForLoadState('domcontentloaded', { timeout: Math.min(this.loadMs, 5000) }).catch(() => undefined);
+        if (this.page.url() && this.page.url() !== 'about:blank') return;
+      }
+      throw err;
+    }
   }
 
   async reload() {
@@ -1003,6 +1013,10 @@ export class PlaywrightDriver {
       await node[op]({ timeout });
     } catch (actErr) {
       const errMsg = String(actErr?.message ?? '').toLowerCase();
+      if (errMsg.includes('waiting for scheduled navigations to finish')) {
+        await this.page?.waitForLoadState?.('domcontentloaded', { timeout: 5000 }).catch(() => undefined);
+        return;
+      }
       if (errMsg.includes('intercepts pointer events') || errMsg.includes('subtree intercepts')) {
         throw new StepError(TARGET_OCCLUDED, '目标被遮挡（target_occluded）：指针事件被上层遮罩或弹窗拦截');
       }

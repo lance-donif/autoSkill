@@ -881,15 +881,61 @@ export function handleDesignReview(projectId, body, session, hostSessionId = '',
       ? persisted.cases
       : existingCases;
 
+  const normFid = (v) => designEngine.normalizeFeatureId(String(v ?? '').trim());
+  const designedFeatureIds = new Set(
+    [
+      ...(Array.isArray(body?.features) ? body.features : []),
+      ...(Array.isArray(persisted.features) ? persisted.features : []),
+      ...scenarios,
+      ...casesForValidation,
+    ]
+      .map((item) => normFid(item?.feature_id ?? item?.id ?? item?.extensions?.design_binding?.feature_id))
+      .filter(Boolean),
+  );
+  const functionalInvFeatures = inventory.features.filter(
+    (f) => String(f.category || f.kind || '').toLowerCase() !== 'link',
+  );
+  const isRollingMicroBatch =
+    designedFeatureIds.size > 0
+    && body?.full_site_gate !== true
+    && functionalInvFeatures.length > designedFeatureIds.size
+    && functionalInvFeatures.some((f) => designedFeatureIds.has(normFid(f.feature_id)));
+  const scopedControls = isRollingMicroBatch
+    ? inventory.controls.filter((c) => designedFeatureIds.has(normFid(c.feature_id)))
+    : inventory.controls;
+  const scopedInventory = isRollingMicroBatch
+    ? {
+        ...inventory,
+        features: inventory.features.filter((f) => designedFeatureIds.has(normFid(f.feature_id))),
+        controls: scopedControls,
+      }
+    : inventory;
+
   const validation = designEngine.validateDesign(scenarios, {
-    inventory,
-    controls: inventory.controls,
+    inventory: scopedInventory,
+    controls: scopedControls,
     cases: casesForValidation,
   });
   const coverage = buildProjectCoverage(projectId, { session, hostSessionId });
+  const gateCoverage = isRollingMicroBatch
+    ? coverageEngine.evaluateCoverageEngine({
+        inventory: scopedInventory,
+        design: {
+          features: Array.isArray(body?.features) && body.features.length ? body.features : persisted.features,
+          scenarios,
+          cases: casesForValidation,
+          out_of_scope: persisted.out_of_scope,
+        },
+        cases: casesForValidation,
+        executions: [],
+      })
+    : coverage;
+  const effectiveGateView = isRollingMicroBatch
+    ? { ...coverage, design_gate: gateCoverage.gates?.design ?? coverage.design_gate }
+    : coverage;
   const validationPassed = (validation?.ok ?? validation?.valid) === true;
   const hasDesignContent = scenarios.length > 0 || casesForValidation.length > 0;
-  const ready = resolveDesignGateReady(validationPassed, coverage, inventory, body, hasDesignContent);
+  const ready = resolveDesignGateReady(validationPassed, effectiveGateView, scopedInventory, body, hasDesignContent);
 
   let freeze = null;
   if ((body?.freeze === true || body?.approved === true) && ready) {
@@ -929,7 +975,7 @@ export function handleDesignReview(projectId, body, session, hostSessionId = '',
     ready,
     approved: ready,
     validation,
-    design_gate: coverage.design_gate,
+    design_gate: effectiveGateView.design_gate,
     metrics: coverage.metrics,
     gaps: dshHost ? compactMatrixGaps(coverage.gaps) : coverage.gaps,
     freeze,
@@ -1024,21 +1070,25 @@ export function register(app) {
 
   app.get('/api/projects/{project_id}/inventory/next', ({ request }) => {
     const projectId = request.path_params.project_id;
+    const rawLimit = Number.parseInt(request?.query_params?.get?.('limit', '') || '8', 10);
+    const batchLimit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 30) : 8;
     return metricsCache.reading((cache) => {
       const build = () => {
         projects.get(projectId);
         const next = inventoryMod.nextPendingFeature(projectId);
         const inventory = inventoryMod.getInventory(projectId);
+        const openFeatures = inventory.features.filter(
+          (f) => f.status !== 'verified' && f.status !== 'out_of_scope',
+        );
         return {
           project_id: projectId,
           next_feature: next,
-          remaining: inventory.features.filter(
-            (f) => f.status !== 'verified' && f.status !== 'out_of_scope',
-          ).length,
+          next_batch: openFeatures.slice(0, batchLimit),
+          remaining: openFeatures.length,
           total_features: inventory.features.length,
         };
       };
-      return cache ? cache.read(['inventory.next', projectId], build, { public: true }) : build();
+      return cache ? cache.read(['inventory.next', projectId, batchLimit], build, { public: true }) : build();
     });
   });
 

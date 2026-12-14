@@ -170,10 +170,11 @@
       if (stableId(node.id)) { parts.unshift('#' + cssEscape(node.id)); break; }
       const testid = node.getAttribute('data-testid');
       if (testid && node !== el) { parts.unshift('[data-testid="' + cssEscape(testid) + '"]'); break; }
-      let part = node.tagName.toLowerCase();
+      const localTag = node.localName || node.tagName.toLowerCase();
+      let part = cssEscape(localTag);
       const classes = Array.from(node.classList).filter((c) => /^[a-z][\w-]*$/i.test(c) && !/\d{3,}/.test(c)).slice(0, 2);
       if (classes.length) part += '.' + classes.map(cssEscape).join('.');
-      const same = node.parentNode ? Array.from(node.parentNode.children || []).filter((c) => c.tagName === node.tagName) : [];
+      const same = node.parentNode ? Array.from(node.parentNode.children || []).filter((c) => (c.localName || c.tagName.toLowerCase()) === localTag) : [];
       if (same.length > 1) part += ':nth-of-type(' + (same.indexOf(node) + 1) + ')';
       parts.unshift(part);
       if (parts.length >= 5) break;

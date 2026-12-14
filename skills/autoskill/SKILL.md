@@ -5,13 +5,13 @@ description: 网页与接口测试、无模型回归。复用资产，冻结设�
 
 # autoSkill
 
-DSH 只用原生工具，复用会话。无写授权只读，回放也核范围。凭据可能明文落盘，勿写进说明、知识或回复。
+DSH 只用原生工具，复用会话。无写授权只读，回放也核范围。凭据可能明文落盘，勿写入说明、知识或回复。
 
 ## DSH 调用约定
 
 - `autoskill_browser({args:["open","<网址>"]})` 绑定项目。数组传 `args`，省 `session`、`project_id`，勿填宿主 ID、`dsh-*` 或中文名。
 - `autoskill_task({operation:"coverage.status",request_id:"q1",payload:{}})`。新调用换键，查 `request_state` 与 `data`。
-- 超时或缺字段用原键 `autoskill_read({resource:"operation",query:{request_id}})` 查 `data.request_state` 和 `data.data`；完成勿重发，`unknown` 查无副作用后原键同参重试。
+- 超时或缺字段用原键 `autoskill_read({resource:"operation",query:{request_id}})` 查 `data.request_state` 和 `data.data`；完成勿重发，`unknown` 核无副作用后原键重试。
 
 ### 1. 复用与补测
 
@@ -23,37 +23,37 @@ DSH 只用原生工具，复用会话。无写授权只读，回放也核范围�
 ### 2. 定范围、登录、盘点
 
 完整测试等异步列表加载，分页去重列全入口。逐页实测子页功能，导航单列，可达不算功能通过。分批盘点→等价类选代表值、适用边界测界上及内外→冻结→执行。枚举逐项测，开关测开和关。
-逐例断言实际结果，禁用焦点、Esc、离页消失代替功能验证。
+逐例断言实际结果，禁用焦点、Esc、离页消失代验证。
 无控件也验表格值、图片替代文本。空白核预期，未登记入口计缺口。
 
 - 限量勿扩项或重复 scope.set。文件先 `scope.set` 传 `{file:"<绝对路径>"}`；返 `document` 按 `next_offset` 用原文件与 `offset` 读完，再传 `{items:["验证…"]}`。勿覆盖已有清单，沿用 `scope.remaining` 编号。
 - 登录后断言落地页，前置只交一次
-  `autoskill_task({operation:"case.submit",request_id:"l1",payload:{as_login:true,title:"账号登录",steps:["1. 登录"],expected:["1. 进入首页"]}})`。验证码 `["captcha","auto","@eN"]`，@eN 指验证码输入框，勿指图片，禁外部视觉。
-- 看 `changes/messages`；大页用 `["snapshot","--grep","关键词"]`、`["snapshot","--offset","100","--limit","50"]` 或 `["snapshot","-s","<CSS>"]` 查， `stale_ref` 重取快照。
+  `autoskill_task({operation:"case.submit",request_id:"l1",payload:{as_login:true,title:"账号登录",steps:["1. 登录"],expected:["1. 进入首页"]}})`。验证码 `["captcha","auto","@eN"]`，@eN 指输入框，勿指图片，禁外部视觉。
+- 看 `changes/messages`；大页用 `["snapshot","--grep","关键词"]`、`["snapshot","--offset","100","--limit","50"]` 或 `["snapshot","-s","<CSS>"]` 查，`stale_ref` 重取快照。
 - 弹窗 `["dialog","dismiss"]` 或 `accept`；无编号 `["click","text=名称"]`，悬停或隐藏上传查 `["discover"]`。禁 eval、脚本点击和截图绕行。
-- 拖拽 `["drag","css=#from","css=#to"]`，断言落点内容或顺序变化。
-- 各页 `inventory.scan` 传实测 `{url,module,visible_controls:[{feature_id,role,label,selector}]}`，`inventory.next` 查漏。不同入口的独立功能禁共用 `feature_id`。未知约束注原因。
+- 拖拽 `["drag","css=#from","css=#to"]`（或 `@eN`），断言落点变化。
+- 各页 `inventory.scan` 传 `{url,module,visible_controls:[{feature_id,role,label,selector}]}`，`inventory.next` 查漏。不同入口功能禁共用 `feature_id`。未知约束注原因。
 
 ### 3. 冻结
 
 冻结前逐例写明控件、输入或动作、可观察的具体预期。禁套模板凑数，按目标去重，不适用项列依据。
 
-1. `design.generate` 后 `design.append` 传 `{features,scenarios,cases}` 补漏。同批关联。场景 `scenario_id,feature_id,type,method,expected`，据实测成功、失败、权限及状态转换。
+1. `design.generate` 后 `design.append` 传 `{features,scenarios,cases}` 补漏。场景 `scenario_id,feature_id,type,method,expected`，据实测成功、失败、权限及状态转换。
    分区 `method:"equivalence"`，边界 `method:"boundary"`，负例加 `expect_outcome:"reject"`。
-   用例 `case_id,feature_id,scenario_id,module,title,preconditions,steps,expected`，预期取自需求；排除列 `out_of_scope:[{target,reason}]`。
+   用例 `case_id,feature_id,scenario_id,module,title,preconditions,steps,expected`；排除列 `out_of_scope:[{target,reason}]`。
 2. `autoskill_task({operation:"design.review",request_id:"d1",payload:{freeze:true}})` 须见 `approved:true`、`READY`、`design_version`、`design_hash`。
    `approved:false` 查原键修 `validation.issues`。`coverage.gaps` 看 `gaps.by_priority`，传 `feature_ids`/`priority`/`cursor` 分页查。冒烟也须冻结，禁探索代执行或事后补预期。
-3. 新增重审冻结，变更重验。压缩后按 `project_id,task_id,phase,design_version,design_hash,frozen_case_ids,failed_cases,write_receipts` 续做，勿重复冻结。
+3. 新增重审冻结，变更重验。压缩后按 `project_id,task_id,phase,design_version,design_hash,frozen_case_ids,failed_cases,write_receipts` 续做，勿重冻。
 
 ### 4. 执行
 
-- 每例先 `["open","<起始网址>","--plan","TC-001"]` 绑定冻结编号，同号提交。草稿乱用 `["restart"]`。获准全测按新增（唯一 `{{random}}`，截断 `{{random_head:N}}`）→ 查同值/排除/清空 → 编辑 → 状态配置 → 异常/边界/取消删除 → 确认删除。刷新核落库、库存、金额和状态，勿只看 Toast。
+- 每例先 `["open","<起始网址>","--plan","TC-001"]` 绑定冻结号，同号提交。草稿乱用 `["restart"]`。获准全测按新增（唯一 `{{random}}`，截断 `{{random_head:N}}`）→ 查同值/排除/清空 → 编辑 → 状态配置 → 异常/边界/取消删除 → 确认删除。刷新核落库、库存、金额和状态，勿只看 Toast。
 - 整句 `["assert","contains","text=预期","预期"]`，局部 `["assert","contains","@eN","预期"]`。
 - 值 `["assert","value","@eN","abc"]`，跳转 `["assert","url_contains","/done"]`。
 - 对话每轮先 `["wait","ai","arm",".assistant",".done"]`，发后 `["wait","ai","3600"]` 再 `["assert","reply_contains","预期"]`。
 - 断言后即交草稿，禁传 `actions/assertions`：
   `autoskill_task({operation:"case.submit",request_id:"s1",payload:{case_id:"TC-001",feature_id:"F01",scenario_id:"S01",module:"订单",title:"验证订单状态",steps:["1. 重开详情"],expected:["1. 显示已支付"]}})`
-  清单 `item:1`（填 `n`）沿用原文。不测登录但需登录交 `as_login:true`；登录前校验及公开页用 `no_login:true`。真缺陷留断言加 `"bug":"实际现象"`，禁改松预期。
+  清单 `item:1`（填 `n`）沿用原文。不测登录但需登录交 `as_login:true`；登录前校验及公开页用 `no_login:true`。真缺陷留断言加 `"bug":"实际现象"`，禁放宽预期。
 - 核 `[回放]` 与 `published_ids`；空列表勿报通过，按[排障](references/troubleshooting.md)区分待验、复用与失败。
 
 ### 5. 交付

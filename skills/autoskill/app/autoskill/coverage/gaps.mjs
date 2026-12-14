@@ -50,9 +50,11 @@ function isFeatureLinkedToCase(feat, obligations, evidence) {
 }
 
 function collectUncoveredFeatureGaps(obligations, evidence) {
+  const hasFunctional = obligations.features.some((f) => !f.out_of_scope && f.kind !== 'link');
   const uncovered = [];
   for (const feat of obligations.features) {
     if (feat.out_of_scope) continue;
+    if (hasFunctional && feat.kind === 'link') continue;
     if (feat.designed && isFeatureLinkedToCase(feat, obligations, evidence)) continue;
     uncovered.push({
       category: GAP_CATEGORIES.UNCOVERED_FEATURE,
@@ -68,9 +70,14 @@ function collectUncoveredFeatureGaps(obligations, evidence) {
 }
 
 function collectMissingScenarioGaps(obligations, evidence) {
+  const hasFunctional = obligations.features.some((f) => !f.out_of_scope && f.kind !== 'link');
+  const navIds = hasFunctional
+    ? new Set(obligations.features.filter((f) => f.kind === 'link').map((f) => f.feature_id))
+    : null;
   const missing = [];
   for (const sc of obligations.scenarios) {
     if (sc.out_of_scope) continue;
+    if (navIds?.has(sc.feature_id)) continue;
     const linked = evidence.byScenarioId.get(sc.scenario_id) || [];
     if (sc.designed && linked.length > 0) continue;
     missing.push({

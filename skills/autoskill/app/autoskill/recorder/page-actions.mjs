@@ -6,6 +6,7 @@ import {
   isManagedLoopbackBlocked,
   toBrowserLoopbackUrl,
 } from '../browser-config.mjs';
+import { dragBetween } from '../replay/drag.mjs';
 
 const BARE_REF_RE = /^(?:f\d+)?e\d+$/i;
 const AT_REF_RE = /^@(?:f\d+)?e\d+$/i;
@@ -113,17 +114,44 @@ export function filterSnapshotLines(fullText, { grep = null, context = 0, offset
   return { snapshot: workingLines.join('\n'), ...meta };
 }
 
+async function resolveSnapshotTarget(page, rawSelector) {
+  if (rawSelector) return locator(page, rawSelector);
+  const primary = locator(page, 'html > :is(body, frameset)');
+  try {
+    await primary.waitFor({ state: 'attached', timeout: 10000 });
+    return primary;
+  } catch (primaryErr) {
+    const rootTarget = locator(page, ':root');
+    const rootTag = await rootTarget
+      .evaluate((el) => String(el?.tagName || '').toLowerCase())
+      .catch(() => '');
+    if (rootTag && rootTag !== 'html') return rootTarget;
+    throw primaryErr;
+  }
+}
+
+async function runWithDomNavigationFallback(page, actionFn) {
+  try {
+    return await actionFn();
+  } catch (error) {
+    if (String(error?.message || '').includes('waiting for scheduled navigations to finish')) {
+      await page.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => undefined);
+      return { navigationCommitted: true };
+    }
+    throw error;
+  }
+}
+
 async function snapshot(state, args) {
   const rawSelector = option(args, '-s', '--selector');
-  const selector = rawSelector || 'html > :is(body, frameset)';
   const depth = option(args, '-d', '--depth');
   const grep = option(args, '--grep');
   const contextOpt = option(args, '--context', '-C');
   const offsetOpt = option(args, '--offset');
   const limitOpt = option(args, '--limit');
-  const target = locator(state.page, selector);
-  // Chromium can commit navigation while a blocking script still holds the parser in <head>.
-  if (!rawSelector) await target.waitFor({ state: 'attached', timeout: 5000 });
+  // Chromium can commit navigation while a blocking script still holds the parser in <head>,
+  // and standalone SVG/XML documents have a non-HTML :root element without <body>/<frameset>.
+  const target = await resolveSnapshotTarget(state.page, rawSelector);
   const tree = await target.ariaSnapshot({ mode: 'ai', depth: depth ? Number(depth) : undefined });
   const interactive = args.includes('-i') || args.includes('--interactive');
   const refs = {};
@@ -254,8 +282,13 @@ export async function perform(state, { args, stdinText }) {
     const delta = Number(b || 500) * (['up', 'left'].includes(a) ? -1 : 1);
     return ['up', 'down'].includes(a) ? page.mouse.wheel(0, delta) : page.mouse.wheel(delta, 0);
   }
-  if (op === 'press') return b ? locator(page, a).press(b) : page.keyboard.press(a);
-  if (['click', 'dblclick', 'hover', 'check', 'uncheck', 'focus'].includes(op)) {
+  if (op === 'press') {
+    return runWithDomNavigationFallback(page, () => (b ? locator(page, a).press(b) : page.keyboard.press(a)));
+  }
+  if (['click', 'dblclick'].includes(op)) {
+    return runWithDomNavigationFallback(page, () => locator(page, a)[op]());
+  }
+  if (['hover', 'check', 'uncheck', 'focus'].includes(op)) {
     return locator(page, a)[op]();
   }
   if (op === 'scrollintoview') return locator(page, a).scrollIntoViewIfNeeded();
@@ -263,6 +296,9 @@ export async function perform(state, { args, stdinText }) {
   if (op === 'type') return locator(page, a).pressSequentially(b);
   if (op === 'select') return { values: await locator(page, a).selectOption(args.slice(2)) };
   if (op === 'upload') return locator(page, a).setInputFiles(args.slice(2));
-  if (op === 'drag') return locator(page, a).dragTo(locator(page, b));
+  if (op === 'drag') {
+    await dragBetween(page, locator(page, a), locator(page, b));
+    return { dragged: true };
+  }
   throw new Error('不支持的浏览器命令：' + op);
 }

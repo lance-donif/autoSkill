@@ -50,17 +50,25 @@ export const QUIET_CHROME_ARGS = Object.freeze([
     : []),
 ]);
 
+function serializeMappedUrl(parsed, rawUrl) {
+  const out = parsed.toString();
+  if (parsed.pathname === '/' && !parsed.search && !parsed.hash && !rawUrl.endsWith('/')) {
+    return out.slice(0, -1);
+  }
+  return out;
+}
+
 export function toBrowserLoopbackUrl(rawUrl) {
   if (!isManagedLoopbackBlocked() || typeof rawUrl !== 'string' || !rawUrl) return rawUrl;
   try {
     const parsed = new URL(rawUrl);
     if (parsed.hostname === '127.0.0.1') {
       parsed.hostname = LOOPBACK_IPV4_ALIAS;
-      return parsed.toString();
+      return serializeMappedUrl(parsed, rawUrl);
     }
     if (parsed.hostname === 'localhost') {
       parsed.hostname = LOOPBACK_LOCALHOST_ALIAS;
-      return parsed.toString();
+      return serializeMappedUrl(parsed, rawUrl);
     }
   } catch {
     return rawUrl;
@@ -75,11 +83,11 @@ export function fromBrowserLoopbackUrl(rawUrl) {
     const parsed = new URL(rawUrl);
     if (parsed.hostname === LOOPBACK_IPV4_ALIAS) {
       parsed.hostname = '127.0.0.1';
-      return parsed.toString();
+      return serializeMappedUrl(parsed, rawUrl);
     }
     if (parsed.hostname === LOOPBACK_LOCALHOST_ALIAS) {
       parsed.hostname = 'localhost';
-      return parsed.toString();
+      return serializeMappedUrl(parsed, rawUrl);
     }
   } catch {
     return restoreLoopbackAliasText(rawUrl);

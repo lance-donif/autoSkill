@@ -152,33 +152,45 @@ export async function startHarness({
   const tools = Object.fromEntries(
     toolDefinitions(service, ctx).map((definition) => [definition.name, definition]),
   );
-  const agent = {
-    id: agentId,
-    agentId,
-    session: {
-      id: sessionId ?? `session-harness-${randomUUID()}`,
-      agentId,
-      requestContext: () => ({ contextWindow: budgetState.contextWindow }),
-      surface: { nodes: [] },
-      eventAt: (n) => n,
-    },
-  };
+  const baseSessionId = sessionId ?? `session-harness-${randomUUID()}`;
+  const agents = new Map();
+  function resolveHarnessAgent(customAgentId = null, customSessionId = null) {
+    const effAgentId = String(customAgentId || agentId || 'main').trim() || 'main';
+    const effSessionId = String(customSessionId || baseSessionId).trim() || baseSessionId;
+    const key = `${effSessionId}::${effAgentId}`;
+    if (!agents.has(key)) {
+      agents.set(key, {
+        id: effAgentId,
+        agentId: effAgentId,
+        session: {
+          id: effSessionId,
+          agentId: effAgentId,
+          requestContext: () => ({ contextWindow: budgetState.contextWindow }),
+          surface: { nodes: [] },
+          eventAt: (n) => n,
+        },
+      });
+    }
+    return agents.get(key);
+  }
+  const agent = resolveHarnessAgent(agentId, baseSessionId);
   const transcript = join(root, 'harness-transcript.jsonl');
   let sequence = 0;
   let turnCounter = 0;
 
-  async function call(tool, args = {}) {
+  async function call(tool, args = {}, callOpts = {}) {
     const definition = tools[tool];
     if (!definition) {
       return { text: `Error: 没有这个工具：${tool}（可用：${Object.keys(tools).join('、')}）`, isError: true };
     }
     if (paceMs > 0) await delay(paceMs);
+    const activeAgent = resolveHarnessAgent(callOpts?.agentId, callOpts?.sessionId);
     const started = Date.now();
-    const result = await invoke(definition, args, agent);
+    const result = await invoke(definition, args, activeAgent);
     sequence += 1;
     appendFileSync(
       transcript,
-      `${JSON.stringify({ seq: sequence, ts: new Date(started).toISOString(), ms: Date.now() - started, tool, args, is_error: result.isError, text: result.text })}\n`,
+      `${JSON.stringify({ seq: sequence, ts: new Date(started).toISOString(), ms: Date.now() - started, agent_id: activeAgent.agentId, session_id: activeAgent.session.id, tool, args, is_error: result.isError, text: result.text })}\n`,
       'utf8',
     );
     return result;
@@ -291,7 +303,10 @@ async function serve(argv) {
     } catch {
       return send(400, { text: 'Error: 请求体不是合法 JSON', isError: true });
     }
-    const result = await harness.call(body.tool, body.args ?? {});
+    const result = await harness.call(body.tool, body.args ?? {}, {
+      agentId: body.agent_id ?? null,
+      sessionId: body.session_id ?? null,
+    });
     return send(200, { text: result.text, isError: result.isError });
   });
   control.listen(controlPort, '127.0.0.1', () => {
@@ -314,9 +329,16 @@ async function callOnce(argv) {
     process.exitCode = 2;
     return;
   }
+  const agentIdOpt = option(argv, '--agent-id');
+  const sessionIdOpt = option(argv, '--session-id');
   const response = await fetch(`http://127.0.0.1:${controlPort}/call`, {
     method: 'POST',
-    body: JSON.stringify({ tool, args }),
+    body: JSON.stringify({
+      tool,
+      args,
+      ...(agentIdOpt ? { agent_id: agentIdOpt } : {}),
+      ...(sessionIdOpt ? { session_id: sessionIdOpt } : {}),
+    }),
   });
   const body = await response.json();
   process.stdout.write(`${body.text}\n`);

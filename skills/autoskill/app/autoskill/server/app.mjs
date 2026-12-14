@@ -30,6 +30,7 @@ import * as demo from '../demo.mjs';
 import * as executionInputs from '../execution-inputs.mjs';
 import * as failureContextMod from '../failure-context.mjs';
 import { isFile, isRecord } from '../files.mjs';
+import * as inventoryMod from '../inventory/index.mjs';
 import * as knowledgeMod from '../knowledge.mjs';
 import * as observedTestIds from '../observed-testids.mjs';
 import * as paths from '../paths.mjs';
@@ -64,6 +65,7 @@ import * as sessions from '../sessions.mjs';
 import * as taskContext from '../task-context.mjs';
 import * as taskReports from '../task-reports.mjs';
 import * as testScope from '../test-scope.mjs';
+import * as testingMod from '../testing/index.mjs';
 import * as taskState from '../task-state.mjs';
 import { checkStdinPipeAlive } from '../win32.mjs';
 import { register as registerCaseEditing } from './case-editing.mjs';
@@ -136,7 +138,7 @@ const RAW_TARGETED_WITH_VAL = new Set(['fill', 'type', 'select']);
 const RAW_FIXED_THREE_ARG_OPS = new Set(['fill', 'type']);
 const RAW_INTERACTIVE_OPS = new Set([
   'click', 'dblclick', 'hover', 'focus', 'check', 'uncheck', 'scrollintoview',
-  'fill', 'type', 'select', 'upload', 'captcha', 'dialog', 'press',
+  'fill', 'type', 'select', 'upload', 'captcha', 'dialog', 'press', 'drag',
 ]);
 const SUBMIT_ENVELOPE_KEYS = new Set([
   'project_id', 'from_browser_draft', 'browser_session', 'wait', 'wait_seconds',
@@ -1016,8 +1018,15 @@ async function rawBrowserCaptcha(browserSession, args, timeout, { draft, preStar
   if (![1, 2, 3].includes(args.length)) {
     throw new Error('captcha 命令格式：["captcha"]、["captcha", "<图片目标|auto>"] 或 ["captcha", "<图片目标|auto>", "<输入框目标>"]');
   }
-  const imgTarget = (args.length >= 2 ? args[1].trim() : '').replace(/^e(\d+)$/, '@e$1');
-  const inputTarget = (args.length === 3 ? args[2].trim() : '').replace(/^e(\d+)$/, '@e$1');
+  let imgTarget = (args.length >= 2 ? args[1].trim() : '').replace(/^e(\d+)$/, '@e$1');
+  let inputTarget = (args.length === 3 ? args[2].trim() : '').replace(/^e(\d+)$/, '@e$1');
+  if (args.length === 3 && imgTarget.toLowerCase() === 'auto' && inputTarget.startsWith('@')) {
+    const refEntry = draft?.refs?.[inputTarget.slice(1)];
+    if (String(refEntry?.role || '').toLowerCase() === 'img') {
+      imgTarget = inputTarget;
+      inputTarget = '';
+    }
+  }
   const stepTimeout = Math.min(timeout, 15.0);
   const recCtx = { project_id: draftMeta.projectId || draft?.project_id || 'default', refs: draft?.refs || {}, context: draft?.context || [] };
   let explicitImgLocs = null;
@@ -1058,7 +1067,7 @@ async function rawBrowserCaptcha(browserSession, args, timeout, { draft, preStar
     browserDraft.recordBlocker(browserSession, { category: 'captcha_failed', reason: message }, draftMeta);
     throw error;
   }
-  const fillTarget = args.length === 3 ? inputTarget : (args.length === 1 ? autoInput : '');
+  const fillTarget = inputTarget || (args.length === 1 || imgTarget.toLowerCase() === 'auto' || args.length === 3 ? autoInput : '');
   if (fillTarget) {
     try {
       await agent.callAsync(browserSession, ['fill', toAgentSelector(fillTarget), recognized], { timeout: stepTimeout });
@@ -1749,6 +1758,7 @@ async function prepareInteractiveAction(browserSession, args, draft, draftMeta) 
   let execArgs = [...args];
   let draftArgs = [...args];
   let found = null;
+  let foundDest = null;
   let recordedValue = null;
   let focusHint = null;
   let tokenValues = null;
@@ -1814,6 +1824,25 @@ async function prepareInteractiveAction(browserSession, args, draft, draftMeta) 
       recordedValue = recPrompt;
       tokenValues = builtinTokenValues(args.slice(2).join(' '), recCtx.builtins);
     }
+  } else if (op === 'drag') {
+    browserDraft.assertFormalBrowserWriteAllowed(args, { ...draftMeta, draft, session: browserSession });
+    found = await resolveTarget(recCtx, args[1], true, { browserSession, useAsync: true, preferTop: true });
+    foundDest = await resolveTarget(recCtx, args[2], true, { browserSession, useAsync: true, preferTop: true });
+    browserDraft.dragStep(draft, args, {
+      locators: found?.locators ?? null,
+      destinationLocators: foundDest?.locators ?? null,
+    });
+    const dragExecToken = (rawTok, resolved) => {
+      const s = String(rawTok || '').trim();
+      const nested = s.startsWith('@') && Object.hasOwn(draft.refs?.[s.slice(1)] ?? {}, 'locators');
+      if (s.startsWith('@') && !nested) return toAgentSelector(s);
+      return locatorCss(resolved?.locators) || hitCss(resolved) || toAgentSelector(s);
+    };
+    execArgs = [
+      'drag',
+      dragExecToken(args[1], found),
+      dragExecToken(args[2], foundDest),
+    ];
   } else if (op === 'press') {
     if (args.length < 2) throw new Error('press 命令需要按键名，例如 Enter');
     const out = await agent.callAsync(browserSession, ['eval', '--stdin'], {
@@ -1824,7 +1853,7 @@ async function prepareInteractiveAction(browserSession, args, draft, draftMeta) 
     focusHint = out?.result ?? null;
   }
 
-  return { execArgs, draftArgs, found, framePoint, frameAct, recordedValue, focusHint, preStartUrl, tokenValues, secretsList: recCtx.secrets };
+  return { execArgs, draftArgs, found, foundDest, framePoint, frameAct, recordedValue, focusHint, preStartUrl, tokenValues, secretsList: recCtx.secrets };
 }
 
 
@@ -1842,7 +1871,7 @@ function pageViewBudget() {
 }
 
 const REF_VALIDATED_WRITE_OPS = new Set([
-  'click', 'dblclick', 'fill', 'type', 'select', 'check', 'uncheck', 'press',
+  'click', 'dblclick', 'fill', 'type', 'select', 'check', 'uncheck', 'press', 'drag',
 ]);
 const PAGE_VIEW_INVALIDATING_OPS = new Set([
   'open', 'navigate', 'goto', 'reload', 'back', 'forward', 'tab', 'close', 'auth-transfer',
@@ -3027,7 +3056,14 @@ async function executeBrowserRaw(body, request) {
     if (isDshHost && args[0] === 'open' && args.includes('--plan')) {
       const at = args.indexOf('--plan');
       if (at !== 2 || args.length !== 4) throw new Error('用法 open <网址> --plan <case_id>');
-      openBinding = browserDraft.planOpenMetadata(browserSession, args[3], draftMeta);
+      const resolvedTaskSession =
+        draftMeta.taskSessionId
+        || resolveBoundTaskSession(hostSessionId, '', browserSession, projectId || '')
+        || hostSessionId;
+      openBinding = browserDraft.planOpenMetadata(browserSession, args[3], {
+        ...draftMeta,
+        taskSessionId: resolvedTaskSession,
+      });
       args = args.slice(0, 2);
     }
     if (agentId && args[0] !== 'close' && typeof browserDraft.recordDraftMetadata === 'function') {
@@ -3151,12 +3187,15 @@ async function executeBrowserRaw(body, request) {
     }
 
     if (REF_VALIDATED_WRITE_OPS.has(args[0]) && typeof browserDraft.validateActionRef === 'function') {
-      const rawRefTarget =
-        args[0] === 'press'
-          ? (args.length >= 3 || /^@(?:f\d+)?e\d+$/i.test(String(args[1] || '').trim()) ? args[1] : '')
-          : args[1];
-      const trimmedRefTarget = typeof rawRefTarget === 'string' ? rawRefTarget.trim() : '';
-      if (/^@(?:f\d+)?e\d+$/i.test(trimmedRefTarget)) {
+      const rawRefTargets =
+        args[0] === 'drag'
+          ? [args[1], args[2]]
+          : args[0] === 'press'
+            ? [args.length >= 3 || /^@(?:f\d+)?e\d+$/i.test(String(args[1] || '').trim()) ? args[1] : '']
+            : [args[1]];
+      for (const rawRefTarget of rawRefTargets) {
+        const trimmedRefTarget = typeof rawRefTarget === 'string' ? rawRefTarget.trim() : '';
+        if (!/^@(?:f\d+)?e\d+$/i.test(trimmedRefTarget)) continue;
         try {
           const check = browserDraft.validateActionRef(draft, trimmedRefTarget, {
             currentUrl: pageViews.get(viewKey)?.url || draft.last_url || draft.start_url || '',
@@ -3207,10 +3246,6 @@ async function executeBrowserRaw(body, request) {
       return await rawBrowserCaptcha(browserSession, args, timeout, { draft, preStartUrl, ...draftMeta });
     }
 
-    if (args[0] === 'drag') {
-      browserDraft.assertFormalBrowserWriteAllowed(args, { ...draftMeta, draft, session: browserSession });
-      browserDraft.dragStep(draft, args);
-    }
     let prepared = null;
     if (RAW_INTERACTIVE_OPS.has(args[0])) {
       try {
@@ -3433,6 +3468,7 @@ async function executeBrowserRaw(body, request) {
     } else {
       browserDraft.recordRawStep(browserSession, prepared ? prepared.draftArgs : args, {
         locators: prepared?.found?.locators ?? null,
+        destinationLocators: prepared?.foundDest?.locators ?? null,
         found: prepared?.found ?? null,
         context: prepared?.found?.context ?? null,
         startUrl: prepared?.preStartUrl ?? '',
@@ -3985,12 +4021,35 @@ function registerDeletionRoutes(app) {
       dshHost: request.headers.get('x-autoskill-host') === 'dsh',
     });
     if (!projectId) throw new Error('case.submit 需要提供有效的 project_id（或先用 autoskill_browser 打开被测网址自动建项）');
-    // A checklist item supplies whatever the call leaves out, so `item: N` alone saves the case the way the user wrote it.
+    const DESIGN_CASE_INHERIT_FIELDS = ['title', 'module', 'steps', 'expected', 'case_id', 'feature_id', 'scenario_id'];
+    const resolveFrozenDesignEntry = (candidateCaseId) => {
+      const targetId = String(candidateCaseId || '').trim();
+      if (!targetId) return null;
+      const scopeItems = testScope.readScope(scopeKey(projectId, hostSessionId, taskSessionId))?.items ?? [];
+      const fromScope = scopeItems.find((it) => String(it?.case_id || '').trim() === targetId);
+      if (fromScope) return fromScope;
+      const effectiveSess =
+        taskSessionId
+        || resolveBoundTaskSession(hostSessionId, '', String(body.browser_session || fallbackDraftForPid?.session || ''), projectId)
+        || hostSessionId
+        || 'default';
+      const design = testingMod.getDesignPlan(projectId, { taskId: effectiveSess, session: effectiveSess });
+      return (design?.cases ?? []).find((it) => String(it?.case_id ?? it?.id ?? '').trim() === targetId) ?? null;
+    };
+
+    // A checklist item or frozen case_id supplies whatever the call leaves out, so `item: N` or `case_id` saves the planned case directly.
     if (body.item !== undefined && body.item !== null && !body.as_login) {
       const entry = testScope.readScope(scopeKey(projectId, hostSessionId, taskSessionId))?.items[Number(body.item) - 1];
       if (!entry) throw new Error(`清单里没有第 ${body.item} 条；条目编号见状态栏“下一步”`);
-      for (const field of ['title', 'module', 'steps', 'expected']) {
+      for (const field of DESIGN_CASE_INHERIT_FIELDS) {
         if (body[field] === undefined && entry[field] !== undefined) body[field] = entry[field];
+      }
+    } else if (!body.as_login && body.cases === undefined && body.case === undefined && body.payload === undefined && typeof body.title !== 'string') {
+      const entry = resolveFrozenDesignEntry(body.case_id ?? body.plan ?? fallbackDraftForPid?.design_id ?? '');
+      if (entry) {
+        for (const field of DESIGN_CASE_INHERIT_FIELDS) {
+          if (body[field] === undefined && entry[field] !== undefined) body[field] = entry[field];
+        }
       }
     }
     let payload = body.cases ?? body.case ?? body.payload;
@@ -4008,6 +4067,14 @@ function registerDeletionRoutes(app) {
       if (body.no_login !== undefined && item.no_login === undefined) inherited.no_login = Boolean(body.no_login);
       if (body.module !== undefined && item.module === undefined) inherited.module = body.module;
       if (body.category !== undefined && item.category === undefined) inherited.category = body.category;
+      if (!body.as_login && !item.as_login && typeof item.title !== 'string') {
+        const entry = resolveFrozenDesignEntry(item.case_id ?? item.plan ?? body.case_id ?? body.plan ?? fallbackDraftForPid?.design_id ?? '');
+        if (entry) {
+          for (const field of DESIGN_CASE_INHERIT_FIELDS) {
+            if (item[field] === undefined && inherited[field] === undefined && entry[field] !== undefined) inherited[field] = entry[field];
+          }
+        }
+      }
       return Object.keys(inherited).length ? { ...item, ...inherited } : item;
     };
     let topPlanCase = body.plan ?? null;
@@ -4047,13 +4114,16 @@ function registerDeletionRoutes(app) {
       const explicitAssertions = Array.isArray(item.assertions)
         ? item.assertions
         : (Array.isArray(item.automation?.assertions) ? item.automation.assertions : null);
+      const effectiveCaseId = item.case_id ?? body.plan ?? (srcDraft?.design_id || undefined);
       const compiled = browserDraft.compileDraftSteps(srcDraft, {
-        caseId: item.case_id ?? body.plan,
+        caseId: effectiveCaseId,
         startUrl: item.start_url || item.automation?.start_url || '',
         explicitAssertions,
       });
       return {
         ...item,
+        ...(effectiveCaseId && !item.case_id && !body.plan ? { case_id: effectiveCaseId } : {}),
+        ...(srcDraft?.scenario_id && !item.scenario_id ? { scenario_id: srcDraft.scenario_id } : {}),
         ...(compiled.start_url && !item.start_url ? { start_url: compiled.start_url } : {}),
         actions: compiled.actions,
         ...(compiled.assertions.length ? { assertions: compiled.assertions } : {}),
@@ -4341,8 +4411,15 @@ function registerDeletionRoutes(app) {
     }
     if (!body.as_login && !redo) {
       try {
+        const singleSubmitted = !Array.isArray(payload) && isRecord(payload) ? payload : null;
         testScope.tickScope(scopeKey(projectId, hostSessionId, taskSessionId), {
-          item: body.item ?? null, title: String(body.title ?? ''), caseId: stagedId, runIds: receipt.run_ids ?? [],
+          item: body.item ?? null,
+          title: String(singleSubmitted?.title ?? body.title ?? ''),
+          designCaseId: String(singleSubmitted?.case_id ?? body.case_id ?? body.plan ?? draft?.design_id ?? ''),
+          scenarioId: String(singleSubmitted?.scenario_id ?? body.scenario_id ?? draft?.scenario_id ?? ''),
+          featureId: String(singleSubmitted?.feature_id ?? body.feature_id ?? ''),
+          caseId: stagedId,
+          runIds: receipt.run_ids ?? [],
         });
       } catch { /* the checklist is bookkeeping: it must never fail a case that is already saved */ }
     }
@@ -4418,6 +4495,9 @@ function registerDeletionRoutes(app) {
       }
     }
     let stepStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession || '', agentId);
+    const pendingInvFeatures = projectId
+      ? (inventoryMod.getInventory(projectId)?.summary?.pending_features ?? 0)
+      : 0;
     if (
       draftSession
       && stepStatus
@@ -4425,6 +4505,7 @@ function registerDeletionRoutes(app) {
       && stepStatus.design_cases > 0
       && stepStatus.gate === 'VERIFIED'
       && stepStatus.executed_cases >= stepStatus.design_cases
+      && pendingInvFeatures === 0
     ) {
       cancelBrowserIdleTimer(draftSession);
       await agent.callAsync(draftSession, ['close'], { check: false, timeout: 10 }).catch(() => { /* ignore auto-close error */ });

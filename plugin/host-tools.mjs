@@ -481,10 +481,17 @@ function fixExampleFor(operation) {
 
 function scopeHint(scope) {
   const [next, ...later] = Array.isArray(scope.remaining) ? scope.remaining : [];
-  if (!next) return `清单 ${scope.total}/${scope.total} 全部测完：调 autoskill_task(operation="report.build",request_id="r1",payload={}) 验证并出报告`;
+  if (!next) {
+    return scope.source === 'design'
+      ? `本批计划 ${scope.total}/${scope.total} 已执行完：先核对未盘点入口、inventory.next 与 coverage.gaps；还有可执行缺口就继续下一批盘点→冻结→执行，全站清零后再调 report.build`
+      : `清单 ${scope.total}/${scope.total} 全部测完：调 autoskill_task(operation="report.build",request_id="r1",payload={}) 验证并出报告`;
+  }
   const how = next.steps?.length ? `（步骤：${next.steps.join(' ')}；预期：${(next.expected ?? []).join(' ')}）`.slice(0, 420) : '';
-  return `清单已测 ${scope.done}/${scope.total}。现在测第 ${next.n} 条：${next.title}${how}，断言后调 case.submit 并带 item:${next.n}（title/steps/expected 不填就沿用清单原文）`
-    + (later.length ? `；之后是 ${later.map((row) => row.n + '. ' + row.title).join('；')}` : '') + '；清单全部测完再调 report.build';
+  const bind = scope.source === 'design' && next.case_id
+    ? `先 ["open","<起始网址>","--plan","${next.case_id}"] 绑定，断言后调 case.submit 带 case_id:"${next.case_id}" 和 item:${next.n}`
+    : `断言后调 case.submit 并带 item:${next.n}`;
+  return `清单已测 ${scope.done}/${scope.total}。现在测第 ${next.n} 条${next.case_id ? `(${next.case_id})` : ''}：${next.title}${how}，${bind}（title/steps/expected 不填就沿用清单原文）`
+    + (later.length ? `；之后是 ${later.map((row) => row.n + '. ' + row.title).join('；')}` : '') + '；全部测完再调 report.build';
 }
 
 function planHint(sum, design, published, executed) {

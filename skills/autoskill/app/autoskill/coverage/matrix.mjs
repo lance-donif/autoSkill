@@ -190,9 +190,20 @@ function countVerifiedObligations(items, resolver) {
 
 function computeEightMetrics(obligations, evidence) {
   const inScopeFeatures = obligations.features.filter((f) => !f.out_of_scope);
-  const designedFeatures = inScopeFeatures.filter((f) => f.designed).length;
+  const navigationFeatures = inScopeFeatures.filter((f) => f.kind === 'link');
+  const functionalFeatures = inScopeFeatures.filter((f) => f.kind !== 'link');
+  const primaryFeatures = functionalFeatures.length > 0 ? functionalFeatures : inScopeFeatures;
+  const designedFeatures = primaryFeatures.filter((f) => f.designed).length;
+  const navFeatureIds = new Set(navigationFeatures.map((f) => f.feature_id));
+  const designedNavFeatures = navigationFeatures.filter((f) => f.designed).length;
+  const verifiedNavFeatures = navigationFeatures.filter((f) =>
+    hasVerifiedExecution(evidence.byFeatureId.get(f.feature_id) || []),
+  ).length;
 
-  const inScopeMandatoryScenarios = obligations.scenarios.filter((s) => s.mandatory && !s.out_of_scope);
+  const allMandatoryScenarios = obligations.scenarios.filter((s) => s.mandatory && !s.out_of_scope);
+  const inScopeMandatoryScenarios = functionalFeatures.length > 0
+    ? allMandatoryScenarios.filter((s) => !navFeatureIds.has(s.feature_id))
+    : allMandatoryScenarios;
   const designedMandatoryScenarios = inScopeMandatoryScenarios.filter((s) => s.designed).length;
 
   const inScopeBoundaries = obligations.boundaries.filter((b) => !b.out_of_scope);
@@ -221,7 +232,7 @@ function computeEightMetrics(obligations, evidence) {
 
   const replayDetail = metricEntry(replayVerifiedCases.length, automatableCases.length);
   const metric_details = {
-    feature_design_coverage: metricEntry(designedFeatures, inScopeFeatures.length),
+    feature_design_coverage: metricEntry(designedFeatures, primaryFeatures.length),
     scenario_design_coverage: metricEntry(designedMandatoryScenarios, inScopeMandatoryScenarios.length),
     equivalence_coverage: metricEntry(equivalenceEval.verified, inScopeEquivalence.length),
     boundary_coverage: metricEntry(boundaryEval.verified, inScopeBoundaries.length),
@@ -231,6 +242,10 @@ function computeEightMetrics(obligations, evidence) {
     replay_coverage: replayDetail,
     automation_coverage: replayDetail,
     requirement_coverage: metricEntry(requirementEval.verified, inScopeRequirements.length),
+    navigation_coverage: {
+      ...metricEntry(designedNavFeatures, navigationFeatures.length),
+      verified: verifiedNavFeatures,
+    },
   };
 
   const metrics = {
@@ -244,6 +259,7 @@ function computeEightMetrics(obligations, evidence) {
     replay_coverage: replayDetail.rate,
     automation_coverage: replayDetail.rate,
     requirement_coverage: metric_details.requirement_coverage.rate,
+    navigation_coverage: metric_details.navigation_coverage.rate,
   };
 
   return {

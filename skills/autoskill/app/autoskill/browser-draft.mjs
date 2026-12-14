@@ -1,3 +1,4 @@
+import { fromBrowserLoopbackUrl } from './browser-config.mjs';
 // Per-session single-track draft recorder and physical execution gate for raw browser actions.
 import { createHash, randomUUID } from 'node:crypto';
 import { withNamedLock } from './locking.mjs';
@@ -35,7 +36,7 @@ const normRefRole = (entry) => String(entry?.role ?? '').trim();
 const normRefName = (entry) => String(entry?.name ?? '');
 
 function urlOriginPath(rawUrl) {
-  const text = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  const text = fromBrowserLoopbackUrl(typeof rawUrl === 'string' ? rawUrl.trim() : '');
   if (!/^https?:\/\//i.test(text)) return '';
   try {
     const parsed = new URL(text);
@@ -715,11 +716,21 @@ function tagStepMode(step, stepMode) {
   return { ...step, mode: stepMode };
 }
 
-export function planOpenMetadata(session, caseId, { projectId, taskSessionId, root = workspace() }) {
-  if (readDraft(session, { root }).steps.length) {
-    throw new Error('已有未提交草稿，请先提交或 restart，再绑定用例。');
+export function planOpenMetadata(session, caseId, { projectId, taskSessionId, hostSessionId = '', root = workspace() }) {
+  const current = readDraft(session, { root });
+  if (current.steps.length) {
+    const hasFormalWork = Boolean(
+      current.design_id
+      || current.write_ops > 0
+      || current.steps.some((step) => isRecord(step) && (step.mode === EXECUTION_MODES.EXECUTE || Object.hasOwn(step, 'assertion'))),
+    );
+    if (hasFormalWork) {
+      throw new Error('已有未提交草稿，请先提交或 restart，再绑定用例。');
+    }
+    clearDraft(session, { keepContext: true, root });
   }
-  const { binding, mode } = assertFormalRecordingStart({ projectId, taskId: taskSessionId, caseId, root });
+  const effectiveTaskId = String(taskSessionId || hostSessionId || '').trim();
+  const { binding, mode } = assertFormalRecordingStart({ projectId, taskId: effectiveTaskId, caseId, root });
   return { mode, designId: binding.case_id, scenarioId: binding.scenario_id, designHash: binding.design_hash };
 }
 
@@ -813,10 +824,11 @@ function normalizeStepTarget(rawTarget, locators, refs = {}) {
   return parseExplicitTarget(text);
 }
 
-export function dragStep(draft, args) {
-  const [from, to] = args.slice(1, 3).map(token => {
+export function dragStep(draft, args, { locators = null, destinationLocators = null } = {}) {
+  const resolved = [locators, destinationLocators];
+  const [from, to] = args.slice(1, 3).map((token, idx) => {
     if (REF_TOKEN_RE.test(token)) validateActionRef(draft, token, { currentUrl: draft.last_url });
-    const target = normalizeStepTarget(token, null, draft.refs);
+    const target = normalizeStepTarget(token, resolved[idx], draft.refs);
     if (!target) throw new RecordError('拖拽两端都需要可回放的定位，请使用明确的选择器');
     return target.locators;
   });
@@ -912,7 +924,7 @@ export function appendStep(session, step, { startUrl = '', isWrite = false, rese
 }
 
 export function recordRawStep(session, args, {
-  locators = null, imageLocators = null, found = null, startUrl = '', context = null,
+  locators = null, destinationLocators = null, imageLocators = null, found = null, startUrl = '', context = null,
   recordedValue = null, focusHint = null, tokenValues = null, root = workspace(), ...meta
 } = {}) {
   if (!session || !Array.isArray(args) || !args.length) return 0;
@@ -986,7 +998,7 @@ export function recordRawStep(session, args, {
       current.entry = null;
       changed = true;
     } else if (op === 'drag') {
-      pushScopedStep(dragStep(current, args));
+      pushScopedStep(dragStep(current, args, { locators, destinationLocators }));
       changed = true;
     } else if (op === 'press' && args[1]) {
       if (args.length >= 3) {
@@ -1254,8 +1266,12 @@ export function compileDraftSteps(draft, { startUrl = '', explicitAssertions = n
   const compacted = compactReplaySteps({ start_url: effectiveStartUrl, steps: rawSteps }).map(stripActionMode);
   let tailStart = compacted.length;
   while (tailStart > 0 && isRecord(compacted[tailStart - 1]) && Object.hasOwn(compacted[tailStart - 1], 'assertion')) tailStart -= 1;
+  const actions = compacted.slice(0, tailStart);
   const assertions = [...compacted.slice(tailStart), ...(Array.isArray(explicitAssertions) ? explicitAssertions : [])];
-  return { start_url: effectiveStartUrl, actions: compacted.slice(0, tailStart), assertions };
+  const finalActions = actions.length > 0
+    ? actions
+    : (!isLoginDraft && effectiveStartUrl && assertions.length > 0 ? [{ action: 'goto', url: effectiveStartUrl }] : []);
+  return { start_url: effectiveStartUrl, actions: finalActions, assertions };
 }
 
 export function gateOfDraft(draft) {

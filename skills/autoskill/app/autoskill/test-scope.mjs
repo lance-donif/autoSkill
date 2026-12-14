@@ -354,6 +354,7 @@ export function scopeProgress(scope, { next = 3 } = {}) {
   if (!scope) return null;
   const open = scope.items.filter((item) => !item.done && !item.out_of_scope);
   return {
+    ...(scope.source ? { source: scope.source } : {}),
     total: scope.items.length,
     done: scope.items.filter((item) => Boolean(item.done)).length,
     remaining: open.slice(0, next).map((item) => ({

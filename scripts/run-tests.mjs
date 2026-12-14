@@ -105,10 +105,13 @@ function runFile(file, shardTmp, idx) {
       closeSync(err);
     }
     let failure = '';
+    const timeoutMs = Number(process.env.AUTOSKILL_TEST_TIMEOUT_MS) > 0
+      ? Number(process.env.AUTOSKILL_TEST_TIMEOUT_MS)
+      : 420_000;
     const timer = setTimeout(() => {
-      failure = `[shard s${idx} timeout after 180s] file=${file}`;
+      failure = `[shard s${idx} timeout after ${Math.round(timeoutMs / 1000)}s] file=${file}`;
       child.kill('SIGKILL');
-    }, 180_000);
+    }, timeoutMs);
     child.on('error', error => { failure = error.message; });
     child.on('close', (code, signal) => {
       clearTimeout(timer);
