@@ -4845,6 +4845,10 @@ function registerDeletionRoutes(app) {
       let links = _linksMap.get(projectId) || [];
       if (draftSession && agent.controllerPid(draftSession) !== null) {
         try {
+          if (!links.length) {
+            const baseUrl = store.getProject(projectId)?.base_url;
+            if (baseUrl) await agent.run(draftSession, ['open', baseUrl]);
+          }
           const evalRes = await agent.run(draftSession, ['eval', '--stdin'], {
             stdin: `(() => { const o = location.origin; return Array.from(document.querySelectorAll('a[href]')).map(a => { try { const u = new URL(a.getAttribute('href'), location.href); return u.origin === o && !u.hash ? u.pathname : null; } catch { return null; } }).filter(Boolean); })()`,
           });
