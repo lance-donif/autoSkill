@@ -4847,12 +4847,16 @@ function registerDeletionRoutes(app) {
         try {
           if (!links.length) {
             const baseUrl = store.getProject(projectId)?.base_url;
-            if (baseUrl) await agent.run(draftSession, ['open', baseUrl]);
+            if (baseUrl) {
+              await agent.run(draftSession, ['open', baseUrl]);
+              await sleepMs(600);
+            }
           }
           const evalRes = await agent.run(draftSession, ['eval', '--stdin'], {
             stdin: `(() => { const o = location.origin; return Array.from(document.querySelectorAll('a[href]')).map(a => { try { const u = new URL(a.getAttribute('href'), location.href); return u.origin === o && !u.hash ? u.pathname : null; } catch { return null; } }).filter(Boolean); })()`,
           });
-          const cur = Array.isArray(evalRes?.result) ? [...new Set(evalRes.result)] : [];
+          const rawLinks = evalRes?.data?.result ?? evalRes?.result;
+          const cur = Array.isArray(rawLinks) ? [...new Set(rawLinks)] : [];
           if (cur.length > links.length) {
             links = [...new Set([...links, ...cur])];
             _linksMap.set(projectId, links);
