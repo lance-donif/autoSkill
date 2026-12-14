@@ -312,6 +312,7 @@ function buildOptimizationChecks(corpus) {
     ['saved_cases_in_open_receipt', () => /open[^\n]*回执[^\n]*saved_cases/.test(skill) && !READ_RESOURCES.includes('saved_cases')],
     ['drag_verify_destination', () => skill.includes('["drag","css=#from","css=#to"]') && /拖拽.*断言落点/.test(skill)],
     ['bind_dsh_before_action', () => /"open","[^"]+","--plan","TC-001"/.test(skill) && /case_id:"TC-001"/.test(skill)],
+    ['interaction_requires_effect', () => /交互页.*执行动作.*后态.*正文.*不算/.test(skill)],
     ['full_site_business_outcomes', () => /分批.*冻结.*执行/.test(skill) && /实际结果.*焦点.*Esc/.test(skill)],
     ['scoped_design_count', () => /限量[^\n]*scope\.set/.test(skill) && /checklist\.remaining/.test(skill)],
     ['dsh_assertion_shapes', () => {
