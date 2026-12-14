@@ -569,6 +569,9 @@ function isUniqueRef(rec, token) {
 }
 
 async function parseSpec(rec, token, rich = false, { fetchBox = true, browserSession = null, useAsync = false } = {}) {
+  if (token.startsWith('css=') && />>\s*nth\s*=\s*-?\d+\s*$/.test(token)) {
+    throw new RecordError('css= 只接受原生 CSS，不能追加 >> nth。请用 snapshot 重新获取目标 @编号或用唯一属性定位。', { code: 'validation_error' });
+  }
   if (token.startsWith('@')) {
     const ref = rec.refs?.[token.slice(1)];
     if (!ref) throw new RecordError(`引用 ${token} 已失效；先运行 snapshot 更新引用后再操作`, { code: 'stale_ref' });

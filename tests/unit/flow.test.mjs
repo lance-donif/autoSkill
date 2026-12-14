@@ -480,3 +480,9 @@ test('异步目录先出现空容器时等待显式链接，不能重复点击',
     await srv.close();
   }
 }));
+
+test('显式 CSS 混入 Playwright nth 时在操作前返回定位建议', async () => {
+  const { resolveTarget } = await import('../../skills/autoskill/app/autoskill/recorder/session.mjs');
+  await assert.rejects(resolveTarget({}, 'css=input[type=checkbox] >> nth=0', true, { browserSession: 'no-page' }),
+    { code: 'validation_error', message: /nth.*snapshot/ });
+});
