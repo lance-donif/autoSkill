@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { startHarness } from '../../scripts/dsh-harness.mjs';
+import * as taskReports from '../../skills/autoskill/app/autoskill/task-reports.mjs';
 import * as projects from '../../skills/autoskill/app/autoskill/projects.mjs';
 
 const executablePath = process.env.AUTOSKILL_CHROMIUM || '/usr/bin/chromium';
@@ -505,6 +506,14 @@ test('Upgrades 3 & 5: cross-conversation navigation path auto-reuse, <frameset> 
     }
     assert.ok(runData);
     assert.equal(runData.status, 'Pass');
+
+    const built = parseJsonResult(await harness.call('autoskill_task', {
+      operation: 'report.build',
+      request_id: 'conv2-report',
+      payload: { project_id: projectId, reason: '测试限定于第二会话的已执行项目' },
+    }, { sessionId: 'dsh-conv-2', agentId: 'agent-conv-2' }));
+    const report = taskReports.get(built.data.report_id, { root: workspace });
+    assert.ok(report.run_ids.includes(runId), 'checklist report must retain the replay in this task');
 
     const savedCase = projects.findCase(projectId, healCaseId, workspace);
     assert.ok(savedCase);

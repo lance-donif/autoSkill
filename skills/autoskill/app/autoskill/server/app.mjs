@@ -2924,8 +2924,20 @@ function checklistIds(checklist) {
   return checklist ? new Set(checklist.items.map(row => row.done).filter(Boolean)) : null;
 }
 
-function verificationIds(verification, checklist) {
+function verificationIds(verification, checklist, hostSessionId) {
   const recorded = checklist?.items.flatMap(row => row.run_ids ?? []) ?? [];
+  // Checklist ticks predate explicit regression runs. Keep the same host and task boundary.
+  if (hostSessionId && checklist?.task_id && checklist.items.some((item) => item.done)) {
+    const replays = database.rows(
+      `SELECT r.id FROM execution_requests e JOIN runs r ON r.id = e.run_id
+       WHERE e.scope = ? AND r.project_id = ? AND r.session_id = ? AND r.family = 'replay'
+         AND r.status IN ('Pass','Fail','Blocked') AND r.delete_requested = 0
+         AND EXISTS (SELECT 1 FROM results x WHERE x.run_id = r.id AND x.prerequisite = 0
+           AND x.case_id IN (SELECT value FROM json_each(?)))`,
+      [JSON.stringify(['dsh', hostSessionId]), checklist.project_id, checklist.task_id, JSON.stringify([...checklistIds(checklist)])],
+    );
+    for (const row of replays) recorded.push(row.id);
+  }
   return [...new Set([...(verification?.run_ids ?? []), ...recorded])];
 }
 
@@ -2951,7 +2963,7 @@ async function finishAbandonedSession(browserSession) {
     await taskReports.forProject(projectId, {
       requirement: null,
       deliveryDir: null,
-      verificationRunIds: verificationIds(verification, checklist),
+      verificationRunIds: verificationIds(verification, checklist, left.host_session_id),
       checklist,
       coverageReason: '会话在出报告前中断：系统已自动验证已保存的用例；没测到的部分下次打开同一网址接着测',
       blocker: null,
@@ -4861,7 +4873,7 @@ function registerDeletionRoutes(app) {
     const report = await taskReports.forProject(projectId, {
       requirement: body.requirement ?? null,
       deliveryDir: body.delivery_dir ?? null,
-      verificationRunIds: verificationIds(verification, checklist),
+      verificationRunIds: verificationIds(verification, checklist, hostSessionId),
       checklist,
       coverageReason,
       blocker: sessionBlocker,
