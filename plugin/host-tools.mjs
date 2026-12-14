@@ -473,6 +473,7 @@ const FIX_EXAMPLES = {
   'coverage.status': '{"operation":"coverage.status","request_id":"cov1","payload":{}}',
   'coverage.gaps': '{"operation":"coverage.gaps","request_id":"gap1","payload":{}}',
   'regression.prepare': '{"operation":"regression.prepare","request_id":"reg1","payload":{}}',
+  'knowledge.upsert': '{"operation":"knowledge.upsert","request_id":"kb1","payload":{"file":"quirks.md","title":"规则或坑点标题","content":"核实后的事实描述"}}',
 };
 
 function fixExampleFor(operation) {
@@ -814,7 +815,7 @@ export function toolDefinitions(service, ctx) {
   const browserOutput = createBrowserOutput(statusStore);
   return [{
     name: 'autoskill_read',
-    description: '只读查询 context/run/report/operation；report 核验文件（delivery=initial 初版，默认终交三件套）供 present 交付。',
+    description: '只读查询 context/run/report/operation/knowledge；knowledge 按需查项目历史路径、业务流与避坑知识（传 q 搜关键词或传 file 分段读，不传列目录）；report 核验文件供 present 交付。',
     parameters: {
       type: 'object',
       properties: {
@@ -830,6 +831,10 @@ export function toolDefinitions(service, ctx) {
             cycle_id: { type: 'string' },
             run_id: { type: 'string' },
             report_id: { type: 'string' },
+            content: { type: 'string', description: '仅 knowledge.upsert：核实后的业务规则、路径或坑点正文（严禁写入密码/Token）。' },
+            route: { type: 'string', description: '仅 knowledge.upsert：关联路由。' },
+            key: { type: 'string', description: '仅 knowledge.upsert：去重键（省略时按模块+标题去重更新）。' },
+            kind: { type: 'string', description: '仅 knowledge.upsert：条目分类。' },
             binding_id: { type: 'string' },
             limit: { type: 'integer' },
             cursor: { type: 'string' },
@@ -840,6 +845,11 @@ export function toolDefinitions(service, ctx) {
             revision_only: { type: 'boolean' },
             delivery: { type: 'string', enum: ['initial', 'final'] },
             task_id: { type: 'string', description: '原始任务编号，核对报告归属。' },
+            q: { type: 'string', description: '仅 knowledge：按关键词全文搜索项目知识库。' },
+            file: { type: 'string', description: '仅 knowledge：按文件名读取知识正文（如 routes.md、flows.md、quirks.md）。' },
+            offset: { type: 'integer', description: '仅 knowledge：分段读取起始字符偏移。' },
+            length: { type: 'integer', description: '仅 knowledge：单次读取字符长度（默认 4000）。' },
+            query: { type: 'string', description: '仅 knowledge：按文件名子串过滤列表。' },
           },
           additionalProperties: true,
         },
@@ -858,7 +868,7 @@ export function toolDefinitions(service, ctx) {
       rememberStepStatus(args, rawRes, cleanRes, statusStore);
       return cleanRes;
     },
-    isConcurrencySafe: (args) => args?.resource === 'context',
+    isConcurrencySafe: (args) => args?.resource === 'context' || args?.resource === 'knowledge',
     presentCall: (args) => presentation(args),
     presentResult: (args, result) => presentation(args, result),
   }, {

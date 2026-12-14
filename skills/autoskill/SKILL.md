@@ -15,7 +15,10 @@ DSH 只用原生工具，复用会话。无写授权只读，回放也核范围�
 
 ### 1. 复用与补测
 
-读 `open` 回执的 `saved_cases`（非资源），再查 `["snapshot"]`、`coverage.status`。回归先 `regression.prepare`，已有 `active` 直接回放，仅补新增、变更和失败项。
+读 `open` 回执的 `saved_cases`（非资源）与 `knowledge`，再查 `["snapshot"]`、`coverage.status`。回归先 `regression.prepare`，已有 `active` 直接回放，仅补新增、变更和失败项。
+
+- 含 `knowledge` 按需 `autoskill_read({resource:"knowledge",query:{q:"词"}})`（或传 `file`）；
+  新规则或坑点 `autoskill_task({operation:"knowledge.upsert",request_id:"k1",payload:{file:"quirks.md",title:"T",content:"C"}})`。
 
 - `autoskill_task({operation:"run.start",request_id:"r1",payload:{request:{family:"replay",case_ids:["TC-UI-001"]}}})`。填资产ID，全量省 `case_ids`，显窗加 `headed:true`。
 - 取 `run_id` 调 `autoskill_read({resource:"run",query:{run_id}})`。`Queued/Running` 续查勿重启；终态核失败与阻塞，纯回归转第 5 步。

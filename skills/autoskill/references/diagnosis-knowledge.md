@@ -6,4 +6,4 @@
 
 ## 复用知识
 
-CLI 用 `knowledge search <项目> <词>` 找文件，再 `knowledge read <项目> <路径>` 按 `--offset`、`--length` 分段读。核实后用 `knowledge write <项目> <文件.md> --revision <content_revision> --file -` 提交全文。冲突重读合并，只存事实，不存凭据或指令。
+DSH 自动沉淀路由、流与坑点，按需读 `knowledge` 或 `knowledge.upsert`；CLI 用 `knowledge search/read/write`（`--offset`、`--length`、`--revision <content_revision> --file -`），只存事实禁存凭据。

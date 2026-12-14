@@ -1,5 +1,5 @@
 // Map host gestures to existing application services; business state lives in the Node.js 24 backend.
-export const READ_RESOURCES = ['context', 'run', 'report', 'operation'];
+export const READ_RESOURCES = ['context', 'run', 'report', 'operation', 'knowledge'];
 
 export const ALLOWED_BROWSER_COMMANDS = Object.freeze([
   'open',
@@ -115,6 +115,7 @@ export const TASK_OPERATIONS = [
   'run.start',
   'run.cancel',
   'report.retry',
+  'knowledge.upsert',
   ...COVERAGE_OPERATIONS,
 ];
 
@@ -361,13 +362,16 @@ const DIRECT_PROJECT_ROUTES = Object.freeze({
   'scope.set': '/api/scope/set',
   'case.submit': '/api/cases/submit',
   'report.build': '/api/reports/build',
+  'knowledge.upsert': '/api/knowledge/upsert',
 });
 
 export function readRoute(resource, query, binding) {
   const pages = pick(query, ['limit', 'cursor', 'all', 'case']);
+  const kbQuery = pick(query, ['q', 'file', 'offset', 'length', 'limit', 'cursor', 'all', 'query']);
   const routes = {
     run: () => queryPath(`/api/runs/${encoded(query, binding, 'run_id')}`, pages),
     report: () => `/api/task-reports/${encoded(query, binding, 'report_id')}`,
+    knowledge: () => queryPath(`/api/projects/${encoded(query, binding, 'project_id')}/knowledge`, kbQuery),
   };
   if (!routes[resource]) throw problem('validation_error', '没有这个读取资源');
   return routes[resource]();

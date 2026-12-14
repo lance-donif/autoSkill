@@ -9,6 +9,7 @@ import * as explorationMod from '../exploration/index.mjs';
 import * as fileChanges from '../file-changes.mjs';
 import { isRecord, sha256, stableJson } from '../files.mjs';
 import * as inventoryMod from '../inventory/index.mjs';
+import * as knowledgeSync from '../knowledge-sync.mjs';
 import { PageError } from '../paging.mjs';
 import * as planMod from '../plan.mjs';
 import { readRequirementRecords } from '../project-files.mjs';
@@ -779,6 +780,7 @@ export function handleInventoryScan(projectId, body) {
     source: body?.source ?? 'dom',
   });
   const inventory = inventoryMod.getInventory(projectId, { includeTransitions: true });
+  knowledgeSync.syncInventoryKnowledge(projectId, body, inventory);
   return {
     project_id: projectId,
     revision_id: ingested?.revision_id ?? null,
@@ -1000,6 +1002,9 @@ export function handleDesignAppend(projectId, body, session, hostSessionId = '')
     taskId: session,
     session,
   });
+  if (Array.isArray(body?.out_of_scope) && body.out_of_scope.length > 0) {
+    knowledgeSync.syncOutOfScopeKnowledge(projectId, body.out_of_scope);
+  }
   if ((appended.appended > 0 || appended.updated > 0) && !appended.idempotent_replay) {
     const persisted = syncPersistedDesignArtifacts(projectId, session, hostSessionId);
     if (hostSessionId && hostSessionId !== session && appended.frozen_at) {

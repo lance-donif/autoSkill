@@ -32,6 +32,7 @@ import * as failureContextMod from '../failure-context.mjs';
 import { isFile, isRecord } from '../files.mjs';
 import * as inventoryMod from '../inventory/index.mjs';
 import * as knowledgeMod from '../knowledge.mjs';
+import * as knowledgeSync from '../knowledge-sync.mjs';
 import * as observedTestIds from '../observed-testids.mjs';
 import * as paths from '../paths.mjs';
 import * as platformAccounts from '../platform-accounts.mjs';
@@ -3342,7 +3343,10 @@ async function executeBrowserRaw(body, request) {
           browserDraft.recordRawStep(browserSession, ['close'], draftMeta);
         } else {
           const blocker = browserDraft.classifyEnvironmentBlocker(error, { op: args[0], projectId });
-          if (blocker) browserDraft.recordBlocker(browserSession, blocker, draftMeta);
+          if (blocker) {
+            browserDraft.recordBlocker(browserSession, blocker, draftMeta);
+            if (projectId) knowledgeSync.syncBlockerKnowledge(projectId, blocker);
+          }
           // A browser that keeps timing out will not recover by retrying: open the gate so the model can deliver and stop.
           else if (/浏览器命令超时/.test(String(error.message)) && browserDraft.noteEnvFailure(browserSession) >= MAX_BROWSER_ENV_FAILURES) {
             browserDraft.recordBlocker(browserSession, {
@@ -3514,6 +3518,10 @@ async function executeBrowserRaw(body, request) {
       const titles = resumed ? [...new Set(savedCases(resumed).map((item) => String(item.title).slice(0, 30)))] : [];
       if (titles.length) {
         result = { ...result, saved_cases: titles.slice(0, 15), ...(titles.length > 15 ? { saved_total: titles.length } : {}), note: '历史资产仅供复用，本轮按清单执行，复测优先处理未通过项' };
+      }
+      const kbSummary = resumed ? knowledgeSync.summarizeProjectKnowledge(resumed) : null;
+      if (kbSummary) {
+        result = { ...result, knowledge: kbSummary };
       }
     }
     if (isDshHost && args[0] === 'eval' && isRecord(result)) {
@@ -4494,6 +4502,14 @@ function registerDeletionRoutes(app) {
         else if (caseFrameKeys({ actions: replayed }).length) browserDraft.setEntry(draftSession, { route: startRoute, actions: replayed });
       }
     }
+    await knowledgeSync.syncCaseKnowledge(projectId, {
+      submitted,
+      publishedIds: Array.isArray(receipt?.published_ids) ? receipt.published_ids : [],
+      landedUrl: (await currentUrl().catch(() => '')) || draft?.last_url || '',
+      pathInfo: receipt?.path ?? null,
+      declaredBug,
+      stagedId,
+    });
     let stepStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession || '', agentId);
     const pendingInvFeatures = projectId
       ? (inventoryMod.getInventory(projectId)?.summary?.pending_features ?? 0)
@@ -5041,12 +5057,61 @@ function registerContextRoutes(app) {
     return failureContextMod.read(request.path_params.project_id, { runId, executionAttemptId, caseId });
   });
 
-  app.get('/api/projects/{project_id}/knowledge', ({ request }) => (
-    contextServiceMod.knowledge(request.path_params.project_id, {
+  app.get('/api/projects/{project_id}/knowledge', ({ request }) => {
+    const pid = request.path_params.project_id;
+    const qp = request.query_params;
+    const fileParam = String(qp.get('file', '') || '').trim();
+    if (fileParam) {
+      const rawOffset = Number.parseInt(qp.get('offset', '0') || '0', 10);
+      const rawLength = Number.parseInt(qp.get('length', '4000') || '4000', 10);
+      return contextServiceMod.readKnowledge(pid, fileParam, {
+        offset: Number.isInteger(rawOffset) && rawOffset >= 0 ? rawOffset : 0,
+        length: Number.isInteger(rawLength) && rawLength > 0 ? Math.min(rawLength, 12000) : 4000,
+        allItems: qp.get('all') === 'true' || qp.get('all') === '1',
+      });
+    }
+    const qParam = String(qp.get('q', '') || '').trim();
+    if (qParam) {
+      const rawLim = Number.parseInt(qp.get('limit', '20') || '20', 10);
+      return knowledgeMod.search(pid, qParam, {
+        limit: Number.isInteger(rawLim) && rawLim > 0 ? Math.min(rawLim, 100) : 20,
+      });
+    }
+    const listing = contextServiceMod.knowledge(pid, {
       ...readerOptions(request),
-      query: request.query_params.get('query', ''),
-    })
-  ));
+      query: qp.get('query', ''),
+    });
+    return {
+      ...listing,
+      summary: knowledgeSync.summarizeProjectKnowledge(pid),
+    };
+  });
+
+  app.post('/api/knowledge/upsert', { body: { required: true } }, ({ request, body }) => {
+    const isTrusted = request.headers.get('x-autoskill-bridge') === '1' || request.headers.get('x-autoskill-host') === 'dsh';
+    if (!isTrusted || request.headers.get('origin')) {
+      throw new HttpException(403, '只接受本地受信任宿主或命令行的知识写入请求');
+    }
+    const hostSessionId = decodeIdentityHeader(request, 'x-autoskill-host-session') || '';
+    const taskSessionId = decodeIdentityHeader(request, 'x-autoskill-session') || '';
+    const agentId = decodeIdentityHeader(request, 'x-autoskill-agent-id') || '';
+    const bindingId = String(request.headers.get('x-autoskill-workflow-binding') || '').trim();
+    const fallbackDraft = browserDraft.findDraftForHostSession(hostSessionId, {
+      taskSessionId,
+      ...(agentId ? { agentId } : {}),
+      ...(bindingId ? { bindingId } : {}),
+    });
+    const projectId = resolveOrAutoBindProject({
+      projectId: String(body.project_id || '').trim(),
+      hostSessionId,
+      taskSessionId,
+      browserSession: String(body.browser_session || fallbackDraft?.session || ''),
+      targetUrl: String(body.url || fallbackDraft?.start_url || ''),
+      dshHost: request.headers.get('x-autoskill-host') === 'dsh',
+    });
+    if (!projectId) throw new Error('knowledge.upsert 需要有效的 project_id（或先用 autoskill_browser 打开被测网址绑定项目）');
+    return knowledgeSync.upsertAiKnowledgeNote(projectId, body);
+  });
 
   app.get('/api/projects/{project_id}/knowledge-search', {
     query: { q: { type: 'str' }, limit: { type: 'int', default: 50 } },

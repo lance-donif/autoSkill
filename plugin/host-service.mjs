@@ -597,7 +597,8 @@ export class HostService {
       && context.reports?.[0]?.report_id
         ? { ...query, report_id: context.reports[0].report_id }
         : query;
-    const route = readRoute(args.resource, effectiveQuery, context.binding ?? identity);
+    const routeBinding = context.binding ? { ...identity, ...context.binding, project_id: context.binding.project_id || identity.project_id } : identity;
+    const route = readRoute(args.resource, effectiveQuery, routeBinding);
     const data =
       args.resource === 'run'
         ? await this.readRun(identity, query, signal, cached)

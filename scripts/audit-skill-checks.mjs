@@ -336,6 +336,10 @@ function buildOptimizationChecks(corpus) {
       && /(?:写操作|写入)[^\n]*(?:禁|勿)[^\n]*盲猜/.test(recording)],
     ['coverage_gaps_filter_and_cursor', () => skill.includes('coverage.gaps')
       && ['feature_ids', 'priority', 'cursor'].every((field) => skill.includes(field))],
+    ['dsh_knowledge_ondemand_and_upsert', () => READ_RESOURCES.includes('knowledge')
+      && MODEL_TASK_OPERATIONS.includes('knowledge.upsert')
+      && skill.includes('resource:"knowledge"')
+      && skill.includes('operation:"knowledge.upsert"')],
   ];
 }
 

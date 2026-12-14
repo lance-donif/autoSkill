@@ -1,6 +1,6 @@
 # CLI 命令速查
 
-技能目录用 `./autoskill`（Windows 用 `autoskill.cmd`），下文省略前缀。固定 `AUTOSKILL_SESSION` 或在子命令前加 `--session <ID>`，勿放在 `browser` 后。宿主提供 `--runtime-context`、`--host-session` 时沿用。
+技能目录用 `./autoskill`（Win 用 `autoskill.cmd`）。固定 `AUTOSKILL_SESSION` 或子命令前加 `--session <ID>`（勿放 `browser` 后），沿用宿主的 `--runtime-context`、`--host-session`。
 
 ## 先查再录
 
@@ -11,7 +11,7 @@
 
 ## 最小示例
 
-假设 `autoskill` 在 PATH，免登录项目 shop 入口为已支付订单。按实际页面替换数据与定位，逐条核对结果。`--file -` 读标准输入。
+免登录 shop 入口为已支付订单（按实页替换，`--file -` 读标准输入）：
 
 ```sh
 autoskill --session qa1 plan write shop --file - <<'EOF'
