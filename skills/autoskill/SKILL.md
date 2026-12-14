@@ -23,7 +23,7 @@ DSH 只用原生工具，复用会话。无写授权只读，回放也核范围�
 ### 2. 定范围、登录、盘点
 
 完整测试等异步列表加载，分页去重列全入口与子页功能。分批盘点→等价类选代表值、适用边界测界上及内外→冻结→执行。枚举逐项测，开关测开和关。可达不算功能通过。
-逐例断言实际结果。禁用焦点、Esc、离页消失代替功能验证。
+逐例断言实际结果，禁用焦点、Esc、离页消失代替功能验证。
 无控件也验表格值、图片替代文本。空白核预期，未登记入口计缺口。
 
 - 限量勿扩项或重复 scope.set。文件先 `scope.set` 传 `{file:"<绝对路径>"}`；返 `document` 按 `next_offset` 用原文件与 `offset` 读完，再传 `{items:["验证…"]}`。勿覆盖已有清单，沿用 `scope.remaining` 编号。
@@ -34,11 +34,11 @@ DSH 只用原生工具，复用会话。无写授权只读，回放也核范围�
 - 拖拽 `["drag","css=#from","css=#to"]`，断言落点内容或顺序变化。
 - 各页 `inventory.scan` 传实测 `{url,module,visible_controls:[{feature_id,role,label,selector}]}`，`inventory.next` 查漏。不同入口的独立功能禁共用 `feature_id`。未知约束注原因。
 
-### 3. 冻结设计
+### 3. 冻结
 
 冻结前逐例写明控件、输入或动作、可观察的具体预期。禁套模板凑数，按目标去重，不适用项列依据。
 
-1. `design.generate` 后 `design.append` 传 `{features,scenarios,cases}` 补漏。同批关联。场景含 `scenario_id,feature_id,type,method,expected`，据实测成功、失败、权限及状态转换。
+1. `design.generate` 后 `design.append` 传 `{features,scenarios,cases}` 补漏。同批关联。场景 `scenario_id,feature_id,type,method,expected`，据实测成功、失败、权限及状态转换。
    分区 `method:"equivalence"`，边界 `method:"boundary"`，负例加 `expect_outcome:"reject"`。
    用例 `case_id,feature_id,scenario_id,module,title,preconditions,steps,expected`，预期取自需求；排除列 `out_of_scope:[{target,reason}]`。
 2. `autoskill_task({operation:"design.review",request_id:"d1",payload:{freeze:true}})` 须见 `approved:true`、`READY`、`design_version`、`design_hash`。
@@ -56,14 +56,14 @@ DSH 只用原生工具，复用会话。无写授权只读，回放也核范围�
   清单 `item:1`（填 `n`）沿用原文。不测登录但需登录交 `as_login:true`；登录前校验及公开页用 `no_login:true`。真缺陷留断言加 `"bug":"实际现象"`，禁改松预期。
 - 核 `[回放]` 与 `published_ids`；空列表勿报通过，按[排障](references/troubleshooting.md)区分待验、复用与失败。
 
-### 5. 核对并交付
+### 5. 交付
 
-补测后按第 1 步回归。核 `coverage.status`、`coverage.gaps` 后调 `report.build`；`coverage_incomplete` 先补缺口，确不能测才传 `{reason:"原因"}`。
+查 `coverage.status`、`coverage.gaps`。有可执行缺口继续分批补测，清零后按第 1 步回归再调 `report.build`。`coverage_incomplete` 仅无法测时传 `{reason:"原因"}`。
 
 按入口逐例核断言、证据和回放，查 `checklist.remaining`。未测、阻塞、缺证或回放失败禁报全过。仅 `complete` 算完成，`incomplete` 披露 `incomplete_reasons`。按 `[交付]` 分报覆盖率、入库、缺陷与待修项。
 
-取本次 `data.report_id` 和 `data.report.task_id` 调 `autoskill_read({resource:"report",query:{report_id,task_id}})`。
-仅 `host_files.status` 为 `verified` 时把 `host_files.present_input` 交宿主 `present`，成功后才称已交付 `autoSkill交付/` 下 14 列 Excel、覆盖率报告和 Bug 清单。
+取 `data.report_id` 和 `data.report.task_id` 调 `autoskill_read({resource:"report",query:{report_id,task_id}})`。
+仅 `host_files.status` 为 `verified` 时把 `host_files.present_input` 交宿主 `present`，成功才称交付 `autoSkill交付/` 下 14 列 Excel、覆盖率报告和 Bug 清单。
 
 ## 非 DSH 终端
 

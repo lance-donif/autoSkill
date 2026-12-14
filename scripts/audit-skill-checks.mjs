@@ -304,6 +304,7 @@ function buildOptimizationChecks(corpus) {
     ['dynamic_entry_inventory', () => /异步.*分页.*去重.*入口/.test(skill)],
     ['dsh_discrete_controls', () => /枚举.*逐项.*开关.*开.*关/.test(skill)],
     ['partition_oracles', () => /等价类.*代表值/.test(skill) && /边界.*内.*外/.test(skill)],
+    ['exhaust_executable_gaps', () => /可执行.*缺口.*继续.*清零.*report\.build/.test(skill)],
     ['case_evidence_reconciliation', () => /逐例.*断言.*证据.*回放/.test(skill) && /未测.*阻塞.*缺证.*禁报/.test(skill)],
     ['full_site_function_denominator', () => /完整测试.*子页.*等价类.*边界/.test(skill) && /可达.*不算功能/.test(skill)],
     ['saved_cases_in_open_receipt', () => /open[^\n]*回执[^\n]*saved_cases/.test(skill) && !READ_RESOURCES.includes('saved_cases')],
