@@ -5,6 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { startHarness } from '../../scripts/dsh-harness.mjs';
+import { one } from '../../skills/autoskill/app/autoskill/database.mjs';
+import { read as readEvidence } from '../../skills/autoskill/app/autoskill/failure-context.mjs';
+import { contentHash } from '../../skills/autoskill/app/autoskill/execution-inputs.mjs';
 import * as taskReports from '../../skills/autoskill/app/autoskill/task-reports.mjs';
 import * as projects from '../../skills/autoskill/app/autoskill/projects.mjs';
 
@@ -519,6 +522,12 @@ test('Upgrades 3 & 5: cross-conversation navigation path auto-reuse, <frameset> 
 
     const savedCase = projects.findCase(projectId, healCaseId, workspace);
     assert.ok(savedCase);
+    const result = one('SELECT case_content_hash, detail FROM results WHERE run_id = ? AND case_id = ? AND prerequisite = 0',
+      [runId, healCaseId], workspace);
+    const attempt = JSON.parse(result.detail).attempts.at(-1);
+    const evidence = readEvidence(projectId, { root: workspace, runId, caseId: healCaseId, executionAttemptId: attempt.id });
+    assert.equal(evidence.receipt_sha256, attempt.sha256);
+    assert.notEqual(result.case_content_hash, contentHash(savedCase), 'the promoted locator still needs a new replay');
     const clickStep = savedCase.extensions.automation.actions.find((a) => a.action === 'click');
     assert.ok(clickStep);
     assert.notEqual(JSON.stringify(clickStep.locators[0]).includes('btn-v1'), true);

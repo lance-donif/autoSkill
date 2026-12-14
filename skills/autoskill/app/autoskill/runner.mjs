@@ -2189,7 +2189,7 @@ function promoteHealedLocatorsForRun(run) {
   if (!run?.id || !run?.project_id) return;
   try {
     const passedRows = database.rows(
-      "SELECT id, case_id, detail FROM results WHERE run_id = ? AND status = 'Pass'",
+      "SELECT case_id, detail FROM results WHERE run_id = ? AND status = 'Pass'",
       [run.id],
     );
     for (const row of passedRows) {
@@ -2210,14 +2210,6 @@ function promoteHealedLocatorsForRun(run) {
       const updated = applyLocatorHealsToCase(rawItem, heals);
       if (!updated) continue;
       projects.saveCases(run.project_id, [updated], { expectedHashes: { [saved.id]: oldHash } });
-      const refreshed = projects.findCase(run.project_id, saved.id);
-      if (refreshed) {
-        const newHash = executionInputs.contentHash(refreshed);
-        database.execute(
-          'UPDATE results SET case_content_hash = ? WHERE id = ?',
-          [newHash, row.id],
-        );
-      }
     }
   } catch (error) {
     runtimeLog.warn('runner', 'locator_heal_promote.failed', { exc: error, run_id: run.id, project_id: run.project_id });
