@@ -166,7 +166,8 @@ const SCROLL_INTO_VIEW_FN = (el) => {
     }
   }
   if (outside || covered) {
-    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    const align = rect.width > vw || rect.height > vh ? 'nearest' : 'center';
+    el.scrollIntoView({ block: align, inline: align, behavior: 'instant' });
     return true;
   }
   return false;
@@ -212,8 +213,12 @@ const INSPECT_ACTIONABILITY_FN = (el, actionOp) => {
   const sampleRect = clientRects.length > 1 ? clientRects[0] : rect;
   const vw = win.innerWidth || doc.documentElement?.clientWidth || 0;
   const vh = win.innerHeight || doc.documentElement?.clientHeight || 0;
-  const cx = sampleRect.left + sampleRect.width / 2;
-  const cy = sampleRect.top + sampleRect.height / 2;
+  // Oversized targets cannot fit after scrolling. Hit-test their visible portion.
+  const midpoint = (start, size, limit) => limit > 0 && size > limit
+    ? (Math.max(0, start) + Math.min(limit, start + size)) / 2
+    : start + size / 2;
+  const cx = midpoint(sampleRect.left, sampleRect.width, vw);
+  const cy = midpoint(sampleRect.top, sampleRect.height, vh);
   const canHover = rect.width > 0 && rect.height > 0 && hostStyle.display !== 'none'
     && (vw <= 0 || vh <= 0 || (cx >= 0 && cy >= 0 && cx < vw && cy < vh));
   if (
