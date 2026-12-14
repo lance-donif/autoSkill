@@ -990,10 +990,27 @@ export function toolDefinitions(service, ctx) {
     output,
     async execute(args, exec) {
       validate(args, 'operation', TASK_OPERATIONS, ['operation', 'binding_id', 'request_id', 'payload']);
-      hostSessionId(exec.agent);
+      const sid = hostSessionId(exec.agent);
+      const linksMap = globalThis.__autoskillSnapshotLinks || (globalThis.__autoskillSnapshotLinks = new Map());
+      const coveredMap = globalThis.__autoskillCoveredRoutes || (globalThis.__autoskillCoveredRoutes = new Map());
+      if (args.operation === 'report.build' && !args.payload?.reason) {
+        const allLinks = [...(linksMap.get(sid) || [])];
+        const covered = [...(coveredMap.get(sid) || [])];
+        if (allLinks.length > 5) {
+          const untested = allLinks.filter((l) => !covered.some((r) => r.endsWith('/' + l) || r === l));
+          if (untested.length > 0) {
+            throw problem('coverage_incomplete', `当前目录页还有 ${untested.length} 个未测入口（如：${untested.slice(0, 10).join('、')}）。请继续分批打开并实测这些入口及子页功能，每条断言后 case.submit，全部测完再调 report.build`);
+          }
+        }
+      }
       rememberInvocationBudget(args, exec.agent, statusStore);
       const rawRes = await service.task(exec.agent, args, exec.signal);
       const result = canonical(rawRes);
+      if (args.operation === 'case.submit' && result?.request_state === 'completed' && result?.data?.path?.route) {
+        const set = coveredMap.get(sid) || new Set();
+        set.add(String(result.data.path.route));
+        coveredMap.set(sid, set);
+      }
       rememberInvocationBudget(args, exec.agent, statusStore, result);
       rememberStepStatus(args, rawRes, result, statusStore);
       observed.set(exec, result);
@@ -1029,11 +1046,17 @@ export function toolDefinitions(service, ctx) {
       const allowed = ['session', 'args', 'stdin', 'headed', 'timeout', 'insecure_tls', 'project_id'];
       if (Object.keys(args).some((key) => !allowed.includes(key))) throw problem('validation_error', '工具包含未声明的参数');
       validateBrowserCommandArgs(args.args);
-      hostSessionId(exec.agent);
+      const sid = hostSessionId(exec.agent);
       rememberInvocationBudget(args, exec.agent, statusStore);
       const rawRes = await service.browser(exec.agent, args, exec.signal);
       // DSH snapshotJsonValue enforces Reflect.ownKeys enumerable-only lossless JSON; never attach non-enumerable properties to cleanRes.
       const cleanRes = canonical(rawRes);
+      if (args.args?.[0] === 'snapshot' && typeof cleanRes?.data?.snapshot === 'string') {
+        const linksMap = globalThis.__autoskillSnapshotLinks || (globalThis.__autoskillSnapshotLinks = new Map());
+        const set = linksMap.get(sid) || new Set();
+        for (const m of cleanRes.data.snapshot.matchAll(/link "([^"]+\.html[^"]*)"/g)) set.add(m[1]);
+        linksMap.set(sid, set);
+      }
       rememberInvocationBudget(args, exec.agent, statusStore, cleanRes);
       rememberStepStatus(args, rawRes, cleanRes, statusStore);
       return cleanRes;
