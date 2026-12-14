@@ -420,7 +420,7 @@ test('Upgrades 3 & 5: cross-conversation navigation path auto-reuse, <frameset> 
       request_id: 'conv2-scope-1',
       payload: {
         project_id: projectId,
-        items: ['新对话自动复用历史前置导航提交核销码', '验证核销入账按钮点击与定位器自愈晋升'],
+        items: ['新对话自动复用历史前置导航提交核销码', '验证核销入账按钮点击与定位器自愈晋升', '验证过期核销码被拒绝'],
       },
     }, { sessionId: 'dsh-conv-2', agentId: 'agent-conv-2' }));
 
@@ -514,6 +514,8 @@ test('Upgrades 3 & 5: cross-conversation navigation path auto-reuse, <frameset> 
     }, { sessionId: 'dsh-conv-2', agentId: 'agent-conv-2' }));
     const report = taskReports.get(built.data.report_id, { root: workspace });
     assert.ok(report.run_ids.includes(runId), 'checklist report must retain the replay in this task');
+    assert.equal(built.data.status, 'incomplete');
+    assert.ok(built.data.incomplete_reasons.some((reason) => reason.startsWith('scope_remaining')));
 
     const savedCase = projects.findCase(projectId, healCaseId, workspace);
     assert.ok(savedCase);

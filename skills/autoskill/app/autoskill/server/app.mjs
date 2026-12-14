@@ -4888,7 +4888,7 @@ function registerDeletionRoutes(app) {
       ...(verification?.timed_out ? ['verification_timeout：冷启验真仍在进行，请稍后再调一次 report.build 等待结果'] : []),
       ...(leftovers.some((item) => item.candidate_status === 'blocked') ? ['cases_blocked：有用例受阻未能验真，详见测试报告'] : []),
       ...(!verification?.timed_out && leftovers.some((item) => item.candidate_status === 'pending') ? ['cases_not_verified：有用例尚未验真'] : []),
-      ...(scopeLeft && !coverageReason ? [`scope_remaining：清单还有 ${scopeLeft} 条没测（${scopeAfter.remaining.map(scopeLine).join('；')}${scopeLeft > scopeAfter.remaining.length ? ' 等' : ''}）`] : []),
+      ...(scopeLeft ? [`scope_remaining：清单还有 ${scopeLeft} 条没测（${scopeAfter.remaining.map(scopeLine).join('；')}${scopeLeft > scopeAfter.remaining.length ? ' 等' : ''}）`] : []),
       ...(inLibrary + leftovers.length > 0 && businessCaseCount(projectId) === 0 ? ['no_business_cases：只保存了登录用例'] : []),
       ...(crudAfter.gaps.length && !coverageReason && !scopeAfter && crudApplies(projectId, activePage) ? [`crud_gaps：${crudAfter.gaps.map((row) => `${row.module} 未测 ${row.missing.join('、')}`).join('；')}`] : []),
       ...(sessionBlocker ? [`environment_blocker：${String(sessionBlocker.reason || sessionBlocker.category || '')}`] : []),
