@@ -4838,19 +4838,27 @@ function registerDeletionRoutes(app) {
         ...(zeroStatus ? { step_status: zeroStatus } : {}),
       };
     }
-    // Check same-origin links on active browser page against covered case routes
+    // Check same-origin links on active browser page (or previously discovered on this project) against covered case routes
+    const _linksMap = globalThis.__autoskillDiscoveredLinks || (globalThis.__autoskillDiscoveredLinks = new Map());
     let untestedLinks = [];
-    if (isDshHost && body.verify !== false && !coverageReason && draftSession && agent.controllerPid(draftSession) !== null) {
-      try {
-        const evalRes = await agent.run(draftSession, ['eval', '--stdin'], {
-          stdin: `(() => { const o = location.origin; return Array.from(document.querySelectorAll('a[href]')).map(a => { try { const u = new URL(a.getAttribute('href'), location.href); return u.origin === o && !u.hash ? u.pathname : null; } catch { return null; } }).filter(Boolean); })()`,
-        });
-        const links = Array.isArray(evalRes?.result) ? [...new Set(evalRes.result)] : [];
-        if (links.length > 5) {
-          const coveredRoutes = new Set((store.listCases(projectId) || []).map((c) => String(c.route || c.start_route || '').split('?')[0]).filter(Boolean));
-          untestedLinks = links.filter((p) => !coveredRoutes.has(p));
-        }
-      } catch { /* ignore eval errors */ }
+    if (isDshHost && body.verify !== false && !coverageReason) {
+      let links = _linksMap.get(projectId) || [];
+      if (draftSession && agent.controllerPid(draftSession) !== null) {
+        try {
+          const evalRes = await agent.run(draftSession, ['eval', '--stdin'], {
+            stdin: `(() => { const o = location.origin; return Array.from(document.querySelectorAll('a[href]')).map(a => { try { const u = new URL(a.getAttribute('href'), location.href); return u.origin === o && !u.hash ? u.pathname : null; } catch { return null; } }).filter(Boolean); })()`,
+          });
+          const cur = Array.isArray(evalRes?.result) ? [...new Set(evalRes.result)] : [];
+          if (cur.length > links.length) {
+            links = [...new Set([...links, ...cur])];
+            _linksMap.set(projectId, links);
+          }
+        } catch { /* ignore eval errors */ }
+      }
+      if (links.length > 5) {
+        const coveredRoutes = new Set((store.listCases(projectId) || []).map((c) => String(c.route || c.start_route || '').split('?')[0]).filter(Boolean));
+        untestedLinks = links.filter((p) => !coveredRoutes.has(p));
+      }
     }
     // Ask once for CRUD/scope gaps; keep blocking while untested page controls or links remain unless reason is given.
     if (isDshHost && body.verify !== false && !coverageReason && (pagesBefore.length || untestedLinks.length || ((gapsBefore.length || scopeOpen) && !_crudBounced.has(bounceKey)))) {
