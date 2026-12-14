@@ -447,3 +447,36 @@ test('拖拽保留两端定位，冷启后校验落点，重复目标拒绝拖�
     await browser.close();
   }
 }));
+
+test('异步目录先出现空容器时等待显式链接，不能重复点击', browserTest, () => withTempWorkspace(async root => {
+  const srv = await startTestServer(root);
+  const site = createServer((_req, res) => {
+    res.setHeader('content-type', 'text/html');
+    res.end(`<ul></ul><script>
+      window.count = 0;
+      setTimeout(() => {
+        const link = document.createElement('a');
+        link.href = '#result';
+        link.textContent = 'Go';
+        link.onclick = () => document.title = String(++window.count);
+        document.querySelector('ul').append(link);
+      }, 1200);
+    </script>`);
+  });
+  await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
+  const raw = (...args) => srv.request('/api/browser/raw', {
+    method: 'POST', headers: { 'x-autoskill-bridge': '1' }, body: { args, session: 'late-links', headed: false },
+  });
+  try {
+    const opened = await raw('open', toBrowserLoopbackUrl(`http://127.0.0.1:${site.address().port}`));
+    assert.equal(opened.status, 200, opened.text);
+    const click = await raw('click', 'css=ul > a');
+    assert.equal(click.status, 200, click.text);
+    const title = await raw('get', 'title');
+    assert.equal(title.json.data.title, '1', title.text);
+  } finally {
+    await raw('close');
+    site.close();
+    await srv.close();
+  }
+}));

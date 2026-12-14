@@ -664,6 +664,14 @@ export async function resolveTarget(rec, token, rich = false, { browserSession =
     spec = await parseSpec(rec, token, rich, callOpts);
     if (preferTop && spec.locator) spec.preferTop = true;
     found = await describeSpec(spec, rec, callOpts);
+    // Only re-read the DOM before an action. Snapshot references must never be retried.
+    if (!found && preferTop && useAsync && token.startsWith('css=')) {
+      const deadline = performance.now() + 2500;
+      while (!found && performance.now() < deadline) {
+        await sleepMs(150);
+        found = await describeSpec(spec, rec, callOpts);
+      }
+    }
     if (!(found?.locators?.length) && preferTop && token.startsWith('text=')) {
       found = await looseTextTarget(rec, token, callOpts);
       loose = Boolean(found?.locators?.length);
