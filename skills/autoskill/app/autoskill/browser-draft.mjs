@@ -694,6 +694,22 @@ export function assertFormalBrowserWriteAllowed(sessionOrArgs, opOrOpts, maybeAr
 }
 
 function resolveOperationMode(op, current, opts = {}, args = [], found = null) {
+  if (!opts.mode && current.mode === EXECUTION_MODES.EXPLORE) {
+    const pid = String(opts.projectId || current.project_id || '').trim();
+    const frozenNow = pid
+      ? resolveFrozenDraftDesign(pid, {
+          ...opts,
+          taskSessionId: opts.taskSessionId || current.task_session_id,
+          hostSessionId: opts.hostSessionId || current.host_session_id,
+          session: current.session,
+          root: opts.root,
+        })
+      : null;
+    if (frozenNow?.design_hash) {
+      current.mode = '';
+      current.design_hash = frozenNow.design_hash;
+    }
+  }
   const requested = opts.mode || current.mode || '';
   const isLogin = Boolean(opts.isLogin ?? opts.is_login);
   const verdict = assertFormalBrowserWriteAllowed(current.session, op, args, {

@@ -121,6 +121,12 @@ function optionalStructuredFields(source) {
   for (const [key, value, maxLen] of pairs) {
     if (value) fields[key] = value.slice(0, maxLen);
   }
+  for (const listKey of ['covers', 'boundary_ids', 'equivalence_ids', 'requirement_ids']) {
+    if (Array.isArray(source[listKey])) {
+      const cleaned = [...new Set(source[listKey].map(clean).filter(Boolean))].slice(0, 40);
+      if (cleaned.length) fields[listKey] = cleaned;
+    }
+  }
   if (source.out_of_scope === true) {
     fields.out_of_scope = true;
     const reason = clean(source.out_of_scope_reason ?? source.reason);
@@ -208,6 +214,10 @@ function syncScopeToLifecycleFreeze(scopeId, items, root) {
       case_id: item.case_id,
       feature_id: item.feature_id,
       scenario_id: item.scenario_id,
+      ...(Array.isArray(item.covers) && item.covers.length ? { covers: item.covers } : {}),
+      ...(Array.isArray(item.boundary_ids) && item.boundary_ids.length ? { boundary_ids: item.boundary_ids } : {}),
+      ...(Array.isArray(item.equivalence_ids) && item.equivalence_ids.length ? { equivalence_ids: item.equivalence_ids } : {}),
+      ...(Array.isArray(item.requirement_ids) && item.requirement_ids.length ? { requirement_ids: item.requirement_ids } : {}),
       title: item.title,
       module: item.module || '默认模块',
       priority: item.priority || 'P1',
@@ -325,6 +335,7 @@ export function tickScope(
     scenario_id = '',
     featureId = '',
     feature_id = '',
+    covers = [],
     caseId = '',
     runIds = [],
   } = {},
@@ -339,15 +350,35 @@ export function tickScope(
     scenarioId: scenarioId || scenario_id,
     featureId: featureId || feature_id,
   });
-  if (index < 0) return null;
-  stored.items[index] = { ...stored.items[index], done: caseId, run_ids: runIds };
+  const coverSet = new Set(Array.isArray(covers) ? covers.map(clean).filter(Boolean) : []);
+  const primaryCovers = index >= 0 && Array.isArray(stored.items[index]?.covers) ? stored.items[index].covers : [];
+  for (const extra of primaryCovers) {
+    const token = clean(extra);
+    if (token) coverSet.add(token);
+  }
+  const tickedIndices = [];
+  if (index >= 0) tickedIndices.push(index);
+  if (coverSet.size > 0) {
+    for (let idx = 0; idx < stored.items.length; idx += 1) {
+      if (idx === index) continue;
+      const entry = stored.items[idx];
+      if (coverSet.has(clean(entry.scenario_id)) || coverSet.has(clean(entry.case_id))) {
+        tickedIndices.push(idx);
+      }
+    }
+  }
+  if (!tickedIndices.length) return null;
+  for (const idx of tickedIndices) {
+    stored.items[idx] = { ...stored.items[idx], done: caseId, run_ids: runIds };
+  }
   const identity = scopeIdentityRegistry.get(projectId) || {
     projectId: stored.project_id || projectId,
     taskId: stored.task_id || '',
     hostId: stored.host_session_id || '',
   };
   writeStored(projectId, stored.source, stored.items, identity, root);
-  return { n: index + 1, ...stored.items[index] };
+  const firstIdx = tickedIndices[0];
+  return { n: firstIdx + 1, ...stored.items[firstIdx], ticked_count: tickedIndices.length };
 }
 
 export function scopeProgress(scope, { next = 3 } = {}) {

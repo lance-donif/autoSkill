@@ -128,6 +128,15 @@ function hasVerifiedExecution(caseList) {
   return caseList.some((c) => c.executed && c.assertion_verified && !c.stale_evidence);
 }
 
+function sameFeatureId(left, right) {
+  const a = String(left ?? '').trim();
+  const b = String(right ?? '').trim();
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const norm = (s) => s.toUpperCase().replace(/[^\p{L}\p{N}.]+/gu, '_').replace(/^_+|_+$/g, '');
+  return norm(a) === norm(b);
+}
+
 function casesForBoundary(boundary, evidence, scenarios) {
   const direct = evidence.byBoundaryId.get(boundary.id) || [];
   if (direct.length > 0) return direct;
@@ -135,8 +144,17 @@ function casesForBoundary(boundary, evidence, scenarios) {
     const bySc = evidence.byScenarioId.get(boundary.scenario_id) || [];
     if (bySc.length > 0) return bySc;
   }
+  if (boundary.feature_id) {
+    const slotKey = `${boundary.feature_id}:边界`;
+    const bySlot = [
+      ...(evidence.byBoundaryId.get(slotKey) || []),
+      ...(evidence.byScenarioId.get(slotKey) || []),
+    ];
+    if (bySlot.length > 0) return bySlot;
+  }
   const boundaryScenarios = scenarios.filter(
-    (sc) => sc.feature_id === boundary.feature_id && (sc.scenario_type === '边界' || String(sc.method || '').toUpperCase() === 'BVA'),
+    (sc) => sameFeatureId(sc.feature_id, boundary.feature_id)
+      && (sc.scenario_type === '边界' || ['BVA', 'BOUNDARY'].includes(String(sc.method || '').toUpperCase())),
   );
   const collected = [];
   for (const sc of boundaryScenarios) {
@@ -154,7 +172,7 @@ function casesForEquivalence(eq, evidence, scenarios) {
   }
   const wantedType = eq.partition_type === 'invalid' ? '无效' : (eq.partition_type === 'option' ? '选项' : '正常');
   const matchingScenarios = scenarios.filter(
-    (sc) => sc.feature_id === eq.feature_id && sc.scenario_type === wantedType,
+    (sc) => sameFeatureId(sc.feature_id, eq.feature_id) && sc.scenario_type === wantedType,
   );
   const collected = [];
   for (const sc of matchingScenarios) {

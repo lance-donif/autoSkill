@@ -1,3 +1,4 @@
+import { sha256, stableJson } from './files.mjs';
 // Run cases: resolve prerequisites, reuse or renew the login, record every result.
 import { spawn as spawnChild } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -2124,9 +2125,109 @@ async function completeCandidateForSync(run) {
   }
 }
 
+function promoteListLocator(rawList, selectedIndex, promotedLocator) {
+  if (!Array.isArray(rawList) || rawList.length === 0) return null;
+  if (JSON.stringify(rawList).includes('{{')) return null;
+  if (promotedLocator && typeof promotedLocator === 'object' && ir.LOCATOR_KINDS.includes(promotedLocator.by)) {
+    const sig = JSON.stringify(promotedLocator);
+    if (JSON.stringify(rawList[0]) === sig) return null;
+    const dedupRest = rawList.filter((item) => JSON.stringify(item) !== sig);
+    return [structuredClone(promotedLocator), ...dedupRest];
+  }
+  if (Number.isInteger(selectedIndex) && selectedIndex > 0 && selectedIndex < rawList.length) {
+    const winner = rawList[selectedIndex];
+    const rest = rawList.filter((_, idx) => idx !== selectedIndex);
+    return [winner, ...rest];
+  }
+  return null;
+}
+
+function applyLocatorHealsToCase(caseObj, heals) {
+  const automation = caseObj?.extensions?.automation;
+  if (!automation || typeof automation !== 'object') return null;
+  const nextAuto = structuredClone(automation);
+  let mutated = false;
+  for (const heal of heals) {
+    if (heal?.kind !== 'locator_healed' || heal.setup_case_id) continue;
+    const idx = heal.step_index;
+    if (!Number.isInteger(idx) || idx < 0) continue;
+    if (heal.scope === 'action' && Array.isArray(nextAuto.actions) && nextAuto.actions[idx]) {
+      const step = nextAuto.actions[idx];
+      const updated = promoteListLocator(step.locators, heal.selected_index, heal.promoted_locator);
+      if (updated) {
+        step.locators = updated;
+        mutated = true;
+      }
+    } else if (heal.scope === 'destination' && Array.isArray(nextAuto.actions) && nextAuto.actions[idx]) {
+      const step = nextAuto.actions[idx];
+      const updated = promoteListLocator(step.destination, heal.selected_index, heal.promoted_locator);
+      if (updated) {
+        step.destination = updated;
+        mutated = true;
+      }
+    } else if (heal.scope === 'assertion' && Array.isArray(nextAuto.assertions) && nextAuto.assertions[idx]) {
+      const step = nextAuto.assertions[idx];
+      const updated = promoteListLocator(step.locators, heal.selected_index, heal.promoted_locator);
+      if (updated) {
+        step.locators = updated;
+        mutated = true;
+      }
+    }
+  }
+  if (!mutated) return null;
+  ir.validate(nextAuto);
+  return {
+    ...caseObj,
+    extensions: {
+      ...caseObj.extensions,
+      automation: nextAuto,
+    },
+  };
+}
+
+function promoteHealedLocatorsForRun(run) {
+  if (!run?.id || !run?.project_id) return;
+  try {
+    const passedRows = database.rows(
+      "SELECT id, case_id, detail FROM results WHERE run_id = ? AND status = 'Pass'",
+      [run.id],
+    );
+    for (const row of passedRows) {
+      let detail = null;
+      try {
+        detail = typeof row.detail === 'string' ? JSON.parse(row.detail) : row.detail;
+      } catch {
+        detail = null;
+      }
+      const heals = Array.isArray(detail?.healing_actions)
+        ? detail.healing_actions.filter((h) => h?.kind === 'locator_healed' && !h.setup_case_id)
+        : [];
+      if (!heals.length) continue;
+      const saved = projects.cases(run.project_id, { activeOnly: true }).find((c) => c.id === row.case_id);
+      if (saved?.kind !== 'ui') continue;
+      const rawItem = projects.cases(run.project_id, { activeOnly: false }).find((c) => c.id === row.case_id) ?? saved;
+      const oldHash = sha256(Buffer.from(stableJson(rawItem), 'utf8'));
+      const updated = applyLocatorHealsToCase(rawItem, heals);
+      if (!updated) continue;
+      projects.saveCases(run.project_id, [updated], { expectedHashes: { [saved.id]: oldHash } });
+      const refreshed = projects.findCase(run.project_id, saved.id);
+      if (refreshed) {
+        const newHash = executionInputs.contentHash(refreshed);
+        database.execute(
+          'UPDATE results SET case_content_hash = ? WHERE id = ?',
+          [newHash, row.id],
+        );
+      }
+    }
+  } catch (error) {
+    runtimeLog.warn('runner', 'locator_heal_promote.failed', { exc: error, run_id: run.id, project_id: run.project_id });
+  }
+}
+
 export async function syncPlan(run, { planMod = null } = {}) {
   if (run.family === 'load') return;
   await completeCandidateForSync(run);
+  promoteHealedLocatorsForRun(run);
   const plan = planMod ?? await import('./plan.mjs').catch(() => null);
   if (!plan || typeof plan.sync !== 'function') return;
   for (const folder of collectPlanSyncFolders(run)) {
@@ -2423,6 +2524,7 @@ async function executeClaimed(run, { taskStateMod = null } = {}) {
       }
     });
   }
+  promoteHealedLocatorsForRun(run);
   database.finishRun(runId, process.pid, counts, final, reason);
   runtimeLog.emit(final === 'Pass' ? 'info' : 'warn', 'runner', 'run.finish', {
     run_id: runId, project_id: run.project_id, task_id: run.task_id, status: final,

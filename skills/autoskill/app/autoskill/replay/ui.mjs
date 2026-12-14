@@ -109,6 +109,76 @@ async function matchCandidatePool(driver, pool, candidates, forAction) {
   return { matched: null, ambiguousMatch, lastError };
 }
 
+function stripRuntimeLocatorFields(loc) {
+  if (!loc || typeof loc !== 'object') return null;
+  const clean = {};
+  for (const key of ['by', 'value', 'role', 'name', 'exact', 'nth']) {
+    if (Object.hasOwn(loc, key) && loc[key] !== undefined) clean[key] = loc[key];
+  }
+  return clean.by ? clean : null;
+}
+
+function extractSemanticLocatorsFromXpath(xpathVal, ctx) {
+  const out = [];
+  const withCtx = (loc) => (ctx ? { ...loc, context: ctx } : loc);
+  const attrRe = /@(data-testid|placeholder|aria-label|name|alt|title)\s*=\s*(['"])([^'"]+)\2/gi;
+  const tagMatch = xpathVal.match(/\/\/(input|textarea|select|button|a|img)\b/i);
+  const tag = tagMatch ? tagMatch[1].toLowerCase() : '';
+  for (let m = attrRe.exec(xpathVal); m !== null; m = attrRe.exec(xpathVal)) {
+    const attr = m[1].toLowerCase();
+    const val = m[3].trim();
+    if (!val) continue;
+    if (attr === 'data-testid') out.push(withCtx({ by: 'testid', value: val }));
+    else if (attr === 'placeholder') out.push(withCtx({ by: 'placeholder', value: val }));
+    else if (attr === 'aria-label') {
+      out.push(withCtx({ by: 'label', value: val }));
+      out.push(withCtx({ by: 'css', value: `[aria-label=${JSON.stringify(val)}]` }));
+    } else if (attr === 'name' && ['input', 'textarea', 'select'].includes(tag)) {
+      out.push(withCtx({ by: 'css', value: `${tag}[name=${JSON.stringify(val)}]` }));
+    } else if (attr === 'alt' && tag === 'img') {
+      out.push(withCtx({ by: 'css', value: `img[alt=${JSON.stringify(val)}]` }));
+    } else if (attr === 'title') {
+      out.push(withCtx({ by: 'css', value: `${tag || '*'}[title=${JSON.stringify(val)}]` }));
+    }
+  }
+  const textMatch = xpathVal.match(/(?:normalize-space\(\s*\.?\s*\)|text\(\s*\))\s*=\s*(['"])([^'"]+)\1/i);
+  const textVal = textMatch ? textMatch[2].trim() : '';
+  if (textVal && textVal.length <= 80) {
+    const roleAttr = xpathVal.match(/@role\s*=\s*(['"])(button|link|tab|menuitem|checkbox|switch|radio|combobox|textbox)\1/i);
+    if (tag === 'button') out.push(withCtx({ by: 'role', role: 'button', name: textVal }));
+    else if (tag === 'a') out.push(withCtx({ by: 'role', role: 'link', name: textVal }));
+    else if (roleAttr) out.push(withCtx({ by: 'role', role: roleAttr[2].toLowerCase(), name: textVal }));
+    if (textVal.length >= 2) out.push(withCtx({ by: 'text', value: textVal }));
+  }
+  return out;
+}
+
+function deriveSemanticFallbackCandidates(candidates) {
+  const existingSigs = new Set(candidates.map((c) => JSON.stringify(stripRuntimeLocatorFields(c))));
+  const derived = [];
+  const pushUnique = (loc) => {
+    const clean = stripRuntimeLocatorFields(loc);
+    if (!clean) return;
+    const sig = JSON.stringify(clean);
+    if (existingSigs.has(sig)) return;
+    existingSigs.add(sig);
+    derived.push(loc);
+  };
+  for (const cand of candidates) {
+    if (!cand || typeof cand !== 'object') continue;
+    const ctx = cand.context;
+    if (cand.by === 'xpath' && typeof cand.value === 'string') {
+      for (const item of extractSemanticLocatorsFromXpath(cand.value, ctx)) pushUnique(item);
+    } else if (cand.by === 'css' && typeof cand.value === 'string' && cand.value.includes('#')) {
+      const ph = cand.value.match(/\[placeholder\s*=\s*(['"])([^'"]+)\1\]/i);
+      if (ph?.[2]) pushUnique(ctx ? { by: 'placeholder', value: ph[2], context: ctx } : { by: 'placeholder', value: ph[2] });
+      const tid = cand.value.match(/\[data-testid\s*=\s*(['"])([^'"]+)\1\]/i);
+      if (tid?.[2]) pushUnique(ctx ? { by: 'testid', value: tid[2], context: ctx } : { by: 'testid', value: tid[2] });
+    }
+  }
+  return derived;
+}
+
 export async function chooseLocator(driver, step, timeout, need = true, { forAction = false } = {}) {
   let candidates = _require_resolved(ir.expand(ir.locators(step)));
   if (Object.hasOwn(step, 'context')) {
@@ -117,6 +187,7 @@ export async function chooseLocator(driver, step, timeout, need = true, { forAct
   }
   if (!candidates.length) return [null, 0];
   let field = _recorded_field(candidates);
+  let semanticPool = null;
   const start = performance.now();
   let lastError = null;
 
@@ -138,6 +209,15 @@ export async function chooseLocator(driver, step, timeout, need = true, { forAct
     const pool = need && elapsed < PRIMARY_GRACE ? candidates.slice(0, 1) : candidates;
     const scan = await matchCandidatePool(driver, pool, candidates, forAction);
     if (scan.matched) return scan.matched;
+    if (pool.length === candidates.length && !scan.ambiguousMatch) {
+      semanticPool ??= deriveSemanticFallbackCandidates(candidates);
+      if (semanticPool.length > 0) {
+        const semScan = await matchCandidatePool(driver, semanticPool, [...candidates, ...semanticPool], true);
+        if (semScan.matched) {
+          return [semScan.matched[0], candidates.length + semScan.matched[1]];
+        }
+      }
+    }
     if (scan.ambiguousMatch && pool.length === candidates.length) {
       if (forAction && need) {
         throw new StepError(TARGET_AMBIGUOUS, `页面上存在多个匹配目标：${ir.describe_locator(scan.ambiguousMatch[0])}`);
@@ -432,11 +512,11 @@ async function readAssertion(driver, step) {
   try {
     const [locator, selected] = await chooseLocator(driver, step, 0, false);
     const [passed, actual, skipped] = await evaluate(driver, step, locator);
-    return [passed, actual, selected, skipped];
+    return [passed, actual, selected, skipped, locator];
   } catch (error) {
     if (error instanceof StepError && error.category === 'cancelled') throw error;
     const detail = error instanceof StepError ? error.message : (error?.name || 'Error');
-    return [false, `读取失败：${detail}`, 0];
+    return [false, `读取失败：${detail}`, 0, null, null];
   }
 }
 
@@ -462,15 +542,21 @@ async function pollAssertion(driver, step, timeout) {
   let skipped = null;
   let passed = false;
   let actual = null;
+  let winningLocator = null;
+  let winningIndex = 0;
   let now = started;
 
   while (true) {
     checkCancel(driver);
-    const [ok, val, selected, skipReason] = await readAssertion(driver, phase === 'transition_from' ? source : step);
+    const [ok, val, selected, skipReason, matchedLoc] = await readAssertion(driver, phase === 'transition_from' ? source : step);
     passed = ok;
     actual = val;
     checkCancel(driver);
     fallback = Math.max(fallback, selected);
+    if (phase === 'postcondition' && ok && selected > 0 && matchedLoc) {
+      winningLocator = stripRuntimeLocatorFields(matchedLoc);
+      winningIndex = selected;
+    }
     now = performance.now();
     if (skipReason) { skipped = skipReason; phase = 'skipped'; break; }
     const elapsedSec = (now - started) / 1000;
@@ -516,7 +602,13 @@ async function pollAssertion(driver, step, timeout) {
       observed: phase !== 'transition_from',
     };
   }
-  if (fallback) row.fallback = true;
+  if (fallback) {
+    row.fallback = true;
+    if (passed && winningLocator && winningIndex > 0) {
+      row.healed_locator = winningLocator;
+      row.selected_locator_index = winningIndex;
+    }
+  }
   return row;
 }
 
@@ -551,7 +643,22 @@ async function settleFocus(driver, hint, timeout) {
   }
 }
 
-export async function perform(driver, step, baseUrl, allowed, timeout, rebase = null) {
+function recordStepLocatorHeal(healCollector, scope, rawList, selectedIndex, winningLocator) {
+  if (!Array.isArray(healCollector) || selectedIndex <= 0 || !winningLocator) return;
+  const promoted = stripRuntimeLocatorFields(winningLocator);
+  if (!promoted) return;
+  const primary = Array.isArray(rawList) && rawList.length ? stripRuntimeLocatorFields(rawList[0]) : null;
+  healCollector.push({
+    kind: 'locator_healed',
+    scope,
+    selected_index: selectedIndex,
+    ...(primary ? { failed_primary: primary } : {}),
+    promoted_locator: promoted,
+    description: `定位器自愈：主定位器未命中，已切换至 ${ir.describe_locator(promoted)}`,
+  });
+}
+
+export async function perform(driver, step, baseUrl, allowed, timeout, rebase = null, healCollector = null) {
   checkCancel(driver);
   const op = step.action;
   const stepTimeout = stepTimeoutSeconds(step, timeout);
@@ -584,6 +691,7 @@ export async function perform(driver, step, baseUrl, allowed, timeout, rebase = 
   if (op === 'frame_enter') {
     const [locator, fallback] = await chooseLocator(driver, step, stepTimeout, false);
     await driver.enterFrame(locator, stepTimeout * 1000, step);
+    recordStepLocatorHeal(healCollector, 'action', ir.locators(step), fallback, locator);
     return Boolean(fallback);
   }
   if (op === 'frame_exit') {
@@ -607,8 +715,10 @@ export async function perform(driver, step, baseUrl, allowed, timeout, rebase = 
     await driver.press(locator, step.key);
   } else if (op === 'drag') {
     const [destination, alt] = await chooseLocator(driver, { locators: step.destination, context: step.context ?? [] }, stepTimeout, true, { forAction: true });
-    fallback ||= alt;
+    recordStepLocatorHeal(healCollector, 'destination', step.destination, alt, destination);
     await driver.act(locator, op, destination, actionDeadline);
+    recordStepLocatorHeal(healCollector, 'action', ir.locators(step), fallback, locator);
+    return Boolean(fallback || alt);
   } else if (op === 'fill' || op === 'type' || op === 'select') {
     await driver.act(locator, op, secrets.resolve(_require_resolved(ir.expand(step.value))), actionDeadline);
   } else if (op === 'upload') {
@@ -653,6 +763,7 @@ export async function perform(driver, step, baseUrl, allowed, timeout, rebase = 
   } else {
     await driver.act(locator, op, null, actionDeadline);
   }
+  recordStepLocatorHeal(healCollector, 'action', ir.locators(step), fallback, locator);
   return Boolean(fallback);
 }
 
@@ -735,7 +846,9 @@ export async function runSetup(driver, stages, config, evidenceDir, screenshotNa
       duration_ms: result.duration_ms,
     };
     if (result.screenshot_warnings) receipt.screenshot_warnings = result.screenshot_warnings;
-    if (result.healing_actions?.length) receipt.healing_actions = result.healing_actions;
+    if (result.healing_actions?.length) {
+      receipt.healing_actions = result.healing_actions.map((h) => ({ ...h, setup_case_id: stage.case_id }));
+    }
     receipts.push(receipt);
     if (receipt.status !== 'Pass') break;
   }
@@ -1038,6 +1151,7 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
   const steps = [];
   const assertions = [];
   const actionEvidenceList = [];
+  const locatorHeals = [];
   const outcome = { status: 'Blocked', actual: '', reason: '', category: '', fallbacks: 0, screenshots: [] };
   const started = performance.now();
   let acted = false;
@@ -1070,6 +1184,17 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
         if (Object.hasOwn(step, 'assertion')) {
           const result = await check(driver, step, timeout, tracker);
           assertions.push(result);
+          if (result.passed && result.healed_locator) {
+            locatorHeals.push({
+              kind: 'locator_healed',
+              scope: 'action',
+              step_index: actionIdx,
+              selected_index: result.selected_locator_index ?? 1,
+              ...(ir.locators(step)[0] ? { failed_primary: stripRuntimeLocatorFields(ir.locators(step)[0]) } : {}),
+              promoted_locator: result.healed_locator,
+              description: `断言定位器自愈：已切换至 ${ir.describe_locator(result.healed_locator)}`,
+            });
+          }
           await failureEvidence(driver, result, evidenceDir, screenshotName, assertions.length, outcome);
           outcome.fallbacks += result.fallback ? 1 : 0;
           row.status = result.skipped ? 'skipped' : (result.passed ? 'done' : 'failed');
@@ -1083,10 +1208,14 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
         const beforeSnap = await captureBeforeAction(driver, step, tracker);
         const scope = typeof driver.actionScope === 'function' ? driver.actionScope(step) : null;
 
+        const stepHeals = [];
         try {
-          if (await perform(driver, step, baseUrl, allowed, timeout, rebase)) {
+          if (await perform(driver, step, baseUrl, allowed, timeout, rebase, stepHeals)) {
             row.fallback = true;
             outcome.fallbacks += 1;
+            for (const heal of stepHeals) {
+              locatorHeals.push({ ...heal, step_index: actionIdx });
+            }
           }
         } catch (err) {
           if (!scope?.canSwallow?.(err)) throw err;
@@ -1131,9 +1260,22 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
       }
     }
 
-    for (const step of automation.assertions ?? []) {
+    const topAssertions = automation.assertions ?? [];
+    for (let assertIdx = 0; assertIdx < topAssertions.length; assertIdx += 1) {
+      const step = topAssertions[assertIdx];
       const result = await check(driver, step, timeout, tracker);
       outcome.fallbacks += result.fallback ? 1 : 0;
+      if (result.passed && result.healed_locator) {
+        locatorHeals.push({
+          kind: 'locator_healed',
+          scope: 'assertion',
+          step_index: assertIdx,
+          selected_index: result.selected_locator_index ?? 1,
+          ...(ir.locators(step)[0] ? { failed_primary: stripRuntimeLocatorFields(ir.locators(step)[0]) } : {}),
+          promoted_locator: result.healed_locator,
+          description: `断言定位器自愈：已切换至 ${ir.describe_locator(result.healed_locator)}`,
+        });
+      }
       assertions.push(result);
       await failureEvidence(driver, result, evidenceDir, screenshotName, assertions.length, outcome);
     }
@@ -1151,6 +1293,7 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
       outcome.actual = '有业务断言未验证';
       outcome.reason = skipped.map((a) => `${a.name}（${a.actual}）`).join('；').slice(0, 500);
     } else {
+      const combinedHeals = [...locatorHeals];
       if (automation.ensure_ready && typeof automation.ensure_ready === 'object' && automation.ensure_ready.enabled) {
         const healed = await applyEnsureReady(driver, automation.ensure_ready, {
           baseUrl,
@@ -1159,8 +1302,9 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
           rebase,
           outcome,
         });
-        if (healed.length) outcome.healing_actions = healed;
+        if (healed.length) combinedHeals.push(...healed);
       }
+      if (combinedHeals.length) outcome.healing_actions = combinedHeals;
       const done = steps.filter((r) => !r.check).length;
       const totalChecked = assertions.length + actionEvidenceList.filter((e) => e.expect_kind).length;
       outcome.status = 'Pass';

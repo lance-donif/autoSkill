@@ -85,9 +85,12 @@ const SCENARIO_TYPE_MAP = Object.freeze({
 
 const INVALID_REASON_PATTERN = /^(?:未说明原因|无|暂无|待定|待确认|未知|none|n\/a|na|tbd|todo|unknown|-+|—+)$/i;
 const UNKNOWN_RULE_PATTERN = /^(?:未知|待确认|不明确|unknown|tbd|\?+)$/i;
-const BOUND_KEYS = ['min', 'max', 'min_length', 'max_length', 'minLength', 'maxLength'];
-const TOGGLE_ON_NAME = /(开启|启用|打开|选中|默认|切换[为到至]?|进入|turn\s*on|enable)/i;
-const TOGGLE_OFF_NAME = /(关闭|禁用|取消|切回|退出|恢复|收起|移除|turn\s*off|disable)/i;
+const BOUND_KEYS = [
+  'min', 'max', 'min_length', 'max_length', 'minLength', 'maxLength',
+  'minlength', 'maxlength', 'minDate', 'maxDate', 'minSize', 'maxSize', 'maxFiles',
+];
+const TOGGLE_ON_NAME = /(开启|启用|打开|选中|默认|切换[为到至]?|进入|turn\s*on|enable|toggle[_\s-]*on|\bchecked\b)/i;
+const TOGGLE_OFF_NAME = /(关闭|禁用|取消|切回|退出|恢复|收起|移除|turn\s*off|disable|toggle[_\s-]*off|\bunchecked\b)/i;
 
 function isRecord(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -95,6 +98,21 @@ function isRecord(value) {
 
 function cleanText(value) {
   return String(value ?? '').trim();
+}
+
+export function canonFeatureKey(value) {
+  return cleanText(value)
+    .toUpperCase()
+    .replace(/[^\p{L}\p{N}.]+/gu, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+function resolveCanonicalFeatureId(rawId, featureById, canonMap) {
+  const clean = cleanText(rawId);
+  if (!clean) return '';
+  if (featureById.has(clean)) return clean;
+  const cKey = canonFeatureKey(clean);
+  return (cKey && canonMap.get(cKey)) || clean;
 }
 
 function toStringList(raw) {
@@ -119,6 +137,15 @@ function hasUnknownConstraintValue(constraint) {
   if (!isRecord(constraint)) return false;
   if (constraint.unknown === true || cleanText(constraint.status).toLowerCase() === 'unknown') return true;
   return ['value', 'limit', 'rule', ...BOUND_KEYS].some((key) => UNKNOWN_RULE_PATTERN.test(cleanText(constraint[key])));
+}
+
+function hasExplicitBoundConstraint(constraint) {
+  if (!isRecord(constraint)) return false;
+  if (hasUnknownConstraintValue(constraint)) return true;
+  return ['rule', 'limit', 'value', ...BOUND_KEYS].some((key) => {
+    const val = constraint[key];
+    return val !== undefined && val !== null && cleanText(val) !== '';
+  });
 }
 
 export function isValidOutOfScopeReason(reason) {
@@ -262,18 +289,30 @@ function mergeFeatureIntoExisting(existing, raw, source, designedFlag) {
   }
 }
 
+function findExistingFeatureKey(map, id, name) {
+  const directKey = id || `name:${name.toLowerCase()}`;
+  if (map.has(directKey)) return directKey;
+  if (!id) return null;
+  const cKey = canonFeatureKey(id);
+  if (!cKey) return null;
+  for (const [k, feat] of map.entries()) {
+    if (canonFeatureKey(feat.feature_id) === cKey) return k;
+  }
+  return null;
+}
+
 function upsertFeature(map, raw, source, designedFlag) {
   if (!isRecord(raw)) return;
   const id = cleanText(raw.feature_id ?? raw.id);
   const name = cleanText(raw.feature_name ?? raw.name ?? raw.label ?? raw.title) || id;
   if (!id && !name) return;
-  const key = id || `name:${name.toLowerCase()}`;
-  const existing = map.get(key);
-  if (!existing) {
+  const existingKey = findExistingFeatureKey(map, id, name);
+  if (!existingKey) {
+    const key = id || `name:${name.toLowerCase()}`;
     map.set(key, createFeatureRecord(key, id, name, raw, source, designedFlag));
     return;
   }
-  mergeFeatureIntoExisting(existing, raw, source, designedFlag);
+  mergeFeatureIntoExisting(map.get(existingKey), raw, source, designedFlag);
 }
 
 function ingestInventoryControls(map, inventory) {
@@ -373,7 +412,7 @@ function requiredSlotsForFeature(feature) {
       { key: `${feature.feature_id}:正常`, type: '正常', method: 'EP', label: '正常输入' },
       { key: `${feature.feature_id}:无效`, type: '无效', method: 'EP', label: '无效输入' },
     ];
-    if (feature.rules || feature.constraints.length > 0 || feature.boundaries.length > 0) {
+    if (feature.rules || feature.boundaries.length > 0 || feature.constraints.some(hasExplicitBoundConstraint)) {
       slots.push({ key: `${feature.feature_id}:边界`, type: '边界', method: 'BVA', label: '边界值校验' });
     }
     return slots;
@@ -428,30 +467,51 @@ function findMatchingDeclaredScenario(slot, declaredScenarios) {
     return declaredScenarios.find((sc) => (
       (sc.option && sc.option.toLowerCase() === target)
       || sc.name.toLowerCase().includes(target)
+      || String(sc.input || '').toLowerCase().includes(target)
     )) || null;
   }
   const direct = matchesScenarioType(declaredScenarios, slot.type);
   if (direct) return direct;
-  if (slot.type === '开启' && declaredScenarios.length >= 2) {
+  if (slot.type === '开启' && declaredScenarios.length >= 1) {
     return declaredScenarios.find((sc) => TOGGLE_ON_NAME.test(sc.name)) || null;
   }
-  if (slot.type === '关闭' && declaredScenarios.length >= 2) {
+  if (slot.type === '关闭' && declaredScenarios.length >= 1) {
     return declaredScenarios.find((sc) => TOGGLE_OFF_NAME.test(sc.name)) || null;
   }
   return null;
+}
+
+function inferPartitionTypeAndOption(sc) {
+  const rawPk = cleanText(sc?.partition_key);
+  const pk = rawPk.toLowerCase();
+  if (!pk) return { type: '', option: '' };
+  if (pk.startsWith('valid_option:') || pk.startsWith('option:')) {
+    return { type: '选项', option: rawPk.slice(rawPk.indexOf(':') + 1).trim() };
+  }
+  if (pk.startsWith('filter_single:') && rawPk.includes('=')) {
+    return { type: '选项', option: rawPk.slice(rawPk.indexOf('=') + 1).trim() };
+  }
+  if (pk === 'toggle_on' || pk === 'checked') return { type: '开启', option: '' };
+  if (pk === 'toggle_off' || pk === 'unchecked') return { type: '关闭', option: '' };
+  if (pk.includes('forbidden') || pk.includes('unauthorized') || pk.includes('no_permission')) {
+    return { type: '无权限', option: '' };
+  }
+  return { type: '', option: '' };
 }
 
 function toDeclaredScenario(sc, fid, featureName) {
   const sid = cleanText(sc?.id ?? sc?.scenario_id);
   if (!sid) return null;
   const rawInput = isRecord(sc.input) ? JSON.stringify(sc.input) : cleanText(sc.input);
+  const partitionHint = inferPartitionTypeAndOption(sc);
+  const explicitType = cleanText(sc.type ?? sc.kind ?? sc.category) || partitionHint.type;
   return {
     scenario_id: sid,
     feature_id: fid,
     feature_name: featureName,
-    scenario_type: normalizeType(sc.type ?? sc.kind ?? sc.category, sc.method, sc.expect_outcome),
+    scenario_type: normalizeType(explicitType, sc.method, sc.expect_outcome),
     name: cleanText(sc.name ?? sc.title) || sid,
-    option: cleanText(sc.option),
+    option: cleanText(sc.option) || partitionHint.option,
     method: cleanText(sc.method),
     input: rawInput,
     expected: cleanText(sc.expected ?? sc.expect_outcome),
@@ -462,29 +522,34 @@ function toDeclaredScenario(sc, fid, featureName) {
   };
 }
 
-function collectDeclaredScenariosByFeature(design) {
+function collectDeclaredScenariosByFeature(design, features = []) {
+  const featureById = new Map(features.map((f) => [f.feature_id, f]));
+  const canonMap = new Map(features.map((f) => [canonFeatureKey(f.feature_id), f.feature_id]).filter(([k]) => Boolean(k)));
   const byFeature = new Map();
-  const pushScenario = (fid, item) => {
+  const pushScenario = (rawFid, item) => {
+    const fid = resolveCanonicalFeatureId(rawFid, featureById, canonMap);
     if (!fid || !item) return;
+    const normalizedItem = item.feature_id === fid ? item : { ...item, feature_id: fid };
     if (!byFeature.has(fid)) byFeature.set(fid, []);
     const list = byFeature.get(fid);
-    if (!list.some((existing) => existing.scenario_id === item.scenario_id)) {
-      list.push(item);
+    if (!list.some((existing) => existing.scenario_id === normalizedItem.scenario_id)) {
+      list.push(normalizedItem);
     }
   };
 
   for (const feat of Array.isArray(design?.features) ? design.features : []) {
-    const fid = cleanText(feat?.id ?? feat?.feature_id);
+    const fid = resolveCanonicalFeatureId(feat?.id ?? feat?.feature_id, featureById, canonMap);
     if (!fid) continue;
-    const fname = cleanText(feat.name);
+    const fname = cleanText(feat.name) || featureById.get(fid)?.name || '';
     for (const sc of Array.isArray(feat.scenarios) ? feat.scenarios : []) {
       pushScenario(fid, toDeclaredScenario(sc, fid, fname));
     }
   }
   for (const sc of Array.isArray(design?.scenarios) ? design.scenarios : []) {
-    const fid = cleanText(sc?.feature_id);
+    const fid = resolveCanonicalFeatureId(sc?.feature_id, featureById, canonMap);
     if (!fid) continue;
-    pushScenario(fid, toDeclaredScenario(sc, fid, cleanText(sc?.feature_name)));
+    const fname = cleanText(sc?.feature_name) || featureById.get(fid)?.name || '';
+    pushScenario(fid, toDeclaredScenario(sc, fid, fname));
   }
   return byFeature;
 }
@@ -529,7 +594,7 @@ function buildScenarioObligationEntry(feat, slot, matched, excluded, reason) {
 }
 
 export function deriveScenarioObligations({ features = [], design = null, outOfScope = [] } = {}) {
-  const declaredByFeature = collectDeclaredScenariosByFeature(design);
+  const declaredByFeature = collectDeclaredScenariosByFeature(design, features);
   const obligations = [];
   const emittedScenarioIds = new Set();
 
@@ -619,8 +684,8 @@ function boundariesFromConstraint(feature, constraint, index) {
     addPoint('max', `最大值(${maxVal})`, maxVal);
     addPoint('above_max', `大于最大值(${maxVal + 1})`, maxVal + 1);
   }
-  const minLen = constraint.min_length ?? constraint.minLength;
-  const maxLen = constraint.max_length ?? constraint.maxLength;
+  const minLen = constraint.min_length ?? constraint.minLength ?? constraint.minlength;
+  const maxLen = constraint.max_length ?? constraint.maxLength ?? constraint.maxlength;
   if (isKnownNumericBound(minLen)) addPoint('min_len', `最小长度(${Number(minLen)})`, Number(minLen));
   if (isKnownNumericBound(maxLen)) addPoint('max_len', `最大长度(${Number(maxLen)})`, Number(maxLen));
   if (out.length === 0 && cleanText(constraint.rule) && !UNKNOWN_RULE_PATTERN.test(cleanText(constraint.rule))) {
@@ -632,6 +697,7 @@ function boundariesFromConstraint(feature, constraint, index) {
 export function deriveBoundaryObligations({ features = [], scenarios = [], design = null, inventory = null, outOfScope = [] } = {}) {
   const map = new Map();
   const featureById = new Map(features.map((f) => [f.feature_id, f]));
+  const canonMap = new Map(features.map((f) => [canonFeatureKey(f.feature_id), f.feature_id]).filter(([k]) => Boolean(k)));
   const addBoundary = (item, feat) => {
     if (!item.id || map.has(item.id)) return;
     const oosMatch = findOutOfScopeMatch(outOfScope, [item.id, item.label, item.feature_id, item.scenario_id]);
@@ -659,7 +725,7 @@ export function deriveBoundaryObligations({ features = [], scenarios = [], desig
   for (let i = 0; i < explicitLists.length; i += 1) {
     const raw = explicitLists[i];
     if (!isRecord(raw)) continue;
-    const fid = cleanText(raw.feature_id);
+    const fid = resolveCanonicalFeatureId(raw.feature_id, featureById, canonMap);
     addBoundary({ ...raw, id: cleanText(raw.id) || `B-${i + 1}`, feature_id: fid }, featureById.get(fid));
   }
 
@@ -700,7 +766,7 @@ export function deriveBoundaryObligations({ features = [], scenarios = [], desig
     if (!sid || !isBoundary) continue;
     const hasExisting = [...map.values()].some((b) => b.scenario_id === sid);
     if (!hasExisting) {
-      const fid = cleanText(sc.feature_id);
+      const fid = resolveCanonicalFeatureId(sc.feature_id, featureById, canonMap);
       addBoundary({
         id: `B:${sid}`,
         feature_id: fid,
@@ -718,6 +784,7 @@ export function deriveBoundaryObligations({ features = [], scenarios = [], desig
 export function deriveEquivalenceObligations({ features = [], scenarios = [], design = null, inventory = null, outOfScope = [] } = {}) {
   const map = new Map();
   const featureById = new Map(features.map((f) => [f.feature_id, f]));
+  const canonMap = new Map(features.map((f) => [canonFeatureKey(f.feature_id), f.feature_id]).filter(([k]) => Boolean(k)));
 
   const addEq = (item, feat) => {
     if (!item.id || map.has(item.id)) return;
@@ -744,7 +811,7 @@ export function deriveEquivalenceObligations({ features = [], scenarios = [], de
   for (let i = 0; i < explicitLists.length; i += 1) {
     const raw = explicitLists[i];
     if (!isRecord(raw)) continue;
-    const fid = cleanText(raw.feature_id);
+    const fid = resolveCanonicalFeatureId(raw.feature_id, featureById, canonMap);
     addEq({ ...raw, id: cleanText(raw.id) || `EQ-${i + 1}`, feature_id: fid }, featureById.get(fid));
   }
 
@@ -779,7 +846,12 @@ export function deriveEquivalenceObligations({ features = [], scenarios = [], de
       }, feat);
     } else if (feat.kind === 'enum' && feat.options.length > 0) {
       for (const opt of feat.options) {
-        const matched = featScenarios.find((sc) => sc.name.toLowerCase().includes(opt.toLowerCase()));
+        const optLower = opt.toLowerCase();
+        const matched = featScenarios.find(
+          (sc) => (sc.option && sc.option.toLowerCase() === optLower)
+            || sc.name.toLowerCase().includes(optLower)
+            || String(sc.input || '').toLowerCase().includes(optLower),
+        );
         addEq({
           id: `${feat.feature_id}:EQ:opt:${opt}`,
           feature_id: feat.feature_id,
@@ -797,7 +869,7 @@ export function deriveEquivalenceObligations({ features = [], scenarios = [], de
     if (!sid || !['EP', 'EQUIVALENCE'].includes(method)) continue;
     const hasExisting = [...map.values()].some((eq) => eq.scenario_id === sid);
     if (!hasExisting) {
-      const fid = cleanText(sc.feature_id);
+      const fid = resolveCanonicalFeatureId(sc.feature_id, featureById, canonMap);
       const partitionType = cleanText(sc.expect_outcome).toLowerCase() === 'reject' ? 'invalid' : 'valid';
       addEq({
         id: `EQ:${sid}`,

@@ -132,7 +132,8 @@ function createDomConfig() {
     BUTTON_INPUT_TYPES: new Set(['button', 'submit', 'reset', 'image']),
     DATE_INPUT_TYPES: new Set(['date', 'datetime', 'datetime-local', 'month', 'time', 'week']),
     NUMBER_INPUT_TYPES: new Set(['number', 'range', 'integer', 'decimal', 'float']),
-    ICON_TAGS: new Set(['svg', 'i']),
+    ICON_TAGS: new Set(['svg', 'i', 'img']),
+    DRAGGABLE_CLASS_RE: /(?:^|\s)(?:ui-draggable|draggable|dragme|drag-handle|sortable-item)(?:\s|$)/i,
     SIBLING_TAGS: new Set(['div', 'li', 'a', 'span']),
     ROLE_TO_TYPE: {
       spinbutton: 'number',
@@ -352,6 +353,29 @@ function domHasUiItemClass(cfg, el) {
     if (cfg.CUSTOM_UI_ITEM_TOKEN_RE.test(tok) && !cfg.NON_CLICKABLE_TOKEN_RE.test(tok)) return true;
   }
   return false;
+}
+
+function domIsDraggable(cfg, el) {
+  if (el?.nodeType !== 1) return false;
+  if (String(el.getAttribute?.('draggable') || '').toLowerCase() === 'true') return true;
+  if (el.hasAttribute?.('ondragstart') || typeof el.ondragstart === 'function') return true;
+  const cls = typeof el.className === 'string' ? el.className : '';
+  return cfg.DRAGGABLE_CLASS_RE.test(cls);
+}
+
+function domFallbackVisualLabel(cfg, el) {
+  const id = domNormText(el?.id);
+  if (id) return id.slice(0, 80);
+  if (el?.localName === 'img') {
+    const src = domNormText(el.getAttribute?.('src'));
+    if (src && !/^data:/i.test(src)) {
+      const base = src.split(/[?#]/)[0].split('/').pop() || '';
+      const stem = domNormText(base.replace(/\.[a-z0-9]{2,5}$/i, ''));
+      if (stem) return stem.slice(0, 60);
+    }
+  }
+  if (domIsDraggable(cfg, el)) return 'draggable_item';
+  return cfg.ICON_TAGS.has(el?.localName) ? `${el.localName}_icon` : '';
 }
 
 function domIsHiddenByOpacity(doc, win, el) {
@@ -591,10 +615,13 @@ function domPushVisible(env, state, el, opts) {
   const openDlg = domFindOpenDialog(cfg, doc, win, el);
   const inDialog = Boolean(openDlg);
   const selector = domBuildSelector(doc, win, el);
-  const label = domGetLabel(doc, win, el);
+  const rawLabel = domGetLabel(doc, win, el);
+  const isDragEl = domIsDraggable(cfg, el);
+  const label = rawLabel || ((cfg.ICON_TAGS.has(el.localName) || isDragEl) ? domFallbackVisualLabel(cfg, el) : '');
   const inputType = domResolveInputType(cfg, el);
   const role = domResolveRole(cfg, el, inputType);
-  const key = `${inDialog ? 'dlg' : 'page'}|${role}|${label}|${selector}`;
+  const frameScope = Array.isArray(env.frameChain) && env.frameChain.length ? env.frameChain.join('>>') : 'top';
+  const key = `${frameScope}|${inDialog ? 'dlg' : 'page'}|${role}|${label}|${selector}`;
   if (state.seenKeys.has(key) || !domReserveVisibleBudget(state, cfg, inGlobalNav, inDialog)) return;
   state.seenKeys.add(key);
   state.recordedVisibleEls.add(el);
@@ -621,6 +648,10 @@ function domPushVisible(env, state, el, opts) {
     ...sortProps,
     ...(constraints ? { constraints } : {}),
     ...(Array.isArray(constraints?.options) ? { options: constraints.options } : {}),
+    ...(isDragEl ? { draggable: true } : {}),
+    ...(Array.isArray(env.frameChain) && env.frameChain.length
+      ? { in_frame: true, frame_selector: env.frameChain.at(-1), frame_path: env.frameChain }
+      : {}),
     source: opts.source,
     in_shadow: opts.inShadow,
     in_global_nav: inGlobalNav,
@@ -668,6 +699,9 @@ function domCollectFileInputs(env, state, container, inShadow, inheritedInNav) {
       multiple: Boolean(input.multiple),
       ...(constraints ? { constraints } : {}),
       ...dialogProps,
+      ...(Array.isArray(env.frameChain) && env.frameChain.length
+        ? { in_frame: true, frame_selector: env.frameChain.at(-1), frame_path: env.frameChain }
+        : {}),
       in_shadow: inShadow,
       in_global_nav: domCheckInGlobalNav(cfg, input, inheritedInNav),
     });
@@ -680,9 +714,10 @@ function domCollectDialogsAndIframes(env, state, container) {
       state.dialogs.push({ selector: domBuildSelector(env.doc, env.win, dlg), label: domGetDialogHeading(env.doc, env.win, dlg) });
     }
   }
-  for (const frame of container.querySelectorAll('iframe')) {
+  for (const frame of container.querySelectorAll('iframe, frame')) {
     if (state.iframes.length >= env.cfg.MAX_IFRAMES) break;
     state.iframes.push({
+      tag: frame.localName || 'iframe',
       src: frame.getAttribute('src') || '',
       name: frame.getAttribute('name') || '',
       title: frame.getAttribute('title') || '',
@@ -747,7 +782,8 @@ function domMarkDirectInteractive(env, allEls, recordedSemantic, bumpParent) {
     const hasPointer = env.win.getComputedStyle(el).cursor === 'pointer';
     const hasTabIndex = el.hasAttribute('tabindex') && el.getAttribute('tabindex') !== '-1';
     const hasOnClick = el.hasAttribute('onclick') || typeof el.onclick === 'function';
-    if (hasPointer || hasTabIndex || hasOnClick || uiItem) {
+    const isDraggable = domIsDraggable(env.cfg, el);
+    if (hasPointer || hasTabIndex || hasOnClick || isDraggable || uiItem) {
       directInteractive.add(el);
       if (uiItem) uiClassInteractive.add(el);
       bumpParent(el.parentElement);
@@ -780,7 +816,7 @@ function domClassifyCustomCandidate(env, state, ctx, el) {
   const isSibling = hasParent && domIsEligibleSiblingItem(env.cfg, el, rect, label);
   if (!isDirect && !isSibling) return null;
   if (domShouldSkipDuplicateChild(env, state, ctx.recordedSemantic, el, label)) return null;
-  if (!label && !env.cfg.ICON_TAGS.has(el.localName)) return null;
+  if (!label && !env.cfg.ICON_TAGS.has(el.localName) && !domIsDraggable(env.cfg, el)) return null;
   return { isSibling };
 }
 
@@ -836,7 +872,42 @@ function domCollectHoverContainers(env, state, container, inShadow, inheritedInN
   }
 }
 
-function domWalkContainer(env, state, container, inShadow, inheritedInNav) {
+function domWalkChildFrames(env, state, container, inheritedInNav, frameDepth) {
+  if (frameDepth >= 2) return;
+  for (const frame of container.querySelectorAll('iframe, frame')) {
+    let childDoc = null;
+    let childWin = null;
+    try {
+      childDoc = frame.contentDocument;
+      childWin = childDoc?.defaultView;
+    } catch {
+      childDoc = null;
+      childWin = null;
+    }
+    if (!childDoc || !childWin) continue;
+    const childRoot = childDoc.body || childDoc.documentElement;
+    if (!childRoot) continue;
+    const frameSelector = domBuildSelector(env.doc, env.win, frame);
+    const nextChain = [...(env.frameChain || []), frameSelector].filter(Boolean);
+    const childEnv = {
+      cfg: env.cfg,
+      doc: childDoc,
+      win: childWin,
+      leafTextOwners: domIndexLeafTextOwners(childDoc, childRoot),
+      frameChain: nextChain,
+    };
+    domWalkContainer(
+      childEnv,
+      state,
+      childRoot,
+      false,
+      domCheckInGlobalNav(env.cfg, frame, inheritedInNav),
+      frameDepth + 1,
+    );
+  }
+}
+
+function domWalkContainer(env, state, container, inShadow, inheritedInNav, frameDepth = 0) {
   if (!container || typeof container.querySelectorAll !== 'function') return;
   domCollectFileInputs(env, state, container, inShadow, inheritedInNav);
   domCollectDialogsAndIframes(env, state, container);
@@ -847,9 +918,10 @@ function domWalkContainer(env, state, container, inShadow, inheritedInNav) {
   for (const el of container.querySelectorAll('*')) {
     if (el.shadowRoot) {
       state.shadowRoots += 1;
-      domWalkContainer(env, state, el.shadowRoot, true, domCheckInGlobalNav(env.cfg, el, inheritedInNav));
+      domWalkContainer(env, state, el.shadowRoot, true, domCheckInGlobalNav(env.cfg, el, inheritedInNav), frameDepth);
     }
   }
+  domWalkChildFrames(env, state, container, inheritedInNav, frameDepth);
 }
 
 function domRunDiscovery(root) {
@@ -939,6 +1011,8 @@ const SERIALIZED_DISCOVERY_HELPERS = [
   domClassTokens,
   domIsDisabledOrStructural,
   domHasUiItemClass,
+  domIsDraggable,
+  domFallbackVisualLabel,
   domIsHiddenByOpacity,
   domIsVisible,
   domFindOpenDialog,
@@ -974,6 +1048,7 @@ const SERIALIZED_DISCOVERY_HELPERS = [
   domScanCustomClickables,
   domMatchHoverContainerBox,
   domCollectHoverContainers,
+  domWalkChildFrames,
   domWalkContainer,
   domRunDiscovery,
 ].map((fn) => fn.toString()).join('\n');

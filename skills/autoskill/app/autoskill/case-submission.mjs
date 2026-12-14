@@ -574,12 +574,32 @@ function applyMetadata(c, payload, current) {
   } else if (current && ALLOWED_RISKS.has(current.risk)) {
     c.risk = current.risk;
   }
+  const cleanStrIds = (raw) => (Array.isArray(raw) ? [...new Set(raw.map((s) => String(s || '').trim()).filter(Boolean))] : []);
   const rawCovers = payload.covers ?? payload.extensions?.covers;
   if (Array.isArray(rawCovers)) {
-    const cleanedCovers = [...new Set(rawCovers.map((s) => String(s || '').trim()).filter(Boolean))];
+    const cleanedCovers = cleanStrIds(rawCovers);
     if (cleanedCovers.length) c.extensions.covers = cleanedCovers;
   } else if (Array.isArray(current?.extensions?.covers) && current.extensions.covers.length) {
     c.extensions.covers = [...current.extensions.covers];
+  }
+  for (const linkField of ['boundary_ids', 'equivalence_ids']) {
+    const rawList = payload[linkField] ?? payload.extensions?.[linkField];
+    if (Array.isArray(rawList)) {
+      const cleaned = cleanStrIds(rawList);
+      if (cleaned.length) c.extensions[linkField] = cleaned;
+    } else if (Array.isArray(current?.extensions?.[linkField]) && current.extensions[linkField].length) {
+      c.extensions[linkField] = [...current.extensions[linkField]];
+    }
+  }
+  const rawReqIds = payload.requirement_ids ?? payload.extensions?.requirement_ids;
+  if (Array.isArray(rawReqIds)) {
+    const cleanedReqs = cleanStrIds(rawReqIds);
+    if (cleanedReqs.length) {
+      c.requirement_ids = cleanedReqs;
+      c.extensions.requirement_ids = cleanedReqs;
+    }
+  } else if (Array.isArray(current?.extensions?.requirement_ids) && current.extensions.requirement_ids.length) {
+    c.extensions.requirement_ids = [...current.extensions.requirement_ids];
   }
   if (payload.update_reason) c.extensions.update_reason = String(payload.update_reason).trim();
   const prevBinding = isRecord(current?.extensions?.design_binding) ? current.extensions.design_binding : {};
@@ -735,17 +755,16 @@ function makeDesignGateError(code, message) {
   return err;
 }
 
-function resolveTaskLifecycleFrozen(projectId, payload, root) {
+function resolveTaskLifecycleFrozen(projectId, payload, root, { hostSessionId = '', taskSessionId = '' } = {}) {
   const explicitTask = String(
     payload.task_id
       ?? payload.taskId
       ?? payload.design_binding?.task_id
       ?? payload.task_session_id
       ?? payload.session_id
-      ?? taskContext.sessionId()
-      ?? '',
+      ?? (taskSessionId || taskContext.sessionId() || ''),
   ).trim();
-  const hostId = String(payload.host_session_id ?? '').trim();
+  const hostId = String(payload.host_session_id || hostSessionId || '').trim();
 
   const readForKey = (tid) => {
     const lc = getLifecycle(projectId, { taskId: tid, session: tid, root });
@@ -872,7 +891,12 @@ function matchDesignEntry(frozen, payload, planCase) {
   return null;
 }
 
-function enforceFormalCaseDesignGate(projectId, payload, c, { planCase, current, loadedPlan, root }) {
+function enforceFormalCaseDesignGate(
+  projectId,
+  payload,
+  c,
+  { planCase, current, loadedPlan, hostSessionId = '', taskSessionId = '', root },
+) {
   if (payload.as_login) return;
   if (String(payload.mode || '').trim().toLowerCase() === 'explore' || payload.from_explore === true) {
     assertNoExploratoryPackaging({ mode: 'explore', asLogin: false, hasStartBinding: false });
@@ -880,7 +904,7 @@ function enforceFormalCaseDesignGate(projectId, payload, c, { planCase, current,
 
   const frozen =
     resolveSheetFrozen(projectId, loadedPlan)
-    ?? resolveTaskLifecycleFrozen(projectId, payload, root);
+    ?? resolveTaskLifecycleFrozen(projectId, payload, root, { hostSessionId, taskSessionId });
 
   if (!frozen) {
     if (current?.extensions?.design_binding?.design_hash) return;
@@ -971,7 +995,8 @@ function enforceFormalCaseDesignGate(projectId, payload, c, { planCase, current,
 
 async function buildCandidateCase(projectId, payload, {
   title, kind, updateCaseId, updateExpected, planCase, reservedIds = null, extraActiveIds = null,
-  batchAuth = null, loadedPlan = null, planMod = null, planExecMod = null, runnerMod = null, root = workspace(),
+  batchAuth = null, loadedPlan = null, planMod = null, planExecMod = null, runnerMod = null,
+  hostSessionId = '', taskSessionId = '', root = workspace(),
 }) {
   const info = projects.get(projectId, { root });
   let config = projects.config(projectId, root);
@@ -1070,6 +1095,8 @@ async function buildCandidateCase(projectId, payload, {
     planCase,
     current,
     loadedPlan,
+    hostSessionId,
+    taskSessionId,
     root,
   });
   if (kind === 'ui') {
@@ -1275,7 +1302,7 @@ function collectExistingPublishedState(existingTask, projectId, root) {
   const lastRunIds = Array.isArray(lastBatch?.run_ids) ? [...lastBatch.run_ids] : [];
   const lastPub = lastBatch?.publication ?? null;
   const allCasesPublished = existingIdsList.length > 0 && existingIdsList.every((id) => publishedSet.has(id));
-  const settledWithPublished = publishedSet.size > 0 && (!lastPub || lastPub.complete !== false);
+  const settledWithPublished = publishedSet.size > 0 && lastPub?.complete !== false;
   const isPublished = existingTask.status === 'published' || allCasesPublished || settledWithPublished;
   const publishedList = existingTask.status === 'published' && !publishedSet.size
     ? existingIdsList
@@ -1483,6 +1510,7 @@ async function submitKernel(projectId, items, {
   headed = null, waitSeconds = null, allowInProcessFallback = false, deferVerify = false,
   idempotencyKey = null, idempotency_key: snakeIdempotencyKey = null,
   submissionId: explicitSubmissionId = null, submission_id: snakeSubmissionId = null,
+  hostSessionId = '', taskSessionId = '',
   runner = null, jobs = null, planMod = null, planExecMod = null, cliMod = null, root = workspace(),
 } = {}) {
   const started = performance.now();
@@ -1601,7 +1629,7 @@ async function submitKernel(projectId, items, {
     const [c, current, planFolderPath, designNote, autoAllocated] = await buildCandidateCase(projectId, item, {
       title, kind, updateCaseId: itemUpdate, updateExpected: itemUpdateExp, planCase: itemPlan,
       reservedIds: isBatch ? reservedIds : null, extraActiveIds: isBatch ? batchActiveIds : null,
-      batchAuth: isBatch ? candidateAuth : null, loadedPlan, planMod, planExecMod, runnerMod: runner, root,
+      batchAuth: isBatch ? candidateAuth : null, loadedPlan, planMod, planExecMod, runnerMod: runner, hostSessionId, taskSessionId, root,
     });
     if (seenCaseIds.has(c.id)) throw new Error(`批量提交中包含重复的目标用例编号：${c.id}`);
     seenCaseIds.add(c.id);

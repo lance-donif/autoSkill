@@ -43,10 +43,16 @@ const CATEGORY_ALIASES = Object.freeze({
   permission_insufficient_items: 'permission_insufficient',
 });
 
+const INVENTORY_CLAIM_TTL_MS = 10 * 60 * 1000;
 const gapSnapshotPool = new Map();
+const inventoryClaimPool = new Map();
 
 export function clearGapSnapshots() {
   gapSnapshotPool.clear();
+}
+
+export function clearInventoryClaims() {
+  inventoryClaimPool.clear();
 }
 
 function isDshRequest(request) {
@@ -84,6 +90,84 @@ function hostSessionFrom(request, body = null) {
   return (
     String(rec.host_session_id || decodeIdentityHeader(request, 'x-autoskill-host-session') || '').trim()
   );
+}
+
+function agentClaimKeyFrom(request, body = null) {
+  const rec = isRecord(body) ? body : {};
+  const q = request?.query_params;
+  const rawClaim = String(rec.claim ?? q?.get?.('claim', '') ?? '').trim().toLowerCase();
+  if (rawClaim === '0' || rawClaim === 'false') return '';
+  const agentId = String(
+    rec.agent_id || q?.get?.('agent_id', '') || decodeIdentityHeader(request, 'x-autoskill-agent-id') || '',
+  ).trim();
+  const hostSess = hostSessionFrom(request, body);
+  const taskSess = String(
+    rec.task_id
+      || rec.task_session_id
+      || q?.get?.('task_id', '')
+      || q?.get?.('session', '')
+      || decodeIdentityHeader(request, 'x-autoskill-session')
+      || '',
+  ).trim();
+  if (!agentId && !hostSess && (!taskSess || taskSess === 'default')) return '';
+  return [hostSess || 'host', agentId || 'main', taskSess || 'default'].join('::');
+}
+
+function allocateAgentInventoryBatch(projectId, openFeatures, batchLimit, agentKey, { claimMore = false } = {}) {
+  const scopeKey = `${database.databasePath()}::${projectId}`;
+  const nowMs = Date.now();
+  let table = inventoryClaimPool.get(scopeKey);
+  if (!table) {
+    table = new Map();
+    inventoryClaimPool.set(scopeKey, table);
+  }
+  const openIds = new Set(openFeatures.map((f) => f.feature_id));
+  for (const [fid, lease] of table.entries()) {
+    if (!openIds.has(fid) || lease.expiresAt <= nowMs) table.delete(fid);
+  }
+  if (!agentKey) {
+    const batch = openFeatures.slice(0, batchLimit);
+    return {
+      next_feature: batch[0] ?? null,
+      next_batch: batch,
+      claimMeta: null,
+    };
+  }
+  const myActive = openFeatures.filter((f) => table.get(f.feature_id)?.agentKey === agentKey);
+  const unclaimed = openFeatures.filter((f) => !table.has(f.feature_id));
+  let chosen;
+  if (myActive.length > 0 && !claimMore) {
+    chosen = myActive.slice(0, batchLimit);
+    for (const f of chosen) {
+      table.set(f.feature_id, { agentKey, expiresAt: nowMs + INVENTORY_CLAIM_TTL_MS });
+    }
+  } else {
+    const needed = Math.max(0, batchLimit - (claimMore ? 0 : myActive.length));
+    const newlyClaimed = unclaimed.slice(0, needed || batchLimit);
+    for (const f of newlyClaimed) {
+      table.set(f.feature_id, { agentKey, expiresAt: nowMs + INVENTORY_CLAIM_TTL_MS });
+    }
+    chosen = claimMore ? newlyClaimed : [...myActive, ...newlyClaimed].slice(0, batchLimit);
+  }
+  let peerClaimedCount = 0;
+  for (const f of openFeatures) {
+    const lease = table.get(f.feature_id);
+    if (lease && lease.agentKey !== agentKey) peerClaimedCount += 1;
+  }
+  const stillUnclaimed = openFeatures.filter((f) => !table.has(f.feature_id)).length;
+  return {
+    next_feature: chosen[0] ?? null,
+    next_batch: chosen,
+    claimMeta: {
+      agent_key: agentKey,
+      claimed_feature_ids: chosen.map((f) => f.feature_id),
+      claimed_count: chosen.length,
+      peer_claimed_count: peerClaimedCount,
+      unclaimed_remaining: stillUnclaimed,
+      lease_ttl_seconds: Math.round(INVENTORY_CLAIM_TTL_MS / 1000),
+      all_claimed_by_peers: openFeatures.length > 0 && chosen.length === 0 && peerClaimedCount > 0,
+    },
+  };
 }
 
 function latestExecutionsForProject(projectId) {
@@ -125,22 +209,86 @@ function latestExecutionsForProject(projectId) {
   });
 }
 
+function unionStrTokens(...lists) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of lists) {
+    const items = Array.isArray(raw) ? raw : (raw ? [raw] : []);
+    for (const entry of items) {
+      const s = String(entry ?? '').trim();
+      if (s && !seen.has(s)) {
+        seen.add(s);
+        out.push(s);
+      }
+    }
+  }
+  return out;
+}
+
+function mergePlannedLinksIntoAsset(asset, planned) {
+  if (!planned) return asset;
+  const ext = isRecord(asset.extensions) ? asset.extensions : {};
+  const binding = isRecord(ext.design_binding) ? ext.design_binding : {};
+  const covers = unionStrTokens(asset.covers, ext.covers, planned.covers, binding.scenario_id, planned.scenario_id);
+  const boundaryIds = unionStrTokens(asset.boundary_ids, ext.boundary_ids, planned.boundary_ids);
+  const equivalenceIds = unionStrTokens(asset.equivalence_ids, ext.equivalence_ids, planned.equivalence_ids);
+  const requirementIds = unionStrTokens(asset.requirement_ids, ext.requirement_ids, planned.requirement_ids);
+  return {
+    ...asset,
+    planned_links: {
+      ...(planned.feature_id ? { feature_id: planned.feature_id } : {}),
+      ...(planned.scenario_id ? { scenario_id: planned.scenario_id } : {}),
+      ...(covers.length ? { covers } : {}),
+      ...(boundaryIds.length ? { boundary_ids: boundaryIds } : {}),
+      ...(equivalenceIds.length ? { equivalence_ids: equivalenceIds } : {}),
+      ...(requirementIds.length ? { requirement_ids: requirementIds } : {}),
+    },
+  };
+}
+
 function resolveCoverageDesign(projectId, session, inventory, projectCases) {
   const persisted = testingMod.getDesignPlan(projectId, { taskId: session, session });
   const scenarios = persisted.scenarios.length
     ? persisted.scenarios
-    : designEngine.generateDeterministicScenarios(inventory, { existingCases: projectCases }).scenarios ?? [];
-  // Publishing assigns a library ID. Match its original plan slot without losing pending siblings.
+    : supplementMissingObligationScenarios(
+        designEngine.generateDeterministicScenarios(inventory, { existingCases: projectCases }).scenarios ?? [],
+        inventory,
+        persisted.out_of_scope,
+      );
+  const plannedById = new Map(
+    persisted.cases
+      .map((p) => [String(p?.case_id ?? p?.id ?? '').trim(), p])
+      .filter(([k]) => Boolean(k)),
+  );
   const mergedCases = [];
   const published = new Set();
+  const coveredScenarios = new Set();
   for (const asset of projectCases) {
-    const binding = asset.extensions?.design_binding;
+    const ext = isRecord(asset.extensions) ? asset.extensions : {};
+    const binding = ext.design_binding;
     if (persisted.cases.length && binding?.task_id && binding.task_id !== persisted.task_id) continue;
-    published.add(binding?.case_id || asset.id);
-    mergedCases.push(asset);
+    const planSlotId = String(binding?.case_id || asset.id || '').trim();
+    if (planSlotId) published.add(planSlotId);
+    const enrichedAsset = mergePlannedLinksIntoAsset(asset, plannedById.get(planSlotId));
+    for (const token of unionStrTokens(
+      enrichedAsset.covers,
+      enrichedAsset.scenario_id,
+      enrichedAsset.planned_links?.covers,
+      enrichedAsset.planned_links?.scenario_id,
+      ext.covers,
+      binding?.scenario_id,
+    )) {
+      coveredScenarios.add(token);
+      published.add(token);
+    }
+    mergedCases.push(enrichedAsset);
   }
   for (const planned of persisted.cases) {
-    if (!published.has(planned.case_id ?? planned.id)) mergedCases.push(planned);
+    const pid = String(planned?.case_id ?? planned?.id ?? '').trim();
+    const psid = String(planned?.scenario_id ?? '').trim();
+    if (!published.has(pid) && (!psid || !coveredScenarios.has(psid))) {
+      mergedCases.push(planned);
+    }
   }
   return { persisted, scenarios, mergedCases };
 }
@@ -172,6 +320,17 @@ function computeProjectCoverage(projectId, { session = 'default', hostSessionId 
     executions,
   });
 
+  const loginCaseId = projects.auth(projectId)?.ui_case || '';
+  const businessCaseCount = projectCases.filter((c) => !c.as_login && c.id !== loginCaseId).length;
+  const baseSummary = evaluation.summary ?? evaluation.metrics;
+  const enrichedSummary = isRecord(baseSummary)
+    ? {
+        ...baseSummary,
+        published_cases: projectCases.length,
+        business_cases: businessCaseCount,
+      }
+    : baseSummary;
+
   return {
     project_id: projectId,
     task_id: lifecycle.task_id,
@@ -179,7 +338,7 @@ function computeProjectCoverage(projectId, { session = 'default', hostSessionId 
     design_version: lifecycle.design_version ?? null,
     design_hash: lifecycle.design_hash ?? null,
     metrics: evaluation.metrics,
-    summary: evaluation.summary ?? evaluation.metrics,
+    summary: enrichedSummary,
     matrix: evaluation.matrix,
     gaps: evaluation.gaps,
     pass_rate: evaluation.pass_rate ?? null,
@@ -794,6 +953,82 @@ export function handleInventoryScan(projectId, body) {
   };
 }
 
+const OBLIGATION_SLOT_SLUGS = Object.freeze({
+  正常: 'VALID_NORMAL',
+  成功: 'ACTION_SUCCESS',
+  失败: 'ACTION_REJECT',
+  无效: 'INVALID_INPUT',
+  异常: 'FLOW_ERROR',
+  边界: 'BOUNDARY_CHECK',
+  开启: 'TOGGLE_ON',
+  关闭: 'TOGGLE_OFF',
+  选项: 'VALID_OPTION',
+  无权限: 'FORBIDDEN_403',
+});
+
+function supplementMissingObligationScenarios(baseScenarios, targetInventory, outOfScope = []) {
+  const list = Array.isArray(baseScenarios) ? [...baseScenarios] : [];
+  if (!isRecord(targetInventory)) return list;
+  const hasInvItems =
+    (Array.isArray(targetInventory.features) && targetInventory.features.length > 0)
+    || (Array.isArray(targetInventory.controls) && targetInventory.controls.length > 0);
+  if (!hasInvItems) return list;
+
+  const obligations = coverageEngine.deriveObligations({
+    inventory: targetInventory,
+    design: { scenarios: list },
+    outOfScope,
+  });
+  const hasFunctional = obligations.features.some((f) => !f.out_of_scope && f.kind !== 'link');
+  const linkFeatureIds = hasFunctional
+    ? new Set(obligations.features.filter((f) => f.kind === 'link').map((f) => f.feature_id))
+    : null;
+  const seenIds = new Set(list.map((s) => String(s?.scenario_id ?? s?.id ?? '').trim()).filter(Boolean));
+
+  for (const obl of obligations.scenarios) {
+    if (obl.out_of_scope || obl.designed) continue;
+    if (linkFeatureIds?.has(obl.feature_id)) continue;
+    const normFid = designEngine.normalizeFeatureId(obl.feature_id);
+    const isBoundary = obl.scenario_type === '边界';
+    const isReject = ['无效', '失败', '异常', '无权限'].includes(obl.scenario_type);
+    const optVal = obl.slot_key?.includes(':选项:') ? obl.slot_key.split(':选项:')[1].trim() : '';
+    const baseSlug = optVal
+      ? `VALID_OPTION_${designEngine.normalizeFeatureId(optVal)}`
+      : (OBLIGATION_SLOT_SLUGS[obl.scenario_type] || 'OBLIGATION');
+    const methodTag = isBoundary ? 'BOUNDARY' : 'EQUIVALENCE';
+    let sid = `${normFid}.${methodTag}.${baseSlug}`;
+    let suffixIdx = 2;
+    while (seenIds.has(sid)) {
+      sid = `${normFid}.${methodTag}.${baseSlug}_${suffixIdx}`;
+      suffixIdx += 1;
+    }
+    seenIds.add(sid);
+    let partitionKey = baseSlug.toLowerCase();
+    if (obl.scenario_type === '开启') partitionKey = 'toggle_on';
+    else if (obl.scenario_type === '关闭') partitionKey = 'toggle_off';
+    else if (optVal) partitionKey = `valid_option:${optVal}`;
+
+    const title = obl.name || `${obl.feature_name || obl.feature_id}-${obl.scenario_type}`;
+    list.push({
+      scenario_id: sid,
+      feature_id: obl.feature_id,
+      feature_name: obl.feature_name || obl.feature_id,
+      type: obl.scenario_type,
+      ...(optVal ? { option: optVal } : {}),
+      method: isBoundary ? 'boundary' : 'equivalence',
+      partition_key: partitionKey,
+      title,
+      input: optVal ? { option: optVal } : { action: obl.scenario_type },
+      expected: `${title} 符合业务预期`,
+      expect_outcome: isReject ? 'reject' : 'accept',
+      priority: isReject ? 'P1' : 'P0',
+      deterministic: true,
+      constraint_source: obl.source || 'inventory',
+    });
+  }
+  return list;
+}
+
 export function handleDesignGenerate(projectId, body, session) {
   projects.get(projectId);
   const inventory = inventoryMod.getInventory(projectId);
@@ -805,17 +1040,27 @@ export function handleDesignGenerate(projectId, body, session) {
     states: body?.states ?? [],
     parameters: body?.parameters ?? [],
   });
-  const validation = designEngine.validateDesign(generated.scenarios ?? [], {
-    inventory,
-    cases: existingCases,
+  const targetInv = isRecord(body?.inventory) ? body.inventory : (Array.isArray(body?.controls) ? null : inventory);
+  const scenarios = targetInv
+    ? supplementMissingObligationScenarios(generated.scenarios ?? [], targetInv, body?.out_of_scope ?? [])
+    : (generated.scenarios ?? []);
+  const synthesizedCases = synthesizeCasesFromScenarios(scenarios);
+  const validation = designEngine.validateDesign(scenarios, {
+    inventory: targetInv ?? inventory,
+    cases: [...existingCases, ...synthesizedCases],
   });
   const lifecycle = testingMod.getLifecycle(projectId, { taskId: session, session });
   return {
     project_id: projectId,
     task_id: lifecycle.task_id,
     lifecycle_phase: lifecycle.phase,
-    scenarios: generated.scenarios ?? [],
-    summary: generated.summary ?? { total: (generated.scenarios ?? []).length },
+    scenarios,
+    cases: synthesizedCases,
+    summary: {
+      ...generated.summary,
+      total: scenarios.length,
+      synthesized_cases: synthesizedCases.length,
+    },
     validation,
   };
 }
@@ -872,16 +1117,24 @@ export function handleDesignReview(projectId, body, session, hostSessionId = '',
   const inventory = inventoryMod.getInventory(projectId);
   const existingCases = projects.cases(projectId, { activeOnly: true });
   const persisted = testingMod.getDesignPlan(projectId, { taskId: session, session });
-  const scenarios = Array.isArray(body?.scenarios)
+  const hasExplicitScenarios = Array.isArray(body?.scenarios) && body.scenarios.length > 0;
+  const hasExplicitCases = Array.isArray(body?.cases) && body.cases.length > 0;
+  const autoGenerated = !Array.isArray(body?.scenarios) && persisted.scenarios.length === 0;
+  const rawScenarios = Array.isArray(body?.scenarios)
     ? body.scenarios
     : persisted.scenarios.length > 0
       ? persisted.scenarios
       : (designEngine.generateDeterministicScenarios(inventory, { existingCases }).scenarios ?? []);
-  const casesForValidation = Array.isArray(body?.cases) && body.cases.length > 0
+  const scenarios = autoGenerated
+    ? supplementMissingObligationScenarios(rawScenarios, inventory, body?.out_of_scope ?? persisted.out_of_scope ?? [])
+    : rawScenarios;
+  const needsSynthesizedCases = !hasExplicitCases && persisted.cases.length === 0 && scenarios.length > 0;
+  const synthesizedCases = needsSynthesizedCases ? synthesizeCasesFromScenarios(scenarios) : [];
+  const casesForValidation = hasExplicitCases
     ? body.cases
     : persisted.cases.length > 0
       ? persisted.cases
-      : existingCases;
+      : [...existingCases, ...synthesizedCases];
 
   const normFid = (v) => designEngine.normalizeFeatureId(String(v ?? '').trim());
   const designedFeatureIds = new Set(
@@ -918,21 +1171,29 @@ export function handleDesignReview(projectId, body, session, hostSessionId = '',
     controls: scopedControls,
     cases: casesForValidation,
   });
-  const coverage = buildProjectCoverage(projectId, { session, hostSessionId });
-  const gateCoverage = isRollingMicroBatch
+  let coverage = buildProjectCoverage(projectId, { session, hostSessionId });
+  const needsCandidateGateEval =
+    isRollingMicroBatch
+    || Array.isArray(body?.scenarios)
+    || hasExplicitCases
+    || Array.isArray(body?.features)
+    || Array.isArray(body?.out_of_scope)
+    || needsSynthesizedCases;
+  const candidateOutOfScope = Array.isArray(body?.out_of_scope) ? body.out_of_scope : persisted.out_of_scope;
+  const gateCoverage = needsCandidateGateEval
     ? coverageEngine.evaluateCoverageEngine({
         inventory: scopedInventory,
         design: {
           features: Array.isArray(body?.features) && body.features.length ? body.features : persisted.features,
           scenarios,
           cases: casesForValidation,
-          out_of_scope: persisted.out_of_scope,
+          out_of_scope: candidateOutOfScope,
         },
         cases: casesForValidation,
-        executions: [],
+        executions: latestExecutionsForProject(projectId),
       })
     : coverage;
-  const effectiveGateView = isRollingMicroBatch
+  const effectiveGateView = needsCandidateGateEval
     ? { ...coverage, design_gate: gateCoverage.gates?.design ?? coverage.design_gate }
     : coverage;
   const validationPassed = (validation?.ok ?? validation?.valid) === true;
@@ -941,18 +1202,16 @@ export function handleDesignReview(projectId, body, session, hostSessionId = '',
 
   let freeze = null;
   if ((body?.freeze === true || body?.approved === true) && ready) {
-    const hasExplicitCases = Array.isArray(body?.cases) && body.cases.length > 0;
-    const hasExplicitScenarios = Array.isArray(body?.scenarios) && body.scenarios.length > 0;
-    const needsSynthesizedCases = !hasExplicitCases && persisted.cases.length === 0 && scenarios.length > 0;
     freeze = testingMod.freezeDesignPlan(
       projectId,
       {
         ...(Array.isArray(body?.features) && body.features.length > 0 ? { features: body.features } : {}),
+        ...(Array.isArray(body?.out_of_scope) && body.out_of_scope.length > 0 ? { out_of_scope: body.out_of_scope } : {}),
         ...(hasExplicitScenarios || (persisted.scenarios.length === 0 && needsSynthesizedCases) ? { scenarios } : {}),
         ...(hasExplicitCases
           ? { cases: body.cases }
           : needsSynthesizedCases
-            ? { cases: synthesizeCasesFromScenarios(scenarios) }
+            ? { cases: synthesizedCases }
             : {}),
         designVersion: body?.design_version ?? null,
       },
@@ -968,7 +1227,8 @@ export function handleDesignReview(projectId, body, session, hostSessionId = '',
       });
     }
     syncPersistedDesignArtifacts(projectId, session, hostSessionId);
-    browserDraft.clearProjectDrafts(projectId, { session: hostSessionId || session });
+    browserDraft.clearProjectDrafts(projectId, { session, hostSessionId });
+    coverage = buildProjectCoverage(projectId, { session, hostSessionId });
   }
 
   return {
@@ -1077,14 +1337,18 @@ export function register(app) {
     const projectId = request.path_params.project_id;
     const rawLimit = Number.parseInt(request?.query_params?.get?.('limit', '') || '8', 10);
     const batchLimit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 30) : 8;
-    return metricsCache.reading((cache) => {
-      const build = () => {
-        projects.get(projectId);
+    const agentKey = agentClaimKeyFrom(request);
+    const rawClaimMore = String(request?.query_params?.get?.('claim_more', '') || '').trim().toLowerCase();
+    const claimMore = rawClaimMore === '1' || rawClaimMore === 'true';
+
+    const build = () => {
+      projects.get(projectId);
+      const inventory = inventoryMod.getInventory(projectId);
+      const openFeatures = inventory.features.filter(
+        (f) => f.status !== 'verified' && f.status !== 'out_of_scope',
+      );
+      if (!agentKey) {
         const next = inventoryMod.nextPendingFeature(projectId);
-        const inventory = inventoryMod.getInventory(projectId);
-        const openFeatures = inventory.features.filter(
-          (f) => f.status !== 'verified' && f.status !== 'out_of_scope',
-        );
         return {
           project_id: projectId,
           next_feature: next,
@@ -1092,9 +1356,23 @@ export function register(app) {
           remaining: openFeatures.length,
           total_features: inventory.features.length,
         };
+      }
+      const allocated = allocateAgentInventoryBatch(projectId, openFeatures, batchLimit, agentKey, { claimMore });
+      return {
+        project_id: projectId,
+        next_feature: allocated.next_feature,
+        next_batch: allocated.next_batch,
+        agent_claim: allocated.claimMeta,
+        remaining: openFeatures.length,
+        unclaimed_remaining: allocated.claimMeta.unclaimed_remaining,
+        total_features: inventory.features.length,
       };
-      return cache ? cache.read(['inventory.next', projectId, batchLimit], build, { public: true }) : build();
-    });
+    };
+
+    if (agentKey) return build();
+    return metricsCache.reading((cache) =>
+      cache ? cache.read(['inventory.next', projectId, batchLimit], build, { public: true }) : build(),
+    );
   });
 
   app.get('/api/projects/{project_id}/design', ({ request }) => {

@@ -29,7 +29,7 @@ import * as deletion from '../deletion.mjs';
 import * as demo from '../demo.mjs';
 import * as executionInputs from '../execution-inputs.mjs';
 import * as failureContextMod from '../failure-context.mjs';
-import { isFile, isRecord } from '../files.mjs';
+import { isFile, isRecord, readJson, writeJson } from '../files.mjs';
 import * as inventoryMod from '../inventory/index.mjs';
 import * as knowledgeMod from '../knowledge.mjs';
 import * as knowledgeSync from '../knowledge-sync.mjs';
@@ -1837,6 +1837,7 @@ async function prepareInteractiveAction(browserSession, args, draft, draftMeta) 
       const s = String(rawTok || '').trim();
       const nested = s.startsWith('@') && Object.hasOwn(draft.refs?.[s.slice(1)] ?? {}, 'locators');
       if (s.startsWith('@') && !nested) return toAgentSelector(s);
+      if (/^(?:css|text|testid|xpath|label|placeholder|id|role)=/i.test(s)) return toAgentSelector(s);
       return locatorCss(resolved?.locators) || hitCss(resolved) || toAgentSelector(s);
     };
     execArgs = [
@@ -2174,13 +2175,29 @@ const NESTED_FRAMES_JS = String.raw`JSON.stringify((() => {
     const src = (frame.getAttribute('src') || '').trim();
     return !doc.body || doc.readyState !== 'complete' || (doc.location.href === 'about:blank' && Boolean(src) && !/^(about:|javascript:)/i.test(src));
   };
+  const isFramesetTop = Boolean(document.querySelector('frameset'));
   for (const outer of document.querySelectorAll('iframe,frame')) {
     if (!shown(outer)) continue;
     let mid = null;
     try { mid = outer.contentDocument; } catch { mid = null; }
-    if (!mid || !mid.body) continue;
+    if (!mid) continue;
+    if (unfinished(outer, mid)) { loading = true; continue; }
+    if (!mid.body) continue;
     let outerPath = null;
-    for (const inner of mid.querySelectorAll('iframe,frame')) {
+    const innerFrames = Array.from(mid.querySelectorAll('iframe,frame'));
+    if (isFramesetTop && innerFrames.length === 0) {
+      outerPath = make(document).xpathLocators(outer);
+      if (outerPath.length) {
+        const outerRows = read(mid);
+        if (outerRows.length) {
+          const src = tidy((outer.getAttribute('src') || '').split(/[?#]/)[0] || outer.getAttribute('name') || outer.id, 60);
+          out.push({ src, path: [{ kind: 'frame', locators: outerPath }], rows: outerRows });
+          if (out.length >= 6) return { frames: out, loading };
+        }
+      }
+      continue;
+    }
+    for (const inner of innerFrames) {
       if (!shown(inner)) continue;
       let doc = null;
       try { doc = inner.contentDocument; } catch { doc = null; }
@@ -2215,9 +2232,10 @@ function nestedRefKey(browserSession, signature) {
 
 /** True when the snapshot lists an iframe with nothing under it. */
 function hasUnopenedFrame(text) {
+  if (!text?.trim()) return true;
   const indent = (line) => line.length - line.trimStart().length;
   const lines = text.split('\n');
-  return lines.some((line, index) => /^\s*- Iframe\b/.test(line) && !(index + 1 < lines.length && indent(lines[index + 1]) > indent(line)));
+  return lines.some((line, index) => /^\s*-\s*(?:Iframe|Frame)\b/i.test(line) && !(index + 1 < lines.length && indent(lines[index + 1]) > indent(line)));
 }
 
 async function appendNestedFrames(browserSession, snap) {
@@ -2417,7 +2435,8 @@ function cancelBrowserIdleTimer(browserSession) {
   }
 }
 
-function resolveOrAutoBindProject({ projectId = '', hostSessionId = '', taskSessionId = '', browserSession = '', targetUrl = '', dshHost = false } = {}) {
+function resolveOrAutoBindProject({ projectId = '', hostSessionId = '', taskSessionId = '', browserSession = '', targetUrl: rawTargetUrl = '', dshHost = false } = {}) {
+  const targetUrl = browserConfig.fromBrowserLoopbackUrl(String(rawTargetUrl || '').trim());
   let pid = String(projectId || '').trim();
   const existingList = projects.listProjects();
   const exists = (id) => Boolean(id && existingList.some((p) => p.id === id));
@@ -2592,7 +2611,7 @@ async function rawBrowserDiscover(browserSession, timeout = 20, { projectId = ''
     } catch { /* non-fatal hover diff */ }
   }
   const assembled = {
-    url: base.url || '',
+    url: browserConfig.fromBrowserLoopbackUrl(String(base.url || '').trim()),
     visible_controls: base.visible_controls || [],
     hover_revealed: hoverRevealed,
     hover_candidates: base.hover_candidates || [],
@@ -2806,6 +2825,94 @@ function isPathCase(item, startUrl, landedUrl, activePath = null) {
   if (!activePath?.via_frame) return true;
   if (activePath.frame_key && activePath.frame_key !== targetFrameKey) return true;
   return isNavTitle;
+}
+
+function navigationPathsFile(projectId) {
+  return join(projects.projectPath(projectId), 'analysis', 'navigation-paths.json');
+}
+
+function readRawNavigationPaths(projectId) {
+  if (!projectId) return [];
+  const file = navigationPathsFile(projectId);
+  if (!isFile(file)) return [];
+  try {
+    const data = readJson(file);
+    return Array.isArray(data?.paths) ? data.paths.filter(isRecord) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveProjectNavigationPath(projectId, entry) {
+  if (!projectId || !isRecord(entry) || !entry.case_id || !entry.route) return;
+  try {
+    const file = navigationPathsFile(projectId);
+    const existing = readRawNavigationPaths(projectId);
+    const viaFrame = Boolean(entry.via_frame);
+    const frameKey = viaFrame ? String(entry.frame_key || '').trim() : '';
+    const dedupKey = `${entry.route}::${viaFrame ? `frame:${frameKey}` : 'route'}`;
+    const record = {
+      case_id: String(entry.case_id),
+      title: String(entry.title || '').slice(0, 80),
+      start_route: String(entry.start_route || ''),
+      route: String(entry.route),
+      via_frame: viaFrame,
+      frame_key: frameKey,
+      prerequisites: Array.isArray(entry.prerequisites) ? structuredClone(entry.prerequisites) : [],
+      updated_at: database.now(),
+    };
+    const filtered = existing.filter((it) => {
+      const itVia = Boolean(it.via_frame);
+      const itFk = itVia ? String(it.frame_key || '').trim() : '';
+      const k = `${it.route}::${itVia ? `frame:${itFk}` : 'route'}`;
+      return k !== dedupKey && it.case_id !== record.case_id;
+    });
+    filtered.push(record);
+    writeJson(file, { version: 1, project_id: projectId, paths: filtered.slice(-64) });
+  } catch { /* navigation path persistence is best-effort */ }
+}
+
+function listProjectNavigationPaths(projectId) {
+  if (!projectId) return [];
+  const raw = readRawNavigationPaths(projectId);
+  if (!raw.length) return [];
+  const activeIds = new Set(projects.cases(projectId).map((c) => c.id));
+  return raw
+    .filter((it) => activeIds.has(it.case_id))
+    .map((it) => ({
+      case_id: it.case_id,
+      ...(it.title ? { title: it.title } : {}),
+      ...(it.start_route ? { start_route: it.start_route } : {}),
+      route: it.route,
+      ...(it.via_frame ? { via_frame: true, ...(it.frame_key ? { frame_key: it.frame_key } : {}) } : {}),
+    }));
+}
+
+function findHistoricalNavigationPath(projectId, targetRoute, { viaFrame = false, frameKey = '' } = {}) {
+  if (!projectId || !targetRoute) return null;
+  const raw = readRawNavigationPaths(projectId);
+  if (!raw.length) return null;
+  for (let i = raw.length - 1; i >= 0; i -= 1) {
+    const it = raw[i];
+    if (it.route !== targetRoute || Boolean(it.via_frame) !== Boolean(viaFrame)) continue;
+    if (viaFrame && frameKey && it.frame_key && it.frame_key !== frameKey) continue;
+    const saved = projects.findCase(projectId, it.case_id);
+    if (!saved) continue;
+    const stageAutomation = chainStageAutomation(saved, false);
+    if (!stageAutomation) continue;
+    return {
+      case_id: saved.id,
+      revision: saved.revision,
+      content_hash: executionInputs.contentHash(saved),
+      automation: stageAutomation,
+      route: it.route,
+      prerequisites: Array.isArray(saved.extensions?.automation?.setup_cases)
+        ? structuredClone(saved.extensions.automation.setup_cases)
+        : (Array.isArray(it.prerequisites) ? structuredClone(it.prerequisites) : []),
+      ...(viaFrame ? { via_frame: true, frame_key: it.frame_key || frameKey || '' } : {}),
+    };
+  }
+  return null;
 }
 
 function scopeKey(projectId, hostId, taskId) {
@@ -3523,6 +3630,16 @@ async function executeBrowserRaw(body, request) {
       if (kbSummary) {
         result = { ...result, knowledge: kbSummary };
       }
+      const savedPaths = resumed ? listProjectNavigationPaths(resumed) : [];
+      if (savedPaths.length) {
+        result = { ...result, saved_paths: savedPaths.slice(0, 20) };
+        const openedUrl = browserConfig.fromBrowserLoopbackUrl(String(result.url || args[1] || '').trim());
+        const openedRoute = openedUrl ? observedTestIds.routeKey(openedUrl) : '';
+        if (openedRoute && !browserDraft.readDraft(browserSession)?.path) {
+          const restored = findHistoricalNavigationPath(resumed, openedRoute, { viaFrame: false });
+          if (restored) browserDraft.setPath(browserSession, restored);
+        }
+      }
     }
     if (isDshHost && args[0] === 'eval' && isRecord(result)) {
       const evalSrc = `${args[1] || ''} ${stdinText || ''}`;
@@ -4029,20 +4146,28 @@ function registerDeletionRoutes(app) {
       dshHost: request.headers.get('x-autoskill-host') === 'dsh',
     });
     if (!projectId) throw new Error('case.submit 需要提供有效的 project_id（或先用 autoskill_browser 打开被测网址自动建项）');
-    const DESIGN_CASE_INHERIT_FIELDS = ['title', 'module', 'steps', 'expected', 'case_id', 'feature_id', 'scenario_id'];
+    const DESIGN_CASE_INHERIT_FIELDS = [
+      'title', 'module', 'preconditions', 'steps', 'expected', 'case_id', 'feature_id', 'scenario_id',
+      'covers', 'boundary_ids', 'equivalence_ids', 'requirement_ids',
+    ];
     const resolveFrozenDesignEntry = (candidateCaseId) => {
       const targetId = String(candidateCaseId || '').trim();
       if (!targetId) return null;
       const scopeItems = testScope.readScope(scopeKey(projectId, hostSessionId, taskSessionId))?.items ?? [];
       const fromScope = scopeItems.find((it) => String(it?.case_id || '').trim() === targetId);
       if (fromScope) return fromScope;
-      const effectiveSess =
-        taskSessionId
-        || resolveBoundTaskSession(hostSessionId, '', String(body.browser_session || fallbackDraftForPid?.session || ''), projectId)
-        || hostSessionId
-        || 'default';
-      const design = testingMod.getDesignPlan(projectId, { taskId: effectiveSess, session: effectiveSess });
-      return (design?.cases ?? []).find((it) => String(it?.case_id ?? it?.id ?? '').trim() === targetId) ?? null;
+      const candidateSessions = [
+        taskSessionId,
+        resolveBoundTaskSession(hostSessionId, '', String(body.browser_session || fallbackDraftForPid?.session || ''), projectId),
+        hostSessionId,
+        'default',
+      ].filter(Boolean);
+      for (const sess of new Set(candidateSessions)) {
+        const design = testingMod.getDesignPlan(projectId, { taskId: sess, session: sess });
+        const hit = (design?.cases ?? []).find((it) => String(it?.case_id ?? it?.id ?? '').trim() === targetId);
+        if (hit) return hit;
+      }
+      return null;
     };
 
     // A checklist item or frozen case_id supplies whatever the call leaves out, so `item: N` or `case_id` saves the planned case directly.
@@ -4075,7 +4200,10 @@ function registerDeletionRoutes(app) {
       if (body.no_login !== undefined && item.no_login === undefined) inherited.no_login = Boolean(body.no_login);
       if (body.module !== undefined && item.module === undefined) inherited.module = body.module;
       if (body.category !== undefined && item.category === undefined) inherited.category = body.category;
-      if (!body.as_login && !item.as_login && typeof item.title !== 'string') {
+      for (const linkKey of ['feature_id', 'scenario_id', 'covers', 'boundary_ids', 'equivalence_ids', 'requirement_ids']) {
+        if (body[linkKey] !== undefined && item[linkKey] === undefined) inherited[linkKey] = body[linkKey];
+      }
+      if (!body.as_login && !item.as_login) {
         const entry = resolveFrozenDesignEntry(item.case_id ?? item.plan ?? body.case_id ?? body.plan ?? fallbackDraftForPid?.design_id ?? '');
         if (entry) {
           for (const field of DESIGN_CASE_INHERIT_FIELDS) {
@@ -4268,6 +4396,20 @@ function registerDeletionRoutes(app) {
         };
       }
     }
+    if (
+      request.headers.get('x-autoskill-host') === 'dsh' && useDraft && draftSession && !draft?.path && !body.plan
+      && isRecord(payload) && !Array.isArray(payload) && !payload.as_login && Array.isArray(payload.actions) && payload.start_url
+    ) {
+      const startRoute = observedTestIds.routeKey(payload.start_url);
+      const firstFrame = caseFrameKeys(payload)[0] || '';
+      const restoredPath = firstFrame && !navigatesIntoFrame(payload.actions, firstFrame)
+        ? findHistoricalNavigationPath(projectId, startRoute, { viaFrame: true, frameKey: firstFrame })
+        : (!firstFrame ? findHistoricalNavigationPath(projectId, startRoute, { viaFrame: false }) : null);
+      if (restoredPath) {
+        browserDraft.setPath(draftSession, restoredPath);
+        draft = browserDraft.readDraft(draftSession);
+      }
+    }
     // Path reuse: a case that starts on the page (or matching sub-frame) a passed navigation case leads to replays that navigation first.
     let attachedPath = false;
     let attachedPathStage = null;
@@ -4382,6 +4524,8 @@ function registerDeletionRoutes(app) {
         allowInProcessFallback: true,
         deferVerify,
         idempotencyKey: body.idempotency_key ?? body.request_id ?? null,
+        hostSessionId,
+        taskSessionId,
       });
     } catch (error) {
       if (draftSession && agent.controllerPid(draftSession) !== null) touchBrowserIdleTimer(draftSession);
@@ -4426,6 +4570,9 @@ function registerDeletionRoutes(app) {
           designCaseId: String(singleSubmitted?.case_id ?? body.case_id ?? body.plan ?? draft?.design_id ?? ''),
           scenarioId: String(singleSubmitted?.scenario_id ?? body.scenario_id ?? draft?.scenario_id ?? ''),
           featureId: String(singleSubmitted?.feature_id ?? body.feature_id ?? ''),
+          covers: Array.isArray(singleSubmitted?.covers)
+            ? singleSubmitted.covers
+            : (Array.isArray(body.covers) ? body.covers : []),
           caseId: stagedId,
           runIds: receipt.run_ids ?? [],
         });
@@ -4465,10 +4612,20 @@ function registerDeletionRoutes(app) {
         const viaFrame = route === observedTestIds.routeKey(payload.start_url || '');
         const frameKey = viaFrame ? (caseFrameKeys(payload).at(-1) || '') : '';
         if (stageAutomation) {
-          browserDraft.setPath(draftSession, {
+          const pathObj = {
             case_id: saved.id, revision: saved.revision, content_hash: executionInputs.contentHash(saved), automation: stageAutomation, route,
             prerequisites: saved.extensions.automation.setup_cases ?? [],
             ...(viaFrame ? { via_frame: true, frame_key: frameKey } : {}),
+          };
+          browserDraft.setPath(draftSession, pathObj);
+          saveProjectNavigationPath(projectId, {
+            case_id: saved.id,
+            title: saved.title,
+            start_route: observedTestIds.routeKey(payload.start_url || ''),
+            route,
+            via_frame: viaFrame,
+            frame_key: frameKey,
+            prerequisites: pathObj.prerequisites,
           });
           receipt.path = { case_id: saved.id, route, ...(viaFrame && frameKey ? { frame_key: frameKey } : {}) };
         } else if (draft?.path && (draft.path.route !== route || (viaFrame && draft.path.via_frame && draft.path.frame_key && draft.path.frame_key !== frameKey))) {
@@ -4476,7 +4633,15 @@ function registerDeletionRoutes(app) {
           browserDraft.clearPath(draftSession);
         }
       } else if (attachedPath && verdict.kind === 'pass' && draft?.path?.via_frame && !draft.path.frame_key && attachedFrameKey) {
-        browserDraft.setPath(draftSession, { ...draft.path, frame_key: attachedFrameKey });
+        const refined = { ...draft.path, frame_key: attachedFrameKey };
+        browserDraft.setPath(draftSession, refined);
+        saveProjectNavigationPath(projectId, {
+          case_id: refined.case_id,
+          route: refined.route,
+          via_frame: true,
+          frame_key: attachedFrameKey,
+          prerequisites: refined.prerequisites ?? [],
+        });
       }
     }
     const settled = deferred || (Boolean(verdict) && !redo);

@@ -28,6 +28,7 @@ const TRANSIENT_BINDING_KEYS = new Set([
   'bound_case_content_hash',
   'candidate_hash',
   'bound_case_id',
+  'planned_links',
 ]);
 
 function cleanText(value) {
@@ -695,8 +696,36 @@ function computePassRate(passed, failed) {
   };
 }
 
+function canonFeatureLookupKey(value) {
+  return cleanText(value)
+    .toUpperCase()
+    .replace(/[^\p{L}\p{N}.]+/gu, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+function unionStringLists(...sources) {
+  const out = [];
+  const seen = new Set();
+  for (const src of sources) {
+    const list = Array.isArray(src) ? toStringList(src) : (cleanText(src) ? [cleanText(src)] : []);
+    for (const item of list) {
+      if (!seen.has(item)) {
+        seen.add(item);
+        out.push(item);
+      }
+    }
+  }
+  return out;
+}
+
 function collectKnownIds(obligations) {
-  const features = new Set((obligations?.features || []).map((f) => f.feature_id));
+  const features = new Set();
+  for (const f of obligations?.features || []) {
+    if (!f?.feature_id) continue;
+    features.add(f.feature_id);
+    const cKey = canonFeatureLookupKey(f.feature_id);
+    if (cKey) features.add(cKey);
+  }
   const scenarios = new Set((obligations?.scenarios || []).map((s) => s.scenario_id));
   return { features, scenarios };
 }
@@ -747,12 +776,32 @@ function pushRecordToBuckets(buckets, record) {
 
 function extractCaseCoverageLinks(item) {
   const ext = isRecord(item.extensions) ? item.extensions : {};
+  const binding = isRecord(ext.design_binding) ? ext.design_binding : {};
+  const planned = isRecord(item.planned_links) ? item.planned_links : {};
+  const scenarioIds = unionStringLists(
+    item.covers,
+    item.scenarios,
+    item.scenario,
+    item.scenario_id,
+    ext.covers,
+    ext.scenario_id,
+    binding.covers,
+    binding.scenario_id,
+    planned.covers,
+    planned.scenario_id,
+  );
+  const inferredBoundaryIds = scenarioIds.filter(
+    (token) => token.startsWith('B:') || token.includes(':B:') || token.endsWith(':边界'),
+  );
+  const inferredEqIds = scenarioIds.filter(
+    (token) => token.startsWith('EQ:') || token.includes(':EQ:'),
+  );
   return {
-    feature_id: cleanText(item.feature_id ?? ext.feature_id ?? ext.design_binding?.feature_id),
-    scenario_ids: toStringList(item.covers ?? item.scenarios ?? item.scenario ?? item.scenario_id ?? ext.covers ?? ext.scenario_id ?? ext.design_binding?.scenario_id),
-    boundary_ids: toStringList(item.boundary_ids ?? item.boundary_id ?? ext.boundary_ids),
-    equivalence_ids: toStringList(item.equivalence_ids ?? item.equivalence_id ?? ext.equivalence_ids),
-    requirement_ids: toStringList(item.requirement_ids ?? item.requirement_id ?? ext.requirement_ids),
+    feature_id: cleanText(item.feature_id ?? ext.feature_id ?? binding.feature_id ?? planned.feature_id),
+    scenario_ids: scenarioIds,
+    boundary_ids: unionStringLists(item.boundary_ids, item.boundary_id, ext.boundary_ids, binding.boundary_ids, planned.boundary_ids, inferredBoundaryIds),
+    equivalence_ids: unionStringLists(item.equivalence_ids, item.equivalence_id, ext.equivalence_ids, binding.equivalence_ids, planned.equivalence_ids, inferredEqIds),
+    requirement_ids: unionStringLists(item.requirement_ids, item.requirement_id, ext.requirement_ids, binding.requirement_ids, planned.requirement_ids),
     method: cleanText(item.method ?? item.design_method ?? ext.method),
     out_of_scope: Boolean(item.out_of_scope || ext.out_of_scope),
   };
@@ -789,6 +838,10 @@ function buildCollectedCaseRecord(item, caseId, execResult, evaluated) {
 function indexCollectedRecord(record, indexes) {
   indexes.byCaseId.set(record.case_id, record);
   addToIndex(indexes.byFeatureId, record.feature_id, record);
+  const canonFid = canonFeatureLookupKey(record.feature_id);
+  if (canonFid && canonFid !== record.feature_id) {
+    addToIndex(indexes.byFeatureId, canonFid, record);
+  }
   for (const sid of record.scenario_ids) addToIndex(indexes.byScenarioId, sid, record);
   for (const bid of record.boundary_ids) addToIndex(indexes.byBoundaryId, bid, record);
   for (const eqId of record.equivalence_ids) addToIndex(indexes.byEquivalenceId, eqId, record);
@@ -798,7 +851,8 @@ function indexCollectedRecord(record, indexes) {
 function recordUnmappedCaseIfNeeded(record, obligations, known, buckets) {
   if (!obligations || record.out_of_scope) return;
   const mapsToScenario = record.scenario_ids.some((sid) => known.scenarios.has(sid));
-  const mapsToFeature = Boolean(record.feature_id) && known.features.has(record.feature_id);
+  const canonFid = canonFeatureLookupKey(record.feature_id);
+  const mapsToFeature = Boolean(record.feature_id) && (known.features.has(record.feature_id) || (canonFid && known.features.has(canonFid)));
   if (!mapsToScenario && !mapsToFeature) {
     buckets.unknown_scope.push({
       kind: 'unmapped_case',
