@@ -1,4 +1,4 @@
-(function (root = document) {
+(function domScope(root = document) {
   // DOM helpers shared by the Selenium driver (element lookup) and the recorder
   // (turning the element an agent touched into stable locator candidates).
   // Lookup mirrors Playwright's getBy* locators closely enough that one recorded
@@ -560,6 +560,14 @@
     }
     const el = spec.ref ? fromRef(spec.ref) : spec.locator ? pick : root.activeElement;
     const item = el && el !== root.body ? describe(el) : null;
+    // document.elementFromPoint retargets an open shadow descendant to its host.
+    if (el?.shadowRoot && spec.ref?.role && spec.ref.name && role(el) !== spec.ref.role) {
+      const inner = domScope(el.shadowRoot);
+      const locator = { by: 'role', role: spec.ref.role, name: spec.ref.name };
+      const child = inner.target({ locator, only: true });
+      if (!child || !item?.locators.length) return null;
+      return { ...child, context: [{ kind: 'shadow', locators: item.locators }] };
+    }
     if (item?.locators[0]?.unique && spec.locator?.by === 'role' && spec.locator.nth == null && matches.length > 1) {
       throw new Error('业务目标不唯一：多个控件使用相同角色和名称，请用快照编号或唯一标识指定控件。');
     }

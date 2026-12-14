@@ -515,7 +515,7 @@ function deepTargetScript(spec) {
       if (!host) {
         try { item = dom.target(spec); } catch (error) { if (depth === 0) throw error; }
       }
-      if (item && !/^i?frame$/.test(item.tag)) return { ...item, context: [] };
+      if (item && !/^i?frame$/.test(item.tag)) return { context: [], ...item };
       if (depth < 2) {
         for (const frame of host ? [host] : open) {
           const inner = resolve(frame.contentDocument, shift(spec, frame), depth + 1);
@@ -525,7 +525,7 @@ function deepTargetScript(spec) {
           return { ...inner, context: [{ kind: 'frame', locators: dom.xpathLocators(frame) }, ...inner.context] };
         }
       }
-      return item ? { ...item, context: [] } : null;
+      return item ? { context: [], ...item } : null;
     };
     return resolve(document, ${JSON.stringify({ ...spec, xpathOnly: true, mark })}, 0);
   })())`;
@@ -744,7 +744,7 @@ const PAGE_TEXT_JS = `JSON.stringify((() => {
 })())`;
 
 // One reading inside same-origin frames, following the recorded frame path from the top document.
-function frameReadScript(locator, what, arg, context) {
+function scopedReadScript(locator, what, arg, context) {
   return `JSON.stringify((() => {
     const make = ${DOM_JS};
     let doc = document;
@@ -756,7 +756,7 @@ function frameReadScript(locator, what, arg, context) {
         if (host) break;
       }
       let inner = null;
-      try { inner = host && host.contentDocument; } catch { inner = null; }
+      try { inner = segment.kind === 'shadow' ? host?.shadowRoot : host?.contentDocument; } catch { inner = null; }
       if (!inner) return null;
       doc = inner;
     }
@@ -796,9 +796,9 @@ export class PageProbe {
       }
       return res;
     }
-    if (this.rec.deep && context?.length && context.every((segment) => segment?.kind === 'frame')) {
+    if (this.rec.deep && context?.length && context.every((segment) => segment?.kind === 'frame' || segment?.kind === 'shadow')) {
       const { context: _dropped, ...plain } = locator;
-      const res = await evalJson(frameReadScript(plain, what, arg, context));
+      const res = await evalJson(scopedReadScript(plain, what, arg, context));
       if (res === null) {
         try {
           return await AttachedPage.open(this._session(), this.rec, (attached) => attached.read(plain, what, arg, context), { useAsync: this.useAsync });

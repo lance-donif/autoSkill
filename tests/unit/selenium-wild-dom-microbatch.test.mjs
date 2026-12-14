@@ -21,6 +21,11 @@ function startWildDomServer() {
   const hangingSockets = new Set();
   const server = createServer((req, res) => {
     const u = new URL(req.url || '/', 'http://127.0.0.1');
+    if (u.pathname === "/shadow") {
+      res.setHeader("Content-Type", "text/html");
+      res.end('<div id="host">Light text</div><script>document.getElementById("host").attachShadow({mode:"open"}).innerHTML="<h2>Shadow heading</h2>"</script>');
+      return;
+    }
     if (u.pathname === '/hang-image.png') {
       res.writeHead(200, { 'Content-Type': 'image/png' });
       hangingSockets.add(res);
@@ -350,4 +355,32 @@ test('oversized links use the visible hit area and still respect overlays and of
   await driver.page.setContent(link);
   await click();
   await driver.page.waitForURL('**#done', { timeout: 2000 });
+});
+
+test('DSH uses the shadow heading ref instead of the light DOM host through cold replay', browserTest, async (t) => {
+  const workspace = mkdtempSync(join(tmpdir(), 'dsh-shadow-'));
+  const site = await startWildDomServer();
+  const h = await startHarness({ workspace, headed: false, env: { AUTOSKILL_CHROMIUM: executablePath, AUTOSKILL_BROWSER: 'system' } });
+  t.after(async () => {
+    await h.close();
+    await site.close();
+    rmSync(workspace, { recursive: true, force: true });
+  });
+  const browser = async (...args) => parseTaskReceipt(await h.call('autoskill_browser', { args })).data;
+  const task = async (operation, payload) => parseTaskReceipt(await h.call('autoskill_task', {
+    operation, request_id: operation, payload,
+  })).data;
+  const url = site.baseUrl + '/shadow';
+  await browser('open', url);
+  await task('scope.set', { items: ['核对影子标题'] });
+  await browser('open', url, '--plan', 'TC-001');
+  const { snapshot } = await browser('snapshot');
+  const ref = snapshot.match(/heading "Shadow heading".*?ref=(\w+)/)[1];
+  const result = await browser('assert', 'contains', '@' + ref, 'Shadow heading');
+  assert.equal(result.actual, 'Shadow heading');
+  const receipt = await task('case.submit', {
+    item: 1, case_id: 'TC-001', module: '可访问性', title: '核对影子标题', no_login: true,
+    steps: ['1. 核对影子标题'], expected: ['1. 显示 Shadow heading'], wait: true,
+  });
+  assert.equal(receipt.published_ids.length, 1);
 });

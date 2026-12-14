@@ -183,7 +183,7 @@ export class AttachedPage {
         }
       }
 
-      if (item && !/^i?frame$/i.test(item.tag || '')) return { ...item, context: [] };
+      if (item && !/^i?frame$/i.test(item.tag || '')) return { context: [], ...item };
 
       if (depth < 5) {
         const candidates = hostEntry ? [hostEntry] : frameEntries;
@@ -207,7 +207,7 @@ export class AttachedPage {
           };
         }
       }
-      return item ? { ...item, context: [] } : null;
+      return item ? { context: [], ...item } : null;
     } finally {
       for (const entry of frameEntries) {
         await entry.handle.dispose().catch(() => null);
