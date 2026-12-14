@@ -4838,9 +4838,9 @@ function registerDeletionRoutes(app) {
         ...(zeroStatus ? { step_status: zeroStatus } : {}),
       };
     }
-    // Ask once for the missing operations; the second call always goes through so the model can never loop here.
-    if (isDshHost && body.verify !== false && !coverageReason && (gapsBefore.length || pagesBefore.length || scopeOpen) && !_crudBounced.has(bounceKey)) {
-      _crudBounced.add(bounceKey);
+    // Ask once for CRUD/scope gaps; keep blocking while untested page controls remain unless reason is given.
+    if (isDshHost && body.verify !== false && !coverageReason && (pagesBefore.length || ((gapsBefore.length || scopeOpen) && !_crudBounced.has(bounceKey)))) {
+      if (gapsBefore.length || scopeOpen) _crudBounced.add(bounceKey);
       const gapText = [
         ...(scopeOpen ? [`清单还有 ${scopeOpen} 条没测：${scopeBefore.remaining.map(scopeLine).join('；')}${scopeOpen > scopeBefore.remaining.length ? ' 等' : ''}`] : []),
         ...gapsBefore.map((row) => `${row.module} 未测 ${row.missing.join('、')}`),
