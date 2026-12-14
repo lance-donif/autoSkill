@@ -1051,6 +1051,12 @@ export function toolDefinitions(service, ctx) {
       const rawRes = await service.browser(exec.agent, args, exec.signal);
       // DSH snapshotJsonValue enforces Reflect.ownKeys enumerable-only lossless JSON; never attach non-enumerable properties to cleanRes.
       const cleanRes = canonical(rawRes);
+      if (args.args?.[0] === 'open' && typeof cleanRes?.data?.url === 'string') {
+        const coveredMap = globalThis.__autoskillCoveredRoutes || (globalThis.__autoskillCoveredRoutes = new Map());
+        const set = coveredMap.get(sid) || new Set();
+        try { set.add(new URL(cleanRes.data.url).pathname); } catch { /* ignore */ }
+        coveredMap.set(sid, set);
+      }
       if (args.args?.[0] === 'snapshot' && typeof cleanRes?.data?.snapshot === 'string') {
         const linksMap = globalThis.__autoskillSnapshotLinks || (globalThis.__autoskillSnapshotLinks = new Map());
         const set = linksMap.get(sid) || new Set();
