@@ -417,6 +417,44 @@ function attachGatesAndPage(summary, data) {
   if (completionGate) summary.completion_gate = completionGate;
 }
 
+function attachInventoryMeta(summary, data, operation) {
+  if (operation === 'inventory.scan') {
+    if (typeof data.scanned_count === 'number') summary.scanned_count = data.scanned_count;
+    if (Array.isArray(data.scanned)) {
+      summary.scanned = data.scanned.slice(0, 30);
+    }
+    if (Array.isArray(data.errors) && data.errors.length) {
+      summary.errors = data.errors.slice(0, 10);
+    }
+    if (isObject(data.entry_ledger)) {
+      const ledger = data.entry_ledger;
+      summary.entry_ledger = {
+        total: Number(ledger.total ?? 0),
+        scanned_count: Number(ledger.scanned_count ?? 0),
+        unscanned_count: Number(ledger.unscanned_count ?? 0),
+        ...(Array.isArray(ledger.unscanned_urls)
+          ? { next_unscanned_urls: ledger.unscanned_urls.slice(0, 20) }
+          : {}),
+      };
+    }
+    if (isObject(data.summary) && typeof data.summary.pages === 'number') {
+      summary.inventory_summary = {
+        pages: data.summary.pages,
+        features: Number(data.summary.features ?? 0),
+        controls: Number(data.summary.controls ?? 0),
+        transitions: Number(data.summary.transitions ?? 0),
+      };
+    }
+  } else if (operation === 'inventory.next') {
+    for (const k of ['total_entries', 'scanned_entries', 'unscanned_entries', 'remaining', 'total_features']) {
+      if (typeof data[k] === 'number') summary[k] = data[k];
+    }
+    if (Array.isArray(data.next_unscanned_urls)) {
+      summary.next_unscanned_urls = data.next_unscanned_urls.slice(0, 20);
+    }
+  }
+}
+
 /** Never dump raw full inventory or full coverage matrices into chat context; project a bounded structured summary. */
 function slimCoverageResult(value, budget, args = null) {
   if (!value || typeof value !== 'object' || !COVERAGE_OPERATION_SET.has(value.operation)) return value;
@@ -434,9 +472,10 @@ function slimCoverageResult(value, budget, args = null) {
   if (gapsSummary) summary.gaps = gapsSummary;
   attachGatesAndPage(summary, data);
   const maxItems = resolveCoverageSampleLimit(budget, args, data);
+  attachInventoryMeta(summary, data, value.operation);
   const list = pickCompactList(
     data,
-    ['gaps', 'scenarios', 'pending_features', 'cases', 'items', 'features', 'matrix', 'rows'],
+    ['gaps', 'scenarios', 'pending_features', 'next_batch', 'cases', 'items', 'features', 'matrix', 'rows'],
     maxItems,
   );
   if (list) summary.sample = { kind: list.key, total: list.total, omitted: list.omitted, items: list.items };
@@ -664,9 +703,17 @@ function resolveRawJsonLimit(isCoverage, budgetOrLimit, args, value) {
   if (typeof budgetOrLimit === 'number') return budgetOrLimit;
   if (!isCoverage) return budgetOrLimit?.task ?? MAX_TOOL_TEXT_CHARS;
   const summaryLimit = budgetOrLimit?.summary ?? 1800;
+  if (value?.operation === 'inventory.scan' && Array.isArray(value?.data?.scanned)) {
+    const needed = 2000 + value.data.scanned.length * 900;
+    return Math.min(28_000, Math.max(budgetOrLimit?.task ?? 7200, needed));
+  }
+  if (value?.operation === 'inventory.next') {
+    return Math.max(summaryLimit, 4200);
+  }
   if (!hasExplicitPageArgs(args)) return summaryLimit;
   const sampleLimit = resolveCoverageSampleLimit(budgetOrLimit, args, value?.data);
-  return Math.min(budgetOrLimit?.task ?? 7200, Math.max(summaryLimit, sampleLimit * 220));
+  const needed = 1400 + sampleLimit * 260;
+  return Math.min(24_000, Math.max(budgetOrLimit?.task ?? 7200, needed));
 }
 
 function renderWithGate(value, extraStepStatus = null, budgetOrLimit = MAX_TOOL_TEXT_CHARS, brief = false, args = null, isBrowser = false) {
