@@ -130,6 +130,177 @@ export function functionalPreconditions(caseObj) {
   return caseObj?.preconditions || '【待确认：必要前置条件】';
 }
 
+const LEADING_LIST_PREFIX_RE = /^(?:(?:\(\d+\)|（\d+）|\d+\s*[.、)）])|[-*•])\s*/;
+const TRAILING_PUNCT_RE = /[。；;.,，!！\s]+$/;
+const CLAUSE_SPLIT_RE = /(?:并且|且|并|[，,；;])+/;
+const HEX_COLOR_RE = /^(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+const CSS_ID_SCAN_RE = /(?<![A-Za-z0-9_/:.?=&-])#([a-zA-Z][\w-]*)/g;
+const LOCATOR_REF_RE = /(?<![A-Za-z0-9._%+-])@e\d+(?![A-Za-z0-9._-])/i;
+const TAG_ATTR_SELECTOR_RE = /\b(?:input|select|textarea|button|form|a|div|span|label|li|ul|table|tr|td|th|img|iframe|option|p|h[1-6])\[[a-zA-Z_][\w-]*(?:[*^$|~]?=[^\]]*)?\]/i;
+const TECH_LEAK_RE = /(?:(?<!:)\/\/[a-zA-Z*][\w[\]@='"-]{2,}|\[(?:type|name|placeholder|data-testid|data-test|data-cy|aria-label|role|href|value|for|id|class)[*^$|~]?=|\b(?:css|xpath|testid|placeholder)=|\b(?:qa_val_[a-z0-9_]+|EQUIVALENCE\.[A-Z_]+|BOUNDARY\.[A-Z_]+|url_contains|url_equals|min_count)\b)/i;
+const RAW_CMD_STEP_RE = /^(?:\d+\.\s*)?(?:open|goto|fill|click|dblclick|check|uncheck|select|press|hover|snapshot|dialog)\s+(?:https?:\/\/|\/|#|@e\d+|\[)/i;
+const CONCRETE_QUOTE_RE = /[「『“"'`][^「」『』“”"'`]+[」』”"'`]/;
+const CONCRETE_VALUE_RE = /(?:https?:\/\/|[\w.%+-]+@[\w.-]+\.[a-zA-Z]{2,}|\d+\s*(?:条|个|项|元|%|px|秒|分|页|次|件))/i;
+const CONCRETE_DOMAIN_RE = /输入框|下拉框|复选框|单选框|弹窗|提示框|按钮|列表|表格|标题|金额|数量|状态|跳转|登录|注册|提交|搜索|删除|新增|保存/;
+
+const EXPECTED_BOILERPLATE_SET = new Set([
+  '页面正常加载且初始状态渲染完整',
+  '核心交互操作生效且无未预期异常',
+  '后态断言与页面实际表现一致',
+  '后态断言通过',
+  '交互动作生效',
+  '核心交互操作生效',
+  '交互操作生效',
+  '操作生效',
+  '交互生效',
+  '符合业务预期',
+  '符合预期',
+  '结果符合预期',
+  '结果符合业务预期',
+  '页面显示正常',
+  '页面正常',
+  '页面正常加载',
+  '页面正常渲染',
+  '初始状态渲染完整',
+  '正常显示',
+  '正常渲染',
+  '渲染完整',
+  '无报错',
+  '无异常',
+  '无未预期异常',
+  '无明显异常',
+  '无页面报错',
+  '无控制台报错',
+  '没有报错',
+  '没有异常',
+  '功能正常',
+  '闭环通过',
+  '校验通过',
+  '执行成功',
+  '断言通过',
+  '页面表现一致',
+  '与页面实际表现一致',
+  '状态正常',
+  '结果正常',
+  '运行正常',
+]);
+
+const STEPS_BOILERPLATE_SET = new Set([
+  '打开目标页面并确认初始渲染完成',
+  '在目标交互控件执行核心业务操作',
+  '核对操作后的页面结果并验证后态断言',
+  '执行核心交互操作',
+  '打开目标页面',
+  '进入目标页面',
+  '访问目标页面',
+  '打开测试页面',
+  '确认初始渲染完成',
+  '确认页面渲染完成',
+  '确认页面加载完成',
+  '执行核心业务操作',
+  '执行业务操作',
+  '执行目标操作',
+  '在目标控件执行操作',
+  '在目标交互控件执行操作',
+  '完成核心操作',
+  '执行相关操作',
+  '执行页面操作',
+  '核对操作后的页面结果',
+  '核对页面结果',
+  '检查页面结果',
+  '验证后态断言',
+  '验证页面结果',
+  '验证结果符合预期',
+  '确认页面正常',
+  '观察页面变化',
+]);
+
+function normalizeProseLines(input) {
+  const rawList = Array.isArray(input)
+    ? input.flatMap((item) => String(item ?? '').split(/\r?\n/))
+    : String(input ?? '').split(/\r?\n/);
+  return rawList
+    .map((line) => line.trim().replace(LEADING_LIST_PREFIX_RE, '').trim())
+    .filter(Boolean);
+}
+
+const BOILERPLATE_STEP_LINE_RE = /^(?:(?:打开|进入|访问)目标页面(?:并(?:确认|检查|核验)(?:页面|初始)?(?:状态|渲染|加载)+(?:完整|完成|正常))?|(?:在目标(?:交互)?控件)?执行(?:页面)?(?:核心|目标|业务|相关)?(?:交互|业务)?操作|(?:核对|核验|检查|验证)(?:操作后的)?(?:页面)?(?:结果|后态断言)(?:并?(?:验证|与)?(?:页面)?(?:后态断言|实际表现一致|符合预期))?)$/;
+const BOILERPLATE_EXPECTED_LINE_RE = /^(?:页面正常(?:加载|渲染|显示)(?:且初始状态渲染完整)?|(?:核心)?交互(?:动作|操作)?生效(?:且无未预期异常)?|(?:页面)?后态断言(?:通过|与(?:页面)?实际表现一致)|(?:结果)?符合(?:业务)?预期|无(?:未预期|明显|页面|控制台)?(?:异常|报错))$/;
+
+function matchesBoilerplateClause(clause, phraseSet, pattern) {
+  return phraseSet.has(clause) || (pattern ? pattern.test(clause) : false);
+}
+
+function isBoilerplateLine(line, phraseSet, pattern = null) {
+  const clean = line.replace(TRAILING_PUNCT_RE, '').trim();
+  if (!clean) return false;
+  if (matchesBoilerplateClause(clean, phraseSet, pattern)) return true;
+  const clauses = clean.split(CLAUSE_SPLIT_RE).map((part) => part.trim()).filter(Boolean);
+  return clauses.length > 0 && clauses.every((part) => matchesBoilerplateClause(part, phraseSet, pattern));
+}
+
+function hasConcreteBusinessDetail(line) {
+  if (CONCRETE_QUOTE_RE.test(line) || CONCRETE_VALUE_RE.test(line)) return true;
+  return line.length >= 8 && CONCRETE_DOMAIN_RE.test(line);
+}
+
+function isBoilerplateLines(input, phraseSet, pattern = null) {
+  const lines = normalizeProseLines(input);
+  if (!lines.length) return false;
+  const nonBoilerplate = lines.filter((line) => !isBoilerplateLine(line, phraseSet, pattern));
+  if (nonBoilerplate.length === 0) return true;
+  const boilerplateRatio = (lines.length - nonBoilerplate.length) / lines.length;
+  return boilerplateRatio >= 0.6 && !nonBoilerplate.some(hasConcreteBusinessDetail);
+}
+
+function hasCssIdLeak(text) {
+  for (const match of text.matchAll(CSS_ID_SCAN_RE)) {
+    if (!HEX_COLOR_RE.test(match[1])) return true;
+  }
+  return false;
+}
+
+function hasTechLeak(text) {
+  return TECH_LEAK_RE.test(text)
+    || TAG_ATTR_SELECTOR_RE.test(text)
+    || LOCATOR_REF_RE.test(text)
+    || RAW_CMD_STEP_RE.test(text)
+    || hasCssIdLeak(text);
+}
+
+export function isBoilerplateExpectedText(expected) {
+  return isBoilerplateLines(expected, EXPECTED_BOILERPLATE_SET, BOILERPLATE_EXPECTED_LINE_RE);
+}
+
+export function isBoilerplateStepsText(steps) {
+  return isBoilerplateLines(steps, STEPS_BOILERPLATE_SET, BOILERPLATE_STEP_LINE_RE);
+}
+
+export function findReadabilityIssues({ title = '', preconditions = '', steps = [], expected = '' } = {}) {
+  const issues = [];
+  const stepList = Array.isArray(steps) ? steps : extractSteps(steps);
+  const expText = Array.isArray(expected) ? (proseText(expected) ?? '') : String(expected ?? '');
+  const fields = [
+    ['用例标题', String(title ?? '')],
+    ['前置条件', String(preconditions ?? '')],
+    ['预期结果', expText],
+    ...stepList.map((s, idx) => [`第 ${idx + 1} 步`, String(s ?? '')]),
+  ];
+  for (const [label, text] of fields) {
+    const trimmed = text.trim();
+    if (trimmed && hasTechLeak(trimmed)) {
+      issues.push(`${label}包含选择器/自动化指令或内部编码（请改用人类可读的业务语言，如“在用户名输入框输入正确账号”）：${trimmed.slice(0, 60)}`);
+    }
+  }
+  if (isBoilerplateStepsText(stepList)) {
+    issues.push('测试步骤为空泛模板，需写明具体控件与输入值');
+  }
+  if (isBoilerplateExpectedText(expected)) {
+    issues.push('预期结果为空泛套话，需写明具体可观察的页面/数据变化');
+  }
+  return issues;
+}
+
 export function missingFunctionalFields(c) {
   const fields = {
     module: [c.module], preconditions: [functionalPreconditions(c)],
@@ -156,6 +327,15 @@ export function apply(caseObj, value) {
   }
   if (Object.hasOwn(value, 'steps') && technicalSteps(caseObj, extractSteps(value.steps))) {
     throw new Error('功能测试步骤需要描述具体业务操作，不能只保存 HTTP 路径或浏览器指令');
+  }
+  const readabilityIssues = findReadabilityIssues({
+    title: caseObj?.title,
+    preconditions: Object.hasOwn(value, 'preconditions') ? value.preconditions : caseObj?.preconditions,
+    steps: Object.hasOwn(value, 'steps') ? value.steps : caseObj?.steps,
+    expected: Object.hasOwn(value, 'expected') ? proseText(value.expected) : caseObj?.expected,
+  });
+  if (readabilityIssues.length) {
+    throw new Error(`功能用例可读性门禁未通过：${readabilityIssues[0]}`);
   }
   if (!isRecord(caseObj.extensions)) caseObj.extensions = {};
   caseObj.extensions.test_case_document = documentCopy;

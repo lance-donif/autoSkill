@@ -267,7 +267,7 @@ function transportError(error, fallback, signal) {
   return wrapped;
 }
 
-const MAX_BODY_CHARS = 2_000_000;
+const MAX_BODY_CHARS = 20_000_000;
 
 async function readBody(response) {
   if (typeof response.text === 'function') {

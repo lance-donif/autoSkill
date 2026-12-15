@@ -366,6 +366,8 @@ function buildOptimizationChecks(corpus) {
       && !skill.includes('networkidle')],
     ['no_mid_task_pause_or_url_guessing', () => /(?:禁|勿)[^\n]*猜[^\n]*(?:URL|路径|网址)/i.test(skill)
       && /(?:禁|勿)[^\n]*(?:中途暂停|询问继续)/.test(skill)],
+    ['test_cases_writing_rules_linked', () => existsSync(join(corpus.skillDir, 'references/test-cases/references/writing-rules.md'))
+      && d['references/test-cases/SKILL.md'].includes('references/writing-rules.md')],
   ];
 }
 
@@ -383,7 +385,7 @@ function buildHoldoutChecks(root, corpus) {
       return loaded.length >= 2
         && loaded[0].name === 'autoskill'
         && loaded[1].name === 'test-cases'
-        && loaded[1].invocation?.userInvocable === false;
+        && loaded[1].invocation?.userInvocable === true;
     }],
     ['holdout_dsh_blind_prompt', () => {
       const prompt = blindPrompt();

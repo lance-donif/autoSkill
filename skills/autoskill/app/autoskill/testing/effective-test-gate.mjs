@@ -1,6 +1,7 @@
 // Effective functional UI test depth and causal post-state assertion gate.
 // Rejects zero-action probes on interactive pages, incomplete 1-step form writes without trigger/value oracle,
-// shallow <3-step interactive case documentation, and tautological static-heading / button-label assertions.
+// shallow <3-step interactive case documentation, boilerplate expected text, start_url/self-echo assertions,
+// and tautological static-heading / button-label assertions.
 
 import { functionalExpected, functionalSteps, MISSING_STEPS } from '../case-document.mjs';
 import { isRecord } from '../files.mjs';
@@ -26,6 +27,8 @@ const INTERACTIVE_ACTIONS = new Set([
 
 const FIELD_WRITE_ACTIONS = new Set(['fill', 'type', 'select', 'check', 'uncheck', 'upload']);
 const TRIGGER_ACTIONS = new Set(['click', 'dblclick', 'press', 'drag', 'dialog']);
+const URL_ASSERTIONS = new Set(['url_contains', 'url_equals']);
+const SELF_ECHO_ASSERTIONS = new Set(['value', 'checked']);
 const PROPERTY_ASSERTIONS = new Set([
   'value',
   'checked',
@@ -44,7 +47,17 @@ const PROPERTY_ASSERTIONS = new Set([
   'disappears',
 ]);
 
-const BOILERPLATE_EXPECTED_RE = /^.{0,80}符合业务预期[。.]?$/;
+const BOILERPLATE_EXPECTED_LINE_PATTERNS = [
+  /^.{0,80}符合业务预期$/,
+  /^页面(?:与控件|及控件)?(?:正常加载|加载正常)(?:且初始状态渲染完整|无报错|无异常)?$/,
+  /^页面(?:与|及)控件初始状态正常渲染$/,
+  /^(?:核心)?(?:控件)?交互(?:操作|动作|与边界(?:处理|操作))?(?:执行成功)?(?:生效|正常生效|通过)(?:且无未预期异常|无异常|无报错)?$/,
+  /^交互或渲染核验通过$/,
+  /^后态断言(?:通过|一致|与(?:页面)?(?:实际表现|预期结果)一致)$/,
+];
+
+const INTERACTIVE_STEP_CLAIM_RE =
+  /(?:填写|键入|拖拽|上传|单击|双击|取消勾选|输入(?!框|域|项|控件)|点击(?!区|区域|热区)|(?<!未|不|默认)勾选|选择(?!框|器|项|列表)|提交(?!按钮|控件|提示|状态)|执行.{0,20}(?:操作|交互)|(?:触发|交互|边界)操作|核心交互)/;
 
 function cleanText(value) {
   return String(value ?? '').replace(/\s+/g, ' ').trim();
@@ -52,6 +65,11 @@ function cleanText(value) {
 
 function normLower(value) {
   return cleanText(value).toLowerCase();
+}
+
+function isInteractiveProfile(pageProfile) {
+  const profile = pageProfile?.interaction_profile;
+  return profile === 'form_workflow' || profile === 'stateful_widget';
 }
 
 export class EffectiveTestGateError extends Error {
@@ -84,6 +102,67 @@ function collectCaseActionsAndAssertions(automation) {
       && (!startRoute || normalizeRoutePattern(cleanText(step.url)) !== startRoute),
   );
   return { rawActions, interactiveActions, allAssertions, hasMidCaseNavigation };
+}
+
+function extractExpectedLines(rawExpected) {
+  return String(rawExpected ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.trim().replace(/^\d+[.、)）]\s*/, '').replace(/[。.;；!！]+$/, '').trim())
+    .filter(Boolean);
+}
+
+function isBoilerplateExpectedLine(line) {
+  return BOILERPLATE_EXPECTED_LINE_PATTERNS.some((pattern) => pattern.test(line));
+}
+
+function checkBoilerplateExpected(caseId, caseObj) {
+  const rawExpected = functionalExpected(caseObj);
+  const lines = extractExpectedLines(rawExpected);
+  if (!lines.length || !lines.every(isBoilerplateExpectedLine)) return null;
+  return new EffectiveTestGateError(
+    'BOILERPLATE_EXPECTED',
+    `用例 ${caseId} 的预期结果全部为泛化套话（${lines.slice(0, 3).join('；')}），未写明可观察的具体业务后态；请明确写出具体的回显文本、控件值、状态变化或跳转路径。`,
+    { case_id: caseId, expected_lines: lines },
+  );
+}
+
+function extractUrlPathAndSearch(rawUrl) {
+  const cleaned = cleanText(rawUrl);
+  if (!cleaned) return '';
+  if (/^https?:\/\//i.test(cleaned)) {
+    try {
+      const parsed = new URL(cleaned);
+      return `${parsed.pathname}${parsed.search}`.toLowerCase();
+    } catch {
+      return cleaned.toLowerCase();
+    }
+  }
+  return cleaned.toLowerCase();
+}
+
+function isStartUrlEchoAssertion(assertObj, startUrl) {
+  const kind = normLower(assertObj?.assertion);
+  if (!URL_ASSERTIONS.has(kind)) return false;
+  const expected = cleanText(assertObj?.expected ?? assertObj?.value);
+  if (!expected) return true;
+  const startLower = cleanText(startUrl).toLowerCase();
+  if (!startLower) return false;
+  const expLower = expected.toLowerCase();
+  if (startLower.includes(expLower)) return true;
+  const startPath = extractUrlPathAndSearch(startUrl);
+  const expPath = extractUrlPathAndSearch(expected);
+  return Boolean(startPath && expPath && startPath.includes(expPath));
+}
+
+function checkStartUrlEchoAssertion(caseId, startUrl, allAssertions) {
+  if (!startUrl || !allAssertions.length) return null;
+  if (!allAssertions.every((a) => isStartUrlEchoAssertion(a, startUrl))) return null;
+  const sample = cleanText(allAssertions[0]?.expected ?? allAssertions[0]?.value);
+  return new EffectiveTestGateError(
+    'START_URL_ECHO_ASSERTION',
+    `用例 ${caseId} 的全部断言仅回显初始地址 start_url（${startUrl}）或其路径子串「${sample}」，未验证任何页面内容变化、状态变化或跳转到新 URL；请补充实质性 DOM/文本/属性或新 URL 断言。`,
+    { case_id: caseId, start_url: startUrl, expected: sample },
+  );
 }
 
 function extractClickedButtonLabels(interactiveActions) {
@@ -146,10 +225,7 @@ function checkBaselineHeadingTautology(caseId, pageProfile, interactiveActions, 
   );
 }
 
-function isInitialConstraintInspectionCase(caseObj, pageProfile, allAssertions) {
-  if (Array.isArray(pageProfile?.onload_dialogs) && pageProfile.onload_dialogs.length > 0) {
-    return true;
-  }
+function isPureConstraintInspection(caseObj, allAssertions) {
   const hasPropertyOracle = allAssertions.some((a) => {
     const kind = normLower(a.assertion);
     return ['attribute', 'enabled', 'disabled', 'value', 'checked', 'count'].includes(kind);
@@ -159,9 +235,15 @@ function isInitialConstraintInspectionCase(caseObj, pageProfile, allAssertions) 
   return /(?:只读|禁用|不可编辑|默认值|初始状态|readonly|disabled|default\s*value)/i.test(blob);
 }
 
+function isInitialConstraintInspectionCase(caseObj, pageProfile, allAssertions) {
+  if (Array.isArray(pageProfile?.onload_dialogs) && pageProfile.onload_dialogs.length > 0) {
+    return true;
+  }
+  return isPureConstraintInspection(caseObj, allAssertions);
+}
+
 function checkInteractivePageActions(caseId, caseObj, pageProfile, interactiveActions, allAssertions, hasMidCaseNavigation) {
-  const profile = pageProfile?.interaction_profile;
-  if (profile !== 'form_workflow' && profile !== 'stateful_widget') return null;
+  if (!isInteractiveProfile(pageProfile)) return null;
   if (interactiveActions.length > 0 || hasMidCaseNavigation) return null;
   if (isInitialConstraintInspectionCase(caseObj, pageProfile, allAssertions)) return null;
 
@@ -174,24 +256,128 @@ function checkInteractivePageActions(caseId, caseObj, pageProfile, interactiveAc
   return new EffectiveTestGateError(
     'INTERACTIVE_PAGE_REQUIRES_ACTIONS',
     `用例 ${caseId} 目标页（${pageProfile.route_pattern}）属于可交互页面（含控件：${activeControls || '表单/按钮'}），禁止零交互动作仅打开页面看静态文本；请执行真实交互链（输入/选择/勾选/点击/拖拽/弹窗处理）并断言因果后态结果。`,
-    { case_id: caseId, route: pageProfile.route_pattern, profile },
+    { case_id: caseId, route: pageProfile.route_pattern, profile: pageProfile.interaction_profile },
   );
 }
 
-function checkFormWorkflowCompletion(caseId, pageProfile, interactiveActions, allAssertions) {
+function checkZeroInteractionStepMismatch(caseId, caseObj, pageProfile, interactiveActions, allAssertions, hasMidCaseNavigation) {
+  if (interactiveActions.length > 0 || hasMidCaseNavigation) return null;
+  if (isPureConstraintInspection(caseObj, allAssertions)) return null;
+
+  const steps = functionalSteps(caseObj).filter((s) => s && s !== MISSING_STEPS);
+  const claimsInteraction = steps.some((step) => INTERACTIVE_STEP_CLAIM_RE.test(step));
+  if (claimsInteraction) {
+    return new EffectiveTestGateError(
+      'STEP_ACTION_MISMATCH',
+      `用例 ${caseId} 文档步骤声称执行了交互动作，但实际录制的交互动作为 0；请补全真实浏览器交互动作，或若为纯展示页请如实描述展示核验步骤。`,
+      { case_id: caseId, step_count: steps.length, action_count: 0 },
+    );
+  }
+
+  if (isInteractiveProfile(pageProfile) && steps.length >= 2) {
+    return new EffectiveTestGateError(
+      'ZERO_INTERACTION_STEPS',
+      `用例 ${caseId} 目标页（${pageProfile.route_pattern}）属于可交互页面且文档声明了 ${steps.length} 步流程，但未录制任何交互动作；请补全真实交互链并断言后态变化。`,
+      { case_id: caseId, step_count: steps.length, action_count: 0, route: pageProfile.route_pattern },
+    );
+  }
+  return null;
+}
+
+function extractStepLocatorKeys(step) {
+  const keys = new Set();
+  const locs = [];
+  if (Array.isArray(step?.locators)) locs.push(...step.locators);
+  if (isRecord(step?.locator)) locs.push(step.locator);
+  for (const loc of locs) {
+    if (!isRecord(loc)) continue;
+    const by = normLower(loc.by);
+    if (by === 'role' && cleanText(loc.role)) {
+      keys.add(`role:${normLower(loc.role)}:${normLower(loc.name)}`);
+    } else if (by && cleanText(loc.value)) {
+      keys.add(`${by}:${normLower(loc.value)}`);
+    }
+  }
+  if (cleanText(step?.selector)) keys.add(`sel:${normLower(step.selector)}`);
+  if (cleanText(step?.target)) keys.add(`tgt:${normLower(step.target)}`);
+  return keys;
+}
+
+function isSelfEchoPropertyAssertion(assertObj, fieldWrites) {
+  const kind = normLower(assertObj?.assertion);
+  if (!SELF_ECHO_ASSERTIONS.has(kind)) return false;
+  const assertKeys = extractStepLocatorKeys(assertObj);
+  if (!assertKeys.size) return false;
+  const exp = normLower(assertObj?.expected ?? assertObj?.value);
+  return fieldWrites.some((write) => {
+    const writeKeys = extractStepLocatorKeys(write);
+    const overlaps = [...assertKeys].some((k) => writeKeys.has(k));
+    if (!overlaps) return false;
+    if (kind === 'value') {
+      return normLower(write.value ?? write.text) === exp;
+    }
+    const op = normLower(write.action);
+    return (op === 'check' && (exp === 'true' || exp === 'checked'))
+      || (op === 'uncheck' && (exp === 'false' || exp === 'unchecked'));
+  });
+}
+
+function checkGlobalSelfEchoAssertion(caseId, startUrl, interactiveActions, allAssertions, hasMidCaseNavigation) {
+  if (hasMidCaseNavigation || !allAssertions.length) return null;
+  const fieldWrites = interactiveActions.filter((s) => FIELD_WRITE_ACTIONS.has(normLower(s.action)));
+  if (!fieldWrites.length) return null;
+  const triggers = interactiveActions.filter((s) => TRIGGER_ACTIONS.has(normLower(s.action)));
+  if (triggers.length > 0) return null;
+
+  const hasSelfEcho = allAssertions.some((a) => isSelfEchoPropertyAssertion(a, fieldWrites));
+  if (!hasSelfEcho) return null;
+  const onlySelfEchoOrStartUrl = allAssertions.every(
+    (a) => isSelfEchoPropertyAssertion(a, fieldWrites) || isStartUrlEchoAssertion(a, startUrl),
+  );
+  if (!onlySelfEchoOrStartUrl) return null;
+
+  return new EffectiveTestGateError(
+    'SELF_ECHO_ASSERTION',
+    `用例 ${caseId} 执行输入动作后没有任何提交或点击触发后态操作，且全部断言只是回读同一控件刚写入的值或 start_url（自回显伪断言）；请补全触发动作并断言业务后态变化。`,
+    { case_id: caseId, write_count: fieldWrites.length },
+  );
+}
+
+function hasSubmitCoverageClaim(caseObj) {
+  const tokens = [
+    ...(Array.isArray(caseObj?.covers) ? caseObj.covers : []),
+    ...(Array.isArray(caseObj?.extensions?.covers) ? caseObj.extensions.covers : []),
+    caseObj?.design_binding?.scenario_id,
+    caseObj?.extensions?.design_binding?.scenario_id,
+  ].map(cleanText).filter(Boolean);
+  return tokens.some((t) => /(?:SUBMIT|ACTION_SUCCESS|ACTION_REJECT|FORM_SUBMIT|DIALOG)/i.test(t));
+}
+
+function checkFormWorkflowCompletion(caseId, caseObj, pageProfile, interactiveActions, allAssertions, hasMidCaseNavigation) {
   if (pageProfile?.interaction_profile !== 'form_workflow') return null;
   const hasSubmitButton = (pageProfile.forms || []).some((f) => Boolean(f.submit_selector));
   if (!hasSubmitButton) return null;
 
   const fieldWrites = interactiveActions.filter((s) => FIELD_WRITE_ACTIONS.has(normLower(s.action)));
   const triggers = interactiveActions.filter((s) => TRIGGER_ACTIONS.has(normLower(s.action)));
-  const hasPropertyAssert = allAssertions.some((a) => PROPERTY_ASSERTIONS.has(normLower(a.assertion)));
+  if (triggers.length > 0 || hasMidCaseNavigation) return null;
 
-  if (fieldWrites.length > 0 && triggers.length === 0 && !hasPropertyAssert) {
-    const submitSel = pageProfile.forms.find((f) => f.submit_selector)?.submit_selector || 'button[type=submit]';
+  const submitSel = pageProfile.forms.find((f) => f.submit_selector)?.submit_selector || 'button[type=submit]';
+  if (hasSubmitCoverageClaim(caseObj)) {
     return new EffectiveTestGateError(
       'INCOMPLETE_FORM_WORKFLOW',
-      `用例 ${caseId} 在表单页（${pageProfile.route_pattern}）填写控件后既未点击提交触发器（如 ${submitSel}），也未断言控件 value/checked/attribute 或校验反馈；请补全「输入 → 提交/触发 → 结果/参数核验」完整闭环。`,
+      `用例 ${caseId} 声明覆盖提交或动作结果场景，但在表单页（${pageProfile.route_pattern}）未点击提交触发器（如 ${submitSel}）也未发生跳转；请补全「输入 → 提交/触发 → 结果或弹窗核验」完整闭环。`,
+      { case_id: caseId, route: pageProfile.route_pattern, submit_selector: submitSel },
+    );
+  }
+
+  const meaningfulProps = allAssertions.filter(
+    (a) => PROPERTY_ASSERTIONS.has(normLower(a.assertion)) && !isSelfEchoPropertyAssertion(a, fieldWrites),
+  );
+  if (fieldWrites.length > 0 && fieldWrites.length <= 2 && meaningfulProps.length === 0) {
+    return new EffectiveTestGateError(
+      'INCOMPLETE_FORM_WORKFLOW',
+      `用例 ${caseId} 在表单页（${pageProfile.route_pattern}）填写控件后既未点击提交触发器（如 ${submitSel}），也未断言非自回显的业务后态变化；请补全「输入 → 提交/触发 → 结果/弹窗/参数核验」完整闭环。`,
       { case_id: caseId, route: pageProfile.route_pattern, submit_selector: submitSel },
     );
   }
@@ -199,8 +385,7 @@ function checkFormWorkflowCompletion(caseId, pageProfile, interactiveActions, al
 }
 
 function checkMultiStepDocumentationDepth(caseId, caseObj, pageProfile, interactiveActions, allAssertions) {
-  const profile = pageProfile?.interaction_profile;
-  if (profile !== 'form_workflow' && profile !== 'stateful_widget') return null;
+  if (!isInteractiveProfile(pageProfile)) return null;
 
   const steps = functionalSteps(caseObj).filter((s) => s && s !== MISSING_STEPS);
   const expectedText = cleanText(functionalExpected(caseObj));
@@ -212,10 +397,10 @@ function checkMultiStepDocumentationDepth(caseId, caseObj, pageProfile, interact
       { case_id: caseId, step_count: steps.length, route: pageProfile.route_pattern },
     );
   }
-  if (!expectedText || BOILERPLATE_EXPECTED_RE.test(expectedText)) {
+  if (!expectedText) {
     return new EffectiveTestGateError(
       'VAGUE_EXPECTED_OUTCOME',
-      `用例 ${caseId} 的预期结果过于空泛（「${expectedText || '空'}」），必须写明可观察的具体业务后态（如具体回显文本、控件值、状态变化或跳转路径参数）。`,
+      `用例 ${caseId} 的预期结果为空，必须写明可观察的具体业务后态（如具体回显文本、控件值、状态变化或跳转路径参数）。`,
       { case_id: caseId },
     );
   }
@@ -236,28 +421,43 @@ export function evaluateEffectiveUiCase(projectId, caseObj, { rawItem = null, pa
   const auto = caseObj.extensions?.automation;
   if (!isRecord(auto)) return { ok: true };
   const caseId = cleanText(caseObj.id || 'TC-UI');
+  const startUrl = cleanText(auto.start_url);
   const { interactiveActions, allAssertions, hasMidCaseNavigation } = collectCaseActionsAndAssertions(auto);
 
-  const selfBtnErr = checkButtonSelfTautology(caseId, interactiveActions, allAssertions, hasMidCaseNavigation);
-  if (selfBtnErr) return { ok: false, error: selfBtnErr };
+  const globalChecks = [
+    () => checkButtonSelfTautology(caseId, interactiveActions, allAssertions, hasMidCaseNavigation),
+    () => checkBoilerplateExpected(caseId, caseObj),
+    () => checkStartUrlEchoAssertion(caseId, startUrl, allAssertions),
+    () => checkGlobalSelfEchoAssertion(caseId, startUrl, interactiveActions, allAssertions, hasMidCaseNavigation),
+  ];
+  for (const runCheck of globalChecks) {
+    const err = runCheck();
+    if (err) return { ok: false, error: err };
+  }
 
   const profile = pageProfile !== undefined
     ? pageProfile
-    : (projectId && auto.start_url ? getPageInventoryProfile(projectId, auto.start_url, { root }) : null);
+    : (projectId && startUrl ? getPageInventoryProfile(projectId, startUrl, { root }) : null);
+
+  if (profile) {
+    const zeroActErr = checkInteractivePageActions(caseId, caseObj, profile, interactiveActions, allAssertions, hasMidCaseNavigation);
+    if (zeroActErr) return { ok: false, error: zeroActErr };
+  }
+
+  const zeroStepErr = checkZeroInteractionStepMismatch(caseId, caseObj, profile, interactiveActions, allAssertions, hasMidCaseNavigation);
+  if (zeroStepErr) return { ok: false, error: zeroStepErr };
 
   if (!profile) return { ok: true };
 
-  const zeroActErr = checkInteractivePageActions(caseId, caseObj, profile, interactiveActions, allAssertions, hasMidCaseNavigation);
-  if (zeroActErr) return { ok: false, error: zeroActErr };
-
-  const headingTautErr = checkBaselineHeadingTautology(caseId, profile, interactiveActions, allAssertions, hasMidCaseNavigation);
-  if (headingTautErr) return { ok: false, error: headingTautErr };
-
-  const formErr = checkFormWorkflowCompletion(caseId, profile, interactiveActions, allAssertions);
-  if (formErr) return { ok: false, error: formErr };
-
-  const stepDepthErr = checkMultiStepDocumentationDepth(caseId, caseObj, profile, interactiveActions, allAssertions);
-  if (stepDepthErr) return { ok: false, error: stepDepthErr };
+  const profileChecks = [
+    () => checkBaselineHeadingTautology(caseId, profile, interactiveActions, allAssertions, hasMidCaseNavigation),
+    () => checkFormWorkflowCompletion(caseId, caseObj, profile, interactiveActions, allAssertions, hasMidCaseNavigation),
+    () => checkMultiStepDocumentationDepth(caseId, caseObj, profile, interactiveActions, allAssertions),
+  ];
+  for (const runCheck of profileChecks) {
+    const err = runCheck();
+    if (err) return { ok: false, error: err };
+  }
 
   return { ok: true, profile: profile.interaction_profile };
 }

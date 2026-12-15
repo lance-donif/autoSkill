@@ -7,6 +7,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import * as builder from './builder.mjs';
 import * as candidatePublication from './candidate-publication.mjs';
 import * as caseDocument from './case-document.mjs';
+import { needsProseSynthesis, synthesizeHumanCaseProse } from './case-prose-synthesizer.mjs';
+import { getPageInventoryProfile } from './inventory/batch-scanner.mjs';
 import { crudProfile } from './control-playbooks.mjs';
 import { resolve as resolveDataRef } from './data-refs.mjs';
 import * as database from './database.mjs';
@@ -498,6 +500,90 @@ function normalizeExpectedProse(value) {
   throw new Error('expected 必须是非空字符串或字符串数组');
 }
 
+function isEmptyProseValue(value) {
+  if (value === null || value === undefined) return true;
+  if (typeof value === 'string') return !value.trim();
+  if (Array.isArray(value)) return value.length === 0 || value.every((item) => typeof item === 'string' && !item.trim());
+  return false;
+}
+
+function hasDefaultStepsPlaceholder(steps) {
+  if (!Array.isArray(steps) || !steps.length) return true;
+  return steps.every((s) => typeof s !== 'string' || !s.trim() || s.trim() === caseDocument.MISSING_STEPS);
+}
+
+function hasDefaultExpectedPlaceholder(expected) {
+  if (typeof expected !== 'string' || !expected.trim()) return true;
+  const cleaned = expected.replace(caseDocument.NUMBERED, '').trim();
+  return cleaned === caseDocument.MISSING_EXPECTED;
+}
+
+function extractInventoryLabels(controls) {
+  const labels = {};
+  if (!Array.isArray(controls)) return labels;
+  for (const ctrl of controls) {
+    const label = String(ctrl?.label || '').trim();
+    if (!label) continue;
+    if (ctrl.selector) labels[String(ctrl.selector).trim()] = label;
+    if (ctrl.name) labels[String(ctrl.name).trim()] = label;
+  }
+  return labels;
+}
+
+function collectProseContext(projectId, payload, automation, root) {
+  let profile = null;
+  if (projectId && automation?.start_url) {
+    try { profile = getPageInventoryProfile(projectId, automation.start_url, { root }); } catch { /* Best-effort lookup. */ }
+  }
+  const controlLabels = extractInventoryLabels(profile?.controls);
+  const rawLabels = payload.control_labels ?? payload.controlLabels;
+  if (isRecord(rawLabels)) {
+    for (const [key, val] of Object.entries(rawLabels)) {
+      if (typeof val === 'string' && val.trim()) controlLabels[key] = val.trim();
+    }
+  }
+  const pageTitle = String(payload.page_title ?? payload.pageTitle ?? profile?.title ?? '').trim();
+  return { pageTitle, controlLabels };
+}
+
+function maybeSynthesizeUiCaseProse(projectId, payload, c, root) {
+  const automation = c?.extensions?.automation;
+  if (c?.kind !== 'ui' || !isRecord(automation)) return;
+  const stepsMissing = hasDefaultStepsPlaceholder(c.steps);
+  const expectedMissing = hasDefaultExpectedPlaceholder(c.expected);
+  const proseCandidate = {
+    steps: stepsMissing ? [] : c.steps,
+    expected: expectedMissing ? '' : c.expected,
+  };
+  if (!needsProseSynthesis(proseCandidate)) return;
+  const { pageTitle, controlLabels } = collectProseContext(projectId, payload, automation, root);
+  const synthesized = synthesizeHumanCaseProse({
+    automation,
+    startUrl: automation.start_url,
+    title: c.title,
+    pageTitle,
+    controlLabels,
+  });
+  if (!synthesized?.synthesized) return;
+  if (stepsMissing && !isEmptyProseValue(synthesized.steps)) {
+    c.steps = normalizeStepsProse(synthesized.steps);
+  }
+  if (expectedMissing && !isEmptyProseValue(synthesized.expected)) {
+    c.expected = normalizeExpectedProse(synthesized.expected);
+  }
+}
+
+function applyProseFields(c, payload, current) {
+  const allowEmpty = c.kind === 'ui';
+  const hasSteps = Object.hasOwn(payload, 'steps') && (allowEmpty ? !isEmptyProseValue(payload.steps) : payload.steps !== null);
+  if (hasSteps) c.steps = normalizeStepsProse(payload.steps);
+  else if (current && (!Object.hasOwn(payload, 'steps') || payload.steps === null)) c.steps = structuredClone(current.steps ?? c.steps);
+
+  const hasExpected = Object.hasOwn(payload, 'expected') && (allowEmpty ? !isEmptyProseValue(payload.expected) : payload.expected !== null);
+  if (hasExpected) c.expected = normalizeExpectedProse(payload.expected);
+  else if (current && (!Object.hasOwn(payload, 'expected') || payload.expected === null)) c.expected = current.expected ?? c.expected;
+}
+
 function applyMetadata(c, payload, current) {
   const flow = payload.extensions?.flow ?? current?.extensions?.flow;
   if (flow) c.extensions.flow = validateRoutes(flow);
@@ -551,11 +637,7 @@ function applyMetadata(c, payload, current) {
     c.preconditions = current.preconditions ?? c.preconditions;
   }
 
-  if (Object.hasOwn(payload, 'steps') && payload.steps !== null) c.steps = normalizeStepsProse(payload.steps);
-  else if (current) c.steps = structuredClone(current.steps ?? c.steps);
-
-  if (Object.hasOwn(payload, 'expected') && payload.expected !== null) c.expected = normalizeExpectedProse(payload.expected);
-  else if (current) c.expected = current.expected ?? c.expected;
+  applyProseFields(c, payload, current);
 
   if (Object.hasOwn(payload, 'test_data') && payload.test_data !== null) {
     if (typeof payload.test_data !== 'string' && !isRecord(payload.test_data)) throw new Error('test_data 必须是字符串或对象');
@@ -1105,13 +1187,76 @@ async function buildCandidateCase(projectId, payload, {
     root,
   });
   if (kind === 'ui') {
+    maybeSynthesizeUiCaseProse(projectId, payload, c, root);
     if (payload.as_login && c.module === '未分组') c.module = '登录';
     const missing = caseDocument.missingFunctionalFields(c);
     if (missing.length) throw new Error(`请补齐功能用例字段 ${missing.join('、')} 后重试，不能用自动化指令或占位文字代替`);
   }
+  if (kind === 'ui' && !payload.as_login) {
+    const readability = caseDocument.findReadabilityIssues({
+      title: c.title,
+      preconditions: caseDocument.functionalPreconditions(c),
+      steps: caseDocument.functionalSteps(c),
+      expected: caseDocument.functionalExpected(c),
+    });
+    if (readability.length) {
+      throw new Error(`人类可读用例门禁拦截：${readability[0]}`);
+    }
+  }
   if (current) checkOracleSafety(current, c, { updateExpected: Boolean(updateExpected || autoReuseLogin) });
   // Plaintext credentials allowed directly per AGENTS.md rule #4.
   return [c, current, planFolderPath, designNote, autoAllocated];
+}
+
+function automationFingerprint(caseObj) {
+  if (!isRecord(caseObj)) return '';
+  if (caseObj.kind === 'ui') {
+    const auto = caseObj.extensions?.automation;
+    if (!isRecord(auto)) return '';
+    return JSON.stringify({
+      kind: 'ui',
+      start_url: String(auto.start_url || '').trim(),
+      actions: Array.isArray(auto.actions) ? auto.actions : [],
+      assertions: Array.isArray(auto.assertions) ? auto.assertions : [],
+    });
+  }
+  if (caseObj.kind === 'api') {
+    return JSON.stringify({
+      kind: 'api',
+      method: String(caseObj.method || '').toUpperCase(),
+      path: String(caseObj.path || '').trim(),
+      params: caseObj.params ?? null,
+      json: caseObj.json ?? null,
+      form: caseObj.form ?? null,
+      assertions: Array.isArray(caseObj.assertions) ? caseObj.assertions : [],
+    });
+  }
+  return '';
+}
+
+function mergeUniqueCovers(targetCase, sourceCase) {
+  const merged = [];
+  const seen = new Set();
+  const lists = [
+    sourceCase?.covers,
+    sourceCase?.extensions?.covers,
+    targetCase?.covers,
+    targetCase?.extensions?.covers,
+  ];
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      const val = String(item || '').trim();
+      if (val && !seen.has(val)) {
+        seen.add(val);
+        merged.push(val);
+      }
+    }
+  }
+  if (merged.length) {
+    if (!isRecord(targetCase.extensions)) targetCase.extensions = {};
+    targetCase.extensions.covers = merged;
+  }
 }
 
 function remapAllocatedCaseId(entry, allCases, authObj, oldId, freshId) {
@@ -1672,9 +1817,18 @@ async function submitKernel(projectId, items, {
         }
       } catch { /* Proceed to stage under project lock. */ }
     }
+    const allExistingCases = projects.cases(projectId, { activeOnly: false, root });
+    const activeCases = allExistingCases.filter((item) => item?.status !== 'deleted' && item?.active !== false);
+    const activeCaseIds = new Set(activeCases.map((item) => item.id));
+    const stagedCases = candidatePublication.projectCandidateCases(projectId, root);
+    const fingerprintMap = new Map();
+    for (const item of [...activeCases, ...stagedCases]) {
+      const fp = automationFingerprint(item);
+      if (fp && !fingerprintMap.has(fp)) fingerprintMap.set(fp, item);
+    }
     const existingIds = new Set([
-      ...projects.cases(projectId, { activeOnly: false, root }).map((item) => item.id),
-      ...candidatePublication.projectCandidateCases(projectId, root).map((item) => item.id),
+      ...allExistingCases.map((item) => item.id),
+      ...stagedCases.map((item) => item.id),
     ]);
     for (const entry of entries) {
       if (!entry.auto_allocated && entry.case?.id) existingIds.add(entry.case.id);
@@ -1682,12 +1836,23 @@ async function submitKernel(projectId, items, {
     for (const entry of entries) {
       if (!entry.auto_allocated) continue;
       const oldId = entry.case.id;
+      const fp = automationFingerprint(entry.case);
+      const dup = fp ? fingerprintMap.get(fp) : null;
+      if (dup && dup.id && !builtCases.some((bc) => bc !== entry.case && bc.id === dup.id)) {
+        remapAllocatedCaseId(entry, builtCases, candidateAuth, oldId, dup.id);
+        entry.action = activeCaseIds.has(dup.id) ? 'update' : 'create';
+        entry.auto_allocated = false;
+        mergeUniqueCovers(entry.case, dup);
+        existingIds.add(dup.id);
+        continue;
+      }
       if (existingIds.has(oldId)) {
         const freshId = allocateCaseId(projectId, entry.case.kind, existingIds, root);
         remapAllocatedCaseId(entry, builtCases, candidateAuth, oldId, freshId);
       } else {
         existingIds.add(oldId);
       }
+      if (fp && !fingerprintMap.has(fp)) fingerprintMap.set(fp, entry.case);
     }
     for (const c of builtCases) ensureRequirementRecords(projectId, c, root);
     const submissionId = (rawSubId && !supersededExisting) ? rawSubId : randomUUID().replaceAll('-', '');
