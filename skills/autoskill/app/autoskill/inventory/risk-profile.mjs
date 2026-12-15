@@ -8,6 +8,15 @@ function cleanStr(value) {
   return String(value ?? '').replace(/\s+/g, ' ').trim();
 }
 
+function formatReadableTarget(raw) {
+  const text = cleanStr(raw);
+  if (!text) return '';
+  if (/^[#.][A-Za-z0-9_-]+$/.test(text)) {
+    return text.slice(1).replace(/[_-]+/g, ' ').trim();
+  }
+  return text.replace(/#([A-Za-z0-9_-]+)/g, '$1').trim();
+}
+
 function uniqueStrings(list, limit = 8) {
   const out = [];
   const seen = new Set();
@@ -31,7 +40,7 @@ function collectFormDerivedSignals(forms) {
   for (const form of Array.isArray(forms) ? forms : []) {
     if (form?.frame) iframeForms.push(form.frame);
     for (const fld of Array.isArray(form?.fields) ? form.fields : []) {
-      const target = cleanStr(fld.selector || fld.label || fld.name);
+      const target = formatReadableTarget(fld.label || fld.name || fld.selector);
       if (fld.disabled && target) disabledTargets.push(target);
       if (fld.readonly && target) readonlyTargets.push(target);
       const t = cleanStr(fld.type).toLowerCase();
@@ -87,7 +96,7 @@ export function derivePageRiskProfile(structInfo = {}, opts = {}) {
   const requiredObligations = [];
 
   const disabledTargets = uniqueStrings([
-    ...(Array.isArray(signals.disabled_controls) ? signals.disabled_controls.map((d) => d.selector || d.label) : []),
+    ...(Array.isArray(signals.disabled_controls) ? signals.disabled_controls.map((d) => formatReadableTarget(d.label || d.name || d.selector)) : []),
     ...derived.disabledTargets,
   ], 6);
   if (disabledTargets.length > 0 || Number(signals.disabled_options_count || 0) > 0) {
@@ -101,7 +110,7 @@ export function derivePageRiskProfile(structInfo = {}, opts = {}) {
   }
 
   const readonlyTargets = uniqueStrings([
-    ...(Array.isArray(signals.readonly_controls) ? signals.readonly_controls.map((r) => r.selector || r.label) : []),
+    ...(Array.isArray(signals.readonly_controls) ? signals.readonly_controls.map((r) => formatReadableTarget(r.label || r.name || r.selector)) : []),
     ...derived.readonlyTargets,
   ], 6);
   if (readonlyTargets.length > 0) {
@@ -115,7 +124,7 @@ export function derivePageRiskProfile(structInfo = {}, opts = {}) {
   }
 
   const validationTargets = uniqueStrings([
-    ...(Array.isArray(signals.validation_rules) ? signals.validation_rules.map((v) => `${v.selector || v.label}(${v.rule || v.type || 'rule'})`) : []),
+    ...(Array.isArray(signals.validation_rules) ? signals.validation_rules.map((v) => `${formatReadableTarget(v.label || v.name || v.selector)}(${v.rule || v.type || 'rule'})`) : []),
     ...derived.validationTargets,
   ], 6);
   if (validationTargets.length > 0) {
@@ -133,7 +142,7 @@ export function derivePageRiskProfile(structInfo = {}, opts = {}) {
   const hasPrompt = Boolean(dialogSig.has_prompt || onloadDialogs.some((d) => d?.type === 'prompt'));
   const hasAlert = Boolean(dialogSig.has_alert || onloadDialogs.some((d) => d?.type === 'alert'));
   const dialogTargets = uniqueStrings(
-    Array.isArray(dialogSig.triggers) ? dialogSig.triggers.map((t) => t.selector || t.label) : [],
+    Array.isArray(dialogSig.triggers) ? dialogSig.triggers.map((t) => formatReadableTarget(t.label || t.name || t.selector)) : [],
     6,
   );
   if (hasConfirm || hasPrompt) {
@@ -156,7 +165,7 @@ export function derivePageRiskProfile(structInfo = {}, opts = {}) {
 
   const iframeFormTargets = uniqueStrings([
     ...derived.iframeForms,
-    ...frames.filter((f) => f?.has_forms || f?.has_controls).map((f) => f.selector || f.name),
+    ...frames.filter((f) => f?.has_forms || f?.has_controls).map((f) => formatReadableTarget(f.name || f.selector)),
   ], 4);
   const hasIframeControls = visibleControls.some((c) => Boolean(c?.frame_selector));
   if (derived.iframeForms.length > 0 || iframeFormTargets.length > 0 || hasIframeControls) {
@@ -165,13 +174,13 @@ export function derivePageRiskProfile(structInfo = {}, opts = {}) {
       priority: 'P0',
       category: 'cross_frame',
       obligation: '必测跨 iframe 表单/控件正常提交与异常拦截（含非法输入、禁用态与上下文隔离验证）',
-      targets: iframeFormTargets.length ? iframeFormTargets : frames.map((f) => f.selector || f.name),
+      targets: iframeFormTargets.length ? iframeFormTargets : frames.map((f) => formatReadableTarget(f.name || f.selector)),
     });
   }
 
   const asyncSig = signals.async_dom && typeof signals.async_dom === 'object' ? signals.async_dom : {};
   const hiddenControls = uniqueStrings(
-    Array.isArray(asyncSig.hidden_controls) ? asyncSig.hidden_controls : [],
+    Array.isArray(asyncSig.hidden_controls) ? asyncSig.hidden_controls.map(formatReadableTarget) : [],
     6,
   );
   if (asyncSig.has_timers || asyncSig.has_dynamic_dom || hiddenControls.length > 0) {
@@ -190,7 +199,7 @@ export function derivePageRiskProfile(structInfo = {}, opts = {}) {
       priority: 'P1',
       category: 'positive',
       obligation: '必测文件上传或变更事件回显',
-      targets: fileInputs.map((f) => f.selector || f.label || f.name),
+      targets: fileInputs.map((f) => formatReadableTarget(f.label || f.name || f.selector)),
     });
   }
 
@@ -226,10 +235,18 @@ export function derivePageRiskProfile(structInfo = {}, opts = {}) {
   }
 
   const isInteractive = interactionProfile === 'form_workflow' || interactionProfile === 'stateful_widget';
-  const riskLevel = computeRiskLevel(isInteractive, requiredObligations);
+  const activeVisibleControls = visibleControls.filter(
+    (c) => !c?.in_global_nav && cleanStr(c?.control_kind).toLowerCase() !== 'display',
+  );
+  const isLightweightInteractive =
+    interactionProfile === 'stateful_widget'
+    && requiredObligations.length === 0
+    && visibleControls.length > 0
+    && activeVisibleControls.length <= 1;
+  const riskLevel = isLightweightInteractive ? 'low' : computeRiskLevel(isInteractive, requiredObligations);
   const negativeCount = requiredObligations.filter((o) => NEGATIVE_CATEGORIES.has(o.category)).length;
   const minInteractive = Math.max(3, Math.min(5, requiredObligations.length + 1));
-  const recommendedBudget = isInteractive
+  const recommendedBudget = isInteractive && !isLightweightInteractive
     ? {
         min_cases: minInteractive,
         max_cases: Math.max(5, minInteractive + 1),

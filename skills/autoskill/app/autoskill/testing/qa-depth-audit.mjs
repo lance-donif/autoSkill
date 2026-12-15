@@ -191,12 +191,16 @@ function isDialogHeavyPage(routePattern, inventoryPage, signals, riskTags) {
   return signals.some((s) => s.dialogResponses.length > 0);
 }
 
-function evaluateStaticPageDepth(routePattern, signals) {
+function evaluateStaticPageDepth(routePattern, signals, riskTags = new Set()) {
+  const requiresBoundary = riskTags.has('has_static_table_structure') || /tables\.html/i.test(routePattern);
   const caseCount = signals.length;
   const hasMain = caseCount >= 1 && signals.some((s) => s.assertionCount >= 1);
-  const hasBoundaryOrHidden = signals.some((s) => s.isBoundaryOrDisabled || s.hasNegativeAssertion);
-  const hasDualAssertions =
-    signals.some((s) => s.hasPositiveAssertion) && signals.some((s) => s.hasNegativeAssertion);
+  const hasBoundaryOrHidden = !requiresBoundary
+    ? hasMain
+    : signals.some((s) => s.isBoundaryOrDisabled || s.hasNegativeAssertion);
+  const hasDualAssertions = !requiresBoundary
+    ? hasMain
+    : (signals.some((s) => s.hasPositiveAssertion) && signals.some((s) => s.hasNegativeAssertion));
   const avgOps = caseCount > 0
     ? Number((signals.reduce((sum, s) => sum + s.totalEffectiveOps, 0) / caseCount).toFixed(2))
     : 0;
@@ -263,7 +267,50 @@ function evaluateStaticPageDepth(routePattern, signals) {
   };
 }
 
-function evaluateInteractivePageDepth(routePattern, signals, inventoryPage, riskTags) {
+function evaluateInteractivePageDepth(routePattern, signals, inventoryPage, riskTags, pageProfile = null) {
+  const rawControls = Array.isArray(pageProfile?.controls)
+    ? pageProfile.controls
+    : (Array.isArray(inventoryPage?.controls) ? inventoryPage.controls : []);
+  const activeControls = rawControls.filter(
+    (c) => !c?.in_global_nav && cleanText(c?.control_kind).toLowerCase() !== 'display',
+  );
+  const isLightweightSingle =
+    rawControls.length > 0
+    && activeControls.length <= 1
+    && riskTags.size === 0
+    && !isDialogHeavyPage(routePattern, inventoryPage, signals, riskTags)
+    && !/iframe/i.test(routePattern);
+  if (isLightweightSingle) {
+    const caseCount = signals.length;
+    const hasMain = signals.some((s) => s.interactiveCount >= 1 && s.assertionCount >= 1);
+    const avgOps = caseCount > 0
+      ? Number((signals.reduce((sum, s) => sum + s.totalEffectiveOps, 0) / caseCount).toFixed(2))
+      : 0;
+    const missing = hasMain
+      ? []
+      : [{
+          priority: 'P0',
+          route_pattern: routePattern,
+          dimension: QA_DEPTH_DIMENSIONS.MAIN_FLOW,
+          gap_type: 'missing_main_flow',
+          reason: `轻量交互页 ${routePattern} 缺少核心交互与结果断言主流程用例`,
+          recommended_case_idea: `补充 ${routePattern} 核心交互主流程（点击/触发 → 结果断言）`,
+        }];
+    return {
+      route_pattern: routePattern,
+      page_kind: 'lightweight_interactive',
+      case_count: caseCount,
+      min_cases_required: 1,
+      avg_ops: avgOps,
+      score: hasMain ? 100 : 0,
+      passed: hasMain,
+      dimensions: {
+        [QA_DEPTH_DIMENSIONS.MAIN_FLOW]: { score: hasMain ? 100 : 0, max: 100, met: hasMain },
+      },
+      missing_gaps: missing,
+      case_ids: signals.map((s) => s.case_id),
+    };
+  }
   const caseCount = signals.length;
   const dialogHeavy = isDialogHeavyPage(routePattern, inventoryPage, signals, riskTags);
   const iframeRequired = (!dialogHeavy && riskTags.has('has_iframe_form')) || /iframe/i.test(routePattern);
@@ -445,8 +492,8 @@ export function auditProjectQaDepth({
     const riskTags = getPageRiskTags(pageProfile, invPage);
     const isStatic = isStaticPageKind(routePattern, pageProfile, invPage);
     const audit = isStatic
-      ? evaluateStaticPageDepth(routePattern, signals)
-      : evaluateInteractivePageDepth(routePattern, signals, invPage, riskTags);
+      ? evaluateStaticPageDepth(routePattern, signals, riskTags)
+      : evaluateInteractivePageDepth(routePattern, signals, invPage, riskTags, pageProfile);
     pageAudits.push(audit);
     highValueMissingGaps.push(...audit.missing_gaps);
   }
@@ -461,7 +508,11 @@ export function auditProjectQaDepth({
   const negativeRatio = totalCases > 0 ? Number((totalNegativeOrEdge / totalCases).toFixed(4)) : 0;
   const avgOps = totalCases > 0 ? Number((totalOps / totalCases).toFixed(2)) : 0;
 
-  if (totalCases > 0 && negativeRatio < 0.45) {
+  const richInteractivePages = pageAudits.filter(
+    (p) => p.page_kind === 'interactive' || p.page_kind === 'dialog_interactive',
+  ).length;
+  const requireGlobalNegative = richInteractivePages > 0;
+  if (requireGlobalNegative && totalCases > 0 && negativeRatio < 0.45) {
     highValueMissingGaps.unshift({
       priority: 'P0',
       route_pattern: '*',
@@ -471,7 +522,7 @@ export function auditProjectQaDepth({
       recommended_case_idea: '优先按下方各页缺失清单补齐非法拦截、禁用态、边界值与弹窗取消分支用例',
     });
   }
-  if (totalCases > 0 && avgOps < 3.5) {
+  if (requireGlobalNegative && totalCases > 0 && avgOps < 3.5) {
     highValueMissingGaps.push({
       priority: 'P1',
       route_pattern: '*',
@@ -485,8 +536,8 @@ export function auditProjectQaDepth({
   const passed =
     pagesTotal > 0
     && pagesPassed === pagesTotal
-    && negativeRatio >= 0.45
-    && avgOps >= 3.5
+    && (!requireGlobalNegative || negativeRatio >= 0.45)
+    && (!requireGlobalNegative || avgOps >= 3.5)
     && gateWarnings === 0;
 
   return {

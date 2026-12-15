@@ -1,3 +1,4 @@
+import { normalizeScenarioType } from '../../skills/autoskill/app/autoskill/coverage.mjs';
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
@@ -300,5 +301,72 @@ describe('Unified Risk Profile + Branch Quota + Red-Team QA Depth Audit Pipeline
     assert.equal(r2.passed, true);
     assert.equal(r2.high_value_missing_gaps.length, 0);
     assert.equal(r2.summary.dual_gate_warnings, 0);
+  });
+
+  it('4. fixes blind-test frictions: positive/happy_path aliases, readable targets without #id, and no over-padding on 1-link or plain static pages', () => {
+    assert.equal(normalizeScenarioType('positive'), '正常');
+    assert.equal(normalizeScenarioType('happy_path'), '正常');
+    assert.equal(normalizeScenarioType('main_flow'), '正常');
+    assert.equal(normalizeScenarioType('负例'), '无效');
+
+    const profile = derivePageRiskProfile(
+      {
+        risk_signals: {
+          disabled_controls: [{ selector: '#disabled', label: 'Disabled 按钮' }],
+        },
+      },
+      { interactionProfile: 'stateful_widget' },
+    );
+    const disabledOb = profile.required_obligations.find((o) => o.tag === 'has_disabled_controls');
+    assert.ok(disabledOb);
+    assert.ok(disabledOb.targets.every((t) => !t.startsWith('#')));
+
+    const oneLinkProfile = derivePageRiskProfile(
+      {},
+      {
+        interactionProfile: 'stateful_widget',
+        visibleControls: [{ control_kind: 'link', label: 'Click' }],
+      },
+    );
+    assert.equal(oneLinkProfile.risk_level, 'low');
+    assert.equal(oneLinkProfile.recommended_case_budget.min_cases, 1);
+    assert.equal(oneLinkProfile.recommended_case_budget.min_negative_cases, 0);
+
+    const lightAudit = auditProjectQaDepth({
+      inventory: {
+        pages: [
+          {
+            page_id: 'p-link',
+            route_pattern: '/web/ClickTest.html',
+            controls: [{ control_kind: 'link', label: 'Click' }],
+            metadata: { interaction_profile: 'stateful_widget', risk_profile: oneLinkProfile },
+          },
+          {
+            page_id: 'p-text',
+            route_pattern: '/web/002-text-and-inline.html',
+            metadata: { interaction_profile: 'static_or_blank', risk_profile: { risk_tags: [] } },
+          },
+        ],
+      },
+      cases: [
+        makeUiCase({
+          id: 'TC-UI-001',
+          url: 'http://127.0.0.1:8799/web/ClickTest.html',
+          title: '点击加粗包裹的超链接跳转至目标页',
+          actions: [{ action: 'click', target: 'Click 链接' }],
+          assertions: [{ assertion: 'url_contains', expected: 'xhtmlTest.html' }],
+        }),
+        makeUiCase({
+          id: 'TC-UI-002',
+          url: 'http://127.0.0.1:8799/web/002-text-and-inline.html',
+          title: '核验静态行内语义文本与引用段落完整渲染',
+          actions: [],
+          assertions: [{ assertion: 'contains', target: '引用块', expected: 'A quotation.' }],
+        }),
+      ],
+    });
+    assert.equal(lightAudit.overall_score, 100);
+    assert.equal(lightAudit.passed, true);
+    assert.equal(lightAudit.high_value_missing_gaps.length, 0);
   });
 });

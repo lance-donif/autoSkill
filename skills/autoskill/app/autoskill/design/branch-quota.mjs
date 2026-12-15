@@ -324,6 +324,11 @@ function computePageQuota(profile, special, activeControlCount, strict, riskBudg
       min_negative: special.constrained_input ? 1 : 0,
     };
   }
+  const isLightweightSingle =
+    activeControlCount > 0 && activeControlCount <= 1 && specialCount === 0;
+  if (isLightweightSingle) {
+    return { min_cases: 1, max_recommended: 2, min_negative: 0 };
+  }
   if (strict || activeControlCount >= 2 || special.native_dialog || special.dynamic_state) {
     return {
       min_cases: 3,
@@ -455,7 +460,7 @@ export function evaluateBranchQuota({
         message: `页面 ${route}（${profile}）用例数不足：当前 ${pageUnits.length} 条，至少需 ${quota.min_cases} 条（缺 ${quota.min_cases - pageUnits.length} 条）`,
       });
     }
-    const explosionLimit = quota.max_recommended * 2;
+    const explosionLimit = quota.max_recommended * 2 + (special.disabled_control || special.constrained_input ? 2 : 0);
     if (pageUnits.length > explosionLimit) {
       pageGaps.push({
         code: 'atomic_case_explosion',
