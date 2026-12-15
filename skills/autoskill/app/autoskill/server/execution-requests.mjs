@@ -19,6 +19,8 @@ import * as jobs from './jobs.mjs';
 function syncPrepare(projectId, caseIds = null, engine = 'playwright', options = {}) {
   const chosenEngine = runner.replayEngine(engine || 'playwright');
   const [frozen, manifest] = executionInputs.freeze(projectId, caseIds ?? null, chosenEngine, {
+    candidateCases: options.candidateCases ?? null,
+    trigger: options.trigger ?? 'manual',
     inputs: options.inputs ?? null,
     environmentId: options.environmentId ?? null,
     accountId: options.accountId ?? null,
@@ -59,7 +61,7 @@ function syncPrepare(projectId, caseIds = null, engine = 'playwright', options =
     account_lock_key: lockKey,
     ...frozen,
   };
-  plan.captureLinkedExecution(prepared, manifest);
+  if (!options.candidateCases) plan.captureLinkedExecution(prepared, manifest);
   return prepared;
 }
 

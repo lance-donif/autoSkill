@@ -44,7 +44,7 @@ export function isManagedLoopbackBlocked() {
 export const QUIET_CHROME_ARGS = Object.freeze([
   '--disable-background-networking', '--disable-component-update', '--disable-domain-reliability', '--disable-sync',
   '--disable-breakpad', '--disable-crash-reporter', '--no-pings', '--metrics-recording-only', '--no-default-browser-check',
-  '--no-first-run', '--disable-features=OptimizationHints,MediaRouter,Translate',
+  '--no-first-run', '--disable-dev-shm-usage', '--disable-gpu', '--disable-features=OptimizationHints,MediaRouter,Translate',
   ...(isManagedLoopbackBlocked()
     ? [`--host-resolver-rules=MAP ${LOOPBACK_IPV4_ALIAS} 127.0.0.1,MAP ${LOOPBACK_LOCALHOST_ALIAS} 127.0.0.1`]
     : []),

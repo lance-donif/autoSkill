@@ -2,6 +2,7 @@
 import { isFile, isRecord } from './files.mjs';
 import { withNamedLock } from './locking.mjs';
 import { databasePath, FINISHED, init as initDb, newId, now, withConnection } from './database.mjs';
+import * as candidatePublication from './candidate-publication.mjs';
 import * as executionInputs from './execution-inputs.mjs';
 import * as maintenance from './maintenance.mjs';
 import { withWorkspace, workspace } from './paths.mjs';
@@ -171,6 +172,16 @@ export async function start(scope, idempotencyKey, request, { runner = null, job
   if (existingInitial) return existingInitial;
 
   const options = Object.fromEntries(Object.entries(normalized).filter(([k]) => k !== 'family'));
+  const effectiveTrigger = normalized.trigger ?? 'manual';
+  const autoRetestCandidates =
+    options.candidate_cases == null && effectiveTrigger !== 'candidate'
+      ? candidatePublication.retestableDefectCandidates(options.project_id, {
+          caseIds: options.case_ids ?? null,
+          root,
+        })
+      : [];
+  const effectiveCandidateCases =
+    options.candidate_cases ?? (autoRetestCandidates.length > 0 ? autoRetestCandidates : null);
   let prepared;
   try {
     prepared = await withWorkspace(root, () => runnerMod.prepare(
@@ -178,13 +189,13 @@ export async function start(scope, idempotencyKey, request, { runner = null, job
       options.case_ids ?? null,
       options.engine ?? 'playwright',
       {
-        trigger: normalized.trigger ?? 'manual',
+        trigger: effectiveTrigger,
         taskId: normalized.task_id ?? null,
         batchId: options.batch_id ?? null,
         headed: options.headed ?? null,
         forceLogin: Boolean(options.force_login),
         sessionId: normalized.session_id ?? null,
-        candidateCases: options.candidate_cases ?? null,
+        candidateCases: effectiveCandidateCases,
         planPath: options.plan_path ?? null,
         environmentId: options.environment_id ?? null,
         accountId: options.account_id ?? null,

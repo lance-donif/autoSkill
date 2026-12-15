@@ -672,7 +672,7 @@ function selectCaptureCases(projectId, chosen, candidateCases, candidateAuth, ap
   const auth = resolveCaptureAuth(projectId, candidateAuth, uiOnly, resolvedApiOnly, root);
 
   let regressionSchedule = null;
-  if (candidateCases == null && (Boolean(regression) || trigger === 'regression' || !chosen?.length)) {
+  if ((candidateCases == null || trigger !== 'candidate') && (Boolean(regression) || trigger === 'regression' || !chosen?.length)) {
     [selected, regressionSchedule] = applyRegressionOrdering({
       projectId, active, selected, auth, resolvedApiOnly, regression, trigger, root,
     });

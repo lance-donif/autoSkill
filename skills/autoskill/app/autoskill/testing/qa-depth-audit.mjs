@@ -109,8 +109,16 @@ function extractAutomationStats(caseObj) {
 
   let hasPositiveAssertion = false;
   let hasNegativeAssertion = false;
+  let hasUrlAssertion = false;
+  let hasLandingContentAssertion = false;
   for (const asrt of assertions) {
     const kind = normLower(asrt.assertion);
+    if (kind === 'url_contains' || kind === 'url_equals') {
+      hasUrlAssertion = true;
+    }
+    if (['contains', 'equals', 'visible', 'title', 'text'].includes(kind)) {
+      hasLandingContentAssertion = true;
+    }
     if (NEGATIVE_ASSERTION_SET.has(kind)) {
       hasNegativeAssertion = true;
     } else if (kind === 'checked') {
@@ -131,6 +139,8 @@ function extractAutomationStats(caseObj) {
     hasFrameAction,
     hasPositiveAssertion,
     hasNegativeAssertion,
+    hasUrlAssertion,
+    hasLandingContentAssertion,
   };
 }
 
@@ -184,8 +194,12 @@ function isStaticPageKind(routePattern, pageProfile, inventoryPage) {
   return controls.length > 0 && activeControls.length === 0;
 }
 
-function isDialogHeavyPage(routePattern, inventoryPage, signals, riskTags) {
+function isDialogHeavyPage(routePattern, inventoryPage, signals, riskTags, pageProfile = null) {
   if (riskTags.has('has_native_dialog')) return true;
+  const htmlAst = pageProfile?.html_ast || inventoryPage?.metadata?.html_ast || null;
+  if (htmlAst && htmlAst.has_window_dialog_api === false && !signals.some((s) => s.dialogResponses.length > 0)) {
+    return false;
+  }
   if (DIALOG_PAGE_RE.test(routePattern)) return true;
   if (DIALOG_PAGE_RE.test(cleanText(inventoryPage?.title))) return true;
   return signals.some((s) => s.dialogResponses.length > 0);
@@ -278,11 +292,14 @@ function evaluateInteractivePageDepth(routePattern, signals, inventoryPage, risk
     rawControls.length > 0
     && activeControls.length <= 1
     && riskTags.size === 0
-    && !isDialogHeavyPage(routePattern, inventoryPage, signals, riskTags)
+    && !isDialogHeavyPage(routePattern, inventoryPage, signals, riskTags, pageProfile)
     && !/iframe/i.test(routePattern);
   if (isLightweightSingle) {
     const caseCount = signals.length;
+    const isLinkNavigation = activeControls.some((c) => cleanText(c?.control_kind).toLowerCase() === 'link');
     const hasMain = signals.some((s) => s.interactiveCount >= 1 && s.assertionCount >= 1);
+    const hasTargetPageIdentity = !isLinkNavigation
+      || signals.some((s) => s.interactiveCount >= 1 && s.hasUrlAssertion && s.hasLandingContentAssertion);
     const avgOps = caseCount > 0
       ? Number((signals.reduce((sum, s) => sum + s.totalEffectiveOps, 0) / caseCount).toFixed(2))
       : 0;
@@ -296,6 +313,14 @@ function evaluateInteractivePageDepth(routePattern, signals, inventoryPage, risk
           reason: `轻量交互页 ${routePattern} 缺少核心交互与结果断言主流程用例`,
           recommended_case_idea: `补充 ${routePattern} 核心交互主流程（点击/触发 → 结果断言）`,
         }];
+    const advisories = hasMain && !hasTargetPageIdentity
+      ? [{
+          level: 'advisory',
+          route_pattern: routePattern,
+          code: 'recommend_landing_page_identity',
+          message: `建议在 ${routePattern} 点击跳转用例中同时核验目标地址与目标页标题/核心内容（非强制）`,
+        }]
+      : [];
     return {
       route_pattern: routePattern,
       page_kind: 'lightweight_interactive',
@@ -308,12 +333,15 @@ function evaluateInteractivePageDepth(routePattern, signals, inventoryPage, risk
         [QA_DEPTH_DIMENSIONS.MAIN_FLOW]: { score: hasMain ? 100 : 0, max: 100, met: hasMain },
       },
       missing_gaps: missing,
+      ...(advisories.length ? { advisories } : {}),
       case_ids: signals.map((s) => s.case_id),
     };
   }
   const caseCount = signals.length;
-  const dialogHeavy = isDialogHeavyPage(routePattern, inventoryPage, signals, riskTags);
-  const iframeRequired = (!dialogHeavy && riskTags.has('has_iframe_form')) || /iframe/i.test(routePattern);
+  const dialogHeavy = isDialogHeavyPage(routePattern, inventoryPage, signals, riskTags, pageProfile);
+  const htmlAst = pageProfile?.html_ast || inventoryPage?.metadata?.html_ast || null;
+  const isStaticIframeShell = Boolean(htmlAst && htmlAst.iframe_count > 0 && htmlAst.empty_iframe_count === htmlAst.iframe_count && !htmlAst.has_js_behavior);
+  const iframeRequired = !isStaticIframeShell && ((!dialogHeavy && riskTags.has('has_iframe_form')) || /iframe/i.test(routePattern));
   const hasMain = signals.some((s) => s.interactiveCount >= 1 && s.assertionCount >= 1);
   const hasNegative = signals.some((s) => s.isNegative);
   const hasBoundary = signals.some((s) => s.isBoundaryOrDisabled);

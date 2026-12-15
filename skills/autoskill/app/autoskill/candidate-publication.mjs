@@ -9,6 +9,7 @@ import { isFile, isRecord, stableJson } from './files.mjs';
 import { withProjectLock } from './locking.mjs';
 import { localPath, withWorkspace, workspace } from './paths.mjs';
 import * as projects from './projects.mjs';
+import * as ir from './replay/ir.mjs';
 import { elapsedMs, info as logInfo } from './runtime-log.mjs';
 import { hasBusinessActions, hasValidAssertions } from './testing/index.mjs';
 
@@ -1577,6 +1578,112 @@ export function getCandidateCase(candidateId, caseId, { root = workspace() } = {
     case_obj: found,
     ...candidateRunMeta(task, caseId, root),
   };
+}
+
+function cleanDefectCandidateForRetest(rawCase) {
+  const copy = structuredClone(rawCase);
+  if (isRecord(copy.extensions) && Object.hasOwn(copy.extensions, 'recording_result')) {
+    Reflect.deleteProperty(copy.extensions, 'recording_result');
+  }
+  copy.lifecycle = 'active';
+  return copy;
+}
+
+export function retestableDefectCandidates(projectId, { caseIds = null, root = workspace() } = {}) {
+  if (!projectId) return [];
+  const activeIds = new Set(projects.cases(projectId, { activeOnly: true, root }).map((c) => c.id));
+  const wantedIds = Array.isArray(caseIds) && caseIds.length > 0 ? new Set(caseIds) : null;
+  const tasks = listCandidateTasks(root)
+    .filter((t) => t.project_id === projectId && !t.superseded_by)
+    .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+  const chosenById = new Map();
+  for (const task of tasks) {
+    for (const rawCase of task.cases ?? []) {
+      if (!isRecord(rawCase) || !rawCase.id || activeIds.has(rawCase.id) || chosenById.has(rawCase.id)) continue;
+      if (isLoginCandidate(task, rawCase)) continue;
+      const isDefect = rawCase.extensions?.recording_result?.status === 'Fail';
+      if (!isDefect && (!wantedIds || !wantedIds.has(rawCase.id))) continue;
+      if (wantedIds && !wantedIds.has(rawCase.id)) continue;
+      const cleaned = cleanDefectCandidateForRetest(rawCase);
+      if (!ir.is_replayable(cleaned)) continue;
+      chosenById.set(cleaned.id, cleaned);
+    }
+  }
+  return [...chosenById.values()].sort((a, b) => a.id.localeCompare(b.id));
+}
+
+function markPromotedCandidatesSuperseded(projectId, promotedIds, root) {
+  const activeAfter = new Set(projects.cases(projectId, { activeOnly: true, root }).map((c) => c.id));
+  for (const id of promotedIds) activeAfter.add(id);
+  for (const task of listCandidateTasks(root)) {
+    if (task.project_id !== projectId || task.superseded_by || !Array.isArray(task.cases)) continue;
+    const touched = task.cases.some((c) => promotedIds.has(c.id));
+    if (!touched) continue;
+    const remaining = task.cases.filter((c) => !activeAfter.has(c.id));
+    if (remaining.length === 0) {
+      executionInputs.writeJson(candidateFile(task.id, root), { ...task, superseded_by: 'retest_promoted' });
+    } else {
+      executionInputs.writeJson(candidateFile(task.id, root), { ...task, cases: remaining });
+    }
+  }
+}
+
+export function promoteRetestedCandidates(run, { root = workspace() } = {}) {
+  if (!isRecord(run) || !run.id || !run.project_id) return { promoted_ids: [] };
+  if (['candidate', 'login', 'stability_observation'].includes(String(run.trigger || ''))) {
+    return { promoted_ids: [] };
+  }
+  return withProjectLock(run.project_id, () => {
+    const candidates = retestableDefectCandidates(run.project_id, { root });
+    if (!candidates.length) return { promoted_ids: [] };
+    const passRows = queryRows(
+      "SELECT case_id, status, detail FROM results WHERE run_id = ? AND prerequisite = 0 AND status = 'Pass'",
+      [run.id],
+      root,
+    );
+    const passedSet = new Set();
+    for (const row of passRows) {
+      let detail = {};
+      try {
+        detail = typeof row.detail === 'string' ? JSON.parse(row.detail) : (row.detail ?? {});
+      } catch {
+        detail = {};
+      }
+      const total = Number(detail?.assertions_total ?? 0);
+      const passed = Number(detail?.assertions_passed ?? 0);
+      if (total > 0 && passed === total) passedSet.add(row.case_id);
+    }
+    const toPromote = candidates.filter((c) => passedSet.has(c.id));
+    if (!toPromote.length) return { promoted_ids: [] };
+    projects.saveCases(run.project_id, toPromote, { root });
+    const promotedSet = new Set(toPromote.map((c) => c.id));
+    markPromotedCandidatesSuperseded(run.project_id, promotedSet, root);
+    const ledger = readStabilityLedger(run.project_id, root);
+    const stamp = now();
+    for (const c of toPromote) {
+      applyStabilityLedgerEntry(
+        ledger,
+        run.project_id,
+        c.id,
+        {
+          grade: STABILITY_GRADES.VERIFIED,
+          passed: 1,
+          total: 1,
+          required_runs: 1,
+          stability_ratio: 1,
+          admission_type: ADMISSION_TYPES.CORE,
+        },
+        stamp,
+      );
+    }
+    executionInputs.writeJson(stabilityFile(run.project_id, root), ledger);
+    logInfo('task', 'candidate.retest_promoted', {
+      project_id: run.project_id,
+      run_id: run.id,
+      meta: { promoted_ids: [...promotedSet] },
+    });
+    return { promoted_ids: [...promotedSet] };
+  }, root);
 }
 
 export const next_case_id = nextCaseId;

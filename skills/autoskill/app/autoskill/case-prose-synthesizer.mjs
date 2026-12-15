@@ -1,4 +1,4 @@
-// Deterministic synthesizer converting executable IR actions/assertions into human-readable Chinese case prose.
+// Deterministic synthesizer v2 converting executable IR actions/assertions into senior-QA Chinese case prose (Zero-Padding).
 import * as ir from './replay/ir.mjs';
 
 const ROLE_NOUNS = Object.freeze({
@@ -13,10 +13,17 @@ const ROLE_NOUNS = Object.freeze({
   switch: '开关',
   tab: '标签页',
   menuitem: '菜单项',
+  menuitemcheckbox: '菜单勾选项',
   option: '选项',
   dialog: '弹窗',
   heading: '标题',
   img: '图片',
+  slider: '滑块',
+  progressbar: '进度条',
+  treeitem: '树节点',
+  region: '区域',
+  alert: '提示条',
+  status: '状态栏',
 });
 
 const TAG_NOUNS = Object.freeze({
@@ -30,6 +37,9 @@ const TAG_NOUNS = Object.freeze({
   form: '表单',
   table: '表格',
   iframe: '内嵌区域',
+  details: '折叠面板',
+  summary: '折叠标题',
+  dialog: '对话框',
 });
 
 const ACTION_FALLBACK_NOUNS = Object.freeze({
@@ -114,6 +124,7 @@ const WORD_GLOSSARY = Object.freeze({
   comment: '备注',
   remark: '备注',
   note: '备注',
+  notes: '备注',
   message: '消息',
   content: '内容',
   result: '结果',
@@ -159,6 +170,44 @@ const WORD_GLOSSARY = Object.freeze({
   sort: '排序',
   page: '页面',
   form: '表单',
+  summary: '折叠标题',
+  details: '折叠面板',
+  toggle: '切换',
+  switch: '开关',
+  slider: '滑块',
+  progress: '进度',
+  progressbar: '进度条',
+  volume: '音量',
+  choice: '选项',
+  many: '多选列表',
+  small: '小号',
+  large: '大号',
+  disabled: '禁用',
+  readonly: '只读',
+  hidden: '隐藏',
+  visible: '可见',
+  shown: '可见文本',
+  closed: '折叠项',
+  open: '展开项',
+  typer: '新标签文本',
+  butter: '异步状态提示区',
+  color: '颜色',
+  red: '红色',
+  green: '绿色',
+  slow: '延迟',
+  double: '连续',
+  default: '默认',
+  empty: '空白',
+  notifications: '通知',
+  wrap: '自动换行',
+  bold: '加粗',
+  help: '帮助',
+  docs: '文档',
+  home: '首页',
+  send: '发送',
+  folder: '文件夹',
+  sidebar: '侧边栏',
+  scores: '成绩表',
 });
 
 const PAGE_SLUG_GLOSSARY = Object.freeze({
@@ -181,6 +230,61 @@ const PAGE_SLUG_GLOSSARY = Object.freeze({
   webform: '表单页面',
   'web-form': '表单页面',
   web_form: '表单页面',
+  clicktest_testclicksasurroundingstrongtag: '加粗链接点击页',
+  '001-headings-and-landmarks': '标题与地标结构页',
+  '002-text-and-inline': '正文与行内语义页',
+  '003-links-and-buttons': '链接与按钮交互页',
+  '004-form-controls': '表单控件综合页',
+  '005-lists': '列表结构展示页',
+  '006-tables': '表格与数据网格页',
+  '007-images-and-figures': '图片与图表说明页',
+  '008-hidden-content': '显隐与折叠内容页',
+  '009-names-and-descriptions': '无障碍名称与说明页',
+  '010-generic-and-presentation': '通用容器与展示角色页',
+  '011-details-and-dialog': '折叠详情与对话框页',
+  '012-shadow-dom': '组件插槽与嵌套视图页',
+  '013-aria-owns': '关联列表与组合框页',
+  '014-iframe': '内嵌框架页面',
+  '015-widgets': '复合交互组件页',
+  '016-whitespace-and-generated-content': '空白与装饰文案页',
+  ajaxy_page: '异步标签提交页',
+  alerts: '原生弹窗测试页',
+  attributes: '元素属性展示页',
+  xhtmltest: 'XHTML 测试目标页',
+  simpletest: '基础测试目标页',
+  resultpage: '结果目标页',
+});
+
+const ATTRIBUTE_GLOSSARY = Object.freeze({
+  'aria-expanded': '展开状态',
+  'aria-selected': '选中状态',
+  'aria-checked': '勾选状态',
+  'aria-pressed': '按下状态',
+  'aria-hidden': '隐藏标记',
+  'aria-valuenow': '当前数值',
+  'aria-valuetext': '可读数值',
+  'aria-label': '可读名称',
+  'aria-level': '标题层级',
+  disabled: '禁用状态',
+  readonly: '只读状态',
+  open: '展开状态',
+  href: '跳转地址',
+  title: '悬停提示',
+  alt: '图片替代说明',
+  placeholder: '占位提示文案',
+  value: '当前值',
+  colspan: '跨列合并数',
+  rowspan: '跨行合并数',
+  class: '样式标记',
+});
+
+const BOOLEAN_ATTR_PHRASES = Object.freeze({
+  'aria-expanded': { true: '已展开', false: '已收起' },
+  'aria-selected': { true: '已选中', false: '未选中' },
+  'aria-checked': { true: '已勾选', false: '未勾选', mixed: '部分选中' },
+  'aria-pressed': { true: '已按下', false: '未按下' },
+  'aria-hidden': { true: '对辅助阅读隐藏', false: '对辅助阅读可见' },
+  open: { '': '已展开', true: '已展开', false: '已收起' },
 });
 
 const GENERIC_TARGET_NAMES = new Set(['body', 'html', 'document', 'page', 'main', 'app', 'root', '页面']);
@@ -212,13 +316,14 @@ export function needsProseSynthesis(caseLike) {
 function sanitizeProseFragment(raw) {
   let text = String(raw ?? '').replace(/\s+/g, ' ').trim();
   if (!text) return '';
-  text = text.replace(/\b(?:css|xpath|testid|placeholder)=/gi, '');
+  text = text.replace(/\b(?:css|xpath|testid|placeholder|role)=/gi, '');
   text = text.replace(/(?<!:)\/\/[a-zA-Z*][\w[\]@='"-]{2,}/g, '页面元素');
   text = text.replace(/(?<![A-Za-z0-9._%+-])@e\d+(?![A-Za-z0-9._-])/gi, '目标控件');
   text = text.replace(/\b(?:input|select|textarea|button|form|a|div|span|label|li|ul|table|tr|td|th|img|iframe|option|p|h[1-6])\[[^\]]*\]/gi, '页面控件');
   text = text.replace(/\[(?:type|name|placeholder|data-testid|data-test|data-cy|aria-label|role|href|value|for|id|class)[*^$|~]?=[^\]]*\]/gi, '');
   text = text.replace(/\bqa_val_[a-z0-9_]+\b/gi, '测试输入值');
-  text = text.replace(/\b(?:EQUIVALENCE\.[A-Z_]+|BOUNDARY\.[A-Z_]+|url_contains|url_equals|min_count)\b/gi, '');
+  text = text.replace(/\b(?:EQUIVALENCE\.[A-Z_]+|BOUNDARY\.[A-Z_]+|url_contains|url_equals|min_count|not_contains|text_contains|frame_enter|frame_exit|wait_visible|wait_hidden)\b/gi, '');
+  text = text.replace(/\b(?:document\.querySelector(?:All)?|window\.alert|shadowRoot|innerHTML|outerHTML)\b/gi, '页面元素');
   text = text.replace(/(?<![A-Za-z0-9_/:.?=&-])#([a-zA-Z][\w-]*)/g, (full, id) => (HEX_COLOR_RE.test(id) ? full : id));
   return text.replace(/\s+/g, ' ').trim();
 }
@@ -241,7 +346,7 @@ function appendNounIfMissing(label, noun) {
   const cleanNoun = String(noun ?? '').replace(/^目标/, '');
   if (!label) return cleanNoun;
   if (!cleanNoun || label.endsWith(cleanNoun)) return label;
-  if (/(?:框|钮|链|项|页|栏|表|单|域|关|件|区|语|本|示|条|知|标|器|计|架|航|格|行|面)$/.test(label)) return label;
+  if (/(?:框|钮|链|接|项|页|栏|表|单|域|关|件|区|语|本|示|条|知|标|器|计|架|航|格|行|面|块|点)$/.test(label)) return label;
   if (/[A-Za-z0-9]$/.test(label) && /^[\u4e00-\u9fa5]/.test(cleanNoun)) return `${label} ${cleanNoun}`;
   return `${label}${cleanNoun}`;
 }
@@ -357,6 +462,13 @@ function pickBestLocator(locs) {
   return [...locs].sort((a, b) => (LOCATOR_PRIORITY[a.by] ?? 9) - (LOCATOR_PRIORITY[b.by] ?? 9))[0];
 }
 
+function isLinkAction(step) {
+  const locs = safeLocators(step);
+  if (locs.some((loc) => String(loc?.role ?? '').toLowerCase() === 'link')) return true;
+  const raw = [step.target, step.selector, ...locs.map((l) => l.value)].filter(Boolean).join(' ');
+  return /(?:^|\s)a(?:\[|#|\.)/i.test(raw) || /\/\/a\b/i.test(raw);
+}
+
 function resolveControlLabel(step, controlLabels, action) {
   const locs = safeLocators(step);
   const mapped = lookupControlLabel(collectRawTargetKeys(step, locs), controlLabels);
@@ -387,19 +499,6 @@ function humanizeValue(raw) {
   return sanitizeProseFragment(text);
 }
 
-function humanizePageName(url, pageTitle, title) {
-  const cleanPageTitle = sanitizeProseFragment(pageTitle);
-  if (cleanPageTitle) return `「${cleanPageTitle}」页面`;
-  const rawUrl = String(url ?? '').trim();
-  if (rawUrl) {
-    const slug = extractUrlSlug(rawUrl);
-    if (slug && PAGE_SLUG_GLOSSARY[slug.toLowerCase()]) return PAGE_SLUG_GLOSSARY[slug.toLowerCase()];
-    if (slug) return `「${sanitizeProseFragment(slug)}」页面`;
-  }
-  const cleanTitle = sanitizeProseFragment(title);
-  return cleanTitle ? `「${cleanTitle}」对应页面` : '系统主页面';
-}
-
 function extractUrlSlug(rawUrl) {
   try {
     const parsed = new URL(rawUrl, 'http://localhost');
@@ -413,9 +512,48 @@ function extractUrlSlug(rawUrl) {
   }
 }
 
-function cleanUrlPart(raw) {
+export function humanizePageName(url, pageTitle, title) {
+  const rawUrl = String(url ?? '').trim();
+  const slug = rawUrl ? extractUrlSlug(rawUrl) : '';
+  const slugLower = slug.toLowerCase();
+  if (slugLower && PAGE_SLUG_GLOSSARY[slugLower]) {
+    return PAGE_SLUG_GLOSSARY[slugLower];
+  }
+  const cleanPageTitle = sanitizeProseFragment(pageTitle);
+  if (cleanPageTitle && !/^[A-Za-z0-9_-]+_[A-Za-z0-9_-]+$/.test(cleanPageTitle)) {
+    return cleanPageTitle.endsWith('页') || cleanPageTitle.endsWith('页面')
+      ? cleanPageTitle
+      : `「${cleanPageTitle}」页面`;
+  }
+  if (slug) {
+    const strippedNum = slug.replace(/^\d+[-_]/, '');
+    if (PAGE_SLUG_GLOSSARY[strippedNum.toLowerCase()]) return PAGE_SLUG_GLOSSARY[strippedNum.toLowerCase()];
+    const readable = humanizeToken(strippedNum);
+    if (readable) return readable.endsWith('页') ? readable : `「${readable}」页面`;
+  }
+  const cleanTitle = sanitizeProseFragment(title);
+  return cleanTitle ? `「${cleanTitle}」对应页面` : '系统主页面';
+}
+
+export function humanizeCaseTitle(rawTitle, startUrl = '') {
+  let text = sanitizeProseFragment(rawTitle);
+  text = text.replace(/\b[A-Za-z0-9_-]+\.html?\b/gi, (m) => humanizePageName(m, '', ''));
+  return text || `${humanizePageName(startUrl, '', '')}功能核验`;
+}
+
+function humanizeTargetPagePart(raw) {
   const text = String(raw ?? '').trim().replace(/^#\/?/, '');
-  return sanitizeProseFragment(text) || '目标路径';
+  if (!text) return '目标页面';
+  const slug = extractUrlSlug(text);
+  if (slug && PAGE_SLUG_GLOSSARY[slug.toLowerCase()]) {
+    return PAGE_SLUG_GLOSSARY[slug.toLowerCase()];
+  }
+  const noExt = text.replace(/^.*\//, '').replace(/\.(?:html?|php|aspx?)$/i, '');
+  if (noExt && PAGE_SLUG_GLOSSARY[noExt.toLowerCase()]) {
+    return PAGE_SLUG_GLOSSARY[noExt.toLowerCase()];
+  }
+  const cleaned = sanitizeProseFragment(noExt || text);
+  return cleaned ? `「${cleaned}」目标页` : '目标页面';
 }
 
 function formatUploadFiles(files) {
@@ -428,9 +566,9 @@ function formatUploadFiles(files) {
 
 function describeDialogAction(step) {
   const promptVal = humanizeValue(step.prompt_text);
-  if (step.response === 'dismiss') return '取消浏览器弹出提示框';
-  if (promptVal) return `在浏览器提示框中输入「${promptVal}」并确认`;
-  return '确认浏览器弹出提示框';
+  if (step.response === 'dismiss') return '点击取消关闭浏览器弹出提示框';
+  if (promptVal) return `在浏览器提示框中输入「${promptVal}」并点击确定`;
+  return '点击确定关闭浏览器弹出提示框';
 }
 
 function describeDragAction(step, target, controlLabels) {
@@ -445,7 +583,7 @@ const ACTION_DESCRIBE_MAP = Object.freeze({
   fill: (step, target) => `在「${target}」中输入「${humanizeValue(step.value) || '测试内容'}」`,
   type: (step, target) => `在「${target}」中逐字输入「${humanizeValue(step.value) || '测试内容'}」`,
   select: (step, target) => `在「${target}」中选择「${humanizeValue(step.value) || '目标选项'}」`,
-  click: (_step, target) => `点击「${target}」`,
+  click: (step, target) => (isLinkAction(step) && !target.endsWith('链接') ? `点击「${target}」链接` : `点击「${target}」`),
   dblclick: (_step, target) => `双击「${target}」`,
   hover: (_step, target) => `将鼠标悬停在「${target}」上`,
   check: (_step, target) => `勾选「${target}」`,
@@ -460,7 +598,7 @@ const ACTION_DESCRIBE_MAP = Object.freeze({
   tab_switch: () => '切换到目标标签页',
   tab_close: () => '关闭当前标签页',
   tab_sync: () => '切换至新打开的页面窗口',
-  frame_enter: (_step, target) => `进入「${target || '内嵌区域'}」`,
+  frame_enter: (_step, target) => `切换进入「${target || '内嵌区域'}」`,
   frame_exit: () => '返回主页面区域',
   captcha: (_step, target) => `识别验证码并填写到「${target || '验证码输入框'}」`,
   wait_ai_idle: () => '等待回复内容生成完成',
@@ -491,22 +629,34 @@ function formatCountExpected(raw) {
   return `${sanitizeProseFragment(raw)} 项`;
 }
 
+function describeAttributeAssertion(step, target, exp) {
+  const attrName = String(step.attribute ?? step.name ?? '').trim().toLowerCase();
+  const boolMap = BOOLEAN_ATTR_PHRASES[attrName];
+  const expLower = String(exp ?? '').trim().toLowerCase();
+  if (boolMap && Object.hasOwn(boolMap, expLower)) {
+    return `「${target}」处于${boolMap[expLower]}状态`;
+  }
+  const attrLabel = ATTRIBUTE_GLOSSARY[attrName] || sanitizeProseFragment(attrName) || '状态';
+  if (!exp) return `「${target}」具备预期${attrLabel}`;
+  return `「${target}」的${attrLabel}为「${exp}」`;
+}
+
 const ASSERTION_DESCRIBE_MAP = Object.freeze({
-  contains: (_step, target, exp) => (isGenericTarget(target) ? `页面显示文案「${exp}」` : `「${target}」显示包含「${exp}」的文案`),
-  text_contains: (_step, target, exp) => (isGenericTarget(target) ? `页面显示文案「${exp}」` : `「${target}」显示包含「${exp}」的文案`),
+  contains: (_step, target, exp) => (isGenericTarget(target) ? `页面正常展示文案「${exp}」` : `「${target}」显示包含「${exp}」的内容`),
+  text_contains: (_step, target, exp) => (isGenericTarget(target) ? `页面正常展示文案「${exp}」` : `「${target}」显示包含「${exp}」的内容`),
   text: (_step, target, exp) => (isGenericTarget(target) ? `页面显示文本「${exp}」` : `「${target}」显示文本「${exp}」`),
-  not_contains: (_step, target, exp) => `${isGenericTarget(target) ? '页面' : `「${target}」`}不再包含文案「${exp}」`,
-  url_contains: (step) => `地址栏跳转到包含「${cleanUrlPart(step.expected)}」的页面`,
-  url: (step) => `地址栏跳转到「${cleanUrlPart(step.expected)}」对应页面`,
-  url_equals: (step) => `地址栏跳转到「${cleanUrlPart(step.expected)}」对应页面`,
-  title: (_step, _target, exp) => `页面标题更新为「${exp}」`,
-  visible: (_step, target, exp) => `页面显示「${exp || target}」`,
-  element_visible: (_step, target, exp) => `页面显示「${exp || target}」`,
+  not_contains: (_step, target, exp) => `${isGenericTarget(target) ? '页面' : `「${target}」`}不包含文案「${exp}」`,
+  url_contains: (step) => `页面成功跳转到${humanizeTargetPagePart(step.expected)}`,
+  url: (step) => `页面成功跳转到${humanizeTargetPagePart(step.expected)}`,
+  url_equals: (step) => `页面成功跳转到${humanizeTargetPagePart(step.expected)}`,
+  title: (_step, _target, exp) => `页面标题显示为「${exp}」`,
+  visible: (_step, target, exp) => `页面可见「${exp || target}」`,
+  element_visible: (_step, target, exp) => `页面可见「${exp || target}」`,
   appears: (_step, target, exp) => `页面新出现「${exp || target}」`,
-  hidden: (_step, target, exp) => `「${exp || target}」从页面隐藏`,
+  hidden: (_step, target, exp) => `「${exp || target}」保持隐藏且不可见`,
   disappears: (_step, target, exp) => `「${exp || target}」从页面消失`,
-  enabled: (_step, target) => `「${target}」变为可操作状态`,
-  disabled: (_step, target) => `「${target}」变为禁用状态`,
+  enabled: (_step, target) => `「${target}」处于可操作状态`,
+  disabled: (_step, target) => `「${target}」处于禁用不可操作状态`,
   value: (_step, target, exp) => `「${target}」的当前显示值为「${exp}」`,
   checked: (step, target) => `「${target}」处于${step.expected === false ? '未勾选' : '已勾选'}状态`,
   count: (step, target) => `「${target}」展示的条目数量为 ${formatCountExpected(step.expected ?? step.count ?? step)}`,
@@ -515,7 +665,7 @@ const ASSERTION_DESCRIBE_MAP = Object.freeze({
   changed: (_step, target) => `「${target}」的界面内容或状态发生可见更新`,
   transition: (_step, target) => `「${target || '页面元素'}」完成预期的状态切换`,
   persisted: (_step, target, exp) => `刷新页面后，「${exp || target || '已保存数据'}」内容保持不变`,
-  attribute: (step, target, exp) => `「${target}」的「${sanitizeProseFragment(step.attribute)}」状态更新为「${exp}」`,
+  attribute: (step, target, exp) => describeAttributeAssertion(step, target, exp),
   response: () => '后台业务接口返回成功状态并更新页面数据',
   task_completed: () => '异步处理任务执行完毕并展示结果',
   reply_completed: () => '回复内容完整生成并结束加载状态',
@@ -566,6 +716,40 @@ function collectStepsAndAssertions(automation) {
   return { actionSteps, assertionItems };
 }
 
+function synthesizeLinkNavigationExpected(actionSteps, assertionItems, ctx) {
+  const hasClick = actionSteps.some((step) => step.action === 'click' || step.action === 'dblclick');
+  const urlAsrtIdx = assertionItems.findIndex((a) => ['url_contains', 'url', 'url_equals'].includes(String(a?.assertion ?? a?.kind ?? '').trim()));
+  if (!hasClick || urlAsrtIdx < 0) return null;
+
+  const urlAsrt = assertionItems[urlAsrtIdx];
+  const targetPage = humanizeTargetPagePart(urlAsrt.expected ?? urlAsrt.value ?? '');
+  const contentIndices = [];
+  const contentSnippets = [];
+  for (let i = 0; i < assertionItems.length; i += 1) {
+    if (i === urlAsrtIdx) continue;
+    const op = String(assertionItems[i]?.assertion ?? assertionItems[i]?.kind ?? '').trim();
+    if (['contains', 'text_contains', 'text', 'title'].includes(op)) {
+      const exp = humanizeValue(assertionItems[i].expected ?? assertionItems[i].text ?? '');
+      if (exp) {
+        contentIndices.push(i);
+        contentSnippets.push(exp);
+      }
+    }
+  }
+
+  const consumed = new Set([urlAsrtIdx, ...contentIndices]);
+  const merged = contentSnippets.length
+    ? `点击后验证跳转到目标页（${targetPage}），并正常展示核心内容「${contentSnippets.join('」「')}」`
+    : `点击后验证成功跳转到目标页（${targetPage}）`;
+  const lines = [sanitizeProseFragment(merged)];
+  for (let i = 0; i < assertionItems.length; i += 1) {
+    if (consumed.has(i)) continue;
+    const line = describeAssertionHuman(assertionItems[i], ctx);
+    if (line && !lines.includes(line)) lines.push(line);
+  }
+  return lines;
+}
+
 function fallbackExpected(actionSteps, ctx) {
   const last = [...actionSteps].reverse().find((item) => item.action && item.action !== 'ai_begin');
   if (last) {
@@ -589,15 +773,23 @@ const DIALOG_TRIGGER_ACTIONS = new Set(['click', 'dblclick', 'select', 'press', 
 
 function reorderPreArmedDialogs(actionSteps) {
   const ordered = [];
-  for (let i = 0; i < actionSteps.length; i += 1) {
-    const curr = actionSteps[i];
-    const next = actionSteps[i + 1];
-    if (curr?.action === 'dialog' && next && DIALOG_TRIGGER_ACTIONS.has(String(next.action ?? ''))) {
-      ordered.push(next, curr);
-      i += 1;
-      continue;
+  let i = 0;
+  while (i < actionSteps.length) {
+    if (actionSteps[i]?.action === 'dialog') {
+      const dialogRun = [];
+      let j = i;
+      while (j < actionSteps.length && actionSteps[j]?.action === 'dialog') {
+        dialogRun.push(actionSteps[j]);
+        j += 1;
+      }
+      if (j < actionSteps.length && DIALOG_TRIGGER_ACTIONS.has(String(actionSteps[j]?.action ?? ''))) {
+        ordered.push(actionSteps[j], ...dialogRun);
+        i = j + 1;
+        continue;
+      }
     }
-    ordered.push(curr);
+    ordered.push(actionSteps[i]);
+    i += 1;
   }
   return ordered;
 }
@@ -616,13 +808,22 @@ export function synthesizeHumanCaseProse({ automation, startUrl, title, pageTitl
   }
   for (const action of reorderPreArmedDialogs(actionSteps)) {
     const line = describeActionHuman(action, ctx);
-    if (line) steps.push(line);
+    if (line && steps[steps.length - 1] !== line) steps.push(line);
   }
-  const expected = [];
-  for (const assertion of assertionItems) {
-    const line = describeAssertionHuman(assertion, ctx);
-    if (line && !expected.includes(line)) expected.push(line);
+  let expected = synthesizeLinkNavigationExpected(actionSteps, assertionItems, ctx);
+  if (!expected) {
+    expected = [];
+    for (const assertion of assertionItems) {
+      const line = describeAssertionHuman(assertion, ctx);
+      if (line && !expected.includes(line)) expected.push(line);
+    }
   }
   if (!expected.length) expected.push(fallbackExpected(actionSteps, ctx));
+  if (steps.length === 2 && actionSteps.length > 0 && assertionItems.length > 0 && expected[0]) {
+    const verifyLine = expected[0].startsWith('点击后验证')
+      ? expected[0].replace(/^点击后验证/, '核对点击后')
+      : `核对操作后${expected[0]}`;
+    steps.push(sanitizeProseFragment(verifyLine));
+  }
   return { steps, expected, synthesized: steps.length > 0 && expected.length > 0 };
 }

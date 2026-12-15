@@ -137,7 +137,7 @@ const HEX_COLOR_RE = /^(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
 const CSS_ID_SCAN_RE = /(?<![A-Za-z0-9_/:.?=&-])#([a-zA-Z][\w-]*)/g;
 const LOCATOR_REF_RE = /(?<![A-Za-z0-9._%+-])@e\d+(?![A-Za-z0-9._-])/i;
 const TAG_ATTR_SELECTOR_RE = /\b(?:input|select|textarea|button|form|a|div|span|label|li|ul|table|tr|td|th|img|iframe|option|p|h[1-6])\[[a-zA-Z_][\w-]*(?:[*^$|~]?=[^\]]*)?\]/i;
-const TECH_LEAK_RE = /(?:(?<!:)\/\/[a-zA-Z*][\w[\]@='"-]{2,}|\[(?:type|name|placeholder|data-testid|data-test|data-cy|aria-label|role|href|value|for|id|class)[*^$|~]?=|\b(?:css|xpath|testid|placeholder)=|\b(?:qa_val_[a-z0-9_]+|EQUIVALENCE\.[A-Z_]+|BOUNDARY\.[A-Z_]+|url_contains|url_equals|min_count)\b)/i;
+const TECH_LEAK_RE = /(?:(?<!:)\/\/[a-zA-Z*][\w[\]@='"-]{2,}|\[(?:type|name|placeholder|data-testid|data-test|data-cy|aria-label|role|href|value|for|id|class)[*^$|~]?=|\b(?:css|xpath|testid|placeholder|role)=|\b(?:qa_val_[a-z0-9_]+|EQUIVALENCE\.[A-Z_]+|BOUNDARY\.[A-Z_]+|url_contains|url_equals|min_count|not_contains|text_contains|frame_enter|frame_exit|wait_visible|wait_hidden|tab_switch|document\.querySelector(?:All)?|window\.alert|shadowRoot|innerHTML|outerHTML|getByRole\(|getByTestId\(|page\.locator\()\b)/i;
 const RAW_CMD_STEP_RE = /^(?:\d+\.\s*)?(?:open|goto|fill|click|dblclick|check|uncheck|select|press|hover|snapshot|dialog)\s+(?:https?:\/\/|\/|#|@e\d+|\[)/i;
 const CONCRETE_QUOTE_RE = /[「『“"'`][^「」『』“”"'`]+[」』”"'`]/;
 const CONCRETE_VALUE_RE = /(?:https?:\/\/|[\w.%+-]+@[\w.-]+\.[a-zA-Z]{2,}|\d+\s*(?:条|个|项|元|%|px|秒|分|页|次|件))/i;
@@ -183,6 +183,10 @@ const EXPECTED_BOILERPLATE_SET = new Set([
   '状态正常',
   '结果正常',
   '运行正常',
+  '页面展示正确',
+  '验证功能正常',
+  '确认无异常',
+  '元素存在',
 ]);
 
 const STEPS_BOILERPLATE_SET = new Set([
@@ -213,6 +217,9 @@ const STEPS_BOILERPLATE_SET = new Set([
   '验证结果符合预期',
   '确认页面正常',
   '观察页面变化',
+  '执行测试步骤',
+  '检查元素存在',
+  '验证功能正常',
 ]);
 
 function normalizeProseLines(input) {

@@ -90,6 +90,8 @@ export function derivePageRiskProfile(structInfo = {}, opts = {}) {
   const fileInputs = Array.isArray(opts.fileInputs) ? opts.fileInputs : [];
   const visibleControls = Array.isArray(opts.visibleControls) ? opts.visibleControls : [];
   const interactionProfile = cleanStr(opts.interactionProfile || 'static_or_blank');
+  const htmlAst = structInfo?.html_ast && typeof structInfo.html_ast === 'object' ? structInfo.html_ast : null;
+  const isBogusStaticForm = Boolean(htmlAst?.is_static_form_fixture && !htmlAst?.has_js_behavior && Number(htmlAst?.real_submittable_forms_count || 0) === 0);
 
   const derived = collectFormDerivedSignals(forms);
   const riskTags = [];
@@ -127,13 +129,26 @@ export function derivePageRiskProfile(structInfo = {}, opts = {}) {
     ...(Array.isArray(signals.validation_rules) ? signals.validation_rules.map((v) => `${formatReadableTarget(v.label || v.name || v.selector)}(${v.rule || v.type || 'rule'})`) : []),
     ...derived.validationTargets,
   ], 6);
-  if (validationTargets.length > 0) {
+  if (validationTargets.length > 0 && !isBogusStaticForm) {
     pushObligation(riskTags, requiredObligations, {
       tag: 'has_validation_rules',
       priority: 'P0',
       category: 'negative',
       obligation: '必测非法输入拦截与边界值：覆盖非法格式阻止提交（如无效 email/越界数值）及有效边界值校验',
       targets: validationTargets,
+    });
+  }
+
+  const hasPasswordField = forms.some(
+    (f) => Array.isArray(f?.fields) && f.fields.some((fld) => cleanStr(fld.type).toLowerCase() === 'password'),
+  ) || visibleControls.some((c) => cleanStr(c?.input_type).toLowerCase() === 'password');
+  if (hasPasswordField && !isBogusStaticForm) {
+    pushObligation(riskTags, requiredObligations, {
+      tag: 'has_auth_credential_boundaries',
+      priority: 'P0',
+      category: 'boundary',
+      obligation: '必测认证状态机全分支：覆盖空密码/空账号提交防 500 校验、错误验证码拦截、错误密码拦截、正常登录及未登录路由守卫拦截',
+      targets: ['password', 'username', 'captcha'],
     });
   }
 
@@ -168,7 +183,8 @@ export function derivePageRiskProfile(structInfo = {}, opts = {}) {
     ...frames.filter((f) => f?.has_forms || f?.has_controls).map((f) => formatReadableTarget(f.name || f.selector)),
   ], 4);
   const hasIframeControls = visibleControls.some((c) => Boolean(c?.frame_selector));
-  if (derived.iframeForms.length > 0 || iframeFormTargets.length > 0 || hasIframeControls) {
+  const isStaticIframeShell = Boolean(htmlAst && htmlAst.iframe_count > 0 && htmlAst.empty_iframe_count === htmlAst.iframe_count && !htmlAst.has_js_behavior);
+  if (!isStaticIframeShell && (derived.iframeForms.length > 0 || iframeFormTargets.length > 0 || hasIframeControls)) {
     pushObligation(riskTags, requiredObligations, {
       tag: 'has_iframe_form',
       priority: 'P0',
@@ -234,6 +250,15 @@ export function derivePageRiskProfile(structInfo = {}, opts = {}) {
     });
   }
 
+  if (isBogusStaticForm && !riskTags.includes('static_form_fixture')) {
+    riskTags.push('static_form_fixture');
+  }
+  if (htmlAst?.has_shadow_dom && !riskTags.includes('has_shadow_dom')) {
+    riskTags.push('has_shadow_dom');
+  }
+  if (htmlAst && htmlAst.hidden_elements_count > 0 && interactionProfile === 'static_or_blank' && !riskTags.includes('has_hidden_content')) {
+    riskTags.push('has_hidden_content');
+  }
   const isInteractive = interactionProfile === 'form_workflow' || interactionProfile === 'stateful_widget';
   const activeVisibleControls = visibleControls.filter(
     (c) => !c?.in_global_nav && cleanStr(c?.control_kind).toLowerCase() !== 'display',

@@ -1,10 +1,39 @@
-// Deterministic state-transition test generator.
-// Covers valid transitions (with BFS precondition paths), forbidden/invalid transitions (e.g. shipped->cancel or terminal state reversal),
-// and duplicate/repeat operation scenarios (idempotent or duplicate-submission rejection).
+// Deterministic state-transition & side-effect conservation test generator powered by OSS xstate v5.
+// Covers valid transitions (with BFS & XState actor snapshot verification), forbidden/guard-rejected transitions
+// (e.g. shipped->cancel or terminal state reversal), duplicate/repeat operations, and comparative side-effect
+// conservation invariants (e.g. pending->cancel restock vs pending->paid->refund restock).
 
+import { existsSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
 import { cleanText, isRecord, normalizeFeatureId } from './boundary.mjs';
 
 const DEFAULT_MAX_INVALID = 32;
+
+function loadXStateRuntime() {
+  const req = createRequire(import.meta.url);
+  const candidates = ['xstate'];
+  const ws = process.env.AUTOSKILL_WORKSPACE;
+  if (ws) candidates.push(join(ws, 'oss/node_modules/xstate'));
+  const nodePath = process.env.NODE_PATH;
+  if (nodePath) {
+    for (const dir of nodePath.split(':').filter(Boolean)) {
+      candidates.push(join(dir, 'xstate'));
+    }
+  }
+  for (const target of candidates) {
+    try {
+      if (target !== 'xstate' && !existsSync(target)) continue;
+      const mod = req(target);
+      if (typeof mod?.createMachine === 'function') return mod;
+    } catch {
+      // Fall through to next candidate or deterministic pure-JS fallback.
+    }
+  }
+  return null;
+}
+
+const xstateMod = loadXStateRuntime();
 
 function upperSlug(value) {
   return cleanText(value).toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'UNKNOWN';
@@ -20,6 +49,18 @@ function resolveTransitionEvent(item) {
     return action === label ? action : `${action}:${label}`;
   }
   return action || label;
+}
+
+function normalizeSideEffects(raw) {
+  if (!isRecord(raw)) return null;
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const key = cleanText(k);
+    if (!key) continue;
+    if (typeof v === 'number' && Number.isFinite(v)) out[key] = v;
+    else if (typeof v === 'boolean' || typeof v === 'string') out[key] = v;
+  }
+  return Object.keys(out).length > 0 ? out : null;
 }
 
 function normalizeTransitions(rawList) {
@@ -39,6 +80,8 @@ function normalizeTransitions(rawList) {
       from,
       event,
       to,
+      guard: cleanText(item.guard),
+      side_effects: normalizeSideEffects(item.side_effects ?? item.effects),
       idempotent: Boolean(item.idempotent),
       label: cleanText(item.label) || `${from} --(${event})--> ${to}`,
     });
@@ -48,6 +91,161 @@ function normalizeTransitions(rawList) {
     || a.event.localeCompare(b.event)
     || a.to.localeCompare(b.to)
   ));
+}
+
+function applyDeltaContext(ctx, effects) {
+  if (!effects) return ctx;
+  const next = { ...ctx };
+  for (const [k, v] of Object.entries(effects)) {
+    if (typeof v === 'number' && typeof next[k] === 'number') {
+      next[k] += v;
+    } else if (typeof v === 'number' && next[k] === undefined) {
+      next[k] = v;
+    } else {
+      next[k] = v;
+    }
+  }
+  return next;
+}
+
+function toXStateNodeKey(rawState) {
+  return String(rawState).replaceAll('.', '__DOT__').replaceAll('#', '__HASH__');
+}
+
+function buildXStateConfig(featureId, initialState, states, validTransitions, initialContext = {}) {
+  const stateToKey = new Map();
+  const keyToState = new Map();
+  const register = (st) => {
+    if (!stateToKey.has(st)) {
+      const key = toXStateNodeKey(st);
+      stateToKey.set(st, key);
+      keyToState.set(key, st);
+    }
+    return stateToKey.get(st);
+  };
+  const statesConfig = {};
+  for (const st of states) {
+    statesConfig[register(st)] = { on: {} };
+  }
+  for (const tr of validTransitions) {
+    const fromKey = register(tr.from);
+    const toKey = register(tr.to);
+    if (!statesConfig[fromKey]) statesConfig[fromKey] = { on: {} };
+    const effects = tr.side_effects;
+    if (xstateMod?.assign && effects) {
+      statesConfig[fromKey].on[tr.event] = {
+        target: toKey,
+        actions: xstateMod.assign(({ context }) => applyDeltaContext(context, effects)),
+      };
+    } else {
+      statesConfig[fromKey].on[tr.event] = { target: toKey };
+    }
+  }
+  const safeId = String(featureId || 'fsm').replace(/[.#:]/g, '_');
+  return {
+    stateToKey,
+    keyToState,
+    config: {
+      id: safeId,
+      initial: register(initialState),
+      context: { ...initialContext },
+      states: statesConfig,
+    },
+  };
+}
+
+export function compileXStateMachine(graphSpec = {}) {
+  const spec = Array.isArray(graphSpec) ? { transitions: graphSpec } : graphSpec;
+  if (!isRecord(spec)) return null;
+  const validTransitions = normalizeTransitions(spec.transitions ?? spec.edges);
+  const rawStates = Array.isArray(spec.states) ? spec.states.map(cleanText).filter(Boolean) : [];
+  const stateSet = new Set(rawStates);
+  for (const tr of validTransitions) {
+    stateSet.add(tr.from);
+    stateSet.add(tr.to);
+  }
+  const states = [...stateSet];
+  if (!states.length) return null;
+  const featureId = normalizeFeatureId(spec);
+  const initialState = cleanText(spec.initial_state ?? spec.initialState) || rawStates[0] || states[0];
+  const initialContext = isRecord(spec.initial_context) ? spec.initial_context : {};
+  const { config, stateToKey, keyToState } = buildXStateConfig(
+    featureId,
+    initialState,
+    states,
+    validTransitions,
+    initialContext,
+  );
+  const machine = xstateMod ? xstateMod.createMachine(config) : null;
+  return {
+    engine: machine ? 'xstate' : 'fallback',
+    feature_id: featureId,
+    initial_state: initialState,
+    states,
+    transitions: validTransitions,
+    config,
+    stateToKey,
+    keyToState,
+    machine,
+  };
+}
+
+export function simulateXStatePath(compiled, events = []) {
+  if (!compiled) return { engine: 'none', final_state: '', context: {}, history: [], accepted_all: false };
+  const eventList = Array.isArray(events) ? events.map((e) => (typeof e === 'string' ? e : cleanText(e?.type ?? e?.event))).filter(Boolean) : [];
+  const decodeState = (key) => compiled.keyToState?.get(String(key)) ?? String(key);
+  if (compiled.machine && xstateMod?.createActor) {
+    const actor = xstateMod.createActor(compiled.machine);
+    actor.start();
+    const history = [];
+    let acceptedAll = true;
+    for (const ev of eventList) {
+      const prevKey = String(actor.getSnapshot().value);
+      const canAccept = Boolean(compiled.config.states?.[prevKey]?.on?.[ev]);
+      actor.send({ type: ev });
+      const snap = actor.getSnapshot();
+      const nextKey = String(snap.value);
+      if (!canAccept) acceptedAll = false;
+      history.push({
+        from: decodeState(prevKey),
+        event: ev,
+        to: decodeState(nextKey),
+        accepted: canAccept,
+        context: { ...snap.context },
+      });
+    }
+    const finalSnap = actor.getSnapshot();
+    actor.stop();
+    return {
+      engine: 'xstate',
+      final_state: decodeState(finalSnap.value),
+      context: { ...finalSnap.context },
+      history,
+      accepted_all: acceptedAll,
+    };
+  }
+  let current = compiled.initial_state;
+  let ctx = { ...(compiled.config.context || {}) };
+  const history = [];
+  let acceptedAll = true;
+  for (const ev of eventList) {
+    const match = compiled.transitions.find((t) => t.from === current && t.event === ev);
+    if (!match) {
+      acceptedAll = false;
+      history.push({ from: current, event: ev, to: current, accepted: false, context: { ...ctx } });
+      continue;
+    }
+    ctx = applyDeltaContext(ctx, match.side_effects);
+    history.push({ from: current, event: ev, to: match.to, accepted: true, context: { ...ctx } });
+    current = match.to;
+  }
+  return {
+    engine: 'fallback',
+    final_state: current,
+    context: ctx,
+    history,
+    accepted_all: acceptedAll,
+  };
 }
 
 function computeShortestPaths(initialState, transitions) {
@@ -115,7 +313,7 @@ function collectInvalidTransitions(states, validTransitions, explicitInvalid, de
   return out;
 }
 
-function buildRepeatScenario(featureId, tr, preconditionPath, source) {
+function buildRepeatScenario(featureId, tr, preconditionPath, source, engineName) {
   const outcome = tr.idempotent ? 'accept' : 'reject';
   const expected = tr.idempotent
     ? `Repeated "${tr.event}" operation is idempotent and preserves state "${tr.to}" without duplicate side effects`
@@ -138,41 +336,111 @@ function buildRepeatScenario(featureId, tr, preconditionPath, source) {
     priority: 'P1',
     deterministic: true,
     constraint_source: source,
-    meta: { idempotent: tr.idempotent, repeat_operation: true },
+    meta: { idempotent: tr.idempotent, repeat_operation: true, fsm_engine: engineName },
   };
 }
 
-function assembleTransitionScenarios({ featureId, validTransitions, invalidList, shortestPaths, includeRepeat, source }) {
+function buildComparativeConservationScenarios(featureId, spec, compiled, source) {
+  const rawComparisons = Array.isArray(spec.comparative_paths) ? spec.comparative_paths : [];
+  if (!rawComparisons.length) return [];
+  const out = [];
+  for (const cmp of rawComparisons) {
+    if (!isRecord(cmp)) continue;
+    const name = cleanText(cmp.id ?? cmp.name) || 'CONSERVATION';
+    const pathA = Array.isArray(cmp.path_a) ? cmp.path_a.map(cleanText).filter(Boolean) : [];
+    const pathB = Array.isArray(cmp.path_b) ? cmp.path_b.map(cleanText).filter(Boolean) : [];
+    const invariantKey = cleanText(cmp.invariant_key) || 'stock';
+    if (!pathA.length || !pathB.length) continue;
+    const simA = simulateXStatePath(compiled, pathA);
+    const simB = simulateXStatePath(compiled, pathB);
+    out.push({
+      scenario_id: `${featureId}.STATE_TRANSITION.CONSERVE_${upperSlug(name)}`,
+      feature_id: featureId,
+      method: 'state_transition',
+      partition_key: `conservation:${name.toLowerCase()}:${invariantKey}`,
+      title: cleanText(cmp.title) || `Comparative side-effect conservation (${invariantKey}): [${pathA.join('->')}] vs [${pathB.join('->')}]`,
+      input: {
+        invariant_key: invariantKey,
+        path_a: pathA,
+        path_b: pathB,
+        expected_state_a: simA.final_state,
+        expected_state_b: simB.final_state,
+        expected_context_a: simA.context,
+        expected_context_b: simB.context,
+      },
+      expected: cleanText(cmp.expected)
+        || `Both paths conserve "${invariantKey}" identically (${JSON.stringify(simA.context[invariantKey] ?? null)} === ${JSON.stringify(simB.context[invariantKey] ?? null)})`,
+      expect_outcome: 'accept',
+      priority: 'P0',
+      deterministic: true,
+      constraint_source: source,
+      meta: {
+        comparative_conservation: true,
+        fsm_engine: compiled?.engine || 'fallback',
+        conserved_equal: simA.context[invariantKey] === simB.context[invariantKey],
+      },
+    });
+  }
+  return out;
+}
+
+function assembleTransitionScenarios({
+  compiled,
+  featureId,
+  includeRepeat,
+  invalidList,
+  shortestPaths,
+  source,
+  spec,
+  validTransitions,
+}) {
   const scenarios = [];
   let repeatCount = 0;
   const seenRepeatKeys = new Set();
+  const engineName = compiled?.engine || 'fallback';
 
   for (const tr of validTransitions) {
     const preconditionPath = shortestPaths.get(tr.from) || [];
+    const sim = compiled
+      ? simulateXStatePath(compiled, [...preconditionPath.map((p) => p.event), tr.event])
+      : null;
     scenarios.push({
       scenario_id: `${featureId}.STATE_TRANSITION.VALID_${upperSlug(tr.from)}_ON_${upperSlug(tr.event)}_TO_${upperSlug(tr.to)}`,
       feature_id: featureId,
       method: 'state_transition',
       partition_key: `valid:${tr.from}:${tr.event}:${tr.to}`,
       title: `Valid transition: ${tr.label}`,
-      input: { event: tr.event, from_state: tr.from, precondition_path: preconditionPath },
+      input: {
+        event: tr.event,
+        from_state: tr.from,
+        precondition_path: preconditionPath,
+        ...(tr.side_effects ? { expected_side_effects: tr.side_effects } : {}),
+      },
       expected: `State transitions from "${tr.from}" to "${tr.to}" on "${tr.event}"`,
       expect_outcome: 'accept',
-      priority: 'P1',
+      priority: tr.side_effects ? 'P0' : 'P1',
       deterministic: true,
       constraint_source: source,
+      meta: {
+        fsm_engine: engineName,
+        xstate_verified: sim ? sim.final_state === tr.to && sim.accepted_all : false,
+        ...(tr.side_effects ? { side_effects: tr.side_effects } : {}),
+      },
     });
 
     const repeatKey = `${tr.from}::${tr.event}`;
     if (includeRepeat && !seenRepeatKeys.has(repeatKey)) {
       seenRepeatKeys.add(repeatKey);
-      scenarios.push(buildRepeatScenario(featureId, tr, preconditionPath, source));
+      scenarios.push(buildRepeatScenario(featureId, tr, preconditionPath, source, engineName));
       repeatCount += 1;
     }
   }
 
   for (const inv of invalidList) {
     const preconditionPath = shortestPaths.get(inv.from) || [];
+    const sim = compiled
+      ? simulateXStatePath(compiled, [...preconditionPath.map((p) => p.event), inv.event])
+      : null;
     scenarios.push({
       scenario_id: `${featureId}.STATE_TRANSITION.INVALID_${upperSlug(inv.from)}_ON_${upperSlug(inv.event)}`,
       feature_id: featureId,
@@ -185,10 +453,17 @@ function assembleTransitionScenarios({ featureId, validTransitions, invalidList,
       priority: 'P1',
       deterministic: true,
       constraint_source: source,
+      meta: {
+        fsm_engine: engineName,
+        xstate_rejected: sim ? !sim.accepted_all && sim.final_state === inv.from : true,
+      },
     });
   }
 
-  return { scenarios, repeatCount };
+  const comparative = buildComparativeConservationScenarios(featureId, spec, compiled, source);
+  scenarios.push(...comparative);
+
+  return { scenarios, repeatCount, comparativeCount: comparative.length };
 }
 
 export function generateStateTransitionScenarios(graphSpec = {}, options = {}) {
@@ -221,6 +496,7 @@ export function generateStateTransitionScenarios(graphSpec = {}, options = {}) {
   const featureId = normalizeFeatureId(spec);
   const source = cleanText(spec.constraint_source) || 'state_graph';
   const initialState = cleanText(spec.initial_state ?? spec.initialState) || rawStates[0] || states[0];
+  const compiled = compileXStateMachine({ ...spec, initial_state: initialState, states });
   const shortestPaths = computeShortestPaths(initialState, validTransitions);
   const deriveInvalid = options.deriveInvalid !== false;
   const includeRepeat = options.includeRepeat !== false;
@@ -228,23 +504,27 @@ export function generateStateTransitionScenarios(graphSpec = {}, options = {}) {
   const explicitInvalid = Array.isArray(spec.invalid_transitions) ? spec.invalid_transitions : [];
   const invalidList = collectInvalidTransitions(states, validTransitions, explicitInvalid, deriveInvalid, maxInvalid);
 
-  const { scenarios, repeatCount } = assembleTransitionScenarios({
+  const { scenarios, repeatCount, comparativeCount } = assembleTransitionScenarios({
+    compiled,
     featureId,
     includeRepeat,
     invalidList,
     shortestPaths,
     source,
+    spec,
     validTransitions,
   });
 
   return {
     scenarios,
+    fsm_engine: compiled?.engine || 'fallback',
     coverage: {
       total_states: states.length,
       reachable_states: shortestPaths.size,
       valid_transitions: validTransitions.length,
       invalid_transitions: invalidList.length,
       repeat_transitions: repeatCount,
+      comparative_invariants: comparativeCount,
     },
   };
 }

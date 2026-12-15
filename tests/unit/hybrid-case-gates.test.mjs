@@ -481,6 +481,61 @@ describe('Hybrid dual-layer case gates & adversarial regression suite', () => {
       assert.ok(joined.includes('customWidget 按钮'), `应包含空格分隔的英文 ID：${joined}`);
     });
 
+    it('synthesizes natural link navigation prose, humanizes ARIA attributes, and reorders multi-dialog runs', async () => {
+      const { synthesizeHumanCaseProse } = await import('../../skills/autoskill/app/autoskill/case-prose-synthesizer.mjs');
+      const linkNav = synthesizeHumanCaseProse({
+        startUrl: 'http://127.0.0.1:8799/web/ClickTest_testClicksASurroundingStrongTag.html',
+        automation: {
+          actions: [{ action: 'click', locators: [{ by: 'role', role: 'link', name: 'Click' }] }],
+          assertions: [
+            { assertion: 'url_contains', expected: 'xhtmlTest.html' },
+            { assertion: 'contains', expected: 'XHTML Might Be The Future' },
+          ],
+        },
+      });
+      assert.ok(linkNav.expected[0].includes('点击后验证跳转到目标页'), `链接跳转应自然合成目标页核验：${linkNav.expected[0]}`);
+      assert.ok(linkNav.expected[0].includes('XHTML Might Be The Future'), '应合并目标页核心内容');
+      assert.equal(linkNav.expected[0].includes('xhtmlTest.html'), false, '不应泄漏原始 .html 文件名');
+      assert.deepEqual(findReadabilityIssues({
+        title: '加粗链接点击跳转验证',
+        preconditions: '测试服务正常运行，加粗链接点击页可访问',
+        steps: linkNav.steps,
+        expected: linkNav.expected.join('\n'),
+      }), []);
+
+      const multiDialog = synthesizeHumanCaseProse({
+        startUrl: 'http://127.0.0.1:8799/web/alerts.html',
+        automation: {
+          actions: [
+            { action: 'dialog', response: 'accept', prompt_text: '第一段输入' },
+            { action: 'dialog', response: 'accept', prompt_text: '第二段输入' },
+            { action: 'click', locators: [{ by: 'css', value: '#double-prompt' }] },
+          ],
+          assertions: [
+            { assertion: 'attribute', target: '折叠按钮', attribute: 'aria-expanded', expected: 'true' },
+          ],
+        },
+      });
+      const triggerIdx = multiDialog.steps.findIndex((s) => s.includes('点击「连续输入弹窗'));
+      const firstDlgIdx = multiDialog.steps.findIndex((s) => s.includes('第一段输入'));
+      const secondDlgIdx = multiDialog.steps.findIndex((s) => s.includes('第二段输入'));
+      assert.ok(triggerIdx >= 0 && firstDlgIdx > triggerIdx && secondDlgIdx > firstDlgIdx, `连续预置弹窗均应排在触发点击之后：${JSON.stringify(multiDialog.steps)}`);
+      assert.ok(multiDialog.expected[0].includes('已展开'), `ARIA 属性应翻译为自然中文状态：${multiDialog.expected[0]}`);
+      assert.equal(multiDialog.expected[0].includes('aria-expanded'), false, '不应泄漏 aria-expanded 原始属性名');
+    });
+
+    it('rejects DOM/Playwright/IR technical leaks in findReadabilityIssues v2', () => {
+      for (const leaky of ['调用 frame_enter 进入子框', '校验 document.querySelector 结果', '检查 shadowRoot 内容', '断言 not_contains 文本']) {
+        const issues = findReadabilityIssues({
+          title: '技术泄漏测试',
+          preconditions: '已打开页面',
+          steps: ['1. 打开页面', `2. ${leaky}`, '3. 核对结果'],
+          expected: '页面展示预期业务文案',
+        });
+        assert.ok(issues.length > 0, `应拦截技术泄漏：${leaky}`);
+      }
+    });
+
     it('never interpolates [object Object] when design.generate formats object-valued enum options', async () => {
       const { formatScenarioOptionValue } = await import('../../skills/autoskill/app/autoskill/server/coverage-routes.mjs');
       assert.equal(formatScenarioOptionValue({ value: 'alpha', label: 'Alpha 选项' }), 'Alpha 选项');

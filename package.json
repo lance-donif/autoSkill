@@ -52,15 +52,18 @@
     "verify:mock-platform": "node scripts/verify-mock-platform.mjs --fast"
   },
   "dependencies": {
+    "@dagrejs/graphlib": "4.1.0",
     "ajv": "8.20.0",
     "argparse": "2.0.1",
+    "cheerio": "1.2.0",
     "jpeg-js": "0.4.4",
     "koffi": "3.4.0",
     "onnxruntime-web": "1.31.1",
     "playwright-core": "1.65.2",
     "pngjs": "7.0.0",
     "tough-cookie": "6.1.0",
-    "undici": "8.14.1"
+    "undici": "8.14.1",
+    "xstate": "5.33.5"
   },
   "devDependencies": {
     "@anomaly/tear": "0.3.1"

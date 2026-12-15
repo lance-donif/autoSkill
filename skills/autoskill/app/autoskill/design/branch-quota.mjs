@@ -76,6 +76,10 @@ function collectFormFields(page) {
 }
 
 export function classifyPageProfile(page, pageControls = []) {
+  const htmlAst = isRecord(page?.metadata?.html_ast) ? page.metadata.html_ast : null;
+  if (htmlAst && htmlAst.is_static_form_fixture && !htmlAst.has_js_behavior && Number(htmlAst.real_submittable_forms_count || 0) === 0) {
+    return 'static_display';
+  }
   const metaProfile = cleanText(page?.metadata?.interaction_profile).toLowerCase();
   if (metaProfile === 'form_workflow') return 'form_workflow';
   if (metaProfile === 'stateful_widget') return 'stateful_widget';
@@ -111,12 +115,20 @@ export function detectSpecialControls(page, pageControls = []) {
   const onloadDialogs = Array.isArray(meta.onload_dialogs) ? meta.onload_dialogs : [];
   const routeAndTitle = `${cleanText(page?.route_pattern)} ${cleanText(page?.sample_url)} ${cleanText(page?.title)}`;
 
-  const hasDialogControl =
-    riskTags.has('has_native_dialog')
-    || onloadDialogs.length > 0
-    || DIALOG_CONTROL_RE.test(routeAndTitle)
-    || pageControls.some((c) =>
-      DIALOG_CONTROL_RE.test(`${cleanText(c.label)} ${cleanText(c.name)} ${cleanText(c.selector)} ${cleanText(c.feature_id)}`),
+  const htmlAst = isRecord(meta.html_ast) ? meta.html_ast : null;
+  const astNoWindowDialog = Boolean(htmlAst && htmlAst.has_window_dialog_api === false && onloadDialogs.length === 0);
+  const astBogusStaticForm = Boolean(htmlAst && htmlAst.is_static_form_fixture && !htmlAst.has_js_behavior && Number(htmlAst.real_submittable_forms_count || 0) === 0);
+  const astStaticIframeShell = Boolean(htmlAst && htmlAst.iframe_count > 0 && htmlAst.empty_iframe_count === htmlAst.iframe_count && !htmlAst.has_js_behavior);
+
+  const hasDialogControl = astNoWindowDialog
+    ? riskTags.has('has_native_dialog')
+    : (
+      riskTags.has('has_native_dialog')
+      || onloadDialogs.length > 0
+      || DIALOG_CONTROL_RE.test(routeAndTitle)
+      || pageControls.some((c) =>
+        DIALOG_CONTROL_RE.test(`${cleanText(c.label)} ${cleanText(c.name)} ${cleanText(c.selector)} ${cleanText(c.feature_id)}`),
+      )
     );
 
   const hasDisabledControl =
@@ -130,14 +142,19 @@ export function detectSpecialControls(page, pageControls = []) {
         || DISABLED_STATE_RE.test(`${cleanText(c.label)} ${cleanText(c.name)} ${cleanText(c.selector)}`),
     );
 
-  const hasIframeForm =
-    riskTags.has('has_iframe_form')
-    || (frames.length > 0 && (forms.length > 0 || pageControls.some((c) => Boolean(c.frame_selector))))
-    || pageControls.some((c) => Boolean(c.frame_selector || c.in_iframe))
-    || (IFRAME_BRANCH_RE.test(routeAndTitle) && (forms.length > 0 || pageControls.length > 0));
+  const hasIframeForm = astStaticIframeShell
+    ? false
+    : (
+      riskTags.has('has_iframe_form')
+      || (frames.length > 0 && (forms.length > 0 || pageControls.some((c) => Boolean(c.frame_selector))))
+      || pageControls.some((c) => Boolean(c.frame_selector || c.in_iframe))
+      || (IFRAME_BRANCH_RE.test(routeAndTitle) && (forms.length > 0 || pageControls.length > 0))
+    );
 
-  const hasConstrainedInput =
-    riskTags.has('has_validation_rules')
+  const hasConstrainedInput = astBogusStaticForm
+    ? false
+    : (
+      riskTags.has('has_validation_rules')
     || formFields.some(
       (f) =>
         CONSTRAINED_TYPES.has(cleanText(f.type).toLowerCase())
@@ -154,7 +171,8 @@ export function detectSpecialControls(page, pageControls = []) {
         || ['number', 'date', 'file'].includes(kind)
         || Boolean(c.required || c.pattern || c.min !== undefined || c.max !== undefined || c.minlength !== undefined || c.maxlength !== undefined)
       );
-    });
+    })
+    );
 
   const hasDynamicState =
     riskTags.has('has_async_dom_mutation')
@@ -382,7 +400,16 @@ export function evaluateBranchQuota({
   enforce = undefined,
   minNegativeRatio = 0.45,
 } = {}) {
-  const pages = Array.isArray(inventory?.pages) ? inventory.pages.filter(isRecord) : [];
+  const rawPages = Array.isArray(inventory?.pages) ? inventory.pages.filter(isRecord) : [];
+  // Deduplicate virtual sub-dialog pages that share the same normalized route_pattern
+  const pages = [];
+  const seenRoutes = new Set();
+  for (const p of rawPages) {
+    const rk = normalizePath(p.route_pattern || p.sample_url || p.url || p.page_id);
+    if (rk && seenRoutes.has(rk)) continue;
+    if (rk) seenRoutes.add(rk);
+    pages.push(p);
+  }
   if (pages.length === 0) {
     return {
       evaluated: false,

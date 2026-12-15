@@ -1052,18 +1052,27 @@ function enforceFormalCaseDesignGate(
     );
   }
 
+  const rawFeatureId = String(
+    payload.feature_id
+      ?? payload.design_binding?.feature_id
+      ?? matched?.feature_id
+      ?? 'F-001',
+  ).trim() || 'F-001';
+  const canonKey = (v) => String(v || '').trim().toUpperCase().replace(/[^\p{L}\p{N}.]+/gu, '_').replace(/^_+|_+$/g, '');
+  const wantedCanon = canonKey(rawFeatureId);
+  const canonicalMatchedFeatureId =
+    (matched?.feature_id && canonKey(matched.feature_id) === wantedCanon ? String(matched.feature_id).trim() : '')
+    || (Array.isArray(frozen.cases)
+      ? String(frozen.cases.find((it) => canonKey(it?.feature_id) === wantedCanon)?.feature_id || '').trim()
+      : '')
+    || rawFeatureId;
+
   c.extensions.design_binding = buildFormalDesignBinding(c, frozen, {
     project_id: projectId,
     task_id: frozen.task_id,
     case_id: explicitCaseId || c.id,
     scenario_id: explicitScenarioId || `S-${explicitCaseId || c.id}`,
-    feature_id:
-      String(
-        payload.feature_id
-          ?? payload.design_binding?.feature_id
-          ?? matched?.feature_id
-          ?? 'F-001',
-      ).trim() || 'F-001',
+    feature_id: canonicalMatchedFeatureId,
     design_version: frozen.design_version,
     design_hash: frozen.design_hash,
   });
@@ -1150,7 +1159,10 @@ async function buildCandidateCase(projectId, payload, {
   }
   applyMetadata(c, payload, current);
   // A case the tester saved as a product defect keeps that verdict whatever a later replay shows.
-  const defect = typeof payload.recorded_defect === 'string' ? payload.recorded_defect.trim() : '';
+  const rawDefect = typeof payload.recorded_defect === 'string' && payload.recorded_defect.trim()
+    ? payload.recorded_defect
+    : (typeof payload.bug === 'string' ? payload.bug : '');
+  const defect = rawDefect.trim().slice(0, 500);
   if (defect) c.extensions.recording_result = { status: 'Fail', reason: defect };
 
   let [planFolderPath, designNote] = [null, null];

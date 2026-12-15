@@ -1,3 +1,4 @@
+import { analyzeHtmlAst } from '../../skills/autoskill/app/autoskill/inventory/html-ast-analyzer.mjs';
 import { normalizeScenarioType } from '../../skills/autoskill/app/autoskill/coverage.mjs';
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
@@ -352,9 +353,12 @@ describe('Unified Risk Profile + Branch Quota + Red-Team QA Depth Audit Pipeline
         makeUiCase({
           id: 'TC-UI-001',
           url: 'http://127.0.0.1:8799/web/ClickTest.html',
-          title: '点击加粗包裹的超链接跳转至目标页',
+          title: '点击加粗包裹的超链接跳转至指定目标页并核验页面身份',
           actions: [{ action: 'click', target: 'Click 链接' }],
-          assertions: [{ assertion: 'url_contains', expected: 'xhtmlTest.html' }],
+          assertions: [
+            { assertion: 'url_contains', expected: 'xhtmlTest.html' },
+            { assertion: 'contains', target: '目标页主标题', expected: 'XHTML Might Be The Future' },
+          ],
         }),
         makeUiCase({
           id: 'TC-UI-002',
@@ -368,5 +372,101 @@ describe('Unified Risk Profile + Branch Quota + Red-Team QA Depth Audit Pipeline
     assert.equal(lightAudit.overall_score, 100);
     assert.equal(lightAudit.passed, true);
     assert.equal(lightAudit.high_value_missing_gaps.length, 0);
+
+    // Click-navigation case with URL assertion alone still passes (advisory only, non-blocking)
+    const advisoryLinkAudit = auditProjectQaDepth({
+      inventory: {
+        pages: [
+          {
+            page_id: 'p-link',
+            route_pattern: '/web/ClickTest.html',
+            controls: [{ control_kind: 'link', label: 'Click' }],
+            metadata: { interaction_profile: 'stateful_widget', risk_profile: oneLinkProfile },
+          },
+        ],
+      },
+      cases: [
+        makeUiCase({
+          id: 'TC-UI-001',
+          url: 'http://127.0.0.1:8799/web/ClickTest.html',
+          title: '点击加粗包裹的超链接仅核验地址',
+          actions: [{ action: 'click', target: 'Click 链接' }],
+          assertions: [{ assertion: 'url_contains', expected: 'xhtmlTest.html' }],
+        }),
+      ],
+    });
+    assert.equal(advisoryLinkAudit.passed, true);
+    assert.equal(advisoryLinkAudit.high_value_missing_gaps.length, 0);
+    assert.equal(advisoryLinkAudit.pages[0].advisories?.[0]?.code, 'recommend_landing_page_identity');
+  });
+
+  it('5. cheerio static DOM AST guard blocks bogus static form false positives and non-JS dialog/iframe noise', () => {
+    const bogusFormHtml = '<html><body><form id="form"><input id="email" type="email" required><input id="name" type="text"></form></body></html>';
+    const bogusAst = analyzeHtmlAst(bogusFormHtml, 'http://127.0.0.1:8799/web/accessibility/004-form-controls.html');
+    assert.equal(bogusAst.engine, 'cheerio');
+    assert.equal(bogusAst.is_static_form_fixture, true);
+    assert.equal(bogusAst.bogus_static_forms_count, 1);
+    assert.equal(bogusAst.real_submittable_forms_count, 0);
+
+    const bogusRisk = derivePageRiskProfile(
+      {
+        forms: [{ fields: [{ selector: '#email', type: 'email', required: true }] }],
+        risk_signals: { validation_rules: [{ selector: '#email', type: 'email', rule: 'email,required' }] },
+        html_ast: bogusAst,
+      },
+      { interactionProfile: 'static_or_blank' },
+    );
+    assert.equal(bogusRisk.risk_tags.includes('has_validation_rules'), false);
+    assert.equal(bogusRisk.risk_tags.includes('static_form_fixture'), true);
+    assert.equal(bogusRisk.recommended_case_budget.min_cases, 1);
+
+    const htmlDialogAst = analyzeHtmlAst(
+      '<html><body><details open><summary>Settings</summary><p>Body</p></details><dialog open><button>OK</button></dialog></body></html>',
+      'http://127.0.0.1:8799/web/accessibility/011-details-and-dialog.html',
+    );
+    assert.equal(htmlDialogAst.has_window_dialog_api, false);
+    assert.equal(htmlDialogAst.has_native_details, true);
+
+    const staticIframeAst = analyzeHtmlAst(
+      '<html><body><iframe id="f1" src="about:blank"></iframe></body></html>',
+      'http://127.0.0.1:8799/web/accessibility/014-iframe.html',
+    );
+    assert.equal(staticIframeAst.archetype, 'static_iframe_shell');
+
+    const quota = evaluateBranchQuota({
+      strict: true,
+      inventory: {
+        pages: [
+          {
+            page_id: 'p-form',
+            route_pattern: '/web/accessibility/004-form-controls.html',
+            metadata: { interaction_profile: 'static_or_blank', html_ast: bogusAst, risk_profile: bogusRisk },
+          },
+          {
+            page_id: 'p-dlg',
+            route_pattern: '/web/accessibility/011-details-and-dialog.html',
+            metadata: { interaction_profile: 'static_or_blank', html_ast: htmlDialogAst },
+          },
+          {
+            page_id: 'p-ifr',
+            route_pattern: '/web/accessibility/014-iframe.html',
+            metadata: { interaction_profile: 'static_or_blank', html_ast: staticIframeAst },
+          },
+        ],
+      },
+      cases: [
+        makeUiCase({ id: 'TC-1', url: 'http://127.0.0.1:8799/web/accessibility/004-form-controls.html', title: '核验静态表单控件初始结构', assertions: [{ assertion: 'visible' }] }),
+        makeUiCase({ id: 'TC-2', url: 'http://127.0.0.1:8799/web/accessibility/011-details-and-dialog.html', title: '核验静态详情折叠与对话容器', assertions: [{ assertion: 'visible' }] }),
+        makeUiCase({ id: 'TC-3', url: 'http://127.0.0.1:8799/web/accessibility/014-iframe.html', title: '核验静态空白内嵌框架壳', assertions: [{ assertion: 'visible' }] }),
+      ],
+    });
+    assert.equal(quota.passed, true, JSON.stringify(quota.issues));
+
+    const realAjaxAst = analyzeHtmlAst(
+      '<html><body><form action="javascript:updateDom()"><input name="typer"><input type="submit"></form><script>setTimeout(function(){}, 100);</script></body></html>',
+      'http://127.0.0.1:8799/web/ajaxy_page.html',
+    );
+    assert.equal(realAjaxAst.archetype, 'real_async_form');
+    assert.equal(realAjaxAst.real_submittable_forms_count, 1);
   });
 });

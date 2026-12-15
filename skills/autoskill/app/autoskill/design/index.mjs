@@ -40,5 +40,9 @@ export {
   verifyAllPairsCovered,
 } from './pairwise.mjs';
 export { assignPriorities, scoreScenarioPriority } from './priority.mjs';
-export { generateStateTransitionScenarios } from './state-transition.mjs';
+export {
+  compileXStateMachine,
+  generateStateTransitionScenarios,
+  simulateXStatePath,
+} from './state-transition.mjs';
 export { validateDesign } from './validator.mjs';

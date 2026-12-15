@@ -2414,6 +2414,104 @@ function resolveFinalRunStatus(interrupted, counts) {
   return counts.blocked ? 'Blocked' : 'Pass';
 }
 
+async function loadConcurrencyLimiter(limit) {
+  for (const base of String(process.env.NODE_PATH || '').split(':').filter(Boolean)) {
+    try {
+      const mod = await import(new URL(`file://${base}/p-limit/index.js`).href);
+      if (typeof mod?.default === 'function') return mod.default(limit);
+    } catch {
+      // Try next NODE_PATH entry.
+    }
+  }
+  try {
+    const mod = await import('p-limit');
+    if (typeof mod?.default === 'function') return mod.default(limit);
+  } catch {
+    // Fallback to lightweight local semaphore when p-limit is not installed.
+  }
+  let active = 0;
+  const queue = [];
+  const next = () => {
+    while (active < limit && queue.length > 0) {
+      const item = queue.shift();
+      active += 1;
+      Promise.resolve()
+        .then(item.fn)
+        .then(item.resolve, item.reject)
+        .finally(() => {
+          active -= 1;
+          next();
+        });
+    }
+  };
+  return (fn) => new Promise((resolve, reject) => {
+    queue.push({ fn, resolve, reject });
+    next();
+  });
+}
+
+function caseReplayConcurrency() {
+  const raw = Number.parseInt(process.env.AUTOSKILL_CASE_CONCURRENCY ?? '3', 10);
+  return Number.isInteger(raw) && raw >= 1 ? Math.min(raw, 12) : 3;
+}
+
+function isParallelizableUiCase(caseObj, prerequisite, session) {
+  if (prerequisite || !caseObj || caseObj.kind !== 'ui') return false;
+  if (caseObj.as_login || caseObj.extensions?.postconditions?.length || caseObj.extensions?.extract) return false;
+  if (projects.dependsOn(caseObj).length > 0) return false;
+  if (session.mixed || session.run.engine !== 'playwright') return false;
+  if (session.run.headed) return false;
+  if (!caseObj.extensions?.no_login && (session.auth?.ui_login_case || session.environment?.login_required)) return false;
+  const auto = caseObj.extensions?.automation;
+  if (!auto || (auto.actions ?? []).some((s) => s?.action === 'captcha')) return false;
+  return true;
+}
+
+async function runIsolatedParallelUiCase(session, caseObj) {
+  const driver = await session.browser();
+  if (!driver || typeof driver.createContextWorker !== 'function') return session.runOne(caseObj);
+  const worker = driver.createContextWorker();
+  if (!worker) return session.runOne(caseObj);
+  const automation = caseObj.extensions?.automation ?? {};
+  try {
+    await session._resetDriver(worker, null, automation);
+    return await session.attempt(caseObj, 'case', (attemptId) => ui.runCase(
+      worker,
+      caseObj,
+      session.config,
+      evidenceDir(session.run.id),
+      session.shot(attemptId),
+      {},
+    ));
+  } catch (error) {
+    const [, detail] = ui.classify(error, worker);
+    return blocked(`并发上下文执行失败：${detail}`, 'environment');
+  } finally {
+    await worker.close().catch(() => { /* ignore */ });
+  }
+}
+
+async function executeParallelPlannedCase({ run, caseId, isChosen, session, outcomes, counts }) {
+  const caseObj = session.cases[caseId];
+  const startedAt = database.now();
+  const workerStartedAt = nextWorkerStartedAt();
+  const rawOutcome = await runIsolatedParallelUiCase(session, caseObj);
+  const outcome = await session.summarize(caseObj, rawOutcome);
+  outcomes.set(caseId, outcome);
+  record(run, caseObj, outcome, false, startedAt, {
+    caseContext: session.caseContexts.get(caseId) ?? null,
+    workerStartedAt,
+    manifest: session.frozenManifest ?? session.manifest,
+  });
+  logCaseOutcome(run, caseObj, outcome, false, workerStartedAt);
+  if (isChosen) {
+    const statusMap = { Pass: 'passed', Fail: 'failed' };
+    counts.done += 1;
+    counts[statusMap[outcome.status] ?? 'blocked'] += 1;
+    database.update('runs', run.id, counts);
+  }
+}
+
 async function runCases(run, chosen, session, counts, { taskStateMod = null } = {}) {
   const outcomes = new Map();
   const pending = new Map();
@@ -2421,7 +2519,18 @@ async function runCases(run, chosen, session, counts, { taskStateMod = null } = 
   let interrupted = false;
   const plan = buildExecutionPlanForSession(chosen, session);
 
-  for (const [caseId, prerequisite] of plan) {
+  const sequentialPlan = [];
+  const parallelPlan = [];
+  for (const entry of plan) {
+    const [caseId, prerequisite] = entry;
+    if (isParallelizableUiCase(session.cases[caseId], prerequisite, session)) {
+      parallelPlan.push(entry);
+    } else {
+      sequentialPlan.push(entry);
+    }
+  }
+
+  for (const [caseId, prerequisite] of sequentialPlan) {
     const live = database.one('SELECT cancel FROM runs WHERE id = ?', [run.id]);
     if (!live || live.cancel) {
       interrupted = true;
@@ -2430,6 +2539,29 @@ async function runCases(run, chosen, session, counts, { taskStateMod = null } = 
     await executeSinglePlannedCase({
       run, caseId, prerequisite, isChosen: chosenSet.has(caseId), session, outcomes, pending, counts,
     });
+  }
+
+  if (!interrupted && parallelPlan.length > 0) {
+    const concurrency = caseReplayConcurrency();
+    if (parallelPlan.length === 1 || concurrency <= 1) {
+      const [caseId, prerequisite] = parallelPlan[0];
+      await executeSinglePlannedCase({
+        run, caseId, prerequisite, isChosen: chosenSet.has(caseId), session, outcomes, pending, counts,
+      });
+    } else {
+      await session.browser();
+      const limit = await loadConcurrencyLimiter(concurrency);
+      await Promise.all(parallelPlan.map(([caseId]) => limit(async () => {
+        const live = database.one('SELECT cancel FROM runs WHERE id = ?', [run.id]);
+        if (!live || live.cancel) {
+          interrupted = true;
+          return;
+        }
+        await executeParallelPlannedCase({
+          run, caseId, isChosen: chosenSet.has(caseId), session, outcomes, counts,
+        });
+      })));
+    }
   }
 
   await finalizePendingPostconditions(run, plan, pending, outcomes, session, taskStateMod);
@@ -2519,6 +2651,11 @@ async function executeClaimed(run, { taskStateMod = null } = {}) {
   }
   promoteHealedLocatorsForRun(run);
   database.finishRun(runId, process.pid, counts, final, reason);
+  try {
+    candidatePublication.promoteRetestedCandidates(run);
+  } catch {
+    // Non-fatal candidate promotion; run results remain intact.
+  }
   runtimeLog.emit(final === 'Pass' ? 'info' : 'warn', 'runner', 'run.finish', {
     run_id: runId, project_id: run.project_id, task_id: run.task_id, status: final,
     ms: runtimeLog.elapsedMs(started), err: reason,

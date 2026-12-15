@@ -355,7 +355,9 @@ function requiredEnumScenarios(feature, scenarios) {
   const missing = [];
   const opts = Array.isArray(feature.options) ? feature.options : [];
   if (!opts.length) {
-    if (!hasScenarioType(scenarios, '选项')) missing.push({ key: `${feature.id}:选项`, label: `${feature.id}:选项(缺失)` });
+    if (!hasScenarioType(scenarios, '选项') && !hasScenarioType(scenarios, '正常') && !hasScenarioType(scenarios, '成功')) {
+      missing.push({ key: `${feature.id}:选项`, label: `${feature.id}:选项(缺失)` });
+    }
     return missing;
   }
   for (const opt of opts) {

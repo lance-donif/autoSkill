@@ -368,6 +368,7 @@ export class PlaywrightDriver {
     this.blocked = [];
     this._tempFolder = null;
     this._pooledSlot = null;
+    this._borrowedBrowser = false;
     this._frameStack = [];
     this._frameWatches = new WeakMap();
     this._skipAutoFollowTab = false;
@@ -379,6 +380,15 @@ export class PlaywrightDriver {
 
   get isPooledBrowser() {
     return Boolean(this._pooledSlot);
+  }
+
+  createContextWorker() {
+    if (!this.browser?.isConnected?.()) return null;
+    const worker = new PlaywrightDriver(this.config, this.headless);
+    worker.browser = this.browser;
+    worker._borrowedBrowser = true;
+    worker.cancel_requested = this.cancel_requested;
+    return worker;
   }
 
   static async create(config, headless = null) {
@@ -660,7 +670,9 @@ export class PlaywrightDriver {
         this.context = null;
       }
       this.page = null;
-      if (slot) {
+      if (this._borrowedBrowser) {
+        this.browser = null;
+      } else if (slot) {
         this.browser = null;
         if (slot.browser?.isConnected?.()) {
           slot.busy = false;

@@ -1,5 +1,35 @@
-// Incremental impact analysis across changed files, routes, features, services, and dependency graphs.
+// Incremental impact analysis across changed files, routes, features, services, FSM transitions, and dependency graphs.
+// Integrates OSS @dagrejs/graphlib shortest-path propagation with canonical feature_id (F-XXX / F_XXX) normalization.
+import { existsSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
+import { canonFeatureKey } from '../coverage/obligations.mjs';
 import { transitiveImpact } from '../dependency-graph.mjs';
+
+function loadGraphlibRuntime() {
+  const req = createRequire(import.meta.url);
+  const candidates = ['@dagrejs/graphlib'];
+  const ws = process.env.AUTOSKILL_WORKSPACE;
+  if (ws) candidates.push(join(ws, 'oss/node_modules/@dagrejs/graphlib'));
+  const nodePath = process.env.NODE_PATH;
+  if (nodePath) {
+    for (const dir of nodePath.split(':').filter(Boolean)) {
+      candidates.push(join(dir, '@dagrejs/graphlib'));
+    }
+  }
+  for (const target of candidates) {
+    try {
+      if (target !== '@dagrejs/graphlib' && !existsSync(target)) continue;
+      const mod = req(target);
+      if (typeof mod?.Graph === 'function' && typeof mod?.alg?.dijkstra === 'function') return mod;
+    } catch {
+      // Fall through to built-in transitiveImpact closure.
+    }
+  }
+  return null;
+}
+
+const graphlibMod = loadGraphlibRuntime();
 
 function cleanToken(value) {
   return String(value ?? '').trim();
@@ -36,6 +66,7 @@ function normalizeChanges(input = {}) {
     services: normalizeList(src?.services ?? input?.changedServices ?? []),
     modules: normalizeList(src?.modules ?? input?.changedModules ?? []),
     apis: normalizeList(src?.apis ?? input?.changedApis ?? [], normalizePath),
+    states: normalizeList(src?.states ?? input?.changedStates ?? []),
   };
 }
 
@@ -73,10 +104,14 @@ function routeMatches(changedRoute, candidateRoute) {
   return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
 }
 
-function collectTokenMatches(candidates, targetLowerSet, prefix) {
+function collectTokenMatches(candidates, targetLowerSet, targetCanonSet, prefix) {
   const hits = [];
   for (const token of candidates) {
-    if (targetLowerSet.has(token.toLowerCase())) hits.push(`${prefix}:${token}`);
+    const low = token.toLowerCase();
+    const cKey = canonFeatureKey(token);
+    if (targetLowerSet.has(low) || (cKey && targetCanonSet.has(cKey))) {
+      hits.push(`${prefix}:${token}`);
+    }
   }
   return hits;
 }
@@ -89,17 +124,33 @@ function collectPairMatches(changedItems, candidates, matcher, prefix) {
   return hits;
 }
 
-function matchNodeAgainstChanges(node, changes) {
-  const id = nodeIdOf(node);
-  const lowerFeatures = new Set([...changes.features, ...changes.modules].map((v) => v.toLowerCase()));
-  const lowerServices = new Set(changes.services.map((v) => v.toLowerCase()));
-
+function extractNodeFeatureTokens(node) {
   const featureTokens = collectNodeTokens(node, [
     'id', 'case_id', 'name', 'feature', 'feature_id', 'features', 'module', 'modules', 'page_role', 'tags',
   ]);
   if (node?.extensions?.feature_id) featureTokens.push(cleanToken(node.extensions.feature_id));
+  if (node?.extensions?.design_binding?.feature_id) {
+    featureTokens.push(cleanToken(node.extensions.design_binding.feature_id));
+  }
+  if (node?.planned_links?.feature_id) {
+    featureTokens.push(cleanToken(node.planned_links.feature_id));
+  }
   if (node?.extensions?.category) featureTokens.push(cleanToken(node.extensions.category));
+  return featureTokens;
+}
 
+function matchNodeAgainstChanges(node, changes) {
+  const id = nodeIdOf(node);
+  const featModTokens = [...changes.features, ...changes.modules];
+  const lowerFeatures = new Set(featModTokens.map((v) => v.toLowerCase()));
+  const canonFeatures = new Set(featModTokens.map((v) => canonFeatureKey(v)).filter(Boolean));
+  const lowerServices = new Set(changes.services.map((v) => v.toLowerCase()));
+  const canonServices = new Set(changes.services.map((v) => canonFeatureKey(v)).filter(Boolean));
+  const lowerStates = new Set(changes.states.map((v) => v.toLowerCase()));
+  const canonStates = new Set(changes.states.map((v) => canonFeatureKey(v)).filter(Boolean));
+
+  const featureTokens = extractNodeFeatureTokens(node);
+  const stateTokens = collectNodeTokens(node, ['state', 'states', 'from_state', 'to_state', 'business_state']);
   const nodeRoutes = collectNodeTokens(node, ['route', 'routes', 'url', 'start_url'], normalizePath);
   if (node?.extensions?.automation?.start_url) {
     nodeRoutes.push(normalizePath(node.extensions.automation.start_url));
@@ -110,13 +161,14 @@ function matchNodeAgainstChanges(node, changes) {
   const nodeServices = collectNodeTokens(node, ['service', 'services']);
 
   const reasons = [
-    ...collectTokenMatches(featureTokens, lowerFeatures, 'feature'),
-    ...collectTokenMatches(nodeServices, lowerServices, 'service'),
+    ...collectTokenMatches(featureTokens, lowerFeatures, canonFeatures, 'feature'),
+    ...collectTokenMatches(stateTokens, lowerStates, canonStates, 'fsm_state'),
+    ...collectTokenMatches(nodeServices, lowerServices, canonServices, 'service'),
     ...collectPairMatches(changes.routes, nodeRoutes, routeMatches, 'route'),
     ...collectPairMatches(changes.apis, nodeApis, routeMatches, 'api'),
     ...collectPairMatches(changes.files, nodeFiles, fileMatches, 'file'),
   ];
-  if (id && lowerFeatures.has(id.toLowerCase()) && reasons.length === 0) {
+  if (id && (lowerFeatures.has(id.toLowerCase()) || canonFeatures.has(canonFeatureKey(id))) && reasons.length === 0) {
     reasons.push(`node:${id}`);
   }
   return [...new Set(reasons)];
@@ -160,8 +212,48 @@ function collectFeatureIdentifiers(nodeIds, nodeById) {
     for (const token of collectNodeTokens(node, ['feature', 'feature_id', 'module', 'page_role'])) {
       features.add(token);
     }
+    if (node?.extensions?.design_binding?.feature_id) {
+      features.add(cleanToken(node.extensions.design_binding.feature_id));
+    }
   }
   return [...features].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+function computeFsmGraphlibPropagation(nodes, stateGraph, seedIds) {
+  if (!graphlibMod || !stateGraph || !seedIds.length) return { extraDownstream: [], distances: {} };
+  const transitions = Array.isArray(stateGraph?.transitions)
+    ? stateGraph.transitions
+    : (Array.isArray(stateGraph?.edges) ? stateGraph.edges : []);
+  if (!transitions.length) return { extraDownstream: [], distances: {} };
+
+  const g = new graphlibMod.Graph({ directed: true });
+  for (const tr of transitions) {
+    const from = cleanToken(tr?.from ?? tr?.from_page_id ?? tr?.from_state);
+    const to = cleanToken(tr?.to ?? tr?.to_page_id ?? tr?.to_state);
+    if (from && to) g.setEdge(`state:${from}`, `state:${to}`, 1);
+  }
+  for (const node of nodes) {
+    const id = nodeIdOf(node);
+    if (!id) continue;
+    g.setNode(id);
+    for (const st of collectNodeTokens(node, ['page_id', 'state', 'from_state', 'to_state', 'business_state'])) {
+      g.setEdge(`state:${st}`, id, 1);
+      g.setEdge(id, `state:${st}`, 1);
+    }
+  }
+  const extra = new Set();
+  const distances = {};
+  for (const seed of seedIds) {
+    if (!g.hasNode(seed)) continue;
+    const tree = graphlibMod.alg.dijkstra(g, seed);
+    for (const [target, info] of Object.entries(tree)) {
+      if (!target.startsWith('state:') && Number.isFinite(info.distance) && info.distance > 0) {
+        extra.add(target);
+        distances[target] = Math.min(distances[target] ?? Infinity, info.distance);
+      }
+    }
+  }
+  return { extraDownstream: [...extra], distances };
 }
 
 export function analyzeImpact(input = {}) {
@@ -188,10 +280,13 @@ export function analyzeImpact(input = {}) {
   ])].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
   const closure = transitiveImpact(graph ?? nodes, seedIds);
+  const fsmProp = computeFsmGraphlibPropagation(nodes, input?.stateGraph ?? input?.fsmGraph ?? null, seedIds);
+  const mergedDownstream = normalizeList([...closure.downstream, ...fsmProp.extraDownstream]);
   const directSet = new Set(closure.seed);
-  const transitiveNodes = [...new Set([...closure.upstream, ...closure.downstream])]
+  const transitiveNodes = [...new Set([...closure.upstream, ...mergedDownstream])]
     .filter((id) => !directSet.has(id))
     .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const mergedAll = normalizeList([...closure.all, ...fsmProp.extraDownstream]);
 
   const directFeatures = normalizeList([
     ...changes.features,
@@ -209,15 +304,16 @@ export function analyzeImpact(input = {}) {
   }
 
   return {
+    graph_engine: graphlibMod ? '@dagrejs/graphlib' : 'builtin',
     changes,
     direct_nodes: closure.seed,
     upstream_nodes: closure.upstream,
-    downstream_nodes: closure.downstream,
+    downstream_nodes: mergedDownstream,
     transitive_nodes: transitiveNodes,
-    all_impacted_nodes: closure.all,
+    all_impacted_nodes: mergedAll,
     direct_features: directFeatures,
     transitive_features: transitiveFeatures,
-    distances: closure.distances,
+    distances: { ...fsmProp.distances, ...closure.distances },
     edges: closure.edges,
     reasons,
   };

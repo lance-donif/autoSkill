@@ -127,7 +127,7 @@ const RAW_ALLOWED_COMMANDS = new Set([
   'upload', 'drag', 'wait', 'assert', 'dialog', 'captcha',
   'auth-transfer', 'tab', 'scroll', 'scrollintoview', 'mouse',
   'get', 'is', 'set', 'screenshot', 'eval', 'draft',
-  'restart', 'auto', 'steps', 'run-cases', 'close',
+  'shadow', 'frame', 'context', 'restart', 'auto', 'steps', 'run-cases', 'close',
 ]);
 const RAW_DENIED_FLAGS = new Set([
   '--provider', '-p', '--proxy', '--cdp', '--auto-connect', '--config', '--executable-path', '--args',
@@ -3373,10 +3373,16 @@ async function executeBrowserRaw(body, request) {
           await agent.callAsync(browserSession, ['dialog', 'dismiss'], { check: false, timeout: 2 }).catch(() => {});
         }
 
+        const hasDeclaredBug = Boolean(typeof spec.bug === 'string' && spec.bug.trim());
         let failedStep = null;
         for (let sIdx = 0; sIdx < cmds.length; sIdx += 1) {
           const stepOut = await runSubBrowserRaw({ ...body, args: cmds[sIdx], stdin: undefined }, request);
           if (!stepOut.ok) {
+            const isExpectedDefectAssertion =
+              hasDeclaredBug && cmds[sIdx][0] === 'assert' && stepOut.code === 'assertion_failed';
+            if (isExpectedDefectAssertion) {
+              continue;
+            }
             failedStep = { index: sIdx, cmd: cmds[sIdx], error: stepOut.error, code: stepOut.code };
             break;
           }
@@ -4536,6 +4542,7 @@ function registerDeletionRoutes(app) {
       const inherited = {};
       if (body.as_login !== undefined && item.as_login === undefined) inherited.as_login = Boolean(body.as_login);
       if (body.no_login !== undefined && item.no_login === undefined) inherited.no_login = Boolean(body.no_login);
+      if (typeof body.bug === 'string' && body.bug.trim() && item.bug === undefined) inherited.bug = body.bug.trim();
       if (body.module !== undefined && item.module === undefined) inherited.module = body.module;
       if (body.category !== undefined && item.category === undefined) inherited.category = body.category;
       for (const linkKey of ['feature_id', 'scenario_id', 'covers', 'boundary_ids', 'equivalence_ids', 'requirement_ids']) {
@@ -4720,9 +4727,10 @@ function registerDeletionRoutes(app) {
     }
     // Continuous data chain: cases recorded on the same test data replay their predecessors as setup stages.
     let joinsDataChain = false;
+    const isAuthRouteKey = (rk) => /(?:^|[/#])(?:login|signin|sign-in|auth)(?:$|[/?#])/i.test(String(rk || ''));
     if (
       request.headers.get('x-autoskill-host') === 'dsh' && useDraft && draftSession && draft
-      && isRecord(payload) && !Array.isArray(payload) && !payload.as_login && Array.isArray(payload.actions)
+      && isRecord(payload) && !Array.isArray(payload) && !payload.as_login && !payload.no_login && Array.isArray(payload.actions)
     ) {
       const chain = Array.isArray(draft.chain) ? draft.chain : [];
       const usesToken = /\{\{(?:timestamp|timestamp_ms|random(?::\d+)?|uuid)(?:_head:\d+)?\}\}/.test(JSON.stringify([payload.actions, payload.assertions ?? []]));
@@ -4738,16 +4746,18 @@ function registerDeletionRoutes(app) {
     }
     if (
       request.headers.get('x-autoskill-host') === 'dsh' && useDraft && draftSession && !draft?.path && !body.plan
-      && isRecord(payload) && !Array.isArray(payload) && !payload.as_login && Array.isArray(payload.actions) && payload.start_url
+      && isRecord(payload) && !Array.isArray(payload) && !payload.as_login && !payload.no_login && Array.isArray(payload.actions) && payload.start_url
     ) {
       const startRoute = observedTestIds.routeKey(payload.start_url);
-      const firstFrame = caseFrameKeys(payload)[0] || '';
-      const restoredPath = firstFrame && !navigatesIntoFrame(payload.actions, firstFrame)
-        ? findHistoricalNavigationPath(projectId, startRoute, { viaFrame: true, frameKey: firstFrame })
-        : (!firstFrame ? findHistoricalNavigationPath(projectId, startRoute, { viaFrame: false }) : null);
-      if (restoredPath) {
-        browserDraft.setPath(draftSession, restoredPath);
-        draft = browserDraft.readDraft(draftSession);
+      if (!isAuthRouteKey(startRoute)) {
+        const firstFrame = caseFrameKeys(payload)[0] || '';
+        const restoredPath = firstFrame && !navigatesIntoFrame(payload.actions, firstFrame)
+          ? findHistoricalNavigationPath(projectId, startRoute, { viaFrame: true, frameKey: firstFrame })
+          : (!firstFrame ? findHistoricalNavigationPath(projectId, startRoute, { viaFrame: false }) : null);
+        if (restoredPath) {
+          browserDraft.setPath(draftSession, restoredPath);
+          draft = browserDraft.readDraft(draftSession);
+        }
       }
     }
     // Path reuse: a case that starts on the page (or matching sub-frame) a passed navigation case leads to replays that navigation first.
@@ -4756,8 +4766,9 @@ function registerDeletionRoutes(app) {
     let attachedFrameKey = '';
     if (
       request.headers.get('x-autoskill-host') === 'dsh' && useDraft && draftSession && draft?.path && !body.plan
-      && isRecord(payload) && !Array.isArray(payload) && !payload.as_login && Array.isArray(payload.actions)
-      && payload.start_url && observedTestIds.routeKey(payload.start_url) === draft.path.route
+      && isRecord(payload) && !Array.isArray(payload) && !payload.as_login && !payload.no_login && Array.isArray(payload.actions)
+      && payload.start_url && !isAuthRouteKey(observedTestIds.routeKey(payload.start_url))
+      && observedTestIds.routeKey(payload.start_url) === draft.path.route
     ) {
       const payloadFrames = caseFrameKeys(payload);
       const firstFrameKey = payloadFrames[0] || '';
@@ -4789,7 +4800,7 @@ function registerDeletionRoutes(app) {
     const recordedActions = isRecord(payload) && !Array.isArray(payload) && Array.isArray(payload.actions) ? payload.actions : null;
     if (
       request.headers.get('x-autoskill-host') === 'dsh' && useDraft && draftSession && draft?.entry && !body.plan && recordedActions
-      && !payload.as_login && !payload.automation?.setup_cases?.length && recordedActions[0]?.action === 'frame_enter'
+      && !payload.as_login && !payload.no_login && !payload.automation?.setup_cases?.length && recordedActions[0]?.action === 'frame_enter'
       && payload.start_url && observedTestIds.routeKey(payload.start_url) === draft.entry.route
     ) {
       let depth = 0;
@@ -4946,7 +4957,7 @@ function registerDeletionRoutes(app) {
     if (isDshHost && !plannedSubmit && verdict && !redo && useDraft && draftSession && isRecord(payload) && !Array.isArray(payload)) {
       const landedUrl = await currentUrl();
       // Judged by what the model recorded: a lead-in added above is not this case's own navigation.
-      if (isPathCase(recordedActions ? { ...payload, actions: recordedActions } : payload, payload.start_url || '', landedUrl, draft?.path)) {
+      if (!payload.no_login && !isAuthRouteKey(observedTestIds.routeKey(landedUrl)) && isPathCase(recordedActions ? { ...payload, actions: recordedActions } : payload, payload.start_url || '', landedUrl, draft?.path)) {
         const saved = verdict.kind === 'pass' ? projects.findCase(projectId, stagedId) : null;
         const stageAutomation = saved ? chainStageAutomation(saved, false) : null;
         const route = observedTestIds.routeKey(landedUrl);

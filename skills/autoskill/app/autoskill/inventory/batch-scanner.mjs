@@ -17,6 +17,7 @@ import { buildDiscoveryScript } from '../recorder/dom-discover.mjs';
 import { parseInventoryJson } from './catalog.mjs';
 import { ingestDiscovery } from './collector.mjs';
 import { canonicalizeFeatureId, normalizeRoutePattern } from './deduplicate.mjs';
+import { analyzeHtmlAst } from './html-ast-analyzer.mjs';
 import { derivePageRiskProfile, summarizeBatchRiskProfiles } from './risk-profile.mjs';
 
 const SCANNER_IDLE_MS = 45_000;
@@ -590,6 +591,26 @@ function buildDisplaySyntheticControl(routePattern, title, structInfo) {
 }
 
 function classifyPageInteractionProfile(visibleControls, fileInputs, structInfo, onloadDialogs) {
+  const htmlAst = structInfo?.html_ast && typeof structInfo.html_ast === 'object' ? structInfo.html_ast : null;
+  const hasOnloadDialogs = Array.isArray(onloadDialogs) && onloadDialogs.length > 0;
+  // Anti-Bogus Static Form & Unscripted Fixture Guard (powered by cheerio/parse5 HTML AST)
+  if (htmlAst && htmlAst.archetype === 'shadow_dom_page' && !hasOnloadDialogs) {
+    return 'static_or_blank';
+  }
+  if (htmlAst && !htmlAst.has_js_behavior && htmlAst.real_submittable_forms_count === 0 && !hasOnloadDialogs) {
+    if (htmlAst.has_native_details && !htmlAst.is_static_form_fixture) {
+      return 'static_or_blank';
+    }
+    if (
+      htmlAst.is_static_form_fixture
+      || htmlAst.single_link_nav
+      || htmlAst.archetype === 'pure_static'
+      || htmlAst.archetype === 'static_hidden_content'
+      || htmlAst.archetype === 'static_iframe_shell'
+    ) {
+      return 'static_or_blank';
+    }
+  }
   const forms = Array.isArray(structInfo?.forms) ? structInfo.forms : [];
   const hasInteractiveForm = forms.some(
     (f) => f.fields.some((fld) => !fld.disabled && !fld.readonly) || Boolean(f.submit_selector),
@@ -599,7 +620,7 @@ function classifyPageInteractionProfile(visibleControls, fileInputs, structInfo,
     ...(Array.isArray(visibleControls) ? visibleControls : []),
     ...(Array.isArray(fileInputs) ? fileInputs : []),
   ].filter(isBusinessInteractiveControl);
-  if (interactiveControls.length > 0 || (Array.isArray(onloadDialogs) && onloadDialogs.length > 0)) {
+  if (interactiveControls.length > 0 || hasOnloadDialogs) {
     return 'stateful_widget';
   }
   return 'static_or_blank';
@@ -666,6 +687,9 @@ async function scanSingleUrl(context, targetUrl, discoveryFn, { moduleName = '',
         same_origin_links: [],
       }));
 
+    const rawHtml = await page.content().catch(() => '');
+    const htmlAst = analyzeHtmlAst(rawHtml, landedUrl);
+    structInfo.html_ast = htmlAst;
     const title = cleanStr(rawDisc.title || (await page.title().catch(() => '')));
     const routePattern = normalizeRoutePattern(landedUrl);
     const routeSlug = routeSlugForFeature(routePattern);
@@ -837,6 +861,7 @@ function persistScannedPageProfiles(projectId, okResults, { root = workspace() }
         ...existing,
         interaction_profile: item.interaction_profile,
         risk_profile: item.risk_profile || null,
+        html_ast: item.struct_info?.html_ast || null,
         onload_dialogs: item.onload_dialogs,
         baseline_headings: (item.struct_info?.baseline_headings || []).map((h) => h.text),
         baseline_button_labels: item.struct_info?.baseline_button_labels || [],
@@ -874,6 +899,7 @@ export function getPageInventoryProfile(projectId, urlOrRoute, { root = workspac
       module: pageRow.module,
       interaction_profile: metadata.interaction_profile || null,
       risk_profile: metadata.risk_profile || null,
+      html_ast: metadata.html_ast || null,
       baseline_headings: Array.isArray(metadata.baseline_headings) ? metadata.baseline_headings : [],
       baseline_button_labels: Array.isArray(metadata.baseline_button_labels) ? metadata.baseline_button_labels : [],
       forms: Array.isArray(metadata.forms) ? metadata.forms : [],
@@ -972,6 +998,9 @@ export async function scanUrlsInBrowser(projectId, urls = [], opts = {}) {
       title: r.title,
       interaction_profile: r.interaction_profile,
       profile: r.interaction_profile,
+      ast_archetype: r.struct_info?.html_ast?.archetype || null,
+      ast_engine: r.struct_info?.html_ast?.engine || null,
+      is_bogus_static_form: Boolean(r.struct_info?.html_ast?.is_static_form_fixture),
       risk_level: r.risk_profile?.risk_level || 'low',
       risk_tags: r.risk_profile?.risk_tags || [],
       required_obligations: r.risk_profile?.required_obligations || [],

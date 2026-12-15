@@ -411,6 +411,13 @@ function matchesScenarioType(scenarios, wanted) {
   if (wanted === '正常' || wanted === '成功') {
     return scenarios.find((sc) => sc.scenario_type === '正常' || sc.scenario_type === '成功') || null;
   }
+  if (wanted === '选项') {
+    return scenarios.find((sc) => (
+      sc.scenario_type === '选项'
+      || ((sc.scenario_type === '正常' || sc.scenario_type === '成功')
+        && /^(?:ep|equivalence|pairwise|functional|state_transition|)$/i.test(sc.method || ''))
+    )) || null;
+  }
   return scenarios.find((sc) => sc.scenario_type === wanted) || null;
 }
 
@@ -473,11 +480,22 @@ function requiredSlotsForFeature(feature) {
 function findMatchingDeclaredScenario(slot, declaredScenarios) {
   if (slot.option) {
     const target = slot.option.toLowerCase();
-    return declaredScenarios.find((sc) => (
+    const directOpt = declaredScenarios.find((sc) => (
       (sc.option && sc.option.toLowerCase() === target)
       || sc.name.toLowerCase().includes(target)
       || String(sc.input || '').toLowerCase().includes(target)
-    )) || null;
+      || String(sc.expected || '').toLowerCase().includes(target)
+    ));
+    if (directOpt) return directOpt;
+    const hasAnyExplicitOption = declaredScenarios.some((sc) => Boolean(sc.option));
+    if (!hasAnyExplicitOption) {
+      return declaredScenarios.find((sc) => (
+        sc.scenario_type === '选项'
+        || ((sc.scenario_type === '正常' || sc.scenario_type === '成功')
+          && /^(?:ep|equivalence|pairwise|functional)$/i.test(sc.method || 'ep'))
+      )) || null;
+    }
+    return null;
   }
   const direct = matchesScenarioType(declaredScenarios, slot.type);
   if (direct) return direct;

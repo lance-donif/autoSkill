@@ -314,7 +314,11 @@ function findTickIndex(items, { item, title, caseId, scenarioId, featureId }) {
   }
   const cleanFeat = clean(featureId);
   if (cleanFeat && !cleanSc) {
-    const featMatches = items.filter((entry) => entry.feature_id === cleanFeat);
+    const canon = (v) => clean(v).toUpperCase().replace(/[^\p{L}\p{N}.]+/gu, '_').replace(/^_+|_+$/g, '');
+    const wantedCanon = canon(cleanFeat);
+    const featMatches = items.filter(
+      (entry) => entry.feature_id === cleanFeat || (wantedCanon && canon(entry.feature_id) === wantedCanon),
+    );
     if (featMatches.length === 1) return items.indexOf(featMatches[0]);
   }
   const wanted = titleKey(title);

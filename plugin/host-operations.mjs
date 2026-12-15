@@ -40,7 +40,7 @@ export const ALLOWED_BROWSER_COMMANDS = Object.freeze([
   'restart',
   'auto',
   'steps',
-  'run-cases',
+  'shadow', 'frame', 'context', 'run-cases',
   'close',
 ]);
 

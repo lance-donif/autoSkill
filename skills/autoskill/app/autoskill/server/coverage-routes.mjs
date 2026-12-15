@@ -2,6 +2,7 @@
 // 9-state lifecycle state machine, SQLite-persisted design.append with idempotency, and regression endpoints.
 import { randomUUID } from 'node:crypto';
 import * as browserDraft from '../browser-draft.mjs';
+import * as candidatePublication from '../candidate-publication.mjs';
 import * as coverageEngine from '../coverage/index.mjs';
 import * as database from '../database.mjs';
 import * as designEngine from '../design/index.mjs';
@@ -549,7 +550,11 @@ function extractGapQueryOptions(request, body) {
       return CATEGORY_ALIASES[lower] || lower;
     }),
   );
-  const featureSet = new Set(collectFilterValues(request, body, 'feature_id', 'feature_ids'));
+  const rawFeatureTokens = collectFilterValues(request, body, 'feature_id', 'feature_ids');
+  const featureSet = new Set([
+    ...rawFeatureTokens,
+    ...rawFeatureTokens.map((f) => coverageEngine.canonFeatureKey(f)).filter(Boolean),
+  ]);
   const hasPriorityFilter =
     prioritySet.size > 0 || hasExplicitEmptyArrayInput(request, body, 'priority', 'priorities');
   const hasCategoryFilter =
@@ -622,8 +627,12 @@ function matchesGapFilters(
       || (categorySet.has('permission_insufficient') && item.permission_insufficient === true);
     if (!matchedCat) return false;
   }
-  if (hasFeatureFilter && !featureSet.has(String(item.feature_id || '').trim())) {
-    return false;
+  if (hasFeatureFilter) {
+    const rawFid = String(item.feature_id || '').trim();
+    const canonFid = coverageEngine.canonFeatureKey(rawFid);
+    if (!featureSet.has(rawFid) && !(canonFid && featureSet.has(canonFid))) {
+      return false;
+    }
   }
   return true;
 }
@@ -1527,14 +1536,26 @@ export function handleDesignAppend(projectId, body, session, hostSessionId = '')
 
 function handleRegressionPrepare(projectId, body) {
   projects.get(projectId);
-  const projectCases = projects.cases(projectId, { activeOnly: true });
-  const executions = latestExecutionsForProject(projectId);
+  const activeCases = projects.cases(projectId, { activeOnly: true });
+  const defectCandidates = candidatePublication.retestableDefectCandidates(projectId);
+  const projectCases = [...activeCases, ...defectCandidates];
+  const rawExecutions = latestExecutionsForProject(projectId);
+  const execIds = new Set(rawExecutions.map((e) => e.case_id));
+  const executions = [
+    ...rawExecutions,
+    ...defectCandidates
+      .filter((c) => !execIds.has(c.id))
+      .map((c) => ({ case_id: c.id, status: 'Fail', reason: 'recorded_defect' })),
+  ];
   const inventory = inventoryMod.getInventory(projectId);
+  const stateGraph = inventoryMod.getStateGraph(projectId);
   const impact = regressionMod.analyzeImpact({
     changedFiles: body?.changed_files ?? [],
     changedRoutes: body?.changed_routes ?? [],
     changedFeatures: body?.changed_features ?? [],
     changedServices: body?.changed_services ?? [],
+    changedStates: body?.changed_states ?? [],
+    stateGraph,
     cases: projectCases,
   });
   const invalidation = regressionMod.detectInvalidatedCases(projectCases, {
