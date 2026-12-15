@@ -538,9 +538,13 @@ function stripVolatileCaseFields(item) {
 export function canonicalCaseSemanticHash(caseItem) {
   const steps = normalizeStepsList(caseItem.steps).map((s) => s.replace(/^\d+\.\s*/, '').trim());
   const expected = normalizeExpectedText(caseItem.expected);
+  const covers = Array.isArray(caseItem.covers)
+    ? [...new Set(caseItem.covers.map((c) => cleanStr(c)).filter(Boolean))].sort()
+    : [];
   return sha256Hex({
     feature_id: cleanStr(caseItem.feature_id),
     scenario_id: cleanStr(caseItem.scenario_id ?? caseItem.scenario),
+    covers,
     title: cleanStr(caseItem.title ?? caseItem.name).toLowerCase(),
     module: cleanStr(caseItem.module).toLowerCase(),
     preconditions: cleanStr(caseItem.preconditions),
