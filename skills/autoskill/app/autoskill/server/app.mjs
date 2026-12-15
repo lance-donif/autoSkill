@@ -109,7 +109,7 @@ function readPackageVersion() {
       // Try next package manifest.
     }
   }
-  return '3.4.7';
+  return '3.4.8';
 }
 
 const __version__ = readPackageVersion();
@@ -3370,7 +3370,7 @@ async function executeBrowserRaw(body, request) {
         browserDraft.clearDraft(browserSession, { keepContext: false, ...(batchProjectId ? { projectId: batchProjectId } : {}) });
         pageViews.delete(browserSession);
         if (agent.controllerPid(browserSession) !== null) {
-          await agent.callAsync(browserSession, ['dialog', 'dismiss'], { check: false, timeout: 2 }).catch(() => {});
+          await agent.callAsync(browserSession, ['dialog', 'dismiss'], { check: false, timeout: 2 }).catch(() => undefined);
         }
 
         const hasDeclaredBug = Boolean(typeof spec.bug === 'string' && spec.bug.trim());
@@ -3532,7 +3532,7 @@ async function executeBrowserRaw(body, request) {
       browserDraft.clearDraft(browserSession, { keepContext: true });
       pageViews.delete(browserSession);
       if (agent.controllerPid(browserSession) !== null) {
-        await agent.callAsync(browserSession, ['dialog', 'dismiss'], { check: false, timeout: 2 }).catch(() => {});
+        await agent.callAsync(browserSession, ['dialog', 'dismiss'], { check: false, timeout: 2 }).catch(() => undefined);
       }
       if (!/^https?:\/\//i.test(startUrl)) return { ok: true, data: { restarted: true } };
       args = ['open', startUrl];

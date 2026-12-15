@@ -214,9 +214,9 @@ test('T01: 50-control normal page uses Strategy B intact return without omission
   const snapshot = Array.from({ length: 50 }, (_, idx) => `- button "操作控件_${idx + 1}" [ref=e${idx + 1}]`).join('\n');
   let browserCalls = 0;
   const browserTool = toolDefinitions({
-    browser: async () => {
+    browser: () => {
       browserCalls += 1;
-      return { ok: true, data: { origin: 'https://shop.test/dashboard', snapshot } };
+      return Promise.resolve({ ok: true, data: { origin: 'https://shop.test/dashboard', snapshot } });
     },
   }, host).find((item) => item.name === 'autoskill_browser');
 

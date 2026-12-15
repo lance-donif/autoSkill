@@ -1,5 +1,5 @@
 // Own one Playwright context across CLI invocations. Only the local recorder knows this pipe.
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,7 +10,6 @@ import {
   isManagedLoopbackBlocked,
   missingChromeMessage,
   QUIET_CHROME_ARGS,
-  restoreLoopbackAliasText,
   toBrowserLoopbackUrl,
   toBrowserStorageState,
 } from '../browser-config.mjs';

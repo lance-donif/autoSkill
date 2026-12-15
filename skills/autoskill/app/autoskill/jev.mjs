@@ -55,7 +55,7 @@ function validAnswer(answer, criteria) {
   if (values.some((value) => !Number.isFinite(value) || value < 0 || value > 1)) return false;
   const sumTolerance = Math.max(0.02, ids.length * 5e-4);
   if (Math.abs(values.reduce((sum, value) => sum + value, 0) - 1) > sumTolerance) return false;
-  const peak = values.reduce((max, value) => (value > max ? value : max), -Infinity);
+  const peak = values.reduce((max, value) => (Math.max(value , max)), -Infinity);
   return probabilities[answer.choice] >= peak - 1e-6;
 }
 

@@ -177,7 +177,7 @@ describe('Multi-Agent Isolation, Jev Sliding Bigram Disambiguation, Stale-Ref Gu
       const res = await jevExplore.explore({
         goal: '去退款审核',
         cfg,
-        exec: async (cmd) => {
+        exec: (cmd) => {
           if (cmd[0] === 'snapshot') {
             return {
               ok: true,
@@ -220,7 +220,7 @@ describe('Multi-Agent Isolation, Jev Sliding Bigram Disambiguation, Stale-Ref Gu
       const outcome = await jevExplore.explore({
         goal: '查看 SO002 李四 的订单详情',
         cfg,
-        exec: async (cmd) => {
+        exec: (cmd) => {
           if (cmd[0] === 'snapshot') {
             return {
               ok: true,
@@ -243,7 +243,7 @@ describe('Multi-Agent Isolation, Jev Sliding Bigram Disambiguation, Stale-Ref Gu
   });
 
   test('T07: partial --grep snapshot preserves full-page draft.refs and DOM role/name drift triggers stale_ref guard', async () => {
-    await withTempWorkspace(async (root) => {
+    await withTempWorkspace((root) => {
       const session = 'dsh-t07-guard';
       browserDraft.updateRefs(
         session,
@@ -332,7 +332,7 @@ describe('Multi-Agent Isolation, Jev Sliding Bigram Disambiguation, Stale-Ref Gu
       assert.equal(new Set(browserSessions).size, 10);
 
       // 2. Isolated drafts: clearing agent-01's draft never deletes remaining 9 agents' drafts
-      await Promise.all(agents.map(async (ag, idx) => {
+      for (const [idx, ag] of agents.entries()) {
         const sess = browserSessions[idx];
         browserDraft.recordRawStep(sess, ['open', `https://shop.test/orders?tab=${idx + 1}`], {
           hostSessionId: sharedHost,
@@ -348,7 +348,7 @@ describe('Multi-Agent Isolation, Jev Sliding Bigram Disambiguation, Stale-Ref Gu
           mode: 'explore',
           root,
         });
-      }));
+      }
       browserDraft.clearProjectDrafts(projectId, { agentId: 'agent-01', root });
       assert.equal(browserDraft.readDraft(browserSessions[0], { root }).steps.length, 0);
       for (let i = 1; i < 10; i += 1) {
@@ -422,7 +422,7 @@ describe('Multi-Agent Isolation, Jev Sliding Bigram Disambiguation, Stale-Ref Gu
       projects.createProject('内网离线兼容项目', 'https://intranet.test', '办公', 'proj-offline', root);
       const srv = await startTestServer(root);
       const observedUrls = [];
-      const guardedFetch = async (input, init) => {
+      const guardedFetch = (input, init) => {
         const rawUrl = typeof input === 'string' ? input : input.url;
         const parsed = new URL(rawUrl);
         observedUrls.push(parsed.hostname);
@@ -508,7 +508,7 @@ describe('Multi-Agent Isolation, Jev Sliding Bigram Disambiguation, Stale-Ref Gu
 
   test('EGM Audit Regressions: empty-array filter, strict_revision 409, cyclic fitJsonObject, :: hostSessionId, cross-project lease & agent unverified_writes isolation', async () => {
     // 1. Cyclic object + BigInt + Symbol + maxChars=0 in fitJsonObject / boundJson
-    const cyclic = { ok: true, count: 42n, ignored: Symbol('x'), fn: () => {} };
+    const cyclic = { ok: true, count: 42n, ignored: Symbol('x'), fn: () => undefined };
     cyclic.self = cyclic;
     const fittedCyclic = JSON.parse(fitJsonObject(cyclic, 400));
     assert.equal(fittedCyclic.ok, true);

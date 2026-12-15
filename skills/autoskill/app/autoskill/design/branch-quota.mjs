@@ -77,7 +77,7 @@ function collectFormFields(page) {
 
 export function classifyPageProfile(page, pageControls = []) {
   const htmlAst = isRecord(page?.metadata?.html_ast) ? page.metadata.html_ast : null;
-  if (htmlAst && htmlAst.is_static_form_fixture && !htmlAst.has_js_behavior && Number(htmlAst.real_submittable_forms_count || 0) === 0) {
+  if (htmlAst?.is_static_form_fixture && !htmlAst.has_js_behavior && Number(htmlAst.real_submittable_forms_count || 0) === 0) {
     return 'static_display';
   }
   const metaProfile = cleanText(page?.metadata?.interaction_profile).toLowerCase();
@@ -117,7 +117,7 @@ export function detectSpecialControls(page, pageControls = []) {
 
   const htmlAst = isRecord(meta.html_ast) ? meta.html_ast : null;
   const astNoWindowDialog = Boolean(htmlAst && htmlAst.has_window_dialog_api === false && onloadDialogs.length === 0);
-  const astBogusStaticForm = Boolean(htmlAst && htmlAst.is_static_form_fixture && !htmlAst.has_js_behavior && Number(htmlAst.real_submittable_forms_count || 0) === 0);
+  const astBogusStaticForm = Boolean(htmlAst?.is_static_form_fixture && !htmlAst.has_js_behavior && Number(htmlAst.real_submittable_forms_count || 0) === 0);
   const astStaticIframeShell = Boolean(htmlAst && htmlAst.iframe_count > 0 && htmlAst.empty_iframe_count === htmlAst.iframe_count && !htmlAst.has_js_behavior);
 
   const hasDialogControl = astNoWindowDialog
@@ -236,7 +236,7 @@ export function classifyScenarioBranches(item) {
   return { isNegative, branches };
 }
 
-function buildFeatureToPageMap(pages, features, controls) {
+function buildFeatureToPageMap(_pages, features, controls) {
   const map = new Map();
   for (const feat of Array.isArray(features) ? features : []) {
     if (!isRecord(feat) || !feat.feature_id || !feat.page_id) continue;

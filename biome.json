@@ -16,8 +16,12 @@
       "tests/**/*.mjs"
     ]
   },
-  "formatter": { "enabled": false },
-  "assist": { "enabled": false },
+  "formatter": {
+    "enabled": false
+  },
+  "assist": {
+    "enabled": false
+  },
   "linter": {
     "enabled": true,
     "rules": {
@@ -49,19 +53,30 @@
       "complexity": {
         "noExcessiveCognitiveComplexity": {
           "level": "error",
-          "options": { "maxAllowedComplexity": 20 }
+          "options": {
+            "maxAllowedComplexity": 20
+          }
         },
         "useOptionalChain": "error",
         "useArrowFunction": "error",
         "noForEach": "error",
         "noImportantStyles": "error"
       },
-      "performance": { "noDelete": "error", "noAccumulatingSpread": "error" }
+      "performance": {
+        "noDelete": "error",
+        "noAccumulatingSpread": "error"
+      }
     }
   },
   "overrides": [
     {
-      "includes": ["skills/autoskill/app/autoskill/**/*.mjs", "skills/autoskill/references/test-cases/scripts/*.mjs"],
+      "includes": [
+        "skills/autoskill/app/autoskill/**/*.mjs",
+        "skills/autoskill/references/test-cases/scripts/*.mjs",
+        "plugin/**",
+        "scripts/**/*.mjs",
+        "tests/**/*.mjs"
+      ],
       "linter": {
         "rules": {
           "complexity": {

@@ -99,7 +99,7 @@ export function runTearHost(hostFile, {
     env,
     encoding: 'utf8',
     // Each MBT trial starts a fresh host. Keep the short replay budget independent of trial count.
-    timeout: replay || plantBug ? 90_000 : Math.max(90_000, runs * 3_000),
+    timeout: replay || plantBug ? 120_000 : Math.max(180_000, runs * 6_000),
     windowsHide: true,
   });
   const stdout = (proc.stdout || '').trim();

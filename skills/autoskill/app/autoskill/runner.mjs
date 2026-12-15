@@ -2455,9 +2455,10 @@ function caseReplayConcurrency() {
   return Number.isInteger(raw) && raw >= 1 ? Math.min(raw, 12) : 3;
 }
 
-function isParallelizableUiCase(caseObj, prerequisite, session) {
+function isParallelizableUiCase(caseObj, prerequisite, session, dependedOnIds = null) {
   if (prerequisite || !caseObj || caseObj.kind !== 'ui') return false;
-  if (caseObj.as_login || caseObj.extensions?.postconditions?.length || caseObj.extensions?.extract) return false;
+  if (dependedOnIds?.has(caseObj.id)) return false;
+  if (caseObj.as_login || caseObj.extensions?.as_login || caseObj.extensions?.postconditions?.length || caseObj.extensions?.extract) return false;
   if (projects.dependsOn(caseObj).length > 0) return false;
   if (session.mixed || session.run.engine !== 'playwright') return false;
   if (session.run.headed) return false;
@@ -2519,11 +2520,14 @@ async function runCases(run, chosen, session, counts, { taskStateMod = null } = 
   let interrupted = false;
   const plan = buildExecutionPlanForSession(chosen, session);
 
+  const dependedOnIds = new Set(
+    plan.flatMap(([cid]) => projects.dependsOn(session.cases[cid] ?? {})),
+  );
   const sequentialPlan = [];
   const parallelPlan = [];
   for (const entry of plan) {
     const [caseId, prerequisite] = entry;
-    if (isParallelizableUiCase(session.cases[caseId], prerequisite, session)) {
+    if (isParallelizableUiCase(session.cases[caseId], prerequisite, session, dependedOnIds)) {
       parallelPlan.push(entry);
     } else {
       sequentialPlan.push(entry);

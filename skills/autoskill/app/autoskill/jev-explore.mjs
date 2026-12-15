@@ -346,7 +346,7 @@ export function scoreCandidate(item, goal, visitedSet) {
       if (ctx && exactRe.test(ctx)) ctxMatched = true;
     } else if (name.includes(code) || ctx.includes(code) || display.includes(code)) {
       score += 20;
-      if (ctx && ctx.includes(code)) ctxMatched = true;
+      if (ctx?.includes(code)) ctxMatched = true;
     }
   }
 
@@ -354,7 +354,7 @@ export function scoreCandidate(item, goal, visitedSet) {
   for (const bg of tokens.bigrams) {
     if (name.includes(bg) || ctx.includes(bg) || display.includes(bg)) {
       score += 15;
-      if (ctx && ctx.includes(bg)) ctxMatched = true;
+      if (ctx?.includes(bg)) ctxMatched = true;
     }
   }
   for (const ch of tokens.unigrams ?? []) {

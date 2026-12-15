@@ -59,12 +59,12 @@ export function navigationCommands(page, save, cancelled = () => false, options 
           const labelledBy = (box.getAttribute('aria-labelledby') || '').trim();
           if (labelledBy) {
             const doc = box.ownerDocument;
-            const joined = labelledBy.split(/\s+/).map(id => doc.getElementById(id)?.innerText || '').join(' ');
+            const joined = labelledBy.split(/\s+/).map(id => doc.getElementById(id)?.textContent || '').join(' ');
             const resolved = cleanMeta(joined, 24);
             if (resolved) return resolved;
           }
           const heading = box.querySelector('h1, h2, h3, h4, [role="heading"]');
-          return cleanMeta(heading?.innerText || heading?.textContent || '', 24);
+          return cleanMeta(heading?.textContent || heading?.textContent || '', 24);
         };
         const extractRowCtx = (el, buttonName) => {
           const row = el.closest('tr, [role="row"]');
@@ -77,7 +77,7 @@ export function navigationCommands(page, save, cancelled = () => false, options 
           const cleanBtn = cleanMeta(buttonName, 100);
           const picked = [];
           for (const cell of cells) {
-            const rawText = cleanMeta(cell.innerText || cell.textContent || '', 100);
+            const rawText = cleanMeta(cell.textContent || cell.textContent || '', 100);
             if (!rawText) continue;
             if (cell.contains(el)) {
               if (rawText === cleanBtn) continue;
@@ -110,7 +110,7 @@ export function navigationCommands(page, save, cancelled = () => false, options 
           if (link && (link.origin !== location.origin || link.download || link.target && link.target !== '_self')) return null;
           if (el.form && /submit|reset|image/.test(el.type)) return null;
           const role = el.getAttribute('role') || (link ? 'link' : el.tagName === 'BUTTON' ? 'button' : 'textbox');
-          const name = (el.getAttribute('aria-label') || el.innerText || el.placeholder || el.title || '').trim().replace(/\s+/g, ' ').slice(0, 100);
+          const name = (el.getAttribute('aria-label') || el.textContent || el.placeholder || el.title || '').trim().replace(/\s+/g, ' ').slice(0, 100);
           if (!name) return null;
           const ctx = extractRowCtx(el, name);
           const dialogEl = el.closest(DIALOG_SEL);
@@ -148,7 +148,7 @@ export function navigationCommands(page, save, cancelled = () => false, options 
     if (blocked) throw new Error(blocked.reason);
     const info = await target.node.evaluate(selectedNode);
     const unchanged = await target.node.evaluate((el, name) =>
-      (el.getAttribute('aria-label') || el.innerText || el.placeholder || el.title || '').trim().replace(/\s+/g, ' ').slice(0, 100) === name, target.name);
+      (el.getAttribute('aria-label') || el.textContent || el.placeholder || el.title || '').trim().replace(/\s+/g, ' ').slice(0, 100) === name, target.name);
     if (!unchanged || !info.locators.length || info.href !== target.href) throw new Error('目标已变化，请重新定位');
     await target.node.click({ timeout: 5000 });
     const end = page.url();

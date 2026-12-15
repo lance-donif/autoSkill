@@ -79,10 +79,10 @@ export function createLocalHostFs(workspaceRoot, extraRoots = []) {
         return null;
       }
     },
-    async resolve(path, options = {}) {
+    resolve(path, options = {}) {
       options?.signal?.throwIfAborted();
       const full = toPath(path, options?.cwd);
-      return { resolvedPath: full };
+      return Promise.resolve({ resolvedPath: full });
     },
     async stat(target, signal = undefined) {
       signal?.throwIfAborted();
@@ -674,9 +674,12 @@ export async function createCordisSimulator({
 
   let managed = null;
   let respawnCount = 0;
+  if (!origin) {
+    managed = await bootManagedDashboard({ root, port, headed, idleTtlMs, env });
+  }
   const spec = origin
     ? { origin: origin.replace(/\/+$/, ''), port: parsePortFromOrigin(origin), workspace: root }
-    : (managed = await bootManagedDashboard({ root, port, headed, idleTtlMs, env })).spec;
+    : managed.spec;
 
   const logs = [];
   const budgetState = {

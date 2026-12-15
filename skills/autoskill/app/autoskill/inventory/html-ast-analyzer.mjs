@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 
-let cachedCheerio = undefined;
+let cachedCheerio ;
 
 function loadCheerio() {
   if (cachedCheerio !== undefined) return cachedCheerio;

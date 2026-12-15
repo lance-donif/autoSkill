@@ -2143,7 +2143,7 @@ export function verifyWorkbookEvidenceParity({
 
 function recordSectionOutcome(sectionName, result, evaluatedChecks, violations) {
   evaluatedChecks.push(sectionName);
-  if (!result || !result.ok) {
+  if (!result?.ok) {
     violations.push({
       section: sectionName,
       message: `Invariant check "${sectionName}" failed`,

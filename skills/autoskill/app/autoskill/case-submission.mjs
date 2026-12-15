@@ -1850,7 +1850,7 @@ async function submitKernel(projectId, items, {
       const oldId = entry.case.id;
       const fp = automationFingerprint(entry.case);
       const dup = fp ? fingerprintMap.get(fp) : null;
-      if (dup && dup.id && !builtCases.some((bc) => bc !== entry.case && bc.id === dup.id)) {
+      if (dup?.id && !builtCases.some((bc) => bc !== entry.case && bc.id === dup.id)) {
         remapAllocatedCaseId(entry, builtCases, candidateAuth, oldId, dup.id);
         entry.action = activeCaseIds.has(dup.id) ? 'update' : 'create';
         entry.auto_allocated = false;

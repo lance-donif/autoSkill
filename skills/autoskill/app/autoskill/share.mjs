@@ -1,6 +1,6 @@
 // Export and import portable full/sync project share archives without secret leaks.
 import { createHash } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { dirname, join, relative, resolve as resolvePath } from 'node:path';
 import { hasRealAssertion, ROOT, validateWithSchema } from './core/store.mjs';
 import { newId, now } from './database.mjs';

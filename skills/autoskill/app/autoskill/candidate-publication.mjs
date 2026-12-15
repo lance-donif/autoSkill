@@ -1602,7 +1602,7 @@ export function retestableDefectCandidates(projectId, { caseIds = null, root = w
       if (!isRecord(rawCase) || !rawCase.id || activeIds.has(rawCase.id) || chosenById.has(rawCase.id)) continue;
       if (isLoginCandidate(task, rawCase)) continue;
       const isDefect = rawCase.extensions?.recording_result?.status === 'Fail';
-      if (!isDefect && (!wantedIds || !wantedIds.has(rawCase.id))) continue;
+      if (!isDefect && (!wantedIds?.has(rawCase.id))) continue;
       if (wantedIds && !wantedIds.has(rawCase.id)) continue;
       const cleaned = cleanDefectCandidateForRetest(rawCase);
       if (!ir.is_replayable(cleaned)) continue;
