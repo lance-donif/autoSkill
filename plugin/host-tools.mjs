@@ -954,6 +954,8 @@ export function toolDefinitions(service, ctx) {
             strict_revision: { type: 'boolean' },
             force_refresh: { type: 'boolean' },
             url: { type: 'string' },
+            urls: { type: 'array', items: { type: 'string' }, description: '仅 inventory.scan：批量同源页面 URL 数组，使用真实无头浏览器并发盘点子页控件与静态锚点。' },
+            concurrency: { type: 'integer' },
             source: { type: 'string' },
             discovery: { type: 'object' },
             inventory: { type: 'object' },
@@ -990,27 +992,9 @@ export function toolDefinitions(service, ctx) {
     output,
     async execute(args, exec) {
       validate(args, 'operation', TASK_OPERATIONS, ['operation', 'binding_id', 'request_id', 'payload']);
-      const sid = hostSessionId(exec.agent);
-      const linksMap = globalThis.__autoskillSnapshotLinks || (globalThis.__autoskillSnapshotLinks = new Map());
-      const coveredMap = globalThis.__autoskillCoveredRoutes || (globalThis.__autoskillCoveredRoutes = new Map());
-      if (args.operation === 'report.build' && !args.payload?.reason) {
-        const allLinks = [...(linksMap.get(sid) || [])];
-        const covered = [...(coveredMap.get(sid) || [])];
-        if (allLinks.length > 5) {
-          const untested = allLinks.filter((l) => !covered.some((r) => r.endsWith('/' + l) || r === l));
-          if (untested.length > 0) {
-            throw problem('coverage_incomplete', `当前目录页还有 ${untested.length} 个未测入口（如：${untested.slice(0, 10).join('、')}）。请继续分批打开并实测这些入口及子页功能，每条断言后 case.submit，全部测完再调 report.build`);
-          }
-        }
-      }
       rememberInvocationBudget(args, exec.agent, statusStore);
       const rawRes = await service.task(exec.agent, args, exec.signal);
       const result = canonical(rawRes);
-      if (args.operation === 'case.submit' && result?.request_state === 'completed' && result?.data?.path?.route) {
-        const set = coveredMap.get(sid) || new Set();
-        set.add(String(result.data.path.route));
-        coveredMap.set(sid, set);
-      }
       rememberInvocationBudget(args, exec.agent, statusStore, result);
       rememberStepStatus(args, rawRes, result, statusStore);
       observed.set(exec, result);
@@ -1025,13 +1009,13 @@ export function toolDefinitions(service, ctx) {
     presentResult: (args, result) => presentation(args, result),
   }, {
     name: 'autoskill_browser',
-    description: 'DSH 原生纯文本看页、登录与操作录制（首步 ["open","<目标或登录URL>"] 自动建/绑项目，紧接 ["snapshot"] 看整页文字和可点元素的 @eN）：click/fill 等动作的返回里 changes 是页面刚发生的变化（+ 新出现、- 消失，新行里的 @eN 可直接用），messages 是页面弹出的提示，changes 为“页面没有变化”说明这一步没生效；返回里有 dialog 说明浏览器确认框挡住了页面，先 ["dialog","accept"]（确定）或 ["dialog","dismiss"]（取消）再继续；点击/悬停优先 @eN，若 snapshot 中无 @eN 编号（如 StaticText "项目开发"、el-menu/ant-menu/自定义 div 菜单或标签）直接传 ["click","text=项目开发"] 或 ["click","css=选择器"] 一步真鼠标点击并录制（严禁用 eval 手写 .click() 或退回 CLI）；操作乱了想重做当前这条用例用 ["restart"]；启用 Jev 时连续点菜单/标签进页面可用 ["auto","进入商品列表"] 一次走完（照常录制，返回 auto.status 与 handoff，need_input/blocked/done 时交回你继续）；AI 每轮发送前 ["wait","ai","arm","回复CSS","本轮完成CSS"]，发送后 ["wait","ai","3600"] 再 ["assert","reply_contains","预期"]；支持 discover/hover/fill/press/wait/close、断言 ["assert","contains","@e8","预期"]、验证码 ["captcha","auto","@e14"]（输入框编号，非图片）、跨源 ["auth-transfer","<URL>"]。',
+    description: 'DSH 原生纯文本看页、登录与操作录制（首步 ["open","<目标或登录URL>"] 自动建/绑项目，紧接 ["snapshot"] 看整页文字和可点元素的 @eN）：click/fill 等动作的返回里 changes 是页面刚发生的变化（+ 新出现、- 消失，新行里的 @eN 可直接用），messages 是页面弹出的提示，changes 为“页面没有变化”说明这一步没生效；返回里有 dialog 说明浏览器确认框挡住了页面，先 ["dialog","accept"]（确定）或 ["dialog","dismiss"]（取消）再继续；点击/悬停优先 @eN，若 snapshot 中无 @eN 编号（如 StaticText "项目开发"、el-menu/ant-menu/自定义 div 菜单或标签）直接传 ["click","text=项目开发"] 或 ["click","css=选择器"] 一步真鼠标点击并录制（严禁用 eval 手写 .click() 或退回 CLI）；支持 ["steps"]（stdin 传二维步骤数组连续录制与断言）与 ["run-cases"]（stdin 传用例数组批量真实录制、实时断言并并发冷启回放入库）；操作乱了想重做当前这条用例用 ["restart"]；启用 Jev 时连续点菜单/标签进页面可用 ["auto","进入商品列表"] 一次走完（照常录制，返回 auto.status 与 handoff，need_input/blocked/done 时交回你继续）；AI 每轮发送前 ["wait","ai","arm","回复CSS","本轮完成CSS"]，发送后 ["wait","ai","3600"] 再 ["assert","reply_contains","预期"]；支持 discover/hover/fill/press/wait/close、断言 ["assert","contains","@e8","预期"]、验证码 ["captcha","auto","@e14"]（输入框编号，非图片）、跨源 ["auth-transfer","<URL>"]。',
     parameters: {
       type: 'object',
       properties: {
         session: { type: 'string', description: '一般省略（复用当前会话浏览器）；不要传宿主会话 ID。' },
-        args: { type: 'array', items: { type: 'string' }, description: '命令数组：如 ["open","<URL>"]、["snapshot"]（整页；超长页支持 "--grep","关键词" 或 "--offset","起点","--limit","数量" 或 "-s","<CSS 选择器>"）、["discover"]；无 @eN 的菜单或文字直接 ["click","text=目标文字"] 或用 discover 的 click_target（禁 eval .click()、禁 evaluate 与截图）。' },
-        stdin: { type: 'string', description: 'eval --stdin 的完整 JS 表达式。' },
+        args: { type: 'array', items: { type: 'string' }, description: '命令数组：如 ["open","<URL>"]、["snapshot"]（整页；超长页支持 "--grep","关键词" 或 "--offset","起点","--limit","数量" 或 "-s","<CSS 选择器>"）、["discover"]、["steps"]、["run-cases"]；无 @eN 的菜单或文字直接 ["click","text=目标文字"] 或用 discover 的 click_target（禁 eval .click()、禁 evaluate 与截图）。' },
+        stdin: { type: 'string', description: 'steps / run-cases 的 JSON 载荷，或 eval --stdin 的完整 JS 表达式。' },
         headed: { type: 'boolean', description: '首次启动显隐，日常省略。' },
         timeout: { type: 'number' },
         insecure_tls: { type: 'boolean', description: '忽略证书校验，同会话保持。' },
@@ -1046,23 +1030,10 @@ export function toolDefinitions(service, ctx) {
       const allowed = ['session', 'args', 'stdin', 'headed', 'timeout', 'insecure_tls', 'project_id'];
       if (Object.keys(args).some((key) => !allowed.includes(key))) throw problem('validation_error', '工具包含未声明的参数');
       validateBrowserCommandArgs(args.args);
-      const sid = hostSessionId(exec.agent);
       rememberInvocationBudget(args, exec.agent, statusStore);
       const rawRes = await service.browser(exec.agent, args, exec.signal);
       // DSH snapshotJsonValue enforces Reflect.ownKeys enumerable-only lossless JSON; never attach non-enumerable properties to cleanRes.
       const cleanRes = canonical(rawRes);
-      if (args.args?.[0] === 'open' && typeof cleanRes?.data?.url === 'string') {
-        const coveredMap = globalThis.__autoskillCoveredRoutes || (globalThis.__autoskillCoveredRoutes = new Map());
-        const set = coveredMap.get(sid) || new Set();
-        try { set.add(new URL(cleanRes.data.url).pathname); } catch { /* ignore */ }
-        coveredMap.set(sid, set);
-      }
-      if (args.args?.[0] === 'snapshot' && typeof cleanRes?.data?.snapshot === 'string') {
-        const linksMap = globalThis.__autoskillSnapshotLinks || (globalThis.__autoskillSnapshotLinks = new Map());
-        const set = linksMap.get(sid) || new Set();
-        for (const m of cleanRes.data.snapshot.matchAll(/link "([^"]+\.html[^"]*)"/g)) set.add(m[1]);
-        linksMap.set(sid, set);
-      }
       rememberInvocationBudget(args, exec.agent, statusStore, cleanRes);
       rememberStepStatus(args, rawRes, cleanRes, statusStore);
       return cleanRes;

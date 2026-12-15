@@ -549,9 +549,30 @@
     }
     return { layer: top ? { title: top.title, selector: top.selector } : null, ...(masked ? { mask: maskOwner() } : {}) };
   }
+  function findInOpenShadows(hostRoot, hostContext, locator, depth) {
+    if (depth > 2) return [];
+    const scope = domScope(hostRoot);
+    const hits = [];
+    for (const candidate of Array.from(hostRoot.querySelectorAll('*'))) {
+      if (!candidate.shadowRoot) continue;
+      const hostDesc = scope.describe(candidate);
+      if (!hostDesc?.locators?.length) continue;
+      const nextContext = [...hostContext, { kind: 'shadow', locators: hostDesc.locators }];
+      const innerScope = domScope(candidate.shadowRoot);
+      const direct = innerScope.find(locator);
+      for (const matchedEl of direct) {
+        const desc = innerScope.describe(matchedEl);
+        if (desc?.locators?.length) hits.push({ el: matchedEl, scope: innerScope, item: { ...desc, context: nextContext } });
+      }
+      if (depth < 2) {
+        hits.push(...findInOpenShadows(candidate.shadowRoot, nextContext, locator, depth + 1));
+      }
+    }
+    return hits;
+  }
   function target(spec) {
     const matches = spec.locator ? find(spec.locator) : [];
-    if (spec.only && matches.length !== 1) return null;
+    if (spec.only && matches.length > 1) return null;
     let pick = matches[spec.locator?.nth || 0];
     // Recording a bare selector that matches twice: take the one a user could actually click, not the first in the DOM.
     if (spec.preferTop && spec.locator && spec.locator.nth == null && matches.length > 1) {
@@ -560,14 +581,29 @@
     }
     const el = spec.ref ? fromRef(spec.ref) : spec.locator ? pick : root.activeElement;
     const item = el && el !== root.body ? describe(el) : null;
-    // document.elementFromPoint retargets an open shadow descendant to its host.
-    if (el?.shadowRoot && spec.ref?.role && spec.ref.name && role(el) !== spec.ref.role) {
+    // document.elementFromPoint retargets an open shadow descendant to its host (up to 2 open shadow layers).
+    if (el?.shadowRoot && spec.ref?.role && role(el) !== spec.ref.role) {
+      const locator = { by: 'role', role: spec.ref.role, ...(spec.ref.name ? { name: spec.ref.name } : {}) };
+      if (!item?.locators?.length) return null;
       const inner = domScope(el.shadowRoot);
-      const locator = { by: 'role', role: spec.ref.role, name: spec.ref.name };
+      const outerCtx = [{ kind: 'shadow', locators: item.locators }];
       const child = inner.target({ locator, only: true });
-      if (!child || !item?.locators.length) return null;
-      return { ...child, context: [{ kind: 'shadow', locators: item.locators }] };
+      if (child) return { ...child, context: [...outerCtx, ...(child.context || [])] };
+      const nestedHits = findInOpenShadows(el.shadowRoot, outerCtx, locator, 2);
+      if (nestedHits.length === 1) return nestedHits[0].item;
+      return null;
     }
+    if (!item && root.nodeType === 9) {
+      const shadowLocator = spec.locator
+        || (spec.ref?.role ? { by: 'role', role: spec.ref.role, ...(spec.ref.name ? { name: spec.ref.name } : {}) } : null);
+      if (shadowLocator && shadowLocator.by !== 'xpath') {
+        const shadowHits = findInOpenShadows(root, [], shadowLocator, 1);
+        if (spec.only && shadowHits.length !== 1) return null;
+        const chosen = shadowHits[spec.locator?.nth || 0];
+        if (chosen) return chosen.item;
+      }
+    }
+    if (spec.only && matches.length !== 1 && !spec.ref) return null;
     if (item?.locators[0]?.unique && spec.locator?.by === 'role' && spec.locator.nth == null && matches.length > 1) {
       throw new Error('业务目标不唯一：多个控件使用相同角色和名称，请用快照编号或唯一标识指定控件。');
     }

@@ -304,6 +304,53 @@ export class PlaywrightAction {
   }
 }
 
+const MAX_WARM_BROWSERS = 6;
+const WARM_BROWSER_IDLE_MS = 45_000;
+let warmPoolEnabled = process.env.AUTOSKILL_WARM_BROWSER_POOL === '1';
+const warmHeadlessSlots = [];
+let warmReapTimer = null;
+
+function scheduleWarmPoolReap() {
+  if (warmReapTimer) {
+    clearTimeout(warmReapTimer);
+    warmReapTimer = null;
+  }
+  if (!warmHeadlessSlots.some((s) => !s.busy)) return;
+  warmReapTimer = setTimeout(() => {
+    warmReapTimer = null;
+    const cutoff = Date.now() - WARM_BROWSER_IDLE_MS;
+    for (let i = warmHeadlessSlots.length - 1; i >= 0; i -= 1) {
+      const slot = warmHeadlessSlots[i];
+      if (!slot.busy && (slot.lastUsed <= cutoff || !slot.browser?.isConnected?.())) {
+        warmHeadlessSlots.splice(i, 1);
+        slot.browser?.close?.().catch(() => { /* ignore */ });
+        browserTemp.release(slot.tempFolder);
+      }
+    }
+    if (warmHeadlessSlots.some((s) => !s.busy)) scheduleWarmPoolReap();
+  }, 15_000);
+  warmReapTimer.unref?.();
+}
+
+export function setWarmBrowserPoolEnabled(enabled) {
+  warmPoolEnabled = Boolean(enabled);
+}
+
+export async function closeWarmBrowserPool() {
+  if (warmReapTimer) {
+    clearTimeout(warmReapTimer);
+    warmReapTimer = null;
+  }
+  const draining = warmHeadlessSlots.splice(0, warmHeadlessSlots.length);
+  await Promise.all(
+    draining.map(async (slot) => {
+      slot.busy = true;
+      await slot.browser?.close?.().catch(() => { /* ignore */ });
+      browserTemp.release(slot.tempFolder);
+    }),
+  );
+}
+
 export class PlaywrightDriver {
   static name = 'playwright';
 
@@ -320,6 +367,7 @@ export class PlaywrightDriver {
     this.tabs = null;
     this.blocked = [];
     this._tempFolder = null;
+    this._pooledSlot = null;
     this._frameStack = [];
     this._frameWatches = new WeakMap();
     this._skipAutoFollowTab = false;
@@ -327,6 +375,10 @@ export class PlaywrightDriver {
     this._networkEntries = [];
     this._inFlightRequests = new Set();
     this._trackedPages = new WeakSet();
+  }
+
+  get isPooledBrowser() {
+    return Boolean(this._pooledSlot);
   }
 
   static async create(config, headless = null) {
@@ -439,7 +491,28 @@ export class PlaywrightDriver {
     if (!(chosen || ours)) {
       throw new Error(missingChromeMessage());
     }
-    options.executablePath = chosen || ours;
+    const exePath = chosen || ours;
+    options.executablePath = exePath;
+
+    const canUsePool = warmPoolEnabled && this.headless && Boolean(exePath);
+    if (canUsePool) {
+      for (let i = warmHeadlessSlots.length - 1; i >= 0; i -= 1) {
+        const slot = warmHeadlessSlots[i];
+        if (!slot.browser?.isConnected?.()) {
+          warmHeadlessSlots.splice(i, 1);
+          browserTemp.release(slot.tempFolder);
+          continue;
+        }
+        if (!slot.busy && slot.executablePath === exePath) {
+          slot.busy = true;
+          slot.lastUsed = Date.now();
+          this.browser = slot.browser;
+          this._pooledSlot = slot;
+          return;
+        }
+      }
+    }
+
     const environment = { ...process.env };
     this._tempFolder = browserTemp.prepare(environment);
     if (this._tempFolder) options.env = environment;
@@ -449,6 +522,18 @@ export class PlaywrightDriver {
       } catch (err) {
         if (!ours || ours === options.executablePath) throw err;
         this.browser = await chromium.launch({ ...options, executablePath: ours });
+      }
+      if (canUsePool && warmHeadlessSlots.length < MAX_WARM_BROWSERS) {
+        const slot = {
+          browser: this.browser,
+          tempFolder: this._tempFolder,
+          executablePath: exePath,
+          busy: true,
+          lastUsed: Date.now(),
+        };
+        this._tempFolder = null;
+        this._pooledSlot = slot;
+        warmHeadlessSlots.push(slot);
       }
     } catch (err) {
       browserTemp.release(this._tempFolder);
@@ -567,9 +652,29 @@ export class PlaywrightDriver {
   }
 
   async close() {
+    const slot = this._pooledSlot;
+    this._pooledSlot = null;
     try {
-      if (this.context) await this.context.close();
-      if (this.browser) await this.browser.close();
+      if (this.context) {
+        await this.context.close().catch(() => { /* ignore closed context */ });
+        this.context = null;
+      }
+      this.page = null;
+      if (slot) {
+        this.browser = null;
+        if (slot.browser?.isConnected?.()) {
+          slot.busy = false;
+          slot.lastUsed = Date.now();
+          scheduleWarmPoolReap();
+        } else {
+          const idx = warmHeadlessSlots.indexOf(slot);
+          if (idx >= 0) warmHeadlessSlots.splice(idx, 1);
+          browserTemp.release(slot.tempFolder);
+        }
+      } else if (this.browser) {
+        await this.browser.close();
+        this.browser = null;
+      }
     } finally {
       browserTemp.release(this._tempFolder);
       this._tempFolder = null;

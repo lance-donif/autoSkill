@@ -23,6 +23,7 @@ import { elapsedMs, info as logInfo } from './runtime-log.mjs';
 import * as taskContext from './task-context.mjs';
 import * as testScope from './test-scope.mjs';
 import {
+  assertEffectiveUiCase,
   assertNoExploratoryPackaging,
   buildFormalDesignBinding,
   getDesignPlan,
@@ -57,12 +58,16 @@ const ASSERTION_TYPE_ALIASES = {
   not_visible: 'hidden',
 };
 
-function inspectUiCases(projectId, builtCases, { root = workspace() } = {}) {
+function inspectUiCases(projectId, builtCases, { rawItemsByCaseId = null, root = workspace() } = {}) {
   const observed = loadObservedTestIds(projectId, { root });
   const known = new Set(observed.all);
   const warnings = [];
   for (const c of builtCases) {
     if (c.kind !== 'ui' || !c.extensions?.automation) continue;
+    assertEffectiveUiCase(projectId, c, {
+      rawItem: rawItemsByCaseId?.get(c.id) ?? null,
+      root,
+    });
     const auto = c.extensions.automation;
     for (const step of [...(auto.actions || []), ...(auto.assertions || [])]) {
       const locs = Array.isArray(step?.locators) ? step.locators : [];
@@ -1624,6 +1629,7 @@ async function submitKernel(projectId, items, {
   const [reservedIds, seenCaseIds, batchActiveIds] = [new Set(), new Set(), new Set()];
   const candidateAuth = { ...projects.auth(projectId, root) };
   const [builtCases, entries, planFolders] = [[], [], []];
+  const rawItemsByCaseId = new Map();
 
   for (const [item, title, kind, itemPlan, itemUpdate, itemUpdateExp] of parsedItems) {
     if (itemPlan) await ensureLoadedPlan();
@@ -1635,6 +1641,7 @@ async function submitKernel(projectId, items, {
     if (seenCaseIds.has(c.id)) throw new Error(`批量提交中包含重复的目标用例编号：${c.id}`);
     seenCaseIds.add(c.id);
     batchActiveIds.add(c.id);
+    rawItemsByCaseId.set(c.id, item);
     if (item.as_login) candidateAuth[kind === 'ui' ? 'ui_case' : 'api_case'] = c.id;
     const explicitDesignCase = Boolean(
       itemPlan || item.case_id || item.design_id || item.design_binding?.case_id || item.design_binding?.design_id,
@@ -1651,7 +1658,7 @@ async function submitKernel(projectId, items, {
     });
   }
 
-  const preflightWarnings = inspectUiCases(projectId, builtCases, { root });
+  const preflightWarnings = inspectUiCases(projectId, builtCases, { rawItemsByCaseId, root });
   let task;
   let racedExistingTask = null;
   withProjectLock(projectId, () => {
@@ -1787,6 +1794,21 @@ export function replayRow(runIds, caseId, { root = workspace() } = {}) {
   return null;
 }
 
+async function runPreparedCandidatesInProcess(runIds, { runner = null, root = workspace() } = {}) {
+  const runnerMod = runner ?? await import('./runner.mjs');
+  if (typeof runnerMod.execute !== 'function') return;
+  const prevHeaded = process.env.AUTOSKILL_HEADED;
+  process.env.AUTOSKILL_HEADED = '0';
+  try {
+    for (const rid of runIds) {
+      await withWorkspace(root, () => runnerMod.execute(rid)).catch(ignoreHeldRun);
+    }
+  } finally {
+    if (prevHeaded === undefined) delete process.env.AUTOSKILL_HEADED;
+    else process.env.AUTOSKILL_HEADED = prevHeaded;
+  }
+}
+
 export async function verifyPending(projectId, {
   caseIds = null,
   engine = 'playwright', headed = null, waitSeconds = 300, allowInProcessFallback = true,
@@ -1810,11 +1832,21 @@ export async function verifyPending(projectId, {
       };
     }
   }
+  const directInProcess = Boolean(
+    !queued
+    && !headed
+    && allowInProcessFallback
+    && !runner
+    && !jobs
+    && waitSeconds !== null
+    && waitSeconds !== undefined
+    && Number(waitSeconds) > 0,
+  );
   queued ??= await candidatePublication.queue(merged.id, {
     caseIds: retryIds,
     engine,
     headed: headed === null ? false : headed,
-    start: true,
+    start: !directInProcess,
     trigger: 'candidate',
     runner,
     jobs,
@@ -1823,6 +1855,9 @@ export async function verifyPending(projectId, {
   });
   let [pub, runsOut, diagnostics, timedOut] = [queued.publication ?? {}, null, [], false];
   if (waitSeconds !== null && waitSeconds !== undefined && Number(waitSeconds) > 0 && queued.run_ids?.length) {
+    if (directInProcess) {
+      await runPreparedCandidatesInProcess(queued.run_ids, { runner, root });
+    }
     const awaited = await awaitCandidateRuns(queued.run_ids, waitSeconds, {
       workerStatus: queued.worker_status ?? 'running', allowInProcessFallback, runner, cliMod, root,
     });

@@ -103,7 +103,7 @@ describe('Repository conventions & Tear layered architecture', () => {
       change('SKILL.md', '"url_contains","/done"', '"url_contains"');
       change('SKILL.md', '分页去重', '分页');
       change('SKILL.md', '代表值', '值');
-      change('SKILL.md', '1. 重开详情', '1. css=#d');
+      change('SKILL.md', '1. 查初态', '1. css=#d');
       change('references/troubleshooting.md', '先验暂存', '直接重试');
       change('SKILL.md', '只验正文不算', '正文即可');
       change('SKILL.md', '勿重复翻页', '重复翻页');

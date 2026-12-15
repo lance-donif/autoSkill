@@ -142,6 +142,27 @@ async function runWithDomNavigationFallback(page, actionFn) {
   }
 }
 
+export function parseAriaSnapshotRefs(tree, { interactive = false } = {}) {
+  const refs = {};
+  const fallbackRefs = {};
+  const lines = [];
+  for (const line of String(tree || '').split('\n')) {
+    const match = line.match(/^\s*- '?([\w-]+)(?: "((?:\\.|[^"\\])*)")?.*?\[ref=((?:f\d+)?e\d+)\]/);
+    if (match) fallbackRefs[match[3]] = { role: match[1], name: (match[2] || '').replaceAll('\\"', '"') };
+    if (
+      interactive
+      && !(/- '?(button|link|textbox|searchbox|combobox|checkbox|radio|menuitem\w*|option|tab|switch|slider|spinbutton|treeitem|listbox|iframe)\b|\[cursor=pointer\]/.test(line))
+    ) {
+      continue;
+    }
+    if (match) refs[match[3]] = fallbackRefs[match[3]];
+    lines.push(line);
+  }
+  const fullText = lines.length ? lines.join('\n') : String(tree || '');
+  const effectiveRefs = lines.length ? refs : fallbackRefs;
+  return { fullText, refs: effectiveRefs };
+}
+
 async function snapshot(state, args) {
   const rawSelector = option(args, '-s', '--selector');
   const depth = option(args, '-d', '--depth');
@@ -152,20 +173,21 @@ async function snapshot(state, args) {
   // Chromium can commit navigation while a blocking script still holds the parser in <head>,
   // and standalone SVG/XML documents have a non-HTML :root element without <body>/<frameset>.
   const target = await resolveSnapshotTarget(state.page, rawSelector);
-  const tree = await target.ariaSnapshot({ mode: 'ai', depth: depth ? Number(depth) : undefined });
-  const interactive = args.includes('-i') || args.includes('--interactive');
-  const refs = {};
-  const fallbackRefs = {};
-  const lines = [];
-  for (const line of tree.split('\n')) {
-    const match = line.match(/^\s*- ([\w-]+)(?: "((?:\\.|[^"\\])*)")?.*?\[ref=((?:f\d+)?e\d+)\]/);
-    if (match) fallbackRefs[match[3]] = { role: match[1], name: (match[2] || '').replaceAll('\\"', '"') };
-    if (interactive && !(/- (button|link|textbox|searchbox|combobox|checkbox|radio|menuitem\w*|option|tab|switch|slider|spinbutton|treeitem|listbox|iframe)\b|\[cursor=pointer\]/.test(line))) continue;
-    if (match) refs[match[3]] = fallbackRefs[match[3]];
-    lines.push(line);
+  let tree = await target.ariaSnapshot({ mode: 'ai', depth: depth ? Number(depth) : undefined });
+  if (!rawSelector && !tree.trim()) {
+    const hasAsyncWork = await state.page
+      .evaluate(() => document.readyState !== 'complete' || document.querySelectorAll('script').length > 0)
+      .catch(() => false);
+    if (hasAsyncWork) {
+      const deadline = Date.now() + 1500;
+      while (!tree.trim() && Date.now() < deadline) {
+        await state.page.waitForTimeout(100);
+        tree = await target.ariaSnapshot({ mode: 'ai', depth: depth ? Number(depth) : undefined });
+      }
+    }
   }
-  const fullText = lines.length ? lines.join('\n') : tree;
-  const effectiveRefs = lines.length ? refs : fallbackRefs;
+  const interactive = args.includes('-i') || args.includes('--interactive');
+  const { fullText, refs: effectiveRefs } = parseAriaSnapshotRefs(tree, { interactive });
   const hasFilter = grep !== undefined || offsetOpt !== undefined || limitOpt !== undefined;
   if (hasFilter) {
     const filtered = filterSnapshotLines(fullText, {

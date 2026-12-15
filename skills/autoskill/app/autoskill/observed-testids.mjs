@@ -35,6 +35,23 @@ export const COLLECT_TESTIDS_JS = `JSON.stringify((() => {
   const nameOf = (el) => norm(el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.textContent || el.getAttribute('title'));
   const navNames = new Set();
   const mainNames = new Set();
+  const sameOriginLinks = [];
+  const seenLinks = new Set();
+  const origin = location.origin;
+  for (const el of document.querySelectorAll('a[href], area[href], iframe[src], frame[src]')) {
+    const raw = el.getAttribute('href') || el.getAttribute('src') || '';
+    if (!raw) continue;
+    try {
+      const u = new URL(raw, location.href);
+      if (u.origin === origin && /^https?:$/i.test(u.protocol)) {
+        const full = u.origin + u.pathname + u.search;
+        if (!seenLinks.has(full)) {
+          seenLinks.add(full);
+          sameOriginLinks.push(full);
+        }
+      }
+    } catch { /* ignore invalid URL */ }
+  }
   for (const el of document.querySelectorAll(ctrlSel)) {
     if (el.getClientRects().length === 0) continue;
     const nm = nameOf(el);
@@ -44,7 +61,7 @@ export const COLLECT_TESTIDS_JS = `JSON.stringify((() => {
     else mainNames.add(nm);
   }
   const global_nav_names = [...navNames].filter((nm) => !mainNames.has(nm));
-  return { testids, global_nav_names };
+  return { testids, global_nav_names, same_origin_links: sameOriginLinks };
 })())`;
 
 export function parseObservedEvalResult(raw) {
@@ -53,15 +70,16 @@ export function parseObservedEvalResult(raw) {
     try { parsed = JSON.parse(raw); } catch { parsed = null; }
   }
   if (Array.isArray(parsed)) {
-    return { testids: parsed, globalNavNames: new Set() };
+    return { testids: parsed, globalNavNames: new Set(), sameOriginLinks: [] };
   }
   if (parsed && typeof parsed === 'object') {
     return {
       testids: Array.isArray(parsed.testids) ? parsed.testids : [],
       globalNavNames: new Set(Array.isArray(parsed.global_nav_names) ? parsed.global_nav_names : []),
+      sameOriginLinks: Array.isArray(parsed.same_origin_links) ? parsed.same_origin_links : [],
     };
   }
-  return { testids: [], globalNavNames: new Set() };
+  return { testids: [], globalNavNames: new Set(), sameOriginLinks: [] };
 }
 
 export function tagGlobalNavRefs(refs, globalNavNames) {

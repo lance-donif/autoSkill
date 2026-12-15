@@ -39,6 +39,8 @@ export const ALLOWED_BROWSER_COMMANDS = Object.freeze([
   'draft',
   'restart',
   'auto',
+  'steps',
+  'run-cases',
   'close',
 ]);
 
@@ -210,6 +212,42 @@ function validatePressOrDragArgs(op, args) {
   }
 }
 
+function validateTargetedBrowserOpArgs(op, args) {
+  if (FIXED_TWO_ARG_BROWSER_OPS.has(op)) {
+    if (args.length < 2) throw problem('validation_error', `${op} 命令需要目标选择器或 @编号`);
+    assertNonEmptyTarget(op, args[1]);
+    if (args.length > 2) {
+      throw problem(
+        'validation_error',
+        `${op} 命令不支持额外参数（收到 ${JSON.stringify(args.slice(2))}），超时请通过顶层 timeout 字段设置`,
+      );
+    }
+    return true;
+  }
+  if (FIXED_THREE_ARG_BROWSER_OPS.has(op)) {
+    if (args.length < 3) throw problem('validation_error', `${op} 命令需要目标与输入内容`);
+    assertNonEmptyTarget(op, args[1]);
+    if (args.length > 3) {
+      throw problem(
+        'validation_error',
+        `${op} 命令不支持额外参数（收到 ${JSON.stringify(args.slice(3))}），超时请通过顶层 timeout 字段设置`,
+      );
+    }
+    return true;
+  }
+  if (MULTI_ARG_TARGETED_BROWSER_OPS.has(op)) {
+    if (args.length < 3) {
+      throw problem(
+        'validation_error',
+        op === 'upload' ? 'upload 命令需要目标与文件路径' : 'select 命令需要目标与选项值',
+      );
+    }
+    assertNonEmptyTarget(op, args[1]);
+    return true;
+  }
+  return false;
+}
+
 export function validateBrowserCommandArgs(rawArgs) {
   if (!Array.isArray(rawArgs) || !rawArgs.length || !rawArgs.every((item) => typeof item === 'string')) {
     throw problem('validation_error', 'args 需要是非空字符串数组');
@@ -225,44 +263,17 @@ export function validateBrowserCommandArgs(rawArgs) {
   if (!ALLOWED_BROWSER_COMMAND_SET.has(op)) {
     throw problem('validation_error', `不支持的浏览器命令：${op}`);
   }
-  if (FIXED_TWO_ARG_BROWSER_OPS.has(op)) {
-    if (args.length < 2) throw problem('validation_error', `${op} 命令需要目标选择器或 @编号`);
-    assertNonEmptyTarget(op, args[1]);
-    if (args.length > 2) {
-      throw problem(
-        'validation_error',
-        `${op} 命令不支持额外参数（收到 ${JSON.stringify(args.slice(2))}），超时请通过顶层 timeout 字段设置`,
-      );
-    }
-    return;
-  }
+  if (validateTargetedBrowserOpArgs(op, args)) return;
   if (op === 'check') {
     validateCheckBrowserArgs(args);
     return;
   }
-  if (FIXED_THREE_ARG_BROWSER_OPS.has(op)) {
-    if (args.length < 3) throw problem('validation_error', `${op} 命令需要目标与输入内容`);
-    assertNonEmptyTarget(op, args[1]);
-    if (args.length > 3) {
-      throw problem(
-        'validation_error',
-        `${op} 命令不支持额外参数（收到 ${JSON.stringify(args.slice(3))}），超时请通过顶层 timeout 字段设置`,
-      );
-    }
-    return;
-  }
-  if (MULTI_ARG_TARGETED_BROWSER_OPS.has(op)) {
-    if (args.length < 3) {
-      throw problem(
-        'validation_error',
-        op === 'upload' ? 'upload 命令需要目标与文件路径' : 'select 命令需要目标与选项值',
-      );
-    }
-    assertNonEmptyTarget(op, args[1]);
-    return;
-  }
   if (op === 'press' || op === 'drag') {
     validatePressOrDragArgs(op, args);
+    return;
+  }
+  if ((op === 'steps' || op === 'run-cases') && args.length > 2) {
+    throw problem('validation_error', `${op} 命令请通过顶层 stdin 传入 JSON 数组（args 仅需 ["${op}"]）`);
   }
 }
 

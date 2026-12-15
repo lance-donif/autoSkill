@@ -735,10 +735,14 @@ function tagStepMode(step, stepMode) {
 export function planOpenMetadata(session, caseId, { projectId, taskSessionId, hostSessionId = '', root = workspace() }) {
   const current = readDraft(session, { root });
   if (current.steps.length) {
+    const hasPassedAssert = current.steps.some(
+      (step) => isRecord(step) && Object.hasOwn(step, 'assertion') && step?.recording_result?.passed !== false,
+    );
     const hasFormalWork = Boolean(
       current.design_id
       || current.write_ops > 0
-      || current.steps.some((step) => isRecord(step) && (step.mode === EXECUTION_MODES.EXECUTE || Object.hasOwn(step, 'assertion'))),
+      || hasPassedAssert
+      || current.steps.some((step) => isRecord(step) && step.mode === EXECUTION_MODES.EXECUTE && !Object.hasOwn(step, 'assertion')),
     );
     if (hasFormalWork) {
       throw new Error('已有未提交草稿，请先提交或 restart，再绑定用例。');
@@ -987,6 +991,25 @@ export function recordRawStep(session, args, {
     if (op === 'open' || op === 'navigate' || op === 'goto') {
       const url = String(args[1] || '').trim();
       if (url) {
+        const prevRoute = urlOriginPath(current.start_url || current.last_url);
+        const nextRoute = urlOriginPath(url);
+        const crossRoute = Boolean(prevRoute && nextRoute && prevRoute !== nextRoute);
+        const boundCase = Boolean(current.design_id || meta.designId || meta.design_id);
+        if (current.steps.length > 0 && crossRoute && !boundCase) {
+          const hasPassedAssert = current.steps.some(
+            (step) => isRecord(step) && Object.hasOwn(step, 'assertion') && step?.recording_result?.passed !== false,
+          );
+          const hasLoginStep = current.steps.some((step) => isRecord(step) && step.mode === 'login');
+          if (!hasLoginStep && hasPassedAssert) {
+            throw new RecordError(
+              `当前会话在 ${prevRoute} 已有通过的断言草稿尚未提交；请先调用 case.submit 保存当前用例、传 ["open","${url}","--plan","<新case_id>"] 开启新用例，或执行 ["restart"] 清空草稿后再跨页打开。`,
+              { code: 'unsaved_steps' },
+            );
+          }
+          if (!hasLoginStep && current.write_ops === 0) {
+            current.steps = [];
+          }
+        }
         // Nothing recorded yet: the opened page is where this case starts, not a goto step after the old start.
         if (!current.start_url || current.steps.length === 0) {
           current.start_url = url;

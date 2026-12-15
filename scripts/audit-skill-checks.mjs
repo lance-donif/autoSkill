@@ -349,6 +349,23 @@ function buildOptimizationChecks(corpus) {
       && MODEL_TASK_OPERATIONS.includes('knowledge.upsert')
       && skill.includes('resource:"knowledge"')
       && skill.includes('operation:"knowledge.upsert"')],
+    ['multi_step_effective_testing', () => {
+      const bizSubmit = [...skill.matchAll(/case\.submit[\s\S]*?payload:\{([^\n]+)\}/g)]
+        .find(([, p]) => !p.includes('as_login:true'))?.[1] || '';
+      const stepsMatch = /steps:(\[[^\]]+\])/.exec(bizSubmit);
+      const parsedSteps = stepsMatch ? JSON.parse(stepsMatch[1]) : [];
+      return parsedSteps.length >= 3
+        && /多步|闭环/.test(skill)
+        && /(?:初始|前态)[\s\S]{0,60}(?:提交|触发)[\s\S]{0,60}后态/.test(skill)
+        && /(?:静态标题|按钮文本|零交互)/.test(skill);
+    }],
+    ['dsh_batch_inventory_and_execution', () => /inventory\.scan[^\n]*urls/.test(skill)
+      && /next_unscanned_urls/.test(skill)
+      && /"run-cases"/.test(skill)
+      && /"steps"/.test(skill)
+      && !skill.includes('networkidle')],
+    ['no_mid_task_pause_or_url_guessing', () => /(?:禁|勿)[^\n]*猜[^\n]*(?:URL|路径|网址)/i.test(skill)
+      && /(?:禁|勿)[^\n]*(?:中途暂停|询问继续)/.test(skill)],
   ];
 }
 
@@ -425,6 +442,14 @@ function buildHoldoutChecks(root, corpus) {
       && /(?:跨页|DOM)[^\n]*@eN/.test(recording)
       && findLongLines(recording, 210).length === 0],
     ['holdout_coverage_gaps_paginated_query', () => /coverage\.gaps[^\n]*feature_ids[^\n]*priority[^\n]*cursor/.test(skill)],
+    ['holdout_multi_step_no_networkidle_or_target_leak', () => {
+      const all = SKILL_FILES.map((rel) => corpus.docs[rel]).join('\n');
+      const bizSubmit = [...skill.matchAll(/case\.submit[\s\S]*?payload:\{([^\n]+)\}/g)]
+        .find(([, p]) => !p.includes('as_login:true'))?.[1] || '';
+      const stepsMatch = /steps:(\[[^\]]+\])/.exec(bizSubmit);
+      const parsedSteps = stepsMatch ? JSON.parse(stepsMatch[1]) : [];
+      return !skill.includes('networkidle') && !/selenium|8799/i.test(all) && parsedSteps.length >= 3;
+    }],
   ];
 }
 

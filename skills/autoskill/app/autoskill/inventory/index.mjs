@@ -61,3 +61,10 @@ export {
   getStateGraph,
   recordTransition,
 } from './state-graph.mjs';
+export {
+  closeScannerBrowser,
+  getPageInventoryProfile,
+  getProjectEntryLedger,
+  recordDiscoveredEntries,
+  scanUrlsInBrowser,
+} from './batch-scanner.mjs';

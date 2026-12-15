@@ -928,16 +928,42 @@ export function handleCoverageGaps(projectId, request, body = null) {
   return paginateCoverageGaps(cov, { request, body });
 }
 
-export function handleInventoryScan(projectId, body) {
+export async function handleInventoryScan(projectId, body) {
   projects.get(projectId);
+  if (Array.isArray(body?.urls) && body.urls.length > 0) {
+    const batchOut = await inventoryMod.scanUrlsInBrowser(projectId, body.urls, {
+      concurrency: body.concurrency,
+      module: body.module ?? '',
+      source: body.source ?? 'dom',
+    });
+    const inventory = inventoryMod.getInventory(projectId, { includeTransitions: true });
+    knowledgeSync.syncInventoryKnowledge(projectId, body, inventory);
+    return {
+      project_id: projectId,
+      scanned_count: batchOut.scanned_count,
+      scanned: batchOut.scanned,
+      ...(batchOut.errors.length ? { errors: batchOut.errors } : {}),
+      entry_ledger: batchOut.entry_ledger,
+      summary: {
+        pages: inventory.pages.length,
+        features: inventory.features.length,
+        controls: inventory.controls.length,
+        transitions: (inventory.transitions ?? []).length,
+      },
+    };
+  }
   const payload =
     body?.discovery && typeof body.discovery === 'object' ? body.discovery : (body ?? {});
+  const targetUrl = body?.url ?? payload?.url ?? '';
   const ingested = inventoryMod.ingestDiscovery(projectId, payload, {
-    url: body?.url ?? payload?.url ?? '',
+    url: targetUrl,
     title: body?.title ?? payload?.title ?? '',
     module: body?.module ?? payload?.module ?? '',
     source: body?.source ?? 'dom',
   });
+  if (targetUrl) {
+    inventoryMod.recordDiscoveredEntries(projectId, [], { scannedUrls: [targetUrl] });
+  }
   const inventory = inventoryMod.getInventory(projectId, { includeTransitions: true });
   knowledgeSync.syncInventoryKnowledge(projectId, body, inventory);
   return {
@@ -1019,7 +1045,9 @@ function supplementMissingObligationScenarios(baseScenarios, targetInventory, ou
       partition_key: partitionKey,
       title,
       input: optVal ? { option: optVal } : { action: obl.scenario_type },
-      expected: `${title} 符合业务预期`,
+      expected: isReject
+        ? `拦截或拒绝 ${obl.feature_name || obl.feature_id} 的无效/越界输入并保持页面约束一致`
+        : `${obl.feature_name || obl.feature_id} 执行 ${obl.scenario_type} 操作后产生可观察的后态结果变化`,
       expect_outcome: isReject ? 'reject' : 'accept',
       priority: isReject ? 'P1' : 'P0',
       deterministic: true,
@@ -1029,10 +1057,176 @@ function supplementMissingObligationScenarios(baseScenarios, targetInventory, ou
   return list;
 }
 
-export function handleDesignGenerate(projectId, body, session) {
+function buildScenarioContextLookup(targetInv) {
+  const byFeature = new Map();
+  const pageById = new Map();
+  if (!isRecord(targetInv)) return { byFeature, pageById };
+  for (const page of Array.isArray(targetInv.pages) ? targetInv.pages : []) {
+    if (isRecord(page) && page.page_id) pageById.set(page.page_id, page);
+  }
+  for (const ctrl of Array.isArray(targetInv.controls) ? targetInv.controls : []) {
+    if (!isRecord(ctrl) || !ctrl.feature_id) continue;
+    const normFid = designEngine.normalizeFeatureId(ctrl.feature_id);
+    const page = pageById.get(ctrl.page_id) || null;
+    if (!byFeature.has(normFid)) byFeature.set(normFid, { ctrl, page });
+  }
+  for (const feat of Array.isArray(targetInv.features) ? targetInv.features : []) {
+    if (!isRecord(feat) || !feat.feature_id) continue;
+    const normFid = designEngine.normalizeFeatureId(feat.feature_id);
+    if (!byFeature.has(normFid)) {
+      byFeature.set(normFid, { ctrl: null, feat, page: pageById.get(feat.page_id) || null });
+    }
+  }
+  return { byFeature, pageById };
+}
+
+function synthesizeMultiStepProse(sc, ctxEntry) {
+  const fid = String(sc?.feature_id || '目标功能').trim();
+  const title = String(sc?.title || sc?.name || fid).trim();
+  const ctrl = ctxEntry?.ctrl;
+  const page = ctxEntry?.page;
+  const pageName = String(page?.title || page?.route_pattern || '目标页面').trim();
+  const ctrlLabel = String(ctrl?.label || ctrl?.name || sc?.feature_name || fid).trim();
+  const profile = page?.metadata?.interaction_profile || '';
+  const pKey = String(sc?.partition_key || '').toLowerCase();
+  const isReject = sc?.expect_outcome === 'reject';
+
+  if (profile === 'static_or_blank' || ctrl?.control_kind === 'display') {
+    const anchors = page?.metadata?.display_anchors || {};
+    if (anchors.empty_document) {
+      return {
+        steps: [
+          `1. 打开 ${pageName} 并等待主文档加载完成`,
+          '2. 检查页面根节点与正文容器的渲染状态',
+        ],
+        expected: [
+          '1. 主文档返回正常响应且无异常报错弹窗',
+          '2. 页面符合预期空文档结构，未出现错误占位或崩溃文本',
+        ],
+      };
+    }
+    const anchorDesc = anchors.table_cells?.[0]?.text
+      ? `表格数据单元格「${anchors.table_cells[0].text}」`
+      : anchors.images_with_alt?.[0]?.alt
+        ? `图片替代文本「${anchors.images_with_alt[0].alt}」`
+        : anchors.headings?.[0]?.text
+          ? `标题「${anchors.headings[0].text}」`
+          : ctrlLabel;
+    return {
+      steps: [
+        `1. 打开 ${pageName} 并等待静态文档与子资源渲染稳态`,
+        `2. 核对页面核心展示区与 ${anchorDesc}`,
+      ],
+      expected: [
+        `1. 页面成功加载并渲染 ${pageName} 主体结构`,
+        `2. 页面准确呈现 ${anchorDesc} 且内容完整可见`,
+      ],
+    };
+  }
+
+  if (pKey.startsWith('toggle_') || ctrl?.control_kind === 'switch' || ['checkbox', 'radio', 'switch'].includes(String(ctrl?.role || '').toLowerCase())) {
+    const turnOn = !pKey.includes('off');
+    return {
+      steps: [
+        `1. 打开 ${pageName} 并检查「${ctrlLabel}」的初始选中状态`,
+        `2. 操作「${ctrlLabel}」切换至${turnOn ? '开启/勾选' : '关闭/取消勾选'}状态并核验即时变化`,
+        `3. 再次验证「${ctrlLabel}」状态保持或关联界面联动反馈`,
+      ],
+      expected: [
+        `1. 「${ctrlLabel}」在页面中可见且可正常交互`,
+        `2. 「${ctrlLabel}」状态准确更新为${turnOn ? '已选中(checked=true)' : '未选中(checked=false)'}`,
+        '3. 关联属性或页面反馈与最新开关状态保持一致',
+      ],
+    };
+  }
+
+  if (pKey.startsWith('valid_option') || ctrl?.control_kind === 'enum' || ['combobox', 'listbox', 'select'].includes(String(ctrl?.role || '').toLowerCase())) {
+    const optVal = sc?.option || (isRecord(sc?.input) ? Object.values(sc.input)[0] : '') || '目标选项';
+    return {
+      steps: [
+        `1. 打开 ${pageName} 并核对下拉/枚举控件「${ctrlLabel}」的默认选中项`,
+        `2. 在「${ctrlLabel}」中选择枚举项「${optVal}」`,
+        `3. 触发确认/提交或核对「${ctrlLabel}」当前选中值及页面联动状态`,
+      ],
+      expected: [
+        `1. 「${ctrlLabel}」展开正常且包含选项「${optVal}」`,
+        `2. 「${ctrlLabel}」当前值准确变更为「${optVal}」`,
+        '3. 选项切换后关联表单值或联动显示区域同步生效',
+      ],
+    };
+  }
+
+  const inputSummary = isRecord(sc?.input)
+    ? Object.entries(sc.input).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join('，')
+    : title;
+  const hasSubmitForm = Array.isArray(page?.metadata?.forms) && page.metadata.forms.some((f) => f.submit_selector);
+  const submitLabel = hasSubmitForm
+    ? (page.metadata.forms.find((f) => f.submit_selector)?.submit_label || '提交按钮')
+    : '';
+
+  if (hasSubmitForm) {
+    return {
+      steps: [
+        `1. 打开 ${pageName} 并核对「${ctrlLabel}」及关联表单控件的初始默认值与可编辑状态`,
+        `2. 在「${ctrlLabel}」输入/设置测试数据（${inputSummary}），并补齐必要的关联前置字段`,
+        `3. 点击「${submitLabel}」触发表单提交或前端校验，核验后态结果`,
+      ],
+      expected: [
+        `1. 表单初始加载正常，「${ctrlLabel}」处于可输入状态`,
+        `2. 「${ctrlLabel}」准确接收输入数据或触发约束校验`,
+        isReject
+          ? '3. 系统拦截无效/越界提交，显示校验提示或保持在原表单未发生错误入库'
+          : '3. 表单成功提交并跳转/更新结果区域，回显参数与提交值一致',
+      ],
+    };
+  }
+
+  return {
+    steps: [
+      `1. 打开 ${pageName} 并确认控件「${ctrlLabel}」初始状态`,
+      `2. 对「${ctrlLabel}」执行目标操作（${inputSummary}）`,
+      `3. 核验操作后「${ctrlLabel}」取值、DOM 状态变化或结果区回显`,
+    ],
+    expected: [
+      `1. 页面加载完成且「${ctrlLabel}」可交互`,
+      '2. 交互动作正常响应且无未捕获脚本异常',
+      isReject
+        ? `3. 系统按约束拦截异常输入（${title}）并给出对应状态反馈`
+        : `3. 页面产生明确的后态变化，结果满足「${sc?.expected || title}」`,
+    ],
+  };
+}
+
+export function handleDesignGenerate(projectId, body, session, hostSessionId = '') {
   projects.get(projectId);
   const inventory = inventoryMod.getInventory(projectId);
   const existingCases = projects.cases(projectId, { activeOnly: true });
+  const hasExplicitDesign =
+    (Array.isArray(body?.features) && body.features.length > 0)
+    || (Array.isArray(body?.scenarios) && body.scenarios.length > 0)
+    || (Array.isArray(body?.cases) && body.cases.length > 0)
+    || (Array.isArray(body?.out_of_scope) && body.out_of_scope.length > 0);
+  if (hasExplicitDesign) {
+    handleDesignAppend(projectId, body, session, hostSessionId);
+    const persisted = testingMod.getDesignPlan(projectId, { taskId: session, session });
+    const validation = designEngine.validateDesign(persisted.scenarios, {
+      inventory,
+      cases: [...existingCases, ...persisted.cases],
+    });
+    const lifecycle = testingMod.getLifecycle(projectId, { taskId: session, session });
+    return {
+      project_id: projectId,
+      task_id: lifecycle.task_id,
+      lifecycle_phase: lifecycle.phase,
+      scenarios: persisted.scenarios,
+      cases: persisted.cases,
+      summary: {
+        total: persisted.scenarios.length,
+        synthesized_cases: persisted.cases.length,
+      },
+      validation,
+    };
+  }
   const sourceInput = body?.inventory ?? body?.controls ?? inventory;
   const generated = designEngine.generateDeterministicScenarios(sourceInput, {
     existingCases,
@@ -1044,7 +1238,7 @@ export function handleDesignGenerate(projectId, body, session) {
   const scenarios = targetInv
     ? supplementMissingObligationScenarios(generated.scenarios ?? [], targetInv, body?.out_of_scope ?? [])
     : (generated.scenarios ?? []);
-  const synthesizedCases = synthesizeCasesFromScenarios(scenarios);
+  const synthesizedCases = synthesizeCasesFromScenarios(scenarios, targetInv ?? inventory);
   const validation = designEngine.validateDesign(scenarios, {
     inventory: targetInv ?? inventory,
     cases: [...existingCases, ...synthesizedCases],
@@ -1085,21 +1279,33 @@ function syncPersistedDesignArtifacts(projectId, session, hostSessionId = '') {
   return persisted;
 }
 
-function synthesizeCasesFromScenarios(scenarios) {
+function synthesizeCasesFromScenarios(scenarios, targetInventory = null) {
+  const { byFeature } = buildScenarioContextLookup(targetInventory);
   return (Array.isArray(scenarios) ? scenarios : []).map((sc, idx) => {
     const num = String(idx + 1).padStart(3, '0');
     const sid = String(sc?.scenario_id ?? sc?.id ?? `S-${num}`).trim();
     const fid = String(sc?.feature_id ?? `F-${num}`).trim();
     const title = String(sc?.title ?? sc?.name ?? sid).trim();
+    const normFid = designEngine.normalizeFeatureId(fid);
+    const ctxEntry = byFeature.get(normFid) || null;
+    const pageModule = String(sc?.module || ctxEntry?.page?.module || '默认模块').trim();
+    const pageRoute = ctxEntry?.page?.sample_url || ctxEntry?.page?.route_pattern || '';
+    const rich = synthesizeMultiStepProse(sc, ctxEntry);
+    const hasCustomSteps = Array.isArray(sc?.steps) && sc.steps.length >= 2;
+    const hasCustomExpected = Array.isArray(sc?.expected) && sc.expected.length >= 1;
     return {
       case_id: `TC-${num}`,
       feature_id: fid,
       scenario_id: sid,
-      module: String(sc?.module || '默认模块').trim(),
+      module: pageModule,
       title,
-      preconditions: String(sc?.preconditions || '已登录并进入目标模块').trim(),
-      steps: Array.isArray(sc?.steps) && sc.steps.length ? sc.steps : [title],
-      expected: sc?.expected ? (Array.isArray(sc.expected) ? sc.expected : [String(sc.expected)]) : [`${title} 符合业务预期`],
+      ...(pageRoute ? { page: pageRoute } : {}),
+      preconditions: String(
+        sc?.preconditions
+        || (pageRoute ? `目标服务可访问，已打开 ${pageRoute}` : '已进入目标测试模块'),
+      ).trim(),
+      steps: hasCustomSteps ? sc.steps : rich.steps,
+      expected: hasCustomExpected ? sc.expected : rich.expected,
     };
   });
 }
@@ -1129,7 +1335,7 @@ export function handleDesignReview(projectId, body, session, hostSessionId = '',
     ? supplementMissingObligationScenarios(rawScenarios, inventory, body?.out_of_scope ?? persisted.out_of_scope ?? [])
     : rawScenarios;
   const needsSynthesizedCases = !hasExplicitCases && persisted.cases.length === 0 && scenarios.length > 0;
-  const synthesizedCases = needsSynthesizedCases ? synthesizeCasesFromScenarios(scenarios) : [];
+  const synthesizedCases = needsSynthesizedCases ? synthesizeCasesFromScenarios(scenarios, inventory) : [];
   const casesForValidation = hasExplicitCases
     ? body.cases
     : persisted.cases.length > 0
@@ -1151,10 +1357,10 @@ export function handleDesignReview(projectId, body, session, hostSessionId = '',
     (f) => String(f.category || f.kind || '').toLowerCase() !== 'link',
   );
   const isRollingMicroBatch =
-    designedFeatureIds.size > 0
+    !autoGenerated
+    && designedFeatureIds.size > 0
     && body?.full_site_gate !== true
-    && functionalInvFeatures.length > designedFeatureIds.size
-    && functionalInvFeatures.some((f) => designedFeatureIds.has(normFid(f.feature_id)));
+    && functionalInvFeatures.some((f) => !designedFeatureIds.has(normFid(f.feature_id)));
   const scopedControls = isRollingMicroBatch
     ? inventory.controls.filter((c) => designedFeatureIds.has(normFid(c.feature_id)))
     : inventory.controls;
@@ -1335,8 +1541,8 @@ export function register(app) {
 
   app.get('/api/projects/{project_id}/inventory/next', ({ request }) => {
     const projectId = request.path_params.project_id;
-    const rawLimit = Number.parseInt(request?.query_params?.get?.('limit', '') || '8', 10);
-    const batchLimit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 30) : 8;
+    const rawLimit = Number.parseInt(request?.query_params?.get?.('limit', '') || '20', 10);
+    const batchLimit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 30) : 20;
     const agentKey = agentClaimKeyFrom(request);
     const rawClaimMore = String(request?.query_params?.get?.('claim_more', '') || '').trim().toLowerCase();
     const claimMore = rawClaimMore === '1' || rawClaimMore === 'true';
@@ -1344,9 +1550,16 @@ export function register(app) {
     const build = () => {
       projects.get(projectId);
       const inventory = inventoryMod.getInventory(projectId);
+      const ledger = inventoryMod.getProjectEntryLedger(projectId);
       const openFeatures = inventory.features.filter(
         (f) => f.status !== 'verified' && f.status !== 'out_of_scope',
       );
+      const entryMeta = {
+        total_entries: ledger.total,
+        scanned_entries: ledger.scanned_count,
+        unscanned_entries: ledger.unscanned_count,
+        next_unscanned_urls: ledger.unscanned_urls.slice(0, batchLimit),
+      };
       if (!agentKey) {
         const next = inventoryMod.nextPendingFeature(projectId);
         return {
@@ -1355,6 +1568,7 @@ export function register(app) {
           next_batch: openFeatures.slice(0, batchLimit),
           remaining: openFeatures.length,
           total_features: inventory.features.length,
+          ...entryMeta,
         };
       }
       const allocated = allocateAgentInventoryBatch(projectId, openFeatures, batchLimit, agentKey, { claimMore });
@@ -1366,6 +1580,7 @@ export function register(app) {
         remaining: openFeatures.length,
         unclaimed_remaining: allocated.claimMeta.unclaimed_remaining,
         total_features: inventory.features.length,
+        ...entryMeta,
       };
     };
 
@@ -1390,6 +1605,7 @@ export function register(app) {
         request.path_params.project_id,
         body ?? {},
         sessionFrom(request, body),
+        hostSessionFrom(request, body),
       ),
   );
 

@@ -301,7 +301,8 @@ async function waitBrowserProcessExit(proc, budgetMs = 250) {
 
 async function closeDriverBounded(driver, timeoutMs = 2500) {
   if (!driver) return;
-  const proc = typeof driver.browser?.process === 'function' ? driver.browser.process() : null;
+  const wasPooled = Boolean(driver.isPooledBrowser);
+  const proc = !wasPooled && typeof driver.browser?.process === 'function' ? driver.browser.process() : null;
   let timer = null;
   try {
     await Promise.race([
@@ -314,7 +315,7 @@ async function closeDriverBounded(driver, timeoutMs = 2500) {
   } finally {
     if (timer) clearTimeout(timer);
   }
-  await waitBrowserProcessExit(proc);
+  if (!wasPooled) await waitBrowserProcessExit(proc);
 }
 
 function launchDriverInIsolatedTemp(engine, config, { headless, profileDir }) {
