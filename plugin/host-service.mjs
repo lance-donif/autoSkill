@@ -2,8 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { assertFormalBrowserWriteAllowed } from '../skills/autoskill/app/autoskill/browser-draft.mjs';
-import { workspaceFor } from './data-root.mjs';
+import { skillAppModuleUrl, workspaceFor } from './data-root.mjs';
 import { compactionCheckpoint } from './host-compaction.mjs';
 import { REPORT_FORMATS, reportFiles } from './host-files.mjs';
 import { HostJournal, hash, scopeKeyFor } from './host-journal.mjs';
@@ -24,6 +23,17 @@ import {
   workflowReceiptScope,
 } from './host-operations.mjs';
 import { emitRuntimeLog } from './runtime-log.mjs';
+
+let browserDraftPromise = null;
+function loadBrowserDraft() {
+  if (!browserDraftPromise) {
+    browserDraftPromise = import(skillAppModuleUrl('browser-draft.mjs')).catch((error) => {
+      browserDraftPromise = null;
+      throw error;
+    });
+  }
+  return browserDraftPromise;
+}
 
 const ENRICHED_PROJECT_OPERATIONS = new Set([
   'case.submit',
@@ -1048,6 +1058,7 @@ export class HostService {
   async assertBrowserPreSendGate(agentOrScopeKey, body, projectId, signal) {
     const op = String(body.args[0] || '').trim().toLowerCase();
     if (!op) return;
+    const { assertFormalBrowserWriteAllowed } = await loadBrowserDraft();
     const { hostSessionId: id, agentId, scopeKey } = resolveScope(agentOrScopeKey);
     const cached = this.compactionCache.get(scopeKey) || null;
     const cachedFrozenHash =

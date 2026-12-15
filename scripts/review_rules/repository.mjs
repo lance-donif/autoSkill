@@ -40,24 +40,47 @@ function safeInside(root, target) {
   return full === base || full.startsWith(base + (process.platform === 'win32' ? '\\' : '/')) || full.startsWith(base + '/');
 }
 
+function checkImportBoundary(rel, source, match, target, boundary, findings) {
+  if (!boundary || safeInside(boundary.dir, target)) return;
+  findings.push(finding(rel, lineOf(source, match.index), `${boundary.message}：${match[1]}`));
+}
+
+function checkFileImports(root, file, boundary, findings) {
+  const source = readFileSync(file, 'utf8');
+  const rel = relative(root, file).replaceAll('\\', '/');
+  for (const match of source.matchAll(IMPORT_RE)) {
+    const spec = match[1].split('?')[0].split('#')[0];
+    const target = resolve(dirname(file), spec);
+    if (!safeInside(root, target) || !existsSync(target) || !statSync(target).isFile()) {
+      findings.push(finding(rel, lineOf(source, match.index), `本地 ES 模块导入目标缺失或越界：${match[1]}`));
+      continue;
+    }
+    checkImportBoundary(rel, source, match, target, boundary, findings);
+  }
+}
+
 function checkJsImports(root) {
   const findings = [];
   const roots = [
-    join(root, 'plugin'),
-    join(root, 'skills/autoskill/app/autoskill'),
-    join(root, 'scripts'),
+    {
+      dir: join(root, 'plugin'),
+      boundary: {
+        dir: join(root, 'plugin'),
+        message: 'plugin/ 禁止静态相对导入插件目录外模块（离线包布局下 skill 位于 autoskill/）',
+      },
+    },
+    {
+      dir: join(root, 'skills/autoskill/app/autoskill'),
+      boundary: {
+        dir: join(root, 'skills/autoskill'),
+        message: 'skills/autoskill/ 禁止静态相对导入目录外模块',
+      },
+    },
+    { dir: join(root, 'scripts'), boundary: null },
   ];
-  for (const folder of roots) {
-    for (const file of walkFiles(folder, (p) => p.endsWith('.mjs') || p.endsWith('.js'))) {
-      const source = readFileSync(file, 'utf8');
-      const rel = relative(root, file).replaceAll('\\', '/');
-      for (const match of source.matchAll(IMPORT_RE)) {
-        const spec = match[1].split('?')[0].split('#')[0];
-        const target = resolve(dirname(file), spec);
-        if (!safeInside(root, target) || !existsSync(target) || !statSync(target).isFile()) {
-          findings.push(finding(rel, lineOf(source, match.index), `本地 ES 模块导入目标缺失或越界：${match[1]}`));
-        }
-      }
+  for (const { dir, boundary } of roots) {
+    for (const file of walkFiles(dir, (p) => p.endsWith('.mjs') || p.endsWith('.js'))) {
+      checkFileImports(root, file, boundary, findings);
     }
   }
   return findings;

@@ -7,26 +7,17 @@ import { readFile } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
-import { defaultWorkspace, workspaceFor } from './data-root.mjs';
+import { defaultWorkspace, SKILL_DIR, skillAppModuleUrl, workspaceFor } from './data-root.mjs';
 import { attachHostAdapter } from './host-adapter.mjs';
 import { attachHostBackend } from './host-backend.mjs';
 import { hostGuidance } from './host-guidance.mjs';
 import { registerHostRoute } from './host-routes.mjs';
 import { emitRuntimeLog } from './runtime-log.mjs';
 
-export { defaultWorkspace } from './data-root.mjs';
+export { defaultWorkspace, findSkillDir, PACKAGE_ROOT, SKILL_DIR, skillAppModuleUrl } from './data-root.mjs';
 
 export const name = 'autoskill';
 export const inject = ['skills'];
-export const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-
-/** The skill sits in `autoskill/` in the offline package and in `skills/autoskill/` in a source checkout. */
-export function findSkillDir(root = PACKAGE_ROOT) {
-  const candidates = [join(root, 'autoskill'), join(root, 'skills', 'autoskill')];
-  return candidates.find((dir) => existsSync(join(dir, 'SKILL.md'))) ?? candidates[0];
-}
-export const SKILL_DIR = findSkillDir();
 
 /** Register the product and its rules, with user case sheets owned by the selected data root. */
 export async function bundledSkills(skillDir = SKILL_DIR, runtime = null) {
@@ -148,7 +139,7 @@ let win32JobPromise = null;
 function loadWin32Job(skillDir) {
   if (process.platform !== 'win32') return null;
   if (!win32JobPromise) {
-    win32JobPromise = import(new URL('./app/autoskill/win32.mjs', `file://${skillDir.replaceAll('\\', '/')}/`))
+    win32JobPromise = import(skillAppModuleUrl('win32.mjs', skillDir))
       .catch(() => null);
   }
   return win32JobPromise;

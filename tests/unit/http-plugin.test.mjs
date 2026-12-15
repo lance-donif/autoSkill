@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
+import { cpSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import * as hostOps from '../../plugin/host-operations.mjs';
 import * as pluginIndex from '../../plugin/index.mjs';
 import * as builder from '../../skills/autoskill/app/autoskill/builder.mjs';
 import * as projects from '../../skills/autoskill/app/autoskill/projects.mjs';
 import { DashboardApp } from '../../skills/autoskill/app/autoskill/server/http.mjs';
-import { startTestServer, withTempWorkspace } from '../support/tear-runner.mjs';
+import { REPO_ROOT, startTestServer, withTempWorkspace } from '../support/tear-runner.mjs';
 
 describe('HTTP static/parameterized routing, case folders, and DSH plugin contracts', () => {
   it('dispatches staticRoutes in O(1), preserves 405 Method Not Allowed, and handles ETag state-revision', async () => {
@@ -110,5 +113,35 @@ describe('HTTP static/parameterized routing, case folders, and DSH plugin contra
       () => hostOps.taskRoute('run.start', { family: 'invalid' }, identity, 'req-key-2'),
       /family: replay/,
     );
+  });
+
+  it('resolves packaged sibling autoskill/ layout and browser-draft module without skills/ directory', async () => {
+    await withTempWorkspace(async (root) => {
+      cpSync(join(REPO_ROOT, 'plugin'), join(root, 'plugin'), { recursive: true });
+      mkdirSync(join(root, 'autoskill/app/autoskill'), { recursive: true });
+      writeFileSync(join(root, 'autoskill/SKILL.md'), '---\nname: autoskill\ndescription: stub\n---\n', 'utf8');
+      writeFileSync(
+        join(root, 'autoskill/app/autoskill/browser-draft.mjs'),
+        'export function assertFormalBrowserWriteAllowed() { return { allowed: true }; }\n',
+        'utf8',
+      );
+
+      const packagedIndex = await import(pathToFileURL(join(root, 'plugin/index.mjs')).href);
+      const { HostService } = await import(pathToFileURL(join(root, 'plugin/host-service.mjs')).href);
+      const expectedSkillDir = join(root, 'autoskill');
+      const expectedDraftUrl = pathToFileURL(join(root, 'autoskill/app/autoskill/browser-draft.mjs')).href;
+
+      assert.equal(packagedIndex.SKILL_DIR, expectedSkillDir);
+      assert.equal(packagedIndex.skillAppModuleUrl('browser-draft.mjs'), expectedDraftUrl);
+      const draft = await import(packagedIndex.skillAppModuleUrl('browser-draft.mjs'));
+      assert.equal(typeof draft.assertFormalBrowserWriteAllowed, 'function');
+
+      const svc = new HostService({
+        host: 'dsh',
+        origin: 'http://127.0.0.1:19999',
+        dataRoot: join(root, 'host-journal'),
+      });
+      await svc.assertBrowserPreSendGate('host-packaged', { session: 's1', args: ['click', '@e1'] }, '', undefined);
+    });
   });
 });

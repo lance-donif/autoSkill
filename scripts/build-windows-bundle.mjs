@@ -267,6 +267,8 @@ console.log(appUrl);
 export function pluginCheck(output) {
   const node = process.execPath;
   const code = `const m = await import(process.argv[1]); const s = m.runtimeSpec();
+const draft = await import(m.skillAppModuleUrl('browser-draft.mjs', m.SKILL_DIR));
+if (typeof draft.assertFormalBrowserWriteAllowed !== 'function') throw new Error('missing assertFormalBrowserWriteAllowed');
 console.log(JSON.stringify({skill: m.SKILL_DIR, node: s.node, bundled: s.bundled}));`;
   const url = pathToFileURL(resolve(output, 'plugin', 'index.mjs')).href;
   const env = { ...process.env };
@@ -274,7 +276,7 @@ console.log(JSON.stringify({skill: m.SKILL_DIR, node: s.node, bundled: s.bundled
   const done = spawnSync(node, ['--input-type=module', '-e', code, url], {
     env,
     encoding: 'utf8',
-    timeout: 15_000,
+    timeout: 30_000,
     windowsHide: true,
   });
   const found = done.status === 0 && done.stdout.trim() ? JSON.parse(done.stdout) : null;
