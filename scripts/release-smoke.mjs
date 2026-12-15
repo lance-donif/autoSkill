@@ -199,7 +199,10 @@ function cli(skill, data, args, expected = 0) {
 }
 
 function verifyReport(receipt, data, xlsxMod) {
-  requireCond(receipt.status === 'ready', 'Task report is not ready');
+  requireCond(
+    receipt?.status === 'ready',
+    `Task report is not ready (status=${receipt?.status ?? 'missing'}, error=${receipt?.error || receipt?.reason || 'none'})`,
+  );
   const verified = {};
   for (const [field, key] of [['excel', 'sha256'], ['markdown', 'markdown_sha256'], ['bugs', 'bugs_sha256']]) {
     const file = resolve(receipt[field]);

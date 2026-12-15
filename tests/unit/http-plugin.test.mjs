@@ -6,6 +6,8 @@ import { pathToFileURL } from 'node:url';
 import * as hostOps from '../../plugin/host-operations.mjs';
 import * as pluginIndex from '../../plugin/index.mjs';
 import * as builder from '../../skills/autoskill/app/autoskill/builder.mjs';
+import { missingFunctionalFields } from '../../skills/autoskill/app/autoskill/case-document.mjs';
+import * as demo from '../../skills/autoskill/app/autoskill/demo.mjs';
 import * as projects from '../../skills/autoskill/app/autoskill/projects.mjs';
 import { DashboardApp } from '../../skills/autoskill/app/autoskill/server/http.mjs';
 import { REPO_ROOT, startTestServer, withTempWorkspace } from '../support/tear-runner.mjs';
@@ -143,5 +145,13 @@ describe('HTTP static/parameterized routing, case folders, and DSH plugin contra
       });
       await svc.assertBrowserPreSendGate('host-packaged', { session: 's1', args: ['click', '@e1'] }, '', undefined);
     });
+  });
+
+  it('provides complete functional test_case_document on all demo cases', () => {
+    const cases = demo.cases();
+    assert.equal(cases.length, 11);
+    for (const item of cases) {
+      assert.deepEqual(missingFunctionalFields(item), [], `demo case ${item.id} missing functional fields`);
+    }
   });
 });
