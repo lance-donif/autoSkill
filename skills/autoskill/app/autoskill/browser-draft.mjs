@@ -657,6 +657,9 @@ export function assertFormalBrowserWriteAllowed(sessionOrArgs, opOrOpts, maybeAr
     const hasPriorLoginSteps = current.steps.some((s) => isRecord(s) && s.mode === 'login');
     if (hasPriorLoginSteps) return { allowed: true, mode: 'login', login: true };
   }
+  if (op === 'dialog' && String(args[1] || '').trim().toLowerCase() === 'dismiss') {
+    return { allowed: true, mode: EXECUTION_MODES.EXPLORE };
+  }
   if (requested !== EXECUTION_MODES.EXECUTE && isPureNavigationStep(op, args, opts.found ?? null, current)) {
     return { allowed: true, mode: EXECUTION_MODES.EXPLORE };
   }

@@ -109,7 +109,7 @@ function readPackageVersion() {
       // Try next package manifest.
     }
   }
-  return '3.4.7';
+  return '3.4.6';
 }
 
 const __version__ = readPackageVersion();
@@ -3369,6 +3369,9 @@ async function executeBrowserRaw(body, request) {
         replayRetries.delete(browserSession);
         browserDraft.clearDraft(browserSession, { keepContext: false, ...(batchProjectId ? { projectId: batchProjectId } : {}) });
         pageViews.delete(browserSession);
+        if (agent.controllerPid(browserSession) !== null) {
+          await agent.callAsync(browserSession, ['dialog', 'dismiss'], { check: false, timeout: 2 }).catch(() => {});
+        }
 
         let failedStep = null;
         for (let sIdx = 0; sIdx < cmds.length; sIdx += 1) {
@@ -3522,6 +3525,9 @@ async function executeBrowserRaw(body, request) {
       const startUrl = unsaved.start_url || unsaved.last_url || '';
       browserDraft.clearDraft(browserSession, { keepContext: true });
       pageViews.delete(browserSession);
+      if (agent.controllerPid(browserSession) !== null) {
+        await agent.callAsync(browserSession, ['dialog', 'dismiss'], { check: false, timeout: 2 }).catch(() => {});
+      }
       if (!/^https?:\/\//i.test(startUrl)) return { ok: true, data: { restarted: true } };
       args = ['open', startUrl];
     }
