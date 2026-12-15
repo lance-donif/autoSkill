@@ -1,0 +1,304 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+
+import {
+  evaluateBranchQuota,
+  validateDesign,
+} from '../../skills/autoskill/app/autoskill/design/index.mjs';
+import {
+  derivePageRiskProfile,
+  summarizeBatchRiskProfiles,
+} from '../../skills/autoskill/app/autoskill/inventory/index.mjs';
+import { auditProjectQaDepth } from '../../skills/autoskill/app/autoskill/testing/index.mjs';
+
+function makeUiCase({ id, url, title, actions = [], assertions = [], steps = ['1. 打开目标测试页面并核对初始界面元素\n2. 按场景触发对应交互并检查状态变化'], expected = ['1. 页面交互后展示对应的具体业务反馈文本并保持状态一致'] }) {
+  return {
+    id,
+    kind: 'ui',
+    title,
+    extensions: {
+      test_case_document: {
+        description: title,
+        preconditions: '测试服务正常运行，页面可访问',
+        steps,
+        expected,
+      },
+      automation: {
+        start_url: url,
+        actions,
+        assertions,
+      },
+    },
+  };
+}
+
+describe('Unified Risk Profile + Branch Quota + Red-Team QA Depth Audit Pipeline', () => {
+  it('1. derives risk levels, obligations, and human budgets for interactive vs static pages', () => {
+    const formProfile = derivePageRiskProfile(
+      {
+        forms: [{ fields: [{ selector: '#email', type: 'email', required: true }, { selector: '#disabled', type: 'text', disabled: true }] }],
+        risk_signals: {
+          disabled_controls: [{ selector: '#disabled', label: '禁用输入框' }],
+          readonly_controls: [{ selector: '#ro', label: '只读输入框' }],
+          validation_rules: [{ selector: '#email', type: 'email', rule: 'email,required' }],
+          native_dialogs: { has_confirm: true, has_prompt: true, triggers: [{ selector: '#confirm', label: '确认' }] },
+          async_dom: { has_timers: true, has_dynamic_dom: true, hidden_controls: ['#revealed'] },
+          composite_controls: ['#r1', '#r2'],
+        },
+        frames: [{ selector: '#frame1', name: 'frame1', has_forms: true, has_controls: true }],
+      },
+      { interactionProfile: 'form_workflow' },
+    );
+
+    assert.equal(formProfile.risk_level, 'high');
+    assert.ok(formProfile.risk_tags.includes('has_disabled_controls'));
+    assert.ok(formProfile.risk_tags.includes('has_validation_rules'));
+    assert.ok(formProfile.risk_tags.includes('has_native_dialog'));
+    assert.ok(formProfile.risk_tags.includes('has_iframe_form'));
+    assert.ok(formProfile.risk_tags.includes('has_async_dom_mutation'));
+    assert.ok(formProfile.recommended_case_budget.min_cases >= 3);
+    assert.ok(formProfile.recommended_case_budget.min_negative_ratio >= 0.5);
+
+    const staticProfile = derivePageRiskProfile(
+      {
+        risk_signals: {
+          table_structure: { table_count: 2, table_selectors: ['table'], has_colspan_or_rowspan: true, has_hidden_text: true },
+        },
+      },
+      { interactionProfile: 'static_or_blank' },
+    );
+    assert.equal(staticProfile.risk_level, 'low');
+    assert.ok(staticProfile.risk_tags.includes('has_static_table_structure'));
+    assert.equal(staticProfile.recommended_case_budget.min_cases, 1);
+    assert.equal(staticProfile.recommended_case_budget.max_cases, 2);
+
+    const summary = summarizeBatchRiskProfiles([
+      { ...formProfile },
+      { ...staticProfile },
+    ]);
+    assert.equal(summary.pages_with_risks, 2);
+    assert.equal(summary.by_level.high, 1);
+    assert.equal(summary.by_level.low, 1);
+    assert.ok(summary.negative_or_boundary_obligations >= 4);
+  });
+
+  it('2. rejects happy-path-only and atomic-explosion plans while passing balanced human-granularity plans', () => {
+    const formRisk = derivePageRiskProfile(
+      {
+        risk_signals: {
+          disabled_controls: [{ selector: '#dis', label: '禁用' }],
+          validation_rules: [{ selector: '#email', type: 'email', rule: 'email' }],
+        },
+      },
+      { interactionProfile: 'form_workflow' },
+    );
+    const dialogRisk = derivePageRiskProfile(
+      {
+        risk_signals: {
+          native_dialogs: { has_confirm: true, has_prompt: true, triggers: [{ selector: '#c', label: 'confirm' }] },
+        },
+      },
+      { interactionProfile: 'stateful_widget' },
+    );
+    const inventory = {
+      pages: [
+        {
+          page_id: 'p-form',
+          route_pattern: '/web/formPage.html',
+          metadata: { interaction_profile: 'form_workflow', risk_profile: formRisk },
+        },
+        {
+          page_id: 'p-alerts',
+          route_pattern: '/web/alerts.html',
+          metadata: { interaction_profile: 'stateful_widget', risk_profile: dialogRisk },
+        },
+      ],
+      controls: [],
+      features: [],
+    };
+
+    // Happy-path-only should fail strict branch quota
+    const shallow = evaluateBranchQuota({
+      inventory,
+      strict: true,
+      cases: [
+        { case_id: 'TC-1', start_url: '/web/formPage.html', title: '正常填写表单提交' },
+        { case_id: 'TC-2', start_url: '/web/alerts.html', title: '点击确认弹窗确定跳转' },
+      ],
+    });
+    assert.equal(shallow.passed, false);
+    const codes = new Set(shallow.issues.map((i) => i.code));
+    assert.ok(codes.has('insufficient_page_case_quota'));
+    assert.ok(codes.has('missing_invalid_input_negative'));
+    assert.ok(codes.has('missing_disabled_state_check'));
+    assert.ok(codes.has('missing_dialog_negative_branch'));
+
+    // Atomic explosion should be flagged
+    const explodedCases = Array.from({ length: 15 }, (_, idx) => ({
+      case_id: `TC-EXP-${idx}`,
+      start_url: '/web/formPage.html',
+      title: `单字段原子用例 ${idx} 非法禁用`,
+    }));
+    const exploded = evaluateBranchQuota({ inventory, strict: true, cases: explodedCases });
+    assert.ok(exploded.issues.some((i) => i.code === 'atomic_case_explosion'));
+
+    // Balanced human-granularity plan passes validateDesign
+    const balanced = validateDesign([], {
+      inventory,
+      strictBranchQuota: true,
+      cases: [
+        { case_id: 'TC-F1', start_url: '/web/formPage.html', title: '表单正常填写与提交主流程' },
+        { case_id: 'TC-F2', start_url: '/web/formPage.html', title: '表单非法邮箱格式校验拦截负例' },
+        { case_id: 'TC-F3', start_url: '/web/formPage.html', title: '表单禁用控件与只读输入框不可编辑核验' },
+        { case_id: 'TC-F4', start_url: '/web/formPage.html', title: '表单多选边界与清空状态核验' },
+        { case_id: 'TC-A1', start_url: '/web/alerts.html', title: '确认弹窗确定分支与输入弹窗回显主流程' },
+        { case_id: 'TC-A2', start_url: '/web/alerts.html', title: '确认弹窗取消分支拦截跳转负例' },
+        { case_id: 'TC-A3', start_url: '/web/alerts.html', title: '输入弹窗取消返回空值分支负例' },
+      ],
+    });
+    assert.equal(balanced.branch_quota.passed, true);
+    assert.ok(balanced.branch_quota.summary.negative_ratio >= 0.45);
+  });
+
+  it('3. audits Round-1 gaps (dialog dismiss / iframe / disabled) and hits 100/100 after Round-2 healing', () => {
+    const inventory = {
+      pages: [
+        {
+          page_id: 'p-alerts',
+          route_pattern: '/web/alerts.html',
+          metadata: {
+            interaction_profile: 'stateful_widget',
+            risk_profile: { risk_tags: ['has_native_dialog'] },
+          },
+        },
+        {
+          page_id: 'p-iframes',
+          route_pattern: '/web/iframes.html',
+          metadata: {
+            interaction_profile: 'form_workflow',
+            risk_profile: { risk_tags: ['has_iframe_form', 'has_disabled_controls'] },
+          },
+        },
+        {
+          page_id: 'p-tables',
+          route_pattern: '/web/tables.html',
+          metadata: {
+            interaction_profile: 'static_or_blank',
+            risk_profile: { risk_tags: ['has_static_table_structure'] },
+          },
+        },
+      ],
+    };
+
+    const round1Cases = [
+      makeUiCase({
+        id: 'TC-UI-001',
+        url: 'http://127.0.0.1:8799/web/alerts.html',
+        title: '确认弹窗点击确定后正常跳转结果页',
+        actions: [
+          { action: 'dialog', response: 'accept' },
+          { action: 'click', target: '确认弹窗链接' },
+        ],
+        assertions: [{ assertion: 'url_contains', expected: 'simpleTest.html' }],
+      }),
+      makeUiCase({
+        id: 'TC-UI-002',
+        url: 'http://127.0.0.1:8799/web/iframes.html',
+        title: '页面标题展示检查',
+        actions: [{ action: 'click', target: '提交按钮' }],
+        assertions: [{ assertion: 'visible', target: '标题' }],
+      }),
+      makeUiCase({
+        id: 'TC-UI-003',
+        url: 'http://127.0.0.1:8799/web/tables.html',
+        title: '静态表格基础单元格内容展示核验',
+        actions: [],
+        assertions: [{ assertion: 'contains', target: '表格首列', expected: '列一数据' }, { assertion: 'contains', target: '表格次列', expected: '列二数据' }, { assertion: 'visible', target: '主表格' }],
+      }),
+    ];
+
+    const r1 = auditProjectQaDepth({ inventory, cases: round1Cases });
+    assert.equal(r1.passed, false);
+    assert.ok(r1.overall_score < 80);
+    const gapTypes = new Set(r1.high_value_missing_gaps.map((g) => g.gap_type));
+    assert.ok(gapTypes.has('missing_dialog_cancel_branch'));
+    assert.ok(gapTypes.has('missing_iframe_isolation_branch'));
+    assert.ok(gapTypes.has('missing_hidden_or_boundary_assertion'));
+
+    const round2Cases = [
+      ...round1Cases,
+      makeUiCase({
+        id: 'TC-UI-004',
+        url: 'http://127.0.0.1:8799/web/alerts.html',
+        title: '确认弹窗点击取消拦截跳转并验证未跳转停留原页（负例）',
+        actions: [
+          { action: 'dialog', response: 'dismiss' },
+          { action: 'click', target: '确认弹窗链接' },
+        ],
+        assertions: [
+          { assertion: 'visible', target: '确认弹窗链接' },
+          { assertion: 'not_contains', target: '正文', expected: 'Heading' },
+        ],
+      }),
+      makeUiCase({
+        id: 'TC-UI-005',
+        url: 'http://127.0.0.1:8799/web/alerts.html',
+        title: '带默认值输入弹窗点击取消返回空值边界核验',
+        actions: [
+          { action: 'dialog', response: 'dismiss' },
+          { action: 'click', target: '输入弹窗链接' },
+        ],
+        assertions: [
+          { assertion: 'contains', target: '结果区', expected: 'null' },
+          { assertion: 'not_contains', target: '结果区', expected: 'This is a default value' },
+        ],
+      }),
+      makeUiCase({
+        id: 'TC-UI-006',
+        url: 'http://127.0.0.1:8799/web/iframes.html',
+        title: '跨内嵌框架填写非法邮箱拦截提交负例验证',
+        actions: [
+          { action: 'frame_enter', selector: '#iframe1' },
+          { action: 'fill', target: '邮箱输入框', value: 'bad-email' },
+          { action: 'click', target: '提交按钮' },
+        ],
+        assertions: [
+          { assertion: 'visible', target: '邮箱输入框' },
+          { assertion: 'not_contains', target: '页面', expected: 'We Arrive Here' },
+        ],
+      }),
+      makeUiCase({
+        id: 'TC-UI-007',
+        url: 'http://127.0.0.1:8799/web/iframes.html',
+        title: '跨内嵌框架核验禁用输入框与禁用分组不可编辑边界',
+        actions: [
+          { action: 'frame_enter', selector: '#iframe1' },
+          { action: 'fill', target: '正常输入框', value: '有效文本' },
+          { action: 'click', target: '复选框' },
+        ],
+        assertions: [
+          { assertion: 'disabled', target: '禁用输入框' },
+          { assertion: 'value', target: '正常输入框', expected: '有效文本' },
+          { assertion: 'checked', target: '复选框', expected: true },
+        ],
+      }),
+      makeUiCase({
+        id: 'TC-UI-008',
+        url: 'http://127.0.0.1:8799/web/tables.html',
+        title: '静态表格隐藏节点不可见与跨列合并表头边界核验',
+        actions: [],
+        assertions: [
+          { assertion: 'hidden', target: '隐藏文本' },
+          { assertion: 'attribute', target: '合并表头', name: 'colspan', expected: '2' },
+          { assertion: 'not_contains', target: '主表格', expected: '隐藏敏感字' },
+        ],
+      }),
+    ];
+
+    const r2 = auditProjectQaDepth({ inventory, cases: round2Cases });
+    assert.equal(r2.overall_score, 100);
+    assert.equal(r2.passed, true);
+    assert.equal(r2.high_value_missing_gaps.length, 0);
+    assert.equal(r2.summary.dual_gate_warnings, 0);
+  });
+});

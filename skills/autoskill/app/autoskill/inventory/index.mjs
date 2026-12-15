@@ -62,6 +62,10 @@ export {
   recordTransition,
 } from './state-graph.mjs';
 export {
+  derivePageRiskProfile,
+  summarizeBatchRiskProfiles,
+} from './risk-profile.mjs';
+export {
   closeScannerBrowser,
   getPageInventoryProfile,
   getProjectEntryLedger,

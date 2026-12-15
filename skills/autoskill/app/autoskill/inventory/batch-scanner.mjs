@@ -17,6 +17,7 @@ import { buildDiscoveryScript } from '../recorder/dom-discover.mjs';
 import { parseInventoryJson } from './catalog.mjs';
 import { ingestDiscovery } from './collector.mjs';
 import { canonicalizeFeatureId, normalizeRoutePattern } from './deduplicate.mjs';
+import { derivePageRiskProfile, summarizeBatchRiskProfiles } from './risk-profile.mjs';
 
 const SCANNER_IDLE_MS = 45_000;
 let sharedBrowserPromise = null;
@@ -146,6 +147,23 @@ const PAGE_STRUCTURE_INSPECT_FN = () => {
   const extraControls = [];
   const sameOriginLinks = [];
   const frameEntries = [];
+  const disabledControls = [];
+  let disabledOptionsCount = 0;
+  const readonlyControls = [];
+  const validationRules = [];
+  const dialogTriggers = [];
+  let hasAlertDialog = false;
+  let hasConfirmDialog = false;
+  let hasPromptDialog = false;
+  let hasAsyncTimers = false;
+  let hasDynamicDom = false;
+  const hiddenControls = [];
+  let fileInputsCount = 0;
+  const compositeControls = [];
+  const tableSelectors = [];
+  let tableCount = 0;
+  let tableHasSpan = false;
+  let tableHasHiddenText = false;
   const origin = location.origin;
 
   const addLink = (rawHref, baseHref) => {
@@ -203,6 +221,78 @@ const PAGE_STRUCTURE_INSPECT_FN = () => {
       if (text && text.length >= 2) {
         if (!paragraphs.some((item) => item.text === text)) {
           paragraphs.push({ selector: selectorOf(p), text });
+        }
+      }
+    }
+
+    // Collect page risk signals (disabled/readonly/validation/native dialogs/async DOM/table structure)
+    for (const el of root.querySelectorAll('input, select, textarea, button, fieldset')) {
+      const tag = el.localName;
+      const type = (el.getAttribute('type') || (tag === 'input' ? 'text' : tag)).toLowerCase();
+      if (type === 'hidden') continue;
+      const isDisabled = Boolean(el.disabled || el.hasAttribute('disabled') || el.closest?.('fieldset[disabled]'));
+      const sel = selectorOf(el);
+      const lbl = norm(el.labels?.[0]?.textContent || el.getAttribute('aria-label') || el.getAttribute('name') || el.id || type).slice(0, 50);
+      if (isDisabled && tag !== 'fieldset' && disabledControls.length < 10) {
+        disabledControls.push({ selector: sel, tag, type, label: lbl, in_frame: Boolean(meta.frameSelector) });
+      }
+      if ((el.readOnly || el.hasAttribute('readonly')) && readonlyControls.length < 8) {
+        readonlyControls.push({ selector: sel, tag, type, label: lbl });
+      }
+      if (tag === 'select') {
+        disabledOptionsCount += el.querySelectorAll('option[disabled]').length;
+        if (el.multiple && compositeControls.length < 10) compositeControls.push(sel);
+      }
+      if (type === 'file') fileInputsCount += 1;
+      if ((type === 'radio' || type === 'range') && compositeControls.length < 10) compositeControls.push(sel);
+      const rules = [];
+      if (['email', 'number', 'url', 'range', 'date'].includes(type)) rules.push(type);
+      if (el.required || el.hasAttribute('required')) rules.push('required');
+      if (el.getAttribute('pattern')) rules.push('pattern');
+      if (el.getAttribute('min') !== null) rules.push(`min=${el.getAttribute('min')}`);
+      if (el.getAttribute('max') !== null) rules.push(`max=${el.getAttribute('max')}`);
+      if (el.maxLength > 0 && el.maxLength < 100000) rules.push(`maxlength=${el.maxLength}`);
+      if (rules.length && validationRules.length < 10) {
+        validationRules.push({ selector: sel, type, label: lbl, rule: rules.join(',') });
+      }
+      if (tag !== 'fieldset') {
+        const inlineStyle = (el.getAttribute('style') || '').toLowerCase().replace(/\s+/g, '');
+        if ((inlineStyle.includes('display:none') || el.hidden) && hiddenControls.length < 8) {
+          hiddenControls.push(sel);
+        }
+      }
+    }
+
+    for (const el of root.querySelectorAll('[onclick], [onchange], [onsubmit], [onblur], [onfocus]')) {
+      const handlerText = ['onclick', 'onchange', 'onsubmit', 'onblur', 'onfocus']
+        .map((a) => el.getAttribute(a) || '')
+        .join(' ');
+      if (/\balert\s*\(/i.test(handlerText)) hasAlertDialog = true;
+      if (/\bconfirm\s*\(/i.test(handlerText)) hasConfirmDialog = true;
+      if (/\bprompt\s*\(/i.test(handlerText)) hasPromptDialog = true;
+      if (/\b(?:alert|confirm|prompt|displayPrompt|displayTwoPrompts|slowAlert)\s*\(/i.test(handlerText) && dialogTriggers.length < 10) {
+        dialogTriggers.push({ selector: selectorOf(el), label: norm(el.textContent || el.value || el.id).slice(0, 40) });
+      }
+    }
+
+    for (const sc of root.querySelectorAll('script')) {
+      const code = sc.textContent || '';
+      if (/\balert\s*\(/i.test(code)) hasAlertDialog = true;
+      if (/\bconfirm\s*\(/i.test(code)) hasConfirmDialog = true;
+      if (/\bprompt\s*\(/i.test(code)) hasPromptDialog = true;
+      if (/\b(?:setTimeout|setInterval|fetch|XMLHttpRequest)\s*\(/i.test(code)) hasAsyncTimers = true;
+      if (/\b(?:createElement|appendChild|insertBefore|style\.display)\b/i.test(code)) hasDynamicDom = true;
+    }
+
+    for (const tbl of root.querySelectorAll('table')) {
+      tableCount += 1;
+      if (tableSelectors.length < 4) tableSelectors.push(selectorOf(tbl));
+      if (tbl.querySelector('[colspan], [rowspan]')) tableHasSpan = true;
+      for (const node of tbl.querySelectorAll('[style], [hidden]')) {
+        const st = (node.getAttribute('style') || '').toLowerCase().replace(/\s+/g, '');
+        if (st.includes('display:none') || st.includes('visibility:hidden') || node.hidden) {
+          tableHasHiddenText = true;
+          break;
         }
       }
     }
@@ -342,9 +432,16 @@ const PAGE_STRUCTURE_INSPECT_FN = () => {
         const src = fr.getAttribute('src') || '';
         if (src) addLink(src, baseHref);
         const fSel = selectorOf(fr);
-        frameEntries.push({ selector: fSel, tag: fr.localName, name: fr.getAttribute('name') || fr.id || '', src });
         let innerDoc = null;
         try { innerDoc = fr.contentDocument; } catch { innerDoc = null; }
+        frameEntries.push({
+          selector: fSel,
+          tag: fr.localName,
+          name: fr.getAttribute('name') || fr.id || '',
+          src,
+          has_forms: Boolean(innerDoc?.querySelector?.('form')),
+          has_controls: Boolean(innerDoc?.querySelector?.('input, select, textarea, button, a[onclick]')),
+        });
         if (innerDoc) {
           inspectRoot(innerDoc, { frameSelector: fSel, shadowPath: [] }, 0);
         }
@@ -387,6 +484,31 @@ const PAGE_STRUCTURE_INSPECT_FN = () => {
       graphics,
       paragraphs: paragraphs.slice(0, 5),
       empty_document: emptyDocument,
+    },
+    risk_signals: {
+      disabled_controls: disabledControls,
+      disabled_options_count: disabledOptionsCount,
+      readonly_controls: readonlyControls,
+      validation_rules: validationRules,
+      native_dialogs: {
+        has_alert: hasAlertDialog,
+        has_confirm: hasConfirmDialog,
+        has_prompt: hasPromptDialog,
+        triggers: dialogTriggers,
+      },
+      async_dom: {
+        has_timers: hasAsyncTimers,
+        has_dynamic_dom: hasDynamicDom,
+        hidden_controls: hiddenControls,
+      },
+      file_inputs_count: fileInputsCount,
+      composite_controls: compositeControls,
+      table_structure: {
+        table_count: tableCount,
+        table_selectors: tableSelectors,
+        has_colspan_or_rowspan: tableHasSpan,
+        has_hidden_text: tableHasHiddenText,
+      },
     },
     same_origin_links: sameOriginLinks,
   };
@@ -578,6 +700,12 @@ async function scanSingleUrl(context, targetUrl, discoveryFn, { moduleName = '',
       mergedVisible.push(buildDisplaySyntheticControl(routePattern, title, structInfo));
     }
 
+    const riskProfile = derivePageRiskProfile(structInfo, {
+      visibleControls: mergedVisible,
+      fileInputs: scopedFiles,
+      onloadDialogs,
+      interactionProfile: profile,
+    });
     const pageModule = cleanStr(moduleName) || routePattern.split('/').filter(Boolean)[0] || 'web';
     return {
       ok: true,
@@ -587,6 +715,7 @@ async function scanSingleUrl(context, targetUrl, discoveryFn, { moduleName = '',
       title,
       module: pageModule,
       interaction_profile: profile,
+      risk_profile: riskProfile,
       onload_dialogs: onloadDialogs,
       struct_info: structInfo,
       discovery_page: {
@@ -707,6 +836,7 @@ function persistScannedPageProfiles(projectId, okResults, { root = workspace() }
       const enriched = {
         ...existing,
         interaction_profile: item.interaction_profile,
+        risk_profile: item.risk_profile || null,
         onload_dialogs: item.onload_dialogs,
         baseline_headings: (item.struct_info?.baseline_headings || []).map((h) => h.text),
         baseline_button_labels: item.struct_info?.baseline_button_labels || [],
@@ -743,6 +873,7 @@ export function getPageInventoryProfile(projectId, urlOrRoute, { root = workspac
       title: pageRow.title,
       module: pageRow.module,
       interaction_profile: metadata.interaction_profile || null,
+      risk_profile: metadata.risk_profile || null,
       baseline_headings: Array.isArray(metadata.baseline_headings) ? metadata.baseline_headings : [],
       baseline_button_labels: Array.isArray(metadata.baseline_button_labels) ? metadata.baseline_button_labels : [],
       forms: Array.isArray(metadata.forms) ? metadata.forms : [],
@@ -841,6 +972,10 @@ export async function scanUrlsInBrowser(projectId, urls = [], opts = {}) {
       title: r.title,
       interaction_profile: r.interaction_profile,
       profile: r.interaction_profile,
+      risk_level: r.risk_profile?.risk_level || 'low',
+      risk_tags: r.risk_profile?.risk_tags || [],
+      required_obligations: r.risk_profile?.required_obligations || [],
+      recommended_case_budget: r.risk_profile?.recommended_case_budget || null,
       ...(r.onload_dialogs.length ? { onload_dialogs: r.onload_dialogs } : {}),
       ...(r.struct_info?.frames?.length ? { frames: r.struct_info.frames.slice(0, 4) } : {}),
       ...(r.struct_info?.forms?.length
@@ -872,9 +1007,11 @@ export async function scanUrlsInBrowser(projectId, urls = [], opts = {}) {
       ...(r.interaction_profile === 'static_or_blank' ? { display_anchors: r.struct_info?.display_anchors } : {}),
     }));
 
+    const riskSummary = summarizeBatchRiskProfiles(compactPages);
     return {
       scanned: compactPages,
       scanned_count: okResults.length,
+      risk_summary: riskSummary,
       errors: errResults,
       ingested,
       entry_ledger: ledgerSummary,

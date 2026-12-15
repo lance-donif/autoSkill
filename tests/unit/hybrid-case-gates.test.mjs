@@ -453,5 +453,39 @@ describe('Hybrid dual-layer case gates & adversarial regression suite', () => {
       });
       assert.deepEqual(issues, [], `IR 自动合成人话应 0 告警通过 findReadabilityIssues，实际：${issues.join('；')}`);
     });
+
+    it('reorders pre-armed dialog actions after trigger clicks and avoids raw mixed-script ID suffixes', async () => {
+      const { synthesizeHumanCaseProse } = await import('../../skills/autoskill/app/autoskill/case-prose-synthesizer.mjs');
+      const synthesized = synthesizeHumanCaseProse({
+        startUrl: 'http://127.0.0.1:8799/web/alerts.html',
+        pageTitle: '弹窗测试页',
+        automation: {
+          actions: [
+            { action: 'dialog', response: 'accept', prompt_text: '确认测试' },
+            { action: 'click', locators: [{ by: 'xpath', value: "//a[@id='prompt']" }] },
+            { action: 'click', locators: [{ by: 'xpath', value: "//button[@id='customWidget']" }] },
+          ],
+          assertions: [
+            { assertion: 'contains', expected: 'Success!', locators: [{ by: 'xpath', value: "//p[@id='greeting']" }] },
+            { assertion: 'contains', expected: 'A single line', locators: [{ by: 'xpath', value: "//p[@id='oneline']" }] },
+          ],
+        },
+      });
+      const clickIdx = synthesized.steps.findIndex((s) => s.includes('点击') && s.includes('输入弹窗'));
+      const dialogIdx = synthesized.steps.findIndex((s) => s.includes('在浏览器提示框中输入'));
+      assert.ok(clickIdx >= 0 && dialogIdx > clickIdx, `弹窗触发点击应排在提示框输入之前：${JSON.stringify(synthesized.steps)}`);
+      const joined = `${synthesized.steps.join('\n')}\n${synthesized.expected.join('\n')}`;
+      assert.equal(joined.includes('greeting控件'), false, '不应输出 greeting控件 混拼');
+      assert.equal(joined.includes('oneline控件'), false, '不应输出 oneline控件 混拼');
+      assert.equal(joined.includes('customWidget按钮'), false, '未命中词表的英文 ID 与中文名词之间应有空格分隔');
+      assert.ok(joined.includes('customWidget 按钮'), `应包含空格分隔的英文 ID：${joined}`);
+    });
+
+    it('never interpolates [object Object] when design.generate formats object-valued enum options', async () => {
+      const { formatScenarioOptionValue } = await import('../../skills/autoskill/app/autoskill/server/coverage-routes.mjs');
+      assert.equal(formatScenarioOptionValue({ value: 'alpha', label: 'Alpha 选项' }), 'Alpha 选项');
+      assert.equal(formatScenarioOptionValue([{ value: 'one', label: '第一项' }, { value: 'two', label: '第二项' }]), '第一项、第二项');
+      assert.equal(formatScenarioOptionValue({ nested: { value: 'deep' } }), 'deep');
+    });
   });
 });

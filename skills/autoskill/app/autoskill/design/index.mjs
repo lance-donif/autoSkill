@@ -19,6 +19,12 @@ export {
   unwrapConstraint,
   unwrapConstraintValue,
 } from './boundary.mjs';
+export {
+  classifyPageProfile,
+  classifyScenarioBranches,
+  detectSpecialControls,
+  evaluateBranchQuota,
+} from './branch-quota.mjs';
 export { generateDecisionTableScenarios } from './decision-table.mjs';
 export { buildScenarioSignature, canonicalizeInput, deduplicateScenarios } from './deduplicate.mjs';
 export {

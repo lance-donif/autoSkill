@@ -420,6 +420,9 @@ function attachGatesAndPage(summary, data) {
 function attachInventoryMeta(summary, data, operation) {
   if (operation === 'inventory.scan') {
     if (typeof data.scanned_count === 'number') summary.scanned_count = data.scanned_count;
+    if (isObject(data.risk_summary)) {
+      summary.risk_summary = data.risk_summary;
+    }
     if (Array.isArray(data.scanned)) {
       summary.scanned = data.scanned.slice(0, 30);
     }
@@ -470,6 +473,33 @@ function slimCoverageResult(value, budget, args = null) {
   if (nextFeature) summary.next_pending_feature = nextFeature;
   const gapsSummary = normalizeGapsCounts(data.gaps);
   if (gapsSummary) summary.gaps = gapsSummary;
+  if (isObject(data.qa_depth_audit)) {
+    summary.qa_depth_audit = {
+      overall_score: data.qa_depth_audit.overall_score,
+      threshold: data.qa_depth_audit.threshold,
+      passed: Boolean(data.qa_depth_audit.passed),
+      summary: data.qa_depth_audit.summary,
+      pages: Array.isArray(data.qa_depth_audit.pages)
+        ? data.qa_depth_audit.pages.slice(0, 20).map((p) => ({
+            route_pattern: p.route_pattern,
+            page_kind: p.page_kind,
+            case_count: p.case_count,
+            score: p.score,
+            passed: p.passed,
+            avg_ops: p.avg_ops,
+          }))
+        : [],
+    };
+  }
+  if (Array.isArray(data.high_value_missing_gaps) && data.high_value_missing_gaps.length) {
+    summary.high_value_missing_gaps = data.high_value_missing_gaps.slice(0, 12).map((g) => ({
+      priority: g.priority,
+      route_pattern: g.route_pattern,
+      dimension: g.dimension,
+      gap_type: g.gap_type,
+      reason: truncateText(String(g.reason ?? ''), 90),
+    }));
+  }
   attachGatesAndPage(summary, data);
   const maxItems = resolveCoverageSampleLimit(budget, args, data);
   attachInventoryMeta(summary, data, value.operation);
@@ -486,8 +516,11 @@ function slimCoverageResult(value, budget, args = null) {
 function finishCoverageSummary(value, data, summary) {
   if (value.operation === 'design.review' && data.approved === false) {
     const issues = Array.isArray(data.validation?.issues) ? data.validation.issues : [];
-    summary.validation = { issues: issues.filter((issue) => issue?.severity === 'error').slice(0, 3).map(slimCompactEntry) };
-    summary.next_action = '修正 validation.issues 和设计缺口后重审 design.review，获批前勿执行';
+    summary.validation = { issues: issues.filter((issue) => issue?.severity === 'error').slice(0, 6).map(slimCompactEntry) };
+    if (Array.isArray(data.branch_quota?.gap_list) && data.branch_quota.gap_list.length > 0) {
+      summary.branch_quota_gaps = data.branch_quota.gap_list.slice(0, 8);
+    }
+    summary.next_action = '修正 validation.issues 与分支配额缺口后重审 design.review，获批前勿执行';
     return { ...value, data: summary };
   }
   const rawNext = data.next_action ?? data.recommended_action ?? COVERAGE_NEXT_ACTION_DEFAULTS[value.operation];
@@ -704,7 +737,7 @@ function resolveRawJsonLimit(isCoverage, budgetOrLimit, args, value) {
   if (!isCoverage) return budgetOrLimit?.task ?? MAX_TOOL_TEXT_CHARS;
   const summaryLimit = budgetOrLimit?.summary ?? 1800;
   if (value?.operation === 'inventory.scan' && Array.isArray(value?.data?.scanned)) {
-    const needed = 2000 + value.data.scanned.length * 900;
+    const needed = 2600 + value.data.scanned.length * 1400;
     return Math.min(28_000, Math.max(budgetOrLimit?.task ?? 7200, needed));
   }
   if (value?.operation === 'inventory.next') {
@@ -727,12 +760,20 @@ function renderWithGate(value, extraStepStatus = null, budgetOrLimit = MAX_TOOL_
   const gateLine = buildGateLine(value, extraStepStatus, statusBar, brief);
   const trailer = fixLine + unpubLine + statusBar + gateLine;
 
-  const rawLimit = resolveRawJsonLimit(isCoverage, budgetOrLimit, args, value);
+  const rawLimit = value?.operation === 'coverage.gaps'
+    ? Math.max(resolveRawJsonLimit(isCoverage, budgetOrLimit, args, value), 4500)
+    : resolveRawJsonLimit(isCoverage, budgetOrLimit, args, value);
   const jsonBudget = Math.max(256, Math.min(rawLimit, MAX_TOOL_TEXT_CHARS - trailer.length));
   const projected = isCoverage ? slimCoverageResult(value, budgetOrLimit, args) : slimPageView(value);
   const base = typeof projected === 'string'
     ? truncateText(projected, jsonBudget)
-    : fitJsonObject(projected, jsonBudget, isBrowser ? { preserveKeys: BROWSER_PRESERVE_KEYS } : undefined);
+    : fitJsonObject(
+        projected,
+        jsonBudget,
+        isBrowser
+          ? { preserveKeys: BROWSER_PRESERVE_KEYS }
+          : (isCoverage ? { preserveKeys: ['qa_depth_audit', 'high_value_missing_gaps', 'risk_summary', 'branch_quota_gaps'] } : undefined),
+      );
   return [{ type: 'text', text: base + trailer }];
 }
 

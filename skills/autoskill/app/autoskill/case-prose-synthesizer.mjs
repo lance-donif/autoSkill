@@ -123,6 +123,42 @@ const WORD_GLOSSARY = Object.freeze({
   button: '按钮',
   input: '输入框',
   field: '输入框',
+  greeting: '提示语',
+  oneline: '单行文本',
+  line: '文本行',
+  adder: '添加',
+  prompt: '输入弹窗',
+  alert: '警告弹窗',
+  dialog: '弹窗',
+  modal: '弹窗',
+  box: '区域',
+  panel: '面板',
+  section: '区域',
+  header: '页头',
+  footer: '页脚',
+  banner: '横幅',
+  nav: '导航',
+  menu: '菜单',
+  tab: '标签页',
+  table: '表格',
+  row: '行',
+  cell: '单元格',
+  frame: '内嵌框架',
+  iframe: '内嵌框架',
+  link: '链接',
+  error: '错误提示',
+  warning: '警告提示',
+  success: '成功提示',
+  info: '信息提示',
+  notice: '通知',
+  toast: '提示条',
+  badge: '徽标',
+  counter: '计数器',
+  total: '合计',
+  filter: '筛选',
+  sort: '排序',
+  page: '页面',
+  form: '表单',
 });
 
 const PAGE_SLUG_GLOSSARY = Object.freeze({
@@ -205,7 +241,8 @@ function appendNounIfMissing(label, noun) {
   const cleanNoun = String(noun ?? '').replace(/^目标/, '');
   if (!label) return cleanNoun;
   if (!cleanNoun || label.endsWith(cleanNoun)) return label;
-  if (/(?:框|钮|链|项|页|栏|表|单|域|关|件|区)$/.test(label)) return label;
+  if (/(?:框|钮|链|项|页|栏|表|单|域|关|件|区|语|本|示|条|知|标|器|计|架|航|格|行|面)$/.test(label)) return label;
+  if (/[A-Za-z0-9]$/.test(label) && /^[\u4e00-\u9fa5]/.test(cleanNoun)) return `${label} ${cleanNoun}`;
   return `${label}${cleanNoun}`;
 }
 
@@ -548,6 +585,23 @@ function fallbackExpected(actionSteps, ctx) {
   return `成功进入${pageName}，核心内容与交互控件完整展示`;
 }
 
+const DIALOG_TRIGGER_ACTIONS = new Set(['click', 'dblclick', 'select', 'press', 'check', 'uncheck', 'goto', 'reload']);
+
+function reorderPreArmedDialogs(actionSteps) {
+  const ordered = [];
+  for (let i = 0; i < actionSteps.length; i += 1) {
+    const curr = actionSteps[i];
+    const next = actionSteps[i + 1];
+    if (curr?.action === 'dialog' && next && DIALOG_TRIGGER_ACTIONS.has(String(next.action ?? ''))) {
+      ordered.push(next, curr);
+      i += 1;
+      continue;
+    }
+    ordered.push(curr);
+  }
+  return ordered;
+}
+
 export function synthesizeHumanCaseProse({ automation, startUrl, title, pageTitle, controlLabels } = {}) {
   const effectiveUrl = String(startUrl || automation?.start_url || automation?.startUrl || '').trim();
   const ctx = { startUrl: effectiveUrl, title: String(title ?? ''), pageTitle: String(pageTitle ?? ''), controlLabels };
@@ -560,7 +614,7 @@ export function synthesizeHumanCaseProse({ automation, startUrl, title, pageTitl
   if (effectiveUrl && !startsWithGoto) {
     steps.push(`打开${humanizePageName(effectiveUrl, ctx.pageTitle, ctx.title)}`);
   }
-  for (const action of actionSteps) {
+  for (const action of reorderPreArmedDialogs(actionSteps)) {
     const line = describeActionHuman(action, ctx);
     if (line) steps.push(line);
   }
