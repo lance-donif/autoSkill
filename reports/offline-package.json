@@ -1,19 +1,25 @@
 {
   "target": "windows-x64",
-  "autoskill": "3.4.7",
+  "autoskill": "3.4.8",
   "node": "24.15.0",
-  "package_lock_sha256": "f71cddcbdff543516466ebaeb33386cfb7dbb6bd96a01ba662cacf4c931c5c5b",
-  "deps_lock_sha256": "2b93a4f9e8581ff92e7a582a81e5b4b84fb78b09c3f9f9f04f50e76c5e3e6075",
+  "package_lock_sha256": "52bca3908580966631d8429b1aeb49c9072ca44b47434e87bc241e126e38faa4",
+  "deps_lock_sha256": "96bdbe9185f172862d35310f5b9a8d280659b3e65d5ea8a167440f055569e295",
   "chrome_for_testing": "157.0.8103.78",
   "packages": [
     {
       "target": "windows-x64",
-      "autoskill": "3.4.7",
+      "autoskill": "3.4.8",
       "node": "24.15.0",
-      "package_lock_sha256": "f71cddcbdff543516466ebaeb33386cfb7dbb6bd96a01ba662cacf4c931c5c5b",
-      "deps_lock_sha256": "2b93a4f9e8581ff92e7a582a81e5b4b84fb78b09c3f9f9f04f50e76c5e3e6075",
+      "package_lock_sha256": "52bca3908580966631d8429b1aeb49c9072ca44b47434e87bc241e126e38faa4",
+      "deps_lock_sha256": "96bdbe9185f172862d35310f5b9a8d280659b3e65d5ea8a167440f055569e295",
       "chrome_for_testing": "157.0.8103.78",
       "packages": [
+        {
+          "name": "@dagrejs/graphlib",
+          "version": "4.1.0",
+          "file": "@dagrejs__graphlib.tgz",
+          "sha256": "3a79ca58315bc3d2940cd402f1f618a91c747d880c14687f516de68538fb376f"
+        },
         {
           "name": "@koromix/koffi-win32-x64",
           "version": "3.4.0",
@@ -93,6 +99,78 @@
           "sha256": "27903847fc8215e6fc5a33e81490f7baba66403f8aade33771b988cca097728c"
         },
         {
+          "name": "boolbase",
+          "version": "1.0.0",
+          "file": "boolbase.tgz",
+          "sha256": "69628ff8092c5ff940ea4a0f29da98d520615bae138755c9e059033606c6caa8"
+        },
+        {
+          "name": "cheerio",
+          "version": "1.2.0",
+          "file": "cheerio.tgz",
+          "sha256": "56024eb0f315c373a4be57b26f3d956e9618cd2778ad283960c09cc1d4e820ab"
+        },
+        {
+          "name": "cheerio-select",
+          "version": "2.1.0",
+          "file": "cheerio-select.tgz",
+          "sha256": "1c5698cb10db7ca73253a401309d0e758ec379caa088613836bebdb950d6c4cf"
+        },
+        {
+          "name": "cheerio/node_modules/undici",
+          "version": "7.30.5",
+          "file": "cheerio__node_modules__undici.tgz",
+          "sha256": "2c7b9c881bda55177dce0a28b247ab9ec83f992fcc166f022b5840cf31403296"
+        },
+        {
+          "name": "css-select",
+          "version": "5.2.2",
+          "file": "css-select.tgz",
+          "sha256": "ab3c2a9c47abc354e4bb539f66746da87c80ed9e9623f4b0940147d0a1b2ae75"
+        },
+        {
+          "name": "css-what",
+          "version": "6.2.2",
+          "file": "css-what.tgz",
+          "sha256": "275ef51d6c04b5f6e2441d73fa3503c5ac525cd82ef4ca55f022eeacaf227ab0"
+        },
+        {
+          "name": "dom-serializer",
+          "version": "2.0.0",
+          "file": "dom-serializer.tgz",
+          "sha256": "e34511f144fc6b34ce536bd60fb1ed27dd965f07a7c317407e79dd6be9e8f399"
+        },
+        {
+          "name": "domelementtype",
+          "version": "2.3.0",
+          "file": "domelementtype.tgz",
+          "sha256": "c67164b4a994eaeaecbd968c2e5e5415407ae6fb4486bbb470594154e25feb45"
+        },
+        {
+          "name": "domhandler",
+          "version": "5.0.3",
+          "file": "domhandler.tgz",
+          "sha256": "f3952abb7e2635d8e942822d68cfb1fdaba61148d17a1a5692bdd163d6ca4784"
+        },
+        {
+          "name": "domutils",
+          "version": "3.2.2",
+          "file": "domutils.tgz",
+          "sha256": "272918a13e7e093ddc983666954164e098fb2443f06f476f34bf47005e12c140"
+        },
+        {
+          "name": "encoding-sniffer",
+          "version": "0.2.1",
+          "file": "encoding-sniffer.tgz",
+          "sha256": "d580036bfae2f47c1acb11c49f69d93bbed690e1b899219cb63998f516cd7176"
+        },
+        {
+          "name": "entities",
+          "version": "4.5.0",
+          "file": "entities.tgz",
+          "sha256": "6b0c60f7351a0b65bb1fc8dbb9299f09e7ecf6d89103d0651bf369e6f463a632"
+        },
+        {
           "name": "fast-deep-equal",
           "version": "3.1.3",
           "file": "fast-deep-equal.tgz",
@@ -115,6 +193,24 @@
           "version": "1.0.9",
           "file": "guid-typescript.tgz",
           "sha256": "29775e81a4855bc391f853e9285508a465ee50da0ccb562559ae09412a3ababc"
+        },
+        {
+          "name": "htmlparser2",
+          "version": "10.1.0",
+          "file": "htmlparser2.tgz",
+          "sha256": "0651eb776dbf530c8c77fb4ca6ad39fc14863a44eac2486981e78d004fad877d"
+        },
+        {
+          "name": "htmlparser2/node_modules/entities",
+          "version": "7.0.1",
+          "file": "htmlparser2__node_modules__entities.tgz",
+          "sha256": "554b7e2a79fa9eda0439714011fa42d77c6829842faa91e022070015bfd483a0"
+        },
+        {
+          "name": "iconv-lite",
+          "version": "0.6.3",
+          "file": "iconv-lite.tgz",
+          "sha256": "7127ec148f994f031eff658a50dc0629f6010775a8202213b0526ec5e30fc8f4"
         },
         {
           "name": "jpeg-js",
@@ -141,6 +237,12 @@
           "sha256": "68033e466773df7d52c9e59341bb729d83716cd920c56460395724456d646b26"
         },
         {
+          "name": "nth-check",
+          "version": "2.1.1",
+          "file": "nth-check.tgz",
+          "sha256": "45dc0a2bc34205656c0fbe8374c725c04b71b40e739b74c9fc763480c8063642"
+        },
+        {
           "name": "onnxruntime-common",
           "version": "1.31.1",
           "file": "onnxruntime-common.tgz",
@@ -151,6 +253,30 @@
           "version": "1.31.1",
           "file": "onnxruntime-web.tgz",
           "sha256": "bdccdb9fbb9ab537247c0c734e9b1d2b1b338b4f2a09faa58f0dc1cfa27c312c"
+        },
+        {
+          "name": "parse5",
+          "version": "7.3.0",
+          "file": "parse5.tgz",
+          "sha256": "9316ca7af41da9e85071b62b9605aa0a6aaeb0463f833c29e7a331e7898f0420"
+        },
+        {
+          "name": "parse5-htmlparser2-tree-adapter",
+          "version": "7.1.0",
+          "file": "parse5-htmlparser2-tree-adapter.tgz",
+          "sha256": "6655e09d2e9afce36a2a41c01c4114f836032f5b6cf1cac137cd8ae5a6ca96fb"
+        },
+        {
+          "name": "parse5-parser-stream",
+          "version": "7.1.2",
+          "file": "parse5-parser-stream.tgz",
+          "sha256": "703cb6bc8ac15575f5c485077fc05f68853ad723a42613737818d5496aeaa7de"
+        },
+        {
+          "name": "parse5/node_modules/entities",
+          "version": "6.0.1",
+          "file": "parse5__node_modules__entities.tgz",
+          "sha256": "a4de957ab0852f6c91eae59a6000ced5a25a04f0b6e1c3062fbad732a6b5479d"
         },
         {
           "name": "platform",
@@ -183,6 +309,12 @@
           "sha256": "cb694a4965908f7775a0c757f00cf4e624d193cd71d77988fbcca0f597b88d82"
         },
         {
+          "name": "safer-buffer",
+          "version": "2.1.2",
+          "file": "safer-buffer.tgz",
+          "sha256": "78812f65ae3b98071ce1c9bacbe0666f4220d0b2753c2a11530eb27df440a3b3"
+        },
+        {
           "name": "tldts",
           "version": "7.6.4",
           "file": "tldts.tgz",
@@ -211,6 +343,24 @@
           "version": "8.9.0",
           "file": "undici-types.tgz",
           "sha256": "3a587851ccbf1021b20eac8a38eb819d7e2a1ab77aa477cb24cae5473a3e78c6"
+        },
+        {
+          "name": "whatwg-encoding",
+          "version": "3.1.1",
+          "file": "whatwg-encoding.tgz",
+          "sha256": "86295e4f0565d4d0de730180dcc32ccf8c4a001831d361a1493b4e9a25e5c8d3"
+        },
+        {
+          "name": "whatwg-mimetype",
+          "version": "4.0.0",
+          "file": "whatwg-mimetype.tgz",
+          "sha256": "d1618a0f551c0b9d770f9ae15b54313956713d1430298e59dfc4f5d4b4bb5183"
+        },
+        {
+          "name": "xstate",
+          "version": "5.33.5",
+          "file": "xstate.tgz",
+          "sha256": "0c6e39a3255ecf6772dfeeff2a2424d18794203e63515ae4f7de88601f4cfa75"
         }
       ],
       "sources": {
@@ -234,8 +384,8 @@
       "auto_update": false,
       "runtime_files": 80,
       "file": "autoSkill-Windows-x64-Offline.zip",
-      "bytes": 267233563,
-      "sha256": "4b2f0a7d198c55d5db79c6d59c94c79a2b35ec3a592d42f0c16afb65e7308f21",
+      "bytes": 269278880,
+      "sha256": "1f37fc1cf44fd004e4be47c092b1e98dd6de9636861bd5a4cec4de96d281a1b0",
       "ui_files": {
         "autoskill/app/ui/css/base.css": "ea87583b1d9c2343d7b3eef1e61c31fd3ceeecbbb413262ea7eb254e22902269",
         "autoskill/app/ui/css/components.css": "0caa653630956a3b61e2316f622a8446aef45979f6688ad279529d6d7976c1cf",
@@ -293,17 +443,23 @@
         "runtime_files_verified": 80,
         "uploaded_digest_verified": true
       },
-      "asset_id": 882836090,
-      "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.7/autoSkill-Windows-x64-Offline.zip"
+      "asset_id": 887735402,
+      "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.8/autoSkill-Windows-x64-Offline.zip"
     },
     {
       "target": "linux-x64",
-      "autoskill": "3.4.7",
+      "autoskill": "3.4.8",
       "node": "24.15.0",
-      "package_lock_sha256": "f71cddcbdff543516466ebaeb33386cfb7dbb6bd96a01ba662cacf4c931c5c5b",
-      "deps_lock_sha256": "2b93a4f9e8581ff92e7a582a81e5b4b84fb78b09c3f9f9f04f50e76c5e3e6075",
+      "package_lock_sha256": "52bca3908580966631d8429b1aeb49c9072ca44b47434e87bc241e126e38faa4",
+      "deps_lock_sha256": "96bdbe9185f172862d35310f5b9a8d280659b3e65d5ea8a167440f055569e295",
       "chrome_for_testing": "157.0.8103.78",
       "packages": [
+        {
+          "name": "@dagrejs/graphlib",
+          "version": "4.1.0",
+          "file": "@dagrejs__graphlib.tgz",
+          "sha256": "3a79ca58315bc3d2940cd402f1f618a91c747d880c14687f516de68538fb376f"
+        },
         {
           "name": "@koromix/koffi-linux-x64",
           "version": "3.4.0",
@@ -383,6 +539,78 @@
           "sha256": "27903847fc8215e6fc5a33e81490f7baba66403f8aade33771b988cca097728c"
         },
         {
+          "name": "boolbase",
+          "version": "1.0.0",
+          "file": "boolbase.tgz",
+          "sha256": "69628ff8092c5ff940ea4a0f29da98d520615bae138755c9e059033606c6caa8"
+        },
+        {
+          "name": "cheerio",
+          "version": "1.2.0",
+          "file": "cheerio.tgz",
+          "sha256": "56024eb0f315c373a4be57b26f3d956e9618cd2778ad283960c09cc1d4e820ab"
+        },
+        {
+          "name": "cheerio-select",
+          "version": "2.1.0",
+          "file": "cheerio-select.tgz",
+          "sha256": "1c5698cb10db7ca73253a401309d0e758ec379caa088613836bebdb950d6c4cf"
+        },
+        {
+          "name": "cheerio/node_modules/undici",
+          "version": "7.30.5",
+          "file": "cheerio__node_modules__undici.tgz",
+          "sha256": "2c7b9c881bda55177dce0a28b247ab9ec83f992fcc166f022b5840cf31403296"
+        },
+        {
+          "name": "css-select",
+          "version": "5.2.2",
+          "file": "css-select.tgz",
+          "sha256": "ab3c2a9c47abc354e4bb539f66746da87c80ed9e9623f4b0940147d0a1b2ae75"
+        },
+        {
+          "name": "css-what",
+          "version": "6.2.2",
+          "file": "css-what.tgz",
+          "sha256": "275ef51d6c04b5f6e2441d73fa3503c5ac525cd82ef4ca55f022eeacaf227ab0"
+        },
+        {
+          "name": "dom-serializer",
+          "version": "2.0.0",
+          "file": "dom-serializer.tgz",
+          "sha256": "e34511f144fc6b34ce536bd60fb1ed27dd965f07a7c317407e79dd6be9e8f399"
+        },
+        {
+          "name": "domelementtype",
+          "version": "2.3.0",
+          "file": "domelementtype.tgz",
+          "sha256": "c67164b4a994eaeaecbd968c2e5e5415407ae6fb4486bbb470594154e25feb45"
+        },
+        {
+          "name": "domhandler",
+          "version": "5.0.3",
+          "file": "domhandler.tgz",
+          "sha256": "f3952abb7e2635d8e942822d68cfb1fdaba61148d17a1a5692bdd163d6ca4784"
+        },
+        {
+          "name": "domutils",
+          "version": "3.2.2",
+          "file": "domutils.tgz",
+          "sha256": "272918a13e7e093ddc983666954164e098fb2443f06f476f34bf47005e12c140"
+        },
+        {
+          "name": "encoding-sniffer",
+          "version": "0.2.1",
+          "file": "encoding-sniffer.tgz",
+          "sha256": "d580036bfae2f47c1acb11c49f69d93bbed690e1b899219cb63998f516cd7176"
+        },
+        {
+          "name": "entities",
+          "version": "4.5.0",
+          "file": "entities.tgz",
+          "sha256": "6b0c60f7351a0b65bb1fc8dbb9299f09e7ecf6d89103d0651bf369e6f463a632"
+        },
+        {
           "name": "fast-deep-equal",
           "version": "3.1.3",
           "file": "fast-deep-equal.tgz",
@@ -405,6 +633,24 @@
           "version": "1.0.9",
           "file": "guid-typescript.tgz",
           "sha256": "29775e81a4855bc391f853e9285508a465ee50da0ccb562559ae09412a3ababc"
+        },
+        {
+          "name": "htmlparser2",
+          "version": "10.1.0",
+          "file": "htmlparser2.tgz",
+          "sha256": "0651eb776dbf530c8c77fb4ca6ad39fc14863a44eac2486981e78d004fad877d"
+        },
+        {
+          "name": "htmlparser2/node_modules/entities",
+          "version": "7.0.1",
+          "file": "htmlparser2__node_modules__entities.tgz",
+          "sha256": "554b7e2a79fa9eda0439714011fa42d77c6829842faa91e022070015bfd483a0"
+        },
+        {
+          "name": "iconv-lite",
+          "version": "0.6.3",
+          "file": "iconv-lite.tgz",
+          "sha256": "7127ec148f994f031eff658a50dc0629f6010775a8202213b0526ec5e30fc8f4"
         },
         {
           "name": "jpeg-js",
@@ -431,6 +677,12 @@
           "sha256": "68033e466773df7d52c9e59341bb729d83716cd920c56460395724456d646b26"
         },
         {
+          "name": "nth-check",
+          "version": "2.1.1",
+          "file": "nth-check.tgz",
+          "sha256": "45dc0a2bc34205656c0fbe8374c725c04b71b40e739b74c9fc763480c8063642"
+        },
+        {
           "name": "onnxruntime-common",
           "version": "1.31.1",
           "file": "onnxruntime-common.tgz",
@@ -441,6 +693,30 @@
           "version": "1.31.1",
           "file": "onnxruntime-web.tgz",
           "sha256": "bdccdb9fbb9ab537247c0c734e9b1d2b1b338b4f2a09faa58f0dc1cfa27c312c"
+        },
+        {
+          "name": "parse5",
+          "version": "7.3.0",
+          "file": "parse5.tgz",
+          "sha256": "9316ca7af41da9e85071b62b9605aa0a6aaeb0463f833c29e7a331e7898f0420"
+        },
+        {
+          "name": "parse5-htmlparser2-tree-adapter",
+          "version": "7.1.0",
+          "file": "parse5-htmlparser2-tree-adapter.tgz",
+          "sha256": "6655e09d2e9afce36a2a41c01c4114f836032f5b6cf1cac137cd8ae5a6ca96fb"
+        },
+        {
+          "name": "parse5-parser-stream",
+          "version": "7.1.2",
+          "file": "parse5-parser-stream.tgz",
+          "sha256": "703cb6bc8ac15575f5c485077fc05f68853ad723a42613737818d5496aeaa7de"
+        },
+        {
+          "name": "parse5/node_modules/entities",
+          "version": "6.0.1",
+          "file": "parse5__node_modules__entities.tgz",
+          "sha256": "a4de957ab0852f6c91eae59a6000ced5a25a04f0b6e1c3062fbad732a6b5479d"
         },
         {
           "name": "platform",
@@ -473,6 +749,12 @@
           "sha256": "cb694a4965908f7775a0c757f00cf4e624d193cd71d77988fbcca0f597b88d82"
         },
         {
+          "name": "safer-buffer",
+          "version": "2.1.2",
+          "file": "safer-buffer.tgz",
+          "sha256": "78812f65ae3b98071ce1c9bacbe0666f4220d0b2753c2a11530eb27df440a3b3"
+        },
+        {
           "name": "tldts",
           "version": "7.6.4",
           "file": "tldts.tgz",
@@ -501,6 +783,24 @@
           "version": "8.9.0",
           "file": "undici-types.tgz",
           "sha256": "3a587851ccbf1021b20eac8a38eb819d7e2a1ab77aa477cb24cae5473a3e78c6"
+        },
+        {
+          "name": "whatwg-encoding",
+          "version": "3.1.1",
+          "file": "whatwg-encoding.tgz",
+          "sha256": "86295e4f0565d4d0de730180dcc32ccf8c4a001831d361a1493b4e9a25e5c8d3"
+        },
+        {
+          "name": "whatwg-mimetype",
+          "version": "4.0.0",
+          "file": "whatwg-mimetype.tgz",
+          "sha256": "d1618a0f551c0b9d770f9ae15b54313956713d1430298e59dfc4f5d4b4bb5183"
+        },
+        {
+          "name": "xstate",
+          "version": "5.33.5",
+          "file": "xstate.tgz",
+          "sha256": "0c6e39a3255ecf6772dfeeff2a2424d18794203e63515ae4f7de88601f4cfa75"
         }
       ],
       "sources": {
@@ -528,8 +828,8 @@
       "uos_hardware_verified": false,
       "browser_compatibility": "Chrome requires system shared libraries; older UOS may need its own Chromium",
       "file": "autoSkill-Linux-x64-Offline.zip",
-      "bytes": 261681998,
-      "sha256": "64467bf470346735f7a26c53b0557ad48a6e5e36908a2d3230ffa8b567291a90",
+      "bytes": 263727329,
+      "sha256": "1d8be84e19434fea97c4f21b69851bfec1f4e19ea4de7a968b1ab7828ddb12a4",
       "ui_files": {
         "autoskill/app/ui/css/base.css": "ea87583b1d9c2343d7b3eef1e61c31fd3ceeecbbb413262ea7eb254e22902269",
         "autoskill/app/ui/css/components.css": "0caa653630956a3b61e2316f622a8446aef45979f6688ad279529d6d7976c1cf",
@@ -587,17 +887,23 @@
         "runtime_files_verified": 85,
         "uploaded_digest_verified": true
       },
-      "asset_id": 882836088,
-      "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.7/autoSkill-Linux-x64-Offline.zip"
+      "asset_id": 887735405,
+      "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.8/autoSkill-Linux-x64-Offline.zip"
     },
     {
       "target": "linux-arm64",
-      "autoskill": "3.4.7",
+      "autoskill": "3.4.8",
       "node": "24.15.0",
-      "package_lock_sha256": "f71cddcbdff543516466ebaeb33386cfb7dbb6bd96a01ba662cacf4c931c5c5b",
-      "deps_lock_sha256": "2b93a4f9e8581ff92e7a582a81e5b4b84fb78b09c3f9f9f04f50e76c5e3e6075",
+      "package_lock_sha256": "52bca3908580966631d8429b1aeb49c9072ca44b47434e87bc241e126e38faa4",
+      "deps_lock_sha256": "96bdbe9185f172862d35310f5b9a8d280659b3e65d5ea8a167440f055569e295",
       "chrome_for_testing": "157.0.8103.78",
       "packages": [
+        {
+          "name": "@dagrejs/graphlib",
+          "version": "4.1.0",
+          "file": "@dagrejs__graphlib.tgz",
+          "sha256": "3a79ca58315bc3d2940cd402f1f618a91c747d880c14687f516de68538fb376f"
+        },
         {
           "name": "@koromix/koffi-linux-arm64",
           "version": "3.4.0",
@@ -677,6 +983,78 @@
           "sha256": "27903847fc8215e6fc5a33e81490f7baba66403f8aade33771b988cca097728c"
         },
         {
+          "name": "boolbase",
+          "version": "1.0.0",
+          "file": "boolbase.tgz",
+          "sha256": "69628ff8092c5ff940ea4a0f29da98d520615bae138755c9e059033606c6caa8"
+        },
+        {
+          "name": "cheerio",
+          "version": "1.2.0",
+          "file": "cheerio.tgz",
+          "sha256": "56024eb0f315c373a4be57b26f3d956e9618cd2778ad283960c09cc1d4e820ab"
+        },
+        {
+          "name": "cheerio-select",
+          "version": "2.1.0",
+          "file": "cheerio-select.tgz",
+          "sha256": "1c5698cb10db7ca73253a401309d0e758ec379caa088613836bebdb950d6c4cf"
+        },
+        {
+          "name": "cheerio/node_modules/undici",
+          "version": "7.30.5",
+          "file": "cheerio__node_modules__undici.tgz",
+          "sha256": "2c7b9c881bda55177dce0a28b247ab9ec83f992fcc166f022b5840cf31403296"
+        },
+        {
+          "name": "css-select",
+          "version": "5.2.2",
+          "file": "css-select.tgz",
+          "sha256": "ab3c2a9c47abc354e4bb539f66746da87c80ed9e9623f4b0940147d0a1b2ae75"
+        },
+        {
+          "name": "css-what",
+          "version": "6.2.2",
+          "file": "css-what.tgz",
+          "sha256": "275ef51d6c04b5f6e2441d73fa3503c5ac525cd82ef4ca55f022eeacaf227ab0"
+        },
+        {
+          "name": "dom-serializer",
+          "version": "2.0.0",
+          "file": "dom-serializer.tgz",
+          "sha256": "e34511f144fc6b34ce536bd60fb1ed27dd965f07a7c317407e79dd6be9e8f399"
+        },
+        {
+          "name": "domelementtype",
+          "version": "2.3.0",
+          "file": "domelementtype.tgz",
+          "sha256": "c67164b4a994eaeaecbd968c2e5e5415407ae6fb4486bbb470594154e25feb45"
+        },
+        {
+          "name": "domhandler",
+          "version": "5.0.3",
+          "file": "domhandler.tgz",
+          "sha256": "f3952abb7e2635d8e942822d68cfb1fdaba61148d17a1a5692bdd163d6ca4784"
+        },
+        {
+          "name": "domutils",
+          "version": "3.2.2",
+          "file": "domutils.tgz",
+          "sha256": "272918a13e7e093ddc983666954164e098fb2443f06f476f34bf47005e12c140"
+        },
+        {
+          "name": "encoding-sniffer",
+          "version": "0.2.1",
+          "file": "encoding-sniffer.tgz",
+          "sha256": "d580036bfae2f47c1acb11c49f69d93bbed690e1b899219cb63998f516cd7176"
+        },
+        {
+          "name": "entities",
+          "version": "4.5.0",
+          "file": "entities.tgz",
+          "sha256": "6b0c60f7351a0b65bb1fc8dbb9299f09e7ecf6d89103d0651bf369e6f463a632"
+        },
+        {
           "name": "fast-deep-equal",
           "version": "3.1.3",
           "file": "fast-deep-equal.tgz",
@@ -699,6 +1077,24 @@
           "version": "1.0.9",
           "file": "guid-typescript.tgz",
           "sha256": "29775e81a4855bc391f853e9285508a465ee50da0ccb562559ae09412a3ababc"
+        },
+        {
+          "name": "htmlparser2",
+          "version": "10.1.0",
+          "file": "htmlparser2.tgz",
+          "sha256": "0651eb776dbf530c8c77fb4ca6ad39fc14863a44eac2486981e78d004fad877d"
+        },
+        {
+          "name": "htmlparser2/node_modules/entities",
+          "version": "7.0.1",
+          "file": "htmlparser2__node_modules__entities.tgz",
+          "sha256": "554b7e2a79fa9eda0439714011fa42d77c6829842faa91e022070015bfd483a0"
+        },
+        {
+          "name": "iconv-lite",
+          "version": "0.6.3",
+          "file": "iconv-lite.tgz",
+          "sha256": "7127ec148f994f031eff658a50dc0629f6010775a8202213b0526ec5e30fc8f4"
         },
         {
           "name": "jpeg-js",
@@ -725,6 +1121,12 @@
           "sha256": "68033e466773df7d52c9e59341bb729d83716cd920c56460395724456d646b26"
         },
         {
+          "name": "nth-check",
+          "version": "2.1.1",
+          "file": "nth-check.tgz",
+          "sha256": "45dc0a2bc34205656c0fbe8374c725c04b71b40e739b74c9fc763480c8063642"
+        },
+        {
           "name": "onnxruntime-common",
           "version": "1.31.1",
           "file": "onnxruntime-common.tgz",
@@ -735,6 +1137,30 @@
           "version": "1.31.1",
           "file": "onnxruntime-web.tgz",
           "sha256": "bdccdb9fbb9ab537247c0c734e9b1d2b1b338b4f2a09faa58f0dc1cfa27c312c"
+        },
+        {
+          "name": "parse5",
+          "version": "7.3.0",
+          "file": "parse5.tgz",
+          "sha256": "9316ca7af41da9e85071b62b9605aa0a6aaeb0463f833c29e7a331e7898f0420"
+        },
+        {
+          "name": "parse5-htmlparser2-tree-adapter",
+          "version": "7.1.0",
+          "file": "parse5-htmlparser2-tree-adapter.tgz",
+          "sha256": "6655e09d2e9afce36a2a41c01c4114f836032f5b6cf1cac137cd8ae5a6ca96fb"
+        },
+        {
+          "name": "parse5-parser-stream",
+          "version": "7.1.2",
+          "file": "parse5-parser-stream.tgz",
+          "sha256": "703cb6bc8ac15575f5c485077fc05f68853ad723a42613737818d5496aeaa7de"
+        },
+        {
+          "name": "parse5/node_modules/entities",
+          "version": "6.0.1",
+          "file": "parse5__node_modules__entities.tgz",
+          "sha256": "a4de957ab0852f6c91eae59a6000ced5a25a04f0b6e1c3062fbad732a6b5479d"
         },
         {
           "name": "platform",
@@ -767,6 +1193,12 @@
           "sha256": "cb694a4965908f7775a0c757f00cf4e624d193cd71d77988fbcca0f597b88d82"
         },
         {
+          "name": "safer-buffer",
+          "version": "2.1.2",
+          "file": "safer-buffer.tgz",
+          "sha256": "78812f65ae3b98071ce1c9bacbe0666f4220d0b2753c2a11530eb27df440a3b3"
+        },
+        {
           "name": "tldts",
           "version": "7.6.4",
           "file": "tldts.tgz",
@@ -795,6 +1227,24 @@
           "version": "8.9.0",
           "file": "undici-types.tgz",
           "sha256": "3a587851ccbf1021b20eac8a38eb819d7e2a1ab77aa477cb24cae5473a3e78c6"
+        },
+        {
+          "name": "whatwg-encoding",
+          "version": "3.1.1",
+          "file": "whatwg-encoding.tgz",
+          "sha256": "86295e4f0565d4d0de730180dcc32ccf8c4a001831d361a1493b4e9a25e5c8d3"
+        },
+        {
+          "name": "whatwg-mimetype",
+          "version": "4.0.0",
+          "file": "whatwg-mimetype.tgz",
+          "sha256": "d1618a0f551c0b9d770f9ae15b54313956713d1430298e59dfc4f5d4b4bb5183"
+        },
+        {
+          "name": "xstate",
+          "version": "5.33.5",
+          "file": "xstate.tgz",
+          "sha256": "0c6e39a3255ecf6772dfeeff2a2424d18794203e63515ae4f7de88601f4cfa75"
         }
       ],
       "sources": {
@@ -822,8 +1272,8 @@
       "uos_hardware_verified": false,
       "browser_compatibility": "Chrome requires system shared libraries; older UOS may need its own Chromium",
       "file": "autoSkill-Linux-arm64-Offline.zip",
-      "bytes": 264118874,
-      "sha256": "3b7760733580a18328a51c8a41defd69c11e34fcae9b86dcbf49bb91c03ec892",
+      "bytes": 266164207,
+      "sha256": "dea9a7500960f2b17fa4065da826a7fd7fa6786b7c8c156dbc1a202e73861a23",
       "ui_files": {
         "autoskill/app/ui/css/base.css": "ea87583b1d9c2343d7b3eef1e61c31fd3ceeecbbb413262ea7eb254e22902269",
         "autoskill/app/ui/css/components.css": "0caa653630956a3b61e2316f622a8446aef45979f6688ad279529d6d7976c1cf",
@@ -881,8 +1331,8 @@
         "runtime_files_verified": 85,
         "uploaded_digest_verified": true
       },
-      "asset_id": 882836085,
-      "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.7/autoSkill-Linux-arm64-Offline.zip"
+      "asset_id": 887735404,
+      "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.8/autoSkill-Linux-arm64-Offline.zip"
     }
   ],
   "sources": {
@@ -906,8 +1356,8 @@
   "auto_update": false,
   "runtime_files": 80,
   "file": "autoSkill-Windows-x64-Offline.zip",
-  "bytes": 267233563,
-  "sha256": "4b2f0a7d198c55d5db79c6d59c94c79a2b35ec3a592d42f0c16afb65e7308f21",
+  "bytes": 269278880,
+  "sha256": "1f37fc1cf44fd004e4be47c092b1e98dd6de9636861bd5a4cec4de96d281a1b0",
   "ui_files": {
     "autoskill/app/ui/css/base.css": "ea87583b1d9c2343d7b3eef1e61c31fd3ceeecbbb413262ea7eb254e22902269",
     "autoskill/app/ui/css/components.css": "0caa653630956a3b61e2316f622a8446aef45979f6688ad279529d6d7976c1cf",
@@ -963,39 +1413,39 @@
     "zip_crc_ok": true,
     "uploaded_digest_verified": true
   },
-  "asset_id": 882836090,
-  "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.7/autoSkill-Windows-x64-Offline.zip",
+  "asset_id": 887735402,
+  "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.8/autoSkill-Windows-x64-Offline.zip",
   "package_count": 3,
-  "tag": "v3.4.7",
-  "built_from_commit": "c53e1ffba542a2d17eafa2d61ea981b1f275e8bd",
-  "release_id": 482577694,
-  "release_url": "https://github.com/lance-donif/autoSkill/releases/tag/v3.4.7",
+  "tag": "v3.4.8",
+  "built_from_commit": "c943d1d92fec7270dffacd3b314ee10732592100",
+  "release_id": 484048672,
+  "release_url": "https://github.com/lance-donif/autoSkill/releases/tag/v3.4.8",
   "incremental_asset": {
     "file": "autoSkill-Incremental.zip",
-    "version": "3.4.7",
-    "file_count": 366,
-    "bytes": 1656079,
-    "sha256": "03c8514af1b9d9687da1e642e57c77ac1c8cbfb1461882614c1ac3365632e564",
-    "package_lock_sha256": "f71cddcbdff543516466ebaeb33386cfb7dbb6bd96a01ba662cacf4c931c5c5b",
-    "deps_lock_sha256": "2b93a4f9e8581ff92e7a582a81e5b4b84fb78b09c3f9f9f04f50e76c5e3e6075",
-    "runtime_deps_sha256": "bd454b1a56ea3c9c5c856e50b658c8a184bc263218cd8c1769e73bec98382d5b",
-    "raw_package_lock_sha256": "f71cddcbdff543516466ebaeb33386cfb7dbb6bd96a01ba662cacf4c931c5c5b",
-    "asset_id": 882836608,
-    "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.7/autoSkill-Incremental.zip"
+    "version": "3.4.8",
+    "file_count": 372,
+    "bytes": 1708655,
+    "sha256": "ec7adc562d98af1a9fcd23f1527b46bb9fb5d28beab797d60f52db173eb1f349",
+    "package_lock_sha256": "52bca3908580966631d8429b1aeb49c9072ca44b47434e87bc241e126e38faa4",
+    "deps_lock_sha256": "96bdbe9185f172862d35310f5b9a8d280659b3e65d5ea8a167440f055569e295",
+    "runtime_deps_sha256": "0cee53b33974b1b89e54022a1dbed2bdb0a254e98017e5c634d10c21d4205694",
+    "raw_package_lock_sha256": "52bca3908580966631d8429b1aeb49c9072ca44b47434e87bc241e126e38faa4",
+    "asset_id": 887735887,
+    "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.8/autoSkill-Incremental.zip"
   },
   "checksum_asset": {
     "file": "SHA256SUMS.txt",
     "bytes": 390,
-    "sha256": "cf96e719f32f6a60d035023ab4e25f56cee23a6780a314e818153063ab404be7",
-    "asset_id": 882836696,
-    "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.7/SHA256SUMS.txt"
+    "sha256": "49a9213af0420834e5043a7f8c2ee8bf3a2861dcbc763a434dc4500a3cd1494f",
+    "asset_id": 887735941,
+    "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.8/SHA256SUMS.txt"
   },
   "verification_asset": {
     "file": "offline-verification.json",
     "bytes": 5509,
-    "sha256": "ba1c3365ac46b165006a90b5891ac25f685a691416323d196e3222bc195a4363",
-    "asset_id": 882836629,
-    "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.7/offline-verification.json"
+    "sha256": "77420c549b5c01c535a663d4dd6274a3f2d1ea99538b9309c9c13b39b09a94aa",
+    "asset_id": 887735895,
+    "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.8/offline-verification.json"
   },
   "real_dsh_agent_sandbox_verified": false,
   "uos_hardware_verified": false
