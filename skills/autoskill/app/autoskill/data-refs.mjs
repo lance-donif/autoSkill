@@ -32,7 +32,7 @@ export function isAbsolute(value) {
 function inside(root, remainder) {
   if (remainder.some((part) => part === '..')) throw new Error('数据引用不能离开当前数据根');
   const candidate = resolvePath(root, ...remainder);
-  if (!isInside(root, candidate) || !isInside(root, canonicalPath(candidate))) {
+  if (!isInside(root, candidate) || !isInside(canonicalPath(root), canonicalPath(candidate))) {
     throw new Error('数据引用指向数据根以外的链接目标');
   }
   return candidate;

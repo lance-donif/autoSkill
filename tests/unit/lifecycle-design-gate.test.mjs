@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { resolveBudgetTier, simulateBudgetTier } from '../../plugin/context-budget.mjs';
 import {
   projectCheckpointForPhase,
@@ -130,9 +131,9 @@ describe('Agent 03 Acceptance — 9-State Lifecycle, Design Persistence/Idempote
       writeFileSync(
         probeScript,
         [
-          `import * as database from '${join(process.cwd(), 'skills/autoskill/app/autoskill/database.mjs')}';`,
-          `import * as paths from '${join(process.cwd(), 'skills/autoskill/app/autoskill/paths.mjs')}';`,
-          `import * as testingMod from '${join(process.cwd(), 'skills/autoskill/app/autoskill/testing/index.mjs')}';`,
+          `import * as database from '${pathToFileURL(join(process.cwd(), 'skills/autoskill/app/autoskill/database.mjs')).href}';`,
+          `import * as paths from '${pathToFileURL(join(process.cwd(), 'skills/autoskill/app/autoskill/paths.mjs')).href}';`,
+          `import * as testingMod from '${pathToFileURL(join(process.cwd(), 'skills/autoskill/app/autoskill/testing/index.mjs')).href}';`,
           'const root = process.argv[2];',
           'const pid = process.argv[3];',
           'database.init(root);',

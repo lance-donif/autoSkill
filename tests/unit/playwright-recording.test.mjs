@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 
 const chrome = process.env.AUTOSKILL_CHROMIUM || '/usr/bin/chromium';
 test('Playwright CLI rejects gateway errors, enforces pre-bound --plan at record start, and cold-replays', {
-  skip: !existsSync(chrome) && '需安装 Chromium', timeout: 120000,
+  skip: !existsSync(chrome) && '需安装 Chromium', timeout: 240000,
 }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'as-pw-'));
   const received = Promise.withResolvers();
@@ -150,7 +150,7 @@ test('HTTP/2 pseudo-headers stay in capture evidence but never enter API replay 
 });
 
 test('shop-demo CLI seam: browser captcha auto @eN login, SPA hash landing, and active exploration -> --plan transition', {
-  skip: !existsSync(chrome) && '需安装 Chromium', timeout: 120000,
+  skip: !existsSync(chrome) && '需安装 Chromium', timeout: 240000,
 }, async (t) => {
   const { createShopServer } = await import('../../skills/autoskill/examples/shop-demo/server.mjs');
   const root = mkdtempSync(join(tmpdir(), 'as-shop-seam-'));

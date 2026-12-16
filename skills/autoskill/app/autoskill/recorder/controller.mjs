@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, } from 'node:
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright-core';
 import { DIALOG_BLOCKED } from './transport.mjs';
 import {
@@ -89,7 +90,17 @@ async function launch({ executablePath, stateFile, headed, ignoreHTTPSErrors, or
     args: [...QUIET_CHROME_ARGS, '--remote-debugging-port=0', ...(headed ? ['--start-maximized'] : [])],
   });
   state.context = context;
-  const [port, path] = readFileSync(join(profile, 'DevToolsActivePort'), 'utf8').trim().split(/\r?\n/);
+  let activePortRaw = '';
+  for (let attempt = 0; attempt < 15; attempt += 1) {
+    try {
+      activePortRaw = readFileSync(join(profile, 'DevToolsActivePort'), 'utf8').trim();
+      if (activePortRaw) break;
+    } catch (err) {
+      if (attempt === 14 || !['EBUSY', 'ENOENT', 'EPERM'].includes(err?.code)) throw err;
+    }
+    await delay(40);
+  }
+  const [port, path] = activePortRaw.split(/\r?\n/);
   state.cdpUrl = 'ws://127.0.0.1:' + port + path;
   if (origin) {
     const allowedUrl = new URL(toBrowserLoopbackUrl(origin));

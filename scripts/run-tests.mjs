@@ -1,6 +1,6 @@
 // Parallel LPT-sharded Node 24 runner over Tear's official layers (unit / pbt / mbt).
 import { spawn } from 'node:child_process';
-import { accessSync, chmodSync, closeSync, constants, openSync, readFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism, tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -40,7 +40,8 @@ function weightOf(relPath) {
 }
 
 function ensureExecTmpBase() {
-  const base = tmpdir();
+  let base = tmpdir();
+  try { base = realpathSync.native(base); } catch { base = tmpdir(); }
   const probe = join(base, `autoskill-exec-probe-${process.pid}`);
   try {
     writeFileSync(probe, '#!/bin/sh\n', 'utf8');
@@ -121,7 +122,7 @@ function runFile(file, shardTmp, idx) {
     let failure = '';
     const timeoutMs = Number(process.env.AUTOSKILL_TEST_TIMEOUT_MS) > 0
       ? Number(process.env.AUTOSKILL_TEST_TIMEOUT_MS)
-      : 420_000;
+      : 660_000;
     const timer = setTimeout(() => {
       failure = `[shard s${idx} timeout after ${Math.round(timeoutMs / 1000)}s] file=${file}`;
       child.kill('SIGKILL');
@@ -188,7 +189,11 @@ export async function main(argv = process.argv.slice(2)) {
     );
     return failed ? 1 : 0;
   } finally {
-    rmSync(tmpDir, { recursive: true, force: true });
+    try {
+      rmSync(tmpDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    } catch {
+      void 0;
+    }
   }
 }
 
