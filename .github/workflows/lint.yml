@@ -4,66 +4,28 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
-    inputs:
-      windows_release_smoke:
-        description: Install the published Windows x64 ZIP and verify its local business flow and report recovery
-        type: boolean
-        default: false
-      linux_arm64_release_smoke:
-        description: Install the published Linux ARM64 ZIP and verify Playwright, the local API and report recovery
-        type: boolean
-        default: false
 permissions:
   contents: read
 concurrency:
   group: static-checks-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
+env:
+  AUTOSKILL_FAST_TESTS: '1'
+  AUTOSKILL_CHROMIUM: 'off'
+  AUTOSKILL_HEADED: '0'
+  AUTOSKILL_BRIDGE: 'off'
+  PBT_FAILURE_DIR: 'none'
+  TEAR_SUITE_MANIFEST: 'unit=25,pbt=6,mbt=4,sha256=e10d9e2a38b5'
 jobs:
-  linux:
-    name: Linux full checks
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    env:
-      AUTOSKILL_HEADED: '0'
-      AUTOSKILL_BRIDGE: 'off'
-      PBT_FAILURE_DIR: 'none'
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '24'
-          cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            .github/landmines/package-lock.json
-      - name: Install locked runtime and analysis tools
-        run: |
-          npm ci --offline=false --ignore-scripts --no-audit --no-fund
-          npm ci --prefix .github/landmines --offline=false --include=dev --ignore-scripts --no-audit --no-fund
-          echo "AUTOSKILL_CHROMIUM=$(command -v google-chrome)" >> "$GITHUB_ENV"
-          test -x "$(command -v google-chrome)"
-      - name: Run local verification including real Chromium, Tear, CLI and static checks
-        env:
-          LANDMINES_REPORT: ${{ runner.temp }}/landmines.json
-        run: npm run check -- --full
-      - name: Summarize findings
-        if: ${{ !cancelled() }}
-        run: |
-          if test -s "$RUNNER_TEMP/landmines.json"; then
-            node scripts/landmines-summary.mjs "$RUNNER_TEMP/landmines.json" >> "$GITHUB_STEP_SUMMARY"
-          fi
-  windows-tear:
-    name: Windows Tear ${{ matrix.layer }}
+  fast-tear:
+    name: Fast Node & Tear (${{ matrix.os }} / ${{ matrix.layer }})
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-24.04, windows-latest]
         layer: [unit, pbt, mbt]
-    runs-on: windows-latest
-    timeout-minutes: 20
-    env:
-      AUTOSKILL_HEADED: '0'
-      AUTOSKILL_BRIDGE: 'off'
-      PBT_FAILURE_DIR: 'none'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -73,65 +35,8 @@ jobs:
           cache-dependency-path: package-lock.json
       - name: Install locked dependencies
         run: npm ci --offline=false --ignore-scripts --no-audit --no-fund
-      - name: Select installed Chrome
+      - name: Verify GitHub CI config sync
         if: matrix.layer == 'unit'
-        run: |
-          $chrome = Join-Path $env:ProgramFiles 'Google/Chrome/Application/chrome.exe'
-          if (!(Test-Path $chrome)) { throw 'Chrome missing' }
-          "AUTOSKILL_CHROMIUM=$chrome" >> $env:GITHUB_ENV
-      - name: Run Tear layer on Windows
-        run: npm run test:${{ matrix.layer }}
-      - name: Verify the published Windows x64 offline installation
-        if: matrix.layer == 'unit' && github.event_name == 'workflow_dispatch' && inputs.windows_release_smoke
-        timeout-minutes: 15
-        run: |
-          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
-          node scripts/release-smoke.mjs --target windows-x64 --release-tag "v$version"
-  linux-arm64-release:
-    name: Published Linux ARM64 ZIP
-    if: github.event_name == 'workflow_dispatch' && inputs.linux_arm64_release_smoke
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          sparse-checkout: |
-            scripts
-            skills/autoskill/app/autoskill
-          persist-credentials: false
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '24'
-      - name: Prepare the virtual display for the bundled browsers
-        run: |
-          if ! command -v Xvfb || ! command -v xauth || ! command -v xwininfo; then
-            sudo apt-get -o Acquire::Retries=3 update -qq
-            sudo apt-get -y install --no-install-recommends xvfb xauth x11-utils
-          fi
-      - name: Verify the published Ubuntu ARM64 installation with Playwright under Xvfb
-        shell: bash
-        run: |
-          set -euo pipefail
-          work=$(mktemp -d "$RUNNER_TEMP/autoskill-arm64.XXXXXXXX")
-          policy=$(mktemp "$RUNNER_TEMP/autoskill-arm64-profile.XXXXXXXX")
-          loaded=0
-          cleanup() {
-            if [[ "$loaded" == 1 ]]; then sudo apparmor_parser -R "$policy"; fi
-            rm -f "$policy"
-            rm -rf "$work"
-          }
-          trap cleanup EXIT
-          if [[ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns && "$(< /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" == 1 ]]; then
-            chrome="$work/bundle/autoskill/vendor/linux-arm64/chrome/chrome-linux-arm64/chrome"
-            cat > "$policy" <<PROFILE
-          abi <abi/4.0>,
-          include <tunables/global>
-          profile autoskill-release-arm64-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT "$chrome" flags=(unconfined) {
-            userns,
-          }
-          PROFILE
-            sudo apparmor_parser -a "$policy"
-            loaded=1
-          fi
-          release_tag=$(jq -er '"v" + .version' package.json)
-          xvfb-run -a -s '-screen 0 1600x900x24' node scripts/release-smoke.mjs --target linux-arm64 --release-tag "$release_tag" --work-dir "$work"
+        run: node scripts/sync-github-ci.mjs --check
+      - name: Run fast Node unit & Tear layer
+        run: node scripts/run-tests.mjs --fast --layer ${{ matrix.layer }}

@@ -39,11 +39,13 @@
   "scripts": {
     "check": "node scripts/check-rules.mjs",
     "check:fast": "node scripts/check-rules.mjs --changed",
+    "sync:ci": "node scripts/sync-github-ci.mjs",
     "workflow": "node scripts/run-workflow.mjs",
     "lint:landmines": "node .github/landmines/node_modules/oxlint/bin/oxlint .",
     "test": "node scripts/run-tests.mjs",
     "test:fast": "node scripts/run-tests.mjs --fast",
     "test:unit": "node scripts/run-tests.mjs --layer unit",
+    "test:unit:fast": "node scripts/run-tests.mjs --fast --layer unit",
     "test:pbt": "node scripts/run-tests.mjs --layer pbt",
     "test:mbt": "node scripts/run-tests.mjs --layer mbt",
     "verify:node24": "node scripts/node24-smoke.mjs",

@@ -3,6 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { syncGithubCi } from './sync-github-ci.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -140,6 +141,7 @@ function checkedLabels(args) {
 async function main() {
   const t0 = performance.now();
   const args = new Set(process.argv.slice(2));
+  if (!args.has('--no-sync-ci')) syncGithubCi(ROOT, { write: true });
   const errors = [
     ...checkVersionParity(),
     ...checkDocLinks(),

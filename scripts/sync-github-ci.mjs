@@ -1,0 +1,165 @@
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { discoverTests, LAYERS } from './run-tests.mjs';
+
+const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+export const WORKFLOW_REL_PATH = '.github/workflows/lint.yml';
+const TRACKED_CODE_DIRS = Object.freeze(['plugin', 'skills/autoskill/app/autoskill', 'tests']);
+const SKIP_DIRS = new Set(['.git', 'node_modules', 'vendor', 'workspace', '__pycache__']);
+
+function walkCodeFiles(baseDir) {
+  const results = [];
+  if (!existsSync(baseDir)) return results;
+  for (const entry of readdirSync(baseDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    if (SKIP_DIRS.has(entry.name) || entry.isSymbolicLink()) continue;
+    const full = join(baseDir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...walkCodeFiles(full));
+    } else if (entry.isFile() && (entry.name.endsWith('.mjs') || entry.name.endsWith('.js'))) {
+      results.push(full);
+    }
+  }
+  return results;
+}
+
+function detectNodeMajor(root) {
+  const pkgPath = join(root, 'package.json');
+  if (!existsSync(pkgPath)) return '24';
+  const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+  const raw = String(pkg?.engines?.node ?? '24');
+  const match = /(\d+)/.exec(raw);
+  return match ? match[1] : '24';
+}
+
+function computeTrackedDigest(root, allSuiteFiles) {
+  const hash = createHash('sha256');
+  hash.update(`layers:${LAYERS.join(',')}\n`);
+  hash.update(`suites:${allSuiteFiles.join(',')}\n`);
+
+  const pkgPath = join(root, 'package.json');
+  if (existsSync(pkgPath)) {
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+    const relevantPkg = {
+      version: pkg.version ?? '',
+      engines: pkg.engines ?? {},
+      dependencies: pkg.dependencies ?? {},
+      devDependencies: pkg.devDependencies ?? {},
+      scripts: pkg.scripts ?? {},
+    };
+    hash.update(`package.json\0${JSON.stringify(relevantPkg)}\0`);
+  }
+
+  const runnerPath = join(root, 'scripts/run-tests.mjs');
+  if (existsSync(runnerPath)) {
+    const src = readFileSync(runnerPath, 'utf8').replaceAll('\r\n', '\n');
+    hash.update(`scripts/run-tests.mjs\0${src}\0`);
+  }
+
+  const trackedFiles = [];
+  for (const relDir of TRACKED_CODE_DIRS) {
+    trackedFiles.push(...walkCodeFiles(join(root, relDir)));
+  }
+  const relEntries = trackedFiles
+    .map((abs) => ({ abs, rel: relative(root, abs).replaceAll('\\', '/') }))
+    .sort((a, b) => a.rel.localeCompare(b.rel));
+  for (const { abs, rel } of relEntries) {
+    const content = readFileSync(abs, 'utf8').replaceAll('\r\n', '\n');
+    hash.update(`${rel}\0${content}\0`);
+  }
+  return hash.digest('hex').slice(0, 12);
+}
+
+export function collectSuiteManifest(root = DEFAULT_ROOT) {
+  const counts = {};
+  const allFiles = [];
+  for (const layer of LAYERS) {
+    const folder = join(root, 'tests', layer);
+    const files = existsSync(folder) ? discoverTests([layer], root) : [];
+    counts[layer] = files.length;
+    allFiles.push(...files);
+  }
+  const digest = computeTrackedDigest(root, allFiles);
+  const summary = LAYERS.map((layer) => `${layer}=${counts[layer]}`).join(',');
+  return {
+    layers: [...LAYERS],
+    counts,
+    total: allFiles.length,
+    digest,
+    tag: `${summary},sha256=${digest}`,
+  };
+}
+
+export function renderGithubCiWorkflow(root = DEFAULT_ROOT) {
+  const nodeMajor = detectNodeMajor(root);
+  const manifest = collectSuiteManifest(root);
+  const layerList = manifest.layers.join(', ');
+  return [
+    'name: Static checks',
+    'on:',
+    '  push:',
+    '    branches: [main]',
+    '  pull_request:',
+    '  workflow_dispatch:',
+    'permissions:',
+    '  contents: read',
+    'concurrency:',
+    '  group: static-checks-${{ github.event_name }}-${{ github.ref }}',
+    '  cancel-in-progress: true',
+    'env:',
+    "  AUTOSKILL_FAST_TESTS: '1'",
+    "  AUTOSKILL_CHROMIUM: 'off'",
+    "  AUTOSKILL_HEADED: '0'",
+    "  AUTOSKILL_BRIDGE: 'off'",
+    "  PBT_FAILURE_DIR: 'none'",
+    `  TEAR_SUITE_MANIFEST: '${manifest.tag}'`,
+    'jobs:',
+    '  fast-tear:',
+    '    name: Fast Node & Tear (${{ matrix.os }} / ${{ matrix.layer }})',
+    '    strategy:',
+    '      fail-fast: false',
+    '      matrix:',
+    '        os: [ubuntu-24.04, windows-latest]',
+    `        layer: [${layerList}]`,
+    '    runs-on: ${{ matrix.os }}',
+    '    timeout-minutes: 10',
+    '    steps:',
+    '      - uses: actions/checkout@v6',
+    '      - uses: actions/setup-node@v6',
+    '        with:',
+    `          node-version: '${nodeMajor}'`,
+    '          cache: npm',
+    '          cache-dependency-path: package-lock.json',
+    '      - name: Install locked dependencies',
+    '        run: npm ci --offline=false --ignore-scripts --no-audit --no-fund',
+    '      - name: Verify GitHub CI config sync',
+    "        if: matrix.layer == 'unit'",
+    '        run: node scripts/sync-github-ci.mjs --check',
+    '      - name: Run fast Node unit & Tear layer',
+    '        run: node scripts/run-tests.mjs --fast --layer ${{ matrix.layer }}',
+    '',
+  ].join('\n');
+}
+
+export function syncGithubCi(root = DEFAULT_ROOT, { write = true } = {}) {
+  const target = join(root, WORKFLOW_REL_PATH);
+  const expected = renderGithubCiWorkflow(root);
+  const current = existsSync(target) ? readFileSync(target, 'utf8').replaceAll('\r\n', '\n') : '';
+  const inSync = current === expected;
+  if (!inSync && write) {
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, expected, 'utf8');
+  }
+  return { ok: write ? true : inSync, updated: !inSync && write, inSync, path: WORKFLOW_REL_PATH };
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+  const checkOnly = process.argv.includes('--check');
+  const res = syncGithubCi(DEFAULT_ROOT, { write: !checkOnly });
+  if (!res.ok) {
+    process.stderr.write(`${WORKFLOW_REL_PATH} 未与当前代码或测试同步，请运行 node scripts/sync-github-ci.mjs\n`);
+    process.exit(1);
+  }
+  process.stdout.write(JSON.stringify(res) + '\n');
+}

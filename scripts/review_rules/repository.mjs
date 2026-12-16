@@ -1,6 +1,7 @@
 // Check local ES module closure, package versions, pins, CI references, and zero Python files.
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
+import { syncGithubCi, WORKFLOW_REL_PATH } from '../sync-github-ci.mjs';
 
 const IMPORT_RE = /(?:\bfrom\s*|\bimport\s*\(?\s*)['"](\.{1,2}\/[^'"]+)['"]/g;
 const WORKFLOW_SCRIPT_RE = /(?<![\w./-])((?:scripts|tests)\/[\w./*-]+\.(?:mjs|js|py))/g;
@@ -140,11 +141,17 @@ function matchGlob(root, pattern) {
   return readdirSync(dir).filter((name) => regex.test(name));
 }
 
-// biome-ignore lint/complexity/noExcessiveCognitiveComplexity: preserved tooling/test harness control flow
 function checkWorkflowsAndSuites(root) {
   const findings = [];
   const workflowDir = join(root, '.github/workflows');
   if (!existsSync(workflowDir)) return findings;
+
+  if (existsSync(join(root, WORKFLOW_REL_PATH)) && existsSync(join(root, 'scripts/sync-github-ci.mjs'))) {
+    const syncState = syncGithubCi(root, { write: false });
+    if (!syncState.inSync) {
+      findings.push(finding(WORKFLOW_REL_PATH, 1, 'GitHub 测试配置未与当前代码或测试同步，请运行 node scripts/sync-github-ci.mjs'));
+    }
+  }
 
   let suites = null;
   const validateScript = join(root, 'scripts/validate-review.mjs');

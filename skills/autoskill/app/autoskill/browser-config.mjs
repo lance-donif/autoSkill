@@ -209,7 +209,13 @@ export function browserMode(root = workspace()) {
   return configured === 'system' ? 'system' : 'bundled';
 }
 
+function isBrowserDisabledForFastTests() {
+  const raw = String(process.env.AUTOSKILL_CHROMIUM ?? '').trim().toLowerCase();
+  return process.env.AUTOSKILL_FAST_TESTS === '1' || raw === 'off' || raw === 'none';
+}
+
 export function systemChrome() {
+  if (isBrowserDisabledForFastTests()) return null;
   if (process.platform === 'linux') return onPath(['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser']);
   if (process.platform === 'darwin') return executable('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
   const programRoots = [process.env.PROGRAMFILES, process.env['PROGRAMFILES(X86)'], process.env.LOCALAPPDATA].filter(Boolean);
@@ -222,6 +228,7 @@ export function systemChrome() {
 }
 
 export function chrome({ bundled = false, root = workspace() } = {}) {
+  if (isBrowserDisabledForFastTests()) return null;
   const explicit = configuredBinary('chrome', 'AUTOSKILL_CHROMIUM', root, true);
   if (explicit) return explicit;
   if (!bundled && browserMode(root) === 'system') {

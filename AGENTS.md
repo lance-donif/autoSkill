@@ -19,3 +19,5 @@
 - 优化 Skill 采用 Checks + Hill-climbing：先沉淀二元检查与留出回归集（`node scripts/audit-skill-checks.mjs`），仅保留得分提升或等分减负且零回归的修改。
 
 - 多智能体赛马评测与架构演进记录统一维护在 [路线.md](路线.md)：每次赛马须同步登记达标优胜路线与已弃用淘汰路线（含实测指标与淘汰原因），并随主分支一并提交。
+
+- GitHub 测试工作流（`.github/workflows/lint.yml`）仅运行 Node 快速单测与 Tear（`unit` / `pbt` / `mbt` 快速无浏览器模式）；每次代码或测试有改动均通过 `node scripts/sync-github-ci.mjs`（已内置于 `npm run check` 与提交钩子）自动更新并同步提交 GitHub 测试配置。

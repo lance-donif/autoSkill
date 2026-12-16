@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { cpSync, existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { compareHillClimb, evaluateSkillChecks } from '../../scripts/audit-skill-checks.mjs';
@@ -8,6 +8,7 @@ import * as noFakeWiring from '../../scripts/review_rules/no-fake-wiring.mjs';
 import * as repositoryRule from '../../scripts/review_rules/repository.mjs';
 import * as userFlow from '../../scripts/review_rules/user-flow.mjs';
 import { discoverTests, LAYERS } from '../../scripts/run-tests.mjs';
+import { syncGithubCi, WORKFLOW_REL_PATH } from '../../scripts/sync-github-ci.mjs';
 import { REPO_ROOT, withTempWorkspace } from '../support/tear-runner.mjs';
 
 describe('Repository conventions & Tear layered architecture', () => {
@@ -50,6 +51,31 @@ describe('Repository conventions & Tear layered architecture', () => {
     assert.ok(agentsDoc.includes('不要保留向后兼容性'));
     assert.ok(agentsDoc.includes('node --test'));
     assert.ok(agentsDoc.includes('Checks + Hill-climbing'));
+    assert.ok(agentsDoc.includes('scripts/sync-github-ci.mjs'));
+  });
+
+  it('keeps GitHub CI workflow restricted to fast Node + Tear and auto-synced on changes', async () => {
+    const currentSync = syncGithubCi(REPO_ROOT, { write: false });
+    assert.equal(currentSync.inSync, true, `${WORKFLOW_REL_PATH} must stay synced with code and Tear suites`);
+    const workflow = readFileSync(join(REPO_ROOT, WORKFLOW_REL_PATH), 'utf8');
+    assert.ok(workflow.includes('node scripts/run-tests.mjs --fast --layer ${{ matrix.layer }}'));
+    assert.ok(!workflow.includes('release_smoke'));
+    assert.ok(!workflow.includes('oxlint'));
+
+    await withTempWorkspace((root) => {
+      mkdirSync(join(root, 'tests/unit'), { recursive: true });
+      writeFileSync(join(root, 'package.json'), JSON.stringify({ version: '1.0.0', engines: { node: '>=24' } }));
+      writeFileSync(join(root, 'tests/unit/sample.test.mjs'), 'export const x = 1;\n');
+      const first = syncGithubCi(root, { write: true });
+      assert.equal(first.updated, true);
+      assert.equal(syncGithubCi(root, { write: false }).inSync, true);
+
+      writeFileSync(join(root, 'tests/unit/sample.test.mjs'), 'export const x = 2;\n');
+      assert.equal(syncGithubCi(root, { write: false }).inSync, false);
+      const second = syncGithubCi(root, { write: true });
+      assert.equal(second.updated, true);
+      assert.equal(syncGithubCi(root, { write: false }).inSync, true);
+    });
   });
 
   it('passes static repository, wiring, read-only user-flow, and mock-only guardrails', () => {

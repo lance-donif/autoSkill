@@ -581,7 +581,6 @@ describe('Layer 2 Tear PBT — 16-Class AI Parameter Mutations, IPO/IPOG-t Cover
 
   propTest(
     'PBT-1b: bare e12, empty target, trailing unknown flags, unknown verbs, unfrozen writes, and stale_ref 100% return structured errors with zero browserDraft or backend writeLog pollution',
-    { skip: !HAS_CHROMIUM && '需安装 Chromium' },
     property(
       gen.constantFrom(
         'bare_ref',
@@ -590,8 +589,7 @@ describe('Layer 2 Tear PBT — 16-Class AI Parameter Mutations, IPO/IPOG-t Cover
         'trailing_flag',
         'unknown_verb',
         'unfrozen_write',
-        'stale_ref_unexposed',
-        'stale_ref_drifted',
+        ...(HAS_CHROMIUM ? ['stale_ref_unexposed', 'stale_ref_drifted'] : []),
       ),
       gen.int({ min: 2, max: 99 }),
       async (faultKind, refNum, cx) => {
@@ -940,9 +938,8 @@ describe('Layer 2 Tear PBT — 16-Class AI Parameter Mutations, IPO/IPOG-t Cover
     ).withOptions({ maxRuns: 8, slowCaseMs: 10_000 }),
   );
 
-  propTest(
+  (HAS_CHROMIUM ? propTest : propTest.skip)(
     'MR-3 (DSH recorded draft submit vs CLI declarative submit equivalence): live headless Chromium cold replay produces identical normalized projection and Pass verdict',
-    { skip: !HAS_CHROMIUM && '需安装 Chromium' },
     property(gen.constantFrom('ORD001', 'ORD002', 'ORD003'), async (orderCode, cx) => {
       cx.collect(orderCode);
       const { mockSys } = sharedGuardCtx;

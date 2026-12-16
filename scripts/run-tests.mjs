@@ -57,14 +57,14 @@ function ensureExecTmpBase() {
   }
 }
 
-export function discoverTests(selectedLayers = LAYERS) {
+export function discoverTests(selectedLayers = LAYERS, baseRoot = ROOT) {
   const out = [];
   for (const layer of selectedLayers) {
-    const folder = join(ROOT, 'tests', layer);
+    const folder = join(baseRoot, 'tests', layer);
     if (!existsSync(folder)) continue;
     for (const entry of readdirSync(folder, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
       if (entry.isFile() && entry.name.endsWith('.test.mjs')) {
-        out.push(relative(ROOT, join(folder, entry.name)).replaceAll('\\', '/'));
+        out.push(relative(baseRoot, join(folder, entry.name)).replaceAll('\\', '/'));
       }
     }
   }
@@ -85,13 +85,13 @@ export function buildShards(files, shardCount) {
   return buckets.map((b) => b.files).filter((list) => list.length > 0);
 }
 
-async function runShard(files, shardTmp, idx) {
+async function runShard(files, shardTmp, idx, fastMode = false) {
   const results = [];
-  for (const file of files) results.push(await runFile(file, shardTmp, idx));
+  for (const file of files) results.push(await runFile(file, shardTmp, idx, fastMode));
   return results;
 }
 
-function runFile(file, shardTmp, idx) {
+function runFile(file, shardTmp, idx, fastMode = false) {
   return new Promise((resolveDone) => {
     mkdirSync(shardTmp, { recursive: true });
     const env = {
@@ -100,6 +100,7 @@ function runFile(file, shardTmp, idx) {
       TEMP: shardTmp,
       TMP: shardTmp,
       PBT_FAILURE_DIR: 'none',
+      ...(fastMode ? { AUTOSKILL_FAST_TESTS: '1', AUTOSKILL_CHROMIUM: 'off' } : {}),
     };
     // Browser subprocesses may inherit a Windows pipe. Capture logs in files so only the
     // test process controls completion, and never wait for a descendant to close stdout.
@@ -143,6 +144,7 @@ function runFile(file, shardTmp, idx) {
 function parseSelection(argv) {
   const layers = [];
   const explicit = [];
+  let fast = process.env.AUTOSKILL_FAST_TESTS === '1';
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--layer') {
@@ -150,18 +152,18 @@ function parseSelection(argv) {
       if (!LAYERS.includes(target)) throw new Error(`Unknown Tear layer: ${String(target)}`);
       layers.push(target);
     } else if (arg === '--fast' || arg === '--changed') {
-      // Fast/changed flags run the full deterministic Tear layers without external browser deps.
+      fast = true;
     } else if (!arg.startsWith('-')) {
       explicit.push(arg);
     }
   }
-  if (explicit.length > 0) return explicit;
-  return discoverTests(layers.length > 0 ? layers : LAYERS);
+  const files = explicit.length > 0 ? explicit : discoverTests(layers.length > 0 ? layers : LAYERS);
+  return { files, fast };
 }
 
 export async function main(argv = process.argv.slice(2)) {
   const t0 = performance.now();
-  const files = parseSelection(argv);
+  const { files, fast } = parseSelection(argv);
   if (files.length === 0) {
     process.stderr.write('No test files matched selection.\n');
     return 1;
@@ -171,7 +173,7 @@ export async function main(argv = process.argv.slice(2)) {
   const tmpDir = ensureExecTmpBase();
   try {
     const results = await Promise.all(
-      shards.map((list, idx) => runShard(list, join(tmpDir, `s${idx}`), idx)),
+      shards.map((list, idx) => runShard(list, join(tmpDir, `s${idx}`), idx, fast)),
     );
     let failed = false;
     for (const res of results.flat()) {
