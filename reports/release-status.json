@@ -1,8 +1,46 @@
 {
   "tag": "v3.4.9",
   "source_commit": "836386f3e4426026af14eb13053f5ca84ef589e2",
-  "status": "failed",
+  "status": "published",
   "run_id": "49743933356",
-  "recorded_at": "2026-12-16T07:39:01.180Z",
-  "run_url": "https://github.com/lance-donif/autoSkill/actions/runs/49743933356"
+  "recorded_at": "2026-12-16T07:45:14.637Z",
+  "run_url": "https://github.com/lance-donif/autoSkill/actions/runs/49743933356",
+  "bytes": 269279594,
+  "sha256": "50645d5909d90c7a2723be2c1e47de992eb7881e00af463cc8c8f5e1d47c5373",
+  "release_url": "https://github.com/lance-donif/autoSkill/releases/tag/v3.4.9",
+  "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.9/autoSkill-Windows-x64-Offline.zip",
+  "asset_id": 889301448,
+  "verification": {
+    "mode": "native-offline-smoke",
+    "functional_tests_run": true,
+    "zip_crc_ok": true,
+    "uploaded_digest_verified": true
+  },
+  "packages": [
+    {
+      "target": "windows-x64",
+      "file": "autoSkill-Windows-x64-Offline.zip",
+      "bytes": 269279594,
+      "sha256": "50645d5909d90c7a2723be2c1e47de992eb7881e00af463cc8c8f5e1d47c5373",
+      "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.9/autoSkill-Windows-x64-Offline.zip",
+      "asset_id": 889301448
+    },
+    {
+      "target": "linux-x64",
+      "file": "autoSkill-Linux-x64-Offline.zip",
+      "bytes": 263728051,
+      "sha256": "05a4d7b38f1899a9aec3bfe5e6665fb57fc8479c18f17cafa12627887543922f",
+      "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.9/autoSkill-Linux-x64-Offline.zip",
+      "asset_id": 889301443
+    },
+    {
+      "target": "linux-arm64",
+      "file": "autoSkill-Linux-arm64-Offline.zip",
+      "bytes": 266164930,
+      "sha256": "4455c8e630c85d04d60070e17835e32954f09aa7f1a8fab97c44c1fd2cd8ed01",
+      "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.9/autoSkill-Linux-arm64-Offline.zip",
+      "asset_id": 889301442
+    }
+  ],
+  "package_count": 3
 }
