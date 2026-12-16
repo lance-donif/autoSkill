@@ -1,0 +1,248 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import * as contextService from '../../skills/autoskill/app/autoskill/context-service.mjs';
+import * as knowledge from '../../skills/autoskill/app/autoskill/knowledge.mjs';
+import * as projects from '../../skills/autoskill/app/autoskill/projects.mjs';
+
+describe('STAIR structure-aware multi-format knowledge retrieval', () => {
+  let workDir;
+  let prevWorkspace;
+  const projectId = 'stair-unit-proj';
+
+  before(async () => {
+    prevWorkspace = process.env.AUTOSKILL_WORKSPACE;
+    workDir = mkdtempSync(join(tmpdir(), 'autoskill-stair-unit-'));
+    process.env.AUTOSKILL_WORKSPACE = workDir;
+    projects.create('STAIR Unit Project', 'http://127.0.0.1:4100', 'web', projectId);
+
+    const kbDir = join(projects.projectPath(projectId), 'knowledge');
+    mkdirSync(kbDir, { recursive: true });
+
+    const filler = '\n> 常规背景填充段落，记录历史巡检与常规命名规范，不含具体错误码。\n'.repeat(55);
+    await knowledge.write(
+      projectId,
+      'flows.md',
+      [
+        '# 交易与履约架构',
+        '',
+        '## 1 支付网关',
+        '### 1.1 退款通道',
+        '#### 超时与重试',
+        '支付渠道原路退款超时 15 分钟未收到异步回调时，RefundReconcileJob 每 5 分钟主动查询支付网关状态，补发 REFUND_SETTLED 事件。',
+        '',
+        '```python',
+        '# fake heading inside code block',
+        '## not a markdown header',
+        'def retry(): pass',
+        '```',
+        filler,
+        '## 2 物流回调',
+        '### 2.1 运单订阅',
+        '#### 超时与重试',
+        '物流轨迹推送超时 30 秒触发指数退避重试，最多 5 次，失败进入死信队列 DLQ_CARRIER_TRACK。',
+        '',
+        '## 3 订单自动关单',
+        '### 3.1 超时关闭',
+        '未支付订单超过 30 分钟由 OrderExpireWorker 自动关闭订单并释放预占库存。',
+      ].join('\n'),
+    );
+
+    await knowledge.write(
+      projectId,
+      'coupons.md',
+      [
+        '# 营销与优惠券',
+        '## 1 退券逻辑',
+        '### 1.1 关单返还优惠券',
+        '订单因超时关闭后，CouponRollbackListener 自动将已锁定优惠券恢复为 UNUSED 状态。',
+      ].join('\n'),
+    );
+
+    writeFileSync(
+      join(kbDir, 'openapi-orders.yaml'),
+      [
+        'openapi: 3.0.3',
+        'paths:',
+        '  /api/v2/orders:',
+        '    post:',
+        '      summary: Create order with idempotency',
+        '      description: Requires Idempotency-Key header; mismatch returns 422 IDEMPOTENCY_PAYLOAD_MISMATCH.',
+        '  /api/v2/refunds:',
+        '    post:',
+        '      summary: Create refund',
+        '      description: High-value refund requires supervisor approval.',
+      ].join('\n'),
+      'utf8',
+    );
+
+    writeFileSync(
+      join(kbDir, 'gateway-rules.yml'),
+      [
+        'circuit_breaker:',
+        '  payment_channel:',
+        '    failure_rate_threshold: 0.35',
+        '    cooldown_seconds: 600',
+        '    alert_level: P1_ONCALL',
+      ].join('\n'),
+      'utf8',
+    );
+
+    writeFileSync(
+      join(kbDir, 'rbac.json'),
+      JSON.stringify(
+        {
+          roles: [
+            {
+              id: 'ROLE_MERCHANT_FINANCE',
+              permissions: ['ledger:export', 'payout:create'],
+              pii_unmask: false,
+            },
+            {
+              id: 'ROLE_PII_AUDITOR',
+              permissions: ['orders:reveal'],
+              pii_unmask: true,
+              requires_mfa: true,
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+
+    writeFileSync(
+      join(kbDir, 'errors.csv'),
+      [
+        'error_code,http_status,module,retryable,mitigation',
+        'ACT_BOUND_409,409,catalog,false,Unbind active flash sale before delisting SKU',
+        'STOCK_LOCK_BUSY,503,inventory,true,Retry with exponential backoff after 800ms lock wait',
+      ].join('\n'),
+      'utf8',
+    );
+
+    writeFileSync(
+      join(kbDir, 'settlement.xml'),
+      [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<settlementConfig>',
+        '  <!-- ignore comment -->',
+        '  <channel id="SWIFT_WIRE">',
+        '    <signatureAlgorithm>HMAC-SHA256</signatureAlgorithm>',
+        '    <reconcileWindowHours>24</reconcileWindowHours>',
+        '  </channel>',
+        '</settlementConfig>',
+      ].join('\n'),
+      'utf8',
+    );
+
+    writeFileSync(
+      join(kbDir, 'runbook.html'),
+      [
+        '<html><head><style>.canary { color: red; }</style><script>const FAKE_SCRIPT_TOKEN = 1;</script></head>',
+        '<body><h1>Release Runbook</h1>',
+        '<h2>Canary Rollout</h2><p>Inject header X-Canary-Tag: canary-v3 and verify X-Served-By: canary-node.</p>',
+        '<h2>Emergency Rollback</h2><p>Run helm rollback trade-api --revision=prev within 2 minutes.</p>',
+        '</body></html>',
+      ].join('\n'),
+      'utf8',
+    );
+
+    writeFileSync(
+      join(kbDir, 'postmortem.txt'),
+      [
+        '=== ROOT CAUSE ===',
+        'MySQL HikariPool connection pool exhausted at 80 connections due to missing composite index.',
+        '',
+        '=== MITIGATION ===',
+        'Added covering index idx_orders_tenant_created and raised idleTimeout to 60s.',
+      ].join('\n'),
+      'utf8',
+    );
+  });
+
+  after(() => {
+    if (prevWorkspace === undefined) delete process.env.AUTOSKILL_WORKSPACE;
+    else process.env.AUTOSKILL_WORKSPACE = prevWorkspace;
+    rmSync(workDir, { recursive: true, force: true });
+  });
+
+  it('disambiguates duplicate sibling headings using full ancestor toc_path and ignores code-fence fake headers', () => {
+    const tocRes = knowledge.toc(projectId, 'flows.md');
+    const leaves = tocRes.documents[0].leaves;
+    assert.equal(leaves.some((l) => l.leaf_title.includes('fake heading')), false);
+    assert.equal(leaves.some((l) => l.leaf_title.includes('not a markdown header')), false);
+
+    const payRes = knowledge.search(projectId, '支付网关 退款 超时与重试', { limit: 5 });
+    assert.equal(payRes.matches[0].path, 'flows.md');
+    assert.match(payRes.matches[0].toc_path, /支付网关/);
+    assert.match(payRes.matches[0].excerpt, /RefundReconcileJob/);
+
+    const wmsRes = knowledge.search(projectId, '物流回调 运单订阅 超时与重试', { limit: 5 });
+    assert.equal(wmsRes.matches[0].path, 'flows.md');
+    assert.match(wmsRes.matches[0].toc_path, /物流回调/);
+    assert.match(wmsRes.matches[0].excerpt, /DLQ_CARRIER_TRACK/);
+  });
+
+  it('retrieves across all 8 file formats (yaml, yml, json, csv, xml, html, txt, md) and strips HTML script/style noise', () => {
+    assert.equal(knowledge.search(projectId, 'IDEMPOTENCY_PAYLOAD_MISMATCH', { limit: 3 }).matches[0].path, 'openapi-orders.yaml');
+    assert.equal(knowledge.search(projectId, 'P1_ONCALL failure_rate_threshold', { limit: 3 }).matches[0].path, 'gateway-rules.yml');
+    assert.equal(knowledge.search(projectId, 'ROLE_PII_AUDITOR requires_mfa', { limit: 3 }).matches[0].path, 'rbac.json');
+    assert.equal(knowledge.search(projectId, 'STOCK_LOCK_BUSY 503', { limit: 3 }).matches[0].path, 'errors.csv');
+    assert.equal(knowledge.search(projectId, 'SWIFT_WIRE HMAC-SHA256', { limit: 3 }).matches[0].path, 'settlement.xml');
+    assert.equal(knowledge.search(projectId, 'X-Canary-Tag canary-v3', { limit: 3 }).matches[0].path, 'runbook.html');
+    assert.equal(knowledge.search(projectId, 'HikariPool 80 connections', { limit: 3 }).matches[0].path, 'postmortem.txt');
+    // Script noise must not be indexed
+    assert.equal(knowledge.search(projectId, 'FAKE_SCRIPT_TOKEN', { limit: 3 }).matches.length, 0);
+  });
+
+  it('supports bilingual concept bridging, 1-edit typo tolerance, multi-hop promotion, and unanswerable rejection', () => {
+    // Bilingual bridge: Chinese query -> English YAML/JSON content
+    const biRes = knowledge.search(projectId, '熔断 告警 0.35', { limit: 5 });
+    assert.equal(biRes.matches[0].path, 'gateway-rules.yml');
+
+    // 1-edit typo tolerance: "HikariPoo1" -> "HikariPool"
+    const typoRes = knowledge.search(projectId, 'HikariPoo1 connection pool', { limit: 3 });
+    assert.equal(typoRes.matches[0].path, 'postmortem.txt');
+
+    // Cross-document multi-hop: both flows.md and coupons.md appear in Top-3
+    const mhRes = knowledge.search(projectId, '未支付 30分钟 自动关闭 订单 后 优惠券 返还 UNUSED', { limit: 5 });
+    const top3Paths = mhRes.matches.slice(0, 3).map((m) => m.path);
+    assert.ok(top3Paths.includes('flows.md'));
+    assert.ok(top3Paths.includes('coupons.md'));
+
+    // Unanswerable trap cleanly abstains
+    const unansRes = knowledge.search(projectId, '比特币冷钱包多签私钥分片审批流程', { limit: 5 });
+    assert.equal(unansRes.matches.length, 0);
+  });
+
+  it('injects global ToC outlines into truncated context previews and supports exact section reads', () => {
+    const preview = contextService.knowledge(projectId, { previewChars: 1500 });
+    const flowsRow = preview.knowledge.find((r) => r.file === 'knowledge/flows.md');
+    assert.ok(flowsRow);
+    assert.equal(flowsRow.truncated, true);
+    assert.ok(Array.isArray(flowsRow.toc) && flowsRow.toc.length >= 3);
+    // Deep section buried past 1500 chars is still visible in toc outline
+    assert.ok(flowsRow.toc.some((entry) => entry.toc_path.includes('物流回调')));
+
+    const targetLeaf = flowsRow.toc.find((entry) => entry.toc_path.includes('物流回调'));
+    const sec = contextService.readKnowledge(projectId, 'knowledge/flows.md', { sectionId: targetLeaf.section_id });
+    assert.equal(sec.is_leaf, true);
+    assert.match(sec.content, /DLQ_CARRIER_TRACK/);
+  });
+
+  it('invalidates cached index immediately on file mutation and deletion', async () => {
+    await knowledge.write(projectId, 'dynamic.md', '# 动态测试\n## 1 初始章节\n包含初始标记 INIT_TOKEN_ALPHA。\n');
+    assert.equal(knowledge.search(projectId, 'INIT_TOKEN_ALPHA', { limit: 3 }).matches[0].path, 'dynamic.md');
+
+    await knowledge.write(projectId, 'dynamic.md', '# 动态测试\n## 1 更新章节\n已替换为 UPDATED_TOKEN_BETA。\n');
+    assert.equal(knowledge.search(projectId, 'INIT_TOKEN_ALPHA', { limit: 3 }).matches.length, 0);
+    assert.equal(knowledge.search(projectId, 'UPDATED_TOKEN_BETA', { limit: 3 }).matches[0].path, 'dynamic.md');
+
+    unlinkSync(knowledge.filePath(projectId, 'dynamic.md'));
+    assert.equal(knowledge.search(projectId, 'UPDATED_TOKEN_BETA', { limit: 3 }).matches.length, 0);
+  });
+});

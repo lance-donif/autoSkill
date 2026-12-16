@@ -72,7 +72,7 @@ function parseStructuredMarkdown(rawText) {
 
 function renderEntryLines(entry) {
   const lines = [
-    `## ${entry.title || entry.key}`,
+    `## ${String(entry.title || entry.key || '未命名条目').replace(/[\r\n]+/g, ' ').replace(/^#+\s*/, '').trim()}`,
     `<!-- kb-entry:${JSON.stringify(entry)} -->`,
   ];
   if (entry.kind) lines.push(`- 类型：${entry.kind}`);

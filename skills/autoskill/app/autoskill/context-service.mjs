@@ -90,7 +90,7 @@ function knowledgeIndex(projectId) {
     const size = raw.length;
     const contentHash = createHash('sha256').update(raw).digest('hex');
     const lower = file.toLowerCase();
-    const readable = ['.md', '.txt', '.json', '.csv'].some((ext) => lower.endsWith(ext));
+    const readable = ['.md', '.txt', '.json', '.csv', '.yaml', '.yml', '.xml', '.html'].some((ext) => lower.endsWith(ext));
     if (readable && size < 1024) {
       const text = raw.toString('utf8').replace(/^\uFEFF/, '');
       if (isStarterOrStub(name, text)) continue;
@@ -114,8 +114,11 @@ function knowledgeIndex(projectId) {
 }
 
 export function readKnowledge(projectId, file, {
-  offset = 0, length = 12000, contentRevision = null, allItems = false,
+  offset = 0, length = 12000, contentRevision = null, allItems = false, sectionId = null, heading = null,
 } = {}) {
+  if (sectionId || heading) {
+    return readKnowledgeSection(projectId, file, sectionId || heading);
+  }
   if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(length) || length < 1) {
     throw new paging.PageError('正文偏移需非负，读取长度需要是正整数');
   }
@@ -179,12 +182,31 @@ export function knowledge(projectId, {
     allItems,
   });
   if (previewChars) {
+    const tocByFile = new Map();
+    try {
+      const tocRes = knowledgeFiles.toc(projectId);
+      for (const doc of tocRes.documents || []) {
+        tocByFile.set(`knowledge/${doc.path}`, doc.leaves.slice(0, 60).map((leaf) => ({
+          section_id: leaf.section_id,
+          leaf_title: leaf.leaf_title,
+          toc_path: leaf.toc_path,
+          offset: leaf.offset,
+          length: leaf.length,
+        })));
+      }
+    } catch {
+      // Non-fatal: preview still works without ToC outline.
+    }
     for (const row of rows) {
       if (row.text) {
         const res = readKnowledge(projectId, row.file, { length: previewChars, contentRevision: row.content_revision });
         row.content = res.content;
         row.truncated = res.has_more;
         row.content_loaded = true;
+        const outline = tocByFile.get(row.file);
+        if (outline && outline.length > 0) {
+          row.toc = outline;
+        }
       }
     }
   }
@@ -461,4 +483,9 @@ export function resolveContext(projectOrUrl, {
 
 export { getCase as case };
 export const read_knowledge = readKnowledge;
+export function readKnowledgeSection(projectId, file, sectionIdOrHeading) {
+  return knowledgeFiles.readSection(projectId, file, sectionIdOrHeading);
+}
+
+export const read_knowledge_section = readKnowledgeSection;
 export const resolve_context = resolveContext;

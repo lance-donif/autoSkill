@@ -3,8 +3,13 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { extname, join, posix, relative, win32 } from 'node:path';
 import * as dataRefs from './data-refs.mjs';
-import { withConnection } from './database.mjs';
 import { fileStamp, observe, reusable } from './file-changes.mjs';
+import {
+  buildCorpusIndex,
+  extractDocumentLeaves,
+  INDEXABLE_EXTENSIONS,
+  searchCorpus,
+} from './knowledge-stair.mjs';
 import { withProjectLock } from './locking.mjs';
 import { projectPath } from './projects.mjs';
 
@@ -115,57 +120,146 @@ export async function write(projectId, name, content, expectedHash = null) {
   return materials.writeKnowledge(projectId, `knowledge/${name}`, content, expectedHash);
 }
 
-function createIndex(connection) {
-  const sql = "SELECT count(*) AS count FROM sqlite_master WHERE type='table' AND name IN ('kb_fts', 'kb_files')";
-  if (connection.prepare(sql).get().count === 2) return;
-  connection.exec('BEGIN IMMEDIATE');
-  if (connection.prepare(sql).get().count !== 2) {
-    connection.exec('DROP TABLE IF EXISTS kb_fts');
-    connection.exec('DROP TABLE IF EXISTS kb_files');
-    connection.exec('CREATE TABLE kb_files (project_id TEXT, path TEXT, stamp TEXT, PRIMARY KEY(project_id, path))');
-    connection.exec("CREATE VIRTUAL TABLE kb_fts USING fts5(project_id UNINDEXED, path, title, body, tokenize='trigram')");
+const MAX_PROJECT_CACHES = 32;
+const projectIndexCache = new Map();
+
+function extractDocTitle(name, ext, body) {
+  if (ext === '.md') {
+    const firstLine = body.split(/\r?\n/, 1)[0].trim();
+    if (firstLine.startsWith('# ')) return firstLine.slice(2).trim();
   }
-  if (connection.isTransaction) connection.exec('COMMIT');
+  return posix.basename(name, ext);
 }
 
-function refreshIndex(connection, projectId) {
-  const cached = new Map(
-    connection.prepare('SELECT path, stamp FROM kb_files WHERE project_id=?').all(projectId)
-      .map((row) => [row.path, row.stamp]),
-  );
-  const replacements = [];
+function loadProjectIndex(projectId) {
+  const rootDir = folder(projectId);
+  const existing = projectIndexCache.get(rootDir);
+  const prevDocs = existing?.docsByPath || new Map();
+  const nextDocs = new Map();
+  let changed = !existing;
+
   for (const [name, file] of files(projectId)) {
-    if (extname(file).toLowerCase() !== '.md') continue;
+    const ext = extname(file).toLowerCase();
+    if (!INDEXABLE_EXTENSIONS.has(ext)) continue;
     const before = fileStamp(file);
     const stamp = JSON.stringify(before);
-    if (cached.get(name) === stamp && reusable(before)) {
-      cached.delete(name);
+    const prev = prevDocs.get(name);
+    if (prev && prev.stamp === stamp && reusable(before)) {
+      nextDocs.set(name, prev);
       continue;
     }
-    cached.delete(name);
-    const body = readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+    const rawBody = readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
     if (JSON.stringify(fileStamp(file)) !== stamp) {
       throw new Error('知识文件读取时发生变化，请重新搜索');
     }
-    const firstLine = body.split(/\r?\n/, 1)[0].trim();
-    const stem = posix.basename(name, extname(name));
-    const title = firstLine.startsWith('# ') ? firstLine.slice(2).trim() : stem;
-    replacements.push([projectId, name, title, body, stamp]);
+    const contentHash = createHash('sha256').update(rawBody, 'utf8').digest('hex');
+    if (prev && prev.contentHash === contentHash) {
+      nextDocs.set(name, { ...prev, stamp });
+      continue;
+    }
+    const title = extractDocTitle(name, ext, rawBody);
+    const leaves = extractDocumentLeaves(name, rawBody, ext);
+    nextDocs.set(name, {
+      id: fileId(projectId, name),
+      path: name,
+      ext,
+      title,
+      stamp,
+      contentHash,
+      leaves,
+    });
+    changed = true;
   }
-  if (!cached.size && !replacements.length) return;
-  const delFts = connection.prepare('DELETE FROM kb_fts WHERE project_id=? AND path=?');
-  const delFiles = connection.prepare('DELETE FROM kb_files WHERE project_id=? AND path=?');
-  const insFts = connection.prepare('INSERT INTO kb_fts(project_id, path, title, body) VALUES (?, ?, ?, ?)');
-  const insFiles = connection.prepare('INSERT OR REPLACE INTO kb_files(project_id, path, stamp) VALUES (?, ?, ?)');
-  for (const name of cached.keys()) {
-    delFts.run(projectId, name);
-    delFiles.run(projectId, name);
+
+  if (!changed && nextDocs.size !== prevDocs.size) {
+    changed = true;
   }
-  for (const [pid, name, title, body, stamp] of replacements) {
-    delFts.run(pid, name);
-    insFts.run(pid, name, title, body);
-    insFiles.run(pid, name, stamp);
+
+  if (!changed && existing) {
+    // Refresh LRU order
+    projectIndexCache.delete(rootDir);
+    projectIndexCache.set(rootDir, existing);
+    return existing;
   }
+
+  const docsList = [...nextDocs.values()];
+  const index = buildCorpusIndex(docsList);
+  const entry = { docsByPath: nextDocs, docsList, index };
+  projectIndexCache.delete(rootDir);
+  projectIndexCache.set(rootDir, entry);
+  if (projectIndexCache.size > MAX_PROJECT_CACHES) {
+    const oldestKey = projectIndexCache.keys().next().value;
+    if (oldestKey !== undefined) projectIndexCache.delete(oldestKey);
+  }
+  return entry;
+}
+
+export function toc(projectId, file = null) {
+  return withProjectLock(projectId, () => {
+    const { docsByPath, docsList } = loadProjectIndex(projectId);
+    let targetDocs = docsList;
+    if (file !== null && file !== undefined && String(file).trim()) {
+      const normalized = relativePath(String(file).startsWith('knowledge/') ? String(file).slice('knowledge/'.length) : String(file));
+      const found = docsByPath.get(normalized);
+      targetDocs = found ? [found] : [];
+    }
+    const documents = targetDocs.map((doc) => ({
+      id: doc.id,
+      path: doc.path,
+      title: doc.title,
+      leaf_count: doc.leaves.length,
+      leaves: doc.leaves.map((leaf) => ({
+        section_id: leaf.section_id,
+        leaf_title: leaf.leaf_title,
+        toc_path: leaf.toc_path,
+        level: leaf.level,
+        offset: leaf.offset,
+        length: leaf.length,
+        is_leaf: true,
+      })),
+    }));
+    return { documents };
+  });
+}
+
+export function buildToc(projectId, file = null) {
+  return toc(projectId, file);
+}
+
+export function readSection(projectId, file, sectionIdOrHeading) {
+  const normalized = relativePath(String(file).startsWith('knowledge/') ? String(file).slice('knowledge/'.length) : String(file));
+  const target = String(sectionIdOrHeading ?? '').trim();
+  if (!target) throw new Error('请提供章节标识或标题');
+  return withProjectLock(projectId, () => {
+    const { docsByPath } = loadProjectIndex(projectId);
+    const doc = docsByPath.get(normalized);
+    if (!doc) {
+      throw new Error('知识文件不存在；请先用 knowledge list 查看文件路径');
+    }
+    const lowerTarget = target.toLowerCase();
+    const leaf = doc.leaves.find((item) => (
+      item.section_id === target
+      || item.leaf_title.toLowerCase() === lowerTarget
+      || item.toc_path.toLowerCase() === lowerTarget
+    )) || doc.leaves.find((item) => item.leaf_title.toLowerCase().includes(lowerTarget));
+    if (!leaf) {
+      throw new Error(`未在 ${normalized} 中找到章节：${target}`);
+    }
+    return {
+      id: doc.id,
+      file: `knowledge/${normalized}`,
+      path: normalized,
+      section_id: leaf.section_id,
+      leaf_title: leaf.leaf_title,
+      section_title: leaf.section_title,
+      toc_path: leaf.toc_path,
+      is_leaf: true,
+      offset: leaf.offset,
+      length: leaf.length,
+      content: leaf.content,
+      content_revision: doc.contentHash,
+    };
+  });
 }
 
 export function search(projectId, query, { limit = 50 } = {}) {
@@ -177,25 +271,16 @@ export function search(projectId, query, { limit = 50 } = {}) {
   if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
     throw new Error('搜索条数需要在 1 到 200 之间');
   }
-  return withProjectLock(projectId, () => withConnection((connection) => {
-    createIndex(connection);
-    refreshIndex(connection, projectId);
-    let rows;
-    if (length < 3) {
-      rows = connection.prepare(
-        "SELECT path, title, substr(body, max(1, instr(lower(body), lower(?)) - 40), 180) AS excerpt "
-        + 'FROM kb_fts WHERE project_id=? AND (instr(lower(path), lower(?)) '
-        + 'OR instr(lower(title), lower(?)) OR instr(lower(body), lower(?))) ORDER BY path LIMIT ?',
-      ).all(q, projectId, q, q, q, limit);
-    } else {
-      const phrase = `"${q.replaceAll('"', '""')}"`;
-      rows = connection.prepare(
-        "SELECT path, title, snippet(kb_fts, 3, '', '', '…', 24) AS excerpt "
-        + 'FROM kb_fts WHERE kb_fts MATCH ? AND project_id=? ORDER BY rank, path LIMIT ?',
-      ).all(phrase, projectId, limit);
-    }
-    return { matches: rows.map((row) => ({ id: fileId(projectId, row.path), ...row })) };
-  }));
+  return withProjectLock(projectId, () => {
+    const { docsByPath, index } = loadProjectIndex(projectId);
+    const hits = searchCorpus(index, q, { limit });
+    return {
+      matches: hits.map((row) => ({
+        id: docsByPath.get(row.path)?.id ?? fileId(projectId, row.path),
+        ...row,
+      })),
+    };
+  });
 }
 
 export const REGRESSION_HINTS_FILE = 'regression-hints.md';
@@ -345,3 +430,5 @@ export function queryRegressionHints(
 export const relative_path = relativePath;
 export const file_path = filePath;
 export const file_id = fileId;
+export const build_toc = buildToc;
+export const read_section = readSection;
