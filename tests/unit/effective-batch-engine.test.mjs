@@ -398,6 +398,6 @@ test('Batch inventory.scan(urls), effective multi-step causal gate, 2-level Shad
   } finally {
     await harness.close();
     await site.close();
-    rmSync(workspace, { recursive: true, force: true });
+    rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

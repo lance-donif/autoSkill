@@ -4730,9 +4730,12 @@ function registerDeletionRoutes(app) {
     const isAuthRouteKey = (rk) => /(?:^|[/#])(?:login|signin|sign-in|auth)(?:$|[/?#])/i.test(String(rk || ''));
     const isLogoutPayload = (p) => /(?:退出登录|退出账号|登出|注销|logout|sign[\s_-]*out)/i.test(JSON.stringify([p?.title, p?.steps, p?.actions]));
     const pathCompatibleWithLoginMode = (pathEntry) => {
-      if (!payload?.no_login) return true;
       const srcCase = pathEntry?.case_id ? projects.findCase(projectId, pathEntry.case_id) : null;
-      return Boolean(srcCase?.extensions?.no_login) && !isLogoutPayload(srcCase);
+      if (!srcCase) return true;
+      if (isLogoutPayload(srcCase)) return false;
+      if (!payload?.no_login) return true;
+      const uiLogin = projects.auth(projectId)?.ui_case || '';
+      return !uiLogin || (srcCase.id !== uiLogin && !projects.dependsOn(srcCase).includes(uiLogin));
     };
     if (
       request.headers.get('x-autoskill-host') === 'dsh' && useDraft && draftSession && draft

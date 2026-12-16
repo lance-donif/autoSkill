@@ -19,8 +19,21 @@ function layerOf(relPath) {
   return parts[0] === 'tests' && LAYERS.includes(parts[1]) ? parts[1] : 'unit';
 }
 
+const FILE_WEIGHTS = Object.freeze({
+  'shopify-replay-contract.test.mjs': 60,
+  'target-ranges-defect-injection.test.mjs': 55,
+  'playwright-recording.test.mjs': 30,
+  'mock-ai-mutations-metamorphic.prop.test.mjs': 30,
+  'stability-regression-concurrency.test.mjs': 25,
+  'dsh-intelligence-upgrades.test.mjs': 18,
+  'mock-platform-lifecycle.test.mjs': 18,
+  'dsh-auto-knowledge.test.mjs': 15,
+  'flow.test.mjs': 15,
+});
+
 function weightOf(relPath) {
   const base = basename(relPath);
+  if (Object.hasOwn(FILE_WEIGHTS, base)) return FILE_WEIGHTS[base];
   if (base.endsWith('.mbt.test.mjs')) return WEIGHTS.mbt;
   if (base.endsWith('.prop.test.mjs')) return WEIGHTS.pbt;
   return WEIGHTS[layerOf(relPath)] ?? 8;
@@ -97,7 +110,7 @@ function runFile(file, shardTmp, idx) {
     try {
       // On Windows this Chromium suite can stall after its last hook with zero active resources.
       // Check TAP below as well as the exit code. Node 24 can report an after-hook failure with status 0.
-      const forceExitSuite = file === 'tests/pbt/mock-ai-mutations-metamorphic.prop.test.mjs' || (process.platform === 'win32' && file === 'tests/unit/flow.test.mjs');
+      const forceExitSuite = process.platform === 'win32' || file === 'tests/pbt/mock-ai-mutations-metamorphic.prop.test.mjs';
       const finish = forceExitSuite ? ['--test-force-exit'] : [];
       child = spawn(process.execPath, ['--test', '--test-reporter=tap', '--test-isolation=none', ...finish, file],
         { cwd: ROOT, env, stdio: ['ignore', out, err], windowsHide: true });

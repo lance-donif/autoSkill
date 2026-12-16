@@ -1406,6 +1406,14 @@ export function handleDesignReview(projectId, body, session, hostSessionId = '',
         controls: scopedControls,
       }
     : inventory;
+  const customDesignFeatures = [
+    ...(Array.isArray(persisted.features) ? persisted.features : []),
+    ...(Array.isArray(body?.features) ? body.features : []),
+  ];
+  const validationInventory = {
+    ...scopedInventory,
+    features: [...scopedInventory.features, ...customDesignFeatures],
+  };
 
   const branchQuotaStrict =
     body?.strict_branch_quota === true
@@ -1414,9 +1422,9 @@ export function handleDesignReview(projectId, body, session, hostSessionId = '',
   const branchQuotaEnforce =
     typeof body?.branch_quota_gate === 'boolean'
       ? body.branch_quota_gate
-      : (branchQuotaStrict ? true : undefined);
+      : (branchQuotaStrict ? true : (isRollingMicroBatch ? false : undefined));
   const validation = designEngine.validateDesign(scenarios, {
-    inventory: scopedInventory,
+    inventory: validationInventory,
     controls: scopedControls,
     cases: casesForValidation,
     strictBranchQuota: branchQuotaStrict,

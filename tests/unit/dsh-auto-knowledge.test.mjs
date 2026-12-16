@@ -218,6 +218,6 @@ test('Auto-knowledge closed loop: Chat 1 auto-distills routes/flows/bugs & AI up
   } finally {
     await harness.close();
     await site.close();
-    rmSync(workspace, { recursive: true, force: true, maxRetries: 4 });
+    rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

@@ -364,7 +364,7 @@ test('DSH uses the shadow heading ref instead of the light DOM host through cold
   t.after(async () => {
     await h.close();
     await site.close();
-    rmSync(workspace, { recursive: true, force: true });
+    rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   const browser = async (...args) => parseTaskReceipt(await h.call('autoskill_browser', { args })).data;
   const task = async (operation, payload) => parseTaskReceipt(await h.call('autoskill_task', {

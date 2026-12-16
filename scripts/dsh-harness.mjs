@@ -218,6 +218,10 @@ export async function startHarness({
 
   async function close() {
     if (!exited) {
+      const knownAgents = new Set([agent, ...agents.values()]);
+      await Promise.allSettled(
+        [...knownAgents].map((ag) => service.browser(ag, { args: ['close'] }, AbortSignal.timeout(3000))),
+      );
       try {
         child.stdin.end();
       } catch {

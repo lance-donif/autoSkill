@@ -236,11 +236,20 @@ export function classifyScenarioBranches(item) {
   return { isNegative, branches };
 }
 
-function buildFeatureToPageMap(_pages, features, controls) {
+function buildFeatureToPageMap(pages, features, controls) {
   const map = new Map();
   for (const feat of Array.isArray(features) ? features : []) {
-    if (!isRecord(feat) || !feat.feature_id || !feat.page_id) continue;
-    map.set(normalizeFeatureId(feat.feature_id), cleanText(feat.page_id));
+    if (!isRecord(feat) || !(feat.feature_id || feat.id)) continue;
+    const fid = normalizeFeatureId(feat.feature_id || feat.id);
+    if (feat.page_id) {
+      map.set(fid, cleanText(feat.page_id));
+      continue;
+    }
+    const rawUrl = feat.page_url || feat.url || feat.route || feat.page || '';
+    if (rawUrl && Array.isArray(pages)) {
+      const matched = pages.find((p) => pageMatchesRoute(p, rawUrl));
+      if (matched?.page_id) map.set(fid, cleanText(matched.page_id));
+    }
   }
   for (const ctrl of Array.isArray(controls) ? controls : []) {
     if (!isRecord(ctrl) || !ctrl.feature_id || !ctrl.page_id) continue;
@@ -252,6 +261,7 @@ function buildFeatureToPageMap(_pages, features, controls) {
 
 function resolveItemPageId(item, pages, featureToPage) {
   const urlCandidates = [
+    item?.page_url,
     item?.page,
     item?.url,
     item?.route,
