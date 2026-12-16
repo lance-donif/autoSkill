@@ -97,7 +97,8 @@ function runFile(file, shardTmp, idx) {
     try {
       // On Windows this Chromium suite can stall after its last hook with zero active resources.
       // Check TAP below as well as the exit code. Node 24 can report an after-hook failure with status 0.
-      const finish = process.platform === 'win32' && file === 'tests/unit/flow.test.mjs' ? ['--test-force-exit'] : [];
+      const forceExitSuite = file === 'tests/pbt/mock-ai-mutations-metamorphic.prop.test.mjs' || (process.platform === 'win32' && file === 'tests/unit/flow.test.mjs');
+      const finish = forceExitSuite ? ['--test-force-exit'] : [];
       child = spawn(process.execPath, ['--test', '--test-reporter=tap', '--test-isolation=none', ...finish, file],
         { cwd: ROOT, env, stdio: ['ignore', out, err], windowsHide: true });
     } finally {

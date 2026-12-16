@@ -4728,6 +4728,12 @@ function registerDeletionRoutes(app) {
     // Continuous data chain: cases recorded on the same test data replay their predecessors as setup stages.
     let joinsDataChain = false;
     const isAuthRouteKey = (rk) => /(?:^|[/#])(?:login|signin|sign-in|auth)(?:$|[/?#])/i.test(String(rk || ''));
+    const isLogoutPayload = (p) => /(?:退出登录|退出账号|登出|注销|logout|sign[\s_-]*out)/i.test(JSON.stringify([p?.title, p?.steps, p?.actions]));
+    const pathCompatibleWithLoginMode = (pathEntry) => {
+      if (!payload?.no_login) return true;
+      const srcCase = pathEntry?.case_id ? projects.findCase(projectId, pathEntry.case_id) : null;
+      return Boolean(srcCase?.extensions?.no_login) && !isLogoutPayload(srcCase);
+    };
     if (
       request.headers.get('x-autoskill-host') === 'dsh' && useDraft && draftSession && draft
       && isRecord(payload) && !Array.isArray(payload) && !payload.as_login && !payload.no_login && Array.isArray(payload.actions)
@@ -4746,15 +4752,15 @@ function registerDeletionRoutes(app) {
     }
     if (
       request.headers.get('x-autoskill-host') === 'dsh' && useDraft && draftSession && !draft?.path && !body.plan
-      && isRecord(payload) && !Array.isArray(payload) && !payload.as_login && !payload.no_login && Array.isArray(payload.actions) && payload.start_url
+      && isRecord(payload) && !Array.isArray(payload) && !payload.as_login && Array.isArray(payload.actions) && payload.start_url
     ) {
       const startRoute = observedTestIds.routeKey(payload.start_url);
-      if (!isAuthRouteKey(startRoute)) {
+      if (!isAuthRouteKey(startRoute) && !(payload.no_login && startRoute === '/')) {
         const firstFrame = caseFrameKeys(payload)[0] || '';
         const restoredPath = firstFrame && !navigatesIntoFrame(payload.actions, firstFrame)
           ? findHistoricalNavigationPath(projectId, startRoute, { viaFrame: true, frameKey: firstFrame })
           : (!firstFrame ? findHistoricalNavigationPath(projectId, startRoute, { viaFrame: false }) : null);
-        if (restoredPath) {
+        if (restoredPath && pathCompatibleWithLoginMode(restoredPath)) {
           browserDraft.setPath(draftSession, restoredPath);
           draft = browserDraft.readDraft(draftSession);
         }
@@ -4766,8 +4772,10 @@ function registerDeletionRoutes(app) {
     let attachedFrameKey = '';
     if (
       request.headers.get('x-autoskill-host') === 'dsh' && useDraft && draftSession && draft?.path && !body.plan
-      && isRecord(payload) && !Array.isArray(payload) && !payload.as_login && !payload.no_login && Array.isArray(payload.actions)
+      && isRecord(payload) && !Array.isArray(payload) && !payload.as_login && Array.isArray(payload.actions)
       && payload.start_url && !isAuthRouteKey(observedTestIds.routeKey(payload.start_url))
+      && !(payload.no_login && observedTestIds.routeKey(payload.start_url) === '/')
+      && pathCompatibleWithLoginMode(draft.path)
       && observedTestIds.routeKey(payload.start_url) === draft.path.route
     ) {
       const payloadFrames = caseFrameKeys(payload);
@@ -4800,7 +4808,7 @@ function registerDeletionRoutes(app) {
     const recordedActions = isRecord(payload) && !Array.isArray(payload) && Array.isArray(payload.actions) ? payload.actions : null;
     if (
       request.headers.get('x-autoskill-host') === 'dsh' && useDraft && draftSession && draft?.entry && !body.plan && recordedActions
-      && !payload.as_login && !payload.no_login && !payload.automation?.setup_cases?.length && recordedActions[0]?.action === 'frame_enter'
+      && !payload.as_login && !payload.automation?.setup_cases?.length && recordedActions[0]?.action === 'frame_enter'
       && payload.start_url && observedTestIds.routeKey(payload.start_url) === draft.entry.route
     ) {
       let depth = 0;
@@ -4957,7 +4965,8 @@ function registerDeletionRoutes(app) {
     if (isDshHost && !plannedSubmit && verdict && !redo && useDraft && draftSession && isRecord(payload) && !Array.isArray(payload)) {
       const landedUrl = await currentUrl();
       // Judged by what the model recorded: a lead-in added above is not this case's own navigation.
-      if (!payload.no_login && !isAuthRouteKey(observedTestIds.routeKey(landedUrl)) && isPathCase(recordedActions ? { ...payload, actions: recordedActions } : payload, payload.start_url || '', landedUrl, draft?.path)) {
+      const rawPathCandidate = recordedActions ? { ...payload, actions: recordedActions } : payload;
+      if (!isAuthRouteKey(observedTestIds.routeKey(landedUrl)) && !isLogoutPayload(rawPathCandidate) && isPathCase(rawPathCandidate, payload.start_url || '', landedUrl, draft?.path)) {
         const saved = verdict.kind === 'pass' ? projects.findCase(projectId, stagedId) : null;
         const stageAutomation = saved ? chainStageAutomation(saved, false) : null;
         const route = observedTestIds.routeKey(landedUrl);

@@ -594,9 +594,6 @@ function classifyPageInteractionProfile(visibleControls, fileInputs, structInfo,
   const htmlAst = structInfo?.html_ast && typeof structInfo.html_ast === 'object' ? structInfo.html_ast : null;
   const hasOnloadDialogs = Array.isArray(onloadDialogs) && onloadDialogs.length > 0;
   // Anti-Bogus Static Form & Unscripted Fixture Guard (powered by cheerio/parse5 HTML AST)
-  if (htmlAst && htmlAst.archetype === 'shadow_dom_page' && !hasOnloadDialogs) {
-    return 'static_or_blank';
-  }
   if (htmlAst && !htmlAst.has_js_behavior && htmlAst.real_submittable_forms_count === 0 && !hasOnloadDialogs) {
     if (htmlAst.has_native_details && !htmlAst.is_static_form_fixture) {
       return 'static_or_blank';
@@ -786,13 +783,13 @@ export function recordDiscoveredEntries(projectId, urls = [], { root = workspace
     const scanned = ledger.scanned && typeof ledger.scanned === 'object' ? ledger.scanned : {};
 
     for (const raw of urls) {
-      const parsed = normalizeEntryPath(raw, baseOrigin);
+      const parsed = normalizeEntryPath(fromBrowserLoopbackUrl(String(raw || '')), baseOrigin);
       if (!parsed) continue;
       if (!baseOrigin) baseOrigin = parsed.origin;
       entries[parsed.pathname] = parsed.fullUrl;
     }
     for (const raw of scannedUrls) {
-      const parsed = normalizeEntryPath(raw, baseOrigin);
+      const parsed = normalizeEntryPath(fromBrowserLoopbackUrl(String(raw || '')), baseOrigin);
       if (!parsed) continue;
       if (!baseOrigin) baseOrigin = parsed.origin;
       entries[parsed.pathname] = parsed.fullUrl;

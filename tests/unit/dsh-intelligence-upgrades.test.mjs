@@ -318,7 +318,7 @@ test('Upgrades 1, 2 & 4: zero-friction design.generate -> design.review(freeze),
   } finally {
     await harness.close();
     await site.close();
-    rmSync(workspace, { recursive: true, force: true });
+    rmSync(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -534,6 +534,6 @@ test('Upgrades 3 & 5: cross-conversation navigation path auto-reuse, <frameset> 
   } finally {
     await harness.close();
     await site.close();
-    rmSync(workspace, { recursive: true, force: true });
+    rmSync(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

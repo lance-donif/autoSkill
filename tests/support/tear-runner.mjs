@@ -56,6 +56,7 @@ export async function startTestServer(root) {
   }
 
   async function close() {
+    server.closeAllConnections?.();
     await new Promise((resolveClose) => server.close(() => resolveClose()));
   }
 

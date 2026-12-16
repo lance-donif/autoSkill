@@ -310,13 +310,14 @@ function isSelfEchoPropertyAssertion(assertObj, fieldWrites) {
   if (!assertKeys.size) return false;
   const exp = normLower(assertObj?.expected ?? assertObj?.value);
   return fieldWrites.some((write) => {
+    const op = normLower(write.action);
+    if (op === 'select') return false;
     const writeKeys = extractStepLocatorKeys(write);
     const overlaps = [...assertKeys].some((k) => writeKeys.has(k));
     if (!overlaps) return false;
     if (kind === 'value') {
       return normLower(write.value ?? write.text) === exp;
     }
-    const op = normLower(write.action);
     return (op === 'check' && (exp === 'true' || exp === 'checked'))
       || (op === 'uncheck' && (exp === 'false' || exp === 'unchecked'));
   });

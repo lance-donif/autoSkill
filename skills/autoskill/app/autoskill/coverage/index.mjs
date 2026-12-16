@@ -14,6 +14,7 @@ import { classifyGaps, GAP_CATEGORIES, GAP_PRIORITIES } from './gaps.mjs';
 import { evaluateCompletionCoverageGate, evaluateDesignCoverageGate } from './gate.mjs';
 import { buildCoverageMatrix, EIGHT_METRIC_DEFS, EIGHT_METRIC_KEYS } from './matrix.mjs';
 import {
+  canonFeatureKey,
   deriveBoundaryObligations,
   deriveEquivalenceObligations,
   deriveFeatureObligations,
@@ -108,6 +109,7 @@ export function evaluateCoverageEngine({
 
 export {
   buildCoverageMatrix,
+  canonFeatureKey,
   buildStructuredEvidence,
   classifyGaps,
   collectEvidence,

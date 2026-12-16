@@ -479,7 +479,9 @@ export async function explore({ goal, maxSteps = 12, maxMs = 45000, minConfidenc
       break;
     }
 
-    const reply = await exec(['click', `@${target.ref}`]).catch((error) => ({ ok: false, error: String(error?.message || error) }));
+    const reply = await Promise.resolve()
+      .then(() => exec(['click', `@${target.ref}`]))
+      .catch((error) => ({ ok: false, error: String(error?.message || error) }));
     if (reply?.ok === false) {
       return finish('action_error', `点击${cleanTitle(target)}没成功：${String(reply.error?.message ?? reply.error ?? reply.data?.error ?? '').slice(0, 160)}`);
     }
