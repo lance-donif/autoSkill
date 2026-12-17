@@ -378,7 +378,7 @@ const DIRECT_PROJECT_ROUTES = Object.freeze({
 
 export function readRoute(resource, query, binding) {
   const pages = pick(query, ['limit', 'cursor', 'all', 'case']);
-  const kbQuery = pick(query, ['q', 'file', 'offset', 'length', 'limit', 'cursor', 'all', 'query']);
+  const kbQuery = pick(query, ['q', 'file', 'offset', 'length', 'limit', 'cursor', 'all', 'query', 'section_id', 'heading', 'toc']);
   const routes = {
     run: () => queryPath(`/api/runs/${encoded(query, binding, 'run_id')}`, pages),
     report: () => `/api/task-reports/${encoded(query, binding, 'report_id')}`,

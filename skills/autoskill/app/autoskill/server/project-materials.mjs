@@ -15,7 +15,7 @@ import * as paths from '../paths.mjs';
 import * as projects from '../projects.mjs';
 import * as share from '../share.mjs';
 import { packZip } from '../zip.mjs';
-import { FileResponse } from './http.mjs';
+import { FileResponse, HttpException } from './http.mjs';
 
 const CATEGORIES = ['knowledge', 'testcases', 'reports'];
 const TEXT_SUFFIXES = new Set(['.md', '.txt', '.json', '.csv', '.yaml', '.yml']);
@@ -528,6 +528,28 @@ export function register(app) {
     const fileId = request.path_params.file_id;
     const entry = resolveMaterialEntry(projectId, fileId, { category: 'knowledge' });
     const query = request.query_params;
+    const tocParam = String(query.get('toc', '') || '').trim().toLowerCase();
+    if (tocParam === '1' || tocParam === 'true') {
+      return {
+        ...knowledgeMod.toc(projectId, entry.name),
+        id: fileId,
+      };
+    }
+    const sectionId = String(query.get('section_id', '') || '').trim() || null;
+    const heading = String(query.get('heading', '') || '').trim() || null;
+    if (sectionId || heading) {
+      try {
+        return {
+          ...knowledgeMod.readSection(projectId, entry.name, sectionId || heading),
+          id: fileId,
+        };
+      } catch (error) {
+        const msg = error?.message || String(error);
+        if (msg.includes('不存在') || msg.includes('未在')) throw new HttpException(404, msg);
+        if (msg.includes('请提供') || msg.includes('无效') || msg.includes('链接')) throw new HttpException(400, msg);
+        throw error;
+      }
+    }
     return {
       ...contextServiceModule.readKnowledge(projectId, entry.name, {
         offset: Number.parseInt(query.get('offset', '0'), 10),

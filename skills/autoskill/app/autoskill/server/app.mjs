@@ -109,7 +109,7 @@ function readPackageVersion() {
       // Try next package manifest.
     }
   }
-  return '3.4.9';
+  return '3.4.10';
 }
 
 const __version__ = readPackageVersion();
@@ -5705,7 +5705,29 @@ function registerContextRoutes(app) {
     const pid = request.path_params.project_id;
     const qp = request.query_params;
     const fileParam = String(qp.get('file', '') || '').trim();
+    const tocParam = String(qp.get('toc', '') || '').trim().toLowerCase();
+    if (tocParam === '1' || tocParam === 'true') {
+      try {
+        return knowledgeMod.toc(pid, fileParam || null);
+      } catch (error) {
+        const msg = error?.message || String(error);
+        if (msg.includes('无效') || msg.includes('链接')) throw new HttpException(400, msg);
+        throw error;
+      }
+    }
     if (fileParam) {
+      const sectionId = String(qp.get('section_id', '') || '').trim() || null;
+      const heading = String(qp.get('heading', '') || '').trim() || null;
+      if (sectionId || heading) {
+        try {
+          return knowledgeMod.readSection(pid, fileParam, sectionId || heading);
+        } catch (error) {
+          const msg = error?.message || String(error);
+          if (msg.includes('不存在') || msg.includes('未在')) throw new HttpException(404, msg);
+          if (msg.includes('请提供') || msg.includes('无效') || msg.includes('链接')) throw new HttpException(400, msg);
+          throw error;
+        }
+      }
       const rawOffset = Number.parseInt(qp.get('offset', '0') || '0', 10);
       const rawLength = Number.parseInt(qp.get('length', '4000') || '4000', 10);
       return contextServiceMod.readKnowledge(pid, fileParam, {

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import * as contextService from '../../skills/autoskill/app/autoskill/context-service.mjs';
 import * as knowledge from '../../skills/autoskill/app/autoskill/knowledge.mjs';
+import * as knowledgeSync from '../../skills/autoskill/app/autoskill/knowledge-sync.mjs';
 import * as stair from '../../skills/autoskill/app/autoskill/knowledge-stair.mjs';
 import * as projects from '../../skills/autoskill/app/autoskill/projects.mjs';
 
@@ -392,5 +393,83 @@ describe('STAIR structure-aware multi-format knowledge retrieval', () => {
     const recIdx = stair.buildCorpusIndex([{ path: 'records.json', title: 'records.json', leaves: recLeaves }]);
     const recHits = stair.searchCorpus(recIdx, 'refund_settlement_window', { limit: 2 });
     assert.equal(recHits[0].leaf_title, 'R2');
+  });
+  it('supports CN->EN cross-lingual retrieval in mixed-language projects with default Chinese starter files while rejecting traps', () => {
+    const mixedId = 'stair-mixed-lang-proj';
+    projects.create('STAIR Mixed Project', 'http://127.0.0.1:4101', 'web', mixedId);
+    const mixedKbDir = join(projects.projectPath(mixedId), 'knowledge');
+
+    writeFileSync(
+      join(mixedKbDir, 'mobility.schema.json'),
+      JSON.stringify({
+        files: { city_ride_drivers_data: 'h1', city_ride_rides_data: 'h2' },
+        tables: [{ file: 'city_ride_drivers_data.csv' }, { file: 'city_ride_rides_data.csv' }],
+      }, null, 2),
+      'utf8',
+    );
+    writeFileSync(
+      join(mixedKbDir, 'sports.schema.json'),
+      JSON.stringify({
+        files: { football_players: 'h3', football_shots: 'h4', football_leagues: 'h5' },
+        tables: [{ file: 'football_players.csv' }, { file: 'football_shots.csv' }],
+      }, null, 2),
+      'utf8',
+    );
+
+    const rideRes = knowledge.search(mixedId, '各城市网约车司机的平均行程车费', { limit: 5 });
+    assert.equal(rideRes.matches[0]?.path, 'mobility.schema.json');
+
+    const sportRes = knowledge.search(mixedId, '足球球员在联赛中的射门进球数统计', { limit: 5 });
+    assert.equal(sportRes.matches[0]?.path, 'sports.schema.json');
+
+    const trapRes = knowledge.search(mixedId, '量子纠缠的超导磁体低温退火工艺', { limit: 5 });
+    assert.equal(trapRes.matches.length, 0);
+  });
+
+  it('guards against stack overflow on deeply nested JSON (3000 levels) and deeply nested XML', () => {
+    const deepJson = `${'{"a":'.repeat(3000)}1${'}'.repeat(3000)}`;
+    const jsonLeaves = stair.extractDocumentLeaves('deep.json', deepJson, '.json');
+    assert.ok(Array.isArray(jsonLeaves) && jsonLeaves.length >= 1);
+
+    const deepXml = `${'<node>'.repeat(80)}leaf_payload${'</node>'.repeat(80)}`;
+    const xmlLeaves = stair.extractDocumentLeaves('deep.xml', deepXml, '.xml');
+    assert.ok(Array.isArray(xmlLeaves) && xmlLeaves.length >= 1);
+  });
+
+  it('includes yaml, yml, xml, and html files in summarizeProjectKnowledge() matching INDEXABLE_EXTENSIONS', () => {
+    const summary = knowledgeSync.summarizeProjectKnowledge(projectId);
+    assert.ok(summary && summary.total >= 6);
+    const allFiles = knowledge.files(projectId)
+      .map(([name]) => name)
+      .filter((name) => stair.INDEXABLE_EXTENSIONS.has(name.slice(name.lastIndexOf('.')).toLowerCase()));
+    assert.ok(allFiles.includes('openapi-orders.yaml'));
+    assert.ok(allFiles.includes('gateway-rules.yml'));
+    assert.ok(allFiles.includes('settlement.xml'));
+    assert.ok(allFiles.includes('runbook.html'));
+    const listed = new Set(summary.files.map((f) => f.file));
+    assert.ok(listed.has('openapi-orders.yaml') || listed.has('gateway-rules.yml') || listed.has('settlement.xml') || listed.has('runbook.html'));
+  });
+
+  it('hardens searchCorpus limit boundaries and strips unclosed HTML script/style blocks', () => {
+    const idx = stair.buildCorpusIndex([
+      {
+        path: 'unclosed.html',
+        title: 'unclosed.html',
+        leaves: stair.extractDocumentLeaves(
+          'unclosed.html',
+          '<h1>Safe Title</h1><p>Visible body token VISIBLE_HTML_OK</p><script>const UNCLOSED_SCRIPT_LEAK = 1;<style>.UNCLOSED_STYLE_LEAK {}',
+          '.html',
+        ),
+      },
+    ]);
+
+    assert.equal(stair.searchCorpus(idx, 'VISIBLE_HTML_OK', { limit: 0 }).length, 0);
+    assert.equal(stair.searchCorpus(idx, 'VISIBLE_HTML_OK', { limit: -5 }).length, 0);
+    assert.equal(stair.searchCorpus(idx, 'VISIBLE_HTML_OK', { limit: Number.NaN }).length, 0);
+    assert.equal(stair.searchCorpus(idx, 'VISIBLE_HTML_OK', { limit: Number.POSITIVE_INFINITY }).length, 0);
+
+    assert.equal(stair.searchCorpus(idx, 'VISIBLE_HTML_OK', { limit: 3 }).length, 1);
+    assert.equal(stair.searchCorpus(idx, 'UNCLOSED_SCRIPT_LEAK', { limit: 3 }).length, 0);
+    assert.equal(stair.searchCorpus(idx, 'UNCLOSED_STYLE_LEAK', { limit: 3 }).length, 0);
   });
 });

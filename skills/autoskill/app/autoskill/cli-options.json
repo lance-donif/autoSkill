@@ -439,6 +439,44 @@
           "action": "store_true",
           "dest": "all_items"
         }
+      ],
+      [
+        [
+          "--section"
+        ],
+        {
+          "help": "按章节 ID 或标题精确读取单个叶子章节"
+        }
+      ],
+      [
+        [
+          "--heading"
+        ],
+        {
+          "help": "按章节标题精确读取单个叶子章节"
+        }
+      ]
+    ]
+  },
+  {
+    "name": "knowledge toc",
+    "help": "查看项目知识目录大纲与叶子章节索引",
+    "options": [
+      [
+        [
+          "project"
+        ],
+        {}
+      ],
+      [
+        [
+          "file"
+        ],
+        {
+          "nargs": "?",
+          "default": null,
+          "help": "可选：仅查看指定知识文件的目录大纲"
+        }
       ]
     ]
   },

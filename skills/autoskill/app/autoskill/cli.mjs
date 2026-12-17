@@ -464,12 +464,17 @@ async function dispatchDelete(args) {
 }
 
 async function dispatchKnowledge(args) {
+  if (args.action === 'toc') {
+    return [knowledgeFiles.toc(args.project, args.file ?? null), 0];
+  }
   if (args.action === 'read') {
     return [contextService.readKnowledge(args.project, args.file, {
       offset: args.offset,
       length: args.length,
       contentRevision: args.revision ?? null,
       allItems: Boolean(args.all_items),
+      sectionId: args.section ?? null,
+      heading: args.heading ?? null,
     }), 0];
   }
   if (args.action === 'list') {

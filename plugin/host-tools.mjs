@@ -903,7 +903,7 @@ export function toolDefinitions(service, ctx) {
   const browserOutput = createBrowserOutput(statusStore);
   return [{
     name: 'autoskill_read',
-    description: '只读查询 context/run/report/operation/knowledge；knowledge 按需查项目历史路径、业务流与避坑知识（传 q 搜关键词或传 file 分段读，不传列目录）；report 核验文件供 present 交付。',
+    description: '只读查询 context/run/report/operation/knowledge；knowledge 按需查项目历史路径、业务流与避坑知识（传 q 搜关键词、toc=true 看目录大纲、file 配合 section_id/heading 精确读章节或 offset/length 分段读，不传列目录）；report 核验文件供 present 交付。',
     parameters: {
       type: 'object',
       properties: {
@@ -934,6 +934,9 @@ export function toolDefinitions(service, ctx) {
             offset: { type: 'integer', description: '仅 knowledge：分段读取起始字符偏移。' },
             length: { type: 'integer', description: '仅 knowledge：单次读取字符长度（默认 4000）。' },
             query: { type: 'string', description: '仅 knowledge：按文件名子串过滤列表。' },
+            section_id: { type: 'string', description: '仅 knowledge：配合 file 按章节 ID 精确读取单个叶子章节。' },
+            heading: { type: 'string', description: '仅 knowledge：配合 file 按章节标题精确读取单个叶子章节。' },
+            toc: { type: 'boolean', description: '仅 knowledge：设为 true 返回项目（或指定 file）的目录大纲与叶子章节索引。' },
           },
           additionalProperties: true,
         },

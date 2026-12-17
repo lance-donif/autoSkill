@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileS
 import { dirname, extname, join, posix } from 'node:path';
 import { isRecord } from './files.mjs';
 import * as knowledgeMod from './knowledge.mjs';
+import { INDEXABLE_EXTENSIONS } from './knowledge-stair.mjs';
 import { withProjectLock } from './locking.mjs';
 import * as observedTestIds from './observed-testids.mjs';
 
@@ -388,8 +389,8 @@ export function summarizeProjectKnowledge(projectId) {
   try {
     const files = [];
     for (const [name, full] of knowledgeMod.files(projectId)) {
-      const lower = name.toLowerCase();
-      if (!['.md', '.txt', '.json', '.csv'].some((ext) => lower.endsWith(ext))) continue;
+      const ext = extname(name).toLowerCase();
+      if (!INDEXABLE_EXTENSIONS.has(ext)) continue;
       const raw = readFileSync(full, 'utf8').replace(/^\uFEFF/, '');
       if (isStarterStub(name, raw)) continue;
       const firstHeading = raw.split(/\r?\n/).find((l) => l.trim().startsWith('# '))?.trim().slice(2).trim();

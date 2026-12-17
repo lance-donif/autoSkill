@@ -142,6 +142,7 @@ const CONCEPT_GROUPS = [
 ];
 
 const MAX_JSON_LEAF_CHARS = 2200;
+const MAX_PARSE_DEPTH = 32;
 const MAX_FOLDED_RECORD_CHARS = 2600;
 const BM25_K1 = 1.4;
 
@@ -862,8 +863,9 @@ function parseYamlLeaves(relPath, rawText) {
 }
 
 // Fast bounded JSON size estimator to avoid full JSON.stringify() on huge nested payloads.
-function estimateJsonSize(val, limit, acc = 0) {
+function estimateJsonSize(val, limit, acc = 0, depth = 0) {
   if (acc > limit) return acc;
+  if (depth > MAX_PARSE_DEPTH) return limit + 1;
   if (val === null || val === undefined) return acc + 4;
   const t = typeof val;
   if (t === 'string') return acc + val.length + 2;
@@ -872,7 +874,7 @@ function estimateJsonSize(val, limit, acc = 0) {
   if (Array.isArray(val)) {
     if (val.length > 32) return limit + 1;
     for (let i = 0; i < val.length; i += 1) {
-      total = estimateJsonSize(val[i], limit, total + 2);
+      total = estimateJsonSize(val[i], limit, total + 2, depth + 1);
       if (total > limit) return total;
     }
     return total;
@@ -881,7 +883,7 @@ function estimateJsonSize(val, limit, acc = 0) {
   if (keys.length > 48) return limit + 1;
   for (let i = 0; i < keys.length; i += 1) {
     const k = keys[i];
-    total = estimateJsonSize(val[k], limit, total + k.length + 4);
+    total = estimateJsonSize(val[k], limit, total + k.length + 4, depth + 1);
     if (total > limit) return total;
   }
   return total;
@@ -1006,8 +1008,14 @@ function parseJsonLeaves(relPath, rawText) {
     });
   };
 
-  const visit = (val, pathParts) => {
+  const visit = (val, pathParts, depth = 0) => {
     if (val === null || val === undefined) return;
+    if (depth >= MAX_PARSE_DEPTH) {
+      const title = pathParts[pathParts.length - 1] || relPath;
+      const tocPath = pathParts.join(' > ') || relPath;
+      pushLeaf(title, pathParts, `${tocPath}: [Nested JSON depth>${MAX_PARSE_DEPTH}]`);
+      return;
+    }
     if (Array.isArray(val)) {
       const allSimpleOrMatrix = val.every((x) => x === null || typeof x !== 'object' || Array.isArray(x));
       if (val.length === 0 || allSimpleOrMatrix) {
@@ -1028,7 +1036,7 @@ function parseJsonLeaves(relPath, rawText) {
           );
           const fullPath = [...pathParts, itemLabel];
           if (isRecordContainerObject(item, pathParts.length)) {
-            visit(item, fullPath);
+            visit(item, fullPath, depth + 1);
           } else if (isSchemaDoc) {
             pushLeaf(itemLabel, fullPath, compactSchemaEntity(item), { is_schema_leaf: true });
           } else {
@@ -1041,7 +1049,7 @@ function parseJsonLeaves(relPath, rawText) {
             }
           }
         } else {
-          visit(item, [...pathParts, `[${i}]`]);
+          visit(item, [...pathParts, `[${i}]`], depth + 1);
         }
       }
       return;
@@ -1068,7 +1076,7 @@ function parseJsonLeaves(relPath, rawText) {
         pushLeaf(title, [...pathParts, 'summary'], scalarStr, isSchemaDoc ? { is_schema_leaf: true } : {});
       }
       for (const [k, v] of children) {
-        visit(v, [...pathParts, k]);
+        visit(v, [...pathParts, k], depth + 1);
       }
       return;
     }
@@ -1078,7 +1086,7 @@ function parseJsonLeaves(relPath, rawText) {
     pushLeaf(title, pathParts, `${tocPath}: ${String(val)}`);
   };
 
-  visit(parsed, []);
+  visit(parsed, [], 0);
   return leaves.length ? leaves : parsePlainTextLeaves(relPath, text);
 }
 
@@ -1165,8 +1173,8 @@ function parseHtmlLeaves(relPath, rawText) {
   const cleaned = rawText
     .replace(/^\uFEFF/, '')
     .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ');
+    .replace(/<script\b[^>]*>[\s\S]*?(?:<\/script>|$)/gi, ' ')
+    .replace(/<style\b[^>]*>[\s\S]*?(?:<\/style>|$)/gi, ' ');
 
   const headingRe = /<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi;
   const headings = [];
@@ -1220,7 +1228,8 @@ function parseXmlLeaves(relPath, rawText) {
 
   const leaves = [];
   const tagRe = /<([A-Za-z_][\w:.-]*)(\s[^>]*)?>([\s\S]*?)<\/\1>/g;
-  const visitXml = (xml, ancestors) => {
+  const visitXml = (xml, ancestors, depth = 0) => {
+    if (depth >= MAX_PARSE_DEPTH) return false;
     let found = false;
     for (const m of xml.matchAll(tagRe)) {
       found = true;
@@ -1232,8 +1241,8 @@ function parseXmlLeaves(relPath, rawText) {
       const plain = stripTags(inner);
       const fullPath = [...ancestors, label];
       const hasChildTag = /<[A-Za-z_][\w:.-]*[\s>]/.test(inner);
-      if (hasChildTag && (ancestors.length === 0 || plain.length > 700)) {
-        visitXml(inner, fullPath);
+      if (hasChildTag && depth + 1 < MAX_PARSE_DEPTH && (ancestors.length === 0 || plain.length > 700)) {
+        visitXml(inner, fullPath, depth + 1);
       } else if (plain || attrs) {
         const tocPath = fullPath.join(' > ');
         const content = `${label}${attrs ? ` (${attrs})` : ''}: ${plain}`.trim();
@@ -1254,7 +1263,7 @@ function parseXmlLeaves(relPath, rawText) {
     return found;
   };
 
-  visitXml(cleaned, []);
+  visitXml(cleaned, [], 0);
   return leaves.length ? leaves : parsePlainTextLeaves(relPath, stripTags(cleaned));
 }
 
@@ -1371,11 +1380,26 @@ export function buildCorpusIndex(docs) {
   }
   const { cjkTokenCount, asciiTokenCount, totalPostings } = counters;
 
+  const docIsAsciiDominant = new Uint8Array(totalDocs);
+  let hasAsciiDominantDoc = false;
   if (trackDocTerms) {
     for (let d = 0; d < totalDocs; d += 1) {
+      let dCjk = 0;
+      let dAscii = 0;
       for (const term of docTermsArr[d]) {
         docDf.set(term, (docDf.get(term) || 0) + 1);
+        if (isCjkCode(term.charCodeAt(0))) dCjk += 1;
+        else dAscii += 1;
       }
+      if (dAscii > 0 && dCjk / (dCjk + dAscii) < 0.25) {
+        docIsAsciiDominant[d] = 1;
+        hasAsciiDominantDoc = true;
+      }
+    }
+  } else if (totalDocs === 1) {
+    if (asciiTokenCount > 0 && cjkTokenCount / (cjkTokenCount + asciiTokenCount) < 0.25) {
+      docIsAsciiDominant[0] = 1;
+      hasAsciiDominantDoc = true;
     }
   }
 
@@ -1466,6 +1490,8 @@ export function buildCorpusIndex(docs) {
     totalDocs,
     cjkLeafCount,
     cjkTokenRatio: cjkTokenCount / Math.max(1, cjkTokenCount + asciiTokenCount),
+    docIsAsciiDominant,
+    hasAsciiDominantDoc,
     asciiVocabByLen,
     avgTitle,
     avgAnc,
@@ -1567,6 +1593,8 @@ function expandQueryTerms(query, index) {
   const seenConceptKeys = needConcepts ? new Set() : null;
 
   let inVocabPrimaryCount = 0;
+  let cjkPrimaryCount = 0;
+  let inVocabCjkPrimaryCount = 0;
 
   for (let u = 0; u < baseTokens.length; u += 1) {
     const tok = baseTokens[u];
@@ -1601,8 +1629,11 @@ function expandQueryTerms(query, index) {
     if ((weighted.get(resolved) || 0) < weight) {
       weighted.set(resolved, weight);
     }
+    const tokIsCjk = isCjkCode(tok.charCodeAt(0));
+    if (tokIsCjk) cjkPrimaryCount += 1;
     if (inVocab) {
       inVocabPrimaryCount += 1;
+      if (tokIsCjk) inVocabCjkPrimaryCount += 1;
       if (needConcepts) {
         const cKey = `p:${resolved}`;
         if (!seenConceptKeys.has(cKey)) {
@@ -1644,7 +1675,14 @@ function expandQueryTerms(query, index) {
     }
   }
   const inVocabRatio = inVocabPrimaryCount / Math.max(1, primaryTerms.length);
-  const isCrossLingual = queryHasCjk && index.cjkTokenRatio < 0.25 && bridgedGroupsCount > 0 && (inVocabPrimaryCount === 0 || inVocabRatio < 0.18);
+  const inVocabCjkRatio = cjkPrimaryCount > 0 ? inVocabCjkPrimaryCount / cjkPrimaryCount : 0;
+  const hasLowSameScriptOverlap = inVocabPrimaryCount === 0
+    || (inVocabRatio < 0.18 && inVocabCjkRatio < 0.18)
+    || (index.hasAsciiDominantDoc && inVocabCjkPrimaryCount <= 1 && inVocabRatio < 0.22);
+  const isCrossLingual = queryHasCjk
+    && (index.cjkTokenRatio < 0.25 || index.hasAsciiDominantDoc)
+    && bridgedGroupsCount > 0
+    && hasLowSameScriptOverlap;
 
   // In cross-lingual mode, rely on clean per-group longest-match concepts instead of noisy 2-char token bridges
   const effectiveConcepts = needConcepts
@@ -1844,6 +1882,7 @@ function buildExcerpt(entry, queryTerms, maxLen = 220) {
 }
 
 export function searchCorpus(index, query, { limit = 50 } = {}) {
+  if (!Number.isFinite(limit) || limit <= 0) return [];
   const q = String(query ?? '').trim();
   const entries = index.entries;
   if (!q || !entries.length) return [];
@@ -2012,7 +2051,11 @@ export function searchCorpus(index, query, { limit = 50 } = {}) {
         scoreDocumentConceptsInto(docId, concepts, index, docScores, docSat);
       }
       if (isCrossLingual) {
-        scores[idx] = scores[idx] * 0.35 + docScores[docId] * 4.5;
+        if (index.hasAsciiDominantDoc && !index.docIsAsciiDominant[docId]) {
+          scores[idx] *= 0.25;
+        } else {
+          scores[idx] = scores[idx] * 0.35 + docScores[docId] * 4.5;
+        }
       }
     }
   }
