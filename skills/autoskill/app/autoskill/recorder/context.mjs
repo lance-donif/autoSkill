@@ -17,9 +17,42 @@ const DOM_ELEMENT_FN = new Function(
   'root', '[loc, unique]',
   `const matches = (${DOM_JS})(root).find(loc); return unique && loc.nth === undefined && matches.length > 1 ? false : matches[loc.nth || 0] ?? null;`,
 );
-const DOM_SNAPSHOT_FN = new Function(
+const FIXED_OVERLAY_SELECTOR = '.layui-table-fixed-r,.layui-table-fixed-l,.el-table__fixed-right,.el-table__fixed,.ant-table-cell-fix-right,.ant-table-cell-fix-left';
+
+export const DOM_SNAPSHOT_FN = new Function(
   'root', '[interactive, selector]',
   `const dom = (${DOM_JS})(root);
+  const doc = root.ownerDocument || root;
+  const win = doc.defaultView;
+  const FIXED_SEL = '${FIXED_OVERLAY_SELECTOR}';
+  const describeHit = (el) => {
+    if (!el || el.nodeType !== 1) return '';
+    const tag = (el.tagName || '').toLowerCase();
+    const id = el.id ? '#' + el.id : '';
+    const cls = typeof el.className === 'string' && el.className.trim()
+      ? '.' + el.className.trim().split(/\\s+/).slice(0, 2).join('.')
+      : '';
+    return tag + id + cls;
+  };
+  const checkOcclusion = (el) => {
+    if (!win || typeof doc.elementFromPoint !== 'function') return null;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return null;
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    if (cx < 0 || cy < 0 || cx >= win.innerWidth || cy >= win.innerHeight) return null;
+    const hit = (root.elementFromPoint ? root.elementFromPoint(cx, cy) : null) || doc.elementFromPoint(cx, cy);
+    if (!hit || hit === el || el.contains(hit) || hit.contains(el)) return null;
+    const fixedHost = hit.closest ? hit.closest(FIXED_SEL) : null;
+    if (fixedHost) return describeHit(fixedHost);
+    let cur = hit;
+    while (cur && cur.nodeType === 1) {
+      const pos = win.getComputedStyle(cur).position;
+      if (pos === 'fixed' || pos === 'sticky') return describeHit(cur);
+      cur = cur.parentElement;
+    }
+    return null;
+  };
   const scope = selector ? (root.querySelector(selector) || null) : root;
   if (!scope) return [];
   const candidates = scope === root ? Array.from(root.querySelectorAll('*')) : [scope, ...Array.from(scope.querySelectorAll('*'))];
@@ -29,7 +62,9 @@ const DOM_SNAPSHOT_FN = new Function(
     const frame = /^(IFRAME|FRAME)$/.test(el.tagName), shadow = !!el.shadowRoot;
     const active = item.editable || item.checkable || /^(button|link|combobox|slider)$/.test(item.role || '');
     if (interactive ? !(active || frame || shadow) : !(active || frame || shadow || (item.name && (!el.children.length || item.role)))) return [];
-    return item.locators.length ? [{...item, frame, shadow}] : [];
+    if (!item.locators.length) return [];
+    const occludedBy = (active && !frame && !shadow) ? checkOcclusion(el) : null;
+    return [{...item, frame, shadow, ...(occludedBy ? { occluded: true, occluded_by: occludedBy } : {})}];
   });`,
 );
 
@@ -248,13 +283,133 @@ export class AttachedPage {
 
   async act(locator, op, value = null) {
     const node = await this.element(locator);
+    let occludedBy = null;
+    let resolvedTwin = false;
+    const isClickOp = op === 'click' || op === 'dblclick';
+    const beforeUrl = isClickOp ? (this.page?.url?.() || '') : '';
+    const beforeFrames = isClickOp ? (this.page?.frames?.().length || 0) : 0;
+    const countVisibleModals = async () => {
+      try {
+        return await this.page.evaluate(() => {
+          const sel = '[role="dialog"],[aria-modal="true"],dialog[open],.layui-layer,.el-dialog,.ant-modal,.modal.show';
+          let count = 0;
+          const scan = (doc) => {
+            if (!doc?.querySelectorAll) return;
+            for (const el of doc.querySelectorAll(sel)) {
+              if (el.getClientRects().length > 0) count += 1;
+            }
+            for (const fr of doc.querySelectorAll('iframe,frame')) {
+              try { if (fr.contentDocument) scan(fr.contentDocument); } catch { /* ignore */ }
+            }
+          };
+          scan(document);
+          return count;
+        });
+      } catch {
+        return 0;
+      }
+    };
+    const beforeModals = isClickOp ? await countVisibleModals() : 0;
     try {
-      await scrollTargetIntoView(node);
-      if (op === 'fill' || op === 'press') await node[op](value);
-      else if (op === 'type') await node.pressSequentially(value);
-      else if (op === 'select') await node.selectOption(value);
-      else if (op === 'upload') await node.setInputFiles(value);
-      else await node[op]();
+      if (isClickOp) {
+        const occ = await node.evaluate((el, fixedSel) => {
+          const doc = el.ownerDocument;
+          const win = doc?.defaultView;
+          if (!win || typeof doc.elementFromPoint !== 'function') return null;
+          const r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return null;
+          const cx = r.left + r.width / 2;
+          const cy = r.top + r.height / 2;
+          if (cx < 0 || cy < 0 || cx >= win.innerWidth || cy >= win.innerHeight) return null;
+          const hit = doc.elementFromPoint(cx, cy);
+          if (!hit || hit === el || el.contains(hit) || hit.contains(el)) return null;
+          const fixedHost = hit.closest ? hit.closest(fixedSel) : null;
+          const desc = (n) => {
+            if (n?.nodeType !== 1) return '';
+            const cls = typeof n.className === 'string' && n.className.trim()
+              ? '.' + n.className.trim().split(/\s+/).slice(0, 2).join('.')
+              : '';
+            return (n.tagName || '').toLowerCase() + (n.id ? '#' + n.id : '') + cls;
+          };
+          if (!fixedHost) return { occluded_by: desc(hit), has_twin: false };
+          const targetText = (el.textContent || '').replace(/\s+/g, ' ').trim();
+          let hasTwin = false;
+          if (targetText) {
+            for (const cand of fixedHost.querySelectorAll('a,button,[role="button"],[lay-event]')) {
+              if (!cand.getClientRects().length) continue;
+              const ct = (cand.textContent || '').replace(/\s+/g, ' ').trim();
+              if (ct === targetText) {
+                hasTwin = true;
+                break;
+              }
+            }
+          }
+          return { occluded_by: desc(fixedHost), has_twin: hasTwin, target_text: targetText };
+        }, FIXED_OVERLAY_SELECTOR).catch(() => null);
+
+        if (occ?.occluded_by) {
+          occludedBy = occ.occluded_by;
+          if (occ.has_twin && occ.target_text) {
+            const twinHandle = await node.evaluateHandle((el, [fixedSel, targetText]) => {
+              const doc = el.ownerDocument;
+              const r = el.getBoundingClientRect();
+              const hit = doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+              const fixedHost = hit?.closest ? hit.closest(fixedSel) : null;
+              if (!fixedHost) return null;
+              let best = null;
+              let bestDy = Infinity;
+              for (const cand of fixedHost.querySelectorAll('a,button,[role="button"],[lay-event]')) {
+                if (!cand.getClientRects().length) continue;
+                const ct = (cand.textContent || '').replace(/\s+/g, ' ').trim();
+                if (ct !== targetText) continue;
+                const cr = cand.getBoundingClientRect();
+                const dy = Math.abs((cr.top + cr.height / 2) - (r.top + r.height / 2));
+                if (dy < bestDy) {
+                  bestDy = dy;
+                  best = cand;
+                }
+              }
+              return best;
+            }, [FIXED_OVERLAY_SELECTOR, occ.target_text]).catch(() => null);
+            const twinEl = twinHandle?.asElement?.() ?? null;
+            if (twinEl) {
+              try {
+                await twinEl[op]();
+                resolvedTwin = true;
+              } finally {
+                await twinHandle.dispose().catch(() => null);
+              }
+            } else if (twinHandle) {
+              await twinHandle.dispose().catch(() => null);
+            }
+          }
+        }
+      }
+      if (!resolvedTwin) {
+        await scrollTargetIntoView(node);
+        if (op === 'fill' || op === 'press') await node[op](value);
+        else if (op === 'type') await node.pressSequentially(value);
+        else if (op === 'select') await node.selectOption(value);
+        else if (op === 'upload') await node.setInputFiles(value);
+        else await node[op]();
+      }
+      if (!isClickOp) return null;
+      const afterUrl = this.page?.url?.() || '';
+      const afterFrames = this.page?.frames?.().length || 0;
+      const afterModals = await countVisibleModals();
+      return {
+        url_changed: afterUrl !== beforeUrl,
+        frame_count: afterFrames,
+        frame_count_changed: afterFrames !== beforeFrames,
+        dialog_opened: afterModals > beforeModals,
+        modal_detected: afterModals > 0,
+        ...(occludedBy ? { occluded_by: occludedBy, resolved_fixed_twin: resolvedTwin } : {}),
+      };
+    } catch (error) {
+      if (occludedBy && error && typeof error === 'object') {
+        error.occluded_by = occludedBy;
+      }
+      throw error;
     } finally { await node.dispose(); }
   }
 
@@ -283,9 +438,15 @@ export class AttachedPage {
     const refs = {};
     const lines = rows.map((row, idx) => {
       const key = `e${idx + 1}`;
-      refs[key] = { role: row.role, name: row.name, locators: row.locators, context: structuredClone(this.rec.context ?? []) };
+      refs[key] = {
+        role: row.role,
+        name: row.name,
+        locators: row.locators,
+        context: structuredClone(this.rec.context ?? []),
+        ...(row.occluded ? { occluded: true, occluded_by: row.occluded_by } : {}),
+      };
       const kind = row.frame ? 'iframe' : row.shadow ? 'open shadow' : (row.role || row.tag);
-      return `- ${kind} "${row.name ?? ''}" [ref=${key}]`;
+      return `- ${kind} "${row.name ?? ''}" [ref=${key}]${row.occluded ? ` [occluded:${row.occluded_by || 'overlay'}]` : ''}`;
     });
     const fullText = lines.join('\n');
     const hasFilter = Boolean(opts.grep)

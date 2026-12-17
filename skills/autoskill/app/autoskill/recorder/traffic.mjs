@@ -115,9 +115,23 @@ export function category(entry) {
     if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
       return AUTH_PATH.test(pathname) ? 'authentication' : 'business';
     }
-    if (response.status === 401 || response.status === 407
+    const status = Number(response.status ?? 0);
+    if (status === 401 || status === 407
       || (AUTH_PATH.test(pathname) && (Object.hasOwn(received, 'set-cookie') || (response.cookies?.length ?? 0) > 0))) {
       return 'authentication';
+    }
+    const contentLenHeader = received['content-length'];
+    const declaredZero = contentLenHeader !== undefined && String(contentLenHeader).trim() === '0';
+    const bodySize = response.content?.size ?? response.bodySize;
+    const isZeroBytes = declaredZero || (typeof bodySize === 'number' && bodySize === 0 && !response.content?.text);
+    const isNonHtmlMime = Boolean(
+      mime
+      && mime !== 'text/html'
+      && mime !== 'application/xhtml+xml'
+      && mime !== 'text/plain',
+    );
+    if (status >= 400 || isZeroBytes || isNonHtmlMime) {
+      return 'business';
     }
     return 'page_navigation';
   }

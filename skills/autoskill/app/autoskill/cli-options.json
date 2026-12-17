@@ -1212,7 +1212,7 @@
   {
     "name": "browser",
     "help": "在录制中操作页面：open snapshot click fill select press batch …",
-    "description": "支持子命令：open, snapshot [-i|-c|--all|-u|-d <n>|-s <选择器>|--delta|--full], links <关键词> 或 links --inventory [偏移量], probe, discover, describe, click, dblclick, hover, fill, type, select, check, uncheck, press, reload, scroll, scrollintoview, wait, get, is, screenshot, tab, frame, shadow, context, dialog, captcha, batch [--no-snapshot] [--delta]",
+    "description": "支持子命令：open, snapshot [-i|-c|--all|-u|-d <n>|-s <选择器>|--delta|--full], diag [--recent <N>], links <关键词> 或 links --inventory [偏移量], probe, discover, describe, click, dblclick, hover, fill, type, select, check, uncheck, press, reload, scroll, scrollintoview, wait, get, is, screenshot, tab, frame, shadow, context, dialog, captcha, batch [--no-snapshot] [--delta]",
     "options": [
       [
         [
@@ -1230,6 +1230,16 @@
         {
           "action": "store_true",
           "help": "动作执行后仅返回增量快照"
+        }
+      ],
+      [
+        [
+          "--recent"
+        ],
+        {
+          "type": "int",
+          "default": null,
+          "help": "仅 browser diag：返回最近 N 条网络与诊断事件"
         }
       ],
       [

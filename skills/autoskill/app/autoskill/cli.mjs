@@ -1060,6 +1060,16 @@ async function dispatchRecording(args) {
     if (args.args?.length === 2 && args.args[0] === 'snapshot' && args.args[1] === '--help') {
       return [{ help: 'browser snapshot [-i] [-c] [--all] [-u] [-d <深度>] [-s <选择器>] [--delta | --full]' }, 0];
     }
+    if (args.args?.length === 2 && args.args[0] === 'diag' && args.args[1] === '--help') {
+      return [{ help: 'browser diag [--recent <N>]' }, 0];
+    }
+    if (args.args?.[0] === 'diag') {
+      const diagArgs = [...args.args];
+      if (args.recent !== null && args.recent !== undefined && !diagArgs.includes('--recent')) {
+        diagArgs.push('--recent', String(args.recent));
+      }
+      return [await session.browser(diagArgs), 0];
+    }
     if (args.args?.[0] === 'batch') {
       const { steps, includeSnapshot, delta } = readBatchInvocation(args);
       return await session.browserBatch(steps, { includeSnapshot, delta });

@@ -1,17 +1,17 @@
 # CLI 命令速查
 
-目录用 `./autoskill`（Win 用 `autoskill.cmd`）。固定 `AUTOSKILL_SESSION` 或加 `--session <ID>`（勿放 `browser` 后），沿用 `--runtime-context`、`--host-session`。
+`./autoskill`（Win `autoskill.cmd`），固定 `AUTOSKILL_SESSION` 或 `--session <ID>`（勿放 `browser` 后），沿用 `--runtime-context`/`--host-session`。
 
 ## 先查再录
 
 - `project list` 查项目；无匹配 `project create --name <名> --url <网址>` 取 `created.id`。
 - 查 `context <URL或项目>`、`cases <项目> --kind ui`（`--limit`、`--cursor`）与 `plan coverage <项目>`。
 - 已有设计 `plan retest <项目>` 按 `matches` 选 `--task-id <ID>`，见[回归分流](replay-and-assets.md)。
-- 无 `--plan` 的 `record start <项目>` 仅探页（异路径加 `--url <网址>`），用 `browser snapshot`、`browser discover`，`record cancel` 弃稿。[登录与录制](browser-recording.md) `--as-login` 与 `--plan` 互斥。
+- 无 `--plan` 的 `record start <项目>` 仅短探（异路径 `--url`），用 `browser snapshot`/`discover`/`diag [--recent N]`，`record cancel` 弃稿；禁写外部 Playwright 脚本，禁截图常规验态。[录制](browser-recording.md) `--as-login` 与 `--plan` 互斥。
 
 ## 最小示例
 
-免登录 shop 已支付订单（`--file -` 读标准输入）：
+免登录示例（`--file -` 读 stdin）：
 
 ```sh
 autoskill --session qa1 plan write shop --file - <<'EOF'
@@ -35,11 +35,11 @@ autoskill --session qa1 record stop --title 验证支付状态 --wait
 
 - `run <项目> --case <资产ID> --headless --async`（可多 `--case`），`run-status <运行ID> --brief --wait`（去 `--brief` 看明细），`timed_out` 查原 ID。
 - `failure-context <项目> --run <run_id> --execution-attempt <execution_attempt_id> --case <case_id>` 见[失败取证](diagnosis-knowledge.md)。
-- `plan coverage <项目>` → `plan show <项目> --strict` → `report <项目> --full` 查 `scope.complete`（阻断加 `--allow-partial`）。`task-report <报告ID> --deliver-to <目录>` 交付。
+- `plan coverage <项目>` → `plan show <项目> --strict` → `report <项目> --full` 查 `scope.complete`（阻断 `--allow-partial`），`task-report <报告ID> --deliver-to <目录>` 交付。
 
 ## 在受限沙箱里
 
-`autoskill doctor --launch` 诊断；获准宿主跑 `autoskill dashboard`，沿用绑定或设 `AUTOSKILL_BRIDGE=on`。查子命令 `--help`。
+`autoskill doctor --launch` 诊断；宿主跑 `autoskill dashboard`，沿用绑定或 `AUTOSKILL_BRIDGE=on`。
 
 ## CMD 与 PowerShell（退出码 0/1/2/3）
 

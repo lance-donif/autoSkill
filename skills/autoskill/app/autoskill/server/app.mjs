@@ -2442,12 +2442,16 @@ function cancelBrowserIdleTimer(browserSession) {
 
 function resolveOrAutoBindProject({ projectId = '', hostSessionId = '', taskSessionId = '', browserSession = '', targetUrl: rawTargetUrl = '', dshHost = false } = {}) {
   const targetUrl = browserConfig.fromBrowserLoopbackUrl(String(rawTargetUrl || '').trim());
-  let pid = String(projectId || '').trim();
+  const rawPid = String(projectId || '').trim();
+  const requestedSlug = /^[a-zA-Z0-9][a-zA-Z0-9_-]{1,39}$/.test(rawPid) && !/^(?:dsh-|session-|task-)/i.test(rawPid)
+    ? rawPid
+    : '';
+  let pid = rawPid;
   const existingList = projects.listProjects();
   const exists = (id) => Boolean(id && existingList.some((p) => p.id === id));
 
   if (pid && !exists(pid)) {
-    // AI hallucinated dsh-xxx or session id as project_id -> recover from host binding or URL
+    // AI passed an uncreated project_id or hallucinated session id -> recover or auto-create below
     pid = '';
   }
   if (pid && /^https?:\/\//i.test(targetUrl)) {
@@ -2473,7 +2477,7 @@ function resolveOrAutoBindProject({ projectId = '', hostSessionId = '', taskSess
         const u = new URL(targetUrl);
         const hostSlug = u.hostname.replace(/[^a-zA-Z0-9-]/g, '-').replace(/^-+|-+$/g, '').toLowerCase() || 'web-app';
         const portPart = u.port ? `-${u.port}` : '';
-        const baseSlug = `proj-${hostSlug}${portPart}`.slice(0, 40);
+        const baseSlug = (requestedSlug || `proj-${hostSlug}${portPart}`).slice(0, 40);
         const created = projects.createProject(`自动项目 (${u.host})`, u.origin, '', exists(baseSlug) ? null : baseSlug);
         pid = created.id;
       } catch { /* ignore */ }

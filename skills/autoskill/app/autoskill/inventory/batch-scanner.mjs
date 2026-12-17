@@ -2,6 +2,7 @@
 // Discovers controls (including frameset/iframe and 2-level open Shadow DOM), form workflows,
 // initial baseline headings, static/blank display anchors, and same-origin entry links.
 
+import { createHash } from 'node:crypto';
 import { chromium } from 'playwright-core';
 import {
   chrome,
@@ -101,10 +102,12 @@ function normalizeEntryPath(rawUrl, expectedOrigin = '') {
     const parsed = expectedOrigin ? new URL(text, expectedOrigin) : new URL(text);
     if (!/^https?:$/i.test(parsed.protocol)) return null;
     if (expectedOrigin && parsed.origin !== expectedOrigin) return null;
+    const hashRoute = /^#!?\/[^#\s]*$/.test(parsed.hash || '') ? parsed.hash : '';
+    const basePath = parsed.pathname || '/';
     return {
       origin: parsed.origin,
-      pathname: parsed.pathname || '/',
-      fullUrl: `${parsed.origin}${parsed.pathname || '/'}${parsed.search}`,
+      pathname: hashRoute ? `${basePath}${hashRoute}` : basePath,
+      fullUrl: `${parsed.origin}${basePath}${parsed.search}${hashRoute}`,
     };
   } catch {
     return null;
@@ -172,7 +175,8 @@ const PAGE_STRUCTURE_INSPECT_FN = () => {
     try {
       const u = new URL(rawHref, baseHref || location.href);
       if (u.origin === origin && /^https?:$/i.test(u.protocol)) {
-        const clean = `${u.origin}${u.pathname}${u.search}`;
+        const hashPart = /^#!?\/[^#\s]*$/.test(u.hash || '') ? u.hash : '';
+        const clean = `${u.origin}${u.pathname}${u.search}${hashPart}`;
         if (!sameOriginLinks.includes(clean)) sameOriginLinks.push(clean);
       }
     } catch { /* ignore malformed href */ }
@@ -182,8 +186,17 @@ const PAGE_STRUCTURE_INSPECT_FN = () => {
     if (!root?.querySelectorAll) return;
     const baseHref = root.URL || location.href;
 
-    for (const a of root.querySelectorAll('a[href], area[href]')) {
-      addLink(a.getAttribute('href'), baseHref);
+    for (const a of root.querySelectorAll('a[href], area[href], [lay-href], [data-href], [data-url]')) {
+      const rawHref = a.getAttribute('href') || '';
+      if (rawHref && rawHref !== '#' && !/^javascript:/i.test(rawHref)) {
+        addLink(rawHref, baseHref);
+      }
+      const layHref = a.getAttribute('lay-href');
+      if (layHref) addLink(layHref, baseHref);
+      const dataHref = a.getAttribute('data-href');
+      if (dataHref) addLink(dataHref, baseHref);
+      const dataUrl = a.getAttribute('data-url');
+      if (dataUrl) addLink(dataUrl, baseHref);
     }
 
     for (const h of root.querySelectorAll('h1, h2, h3, h4, [role="heading"]')) {
@@ -457,10 +470,28 @@ const PAGE_STRUCTURE_INSPECT_FN = () => {
     inspectRoot(document, { frameSelector: '', shadowPath: [] }, 0);
   }
 
-  const bodyText = norm(document.body?.textContent || document.documentElement?.textContent || '').slice(0, 200);
+  const fullBodyText = norm(document.body?.textContent || document.documentElement?.textContent || '');
+  const bodyText = fullBodyText.slice(0, 200);
+  let activeFrameUrl = '';
+  let activeFrameBody = '';
+  for (const fr of document.querySelectorAll('iframe, frame')) {
+    const rawSrc = fr.getAttribute('src') || '';
+    if (!rawSrc || /^about:/i.test(rawSrc)) continue;
+    try {
+      const resolvedSrc = new URL(rawSrc, location.href);
+      if (resolvedSrc.origin !== origin) continue;
+      let innerText = '';
+      try { innerText = norm(fr.contentDocument?.body?.textContent || ''); } catch { innerText = ''; }
+      if (!activeFrameUrl || innerText.length > activeFrameBody.length) {
+        activeFrameUrl = `${resolvedSrc.origin}${resolvedSrc.pathname}${resolvedSrc.search}`;
+        activeFrameBody = innerText;
+      }
+    } catch { /* ignore malformed frame src */ }
+  }
   const hasFrameset = Boolean(document.querySelector?.('frameset'));
   const emptyDocument = !hasFrameset
     && !bodyText
+    && !activeFrameBody
     && baselineHeadings.length === 0
     && tableCells.length === 0
     && imagesWithAlt.length === 0
@@ -473,6 +504,9 @@ const PAGE_STRUCTURE_INSPECT_FN = () => {
     has_frameset: hasFrameset,
     empty_document: emptyDocument,
     body_sample: bodyText,
+    body_fingerprint_text: (activeFrameBody || fullBodyText).slice(0, 4000),
+    body_text_len: (activeFrameBody || fullBodyText).length,
+    active_frame_url: activeFrameUrl,
     baseline_headings: baselineHeadings.slice(0, 10),
     baseline_button_labels: baselineButtonLabels.slice(0, 15),
     forms,
@@ -728,9 +762,18 @@ async function scanSingleUrl(context, targetUrl, discoveryFn, { moduleName = '',
       interactionProfile: profile,
     });
     const pageModule = cleanStr(moduleName) || routePattern.split('/').filter(Boolean)[0] || 'web';
+    const fpText = cleanStr(structInfo.body_fingerprint_text || structInfo.body_sample || '');
+    const bodyTextHash = fpText
+      ? createHash('sha256').update(fpText, 'utf8').digest('hex').slice(0, 16)
+      : 'empty';
+    const resolvedUrl = fromBrowserLoopbackUrl(structInfo.active_frame_url || '') || landedUrl;
     return {
       ok: true,
       url: landedUrl,
+      requested_url: targetUrl,
+      resolved_url: resolvedUrl,
+      body_text_hash: bodyTextHash,
+      body_text_len: Number(structInfo.body_text_len ?? fpText.length),
       route: routePattern,
       http_status: httpStatus,
       title,
@@ -970,8 +1013,30 @@ export async function scanUrlsInBrowser(projectId, urls = [], opts = {}) {
     };
     await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
 
-    const okResults = results.filter((r) => r?.ok);
+    const rawOkResults = results.filter((r) => r?.ok);
     const errResults = results.filter((r) => !r?.ok);
+
+    // Deduplicate resolved iframe/page targets by (resolved_url, body_text_hash) so aliased submenus cannot inflate coverage
+    const okResults = [];
+    const duplicateTargets = [];
+    const seenTargetSignatures = new Map();
+    for (const r of rawOkResults) {
+      const sig = `${r.resolved_url || r.url}::${r.body_text_hash || 'empty'}`;
+      const firstUrl = seenTargetSignatures.get(sig);
+      if (firstUrl) {
+        duplicateTargets.push({
+          requested_url: r.requested_url || r.url,
+          resolved_url: r.resolved_url || r.url,
+          body_text_hash: r.body_text_hash || 'empty',
+          body_text_len: r.body_text_len ?? 0,
+          duplicate_of: firstUrl,
+          reason: 'duplicate_resolved_page',
+        });
+        continue;
+      }
+      seenTargetSignatures.set(sig, r.requested_url || r.url);
+      okResults.push(r);
+    }
 
     let ingested = null;
     if (okResults.length > 0) {
@@ -986,7 +1051,7 @@ export async function scanUrlsInBrowser(projectId, urls = [], opts = {}) {
     const discoveredSubLinks = okResults.flatMap((r) => r.struct_info?.same_origin_links || []);
     const ledgerSummary = recordDiscoveredEntries(cleanPid, discoveredSubLinks, {
       root,
-      scannedUrls: okResults.map((r) => r.url),
+      scannedUrls: rawOkResults.map((r) => r.requested_url || r.url),
     });
 
     const compactPages = okResults.map((r) => ({
@@ -1037,6 +1102,8 @@ export async function scanUrlsInBrowser(projectId, urls = [], opts = {}) {
     return {
       scanned: compactPages,
       scanned_count: okResults.length,
+      duplicate_targets: duplicateTargets,
+      duplicate_count: duplicateTargets.length,
       risk_summary: riskSummary,
       errors: errResults,
       ingested,

@@ -212,10 +212,13 @@ async function syncTabs(rec) {
   await snapshot(rec, true, { silent: true });
 }
 
-async function dispatch(rec, argv) {
+async function dispatch(rec, argv, { captureMeta = null } = {}) {
   const active = rec.tab_map[rec.active_tab];
   try {
-    agent.call(sessionName(), argv);
+    const reply = agent.call(sessionName(), argv);
+    if (captureMeta && reply && typeof reply === 'object' && reply.state_diff) {
+      captureMeta.state_diff = reply.state_diff;
+    }
   } catch (err) {
     if (!(err instanceof agent.AgentError)) throw err;
     const change = await observeTabs(rec);
@@ -1193,11 +1196,27 @@ function normUrl(url) {
   return cleaned || ((url || '').trim().startsWith('/') ? '/' : '');
 }
 
+export const AS_LOGIN_STEP_BUDGET = 12;
+
+export function buildAsLoginStepWarning(rec) {
+  if (!rec?.as_login || !Array.isArray(rec.steps) || rec.steps.length < AS_LOGIN_STEP_BUDGET) return null;
+  return {
+    warning: 'as_login_step_budget_exceeded',
+    step_count: rec.steps.length,
+    hint: '登录录制（--as-login）已达到或超过 12 步，建议尽快运行 autoskill record stop --title "登录" 结束登录态录制，再开启业务用例录制',
+  };
+}
+
 function recordStep(rec, step) {
   if (!rec.steps.length && (rec.plan_at_start === null || rec.plan_at_start === undefined)) rec.plan_at_start = null;
   rec.steps.push(step);
   saveRec(rec);
-  return { recorded: rec.steps.length, step: ir.describe(step) };
+  const loginWarn = buildAsLoginStepWarning(rec);
+  return {
+    recorded: rec.steps.length,
+    step: ir.describe(step),
+    ...(loginWarn ? { warning: loginWarn.warning, warning_hint: loginWarn.hint } : {}),
+  };
 }
 
 function recordVisitedUrl(rec, url) {
@@ -1429,10 +1448,13 @@ export async function cancel() {
 
 const richTarget = (token) => ['xpath', 'css', 'testid', 'text', 'label', 'placeholder', 'role'].includes(token.split('=', 1)[0]);
 
-async function scopedAct(rec, command, locator, value = null) {
+async function scopedAct(rec, command, locator, value = null, { captureMeta = null } = {}) {
   const active = rec.active_tab;
   try {
-    await AttachedPage.open(sessionName(), rec, (attached) => attached.act(locator, command, value));
+    const actMeta = await AttachedPage.open(sessionName(), rec, (attached) => attached.act(locator, command, value));
+    if (captureMeta && actMeta && typeof actMeta === 'object') {
+      captureMeta.state_diff = actMeta;
+    }
     return null;
   } catch (error) {
     if (error instanceof ui.StepError) throw error;
@@ -1441,10 +1463,15 @@ async function scopedAct(rec, command, locator, value = null) {
     const msg = String(error?.message ?? error);
     const summary = msg.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(0, 2).join('；') || error?.name || 'Error';
     const lowered = msg.toLowerCase();
+    const occSuffix = error?.occluded_by ? `（遮挡元素：${error.occluded_by}）` : '';
     if (lowered.includes('intercepts pointer events') || lowered.includes('subtree intercepts')) {
-      throw new RecordError(`元素被遮挡，无法执行 ${command}（可先滚动页面或关闭遮挡弹窗）：${summary}`);
+      throw new RecordError(`元素被遮挡${occSuffix}，无法执行 ${command}（可先滚动页面或关闭遮挡弹窗）：${summary}`, {
+        details: error?.occluded_by ? { occluded_by: error.occluded_by } : {},
+      });
     }
-    throw new RecordError(`执行 ${command} 失败：${summary}`);
+    throw new RecordError(`执行 ${command} 失败${occSuffix}：${summary}`, {
+      details: error?.occluded_by ? { occluded_by: error.occluded_by } : {},
+    });
   }
 }
 
@@ -1591,18 +1618,19 @@ async function targetedStep(rec, command, rest, argv) {
     if (destination && !/^javascript:/i.test(destination.trim())) checkPageScope(rec, destination);
   }
   let earlyChange;
+  const captureMeta = {};
   if (rec.context?.length || richTarget(rest[0]) || locator.unique) {
-    earlyChange = await scopedAct(rec, command, locator, send.length > 2 ? send[2] : null);
+    earlyChange = await scopedAct(rec, command, locator, send.length > 2 ? send[2] : null, { captureMeta });
   } else {
     try {
-      earlyChange = await dispatch(rec, send);
+      earlyChange = await dispatch(rec, send, { captureMeta });
     } catch (error) {
       if (!(error instanceof agent.AgentError) || !error.message.toLowerCase().includes('outside the viewport')) throw error;
       agent.call(sessionName(), ['scrollintoview', rest[0]], { check: false });
-      earlyChange = await dispatch(rec, send);
+      earlyChange = await dispatch(rec, send, { captureMeta });
     }
   }
-  return [step, earlyChange];
+  return [step, earlyChange, captureMeta.state_diff ?? null];
 }
 
 async function resolveCaptchaTargets(rec, rest) {
@@ -1708,7 +1736,7 @@ async function browserAction(rec, command, rest, argv, config) {
     agent.call(sessionName(), argv, { check: false });
     step = { action: 'dialog', response, ...(promptText !== null ? { prompt_text: promptText } : {}) };
   } else if (TARGETED.has(command)) {
-    [step, earlyChange] = await targetedStep(rec, command, rest, argv);
+    [step, earlyChange, recognized] = await targetedStep(rec, command, rest, argv);
   } else if (command === 'eval') {
     throw new RecordError('录制不支持直接 eval；请使用 browser get text/value/attr/html <目标>、browser probe <短语> 或 browser links');
   } else {
@@ -1729,7 +1757,7 @@ function currentDoc(rec) {
   });
 }
 
-function captureScreenshot(rec, args) {
+async function captureScreenshot(rec, args) {
   const captureElement = async (selector, filePath, settings, nativeCapture = null) => {
     try {
       return await AttachedPage.open(sessionName(), rec, async (attached) => {
@@ -1829,10 +1857,27 @@ function captureScreenshot(rec, args) {
       });
     }
   };
-  return screenshots.capture(sessionName(), args, {
+  const proof = await screenshots.capture(sessionName(), args, {
     element: captureElement, scoped: Boolean(rec.context?.length),
     pageDoc: { url: activeTabUrl(rec) || '', is_main_frame: true, scope: 'document', tab: identity(rec).tab },
   });
+  if (proof && typeof proof === 'object' && proof.sha256) {
+    const prevSha = rec.last_screenshot?.sha256 || null;
+    const duplicateOfPrevious = Boolean(prevSha && prevSha === proof.sha256);
+    const frameUrl = rec.context?.length ? (proof.doc?.url || '') : '';
+    rec.last_screenshot = {
+      sha256: proof.sha256,
+      url: activeTabUrl(rec) || proof.doc?.url || '',
+      frame_url: frameUrl,
+    };
+    saveRec(rec);
+    return {
+      ...proof,
+      duplicate_of_previous: duplicateOfPrevious,
+      ...(duplicateOfPrevious ? { warning: 'duplicate_screenshot', warning_hint: '本次截图与上一次截图 SHA-256 完全一致，请确认页面/iframe 是否已刷新或切换成功' } : {}),
+    };
+  }
+  return proof;
 }
 
 function linkInventory(rec, args, entry) {
@@ -2088,6 +2133,21 @@ async function runRecordedCommand(rec, args, config, { batch = false, includeSna
   if (!batch && command === 'links') return after(rec, await recordingLinks(rec, rest, { baseUrl: config.base_url ?? '' }));
   if (!batch && command === 'probe') return after(rec, await probePage(rec, rest));
   if (!batch && command === 'discover') return after(rec, await AttachedPage.open(sessionName(), rec, (attached) => discoverPageControls(attached)));
+  if (command === 'diag') {
+    let recent = 20;
+    for (let i = 0; i < rest.length; i += 1) {
+      const tok = String(rest[i]);
+      if (tok === '--recent' && i + 1 < rest.length) {
+        recent = Number.parseInt(String(rest[++i]), 10) || 20;
+      } else if (tok.startsWith('--recent=')) {
+        recent = Number.parseInt(tok.slice('--recent='.length), 10) || 20;
+      } else if (/^\d+$/.test(tok)) {
+        recent = Number.parseInt(tok, 10) || 20;
+      }
+    }
+    const diag = agent.call(sessionName(), ['diag', String(recent)]);
+    return batch ? { diag } : after(rec, { diag });
+  }
   if (command === 'tab') return await tabCommand(rec, rest);
   if (command === 'frame' || command === 'shadow' || command === 'context') return await contextCommand(rec, command, rest);
   if (command === 'snapshot') {
@@ -2161,10 +2221,12 @@ async function runRecordedCommand(rec, args, config, { batch = false, includeSna
     recordVisitedUrl(rec, curUrl);
     const result = recordStep(rec, step);
     if (command === 'captcha') result.recognized = recognized;
+    else if ((command === 'click' || command === 'dblclick') && recognized) result.state_diff = recognized;
     return result;
   }
   const result = recordStep(rec, step);
   if (command === 'captcha') result.recognized = recognized;
+  else if ((command === 'click' || command === 'dblclick') && recognized) result.state_diff = recognized;
   if (includeSnap) result.snapshot = await snapshot(rec, snapOpts ?? true);
   saveRec(rec);
   runtimeLog.info('recorder', 'record.step', { project_id: rec.project_id, ms: runtimeLog.elapsedMs(started), meta: { op: command, step: result.recorded } });

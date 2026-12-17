@@ -1,4 +1,5 @@
-// Built-in e-commerce simulation target (星选商城) with configurable bug switches for autoSkill blind testing.
+// Enterprise e-commerce simulation target (星选商城 v2) with full Product/Coupon/Address CRUD,
+// multi-condition form validation, fixed-column admin tables, and configurable bug switches.
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -23,14 +24,183 @@ export const USERS = Object.freeze({
   mock_vip: { password: 'MockVipPass!001', id: 'U-102', display_name: 'VIP会员', role: 'vip' },
 });
 
+export const VALID_CATEGORIES = Object.freeze(['数码', '家居', '服饰', '食品']);
+export const VALID_CHANNELS = Object.freeze(['web', 'app', 'all']);
+export const VALID_PRODUCT_STATUS = Object.freeze(['active', 'draft', 'offline']);
+export const VALID_COUPON_STATUS = Object.freeze(['active', 'scheduled', 'disabled']);
+export const VALID_ADDRESS_TAGS = Object.freeze(['家', '公司', '其他']);
+
 export const PRODUCTS_SEED = Object.freeze([
-  { id: 'P-101', name: '机械键盘 K87', category: '数码', price: 299, stock: 5, description: '热插拔红轴 87 键机械键盘' },
-  { id: 'P-102', name: '无线降噪耳机 AirPro', category: '数码', price: 599, stock: 3, description: '主动降噪蓝牙耳机' },
-  { id: 'P-201', name: '保温咖啡杯 450ml', category: '家居', price: 79, stock: 8, description: '316 不锈钢真空保温杯' },
-  { id: 'P-202', name: '智能台灯 Lite', category: '家居', price: 149, stock: 4, description: '无频闪护眼 LED 书桌台灯' },
-  { id: 'P-301', name: '纯棉连帽卫衣', category: '服饰', price: 189, stock: 6, description: '320g 重磅纯棉宽松卫衣' },
-  { id: 'P-302', name: '限量联名帆布包', category: '服饰', price: 129, stock: 0, description: '限量款厚帆布托特包（当前缺货）' },
+  {
+    id: 'P-101',
+    sku: 'SKU-KB8701',
+    name: '机械键盘 K87',
+    category: '数码',
+    price: 299,
+    cost_price: 165,
+    stock: 5,
+    status: 'active',
+    channel: 'all',
+    compliance_checked: true,
+    description: '热插拔红轴 87 键机械键盘',
+    updated_at: '2026-12-01T08:00:00.000Z',
+  },
+  {
+    id: 'P-102',
+    sku: 'SKU-AP2002',
+    name: '无线降噪耳机 AirPro',
+    category: '数码',
+    price: 599,
+    cost_price: 340,
+    stock: 3,
+    status: 'active',
+    channel: 'all',
+    compliance_checked: true,
+    description: '主动降噪蓝牙耳机',
+    updated_at: '2026-12-02T09:30:00.000Z',
+  },
+  {
+    id: 'P-201',
+    sku: 'SKU-CUP450',
+    name: '保温咖啡杯 450ml',
+    category: '家居',
+    price: 79,
+    cost_price: 32,
+    stock: 8,
+    status: 'active',
+    channel: 'all',
+    compliance_checked: true,
+    description: '316 不锈钢真空保温杯',
+    updated_at: '2026-12-03T10:15:00.000Z',
+  },
+  {
+    id: 'P-202',
+    sku: 'SKU-LMP102',
+    name: '智能台灯 Lite',
+    category: '家居',
+    price: 149,
+    cost_price: 76,
+    stock: 4,
+    status: 'active',
+    channel: 'web',
+    compliance_checked: true,
+    description: '无频闪护眼 LED 书桌台灯',
+    updated_at: '2026-12-04T11:20:00.000Z',
+  },
+  {
+    id: 'P-301',
+    sku: 'SKU-HDY320',
+    name: '纯棉连帽卫衣',
+    category: '服饰',
+    price: 189,
+    cost_price: 88,
+    stock: 6,
+    status: 'active',
+    channel: 'all',
+    compliance_checked: true,
+    description: '320g 重磅纯棉宽松卫衣',
+    updated_at: '2026-12-05T14:00:00.000Z',
+  },
+  {
+    id: 'P-302',
+    sku: 'SKU-BAG990',
+    name: '限量联名帆布包',
+    category: '服饰',
+    price: 129,
+    cost_price: 55,
+    stock: 0,
+    status: 'active',
+    channel: 'app',
+    compliance_checked: true,
+    description: '限量款厚帆布托特包（当前缺货）',
+    updated_at: '2026-12-06T16:40:00.000Z',
+  },
 ]);
+
+export const COUPONS_SEED = Object.freeze([
+  {
+    id: 'CPN-101',
+    code: 'SAVE20',
+    title: '满100减20全场通用券',
+    face_value: 20,
+    min_threshold: 100,
+    total_quota: 500,
+    used_count: 12,
+    start_date: '2026-01-01',
+    end_date: '2027-12-31',
+    category_scope: 'all',
+    channel: 'all',
+    status: 'active',
+    updated_at: '2026-12-01T08:00:00.000Z',
+  },
+  {
+    id: 'CPN-102',
+    code: 'DIGI50',
+    title: '数码专享满300减50',
+    face_value: 50,
+    min_threshold: 300,
+    total_quota: 200,
+    used_count: 8,
+    start_date: '2026-01-01',
+    end_date: '2027-12-31',
+    category_scope: '数码',
+    channel: 'all',
+    status: 'active',
+    updated_at: '2026-12-02T09:00:00.000Z',
+  },
+  {
+    id: 'CPN-103',
+    code: 'HOME15',
+    title: '家居焕新满80减15',
+    face_value: 15,
+    min_threshold: 80,
+    total_quota: 300,
+    used_count: 5,
+    start_date: '2026-01-01',
+    end_date: '2027-12-31',
+    category_scope: '家居',
+    channel: 'web',
+    status: 'disabled',
+    updated_at: '2026-12-03T10:00:00.000Z',
+  },
+]);
+
+export const ADDRESSES_SEED = Object.freeze({
+  mock_buyer: [
+    {
+      id: 'ADDR-101',
+      receiver_name: '林星辰',
+      receiver_phone: '13800138000',
+      region: '上海市 浦东新区',
+      detail_address: '张江高科技园区科苑路 88 号 3 栋 502 室',
+      tag: '公司',
+      is_default: true,
+      updated_at: '2026-12-01T08:00:00.000Z',
+    },
+    {
+      id: 'ADDR-102',
+      receiver_name: '林星辰',
+      receiver_phone: '13800138001',
+      region: '上海市 徐汇区',
+      detail_address: '漕溪北路 1200 号 6 号楼 1101 室',
+      tag: '家',
+      is_default: false,
+      updated_at: '2026-12-02T08:00:00.000Z',
+    },
+  ],
+  mock_vip: [
+    {
+      id: 'ADDR-201',
+      receiver_name: '陈明轩',
+      receiver_phone: '13900139000',
+      region: '北京市 海淀区',
+      detail_address: '中关村软件园二期西扩区 9 号楼',
+      tag: '公司',
+      is_default: true,
+      updated_at: '2026-12-01T08:00:00.000Z',
+    },
+  ],
+});
 
 export const BUG_DEFINITIONS = Object.freeze([
   'login_wrong_captcha_passes',
@@ -43,6 +213,20 @@ export const BUG_DEFINITIONS = Object.freeze([
   'checkout_no_stock_deduct',
   'order_cancel_no_restock',
   'order_shipped_can_cancel',
+]);
+
+export const CRUD_BUG_DEFINITIONS = Object.freeze([
+  'product_draft_margin_bypass',
+  'coupon_quota_below_used',
+  'address_delete_default_no_fallback',
+]);
+
+const ALL_BUG_DEFINITIONS = Object.freeze([...BUG_DEFINITIONS, ...CRUD_BUG_DEFINITIONS]);
+
+const DEFAULT_ENABLED_CRUD_BUGS = Object.freeze([
+  'product_draft_margin_bypass',
+  'coupon_quota_below_used',
+  'address_delete_default_no_fallback',
 ]);
 
 const ORDER_LABELS = Object.freeze({
@@ -65,8 +249,13 @@ function nowIso() {
   return new Date().toISOString();
 }
 
-export function buildBugMap(spec = 'none') {
-  const map = Object.fromEntries(BUG_DEFINITIONS.map((name) => [name, false]));
+// biome-ignore lint/complexity/noExcessiveCognitiveComplexity: example demo server route/validation handler
+export function buildBugMap(spec = 'default') {
+  const map = Object.fromEntries(ALL_BUG_DEFINITIONS.map((name) => [name, false]));
+  if (spec === 'default' || spec === undefined) {
+    for (const name of DEFAULT_ENABLED_CRUD_BUGS) map[name] = true;
+    return map;
+  }
   if (spec === true || spec === 'all') {
     for (const name of BUG_DEFINITIONS) map[name] = true;
     return map;
@@ -160,8 +349,13 @@ function createState(bugsSpec, adminKey) {
     sessions: new Map(),
     captchas: new Map(),
     products: [],
+    coupons: [],
+    addresses: new Map(),
     carts: new Map(),
     orders: [],
+    nextProductSeq: 401,
+    nextCouponSeq: 201,
+    nextAddressSeq: 301,
     nextOrderSeq: 1001,
   };
   resetBusinessData(state, { keepBugs: true, keepSessions: false });
@@ -169,18 +363,31 @@ function createState(bugsSpec, adminKey) {
 }
 
 function resetBusinessData(state, { keepBugs = true, keepSessions = false } = {}) {
-  if (!keepBugs) state.bugs = buildBugMap('none');
+  if (!keepBugs) state.bugs = buildBugMap('default');
   if (!keepSessions) state.sessions.clear();
   state.captchas.clear();
   state.products = PRODUCTS_SEED.map((item) => ({ ...item }));
+  state.coupons = COUPONS_SEED.map((item) => ({ ...item }));
+  state.addresses.clear();
+  for (const [uname, list] of Object.entries(ADDRESSES_SEED)) {
+    state.addresses.set(uname, list.map((a) => ({ ...a })));
+  }
   state.carts.clear();
   state.orders = [];
+  state.nextProductSeq = 401;
+  state.nextCouponSeq = 201;
+  state.nextAddressSeq = 301;
   state.nextOrderSeq = 1001;
 }
 
 function getCart(state, username) {
   if (!state.carts.has(username)) state.carts.set(username, []);
   return state.carts.get(username);
+}
+
+function getUserAddresses(state, username) {
+  if (!state.addresses.has(username)) state.addresses.set(username, []);
+  return state.addresses.get(username);
 }
 
 function buildCartSummary(state, username) {
@@ -196,6 +403,7 @@ function buildCartSummary(state, username) {
     const subtotal = prod.price * entry.quantity;
     items.push({
       product_id: prod.id,
+      sku: prod.sku,
       name: prod.name,
       category: prod.category,
       price: prod.price,
@@ -240,11 +448,32 @@ function serializeOrder(state, order) {
   };
 }
 
-function computePricing(items, rawCoupon) {
+function serializeCoupon(c) {
+  return {
+    ...c,
+    remaining_quota: c.total_quota - c.used_count,
+  };
+}
+
+function serializeProduct(p) {
+  const marginPct = p.price > 0 ? Number((((p.price - p.cost_price) / p.price) * 100).toFixed(1)) : 0;
+  return {
+    ...p,
+    margin_pct: marginPct,
+  };
+}
+
+function isValidDateStr(s) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const dt = Date.parse(`${s}T00:00:00Z`);
+  return Number.isFinite(dt);
+}
+
+function computePricing(state, items, rawCoupon) {
   const itemsAmount = items.reduce((sum, it) => sum + it.subtotal, 0);
   const shippingFee = itemsAmount >= 99 ? 0 : 10;
-  const coupon = String(rawCoupon ?? '').trim().toUpperCase();
-  if (!coupon) {
+  const code = String(rawCoupon ?? '').trim().toUpperCase();
+  if (!code) {
     return {
       ok: true,
       items_amount: itemsAmount,
@@ -253,22 +482,41 @@ function computePricing(items, rawCoupon) {
       coupon_applied: false,
       discount: 0,
       payable_amount: itemsAmount + shippingFee,
+      coupon_ref: null,
     };
   }
-  if (coupon !== 'SAVE20') {
+  const cpn = state.coupons.find((c) => c.code.toUpperCase() === code);
+  if (!cpn) {
     return { ok: false, status: 422, code: 'INVALID_COUPON', message: '优惠券码无效' };
   }
-  if (itemsAmount < 100) {
-    return { ok: false, status: 422, code: 'COUPON_THRESHOLD', message: '优惠券 SAVE20 需满 100 元可用' };
+  if (cpn.status !== 'active') {
+    return { ok: false, status: 422, code: 'COUPON_INACTIVE', message: `优惠券 ${cpn.code} 当前不可用（状态：${cpn.status}）` };
+  }
+  if (cpn.used_count >= cpn.total_quota) {
+    return { ok: false, status: 422, code: 'COUPON_EXHAUSTED', message: `优惠券 ${cpn.code} 已领完` };
+  }
+  const today = nowIso().slice(0, 10);
+  if (today < cpn.start_date || today > cpn.end_date) {
+    return { ok: false, status: 422, code: 'COUPON_EXPIRED', message: `优惠券 ${cpn.code} 不在有效期内（${cpn.start_date} ~ ${cpn.end_date}）` };
+  }
+  const eligibleAmount = cpn.category_scope === 'all'
+    ? itemsAmount
+    : items.filter((it) => it.category === cpn.category_scope).reduce((sum, it) => sum + it.subtotal, 0);
+  if (cpn.category_scope !== 'all' && eligibleAmount <= 0) {
+    return { ok: false, status: 422, code: 'COUPON_CATEGORY_MISMATCH', message: `优惠券 ${cpn.code} 仅限「${cpn.category_scope}」分类商品使用` };
+  }
+  if (eligibleAmount < cpn.min_threshold) {
+    return { ok: false, status: 422, code: 'COUPON_THRESHOLD', message: `优惠券 ${cpn.code} 需满 ${cpn.min_threshold} 元可用` };
   }
   return {
     ok: true,
     items_amount: itemsAmount,
     shipping_fee: shippingFee,
-    coupon_code: 'SAVE20',
+    coupon_code: cpn.code,
     coupon_applied: true,
-    discount: 20,
-    payable_amount: Math.max(0, itemsAmount + shippingFee - 20),
+    discount: cpn.face_value,
+    payable_amount: Math.max(0, itemsAmount + shippingFee - cpn.face_value),
+    coupon_ref: cpn,
   };
 }
 
@@ -286,7 +534,7 @@ function applyBugUpdates(state, body) {
   return { bugs: { ...state.bugs } };
 }
 
-function handleAdminRoutes(req, res, path, body, state) {
+function handleAdminControlRoutes(req, res, path, body, state) {
   const provided = String(req.headers['x-shop-admin-key'] || '');
   if (!compareSecret(provided, state.adminKey)) {
     return sendError(req, res, 403, 'FORBIDDEN', '无权访问测试控制接口');
@@ -375,14 +623,19 @@ function handleLogin(req, res, body, state) {
   });
 }
 
+// ---------- Buyer Product Browsing ----------
 function handleProductRoutes(req, res, path, query, state) {
   if (path === '/api/products' && (req.method === 'GET' || req.method === 'HEAD')) {
     const q = String(query.get('q') || '').trim().toLowerCase();
     const category = String(query.get('category') || '').trim();
     const sort = String(query.get('sort') || 'default').trim();
-    let items = state.products.map((p) => ({ ...p }));
+    let items = state.products.filter((p) => p.status === 'active').map((p) => serializeProduct(p));
     if (q && !state.bugs.product_search_ignored) {
-      items = items.filter((p) => p.name.toLowerCase().includes(q) || p.description.toLowerCase().includes(q));
+      items = items.filter((p) => (
+        p.name.toLowerCase().includes(q)
+        || p.description.toLowerCase().includes(q)
+        || p.sku.toLowerCase().includes(q)
+      ));
     }
     if (category) {
       items = items.filter((p) => p.category === category);
@@ -392,18 +645,414 @@ function handleProductRoutes(req, res, path, query, state) {
     } else if (sort === 'price_desc') {
       items.sort((a, b) => (state.bugs.product_price_sort_broken ? a.price - b.price : b.price - a.price));
     }
-    const categories = [...new Set(state.products.map((p) => p.category))];
+    const categories = [...new Set(state.products.filter((p) => p.status === 'active').map((p) => p.category))];
     return sendJson(req, res, 200, { items, total: items.length, categories });
   }
   const detailMatch = /^\/api\/products\/([^/]+)$/.exec(path);
   if (detailMatch && (req.method === 'GET' || req.method === 'HEAD')) {
     const prod = state.products.find((p) => p.id === detailMatch[1]);
     if (!prod) return sendError(req, res, 404, 'NOT_FOUND', '商品不存在');
-    return sendJson(req, res, 200, { product: { ...prod } });
+    return sendJson(req, res, 200, { product: serializeProduct(prod) });
   }
   return null;
 }
 
+// ---------- Enterprise Admin Product CRUD ----------
+// biome-ignore lint/complexity/noExcessiveCognitiveComplexity: example demo server route/validation handler
+function validateProductPayload(state, body, existingId = null) {
+  const fields = {};
+  const name = String(body.name ?? '').trim();
+  const sku = String(body.sku ?? '').trim().toUpperCase();
+  const category = String(body.category ?? '').trim();
+  const channel = String(body.channel ?? 'all').trim();
+  const status = String(body.status ?? 'active').trim();
+  const description = String(body.description ?? '').trim();
+  const price = Number(body.price);
+  const costPrice = Number(body.cost_price);
+  const stock = Number(body.stock);
+  const complianceChecked = body.compliance_checked === true;
+
+  if (name.length < 2 || name.length > 60) {
+    fields.name = '商品名称需为 2-60 个字符';
+  }
+  if (!/^SKU-[A-Z0-9]{4,12}$/.test(sku)) {
+    fields.sku = 'SKU 格式必须为 SKU- 加 4-12 位大写字母或数字（如 SKU-PRO901）';
+  } else if (state.products.some((p) => p.sku.toUpperCase() === sku && p.id !== existingId)) {
+    fields.sku = `SKU ${sku} 已存在，请使用唯一编码`;
+  }
+  if (!VALID_CATEGORIES.includes(category)) {
+    fields.category = `商品分类必须为：${VALID_CATEGORIES.join(' / ')}`;
+  }
+  if (!VALID_CHANNELS.includes(channel)) {
+    fields.channel = '投放渠道必须为 web / app / all';
+  }
+  if (!VALID_PRODUCT_STATUS.includes(status)) {
+    fields.status = '商品状态必须为 active / draft / offline';
+  }
+  if (!Number.isFinite(price) || price <= 0) {
+    fields.price = '售价必须为大于 0 的数字';
+  }
+  if (!Number.isFinite(costPrice) || costPrice < 0) {
+    fields.cost_price = '成本价必须为大于等于 0 的数字';
+  }
+  const skipDraftMargin = Boolean(existingId && status === 'draft' && state.bugs.product_draft_margin_bypass);
+  if (!skipDraftMargin && Number.isFinite(price) && Number.isFinite(costPrice) && price <= costPrice) {
+    fields.price = '商品售价必须严格高于成本价';
+  }
+  if (!Number.isInteger(stock) || stock < 0 || stock > 99999) {
+    fields.stock = '库存必须为 0-99999 的整数';
+  }
+  if (category === '食品' && channel === 'web') {
+    fields.channel = '食品类商品需至少支持 App 或全渠道冷链履约（不可仅限 web）';
+  }
+  if (!complianceChecked) {
+    fields.compliance_checked = '请勾选商品质检与合规上架确认';
+  }
+
+  if (Object.keys(fields).length) {
+    return { ok: false, fields, message: Object.values(fields)[0] };
+  }
+  return {
+    ok: true,
+    data: {
+      sku,
+      name,
+      category,
+      price,
+      cost_price: costPrice,
+      stock,
+      status,
+      channel,
+      compliance_checked: complianceChecked,
+      description: description || `${category}精选商品 ${name}`,
+    },
+  };
+}
+
+// biome-ignore lint/complexity/noExcessiveCognitiveComplexity: example demo server route/validation handler
+function handleAdminProductRoutes(req, res, path, query, body, state) {
+  if (path === '/api/admin/products' && (req.method === 'GET' || req.method === 'HEAD')) {
+    const q = String(query.get('q') || '').trim().toLowerCase();
+    const category = String(query.get('category') || '').trim();
+    const status = String(query.get('status') || '').trim();
+    const channel = String(query.get('channel') || '').trim();
+
+    const statusCounts = { all: state.products.length, active: 0, draft: 0, offline: 0 };
+    for (const p of state.products) {
+      if (p.status in statusCounts) statusCounts[p.status] += 1;
+    }
+
+    let items = state.products.map((p) => serializeProduct(p));
+    if (q) {
+      items = items.filter((p) => (
+        p.id.toLowerCase().includes(q)
+        || p.sku.toLowerCase().includes(q)
+        || p.name.toLowerCase().includes(q)
+        || p.description.toLowerCase().includes(q)
+      ));
+    }
+    if (category) items = items.filter((p) => p.category === category);
+    if (status) items = items.filter((p) => p.status === status);
+    if (channel) items = items.filter((p) => p.channel === channel);
+    return sendJson(req, res, 200, { items, total: items.length, status_counts: statusCounts });
+  }
+
+  if (path === '/api/admin/products' && req.method === 'POST') {
+    const check = validateProductPayload(state, body, null);
+    if (!check.ok) {
+      return sendError(req, res, 422, 'VALIDATION', check.message, { fields: check.fields });
+    }
+    const created = {
+      id: `P-${state.nextProductSeq}`,
+      ...check.data,
+      updated_at: nowIso(),
+    };
+    state.nextProductSeq += 1;
+    state.products.unshift(created);
+    return sendJson(req, res, 201, { product: serializeProduct(created) });
+  }
+
+  const itemMatch = /^\/api\/admin\/products\/([^/]+)$/.exec(path);
+  if (itemMatch && (req.method === 'GET' || req.method === 'HEAD')) {
+    const prod = state.products.find((p) => p.id === itemMatch[1]);
+    if (!prod) return sendError(req, res, 404, 'NOT_FOUND', '商品不存在');
+    return sendJson(req, res, 200, { product: serializeProduct(prod) });
+  }
+  if (itemMatch && req.method === 'PUT') {
+    const prod = state.products.find((p) => p.id === itemMatch[1]);
+    if (!prod) return sendError(req, res, 404, 'NOT_FOUND', '商品不存在');
+    const check = validateProductPayload(state, body, prod.id);
+    if (!check.ok) {
+      return sendError(req, res, 422, 'VALIDATION', check.message, { fields: check.fields });
+    }
+    Object.assign(prod, check.data, { updated_at: nowIso() });
+    return sendJson(req, res, 200, { product: serializeProduct(prod) });
+  }
+  if (itemMatch && req.method === 'DELETE') {
+    const idx = state.products.findIndex((p) => p.id === itemMatch[1]);
+    if (idx < 0) return sendError(req, res, 404, 'NOT_FOUND', '商品不存在');
+    const [removed] = state.products.splice(idx, 1);
+    return sendJson(req, res, 200, { ok: true, deleted_id: removed.id });
+  }
+  return null;
+}
+
+// ---------- Enterprise Admin Coupon CRUD ----------
+// biome-ignore lint/complexity/noExcessiveCognitiveComplexity: example demo server route/validation handler
+function validateCouponPayload(state, body, existing = null) {
+  const fields = {};
+  const code = String(body.code ?? '').trim().toUpperCase();
+  const title = String(body.title ?? '').trim();
+  const faceValue = Number(body.face_value);
+  const minThreshold = Number(body.min_threshold);
+  const totalQuota = Number(body.total_quota);
+  const startDate = String(body.start_date ?? '').trim();
+  const endDate = String(body.end_date ?? '').trim();
+  const categoryScope = String(body.category_scope ?? 'all').trim();
+  const channel = String(body.channel ?? 'all').trim();
+  const status = String(body.status ?? 'active').trim();
+
+  if (!/^[A-Z0-9]{4,16}$/.test(code)) {
+    fields.code = '券码必须为 4-16 位大写字母或数字';
+  } else if (state.coupons.some((c) => c.code.toUpperCase() === code && c.id !== existing?.id)) {
+    fields.code = `优惠券码 ${code} 已存在`;
+  }
+  if (title.length < 2 || title.length > 50) {
+    fields.title = '活动名称需为 2-50 个字符';
+  }
+  if (!Number.isFinite(faceValue) || faceValue <= 0) {
+    fields.face_value = '面额必须为大于 0 的数字';
+  }
+  if (!Number.isFinite(minThreshold) || minThreshold <= 0) {
+    fields.min_threshold = '门槛金额必须为大于 0 的数字';
+  }
+  if (Number.isFinite(faceValue) && Number.isFinite(minThreshold) && minThreshold <= faceValue) {
+    fields.min_threshold = '门槛金额必须严格大于面额';
+  }
+  if (!Number.isInteger(totalQuota) || totalQuota < 1 || totalQuota > 10000) {
+    fields.total_quota = '发放总量必须为 1-10000 的整数';
+  } else if (existing && !state.bugs.coupon_quota_below_used && totalQuota < existing.used_count) {
+    fields.total_quota = `发放总量不能小于已使用数量（${existing.used_count}）`;
+  }
+  if (!isValidDateStr(startDate)) {
+    fields.start_date = '开始日期格式需为 YYYY-MM-DD';
+  }
+  if (!isValidDateStr(endDate)) {
+    fields.end_date = '结束日期格式需为 YYYY-MM-DD';
+  }
+  if (isValidDateStr(startDate) && isValidDateStr(endDate) && endDate <= startDate) {
+    fields.end_date = '有效期结束日期必须晚于开始日期';
+  }
+  const validScopes = ['all', ...VALID_CATEGORIES];
+  if (!validScopes.includes(categoryScope)) {
+    fields.category_scope = '适用分类无效';
+  }
+  if (!VALID_CHANNELS.includes(channel)) {
+    fields.channel = '适用渠道必须为 web / app / all';
+  }
+  if (categoryScope === '食品' && channel === 'web') {
+    fields.channel = '食品类优惠券仅支持 app 或 all 渠道投放';
+  }
+  if (!VALID_COUPON_STATUS.includes(status)) {
+    fields.status = '优惠券状态必须为 active / scheduled / disabled';
+  }
+
+  if (Object.keys(fields).length) {
+    return { ok: false, fields, message: Object.values(fields)[0] };
+  }
+  return {
+    ok: true,
+    data: {
+      code,
+      title,
+      face_value: faceValue,
+      min_threshold: minThreshold,
+      total_quota: totalQuota,
+      start_date: startDate,
+      end_date: endDate,
+      category_scope: categoryScope,
+      channel,
+      status,
+    },
+  };
+}
+
+// biome-ignore lint/complexity/noExcessiveCognitiveComplexity: example demo server route/validation handler
+function handleAdminCouponRoutes(req, res, path, query, body, state) {
+  if (path === '/api/admin/coupons' && (req.method === 'GET' || req.method === 'HEAD')) {
+    const q = String(query.get('q') || '').trim().toLowerCase();
+    const status = String(query.get('status') || '').trim();
+    const categoryScope = String(query.get('category_scope') || '').trim();
+    const channel = String(query.get('channel') || '').trim();
+
+    const statusCounts = { all: state.coupons.length, active: 0, scheduled: 0, disabled: 0 };
+    for (const c of state.coupons) {
+      if (c.status in statusCounts) statusCounts[c.status] += 1;
+    }
+
+    let items = state.coupons.map((c) => serializeCoupon(c));
+    if (q) {
+      items = items.filter((c) => (
+        c.id.toLowerCase().includes(q)
+        || c.code.toLowerCase().includes(q)
+        || c.title.toLowerCase().includes(q)
+      ));
+    }
+    if (status) items = items.filter((c) => c.status === status);
+    if (categoryScope) items = items.filter((c) => c.category_scope === categoryScope);
+    if (channel) items = items.filter((c) => c.channel === channel);
+    return sendJson(req, res, 200, { items, total: items.length, status_counts: statusCounts });
+  }
+
+  if (path === '/api/admin/coupons' && req.method === 'POST') {
+    const check = validateCouponPayload(state, body, null);
+    if (!check.ok) {
+      return sendError(req, res, 422, 'VALIDATION', check.message, { fields: check.fields });
+    }
+    const created = {
+      id: `CPN-${state.nextCouponSeq}`,
+      ...check.data,
+      used_count: 0,
+      updated_at: nowIso(),
+    };
+    state.nextCouponSeq += 1;
+    state.coupons.unshift(created);
+    return sendJson(req, res, 201, { coupon: serializeCoupon(created) });
+  }
+
+  const itemMatch = /^\/api\/admin\/coupons\/([^/]+)$/.exec(path);
+  if (itemMatch && (req.method === 'GET' || req.method === 'HEAD')) {
+    const cpn = state.coupons.find((c) => c.id === itemMatch[1]);
+    if (!cpn) return sendError(req, res, 404, 'NOT_FOUND', '优惠券不存在');
+    return sendJson(req, res, 200, { coupon: serializeCoupon(cpn) });
+  }
+  if (itemMatch && req.method === 'PUT') {
+    const cpn = state.coupons.find((c) => c.id === itemMatch[1]);
+    if (!cpn) return sendError(req, res, 404, 'NOT_FOUND', '优惠券不存在');
+    const check = validateCouponPayload(state, body, cpn);
+    if (!check.ok) {
+      return sendError(req, res, 422, 'VALIDATION', check.message, { fields: check.fields });
+    }
+    Object.assign(cpn, check.data, { updated_at: nowIso() });
+    return sendJson(req, res, 200, { coupon: serializeCoupon(cpn) });
+  }
+  if (itemMatch && req.method === 'DELETE') {
+    const idx = state.coupons.findIndex((c) => c.id === itemMatch[1]);
+    if (idx < 0) return sendError(req, res, 404, 'NOT_FOUND', '优惠券不存在');
+    const [removed] = state.coupons.splice(idx, 1);
+    return sendJson(req, res, 200, { ok: true, deleted_id: removed.id });
+  }
+  return null;
+}
+
+// ---------- Shipping Address CRUD ----------
+function validateAddressPayload(body) {
+  const fields = {};
+  const receiverName = String(body.receiver_name ?? '').trim();
+  const receiverPhone = String(body.receiver_phone ?? '').trim();
+  const region = String(body.region ?? '').trim();
+  const detailAddress = String(body.detail_address ?? '').trim();
+  const tag = String(body.tag ?? '家').trim();
+  const isDefault = Boolean(body.is_default);
+
+  if (receiverName.length < 2 || receiverName.length > 30) {
+    fields.receiver_name = '收货人姓名需为 2-30 个字符';
+  }
+  if (!/^1\d{10}$/.test(receiverPhone)) {
+    fields.receiver_phone = '请填写有效的 11 位手机号';
+  }
+  if (region.length < 2 || region.length > 40) {
+    fields.region = '请填写所在省市区';
+  }
+  if (detailAddress.length < 5 || detailAddress.length > 120) {
+    fields.detail_address = '详细地址需为 5-120 个字符';
+  }
+  if (!VALID_ADDRESS_TAGS.includes(tag)) {
+    fields.tag = `地址标签必须为：${VALID_ADDRESS_TAGS.join(' / ')}`;
+  }
+
+  if (Object.keys(fields).length) {
+    return { ok: false, fields, message: Object.values(fields)[0] };
+  }
+  return {
+    ok: true,
+    data: {
+      receiver_name: receiverName,
+      receiver_phone: receiverPhone,
+      region,
+      detail_address: detailAddress,
+      tag,
+      is_default: isDefault,
+    },
+  };
+}
+
+// biome-ignore lint/complexity/noExcessiveCognitiveComplexity: example demo server route/validation handler
+function handleAddressRoutes(req, res, path, query, body, state, user) {
+  if (path === '/api/addresses' && (req.method === 'GET' || req.method === 'HEAD')) {
+    const q = String(query.get('q') || '').trim().toLowerCase();
+    const tag = String(query.get('tag') || '').trim();
+    let items = getUserAddresses(state, user.username).map((a) => ({ ...a }));
+    if (q) {
+      items = items.filter((a) => (
+        a.receiver_name.toLowerCase().includes(q)
+        || a.receiver_phone.includes(q)
+        || a.region.toLowerCase().includes(q)
+        || a.detail_address.toLowerCase().includes(q)
+      ));
+    }
+    if (tag) items = items.filter((a) => a.tag === tag);
+    return sendJson(req, res, 200, { items, total: items.length });
+  }
+  if (path === '/api/addresses' && req.method === 'POST') {
+    const check = validateAddressPayload(body);
+    if (!check.ok) {
+      return sendError(req, res, 422, 'VALIDATION', check.message, { fields: check.fields });
+    }
+    const list = getUserAddresses(state, user.username);
+    const shouldBeDefault = check.data.is_default || list.length === 0;
+    if (shouldBeDefault) {
+      for (const a of list) a.is_default = false;
+    }
+    const created = {
+      id: `ADDR-${state.nextAddressSeq}`,
+      ...check.data,
+      is_default: shouldBeDefault,
+      updated_at: nowIso(),
+    };
+    state.nextAddressSeq += 1;
+    list.unshift(created);
+    return sendJson(req, res, 201, { address: { ...created } });
+  }
+  const itemMatch = /^\/api\/addresses\/([^/]+)$/.exec(path);
+  if (itemMatch && req.method === 'PUT') {
+    const list = getUserAddresses(state, user.username);
+    const addr = list.find((a) => a.id === itemMatch[1]);
+    if (!addr) return sendError(req, res, 404, 'NOT_FOUND', '收货地址不存在');
+    const check = validateAddressPayload(body);
+    if (!check.ok) {
+      return sendError(req, res, 422, 'VALIDATION', check.message, { fields: check.fields });
+    }
+    if (check.data.is_default) {
+      for (const a of list) a.is_default = false;
+    }
+    Object.assign(addr, check.data, { updated_at: nowIso() });
+    return sendJson(req, res, 200, { address: { ...addr } });
+  }
+  if (itemMatch && req.method === 'DELETE') {
+    const list = getUserAddresses(state, user.username);
+    const idx = list.findIndex((a) => a.id === itemMatch[1]);
+    if (idx < 0) return sendError(req, res, 404, 'NOT_FOUND', '收货地址不存在');
+    const [removed] = list.splice(idx, 1);
+    if (removed.is_default && list.length > 0 && !state.bugs.address_delete_default_no_fallback) {
+      list[0].is_default = true;
+    }
+    return sendJson(req, res, 200, { ok: true, deleted_id: removed.id });
+  }
+  return null;
+}
+
+// ---------- Cart & Checkout ----------
 function handleCartRoutes(req, res, path, body, state, user) {
   if (path === '/api/cart' && (req.method === 'GET' || req.method === 'HEAD')) {
     return sendJson(req, res, 200, buildCartSummary(state, user.username));
@@ -442,6 +1091,7 @@ function addCartItem(req, res, body, state, user) {
   }
   const prod = state.products.find((p) => p.id === productId);
   if (!prod) return sendError(req, res, 404, 'NOT_FOUND', '商品不存在');
+  if (prod.status !== 'active') return sendError(req, res, 422, 'PRODUCT_UNAVAILABLE', '该商品未上架，无法加入购物车');
   if (prod.stock <= 0) return sendError(req, res, 422, 'OUT_OF_STOCK', '该商品已缺货，无法加入购物车');
 
   const entries = getCart(state, user.username);
@@ -479,28 +1129,40 @@ function updateCartItem(req, res, productId, body, state, user) {
   return sendJson(req, res, 200, buildCartSummary(state, user.username));
 }
 
-function validateOrderInput(body) {
-  const name = String(body.receiver_name ?? '').trim();
-  const phone = String(body.receiver_phone ?? '').trim();
-  const address = String(body.receiver_address ?? '').trim();
+// biome-ignore lint/complexity/noExcessiveCognitiveComplexity: example demo server route/validation handler
+function validateOrderInput(state, user, body) {
+  let name = String(body.receiver_name ?? '').trim();
+  let phone = String(body.receiver_phone ?? '').trim();
+  let address = String(body.receiver_address ?? '').trim();
+  const addressId = String(body.address_id ?? '').trim();
+
+  if (addressId && (!name || !phone || !address)) {
+    const saved = getUserAddresses(state, user.username).find((a) => a.id === addressId);
+    if (saved) {
+      if (!name) name = saved.receiver_name;
+      if (!phone) phone = saved.receiver_phone;
+      if (!address) address = `${saved.region} ${saved.detail_address}`.trim();
+    }
+  }
+
   const fields = {};
   if (!name) fields.receiver_name = '请填写收货人姓名';
   if (!/^1\d{10}$/.test(phone)) fields.receiver_phone = '请填写有效的 11 位手机号';
   if (address.length < 5) fields.receiver_address = '收货地址不能少于 5 个字符';
   if (Object.keys(fields).length) {
-    const firstMsg = Object.values(fields)[0];
-    return { ok: false, fields, message: firstMsg };
+    return { ok: false, fields, message: Object.values(fields)[0] };
   }
-  return { ok: true, receiver_name: name, receiver_phone: phone, receiver_address: address };
+  return { ok: true, receiver_name: name, receiver_phone: phone, receiver_address: address, address_id: addressId };
 }
 
 function handleCheckoutRoutes(req, res, path, body, state, user) {
   if (path === '/api/checkout/preview' && req.method === 'POST') {
     const selected = buildCartSummary(state, user.username).items.filter((it) => it.selected);
     if (!selected.length) return sendError(req, res, 422, 'EMPTY_SELECTION', '请先在购物车勾选要结算的商品');
-    const pricing = computePricing(selected, body.coupon_code);
+    const pricing = computePricing(state, selected, body.coupon_code);
     if (!pricing.ok) return sendError(req, res, pricing.status, pricing.code, pricing.message);
-    return sendJson(req, res, 200, { items: selected, ...pricing });
+    const { coupon_ref: _ignore, ...publicPricing } = pricing;
+    return sendJson(req, res, 200, { items: selected, ...publicPricing });
   }
   if (path === '/api/orders' && req.method === 'POST') {
     return createOrder(req, res, body, state, user);
@@ -514,7 +1176,7 @@ function createOrder(req, res, body, state, user) {
   if (!selectedEntries.length) {
     return sendError(req, res, 422, 'EMPTY_SELECTION', '请先在购物车勾选要结算的商品');
   }
-  const input = validateOrderInput(body);
+  const input = validateOrderInput(state, user, body);
   if (!input.ok) {
     return sendError(req, res, 422, 'VALIDATION', input.message, { fields: input.fields });
   }
@@ -527,14 +1189,16 @@ function createOrder(req, res, body, state, user) {
     }
     orderItems.push({
       product_id: prod.id,
+      sku: prod.sku,
       name: prod.name,
+      category: prod.category,
       price: prod.price,
       quantity: entry.quantity,
       subtotal: prod.price * entry.quantity,
     });
   }
 
-  const pricing = computePricing(orderItems, body.coupon_code);
+  const pricing = computePricing(state, orderItems, body.coupon_code);
   if (!pricing.ok) return sendError(req, res, pricing.status, pricing.code, pricing.message);
 
   if (!state.bugs.checkout_no_stock_deduct) {
@@ -542,6 +1206,10 @@ function createOrder(req, res, body, state, user) {
       const prod = state.products.find((p) => p.id === item.product_id);
       if (prod) prod.stock -= item.quantity;
     }
+  }
+  if (pricing.coupon_ref) {
+    pricing.coupon_ref.used_count += 1;
+    pricing.coupon_ref.updated_at = nowIso();
   }
   state.carts.set(user.username, entries.filter((e) => !e.selected));
 
@@ -577,16 +1245,55 @@ function restoreOrderStock(state, order) {
   }
 }
 
+// biome-ignore lint/complexity/noExcessiveCognitiveComplexity: example demo server route/validation handler
 function handleOrderRoutes(req, res, path, query, state, user) {
   if (path === '/api/orders' && (req.method === 'GET' || req.method === 'HEAD')) {
     const status = String(query.get('status') || '').trim();
+    const q = String(query.get('q') || '').trim().toLowerCase();
     if (status && !(status in ORDER_LABELS)) {
       return sendError(req, res, 422, 'VALIDATION', '无效的订单状态筛选值');
     }
-    const mine = state.orders
-      .filter((o) => o.username === user.username && (!status || o.status === status))
-      .map((o) => serializeOrder(state, o));
-    return sendJson(req, res, 200, { items: mine, total: mine.length });
+    const allMine = state.orders.filter((o) => o.username === user.username);
+    const statusCounts = { all: allMine.length, pending: 0, paid: 0, shipped: 0, completed: 0, cancelled: 0, refunded: 0 };
+    for (const o of allMine) {
+      if (o.status in statusCounts) statusCounts[o.status] += 1;
+    }
+    let mine = allMine.filter((o) => !status || o.status === status);
+    if (q) {
+      mine = mine.filter((o) => (
+        o.id.toLowerCase().includes(q)
+        || o.receiver_name.toLowerCase().includes(q)
+        || o.coupon_code.toLowerCase().includes(q)
+        || o.items.some((it) => it.name.toLowerCase().includes(q))
+      ));
+    }
+    return sendJson(req, res, 200, {
+      items: mine.map((o) => serializeOrder(state, o)),
+      total: mine.length,
+      status_counts: statusCounts,
+    });
+  }
+  if (path === '/api/admin/orders' && (req.method === 'GET' || req.method === 'HEAD')) {
+    const status = String(query.get('status') || '').trim();
+    const q = String(query.get('q') || '').trim().toLowerCase();
+    const statusCounts = { all: state.orders.length, pending: 0, paid: 0, shipped: 0, completed: 0, cancelled: 0, refunded: 0 };
+    for (const o of state.orders) {
+      if (o.status in statusCounts) statusCounts[o.status] += 1;
+    }
+    let list = state.orders.filter((o) => !status || o.status === status);
+    if (q) {
+      list = list.filter((o) => (
+        o.id.toLowerCase().includes(q)
+        || o.username.toLowerCase().includes(q)
+        || o.receiver_name.toLowerCase().includes(q)
+        || o.coupon_code.toLowerCase().includes(q)
+      ));
+    }
+    return sendJson(req, res, 200, {
+      items: list.map((o) => serializeOrder(state, o)),
+      total: list.length,
+      status_counts: statusCounts,
+    });
   }
   const detailMatch = /^\/api\/orders\/([^/]+)$/.exec(path);
   if (detailMatch && (req.method === 'GET' || req.method === 'HEAD')) {
@@ -645,6 +1352,9 @@ function serveStatic(req, res, path) {
 function dispatchProtectedApi(req, res, path, query, body, state, currentUser) {
   if (!currentUser) return sendError(req, res, 401, 'UNAUTHENTICATED', '请先登录');
   if (handleProductRoutes(req, res, path, query, state)) return true;
+  if (handleAdminProductRoutes(req, res, path, query, body, state)) return true;
+  if (handleAdminCouponRoutes(req, res, path, query, body, state)) return true;
+  if (handleAddressRoutes(req, res, path, query, body, state, currentUser)) return true;
   if (handleCartRoutes(req, res, path, body, state, currentUser)) return true;
   if (handleCheckoutRoutes(req, res, path, body, state, currentUser)) return true;
   if (handleOrderRoutes(req, res, path, query, state, currentUser)) return true;
@@ -668,7 +1378,7 @@ async function handleRequest(req, res, state) {
   }
 
   if (path.startsWith('/__test_control/')) {
-    return handleAdminRoutes(req, res, path, body, state);
+    return handleAdminControlRoutes(req, res, path, body, state);
   }
   const token = extractToken(req);
   const currentUser = token ? (state.sessions.get(token) ?? null) : null;
@@ -679,7 +1389,7 @@ async function handleRequest(req, res, state) {
   return serveStatic(req, res, path);
 }
 
-export function createShopServer({ port = 8792, bugs = 'none', adminKey = '' } = {}) {
+export function createShopServer({ port = 8792, bugs = 'default', adminKey = '' } = {}) {
   const state = createState(bugs, adminKey);
   const server = createServer((req, res) => {
     void handleRequest(req, res, state);
@@ -689,7 +1399,7 @@ export function createShopServer({ port = 8792, bugs = 'none', adminKey = '' } =
 
 function parseCliArgs(argv) {
   let port = 8792;
-  let bugs = 'none';
+  let bugs = 'default';
   let adminKey = '';
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--port' && argv[i + 1]) {

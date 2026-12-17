@@ -308,7 +308,54 @@ export async function perform(state, { args, stdinText }) {
     return runWithDomNavigationFallback(page, () => (b ? locator(page, a).press(b) : page.keyboard.press(a)));
   }
   if (['click', 'dblclick'].includes(op)) {
-    return runWithDomNavigationFallback(page, () => locator(page, a)[op]());
+    const beforeUrl = fromBrowserLoopbackUrl(page.url());
+    const beforeFrames = page.frames().length;
+    const countModals = async () => page.evaluate(() => {
+      const sel = '[role="dialog"],[aria-modal="true"],dialog[open],.layui-layer,.el-dialog,.ant-modal,.modal.show';
+      let count = 0;
+      for (const el of document.querySelectorAll(sel)) {
+        if (el.getClientRects().length > 0) count += 1;
+      }
+      return count;
+    }).catch(() => 0);
+    const beforeModals = await countModals();
+    const targetLoc = locator(page, a);
+    let occludedBy = null;
+    try {
+      occludedBy = await targetLoc.first().evaluate((el) => {
+        const doc = el.ownerDocument;
+        const win = doc?.defaultView;
+        if (!win || typeof doc.elementFromPoint !== 'function') return null;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return null;
+        const cx = r.left + r.width / 2;
+        const cy = r.top + r.height / 2;
+        if (cx < 0 || cy < 0 || cx >= win.innerWidth || cy >= win.innerHeight) return null;
+        const hit = doc.elementFromPoint(cx, cy);
+        if (!hit || hit === el || el.contains(hit) || hit.contains(el)) return null;
+        const fixedHost = hit.closest?.('.layui-table-fixed-r,.layui-table-fixed-l,.el-table__fixed-right,.el-table__fixed,.ant-table-cell-fix-right,.ant-table-cell-fix-left');
+        const target = fixedHost || hit;
+        const cls = typeof target.className === 'string' && target.className.trim()
+          ? '.' + target.className.trim().split(/\s+/).slice(0, 2).join('.')
+          : '';
+        return (target.tagName || '').toLowerCase() + (target.id ? '#' + target.id : '') + cls;
+      }).catch(() => null);
+    } catch { occludedBy = null; }
+    const clickRes = await runWithDomNavigationFallback(page, () => targetLoc[op]());
+    const afterUrl = fromBrowserLoopbackUrl(page.url());
+    const afterFrames = page.frames().length;
+    const afterModals = await countModals();
+    return {
+      ...(clickRes && typeof clickRes === 'object' ? clickRes : {}),
+      state_diff: {
+        url_changed: afterUrl !== beforeUrl,
+        frame_count: afterFrames,
+        frame_count_changed: afterFrames !== beforeFrames,
+        dialog_opened: afterModals > beforeModals,
+        modal_detected: afterModals > 0,
+        ...(occludedBy ? { occluded_by: occludedBy } : {}),
+      },
+    };
   }
   if (['hover', 'check', 'uncheck', 'focus'].includes(op)) {
     return locator(page, a)[op]();

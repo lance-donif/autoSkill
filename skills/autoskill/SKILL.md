@@ -5,7 +5,7 @@ description: 网页与接口测试、无模型回归。复用资产，冻结设�
 
 # autoSkill
 
-DSH 只用原生工具，复用会话。无写授权只读，回放也核范围。凭据可能明文落盘，勿写入说明、知识或回复。
+DSH/CLI 仅用原生工具复用会话，禁写外部 Playwright 脚本。无写授权只读，回放核范围。凭据勿写入说明、知识或回复。
 
 ## DSH 调用约定
 
@@ -23,7 +23,7 @@ DSH 只用原生工具，复用会话。无写授权只读，回放也核范围�
 
 ### 2. 定范围、登录、盘点
 
-完整测试等异步加载，分页去重列全入口。每批逐页实测入口及子页功能再开下批，禁先跑全量导航。导航单列，可达不算功能。分批盘点→等价类代表值、边界及内外→冻结→执行。枚举逐项测，开关测开和关。
+完整测试等异步加载，分页去重列全入口。每批逐页实测入口及子页功能再开下批，禁先跑全量导航；导航单列，可达不算功能。分批盘点→等价类代表值、边界及内外→冻结→执行。枚举逐项测，开关测开和关。
 交互页执行动作并核后态，只验正文不算；须走初始前态→多控件输入或切换→提交或触发→因果后态多步闭环，禁零交互、仅验静态标题或按钮文本。逐例断言实际结果，禁用焦点、Esc、离页消失代验证。
 无控件验表格值、图alt。空白核预期，未登记入口计缺口。禁猜未验证URL，未清零禁中途暂停或询问继续。
 
@@ -31,7 +31,7 @@ DSH 只用原生工具，复用会话。无写授权只读，回放也核范围�
 - 登录验落地页，前置交一次
   `autoskill_task({operation:"case.submit",request_id:"l1",payload:{as_login:true,title:"账号登录",steps:["1. 登录"],expected:["1. 进入首页"]}})`。验证码 `["captcha","auto","@eN"]`，@eN 指输入框，勿指图。
 - 看 `changes/messages`。已知目标 `["snapshot","--grep","词"]`，勿重复翻页。分页 `["snapshot","--offset","50","--limit","50"]` 或 `["snapshot","-s","<CSS>"]`。`stale_ref` 刷新快照。
-- 弹窗 `["dialog","dismiss"]` 或 `accept`；无编号 `["click","text=名称"]`，悬停或隐藏上传查 `["discover"]`。禁 eval、脚本点击和截图绕行。
+- 弹窗 `["dialog","dismiss"]` 或 `accept`；无编号 `["click","text=名称"]`，悬停/隐藏查 `["discover"]`，网络/空白查 `["diag"]`。禁 eval、外部脚本及截图常规验态。
 - 拖拽 `["drag","css=#from","css=#to"]`或@eN，断言落点变化。
 - 各页 `inventory.scan` 传 `{url,module,visible_controls:[{feature_id,role,label,selector}]}` 或 `{urls:[...]}` 并发实扫，`inventory.next` 查漏与 `next_unscanned_urls`。不同入口禁共用 `feature_id`。未知约束注原因。
 
@@ -56,7 +56,7 @@ DSH 只用原生工具，复用会话。无写授权只读，回放也核范围�
 - 步骤写控件名，禁 `css=`、`xpath=`。断言后交草稿，禁传 `actions/assertions`：
   `autoskill_task({operation:"case.submit",request_id:"s1",payload:{case_id:"TC-001",feature_id:"F01",scenario_id:"S01",module:"订单",title:"验支付",steps:["1. 查初态","2. 选方式提交","3. 核后态"],expected:["3. 已支付"]}})`
   清单 `item:1` 沿用原文。不测登录但需登录交 `as_login:true`；登录前校验及公开页用 `no_login:true`。真缺陷留断言加 `"bug":"实际现象"`，禁放宽预期。
-- 核 `[回放]` 与 `published_ids`；空列表勿报通过，按[排障](references/troubleshooting.md)区分待验、复用与失败。每批完续取 `inventory.next` 开下批，无剩余且缺口清零再出报告。
+- 核 `[回放]` 与 `published_ids`；空列表勿报通过，按[排障](references/troubleshooting.md)分待验/复用/失败。每批完续取 `inventory.next` 开下批，无剩余且缺口清零再出报告。
 
 ### 5. 交付
 
@@ -69,8 +69,8 @@ DSH 只用原生工具，复用会话。无写授权只读，回放也核范围�
 
 ## 非 DSH 终端
 
-[CLI](references/commands.md) 固定 `--session`，查项目与资产。登录 `record start <项目> --as-login`；业务 `plan write` 后 `record start <项目> --plan <TC-编号>`。
-`check` 后 `record stop --title <名> --wait`，禁传 `--design`。
+[CLI](references/commands.md) 固定 `--session`，禁写外部 Playwright 脚本，禁截图常规验态（用 `snapshot`/`browser diag`/`check`）。
+登录 `record start <项目> --as-login`；业务/冒烟 `plan write` 后 `record start <项目> --plan <TC-编号>`，`check` 后 `record stop --title <名> --wait`，禁 `--design`。
 
 ## 按需读取
 

@@ -23,7 +23,135 @@ import { perform } from './page-actions.mjs';
 
 const [, , session, endpoint] = process.argv;
 const key = session ? join(browserControl(), session) : '';
-const state = { tabs: new Map(), dialog: null, explorationTransitions: [], origin: null };
+const DIAG_RING_LIMIT = 100;
+const state = { tabs: new Map(), diag: new WeakMap(), dialog: null, explorationTransitions: [], origin: null };
+
+function pushRing(list, item, limit = DIAG_RING_LIMIT) {
+  list.push(item);
+  if (list.length > limit) list.splice(0, list.length - limit);
+}
+
+export function attachPageDiag(controllerState, page) {
+  if (!controllerState.diag) controllerState.diag = new WeakMap();
+  if (controllerState.diag.has(page)) return controllerState.diag.get(page);
+  const buf = { responses: [], failed: [], downloads: [], errors: [] };
+  controllerState.diag.set(page, buf);
+  page.on('response', (res) => {
+    try {
+      const hdrs = typeof res.headers === 'function' ? (res.headers() || {}) : {};
+      const req = typeof res.request === 'function' ? res.request() : null;
+      const frame = typeof res.frame === 'function' ? res.frame() : null;
+      pushRing(buf.responses, {
+        url: fromBrowserLoopbackUrl(res.url?.() || ''),
+        status: Number(res.status?.() ?? 0),
+        contentType: String(hdrs['content-type'] || ''),
+        contentLength: hdrs['content-length'] ?? null,
+        resourceType: String(req?.resourceType?.() || ''),
+        frameUrl: fromBrowserLoopbackUrl(frame?.url?.() || ''),
+        ts: Date.now(),
+      });
+    } catch { /* ignore listener errors */ }
+  });
+  page.on('requestfailed', (req) => {
+    try {
+      const frame = typeof req.frame === 'function' ? req.frame() : null;
+      pushRing(buf.failed, {
+        url: fromBrowserLoopbackUrl(req.url?.() || ''),
+        method: String(req.method?.() || 'GET'),
+        resourceType: String(req.resourceType?.() || ''),
+        errorText: String(req.failure?.()?.errorText || 'failed'),
+        frameUrl: fromBrowserLoopbackUrl(frame?.url?.() || ''),
+        ts: Date.now(),
+      });
+    } catch { /* ignore listener errors */ }
+  });
+  page.on('download', (dl) => {
+    try {
+      pushRing(buf.downloads, {
+        url: fromBrowserLoopbackUrl(dl.url?.() || ''),
+        suggestedFilename: String(dl.suggestedFilename?.() || ''),
+        ts: Date.now(),
+      });
+    } catch { /* ignore listener errors */ }
+  });
+  page.on('pageerror', (err) => {
+    pushRing(buf.errors, {
+      kind: 'pageerror',
+      message: String(err?.message || err).slice(0, 300),
+      ts: Date.now(),
+    });
+  });
+  page.on('console', (msg) => {
+    try {
+      if (msg?.type?.() === 'error') {
+        pushRing(buf.errors, {
+          kind: 'console_error',
+          message: String(msg.text?.() || '').slice(0, 300),
+          ts: Date.now(),
+        });
+      }
+    } catch { /* ignore listener errors */ }
+  });
+  return buf;
+}
+
+export async function getDiag(controllerState, { recent = 20 } = {}) {
+  const page = controllerState?.page;
+  const limit = Math.max(1, Math.min(DIAG_RING_LIMIT, Number.parseInt(String(recent ?? 20), 10) || 20));
+  const buf = (page && controllerState?.diag?.get(page)) || { responses: [], failed: [], downloads: [], errors: [] };
+  const recentResponses = buf.responses.slice(-limit);
+  const anomalies = [];
+  for (const r of buf.responses) {
+    const mime = String(r.contentType || '').toLowerCase().split(';', 1)[0].trim();
+    const isDocOrFrame = r.resourceType === 'document' || r.resourceType === 'iframe';
+    const isZero = r.contentLength !== null && String(r.contentLength).trim() === '0';
+    const isNonHtmlDoc = isDocOrFrame && Boolean(mime) && mime !== 'text/html' && mime !== 'application/xhtml+xml' && mime !== 'text/plain';
+    if (r.status >= 400 || (isDocOrFrame && (isZero || isNonHtmlDoc))) {
+      anomalies.push({
+        kind: r.status >= 400 ? 'http_error' : (isNonHtmlDoc ? 'non_html_document' : 'zero_byte_document'),
+        ...r,
+      });
+    }
+  }
+  for (const f of buf.failed) {
+    anomalies.push({ kind: 'request_failed', ...f });
+  }
+  const frames = [];
+  if (page && typeof page.frames === 'function') {
+    const main = typeof page.mainFrame === 'function' ? page.mainFrame() : null;
+    for (const frame of page.frames()) {
+      const fUrl = fromBrowserLoopbackUrl(frame.url?.() || '');
+      let bodyTextLen = null;
+      let readyState = '';
+      try {
+        const info = await frame.evaluate(() => ({
+          len: (document.body?.textContent || '').trim().length,
+          readyState: document.readyState || '',
+        }));
+        bodyTextLen = info.len;
+        readyState = info.readyState;
+      } catch {
+        bodyTextLen = null;
+      }
+      const isAboutBlank = !fUrl || fUrl === 'about:blank';
+      frames.push({
+        url: fUrl,
+        name: String(frame.name?.() || ''),
+        isMain: frame === main,
+        readyState,
+        bodyTextLen,
+        blank: bodyTextLen === 0 && !isAboutBlank,
+      });
+    }
+  }
+  return {
+    recent_responses: recentResponses,
+    anomalies: anomalies.slice(-limit),
+    downloads: buf.downloads.slice(-limit),
+    errors: buf.errors.slice(-limit),
+    frames,
+  };
+}
 let profile;
 let stopping = false;
 let idle;
@@ -127,6 +255,7 @@ async function launch({ executablePath, stateFile, headed, ignoreHTTPSErrors, or
   }
   function track(page) {
     state.page = page;
+    attachPageDiag(state, page);
     state.tabs.set(page, (async () => {
       const cdp = await context.newCDPSession(page);
       try { return (await cdp.send('Target.getTargetInfo')).targetInfo.targetId; }
@@ -178,6 +307,7 @@ async function execute(request) {
     recordControllerTransition(state, request, beforeUrl, beforeUrl, safetyDecision);
     throw new Error(safetyDecision.reason);
   }
+  if (request.args[0] === 'diag') return getDiag(state, { recent: request.args[1] ?? 20 });
   if (request.args[0] === 'dialog') return perform(state, request);
   if (state.dialog) throw new Error(DIALOG_BLOCKED);
   let notify;

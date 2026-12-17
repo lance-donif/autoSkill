@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>星选商城 - 模拟购物平台</title>
+  <title>星选商城 - 企业级运营与购物平台</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -15,10 +15,15 @@
         <a href="#/cart" class="nav-link" data-testid="nav-cart">购物车 (<span id="nav-cart-count" data-testid="nav-cart-count">0</span>)</a>
         <a href="#/checkout" class="nav-link" data-testid="nav-checkout">结算下单</a>
         <a href="#/orders" class="nav-link" data-testid="nav-orders">我的订单</a>
+        <a href="#/addresses" class="nav-link" data-testid="nav-addresses">收货地址</a>
+        <span class="nav-divider" aria-hidden="true"></span>
+        <a href="#/admin/products" class="nav-link nav-admin" data-testid="nav-admin-products">商品管理</a>
+        <a href="#/admin/coupons" class="nav-link nav-admin" data-testid="nav-admin-coupons">优惠券管理</a>
+        <a href="#/admin/orders" class="nav-link nav-admin" data-testid="nav-admin-orders">订单运营</a>
       </nav>
       <div class="user-bar">
         <span id="current-user" data-testid="current-user"></span>
-        <button type="button" class="btn btn-secondary" id="logout-btn" data-testid="logout-btn">退出登录</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="logout-btn" data-testid="logout-btn">退出登录</button>
       </div>
     </header>
 
@@ -26,6 +31,9 @@
 
     <main id="app" class="main"></main>
   </div>
+
+  <div id="drawer-root" hidden></div>
+  <div id="modal-root" hidden></div>
   <script type="module" src="/app.js"></script>
 </body>
 </html>
