@@ -1,0 +1,49 @@
+{
+  "release": {
+    "entries": 2479,
+    "unpacked_bytes": 548564306,
+    "tag": "v3.4.11",
+    "archive_sha256": "b16939d0b952c567a89fcf9fe2c57e5b05f07aa3c7e768fff91ffc265413689a",
+    "zip_bytes": 269350561,
+    "zip_crc_ok": true,
+    "package_lock_sha256": "1b64548dbb4afb968c0897886c3293f37c99c3a2e4e37f37432ea8a05a1466b8"
+  },
+  "target": "windows-x64",
+  "node": "24.15.0",
+  "runtime_files_verified": 80,
+  "center": {
+    "role": "center",
+    "version": "3.4.11"
+  },
+  "knowledge": {
+    "file": "验收/工单.md",
+    "sha256": "73c44a41d53816a48ca23f9065061668b46c38f3def785401f8f6ceeea18e4c3"
+  },
+  "browser_launch": {
+    "playwright": "ok"
+  },
+  "playwright": {
+    "run_id": "run-904222a48b1f"
+  },
+  "required_field": {
+    "run_id": "run-7cdced203438"
+  },
+  "api": {
+    "run_id": "run-26c1cb4a00e3"
+  },
+  "load": {
+    "run_id": "run-104db884da32",
+    "requests": 2
+  },
+  "captcha": "1234",
+  "retry": {
+    "report_id": "run_run-26c1cb4a00e3",
+    "missing_status": "failed",
+    "restored_status": "ready",
+    "snapshot_sha256": "1caf9c0f6d19bdf7822f98084ea6b4e06831ed982346a506964010573d63627d",
+    "runs_and_results": [
+      3,
+      6
+    ]
+  }
+}
