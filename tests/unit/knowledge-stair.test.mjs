@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import * as contextService from '../../skills/autoskill/app/autoskill/context-service.mjs';
 import * as knowledge from '../../skills/autoskill/app/autoskill/knowledge.mjs';
+import * as stair from '../../skills/autoskill/app/autoskill/knowledge-stair.mjs';
 import * as projects from '../../skills/autoskill/app/autoskill/projects.mjs';
 
 describe('STAIR structure-aware multi-format knowledge retrieval', () => {
@@ -244,5 +245,152 @@ describe('STAIR structure-aware multi-format knowledge retrieval', () => {
 
     unlinkSync(knowledge.filePath(projectId, 'dynamic.md'));
     assert.equal(knowledge.search(projectId, 'UPDATED_TOKEN_BETA', { limit: 3 }).matches.length, 0);
+  });
+  it('folds oversized nested JSON record payloads into bounded leaves without leaf explosion', () => {
+    const bigPayload = {
+      collections: [
+        {
+          id: 'suite-alpha',
+          name: 'Billing Suite',
+          records: Array.from({ length: 8 }, (_, idx) => ({
+            id: `REC-0${idx + 1}`,
+            title: `Invoice reconciliation check batch_0${idx + 1}`,
+            query: `SELECT amount FROM invoices WHERE batch_code = "batch_0${idx + 1}"`,
+            rows: Array.from({ length: 120 }, (__, r) => ({ row: r, amount: r * 10, currency: 'USD' })),
+          })),
+        },
+      ],
+    };
+    const leaves = stair.extractDocumentLeaves('records.json', JSON.stringify(bigPayload), '.json');
+    assert.ok(leaves.length <= 12, `expected bounded folded leaves, got ${leaves.length}`);
+
+    const idx = stair.buildCorpusIndex([{ path: 'records.json', title: 'records.json', leaves }]);
+    const hits = stair.searchCorpus(idx, 'Invoice reconciliation check batch_05', { limit: 3 });
+    assert.equal(hits[0].leaf_title, 'REC-05');
+  });
+
+  it('normalizes snake_case, camelCase, and English plural schema tokens at index time', () => {
+    const tokens = stair.tokenizeText('ecommerce_customers orderItems productCategories', { includeUnigrams: false });
+    assert.ok(tokens.includes('customer'));
+    assert.ok(tokens.includes('order'));
+    assert.ok(tokens.includes('item'));
+    assert.ok(tokens.includes('category'));
+  });
+
+  it('bridges Chinese phrase queries to English multi-table JSON schemas with document-level fusion and strict trap abstention', () => {
+    const schemas = [
+      {
+        path: 'schemas/cards.schema.json',
+        title: 'cards.schema.json',
+        raw: JSON.stringify({
+          tables: [
+            { file: 'credit_card_accounts.csv' },
+            { file: 'credit_card_fraud_events.csv' },
+            { file: 'credit_card_transactions.csv' },
+          ],
+        }),
+      },
+      {
+        path: 'schemas/mobility.schema.json',
+        title: 'mobility.schema.json',
+        raw: JSON.stringify({
+          tables: [
+            { file: 'city_ride_drivers.csv' },
+            { file: 'city_ride_trips.csv' },
+          ],
+        }),
+      },
+      {
+        path: 'schemas/retail.schema.json',
+        title: 'retail.schema.json',
+        raw: JSON.stringify({
+          tables: [
+            { file: 'ecommerce_customers.csv' },
+            { file: 'ecommerce_orders.csv' },
+            { file: 'ecommerce_payments.csv' },
+            { file: 'ecommerce_products.csv' },
+          ],
+        }),
+      },
+    ];
+    const docs = schemas.map((s) => ({
+      path: s.path,
+      title: s.title,
+      leaves: stair.extractDocumentLeaves(s.path, s.raw, '.json'),
+    }));
+    const idx = stair.buildCorpusIndex(docs);
+
+    const cardHits = stair.searchCorpus(idx, '统计所有信用卡欺诈交易的笔数和金额', { limit: 3 });
+    assert.equal(cardHits[0].path, 'schemas/cards.schema.json');
+
+    const rideHits = stair.searchCorpus(idx, '查询同城网约车司机的每日接单行程数', { limit: 3 });
+    assert.equal(rideHits[0].path, 'schemas/mobility.schema.json');
+
+    const retailHits = stair.searchCorpus(idx, '统计电商客户购买商品的订单支付总额', { limit: 3 });
+    assert.equal(retailHits[0].path, 'schemas/retail.schema.json');
+
+    const trapHits = stair.searchCorpus(idx, '文艺复兴时期佛罗伦萨湿壁画颜料配方', { limit: 3 });
+    assert.equal(trapHits.length, 0);
+  });
+
+  it('boosts ordered tight-window partial queries when punctuation is stripped and dampens generic attribute anchors in cross-lingual mode', () => {
+    const docs = [
+      {
+        path: 'catalog/queries.json',
+        title: 'queries.json',
+        leaves: stair.extractDocumentLeaves(
+          'catalog/queries.json',
+          JSON.stringify({
+            items: [
+              { id: 'Q1', question: '哪些客户分组的平均信用限额超过50000，并且关联交易信息后筛选出平均交易金额高于15000的客户分组？' },
+              { id: 'Q2', question: '统计所有交易信息中信用限额高于15000且平均交易金额超过50000的账户分布' },
+            ],
+          }),
+          '.json',
+        ),
+      },
+    ];
+    const idx = stair.buildCorpusIndex(docs);
+    const hits = stair.searchCorpus(idx, '平均信用限额超过50000 并且关联交易信息后筛选出平均', { limit: 3 });
+    assert.equal(hits[0]?.leaf_title, 'Q1');
+  });
+  it('prunes boilerplate DDL/JSON metadata types from schema leaves and separates primary JSON record text from auxiliary payload', () => {
+    const schemaJson = JSON.stringify({
+      format: 'table-schema-v1',
+      tables: [
+        {
+          file: 'billing_invoices.csv',
+          worksheet: null,
+          ddl: 'CREATE TABLE billing_invoices (invoice_id INT PRIMARY_KEY, customer_id VARCHAR DEFAULT NULL)',
+          columns: [
+            { name: 'invoice_id', type: 'INT', nullable: false, primary_key: true },
+            { name: 'settlement_amount', type: 'DECIMAL', nullable: true, default: '0' },
+          ],
+        },
+      ],
+    });
+    const leaves = stair.extractDocumentLeaves('schemas/billing.schema.json', schemaJson, '.json');
+    const idx = stair.buildCorpusIndex([{ path: 'schemas/billing.schema.json', title: 'billing.schema.json', leaves }]);
+
+    assert.equal(idx.postings.has('varchar'), false);
+    assert.equal(idx.postings.has('nullable'), false);
+    assert.equal(idx.postings.has('primary_key'), false);
+    assert.equal(idx.postings.has('invoice'), true);
+    assert.equal(idx.postings.has('settlement'), true);
+
+    const hits = stair.searchCorpus(idx, '发票 结算', { limit: 3 });
+    assert.equal(hits[0].path, 'schemas/billing.schema.json');
+
+    // Primary record field separation: match in primary question/title outranks match only in auxiliary payload
+    const recJson = JSON.stringify({
+      records: [
+        { id: 'R1', question: 'Quarterly audit schedule', payload: 'mentions refund_settlement_window in nested notes' },
+        { id: 'R2', question: 'Configure refund_settlement_window policy', payload: 'standard policy' },
+      ],
+    });
+    const recLeaves = stair.extractDocumentLeaves('records.json', recJson, '.json');
+    const recIdx = stair.buildCorpusIndex([{ path: 'records.json', title: 'records.json', leaves: recLeaves }]);
+    const recHits = stair.searchCorpus(recIdx, 'refund_settlement_window', { limit: 2 });
+    assert.equal(recHits[0].leaf_title, 'R2');
   });
 });
