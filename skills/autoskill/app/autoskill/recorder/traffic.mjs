@@ -56,15 +56,18 @@ function isSourceMap(parsed, response) {
   }
 }
 
+function entryUrl(entry) {
+  return entry?.request?.url ?? entry?.url ?? '';
+}
+
 export function protocol(entry) {
-  const request = entry.request ?? {};
   const response = entry.response ?? {};
-  const received = headers(response.headers);
-  const parsed = splitUrlSafe(request.url);
+  const received = headers(response.headers ?? entry.response_headers);
+  const parsed = splitUrlSafe(entryUrl(entry));
   if (
     parsed?.protocol === 'ws:'
     || parsed?.protocol === 'wss:'
-    || String(entry._resourceType ?? '').toLowerCase() === 'websocket'
+    || String(entry._resourceType ?? entry.resource_type ?? '').toLowerCase() === 'websocket'
     || (received.upgrade ?? '').toLowerCase() === 'websocket'
     || Object.hasOwn(entry, '_webSocketMessages')
   ) {
@@ -89,12 +92,12 @@ function transportCategory(parsed, kind, method, sent) {
 export function category(entry) {
   const request = entry.request ?? {};
   const response = entry.response ?? {};
-  const parsed = splitUrlSafe(request.url);
-  const kind = String(entry._resourceType ?? '').toLowerCase();
-  const method = String(request.method ?? 'GET').toUpperCase();
-  const sent = headers(request.headers);
-  const received = headers(response.headers);
-  const mime = String(response.content?.mimeType || received['content-type'] || '')
+  const parsed = splitUrlSafe(entryUrl(entry));
+  const kind = String(entry._resourceType ?? entry.resource_type ?? '').toLowerCase();
+  const method = String(request.method ?? entry.method ?? 'GET').toUpperCase();
+  const sent = headers(request.headers ?? entry.request_headers);
+  const received = headers(response.headers ?? entry.response_headers);
+  const mime = String(response.content?.mimeType || entry.mime_type || received['content-type'] || '')
     .toLowerCase()
     .split(';', 1)[0]
     .trim();
@@ -115,15 +118,21 @@ export function category(entry) {
     if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
       return AUTH_PATH.test(pathname) ? 'authentication' : 'business';
     }
-    const status = Number(response.status ?? 0);
+    const status = Number(response.status ?? entry.status ?? 0);
     if (status === 401 || status === 407
       || (AUTH_PATH.test(pathname) && (Object.hasOwn(received, 'set-cookie') || (response.cookies?.length ?? 0) > 0))) {
       return 'authentication';
     }
+    if (method === 'HEAD' || method === 'OPTIONS' || status === 204 || (status >= 300 && status < 400)) {
+      return 'page_navigation';
+    }
+    if (['image/svg+xml', 'application/pdf', 'application/xml', 'text/xml'].includes(mime)) {
+      return 'page_resource';
+    }
     const contentLenHeader = received['content-length'];
     const declaredZero = contentLenHeader !== undefined && String(contentLenHeader).trim() === '0';
-    const bodySize = response.content?.size ?? response.bodySize;
-    const isZeroBytes = declaredZero || (typeof bodySize === 'number' && bodySize === 0 && !response.content?.text);
+    const bodySize = response.content?.size ?? response.bodySize ?? entry.response_size;
+    const isZeroBytes = status >= 200 && (declaredZero || (typeof bodySize === 'number' && bodySize === 0 && !response.content?.text));
     const isNonHtmlMime = Boolean(
       mime
       && mime !== 'text/html'
@@ -131,8 +140,12 @@ export function category(entry) {
       && mime !== 'text/plain',
     );
     if (status >= 400 || isZeroBytes || isNonHtmlMime) {
-      return 'business';
+      return 'navigation_anomaly';
     }
+    return 'page_navigation';
+  }
+  const rawStatus = Number(response.status ?? entry.status ?? 0);
+  if (method === 'GET' && (rawStatus === 204 || (rawStatus >= 300 && rawStatus < 400)) && !mime) {
     return 'page_navigation';
   }
   if (method !== 'GET') return 'business';
@@ -154,11 +167,18 @@ export function category(entry) {
   return 'business';
 }
 
-export function selected(entries) {
+export function selected(entries, baseUrl) {
   const kinds = entries.map((entry) => category(entry));
   const kept = new Set();
+  const baseOrigin = typeof baseUrl === 'string' && baseUrl ? (splitUrlSafe(baseUrl)?.origin ?? '') : '';
   kinds.forEach((kind, index) => {
-    if (kind === 'business' || kind === 'authentication') kept.add(index);
+    if (kind === 'business' || kind === 'authentication' || kind === 'navigation_anomaly') {
+      if (baseOrigin) {
+        const u = splitUrlSafe(entryUrl(entries[index]));
+        if (u && u.origin !== baseOrigin) return;
+      }
+      kept.add(index);
+    }
   });
 
   const links = new Map();
@@ -176,7 +196,7 @@ export function selected(entries) {
       if (!groups.has(k)) groups.set(k, []);
       groups.get(k).push(index);
     }
-    const u = entry.request?.url ?? '';
+    const u = entryUrl(entry);
     if (!byUrl.has(u)) byUrl.set(u, []);
     byUrl.get(u).push(index);
   });
@@ -189,13 +209,13 @@ export function selected(entries) {
 
   entries.forEach((entry, index) => {
     const response = entry.response ?? {};
-    const status = response.status ?? 0;
+    const status = Number(response.status ?? entry.status ?? 0);
     if (status < 300 || status >= 400) return;
-    const location = response.redirectURL || headers(response.headers).location;
+    const location = response.redirectURL || headers(response.headers ?? entry.response_headers).location;
     if (!location) return;
     let target;
     try {
-      target = new URL(location, entry.request?.url ?? '').href;
+      target = new URL(location, entryUrl(entry)).href;
     } catch {
       return;
     }
@@ -229,8 +249,10 @@ export function selected(entries) {
     }
   });
 
+  const keptEntries = entries.filter((_, index) => kept.has(index));
+  if (baseUrl !== undefined) return keptEntries;
   return [
-    entries.filter((_, index) => kept.has(index)),
+    keptEntries,
     {
       policy: POLICY,
       complete_network_log: false,

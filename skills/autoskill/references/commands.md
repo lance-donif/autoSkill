@@ -1,17 +1,16 @@
 # CLI 命令速查
 
-`./autoskill`（Win `autoskill.cmd`），固定 `AUTOSKILL_SESSION` 或 `--session <ID>`（勿放 `browser` 后），沿用 `--runtime-context`/`--host-session`。
+`./autoskill`（Win `autoskill.cmd`），固定 `AUTOSKILL_SESSION` 或 `--session <ID>`（勿放 `browser` 后），沿用 `--runtime-context`/`--host-session`/`--input-base`。全量参数见[多环境手册](environments-and-accounts.md)。
 
-## 先查再录
+## 项目、多环境与盘点
 
-- `project list` 查项目；无匹配 `project create --name <名> --url <网址>` 取 `created.id`。
-- 查 `context <URL或项目>`、`cases <项目> --kind ui`（`--limit`、`--cursor`）与 `plan coverage <项目>`。
-- 已有设计 `plan retest <项目>` 按 `matches` 选 `--task-id <ID>`，见[回归分流](replay-and-assets.md)。
-- 无 `--plan` 的 `record start <项目>` 仅短探（异路径 `--url`），用 `browser snapshot`/`discover`/`diag [--recent N]`，`record cancel` 弃稿；禁写外部 Playwright 脚本，禁截图常规验态。[录制](browser-recording.md) `--as-login` 与 `--plan` 互斥。
+- `project list` · `project show` · `project create --name <名> --url <网址>`。
+- `project update <项目> --environments <JSON> --active-environment <env>`（含 `--allow-origin --approve --timeout --page-load --insecure-tls`；新增仿真环境禁改 `--url`）。
+- 查 `context <项目>`、`cases <项目> --kind ui`（`--limit --cursor`）、`plan retest <项目> --task-id <ID>`（见[回归](replay-and-assets.md)）。
+- 知识库：`knowledge list` · `knowledge toc` · `knowledge search` · `knowledge read`（`--section/--heading`） · `knowledge write`。
+- 无 `--plan` 的 `record start <项目>` 仅短探（`--url`），用 `browser snapshot|discover|diag --recent 20`，`record status`、`record cancel`；禁外部脚本与截图验态。[录制](browser-recording.md) `--as-login` 与 `--plan` 互斥。
 
 ## 最小示例
-
-免登录示例（`--file -` 读 stdin）：
 
 ```sh
 autoskill --session qa1 plan write shop --file - <<'EOF'
@@ -29,13 +28,17 @@ autoskill --session qa1 check text testid=order-status 已支付
 autoskill --session qa1 record stop --title 验证支付状态 --wait
 ```
 
-`plan write` 读[三级设计](test-cases/SKILL.md)，增量 `plan append <项目> --file -`。单例 `case submit <项目> --file - --plan <编号> --wait`，更新 `--update <资产ID>`，改预期加 `--update-expected`。
+读[三级设计](test-cases/SKILL.md)，增量 `plan append <项目> --file -`，关联 `plan link`/`plan mark`/`plan sync`。
+提交 `case submit <项目> --file - --plan <号> --wait`（`--update`/`--update-expected`）；快捷 `qa start`/`qa find`/`qa probe`/`qa act`/`qa batch`/`qa verify`/`qa finish`；重登 `login <项目> --force`。
 
-## 查结果
+## 回放与运维
 
-- `run <项目> --case <资产ID> --headless --async`（可多 `--case`），`run-status <运行ID> --brief --wait`（去 `--brief` 看明细），`timed_out` 查原 ID。
-- `failure-context <项目> --run <run_id> --execution-attempt <execution_attempt_id> --case <case_id>` 见[失败取证](diagnosis-knowledge.md)。
-- `plan coverage <项目>` → `plan show <项目> --strict` → `report <项目> --full` 查 `scope.complete`（阻断 `--allow-partial`），`task-report <报告ID> --deliver-to <目录>` 交付。
+- `run <项目> --case <ID> [--environment <env> --account <acc> --inputs <JSON>] --headless --async`，`run-status <ID> --brief --wait`。
+- `failure-context <项目> --run <run_id> --execution-attempt <execution_attempt_id> --case <case_id>` 见[取证](diagnosis-knowledge.md)。
+- `plan coverage <项目>` → `plan show <项目> --strict` → `report <项目> --full`（`--allow-partial`），`task-report <报告ID> --deliver-to <目录>`（`--retry`）。
+- 凭据与定时：`secret set`/`secret list`/`secret delete` · `schedule list`/`schedule show`/`schedule create`/`schedule update`/`schedule run`/`schedule pause`/`schedule resume`/`schedule delete`。
+- 导出与同步：`export postman`/`export scripts` · `pack` · `import` · `sync scan`/`sync status`/`sync export`/`sync import`。
+- 数据与系统：`data status`/`data import`/`data export` · `delete case`/`delete run` · `verify` · `logs` · `settings --browser` · `demo`。
 
 ## 在受限沙箱里
 
@@ -43,5 +46,5 @@ autoskill --session qa1 record stop --title 验证支付状态 --wait
 
 ## CMD 与 PowerShell（退出码 0/1/2/3）
 
-- 退出码：`0` 过，`1` 未过，`2` 参数/阻塞/超时，`3` 缺运行时。`--runtime-context` 桥接、`--host-session` 宿主、`--session` 任务。
-- PowerShell 禁 `<<'EOF'`（改 `@'...'@ |`），`'@e5'` 与 `$` 加单引号；PS 5.1 设 `$OutputEncoding=[Text.UTF8Encoding]::new($false)`，看 `$LASTEXITCODE`。
+- 退出码：`0` 过，`1` 未过，`2` 参数/阻塞/超时，`3` 缺运行时。`--runtime-context`、`--host-session`、`--session`。
+- PowerShell 禁 `<<'EOF'`（改 `@'...'@ |`），`'@e5'` 与 `$` 单引号；PS 5.1 设 `$OutputEncoding=[Text.UTF8Encoding]::new($false)`，看 `$LASTEXITCODE`。

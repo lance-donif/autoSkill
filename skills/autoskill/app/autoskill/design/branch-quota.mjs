@@ -28,10 +28,19 @@ function normalizePath(rawUrl) {
   if (!text) return '';
   if (/^https?:\/\//i.test(text)) {
     try {
-      return new URL(text).pathname.replace(/\/+$/, '') || '/';
+      const u = new URL(text);
+      const base = u.pathname.replace(/\/+$/, '') || '/';
+      const h = /^#!?\/[^#\s]*$/.test(u.hash || '') ? u.hash.split('?')[0].replace(/\/+$/, '') : '';
+      return h ? (base === '/' ? `/${h}` : `${base}${h}`) : base;
     } catch {
       return text.toLowerCase();
     }
+  }
+  const hashMatch = /^(.*?)(#!?\/[^#\s]*)$/.exec(text);
+  if (hashMatch) {
+    const base = hashMatch[1].split('?')[0].replace(/\/+$/, '') || '/';
+    const h = hashMatch[2].split('?')[0].replace(/\/+$/, '');
+    return h ? (base === '/' ? `/${h}` : `${base}${h}`) : base;
   }
   return text.split('?')[0].split('#')[0].replace(/\/+$/, '') || '/';
 }
@@ -576,4 +585,15 @@ export function evaluateBranchQuota({
       target_negative_ratio: targetRatio,
     },
   };
+}
+
+export function evaluateDesignBranchQuota(arg1 = {}, maybeCases = undefined, extraOpts = {}) {
+  if (isRecord(arg1) && Array.isArray(arg1.pages) && !Object.hasOwn(arg1, 'inventory')) {
+    return evaluateBranchQuota({
+      inventory: arg1,
+      cases: Array.isArray(maybeCases) ? maybeCases : [],
+      ...(isRecord(extraOpts) ? extraOpts : {}),
+    });
+  }
+  return evaluateBranchQuota(arg1);
 }

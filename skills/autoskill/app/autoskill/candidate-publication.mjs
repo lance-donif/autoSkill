@@ -706,10 +706,24 @@ function qualifyRequiredCases({
       projectId, id, c, isCand, repetitions, policyByCase, root, stabilityLedger,
     );
     try {
-      const [reason, report] = evaluateCaseQualification(
+      let [reason, report] = evaluateCaseQualification(
         c, runs, reqReps, recordingObservations && isCand, coldApi,
         { targetGrade, previousGrade: prevGrade, taskStateMod, sourceChecks, runInspectionCache, root },
       );
+      if (!isCand && reason === '实际执行证据缺失或与候选版本不一致' && c?.lifecycle === 'active' && runs.length) {
+        const frozenDefs = runs
+          .map((run) => loadRunInspectionContext(run, { sourceChecks, runInspectionCache, root })?.manifest?.cases?.[id])
+          .filter(Boolean);
+        if (
+          frozenDefs.length === runs.length
+          && frozenDefs.every((fd) => fd.id === c.id && fd.kind === c.kind && fd.revision === c.revision && executionInputs.contentHash(fd) === executionInputs.contentHash(frozenDefs[0]))
+        ) {
+          [reason, report] = evaluateCaseQualification(
+            frozenDefs[0], runs, reqReps, false, coldApi,
+            { targetGrade, previousGrade: prevGrade, taskStateMod, sourceChecks, runInspectionCache, root },
+          );
+        }
+      }
       if (report && isCand) stabilityReports[c.id] = { ...report, admission_type: casePolicy.type };
       if (reason) reasons[c.id] = reason;
     } catch {
@@ -734,6 +748,12 @@ function saveQualifiedCases({
   const after = { ...current, ...Object.fromEntries(ready.map((c) => [c.id, c])) };
   const caseOrder = sourceOrder.filter((id) => Object.hasOwn(after, id) && stableJson(after[id]) === stableJson(source[id]));
   const reordered = stableJson(Object.keys(after).filter((id) => caseOrder.includes(id))) !== stableJson(caseOrder);
+  const candIdSet = new Set(candidates.map((c) => c.id));
+  for (const id of closure) {
+    if (!candIdSet.has(id) && Object.hasOwn(current, id) && current[id]?.lifecycle === 'active') {
+      expected[id] = executionInputs.contentHash(current[id]);
+    }
+  }
   for (const id of unchanged) expected[id] = executionInputs.contentHash(current[id]);
   try {
     if (changed.length || reordered) projects.saveCases(projectId, changed, { expectedHashes: expected, caseOrder, root });

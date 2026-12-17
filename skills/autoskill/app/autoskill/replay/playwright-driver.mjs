@@ -894,12 +894,45 @@ export class PlaywrightDriver {
         let node = null;
         for (const candidate of segment.locators) {
           const matches = await PlaywrightDriver._query(root, candidate);
-          const wanted = candidate.nth ?? 0;
-          node = matches.length > wanted ? matches[wanted] : null;
+          if (matches.length > 1 && candidate.nth === undefined) {
+            for (const match of matches) {
+              if (await isElementRenderedVisible(match)) {
+                node = match;
+                break;
+              }
+            }
+          }
+          if (node === null) {
+            const wanted = candidate.nth ?? 0;
+            node = matches.length > wanted ? matches[wanted] : null;
+          }
           for (const match of matches) {
             if (match !== node) await match.dispose();
           }
           if (node !== null) break;
+        }
+        if (node === null && segment.kind === 'frame') {
+          const allFrames = await PlaywrightDriver._query(root, { by: 'css', value: 'iframe,frame' });
+          const visFrames = [];
+          for (const candFrame of allFrames) {
+            if (await isElementRenderedVisible(candFrame)) visFrames.push(candFrame);
+          }
+          if (segment.frame_url) {
+            const wantedPath = normalizePathname(segment.frame_url);
+            for (const candFrame of [...visFrames, ...allFrames]) {
+              const cf = await candFrame.contentFrame().catch(() => null);
+              if (cf && wantedPath && normalizePathname(cf.url()) === wantedPath) {
+                node = candFrame;
+                break;
+              }
+            }
+          }
+          if (node === null && visFrames.length === 1) {
+            node = visFrames[0];
+          }
+          for (const candFrame of allFrames) {
+            if (candFrame !== node) await candFrame.dispose();
+          }
         }
         if (node === null) {
           throw new StepError(LOCATOR, `第 ${index} 层 ${segment.kind} 上下文未找到，不能判断目标元素不存在`);
@@ -937,8 +970,10 @@ export class PlaywrightDriver {
     const context = locator.context ?? [];
     const hasFrameContext = context.some((seg) => seg?.kind === 'frame');
     let savedRootError = null;
+    let resolvedContextFrame = null;
     try {
-      const [, root] = await this._root(context);
+      const [ctxFrame, root] = await this._root(context);
+      resolvedContextFrame = ctxFrame;
       try {
         const found = await PlaywrightDriver._query(root, locator);
         if (found.length > 0) return found;
@@ -953,10 +988,18 @@ export class PlaywrightDriver {
         throw error;
       }
     }
-    const main = this.page.mainFrame();
-    for (const frame of this.page.frames()) {
-      if (frame === main) continue;
+    const candidateFrames = hasFrameContext && resolvedContextFrame && !savedRootError
+      ? resolvedContextFrame.childFrames()
+      : this.page.frames().filter((f) => f !== this.page.mainFrame());
+    for (const frame of candidateFrames) {
+      if (frame.isDetached?.()) continue;
       try {
+        const hostEl = await frame.frameElement().catch(() => null);
+        if (hostEl) {
+          const vis = await isElementRenderedVisible(hostEl);
+          await hostEl.dispose().catch(() => null);
+          if (!vis) continue;
+        }
         const subRoot = await frame.evaluateHandle(() => document);
         try {
           const found = await PlaywrightDriver._query(subRoot, locator);

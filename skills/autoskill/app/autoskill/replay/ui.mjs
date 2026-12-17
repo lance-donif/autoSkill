@@ -411,11 +411,19 @@ export async function evaluate(driver, step, locator) {
   }
   if (op === 'url') {
     const u = await driver.url();
-    return [u === expected, u];
+    const cfg = driver?.config ?? null;
+    const effectiveExpected = cfg
+      ? ir.rebase_expected_url(String(expected), cfg.base_url, ir.rebase_origins(cfg))
+      : expected;
+    return [u === effectiveExpected, u];
   }
   if (op === 'url_contains') {
     const u = await driver.url();
-    return [String(u).includes(String(expected)), u];
+    const cfg = driver?.config ?? null;
+    const effectiveExpected = cfg
+      ? ir.rebase_expected_url(String(expected), cfg.base_url, ir.rebase_origins(cfg))
+      : expected;
+    return [String(u).includes(String(effectiveExpected)), u];
   }
   if (op === 'title') {
     const t = await driver.title();
@@ -874,10 +882,14 @@ function entryNavLocators(entry) {
   ];
 }
 
-async function verifyEntryTarget(driver, entry, timeout) {
+async function verifyEntryTarget(driver, entry, timeout, config = null) {
   const expectedFragment = String(entry.verify_url_contains || '').trim();
   if (expectedFragment) {
-    const fragment = String(_require_resolved(ir.expand(expectedFragment)));
+    const rawFragment = String(_require_resolved(ir.expand(expectedFragment)));
+    const cfg = config ?? driver?.config ?? null;
+    const fragment = cfg
+      ? ir.rebase_expected_url(rawFragment, cfg.base_url, ir.rebase_origins(cfg))
+      : rawFragment;
     const deadline = performance.now() + timeout * 1000;
     while (true) {
       checkCancel(driver);
@@ -906,7 +918,7 @@ async function enterProjectEntry(driver, entry, config, steps, timeout) {
   const mode = String(entry.mode || 'direct').trim();
   const baseUrl = config.base_url ?? '';
   const allowed = [...(config.allowed_origins ?? [])];
-  const rebase = config._environment?.recorded_base_url || null;
+  const rebase = ir.rebase_origins(config);
   const entryTimeout = Math.min(timeout, 5.0);
   let navigated = false;
   if (mode === 'nav') {
@@ -1087,6 +1099,85 @@ function sameUrl(left, right) {
   return left.replace(/\/+$/, '') === right.replace(/\/+$/, '');
 }
 
+export const DISMISS_POST_LOGIN_NOTICE_FN = (skipHints = []) => {
+  const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+  const skipSet = new Set((Array.isArray(skipHints) ? skipHints : []).map((s) => norm(s).toLowerCase()).filter(Boolean));
+  const isVis = (el) => {
+    if (el?.nodeType !== 1 || !el.getClientRects().length) return false;
+    const st = window.getComputedStyle(el);
+    return st.display !== 'none' && st.visibility !== 'hidden' && Number.parseFloat(st.opacity || '1') > 0;
+  };
+  const modalSel = '.layui-layer-dialog:not(.layui-layer-msg),.layui-layer-page,.el-message-box,.el-dialog,.ant-modal,[role="dialog"],[aria-modal="true"],dialog[open]';
+  const destructiveRe = /删除|移除|注销|清空|撤销|卸载|作废|解绑|停用|禁用账号|确认支付|确认下单|delete|remove|destroy|uninstall|revoke/i;
+  const ackRe = /^(知道了|我知道了|确定|确认|好的|好|关闭|明白|已阅|了解|跳过|不再提示|got\s*it|ok|okay|close|dismiss|i\s*understand|acknowledge)$/i;
+  const cancelRe = /^(取消|拒绝|暂不|稍后|cancel|no|reject|later)$/i;
+  const noticeTitleRe = /^(提示|温馨提示|系统提示|公告|系统公告|通知|声明|欢迎|说明|notice|announcement|welcome|tip|info)$/i;
+  const modals = Array.from(document.querySelectorAll(modalSel)).filter(isVis);
+  let dismissed = 0;
+  for (const modal of modals) {
+    if (modal.querySelector('input:not([type="hidden"]):not([type="button"]):not([type="submit"]),textarea,select,[contenteditable="true"]')) continue;
+    const fullText = norm(modal.textContent);
+    if (destructiveRe.test(fullText)) continue;
+    if (modal.id && skipSet.has('#' + modal.id.toLowerCase())) continue;
+    const btns = Array.from(
+      modal.querySelectorAll('.layui-layer-btn a,.el-message-box__btns button,.el-dialog__footer button,.ant-modal-footer button,button,[role="button"]'),
+    ).filter(isVis);
+    if (btns.some((b) => skipSet.has(norm(b.textContent).toLowerCase()) || (b.id && skipSet.has('#' + b.id.toLowerCase())))) {
+      continue;
+    }
+    const labels = btns.map((b) => norm(b.textContent));
+    const hasCancel = labels.some((l) => cancelRe.test(l));
+    const titleEl = modal.querySelector('.layui-layer-title,.el-message-box__title,.el-dialog__title,.ant-modal-title,[role="heading"],h1,h2,h3,h4');
+    const titleText = norm(titleEl?.textContent || modal.getAttribute('aria-label') || '');
+    let chosen = null;
+    if (btns.length === 1 && ackRe.test(labels[0])) {
+      chosen = btns[0];
+    } else if (!hasCancel && btns.length >= 1 && (noticeTitleRe.test(titleText) || labels.every((l) => ackRe.test(l)))) {
+      chosen = btns.find((b) => /^(知道了|我知道了|确定|确认|好的|ok|got\s*it)$/i.test(norm(b.textContent))) || btns[0];
+    } else if (btns.length === 0 && noticeTitleRe.test(titleText)) {
+      chosen = Array.from(
+        modal.querySelectorAll('.layui-layer-close,.el-message-box__headerbtn,.el-dialog__headerbtn,.ant-modal-close,[aria-label="Close"],[aria-label="关闭"]'),
+      ).find(isVis) || null;
+    }
+    if (chosen) {
+      chosen.click();
+      dismissed += 1;
+    }
+  }
+  return dismissed;
+};
+
+export function extractFlowModalSkipHints(flow) {
+  const first = flow?.actions?.[0];
+  if (first?.action !== 'click') return [];
+  const hints = [];
+  for (const loc of ir.locators(first)) {
+    if (loc.by === 'text' && loc.value) hints.push(String(loc.value));
+    else if (loc.by === 'role' && loc.name) hints.push(String(loc.name));
+    else if (loc.by === 'css' && loc.value) hints.push(String(loc.value));
+  }
+  return hints;
+}
+
+export async function dismissPostLoginModals(driver, { skipFlow = null } = {}) {
+  const page = driver?.page;
+  if (!page || typeof page.evaluate !== 'function') return 0;
+  const skipHints = extractFlowModalSkipHints(skipFlow);
+  let total = 0;
+  for (let pass = 0; pass < 2; pass += 1) {
+    let clicked = 0;
+    try {
+      clicked = Number(await page.evaluate(DISMISS_POST_LOGIN_NOTICE_FN, skipHints)) || 0;
+    } catch {
+      break;
+    }
+    if (!clicked) break;
+    total += clicked;
+    await sleepMs(80);
+  }
+  return total;
+}
+
 async function dismissPostEnterActions(driver, postEnterActions) {
   if (!Array.isArray(postEnterActions) || !postEnterActions.length) return;
   for (const step of postEnterActions) {
@@ -1114,7 +1205,9 @@ async function dismissPostEnterActions(driver, postEnterActions) {
   }
 }
 
-async function prepareEntryAndEnter(driver, startUrl, config, steps, timeout, { keepPage, stopOnFailedCheck, entry, postEnterActions = null }) {
+async function prepareEntryAndEnter(driver, startUrl, config, steps, timeout, {
+  keepPage, stopOnFailedCheck, entry, postEnterActions = null, autoDismissLoginModal = false, skipModalFlow = null,
+}) {
   const allowed = [...(config.allowed_origins ?? [])];
   const activeEntry = !stopOnFailedCheck && entryActive(entry) ? entry : null;
   const entryMode = activeEntry ? String(activeEntry.mode || 'direct').trim() : 'direct';
@@ -1131,6 +1224,9 @@ async function prepareEntryAndEnter(driver, startUrl, config, steps, timeout, { 
   if (!effectiveKeepPage && postEnterActions?.length) {
     await dismissPostEnterActions(driver, postEnterActions);
   }
+  if (!effectiveKeepPage && autoDismissLoginModal) {
+    await dismissPostLoginModals(driver, { skipFlow: skipModalFlow });
+  }
   if (activeEntry && entryMode === 'direct' && !activeEntry.target_url) {
     captureShot = true;
     await verifyEntryTarget(driver, activeEntry, Math.min(timeout, 5.0));
@@ -1143,11 +1239,13 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
   stopOnFailedCheck = false,
   entry = null,
   postEnterActions = null,
+  autoDismissLoginModal = false,
+  skipModalFlow = null,
 } = {}) {
   const timeout = Number(config.timeout_seconds ?? 20);
   const allowed = [...(config.allowed_origins ?? [])];
   const baseUrl = config.base_url ?? '';
-  const rebase = config._environment?.recorded_base_url || null;
+  const rebase = ir.rebase_origins(config);
   const steps = [];
   const assertions = [];
   const actionEvidenceList = [];
@@ -1168,6 +1266,8 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
       stopOnFailedCheck,
       entry,
       postEnterActions,
+      autoDismissLoginModal,
+      skipModalFlow: skipModalFlow ?? automation,
     });
     acted = true;
 
@@ -1210,7 +1310,23 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
 
         const stepHeals = [];
         try {
-          if (await perform(driver, step, baseUrl, allowed, timeout, rebase, stepHeals)) {
+          let didFallback = false;
+          try {
+            didFallback = await perform(driver, step, baseUrl, allowed, timeout, rebase, stepHeals);
+          } catch (firstErr) {
+            if (actionIdx === 0 && autoDismissLoginModal && firstErr instanceof StepError && firstErr.category === TARGET_OCCLUDED) {
+              const dismissed = await dismissPostLoginModals(driver, { skipFlow: { actions: [step] } });
+              if (dismissed > 0) {
+                stepHeals.length = 0;
+                didFallback = await perform(driver, step, baseUrl, allowed, timeout, rebase, stepHeals);
+              } else {
+                throw firstErr;
+              }
+            } else {
+              throw firstErr;
+            }
+          }
+          if (didFallback) {
             row.fallback = true;
             outcome.fallbacks += 1;
             for (const heal of stepHeals) {
@@ -1378,23 +1494,31 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
   return outcome;
 }
 
-export async function runCase(driver, caseObj, config, evidenceDir, screenshotName, { entry = null, keepPage = false, postEnterActions = null } = {}) {
+export async function runCase(driver, caseObj, config, evidenceDir, screenshotName, {
+  entry = null, keepPage = false, postEnterActions = null, autoDismissLoginModal = false, skipModalFlow = null,
+} = {}) {
   const automation = caseObj.extensions?.automation;
   const setup = automation && typeof automation === 'object' ? automation.setup_cases : null;
   if (!setup) {
-    return _runFlow(driver, automation, config, evidenceDir, screenshotName, { entry, keepPage, postEnterActions });
+    return _runFlow(driver, automation, config, evidenceDir, screenshotName, {
+      entry, keepPage, postEnterActions, autoDismissLoginModal, skipModalFlow,
+    });
   }
   try {
     ir.validate(automation);
   } catch (err) {
     if (err?.name !== 'ValueError') throw err;
-    return _runFlow(driver, automation, config, evidenceDir, screenshotName, { entry, keepPage, postEnterActions });
+    return _runFlow(driver, automation, config, evidenceDir, screenshotName, {
+      entry, keepPage, postEnterActions, autoDismissLoginModal, skipModalFlow,
+    });
   }
   const receipts = await runSetup(driver, setup, config, evidenceDir, screenshotName, { keepFirst: keepPage, postEnterActions });
   const last = receipts.at(-1);
   let outcome;
   if (last.status === 'Pass') {
-    outcome = await _runFlow(driver, automation, config, evidenceDir, screenshotName, { keepPage: true, entry });
+    outcome = await _runFlow(driver, automation, config, evidenceDir, screenshotName, {
+      keepPage: true, entry, autoDismissLoginModal,
+    });
   } else {
     const cancelled = last.status === 'Cancelled';
     outcome = {

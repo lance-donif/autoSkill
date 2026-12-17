@@ -175,7 +175,10 @@
       const classes = Array.from(node.classList).filter((c) => /^[a-z][\w-]*$/i.test(c) && !/\d{3,}/.test(c)).slice(0, 2);
       if (classes.length) part += '.' + classes.map(cssEscape).join('.');
       const same = node.parentNode ? Array.from(node.parentNode.children || []).filter((c) => (c.localName || c.tagName.toLowerCase()) === localTag) : [];
-      if (same.length > 1) part += ':nth-of-type(' + (same.indexOf(node) + 1) + ')';
+      const sameWithClasses = classes.length && node.parentNode
+        ? same.filter((c) => classes.every((cls) => c.classList && c.classList.contains(cls)))
+        : same;
+      if (same.length > 1 && sameWithClasses.length > 1) part += ':nth-of-type(' + (same.indexOf(node) + 1) + ')';
       parts.unshift(part);
       if (parts.length >= 5) break;
     }
@@ -430,6 +433,23 @@
       const text = norm(el.textContent);
       if (text && text.length <= 60) push({ by: 'text', value: text });
     }
+    if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
+      const rawSrc = (el.getAttribute('src') || '').trim();
+      if (rawSrc && !/^(about:|javascript:|data:|blob:)/i.test(rawSrc) && !rawSrc.includes('"')) {
+        let stablePath = '';
+        if (/^(https?:)?\/\//i.test(rawSrc)) {
+          try { stablePath = new URL(rawSrc, 'http://localhost/').pathname || ''; }
+          catch { stablePath = rawSrc.split(/[?#]/)[0]; }
+        } else {
+          stablePath = rawSrc.split(/[?#]/)[0];
+        }
+        stablePath = stablePath.replace(/\/+$/, '');
+        if (stablePath && stablePath !== '/' && !/\d{4,}/.test(stablePath)) {
+          const srcSel = (el.localName || 'iframe') + '[src*="' + stablePath.replace(/\\/g, '\\\\') + '"]';
+          if (find({ by: 'css', value: srcSel }).length === 1) push({ by: 'css', value: srcSel });
+        }
+      }
+    }
     const css = cssPath(el);
     if (css) push({ by: 'css', value: css });
     const fallback = xpathCandidate(el);
@@ -574,10 +594,15 @@
     const matches = spec.locator ? find(spec.locator) : [];
     if (spec.only && matches.length > 1) return null;
     let pick = matches[spec.locator?.nth || 0];
-    // Recording a bare selector that matches twice: take the one a user could actually click, not the first in the DOM.
-    if (spec.preferTop && spec.locator && spec.locator.nth == null && matches.length > 1) {
-      const top = layer();
-      pick = matches.find(reachable) || (top && matches.find((el) => top.el.contains(el))) || pick;
+    if (spec.locator && spec.locator.nth == null && matches.length > 1 && !spec.only) {
+      if (spec.preferTop) {
+        const top = layer();
+        pick = matches.find(reachable) || (top && matches.find((el) => top.el.contains(el))) || pick;
+      }
+      if (pick && !(rendered(pick) && getComputedStyle(pick).visibility !== 'hidden')) {
+        const vis = matches.find((el) => rendered(el) && getComputedStyle(el).visibility !== 'hidden');
+        if (vis) pick = vis;
+      }
     }
     const el = spec.ref ? fromRef(spec.ref) : spec.locator ? pick : root.activeElement;
     const item = el && el !== root.body ? describe(el) : null;

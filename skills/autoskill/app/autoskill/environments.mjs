@@ -133,10 +133,37 @@ export function environmentView(environment, { includePassword = false, includeS
 export function withEnvironment(config, environment) {
   const omitted = new Set(['environments', 'active_environment_id', 'active_account_id']);
   const selected = structuredClone(Object.fromEntries(Object.entries(config).filter(([key]) => !omitted.has(key))));
-  if (!environment) return selected;
+  const envOrigins = environmentList(config).map((item) => item.base_url).filter(Boolean);
+  const recordedOrigins = [...new Set([
+    config.base_url,
+    ...(Array.isArray(config.recorded_origins) ? config.recorded_origins : []),
+    ...envOrigins,
+  ].filter(Boolean))];
+  if (!environment) {
+    if (recordedOrigins.length) {
+      selected.recorded_origins = recordedOrigins;
+      selected.allowed_origins = [...new Set([
+        selected.base_url,
+        ...(selected.allowed_origins ?? []),
+        ...recordedOrigins,
+      ].filter(Boolean))].sort();
+    }
+    return selected;
+  }
   selected.base_url = environment.base_url || selected.base_url || '';
-  selected._environment = { id: environment.id, name: environment.name, variables: structuredClone(environment.variables ?? {}),
-    recorded_base_url: config.base_url || '' };
+  selected.recorded_origins = recordedOrigins;
+  selected.allowed_origins = [...new Set([
+    selected.base_url,
+    ...(selected.allowed_origins ?? []),
+    ...recordedOrigins,
+  ].filter(Boolean))].sort();
+  selected._environment = {
+    id: environment.id,
+    name: environment.name,
+    variables: structuredClone(environment.variables ?? {}),
+    recorded_base_url: config.base_url || '',
+    recorded_origins: recordedOrigins,
+  };
   for (const key of ['login_required', 'auth_mode', 'platform_id', 'platform_name', 'entry']) {
     if (Object.hasOwn(environment, key)) selected._environment[key] = structuredClone(environment[key]);
   }

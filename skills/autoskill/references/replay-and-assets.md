@@ -1,34 +1,20 @@
 # 回归与资产
 
-`plan retest <项目> --task-id <原任务ID>` 的 `--case` 筛未通过的设计编号。`run --case` 用资产编号。
-
-- `replay_case_ids` → `run <项目> --case <资产ID>`。空集跳过，省参会全量回放。
-- `retry` → 排障后确认安全再 `run <项目> --candidate <candidate_id> --case <case_id>`。候选禁混 `--mode/--pool/--parallel`。
-- `needs_recording` → 查设计与证据，无资产才补录。
+`plan retest <项目> --task-id <原ID>`（`--case` 筛设计号）：`replay_case_ids` 调 `run <项目> --case <资产ID>`；`retry` 调 `run <项目> --candidate <candidate_id> --case <case_id>`；`needs_recording` 补录。
+跨环境传 `--environment <env> [--account <acc>]` 免重录重定 URL/`url_contains` 并覆盖登录账号（禁改 `--url`）。
 
 ## 接口验真
 
-先冻结正常与异常场景。`case submit <项目> --file - --wait` 示例中 `plan` 填设计编号。正式表须有业务模块。`status` 用整数，另验业务字段。
+冻结场景后 `case submit <项目> --file - --wait`（凭据 `${ENV:NAME}`，`secret set|list|delete`）：
 
 ```json
 {"kind":"api","plan":"TC-001","module":"订单","title":"验证支付状态",
  "method":"GET","path":"/orders/1","assertions":{"status":200,"json_equals":{"/state":"paid"}}}
 ```
 
-`api_new/api_reused` 仅计编译，`api_uncompiled` 未编译。入库看 `published_ids`。候选独立冷启用 `run <项目> --candidate <ID> --kind api --api-only --inputs <文件>`。
+入库看 `published_ids`；独立冷启 `--candidate <ID> --kind api --api-only --inputs <文件>`。异步用 `extensions.postconditions`（`depends_on` 独立断言）。`observed_api` 仅候选，正式须 `json_equals`（如 `"/data/id"`）或 `schema`。
 
-异步动作用 `extensions.postconditions` 列启用的 API 验证用例，后者以 `depends_on` 依赖动作并独立断言。
+## 调度与同步
 
-## 调度
-
-`prerequisite → last_failed → last_blocked → directly_impacted → dependency_impacted → reusable`
-
-`Draft → Recorded → Verified → Stable`。异常分 `Flaky / Broken / Blocked`，禁删败充过。
-
-窗口优先级 `--headed/--headless` > `AUTOSKILL_HEADED` > 偏好。
-
-- `observed_api` 仅观察候选；正式 `api` 须补 `json_equals`（JSON Pointer 如 `"/data/id"`）或 `schema`。
-
-## 导出与同步
-
-- `export postman|scripts`、`pack [--full]`（去 `SENSITIVE_KEYS`）、`import`（`overwrite` 先删原项目）、`sync scan|status|export|import`（仅 `passed`）。
+- `prerequisite → last_failed → last_blocked → directly_impacted → dependency_impacted → reusable`；`Draft → Recorded → Verified → Stable`（`Flaky/Broken/Blocked`）。Chrome/Edge 1920x1080。
+- `schedule list|show|create|update|run|pause|resume|delete` · `export postman|scripts` · `pack [--full]` · `import [--overwrite]` · `sync scan|status|export|import` · `data status|import|export` · `delete case|run`。
