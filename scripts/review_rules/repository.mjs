@@ -116,9 +116,9 @@ function checkVersionsAndExports(root) {
     }
   }
   for (const [name, value] of Object.entries(pkg.exports || {})) {
-    if (typeof value === 'string' && !existsSync(join(root, value))) {
-      findings.push(finding('package.json', 1, `包导出目标缺失：${name} → ${value}`));
-    }
+    if (typeof value !== 'string') continue;
+    const present = value.includes('*') ? matchGlob(root, value).length > 0 : existsSync(join(root, value));
+    if (!present) findings.push(finding('package.json', 1, `包导出目标缺失：${name} → ${value}`));
   }
   const deps = pkg.dependencies || {};
   for (const [name, ver] of Object.entries(deps)) {

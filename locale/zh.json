@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "autoSkill 自动测试",
+    "description": "录制并回放浏览器与接口测试，管理测试用例和定时任务，生成测试报告。提供 autoskill_browser、autoskill_task、autoskill_read 工具与 /autoskill-use 命令；启用后会启动本机仪表盘子进程，数据保存在用户目录。"
+  }
+}

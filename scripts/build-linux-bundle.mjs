@@ -49,11 +49,13 @@ export function build(assets, output, arch) {
   mkdirSync(output, { recursive: true });
   common.copyTree(join(ROOT, 'skills/autoskill'), pkgDir);
   cpSync(join(ROOT, 'plugin'), join(output, 'plugin'), { recursive: true });
+  cpSync(join(ROOT, 'locale'), join(output, 'locale'), { recursive: true });
+  cpSync(join(ROOT, 'icon.svg'), join(output, 'icon.svg'));
   cpSync(join(ROOT, 'cordis.patch.yml'), join(output, 'cordis.patch.yml'));
   cpSync(join(ROOT, 'scripts/setup-linux.sh'), join(output, 'setup-linux.sh'));
   const config = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
   common.copyPackageDocs(output, config.version);
-  config.files = ['plugin', 'autoskill', 'cordis.patch.yml', 'setup-linux.sh', 'docs', 'README.md'];
+  config.files = ['plugin', 'autoskill', 'locale', 'icon.svg', 'cordis.patch.yml', 'setup-linux.sh', 'docs', 'README.md'];
   Reflect.deleteProperty(config, 'scripts');
   writeFileSync(join(output, 'package.json'), JSON.stringify(config, null, 2) + '\n', 'utf8');
 

@@ -1,6 +1,6 @@
 // Bind complete design rows to frozen candidates and exact runs without requiring publication.
 import { randomUUID } from 'node:crypto';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import * as candidatePublication from './candidate-publication.mjs';
 import * as dataRefs from './data-refs.mjs';
@@ -23,10 +23,26 @@ export function _file(root = workspace()) {
   return join(plan._folder(root), 'execution-bindings.json');
 }
 
+const _readCache = new Map();
+
 export function _read({ root = workspace() } = {}) {
   const file = _file(root);
   taskState._watch(file);
-  return isFile(file) ? JSON.parse(readFileSync(file, 'utf8')) : null;
+  try {
+    if (!isFile(file)) {
+      _readCache.delete(file);
+      return null;
+    }
+    const st = statSync(file);
+    const hit = _readCache.get(file);
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.value;
+    const value = JSON.parse(readFileSync(file, 'utf8'));
+    _readCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, value });
+    return value;
+  } catch {
+    _readCache.delete(file);
+    return null;
+  }
 }
 
 export function _task_file(taskId, { root = workspace() } = {}) {
@@ -36,11 +52,37 @@ export function _task_file(taskId, { root = workspace() } = {}) {
   return join(plan._folder(root), 'execution-tasks', taskId, 'bindings.json');
 }
 
+export function compactBindings(value, keep = 2) {
+  if (!isRecord(value) || !Array.isArray(value.bindings)) return value;
+  const rows = Array.isArray(value.rows) ? value.rows : [];
+  const validIds = new Set(
+    rows.map((row) => row?.definition?.id ?? row?.source_row?.id).filter(Boolean),
+  );
+  const kept = [];
+  const counts = new Map();
+  for (let index = value.bindings.length - 1; index >= 0; index -= 1) {
+    const binding = value.bindings[index];
+    if (!isRecord(binding)) continue;
+    if (validIds.size && !validIds.has(binding.plan_case)) continue;
+    const count = counts.get(binding.plan_case) ?? 0;
+    if (count >= keep) continue;
+    counts.set(binding.plan_case, count + 1);
+    kept.push(binding);
+  }
+  value.bindings = kept.reverse();
+  return value;
+}
+
 export function _save(value, { root = workspace() } = {}) {
-  executionInputs.writeJson(_task_file(value.task_id, { root }), value);
+  compactBindings(value);
+  const taskFile = _task_file(value.task_id, { root });
+  executionInputs.writeJson(taskFile, value);
+  _readCache.delete(taskFile);
   const current = _read({ root });
   if (current && current.task_id === value.task_id) {
-    executionInputs.writeJson(_file(root), value);
+    const mainFile = _file(root);
+    executionInputs.writeJson(mainFile, value);
+    _readCache.delete(mainFile);
   }
 }
 
@@ -444,70 +486,108 @@ function checkSource(declared, row, shown, root = workspace()) {
 }
 
 export function bind(planCase, projectId, candidateCase, runId, { candidateId = null, root = workspace() } = {}) {
-  const shown = plan.show({ recording: true, root });
-  if (shown.project !== projectId) throw new Error('用例设计表属于其他项目，未绑定执行');
-  const row = shown.cases.find((item) => item.id === planCase);
-  if (!row) throw new Error('设计表中没有该用例，未绑定执行');
-  const declared = candidateCase.extensions?.test_case_document?.source || {};
-  const extBinding = isRecord(candidateCase.extensions?.design_binding)
-    ? candidateCase.extensions.design_binding
-    : {};
-  if (
-    extBinding.design_version !== undefined
-    && extBinding.design_version !== null
-    && shown.design_version !== undefined
-    && String(extBinding.design_version) !== String(shown.design_version)
-  ) {
-    const err = new Error('设计版本已升级，旧 design_version 的执行结果不能充当新版通过证据');
-    err.code = 'STALE_DESIGN_VERSION_EVIDENCE';
+  const results = bindBatch([{ planCase, candidateCase, runId }], projectId, { candidateId, root });
+  const result = results[0];
+  if (result?.error) {
+    const err = new Error(result.error);
+    if (result.code) err.code = result.code;
     throw err;
   }
-  if (extBinding.design_hash && shown.design_hash && extBinding.design_hash !== shown.design_hash) {
-    const err = new Error('冻结设计哈希已变化，旧候选结果不能绑定到新版设计');
-    err.code = 'DESIGN_HASH_MISMATCH';
-    throw err;
-  }
-  let value = _read({ root });
-  const digest = executionInputs.contentHash(candidateCase);
-  checkSource(declared, row, shown, root);
-  if (runId) {
-    const run = one('SELECT * FROM runs WHERE id = ?', [runId], root);
-    if (!run || run.project_id !== projectId) throw new Error('指定运行不存在或属于其他项目');
-    const frozen = executionInputs.load(run, { root }).cases?.[candidateCase.id];
-    if (!frozen || executionInputs.contentHash(frozen) !== digest) {
-      throw new Error('候选内容与指定运行的冻结输入不同，未绑定设计结果');
-    }
-  }
-  if (!value || value.project_id !== projectId) {
-    const destination = join(plan._folder(root), 'exports', `functional-design-${randomUUID().replaceAll('-', '').slice(0, 16)}.xlsx`);
-    initialize(projectId, projects.get(projectId, { root }), shown.cases, destination, {
-      taskId: shown.draft_task_id ?? null,
-      root,
-    });
-    value = _read({ root });
-  }
-  const binding = makeBinding(value, row, candidateCase, runId, candidateId);
-  if (!value.bindings.some((e) => e.plan_case === planCase && e.candidate_hash === digest && e.run_id === runId)) {
-    value.bindings.push(binding);
-  }
-  if (value.manual_marks && Object.hasOwn(value.manual_marks, planCase)) {
-    delete value.manual_marks[planCase];
-  }
-  _save(value, { root });
-  const [book, sheet, columns] = plan._open(root);
+  return result;
+}
+
+/** Bind a batch of plan cases with one design-table read/write cycle instead of one per case. */
+export function bindBatch(entries, projectId, { candidateId = null, root = workspace() } = {}) {
+  const results = [];
+  const list = Array.isArray(entries) ? entries : [];
+  if (!list.length) return results;
   try {
-    plan._set_text_cell(sheet, plan._find(sheet, columns, planCase), columns.replay, `${projectId}/${candidateCase.id}`);
-    plan._save(book, root);
-  } finally {
-    book.close();
+    const shown = plan.show({ recording: true, root });
+    if (shown.project !== projectId) throw new Error('用例设计表属于其他项目，未绑定执行');
+    const rowById = new Map(shown.cases.map((item) => [item.id, item]));
+    let value = _read({ root });
+    if (!value || value.project_id !== projectId) {
+      const destination = join(plan._folder(root), 'exports', `functional-design-${randomUUID().replaceAll('-', '').slice(0, 16)}.xlsx`);
+      initialize(projectId, projects.get(projectId, { root }), shown.cases, destination, {
+        taskId: shown.draft_task_id ?? null,
+        root,
+      });
+      value = _read({ root });
+    }
+    let dirty = false;
+    const rowUpdates = [];
+    for (const entry of list) {
+      const { planCase, candidateCase } = entry;
+      const runId = entry.runId ?? null;
+      try {
+        const row = rowById.get(planCase);
+        if (!row) throw new Error('设计表中没有该用例，未绑定执行');
+        const declared = candidateCase.extensions?.test_case_document?.source || {};
+        const extBinding = isRecord(candidateCase.extensions?.design_binding)
+          ? candidateCase.extensions.design_binding
+          : {};
+        if (
+          extBinding.design_version !== undefined
+          && extBinding.design_version !== null
+          && shown.design_version !== undefined
+          && String(extBinding.design_version) !== String(shown.design_version)
+        ) {
+          const err = new Error('设计版本已升级，旧 design_version 的执行结果不能充当新版通过证据');
+          err.code = 'STALE_DESIGN_VERSION_EVIDENCE';
+          throw err;
+        }
+        if (extBinding.design_hash && shown.design_hash && extBinding.design_hash !== shown.design_hash) {
+          const err = new Error('冻结设计哈希已变化，旧候选结果不能绑定到新版设计');
+          err.code = 'DESIGN_HASH_MISMATCH';
+          throw err;
+        }
+        const digest = executionInputs.contentHash(candidateCase);
+        checkSource(declared, row, shown, root);
+        if (runId) {
+          const run = one('SELECT * FROM runs WHERE id = ?', [runId], root);
+          if (!run || run.project_id !== projectId) throw new Error('指定运行不存在或属于其他项目');
+          const frozen = executionInputs.load(run, { root }).cases?.[candidateCase.id];
+          if (!frozen || executionInputs.contentHash(frozen) !== digest) {
+            throw new Error('候选内容与指定运行的冻结输入不同，未绑定设计结果');
+          }
+        }
+        const binding = makeBinding(value, row, candidateCase, runId, candidateId);
+        if (!value.bindings.some((e) => e.plan_case === planCase && e.candidate_hash === digest && e.run_id === runId)) {
+          value.bindings.push(binding);
+          dirty = true;
+        }
+        if (value.manual_marks && Object.hasOwn(value.manual_marks, planCase)) {
+          delete value.manual_marks[planCase];
+          dirty = true;
+        }
+        rowUpdates.push({ planCase, candidateCase });
+        results.push({
+          case: planCase,
+          task_id: value.task_id,
+          candidate_id: candidateId,
+          run_id: runId,
+          candidate_hash: digest,
+        });
+      } catch (error) {
+        results.push({ error: error.message, code: error.code ?? null, case: planCase, run_id: runId });
+      }
+    }
+    if (dirty) _save(value, { root });
+    if (rowUpdates.length) {
+      const [book, sheet, columns] = plan._open(root);
+      try {
+        for (const { planCase, candidateCase } of rowUpdates) {
+          plan._set_text_cell(sheet, plan._find(sheet, columns, planCase), columns.replay, `${projectId}/${candidateCase.id}`);
+        }
+        plan._save(book, root);
+      } finally {
+        book.close();
+      }
+    }
+  } catch (error) {
+    for (const entry of list) results.push({ error: error.message, code: error.code ?? null, case: entry?.planCase, run_id: entry?.runId ?? null });
   }
-  return {
-    case: planCase,
-    task_id: value.task_id,
-    candidate_id: candidateId,
-    run_id: runId,
-    candidate_hash: digest,
-  };
+  return results;
 }
 
 function buildItem(binding, definition, root = workspace()) {

@@ -1583,16 +1583,34 @@ async function verifyAndPublish(projectId, task, entries, planFolders, preflight
   const firstEntry = entries[0];
   const resolvedCaseIds = entries.map((e) => e.case.id);
   let singlePlanReceipt = null;
+  const planGroups = new Map();
   for (const entry of entries) {
     if (entry.plan_case && entry.plan_folder_path) {
-      const plan = planMod ?? await import('./plan.mjs');
-      const bound = plan.bindExecution(entry.plan_case, projectId, entry.case, null, {
-        folder: entry.plan_folder_path, candidateId: task.id, sync: false,
-      });
-      if (!isBatch) singlePlanReceipt = bound;
+      if (!planGroups.has(entry.plan_folder_path)) planGroups.set(entry.plan_folder_path, []);
+      planGroups.get(entry.plan_folder_path).push(entry);
       if (!planFolders.includes(entry.plan_folder_path)) planFolders.push(entry.plan_folder_path);
     } else if (!isBatch && entry.plan_case && entry.design_note) {
       singlePlanReceipt = { case: entry.plan_case, error: entry.design_note };
+    }
+  }
+  if (planGroups.size) {
+    const plan = planMod ?? await import('./plan.mjs');
+    for (const [folder, group] of planGroups) {
+      if (typeof plan.bindExecutionBatch === 'function') {
+        const boundList = plan.bindExecutionBatch(
+          group.map((entry) => ({ planCase: entry.plan_case, candidateCase: entry.case })),
+          projectId,
+          { folder, candidateId: task.id, sync: false },
+        );
+        if (!isBatch) singlePlanReceipt = Array.isArray(boundList) ? boundList[0] : boundList;
+      } else {
+        for (const entry of group) {
+          const bound = plan.bindExecution(entry.plan_case, projectId, entry.case, null, {
+            folder, candidateId: task.id, sync: false,
+          });
+          if (!isBatch) singlePlanReceipt = bound;
+        }
+      }
     }
   }
 
@@ -1652,7 +1670,7 @@ async function verifyAndPublish(projectId, task, entries, planFolders, preflight
   if (timedOut) receipt.timed_out = true;
   const planProgress = await readPlanProgressSafe(projectId, {
     folder: planFolders[0] ?? firstEntry?.plan_folder_path ?? null,
-    sync: runsOut !== null && !timedOut,
+    sync: runsOut !== null && !timedOut && entries.length <= 50,
     planMod,
     root,
   });

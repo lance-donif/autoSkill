@@ -1,5 +1,10 @@
 # Skill provider and the dashboard lifecycle are installed together.
 # The Web preset already supplies skills/tool-skill and the client slot services.
+# The DSH Browser tab is host-owned; Web disables it by default, so opt it in
+# here and open the dashboard through ctx.sidebarRight instead of an iframe.
+- id: ui-sidebar-browser
+  name: '@deepseek-ai/dsh-client-ui-sidebar-browser'
+  disabled: false
 - insert:
     - id: autoskill
       name: dsh-plugin-autoskill

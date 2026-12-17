@@ -305,10 +305,12 @@ export function build(assets, output) {
   mkdirSync(output, { recursive: true });
   copyTree(SKILL, pkgDir);
   cpSync(join(ROOT, 'plugin'), join(output, 'plugin'), { recursive: true });
+  cpSync(join(ROOT, 'locale'), join(output, 'locale'), { recursive: true });
+  cpSync(join(ROOT, 'icon.svg'), join(output, 'icon.svg'));
   cpSync(join(ROOT, 'cordis.patch.yml'), join(output, 'cordis.patch.yml'));
   const pkgJson = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
   copyPackageDocs(output, pkgJson.version);
-  pkgJson.files = ['plugin', 'autoskill', 'cordis.patch.yml', 'docs', 'README.md'];
+  pkgJson.files = ['plugin', 'autoskill', 'locale', 'icon.svg', 'cordis.patch.yml', 'docs', 'README.md'];
   Reflect.deleteProperty(pkgJson, 'scripts');
   writeFileSync(join(output, 'package.json'), JSON.stringify(pkgJson, null, 2) + '\n', 'utf8');
 

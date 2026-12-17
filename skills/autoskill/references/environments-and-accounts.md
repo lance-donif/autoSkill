@@ -47,8 +47,7 @@ autoskill run shop --environment sim --account acc-sim --headless --async
 
 ## 4. 复杂管理后台：多页签 Iframe、固定列遮挡与异常诊断
 
-- **多标签嵌套 Iframe**：后台点击菜单在主工作区切换内部 iframe 页签时，`browser frame` 仅枚举当前激活页签的可见 iframe（visible-first）；
-  可用 `browser frame <定位>`（返回上级 `browser frame --parent` / 主文档 `browser frame --top`）或直接操作快照深层 `@eN` 自动生成 `frame_enter`/`frame_exit`。切 frame/shadow/tab 后必须重跑 `snapshot`。
+- **Iframe**：`browser frame` 进入可见 iframe 并刷新快照，`browser context parent`/`top` 返回上级/主文档；多级用 `browser frame <定位>`。
 - **固定列遮挡（`occluded:true` / `target_occluded`）**：左右固定列盖住横向滚动底层单元格时，快照标注 `occluded:true`；应定位可见固定列上的操作按钮，或先 `scrollintoview` / 滚动表格容器解除遮挡。
 - **登录后弹窗与 `browser diag`**：`--as-login` 登录落地后顺手关掉一次性引导/公告弹窗，回放会自动复现 `postEnterActions` 兜底关闭；
   若遇空白页、空白 iframe、报错或文件流下载，调 `browser diag --recent 20`（DSH `["diag","--recent","20"]`）核查最近 HTTP 4xx/5xx、0 字节文档、非 HTML 响应、失败请求及各 frame `readyState`。**严禁写外部 Playwright 脚本，严禁截图做常规验态**。

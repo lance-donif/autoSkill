@@ -34,6 +34,6 @@
 
 - 浏览器：`AUTOSKILL_CHROMIUM` > Chrome/Edge > 内置；headless `1920x1080`，headed 最大化。
 - `tab new|list|switch|close`；`_blank` 新标签自动聚焦。
-- `browser frame` 仅列激活页可见 iframe；`frame`/`shadow` 穿 2 层（≥3 层 `browser frame <定位>`），Shadow 仅 `open`；切换重跑 `snapshot`。
+- `browser frame` 进入 iframe；`browser context parent`/`top` 返回上级/主文档；`frame`/`shadow` 穿2层，Shadow `open`；切换重跑 `snapshot`。
 - `record undo` 不回滚 DOM/`context`；禁 `record stop --design` 与 `sleep`/`wait <ms>`；取消删除先 `dismiss` 再 `accept`。
 - `table_sum_equals` 分页需单页或 `pagination.mode:"require_single_page"`。

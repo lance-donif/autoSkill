@@ -8,18 +8,26 @@
   "exports": {
     ".": "./plugin/index.mjs",
     "./client": "./plugin/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
   "files": [
     "plugin",
     "skills",
+    "locale",
+    "icon.svg",
     "cordis.patch.yml",
     "README.md"
   ],
   "dsh": {
     "bundle": {
-      "patch": "./cordis.patch.yml"
+      "patch": "./cordis.patch.yml",
+      "platforms": [
+        "win32",
+        "linux"
+      ]
     },
     "client": {
       "platform": "web",
@@ -34,7 +42,8 @@
     }
   },
   "engines": {
-    "node": ">=24"
+    "node": ">=24",
+    "dsh": "^0.2.2-rc.1 || ^0.3.0-alpha.1"
   },
   "scripts": {
     "check": "node scripts/check-rules.mjs",

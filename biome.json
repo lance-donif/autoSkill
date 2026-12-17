@@ -12,6 +12,7 @@
       "skills/autoskill/examples/shop-demo/server.mjs",
       "skills/autoskill/examples/shop-demo/captcha-png.mjs",
       "plugin/**",
+      "!plugin/vendor",
       "scripts/**/*.mjs",
       "tests/**/*.mjs"
     ]

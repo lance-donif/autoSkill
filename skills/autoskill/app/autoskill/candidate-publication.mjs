@@ -920,9 +920,23 @@ export async function bindRun(run, {
   const plan = planMod ?? await import('./plan.mjs');
   const receipts = [];
   const folders = new Set();
-  for (const [designId, c, folder] of designBindings(run, planCase, { runner, sourceChecks, root })) {
-    receipts.push(plan.bindExecution(designId, run.project_id, c, run.id, { folder, candidateId, sync: false }));
-    folders.add(folder);
+  const bindings = designBindings(run, planCase, { runner, sourceChecks, root });
+  if (typeof plan.bindExecutionBatch === 'function' && bindings.length > 0) {
+    const groups = new Map();
+    for (const [designId, c, folder] of bindings) {
+      if (!groups.has(folder)) groups.set(folder, []);
+      groups.get(folder).push({ planCase: designId, candidateCase: c, runId: run.id });
+      folders.add(folder);
+    }
+    for (const [folder, group] of groups) {
+      const bound = plan.bindExecutionBatch(group, run.project_id, { folder, candidateId, sync: false });
+      for (const item of Array.isArray(bound) ? bound : [bound]) receipts.push(item);
+    }
+  } else {
+    for (const [designId, c, folder] of bindings) {
+      receipts.push(plan.bindExecution(designId, run.project_id, c, run.id, { folder, candidateId, sync: false }));
+      folders.add(folder);
+    }
   }
   if (sync) for (const folder of folders) plan.sync({ quiet: true, folder, runId: run.id });
   return receipts;
@@ -1065,9 +1079,13 @@ async function prepareCandidateRuns({
 async function syncQueuedPlanFolders(prepared, syncFolders, candidateId, planCase, runnerMod, planMod, root, sourceChecks = null) {
   if (!prepared.length || !syncFolders.size) return;
   const plan = planMod ?? await import('./plan.mjs');
+  let boundCount = 0;
   for (const run of prepared) {
-    await bindRun(run, { candidateId, planCase, sync: false, runner: runnerMod, planMod: plan, sourceChecks, root });
+    const receipts = await bindRun(run, { candidateId, planCase, sync: false, runner: runnerMod, planMod: plan, sourceChecks, root });
+    boundCount += Array.isArray(receipts) ? receipts.length : 1;
   }
+  // Syncing hundreds of design rows walks the whole report model; defer large batches to post-run sync.
+  if (boundCount > 50) return;
   for (const [folder, lastRunId] of syncFolders.entries()) {
     plan.sync({ quiet: true, folder, runId: lastRunId });
   }
