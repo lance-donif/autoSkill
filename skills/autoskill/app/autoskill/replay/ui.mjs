@@ -794,8 +794,8 @@ async function tryKbPreferredFrameLocator(driver, step, kbContext) {
     if (!fm || typeof fm !== 'object') continue;
     const pattern = String(fm.frame_url_pattern || '').trim();
     const selector = String(fm.frame_selector || '').trim();
-    const routeMatch = !fm.route || route.includes(String(fm.route)) || (stepFrameUrl && stepFrameUrl.includes(String(fm.route)));
-    const patternMatch = !pattern || (stepFrameUrl && stepFrameUrl.includes(pattern)) || stepLocText.includes(pattern);
+    const routeMatch = !fm.route || route.includes(String(fm.route)) || stepFrameUrl?.includes(String(fm.route));
+    const patternMatch = !pattern || stepFrameUrl?.includes(pattern) || stepLocText.includes(pattern);
     if (!routeMatch || !patternMatch) continue;
     const candidates = [];
     if (selector) candidates.push({ by: 'css', value: selector });

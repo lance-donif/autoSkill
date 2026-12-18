@@ -486,7 +486,7 @@ describe('External-site resilience: Layui overlays, multi-iframe shells, HTTP->H
     const navPage = await browser.newPage();
     try {
       await navPage.goto(toBrowserLoopbackUrl(`${baseUrl}/diag-click`), { waitUntil: 'load' });
-      const nav = navigationCommands(navPage, () => {}, () => false, { timeoutSeconds: 12 });
+      const nav = navigationCommands(navPage, () => undefined, () => false, { timeoutSeconds: 12 });
       const snap = await nav.exec(['snapshot']);
       assert.ok(snap.data.snapshot.includes('修改密码'));
       await nav.release();

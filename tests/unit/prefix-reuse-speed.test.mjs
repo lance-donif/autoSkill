@@ -128,12 +128,12 @@ describe('replay/ui.mjs: async post-enter modal dismissal, WAN locator_healed gu
     let checks = 0;
     let clicked = 0;
     const driver = {
-      count: async () => {
+      count: () => {
         checks += 1;
         return checks >= 3 ? 1 : 0;
       },
       read: async () => true,
-      act: async (_loc, op) => {
+      act: (_loc, op) => {
         if (op === 'click') clicked += 1;
       },
     };
@@ -150,7 +150,7 @@ describe('replay/ui.mjs: async post-enter modal dismissal, WAN locator_healed gu
   it('does not emit false locator_healed when candidates[0] also matches after WAN latency', async () => {
     let primaryCalls = 0;
     const driver = {
-      count: async (loc) => {
+      count: (loc) => {
         if (loc.by === 'testid') {
           primaryCalls += 1;
           // Fail on initial call, then become ready by the time fallback re-check runs.
@@ -179,22 +179,22 @@ describe('replay/ui.mjs: async post-enter modal dismissal, WAN locator_healed gu
     let dismissClicks = 0;
     const driver = {
       url: async () => 'https://admin.example.test/admin/index',
-      goto: async () => {},
-      screenshot: async () => {},
-      count: async (loc) => {
+      goto: () => undefined,
+      screenshot: () => undefined,
+      count: (loc) => {
         if (loc.value === '.mock-modal-shade') return overlayVisible ? 1 : 0;
         if (loc.value === '.mock-modal-ok' || loc.value === '确定') return overlayVisible ? 1 : 0;
         return 1;
       },
       visibleCount: async () => 1,
-      read: async (loc, what) => {
+      read: (loc, what) => {
         if (what === 'visible') {
           if (loc.value === '.mock-modal-shade') return overlayVisible;
           return true;
         }
         return '商品管理';
       },
-      act: async (loc, op) => {
+      act: (loc, op) => {
         if (op !== 'click') return;
         if (loc.value === '.mock-modal-ok' || loc.value === '确定') {
           dismissClicks += 1;
@@ -258,7 +258,7 @@ describe('replay/ui.mjs: async post-enter modal dismissal, WAN locator_healed gu
       url: async () => 'https://admin.example.test/admin/index',
       count: async (loc) => (loc.value === 'iframe[src*="/admin/goods"]' ? 1 : 0),
       read: async () => true,
-      enterFrame: async (loc) => { enteredLocator = loc; },
+      enterFrame: (loc) => { enteredLocator = loc; },
     };
     const applied = [];
     await ui.perform(
