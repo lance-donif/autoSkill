@@ -181,8 +181,12 @@ export class HostAdapter {
       const pending = [];
       do {
         const page = await this.request(`/api/host/deliveries?host=dsh&limit=50&offset=${offset}`);
-        pending.push(...page.items);
-        offset = page.has_more ? page.next_offset : null;
+        if (Array.isArray(page?.items)) pending.push(...page.items);
+        const nextOffset = page?.next_offset;
+        offset =
+          page?.has_more && typeof nextOffset === 'number' && Number.isFinite(nextOffset) && nextOffset > offset
+            ? nextOffset
+            : null;
       } while (offset !== null && !this.stopped);
       for (const delivery of pending) {
         if (this.stopped) break;

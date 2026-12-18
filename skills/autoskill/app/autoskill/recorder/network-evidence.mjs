@@ -194,7 +194,7 @@ function combinedEntries(har, evidence) {
       }
       const content = selectedEntry.response?.content ?? {};
       const original = entry.response?.content ?? {};
-      if (!content.text && original.text) {
+      if (!content.text && !content.omitted_binary && !content.sha256 && original.text) {
         if (!selectedEntry.response) selectedEntry.response = {};
         selectedEntry.response.content = structuredClone(original);
         selectedEntry._body_source = 'har';

@@ -83,7 +83,6 @@ const MULTI_ARG_TARGETED_BROWSER_OPS = new Set(['select', 'upload']);
 export const COVERAGE_GET_ROUTES = Object.freeze({
   'inventory.next': '/inventory/next',
   'coverage.status': '/coverage/matrix',
-  'coverage.gaps': '/coverage/gaps',
 });
 
 export const COVERAGE_POST_ROUTES = Object.freeze({
@@ -91,6 +90,7 @@ export const COVERAGE_POST_ROUTES = Object.freeze({
   'design.generate': '/design/generate',
   'design.review': '/design/review',
   'design.append': '/design/append',
+  'coverage.gaps': '/coverage/gaps',
   'regression.prepare': '/regression/prepare',
 });
 
@@ -396,7 +396,7 @@ export function taskRoute(operation, payload, identity, requestId) {
       method: 'POST',
       path: '/api/execution-requests',
       body: {
-        scope: JSON.stringify(['dsh', identity.host_session_id]),
+        scope: workflowReceiptScope(identity),
         idempotency_key: requestId,
         request: {
           ...request,

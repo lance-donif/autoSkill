@@ -24,6 +24,7 @@ import {
 } from '../browser-config.mjs';
 import * as browserTemp from '../browser-temp.mjs';
 import { sleepMs } from '../core/async.mjs';
+import { READ_FORM_CONTROL_VALUE_FN } from '../core/target-semantics.mjs';
 import * as sessions from '../sessions.mjs';
 import {
   LOCATOR,
@@ -1106,6 +1107,7 @@ export class PlaywrightDriver {
   }
 
   async read(locator, what, arg = null) {
+    this.lastReadTruncated = false;
     if (
       what === 'text'
       && !locator.context?.length
@@ -1114,8 +1116,8 @@ export class PlaywrightDriver {
     ) {
       const chunks = [];
       let totalChars = 0;
+      let truncated = false;
       for (const frame of this.page.frames()) {
-        if (totalChars >= MAX_AGGREGATED_TEXT_CHARS) break;
         try {
           // biome-ignore lint/performance/useDomNodeTextContent: rendered text required
           const text = await frame.evaluate(() => document.body?.innerText ?? document.documentElement?.textContent ?? '');
@@ -1123,14 +1125,26 @@ export class PlaywrightDriver {
           if (str && str.trim()) {
             const separatorLen = chunks.length > 0 ? 1 : 0;
             const remaining = MAX_AGGREGATED_TEXT_CHARS - totalChars - separatorLen;
-            if (remaining <= 0) break;
-            const piece = str.length > remaining ? str.slice(0, remaining) : str;
-            chunks.push(piece);
-            totalChars += separatorLen + piece.length;
+            if (remaining <= 0) {
+              truncated = true;
+              break;
+            }
+            if (str.length > remaining) {
+              truncated = true;
+              chunks.push(str.slice(0, remaining));
+              totalChars += separatorLen + remaining;
+              break;
+            }
+            chunks.push(str);
+            totalChars += separatorLen + str.length;
           }
         } catch {
           // Ignore detached or cross-origin child frames when reading aggregate text.
         }
+      }
+      this.lastReadTruncated = truncated;
+      if (truncated) {
+        console.warn(`[playwright-driver] read(text) truncated at ${MAX_AGGREGATED_TEXT_CHARS} chars`);
       }
       if (chunks.length) return chunks.join('\n');
     }
@@ -1141,14 +1155,7 @@ export class PlaywrightDriver {
       if (what === 'enabled') return await node.isEnabled();
       if (what === 'value') return await node.inputValue();
       if (what === 'attribute') return await node.getAttribute(arg);
-      // biome-ignore lint/performance/useDomNodeTextContent: rendered text required
-      return await node.evaluate((el) => {
-        const text = el.innerText ?? el.textContent ?? '';
-        if (!text && /^(INPUT|TEXTAREA|SELECT)$/i.test(el.tagName || '')) {
-          return el.value ?? '';
-        }
-        return text;
-      });
+      return await node.evaluate(READ_FORM_CONTROL_VALUE_FN);
     } finally {
       await node.dispose();
     }

@@ -1025,8 +1025,7 @@ async function dispatchRecording(args) {
         }
       }
       const curRec = session.current(false);
-      const hasPlanContext = Boolean(curRec?.plan_case_id || curRec?.planned_case || args.plan || curRec?.plan_at_start || curRec?.mode === 'explore');
-      if (curRec && !curRec.as_login && !curRec.explore && hasPlanContext && Array.isArray(curRec.steps) && curRec.steps.some((s) => s?.assertion)) {
+      if (curRec && !curRec.as_login && !curRec.explore && Array.isArray(curRec.steps) && curRec.steps.some((s) => s?.assertion)) {
         try {
           assertFormalRecordingStop({
             rec: curRec,

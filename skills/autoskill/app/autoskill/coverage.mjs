@@ -13,101 +13,10 @@ import {
   evaluateCoverageEngine,
   evaluateDesignCoverageGate,
 } from './coverage/index.mjs';
-
-const FEATURE_KIND_ALIASES = Object.freeze({
-  input: 'input',
-  输入: 'input',
-  enum: 'enum',
-  枚举: 'enum',
-  下拉: 'enum',
-  单选: 'enum',
-  toggle: 'toggle',
-  开关: 'toggle',
-  勾选: 'toggle',
-  action: 'action',
-  操作: 'action',
-  提交: 'action',
-  按钮: 'action',
-  flow: 'flow',
-  流程: 'flow',
-  display: 'display',
-  展示: 'display',
-  api: 'api',
-  接口: 'api',
-  permission: 'permission',
-  权限: 'permission',
-  interaction: 'action',
-  交互: 'action',
-  ui: 'action',
-  link: 'action',
-  form: 'input',
-  表单: 'input',
-  select: 'enum',
-  checkbox: 'toggle',
-  navigation: 'flow',
-  导航: 'flow',
-});
-
-const SCENARIO_TYPE_ALIASES = Object.freeze({
-  正常: '正常',
-  正向: '正常',
-  normal: '正常',
-  positive: '正常',
-  happy: '正常',
-  happy_path: '正常',
-  'happy-path': '正常',
-  main: '正常',
-  main_flow: '正常',
-  正例: '正常',
-  主流程: '正常',
-  valid: '正常',
-  accept: '正常',
-  无效: '无效',
-  负例: '无效',
-  负向: '无效',
-  reject: '无效',
-  invalid: '无效',
-  negative: '无效',
-  边界: '边界',
-  边界值: '边界',
-  boundary: '边界',
-  选项: '选项',
-  枚举: '选项',
-  option: '选项',
-  enum: '选项',
-  开启: '开启',
-  选中: '开启',
-  启用: '开启',
-  on: '开启',
-  enable: '开启',
-  关闭: '关闭',
-  取消: '关闭',
-  禁用: '关闭',
-  off: '关闭',
-  disable: '关闭',
-  成功: '成功',
-  success: '成功',
-  失败: '失败',
-  错误: '失败',
-  fail: '失败',
-  error: '失败',
-  异常: '异常',
-  中断: '异常',
-  exception: '异常',
-  无权限: '无权限',
-  越权: '无权限',
-  未登录: '无权限',
-  unauthorized: '无权限',
-  forbidden: '无权限',
-  equivalence: '正常',
-  valid_equivalence: '正常',
-  等价类: '正常',
-  有效等价类: '正常',
-  invalid_equivalence: '无效',
-  无效等价类: '无效',
-  edge: '边界',
-  edge_case: '边界',
-});
+import {
+  FEATURE_KIND_MAP as FEATURE_KIND_ALIASES,
+  SCENARIO_TYPE_MAP as SCENARIO_TYPE_ALIASES,
+} from './coverage/obligations.mjs';
 
 const NOISE_CONTROL_NAME = /^(×|✕|x|关闭|close)$/i;
 const CANONICAL_SCENARIO_TYPES = Object.freeze([...new Set(Object.values(SCENARIO_TYPE_ALIASES))]);
@@ -146,14 +55,20 @@ export function normalizeFeatureKind(raw) {
   const key = String(raw).trim().toLowerCase();
   const mapped = FEATURE_KIND_ALIASES[key] || FEATURE_KIND_ALIASES[String(raw).trim()];
   if (!mapped) {
-    throw new Error(`不支持的功能点类型 kind="${raw}"；可选：input/enum/toggle/action/flow/display/api/permission（或对应中文）`);
+    throw new Error(`不支持的功能点类型 kind="${raw}"；可选：input/enum/toggle/link/action/flow/display/api/permission（或对应中文）`);
   }
   return mapped;
 }
 
-export function normalizeScenarioType(raw) {
+export function normalizeScenarioType(raw, fallbackMethod = '', expectOutcome = '') {
   const clean = String(raw ?? '').trim();
-  if (!clean) return '正常';
+  if (!clean) {
+    const method = String(fallbackMethod ?? '').trim().toLowerCase();
+    if (method === 'boundary' || method === 'bva') return '边界';
+    const outcome = String(expectOutcome ?? '').trim().toLowerCase();
+    if (outcome === 'reject') return '无效';
+    return '正常';
+  }
   const mapped = SCENARIO_TYPE_ALIASES[clean.toLowerCase()] || SCENARIO_TYPE_ALIASES[clean];
   if (!mapped) {
     throw new Error(`不支持的场景类型 type="${clean}"；可选：${CANONICAL_SCENARIO_TYPES.join('/')}`);
@@ -205,7 +120,7 @@ function validateFeatureScenarios(feat, fid, fname, scenarioMap) {
     const rawType = sc.type ?? sc.kind;
     const normalizedSc = {
       id: sid,
-      type: normalizeScenarioType(rawType),
+      type: normalizeScenarioType(rawType, sc.method, sc.expect_outcome),
       raw_type: String(rawType ?? '').trim(),
       name: String(sc.name).trim(),
       option: sc.option !== undefined && sc.option !== null ? String(sc.option).trim() : '',
@@ -392,7 +307,7 @@ export function requiredScenarios(feature) {
   const kind = normalizeFeatureKind(feature.kind);
   const scenarios = (Array.isArray(feature.scenarios) ? feature.scenarios : []).map((sc) => ({
     ...sc,
-    type: normalizeScenarioType(sc.type ?? sc.kind),
+    type: normalizeScenarioType(sc.type ?? sc.kind, sc.method, sc.expect_outcome),
     name: String(sc.name || ''),
     option: sc.option !== undefined && sc.option !== null ? String(sc.option).trim() : '',
   }));
@@ -409,6 +324,7 @@ export function requiredScenarios(feature) {
   if (kind === 'enum') return requiredEnumScenarios(feature, scenarios);
   if (kind === 'toggle') return missingToggleScenarios(feature, scenarios);
   const byKind = {
+    link: ['成功'],
     action: ['成功', '失败'],
     flow: ['正常', '异常'],
     display: ['正常'],
@@ -782,13 +698,13 @@ export function evaluate(
       scenarios_covered: stats.coveredScenariosCount,
       controls_observed: controlEval.observed_count,
       controls_attributed: controlEval.attributed_count,
-      out_of_scope: outOfScope.length,
+      out_of_scope: resolvedOutOfScope.length,
     },
     uncovered_features: stats.uncoveredFeatures,
     uncovered_scenarios: stats.uncoveredScenarios,
     unattributed_controls: controlEval.unattributed,
     granularity_warnings: granularityWarnings,
-    out_of_scope: outOfScope,
+    out_of_scope: resolvedOutOfScope,
     fail_impacted_scenarios: failImpactedScenarios,
     matrix: stats.matrix,
     traceability_matrix: engine.matrix,

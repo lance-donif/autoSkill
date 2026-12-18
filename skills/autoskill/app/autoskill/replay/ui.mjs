@@ -479,7 +479,12 @@ export async function evaluate(driver, step, locator) {
   }
   const actual = await driver.read(locator, op === 'value' ? 'value' : 'text');
   if (op === 'contains') return [String(actual).includes(String(expected)), actual];
-  if (op === 'not_contains') return [!String(actual).includes(String(expected)), actual];
+  if (op === 'not_contains') {
+    if (driver.lastReadTruncated && !String(actual).includes(String(expected))) {
+      return [false, '读取文本超过 64,000 字符上限被截断，无法可靠验证 not_contains'];
+    }
+    return [!String(actual).includes(String(expected)), actual];
+  }
   return [_same(expected, actual), actual];
 }
 

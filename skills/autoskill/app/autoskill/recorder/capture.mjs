@@ -29,8 +29,17 @@ export function reapChildren() {
 
 function writeJsonAtomic(file, value) {
   const temp = `${file}.tmp`;
-  writeFileSync(temp, JSON.stringify(value), 'utf-8');
-  renameSync(temp, file);
+  try {
+    writeFileSync(temp, JSON.stringify(value), 'utf-8');
+    renameSync(temp, file);
+  } catch (err) {
+    try {
+      rmSync(temp, { force: true });
+    } catch {
+      // Best-effort cleanup of temp file.
+    }
+    throw err;
+  }
 }
 
 function unavailable(folder, error) {
@@ -220,6 +229,7 @@ export class Observer {
     this.responseExtras = new Map();
     this.entries = [];
     this.bodies = new Map();
+    this.totalBodyBytes = 0;
     this.eventsPath = join(this.folder, 'events.jsonl');
     this.ready = false;
     this.ws = null;
@@ -361,11 +371,26 @@ export class Observer {
   _data(entry, encoded, { buffered = false } = {}) {
     if (encoded && entry._body_source !== 'getResponseBody') {
       const decoded = Buffer.from(encoded, 'base64');
-      const existing = this.bodies.get(entry);
-      if (buffered) {
-        this.bodies.set(entry, existing ? Buffer.concat([decoded, existing]) : decoded);
+      let record = this.bodies.get(entry);
+      if (!record) {
+        record = { chunks: [], bytes: 0, truncated: false };
+        this.bodies.set(entry, record);
+      }
+      const remainingResource = MAX_RESOURCE_BUFFER_SIZE - record.bytes;
+      const remainingTotal = MAX_TOTAL_BUFFER_SIZE - this.totalBodyBytes;
+      const allowed = Math.max(0, Math.min(remainingResource, remainingTotal));
+      if (allowed > 0) {
+        const slice = decoded.length > allowed ? decoded.subarray(0, allowed) : decoded;
+        if (buffered) {
+          record.chunks.unshift(slice);
+        } else {
+          record.chunks.push(slice);
+        }
+        record.bytes += slice.length;
+        this.totalBodyBytes += slice.length;
+        if (decoded.length > allowed) record.truncated = true;
       } else {
-        this.bodies.set(entry, existing ? Buffer.concat([existing, decoded]) : decoded);
+        record.truncated = true;
       }
       entry._body_source = 'streamResourceContent';
     }
@@ -428,11 +453,12 @@ export class Observer {
       if (details.frames.length > MAX_WEBSOCKET_FRAMES) {
         details.frames.splice(0, details.frames.length - MAX_WEBSOCKET_FRAMES);
         details.frames_truncated = true;
+        entry._body_complete = false;
       }
     } else if (method === 'Network.webSocketClosed') {
       details.closed = structuredClone(params);
       entry._loading_state = 'closed';
-      entry._body_complete = true;
+      entry._body_complete = !details.frames_truncated;
     } else if (method === 'Network.webSocketFrameError') {
       if (!details.errors) details.errors = [];
       details.errors.push(structuredClone(params));
@@ -475,7 +501,14 @@ export class Observer {
       const body = result.base64Encoded
         ? Buffer.from(result.body, 'base64')
         : Buffer.from(result.body ?? '', 'utf-8');
-      this.bodies.set(entry, body);
+      const prev = this.bodies.get(entry);
+      if (prev) this.totalBodyBytes = Math.max(0, this.totalBodyBytes - prev.bytes);
+      const remainingTotal = Math.max(0, MAX_TOTAL_BUFFER_SIZE - this.totalBodyBytes);
+      const allowed = Math.min(MAX_RESOURCE_BUFFER_SIZE, remainingTotal);
+      const truncated = body.length > allowed;
+      const stored = truncated ? body.subarray(0, allowed) : body;
+      this.bodies.set(entry, { chunks: [stored], bytes: stored.length, truncated, originalSize: body.length });
+      this.totalBodyBytes += stored.length;
       entry._body_source = 'getResponseBody';
     }
   }
@@ -512,15 +545,18 @@ export class Observer {
 
   finish(error = '') {
     for (const entry of this.entries) {
-      const body = this.bodies.get(entry);
-      if (body !== undefined) {
+      const record = this.bodies.get(entry);
+      if (record !== undefined) {
+        const body = record.chunks.length === 1 ? record.chunks[0] : Buffer.concat(record.chunks);
         if (!entry.response.content) entry.response.content = {};
         const content = entry.response.content;
         const mime = (content.mimeType ?? '').toLowerCase();
         const textual = !mime || mime.startsWith('text/') || ['json', 'xml', 'javascript'].some((p) => mime.includes(p));
+        let truncated = Boolean(record.truncated);
+        const totalSize = record.originalSize ?? body.length;
         const omitBinary = () => {
           content.omitted_binary = true;
-          content.size = body.length;
+          content.size = totalSize;
           content.mimeType = content.mimeType ?? '';
           content.sha256 = createHash('sha256').update(body).digest('hex');
         };
@@ -533,10 +569,11 @@ export class Observer {
             decoded = null;
           }
           if (decoded !== null) {
-            if (body.length > MAX_RESPONSE_BODY_BYTES) {
+            if (body.length > MAX_RESPONSE_BODY_BYTES || truncated) {
               content.text = new TextDecoder('utf-8', { fatal: false }).decode(body.subarray(0, MAX_RESPONSE_BODY_BYTES));
               content.truncated = true;
-              content.original_size = body.length;
+              content.original_size = totalSize;
+              truncated = true;
             } else {
               content.text = decoded;
             }
@@ -546,8 +583,12 @@ export class Observer {
         } else {
           omitBinary();
         }
-        content.size = body.length;
-        entry._body_complete = entry._loading_state === 'finished';
+        content.size = totalSize;
+        if (truncated) {
+          content.truncated = true;
+          content.original_size = totalSize;
+        }
+        entry._body_complete = entry._loading_state === 'finished' && !truncated;
       }
     }
     const [selectedEntries, scope] = traffic.selected(this.entries);

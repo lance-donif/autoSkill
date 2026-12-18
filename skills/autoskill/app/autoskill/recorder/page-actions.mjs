@@ -6,10 +6,8 @@ import {
   isManagedLoopbackBlocked,
   toBrowserLoopbackUrl,
 } from '../browser-config.mjs';
+import { AT_REF_RE, BARE_REF_RE, READ_FORM_CONTROL_VALUE_FN } from '../core/target-semantics.mjs';
 import { dragBetween } from '../replay/drag.mjs';
-
-const BARE_REF_RE = /^(?:f\d+)?e\d+$/i;
-const AT_REF_RE = /^@(?:f\d+)?e\d+$/i;
 export const MAX_RAW_OUTPUT_CHARS = 16_000;
 
 export function capStringResult(key, value, maxChars = MAX_RAW_OUTPUT_CHARS) {
@@ -394,8 +392,8 @@ export async function perform(state, { args, stdinText }) {
       visible: 'isVisible', enabled: 'isEnabled', checked: 'isChecked', editable: 'isEditable' }[a];
     if (method) {
       let value = await node[method]();
-      if (a === 'text' && !value) {
-        value = await node.evaluate((el) => (/^(INPUT|TEXTAREA|SELECT)$/i.test(el.tagName || '') ? (el.value ?? '') : '')).catch(() => '');
+      if (a === 'text') {
+        value = await node.evaluate(READ_FORM_CONTROL_VALUE_FN, value).catch(() => value);
       }
       return (a === 'text' || a === 'html') ? capStringResult(a, value) : { [a]: value };
     }

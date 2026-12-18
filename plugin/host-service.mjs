@@ -49,6 +49,7 @@ const PROJECT_SCOPED_OPERATIONS = new Set([
   'plan.write',
   'plan.append',
   'report.build',
+  'knowledge.upsert',
   ...COVERAGE_OPERATIONS,
 ]);
 
@@ -853,7 +854,7 @@ export class HostService {
       return envelope('binding.put', requestId, identity, bind.response);
     }
     const execPath = queryPath('/api/execution-requests', {
-      scope: JSON.stringify(['dsh', id]),
+      scope: workflowReceiptScope(identity),
       idempotency_key: requestId,
     });
     const execData = await this.request(execPath, reqOpts).catch(() => null);
@@ -929,7 +930,7 @@ export class HostService {
       if (saved.operation === 'run.start') {
         const data = await this.request(
           queryPath('/api/execution-requests', {
-            scope: JSON.stringify(['dsh', identity.host_session_id]),
+            scope: workflowReceiptScope(identity),
             idempotency_key: saved.request_id,
           }),
           reqOpts,

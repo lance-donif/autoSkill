@@ -1,12 +1,14 @@
 // Derive mandatory test obligations from inventory, scope, design, and requirements.
 // Accepts plain JS data objects so it has zero circular dependency on inventory/ or design/.
 
-const FEATURE_KIND_MAP = Object.freeze({
+export const FEATURE_KIND_MAP = Object.freeze({
   input: 'input',
   number: 'input',
   spinbutton: 'input',
   textbox: 'input',
   searchbox: 'input',
+  form: 'input',
+  表单: 'input',
   heading: 'display',
   img: 'display',
   paragraph: 'display',
@@ -25,10 +27,15 @@ const FEATURE_KIND_MAP = Object.freeze({
   勾选: 'toggle',
   action: 'action',
   button: 'action',
+  interaction: 'action',
+  交互: 'action',
+  ui: 'action',
   操作: 'action',
   提交: 'action',
   按钮: 'action',
   flow: 'flow',
+  navigation: 'flow',
+  导航: 'flow',
   流程: 'flow',
   display: 'display',
   展示: 'display',
@@ -38,7 +45,7 @@ const FEATURE_KIND_MAP = Object.freeze({
   权限: 'permission',
 });
 
-const SCENARIO_TYPE_MAP = Object.freeze({
+export const SCENARIO_TYPE_MAP = Object.freeze({
   正常: '正常',
   正向: '正常',
   normal: '正常',
@@ -58,10 +65,16 @@ const SCENARIO_TYPE_MAP = Object.freeze({
   invalid: '无效',
   negative: '无效',
   reject: '无效',
+  valid_equivalence: '正常',
+  有效等价类: '正常',
+  invalid_equivalence: '无效',
+  无效等价类: '无效',
   边界: '边界',
   边界值: '边界',
   boundary: '边界',
   bva: '边界',
+  edge: '边界',
+  edge_case: '边界',
   选项: '选项',
   枚举: '选项',
   option: '选项',

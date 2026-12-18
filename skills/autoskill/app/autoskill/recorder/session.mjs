@@ -9,6 +9,7 @@ import { recordTurn, turnCommand } from './turn.mjs';
 import * as candidatePublication from '../candidate-publication.mjs';
 import { extractSteps, missingFunctionalFields, technicalSteps } from '../case-document.mjs';
 import { sleepMs } from '../core/async.mjs';
+import { AT_REF_RE, normalizeBareRefToken } from '../core/target-semantics.mjs';
 import * as dataRefs from '../data-refs.mjs';
 import { shortSha256 } from '../files.mjs';
 import * as database from '../database.mjs';
@@ -743,12 +744,13 @@ async function looseTextTarget(rec, token, callOpts) {
   return await describeSpec({ locator: { by: 'xpath', value }, only: true }, rec, callOpts);
 }
 
+export function normalizeRefToken(rec, token) {
+  return normalizeBareRefToken(rec?.refs, token);
+}
+
 export async function resolveTarget(rec, token, rich = false, { browserSession = null, useAsync = false, preferTop = false, currentUrl = '' } = {}) {
-  const rawTrimmed = String(token || '').trim();
-  if (/^(?:f\d+)?e\d+$/i.test(rawTrimmed) && Object.hasOwn(rec?.refs ?? {}, rawTrimmed)) {
-    token = `@${rawTrimmed}`;
-  }
-  if (/^@(?:f\d+)?e\d+$/i.test(String(token || '').trim())) {
+  token = normalizeRefToken(rec, token);
+  if (AT_REF_RE.test(String(token || '').trim())) {
     const liveUrl = currentUrl || activeTabUrl(rec) || '';
     if (browserSession && browserDraft.hasDraft(browserSession)) {
       browserDraft.validateActionRef(browserSession, token, { currentUrl: liveUrl });
@@ -1812,28 +1814,30 @@ async function scopedRead(rec, command, rest) {
 
 async function targetedStep(rec, command, rest, argv) {
   if (!rest.length) throw new RecordError(`${command} 需要目标，例如 @e3`);
+  const target = normalizeRefToken(rec, rest[0]);
   if (rec.used_login && !rec.as_login && rec.steps.length === 0 && (command === 'click' || command === 'dblclick') && !rec.context?.length) {
-    await settlePostLoginModals(rest[0]);
+    await settlePostLoginModals(target);
   }
-  const found = await resolveTarget(rec, rest[0], true);
+  const found = await resolveTarget(rec, target, true);
   const what = `${found.role || found.tag}「${found.name ?? ''}」`;
   if ((command === 'fill' || command === 'type') && !found.editable) {
-    throw new RecordError(`${rest[0]} 是 ${what}，不能输入文字；编号可能来自旧的 snapshot，请用最近一次返回的 snapshot 重新确认`);
+    throw new RecordError(`${target} 是 ${what}，不能输入文字；编号可能来自旧的 snapshot，请用最近一次返回的 snapshot 重新确认`);
   }
   if (command === 'select' && found.tag !== 'select') {
-    throw new RecordError(`${rest[0]} 是 ${what}，不是下拉框；自定义下拉请用 click 打开后再 click 选项`);
+    throw new RecordError(`${target} 是 ${what}，不是下拉框；自定义下拉请用 click 打开后再 click 选项`);
   }
   if ((command === 'check' || command === 'uncheck') && !found.checkable) {
-    throw new RecordError(`${rest[0]} 是 ${what}，不是复选框或单选框；请用最近一次返回的 snapshot 重新确认`);
+    throw new RecordError(`${target} 是 ${what}，不是复选框或单选框；请用最近一次返回的 snapshot 重新确认`);
   }
   const step = { action: command, locators: found.locators };
   if (rec.context?.length) step.context = structuredClone(rec.context);
   let send = [...argv];
+  if (target !== rest[0] && send.length > 1) send[1] = target;
   if (command === 'fill' || command === 'type' || command === 'select') {
     if (rest.length < 2) throw new RecordError(`${command} 需要内容`);
     const [typed, recordedVal] = secretValue(rec, plainSecretRef(rest[1]), false);
     step.value = recordedVal;
-    send = [command, rest[0], typed];
+    send = [command, target, typed];
   }
   const locator = found.locators[0];
   if (rec.approved_entry && (command === 'click' || command === 'dblclick')) {
@@ -1848,14 +1852,14 @@ async function targetedStep(rec, command, rest, argv) {
   }
   let earlyChange;
   const captureMeta = {};
-  if (rec.context?.length || richTarget(rest[0]) || locator.unique) {
+  if (rec.context?.length || richTarget(target) || locator.unique) {
     earlyChange = await scopedAct(rec, command, locator, send.length > 2 ? send[2] : null, { captureMeta });
   } else {
     try {
       earlyChange = await dispatch(rec, send, { captureMeta });
     } catch (error) {
       if (!(error instanceof agent.AgentError) || !error.message.toLowerCase().includes('outside the viewport')) throw error;
-      agent.call(sessionName(), ['scrollintoview', rest[0]], { check: false });
+      agent.call(sessionName(), ['scrollintoview', target], { check: false });
       earlyChange = await dispatch(rec, send, { captureMeta });
     }
   }

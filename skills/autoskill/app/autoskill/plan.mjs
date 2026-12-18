@@ -1068,7 +1068,15 @@ function writeInternal(projectId, file, {
     },
   );
   if (strictStructure && !normalizedDesign.legacy && !coverageReport.passed) {
+    const designBlockers = Array.isArray(coverageReport.gates?.design?.blockers)
+      ? coverageReport.gates.design.blockers
+        .map((b) => (typeof b === 'string' ? b : b?.message || b?.code || ''))
+        .filter(Boolean)
+      : [];
     const lines = ['设计覆盖不完整，已拒绝写入：', ...(coverageReport.warnings || [])];
+    for (const blocker of designBlockers) {
+      if (!lines.includes(blocker)) lines.push(blocker);
+    }
     if (coverageReport.uncovered_scenarios?.length) {
       lines.push(`缺口：${coverageReport.uncovered_scenarios.join('、')}`);
     }
@@ -1115,7 +1123,7 @@ function writeInternal(projectId, file, {
     });
     rememberProjectPlanFolder(projectId, folder, root, { visitedRoutes: effectiveVisitedRoutes });
     if (!isAppend) resetExploratoryDrafts(projectId, info, root);
-    duplicate.coverage = coverageReport;
+    duplicate.coverage = compactCoverageForResponse(coverageReport);
     duplicate.dag_plan = dagPlan;
     duplicate.report_track = reportTrack;
     if (effectiveVisitedRoutes.length) duplicate.visited_routes = effectiveVisitedRoutes;

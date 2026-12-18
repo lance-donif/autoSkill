@@ -299,6 +299,31 @@ function sanitizeNode(value, strLimit, preserveKeys, preservedLimit, depth = 0, 
         return cleaned === undefined ? null : cleaned;
       });
     }
+    if (value instanceof Date) {
+      return Number.isNaN(value.getTime()) ? null : value.toISOString();
+    }
+    if (value instanceof Error) {
+      return {
+        name: truncateText(String(value.name ?? 'Error'), strLimit),
+        message: truncateText(String(value.message ?? ''), strLimit),
+      };
+    }
+    if (value instanceof URL || value instanceof RegExp) {
+      return truncateText(value.toString(), strLimit);
+    }
+    if (value instanceof Set) {
+      return Array.from(value, (item) => {
+        const cleaned = sanitizeNode(item, strLimit, preserveKeys, preservedLimit, depth + 1, ancestors);
+        return cleaned === undefined ? null : cleaned;
+      });
+    }
+    if (value instanceof Map) {
+      return Array.from(value.entries(), ([k, v]) => {
+        const ck = sanitizeNode(k, strLimit, preserveKeys, preservedLimit, depth + 1, ancestors);
+        const cv = sanitizeNode(v, strLimit, preserveKeys, preservedLimit, depth + 1, ancestors);
+        return [ck === undefined ? null : ck, cv === undefined ? null : cv];
+      });
+    }
     if (!isPlainObject(value)) return undefined;
     const out = {};
     for (const [key, raw] of Object.entries(value)) {
@@ -443,7 +468,8 @@ export function fitJsonObject(obj, maxChars = 1800, options = {}) {
     : (Array.isArray(options.preserveKeys) ? new Set(options.preserveKeys) : null);
   const preservedLimit = Math.max(strLimit, limit - 160);
   let clean = sanitizeNode(obj, strLimit, preserveKeys, preservedLimit);
-  let serialized = JSON.stringify(clean);
+  if (clean === undefined) return 'null';
+  let serialized = JSON.stringify(clean) ?? 'null';
   if (serialized.length <= limit) return serialized;
 
   collapsePriorityArrays(clean);

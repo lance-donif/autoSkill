@@ -27,7 +27,6 @@ function isFeatureCovered(feat) {
     feat.verified === true
     || feat.tested === true
     || PASS_STATUSES.has(status)
-    || BLOCKED_STATUSES.has(status)
     || feat.out_of_scope === true
   );
 }

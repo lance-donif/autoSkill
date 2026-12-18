@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chrome, headed } from '../browser-config.mjs';
@@ -29,6 +29,20 @@ function readControl(file) {
   } catch { return {}; }
 }
 
+function writeOwnerFile(file, data) {
+  const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
+  if (process.platform !== 'win32') {
+    try { chmodSync(tmp, 0o600); } catch { /* ignore */ }
+  }
+  renameSync(tmp, file);
+}
+
+const SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4));
+function sleepSync(ms) {
+  Atomics.wait(SLEEP_ARRAY, 0, 0, ms);
+}
+
 
 let cachedUnixSocketOk = null;
 function canUseUnixSocket() {
@@ -44,16 +58,6 @@ function canUseUnixSocket() {
   return cachedUnixSocketOk;
 }
 
-function allocateLoopbackTcpEndpoint() {
-  const res = spawnSync(process.execPath, [
-    '-e',
-    "const net=require('node:net');const s=net.createServer();s.listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>process.stdout.write(String(p)));});",
-  ], { encoding: 'utf8', timeout: 3000, windowsHide: true });
-  const port = Number.parseInt(String(res.stdout || '').trim(), 10);
-  if (!Number.isInteger(port) || port <= 0) throw new AgentError('无法分配本地回环 TCP 端口用于录制器通信');
-  return `tcp://127.0.0.1:${port}`;
-}
-
 export function controllerPid(session) {
   try {
     const pid = Number.parseInt(readFileSync(join(browserControl(), `${session}.pid`), 'ascii').trim(), 10);
@@ -65,10 +69,12 @@ function connection(session, args, { launch, stdinText, timeout = 60 }) {
   if (!session || /[\\/\0]/.test(session)) throw new AgentError('无效的浏览器会话');
   const folder = browserControl();
   mkdirSync(folder, { recursive: true, mode: 0o700 });
-  const endpoint = withNamedLock('browser-controller', session, () => {
+  const target = withNamedLock('browser-controller', session, () => {
     const file = join(folder, session + '.owner.json');
     const owner = readControl(file);
-    if (owner.endpoint && runtimeIdentity.owns(controllerPid(session), owner)) return owner.endpoint;
+    if (owner.endpoint && runtimeIdentity.owns(controllerPid(session), owner)) {
+      return { endpoint: owner.endpoint, authToken: owner.token || null };
+    }
     if (!launch) {
       if (owner.endpoint && runtimeIdentity.isLocal(owner)) {
         throw new AgentError('浏览器进程已退出（若在独立命令间调用且未运行 autoskill dashboard，浏览器会在命令结束时被系统清理；请在同一命令中串联 record/browser 操作，或先启动 autoskill dashboard）');
@@ -77,20 +83,50 @@ function connection(session, args, { launch, stdinText, timeout = 60 }) {
     }
     const key = 'autoskill-' + randomUUID();
     const useTcp = process.platform !== 'win32' && (process.env.AUTOSKILL_IPC_MODE === 'tcp' || !canUseUnixSocket());
+    const authToken = useTcp ? randomBytes(32).toString('hex') : null;
     const address = process.platform === 'win32'
       ? '\\\\.\\pipe\\' + key
       : useTcp
-        ? allocateLoopbackTcpEndpoint()
+        ? 'tcp://127.0.0.1:0'
         : join('/tmp', key + '.sock');
+    const env = useTcp ? { ...childEnv(), AUTOSKILL_IPC_TOKEN: authToken } : childEnv();
     const child = spawn(process.execPath, [fileURLToPath(new URL('./controller.mjs', import.meta.url)), session, address], {
-      detached: true, windowsHide: true, stdio: 'ignore', env: childEnv(),
+      detached: true, windowsHide: true, stdio: 'ignore', env,
     });
     child.unref();
     writeFileSync(join(folder, session + '.pid'), String(child.pid));
-    store.write(file, { ...runtimeIdentity.current(child.pid), endpoint: address });
-    return address;
+    writeOwnerFile(file, {
+      ...runtimeIdentity.current(child.pid),
+      endpoint: address,
+      ...(authToken ? { token: authToken } : {}),
+    });
+    if (useTcp) {
+      const waitUntil = Date.now() + Math.min(timeout * 1000, 10000);
+      while (Date.now() < waitUntil) {
+        const updated = readControl(file);
+        if (typeof updated.endpoint === 'string' && /^tcp:\/\/127\.0\.0\.1:[1-9]\d*$/.test(updated.endpoint)) {
+          return { endpoint: updated.endpoint, authToken: updated.token || authToken };
+        }
+        if (child.exitCode !== null) {
+          throw new AgentError(`录制器启动失败（exit=${child.exitCode}）`);
+        }
+        sleepSync(20);
+      }
+      throw new AgentError('录制器 TCP IPC 启动超时');
+    }
+    return { endpoint: address, authToken: null };
   });
-  return { endpoint, request: { launch, args, stdinText, deadline: Date.now() + timeout * 1000 } };
+  return {
+    endpoint: target.endpoint,
+    ...(target.authToken ? { authToken: target.authToken } : {}),
+    request: {
+      launch,
+      args,
+      stdinText,
+      deadline: Date.now() + timeout * 1000,
+      ...(target.authToken ? { authToken: target.authToken } : {}),
+    },
+  };
 }
 
 function fail(error, args, options) {
@@ -106,6 +142,9 @@ export function call(session, args, options = {}) {
       input, encoding: 'utf8', timeout: (options.timeout ?? 60) * 1000, windowsHide: true, maxBuffer: 32 * 1024 * 1024,
     });
     if (result.error) throw result.error;
+    if (result.status !== 0) {
+      throw new AgentError(result.stderr?.trim() || `录制器通信进程异常退出（status=${result.status}）`);
+    }
     const reply = JSON.parse(result.stdout);
     if (reply.error) throw new AgentError(reply.error);
     return reply.data;

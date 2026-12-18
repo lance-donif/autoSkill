@@ -20,6 +20,7 @@ import { FileResponse, HttpException } from './http.mjs';
 const CATEGORIES = ['knowledge', 'testcases', 'reports'];
 const TEXT_SUFFIXES = new Set(['.md', '.txt', '.json', '.csv', '.yaml', '.yml']);
 const FILE_ID = /^[a-f0-9]{64}$/;
+const MAX_SHARE_UPLOAD_BYTES = 50 * 1024 * 1024;
 const KNOWLEDGE_TITLES = {
   'index.md': '知识总览',
   'glossary.md': '名词词典',
@@ -593,12 +594,23 @@ export function register(app) {
   app.post('/api/shares/import', { body: { required: true } }, ({ body }) => importSpec(body));
 
   app.post('/api/shares/upload', async (request) => {
+    const rawLength = Number.parseInt(request.headers.get('content-length') || '', 10);
+    if (Number.isFinite(rawLength) && rawLength > MAX_SHARE_UPLOAD_BYTES) {
+      throw new HttpException(413, '上传文件过大（上限 50MB）');
+    }
     const folder = join(paths.localPath(), 'share-imports');
     mkdirSync(folder, { recursive: true });
     const file = join(folder, `upload-${randomUUID().replaceAll('-', '')}.zip`);
     try {
       const chunks = [];
+      let totalBytes = 0;
       for await (const chunk of request.stream()) {
+        totalBytes += chunk.length;
+        if (totalBytes > MAX_SHARE_UPLOAD_BYTES) {
+          chunks.length = 0;
+          request._req?.pause?.();
+          throw new HttpException(413, '上传文件过大（上限 50MB）');
+        }
         chunks.push(chunk);
       }
       writeFileSync(file, Buffer.concat(chunks));

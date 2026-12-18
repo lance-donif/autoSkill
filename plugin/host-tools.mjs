@@ -627,8 +627,9 @@ function slimCoverageResult(value, budget, args = null) {
         : [],
     };
   }
-  if (Array.isArray(data.high_value_missing_gaps) && data.high_value_missing_gaps.length) {
-    summary.high_value_missing_gaps = data.high_value_missing_gaps.slice(0, 12).map((g) => ({
+  const highValueMissingGaps = data.high_value_missing_gaps ?? data.qa_depth_audit?.high_value_missing_gaps;
+  if (Array.isArray(highValueMissingGaps) && highValueMissingGaps.length) {
+    summary.high_value_missing_gaps = highValueMissingGaps.slice(0, 12).map((g) => ({
       priority: g.priority,
       route_pattern: g.route_pattern,
       dimension: g.dimension,

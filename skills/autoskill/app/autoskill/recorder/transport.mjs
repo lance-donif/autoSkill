@@ -6,11 +6,14 @@ import { readFileSync } from 'node:fs';
 
 export const DIALOG_BLOCKED = '请先处理浏览器对话框';
 
-export async function exchange({ endpoint, request }, signal) {
+export async function exchange({ endpoint, request, authToken }, signal) {
+  const isTcp = typeof endpoint === 'string' && endpoint.startsWith('tcp://');
+  const token = authToken || request?.authToken || null;
+  const payload = isTcp && token ? { ...request, authToken: token } : request;
   for (;;) {
     signal?.throwIfAborted();
     let connectOpts = { path: endpoint, signal };
-    if (typeof endpoint === 'string' && endpoint.startsWith('tcp://')) {
+    if (isTcp) {
       const parsed = new URL(endpoint);
       connectOpts = { host: parsed.hostname, port: Number(parsed.port), signal };
     }
@@ -18,7 +21,7 @@ export async function exchange({ endpoint, request }, signal) {
     try {
       let data = '';
       socket.setEncoding('utf8');
-      socket.once('connect', () => socket.write(JSON.stringify(request) + '\n'));
+      socket.once('connect', () => socket.write(JSON.stringify(payload) + '\n'));
       for await (const chunk of socket) data += chunk;
       return JSON.parse(data);
     } catch (error) {

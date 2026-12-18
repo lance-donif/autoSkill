@@ -12,6 +12,7 @@ import * as candidatePublication from '../candidate-publication.mjs';
 import * as caseEditingMod from '../case-editing.mjs';
 import * as caseSubmission from '../case-submission.mjs';
 import * as caseDocument from '../case-document.mjs';
+import { isNestedRef } from '../core/target-semantics.mjs';
 import * as contextServiceMod from '../context-service.mjs';
 import { CRUD_LABELS, CRUD_OPS, crudCoverage, evaluatePlaybookCoverage, synthesizePlaybooks, untestedControls } from '../control-playbooks.mjs';
 import * as pageScope from '../page-scope.mjs';
@@ -508,7 +509,18 @@ function makeRequestGuardMiddleware(dashboard, port) {
       return new JSONResponse({ detail: '仅允许本机访问' }, { status_code: 403 });
     }
     const trimmedPath = reqPath.replace(/\/+$/, '');
-    if (role === 'center' && (trimmedPath === '/api/bridge' || trimmedPath === '/api/browser/raw')
+    const isCenterLocalOnly = (
+      trimmedPath === '/api/bridge'
+      || trimmedPath === '/api/browser/raw'
+      || trimmedPath === '/api/shares/import'
+      || trimmedPath === '/api/shares/upload'
+      || trimmedPath === '/api/secrets'
+      || trimmedPath.startsWith('/api/secrets/')
+      || trimmedPath === '/api/settings'
+      || trimmedPath === '/api/diagnostics'
+      || trimmedPath.startsWith('/api/diagnostics/')
+    );
+    if (role === 'center' && isCenterLocalOnly
         && (!LOCAL_HOSTS.has(reqHost) || !request.client || !LOCAL_HOSTS.has(request.client.host))) {
       return new JSONResponse({ detail: '代为执行功能仅允许本机调用' }, { status_code: 403 });
     }
@@ -1990,7 +2002,7 @@ async function prepareInteractiveAction(browserSession, args, draft, draftMeta) 
     }
     found = await resolveTarget(recCtx, args[1], true, { browserSession, useAsync: true, preferTop: true });
     // A ref read out of a nested iframe is ours, not Playwright's: it cannot be handed over as it is.
-    const nestedRef = String(args[1]).startsWith('@') && Object.hasOwn(draft.refs?.[String(args[1]).slice(1)] ?? {}, 'locators');
+    const nestedRef = isNestedRef(draft.refs, args[1]);
     if (nestedRef || !String(args[1]).startsWith('@')) {
       const depth = found?.context?.length ?? 0;
       const refused = () => new Error('这个元素在 iframe 里：先 ["snapshot"]，再用快照里它的 @编号 操作');
@@ -2039,7 +2051,7 @@ async function prepareInteractiveAction(browserSession, args, draft, draftMeta) 
     });
     const dragExecToken = (rawTok, resolved) => {
       const s = String(rawTok || '').trim();
-      const nested = s.startsWith('@') && Object.hasOwn(draft.refs?.[s.slice(1)] ?? {}, 'locators');
+      const nested = isNestedRef(draft.refs, s);
       if (s.startsWith('@') && !nested) return toAgentSelector(s);
       if (/^(?:css|text|testid|xpath|label|placeholder|id|role)=/i.test(s)) return toAgentSelector(s);
       return locatorCss(resolved?.locators) || hitCss(resolved) || toAgentSelector(s);

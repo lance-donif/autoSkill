@@ -299,14 +299,38 @@ async function waitBrowserProcessExit(proc, budgetMs = 250) {
   ]);
 }
 
+function safeSerializeBody(value) {
+  if (typeof value === 'string') return value;
+  try {
+    const json = JSON.stringify(value);
+    if (typeof json === 'string') return json;
+  } catch {
+    // Fall back to String conversion for circular/BigInt/throwing objects.
+  }
+  try {
+    return String(value);
+  } catch {
+    return '[unserializable]';
+  }
+}
+
 async function closeDriverBounded(driver, timeoutMs = 2500) {
   if (!driver) return;
   const wasPooled = Boolean(driver.isPooledBrowser);
+  const pooledSlot = wasPooled ? (driver._pooledSlot ?? null) : null;
   const proc = !wasPooled && typeof driver.browser?.process === 'function' ? driver.browser.process() : null;
   let timer = null;
+  let closeSettled = false;
+  let closeFailed = false;
   try {
+    const closePromise = Promise.resolve()
+      .then(() => driver.close())
+      .then(
+        () => { closeSettled = true; },
+        () => { closeSettled = true; closeFailed = true; },
+      );
     await Promise.race([
-      driver.close().catch(() => { /* ignore */ }),
+      closePromise,
       new Promise((resolveFn) => {
         timer = setTimeout(resolveFn, timeoutMs);
         timer.unref?.();
@@ -314,6 +338,16 @@ async function closeDriverBounded(driver, timeoutMs = 2500) {
     ]);
   } finally {
     if (timer) clearTimeout(timer);
+    if (pooledSlot && (!closeSettled || closeFailed)) {
+      pooledSlot.busy = false;
+      pooledSlot.lastUsed = Date.now();
+      if (Array.isArray(pooledSlot.handles)) {
+        for (const h of pooledSlot.handles) {
+          try { h.unref?.(); } catch { /* ignore handle errors */ }
+        }
+      }
+      if (driver._pooledSlot === pooledSlot) driver._pooledSlot = null;
+    }
   }
   if (!wasPooled) await waitBrowserProcessExit(proc);
 }
@@ -1240,7 +1274,7 @@ export class Session {
     let storedOutcome;
     const rawBody = outcome?.response?.body;
     if (outcome?.response && rawBody != null) {
-      const serialized = typeof rawBody === 'string' ? rawBody : JSON.stringify(rawBody);
+      const serialized = safeSerializeBody(rawBody);
       if (typeof serialized === 'string' && serialized.length > 4096) {
         const { body: _body, ...respMeta } = outcome.response;
         const { response: _response, ...outcomeRest } = outcome;
@@ -1270,9 +1304,9 @@ export class Session {
       const status = outcome.response?.status;
       const respUrl = String(outcome.response?.url || '');
       const respLoc = String(outcome.response?.headers?.location || outcome.response?.headers?.Location || '');
-      const respBody = typeof outcome.response?.body === 'string'
-        ? outcome.response.body.slice(0, 8192)
-        : (outcome.response?.body ? JSON.stringify(outcome.response.body).slice(0, 8192) : '');
+      const respBody = outcome.response?.body != null
+        ? safeSerializeBody(outcome.response.body).slice(0, 8192)
+        : '';
       const softExpired = ((status === 301 || status === 302 || status === 303 || status === 307) && /login|signin|auth/i.test(respLoc))
         || (status === 200 && (/[/#](login|signin)(\?|$|#)/i.test(respUrl) || /"(session_expired|token_expired|not_logged_in|unauthorized)"/i.test(respBody)));
       if (managedSession && outcome.category === 'assertion_failed' && ((status === 401 || status === 403) || softExpired)
@@ -3073,14 +3107,21 @@ export async function execute(runId, forceLogin = false, {
   database.init();
   const taskReports = taskReportsMod ?? await import('./task-reports.mjs').catch(() => null);
   const forRunFn = taskReports?.forRun ?? taskReports?.for_run;
+  const envMaxAttempts = Number(process.env.AUTOSKILL_MAX_EXECUTE_ATTEMPTS);
+  const maxAttempts = Number.isFinite(envMaxAttempts) && envMaxAttempts > 0
+    ? Math.floor(envMaxAttempts)
+    : 3000;
   let result = null;
-  while (true) {
+  for (let attemptCount = 0; attemptCount < maxAttempts; attemptCount += 1) {
     result = await withRunExecutionGuard(runId, () => executeGuarded(runId, forceLogin, claimToken, {
       loadTestingMod, planMod, taskStateMod,
     }));
     if (result !== null) break;
     await recoverRuns({ taskReportsMod, planMod });
     await sleepMs(60);
+  }
+  if (result === null) {
+    throw new Error(`运行 ${runId} 等待执行超时：超过最大重试次数 (${maxAttempts})`);
   }
   result = { ...result, test_report: buildExecutionReport(result, runId, forRunFn) };
   if (!result.deleted) {

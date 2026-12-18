@@ -1,5 +1,6 @@
 // Own one Playwright context across CLI invocations. Only the local recorder knows this pipe.
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, } from 'node:fs';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -403,7 +404,34 @@ function resetIdle() {
   if (!stopping) idle = setTimeout(stop, 30 * 60 * 1000);
 }
 
+function verifyAuthToken(provided, expected) {
+  if (!expected) return true;
+  if (typeof provided !== 'string' || !provided) return false;
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+function writeOwnerFile(file, data) {
+  const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
+  if (process.platform !== 'win32') {
+    try { chmodSync(tmp, 0o600); } catch { /* ignore */ }
+  }
+  renameSync(tmp, file);
+}
+
+function readOwnerFile(file) {
+  try {
+    const val = JSON.parse(readFileSync(file, 'utf-8'));
+    return val && typeof val === 'object' && !Array.isArray(val) ? val : {};
+  } catch { return {}; }
+}
+
 if (session && endpoint) {
+  const isTcpEndpoint = endpoint.startsWith('tcp://');
+  const ipcToken = isTcpEndpoint ? (process.env.AUTOSKILL_IPC_TOKEN || randomBytes(32).toString('hex')) : '';
   server = createServer((socket) => {
     socket.on('error', () => socket.destroy());
     socket.setEncoding('utf8');
@@ -417,6 +445,13 @@ if (session && endpoint) {
         clearTimeout(idle);
         try {
           const request = JSON.parse(buffer);
+          if (isTcpEndpoint && !verifyAuthToken(request?.authToken, ipcToken)) {
+            socket.end(JSON.stringify({ error: '未经授权的录制器 IPC 请求' }));
+            return;
+          }
+          if (request && typeof request === 'object' && 'authToken' in request) {
+            delete request.authToken;
+          }
           socket.end(JSON.stringify({ data: await execute(request) ?? {} }));
         } catch (error) {
           if (!state.context) await stop();
@@ -425,12 +460,26 @@ if (session && endpoint) {
       }).catch(() => socket.destroy());
     });
   });
-  const isTcpEndpoint = endpoint.startsWith('tcp://');
+  server.on('error', () => {
+    stop().finally(() => process.exit(1));
+  });
+  const parsedTcp = isTcpEndpoint ? new URL(endpoint) : null;
+  const tcpHost = parsedTcp?.hostname || '127.0.0.1';
+  const tcpPort = parsedTcp ? Number(parsedTcp.port) : 0;
   const listenArgs = isTcpEndpoint
-    ? (() => { const u = new URL(endpoint); return [Number(u.port), u.hostname]; })()
+    ? [Number.isInteger(tcpPort) && tcpPort >= 0 ? tcpPort : 0, tcpHost]
     : [endpoint];
   server.listen(...listenArgs, () => {
-    if (process.platform !== 'win32' && !isTcpEndpoint) chmodSync(endpoint, 0o600);
+    if (isTcpEndpoint) {
+      const addr = server.address();
+      if (addr && typeof addr === 'object' && addr.port) {
+        const boundEndpoint = `tcp://${tcpHost}:${addr.port}`;
+        const ownerFile = key + '.owner.json';
+        writeOwnerFile(ownerFile, { ...readOwnerFile(ownerFile), endpoint: boundEndpoint, token: ipcToken });
+      }
+    } else if (process.platform !== 'win32') {
+      chmodSync(endpoint, 0o600);
+    }
     resetIdle();
   });
   process.once('SIGTERM', stop);

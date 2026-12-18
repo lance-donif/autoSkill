@@ -340,9 +340,7 @@ function computeProjectCoverage(projectId, { session = 'default', hostSessionId 
     completion_gate: evaluation.gates?.completion ?? null,
     unknown_constraints: evaluation.obligations?.unknownConstraints ?? [],
     qa_depth_audit: qaDepthAudit,
-    ...(qaDepthAudit?.high_value_missing_gaps !== undefined
-      ? {}
-      : { high_value_missing_gaps: [] }),
+    high_value_missing_gaps: qaDepthAudit?.high_value_missing_gaps ?? [],
   };
 }
 
@@ -919,9 +917,7 @@ export function paginateCoverageGaps(cov, { request = null, body = null, now = D
     metrics: cov.metrics,
     completion_gate: cov.completion_gate,
     qa_depth_audit: cov.qa_depth_audit ?? null,
-    ...(cov.qa_depth_audit?.high_value_missing_gaps !== undefined
-      ? {}
-      : { high_value_missing_gaps: cov.high_value_missing_gaps ?? [] }),
+    high_value_missing_gaps: cov.qa_depth_audit?.high_value_missing_gaps ?? cov.high_value_missing_gaps ?? [],
   };
 }
 
