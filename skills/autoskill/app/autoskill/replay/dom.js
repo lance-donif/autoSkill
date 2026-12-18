@@ -4,6 +4,7 @@
   // Lookup mirrors Playwright's getBy* locators closely enough that one recorded
   // step resolves to the same element in both engines.
   const norm = (s) => (s || '').replace(/\s+/g, ' ').trim();
+  const stripPua = (s) => norm(String(s || '').replace(/[\uE000-\uF8FF]/g, '').replace(/[\uDB80-\uDBFF][\uDC00-\uDFFF]/g, ''));
   const FIELD = /^(INPUT|TEXTAREA|SELECT)$/;
   const INPUT_ROLES = {
     button: 'button', submit: 'button', reset: 'button', image: 'button', checkbox: 'checkbox',
@@ -69,15 +70,15 @@
     return norm(Array.from(el.childNodes, part).join(''));
   }
   function accessibleName(el) {
-    const fromLabel = labelText(el);
+    const fromLabel = stripPua(labelText(el));
     if (fromLabel) return fromLabel;
     const tag = el.tagName;
-    if (tag === 'INPUT' && ['button', 'submit', 'reset'].includes((el.type || '').toLowerCase())) return norm(el.value);
-    if (tag === 'IMG') return norm(el.getAttribute('alt'));
-    if (FIELD.test(tag)) return norm(el.getAttribute('placeholder') || el.getAttribute('title'));
+    if (tag === 'INPUT' && ['button', 'submit', 'reset'].includes((el.type || '').toLowerCase())) return stripPua(el.value);
+    if (tag === 'IMG') return stripPua(el.getAttribute('alt'));
+    if (FIELD.test(tag)) return stripPua(el.getAttribute('placeholder') || el.getAttribute('title'));
     const content = ['button', 'link'].includes(role(el)) && el.querySelector('img')
-      ? contentWithImages(el) : norm(el.textContent);
-    return content || norm(el.getAttribute('title'));
+      ? stripPua(contentWithImages(el)) : stripPua(el.textContent);
+    return content || stripPua(el.getAttribute('title'));
   }
   function focusHint() {
     const el = root.activeElement;
@@ -149,7 +150,7 @@
         return all().filter((el) => own(el) && rendered(el) && !Array.from(el.children).some(own));
       }
       case 'role': {
-        const name = locator.name == null ? null : norm(locator.name);
+        const name = locator.name == null ? null : stripPua(locator.name);
         const matches = all().filter((el) => role(el) === locator.role && (locator.unique || exposed(el)) && (name === null || accessibleName(el) === name));
         if (!locator.unique) return matches;
         const anchors = locator.anchor ? find(locator.anchor) : matches;
@@ -163,7 +164,38 @@
 
   // ---- recorder side: element -> locator candidates, best first ----
   const cssEscape = (s) => (window.CSS && CSS.escape ? CSS.escape(s) : s.replace(/[^\w-]/g, '\\$&'));
-  const stableId = (id) => id && !/\d{4,}|[:.]|^(ember|react|radix|headlessui|mui|el-id)/i.test(id);
+  const stableId = (id) => id && !/\d{4,}|[:.]|^(ember|react|radix|headlessui|mui|el-id|layui-layer|el-dialog|el-drawer|el-message-box|ant-modal|ant-drawer|rc-dialog)/i.test(id);
+  const TRANSIENT_CLASS = /^(?:layui-show|layui-this|activate|active|is-active)$/i;
+  function frameStableSrc(el) {
+    const rawSrc = (el.getAttribute('src') || '').trim();
+    let frameUrl = '';
+    try {
+      const innerHref = el.contentWindow?.location?.href || '';
+      if (innerHref && !/^(about:|javascript:|data:|blob:)/i.test(innerHref)) frameUrl = innerHref;
+    } catch { /* cross-origin */ }
+    if (!frameUrl && rawSrc && !/^(about:|javascript:|data:|blob:)/i.test(rawSrc)) {
+      try {
+        const baseHref = (root.defaultView || window)?.location?.href || 'http://localhost/';
+        frameUrl = new URL(rawSrc, baseHref).href;
+      } catch {
+        frameUrl = rawSrc;
+      }
+    }
+    if (!rawSrc || /^(about:|javascript:|data:|blob:)/i.test(rawSrc)) return { rawSrc: '', stablePath: '', frameUrl };
+    let stablePath = '';
+    if (/^(https?:)?\/\//i.test(rawSrc)) {
+      try {
+        stablePath = new URL(rawSrc, 'http://localhost/').pathname || '';
+      } catch {
+        stablePath = rawSrc.split(/[?#]/)[0];
+      }
+    } else {
+      stablePath = rawSrc.split(/[?#]/)[0];
+    }
+    stablePath = stablePath.replace(/\/+$/, '');
+    if (!stablePath || stablePath === '/' || /\d{4,}/.test(stablePath)) stablePath = '';
+    return { rawSrc, stablePath, frameUrl };
+  }
   function cssPath(el) {
     const parts = [];
     for (let node = el; node && node.nodeType === 1 && node !== root.body; node = node.parentElement) {
@@ -172,7 +204,9 @@
       if (testid && node !== el) { parts.unshift('[data-testid="' + cssEscape(testid) + '"]'); break; }
       const localTag = node.localName || node.tagName.toLowerCase();
       let part = cssEscape(localTag);
-      const classes = Array.from(node.classList).filter((c) => /^[a-z][\w-]*$/i.test(c) && !/\d{3,}/.test(c)).slice(0, 2);
+      const classes = Array.from(node.classList)
+        .filter((c) => /^[a-z][\w-]*$/i.test(c) && !/\d{3,}/.test(c) && !TRANSIENT_CLASS.test(c))
+        .slice(0, 2);
       if (classes.length) part += '.' + classes.map(cssEscape).join('.');
       const same = node.parentNode ? Array.from(node.parentNode.children || []).filter((c) => (c.localName || c.tagName.toLowerCase()) === localTag) : [];
       if (same.length > 1) part += ':nth-of-type(' + (same.indexOf(node) + 1) + ')';
@@ -286,22 +320,9 @@
     }
     for (const test of tests) add('//' + node + '[' + test + ']');
     if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
-      const rawSrc = (el.getAttribute('src') || '').trim();
-      if (rawSrc && !/^(about:|javascript:|data:|blob:)/i.test(rawSrc)) {
-        let stablePath = '';
-        if (/^(https?:)?\/\//i.test(rawSrc)) {
-          try {
-            stablePath = new URL(rawSrc, 'http://localhost/').pathname || '';
-          } catch {
-            stablePath = rawSrc.split(/[?#]/)[0];
-          }
-        } else {
-          stablePath = rawSrc.split(/[?#]/)[0];
-        }
-        stablePath = stablePath.replace(/\/+$/, '');
-        if (stablePath && stablePath !== '/' && !/\d{4,}/.test(stablePath)) {
-          add('//' + node + '[contains(@src,' + xpathLiteral(stablePath) + ')]');
-        }
+      const { stablePath } = frameStableSrc(el);
+      if (stablePath) {
+        add('//' + node + '[contains(@src,' + xpathLiteral(stablePath) + ')]');
       }
       add('//' + node);
     }
@@ -406,6 +427,40 @@
   function describe(el) {
     const out = [];
     const push = (locator) => { const ok = locator && withIndex(locator, el); if (ok) out.push(ok); };
+    const isFrame = el.tagName === 'IFRAME' || el.tagName === 'FRAME';
+    let frameIdentifiedBySrc = false;
+    let frameUrl = '';
+    if (isFrame) {
+      const info = frameStableSrc(el);
+      frameUrl = info.frameUrl;
+      if (info.stablePath) {
+        const tag = el.localName || el.tagName.toLowerCase();
+        const escapedPath = info.stablePath.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+        const cssLoc = { by: 'css', value: `${tag}[src*="${escapedPath}"]`, ...(frameUrl ? { frame_url: frameUrl } : {}) };
+        const srcMatches = find(cssLoc);
+        if (srcMatches.length === 1 && srcMatches[0] === el) {
+          out.push(cssLoc);
+          frameIdentifiedBySrc = true;
+        } else {
+          push(cssLoc);
+        }
+        if (root.nodeType === 9) {
+          const xpathVal = `//${tag}[contains(@src,${xpathLiteral(info.stablePath)})]`;
+          let xpMatches = [];
+          try { xpMatches = find({ by: 'xpath', value: xpathVal }); } catch { xpMatches = []; }
+          if (xpMatches.length === 1 && xpMatches[0] === el) {
+            out.push({ by: 'xpath', value: xpathVal, ...(frameUrl ? { frame_url: frameUrl } : {}) });
+            frameIdentifiedBySrc = true;
+          } else {
+            const shown = xpMatches.filter(rendered);
+            if (shown.length === 1 && shown[0] === el) {
+              out.push({ by: 'xpath', value: xpathVal, visible: true, ...(frameUrl ? { frame_url: frameUrl } : {}) });
+              frameIdentifiedBySrc = true;
+            }
+          }
+        }
+      }
+    }
     const testid = el.getAttribute('data-testid');
     if (testid) push({ by: 'testid', value: testid });
     const r = role(el);
@@ -426,20 +481,23 @@
       if (placeholder) push({ by: 'placeholder', value: placeholder });
     }
     if (r && name && name.length <= 80) push({ by: 'role', role: r, name });
-    if (!FIELD.test(el.tagName) && !r) {
+    if (!FIELD.test(el.tagName) && !r && !isFrame) {
       const text = norm(el.textContent);
       if (text && text.length <= 60) push({ by: 'text', value: text });
     }
-    const css = cssPath(el);
-    if (css) push({ by: 'css', value: css });
-    const fallback = xpathCandidate(el);
-    if (fallback) out.push(fallback);
+    if (!frameIdentifiedBySrc) {
+      const css = cssPath(el);
+      if (css) push({ by: 'css', value: css, ...(isFrame && frameUrl ? { frame_url: frameUrl } : {}) });
+      const fallback = xpathCandidate(el);
+      if (fallback) out.push(isFrame && frameUrl ? { ...fallback, frame_url: frameUrl } : fallback);
+    }
     const type = (el.getAttribute('type') || '').toLowerCase();
     const auto = (el.getAttribute('autocomplete') || '').toLowerCase();
     const identity = businessLocator(el, r, name) || field;
     return {
       // Once identity is known, a global ordinal fallback could silently act on a different row.
       locators: identity ? [identity] : out, tag: el.tagName.toLowerCase(), role: r, name: name.slice(0, 80), type,
+      ...(isFrame && frameUrl ? { frame_url: frameUrl } : {}),
       editable: (el.tagName === 'INPUT' && !/^(button|submit|reset|checkbox|radio|file|image|hidden)$/.test(type)) || el.tagName === 'TEXTAREA' || el.isContentEditable,
       checkable: checkedState(el) !== null,
       secret: type === 'password' || /password|one-time-code|^cc-/.test(auto),
@@ -488,13 +546,13 @@
     const distance = (el) => { const b = el.getBoundingClientRect(); return Math.abs(b.x - ref.box.x) + Math.abs(b.y - ref.box.y); };
     return pool.slice().sort((a, b) => distance(a) - distance(b))[0];
   }
-  const LAYER = '[role="dialog"],[aria-modal="true"],dialog[open],.el-dialog,.el-drawer,.el-message-box,.ant-modal,.ant-drawer';
+  const LAYER = '[role="dialog"],[aria-modal="true"],dialog[open],.el-dialog,.el-drawer,.el-message-box,.ant-modal,.ant-drawer,.layui-layer:not(.layui-layer-msg):not(.layui-layer-tips)';
   // The topmost open modal layer: nothing behind it can be clicked.
   function layer() {
     const open = Array.from(root.querySelectorAll(LAYER)).filter((el) => rendered(el) && getComputedStyle(el).visibility !== 'hidden');
     if (!open.length) return null;
     const el = open.find((item) => item.contains(open.at(-1)));
-    const heading = el.querySelector('.el-dialog__title,.el-drawer__title,.el-message-box__title,.ant-modal-title,.ant-drawer-title,[role="heading"],h1,h2,h3,h4');
+    const heading = el.querySelector('.layui-layer-title,.el-dialog__title,.el-drawer__title,.el-message-box__title,.ant-modal-title,.ant-drawer-title,[role="heading"],h1,h2,h3,h4');
     const title = norm(heading?.textContent || el.getAttribute('aria-label') || '').slice(0, 40);
     return { el, title, selector: describe(el).locators.find((item) => item.by === 'css' || item.by === 'id' || item.by === 'testid') ?? null };
   }
@@ -635,5 +693,5 @@
     if (what === 'attribute') return el.getAttribute(arg);
     return el.innerText == null ? el.textContent || '' : el.innerText;
   }
-  return { find, target, read, describe, checkedState, focusHint, layer, cover, xpathLocators };
+  return { find, target, read, describe, checkedState, focusHint, layer, maskOwner, cover, xpathLocators };
 })

@@ -19,12 +19,14 @@ import { classifyActionSafety } from '../exploration/safety.mjs';
 import { recordExplorationTransition } from '../exploration/transition.mjs';
 import { withNamedLock } from '../locking.mjs';
 import { browserControl } from '../paths.mjs';
+import * as sessions from '../sessions.mjs';
 import { perform } from './page-actions.mjs';
 
 const [, , session, endpoint] = process.argv;
 const key = session ? join(browserControl(), session) : '';
 const DIAG_RING_LIMIT = 100;
-const state = { tabs: new Map(), diag: new WeakMap(), dialog: null, explorationTransitions: [], origin: null };
+const state = { tabs: new Map(), diag: new WeakMap(), dialog: null, explorationTransitions: [], origin: null, timeoutMs: 0 };
+state.getDiag = (opts) => getDiag(state, opts);
 
 function pushRing(list, item, limit = DIAG_RING_LIMIT) {
   list.push(item);
@@ -206,12 +208,69 @@ export function recordControllerTransition(controllerState, request, beforeUrl, 
   });
 }
 
-async function launch({ executablePath, stateFile, headed, ignoreHTTPSErrors, origin }) {
+export async function applyStorageStateToContext(context, stateInput, { targetUrl = '' } = {}) {
+  if (!context || !stateInput) return;
+  let parsed = null;
+  if (typeof stateInput === 'string') {
+    if (!existsSync(stateInput)) return;
+    parsed = JSON.parse(readFileSync(stateInput, 'utf8'));
+  } else if (typeof stateInput === 'object') {
+    parsed = stateInput;
+  }
+  if (!parsed || typeof parsed !== 'object') return;
+  const prepared = typeof targetUrl === 'string' && /^https?:\/\//i.test(targetUrl)
+    ? sessions.cloneStateForOrigin(parsed, targetUrl)
+    : parsed;
+  let sessionStorageMap = null;
+  let cleanState = prepared;
+  if (Object.hasOwn(prepared, '_session_storage')) {
+    sessionStorageMap = prepared._session_storage;
+    cleanState = Object.fromEntries(Object.entries(prepared).filter(([k]) => k !== '_session_storage'));
+  }
+  await context.setStorageState(isManagedLoopbackBlocked() ? toBrowserStorageState(cleanState) : cleanState);
+  const mappedSessionStorage = sessionStorageMap
+    ? (isManagedLoopbackBlocked()
+      ? toBrowserStorageState({ _session_storage: sessionStorageMap })._session_storage
+      : sessionStorageMap)
+    : null;
+  if (mappedSessionStorage && typeof mappedSessionStorage === 'object' && Object.keys(mappedSessionStorage).length) {
+    const payload = JSON.stringify(mappedSessionStorage);
+    await context.addInitScript(
+      `(() => {
+        const data = ${payload};
+        const items = data[window.location.origin];
+        if (!items) return;
+        for (const [k, v] of Object.entries(items)) {
+          if (window.sessionStorage.getItem(k) === null) window.sessionStorage.setItem(k, String(v));
+        }
+      })();`,
+    );
+  }
+}
+
+export function resolveActionTimeoutMs(request, stateTimeoutMs = 0, nowMs = Date.now()) {
+  const remaining = Math.max(1, Number(request?.deadline || nowMs) - nowMs - 200);
+  const explicitSeconds = Number(
+    request?.timeout_seconds
+      ?? request?.timeoutSeconds
+      ?? request?.launch?.timeout_seconds
+      ?? request?.launch?.timeoutSeconds
+      ?? 0,
+  );
+  const configuredMs = Number.isFinite(explicitSeconds) && explicitSeconds > 0
+    ? Math.round(explicitSeconds * 1000)
+    : (Number.isFinite(stateTimeoutMs) && stateTimeoutMs > 0 ? Math.round(stateTimeoutMs) : 0);
+  return configuredMs > 0 ? Math.min(remaining, configuredMs) : remaining;
+}
+
+async function launch({ executablePath, stateFile, headed, ignoreHTTPSErrors, origin, timeout_seconds, timeoutSeconds }) {
   if (!executablePath) throw new Error(missingChromeMessage());
   const env = { ...process.env };
   browserTemp.prepare(env, key);
   profile = mkdtempSync(join(tmpdir(), 'autoskill-pw-'));
   state.origin = origin || null;
+  const parsedTimeoutSec = Number(timeout_seconds ?? timeoutSeconds ?? 0);
+  state.timeoutMs = Number.isFinite(parsedTimeoutSec) && parsedTimeoutSec > 0 ? Math.round(parsedTimeoutSec * 1000) : 0;
   const context = await chromium.launchPersistentContext(profile, {
     executablePath, env, headless: !headed, ignoreHTTPSErrors,
     viewport: headed ? null : { width: 1920, height: 1080 },
@@ -246,12 +305,7 @@ async function launch({ executablePath, stateFile, headed, ignoreHTTPSErrors, or
     });
   }
   if (stateFile) {
-    if (isManagedLoopbackBlocked() && typeof stateFile === 'string' && existsSync(stateFile)) {
-      const parsedState = JSON.parse(readFileSync(stateFile, 'utf8'));
-      await context.setStorageState(toBrowserStorageState(parsedState));
-    } else {
-      await context.setStorageState(stateFile);
-    }
+    await applyStorageStateToContext(context, stateFile, { targetUrl: origin || '' });
   }
   function track(page) {
     state.page = page;
@@ -299,7 +353,7 @@ async function execute(request) {
   if (stopping || Date.now() >= request.deadline) throw new Error('浏览器命令已过期');
   if (!state.context) await launch(request.launch);
   const ms = Math.max(1, request.deadline - Date.now() - 200);
-  state.context.setDefaultTimeout(Math.min(ms, 10000));
+  state.context.setDefaultTimeout(resolveActionTimeoutMs(request, state.timeoutMs));
   state.context.setDefaultNavigationTimeout(ms);
   const beforeUrl = fromBrowserLoopbackUrl(state.page?.url() || '');
   const safetyDecision = evaluateExplorationGuard(request, state);

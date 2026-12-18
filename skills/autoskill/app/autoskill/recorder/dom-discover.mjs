@@ -113,15 +113,16 @@ function createDomConfig() {
       '[role="slider"]', '[role="option"]', '[aria-sort]', '[data-sort-field]',
       '[data-testid]', '[contenteditable="true"]',
     ].join(','),
-    DIALOG_SELECTOR: '[role="dialog"],[aria-modal="true"],dialog,.ant-modal,.ant-drawer,.el-dialog,.el-drawer,.el-message-box',
-    GLOBAL_NAV_SELECTOR: 'nav, aside, [role="navigation"], .ant-layout-sider, .el-aside, .global-sider',
-    PAGINATION_CONTAINER_SELECTOR: '.ant-pagination,.el-pagination,[role="pagination"],nav[aria-label*="分页"],nav[aria-label*="pagination" i],[role="navigation"][aria-label*="分页"],[role="navigation"][aria-label*="pagination" i]',
-    MENU_OR_TAB_CONTAINER_RE: /(?:^|\s)(?:el-menu|ant-menu|el-tabs__nav|ant-tabs-nav|nav-list|menu-list|tab-list|sidebar-menu|sider-menu)(?:\s|$)/i,
+    DIALOG_SELECTOR: '[role="dialog"],[aria-modal="true"],dialog,.ant-modal,.ant-drawer,.el-dialog,.el-drawer,.el-message-box,.layui-layer:not(.layui-layer-msg):not(.layui-layer-tips)',
+    GLOBAL_NAV_SELECTOR: 'nav, aside, [role="navigation"], .ant-layout-sider, .el-aside, .global-sider, .layui-side, .layui-header, .layui-nav',
+    PAGINATION_CONTAINER_SELECTOR: '.ant-pagination,.el-pagination,.layui-laypage,[role="pagination"],nav[aria-label*="分页"],nav[aria-label*="pagination" i],[role="navigation"][aria-label*="分页"],[role="navigation"][aria-label*="pagination" i]',
+    MENU_OR_TAB_CONTAINER_RE: /(?:^|\s)(?:el-menu|ant-menu|el-tabs__nav|ant-tabs-nav|layui-nav|layui-tab-title|nav-list|menu-list|tab-list|sidebar-menu|sider-menu)(?:\s|$)/i,
     EXACT_UI_ITEM_CLASSES: new Set([
       'el-menu-item', 'el-sub-menu__title', 'el-submenu__title', 'el-tabs__item',
       'el-dropdown-menu__item', 'el-segmented__item', 'el-radio-button',
       'ant-menu-item', 'ant-menu-submenu-title', 'ant-tabs-tab',
       'ant-dropdown-menu-item', 'ant-segmented-item',
+      'layui-nav-item',
     ]),
     CUSTOM_UI_ITEM_TOKEN_RE: /^(?:[a-z0-9]+-)?(?:menu-item|nav-item|tab-item|sidebar-item|sider-item)$/i,
     NON_CLICKABLE_TOKEN_RE: /(?:group|divider|title|header|icon|badge|extra|content|wrapper|container|panel|pane)(?:$|__|--|-)/i,
@@ -479,7 +480,7 @@ function domGetLabel(doc, win, el) {
 
 function domGetDialogHeading(doc, win, dlg) {
   if (!dlg) return '';
-  const heading = dlg.querySelector('.el-dialog__title,.el-drawer__title,.el-message-box__title,.ant-modal-title,.ant-drawer-title,[role="heading"],h1,h2,h3,h4');
+  const heading = dlg.querySelector('.layui-layer-title,.el-dialog__title,.el-drawer__title,.el-message-box__title,.ant-modal-title,.ant-drawer-title,[role="heading"],h1,h2,h3,h4');
   return (domNormText(heading?.textContent) || domNormText(dlg.getAttribute('aria-label')) || domGetLabel(doc, win, dlg)).slice(0, 60);
 }
 
@@ -549,7 +550,7 @@ function domIsMenuOrTabParent(env, parent, pointerChildCount, inheritedInNav) {
 }
 
 function domDetectActiveTab(env) {
-  const sel = '[role="tab"][aria-selected="true"], .ant-tabs-tab-active, .el-tabs__item.is-active, [role="tab"][data-state="active"]';
+  const sel = '[role="tab"][aria-selected="true"], .ant-tabs-tab-active, .el-tabs__item.is-active, .layui-tab-title .layui-this, [role="tab"][data-state="active"]';
   for (const tabEl of env.doc.querySelectorAll?.(sel) || []) {
     if (!domIsVisible(env.doc, env.win, tabEl) || domCheckInGlobalNav(env.cfg, tabEl, false)) continue;
     const lbl = domGetLabel(env.doc, env.win, tabEl);
@@ -875,6 +876,11 @@ function domCollectHoverContainers(env, state, container, inShadow, inheritedInN
 function domWalkChildFrames(env, state, container, inheritedInNav, frameDepth) {
   if (frameDepth >= 2) return;
   for (const frame of container.querySelectorAll('iframe, frame')) {
+    if (!frame.getClientRects || frame.getClientRects().length === 0) continue;
+    try {
+      const fStyle = env.win.getComputedStyle(frame);
+      if (fStyle.display === 'none' || fStyle.visibility === 'hidden') continue;
+    } catch { /* ignore */ }
     let childDoc = null;
     let childWin = null;
     try {

@@ -126,9 +126,23 @@ export function summary(projectId, options = {}, rootDir = workspace()) {
 function mirrorCookies(cloned, targetHost, isHttp) {
   const cookies = cloned.cookies;
   if (!Array.isArray(cookies)) return;
+  const targetLower = targetHost.toLowerCase();
+  const isSecurePrefixed = (name) => /^__(?:Secure|Host)-/i.test(String(name ?? ''));
+  if (isHttp) {
+    for (const cookie of cookies) {
+      if (!isRecord(cookie)) continue;
+      const host = String(cookie.domain ?? '').replace(/^\.+/, '').toLowerCase();
+      if (host === targetLower && cookie.secure && !isSecurePrefixed(cookie.name)) {
+        cookie.secure = false;
+        if (String(cookie.sameSite ?? '').toLowerCase() === 'none') {
+          cookie.sameSite = 'Lax';
+        }
+      }
+    }
+  }
   const existingNames = new Set(
     cookies
-      .filter((c) => isRecord(c) && String(c.domain ?? '').replace(/^\.+/, '').toLowerCase() === targetHost.toLowerCase())
+      .filter((c) => isRecord(c) && String(c.domain ?? '').replace(/^\.+/, '').toLowerCase() === targetLower)
       .map((c) => c.name),
   );
   for (const cookie of [...cookies]) {
@@ -139,7 +153,7 @@ function mirrorCookies(cloned, targetHost, isHttp) {
     Reflect.deleteProperty(mirrored, 'url');
     mirrored.domain = targetHost;
     mirrored.path = '/';
-    if (isHttp) {
+    if (isHttp && !isSecurePrefixed(name)) {
       mirrored.secure = false;
       if (String(mirrored.sameSite ?? '').toLowerCase() === 'none') {
         mirrored.sameSite = 'Lax';
