@@ -44,9 +44,10 @@ export const DOM_SNAPSHOT_FN = new Function(
     const hit = (root.elementFromPoint ? root.elementFromPoint(cx, cy) : null) || doc.elementFromPoint(cx, cy);
     if (!hit || hit === el || el.contains(hit) || hit.contains(el)) return null;
     const fixedHost = hit.closest ? hit.closest(FIXED_SEL) : null;
-    if (fixedHost) return describeHit(fixedHost);
+    if (fixedHost && !fixedHost.contains(el)) return describeHit(fixedHost);
     let cur = hit;
     while (cur && cur.nodeType === 1) {
+      if (cur.contains(el)) break;
       const pos = win.getComputedStyle(cur).position;
       if (pos === 'fixed' || pos === 'sticky') return describeHit(cur);
       cur = cur.parentElement;
@@ -286,8 +287,11 @@ export class AttachedPage {
     let occludedBy = null;
     let resolvedTwin = false;
     const isClickOp = op === 'click' || op === 'dblclick';
+    const targetFrame = isClickOp ? await node.ownerFrame().catch(() => null) : null;
     const beforeUrl = isClickOp ? (this.page?.url?.() || '') : '';
+    const beforeFrameUrl = isClickOp && targetFrame ? (targetFrame.url?.() || '') : '';
     const beforeFrames = isClickOp ? (this.page?.frames?.().length || 0) : 0;
+    let resolvedLocators = null;
     const countVisibleModals = async () => {
       try {
         return await this.page.evaluate(() => {
@@ -331,14 +335,28 @@ export class AttachedPage {
               : '';
             return (n.tagName || '').toLowerCase() + (n.id ? '#' + n.id : '') + cls;
           };
-          if (!fixedHost) return { occluded_by: desc(hit), has_twin: false };
+          if (!fixedHost || fixedHost.contains(el)) {
+            let cur = hit;
+            let overlay = null;
+            while (cur && cur.nodeType === 1) {
+              if (cur.contains(el)) break;
+              const pos = win.getComputedStyle(cur).position;
+              if (pos === 'fixed' || pos === 'sticky') { overlay = cur; break; }
+              cur = cur.parentElement;
+            }
+            return overlay ? { occluded_by: desc(overlay), has_twin: false } : null;
+          }
           const targetText = (el.textContent || '').replace(/\s+/g, ' ').trim();
+          const maxDy = Math.max(8, r.height * 0.5);
           let hasTwin = false;
           if (targetText) {
             for (const cand of fixedHost.querySelectorAll('a,button,[role="button"],[lay-event]')) {
               if (!cand.getClientRects().length) continue;
               const ct = (cand.textContent || '').replace(/\s+/g, ' ').trim();
-              if (ct === targetText) {
+              if (ct !== targetText) continue;
+              const cr = cand.getBoundingClientRect();
+              const dy = Math.abs((cr.top + cr.height / 2) - (r.top + r.height / 2));
+              if (dy <= maxDy) {
                 hasTwin = true;
                 break;
               }
@@ -355,7 +373,8 @@ export class AttachedPage {
               const r = el.getBoundingClientRect();
               const hit = doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
               const fixedHost = hit?.closest ? hit.closest(fixedSel) : null;
-              if (!fixedHost) return null;
+              if (!fixedHost || fixedHost.contains(el)) return null;
+              const maxDy = Math.max(8, r.height * 0.5);
               let best = null;
               let bestDy = Infinity;
               for (const cand of fixedHost.querySelectorAll('a,button,[role="button"],[lay-event]')) {
@@ -364,7 +383,7 @@ export class AttachedPage {
                 if (ct !== targetText) continue;
                 const cr = cand.getBoundingClientRect();
                 const dy = Math.abs((cr.top + cr.height / 2) - (r.top + r.height / 2));
-                if (dy < bestDy) {
+                if (dy <= maxDy && dy < bestDy) {
                   bestDy = dy;
                   best = cand;
                 }
@@ -374,6 +393,12 @@ export class AttachedPage {
             const twinEl = twinHandle?.asElement?.() ?? null;
             if (twinEl) {
               try {
+                const twinDesc = await twinEl.evaluate(
+                  new Function('el', `return (${DOM_JS})(el.ownerDocument).describe(el);`),
+                ).catch(() => null);
+                if (Array.isArray(twinDesc?.locators) && twinDesc.locators.length > 0) {
+                  resolvedLocators = twinDesc.locators;
+                }
                 await twinEl[op]();
                 resolvedTwin = true;
               } finally {
@@ -395,15 +420,17 @@ export class AttachedPage {
       }
       if (!isClickOp) return null;
       const afterUrl = this.page?.url?.() || '';
+      const afterFrameUrl = targetFrame && !targetFrame.isDetached?.() ? (targetFrame.url?.() || '') : '';
       const afterFrames = this.page?.frames?.().length || 0;
       const afterModals = await countVisibleModals();
       return {
-        url_changed: afterUrl !== beforeUrl,
+        url_changed: afterUrl !== beforeUrl || (Boolean(beforeFrameUrl) && Boolean(afterFrameUrl) && afterFrameUrl !== beforeFrameUrl),
         frame_count: afterFrames,
         frame_count_changed: afterFrames !== beforeFrames,
         dialog_opened: afterModals > beforeModals,
         modal_detected: afterModals > 0,
         ...(occludedBy ? { occluded_by: occludedBy, resolved_fixed_twin: resolvedTwin } : {}),
+        ...(resolvedLocators ? { resolved_locators: resolvedLocators } : {}),
       };
     } catch (error) {
       if (occludedBy && error && typeof error === 'object') {

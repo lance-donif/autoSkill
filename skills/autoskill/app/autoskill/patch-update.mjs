@@ -11,6 +11,7 @@ export const V333_BASELINE_DEPS_LOCK_SHA256 = '5d0da4fea18940f752fa136c8afa4b1a2
 
 const ALLOWED_PATCH_PREFIXES = [
   'plugin/',
+  'locale/',
   'autoskill/app/',
   'autoskill/references/',
   'autoskill/scripts/',
@@ -20,6 +21,7 @@ const ALLOWED_PATCH_PREFIXES = [
 const ALLOWED_PATCH_EXACT = new Set([
   'package.json',
   'cordis.patch.yml',
+  'icon.svg',
   'README.md',
   'setup-linux.sh',
   'autoskill/SKILL.md',

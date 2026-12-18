@@ -20,7 +20,13 @@ export function attachHostBackend(ctx, spec, options = {}) {
     }, 'autoskill: host filesystem');
   });
   ctx.inject(['tools'], (host) => registerTools(host, service));
-  ctx.inject(['agents'], (host) => attachContext(host, service));
+  ctx.inject(['agents'], (host) => {
+    service.agents = host.agents;
+    host.effect(() => () => {
+      if (service.agents === host.agents) service.agents = undefined;
+    }, 'autoskill: host agents');
+    attachContext(host, service);
+  });
   ctx.inject(['commands', 'skills', 'workingDirectory'], (host) => registerCommands(host));
   ctx.inject(['connection'], (host) => registerRoutes(host, service, { includeHost: options.includeHost }));
   if (spec?.origin && options.compactionTuning !== false) attachCompactionTuning(ctx, spec);

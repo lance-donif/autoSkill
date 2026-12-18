@@ -991,7 +991,105 @@ export class Session {
     }
     if (creds.username && !Object.hasOwn(extra, 'username')) extra.username = creds.username;
     if (creds.password && !Object.hasOwn(extra, 'password')) extra.password = creds.password;
+    const u = extra.username ?? extra.ACCOUNT_USERNAME ?? '';
+    const p = extra.password ?? extra.ACCOUNT_PASSWORD ?? '';
+    if (u !== '') {
+      if (!Object.hasOwn(extra, 'username')) extra.username = u;
+      if (!Object.hasOwn(extra, 'ACCOUNT_USERNAME')) extra.ACCOUNT_USERNAME = u;
+    }
+    if (p !== '') {
+      if (!Object.hasOwn(extra, 'password')) extra.password = p;
+      if (!Object.hasOwn(extra, 'ACCOUNT_PASSWORD')) extra.ACCOUNT_PASSWORD = p;
+    }
     return extra;
+  }
+
+  _resolveLoginCredentialOverride(scope = null) {
+    const scopedAccId = Array.isArray(scope) && scope[2] ? String(scope[2]) : String(this.account?.account_id || '');
+    const accCreds = scopedAccId ? (this.accountCredentials[scopedAccId] || {}) : {};
+    const accVars = accCreds.variables || {};
+    const envVars = this.config._environment?.variables || this.environment?.variables || {};
+    const exp = this.explicitInputs || {};
+    const pickFirst = (...vals) => {
+      for (const v of vals) {
+        if (v !== undefined && v !== null && String(v) !== '') return String(v);
+      }
+      return '';
+    };
+    const username = pickFirst(
+      exp.username, exp.ACCOUNT_USERNAME,
+      accCreds.username, accVars.username, accVars.ACCOUNT_USERNAME,
+      envVars.username, envVars.ACCOUNT_USERNAME,
+    );
+    const password = pickFirst(
+      exp.password, exp.ACCOUNT_PASSWORD,
+      accCreds.password, accVars.password, accVars.ACCOUNT_PASSWORD,
+      envVars.password, envVars.ACCOUNT_PASSWORD,
+    );
+    return { username, password };
+  }
+
+  _withLoginCredentialOverrides(caseObj, scope = null) {
+    const { username, password } = this._resolveLoginCredentialOverride(scope);
+    if (!username && !password) return caseObj;
+    const actions = caseObj?.extensions?.automation?.actions;
+    if (!Array.isArray(actions) || !actions.length) return caseObj;
+
+    const fillIndices = [];
+    for (let i = 0; i < actions.length; i += 1) {
+      const step = actions[i];
+      if (!step || !['fill', 'type'].includes(step.action)) continue;
+      const locText = JSON.stringify(ir.locators(step));
+      if (/captcha|验证码|图形码|verify[_-]?code|check[_-]?code/i.test(locText)) continue;
+      fillIndices.push({ index: i, step, locText });
+    }
+    if (!fillIndices.length) return caseObj;
+
+    const isPassHint = (entry) => (
+      /type\s*=\s*['\\"]?password|password|passwd|pwd|密码|口令/i.test(entry.locText)
+      || /^\$\{ENV:.*(?:PASS|PWD|SECRET)/i.test(String(entry.step.value ?? ''))
+    );
+    const isUserHint = (entry) => (
+      /user|account|login|email|phone|mobile|账号|用户名|手机|邮箱|工号/i.test(entry.locText)
+    );
+
+    let passEntry = fillIndices.find(isPassHint) || null;
+    if (!passEntry && fillIndices.length >= 2) passEntry = fillIndices[1];
+
+    let userEntry = fillIndices.find((e) => e !== passEntry && isUserHint(e)) || null;
+    if (!userEntry) {
+      const remaining = fillIndices.filter((e) => e !== passEntry);
+      if (remaining.length > 0 && (!passEntry || remaining[0].index < passEntry.index || fillIndices.length >= 2)) {
+        [userEntry] = remaining;
+      }
+    }
+
+    const canOverrideStep = (step) => {
+      const raw = String(step?.value ?? '');
+      // Preserve explicit custom {{TEMPLATE}} variables unless they already reference username/password
+      if (/^\{\{[A-Za-z_][A-Za-z0-9_:]*\}\}$/.test(raw)) return false;
+      return true;
+    };
+
+    const cloned = structuredClone(caseObj);
+    const clonedActions = cloned.extensions.automation.actions;
+    if (username && userEntry && canOverrideStep(userEntry.step)) {
+      const targetSig = JSON.stringify(ir.locators(userEntry.step));
+      for (const entry of fillIndices) {
+        if (entry !== passEntry && JSON.stringify(ir.locators(entry.step)) === targetSig && canOverrideStep(entry.step)) {
+          clonedActions[entry.index].value = username;
+        }
+      }
+    }
+    if (password && passEntry && canOverrideStep(passEntry.step)) {
+      const targetSig = JSON.stringify(ir.locators(passEntry.step));
+      for (const entry of fillIndices) {
+        if (JSON.stringify(ir.locators(entry.step)) === targetSig && canOverrideStep(entry.step)) {
+          clonedActions[entry.index].value = password;
+        }
+      }
+    }
+    return cloned;
   }
 
   _effectiveAuth(caseObj) {
@@ -1092,8 +1190,7 @@ export class Session {
   }
 
   absolute(url) {
-    const env = this.config._environment || {};
-    return ir.absolute_url(ir.expand(url), this.config.base_url, env.recorded_base_url || null);
+    return ir.absolute_url(ir.expand(url), this.config.base_url, ir.rebase_origins(this.config));
   }
 
   async attempt(caseObj, kind, invoke) {
@@ -1274,6 +1371,7 @@ export class Session {
           ...(keepPage ? { keepPage: true } : {}),
           ...(postEnterActions?.length ? { postEnterActions } : {}),
           projectId: this.run?.project_id || null,
+          ...(signedIn ? { autoDismissLoginModal: true } : {}),
         },
       );
     } finally {
@@ -1362,31 +1460,34 @@ export class Session {
     });
   }
 
-  async _dismissLoginTailModals(driver, tail) {
-    for (const step of tail) {
-      for (const loc of ir.locators(step)) {
-        try {
-          const resolved = ui._require_resolved(ir.expand(loc));
-          const scoped = Object.hasOwn(step, 'context')
-            ? { ...resolved, context: ui._require_resolved(ir.expand(step.context)) }
-            : resolved;
-          if ((await driver.count(scoped)) > (scoped.nth ?? 0) && await driver.read(scoped, 'visible')) {
-            await driver.act(scoped, 'click', null);
-            break;
+  async _dismissLoginTailModals(driver, tail, { skipFlow = null } = {}) {
+    if (Array.isArray(tail) && tail.length && !flowStartsWithAction(skipFlow, tail)) {
+      for (const step of tail) {
+        for (const loc of ir.locators(step)) {
+          try {
+            const resolved = ui._require_resolved(ir.expand(loc));
+            const scoped = Object.hasOwn(step, 'context')
+              ? { ...resolved, context: ui._require_resolved(ir.expand(step.context)) }
+              : resolved;
+            if ((await driver.count(scoped)) > (scoped.nth ?? 0) && await driver.read(scoped, 'visible')) {
+              await driver.act(scoped, 'click', null);
+              break;
+            }
+          } catch {
+            // Best-effort dismissal of optional post-login modal on cached probe.
           }
-        } catch {
-          // Best-effort dismissal of optional post-login modal on cached probe.
         }
       }
     }
+    await ui.dismissPostLoginModals(driver, { skipFlow });
   }
 
   async _probeSavedUiLogin(driver, caseObj, state, probes, tail, scope) {
-    const probeUrl = this._loginProbeUrl(caseObj.extensions.automation);
+    const probeUrl = this.absolute(this._loginProbeUrl(caseObj));
     await this._resetDriver(driver, state, caseObj.extensions.automation);
     const probeTimeout = Math.min(Number(this.config?.timeout_seconds ?? 10) || 10, 10);
     const trial = await this.attempt(caseObj, 'login_probe', async () => {
-      await driver.goto(this.absolute(probeUrl));
+      await driver.goto(probeUrl);
       const rows = [];
       for (const step of probes) rows.push(await ui.check(driver, step, probeTimeout));
       const passed = rows.every((r) => r.passed);
@@ -1414,13 +1515,20 @@ export class Session {
     if (!driver) return blocked(this.driverError, 'environment');
     const bucket = saved ?? this.saved;
     const state = bucket?.ui;
-    const probes = caseObj.extensions.automation.assertions ?? [];
-    const tail = postLoginTailActions(caseObj);
-    if (state && probes.length && !force) {
-      const reused = await this._probeSavedUiLogin(driver, caseObj, state, probes, tail, scope);
+    const effectiveLoginCase = this._withLoginCredentialOverrides(caseObj, scope);
+    const probes = effectiveLoginCase.extensions.automation.assertions ?? [];
+    const tail = postLoginTailActions(effectiveLoginCase);
+    const hasExplicitCredInput = Boolean(
+      this.explicitInputs?.username
+      || this.explicitInputs?.password
+      || this.explicitInputs?.ACCOUNT_USERNAME
+      || this.explicitInputs?.ACCOUNT_PASSWORD,
+    );
+    if (state && probes.length && !force && !hasExplicitCredInput) {
+      const reused = await this._probeSavedUiLogin(driver, effectiveLoginCase, state, probes, tail, scope);
       if (reused) return reused;
     }
-    const outcome = await this.replay(caseObj);
+    const outcome = await this.replay(effectiveLoginCase);
     if (outcome.status === 'Pass') {
       bucket.ui = await driver.storageState();
       this._saveScopedSession({ ui: bucket.ui, scope });
@@ -1649,20 +1757,23 @@ export class Session {
     const firstStartUrl = firstFlow?.start_url ? this.absolute(ir.expand(firstFlow.start_url)) : (this.config.base_url || '');
     const scopeKey = JSON.stringify(scope ?? this.sessionScope);
     let keepPage = false;
-    if (
+    const tail = signedIn && login ? postLoginTailActions(login) : [];
+    const liveMatchesTarget = Boolean(
       livePost
       && livePost.scopeKey === scopeKey
       && !ui.entryActive(entry)
-      && sameUrl(livePost.url, firstStartUrl)
-      && (await this._firstStepReadyOnLivePage(driver, firstFlow))
-    ) {
+      && (sameUrl(livePost.url, firstStartUrl) || sameSiteHttpsUpgradeUrl(livePost.url, firstStartUrl)),
+    );
+    if (liveMatchesTarget && signedIn) {
+      await this._dismissLoginTailModals(driver, tail, { skipFlow: firstFlow });
+    }
+    if (liveMatchesTarget && (await this._firstStepReadyOnLivePage(driver, firstFlow))) {
       keepPage = true;
     }
     let postEnterActions = null;
     if (!keepPage && signedIn && login && !ui.entryActive(entry)) {
-      const tail = postLoginTailActions(login);
-      const loginLanding = this.absolute(this._loginProbeUrl(login.extensions.automation, firstStartUrl));
-      if (tail.length && sameUrl(firstStartUrl, loginLanding) && !flowStartsWithAction(firstFlow, tail)) {
+      const loginLanding = this.absolute(this._loginProbeUrl(login, firstStartUrl));
+      if (tail.length && (sameUrl(firstStartUrl, loginLanding) || sameSiteHttpsUpgradeUrl(loginLanding, firstStartUrl)) && !flowStartsWithAction(firstFlow, tail)) {
         postEnterActions = tail;
       }
     }
@@ -1738,7 +1849,7 @@ export class Session {
     if (this.cancelRequested()) return cancelled();
     const caseId = caseObj.id;
     const entry = this._effectiveEntry(caseObj, authMode);
-    if (caseId === this.auth.ui_case) return this.uiLogin(caseObj, this.forceLogin);
+    if (caseId === this.auth.ui_case || caseObj.as_login || caseObj.extensions?.as_login) return this.uiLogin(caseObj, this.forceLogin);
     const driver = await this.browser();
     if (this.cancelRequested()) return cancelled();
     if (!driver) return blocked(this.driverError, 'environment');
@@ -1783,13 +1894,33 @@ export class Session {
     }, { seq: this.count });
   }
 
-  _loginProbeUrl(automation, targetStartUrl = '') {
+  _loginProbeUrl(caseOrAutomation, targetStartUrl = '') {
+    const isCase = Boolean(caseOrAutomation?.extensions?.automation);
+    const automation = isCase ? caseOrAutomation.extensions.automation : (caseOrAutomation ?? {});
+    const landingPath = isCase ? caseOrAutomation.extensions?.login_landing_path : null;
     const urlAssertion = (automation.assertions ?? []).find(
-      (step) => ['url_contains', 'url_equals'].includes(step?.assertion) && typeof step.expected === 'string' && step.expected.trim(),
+      (step) => ['url_contains', 'url_equals', 'url'].includes(step?.assertion) && typeof step.expected === 'string' && step.expected.trim(),
     );
+    let assertedUrl = '';
+    const exp = String(urlAssertion?.expected || '').trim();
+    if (exp) {
+      if (exp.startsWith('/')) {
+        assertedUrl = exp;
+      } else if (/^https?:\/\//i.test(exp) && projects.siteOf(exp) === projects.siteOf(this.config.base_url)) {
+        assertedUrl = exp;
+      } else if (this.config.base_url) {
+        const baseSite = projects.siteOf(this.config.base_url);
+        if (baseSite && exp.toLowerCase().startsWith(baseSite)) {
+          const recActual = String(urlAssertion?.recording_result?.actual || '');
+          const scheme = recActual.startsWith('https://') ? 'https://' : `${new URL(this.config.base_url).protocol}//`;
+          assertedUrl = `${scheme}${exp}`;
+        }
+      }
+    }
     return (
-      (typeof automation.landed_url === 'string' && automation.landed_url && automation.landed_url !== automation.start_url ? automation.landed_url : '')
-      || (urlAssertion?.expected.startsWith('/') && urlAssertion.expected !== automation.start_url ? urlAssertion.expected : '')
+      (typeof landingPath === 'string' && landingPath && landingPath !== automation.start_url ? landingPath : '')
+      || (typeof automation.landed_url === 'string' && automation.landed_url && automation.landed_url !== automation.start_url ? automation.landed_url : '')
+      || (assertedUrl && assertedUrl !== automation.start_url ? assertedUrl : '')
       || (typeof targetStartUrl === 'string' && targetStartUrl && targetStartUrl !== automation.start_url ? targetStartUrl : '')
       || automation.start_url
     );
@@ -1797,7 +1928,7 @@ export class Session {
 
   async stillSignedIn(login, targetStartUrl = '') {
     const automation = login.extensions.automation;
-    const probeUrl = this._loginProbeUrl(automation, targetStartUrl);
+    const probeUrl = this._loginProbeUrl(login, targetStartUrl);
     const res = await this.attempt(login, 'login_probe', async () => {
       await this._resetDriver(this.driver, this.saved?.ui, automation);
       await this.driver.goto(this.absolute(probeUrl));
@@ -2226,6 +2357,19 @@ export function shouldPromoteHealedLocator(run, row = null) {
   if (run.publication && run.publication.complete === false) return false;
   if (row && (row.prerequisite === 1 || row.prerequisite === true)) return false;
   return true;
+}
+
+function sameSiteHttpsUpgradeUrl(left, right) {
+  try {
+    const a = new URL(left);
+    const b = new URL(right);
+    if (a.hostname.toLowerCase() !== b.hostname.toLowerCase()) return false;
+    if (a.port || b.port) return false;
+    const schemesOk = (a.protocol === 'http:' || a.protocol === 'https:') && (b.protocol === 'http:' || b.protocol === 'https:');
+    return schemesOk && a.pathname.replace(/\/+$/, '') === b.pathname.replace(/\/+$/, '');
+  } catch {
+    return false;
+  }
 }
 
 function promoteHealedLocatorsForRun(run) {
@@ -2878,7 +3022,6 @@ async function executeClaimed(run, { taskStateMod = null } = {}) {
       }
     });
   }
-  promoteHealedLocatorsForRun(run);
   database.finishRun(runId, process.pid, counts, final, reason);
   try {
     candidatePublication.promoteRetestedCandidates(run);

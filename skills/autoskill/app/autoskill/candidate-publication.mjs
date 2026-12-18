@@ -713,10 +713,24 @@ function qualifyRequiredCases({
       projectId, id, c, isCand, repetitions, policyByCase, root, stabilityLedger,
     );
     try {
-      const [reason, report] = evaluateCaseQualification(
+      let [reason, report] = evaluateCaseQualification(
         c, runs, reqReps, recordingObservations && isCand, coldApi,
         { targetGrade, previousGrade: prevGrade, taskStateMod, sourceChecks, runInspectionCache, root },
       );
+      if (!isCand && reason === '实际执行证据缺失或与候选版本不一致' && c?.lifecycle === 'active' && runs.length) {
+        const frozenDefs = runs
+          .map((run) => loadRunInspectionContext(run, { sourceChecks, runInspectionCache, root })?.manifest?.cases?.[id])
+          .filter(Boolean);
+        if (
+          frozenDefs.length === runs.length
+          && frozenDefs.every((fd) => fd.id === c.id && fd.kind === c.kind && fd.revision === c.revision && executionInputs.contentHash(fd) === executionInputs.contentHash(frozenDefs[0]))
+        ) {
+          [reason, report] = evaluateCaseQualification(
+            frozenDefs[0], runs, reqReps, false, coldApi,
+            { targetGrade, previousGrade: prevGrade, taskStateMod, sourceChecks, runInspectionCache, root },
+          );
+        }
+      }
       if (report && isCand) stabilityReports[c.id] = { ...report, admission_type: casePolicy.type };
       if (reason) reasons[c.id] = reason;
     } catch {
@@ -741,6 +755,12 @@ function saveQualifiedCases({
   const after = { ...current, ...Object.fromEntries(ready.map((c) => [c.id, c])) };
   const caseOrder = sourceOrder.filter((id) => Object.hasOwn(after, id) && stableJson(after[id]) === stableJson(source[id]));
   const reordered = stableJson(Object.keys(after).filter((id) => caseOrder.includes(id))) !== stableJson(caseOrder);
+  const candIdSet = new Set(candidates.map((c) => c.id));
+  for (const id of closure) {
+    if (!candIdSet.has(id) && Object.hasOwn(current, id) && current[id]?.lifecycle === 'active') {
+      expected[id] = executionInputs.contentHash(current[id]);
+    }
+  }
   for (const id of unchanged) expected[id] = executionInputs.contentHash(current[id]);
   try {
     if (changed.length || reordered) projects.saveCases(projectId, changed, { expectedHashes: expected, caseOrder, root });
@@ -1015,9 +1035,23 @@ export async function bindRun(run, {
   const plan = planMod ?? await import('./plan.mjs');
   const receipts = [];
   const folders = new Set();
-  for (const [designId, c, folder] of designBindings(run, planCase, { runner, sourceChecks, root })) {
-    receipts.push(plan.bindExecution(designId, run.project_id, c, run.id, { folder, candidateId, sync: false }));
-    folders.add(folder);
+  const bindings = designBindings(run, planCase, { runner, sourceChecks, root });
+  if (typeof plan.bindExecutionBatch === 'function' && bindings.length > 0) {
+    const groups = new Map();
+    for (const [designId, c, folder] of bindings) {
+      if (!groups.has(folder)) groups.set(folder, []);
+      groups.get(folder).push({ planCase: designId, candidateCase: c, runId: run.id });
+      folders.add(folder);
+    }
+    for (const [folder, group] of groups) {
+      const bound = plan.bindExecutionBatch(group, run.project_id, { folder, candidateId, sync: false });
+      for (const item of Array.isArray(bound) ? bound : [bound]) receipts.push(item);
+    }
+  } else {
+    for (const [designId, c, folder] of bindings) {
+      receipts.push(plan.bindExecution(designId, run.project_id, c, run.id, { folder, candidateId, sync: false }));
+      folders.add(folder);
+    }
   }
   if (sync) for (const folder of folders) plan.sync({ quiet: true, folder, runId: run.id });
   return receipts;
@@ -1176,10 +1210,13 @@ async function prepareCandidateRuns({
 async function syncQueuedPlanFolders(prepared, syncFolders, candidateId, planCase, runnerMod, planMod, root, sourceChecks = null, { skipSync = false } = {}) {
   if (!prepared.length || !syncFolders.size) return;
   const plan = planMod ?? await import('./plan.mjs');
+  let boundCount = 0;
   for (const run of prepared) {
-    await bindRun(run, { candidateId, planCase, sync: false, runner: runnerMod, planMod: plan, sourceChecks, root });
+    const receipts = await bindRun(run, { candidateId, planCase, sync: false, runner: runnerMod, planMod: plan, sourceChecks, root });
+    boundCount += Array.isArray(receipts) ? receipts.length : 1;
   }
-  if (skipSync) return;
+  // Explicit defer (skipSync) or large batches (>50 rows) both skip inline sync; post-run sync handles them.
+  if (skipSync || boundCount > 50) return;
   for (const [folder, lastRunId] of syncFolders.entries()) {
     plan.sync({ quiet: true, folder, runId: lastRunId });
   }

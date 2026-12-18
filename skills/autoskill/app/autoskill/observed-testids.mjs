@@ -38,13 +38,14 @@ export const COLLECT_TESTIDS_JS = `JSON.stringify((() => {
   const sameOriginLinks = [];
   const seenLinks = new Set();
   const origin = location.origin;
-  for (const el of document.querySelectorAll('a[href], area[href], iframe[src], frame[src]')) {
-    const raw = el.getAttribute('href') || el.getAttribute('src') || '';
+  for (const el of document.querySelectorAll('a[href], area[href], iframe[src], frame[src], [lay-href], [data-href], [data-url]')) {
+    const raw = el.getAttribute('href') || el.getAttribute('src') || el.getAttribute('lay-href') || el.getAttribute('data-href') || el.getAttribute('data-url') || '';
     if (!raw) continue;
     try {
       const u = new URL(raw, location.href);
       if (u.origin === origin && /^https?:$/i.test(u.protocol)) {
-        const full = u.origin + u.pathname + u.search;
+        const hashRoute = /^#!?\/[^#\s]*$/.test(u.hash || '') ? u.hash : '';
+        const full = u.origin + u.pathname + u.search + hashRoute;
         if (!seenLinks.has(full)) {
           seenLinks.add(full);
           sameOriginLinks.push(full);

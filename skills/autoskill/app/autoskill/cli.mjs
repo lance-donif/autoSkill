@@ -1030,7 +1030,8 @@ async function dispatchRecording(args) {
         }
       }
       const curRec = session.current(false);
-      if (curRec && !curRec.as_login && !curRec.explore && Array.isArray(curRec.steps) && curRec.steps.some((s) => s?.assertion)) {
+      const hasPlanContext = Boolean(curRec?.plan_case_id || curRec?.planned_case || args.plan || curRec?.plan_at_start || curRec?.mode === 'explore');
+      if (curRec && !curRec.as_login && !curRec.explore && hasPlanContext && Array.isArray(curRec.steps) && curRec.steps.some((s) => s?.assertion)) {
         try {
           assertFormalRecordingStop({
             rec: curRec,
@@ -1057,15 +1058,16 @@ async function dispatchRecording(args) {
     return [session.status(), 0];
   }
   if (command === 'browser') {
-    if (args.args?.length === 2 && args.args[0] === 'snapshot' && args.args[1] === '--help') {
+    const nonFlagArgs = (args.args || []).filter((t) => t !== '--no-snapshot' && t !== '--delta');
+    if (nonFlagArgs.length === 2 && nonFlagArgs[0] === 'snapshot' && nonFlagArgs[1] === '--help') {
       return [{ help: 'browser snapshot [-i] [-c] [--all] [-u] [-d <深度>] [-s <选择器>] [--delta | --full]' }, 0];
     }
-    if (args.args?.length === 2 && args.args[0] === 'diag' && args.args[1] === '--help') {
+    if (nonFlagArgs.length === 2 && nonFlagArgs[0] === 'diag' && nonFlagArgs[1] === '--help') {
       return [{ help: 'browser diag [--recent <N>]' }, 0];
     }
-    if (args.args?.[0] === 'diag') {
-      const diagArgs = [...args.args];
-      if (args.recent !== null && args.recent !== undefined && !diagArgs.includes('--recent')) {
+    if (nonFlagArgs[0] === 'diag') {
+      const diagArgs = [...(args.args || [])];
+      if (args.recent !== null && args.recent !== undefined && !diagArgs.includes('--recent') && !diagArgs.some((t) => String(t).startsWith('--recent='))) {
         diagArgs.push('--recent', String(args.recent));
       }
       return [await session.browser(diagArgs), 0];

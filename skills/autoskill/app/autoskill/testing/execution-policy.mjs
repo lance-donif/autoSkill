@@ -25,6 +25,7 @@ export const EXPLORATION_ACTIONS = Object.freeze(
     'inspect_dialogs',
     'snapshot',
     'discover',
+    'diag',
     'describe',
     'links',
     'probe',

@@ -7,7 +7,9 @@ import { chrome, QUIET_CHROME_ARGS, toBrowserLoopbackUrl } from '../../skills/au
 import { DOM_SNAPSHOT_FN } from '../../skills/autoskill/app/autoskill/recorder/context.mjs';
 import { attachPageDiag, getDiag } from '../../skills/autoskill/app/autoskill/recorder/controller.mjs';
 import { AS_LOGIN_STEP_BUDGET, buildAsLoginStepWarning } from '../../skills/autoskill/app/autoskill/recorder/session.mjs';
+import { evaluateDesignBranchQuota } from '../../skills/autoskill/app/autoskill/design/branch-quota.mjs';
 import * as traffic from '../../skills/autoskill/app/autoskill/recorder/traffic.mjs';
+import { DISMISS_POST_LOGIN_NOTICE_FN } from '../../skills/autoskill/app/autoskill/replay/ui.mjs';
 
 describe('Recorder live diag ring buffer, traffic anomaly retention, fixed-column occlusion & --as-login guard', () => {
   let server;
@@ -59,6 +61,32 @@ describe('Recorder live diag ring buffer, traffic anomaly retention, fixed-colum
             <div class="layui-table-fixed-r">
               <button class="fixed-btn" id="fixed-detail">订单详情</button>
             </div>
+          </div>
+        </body></html>`);
+        return;
+      }
+      if (req.url === '/modal-notice') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><style>
+          .layui-layer-shade { position: fixed; inset: 0; background: rgba(0,0,0,0.4); z-index: 9998; }
+          .layui-layer-dialog { position: fixed; left: 100px; top: 80px; width: 320px; height: 140px; background: #fff; z-index: 9999; }
+          .chk-wrap { position: relative; width: 24px; height: 24px; }
+          .chk-wrap input { position: absolute; inset: 0; opacity: 0.01; }
+          .chk-skin { position: absolute; inset: 0; background: #eee; }
+        </style></head><body>
+          <div id="shade1" class="layui-layer-shade"></div>
+          <div id="notice1" class="layui-layer layui-layer-dialog">
+            <div class="layui-layer-title">提示</div>
+            <div class="layui-layer-content">温馨提示：演示站数据每日重置</div>
+            <div class="layui-layer-btn"><a class="layui-layer-btn0" onclick="document.getElementById('shade1').remove();document.getElementById('notice1').remove();">确定</a></div>
+          </div>
+          <div id="danger1" class="layui-layer layui-layer-dialog" style="top:260px;">
+            <div class="layui-layer-title">确认</div>
+            <div class="layui-layer-content">确定删除该商品吗？</div>
+            <div class="layui-layer-btn"><a class="layui-layer-btn0" onclick="window.__dangerClicked=true;">确定</a><a>取消</a></div>
+          </div>
+          <div id="formModal" class="layui-layer" style="position:fixed;left:460px;top:80px;width:200px;height:100px;z-index:9999;background:#fff;">
+            <div class="chk-wrap"><input id="modal-chk" type="checkbox" aria-label="同意协议" /><div class="chk-skin"></div></div>
           </div>
         </body></html>`);
         return;
@@ -119,14 +147,34 @@ describe('Recorder live diag ring buffer, traffic anomaly retention, fixed-colum
       },
     };
 
-    assert.equal(traffic.category(normalHtml), 'page_navigation');
-    assert.equal(traffic.category(octetZero), 'business');
-    assert.equal(traffic.category(http500), 'business');
+    const http304 = {
+      url: 'http://127.0.0.1/api/304',
+      method: 'GET',
+      status: 304,
+      resource_type: 'document',
+      response_headers: {},
+      response_size: 0,
+    };
+    const http302 = {
+      url: 'http://127.0.0.1/admin',
+      method: 'GET',
+      status: 302,
+      resource_type: 'document',
+      response_headers: { location: '/admin/' },
+      response_size: 0,
+    };
 
-    const [kept] = traffic.selected([normalHtml, octetZero, http500]);
+    assert.equal(traffic.category(normalHtml), 'page_navigation');
+    assert.equal(traffic.category(octetZero), 'navigation_anomaly');
+    assert.equal(traffic.category(http500), 'navigation_anomaly');
+    assert.equal(traffic.category(http304), 'page_navigation');
+    assert.equal(traffic.category(http302), 'page_navigation');
+
+    const [kept] = traffic.selected([normalHtml, octetZero, http500, http304, http302]);
     assert.equal(kept.length, 2);
     assert.ok(kept.some((e) => e.request.url.endsWith('/password.html')));
     assert.ok(kept.some((e) => e.request.url.endsWith('/crash.html')));
+    assert.equal(traffic.selected([http304, http302], 'http://127.0.0.1').length, 0);
   });
 
   it('captures live responses, anomalies, downloads, console errors, and blank iframes via attachPageDiag/getDiag', async (t) => {
@@ -188,5 +236,50 @@ describe('Recorder live diag ring buffer, traffic anomaly retention, fixed-colum
     assert.equal(warn.warning, 'as_login_step_budget_exceeded');
     assert.equal(warn.step_count, 12);
     assert.ok(warn.hint.includes('record stop'));
+  });
+
+  it('guards getDiag against active JS dialogs and preserves hash-SPA routes in evaluateDesignBranchQuota', async () => {
+    const diagWithDialog = await getDiag({
+      page: { frames: () => [{ url: () => 'http://127.0.0.1/login', name: () => '' }], mainFrame: () => null },
+      diag: new WeakMap(),
+      dialog: { type: () => 'alert', message: () => '密码不能为空' },
+    });
+    assert.deepEqual(diagWithDialog.active_dialog, { type: 'alert', message: '密码不能为空' });
+    assert.equal(diagWithDialog.frames[0].bodyTextLen, null);
+
+    const quota = evaluateDesignBranchQuota(
+      { pages: [{ url: 'http://127.0.0.1:8080/#/a', controls: [] }, { url: 'http://127.0.0.1:8080/#/b', controls: [] }] },
+      [{ url: 'http://127.0.0.1:8080/#/a' }, { url: 'http://127.0.0.1:8080/#/b' }],
+    );
+    assert.equal(quota.summary.total_pages, 2);
+  });
+
+  it('auto-dismisses non-destructive post-login notice modals without touching destructive dialogs or flagging self-occlusion', async (t) => {
+    if (!browser) return t.skip('Chromium disabled in fast mode');
+    const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+    const page = await context.newPage();
+    await page.goto(toBrowserLoopbackUrl(`${baseUrl}/modal-notice`), { waitUntil: 'load' });
+
+    const docHandle = await page.evaluateHandle(() => document);
+    const rows = await docHandle.evaluate(DOM_SNAPSHOT_FN, [true, null]);
+    await docHandle.dispose();
+    const modalCheckbox = rows.find((r) => r.name === '同意协议');
+    assert.ok(modalCheckbox, 'expected checkbox inside fixed modal');
+    assert.notEqual(modalCheckbox.occluded, true);
+
+    const skippedCount = await page.evaluate(DISMISS_POST_LOGIN_NOTICE_FN, ['确定']);
+    assert.equal(skippedCount, 0);
+    const dismissedCount = await page.evaluate(DISMISS_POST_LOGIN_NOTICE_FN, []);
+    assert.equal(dismissedCount, 1);
+    const stateAfter = await page.evaluate(() => ({
+      noticeGone: !document.getElementById('notice1'),
+      dangerIntact: Boolean(document.getElementById('danger1')),
+      dangerClicked: Boolean(window.__dangerClicked),
+    }));
+    assert.equal(stateAfter.noticeGone, true);
+    assert.equal(stateAfter.dangerIntact, true);
+    assert.equal(stateAfter.dangerClicked, false);
+
+    await context.close();
   });
 });

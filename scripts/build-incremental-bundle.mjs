@@ -49,6 +49,8 @@ export function buildIncrementalZip(outputZipPath, { sourceRoot = ROOT } = {}) {
   try {
     copyTree(join(sourceRoot, 'skills', 'autoskill'), join(stageDir, 'autoskill'));
     cpSync(join(sourceRoot, 'plugin'), join(stageDir, 'plugin'), { recursive: true });
+    cpSync(join(sourceRoot, 'locale'), join(stageDir, 'locale'), { recursive: true });
+    cpSync(join(sourceRoot, 'icon.svg'), join(stageDir, 'icon.svg'));
     cpSync(join(sourceRoot, 'cordis.patch.yml'), join(stageDir, 'cordis.patch.yml'));
     if (existsSync(join(sourceRoot, 'scripts', 'setup-linux.sh'))) {
       cpSync(join(sourceRoot, 'scripts', 'setup-linux.sh'), join(stageDir, 'setup-linux.sh'));
@@ -56,7 +58,7 @@ export function buildIncrementalZip(outputZipPath, { sourceRoot = ROOT } = {}) {
     copyPackageDocs(stageDir, version);
 
     const bundlePkg = { ...pkgJson };
-    bundlePkg.files = ['plugin', 'autoskill', 'cordis.patch.yml', 'docs', 'README.md', 'package-manifest.json'];
+    bundlePkg.files = ['plugin', 'autoskill', 'locale', 'icon.svg', 'cordis.patch.yml', 'docs', 'README.md', 'package-manifest.json'];
     Reflect.deleteProperty(bundlePkg, 'scripts');
     writeFileSync(join(stageDir, 'package.json'), `${JSON.stringify(bundlePkg, null, 2)}\n`, 'utf8');
 

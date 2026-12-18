@@ -4,7 +4,6 @@ window.__ModuleLoader__.load({ id: 'dsh-plugin-autoskill', factory: (require) =>
   const exports = module.exports;
   const React = require('react');
   const h = React.createElement;
-  let activationCount = 0;
   let requestCount = 0;
   const ACTIVE = new Set(['Queued', 'Running', 'Cancelling', 'ready', 'running', 'active', 'leased', 'waiting_execution', 'recovering']);
   const LABELS = {
@@ -78,7 +77,7 @@ window.__ModuleLoader__.load({ id: 'dsh-plugin-autoskill', factory: (require) =>
   }
 
   function navigation(ctx) {
-    const routes = new Map([['autoskill-dashboard', 'dashboard'], ['autoskill-schedules', 'schedules']]);
+    const routes = new Map([['autoskill-dashboard', 'dashboard']]);
     const listeners = new Set();
     let host = { origin: null, loading: false, error: null };
     let request = null;
@@ -132,6 +131,13 @@ window.__ModuleLoader__.load({ id: 'dsh-plugin-autoskill', factory: (require) =>
       open: (page) => {
         routes.set('autoskill-dashboard', page);
         emit();
+        const origin = host.origin;
+        if (origin) {
+          try {
+            ctx.sidebarRight.openTab('browser', { params: { url: origin + '/#/' + page } });
+            return;
+          } catch { /* Fall back to the native panel below. */ }
+        }
         ctx.layout.selectPanel('autoskill-dashboard');
         if (!host.origin) void refreshHost();
       },
@@ -406,7 +412,7 @@ window.__ModuleLoader__.load({ id: 'dsh-plugin-autoskill', factory: (require) =>
     const target = runUnavailable ? { ...identity, run_id: null, report_id: null } : identity;
     return h('details', { style: STYLE.card, 'aria-label': 'autoSkill 工具结果' },
       h('summary', { style: { cursor: 'pointer' } },
-        (toolName === 'autoskill_read' ? '查询' : toolName === 'autoskill_browser' ? '浏览器' : '测试任务') + ' · ' + toolState(phase, state)),
+        (toolName === 'autoskill_read' ? '查询' : '测试任务') + ' · ' + toolState(phase, state)),
       identity.project_id ? h('p', { style: STYLE.muted }, '项目：' + identity.project_id) : null,
       recordedFacts(record, run, runUnavailable),
       phase === 'result' ? identityControls(autoskill, snapshot, target, run) : null,
@@ -434,11 +440,8 @@ window.__ModuleLoader__.load({ id: 'dsh-plugin-autoskill', factory: (require) =>
     }, confirmation) : null;
   }
 
-  exports.inject = ['slots', 'layout'];
+  exports.inject = ['slots', 'layout', 'sidebarRight'];
   exports.apply = (ctx) => {
-    activationCount += 1;
-    // Keep the public cache key stable during one activation, without clearing user storage.
-    const loadId = Date.now().toString(36) + '-' + activationCount.toString(36) + '-' + Math.random().toString(36).slice(2);
     const nav = navigation(ctx);
     const stores = new Map();
     const unsettled = new Map();
@@ -458,21 +461,76 @@ window.__ModuleLoader__.load({ id: 'dsh-plugin-autoskill', factory: (require) =>
       }
       return { autoskill: { store, navigation: nav } };
     };
-    const panels = [['autoskill-dashboard', 'autoSkill 仪表盘', 'dashboard'], ['autoskill-schedules', 'autoSkill 定时任务', 'schedules']];
+    const panels = [['autoskill-dashboard', 'autoSkill 仪表盘', 'dashboard']];
+    const openBrowserTab = (url) => {
+      try {
+        ctx.sidebarRight.openTab('browser', { params: { url } });
+        return null;
+      } catch (error) {
+        return message(error);
+      }
+    };
     for (const [key, title, page] of panels) {
       const Panel = () => {
         const destination = React.useSyncExternalStore(nav.subscribe, () => nav.route(key), () => nav.route(key));
         const host = React.useSyncExternalStore(nav.subscribe, nav.getHostSnapshot, nav.getHostSnapshot);
         if (!host.origin) return h('div', { style: STYLE.card, role: 'status' }, host.error || '正在连接 autoSkill 仪表盘…',
           host.error ? button('重试连接', () => { void nav.refreshHost(); }) : null);
-        return h('iframe', { src: host.origin + '/?embed=1&activation=' + loadId + '#/' + destination, title,
-          style: { width: '100%', height: '100%', border: 0, display: 'block' } });
+        const target = host.origin + '/#/' + destination;
+        return h('section', { style: { ...STYLE.card, padding: 16, margin: 16, maxWidth: 720 } },
+          h('h2', { style: { margin: '0 0 8px', fontSize: 18 } }, title),
+          h('p', { style: STYLE.muted }, '请在右侧栏的 DSH Browser 中查看仪表盘；若未打开，可使用下面的备用入口。'),
+          h('div', { style: STYLE.row },
+            h('a', {
+              href: target, target: '_blank', rel: 'noopener noreferrer',
+              style: { ...STYLE.button, textDecoration: 'none', display: 'inline-block' },
+            }, '在浏览器新标签页打开'),
+            button('重新检查连接', () => { void nav.refreshHost(); })),
+          h('p', { style: STYLE.muted }, '地址：' + target));
       };
-      const Icon = () => h('svg', { 'aria-hidden': true, width: 18, height: 18, viewBox: '0 0 24 24',
-        fill: 'none', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round' },
-      h('path', { d: page === 'dashboard'
-        ? 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z'
-        : 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M12 7v5l3 2' }));
+      const Icon = () => {
+        const host = React.useSyncExternalStore(nav.subscribe, nav.getHostSnapshot, nav.getHostSnapshot);
+        const iconRef = React.useRef(null);
+        const hostRef = React.useRef(host);
+        const [pending, setPending] = React.useState(false);
+        hostRef.current = host;
+        React.useEffect(() => {
+          if (!pending) return;
+          if (host.origin) {
+            setPending(false);
+            if (openBrowserTab(host.origin + '/#/' + page)) ctx.layout.selectPanel(key);
+          } else if (host.error) {
+            setPending(false);
+            ctx.layout.selectPanel(key);
+          }
+        }, [pending, host.origin, host.error, key, page]);
+        React.useLayoutEffect(() => {
+          const button = iconRef.current?.closest('button');
+          if (!button) return undefined;
+          const onClick = (event) => {
+            const current = hostRef.current;
+            if (!current.origin) {
+              if (current.error) return;
+              event.preventDefault();
+              event.stopPropagation();
+              setPending(true);
+              return;
+            }
+            if (openBrowserTab(current.origin + '/#/' + page)) return;
+            event.preventDefault();
+            event.stopPropagation();
+          };
+          button.addEventListener('click', onClick, true);
+          return () => button.removeEventListener('click', onClick, true);
+        }, [page]);
+        return h('svg', {
+          ref: iconRef,
+          'aria-hidden': true, width: 18, height: 18, viewBox: '0 0 24 24',
+          fill: 'none', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round',
+        }, h('path', { d: page === 'dashboard'
+          ? 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z'
+          : 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M12 7v5l3 2' }));
+      };
       ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key }, Panel)), 'autoskill: ' + key);
       ctx.effect(() => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: key, order: 30, label: () => title }, Icon)), 'autoskill: nav ' + key);
     }

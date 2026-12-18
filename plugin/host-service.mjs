@@ -79,15 +79,18 @@ export function agentIdentity(agent) {
     return { hostSessionId: id, agentId: 'main' };
   }
   const candidates = [
-    agent.id,
     agent.agentId,
     agent.subagentId,
     agent.session?.agentId,
     agent.session?.subagentId,
+    agent.id,
   ];
   for (const candidate of candidates) {
     const cleaned = cleanToken(candidate);
-    if (cleaned) return { hostSessionId: id, agentId: cleaned };
+    // DSH's real Agent.id is its SessionId. It is not a second agent identity;
+    // treating it as one splits HTTP routes (which pass a string) from tools
+    // (which pass the Agent) for the same session.
+    if (cleaned && cleaned !== id) return { hostSessionId: id, agentId: cleaned };
   }
   return { hostSessionId: id, agentId: 'main' };
 }
@@ -571,7 +574,7 @@ export class HostService {
   }
 
   async filesContext(agent, signal) {
-    const active = typeof agent === 'object' ? agent : undefined;
+    const active = typeof agent === 'object' ? agent : this.agents?.get(agent);
     const fs = this.fs;
     const directory = this.workingDirectory;
     const cwd = active && directory ? await directory.ensure(active, signal) : undefined;

@@ -1198,7 +1198,9 @@ export async function runManagedLogin(projectId, managedLogin, config, runnerMod
     throw new RecordError(`自动登录没有成功，录制未开始：${row?.reason || '请检查登录用例和凭据'}`);
   }
   const stateFile = join(recordingDir(), 'recording-state.json');
-  writeFileSync(stateFile, JSON.stringify(loadScopedUi(projectId, config)), 'utf-8');
+  const rawUi = loadScopedUi(projectId, config);
+  const adaptedUi = Object.keys(rawUi).length && config?.base_url ? sessions.cloneStateForOrigin(rawUi, config.base_url) : rawUi;
+  writeFileSync(stateFile, JSON.stringify(adaptedUi), 'utf-8');
   return stateFile;
 }
 
@@ -1251,10 +1253,30 @@ export function sameOriginOrHttpsUpgrade(actual, expected) {
   try {
     const a = new URL(actual);
     const e = new URL(expected);
-    return e.protocol === 'http:' && !e.port && a.protocol === 'https:' && !a.port && a.hostname === e.hostname;
+    const bothHttp = (a.protocol === 'http:' || a.protocol === 'https:') && (e.protocol === 'http:' || e.protocol === 'https:');
+    return bothHttp && !a.port && !e.port && a.hostname.toLowerCase() === e.hostname.toLowerCase();
   } catch {
     return false;
   }
+}
+
+async function settlePostLoginModals(skipToken = '') {
+  const hints = [];
+  const raw = String(skipToken || '').trim();
+  if (raw) {
+    const eq = raw.indexOf('=');
+    hints.push(eq >= 0 ? raw.slice(eq + 1).trim() : raw);
+  }
+  const script = `(${ui.DISMISS_POST_LOGIN_NOTICE_FN.toString()})(${JSON.stringify(hints)})`;
+  let total = 0;
+  for (let pass = 0; pass < 2; pass += 1) {
+    const out = agent.call(sessionName(), ['eval', '--stdin'], { stdinText: script, check: false, timeout: 5 })?.result;
+    const count = Number(out) || 0;
+    if (!count) break;
+    total += count;
+    await sleepMs(100);
+  }
+  return total;
 }
 
 export function checkPageScope(rec, url) {
@@ -1441,7 +1463,7 @@ export async function start(projectId, {
     const savedUi = loadScopedUi(projectId, config);
     if (Object.keys(savedUi).length) {
       stateFile = join(recordingDir(), 'recording-state.json');
-      writeFileSync(stateFile, JSON.stringify(savedUi), 'utf-8');
+      writeFileSync(stateFile, JSON.stringify(sessions.cloneStateForOrigin(savedUi, startUrl)), 'utf-8');
       usedLogin = true;
       reusedSavedLogin = true;
       note = `已复用登录用例 ${managedLogin} 保存的登录态`;
@@ -1491,7 +1513,13 @@ export async function start(projectId, {
   }
   await observeTabs(rec);
   if (rec.approved_entry) checkPageScope(rec, new PageProbe().url());
-  const tree = await settledSnapshot(rec);
+  if ((usedLogin || stages.length) && !asLogin) {
+    await settlePostLoginModals();
+  }
+  let tree = await settledSnapshot(rec);
+  if ((usedLogin || stages.length) && !asLogin && /\[occluded:[^\]]*(?:shade|layer|modal|dialog|overlay|mask)/i.test(tree)) {
+    if ((await settlePostLoginModals()) > 0) tree = await snapshot(rec);
+  }
   saveRec(rec);
   page = { ...page, ...pageState() };
   const result = {
@@ -1636,6 +1664,55 @@ async function contextCommand(rec, command, rest) {
     }
     if (rest[0] === 'top') path = [];
     else if (rest[0] === 'parent') path = path.slice(0, -1);
+  } else if (command === 'frame' && (rest.length === 0 || (rest.length === 1 && (/^\d+$/.test(rest[0]) || ['active', 'visible'].includes(rest[0].toLowerCase()))))) {
+    const token = rest.length === 0 ? 'active' : rest[0].toLowerCase();
+    const indexArg = /^\d+$/.test(token) ? Number.parseInt(token, 10) : null;
+    const picked = await AttachedPage.open(sessionName(), rec, async (attached) => {
+      const rootHandle = await attached.root();
+      try {
+        return await rootHandle.evaluate(
+          new Function('root', '[idxArg]', `
+            const dom = (${DOM_JS})(root);
+            const doc = root.ownerDocument || root;
+            const win = doc.defaultView || window;
+            const allFrames = Array.from(root.querySelectorAll('iframe,frame'));
+            const isVis = (el) => {
+              if (!el.getClientRects().length) return false;
+              const r = el.getBoundingClientRect();
+              if (r.width <= 4 || r.height <= 4) return false;
+              const st = win.getComputedStyle(el);
+              return st.display !== 'none' && st.visibility !== 'hidden' && Number.parseFloat(st.opacity || '1') > 0;
+            };
+            const visFrames = allFrames.filter(isVis);
+            const activeTabFrames = visFrames.filter((el) => Boolean(el.closest('.layui-show,.el-tab-pane,.ant-tabs-tabpane-active,.tab-pane.active,.is-active,.active')));
+            const orderedVis = activeTabFrames.length && (idxArg === null || idxArg <= 1)
+              ? [...activeTabFrames, ...visFrames.filter((el) => !activeTabFrames.includes(el))]
+              : visFrames;
+            const wantIdx = idxArg === null || idxArg <= 1 ? 0 : idxArg - 1;
+            const chosen = orderedVis[wantIdx] ?? (orderedVis.length === 0 ? allFrames[wantIdx] : null);
+            if (!chosen) {
+              return { error: allFrames.length === 0 ? '当前页面没有 iframe' : '未找到第 ' + (wantIdx + 1) + ' 个可见 iframe（当前可见 ' + orderedVis.length + ' 个，总计 ' + allFrames.length + ' 个）' };
+            }
+            const desc = dom.describe(chosen);
+            let frameUrl = '';
+            try { frameUrl = chosen.contentWindow?.location?.href || chosen.getAttribute('src') || ''; } catch { frameUrl = chosen.getAttribute('src') || ''; }
+            return { locators: desc.locators, frameUrl };
+          `),
+          [indexArg],
+        );
+      } finally {
+        await rootHandle.dispose();
+      }
+    });
+    if (picked?.error || !picked?.locators?.length) {
+      throw new RecordError(picked?.error || '当前页面未找到可用 iframe', { code: 'locator_not_found' });
+    }
+    const cleanFrameUrl = browserConfig.fromBrowserLoopbackUrl(String(picked.frameUrl || ''));
+    path.push({
+      kind: 'frame',
+      locators: picked.locators,
+      ...(/^https?:\/\//i.test(cleanFrameUrl) ? { frame_url: cleanFrameUrl } : {}),
+    });
   } else {
     if (rest.length !== 1) throw new RecordError(`用法：browser ${command} <目标>，例如 browser ${command} '#container'`);
     const found = await resolveTarget(rec, rest[0], true);
@@ -1643,7 +1720,16 @@ async function contextCommand(rec, command, rest) {
   }
   await AttachedPage.open(sessionName(), { ...rec, context: path }, async (attached) => {
     const rootHandle = await attached.root();
-    await rootHandle.dispose();
+    try {
+      const lastSeg = path.at(-1);
+      if (lastSeg?.kind === 'frame' && !lastSeg.frame_url) {
+        const docUrl = await rootHandle.evaluate((r) => (r.ownerDocument || r)?.URL || '').catch(() => '');
+        const cleanUrl = browserConfig.fromBrowserLoopbackUrl(docUrl);
+        if (/^https?:\/\//i.test(cleanUrl)) lastSeg.frame_url = cleanUrl;
+      }
+    } finally {
+      await rootHandle.dispose();
+    }
   });
   if (JSON.stringify(path) !== JSON.stringify(rec.context ?? [])) Reflect.deleteProperty(rec, 'last_probe');
   rec.context = path;
@@ -1697,6 +1783,9 @@ async function scopedRead(rec, command, rest) {
 
 async function targetedStep(rec, command, rest, argv) {
   if (!rest.length) throw new RecordError(`${command} 需要目标，例如 @e3`);
+  if (rec.used_login && !rec.as_login && rec.steps.length === 0 && (command === 'click' || command === 'dblclick') && !rec.context?.length) {
+    await settlePostLoginModals(rest[0]);
+  }
   const found = await resolveTarget(rec, rest[0], true);
   const what = `${found.role || found.tag}「${found.name ?? ''}」`;
   if ((command === 'fill' || command === 'type') && !found.editable) {
@@ -1741,7 +1830,14 @@ async function targetedStep(rec, command, rest, argv) {
       earlyChange = await dispatch(rec, send, { captureMeta });
     }
   }
-  return [step, earlyChange, captureMeta.state_diff ?? null];
+  const stateDiff = captureMeta.state_diff ?? null;
+  if (Array.isArray(stateDiff?.resolved_locators) && stateDiff.resolved_locators.length > 0) {
+    step.locators = stateDiff.resolved_locators;
+  }
+  const publicDiff = stateDiff
+    ? Object.fromEntries(Object.entries(stateDiff).filter(([k]) => k !== 'resolved_locators'))
+    : null;
+  return [step, earlyChange, publicDiff];
 }
 
 async function resolveCaptchaTargets(rec, rest) {
@@ -2250,12 +2346,19 @@ async function runRecordedCommand(rec, args, config, { batch = false, includeSna
     let recent = 20;
     for (let i = 0; i < rest.length; i += 1) {
       const tok = String(rest[i]);
-      if (tok === '--recent' && i + 1 < rest.length) {
-        recent = Number.parseInt(String(rest[++i]), 10) || 20;
+      if (tok === '--recent') {
+        if (i + 1 >= rest.length || !/^[1-9]\d*$/.test(String(rest[i + 1]))) {
+          throw new RecordError('browser diag --recent 需要正整数，例如 browser diag --recent 20');
+        }
+        recent = Number.parseInt(String(rest[++i]), 10);
       } else if (tok.startsWith('--recent=')) {
-        recent = Number.parseInt(tok.slice('--recent='.length), 10) || 20;
-      } else if (/^\d+$/.test(tok)) {
-        recent = Number.parseInt(tok, 10) || 20;
+        const val = tok.slice('--recent='.length);
+        if (!/^[1-9]\d*$/.test(val)) throw new RecordError('browser diag --recent 需要正整数');
+        recent = Number.parseInt(val, 10);
+      } else if (/^[1-9]\d*$/.test(tok)) {
+        recent = Number.parseInt(tok, 10);
+      } else {
+        throw new RecordError(`未知 diag 参数 ${tok}；用法：autoskill browser diag [--recent <N>]`);
       }
     }
     const diag = agent.call(sessionName(), ['diag', String(recent)]);
@@ -2730,13 +2833,13 @@ async function planDesign(rec, planCase, { planMod = null, planExecMod = null } 
 function requireDesign(rec, title, module, planCase, input) {
   rejectPostHocDesignFlag(input);
   if (!planCase) {
-    if (rec.as_login || rec.explore) {
+    if (rec.as_login || rec.explore || !rec.plan_at_start) {
       rec.test_case_document = {
-        module: module || (rec.as_login ? '登录' : '探索'),
+        module: module || (rec.as_login ? '登录' : (rec.explore ? '探索' : '默认')),
         description: title,
-        preconditions: rec.as_login ? '访客未登录目标系统' : '页面可正常访问',
-        steps: [rec.as_login ? '输入登录凭据并完成登录进入系统首页' : '在授权范围内完成页面探索检查'],
-        expected: rec.as_login ? '登录成功并进入已登录页面' : '页面状态与探索预期一致',
+        preconditions: rec.as_login ? '访客未登录目标系统' : (rec.used_login ? '测试账号已登录目标系统' : '页面可正常访问'),
+        steps: [rec.as_login ? '输入登录凭据并完成登录进入系统首页' : (rec.explore ? '在授权范围内完成页面探索检查' : '执行目标模块页面交互并核对业务状态')],
+        expected: rec.as_login ? '登录成功并进入已登录页面' : (rec.explore ? '页面状态与探索预期一致' : '目标页面交互正常且业务预期核对通过'),
       };
     } else {
       throw new RecordError('正式业务录制必须先完成用例设计并在 record start --plan <编号> 绑定已冻结的设计，禁止跳过设计直接录制');
@@ -2814,8 +2917,12 @@ export async function stop(title, optionsOrModule = {}, maybeCategory = '', mayb
       const startObj = new URL(rec.start_url, base);
       const landedRoute = landed ? `${landed.pathname}${landed.hash}` : '';
       const startRoute = `${startObj.pathname}${startObj.hash}`;
-      if (landed && sameOriginOrHttpsUpgrade(current, base.href) && !landed.pathname.startsWith('//') && landedRoute !== startRoute) {
-        rec.login_landing_path = landedRoute;
+      if (landed && sameOriginOrHttpsUpgrade(current, base.href) && !landed.pathname.startsWith('//')) {
+        if (landed.origin !== base.origin) {
+          rec.login_landing_path = `${landed.origin}${landedRoute}`;
+        } else if (landedRoute !== startRoute) {
+          rec.login_landing_path = landedRoute;
+        }
       }
     }
     rec.network_evidence = await capture.stop(rec.network_capture);
@@ -2835,13 +2942,14 @@ export async function stop(title, optionsOrModule = {}, maybeCategory = '', mayb
   const taskReports = taskReportsMod ?? await import('../task-reports.mjs');
   let planFolderPath = null;
   const summary = withProjectLock(rec.project_id, () => {
+    const compactedRec = { ...rec, steps: compactReplaySteps(rec), raw_steps: rec.steps };
     const replaySource = networkEvidence.compilerSource(null, rec.network_evidence);
-    const { observed_api, ...built } = compiler.build(rec.project_id, { ...rec, steps: compactReplaySteps(rec), raw_steps: rec.steps }, replaySource, state, title.trim(), module, category);
+    const { observed_api, ...built } = compiler.build(rec.project_id, compactedRec, replaySource, state, title.trim(), module, category);
     candidatePublication.stage(rec.project_id, built.candidates, built.candidate_auth, { ...built.candidate_source, observed_api }, { candidateId: built.candidate_id });
     if (deferReports) {
       built.test_report = { deferred: true };
     } else {
-      built.test_report = (taskReports.forRecording ?? taskReports.for_recording)(rec.project_id, rec, built.candidates);
+      built.test_report = (taskReports.forRecording ?? taskReports.for_recording)(rec.project_id, compactedRec, built.candidates);
     }
     if (effectivePlanCase) {
       planFolderPath = dirname(runner.planFolder(rec.test_case_document.source.file));

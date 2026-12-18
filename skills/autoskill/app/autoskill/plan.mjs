@@ -814,6 +814,7 @@ function updateExistingDelivery(existingExec, projectId, info, items, sourceDocH
     manual_marks: isRecord(existingExec.manual_marks) ? { ...existingExec.manual_marks } : {},
     rows: nextRows,
   };
+  planExecution.compactBindings(nextValue);
   executionInputs.writeJson(planExecution._file(root), nextValue);
   planExecution._save(nextValue, { root });
   planExecution.register(nextValue, { root });
@@ -1865,6 +1866,26 @@ export function bindExecution(planCase, projectId, candidateCase, runId, options
     }, root));
   } catch (error) {
     return { error: error.message, case: planCase, run_id: runId };
+  }
+}
+
+/** Bind many design rows in one workbook cycle (keeps batch case submit linear). */
+export function bindExecutionBatch(entries, projectId, options = {}) {
+  const { folder = null, candidateId = null, candidate_id = null, root = workspace() } = options;
+  const cid = candidateId ?? candidate_id ?? null;
+  const list = Array.isArray(entries) ? entries : [];
+  try {
+    return useFolder(folder || _folder(root), () => _sheet_lock(
+      projectId,
+      () => planExecution.bindBatch(
+        list.map((entry) => ({ planCase: entry.planCase, candidateCase: entry.candidateCase, runId: entry.runId ?? null })),
+        projectId,
+        { candidateId: cid, root },
+      ),
+      root,
+    ));
+  } catch (error) {
+    return list.map((entry) => ({ error: error.message, case: entry?.planCase, run_id: entry?.runId ?? null }));
   }
 }
 

@@ -4,13 +4,22 @@
 
 ## 插件做什么
 
-把 `skills/autoskill` 注册为 DSH 技能，启动本机仪表盘，在侧边栏注册两个面板（仪表盘、定时任务），并将工作区及宿主上下文传给技能。面板内容是 `http://127.0.0.1:<端口>` 的页面。
+把 `skills/autoskill` 注册为 DSH 技能，启动本机仪表盘，在侧边栏只注册「autoSkill 仪表盘」一个入口，并将工作区及宿主上下文传给技能。仪表盘通过 DSH 自带的右侧栏 Browser 打开 `http://127.0.0.1:<端口>`，定时任务在仪表盘内管理。
 
 仪表盘进程同时是「后台服务」：DSH 把智能体的命令放在沙箱里执行时，autoskill 命令会把自己转交给这个在沙箱外的进程执行（见 `skills/autoskill/references/commands.md`「在受限沙箱里」）。
 
 `host-adapter.mjs` 还负责处理持久 `host_outbox`：将定时任务回执交给指定 DSH 会话，保存投递意图，调用宿主 prompt，确认 flush 并回传收据。未知投递先查询宿主证据，不盲目重发。消息送达与 workflow/业务完成分开记录。
 
 插件不另配模型 SDK 或密钥，AI 推理由 DSH 宿主承担。录制由智能体按 `SKILL.md` 调用 CLI；确定性 UI/API/原生执行由独立 Node.js 24 进程处理。autoSkill scheduler 是唯一时钟，DSH adapter 不创建第二份周期计划，但维护和判定任务会进入 DSH 会话。宿主需正在运行，这不包含唤醒电脑或启动已退出的 DSH。
+
+## 2026-12-17 的 0.2 / 0.3 兼容约束与冒烟验证
+
+- `package.json` 的 `engines.dsh` 为 `^0.2.2-rc.1 || ^0.3.0-alpha.1`；声明平台为 `win32`、`linux`。这只表示目标范围，不代表 0.2 的每个预发布版本都已逐项验收。
+- 新增原生 `Config`（`port`、`node`、`workspace`，`port` 默认 8787 且要求 1024–65535 的整数）；0.3.0-rc.3 上重载插件后，`Config.listConfigs` 的 `include:autoskill` 状态为 `schema`，配置字段可被宿主校验。
+- 新增中文展示元数据 `locale/zh.json` 和项目自有图标。按使用者要求只维护中文，不提供英文翻译。
+- DSH 内的 `main` 面板不再嵌入 iframe：点击侧栏入口时，通过宿主公开的 `ctx.sidebarRight.openTab('browser', { params: { url } })` 在 DSH 自带的右侧栏 Browser 标签中打开 `http://127.0.0.1:<端口>/#/<页面>`，不需要再点一次链接；无法打开侧栏 Browser 时保留普通新标签链接作为回退。`cordis.patch.yml` 显式启用 DSH 自带的 `ui-sidebar-browser` 行（Web 默认关闭，Desktop 默认开启）。独立仪表盘（包括其 `embed=1` 页面）保持不变。
+- 在隔离环境中实测 DSH `0.2.2-rc.1` 与 `0.2.2-rc.5`：用 `--patch` 将仪表盘端口改到独立端口后，两版宿主都成功加载插件，`/api/autoskill.host` 返回 200 并给出实际仪表盘地址；宿主退出后仪表盘进程也退出。
+- 0.2 两版的三个原生工具真实调用、`/autoskill-use` 交互与 UI 逐项视觉检查仍未完成，不能把本节的启动冒烟验证当成全链路验收。
 
 ## 依据的接口
 
@@ -29,6 +38,8 @@
 v2.2.1 全项目回归：Python 486 项通过、无失败或跳过，Node 16 项和三项静态检查通过（历史详细报告已归档于仓库 Git 历史）。
 
 ## 升级后的内嵌页面缓存（v2.2.2）
+
+> 历史记录：2026-12-17 起 DSH 面板已不再内嵌 iframe，只保留原生入口并在独立标签页打开 8787 仪表盘。以下缓存机制仍作用于独立仪表盘页面。
 
 使用者确认过：外部浏览器 8787 显示新版 Apple UI，DSH 显示旧 UI，清缓存后恢复。旧实现只有 API 禁止缓存，HTML/CSS/JS 使用固定 URL，不能根据包内容正确就推断已加载的 WebView 页面已经更新。
 

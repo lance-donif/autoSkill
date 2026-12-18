@@ -988,6 +988,32 @@ function joinRelative(baseUrl, relativeUrl) {
 
 const WINDOWS_DRIVE_URL = /^#?[A-Za-z]:[\\/]/;
 
+function normalizeRebaseAuthorities(rebase) {
+  const list = Array.isArray(rebase) ? rebase : (rebase ? [rebase] : []);
+  const authorities = new Set();
+  for (const item of list) {
+    if (typeof item !== 'string' || !item.trim()) continue;
+    const rec = splitUrl(item.trim());
+    if (WEB_SCHEMES.includes(rec.scheme) && rec.authority) {
+      authorities.add(rec.authority.toLowerCase());
+    } else if (!rec.scheme && !rec.authority && rec.path && !rec.path.includes('/')) {
+      authorities.add(rec.path.toLowerCase());
+    }
+  }
+  return authorities;
+}
+
+export function rebase_origins(config) {
+  if (!isObject(config)) return null;
+  const env = isObject(config._environment) ? config._environment : {};
+  const list = [
+    env.recorded_base_url,
+    ...(Array.isArray(env.recorded_origins) ? env.recorded_origins : []),
+    ...(Array.isArray(config.recorded_origins) ? config.recorded_origins : []),
+  ].filter((item) => typeof item === 'string' && item.trim());
+  return list.length ? [...new Set(list)] : null;
+}
+
 export function absolute_url(url, base_url, rebase = null) {
   if (typeof url === 'string' && WINDOWS_DRIVE_URL.test(url.trim())) {
     throw new ValueError(
@@ -997,16 +1023,52 @@ export function absolute_url(url, base_url, rebase = null) {
   }
   const parts = splitUrl(url);
   if (parts.scheme) {
-    const recorded = rebase ? splitUrl(rebase) : null;
-    if (recorded && base_url && WEB_SCHEMES.includes(parts.scheme)
-      && parts.scheme === recorded.scheme && parts.authority === recorded.authority) {
-      const { scheme, authority } = splitUrl(base_url);
-      return assembleUrl({ ...parts, scheme, authority });
+    if (base_url && WEB_SCHEMES.includes(parts.scheme) && parts.authority) {
+      const target = splitUrl(base_url);
+      if (WEB_SCHEMES.includes(target.scheme) && target.authority) {
+        const recordedAuthorities = normalizeRebaseAuthorities(rebase);
+        if (recordedAuthorities.has(parts.authority.toLowerCase())) {
+          return assembleUrl({ ...parts, scheme: target.scheme, authority: target.authority });
+        }
+      }
     }
     return url;
   }
   if (!base_url) throw new ValueError('用例使用了相对地址，但项目没有设置目标地址');
   return joinRelative(base_url.replace(/\/+$/, '') + '/', url.replace(/^\/+/, ''));
+}
+
+function escapeRegExpLiteral(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function rebase_expected_url(expected, base_url, rebase = null) {
+  if (typeof expected !== 'string' || !expected || !base_url) return expected;
+  const target = splitUrl(base_url);
+  if (!WEB_SCHEMES.includes(target.scheme) || !target.authority) return expected;
+  const authorities = normalizeRebaseAuthorities(rebase);
+  if (!authorities.size) return expected;
+  if (splitUrl(expected).scheme) {
+    const fullRebased = absolute_url(expected, base_url, rebase);
+    if (fullRebased !== expected) return fullRebased;
+  }
+  for (const auth of authorities) {
+    if (auth === target.authority.toLowerCase()) continue;
+    const esc = escapeRegExpLiteral(auth);
+    const originRe = new RegExp(`https?:\\/\\/${esc}(?=[/?#]|$)`, 'gi');
+    if (originRe.test(expected)) {
+      return expected.replace(originRe, `${target.scheme}://${target.authority}`);
+    }
+    const protoRelRe = new RegExp(`^\\/\\/${esc}(?=[/?#]|$)`, 'i');
+    if (protoRelRe.test(expected)) {
+      return expected.replace(protoRelRe, `//${target.authority}`);
+    }
+    const bareAuthRe = new RegExp(`^${esc}(?=[/?#]|$)`, 'i');
+    if (bareAuthRe.test(expected)) {
+      return expected.replace(bareAuthRe, target.authority);
+    }
+  }
+  return expected;
 }
 
 export function origin_of(url) {

@@ -13,6 +13,7 @@ import {
 } from './host-operations.mjs';
 import { hostSessionId } from './host-service.mjs';
 
+// Single source of truth: re-export from host-operations.mjs (superset incl. diag / run-cases / steps).
 export { ALLOWED_BROWSER_COMMANDS };
 
 const text = (value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }];

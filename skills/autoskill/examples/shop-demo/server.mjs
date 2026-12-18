@@ -257,10 +257,16 @@ export function buildBugMap(spec = 'default') {
     return map;
   }
   if (spec === true || spec === 'all') {
-    for (const name of BUG_DEFINITIONS) map[name] = true;
+    for (const name of ALL_BUG_DEFINITIONS) map[name] = true;
     return map;
   }
   if (!spec || spec === 'none') return map;
+  if (Array.isArray(spec)) {
+    for (const item of spec) {
+      if (typeof item === 'string' && item in map) map[item] = true;
+    }
+    return map;
+  }
   if (typeof spec === 'string') {
     for (const item of spec.split(',').map((s) => s.trim()).filter(Boolean)) {
       if (item in map) map[item] = true;
@@ -268,7 +274,7 @@ export function buildBugMap(spec = 'default') {
     return map;
   }
   if (typeof spec === 'object') {
-    for (const name of BUG_DEFINITIONS) {
+    for (const name of ALL_BUG_DEFINITIONS) {
       if (name in spec) map[name] = Boolean(spec[name]);
     }
   }
@@ -317,7 +323,11 @@ function parseJsonBody(raw) {
   if (!raw.length) return {};
   const text = raw.toString('utf8').trim();
   if (!text) return {};
-  return JSON.parse(text);
+  const parsed = JSON.parse(text);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('json_object_required');
+  }
+  return parsed;
 }
 
 function parseCookies(header) {
@@ -363,7 +373,7 @@ function createState(bugsSpec, adminKey) {
 }
 
 function resetBusinessData(state, { keepBugs = true, keepSessions = false } = {}) {
-  if (!keepBugs) state.bugs = buildBugMap('default');
+  if (!keepBugs) state.bugs = buildBugMap('none');
   if (!keepSessions) state.sessions.clear();
   state.captchas.clear();
   state.products = PRODUCTS_SEED.map((item) => ({ ...item }));
@@ -527,7 +537,7 @@ function applyBugUpdates(state, body) {
     state.bugs = buildBugMap('none');
   }
   if (body.bugs && typeof body.bugs === 'object') {
-    for (const name of BUG_DEFINITIONS) {
+    for (const name of ALL_BUG_DEFINITIONS) {
       if (name in body.bugs) state.bugs[name] = Boolean(body.bugs[name]);
     }
   }
@@ -1372,8 +1382,12 @@ async function handleRequest(req, res, state) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     try {
       body = parseJsonBody(await readBody(req));
-    } catch {
-      return sendError(req, res, 400, 'BAD_JSON', '请求体必须是有效 JSON');
+    } catch (err) {
+      if (res.headersSent || res.destroyed) return true;
+      if (err?.message === 'body_too_large') {
+        return sendError(req, res, 413, 'PAYLOAD_TOO_LARGE', '请求体超过最大限制');
+      }
+      return sendError(req, res, 400, 'BAD_JSON', '请求体必须是有效 JSON 对象');
     }
   }
 

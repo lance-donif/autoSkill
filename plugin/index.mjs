@@ -7,6 +7,7 @@ import { readFile } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import z from './vendor/schemastery.mjs';
 import { defaultWorkspace, SKILL_DIR, skillAppModuleUrl, workspaceFor } from './data-root.mjs';
 import { attachHostAdapter } from './host-adapter.mjs';
 import { attachHostBackend } from './host-backend.mjs';
@@ -18,6 +19,11 @@ export { defaultWorkspace, findSkillDir, PACKAGE_ROOT, SKILL_DIR, skillAppModule
 
 export const name = 'autoskill';
 export const inject = ['skills'];
+export const Config = z.object({
+  port: z.number().min(1024).max(65535).default(8787).description('本机 autoSkill 仪表盘监听端口，范围 1024–65535。'),
+  node: z.string().description('可选的 Node.js 24 可执行文件路径；省略时使用内置运行时。'),
+  workspace: z.string().description('可选的 autoSkill 数据目录；省略时使用环境变量 AUTOSKILL_WORKSPACE 或默认用户数据目录。'),
+});
 
 /** Register the product and its rules, with user case sheets owned by the selected data root. */
 export async function bundledSkills(skillDir = SKILL_DIR, runtime = null) {
@@ -186,7 +192,6 @@ export function registerSkills(ctx, skills) {
 
 // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: preserved tooling/test harness control flow
 export async function apply(ctx, config = {}) {
-  const isHostContext = typeof ctx?.effect === 'function';
   let hostStatus = { status: 503, code: 'dashboard_starting' };
   function startupFailed(message) {
     hostStatus = { status: 503, code: 'dashboard_start_failed', error: message };
@@ -197,19 +202,13 @@ export async function apply(ctx, config = {}) {
   try {
     spec = runtimeSpec(config);
   } catch (error) {
-    if (isHostContext) {
-      startupFailed('autoSkill 配置无效：' + (error?.message ?? String(error)));
-      return;
-    }
-    throw error;
+    const message = 'autoSkill 配置无效：' + (error?.message ?? String(error));
+    ctx.logger?.warn?.(message);
+    throw new Error(message);
   }
   if (!spec.node) {
     const err = missingRuntimeError(spec, SKILL_DIR);
-    if (isHostContext) {
-      emitRuntimeLog(spec.workspace, 'warn', 'plugin.start_skipped', { err: err.message });
-      startupFailed(err.message);
-      return;
-    }
+    emitRuntimeLog(spec.workspace, 'warn', 'plugin.start_skipped', { err: err.message });
     throw err;
   }
   const instance = randomUUID();
@@ -219,11 +218,6 @@ export async function apply(ctx, config = {}) {
   if (win32Mod?.createKillOnCloseJob) {
     try { jobHandle = win32Mod.createKillOnCloseJob(); } catch { jobHandle = null; }
   }
-  const child = spawn(spec.node, spec.args, { cwd: spec.cwd, windowsHide: true, stdio: ['pipe', 'ignore', 'inherit'],
-    env: { ...process.env, ...spec.env, AUTOSKILL_INSTANCE_ID: instance, AUTOSKILL_HOST_PIPE: '1' } });
-  if (jobHandle && child.pid && win32Mod?.assignPidToJob) {
-    try { win32Mod.assignPidToJob(jobHandle, child.pid); } catch { /* ignore */ }
-  }
   const releaseJob = () => {
     if (jobHandle && win32Mod?.closeHandle) {
       const h = jobHandle;
@@ -232,8 +226,11 @@ export async function apply(ctx, config = {}) {
     }
   };
   let exited = false;
+  let everConnected = false;
   let respawnCount = 0;
-  let activeChild = child;
+  let respawnTimer = null;
+  let stopPromise = null;
+  let activeChild = null;
   let exitReason;
   let force;
   const onHostExit = () => {
@@ -241,67 +238,88 @@ export async function apply(ctx, config = {}) {
     jobHandle = null;
   };
   process.once('exit', onHostExit);
-  const closed = new Promise((resolveDone) => {
-    // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: one exit handler for every way the host process ends
-    function done(codeOrError, signal) {
+
+  function startChild() {
+    const child = spawn(spec.node, spec.args, { cwd: spec.cwd, windowsHide: true, stdio: ['pipe', 'ignore', 'inherit'],
+      env: { ...process.env, ...spec.env, AUTOSKILL_INSTANCE_ID: instance, AUTOSKILL_HOST_PIPE: '1' } });
+    activeChild = child;
+    exited = false;
+    if (jobHandle && child.pid && win32Mod?.assignPidToJob) {
+      try { win32Mod.assignPidToJob(jobHandle, child.pid); } catch { /* ignore */ }
+    }
+    child.stdin.on('error', () => undefined);
+    // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: one exit handler for every way the child process ends
+    const handleExit = (codeOrError, signal) => {
+      if (activeChild !== child) return;
       exited = true;
       clearTimeout(force);
-      process.off('exit', onHostExit);
       releaseJob();
       const unexpected = !lifetime.signal.aborted;
       const failed = codeOrError instanceof Error || (typeof codeOrError === 'number' && codeOrError !== 0);
       exitReason = codeOrError instanceof Error ? codeOrError.message : signal ?? codeOrError;
-      if (unexpected && hostStatus.dashboard_origin && !lifetime.signal.aborted) {
+      emitRuntimeLog(spec.workspace, unexpected || failed ? 'warn' : 'info', 'plugin.exit', {
+        status: codeOrError instanceof Error ? undefined : codeOrError,
+        err: codeOrError instanceof Error ? codeOrError.message : undefined,
+        meta: { signal: signal ?? undefined, unexpected },
+      });
+      if (unexpected && everConnected) {
         startupFailed('autoSkill 仪表盘进程已退出，正在尝试自动拉起...');
-        if (respawnCount < 3) {
+        if (respawnCount < 3 && respawnTimer === null) {
           respawnCount += 1;
-          setTimeout(() => {
+          respawnTimer = setTimeout(() => {
+            respawnTimer = null;
             if (!lifetime.signal.aborted) {
               void respawnDashboard().catch(() => undefined);
             }
           }, 500).unref();
         }
       }
-      emitRuntimeLog(spec.workspace, unexpected || failed ? 'warn' : 'info', 'plugin.exit', {
-        status: codeOrError instanceof Error ? undefined : codeOrError,
-        err: codeOrError instanceof Error ? codeOrError.message : undefined,
-        meta: { signal: signal ?? undefined, unexpected },
-      });
-      resolveDone();
-    }
-    child.once('error', done);
-    child.once('exit', done);
-    child.stdin.on('error', () => undefined);
-  });
+    };
+    child.once('error', (error) => handleExit(error));
+    child.once('exit', (code, signal) => handleExit(code, signal));
+    return child;
+  }
+
+  startChild();
+
   function stop() {
-    if (!lifetime.signal.aborted) {
-      lifetime.abort();
-      if (!exited) {
-        try { activeChild.stdin.end(); } catch { /* ignore */ }
+    if (stopPromise) return stopPromise;
+    stopPromise = (async () => {
+      if (!lifetime.signal.aborted) {
+        lifetime.abort();
+        clearTimeout(respawnTimer);
+        respawnTimer = null;
+        process.off('exit', onHostExit);
+      }
+      if (exited) {
+        releaseJob();
+        return;
+      }
+      const child = activeChild;
+      await new Promise((resolveDone) => {
+        let waitTimer = null;
+        const finish = () => {
+          clearTimeout(waitTimer);
+          resolveDone();
+        };
+        child.once('exit', finish);
+        child.once('error', finish);
+        waitTimer = setTimeout(finish, FORCE_KILL_TIMEOUT_MS + 1000);
+        try { child.stdin.end(); } catch { /* ignore */ }
         force = setTimeout(() => {
-          killProcessTree(activeChild, jobHandle, win32Mod);
+          killProcessTree(child, jobHandle, win32Mod);
           jobHandle = null;
         }, FORCE_KILL_TIMEOUT_MS);
         force.unref();
-      } else {
-        releaseJob();
-      }
-    }
-    return closed;
+      });
+      releaseJob();
+    })();
+    return stopPromise;
   }
 
   async function respawnDashboard() {
     if (lifetime.signal.aborted) return;
-    const nextChild = spawn(spec.node, spec.args, { cwd: spec.cwd, windowsHide: true, stdio: ['pipe', 'ignore', 'inherit'],
-      env: { ...process.env, ...spec.env, AUTOSKILL_INSTANCE_ID: instance, AUTOSKILL_HOST_PIPE: '1' } });
-    activeChild = nextChild;
-    exited = false;
-    if (jobHandle && nextChild.pid && win32Mod?.assignPidToJob) {
-      try { win32Mod.assignPidToJob(jobHandle, nextChild.pid); } catch { /* ignore */ }
-    }
-    nextChild.once('error', (err) => { exited = true; startupFailed('autoSkill 仪表盘重连失败：' + err.message); });
-    nextChild.once('exit', () => { exited = true; });
-    nextChild.stdin.on('error', () => undefined);
+    startChild();
     const retryDeadline = performance.now() + 15000;
     while (!exited && !lifetime.signal.aborted && performance.now() < retryDeadline) {
       try {
@@ -310,13 +328,18 @@ export async function apply(ctx, config = {}) {
           const b = await res.json();
           if (b?.name === 'autoSkill' && b.instance === instance) {
             hostStatus = { dashboard_origin: spec.origin };
-            respawnCount = 0;
+            everConnected = true;
             emitRuntimeLog(spec.workspace, 'info', 'plugin.respawn', { meta: { port: spec.port } });
             return;
           }
         }
       } catch { /* waiting */ }
       await delay(300, undefined, { signal: lifetime.signal }).catch(() => undefined);
+    }
+    if (!exited && !lifetime.signal.aborted) {
+      startupFailed('autoSkill 仪表盘进程重连超时，请检查运行日志后重新启用插件。');
+      killProcessTree(activeChild, jobHandle, win32Mod);
+      jobHandle = null;
     }
   }
 
@@ -342,6 +365,7 @@ export async function apply(ctx, config = {}) {
         attachHostAdapter(ctx, connected, context);
         attachHostBackend(ctx, connected, { runtimeContext: context, includeHost: false });
         hostStatus = { dashboard_origin: connected.origin };
+        everConnected = true;
         emitRuntimeLog(connected.workspace, 'info', 'plugin.start', { meta: { port: spec.port } });
         ctx.logger?.info?.('autoSkill dashboard ready at ' + spec.origin);
         return;
@@ -352,10 +376,6 @@ export async function apply(ctx, config = {}) {
     disposeSkills(skillDisposers);
     emitRuntimeLog(spec.workspace, 'error', 'plugin.start_failed', { err: error?.message ?? String(error) });
     await stop();
-    if (isHostContext) {
-      startupFailed('autoSkill 启动失败：' + (error?.message ?? String(error)));
-      return;
-    }
     throw error;
   }
   if (lifetime.signal.aborted) return;
@@ -365,9 +385,5 @@ export async function apply(ctx, config = {}) {
     ? 'autoSkill 仪表盘进程在握手前退出（' + (exitReason ?? '无退出信息') + '），请检查运行日志后重新启用插件。'
     : 'autoSkill 仪表盘在 ' + (DASHBOARD_STARTUP_TIMEOUT_MS / 1000) + ' 秒内未完成端口 ' + spec.port + ' 的启动握手，请检查运行日志后重新启用插件。';
   emitRuntimeLog(spec.workspace, 'error', 'plugin.start_failed', { err: message, meta: { port: spec.port, exitedAtStartup } });
-  if (isHostContext) {
-    startupFailed(message);
-    return;
-  }
   throw new Error(message);
 }

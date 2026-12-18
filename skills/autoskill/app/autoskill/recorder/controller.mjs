@@ -104,10 +104,12 @@ export async function getDiag(controllerState, { recent = 20 } = {}) {
   const recentResponses = buf.responses.slice(-limit);
   const anomalies = [];
   for (const r of buf.responses) {
+    const isRedirectOrNoContent = r.status === 204 || (r.status >= 300 && r.status < 400);
     const mime = String(r.contentType || '').toLowerCase().split(';', 1)[0].trim();
     const isDocOrFrame = r.resourceType === 'document' || r.resourceType === 'iframe';
-    const isZero = r.contentLength !== null && String(r.contentLength).trim() === '0';
-    const isNonHtmlDoc = isDocOrFrame && Boolean(mime) && mime !== 'text/html' && mime !== 'application/xhtml+xml' && mime !== 'text/plain';
+    const isZero = !isRedirectOrNoContent && r.contentLength !== null && String(r.contentLength).trim() === '0';
+    const isNonHtmlDoc = !isRedirectOrNoContent && isDocOrFrame && Boolean(mime)
+      && !['text/html', 'application/xhtml+xml', 'text/plain', 'image/svg+xml', 'application/pdf', 'application/xml', 'text/xml'].includes(mime);
     if (r.status >= 400 || (isDocOrFrame && (isZero || isNonHtmlDoc))) {
       anomalies.push({
         kind: r.status >= 400 ? 'http_error' : (isNonHtmlDoc ? 'non_html_document' : 'zero_byte_document'),
@@ -118,6 +120,12 @@ export async function getDiag(controllerState, { recent = 20 } = {}) {
   for (const f of buf.failed) {
     anomalies.push({ kind: 'request_failed', ...f });
   }
+  const activeDialog = controllerState?.dialog
+    ? {
+        type: String(controllerState.dialog.type?.() || 'dialog'),
+        message: String(controllerState.dialog.message?.() || ''),
+      }
+    : null;
   const frames = [];
   if (page && typeof page.frames === 'function') {
     const main = typeof page.mainFrame === 'function' ? page.mainFrame() : null;
@@ -125,15 +133,20 @@ export async function getDiag(controllerState, { recent = 20 } = {}) {
       const fUrl = fromBrowserLoopbackUrl(frame.url?.() || '');
       let bodyTextLen = null;
       let readyState = '';
-      try {
-        const info = await frame.evaluate(() => ({
-          len: (document.body?.textContent || '').trim().length,
-          readyState: document.readyState || '',
-        }));
-        bodyTextLen = info.len;
-        readyState = info.readyState;
-      } catch {
-        bodyTextLen = null;
+      let hasVisualChildren = false;
+      if (!activeDialog) {
+        try {
+          const info = await frame.evaluate(() => {
+            const text = (document.body?.innerText || '').trim();
+            const visual = Boolean(document.body?.querySelector('iframe,frame,canvas,svg,img,input,table,video'));
+            return { len: text.length, readyState: document.readyState || '', visual };
+          });
+          bodyTextLen = info.len;
+          readyState = info.readyState;
+          hasVisualChildren = Boolean(info.visual);
+        } catch {
+          bodyTextLen = null;
+        }
       }
       const isAboutBlank = !fUrl || fUrl === 'about:blank';
       frames.push({
@@ -142,7 +155,7 @@ export async function getDiag(controllerState, { recent = 20 } = {}) {
         isMain: frame === main,
         readyState,
         bodyTextLen,
-        blank: bodyTextLen === 0 && !isAboutBlank,
+        blank: !activeDialog && bodyTextLen === 0 && !hasVisualChildren && !isAboutBlank,
       });
     }
   }
@@ -152,6 +165,7 @@ export async function getDiag(controllerState, { recent = 20 } = {}) {
     downloads: buf.downloads.slice(-limit),
     errors: buf.errors.slice(-limit),
     frames,
+    ...(activeDialog ? { active_dialog: activeDialog } : {}),
   };
 }
 let profile;

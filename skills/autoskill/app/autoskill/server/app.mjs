@@ -109,7 +109,7 @@ function readPackageVersion() {
       // Try next package manifest.
     }
   }
-  return '3.4.10';
+  return '3.4.11';
 }
 
 const __version__ = readPackageVersion();
@@ -122,7 +122,7 @@ const RAW_DENIED = new Set([
 ]);
 const RAW_ALLOWED_COMMANDS = new Set([
   'open', 'navigate', 'goto', 'reload', 'back', 'forward',
-  'snapshot', 'discover', 'click', 'dblclick', 'hover', 'focus',
+  'snapshot', 'discover', 'diag', 'click', 'dblclick', 'hover', 'focus',
   'fill', 'type', 'select', 'check', 'uncheck', 'press',
   'upload', 'drag', 'wait', 'assert', 'dialog', 'captcha',
   'auth-transfer', 'tab', 'scroll', 'scrollintoview', 'mouse',
@@ -2694,31 +2694,25 @@ function cancelBrowserIdleTimer(browserSession) {
 function resolveOrAutoBindProject({ projectId = '', hostSessionId = '', taskSessionId = '', browserSession = '', targetUrl: rawTargetUrl = '', dshHost = false } = {}) {
   const targetUrl = browserConfig.fromBrowserLoopbackUrl(String(rawTargetUrl || '').trim());
   const rawPid = String(projectId || '').trim();
-  const requestedSlug = /^[a-zA-Z0-9][a-zA-Z0-9_-]{1,39}$/.test(rawPid) && !/^(?:dsh-|session-|task-)/i.test(rawPid)
-    ? rawPid
-    : '';
-  let pid = rawPid;
+  const isExplicitSlug = Boolean(rawPid && !/^(?:dsh-|session-|task-)/i.test(rawPid));
+  const normSlug = rawPid.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/-+/g, '-').replace(/^-+|-+$/g, '');
+  let requestedSlug = isExplicitSlug && /^[a-z0-9][a-z0-9-]{1,39}$/.test(normSlug) ? normSlug : '';
+  const hasHttpUrl = /^https?:\/\//i.test(targetUrl);
+  const targetSite = hasHttpUrl ? projects.siteOf(targetUrl) : '';
   const existingList = projects.listProjects();
   const exists = (id) => Boolean(id && existingList.some((p) => p.id === id));
-
-  if (pid && !exists(pid)) {
-    // AI passed an uncreated project_id or hallucinated session id -> recover or auto-create below
-    pid = '';
-  }
-  if (pid && /^https?:\/\//i.test(targetUrl)) {
+  const siteMatches = (candId) => {
+    if (!targetSite) return true;
     try {
-      const targetSite = projects.siteOf(targetUrl);
-      const curInfo = projects.getProject(pid);
-      const curCfg = projects.config(pid);
-      const knownSites = [curInfo?.base_url, curInfo?.start_url, ...(curCfg?.allowed_origins ?? [])]
-        .map((u) => projects.siteOf(u))
-        .filter(Boolean);
-      if (targetSite && knownSites.length > 0 && !knownSites.includes(targetSite)) {
-        pid = '';
-      }
-    } catch { /* keep pid if inspection fails */ }
-  }
-  if (!pid && /^https?:\/\//i.test(targetUrl)) {
+      const curInfo = projects.getProject(candId);
+      const curCfg = projects.config(candId);
+      const known = [curInfo?.base_url, curInfo?.start_url, ...(curCfg?.allowed_origins ?? [])].map((u) => projects.siteOf(u)).filter(Boolean);
+      return known.length === 0 || known.includes(targetSite);
+    } catch { return true; }
+  };
+  let pid = exists(rawPid) ? rawPid : (requestedSlug && exists(requestedSlug) ? requestedSlug : '');
+  if (pid && hasHttpUrl && !siteMatches(pid)) { pid = ''; requestedSlug = ''; }
+  if (!pid && hasHttpUrl) {
     const matched = projects.sameSite(targetUrl);
     const matchedId = typeof matched === 'string' ? matched : String(matched?.id || '');
     if (matchedId && exists(matchedId)) {
@@ -2727,22 +2721,20 @@ function resolveOrAutoBindProject({ projectId = '', hostSessionId = '', taskSess
       try {
         const u = new URL(targetUrl);
         const hostSlug = u.hostname.replace(/[^a-zA-Z0-9-]/g, '-').replace(/^-+|-+$/g, '').toLowerCase() || 'web-app';
-        const portPart = u.port ? `-${u.port}` : '';
-        const baseSlug = (requestedSlug || `proj-${hostSlug}${portPart}`).slice(0, 40);
-        const created = projects.createProject(`自动项目 (${u.host})`, u.origin, '', exists(baseSlug) ? null : baseSlug);
-        pid = created.id;
+        const baseSlug = (requestedSlug || `proj-${hostSlug}${u.port ? `-${u.port}` : ''}`).slice(0, 40);
+        pid = projects.createProject(`自动项目 (${u.host})`, u.origin, '', exists(baseSlug) ? null : baseSlug).id;
       } catch { /* ignore */ }
     }
   }
-  if (!pid && hostSessionId) {
+  if (!pid && hostSessionId && (!isExplicitSlug || hasHttpUrl)) {
     try {
       const listed = hostBindings.listBindings('dsh', hostSessionId);
       const selId = listed.selection?.binding_id;
       const bound = (listed.bindings?.items || []).find((b) => b.id === selId) || listed.bindings?.items?.[0];
-      if (bound?.project_id && exists(bound.project_id)) pid = bound.project_id;
+      if (bound?.project_id && exists(bound.project_id) && siteMatches(bound.project_id)) pid = bound.project_id;
     } catch { /* ignore */ }
   }
-  if (!pid && existingList.length === 1) {
+  if (!pid && existingList.length === 1 && !isExplicitSlug && siteMatches(existingList[0].id)) {
     pid = existingList[0].id;
   }
   // Real DSH session ids look like `session-<uuid>`; trust the host header, not the id prefix.
@@ -3928,8 +3920,24 @@ async function executeBrowserRaw(body, request) {
     if (args[0] === 'discover') {
       try {
         touchBrowserIdleTimer(browserSession);
-        const discovered = await rawBrowserDiscover(browserSession, timeout, draftMeta);
-        return { ok: true, data: discovered };
+        return { ok: true, data: await rawBrowserDiscover(browserSession, timeout, draftMeta) };
+      } catch (err) {
+        if (err instanceof agent.AgentError) return browserErrorResponse(err);
+        throw err;
+      }
+    }
+    if (args[0] === 'diag') {
+      try {
+        touchBrowserIdleTimer(browserSession);
+        let recent = 20;
+        for (let i = 1; i < args.length; i += 1) {
+          const tok = String(args[i]);
+          if (tok === '--recent' && i + 1 < args.length) recent = Number.parseInt(String(args[++i]), 10) || 20;
+          else if (tok.startsWith('--recent=')) recent = Number.parseInt(tok.slice(9), 10) || 20;
+          else if (/^\d+$/.test(tok)) recent = Number.parseInt(tok, 10) || 20;
+        }
+        const diag = await agent.callAsync(browserSession, ['diag', String(recent)], { ...(launch ? { launch } : {}), timeout: Math.min(timeout, 15) });
+        return { ok: true, data: { diag } };
       } catch (err) {
         if (err instanceof agent.AgentError) return browserErrorResponse(err, { projectId: projectId || '', target: 'discover' });
         throw err;
@@ -5914,7 +5922,10 @@ function registerDeletionRoutes(app) {
             const u = text.startsWith('http://') || text.startsWith('https://')
               ? new URL(text)
               : new URL(text.startsWith('/') ? text : `/${text}`, ledger.origin || 'http://localhost');
-            coveredPaths.add(u.pathname || '/');
+            const base = u.pathname ? u.pathname : '/';
+            const hashRoute = /^#!?\/[^#\s]*$/.test(u.hash || '') ? u.hash : '';
+            coveredPaths.add(hashRoute ? `${base}${hashRoute}` : base);
+            if (hashRoute.includes('?')) coveredPaths.add(`${base}${hashRoute.split('?')[0]}`);
           } catch { /* ignore */ }
         };
         const allCases = [

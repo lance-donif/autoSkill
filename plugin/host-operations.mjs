@@ -10,6 +10,7 @@ export const ALLOWED_BROWSER_COMMANDS = Object.freeze([
   'forward',
   'snapshot',
   'discover',
+  'diag',
   'click',
   'dblclick',
   'hover',

@@ -466,15 +466,33 @@ function dependencyExtracts(caseId, casesMap) {
   return produced;
 }
 
+function populateAccountAliases(target, account) {
+  if (account) {
+    if (account.username && !Object.hasOwn(target, 'username')) target.username = account.username;
+    if (account.password && !Object.hasOwn(target, 'password')) target.password = account.password;
+  }
+  const resolvedUser = target.username ?? target.ACCOUNT_USERNAME ?? '';
+  const resolvedPass = target.password ?? target.ACCOUNT_PASSWORD ?? '';
+  if (resolvedUser !== '') {
+    if (!Object.hasOwn(target, 'username')) target.username = resolvedUser;
+    if (!Object.hasOwn(target, 'ACCOUNT_USERNAME')) target.ACCOUNT_USERNAME = resolvedUser;
+  }
+  if (resolvedPass !== '') {
+    if (!Object.hasOwn(target, 'password')) target.password = resolvedPass;
+    if (!Object.hasOwn(target, 'ACCOUNT_PASSWORD')) target.ACCOUNT_PASSWORD = resolvedPass;
+  }
+  return target;
+}
+
 function availableVariables(config, inputs, account) {
   const envVars = config._environment?.variables ?? {};
   const accVars = account?.variables ?? {};
   const merged = { ...envVars, ...accVars };
-  if (account) {
-    if (account.username && !Object.hasOwn(merged, 'username')) merged.username = account.username;
-    if (account.password && !Object.hasOwn(merged, 'password')) merged.password = account.password;
+  populateAccountAliases(merged, account);
+  if (inputs) {
+    Object.assign(merged, inputs);
+    populateAccountAliases(merged, null);
   }
-  if (inputs) Object.assign(merged, inputs);
   return merged;
 }
 
@@ -571,7 +589,9 @@ function seedVariables(environment, account, values) {
       }
     }
   }
+  populateAccountAliases(seed, account);
   Object.assign(seed, structuredClone(values));
+  populateAccountAliases(seed, null);
   return seed;
 }
 

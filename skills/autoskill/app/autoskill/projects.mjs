@@ -64,6 +64,7 @@ function projectOriginsAndSites(row, parsedDocs = null) {
   try {
     const cfg = parsedDocs?.config ?? (typeof row?.config === 'string' ? JSON.parse(row.config) : row?.config);
     addUrl(cfg?.base_url);
+    for (const origin of cfg?.recorded_origins ?? []) addUrl(origin);
     for (const origin of cfg?.allowed_origins ?? []) addUrl(origin);
     for (const env of cfg?.environments ?? []) {
       if (isRecord(env) && env.base_url) addUrl(env.base_url);
@@ -302,16 +303,26 @@ export function countProjects(root = workspace()) {
 
 function updateAddress(config, fields, connection, id) {
   if (fields.base_url != null) {
+    const previousBase = String(config.base_url || '').trim();
     const url = String(fields.base_url).trim();
     const origin = url ? originAddress(url) : '';
     const owner = origin ? siteOwner(connection, origin, id) : null;
     if (owner) throw new Error('该地址已属于项目 ' + owner + '；一个站点对应一个项目');
+    if (previousBase && previousBase !== origin) {
+      config.recorded_origins = [...new Set([...(config.recorded_origins ?? []), previousBase].filter(Boolean))];
+    }
     config.base_url = origin;
-    config.allowed_origins = origin ? [...new Set([origin, ...(config.allowed_origins ?? []).filter(Boolean)])].sort() : [];
+    config.allowed_origins = origin
+      ? [...new Set([origin, ...(config.recorded_origins ?? []), ...(config.allowed_origins ?? [])].filter(Boolean))].sort()
+      : [];
   }
   if (fields.allowed_origins != null) {
     const origins = fields.allowed_origins.map((value) => originAddress(value, '「' + value + '」'));
-    config.allowed_origins = [...new Set([config.base_url, ...origins].filter(Boolean))].sort();
+    config.allowed_origins = [...new Set([
+      config.base_url,
+      ...(config.recorded_origins ?? []),
+      ...origins,
+    ].filter(Boolean))].sort();
   }
 }
 

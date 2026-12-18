@@ -30,7 +30,14 @@ describe('Repository conventions & Tear layered architecture', () => {
   it('exposes valid package exports and zero root legacy test files', () => {
     const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'));
     for (const target of Object.values(pkg.exports)) {
-      assert.ok(existsSync(join(REPO_ROOT, target)), `missing exported file: ${target}`);
+      let present = existsSync(join(REPO_ROOT, target));
+      if (!present && target.includes('*')) {
+        const slash = target.lastIndexOf('/');
+        const dir = join(REPO_ROOT, target.slice(0, slash));
+        const filePattern = target.slice(slash + 1).split('*').map((part) => part.replace(/[.+^${}()|[\]\\]/g, '\\$&')).join('.*');
+        present = existsSync(dir) && readdirSync(dir).some((name) => new RegExp(`^${filePattern}$`).test(name));
+      }
+      assert.ok(present, `missing exported file: ${target}`);
     }
 
     const rootTestEntries = readdirSync(join(REPO_ROOT, 'tests'), { withFileTypes: true });
