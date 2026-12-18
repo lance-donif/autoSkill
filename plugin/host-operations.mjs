@@ -138,7 +138,10 @@ export function object(value, label = '参数') {
 }
 
 export function identifier(value, label) {
-  if (typeof value !== 'string' || !value) throw problem('validation_error', `请明确提供${label}`);
+  if (typeof value !== 'string' || !value) {
+    const hint = label === 'project_id' ? '（请放在 payload.project_id 内，不要放在工具参数顶层）' : '';
+    throw problem('validation_error', `请明确提供${label}${hint}`);
+  }
   return value;
 }
 

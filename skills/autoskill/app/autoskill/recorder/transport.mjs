@@ -9,7 +9,12 @@ export const DIALOG_BLOCKED = '请先处理浏览器对话框';
 export async function exchange({ endpoint, request }, signal) {
   for (;;) {
     signal?.throwIfAborted();
-    const socket = connect({ path: endpoint, signal });
+    let connectOpts = { path: endpoint, signal };
+    if (typeof endpoint === 'string' && endpoint.startsWith('tcp://')) {
+      const parsed = new URL(endpoint);
+      connectOpts = { host: parsed.hostname, port: Number(parsed.port), signal };
+    }
+    const socket = connect(connectOpts);
     try {
       let data = '';
       socket.setEncoding('utf8');

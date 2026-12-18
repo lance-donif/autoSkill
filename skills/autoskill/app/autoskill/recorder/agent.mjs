@@ -29,6 +29,31 @@ function readControl(file) {
   } catch { return {}; }
 }
 
+
+let cachedUnixSocketOk = null;
+function canUseUnixSocket() {
+  if (cachedUnixSocketOk !== null) return cachedUnixSocketOk;
+  if (process.platform === 'win32') { cachedUnixSocketOk = true; return true; }
+  const probePath = join('/tmp', `autoskill-probe-${randomUUID()}.sock`);
+  const probe = spawnSync(process.execPath, [
+    '-e',
+    `const net=require('node:net'),fs=require('node:fs');const p=${JSON.stringify(probePath)};const s=net.createServer();s.on('error',e=>{process.stdout.write(e.code||'ERR');process.exit(1);});s.listen(p,()=>{s.close(()=>{try{fs.unlinkSync(p)}catch{}process.stdout.write('OK');});});`,
+  ], { encoding: 'utf8', timeout: 3000, windowsHide: true });
+  discard(probePath);
+  cachedUnixSocketOk = probe.status === 0 && probe.stdout.trim() === 'OK';
+  return cachedUnixSocketOk;
+}
+
+function allocateLoopbackTcpEndpoint() {
+  const res = spawnSync(process.execPath, [
+    '-e',
+    "const net=require('node:net');const s=net.createServer();s.listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>process.stdout.write(String(p)));});",
+  ], { encoding: 'utf8', timeout: 3000, windowsHide: true });
+  const port = Number.parseInt(String(res.stdout || '').trim(), 10);
+  if (!Number.isInteger(port) || port <= 0) throw new AgentError('无法分配本地回环 TCP 端口用于录制器通信');
+  return `tcp://127.0.0.1:${port}`;
+}
+
 export function controllerPid(session) {
   try {
     const pid = Number.parseInt(readFileSync(join(browserControl(), `${session}.pid`), 'ascii').trim(), 10);
@@ -51,7 +76,12 @@ function connection(session, args, { launch, stdinText, timeout = 60 }) {
       throw new AgentError('录制器未启动，请先打开页面');
     }
     const key = 'autoskill-' + randomUUID();
-    const address = process.platform === 'win32' ? '\\\\.\\pipe\\' + key : join('/tmp', key + '.sock');
+    const useTcp = process.platform !== 'win32' && (process.env.AUTOSKILL_IPC_MODE === 'tcp' || !canUseUnixSocket());
+    const address = process.platform === 'win32'
+      ? '\\\\.\\pipe\\' + key
+      : useTcp
+        ? allocateLoopbackTcpEndpoint()
+        : join('/tmp', key + '.sock');
     const child = spawn(process.execPath, [fileURLToPath(new URL('./controller.mjs', import.meta.url)), session, address], {
       detached: true, windowsHide: true, stdio: 'ignore', env: childEnv(),
     });

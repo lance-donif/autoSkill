@@ -425,8 +425,12 @@ if (session && endpoint) {
       }).catch(() => socket.destroy());
     });
   });
-  server.listen(endpoint, () => {
-    if (process.platform !== 'win32') chmodSync(endpoint, 0o600);
+  const isTcpEndpoint = endpoint.startsWith('tcp://');
+  const listenArgs = isTcpEndpoint
+    ? (() => { const u = new URL(endpoint); return [Number(u.port), u.hostname]; })()
+    : [endpoint];
+  server.listen(...listenArgs, () => {
+    if (process.platform !== 'win32' && !isTcpEndpoint) chmodSync(endpoint, 0o600);
     resetIdle();
   });
   process.once('SIGTERM', stop);
