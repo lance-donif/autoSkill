@@ -1708,12 +1708,27 @@ function readSheet(recording, root = workspace()) {
 
 function compactCoverageForResponse(report) {
   if (!report || typeof report !== 'object') return report;
-  const { matrix: _m, traceability_matrix: _tm, gaps, ...rest } = report;
+  const {
+    matrix: _m,
+    traceability_matrix: _tm,
+    metric_details: _md,
+    structured_evidence: _se,
+    unattributed_controls,
+    gaps,
+    ...rest
+  } = report;
+  const extraControls = Array.isArray(unattributed_controls) && unattributed_controls.length > 20
+    ? { unattributed_controls: unattributed_controls.slice(0, 20), unattributed_controls_total: unattributed_controls.length }
+    : (unattributed_controls !== undefined ? { unattributed_controls } : {});
   let compactGaps = gaps;
   if (gaps && typeof gaps === 'object' && !Array.isArray(gaps)) {
-    const { by_priority, by_category, ...gapRest } = gaps;
+    const { by_priority, by_category, items, ...gapRest } = gaps;
+    const cappedItems = Array.isArray(items) && items.length > 20
+      ? { items: items.slice(0, 20), items_truncated: true }
+      : (items !== undefined ? { items } : {});
     compactGaps = {
       ...gapRest,
+      ...cappedItems,
       ...(by_priority && typeof by_priority === 'object'
         ? { by_priority_counts: Object.fromEntries(Object.entries(by_priority).map(([k, v]) => [k, Array.isArray(v) ? v.length : Number(v) || 0])) }
         : {}),
@@ -1722,7 +1737,7 @@ function compactCoverageForResponse(report) {
         : {}),
     };
   }
-  return { ...rest, ...(gaps !== undefined ? { gaps: compactGaps } : {}) };
+  return { ...rest, ...extraControls, ...(gaps !== undefined ? { gaps: compactGaps } : {}) };
 }
 
 export function _find(sheet, columns, caseId) {

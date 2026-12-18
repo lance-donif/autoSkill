@@ -3021,5 +3021,6 @@ export async function stop(title, optionsOrModule = {}, maybeCategory = '', mayb
     project_id: rec.project_id, ms: runtimeLog.elapsedMs(started),
     meta: { total_ms: runtimeLog.sinceIsoMs(rec.started_at), steps: rec.steps.length, run_ids: summary.run_ids ?? [] },
   });
-  return summary;
+  const { candidate_auth: _ca, candidate_source: _cs, ...publicSummary } = summary;
+  return publicSummary;
 }
