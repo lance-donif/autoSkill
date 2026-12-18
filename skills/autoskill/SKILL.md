@@ -5,11 +5,11 @@ description: 网页与接口测试、无模型回归。复用资产，冻结设�
 
 # autoSkill
 
-DSH/CLI 仅用原生工具复用会话，禁写外部 Playwright 脚本。无写授权只读，回放核范围。凭据勿写入说明、知识或回复。
+DSH/CLI 仅用原生工具复用会话，禁写外部 Playwright 脚本。无写授权只读，回放核范围。凭据勿入说明、知识或回复。
 
 ## DSH 调用约定
 
-- `autoskill_browser({args:["open","<网址>"]})` 绑定项目。数组传 `args`，省 `session`、`project_id`，勿填宿主 ID 或中文名。
+- `autoskill_browser({args:["open","<网址>"]})` 绑定项目。数组传 `args`，省 `session`、`project_id`，勿填宿主ID/中文名。
 - `autoskill_task({operation:"coverage.status",request_id:"q1",payload:{}})`。新调用换键，查 `request_state` 与 `data`。
 - 超时或缺字段用原键 `autoskill_read({resource:"operation",query:{request_id}})` 查 `data.request_state` 和 `data.data`；完成勿重发，`unknown` 核无副作用后原键重试。
 
@@ -24,8 +24,8 @@ DSH/CLI 仅用原生工具复用会话，禁写外部 Playwright 脚本。无写
 ### 2. 定范围、登录、盘点
 
 完整测试等异步加载，分页去重列全入口。每批逐页实测入口及子页功能再开下批，禁先跑全量导航；导航单列，可达不算功能。分批盘点→等价类代表值、边界及内外→冻结→执行。枚举逐项测，开关测开和关。
-交互页执行动作并核后态，只验正文不算；须走初始前态→多控件输入或切换→提交或触发→因果后态多步闭环，禁零交互、仅验静态标题或按钮文本。逐例断言实际结果，禁用焦点、Esc、离页消失代验证。
-无控件验表格值、图alt。空白核预期，未登记入口计缺口。禁猜未验证URL，未清零禁中途暂停或询问继续。
+交互页执行动作并核后态，只验正文不算；须走初始前态→多控件输入或切换→提交或触发→因果后态多步闭环，禁零交互、仅验静态标题或按钮文本。逐例断言实际结果，禁焦点、Esc、离页消失代验证。
+无控件验表格值、图alt。空白核预期，未登记入口计缺口。禁猜未验证URL，未清零禁中途暂停或询问。
 
 - 限量勿扩项或重设 scope.set。文件先 `scope.set` 传 `{file:"<路径>"}`；返 `document` 按 `next_offset` 传原文件与 `offset` 读完，再传 `{items:["验证…"]}`。沿用 `scope.remaining` 编号。
 - 登录验落地页，前置交一次
@@ -48,7 +48,7 @@ DSH/CLI 仅用原生工具复用会话，禁写外部 Playwright 脚本。无写
 
 ### 4. 执行
 
-- 每例 `["open","<网址>","--plan","TC-001"]` 绑冻结号（同模块复用前缀免重点登录/菜单）；乱用 `["restart"]`。全测按新增（`{{random}}`/`{{random_head:N}}`）→查/空→编辑→状态→异常/边界/取消删除→删。刷新核库。
+- 每例 `["open","<网址>","--plan","TC-001"]` 绑冻结号（同模块复用前缀免重登/菜单）；乱用 `["restart"]`。全测按新增（`{{random}}`/`{{random_head:N}}`）→查/空→编辑→状态→异常/边界/取消删除→删。刷新核库。
 - 单例串跑 `autoskill_browser({args:["steps"],stdin:'[["open","<网址>","--plan","TC-001"],["fill","@e1","值"],["click","@e2"],["assert","contains","@e3","预期"]]'})`。
 - 整批 `autoskill_browser({args:["run-cases"],stdin:'[{"case_id":"TC-001","start_url":"<网址>","no_login":true,"browser_steps":[...],"case_steps":["1.前态","2.填提","3.后态"],"expected":["3.成"]}]'})` 复用前缀批量入库。
 - 整句 `["assert","contains","text=预期","预期"]`，局部 `["assert","contains","@eN","预期"]`；值 `["assert","value","@eN","abc"]`，跳转 `["assert","url_contains","/done"]`。
@@ -62,10 +62,10 @@ DSH/CLI 仅用原生工具复用会话，禁写外部 Playwright 脚本。无写
 
 查 `coverage.status`、`coverage.gaps`。可执行缺口继续补测，清零后回归再调 `report.build`。`coverage_incomplete` 无法测才传 `{reason:"原因"}`。
 
-按入口逐例核断言、证据和回放，查 `checklist.remaining`。未测、阻塞、缺证或回放失败禁报全过。仅 `complete` 算完成，`incomplete` 披露 `incomplete_reasons`。按 `[交付]` 分报覆盖率、入库、缺陷与待修项。
+按入口逐例核断言、证据和回放，查 `checklist.remaining`。未测/阻塞/缺证/回放失败禁报全过。仅 `complete` 算完成，`incomplete` 披露 `incomplete_reasons`。按 `[交付]` 分报覆盖率、入库、缺陷与待修项。
 
 取 `data.report_id` 和 `data.report.task_id` 调 `autoskill_read({resource:"report",query:{report_id,task_id}})`。
-仅 `host_files.status` 为 `verified` 时把 `host_files.present_input` 交宿主 `present`，成功才称交付 `autoSkill交付/` 下 Excel、覆盖率与 Bug 清单。
+仅 `host_files.status` 为 `verified` 时把 `host_files.present_input` 交宿主 `present`，成功才称交付 `autoSkill交付/` 下 Excel/覆盖率/Bug清单。
 
 ## 非 DSH 终端
 

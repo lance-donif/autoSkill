@@ -192,6 +192,7 @@ describe('replay/ui.mjs: async post-enter modal dismissal, WAN locator_healed gu
           if (loc.value === '.mock-modal-shade') return overlayVisible;
           return true;
         }
+        if (what === 'text' && loc.value === '.mock-modal-shade') return '系统提示 确定';
         return '商品管理';
       },
       act: (loc, op) => {
@@ -250,6 +251,70 @@ describe('replay/ui.mjs: async post-enter modal dismissal, WAN locator_healed gu
       key: 'post-login-notice',
       action: '.mock-modal-ok',
     });
+  });
+
+  it('does NOT auto-dismiss an overlay whose text mismatches the registered KB title (regression guard)', async () => {
+    let overlayVisible = true;
+    let dismissClicks = 0;
+    const driver = {
+      url: async () => 'https://admin.example.test/admin/index',
+      goto: () => undefined,
+      screenshot: () => undefined,
+      count: (loc) => {
+        if (loc.value === '.mock-modal-shade') return overlayVisible ? 1 : 0;
+        if (loc.value === '.mock-modal-ok' || loc.value === '确定') return overlayVisible ? 1 : 0;
+        return 1;
+      },
+      visibleCount: async () => 1,
+      read: (loc, what) => {
+        if (what === 'visible') {
+          if (loc.value === '.mock-modal-shade') return overlayVisible;
+          return true;
+        }
+        // Same selector as the registered notice, but an error dialog reusing it.
+        if (what === 'text' && loc.value === '.mock-modal-shade') return '错误 会话已过期 关闭';
+        return '商品管理';
+      },
+      act: (loc, op) => {
+        if (op !== 'click') return;
+        if (loc.value === '.mock-modal-ok' || loc.value === '确定') {
+          dismissClicks += 1;
+          overlayVisible = false;
+          return;
+        }
+        if (overlayVisible) {
+          throw new ui.StepError(ui.TARGET_OCCLUDED, '元素中心点被遮罩或弹窗（div.mock-modal-shade）拦截');
+        }
+      },
+    };
+    const lookupRuntimeRules = () => ({
+      modal_dismissals: [{
+        key: 'post-login-notice',
+        overlay_selector: '.mock-modal-shade',
+        title: '系统提示',
+        dismiss_text: '确定',
+        dismiss_selector: '.mock-modal-ok',
+        phase: 'post_login',
+      }],
+      frame_maps: [],
+      nav_prefixes: [],
+    });
+    const outcome = await ui._runFlow(
+      driver,
+      {
+        start_url: '/admin/index',
+        actions: [{ action: 'click', locators: [{ by: 'text', value: '商品管理' }] }],
+        assertions: [
+          { assertion: 'contains', locators: [{ by: 'text', value: '商品管理' }], expected: '商品管理' },
+        ],
+      },
+      { base_url: 'https://admin.example.test', allowed_origins: ['https://admin.example.test'], timeout_seconds: 5 },
+      join(tmpdir(), 'as-kb-ev-neg'),
+      'shot.png',
+      { projectId: 'proj-kb', lookupRuntimeRules },
+    );
+    assert.equal(dismissClicks, 0, 'mismatched-title overlay must not be silently dismissed');
+    assert.notEqual(outcome.status, 'Pass');
   });
 
   it('prefers registered visible KB frame_map during frame_enter', async () => {

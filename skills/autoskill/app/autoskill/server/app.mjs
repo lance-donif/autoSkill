@@ -3397,11 +3397,15 @@ function runJevAuto(session, request, args, meta) {
   const draft = browserDraft.readDraft(session);
   if (draft.context?.length) return { ok: false, error: '请先返回主页面再使用快速导航' };
   return AttachedPage.open(session, draft, async attached => {
+    let navTimeoutSeconds = 20;
+    if (meta.projectId) {
+      try { navTimeoutSeconds = Number(projects.config(meta.projectId).timeout_seconds ?? 20) || 20; } catch { navTimeoutSeconds = 20; }
+    }
     const commands = navigationCommands(attached.page, (step, startUrl, url, isWrite) => {
       browserDraft.appendStep(session, step, { ...meta, startUrl, isWrite, resetRefs: true });
       browserDraft.updateSnapshot(session, { url, projectId: meta.projectId });
       pageViews.delete(session);
-    }, () => request._res?.destroyed);
+    }, () => request._res?.destroyed, { timeoutSeconds: navTimeoutSeconds });
     try {
       const auto = await jevExplore.explore({ goal, maxSteps, exec: commands.exec, cfg });
       return { ok: true, data: { auto, url: attached.page.url() } };
@@ -4200,7 +4204,7 @@ async function executeBrowserRaw(body, request) {
           const curUrl = draft.last_url || draft.start_url || '';
           const [curOrigin] = originOfParts(curUrl);
           const curRoute = curUrl ? observedTestIds.routeKey(curUrl) : '';
-          const overlaySelector = String(probe?.mask?.selector || probe?.layer?.selector || '').trim();
+          const overlaySelector = locatorCss([probe?.mask?.selector, probe?.layer?.selector].filter(Boolean));
           const modalTitle = String(probe?.mask?.title || probe?.layer?.title || '').trim();
           const modalPhase = browserDraft.looksLikeLoginDraft(draft) || /(?:^|[/#])(?:login|signin|sign-in|auth)(?:$|[/?#])/i.test(curRoute)
             ? 'pre_login'
@@ -4490,7 +4494,7 @@ async function executeBrowserRaw(body, request) {
       safeDistillModalDismissal(pid, {
         origin: curOrigin,
         route: curRoute,
-        overlaySelector: String(preClickLayer.selector || ''),
+        overlaySelector: locatorCss(preClickLayer.selector ? [preClickLayer.selector] : null),
         title: String(preClickLayer.title || ''),
         dismissText: clickCandidateLabel,
         dismissSelector: locatorCss(prepared?.found?.locators),

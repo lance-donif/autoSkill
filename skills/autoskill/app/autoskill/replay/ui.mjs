@@ -753,6 +753,21 @@ async function tryKbModalDismiss(driver, error, kbContext) {
       }
     }
     if (!overlayPresent) continue;
+    // Safety boundary: only auto-dismiss overlays whose visible text matches the registered title.
+    // A product regression that reuses the same overlay selector for an error dialog must surface as a
+    // normal TARGET_OCCLUDED diagnostic, not be silently closed. Unreadable text falls back to allowing.
+    const registeredTitle = String(rule.title || '').trim();
+    if (registeredTitle && rule.overlay_selector) {
+      let observedText = '';
+      try {
+        observedText = String((await driver.read({ by: 'css', value: rule.overlay_selector }, 'text')) || '');
+      } catch {
+        observedText = '';
+      }
+      const normText = (s) => String(s || '').replace(/\s+/g, '');
+      const observedNorm = normText(observedText);
+      if (observedNorm && !observedNorm.includes(normText(registeredTitle))) continue;
+    }
     const dismissLocs = buildRuleDismissLocators(rule);
     for (const loc of dismissLocs) {
       try {

@@ -176,6 +176,17 @@ function normalizeRoute(raw) {
   return scrubKnowledgeText(clean, 180);
 }
 
+function normalizeSelectorValue(raw) {
+  if (raw && typeof raw === 'object') {
+    const value = String(raw.value ?? '');
+    if (!value) return '';
+    if (raw.by === 'id') return `#${value}`;
+    if (raw.by === 'testid') return `[data-testid=${JSON.stringify(value)}]`;
+    return value;
+  }
+  return String(raw ?? '');
+}
+
 function normalizeOverlayStem(selector) {
   return String(selector ?? '')
     .trim()
@@ -427,7 +438,8 @@ export function distillModalDismissal(projectId, payload = {}) {
     const rawRoute = payload.route || '';
     const origin = extractOrigin(rawOrigin) || extractOrigin(rawRoute) || scrubKnowledgeText(rawOrigin, 180);
     const route = normalizeRoute(rawRoute);
-    const overlaySelector = scrubKnowledgeText(payload.overlaySelector ?? payload.overlay_selector ?? '', 180);
+    const rawOverlay = payload.overlaySelector ?? payload.overlay_selector ?? '';
+    const overlaySelector = scrubKnowledgeText(normalizeSelectorValue(rawOverlay), 180);
     const modalTitle = scrubKnowledgeText(payload.title ?? payload.modal_title ?? '', 140);
     const dismissText = scrubKnowledgeText(payload.dismissText ?? payload.dismiss_text ?? '', 80);
     const dismissSelector = scrubKnowledgeText(payload.dismissSelector ?? payload.dismiss_selector ?? '', 180);

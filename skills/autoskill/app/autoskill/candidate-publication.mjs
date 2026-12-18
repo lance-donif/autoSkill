@@ -1368,6 +1368,8 @@ export async function observeCaseStability(projectId, caseIds = null, {
     }
     const prepared = await withWorkspace(root, () => runnerMod.prepare(projectId, targetIds, engine, {
       trigger: 'stability_observation',
+      // Intentional: stability observation repeats from a clean cold login each repetition (resetHook),
+      // unlike candidate verification which reuses a validated active login. Do not "optimize" this away.
       forceLogin: true,
       headed,
       inputs,
