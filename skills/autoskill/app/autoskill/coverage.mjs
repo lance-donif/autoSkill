@@ -36,6 +36,16 @@ const FEATURE_KIND_ALIASES = Object.freeze({
   接口: 'api',
   permission: 'permission',
   权限: 'permission',
+  interaction: 'action',
+  交互: 'action',
+  ui: 'action',
+  link: 'action',
+  form: 'input',
+  表单: 'input',
+  select: 'enum',
+  checkbox: 'toggle',
+  navigation: 'flow',
+  导航: 'flow',
 });
 
 const SCENARIO_TYPE_ALIASES = Object.freeze({
@@ -89,6 +99,14 @@ const SCENARIO_TYPE_ALIASES = Object.freeze({
   未登录: '无权限',
   unauthorized: '无权限',
   forbidden: '无权限',
+  equivalence: '正常',
+  valid_equivalence: '正常',
+  等价类: '正常',
+  有效等价类: '正常',
+  invalid_equivalence: '无效',
+  无效等价类: '无效',
+  edge: '边界',
+  edge_case: '边界',
 });
 
 const NOISE_CONTROL_NAME = /^(×|✕|x|关闭|close)$/i;

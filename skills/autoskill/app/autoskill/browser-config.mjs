@@ -253,6 +253,9 @@ export function missingChromeMessage() {
 export function headed(root = workspace()) {
   const override = process.env.AUTOSKILL_HEADED;
   if (override === '0' || override === '1') return override === '1';
+  if (process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+    return false;
+  }
   const saved = settings(root).dashboard?.headed;
   return typeof saved === 'boolean' ? saved : true;
 }
