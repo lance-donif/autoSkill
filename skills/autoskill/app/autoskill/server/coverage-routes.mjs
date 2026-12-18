@@ -6,17 +6,21 @@ import * as candidatePublication from '../candidate-publication.mjs';
 import * as coverageEngine from '../coverage/index.mjs';
 import * as database from '../database.mjs';
 import * as designEngine from '../design/index.mjs';
+import { environmentOf, withEnvironment } from '../environments.mjs';
 import * as explorationMod from '../exploration/index.mjs';
 import * as fileChanges from '../file-changes.mjs';
 import { isRecord, sha256, stableJson } from '../files.mjs';
 import * as inventoryMod from '../inventory/index.mjs';
+import * as knowledgeMod from '../knowledge.mjs';
 import * as knowledgeSync from '../knowledge-sync.mjs';
 import { PageError } from '../paging.mjs';
 import * as planMod from '../plan.mjs';
 import { readRequirementRecords } from '../project-files.mjs';
 import * as projects from '../projects.mjs';
 import * as regressionMod from '../regression/index.mjs';
+import * as ir from '../replay/ir.mjs';
 import * as servicesMod from '../services/index.mjs';
+import * as sessions from '../sessions.mjs';
 import * as sourcesMod from '../sources/index.mjs';
 import * as testScope from '../test-scope.mjs';
 import * as testingMod from '../testing/index.mjs';
@@ -946,16 +950,64 @@ export function handleCoverageGaps(projectId, request, body = null) {
   return paginateCoverageGaps(cov, { request, body });
 }
 
+function buildKnowledgeEnvelope(projectId, { url = '', route = '' } = {}) {
+  try {
+    const digest = knowledgeSync.buildSiteKnowledgeDigest(projectId, { url, route });
+    const rules = knowledgeSync.lookupRuntimeRules(projectId, { url, route });
+    const hasRules = Boolean(
+      rules.modal_dismissals.length || rules.frame_maps.length || rules.nav_prefixes.length,
+    );
+    return {
+      ...(digest ? { site_knowledge: digest } : {}),
+      ...(hasRules ? { runtime_rules: rules } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+function resolveScanBrowserOptions(projectId, body) {
+  let effectiveConfig = {};
+  try {
+    const cfg = projects.config(projectId);
+    effectiveConfig = withEnvironment(cfg, environmentOf(cfg));
+  } catch {
+    effectiveConfig = {};
+  }
+  const explicitTls = typeof body?.ignore_https_errors === 'boolean'
+    ? body.ignore_https_errors
+    : (typeof body?.insecure_tls === 'boolean' ? body.insecure_tls : null);
+  const ignoreHttpsErrors = explicitTls !== null
+    ? explicitTls
+    : Boolean(ir.ignore_https_errors(effectiveConfig, body?.urls?.[0] || null));
+
+  let storageState = body?.storage_state ?? body?.storageState ?? null;
+  if (!storageState) {
+    try {
+      const saved = sessions.load(projectId);
+      if (isRecord(saved?.ui)) storageState = saved.ui;
+    } catch {
+      storageState = null;
+    }
+  }
+  return {
+    concurrency: body.concurrency,
+    module: body.module ?? '',
+    source: body.source ?? 'dom',
+    insecureTls: ignoreHttpsErrors,
+    ignore_https_errors: ignoreHttpsErrors,
+    ...(storageState ? { storageState } : {}),
+  };
+}
+
 export async function handleInventoryScan(projectId, body) {
   projects.get(projectId);
   if (Array.isArray(body?.urls) && body.urls.length > 0) {
-    const batchOut = await inventoryMod.scanUrlsInBrowser(projectId, body.urls, {
-      concurrency: body.concurrency,
-      module: body.module ?? '',
-      source: body.source ?? 'dom',
-    });
+    const scanOpts = resolveScanBrowserOptions(projectId, body);
+    const batchOut = await inventoryMod.scanUrlsInBrowser(projectId, body.urls, scanOpts);
     const inventory = inventoryMod.getInventory(projectId, { includeTransitions: true });
     knowledgeSync.syncInventoryKnowledge(projectId, body, inventory);
+    const knowledgeEnvelope = buildKnowledgeEnvelope(projectId, { url: body.urls[0] || '' });
     return {
       project_id: projectId,
       scanned_count: batchOut.scanned_count,
@@ -969,6 +1021,7 @@ export async function handleInventoryScan(projectId, body) {
         controls: inventory.controls.length,
         transitions: (inventory.transitions ?? []).length,
       },
+      ...knowledgeEnvelope,
     };
   }
   const payload =
@@ -985,6 +1038,7 @@ export async function handleInventoryScan(projectId, body) {
   }
   const inventory = inventoryMod.getInventory(projectId, { includeTransitions: true });
   knowledgeSync.syncInventoryKnowledge(projectId, body, inventory);
+  const knowledgeEnvelope = buildKnowledgeEnvelope(projectId, { url: targetUrl });
   return {
     project_id: projectId,
     revision_id: ingested?.revision_id ?? null,
@@ -995,6 +1049,7 @@ export async function handleInventoryScan(projectId, body) {
       controls: inventory.controls.length,
       transitions: (inventory.transitions ?? []).length,
     },
+    ...knowledgeEnvelope,
   };
 }
 
@@ -1236,6 +1291,10 @@ export function handleDesignGenerate(projectId, body, session, hostSessionId = '
   projects.get(projectId);
   const inventory = inventoryMod.getInventory(projectId);
   const existingCases = projects.cases(projectId, { activeOnly: true });
+  const knowledgeEnvelope = buildKnowledgeEnvelope(projectId, {
+    url: body?.url || '',
+    route: body?.route || '',
+  });
   const hasExplicitDesign =
     (Array.isArray(body?.features) && body.features.length > 0)
     || (Array.isArray(body?.scenarios) && body.scenarios.length > 0)
@@ -1260,6 +1319,7 @@ export function handleDesignGenerate(projectId, body, session, hostSessionId = '
         synthesized_cases: persisted.cases.length,
       },
       validation,
+      ...knowledgeEnvelope,
     };
   }
   const sourceInput = body?.inventory ?? body?.controls ?? inventory;
@@ -1273,7 +1333,8 @@ export function handleDesignGenerate(projectId, body, session, hostSessionId = '
   const scenarios = targetInv
     ? supplementMissingObligationScenarios(generated.scenarios ?? [], targetInv, body?.out_of_scope ?? [])
     : (generated.scenarios ?? []);
-  const synthesizedCases = synthesizeCasesFromScenarios(scenarios, targetInv ?? inventory);
+  const projectRules = knowledgeEnvelope.runtime_rules ?? knowledgeSync.lookupRuntimeRules(projectId);
+  const synthesizedCases = synthesizeCasesFromScenarios(scenarios, targetInv ?? inventory, projectRules);
   const validation = designEngine.validateDesign(scenarios, {
     inventory: targetInv ?? inventory,
     cases: [...existingCases, ...synthesizedCases],
@@ -1291,6 +1352,7 @@ export function handleDesignGenerate(projectId, body, session, hostSessionId = '
       synthesized_cases: synthesizedCases.length,
     },
     validation,
+    ...knowledgeEnvelope,
   };
 }
 
@@ -1314,7 +1376,35 @@ function syncPersistedDesignArtifacts(projectId, session, hostSessionId = '') {
   return persisted;
 }
 
-function synthesizeCasesFromScenarios(scenarios, targetInventory = null) {
+function routeMatchesRule(pageRoute, ruleRoute) {
+  if (!ruleRoute) return true;
+  if (!pageRoute) return false;
+  const cleanPage = String(pageRoute).toLowerCase();
+  const cleanRule = String(ruleRoute).toLowerCase();
+  return cleanPage === cleanRule || cleanPage.includes(cleanRule) || cleanRule.includes(cleanPage);
+}
+
+function appendKnowledgePreconditions(baseText, pageRoute, projectRules) {
+  if (!projectRules) return baseText;
+  const hints = [];
+  const modal = (projectRules.modal_dismissals || []).find((m) => routeMatchesRule(pageRoute, m.route));
+  if (modal) {
+    const act = modal.dismiss_text ? `点击「${modal.dismiss_text}」` : (modal.dismiss_selector || '关闭弹窗');
+    hints.push(`弹窗处理：${act}`);
+  }
+  const frame = (projectRules.frame_maps || []).find((f) => routeMatchesRule(pageRoute, f.route));
+  if (frame) {
+    hints.push(`目标子帧：${frame.frame_selector || frame.frame_url_pattern}`);
+  }
+  const prefix = (projectRules.nav_prefixes || []).find((p) => routeMatchesRule(pageRoute, p.route));
+  if (prefix && Array.isArray(prefix.prefix_actions) && prefix.prefix_actions.length > 0) {
+    hints.push(`可复用导航前缀：${prefix.prefix_actions.length} 步`);
+  }
+  if (!hints.length) return baseText;
+  return `${baseText}；${hints.join('；')}`;
+}
+
+function synthesizeCasesFromScenarios(scenarios, targetInventory = null, projectRules = null) {
   const { byFeature } = buildScenarioContextLookup(targetInventory);
   return (Array.isArray(scenarios) ? scenarios : []).map((sc, idx) => {
     const num = String(idx + 1).padStart(3, '0');
@@ -1328,6 +1418,10 @@ function synthesizeCasesFromScenarios(scenarios, targetInventory = null) {
     const rich = synthesizeMultiStepProse(sc, ctxEntry);
     const hasCustomSteps = Array.isArray(sc?.steps) && sc.steps.length >= 2;
     const hasCustomExpected = Array.isArray(sc?.expected) && sc.expected.length >= 1;
+    const basePreconditions = String(
+      sc?.preconditions
+      || (pageRoute ? `目标服务可访问，已打开 ${pageRoute}` : '已进入目标测试模块'),
+    ).trim();
     return {
       case_id: `TC-${num}`,
       feature_id: fid,
@@ -1335,10 +1429,7 @@ function synthesizeCasesFromScenarios(scenarios, targetInventory = null) {
       module: pageModule,
       title,
       ...(pageRoute ? { page: pageRoute } : {}),
-      preconditions: String(
-        sc?.preconditions
-        || (pageRoute ? `目标服务可访问，已打开 ${pageRoute}` : '已进入目标测试模块'),
-      ).trim(),
+      preconditions: appendKnowledgePreconditions(basePreconditions, pageRoute, projectRules),
       steps: hasCustomSteps ? sc.steps : rich.steps,
       expected: hasCustomExpected ? sc.expected : rich.expected,
     };
@@ -1542,7 +1633,51 @@ export function handleDesignAppend(projectId, body, session, hostSessionId = '')
   return appended;
 }
 
-function handleRegressionPrepare(projectId, body) {
+function loadRegressionHintsForPrepare(projectId, body, schedule) {
+  try {
+    const allHints = knowledgeMod.queryRegressionHints(projectId, {});
+    if (!allHints.length) return [];
+    const changedRoutes = new Set(
+      (Array.isArray(body?.changed_routes) ? body.changed_routes : []).map((r) => String(r || '').trim().toLowerCase()).filter(Boolean),
+    );
+    const changedFeatures = new Set(
+      (Array.isArray(body?.changed_features) ? body.changed_features : []).map((f) => String(f || '').trim().toLowerCase()).filter(Boolean),
+    );
+    const scheduledIds = new Set(
+      (Array.isArray(schedule?.queue) ? schedule.queue : []).map((item) => String(item?.case_id || '').trim()).filter(Boolean),
+    );
+    const hintByCase = new Map();
+    for (const h of allHints) {
+      for (const cid of Array.isArray(h.case_ids) ? h.case_ids : []) {
+        if (cid && !hintByCase.has(cid)) hintByCase.set(cid, h);
+      }
+    }
+    for (const item of Array.isArray(schedule?.queue) ? schedule.queue : []) {
+      const matched = hintByCase.get(item.case_id);
+      if (matched) {
+        item.regression_hint = {
+          key: matched.key,
+          replay_mode: matched.replay_mode,
+          route: matched.route,
+          status: matched.status,
+          summary: matched.summary,
+          verified_at: matched.verified_at,
+        };
+      }
+    }
+    if (changedRoutes.size === 0 && changedFeatures.size === 0) return allHints;
+    const filtered = allHints.filter((h) => (
+      (h.route && changedRoutes.has(h.route.toLowerCase()))
+      || (h.feature && changedFeatures.has(h.feature.toLowerCase()))
+      || (Array.isArray(h.case_ids) && h.case_ids.some((cid) => scheduledIds.has(cid)))
+    ));
+    return filtered.length > 0 ? filtered : allHints;
+  } catch {
+    return [];
+  }
+}
+
+export function handleRegressionPrepare(projectId, body) {
   projects.get(projectId);
   const activeCases = projects.cases(projectId, { activeOnly: true });
   const defectCandidates = candidatePublication.retestableDefectCandidates(projectId);
@@ -1579,18 +1714,24 @@ function handleRegressionPrepare(projectId, body) {
     matchedCases: matched,
     invalidation,
   });
+  const regressionHints = loadRegressionHintsForPrepare(projectId, body, schedule);
+  const knowledgeEnvelope = buildKnowledgeEnvelope(projectId, {
+    route: Array.isArray(body?.changed_routes) ? (body.changed_routes[0] || '') : '',
+  });
   return {
     project_id: projectId,
     impact,
     invalidation,
     schedule,
+    regression_hints: regressionHints,
+    ...knowledgeEnvelope,
   };
 }
 
 export function register(app) {
   app.get('/api/projects/{project_id}/inventory', ({ request }) => {
     const projectId = request.path_params.project_id;
-    return metricsCache.reading((cache) => {
+    const base = metricsCache.reading((cache) => {
       const build = () => {
         projects.get(projectId);
         const inventory = inventoryMod.getInventory(projectId);
@@ -1599,6 +1740,7 @@ export function register(app) {
       };
       return cache ? cache.read(['inventory', projectId], build, { public: true }) : build();
     });
+    return { ...base, ...buildKnowledgeEnvelope(projectId) };
   });
 
   app.post(
