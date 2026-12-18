@@ -35,6 +35,7 @@ export const ALLOWED_BROWSER_COMMANDS = Object.freeze([
   'is',
   'set',
   'screenshot',
+  'diag',
   'eval',
   'draft',
   'restart',

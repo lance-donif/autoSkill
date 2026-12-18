@@ -26,6 +26,7 @@ export const LIFECYCLE_CHECKPOINT_FIELDS = Object.freeze([
   'failed_cases_total',
   'write_receipts',
   'write_receipts_total',
+  'site_quirks',
 ]);
 const OWN_FIELDS = Object.freeze(['headroomTokens', 'maxTokens']);
 
@@ -56,6 +57,7 @@ const CORE_PROJECTION_KEYS = Object.freeze([
   'design_hash',
   'remaining_gaps_counts',
   'next_action',
+  'site_quirks',
 ]);
 const OPTIONAL_PROJECTION_KEYS = Object.freeze([
   'active_case_id',
@@ -528,6 +530,34 @@ function pickCheckpointFields(merged) {
   return Object.keys(checkpoint).length ? checkpoint : null;
 }
 
+function capSiteQuirks(val) {
+  if (typeof val === 'string') {
+    const text = val.replace(/\s+/g, ' ').trim();
+    return text ? truncateText(text, 299) : null;
+  }
+  if (Array.isArray(val)) {
+    const parts = val
+      .map((item) => {
+        if (typeof item === 'string') return item.trim();
+        if (item && typeof item === 'object') {
+          return [item.title, item.content || item.note || item.dismiss_text].filter(Boolean).join(':').trim();
+        }
+        return '';
+      })
+      .filter(Boolean);
+    return parts.length ? truncateText(parts.join('；'), 299) : null;
+  }
+  return null;
+}
+
+function extractSiteQuirks(source, priorQuirks = null) {
+  for (const obj of candidateObjects(source)) {
+    const found = capSiteQuirks(obj.site_quirks ?? obj.site_knowledge);
+    if (found) return found;
+  }
+  return capSiteQuirks(priorQuirks);
+}
+
 function applyIdentityFields(merged, prior, source, incomingProjectId, incomingTaskId, incomingAgentId) {
   if (incomingProjectId) merged.project_id = incomingProjectId;
   if (incomingTaskId) merged.task_id = incomingTaskId;
@@ -543,6 +573,10 @@ function applyIdentityFields(merged, prior, source, incomingProjectId, incomingT
   const goal = extractGoal(source, prior?.goal ?? null);
   if (goal) merged.goal = goal;
   else Reflect.deleteProperty(merged, 'goal');
+
+  const siteQuirks = extractSiteQuirks(source, prior?.site_quirks ?? null);
+  if (siteQuirks) merged.site_quirks = siteQuirks;
+  else Reflect.deleteProperty(merged, 'site_quirks');
 }
 
 function applyCaseAndWriteLists(merged, prior, source) {
@@ -694,6 +728,10 @@ function fitCheckpointToBudget(checkpoint, maxChars) {
   if (JSON.stringify(candidate).length <= maxChars) return candidate;
   for (const cap of [6, 3, 2, 1]) {
     candidate = shrinkCandidateLists(candidate, cap);
+    if (JSON.stringify(candidate).length <= maxChars) return candidate;
+  }
+  if (typeof candidate.site_quirks === 'string' && candidate.site_quirks.length > 160) {
+    candidate.site_quirks = truncateText(candidate.site_quirks, 159);
     if (JSON.stringify(candidate).length <= maxChars) return candidate;
   }
   for (const droppable of ['frozen_case_ids', 'write_receipts', 'coverage_summary', 'next_pending_feature']) {

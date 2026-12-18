@@ -126,7 +126,7 @@ const RAW_ALLOWED_COMMANDS = new Set([
   'fill', 'type', 'select', 'check', 'uncheck', 'press',
   'upload', 'drag', 'wait', 'assert', 'dialog', 'captcha',
   'auth-transfer', 'tab', 'scroll', 'scrollintoview', 'mouse',
-  'get', 'is', 'set', 'screenshot', 'eval', 'draft',
+  'get', 'is', 'set', 'screenshot', 'diag', 'eval', 'draft',
   'shadow', 'frame', 'context', 'restart', 'auto', 'steps', 'run-cases', 'close',
 ]);
 const RAW_DENIED_FLAGS = new Set([
@@ -717,11 +717,201 @@ function evalResult(value) {
   return isRecord(value) ? value.result : value;
 }
 
-function browserErrorResponse(error, { code = 'browser_error' } = {}) {
+const MODAL_DISMISS_TEXT_RE = /^(?:知道了|我知道了|确定|确认|关闭|取消|跳过|暂不|以后再说|不再提示|好的|明白|ok|close|got\s*it|dismiss|skip)$/i;
+const recentFrameContext = new Map();
+
+function extractRulesByKind(raw, kind) {
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw.filter((item) => isRecord(item) && item.kind === kind);
+  if (!isRecord(raw)) return [];
+  if (Array.isArray(raw[kind])) return raw[kind].filter(isRecord);
+  if (Array.isArray(raw[`${kind}s`])) return raw[`${kind}s`].filter(isRecord);
+  if (Array.isArray(raw.rules)) return raw.rules.filter((item) => isRecord(item) && item.kind === kind);
+  return [];
+}
+
+function safeSiteKnowledgeDigest(projectId, { url = '', route = '', maxChars = 800 } = {}) {
+  if (!projectId || typeof knowledgeSync.buildSiteKnowledgeDigest !== 'function') return null;
+  try {
+    const digest = knowledgeSync.buildSiteKnowledgeDigest(projectId, { url, route, maxChars });
+    if (typeof digest === 'string') return digest.trim() || null;
+    if (isRecord(digest) && Object.keys(digest).length) return digest;
+  } catch { /* best-effort knowledge digest */ }
+  return null;
+}
+
+function safeLookupRuntimeRules(projectId, { url = '', route = '', overlaySelector = '' } = {}) {
+  if (!projectId || typeof knowledgeSync.lookupRuntimeRules !== 'function') return null;
+  try {
+    return knowledgeSync.lookupRuntimeRules(projectId, { url, route, overlaySelector }) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function safeQueryErrorQuirks(projectId, { route = '', errorCode = '', target = '', limit = 2 } = {}) {
+  if (!projectId || typeof knowledgeSync.queryErrorQuirks !== 'function') return [];
+  try {
+    const res = knowledgeSync.queryErrorQuirks(projectId, { route, errorCode, target, limit });
+    const list = Array.isArray(res)
+      ? res
+      : (Array.isArray(res?.items) ? res.items : (Array.isArray(res?.matches) ? res.matches : (Array.isArray(res?.quirks) ? res.quirks : [])));
+    return list.filter(Boolean).slice(0, limit);
+  } catch {
+    return [];
+  }
+}
+
+function safeDistillModalDismissal(projectId, payload) {
+  if (!projectId || typeof knowledgeSync.distillModalDismissal !== 'function') return null;
+  try {
+    return knowledgeSync.distillModalDismissal(projectId, payload) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function safeDistillFrameMap(projectId, payload) {
+  if (!projectId || typeof knowledgeSync.distillFrameMap !== 'function') return null;
+  try {
+    return knowledgeSync.distillFrameMap(projectId, payload) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function safeDistillNavPrefix(projectId, payload) {
+  if (!projectId || typeof knowledgeSync.distillNavPrefix !== 'function') return null;
+  try {
+    return knowledgeSync.distillNavPrefix(projectId, payload) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function safeDistillDiagBug(projectId, payload) {
+  if (!projectId || typeof knowledgeSync.distillDiagBug !== 'function') return null;
+  try {
+    return knowledgeSync.distillDiagBug(projectId, payload) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function autoDistillDiagFindings(projectId, diagResult, draft = null) {
+  if (!projectId || !isRecord(diagResult)) return 0;
+  const seen = new Set();
+  const caseId = String(draft?.design_id || '').trim();
+  const pushFinding = ({ url = '', httpStatus = 0, contentType = '', symptom = '' }) => {
+    const route = url ? observedTestIds.routeKey(url) : (draft?.last_url ? observedTestIds.routeKey(draft.last_url) : '');
+    const key = `${route}|${httpStatus}|${contentType}|${symptom.slice(0, 40)}`;
+    if (!route || seen.has(key) || seen.size >= 5) return;
+    seen.add(key);
+    safeDistillDiagBug(projectId, { route, httpStatus, contentType, symptom, caseId });
+  };
+  const anomalies = Array.isArray(diagResult.anomalies) ? diagResult.anomalies : [];
+  for (const item of anomalies) {
+    if (!isRecord(item)) continue;
+    const status = Number(item.status ?? 0);
+    const mime = String(item.contentType || '').toLowerCase().split(';', 1)[0].trim();
+    const isZero = item.kind === 'zero_byte_document' || (item.contentLength !== null && String(item.contentLength ?? '').trim() === '0');
+    const isOctet = mime === 'application/octet-stream' || item.kind === 'non_html_document';
+    if (status >= 500 && status < 600) {
+      pushFinding({ url: item.url || item.frameUrl, httpStatus: status, contentType: mime, symptom: `HTTP ${status} 服务端异常` });
+    } else if (isOctet) {
+      pushFinding({ url: item.url || item.frameUrl, httpStatus: status || 200, contentType: mime || 'application/octet-stream', symptom: 'iframe/文档返回非 HTML 下载流（application/octet-stream）' });
+    } else if (isZero) {
+      pushFinding({ url: item.url || item.frameUrl, httpStatus: status || 200, contentType: mime, symptom: '0 字节空白文档响应' });
+    }
+  }
+  const downloads = Array.isArray(diagResult.downloads) ? diagResult.downloads : [];
+  for (const dl of downloads) {
+    if (!isRecord(dl)) continue;
+    pushFinding({
+      url: dl.url,
+      httpStatus: 200,
+      contentType: 'application/octet-stream',
+      symptom: `页面触发意外文件下载${dl.suggestedFilename ? `（${dl.suggestedFilename}）` : ''}`,
+    });
+  }
+  return seen.size;
+}
+
+function parseDiagRecentArg(args) {
+  let recent = 20;
+  for (let i = 1; i < args.length; i += 1) {
+    const tok = String(args[i] ?? '').trim();
+    if (tok === '--recent' && i + 1 < args.length) {
+      recent = Number.parseInt(String(args[++i]), 10) || 20;
+    } else if (tok.startsWith('--recent=')) {
+      recent = Number.parseInt(tok.slice('--recent='.length), 10) || 20;
+    } else if (/^\d+$/.test(tok)) {
+      recent = Number.parseInt(tok, 10) || 20;
+    }
+  }
+  return Math.max(1, Math.min(100, recent));
+}
+
+function buildSavedPrefixes(projectId, savedPaths, { url = '', route = '' } = {}) {
+  const prefixes = [];
+  const seen = new Set();
+  for (const p of Array.isArray(savedPaths) ? savedPaths : []) {
+    if (!isRecord(p) || !p.route) continue;
+    const key = `path:${p.route}:${p.frame_key || ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    prefixes.push({
+      source: 'path',
+      case_id: p.case_id,
+      route: p.route,
+      ...(p.title ? { title: p.title } : {}),
+      ...(p.via_frame ? { via_frame: true, ...(p.frame_key ? { frame_key: p.frame_key } : {}) } : {}),
+    });
+  }
+  const rules = safeLookupRuntimeRules(projectId, { url, route });
+  for (const rule of extractRulesByKind(rules, 'nav_prefix')) {
+    const rRoute = String(rule.route || '').trim();
+    const frameSel = String(rule.frame_selector || rule.frameSelector || '').trim();
+    const key = `kb:${rRoute}:${frameSel}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    prefixes.push({
+      source: 'kb',
+      ...(rule.key ? { key: rule.key } : {}),
+      ...(rule.module ? { module: rule.module } : {}),
+      ...(rRoute ? { route: rRoute } : {}),
+      ...(frameSel ? { frame_selector: frameSel } : {}),
+      ...(rule.entry_url || rule.entryUrl ? { entry_url: rule.entry_url || rule.entryUrl } : {}),
+      steps_count: Array.isArray(rule.prefix_actions ?? rule.prefixActions)
+        ? (rule.prefix_actions ?? rule.prefixActions).length
+        : 0,
+    });
+  }
+  return prefixes.slice(0, 12);
+}
+
+function extractRecentNavFromDraft(draft) {
+  const steps = Array.isArray(draft?.steps) ? draft.steps.filter(isRecord) : [];
+  const prefixActions = [];
+  const menuPath = [];
+  for (const step of steps) {
+    if (Object.hasOwn(step, 'assertion') || !PATH_NAV_ACTIONS.has(step.action)) continue;
+    if (Array.isArray(step.context) && step.context.some((seg) => seg?.kind === 'frame')) break;
+    prefixActions.push(structuredClone(step));
+    const label = step.locators?.find((l) => l?.name || l?.by === 'text')?.name
+      || step.locators?.find((l) => l?.by === 'text')?.value
+      || '';
+    if (label && !menuPath.includes(label)) menuPath.push(String(label).slice(0, 40));
+    if (prefixActions.length >= 6) break;
+  }
+  return { prefixActions, menuPath };
+}
+
+function browserErrorResponse(error, { code = 'browser_error', projectId = '', route = '', target = '', diagnostics = null } = {}) {
   let text = String(error?.message || error);
-  let outCode = code;
+  let outCode = error?.autoskillCode || code;
   if (text.startsWith('Unknown command:')) {
-    text += '；使用 open/navigate、snapshot、auto、discover、click、fill、press、assert、wait、restart、eval、get url、tab list；不要猜命令。';
+    text += '；使用 open/navigate、snapshot、auto、discover、diag、click、fill、press、assert、wait、restart、eval、get url、tab list；不要猜命令。';
   } else if (text.includes('Unknown ref')) {
     outCode = 'stale_ref';
     text += '；先 ["snapshot"] 更新引用并检查弹窗，保持原会话，不关闭重开浏览器。';
@@ -731,6 +921,7 @@ function browserErrorResponse(error, { code = 'browser_error' } = {}) {
   } else if (text.includes('No dialog is showing')) {
     text = '现在没有浏览器确认框。页面里的弹窗是普通元素，直接点它上面的按钮；用 ["snapshot"] 看页面。';
   } else if (text.includes('covered by') || text.includes('intercepts pointer events')) {
+    if (outCode === 'browser_error') outCode = 'target_occluded';
     text += error?.autoskillHint ?? '；目标被遮罩或弹窗挡住：请先 ["snapshot"] 查看并关闭遮罩/弹窗后再操作目标元素，保持原会话，严禁盲猜改点其他元素。';
   } else if (error?.autoskillHint) {
     text += error.autoskillHint;
@@ -739,7 +930,23 @@ function browserErrorResponse(error, { code = 'browser_error' } = {}) {
   } else if (text.includes('Illegal return statement')) {
     text += '；eval --stdin 传完整表达式，多语句使用 (() => { ... })()。';
   }
-  return new JSONResponse({ ok: false, code: outCode, error: text, detail: text }, { status_code: 400 });
+  if (outCode === 'browser_error' && (/did not match any element|未找到|not found/i.test(text))) {
+    outCode = 'locator_not_found';
+  }
+  const mergedDiag = isRecord(diagnostics)
+    ? diagnostics
+    : (isRecord(error?.autoskillDiagnostics) ? error.autoskillDiagnostics : null);
+  const knownQuirks = projectId && ['target_occluded', 'locator_not_found', 'stale_ref', 'assertion_failed'].includes(outCode)
+    ? safeQueryErrorQuirks(projectId, { route, errorCode: outCode, target, limit: 2 })
+    : [];
+  return new JSONResponse({
+    ok: false,
+    code: outCode,
+    error: text,
+    detail: text,
+    ...(mergedDiag && Object.keys(mergedDiag).length ? { diagnostics: mergedDiag } : {}),
+    ...(knownQuirks.length ? { known_quirks: knownQuirks } : {}),
+  }, { status_code: 400 });
 }
 
 function solveCaptchaIsolated(pngBytes, timeout = 20.0) {
@@ -1689,6 +1896,33 @@ async function executeRawInlineAssertion(browserSession, args, timeout, draftMet
       ...draftMeta,
     });
     const gateInfo = browserDraft.gateOfDraft(updated);
+    const activeFrame = updated.active_frames?.at(-1) || step?.context?.findLast?.((seg) => seg?.kind === 'frame') || null;
+    const recentFrame = recentFrameContext.get(browserSession) || null;
+    const effectivePid = draftMeta.projectId || updated.project_id || '';
+    if (effectivePid && (activeFrame || recentFrame)) {
+      const curRoute = observedTestIds.routeKey(updated.last_url || updated.start_url || '');
+      const frameSelector = String(activeFrame?.locators?.[0]?.value || recentFrame?.frameSelector || '').trim();
+      const frameUrlPattern = String(activeFrame?.frame_url || recentFrame?.frameUrlPattern || '').trim();
+      const { prefixActions, menuPath } = extractRecentNavFromDraft(updated);
+      const anchorText = typeof expected === 'string' && expected.trim() ? [expected.trim().slice(0, 60)] : [];
+      safeDistillFrameMap(effectivePid, {
+        route: curRoute,
+        menuPath: menuPath.length ? menuPath : (recentFrame?.menuPath || []),
+        frameSelector,
+        frameUrlPattern,
+        verifiedAnchors: anchorText,
+      });
+      const navActions = prefixActions.length ? prefixActions : (recentFrame?.prefixActions || []);
+      if (navActions.length) {
+        safeDistillNavPrefix(effectivePid, {
+          route: curRoute,
+          module: '',
+          prefixActions: navActions,
+          frameSelector,
+          entryUrl: recentFrame?.entryUrl || updated.start_url || '',
+        });
+      }
+    }
     return {
       ok: true,
       data: { passed: true, actual: outcome.actual },
@@ -1732,6 +1966,18 @@ async function executeRawInlineAssertion(browserSession, args, timeout, draftMet
       ? `。页面上别处有「${outcome.expected}」：用 ["snapshot"] 找到那个元素的 @编号 重新断言（会替换本条）。`
       : '。先用 ["snapshot"] 看页面实际显示了什么，按原需求校正定位后重新断言（会替换本条）；确认是产品缺陷（页面行为确实不符合需求）时，调 case.submit 并在 payload 里加 "bug":"实际现象"，本条会进入 Bug 清单。';
   }
+  const failRoute = observedTestIds.routeKey(draft.last_url || draft.start_url || '');
+  const failPid = draftMeta.projectId || draft.project_id || '';
+  const activeFrameUrl = String(
+    draft.active_frames?.at(-1)?.frame_url
+    || step?.context?.findLast?.((seg) => seg?.kind === 'frame')?.frame_url
+    || recentFrameContext.get(browserSession)?.frameUrlPattern
+    || '',
+  ).trim();
+  const actualText = outcome.actual === null || outcome.actual === undefined ? '' : String(outcome.actual).slice(0, 240);
+  const knownQuirks = failPid
+    ? safeQueryErrorQuirks(failPid, { route: failRoute, errorCode: 'assertion_failed', target: String(tgt || expected || ''), limit: 2 })
+    : [];
   return {
     ok: false,
     code: 'assertion_failed',
@@ -1742,6 +1988,11 @@ async function executeRawInlineAssertion(browserSession, args, timeout, draftMet
       actual: outcome.actual,
       expected: outcome.expected,
     },
+    diagnostics: {
+      ...(activeFrameUrl ? { active_frame_url: activeFrameUrl } : {}),
+      actual_text: actualText,
+    },
+    ...(knownQuirks.length ? { known_quirks: knownQuirks } : {}),
     ...(draftSteps > 0 ? { draft_steps: draftSteps } : {}),
     ...(iframeNote ? { note: iframeNote } : {}),
   };
@@ -3311,6 +3562,12 @@ async function executeBrowserRaw(body, request) {
       let batchProjectId = projectId || '';
       const results = [];
       const publishedIds = [];
+      const deferredCaseIds = new Set();
+      const deferredResultByCaseId = new Map();
+      const batchDeferVerify = isRecord(parsedBatch) && parsedBatch.defer_verify !== undefined
+        ? Boolean(parsedBatch.defer_verify)
+        : true;
+      let prevOrigin = '';
       for (let idx = 0; idx < specs.length; idx += 1) {
         const spec = isRecord(specs[idx]) ? specs[idx] : null;
         if (!spec) {
@@ -3360,6 +3617,7 @@ async function executeBrowserRaw(body, request) {
           continue;
         }
         const firstOpenUrl = ['open', 'goto', 'navigate'].includes(cmds[0][0]) ? (cmds[0][1] || '') : explicitStartUrl;
+        const curOrigin = originOfParts(firstOpenUrl)[0];
         if (!batchProjectId && firstOpenUrl) {
           batchProjectId = resolveOrAutoBindProject({
             projectId: candidateProjectId,
@@ -3371,8 +3629,16 @@ async function executeBrowserRaw(body, request) {
           }) || '';
         }
         replayRetries.delete(browserSession);
-        browserDraft.clearDraft(browserSession, { keepContext: false, ...(batchProjectId ? { projectId: batchProjectId } : {}) });
-        pageViews.delete(browserSession);
+        const beforeDraft = browserDraft.readDraft(browserSession);
+        const draftOrigin = originOfParts(beforeDraft.last_url || beforeDraft.start_url || '')[0];
+        const sameOrigin = Boolean(curOrigin && ((prevOrigin && curOrigin === prevOrigin) || (draftOrigin && curOrigin === draftOrigin)));
+        const savedPath = sameOrigin ? beforeDraft.path : null;
+        const savedEntry = sameOrigin ? beforeDraft.entry : null;
+        browserDraft.clearDraft(browserSession, { keepContext: sameOrigin, ...(batchProjectId ? { projectId: batchProjectId } : {}) });
+        if (sameOrigin && savedPath) browserDraft.setPath(browserSession, savedPath);
+        if (sameOrigin && savedEntry) browserDraft.setEntry(browserSession, savedEntry);
+        if (curOrigin) prevOrigin = curOrigin;
+        if (!sameOrigin) pageViews.delete(browserSession);
         if (agent.controllerPid(browserSession) !== null) {
           await agent.callAsync(browserSession, ['dialog', 'dismiss'], { check: false, timeout: 2 }).catch(() => undefined);
         }
@@ -3392,8 +3658,12 @@ async function executeBrowserRaw(body, request) {
           }
         }
         if (failedStep) {
-          browserDraft.clearDraft(browserSession, { keepContext: false, ...(batchProjectId ? { projectId: batchProjectId } : {}) });
-          pageViews.delete(browserSession);
+          const failDraft = browserDraft.readDraft(browserSession);
+          const keepPath = sameOrigin ? (failDraft.path || savedPath) : null;
+          const keepEntry = sameOrigin ? (failDraft.entry || savedEntry) : null;
+          browserDraft.clearDraft(browserSession, { keepContext: sameOrigin, ...(batchProjectId ? { projectId: batchProjectId } : {}) });
+          if (keepPath) browserDraft.setPath(browserSession, keepPath);
+          if (keepEntry) browserDraft.setEntry(browserSession, keepEntry);
           results.push({
             index: idx,
             case_id: specCaseId || null,
@@ -3417,6 +3687,7 @@ async function executeBrowserRaw(body, request) {
           ...(batchProjectId ? { project_id: batchProjectId } : {}),
           browser_session: browserSession,
           from_browser_draft: true,
+          ...(batchDeferVerify ? { defer_verify: true } : {}),
           ...(specCaseId ? { case_id: specCaseId } : {}),
           ...(spec.feature_id ? { feature_id: spec.feature_id } : {}),
           ...(spec.scenario_id ? { scenario_id: spec.scenario_id } : {}),
@@ -3433,35 +3704,47 @@ async function executeBrowserRaw(body, request) {
           ...(Array.isArray(spec.boundary_ids) ? { boundary_ids: spec.boundary_ids } : {}),
           ...(Array.isArray(spec.equivalence_ids) ? { equivalence_ids: spec.equivalence_ids } : {}),
         };
+        let submitSucceeded = false;
         try {
           const receipt = await _executeCaseSubmitHandler(request, submitPayload, {
-            suppressAutoClose: idx < specs.length - 1,
+            suppressAutoClose: true,
           });
+          submitSucceeded = true;
           if (!batchProjectId && receipt?.project_id) batchProjectId = receipt.project_id;
           const pub = Array.isArray(receipt?.published_ids) ? receipt.published_ids : [];
           for (const pid of pub) {
             if (!publishedIds.includes(pid)) publishedIds.push(pid);
           }
           const verdictRes = receipt?.verdict?.result || '';
-          const replayPassed = pub.length > 0 || verdictRes === 'passed' || verdictRes === 'bug' || Boolean(receipt?.deferred_verify);
+          const stagedCaseId = String(receipt?.case_id || specCaseId || pub[0] || '').trim();
+          const isDeferred = Boolean(receipt?.deferred_verify);
+          const replayPassed = pub.length > 0 || verdictRes === 'passed' || verdictRes === 'bug' || isDeferred || Boolean(receipt?.reused_login);
           if (replayPassed) {
-            results.push({
+            const entryRow = {
               index: idx,
-              case_id: specCaseId || receipt?.case_id || pub[0] || null,
+              case_id: stagedCaseId || null,
               title: spec.title || null,
               ok: true,
-              status: verdictRes || 'published',
+              status: verdictRes || (isDeferred ? 'staged' : 'published'),
               published_ids: pub,
-            });
+              ...(hasDeclaredBug ? { bug: spec.bug } : {}),
+            };
+            results.push(entryRow);
+            if (isDeferred && stagedCaseId) {
+              deferredCaseIds.add(stagedCaseId);
+              deferredResultByCaseId.set(stagedCaseId, entryRow);
+            }
           } else {
             results.push({
               index: idx,
-              case_id: specCaseId || receipt?.case_id || null,
+              case_id: stagedCaseId || null,
               title: spec.title || null,
               ok: false,
               stage: 'replay',
               status: verdictRes || 'redo',
               error: receipt?.verdict?.message || '冷启回放未通过，已自动撤回（未计入坏用例），请修正定位器或断言后重跑',
+              ...(receipt?.diagnostics ? { diagnostics: receipt.diagnostics } : {}),
+              ...(receipt?.known_quirks ? { known_quirks: receipt.known_quirks } : {}),
             });
           }
         } catch (submitErr) {
@@ -3477,8 +3760,61 @@ async function executeBrowserRaw(body, request) {
           });
         } finally {
           replayRetries.delete(browserSession);
-          browserDraft.clearDraft(browserSession, { keepContext: false, ...(batchProjectId ? { projectId: batchProjectId } : {}) });
-          pageViews.delete(browserSession);
+          if (!submitSucceeded) {
+            const curDraft = browserDraft.readDraft(browserSession);
+            const keepPath = curDraft.path || savedPath;
+            const keepEntry = curDraft.entry || savedEntry;
+            browserDraft.clearDraft(browserSession, { keepContext: true, ...(batchProjectId ? { projectId: batchProjectId } : {}) });
+            if (keepPath) browserDraft.setPath(browserSession, keepPath);
+            if (keepEntry) browserDraft.setEntry(browserSession, keepEntry);
+          }
+        }
+      }
+      let batchVerification = null;
+      if (batchProjectId && deferredCaseIds.size > 0) {
+        try {
+          batchVerification = await caseSubmission.verifyPending(batchProjectId, {
+            caseIds: deferredCaseIds,
+            headed: headed ?? null,
+            waitSeconds: 300,
+            allowInProcessFallback: true,
+          });
+          const verifiedPub = Array.isArray(batchVerification?.published_ids) ? batchVerification.published_ids : [];
+          for (const pid of verifiedPub) {
+            if (!publishedIds.includes(pid)) publishedIds.push(pid);
+          }
+          const verifiedSet = new Set(verifiedPub);
+          const unpublishedMap = isRecord(batchVerification?.unpublished) ? batchVerification.unpublished : {};
+          const diagList = Array.isArray(batchVerification?.diagnostics) ? batchVerification.diagnostics : [];
+          for (const [cid, row] of deferredResultByCaseId.entries()) {
+            if (verifiedSet.has(cid)) {
+              row.ok = true;
+              row.status = 'passed';
+              row.published_ids = [cid];
+            } else if (row.bug) {
+              row.ok = true;
+              row.status = 'bug';
+            } else {
+              const diag = diagList.find((d) => d?.case_id === cid) || null;
+              const unpubReason = typeof unpublishedMap[cid] === 'string'
+                ? unpublishedMap[cid]
+                : (unpublishedMap[cid]?.reason || diag?.reason || '批量冷启回放未通过，请修正定位器或断言后重跑');
+              row.ok = false;
+              row.stage = 'replay';
+              row.status = 'redo';
+              row.error = String(unpubReason);
+              if (diag) row.diagnostics = diag;
+              const qk = safeQueryErrorQuirks(batchProjectId, { route: '', errorCode: diag?.category || 'replay_failed', target: cid, limit: 2 });
+              if (qk.length) row.known_quirks = qk;
+            }
+          }
+        } catch (verifyErr) {
+          for (const [, row] of deferredResultByCaseId.entries()) {
+            row.ok = false;
+            row.stage = 'replay';
+            row.status = 'error';
+            row.error = String(verifyErr?.message || verifyErr);
+          }
         }
       }
       const stepStatus = batchProjectId
@@ -3495,6 +3831,7 @@ async function executeBrowserRaw(body, request) {
           published_ids: publishedIds,
           failed_count: failedCount,
           results,
+          ...(batchVerification ? { verification: { status: batchVerification.status, run_ids: batchVerification.run_ids ?? [], verified: batchVerification.verified ?? 0 } } : {}),
           ...(stepStatus ? { step_status: stepStatus } : {}),
         },
       };
@@ -3590,8 +3927,80 @@ async function executeBrowserRaw(body, request) {
         const discovered = await rawBrowserDiscover(browserSession, timeout, draftMeta);
         return { ok: true, data: discovered };
       } catch (err) {
-        if (err instanceof agent.AgentError) return browserErrorResponse(err);
+        if (err instanceof agent.AgentError) return browserErrorResponse(err, { projectId: projectId || '', target: 'discover' });
         throw err;
+      }
+    }
+    if (args[0] === 'diag') {
+      try {
+        touchBrowserIdleTimer(browserSession);
+        const recent = parseDiagRecentArg(args);
+        const diagResult = await agent.callAsync(browserSession, ['diag', String(recent)], { timeout });
+        const curDraft = browserDraft.readDraft(browserSession);
+        const pid = projectId || curDraft.project_id || '';
+        const distilledCount = autoDistillDiagFindings(pid, diagResult, curDraft);
+        return {
+          ok: true,
+          data: {
+            ...(isRecord(diagResult) ? diagResult : { raw: diagResult }),
+            ...(distilledCount > 0 ? { distilled_bugs: distilledCount } : {}),
+          },
+        };
+      } catch (err) {
+        if (err instanceof agent.AgentError) {
+          const curDraft = browserDraft.readDraft(browserSession);
+          return browserErrorResponse(err, {
+            projectId: projectId || curDraft.project_id || '',
+            route: observedTestIds.routeKey(curDraft.last_url || curDraft.start_url || ''),
+            target: 'diag',
+          });
+        }
+        throw err;
+      }
+    }
+    if (openBinding && isDshHost && existingPid !== null && launch === null && !restarting && args[0] === 'open' && args[1]) {
+      const preDraft = browserDraft.readDraft(browserSession);
+      const liveUrl = await readCurrentBrowserUrl(browserSession);
+      const openedClean = browserConfig.fromBrowserLoopbackUrl(String(args[1]).trim());
+      const targetRoute = openedClean ? observedTestIds.routeKey(openedClean) : '';
+      const liveRoute = liveUrl ? observedTestIds.routeKey(browserConfig.fromBrowserLoopbackUrl(liveUrl)) : '';
+      const resumedPid = projectId || preDraft.project_id || '';
+      if (targetRoute && liveRoute && targetRoute === liveRoute) {
+        const hasDraftPath = Boolean(preDraft.path && preDraft.path.route === targetRoute);
+        const hasDraftEntry = Boolean(preDraft.entry && preDraft.entry.route === targetRoute && preDraft.entry.actions?.length);
+        const kbPrefixes = extractRulesByKind(safeLookupRuntimeRules(resumedPid, { url: openedClean, route: targetRoute }), 'nav_prefix');
+        const matchedPrefix = kbPrefixes.find((p) => !p.route || observedTestIds.routeKey(p.route) === targetRoute) || null;
+        if (hasDraftPath || hasDraftEntry || matchedPrefix) {
+          browserDraft.recordDraftMetadata(browserSession, {
+            ...draftMeta,
+            ...openBinding,
+            startUrl: args[1],
+            lastUrl: liveUrl,
+          });
+          const titles = resumedPid ? [...new Set(savedCases(resumedPid).map((item) => String(item.title).slice(0, 30)))] : [];
+          const kbSummary = resumedPid ? knowledgeSync.summarizeProjectKnowledge(resumedPid) : null;
+          const siteKnowledge = safeSiteKnowledgeDigest(resumedPid, { url: openedClean, route: targetRoute, maxChars: 800 });
+          const savedPaths = resumedPid ? listProjectNavigationPaths(resumedPid) : [];
+          const savedPrefixes = buildSavedPrefixes(resumedPid, savedPaths, { url: openedClean, route: targetRoute });
+          return {
+            ok: true,
+            data: {
+              url: liveUrl,
+              reused_live_state: true,
+              reused_prefix: matchedPrefix
+                ? { source: 'kb', route: targetRoute, ...(matchedPrefix.key ? { key: matchedPrefix.key } : {}) }
+                : (hasDraftPath
+                    ? { source: 'path', case_id: preDraft.path.case_id, route: preDraft.path.route }
+                    : { source: 'entry', route: preDraft.entry.route, actions: preDraft.entry.actions.length }),
+              ...(titles.length ? { saved_cases: titles.slice(0, 15), ...(titles.length > 15 ? { saved_total: titles.length } : {}) } : {}),
+              ...(kbSummary ? { knowledge: kbSummary } : {}),
+              ...(siteKnowledge ? { site_knowledge: siteKnowledge } : {}),
+              ...(savedPaths.length ? { saved_paths: savedPaths.slice(0, 20) } : {}),
+              ...(savedPrefixes.length ? { saved_prefixes: savedPrefixes } : {}),
+            },
+            ...pageViewBudget(),
+          };
+        }
       }
     }
     if (args[0] === 'assert' || (args[0] === 'wait' && args[1] === 'ai')) {
@@ -3661,17 +4070,29 @@ async function executeBrowserRaw(body, request) {
               (isRecord(check) && (check.message || check.error))
               || `引用 ${trimmedRefTarget} 已失效，请先重新运行 ["snapshot"]`,
             );
-            return new JSONResponse({ ok: false, code: 'stale_ref', error: msg, detail: msg }, { status_code: 400 });
+            const staleRoute = observedTestIds.routeKey(pageViews.get(viewKey)?.url || draft.last_url || draft.start_url || '');
+            const staleQuirks = safeQueryErrorQuirks(projectId || draft.project_id || '', { route: staleRoute, errorCode: 'stale_ref', target: trimmedRefTarget, limit: 2 });
+            return new JSONResponse({
+              ok: false,
+              code: 'stale_ref',
+              error: msg,
+              detail: msg,
+              ...(staleQuirks.length ? { known_quirks: staleQuirks } : {}),
+            }, { status_code: 400 });
           }
         } catch (refError) {
           const msg = String(refError?.message || refError);
+          const staleRoute = observedTestIds.routeKey(pageViews.get(viewKey)?.url || draft.last_url || draft.start_url || '');
+          const staleCode = refError?.code || 'stale_ref';
+          const staleQuirks = safeQueryErrorQuirks(projectId || draft.project_id || '', { route: staleRoute, errorCode: staleCode, target: trimmedRefTarget, limit: 2 });
           return new JSONResponse(
             {
               ok: false,
-              code: refError?.code || 'stale_ref',
+              code: staleCode,
               error: msg,
               detail: msg,
               ...(isRecord(refError?.details) ? { details: refError.details } : {}),
+              ...(staleQuirks.length ? { known_quirks: staleQuirks } : {}),
             },
             { status_code: 400 },
           );
@@ -3723,8 +4144,16 @@ async function executeBrowserRaw(body, request) {
       leaveNotices = await leaveGuardedPage(browserSession);
     }
 
+    const clickCandidateLabel = args[0] === 'click'
+      ? String(prepared?.found?.name || String(args[1] || '').replace(/^text=/i, '')).trim()
+      : '';
+    const preClickLayer = isDshHost && existingPid !== null && args[0] === 'click' && MODAL_DISMISS_TEXT_RE.test(clickCandidateLabel)
+      ? await readOpenLayer(browserSession).catch(() => null)
+      : null;
+
     const hadInitialLaunch = launch !== null || restoreUrl !== null;
     let result;
+    let kbApplied = null;
     try {
       if (restoreUrl && launch) {
         await agent.callAsync(browserSession, ['open', restoreUrl], { launch, check: false, timeout: Math.min(timeout, 30) });
@@ -3768,13 +4197,83 @@ async function executeBrowserRaw(body, request) {
           const probe = await probeCoveredTarget(browserSession, prepared.found.locators);
           const layerCss = locatorCss(probe?.layer?.selector ? [probe.layer.selector] : null);
           const maskButtons = Array.isArray(probe?.mask?.buttons) ? probe.mask.buttons.filter((name) => typeof name === 'string' && name) : [];
-          const maskHint = probe?.mask
-            ? `；这一下没有点：目标被整页遮罩挡住${probe.mask.title ? `，页面上开着弹窗「${probe.mask.title}」` : '（页面上有弹窗或加载层）'}。先把弹窗或遮罩关闭${maskButtons.length ? `（它上面的按钮：${maskButtons.join('、')}，如 ["click","text=${maskButtons[0]}"]）` : '（["snapshot"] 找它上面的关闭按钮，通常在快照末尾）'}，再操作背后的目标元素；保持原会话，不要关闭重开浏览器。`
-            : '；目标元素被遮罩或弹窗挡住（禁止猜测改点其他元素）：请先 ["snapshot"] 查看并关闭遮罩/弹窗后再操作目标元素。';
-          innerErr.autoskillHint = probe?.layer
-            ? `；目标在弹窗「${probe.layer.title}」后面，已被遮挡未执行点击。要操作弹窗里的控件：用快照里弹窗部分的 @eN${layerCss ? `，或 ["click","css=${layerCss} <你的选择器>"]` : ''}；要操作背后的页面请先关闭弹窗。`
-            : maskHint;
-          throw innerErr;
+          const curUrl = draft.last_url || draft.start_url || '';
+          const [curOrigin] = originOfParts(curUrl);
+          const curRoute = curUrl ? observedTestIds.routeKey(curUrl) : '';
+          const overlaySelector = String(probe?.mask?.selector || probe?.layer?.selector || '').trim();
+          const modalTitle = String(probe?.mask?.title || probe?.layer?.title || '').trim();
+          const modalPhase = browserDraft.looksLikeLoginDraft(draft) || /(?:^|[/#])(?:login|signin|sign-in|auth)(?:$|[/?#])/i.test(curRoute)
+            ? 'pre_login'
+            : 'page';
+          const effectivePid = projectId || draft.project_id || '';
+          if (effectivePid && (probe?.mask || probe?.layer)) {
+            safeDistillModalDismissal(effectivePid, {
+              origin: curOrigin,
+              route: curRoute,
+              overlaySelector,
+              title: modalTitle,
+              dismissText: maskButtons[0] || '',
+              dismissSelector: '',
+              phase: modalPhase,
+            });
+          }
+          let autoDismissed = false;
+          if (effectivePid) {
+            const rtRules = safeLookupRuntimeRules(effectivePid, { url: curUrl, route: curRoute, overlaySelector });
+            const modalRules = extractRulesByKind(rtRules, 'modal_dismiss');
+            const matchedRule = modalRules.find((rule) => {
+              const rSel = String(rule.overlay_selector || rule.overlaySelector || '').trim();
+              const rText = String(rule.dismiss_text || rule.dismissText || '').trim();
+              if (rSel && overlaySelector && (overlaySelector.includes(rSel) || rSel.includes(overlaySelector))) return true;
+              if (rText && maskButtons.some((btn) => btn.includes(rText) || rText.includes(btn))) return true;
+              return Boolean((rule.dismiss_selector || rule.dismissSelector || rText) && (!rSel || !overlaySelector));
+            }) || null;
+            if (matchedRule) {
+              const dismissSel = String(matchedRule.dismiss_selector || matchedRule.dismissSelector || '').trim();
+              const dismissText = String(matchedRule.dismiss_text || matchedRule.dismissText || '').trim();
+              const dismissArg = dismissSel ? toAgentSelector(dismissSel) : (dismissText ? `text=${dismissText}` : '');
+              if (dismissArg) {
+                const dismissOut = await agent.callAsync(browserSession, ['click', dismissArg], { check: false, timeout: 5 }).catch(() => null);
+                if (dismissOut !== null) {
+                  await pause(250);
+                  try {
+                    const retryRun = () => agent.callAsync(browserSession, prepared ? prepared.execArgs : callArgs, { timeout });
+                    result = await retryRun();
+                    autoDismissed = true;
+                    kbApplied = {
+                      kind: 'modal_dismiss',
+                      ...(matchedRule.key ? { key: matchedRule.key } : {}),
+                      ...(dismissText ? { dismiss_text: dismissText } : {}),
+                      ...(overlaySelector ? { overlay_selector: overlaySelector } : {}),
+                    };
+                    safeDistillModalDismissal(effectivePid, {
+                      origin: curOrigin,
+                      route: curRoute,
+                      overlaySelector,
+                      title: modalTitle,
+                      dismissText: dismissText || maskButtons[0] || '',
+                      dismissSelector: dismissSel,
+                      phase: modalPhase,
+                    });
+                  } catch { /* fall through to occluded error with diagnostics */ }
+                }
+              }
+            }
+          }
+          if (!autoDismissed) {
+            const maskHint = probe?.mask
+              ? `；这一下没有点：目标被整页遮罩挡住${probe.mask.title ? `，页面上开着弹窗「${probe.mask.title}」` : '（页面上有弹窗或加载层）'}。先把弹窗或遮罩关闭${maskButtons.length ? `（它上面的按钮：${maskButtons.join('、')}，如 ["click","text=${maskButtons[0]}"]）` : '（["snapshot"] 找它上面的关闭按钮，通常在快照末尾）'}，再操作背后的目标元素；保持原会话，不要关闭重开浏览器。`
+              : '；目标元素被遮罩或弹窗挡住（禁止猜测改点其他元素）：请先 ["snapshot"] 查看并关闭遮罩/弹窗后再操作目标元素。';
+            innerErr.autoskillCode = 'target_occluded';
+            innerErr.autoskillDiagnostics = {
+              ...(probe?.mask ? { mask: probe.mask } : (probe?.layer ? { mask: probe.layer } : {})),
+              ...(draft.active_frames?.at(-1)?.frame_url ? { active_frame_url: draft.active_frames.at(-1).frame_url } : {}),
+            };
+            innerErr.autoskillHint = probe?.layer
+              ? `；目标在弹窗「${probe.layer.title}」后面，已被遮挡未执行点击。要操作弹窗里的控件：用快照里弹窗部分的 @eN${layerCss ? `，或 ["click","css=${layerCss} <你的选择器>"]` : ''}；要操作背后的页面请先关闭弹窗。`
+              : maskHint;
+            throw innerErr;
+          }
         } else if (scope !== -1 && message.includes('did not match any element')) {
           const top = await readOpenLayer(browserSession);
           const layerCss = locatorCss(top?.selector ? [top.selector] : null);
@@ -3792,6 +4291,7 @@ async function executeBrowserRaw(body, request) {
       if (error instanceof agent.AgentError) {
         if (args[0] === 'close') {
           clearBrowserMode(browserSession);
+          recentFrameContext.delete(browserSession);
           browserDraft.recordRawStep(browserSession, ['close'], draftMeta);
         } else {
           const blocker = browserDraft.classifyEnvironmentBlocker(error, { op: args[0], projectId });
@@ -3807,7 +4307,17 @@ async function executeBrowserRaw(body, request) {
             }, draftMeta);
           }
         }
-        return browserErrorResponse(error);
+        const errRoute = observedTestIds.routeKey(draft.last_url || draft.start_url || '');
+        const activeFrameUrl = String(draft.active_frames?.at(-1)?.frame_url || recentFrameContext.get(browserSession)?.frameUrlPattern || '').trim();
+        const errDiag = isRecord(error.autoskillDiagnostics)
+          ? error.autoskillDiagnostics
+          : (activeFrameUrl ? { active_frame_url: activeFrameUrl } : null);
+        return browserErrorResponse(error, {
+          projectId: projectId || draft.project_id || '',
+          route: errRoute,
+          target: String(args[1] || ''),
+          diagnostics: errDiag,
+        });
       }
       throw error;
     }
@@ -3950,6 +4460,73 @@ async function executeBrowserRaw(body, request) {
       pageViews.delete(viewKey);
     }
 
+    if (kbApplied && isRecord(result)) result = { ...result, kb_applied: kbApplied };
+    if (args[0] === 'frame') {
+      const frameArg = String(args[1] || '').trim();
+      if (!frameArg || /^(?:main|top|exit|parent)$/i.test(frameArg)) {
+        recentFrameContext.delete(browserSession);
+      } else {
+        const curDraft = browserDraft.readDraft(browserSession);
+        const { prefixActions, menuPath } = extractRecentNavFromDraft(curDraft);
+        recentFrameContext.set(browserSession, {
+          route: observedTestIds.routeKey(curDraft.last_url || curDraft.start_url || ''),
+          frameSelector: frameArg,
+          frameUrlPattern: String((isRecord(result) && (result.url || result.frame_url)) || ''),
+          entryUrl: curDraft.start_url || curDraft.last_url || '',
+          menuPath,
+          prefixActions,
+        });
+      }
+    }
+    if (isDshHost && args[0] === 'click' && preClickLayer) {
+      const postDraft = browserDraft.readDraft(browserSession);
+      const pid = projectId || postDraft.project_id || '';
+      const curUrl = postDraft.last_url || postDraft.start_url || '';
+      const [curOrigin] = originOfParts(curUrl);
+      const curRoute = curUrl ? observedTestIds.routeKey(curUrl) : '';
+      const phase = browserDraft.looksLikeLoginDraft(postDraft) || /(?:^|[/#])(?:login|signin|sign-in|auth)(?:$|[/?#])/i.test(curRoute)
+        ? 'pre_login'
+        : 'page';
+      safeDistillModalDismissal(pid, {
+        origin: curOrigin,
+        route: curRoute,
+        overlaySelector: String(preClickLayer.selector || ''),
+        title: String(preClickLayer.title || ''),
+        dismissText: clickCandidateLabel,
+        dismissSelector: locatorCss(prepared?.found?.locators),
+        phase,
+      });
+    }
+    if (RAW_INTERACTIVE_OPS.has(args[0]) && args[0] !== 'dialog') {
+      const postDraft = browserDraft.readDraft(browserSession);
+      const pid = projectId || postDraft.project_id || '';
+      const frameSeg = prepared?.found?.context?.findLast?.((seg) => seg?.kind === 'frame') || postDraft.active_frames?.at(-1) || null;
+      const recentFrame = recentFrameContext.get(browserSession) || null;
+      if (pid && (frameSeg || recentFrame)) {
+        const curRoute = observedTestIds.routeKey(postDraft.last_url || postDraft.start_url || '');
+        const frameSelector = String(frameSeg?.locators?.[0]?.value || recentFrame?.frameSelector || '').trim();
+        const frameUrlPattern = String(frameSeg?.frame_url || recentFrame?.frameUrlPattern || '').trim();
+        const { prefixActions, menuPath } = extractRecentNavFromDraft(postDraft);
+        const anchor = String(prepared?.found?.name || '').trim();
+        safeDistillFrameMap(pid, {
+          route: curRoute,
+          menuPath: menuPath.length ? menuPath : (recentFrame?.menuPath || []),
+          frameSelector,
+          frameUrlPattern,
+          verifiedAnchors: anchor ? [anchor.slice(0, 60)] : [],
+        });
+        const navActions = prefixActions.length ? prefixActions : (recentFrame?.prefixActions || []);
+        if (navActions.length) {
+          safeDistillNavPrefix(pid, {
+            route: curRoute,
+            module: '',
+            prefixActions: navActions,
+            frameSelector,
+            entryUrl: recentFrame?.entryUrl || postDraft.start_url || '',
+          });
+        }
+      }
+    }
     if (restarting && isRecord(result)) result = { ...result, restarted: true };
     if (isDshHost && (PAGE_CHANGE_OPS.has(args[0]) || args[0] === 'dialog') && isRecord(result)) {
       const filled = prepared?.execArgs?.[2];
@@ -3967,6 +4544,8 @@ async function executeBrowserRaw(body, request) {
     // Opening a project that already has saved cases is a task being continued: name them so they are not tested again.
     if (isDshHost && !restarting && ['open', 'navigate', 'goto'].includes(args[0]) && isRecord(result)) {
       const resumed = projectId || browserDraft.readDraft(browserSession).project_id || '';
+      const openedUrl = browserConfig.fromBrowserLoopbackUrl(String(result.url || args[1] || '').trim());
+      const openedRoute = openedUrl ? observedTestIds.routeKey(openedUrl) : '';
       const titles = resumed ? [...new Set(savedCases(resumed).map((item) => String(item.title).slice(0, 30)))] : [];
       if (titles.length) {
         result = { ...result, saved_cases: titles.slice(0, 15), ...(titles.length > 15 ? { saved_total: titles.length } : {}), note: '历史资产仅供复用，本轮按清单执行，复测优先处理未通过项' };
@@ -3975,15 +4554,21 @@ async function executeBrowserRaw(body, request) {
       if (kbSummary) {
         result = { ...result, knowledge: kbSummary };
       }
+      const siteKnowledge = safeSiteKnowledgeDigest(resumed, { url: openedUrl, route: openedRoute, maxChars: 800 });
+      if (siteKnowledge) {
+        result = { ...result, site_knowledge: siteKnowledge };
+      }
       const savedPaths = resumed ? listProjectNavigationPaths(resumed) : [];
       if (savedPaths.length) {
         result = { ...result, saved_paths: savedPaths.slice(0, 20) };
-        const openedUrl = browserConfig.fromBrowserLoopbackUrl(String(result.url || args[1] || '').trim());
-        const openedRoute = openedUrl ? observedTestIds.routeKey(openedUrl) : '';
         if (openedRoute && !browserDraft.readDraft(browserSession)?.path) {
           const restored = findHistoricalNavigationPath(resumed, openedRoute, { viaFrame: false });
           if (restored) browserDraft.setPath(browserSession, restored);
         }
+      }
+      const savedPrefixes = buildSavedPrefixes(resumed, savedPaths, { url: openedUrl, route: openedRoute });
+      if (savedPrefixes.length) {
+        result = { ...result, saved_prefixes: savedPrefixes };
       }
     }
     if (isDshHost && args[0] === 'eval' && isRecord(result)) {
@@ -4758,7 +5343,7 @@ function registerDeletionRoutes(app) {
       }
     }
     if (
-      request.headers.get('x-autoskill-host') === 'dsh' && useDraft && draftSession && !draft?.path && !body.plan
+      request.headers.get('x-autoskill-host') === 'dsh' && useDraft && draftSession && !draft?.path
       && isRecord(payload) && !Array.isArray(payload) && !payload.as_login && Array.isArray(payload.actions) && payload.start_url
     ) {
       const startRoute = observedTestIds.routeKey(payload.start_url);
@@ -4778,7 +5363,7 @@ function registerDeletionRoutes(app) {
     let attachedPathStage = null;
     let attachedFrameKey = '';
     if (
-      request.headers.get('x-autoskill-host') === 'dsh' && useDraft && draftSession && draft?.path && !body.plan
+      request.headers.get('x-autoskill-host') === 'dsh' && useDraft && draftSession && draft?.path
       && isRecord(payload) && !Array.isArray(payload) && !payload.as_login && Array.isArray(payload.actions)
       && payload.start_url && !isAuthRouteKey(observedTestIds.routeKey(payload.start_url))
       && !(payload.no_login && observedTestIds.routeKey(payload.start_url) === '/')
@@ -4813,15 +5398,55 @@ function registerDeletionRoutes(app) {
     // Frame lead-in: a case recorded straight after another one starts inside the sub-frame that case opened. The URL never
     // changed, so a replay that begins at start_url finds no such frame: repeat the clicks that opened it as this case's first steps.
     const recordedActions = isRecord(payload) && !Array.isArray(payload) && Array.isArray(payload.actions) ? payload.actions : null;
+    let appliedLeadIn = false;
     if (
-      request.headers.get('x-autoskill-host') === 'dsh' && useDraft && draftSession && draft?.entry && !body.plan && recordedActions
+      request.headers.get('x-autoskill-host') === 'dsh' && useDraft && draftSession && draft?.entry && recordedActions
       && !payload.as_login && !payload.automation?.setup_cases?.length && recordedActions[0]?.action === 'frame_enter'
       && payload.start_url && observedTestIds.routeKey(payload.start_url) === draft.entry.route
     ) {
       let depth = 0;
       while (recordedActions[depth]?.action === 'frame_enter') depth += 1;
       const lead = frameLeadIn(draft.entry.actions, extractFrameHintKey(recordedActions[depth - 1]));
-      if (lead.length) payload = { ...payload, actions: [...lead, ...recordedActions] };
+      if (lead.length) {
+        payload = { ...payload, actions: [...lead, ...recordedActions] };
+        appliedLeadIn = true;
+      }
+    }
+    if (
+      request.headers.get('x-autoskill-host') === 'dsh' && useDraft && !attachedPath && !appliedLeadIn && recordedActions
+      && !payload.as_login && !payload.automation?.setup_cases?.length && payload.start_url
+    ) {
+      const startRoute = observedTestIds.routeKey(payload.start_url);
+      if (!isAuthRouteKey(startRoute)) {
+        const kbRules = safeLookupRuntimeRules(projectId, { url: payload.start_url, route: startRoute });
+        const navPrefixes = extractRulesByKind(kbRules, 'nav_prefix');
+        const firstFrame = caseFrameKeys(payload)[0] || '';
+        const matched = navPrefixes.find((rule) => {
+          const actions = Array.isArray(rule.prefix_actions ?? rule.prefixActions)
+            ? (rule.prefix_actions ?? rule.prefixActions).filter((s) => isRecord(s) && typeof s.action === 'string')
+            : [];
+          if (!actions.length) return false;
+          const rRoute = rule.route ? observedTestIds.routeKey(rule.route) : '';
+          if (rRoute && rRoute !== startRoute) return false;
+          if (firstFrame) return !navigatesIntoFrame(recordedActions, firstFrame);
+          return recordedActions[0]?.action === 'frame_enter';
+        }) || null;
+        if (matched) {
+          const prefixActions = (matched.prefix_actions ?? matched.prefixActions)
+            .filter((s) => isRecord(s) && typeof s.action === 'string');
+          const firstPrefixJson = JSON.stringify(prefixActions[0]);
+          const alreadyStarts = JSON.stringify(recordedActions[0]) === firstPrefixJson;
+          if (!alreadyStarts) {
+            const entryUrl = String(matched.entry_url || matched.entryUrl || '').trim();
+            const sameEntryOrigin = entryUrl && originOfParts(entryUrl)[0] === originOfParts(payload.start_url)[0];
+            payload = {
+              ...payload,
+              ...(sameEntryOrigin ? { start_url: entryUrl } : {}),
+              actions: [...structuredClone(prefixActions), ...recordedActions],
+            };
+          }
+        }
+      }
     }
     if (
       request.headers.get('x-autoskill-host') === 'dsh' && !body.plan && isRecord(payload) && !Array.isArray(payload)
@@ -4924,9 +5549,49 @@ function registerDeletionRoutes(app) {
         replayRetries.delete(draftSession);
       }
       receipt.verdict = verdictNote(verdict, { redo });
-      // The model needs the outcome, not the run records.
+      const rawDiagnostics = Array.isArray(receipt.diagnostics) ? receipt.diagnostics : [];
       Reflect.deleteProperty(receipt, 'runs');
-      Reflect.deleteProperty(receipt, 'diagnostics');
+      if (verdict.kind === 'pass') {
+        Reflect.deleteProperty(receipt, 'diagnostics');
+      } else {
+        const submitRoute = observedTestIds.routeKey((isRecord(payload) && payload.start_url) || draft?.last_url || '');
+        const activeFrameUrl = String(draft?.active_frames?.at(-1)?.frame_url || recentFrameContext.get(draftSession || '')?.frameUrlPattern || '').trim();
+        const compactDiags = rawDiagnostics.slice(0, 3).map((d) => ({
+          ...(d?.case_id ? { case_id: d.case_id } : {}),
+          ...(d?.category ? { category: d.category } : {}),
+          ...(d?.reason ? { reason: String(d.reason).slice(0, 240) } : {}),
+          ...(d?.actual ? { actual_text: String(d.actual).slice(0, 200) } : {}),
+          ...(d?.mask ? { mask: d.mask } : {}),
+          ...(d?.active_frame_url ? { active_frame_url: d.active_frame_url } : (activeFrameUrl ? { active_frame_url: activeFrameUrl } : {})),
+        }));
+        if (!compactDiags.length && (verdict.reason || verdict.actual || activeFrameUrl)) {
+          compactDiags.push({
+            ...(verdict.category ? { category: verdict.category } : {}),
+            ...(verdict.reason ? { reason: String(verdict.reason).slice(0, 240) } : {}),
+            ...(verdict.actual ? { actual_text: String(verdict.actual).slice(0, 200) } : {}),
+            ...(activeFrameUrl ? { active_frame_url: activeFrameUrl } : {}),
+          });
+        }
+        if (compactDiags.length) receipt.diagnostics = compactDiags;
+        else Reflect.deleteProperty(receipt, 'diagnostics');
+        const submitQuirks = safeQueryErrorQuirks(projectId, {
+          route: submitRoute,
+          errorCode: verdict.category || 'replay_failed',
+          target: stagedId,
+          limit: 2,
+        });
+        if (submitQuirks.length) receipt.known_quirks = submitQuirks;
+      }
+    } else if (isDshHost && plannedSubmit && !deferred && publishedCount === 0) {
+      const submitRoute = observedTestIds.routeKey((isRecord(payload) && payload.start_url) || draft?.last_url || '');
+      const firstCat = Array.isArray(receipt?.diagnostics) ? String(receipt.diagnostics[0]?.category || '') : '';
+      const submitQuirks = safeQueryErrorQuirks(projectId, {
+        route: submitRoute,
+        errorCode: firstCat || 'replay_failed',
+        target: stagedId,
+        limit: 2,
+      });
+      if (submitQuirks.length) receipt.known_quirks = submitQuirks;
     }
     if (!body.as_login && !redo) {
       try {
@@ -4969,12 +5634,13 @@ function registerDeletionRoutes(app) {
         .catch(() => '');
       return curUrlRead;
     };
-    if (isDshHost && !plannedSubmit && verdict && !redo && useDraft && draftSession && isRecord(payload) && !Array.isArray(payload)) {
+    const submitPassedForPath = Boolean(verdict ? verdict.kind === 'pass' : publishedCount > 0);
+    if (isDshHost && (verdict || plannedSubmit) && !redo && useDraft && draftSession && isRecord(payload) && !Array.isArray(payload)) {
       const landedUrl = await currentUrl();
       // Judged by what the model recorded: a lead-in added above is not this case's own navigation.
       const rawPathCandidate = recordedActions ? { ...payload, actions: recordedActions } : payload;
       if (!isAuthRouteKey(observedTestIds.routeKey(landedUrl)) && !isLogoutPayload(rawPathCandidate) && isPathCase(rawPathCandidate, payload.start_url || '', landedUrl, draft?.path)) {
-        const saved = verdict.kind === 'pass' ? projects.findCase(projectId, stagedId) : null;
+        const saved = submitPassedForPath ? projects.findCase(projectId, stagedId) : null;
         const stageAutomation = saved ? chainStageAutomation(saved, false) : null;
         const route = observedTestIds.routeKey(landedUrl);
         const viaFrame = route === observedTestIds.routeKey(payload.start_url || '');
@@ -5000,7 +5666,7 @@ function registerDeletionRoutes(app) {
           // The browser moved on to a page the old path does not lead to, and this navigation cannot replace it.
           browserDraft.clearPath(draftSession);
         }
-      } else if (attachedPath && verdict.kind === 'pass' && draft?.path?.via_frame && !draft.path.frame_key && attachedFrameKey) {
+      } else if (attachedPath && submitPassedForPath && draft?.path?.via_frame && !draft.path.frame_key && attachedFrameKey) {
         const refined = { ...draft.path, frame_key: attachedFrameKey };
         browserDraft.setPath(draftSession, refined);
         saveProjectNavigationPath(projectId, {
@@ -5026,7 +5692,7 @@ function registerDeletionRoutes(app) {
         savedCase: isDshHost && settled,
       });
       if (curUrl) browserDraft.updateSnapshot(draftSession, { url: curUrl, projectId });
-      if (isDshHost && shouldResetDraft && !body.plan && isRecord(payload) && !Array.isArray(payload) && !payload.as_login && Array.isArray(payload.actions)) {
+      if (isDshHost && shouldResetDraft && isRecord(payload) && !Array.isArray(payload) && !payload.as_login && Array.isArray(payload.actions)) {
         // The browser stays where this case ended: keep how it got into the sub-frames it touched for the cases recorded next.
         const startRoute = payload.start_url ? observedTestIds.routeKey(payload.start_url) : '';
         const landedRoute = startRoute ? observedTestIds.routeKey(curUrl || draft?.last_url || payload.start_url) : '';

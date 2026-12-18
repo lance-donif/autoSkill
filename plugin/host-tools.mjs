@@ -2,6 +2,7 @@
 import { boundItems, contextBudget, fitJsonObject, truncateText } from './context-budget.mjs';
 import { compactCoverageSummary, compactFeatureRef, extractLifecycleState } from './host-journal.mjs';
 import {
+  ALLOWED_BROWSER_COMMANDS,
   COVERAGE_OPERATIONS,
   MODEL_TASK_OPERATIONS,
   object,
@@ -12,46 +13,7 @@ import {
 } from './host-operations.mjs';
 import { hostSessionId } from './host-service.mjs';
 
-export const ALLOWED_BROWSER_COMMANDS = Object.freeze([
-  'open',
-  'navigate',
-  'goto',
-  'reload',
-  'back',
-  'forward',
-  'snapshot',
-  'discover',
-  'click',
-  'dblclick',
-  'hover',
-  'focus',
-  'fill',
-  'type',
-  'select',
-  'check',
-  'uncheck',
-  'press',
-  'upload',
-  'drag',
-  'wait',
-  'assert',
-  'dialog',
-  'captcha',
-  'auth-transfer',
-  'tab',
-  'scroll',
-  'scrollintoview',
-  'mouse',
-  'get',
-  'is',
-  'set',
-  'screenshot',
-  'eval',
-  'draft',
-  'restart',
-  'auto',
-  'close',
-]);
+export { ALLOWED_BROWSER_COMMANDS };
 
 const text = (value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }];
 const canonical = (value) => JSON.parse(JSON.stringify(value));
@@ -513,14 +475,54 @@ function slimCoverageResult(value, budget, args = null) {
   return finishCoverageSummary(value, data, summary);
 }
 
+function groupDesignReviewIssues(issues) {
+  const errors = issues.filter((issue) => !issue?.severity || issue.severity === 'error');
+  const buckets = new Map();
+  for (const issue of errors) {
+    const code = typeof issue?.code === 'string' && issue.code.trim() ? issue.code.trim() : '';
+    const category = typeof issue?.category === 'string' && issue.category.trim() ? issue.category.trim() : '';
+    const key = code || category || 'validation_error';
+    let group = buckets.get(key);
+    if (!group) {
+      group = {
+        ...(code ? { code } : {}),
+        ...(category ? { category } : {}),
+        count: 0,
+        targets: [],
+        sample: slimCompactEntry(issue),
+      };
+      buckets.set(key, group);
+    }
+    group.count += 1;
+    const targetId = issue?.case_id || issue?.scenario_id || issue?.feature_id || issue?.id || '';
+    if (typeof targetId === 'string' && targetId.trim() && !group.targets.includes(targetId.trim()) && group.targets.length < 6) {
+      group.targets.push(targetId.trim());
+    }
+  }
+  const byCategory = [...buckets.values()].map((g) => ({
+    ...(g.code ? { code: g.code } : {}),
+    ...(g.category ? { category: g.category } : {}),
+    count: g.count,
+    ...(g.targets.length ? { targets: g.targets } : {}),
+    message: typeof g.sample === 'object' ? (g.sample.message || g.sample.reason || '') : String(g.sample || ''),
+  }));
+  const representatives = [...buckets.values()].map((g) => g.sample).slice(0, 10);
+  return {
+    total_errors: errors.length,
+    category_count: byCategory.length,
+    by_category: byCategory,
+    issues: representatives,
+  };
+}
+
 function finishCoverageSummary(value, data, summary) {
   if (value.operation === 'design.review' && data.approved === false) {
     const issues = Array.isArray(data.validation?.issues) ? data.validation.issues : [];
-    summary.validation = { issues: issues.filter((issue) => issue?.severity === 'error').slice(0, 6).map(slimCompactEntry) };
+    summary.validation = groupDesignReviewIssues(issues);
     if (Array.isArray(data.branch_quota?.gap_list) && data.branch_quota.gap_list.length > 0) {
       summary.branch_quota_gaps = data.branch_quota.gap_list.slice(0, 8);
     }
-    summary.next_action = '修正 validation.issues 与分支配额缺口后重审 design.review，获批前勿执行';
+    summary.next_action = '按 validation.by_category 逐类修正问题与分支配额缺口后重审 design.review，获批前勿执行';
     return { ...value, data: summary };
   }
   const rawNext = data.next_action ?? data.recommended_action ?? COVERAGE_NEXT_ACTION_DEFAULTS[value.operation];
@@ -686,19 +688,62 @@ function firstUnpublishedReason(unpublished) {
   return '';
 }
 
+function formatSubmitDiagnostics(data) {
+  const parts = [];
+  const rawDiags = Array.isArray(data?.diagnostics)
+    ? data.diagnostics
+    : (isObject(data?.diagnostics) ? [data.diagnostics] : []);
+  for (const diag of rawDiags.slice(0, 2)) {
+    if (!isObject(diag)) continue;
+    if (isObject(diag.mask) || typeof diag.mask === 'string') {
+      const maskTitle = isObject(diag.mask) ? String(diag.mask.title || diag.mask.selector || '').trim() : String(diag.mask).trim();
+      const maskBtns = isObject(diag.mask) && Array.isArray(diag.mask.buttons)
+        ? diag.mask.buttons.filter((b) => typeof b === 'string' && b.trim()).slice(0, 4)
+        : [];
+      const maskDesc = [maskTitle, maskBtns.length ? `按钮:${maskBtns.join('/')}` : ''].filter(Boolean).join(' ');
+      if (maskDesc) parts.push(`遮罩(${maskDesc})`);
+    }
+    if (typeof diag.active_frame_url === 'string' && diag.active_frame_url.trim()) {
+      parts.push(`iframe:${truncateText(diag.active_frame_url.trim(), 90)}`);
+    }
+    const actualVal = diag.actual_text ?? diag.actual;
+    if (typeof actualVal === 'string' && actualVal.trim()) {
+      parts.push(`实际:${truncateText(actualVal.trim(), 80)}`);
+    }
+  }
+  const quirks = Array.isArray(data?.known_quirks) ? data.known_quirks : [];
+  const quirkTexts = quirks
+    .slice(0, 2)
+    .map((q) => {
+      if (typeof q === 'string') return q.trim();
+      if (isObject(q)) return [q.title, q.content || q.note || q.dismiss_text].filter(Boolean).join(':').trim();
+      return '';
+    })
+    .filter(Boolean)
+    .map((s) => truncateText(s, 110));
+  if (quirkTexts.length) parts.push(`已知坑点:[${quirkTexts.join(' | ')}]`);
+  return parts.length ? ` | 诊断: ${parts.join('；')}` : '';
+}
+
 function unpublishedSubmitWarning(value) {
   const data = value?.data;
   if (value?.operation === 'report.build' && value?.request_state === 'completed' && data?.outcome?.message && data?.report_id) {
     return `\n[交付] ${truncateText(String(data.outcome.message), 300)}`;
   }
   if (value?.operation !== 'case.submit' || value?.request_state !== 'completed') return '';
+  const diagSuffix = formatSubmitDiagnostics(data);
   // A save that was replayed on the spot says in one line how it came out and what to do next.
-  if (data?.verdict?.message) return `\n[回放] ${truncateText(String(data.verdict.message), 300)}`;
+  if (data?.verdict?.message) {
+    const failedVerdict = data.verdict.result && data.verdict.result !== 'passed';
+    const cap = failedVerdict ? 700 : 300;
+    const msg = `${String(data.verdict.message)}${failedVerdict ? diagSuffix : ''}`;
+    return `\n[回放] ${truncateText(msg, cap - 1)}`;
+  }
   if (!data || data.deferred_verify === true || data.reused_login === true) return '';
   if (!Array.isArray(data.published_ids) || data.published_ids.length > 0) return '';
   const detail = firstRunFailureReason(data.runs) || firstUnpublishedReason(data.unpublished)
     || '冷启回放未通过，请查看运行日志修复后重试';
-  return `\n[未入库告警] 本次 case.submit 冷启验真未通过（published_ids 为空，用例库未新增）：${detail}`;
+  return `\n[未入库告警] ${truncateText(`本次 case.submit 冷启验真未通过（published_ids 为空，用例库未新增）：${detail}${diagSuffix}`, 700)}`;
 }
 
 function gateStopNotice(value, extraStepStatus) {
@@ -772,7 +817,7 @@ function renderWithGate(value, extraStepStatus = null, budgetOrLimit = MAX_TOOL_
         jsonBudget,
         isBrowser
           ? { preserveKeys: BROWSER_PRESERVE_KEYS }
-          : (isCoverage ? { preserveKeys: ['qa_depth_audit', 'high_value_missing_gaps', 'risk_summary', 'branch_quota_gaps'] } : undefined),
+          : (isCoverage ? { preserveKeys: ['qa_depth_audit', 'high_value_missing_gaps', 'risk_summary', 'branch_quota_gaps', 'validation'] } : undefined),
       );
   return [{ type: 'text', text: base + trailer }];
 }
@@ -960,7 +1005,7 @@ export function toolDefinitions(service, ctx) {
     presentResult: (args, result) => presentation(args, result),
   }, {
     name: 'autoskill_task',
-    description: '覆盖驱动任务操作（每次新调用用唯一 request_id，同参数超时重试沿用，改参数请换新键；project_id 默认省略，严禁传 dsh-* 会话 ID 或中文名）：先用 inventory.scan 盘点功能清单并用 inventory.next 取下一待测项（用户给了用例表或需求文档先调 scope.set）；正式执行前先调 design.generate → design.review 完成测试设计评审（遗漏场景用 design.append 追加）；登录成功后调 1 次 case.submit(as_login:true)，再按设计逐条在 autoskill_browser 操作并 ["assert",...] 后立即 case.submit（DSH 下禁传 actions/assertions；断言没通过且确认产品缺陷时加 bug）；用 coverage.status / coverage.gaps 核对覆盖缺口；回归前调 regression.prepare，全部测完调 report.build 生成 14 列 Excel、测试报告与 Bug 清单。',
+    description: '覆盖驱动任务操作（每次新调用用唯一 request_id，同参数超时重试沿用，改参数请换新键；project_id 默认省略，严禁传 dsh-* 会话 ID 或中文名）：先用 inventory.scan 盘点功能清单并用 inventory.next 取下一待测项（用户给了用例表或需求文档先调 scope.set）；正式执行前先调 design.generate → design.review 完成测试设计评审（遗漏场景用 design.append 追加）；登录成功后调 1 次 case.submit(as_login:true)，再按设计逐条在 autoskill_browser 操作并 ["assert",...] 后立即 case.submit（DSH 下禁传 actions/assertions；断言没通过且确认产品缺陷时加 bug）；用 coverage.status / coverage.gaps 核对覆盖缺口；沉淀站点坑点、弹窗/iframe 规则或业务约束用 knowledge.upsert；回归前调 regression.prepare，全部测完调 report.build 生成 14 列 Excel、测试报告与 Bug 清单。',
     parameters: {
       type: 'object',
       properties: {
@@ -982,7 +1027,10 @@ export function toolDefinitions(service, ctx) {
             expected_revision: { type: 'integer' },
             case_id: { type: 'string', description: '目标用例 ID。' },
             module: { type: 'string' },
-            title: { type: 'string' },
+            title: { type: 'string', description: '用例标题或 knowledge.upsert 知识条目标题。' },
+            content: { type: 'string', description: '仅 knowledge.upsert：核实后的站点规则、坑点或路径要点（严禁包含凭据）。' },
+            route: { type: 'string', description: '仅 knowledge.upsert：关联页面路由或路径前缀（如 /orders）。' },
+            kind: { type: 'string', description: '用例类型（ui/api）或 knowledge.upsert 条目类型（如 modal_dismiss / frame_map / nav_prefix / product_bug / ai_note）。' },
             preconditions: { type: 'string' },
             steps: { type: 'array', items: { type: 'string' } },
             expected: { type: 'array', items: { type: 'string' } },
@@ -1003,7 +1051,7 @@ export function toolDefinitions(service, ctx) {
             requirement: { type: 'string' },
             delivery_dir: { type: 'string' },
             items: { type: 'array', items: { type: 'string' }, description: '仅 scope.set：要测的条目标题，一条一个。' },
-            file: { type: 'string', description: '仅 scope.set：用户给的用例表（.xlsx）或需求文档（.docx/.md/.txt）的绝对路径。' },
+            file: { type: 'string', description: 'scope.set 时传用户给的用例表（.xlsx）或需求文档（.docx/.md/.txt）的绝对路径；knowledge.upsert 时传目标知识库文件名（如 quirks.md / routes.md / flows.md / business-rules.md）。' },
             offset: { type: 'integer' },
             append: { type: 'boolean' },
             item: { type: 'integer', description: '仅 case.submit：本条对应清单里的第几条。' },
