@@ -35,7 +35,7 @@ import * as browserDraft from '../browser-draft.mjs';
 import { AttachedPage, ElementLookupError } from './context.mjs';
 import * as networkEvidence from './network-evidence.mjs';
 import { sameOriginOrHttpsUpgrade } from './navigation.mjs';
-import { filterSnapshotLines } from './page-actions.mjs';
+import { capStringResult, filterSnapshotLines } from './page-actions.mjs';
 import * as screenshots from './screenshots.mjs';
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -120,6 +120,9 @@ export function retainScreenshot(target, proof) {
   for (const key of ['reference', 'sha256', 'width', 'height', 'doc']) evidence[key] = proof[key];
   if (!rec.verification_screenshots) rec.verification_screenshots = [];
   rec.verification_screenshots.push({ target, ...evidence });
+  if (rec.verification_screenshots.length > 50) {
+    rec.verification_screenshots.splice(0, rec.verification_screenshots.length - 50);
+  }
   saveRec(rec);
 }
 
@@ -1782,7 +1785,8 @@ async function scopedRead(rec, command, rest) {
     if (command === 'get' && ['text', 'value', 'count', 'attribute', 'attr'].includes(what)) {
       const attribute = rest.length > 2 ? rest[2] : null;
       if ((what === 'attribute' || what === 'attr') && !attribute) throw new RecordError('get attr 需要属性名');
-      return { [what]: await attached.read(locator, what === 'attr' ? 'attribute' : what, attribute) };
+      const value = await attached.read(locator, what === 'attr' ? 'attribute' : what, attribute);
+      return what === 'text' ? capStringResult(what, value) : { [what]: value };
     }
     if (command === 'is' && (what === 'visible' || what === 'checked')) return { [what]: Boolean(await attached.read(locator, what)) };
     if (command === 'wait') {
@@ -1792,7 +1796,7 @@ async function scopedRead(rec, command, rest) {
     }
     const node = await attached.element(locator);
     try {
-      if (command === 'get' && what === 'html') return { html: await node.innerHTML() };
+      if (command === 'get' && what === 'html') return capStringResult('html', await node.innerHTML());
       if (command === 'get' && what === 'box') return { box: await node.boundingBox() };
       if (command === 'is' && what === 'enabled') return { enabled: await node.isEnabled() };
       if (command === 'is' && what === 'editable') return { editable: await node.isEditable() };
@@ -2722,6 +2726,13 @@ export async function browserBatch(steps, { includeSnapshot = true, delta = fals
   } else if (includeSnapshot && (exitCode === 0 || failureCode !== 'browser_session_lost')) {
     try { tree = await snapshot(rec, delta ? { interactive: true, delta: true } : true); }
     catch (error) { if (exitCode === 0) throw error; }
+  }
+  for (let i = 0; i < completed.length; i += 1) {
+    const entry = completed[i];
+    if (entry && typeof entry.snapshot === 'string') {
+      const { snapshot: _omittedSnapshot, ...restEntry } = entry;
+      completed[i] = { ...restEntry, snapshot_returned: true, omitted: true };
+    }
   }
   saveRec(rec);
   const payload = {

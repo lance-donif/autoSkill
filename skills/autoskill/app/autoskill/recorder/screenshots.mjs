@@ -113,6 +113,10 @@ export function inspect(file) {
   if (st.isSymbolicLink() || !st.isFile()) {
     throw new Error('浏览器未生成可核验的普通截图文件');
   }
+  const MAX_SCREENSHOT_BYTES = 15 * 1024 * 1024;
+  if (st.size > MAX_SCREENSHOT_BYTES) {
+    throw new Error(`截图文件过大（${st.size} 字节，上限 ${MAX_SCREENSHOT_BYTES} 字节），已跳过解码`);
+  }
   const buf = readFileSync(file);
   let width;
   let height;

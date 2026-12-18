@@ -25,6 +25,8 @@ import { perform } from './page-actions.mjs';
 const [, , session, endpoint] = process.argv;
 const key = session ? join(browserControl(), session) : '';
 const DIAG_RING_LIMIT = 100;
+const TRANSITIONS_RING_LIMIT = 200;
+const MAX_DIALOG_MESSAGE_CHARS = 500;
 const state = { tabs: new Map(), diag: new WeakMap(), dialog: null, explorationTransitions: [], origin: null, timeoutMs: 0 };
 state.getDiag = (opts) => getDiag(state, opts);
 
@@ -123,7 +125,7 @@ export async function getDiag(controllerState, { recent = 20 } = {}) {
   const activeDialog = controllerState?.dialog
     ? {
         type: String(controllerState.dialog.type?.() || 'dialog'),
-        message: String(controllerState.dialog.message?.() || ''),
+        message: String(controllerState.dialog.message?.() || '').slice(0, MAX_DIALOG_MESSAGE_CHARS),
       }
     : null;
   const frames = [];
@@ -207,7 +209,7 @@ export function recordControllerTransition(controllerState, request, beforeUrl, 
   }
   const [op, targetArg] = Array.isArray(request.args) ? request.args : [];
   const action = request.exploration?.action || {};
-  return recordExplorationTransition(controllerState.explorationTransitions, {
+  const transition = recordExplorationTransition(controllerState.explorationTransitions, {
     fromUrl: fromBrowserLoopbackUrl(beforeUrl || ''),
     toUrl: fromBrowserLoopbackUrl(afterUrl || beforeUrl || ''),
     kind: request.exploration?.kind,
@@ -220,6 +222,10 @@ export function recordControllerTransition(controllerState, request, beforeUrl, 
     blocked: Boolean(blockedDecision && !blockedDecision.allowed),
     reason: blockedDecision && !blockedDecision.allowed ? blockedDecision.reason : '',
   });
+  if (controllerState.explorationTransitions.length > TRANSITIONS_RING_LIMIT) {
+    controllerState.explorationTransitions.splice(0, controllerState.explorationTransitions.length - TRANSITIONS_RING_LIMIT);
+  }
+  return transition;
 }
 
 export async function applyStorageStateToContext(context, stateInput, { targetUrl = '' } = {}) {
@@ -362,7 +368,7 @@ async function stop() {
 async function execute(request) {
   if (request.args[0] === 'close') { await stop(); return {}; }
   if (request.args[0] === 'exploration' && request.args[1] === 'transitions') {
-    return { transitions: [...state.explorationTransitions] };
+    return { transitions: state.explorationTransitions.slice(-TRANSITIONS_RING_LIMIT) };
   }
   if (stopping || Date.now() >= request.deadline) throw new Error('浏览器命令已过期');
   if (!state.context) await launch(request.launch);

@@ -7,6 +7,7 @@ import { withProjectLock } from '../locking.mjs';
 import * as traffic from './traffic.mjs';
 
 export const CAPTURE_ID = /^capture-[a-f0-9]{32}$/;
+const MAX_DUPLICATE_BODY_BYTES = 16 * 1024;
 
 function parseJson(text) {
   try {
@@ -26,6 +27,22 @@ function normalRequest(entry, number) {
   const isWs = proto === 'websocket';
   const body = parseJson(post.text ?? '');
   const responseJson = mime.includes('json') && !content.encoding ? parseJson(content.text ?? '') : null;
+  if (body !== null && typeof post.text === 'string') {
+    const postSize = Buffer.byteLength(post.text, 'utf-8');
+    if (postSize > MAX_DUPLICATE_BODY_BYTES) {
+      delete post.text;
+      post.omitted_duplicate = true;
+      post.original_size = postSize;
+    }
+  }
+  if (responseJson !== null && typeof content.text === 'string') {
+    const contentSize = Buffer.byteLength(content.text, 'utf-8');
+    if (contentSize > MAX_DUPLICATE_BODY_BYTES) {
+      delete content.text;
+      content.omitted_duplicate = true;
+      content.original_size = contentSize;
+    }
+  }
 
   const result = {
     number,

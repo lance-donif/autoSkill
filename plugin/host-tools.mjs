@@ -29,6 +29,7 @@ const canonical = (value) => JSON.parse(JSON.stringify(value));
 const isObject = (val) => Boolean(val && typeof val === 'object' && !Array.isArray(val));
 const COVERAGE_OPERATION_SET = new Set(COVERAGE_OPERATIONS);
 const BROWSER_PRESERVE_KEYS = new Set(['snapshot', 'live_snapshot']);
+const COVERAGE_PRESERVE_KEYS = new Set(['qa_depth_audit', 'high_value_missing_gaps', 'risk_summary', 'branch_quota_gaps', 'validation']);
 
 function hasGateFields(obj) {
   return Boolean(obj && typeof obj === 'object' && (obj.can_stop !== undefined || obj.gate !== undefined));
@@ -227,9 +228,29 @@ function dedupDiagList(items) {
   return unique.slice(0, DIAG_MAX_ITEMS);
 }
 
+const DIAG_MAX_BUGS = 10;
+const DIAG_MAX_STRING = 300;
+
+function trimDiagValue(value, maxText = DIAG_MAX_STRING) {
+  if (typeof value === 'string') return truncateText(value, maxText);
+  if (Array.isArray(value)) return value.slice(0, DIAG_MAX_ITEMS).map((item) => trimDiagValue(item, maxText));
+  if (isObject(value)) {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = typeof v === 'string' ? truncateText(v, maxText) : v;
+    }
+    return out;
+  }
+  return value;
+}
+
 function slimDiagData(data) {
   const out = {};
-  if (data.distilled_bugs !== undefined) out.distilled_bugs = data.distilled_bugs;
+  if (data.distilled_bugs !== undefined) {
+    out.distilled_bugs = Array.isArray(data.distilled_bugs)
+      ? data.distilled_bugs.slice(0, DIAG_MAX_BUGS).map((item) => trimDiagValue(item, DIAG_MAX_STRING))
+      : trimDiagValue(data.distilled_bugs, DIAG_MAX_STRING);
+  }
   const listKeys = [
     'console_errors',
     'console',
@@ -245,6 +266,14 @@ function slimDiagData(data) {
     if (Array.isArray(data[key])) {
       out[key] = dedupDiagList(data[key]);
     }
+  }
+  for (const key of ['recent_responses', 'anomalies', 'downloads', 'frames']) {
+    if (Array.isArray(data[key])) {
+      out[key] = data[key].slice(0, DIAG_MAX_ITEMS).map((item) => trimDiagValue(item, DIAG_MAX_STRING));
+    }
+  }
+  if (data.active_dialog !== undefined && data.active_dialog !== null) {
+    out.active_dialog = trimDiagValue(data.active_dialog, DIAG_MAX_STRING);
   }
   if (Object.keys(out).length === 0) return data;
   return out;
@@ -933,19 +962,21 @@ function buildGateLine(value, extraStepStatus, statusBar, brief) {
 
 function resolveRawJsonLimit(isCoverage, budgetOrLimit, args, value) {
   if (typeof budgetOrLimit === 'number') return budgetOrLimit;
+  const taskLimit = budgetOrLimit?.task ?? 7200;
   if (!isCoverage) return budgetOrLimit?.task ?? MAX_TOOL_TEXT_CHARS;
   const summaryLimit = budgetOrLimit?.summary ?? 1800;
+  const isTight = Boolean(budgetOrLimit?.minimalRecovery || budgetOrLimit?.degraded || budgetOrLimit?.tier === '128k');
   if (value?.operation === 'inventory.scan' && Array.isArray(value?.data?.scanned)) {
     const needed = 2600 + value.data.scanned.length * 1400;
-    return Math.min(28_000, Math.max(budgetOrLimit?.task ?? 7200, needed));
+    return isTight ? Math.min(taskLimit, needed) : Math.min(28_000, Math.max(taskLimit, needed));
   }
   if (value?.operation === 'inventory.next') {
-    return Math.max(summaryLimit, 4200);
+    return Math.min(4200, taskLimit);
   }
   if (!hasExplicitPageArgs(args)) return summaryLimit;
   const sampleLimit = resolveCoverageSampleLimit(budgetOrLimit, args, value?.data);
   const needed = 1400 + sampleLimit * 260;
-  return Math.min(24_000, Math.max(budgetOrLimit?.task ?? 7200, needed));
+  return isTight ? Math.min(taskLimit, needed) : Math.min(24_000, Math.max(taskLimit, needed));
 }
 
 function renderWithGate(value, extraStepStatus = null, budgetOrLimit = MAX_TOOL_TEXT_CHARS, brief = false, args = null, isBrowser = false) {
@@ -959,9 +990,11 @@ function renderWithGate(value, extraStepStatus = null, budgetOrLimit = MAX_TOOL_
   const gateLine = buildGateLine(value, extraStepStatus, statusBar, brief);
   const trailer = fixLine + unpubLine + statusBar + gateLine;
 
+  const taskBudget = typeof budgetOrLimit === 'number' ? budgetOrLimit : (budgetOrLimit?.task ?? MAX_TOOL_TEXT_CHARS);
+  const baseRawLimit = resolveRawJsonLimit(isCoverage, budgetOrLimit, args, value);
   const rawLimit = value?.operation === 'coverage.gaps'
-    ? Math.max(resolveRawJsonLimit(isCoverage, budgetOrLimit, args, value), 4500)
-    : resolveRawJsonLimit(isCoverage, budgetOrLimit, args, value);
+    ? Math.min(Math.max(baseRawLimit, 4500), taskBudget)
+    : baseRawLimit;
   const jsonBudget = Math.max(256, Math.min(rawLimit, MAX_TOOL_TEXT_CHARS - trailer.length));
   const projected = isCoverage ? slimCoverageResult(value, budgetOrLimit, args) : slimPageView(value, args);
   const base = typeof projected === 'string'
@@ -971,7 +1004,7 @@ function renderWithGate(value, extraStepStatus = null, budgetOrLimit = MAX_TOOL_
         jsonBudget,
         isBrowser
           ? { preserveKeys: BROWSER_PRESERVE_KEYS }
-          : (isCoverage ? { preserveKeys: ['qa_depth_audit', 'high_value_missing_gaps', 'risk_summary', 'branch_quota_gaps', 'validation'] } : undefined),
+          : (isCoverage ? { preserveKeys: COVERAGE_PRESERVE_KEYS } : undefined),
       );
   return [{ type: 'text', text: base + trailer }];
 }

@@ -336,9 +336,14 @@ function collectShrinkableSlots(clean) {
   if (isPlainObject(data?.gaps) && Array.isArray(data.gaps.items)) {
     slots.push({ holder: data.gaps, key: 'items', trackOmitted: true });
   }
-  for (const field of ['items', 'results', 'controls', 'cases', 'scenarios', 'features']) {
+  for (const field of ['items', 'results', 'controls', 'cases', 'scenarios', 'features', 'completed', 'recent_responses', 'anomalies', 'errors', 'frames', 'steps']) {
     if (data && Array.isArray(data[field])) {
       slots.push({ holder: data, key: field, trackOmitted: field === 'items' });
+    }
+  }
+  for (const field of ['completed', 'recent_responses', 'anomalies', 'errors', 'frames', 'steps']) {
+    if (Array.isArray(clean[field])) {
+      slots.push({ holder: clean, key: field, trackOmitted: false });
     }
   }
   if (isPlainObject(clean.sample) && Array.isArray(clean.sample.items)) {
@@ -433,7 +438,9 @@ export function fitJsonObject(obj, maxChars = 1800, options = {}) {
     return JSON.stringify(fitted.items ?? []);
   }
   const strLimit = Number(options.maxStringChars) || 360;
-  const preserveKeys = options.preserveKeys instanceof Set ? options.preserveKeys : null;
+  const preserveKeys = options.preserveKeys instanceof Set
+    ? options.preserveKeys
+    : (Array.isArray(options.preserveKeys) ? new Set(options.preserveKeys) : null);
   const preservedLimit = Math.max(strLimit, limit - 160);
   let clean = sanitizeNode(obj, strLimit, preserveKeys, preservedLimit);
   let serialized = JSON.stringify(clean);

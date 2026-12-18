@@ -10,6 +10,14 @@ import { dragBetween } from '../replay/drag.mjs';
 
 const BARE_REF_RE = /^(?:f\d+)?e\d+$/i;
 const AT_REF_RE = /^@(?:f\d+)?e\d+$/i;
+export const MAX_RAW_OUTPUT_CHARS = 16_000;
+
+export function capStringResult(key, value, maxChars = MAX_RAW_OUTPUT_CHARS) {
+  if (typeof value === 'string' && value.length > maxChars) {
+    return { [key]: value.slice(0, maxChars), truncated: true, total_chars: value.length };
+  }
+  return { [key]: value };
+}
 
 function locator(page, token) {
   if (typeof token !== 'string' || !token.trim()) {
@@ -373,7 +381,7 @@ export async function perform(state, { args, stdinText }) {
       ...(diagDelta ? { state_diff: diagDelta } : {}),
     };
   }
-  if (op === 'eval') return { result: await page.evaluate(stdinText ?? a) };
+  if (op === 'eval') return capStringResult('result', await page.evaluate(stdinText ?? a));
   if (op === 'snapshot') return snapshot(state, args);
   if (op === 'screenshot') return screenshot(page, args.slice(1));
   if (op === 'set' && a === 'viewport') return page.setViewportSize({ width: Number(b), height: Number(c) });
@@ -384,7 +392,10 @@ export async function perform(state, { args, stdinText }) {
     if (a === 'attr' || a === 'attribute') return { [a]: await node.getAttribute(c) };
     const method = { text: 'innerText', html: 'innerHTML', value: 'inputValue', box: 'boundingBox', count: 'count',
       visible: 'isVisible', enabled: 'isEnabled', checked: 'isChecked', editable: 'isEditable' }[a];
-    if (method) return { [a]: await node[method]() };
+    if (method) {
+      const value = await node[method]();
+      return (a === 'text' || a === 'html') ? capStringResult(a, value) : { [a]: value };
+    }
   }
   if (op === 'wait') {
     if (/^\d+$/.test(a)) return page.waitForTimeout(Number(a));

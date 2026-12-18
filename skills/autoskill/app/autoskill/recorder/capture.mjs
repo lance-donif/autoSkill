@@ -1,6 +1,6 @@
 // Observe the recorder's existing CDP connection without issuing application requests.
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, openSync, closeSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -14,6 +14,10 @@ import * as traffic from './traffic.mjs';
 
 const THIS_FILE = fileURLToPath(import.meta.url);
 const children = new Map();
+const MAX_TOTAL_BUFFER_SIZE = 16 * 1024 * 1024;
+const MAX_RESOURCE_BUFFER_SIZE = 2 * 1024 * 1024;
+const MAX_RESPONSE_BODY_BYTES = 256 * 1024;
+const MAX_WEBSOCKET_FRAMES = 200;
 
 export function reapChildren() {
   for (const [pid, entry] of children.entries()) {
@@ -264,7 +268,7 @@ export class Observer {
     this.targets.set(session, target);
     this.send(
       'Network.enable',
-      { maxTotalBufferSize: 128 * 1024 * 1024, maxResourceBufferSize: 64 * 1024 * 1024 },
+      { maxTotalBufferSize: MAX_TOTAL_BUFFER_SIZE, maxResourceBufferSize: MAX_RESOURCE_BUFFER_SIZE },
       session,
     );
     this._autoAttach(session);
@@ -421,6 +425,10 @@ export class Observer {
         direction: method.endsWith('Sent') ? 'sent' : 'received',
         ...structuredClone(params),
       });
+      if (details.frames.length > MAX_WEBSOCKET_FRAMES) {
+        details.frames.splice(0, details.frames.length - MAX_WEBSOCKET_FRAMES);
+        details.frames_truncated = true;
+      }
     } else if (method === 'Network.webSocketClosed') {
       details.closed = structuredClone(params);
       entry._loading_state = 'closed';
@@ -510,17 +518,33 @@ export class Observer {
         const content = entry.response.content;
         const mime = (content.mimeType ?? '').toLowerCase();
         const textual = !mime || mime.startsWith('text/') || ['json', 'xml', 'javascript'].some((p) => mime.includes(p));
+        const omitBinary = () => {
+          content.omitted_binary = true;
+          content.size = body.length;
+          content.mimeType = content.mimeType ?? '';
+          content.sha256 = createHash('sha256').update(body).digest('hex');
+        };
         if (textual) {
+          let decoded = null;
           try {
             const decoder = new TextDecoder('utf-8', { fatal: true });
-            content.text = decoder.decode(body);
+            decoded = decoder.decode(body);
           } catch {
-            content.text = body.toString('base64');
-            content.encoding = 'base64';
+            decoded = null;
+          }
+          if (decoded !== null) {
+            if (body.length > MAX_RESPONSE_BODY_BYTES) {
+              content.text = new TextDecoder('utf-8', { fatal: false }).decode(body.subarray(0, MAX_RESPONSE_BODY_BYTES));
+              content.truncated = true;
+              content.original_size = body.length;
+            } else {
+              content.text = decoded;
+            }
+          } else {
+            omitBinary();
           }
         } else {
-          content.text = body.toString('base64');
-          content.encoding = 'base64';
+          omitBinary();
         }
         content.size = body.length;
         entry._body_complete = entry._loading_state === 'finished';
