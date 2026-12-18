@@ -45,6 +45,7 @@ const FIXED_OVERLAY_SELECTOR = '.layui-table-fixed-r,.layui-table-fixed-l,.el-ta
 const FRAME_SETTLE_MS = 10000;
 const FRAME_SETTLE_RESERVE_MS = 3000;
 const ACTIONABILITY_BUDGET_MS = 3500;
+const MAX_AGGREGATED_TEXT_CHARS = 64_000;
 
 async function isFrameHostVisible(frame) {
   let cur = frame;
@@ -1112,11 +1113,21 @@ export class PlaywrightDriver {
       && /^(body|html)$/i.test(String(locator.value || '').trim())
     ) {
       const chunks = [];
+      let totalChars = 0;
       for (const frame of this.page.frames()) {
+        if (totalChars >= MAX_AGGREGATED_TEXT_CHARS) break;
         try {
           // biome-ignore lint/performance/useDomNodeTextContent: rendered text required
           const text = await frame.evaluate(() => document.body?.innerText ?? document.documentElement?.textContent ?? '');
-          if (text && String(text).trim()) chunks.push(String(text));
+          const str = text ? String(text) : '';
+          if (str && str.trim()) {
+            const separatorLen = chunks.length > 0 ? 1 : 0;
+            const remaining = MAX_AGGREGATED_TEXT_CHARS - totalChars - separatorLen;
+            if (remaining <= 0) break;
+            const piece = str.length > remaining ? str.slice(0, remaining) : str;
+            chunks.push(piece);
+            totalChars += separatorLen + piece.length;
+          }
         } catch {
           // Ignore detached or cross-origin child frames when reading aggregate text.
         }

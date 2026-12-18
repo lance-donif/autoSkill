@@ -1696,14 +1696,13 @@ function printHelp() {
 export async function runVerification(cliOpts) {
   const overallStart = performance.now();
   const auditor = installOutboundNetworkAuditor();
+  const stages = {};
+  const errors = [];
   await withTempDir('autoskill-verify-shared-', async (sharedRoot) => {
   const serverWorkspace = join(sharedRoot, 'server-ws');
   let jevServer = null;
   let p2MockTarget = null;
   let sharedSim = null;
-
-  const stages = {};
-  const errors = [];
 
   try {
     jevServer = await startMockJevServer({ key: 'mock-jev-token-verify' });

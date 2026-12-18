@@ -690,6 +690,27 @@ function evalResult(value) {
 }
 
 const MODAL_DISMISS_TEXT_RE = /^(?:知道了|我知道了|确定|确认|关闭|取消|跳过|暂不|以后再说|不再提示|好的|明白|ok|close|got\s*it|dismiss|skip)$/i;
+const MAX_SESSION_CACHE = 256;
+const MAX_BOUNCED_KEYS = 512;
+
+function setBoundedMap(map, key, value, max = MAX_SESSION_CACHE) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > max) {
+    const oldest = map.keys().next().value;
+    map.delete(oldest);
+  }
+}
+
+function addBoundedSet(set, key, max = MAX_BOUNCED_KEYS) {
+  if (set.has(key)) return;
+  set.add(key);
+  while (set.size > max) {
+    const oldest = set.values().next().value;
+    set.delete(oldest);
+  }
+}
+
 const recentFrameContext = new Map();
 
 function extractRulesByKind(raw, kind) {
@@ -2295,7 +2316,7 @@ const NOTICE_RESET_OPS = new Set(['click', 'dblclick', 'press', 'fill', 'type', 
 async function drainPageFeed(browserSession) {
   const out = await agent.callAsync(browserSession, ['eval', '--stdin'], { stdinText: PAGE_PREP_JS, check: false, timeout: 5 }).catch(() => null);
   const notices = Array.isArray(out?.result) ? out.result.filter((item) => typeof item === 'string') : [];
-  if (notices.length) recentNotices.set(browserSession, [...(recentNotices.get(browserSession) ?? []), ...notices].slice(-20));
+  if (notices.length) setBoundedMap(recentNotices, browserSession, [...(recentNotices.get(browserSession) ?? []), ...notices].slice(-20));
   return notices;
 }
 
@@ -4448,7 +4469,7 @@ async function executeBrowserRaw(body, request, internalOpts = null) {
       } else {
         const curDraft = browserDraft.readDraft(browserSession);
         const { prefixActions, menuPath } = extractRecentNavFromDraft(curDraft);
-        recentFrameContext.set(browserSession, {
+        setBoundedMap(recentFrameContext, browserSession, {
           route: observedTestIds.routeKey(curDraft.last_url || curDraft.start_url || ''),
           frameSelector: frameArg,
           frameUrlPattern: String((isRecord(result) && (result.url || result.frame_url)) || ''),
@@ -5519,7 +5540,7 @@ function registerDeletionRoutes(app) {
       redo = verdict.kind === 'broken' && useDraft && Boolean(draft?.steps?.length) && tries < 1;
       if (redo) {
         // The model still has the page in front of it: withdraw this attempt and let it fix the case once.
-        replayRetries.set(draftSession, tries + 1);
+        setBoundedMap(replayRetries, draftSession, tries + 1);
         candidatePublication.discard(receipt.candidate_id);
         if (verdict.category === 'assertion_failed') browserDraft.failClosingAsserts(draftSession, verdict.actual);
       } else if (draftSession) {
@@ -5852,7 +5873,7 @@ function registerDeletionRoutes(app) {
     }
     // Only the login case (or zero cases) saved: require explicit payload.reason to build without business cases.
     if (isDshHost && body.verify !== false && !draftBlocked && !coverageReason && businessCaseCount(projectId) === 0) {
-      _zeroBounced.add(bounceKey);
+      addBoundedSet(_zeroBounced, bounceKey);
       const hasAnySaved = savedCases(projectId).length > 0;
       const untested = projectPageGaps(projectId, resolvedTaskId, fallbackDraft?.last_url || '').slice(0, 3);
       const zeroStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession, agentId);
@@ -5925,7 +5946,7 @@ function registerDeletionRoutes(app) {
       && !coverageReason
       && (pagesBefore.length || uncoveredEntries.length || scopeOpen || (gapsBefore.length && !_crudBounced.has(bounceKey)))
     ) {
-      if (gapsBefore.length) _crudBounced.add(bounceKey);
+      if (gapsBefore.length) addBoundedSet(_crudBounced, bounceKey);
       const gapText = [
         ...(uncoveredEntries.length
           ? [`站点还有 ${uncoveredEntries.length} 个已发现但尚未覆盖的同源页面入口（下一批待测：${uncoveredEntries.slice(0, 10).join('、')}${uncoveredEntries.length > 10 ? ' 等' : ''}）`]
@@ -6295,7 +6316,10 @@ function registerContextRoutes(app) {
     const projectId = request.path_params.project_id;
     const opts = {
       ...readerOptions(request),
-      knowledgeLimit: Number.parseInt(request.query_params.get('knowledge_limit', '5'), 10),
+      knowledgeLimit: (() => {
+        const raw = Number.parseInt(request.query_params.get('knowledge_limit', '5'), 10);
+        return Math.max(1, Math.min(50, Number.isFinite(raw) ? raw : 5));
+      })(),
       knowledgeCursor: request.query_params.get('knowledge_cursor'),
     };
     return metricsCache.reading((cache) => {

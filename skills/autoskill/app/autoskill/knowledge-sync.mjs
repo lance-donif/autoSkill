@@ -244,9 +244,14 @@ function readStructuredEntriesForFile(projectId, relFile) {
 }
 
 function renderEntryLines(entry) {
+  const persisted = {};
+  for (const [k, v] of Object.entries(entry)) {
+    if (k.startsWith('_') || v === undefined || v === null || v === '') continue;
+    persisted[k] = v;
+  }
   const lines = [
     `## ${String(entry.title || entry.key || '未命名条目').replace(/[\r\n]+/g, ' ').replace(/^#+\s*/, '').trim()}`,
-    `<!-- kb-entry:${JSON.stringify(entry)} -->`,
+    `<!-- kb-entry:${JSON.stringify(persisted)} -->`,
   ];
   if (entry.kind) lines.push(`- 类型：${entry.kind}`);
   if (entry.module) lines.push(`- 模块：${entry.module}`);

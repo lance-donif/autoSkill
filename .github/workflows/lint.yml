@@ -15,7 +15,7 @@ env:
   AUTOSKILL_HEADED: '0'
   AUTOSKILL_BRIDGE: 'off'
   PBT_FAILURE_DIR: 'none'
-  TEAR_SUITE_MANIFEST: 'unit=34,pbt=6,mbt=4,sha256=6cfb26dd2065'
+  TEAR_SUITE_MANIFEST: 'unit=34,pbt=6,mbt=4,sha256=e016906c8bcc'
 jobs:
   fast-tear:
     name: Fast Node & Tear (${{ matrix.os }} / ${{ matrix.layer }})

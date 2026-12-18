@@ -550,12 +550,14 @@ export function register(app) {
         throw error;
       }
     }
+    const rawLength = Number.parseInt(query.get('length', '12000'), 10);
+    const length = Math.max(1, Math.min(12000, Number.isFinite(rawLength) ? rawLength : 12000));
     return {
       ...contextServiceModule.readKnowledge(projectId, entry.name, {
         offset: Number.parseInt(query.get('offset', '0'), 10),
-        length: Number.parseInt(query.get('length', '12000'), 10),
+        length,
         contentRevision: query.get('revision'),
-        allItems: query.get('all') === '1',
+        allItems: false,
       }),
       id: fileId,
     };
