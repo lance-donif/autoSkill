@@ -744,6 +744,10 @@ async function looseTextTarget(rec, token, callOpts) {
 }
 
 export async function resolveTarget(rec, token, rich = false, { browserSession = null, useAsync = false, preferTop = false, currentUrl = '' } = {}) {
+  const rawTrimmed = String(token || '').trim();
+  if (/^(?:f\d+)?e\d+$/i.test(rawTrimmed) && Object.hasOwn(rec?.refs ?? {}, rawTrimmed)) {
+    token = `@${rawTrimmed}`;
+  }
   if (/^@(?:f\d+)?e\d+$/i.test(String(token || '').trim())) {
     const liveUrl = currentUrl || activeTabUrl(rec) || '';
     if (browserSession && browserDraft.hasDraft(browserSession)) {

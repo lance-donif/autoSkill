@@ -159,7 +159,7 @@ export function parseAriaSnapshotRefs(tree, { interactive = false } = {}) {
     if (match) fallbackRefs[match[3]] = { role: match[1], name: (match[2] || '').replaceAll('\\"', '"') };
     if (
       interactive
-      && !(/- '?(button|link|textbox|searchbox|combobox|checkbox|radio|menuitem\w*|option|tab|switch|slider|spinbutton|treeitem|listbox|iframe)\b|\[cursor=pointer\]/.test(line))
+      && !(/- '?(button|link|textbox|searchbox|combobox|checkbox|radio|menuitem\w*|option|tab|switch|slider|spinbutton|treeitem|listbox|iframe|alert|alertdialog|status|log)\b|\[cursor=pointer\]/.test(line))
     ) {
       continue;
     }
