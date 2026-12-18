@@ -3,6 +3,7 @@
 // initial baseline headings, static/blank display anchors, and same-origin entry links.
 
 import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import { chromium } from 'playwright-core';
 import {
   chrome,
@@ -10,11 +11,14 @@ import {
   missingChromeMessage,
   QUIET_CHROME_ARGS,
   toBrowserLoopbackUrl,
+  toBrowserStorageState,
 } from '../browser-config.mjs';
 import { init, transaction, withConnection } from '../database.mjs';
 import { workspace } from '../paths.mjs';
 import * as projects from '../projects.mjs';
 import { buildDiscoveryScript } from '../recorder/dom-discover.mjs';
+import * as ir from '../replay/ir.mjs';
+import * as sessions from '../sessions.mjs';
 import { parseInventoryJson } from './catalog.mjs';
 import { ingestDiscovery } from './collector.mjs';
 import { canonicalizeFeatureId, normalizeRoutePattern } from './deduplicate.mjs';
@@ -95,13 +99,24 @@ function cleanStr(value) {
   return String(value ?? '').replace(/\s+/g, ' ').trim();
 }
 
+export function sameOriginOrHttpsUpgrade(actual, expected) {
+  try {
+    const a = new URL(actual);
+    const e = new URL(expected);
+    if (a.origin === e.origin) return true;
+    return e.protocol === 'http:' && !e.port && a.protocol === 'https:' && !a.port && a.hostname === e.hostname;
+  } catch {
+    return false;
+  }
+}
+
 function normalizeEntryPath(rawUrl, expectedOrigin = '') {
   const text = cleanStr(rawUrl);
   if (!text || /^(?:javascript:|mailto:|tel:|data:|blob:|about:)/i.test(text)) return null;
   try {
     const parsed = expectedOrigin ? new URL(text, expectedOrigin) : new URL(text);
     if (!/^https?:$/i.test(parsed.protocol)) return null;
-    if (expectedOrigin && parsed.origin !== expectedOrigin) return null;
+    if (expectedOrigin && !sameOriginOrHttpsUpgrade(parsed.origin, expectedOrigin)) return null;
     const hashRoute = /^#!?\/[^#\s]*$/.test(parsed.hash || '') ? parsed.hash : '';
     const basePath = parsed.pathname || '/';
     return {
@@ -169,12 +184,21 @@ const PAGE_STRUCTURE_INSPECT_FN = () => {
   let tableHasSpan = false;
   let tableHasHiddenText = false;
   const origin = location.origin;
+  const sameOriginOrUpgrade = (candUrl, baseOriginStr) => {
+    if (candUrl.origin === baseOriginStr) return true;
+    try {
+      const base = new URL(baseOriginStr);
+      return base.protocol === 'http:' && !base.port && candUrl.protocol === 'https:' && !candUrl.port && candUrl.hostname === base.hostname;
+    } catch {
+      return false;
+    }
+  };
 
   const addLink = (rawHref, baseHref) => {
     if (!rawHref) return;
     try {
       const u = new URL(rawHref, baseHref || location.href);
-      if (u.origin === origin && /^https?:$/i.test(u.protocol)) {
+      if (sameOriginOrUpgrade(u, origin) && /^https?:$/i.test(u.protocol)) {
         const hashPart = /^#!?\/[^#\s]*$/.test(u.hash || '') ? u.hash : '';
         const clean = `${u.origin}${u.pathname}${u.search}${hashPart}`;
         if (!sameOriginLinks.includes(clean)) sameOriginLinks.push(clean);
@@ -457,7 +481,16 @@ const PAGE_STRUCTURE_INSPECT_FN = () => {
           has_controls: Boolean(innerDoc?.querySelector?.('input, select, textarea, button, a[onclick]')),
         });
         if (innerDoc) {
-          inspectRoot(innerDoc, { frameSelector: fSel, shadowPath: [] }, 0);
+          let frameVisible = Boolean(fr.getClientRects && fr.getClientRects().length > 0);
+          if (frameVisible) {
+            try {
+              const st = getComputedStyle(fr);
+              if (st.display === 'none' || st.visibility === 'hidden') frameVisible = false;
+            } catch { /* ignore */ }
+          }
+          if (frameVisible) {
+            inspectRoot(innerDoc, { frameSelector: fSel, shadowPath: [] }, 0);
+          }
         }
       }
     }
@@ -474,17 +507,30 @@ const PAGE_STRUCTURE_INSPECT_FN = () => {
   const bodyText = fullBodyText.slice(0, 200);
   let activeFrameUrl = '';
   let activeFrameBody = '';
+  let activeFrameVisible = false;
   for (const fr of document.querySelectorAll('iframe, frame')) {
     const rawSrc = fr.getAttribute('src') || '';
     if (!rawSrc || /^about:/i.test(rawSrc)) continue;
     try {
       const resolvedSrc = new URL(rawSrc, location.href);
-      if (resolvedSrc.origin !== origin) continue;
+      if (!sameOriginOrUpgrade(resolvedSrc, origin)) continue;
+      let isVisible = Boolean(fr.getClientRects && fr.getClientRects().length > 0);
+      if (isVisible) {
+        try {
+          const st = getComputedStyle(fr);
+          if (st.display === 'none' || st.visibility === 'hidden') isVisible = false;
+        } catch { /* ignore */ }
+      }
       let innerText = '';
       try { innerText = norm(fr.contentDocument?.body?.textContent || ''); } catch { innerText = ''; }
-      if (!activeFrameUrl || innerText.length > activeFrameBody.length) {
+      if (
+        !activeFrameUrl
+        || (isVisible && !activeFrameVisible)
+        || (isVisible === activeFrameVisible && innerText.length > activeFrameBody.length)
+      ) {
         activeFrameUrl = `${resolvedSrc.origin}${resolvedSrc.pathname}${resolvedSrc.search}`;
         activeFrameBody = innerText;
+        activeFrameVisible = isVisible;
       }
     } catch { /* ignore malformed frame src */ }
   }
@@ -968,9 +1014,10 @@ export async function scanUrlsInBrowser(projectId, urls = [], opts = {}) {
   const root = opts.root || workspace();
   let baseUrl = cleanStr(opts.baseUrl);
   let expectedOrigin = '';
+  let projectCfg = null;
   try {
-    const cfg = projects.config(cleanPid, root);
-    if (!baseUrl) baseUrl = cleanStr(cfg?.base_url);
+    projectCfg = projects.config(cleanPid, root);
+    if (!baseUrl) baseUrl = cleanStr(projectCfg?.base_url);
     if (baseUrl) expectedOrigin = new URL(baseUrl).origin;
   } catch { /* allow standalone project in unit tests */ }
 
@@ -988,14 +1035,71 @@ export async function scanUrlsInBrowser(projectId, urls = [], opts = {}) {
     return { scanned: [], errors: [], ingested: null, entry_ledger: getProjectEntryLedger(cleanPid, { root }) };
   }
 
+  let rawStorageState = null;
+  if (opts.storageState && typeof opts.storageState === 'object') {
+    rawStorageState = opts.storageState;
+  } else if (typeof opts.storageState === 'string' && existsSync(opts.storageState)) {
+    try {
+      rawStorageState = JSON.parse(readFileSync(opts.storageState, 'utf8'));
+    } catch {
+      rawStorageState = null;
+    }
+  } else if (opts.storageState !== false && cleanPid) {
+    try {
+      const saved = sessions.load(
+        cleanPid,
+        { platformId: opts.platformId, environmentId: opts.environmentId, accountId: opts.accountId },
+        root,
+      );
+      if (saved?.ui && typeof saved.ui === 'object') rawStorageState = saved.ui;
+    } catch {
+      rawStorageState = null;
+    }
+  }
+
+  let cleanStorageState = undefined;
+  let sessionStorageMap = null;
+  if (rawStorageState && typeof rawStorageState === 'object') {
+    const prepared = sessions.cloneStateForOrigin(rawStorageState, uniqueTargets[0]);
+    if (Object.hasOwn(prepared, '_session_storage')) {
+      sessionStorageMap = prepared._session_storage;
+      cleanStorageState = Object.fromEntries(Object.entries(prepared).filter(([k]) => k !== '_session_storage'));
+    } else {
+      cleanStorageState = prepared;
+    }
+  }
+
+  const ignoreHTTPSErrors = opts.ignoreHTTPSErrors !== undefined
+    ? Boolean(opts.ignoreHTTPSErrors)
+    : opts.insecureTls !== undefined
+      ? Boolean(opts.insecureTls)
+      : ir.ignore_https_errors(projectCfg || { base_url: baseUrl || uniqueTargets[0] }, uniqueTargets[0]);
+
   activeScans += 1;
   let context = null;
   try {
     const browser = await acquireScannerBrowser();
     context = await browser.newContext({
       viewport: { width: 1920, height: 1080 },
-      ignoreHTTPSErrors: Boolean(opts.insecureTls),
+      ignoreHTTPSErrors,
+      ...(cleanStorageState ? { storageState: toBrowserStorageState(cleanStorageState) } : {}),
     });
+    const mappedSessionStorage = sessionStorageMap
+      ? toBrowserStorageState({ _session_storage: sessionStorageMap })._session_storage
+      : null;
+    if (mappedSessionStorage && typeof mappedSessionStorage === 'object' && Object.keys(mappedSessionStorage).length) {
+      const payload = JSON.stringify(mappedSessionStorage);
+      await context.addInitScript(
+        `(() => {
+          const data = ${payload};
+          const items = data[window.location.origin];
+          if (!items) return;
+          for (const [k, v] of Object.entries(items)) {
+            if (window.sessionStorage.getItem(k) === null) window.sessionStorage.setItem(k, String(v));
+          }
+        })();`,
+      );
+    }
     const discoveryFn = buildDiscoveryScript();
     const concurrency = Math.min(Math.max(1, Number(opts.concurrency) || 6), 12, uniqueTargets.length);
     const results = new Array(uniqueTargets.length);

@@ -6,6 +6,17 @@ import { DOM_JS } from './context.mjs';
 const selectedNode = new Function('el', 'return (' + DOM_JS + ')(el.ownerDocument).describe(el)');
 const navigation = 'a[href],button,[role="button"],[role="tab"],[role="menuitem"],[role="link"],input,textarea,[role="textbox"],select';
 
+export function sameOriginOrHttpsUpgrade(actual, expected) {
+  try {
+    const a = new URL(actual);
+    const e = new URL(expected);
+    if (a.origin === e.origin) return true;
+    return e.protocol === 'http:' && !e.port && a.protocol === 'https:' && !a.port && a.hostname === e.hostname;
+  } catch {
+    return false;
+  }
+}
+
 function checkExplorationSafety(target, origin, options) {
   const safety = options?.safety;
   if (!safety) return null;
@@ -31,6 +42,11 @@ function checkExplorationSafety(target, origin, options) {
 
 export function navigationCommands(page, save, cancelled = () => false, options = {}) {
   const origin = new URL(page.url()).origin;
+  const configuredTimeoutMs = Number(options.timeoutMs)
+    || (Number(options.timeoutSeconds ?? options.timeout_seconds ?? options.config?.timeout_seconds) > 0
+      ? Math.round(Number(options.timeoutSeconds ?? options.timeout_seconds ?? options.config?.timeout_seconds) * 1000)
+      : 0);
+  const clickTimeoutMs = configuredTimeoutMs > 0 ? configuredTimeoutMs : 20000;
   let targets = [];
   const release = async () => {
     await Promise.allSettled(targets.map(item => item.node.dispose()));
@@ -41,7 +57,17 @@ export function navigationCommands(page, save, cancelled = () => false, options 
     const nodes = await page.$$(navigation);
     const lines = [];
     try {
-      const rows = await page.evaluate(list => {
+      const rows = await page.evaluate(([list, baseOrigin]) => {
+        const sameOriginOrUpgrade = (candUrl, expectedOrigin) => {
+          try {
+            const c = new URL(candUrl);
+            const e = new URL(expectedOrigin);
+            if (c.origin === e.origin) return true;
+            return e.protocol === 'http:' && !e.port && c.protocol === 'https:' && !c.port && c.hostname === e.hostname;
+          } catch {
+            return false;
+          }
+        };
         const CELL_SEL = 'td, th, [role="cell"], [role="gridcell"], [role="rowheader"]';
         const DIALOG_SEL = 'dialog, [role="dialog"], [aria-modal="true"]';
         const REGION_SEL = 'dialog, [role="dialog"], [aria-modal="true"], nav, [role="navigation"], section, [role="region"]';
@@ -107,7 +133,8 @@ export function navigationCommands(page, save, cancelled = () => false, options 
           if (typeof el?.closest !== 'function' || !el.isConnected || !el.getClientRects().length || el.matches(':disabled,[aria-disabled=true]') ||
             getComputedStyle(el).visibility !== 'visible' || el.closest('[inert],[aria-hidden=true]')) return null;
           const link = el.closest('a[href]');
-          if (link && (link.origin !== location.origin || link.download || link.target && link.target !== '_self')) return null;
+          const linkAllowed = !link || sameOriginOrUpgrade(link.href, location.origin) || sameOriginOrUpgrade(link.href, baseOrigin);
+          if (link && (!linkAllowed || link.download || link.target && link.target !== '_self')) return null;
           if (el.form && /submit|reset|image/.test(el.type)) return null;
           const role = el.getAttribute('role') || (link ? 'link' : el.tagName === 'BUTTON' ? 'button' : 'textbox');
           const name = (el.getAttribute('aria-label') || el.textContent || el.placeholder || el.title || '').trim().replace(/\s+/g, ' ').slice(0, 100);
@@ -119,7 +146,7 @@ export function navigationCommands(page, save, cancelled = () => false, options 
           const region = labelOfContainer(regionEl) || (dialogEl !== regionEl ? labelOfContainer(dialogEl) : '');
           return { name, role, href: link?.href || '', ctx, region, inDialog };
         });
-      }, nodes);
+      }, [nodes, origin]);
       for (const [i, item] of rows.entries()) {
         if (!item) continue;
         targets.push({ ...item, node: nodes[i] });
@@ -139,7 +166,7 @@ export function navigationCommands(page, save, cancelled = () => false, options 
   }
   const exec = async ([op, ref]) => {
     if (cancelled()) throw new Error('自动导航已取消');
-    if (new URL(page.url()).origin !== origin) throw new Error('页面已离开当前站点，停止自动导航');
+    if (!sameOriginOrHttpsUpgrade(page.url(), origin)) throw new Error('页面已离开当前站点，停止自动导航');
     if (op === 'snapshot') return snapshot();
     const target = targets[Number(/^@e(\d+)$/.exec(ref)?.[1]) - 1];
     if (op !== 'click' || !target) throw new Error('页面目标已失效');
@@ -150,7 +177,7 @@ export function navigationCommands(page, save, cancelled = () => false, options 
     const unchanged = await target.node.evaluate((el, name) =>
       (el.getAttribute('aria-label') || el.textContent || el.placeholder || el.title || '').trim().replace(/\s+/g, ' ').slice(0, 100) === name, target.name);
     if (!unchanged || !info.locators.length || info.href !== target.href) throw new Error('目标已变化，请重新定位');
-    await target.node.click({ timeout: 5000 });
+    await target.node.click({ timeout: clickTimeoutMs });
     const end = page.url();
     await save({ action: 'click', locators: info.locators }, start, end, !info.href);
     const transitionEvent = {

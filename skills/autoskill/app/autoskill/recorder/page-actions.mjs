@@ -163,6 +163,93 @@ export function parseAriaSnapshotRefs(tree, { interactive = false } = {}) {
   return { fullText, refs: effectiveRefs };
 }
 
+function snapshotDiagCursor(state) {
+  const buf = state?.page && state?.diag?.get?.(state.page);
+  if (!buf) return { responses: 0, downloads: 0, sinceTs: Date.now() };
+  return {
+    responses: Array.isArray(buf.responses) ? buf.responses.length : 0,
+    downloads: Array.isArray(buf.downloads) ? buf.downloads.length : 0,
+    sinceTs: Date.now(),
+  };
+}
+
+async function collectDiagAnomalies(state, cursor) {
+  const buf = state?.page && state?.diag?.get?.(state.page);
+  const anomalies = [];
+  let downloads = [];
+  if (buf) {
+    const newResponses = Array.isArray(buf.responses) ? buf.responses.slice(cursor.responses) : [];
+    for (const r of newResponses) {
+      const mime = String(r.contentType || '').toLowerCase().split(';', 1)[0].trim();
+      const isDocOrFrame = r.resourceType === 'document' || r.resourceType === 'iframe';
+      const isZero = r.contentLength !== null && String(r.contentLength).trim() === '0';
+      const isNonHtmlDoc = isDocOrFrame && Boolean(mime) && mime !== 'text/html' && mime !== 'application/xhtml+xml' && mime !== 'text/plain';
+      if (isDocOrFrame && (isZero || isNonHtmlDoc)) {
+        anomalies.push({
+          kind: isNonHtmlDoc ? 'non_html_document' : 'zero_byte_document',
+          url: r.url,
+          status: r.status,
+          contentType: r.contentType,
+          contentLength: r.contentLength,
+          resourceType: r.resourceType,
+        });
+      }
+    }
+    downloads = Array.isArray(buf.downloads) ? buf.downloads.slice(cursor.downloads) : [];
+  } else if (typeof state?.getDiag === 'function') {
+    const diag = await state.getDiag({ recent: 20 }).catch(() => null);
+    if (diag) {
+      const since = (cursor?.sinceTs ?? 0) - 50;
+      for (const a of diag.anomalies ?? []) {
+        if ((a.kind === 'non_html_document' || a.kind === 'zero_byte_document') && (!a.ts || a.ts >= since)) {
+          anomalies.push(a);
+        }
+      }
+      for (const d of diag.downloads ?? []) {
+        if (!d.ts || d.ts >= since) downloads.push(d);
+      }
+    }
+  }
+  if (!downloads.length && !anomalies.length) return null;
+  return {
+    ...(downloads.length ? { downloads } : {}),
+    ...(anomalies.length ? { anomalies } : {}),
+  };
+}
+
+async function captureSessionStorage(context, activePage) {
+  const pages = [];
+  if (activePage) pages.push(activePage);
+  for (const p of context?.pages?.() ?? []) {
+    if (p && p !== activePage) pages.push(p);
+  }
+  const map = {};
+  for (const p of pages) {
+    try {
+      const captured = await p.evaluate(() => ({
+        origin: window.location.origin,
+        items: Object.fromEntries(Object.entries(window.sessionStorage)),
+      }));
+      if (
+        captured
+        && typeof captured.origin === 'string'
+        && /^https?:\/\//i.test(captured.origin)
+        && captured.items
+        && typeof captured.items === 'object'
+        && Object.keys(captured.items).length
+      ) {
+        map[captured.origin] = {
+          ...(map[captured.origin] || {}),
+          ...Object.fromEntries(Object.entries(captured.items).map(([k, v]) => [String(k), String(v)])),
+        };
+      }
+    } catch {
+      // Ignore cross-origin / closed page errors.
+    }
+  }
+  return Object.keys(map).length ? map : null;
+}
+
 async function snapshot(state, args) {
   const rawSelector = option(args, '-s', '--selector');
   const depth = option(args, '-d', '--depth');
@@ -179,7 +266,7 @@ async function snapshot(state, args) {
       .evaluate(() => document.readyState !== 'complete' || document.querySelectorAll('script').length > 0)
       .catch(() => false);
     if (hasAsyncWork) {
-      const deadline = Date.now() + 1500;
+      const deadline = Date.now() + 3000;
       while (!tree.trim() && Date.now() < deadline) {
         await state.page.waitForTimeout(100);
         tree = await target.ariaSnapshot({ mode: 'ai', depth: depth ? Number(depth) : undefined });
@@ -260,23 +347,31 @@ export async function perform(state, { args, stdinText }) {
     return a === 'accept' ? dialog.accept(b) : dialog.dismiss();
   }
   if (op === 'state' && a === 'save') {
-    if (isManagedLoopbackBlocked() && b) {
-      const captured = await context.storageState();
-      writeFileSync(b, JSON.stringify(fromBrowserStorageState(captured), null, 2), 'utf8');
-    } else {
-      await context.storageState({ path: b });
+    const captured = await context.storageState();
+    const sessionStorageMap = await captureSessionStorage(context, page);
+    if (sessionStorageMap) captured._session_storage = sessionStorageMap;
+    const serialized = isManagedLoopbackBlocked() ? fromBrowserStorageState(captured) : captured;
+    if (b) {
+      writeFileSync(b, JSON.stringify(serialized, null, 2), 'utf8');
     }
     return { path: b };
   }
   if (op === 'get' && a === 'cdp-url') return { cdpUrl: state.cdpUrl };
   if (!page) throw new Error('请先打开页面');
   if (['open', 'navigate', 'goto', 'reload', 'back', 'forward'].includes(op)) {
+    const diagCursor = snapshotDiagCursor(state);
     const options = { waitUntil: 'domcontentloaded' };
     const response = await ({
       reload: () => page.reload(options), back: () => page.goBack(options), forward: () => page.goForward(options),
     }[op] ?? (() => page.goto(toBrowserLoopbackUrl(a), options)))();
     if (response?.status() >= 500) throw new Error('主文档 HTTP ' + response.status() + ' ' + response.statusText() + '，请检查目标服务或网络');
-    return { url: fromBrowserLoopbackUrl(page.url()), title: await page.title(), status: response?.status() };
+    const diagDelta = await collectDiagAnomalies(state, diagCursor);
+    return {
+      url: fromBrowserLoopbackUrl(page.url()),
+      title: await page.title(),
+      status: response?.status(),
+      ...(diagDelta ? { state_diff: diagDelta } : {}),
+    };
   }
   if (op === 'eval') return { result: await page.evaluate(stdinText ?? a) };
   if (op === 'snapshot') return snapshot(state, args);
@@ -308,6 +403,7 @@ export async function perform(state, { args, stdinText }) {
     return runWithDomNavigationFallback(page, () => (b ? locator(page, a).press(b) : page.keyboard.press(a)));
   }
   if (['click', 'dblclick'].includes(op)) {
+    const diagCursor = snapshotDiagCursor(state);
     const beforeUrl = fromBrowserLoopbackUrl(page.url());
     const beforeFrames = page.frames().length;
     const countModals = async () => page.evaluate(() => {
@@ -345,6 +441,7 @@ export async function perform(state, { args, stdinText }) {
     const afterUrl = fromBrowserLoopbackUrl(page.url());
     const afterFrames = page.frames().length;
     const afterModals = await countModals();
+    const diagDelta = await collectDiagAnomalies(state, diagCursor);
     return {
       ...(clickRes && typeof clickRes === 'object' ? clickRes : {}),
       state_diff: {
@@ -354,6 +451,7 @@ export async function perform(state, { args, stdinText }) {
         dialog_opened: afterModals > beforeModals,
         modal_detected: afterModals > 0,
         ...(occludedBy ? { occluded_by: occludedBy } : {}),
+        ...(diagDelta || {}),
       },
     };
   }

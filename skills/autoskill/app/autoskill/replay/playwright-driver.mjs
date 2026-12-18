@@ -31,6 +31,8 @@ const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 export const DOM_JS = readFileSync(join(THIS_DIR, 'dom.js'), 'utf-8');
 const DOM_FIND_FN = new Function('root', 'locator', `return (${DOM_JS})(root).find(locator);`);
 const DOM_FOCUS_HINT_FN = new Function(`return (${DOM_JS})().focusHint();`);
+const DOM_MASK_OWNER_FN = new Function('el', `const doc = el?.ownerDocument || document; return (${DOM_JS})(doc).maskOwner();`);
+const FIXED_OVERLAY_SELECTOR = '.layui-table-fixed-r,.layui-table-fixed-l,.el-table__fixed-right,.el-table__fixed,.ant-table-cell-fix-right,.ant-table-cell-fix-left';
 
 function sleepMs(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -40,7 +42,7 @@ const FRAME_SETTLE_MS = 10000;
 const FRAME_SETTLE_RESERVE_MS = 3000;
 const FRAME_COMMIT_MS = 2000;
 const FRAME_IDLE_MS = 5000;
-const ACTIONABILITY_BUDGET_MS = 1200;
+const ACTIONABILITY_BUDGET_MS = 3500;
 
 function within(promise, ms) {
   let timer = null;
@@ -64,6 +66,16 @@ async function frameHostState(frame) {
   } finally {
     if (host) await host.dispose().catch(() => { /* ignore */ });
   }
+}
+
+async function isFrameHostVisible(frame) {
+  let cur = frame;
+  while (cur && typeof cur.parentFrame === 'function' && cur.parentFrame()) {
+    const state = await frameHostState(cur);
+    if (state && !state.shown) return false;
+    cur = cur.parentFrame();
+  }
+  return true;
 }
 
 async function settleFrame(frame, watch, budgetMs, entered = false) {
@@ -306,9 +318,49 @@ export class PlaywrightAction {
 
 const MAX_WARM_BROWSERS = 6;
 const WARM_BROWSER_IDLE_MS = 45_000;
-let warmPoolEnabled = process.env.AUTOSKILL_WARM_BROWSER_POOL === '1';
+let warmPoolEnabled = process.env.AUTOSKILL_WARM_BROWSER_POOL !== '0';
 const warmHeadlessSlots = [];
 let warmReapTimer = null;
+let warmPoolExitHooked = false;
+
+function setSlotHandlesRef(slot, shouldRef) {
+  if (!Array.isArray(slot?.handles)) return;
+  for (const h of slot.handles) {
+    try {
+      if (shouldRef) h.ref?.();
+      else h.unref?.();
+    } catch { /* ignore handle errors */ }
+  }
+}
+
+function releaseWarmSlot(slot) {
+  const idx = warmHeadlessSlots.indexOf(slot);
+  if (idx >= 0) warmHeadlessSlots.splice(idx, 1);
+  if (slot.tempFolder) {
+    const folder = slot.tempFolder;
+    slot.tempFolder = null;
+    browserTemp.release(folder);
+  }
+}
+
+function ensureWarmPoolExitHooks() {
+  if (warmPoolExitHooked) return;
+  warmPoolExitHooked = true;
+  process.on('beforeExit', () => {
+    if (warmHeadlessSlots.some((s) => !s.busy)) {
+      void closeWarmBrowserPool();
+    }
+  });
+  process.once('exit', () => {
+    for (const slot of warmHeadlessSlots.splice(0, warmHeadlessSlots.length)) {
+      if (slot.tempFolder) {
+        const folder = slot.tempFolder;
+        slot.tempFolder = null;
+        browserTemp.release(folder);
+      }
+    }
+  });
+}
 
 function scheduleWarmPoolReap() {
   if (warmReapTimer) {
@@ -322,9 +374,9 @@ function scheduleWarmPoolReap() {
     for (let i = warmHeadlessSlots.length - 1; i >= 0; i -= 1) {
       const slot = warmHeadlessSlots[i];
       if (!slot.busy && (slot.lastUsed <= cutoff || !slot.browser?.isConnected?.())) {
-        warmHeadlessSlots.splice(i, 1);
+        setSlotHandlesRef(slot, true);
+        releaseWarmSlot(slot);
         slot.browser?.close?.().catch(() => { /* ignore */ });
-        browserTemp.release(slot.tempFolder);
       }
     }
     if (warmHeadlessSlots.some((s) => !s.busy)) scheduleWarmPoolReap();
@@ -345,8 +397,13 @@ export async function closeWarmBrowserPool() {
   await Promise.all(
     draining.map(async (slot) => {
       slot.busy = true;
+      setSlotHandlesRef(slot, true);
       await slot.browser?.close?.().catch(() => { /* ignore */ });
-      browserTemp.release(slot.tempFolder);
+      if (slot.tempFolder) {
+        const folder = slot.tempFolder;
+        slot.tempFolder = null;
+        browserTemp.release(folder);
+      }
     }),
   );
 }
@@ -516,6 +573,7 @@ export class PlaywrightDriver {
         if (!slot.busy && slot.executablePath === exePath) {
           slot.busy = true;
           slot.lastUsed = Date.now();
+          setSlotHandlesRef(slot, true);
           this.browser = slot.browser;
           this._pooledSlot = slot;
           return;
@@ -526,6 +584,9 @@ export class PlaywrightDriver {
     const environment = { ...process.env };
     this._tempFolder = browserTemp.prepare(environment);
     if (this._tempFolder) options.env = environment;
+    const beforeHandles = canUsePool && typeof process._getActiveHandles === 'function'
+      ? new Set(process._getActiveHandles())
+      : null;
     try {
       try {
         this.browser = await chromium.launch(options);
@@ -534,16 +595,25 @@ export class PlaywrightDriver {
         this.browser = await chromium.launch({ ...options, executablePath: ours });
       }
       if (canUsePool && warmHeadlessSlots.length < MAX_WARM_BROWSERS) {
+        ensureWarmPoolExitHooks();
+        const ownedHandles = beforeHandles && typeof process._getActiveHandles === 'function'
+          ? process._getActiveHandles().filter((h) => !beforeHandles.has(h) && typeof h?.unref === 'function')
+          : [];
         const slot = {
           browser: this.browser,
           tempFolder: this._tempFolder,
           executablePath: exePath,
+          handles: ownedHandles,
           busy: true,
           lastUsed: Date.now(),
         };
         this._tempFolder = null;
         this._pooledSlot = slot;
         warmHeadlessSlots.push(slot);
+        this.browser.on?.('disconnected', () => {
+          releaseWarmSlot(slot);
+          scheduleWarmPoolReap();
+        });
       }
     } catch (err) {
       browserTemp.release(this._tempFolder);
@@ -677,11 +747,10 @@ export class PlaywrightDriver {
         if (slot.browser?.isConnected?.()) {
           slot.busy = false;
           slot.lastUsed = Date.now();
+          setSlotHandlesRef(slot, false);
           scheduleWarmPoolReap();
         } else {
-          const idx = warmHeadlessSlots.indexOf(slot);
-          if (idx >= 0) warmHeadlessSlots.splice(idx, 1);
-          browserTemp.release(slot.tempFolder);
+          releaseWarmSlot(slot);
         }
       } else if (this.browser) {
         await this.browser.close();
@@ -849,20 +918,32 @@ export class PlaywrightDriver {
         return Boolean(u) && !/^about:blank$/i.test(u);
       });
       if (wantedPath || srcHint) {
-        const matched = nonBlank.find((f) => (
+        const matching = nonBlank.filter((f) => (
           (wantedPath && normalizePathname(f.url()) === wantedPath)
           || (srcHint && f.url().includes(srcHint))
         ));
+        let matched = null;
+        for (const cand of matching) {
+          if (await isFrameHostVisible(cand)) { matched = cand; break; }
+        }
+        matched = matched || matching[0] || null;
         if (matched) {
           this._frameStack.push(matched);
           await this._settleFrames(deadline, matched);
           return;
         }
       }
-      if (!hasIdentity && nonBlank.length === 1) {
-        this._frameStack.push(nonBlank[0]);
-        await this._settleFrames(deadline, nonBlank[0]);
-        return;
+      if (!hasIdentity) {
+        const visibleNonBlank = [];
+        for (const f of nonBlank) {
+          if (await isFrameHostVisible(f)) visibleNonBlank.push(f);
+        }
+        const sole = visibleNonBlank.length === 1 ? visibleNonBlank[0] : (nonBlank.length === 1 ? nonBlank[0] : null);
+        if (sole) {
+          this._frameStack.push(sole);
+          await this._settleFrames(deadline, sole);
+          return;
+        }
       }
       if (performance.now() >= deadline) {
         throw new StepError(LOCATOR, '找不到目标 iframe');
@@ -954,8 +1035,12 @@ export class PlaywrightDriver {
       }
     }
     const main = this.page.mainFrame();
+    const visibleFrames = [];
     for (const frame of this.page.frames()) {
-      if (frame === main) continue;
+      if (frame === main || frame.isDetached?.()) continue;
+      if (await isFrameHostVisible(frame)) visibleFrames.push(frame);
+    }
+    for (const frame of visibleFrames) {
       try {
         const subRoot = await frame.evaluateHandle(() => document);
         try {
@@ -994,6 +1079,32 @@ export class PlaywrightDriver {
         if (await isElementRenderedVisible(item)) visibleNodes.push(item);
       }
       if (visibleNodes.length >= 2) {
+        const unoccluded = [];
+        let droppedByFixedOverlay = false;
+        for (const item of visibleNodes) {
+          const coveredByFixed = await item.evaluate((el, fixedSel) => {
+            const doc = el.ownerDocument;
+            const win = doc?.defaultView;
+            if (!win || typeof doc.elementFromPoint !== 'function') return false;
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) return false;
+            const cx = r.left + r.width / 2;
+            const cy = r.top + r.height / 2;
+            if (cx < 0 || cy < 0 || cx >= win.innerWidth || cy >= win.innerHeight) return false;
+            const hit = doc.elementFromPoint(cx, cy);
+            if (!hit || hit === el || el.contains(hit) || hit.contains(el)) return false;
+            return Boolean(hit.closest?.(fixedSel));
+          }, FIXED_OVERLAY_SELECTOR).catch(() => false);
+          if (coveredByFixed) droppedByFixedOverlay = true;
+          else unoccluded.push(item);
+        }
+        if (droppedByFixedOverlay && unoccluded.length === 1) {
+          const chosen = unoccluded[0];
+          for (const item of found) {
+            if (item !== chosen) await item.dispose();
+          }
+          return chosen;
+        }
         for (const item of found) await item.dispose();
         throw new StepError(
           TARGET_AMBIGUOUS,
@@ -1072,6 +1183,78 @@ export class PlaywrightDriver {
     }
   }
 
+  async _readMaskOwner(node) {
+    const empty = { title: '', buttons: [] };
+    let owner = await node.evaluate(DOM_MASK_OWNER_FN).catch(() => null);
+    if (!owner || (!owner.title && !(owner.buttons?.length))) {
+      owner = await this.page?.evaluate(DOM_MASK_OWNER_FN, null).catch(() => null);
+    }
+    if (!owner || typeof owner !== 'object') return empty;
+    return {
+      title: String(owner.title || ''),
+      buttons: Array.isArray(owner.buttons) ? owner.buttons.filter(Boolean).map(String) : [],
+    };
+  }
+
+  async _buildOccludedError(node, blocker, baseMessage) {
+    const owner = await this._readMaskOwner(node);
+    const hints = [];
+    if (owner.title) hints.push(`弹窗标题：「${owner.title}」`);
+    if (owner.buttons.length) hints.push(`可见按钮：${owner.buttons.map((b) => `「${b}」`).join('、')}`);
+    const message = hints.length ? `${baseMessage}（${hints.join('；')}）` : baseMessage;
+    const err = new StepError(TARGET_OCCLUDED, message);
+    err.blocker = blocker || '';
+    err.mask_owner = owner;
+    err.details = {
+      blocker: blocker || '',
+      ...(owner.title ? { modal_title: owner.title } : {}),
+      ...(owner.buttons.length ? { modal_buttons: owner.buttons } : {}),
+    };
+    return err;
+  }
+
+  async _resolveFixedColumnTwin(node) {
+    await scrollTargetIntoView(node);
+    const twinHandle = await node.evaluateHandle((el, fixedSel) => {
+      const doc = el.ownerDocument;
+      const win = doc?.defaultView;
+      if (!win || typeof doc.elementFromPoint !== 'function') return null;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return null;
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      if (cx < 0 || cy < 0 || cx >= win.innerWidth || cy >= win.innerHeight) return null;
+      const hit = doc.elementFromPoint(cx, cy);
+      if (!hit || hit === el || el.contains(hit) || hit.contains(el)) return null;
+      const fixedHost = hit.closest?.(fixedSel);
+      if (!fixedHost || fixedHost.contains(el)) return null;
+      const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+      const targetText = norm(el.textContent);
+      const targetEvent = norm(el.getAttribute?.('lay-event'));
+      const targetAria = norm(el.getAttribute?.('aria-label') || el.getAttribute?.('title'));
+      if (!targetText && !targetEvent && !targetAria) return null;
+      let best = null;
+      let bestDy = Infinity;
+      for (const cand of fixedHost.querySelectorAll('a,button,[role="button"],[lay-event],input[type="checkbox"],input[type="radio"]')) {
+        if (!cand.getClientRects().length) continue;
+        const matchesText = targetText && norm(cand.textContent) === targetText;
+        const matchesEvent = !targetText && targetEvent && norm(cand.getAttribute?.('lay-event')) === targetEvent;
+        const matchesAria = !targetText && !targetEvent && targetAria && norm(cand.getAttribute?.('aria-label') || cand.getAttribute?.('title')) === targetAria;
+        if (!matchesText && !matchesEvent && !matchesAria) continue;
+        const cr = cand.getBoundingClientRect();
+        const dy = Math.abs((cr.top + cr.height / 2) - (r.top + r.height / 2));
+        if (dy < bestDy) {
+          bestDy = dy;
+          best = cand;
+        }
+      }
+      return best;
+    }, FIXED_OVERLAY_SELECTOR).catch(() => null);
+    const twinEl = twinHandle?.asElement?.() ?? null;
+    if (!twinEl && twinHandle) await twinHandle.dispose().catch(() => null);
+    return twinEl;
+  }
+
   async _ensureActionable(node, op, deadline) {
     const remainingMs = Math.max(80, Math.ceil(deadline - performance.now()));
     const checkDeadline = performance.now() + Math.min(remainingMs, ACTIONABILITY_BUDGET_MS);
@@ -1087,8 +1270,9 @@ export class PlaywrightDriver {
       await sleepMs(60);
     }
     if (lastVerdict.state === 'occluded') {
-      throw new StepError(
-        TARGET_OCCLUDED,
+      throw await this._buildOccludedError(
+        node,
+        lastVerdict.blocker,
         `目标被遮挡（target_occluded）：元素中心点被遮罩或弹窗（${lastVerdict.blocker}）拦截，拒绝绕过遮挡层假点击`,
       );
     }
@@ -1130,7 +1314,7 @@ export class PlaywrightDriver {
     }
     const remainingMs = Math.max(1, Math.ceil(deadline - performance.now()));
     const isToggleOp = ['click', 'check', 'uncheck'].includes(op);
-    const timeout = isToggleOp ? Math.min(remainingMs, 6000) : remainingMs;
+    const timeout = remainingMs;
     try {
       await node[op]({ timeout });
     } catch (actErr) {
@@ -1140,7 +1324,11 @@ export class PlaywrightDriver {
         return;
       }
       if (errMsg.includes('intercepts pointer events') || errMsg.includes('subtree intercepts')) {
-        throw new StepError(TARGET_OCCLUDED, '目标被遮挡（target_occluded）：指针事件被上层遮罩或弹窗拦截');
+        throw await this._buildOccludedError(
+          node,
+          '',
+          '目标被遮挡（target_occluded）：指针事件被上层遮罩或弹窗拦截',
+        );
       }
       if (!isToggleOp) throw actErr;
       const handled = await node.evaluate((el, actionOp) => {
@@ -1212,13 +1400,19 @@ export class PlaywrightDriver {
     };
     await this._settleFrames(deadline);
     const node = await this._one(locator, { requireUnique: true });
+    let twinNode = null;
     let succeeded = false;
     if (watchPopup) this.context.on('page', onPage);
     try {
-      await this._ensureActionable(node, op, deadline);
-      await this._executeNodeAction(node, op, value, deadline);
+      if (['click', 'dblclick', 'hover', 'check', 'uncheck'].includes(op)) {
+        twinNode = await this._resolveFixedColumnTwin(node);
+      }
+      const activeNode = twinNode || node;
+      await this._ensureActionable(activeNode, op, deadline);
+      await this._executeNodeAction(activeNode, op, value, deadline);
       succeeded = true;
     } finally {
+      if (twinNode) await twinNode.dispose().catch(() => null);
       await node.dispose();
       if (watchPopup) {
         if (succeeded && !openedPage) {
