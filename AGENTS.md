@@ -1,23 +1,14 @@
-# AGENTS.md
+用户的建议有时可能不正确，所以请先核实问题本身。请在 95% 置信区间内做定量分析推测。
 
-- 不要保留向后兼容性。直接移除过时的路径，而不是添加兼容层、回退机制或迁移方案。
+## 1. Single-File Search (`grep_search`)
+- Never pass a single file's absolute path to `SearchPath`.
+- To search within a single file, always set `SearchPath` to its parent directory and filter by exact filename in `Includes` (e.g., `Includes: ["target.ts"]`).
 
-- 选择能够完全满足当前需求的最简单实现。避免推测性的抽象、配置和间接层。
+## 2. Terminal Execution (Anti-Hang)
+- After launching a terminal command, stop calling tools and wait for the system output.
+- Never re-run the same command while a background task is still active.
+- Only call `manage_task` (`action: "status"`) if a command appears genuinely stuck.
 
-- 分层演进系统。从能够端到端运行的最小版本开始，在已经可以正常工作的产品基础上逐步添加新功能。绝不要为了未完成的复杂性而牺牲一个可用的产品。
-
-- 保持组件模块化，并清晰地分离关注点。
-
-- 当成熟且维护良好的库能够降低整体复杂度或提高可靠性时，优先使用它们。没有明确理由不要重新实现常见功能。
-
-- 在自己编写实现或添加新包之前，优先利用项目中已有的依赖。在未查阅库的文档和类型定义之前，不要假设它缺少某项功能。
-
-- 从长远角度做出架构决策。不要接受仅能暂时凑合、日后注定要被替换的权宜之计。
-
-- `node --test` 作为底层 runner，按 tear 官方分层落地
-
-- 优化 Skill 采用 Checks + Hill-climbing：先沉淀二元检查与留出回归集（`node scripts/audit-skill-checks.mjs`），仅保留得分提升或等分减负且零回归的修改。
-
-- 多智能体赛马评测与架构演进记录统一维护在 [路线.md](路线.md)：每次赛马须同步登记达标优胜路线与已弃用淘汰路线（含实测指标与淘汰原因），并随主分支一并提交。
-
-- GitHub 测试工作流（`.github/workflows/lint.yml`）仅运行 Node 快速单测与 Tear（`unit` / `pbt` / `mbt` 快速无浏览器模式）；每次代码或测试有改动均通过 `node scripts/sync-github-ci.mjs`（已内置于 `npm run check` 与提交钩子）自动更新并同步提交 GitHub 测试配置。
+## 3. Custom Subagents (Sandbox Bypass)
+- When spawning custom subagents, always use `TypeName: self`.
+- Read the target agent's `.md` definition from `.agents/agents/` or `~/.gemini/config/agents/` first, inject its full text into the `Prompt`, and then append the current task.
