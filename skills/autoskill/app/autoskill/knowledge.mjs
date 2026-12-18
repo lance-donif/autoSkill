@@ -117,11 +117,23 @@ export async function write(projectId, name, content, expectedHash = null) {
   const full = filePath(projectId, name);
   if (extname(full).toLowerCase() !== '.md') throw new Error('知识库只编辑 Markdown 文件');
   const materials = await import('./project-materials.mjs');
-  return materials.writeKnowledge(projectId, `knowledge/${name}`, content, expectedHash);
+  const written = await materials.writeKnowledge(projectId, `knowledge/${name}`, content, expectedHash);
+  invalidateProjectIndex(projectId);
+  return written;
 }
 
 const MAX_PROJECT_CACHES = 32;
 const projectIndexCache = new Map();
+
+export function invalidateProjectIndex(projectId) {
+  if (!projectId) return false;
+  try {
+    const rootDir = folder(projectId);
+    return projectIndexCache.delete(rootDir);
+  } catch {
+    return false;
+  }
+}
 
 function extractDocTitle(name, ext, body) {
   if (ext === '.md') {

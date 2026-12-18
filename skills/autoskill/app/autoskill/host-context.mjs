@@ -5,6 +5,7 @@ import * as candidatePublication from './candidate-publication.mjs';
 import * as dataRefs from './data-refs.mjs';
 import { isDirectory, isFile, isInside, isRecord, sha256 } from './files.mjs';
 import * as bindings from './host-bindings.mjs';
+import * as knowledgeSync from './knowledge-sync.mjs';
 import * as paging from './paging.mjs';
 import * as paths from './paths.mjs';
 
@@ -453,7 +454,7 @@ function buildReferences(binding, workflow, runs) {
   if (binding.project_id) {
     const proj = encodeURIComponent(binding.project_id);
     refs.cases = `/api/case-definitions/${proj}`;
-    refs.knowledge = `/api/knowledge/${proj}`;
+    refs.knowledge = `/api/projects/${proj}/knowledge`;
   }
   if (workflow && !workflow.missing) {
     refs.workflow = {
@@ -477,6 +478,7 @@ function emptyResult(bindingPage, selected) {
     pending: {},
     reports: [],
     refs: {},
+    site_quirks: null,
     cli_context: null,
   };
 }
@@ -535,6 +537,7 @@ export async function read(host, hostSessionId, {
         reports,
         refs: buildReferences(value, workflow, runs),
         summary: projectSummary(connection, value, hostSessionId, root, agentId),
+        site_quirks: value.project_id ? knowledgeSync.buildCompactionSiteQuirks(value.project_id) : null,
         cli_context: {
           session_id: value.task_session_id,
           host,
