@@ -202,6 +202,17 @@ describe('External-site resilience: Layui overlays, multi-iframe shells, HTTP->H
         </body></html>`);
         return;
       }
+      if (url === '/masked-form') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><body>
+          <h1>敏感表单页</h1>
+          <input type="password" name="pwd" value="top-secret">
+          <div class="secret-token">tok_live_123456</div>
+          <input id="ssn-field" value="123-45-6789">
+          <span data-sensitive="1">4111-1111-1111-1111</span>
+        </body></html>`);
+        return;
+      }
       res.writeHead(404, { 'Content-Type': 'text/plain' });
       res.end('not found');
     });
@@ -493,5 +504,83 @@ describe('External-site resilience: Layui overlays, multi-iframe shells, HTTP->H
     } finally {
       await navPage.close();
     }
+  });
+
+  it('combines deduplicated screenshot_masks via .or() into a single mask locator in PlaywrightDriver.screenshot', async () => {
+    const masks = [
+      '.secret-token',
+      '',
+      '   ',
+      '.secret-token',
+      'input[type=password]',
+      '#ssn-field',
+      '[data-sensitive="1"]',
+    ];
+    const locatorCalls = [];
+    let capturedOptions = null;
+
+    const makeLocator = (selectors) => ({
+      selectors,
+      or(other) {
+        return makeLocator([...selectors, ...(other?.selectors ?? [])]);
+      },
+    });
+
+    const fakePage = {
+      locator(selector) {
+        locatorCalls.push(selector);
+        return makeLocator([selector]);
+      },
+      async screenshot(options) {
+        capturedOptions = options;
+      },
+    };
+
+    const expectedSelectors = [
+      'input[type=password]',
+      '.secret-token',
+      '#ssn-field',
+      '[data-sensitive="1"]',
+    ];
+    const mockOutPath = join(tempDir, 'mock-masked.png');
+    await PlaywrightDriver.prototype.screenshot.call(
+      { config: { screenshot_masks: masks }, page: fakePage },
+      mockOutPath,
+    );
+
+    assert.equal(capturedOptions?.path, mockOutPath);
+    assert.equal(capturedOptions?.fullPage, true);
+    assert.ok(Array.isArray(capturedOptions?.mask), 'expected options.mask to be an array');
+    assert.equal(
+      capturedOptions.mask.length,
+      1,
+      `expected single combined mask locator to avoid N layout reflows, got ${capturedOptions.mask.length}`,
+    );
+    assert.deepEqual(capturedOptions.mask[0].selectors, expectedSelectors);
+    assert.deepEqual(locatorCalls, expectedSelectors);
+
+    if (!browser) return;
+
+    const realOutPath = join(tempDir, 'real-masked.png');
+    const driver = await PlaywrightDriver.create(
+      { base_url: baseUrl, timeout_seconds: 8, screenshot_masks: masks },
+      true,
+    );
+    try {
+      await driver.reset();
+      await driver.goto(`${baseUrl}/masked-form`);
+      await driver.screenshot(realOutPath);
+    } finally {
+      await driver.close();
+    }
+
+    assert.equal(existsSync(realOutPath), true, 'expected screenshot PNG file to exist');
+    const pngBytes = readFileSync(realOutPath);
+    assert.ok(pngBytes.length > 8, `expected non-empty PNG output, got ${pngBytes.length} bytes`);
+    assert.deepEqual(
+      [...pngBytes.subarray(0, 8)],
+      [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+      'expected valid PNG signature',
+    );
   });
 });

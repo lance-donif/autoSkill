@@ -807,11 +807,19 @@ export class PlaywrightDriver {
   }
 
   async screenshot(filePath) {
-    const masks = [this.page.locator('input[type=password]')];
-    for (const css of this.config.screenshot_masks ?? []) {
-      masks.push(this.page.locator(css));
+    const selectors = [
+      ...new Set(
+        ['input[type=password]', ...(this.config.screenshot_masks ?? [])]
+          .filter((css) => typeof css === 'string')
+          .map((css) => css.trim())
+          .filter(Boolean),
+      ),
+    ];
+    let combinedMask = this.page.locator(selectors[0]);
+    for (const css of selectors.slice(1)) {
+      combinedMask = combinedMask.or(this.page.locator(css));
     }
-    await this.page.screenshot({ path: String(filePath), fullPage: true, mask: masks });
+    await this.page.screenshot({ path: String(filePath), fullPage: true, mask: [combinedMask] });
   }
 
   static async _query(root, locator) {
