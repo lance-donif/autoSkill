@@ -20,7 +20,7 @@ const text = (value) => [{ type: 'text', text: typeof value === 'string' ? value
 const canonical = (value) => JSON.parse(JSON.stringify(value));
 const isObject = (val) => Boolean(val && typeof val === 'object' && !Array.isArray(val));
 const COVERAGE_OPERATION_SET = new Set(COVERAGE_OPERATIONS);
-const BROWSER_PRESERVE_KEYS = new Set(['snapshot']);
+const BROWSER_PRESERVE_KEYS = new Set(['snapshot', 'live_snapshot']);
 
 function hasGateFields(obj) {
   return Boolean(obj && typeof obj === 'object' && (obj.can_stop !== undefined || obj.gate !== undefined));
@@ -40,7 +40,7 @@ function gateSource(value, extraStepStatus = null) {
 
 const MAX_TOOL_TEXT_CHARS = 120_000;
 const PAGE_VIEW_CHARS = 3600;
-const PAGE_CHANGE_CHARS = 2500;
+const PAGE_CHANGE_CHARS = 1600;
 const UNSAVED_REMINDER_STEPS = 12;
 const SECTION_ROLE_RE = /^\s*(?:-\s*)?(?:heading|navigation|region|table)\s+"((?:[^"\\]|\\.)+)"/i;
 const SNAPSHOT_SLICE_HINT = '可用 ["snapshot","--grep","关键词"] 或 ["snapshot","--offset","起点","--limit","数量"] 按需查看';
@@ -164,21 +164,191 @@ function slimDiscoveryControls(value, data, budget) {
   };
 }
 
+const DIAG_MAX_ITEMS = 15;
+const DIAG_MAX_TEXT = 199;
+
+function compactSnapshotValue(snapshot, budget) {
+  if (typeof snapshot !== 'string') return snapshot;
+  if (snapshot.length <= budget) return snapshot;
+  const rows = fitPage(
+    snapshot.split('\n').map((line) => slimSnapshotLine(line, budget > PAGE_VIEW_CHARS ? 48 : 40)),
+    budget,
+  );
+  return rows.join('\n');
+}
+
+function dedupDiagList(items) {
+  if (!Array.isArray(items)) return items;
+  const map = new Map();
+  for (const raw of items) {
+    let key = '';
+    let entry;
+    if (typeof raw === 'string') {
+      const msg = truncateText(raw.trim(), DIAG_MAX_TEXT);
+      key = msg;
+      entry = { message: msg, count: 1 };
+    } else if (isObject(raw)) {
+      const rawMsg = raw.message ?? raw.text ?? raw.error ?? raw.reason ?? raw.url ?? '';
+      const msg = rawMsg ? truncateText(String(rawMsg).trim(), DIAG_MAX_TEXT) : '';
+      const status = raw.status ?? raw.status_code;
+      const type = raw.type ?? raw.level ?? raw.method;
+      const stack = typeof raw.stack === 'string' && raw.stack.trim() ? truncateText(raw.stack.trim(), DIAG_MAX_TEXT) : undefined;
+      key = `${type ?? ''}|${status ?? ''}|${msg}`;
+      entry = {
+        ...(type !== undefined && type !== '' ? { type } : {}),
+        ...(status !== undefined ? { status } : {}),
+        ...(raw.url && raw.url !== rawMsg ? { url: truncateText(String(raw.url), DIAG_MAX_TEXT) } : {}),
+        ...(msg ? { message: msg } : {}),
+        ...(stack ? { stack } : {}),
+        count: 1,
+      };
+    } else {
+      const s = truncateText(String(raw), DIAG_MAX_TEXT);
+      key = s;
+      entry = { message: s, count: 1 };
+    }
+    const existing = map.get(key);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      map.set(key, entry);
+    }
+  }
+  const unique = [...map.values()];
+  if (unique.length <= DIAG_MAX_ITEMS) return unique;
+  return unique.slice(0, DIAG_MAX_ITEMS);
+}
+
+function slimDiagData(data) {
+  const out = {};
+  if (data.distilled_bugs !== undefined) out.distilled_bugs = data.distilled_bugs;
+  const listKeys = [
+    'console_errors',
+    'console',
+    'page_errors',
+    'network_errors',
+    'network',
+    'failed_requests',
+    'errors',
+    'requests',
+    'messages',
+  ];
+  for (const key of listKeys) {
+    if (Array.isArray(data[key])) {
+      out[key] = dedupDiagList(data[key]);
+    }
+  }
+  if (Object.keys(out).length === 0) return data;
+  return out;
+}
+
+function slimRunCasesData(data) {
+  const out = {};
+  if (data.published_count !== undefined) out.published_count = data.published_count;
+  if (data.failed_count !== undefined) out.failed_count = data.failed_count;
+  if (Array.isArray(data.results)) {
+    out.results = data.results.map((item) => {
+      if (!isObject(item)) return item;
+      if (item.ok === false || (item.status && item.status !== 'passed' && item.status !== 'published' && item.status !== 'ok' && item.status !== 'staged')) {
+        const reasonRaw = item.reason ?? item.error ?? item.message;
+        return {
+          ...(item.case_id !== undefined ? { case_id: item.case_id } : {}),
+          ...(item.code !== undefined ? { code: item.code } : {}),
+          ...(reasonRaw !== undefined ? { reason: truncateText(String(reasonRaw), 199) } : {}),
+        };
+      }
+      return {
+        ...(item.case_id !== undefined ? { case_id: item.case_id } : {}),
+        ...(item.status !== undefined ? { status: item.status } : {}),
+        ...(item.published_id !== undefined ? { published_id: item.published_id } : {}),
+      };
+    });
+  }
+  return out;
+}
+
 /** Page views as the model reads them: Strategy B returns normal pages 100% intact; Strategy C compacts oversized snapshots. */
-function slimPageView(source) {
+function slimPageView(source, args = null) {
   if (!source || typeof source !== 'object') return source;
   // Bookkeeping the model cannot act on; the gate notice is derived from the original value, not from this view.
   const { view_chars: _budget, draft_steps: _steps, gate: _gate, can_stop: _stop, ...value } = source;
+  const budget = viewChars(source);
+  const cmd = Array.isArray(args?.args) ? args.args[0] : null;
+
+  // steps failure branch (top-level fields + live_snapshot)
+  if (value.ok === false && (value.failed_step_index !== undefined || value.live_snapshot !== undefined)) {
+    const failedOut = {
+      ok: false,
+      ...(value.code !== undefined ? { code: value.code } : {}),
+      ...(value.error !== undefined ? { error: value.error } : {}),
+      ...(value.failed_step_index !== undefined ? { failed_step_index: value.failed_step_index } : {}),
+      ...(value.failed_step !== undefined ? { failed_step: value.failed_step } : {}),
+      ...(value.completed_steps !== undefined ? { completed_steps: value.completed_steps } : {}),
+    };
+    if (value.live_snapshot !== undefined) {
+      if (typeof value.live_snapshot === 'string') {
+        failedOut.live_snapshot = compactSnapshotValue(value.live_snapshot, budget);
+      } else if (isObject(value.live_snapshot)) {
+        failedOut.live_snapshot = slimPageView({ data: value.live_snapshot, view_chars: budget }).data;
+      } else {
+        failedOut.live_snapshot = value.live_snapshot;
+      }
+    }
+    return failedOut;
+  }
+
   const data = value.data;
   if (!data || typeof data !== 'object') return value;
-  const budget = viewChars(source);
+
+  // steps success branch
+  if (value.ok === true && (cmd === 'steps' || (data.completed_steps !== undefined && Object.hasOwn(data, 'last_step')))) {
+    const slimLast = isObject(data.last_step)
+      ? slimPageView({ data: data.last_step, view_chars: budget }).data
+      : data.last_step;
+    return {
+      ok: true,
+      data: {
+        completed_steps: data.completed_steps,
+        ...(Object.hasOwn(data, 'last_step') ? { last_step: slimLast } : {}),
+      },
+    };
+  }
+
+  // assert success branch
+  if (value.ok === true && cmd === 'assert') {
+    const actualRaw = data.actual ?? data.actual_text;
+    const noteRaw = data.note ?? data.message;
+    return {
+      ok: true,
+      ...(data.passed !== undefined ? { passed: data.passed } : {}),
+      ...(actualRaw !== undefined ? { actual: truncateText(String(actualRaw), 199) } : {}),
+      ...(noteRaw !== undefined ? { note: truncateText(String(noteRaw), 199) } : {}),
+    };
+  }
+
+  // run-cases branch
+  if (cmd === 'run-cases' || (Array.isArray(data.results) && (data.published_count !== undefined || data.failed_count !== undefined))) {
+    return {
+      ...(value.ok !== undefined ? { ok: value.ok } : {}),
+      data: slimRunCasesData(data),
+    };
+  }
+
+  // diag branch
+  if (cmd === 'diag' || data.distilled_bugs !== undefined) {
+    return {
+      ...(value.ok !== undefined ? { ok: value.ok } : {}),
+      data: slimDiagData(data),
+    };
+  }
+
   if (typeof data.snapshot === 'string') {
     const { removedRefs: _removed, removed_refs: _removedAlt, snapshot, ...rest } = data;
     if (snapshot.length <= budget) {
       return { ...value, data: { ...rest, snapshot } };
     }
     const rows = fitPage(
-      snapshot.split('\n').map((line) => slimSnapshotLine(line, budget > PAGE_VIEW_CHARS ? 80 : 40)),
+      snapshot.split('\n').map((line) => slimSnapshotLine(line, budget > PAGE_VIEW_CHARS ? 48 : 40)),
       budget,
     );
     return { ...value, data: { ...rest, snapshot: rows.join('\n') } };
@@ -660,6 +830,20 @@ function formatStepStatusBar(value, extraStepStatus = null, brief = false) {
   const staged = Number(sum.staged_cases ?? 0);
   const writes = Number(sum.unverified_writes ?? value.draft_steps ?? 0);
   if (design === 0 && brief) return briefProgress(st, staged, published, writes);
+  const hasError = value.ok === false || value.request_state === 'failed' || Boolean(value.error);
+  if (
+    brief
+    && design > 0
+    && !hasError
+    && !st?.required_next
+    && !st?.assert_failed
+    && sum?.can_stop !== false
+    && value.can_stop !== false
+  ) {
+    const browserOpen = st?.browser_open === false ? ' | 浏览器已关闭' : '';
+    const writePart = writes > 0 ? ` | 未保存:${writes}步` : '';
+    return `\n[进度] 计划:${design} | 用例库:${published}${writePart}${browserOpen}`;
+  }
   const browserOpen = st?.browser_open !== undefined ? (st.browser_open ? '开启' : '已关闭') : '就绪';
   const nextReq = nextActionHint(st, sum, design, published, executed, writes, staged);
   const progressCol = design > 0 ? `Excel计划:${design}条` : `暂存:${staged}条`;
@@ -810,7 +994,7 @@ function renderWithGate(value, extraStepStatus = null, budgetOrLimit = MAX_TOOL_
     ? Math.max(resolveRawJsonLimit(isCoverage, budgetOrLimit, args, value), 4500)
     : resolveRawJsonLimit(isCoverage, budgetOrLimit, args, value);
   const jsonBudget = Math.max(256, Math.min(rawLimit, MAX_TOOL_TEXT_CHARS - trailer.length));
-  const projected = isCoverage ? slimCoverageResult(value, budgetOrLimit, args) : slimPageView(value);
+  const projected = isCoverage ? slimCoverageResult(value, budgetOrLimit, args) : slimPageView(value, args);
   const base = typeof projected === 'string'
     ? truncateText(projected, jsonBudget)
     : fitJsonObject(
@@ -1145,13 +1329,13 @@ export function toolDefinitions(service, ctx) {
     presentResult: (args, result) => presentation(args, result),
   }, {
     name: 'autoskill_browser',
-    description: 'DSH 原生纯文本看页、登录与操作录制（首步 ["open","<目标或登录URL>"] 自动建/绑项目，紧接 ["snapshot"] 看整页文字和可点元素的 @eN）：click/fill 等动作的返回里 changes 是页面刚发生的变化（+ 新出现、- 消失，新行里的 @eN 可直接用），messages 是页面弹出的提示，changes 为“页面没有变化”说明这一步没生效；返回里有 dialog 说明浏览器确认框挡住了页面，先 ["dialog","accept"]（确定）或 ["dialog","dismiss"]（取消）再继续；点击/悬停优先 @eN，若 snapshot 中无 @eN 编号（如 StaticText "项目开发"、el-menu/ant-menu/自定义 div 菜单或标签）直接传 ["click","text=项目开发"] 或 ["click","css=选择器"] 一步真鼠标点击并录制（严禁用 eval 手写 .click() 或退回 CLI）；支持 ["steps"]（stdin 传二维步骤数组连续录制与断言）与 ["run-cases"]（stdin 传用例数组批量真实录制、实时断言并并发冷启回放入库）；操作乱了想重做当前这条用例用 ["restart"]；启用 Jev 时连续点菜单/标签进页面可用 ["auto","进入商品列表"] 一次走完（照常录制，返回 auto.status 与 handoff，need_input/blocked/done 时交回你继续）；AI 每轮发送前 ["wait","ai","arm","回复CSS","本轮完成CSS"]，发送后 ["wait","ai","3600"] 再 ["assert","reply_contains","预期"]；支持 discover/hover/fill/press/wait/close、断言 ["assert","contains","@e8","预期"]、验证码 ["captcha","auto","@e14"]（输入框编号，非图片）、跨源 ["auth-transfer","<URL>"]。',
+    description: '【≥2步已知目标连续动作默认首选 ["steps"] 批处理】：autoskill_browser({args:["steps"],stdin:\'[["fill","@e1","值"],["click","@e2"],["assert","contains","@e3","预期"]]\'})；多条冻结用例优先 ["run-cases"]。DSH 原生纯文本看页、登录与操作录制（首步 ["open","<目标或登录URL>"] 自动建/绑项目，紧接 ["snapshot"] 看整页文字和可点元素的 @eN）：click/fill 等动作的返回里 changes 是页面刚发生的变化（+ 新出现、- 消失，新行里的 @eN 可直接用），messages 是页面弹出的提示，changes 为“页面没有变化”说明这一步没生效；返回里有 dialog 说明浏览器确认框挡住了页面，先 ["dialog","accept"]（确定）或 ["dialog","dismiss"]（取消）再继续；点击/悬停优先 @eN，若 snapshot 中无 @eN 编号（如 StaticText "项目开发"、el-menu/ant-menu/自定义 div 菜单或标签）直接传 ["click","text=项目开发"] 或 ["click","css=选择器"] 一步真鼠标点击并录制（严禁用 eval 手写 .click() 或退回 CLI）；支持 ["steps"]（stdin 传二维步骤数组连续录制与断言）与 ["run-cases"]（stdin 传用例数组批量真实录制、实时断言并并发冷启回放入库）；操作乱了想重做当前这条用例用 ["restart"]；启用 Jev 时连续点菜单/标签进页面可用 ["auto","进入商品列表"] 一次走完（照常录制，返回 auto.status 与 handoff，need_input/blocked/done 时交回你继续）；AI 每轮发送前 ["wait","ai","arm","回复CSS","本轮完成CSS"]，发送后 ["wait","ai","3600"] 再 ["assert","reply_contains","预期"]；支持 discover/hover/fill/press/wait/close、断言 ["assert","contains","@e8","预期"]、验证码 ["captcha","auto","@e14"]（输入框编号，非图片）、跨源 ["auth-transfer","<URL>"]。',
     parameters: {
       type: 'object',
       properties: {
         session: { type: 'string', description: '一般省略（复用当前会话浏览器）；不要传宿主会话 ID。' },
-        args: { type: 'array', items: { type: 'string' }, description: '命令数组：如 ["open","<URL>"]、["snapshot"]（整页；超长页支持 "--grep","关键词" 或 "--offset","起点","--limit","数量" 或 "-s","<CSS 选择器>"）、["discover"]、["steps"]、["run-cases"]；无 @eN 的菜单或文字直接 ["click","text=目标文字"] 或用 discover 的 click_target（禁 eval .click()、禁 evaluate 与截图）。' },
-        stdin: { type: 'string', description: 'steps / run-cases 的 JSON 载荷，或 eval --stdin 的完整 JS 表达式。' },
+        args: { type: 'array', items: { type: 'string' }, description: '命令数组：≥2步已知目标连续动作默认首选 ["steps"]（示例：autoskill_browser({args:["steps"],stdin:\'[["fill","@e1","值"],["click","@e2"],["assert","contains","@e3","预期"]]\'})）；多条冻结用例优先 ["run-cases"]；单步如 ["open","<URL>"]、["snapshot"]（超长页支持 "--grep","关键词" 或 "--offset","起点","--limit","数量" 或 "-s","<CSS 选择器>"）、["discover"]；无 @eN 的菜单或文字直接 ["click","text=目标文字"] 或用 discover 的 click_target（禁 eval .click()、禁 evaluate 与截图）。' },
+        stdin: { type: 'string', description: '默认首选 ["steps"] 的二维步骤 JSON（如 [["fill","@e1","值"],["click","@e2"],["assert","contains","@e3","预期"]]）、多条冻结用例 ["run-cases"] 的 JSON 载荷，或 eval --stdin 的完整 JS 表达式。' },
         headed: { type: 'boolean', description: '首次启动显隐，日常省略。' },
         timeout: { type: 'number' },
         insecure_tls: { type: 'boolean', description: '忽略证书校验，同会话保持。' },

@@ -49,8 +49,8 @@ description: 网页与接口测试、多环境免重录无模型回归。复用�
 ### 4. 执行
 
 - 每例 `["open","<网址>","--plan","TC-001"]` 绑号，乱用 `["restart"]`。按新增（`{{random}}`/`{{random_head:N}}`/`{{RAND}}`/`{{VAR}}`）→查询→编辑→状态→异常/取消删除→确认删除，刷新核落库。
-- 串跑 `autoskill_browser({args:["steps"],stdin:'[["open","<网址>","--plan","TC-001"],["fill","@e1","值"],["click","@e2"],["assert","contains","@e3","预期"]]'})`。
-- 整批 `autoskill_browser({args:["run-cases"],stdin:'[{"case_id":"TC-001","start_url":"<网址>","no_login":true,"browser_steps":[...],"case_steps":["1. 查前态","2. 提交","3. 验后态"],"expected":["3. 成功"]}]'})`。
+- 默认首选（≥2 步已知动作）：`autoskill_browser({args:["steps"],stdin:'[["open","<网址>","--plan","TC-001"],["fill","@e1","值"],["click","@e2"],["assert","contains","@e3","预期"]]'})`。
+- 多条冻结用例优先：`autoskill_browser({args:["run-cases"],stdin:'[{"case_id":"TC-001","start_url":"<网址>","no_login":true,"browser_steps":[...],"case_steps":["1. 查前态","2. 提交","3. 验后态"],"expected":["3. 成功"]}]'})`。
 - 整句 `["assert","contains","text=预期","预期"]`，局部 `["assert","contains","@eN","预期"]`，值 `["assert","value","@eN","abc"]`，跳转 `["assert","url_contains","/done"]`。
 - 对话每轮先 `["wait","ai","arm",".assistant",".done"]`，发后 `["wait","ai","3600"]` 再 `["assert","reply_contains","预期"]`。
 - 步骤写控件名，禁 `css=`、`xpath=`，禁传 `actions/assertions`：

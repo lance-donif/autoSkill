@@ -44,7 +44,7 @@ export const COLLECT_TESTIDS_JS = `JSON.stringify((() => {
     try {
       const u = new URL(raw, location.href);
       if (u.origin === origin && /^https?:$/i.test(u.protocol)) {
-        const hashRoute = /^#!?\/[^#\s]*$/.test(u.hash || '') ? u.hash : '';
+        const hashRoute = /^#!?\\/[^#\\s]*$/.test(u.hash || '') ? u.hash : '';
         const full = u.origin + u.pathname + u.search + hashRoute;
         if (!seenLinks.has(full)) {
           seenLinks.add(full);

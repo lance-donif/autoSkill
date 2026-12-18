@@ -1144,16 +1144,18 @@ export class Session {
       await this._driverAbortPromise;
       this._driverAbortPromise = null;
     }
+    let drvWasPooled = false;
     if (this.driver) {
       const drv = this.driver;
+      drvWasPooled = Boolean(drv.isPooledBrowser);
       this.driver = null;
       if (this.run.headed && !this._cancelled) await sleepMs(1500);
       await closeDriverBounded(drv);
     }
-    if (this._browserProc) {
+    if (this._browserProc && !drvWasPooled) {
       await waitBrowserProcessExit(this._browserProc);
-      this._browserProc = null;
     }
+    this._browserProc = null;
     if (this._abortedDriver) await sleepMs(60);
     releaseBrowserProfileTempDir(this.run.id);
     for (let i = 0; i < 8 && existsSync(this.tempProfileDir); i += 1) {
@@ -1176,7 +1178,8 @@ export class Session {
           return null;
         }
         launched.cancel_requested = () => this.cancelRequested();
-        this._browserProc = typeof launched.browser?.process === 'function' ? launched.browser.process() : null;
+        const isPooled = Boolean(launched.isPooledBrowser);
+        this._browserProc = !isPooled && typeof launched.browser?.process === 'function' ? launched.browser.process() : null;
         this.driver = launched;
       } catch (error) {
         this.driverError = formatDriverLaunchError(error);

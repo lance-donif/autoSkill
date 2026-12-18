@@ -77,6 +77,96 @@ export class ElementLookupError extends StepError {
   }
 }
 
+const CDP_IDLE_CLOSE_MS = 15_000;
+const _cdpBrowserCache = new Map();
+let _cdpExitHookInstalled = false;
+
+function evictCdpEntry(endpoint, entry, { closeBrowser = false } = {}) {
+  if (_cdpBrowserCache.get(endpoint) === entry) _cdpBrowserCache.delete(endpoint);
+  if (entry?.idleTimer) {
+    clearTimeout(entry.idleTimer);
+    entry.idleTimer = null;
+  }
+  if (closeBrowser && entry?.browser) {
+    const browser = entry.browser;
+    entry.browser = null;
+    try { Promise.resolve(browser.close()).catch(() => { /* Ignore disconnect errors. */ }); } catch { /* Ignore disconnect errors. */ }
+  }
+}
+
+export async function closeAllCachedCdpBrowsers() {
+  const entries = [..._cdpBrowserCache.entries()];
+  _cdpBrowserCache.clear();
+  await Promise.all(entries.map(async ([, entry]) => {
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = null;
+    }
+    try {
+      const browser = entry.browser ?? await entry.promise.catch(() => null);
+      entry.browser = null;
+      if (browser) await browser.close();
+    } catch { /* Ignore disconnect errors. */ }
+  }));
+}
+
+function ensureCdpExitHook() {
+  if (_cdpExitHookInstalled) return;
+  _cdpExitHookInstalled = true;
+  const cleanup = () => {
+    for (const [endpoint, entry] of [..._cdpBrowserCache.entries()]) {
+      evictCdpEntry(endpoint, entry, { closeBrowser: true });
+    }
+  };
+  process.once('exit', cleanup);
+  process.once('beforeExit', cleanup);
+}
+
+function acquireCdpEntry(endpoint) {
+  ensureCdpExitHook();
+  const cached = _cdpBrowserCache.get(endpoint);
+  if (cached && (!cached.browser || typeof cached.browser.isConnected !== 'function' || cached.browser.isConnected())) {
+    if (cached.idleTimer) {
+      clearTimeout(cached.idleTimer);
+      cached.idleTimer = null;
+    }
+    cached.refs += 1;
+    return cached;
+  }
+  if (cached) evictCdpEntry(endpoint, cached, { closeBrowser: false });
+  const entry = { promise: null, browser: null, refs: 1, idleTimer: null };
+  entry.promise = chromium.connectOverCDP(endpoint).then((browser) => {
+    if (entry.refs === 0 && _cdpBrowserCache.get(endpoint) !== entry) {
+      try { Promise.resolve(browser.close()).catch(() => { /* Ignore disconnect errors. */ }); } catch { /* Ignore disconnect errors. */ }
+      return browser;
+    }
+    entry.browser = browser;
+    if (typeof browser.once === 'function') {
+      browser.once('disconnected', () => evictCdpEntry(endpoint, entry, { closeBrowser: false }));
+    }
+    if (typeof browser.isConnected === 'function' && !browser.isConnected()) {
+      evictCdpEntry(endpoint, entry, { closeBrowser: false });
+    }
+    return browser;
+  }).catch((error) => {
+    evictCdpEntry(endpoint, entry, { closeBrowser: false });
+    throw error;
+  });
+  _cdpBrowserCache.set(endpoint, entry);
+  return entry;
+}
+
+function releaseCdpEntry(endpoint, entry) {
+  if (!endpoint || !entry) return;
+  entry.refs = Math.max(0, entry.refs - 1);
+  if (entry.refs === 0 && _cdpBrowserCache.get(endpoint) === entry && !entry.idleTimer) {
+    entry.idleTimer = setTimeout(() => {
+      if (entry.refs === 0) evictCdpEntry(endpoint, entry, { closeBrowser: true });
+    }, CDP_IDLE_CLOSE_MS);
+    entry.idleTimer.unref?.();
+  }
+}
+
 export class AttachedPage {
   constructor(session, rec, { agentMod = agent, useAsync = false } = {}) {
     this.session = session;
@@ -85,12 +175,18 @@ export class AttachedPage {
     this.useAsync = Boolean(useAsync);
     this.browser = null;
     this.page = null;
+    this._endpoint = null;
+    this._cacheEntry = null;
   }
 
   static async open(session, rec, callback, options = {}) {
     const attached = new AttachedPage(session, rec, options);
     await attached.connect();
     try { return await callback(attached); } finally { await attached.close(); }
+  }
+
+  static closeAll() {
+    return closeAllCachedCdpBrowsers();
   }
 
   _callAgent(args) {
@@ -102,8 +198,17 @@ export class AttachedPage {
   async connect() {
     const endpoint = (await this._callAgent(['get', 'cdp-url']))?.cdpUrl;
     if (!endpoint) throw new StepError(LOCATOR, '当前录制浏览器没有提供连接地址，未连接其他浏览器');
-    this.browser = await chromium.connectOverCDP(endpoint);
+    this._endpoint = endpoint;
+    this._cacheEntry = acquireCdpEntry(endpoint);
     try {
+      this.browser = await this._cacheEntry.promise;
+      if (typeof this.browser.isConnected === 'function' && !this.browser.isConnected()) {
+        const stale = this._cacheEntry;
+        releaseCdpEntry(endpoint, stale);
+        evictCdpEntry(endpoint, stale, { closeBrowser: false });
+        this._cacheEntry = acquireCdpEntry(endpoint);
+        this.browser = await this._cacheEntry.promise;
+      }
       const tabs = (await this._callAgent(['tab', 'list']))?.tabs ?? [];
       const native = this.rec.active_tab || tabs.find((tab) => tab.active)?.tabId || null;
       const matchTab = tabs.find((tab) => tab.tabId === native);
@@ -128,10 +233,14 @@ export class AttachedPage {
   }
 
   async close() {
-    if (this.browser) {
-      // Closing a CDP-connected browser in Playwright closes the connection, not the owned browser process.
-      try { await this.browser.close(); } catch { /* Ignore disconnect errors. */ }
-      this.browser = null;
+    const endpoint = this._endpoint;
+    const entry = this._cacheEntry;
+    this._endpoint = null;
+    this._cacheEntry = null;
+    this.browser = null;
+    this.page = null;
+    if (endpoint && entry) {
+      releaseCdpEntry(endpoint, entry);
     }
   }
 

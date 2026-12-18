@@ -29,7 +29,7 @@ autoskill --session qa1 record stop --title 验证支付状态 --wait
 ```
 
 读[三级设计](test-cases/SKILL.md)，增量 `plan append <项目> --file -`，关联 `plan link`/`plan mark`/`plan sync`。
-提交 `case submit <项目> --file - --plan <号> --wait`（`--update`/`--update-expected`）；快捷 `qa start`/`qa find`/`qa probe`/`qa act`/`qa batch`/`qa verify`/`qa finish`；重登 `login <项目> --force`。
+提交 `case submit <项目> --file - --plan <号> --wait`（`--update`/`--update-expected`）；快捷 `qa start`/`qa find`/`qa probe`/`qa act`/`qa batch`（多步连续 CLI 操作优先用 `qa batch`）/`qa verify`/`qa finish`；重登 `login <项目> --force`。
 
 ## 回放与运维
 

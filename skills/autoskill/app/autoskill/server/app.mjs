@@ -2590,13 +2590,17 @@ function pendingDialogText(pending) {
 }
 
 /** What the action just did to the page: changed lines with usable refs, a new URL, and any toast shown meanwhile. */
-async function observePageChange(browserSession, op, draftMeta, dialogOpened = false) {
+async function observePageChange(browserSession, op, draftMeta, dialogOpened = false, opts = null) {
+  const skipObserveChange = Boolean(opts?.skipObserveChange);
   const known = pageViews.get(browserSession);
   let notices = [];
   if (dialogOpened) {
     const settled = await settleNativeDialogs(browserSession);
     if (settled.pending) return { dialog: pendingDialogText(settled.pending), ...(settled.notices.length ? { messages: settled.notices } : {}) };
     notices = settled.notices;
+  }
+  if (skipObserveChange) {
+    return notices.length ? { messages: notices } : {};
   }
   await pause(400);
   let view = await readPageText(browserSession, draftMeta);
@@ -3417,9 +3421,9 @@ function withBatchBrowserQueue(browserSession, fn) {
   });
 }
 
-async function runSubBrowserRaw(subBody, request) {
+async function runSubBrowserRaw(subBody, request, internalOpts = null) {
   try {
-    const res = await executeBrowserRaw(subBody, request);
+    const res = await executeBrowserRaw(subBody, request, internalOpts);
     if (res instanceof Response) {
       let parsed = {};
       try {
@@ -3457,7 +3461,8 @@ async function runSubBrowserRaw(subBody, request) {
   }
 }
 
-async function executeBrowserRaw(body, request) {
+async function executeBrowserRaw(body, request, internalOpts = null) {
+  const skipObserveChange = Boolean(internalOpts?.skipObserveChange);
   const [requestArgs, browserSession, stdinText, headed, insecureTls, rawProjectId, timeout] = parseBrowserRawRequest(body, request);
   let args = requestArgs;
   const hostSessionId = decodeIdentityHeader(request, 'x-autoskill-host-session') || '';
@@ -3488,6 +3493,9 @@ async function executeBrowserRaw(body, request) {
     } catch (err) {
       throw new Error(`steps JSON 解析失败: ${err?.message || err}`);
     }
+    const isObjectForm = !Array.isArray(parsedSteps) && isRecord(parsedSteps);
+    const continueOnError = Boolean(isObjectForm && parsedSteps.continue_on_error);
+    const includeStepResults = Boolean(isObjectForm && parsedSteps.include_step_results);
     const rawCmdList = Array.isArray(parsedSteps)
       ? parsedSteps
       : (Array.isArray(parsedSteps?.steps) ? parsedSteps.steps : null);
@@ -3504,30 +3512,73 @@ async function executeBrowserRaw(body, request) {
       }
       return entry.map((v) => String(v));
     });
+    const getEmbeddedSnapshot = (out) => (
+      out?.data?.snapshot
+      ?? out?.raw?.snapshot
+      ?? out?.raw?.data?.snapshot
+      ?? out?.raw?.live_snapshot
+      ?? out?.details?.snapshot
+      ?? null
+    );
+    const isBrowserDisconnected = (out) => {
+      const code = String(out?.code || '').toLowerCase();
+      const msg = String(out?.error || '').toLowerCase();
+      if (['browser_disconnected', 'session_closed', 'target_closed', 'browser_closed', 'not_running'].includes(code)) {
+        return true;
+      }
+      return /target (page, context or browser )?has been closed|browser (has been )?closed|browser.*disconnected|connection closed|session.*closed|no browser|浏览器.*(?:关闭|断开|未启动)/i.test(msg);
+    };
     return await withBatchBrowserQueue(browserSession, async () => {
       let lastData = null;
+      let completedCount = 0;
+      const stepResults = includeStepResults ? [] : null;
       for (let idx = 0; idx < cmds.length; idx += 1) {
         const cmd = cmds[idx];
-        const stepOut = await runSubBrowserRaw({ ...body, args: cmd, stdin: undefined }, request);
+        const isLastStep = idx === cmds.length - 1;
+        const stepOut = await runSubBrowserRaw(
+          { ...body, args: cmd, stdin: undefined },
+          request,
+          isLastStep ? null : { skipObserveChange: true },
+        );
+        if (stepResults) {
+          stepResults.push(stepOut.ok
+            ? { index: idx, cmd: cmd[0], ok: true }
+            : { index: idx, cmd: cmd[0], ok: false, code: stepOut.code || 'step_failed', error: stepOut.error });
+        }
         if (!stepOut.ok) {
-          const snapOut = await runSubBrowserRaw({ ...body, args: ['snapshot'], stdin: undefined }, request);
+          if (continueOnError) {
+            lastData = stepOut.data ?? lastData;
+            continue;
+          }
+          const embeddedSnapshot = getEmbeddedSnapshot(stepOut);
+          let liveSnapshot = embeddedSnapshot;
+          if (!embeddedSnapshot && !isBrowserDisconnected(stepOut)) {
+            const snapOut = await runSubBrowserRaw({ ...body, args: ['snapshot'], stdin: undefined }, request);
+            liveSnapshot = snapOut.ok ? (snapOut.data?.snapshot ?? snapOut.data ?? null) : null;
+          }
           return new JSONResponse({
             ok: false,
             code: stepOut.code || 'step_failed',
             error: `第 ${idx + 1} 步失败 (${JSON.stringify(cmd)}): ${stepOut.error}`,
             failed_step_index: idx,
             failed_step: cmd,
-            completed_steps: idx,
-            live_snapshot: snapOut.ok ? (snapOut.data?.snapshot ?? snapOut.data ?? null) : null,
+            completed_steps: completedCount,
+            live_snapshot: liveSnapshot,
+            ...(stepResults ? { results: stepResults } : {}),
           }, { status_code: 400 });
         }
+        completedCount += 1;
         lastData = stepOut.data;
       }
       const updatedDraft = browserDraft.readDraft(browserSession);
       const gateInfo = browserDraft.gateOfDraft(updatedDraft);
       return {
         ok: true,
-        data: { completed_steps: cmds.length, last_step: lastData },
+        data: {
+          completed_steps: completedCount,
+          last_step: lastData,
+          ...(stepResults ? { results: stepResults } : {}),
+        },
         draft_steps: updatedDraft.steps.length,
         gate: gateInfo.gate,
         can_stop: gateInfo.can_stop,
@@ -3929,25 +3980,8 @@ async function executeBrowserRaw(body, request) {
     if (args[0] === 'diag') {
       try {
         touchBrowserIdleTimer(browserSession);
-        let recent = 20;
-        for (let i = 1; i < args.length; i += 1) {
-          const tok = String(args[i]);
-          if (tok === '--recent' && i + 1 < args.length) recent = Number.parseInt(String(args[++i]), 10) || 20;
-          else if (tok.startsWith('--recent=')) recent = Number.parseInt(tok.slice(9), 10) || 20;
-          else if (/^\d+$/.test(tok)) recent = Number.parseInt(tok, 10) || 20;
-        }
-        const diag = await agent.callAsync(browserSession, ['diag', String(recent)], { ...(launch ? { launch } : {}), timeout: Math.min(timeout, 15) });
-        return { ok: true, data: { diag } };
-      } catch (err) {
-        if (err instanceof agent.AgentError) return browserErrorResponse(err, { projectId: projectId || '', target: 'discover' });
-        throw err;
-      }
-    }
-    if (args[0] === 'diag') {
-      try {
-        touchBrowserIdleTimer(browserSession);
         const recent = parseDiagRecentArg(args);
-        const diagResult = await agent.callAsync(browserSession, ['diag', String(recent)], { timeout });
+        const diagResult = await agent.callAsync(browserSession, ['diag', String(recent)], { ...(launch ? { launch } : {}), timeout });
         const curDraft = browserDraft.readDraft(browserSession);
         const pid = projectId || curDraft.project_id || '';
         const distilledCount = autoDistillDiagFindings(pid, diagResult, curDraft);
@@ -4546,7 +4580,7 @@ async function executeBrowserRaw(body, request) {
       result = {
         ...shown,
         ...(typeof filled === 'string' && filled !== args[2] && /\{\{\w+\}\}/.test(args[2] ?? '') ? { value: filled } : {}),
-        ...await observePageChange(browserSession, args[0], draftMeta, dialogOpened === true),
+        ...await observePageChange(browserSession, args[0], draftMeta, dialogOpened === true, { skipObserveChange }),
         ...(startsInLayer ? { note: `本条从弹窗「${startsInLayer.title}」已打开的状态开始；回放会从页面网址重新进入、没有这个弹窗。先 ["restart"] 再从头做本条。` } : {}),
       };
       const seenUrl = pageViews.get(viewKey)?.url ?? '';

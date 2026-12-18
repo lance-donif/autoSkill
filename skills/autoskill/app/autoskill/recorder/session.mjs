@@ -146,7 +146,7 @@ export function relative(url, baseUrl) {
   return url;
 }
 
-async function observeTabs(rec, settle = 0) {
+async function observeTabs(rec, settle = 0, { useAsync = true } = {}) {
   const deadline = performance.now() + settle * 1000;
   let tabs;
   let live;
@@ -155,7 +155,7 @@ async function observeTabs(rec, settle = 0) {
   let closed;
   let oldActive;
   while (true) {
-    tabs = agent.call(sessionName(), ['tab', 'list'])?.tabs ?? [];
+    tabs = (await callBrowser(sessionName(), ['tab', 'list'], {}, { useAsync }))?.tabs ?? [];
     if (!tabs.length) throw new RecordError('所有标签页都已关闭；请取消录制后重新开始');
     live = tabs.map((tab) => tab.tabId);
     active = tabs.find((tab) => tab.active)?.tabId ?? live[0];
@@ -446,10 +446,20 @@ function snapshotTreeText(data) {
   return '';
 }
 
-export function snapshot(rec, options = true, { silent = false } = {}) {
+function finishSnapshot(rec, data, parsed, silent) {
+  if (parsed.partial && !data.partial && typeof data.snapshot === 'string') {
+    Object.assign(data, filterSnapshotLines(data.snapshot, parsed));
+  }
+  mergeDeltaRefs(rec, data, parsed);
+  browserDraft.syncExposedRefs(rec, data, parsed, { silent, url: data.origin || activeTabUrl(rec) || '' });
+  _lastSnapshotMeta.set(rec, extractSnapshotSliceMeta(data));
+}
+
+export function snapshot(rec, options = true, { silent = false, useAsync = true } = {}) {
   const parsed = parseSnapshotArgs(options);
+  const sess = sessionName();
   if (rec.context?.length) {
-    return AttachedPage.open(sessionName(), rec, async (attached) => {
+    return AttachedPage.open(sess, rec, async (attached) => {
       const [tree, refs, meta] = await attached.snapshot(parsed);
       const snapPayload = { refs, snapshot: tree, ...(meta ?? {}) };
       mergeDeltaRefs(rec, snapPayload, parsed);
@@ -457,26 +467,27 @@ export function snapshot(rec, options = true, { silent = false } = {}) {
       _lastSnapshotMeta.set(rec, extractSnapshotSliceMeta(meta));
       if (rec?.project_id) observedTestIds.recordObservedControls(rec.project_id, activeTabUrl(rec) || '/', rec.refs);
       return tree;
-    });
+    }, { useAsync });
   }
-  try { agent.call(sessionName(), ['eval', '--stdin'], { stdinText: MARK_CLICKABLES_JS, check: false, timeout: 5 }); } catch { /* marking is best-effort */ }
-  const data = agent.call(sessionName(), parsed.argv) ?? {};
-  if (parsed.partial && !data.partial && typeof data.snapshot === 'string') {
-    Object.assign(data, filterSnapshotLines(data.snapshot, parsed));
+  if (useAsync && typeof agent.callAsync === 'function') {
+    return (async () => {
+      try { await callBrowser(sess, ['eval', '--stdin'], { stdinText: MARK_CLICKABLES_JS, check: false, timeout: 5 }, { useAsync: true }); } catch { /* marking is best-effort */ }
+      const data = (await callBrowser(sess, parsed.argv, {}, { useAsync: true })) ?? {};
+      finishSnapshot(rec, data, parsed, silent);
+      await collectObservedTestIdsAsync(rec);
+      return snapshotTreeText(data);
+    })();
   }
-  mergeDeltaRefs(rec, data, parsed);
-  browserDraft.syncExposedRefs(rec, data, parsed, { silent, url: data.origin || activeTabUrl(rec) || '' });
-  _lastSnapshotMeta.set(rec, extractSnapshotSliceMeta(data));
+  try { agent.call(sess, ['eval', '--stdin'], { stdinText: MARK_CLICKABLES_JS, check: false, timeout: 5 }); } catch { /* marking is best-effort */ }
+  const data = agent.call(sess, parsed.argv) ?? {};
+  finishSnapshot(rec, data, parsed, silent);
   collectObservedTestIds(rec);
   return snapshotTreeText(data);
 }
 
-function collectObservedTestIds(rec) {
-  if (!rec?.project_id) return;
-  const pageUrl = activeTabUrl(rec) || '/';
+function finishObservedTestIds(rec, pageUrl, raw) {
   let globalNavNames = new Set();
   try {
-    const raw = agent.call(sessionName(), ['eval', '--stdin'], { stdinText: observedTestIds.COLLECT_TESTIDS_JS, check: false, timeout: 2 })?.result;
     const parsed = observedTestIds.parseObservedEvalResult(raw);
     globalNavNames = parsed.globalNavNames;
     if (parsed.testids.length) observedTestIds.recordObservedTestIds(rec.project_id, pageUrl, parsed.testids);
@@ -501,6 +512,26 @@ function collectObservedTestIds(rec) {
       );
     }
   } catch { /* Passive inventory collection must never interrupt snapshot. */ }
+}
+
+function collectObservedTestIds(rec) {
+  if (!rec?.project_id) return;
+  const pageUrl = activeTabUrl(rec) || '/';
+  let raw;
+  try {
+    raw = agent.call(sessionName(), ['eval', '--stdin'], { stdinText: observedTestIds.COLLECT_TESTIDS_JS, check: false, timeout: 2 })?.result;
+  } catch { /* Passive testid collection must never interrupt snapshot. */ }
+  finishObservedTestIds(rec, pageUrl, raw);
+}
+
+async function collectObservedTestIdsAsync(rec) {
+  if (!rec?.project_id) return;
+  const pageUrl = activeTabUrl(rec) || '/';
+  let raw;
+  try {
+    raw = (await callBrowser(sessionName(), ['eval', '--stdin'], { stdinText: observedTestIds.COLLECT_TESTIDS_JS, check: false, timeout: 2 }, { useAsync: true }))?.result;
+  } catch { /* Passive testid collection must never interrupt snapshot. */ }
+  finishObservedTestIds(rec, pageUrl, raw);
 }
 
 async function settledSnapshot(rec) {
