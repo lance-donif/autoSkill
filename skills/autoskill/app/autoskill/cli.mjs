@@ -1,5 +1,4 @@
 // autoSkill CLI: the only interface an agent needs. Every command prints one JSON object.
-import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { dirname, extname, join, resolve } from 'node:path';
@@ -14,7 +13,7 @@ import * as contextService from './context-service.mjs';
 import * as coverage from './coverage.mjs';
 import * as dataStore from './data-store.mjs';
 import * as database from './database.mjs';
-import { isDirectory, isFile, isInside } from './files.mjs';
+import { isDirectory, isFile, isInside, readJsonStrict, sha256File } from './files.mjs';
 import * as knowledgeFiles from './knowledge.mjs';
 import { maintenancePath, namedLockPath } from './locking.mjs';
 import { tryLock } from './native-locks.mjs';
@@ -176,7 +175,7 @@ export function exportPostman(projectId, out = null) {
 export function verify() {
   const manifestFile = join(paths.VENDOR, 'runtime-manifest.json');
   if (!isFile(manifestFile)) throw new Error('没有找到随包运行时清单；verify 只适用于完整离线包');
-  const manifest = JSON.parse(readFileSync(manifestFile, 'utf8')).files || {};
+  const manifest = readJsonStrict(manifestFile).files || {};
   const missing = [];
   const changed = [];
   const vendorRoot = resolve(paths.VENDOR);
@@ -184,7 +183,7 @@ export function verify() {
     const file = resolve(vendorRoot, name);
     if (!isInside(vendorRoot, file) || !isFile(file)) {
       missing.push(name);
-    } else if (createHash('sha256').update(readFileSync(file)).digest('hex') !== expected) {
+    } else if (sha256File(file) !== expected) {
       changed.push(name);
     }
   }

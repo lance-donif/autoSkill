@@ -1,6 +1,8 @@
 // Check local ES module closure, package versions, pins, CI references, and zero Python files.
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
+import { walkFiles as walkDirFiles } from '../lib/fs-utils.mjs';
+import { isInside } from '../lib/path-utils.mjs';
 import { syncGithubCi, WORKFLOW_REL_PATH } from '../sync-github-ci.mjs';
 
 const IMPORT_RE = /(?:\bfrom\s*|\bimport\s*\(?\s*)['"](\.{1,2}\/[^'"]+)['"]/g;
@@ -21,28 +23,11 @@ function lineOf(text, offset) {
 }
 
 function walkFiles(dir, filterFn) {
-  const results = [];
-  if (!existsSync(dir)) return results;
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (SKIP_DIRS.has(entry.name) || entry.isSymbolicLink()) continue;
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      results.push(...walkFiles(full, filterFn));
-    } else if (entry.isFile() && filterFn(full)) {
-      results.push(full);
-    }
-  }
-  return results.sort();
-}
-
-function safeInside(root, target) {
-  const base = resolve(root);
-  const full = resolve(target);
-  return full === base || full.startsWith(base + (process.platform === 'win32' ? '\\' : '/')) || full.startsWith(base + '/');
+  return walkDirFiles(dir, { skipDirs: SKIP_DIRS, filter: filterFn });
 }
 
 function checkImportBoundary(rel, source, match, target, boundary, findings) {
-  if (!boundary || safeInside(boundary.dir, target)) return;
+  if (!boundary || isInside(boundary.dir, target)) return;
   findings.push(finding(rel, lineOf(source, match.index), `${boundary.message}：${match[1]}`));
 }
 
@@ -52,7 +37,7 @@ function checkFileImports(root, file, boundary, findings) {
   for (const match of source.matchAll(IMPORT_RE)) {
     const spec = match[1].split('?')[0].split('#')[0];
     const target = resolve(dirname(file), spec);
-    if (!safeInside(root, target) || !existsSync(target) || !statSync(target).isFile()) {
+    if (!isInside(root, target) || !existsSync(target) || !statSync(target).isFile()) {
       findings.push(finding(rel, lineOf(source, match.index), `本地 ES 模块导入目标缺失或越界：${match[1]}`));
       continue;
     }

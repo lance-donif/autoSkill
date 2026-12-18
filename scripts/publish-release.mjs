@@ -1,10 +1,11 @@
 // Publish all three platform archives together, after checking every temporary upload.
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openZip } from '../skills/autoskill/app/autoskill/zip.mjs';
 import { buildIncrementalZip, INCREMENTAL_FILENAME } from './build-incremental-bundle.mjs';
+import { walkFiles } from './lib/fs-utils.mjs';
+import { sha256Bytes } from './lib/hash.mjs';
 import * as legacy from './publish-windows-release.mjs';
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -13,21 +14,6 @@ export const TARGETS = {
   'autoSkill-Linux-x64-Offline.zip': ['linux-x64', 'node/bin/node'],
   'autoSkill-Linux-arm64-Offline.zip': ['linux-arm64', 'node/bin/node'],
 };
-
-function sha256Bytes(buf) {
-  return createHash('sha256').update(buf).digest('hex');
-}
-
-function walkFiles(dir) {
-  const results = [];
-  if (!existsSync(dir)) return results;
-  for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) results.push(...walkFiles(full));
-    else if (entry.isFile()) results.push(full);
-  }
-  return results;
-}
 
 export function verifyUiSource(verified) {
   const source = join(ROOT, 'skills/autoskill/app/ui');

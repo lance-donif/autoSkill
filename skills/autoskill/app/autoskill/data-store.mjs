@@ -1,5 +1,5 @@
 // Initialize, inspect and transfer one complete external data root without replacing program files.
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import {
   copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, rmdirSync, statSync, unlinkSync,
 } from 'node:fs';
@@ -10,7 +10,7 @@ import { databasePath, hasTable, transaction, withConnection } from './database.
 import { resolve as resolveDataRef, UnmappedPathError } from './data-refs.mjs';
 import * as dataRuntime from './data-runtime.mjs';
 import * as dataTransfer from './data-transfer.mjs';
-import { isDirectory, isFile, isInside, isRecord } from './files.mjs';
+import { hexId, isDirectory, isFile, isInside, isRecord } from './files.mjs';
 import { withNamedLock } from './locking.mjs';
 import * as maintenance from './maintenance.mjs';
 import { caseSkill, defaultWorkspace, localPath, SKILL, workspace } from './paths.mjs';
@@ -204,7 +204,7 @@ function copyRuntimeSettings(skill, destination) {
 }
 
 function newMetadata(root, existing = null, { legacy = false } = {}) {
-  const value = { ...(existing || {}), schema_version: 1, data_id: existing?.data_id || randomUUID().replaceAll('-', '') };
+  const value = { ...(existing || {}), schema_version: 1, data_id: existing?.data_id || hexId() };
   if (!value.created_at) value.created_at = stamp();
   if (!value.legacy_roots) value.legacy_roots = [];
   value.locations = [...new Set([...(value.locations ?? []), String(root)])];
@@ -375,7 +375,7 @@ export function exportData(destination = null, rootDir = workspace()) {
   const nowStamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*$/, '').replace('T', '-');
   const dest = destination !== null && destination !== undefined
     ? resolve(String(destination))
-    : join(dirname(root), `${basename(root)}-${nowStamp}-${randomUUID().replaceAll('-', '').slice(0, 8)}.zip`);
+    : join(dirname(root), `${basename(root)}-${nowStamp}-${hexId('', 8)}.zip`);
   if (isInside(root, dest)) {
     throw new DataError('invalid_data', '完整数据包请保存到数据目录之外，避免把导出文件再次收入自身');
   }
@@ -395,7 +395,7 @@ export function exportData(destination = null, rootDir = workspace()) {
       rmSync(tempBase, { recursive: true, force: true });
     }
   });
-  const exportId = randomUUID().replaceAll('-', '');
+  const exportId = hexId();
   const fileCount = Object.keys(inv.files).length;
   const result = {
     status: 'exported',

@@ -1,6 +1,7 @@
 // Check the dashboard's local module and entry-asset graph without running the app.
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
+import { isInside } from '../lib/path-utils.mjs';
 
 const TOKEN = /\/\/[^\n]*|\/\*[\s\S]*?\*\/|(?<string>'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")|(?<word>[\w$]+)|(?<other>\S)/g;
 const ATTR_RE = /([a-zA-Z_:][\w:.-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
@@ -155,12 +156,6 @@ function isRelativeInside(baseDir, candidate) {
   return rel !== '' && !rel.startsWith('..') && !resolve(rel).startsWith(resolve(baseDir) + ':');
 }
 
-function safeInside(baseDir, candidate) {
-  const base = resolve(baseDir);
-  const target = resolve(candidate);
-  return target === base || target.startsWith(base + (process.platform === 'win32' ? '\\' : '/')) || target.startsWith(base + '/');
-}
-
 export function run(root) {
   const resolvedRoot = resolve(root);
   const ui = join(resolvedRoot, 'skills/autoskill/app/ui');
@@ -192,7 +187,7 @@ export function run(root) {
     }
     const isRemote = /^[a-z][a-z0-9+.-]*:/i.test(value) || value.startsWith('//');
     const target = join(ui, parsedUrl.pathname.replace(/^\/+/, ''));
-    if (isRemote || !safeInside(ui, target) || !existsSync(target) || !statSync(target).isFile()) {
+    if (isRemote || !isInside(ui, target) || !existsSync(target) || !statSync(target).isFile()) {
       report(entry, line, `仪表盘入口资源不是可读取的本地文件：${value}`);
     }
   }
@@ -206,7 +201,7 @@ export function run(root) {
       }
       const pathname = value.split('?')[0].split('#')[0];
       const target = resolve(dirname(file), pathname);
-      if (!safeInside(ui, target) || !existsSync(target) || !statSync(target).isFile() || !isRelativeInside(ui, target)) {
+      if (!isInside(ui, target) || !existsSync(target) || !statSync(target).isFile() || !isRelativeInside(ui, target)) {
         report(file, line, `浏览器导入目标不存在或不属于仪表盘：${value}`);
       }
     }

@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readJson, writeJson } from './lib/fs-utils.mjs';
 import { MODEL_TASK_OPERATIONS, READ_RESOURCES } from '../plugin/host-operations.mjs';
 import { bundledSkills } from '../plugin/index.mjs';
 import { api_case } from '../skills/autoskill/app/autoskill/builder.mjs';
@@ -52,7 +53,7 @@ function loadSkillCorpus(root) {
     sizes[rel] = size;
     totalBytes += size;
   }
-  const cliOptions = JSON.parse(readFileSync(join(skillDir, 'app/autoskill/cli-options.json'), 'utf8'));
+  const cliOptions = readJson(join(skillDir, 'app/autoskill/cli-options.json'));
   const validCli = new Set(cliOptions.map((item) => item.name).filter(Boolean));
   const checkKinds = (Array.isArray(cliOptions) ? cliOptions : []).find((rule) => rule?.name === 'check')?.options?.find(([names]) => Array.isArray(names) && names.includes('kind'))?.[1]?.choices ?? [];
   return { skillDir, docs, sizes, totalBytes, validCli, checkKinds };
@@ -537,10 +538,10 @@ function formatHumanReport(report, climb) {
 export async function main(argv = process.argv.slice(2)) {
   const report = await evaluateSkillChecks();
   const saveFile = readArgOption(argv, '--save-baseline');
-  if (saveFile) writeFileSync(resolve(saveFile), `${JSON.stringify(report, null, 2)}\n`, 'utf8');
+  if (saveFile) writeJson(resolve(saveFile), report);
   const compareFile = readArgOption(argv, '--compare');
   const climb = compareFile
-    ? compareHillClimb(JSON.parse(readFileSync(resolve(compareFile), 'utf8')), report)
+    ? compareHillClimb(readJson(resolve(compareFile)), report)
     : null;
   if (argv.includes('--json')) {
     process.stdout.write(`${JSON.stringify(climb ? { ...report, hill_climb: climb } : report)}\n`);

@@ -1,7 +1,8 @@
-import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readJson } from './lib/fs-utils.mjs';
+import { sha256Hex } from './lib/hash.mjs';
 import { discoverTests, LAYERS } from './run-tests.mjs';
 
 const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -34,13 +35,13 @@ function detectNodeMajor(root) {
 }
 
 function computeTrackedDigest(root, allSuiteFiles) {
-  const hash = createHash('sha256');
-  hash.update(`layers:${LAYERS.join(',')}\n`);
-  hash.update(`suites:${allSuiteFiles.join(',')}\n`);
+  const parts = [];
+  parts.push(`layers:${LAYERS.join(',')}\n`);
+  parts.push(`suites:${allSuiteFiles.join(',')}\n`);
 
   const pkgPath = join(root, 'package.json');
   if (existsSync(pkgPath)) {
-    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+    const pkg = readJson(pkgPath);
     const relevantPkg = {
       version: pkg.version ?? '',
       engines: pkg.engines ?? {},
@@ -48,13 +49,13 @@ function computeTrackedDigest(root, allSuiteFiles) {
       devDependencies: pkg.devDependencies ?? {},
       scripts: pkg.scripts ?? {},
     };
-    hash.update(`package.json\0${JSON.stringify(relevantPkg)}\0`);
+    parts.push(`package.json\0${JSON.stringify(relevantPkg)}\0`);
   }
 
   const runnerPath = join(root, 'scripts/run-tests.mjs');
   if (existsSync(runnerPath)) {
     const src = readFileSync(runnerPath, 'utf8').replaceAll('\r\n', '\n');
-    hash.update(`scripts/run-tests.mjs\0${src}\0`);
+    parts.push(`scripts/run-tests.mjs\0${src}\0`);
   }
 
   const trackedFiles = [];
@@ -66,9 +67,9 @@ function computeTrackedDigest(root, allSuiteFiles) {
     .sort((a, b) => a.rel.localeCompare(b.rel));
   for (const { abs, rel } of relEntries) {
     const content = readFileSync(abs, 'utf8').replaceAll('\r\n', '\n');
-    hash.update(`${rel}\0${content}\0`);
+    parts.push(`${rel}\0${content}\0`);
   }
-  return hash.digest('hex').slice(0, 12);
+  return sha256Hex(parts.join('')).slice(0, 12);
 }
 
 export function collectSuiteManifest(root = DEFAULT_ROOT) {

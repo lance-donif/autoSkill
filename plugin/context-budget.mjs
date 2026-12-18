@@ -174,9 +174,102 @@ export function contextBudget(agent, ctx) {
   return simulateBudgetTier(window, { usedTokens: used });
 }
 
+export const PRIORITY_BUCKETS = Object.freeze(['P0', 'P1', 'P2', 'P3']);
+
 export function truncateText(value, maxChars = 160) {
   if (typeof value !== 'string') return value;
   return value.length > maxChars ? `${value.slice(0, maxChars)}…` : value;
+}
+
+export function formatQuirkText(item, maxChars = 110) {
+  let text = '';
+  if (typeof item === 'string') {
+    text = item.replace(/\s+/g, ' ').trim();
+  } else if (isPlainObject(item)) {
+    text = [item.title, item.content || item.note || item.dismiss_text]
+      .filter(Boolean)
+      .join(':')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+  return text ? truncateText(text, maxChars) : '';
+}
+
+function countPriorityBucket(val) {
+  if (typeof val === 'number' && Number.isFinite(val)) return Math.max(0, Math.trunc(val));
+  if (Array.isArray(val)) return val.length;
+  return undefined;
+}
+
+function tallyGapArray(items) {
+  const counts = {};
+  for (const item of items) {
+    const prio = typeof item?.priority === 'string' ? item.priority.trim().toUpperCase() : '';
+    if (PRIORITY_BUCKETS.includes(prio)) counts[prio] = (counts[prio] ?? 0) + 1;
+  }
+  return { total: items.length, by_priority: counts };
+}
+
+export function normalizeGapCounts(rawGaps) {
+  if (Array.isArray(rawGaps)) {
+    const tallied = tallyGapArray(rawGaps);
+    return {
+      total: tallied.total,
+      P0: tallied.by_priority.P0 ?? 0,
+      P1: tallied.by_priority.P1 ?? 0,
+      P2: tallied.by_priority.P2 ?? 0,
+      by_priority: tallied.by_priority,
+    };
+  }
+  if (!isPlainObject(rawGaps)) return null;
+  const directPri =
+    !isPlainObject(rawGaps.by_priority)
+    && !isPlainObject(rawGaps.by_priority_counts)
+    && PRIORITY_BUCKETS.some((k) => Object.hasOwn(rawGaps, k) || Object.hasOwn(rawGaps, k.toLowerCase()))
+      ? Object.fromEntries(
+          PRIORITY_BUCKETS.flatMap((k) => {
+            if (Object.hasOwn(rawGaps, k)) return [[k, rawGaps[k]]];
+            const lower = k.toLowerCase();
+            return Object.hasOwn(rawGaps, lower) ? [[k, rawGaps[lower]]] : [];
+          }),
+        )
+      : null;
+  const rawByPri = isPlainObject(rawGaps.by_priority_counts)
+    ? rawGaps.by_priority_counts
+    : isPlainObject(rawGaps.by_priority)
+      ? rawGaps.by_priority
+      : directPri;
+  const normByPri = isPlainObject(rawByPri)
+    ? Object.fromEntries(
+        Object.entries(rawByPri).map(([k, v]) => [k, countPriorityBucket(v) ?? 0]),
+      )
+    : null;
+  const items = Array.isArray(rawGaps.items) ? rawGaps.items : null;
+  const p0 = normByPri ? (normByPri.P0 ?? normByPri.p0) : undefined;
+  const p1 = normByPri ? (normByPri.P1 ?? normByPri.p1) : undefined;
+  const p2 = normByPri ? (normByPri.P2 ?? normByPri.p2) : undefined;
+  if (p0 === undefined && p1 === undefined && p2 === undefined && items) {
+    const tallied = tallyGapArray(items);
+    const total = countPriorityBucket(rawGaps.total ?? rawGaps.count) ?? tallied.total;
+    return {
+      total,
+      P0: tallied.by_priority.P0 ?? 0,
+      P1: tallied.by_priority.P1 ?? 0,
+      P2: tallied.by_priority.P2 ?? 0,
+      by_priority: tallied.by_priority,
+    };
+  }
+  const explicitTotal = countPriorityBucket(rawGaps.total ?? rawGaps.count);
+  if (!normByPri && explicitTotal === undefined) return null;
+  const sum = normByPri ? Object.values(normByPri).reduce((acc, count) => acc + count, 0) : 0;
+  const total = explicitTotal ?? (items ? items.length : sum);
+  return {
+    total,
+    P0: p0 ?? 0,
+    P1: p1 ?? 0,
+    P2: p2 ?? 0,
+    ...(normByPri ? { by_priority: normByPri } : {}),
+  };
 }
 
 export function boundItems(list, maxItems = 5, mapItem = (item) => item) {

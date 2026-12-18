@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { startHttpServer } from '../support/http-harness.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -16,8 +16,8 @@ function parseJsonResult(res) {
   return JSON.parse(idx > 0 ? res.text.slice(0, idx) : res.text);
 }
 
-function startDemoApp() {
-  const server = createServer((req, res) => {
+async function startDemoApp() {
+  const { url: baseUrl, close } = await startHttpServer((req, res) => {
     const u = new URL(req.url || '/', 'http://127.0.0.1');
     if (u.pathname === '/orders.html') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -38,17 +38,7 @@ function startDemoApp() {
       <a id="go-orders" href="/orders.html">进入订单中心</a>
     </body></html>`);
   });
-  return new Promise((resolve) => {
-    server.listen(0, '127.0.0.1', () => {
-      resolve({
-        baseUrl: `http://127.0.0.1:${server.address().port}`,
-        close: () => {
-          server.closeAllConnections?.();
-          return new Promise((done) => server.close(() => done()));
-        },
-      });
-    });
-  });
+  return { baseUrl, close };
 }
 
 test('Auto-knowledge closed loop: Chat 1 auto-distills routes/flows/bugs & AI upserts scrubbed rules -> Chat 2 discovers & reads on demand', browserTest, async () => {

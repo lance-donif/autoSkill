@@ -2,6 +2,7 @@
 // Zero-dependency hierarchical ToC leaf parser, precomputed TAAT BM25F ranker, cross-lingual concept-IDF fusion,
 // ordered proximity scoring, residual multi-hop expansion, and calibrated dual-mode abstention gate.
 import { createHash } from 'node:crypto';
+import { stripBom } from './files.mjs';
 
 export const INDEXABLE_EXTENSIONS = new Set([
   '.md',
@@ -626,7 +627,7 @@ function isWithinEditOne(a, b) {
 // ---------- Format-Native Hierarchical ToC Leaf Parsers ----------
 
 function parseMarkdownLeaves(relPath, rawText) {
-  const text = rawText.replace(/^\uFEFF/, '');
+  const text = stripBom(rawText);
   const lines = text.split(/\r?\n/);
   const nodes = [];
   let inFence = false;
@@ -727,7 +728,7 @@ function parseMarkdownLeaves(relPath, rawText) {
 }
 
 function parsePlainTextLeaves(relPath, rawText) {
-  const text = rawText.replace(/^\uFEFF/, '');
+  const text = stripBom(rawText);
   const lines = text.split(/\r?\n/);
   const headers = [];
   let charPos = 0;
@@ -794,7 +795,7 @@ function parsePlainTextLeaves(relPath, rawText) {
 }
 
 function parseYamlLeaves(relPath, rawText) {
-  const text = rawText.replace(/^\uFEFF/, '');
+  const text = stripBom(rawText);
   const lines = text.split(/\r?\n/);
   const stack = [];
   const blocks = [];
@@ -954,7 +955,7 @@ function foldJsonRecord(record, maxChars = MAX_FOLDED_RECORD_CHARS) {
 }
 
 function parseJsonLeaves(relPath, rawText) {
-  const text = rawText.replace(/^\uFEFF/, '');
+  const text = stripBom(rawText);
   let parsed;
   try {
     parsed = JSON.parse(text);
@@ -1115,7 +1116,7 @@ function splitCsvRow(line) {
 }
 
 function parseCsvLeaves(relPath, rawText) {
-  const text = rawText.replace(/^\uFEFF/, '');
+  const text = stripBom(rawText);
   const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
   if (lines.length < 2) return parsePlainTextLeaves(relPath, text);
 
@@ -1170,8 +1171,7 @@ function stripTags(html) {
 }
 
 function parseHtmlLeaves(relPath, rawText) {
-  const cleaned = rawText
-    .replace(/^\uFEFF/, '')
+  const cleaned = stripBom(rawText)
     .replace(/<!--[\s\S]*?-->/g, ' ')
     .replace(/<script\b[^>]*>[\s\S]*?(?:<\/script>|$)/gi, ' ')
     .replace(/<style\b[^>]*>[\s\S]*?(?:<\/style>|$)/gi, ' ');
@@ -1221,8 +1221,7 @@ function parseHtmlLeaves(relPath, rawText) {
 }
 
 function parseXmlLeaves(relPath, rawText) {
-  const cleaned = rawText
-    .replace(/^\uFEFF/, '')
+  const cleaned = stripBom(rawText)
     .replace(/<!--[\s\S]*?-->/g, ' ')
     .replace(/<\?xml[\s\S]*?\?>/gi, ' ');
 

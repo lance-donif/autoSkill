@@ -317,24 +317,35 @@ export async function apply(ctx, config = {}) {
     return stopPromise;
   }
 
+  async function waitForDashboardReady({ timeoutMs, pollIntervalMs, fetchTimeoutMs }) {
+    const deadline = performance.now() + timeoutMs;
+    const waitSignal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(timeoutMs)]);
+    while (!exited && !waitSignal.aborted && performance.now() < deadline) {
+      let body;
+      try {
+        const signal = AbortSignal.any([waitSignal, AbortSignal.timeout(fetchTimeoutMs)]);
+        const response = await fetch(spec.origin + '/api/status', { signal });
+        if (response.ok) body = await response.json();
+      } catch { /* not up yet */ }
+      if (!exited && !waitSignal.aborted && performance.now() < deadline && body?.name === 'autoSkill' && body.instance === instance) {
+        return body;
+      }
+      if (!exited && !waitSignal.aborted) {
+        await delay(pollIntervalMs, undefined, { signal: waitSignal }).catch(() => undefined);
+      }
+    }
+    return null;
+  }
+
   async function respawnDashboard() {
     if (lifetime.signal.aborted) return;
     startChild();
-    const retryDeadline = performance.now() + 15000;
-    while (!exited && !lifetime.signal.aborted && performance.now() < retryDeadline) {
-      try {
-        const res = await fetch(spec.origin + '/api/status', { signal: AbortSignal.timeout(1500) });
-        if (res.ok) {
-          const b = await res.json();
-          if (b?.name === 'autoSkill' && b.instance === instance) {
-            hostStatus = { dashboard_origin: spec.origin };
-            everConnected = true;
-            emitRuntimeLog(spec.workspace, 'info', 'plugin.respawn', { meta: { port: spec.port } });
-            return;
-          }
-        }
-      } catch { /* waiting */ }
-      await delay(300, undefined, { signal: lifetime.signal }).catch(() => undefined);
+    const ready = await waitForDashboardReady({ timeoutMs: 15000, pollIntervalMs: 300, fetchTimeoutMs: 1500 });
+    if (ready) {
+      hostStatus = { dashboard_origin: spec.origin };
+      everConnected = true;
+      emitRuntimeLog(spec.workspace, 'info', 'plugin.respawn', { meta: { port: spec.port } });
+      return;
     }
     if (!exited && !lifetime.signal.aborted) {
       startupFailed('autoSkill 仪表盘进程重连超时，请检查运行日志后重新启用插件。');
@@ -345,21 +356,17 @@ export async function apply(ctx, config = {}) {
 
   let skillDisposers = [];
   ctx.effect(() => stop, 'autoskill: dashboard process');
-  const deadline = performance.now() + DASHBOARD_STARTUP_TIMEOUT_MS;
-  const startup = AbortSignal.any([lifetime.signal, AbortSignal.timeout(DASHBOARD_STARTUP_TIMEOUT_MS)]);
   try {
-    while (!exited && !startup.aborted && performance.now() < deadline) {
-      let body;
-      try {
-        const signal = AbortSignal.any([startup, AbortSignal.timeout(2000)]);
-        const response = await fetch(spec.origin + '/api/status', { signal });
-        if (response.ok) body = await response.json();
-      } catch { /* not up yet */ }
-      if (!exited && !startup.aborted && performance.now() < deadline && body?.name === 'autoSkill' && body.instance === instance) {
-        const connected = { ...spec, workspace: body.workspace, caseSkill: body.case_skill };
-        const skills = await bundledSkills(SKILL_DIR, connected);
-        if (lifetime.signal.aborted) return;
-        if (exited) break;
+    const body = await waitForDashboardReady({
+      timeoutMs: DASHBOARD_STARTUP_TIMEOUT_MS,
+      pollIntervalMs: 500,
+      fetchTimeoutMs: 2000,
+    });
+    if (body) {
+      const connected = { ...spec, workspace: body.workspace, caseSkill: body.case_skill };
+      const skills = await bundledSkills(SKILL_DIR, connected);
+      if (lifetime.signal.aborted) return;
+      if (!exited) {
         skillDisposers = registerSkills(ctx, skills);
         const context = runtimeContext(connected);
         attachHostAdapter(ctx, connected, context);
@@ -370,7 +377,6 @@ export async function apply(ctx, config = {}) {
         ctx.logger?.info?.('autoSkill dashboard ready at ' + spec.origin);
         return;
       }
-      if (!exited && !startup.aborted) await delay(500, undefined, { signal: startup }).catch(() => undefined);
     }
   } catch (error) {
     disposeSkills(skillDisposers);

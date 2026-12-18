@@ -1,14 +1,14 @@
 // Shorten Linux Chromium socket addresses while keeping browser files in the chosen TMPDIR.
-import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readlinkSync, rmdirSync, symlinkSync, unlinkSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
+import { hexId, shortSha256 } from './files.mjs';
 
 export const SHORT_ROOT = '/tmp';
 export const SOCKET = 'org.chromium.Chromium.XXXXXX/SingletonSocket';
 
 export function location(identity) {
   if (process.platform !== 'linux') return null;
-  const key = createHash('sha256').update(Buffer.from(String(identity), 'utf8')).digest('hex').slice(0, 24);
+  const key = shortSha256(Buffer.from(String(identity), 'utf8'), 24);
   return join(SHORT_ROOT, `as-chrome-${process.getuid()}-${key}`);
 }
 
@@ -35,7 +35,7 @@ export function prepare(environment, identity = null) {
   if (process.platform !== 'linux' || !selected) return null;
   const original = isAbsolute(selected) ? selected : resolve(selected);
   if (Buffer.byteLength(join(original, SOCKET), 'utf8') < 108) return null;
-  const folder = location(identity || randomUUID().replaceAll('-', ''));
+  const folder = location(identity || hexId());
   const link = join(folder, 't');
   let created = false;
   try {

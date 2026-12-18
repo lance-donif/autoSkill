@@ -1,9 +1,9 @@
 // Keep new report artifacts with their project while retaining original historical locations.
-import { lstatSync, readFileSync, rmSync } from 'node:fs';
+import { lstatSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import * as dataRefs from './data-refs.mjs';
 import * as executionInputs from './execution-inputs.mjs';
-import { canonicalPath, isFile, isInside } from './files.mjs';
+import { canonicalPath, isFile, isInside, readJsonStrict } from './files.mjs';
 import { localPath, projectsDir, workspace } from './paths.mjs';
 import * as projects from './projects.mjs';
 
@@ -26,7 +26,7 @@ export function folder(reportId, root = workspace()) {
   const legacy = _legacy(reportId, root);
   const index = _index(reportId, root);
   if (isFile(index)) {
-    const location = JSON.parse(readFileSync(index, 'utf8'));
+    const location = readJsonStrict(index);
     const projectId = location.project_id ?? '';
     if (typeof projectId !== 'string' || !projects.ID.test(projectId)) {
       throw new Error('项目报告位置索引无效');

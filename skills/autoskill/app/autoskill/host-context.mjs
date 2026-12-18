@@ -1,9 +1,9 @@
 // Read-only host summaries derive business state from the kernel's existing records.
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import * as candidatePublication from './candidate-publication.mjs';
 import * as dataRefs from './data-refs.mjs';
-import { isDirectory, isFile, isInside, isRecord, sha256 } from './files.mjs';
+import { isDirectory, isFile, isInside, isRecord, readJsonOrNull, shortSha256 } from './files.mjs';
 import * as bindings from './host-bindings.mjs';
 import * as knowledgeSync from './knowledge-sync.mjs';
 import * as paging from './paging.mjs';
@@ -15,7 +15,7 @@ export const OPEN_ITEMS = Object.freeze(['ready', 'leased', 'publishing', 'waiti
 function readJsonQuiet(file) {
   if (!isFile(file)) return null;
   try {
-    return JSON.parse(readFileSync(file, 'utf8'));
+    return readJsonOrNull(file);
   } catch {
     return null;
   }
@@ -199,10 +199,10 @@ function readDraftSummary(hostSessionId, projectId, taskSessionId, root, agentId
   const cleanAgent = typeof agentId === 'string' ? agentId.trim() : '';
   const defaults = hostSessionId
     ? (cleanAgent && cleanAgent !== 'main'
-      ? new Set([`dsh-${sha256(JSON.stringify([hostSessionId, cleanAgent])).slice(0, 12)}.json`])
+      ? new Set([`dsh-${shortSha256(JSON.stringify([hostSessionId, cleanAgent]))}.json`])
       : new Set([
-        `dsh-${sha256(JSON.stringify(hostSessionId)).slice(0, 12)}.json`,
-        `dsh-${sha256(String(hostSessionId)).slice(0, 12)}.json`,
+        `dsh-${shortSha256(JSON.stringify(hostSessionId))}.json`,
+        `dsh-${shortSha256(String(hostSessionId))}.json`,
       ]))
     : new Set();
   let files = [];
@@ -233,13 +233,13 @@ function hasActiveRecording(projectId, taskSessionId, hostSessionId, root) {
   const candidates = [];
   if (taskSessionId) {
     candidates.push({
-      file: join(localDir, 'recordings', sha256(String(taskSessionId)).slice(0, 32), 'recording.json'),
+      file: join(localDir, 'recordings', shortSha256(String(taskSessionId), 32), 'recording.json'),
       scoped: true,
     });
   }
   if (hostSessionId) {
     candidates.push({
-      file: join(localDir, 'recordings', sha256(String(hostSessionId)).slice(0, 32), 'recording.json'),
+      file: join(localDir, 'recordings', shortSha256(String(hostSessionId), 32), 'recording.json'),
       scoped: true,
     });
   }

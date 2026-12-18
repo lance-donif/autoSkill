@@ -1,10 +1,8 @@
 // Stable recording tab ids, shared by both engines and standalone exports.
 
-const SENSITIVE_QUERY = /token|secret|password|passwd|authorization|api.?key|credential|session|signature|^(code|key|ticket|state)$/i;
+import { sleepMs } from '../core/async.mjs';
 
-function sleepMs(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
+const SENSITIVE_QUERY = /token|secret|password|passwd|authorization|api.?key|credential|session|signature|^(code|key|ticket|state)$/i;
 
 export class Tabs {
   static destination(url) {

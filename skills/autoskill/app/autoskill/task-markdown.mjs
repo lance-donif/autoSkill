@@ -1,7 +1,7 @@
 // Render a short task summary from the same immutable facts as the workbook.
-import { randomUUID } from 'node:crypto';
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { hexId } from './files.mjs';
 import { CRUD_LABELS } from './control-playbooks.mjs';
 import * as taskReportData from './task-report-data.mjs';
 
@@ -165,7 +165,7 @@ export function render(snapshot, { excelLink = null, excel_link = null } = {}) {
 export function writeText(destination, text) {
   const dest = String(destination);
   mkdirSync(dirname(dest), { recursive: true });
-  const temporary = join(dirname(dest), `.${basename(dest)}.${randomUUID().replaceAll('-', '')}.tmp`);
+  const temporary = join(dirname(dest), `.${basename(dest)}.${hexId()}.tmp`);
   try {
     const fd = openSync(temporary, 'w');
     try {

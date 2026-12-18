@@ -1,11 +1,10 @@
 // Read receipt-bound failures and validate complete host diagnoses without executing work.
-import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, extname, join, posix, resolve } from 'node:path';
 import { resolve as resolveDataRef } from './data-refs.mjs';
 import { one, rows as queryRows } from './database.mjs';
 import * as executionInputs from './execution-inputs.mjs';
-import { isInside, isRecord, stableJson } from './files.mjs';
+import { isInside, isRecord, readJsonStrict, sha256File, stableJson } from './files.mjs';
 import { localPath, workspace } from './paths.mjs';
 import * as state from './request-receipts.mjs';
 
@@ -106,7 +105,7 @@ function loadReceipt(run, reference, { caseId = null, root = workspace() } = {})
     if (!isInside(join(runFolder(run.id, root), 'attempts'), resolve(file))) {
       throw new Error('执行凭据路径不属于指定运行');
     }
-    const receipt = parseObject(JSON.parse(readFileSync(file, 'utf8')));
+    const receipt = parseObject(readJsonStrict(file));
     const id = caseId || reference.case_id || receipt.case_id;
     const digest = executionInputs.contentHash(receipt);
     if (
@@ -201,7 +200,7 @@ function collectArtifacts(receipt, root = workspace()) {
       }
       const file = resolve(join(folder, posix.normalize(rel)));
       if (!isInside(folder, file)) throw new Error('附件引用不是运行目录内的相对路径');
-      const actualSha = createHash('sha256').update(readFileSync(file)).digest('hex');
+      const actualSha = sha256File(file);
       if (actualSha !== artifact.sha256) throw new Error('附件摘要不匹配');
       available.push(reference);
     } catch {

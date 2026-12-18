@@ -1,10 +1,10 @@
 // Synchronize the shared platform and account catalog through its SQLite transaction.
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { databasePath, now, storage, transaction } from './database.mjs';
 import { listProjects } from './catalog.mjs';
-import { canonicalPath, isDirectory, isFile, isRecord, stableJson } from './files.mjs';
+import { canonicalPath, isDirectory, isFile, isRecord, readJsonStrict, stableJson } from './files.mjs';
 import { withNamedLock } from './locking.mjs';
 import { localPath, workspace } from './paths.mjs';
 
@@ -245,7 +245,7 @@ function readLeaseStoreUnlocked(root) {
   const mem = memoryLeasesByRoot.get(rootCacheKey(root));
   if (isFile(file)) {
     try {
-      const parsed = JSON.parse(readFileSync(file, 'utf8'));
+      const parsed = readJsonStrict(file);
       if (isRecord(parsed) && isRecord(parsed.projects)) {
         memoryLeasesByRoot.set(rootCacheKey(root), structuredClone(parsed));
         return parsed;

@@ -8,16 +8,10 @@ import { toolDefinitions } from '../../plugin/host-tools.mjs';
 import { classifyGaps, GAP_CATEGORIES, GAP_PRIORITIES } from '../../skills/autoskill/app/autoskill/coverage/gaps.mjs';
 import * as projects from '../../skills/autoskill/app/autoskill/projects.mjs';
 import * as testingMod from '../../skills/autoskill/app/autoskill/testing/index.mjs';
+import { parseRenderedJsonBody } from '../support/dsh-assertions.mjs';
 import { startTestServer, withTempWorkspace } from '../support/tear-runner.mjs';
 
-const TRAILER_SPLIT_RE = /\n(?=\[(?:最小合法示例|交付|回放|未入库告警|进度|步骤状态|未完成门禁|阻塞放行)\])/;
 const T04_SCENARIO_COUNT = 1_200;
-
-function parseRenderedJsonBody(renderedText) {
-  const idx = renderedText.search(TRAILER_SPLIT_RE);
-  const jsonPart = idx === -1 ? renderedText : renderedText.slice(0, idx);
-  return JSON.parse(jsonPart);
-}
 
 function buildLargeControlSnapshot(controlCount) {
   const lines = ['- heading "订单履约工作台" [ref=e1]'];

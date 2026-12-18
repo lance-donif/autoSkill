@@ -1,6 +1,5 @@
 // Capture task-scoped report facts independently of spreadsheet templates.
-import { createHash } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import * as candidatePublication from './candidate-publication.mjs';
 import { loginAccount } from './case-document.mjs';
@@ -9,7 +8,7 @@ import { buildStructuredEvidence, evaluateCoverageEngine } from './coverage/inde
 import { store as storeDataRef } from './data-refs.mjs';
 import { one, rows as queryRows } from './database.mjs';
 import * as executionInputs from './execution-inputs.mjs';
-import { isRecord } from './files.mjs';
+import { isRecord, sha256File } from './files.mjs';
 import * as inventoryMod from './inventory/index.mjs';
 import { localPath, workspace } from './paths.mjs';
 import { readRequirementRecords } from './project-files.mjs';
@@ -754,7 +753,7 @@ function replaySnapshotCases(run, results, root = workspace()) {
 
 export function _file_matches(file, reference) {
   if ('size' in reference && statSync(file).size !== reference.size) return false;
-  return createHash('sha256').update(readFileSync(file)).digest('hex') === reference.sha256;
+  return sha256File(file) === reference.sha256;
 }
 
 export function runSnapshot(run, { root = workspace() } = {}) {

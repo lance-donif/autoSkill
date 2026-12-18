@@ -1,5 +1,4 @@
 // Read a text captcha (letters and digits) with the bundled ONNX model. Runs locally; nothing is sent anywhere.
-import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -7,6 +6,7 @@ import jpeg from 'jpeg-js';
 import * as ort from 'onnxruntime-web';
 import { PNG } from 'pngjs';
 import { recoverLightText } from './captcha-image.mjs';
+import { readJsonStrict } from './files.mjs';
 import { SKILL } from './paths.mjs';
 
 export const FOLDER = join(SKILL, 'models', 'captcha');
@@ -25,7 +25,7 @@ export async function loadModel() {
   if (loaded) return loaded;
   let meta;
   try {
-    meta = JSON.parse(readFileSync(join(FOLDER, 'captcha-ctc.json'), 'utf-8'));
+    meta = readJsonStrict(join(FOLDER, 'captcha-ctc.json'));
   } catch {
     throw new Error('验证码识别模型配置文件缺失。请使用完整离线包');
   }

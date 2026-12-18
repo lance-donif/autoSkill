@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { startHttpServer } from '../support/http-harness.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -17,8 +17,8 @@ function parseReceipt(res) {
   return res.value ?? JSON.parse(res.text.split('\n')[0]);
 }
 
-function startBatchFixtureServer() {
-  const server = createServer((req, res) => {
+async function startBatchFixtureServer() {
+  const { url: baseUrl, close } = await startHttpServer((req, res) => {
     const u = new URL(req.url || '/', 'http://127.0.0.1');
     if (u.pathname === '/index.html' || u.pathname === '/') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -95,19 +95,7 @@ function startBatchFixtureServer() {
     res.end('not found');
   });
 
-  return new Promise((resolve) => {
-    server.listen(0, '127.0.0.1', () => {
-      const { port } = server.address();
-      resolve({
-        baseUrl: `http://127.0.0.1:${port}`,
-        close: () =>
-          new Promise((done) => {
-            server.closeAllConnections?.();
-            server.close(() => done());
-          }),
-      });
-    });
-  });
+  return { baseUrl, close };
 }
 
 test('ARIA YAML parser resolves single-quoted pseudo-element lines with [ref=...]', () => {

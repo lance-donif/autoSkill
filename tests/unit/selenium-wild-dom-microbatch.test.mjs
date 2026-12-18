@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { startHttpServer } from '../support/http-harness.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -17,9 +17,9 @@ function parseTaskReceipt(res) {
   return res.value ?? JSON.parse(res.text.split("\n")[0]);
 }
 
-function startWildDomServer() {
+async function startWildDomServer() {
   const hangingSockets = new Set();
-  const server = createServer((req, res) => {
+  const { url: baseUrl, close: closeServer } = await startHttpServer((req, res) => {
     const u = new URL(req.url || '/', 'http://127.0.0.1');
     if (u.pathname === "/shadow") {
       res.setHeader("Content-Type", "text/html");
@@ -117,22 +117,15 @@ function startWildDomServer() {
     res.end(`<!doctype html><html><body><p>Static showcase ${u.pathname}</p></body></html>`);
   });
 
-  return new Promise((resolve) => {
-    server.listen(0, '127.0.0.1', () => {
-      const { port } = server.address();
-      resolve({
-        baseUrl: `http://127.0.0.1:${port}`,
-        close: () =>
-          new Promise((done) => {
-            for (const s of hangingSockets) {
-              try { s.end(); } catch { /* ignore */ }
-            }
-            server.closeAllConnections?.();
-            server.close(() => done());
-          }),
-      });
-    });
-  });
+  return {
+    baseUrl,
+    close: () => {
+      for (const s of hangingSockets) {
+        try { s.end(); } catch { /* ignore */ }
+      }
+      return closeServer();
+    },
+  };
 }
 
 test('DSH micro-batch freeze + wild DOM (slow subresource click, unnamed @eN pointer drag, zero-click display page, shadow heading ref, SVG :root, navigation_coverage split)', browserTest, async (t) => {

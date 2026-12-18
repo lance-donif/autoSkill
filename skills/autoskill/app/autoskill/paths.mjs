@@ -5,9 +5,8 @@ import { isIP } from 'node:net';
 import { homedir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import * as dataRefs from './data-refs.mjs';
-import { canonicalPath, isRecord, readJson } from './files.mjs';
-import { sessionKey } from './task-context.mjs';
+import { canonicalPath } from './files.mjs';
+import { caseSkill, deliveryDir, errorDir, syncDir } from './workspace-settings.mjs';
 
 const workspaceScope = new AsyncLocalStorage();
 export const SKILL = fileURLToPath(new URL('../../', import.meta.url)).replace(/[\\/]$/, '');
@@ -128,53 +127,8 @@ export function configureHttpEnvironment() {
   process.env.no_proxy = bypass;
 }
 
-export function caseSkill(root = workspace()) {
-  const original = process.env.AUTOSKILL_CASE_SKILL;
-  if (!original) return join(localPath(root), 'case-plans', sessionKey(), 'autoskill-cases');
-  const selected = canonicalPath(expandHome(original));
-  for (const candidate of dataRefs.isAbsolute(original) ? [original, selected] : [selected]) {
-    try {
-      return dataRefs.resolve(candidate, root);
-    } catch (error) {
-      if (!(error instanceof dataRefs.UnmappedPathError)) throw error;
-    }
-  }
-  return selected;
-}
-
-function readSettingsSafe(root = workspace()) {
-  try {
-    const value = readJson(join(localPath(root), 'settings.json'));
-    return isRecord(value) ? value : {};
-  } catch {
-    return {};
-  }
-}
-
-function configuredFolder(key, variable, root = workspace()) {
-  const value = process.env[variable] || readSettingsSafe(root)[key];
-  return typeof value === 'string' && value.trim() ? canonicalPath(expandHome(value)) : null;
-}
-
-export function syncDir(root = workspace()) {
-  return configuredFolder('sync_dir', 'AUTOSKILL_SYNC_DIR', root);
-}
-
-export function errorDir(root = workspace()) {
-  return configuredFolder('error_dir', 'AUTOSKILL_ERROR_DIR', root);
-}
-
-export function deliveryDir(root = workspace()) {
-  const selected = configuredFolder('delivery_dir', 'AUTOSKILL_DELIVERY_DIR', root);
-  if (selected) return selected;
-  if ((process.env.AUTOSKILL_HOST || 'generic') === 'generic') return null;
-  const caller = process.env.AUTOSKILL_CALLER_CWD;
-  if (!caller) return null;
-  const folder = canonicalPath(expandHome(caller));
-  return folder === canonicalPath(SKILL) || folder === canonicalPath(root) ? null : folder;
-}
-
-export const case_skill = caseSkill;
-export const sync_dir = syncDir;
-export const error_dir = errorDir;
-export const delivery_dir = deliveryDir;
+export { caseSkill, syncDir, errorDir, deliveryDir };
+export const case_skill = (root = workspace()) => caseSkill(root);
+export const sync_dir = (root = workspace()) => syncDir(root);
+export const error_dir = (root = workspace()) => errorDir(root);
+export const delivery_dir = (root = workspace()) => deliveryDir(root);

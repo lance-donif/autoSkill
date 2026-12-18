@@ -5,6 +5,7 @@ import { appendFileSync, existsSync, mkdirSync, openSync, closeSync, readFileSyn
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { restoreLoopbackAliasText } from '../browser-config.mjs';
+import { sleepMs } from '../core/async.mjs';
 import * as dataRefs from '../data-refs.mjs';
 import { childEnv } from '../paths.mjs';
 import * as runtimeIdentity from '../runtime-identity.mjs';
@@ -13,10 +14,6 @@ import * as traffic from './traffic.mjs';
 
 const THIS_FILE = fileURLToPath(import.meta.url);
 const children = new Map();
-
-function sleepMs(ms) {
-  return new Promise((resolveFn) => setTimeout(resolveFn, ms));
-}
 
 export function reapChildren() {
   for (const [pid, entry] of children.entries()) {

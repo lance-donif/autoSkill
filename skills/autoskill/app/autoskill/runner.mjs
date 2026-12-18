@@ -1,13 +1,13 @@
-import { sha256, stableJson } from './files.mjs';
+import { hexId, readJsonStrict, sha256, sha256File, shortSha256, stableJson } from './files.mjs';
 // Run cases: resolve prerequisites, reuse or renew the login, record every result.
 import { spawn as spawnChild } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, isAbsolute, join, parse as parsePath, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { headed } from './browser-config.mjs';
 import * as candidatePublication from './candidate-publication.mjs';
+import { isValidPostconditionList, visitDependencyClosure } from './case-graph.mjs';
 import * as coreStore from './core/store.mjs';
 import * as dataRefs from './data-refs.mjs';
 import * as database from './database.mjs';
@@ -109,7 +109,7 @@ function resolveAccountLockAndBatch(projectId, envId, platformId, resolvedAccoun
   }) || (resolvedAccountId ? `account:${projectId}:${envId || 'default'}:${resolvedAccountId}` : '');
   const effectiveBatchId = batchId ?? (
     resolvedAccountId
-      ? `flow-${createHash('sha256').update(`${projectId}:${envId}`).digest('hex').slice(0, 12)}`
+      ? `flow-${shortSha256(`${projectId}:${envId}`, 12)}`
       : null
   );
   return { lockKey, effectiveBatchId };
@@ -384,14 +384,6 @@ function validateSinglePostcondition(identity, target, casesMap) {
   }
 }
 
-function isValidPostconditionList(c, targets) {
-  return c.kind === 'api'
-    && Array.isArray(targets)
-    && targets.length > 0
-    && targets.every((t) => typeof t === 'string' && Boolean(t))
-    && new Set(targets).size === targets.length;
-}
-
 export function validatePostconditions(casesMap, selected = null) {
   const keys = selected === null ? Object.keys(casesMap) : selected;
   for (const identity of keys) {
@@ -414,26 +406,9 @@ export function buildPlan(chosen, casesMap) {
   const visiting = new Set();
   const targetSet = new Set(chosen);
 
-  const visit = (caseId, trail) => {
-    if (visited.has(caseId)) return;
-    if (visiting.has(caseId)) {
-      throw new Error(`前置用例形成了循环：${[...trail, caseId].join(' → ')}`);
-    }
-    if (!Object.hasOwn(casesMap, caseId)) {
-      throw new Error(`前置用例 ${caseId} 不存在或已归档`);
-    }
-    visiting.add(caseId);
-    for (const dep of projects.dependsOn(casesMap[caseId])) {
-      visit(dep, [...trail, caseId]);
-    }
-    visiting.delete(caseId);
-    visited.add(caseId);
-    order.push(caseId);
-  };
-
   for (const id of targetSet) {
     const first = order.length;
-    visit(id, []);
+    visitDependencyClosure(id, casesMap, { order, visited, visiting });
     const added = order.slice(first);
     validatePostconditions(casesMap, added);
     for (const key of added) {
@@ -486,7 +461,7 @@ function registerScreenshots(folder, outcome) {
       if (basename(name) !== name || st.isSymbolicLink() || !st.isFile()) {
         throw new Error(name);
       }
-      const digest = createHash('sha256').update(readFileSync(file)).digest('hex');
+      const digest = sha256File(file);
       artifacts.push({ path: name, sha256: digest });
     } catch (error) {
       missing.add(name);
@@ -775,18 +750,22 @@ function emptyAccountSummary(mode) {
   };
 }
 
-export function sameUrl(left, right) {
+export function sameUrl(left, right, { ignoreQueryHash = false } = {}) {
   const a = String(left || '').trim().replace(/\/+$/, '');
   const b = String(right || '').trim().replace(/\/+$/, '');
   if (!a || !b) return false;
-  if (a === b) return true;
+  if (!ignoreQueryHash && a === b) return true;
   try {
     const uA = new URL(a);
     const uB = new URL(b);
-    const schemeUpgrade = !uA.port && !uB.port && (
-      (uA.protocol === 'http:' && uB.protocol === 'https:')
-      || (uA.protocol === 'https:' && uB.protocol === 'http:')
-    );
+    const httpPair = (uA.protocol === 'http:' || uA.protocol === 'https:')
+      && (uB.protocol === 'http:' || uB.protocol === 'https:');
+    if (ignoreQueryHash) {
+      if (uA.port || uB.port || !httpPair) return false;
+      return uA.hostname.toLowerCase() === uB.hostname.toLowerCase()
+        && uA.pathname.replace(/\/+$/, '') === uB.pathname.replace(/\/+$/, '');
+    }
+    const schemeUpgrade = !uA.port && !uB.port && httpPair && uA.protocol !== uB.protocol;
     return schemeUpgrade
       && uA.hostname === uB.hostname
       && uA.pathname.replace(/\/+$/, '') === uB.pathname.replace(/\/+$/, '')
@@ -1197,7 +1176,7 @@ export class Session {
   }
 
   async attempt(caseObj, kind, invoke) {
-    const attemptId = `attempt-${randomUUID().replaceAll('-', '')}`;
+    const attemptId = hexId('attempt-');
     const folder = evidenceDir(this.run.id);
     const file = join(folder, 'attempts', `${attemptId}.json`);
     const receipt = {
@@ -1765,7 +1744,7 @@ export class Session {
       livePost
       && livePost.scopeKey === scopeKey
       && !ui.entryActive(entry)
-      && (sameUrl(livePost.url, firstStartUrl) || sameSiteHttpsUpgradeUrl(livePost.url, firstStartUrl)),
+      && (sameUrl(livePost.url, firstStartUrl) || sameUrl(livePost.url, firstStartUrl, { ignoreQueryHash: true })),
     );
     if (liveMatchesTarget && signedIn) {
       await this._dismissLoginTailModals(driver, tail, { skipFlow: firstFlow });
@@ -1776,7 +1755,7 @@ export class Session {
     let postEnterActions = null;
     if (!keepPage && signedIn && login && !ui.entryActive(entry)) {
       const loginLanding = this.absolute(this._loginProbeUrl(login, firstStartUrl));
-      if (tail.length && (sameUrl(firstStartUrl, loginLanding) || sameSiteHttpsUpgradeUrl(loginLanding, firstStartUrl)) && !flowStartsWithAction(firstFlow, tail)) {
+      if (tail.length && (sameUrl(firstStartUrl, loginLanding) || sameUrl(loginLanding, firstStartUrl, { ignoreQueryHash: true })) && !flowStartsWithAction(firstFlow, tail)) {
         postEnterActions = tail;
       }
     }
@@ -2220,7 +2199,7 @@ function insertInterruptedCaseResult(conn, run, caseObj, identity, receipt) {
 
 function readReceiptJsonSafe(file) {
   try {
-    return JSON.parse(readFileSync(file, 'utf-8'));
+    return readJsonStrict(file);
   } catch {
     return null;
   }
@@ -2360,19 +2339,6 @@ export function shouldPromoteHealedLocator(run, row = null) {
   if (run.publication && run.publication.complete === false) return false;
   if (row && (row.prerequisite === 1 || row.prerequisite === true)) return false;
   return true;
-}
-
-function sameSiteHttpsUpgradeUrl(left, right) {
-  try {
-    const a = new URL(left);
-    const b = new URL(right);
-    if (a.hostname.toLowerCase() !== b.hostname.toLowerCase()) return false;
-    if (a.port || b.port) return false;
-    const schemesOk = (a.protocol === 'http:' || a.protocol === 'https:') && (b.protocol === 'http:' || b.protocol === 'https:');
-    return schemesOk && a.pathname.replace(/\/+$/, '') === b.pathname.replace(/\/+$/, '');
-  } catch {
-    return false;
-  }
 }
 
 function promoteHealedLocatorsForRun(run) {
@@ -3106,7 +3072,7 @@ export async function execute(runId, forceLogin = false, {
 }
 
 export async function spawn(runId, forceLogin = false, { taskReportsMod = null, planMod = null } = {}) {
-  const token = randomUUID().replaceAll('-', '');
+  const token = hexId();
   if (forceLogin) {
     database.execute("UPDATE runs SET force_login = 1 WHERE id = ? AND status = 'Queued'", [runId]);
   }

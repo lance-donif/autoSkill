@@ -1,11 +1,10 @@
 // Keep generated definitions private until their own complete execution evidence qualifies them.
-import { randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { resolve as resolveDataRef } from './data-refs.mjs';
 import { FINISHED, now, one, rows as queryRows } from './database.mjs';
 import * as executionInputs from './execution-inputs.mjs';
-import { isFile, isRecord, stableJson } from './files.mjs';
+import { hexId, isFile, isRecord, readJsonStrict, stableJson } from './files.mjs';
 import * as knowledgeSync from './knowledge-sync.mjs';
 import { withProjectLock } from './locking.mjs';
 import { localPath, withWorkspace, workspace } from './paths.mjs';
@@ -186,7 +185,7 @@ function readStabilityLedger(projectId, root = workspace()) {
   const file = stabilityFile(projectId, root);
   if (!isFile(file)) return {};
   try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    const parsed = readJsonStrict(file);
     return isRecord(parsed) ? parsed : {};
   } catch {
     return {};
@@ -343,7 +342,7 @@ function listCandidateTasks(rootDir = workspace()) {
     if (!dir.startsWith('candidate-')) continue;
     const file = join(root, dir, 'candidate.json');
     if (!isFile(file)) continue;
-    try { tasks.push(JSON.parse(readFileSync(file, 'utf8'))); } catch { /* Skip unreadable candidate snapshots. */ }
+    try { tasks.push(readJsonStrict(file)); } catch { /* Skip unreadable candidate snapshots. */ }
   }
   return tasks;
 }
@@ -355,7 +354,7 @@ export function identity(projectId, source) {
 export function read(candidateId, rootDir = workspace()) {
   const file = candidateFile(candidateId, rootDir);
   if (!isFile(file)) throw new Error('找不到候选任务；请使用 record stop 或工作流返回的 candidate_id');
-  return JSON.parse(readFileSync(file, 'utf8'));
+  return readJsonStrict(file);
 }
 
 export function nextCaseId(projectId, kind, rootDir = workspace()) {
@@ -443,13 +442,13 @@ export function stage(projectId, cases, auth, source, { candidateId = null, cand
 
 function attemptFailed(detail, root = workspace()) {
   for (const ref of detail.attempts ?? []) {
-    const outcome = JSON.parse(readFileSync(resolveDataRef(ref.path, root), 'utf8')).outcome;
+    const outcome = readJsonStrict(resolveDataRef(ref.path, root)).outcome;
     if (outcome.business_status === 'Fail' || outcome.performance_status === 'Fail') return true;
   }
   return false;
 }
 
-function fallbackCaseOutcome(row, detail, evidenceValid) {
+function defaultCaseOutcome(row, detail, evidenceValid) {
   if (!evidenceValid) return 'unverified';
   if (row.status === 'Pass' && detail.business_status === 'Pass') return 'pass';
   if (row.status === 'Fail' || detail.business_status === 'Fail') return 'fail';
@@ -480,7 +479,7 @@ function rowQualification(c, run, row, {
   if (!evidenceValid) return [false, '实际执行证据缺失或与候选版本不一致', '', 'blocked'];
   const outcome = taskStateMod?.caseOutcome
     ? taskStateMod.caseOutcome(row, detail, { evidenceValid })
-    : fallbackCaseOutcome(row, detail, evidenceValid);
+    : defaultCaseOutcome(row, detail, evidenceValid);
   if (outcome !== 'pass') return [false, row.reason || '用例没有通过', '', outcome === 'fail' ? 'fail' : 'blocked'];
   if (attemptFailed(detail, root)) return [false, '本批已有业务或性能失败，后续重试不能覆盖原失败', '', 'fail'];
   const manifest = cachedManifest ?? executionInputs.load(run, { sourceChecks, root });
@@ -941,7 +940,7 @@ export async function completeRun(run, { root = workspace(), taskStateMod = null
   const linkFile = join(rootFolder(root), 'run-links', `${run.id}.json`);
   if (!isFile(linkFile)) return null;
   const started = performance.now();
-  const link = JSON.parse(readFileSync(linkFile, 'utf8'));
+  const link = readJsonStrict(linkFile);
   const initialTask = read(link.candidate_id, root);
   const tsMod = taskStateMod ?? await import('./task-state.mjs').catch(() => null);
   return withProjectLock(initialTask.project_id, () => {
@@ -977,7 +976,7 @@ export async function completeRun(run, { root = workspace(), taskStateMod = null
 export function receipt(runId, rootDir = workspace()) {
   const linkFile = join(rootFolder(rootDir), 'run-links', `${runId}.json`);
   if (!isFile(linkFile)) return null;
-  const link = JSON.parse(readFileSync(linkFile, 'utf8'));
+  const link = readJsonStrict(linkFile);
   const task = read(link.candidate_id, rootDir);
   const batch = task.batches.find((item) => item.id === link.batch_id);
   return { candidate_id: task.id, batch_id: batch.id, ...batch.publication };
@@ -1258,7 +1257,7 @@ export async function queue(candidateId, {
     const collected = collectQueuePrepareJobs(task, selected, requestedIds, engine, inputs, root);
     prepareJobs = collected.prepareJobs;
     batch = {
-      id: `validation-${randomUUID().replaceAll('-', '')}`,
+      id: `validation-${hexId()}`,
       case_ids: selected.map((c) => c.id),
       run_ids: [],
       repetitions: effectiveRepetitions,
@@ -1676,7 +1675,7 @@ export function mergePending(projectId, { caseIds = null, root = workspace() } =
     if (!pending.length) return null;
     const { mergedCases, mergedAuth } = mergePendingCaseList(pending, projectId, root);
     if (!mergedCases.length) return null;
-    const source = { kind: 'verify_pending', submission_id: randomUUID().replaceAll('-', ''), merged_ids: pending.map((t) => t.id) };
+    const source = { kind: 'verify_pending', submission_id: hexId(), merged_ids: pending.map((t) => t.id) };
     const mergedTask = stage(projectId, mergedCases, mergedAuth, source, { root });
     for (const task of pending) {
       executionInputs.writeJson(candidateFile(task.id, root), { ...task, superseded_by: mergedTask.id });

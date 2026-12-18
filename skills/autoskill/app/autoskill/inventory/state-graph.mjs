@@ -1,22 +1,11 @@
 // Record and query page, modal, tab, and business-state transitions in SQLite.
-import { createHash } from 'node:crypto';
 import { init, now, rows, withConnection } from '../database.mjs';
+import { isRecord } from '../files.mjs';
 import { workspace } from '../paths.mjs';
 import { parseInventoryJson } from './catalog.mjs';
 import { InventoryError } from './constraints.mjs';
 import { canonicalizePageId, normalizeRoutePattern } from './deduplicate.mjs';
-
-function isPlainObject(value) {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
-function requireProjectId(projectId) {
-  const clean = String(projectId || '').trim();
-  if (!clean) {
-    throw new InventoryError('INVALID_PROJECT_ID', 'projectId is required');
-  }
-  return clean;
-}
+import { requireProjectId, transitionId as makeTransitionId } from './shared.mjs';
 
 function hydrateTransition(row) {
   if (!row) return null;
@@ -53,7 +42,7 @@ function resolvePageId(pageId, rawUrl, moduleName = '', stateContext = null) {
 
 function extractTransitionState(transition, prefix) {
   const rawState = transition[`${prefix}_state`];
-  if (isPlainObject(rawState)) return rawState;
+  if (isRecord(rawState)) return rawState;
   return {
     activeTab: transition[`${prefix}_tab`],
     businessState: transition[`${prefix}_business_state`] ?? rawState,
@@ -63,12 +52,12 @@ function extractTransitionState(transition, prefix) {
 
 function canonicalTransitionId(fromPageId, toPageId, triggerControlId, action, label) {
   const key = `${fromPageId}|${toPageId}|${triggerControlId}|${action}|${label}`;
-  return `trn-${createHash('sha256').update(key).digest('hex').slice(0, 12)}`;
+  return makeTransitionId(key);
 }
 
 export function recordTransition(projectId, transition = {}, opts = {}) {
   const cleanProjectId = requireProjectId(projectId);
-  if (!isPlainObject(transition)) {
+  if (!isRecord(transition)) {
     throw new InventoryError('INVALID_TRANSITION_RECORD', 'transition must be a plain object');
   }
   const fromState = extractTransitionState(transition, 'from');
@@ -85,7 +74,7 @@ export function recordTransition(projectId, transition = {}, opts = {}) {
   const triggerControlId = String(transition.trigger_control_id || '').trim();
   const action = String(transition.action || transition.event || 'click').trim().toLowerCase();
   const label = String(transition.label || '').trim();
-  const condition = isPlainObject(transition.condition) ? transition.condition : {};
+  const condition = isRecord(transition.condition) ? transition.condition : {};
   const transitionId = transition.transition_id || canonicalTransitionId(
     fromPageId,
     toPageId,

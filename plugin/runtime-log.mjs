@@ -1,12 +1,35 @@
 // Append compact JSONL runtime logs from the DSH plugin into the shared workspace log.
+// Delegates to the app runtime-log module once loaded so rotation, .write.lock, and
+// savedSecretLiterals() scrubbing stay centralized; keeps a minimal sync fallback during startup.
 import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { skillAppModuleUrl } from './data-root.mjs';
 
 const LEVELS = { info: 10, warn: 20, error: 30, off: 99 };
 const SENSITIVE_KEYS = new Set([
   'password', 'passwd', 'secret', 'token', 'authorization',
   'cookie', 'set-cookie', 'api_key', 'apikey', 'credential', 'credentials',
 ]);
+
+let appRuntimeLog = null;
+let appRuntimeLogPromise = null;
+
+function ensureAppRuntimeLog() {
+  if (appRuntimeLog || appRuntimeLogPromise) return;
+  try {
+    appRuntimeLogPromise = import(skillAppModuleUrl('runtime-log.mjs'))
+      .then((mod) => {
+        if (typeof mod?.emit === 'function') appRuntimeLog = mod;
+      })
+      .catch(() => {
+        appRuntimeLog = null;
+      });
+  } catch {
+    appRuntimeLogPromise = Promise.resolve();
+  }
+}
+
+ensureAppRuntimeLog();
 
 function scrubText(value, limit) {
   let cleaned = String(value)
@@ -28,7 +51,7 @@ function redact(value) {
   return typeof value === 'string' ? scrubText(value) : value;
 }
 
-export function emitRuntimeLog(workspace, level, event, fields = {}) {
+function emitFallback(workspace, level, event, fields) {
   const configured = (process.env.AUTOSKILL_LOG_LEVEL || 'info').trim().toLowerCase();
   const minRank = LEVELS[configured] ?? LEVELS.info;
   const rank = LEVELS[level] ?? LEVELS.info;
@@ -50,4 +73,19 @@ export function emitRuntimeLog(workspace, level, event, fields = {}) {
     }
     appendFileSync(join(folder, 'runtime.jsonl'), JSON.stringify(record) + '\n', 'utf8');
   } catch { /* fail-open: runtime logging must never break host plugin operations */ }
+}
+
+export function emitRuntimeLog(workspace, level, event, fields = {}) {
+  ensureAppRuntimeLog();
+  if (appRuntimeLog) {
+    try {
+      appRuntimeLog.emit(level, 'plugin', event, {
+        ...fields,
+        root: workspace,
+        ...(fields.session_id !== undefined ? {} : { session_id: null }),
+      });
+      return;
+    } catch { /* fall through to minimal sync fallback */ }
+  }
+  emitFallback(workspace, level, event, fields);
 }

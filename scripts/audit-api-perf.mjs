@@ -1,10 +1,10 @@
 // Auto-discovering API performance & payload size audit.
 // Discovers GET /api/* routes from DashboardApp.routes and UI api(...) calls automatically.
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { withTempDir } from './lib/fs-utils.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const APP_DIR = join(ROOT, 'skills', 'autoskill', 'app');
@@ -124,12 +124,7 @@ async function hit(base, path) {
 
 async function main() {
   const liveMode = process.argv.includes('--live');
-  let tempRoot = null;
-  if (!liveMode) {
-    tempRoot = mkdtempSync(join(tmpdir(), 'autoskill-api-perf-'));
-    process.env.AUTOSKILL_WORKSPACE = tempRoot;
-  }
-
+  const runAudit = async () => {
   let srv;
   let teardown;
   try {
@@ -192,7 +187,15 @@ async function main() {
   } finally {
     srv?.close();
     if (teardown) await teardown();
-    if (tempRoot) rmSync(tempRoot, { recursive: true, force: true });
+  }
+  };
+  if (liveMode) {
+    await runAudit();
+  } else {
+    await withTempDir('autoskill-api-perf-', async (tempRoot) => {
+      process.env.AUTOSKILL_WORKSPACE = tempRoot;
+      await runAudit();
+    });
   }
 }
 

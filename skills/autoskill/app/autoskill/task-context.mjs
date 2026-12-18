@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { sha256 } from './files.mjs';
+import { readJsonStrict, sha256 } from './files.mjs';
 
 const sessions = new AsyncLocalStorage();
 
@@ -37,7 +37,7 @@ export function setTargetUrl(localDir, projectId, url) {
   mkdirSync(join(localDir, 'session-targets'), { recursive: true });
   let map = {};
   try {
-    const raw = JSON.parse(readFileSync(file, 'utf8'));
+    const raw = readJsonStrict(file);
     if (raw && typeof raw === 'object' && !Array.isArray(raw)) map = raw;
   } catch { /* ignore */ }
   map[projectId] = clean;
@@ -47,7 +47,7 @@ export function setTargetUrl(localDir, projectId, url) {
 export function getTargetUrl(localDir, projectId) {
   if (!localDir || !projectId) return null;
   try {
-    const raw = JSON.parse(readFileSync(targetFile(localDir), 'utf8'));
+    const raw = readJsonStrict(targetFile(localDir));
     const value = raw && typeof raw === 'object' ? raw[projectId] : null;
     return typeof value === 'string' && value ? value : null;
   } catch {

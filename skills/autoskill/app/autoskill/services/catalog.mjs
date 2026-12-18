@@ -1,5 +1,6 @@
 import { join } from 'node:path';
 import { isRecord, readJson, writeJson } from '../files.mjs';
+import { uniqueStrings } from '../inventory/shared.mjs';
 import { localPath, workspace } from '../paths.mjs';
 
 const SAFE_PROJECT_ID = /^[A-Za-z0-9._-]+$/;
@@ -13,21 +14,6 @@ function assertProjectId(projectId) {
     throw new Error(`Invalid projectId: ${projectId}`);
   }
   return trimmed;
-}
-
-function uniqueStrings(values) {
-  if (!Array.isArray(values)) return [];
-  const seen = new Set();
-  const result = [];
-  for (const item of values) {
-    const raw = typeof item === 'string' ? item : isRecord(item) ? item.name ?? item.event ?? '' : '';
-    const text = typeof raw === 'string' ? raw.trim() : '';
-    if (text && !seen.has(text)) {
-      seen.add(text);
-      result.push(text);
-    }
-  }
-  return result;
 }
 
 function normalizeEndpoint(endpoint) {

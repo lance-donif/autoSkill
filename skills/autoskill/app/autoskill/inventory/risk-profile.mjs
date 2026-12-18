@@ -1,6 +1,7 @@
 // Derive page-level risk profile (risk_level, risk_tags, required_obligations, recommended_case_budget)
 // from DOM structure & risk signals during inventory.scan.
 // Downstream consumers (design/branch-quota.mjs and testing/qa-depth-audit.mjs) read this unified profile.
+import { uniqueStrings } from './shared.mjs';
 
 const NEGATIVE_CATEGORIES = new Set(['negative', 'boundary', 'cancel_branch', 'disabled_state']);
 
@@ -15,19 +16,6 @@ function formatReadableTarget(raw) {
     return text.slice(1).replace(/[_-]+/g, ' ').trim();
   }
   return text.replace(/#([A-Za-z0-9_-]+)/g, '$1').trim();
-}
-
-function uniqueStrings(list, limit = 8) {
-  const out = [];
-  const seen = new Set();
-  for (const item of Array.isArray(list) ? list : []) {
-    const text = cleanStr(item);
-    if (!text || seen.has(text)) continue;
-    seen.add(text);
-    out.push(text);
-    if (out.length >= limit) break;
-  }
-  return out;
 }
 
 function collectFormDerivedSignals(forms) {

@@ -1,7 +1,6 @@
 // Render and read back the 14-column functional-case workbook contract plus coverage, gaps, and evidence sheets.
-import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { sha256File } from './files.mjs';
 import { validateSheet } from '../../references/test-cases/scripts/validate-test-cases.mjs';
 import { EIGHT_METRIC_DEFS } from './coverage/index.mjs';
 import { SKILL } from './paths.mjs';
@@ -549,7 +548,7 @@ export function verify(book, rows) {
   const folder = join(SKILL, 'references/test-cases');
   const hashes = {};
   for (const name of ['SKILL.md', 'references/workbook-rules.md', 'scripts/validate-test-cases.mjs']) {
-    hashes[name] = createHash('sha256').update(readFileSync(join(folder, name))).digest('hex');
+    hashes[name] = sha256File(join(folder, name));
   }
   return {
     structure: result,

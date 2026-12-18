@@ -847,3 +847,52 @@ export class DashboardApp {
     }
   }
 }
+
+const BASE64_URL = /^[+/_a-zA-Z0-9-]*={0,2}$/;
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
+
+export function identityHeader(request, name) {
+  const encoded = request.headers.get(`${name}-b64`);
+  if (encoded === null || encoded === undefined) return request.headers.get(name);
+  if (!BASE64_URL.test(encoded) || encoded.replace(/=+$/, '').length % 4 === 1) {
+    throw new Error('会话标识的 Base64 UTF-8 编码无效');
+  }
+  const buf = Buffer.from(encoded, 'base64');
+  if (buf.toString('base64url') !== encoded.replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '')) {
+    throw new Error('会话标识的 Base64 UTF-8 编码无效');
+  }
+  try {
+    return UTF8_DECODER.decode(buf);
+  } catch {
+    throw new Error('会话标识的 Base64 UTF-8 编码无效');
+  }
+}
+
+export function decodeIdentityHeader(request, name) {
+  if (!request?.headers || typeof request.headers.get !== 'function') return '';
+  try {
+    return String(identityHeader(request, name) || '').trim();
+  } catch {
+    return String(request.headers.get(name) || '').trim();
+  }
+}
+
+export function extractRequestIdentity(request) {
+  return {
+    hostSessionId: decodeIdentityHeader(request, 'x-autoskill-host-session'),
+    taskSessionId: decodeIdentityHeader(request, 'x-autoskill-session'),
+    agentId: decodeIdentityHeader(request, 'x-autoskill-agent-id'),
+    bindingId: String(request?.headers?.get?.('x-autoskill-workflow-binding') || '').trim(),
+    projectId: decodeIdentityHeader(request, 'x-autoskill-project-id'),
+  };
+}
+
+export function pageResult(items, total, offset) {
+  const hasMore = offset + items.length < total;
+  return {
+    items,
+    total,
+    has_more: hasMore,
+    next_offset: hasMore ? offset + items.length : null,
+  };
+}

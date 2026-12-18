@@ -6,7 +6,7 @@ import { delimiter, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import * as browserConfig from './browser-config.mjs';
 import * as store from './core/store.mjs';
-import { isFile, isInside } from './files.mjs';
+import { isFile, isInside, readJsonStrict } from './files.mjs';
 import { withNamedLock } from './locking.mjs';
 import * as maintenance from './maintenance.mjs';
 import * as paths from './paths.mjs';
@@ -211,7 +211,7 @@ export function configure(chrome = null) {
     const file = paths.runtimeSettingsFile();
     const existing = isFile(file) ? (() => {
       try {
-        return JSON.parse(readFileSync(file, 'utf8'));
+        return readJsonStrict(file);
       } catch {
         return {};
       }

@@ -1,5 +1,4 @@
 // Complete data snapshots preserve ordinary files and verify database and archive inventories.
-import { createHash, randomUUID } from 'node:crypto';
 import {
   chmodSync, closeSync, copyFileSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync,
   readdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync,
@@ -7,7 +6,7 @@ import {
 import { dirname, join, posix, win32 } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { noReplace } from './directory-rename.mjs';
-import { isRecord, stableJson } from './files.mjs';
+import { hexId, isRecord, readJsonStrict, sha256, sha256File, stableJson } from './files.mjs';
 import { BadZipError, METHOD_DEFLATED, openZip, packZip } from './zip.mjs';
 
 export const TRANSIENT = Object.freeze([
@@ -22,7 +21,7 @@ export const MANIFEST = 'data-manifest.json';
 export function writeJson(file, value) {
   const f = String(file);
   mkdirSync(dirname(f), { recursive: true });
-  const temporary = `${f}.${randomUUID().replaceAll('-', '')}.tmp`;
+  const temporary = `${f}.${hexId()}.tmp`;
   try {
     const fd = openSync(temporary, 'wx');
     try {
@@ -41,7 +40,7 @@ export function writeJson(file, value) {
 
 export function readJson(file, defaultValue = null) {
   try {
-    return JSON.parse(readFileSync(String(file), 'utf8'));
+    return readJsonStrict(String(file));
   } catch (error) {
     if (error.code === 'ENOENT') return defaultValue === null ? {} : defaultValue;
     throw error;
@@ -49,7 +48,7 @@ export function readJson(file, defaultValue = null) {
 }
 
 export function digest(file) {
-  return createHash('sha256').update(readFileSync(String(file))).digest('hex');
+  return sha256File(String(file));
 }
 
 function isTransient(relative) {
@@ -370,7 +369,7 @@ export function extract(archivePath, destination) {
     mkdirSync(dirname(file), { recursive: true });
     const data = zip.readEntry(info);
     writeFileSync(file, data, { flag: 'wx' });
-    const record = { size: data.length, sha256: createHash('sha256').update(data).digest('hex') };
+    const record = { size: data.length, sha256: sha256(data) };
     if (manifest !== null && stableJson(record) !== stableJson(manifest.files[name])) {
       throw new Error(`数据包文件校验失败：${name}`);
     }
@@ -446,7 +445,7 @@ export function archive(root, destination, manifest) {
   const dest = String(destination);
   mkdirSync(dirname(dest), { recursive: true });
   if (existsSync(dest)) throw new Error('导出目标已存在，请选择新的文件名，原文件未覆盖');
-  const temporary = join(dirname(dest), `.autoskill-data-${randomUUID().replaceAll('-', '')}.zip`);
+  const temporary = join(dirname(dest), `.autoskill-data-${hexId()}.zip`);
   let owned = false;
   try {
     const entries = [

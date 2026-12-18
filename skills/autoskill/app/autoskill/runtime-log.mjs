@@ -1,7 +1,7 @@
 // Compact, cross-process JSONL runtime log for root-cause diagnostics and task timelines.
 import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { isDirectory, isFile, isRecord } from './files.mjs';
+import { isDirectory, isFile, isRecord, readJsonStrict } from './files.mjs';
 import { withFileLock } from './locking.mjs';
 import { workspace } from './paths.mjs';
 import { sessionId } from './task-context.mjs';
@@ -13,7 +13,8 @@ export const MAX_ERR_CHARS = 300;
 export const MAX_TB_CHARS = 600;
 export const LEVELS = Object.freeze({ info: 10, warn: 20, error: 30, off: 99 });
 export const SENSITIVE_KEYS = new Set([
-  'password', 'passwd', 'secret', 'token', 'authorization', 'cookie',
+  'password', 'passwd', 'passwords', 'secret', 'secrets', 'token',
+  'access_token', 'refresh_token', 'authorization', 'cookie', 'cookies',
   'set-cookie', 'api_key', 'apikey', 'credential', 'credentials',
 ]);
 
@@ -32,7 +33,7 @@ function savedSecretLiterals() {
     if (secretCache.file === file && secretCache.mtimeMs === st.mtimeMs) {
       return secretCache.values;
     }
-    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    const parsed = readJsonStrict(file);
     const values = isRecord(parsed)
       ? Object.values(parsed)
         .filter((v) => typeof v === 'string' && v.length >= 4)
@@ -87,17 +88,27 @@ export function scrubText(value, limit = null) {
   return cleaned;
 }
 
-export function redact(value) {
-  if (Array.isArray(value)) return value.map((item) => redact(item));
+export function sanitizeSecrets(value, { mode = 'redact', keys = SENSITIVE_KEYS } = {}) {
+  if (Array.isArray(value)) return value.map((item) => sanitizeSecrets(item, { mode, keys }));
   if (isRecord(value)) {
     const out = {};
     for (const [key, item] of Object.entries(value)) {
-      out[key] = SENSITIVE_KEYS.has(String(key).toLowerCase()) ? '[REDACTED]' : redact(item);
+      const sensitive = keys.has(String(key).toLowerCase());
+      if (sensitive) {
+        if (mode === 'strip') continue;
+        out[key] = '[REDACTED]';
+      } else {
+        out[key] = sanitizeSecrets(item, { mode, keys });
+      }
     }
     return out;
   }
-  if (typeof value === 'string') return scrubText(value);
+  if (mode !== 'strip' && typeof value === 'string') return scrubText(value);
   return value;
+}
+
+export function redact(value) {
+  return sanitizeSecrets(value, { mode: 'redact' });
 }
 
 function stripWrapperFlags(argv) {

@@ -76,6 +76,15 @@ window.__ModuleLoader__.load({ id: 'dsh-plugin-autoskill', factory: (require) =>
     });
   }
 
+  function openBrowserTab(ctx, url) {
+    try {
+      ctx.sidebarRight.openTab('browser', { params: { url } });
+      return null;
+    } catch (error) {
+      return message(error);
+    }
+  }
+
   function navigation(ctx) {
     const routes = new Map([['autoskill-dashboard', 'dashboard']]);
     const listeners = new Set();
@@ -132,12 +141,7 @@ window.__ModuleLoader__.load({ id: 'dsh-plugin-autoskill', factory: (require) =>
         routes.set('autoskill-dashboard', page);
         emit();
         const origin = host.origin;
-        if (origin) {
-          try {
-            ctx.sidebarRight.openTab('browser', { params: { url: origin + '/#/' + page } });
-            return;
-          } catch { /* Fall back to the native panel below. */ }
-        }
+        if (origin && !openBrowserTab(ctx, origin + '/#/' + page)) return;
         ctx.layout.selectPanel('autoskill-dashboard');
         if (!host.origin) void refreshHost();
       },
@@ -462,14 +466,7 @@ window.__ModuleLoader__.load({ id: 'dsh-plugin-autoskill', factory: (require) =>
       return { autoskill: { store, navigation: nav } };
     };
     const panels = [['autoskill-dashboard', 'autoSkill 仪表盘', 'dashboard']];
-    const openBrowserTab = (url) => {
-      try {
-        ctx.sidebarRight.openTab('browser', { params: { url } });
-        return null;
-      } catch (error) {
-        return message(error);
-      }
-    };
+    const openTab = (url) => openBrowserTab(ctx, url);
     for (const [key, title, page] of panels) {
       const Panel = () => {
         const destination = React.useSyncExternalStore(nav.subscribe, () => nav.route(key), () => nav.route(key));
@@ -498,7 +495,7 @@ window.__ModuleLoader__.load({ id: 'dsh-plugin-autoskill', factory: (require) =>
           if (!pending) return;
           if (host.origin) {
             setPending(false);
-            if (openBrowserTab(host.origin + '/#/' + page)) ctx.layout.selectPanel(key);
+            if (openTab(host.origin + '/#/' + page)) ctx.layout.selectPanel(key);
           } else if (host.error) {
             setPending(false);
             ctx.layout.selectPanel(key);
@@ -516,7 +513,7 @@ window.__ModuleLoader__.load({ id: 'dsh-plugin-autoskill', factory: (require) =>
               setPending(true);
               return;
             }
-            if (openBrowserTab(current.origin + '/#/' + page)) return;
+            if (openTab(current.origin + '/#/' + page)) return;
             event.preventDefault();
             event.stopPropagation();
           };

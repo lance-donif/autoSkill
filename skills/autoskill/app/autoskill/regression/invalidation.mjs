@@ -1,22 +1,11 @@
 // Detect stale or invalidated cases when underlying inventory features, controls, or contracts change.
+import { caseIdOf, cleanText, normalizePath } from './shared.mjs';
 
 export const INVALIDATION_STATUS = Object.freeze({
   VALID_FOR_REPLAY: 'valid_for_replay',
   NEEDS_REPAIR: 'needs_repair',
   OBSOLETE: 'obsolete',
 });
-
-function cleanText(value) {
-  return String(value ?? '').trim();
-}
-
-function normalizePath(value) {
-  const raw = cleanText(value).replaceAll('\\', '/');
-  if (!raw) return '';
-  const withoutOrigin = raw.replace(/^https?:\/\/[^/]+/i, '');
-  const withoutQuery = withoutOrigin.split(/[?#]/, 1)[0];
-  return withoutQuery.replace(/\/+$/, '') || '/';
-}
 
 function extractObjectToken(item) {
   return item.id ?? item.name ?? item.endpoint ?? item.selector ?? item.value ?? item.route ?? item.feature ?? '';
@@ -31,10 +20,6 @@ function normalizeTokenSet(values, transform = (v) => cleanText(v).toLowerCase()
     if (token) out.add(token);
   }
   return out;
-}
-
-function caseIdOf(caseObj, index) {
-  return cleanText(caseObj?.case_id ?? caseObj?.id) || `case_${index + 1}`;
 }
 
 function extractCaseFeatures(caseObj) {

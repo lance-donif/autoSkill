@@ -1,10 +1,9 @@
 // Saved login state per project or scoped platform account.
-import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, unlinkSync } from 'node:fs';
+import { mkdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { write as writeStore } from './core/store.mjs';
 import { now } from './database.mjs';
-import { isFile, isRecord } from './files.mjs';
+import { isFile, isRecord, readJsonStrict, shortSha256 } from './files.mjs';
 import { withNamedLock } from './locking.mjs';
 import { localPath, workspace } from './paths.mjs';
 
@@ -25,21 +24,21 @@ function scope(projectId, { platformId = '', environmentId = '', accountId = '' 
   const aid = String(accountId || '').trim();
   if (pid && aid) {
     const key = `platform:${pid}:${envKey || 'default'}:${aid}`;
-    const digest = createHash('sha256').update(key, 'utf8').digest('hex').slice(0, 24);
+    const digest = shortSha256(key, 24);
     const folder = join(root, 'platform');
     mkdirSync(folder, { recursive: true });
     return [join(folder, `${digest}.json`), `platform:${digest}`];
   }
   if (aid) {
     const key = `scoped:${projectId}:${envKey || 'default'}:${aid}`;
-    const digest = createHash('sha256').update(key, 'utf8').digest('hex').slice(0, 24);
+    const digest = shortSha256(key, 24);
     const folder = join(root, 'scoped');
     mkdirSync(folder, { recursive: true });
     return [join(folder, `${digest}.json`), `scoped:${digest}`];
   }
   if (envKey) {
     const key = `env:${projectId}:${envKey}`;
-    const digest = createHash('sha256').update(key, 'utf8').digest('hex').slice(0, 24);
+    const digest = shortSha256(key, 24);
     const folder = join(root, 'scoped');
     mkdirSync(folder, { recursive: true });
     return [join(folder, `${digest}.json`), `env:${digest}`];
@@ -58,7 +57,7 @@ export function load(projectId, options = {}, rootDir = workspace()) {
   return withNamedLock('session', lockKey, () => {
     if (!isFile(file)) return {};
     try {
-      const data = JSON.parse(readFileSync(file, 'utf8'));
+      const data = readJsonStrict(file);
       return Object.hasOwn(data, 'sealed') ? {} : data;
     } catch {
       return {};
@@ -77,7 +76,7 @@ export function save(projectId, ui = null, variables = null, options = {}, rootD
     let current = {};
     if (isFile(file)) {
       try {
-        const raw = JSON.parse(readFileSync(file, 'utf8'));
+        const raw = readJsonStrict(file);
         current = Object.hasOwn(raw, 'sealed') ? {} : raw;
       } catch {
         current = {};

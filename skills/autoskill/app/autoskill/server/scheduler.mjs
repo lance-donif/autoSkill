@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import * as browserConfig from '../browser-config.mjs';
 import * as dataRefs from '../data-refs.mjs';
 import * as database from '../database.mjs';
+import { withTransaction } from '../database.mjs';
 import { maintenancePath, namedLockPath, withNamedLock } from '../locking.mjs';
 import { tryLock } from '../native-locks.mjs';
 import * as paths from '../paths.mjs';
@@ -18,6 +19,7 @@ import * as scheduleRules from '../schedule-rules.mjs';
 import * as taskContext from '../task-context.mjs';
 import * as taskState from '../task-state.mjs';
 import * as workspaceSettings from '../workspace-settings.mjs';
+import { pageResult } from './http.mjs';
 
 export {
   ackDelivery,
@@ -335,25 +337,17 @@ export function page(projectIds = null, { offset = 0, limit = 50, allItems = fal
     args = [...projectIds];
   }
   const query = `FROM tasks t LEFT JOIN projects p ON p.id = t.project_id LEFT JOIN runs u ON u.id = t.last_run_id WHERE ${where}`;
-  return database.withConnection((conn) => {
-    conn.exec('BEGIN');
-    try {
-      const total = conn.prepare(`SELECT COUNT(*) AS n FROM tasks t WHERE ${where}`).get(...args).n;
-      const pagingSql = readAll ? ' LIMIT -1 OFFSET ?' : ' LIMIT ? OFFSET ?';
-      const bindings = readAll ? [...args, offset] : [...args, limit, offset];
-      const rowsList = conn.prepare(
-        'SELECT t.*, COALESCE(p.name, t.project_id) project_name, u.status last_status, u.finished_at last_finished '
-        + query + ' ORDER BY t.enabled DESC, t.next_due IS NULL, t.next_due, t.created_at DESC' + pagingSql,
-      ).all(...bindings);
-      const items = pageViews(conn, rowsList);
-      conn.exec('COMMIT');
-      const more = offset + items.length < total;
-      return { items, total, has_more: more, next_offset: more ? offset + items.length : null };
-    } catch (error) {
-      if (conn.isTransaction) conn.exec('ROLLBACK');
-      throw error;
-    }
-  });
+  return database.withConnection((conn) => withTransaction(conn, () => {
+    const total = conn.prepare(`SELECT COUNT(*) AS n FROM tasks t WHERE ${where}`).get(...args).n;
+    const pagingSql = readAll ? ' LIMIT -1 OFFSET ?' : ' LIMIT ? OFFSET ?';
+    const bindings = readAll ? [...args, offset] : [...args, limit, offset];
+    const rowsList = conn.prepare(
+      'SELECT t.*, COALESCE(p.name, t.project_id) project_name, u.status last_status, u.finished_at last_finished '
+      + query + ' ORDER BY t.enabled DESC, t.next_due IS NULL, t.next_due, t.created_at DESC' + pagingSql,
+    ).all(...bindings);
+    const items = pageViews(conn, rowsList);
+    return pageResult(items, total, offset);
+  }, { immediate: false }));
 }
 
 function updateDefinition(taskId, spec, values, expected) {

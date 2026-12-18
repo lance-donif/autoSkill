@@ -1,9 +1,9 @@
 // Create portable Pages reports from frozen sample inputs, without running any cases.
-import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { withTempDir } from './lib/fs-utils.mjs';
+import { sha256Hex } from './lib/hash.mjs';
 import * as executionInputs from '../skills/autoskill/app/autoskill/execution-inputs.mjs';
 import * as reporting from '../skills/autoskill/app/autoskill/reporting.mjs';
 import * as taskWorkbook from '../skills/autoskill/app/autoskill/task-workbook.mjs';
@@ -35,10 +35,6 @@ const PREFIXES = {
   登录验证: 'DLYZ', 工单查询: 'GDCX', 库存查询: 'KCCX', 库存预警: 'KCYJ', 仓库: 'CK',
   服务: 'FW', 登录: 'DL', 工单: 'GD',
 };
-
-function sha256Hex(buf) {
-  return createHash('sha256').update(buf).digest('hex');
-}
 
 function frozenObservations(data) {
   if (!Object.hasOwn(data, '/observations/runoob')) return { observed: {}, frozen: {} };
@@ -380,8 +376,7 @@ export function enrichWorkbooks(data) {
     colors: taskWorkbook.COLORS,
     template_id: taskWorkbook.TEMPLATE_ID,
   };
-  const tmp = mkdtempSync(join(tmpdir(), 'autoskill-preview-books-'));
-  try {
+  withTempDir('autoskill-preview-books-', (tmp) => {
     for (const project of data['/projects']) {
       const path = projectReport(data, project, observed, frozen, tmp);
       if (project.id === 'stock-room') {
@@ -405,9 +400,7 @@ export function enrichWorkbooks(data) {
       const run = data[`/runs/${summary.id}`];
       runReport(data, run, byId[run.project_id], observed, frozen, tmp);
     }
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
+  });
   syncReportDownloads(data);
   data['/workbook-template'] = template;
 }

@@ -1,12 +1,11 @@
 // Export and import portable full/sync project share archives without secret leaks.
-import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { dirname, join, relative, resolve as resolvePath } from 'node:path';
 import { hasRealAssertion, ROOT, validateWithSchema } from './core/store.mjs';
 import { newId, now } from './database.mjs';
 import { validateProject as validateDomainProject } from './domain.mjs';
 import { resultCurrent } from './execution-inputs.mjs';
-import { atomicWrite, isDirectory, isFile, isInside, isRecord, readJson, stableJson } from './files.mjs';
+import { atomicWrite, isDirectory, isFile, isInside, isRecord, readJson, sha256, stableJson } from './files.mjs';
 import { localPath, projectsDir, workspace } from './paths.mjs';
 import { listAccounts, listPlatforms } from './platform-accounts.mjs';
 import * as projectCatalog from './project-catalog.mjs';
@@ -246,7 +245,7 @@ export function pack(
     size: bytes.length,
     mode: manifest.mode,
     projects: manifest.projects,
-    sha256: createHash('sha256').update(bytes).digest('hex'),
+    sha256: sha256(bytes),
   };
 }
 

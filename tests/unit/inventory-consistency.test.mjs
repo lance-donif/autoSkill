@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { startHttpServer } from '../support/http-harness.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
@@ -243,22 +243,14 @@ function buildFull12ControlMatrixFixture() {
 }
 
 async function startFixtureServer() {
-  const server = createServer((req, res) => {
+  const { url: baseUrl, close } = await startHttpServer((req, res) => {
     const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
     const itemMatch = /^\/items\/([^/]+)$/.exec(reqUrl.pathname);
     const id = itemMatch ? itemMatch[1] : 'default';
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     res.end(buildItemPageHtml(id));
   });
-  await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
-  const { port } = server.address();
-  return {
-    baseUrl: `http://127.0.0.1:${port}`,
-    close: () => {
-      server.closeAllConnections?.();
-      return new Promise((resolveClose) => server.close(resolveClose));
-    },
-  };
+  return { baseUrl, close };
 }
 
 async function attachDriverForDiscovery(page) {

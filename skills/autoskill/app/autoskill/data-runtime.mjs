@@ -1,11 +1,10 @@
 // A relocation journal preserves historical evidence and prevents replaying an in-flight operation.
-import { randomUUID } from 'node:crypto';
 import { closeSync, existsSync, fsyncSync, globSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { databasePath, hasTable, now, schemaVersion, transaction } from './database.mjs';
 import { resolve as resolveRef } from './data-refs.mjs';
-import { canonicalPath, isFile, isRecord, readJson, sha256, writeJson } from './files.mjs';
+import { canonicalPath, hexId, isFile, isRecord, readJson, sha256, sha256File, writeJson } from './files.mjs';
 import { withMaintenance } from './locking.mjs';
 import { localPath } from './paths.mjs';
 import { legacyMatches, locationId, machineId, owns, readLocation } from './runtime-identity.mjs';
@@ -89,7 +88,7 @@ function workflowChanges(connection, event, runs) {
   }
   for (const row of rows(connection, 'workflow_operations', "side_effect=1 AND state IN ('intended','unknown')")) {
     if (identities.has(row.item_id)) {
-      change(event, 'workflow_operations', row, { state: 'unknown', receipt_token: `relocated-${randomUUID().replaceAll('-', '')}` });
+      change(event, 'workflow_operations', row, { state: 'unknown', receipt_token: `relocated-${hexId()}` });
     }
   }
   for (const row of rows(connection, 'workflow_runtime')) {
@@ -132,7 +131,7 @@ const pendingPath = (root) => join(localPath(root), 'relocation-pending.json');
 const eventPath = (root, id) => join(localPath(root), 'relocations', id, 'event.json');
 
 function prepare(root, previous, current) {
-  const id = randomUUID().replaceAll('-', '');
+  const id = hexId();
   const event = { schema_version: 1, id, at: now(), previous_location: previous, location: current,
     original_rows: {}, updates: [], runtime_files: [] };
   if (isFile(databasePath(root))) {
@@ -147,7 +146,7 @@ function prepare(root, previous, current) {
   event.tasks = event.original_rows.tasks ?? [];
   const file = eventPath(root, id);
   durableJson(file, event, root);
-  durableJson(pendingPath(root), { event_id: id, sha256: sha256(readFileSync(file)) }, root);
+  durableJson(pendingPath(root), { event_id: id, sha256: sha256File(file) }, root);
   return event;
 }
 

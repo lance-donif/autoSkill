@@ -13,31 +13,22 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
+import { readJson, writeJson } from './lib/fs-utils.mjs';
+import { sha256Bytes, sha256File as sha256 } from './lib/hash.mjs';
+import { isInside } from './lib/path-utils.mjs';
+
+export { isInside, sha256, sha256Bytes };
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const NODE_VERSION = '24.15.0';
 export const CHROME_VERSION = '157.0.8103.78';
-
-export function sha256(filePath) {
-  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
-}
-
-export function sha256Bytes(buf) {
-  return createHash('sha256').update(buf).digest('hex');
-}
-
-export function isInside(parent, child) {
-  const base = resolve(parent);
-  const full = resolve(child);
-  return full === base || full.startsWith(base + (process.platform === 'win32' ? '\\' : '/')) || full.startsWith(base + '/');
-}
 
 export async function fetchFile(url, target) {
   mkdirSync(dirname(target), { recursive: true });
   const sourceFile = `${target}.source.json`;
   let cached = null;
   try {
-    cached = JSON.parse(readFileSync(sourceFile, 'utf8'));
+    cached = readJson(sourceFile);
   } catch {
     cached = null;
   }
@@ -65,7 +56,7 @@ export async function fetchFile(url, target) {
   };
   renameSync(partial, target);
   const sourcePartial = `${sourceFile}.part`;
-  writeFileSync(sourcePartial, JSON.stringify(result, null, 2) + '\n', 'utf8');
+  writeJson(sourcePartial, result);
   renameSync(sourcePartial, sourceFile);
   return result;
 }
@@ -105,7 +96,7 @@ function matchesPlatform(entry, osName, cpuName) {
 export async function fetchLockedNpmPackages(assets, target) {
   const lockPath = join(ROOT, 'package-lock.json');
   const lockSha = sha256(lockPath);
-  const lock = JSON.parse(readFileSync(lockPath, 'utf8'));
+  const lock = readJson(lockPath);
   const { os, cpu, koffi } = targetParts(target);
   const npmDir = join(assets, 'npm');
   mkdirSync(npmDir, { recursive: true });

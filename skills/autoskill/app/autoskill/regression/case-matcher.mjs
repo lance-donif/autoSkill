@@ -1,5 +1,6 @@
 // Match impacted features, routes, modules, and APIs to project cases and determine replay eligibility.
 import { INVALIDATION_STATUS } from './invalidation.mjs';
+import { caseIdOf, cleanText, normalizePath, toLowerSet } from './shared.mjs';
 
 export const IMPACT_LEVELS = Object.freeze({
   DIRECT: 'direct_impact',
@@ -15,32 +16,6 @@ export const REPLAY_MODES = Object.freeze({
 
 const CORE_TAG_RE = /^(?:p0|core|smoke|auth|login|sso|critical|核心|冒烟|登录|鉴权|认证)$/i;
 const CORE_TITLE_RE = /(?:登录|鉴权|认证|核心|冒烟|auth|login|smoke|checkout|payment)/i;
-
-function cleanText(value) {
-  return String(value ?? '').trim();
-}
-
-function normalizePath(value) {
-  const raw = cleanText(value).replaceAll('\\', '/');
-  if (!raw) return '';
-  const withoutOrigin = raw.replace(/^https?:\/\/[^/]+/i, '');
-  const withoutQuery = withoutOrigin.split(/[?#]/, 1)[0];
-  return withoutQuery.replace(/\/+$/, '') || '/';
-}
-
-function toLowerSet(values, transform = (v) => cleanText(v).toLowerCase()) {
-  const items = Array.isArray(values) || values instanceof Set ? [...values] : (values ? [values] : []);
-  const set = new Set();
-  for (const item of items) {
-    const token = transform(item);
-    if (token) set.add(token);
-  }
-  return set;
-}
-
-function caseIdOf(caseObj, index) {
-  return cleanText(caseObj?.case_id ?? caseObj?.id) || `case_${index + 1}`;
-}
 
 function pathMatches(candidate, target) {
   if (!candidate || !target) return false;

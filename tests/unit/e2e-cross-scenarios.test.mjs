@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createServer } from 'node:http';
+import { closeHttpServer, startHttpServer } from '../support/http-harness.mjs';
 import { after, describe, it } from 'node:test';
 import { attachContext } from '../../plugin/host-context.mjs';
 import { toolDefinitions } from '../../plugin/host-tools.mjs';
@@ -29,7 +29,7 @@ const SKIP_REASON = !CHROMIUM_PATH || !existsSync(CHROMIUM_PATH) ? '需安装 Ch
 async function startIframeCrudApp() {
   const items = [];
   let loggedIn = false;
-  const server = createServer(async (req, res) => {
+  const { url: rawUrl, close } = await startHttpServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     if (url.pathname === '/api/login' && req.method === 'POST') {
       loggedIn = true;
@@ -132,14 +132,9 @@ async function startIframeCrudApp() {
         };
       </script></body></html>`);
   });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const addr = server.address();
   return {
-    baseUrl: toBrowserLoopbackUrl(`http://127.0.0.1:${addr.port}`),
-    close: () => {
-      server.closeAllConnections?.();
-      return new Promise((resolve) => server.close(resolve));
-    },
+    baseUrl: toBrowserLoopbackUrl(rawUrl),
+    close,
   };
 }
 
@@ -274,8 +269,7 @@ describe('Cross-scenario E2E verification suite', () => {
         const rendered = JSON.parse(taskTool.output.render({ operation: 'coverage.gaps', request_id: 'g1', payload: {} }, structuredClone(projVal))[0].text);
         assert.deepEqual(rendered.data.gaps, { total: 1, by_priority: { P0: 1 } });
       } finally {
-        shop.closeAllConnections?.();
-        await new Promise((resolve) => shop.close(resolve));
+        await closeHttpServer(shop);
       }
     });
   });
@@ -283,7 +277,7 @@ describe('Cross-scenario E2E verification suite', () => {
   it('E2E-3: 共享项目 -> 复用资产 -> 并发回归 -> 缺陷注入失败 -> 恢复通过', async () => {
     await withTempWorkspace(async (root) => {
       let injectDefect = true;
-      const srv = createServer((req, res) => {
+      const srv = await startHttpServer((req, res) => {
         if (req.url === '/api/health') {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true, amount: injectDefect ? 99 : 100 }));
@@ -292,8 +286,7 @@ describe('Cross-scenario E2E verification suite', () => {
         res.writeHead(404);
         res.end();
       });
-      await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
-      const baseUrl = `http://127.0.0.1:${srv.address().port}`;
+      const baseUrl = srv.url;
       try {
         projects.createProject('shared-p', baseUrl, '', 'shared-p', root);
         upsertAccount('acc-1', { username: 'u1', password: 'mock-p1', variables: { buyer: 'u1' } }, root);
@@ -324,8 +317,7 @@ describe('Cross-scenario E2E verification suite', () => {
         const retryDone = await runner.execute(retryRun.id);
         assert.equal(retryDone.status, 'Pass');
       } finally {
-        srv.closeAllConnections?.();
-        await new Promise((resolve) => srv.close(resolve));
+        await srv.close();
       }
     });
   });

@@ -1,5 +1,13 @@
 // Native and PTC executors consume these same public ToolDefinitions.
-import { boundItems, contextBudget, fitJsonObject, truncateText } from './context-budget.mjs';
+import {
+  boundItems,
+  contextBudget,
+  fitJsonObject,
+  formatQuirkText,
+  normalizeGapCounts,
+  PRIORITY_BUCKETS,
+  truncateText,
+} from './context-budget.mjs';
 import { compactCoverageSummary, compactFeatureRef, extractLifecycleState } from './host-journal.mjs';
 import {
   ALLOWED_BROWSER_COMMANDS,
@@ -344,14 +352,7 @@ function slimPageView(source, args = null) {
 
   if (typeof data.snapshot === 'string') {
     const { removedRefs: _removed, removed_refs: _removedAlt, snapshot, ...rest } = data;
-    if (snapshot.length <= budget) {
-      return { ...value, data: { ...rest, snapshot } };
-    }
-    const rows = fitPage(
-      snapshot.split('\n').map((line) => slimSnapshotLine(line, budget > PAGE_VIEW_CHARS ? 48 : 40)),
-      budget,
-    );
-    return { ...value, data: { ...rest, snapshot: rows.join('\n') } };
+    return { ...value, data: { ...rest, snapshot: compactSnapshotValue(snapshot, budget) } };
   }
   if (data.changes !== undefined) return { ...value, data: { ...data, changes: changeRows(data.changes) } };
   if (Array.isArray(data.visible_controls)) return slimDiscoveryControls(value, data, budget);
@@ -378,7 +379,6 @@ const COMPACT_ENTRY_KEYS = [
 ];
 
 const PAGE_META_KEYS = ['total', 'returned', 'offset', 'limit', 'has_more', 'next_cursor', 'revision_changed'];
-const PRIORITY_BUCKETS = ['P0', 'P1', 'P2', 'P3'];
 
 function slimCompactEntry(entry) {
   if (typeof entry === 'string') return truncateText(entry, 120);
@@ -429,37 +429,6 @@ function pickCompactList(data, keys, maxItems) {
     }
   }
   return null;
-}
-
-function normalizeGapsCounts(rawGaps) {
-  if (!isObject(rawGaps)) return undefined;
-  const directPri =
-    !isObject(rawGaps.by_priority)
-    && !isObject(rawGaps.by_priority_counts)
-    && PRIORITY_BUCKETS.some((k) => Object.hasOwn(rawGaps, k))
-      ? Object.fromEntries(PRIORITY_BUCKETS.filter((k) => Object.hasOwn(rawGaps, k)).map((k) => [k, rawGaps[k]]))
-      : null;
-  const rawByPri = isObject(rawGaps.by_priority_counts)
-    ? rawGaps.by_priority_counts
-    : (isObject(rawGaps.by_priority) ? rawGaps.by_priority : directPri);
-  const normByPri = isObject(rawByPri)
-    ? Object.fromEntries(
-        Object.entries(rawByPri).map(([k, v]) => [k, Array.isArray(v) ? v.length : (Number(v) || 0)]),
-      )
-    : undefined;
-  const total =
-    rawGaps.total !== undefined
-      ? Number(rawGaps.total) || 0
-      : Array.isArray(rawGaps.items)
-        ? rawGaps.items.length
-        : normByPri
-          ? Object.values(normByPri).reduce((sum, count) => sum + count, 0)
-          : undefined;
-  if (!normByPri && total === undefined) return undefined;
-  return {
-    total: total ?? 0,
-    ...(normByPri ? { by_priority: normByPri } : {}),
-  };
 }
 
 function compactPageMeta(rawPage) {
@@ -604,8 +573,13 @@ function slimCoverageResult(value, budget, args = null) {
   if (currentCase) summary.current_case = currentCase;
   const nextFeature = lifecycle.next_pending_feature ?? compactFeatureRef(data.next_pending_feature ?? data.next_feature ?? data.feature);
   if (nextFeature) summary.next_pending_feature = nextFeature;
-  const gapsSummary = normalizeGapsCounts(data.gaps);
-  if (gapsSummary) summary.gaps = gapsSummary;
+  const normGaps = isObject(data.gaps) ? normalizeGapCounts(data.gaps) : null;
+  if (normGaps) {
+    summary.gaps = {
+      total: normGaps.total,
+      ...(normGaps.by_priority ? { by_priority: normGaps.by_priority } : {}),
+    };
+  }
   if (isObject(data.qa_depth_audit)) {
     summary.qa_depth_audit = {
       overall_score: data.qa_depth_audit.overall_score,
@@ -899,13 +873,8 @@ function formatSubmitDiagnostics(data) {
   const quirks = Array.isArray(data?.known_quirks) ? data.known_quirks : [];
   const quirkTexts = quirks
     .slice(0, 2)
-    .map((q) => {
-      if (typeof q === 'string') return q.trim();
-      if (isObject(q)) return [q.title, q.content || q.note || q.dismiss_text].filter(Boolean).join(':').trim();
-      return '';
-    })
-    .filter(Boolean)
-    .map((s) => truncateText(s, 110));
+    .map((q) => formatQuirkText(q, 110))
+    .filter(Boolean);
   if (quirkTexts.length) parts.push(`已知坑点:[${quirkTexts.join(' | ')}]`);
   return parts.length ? ` | 诊断: ${parts.join('；')}` : '';
 }
@@ -1092,18 +1061,29 @@ function validate(args, field, values, keys) {
   if (args.binding_id !== undefined && typeof args.binding_id !== 'string') throw problem('validation_error', 'binding_id 需要是文字');
 }
 
+function buildPresentation(operation, result, { okPrefix, errPrefix, rawInput }) {
+  const title = result ? (result.isError ? errPrefix : okPrefix) + operation : 'autoSkill：' + operation;
+  return { card: 'generic', title, ...(result ? {} : { kind: 'other', rawInput }) };
+}
+
 function presentation(args, result) {
   const meta = result?.meta?.autoskill;
   const operation = meta?.operation ?? args?.operation ?? args?.resource;
   if (typeof operation !== 'string') return undefined;
-  const title = result ? (result.isError ? 'autoSkill 调用未完成：' : 'autoSkill 回执：') + operation : 'autoSkill：' + operation;
-  return { card: 'generic', title, ...(result ? {} : { kind: 'other', rawInput: { operation, binding_id: args.binding_id } }) };
+  return buildPresentation(operation, result, {
+    okPrefix: 'autoSkill 回执：',
+    errPrefix: 'autoSkill 调用未完成：',
+    rawInput: { operation, binding_id: args.binding_id },
+  });
 }
 
 function browserPresentation(args, result) {
   const op = 'browser.' + (args?.args?.[0] ?? 'raw');
-  const title = result ? (result.isError ? 'autoSkill 浏览器未完成：' : 'autoSkill 浏览器：') + op : 'autoSkill：' + op;
-  return { card: 'generic', title, ...(result ? {} : { kind: 'other', rawInput: { args: args?.args, session: args?.session } }) };
+  return buildPresentation(op, result, {
+    okPrefix: 'autoSkill 浏览器：',
+    errPrefix: 'autoSkill 浏览器未完成：',
+    rawInput: { args: args?.args, session: args?.session },
+  });
 }
 
 function cancellationContent(exec, result, observed) {

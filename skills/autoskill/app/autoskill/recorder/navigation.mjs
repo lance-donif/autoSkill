@@ -1,4 +1,5 @@
 // Keep one Playwright CDP attachment for a whole navigation goal. Browser refs never leave this call.
+import { sameOriginOrHttpsUpgrade } from '../core/url.mjs';
 import { classifyActionSafety } from '../exploration/safety.mjs';
 import { recordExplorationTransition } from '../exploration/transition.mjs';
 import { DOM_JS } from './context.mjs';
@@ -6,16 +7,7 @@ import { DOM_JS } from './context.mjs';
 const selectedNode = new Function('el', 'return (' + DOM_JS + ')(el.ownerDocument).describe(el)');
 const navigation = 'a[href],button,[role="button"],[role="tab"],[role="menuitem"],[role="link"],input,textarea,[role="textbox"],select';
 
-export function sameOriginOrHttpsUpgrade(actual, expected) {
-  try {
-    const a = new URL(actual);
-    const e = new URL(expected);
-    if (a.origin === e.origin) return true;
-    return e.protocol === 'http:' && !e.port && a.protocol === 'https:' && !a.port && a.hostname === e.hostname;
-  } catch {
-    return false;
-  }
-}
+export { sameOriginOrHttpsUpgrade };
 
 function checkExplorationSafety(target, origin, options) {
   const safety = options?.safety;

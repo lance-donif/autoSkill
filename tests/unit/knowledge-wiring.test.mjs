@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { closeHttpServer, startHttpServer } from '../support/http-harness.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -62,19 +62,15 @@ describe('STAIR knowledge readSection & toc end-to-end wiring (plugin, HTTP, CLI
     );
 
     const app = appMod.createApp({ root: workDir });
-    server = createServer((req, res) => {
+    const fixture = await startHttpServer((req, res) => {
       paths.withWorkspace(workDir, () => app.handle(req, res));
     });
-    await new Promise((done) => server.listen(0, '127.0.0.1', done));
-    const { port } = server.address();
-    baseUrl = `http://127.0.0.1:${port}`;
+    server = fixture.server;
+    baseUrl = fixture.url;
   });
 
   after(async () => {
-    if (server) {
-      server.closeAllConnections?.();
-      await new Promise((done) => server.close(() => done()));
-    }
+    await closeHttpServer(server);
     if (prevWorkspace === undefined) delete process.env.AUTOSKILL_WORKSPACE;
     else process.env.AUTOSKILL_WORKSPACE = prevWorkspace;
     rmSync(workDir, { recursive: true, force: true });

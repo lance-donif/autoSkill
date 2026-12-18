@@ -1,10 +1,10 @@
 import { fromBrowserLoopbackUrl } from './browser-config.mjs';
 // Per-session single-track draft recorder and physical execution gate for raw browser actions.
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { withNamedLock } from './locking.mjs';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { isRecord } from './files.mjs';
+import { isRecord, readJsonStrict, shortSha256 } from './files.mjs';
 import { routeKey } from './observed-testids.mjs';
 import { workspace } from './paths.mjs';
 import * as candidatePublication from './candidate-publication.mjs';
@@ -274,7 +274,7 @@ export function looksLikeLoginDraft(draft) {
 export function readDraft(session, { root = workspace() } = {}) {
   const file = draftFile(session, root);
   if (!existsSync(file)) return hydrateDraft(session);
-  try { return hydrateDraft(session, JSON.parse(readFileSync(file, 'utf8'))); } catch { return hydrateDraft(session); }
+  try { return hydrateDraft(session, readJsonStrict(file)); } catch { return hydrateDraft(session); }
 }
 
 const EMPTY_CASE_CONTEXT = { mode: '', design_id: '', scenario_id: '', design_hash: '' };
@@ -1458,12 +1458,12 @@ export function findDraftForHostSession(hostSessionId, {
   if (!hostId && !taskId && !wantedAgentId && !wantedBindingId) return null;
   const folder = draftsDir(root);
   if (!existsSync(folder)) return null;
-  const expectedDshSess = hostId ? `dsh-${createHash('sha256').update(JSON.stringify(hostId)).digest('hex').slice(0, 12)}` : '';
+  const expectedDshSess = hostId ? `dsh-${shortSha256(JSON.stringify(hostId))}` : '';
   const candidates = [];
   for (const name of readdirSync(folder)) {
     if (!name.endsWith('.json')) continue;
     let draft;
-    try { draft = hydrateDraft(name.slice(0, -5), JSON.parse(readFileSync(join(folder, name), 'utf8'))); } catch { continue; }
+    try { draft = hydrateDraft(name.slice(0, -5), readJsonStrict(join(folder, name))); } catch { continue; }
     if (wantedAgentId && draft.agent_id !== wantedAgentId) continue;
     if (wantedBindingId && draft.binding_id && draft.binding_id !== wantedBindingId) continue;
     if (projId && draft.project_id && draft.project_id !== projId) continue;

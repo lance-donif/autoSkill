@@ -15,9 +15,10 @@ import { attachContext } from '../../../plugin/host-context.mjs';
 import { HostService } from '../../../plugin/host-service.mjs';
 import { toolDefinitions } from '../../../plugin/host-tools.mjs';
 import { killProcessTree, runtimeContext, runtimeSpec } from '../../../plugin/index.mjs';
+import { TRAILER_SPLIT_RE } from '../dsh-assertions.mjs';
+import { readJsonBody, sendJson } from '../http-harness.mjs';
 
-export const TRAILER_SPLIT_RE =
-  /\n(?=\[(?:最小合法示例|交付|回放|未入库告警|进度|步骤状态|未完成门禁|阻塞放行)\])/;
+export { TRAILER_SPLIT_RE };
 
 const EXACT_PROB_DENOM = 1_048_576; // 2^20: guarantees exact IEEE-754 binary64 addition to 1.0
 const NAV_VERB_PREFIX_RE = /^(?:请|先|去|进入|打开|点击|前往|切换到|跳转到)+/u;
@@ -363,18 +364,6 @@ function applyActiveFault(faultState, res, model) {
   return true;
 }
 
-async function readJsonRequest(req) {
-  const chunks = [];
-  for await (const chunk of req) chunks.push(chunk);
-  const raw = Buffer.concat(chunks).toString('utf8');
-  return raw ? JSON.parse(raw) : {};
-}
-
-function sendJson(res, status, payload) {
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
-  res.end(JSON.stringify(payload));
-}
-
 async function handleMockJevPost(req, res, state) {
   const auth = req.headers.authorization;
   if (auth && auth !== `Bearer ${state.key}`) {
@@ -383,7 +372,7 @@ async function handleMockJevPost(req, res, state) {
   }
   let payload;
   try {
-    payload = await readJsonRequest(req);
+    payload = await readJsonBody(req);
   } catch {
     sendJson(res, 400, { error: 'invalid_json' });
     return;

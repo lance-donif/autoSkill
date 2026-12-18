@@ -1,7 +1,6 @@
 // Durable idempotency receipts and structured errors for host operations.
-import { createHash, randomUUID } from 'node:crypto';
 import { now } from './database.mjs';
-import { stableJson } from './files.mjs';
+import { hexId, sha256, stableJson } from './files.mjs';
 
 export const SCHEMA = `
 CREATE TABLE IF NOT EXISTS workflow_requests (
@@ -23,11 +22,11 @@ export function packed(value) {
 }
 
 export function digest(value) {
-  return createHash('sha256').update(packed(value), 'utf8').digest('hex');
+  return sha256(packed(value));
 }
 
 export function identifier(prefix) {
-  return `${prefix}-${randomUUID().replaceAll('-', '')}`;
+  return hexId(`${prefix}-`);
 }
 
 export function deadline(seconds) {

@@ -1,12 +1,11 @@
 // Bind complete design rows to frozen candidates and exact runs without requiring publication.
-import { randomUUID } from 'node:crypto';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { readdirSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import * as candidatePublication from './candidate-publication.mjs';
 import * as dataRefs from './data-refs.mjs';
 import { now, one, rows as queryRows } from './database.mjs';
 import * as executionInputs from './execution-inputs.mjs';
-import { canonicalPath, isDirectory, isFile, isRecord } from './files.mjs';
+import { canonicalPath, hexId, isDirectory, isFile, isRecord, readJsonStrict } from './files.mjs';
 import { withNamedLock } from './locking.mjs';
 import { localPath, workspace } from './paths.mjs';
 import * as plan from './plan.mjs';
@@ -36,7 +35,7 @@ export function _read({ root = workspace() } = {}) {
     const st = statSync(file);
     const hit = _readCache.get(file);
     if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.value;
-    const value = JSON.parse(readFileSync(file, 'utf8'));
+    const value = readJsonStrict(file);
     _readCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, value });
     return value;
   } catch {
@@ -100,7 +99,7 @@ function taskBindingFiles(root = workspace()) {
 
 export function forRun(runId, { root = workspace() } = {}) {
   for (const file of taskBindingFiles(root)) {
-    const value = JSON.parse(readFileSync(file, 'utf8'));
+    const value = readJsonStrict(file);
     if (value.bindings.some((entry) => entry.task_id === value.task_id && entry.run_id === runId)) {
       return value;
     }
@@ -128,7 +127,7 @@ function registryPath(root = workspace()) {
 export function register(value, { root = workspace() } = {}) {
   withNamedLock('case-plans', 'registered', () => {
     const file = registryPath(root);
-    const rows = isFile(file) ? JSON.parse(readFileSync(file, 'utf8')) : [];
+    const rows = isFile(file) ? readJsonStrict(file) : [];
     const entry = {
       project_id: value.project_id,
       session: value.session,
@@ -146,13 +145,13 @@ export const DEFAULT_SESSION_SENTINEL = '__default__';
 export function registered(projectId, session = '', { root = workspace() } = {}) {
   const file = registryPath(root);
   taskState._watch(file);
-  const values = isFile(file) ? JSON.parse(readFileSync(file, 'utf8')) : [];
+  const values = isFile(file) ? readJsonStrict(file) : [];
   const matches = [];
   for (const value of [...values].reverse()) {
     const folder = _folder(value.folder, root);
     const bindingFile = join(folder, 'execution-bindings.json');
     if (value.project_id !== projectId || !isFile(bindingFile)) continue;
-    const stored = JSON.parse(readFileSync(bindingFile, 'utf8'));
+    const stored = readJsonStrict(bindingFile);
     if (stored.task_id === value.task_id && stored.project_id === projectId) {
       matches.push({ ...value, folder });
     }
@@ -180,11 +179,11 @@ export function retest(projectId, options = {}) {
   const matches = [];
   for (const entry of sessions) {
     const folder = entry.folder;
-    let value = JSON.parse(readFileSync(join(folder, 'execution-bindings.json'), 'utf8'));
+    let value = readJsonStrict(join(folder, 'execution-bindings.json'));
     if (taskId && value.task_id !== taskId) {
       const archived = join(folder, 'execution-tasks', taskId, 'bindings.json');
       if (!isFile(archived)) continue;
-      value = JSON.parse(readFileSync(archived, 'utf8'));
+      value = readJsonStrict(archived);
     }
     if (value.project_id !== projectId || (taskId && value.task_id !== taskId)) continue;
     if (requirement && requirement.trim().toLowerCase() !== (value.requirement || '').trim().toLowerCase()) continue;
@@ -311,7 +310,7 @@ export function initialize(projectId, info, items, destination, options = {}) {
     taskId = null, sourceDocHash = null, requirement = null,
     designVersion = null, designHash = null, root = workspace(),
   } = options;
-  const tid = taskId || `plan-${randomUUID().replaceAll('-', '')}`;
+  const tid = taskId || hexId('plan-');
   const destStr = String(destination);
   const dotIdx = destStr.lastIndexOf('.');
   const stem = dotIdx === -1 ? destStr : destStr.slice(0, dotIdx);
@@ -507,7 +506,7 @@ export function bindBatch(entries, projectId, { candidateId = null, root = works
     const rowById = new Map(shown.cases.map((item) => [item.id, item]));
     let value = _read({ root });
     if (!value || value.project_id !== projectId) {
-      const destination = join(plan._folder(root), 'exports', `functional-design-${randomUUID().replaceAll('-', '').slice(0, 16)}.xlsx`);
+      const destination = join(plan._folder(root), 'exports', `functional-design-${hexId('', 16)}.xlsx`);
       initialize(projectId, projects.get(projectId, { root }), shown.cases, destination, {
         taskId: shown.draft_task_id ?? null,
         root,
@@ -905,7 +904,7 @@ export function previousDeliveries(projectId, session, { root = workspace() } = 
   const active = _read({ root });
   const rows = [];
   for (const file of taskBindingFiles(root)) {
-    const value = JSON.parse(readFileSync(file, 'utf8'));
+    const value = readJsonStrict(file);
     if (value.project_id !== projectId || value.session !== session || (active && value.task_id === active.task_id)) {
       continue;
     }
@@ -916,7 +915,7 @@ export function previousDeliveries(projectId, session, { root = workspace() } = 
       report = selectedReport(value, root);
       if (!report) continue;
       reportId = report.report_id;
-      const snapshot = JSON.parse(readFileSync(join(taskReports._folder(reportId, root), 'snapshot.json'), 'utf8'));
+      const snapshot = readJsonStrict(join(taskReports._folder(reportId, root), 'snapshot.json'));
       if (report.task_id !== value.task_id || snapshot.task_id !== value.task_id || snapshot.project_id !== projectId) {
         throw new Error('报告归属与原设计任务不一致，未提供其他任务的文件');
       }

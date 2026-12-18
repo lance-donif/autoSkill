@@ -79,7 +79,7 @@ import { register as registerData } from './data.mjs';
 import { register as registerDiagnostics } from './diagnostics.mjs';
 import { register as registerExecutionRequests } from './execution-requests.mjs';
 import { register as registerHostContext } from './host-context.mjs';
-import { DashboardApp, FileResponse, HttpException, JSONResponse, Response } from './http.mjs';
+import { DashboardApp, FileResponse, HttpException, JSONResponse, Response, decodeIdentityHeader, extractRequestIdentity, identityHeader } from './http.mjs';
 import { etagMatches } from './http-cache.mjs';
 import * as jobs from './jobs.mjs';
 import { register as registerLoadTesting } from './load-testing.mjs';
@@ -113,8 +113,6 @@ function readPackageVersion() {
 }
 
 const __version__ = readPackageVersion();
-const BASE64_URL = /^[+/_a-zA-Z0-9-]*={0,2}$/;
-const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 const RAW_DENIED = new Set([
   'install', 'upgrade', 'update', 'doctor', 'skills', 'connect', 'dashboard', 'auth', 'state', 'cookies',
@@ -344,32 +342,6 @@ function httpOrigin(value) {
 
 function originHost(originKey) {
   return originKey.slice(originKey.indexOf(':') + 1, originKey.lastIndexOf(':'));
-}
-
-function identityHeader(request, name) {
-  const encoded = request.headers.get(`${name}-b64`);
-  if (encoded === null || encoded === undefined) return request.headers.get(name);
-  if (!BASE64_URL.test(encoded) || encoded.replace(/=+$/, '').length % 4 === 1) {
-    throw new Error('会话标识的 Base64 UTF-8 编码无效');
-  }
-  const buf = Buffer.from(encoded, 'base64');
-  if (buf.toString('base64url') !== encoded.replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '')) {
-    throw new Error('会话标识的 Base64 UTF-8 编码无效');
-  }
-  try {
-    return UTF8_DECODER.decode(buf);
-  } catch {
-    throw new Error('会话标识的 Base64 UTF-8 编码无效');
-  }
-}
-
-function decodeIdentityHeader(request, name) {
-  if (!request?.headers || typeof request.headers.get !== 'function') return '';
-  try {
-    return String(identityHeader(request, name) || '').trim();
-  } catch {
-    return String(request.headers.get(name) || '').trim();
-  }
 }
 
 function logHttp(method, path, status, started, { errorCode = null, errorMsg = null, exc = null } = {}) {
@@ -730,71 +702,26 @@ function extractRulesByKind(raw, kind) {
   return [];
 }
 
-function safeSiteKnowledgeDigest(projectId, { url = '', route = '', maxChars = 800 } = {}) {
-  if (!projectId || typeof knowledgeSync.buildSiteKnowledgeDigest !== 'function') return null;
+function callKnowledgeSync(name, projectId, args, fallback = null) {
+  const fn = knowledgeSync[name];
+  if (!projectId || typeof fn !== 'function') return fallback;
   try {
-    const digest = knowledgeSync.buildSiteKnowledgeDigest(projectId, { url, route, maxChars });
-    if (typeof digest === 'string') return digest.trim() || null;
-    if (isRecord(digest) && Object.keys(digest).length) return digest;
-  } catch { /* best-effort knowledge digest */ }
-  return null;
-}
-
-function safeLookupRuntimeRules(projectId, { url = '', route = '', overlaySelector = '' } = {}) {
-  if (!projectId || typeof knowledgeSync.lookupRuntimeRules !== 'function') return null;
-  try {
-    return knowledgeSync.lookupRuntimeRules(projectId, { url, route, overlaySelector }) ?? null;
+    const res = fn(projectId, args);
+    if (name === 'buildSiteKnowledgeDigest') {
+      if (typeof res === 'string') return res.trim() || fallback;
+      if (isRecord(res) && Object.keys(res).length) return res;
+      return fallback;
+    }
+    if (name === 'queryErrorQuirks') {
+      const list = Array.isArray(res)
+        ? res
+        : (Array.isArray(res?.items) ? res.items : (Array.isArray(res?.matches) ? res.matches : (Array.isArray(res?.quirks) ? res.quirks : [])));
+      const limit = args?.limit ?? 2;
+      return list.filter(Boolean).slice(0, limit);
+    }
+    return res ?? fallback;
   } catch {
-    return null;
-  }
-}
-
-function safeQueryErrorQuirks(projectId, { route = '', errorCode = '', target = '', limit = 2 } = {}) {
-  if (!projectId || typeof knowledgeSync.queryErrorQuirks !== 'function') return [];
-  try {
-    const res = knowledgeSync.queryErrorQuirks(projectId, { route, errorCode, target, limit });
-    const list = Array.isArray(res)
-      ? res
-      : (Array.isArray(res?.items) ? res.items : (Array.isArray(res?.matches) ? res.matches : (Array.isArray(res?.quirks) ? res.quirks : [])));
-    return list.filter(Boolean).slice(0, limit);
-  } catch {
-    return [];
-  }
-}
-
-function safeDistillModalDismissal(projectId, payload) {
-  if (!projectId || typeof knowledgeSync.distillModalDismissal !== 'function') return null;
-  try {
-    return knowledgeSync.distillModalDismissal(projectId, payload) ?? null;
-  } catch {
-    return null;
-  }
-}
-
-function safeDistillFrameMap(projectId, payload) {
-  if (!projectId || typeof knowledgeSync.distillFrameMap !== 'function') return null;
-  try {
-    return knowledgeSync.distillFrameMap(projectId, payload) ?? null;
-  } catch {
-    return null;
-  }
-}
-
-function safeDistillNavPrefix(projectId, payload) {
-  if (!projectId || typeof knowledgeSync.distillNavPrefix !== 'function') return null;
-  try {
-    return knowledgeSync.distillNavPrefix(projectId, payload) ?? null;
-  } catch {
-    return null;
-  }
-}
-
-function safeDistillDiagBug(projectId, payload) {
-  if (!projectId || typeof knowledgeSync.distillDiagBug !== 'function') return null;
-  try {
-    return knowledgeSync.distillDiagBug(projectId, payload) ?? null;
-  } catch {
-    return null;
+    return fallback;
   }
 }
 
@@ -807,7 +734,7 @@ function autoDistillDiagFindings(projectId, diagResult, draft = null) {
     const key = `${route}|${httpStatus}|${contentType}|${symptom.slice(0, 40)}`;
     if (!route || seen.has(key) || seen.size >= 5) return;
     seen.add(key);
-    safeDistillDiagBug(projectId, { route, httpStatus, contentType, symptom, caseId });
+    callKnowledgeSync('distillDiagBug', projectId, { route, httpStatus, contentType, symptom, caseId }, null);
   };
   const anomalies = Array.isArray(diagResult.anomalies) ? diagResult.anomalies : [];
   for (const item of anomalies) {
@@ -868,7 +795,7 @@ function buildSavedPrefixes(projectId, savedPaths, { url = '', route = '' } = {}
       ...(p.via_frame ? { via_frame: true, ...(p.frame_key ? { frame_key: p.frame_key } : {}) } : {}),
     });
   }
-  const rules = safeLookupRuntimeRules(projectId, { url, route });
+  const rules = callKnowledgeSync('lookupRuntimeRules', projectId, { url, route }, null);
   for (const rule of extractRulesByKind(rules, 'nav_prefix')) {
     const rRoute = String(rule.route || '').trim();
     const frameSel = String(rule.frame_selector || rule.frameSelector || '').trim();
@@ -937,7 +864,7 @@ function browserErrorResponse(error, { code = 'browser_error', projectId = '', r
     ? diagnostics
     : (isRecord(error?.autoskillDiagnostics) ? error.autoskillDiagnostics : null);
   const knownQuirks = projectId && ['target_occluded', 'locator_not_found', 'stale_ref', 'assertion_failed'].includes(outCode)
-    ? safeQueryErrorQuirks(projectId, { route, errorCode: outCode, target, limit: 2 })
+    ? callKnowledgeSync('queryErrorQuirks', projectId, { route, errorCode: outCode, target, limit: 2 }, [])
     : [];
   return new JSONResponse({
     ok: false,
@@ -1905,22 +1832,22 @@ async function executeRawInlineAssertion(browserSession, args, timeout, draftMet
       const frameUrlPattern = String(activeFrame?.frame_url || recentFrame?.frameUrlPattern || '').trim();
       const { prefixActions, menuPath } = extractRecentNavFromDraft(updated);
       const anchorText = typeof expected === 'string' && expected.trim() ? [expected.trim().slice(0, 60)] : [];
-      safeDistillFrameMap(effectivePid, {
+      callKnowledgeSync('distillFrameMap', effectivePid, {
         route: curRoute,
         menuPath: menuPath.length ? menuPath : (recentFrame?.menuPath || []),
         frameSelector,
         frameUrlPattern,
         verifiedAnchors: anchorText,
-      });
+      }, null);
       const navActions = prefixActions.length ? prefixActions : (recentFrame?.prefixActions || []);
       if (navActions.length) {
-        safeDistillNavPrefix(effectivePid, {
+        callKnowledgeSync('distillNavPrefix', effectivePid, {
           route: curRoute,
           module: '',
           prefixActions: navActions,
           frameSelector,
           entryUrl: recentFrame?.entryUrl || updated.start_url || '',
-        });
+        }, null);
       }
     }
     return {
@@ -1976,7 +1903,7 @@ async function executeRawInlineAssertion(browserSession, args, timeout, draftMet
   ).trim();
   const actualText = outcome.actual === null || outcome.actual === undefined ? '' : String(outcome.actual).slice(0, 240);
   const knownQuirks = failPid
-    ? safeQueryErrorQuirks(failPid, { route: failRoute, errorCode: 'assertion_failed', target: String(tgt || expected || ''), limit: 2 })
+    ? callKnowledgeSync('queryErrorQuirks', failPid, { route: failRoute, errorCode: 'assertion_failed', target: String(tgt || expected || ''), limit: 2 }, [])
     : [];
   return {
     ok: false,
@@ -3465,11 +3392,7 @@ async function executeBrowserRaw(body, request, internalOpts = null) {
   const skipObserveChange = Boolean(internalOpts?.skipObserveChange);
   const [requestArgs, browserSession, stdinText, headed, insecureTls, rawProjectId, timeout] = parseBrowserRawRequest(body, request);
   let args = requestArgs;
-  const hostSessionId = decodeIdentityHeader(request, 'x-autoskill-host-session') || '';
-  const taskSessionId = decodeIdentityHeader(request, 'x-autoskill-session') || '';
-  const agentId = decodeIdentityHeader(request, 'x-autoskill-agent-id') || '';
-  const bindingId = String(request.headers.get('x-autoskill-workflow-binding') || '').trim();
-  const headerProjectId = decodeIdentityHeader(request, 'x-autoskill-project-id') || '';
+  const { hostSessionId, taskSessionId, agentId, bindingId, projectId: headerProjectId } = extractRequestIdentity(request);
   const isDshHost = request.headers.get('x-autoskill-host') === 'dsh';
   const navUrl = ['open', 'navigate', 'goto'].includes(args[0]) && typeof args[1] === 'string' ? args[1] : '';
   const candidateProjectId = rawProjectId || headerProjectId;
@@ -3851,7 +3774,7 @@ async function executeBrowserRaw(body, request, internalOpts = null) {
               row.status = 'redo';
               row.error = String(unpubReason);
               if (diag) row.diagnostics = diag;
-              const qk = safeQueryErrorQuirks(batchProjectId, { route: '', errorCode: diag?.category || 'replay_failed', target: cid, limit: 2 });
+              const qk = callKnowledgeSync('queryErrorQuirks', batchProjectId, { route: '', errorCode: diag?.category || 'replay_failed', target: cid, limit: 2 }, []);
               if (qk.length) row.known_quirks = qk;
             }
           }
@@ -4014,7 +3937,7 @@ async function executeBrowserRaw(body, request, internalOpts = null) {
       if (targetRoute && liveRoute && targetRoute === liveRoute) {
         const hasDraftPath = Boolean(preDraft.path && preDraft.path.route === targetRoute);
         const hasDraftEntry = Boolean(preDraft.entry && preDraft.entry.route === targetRoute && preDraft.entry.actions?.length);
-        const kbPrefixes = extractRulesByKind(safeLookupRuntimeRules(resumedPid, { url: openedClean, route: targetRoute }), 'nav_prefix');
+        const kbPrefixes = extractRulesByKind(callKnowledgeSync('lookupRuntimeRules', resumedPid, { url: openedClean, route: targetRoute }, null), 'nav_prefix');
         const matchedPrefix = kbPrefixes.find((p) => !p.route || observedTestIds.routeKey(p.route) === targetRoute) || null;
         if (hasDraftPath || hasDraftEntry || matchedPrefix) {
           browserDraft.recordDraftMetadata(browserSession, {
@@ -4025,7 +3948,7 @@ async function executeBrowserRaw(body, request, internalOpts = null) {
           });
           const titles = resumedPid ? [...new Set(savedCases(resumedPid).map((item) => String(item.title).slice(0, 30)))] : [];
           const kbSummary = resumedPid ? knowledgeSync.summarizeProjectKnowledge(resumedPid) : null;
-          const siteKnowledge = safeSiteKnowledgeDigest(resumedPid, { url: openedClean, route: targetRoute, maxChars: 800 });
+          const siteKnowledge = callKnowledgeSync('buildSiteKnowledgeDigest', resumedPid, { url: openedClean, route: targetRoute, maxChars: 800 }, null);
           const savedPaths = resumedPid ? listProjectNavigationPaths(resumedPid) : [];
           const savedPrefixes = buildSavedPrefixes(resumedPid, savedPaths, { url: openedClean, route: targetRoute });
           return {
@@ -4117,7 +4040,7 @@ async function executeBrowserRaw(body, request, internalOpts = null) {
               || `引用 ${trimmedRefTarget} 已失效，请先重新运行 ["snapshot"]`,
             );
             const staleRoute = observedTestIds.routeKey(pageViews.get(viewKey)?.url || draft.last_url || draft.start_url || '');
-            const staleQuirks = safeQueryErrorQuirks(projectId || draft.project_id || '', { route: staleRoute, errorCode: 'stale_ref', target: trimmedRefTarget, limit: 2 });
+            const staleQuirks = callKnowledgeSync('queryErrorQuirks', projectId || draft.project_id || '', { route: staleRoute, errorCode: 'stale_ref', target: trimmedRefTarget, limit: 2 }, []);
             return new JSONResponse({
               ok: false,
               code: 'stale_ref',
@@ -4130,7 +4053,7 @@ async function executeBrowserRaw(body, request, internalOpts = null) {
           const msg = String(refError?.message || refError);
           const staleRoute = observedTestIds.routeKey(pageViews.get(viewKey)?.url || draft.last_url || draft.start_url || '');
           const staleCode = refError?.code || 'stale_ref';
-          const staleQuirks = safeQueryErrorQuirks(projectId || draft.project_id || '', { route: staleRoute, errorCode: staleCode, target: trimmedRefTarget, limit: 2 });
+          const staleQuirks = callKnowledgeSync('queryErrorQuirks', projectId || draft.project_id || '', { route: staleRoute, errorCode: staleCode, target: trimmedRefTarget, limit: 2 }, []);
           return new JSONResponse(
             {
               ok: false,
@@ -4253,7 +4176,7 @@ async function executeBrowserRaw(body, request, internalOpts = null) {
             : 'page';
           const effectivePid = projectId || draft.project_id || '';
           if (effectivePid && (probe?.mask || probe?.layer)) {
-            safeDistillModalDismissal(effectivePid, {
+            callKnowledgeSync('distillModalDismissal', effectivePid, {
               origin: curOrigin,
               route: curRoute,
               overlaySelector,
@@ -4261,11 +4184,11 @@ async function executeBrowserRaw(body, request, internalOpts = null) {
               dismissText: maskButtons[0] || '',
               dismissSelector: '',
               phase: modalPhase,
-            });
+            }, null);
           }
           let autoDismissed = false;
           if (effectivePid) {
-            const rtRules = safeLookupRuntimeRules(effectivePid, { url: curUrl, route: curRoute, overlaySelector });
+            const rtRules = callKnowledgeSync('lookupRuntimeRules', effectivePid, { url: curUrl, route: curRoute, overlaySelector }, null);
             const modalRules = extractRulesByKind(rtRules, 'modal_dismiss');
             const matchedRule = modalRules.find((rule) => {
               const rSel = String(rule.overlay_selector || rule.overlaySelector || '').trim();
@@ -4292,7 +4215,7 @@ async function executeBrowserRaw(body, request, internalOpts = null) {
                       ...(dismissText ? { dismiss_text: dismissText } : {}),
                       ...(overlaySelector ? { overlay_selector: overlaySelector } : {}),
                     };
-                    safeDistillModalDismissal(effectivePid, {
+                    callKnowledgeSync('distillModalDismissal', effectivePid, {
                       origin: curOrigin,
                       route: curRoute,
                       overlaySelector,
@@ -4300,7 +4223,7 @@ async function executeBrowserRaw(body, request, internalOpts = null) {
                       dismissText: dismissText || maskButtons[0] || '',
                       dismissSelector: dismissSel,
                       phase: modalPhase,
-                    });
+                    }, null);
                   } catch { /* fall through to occluded error with diagnostics */ }
                 }
               }
@@ -4533,7 +4456,7 @@ async function executeBrowserRaw(body, request, internalOpts = null) {
       const phase = browserDraft.looksLikeLoginDraft(postDraft) || /(?:^|[/#])(?:login|signin|sign-in|auth)(?:$|[/?#])/i.test(curRoute)
         ? 'pre_login'
         : 'page';
-      safeDistillModalDismissal(pid, {
+      callKnowledgeSync('distillModalDismissal', pid, {
         origin: curOrigin,
         route: curRoute,
         overlaySelector: locatorCss(preClickLayer.selector ? [preClickLayer.selector] : null),
@@ -4541,7 +4464,7 @@ async function executeBrowserRaw(body, request, internalOpts = null) {
         dismissText: clickCandidateLabel,
         dismissSelector: locatorCss(prepared?.found?.locators),
         phase,
-      });
+      }, null);
     }
     if (RAW_INTERACTIVE_OPS.has(args[0]) && args[0] !== 'dialog') {
       const postDraft = browserDraft.readDraft(browserSession);
@@ -4554,22 +4477,22 @@ async function executeBrowserRaw(body, request, internalOpts = null) {
         const frameUrlPattern = String(frameSeg?.frame_url || recentFrame?.frameUrlPattern || '').trim();
         const { prefixActions, menuPath } = extractRecentNavFromDraft(postDraft);
         const anchor = String(prepared?.found?.name || '').trim();
-        safeDistillFrameMap(pid, {
+        callKnowledgeSync('distillFrameMap', pid, {
           route: curRoute,
           menuPath: menuPath.length ? menuPath : (recentFrame?.menuPath || []),
           frameSelector,
           frameUrlPattern,
           verifiedAnchors: anchor ? [anchor.slice(0, 60)] : [],
-        });
+        }, null);
         const navActions = prefixActions.length ? prefixActions : (recentFrame?.prefixActions || []);
         if (navActions.length) {
-          safeDistillNavPrefix(pid, {
+          callKnowledgeSync('distillNavPrefix', pid, {
             route: curRoute,
             module: '',
             prefixActions: navActions,
             frameSelector,
             entryUrl: recentFrame?.entryUrl || postDraft.start_url || '',
-          });
+          }, null);
         }
       }
     }
@@ -4600,7 +4523,7 @@ async function executeBrowserRaw(body, request, internalOpts = null) {
       if (kbSummary) {
         result = { ...result, knowledge: kbSummary };
       }
-      const siteKnowledge = safeSiteKnowledgeDigest(resumed, { url: openedUrl, route: openedRoute, maxChars: 800 });
+      const siteKnowledge = callKnowledgeSync('buildSiteKnowledgeDigest', resumed, { url: openedUrl, route: openedRoute, maxChars: 800 }, null);
       if (siteKnowledge) {
         result = { ...result, site_knowledge: siteKnowledge };
       }
@@ -5105,10 +5028,7 @@ function registerDeletionRoutes(app) {
     if (!isTrusted || request.headers.get('origin')) {
       throw new HttpException(403, '只接受本地受信任宿主或命令行的提交请求');
     }
-    const hostSessionId = decodeIdentityHeader(request, 'x-autoskill-host-session') || '';
-    const taskSessionId = decodeIdentityHeader(request, 'x-autoskill-session') || '';
-    const agentId = decodeIdentityHeader(request, 'x-autoskill-agent-id') || '';
-    const bindingId = String(request.headers.get('x-autoskill-workflow-binding') || '').trim();
+    const { hostSessionId, taskSessionId, agentId, bindingId } = extractRequestIdentity(request);
     const rawPid = String(body.project_id || '').trim();
     const fallbackDraftForPid = browserDraft.findDraftForHostSession(hostSessionId, {
       taskSessionId,
@@ -5464,7 +5384,7 @@ function registerDeletionRoutes(app) {
     ) {
       const startRoute = observedTestIds.routeKey(payload.start_url);
       if (!isAuthRouteKey(startRoute)) {
-        const kbRules = safeLookupRuntimeRules(projectId, { url: payload.start_url, route: startRoute });
+        const kbRules = callKnowledgeSync('lookupRuntimeRules', projectId, { url: payload.start_url, route: startRoute }, null);
         const navPrefixes = extractRulesByKind(kbRules, 'nav_prefix');
         const firstFrame = caseFrameKeys(payload)[0] || '';
         const matched = navPrefixes.find((rule) => {
@@ -5620,23 +5540,23 @@ function registerDeletionRoutes(app) {
         }
         if (compactDiags.length) receipt.diagnostics = compactDiags;
         else Reflect.deleteProperty(receipt, 'diagnostics');
-        const submitQuirks = safeQueryErrorQuirks(projectId, {
+        const submitQuirks = callKnowledgeSync('queryErrorQuirks', projectId, {
           route: submitRoute,
           errorCode: verdict.category || 'replay_failed',
           target: stagedId,
           limit: 2,
-        });
+        }, []);
         if (submitQuirks.length) receipt.known_quirks = submitQuirks;
       }
     } else if (isDshHost && plannedSubmit && !deferred && publishedCount === 0) {
       const submitRoute = observedTestIds.routeKey((isRecord(payload) && payload.start_url) || draft?.last_url || '');
       const firstCat = Array.isArray(receipt?.diagnostics) ? String(receipt.diagnostics[0]?.category || '') : '';
-      const submitQuirks = safeQueryErrorQuirks(projectId, {
+      const submitQuirks = callKnowledgeSync('queryErrorQuirks', projectId, {
         route: submitRoute,
         errorCode: firstCat || 'replay_failed',
         target: stagedId,
         limit: 2,
-      });
+      }, []);
       if (submitQuirks.length) receipt.known_quirks = submitQuirks;
     }
     if (!body.as_login && !redo) {
@@ -5792,10 +5712,7 @@ function registerDeletionRoutes(app) {
     if (!isTrusted || request.headers.get('origin')) {
       throw new HttpException(403, '只接受本地受信任宿主或命令行的清单登记请求');
     }
-    const hostSessionId = decodeIdentityHeader(request, 'x-autoskill-host-session') || '';
-    const taskSessionId = decodeIdentityHeader(request, 'x-autoskill-session') || '';
-    const agentId = decodeIdentityHeader(request, 'x-autoskill-agent-id') || '';
-    const bindingId = String(request.headers.get('x-autoskill-workflow-binding') || '').trim();
+    const { hostSessionId, taskSessionId, agentId, bindingId } = extractRequestIdentity(request);
     const fallbackDraft = browserDraft.findDraftForHostSession(hostSessionId, {
       taskSessionId,
       ...(agentId ? { agentId } : {}),
@@ -5865,10 +5782,7 @@ function registerDeletionRoutes(app) {
     if (!isTrusted || request.headers.get('origin')) {
       throw new HttpException(403, '只接受本地受信任宿主或命令行的报告生成请求');
     }
-    const hostSessionId = decodeIdentityHeader(request, 'x-autoskill-host-session') || '';
-    const taskSessionId = decodeIdentityHeader(request, 'x-autoskill-session') || '';
-    const agentId = decodeIdentityHeader(request, 'x-autoskill-agent-id') || '';
-    const bindingId = String(request.headers.get('x-autoskill-workflow-binding') || '').trim();
+    const { hostSessionId, taskSessionId, agentId, bindingId } = extractRequestIdentity(request);
     const fallbackDraft = browserDraft.findDraftForHostSession(hostSessionId, {
       taskSessionId,
       ...(agentId ? { agentId } : {}),
@@ -6132,10 +6046,7 @@ function registerDeletionRoutes(app) {
     if (!isTrusted || request.headers.get('origin')) {
       throw new HttpException(403, '只接受本地受信任宿主或命令行的计划写入请求');
     }
-    const hostSessionId = decodeIdentityHeader(request, 'x-autoskill-host-session') || '';
-    const taskSessionId = decodeIdentityHeader(request, 'x-autoskill-session') || '';
-    const agentId = decodeIdentityHeader(request, 'x-autoskill-agent-id') || '';
-    const bindingId = String(request.headers.get('x-autoskill-workflow-binding') || '').trim();
+    const { hostSessionId, taskSessionId, agentId, bindingId } = extractRequestIdentity(request);
     const explicitBrowserSession = String(body.browser_session || '').trim();
     const fallbackDraft = browserDraft.findDraftForHostSession(hostSessionId, {
       taskSessionId,
@@ -6477,10 +6388,7 @@ function registerContextRoutes(app) {
     if (!isTrusted || request.headers.get('origin')) {
       throw new HttpException(403, '只接受本地受信任宿主或命令行的知识写入请求');
     }
-    const hostSessionId = decodeIdentityHeader(request, 'x-autoskill-host-session') || '';
-    const taskSessionId = decodeIdentityHeader(request, 'x-autoskill-session') || '';
-    const agentId = decodeIdentityHeader(request, 'x-autoskill-agent-id') || '';
-    const bindingId = String(request.headers.get('x-autoskill-workflow-binding') || '').trim();
+    const { hostSessionId, taskSessionId, agentId, bindingId } = extractRequestIdentity(request);
     const fallbackDraft = browserDraft.findDraftForHostSession(hostSessionId, {
       taskSessionId,
       ...(agentId ? { agentId } : {}),

@@ -2,6 +2,7 @@
 import { IMPACT_LEVELS, matchImpactedCases, REPLAY_MODES } from './case-matcher.mjs';
 import { analyzeImpact } from './impact-analysis.mjs';
 import { detectInvalidatedCases, INVALIDATION_STATUS } from './invalidation.mjs';
+import { cleanText } from './shared.mjs';
 
 export const EXECUTION_STRATEGIES = Object.freeze({
   MODEL_FREE_REPLAY: 'model_free_replay',
@@ -60,10 +61,6 @@ const STRATEGY_RANK = Object.freeze({
   [EXECUTION_STRATEGIES.AI_REDESIGN]: 2,
   [EXECUTION_STRATEGIES.SKIP_OBSOLETE]: 3,
 });
-
-function cleanText(value) {
-  return String(value ?? '').trim();
-}
 
 function populateArrayHistory(list, map) {
   for (const item of list) {

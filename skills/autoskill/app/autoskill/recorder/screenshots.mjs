@@ -1,11 +1,11 @@
 // Capture recording screenshots in the selected session and verify their file receipts.
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import jpeg from 'jpeg-js';
 import { PNG } from 'pngjs';
 import * as dataRefs from '../data-refs.mjs';
-import { isInside } from '../files.mjs';
+import { isInside, sha256 } from '../files.mjs';
 import { expandHome, workspace } from '../paths.mjs';
 import * as taskContext from '../task-context.mjs';
 import * as agent from './agent.mjs';
@@ -133,7 +133,7 @@ export function inspect(file) {
     throw new Error('不支持的截图格式，仅支持 PNG 或 JPEG');
   }
 
-  const digest = createHash('sha256').update(buf).digest('hex');
+  const digest = sha256(buf);
   return { sha256: digest, size: statSync(file).size, width, height, format: media };
 }
 

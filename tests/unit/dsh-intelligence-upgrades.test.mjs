@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { startHttpServer } from '../support/http-harness.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
@@ -24,9 +24,9 @@ function parseJsonResult(res) {
   return JSON.parse(idx > 0 ? res.text.slice(0, idx) : res.text);
 }
 
-function startUpgradeArena() {
+async function startUpgradeArena() {
   const state = { healButtonId: 'btn-v1' };
-  const server = createServer((req, res) => {
+  const { url: baseUrl, close } = await startHttpServer((req, res) => {
     const u = new URL(req.url || '/', 'http://127.0.0.1');
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
 
@@ -153,18 +153,7 @@ function startUpgradeArena() {
     res.end('<!doctype html><html><body>OK</body></html>');
   });
 
-  return new Promise((resolve) => {
-    server.listen(0, '127.0.0.1', () => {
-      resolve({
-        state,
-        baseUrl: `http://127.0.0.1:${server.address().port}`,
-        close: () => new Promise((done) => {
-          server.closeAllConnections?.();
-          server.close(() => done());
-        }),
-      });
-    });
-  });
+  return { state, baseUrl, close };
 }
 
 describe('DSH Intelligence Upgrades 1-5', { concurrency: true }, () => {

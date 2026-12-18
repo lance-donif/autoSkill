@@ -1,11 +1,10 @@
 // Concurrent execution of frozen saved cases with independent per-iteration sessions.
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as database from './database.mjs';
 import * as executionInputs from './execution-inputs.mjs';
+import { sha256File } from './files.mjs';
 import * as loadReport from './load-report.mjs';
 import * as paths from './paths.mjs';
 import * as ir from './replay/ir.mjs';
@@ -71,7 +70,7 @@ export function configuration(spec) {
 }
 
 export function _worker_hash() {
-  return createHash('sha256').update(readFileSync(WORKER_FILE)).digest('hex');
+  return sha256File(WORKER_FILE);
 }
 
 export function prepare(projectId, caseIds = null, {

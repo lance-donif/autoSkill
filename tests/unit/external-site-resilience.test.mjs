@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { closeHttpServer, startHttpServer } from '../support/http-harness.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -49,7 +49,7 @@ describe('External-site resilience: Layui overlays, multi-iframe shells, HTTP->H
 
   before(async () => {
     tempDir = mkdtempSync(join(tmpdir(), 'autoskill-ext-resilience-'));
-    server = createServer((req, res) => {
+    const fixture = await startHttpServer((req, res) => {
       const url = req.url || '/';
       if (url === '/dom-rules') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -228,9 +228,8 @@ describe('External-site resilience: Layui overlays, multi-iframe shells, HTTP->H
       res.end('not found');
     });
 
-    await new Promise((resolveDone) => server.listen(0, '127.0.0.1', resolveDone));
-    const addr = server.address();
-    baseUrl = `http://127.0.0.1:${addr.port}`;
+    server = fixture.server;
+    baseUrl = fixture.url;
 
     const exe = chrome();
     if (exe) {
@@ -247,8 +246,7 @@ describe('External-site resilience: Layui overlays, multi-iframe shells, HTTP->H
     await closeWarmBrowserPool().catch(() => null);
     await closeScannerBrowser().catch(() => null);
     if (browser?.isConnected?.()) await browser.close().catch(() => null);
-    server?.closeAllConnections?.();
-    await new Promise((resolveDone) => server?.close(resolveDone));
+    await closeHttpServer(server);
     rmSync(tempDir, { recursive: true, force: true });
   });
 

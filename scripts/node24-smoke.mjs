@@ -1,9 +1,9 @@
 // Smoke-check the complete Node.js 24 runtime stack (CLI, SQLite, IR, XLSX/ZIP, Captcha, HTTP replay, Task reports, Server).
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { withTempDir, writeJson } from './lib/fs-utils.mjs';
 
 const [
   { default: packageJson },
@@ -55,10 +55,6 @@ const [
   import('../skills/autoskill/app/autoskill/paths.mjs'),
 ]);
 
-function writeJson(file, value) {
-  writeFileSync(file, JSON.stringify(value, null, 2) + '\n', 'utf8');
-}
-
 async function smoke() {
   const major = Number(process.versions.node.split('.')[0]);
   assert.equal(major, 24, `需要 Node.js 24，当前是 ${process.version}`);
@@ -107,7 +103,7 @@ async function smoke() {
   const pkgStatus = platforms.checkPackages();
   assert.equal(Object.values(pkgStatus).every(Boolean), true);
 
-  const root = mkdtempSync(join(tmpdir(), 'autoskill-node24-smoke-'));
+  await withTempDir('autoskill-node24-smoke-', async (root) => {
   const prevWs = process.env.AUTOSKILL_WORKSPACE;
   const mockSite = createServer((_req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -202,8 +198,8 @@ async function smoke() {
     await new Promise((r) => mockSite.close(r));
     if (prevWs === undefined) delete process.env.AUTOSKILL_WORKSPACE;
     else process.env.AUTOSKILL_WORKSPACE = prevWs;
-    rmSync(root, { recursive: true, force: true });
   }
+  });
 
   return {
     ok: true,

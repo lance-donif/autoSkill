@@ -3,6 +3,8 @@ import { randomBytes } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import * as database from './database.mjs';
 import * as executionInputs from './execution-inputs.mjs';
+import { readJsonStrict } from './files.mjs';
+import { fallbackCaseOutcome } from './load-outcome.mjs';
 import * as loadReport from './load-report.mjs';
 import * as projects from './projects.mjs';
 import * as api from './replay/api.mjs';
@@ -42,30 +44,6 @@ class AsyncEvent {
     if (this._set) return Promise.resolve();
     return new Promise((resolve) => this._waiters.push(resolve));
   }
-}
-
-function fallbackCaseOutcome(row, detail, { evidenceValid = true } = {}) {
-  const status = String(row.status || '').toLowerCase();
-  const assertions = [
-    ...(Array.isArray(detail.assertions) ? detail.assertions : []),
-    ...(Array.isArray(detail.performance_assertions) ? detail.performance_assertions : []),
-  ];
-  const attempts = Array.isArray(detail.attempts) ? detail.attempts : [];
-  if (
-    assertions.some((item) => item?.passed === false)
-    || attempts.some((item) => item?.business_status === 'Fail' || item?.performance_status === 'Fail')
-    || ['business_status', 'performance_status', 'quality_status'].some((k) => detail[k] === 'Fail')
-  ) {
-    return 'fail';
-  }
-  if (['notrun', 'not_run', 'queued', 'pending'].includes(status)) return 'not_run';
-  if (['blocked', 'cancelled', 'canceled', 'skipped'].includes(status)) {
-    return detail.target_started ? 'fail' : 'not_run';
-  }
-  if (status !== 'pass' || !evidenceValid || (detail.business_status !== 'Pass' && detail.execution_only_pass !== true)) {
-    return 'fail';
-  }
-  return 'pass';
 }
 
 export class Campaign {
@@ -410,8 +388,7 @@ export class MeasuredSession extends runner.Session {
         const folder = runner.evidenceDir(this.run.id);
         const attemptFile = `${folder}/attempts/${ref.id}.json`;
         try {
-          const { readFileSync } = await import('node:fs');
-          const receipt = JSON.parse(readFileSync(attemptFile, 'utf-8'));
+          const receipt = readJsonStrict(attemptFile);
           receipt.outcome.load_sample = sample;
           executionInputs.writeJson(attemptFile, receipt);
           ref.sha256 = executionInputs.contentHash(receipt);

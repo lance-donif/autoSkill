@@ -8,7 +8,9 @@ import { chrome, displayProblem, headed } from '../browser-config.mjs';
 import { recordTurn, turnCommand } from './turn.mjs';
 import * as candidatePublication from '../candidate-publication.mjs';
 import { extractSteps, missingFunctionalFields, technicalSteps } from '../case-document.mjs';
+import { sleepMs } from '../core/async.mjs';
 import * as dataRefs from '../data-refs.mjs';
+import { shortSha256 } from '../files.mjs';
 import * as database from '../database.mjs';
 import * as executionInputs from '../execution-inputs.mjs';
 import { withProjectLock } from '../locking.mjs';
@@ -32,6 +34,7 @@ import * as compiler from './compile.mjs';
 import * as browserDraft from '../browser-draft.mjs';
 import { AttachedPage, ElementLookupError } from './context.mjs';
 import * as networkEvidence from './network-evidence.mjs';
+import { sameOriginOrHttpsUpgrade } from './navigation.mjs';
 import { filterSnapshotLines } from './page-actions.mjs';
 import * as screenshots from './screenshots.mjs';
 
@@ -53,7 +56,6 @@ const ROLE_SHORTHANDS = new Set([
 ]);
 const PAGE_STATE_JS = "JSON.stringify({url: String(location.href || ''), state: document.readyState || '', password: !!document.querySelector('input[type=password]')})";
 const MEDIA_OR_STRUCTURED_TAGS = new Set(['img', 'svg', 'canvas', 'pre', 'figure', 'table', 'picture', 'video']);
-const sleepMs = (ms) => new Promise((done) => setTimeout(done, ms));
 
 function callBrowser(browserSession, args, opts = {}, { useAsync = false } = {}) {
   const sess = browserSession || sessionName();
@@ -75,7 +77,7 @@ export function sessionName() {
     return `autoskill-${createHash('sha1').update(paths.workspace().toLowerCase(), 'utf-8').digest('hex').slice(0, 10)}`;
   }
   const value = Buffer.from(JSON.stringify([paths.workspace(), identity]), 'utf-8');
-  return `autoskill-${createHash('sha256').update(value).digest('hex').slice(0, 20)}`;
+  return `autoskill-${shortSha256(value, 20)}`;
 }
 
 export function recordingDir() {
@@ -1277,19 +1279,7 @@ function activeTabUrl(rec) {
   return '';
 }
 
-export function sameOriginOrHttpsUpgrade(actual, expected) {
-  const aOrigin = ir.origin_of(actual);
-  const eOrigin = ir.origin_of(expected);
-  if (aOrigin === eOrigin) return true;
-  try {
-    const a = new URL(actual);
-    const e = new URL(expected);
-    const bothHttp = (a.protocol === 'http:' || a.protocol === 'https:') && (e.protocol === 'http:' || e.protocol === 'https:');
-    return bothHttp && !a.port && !e.port && a.hostname.toLowerCase() === e.hostname.toLowerCase();
-  } catch {
-    return false;
-  }
-}
+export { sameOriginOrHttpsUpgrade };
 
 async function settlePostLoginModals(skipToken = '') {
   const hints = [];

@@ -2,6 +2,7 @@
 import { existsSync, mkdirSync } from 'node:fs';
 import { basename, join, parse as parsePath, resolve } from 'node:path';
 import { headed } from '../browser-config.mjs';
+import { sleepMs } from '../core/async.mjs';
 import * as executionInputs from '../execution-inputs.mjs';
 import * as inPageAsserter from '../in-page-asserter.mjs';
 import * as knowledgeSync from '../knowledge-sync.mjs';
@@ -43,10 +44,6 @@ export const ENTRY_NOT_FOUND = 'entry_not_found';
 export const POLL = 0.1;
 export const PRIMARY_GRACE = 1.5;
 export const WATCH_PAUSE = 0.3;
-
-function sleepMs(ms) {
-  return new Promise((resolveFn) => setTimeout(resolveFn, ms));
-}
 
 export function _require_resolved(value) {
   const missing = ir.unresolved_variables(value);

@@ -1,6 +1,8 @@
 // Durable host delivery receipts; an uncertain delivery is investigated before it is retried.
 import { randomUUID } from 'node:crypto';
 import * as database from '../database.mjs';
+import { withTransaction } from '../database.mjs';
+import { pageResult } from './http.mjs';
 
 function view(row) {
   return {
@@ -31,20 +33,14 @@ export function pendingDeliveries(host = 'dsh', { offset = 0, limit = 50 } = {})
         ).run(stamp, stamp);
       });
     }
-    conn.exec('BEGIN');
-    try {
+    return withTransaction(conn, () => {
       const total = conn.prepare("SELECT COUNT(*) AS n FROM host_outbox WHERE host = ? AND state != 'delivered'").get(host).n;
       const rows = offset < total
         ? conn.prepare("SELECT h.* FROM (SELECT id FROM host_outbox WHERE host = ? AND state != 'delivered' ORDER BY created_at, id LIMIT ? OFFSET ?) k JOIN host_outbox h ON h.id = k.id ORDER BY h.created_at, h.id").all(host, limit, offset)
         : [];
       const items = rows.map((r) => view({ ...r }));
-      conn.exec('COMMIT');
-      const more = offset + items.length < total;
-      return { items, total, has_more: more, next_offset: more ? offset + items.length : null };
-    } catch (err) {
-      if (conn.isTransaction) conn.exec('ROLLBACK');
-      throw err;
-    }
+      return pageResult(items, total, offset);
+    }, { immediate: false });
   });
 }
 

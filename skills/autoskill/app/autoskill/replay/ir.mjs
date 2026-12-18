@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
+import { shortSha256 } from '../files.mjs';
 
 export const LOCATOR_KINDS = ['testid', 'role', 'label', 'placeholder', 'text', 'css', 'xpath'];
 
@@ -133,7 +134,7 @@ function createBuiltinVariables(seq = 1, seed = null) {
       if (!match) return null;
       const len = Math.max(1, Math.min(32, Number.parseInt(match[1], 10)));
       cache[name] = persisted
-        ? createHash('sha256').update(`${persisted.uuid}:${name}`).digest('hex').slice(0, len)
+        ? shortSha256(`${persisted.uuid}:${name}`, len)
         : randHex(len);
       return cache[name];
     },

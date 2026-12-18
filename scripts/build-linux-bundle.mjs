@@ -1,9 +1,10 @@
 // Assemble a native Linux x64/ARM64 offline bundle. OS shared libraries and DSH are prerequisites.
-import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { computeDepsLockDigest } from '../skills/autoskill/app/autoskill/patch-update.mjs';
 import * as common from './build-windows-bundle.mjs';
+import { readJson, walkFiles as walkDirFiles, writeJson } from './lib/fs-utils.mjs';
 import { extractTarGz, isInside, ROOT } from './offline-assets.mjs';
 
 export const LINUX_NON_RUNTIME = ['playwright-core/lib/vite'];
@@ -27,13 +28,7 @@ export function elfCheck(filePath, arch) {
 }
 
 function walkFiles(dir) {
-  const results = [];
-  for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) results.push(...walkFiles(full));
-    else if (entry.isFile()) results.push(full);
-  }
-  return results;
+  return walkDirFiles(dir, { ignoreMissing: false });
 }
 
 export function build(assets, output, arch) {
@@ -53,11 +48,11 @@ export function build(assets, output, arch) {
   cpSync(join(ROOT, 'icon.svg'), join(output, 'icon.svg'));
   cpSync(join(ROOT, 'cordis.patch.yml'), join(output, 'cordis.patch.yml'));
   cpSync(join(ROOT, 'scripts/setup-linux.sh'), join(output, 'setup-linux.sh'));
-  const config = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+  const config = readJson(join(ROOT, 'package.json'));
   common.copyPackageDocs(output, config.version);
   config.files = ['plugin', 'autoskill', 'locale', 'icon.svg', 'cordis.patch.yml', 'setup-linux.sh', 'docs', 'README.md'];
   Reflect.deleteProperty(config, 'scripts');
-  writeFileSync(join(output, 'package.json'), JSON.stringify(config, null, 2) + '\n', 'utf8');
+  writeJson(join(output, 'package.json'), config);
 
   const vendor = join(pkgDir, 'vendor', target);
   mkdirSync(vendor, { recursive: true });
@@ -98,7 +93,7 @@ export function build(assets, output, arch) {
     files[relative(vendor, file).replaceAll('\\', '/')] = digest;
     freshHashes.set(file, digest);
   }
-  writeFileSync(join(vendor, 'runtime-manifest.json'), JSON.stringify({ files }, null, 1) + '\n', 'utf8');
+  writeJson(join(vendor, 'runtime-manifest.json'), { files }, { indent: 1 });
   const manifest = {
     target,
     autoskill: config.version,
@@ -117,7 +112,7 @@ export function build(assets, output, arch) {
     uos_hardware_verified: false,
     browser_compatibility: 'Chrome requires system shared libraries; older UOS may need its own Chromium',
   };
-  writeFileSync(join(pkgDir, 'offline-manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+  writeJson(join(pkgDir, 'offline-manifest.json'), manifest);
   common.writePackageManifest(output, { freshHashes });
   return manifest;
 }

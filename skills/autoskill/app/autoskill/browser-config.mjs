@@ -1,6 +1,6 @@
-import { accessSync, constants, readdirSync, readFileSync } from 'node:fs';
+import { accessSync, constants, readdirSync } from 'node:fs';
 import { delimiter, isAbsolute, join } from 'node:path';
-import { canonicalPath, isFile, readJson } from './files.mjs';
+import { canonicalPath, isFile, readJson, readJsonStrict } from './files.mjs';
 import { runtimeSettingsFile, runtimeTarget, VENDOR, workspace } from './paths.mjs';
 import { settings } from './workspace-settings.mjs';
 
@@ -26,7 +26,7 @@ export function isManagedLoopbackBlocked() {
     for (const entry of entries) {
       if (!entry.endsWith('.json')) continue;
       try {
-        const parsed = JSON.parse(readFileSync(join(dir, entry), 'utf8'));
+        const parsed = readJsonStrict(join(dir, entry));
         const blocklist = Array.isArray(parsed?.URLBlocklist) ? parsed.URLBlocklist : [];
         if (blocklist.includes('127.0.0.1') || blocklist.includes('localhost')) {
           cachedPolicyBlocksLoopback = true;

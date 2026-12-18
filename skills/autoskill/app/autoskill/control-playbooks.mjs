@@ -1,3 +1,4 @@
+import { isRecord } from './files.mjs';
 // Deterministic control-to-playbook synthesis and deep test design quality audit.
 // Maps discovered main-content/dialog/drawer DOM or inventory controls across all 12 control types
 // into mandatory test playbooks (ignoring in_global_nav: true chrome) and flags shallow designs.
@@ -74,10 +75,6 @@ const SCENARIO_OOS_ALIASES = Object.freeze({
   delete_cancel_keeps_data: ['delete_cancel_keeps_data', '取消删除', '删除取消保留数据'],
   delete_dedicated_item_only: ['delete_dedicated_item_only', '确认删除专用数据', '单条测试数据删除'],
 });
-
-function isRecord(value) {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
 
 function cleanText(value) {
   return String(value ?? '').replace(/\s+/g, ' ').trim();

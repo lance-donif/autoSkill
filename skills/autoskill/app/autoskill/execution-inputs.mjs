@@ -1,6 +1,5 @@
 // Immutable local execution inputs and content-bound receipts for replay evidence.
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { chrome } from './browser-config.mjs';
@@ -10,7 +9,7 @@ import { databasePath, one, rows as queryRows } from './database.mjs';
 import * as domain from './domain.mjs';
 import { accountOf, environmentOf, withEnvironment } from './environments.mjs';
 import * as fileChanges from './file-changes.mjs';
-import { isFile, isInside, isRecord, stableJson } from './files.mjs';
+import { hexId, isFile, isInside, isRecord, readJsonStrict, sha256, sha256File, stableJson } from './files.mjs';
 import { withNamedLock, withProjectLock } from './locking.mjs';
 import { localPath, SKILL, workspace } from './paths.mjs';
 import * as platformAccounts from './platform-accounts.mjs';
@@ -29,7 +28,7 @@ function readPackageJson() {
   ];
   for (const candidate of candidates) {
     try {
-      return JSON.parse(readFileSync(candidate, 'utf8'));
+      return readJsonStrict(candidate);
     } catch {
       // Try next package manifest location.
     }
@@ -93,7 +92,7 @@ export function canonical(value) {
 }
 
 export function contentHash(value) {
-  return createHash('sha256').update(canonical(value)).digest('hex');
+  return sha256(canonical(value));
 }
 
 function folder(root = workspace()) {
@@ -104,7 +103,7 @@ export function writeJson(file, value) {
   const f = String(file);
   mkdirSync(dirname(f), { recursive: true });
   const baseName = dirname(f) ? f.split(/[\\/]/).pop() : 'file';
-  const tmp = join(dirname(f), `.${baseName}.${randomUUID().replaceAll('-', '')}.tmp`);
+  const tmp = join(dirname(f), `.${baseName}.${hexId()}.tmp`);
   try {
     writeFileSync(tmp, canonical(value));
     renameSync(tmp, f);
@@ -127,11 +126,11 @@ function linkOrWriteTemp(immutableSource, tmp, data) {
 }
 
 function writeObject(data, root = workspace(), immutableSource = null) {
-  const digest = createHash('sha256').update(data).digest('hex');
+  const digest = sha256(data);
   const file = join(folder(root), 'objects', digest);
   if (!isFile(file)) {
     mkdirSync(dirname(file), { recursive: true });
-    const tmp = join(dirname(file), `.${digest}.${randomUUID().replaceAll('-', '')}.tmp`);
+    const tmp = join(dirname(file), `.${digest}.${hexId()}.tmp`);
     try {
       linkOrWriteTemp(immutableSource, tmp, data);
       renameSync(tmp, file);
@@ -139,7 +138,7 @@ function writeObject(data, root = workspace(), immutableSource = null) {
       try { unlinkSync(tmp); } catch { /* ignore */ }
     }
   } else {
-    const existing = createHash('sha256').update(readFileSync(file)).digest('hex');
+    const existing = sha256File(file);
     if (existing !== digest) throw new Error('冻结输入文件已损坏，请重新生成执行输入');
   }
   return { sha256: digest, size: data.length };
@@ -151,7 +150,7 @@ function binaryHashCacheFile(root = workspace()) {
 
 function readBinaryHashCache(root = workspace()) {
   try {
-    const data = JSON.parse(readFileSync(binaryHashCacheFile(root), 'utf8'));
+    const data = readJsonStrict(binaryHashCacheFile(root));
     return isRecord(data) ? data : {};
   } catch {
     return {};
@@ -185,7 +184,7 @@ function binaryHash(file, size, mtime, ctime, root = workspace()) {
     memBinaryHashes.set(memKey, entry.sha256);
     return entry.sha256;
   }
-  const digest = createHash('sha256').update(readFileSync(file)).digest('hex');
+  const digest = sha256File(file);
   cache[file] = { size, mtime, ctime, sha256: digest };
   writeBinaryHashCache(cache, root);
   memBinaryHashes.set(memKey, digest);
@@ -227,7 +226,7 @@ export function engineIdentity(engine, browser, root = workspace()) {
   for (const name of implementations) {
     const file = join(appDir, name);
     if (!engineFileHashCache.has(file)) {
-      engineFileHashCache.set(file, isFile(file) ? createHash('sha256').update(readFileSync(file)).digest('hex') : null);
+      engineFileHashCache.set(file, isFile(file) ? sha256File(file) : null);
     }
     implementation[name] = engineFileHashCache.get(file);
   }
@@ -297,7 +296,7 @@ function recordProjectFile(full, projectFolder, relDir, persist, files, scope, r
   const relPosix = full.slice(projectFolder.length + 1).replaceAll('\\', '/');
   files[relPosix] = persist
     ? writeObject(data, root)
-    : { sha256: createHash('sha256').update(data).digest('hex'), size: data.length };
+    : { sha256: sha256(data), size: data.length };
   if (relDir !== 'knowledge') scope[relPosix] = files[relPosix];
 }
 
@@ -822,7 +821,7 @@ function buildCapturedManifest({
     ui_only: uiOnly,
     mixed: mixed || (!resolvedApiOnly && hasCrossKindDependency(casesMap, auth)),
     inputs: values,
-    variables: { ...seed, ...(persist ? { RAND: randomUUID().replaceAll('-', '').slice(0, 6) } : {}) },
+    variables: { ...seed, ...(persist ? { RAND: hexId('', 6) } : {}) },
     repetition_index: normalizePositiveCount(repetitionIndex),
     repetition_total: normalizePositiveCount(repetitionTotal),
   };
@@ -879,7 +878,7 @@ export function freeze(projectId, chosen, engine, {
       manifest.load = structuredClone(loadSpec);
     }
     const digest = contentHash(manifest);
-    const file = join(folder(root), `${digest}-${randomUUID().replaceAll('-', '')}.json`);
+    const file = join(folder(root), `${digest}-${hexId()}.json`);
     writeJson(file, manifest);
     return [{ input_manifest: file, input_hash: digest }, manifest];
   }, root), root);
@@ -924,7 +923,7 @@ function sourceMatches(file, reference, cache, { stamp = null } = {}) {
     if (hit !== null) return hit;
   }
   const data = readFileSync(fileStr);
-  const valid = data.length === reference.size && createHash('sha256').update(data).digest('hex') === reference.sha256;
+  const valid = data.length === reference.size && sha256(data) === reference.sha256;
   if (canShare) {
     if (stableJson(fileChanges.fileStamp(fileStr)) !== stableJson(observed)) return false;
     saveSourceObjectCache(fileStr, key, valid, cache);
@@ -1109,7 +1108,7 @@ export class ReplayEvidence {
     for (const artifact of artifacts ?? []) {
       const artFile = join(folder, artifact.path);
       const bytes = readBytes(artFile, this._observe, { within: resolvedFolder });
-      if (createHash('sha256').update(bytes).digest('hex') !== artifact.sha256) return false;
+      if (sha256(bytes) !== artifact.sha256) return false;
     }
     return true;
   }

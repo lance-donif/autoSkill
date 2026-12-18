@@ -1,7 +1,5 @@
 import { validateRoutes } from './flow.mjs';
 // Declarative case submission and safe self-update engine backed by cold replay.
-import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import * as builder from './builder.mjs';
@@ -12,7 +10,7 @@ import { getPageInventoryProfile } from './inventory/batch-scanner.mjs';
 import { crudProfile } from './control-playbooks.mjs';
 import { resolve as resolveDataRef } from './data-refs.mjs';
 import * as database from './database.mjs';
-import { isFile, isRecord, stableJson } from './files.mjs';
+import { hexId, isFile, isRecord, readJsonStrict, sha256, stableJson } from './files.mjs';
 import { withProjectLock } from './locking.mjs';
 import { loadObservedTestIds, suggestTestIds } from './observed-testids.mjs';
 import { localPath, withWorkspace, workspace } from './paths.mjs';
@@ -1294,7 +1292,7 @@ function isQueueWorkerAlive(rootDir, runnerMod) {
   const file = join(localPath(rootDir), 'queue-worker.json');
   if (!isFile(file)) return false;
   try {
-    const val = JSON.parse(readFileSync(file, 'utf8'));
+    const val = readJsonStrict(file);
     return Number.isInteger(val?.pid) && typeof runnerMod.processAlive === 'function' && runnerMod.processAlive(val.pid);
   } catch { return false; }
 }
@@ -1718,7 +1716,7 @@ async function submitKernel(projectId, items, {
       : entry
   );
   const inputPayloadHash = rawSubId
-    ? createHash('sha256').update(stableJson((apiRequest && !isBatch ? [apiRequest] : items).map(stripEnvelope))).digest('hex')
+    ? sha256(stableJson((apiRequest && !isBatch ? [apiRequest] : items).map(stripEnvelope)))
     : null;
   let supersededExisting = false;
   if (idempotentCandidateId) {
@@ -1884,7 +1882,7 @@ async function submitKernel(projectId, items, {
       if (fp && !fingerprintMap.has(fp)) fingerprintMap.set(fp, entry.case);
     }
     for (const c of builtCases) ensureRequirementRecords(projectId, c, root);
-    const submissionId = (rawSubId && !supersededExisting) ? rawSubId : randomUUID().replaceAll('-', '');
+    const submissionId = (rawSubId && !supersededExisting) ? rawSubId : hexId();
     const source = isBatch
       ? {
           kind: 'case_submit_batch',

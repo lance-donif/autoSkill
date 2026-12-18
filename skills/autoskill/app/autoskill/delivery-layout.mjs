@@ -1,5 +1,4 @@
 // Manage the user-facing delivery layout, multi-requirement migration and manual-edit diffs.
-import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync,
   existsSync,
@@ -16,7 +15,7 @@ import {
 import { basename, dirname, join, resolve } from 'node:path';
 import { now as dbNow } from './database.mjs';
 import * as executionInputs from './execution-inputs.mjs';
-import { isDirectory, isFile, isRecord } from './files.mjs';
+import { hexId, isDirectory, isFile, isRecord, readJsonStrict, sha256File, shortSha256 } from './files.mjs';
 import { withNamedLock } from './locking.mjs';
 import { expandHome, localPath, workspace } from './paths.mjs';
 import { deliveryDir as configuredDeliveryDir } from './workspace-settings.mjs';
@@ -50,7 +49,7 @@ export function deliveryRoot(target = null, root = workspace()) {
 }
 
 export function manifestKey(root) {
-  return createHash('sha256').update(resolve(String(root)).toLowerCase(), 'utf8').digest('hex').slice(0, 24);
+  return shortSha256(resolve(String(root)).toLowerCase(), 24);
 }
 
 export function manifestPath(deliveryFolder, dataRoot = workspace()) {
@@ -62,7 +61,7 @@ export function loadManifest(deliveryFolder, dataRoot = workspace()) {
   const file = manifestPath(resolvedRoot, dataRoot);
   if (isFile(file)) {
     try {
-      const data = JSON.parse(readFileSync(file, 'utf8'));
+      const data = readJsonStrict(file);
       if (isRecord(data) && isRecord(data.requirements)) {
         if (!data.schema) data.schema = 1;
         if (!data.root) data.root = resolvedRoot;
@@ -96,14 +95,14 @@ export function fileInUseMessage(filename) {
 }
 
 export function digest(file) {
-  return createHash('sha256').update(readFileSync(String(file))).digest('hex');
+  return sha256File(String(file));
 }
 
 export function atomicCopy(source, destination) {
   const src = String(source);
   const dst = String(destination);
   mkdirSync(dirname(dst), { recursive: true });
-  const temporary = join(dirname(dst), `.${basename(dst)}.${randomUUID().replaceAll('-', '')}.tmp`);
+  const temporary = join(dirname(dst), `.${basename(dst)}.${hexId()}.tmp`);
   try {
     const data = readFileSync(src);
     const fd = openSync(temporary, 'w');

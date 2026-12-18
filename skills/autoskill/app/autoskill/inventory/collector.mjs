@@ -1,6 +1,6 @@
 // Ingest Playwright DOM discovery payloads into SQLite feature inventory tables incrementally.
-import { createHash } from 'node:crypto';
 import { init, now, transaction, withConnection } from '../database.mjs';
+import { isRecord, shortSha256 } from '../files.mjs';
 import { workspace } from '../paths.mjs';
 import { hydrateFeature, hydratePage, parseInventoryJson, persistControlRow } from './catalog.mjs';
 import {
@@ -22,6 +22,7 @@ import {
   deduplicateControls,
   normalizeRoutePattern,
 } from './deduplicate.mjs';
+import { requireProjectId, transitionId as makeTransitionId } from './shared.mjs';
 
 const INPUT_ROLES = new Set([
   'textbox',
@@ -41,16 +42,9 @@ const INPUT_ROLES = new Set([
 const FORM_CONTROL_KINDS = new Set(['number', 'date', 'enum', 'switch', 'search', 'textbox']);
 const ARRAY_BUCKETS = ['visible_controls', 'hover_revealed', 'file_inputs', 'tabs_and_menus', 'dialogs'];
 
-function isPlainObject(value) {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
 function validateDiscoveryInput(projectId, discoveryPayload) {
-  const cleanProjectId = typeof projectId === 'string' ? projectId.trim() : '';
-  if (!cleanProjectId) {
-    throw new InventoryError('INVALID_PROJECT_ID', 'projectId must be a non-empty string');
-  }
-  if (!isPlainObject(discoveryPayload)) {
+  const cleanProjectId = requireProjectId(projectId);
+  if (!isRecord(discoveryPayload)) {
     throw new InventoryError('INVALID_DISCOVERY_PAYLOAD', 'discoveryPayload must be a plain object');
   }
   for (const bucket of ARRAY_BUCKETS) {
@@ -74,13 +68,13 @@ function inferCategory(control) {
 }
 
 function validateRawControlEntry(entry, bucket, index) {
-  if (!isPlainObject(entry)) {
+  if (!isRecord(entry)) {
     throw new InventoryError('INVALID_CONTROL_ENTRY', `${bucket}[${index}] must be a plain object`, {
       bucket,
       index,
     });
   }
-  if (entry.constraints !== undefined && entry.constraints !== null && !isPlainObject(entry.constraints)) {
+  if (entry.constraints !== undefined && entry.constraints !== null && !isRecord(entry.constraints)) {
     throw new InventoryError('INVALID_CONSTRAINTS', `${bucket}[${index}].constraints must be a plain object`, {
       bucket,
       index,
@@ -149,7 +143,7 @@ function computeStateHash(routePattern, stateContext, controls) {
     .map((ctrl) => `${ctrl.control_id}|${ctrl.role}|${ctrl.input_type}|${ctrl.label}|${ctrl.selector}`)
     .sort()
     .join('\n');
-  return createHash('sha256').update(`${routePattern}|${stateTag}\n${sig}`).digest('hex').slice(0, 16);
+  return shortSha256(`${routePattern}|${stateTag}\n${sig}`, 16);
 }
 
 function resolvePageStateContext(discoveryPayload, opts) {
@@ -356,7 +350,7 @@ function buildPageObjects(ctx, controls, dialogInfoMap, discoveryPayload) {
 }
 
 function finalizeDedupedControl(ctrl) {
-  const meta = isPlainObject(ctrl.constraints?.type) ? ctrl.constraints : ctrl.constraints_meta;
+  const meta = isRecord(ctrl.constraints?.type) ? ctrl.constraints : ctrl.constraints_meta;
   const unwrapped = unwrapConstraints(meta, { inputType: ctrl.input_type });
   return {
     ...ctrl,
@@ -508,7 +502,7 @@ function upsertFeatureRow(connection, feature) {
 
 function upsertAutoTransition(connection, projectId, transition, stamp) {
   const key = `${transition.from_page_id}|${transition.to_page_id}||${transition.action}|${transition.label}`;
-  const transitionId = `trn-${createHash('sha256').update(key).digest('hex').slice(0, 12)}`;
+  const transitionId = makeTransitionId(key);
   connection.prepare(`
     INSERT INTO inventory_transitions (
       project_id, transition_id, from_page_id, to_page_id, trigger_control_id,
@@ -542,10 +536,7 @@ function pruneRemovedPageEntities(connection, projectId, pageIds, keptControlIds
 }
 
 function recordProvenance(connection, projectId, pageId, sourceType, provenance, stamp, counts) {
-  const sourceKey = createHash('sha256')
-    .update(`${projectId}|page|${pageId}|${sourceType}|${provenance}`)
-    .digest('hex')
-    .slice(0, 12);
+  const sourceKey = shortSha256(`${projectId}|page|${pageId}|${sourceType}|${provenance}`, 12);
   const sourceId = `src-${sourceKey}`;
   connection.prepare(`
     INSERT INTO inventory_sources (

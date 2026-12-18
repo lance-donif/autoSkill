@@ -1,10 +1,12 @@
 // Build the Pages application entries and their isolated, browser-local sample data.
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { homedir, tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readJson, withTempDir } from './lib/fs-utils.mjs';
+import { sha256Hex } from './lib/hash.mjs';
 import * as builder from '../skills/autoskill/app/autoskill/builder.mjs';
 import * as caseFolders from '../skills/autoskill/app/autoskill/case-folders.mjs';
 import * as dataPreferences from '../skills/autoskill/app/autoskill/data-preferences.mjs';
@@ -34,10 +36,6 @@ const PAGES = {
 
 function escapeHtmlAttr(str) {
   return String(str).replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-}
-
-function sha256Hex(buf) {
-  return createHash('sha256').update(buf).digest('hex');
 }
 
 function startHostMock(routes, postLogin = false) {
@@ -764,9 +762,9 @@ export async function main(argv = process.argv.slice(2)) {
   const observationsOnly = argv.includes('--observations-only');
   if (workbooksOnly || observationsOnly) {
     const output = join(ROOT, 'preview');
-    const data = JSON.parse(readFileSync(join(output, 'fixtures.json'), 'utf8'));
+    const data = readJson(join(output, 'fixtures.json'));
     if (observationsOnly) {
-      const source = JSON.parse(readFileSync(join(ROOT, 'scripts/fixtures/runoob-observations.json'), 'utf8'));
+      const source = readJson(join(ROOT, 'scripts/fixtures/runoob-observations.json'));
       refreshObservationDetails(data, source);
     }
     enrichWorkbooks(data);
@@ -774,7 +772,7 @@ export async function main(argv = process.argv.slice(2)) {
     return;
   }
 
-  const root = mkdtempSync(join(tmpdir(), 'autoskill-preview-'));
+  await withTempDir('autoskill-preview-', async (root) => {
   const keys = ['AUTOSKILL_WORKSPACE', 'AUTOSKILL_CASE_SKILL', 'AUTOSKILL_BRIDGE', 'AUTOSKILL_HEADED',
     'AUTOSKILL_RUNTIME_CONTEXT', 'AUTOSKILL_SESSION', 'AUTOSKILL_WORKFLOW_BINDING'];
   const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
@@ -789,7 +787,7 @@ export async function main(argv = process.argv.slice(2)) {
     process.env.AUTOSKILL_WORKFLOW_BINDING = '';
     const pages = { ...PAGES, ...(await seed(root, mocks)) };
     const evidence = join(ROOT, 'scripts/fixtures/runoob-observations.json');
-    const observed = existsSync(evidence) ? JSON.parse(readFileSync(evidence, 'utf8')) : null;
+    const observed = existsSync(evidence) ? readJson(evidence) : null;
     if (observed) registerObservedCases(observed);
     await render(root, pages, observed, mocks);
   } finally {
@@ -798,8 +796,8 @@ export async function main(argv = process.argv.slice(2)) {
       if (saved[k] === undefined) delete process.env[k];
       else process.env[k] = saved[k];
     }
-    rmSync(root, { recursive: true, force: true });
   }
+  });
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {

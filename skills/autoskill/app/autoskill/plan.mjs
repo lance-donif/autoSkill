@@ -1,7 +1,6 @@
 // The case sheet: test cases designed from a requirement document, kept as an Excel file in a swappable skill.
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import * as browserDraft from './browser-draft.mjs';
 import * as casePlans from './case-plans.mjs';
@@ -11,7 +10,7 @@ import * as dependencyGraph from './dependency-graph.mjs';
 import * as inPageAsserter from './in-page-asserter.mjs';
 import * as observedTestIds from './observed-testids.mjs';
 import * as executionInputs from './execution-inputs.mjs';
-import { canonicalPath, isDirectory, isFile, isRecord } from './files.mjs';
+import { canonicalPath, hexId, isDirectory, isFile, isRecord, readJsonStrict, sha256File } from './files.mjs';
 import { withFileLock, withNamedLock, withProjectLock } from './locking.mjs';
 import { localPath, projectsDir, workspace } from './paths.mjs';
 import * as planExecution from './plan-execution.mjs';
@@ -180,7 +179,7 @@ export function _open(root = workspace()) {
 export function _save(book, root = workspace()) {
   const file = _file(root);
   mkdirSync(dirname(file), { recursive: true });
-  const temporary = join(dirname(file), `.autoskill-plan-${randomUUID().replaceAll('-', '')}.tmp`);
+  const temporary = join(dirname(file), `.autoskill-plan-${hexId()}.tmp`);
   try {
     writeFileSync(temporary, '');
     if (isFile(file) && process.platform !== 'win32') {
@@ -248,7 +247,7 @@ function sheetProjects(projectId, root = workspace()) {
   if (managed) identities.add(managed);
   const binding = join(folder, 'execution-bindings.json');
   if (isFile(binding)) {
-    const pid = JSON.parse(readFileSync(binding, 'utf8')).project_id;
+    const pid = readJsonStrict(binding).project_id;
     if (pid) identities.add(pid);
   }
   if (isFile(_file(root))) {
@@ -343,7 +342,7 @@ function readDesignFreeze(folder) {
   const file = join(folder, 'design-freeze.json');
   if (!isFile(file)) return null;
   try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    const parsed = readJsonStrict(file);
     return isRecord(parsed) ? parsed : null;
   } catch {
     return null;
@@ -398,10 +397,10 @@ function sourceRowsFor(rows, root = workspace()) {
   const folder = _folder(root);
   const sourceFile = join(folder, 'functional-design.json');
   if (!isFile(sourceFile)) return {};
-  const source = JSON.parse(readFileSync(sourceFile, 'utf8'));
+  const source = readJsonStrict(sourceFile);
   const metadataFile = join(folder, 'design.json');
   const revision = isFile(metadataFile)
-    ? executionInputs.contentHash(JSON.parse(readFileSync(metadataFile, 'utf8')))
+    ? executionInputs.contentHash(readJsonStrict(metadataFile))
     : null;
   if (source.online_revision !== revision) return {};
   const out = {};
@@ -490,7 +489,7 @@ function documentHash(sourceDoc) {
   if (!sourceDoc) return null;
   const file = resolve(String(sourceDoc));
   if (!isFile(file)) throw new Error(`找不到需求文档：${file}`);
-  return createHash('sha256').update(readFileSync(file)).digest('hex');
+  return sha256File(file);
 }
 
 function checkDuplicate(projectId, items, sourceDocHash, requirement = null, root = workspace()) {
@@ -689,7 +688,7 @@ function resolveRowModule(item) {
 
 function createInitialDelivery(projectId, info, items, folder, sourceDocHash, requirement, root = workspace(), freeze = null) {
   const identity = executionInputs.contentHash(items);
-  const destination = join(folder, 'exports', `functional-design-${identity.slice(0, 16)}-${randomUUID().replaceAll('-', '').slice(0, 8)}.xlsx`);
+  const destination = join(folder, 'exports', `functional-design-${identity.slice(0, 16)}-${hexId('', 8)}.xlsx`);
   return planExecution.initialize(projectId, info, items, destination, {
     sourceDocHash,
     requirement,
@@ -827,7 +826,7 @@ function readSavedPlanTracks(folder, projectId = null, requirement = null, root 
   let saved = null;
   if (isFile(file)) {
     try {
-      saved = JSON.parse(readFileSync(file, 'utf8'));
+      saved = readJsonStrict(file);
     } catch {
       saved = null;
     }
@@ -952,7 +951,7 @@ export function evaluateSavedCoverage(folder, projectId, rows = [], root = works
   const file = join(folder, 'coverage.json');
   if (!isFile(file)) return null;
   try {
-    const saved = JSON.parse(readFileSync(file, 'utf8'));
+    const saved = readJsonStrict(file);
     const design = coverage.normalizeDesign({
       features: saved.features,
       cases: saved.cases,
@@ -1209,7 +1208,7 @@ function writeInternal(projectId, file, {
   if (delivery) {
     const metadataFile = join(folder, 'design.json');
     const revision = isFile(metadataFile)
-      ? executionInputs.contentHash(JSON.parse(readFileSync(metadataFile, 'utf8')))
+      ? executionInputs.contentHash(readJsonStrict(metadataFile))
       : null;
     executionInputs.writeJson(join(folder, 'functional-design.json'), {
       schema: 1,
@@ -1457,7 +1456,7 @@ function readExistingStructuredDesign(projectId, root = workspace()) {
   }
   let savedCov;
   try {
-    savedCov = JSON.parse(readFileSync(covFile, 'utf8'));
+    savedCov = readJsonStrict(covFile);
   } catch {
     return null;
   }
@@ -1641,7 +1640,7 @@ function readSheet(recording, root = workspace()) {
       : null;
     const rows = _rows(sheet, columns).map(([, row]) => row);
     const metadataFile = join(folder, 'design.json');
-    const metadata = isFile(metadataFile) ? JSON.parse(readFileSync(metadataFile, 'utf8')) : null;
+    const metadata = isFile(metadataFile) ? readJsonStrict(metadataFile) : null;
     const extraRows = metadata?.rows ?? {};
     for (const row of rows) {
       const extra = extraRows[row.id] ?? {};
@@ -1681,7 +1680,7 @@ function readSheet(recording, root = workspace()) {
     const covFile = join(folder, 'coverage.json');
     if (isFile(covFile)) {
       try {
-        const parsedCov = JSON.parse(readFileSync(covFile, 'utf8'));
+        const parsedCov = readJsonStrict(covFile);
         if (Array.isArray(parsedCov?.visited_routes)) {
           visitedRoutes = parsedCov.visited_routes.map((r) => normalizeRoutePath(r)).filter(Boolean);
         }
@@ -1958,7 +1957,7 @@ function syncInternal(quiet, { runId = null, root = workspace() } = {}) {
       const [book, sheet, columns] = _open(root);
       try {
         const metadataFile = join(folder, 'design.json');
-        const design = isFile(metadataFile) ? JSON.parse(readFileSync(metadataFile, 'utf8')) : null;
+        const design = isFile(metadataFile) ? readJsonStrict(metadataFile) : null;
         const managedProject = _managed_project(folder, root);
         const latest = {};
         const cases = {};
@@ -2044,7 +2043,7 @@ function rememberProjectPlanFolder(projectId, folder, root = workspace(), { visi
   try {
     withNamedLock('case-plans', 'by-project', () => {
       const file = join(localPath(root), 'case-plans', 'by-project.json');
-      const current = isFile(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
+      const current = isFile(file) ? readJsonStrict(file) : {};
       const next = isRecord(current) ? current : {};
       const curSess = String(sessionId() || '').trim();
       const cleanRoutes = Array.isArray(visitedRoutes)
@@ -2074,7 +2073,7 @@ export function plannedRoutes(projectId, { session = null, root = workspace() } 
     const covFile = join(folder, 'coverage.json');
     if (isFile(covFile)) {
       try {
-        const cov = JSON.parse(readFileSync(covFile, 'utf8'));
+        const cov = readJsonStrict(covFile);
         for (const r of Array.isArray(cov?.visited_routes) ? cov.visited_routes : []) {
           const norm = normalizeRoutePath(r);
           if (norm) routes.add(norm);
@@ -2115,7 +2114,7 @@ export function recordPlannedRoute(projectId, rawUrlOrPath, { session = null, ro
   const covFile = join(folder, 'coverage.json');
   if (isFile(covFile)) {
     try {
-      const cov = JSON.parse(readFileSync(covFile, 'utf8'));
+      const cov = readJsonStrict(covFile);
       if (isRecord(cov)) {
         cov.visited_routes = updated;
         executionInputs.writeJson(covFile, cov);
@@ -2127,7 +2126,7 @@ export function recordPlannedRoute(projectId, rawUrlOrPath, { session = null, ro
   try {
     withNamedLock('case-plans', 'by-project', () => {
       const file = join(localPath(root), 'case-plans', 'by-project.json');
-      const map = isFile(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
+      const map = isFile(file) ? readJsonStrict(file) : {};
       const next = isRecord(map) ? map : {};
       const prev = isRecord(next[projectId]) ? next[projectId] : { folder: resolve(String(folder)) };
       next[projectId] = {
@@ -2166,7 +2165,7 @@ function readRememberedPlanEntry(projectId, root = workspace(), session = null) 
   const file = join(localPath(root), 'case-plans', 'by-project.json');
   if (!isFile(file)) return null;
   try {
-    const map = JSON.parse(readFileSync(file, 'utf8'));
+    const map = readJsonStrict(file);
     if (!isRecord(map)) return null;
     const cleanSess = typeof session === 'string' ? session.trim() : '';
     if (cleanSess) {
@@ -2258,7 +2257,7 @@ export function resolveProjectPlanFolder(projectId, { folder = null, taskId = nu
     const regFile = join(localPath(root), 'case-plans', 'registered.json');
     if (isFile(regFile)) {
       try {
-        const rows = JSON.parse(readFileSync(regFile, 'utf8'));
+        const rows = readJsonStrict(regFile);
         if (Array.isArray(rows)) {
           for (const row of [...rows].reverse()) {
             if (row?.task_id !== taskId || !row.folder) continue;

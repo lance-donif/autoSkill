@@ -1,6 +1,7 @@
 // Route normalization, modal/tab/business-state canonical IDs, and priority-aware duplicate merging.
-import { createHash } from 'node:crypto';
+import { shortSha256 } from '../files.mjs';
 import { pickHigherConstraintSource } from './constraints.mjs';
+import { pickText } from './shared.mjs';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NUMERIC_ID_RE = /^\d+$/;
@@ -11,7 +12,7 @@ const PLACEHOLDER_RE = /^:[a-zA-Z_][a-zA-Z0-9_]*$/;
 const HTML_TAGS = new Set(['input', 'select', 'textarea', 'button', 'a', 'form', 'dialog', 'summary', 'option', 'label', 'div', 'span', 'li']);
 
 function shortHash(value, length = 10) {
-  return createHash('sha256').update(String(value || '')).digest('hex').slice(0, length);
+  return shortSha256(String(value || ''), length);
 }
 
 function hasNonAscii(text) {
@@ -157,10 +158,6 @@ function pickLater(a, b) {
   if (!a) return b || '';
   if (!b) return a;
   return a.localeCompare(b) >= 0 ? a : b;
-}
-
-function pickText(preferred, fallback) {
-  return preferred || fallback || '';
 }
 
 export function mergePages(existing, incoming) {

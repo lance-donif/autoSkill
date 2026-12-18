@@ -3,6 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readJson } from './lib/fs-utils.mjs';
 import { syncGithubCi } from './sync-github-ci.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -33,8 +34,8 @@ function runStepAsync(label, cmd, args) {
 }
 
 function checkVersionParity() {
-  const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
-  const lock = JSON.parse(readFileSync(join(ROOT, 'package-lock.json'), 'utf8'));
+  const pkg = readJson(join(ROOT, 'package.json'));
+  const lock = readJson(join(ROOT, 'package-lock.json'));
   const appSrc = readFileSync(join(ROOT, 'skills/autoskill/app/autoskill/server/app.mjs'), 'utf8');
   const fallback = /function readPackageVersion[\s\S]*?return '([^']+)';/.exec(appSrc)?.[1];
   const errors = [];
@@ -69,7 +70,7 @@ function checkDocLinks() {
 }
 
 function checkAgentsCommands() {
-  const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+  const pkg = readJson(join(ROOT, 'package.json'));
   const scripts = pkg.scripts || {};
   const agents = readFileSync(join(ROOT, 'AGENTS.md'), 'utf8');
   const errors = [];

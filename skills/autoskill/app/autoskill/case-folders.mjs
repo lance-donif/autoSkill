@@ -1,8 +1,7 @@
 // Versioned project folders organize cases without changing executable definitions.
-import { createHash, randomUUID } from 'node:crypto';
 import * as caseDocument from './case-document.mjs';
 import * as domain from './domain.mjs';
-import { isRecord } from './files.mjs';
+import { hexId, isRecord, sha256 } from './files.mjs';
 import { withProjectLock } from './locking.mjs';
 import * as projects from './projects.mjs';
 
@@ -80,7 +79,7 @@ function readFolderDoc(projectId, head, files) {
 
 function defaultFolder(name, folders, nodes, parent) {
   const identity = parent === null
-    ? `legacy-${createHash('sha256').update(name, 'utf8').digest('hex')}`
+    ? `legacy-${sha256(name)}`
     : `folder-${domain.contentHash([parent, name])}`;
   if (nodes.has(identity)) return identity;
   const existing = folders.find((f) => f.parent_id === parent && f.name === name);
@@ -154,7 +153,7 @@ export function create(projectId, name, { parentId = null, parent_id = null, exp
     if (parent !== null && !current.folders.some((f) => f.id === parent)) {
       throw new Error('父文件夹不存在');
     }
-    current.folders.push({ id: `folder-${randomUUID().replaceAll('-', '')}`, name: label, parent_id: parent });
+    current.folders.push({ id: `folder-${hexId()}`, name: label, parent_id: parent });
     return publishFolders(projectId, current, head, '创建用例文件夹');
   });
 }

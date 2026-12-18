@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { createServer } from 'node:http';
+import { closeHttpServer, startHttpServer } from '../support/http-harness.mjs';
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -32,11 +32,6 @@ let sharedBrowser = null;
 let sharedRawServer = null;
 let sharedRawRoot = null;
 const SHARED_RAW_SESSION = 'flow-raw-shared';
-
-function closeHttpServer(server) {
-  server.closeAllConnections?.();
-  return new Promise(resolve => server.close(() => resolve()));
-}
 
 async function getSharedRawServer() {
   if (!sharedRawServer) {
@@ -171,7 +166,7 @@ test('同一批次的独立账号可同时领取，环境与账号变量分别�
 test('真实 API → UI → API 传递变量和双向 Cookie，失败时不走后续页面', browserTest, () => withTempWorkspace(async root => {
   const seen = [];
   let fail = false;
-  const server = createServer((req, res) => {
+  const { server } = await startHttpServer((req, res) => {
     if (req.url === '/favicon.ico') return res.end();
     seen.push(req.url);
     if (req.url === '/start') {
@@ -186,7 +181,6 @@ test('真实 API → UI → API 传递变量和双向 Cookie，失败时不走�
     res.writeHead(403);
     res.end('unexpected');
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   try {
     const a = api('TC-API-001', '/start', { extract: { order: '/id' } });
     const b = builder.ui_case('TC-UI-001', '查看确认结果', { start_url: '/confirm/{{order}}', actions: [],
@@ -224,7 +218,7 @@ test('同项目不同任务隔离，相同清单保留进度，同名不同预�
 
 test('私有 Jev 测试服务只选可用站内入口，录制步骤能在无模型时执行', browserTest, async () => {
   const requests = [];
-  const server = createServer(async (req, res) => {
+  const { server, url: base } = await startHttpServer(async (req, res) => {
     if (req.url === '/decide') {
       let body = '';
       for await (const chunk of req) body += chunk;
@@ -239,8 +233,6 @@ test('私有 Jev 测试服务只选可用站内入口，录制步骤能在无模
     res.end(req.url === '/orders' ? '<h1>订单列表</h1>' :
       '<a href="/orders">我的订单</a><button>清空</button><a href="http://127.0.0.1:1">外部</a>');
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const base = 'http://127.0.0.1:' + server.address().port;
   const context = await sharedBrowser.newContext();
   try {
     const page = await context.newPage();
@@ -294,7 +286,7 @@ test('两个账号的接口请求真实重叠且使用各自输入', () => withT
     barrierTimer = setTimeout(resolve, 2000);
     barrierTimer.unref?.();
   });
-  const server = createServer((req, res) => {
+  const { server, url: base } = await startHttpServer((req, res) => {
     seen.push(req.url);
     peak = Math.max(peak, ++active);
     if (active >= 2) releaseBarrier();
@@ -303,9 +295,7 @@ test('两个账号的接口请求真实重叠且使用各自输入', () => withT
       res.end('ok');
     });
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   try {
-    const base = 'http://127.0.0.1:' + server.address().port;
     seed(root, base, ['001','002'].map(id => api('TC-API-' + id, '/{{zone}}/{{buyer}}')));
     const ids = ['alice','bob'];
     for (const id of ids) upsertAccount(id, { username: id, variables: { buyer: id } }, root);
@@ -344,7 +334,7 @@ test('仪表盘提交 API 路径，项目报告保留此次执行结果', () => 
 
 test('完整 UI 用例回放两次发送、两次本轮断言，无起点的旧等待不再放行', browserTest, () => withTempWorkspace(async root => {
   assert.throws(() => validate({ start_url: '/', actions: [{ action: 'wait_ai_idle' }] }), /起点/);
-  const server = createServer((_req, res) => {
+  const { server } = await startHttpServer((_req, res) => {
     res.writeHead(200, { 'content-type': 'text/html; charset=UTF-8' });
     res.end(`<button id="send">发送</button><script>
       let n = 0;
@@ -356,7 +346,6 @@ test('完整 UI 用例回放两次发送、两次本轮断言，无起点的旧�
       };
     </script>`);
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   try {
     const actions = [1, 2].flatMap(n => [
       { action: 'ai_begin', reply_selector: 'article', done_selector: '.complete' },
@@ -377,12 +366,11 @@ test('完整 UI 用例回放两次发送、两次本轮断言，无起点的旧�
 }));
 
 test('导航已提交但正文尚未到达时快照等待首个主体', browserTest, async () => {
-  const site = createServer((_req, res) => {
+  const { server: site } = await startHttpServer((_req, res) => {
     res.writeHead(200, { 'content-type': 'text/html' });
     res.write('<!doctype html><html><head><title>Opening</title>');
     setTimeout(() => res.end('</head><body><button>Late button</button></body></html>'), 120);
   });
-  await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
   const context = await sharedBrowser.newContext();
   try {
     const page = await context.newPage();
@@ -414,12 +402,11 @@ test('默认快照可读取 frameset，指定选择器仍限定在原区域', br
 
 test('快照处理加载提示并保留原文，不替用户选择确认框', browserTest, async () => {
   const srv = await getSharedRawServer();
-  const site = createServer((req, res) => {
+  const { server: site, url: rawSiteUrl } = await startHttpServer((req, res) => {
     res.setHeader('content-type', 'text/html');
     res.end(`<body>Ready<script>${req.url === '/alert' ? 'alert' : 'confirm'}('Notice')</script></body>`);
   });
-  await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
-  const url = toBrowserLoopbackUrl(`http://127.0.0.1:${site.address().port}`);
+  const url = toBrowserLoopbackUrl(rawSiteUrl);
   const raw = (...args) => srv.request('/api/browser/raw', {
     method: 'POST', headers: { 'x-autoskill-bridge': '1' }, body: { args, session: SHARED_RAW_SESSION, headed: false },
   });
@@ -454,12 +441,11 @@ test('已持久化的大型设计可完整投影，外部清单仍需按批次�
 
 test('generic 同名提示按快照引用定位到指定元素，不误读相邻提示', browserTest, async () => {
   const srv = await getSharedRawServer();
-  const site = createServer((_req, res) => {
+  const { server: site, url: rawSiteUrl } = await startHttpServer((_req, res) => {
     res.setHeader('content-type', 'text/html');
     res.end('<main><div>First notice</div><div>Second notice</div></main>');
   });
-  await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
-  const url = toBrowserLoopbackUrl(`http://127.0.0.1:${site.address().port}`);
+  const url = toBrowserLoopbackUrl(rawSiteUrl);
   const raw = (...args) => srv.request('/api/browser/raw', {
     method: 'POST', headers: { 'x-autoskill-bridge': '1' }, body: { args, session: SHARED_RAW_SESSION, headed: false },
   });
@@ -512,7 +498,7 @@ test('拖拽保留两端定位，冷启后校验落点，重复目标拒绝拖�
 
 test('异步目录先出现空容器时等待显式链接，不能重复点击', browserTest, async () => {
   const srv = await getSharedRawServer();
-  const site = createServer((_req, res) => {
+  const { server: site } = await startHttpServer((_req, res) => {
     res.setHeader('content-type', 'text/html');
     res.end(`<ul></ul><script>
       window.count = 0;
@@ -525,7 +511,6 @@ test('异步目录先出现空容器时等待显式链接，不能重复点击',
       }, 150);
     </script>`);
   });
-  await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
   const raw = (...args) => srv.request('/api/browser/raw', {
     method: 'POST', headers: { 'x-autoskill-bridge': '1' }, body: { args, session: SHARED_RAW_SESSION, headed: false },
   });

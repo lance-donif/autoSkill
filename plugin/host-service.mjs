@@ -1,11 +1,9 @@
 // Share one transport adapter between native tools, human commands and authenticated UI routes.
-import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { skillAppModuleUrl, workspaceFor } from './data-root.mjs';
 import { compactionCheckpoint } from './host-compaction.mjs';
 import { REPORT_FORMATS, reportFiles } from './host-files.mjs';
-import { HostJournal, hash, scopeKeyFor } from './host-journal.mjs';
+import { HostJournal, hash, readJsonOrNull, scopeKeyFor, writeJsonAtomic } from './host-journal.mjs';
 import {
   COVERAGE_OPERATIONS,
   identifier,
@@ -462,13 +460,12 @@ export class HostService {
   async getCompactionCheckpoint(agentOrScopeKey) {
     const { scopeKey } = resolveScope(agentOrScopeKey);
     if (this.compactionCache.has(scopeKey)) return this.compactionCache.get(scopeKey);
-    try {
-      const parsed = JSON.parse(await readFile(this.compactionFilePath(scopeKey), 'utf8'));
+    const parsed = await readJsonOrNull(this.compactionFilePath(scopeKey)).catch(() => null);
+    if (parsed !== null) {
       capMap(this.compactionCache, scopeKey, parsed);
       return parsed;
-    } catch {
-      return await this.journal.getLifecycle(scopeKey).catch(() => null);
     }
+    return await this.journal.getLifecycle(scopeKey).catch(() => null);
   }
 
   async saveCompactionCheckpoint(agentOrScopeKey, patch) {
@@ -481,12 +478,13 @@ export class HostService {
     const merged = compactionCheckpoint(scopedPatch, existing);
     if (!merged) return null;
     capMap(this.compactionCache, scopeKey, merged);
-    await mkdir(this.journal.folder, { recursive: true });
-    const file = this.compactionFilePath(scopeKey);
-    const tmp = `${file}.${randomUUID()}.tmp`;
-    await writeFile(tmp, JSON.stringify(merged), { encoding: 'utf8', flag: 'wx' });
-    await rename(tmp, file);
+    await writeJsonAtomic(this.compactionFilePath(scopeKey), merged);
     return merged;
+  }
+
+  async persistLifecycle(scopeKey, patch) {
+    await this.journal.saveLifecycle(scopeKey, patch).catch(() => null);
+    await this.saveCompactionCheckpoint(scopeKey, patch).catch(() => null);
   }
 
   async request(
@@ -562,8 +560,7 @@ export class HostService {
     const scopedData = { ...data, agent_id: agentId };
     const savedLifecycle = await this.getCompactionCheckpoint(scopeKey).catch(() => null);
     const lifecycle = compactionCheckpoint(scopedData, savedLifecycle);
-    await this.journal.saveLifecycle(scopeKey, scopedData).catch(() => null);
-    await this.saveCompactionCheckpoint(scopeKey, scopedData).catch(() => null);
+    await this.persistLifecycle(scopeKey, scopedData);
     return {
       version: 1,
       host_session_id: id,
@@ -776,8 +773,7 @@ export class HostService {
         result.identity,
         agentId,
       );
-      await this.journal.saveLifecycle(scopeKey, patch).catch(() => null);
-      await this.saveCompactionCheckpoint(scopeKey, patch).catch(() => null);
+      await this.persistLifecycle(scopeKey, patch);
       return result;
     } catch (error) {
       const uncertain = dispatched && !isReadOnly && (!error.status || error.status >= 500);
@@ -904,8 +900,7 @@ export class HostService {
       result.identity,
       agentId,
     );
-    await this.journal.saveLifecycle(scopeKey, patch).catch(() => null);
-    await this.saveCompactionCheckpoint(scopeKey, patch).catch(() => null);
+    await this.persistLifecycle(scopeKey, patch);
     return result;
   }
 
@@ -1116,8 +1111,7 @@ export class HostService {
       );
       const scopedResult =
         result && typeof result === 'object' ? { ...result, agent_id: agentId } : result;
-      await this.journal.saveLifecycle(scopeKey, scopedResult).catch(() => null);
-      await this.saveCompactionCheckpoint(scopeKey, scopedResult).catch(() => null);
+      await this.persistLifecycle(scopeKey, scopedResult);
       return result;
     } catch (error) {
       if (

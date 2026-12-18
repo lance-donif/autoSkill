@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { existsSync, readdirSync } from 'node:fs';
-import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
@@ -16,6 +15,7 @@ import * as runner from '../../skills/autoskill/app/autoskill/runner.mjs';
 import * as jobs from '../../skills/autoskill/app/autoskill/server/jobs.mjs';
 import * as taskReportData from '../../skills/autoskill/app/autoskill/task-report-data.mjs';
 import { loadWorkbook } from '../../skills/autoskill/app/autoskill/xlsx.mjs';
+import { startHttpServer } from '../support/http-harness.mjs';
 import { withTempWorkspace } from '../support/tear-runner.mjs';
 
 const executablePath = process.env.AUTOSKILL_CHROMIUM || '/usr/bin/chromium';
@@ -53,14 +53,11 @@ function sleep(ms) {
 }
 
 async function withHttpServer(handler, callback) {
-  const server = createServer(handler);
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const srv = await startHttpServer(handler);
   try {
-    return await callback(baseUrl, server);
+    return await callback(srv.url, srv.server);
   } finally {
-    server.closeAllConnections?.();
-    await new Promise((resolve) => server.close(resolve));
+    await srv.close();
   }
 }
 

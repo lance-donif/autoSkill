@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { generateCode, renderCaptchaPng } from '../../../skills/autoskill/examples/shop-demo/captcha-png.mjs';
+import { readJsonBody, sendJson as writeJson } from '../http-harness.mjs';
 import { ARCHETYPES, buildFleetSpecs, createSystemSpec } from './archetypes.mjs';
 
 const ROLE_LEVEL = Object.freeze({
@@ -467,46 +468,17 @@ function sendBytes(req, res, status, contentType, buf, extraHeaders = {}) {
 }
 
 function sendJson(req, res, status, payload, extraHeaders = {}) {
-  const buf = Buffer.from(JSON.stringify(payload), 'utf8');
-  sendBytes(req, res, status, 'application/json; charset=utf-8', buf, extraHeaders);
+  if (req.method === 'HEAD') {
+    const buf = Buffer.from(JSON.stringify(payload), 'utf8');
+    sendBytes(req, res, status, 'application/json; charset=utf-8', buf, extraHeaders);
+    return;
+  }
+  writeJson(res, status, payload, extraHeaders);
 }
 
 function sendHtml(req, res, status, html, extraHeaders = {}) {
   const buf = Buffer.from(html, 'utf8');
   sendBytes(req, res, status, 'text/html; charset=utf-8', buf, extraHeaders);
-}
-
-function readJsonBody(req) {
-  return new Promise((resolveBody, rejectBody) => {
-    const chunks = [];
-    let size = 0;
-    req.on('data', (chunk) => {
-      size += chunk.length;
-      if (size > 1024 * 1024) {
-        req.destroy();
-        rejectBody(new Error('请求体超过大小限制'));
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on('end', () => {
-      if (!chunks.length) {
-        resolveBody({});
-        return;
-      }
-      const raw = Buffer.concat(chunks).toString('utf8').trim();
-      if (!raw) {
-        resolveBody({});
-        return;
-      }
-      try {
-        resolveBody(JSON.parse(raw));
-      } catch (err) {
-        rejectBody(err);
-      }
-    });
-    req.on('error', rejectBody);
-  });
 }
 
 function parseCookies(cookieHeader) {

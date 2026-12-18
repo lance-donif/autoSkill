@@ -1,6 +1,7 @@
 // Find the compact dashboard's empty navigation slot paired with an automatic first grid row.
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
+import { isInside } from '../lib/path-utils.mjs';
 import { parseDashboardEntry } from './browser-dashboard.mjs';
 
 export const UI = 'skills/autoskill/app/ui';
@@ -147,12 +148,6 @@ export function unreservedRows(sheets, inlineStyles = []) {
   return [...locations.values()].sort((a, b) => (a[0] !== b[0] ? a[0].localeCompare(b[0]) : a[1] - b[1]));
 }
 
-function safeInside(rootDir, target) {
-  const base = resolve(rootDir);
-  const full = resolve(target);
-  return full === base || full.startsWith(base + (process.platform === 'win32' ? '\\' : '/')) || full.startsWith(base + '/');
-}
-
 function entryStyles(root, entry) {
   const parsed = parseDashboardEntry(readFileSync(entry, 'utf8'));
   if (!parsed.emptyNavigation) return { sheets: [], inline: [] };
@@ -167,7 +162,7 @@ function entryStyles(root, entry) {
       const path = pathname.startsWith('/')
         ? resolve(root, UI, pathname.replace(/^\/+/, ''))
         : resolve(dirname(entry), pathname);
-      if (!safeInside(root, path) || !existsSync(path) || !statSync(path).isFile()) continue;
+      if (!isInside(root, path) || !existsSync(path) || !statSync(path).isFile()) continue;
       origin = relative(root, path).replaceAll('\\', '/');
       css = readFileSync(path, 'utf8');
     } else {

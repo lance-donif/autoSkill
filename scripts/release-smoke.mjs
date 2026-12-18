@@ -1,21 +1,21 @@
 // Install a public platform ZIP and verify the bundled application on a clean native runner.
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import {
   appendFileSync,
   chmodSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
   renameSync,
-  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
+import { readJson, withTempDir, writeJson } from './lib/fs-utils.mjs';
+import { sha256File as digest, sha256Hex } from './lib/hash.mjs';
+import { isInside } from './lib/path-utils.mjs';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -35,16 +35,6 @@ function requireCond(condition, message) {
 
 function log(message) {
   process.stdout.write(message + '\n');
-}
-
-function digest(filePath) {
-  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
-}
-
-function isInside(parent, child) {
-  const base = resolve(parent);
-  const full = resolve(child);
-  return full === base || full.startsWith(base + (process.platform === 'win32' ? '\\' : '/')) || full.startsWith(base + '/');
 }
 
 export function unpack(archive, root, target, zipMod) {
@@ -78,7 +68,7 @@ async function candidate(archive, root, target) {
   requireCond(filename === TARGETS[target][0], 'Archive filename does not match the requested target');
   const publisher = await import('../scripts/publish-release.mjs');
   const zipMod = await import('../skills/autoskill/app/autoskill/zip.mjs');
-  const version = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version;
+  const version = readJson(join(ROOT, 'package.json')).version;
   const metadata = publisher.describeArchive(archive, version);
   requireCond(metadata.package_lock_sha256 === digest(join(ROOT, 'package-lock.json')), 'The package was not built from this dependency lock');
   const [install, contents] = await unpack(archive, root, target, zipMod);
@@ -122,7 +112,7 @@ async function download(root, target, requestedTag = null) {
 
   const zipMod = await import('../skills/autoskill/app/autoskill/zip.mjs');
   const [install, contents] = await unpack(path, root, target, zipMod);
-  const meta = JSON.parse(readFileSync(join(install, 'package.json'), 'utf8'));
+  const meta = readJson(join(install, 'package.json'));
   requireCond(`v${meta.version}` === tag, 'Extracted package version differs from its release');
   return [install, { ...contents, tag, asset_id: archive.id, asset_sha256: expected, zip_bytes: archive.size }];
 }
@@ -222,7 +212,7 @@ function verifyReport(receipt, data, xlsxMod) {
     for (let c = 1; c <= sheet.max_column; c += 1) rowVals.push(sheet.cell(r, c).value ?? null);
     rows.push(rowVals);
   }
-  verified.case_sheet_sha256 = createHash('sha256').update(JSON.stringify(rows), 'utf8').digest('hex');
+  verified.case_sheet_sha256 = sha256Hex(JSON.stringify(rows));
   return verified;
 }
 
@@ -439,11 +429,10 @@ export async function main(argv = process.argv.slice(2)) {
   }
   if (args.exercise) {
     const res = await exercise(args.exercise, dirname(args.receipt), args.target);
-    writeFileSync(args.receipt, JSON.stringify(res, null, 2) + '\n', 'utf8');
+    writeJson(args.receipt, res);
     return;
   }
-  const temp = args.workDir || mkdtempSync(join(process.env.RUNNER_TEMP || tmpdir(), 'autoskill-zip-'));
-  try {
+  const runInDir = async (temp) => {
     requireCond(readdirSync(temp).length === 0, 'The installation must start in an empty temporary directory');
     const [install, artifact] = args.archive
       ? await candidate(args.archive, temp, args.target)
@@ -459,15 +448,18 @@ export async function main(argv = process.argv.slice(2)) {
       timeout: 600_000,
     });
     requireCond(run.status === 0, `Exercise failed: ${run.stderr || run.stdout}`);
-    const result = { release: artifact, ...JSON.parse(readFileSync(receipt, 'utf8')), ...(setup ? { setup } : {}) };
+    const result = { release: artifact, ...readJson(receipt), ...(setup ? { setup } : {}) };
     const rendered = JSON.stringify(result, null, 2);
     if (args.proofOutput) writeFileSync(args.proofOutput, rendered + '\n', 'utf8');
     log(rendered);
     if (process.env.GITHUB_STEP_SUMMARY) {
       appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## ${args.target} ZIP acceptance\n\n\`\`\`json\n${rendered}\n\`\`\`\n`, 'utf8');
     }
-  } finally {
-    if (!args.workDir) rmSync(temp, { recursive: true, force: true });
+  };
+  if (args.workDir) {
+    await runInDir(args.workDir);
+  } else {
+    await withTempDir('autoskill-zip-', runInDir, { baseDir: process.env.RUNNER_TEMP || tmpdir() });
   }
 }
 

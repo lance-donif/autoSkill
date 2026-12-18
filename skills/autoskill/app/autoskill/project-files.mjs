@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { caseDocuments, checkProjectId } from './catalog.mjs';
-import { atomicWrite, isDirectory, isFile, stableJson } from './files.mjs';
+import { atomicWrite, isDirectory, isFile, readJsonStrict, stableJson } from './files.mjs';
 import { workspace } from './paths.mjs';
 
 const PROJECT_ID_RE = /^[a-z0-9][a-z0-9-]{0,47}$/;
@@ -71,8 +71,7 @@ export function readRequirementRecords(folderOrProjectId, root = workspace()) {
     }
   }
   if (!isFile(file)) return [];
-  const raw = readFileSync(file, 'utf8').replace(/^\uFEFF+/, '');
-  const parsed = JSON.parse(raw);
+  const parsed = readJsonStrict(file);
   return Array.isArray(parsed) ? parsed : [];
 }
 

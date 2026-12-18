@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
+import { startHttpServer } from '../support/http-harness.mjs';
 import { describe, test } from 'node:test';
 import { boundJson, contextBudget, fitJsonObject } from '../../plugin/context-budget.mjs';
 import { attachContext } from '../../plugin/host-context.mjs';
@@ -12,17 +12,11 @@ import * as platformAccounts from '../../skills/autoskill/app/autoskill/platform
 import * as projects from '../../skills/autoskill/app/autoskill/projects.mjs';
 import * as pageActions from '../../skills/autoskill/app/autoskill/recorder/page-actions.mjs';
 import * as testingMod from '../../skills/autoskill/app/autoskill/testing/index.mjs';
+import { parseRenderedJsonBody } from '../support/dsh-assertions.mjs';
 import { startTestServer, withTempWorkspace } from '../support/tear-runner.mjs';
 
-const TRAILER_SPLIT_RE = /\n(?=\[(?:最小合法示例|交付|回放|未入库告警|进度|步骤状态|未完成门禁|阻塞放行)\])/;
-
-function parseRenderedJsonBody(renderedText) {
-  const idx = renderedText.search(TRAILER_SPLIT_RE);
-  return JSON.parse(idx === -1 ? renderedText : renderedText.slice(0, idx));
-}
-
 async function withMockJevServer(chooseFn, callback) {
-  const server = createServer(async (req, res) => {
+  const srv = await startHttpServer(async (req, res) => {
     let raw = '';
     for await (const chunk of req) raw += chunk;
     const payload = JSON.parse(raw);
@@ -47,13 +41,11 @@ async function withMockJevServer(chooseFn, callback) {
       },
     }));
   });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const url = `http://127.0.0.1:${server.address().port}/jev`;
+  const url = `${srv.url}/jev`;
   try {
     return await callback({ url, key: 'mock-jev-token-local', model: 'jev-local-v1', auto: true });
   } finally {
-    server.closeAllConnections?.();
-    await new Promise((resolve) => server.close(resolve));
+    await srv.close();
   }
 }
 

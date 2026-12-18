@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { withTempDir } from './lib/fs-utils.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -1696,7 +1696,7 @@ function printHelp() {
 export async function runVerification(cliOpts) {
   const overallStart = performance.now();
   const auditor = installOutboundNetworkAuditor();
-  const sharedRoot = mkdtempSync(join(tmpdir(), 'autoskill-verify-shared-'));
+  await withTempDir('autoskill-verify-shared-', async (sharedRoot) => {
   const serverWorkspace = join(sharedRoot, 'server-ws');
   let jevServer = null;
   let p2MockTarget = null;
@@ -1773,8 +1773,8 @@ export async function runVerification(cliOpts) {
     if (sharedSim) await sharedSim.close().catch(() => undefined);
     if (p2MockTarget) await p2MockTarget.close().catch(() => undefined);
     if (jevServer) await jevServer.close().catch(() => undefined);
-    rmSync(sharedRoot, { recursive: true, force: true });
   }
+  });
 
   const totalDurationMs = roundMs(performance.now() - overallStart);
   if (cliOpts.enforceFastBudget && totalDurationMs >= FAST_BUDGET_MS) {

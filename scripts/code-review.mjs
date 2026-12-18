@@ -4,20 +4,13 @@ import { availableParallelism } from 'node:os';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, delimiter, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isInside } from './lib/path-utils.mjs';
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const OMIT = new Set(['.git', '.local', '.venv', '__pycache__', 'node_modules', 'vendor', 'workspace']);
 
-function isInside(parent, child) {
-  const base = resolve(parent);
-  const full = resolve(child);
-  return full === base || full.startsWith(base + (process.platform === 'win32' ? '\\' : '/')) || full.startsWith(base + '/');
-}
-
 function isInsideReal(parent, child) {
-  const base = realpathSync(parent);
-  const full = realpathSync(child);
-  return full === base || full.startsWith(base + (process.platform === 'win32' ? '\\' : '/')) || full.startsWith(base + '/');
+  return isInside(realpathSync(parent), realpathSync(child));
 }
 
 export function which(name) {

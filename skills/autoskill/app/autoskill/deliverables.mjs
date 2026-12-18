@@ -1,9 +1,8 @@
 // Deliver workbooks and receipt-protected files into per-project/requirement folders.
-import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, } from 'node:fs';
 import { basename, dirname, join, resolve as resolvePath } from 'node:path';
 import { now } from './database.mjs';
-import { atomicWrite, isFile, } from './files.mjs';
+import { atomicWrite, isFile, sha256, sha256File } from './files.mjs';
 import { withNamedLock } from './locking.mjs';
 import { workspace } from './paths.mjs';
 import { getProject } from './projects.mjs';
@@ -17,7 +16,7 @@ function cleanName(value, fallback = 'deliverable') {
 }
 
 function fileSha256(filePath) {
-  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+  return sha256File(filePath);
 }
 
 function isFileBusyError(error) {
@@ -34,7 +33,7 @@ export function copy(source, destination, { force = true } = {}) {
   const dst = resolvePath(String(destination));
   if (!isFile(src)) throw new Error(`交付源文件不存在：${src}`);
   const srcBytes = readFileSync(src);
-  const srcHash = createHash('sha256').update(srcBytes).digest('hex');
+  const srcHash = sha256(srcBytes);
 
   if (!force && isFile(dst)) {
     const dstHash = fileSha256(dst);

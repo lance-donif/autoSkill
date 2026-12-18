@@ -1,5 +1,4 @@
 // 9-state task lifecycle state machine, SQLite-backed design persistence, idempotency, and per-task isolation.
-import { createHash } from 'node:crypto';
 import {
   databasePath,
   hasTable,
@@ -8,7 +7,7 @@ import {
   transaction,
   withConnection,
 } from '../database.mjs';
-import { isFile, isRecord, stableJson } from '../files.mjs';
+import { isFile, isRecord, sha256, stableJson } from '../files.mjs';
 import { withNamedLock } from '../locking.mjs';
 import { workspace } from '../paths.mjs';
 import * as taskContext from '../task-context.mjs';
@@ -82,7 +81,7 @@ function cleanStr(value) {
 
 function sha256Hex(value) {
   const text = typeof value === 'string' ? value : stableJson(value);
-  return createHash('sha256').update(text, 'utf8').digest('hex');
+  return sha256(text);
 }
 
 function normalizeProjectId(projectId) {

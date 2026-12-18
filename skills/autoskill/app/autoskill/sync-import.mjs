@@ -1,10 +1,9 @@
 // Import sync packs, scan sync folders, defer active writes, and track processed hashes.
-import { createHash } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, join, resolve as resolvePath } from 'node:path';
 import { ROOT, validateWithSchema } from './core/store.mjs';
 import { now } from './database.mjs';
-import { atomicWrite, canonicalPath, isDirectory, isFile, isInside, isRecord, readJson, writeJson } from './files.mjs';
+import { atomicWrite, canonicalPath, isDirectory, isFile, isInside, isRecord, readJson, sha256File, writeJson } from './files.mjs';
 import { fileStamp } from './file-changes.mjs';
 import { withNamedLock, withProjectLock } from './locking.mjs';
 import { localPath, syncDir, workspace } from './paths.mjs';
@@ -52,7 +51,7 @@ function isTempFilename(name) {
 }
 
 function archiveSha256(filePath) {
-  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+  return sha256File(filePath);
 }
 
 export function status(rootDir = workspace()) {

@@ -1,6 +1,6 @@
 // Publish small, source-labelled snapshots; reading a context never claims workflow work.
 import { randomUUID } from 'node:crypto';
-import { boundJson, contextBudget, truncateText } from './context-budget.mjs';
+import { boundJson, contextBudget, formatQuirkText } from './context-budget.mjs';
 import {
   compactionCheckpoint,
   formatCompactionRecovery,
@@ -114,8 +114,8 @@ export function contextText(
       'status',
     ]),
     ...(lifecycle ? { lifecycle } : {}),
-    ...(!lifecycle?.site_quirks && typeof context.site_quirks === 'string' && context.site_quirks.trim()
-      ? { site_quirks: truncateText(context.site_quirks.replace(/\s+/g, ' ').trim(), 299) }
+    ...(!lifecycle?.site_quirks && formatQuirkText(context.site_quirks, 299)
+      ? { site_quirks: formatQuirkText(context.site_quirks, 299) }
       : {}),
     ...(resume && context.cli_context ? { cli_context: context.cli_context } : {}),
   };

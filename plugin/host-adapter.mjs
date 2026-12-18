@@ -1,14 +1,13 @@
 // The local scheduler owns time. This adapter only admits one durable occurrence to an active DSH host.
-import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, opendir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { opendir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { hostGuidance } from './host-guidance.mjs';
+import { hash, readJsonOrNull, writeJsonAtomic } from './host-journal.mjs';
 import { workspaceFor } from './data-root.mjs';
 import { emitRuntimeLog } from './runtime-log.mjs';
 
 const RECEIPT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
-
-const keyOf = (value) => createHash('sha256').update(value).digest('hex');
 
 function deliveredMessage(agent, requestId) {
   const matches = (message) => message?.source?.kind === 'user' && message.source.rpcId === requestId;
@@ -47,24 +46,15 @@ export class HostAdapter {
   }
 
   journalPath(id) {
-    return join(this.folder, keyOf(id) + '.json');
+    return join(this.folder, hash(id) + '.json');
   }
 
   async journal(id) {
-    try { return JSON.parse(await readFile(this.journalPath(id), 'utf8')); }
-    catch (error) {
-      if (error.code === 'ENOENT') return null;
-      throw error;
-    }
+    return readJsonOrNull(this.journalPath(id));
   }
 
   async save(journal) {
-    await mkdir(this.folder, { recursive: true });
-    const temporary = this.journalPath(journal.delivery_id) + '.' + randomUUID() + '.tmp';
-    try {
-      await writeFile(temporary, JSON.stringify(journal), { encoding: 'utf8', flag: 'wx' });
-      await rename(temporary, this.journalPath(journal.delivery_id));
-    } finally { await rm(temporary, { force: true }); }
+    return writeJsonAtomic(this.journalPath(journal.delivery_id), journal);
   }
 
   async pruneConfirmed(now = Date.now()) {
@@ -161,7 +151,7 @@ export class HostAdapter {
       return;
     }
     const parameters = delivery.payload.parameters ?? {};
-    const sessionId = existing?.session_id || parameters.host_session_id || 'session-autoskill-' + keyOf(this.workspace + ':' + delivery.id);
+    const sessionId = existing?.session_id || parameters.host_session_id || 'session-autoskill-' + hash(this.workspace + ':' + delivery.id);
     const journal = { delivery_id: delivery.id, session_id: sessionId, request_id: 'autoskill-delivery-' + delivery.id, state: 'prepared' };
     let agent;
     try {

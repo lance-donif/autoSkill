@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { startHttpServer } from '../support/http-harness.mjs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { chromium } from 'playwright-core';
@@ -390,12 +390,11 @@ test('失败用例计入执行覆盖率但不计入通过率，受阻/未知/未
 });
 
 test('正式 14 列 Excel 解包包含覆盖率矩阵/未覆盖缺口/执行证据三张新表，且严格拦截四类质量违规', () => withTempWorkspace(async (root) => {
-  const apiServer = createServer((_req, res) => {
+  const apiServer = await startHttpServer((_req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end('{"amount":"¥99.00","ok":true}');
   });
-  await new Promise((resolve) => apiServer.listen(0, '127.0.0.1', resolve));
-  const baseUrl = `http://127.0.0.1:${apiServer.address().port}`;
+  const baseUrl = apiServer.url;
 
   try {
     const projectId = 'workbook-gate-proj';
@@ -529,7 +528,7 @@ test('正式 14 列 Excel 解包包含覆盖率矩阵/未覆盖缺口/执行证�
   forcedPassSnap.cases[1].force_pass = true;
   assert.throws(() => reporting.writeTask(forcedPassSnap, join(root, 'bad-pass.xlsx')), /未执行或缺少独立断言证据/);
   } finally {
-    await new Promise((resolve) => apiServer.close(resolve));
+    await apiServer.close();
   }
 }));
 

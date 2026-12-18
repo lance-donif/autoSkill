@@ -1,8 +1,8 @@
 // Ultra-fast Orthogonal Array (Pairwise) static & contract audit for autoSkill settings.
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readJson, withTempDir } from './lib/fs-utils.mjs';
 import * as browserConfig from '../skills/autoskill/app/autoskill/browser-config.mjs';
 import * as database from '../skills/autoskill/app/autoskill/database.mjs';
 import * as projects from '../skills/autoskill/app/autoskill/projects.mjs';
@@ -103,7 +103,7 @@ export function auditStaticAst() {
     }
   }
 
-  const cliOptions = JSON.parse(readFileSync(join(ROOT, 'skills/autoskill/app/autoskill/cli-options.json'), 'utf8'));
+  const cliOptions = readJson(join(ROOT, 'skills/autoskill/app/autoskill/cli-options.json'));
   const qaStart = cliOptions.find((entry) => entry.name === 'qa start');
   const hasHeadless = qaStart?.options?.some(([flags]) => Array.isArray(flags) && flags.includes('--headless'));
   if (!hasHeadless) {
@@ -216,7 +216,7 @@ export function auditOrthogonalMatrix() {
 export function auditDbPragmasAndIndexes() {
   const issues = [];
   const oldWs = process.env.AUTOSKILL_WORKSPACE;
-  const td = mkdtempSync(join(tmpdir(), 'autoskill-audit-db-'));
+  withTempDir('autoskill-audit-db-', (td) => {
   try {
     process.env.AUTOSKILL_WORKSPACE = td;
     database.init(td);
@@ -233,8 +233,8 @@ export function auditDbPragmasAndIndexes() {
   } finally {
     if (oldWs === undefined) delete process.env.AUTOSKILL_WORKSPACE;
     else process.env.AUTOSKILL_WORKSPACE = oldWs;
-    rmSync(td, { recursive: true, force: true });
   }
+  });
   return issues;
 }
 

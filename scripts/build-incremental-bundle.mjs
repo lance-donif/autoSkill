@@ -2,8 +2,7 @@
 // Build the universal cross-platform incremental update package (autoSkill-Incremental.zip).
 // Excludes ~245MB vendor binaries (Node/Chrome) and node_modules, packing only
 // verified JS/CSS/HTML/Skill/Plugin/Docs files (~1-2MB) with per-file SHA-256 patch-manifest.json.
-import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -14,26 +13,13 @@ import {
 } from '../skills/autoskill/app/autoskill/patch-update.mjs';
 import { packZip } from '../skills/autoskill/app/autoskill/zip.mjs';
 import { copyPackageDocs, copyTree, ROOT } from './build-windows-bundle.mjs';
+import { readJson, walkFiles, writeJson } from './lib/fs-utils.mjs';
+import { sha256Bytes } from './lib/hash.mjs';
 
 export const INCREMENTAL_FILENAME = 'autoSkill-Incremental.zip';
 
-function sha256Bytes(buf) {
-  return createHash('sha256').update(buf).digest('hex');
-}
-
-function walkFiles(dir) {
-  const results = [];
-  if (!existsSync(dir)) return results;
-  for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) results.push(...walkFiles(full));
-    else if (entry.isFile()) results.push(full);
-  }
-  return results;
-}
-
 export function buildIncrementalZip(outputZipPath, { sourceRoot = ROOT } = {}) {
-  const pkgJson = JSON.parse(readFileSync(join(sourceRoot, 'package.json'), 'utf8'));
+  const pkgJson = readJson(join(sourceRoot, 'package.json'));
   const version = pkgJson.version;
   const lockBytes = readFileSync(join(sourceRoot, 'package-lock.json'));
   const rawLockDigest = sha256Bytes(lockBytes);
@@ -60,7 +46,7 @@ export function buildIncrementalZip(outputZipPath, { sourceRoot = ROOT } = {}) {
     const bundlePkg = { ...pkgJson };
     bundlePkg.files = ['plugin', 'autoskill', 'locale', 'icon.svg', 'cordis.patch.yml', 'docs', 'README.md', 'package-manifest.json'];
     Reflect.deleteProperty(bundlePkg, 'scripts');
-    writeFileSync(join(stageDir, 'package.json'), `${JSON.stringify(bundlePkg, null, 2)}\n`, 'utf8');
+    writeJson(join(stageDir, 'package.json'), bundlePkg);
 
     // Remove any local node_modules or vendor if present in checkout
     rmSync(join(stageDir, 'autoskill', 'node_modules'), { recursive: true, force: true });

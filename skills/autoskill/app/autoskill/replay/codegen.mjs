@@ -1,4 +1,11 @@
 import { dragBetween } from './drag.mjs';
+import {
+  extractFrameIdentity,
+  frameHostState,
+  normalizeFramePath,
+  settleFrame,
+  within,
+} from './frame-helpers.mjs';
 import { exportedTurnSupport } from './ai-turn.mjs';
 // Export UI cases as standalone Node 24 (.mjs) scripts that need only playwright-core or ChromeDriver, not autoSkill.
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -805,91 +812,17 @@ const pendingDialogs = new WeakMap();
 const pageFrameStacks = new WeakMap();
 const pageFrameWatches = new WeakMap();
 
-const within = (promise, ms) => {
-  let timer = null;
-  const late = new Promise((resolve) => { timer = setTimeout(() => resolve(null), ms); });
-  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
-};
+${within.toString()}
 
-const frameHostState = async (frame) => {
-  let host = null;
-  try {
-    host = await frame.frameElement();
-    return await host.evaluate((el) => {
-      const src = (el.getAttribute('src') || '').trim();
-      return {
-        shown: el.getClientRects().length > 0,
-        named: Boolean(src) && !/^(about:|javascript:)/i.test(src) && el.getAttribute('loading') !== 'lazy',
-      };
-    });
-  } catch {
-    return null;
-  } finally {
-    if (host) await host.dispose().catch(() => {});
-  }
-};
+${frameHostState.toString()}
 
 // A child frame shows its buttons before its scripts have bound them: give its document time to finish loading, once.
-const settleFrame = async (frame, watch, budgetMs, entered = false) => {
-  const until = performance.now() + budgetMs;
-  const left = () => Math.max(1, Math.ceil(until - performance.now()));
-  const host = (await within(frameHostState(frame), Math.min(left(), 2000))) ?? { shown: true, named: false };
-  if (!host.shown && !entered) return;
-  try {
-    const blank = () => !frame.url() || /^about:blank$/i.test(frame.url());
-    const commitBy = performance.now() + Math.min(budgetMs, 2000);
-    while (host.named && blank() && !frame.isDetached() && performance.now() < commitBy) await sleepMs(50);
-    await frame.waitForLoadState('load', { timeout: left() });
-    if (!watch.busy.has(frame)) {
-      try {
-        await frame.waitForLoadState('networkidle', { timeout: Math.min(left(), 5000) });
-      } catch {
-        watch.busy.add(frame);
-      }
-    }
-  } catch {
-    // Not loaded within the budget: the action goes ahead and reports what it finds.
-  }
-  if (!frame.isDetached()) watch.settled.add(frame);
-};
+${settleFrame.toString()}
 const DOM_FIND_FN = new Function('root', 'locator', 'return (' + DOM_JS + ')(root).find(locator);');
 
-function normalizeFramePath(raw) {
-  const trimmed = String(raw || '').trim();
-  if (!trimmed) return '';
-  try {
-    return (new URL(trimmed, 'http://localhost/').pathname || '').replace(/\\/+$/, '');
-  } catch {
-    return trimmed.split(/[?#]/)[0].replace(/\\/+$/, '');
-  }
-}
+${normalizeFramePath.toString()}
 
-function extractFrameIdentity(candidates, explicitFrameUrl) {
-  let frameUrl = String(explicitFrameUrl || '').trim();
-  let srcHint = '';
-  let hasIdentity = Boolean(frameUrl);
-  for (const cand of candidates) {
-    if (!cand || typeof cand !== 'object') continue;
-    if (!frameUrl && typeof cand.frame_url === 'string' && cand.frame_url.trim()) {
-      frameUrl = cand.frame_url.trim();
-      hasIdentity = true;
-    }
-    const val = String(cand.value || '');
-    if (cand.by === 'testid') {
-      hasIdentity = true;
-      continue;
-    }
-    if (!srcHint) {
-      const match = val.match(/(?:@src|\\[src[*^$]?)[\\s]*(?:=|,)[\\s]*['"]([^'"]+)['"]/i);
-      if (match && match[1]) srcHint = match[1].trim();
-    }
-    if (/(?:iframe|frame)\\[[^\\]]*(?:@src|@id|@name|@data-testid)|(?:iframe|frame)(?:#|\\[(?:src|id|name|data-testid))/i.test(val)) {
-      hasIdentity = true;
-    }
-  }
-  const wantedPath = normalizeFramePath(frameUrl || srcHint);
-  return { wantedPath, srcHint, hasIdentity: hasIdentity || Boolean(wantedPath) };
-}
+${extractFrameIdentity.toString()}
 
 ${dragBetween.toString()}
 class AssertionDriver {

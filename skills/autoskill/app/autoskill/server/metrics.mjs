@@ -1,5 +1,6 @@
 // Dashboard counts and drill-down lists share scope and the central state projection.
 import * as database from '../database.mjs';
+import { withTransaction } from '../database.mjs';
 import * as executionInputs from '../execution-inputs.mjs';
 import * as fileChanges from '../file-changes.mjs';
 import * as paths from '../paths.mjs';
@@ -107,30 +108,24 @@ export class Scope {
 
 export function snapshot(scope, callback) {
   if (scope._snapshot !== null) return callback(scope._snapshot);
-  return paths.workspaceSnapshot(() => database.withConnection((connection) => taskState.projection(() => {
-    connection.exec('BEGIN');
-    const current = {
-      connection,
-      as_of: database.now(),
-      selected: new Map(),
-      verdicts: new Map(),
-      children: new Map(),
-      parents: new Map(),
-    };
-    scope._snapshot = current;
-    try {
-      return callback(current);
-    } finally {
-      scope._snapshot = null;
-      if (connection.isTransaction) {
-        try {
-          connection.exec('ROLLBACK');
-        } catch {
-          // Ignore rollback failure on read transaction.
-        }
+  return paths.workspaceSnapshot(() => database.withConnection((connection) => taskState.projection(() => (
+    withTransaction(connection, () => {
+      const current = {
+        connection,
+        as_of: database.now(),
+        selected: new Map(),
+        verdicts: new Map(),
+        children: new Map(),
+        parents: new Map(),
+      };
+      scope._snapshot = current;
+      try {
+        return callback(current);
+      } finally {
+        scope._snapshot = null;
       }
-    }
-  })));
+    }, { immediate: false })
+  ))));
 }
 
 function withConn(scope, fn) {

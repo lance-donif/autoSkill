@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isInside } from './lib/path-utils.mjs';
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const NODE_SUITES = {
@@ -60,12 +61,6 @@ function existingTool(name, supplied, root, whichFn = which) {
     throw new Error(`缺少 ${name}；请提供已有工具路径，不会自动安装`);
   }
   return found;
-}
-
-function isInside(parent, child) {
-  const base = resolve(parent);
-  const full = resolve(child);
-  return full === base || full.startsWith(base + (process.platform === 'win32' ? '\\' : '/')) || full.startsWith(base + '/');
 }
 
 // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: preserved tooling/test harness control flow

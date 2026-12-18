@@ -1,13 +1,12 @@
 // Excel workbook and Markdown summary for a project: its cases and what the latest replay of each showed.
-import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import * as candidatePublication from './candidate-publication.mjs';
 import { missingFunctionalFields } from './case-document.mjs';
 import * as caseFolders from './case-folders.mjs';
 import * as dataRefs from './data-refs.mjs';
 import { now } from './database.mjs';
-import { fsyncFile, isRecord } from './files.mjs';
+import { fsyncFile, hexId, isRecord, readJsonStrict } from './files.mjs';
 import { withProjectLock } from './locking.mjs';
 import { expandHome, localPath, withWorkspace, workspace } from './paths.mjs';
 import * as projects from './projects.mjs';
@@ -119,7 +118,7 @@ function pad2(n) {
 function localTimestampStamp() {
   const d = new Date();
   const ms = String(d.getMilliseconds()).padStart(3, '0') + '000';
-  return `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}-${ms}-${randomUUID().replaceAll('-', '').slice(0, 6)}`;
+  return `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}-${ms}-${hexId('', 6)}`;
 }
 
 function localDisplayTime() {
@@ -166,7 +165,7 @@ function collectPlanWorkbookCandidates(projectId, root) {
   const byProjectFile = join(localPath(root), 'case-plans', 'by-project.json');
   if (existsSync(byProjectFile)) {
     try {
-      const map = JSON.parse(readFileSync(byProjectFile, 'utf8'));
+      const map = readJsonStrict(byProjectFile);
       const entry = isRecord(map) ? map[projectId] : null;
       if (entry?.folder) {
         let folder;
@@ -184,7 +183,7 @@ function collectPlanWorkbookCandidates(projectId, root) {
   const regFile = join(localPath(root), 'case-plans', 'registered.json');
   if (existsSync(regFile)) {
     try {
-      const entries = JSON.parse(readFileSync(regFile, 'utf8'));
+      const entries = readJsonStrict(regFile);
       if (Array.isArray(entries)) {
         for (const entry of [...entries].reverse()) {
           if (entry?.project_id !== projectId || !entry.folder) continue;
@@ -799,7 +798,7 @@ export function writeTask(snapshot, destination) {
       [],
     );
   }
-  const temporary = join(dirname(dest), `.${basename(dest)}.${randomUUID().replaceAll('-', '')}.tmp`);
+  const temporary = join(dirname(dest), `.${basename(dest)}.${hexId()}.tmp`);
   let validation;
   try {
     reportStage('workbook_write', () => {
@@ -874,7 +873,7 @@ export function exportCases(projectId, caseIds, { organization = null, outFile =
     const folderExport = organization !== null;
     const org = folderExport ? organization : caseFolders.listFolders(projectId);
     const displayPaths = exportPaths(info, selected, org);
-    const identity = `export-${randomUUID().replaceAll('-', '')}`;
+    const identity = hexId('export-');
     const snapshot = {
       schema: 1,
       kind: 'project_export',

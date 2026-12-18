@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
+import { startHttpServer } from '../support/http-harness.mjs';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { chrome } from '../../skills/autoskill/app/autoskill/browser-config.mjs';
@@ -28,11 +28,11 @@ function parseCookies(header = '') {
   return out;
 }
 
-function startAdminPortalServer({ envTag, validAccounts }) {
+async function startAdminPortalServer({ envTag, validAccounts }) {
   const sessions = new Map();
   const orders = [];
 
-  const server = createServer((req, res) => {
+  const { port, url: baseUrl, close } = await startHttpServer((req, res) => {
     const parsed = new URL(req.url || '/', 'http://127.0.0.1');
     const cookies = parseCookies(req.headers.cookie || '');
     const token = cookies.admin_sid || '';
@@ -124,20 +124,7 @@ function startAdminPortalServer({ envTag, validAccounts }) {
     res.end('Not Found');
   });
 
-  return new Promise((resolve) => {
-    server.listen(0, '127.0.0.1', () => {
-      const { port } = server.address();
-      resolve({
-        port,
-        baseUrl: `http://127.0.0.1:${port}`,
-        orders,
-        close: () => {
-          server.closeAllConnections?.();
-          return new Promise((done) => server.close(() => done()));
-        },
-      });
-    });
-  });
+  return { port, baseUrl, orders, close };
 }
 
 describe('Cross-environment zero-rerecord URL, assertion, and login credential reuse', () => {

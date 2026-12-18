@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { closeHttpServer, startHttpServer } from '../support/http-harness.mjs';
 import { after, before, describe, it } from 'node:test';
 import { chromium } from 'playwright-core';
 import { chrome, QUIET_CHROME_ARGS, toBrowserLoopbackUrl } from '../../skills/autoskill/app/autoskill/browser-config.mjs';
@@ -17,7 +17,7 @@ describe('Recorder live diag ring buffer, traffic anomaly retention, fixed-colum
   let browser;
 
   before(async () => {
-    server = createServer((req, res) => {
+    const fixture = await startHttpServer((req, res) => {
       if (req.url === '/blank-octet') {
         res.writeHead(200, {
           'Content-Type': 'application/octet-stream',
@@ -95,9 +95,8 @@ describe('Recorder live diag ring buffer, traffic anomaly retention, fixed-colum
       res.end('not found');
     });
 
-    await new Promise((resolveDone) => server.listen(0, '127.0.0.1', resolveDone));
-    const addr = server.address();
-    baseUrl = `http://127.0.0.1:${addr.port}`;
+    server = fixture.server;
+    baseUrl = fixture.url;
 
     const envExe = process.env.AUTOSKILL_CHROMIUM;
     let exe = null;
@@ -115,7 +114,7 @@ describe('Recorder live diag ring buffer, traffic anomaly retention, fixed-colum
 
   after(async () => {
     await browser?.close().catch(() => null);
-    await new Promise((resolveDone) => server?.close(resolveDone));
+    await closeHttpServer(server);
   });
 
   it('retains anomalous GET iframe/document responses (0-byte octet-stream & 4xx/5xx) in traffic.mjs while excluding normal HTML', () => {

@@ -1,4 +1,5 @@
 // Shopify-style action-expectation contract engine, 10 business assertions, and structured evidence builder.
+import { sleepMs } from '../core/async.mjs';
 import { readTurn, testReply, turnStates } from './ai-turn.mjs';
 import * as ir from './ir.mjs';
 
@@ -33,10 +34,6 @@ const DEFAULT_JOB_SELECTOR = '[data-job-id]';
 const JOB_SUCCESS_STATES = new Set(['succeeded', 'completed', 'done', 'success']);
 const JOB_FAILURE_STATES = new Set(['failed', 'error', 'cancelled', 'canceled', 'aborted']);
 const OK_BIZ_CODES = new Set(['0', '0000', '200', 'ok', 'success', '']);
-
-function sleepMs(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);

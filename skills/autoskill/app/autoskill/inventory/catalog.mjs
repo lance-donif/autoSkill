@@ -1,5 +1,6 @@
 // CRUD and query APIs for project feature inventory (pages, features, controls, sources).
 import { init, newId, now, one, rows, transaction, withConnection } from '../database.mjs';
+import { isRecord } from '../files.mjs';
 import { workspace } from '../paths.mjs';
 import {
   buildControlLocator,
@@ -22,24 +23,9 @@ import {
   canonicalizePageId,
   normalizeRoutePattern,
 } from './deduplicate.mjs';
+import { pickText, requireProjectId } from './shared.mjs';
 
 const HTML_TAGS = new Set(['input', 'select', 'textarea', 'button', 'a', 'form', 'dialog', 'summary', 'option', 'label', 'div', 'span', 'li']);
-
-function isPlainObject(value) {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
-function pickText(preferred, fallback) {
-  return preferred || fallback || '';
-}
-
-function requireProjectId(projectId) {
-  const clean = typeof projectId === 'string' ? projectId.trim() : '';
-  if (!clean) {
-    throw new InventoryError('INVALID_PROJECT_ID', 'projectId must be a non-empty string');
-  }
-  return clean;
-}
 
 export function parseInventoryJson(raw, fallback, context = 'inventory') {
   if (raw === null || raw === undefined) return fallback;
@@ -297,7 +283,7 @@ function upsertPageAsset(connection, projectId, record, stamp) {
   const routePattern = normalizeRoutePattern(rawRoute || '/');
   const moduleName = String(record.module || '').trim();
   const metaInput = record.metadata !== undefined ? record.metadata : {};
-  if (!isPlainObject(metaInput)) {
+  if (!isRecord(metaInput)) {
     throw new InventoryError('INVALID_PAGE_METADATA', 'page metadata must be a plain object');
   }
   const pageId = record.page_id || canonicalizePageId(routePattern, moduleName, metaInput);
@@ -561,7 +547,7 @@ function upsertSourceAsset(connection, projectId, record, stamp) {
 
 export function upsertAsset(projectId, assetType, record, opts = {}) {
   const cleanProjectId = requireProjectId(projectId);
-  if (!isPlainObject(record)) {
+  if (!isRecord(record)) {
     throw new InventoryError('INVALID_ASSET_RECORD', `${assetType || 'asset'} record must be a plain object`);
   }
   const root = opts.root || workspace();

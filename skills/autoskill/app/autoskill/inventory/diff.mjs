@@ -1,23 +1,12 @@
 // Compute inventory diffs (added/modified/removed pages, features, controls, constraint changes) and persist revisions.
-import { createHash } from 'node:crypto';
 import { init, newId, now, one, withConnection } from '../database.mjs';
+import { shortSha256, stableJson } from '../files.mjs';
 import { workspace } from '../paths.mjs';
 import { getInventory, parseInventoryJson } from './catalog.mjs';
 import { InventoryError, normalizeConstraintSource, unwrapConstraints } from './constraints.mjs';
 
-function stableStringify(value) {
-  if (value === null || value === undefined || typeof value !== 'object') {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map(stableStringify).join(',')}]`;
-  }
-  const keys = Object.keys(value).sort();
-  return `{${keys.map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`).join(',')}}`;
-}
-
 function entityDigest(value) {
-  return createHash('sha256').update(stableStringify(value)).digest('hex').slice(0, 16);
+  return shortSha256(stableJson(value), 16);
 }
 
 function pageSignature(page) {

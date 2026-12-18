@@ -1,9 +1,9 @@
 // Check concrete credential-template and API verdict contracts in an isolated Node process.
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { withTempDir } from '../lib/fs-utils.mjs';
 
 function buildProbe(root) {
   const storeUrl = pathToFileURL(join(root, 'skills/autoskill/app/autoskill/core/store.mjs')).href;
@@ -120,8 +120,7 @@ function findLine(filePath, fnName) {
 
 export function run(root) {
   const resolvedRoot = resolve(root);
-  const folder = mkdtempSync(join(tmpdir(), 'autoskill-api-contracts-'));
-  try {
+  return withTempDir('autoskill-api-contracts-', (folder) => {
     const env = {
       ...process.env,
       AUTOSKILL_WORKSPACE: folder,
@@ -154,7 +153,5 @@ export function run(root) {
         message,
       };
     });
-  } finally {
-    rmSync(folder, { recursive: true, force: true });
-  }
+  });
 }

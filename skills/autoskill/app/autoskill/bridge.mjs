@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { Agent, fetch as undiciFetch } from 'undici';
 import * as cliArguments from './cli-arguments.mjs';
 import * as commandInput from './command-input.mjs';
-import { isInside } from './files.mjs';
+import { isInside, readJsonStrict } from './files.mjs';
 import * as paths from './paths.mjs';
 import * as screenshots from './recorder/screenshots.mjs';
 import * as runtimeLog from './runtime-log.mjs';
@@ -89,7 +89,7 @@ export async function service() {
   }
   for (const file of [paths.serviceFile(), join(paths.SKILL, 'workspace', '.local', 'service.json')]) {
     try {
-      const data = JSON.parse(readFileSync(file, 'utf8'));
+      const data = readJsonStrict(file);
       if (Number.isInteger(Number(data?.port))) {
         ports.push(Number(data.port));
       }
@@ -380,7 +380,7 @@ export function announce(port) {
 export function withdraw() {
   try {
     const file = paths.serviceFile();
-    const info = JSON.parse(readFileSync(file, 'utf8'));
+    const info = readJsonStrict(file);
     if (info?.pid === process.pid) {
       unlinkSync(file);
     }

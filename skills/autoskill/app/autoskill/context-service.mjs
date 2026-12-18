@@ -4,7 +4,7 @@ import { closeSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
 import * as dependencyGraph from './dependency-graph.mjs';
 import * as fileChanges from './file-changes.mjs';
-import { isRecord } from './files.mjs';
+import { isRecord, sha256, stripBom } from './files.mjs';
 import * as inPageAsserter from './in-page-asserter.mjs';
 import * as knowledgeFiles from './knowledge.mjs';
 import { withProjectLock } from './locking.mjs';
@@ -88,11 +88,11 @@ function knowledgeIndex(projectId) {
     fileChanges.observe(file);
     const raw = readFileSync(file);
     const size = raw.length;
-    const contentHash = createHash('sha256').update(raw).digest('hex');
+    const contentHash = sha256(raw);
     const lower = file.toLowerCase();
     const readable = ['.md', '.txt', '.json', '.csv', '.yaml', '.yml', '.xml', '.html'].some((ext) => lower.endsWith(ext));
     if (readable && size < 1024) {
-      const text = raw.toString('utf8').replace(/^\uFEFF/, '');
+      const text = stripBom(raw.toString('utf8'));
       if (isStarterOrStub(name, text)) continue;
     }
     found.push({
@@ -286,7 +286,7 @@ function readPrdTextIfAvailable(prdPath) {
   if (!['.md', '.markdown', '.txt', '.json'].some((ext) => clean.toLowerCase().endsWith(ext))) return null;
   try {
     if (statSync(clean, { throwIfNoEntry: false })?.isFile()) {
-      return readFileSync(clean, 'utf8').replace(/^\uFEFF/, '');
+      return stripBom(readFileSync(clean, 'utf8'));
     }
   } catch {
     // Ignore unreadable optional PRD path in read-only context lookup.

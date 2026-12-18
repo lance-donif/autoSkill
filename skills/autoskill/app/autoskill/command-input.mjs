@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, win32 } from 'node:path';
-import { canonicalPath, isInside, isRecord, sha256 } from './files.mjs';
+import { canonicalPath, isInside, isRecord, sha256, stripBom } from './files.mjs';
 import { expandHome } from './paths.mjs';
 
 const UTF8 = new TextDecoder('utf-8', { fatal: true });
@@ -225,7 +225,7 @@ export function forBridge(args, argv, stdinReader = () => readFileSync(0, 'utf8'
       forwarded = fileStdin(forwarded, '--file');
     }
   } else if (args?.command === 'knowledge' && action === 'write') {
-    stdinText = args.file === '-' ? stdinReader() : readFileSync(resolveInput(args.file, root), 'utf8').replace(/^\uFEFF/, '');
+    stdinText = args.file === '-' ? stdinReader() : stripBom(readFileSync(resolveInput(args.file, root), 'utf8'));
     forwarded = fileStdin(forwarded, '--file');
   } else if (args?.command === 'import' && args.file) {
     files.add(resolveInput(args.file, root));

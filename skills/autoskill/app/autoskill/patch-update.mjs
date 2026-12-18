@@ -1,8 +1,8 @@
 // Apply verified cross-platform incremental program patch ZIPs safely without touching vendor binaries or user data.
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { isFile, isInside, isRecord } from './files.mjs';
+import { isFile, isInside, isRecord, readJsonStrict, sha256 } from './files.mjs';
 import * as paths from './paths.mjs';
 import { openZip } from './zip.mjs';
 
@@ -30,7 +30,7 @@ const ALLOWED_PATCH_EXACT = new Set([
 ]);
 
 function sha256Bytes(buf) {
-  return createHash('sha256').update(buf).digest('hex');
+  return sha256(buf);
 }
 
 // Compute a version-independent SHA-256 of the locked npm dependency tree (ignoring root package version bumps).
@@ -109,7 +109,7 @@ export function readCurrentStatus(skillDir = paths.SKILL) {
   const pkgPath = join(layout.root, 'package.json');
   if (isFile(pkgPath)) {
     try {
-      const pkgObj = JSON.parse(readFileSync(pkgPath, 'utf8'));
+      const pkgObj = readJsonStrict(pkgPath);
       version = pkgObj.version || version;
       runtimeDepsSha256 = computePkgDepsDigest(pkgObj.dependencies);
     } catch { /* ignore */ }
@@ -120,7 +120,7 @@ export function readCurrentStatus(skillDir = paths.SKILL) {
   const lockPath = join(layout.root, 'package-lock.json');
   if (isFile(offlineManifestPath)) {
     try {
-      const offlineObj = JSON.parse(readFileSync(offlineManifestPath, 'utf8'));
+      const offlineObj = readJsonStrict(offlineManifestPath);
       packageLockSha256 = offlineObj.package_lock_sha256 || null;
       depsLockSha256 = offlineObj.deps_lock_sha256 || null;
     } catch { /* ignore */ }
@@ -240,7 +240,7 @@ export function applyPatchZip(zipFilePath, { skillDir = paths.SKILL } = {}) {
     let offlineRaw = null;
     if (isFile(offlineManifestPath)) {
       try {
-        const offlineObj = JSON.parse(readFileSync(offlineManifestPath, 'utf8'));
+        const offlineObj = readJsonStrict(offlineManifestPath);
         offlineObj.autoskill = patchManifest.version;
         if (patchManifest.raw_package_lock_sha256) {
           offlineObj.package_lock_sha256 = patchManifest.raw_package_lock_sha256;
@@ -256,7 +256,7 @@ export function applyPatchZip(zipFilePath, { skillDir = paths.SKILL } = {}) {
     const pkgManifestPath = join(layout.root, 'package-manifest.json');
     if (isFile(pkgManifestPath)) {
       try {
-        const pkgManifest = JSON.parse(readFileSync(pkgManifestPath, 'utf8'));
+        const pkgManifest = readJsonStrict(pkgManifestPath);
         pkgManifest.version = patchManifest.version;
         if (!isRecord(pkgManifest.files)) pkgManifest.files = {};
         for (const [memberName, item] of staged.entries()) {

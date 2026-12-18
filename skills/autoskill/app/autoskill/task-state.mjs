@@ -1,7 +1,6 @@
 // One read-only projection of execution, checks, evidence and delivery state.
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHash } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readdirSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import * as caseCatalog from './case-catalog.mjs';
@@ -9,13 +8,14 @@ import { resolve as resolveDataRef, resolvePlanPath } from './data-refs.mjs';
 import { FINISHED, one, withConnection } from './database.mjs';
 import * as executionInputs from './execution-inputs.mjs';
 import * as fileChanges from './file-changes.mjs';
-import { isDirectory, isFile, isInside, isRecord } from './files.mjs';
+import { isDirectory, isFile, isInside, isRecord, readJsonStrict, sha256 } from './files.mjs';
 import * as hostBindings from './host-bindings.mjs';
 import * as paging from './paging.mjs';
 import { localPath, projectsDir, workspace, workspaceSnapshot } from './paths.mjs';
 import * as projectCatalog from './project-catalog.mjs';
 import * as reportLocations from './report-locations.mjs';
 import * as taskReports from './task-reports.mjs';
+import { isProcessAlive } from './win32.mjs';
 
 export const CASE_STATUS = Object.freeze({ pass: 'Pass', fail: 'Fail', not_run: 'NotRun' });
 
@@ -210,7 +210,7 @@ export function watchJson(file) {
   const cur = projectionScope.getStore();
   const key = JSON.stringify(projectedStamp(file));
   if (cur?.json.has(key)) return cur.json.get(key);
-  const parsed = JSON.parse(readFileSync(String(file), 'utf8'));
+  const parsed = readJsonStrict(String(file));
   const resultObj = isRecord(parsed) ? parsed : {};
   if (cur) cur.json.set(key, resultObj);
   return resultObj;
@@ -378,16 +378,6 @@ function workflowRunsIntact(validated, root) {
     const row = one('SELECT delete_requested FROM runs WHERE id = ?', [runId], root);
     return Boolean(row && !row.delete_requested);
   });
-}
-
-function isProcessAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === 'EPERM';
-  }
 }
 
 export function report(reportId, options = {}) {
@@ -844,7 +834,7 @@ export function databaseRevision(root = workspace()) {
 }
 
 export function revisionFor(version, metadata) {
-  return createHash('sha256').update(JSON.stringify([version, metadata])).digest('hex');
+  return sha256(JSON.stringify([version, metadata]));
 }
 
 export function revisionSnapshot(root = workspace()) {

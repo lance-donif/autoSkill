@@ -1,11 +1,11 @@
-import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { dependsOn, validatePostconditionClosure } from './case-graph.mjs';
 import * as catalog from './catalog.mjs';
 import * as store from './core/store.mjs';
 import { databasePath, now, storage, transaction } from './database.mjs';
 import { accountOf, environmentList, environmentOf, environmentView, originAddress, updateEnvironmentSelection, withEnvironment } from './environments.mjs';
-import { canonicalPath, isDirectory, isFile, isInside, isRecord, sha256, stableJson } from './files.mjs';
+import { canonicalPath, hexId, isDirectory, isFile, isInside, isRecord, sha256, stableJson } from './files.mjs';
 import { withNamedLock } from './locking.mjs';
 import { workspace } from './paths.mjs';
 import { sharedProjects } from './platform-accounts.mjs';
@@ -400,10 +400,6 @@ export function findCase(projectId, caseId, root = workspace()) {
   }, { root });
 }
 
-export function dependsOn(item) {
-  return [...(item?.extensions?.depends_on ?? [])];
-}
-
 export function meta(projectId, root = workspace()) {
   return projectDocuments(projectId, root).metadata;
 }
@@ -515,45 +511,13 @@ function writeJsonExports(folder, documents) {
 }
 
 function snapshotCaseExports(folder, documents, items, requirements) {
-  const snapshot = join(folder, 'versions', `SNAPSHOT-${randomUUID().replaceAll('-', '')}`);
+  const snapshot = join(folder, 'versions', hexId('SNAPSHOT-'));
   const versions = {
     'project.json': documents.metadata,
     'analysis/requirements.json': requirements,
     ...catalog.caseDocuments(items, []),
   };
   writeJsonExports(snapshot, versions);
-}
-
-function validatePostconditionClosure(chosen, casesMap) {
-  const order = [];
-  const visiting = new Set();
-  const visit = (caseId, trail) => {
-    if (order.includes(caseId)) return;
-    if (visiting.has(caseId)) throw new Error('前置用例形成了循环：' + [...trail, caseId].join(' → '));
-    if (!Object.hasOwn(casesMap, caseId)) throw new Error(`前置用例 ${caseId} 不存在或已归档`);
-    visiting.add(caseId);
-    for (const dep of dependsOn(casesMap[caseId])) visit(dep, [...trail, caseId]);
-    visiting.delete(caseId);
-    order.push(caseId);
-  };
-  for (const caseId of chosen) visit(caseId, []);
-  for (const id of order) {
-    const c = casesMap[id];
-    if (!Object.hasOwn(c.extensions ?? {}, 'postconditions')) continue;
-    const targets = c.extensions.postconditions;
-    if (c.kind !== 'api' || !Array.isArray(targets) || !targets.length || targets.some((t) => typeof t !== 'string' || !t) || new Set(targets).size !== targets.length) {
-      throw new Error(`${id}.extensions.postconditions 必须是非空且不重复的 API 用例编号列表`);
-    }
-    for (const t of targets) {
-      const check = casesMap[t];
-      if (t === id || !check || check.lifecycle !== 'active' || check.kind !== 'api') {
-        throw new Error(`${id} 的后置验证 ${t} 必须指向另一个存在且启用的 API 用例`);
-      }
-      if (check.extensions?.oracle?.source === 'observation') {
-        throw new Error(`${id} 的后置验证 ${t} 必须包含独立接口预期`);
-      }
-    }
-  }
 }
 
 function caseSaveState(projectId, root, { readOnly = false } = {}) {
@@ -584,7 +548,7 @@ function prepareCaseSave({ current, priorRequirements, identities }, incoming, {
       if (typeof existingInternal === 'string' && existingInternal.trim()) {
         extensions.internal_id = existingInternal;
       } else if (typeof extensions.internal_id !== 'string' || !extensions.internal_id.trim()) {
-        extensions.internal_id = `uid-${randomUUID().replaceAll('-', '')}`;
+        extensions.internal_id = hexId('uid-');
       }
       item.extensions = extensions;
     }
@@ -717,6 +681,7 @@ export function deleteProject(projectId, root = workspace()) {
 }
 
 export {
+  dependsOn,
   projectExists as exists,
   projectPath as path,
   getCase as case,

@@ -1,5 +1,4 @@
 // Durable, retryable Excel, summary and issue-list delivery for completed test tasks.
-import { createHash, randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import * as dataRefs from './data-refs.mjs';
@@ -7,7 +6,7 @@ import { FINISHED, now, one } from './database.mjs';
 import { executionGuard } from './deletion.mjs';
 import * as deliverables from './deliverables.mjs';
 import * as executionInputs from './execution-inputs.mjs';
-import { canonicalPath, isFile, isRecord } from './files.mjs';
+import { canonicalPath, hexId, isFile, isRecord, readJsonStrict, sha256File } from './files.mjs';
 import { withNamedLock, withProjectLock } from './locking.mjs';
 import { workspace } from './paths.mjs';
 import * as reportLocations from './report-locations.mjs';
@@ -68,16 +67,16 @@ export function workflowReportId(workflowId, cycleId, { connection = null, gener
 }
 
 function fileSha256(file) {
-  return createHash('sha256').update(readFileSync(String(file))).digest('hex');
+  return sha256File(String(file));
 }
 
 export function _saved(reportId, root = workspace()) {
   const file = join(_folder(reportId, root), 'receipt.json');
-  return isFile(file) ? JSON.parse(readFileSync(file, 'utf8')) : null;
+  return isFile(file) ? readJsonStrict(file) : null;
 }
 
 export function _design_head(file) {
-  const selected = JSON.parse(readFileSync(String(file), 'utf8'));
+  const selected = readJsonStrict(String(file));
   if (!isRecord(selected) || !/^design_[a-f0-9]{64}$/.test(String(selected.report_id ?? ''))) {
     throw new Error('设计表交付记录无效，现有文件已保留');
   }
@@ -88,7 +87,7 @@ function interruptedDesign(reportId, root = workspace()) {
   if (!reportId.startsWith('design_')) return null;
   const file = join(_folder(reportId, root), 'snapshot.json');
   if (!isFile(file)) return null;
-  const snapshot = JSON.parse(readFileSync(file, 'utf8'));
+  const snapshot = readJsonStrict(file);
   const digest = reportId.slice(7);
   if (snapshot.kind !== 'design' || executionInputs.contentHash(snapshot) !== digest) return null;
   const { task_id: taskId, project_id: projectId } = snapshot;
@@ -98,7 +97,7 @@ function interruptedDesign(reportId, root = workspace()) {
   const regFile = join(root, '.local', 'case-plans', 'registered.json');
   if (isFile(regFile)) {
     try {
-      for (const row of JSON.parse(readFileSync(regFile, 'utf8'))) {
+      for (const row of readJsonStrict(regFile)) {
         if (row.project_id === projectId && row.folder) folders.push(dataRefs.resolvePlanPath(row.folder, root));
       }
     } catch { /* ignore */ }
@@ -107,7 +106,7 @@ function interruptedDesign(reportId, root = workspace()) {
     const binding = join(folder, 'execution-tasks', taskId, 'bindings.json');
     if (!isFile(binding)) continue;
     try {
-      const value = JSON.parse(readFileSync(binding, 'utf8'));
+      const value = readJsonStrict(binding);
       const head = join(dirname(binding), 'delivery-head.json');
       const selected = _design_head(head);
       const recorded = value.report_id;
@@ -317,7 +316,7 @@ function loadFrozenSnapshot(base, saved, root = workspace()) {
     }
     return null;
   }
-  const snapshot = JSON.parse(readFileSync(file, 'utf8'));
+  const snapshot = readJsonStrict(file);
   if (snapshot.kind !== base.kind || snapshot.task_id !== base.task_id) {
     throw new Error('报告冻结快照不属于当前任务，不能混用其他任务的数据');
   }
@@ -381,7 +380,7 @@ function copyWorkbook(source, destination, digest, previous = null) {
   };
   mkdirSync(dirname(destination), { recursive: true });
   if (!needsCopy()) return;
-  const temporary = join(dirname(destination), `.plan-delivery-${randomUUID().replaceAll('-', '')}.xlsx`);
+  const temporary = join(dirname(destination), `.plan-delivery-${hexId()}.xlsx`);
   try {
     copyFileSync(source, temporary);
     readWorkbookVerify(temporary);
@@ -490,7 +489,7 @@ function renderReport(baseInput, snapshot, generation, existing = null, root = w
   const digest = executionInputs.contentHash(snapshot);
   const snapshotFile = join(folder, 'snapshot.json');
   reporting.reportStage('snapshot', () => {
-    if (!isFile(snapshotFile) || executionInputs.contentHash(JSON.parse(readFileSync(snapshotFile, 'utf8'))) !== digest) {
+    if (!isFile(snapshotFile) || executionInputs.contentHash(readJsonStrict(snapshotFile)) !== digest) {
       executionInputs.writeJson(snapshotFile, snapshot);
     }
   });
@@ -813,12 +812,12 @@ export function retry(reportId, { root = workspace() } = {}) {
   const snapshotFile = join(_folder(reportId, root), 'snapshot.json');
   const base = baseReceipt(saved.kind, saved.task_id, reportId, saved.project_id);
   const capture = () => {
-    if (isFile(snapshotFile)) return JSON.parse(readFileSync(snapshotFile, 'utf8'));
+    if (isFile(snapshotFile)) return readJsonStrict(snapshotFile);
     const requestFile = join(_folder(reportId, root), 'request.json');
     if (!isFile(requestFile)) {
       throw new Error('录制报告快照缺失，不能读取当前用例冒充当时定义');
     }
-    const request = JSON.parse(readFileSync(requestFile, 'utf8'));
+    const request = readJsonStrict(requestFile);
     return taskReportData.recordingSnapshot(request.project_id, request.recording, request.cases, { root });
   };
   return ensureReport(base, saved.generation, capture, true, root);

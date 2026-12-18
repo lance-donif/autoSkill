@@ -1,3 +1,4 @@
+import { isRecord } from './files.mjs';
 // Deterministic synthesizer v2 converting executable IR actions/assertions into senior-QA Chinese case prose (Zero-Padding).
 import * as ir from './replay/ir.mjs';
 
@@ -294,10 +295,6 @@ const XPATH_TEXT_RE = /text\(\)\s*=\s*["']([^"']+)["']/;
 const XPATH_ATTR_RE = /@(?:aria-label|placeholder|title|name|data-testid|id)\s*=\s*["']([^"']+)["']/i;
 const RAW_REF_RE = /^@e\d+$/i;
 const HEX_COLOR_RE = /^(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
-
-function isRecord(value) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
 
 function hasProseValue(value) {
   if (typeof value === 'string') return value.trim().length > 0;

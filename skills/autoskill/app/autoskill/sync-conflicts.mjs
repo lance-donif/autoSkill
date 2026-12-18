@@ -1,9 +1,8 @@
 // Detect, store, merge, and resolve project sync conflicts without leaking passwords.
-import { createHash } from 'node:crypto';
-import { mkdirSync, readdirSync, } from 'node:fs';
+import { mkdirSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve as resolvePath } from 'node:path';
 import { now } from './database.mjs';
-import { atomicWrite, isDirectory, isFile, isRecord, readJson, stableJson, writeJson } from './files.mjs';
+import { atomicWrite, isDirectory, isFile, isRecord, readJson, sha256, shortSha256, stableJson, writeJson } from './files.mjs';
 import { withNamedLock } from './locking.mjs';
 import { localPath, workspace } from './paths.mjs';
 import {
@@ -22,20 +21,12 @@ import {
   setConfig,
   validateSyncCaseSave,
 } from './projects.mjs';
+import { SENSITIVE_KEYS as BASE_SENSITIVE_KEYS, sanitizeSecrets } from './runtime-log.mjs';
 import { packZip } from './zip.mjs';
 
 export const CONFLICT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 export const SENSITIVE_KEYS = new Set([
-  'password',
-  'passwords',
-  'secret',
-  'secrets',
-  'token',
-  'access_token',
-  'refresh_token',
-  'authorization',
-  'cookie',
-  'cookies',
+  ...BASE_SENSITIVE_KEYS,
   'origins',
   'headers',
 ]);
@@ -53,16 +44,7 @@ function conflictFile(conflictId, rootDir = workspace()) {
 }
 
 export function stripPasswords(value) {
-  if (Array.isArray(value)) return value.map((item) => stripPasswords(item));
-  if (isRecord(value)) {
-    const out = {};
-    for (const [k, v] of Object.entries(value)) {
-      if (SENSITIVE_KEYS.has(String(k).toLowerCase())) continue;
-      out[k] = stripPasswords(v);
-    }
-    return out;
-  }
-  return value;
+  return sanitizeSecrets(value, { mode: 'strip', keys: SENSITIVE_KEYS });
 }
 
 export function loadPlatformStore(rootDir = workspace()) {
@@ -79,7 +61,7 @@ export function saveAccountEntry(accountId, payload, rootDir = workspace()) {
 
 export function saveConflict(conflict, rootDir = workspace()) {
   if (!isRecord(conflict)) throw new Error('冲突记录必须是 JSON 对象');
-  const id = String(conflict.id || '').trim() || `conflict-${createHash('sha256').update(stableJson(conflict)).digest('hex').slice(0, 12)}`;
+  const id = String(conflict.id || '').trim() || `conflict-${shortSha256(stableJson(conflict), 12)}`;
   if (!CONFLICT_ID.test(id)) throw new Error('冲突标识无效');
   const payload = {
     ...structuredClone(conflict),
@@ -129,7 +111,7 @@ export function ensureInternalId(caseObj) {
   }
   if (typeof caseObj.internal_id === 'string' && caseObj.internal_id.trim()) return caseObj.internal_id.trim();
   const seed = `${caseObj.id || ''}:${caseObj.title || caseObj.name || ''}:${caseObj.kind || ''}`;
-  const digest = createHash('sha256').update(seed, 'utf8').digest('hex').slice(0, 16);
+  const digest = shortSha256(seed, 16);
   return `uid-${digest}`;
 }
 
@@ -161,7 +143,7 @@ export function comparableCase(caseObj) {
 }
 
 export function caseContentHash(caseObj) {
-  return createHash('sha256').update(stableJson(comparableCase(caseObj)), 'utf8').digest('hex');
+  return sha256(stableJson(comparableCase(caseObj)));
 }
 
 export function diffFields(left, right) {
@@ -449,7 +431,7 @@ export function mergeProjectSync(
 
   if (totalConflicts > 0) {
     const idSeed = stableJson({ projectId, source, ts: now(), cases: caseConflicts.map((c) => c.case_id) });
-    const conflictId = `sync-${createHash('sha256').update(idSeed).digest('hex').slice(0, 12)}`;
+    const conflictId = `sync-${shortSha256(idSeed, 12)}`;
     conflictRecord = saveConflict({
       id: conflictId,
       project_id: projectId,
@@ -509,7 +491,7 @@ export function resolve(conflictId, decisions = {}, { root = workspace() } = {})
     }
     if (choice === 'split' || choice === 'keep_both') {
       const freshId = allocateNextId(nextCases, item.incoming?.kind);
-      const freshInternal = `uid-${createHash('sha256').update(`${freshId}:${now()}:${Math.random()}`).digest('hex').slice(0, 32)}`;
+      const freshInternal = `uid-${shortSha256(`${freshId}:${now()}:${Math.random()}`, 32)}`;
       const baseTitle = item.incoming?.title || item.incoming?.name || item.case_id;
       const splitCase = withInternalId({
         ...structuredClone(item.incoming),

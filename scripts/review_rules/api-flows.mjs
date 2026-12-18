@@ -1,9 +1,9 @@
 // Check real HTTP lifecycle semantics with isolated local data in a self-contained probe.
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { withTempDir } from '../lib/fs-utils.mjs';
 
 function buildProbe(root) {
   const appUrl = pathToFileURL(join(root, 'skills/autoskill/app/autoskill/server/app.mjs')).href;
@@ -81,8 +81,7 @@ process.stdout.write(JSON.stringify(findings) + '\\n');
 
 export function run(root) {
   const resolvedRoot = resolve(root);
-  const temporary = mkdtempSync(join(tmpdir(), 'autoskill-api-rule-'));
-  try {
+  return withTempDir('autoskill-api-rule-', (temporary) => {
     const workspaceDir = join(temporary, 'workspace');
     const caseSkillDir = join(temporary, 'case-sheet');
     mkdirSync(workspaceDir, { recursive: true });
@@ -128,7 +127,5 @@ export function run(root) {
       line: 1,
       message,
     }));
-  } finally {
-    rmSync(temporary, { recursive: true, force: true });
-  }
+  });
 }

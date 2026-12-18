@@ -1,7 +1,6 @@
 // Pure Node 24 OOXML (.xlsx) reader and writer with full styles, merges, comments, and native charts.
-import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
-import { atomicWrite } from './files.mjs';
+import { atomicWrite, sha256 } from './files.mjs';
 import { openZip, packZip } from './zip.mjs';
 
 const NS_SPREADSHEET = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
@@ -1595,7 +1594,7 @@ export function sameWorkbook(first, second) {
       const zip = openZip(src instanceof Workbook ? serializeWorkbook(src, { deterministic: true }) : src);
       return zip.entries().map((info) => {
         const content = info.isDir ? Buffer.alloc(0) : canonicalMemberBytes(info.filename, zip.readEntry(info));
-        return `${info.filename}:${createHash('sha256').update(content).digest('hex')}`;
+        return `${info.filename}:${sha256(content)}`;
       });
     };
     const a = readDigest(first);

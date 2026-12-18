@@ -16,6 +16,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { computeDepsLockDigest } from '../skills/autoskill/app/autoskill/patch-update.mjs';
 import { openZip, packZip } from '../skills/autoskill/app/autoskill/zip.mjs';
+import { readJson, walkFiles as walkDirFiles, writeJson } from './lib/fs-utils.mjs';
 import { extractTarGz, isInside, ROOT, sha256, sha256Bytes } from './offline-assets.mjs';
 
 export { ROOT, sha256 };
@@ -81,23 +82,17 @@ export function copyPackageDocs(output, version) {
 }
 
 function walkFiles(dir) {
-  const results = [];
-  for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) results.push(...walkFiles(full));
-    else if (entry.isFile()) results.push(full);
-  }
-  return results;
+  return walkDirFiles(dir, { ignoreMissing: false });
 }
 
 export function writePackageManifest(output, { freshHashes = null, hashFn = sha256 } = {}) {
   const pkgPath = join(output, 'package.json');
-  const config = JSON.parse(readFileSync(pkgPath, 'utf8'));
+  const config = readJson(pkgPath);
   config.files = (config.files || []).filter((name) => name !== 'autoskill-upgrade.py');
   if (!config.files.includes('package-manifest.json')) {
     config.files.push('package-manifest.json');
   }
-  writeFileSync(pkgPath, JSON.stringify(config, null, 2) + '\n', 'utf8');
+  writeJson(pkgPath, config);
   const hashMap = freshHashes || new Map();
   const manifestFile = resolve(output, 'package-manifest.json');
   const inventory = {};
@@ -114,7 +109,7 @@ export function writePackageManifest(output, { freshHashes = null, hashFn = sha2
 }
 
 export function checkSources(assets) {
-  const recorded = JSON.parse(readFileSync(join(assets, 'download-sources.json'), 'utf8'));
+  const recorded = readJson(join(assets, 'download-sources.json'));
   if (recorded.package_lock_sha256 !== sha256(join(ROOT, 'package-lock.json'))) {
     throw new Error('Assets do not match package-lock.json; fetch the packages again');
   }
@@ -308,11 +303,11 @@ export function build(assets, output) {
   cpSync(join(ROOT, 'locale'), join(output, 'locale'), { recursive: true });
   cpSync(join(ROOT, 'icon.svg'), join(output, 'icon.svg'));
   cpSync(join(ROOT, 'cordis.patch.yml'), join(output, 'cordis.patch.yml'));
-  const pkgJson = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+  const pkgJson = readJson(join(ROOT, 'package.json'));
   copyPackageDocs(output, pkgJson.version);
   pkgJson.files = ['plugin', 'autoskill', 'locale', 'icon.svg', 'cordis.patch.yml', 'docs', 'README.md'];
   Reflect.deleteProperty(pkgJson, 'scripts');
-  writeFileSync(join(output, 'package.json'), JSON.stringify(pkgJson, null, 2) + '\n', 'utf8');
+  writeJson(join(output, 'package.json'), pkgJson);
 
   const target = 'windows-x64';
   const vendor = join(pkgDir, 'vendor', target);
@@ -353,7 +348,7 @@ export function build(assets, output) {
   for (const file of walkFiles(vendor)) {
     files[relative(vendor, file).replaceAll('\\', '/')] = sha256(file);
   }
-  writeFileSync(join(vendor, 'runtime-manifest.json'), JSON.stringify({ files }, null, 1) + '\n', 'utf8');
+  writeJson(join(vendor, 'runtime-manifest.json'), { files }, { indent: 1 });
   const manifest = {
     target: 'Windows 10/11 x64',
     autoskill: pkgJson.version,
@@ -368,7 +363,7 @@ export function build(assets, output) {
     auto_update: false,
     runtime_files: Object.keys(files).length,
   };
-  writeFileSync(join(pkgDir, 'offline-manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+  writeJson(join(pkgDir, 'offline-manifest.json'), manifest);
   writePackageManifest(output);
   return manifest;
 }

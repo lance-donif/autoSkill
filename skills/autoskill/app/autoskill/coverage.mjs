@@ -1,3 +1,4 @@
+import { isRecord } from './files.mjs';
 // Three-level test design normalization (feature -> scenario -> case) and non-blocking coverage evaluation.
 import { evaluatePlaybookCoverage } from './control-playbooks.mjs';
 import {
@@ -121,10 +122,6 @@ const LEGACY_FORMAT_EXAMPLE = JSON.stringify({
   ],
   out_of_scope: [],
 }, null, 2);
-
-function isRecord(value) {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
 
 export function normalizeFeatureKind(raw) {
   if (raw === undefined || raw === null || String(raw).trim() === '') return 'action';

@@ -2,6 +2,7 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readJson, writeJson } from './lib/fs-utils.mjs';
 
 function parseArgs(argv) {
   const opts = { result: null, proof: null };
@@ -34,7 +35,7 @@ export function main(argv = process.argv.slice(2)) {
     cpSync(args.proof, evidence, { recursive: true });
   }
   if (published) {
-    const data = JSON.parse(readFileSync(source, 'utf8'));
+    const data = readJson(source);
     let checkText = data.verification?.mode === 'archive-only'
       ? 'ZIP 结构、CRC、全文件清单、大小与 SHA-256 校验通过；CI 打包阶段未重复运行功能测试，本地功能实测另见专项报告'
       : 'Windows CI verify、doctor --launch 和回归通过';
@@ -87,7 +88,7 @@ export function main(argv = process.argv.slice(2)) {
     text = text.replace('## 6. 未验证', `${note}\n## 6. 未验证`);
     writeFileSync(reportPath, text, 'utf8');
   }
-  writeFileSync('reports/release-status.json', JSON.stringify(report, null, 2) + '\n', 'utf8');
+  writeJson('reports/release-status.json', report);
   process.stdout.write(JSON.stringify(report) + '\n');
 }
 

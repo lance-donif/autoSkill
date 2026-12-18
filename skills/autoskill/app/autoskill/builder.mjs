@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { hexId } from './files.mjs';
 
 import { describe, validate } from './replay/ir.mjs';
 
@@ -85,7 +85,7 @@ function applyDocument(caseObject, document) {
 }
 
 function common(id, kind, title, { module, risk, source, depends_on, category, tags }) {
-  const extensions = { internal_id: 'uid-' + randomUUID().replaceAll('-', '') };
+  const extensions = { internal_id: 'uid-' + hexId() };
   if (hasValue(depends_on)) extensions.depends_on = [...depends_on];
   if (hasValue(category)) extensions.category = category;
   return {

@@ -1,10 +1,9 @@
 // Project materials inventory, knowledge editing/uploading, and safe material exports.
-import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, extname, join, posix, relative, resolve as resolvePath } from 'node:path';
 import { now } from './database.mjs';
 import * as domain from './domain.mjs';
-import { atomicWrite, isFile, isInside, } from './files.mjs';
+import { atomicWrite, isFile, isInside, sha256, sha256File, stripBom } from './files.mjs';
 import { relativePath as checkKnowledgeRelativePath } from './knowledge.mjs';
 import { withProjectLock } from './locking.mjs';
 import { withWorkspace, workspace } from './paths.mjs';
@@ -50,7 +49,7 @@ function inferTitle(rel, fullPath) {
   const ext = extname(rel).toLowerCase();
   if (ext === '.md' && isFile(fullPath)) {
     try {
-      const firstLine = readFileSync(fullPath, 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0].trim();
+      const firstLine = stripBom(readFileSync(fullPath, 'utf8')).split(/\r?\n/, 1)[0].trim();
       if (firstLine.startsWith('# ')) return firstLine.slice(2).trim();
     } catch {
       // Fall back to basename.
@@ -60,7 +59,7 @@ function inferTitle(rel, fullPath) {
 }
 
 function fileDigest(fullPath) {
-  return createHash('sha256').update(readFileSync(fullPath)).digest('hex');
+  return sha256File(fullPath);
 }
 
 export function inventory(projectId, { category = 'all', root = workspace() } = {}) {
@@ -133,7 +132,7 @@ export function fileFor(projectId, category = 'all', relPath = '', { root = work
     category: classifyCategory(clean),
     title: inferTitle(clean, full),
     size: st.size,
-    sha256: createHash('sha256').update(bytes).digest('hex'),
+    sha256: sha256(bytes),
     is_text: isText,
     content: isText ? bytes.toString('utf8') : null,
     bytes,
@@ -166,7 +165,7 @@ export function writeKnowledge(projectId, path, content, expectedHash = null, ro
     const buf = Buffer.from(body, 'utf8');
     mkdirSync(dirname(full), { recursive: true });
     atomicWrite(full, buf);
-    const sha256 = createHash('sha256').update(buf).digest('hex');
+    const digest = sha256(buf);
     try {
       withWorkspace(root, () => {
         const head = domain.manifest(projectId, null)?.head ?? null;
@@ -180,7 +179,7 @@ export function writeKnowledge(projectId, path, content, expectedHash = null, ro
       project_id: projectId,
       path: fullRel,
       size: buf.length,
-      sha256,
+      sha256: digest,
       updated_at: now(),
     };
   }, root);

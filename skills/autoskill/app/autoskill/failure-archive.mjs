@@ -1,10 +1,9 @@
 // Build sanitized error-report ZIP packages for failed or blocked runs.
-import { createHash } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, extname, join, relative, resolve as resolvePath } from 'node:path';
 import * as dataRefs from './data-refs.mjs';
 import { now, one, rows } from './database.mjs';
-import { atomicWrite, isDirectory, isFile, isInside, isRecord, readJson, stableJson } from './files.mjs';
+import { atomicWrite, isDirectory, isFile, isInside, isRecord, readJson, sha256, stableJson } from './files.mjs';
 import { errorDir, localPath, workspace } from './paths.mjs';
 import { getAccount } from './platform-accounts.mjs';
 import { cases as projectCases, projectDocuments } from './projects.mjs';
@@ -191,7 +190,7 @@ export function buildZip(runId, outputPath = null, { root = workspace() } = {}) 
   const addEntry = (name, data) => {
     const buf = Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8');
     entries.push({ name, data: buf });
-    manifestFiles.push({ path: name, size: buf.length, sha256: createHash('sha256').update(buf).digest('hex') });
+    manifestFiles.push({ path: name, size: buf.length, sha256: sha256(buf) });
   };
 
   addEntry('run.json', stableJson(safeRun));

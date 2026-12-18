@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { closeHttpServer, startHttpServer } from '../support/http-harness.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
@@ -18,7 +18,7 @@ describe('Playwright recording CLI', { concurrency: true }, () => {
     const received = Promise.withResolvers();
     const release = Promise.withResolvers();
     let available = false;
-    const server = createServer((_req, res) => {
+    const fixture = await startHttpServer((_req, res) => {
       res.setHeader('content-type', 'text/html');
       if (!available) {
         received.resolve();
@@ -33,8 +33,7 @@ describe('Playwright recording CLI', { concurrency: true }, () => {
       if (_req.url.startsWith('/home')) return res.end('<body><script>if(localStorage.signed) document.body.innerText=123</script>');
       res.end('<script>fetch("/api/list")</script><title>Demo</title><button onclick="localStorage.signed=1;location.href=&quot;/home?temporary=hidden&quot;">Start</button>');
     });
-    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const url = 'http://127.0.0.1:' + server.address().port;
+    const url = fixture.url;
     const cli = async (...args) => {
       t.diagnostic(args.slice(0, 2).join(' '));
       const { stdout } = await promisify(execFile)(
@@ -58,8 +57,7 @@ describe('Playwright recording CLI', { concurrency: true }, () => {
     t.after(async () => {
       release.resolve();
       await cli('record', 'cancel').catch(() => null);
-      server.closeAllConnections?.();
-      server.close();
+      await fixture.close();
       rmSync(root, { recursive: true, force: true, maxRetries: 6 });
     });
     await cli('project', 'create', '--name', 'offline', '--url', url + '/down');
@@ -179,8 +177,7 @@ describe('Playwright recording CLI', { concurrency: true }, () => {
     };
     t.after(async () => {
       await cli('record', 'cancel').catch(() => null);
-      server.closeAllConnections?.();
-      server.close();
+      await closeHttpServer(server);
       rmSync(root, { recursive: true, force: true, maxRetries: 6 });
     });
 

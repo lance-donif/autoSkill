@@ -1,7 +1,7 @@
 // This cache records transport observations; it never schedules or owns business work.
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { truncateText } from './context-budget.mjs';
 
 export const LIFECYCLE_FIELDS = Object.freeze([
@@ -26,6 +26,29 @@ function ordered(value) {
 }
 
 export const hash = (value) => createHash('sha256').update(typeof value === 'string' ? value : JSON.stringify(ordered(value))).digest('hex');
+
+export async function readJsonOrNull(file) {
+  try {
+    return JSON.parse(await readFile(file, 'utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+export async function writeJsonAtomic(file, value) {
+  await mkdir(dirname(file), { recursive: true });
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  let moved = false;
+  try {
+    await writeFile(temporary, JSON.stringify(value), { encoding: 'utf8', flag: 'wx' });
+    await rename(temporary, file);
+    moved = true;
+  } finally {
+    if (!moved) await rm(temporary, { force: true });
+  }
+  return value;
+}
 
 export function scopeKeyFor(hostSessionId, agentId = 'main') {
   const cleanAgent = typeof agentId === 'string' ? agentId.trim() : '';
@@ -71,19 +94,19 @@ function firstDefined(sources, keys) {
   return undefined;
 }
 
-function candidateSources(source) {
+export function candidateObjects(source, extras = null) {
   if (!source || typeof source !== 'object') return [];
   const data = source.data && typeof source.data === 'object' ? source.data : null;
+  const middle = extras
+    ? extras(source, data)
+    : [data?.summary, source.summary, data?.design, source.workflow];
   return [
     source.lifecycle,
     data?.lifecycle,
     data?.step_status,
     source._step_status,
     source.step_status,
-    data?.summary,
-    source.summary,
-    data?.design,
-    source.workflow,
+    ...middle,
     data,
     source,
   ].filter((item) => item && typeof item === 'object');
@@ -94,7 +117,7 @@ function assignTextField(target, key, value, maxChars) {
 }
 
 export function extractLifecycleState(source) {
-  const sources = candidateSources(source);
+  const sources = candidateObjects(source);
   if (!sources.length) return null;
   const dataDesign = source?.data?.design ?? source?.design ?? null;
   const result = {};
@@ -156,28 +179,15 @@ export class HostJournal {
   }
 
   async get(scopeKey, requestId) {
-    try { return JSON.parse(await readFile(this.path(scopeKey, requestId), 'utf8')); }
-    catch (error) {
-      if (error.code === 'ENOENT') return null;
-      throw error;
-    }
+    return readJsonOrNull(this.path(scopeKey, requestId));
   }
 
   async save(scopeKey, requestId, value) {
-    await mkdir(this.folder, { recursive: true });
-    const file = this.path(scopeKey, requestId);
-    const temporary = file + '.' + randomUUID() + '.tmp';
-    await writeFile(temporary, JSON.stringify(value), { encoding: 'utf8', flag: 'wx' });
-    await rename(temporary, file);
-    return value;
+    return writeJsonAtomic(this.path(scopeKey, requestId), value);
   }
 
   async getLifecycle(scopeKey) {
-    try { return JSON.parse(await readFile(this.lifecyclePath(scopeKey), 'utf8')); }
-    catch (error) {
-      if (error.code === 'ENOENT') return null;
-      throw error;
-    }
+    return readJsonOrNull(this.lifecyclePath(scopeKey));
   }
 
   async saveLifecycle(scopeKey, patch) {
@@ -185,12 +195,7 @@ export class HostJournal {
     if (!extracted) return null;
     const existing = await this.getLifecycle(scopeKey);
     const merged = { ...mergeLifecycleState(existing, extracted), updated_at: new Date().toISOString() };
-    await mkdir(this.folder, { recursive: true });
-    const file = this.lifecyclePath(scopeKey);
-    const temporary = file + '.' + randomUUID() + '.tmp';
-    await writeFile(temporary, JSON.stringify(merged), { encoding: 'utf8', flag: 'wx' });
-    await rename(temporary, file);
-    return merged;
+    return writeJsonAtomic(this.lifecyclePath(scopeKey), merged);
   }
 
   async serial(scopeKey, requestId, action) {

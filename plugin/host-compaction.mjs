@@ -1,8 +1,20 @@
 // Applies the dashboard's "DSH 压缩优化" choice to the host's compaction row and builds stage-minimal
 // compaction recovery checkpoints across 128K / 256K / 1M context budgets.
 import { isDeepStrictEqual } from 'node:util';
-import { BUDGET_TIERS, boundJson, resolveBudgetTier, truncateText } from './context-budget.mjs';
-import { extractLifecycleState, LIFECYCLE_FIELDS, mergeLifecycleState } from './host-journal.mjs';
+import {
+  BUDGET_TIERS,
+  boundJson,
+  formatQuirkText,
+  normalizeGapCounts,
+  resolveBudgetTier,
+  truncateText,
+} from './context-budget.mjs';
+import {
+  candidateObjects as journalCandidateObjects,
+  extractLifecycleState,
+  LIFECYCLE_FIELDS,
+  mergeLifecycleState,
+} from './host-journal.mjs';
 
 export const COMPACTION_ROW = 'compaction-basic';
 export const COMPACTION_TIERS = Object.freeze({
@@ -84,24 +96,14 @@ function capGoal(val) {
   return s.length <= 120 ? s : `${s.slice(0, 119)}…`;
 }
 
-function candidateObjects(source) {
-  if (!source || typeof source !== 'object') return [];
-  const data = source.data && typeof source.data === 'object' ? source.data : null;
-  return [
-    source.lifecycle,
-    data?.lifecycle,
-    data?.step_status,
-    source._step_status,
-    source.step_status,
+const candidateObjects = (source) =>
+  journalCandidateObjects(source, (src, data) => [
     data?.design,
-    source.design,
-    source.identity,
-    source.binding,
+    src.design,
+    src.identity,
+    src.binding,
     data?.binding,
-    data,
-    source,
-  ].filter((item) => item && typeof item === 'object');
-}
+  ]);
 
 function extractTaskId(source) {
   for (const obj of candidateObjects(source)) {
@@ -292,59 +294,17 @@ function extractResolvedCaseIds(source, incomingFailedIds = new Set()) {
   return out;
 }
 
-function countPriorityBucket(val) {
-  if (typeof val === 'number' && Number.isFinite(val)) return Math.max(0, Math.trunc(val));
-  if (Array.isArray(val)) return val.length;
-  return undefined;
-}
-
-function tallyGapArray(items) {
-  let [p0, p1, p2] = [0, 0, 0];
-  for (const item of items) {
-    const prio = cleanStr(item?.priority).toUpperCase();
-    if (prio === 'P0') p0 += 1;
-    else if (prio === 'P1') p1 += 1;
-    else if (prio === 'P2') p2 += 1;
-  }
-  return { total: items.length, P0: p0, P1: p1, P2: p2 };
-}
-
-function countsFromGapsObject(gaps) {
-  const countsSrc =
-    gaps.by_priority_counts && typeof gaps.by_priority_counts === 'object'
-      ? gaps.by_priority_counts
-      : gaps.by_priority && typeof gaps.by_priority === 'object'
-        ? gaps.by_priority
-        : null;
-  const items = Array.isArray(gaps.items) ? gaps.items : null;
-  const rawP0 = countsSrc ? countPriorityBucket(countsSrc.P0 ?? countsSrc.p0) : undefined;
-  const rawP1 = countsSrc ? countPriorityBucket(countsSrc.P1 ?? countsSrc.p1) : undefined;
-  const rawP2 = countsSrc ? countPriorityBucket(countsSrc.P2 ?? countsSrc.p2) : undefined;
-  if (rawP0 === undefined && rawP1 === undefined && rawP2 === undefined && items) {
-    const tallied = tallyGapArray(items);
-    const total = countPriorityBucket(gaps.total ?? gaps.count) ?? tallied.total;
-    return { ...tallied, total };
-  }
-  const p0 = rawP0 ?? 0;
-  const p1 = rawP1 ?? 0;
-  const p2 = rawP2 ?? 0;
-  const total = countPriorityBucket(gaps.total ?? gaps.count) ?? (items ? items.length : p0 + p1 + p2);
-  return { total, P0: p0, P1: p1, P2: p2 };
-}
-
 function extractRemainingGapsCounts(source) {
   for (const obj of candidateObjects(source)) {
-    const direct = obj.remaining_gaps_counts;
-    if (direct && typeof direct === 'object' && !Array.isArray(direct)) {
-      const p0 = countPriorityBucket(direct.P0 ?? direct.p0) ?? 0;
-      const p1 = countPriorityBucket(direct.P1 ?? direct.p1) ?? 0;
-      const p2 = countPriorityBucket(direct.P2 ?? direct.p2) ?? 0;
-      const total = countPriorityBucket(direct.total) ?? p0 + p1 + p2;
-      return { total, P0: p0, P1: p1, P2: p2 };
+    const normalized = normalizeGapCounts(obj.remaining_gaps_counts ?? obj.gaps);
+    if (normalized) {
+      return {
+        total: normalized.total,
+        P0: normalized.P0,
+        P1: normalized.P1,
+        P2: normalized.P2,
+      };
     }
-    const gaps = obj.gaps;
-    if (Array.isArray(gaps)) return tallyGapArray(gaps);
-    if (gaps && typeof gaps === 'object') return countsFromGapsObject(gaps);
   }
   return null;
 }
@@ -489,10 +449,14 @@ function resolveIncomingProjectId(source, incomingBase) {
   );
 }
 
+function unknownWriteHint(writes) {
+  const ids = writes.map((w) => w.request_id).slice(0, 3).join(',');
+  return `存在 pending_unknown_writes(${ids})：先调 autoskill_read(resource:"operation") 核对回执，禁止盲目重发；恢复后先重新 ["snapshot"] 获取当前页面有效引用`;
+}
+
 function buildNextActionHint(merged, source) {
   if (Array.isArray(merged.pending_unknown_writes) && merged.pending_unknown_writes.length > 0) {
-    const ids = merged.pending_unknown_writes.map((w) => w.request_id).slice(0, 3).join(',');
-    return `存在 pending_unknown_writes(${ids})：先调 autoskill_read(resource:"operation") 核对回执，禁止盲目重发；恢复后先重新 ["snapshot"] 获取当前页面有效引用`;
+    return unknownWriteHint(merged.pending_unknown_writes);
   }
   const explicit =
     cleanStr(source?.next_action)
@@ -532,19 +496,11 @@ function pickCheckpointFields(merged) {
 
 function capSiteQuirks(val) {
   if (typeof val === 'string') {
-    const text = val.replace(/\s+/g, ' ').trim();
-    return text ? truncateText(text, 299) : null;
+    const text = formatQuirkText(val, 299);
+    return text || null;
   }
   if (Array.isArray(val)) {
-    const parts = val
-      .map((item) => {
-        if (typeof item === 'string') return item.trim();
-        if (item && typeof item === 'object') {
-          return [item.title, item.content || item.note || item.dismiss_text].filter(Boolean).join(':').trim();
-        }
-        return '';
-      })
-      .filter(Boolean);
+    const parts = val.map((item) => formatQuirkText(item, 299)).filter(Boolean);
     return parts.length ? truncateText(parts.join('；'), 299) : null;
   }
   return null;
@@ -688,8 +644,7 @@ function ensureRecoveryActionText(checkpoint) {
   const current = cleanStr(checkpoint.next_action);
   if (hasUnknown) {
     if (current.includes('autoskill_read') && current.includes('snapshot')) return current;
-    const ids = checkpoint.pending_unknown_writes.map((w) => w.request_id).slice(0, 3).join(',');
-    return `存在 pending_unknown_writes(${ids})：先调 autoskill_read(resource:"operation") 核对回执，禁止盲目重发；恢复后先重新 ["snapshot"] 获取当前页面有效引用`;
+    return unknownWriteHint(checkpoint.pending_unknown_writes);
   }
   if (!current) {
     return '恢复后先重新 ["snapshot"] 获取当前页面有效引用（若有未确认写操作先调 autoskill_read(resource:"operation") 核对回执）';

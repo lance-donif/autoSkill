@@ -1,4 +1,4 @@
-import { createServer } from 'node:http';
+import { startHttpServer } from '../support/http-harness.mjs';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -348,12 +348,10 @@ describe('Coverage-Driven Architecture — 12 Acceptance Criteria & E2E API Inte
     await withTempWorkspace(async (root) => {
       const proj = projects.create('http-cov-demo', 'https://shop.example.test', 'ecommerce', null, root);
       const app = appMod.createApp({ root });
-      const server = createServer((req, res) => {
+      const srv = await startHttpServer((req, res) => {
         paths.withWorkspace(root, () => app.handle(req, res));
       });
-      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-      const { port } = server.address();
-      const base = `http://127.0.0.1:${port}`;
+      const base = srv.url;
       const call = async (method, path, body = null) => {
         const res = await fetch(`${base}${path}`, {
           method,
@@ -394,7 +392,7 @@ describe('Coverage-Driven Architecture — 12 Acceptance Criteria & E2E API Inte
         assert.equal(lcRes.status, 200);
         assert.equal(lcRes.body.phase, 'INITIALIZED');
       } finally {
-        await new Promise((resolve) => server.close(resolve));
+        await srv.close();
       }
     });
   });

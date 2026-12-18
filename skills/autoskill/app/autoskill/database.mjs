@@ -159,17 +159,21 @@ export function withConnection(callback, { root = workspace(), readOnly = false 
   });
 }
 
-export function transaction(connection, callback, { immediate = true } = {}) {
-  if (connection.isTransaction) throw new Error('A SQLite transaction is already active');
-  connection.exec(immediate ? 'BEGIN IMMEDIATE' : 'BEGIN');
+export function withTransaction(conn, fn, { immediate = false } = {}) {
+  if (conn.isTransaction) throw new Error('A SQLite transaction is already active');
+  conn.exec(immediate ? 'BEGIN IMMEDIATE' : 'BEGIN');
   try {
-    const result = assertSynchronous(callback(connection));
-    connection.exec('COMMIT');
+    const result = assertSynchronous(fn(conn));
+    conn.exec('COMMIT');
     return result;
   } catch (error) {
-    if (connection.isTransaction) connection.exec('ROLLBACK');
+    if (conn.isTransaction) conn.exec('ROLLBACK');
     throw error;
   }
+}
+
+export function transaction(connection, callback, { immediate = true } = {}) {
+  return withTransaction(connection, callback, { immediate });
 }
 
 function businessTables(connection) {
@@ -192,7 +196,7 @@ function schemaReady(root) {
 }
 
 export function hasTable(connection, table) {
-  return Boolean(connection.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table));
+  return connection !== null && Boolean(connection.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table));
 }
 
 function tableColumns(connection, table) {

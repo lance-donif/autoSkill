@@ -1,15 +1,14 @@
 // Check state, project store, and stable Excel delivery contracts in an isolated process.
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { withTempDir } from '../lib/fs-utils.mjs';
 
 const TARGET_TEST = 'tests/unit/store-projects.test.mjs';
 
 export function run(root) {
   const resolvedRoot = resolve(root);
-  const directory = mkdtempSync(join(tmpdir(), 'autoskill-state-delivery-'));
-  try {
+  return withTempDir('autoskill-state-delivery-', (directory) => {
     mkdirSync(join(directory, 'sheet'), { recursive: true });
     const env = {
       ...process.env,
@@ -45,7 +44,5 @@ export function run(root) {
       line: 1,
       message: '状态与交付契约失败：\n' + combined,
     }];
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
+  });
 }

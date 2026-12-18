@@ -1,7 +1,6 @@
-import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, extname, join, posix } from 'node:path';
-import { isRecord } from './files.mjs';
+import { isRecord, sha256, stripBom } from './files.mjs';
 import * as knowledgeMod from './knowledge.mjs';
 import { INDEXABLE_EXTENSIONS } from './knowledge-stair.mjs';
 import { withProjectLock } from './locking.mjs';
@@ -236,7 +235,7 @@ function readStructuredEntriesForFile(projectId, relFile) {
   try {
     const fullPath = knowledgeMod.filePath(projectId, relFile);
     if (!existsSync(fullPath)) return [];
-    const raw = readFileSync(fullPath, 'utf8').replace(/^\uFEFF/, '');
+    const raw = stripBom(readFileSync(fullPath, 'utf8'));
     if (isStarterStub(relFile, raw)) return [];
     return [...parseStructuredMarkdown(raw).values()].map((entry) => ({ ...entry, _file: relFile }));
   } catch {
@@ -375,7 +374,7 @@ export function upsertKnowledgeEntries(projectId, relFileRaw, incomingList) {
     const fullPath = knowledgeMod.filePath(projectId, relFile);
     let existingText = '';
     if (existsSync(fullPath)) {
-      existingText = readFileSync(fullPath, 'utf8').replace(/^\uFEFF/, '');
+      existingText = stripBom(readFileSync(fullPath, 'utf8'));
     }
     const map = parseStructuredMarkdown(existingText);
     const nowIso = new Date().toISOString();
@@ -395,7 +394,7 @@ export function upsertKnowledgeEntries(projectId, relFileRaw, incomingList) {
     atomicWriteUtf8(fullPath, finalContent);
     knowledgeMod.invalidateProjectIndex?.(projectId);
     const bytes = Buffer.byteLength(finalContent, 'utf8');
-    const contentRevision = createHash('sha256').update(finalContent, 'utf8').digest('hex');
+    const contentRevision = sha256(finalContent);
     return {
       project_id: projectId,
       file: `knowledge/${relFile}`,
@@ -769,7 +768,7 @@ function collectProjectKnowledgeEntries(projectId) {
     if (!INDEXABLE_EXTENSIONS.has(ext) || name === knowledgeMod.REGRESSION_HINTS_FILE) continue;
     let raw = '';
     try {
-      raw = readFileSync(full, 'utf8').replace(/^\uFEFF/, '');
+      raw = stripBom(readFileSync(full, 'utf8'));
     } catch {
       continue;
     }
@@ -1452,7 +1451,7 @@ export function summarizeProjectKnowledge(projectId) {
     for (const [name, full] of knowledgeMod.files(projectId)) {
       const ext = extname(name).toLowerCase();
       if (!INDEXABLE_EXTENSIONS.has(ext)) continue;
-      const raw = readFileSync(full, 'utf8').replace(/^\uFEFF/, '');
+      const raw = stripBom(readFileSync(full, 'utf8'));
       if (isStarterStub(name, raw)) continue;
       const firstHeading = raw.split(/\r?\n/).find((l) => l.trim().startsWith('# '))?.trim().slice(2).trim();
       const entryMatches = raw.match(/^##\s+/gm);

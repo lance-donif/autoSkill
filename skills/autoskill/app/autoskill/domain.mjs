@@ -1,9 +1,8 @@
 // Versioned project documents and binary assets with one atomic publication point.
-import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, } from 'node:fs';
 import { join } from 'node:path';
 import { now } from './database.mjs';
-import { atomicWrite, isDirectory, isRecord, stableJson } from './files.mjs';
+import { atomicWrite, hexId, isDirectory, isRecord, readJsonStrict, sha256, stableJson } from './files.mjs';
 import { withProjectLock } from './locking.mjs';
 import { localPath, workspace } from './paths.mjs';
 import { projectPath } from './projects.mjs';
@@ -25,7 +24,7 @@ export function canonicalBytes(value) {
 
 export function contentHash(value) {
   const bytes = Buffer.isBuffer(value) || value instanceof Uint8Array ? value : canonicalBytes(value);
-  return createHash('sha256').update(bytes).digest('hex');
+  return sha256(bytes);
 }
 
 function logicalPath(value) {
@@ -101,7 +100,7 @@ function readManifestInternal(root, head = null) {
     if (!existsSync(pointer)) {
       return { head: null, files: {}, parent: null, reason: '', metadata: {}, created_at: null, changed: [] };
     }
-    const value = JSON.parse(readFileSync(pointer, 'utf8'));
+    const value = readJsonStrict(pointer);
     if (!isRecord(value) || !Object.hasOwn(value, 'head')) throw new Error('资产 HEAD 格式无效');
     targetHead = value.head;
     if (targetHead === null || targetHead === undefined) throw new Error('资产 HEAD 不能是空版本');
@@ -232,7 +231,7 @@ export function stage(projectId, changes, expectedHead, reason = '', metadata = 
   const head = checkHead(expectedHead);
   const { prepared, deleted } = prepareChanges(changes, remove);
   const meta = normalizeMetadata(reason, metadata);
-  const stageId = randomUUID().replaceAll('-', '');
+  const stageId = hexId();
   const folder = stageFolder(projectId, stageId);
   const filesMap = {};
   for (const [path, [ref]] of prepared.entries()) filesMap[path] = ref;
@@ -273,7 +272,7 @@ export function publish(projectId, stageId, { allowDisjoint = false } = {}) {
   return withProjectLock(projectId, () => {
     const folder = stageFolder(projectId, stageId);
     const root = join(projectPath(projectId), 'domain');
-    const patch = JSON.parse(readFileSync(join(folder, 'patch.json'), 'utf8'));
+    const patch = readJsonStrict(join(folder, 'patch.json'));
     if (!isRecord(patch) || patch.format !== 1) throw new Error('暂存修改格式无效');
     const operationId = `stage:${stageId}`;
     const prior = publishedOperation(root, operationId);

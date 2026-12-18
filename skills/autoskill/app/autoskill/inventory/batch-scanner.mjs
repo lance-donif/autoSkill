@@ -2,7 +2,6 @@
 // Discovers controls (including frameset/iframe and 2-level open Shadow DOM), form workflows,
 // initial baseline headings, static/blank display anchors, and same-origin entry links.
 
-import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { chromium } from 'playwright-core';
 import {
@@ -13,7 +12,9 @@ import {
   toBrowserLoopbackUrl,
   toBrowserStorageState,
 } from '../browser-config.mjs';
+import { sameOriginOrHttpsUpgrade } from '../core/url.mjs';
 import { init, transaction, withConnection } from '../database.mjs';
+import { shortSha256 } from '../files.mjs';
 import { workspace } from '../paths.mjs';
 import * as projects from '../projects.mjs';
 import { buildDiscoveryScript } from '../recorder/dom-discover.mjs';
@@ -99,16 +100,7 @@ function cleanStr(value) {
   return String(value ?? '').replace(/\s+/g, ' ').trim();
 }
 
-export function sameOriginOrHttpsUpgrade(actual, expected) {
-  try {
-    const a = new URL(actual);
-    const e = new URL(expected);
-    if (a.origin === e.origin) return true;
-    return e.protocol === 'http:' && !e.port && a.protocol === 'https:' && !a.port && a.hostname === e.hostname;
-  } catch {
-    return false;
-  }
-}
+export { sameOriginOrHttpsUpgrade };
 
 function normalizeEntryPath(rawUrl, expectedOrigin = '') {
   const text = cleanStr(rawUrl);
@@ -810,7 +802,7 @@ async function scanSingleUrl(context, targetUrl, discoveryFn, { moduleName = '',
     const pageModule = cleanStr(moduleName) || routePattern.split('/').filter(Boolean)[0] || 'web';
     const fpText = cleanStr(structInfo.body_fingerprint_text || structInfo.body_sample || '');
     const bodyTextHash = fpText
-      ? createHash('sha256').update(fpText, 'utf8').digest('hex').slice(0, 16)
+      ? shortSha256(fpText, 16)
       : 'empty';
     const resolvedUrl = fromBrowserLoopbackUrl(structInfo.active_frame_url || '') || landedUrl;
     return {

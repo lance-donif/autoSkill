@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { canonFeatureKey } from '../coverage/obligations.mjs';
 import { transitiveImpact } from '../dependency-graph.mjs';
+import { cleanToken, normalizePath } from './shared.mjs';
 
 function loadGraphlibRuntime() {
   const req = createRequire(import.meta.url);
@@ -30,18 +31,6 @@ function loadGraphlibRuntime() {
 }
 
 const graphlibMod = loadGraphlibRuntime();
-
-function cleanToken(value) {
-  return String(value ?? '').trim();
-}
-
-function normalizePath(value) {
-  const raw = cleanToken(value).replaceAll('\\', '/');
-  if (!raw) return '';
-  const withoutOrigin = raw.replace(/^https?:\/\/[^/]+/i, '');
-  const withoutQuery = withoutOrigin.split(/[?#]/, 1)[0];
-  return withoutQuery.replace(/\/+$/, '') || '/';
-}
 
 function normalizeRelFile(value) {
   return cleanToken(value).replaceAll('\\', '/').replace(/^\.\//, '');

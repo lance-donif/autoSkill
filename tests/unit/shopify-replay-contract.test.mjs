@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { after, before } from 'node:test';
@@ -10,6 +9,8 @@ import * as ir from '../../skills/autoskill/app/autoskill/replay/ir.mjs';
 import { closeWarmBrowserPool, PlaywrightDriver } from '../../skills/autoskill/app/autoskill/replay/playwright-driver.mjs';
 import * as ui from '../../skills/autoskill/app/autoskill/replay/ui.mjs';
 import { startAsyncDemoServer } from '../support/async-demo/server.mjs';
+import { makeUiCase as buildUiCase } from '../support/case-fixtures.mjs';
+import { closeHttpServer, startHttpServer } from '../support/http-harness.mjs';
 
 const HAS_CHROME = Boolean(chrome());
 const RUN_LONG_SOAK = process.env.AUTOSKILL_LONG_SOAK_TESTS === '1';
@@ -28,9 +29,9 @@ before(async () => {
   process.env.AUTOSKILL_HEADED = '0';
 
   sharedCrud = buildCrudFixtureServer();
-  sharedFixtureServer = createServer(sharedCrud.handler);
-  await new Promise((resolve) => sharedFixtureServer.listen(0, '127.0.0.1', resolve));
-  sharedFixtureUrl = `http://127.0.0.1:${sharedFixtureServer.address().port}`;
+  const fixture = await startHttpServer(sharedCrud.handler);
+  sharedFixtureServer = fixture.server;
+  sharedFixtureUrl = fixture.url;
 
   sharedArena = await startAsyncDemoServer({ port: 0 });
   sharedEvidenceDir = mkdtempSync(join(tmpdir(), 'shopify-contract-ev-'));
@@ -60,9 +61,7 @@ after(async () => {
     sharedArena = null;
   }
   if (sharedFixtureServer) {
-    const closeFixture = new Promise((resolve) => sharedFixtureServer.close(() => resolve()));
-    sharedFixtureServer.closeAllConnections?.();
-    await closeFixture;
+    await closeHttpServer(sharedFixtureServer);
     sharedFixtureServer = null;
   }
   await closeWarmBrowserPool().catch(() => null);
@@ -96,21 +95,15 @@ async function resetArena(seed = {}) {
 }
 
 function makeUiCase(id, startUrl, actions, assertions = [], timeoutSeconds = 10) {
-  const caseObj = {
+  const caseObj = buildUiCase({
     id,
-    title: id,
-    kind: 'ui',
-    steps: ['执行契约动作并校验业务状态'],
+    startUrl,
+    actions,
+    assertions,
+    timeoutSeconds,
+    steps: '执行契约动作并校验业务状态',
     expected: '所有契约断言均满足独立证据',
-    extensions: {
-      automation: {
-        start_url: startUrl,
-        timeout_seconds: timeoutSeconds,
-        actions,
-        assertions,
-      },
-    },
-  };
+  });
   ir.validate(caseObj.extensions.automation);
   assert.equal(ir.is_replayable(caseObj), true);
   return caseObj;

@@ -1,8 +1,10 @@
 // Project dispatched target samples and measured virtual-user activity for the load dashboard.
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { STATUS_CODES } from 'node:http';
 import { join } from 'node:path';
 import * as executionInputs from './execution-inputs.mjs';
+import { readJsonOrNull } from './files.mjs';
+import { fallbackCaseOutcome } from './load-outcome.mjs';
 import { localPath } from './paths.mjs';
 
 const ERRORS = {
@@ -70,7 +72,7 @@ function readTimeline(runId) {
   const file = timelineFile(runId);
   if (!existsSync(file)) return { threads: [], stages: [] };
   try {
-    const content = JSON.parse(readFileSync(file, 'utf-8'));
+    const content = readJsonOrNull(file);
     if (!content || typeof content !== 'object' || content.run_id !== runId) {
       return { threads: [], stages: [] };
     }
@@ -106,35 +108,11 @@ function sampleError(outcome, code) {
   return ERRORS[outcome.category] ?? '执行失败';
 }
 
-function fallbackCaseOutcome(row, detail, { evidenceValid = true } = {}) {
-  const status = String(row.status || '').toLowerCase();
-  const assertions = [
-    ...(Array.isArray(detail.assertions) ? detail.assertions : []),
-    ...(Array.isArray(detail.performance_assertions) ? detail.performance_assertions : []),
-  ];
-  const attempts = Array.isArray(detail.attempts) ? detail.attempts : [];
-  if (
-    assertions.some((item) => item?.passed === false)
-    || attempts.some((item) => item?.business_status === 'Fail' || item?.performance_status === 'Fail')
-    || ['business_status', 'performance_status', 'quality_status'].some((k) => detail[k] === 'Fail')
-  ) {
-    return 'fail';
-  }
-  if (['notrun', 'not_run', 'queued', 'pending'].includes(status)) return 'not_run';
-  if (['blocked', 'cancelled', 'canceled', 'skipped'].includes(status)) {
-    return detail.target_started ? 'fail' : 'not_run';
-  }
-  if (status !== 'pass' || !evidenceValid || (detail.business_status !== 'Pass' && detail.execution_only_pass !== true)) {
-    return 'fail';
-  }
-  return 'pass';
-}
-
 function fallbackAttemptRecord(ref, { result = null } = {}) {
   try {
     const file = join(localPath(), 'runs', result?.run_id ?? '', 'attempts', `${ref.id}.json`);
     if (!existsSync(file)) return null;
-    const receipt = JSON.parse(readFileSync(file, 'utf-8'));
+    const receipt = readJsonOrNull(file);
     if (executionInputs.contentHash(receipt) !== ref.sha256) return null;
     if (result && (receipt.state !== 'completed' || receipt.id !== ref.id || receipt.run_id !== result.run_id || receipt.case_id !== result.case_id)) {
       return null;

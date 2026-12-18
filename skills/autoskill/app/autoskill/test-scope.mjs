@@ -1,9 +1,9 @@
 // The list of things one task has to test, owned by the server: registered once, ticked off by saved cases.
 // Supports both simple title checklists and structured case_id/feature_id/scenario_id/page/source entries,
 // and synchronizes frozen design bindings with the task lifecycle engine.
-import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join } from 'node:path';
+import { readJsonStrict, sha256 } from './files.mjs';
 import { localPath, workspace } from './paths.mjs';
 import { is_safe_upload_path } from './replay/ir.mjs';
 import { freezeDesignPlan } from './testing/lifecycle.mjs';
@@ -63,7 +63,7 @@ function scopeFile(scopeId, root = workspace()) {
 export function taskKey(projectId, hostId, sessionId) {
   const task = clean(sessionId) || clean(hostId);
   const key = task
-    ? createHash('sha256').update(JSON.stringify([projectId, task])).digest('hex')
+    ? sha256(JSON.stringify([projectId, task]))
     : projectId;
   if (projectId) {
     if (scopeIdentityRegistry.size >= 512 && !scopeIdentityRegistry.has(key)) {
@@ -81,7 +81,7 @@ export function taskKey(projectId, hostId, sessionId) {
 
 function readStored(scopeId, root) {
   try {
-    const data = JSON.parse(readFileSync(scopeFile(scopeId, root), 'utf8'));
+    const data = readJsonStrict(scopeFile(scopeId, root));
     return data && typeof data === 'object' && Array.isArray(data.items) ? data : null;
   } catch {
     return null;

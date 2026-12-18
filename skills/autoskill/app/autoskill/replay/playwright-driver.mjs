@@ -1,4 +1,11 @@
 import { dragBetween } from './drag.mjs';
+import {
+  extractFrameIdentity,
+  frameHostState,
+  normalizeFramePath as normalizePathname,
+  settleFrame,
+  within,
+} from './frame-helpers.mjs';
 // Playwright driver for the shared UI replay loop.
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -16,6 +23,7 @@ import {
   toBrowserStorageState,
 } from '../browser-config.mjs';
 import * as browserTemp from '../browser-temp.mjs';
+import { sleepMs } from '../core/async.mjs';
 import * as sessions from '../sessions.mjs';
 import {
   LOCATOR,
@@ -34,39 +42,9 @@ const DOM_FOCUS_HINT_FN = new Function(`return (${DOM_JS})().focusHint();`);
 const DOM_MASK_OWNER_FN = new Function('el', `const doc = el?.ownerDocument || document; return (${DOM_JS})(doc).maskOwner();`);
 const FIXED_OVERLAY_SELECTOR = '.layui-table-fixed-r,.layui-table-fixed-l,.el-table__fixed-right,.el-table__fixed,.ant-table-cell-fix-right,.ant-table-cell-fix-left';
 
-function sleepMs(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 const FRAME_SETTLE_MS = 10000;
 const FRAME_SETTLE_RESERVE_MS = 3000;
-const FRAME_COMMIT_MS = 2000;
-const FRAME_IDLE_MS = 5000;
 const ACTIONABILITY_BUDGET_MS = 3500;
-
-function within(promise, ms) {
-  let timer = null;
-  const late = new Promise((resolve) => { timer = setTimeout(() => resolve(null), ms); });
-  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
-}
-
-async function frameHostState(frame) {
-  let host = null;
-  try {
-    host = await frame.frameElement();
-    return await host.evaluate((el) => {
-      const src = (el.getAttribute('src') || '').trim();
-      return {
-        shown: el.getClientRects().length > 0,
-        named: Boolean(src) && !/^(about:|javascript:)/i.test(src) && el.getAttribute('loading') !== 'lazy',
-      };
-    });
-  } catch {
-    return null;
-  } finally {
-    if (host) await host.dispose().catch(() => { /* ignore */ });
-  }
-}
 
 async function isFrameHostVisible(frame) {
   let cur = frame;
@@ -76,66 +54,6 @@ async function isFrameHostVisible(frame) {
     cur = cur.parentFrame();
   }
   return true;
-}
-
-async function settleFrame(frame, watch, budgetMs, entered = false) {
-  const until = performance.now() + budgetMs;
-  const left = () => Math.max(1, Math.ceil(until - performance.now()));
-  const host = (await within(frameHostState(frame), Math.min(left(), FRAME_COMMIT_MS))) ?? { shown: true, named: false };
-  if (!host.shown && !entered) return;
-  try {
-    const blank = () => !frame.url() || /^about:blank$/i.test(frame.url());
-    const commitBy = performance.now() + Math.min(budgetMs, FRAME_COMMIT_MS);
-    while (host.named && blank() && !frame.isDetached() && performance.now() < commitBy) await sleepMs(50);
-    await frame.waitForLoadState('load', { timeout: left() });
-    if (!watch.busy.has(frame)) {
-      try {
-        await frame.waitForLoadState('networkidle', { timeout: Math.min(left(), FRAME_IDLE_MS) });
-      } catch {
-        watch.busy.add(frame);
-      }
-    }
-  } catch {
-    // Frame did not settle in budget; action reports page state directly.
-  }
-  if (!frame.isDetached()) watch.settled.add(frame);
-}
-
-function normalizePathname(raw) {
-  const trimmed = String(raw || '').trim();
-  if (!trimmed) return '';
-  try {
-    return (new URL(trimmed, 'http://localhost/').pathname || '').replace(/\/+$/, '');
-  } catch {
-    return trimmed.split(/[?#]/)[0].replace(/\/+$/, '');
-  }
-}
-
-function extractFrameIdentity(candidates, explicitFrameUrl = '') {
-  let frameUrl = String(explicitFrameUrl || '').trim();
-  let srcHint = '';
-  let hasIdentity = Boolean(frameUrl);
-  for (const cand of candidates) {
-    if (!cand || typeof cand !== 'object') continue;
-    if (!frameUrl && typeof cand.frame_url === 'string' && cand.frame_url.trim()) {
-      frameUrl = cand.frame_url.trim();
-      hasIdentity = true;
-    }
-    const val = String(cand.value || '');
-    if (cand.by === 'testid') {
-      hasIdentity = true;
-      continue;
-    }
-    if (!srcHint) {
-      const match = val.match(/(?:@src|\[src[*^$]?)[\s]*(?:=|,)[\s]*['"]([^'"]+)['"]/i);
-      if (match?.[1]) srcHint = match[1].trim();
-    }
-    if (/(?:iframe|frame)\[[^\]]*(?:@src|@id|@name|@data-testid)|(?:iframe|frame)(?:#|\[(?:src|id|name|data-testid))/i.test(val)) {
-      hasIdentity = true;
-    }
-  }
-  const wantedPath = normalizePathname(frameUrl || srcHint);
-  return { wantedPath, srcHint, hasIdentity: hasIdentity || Boolean(wantedPath) };
 }
 
 const SCROLL_INTO_VIEW_FN = (el) => {

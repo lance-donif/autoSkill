@@ -1,8 +1,8 @@
 // The command grammar is runtime-neutral and preserves the published command line.
-import { readFileSync } from 'node:fs';
 import { ArgumentParser, REMAINDER } from 'argparse';
+import { readJsonStrict } from './files.mjs';
 
-const grammar = JSON.parse(readFileSync(new URL('./cli-options.json', import.meta.url), 'utf8'));
+const grammar = readJsonStrict(new URL('./cli-options.json', import.meta.url));
 
 export class CliHelp extends Error {}
 

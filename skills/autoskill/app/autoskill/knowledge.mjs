@@ -1,9 +1,9 @@
 // Project Markdown files and their disposable SQLite search index.
-import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { extname, join, posix, relative, win32 } from 'node:path';
 import * as dataRefs from './data-refs.mjs';
 import { fileStamp, observe, reusable } from './file-changes.mjs';
+import { sha256, stripBom } from './files.mjs';
 import {
   buildCorpusIndex,
   extractDocumentLeaves,
@@ -84,7 +84,7 @@ export function filePath(projectId, name) {
 
 export function fileId(projectId, name) {
   const reference = dataRefs.store(filePath(projectId, name));
-  return createHash('sha256').update(reference, 'utf8').digest('hex');
+  return sha256(reference);
 }
 
 export function files(projectId) {
@@ -160,11 +160,11 @@ function loadProjectIndex(projectId) {
       nextDocs.set(name, prev);
       continue;
     }
-    const rawBody = readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+    const rawBody = stripBom(readFileSync(file, 'utf8'));
     if (JSON.stringify(fileStamp(file)) !== stamp) {
       throw new Error('知识文件读取时发生变化，请重新搜索');
     }
-    const contentHash = createHash('sha256').update(rawBody, 'utf8').digest('hex');
+    const contentHash = sha256(rawBody);
     if (prev && prev.contentHash === contentHash) {
       nextDocs.set(name, { ...prev, stamp });
       continue;
@@ -373,8 +373,8 @@ function formatHintsMarkdown(hints) {
 function readExistingHints(projectId, fileName) {
   const full = filePath(projectId, fileName);
   try {
-    const raw = readFileSync(full, 'utf8').replace(/^\uFEFF/, '');
-    const hash = createHash('sha256').update(raw, 'utf8').digest('hex');
+    const raw = stripBom(readFileSync(full, 'utf8'));
+    const hash = sha256(raw);
     return { hints: parseHintsMarkdown(raw), hash };
   } catch (error) {
     if (error.code === 'ENOENT') return { hints: [], hash: null };

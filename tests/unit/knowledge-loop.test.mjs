@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { closeHttpServer, startHttpServer } from '../support/http-harness.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -33,18 +33,15 @@ describe('Closed-loop knowledge distillation, STAIR retrieval, runtime rules & r
     projects.create('Single Entry Project', 'https://tiny.example.test', 'web', oneEntryProjectId);
 
     app = appMod.createApp({ root: workDir });
-    server = createServer((req, res) => {
+    const fixture = await startHttpServer((req, res) => {
       paths.withWorkspace(workDir, () => app.handle(req, res));
     });
-    await new Promise((done) => server.listen(0, '127.0.0.1', done));
-    baseUrl = `http://127.0.0.1:${server.address().port}`;
+    server = fixture.server;
+    baseUrl = fixture.url;
   });
 
   after(async () => {
-    if (server) {
-      server.closeAllConnections?.();
-      await new Promise((done) => server.close(() => done()));
-    }
+    await closeHttpServer(server);
     // Close the metrics projection cache's recursive fs watcher so the test process can exit cleanly.
     app?.state?.clearRuntimeCaches?.();
     if (prevWorkspace === undefined) delete process.env.AUTOSKILL_WORKSPACE;

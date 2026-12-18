@@ -12,27 +12,7 @@ import {
   summarizeBatchRiskProfiles,
 } from '../../skills/autoskill/app/autoskill/inventory/index.mjs';
 import { auditProjectQaDepth } from '../../skills/autoskill/app/autoskill/testing/index.mjs';
-
-function makeUiCase({ id, url, title, actions = [], assertions = [], steps = ['1. 打开目标测试页面并核对初始界面元素\n2. 按场景触发对应交互并检查状态变化'], expected = ['1. 页面交互后展示对应的具体业务反馈文本并保持状态一致'] }) {
-  return {
-    id,
-    kind: 'ui',
-    title,
-    extensions: {
-      test_case_document: {
-        description: title,
-        preconditions: '测试服务正常运行，页面可访问',
-        steps,
-        expected,
-      },
-      automation: {
-        start_url: url,
-        actions,
-        assertions,
-      },
-    },
-  };
-}
+import { makeUiCase } from '../support/case-fixtures.mjs';
 
 describe('Unified Risk Profile + Branch Quota + Red-Team QA Depth Audit Pipeline', () => {
   it('1. derives risk levels, obligations, and human budgets for interactive vs static pages', () => {

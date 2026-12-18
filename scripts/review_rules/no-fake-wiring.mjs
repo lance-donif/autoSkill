@@ -1,6 +1,7 @@
 // Detect orphan production modules (zero production in-degree) and unimplemented IR actions/assertions.
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
+import { walkFiles as walkDirFiles } from '../lib/fs-utils.mjs';
 
 export const RULE = 'no-fake-wiring';
 export const PROD_DIR = 'skills/autoskill/app/autoskill';
@@ -51,18 +52,10 @@ function stripComments(source) {
 }
 
 function walkFiles(dir, exts) {
-  const out = [];
-  if (!existsSync(dir)) return out;
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (SKIP_DIRS.has(entry.name) || entry.isSymbolicLink()) continue;
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      for (const child of walkFiles(full, exts)) out.push(child);
-    } else if (entry.isFile() && exts.some((ext) => full.endsWith(ext))) {
-      out.push(full);
-    }
-  }
-  return out.sort();
+  return walkDirFiles(dir, {
+    skipDirs: SKIP_DIRS,
+    filter: (full) => exts.some((ext) => full.endsWith(ext)),
+  });
 }
 
 function collectNestedStrings(value, out) {

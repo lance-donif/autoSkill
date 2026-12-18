@@ -1,13 +1,12 @@
 // Project/session design sheets with immutable revisions and evidence-derived read-only results.
-import { createHash, randomUUID } from 'node:crypto';
-import { copyFileSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import * as caseDocument from './case-document.mjs';
 import { changeStamp, now } from './database.mjs';
 import * as domain from './domain.mjs';
 import * as executionInputs from './execution-inputs.mjs';
 import * as fileChanges from './file-changes.mjs';
-import { isDirectory, isFile, isRecord } from './files.mjs';
+import { hexId, isDirectory, isFile, isRecord, readJsonStrict, sha256, sha256File } from './files.mjs';
 import { withNamedLock, withProjectLock } from './locking.mjs';
 import { localPath, workspace } from './paths.mjs';
 import * as planExecution from './plan-execution.mjs';
@@ -40,7 +39,7 @@ export function _folder(projectId, session, root = workspace()) {
   const [reg] = planExecution.registered(projectId, session, { root });
   if (reg) return reg.folder;
   const normalized = session === planExecution.DEFAULT_SESSION_SENTINEL ? '' : session;
-  const identity = normalized ? createHash('sha256').update(normalized, 'utf8').digest('hex') : 'default';
+  const identity = normalized ? sha256(normalized) : 'default';
   return join(projects.path(projectId, root), 'testcases', 'design-plans', identity);
 }
 
@@ -55,7 +54,7 @@ function withSelected(projectId, session, callback, root = workspace()) {
 
 function readMetadata(folder, root = workspace()) {
   const file = join(folder, 'design.json');
-  const meta = isFile(file) ? JSON.parse(readFileSync(file, 'utf8')) : { version: 0, rows: {} };
+  const meta = isFile(file) ? readJsonStrict(file) : { version: 0, rows: {} };
   for (const [identity, source] of Object.entries(plan.sourceMetadata(root))) {
     if (!meta.rows[identity]) meta.rows[identity] = {};
     Object.assign(meta.rows[identity], source);
@@ -65,7 +64,7 @@ function readMetadata(folder, root = workspace()) {
 
 export function _revision(folder, meta, root = workspace()) {
   const file = join(folder, plan._file(root).split(/[\\/]/).pop());
-  const wbHash = isFile(file) ? createHash('sha256').update(readFileSync(file)).digest('hex') : null;
+  const wbHash = isFile(file) ? sha256File(file) : null;
   return executionInputs.contentHash({ workbook: wbHash, metadata: meta });
 }
 
@@ -119,7 +118,7 @@ function readHistory(folder) {
     if (!entry.isDirectory()) continue;
     const file = join(histDir, entry.name, 'snapshot.json');
     if (!isFile(file)) continue;
-    const data = JSON.parse(readFileSync(file, 'utf8'));
+    const data = readJsonStrict(file);
     records.push({
       version: data.version,
       saved_at: data.saved_at,
@@ -138,7 +137,7 @@ function readLegacy(projectId, session, root = workspace()) {
     if (shown.project !== projectId) return null;
     return {
       file,
-      sha256: createHash('sha256').update(readFileSync(file)).digest('hex'),
+      sha256: sha256File(file),
       cases: shown.cases.length,
     };
   }));
@@ -393,7 +392,7 @@ function validateRow(projectId, row, { update = false, root = workspace() } = {}
 
 function openOrCreateBook(projectId, folder, first, root = workspace()) {
   if (!isFile(plan._file(root))) {
-    const source = join(folder, `.input-${randomUUID().replaceAll('-', '')}.json`);
+    const source = join(folder, `.input-${hexId()}.json`);
     writeFileSync(source, JSON.stringify([first]), 'utf8');
     try {
       plan.write(projectId, source, { delivery: false, root });
@@ -463,7 +462,7 @@ export function save(projectId, rawRow, options = {}) {
     const coverageFile = join(folder, 'coverage.json');
     if ('covers' in row && isFile(coverageFile)) {
       const targetId = caseId || row.id;
-      const covData = JSON.parse(readFileSync(coverageFile, 'utf8'));
+      const covData = readJsonStrict(coverageFile);
       if (Array.isArray(covData?.cases)) {
         const entry = covData.cases.find((item) => item && item.id === targetId);
         if (entry) {
@@ -613,10 +612,10 @@ export function adopt(projectId, options = {}) {
       throw new Error('原会话设计表已变化或属于其他项目，请重新读取');
     }
     const target = join(folder, 'cases.xlsx');
-    const temporary = join(folder, `.adopt-${randomUUID().replaceAll('-', '')}.tmp`);
+    const temporary = join(folder, `.adopt-${hexId()}.tmp`);
     try {
       copyFileSync(source.file, temporary);
-      if (createHash('sha256').update(readFileSync(temporary)).digest('hex') !== sourceHash) {
+      if (sha256File(temporary) !== sourceHash) {
         throw new Error('原会话设计表在复制期间变化，请重试');
       }
       renameSync(temporary, target);
@@ -795,7 +794,7 @@ export function history(projectId, version, { session = '', root = workspace() }
   return withSelected(projectId, session, (folder) => {
     const file = join(folder, 'history', String(version), 'snapshot.json');
     if (!isFile(file)) throw new Error('设计历史版本不存在');
-    const view = JSON.parse(readFileSync(file, 'utf8'));
+    const view = readJsonStrict(file);
     for (const row of view.rows) {
       const ev = row.evidence;
       if (!(row.status in STATUS)) {

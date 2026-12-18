@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as database from '../database.mjs';
+import { withTransaction } from '../database.mjs';
 import * as deletion from '../deletion.mjs';
 import * as executionInputs from '../execution-inputs.mjs';
 import { isFile } from '../files.mjs';
@@ -398,29 +399,20 @@ export async function startQueued() {
     taskReports.forRun(run.id);
   }
 
-  const candidates = database.withConnection((conn) => {
-    conn.exec('BEGIN');
-    try {
-      const active = conn.prepare(
-        "SELECT family, project_id, batch_id, account_id, account_lock_key FROM runs WHERE status = 'Running'",
-      ).all();
-      const slots = runner.parallelLimit() - active.length;
-      if (slots <= 0) {
-        conn.exec('COMMIT');
-        return [];
-      }
-      const queued = conn.prepare(
-        'SELECT id, family, trigger, case_ids, project_id, batch_id, account_id, account_lock_key '
-        + "FROM runs WHERE status = 'Queued' AND cancel = 0 AND delete_requested = 0 ORDER BY created_at, rowid",
-      ).all();
-      const picked = selectQueuedCandidates(queued, active, slots);
-      conn.exec('COMMIT');
-      return picked;
-    } catch (error) {
-      if (conn.isTransaction) conn.exec('ROLLBACK');
-      throw error;
+  const candidates = database.withConnection((conn) => withTransaction(conn, () => {
+    const active = conn.prepare(
+      "SELECT family, project_id, batch_id, account_id, account_lock_key FROM runs WHERE status = 'Running'",
+    ).all();
+    const slots = runner.parallelLimit() - active.length;
+    if (slots <= 0) {
+      return [];
     }
-  });
+    const queued = conn.prepare(
+      'SELECT id, family, trigger, case_ids, project_id, batch_id, account_id, account_lock_key '
+      + "FROM runs WHERE status = 'Queued' AND cancel = 0 AND delete_requested = 0 ORDER BY created_at, rowid",
+    ).all();
+    return selectQueuedCandidates(queued, active, slots);
+  }, { immediate: false }));
   for (const runId of candidates) {
     await spawnRun(runId);
   }

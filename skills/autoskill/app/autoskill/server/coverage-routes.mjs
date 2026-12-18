@@ -24,6 +24,7 @@ import * as sessions from '../sessions.mjs';
 import * as sourcesMod from '../sources/index.mjs';
 import * as testScope from '../test-scope.mjs';
 import * as testingMod from '../testing/index.mjs';
+import { decodeIdentityHeader } from './http.mjs';
 import * as metricsCache from './metrics-cache.mjs';
 
 const GAP_SNAPSHOT_TTL_MS = 120_000;
@@ -54,20 +55,6 @@ const inventoryClaimPool = new Map();
 
 function isDshRequest(request) {
   return request?.headers?.get?.('x-autoskill-host') === 'dsh';
-}
-
-function decodeIdentityHeader(request, name) {
-  if (!request?.headers || typeof request.headers.get !== 'function') return '';
-  const b64 = request.headers.get(`${name}-b64`, '');
-  if (b64) {
-    try {
-      const decoded = Buffer.from(b64, 'base64url').toString('utf8').trim();
-      if (decoded) return decoded;
-    } catch {
-      // Fall back to plain header below.
-    }
-  }
-  return String(request.headers.get(name, '') || '').trim();
 }
 
 function sessionFrom(request, body = null) {

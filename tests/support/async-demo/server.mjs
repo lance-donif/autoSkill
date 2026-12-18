@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { readJsonBody, sendJson } from '../http-harness.mjs';
 import { resolveChatScenario, resolveJobScenario } from './scenarios.mjs';
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -100,36 +101,6 @@ function publicSnapshot(state) {
       jobs_total: state.jobs.length,
     },
   };
-}
-
-function sendJson(res, statusCode, body, extraHeaders = {}) {
-  const text = JSON.stringify(body);
-  res.writeHead(statusCode, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-    ...extraHeaders,
-  });
-  res.end(text);
-}
-
-function readJsonBody(req) {
-  return new Promise((resolveBody, rejectBody) => {
-    const chunks = [];
-    req.on('data', (chunk) => chunks.push(chunk));
-    req.on('end', () => {
-      const raw = Buffer.concat(chunks).toString('utf8').trim();
-      if (!raw) {
-        resolveBody({});
-        return;
-      }
-      try {
-        resolveBody(JSON.parse(raw));
-      } catch (err) {
-        rejectBody(err);
-      }
-    });
-    req.on('error', rejectBody);
-  });
 }
 
 function checkDuplicateWrite(state, requestId, inFlightSet, key) {

@@ -36,7 +36,6 @@ export const ALLOWED_BROWSER_COMMANDS = Object.freeze([
   'is',
   'set',
   'screenshot',
-  'diag',
   'eval',
   'draft',
   'restart',
@@ -167,16 +166,20 @@ function looksLikeCheckboxSelector(token) {
   );
 }
 
+function assertNoExtraArgs(op, args, maxLen) {
+  if (args.length > maxLen) {
+    throw problem(
+      'validation_error',
+      `${op} 命令不支持额外参数（收到 ${JSON.stringify(args.slice(maxLen))}），超时请通过顶层 timeout 字段设置`,
+    );
+  }
+}
+
 function validateCheckBrowserArgs(args) {
   if (args.length < 2) throw problem('validation_error', 'check 命令需要目标选择器或 @编号');
   if (!looksLikeCheckboxSelector(args[1])) return;
   assertNonEmptyTarget('check', args[1]);
-  if (args.length > 2) {
-    throw problem(
-      'validation_error',
-      `check 命令不支持额外参数（收到 ${JSON.stringify(args.slice(2))}），超时请通过顶层 timeout 字段设置`,
-    );
-  }
+  assertNoExtraArgs('check', args, 2);
 }
 
 function validatePressOrDragArgs(op, args) {
@@ -184,21 +187,11 @@ function validatePressOrDragArgs(op, args) {
     if (args.length < 3) throw problem('validation_error', 'drag 命令需要源目标与终点目标');
     assertNonEmptyTarget('drag', args[1]);
     assertNonEmptyTarget('drag', args[2]);
-    if (args.length > 3) {
-      throw problem(
-        'validation_error',
-        `drag 命令不支持额外参数（收到 ${JSON.stringify(args.slice(3))}），超时请通过顶层 timeout 字段设置`,
-      );
-    }
+    assertNoExtraArgs('drag', args, 3);
     return;
   }
   if (args.length < 2) throw problem('validation_error', 'press 命令需要按键名，例如 Enter');
-  if (args.length > 3) {
-    throw problem(
-      'validation_error',
-      `press 命令不支持额外参数（收到 ${JSON.stringify(args.slice(3))}），超时请通过顶层 timeout 字段设置`,
-    );
-  }
+  assertNoExtraArgs('press', args, 3);
   if (args.length === 3) {
     assertNonEmptyTarget('press', args[1]);
     if (!args[2].trim()) throw problem('validation_error', 'press 命令需要非空按键名，例如 Enter');
@@ -218,23 +211,13 @@ function validateTargetedBrowserOpArgs(op, args) {
   if (FIXED_TWO_ARG_BROWSER_OPS.has(op)) {
     if (args.length < 2) throw problem('validation_error', `${op} 命令需要目标选择器或 @编号`);
     assertNonEmptyTarget(op, args[1]);
-    if (args.length > 2) {
-      throw problem(
-        'validation_error',
-        `${op} 命令不支持额外参数（收到 ${JSON.stringify(args.slice(2))}），超时请通过顶层 timeout 字段设置`,
-      );
-    }
+    assertNoExtraArgs(op, args, 2);
     return true;
   }
   if (FIXED_THREE_ARG_BROWSER_OPS.has(op)) {
     if (args.length < 3) throw problem('validation_error', `${op} 命令需要目标与输入内容`);
     assertNonEmptyTarget(op, args[1]);
-    if (args.length > 3) {
-      throw problem(
-        'validation_error',
-        `${op} 命令不支持额外参数（收到 ${JSON.stringify(args.slice(3))}），超时请通过顶层 timeout 字段设置`,
-      );
-    }
+    assertNoExtraArgs(op, args, 3);
     return true;
   }
   if (MULTI_ARG_TARGETED_BROWSER_OPS.has(op)) {

@@ -1,6 +1,7 @@
 // Maintain a per-project registry of observed real data-testid attributes and interactive DOM controls from live snapshots.
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { readJsonStrict } from './files.mjs';
 import { ingestDiscovery } from './inventory/index.mjs';
 import { workspace } from './paths.mjs';
 import { warn as logWarn } from './runtime-log.mjs';
@@ -141,7 +142,7 @@ function readRegistryData(projectId, root = workspace()) {
   const file = registryFile(projectId, root);
   if (!existsSync(file)) return { routes: {}, controls: {}, sessionRoutes: {} };
   try {
-    const data = JSON.parse(readFileSync(file, 'utf8'));
+    const data = readJsonStrict(file);
     const routes = data && typeof data.routes === 'object' && !Array.isArray(data.routes) ? data.routes : {};
     const controls = data && typeof data.controls === 'object' && !Array.isArray(data.controls) ? data.controls : {};
     const sessionRoutes = normalizeSessionRoutes(data?.session_routes);

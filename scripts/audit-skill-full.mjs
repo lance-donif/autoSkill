@@ -1,10 +1,10 @@
 // Ultra-fast whole-skill audit: static, orthogonal settings, CLI linkage, viewport, DB perf, skill checks, and unit tests.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { withTempDir, writeJson } from './lib/fs-utils.mjs';
 import * as browserConfig from '../skills/autoskill/app/autoskill/browser-config.mjs';
 import * as database from '../skills/autoskill/app/autoskill/database.mjs';
 import * as plan from '../skills/autoskill/app/autoskill/plan.mjs';
@@ -38,7 +38,7 @@ function checkViewportAndBrowserDefaults() {
 
   const keys = ['AUTOSKILL_WORKSPACE', 'AUTOSKILL_BROWSER', 'AUTOSKILL_CHROMIUM', 'AUTOSKILL_HEADED'];
   const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
-  const td = mkdtempSync(join(tmpdir(), 'autoskill-audit-vp-'));
+  withTempDir('autoskill-audit-vp-', (td) => {
   try {
     process.env.AUTOSKILL_WORKSPACE = td;
     Reflect.deleteProperty(process.env, 'AUTOSKILL_BROWSER');
@@ -57,15 +57,15 @@ function checkViewportAndBrowserDefaults() {
       if (saved[k] === undefined) Reflect.deleteProperty(process.env, k);
       else process.env[k] = saved[k];
     }
-    rmSync(td, { recursive: true, force: true });
   }
+  });
   return '1920x1080 enforced in recorder+replay; bundled default & system/headed persistence OK';
 }
 
 function checkRealCliPlanAndQaLinkage() {
   const oldWs = process.env.AUTOSKILL_WORKSPACE;
   const oldCaseSkill = process.env.AUTOSKILL_CASE_SKILL;
-  const td = mkdtempSync(join(tmpdir(), 'autoskill-audit-plan-'));
+  return withTempDir('autoskill-audit-plan-', (td) => {
   try {
     process.env.AUTOSKILL_WORKSPACE = td;
     process.env.AUTOSKILL_CASE_SKILL = join(td, 'designs');
@@ -74,9 +74,9 @@ function checkRealCliPlanAndQaLinkage() {
       const proj = projects.createProject('AuditSite', 'https://docs.example.invalid', '', null, td);
       const pid = proj.id;
       const planFile = join(td, 'cases.json');
-      writeFileSync(planFile, JSON.stringify([
+      writeJson(planFile, [
         { id: 'TC-001', module: 'RAG', title: 'Open RAG flow', steps: 'Open and verify', expected: 'Flow visible' },
-      ]), 'utf8');
+      ]);
       const written = plan.write(pid, planFile);
       assert.ok(written.task_id && written.delivery_excel);
       const config = projects.config(pid, td);
@@ -90,13 +90,13 @@ function checkRealCliPlanAndQaLinkage() {
     else process.env.AUTOSKILL_WORKSPACE = oldWs;
     if (oldCaseSkill === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_CASE_SKILL');
     else process.env.AUTOSKILL_CASE_SKILL = oldCaseSkill;
-    rmSync(td, { recursive: true, force: true });
   }
+  });
 }
 
 function checkDbScaleLatency() {
   const oldWs = process.env.AUTOSKILL_WORKSPACE;
-  const td = mkdtempSync(join(tmpdir(), 'autoskill-audit-scale-'));
+  return withTempDir('autoskill-audit-scale-', (td) => {
   try {
     process.env.AUTOSKILL_WORKSPACE = td;
     database.init(td);
@@ -143,8 +143,8 @@ function checkDbScaleLatency() {
   } finally {
     if (oldWs === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_WORKSPACE');
     else process.env.AUTOSKILL_WORKSPACE = oldWs;
-    rmSync(td, { recursive: true, force: true });
   }
+  });
 }
 
 async function checkSkillChecksAndHoldouts() {

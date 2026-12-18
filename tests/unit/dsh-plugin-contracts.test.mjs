@@ -15,15 +15,8 @@ import {
   ALLOWED_BROWSER_COMMANDS as TOOLS_ALLOWED_BROWSER_COMMANDS,
   toolDefinitions,
 } from '../../plugin/host-tools.mjs';
+import { parseRenderedJsonBody } from '../support/dsh-assertions.mjs';
 import { startTestServer, withTempWorkspace } from '../support/tear-runner.mjs';
-
-const TRAILER_SPLIT_RE = /\n(?=\[(?:最小合法示例|交付|回放|未入库告警|进度|步骤状态|未完成门禁|阻塞放行)\])/;
-
-function parseRenderedJsonBody(renderedText) {
-  const idx = renderedText.search(TRAILER_SPLIT_RE);
-  const jsonPart = idx === -1 ? renderedText : renderedText.slice(0, idx);
-  return JSON.parse(jsonPart);
-}
 
 describe('DSH plugin contracts, diag allowlist, knowledge schema & rich error rendering', () => {
   it('shares a single ALLOWED_BROWSER_COMMANDS source of truth with diag enabled end-to-end', async () => {

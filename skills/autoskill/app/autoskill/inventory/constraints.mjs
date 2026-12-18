@@ -1,5 +1,6 @@
 // Extract, normalize, unwrap, and merge HTML/ARIA/framework field constraints with explicit provenance.
 // Preserves 0 and false as valid known values while never fabricating missing bounds or file attributes.
+import { isRecord } from '../files.mjs';
 
 export const UNKNOWN_BOUND = 'unknown';
 
@@ -147,12 +148,8 @@ export class InventoryError extends Error {
   }
 }
 
-function isPlainObject(value) {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
 function isWrappedEntry(raw) {
-  if (!isPlainObject(raw) || !Object.hasOwn(raw, 'value')) return false;
+  if (!isRecord(raw) || !Object.hasOwn(raw, 'value')) return false;
   if (Object.hasOwn(raw, 'source')) return true;
   return Object.keys(raw).length === 1;
 }
@@ -249,7 +246,7 @@ function normalizeNonEmptyArrayValue(value) {
 
 function normalizeCollectionValue(value) {
   if (Array.isArray(value)) return value.length > 0 ? structuredClone(value) : UNKNOWN_BOUND;
-  if (isPlainObject(value)) return Object.keys(value).length > 0 ? structuredClone(value) : UNKNOWN_BOUND;
+  if (isRecord(value)) return Object.keys(value).length > 0 ? structuredClone(value) : UNKNOWN_BOUND;
   return UNKNOWN_BOUND;
 }
 
@@ -258,7 +255,7 @@ function normalizeOptionEntry(item) {
     const text = String(item).trim();
     return text ? { value: text, label: text } : null;
   }
-  if (isPlainObject(item)) {
+  if (isRecord(item)) {
     const val = String(item.value ?? item.label ?? '').trim();
     const label = String(item.label ?? item.text ?? item.value ?? '').trim();
     return val || label ? { value: val, label: label || val } : null;
@@ -331,7 +328,7 @@ const ALIAS_KEYS = Object.freeze({
 });
 
 function pickRawField(raw, key) {
-  if (!isPlainObject(raw)) return undefined;
+  if (!isRecord(raw)) return undefined;
   if (Object.hasOwn(raw, key)) return raw[key];
   const aliases = ALIAS_KEYS[key];
   if (!aliases) return undefined;
@@ -361,12 +358,12 @@ function extractEntrySource(raw, key, defaultSource, constraintSources) {
     if (current.source) foundSource = current.source;
     current = current.value;
   }
-  const mappedSource = isPlainObject(constraintSources) ? constraintSources[key] : '';
+  const mappedSource = isRecord(constraintSources) ? constraintSources[key] : '';
   return normalizeConstraintSource(foundSource || mappedSource, defaultSource);
 }
 
 export function extractConstraintSources(constraints = {}) {
-  if (!isPlainObject(constraints)) return {};
+  if (!isRecord(constraints)) return {};
   const sources = {};
   for (const key of [...ALL_CONSTRAINT_KEYS, ...EXTENDED_CONSTRAINT_KEYS]) {
     const raw = pickRawField(constraints, key);
@@ -388,7 +385,7 @@ function shouldKeepUnwrappedKey(key, normVal, effectiveType) {
 }
 
 export function unwrapConstraints(constraints = {}, opts = {}) {
-  if (!isPlainObject(constraints)) return {};
+  if (!isRecord(constraints)) return {};
   const rawType = unwrapConstraintValue(pickRawField(constraints, 'type'));
   const normType = normalizeTypeValue(String(opts.inputType || rawType || ''));
   const effectiveType = normType === UNKNOWN_BOUND ? '' : normType;
@@ -407,7 +404,7 @@ export function unwrapConstraints(constraints = {}, opts = {}) {
 }
 
 export function normalizeConstraints(rawConstraints = {}, source = 'dom', constraintSources = null) {
-  if (rawConstraints !== undefined && rawConstraints !== null && !isPlainObject(rawConstraints)) {
+  if (rawConstraints !== undefined && rawConstraints !== null && !isRecord(rawConstraints)) {
     throw new InventoryError('INVALID_CONSTRAINTS', 'constraints must be a plain object');
   }
   const safeRaw = rawConstraints || {};
@@ -453,7 +450,7 @@ const ROLE_TO_INPUT_TYPE = Object.freeze({
 });
 
 export function deriveInputType(control = {}, constraints = null) {
-  if (!isPlainObject(control)) return '';
+  if (!isRecord(control)) return '';
   const candidates = [
     control.input_type,
     control.inputType,
@@ -529,7 +526,7 @@ function inferFieldControlKind(tag, role, inputType, blob, control, clean) {
 }
 
 export function inferControlKind(control = {}, unwrappedConstraints = null) {
-  if (!isPlainObject(control)) return 'action';
+  if (!isRecord(control)) return 'action';
   const explicit = String(control.control_kind || '').trim().toLowerCase();
   if (CONTROL_KIND_SET.has(explicit)) return explicit;
 
@@ -550,12 +547,12 @@ export function inferControlKind(control = {}, unwrappedConstraints = null) {
 function readExplicitLocator(explicit) {
   if (typeof explicit === 'string' && explicit.trim()) return explicit.trim();
   if (Array.isArray(explicit) && explicit.length > 0) return explicit;
-  if (isPlainObject(explicit) && Object.keys(explicit).length > 0) return explicit;
+  if (isRecord(explicit) && Object.keys(explicit).length > 0) return explicit;
   return null;
 }
 
 export function buildControlLocator(control = {}) {
-  if (!isPlainObject(control)) return {};
+  if (!isRecord(control)) return {};
   const explicit = readExplicitLocator(control.locator);
   if (explicit !== null) return explicit;
 
@@ -574,7 +571,7 @@ export function buildControlLocator(control = {}) {
 }
 
 function readAriaOverrides(attrs = {}) {
-  if (!isPlainObject(attrs)) return {};
+  if (!isRecord(attrs)) return {};
   const overrides = {};
   if (attrs['aria-required'] !== undefined) overrides.required = attrs['aria-required'];
   if (attrs['aria-valuemin'] !== undefined) overrides.min = attrs['aria-valuemin'];
@@ -599,10 +596,10 @@ function pickFirstKnownCandidate(key, candidates, defaultSource, constraintSourc
 }
 
 function validateControlForExtraction(control) {
-  if (!isPlainObject(control)) {
+  if (!isRecord(control)) {
     throw new InventoryError('INVALID_CONTROL_RECORD', 'control must be a plain object');
   }
-  if (control.constraints !== undefined && control.constraints !== null && !isPlainObject(control.constraints)) {
+  if (control.constraints !== undefined && control.constraints !== null && !isRecord(control.constraints)) {
     throw new InventoryError('INVALID_CONSTRAINTS', 'control.constraints must be a plain object');
   }
 }
@@ -617,10 +614,10 @@ function collectKeyCandidates(key, derivedType, control, meta, nested, attrs) {
 export function extractControlConstraints(control = {}, source = 'dom') {
   validateControlForExtraction(control);
   const defaultSource = normalizeConstraintSource(source, 'dom');
-  const attrs = isPlainObject(control.attributes) ? { ...readAriaOverrides(control.attributes), ...control.attributes } : {};
-  const meta = isPlainObject(control.constraints_meta) ? control.constraints_meta : {};
-  const nested = isPlainObject(control.constraints) ? control.constraints : {};
-  const sourcesMap = isPlainObject(control.constraint_sources) ? control.constraint_sources : null;
+  const attrs = isRecord(control.attributes) ? { ...readAriaOverrides(control.attributes), ...control.attributes } : {};
+  const meta = isRecord(control.constraints_meta) ? control.constraints_meta : {};
+  const nested = isRecord(control.constraints) ? control.constraints : {};
+  const sourcesMap = isRecord(control.constraint_sources) ? control.constraint_sources : null;
   const derivedType = deriveInputType(control, nested);
 
   const out = {};
