@@ -1142,7 +1142,13 @@ export class PlaywrightDriver {
       if (what === 'value') return await node.inputValue();
       if (what === 'attribute') return await node.getAttribute(arg);
       // biome-ignore lint/performance/useDomNodeTextContent: rendered text required
-      return await node.evaluate((el) => el.innerText ?? el.textContent ?? '');
+      return await node.evaluate((el) => {
+        const text = el.innerText ?? el.textContent ?? '';
+        if (!text && /^(INPUT|TEXTAREA|SELECT)$/i.test(el.tagName || '')) {
+          return el.value ?? '';
+        }
+        return text;
+      });
     } finally {
       await node.dispose();
     }
