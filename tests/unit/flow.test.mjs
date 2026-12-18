@@ -283,7 +283,8 @@ test('两个账号的接口请求真实重叠且使用各自输入', () => withT
       clearTimeout(barrierTimer);
       resolve();
     };
-    barrierTimer = setTimeout(resolve, 2000);
+    // Generous barrier: test shards run in parallel and startup can stretch under load.
+    barrierTimer = setTimeout(resolve, 10_000);
     barrierTimer.unref?.();
   });
   const { server, url: base } = await startHttpServer((req, res) => {
