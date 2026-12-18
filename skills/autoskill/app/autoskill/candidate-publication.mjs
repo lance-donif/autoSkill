@@ -6,6 +6,7 @@ import { resolve as resolveDataRef } from './data-refs.mjs';
 import { FINISHED, now, one, rows as queryRows } from './database.mjs';
 import * as executionInputs from './execution-inputs.mjs';
 import { isFile, isRecord, stableJson } from './files.mjs';
+import * as knowledgeSync from './knowledge-sync.mjs';
 import { withProjectLock } from './locking.mjs';
 import { localPath, withWorkspace, workspace } from './paths.mjs';
 import * as projects from './projects.mjs';
@@ -285,11 +286,10 @@ export function evaluateStabilityRuns(caseObj, outcomes = [], {
   checkRecordingFailure = false,
 } = {}) {
   const validDesign = hasBusinessActions(caseObj) && hasValidAssertions(caseObj);
-  const recordingFailed = checkRecordingFailure && caseObj?.extensions?.recording_result?.status === 'Fail';
   let passed = 0;
   let failed = 0;
   let blocked = 0;
-  let firstFailureIndex = recordingFailed ? 0 : null;
+  let firstFailureIndex = null;
 
   for (let i = 0; i < outcomes.length; i += 1) {
     const kind = classifySingleOutcome(outcomes[i]);
@@ -302,6 +302,12 @@ export function evaluateStabilityRuns(caseObj, outcomes = [], {
       blocked += 1;
     }
   }
+
+  // If cold-start replay passed 100% (with all final assertions verified), do NOT
+  // poison the verdict as Flaky solely because an earlier exploratory check failed during recording.
+  const coldReplayAllPassed = outcomes.length >= requiredRuns && passed === outcomes.length && failed === 0 && blocked === 0;
+  const recordingFailed = checkRecordingFailure && caseObj?.extensions?.recording_result?.status === 'Fail' && !coldReplayAllPassed;
+  if (recordingFailed && firstFailureIndex === null) firstFailureIndex = 0;
 
   const total = outcomes.length;
   const grade = decideEvaluatedGrade({
@@ -555,7 +561,8 @@ function inspectRunRowsForCase(c, run, { coldApi, taskStateMod, sourceChecks = n
 }
 
 function qualificationFailureMessage(c, report, repetitions, recordingObservations, coldApi, firstError, scopeCount) {
-  if (recordingObservations && c.extensions?.recording_result?.status === 'Fail') {
+  const coldReplayAllPassed = report.total >= repetitions && report.passed === report.total && report.failed === 0 && report.blocked === 0;
+  if (recordingObservations && c.extensions?.recording_result?.status === 'Fail' && !coldReplayAllPassed) {
     return '本批录制已观察到业务失败，后续通过不能覆盖原失败';
   }
   if (report.grade === STABILITY_GRADES.FLAKY) {
@@ -814,6 +821,111 @@ export function clearCompletionFailure(runId) {
   completionBackoff.delete(runId);
 }
 
+const KB_PREFIX_NAV_ACTIONS = new Set(['click', 'frame_enter', 'frame_exit', 'hover', 'wait_visible', 'wait_hidden']);
+
+function extractOverlaySelectorFromText(text) {
+  const raw = String(text || '');
+  const m = /[（(]([^）)]+)[）)]/.exec(raw);
+  return m?.[1] ? m[1].trim() : '';
+}
+
+function extractLeadingNavPrefixForKb(caseObj) {
+  const actions = Array.isArray(caseObj?.extensions?.automation?.actions) ? caseObj.extensions.automation.actions : [];
+  const prefix = [];
+  for (const step of actions) {
+    if (!isRecord(step) || Object.hasOwn(step, 'assertion') || !KB_PREFIX_NAV_ACTIONS.has(step.action)) break;
+    prefix.push(step);
+  }
+  return prefix;
+}
+
+function extractPostLoginModalFromCase(caseObj) {
+  const actions = Array.isArray(caseObj?.extensions?.automation?.actions) ? caseObj.extensions.automation.actions : [];
+  let submitIdx = -1;
+  for (let i = 0; i < actions.length; i += 1) {
+    if (['fill', 'type', 'captcha'].includes(actions[i]?.action)) submitIdx = i;
+  }
+  if (submitIdx < 0) return null;
+  const tail = actions.slice(submitIdx + 2).find((s) => s?.action === 'click' && ir.locators(s).length > 0);
+  if (!tail) return null;
+  const loc = ir.locators(tail)[0];
+  return {
+    dismiss_text: loc?.by === 'text' || loc?.by === 'role' ? String(loc.name || loc.value || '') : '',
+    dismiss_selector: loc?.by === 'css' ? String(loc.value || '') : '',
+  };
+}
+
+export function distillCandidateOutcomeToKb(task, batch, res, { root = workspace(), kbMod = knowledgeSync } = {}) {
+  if (!task?.project_id || !kbMod) return;
+  const projectId = task.project_id;
+  const publishedSet = new Set(Array.isArray(res?.published_ids) ? res.published_ids : []);
+  const unpublished = isRecord(res?.unpublished) ? res.unpublished : {};
+  const batchIds = new Set(Array.isArray(batch?.case_ids) ? batch.case_ids : []);
+  const batchCases = (task.cases ?? []).filter((c) => !batchIds.size || batchIds.has(c.id));
+
+  for (const c of batchCases) {
+    if (publishedSet.has(c.id)) {
+      const isUiLogin = task.auth?.ui_case === c.id || Boolean(c.extensions?.as_login);
+      if (isUiLogin && typeof kbMod.distillLoginFlow === 'function') {
+        try {
+          const auto = c.extensions?.automation ?? {};
+          kbMod.distillLoginFlow(projectId, {
+            entryUrl: String(auto.start_url || ''),
+            finalLoginUrl: String(auto.start_url || ''),
+            landedUrl: String(c.extensions?.login_landing_path || auto.landed_url || ''),
+            postLoginModal: extractPostLoginModalFromCase(c),
+            authCaseId: c.id,
+          });
+        } catch {
+          // Best-effort KB distillation must never break publication.
+        }
+      } else if (c.kind === 'ui' && typeof kbMod.distillNavPrefix === 'function') {
+        try {
+          const prefixActions = extractLeadingNavPrefixForKb(c);
+          if (prefixActions.length > 0) {
+            const frameStep = prefixActions.find((s) => s.action === 'frame_enter');
+            const frameSelector = String(frameStep?.locators?.[0]?.value || c.extensions?.nav_prefix?.frame_selector || '');
+            const route = String(c.extensions?.nav_prefix?.route || frameStep?.frame_url || c.extensions?.automation?.start_url || '');
+            kbMod.distillNavPrefix(projectId, {
+              route,
+              module: String(c.module || ''),
+              prefixActions,
+              frameSelector,
+              entryUrl: String(c.extensions?.automation?.start_url || ''),
+            });
+          }
+        } catch {
+          // Best-effort KB distillation.
+        }
+      }
+    } else if (Object.hasOwn(unpublished, c.id) && typeof kbMod.distillFailureQuirk === 'function') {
+      try {
+        const lastRunId = Array.isArray(batch?.run_ids) && batch.run_ids.length ? batch.run_ids.at(-1) : null;
+        const row = lastRunId
+          ? one('SELECT reason, detail FROM results WHERE run_id = ? AND case_id = ? ORDER BY id DESC LIMIT 1', [lastRunId, c.id], root)
+          : null;
+        let detail = null;
+        try { detail = row?.detail ? (typeof row.detail === 'string' ? JSON.parse(row.detail) : row.detail) : null; } catch { detail = null; }
+        const failedStep = Array.isArray(detail?.steps) ? detail.steps.find((s) => s?.status === 'failed') : null;
+        const note = String(unpublished[c.id] || row?.reason || '').trim();
+        const frameAction = (c.extensions?.automation?.actions ?? []).find((s) => s?.action === 'frame_enter');
+        kbMod.distillFailureQuirk(projectId, {
+          route: String(c.extensions?.automation?.start_url || ''),
+          frame: String(frameAction?.frame_url || frameAction?.locators?.[0]?.value || ''),
+          errorCode: String(detail?.category || 'candidate_rejected'),
+          failedTarget: String(failedStep?.text || ''),
+          workingTarget: '',
+          note,
+          overlaySelector: extractOverlaySelectorFromText(note || detail?.reason || ''),
+          dismissText: '',
+        });
+      } catch {
+        // Best-effort KB distillation.
+      }
+    }
+  }
+}
+
 export async function completeRun(run, { root = workspace(), taskStateMod = null } = {}) {
   const linkFile = join(rootFolder(root), 'run-links', `${run.id}.json`);
   if (!isFile(linkFile)) return null;
@@ -839,6 +951,9 @@ export async function completeRun(run, { root = workspace(), taskStateMod = null
     batch.publication = res;
     publishAuthInternal(task, new Set(res.published_ids), root);
     executionInputs.writeJson(candidateFile(task.id, root), task);
+    if (complete) {
+      distillCandidateOutcomeToKb(task, batch, res, { root });
+    }
     clearCompletionFailure(run.id);
     logInfo('task', 'candidate.publish', {
       project_id: task.project_id, run_id: run.id, ms: elapsedMs(started), status: res.status,
@@ -1021,16 +1136,32 @@ function selectQueueCandidates(task, caseIds, apiOnly, root) {
   return { selected, requestedTargets, requestedIds };
 }
 
+export function shouldForceLoginForCandidateJob(taskSnapshot, job, { root = workspace() } = {}) {
+  const authKey = job?.kind === 'api' ? 'api_case' : 'ui_case';
+  const activeAuth = projects.auth(taskSnapshot.project_id, root);
+  const loginCaseId = taskSnapshot.auth?.[authKey] || activeAuth?.[authKey] || null;
+  if (!loginCaseId) return false;
+  // Always force fresh login when the login case itself is being verified in this candidate/batch.
+  const isLoginBeingVerified = (taskSnapshot.cases ?? []).some((c) => c.id === loginCaseId)
+    || (job?.ready ?? []).includes(loginCaseId);
+  if (isLoginBeingVerified) return true;
+  // Reuse validated saved session (via _probeSavedUiLogin, with automatic fallback if probe fails)
+  // whenever auth.ui_case / auth.api_case is already active.
+  const activeLoginCase = projects.findCase(taskSnapshot.project_id, loginCaseId, root);
+  return !(activeLoginCase && activeLoginCase.lifecycle === 'active');
+}
+
 async function prepareCandidateRuns({
   prepareJobs, effectiveRepetitions, taskSnapshot, engine, inputs, headed, sessionId, planPath, trigger, batch, runnerMod, root,
 }) {
   const prepared = [];
   for (const job of prepareJobs) {
     try {
+      const forceLogin = shouldForceLoginForCandidateJob(taskSnapshot, job, { root });
       for (let r = 0; r < effectiveRepetitions; r += 1) {
         const run = await withWorkspace(root, () => runnerMod.prepare(taskSnapshot.project_id, job.ready, engine, {
           candidateCases: taskSnapshot.cases, candidateAuth: taskSnapshot.auth, apiOnly: job.kind === 'api',
-          inputs, forceLogin: true, headed, sessionId, planPath, trigger,
+          inputs, forceLogin, headed, sessionId, planPath, trigger,
           repetitionIndex: r + 1, repetitionTotal: effectiveRepetitions,
         }));
         prepared.push(run);
@@ -1042,26 +1173,45 @@ async function prepareCandidateRuns({
   return prepared;
 }
 
-async function syncQueuedPlanFolders(prepared, syncFolders, candidateId, planCase, runnerMod, planMod, root, sourceChecks = null) {
+async function syncQueuedPlanFolders(prepared, syncFolders, candidateId, planCase, runnerMod, planMod, root, sourceChecks = null, { skipSync = false } = {}) {
   if (!prepared.length || !syncFolders.size) return;
   const plan = planMod ?? await import('./plan.mjs');
   for (const run of prepared) {
     await bindRun(run, { candidateId, planCase, sync: false, runner: runnerMod, planMod: plan, sourceChecks, root });
   }
+  if (skipSync) return;
   for (const [folder, lastRunId] of syncFolders.entries()) {
     plan.sync({ quiet: true, folder, runId: lastRunId });
   }
+}
+
+export async function flushDeferredPlanSync(syncEntries = [], { planMod = null } = {}) {
+  if (!Array.isArray(syncEntries) || !syncEntries.length) return [];
+  const plan = planMod ?? await import('./plan.mjs');
+  const dedup = new Map();
+  for (const item of syncEntries) {
+    if (Array.isArray(item) && item[0]) dedup.set(String(item[0]), item[1] || null);
+    else if (isRecord(item) && item.folder) dedup.set(String(item.folder), item.runId || item.run_id || null);
+  }
+  const synced = [];
+  for (const [folder, lastRunId] of dedup.entries()) {
+    plan.sync({ quiet: true, folder, ...(lastRunId ? { runId: lastRunId } : {}) });
+    synced.push(folder);
+  }
+  return synced;
 }
 
 export async function queue(candidateId, {
   caseIds = null, engine = 'playwright', inputs = null, apiOnly = false, repetitions = null,
   admissionType = null, isolatedResettable = false, isolated_resettable = false, resetHook = null,
   planCase = null, start = true, headed = null, sessionId = null, planPath = null,
+  deferPlanSync = false, defer_plan_sync = false,
   trigger = 'candidate', runner = null, jobs = null, planMod = null, root = workspace(),
 } = {}) {
   const runnerMod = runner ?? await import('./runner.mjs');
   const initialTask = read(candidateId, root);
   const syncFolders = new Map();
+  const skipPlanSync = Boolean(deferPlanSync || defer_plan_sync);
   let prepareJobs = [];
   let batch;
   let taskSnapshot;
@@ -1114,7 +1264,7 @@ export async function queue(candidateId, {
   }, root);
 
   for (const run of prepared) await withWorkspace(root, () => runnerMod.enqueue(run));
-  await syncQueuedPlanFolders(prepared, syncFolders, candidateId, planCase, runnerMod, planMod, root, queueSourceChecks);
+  await syncQueuedPlanFolders(prepared, syncFolders, candidateId, planCase, runnerMod, planMod, root, queueSourceChecks, { skipSync: skipPlanSync });
 
   let workerStatus = 'running';
   if (start && prepared.length) {
@@ -1125,6 +1275,7 @@ export async function queue(candidateId, {
   return {
     candidate_id: candidateId, batch_id: batch.id, repetitions: effectiveRepetitions,
     run_id: prepared.length ? batch.run_ids[0] : null, run_ids: batch.run_ids,
+    ...(skipPlanSync && syncFolders.size ? { deferred_plan_sync_folders: [...syncFolders.entries()] } : {}),
     worker_status: workerStatus, ...batch.publication, publication: batch.publication,
     note: '候选已保留；只有实际业务验证通过且依赖完整的用例才会进入可复用库',
   };

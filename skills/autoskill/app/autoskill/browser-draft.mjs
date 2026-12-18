@@ -9,7 +9,7 @@ import { routeKey } from './observed-testids.mjs';
 import { workspace } from './paths.mjs';
 import * as candidatePublication from './candidate-publication.mjs';
 import * as projects from './projects.mjs';
-import { compactReplaySteps, mergeDeltaRefs, parseSnapshotArgs, RecordError } from './recorder/session.mjs';
+import { compactReplaySteps, mergeDeltaRefs, parseSnapshotArgs, RecordError, sameOriginOrHttpsUpgrade } from './recorder/session.mjs';
 import * as secrets from './secrets.mjs';
 import * as testScope from './test-scope.mjs';
 import {
@@ -162,7 +162,12 @@ function hydrateDraft(session, data = null) {
     chain: Array.isArray(rec.chain) ? rec.chain.filter(isRecord) : [],
     path: isRecord(rec.path) && typeof rec.path.case_id === 'string' && rec.path.case_id ? { ...rec.path } : null,
     entry: isRecord(rec.entry) && typeof rec.entry.route === 'string' && Array.isArray(rec.entry.actions)
-      ? { route: rec.entry.route, actions: rec.entry.actions.filter(isRecord) }
+      ? {
+        route: rec.entry.route,
+        actions: rec.entry.actions.filter(isRecord),
+        ...(typeof rec.entry.frame_selector === 'string' && rec.entry.frame_selector ? { frame_selector: rec.entry.frame_selector } : {}),
+        ...(typeof rec.entry.start_url === 'string' && rec.entry.start_url ? { start_url: rec.entry.start_url } : {}),
+      }
       : null,
     start_url_explicit: Boolean(rec.start_url_explicit),
     env_failures: Number.isInteger(rec.env_failures) && rec.env_failures > 0 ? rec.env_failures : 0,
@@ -274,7 +279,13 @@ export function readDraft(session, { root = workspace() } = {}) {
 
 const EMPTY_CASE_CONTEXT = { mode: '', design_id: '', scenario_id: '', design_hash: '' };
 
-export function clearDraft(session, { keepContext = false, projectId = '', root = workspace() } = {}) {
+export function clearDraft(session, {
+  keepContext = false,
+  explicitRestart = false,
+  clearPrefix = false,
+  projectId = '',
+  root = workspace(),
+} = {}) {
   if (keepContext) {
     return withNamedLock('browser-draft', safeSessionKey(session), () => {
       const current = readDraft(session, { root });
@@ -286,6 +297,7 @@ export function clearDraft(session, { keepContext = false, projectId = '', root 
           steps: [...current.steps],
         }
         : current.login_draft;
+      const wipePrefix = Boolean(explicitRestart || clearPrefix);
       Object.assign(current, {
         project_id: current.project_id || projectId || '',
         start_url: nextStart,
@@ -302,9 +314,7 @@ export function clearDraft(session, { keepContext = false, projectId = '', root 
         login_draft: preservedLogin ?? null,
         blocker: null,
         start_url_explicit: false,
-        ...(current.path?.via_frame ? { path: null } : {}),
-        // The start page is reloaded: the sub-frames the last saved case opened are gone.
-        entry: null,
+        ...(wipePrefix ? { path: null, entry: null } : {}),
         updated_at: new Date().toISOString(),
       });
       saveDraft(session, current, root);
@@ -530,6 +540,39 @@ export function validateActionRef(sessionOrDraft, token, { currentUrl = '', root
 
 const LOGIN_HINT_RE = /账号|用户名|邮箱|手机|密码|口令|登录|登\s*录|验证码|username|account|user|email|phone|pass|pwd|login|sign[-\s]*in|captcha/i;
 const NAV_CLICK_ROLES = new Set(['link', 'tab', 'menuitem', 'treeitem']);
+const MODAL_DISMISS_SELECTOR_RE = /layui-layer(?:-btn\d*|-close\d*)?|el-dialog__close|el-message-box__btns|ant-modal-close|modal-(?:close|dismiss|ok)|dialog-(?:close|dismiss)|notice-close|popup-close/i;
+const MODAL_DISMISS_LABEL_RE = /^(?:确定|知道了|我知道了|关闭|好的|明白了|跳过|稍后再说|暂不处理|不再提示|×|✕|x|ok|got it|close|dismiss|skip)$/i;
+
+export function isModalDismissalStep(op, args = [], found = null, current = null) {
+  const normalizedOp = String(op || '').trim().toLowerCase();
+  if (normalizedOp === 'press') {
+    const key = String(args.length >= 3 ? args[2] : (args[1] || '')).trim();
+    return /^escape|esc$/i.test(key);
+  }
+  if (normalizedOp !== 'click') return false;
+  const rawTgt = String(args[1] || '').trim();
+  const refEntry = REF_TOKEN_RE.test(rawTgt) ? current?.refs?.[rawTgt.replace(/^@/, '')] : null;
+  const locatorHay = [
+    rawTgt,
+    String(found?.selector || ''),
+    ...(Array.isArray(found?.locators) ? found.locators.map((l) => `${l?.value || ''} ${l?.name || ''}`) : []),
+  ].join(' ');
+  if (MODAL_DISMISS_SELECTOR_RE.test(locatorHay)) return true;
+
+  const explicitText = /^text=(.+)$/i.exec(rawTgt)?.[1]
+    ?? /^(?:button|link)=(.+)$/i.exec(rawTgt)?.[1]
+    ?? /^role=(?:button|link):(.+)$/i.exec(rawTgt)?.[1]
+    ?? '';
+  const candidateLabel = String(found?.name || found?.text || refEntry?.name || explicitText || '').trim();
+  if (candidateLabel && MODAL_DISMISS_LABEL_RE.test(candidateLabel)) {
+    const role = String(found?.role || refEntry?.role || '').trim().toLowerCase();
+    const looksLikeDialogButton = !role
+      || ['button', 'link', 'generic', 'dialog', 'alertdialog', 'img'].includes(role)
+      || Boolean(found?.in_dialog || refEntry?.in_dialog);
+    if (looksLikeDialogButton) return true;
+  }
+  return false;
+}
 
 function hasSavedOrStagedLogin(projectId, root) {
   if (!projectId) return false;
@@ -659,6 +702,9 @@ export function assertFormalBrowserWriteAllowed(sessionOrArgs, opOrOpts, maybeAr
   }
   if (op === 'dialog' && String(args[1] || '').trim().toLowerCase() === 'dismiss') {
     return { allowed: true, mode: EXECUTION_MODES.EXPLORE };
+  }
+  if (requested !== EXECUTION_MODES.EXECUTE && isModalDismissalStep(op, args, opts.found ?? null, current)) {
+    return { allowed: true, mode: EXECUTION_MODES.EXPLORE, modal_dismiss: true };
   }
   if (requested !== EXECUTION_MODES.EXECUTE && isPureNavigationStep(op, args, opts.found ?? null, current)) {
     return { allowed: true, mode: EXECUTION_MODES.EXPLORE };
@@ -1021,15 +1067,25 @@ export function recordRawStep(session, args, {
         } else {
           current.steps.push({ action: 'goto', url });
         }
+        const prevUrl = current.last_url || current.start_url || '';
+        const sameOriginSwitch = Boolean(prevUrl && sameOriginOrHttpsUpgrade(url, prevUrl));
+        const sameRoute = Boolean(prevUrl && routeKey(url) === routeKey(prevUrl));
         current.last_url = url;
         current.refs = {};
         current.exposed_refs = {};
         current.context = [];
         current.active_frames = [];
-        // The recorded path only leads to its own page (and reloading resets sub-iframe tabs).
-        if (current.path && (current.path.via_frame || routeKey(url) !== current.path.route)) current.path = null;
-        // A freshly loaded page has none of the sub-frames the last saved case opened.
-        current.entry = null;
+        // Preserve reusable route/frame prefixes across same-origin --plan switches;
+        // only clear path/entry when leaving the origin or explicitly restarting.
+        const preserveForPlan = Boolean(meta.designId || meta.design_id || meta.planSwitch || meta.preservePrefix) && sameOriginSwitch;
+        if (!preserveForPlan) {
+          if (current.path && (!sameOriginSwitch || (!sameRoute && routeKey(url) !== current.path.route))) {
+            current.path = null;
+          }
+          if (current.entry && (!sameOriginSwitch || (current.entry.route && routeKey(url) !== current.entry.route))) {
+            current.entry = null;
+          }
+        }
         changed = true;
       }
     } else if (op === 'reload') {
@@ -1256,11 +1312,99 @@ export function setEntry(session, entry, { root = workspace() } = {}) {
     if (!existsSync(file)) return;
     const current = readDraft(session, { root });
     const next = isRecord(entry) && typeof entry.route === 'string' && entry.route && Array.isArray(entry.actions) && entry.actions.length
-      ? { route: entry.route, actions: entry.actions.filter(isRecord) }
+      ? {
+        route: entry.route,
+        actions: entry.actions.filter(isRecord),
+        ...(typeof entry.frame_selector === 'string' && entry.frame_selector ? { frame_selector: entry.frame_selector } : {}),
+        ...(typeof entry.start_url === 'string' && entry.start_url ? { start_url: entry.start_url } : {}),
+      }
       : null;
     if (!next && !current.entry) return;
     current.entry = next;
     saveDraft(session, current, root);
+  }, root);
+}
+
+// Query the active reusable route/frame prefix on a draft (for server/app.mjs and plan switches).
+export function getActiveRoutePrefix(session, { route = '', url = '', root = workspace() } = {}) {
+  if (!session) return null;
+  const current = readDraft(session, { root });
+  const wantedRoute = String(route || (url ? routeKey(url) : '') || '').trim();
+  const pathMatch = current.path && (!wantedRoute || !current.path.route || current.path.route === wantedRoute)
+    ? structuredClone(current.path)
+    : null;
+  const entryMatch = current.entry && Array.isArray(current.entry.actions) && current.entry.actions.length
+    && (!wantedRoute || !current.entry.route || current.entry.route === wantedRoute)
+    ? structuredClone(current.entry)
+    : null;
+  if (!pathMatch && !entryMatch) return null;
+  const actions = entryMatch?.actions ?? [];
+  const frameStep = actions.find((s) => s?.action === 'frame_enter');
+  return {
+    route: entryMatch?.route || pathMatch?.route || wantedRoute || routeKey(current.last_url || current.start_url || ''),
+    start_url: entryMatch?.start_url || current.start_url || current.last_url || '',
+    path: pathMatch,
+    entry: entryMatch,
+    actions,
+    frame_selector: entryMatch?.frame_selector || frameStep?.locators?.[0]?.value || '',
+  };
+}
+
+// Inherit a reusable route/frame prefix into a session draft without wiping across same-origin --plan switches.
+export function inheritRoutePrefix(session, {
+  fromSession = '', route = '', url = '', path = null, entry = null, root = workspace(),
+} = {}) {
+  if (!session) return null;
+  const sourcePrefix = fromSession ? getActiveRoutePrefix(fromSession, { route, url, root }) : null;
+  const nextPath = isRecord(path) && path.case_id ? structuredClone(path) : (sourcePrefix?.path ?? null);
+  const nextEntry = isRecord(entry) && typeof entry.route === 'string' && Array.isArray(entry.actions) && entry.actions.length
+    ? structuredClone(entry)
+    : (sourcePrefix?.entry ?? null);
+  if (!nextPath && !nextEntry) return null;
+  return withNamedLock('browser-draft', safeSessionKey(session), () => {
+    const current = readDraft(session, { root });
+    if (nextPath) current.path = nextPath;
+    if (nextEntry) current.entry = nextEntry;
+    current.updated_at = new Date().toISOString();
+    saveDraft(session, current, root);
+    return getActiveRoutePrefix(session, { route, url, root });
+  }, root);
+}
+
+// Switch a draft to a new --plan binding while preserving same-origin reusable route/frame prefixes.
+export function switchPlanPreservingPrefix(session, {
+  designId = '', design_id = '', scenarioId = '', scenario_id = '',
+  designHash = '', design_hash = '', projectId = '', url = '', root = workspace(),
+} = {}) {
+  if (!session) return null;
+  return withNamedLock('browser-draft', safeSessionKey(session), () => {
+    const current = readDraft(session, { root });
+    const prevUrl = current.last_url || current.start_url || '';
+    const nextUrl = String(url || prevUrl || '').trim();
+    const sameOrigin = !prevUrl || !nextUrl || sameOriginOrHttpsUpgrade(nextUrl, prevUrl);
+    Object.assign(current, {
+      project_id: projectId || current.project_id || '',
+      start_url: nextUrl,
+      last_url: nextUrl || current.last_url || '',
+      start_url_inherited: Boolean(nextUrl),
+      mode: EXECUTION_MODES.EXECUTE,
+      design_id: String(designId || design_id || '').trim(),
+      scenario_id: String(scenarioId || scenario_id || '').trim(),
+      design_hash: String(designHash || design_hash || '').trim(),
+      steps: [],
+      actions: [],
+      turn: null,
+      context: [],
+      active_frames: [],
+      step_count: 0,
+      write_ops: 0,
+      blocker: null,
+      start_url_explicit: false,
+      ...(!sameOrigin ? { path: null, entry: null } : {}),
+      updated_at: new Date().toISOString(),
+    });
+    saveDraft(session, current, root);
+    return current;
   }, root);
 }
 

@@ -775,10 +775,26 @@ function emptyAccountSummary(mode) {
   };
 }
 
-function sameUrl(left, right) {
+export function sameUrl(left, right) {
   const a = String(left || '').trim().replace(/\/+$/, '');
   const b = String(right || '').trim().replace(/\/+$/, '');
-  return Boolean(a && b && a === b);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  try {
+    const uA = new URL(a);
+    const uB = new URL(b);
+    const schemeUpgrade = !uA.port && !uB.port && (
+      (uA.protocol === 'http:' && uB.protocol === 'https:')
+      || (uA.protocol === 'https:' && uB.protocol === 'http:')
+    );
+    return schemeUpgrade
+      && uA.hostname === uB.hostname
+      && uA.pathname.replace(/\/+$/, '') === uB.pathname.replace(/\/+$/, '')
+      && uA.search === uB.search
+      && uA.hash === uB.hash;
+  } catch {
+    return false;
+  }
 }
 
 function normalizePathname(url) {
@@ -791,13 +807,17 @@ function normalizePathname(url) {
   }
 }
 
-function isRedirectedToLoginUrl(currentUrl, loginCase, targetCase) {
+const COMMON_LOGIN_PATH_RE = /(?:^|\/)(?:login|signin|sign-in|account\/login|auth\/login)(?:\.html?|\.php|\.aspx?)?$/i;
+
+export function isRedirectedToLoginUrl(currentUrl, loginCase, targetCase) {
   const loginStart = loginCase?.extensions?.automation?.start_url;
   const loginPath = normalizePathname(loginStart);
   const currentPath = normalizePathname(currentUrl);
   const targetPath = normalizePathname(targetCase?.extensions?.automation?.start_url);
-  if (!loginPath || !currentPath) return false;
-  return currentPath === loginPath && targetPath !== loginPath;
+  if (!currentPath) return false;
+  if (loginPath && currentPath === loginPath && targetPath !== loginPath) return true;
+  if (COMMON_LOGIN_PATH_RE.test(currentPath) && !COMMON_LOGIN_PATH_RE.test(targetPath)) return true;
+  return false;
 }
 
 function attachUiWriteAndAuthMonitor(page, loginCase) {
@@ -1203,9 +1223,18 @@ export class Session {
   }
 
   async _hasVisibleLoginInput(loginCase) {
+    if (!this.driver) return false;
+    try {
+      const pwdLoc = { by: 'css', value: 'input[type="password"]' };
+      if ((await this.driver.count(pwdLoc)) > 0 && await this.driver.read(pwdLoc, 'visible')) {
+        return true;
+      }
+    } catch {
+      // Fall through to login case fill locators.
+    }
     const actions = loginCase?.extensions?.automation?.actions ?? [];
     const fillStep = actions.find((s) => ['fill', 'type'].includes(s?.action) && ir.locators(s).length > 0);
-    if (!fillStep || !this.driver) return false;
+    if (!fillStep) return false;
     try {
       for (const rawLoc of ir.locators(fillStep)) {
         const resolved = ui._require_resolved(ir.expand(rawLoc));
@@ -1244,6 +1273,7 @@ export class Session {
           ...(entry ? { entry } : {}),
           ...(keepPage ? { keepPage: true } : {}),
           ...(postEnterActions?.length ? { postEnterActions } : {}),
+          projectId: this.run?.project_id || null,
         },
       );
     } finally {
@@ -1354,10 +1384,11 @@ export class Session {
   async _probeSavedUiLogin(driver, caseObj, state, probes, tail, scope) {
     const probeUrl = this._loginProbeUrl(caseObj.extensions.automation);
     await this._resetDriver(driver, state, caseObj.extensions.automation);
+    const probeTimeout = Math.min(Number(this.config?.timeout_seconds ?? 10) || 10, 10);
     const trial = await this.attempt(caseObj, 'login_probe', async () => {
       await driver.goto(this.absolute(probeUrl));
       const rows = [];
-      for (const step of probes) rows.push(await ui.check(driver, step, 3.0));
+      for (const step of probes) rows.push(await ui.check(driver, step, probeTimeout));
       const passed = rows.every((r) => r.passed);
       if (passed && tail.length) await this._dismissLoginTailModals(driver, tail);
       return {
@@ -1771,8 +1802,9 @@ export class Session {
       await this._resetDriver(this.driver, this.saved?.ui, automation);
       await this.driver.goto(this.absolute(probeUrl));
       const rows = [];
+      const probeTimeout = Math.min(Number(this.config?.timeout_seconds ?? 10) || 10, 10);
       for (const step of automation.assertions ?? []) {
-        rows.push(await ui.check(this.driver, step, 3.0));
+        rows.push(await ui.check(this.driver, step, probeTimeout));
       }
       return {
         status: rows.length && rows.every((r) => r.passed) ? 'Pass' : 'Fail',
@@ -2101,11 +2133,11 @@ export function archiveFailures(runId) {
 }
 
 function collectPlanSyncFolders(run) {
-  const folders = new Set([run.plan_path ? planFolder(run.plan_path) : paths.caseSkill()]);
+  const folders = new Set([resolve(run.plan_path ? planFolder(run.plan_path) : paths.caseSkill())]);
   if (run.family === 'replay') {
     try {
       const bindFn = candidatePublication.designBindings ?? candidatePublication.design_bindings;
-      for (const [, , folder] of bindFn(run)) folders.add(String(folder));
+      for (const [, , folder] of bindFn(run)) folders.add(resolve(String(folder)));
     } catch {
       // Ignore unmapped bindings.
     }
@@ -2186,14 +2218,25 @@ function applyLocatorHealsToCase(caseObj, heals) {
   };
 }
 
+export function shouldPromoteHealedLocator(run, row = null) {
+  if (!run?.id || !run?.project_id) return false;
+  // Never mutate active prerequisite cases in-place on disk during candidate verification
+  // or login-only runs; doing so breaks prerequisite content_hash checks in candidate publication.
+  if (run.trigger === 'candidate' || run.trigger === 'login') return false;
+  if (run.publication && run.publication.complete === false) return false;
+  if (row && (row.prerequisite === 1 || row.prerequisite === true)) return false;
+  return true;
+}
+
 function promoteHealedLocatorsForRun(run) {
-  if (!run?.id || !run?.project_id) return;
+  if (!shouldPromoteHealedLocator(run)) return;
   try {
     const passedRows = database.rows(
-      "SELECT case_id, detail FROM results WHERE run_id = ? AND status = 'Pass'",
+      "SELECT case_id, prerequisite, detail FROM results WHERE run_id = ? AND status = 'Pass'",
       [run.id],
     );
     for (const row of passedRows) {
+      if (!shouldPromoteHealedLocator(run, row)) continue;
       let detail = null;
       try {
         detail = typeof row.detail === 'string' ? JSON.parse(row.detail) : row.detail;
@@ -2217,10 +2260,11 @@ function promoteHealedLocatorsForRun(run) {
   }
 }
 
-export async function syncPlan(run, { planMod = null } = {}) {
+export async function syncPlan(run, { planMod = null, deferPlanSync = false } = {}) {
   if (run.family === 'load') return;
   await completeCandidateForSync(run);
   promoteHealedLocatorsForRun(run);
+  if (deferPlanSync || (run.trigger === 'candidate' && run.publication?.complete === false)) return;
   const plan = planMod ?? await import('./plan.mjs').catch(() => null);
   if (!plan || typeof plan.sync !== 'function') return;
   for (const folder of collectPlanSyncFolders(run)) {
@@ -2455,61 +2499,236 @@ function caseReplayConcurrency() {
   return Number.isInteger(raw) && raw >= 1 ? Math.min(raw, 12) : 3;
 }
 
-function isParallelizableUiCase(caseObj, prerequisite, session, dependedOnIds = null) {
+const PREFIX_SAFE_NAV_ACTIONS = new Set(['click', 'frame_enter', 'frame_exit', 'hover', 'wait_visible', 'wait_hidden']);
+
+export function isParallelizableUiCase(caseObj, prerequisite, session, dependedOnIds = null) {
   if (prerequisite || !caseObj || caseObj.kind !== 'ui') return false;
   if (dependedOnIds?.has(caseObj.id)) return false;
   if (caseObj.as_login || caseObj.extensions?.as_login || caseObj.extensions?.postconditions?.length || caseObj.extensions?.extract) return false;
-  if (projects.dependsOn(caseObj).length > 0) return false;
   if (session.mixed || session.run.engine !== 'playwright') return false;
   if (session.run.headed) return false;
-  if (!caseObj.extensions?.no_login && (session.auth?.ui_login_case || session.environment?.login_required)) return false;
+  const loginId = session.auth?.ui_case || session.auth?.ui_login_case || null;
+  if (loginId && caseObj.id === loginId) return false;
+  const deps = projects.dependsOn(caseObj);
+  const authOnlyDeps = deps.length === 0 || (Boolean(loginId) && deps.every((d) => d === loginId));
+  if (!authOnlyDeps) return false;
+  const needsAuth = !caseObj.extensions?.no_login && (
+    (Boolean(loginId) && deps.includes(loginId))
+    || Boolean(loginId)
+    || Boolean(session.environment?.login_required)
+  );
+  if (needsAuth) {
+    if (caseObj.risk !== 'read') return false;
+    if (caseObj.extensions?.auth?.mode === 'override' || caseObj.extensions?.account_id) return false;
+  }
   const auto = caseObj.extensions?.automation;
   if (!auto || (auto.actions ?? []).some((s) => s?.action === 'captcha')) return false;
   return true;
 }
 
-async function runIsolatedParallelUiCase(session, caseObj) {
-  const driver = await session.browser();
-  if (!driver || typeof driver.createContextWorker !== 'function') return session.runOne(caseObj);
-  const worker = driver.createContextWorker();
-  if (!worker) return session.runOne(caseObj);
+export function extractNavPrefix(caseObj, { authKey = 'anon', baseUrl = '' } = {}) {
+  const auto = caseObj?.extensions?.automation;
+  if (!auto || caseObj?.kind !== 'ui' || caseObj?.risk !== 'read' || auto.setup_cases?.length) {
+    return { groupKey: '', prefixHash: '', prefixLength: 0, startUrl: '', authKey };
+  }
+  const actions = Array.isArray(auto.actions) ? auto.actions : [];
+  const startUrl = String(auto.start_url || baseUrl || '').trim().replace(/\/+$/, '');
+  const declaredLen = Number(caseObj?.extensions?.nav_prefix?.prefix_length || 0);
+  let prefixLength = 0;
+  if (Number.isInteger(declaredLen) && declaredLen > 0 && declaredLen <= actions.length) {
+    const slice = actions.slice(0, declaredLen);
+    if (slice.every((s) => s && !Object.hasOwn(s, 'assertion') && PREFIX_SAFE_NAV_ACTIONS.has(s.action))) {
+      prefixLength = declaredLen;
+    }
+  }
+  if (prefixLength === 0) {
+    let idx = 0;
+    while (idx < actions.length) {
+      const step = actions[idx];
+      if (!step || Object.hasOwn(step, 'assertion') || !PREFIX_SAFE_NAV_ACTIONS.has(step.action)) break;
+      idx += 1;
+    }
+    const hasAssertions = Array.isArray(auto.assertions) && auto.assertions.length > 0;
+    if (idx > 0 && (idx < actions.length || hasAssertions)) {
+      prefixLength = idx;
+    }
+  }
+  if (prefixLength <= 0) {
+    return { groupKey: '', prefixHash: '', prefixLength: 0, startUrl, authKey };
+  }
+  const prefixSteps = actions.slice(0, prefixLength).map((s) => ({
+    action: s.action,
+    locators: s.locators ?? null,
+    context: s.context ?? null,
+    frame_url: s.frame_url ?? null,
+    to: s.to ?? null,
+  }));
+  const prefixHash = sha256(Buffer.from(stableJson({ authKey, startUrl, prefixSteps }), 'utf8')).slice(0, 16);
+  const groupKey = `${authKey}|${startUrl}|${prefixHash}`;
+  return { groupKey, prefixHash, prefixLength, startUrl, authKey };
+}
+
+export function groupParallelCasesByPrefix(parallelEntries, session) {
+  const loginId = session?.auth?.ui_case || session?.auth?.ui_login_case || null;
+  const baseUrl = session?.config?.base_url || '';
+  const groups = [];
+  const byKey = new Map();
+  for (const entry of parallelEntries) {
+    const [caseId] = entry;
+    const caseObj = session?.cases?.[caseId];
+    const needsAuth = Boolean(caseObj && !caseObj.extensions?.no_login && (loginId || session?.environment?.login_required));
+    const authKey = needsAuth ? `auth:${loginId || 'env'}` : 'anon';
+    const info = extractNavPrefix(caseObj, { authKey, baseUrl });
+    if (info.groupKey && info.prefixLength > 0) {
+      if (!byKey.has(info.groupKey)) {
+        const grp = { groupKey: info.groupKey, prefixLength: info.prefixLength, entries: [] };
+        byKey.set(info.groupKey, grp);
+        groups.push(grp);
+      }
+      byKey.get(info.groupKey).entries.push(entry);
+    } else {
+      groups.push({ groupKey: '', prefixLength: 0, entries: [entry] });
+    }
+  }
+  return groups;
+}
+
+function parallelAuthStateForCase(session, caseObj) {
+  const loginId = session.auth?.ui_case || session.auth?.ui_login_case || null;
+  const login = loginId ? session.cases?.[loginId] : null;
+  const signedIn = Boolean(login) && needs(caseObj.id, login.id, session.cases);
+  const needsAuth = !caseObj.extensions?.no_login && (signedIn || Boolean(session.environment?.login_required));
+  const state = needsAuth ? (session.saved?.ui ?? null) : null;
+  let postEnterActions = null;
+  if (signedIn && login) {
+    const firstFlow = caseObj.extensions?.automation;
+    const firstStartUrl = firstFlow?.start_url ? session.absolute(ir.expand(firstFlow.start_url)) : (session.config.base_url || '');
+    const tail = postLoginTailActions(login);
+    const loginLanding = session.absolute(session._loginProbeUrl(login.extensions.automation, firstStartUrl));
+    if (tail.length && sameUrl(firstStartUrl, loginLanding) && !flowStartsWithAction(firstFlow, tail)) {
+      postEnterActions = tail;
+    }
+  }
+  return { state, signedIn, login, postEnterActions };
+}
+
+async function runIsolatedParallelUiCase(session, caseObj, {
+  worker: existingWorker = null,
+  keepPage = false,
+  skipPrefixCount = 0,
+} = {}) {
+  const ownsWorker = !existingWorker;
+  let worker = existingWorker;
+  if (!worker) {
+    const driver = await session.browser();
+    if (!driver || typeof driver.createContextWorker !== 'function') return session.runOne(caseObj);
+    worker = driver.createContextWorker();
+    if (!worker) return session.runOne(caseObj);
+  }
   const automation = caseObj.extensions?.automation ?? {};
+  const { state, postEnterActions } = parallelAuthStateForCase(session, caseObj);
   try {
-    await session._resetDriver(worker, null, automation);
-    return await session.attempt(caseObj, 'case', (attemptId) => ui.runCase(
+    if (!keepPage) {
+      await session._resetDriver(worker, state, automation);
+    }
+    const outcome = await session.attempt(caseObj, 'case', (attemptId) => ui.runCase(
       worker,
       caseObj,
       session.config,
       evidenceDir(session.run.id),
       session.shot(attemptId),
-      {},
+      {
+        keepPage,
+        skipPrefixCount: keepPage ? skipPrefixCount : 0,
+        ...(!keepPage && postEnterActions?.length ? { postEnterActions } : {}),
+        projectId: session.run?.project_id || null,
+      },
     ));
+    if (keepPage && outcome.status !== 'Pass') {
+      // Safety net: if a prefix-reused sibling fails, reset cleanly and retry once from cold start.
+      await session._resetDriver(worker, state, automation);
+      return await session.attempt(caseObj, 'case', (attemptId) => ui.runCase(
+        worker,
+        caseObj,
+        session.config,
+        evidenceDir(session.run.id),
+        session.shot(attemptId),
+        {
+          keepPage: false,
+          skipPrefixCount: 0,
+          ...(postEnterActions?.length ? { postEnterActions } : {}),
+          projectId: session.run?.project_id || null,
+        },
+      ));
+    }
+    return outcome;
   } catch (error) {
     const [, detail] = ui.classify(error, worker);
     return blocked(`并发上下文执行失败：${detail}`, 'environment');
   } finally {
-    await worker.close().catch(() => { /* ignore */ });
+    if (ownsWorker) await worker.close().catch(() => { /* ignore */ });
   }
 }
 
-async function executeParallelPlannedCase({ run, caseId, isChosen, session, outcomes, counts }) {
-  const caseObj = session.cases[caseId];
-  const startedAt = database.now();
-  const workerStartedAt = nextWorkerStartedAt();
-  const rawOutcome = await runIsolatedParallelUiCase(session, caseObj);
-  const outcome = await session.summarize(caseObj, rawOutcome);
-  outcomes.set(caseId, outcome);
-  record(run, caseObj, outcome, false, startedAt, {
-    caseContext: session.caseContexts.get(caseId) ?? null,
-    workerStartedAt,
-    manifest: session.frozenManifest ?? session.manifest,
-  });
-  logCaseOutcome(run, caseObj, outcome, false, workerStartedAt);
-  if (isChosen) {
-    const statusMap = { Pass: 'passed', Fail: 'failed' };
-    counts.done += 1;
-    counts[statusMap[outcome.status] ?? 'blocked'] += 1;
-    database.update('runs', run.id, counts);
+async function executeParallelGroup({ run, group, chosenSet, session, outcomes, counts, shouldStop }) {
+  const entries = group.entries;
+  if (!entries.length) return;
+  const driver = await session.browser();
+  const canUseWorker = Boolean(driver && typeof driver.createContextWorker === 'function');
+  const worker = canUseWorker ? driver.createContextWorker() : null;
+  let liveUrlAfterPrev = '';
+  let prevPassed = false;
+  try {
+    for (let idx = 0; idx < entries.length; idx += 1) {
+      if (shouldStop()) break;
+      const [caseId] = entries[idx];
+      const caseObj = session.cases[caseId];
+      const isChosen = chosenSet.has(caseId);
+      const startedAt = database.now();
+      const workerStartedAt = nextWorkerStartedAt();
+      const broken = projects.dependsOn(caseObj).find((dep) => outcomes.get(dep)?.status !== 'Pass');
+      let rawOutcome;
+      if (broken) {
+        rawOutcome = blocked(`前置用例 ${broken}「${session.cases[broken]?.title || broken}」未通过，本用例没有执行`, 'prerequisite_failed');
+        prevPassed = false;
+        liveUrlAfterPrev = '';
+      } else {
+        let canReusePrefix = false;
+        if (worker && idx > 0 && prevPassed && group.prefixLength > 0 && caseObj.risk === 'read') {
+          const curUrl = await Promise.resolve().then(() => worker.url?.()).catch(() => '');
+          if (curUrl && liveUrlAfterPrev && sameUrl(curUrl, liveUrlAfterPrev)) {
+            canReusePrefix = true;
+          }
+        }
+        rawOutcome = worker
+          ? await runIsolatedParallelUiCase(session, caseObj, {
+              worker,
+              keepPage: canReusePrefix,
+              skipPrefixCount: canReusePrefix ? group.prefixLength : 0,
+            })
+          : await session.runOne(caseObj);
+        prevPassed = rawOutcome.status === 'Pass';
+        liveUrlAfterPrev = prevPassed && worker
+          ? await Promise.resolve().then(() => worker.url?.()).catch(() => '')
+          : '';
+      }
+      const outcome = await session.summarize(caseObj, rawOutcome);
+      outcomes.set(caseId, outcome);
+      record(run, caseObj, outcome, false, startedAt, {
+        caseContext: session.caseContexts.get(caseId) ?? null,
+        workerStartedAt,
+        manifest: session.frozenManifest ?? session.manifest,
+      });
+      logCaseOutcome(run, caseObj, outcome, false, workerStartedAt);
+      if (isChosen) {
+        const statusMap = { Pass: 'passed', Fail: 'failed' };
+        counts.done += 1;
+        counts[statusMap[outcome.status] ?? 'blocked'] += 1;
+        database.update('runs', run.id, counts);
+      }
+    }
+  } finally {
+    if (worker) await worker.close().catch(() => { /* ignore */ });
   }
 }
 
@@ -2547,22 +2766,28 @@ async function runCases(run, chosen, session, counts, { taskStateMod = null } = 
 
   if (!interrupted && parallelPlan.length > 0) {
     const concurrency = caseReplayConcurrency();
-    if (parallelPlan.length === 1 || concurrency <= 1) {
+    // Standalone single-case runs ALWAYS execute full cold start via executeSinglePlannedCase.
+    if (parallelPlan.length === 1) {
       const [caseId, prerequisite] = parallelPlan[0];
       await executeSinglePlannedCase({
         run, caseId, prerequisite, isChosen: chosenSet.has(caseId), session, outcomes, pending, counts,
       });
     } else {
       await session.browser();
-      const limit = await loadConcurrencyLimiter(concurrency);
-      await Promise.all(parallelPlan.map(([caseId]) => limit(async () => {
+      const groups = groupParallelCasesByPrefix(parallelPlan, session);
+      const limit = await loadConcurrencyLimiter(Math.max(1, concurrency));
+      const checkStop = () => {
         const live = database.one('SELECT cancel FROM runs WHERE id = ?', [run.id]);
         if (!live || live.cancel) {
           interrupted = true;
-          return;
+          return true;
         }
-        await executeParallelPlannedCase({
-          run, caseId, isChosen: chosenSet.has(caseId), session, outcomes, counts,
+        return false;
+      };
+      await Promise.all(groups.map((group) => limit(async () => {
+        if (checkStop()) return;
+        await executeParallelGroup({
+          run, group, chosenSet, session, outcomes, counts, shouldStop: checkStop,
         });
       })));
     }
