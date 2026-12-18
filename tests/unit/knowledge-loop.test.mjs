@@ -17,6 +17,7 @@ describe('Closed-loop knowledge distillation, STAIR retrieval, runtime rules & r
   let workDir;
   let prevWorkspace;
   let server;
+  let app;
   let baseUrl;
   const stubProjectId = 'kb-stub-only';
   const mainProjectId = 'kb-closed-loop';
@@ -31,7 +32,7 @@ describe('Closed-loop knowledge distillation, STAIR retrieval, runtime rules & r
     projects.create('Closed Loop Project', 'https://admin.example.test', 'web', mainProjectId);
     projects.create('Single Entry Project', 'https://tiny.example.test', 'web', oneEntryProjectId);
 
-    const app = appMod.createApp({ root: workDir });
+    app = appMod.createApp({ root: workDir });
     server = createServer((req, res) => {
       paths.withWorkspace(workDir, () => app.handle(req, res));
     });
@@ -44,6 +45,8 @@ describe('Closed-loop knowledge distillation, STAIR retrieval, runtime rules & r
       server.closeAllConnections?.();
       await new Promise((done) => server.close(() => done()));
     }
+    // Close the metrics projection cache's recursive fs watcher so the test process can exit cleanly.
+    app?.state?.clearRuntimeCaches?.();
     if (prevWorkspace === undefined) delete process.env.AUTOSKILL_WORKSPACE;
     else process.env.AUTOSKILL_WORKSPACE = prevWorkspace;
     rmSync(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
