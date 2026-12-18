@@ -1,6 +1,6 @@
 // Publish small, source-labelled snapshots; reading a context never claims workflow work.
 import { randomUUID } from 'node:crypto';
-import { boundJson, contextBudget } from './context-budget.mjs';
+import { boundJson, contextBudget, truncateText } from './context-budget.mjs';
 import {
   compactionCheckpoint,
   formatCompactionRecovery,
@@ -114,6 +114,9 @@ export function contextText(
       'status',
     ]),
     ...(lifecycle ? { lifecycle } : {}),
+    ...(!lifecycle?.site_quirks && typeof context.site_quirks === 'string' && context.site_quirks.trim()
+      ? { site_quirks: truncateText(context.site_quirks.replace(/\s+/g, ' ').trim(), 299) }
+      : {}),
     ...(resume && context.cli_context ? { cli_context: context.cli_context } : {}),
   };
   const resumeHint = resume
@@ -160,6 +163,7 @@ function materialState(context, lifecycle = null) {
     lifecycle?.write_receipts_total ?? null,
     lifecycle?.coverage_summary ?? null,
     lifecycle?.next_pending_feature ?? null,
+    lifecycle?.site_quirks ?? context.site_quirks ?? null,
   ];
 }
 
