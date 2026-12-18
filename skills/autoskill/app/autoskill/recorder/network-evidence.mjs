@@ -293,4 +293,3 @@ export function get(projectId, captureId, head = null) {
   return domain.readDocument(projectId, `recordings/${captureId}/capture.json`, head);
 }
 
-export const compiler_source = compilerSource;

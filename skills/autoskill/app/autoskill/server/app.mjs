@@ -126,7 +126,7 @@ const RAW_ALLOWED_COMMANDS = new Set([
   'fill', 'type', 'select', 'check', 'uncheck', 'press',
   'upload', 'drag', 'wait', 'assert', 'dialog', 'captcha',
   'auth-transfer', 'tab', 'scroll', 'scrollintoview', 'mouse',
-  'get', 'is', 'set', 'screenshot', 'diag', 'eval', 'draft',
+  'get', 'is', 'set', 'screenshot', 'eval', 'draft',
   'shadow', 'frame', 'context', 'restart', 'auto', 'steps', 'run-cases', 'close',
 ]);
 const RAW_DENIED_FLAGS = new Set([
@@ -673,7 +673,7 @@ function writeBrowserMode(browserSession, pid, headed, insecureTls, viewport1080
   }
 }
 
-const RAW_LAUNCH_COMMANDS = new Set(['open', 'navigate', 'goto', 'close', 'tab', 'connect']);
+const RAW_LAUNCH_COMMANDS = new Set(['open', 'navigate', 'goto', 'tab']);
 const rawBrowserQueues = new Map();
 
 async function withRawBrowserQueue(browserSession, work) {

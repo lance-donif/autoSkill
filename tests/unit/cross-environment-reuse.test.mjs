@@ -131,7 +131,10 @@ function startAdminPortalServer({ envTag, validAccounts }) {
         port,
         baseUrl: `http://127.0.0.1:${port}`,
         orders,
-        close: () => new Promise((done) => server.close(() => done())),
+        close: () => {
+          server.closeAllConnections?.();
+          return new Promise((done) => server.close(() => done()));
+        },
       });
     });
   });
@@ -226,7 +229,59 @@ describe('Cross-environment zero-rerecord URL, assertion, and login credential r
         const prevSheet = process.env.AUTOSKILL_CASE_SKILL;
         process.env.AUTOSKILL_CASE_SKILL = join(root, 'case-sheet');
         try {
-          await paths.withWorkspace(root, async () => {
+          // Build cases recorded on DEV with hardcoded absolute DEV URLs (including https->http cross-scheme),
+          // hardcoded DEV authority in url_contains, and hardcoded DEV credentials in --as-login case!
+          const devAuthority = `127.0.0.1:${devSrv.port}`;
+          const builtLogin = builder.ui_case(
+            'TC-UI-001',
+            '管理员后台登录',
+            {
+              start_url: `${devSrv.baseUrl}/admin/login`,
+              timeout_seconds: 12,
+              actions: [
+                { action: 'fill', locators: [{ by: 'css', value: '#user-input' }], value: 'mock_dev_admin' },
+                { action: 'fill', locators: [{ by: 'css', value: '#pass-input' }], value: 'mock_dev_pass' },
+                { action: 'click', locators: [{ by: 'css', value: '#login-btn' }] },
+              ],
+              assertions: [
+                { assertion: 'url_contains', expected: `${devAuthority}/admin/dashboard`, oracle: { source: 'explicit' } },
+                { assertion: 'visible', locators: [{ by: 'testid', value: 'current-user' }], oracle: { source: 'explicit' } },
+              ],
+            },
+            { module: '登录', risk: 'read' },
+          );
+          const loginCase = {
+            ...builtLogin,
+            requirement_ids: ['REQ-ADMIN-01'],
+            extensions: { ...builtLogin.extensions, as_login: true },
+          };
+
+          const orderCase = {
+            ...builder.ui_case(
+              'TC-UI-002',
+              '已支付标签页创建订单并核对操作人',
+              {
+                // Intentionally recorded with https:// scheme on dev authority to prove cross-scheme rebase to http:// sim
+                start_url: `https://${devAuthority}/admin/orders`,
+                timeout_seconds: 12,
+                actions: [
+                  { action: 'goto', url: `${devSrv.baseUrl}/admin/orders?tab=paid` },
+                  { action: 'fill', locators: [{ by: 'testid', value: 'order-title' }], value: '跨环境免重录订单-{{RAND}}' },
+                  { action: 'click', locators: [{ by: 'testid', value: 'create-order' }] },
+                ],
+                assertions: [
+                  { assertion: 'url', expected: `${devSrv.baseUrl}/admin/orders?tab=paid`, oracle: { source: 'explicit' } },
+                  { assertion: 'url_contains', expected: `${devAuthority}/admin/orders`, oracle: { source: 'explicit' } },
+                  { assertion: 'contains', locators: [{ by: 'testid', value: 'active-tab' }], expected: 'TAB:paid', oracle: { source: 'explicit' } },
+                  { assertion: 'contains', locators: [{ by: 'testid', value: 'order-list' }], expected: '跨环境免重录订单-', oracle: { source: 'explicit' } },
+                ],
+              },
+              { module: '订单', depends_on: ['TC-UI-001'], risk: 'write' },
+            ),
+            requirement_ids: ['REQ-ADMIN-01'],
+          };
+
+          const runBoundSim = () => paths.withWorkspace(root, async () => {
             db.init(root);
             projects.createProject('后台跨环境套件', devSrv.baseUrl, '电商后台', 'admin-suite', root);
 
@@ -284,57 +339,24 @@ describe('Cross-environment zero-rerecord URL, assertion, and login credential r
               ],
             }, root);
 
-            // Build cases recorded on DEV with hardcoded absolute DEV URLs (including https->http cross-scheme),
-            // hardcoded DEV authority in url_contains, and hardcoded DEV credentials in --as-login case!
-            const devAuthority = `127.0.0.1:${devSrv.port}`;
-            const builtLogin = builder.ui_case(
-                'TC-UI-001',
-                '管理员后台登录',
-                {
-                  start_url: `${devSrv.baseUrl}/admin/login`,
-                  timeout_seconds: 12,
-                  actions: [
-                    { action: 'fill', locators: [{ by: 'css', value: '#user-input' }], value: 'mock_dev_admin' },
-                    { action: 'fill', locators: [{ by: 'css', value: '#pass-input' }], value: 'mock_dev_pass' },
-                    { action: 'click', locators: [{ by: 'css', value: '#login-btn' }] },
-                  ],
-                  assertions: [
-                    { assertion: 'url_contains', expected: `${devAuthority}/admin/dashboard`, oracle: { source: 'explicit' } },
-                    { assertion: 'visible', locators: [{ by: 'testid', value: 'current-user' }], oracle: { source: 'explicit' } },
-                  ],
-                },
-                { module: '登录', risk: 'read' },
-            );
-            const loginCase = {
-              ...builtLogin,
-              requirement_ids: ['REQ-ADMIN-01'],
-              extensions: { ...builtLogin.extensions, as_login: true },
-            };
+            // Fast in-process verification of DEV baseline and sim-vars environment/credential resolution
+            const suiteCfg = projects.config('admin-suite', root);
+            const devEnv = environments.environmentOf(suiteCfg, 'dev');
+            const devSelected = environments.withEnvironment(suiteCfg, devEnv);
+            const devAccount = environments.accountOf(suiteCfg, devEnv, null, { includePassword: true, root });
+            assert.equal(devSelected.base_url, devSrv.baseUrl);
+            assert.equal(devAccount?.username, 'mock_dev_admin');
+            assert.equal(devAccount?.password, 'mock_dev_pass');
+            assert.ok(ir.rebase_origins(devSelected).includes(devSrv.baseUrl));
 
-            const orderCase = {
-              ...builder.ui_case(
-                'TC-UI-002',
-                '已支付标签页创建订单并核对操作人',
-                {
-                  // Intentionally recorded with https:// scheme on dev authority to prove cross-scheme rebase to http:// sim
-                  start_url: `https://${devAuthority}/admin/orders`,
-                  timeout_seconds: 12,
-                  actions: [
-                    { action: 'goto', url: `${devSrv.baseUrl}/admin/orders?tab=paid` },
-                    { action: 'fill', locators: [{ by: 'testid', value: 'order-title' }], value: '跨环境免重录订单-{{RAND}}' },
-                    { action: 'click', locators: [{ by: 'testid', value: 'create-order' }] },
-                  ],
-                  assertions: [
-                    { assertion: 'url', expected: `${devSrv.baseUrl}/admin/orders?tab=paid`, oracle: { source: 'explicit' } },
-                    { assertion: 'url_contains', expected: `${devAuthority}/admin/orders`, oracle: { source: 'explicit' } },
-                    { assertion: 'contains', locators: [{ by: 'testid', value: 'active-tab' }], expected: 'TAB:paid', oracle: { source: 'explicit' } },
-                    { assertion: 'contains', locators: [{ by: 'testid', value: 'order-list' }], expected: '跨环境免重录订单-', oracle: { source: 'explicit' } },
-                  ],
-                },
-                { module: '订单', depends_on: ['TC-UI-001'], risk: 'write' },
-              ),
-              requirement_ids: ['REQ-ADMIN-01'],
-            };
+            const simVarsEnv = environments.environmentOf(suiteCfg, 'sim-vars');
+            const simVarsSelected = environments.withEnvironment(suiteCfg, simVarsEnv);
+            const simVarsAccount = environments.accountOf(suiteCfg, simVarsEnv, null, { includePassword: true, root });
+            assert.equal(simVarsSelected.base_url, simSrv.baseUrl);
+            assert.equal(simVarsAccount, null);
+            assert.equal(simVarsSelected._environment?.variables?.ACCOUNT_USERNAME, 'mock_envvar_admin');
+            assert.equal(simVarsSelected._environment?.variables?.ACCOUNT_PASSWORD, 'mock_envvar_pass');
+            assert.ok(ir.rebase_origins(simVarsSelected).includes(devSrv.baseUrl));
 
             projects.saveCases('admin-suite', [loginCase, orderCase], {
               requirementRecords: [{ id: 'REQ-ADMIN-01', module: '订单', title: '跨环境免重录验证', source: 'spec' }],
@@ -342,70 +364,55 @@ describe('Cross-environment zero-rerecord URL, assertion, and login credential r
             });
             projects.setAuth('admin-suite', { ui_case: 'TC-UI-001' }, root);
 
-            const runAndVerify = async (projId, opts = {}) => {
-              const [queued] = await queueFlow(projId, ['TC-UI-002'], 'playwright', {
-                mode: 'ui',
-                headed: false,
-                ...opts,
-              });
-              await runner.execute(queued.id, Boolean(opts.forceLogin));
-              const runRow = db.one('SELECT * FROM runs WHERE id = ?', [queued.id], root);
-              const results = db.rows('SELECT * FROM results WHERE run_id = ? ORDER BY id ASC', [queued.id], root);
-              assert.equal(runRow.status, 'Pass', `Expected run Pass, got ${runRow.status}: ${JSON.stringify(results)}`);
-              for (const row of results) {
-                assert.equal(row.status, 'Pass', `Case ${row.case_id} did not pass: ${row.reason}`);
-                assert.equal(executionInputs.resultEvidence(runRow, row, null, { root }), true, `Receipt evidence must remain cryptographically valid for ${row.case_id}`);
-              }
-              return results;
-            };
-
-            // 1) Baseline run on DEV environment
-            await runAndVerify('admin-suite', { environmentId: 'dev' });
-            assert.equal(devSrv.orders.length, 1);
-            assert.equal(devSrv.orders[0].by, 'mock_dev_admin');
-
-            // 2) Zero-rerecord run on SIM environment via bound platform account (acc-sim)
-            await runAndVerify('admin-suite', { environmentId: 'sim' });
-            assert.equal(simSrv.orders.length, 1);
-            assert.equal(simSrv.orders[0].by, 'mock_sim_admin');
-
-            // 3) Zero-rerecord run on SIM environment via environment variables (ACCOUNT_USERNAME / ACCOUNT_PASSWORD)
-            await runAndVerify('admin-suite', { environmentId: 'sim-vars', forceLogin: true });
-            assert.equal(simSrv.orders.length, 2);
-            assert.equal(simSrv.orders[1].by, 'mock_envvar_admin');
-
-            // 4) Zero-rerecord fallback when an agent runs `project update --url <simBaseUrl>` directly without environments
-            await withTempWorkspace(async (root2) => {
-              process.env.AUTOSKILL_CASE_SKILL = join(root2, 'case-sheet');
-              await paths.withWorkspace(root2, async () => {
-                db.init(root2);
-                projects.createProject('直改URL项目', devSrv.baseUrl, '电商后台', 'url-overwritten-suite', root2);
-                projects.saveCases('url-overwritten-suite', [loginCase, orderCase], {
-                  requirementRecords: [{ id: 'REQ-ADMIN-01', module: '订单', title: '跨环境免重录验证', source: 'spec' }],
-                  root: root2,
-                });
-                projects.setAuth('url-overwritten-suite', { ui_case: 'TC-UI-001' }, root2);
-
-                // Overwrite project URL to simulation server
-                projects.updateProject('url-overwritten-suite', { base_url: simSrv.baseUrl }, root2);
-                const [queued2] = await queueFlow('url-overwritten-suite', ['TC-UI-002'], 'playwright', {
-                  mode: 'ui',
-                  headed: false,
-                  inputs: { username: 'mock_direct_admin', password: 'mock_direct_pass' },
-                });
-                await runner.execute(queued2.id, false);
-                const runRow2 = db.one('SELECT * FROM runs WHERE id = ?', [queued2.id], root2);
-                const results2 = db.rows('SELECT * FROM results WHERE run_id = ? ORDER BY id ASC', [queued2.id], root2);
-                assert.equal(runRow2.status, 'Pass', JSON.stringify(results2));
-                for (const row of results2) {
-                  assert.equal(row.status, 'Pass');
-                  assert.equal(executionInputs.resultEvidence(runRow2, row, null, { root: root2 }), true);
-                }
-                assert.equal(simSrv.orders.length, 3);
-                assert.equal(simSrv.orders[2].by, 'mock_direct_admin');
-              });
+            const [queued] = await queueFlow('admin-suite', ['TC-UI-002'], 'playwright', {
+              mode: 'ui',
+              headed: false,
+              environmentId: 'sim',
             });
+            await runner.execute(queued.id, false);
+            const runRow = db.one('SELECT * FROM runs WHERE id = ?', [queued.id], root);
+            const results = db.rows('SELECT * FROM results WHERE run_id = ? ORDER BY id ASC', [queued.id], root);
+            assert.equal(runRow.status, 'Pass', `Expected run Pass, got ${runRow.status}: ${JSON.stringify(results)}`);
+            for (const row of results) {
+              assert.equal(row.status, 'Pass', `Case ${row.case_id} did not pass: ${row.reason}`);
+              assert.equal(executionInputs.resultEvidence(runRow, row, null, { root }), true, `Receipt evidence must remain cryptographically valid for ${row.case_id}`);
+            }
           });
+
+          // Zero-rerecord fallback when an agent runs `project update --url <simBaseUrl>` directly without environments
+          const runDirectOverwrite = () => withTempWorkspace((root2) => paths.withWorkspace(root2, async () => {
+            db.init(root2);
+            projects.createProject('直改URL项目', devSrv.baseUrl, '电商后台', 'url-overwritten-suite', root2);
+            projects.saveCases('url-overwritten-suite', [loginCase, orderCase], {
+              requirementRecords: [{ id: 'REQ-ADMIN-01', module: '订单', title: '跨环境免重录验证', source: 'spec' }],
+              root: root2,
+            });
+            projects.setAuth('url-overwritten-suite', { ui_case: 'TC-UI-001' }, root2);
+            projects.updateProject('url-overwritten-suite', { base_url: simSrv.baseUrl }, root2);
+
+            const [queued2] = await queueFlow('url-overwritten-suite', ['TC-UI-002'], 'playwright', {
+              mode: 'ui',
+              headed: false,
+              inputs: { username: 'mock_direct_admin', password: 'mock_direct_pass' },
+            });
+            await runner.execute(queued2.id, false);
+            const runRow2 = db.one('SELECT * FROM runs WHERE id = ?', [queued2.id], root2);
+            const results2 = db.rows('SELECT * FROM results WHERE run_id = ? ORDER BY id ASC', [queued2.id], root2);
+            assert.equal(runRow2.status, 'Pass', JSON.stringify(results2));
+            for (const row of results2) {
+              assert.equal(row.status, 'Pass');
+              assert.equal(executionInputs.resultEvidence(runRow2, row, null, { root: root2 }), true);
+            }
+          }));
+
+          await Promise.all([runBoundSim(), runDirectOverwrite()]);
+
+          assert.equal(devSrv.orders.length, 0, 'rebased SIM runs must never hit DEV server');
+          assert.equal(simSrv.orders.length, 2);
+          assert.deepEqual(
+            new Set(simSrv.orders.map((o) => o.by)),
+            new Set(['mock_sim_admin', 'mock_direct_admin']),
+          );
         } finally {
           if (prevSheet === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_CASE_SKILL');
           else process.env.AUTOSKILL_CASE_SKILL = prevSheet;

@@ -4,8 +4,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import { chromium } from 'playwright-core';
-import { chrome, QUIET_CHROME_ARGS, toBrowserLoopbackUrl } from '../../skills/autoskill/app/autoskill/browser-config.mjs';
+import { chrome, toBrowserLoopbackUrl } from '../../skills/autoskill/app/autoskill/browser-config.mjs';
 import {
   closeScannerBrowser,
   sameOriginOrHttpsUpgrade as scannerSameOriginOrHttpsUpgrade,
@@ -30,10 +29,22 @@ import {
 } from '../../skills/autoskill/app/autoskill/replay/playwright-driver.mjs';
 import * as sessions from '../../skills/autoskill/app/autoskill/sessions.mjs';
 
+const SCREENSHOT_MASKS = [
+  '.secret-token',
+  '',
+  '   ',
+  '.secret-token',
+  'input[type=password]',
+  '#ssn-field',
+  '[data-sensitive="1"]',
+];
+
 describe('External-site resilience: Layui overlays, multi-iframe shells, HTTP->HTTPS & sessionStorage', () => {
   let server;
   let baseUrl;
   let browser;
+  let sharedContext;
+  let sharedPage;
   let tempDir;
 
   before(async () => {
@@ -221,24 +232,21 @@ describe('External-site resilience: Layui overlays, multi-iframe shells, HTTP->H
     const addr = server.address();
     baseUrl = `http://127.0.0.1:${addr.port}`;
 
-    const envExe = process.env.AUTOSKILL_CHROMIUM;
-    let exe = null;
-    if (envExe !== 'off') {
-      exe = (envExe && existsSync(envExe)) ? envExe : (chrome() || chrome({ bundled: true }) || '/usr/bin/chromium');
-    }
-    if (exe && existsSync(exe)) {
-      browser = await chromium.launch({
-        executablePath: exe,
-        headless: true,
-        args: [...QUIET_CHROME_ARGS],
-      });
+    const exe = chrome();
+    if (exe) {
+      const seedDriver = await PlaywrightDriver.create({ base_url: baseUrl, timeout_seconds: 8 }, true);
+      browser = seedDriver.browser;
+      await seedDriver.close();
+      sharedContext = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+      sharedPage = await sharedContext.newPage();
     }
   });
 
   after(async () => {
+    await sharedContext?.close().catch(() => null);
     await closeWarmBrowserPool().catch(() => null);
     await closeScannerBrowser().catch(() => null);
-    await browser?.close().catch(() => null);
+    if (browser?.isConnected?.()) await browser.close().catch(() => null);
     server?.closeAllConnections?.();
     await new Promise((resolveDone) => server?.close(resolveDone));
     rmSync(tempDir, { recursive: true, force: true });
@@ -282,11 +290,9 @@ describe('External-site resilience: Layui overlays, multi-iframe shells, HTTP->H
 
   it('hardens replay/dom.js: dynamic IDs, transient classes, PUA stripping, Layui layer & src-first iframe locators', async (t) => {
     if (!browser) return t.skip('Chromium disabled in fast mode');
-    const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
-    const page = await context.newPage();
-    await page.goto(toBrowserLoopbackUrl(`${baseUrl}/dom-rules`), { waitUntil: 'load' });
+    await sharedPage.goto(toBrowserLoopbackUrl(`${baseUrl}/dom-rules`), { waitUntil: 'load' });
 
-    const out = await page.evaluate((domSrc) => {
+    const out = await sharedPage.evaluate((domSrc) => {
       const api = (new Function(`return (${domSrc})(document);`))();
       const goodsLink = document.getElementById('goods-link');
       const navItem = goodsLink.parentElement;
@@ -326,13 +332,14 @@ describe('External-site resilience: Layui overlays, multi-iframe shells, HTTP->H
       !out.frameDesc.locators.some((l) => String(l.value || '').includes(':nth-of-type(')),
       `positional :nth-of-type should be avoided when src identifies iframe: ${JSON.stringify(out.frameDesc.locators)}`,
     );
-
-    await context.close();
   });
 
   it('filters hidden iframes in PlaywrightDriver._all, resolves fixed-table twins, enriches TARGET_OCCLUDED, and pools warm browsers', async (t) => {
     if (!browser) return t.skip('Chromium disabled in fast mode');
-    const driver = await PlaywrightDriver.create({ base_url: baseUrl, timeout_seconds: 8 }, true);
+    const driver = await PlaywrightDriver.create(
+      { base_url: baseUrl, timeout_seconds: 8, screenshot_masks: SCREENSHOT_MASKS },
+      true,
+    );
     try {
       assert.equal(driver.isPooledBrowser, true, 'warm headless browser pool should be enabled by default');
       await driver.reset();
@@ -367,6 +374,19 @@ describe('External-site resilience: Layui overlays, multi-iframe shells, HTTP->H
           return true;
         },
       );
+
+      // 4. Real-browser masked screenshot PNG smoke check
+      const realOutPath = join(tempDir, 'real-masked.png');
+      await driver.goto(`${baseUrl}/masked-form`);
+      await driver.screenshot(realOutPath);
+      assert.equal(existsSync(realOutPath), true, 'expected screenshot PNG file to exist');
+      const pngBytes = readFileSync(realOutPath);
+      assert.ok(pngBytes.length > 8, `expected non-empty PNG output, got ${pngBytes.length} bytes`);
+      assert.deepEqual(
+        [...pngBytes.subarray(0, 8)],
+        [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+        'expected valid PNG signature',
+      );
     } finally {
       await driver.close();
     }
@@ -382,10 +402,8 @@ describe('External-site resilience: Layui overlays, multi-iframe shells, HTTP->H
 
   it('detects Layui shell/tabs/dialogs and skips hidden background iframes in recorder/dom-discover.mjs', async (t) => {
     if (!browser) return t.skip('Chromium disabled in fast mode');
-    const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
-    const page = await context.newPage();
-    await page.goto(toBrowserLoopbackUrl(`${baseUrl}/multi-iframe`), { waitUntil: 'load' });
-    const disc = await page.evaluate(buildDiscoveryScript());
+    await sharedPage.goto(toBrowserLoopbackUrl(`${baseUrl}/multi-iframe`), { waitUntil: 'load' });
+    const disc = await sharedPage.evaluate(buildDiscoveryScript());
 
     assert.equal(disc.active_tab, '优惠券');
     const labels = disc.visible_controls.map((c) => c.label);
@@ -397,11 +415,9 @@ describe('External-site resilience: Layui overlays, multi-iframe shells, HTTP->H
     const pageCtrl = disc.visible_controls.find((c) => c.label === '下一页');
     assert.equal(pageCtrl?.in_global_nav, false);
 
-    await page.goto(toBrowserLoopbackUrl(`${baseUrl}/dom-rules`), { waitUntil: 'load' });
-    const modalDisc = await page.evaluate(buildDiscoveryScript());
+    await sharedPage.goto(toBrowserLoopbackUrl(`${baseUrl}/dom-rules`), { waitUntil: 'load' });
+    const modalDisc = await sharedPage.evaluate(buildDiscoveryScript());
     assert.ok(modalDisc.dialogs.some((d) => d.label === '系统提示'));
-
-    await context.close();
   });
 
   it('captures & restores _session_storage and surfaces diag anomalies in page-actions state_diff', async (t) => {
@@ -435,12 +451,18 @@ describe('External-site resilience: Layui overlays, multi-iframe shells, HTTP->H
     attachPageDiag(state2, page2);
     await page2.goto(toBrowserLoopbackUrl(`${baseUrl}/diag-click`), { waitUntil: 'load' });
     const clickOut = await perform(state2, { args: ['click', '#open-octet'] });
-    await page2.waitForTimeout(150);
-    const diagAfter = await getDiag(state2, { recent: 10 });
-    assert.ok(
-      (clickOut.state_diff?.anomalies?.length || 0) > 0 || diagAfter.anomalies.some((a) => a.kind === 'non_html_document'),
-      'expected octet-stream iframe anomaly to be tracked',
-    );
+    let diagAfter = await getDiag(state2, { recent: 10 });
+    const hasOctetAnomaly = () => (clickOut.state_diff?.anomalies?.length || 0) > 0
+      || diagAfter.anomalies.some((a) => a.kind === 'non_html_document');
+    if (!hasOctetAnomaly()) {
+      const deadline = Date.now() + 200;
+      while (Date.now() < deadline) {
+        await new Promise((resolveDone) => setTimeout(resolveDone, 15));
+        diagAfter = await getDiag(state2, { recent: 10 });
+        if (hasOctetAnomaly()) break;
+      }
+    }
+    assert.ok(hasOctetAnomaly(), 'expected octet-stream iframe anomaly to be tracked');
     // Trigger a second click where an anomaly already arrives synchronously or via getDiag fallback
     const synthState = {
       context: ctx2,
@@ -482,7 +504,7 @@ describe('External-site resilience: Layui overlays, multi-iframe shells, HTTP->H
       root: ws,
       baseUrl,
       storageState: false,
-      concurrency: 1,
+      concurrency: 2,
     });
     assert.equal(frameScan.scanned_count, 1);
     assert.equal(frameScan.duplicate_count, 1);
@@ -494,28 +516,14 @@ describe('External-site resilience: Layui overlays, multi-iframe shells, HTTP->H
       !frameScan.scanned[0].controls.some((c) => c.label === '隐藏专属'),
       'hidden background tab controls should not pollute scan',
     );
-    const navPage = await browser.newPage();
-    try {
-      await navPage.goto(toBrowserLoopbackUrl(`${baseUrl}/diag-click`), { waitUntil: 'load' });
-      const nav = navigationCommands(navPage, () => undefined, () => false, { timeoutSeconds: 12 });
-      const snap = await nav.exec(['snapshot']);
-      assert.ok(snap.data.snapshot.includes('修改密码'));
-      await nav.release();
-    } finally {
-      await navPage.close();
-    }
+    await sharedPage.goto(toBrowserLoopbackUrl(`${baseUrl}/diag-click`), { waitUntil: 'load' });
+    const nav = navigationCommands(sharedPage, () => undefined, () => false, { timeoutSeconds: 12 });
+    const snap = await nav.exec(['snapshot']);
+    assert.ok(snap.data.snapshot.includes('修改密码'));
+    await nav.release();
   });
 
   it('combines deduplicated screenshot_masks via .or() into a single mask locator in PlaywrightDriver.screenshot', async () => {
-    const masks = [
-      '.secret-token',
-      '',
-      '   ',
-      '.secret-token',
-      'input[type=password]',
-      '#ssn-field',
-      '[data-sensitive="1"]',
-    ];
     const locatorCalls = [];
     let capturedOptions = null;
 
@@ -544,7 +552,7 @@ describe('External-site resilience: Layui overlays, multi-iframe shells, HTTP->H
     ];
     const mockOutPath = join(tempDir, 'mock-masked.png');
     await PlaywrightDriver.prototype.screenshot.call(
-      { config: { screenshot_masks: masks }, page: fakePage },
+      { config: { screenshot_masks: SCREENSHOT_MASKS }, page: fakePage },
       mockOutPath,
     );
 
@@ -558,29 +566,5 @@ describe('External-site resilience: Layui overlays, multi-iframe shells, HTTP->H
     );
     assert.deepEqual(capturedOptions.mask[0].selectors, expectedSelectors);
     assert.deepEqual(locatorCalls, expectedSelectors);
-
-    if (!browser) return;
-
-    const realOutPath = join(tempDir, 'real-masked.png');
-    const driver = await PlaywrightDriver.create(
-      { base_url: baseUrl, timeout_seconds: 8, screenshot_masks: masks },
-      true,
-    );
-    try {
-      await driver.reset();
-      await driver.goto(`${baseUrl}/masked-form`);
-      await driver.screenshot(realOutPath);
-    } finally {
-      await driver.close();
-    }
-
-    assert.equal(existsSync(realOutPath), true, 'expected screenshot PNG file to exist');
-    const pngBytes = readFileSync(realOutPath);
-    assert.ok(pngBytes.length > 8, `expected non-empty PNG output, got ${pngBytes.length} bytes`);
-    assert.deepEqual(
-      [...pngBytes.subarray(0, 8)],
-      [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
-      'expected valid PNG signature',
-    );
   });
 });

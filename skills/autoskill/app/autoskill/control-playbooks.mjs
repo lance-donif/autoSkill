@@ -556,16 +556,6 @@ export function synthesizePlaybooks(discovery = {}, options = {}) {
   });
 }
 
-export function synthesizeDeterministicDesign(discovery = {}, options = {}) {
-  const safe = isRecord(discovery) ? discovery : {};
-  const playbooks = synthesizePlaybooks(safe, options);
-  const deterministic = generateDeterministicScenarios(safe, options);
-  return {
-    playbooks,
-    ...deterministic,
-  };
-}
-
 function extractValidOutOfScope(rawList) {
   if (!Array.isArray(rawList)) return [];
   const entries = [];

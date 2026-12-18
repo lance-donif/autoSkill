@@ -1825,7 +1825,3 @@ export async function runCase(driver, caseObj, config, evidenceDir, screenshotNa
   };
 }
 
-export const check_cancel = checkCancel;
-export const choose_locator = chooseLocator;
-export const run_setup = runSetup;
-export const run_case = runCase;

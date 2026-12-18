@@ -231,9 +231,3 @@ export function exportShare(projectId, targetPath, { syncOnly = false, root = wo
   return packFull(targetPath, [projectId], { syncOnly, root });
 }
 
-export const file_for = fileFor;
-export const write_knowledge = writeKnowledge;
-export const upload_knowledge = uploadKnowledge;
-export const export_file = exportFile;
-export const export_project = exportProject;
-export const export_share = exportShare;

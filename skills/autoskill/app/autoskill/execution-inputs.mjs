@@ -1241,11 +1241,3 @@ export function resultCurrent(projectId, caseObj, result, { current = null, root
 }
 
 export const content_hash = contentHash;
-export const write_json = writeJson;
-export const cached_file_stamp = cachedFileStamp;
-export const stamp_scope = stampScope;
-export const find_missing_variables = findMissingVariables;
-export const engine_identity = engineIdentity;
-export const result_evidence = resultEvidence;
-export const result_scope_current = resultScopeCurrent;
-export const result_current = resultCurrent;

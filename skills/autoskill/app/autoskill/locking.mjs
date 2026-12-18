@@ -95,7 +95,3 @@ export function withProjectLock(projectId, callback, root = workspace()) {
   return withNamedLock('project', projectId, callback, root);
 }
 
-export const file_lock = withFileLock;
-export const named_lock = withNamedLock;
-export const session_lock = withSessionLock;
-export const project_lock = withProjectLock;

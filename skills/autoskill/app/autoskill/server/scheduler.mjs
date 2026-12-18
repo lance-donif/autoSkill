@@ -20,11 +20,11 @@ import * as taskState from '../task-state.mjs';
 import * as workspaceSettings from '../workspace-settings.mjs';
 
 export {
-  ackDelivery, ack_delivery,
-  claimDelivery, claim_delivery,
-  pendingDeliveries, pending_deliveries,
-  releaseDelivery, release_delivery,
-  resolveDelivery, resolve_delivery,
+  ackDelivery,
+  claimDelivery,
+  pendingDeliveries,
+  releaseDelivery,
+  resolveDelivery,
 } from './deliveries.mjs';
 
 const DAY_NAMES = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
@@ -611,7 +611,3 @@ export async function tick(now = null) {
 }
 
 export { deleteTask as delete };
-export const next_due = nextDue;
-export const list_all = listAll;
-export const set_enabled = setEnabled;
-export const run_now = runNow;

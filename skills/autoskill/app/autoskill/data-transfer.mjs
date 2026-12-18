@@ -490,9 +490,3 @@ export function archive(root, destination, manifest) {
 }
 
 export { BadZipError };
-export const write_json = writeJson;
-export const read_json = readJson;
-export const sqlite_files = sqliteFiles;
-export const relative_name = relativeName;
-export const publish_directory = publishDirectory;
-export const sync_tree = syncTree;

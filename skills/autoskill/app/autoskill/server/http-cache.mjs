@@ -10,5 +10,3 @@ export function etagMatches(header, tag) {
       return clean === '*' || clean === tag;
     });
 }
-
-export const etag_matches = etagMatches;

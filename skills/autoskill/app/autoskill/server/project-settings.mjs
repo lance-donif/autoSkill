@@ -199,5 +199,3 @@ export function register(app) {
     return platformAccounts.upsertPlatform(request.path_params.platform_id, body);
   });
 }
-
-export const session_summary_for_project = sessionSummaryForProject;

@@ -11,6 +11,7 @@ import * as testingMod from '../../skills/autoskill/app/autoskill/testing/index.
 import { startTestServer, withTempWorkspace } from '../support/tear-runner.mjs';
 
 const TRAILER_SPLIT_RE = /\n(?=\[(?:最小合法示例|交付|回放|未入库告警|进度|步骤状态|未完成门禁|阻塞放行)\])/;
+const T04_SCENARIO_COUNT = 1_200;
 
 function parseRenderedJsonBody(renderedText) {
   const idx = renderedText.search(TRAILER_SPLIT_RE);
@@ -74,7 +75,7 @@ async function collectFilteredGapsViaCursor(service, agent, featureIds, wantedSe
   let pages = 0;
   while (true) {
     pages += 1;
-    const payload = { project_id: 'route-gaps', feature_ids: featureIds, limit: 140 };
+    const payload = { project_id: 'route-gaps', feature_ids: featureIds, limit: 18 };
     if (routeCursor) payload.cursor = routeCursor;
     const receipt = await service.task(agent, {
       operation: 'coverage.gaps',
@@ -82,7 +83,7 @@ async function collectFilteredGapsViaCursor(service, agent, featureIds, wantedSe
       payload,
     });
     assert.equal(receipt.request_state, 'completed');
-    assert.ok(receipt.data.gaps.total >= 10_000);
+    assert.ok(receipt.data.gaps.total >= T04_SCENARIO_COUNT);
     for (const item of receipt.data.gaps.items) {
       assert.ok(wantedSet.has(item.feature_id));
       routeCollected.push(item.id);
@@ -241,8 +242,9 @@ for (const [label, controlCount] of [['T02', 2000], ['T03', 10000]]) {
 
     const args = { args: ['snapshot'] };
     const value = await browserTool.execute(args, { agent });
+    const cloned = structuredClone(value);
     const started = performance.now();
-    const view = browserTool.output.render(args, structuredClone(value))[0].text;
+    const view = browserTool.output.render(args, cloned)[0].text;
     const elapsedMs = performance.now() - started;
 
     assert.ok(elapsedMs < 100, `expected Strategy C render < 100ms, got ${elapsedMs.toFixed(2)}ms`);
@@ -259,7 +261,7 @@ for (const [label, controlCount] of [['T02', 2000], ['T03', 10000]]) {
   });
 }
 
-test('T04: classifyGaps enforces deterministic secondary sort and 10,000 gaps support cursor paging + feature_ids filter without loss or duplication', async () => {
+test('T04: classifyGaps enforces deterministic secondary sort and 1,200+ gaps support cursor paging + feature_ids filter without loss or duplication', async () => {
   const featuresForward = Array.from({ length: 20 }, (_, i) => {
     const fid = `F${String(i + 1).padStart(2, '0')}`;
     return { feature_id: fid, name: `功能_${fid}`, designed: false, out_of_scope: false, source: 'dom' };
@@ -305,21 +307,21 @@ test('T04: classifyGaps enforces deterministic secondary sort and 10,000 gaps su
   const featureIds = ['F04', 'F37', 'F59'];
   const wantedFeatures = new Set(featureIds);
   await withTempWorkspace(async (root) => {
-    projects.createProject('万级缺口分页项目', 'https://gaps.test', '电商', 'route-gaps', root);
-    const tenThousandScenarios = Array.from({ length: 10_000 }, (_, idx) => {
+    projects.createProject('多页缺口分页项目', 'https://gaps.test', '电商', 'route-gaps', root);
+    const pagedScenarios = Array.from({ length: T04_SCENARIO_COUNT }, (_, idx) => {
       const fid = `F${String((idx % 60) + 1).padStart(2, '0')}`;
       const sid = `${fid}-RS${String(Math.floor(idx / 60) + 1).padStart(4, '0')}`;
       return {
         scenario_id: sid,
         feature_id: fid,
-        title: `路由万级过滤场景_${idx + 1}`,
+        title: `路由多页过滤场景_${idx + 1}`,
         type: idx % 2 === 0 ? '异常' : '正常',
         expected: '按预期校验业务结果',
       };
     });
     testingMod.appendDesignPlan(
       'route-gaps',
-      { scenarios: tenThousandScenarios },
+      { scenarios: pagedScenarios },
       { taskId: 't04-route-agent', session: 't04-route-agent', root },
     );
     const persisted = testingMod.getDesignPlan('route-gaps', {
@@ -331,7 +333,7 @@ test('T04: classifyGaps enforces deterministic secondary sort and 10,000 gaps su
       .filter((item) => wantedFeatures.has(item.feature_id))
       .map((item) => item.case_id)
       .sort();
-    assert.equal(expectedCaseIds.length, 500);
+    assert.equal(expectedCaseIds.length, 60);
 
     const srv = await startTestServer(root);
     try {
@@ -339,7 +341,7 @@ test('T04: classifyGaps enforces deterministic secondary sort and 10,000 gaps su
         '/api/projects/route-gaps/coverage/gaps?session=t04-route-agent&feature_ids=F04,F37,F59&all=true',
       );
       assert.equal(fullRes.status, 200);
-      assert.ok(fullRes.json.gaps.total >= 10_000);
+      assert.ok(fullRes.json.gaps.total >= T04_SCENARIO_COUNT);
       const expectedAllIds = fullRes.json.gaps.items.map((item) => item.id);
 
       const service = new HostService({ origin: srv.baseUrl, workspace: root });

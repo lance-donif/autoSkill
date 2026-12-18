@@ -897,8 +897,6 @@ export function exportCases(projectId, caseIds, { organization = null, outFile =
   }, root);
 }
 
-export const latest_results = latestResults;
 export const write_task = writeTask;
-export const export_cases = exportCases;
 export const report_stage = reportStage;
 export const _text = cleanText;

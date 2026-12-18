@@ -439,8 +439,5 @@ export function queryRegressionHints(
   return hints.filter((entry) => matchesHintFilter(entry, filters));
 }
 
-export const relative_path = relativePath;
 export const file_path = filePath;
 export const file_id = fileId;
-export const build_toc = buildToc;
-export const read_section = readSection;

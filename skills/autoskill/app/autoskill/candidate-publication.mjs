@@ -821,15 +821,6 @@ function publishAuthInternal(task, published, root = workspace()) {
   task.published_auth = configured;
 }
 
-export function publishAuth(candidateId, publishedIds, root = workspace()) {
-  const task = read(candidateId, root);
-  withProjectLock(task.project_id, () => {
-    const fresh = read(candidateId, root);
-    publishAuthInternal(fresh, new Set(publishedIds), root);
-    executionInputs.writeJson(candidateFile(candidateId, root), fresh);
-  }, root);
-}
-
 export function noteCompletionFailure(runId) {
   const attempts = (completionBackoff.get(runId)?.[0] ?? 0) + 1;
   const delay = Math.min(60.0, 2 ** Math.min(attempts - 1, 6));
@@ -1876,7 +1867,6 @@ export function promoteRetestedCandidates(run, { root = workspace() } = {}) {
   }, root);
 }
 
-export const next_case_id = nextCaseId;
 export const complete_run = completeRun;
 export const pending_completions = pendingCompletions;
 export const design_bindings = designBindings;

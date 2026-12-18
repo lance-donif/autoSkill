@@ -909,11 +909,6 @@ export class HostService {
     return result;
   }
 
-  async reconcile(saved, signal) {
-    const outcome = await this.reconcileOutcome(saved, signal);
-    return outcome.data;
-  }
-
   async reconcileOutcome(saved, signal, agentId = 'main', scopeKey = null) {
     const cached = scopeKey ? this.browserContext.get(scopeKey) : null;
     const identity = applyCachedIdentity(saved.identity ?? {}, cached, agentId);

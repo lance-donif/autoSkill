@@ -125,9 +125,6 @@ export function _set_text_cell(sheet, row, column, value) {
   return cell;
 }
 
-export function _sheet_project(book) {
-  return book.has('信息') ? String(book.getSheet('信息').cell(1, 2).value ?? '').trim() : '';
-}
 
 export function splitReplayRef(value) {
   const text = String(value ?? '').trim();
@@ -396,49 +393,6 @@ function persistDesignFreeze(folder, projectId, designPayload, { designVersion =
   return record;
 }
 
-export function freezePlanDesign(projectId, { folder = null, designVersion = null, root = workspace() } = {}) {
-  const targetFolder = folder
-    ? resolve(String(folder))
-    : (resolveProjectPlanFolder(projectId, { root }) || _folder(root));
-  return useFolder(targetFolder, () => _sheet_lock(projectId, () => {
-    const [book, sheet, columns] = _open(root);
-    let rows;
-    try {
-      rows = _rows(sheet, columns).map(([, row]) => row);
-    } finally {
-      book.close();
-    }
-    let features = [];
-    const covFile = join(targetFolder, 'coverage.json');
-    if (isFile(covFile)) {
-      try {
-        const cov = JSON.parse(readFileSync(covFile, 'utf8'));
-        if (Array.isArray(cov?.features)) features = cov.features;
-      } catch { /* ignore unreadable coverage metadata */ }
-    }
-    const existingExec = planExecution._read({ root });
-    const freeze = persistDesignFreeze(
-      targetFolder,
-      projectId,
-      { project_id: projectId, features, cases: rows },
-      { designVersion, taskId: existingExec?.task_id ?? null, root },
-    );
-    if (existingExec && existingExec.project_id === projectId) {
-      const updatedExec = {
-        ...existingExec,
-        design_version: freeze.design_version,
-        design_hash: freeze.design_hash,
-      };
-      executionInputs.writeJson(planExecution._file(root), updatedExec);
-      planExecution._save(updatedExec, { root });
-    }
-    return {
-      project_id: projectId,
-      folder: targetFolder,
-      ...freeze,
-    };
-  }, root));
-}
 
 function sourceRowsFor(rows, root = workspace()) {
   const folder = _folder(root);
@@ -2383,14 +2337,3 @@ export function persistTaskDesignSnapshot(projectId, designPlan, { session = '',
   return record;
 }
 
-export function readTaskDesignSnapshot(projectId, { session = '', taskId = '', root = workspace() } = {}) {
-  const effectiveTask = String(taskId || session || sessionId() || 'default').trim() || 'default';
-  const file = taskDesignSnapshotFile(projectId, effectiveTask, root);
-  if (!isFile(file)) return null;
-  try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8'));
-    return isRecord(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}

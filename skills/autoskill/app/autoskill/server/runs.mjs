@@ -349,7 +349,3 @@ export function register(app) {
     return new FileResponse(file, { media_type: 'image/png' });
   });
 }
-
-export const run_view = runView;
-export const result_view = resultView;
-export const report_view = reportView;

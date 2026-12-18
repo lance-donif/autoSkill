@@ -42,7 +42,10 @@ function startDemoApp() {
     server.listen(0, '127.0.0.1', () => {
       resolve({
         baseUrl: `http://127.0.0.1:${server.address().port}`,
-        close: () => new Promise((done) => server.close(() => done())),
+        close: () => {
+          server.closeAllConnections?.();
+          return new Promise((done) => server.close(() => done()));
+        },
       });
     });
   });
@@ -150,7 +153,7 @@ test('Auto-knowledge closed loop: Chat 1 auto-distills routes/flows/bugs & AI up
 
     await harness.call('autoskill_browser', { args: ['open', `${site.baseUrl}/orders.html`, '--plan', 'TC-KB-2'] });
     await harness.call('autoskill_browser', { args: ['click', 'css=#broken-export'] });
-    await harness.call('autoskill_browser', { args: ['assert', 'contains', 'css=#status', '导出成功'] });
+    await harness.call('autoskill_browser', { args: ['assert', 'contains', 'css=#status', '导出成功', '--timeout', '0.5'] });
     parseJsonResult(await harness.call('autoskill_task', {
       operation: 'case.submit',
       request_id: 'kb-sub-2',

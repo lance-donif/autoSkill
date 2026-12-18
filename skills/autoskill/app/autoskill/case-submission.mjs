@@ -835,7 +835,6 @@ async function resolvePlanDocument(projectId, planCase, { loadedPlan = null, pla
   }
 }
 
-
 function makeDesignGateError(code, message) {
   const err = new Error(message);
   err.code = code;
@@ -2071,10 +2070,6 @@ export async function verifyPending(projectId, {
     ...(diagnostics.length ? { diagnostics } : {}),
     ...(timedOut ? { timed_out: true } : {}),
   };
-}
-
-export function submitBatch(projectId, payloads, options = {}) {
-  return submitKernel(projectId, payloads, { ...options, isBatch: true });
 }
 
 export function submit(projectId, payload, { planCase = null, updateCaseId = null, updateExpected = false, ...rest } = {}) {

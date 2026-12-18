@@ -244,5 +244,3 @@ export async function project(run, rows, manifest, { taskStateMod = null } = {})
   return projectSync(run, rows, manifest, { taskStateMod: taskState });
 }
 
-export const timed_send = timedSend;
-export const write_timeline = writeTimeline;

@@ -322,6 +322,5 @@ export function forRun(runId, { root = workspace(), rebuild = false } = {}) {
   return buildZip(runId, existing, { root });
 }
 
-export const build_zip = buildZip;
 export const has_error_pack = hasErrorPack;
 export const for_run = forRun;

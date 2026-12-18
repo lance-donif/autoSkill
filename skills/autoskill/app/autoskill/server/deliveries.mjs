@@ -132,9 +132,3 @@ export function resolveDelivery(deliveryId, { receipt = null, retry = false, rea
     return getRow(conn, deliveryId);
   }));
 }
-
-export const pending_deliveries = pendingDeliveries;
-export const claim_delivery = claimDelivery;
-export const ack_delivery = ackDelivery;
-export const release_delivery = releaseDelivery;
-export const resolve_delivery = resolveDelivery;

@@ -598,17 +598,4 @@ export function compareWorkbooks(existingPath, incomingPath) {
   };
 }
 
-export const safe_name = safeName;
-export const delivery_root = deliveryRoot;
-export const manifest_key = manifestKey;
-export const manifest_path = manifestPath;
-export const load_manifest = loadManifest;
-export const save_manifest = saveManifest;
 export const delivery_lock = deliveryLock;
-export const is_file_in_use = isFileInUse;
-export const file_in_use_message = fileInUseMessage;
-export const atomic_copy = atomicCopy;
-export const resolve_requirement = resolveRequirement;
-export const prepare_requirement_folder = prepareRequirementFolder;
-export const allocate_report_names = allocateReportNames;
-export const compare_workbooks = compareWorkbooks;

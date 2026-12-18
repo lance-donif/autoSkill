@@ -296,7 +296,3 @@ export function dropTypeahead(found) {
   return found.filter((item) => item.method !== 'GET' || !noisy.has(item.path) || JSON.stringify(item.params) === noisy.get(item.path));
 }
 
-export const merge_schemas = mergeSchemas;
-export const infer_schema = inferSchema;
-export const stable_fields = stableFields;
-export const drop_typeahead = dropTypeahead;

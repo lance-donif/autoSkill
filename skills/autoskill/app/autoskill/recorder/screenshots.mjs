@@ -298,5 +298,4 @@ export async function capture(session, argv, { element = null, scoped = false, p
 }
 
 export { arguments_ as arguments };
-export const output_path = outputPath;
 export const _inspect = inspect;

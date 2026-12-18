@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
-import { describe, it } from 'node:test';
+import { after, describe, it } from 'node:test';
 import { attachContext } from '../../plugin/host-context.mjs';
 import { toolDefinitions } from '../../plugin/host-tools.mjs';
 import { chrome, toBrowserLoopbackUrl } from '../../skills/autoskill/app/autoskill/browser-config.mjs';
@@ -12,7 +12,7 @@ import { queueFlow } from '../../skills/autoskill/app/autoskill/flow.mjs';
 import { upsertAccount } from '../../skills/autoskill/app/autoskill/platform-accounts.mjs';
 import * as projects from '../../skills/autoskill/app/autoskill/projects.mjs';
 import * as ui from '../../skills/autoskill/app/autoskill/replay/ui.mjs';
-import { PlaywrightDriver } from '../../skills/autoskill/app/autoskill/replay/playwright-driver.mjs';
+import { closeWarmBrowserPool, PlaywrightDriver } from '../../skills/autoskill/app/autoskill/replay/playwright-driver.mjs';
 import * as runner from '../../skills/autoskill/app/autoskill/runner.mjs';
 import {
   handleDesignAppend,
@@ -21,7 +21,7 @@ import {
 } from '../../skills/autoskill/app/autoskill/server/coverage-routes.mjs';
 import { createShopServer } from '../../skills/autoskill/examples/shop-demo/server.mjs';
 import { startAsyncDemoServer } from '../support/async-demo/server.mjs';
-import { startTestServer, withTempWorkspace } from '../support/tear-runner.mjs';
+import { withTempWorkspace } from '../support/tear-runner.mjs';
 
 const CHROMIUM_PATH = chrome();
 const SKIP_REASON = !CHROMIUM_PATH || !existsSync(CHROMIUM_PATH) ? '需安装 Chromium' : false;
@@ -136,58 +136,63 @@ async function startIframeCrudApp() {
   const addr = server.address();
   return {
     baseUrl: toBrowserLoopbackUrl(`http://127.0.0.1:${addr.port}`),
-    close: () => new Promise((resolve) => server.close(resolve)),
+    close: () => {
+      server.closeAllConnections?.();
+      return new Promise((resolve) => server.close(resolve));
+    },
   };
 }
 
 describe('Cross-scenario E2E verification suite', () => {
+  let sharedDriver = null;
+
+  function acquireSharedDriver(cfg) {
+    if (!sharedDriver) {
+      sharedDriver = new PlaywrightDriver(cfg, true);
+    } else {
+      sharedDriver.config = cfg;
+      sharedDriver.allowed = [...(cfg.allowed_origins ?? [])];
+      sharedDriver.timeoutMs = Math.round(Number(cfg.timeout_seconds ?? 20) * 1000);
+      sharedDriver.loadMs = Math.round(Number(cfg.page_load_seconds ?? 90) * 1000);
+    }
+    return sharedDriver;
+  }
+
+  after(async () => {
+    await sharedDriver?.close().catch(() => null);
+    sharedDriver = null;
+    await closeWarmBrowserPool().catch(() => null);
+  });
+
   it('E2E-1: 登录 -> iframe -> 新增 -> 查询 -> 编辑 -> 删除 -> 冷启回放', { skip: SKIP_REASON }, async () => {
     const site = await startIframeCrudApp();
     const evidenceDir = mkdtempSync(join(tmpdir(), 'as-e2e1-'));
     const cfg = { base_url: site.baseUrl, timeout_seconds: 15, page_load_seconds: 30, allowed_origins: [site.baseUrl] };
-    const driver = new PlaywrightDriver(cfg, true);
-    await driver.reset(null, { targetUrl: site.baseUrl });
+    const driver = acquireSharedDriver(cfg);
     try {
-      const loginCase = builder.ui_case('TC-LOGIN', '登录系统', {
-        start_url: site.baseUrl,
-        actions: [{ action: 'click', locators: [{ by: 'css', value: '#login-btn' }] }],
-        assertions: [{ assertion: 'text', locators: [{ by: 'css', value: '#status' }], expected: '已登录' }],
-      });
-      const loginRes = await ui.runCase(driver, loginCase, cfg, evidenceDir, 'login');
-      assert.equal(loginRes.status, 'Pass');
-
+      await driver.reset(null, { targetUrl: site.baseUrl });
       const frameCtx = [{ kind: 'frame', locators: [{ by: 'css', value: '#work-frame' }] }];
-      const crudCase = builder.ui_case('TC-CRUD', 'iframe内增删改查闭环', {
+      const crudLifecycleCase = builder.ui_case('TC-E2E1', '登录与iframe内增删改查闭环', {
         start_url: site.baseUrl,
         actions: [
+          { action: 'click', locators: [{ by: 'css', value: '#login-btn' }] },
           { action: 'fill', context: frameCtx, locators: [{ by: 'css', value: '#item-name' }], value: '商品A' },
           { action: 'click', context: frameCtx, locators: [{ by: 'css', value: '#add-btn' }] },
           { action: 'fill', context: frameCtx, locators: [{ by: 'css', value: '#search-input' }], value: '商品A' },
           { action: 'click', context: frameCtx, locators: [{ by: 'css', value: '#search-btn' }] },
           { action: 'fill', context: frameCtx, locators: [{ by: 'css', value: '#item-name' }], value: '商品A-改' },
           { action: 'click', context: frameCtx, locators: [{ by: 'css', value: '.edit-btn' }] },
-        ],
-        assertions: [
-          { assertion: 'contains', context: frameCtx, locators: [{ by: 'css', value: '#list' }], expected: '商品A-改' },
-        ],
-      });
-      const crudRes = await ui.runCase(driver, crudCase, cfg, evidenceDir, 'crud');
-      assert.equal(crudRes.status, 'Pass');
-
-      const delCase = builder.ui_case('TC-DEL', 'iframe内删除与持久化', {
-        start_url: site.baseUrl,
-        actions: [
           { action: 'click', context: frameCtx, locators: [{ by: 'css', value: '.del-btn' }] },
           { action: 'reload' },
         ],
         assertions: [
+          { assertion: 'text', locators: [{ by: 'css', value: '#status' }], expected: '已登录' },
           { assertion: 'not_contains', context: frameCtx, locators: [{ by: 'css', value: '#list' }], expected: '商品A-改' },
         ],
       });
-      const delRes = await ui.runCase(driver, delCase, cfg, evidenceDir, 'del');
-      assert.equal(delRes.status, 'Pass');
+      const res = await ui.runCase(driver, crudLifecycleCase, cfg, evidenceDir, 'crud-lifecycle');
+      assert.equal(res.status, 'Pass');
     } finally {
-      await driver.close();
       rmSync(evidenceDir, { recursive: true, force: true });
       await site.close();
     }
@@ -198,7 +203,6 @@ describe('Cross-scenario E2E verification suite', () => {
       const { server: shop } = createShopServer({ port: 0, bugs: 'none' });
       await new Promise((resolve) => shop.listen(0, '127.0.0.1', resolve));
       const shopUrl = toBrowserLoopbackUrl(`http://127.0.0.1:${shop.address().port}`);
-      const srv = await startTestServer(root);
       try {
         projects.createProject('shop', shopUrl, '', 'shop', root);
         const scan = await handleInventoryScan('shop', {
@@ -270,7 +274,7 @@ describe('Cross-scenario E2E verification suite', () => {
         const rendered = JSON.parse(taskTool.output.render({ operation: 'coverage.gaps', request_id: 'g1', payload: {} }, structuredClone(projVal))[0].text);
         assert.deepEqual(rendered.data.gaps, { total: 1, by_priority: { P0: 1 } });
       } finally {
-        await srv.close();
+        shop.closeAllConnections?.();
         await new Promise((resolve) => shop.close(resolve));
       }
     });
@@ -320,6 +324,7 @@ describe('Cross-scenario E2E verification suite', () => {
         const retryDone = await runner.execute(retryRun.id);
         assert.equal(retryDone.status, 'Pass');
       } finally {
+        srv.closeAllConnections?.();
         await new Promise((resolve) => srv.close(resolve));
       }
     });
@@ -329,9 +334,9 @@ describe('Cross-scenario E2E verification suite', () => {
     const arena = await startAsyncDemoServer({ port: 0 });
     const evidenceDir = mkdtempSync(join(tmpdir(), 'as-e2e4-'));
     const cfg = { base_url: arena.url, timeout_seconds: 20, page_load_seconds: 30, allowed_origins: [arena.url] };
-    const driver = new PlaywrightDriver(cfg, true);
-    await driver.reset(null, { targetUrl: arena.url });
+    const driver = acquireSharedDriver(cfg);
     try {
+      await driver.reset(null, { targetUrl: arena.url });
       const aiCase = builder.ui_case('TC-AI', 'AI多轮与断线恢复', {
         start_url: arena.url,
         actions: [
@@ -367,7 +372,6 @@ describe('Cross-scenario E2E verification suite', () => {
       const reinjected = (await hook({ agent, turn: 1, signal: new AbortController().signal }, async () => ({ kind: 'accept', messages: [] }))).messages;
       assert.equal(reinjected.length, 1);
     } finally {
-      await driver.close();
       rmSync(evidenceDir, { recursive: true, force: true });
       await arena.close();
     }

@@ -602,26 +602,6 @@ export function deleteAsset(projectId, assetType, entityId, opts = {}) {
   }), { root });
 }
 
-export function updateFeatureStatus(projectId, featureId, status, opts = {}) {
-  const cleanProjectId = requireProjectId(projectId);
-  const cleanFeatureId = String(featureId || '').trim();
-  if (!cleanFeatureId) {
-    throw new InventoryError('INVALID_FEATURE_ID', 'featureId must be a non-empty string');
-  }
-  const root = opts.root || workspace();
-  init(root);
-  const stamp = opts.timestamp || now();
-  return withConnection((connection) => {
-    const result = connection.prepare(
-      'UPDATE inventory_features SET status = ?, last_seen_at = ? WHERE project_id = ? AND feature_id = ?',
-    ).run(String(status), stamp, cleanProjectId, cleanFeatureId);
-    if (!result.changes) return null;
-    return hydrateFeature(connection.prepare(
-      'SELECT * FROM inventory_features WHERE project_id = ? AND feature_id = ?',
-    ).get(cleanProjectId, cleanFeatureId));
-  }, { root });
-}
-
 export function nextPendingFeature(projectId, opts = {}) {
   const cleanProjectId = requireProjectId(projectId);
   const root = opts.root || workspace();

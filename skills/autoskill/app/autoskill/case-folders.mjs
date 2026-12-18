@@ -228,5 +228,3 @@ export function selection(projectId, folderId = null, { recursive = true, expect
   });
 }
 
-export const list_folders = listFolders;
-export const move_cases = moveCases;

@@ -778,6 +778,3 @@ export function build(projectId, rec, har, state, title, moduleName = '', catego
   };
 }
 
-export const split_steps = splitSteps;
-export const ui_risk = uiRisk;
-export const var_name = varName;

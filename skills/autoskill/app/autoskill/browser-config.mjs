@@ -249,10 +249,6 @@ export function missingChromeMessage() {
   return `找不到随包浏览器：${bundledChromePath()}。请从完整离线包解压浏览器，运行 autoskill doctor --launch 检查。`;
 }
 
-export function chromedriver(root = workspace()) {
-  return configuredBinary('chromedriver', 'AUTOSKILL_CHROMEDRIVER', root, true);
-}
-
 export function headed(root = workspace()) {
   const override = process.env.AUTOSKILL_HEADED;
   if (override === '0' || override === '1') return override === '1';

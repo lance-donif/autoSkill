@@ -198,6 +198,3 @@ export function mountUi(app, directory) {
   app.mount('/', makeFreshStaticHandler(dir), { name: 'ui' });
   return revision;
 }
-
-export const ui_revision = uiRevision;
-export const mount_ui = mountUi;

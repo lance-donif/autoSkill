@@ -3,24 +3,6 @@ import { IMPACT_LEVELS, matchImpactedCases, REPLAY_MODES } from './case-matcher.
 import { analyzeImpact } from './impact-analysis.mjs';
 import { detectInvalidatedCases, INVALIDATION_STATUS } from './invalidation.mjs';
 
-export const PRIORITY_TIERS = Object.freeze([
-  'last_failed',
-  'last_blocked',
-  'direct_impact',
-  'transitive_impact',
-  'core_regression',
-  'remaining_replay',
-]);
-
-export const REGRESSION_LAYERS = Object.freeze([
-  'prerequisite',
-  'last_failed',
-  'last_blocked',
-  'directly_impacted',
-  'dependency_impacted',
-  'reusable',
-]);
-
 export const EXECUTION_STRATEGIES = Object.freeze({
   MODEL_FREE_REPLAY: 'model_free_replay',
   AI_REPAIR: 'ai_repair',

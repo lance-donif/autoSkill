@@ -792,10 +792,3 @@ export const cases = cached('cases', (scope, kind = null, addedOnly = false) => 
     }
     return { total: items.length, items };
   }));
-
-export const case_counts = caseCounts;
-export const run_values = runValues;
-export const result_counts = resultCounts;
-export const run_counts = runCounts;
-export const task_status = taskStatus;
-export const history_status = historyStatus;

@@ -428,10 +428,4 @@ export function sliceForRun(runId, startedAt = null, finishedAt = null, options 
   return selected.slice(-limit);
 }
 
-export const emit_dedup = emitDedup;
-export const read_entries = readEntries;
-export const slice_for_run = sliceForRun;
 export const elapsed_ms = elapsedMs;
-export const safe_argv = safeArgv;
-export const compact_tb = compactTb;
-export const export_bytes = exportBytes;

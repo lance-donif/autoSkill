@@ -161,4 +161,3 @@ export async function playwrightTabs(page) {
   );
 }
 
-export const playwright_tabs = playwrightTabs;

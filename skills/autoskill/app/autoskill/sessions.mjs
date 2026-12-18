@@ -241,4 +241,3 @@ export function cloneStateForOrigin(state, targetUrl, { sessionStorage = null } 
 }
 
 export const account_lock_key = accountLockKey;
-export const clone_state_for_origin = cloneStateForOrigin;

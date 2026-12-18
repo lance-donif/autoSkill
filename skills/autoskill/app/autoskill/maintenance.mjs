@@ -43,4 +43,3 @@ export function exclusive(root, callback) {
   }
 }
 
-export const gate_path = gatePath;

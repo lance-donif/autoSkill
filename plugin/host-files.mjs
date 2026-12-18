@@ -1,7 +1,5 @@
 // Verify host-visible artifacts through the owning DSH filesystem, without presenting them.
-import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, open, rename, rm } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { createHash } from 'node:crypto';
 import { problem } from './host-operations.mjs';
 
 export const REPORT_FORMATS = ['excel', 'markdown', 'bugs'];
@@ -23,7 +21,7 @@ async function* chunksAt(fs, target, size, signal) {
   }
 }
 
-async function hashHostFile(path, { fs, cwd, signal }, output) {
+async function hashHostFile(path, { fs, cwd, signal }) {
   signal?.throwIfAborted();
   const entry = await fs.lstat(path, { cwd }, signal);
   if (entry?.type !== 'file') throw problem('file_unavailable', '宿主无法读取这个普通文件：' + path);
@@ -37,7 +35,6 @@ async function hashHostFile(path, { fs, cwd, signal }, output) {
     size += bytes.byteLength;
     if (info.size !== undefined && size > info.size) throw problem('file_changed', '读取期间宿主文件已增长：' + path);
     digest.update(bytes);
-    if (output) await output.writeFile(bytes);
   }
   const after = await fs.stat(target, signal);
   signal?.throwIfAborted();
@@ -76,39 +73,4 @@ export async function reportFiles(receipt, context, { delivery = 'final', task_i
     if (context.signal?.aborted) throw error;
     return { status: 'unavailable', presented: false, reason: String(error.message ?? error) };
   }
-}
-
-async function stageSource(path, context) {
-  const { folder, signal } = context;
-  await mkdir(folder, { recursive: true });
-  const temporary = join(folder, randomUUID() + '.tmp');
-  const output = await open(temporary, 'wx');
-  try {
-    let loaded;
-    try { loaded = await hashHostFile(path, context, output); }
-    finally { await output.close(); }
-    const directory = join(folder, loaded.sha256);
-    const destination = join(directory, basename(loaded.path));
-    await mkdir(directory, { recursive: true });
-    signal?.throwIfAborted();
-    await rename(temporary, destination);
-    return destination;
-  } catch (error) {
-    await rm(temporary, { force: true });
-    throw error;
-  }
-}
-
-export async function prepareSources(payload, context) {
-  const result = structuredClone(payload);
-  for (const group of ['sources', 'artifacts']) {
-    for (const item of result.spec?.[group] ?? []) {
-      if (typeof item.file !== 'string') continue;
-      if (!context.fs) throw problem('file_unavailable', '宿主未提供文件读取能力；可以使用来源 text 或原 CLI 文件输入');
-      const original = item.file;
-      item.file = await stageSource(original, context);
-      item.uri ??= original;
-    }
-  }
-  return { ...result, base_dir: context.cwd };
 }

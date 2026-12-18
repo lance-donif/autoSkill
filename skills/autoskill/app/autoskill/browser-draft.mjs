@@ -803,34 +803,6 @@ export function planOpenMetadata(session, caseId, { projectId, taskSessionId, ho
   return { mode, designId: binding.case_id, scenarioId: binding.scenario_id, designHash: binding.design_hash };
 }
 
-export function setDraftExecutionContext(session, {
-  mode = EXECUTION_MODES.EXPLORE, designId = '', design_id = '', scenarioId = '', scenario_id = '',
-  designHash = '', design_hash = '', projectId = '', root = workspace(), ...meta
-} = {}) {
-  if (!session) throw new Error('session 不能为空');
-  if (mode !== EXECUTION_MODES.EXPLORE && mode !== EXECUTION_MODES.EXECUTE) {
-    throw new Error('mode 只能是 explore 或 execute');
-  }
-  const boundDesign = String(designId || design_id || '').trim();
-  const boundScenario = String(scenarioId || scenario_id || '').trim();
-  if (mode === EXECUTION_MODES.EXECUTE && !boundDesign && !boundScenario) {
-    throw new Error('正式业务录制（mode: execute）必须绑定非空 design_id 或 scenario_id');
-  }
-  return withNamedLock('browser-draft', safeSessionKey(session), () => {
-    const current = readDraft(session, { root });
-    applyMeta(current, {
-      ...meta,
-      projectId,
-      mode,
-      designId: boundDesign,
-      scenarioId: boundScenario,
-      designHash: String(designHash || design_hash || '').trim(),
-    });
-    saveDraft(session, current, root);
-    return current;
-  }, root);
-}
-
 function saveDraft(session, draft, root) {
   const file = draftFile(session, root);
   try {
@@ -1532,33 +1504,6 @@ export function clearDraftWritesForScope({ projectId = '', taskSessionId = '', a
     }
   }
   return cleared;
-}
-
-export function recordCaptchaStep(session, {
-  target = '', targetLocators = null, image = '', imageLocators = null, projectId = '', root = workspace(), ...meta
-} = {}) {
-  if (!session) return 0;
-  return withNamedLock('browser-draft', safeSessionKey(session), () => {
-    const current = readDraft(session, { root });
-    if (projectId && !current.project_id) current.project_id = projectId;
-    if (REF_TOKEN_RE.test(String(target || '').trim())) {
-      validateActionRef(current, target, { currentUrl: current.last_url, root });
-    }
-    if (REF_TOKEN_RE.test(String(image || '').trim())) {
-      validateActionRef(current, image, { currentUrl: current.last_url, root });
-    }
-    const fieldTarget = normalizeStepTarget(target, targetLocators, current.refs);
-    const imgTarget = normalizeStepTarget(image, imageLocators, current.refs);
-    if (!fieldTarget?.locators?.length || !imgTarget?.locators?.length) return current.steps.length;
-    current.steps.push({ action: 'captcha', locators: fieldTarget.locators, image: imgTarget.locators });
-    current.write_ops += 1;
-    current.blocker = null;
-    current.actions = current.steps;
-    current.step_count = current.steps.length;
-    applyMeta(current, { projectId, ...meta });
-    saveDraft(session, current, root);
-    return current.steps.length;
-  }, root);
 }
 
 function draftSiteKey(url) {

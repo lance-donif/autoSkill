@@ -52,14 +52,6 @@ const INVENTORY_CLAIM_TTL_MS = 10 * 60 * 1000;
 const gapSnapshotPool = new Map();
 const inventoryClaimPool = new Map();
 
-export function clearGapSnapshots() {
-  gapSnapshotPool.clear();
-}
-
-export function clearInventoryClaims() {
-  inventoryClaimPool.clear();
-}
-
 function isDshRequest(request) {
   return request?.headers?.get?.('x-autoskill-host') === 'dsh';
 }

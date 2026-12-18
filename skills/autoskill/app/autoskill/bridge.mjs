@@ -389,4 +389,3 @@ export function withdraw() {
   }
 }
 
-export const restricted_message = restrictedMessage;

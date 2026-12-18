@@ -55,6 +55,7 @@
     "test:fast": "node scripts/run-tests.mjs --fast",
     "test:unit": "node scripts/run-tests.mjs --layer unit",
     "test:unit:fast": "node scripts/run-tests.mjs --fast --layer unit",
+    "test:unit:browser": "node scripts/run-tests.mjs --layer unit --browser",
     "test:pbt": "node scripts/run-tests.mjs --layer pbt",
     "test:mbt": "node scripts/run-tests.mjs --layer mbt",
     "verify:node24": "node scripts/node24-smoke.mjs",

@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { promisify } from 'node:util';
 import { chromium } from 'playwright-core';
-import { QUIET_CHROME_ARGS, toBrowserLoopbackUrl } from '../../skills/autoskill/app/autoskill/browser-config.mjs';
+import { chrome, QUIET_CHROME_ARGS, toBrowserLoopbackUrl } from '../../skills/autoskill/app/autoskill/browser-config.mjs';
 import { synthesizePlaybooks } from '../../skills/autoskill/app/autoskill/control-playbooks.mjs';
 import * as database from '../../skills/autoskill/app/autoskill/database.mjs';
 import * as designEngine from '../../skills/autoskill/app/autoskill/design/index.mjs';
@@ -17,7 +18,8 @@ import * as projects from '../../skills/autoskill/app/autoskill/projects.mjs';
 import { buildDiscoveryScript, discoverPageControls } from '../../skills/autoskill/app/autoskill/recorder/dom-discover.mjs';
 import { PlaywrightDriver } from '../../skills/autoskill/app/autoskill/replay/playwright-driver.mjs';
 
-const CHROMIUM_BIN = process.env.AUTOSKILL_CHROMIUM || '/usr/bin/chromium';
+const execFileAsync = promisify(execFile);
+const CHROMIUM_BIN = chrome();
 const REPO_ROOT = resolve(import.meta.dirname, '../..');
 
 async function withIsolatedWorkspace(fn) {
@@ -252,7 +254,10 @@ async function startFixtureServer() {
   const { port } = server.address();
   return {
     baseUrl: `http://127.0.0.1:${port}`,
-    close: () => new Promise((resolveClose) => server.close(resolveClose)),
+    close: () => {
+      server.closeAllConnections?.();
+      return new Promise((resolveClose) => server.close(resolveClose));
+    },
   };
 }
 
@@ -280,7 +285,7 @@ function scenarioSemanticKey(scenario) {
   return `${field}|${scenario.method}|${scenario.partition_key}|${scenario.expect_outcome}|${JSON.stringify(val)}`;
 }
 
-function readPersistedDesignInFreshProcess(workspaceRoot, projectId) {
+async function readPersistedDesignInFreshProcess(workspaceRoot, projectId) {
   const script = `
     import * as database from './skills/autoskill/app/autoskill/database.mjs';
     import * as inventoryMod from './skills/autoskill/app/autoskill/inventory/index.mjs';
@@ -293,7 +298,7 @@ function readPersistedDesignInFreshProcess(workspaceRoot, projectId) {
     const design = designEngine.generateDeterministicScenarios(inventory);
     process.stdout.write(JSON.stringify({ inventory, stateGraph, design }));
   `;
-  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+  const { stdout } = await execFileAsync(process.execPath, ['--input-type=module', '-e', script], {
     cwd: REPO_ROOT,
     env: {
       ...process.env,
@@ -303,13 +308,12 @@ function readPersistedDesignInFreshProcess(workspaceRoot, projectId) {
     },
     encoding: 'utf8',
   });
-  assert.equal(child.status, 0, `child process failed: ${child.stderr}`);
-  return JSON.parse(child.stdout);
+  return JSON.parse(stdout);
 }
 
-describe('Inventory Persistence Fidelity, Constraint Unwrapping, State Dedup & Requirement Path Consistency', () => {
+describe('Inventory Persistence Fidelity, Constraint Unwrapping, State Dedup & Requirement Path Consistency', { concurrency: true }, () => {
   it('preserves numeric 0..999 spinbutton across SQLite persistence & process restart with all 11 scenarios and zero file upload pollution', async () => {
-    await withIsolatedWorkspace((root) => {
+    await withIsolatedWorkspace(async (root) => {
       const proj = projects.create('stock-num-demo', 'https://inventory.shop.test', 'ecommerce', null, root);
       const rawNumberControl = {
         tag: 'input',
@@ -336,7 +340,7 @@ describe('Inventory Persistence Fidelity, Constraint Unwrapping, State Dedup & R
         { url: 'https://inventory.shop.test/products/prod_99', root },
       );
 
-      const restarted = readPersistedDesignInFreshProcess(root, proj.id);
+      const restarted = await readPersistedDesignInFreshProcess(root, proj.id);
       assert.equal(restarted.inventory.controls.length, 1);
       const hydrated = restarted.inventory.controls[0];
       assert.equal(hydrated.input_type, 'number');
@@ -363,7 +367,7 @@ describe('Inventory Persistence Fidelity, Constraint Unwrapping, State Dedup & R
   });
 
   it('aligns all 12 control types 100% with designEngine & control-playbooks across SQLite persistence and process restart', async () => {
-    await withIsolatedWorkspace((root) => {
+    await withIsolatedWorkspace(async (root) => {
       const proj = projects.create('matrix-12-roundtrip', 'https://matrix.shop.test', 'erp', null, root);
       const matrixControls = buildFull12ControlMatrixFixture();
       const directDesign = designEngine.generateDeterministicScenarios(matrixControls);
@@ -380,7 +384,7 @@ describe('Inventory Persistence Fidelity, Constraint Unwrapping, State Dedup & R
         { root },
       );
 
-      const restarted = readPersistedDesignInFreshProcess(root, proj.id);
+      const restarted = await readPersistedDesignInFreshProcess(root, proj.id);
       assert.equal(restarted.inventory.controls.length, matrixControls.length);
       assert.equal(restarted.design.validation.ok, true);
       assert.equal(restarted.design.validation.valid, true);
@@ -457,7 +461,7 @@ describe('Inventory Persistence Fidelity, Constraint Unwrapping, State Dedup & R
     assert.equal(inventoryMod.unwrapConstraints(extractedTwice).min, 0);
   });
 
-  it('runs real headless Chromium E2E: HTML -> dom-discover -> SQLite -> process restart -> getInventory -> generateDeterministicScenarios', { skip: !existsSync(CHROMIUM_BIN) && 'Chromium required' }, async () => {
+  it('runs real headless Chromium E2E: HTML -> dom-discover -> SQLite -> process restart -> getInventory -> generateDeterministicScenarios', { skip: !CHROMIUM_BIN && 'Chromium required' }, async () => {
     await withIsolatedWorkspace(async (root) => {
       const fixture = await startFixtureServer();
       const browser = await chromium.launch({
@@ -505,7 +509,7 @@ describe('Inventory Persistence Fidelity, Constraint Unwrapping, State Dedup & R
         const directDesign = designEngine.generateDeterministicScenarios(directBusinessControls);
 
         // 4. Simulate full process restart reading from SQLite on disk
-        const restarted = readPersistedDesignInFreshProcess(root, proj.id);
+        const restarted = await readPersistedDesignInFreshProcess(root, proj.id);
         const { inventory, stateGraph, design: persistedDesign } = restarted;
 
         // Dynamic routes /items/123 and /items/456 normalized to /items/:id (1 base page + 1 dialog state page)

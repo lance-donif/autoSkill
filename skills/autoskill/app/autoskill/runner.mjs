@@ -3174,20 +3174,4 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   });
 }
 
-export const replay_engine = replayEngine;
-export const plan_folder = planFolder;
-export const plan_reference = planReference;
-export const public_run = publicRun;
-export const evidence_dir = evidenceDir;
-export const make_driver = makeDriver;
-export const build_plan = buildPlan;
-export const validate_postconditions = validatePostconditions;
-export const summarize_outcomes = summarizeOutcomes;
-export const postcondition_outcome_sync = postconditionOutcomeSync;
-export const postcondition_outcome = postconditionOutcome;
-export const parallel_limit = parallelLimit;
 export const reap_children = reapChildren;
-export const process_alive = processAlive;
-export const archive_failures = archiveFailures;
-export const sync_plan = syncPlan;
-export const recover_runs = recoverRuns;

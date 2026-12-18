@@ -481,7 +481,7 @@ function buildAiChatSuite(sys) {
           },
           { action: 'fill', locators: [{ by: 'css', value: '#chat-input' }], value: '核验订单库存与账实一致性' },
           { action: 'click', locators: [{ by: 'css', value: '#chat-send-btn' }] },
-          { action: 'wait_ai_idle', timeout_seconds: 10, quiet_ms: 250 },
+          { action: 'wait_ai_idle', timeout_seconds: 10, quiet_ms: 200 },
         ],
         assertions: [
           { assertion: 'reply_contains', expected: '核验结论一致通过', oracle: { source: 'explicit' } },
@@ -568,7 +568,7 @@ describe('Layer 1 Unit & Live Playwright R1-R12 — Model-Free Full-Chain Lifecy
     [ecomSys, complexSys, aiSys, jevServer] = await Promise.all([
       startMockSystem('ecommerce', { seedCount: 8, requireCaptcha: true }),
       startMockSystem('browser-complex-ui', { seedCount: 6 }),
-      startMockSystem('ai-chat-async', { seedCount: 4, streamChunkIntervalMs: 30 }),
+      startMockSystem('ai-chat-async', { seedCount: 4, streamChunkIntervalMs: 10 }),
       startMockJevServer(),
     ]);
 
@@ -673,11 +673,17 @@ describe('Layer 1 Unit & Live Playwright R1-R12 — Model-Free Full-Chain Lifecy
       assert.equal(a04TestIdGuess.ok, false);
       assert.equal(a04BareGuess.code, 'validation_error');
 
-      for (const [idx, profileId] of ['A01', 'A07', 'A10'].entries()) {
-        const agentProjId = `proj-agent-${profileId.toLowerCase()}`;
-        paths.withWorkspace(managedRoot, () => {
+      // Pre-create independent API agent profile projects in managedRoot
+      paths.withWorkspace(managedRoot, () => {
+        for (const profileId of ['A01', 'A07', 'A10']) {
+          const agentProjId = `proj-agent-${profileId.toLowerCase()}`;
           projects.createProject(`${profileId} 黑盒画像项目`, ecomSys.origin, '电商', agentProjId, managedRoot);
-        });
+        }
+        projects.createProject('A08 并发画像项目', ecomSys.origin, '电商', 'proj-agent-a08', managedRoot);
+      });
+
+      const runSimpleApiProfile = async (profileId, idx) => {
+        const agentProjId = `proj-agent-${profileId.toLowerCase()}`;
         const subSim = managedSim.spawnSubagent(`runner-${profileId.toLowerCase()}-${idx}`);
         const bindRes = await subSim.callTool('autoskill_task', {
           operation: 'binding.put',
@@ -712,7 +718,42 @@ describe('Layer 1 Unit & Live Playwright R1-R12 — Model-Free Full-Chain Lifecy
         assert.equal(profOut.draftPolluted, false);
         if (profileId === 'A07') assert.ok(profOut.compactionsRecovered >= 1);
         if (profileId === 'A10') assert.ok(profOut.errorsSelfCorrected >= 1);
-      }
+        return profOut;
+      };
+
+      const runA08Profile = async () => {
+        const a08SubSim = managedSim.spawnSubagent('runner-a08-concurrent');
+        const a08Bind = await a08SubSim.callTool('autoskill_task', {
+          operation: 'binding.put',
+          request_id: 'bind-init-a08',
+          payload: { project_id: 'proj-agent-a08', label: 'A08 并发绑定' },
+        });
+        assert.equal(a08Bind.ok, true, a08Bind.text);
+        const a08Out = await runAgentProfile({
+          profileId: 'A08',
+          simulator: a08SubSim,
+          taskBrief: {
+            ...ecomSys.toTaskBrief({ role: 'admin' }),
+            projectId: 'proj-agent-a08',
+            subagentCount: 3,
+            apiCases: [
+              {
+                method: 'GET',
+                path: '/api/items?page=1&limit=4',
+                title: 'A08_多智能体并发分页读取核验',
+                headers: { Authorization: `Bearer ${ecomSys.accounts.admin.token}` },
+                assertions: { status: 200, json_equals: { '/ok': true } },
+              },
+            ],
+          },
+          mode: 'api',
+          seed: 20261220,
+        });
+        assert.equal(a08Out.ok, true);
+        assert.equal(a08Out.draftPolluted, false);
+        assert.ok(a08Out.submittedCaseIds.length >= 4);
+        return a08Out;
+      };
 
       // Freeze deterministic test designs across all 3 representative Mock systems
       const ecomCases = buildEcommerceSuite(ecomSys);
@@ -727,11 +768,15 @@ describe('Layer 1 Unit & Live Playwright R1-R12 — Model-Free Full-Chain Lifecy
       paths.withWorkspace(aiRoot, () => projects.setAuth(AI_PROJ, { ui_case: 'TC-UI-301' }, aiRoot));
       assert.equal(frozenEcom.phase, 'READY');
 
-      // R4-R6: Live headless Chromium execution (graphic captcha + Host-only cookie + writes + iframe + AI stream) & cold replay
+      // R4-R6 + API agent profiles (A01/A07/A10/A08): run concurrently
       const [r6Ecom, r6Complex, r6Ai] = await Promise.all([
         executeColdReplayRun(ecomRoot, ECOM_PROJ, ecomCases.map((c) => c.id), 'mixed'),
         executeColdReplayRun(complexRoot, COMPLEX_PROJ, complexCases.map((c) => c.id), 'ui'),
         executeColdReplayRun(aiRoot, AI_PROJ, aiCases.map((c) => c.id), 'ui'),
+        (async () => {
+          await Promise.all(['A01', 'A07', 'A10'].map((profileId, idx) => runSimpleApiProfile(profileId, idx)));
+          await runA08Profile();
+        })(),
       ]);
 
       assert.equal(r6Ecom.rows.length, 6);
@@ -741,7 +786,7 @@ describe('Layer 1 Unit & Live Playwright R1-R12 — Model-Free Full-Chain Lifecy
       assert.equal(r6Ai.rows.length, 2);
       assert.equal(r6Ai.rows.every((r) => r.status === 'Pass'), true, JSON.stringify(r6Ai.rows));
 
-      // R7: Switch environment/account & multi-agent A08 concurrent execution with exclusive account leasing
+      // R7: Switch environment/account & exclusive account leasing
       const switchedCfg = projects.updateProject(
         ECOM_PROJ,
         {
@@ -768,40 +813,6 @@ describe('Layer 1 Unit & Live Playwright R1-R12 — Model-Free Full-Chain Lifecy
         },
         ecomRoot,
       );
-
-      paths.withWorkspace(managedRoot, () => {
-        projects.createProject('A08 并发画像项目', ecomSys.origin, '电商', 'proj-agent-a08', managedRoot);
-      });
-      const a08SubSim = managedSim.spawnSubagent('runner-a08-concurrent');
-      const a08Bind = await a08SubSim.callTool('autoskill_task', {
-        operation: 'binding.put',
-        request_id: 'bind-init-a08',
-        payload: { project_id: 'proj-agent-a08', label: 'A08 并发绑定' },
-      });
-      assert.equal(a08Bind.ok, true, a08Bind.text);
-      const a08Out = await runAgentProfile({
-        profileId: 'A08',
-        simulator: a08SubSim,
-        taskBrief: {
-          ...ecomSys.toTaskBrief({ role: 'admin' }),
-          projectId: 'proj-agent-a08',
-          subagentCount: 3,
-          apiCases: [
-            {
-              method: 'GET',
-              path: '/api/items?page=1&limit=4',
-              title: 'A08_多智能体并发分页读取核验',
-              headers: { Authorization: `Bearer ${ecomSys.accounts.admin.token}` },
-              assertions: { status: 200, json_equals: { '/ok': true } },
-            },
-          ],
-        },
-        mode: 'api',
-        seed: 20261220,
-      });
-      assert.equal(a08Out.ok, true);
-      assert.equal(a08Out.draftPolluted, false);
-      assert.ok(a08Out.submittedCaseIds.length >= 4);
     },
   );
 
@@ -818,7 +829,7 @@ describe('Layer 1 Unit & Live Playwright R1-R12 — Model-Free Full-Chain Lifecy
         ECOM_PROJ,
         ['TC-UI-102', 'TC-API-103', 'TC-API-105', 'TC-API-104'],
         'mixed',
-        true,
+        false,
       );
       r8Results = r8Run.rows;
       r8AuditState = ecomSys.getAuditState();

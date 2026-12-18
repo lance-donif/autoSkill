@@ -813,25 +813,3 @@ export function searchKnowledgeFiles(projectDir, query) {
   visit(kbRoot);
   return matches;
 }
-
-// Snake_case aliases for parity with legacy callers.
-export const json_bytes = jsonBytes;
-export const write_bytes = writeBytes;
-export const load_cases = loadCases;
-export const load_results = loadResults;
-export const safe_file = safeFile;
-export const meaningful_schema = meaningfulSchema;
-export const external_schema_refs = externalSchemaRefs;
-export const valid_pointer = validPointer;
-export const has_real_assertion = hasRealAssertion;
-export const credential_errors = credentialErrors;
-export const _validation_requirement_ids = validationRequirementIds;
-export const _validate_saved_api_contract = validateSavedApiContract;
-export const require_valid = requireValid;
-export const request_url = requestUrl;
-export const archive_channel = archiveChannel;
-export const case_fingerprint = caseFingerprint;
-export const cell_text = cellText;
-export const sync_skills = syncSkills;
-export const prepare_cases = prepareCases;
-export const save_cases = saveCases;

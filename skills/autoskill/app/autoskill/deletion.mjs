@@ -174,6 +174,3 @@ export async function sweep({ maxAgeDays = 7, root = workspace(), nowMs = Date.n
   return { removed, swept_jobs: sweptJobs, swept_at: now() };
 }
 
-export const execution_guard = executionGuard;
-export const delete_cases = deleteCases;
-export const delete_runs = deleteRuns;

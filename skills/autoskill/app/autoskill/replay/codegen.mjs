@@ -854,7 +854,6 @@ const settleFrame = async (frame, watch, budgetMs, entered = false) => {
 };
 const DOM_FIND_FN = new Function('root', 'locator', 'return (' + DOM_JS + ')(root).find(locator);');
 
-
 function normalizeFramePath(raw) {
   const trimmed = String(raw || '').trim();
   if (!trimmed) return '';
@@ -1408,9 +1407,4 @@ export async function exportScripts(projectId, out = null, { projectsMod = null,
   };
 }
 
-export const pw_step = pwStep;
-export const se_step = seStep;
-export const url_expr = urlExpr;
-export const tab_step_expr = tabStepExpr;
-export const tab_change_expr = tabChangeExpr;
 export { exportScripts as export };

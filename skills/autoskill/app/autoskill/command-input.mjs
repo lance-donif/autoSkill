@@ -239,4 +239,3 @@ export function forBridge(args, argv, stdinReader = () => readFileSync(0, 'utf8'
   return [forwarded, stdinText, [...files].sort().map(makeAttachment)];
 }
 
-export const for_bridge = forBridge;

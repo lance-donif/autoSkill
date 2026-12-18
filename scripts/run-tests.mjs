@@ -1,4 +1,4 @@
-// Parallel LPT-sharded Node 24 runner over Tear's official layers (unit / pbt / mbt).
+// Parallel dynamic-queue Node 24 runner over Tear's official layers (unit / pbt / mbt).
 import { spawn } from 'node:child_process';
 import { accessSync, chmodSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism, tmpdir } from 'node:os';
@@ -22,13 +22,19 @@ function layerOf(relPath) {
 const FILE_WEIGHTS = Object.freeze({
   'shopify-replay-contract.test.mjs': 60,
   'target-ranges-defect-injection.test.mjs': 55,
-  'playwright-recording.test.mjs': 30,
   'mock-ai-mutations-metamorphic.prop.test.mjs': 30,
   'stability-regression-concurrency.test.mjs': 25,
+  'playwright-recording.test.mjs': 18,
   'dsh-intelligence-upgrades.test.mjs': 18,
   'mock-platform-lifecycle.test.mjs': 18,
   'dsh-auto-knowledge.test.mjs': 15,
   'flow.test.mjs': 15,
+  'external-site-resilience.test.mjs': 12,
+  'cross-environment-reuse.test.mjs': 7,
+  'inventory-consistency.test.mjs': 7,
+  'e2e-cross-scenarios.test.mjs': 6,
+  'knowledge-wiring.test.mjs': 5,
+  'dsh-context.test.mjs': 4,
 });
 
 function weightOf(relPath) {
@@ -85,14 +91,9 @@ export function buildShards(files, shardCount) {
   return buckets.map((b) => b.files).filter((list) => list.length > 0);
 }
 
-async function runShard(files, shardTmp, idx, fastMode = false) {
-  const results = [];
-  for (const file of files) results.push(await runFile(file, shardTmp, idx, fastMode));
-  return results;
-}
-
 function runFile(file, shardTmp, idx, fastMode = false) {
   return new Promise((resolveDone) => {
+    const fileT0 = performance.now();
     mkdirSync(shardTmp, { recursive: true });
     const env = {
       ...process.env,
@@ -136,7 +137,7 @@ function runFile(file, shardTmp, idx, fastMode = false) {
       const hasSummary = /^# tests [1-9]\d*\s*$/m.test(stdout);
       const failedTest = /^\s*not ok \d+\b/m.test(stdout);
       const badExit = Boolean(failure) || code !== 0 || Boolean(signal) || failedTest || !hasSummary;
-      resolveDone({ code: badExit ? (code || 1) : 0, signal, file, idx, stdout, stderr });
+      resolveDone({ code: badExit ? (code || 1) : 0, signal, file, idx, duration_ms: Math.round(performance.now() - fileT0), stdout, stderr });
     });
   });
 }
@@ -145,6 +146,7 @@ function parseSelection(argv) {
   const layers = [];
   const explicit = [];
   let fast = process.env.AUTOSKILL_FAST_TESTS === '1';
+  let browser = process.env.AUTOSKILL_BROWSER_TESTS === '1';
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--layer') {
@@ -153,27 +155,56 @@ function parseSelection(argv) {
       layers.push(target);
     } else if (arg === '--fast' || arg === '--changed') {
       fast = true;
+    } else if (arg === '--browser') {
+      browser = true;
     } else if (!arg.startsWith('-')) {
       explicit.push(arg);
     }
   }
+  const isUnitOnly = explicit.length === 0 && layers.length === 1 && layers[0] === 'unit';
+  if (isUnitOnly && !browser) fast = true;
+  if (browser) fast = false;
+  const envBudget = Number(process.env.AUTOSKILL_UNIT_BUDGET_MS);
+  const unitBudgetMs = isUnitOnly && !browser
+    ? (Number.isFinite(envBudget) && envBudget > 0 ? envBudget : 60_000)
+    : 0;
   const files = explicit.length > 0 ? explicit : discoverTests(layers.length > 0 ? layers : LAYERS);
-  return { files, fast };
+  return { files, fast, unitBudgetMs };
 }
 
 export async function main(argv = process.argv.slice(2)) {
   const t0 = performance.now();
-  const { files, fast } = parseSelection(argv);
+  const { files, fast, unitBudgetMs } = parseSelection(argv);
   if (files.length === 0) {
     process.stderr.write('No test files matched selection.\n');
     return 1;
   }
-  const workers = Math.min(files.length, Math.max(2, availableParallelism()), 8);
-  const shards = buildShards(files, workers);
+  const envWorkers = Number.parseInt(process.env.AUTOSKILL_TEST_WORKERS ?? '', 10);
+  const defaultWorkers = Math.max(4, availableParallelism() * 2);
+  const workers = Math.min(
+    files.length,
+    Math.max(1, Number.isFinite(envWorkers) && envWorkers > 0 ? envWorkers : defaultWorkers),
+    8,
+  );
+  const queue = [...files].sort((a, b) => {
+    const diff = weightOf(b) - weightOf(a);
+    return diff !== 0 ? diff : a.localeCompare(b);
+  });
+  let cursor = 0;
   const tmpDir = ensureExecTmpBase();
   try {
+    const runWorker = async (idx) => {
+      const shardTmp = join(tmpDir, `s${idx}`);
+      const out = [];
+      while (cursor < queue.length) {
+        const file = queue[cursor];
+        cursor += 1;
+        out.push(await runFile(file, shardTmp, idx, fast));
+      }
+      return out;
+    };
     const results = await Promise.all(
-      shards.map((list, idx) => runShard(list, join(tmpDir, `s${idx}`), idx, fast)),
+      Array.from({ length: workers }, (_, idx) => runWorker(idx)),
     );
     let failed = false;
     for (const res of results.flat()) {
@@ -186,8 +217,24 @@ export async function main(argv = process.argv.slice(2)) {
       }
     }
     const ms = Math.round(performance.now() - t0);
+    const overBudget = unitBudgetMs > 0 && ms > unitBudgetMs;
+    if (overBudget) {
+      failed = true;
+      const slowest = [...results.flat()]
+        .sort((a, b) => (b.duration_ms ?? 0) - (a.duration_ms ?? 0))
+        .slice(0, 5)
+        .map((r) => `${r.file}=${r.duration_ms}ms`)
+        .join(', ');
+      process.stderr.write(`[unit budget exceeded: ${ms}ms > ${unitBudgetMs}ms] slowest: ${slowest}\n`);
+    }
     process.stdout.write(
-      JSON.stringify({ ok: !failed, files: files.length, shards: shards.length, duration_ms: ms }) + '\n',
+      JSON.stringify({
+        ok: !failed,
+        files: files.length,
+        shards: workers,
+        duration_ms: ms,
+        ...(unitBudgetMs > 0 ? { budget_ms: unitBudgetMs } : {}),
+      }) + '\n',
     );
     return failed ? 1 : 0;
   } finally {

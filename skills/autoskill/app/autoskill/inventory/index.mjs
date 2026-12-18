@@ -9,7 +9,6 @@ export {
   listFeatures,
   listPages,
   nextPendingFeature,
-  updateFeatureStatus,
   upsertAsset,
 } from './catalog.mjs';
 export {
@@ -44,7 +43,6 @@ export {
   canonicalizePageId,
   canonicalizeToken,
   deduplicateControls,
-  deduplicatePages,
   mergeControlPair,
   mergeControls,
   mergePages,
@@ -55,7 +53,6 @@ export {
   createRevision,
   diffInventorySnapshots,
   getLatestRevision,
-  listRevisions,
 } from './diff.mjs';
 export {
   getStateGraph,

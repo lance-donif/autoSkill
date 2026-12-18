@@ -311,10 +311,5 @@ export function validateProject(folder) {
   }
 }
 
-export const canonical_bytes = canonicalBytes;
 export const content_hash = contentHash;
-export const file_ref = fileRef;
 export const read_file = readFile;
-export const read_document = readDocument;
-export const import_file = importFile;
-export const validate_project = validateProject;

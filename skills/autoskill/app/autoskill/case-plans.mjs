@@ -908,7 +908,3 @@ export function exportPlan(projectId, { session = '', version = null, root = wor
 }
 
 export { exportPlan as export, exportPlan as exportWorkbook };
-export const import_cases = importCases;
-export const apply_to_case = applyToCase;
-export const recorded_binding = recordedBinding;
-export const previous_deliveries = previousDeliveries;

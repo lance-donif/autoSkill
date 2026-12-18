@@ -21,7 +21,6 @@ import * as sessions from '../skills/autoskill/app/autoskill/sessions.mjs';
 import { enrichWorkbooks } from './preview-workbooks.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const _ORIGIN = 'http://127.0.0.1:8787';
 const PAGES = {
   'runs?view=results': 'results',
   dashboard: 'dashboard',

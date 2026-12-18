@@ -631,5 +631,3 @@ export function rows(snapshot) {
   return [result, data];
 }
 
-export const display_lines = displayLines;
-export const text_fragments = textFragments;

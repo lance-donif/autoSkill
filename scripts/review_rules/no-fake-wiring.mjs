@@ -18,13 +18,6 @@ const ENTRYPOINT_WHITELIST = new Set([
   'skills/autoskill/app/autoskill/load-worker.mjs',
 ]);
 
-// Historical native subprocess supervisor and JUnit/Newman report normalizer retained for runner-process compatibility.
-// Strictly limited to these two legacy engine adapters; NEVER add business feature modules here.
-const LEGACY_ENGINE_ADAPTER_WHITELIST = new Set([
-  'skills/autoskill/app/autoskill/engines/process.mjs',
-  'skills/autoskill/app/autoskill/engines/reports.mjs',
-]);
-
 // Zero-value DOM pointer/checkbox actions delegated via driver.act(locator, op, null) -> Playwright node[op]() & Selenium explicit branches.
 const NATIVE_DOM_ACTIONS = new Set(['click', 'dblclick', 'hover', 'check', 'uncheck']);
 
@@ -164,7 +157,7 @@ function checkNoOrphanModules(root) {
 
   const findings = [];
   for (const rel of prodList) {
-    if (ENTRYPOINT_WHITELIST.has(rel) || LEGACY_ENGINE_ADAPTER_WHITELIST.has(rel)) continue;
+    if (ENTRYPOINT_WHITELIST.has(rel)) continue;
     if (!referenced.has(rel)) {
       findings.push(
         finding(rel, 1, `生产模块未接入任何主流程（仅测试引用，疑似假落地死代码）：${rel}`),

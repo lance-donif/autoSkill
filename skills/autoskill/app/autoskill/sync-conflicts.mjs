@@ -610,19 +610,5 @@ export function exportBoth(conflictId, targetPath = null, { root = workspace() }
   return { conflict_id: conflict.id, path: destination, size: bytes.length };
 }
 
-export const load_platform_store = loadPlatformStore;
-export const save_platform_entry = savePlatformEntry;
-export const save_account_entry = saveAccountEntry;
-export const strip_passwords = stripPasswords;
-export const save_conflict = saveConflict;
-export const get_conflict = getConflict;
-export const list_conflicts = listConflicts;
-export const ensure_internal_id = ensureInternalId;
-export const comparable_case = comparableCase;
 export const case_content_hash = caseContentHash;
 export const diff_fields = diffFields;
-export const merge_platform_accounts = mergePlatformAccounts;
-export const merge_project_sync = mergeProjectSync;
-export const export_both = exportBoth;
-export const _referenced_account_ids = referencedAccountIds;
-export const _referencedAccountIds = referencedAccountIds;

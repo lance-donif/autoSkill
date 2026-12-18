@@ -5,7 +5,5 @@ export { detectInvalidatedCases, INVALIDATION_STATUS } from './invalidation.mjs'
 export {
   buildRegressionExecutionOrder,
   EXECUTION_STRATEGIES,
-  PRIORITY_TIERS,
-  REGRESSION_LAYERS,
   scheduleRegression,
 } from './scheduler.mjs';

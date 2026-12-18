@@ -308,5 +308,4 @@ export function exportPostman(name, cases, baseUrl, variables = {}) {
   return [collection, environment];
 }
 
-export const test_script = testScript;
 export { exportPostman as export };

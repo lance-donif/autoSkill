@@ -250,5 +250,3 @@ export async function reportReceipt(
   }, root);
 }
 
-export const plan_receipt = planReceipt;
-export const report_receipt = reportReceipt;

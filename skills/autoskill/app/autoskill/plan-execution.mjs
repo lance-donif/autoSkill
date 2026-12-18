@@ -929,34 +929,6 @@ export function previousDeliveries(projectId, session, { root = workspace() } = 
   return rows.sort((a, b) => String(b.report?.generated_at || '').localeCompare(String(a.report?.generated_at || '')));
 }
 
-export function verifyDesignAlignment(expected = {}, { root = workspace() } = {}) {
-  const value = _read({ root });
-  if (!value) {
-    return {
-      aligned: false,
-      task_id: null,
-      design_version: null,
-      design_hash: null,
-      reasons: ['当前会话没有已冻结的设计执行绑定'],
-    };
-  }
-  const reasons = [];
-  const expectedVersion = expected.design_version ?? expected.designVersion ?? null;
-  const expectedHash = String(expected.design_hash ?? expected.designHash ?? '').trim();
-  if (expectedVersion !== null && expectedVersion !== undefined && String(value.design_version ?? '') !== String(expectedVersion)) {
-    reasons.push(`冻结设计版本不一致：期望 ${expectedVersion}，实际 ${value.design_version ?? '无'}`);
-  }
-  if (expectedHash && String(value.design_hash ?? '') !== expectedHash) {
-    reasons.push(`冻结设计哈希不一致：期望 ${expectedHash}，实际 ${value.design_hash ?? '无'}`);
-  }
-  return {
-    aligned: reasons.length === 0,
-    task_id: value.task_id,
-    design_version: value.design_version ?? null,
-    design_hash: value.design_hash ?? null,
-    reasons,
-  };
-}
 
 export const for_run = forRun;
 export const previous_deliveries = previousDeliveries;

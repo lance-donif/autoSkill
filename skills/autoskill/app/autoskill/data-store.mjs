@@ -655,10 +655,3 @@ export function clearData({
   });
 }
 
-export const _metadata = readMetadata;
-export const selected_workspace = selectedWorkspace;
-export const ensure_initialized = ensureInitialized;
-export const import_data = importData;
-export const export_data = exportData;
-export const download_file = downloadFile;
-export const clear_data = clearData;

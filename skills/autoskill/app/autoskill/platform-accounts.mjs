@@ -472,19 +472,3 @@ export function listAccountLeases(projectId, root = workspace()) {
   }, root);
 }
 
-export const summary_for_result = summaryForResult;
-export const redact_account = redactAccount;
-export const shared_projects_for = sharedProjectsFor;
-export const get_platform = getPlatform;
-export const list_platforms = listPlatforms;
-export const upsert_platform = upsertPlatform;
-export const put_platform = putPlatform;
-export const get_account = getAccount;
-export const list_accounts = listAccounts;
-export const upsert_account = upsertAccount;
-export const put_account = putAccount;
-export const delete_account = deleteAccount;
-export const resolve_accounts = resolveAccounts;
-export const acquire_account_lease = acquireAccountLease;
-export const release_account_lease = releaseAccountLease;
-export const list_account_leases = listAccountLeases;

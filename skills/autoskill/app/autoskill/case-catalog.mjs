@@ -82,4 +82,3 @@ export function migrate(connection, root = workspace()) {
 
 export { getCase as case };
 export const depends_on = dependsOn;
-export const from_folder = fromFolder;

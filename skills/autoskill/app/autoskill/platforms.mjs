@@ -242,11 +242,6 @@ export function configure(chrome = null) {
   };
 }
 
-export const system_info = systemInfo;
-export const runtime_problems = runtimeProblems;
-export const binary_status = binaryStatus;
-export const check_packages = checkPackages;
-export const bundle_integrity = bundleIntegrity;
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   let chromiumPath = null;

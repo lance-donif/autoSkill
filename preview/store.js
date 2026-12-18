@@ -1,22 +1,11 @@
 // Each document gets a fresh sample workspace. The hash router shares it across views.
-import { initCases, restoreCaseStates } from './cases-api.js';
-import { restoreRunVerdicts, seedLoadRuns } from './runs-api.js';
-import { initSchedules, validateTasks } from './schedules-api.js';
+import { restoreCaseStates } from './cases-api.js';
+import { restoreRunVerdicts } from './runs-api.js';
+import { validateTasks } from './schedules-api.js';
 
 let data;
 let revision = 0;
 const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
-
-export function startSession(fixtures) {
-  const settings = structuredClone(fixtures['/settings']);
-  settings.legacy_dashboard_import_eligible = false;
-  const runs = fixtures['/runs'].items.map((entry) => structuredClone(fixtures['/runs/' + entry.id] || entry));
-  data = { settings, runs };
-  initCases(data, fixtures);
-  seedLoadRuns(data, fixtures);
-  initSchedules(data, fixtures);
-  revision = 1;
-}
 
 export const currentData = () => data;
 export const getData = () => structuredClone(data);

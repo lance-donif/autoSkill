@@ -470,15 +470,4 @@ export function importPack(archivePath, { overwrite = false, root = workspace() 
   };
 }
 
-export { _archiveFilePlaceholder };
-function _archiveFilePlaceholder() { /* noop */ }
 
-export const _archiveFile = archiveFile;
-export const _archive_file = archiveFile;
-export const _safe_members = _safeMembers;
-export const _manifest_errors = _manifestErrors;
-export const _validate_import = _validateImport;
-export const _import_project = _importProject;
-export const pack_full = packFull;
-export const pack_sync = packSync;
-export const import_pack = importPack;

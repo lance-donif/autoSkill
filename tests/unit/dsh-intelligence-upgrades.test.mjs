@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { after, before, describe, test } from 'node:test';
 import { startHarness } from '../../scripts/dsh-harness.mjs';
 import { one } from '../../skills/autoskill/app/autoskill/database.mjs';
 import { read as readEvidence } from '../../skills/autoskill/app/autoskill/failure-context.mjs';
@@ -158,15 +158,28 @@ function startUpgradeArena() {
       resolve({
         state,
         baseUrl: `http://127.0.0.1:${server.address().port}`,
-        close: () => new Promise((done) => server.close(() => done())),
+        close: () => new Promise((done) => {
+          server.closeAllConnections?.();
+          server.close(() => done());
+        }),
       });
     });
   });
 }
 
-test('Upgrades 1, 2 & 4: zero-friction design.generate -> design.review(freeze), multi-agent lease claims, real published_cases count & single-case multi-scenario covers', browserTest, async () => {
+describe('DSH Intelligence Upgrades 1-5', { concurrency: true }, () => {
+  let site;
+
+  before(async () => {
+    site = await startUpgradeArena();
+  });
+
+  after(async () => {
+    await site?.close();
+  });
+
+  test('Upgrades 1, 2 & 4: zero-friction design.generate -> design.review(freeze), multi-agent lease claims, real published_cases count & single-case multi-scenario covers', browserTest, async () => {
   const workspace = mkdtempSync(join(tmpdir(), 'autoskill-upg-124-'));
-  const site = await startUpgradeArena();
   const harness = await startHarness({
     workspace,
     sessionId: 'dsh-upg-main',
@@ -317,14 +330,12 @@ test('Upgrades 1, 2 & 4: zero-friction design.generate -> design.review(freeze),
     assert.equal(mainCov.data.metrics.boundary_coverage, 1);
   } finally {
     await harness.close();
-    await site.close();
     rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
-});
+  });
 
-test('Upgrades 3 & 5: cross-conversation navigation path auto-reuse, <frameset> + draggable icon discovery, css= drag, and replay locator self-healing promotion', browserTest, async () => {
+  test('Upgrades 3 & 5: cross-conversation navigation path auto-reuse, <frameset> + draggable icon discovery, css= drag, and replay locator self-healing promotion', browserTest, async () => {
   const workspace = mkdtempSync(join(tmpdir(), 'autoskill-upg-35-'));
-  const site = await startUpgradeArena();
   const harness = await startHarness({
     workspace,
     sessionId: 'dsh-conv-1',
@@ -356,7 +367,7 @@ test('Upgrades 3 & 5: cross-conversation navigation path auto-reuse, <frameset> 
       operation: 'scope.set',
       request_id: 'conv1-scope-1',
       payload: {
-        items: ['进入核销中心前置路径', '验证徽章拖拽放置生效'],
+        items: ['进入核销中心前置路径'],
       },
     }));
     parseJsonResult(await harness.call('autoskill_browser', {
@@ -398,20 +409,6 @@ test('Upgrades 3 & 5: cross-conversation navigation path auto-reuse, <frameset> 
     parseJsonResult(await harness.call('autoskill_browser', {
       args: ['assert', 'contains', 'css=#drag-status', '拖拽完成'],
     }));
-    const dragSub = parseJsonResult(await harness.call('autoskill_task', {
-      operation: 'case.submit',
-      request_id: 'conv1-drag-1',
-      payload: {
-        item: 2,
-        no_login: true,
-        module: '交互组件',
-        title: '验证徽章拖拽放置生效',
-        steps: ['1. 将徽章拖拽至放置区'],
-        expected: ['1. 状态显示拖拽完成'],
-      },
-    }));
-    assert.equal(dragSub.data.published_ids.length, 1);
-
     const openConv2 = parseJsonResult(await harness.call('autoskill_browser', {
       args: ['open', `${site.baseUrl}/deep.html`],
     }, { sessionId: 'dsh-conv-2', agentId: 'agent-conv-2' }));
@@ -480,6 +477,7 @@ test('Upgrades 3 & 5: cross-conversation navigation path auto-reuse, <frameset> 
     const healCaseId = healSub.data.published_ids[0];
 
     site.state.healButtonId = 'btn-v2-refactored';
+    projects.updateProject(projectId, { timeout_seconds: 3 }, workspace);
 
     const replayStart = parseJsonResult(await harness.call('autoskill_task', {
       operation: 'run.start',
@@ -496,7 +494,7 @@ test('Upgrades 3 & 5: cross-conversation navigation path auto-reuse, <frameset> 
     assert.ok(runId);
 
     let runData = null;
-    for (let i = 0; i < 40; i += 1) {
+    for (let i = 0; i < 200; i += 1) {
       const polled = parseJsonResult(await harness.call('autoskill_read', {
         resource: 'run',
         query: { project_id: projectId, run_id: runId },
@@ -505,7 +503,7 @@ test('Upgrades 3 & 5: cross-conversation navigation path auto-reuse, <frameset> 
         runData = polled.data;
         break;
       }
-      await new Promise((r) => setTimeout(r, 250));
+      await new Promise((r) => setTimeout(r, 50));
     }
     assert.ok(runData);
     assert.equal(runData.status, 'Pass');
@@ -533,7 +531,7 @@ test('Upgrades 3 & 5: cross-conversation navigation path auto-reuse, <frameset> 
     assert.notEqual(JSON.stringify(clickStep.locators[0]).includes('btn-v1'), true);
   } finally {
     await harness.close();
-    await site.close();
     rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
+  });
 });

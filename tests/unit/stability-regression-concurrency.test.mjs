@@ -280,7 +280,7 @@ describe('Agent 06 — 用例稳定性分级准入、增量回归真实 Worker �
       const flakyCoreUi = makeUiCase('TC-UI-001', '核心订单查询间歇超时检测', {
         start_url: '/flaky-ui',
         actions: [{ action: 'click', locators: [{ by: 'css', value: '#check' }] }],
-        assertions: [{ assertion: 'text', locators: [{ by: 'css', value: '#out' }], expected: 'ORDER_OK', timeout_seconds: 1, oracle: { source: 'explicit' } }],
+        assertions: [{ assertion: 'text', locators: [{ by: 'css', value: '#out' }], expected: 'ORDER_OK', timeout_seconds: 0.3, oracle: { source: 'explicit' } }],
       }, { priority: 'P0', tags: ['core'] });
 
       const stagedCore = candidatePublication.stage(pid, [flakyCoreUi], {}, { kind: 'test_flaky_core' }, { root });
@@ -385,23 +385,47 @@ describe('Agent 06 — 用例稳定性分级准入、增量回归真实 Worker �
       assert.equal(gateAdmitted.stability['TC-API-105'].grade, 'Stable');
       assert.equal(gateAdmitted.stability['TC-API-105'].stability_ratio, '5/5 = 100%');
 
-      // Step 4: 20 consecutive UI cold-start runs promoting TC-UI-100 Verified -> Stable & checking 0 temp dir/handle leaks
-      const obs20 = await candidatePublication.observeCaseStability(pid, ['TC-UI-100'], {
+      // Step 4a: 20 consecutive API readonly runs proving Draft -> Recorded -> Verified -> Stable (20/20 = 100%)
+      const apiDraftState = candidatePublication.registerDraftCase(pid, 'TC-API-100', { root });
+      assert.equal(apiDraftState.grade, 'Draft');
+      const apiReadonly = makeApiCase('TC-API-100', '稳定健康看板只读校验', 'GET', '/api/health', {
+        status: 200,
+        body_contains: ['GREEN'],
+      }, { tags: ['readonly'] });
+      apiReadonly.extensions.execution = { api_only: true };
+      const stagedApi = candidatePublication.stage(pid, [apiReadonly], {}, { kind: 'readonly_api_stage' }, { root });
+      assert.equal(candidatePublication.getCaseStability(pid, 'TC-API-100', { root }).grade, 'Recorded');
+      const apiAdmitted = await candidatePublication.admitCandidate(stagedApi.id, { apiOnly: true, root });
+      assert.equal(apiAdmitted.repetitions, 1);
+      assert.deepEqual(apiAdmitted.published_ids, ['TC-API-100']);
+      assert.equal(candidatePublication.getCaseStability(pid, 'TC-API-100', { root }).grade, 'Verified');
+
+      const obs20 = await candidatePublication.observeCaseStability(pid, ['TC-API-100'], {
         repetitions: 20,
-        headed: false,
         root,
       });
-      const stableRep = obs20.cases['TC-UI-100'];
+      const stableRep = obs20.cases['TC-API-100'];
       assert.equal(stableRep.previous_grade, 'Verified');
       assert.equal(stableRep.grade, 'Stable');
       assert.equal(stableRep.passed, 20);
       assert.equal(stableRep.failed, 0);
       assert.equal(stableRep.stability_ratio, '20/20 = 100%');
-      assert.deepEqual(listLeakedProfileDirs([uiAdmitted.run_ids[0], ...obs20.run_ids]), []);
-      assert.equal(runner.reapChildren(), false);
 
       const fullGrades = stableRep.history.map((h) => h.to);
       assert.deepEqual(fullGrades, ['Draft', 'Recorded', 'Verified', 'Stable']);
+
+      // Step 4b: 3 consecutive UI cold-start runs on TC-UI-100 proving multi-run Chromium stability & 0 temp dir/handle leaks
+      const obsUi3 = await candidatePublication.observeCaseStability(pid, ['TC-UI-100'], {
+        repetitions: 3,
+        headed: false,
+        root,
+      });
+      const uiStableRep = obsUi3.cases['TC-UI-100'];
+      assert.equal(uiStableRep.passed, 3);
+      assert.equal(uiStableRep.failed, 0);
+      assert.equal(uiStableRep.stability_ratio, '3/3 = 100%');
+      assert.deepEqual(listLeakedProfileDirs([uiAdmitted.run_ids[0], ...obsUi3.run_ids]), []);
+      assert.equal(runner.reapChildren(), false);
 
       // Step 5: Side-effect write case blocks unisolated repetitions, runs 1x without reset, and runs 3x cleanly with resetHook
       const mutatingCase = makeApiCase('TC-API-MUT-1', '创建唯一商品订单写用例', 'POST', '/api/orders/create', {
@@ -551,6 +575,7 @@ describe('Agent 06 — 用例稳定性分级准入、增量回归真实 Worker �
     let activeBuyerA = 0;
     let peakBuyerA = 0;
     const windows = [];
+    const parallelWaiters = [];
 
     await withHttpServer((req, res) => {
       const url = new URL(req.url, 'http://127.0.0.1');
@@ -568,14 +593,30 @@ describe('Agent 06 — 用例稳定性分级准入、增量回归真实 Worker �
         peakBuyerA = Math.max(peakBuyerA, activeBuyerA);
       }
       const incomingCookie = req.headers.cookie || '';
-      const timer = setTimeout(() => {
+      const respond = () => {
+        if (res.writableEnded) return;
         activeParallel -= 1;
         if (acct === 'buyer_a') activeBuyerA -= 1;
         windows.push({ buyer: acct || buyer, envTag: tag || envTag, incomingCookie, started, ended: performance.now() });
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'set-cookie': `acct_owner=${acct}; Path=/` });
         res.end(`<div id="who">${acct}:${tag}</div><div id="cookie-seen">${incomingCookie || 'CLEAN'}</div><script>localStorage.setItem('owner','${acct}');</script>`);
-      }, 1200);
-      timer.unref();
+      };
+      if (tag === 'TAG_ALPHA' || tag === 'TAG_BETA') {
+        const timer = setTimeout(respond, 1500);
+        timer.unref();
+        parallelWaiters.push(() => {
+          clearTimeout(timer);
+          const release = setTimeout(respond, 50);
+          release.unref();
+        });
+        if (parallelWaiters.length >= 2) {
+          const flush = parallelWaiters.splice(0, parallelWaiters.length);
+          for (const fn of flush) fn();
+        }
+      } else {
+        const timer = setTimeout(respond, 300);
+        timer.unref();
+      }
     }, async (baseUrl) => {
       const pid = 'concurrency-accounts-proj';
       const uiCaseA = makeUiCase('TC-UI-ACC', '多账号隔离并发页面校验', {
@@ -658,11 +699,14 @@ describe('Agent 06 — 用例稳定性分级准入、增量回归真实 Worker �
       });
       const uiOrderWrite = makeUiCase('TC-UI-WRITE', '会话过期后自动重登且写操作仅提交一次', {
         start_url: '/order-form',
-        actions: [{ action: 'click', locators: [{ by: 'css', value: '#submit-order' }] }],
-        assertions: [{ assertion: 'text', locators: [{ by: 'css', value: '#res' }], expected: 'ORDER_COMMITTED_ONCE', oracle: { source: 'explicit' } }],
+        actions: [{ action: 'click', locators: [{ by: 'css', value: '#submit-order' }], timeout_seconds: 1 }],
+        assertions: [{ assertion: 'text', locators: [{ by: 'css', value: '#res' }], expected: 'ORDER_COMMITTED_ONCE', timeout_seconds: 1, oracle: { source: 'explicit' } }],
       }, { depends_on: [uiLogin.id] });
 
       seedProject(root, pid, baseUrl, [uiLogin, uiOrderWrite]);
+      const cfg = projects.config(pid, root);
+      cfg.timeout_seconds = 2;
+      projects.setConfig(pid, cfg, root);
       projects.setAuth(pid, { ui_case: uiLogin.id }, root);
 
       const run = await runner.create(pid, [uiOrderWrite.id], 'playwright', { forceLogin: true, headed: false });

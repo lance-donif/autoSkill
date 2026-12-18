@@ -185,8 +185,6 @@ const SCROLL_INTO_VIEW_FN = (el) => {
   return false;
 };
 
-export const SCROLL_INTO_VIEW_JS = SCROLL_INTO_VIEW_FN.toString();
-
 export async function scrollTargetIntoView(node) {
   try {
     return Boolean(await node.evaluate(SCROLL_INTO_VIEW_FN));
@@ -1509,4 +1507,3 @@ PlaywrightDriver.prototype.sync_tabs = PlaywrightDriver.prototype.syncTabs;
 PlaywrightDriver.prototype.action_scope = PlaywrightDriver.prototype.actionScope;
 PlaywrightDriver.prototype.focus_hint = PlaywrightDriver.prototype.focusHint;
 
-export const scroll_target_into_view = scrollTargetIntoView;

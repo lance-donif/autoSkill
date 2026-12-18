@@ -482,10 +482,7 @@ export function resolveContext(projectOrUrl, {
 }
 
 export { getCase as case };
-export const read_knowledge = readKnowledge;
 export function readKnowledgeSection(projectId, file, sectionIdOrHeading) {
   return knowledgeFiles.readSection(projectId, file, sectionIdOrHeading);
 }
 
-export const read_knowledge_section = readKnowledgeSection;
-export const resolve_context = resolveContext;

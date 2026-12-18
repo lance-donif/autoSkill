@@ -276,8 +276,3 @@ export function recoverLightText(image, tensor) {
   return { width, height, data: grayToRgb(restoredGray, width, height) };
 }
 
-export const multi_otsu_three = multiOtsuThree;
-export const palette_validation = paletteValidation;
-export const restore_pixels = restorePixels;
-export const sparse_gray_line = sparseGrayLine;
-export const recover_light_text = recoverLightText;

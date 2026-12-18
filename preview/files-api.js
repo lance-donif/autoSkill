@@ -6,7 +6,6 @@ import { validateTasks } from './schedules-api.js';
 import { previewZip, readPreviewEntry } from './preview-zip.js';
 import { workspaceConflict, workspaceIdentity } from './workspace.js';
 
-export { previewZip };
 const MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 const verdicts = { pass: '通过', fail: '失败', not_run: '未执行', Pass: '通过', Fail: '失败', NotRun: '未执行' };
 const asText = (value) => value == null ? '' : typeof value === 'string' ? value : JSON.stringify(value);

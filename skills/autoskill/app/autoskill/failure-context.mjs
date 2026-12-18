@@ -651,6 +651,3 @@ export function validateDiagnoses(projectId, context, payload, root = workspace(
   };
 }
 
-export const build_manifest = buildManifest;
-export const workflow_context = workflowContext;
-export const validate_diagnoses = validateDiagnoses;

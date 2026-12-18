@@ -40,9 +40,6 @@ import {
   assertNoPostHocDesign,
 } from './testing/index.mjs';
 
-export { parser } from './cli-arguments.mjs';
-export { runner };
-
 const STATUS_TEXT = Object.freeze({ Pass: '通过', Fail: '失败', Blocked: '阻塞', Cancelled: '已取消' });
 const TASK_COMMANDS = new Set([
   'project', 'plan', 'case', 'record', 'browser', 'check', 'qa', 'login',
@@ -368,7 +365,6 @@ export async function waitForRun(runId, deadlineMs) {
     await delay(Math.min(300, Math.max(50, deadlineMs - now)));
   }
 }
-
 
 export async function settleRuns(target, waitSeconds, { assignAll = false, ensureReport = false } = {}) {
   if (!target.run_ids?.length) {
@@ -1169,10 +1165,6 @@ async function delegate(args, argv, reason) {
   if (reply.stdout) process.stdout.write(reply.stdout);
   if (reply.stderr) process.stderr.write(reply.stderr);
   return Number(reply.exit ?? 2);
-}
-
-export function undoMsys(args) {
-  return cliArguments.undoMsys(args, process.env.AUTOSKILL_MSYS_ROOT);
 }
 
 function initializeWorkspace() {

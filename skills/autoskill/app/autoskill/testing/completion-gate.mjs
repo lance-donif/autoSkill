@@ -256,15 +256,3 @@ export function evaluateCompletionGate({
     },
   };
 }
-
-export function assertCompletionAllowed(input = {}) {
-  const evaluation = evaluateCompletionGate(input);
-  if (!evaluation.can_complete) {
-    const reasons = evaluation.blockers.map((b) => b.message).join('; ');
-    const error = new Error(`Completion gate blocked COMPLETED: ${reasons}`);
-    error.code = 'COMPLETION_GATE_BLOCKED';
-    error.blockers = evaluation.blockers;
-    throw error;
-  }
-  return evaluation;
-}

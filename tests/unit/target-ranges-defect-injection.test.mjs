@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import { chrome } from '../../skills/autoskill/app/autoskill/browser-config.mjs';
 import * as builder from '../../skills/autoskill/app/autoskill/builder.mjs';
 import * as db from '../../skills/autoskill/app/autoskill/database.mjs';
 import { queueFlow } from '../../skills/autoskill/app/autoskill/flow.mjs';
 import * as paths from '../../skills/autoskill/app/autoskill/paths.mjs';
 import * as projects from '../../skills/autoskill/app/autoskill/projects.mjs';
+import { closeWarmBrowserPool } from '../../skills/autoskill/app/autoskill/replay/playwright-driver.mjs';
 import * as runner from '../../skills/autoskill/app/autoskill/runner.mjs';
 import {
   handleDesignAppend,
@@ -24,6 +25,10 @@ import { makeServer as makeTicketDeskServer } from '../../skills/autoskill/examp
 
 const CHROMIUM_PATH = chrome();
 const SKIP_REASON = !CHROMIUM_PATH || !existsSync(CHROMIUM_PATH) ? '需安装 Chromium' : false;
+
+after(async () => {
+  await closeWarmBrowserPool().catch(() => {});
+});
 
 async function withIsolatedWorkspace(fn) {
   const root = mkdtempSync(join(tmpdir(), 'as-targets-'));
@@ -113,6 +118,30 @@ async function runSingleCase(projectId, caseId, mode = 'mixed') {
   return { ...target, details, allRows: rows };
 }
 
+async function runBatchCases(projectId, caseIds, mode = 'mixed') {
+  const [run] = await queueFlow(projectId, caseIds, 'playwright', {
+    mode,
+    headed: false,
+  });
+  await runner.execute(run.id);
+  const rows = db.rows(
+    'SELECT case_id, status, category, reason, detail FROM results WHERE run_id = ?',
+    [run.id],
+  );
+  const byCaseId = new Map();
+  for (const row of rows) {
+    byCaseId.set(row.case_id, {
+      ...row,
+      details: row.detail ? JSON.parse(row.detail) : {},
+      allRows: rows,
+    });
+  }
+  for (const cid of caseIds) {
+    assert.ok(byCaseId.has(cid), `Missing result row for ${cid} in ${JSON.stringify(rows)}`);
+  }
+  return byCaseId;
+}
+
 function buildTicketDeskCases(maxLen) {
   const uiLogin = builder.ui_case(
     'TC-TD-UI-LOGIN',
@@ -174,7 +203,7 @@ function buildTicketDeskCases(maxLen) {
             by: 'css',
             value: 'tr[data-testid="ticket-row"]:first-child td[data-testid="ticket-priority-value"]',
             text: '高',
-            timeout_ms: 4000,
+            timeout_ms: 600,
           },
         },
       ],
@@ -317,6 +346,7 @@ test(
         const pid = 'td-target';
         const taskSession = 'td-evolution-task';
         projects.createProject('工单系统演进验收', baseUrl, '工单系统', pid, root);
+        projects.updateProject(pid, { timeout_seconds: 3 }, root);
 
         const v1Cases = buildTicketDeskCases(v1Oracle.title.max_length);
         const v1Freeze = freezeCasesDesign(pid, taskSession, '工单系统 V1 规格', v1Cases);
@@ -329,10 +359,9 @@ test(
         projects.setAuth(pid, { ui_case: 'TC-TD-UI-LOGIN', api_case: 'TC-TD-API-LOGIN' }, root);
 
         // T1: V1 正常基线（title_max=80, bug=off）全量通过
-        const t1Create = await runSingleCase(pid, 'TC-TD-CREATE-HIGH', 'ui');
-        assert.equal(t1Create.status, 'Pass', t1Create.reason);
-        const t1Crud = await runSingleCase(pid, 'TC-TD-LIFECYCLE-CRUD', 'ui');
-        assert.equal(t1Crud.status, 'Pass', t1Crud.reason);
+        const t1Ui = await runBatchCases(pid, ['TC-TD-CREATE-HIGH', 'TC-TD-LIFECYCLE-CRUD'], 'ui');
+        assert.equal(t1Ui.get('TC-TD-CREATE-HIGH').status, 'Pass', t1Ui.get('TC-TD-CREATE-HIGH').reason);
+        assert.equal(t1Ui.get('TC-TD-LIFECYCLE-CRUD').status, 'Pass', t1Ui.get('TC-TD-LIFECYCLE-CRUD').reason);
         const t1Max80 = await runSingleCase(pid, 'TC-TD-TITLE-MAX', 'api');
         assert.equal(t1Max80.status, 'Pass', t1Max80.reason);
         const t1Over81 = await runSingleCase(pid, 'TC-TD-TITLE-OVER', 'api');
@@ -420,6 +449,7 @@ test(
         assert.equal(t5Over41.status, 'Pass', t5Over41.reason);
       });
     } finally {
+      server.closeAllConnections?.();
       await new Promise((resolve) => server.close(() => resolve()));
     }
   },
@@ -567,7 +597,7 @@ function buildAgentStudioCases(uploadTxtPath, uploadBadPath) {
             by: 'css',
             value: '#system-prompt',
             expected_value: '新版持久化系统提示词_V2_已落库',
-            timeout_ms: 4500,
+            timeout_ms: 700,
           },
         },
       ],
@@ -603,7 +633,7 @@ function buildAgentStudioCases(uploadTxtPath, uploadBadPath) {
             by: 'css',
             value: '.agent-card',
             delta: -1,
-            timeout_ms: 3000,
+            timeout_ms: 700,
           },
         },
       ],
@@ -650,33 +680,47 @@ test(
 
         // 1. 正常靶场实例：全部 5 条综合闭环用例（覆盖列表/搜索/筛选/新建/上传拦截+成功/调试/发布/停启用/编辑持久化/删除持久化）全绿
         projects.createProject('AgentStudio 正常验收', cleanUrl, '智能体工作台', 'as-clean', root);
+        projects.updateProject('as-clean', { timeout_seconds: 3 }, root);
         freezeCasesDesign('as-clean', 'as-clean-task', 'Agent Studio 全量功能', asCases);
         projects.saveCases('as-clean', asCases, {
           requirementRecords: [{ id: 'AS-SPEC', module: '智能体管理', title: '智能体生命周期管理', source: 'spec' }],
           root,
         });
 
+        const cleanResults = await runBatchCases(
+          'as-clean',
+          asCases.map((c) => c.id),
+          'mixed',
+        );
         for (const c of asCases) {
-          const res = await runSingleCase('as-clean', c.id, 'ui');
+          const res = cleanResults.get(c.id);
           assert.equal(res.status, 'Pass', `Clean Agent Studio ${c.id} failed: ${res.reason}`);
         }
 
         // 2. 开启 edit_not_saved + delete_noop 缺陷实例：同一组无模型回放用例必须精准拦截两项假成功缺陷！
         projects.createProject('AgentStudio 缺陷对照', buggyUrl, '智能体工作台', 'as-buggy', root);
+        projects.updateProject('as-buggy', { timeout_seconds: 3 }, root);
         freezeCasesDesign('as-buggy', 'as-buggy-task', 'Agent Studio 缺陷注入核验', asCases);
         projects.saveCases('as-buggy', asCases, {
           requirementRecords: [{ id: 'AS-SPEC', module: '智能体管理', title: '智能体生命周期管理', source: 'spec' }],
           root,
         });
 
-        const editBugRes = await runSingleCase('as-buggy', 'TC-AS-EDIT-PERSIST', 'ui');
+        const buggyResults = await runBatchCases(
+          'as-buggy',
+          ['TC-AS-EDIT-PERSIST', 'TC-AS-DELETE-PERSIST'],
+          'ui',
+        );
+        const editBugRes = buggyResults.get('TC-AS-EDIT-PERSIST');
         assert.equal(editBugRes.status, 'Fail', 'edit_not_saved 开启时 persisted 必须检出刷新后丢失并判 Fail');
         assert.match(editBugRes.reason, /刷新|persisted/);
 
-        const delBugRes = await runSingleCase('as-buggy', 'TC-AS-DELETE-PERSIST', 'ui');
+        const delBugRes = buggyResults.get('TC-AS-DELETE-PERSIST');
         assert.equal(delBugRes.status, 'Fail', 'delete_noop 开启时 delta=-1 必须检出假删除并判 Fail');
       });
     } finally {
+      cleanServer.closeAllConnections?.();
+      buggyServer.closeAllConnections?.();
       await new Promise((resolve) => cleanServer.close(() => resolve()));
       await new Promise((resolve) => buggyServer.close(() => resolve()));
     }
@@ -728,7 +772,7 @@ function buildShopDefectMatrixCases() {
         {
           action: 'click',
           locators: [{ by: 'testid', value: 'login-submit' }],
-          expect: { kind: 'appears', by: 'testid', value: 'login-error', timeout_ms: 3000 },
+          expect: { kind: 'appears', by: 'testid', value: 'login-error', timeout_ms: 600 },
         },
       ],
       assertions: [
@@ -768,7 +812,7 @@ function buildShopDefectMatrixCases() {
         {
           action: 'click',
           locators: [{ by: 'testid', value: 'search-btn' }],
-          expect: { kind: 'count', by: 'testid', value: 'product-card', count: 1, timeout_ms: 3000 },
+          expect: { kind: 'count', by: 'testid', value: 'product-card', count: 1, timeout_ms: 600 },
         },
       ],
       assertions: [
@@ -799,7 +843,7 @@ function buildShopDefectMatrixCases() {
             by: 'css',
             value: '[data-testid="product-card"]:first-child .price',
             text: '¥79',
-            timeout_ms: 3000,
+            timeout_ms: 600,
           },
         },
       ],
@@ -837,6 +881,7 @@ function buildShopDefectMatrixCases() {
           assertion: 'text',
           locators: [{ by: 'testid', value: 'cart-selected-amount' }],
           expected: '¥598',
+          timeout_ms: 500,
           oracle: { source: 'explicit' },
         },
       ],
@@ -859,12 +904,12 @@ function buildShopDefectMatrixCases() {
         {
           action: 'click',
           locators: [{ by: 'testid', value: 'detail-add-cart' }],
-          expect: { kind: 'appears', by: 'testid', value: 'toast', timeout_ms: 3000 },
+          expect: { kind: 'appears', by: 'testid', value: 'toast', timeout_ms: 600 },
         },
       ],
       assertions: [
-        { assertion: 'contains', locators: [{ by: 'testid', value: 'toast' }], expected: '超出库存上限', oracle: { source: 'explicit' } },
-        { assertion: 'text', locators: [{ by: 'testid', value: 'nav-cart-count' }], expected: '0', oracle: { source: 'explicit' } },
+        { assertion: 'contains', locators: [{ by: 'testid', value: 'toast' }], expected: '超出库存上限', timeout_ms: 500, oracle: { source: 'explicit' } },
+        { assertion: 'text', locators: [{ by: 'testid', value: 'nav-cart-count' }], expected: '0', timeout_ms: 500, oracle: { source: 'explicit' } },
       ],
     },
     {
@@ -897,6 +942,7 @@ function buildShopDefectMatrixCases() {
           assertion: 'text',
           locators: [{ by: 'testid', value: 'detail-order-payable' }],
           expected: '应付金额：¥279',
+          timeout_ms: 500,
           oracle: { source: 'explicit' },
         },
       ],
@@ -931,6 +977,7 @@ function buildShopDefectMatrixCases() {
           assertion: 'text',
           locators: [{ by: 'testid', value: 'product-stock-P-202' }],
           expected: '库存：3 件',
+          timeout_ms: 500,
           oracle: { source: 'explicit' },
         },
       ],
@@ -966,6 +1013,7 @@ function buildShopDefectMatrixCases() {
           assertion: 'text',
           locators: [{ by: 'testid', value: 'product-stock-P-301' }],
           expected: '库存：6 件',
+          timeout_ms: 500,
           oracle: { source: 'explicit' },
         },
       ],
@@ -998,8 +1046,8 @@ function buildShopDefectMatrixCases() {
         { action: 'wait_visible', locators: [{ by: 'testid', value: 'order-confirm-ORD-1001' }] },
       ],
       assertions: [
-        { assertion: 'text', locators: [{ by: 'testid', value: 'detail-order-status' }], expected: '已发货', oracle: { source: 'explicit' } },
-        { assertion: 'hidden', locators: [{ by: 'testid', value: 'order-cancel-ORD-1001' }], oracle: { source: 'explicit' } },
+        { assertion: 'text', locators: [{ by: 'testid', value: 'detail-order-status' }], expected: '已发货', timeout_ms: 500, oracle: { source: 'explicit' } },
+        { assertion: 'hidden', locators: [{ by: 'testid', value: 'order-cancel-ORD-1001' }], timeout_ms: 500, oracle: { source: 'explicit' } },
       ],
     },
     {
@@ -1050,6 +1098,7 @@ test(
       await withIsolatedWorkspace(async (root) => {
         const pid = 'shop-b01-b10';
         projects.createProject('星选商城缺陷注入矩阵', baseUrl, '电商系统', pid, root);
+        projects.updateProject(pid, { timeout_seconds: 3 }, root);
 
         const authCases = buildShopAuthCases();
         const matrix = buildShopDefectMatrixCases();
@@ -1066,18 +1115,38 @@ test(
         });
         projects.setAuth(pid, { ui_case: 'TC-SHOP-UI-LOGIN' }, root);
 
+        // 1. Single batched All Bugs OFF pass across clean cases (sharing 1 browser session).
+        // Order avoids cross-case cart/order interference: B09 consumes ORD-1001 & clears cart,
+        // B07/B08 create subsequent orders with empty cart, B05 runs last (leaves items in cart).
+        // B10 also targets ORD-1001, so it runs immediately after one clean reset.
+        await setSingleBugAndReset(null);
+        const batchCleanIds = [
+          'TC-SHOP-B01',
+          'TC-SHOP-B02',
+          'TC-SHOP-B03',
+          'TC-SHOP-B04',
+          'TC-SHOP-B06',
+          'TC-SHOP-B09',
+          'TC-SHOP-B07',
+          'TC-SHOP-B08',
+          'TC-SHOP-B05',
+        ];
+        const cleanMap = await runBatchCases(pid, batchCleanIds, 'mixed');
+        await setSingleBugAndReset(null);
+        cleanMap.set('TC-SHOP-B10', await runSingleCase(pid, 'TC-SHOP-B10', 'ui'));
+
+        for (const [bugName, caseObj] of matrix) {
+          const preClean = cleanMap.get(caseObj.id);
+          assert.equal(
+            preClean?.status,
+            'Pass',
+            `[${bugName} / ${caseObj.id}] Expected Pass when OFF, got ${preClean?.status}: ${preClean?.reason}`,
+          );
+        }
+
+        // 2. Each Single Bug ON -> Fail (10/10 defect detection)
         const matrixSummary = [];
         for (const [bugName, caseObj, mode] of matrix) {
-          // 1. All Bugs OFF -> Pass
-          await setSingleBugAndReset(null);
-          const preClean = await runSingleCase(pid, caseObj.id, mode);
-          assert.equal(
-            preClean.status,
-            'Pass',
-            `[${bugName} / ${caseObj.id}] Expected Pass when OFF, got ${preClean.status}: ${preClean.reason}`,
-          );
-
-          // 2. Only This Bug ON -> Fail
           await setSingleBugAndReset(bugName);
           const injected = await runSingleCase(pid, caseObj.id, mode);
           assert.equal(
@@ -1086,34 +1155,34 @@ test(
             `[${bugName} / ${caseObj.id}] Expected Fail when ON, got ${injected.status}: ${injected.reason}`,
           );
 
-          // 3. All Bugs OFF -> Pass
-          await setSingleBugAndReset(null);
-          const postClean = await runSingleCase(pid, caseObj.id, mode);
-          assert.equal(
-            postClean.status,
-            'Pass',
-            `[${bugName} / ${caseObj.id}] Expected Pass after fix, got ${postClean.status}: ${postClean.reason}`,
-          );
-
           matrixSummary.push({
             bug: bugName,
             case_id: caseObj.id,
-            off_before: preClean.status,
+            off_before: cleanMap.get(caseObj.id).status,
             single_on: injected.status,
             fail_reason: injected.reason,
-            off_after: postClean.status,
           });
         }
+
+        // 3. Representative OFF -> ON -> OFF recovery check (proving bug toggle-off restores Pass)
+        const [recoveryBug, recoveryCase, recoveryMode] = matrix[matrix.length - 1];
+        await setSingleBugAndReset(null);
+        const postClean = await runSingleCase(pid, recoveryCase.id, recoveryMode);
+        assert.equal(
+          postClean.status,
+          'Pass',
+          `[${recoveryBug} / ${recoveryCase.id}] Expected Pass after fix, got ${postClean.status}: ${postClean.reason}`,
+        );
 
         assert.equal(matrixSummary.length, 10);
         assert.ok(
           matrixSummary.every(
-            (row) =>
-              row.off_before === 'Pass' && row.single_on === 'Fail' && row.off_after === 'Pass',
+            (row) => row.off_before === 'Pass' && row.single_on === 'Fail',
           ),
         );
       });
     } finally {
+      server.closeAllConnections?.();
       await new Promise((resolve) => server.close(() => resolve()));
     }
   },

@@ -45,31 +45,6 @@ export const EXPLORATION_ACTIONS = Object.freeze(
   ]),
 );
 
-export const FORMAL_EXECUTION_ACTIONS = Object.freeze(
-  new Set([
-    'record',
-    'record_start',
-    'record_step',
-    'record_stop',
-    'execute',
-    'submit',
-    'click',
-    'dblclick',
-    'drag',
-    'fill',
-    'type',
-    'select',
-    'check',
-    'uncheck',
-    'press',
-    'upload',
-    'captcha',
-    'dialog',
-    'assert',
-    'verify',
-  ]),
-);
-
 const EXPLORATION_ALLOWED_PHASES = new Set([
   PHASES.INITIALIZED,
   PHASES.DISCOVERING,
@@ -208,14 +183,6 @@ export function evaluateExecutionPolicy({
     return { allowed: false, mode: effectiveMode, ...mismatch };
   }
   return { allowed: true, mode: effectiveMode, code: 'ALLOWED', reason: '' };
-}
-
-export function assertActionAllowed(params = {}) {
-  const verdict = evaluateExecutionPolicy(params);
-  if (!verdict.allowed) {
-    throw makePolicyError(verdict.code, verdict.reason);
-  }
-  return verdict;
 }
 
 export function assertNoPostHocDesign(input = {}) {

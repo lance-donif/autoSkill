@@ -308,7 +308,3 @@ export function selectedEvent(message, keys, replies) {
   return keys.has(`${message.sessionId ?? ''}\0${params.requestId}`);
 }
 
-export const filtered_har = filteredHar;
-export const filtered_cdp = filteredCdp;
-export const event_keys = eventKeys;
-export const selected_event = selectedEvent;

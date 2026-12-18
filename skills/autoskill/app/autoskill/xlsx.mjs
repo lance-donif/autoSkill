@@ -20,7 +20,6 @@ const NS_CP = 'http://schemas.openxmlformats.org/package/2006/metadata/core-prop
 
 const REL_WORKSHEET = `${NS_OFFICE_REL}/worksheet`;
 const REL_STYLES = `${NS_OFFICE_REL}/styles`;
-const _REL_SHARED_STRINGS = `${NS_OFFICE_REL}/sharedStrings`;
 const REL_COMMENTS = `${NS_OFFICE_REL}/comments`;
 const REL_VML = `${NS_OFFICE_REL}/vmlDrawing`;
 const REL_DRAWING = `${NS_OFFICE_REL}/drawing`;
@@ -436,7 +435,6 @@ export class BarChart {
   }
 }
 
-export class MergedCell {}
 
 export class Cell {
   constructor(worksheet, row, column, value = null) {
@@ -1608,5 +1606,3 @@ export function sameWorkbook(first, second) {
   }
 }
 
-export const load_workbook = loadWorkbook;
-export const get_column_letter = getColumnLetter;

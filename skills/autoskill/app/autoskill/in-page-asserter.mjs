@@ -134,26 +134,6 @@ export function evaluateTableSumEquals({
   };
 }
 
-export function evaluatePercentageSum({ values = [], targetTotal = 100, tolerance = null } = {}) {
-  let sum = 0;
-  for (const item of values) {
-    const val = parseNumericValue(item, 'percentage');
-    if (val === null) {
-      return { passed: false, reason: 'invalid_percentage_value', actual: String(item ?? '') };
-    }
-    sum += val;
-  }
-  const tol = getTolerance('percentage_sum', values.length, tolerance);
-  const diff = Math.abs(sum - targetTotal);
-  return {
-    passed: diff <= tol + 1e-9,
-    expected: targetTotal,
-    actual: Number(sum.toFixed(4)),
-    diff: Number(diff.toFixed(4)),
-    tolerance: tol,
-  };
-}
-
 function tokenizeArithmetic(expr) {
   const tokens = [];
   let i = 0;

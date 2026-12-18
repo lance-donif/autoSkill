@@ -31,4 +31,3 @@ if (process.platform === 'linux') {
 }
 
 export const noReplace = noReplaceImpl;
-export const no_replace = noReplaceImpl;

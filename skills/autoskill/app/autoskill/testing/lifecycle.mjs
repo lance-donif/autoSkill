@@ -25,18 +25,6 @@ export const PHASES = Object.freeze({
   COMPLETED: 'COMPLETED',
 });
 
-export const PHASE_ORDER = Object.freeze([
-  PHASES.INITIALIZED,
-  PHASES.DISCOVERING,
-  PHASES.DESIGNING,
-  PHASES.REVIEWING,
-  PHASES.READY,
-  PHASES.EXECUTING,
-  PHASES.VERIFYING,
-  PHASES.AUDITING,
-  PHASES.COMPLETED,
-]);
-
 export const VALID_TRANSITIONS = Object.freeze({
   [PHASES.INITIALIZED]: Object.freeze([PHASES.DISCOVERING]),
   [PHASES.DISCOVERING]: Object.freeze([PHASES.DESIGNING]),
@@ -420,79 +408,6 @@ export function bindDesignFreeze(projectId, arg1 = {}, arg2 = {}) {
         design_hash: designHash,
         frozen_at: stamp,
         design: designPatch,
-        created_at: current.created_at || stamp,
-        updated_at: stamp,
-      };
-      writeLifecycleRow(next, scope.scopeKey, scope.root);
-      return next;
-    },
-    scope.root,
-  );
-}
-
-export function setActiveCase(projectId, caseId, arg1 = {}, arg2 = {}) {
-  const id = normalizeProjectId(projectId);
-  const scope = resolveLifecycleScope(arg1, arg2);
-  const cleanCaseId = cleanStr(caseId) || null;
-  return withNamedLock(
-    'lifecycles',
-    safeLockToken(id, scope.scopeKey),
-    () => {
-      const current = getLifecycle(id, scope);
-      const stamp = now();
-      const next = {
-        ...current,
-        task_id: scope.taskId,
-        session: scope.session,
-        active_case_id: cleanCaseId,
-        created_at: current.created_at || stamp,
-        updated_at: stamp,
-      };
-      writeLifecycleRow(next, scope.scopeKey, scope.root);
-      return next;
-    },
-    scope.root,
-  );
-}
-
-export function enterIncrementalDiscovery(projectId, arg1 = {}, arg2 = {}) {
-  const id = normalizeProjectId(projectId);
-  const scope = resolveLifecycleScope(arg1, arg2);
-  const targetPhase = cleanStr(scope.toPhase ?? scope.targetPhase) || PHASES.DISCOVERING;
-  if (!INCREMENTAL_ROLLBACK_TARGETS.has(targetPhase)) {
-    throw new Error(`Incremental rollback target must be DISCOVERING or DESIGNING (got: ${targetPhase})`);
-  }
-  return withNamedLock(
-    'lifecycles',
-    safeLockToken(id, scope.scopeKey),
-    () => {
-      const current = getLifecycle(id, scope);
-      if (!INCREMENTAL_ROLLBACK_ORIGINS.has(current.phase)) {
-        throw new Error(
-          `Incremental discovery can only be entered from EXECUTING, VERIFYING, or AUDITING phase (current: ${current.phase})`,
-        );
-      }
-      const stamp = now();
-      const round = current.discovery_round + 1;
-      const entry = {
-        from: current.phase,
-        to: targetPhase,
-        at: stamp,
-        reason: cleanStr(scope.reason) || 'incremental_discovery',
-        metadata: {
-          discovery_round: round,
-          previous_design_version: current.design_version,
-          previous_design_hash: current.design_hash,
-        },
-      };
-      const next = {
-        ...current,
-        task_id: scope.taskId,
-        session: scope.session,
-        phase: targetPhase,
-        discovery_round: round,
-        incremental_discovery: true,
-        history: [...current.history, entry],
         created_at: current.created_at || stamp,
         updated_at: stamp,
       };

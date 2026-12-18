@@ -1038,14 +1038,3 @@ export function projectDeliverySnapshot(projectId, {
   };
 }
 
-export const result_status = resultStatus;
-export const current_case_item = currentCaseItem;
-export const case_verdict = caseVerdict;
-export const observation_verdict = observationVerdict;
-export const logical_cases = logicalCases;
-export const account_display = accountDisplay;
-export const istqb_summary = istqbSummary;
-export const task_summary = taskSummary;
-export const run_snapshot = runSnapshot;
-export const recording_identity = recordingIdentity;
-export const recording_snapshot = recordingSnapshot;

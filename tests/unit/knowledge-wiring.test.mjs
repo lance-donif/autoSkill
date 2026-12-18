@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { readRoute } from '../../plugin/host-operations.mjs';
 import { toolDefinitions } from '../../plugin/host-tools.mjs';
 import * as knowledge from '../../skills/autoskill/app/autoskill/knowledge.mjs';
@@ -13,6 +14,7 @@ import * as paths from '../../skills/autoskill/app/autoskill/paths.mjs';
 import * as projects from '../../skills/autoskill/app/autoskill/projects.mjs';
 import * as appMod from '../../skills/autoskill/app/autoskill/server/app.mjs';
 
+const execFileAsync = promisify(execFile);
 const REPO_ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const CLI_ENTRY = join(REPO_ROOT, 'skills/autoskill/app/autoskill/cli.mjs');
 
@@ -70,6 +72,7 @@ describe('STAIR knowledge readSection & toc end-to-end wiring (plugin, HTTP, CLI
 
   after(async () => {
     if (server) {
+      server.closeAllConnections?.();
       await new Promise((done) => server.close(() => done()));
     }
     if (prevWorkspace === undefined) delete process.env.AUTOSKILL_WORKSPACE;
@@ -171,28 +174,32 @@ describe('STAIR knowledge readSection & toc end-to-end wiring (plugin, HTTP, CLI
     assert.ok(Array.isArray(listBody.knowledge));
   });
 
-  it('supports CLI knowledge toc [file] and knowledge read --section / --heading', () => {
-    const runCli = (args) => {
-      const out = execFileSync(process.execPath, [CLI_ENTRY, ...args], {
+  it('supports CLI knowledge toc [file] and knowledge read --section / --heading', async () => {
+    const runCli = async (args) => {
+      const { stdout } = await execFileAsync(process.execPath, [CLI_ENTRY, ...args], {
         env: { ...process.env, AUTOSKILL_WORKSPACE: workDir },
         encoding: 'utf8',
       });
-      return JSON.parse(out);
+      return JSON.parse(stdout);
     };
 
-    const tocAll = runCli(['knowledge', 'toc', projectId]);
-    assert.ok(tocAll.documents.some((d) => d.path === 'architecture.md'));
+    const expectedLeaf = knowledge.toc(projectId, 'architecture.md').documents[0].leaves
+      .find((l) => l.leaf_title.includes('异常重试策略'));
+    assert.ok(expectedLeaf?.section_id);
 
-    const tocOne = runCli(['knowledge', 'toc', projectId, 'architecture.md']);
+    const [tocAll, tocOne, secById, secByHeading] = await Promise.all([
+      runCli(['knowledge', 'toc', projectId]),
+      runCli(['knowledge', 'toc', projectId, 'architecture.md']),
+      runCli(['knowledge', 'read', projectId, 'architecture.md', '--section', expectedLeaf.section_id]),
+      runCli(['knowledge', 'read', projectId, 'architecture.md', '--heading', '1.1 异步回调超时']),
+    ]);
+
+    assert.ok(tocAll.documents.some((d) => d.path === 'architecture.md'));
     assert.equal(tocOne.documents.length, 1);
     const targetLeaf = tocOne.documents[0].leaves.find((l) => l.leaf_title.includes('异常重试策略'));
-    assert.ok(targetLeaf?.section_id);
-
-    const secById = runCli(['knowledge', 'read', projectId, 'architecture.md', '--section', targetLeaf.section_id]);
+    assert.equal(targetLeaf?.section_id, expectedLeaf.section_id);
     assert.equal(secById.section_id, targetLeaf.section_id);
     assert.match(secById.content, /DLQ_SHIPPING_EVENT/);
-
-    const secByHeading = runCli(['knowledge', 'read', projectId, 'architecture.md', '--heading', '1.1 异步回调超时']);
     assert.match(secByHeading.content, /RefundPoller/);
   });
 });

@@ -197,5 +197,4 @@ export function writeTask(snapshot, destination, options = {}) {
   };
 }
 
-export const write_text = writeText;
 export const write_task = writeTask;

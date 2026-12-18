@@ -49,4 +49,3 @@ export function reusable(stamp) {
   return Array.isArray(stamp) && stamp.length === 6 && stamp[5] !== null && stamp[5] !== undefined;
 }
 
-export const file_stamp = fileStamp;

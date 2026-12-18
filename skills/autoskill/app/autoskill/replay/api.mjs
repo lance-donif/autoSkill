@@ -12,7 +12,6 @@ import { configureHttpEnvironment } from '../paths.mjs';
 import * as secrets from '../secrets.mjs';
 import * as ir from './ir.mjs';
 
-export const VAR = /\{\{([A-Za-z_][A-Za-z0-9_:]*)\}\}/;
 const VAR_GLOBAL = /\{\{([A-Za-z_][A-Za-z0-9_:]*)\}\}/g;
 export const SENSITIVE = /(authorization|cookie|token|secret|password|passwd|api[-_]?key|credential|session)/i;
 export const MAX_BODY = 64 * 1024;
@@ -835,5 +834,3 @@ async function _runCaseScoped(client, caseObj, config, variables, { sendPrepared
   return outcome;
 }
 
-export const new_client = newClient;
-export const run_case = runCase;

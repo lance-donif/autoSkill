@@ -184,19 +184,6 @@ export function mergePages(existing, incoming) {
   };
 }
 
-export function deduplicatePages(pages) {
-  if (!Array.isArray(pages)) return [];
-  const map = new Map();
-  for (const page of pages) {
-    if (!page || typeof page !== 'object') continue;
-    const routePattern = normalizeRoutePattern(page.route_pattern || page.sample_url || page.url || '/');
-    const pageId = page.page_id || canonicalizePageId(routePattern, page.module, page.metadata);
-    const normalized = { ...page, page_id: pageId, route_pattern: routePattern };
-    map.set(pageId, mergePages(map.get(pageId), normalized));
-  }
-  return [...map.values()];
-}
-
 function controlDedupKey(control) {
   if (control.control_id) return control.control_id;
   const pageId = String(control.page_id || '');

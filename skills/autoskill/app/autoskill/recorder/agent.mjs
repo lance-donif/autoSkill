@@ -117,9 +117,6 @@ export function launchArgs(_allowedOrigins, stateFile = null, insecureTls = fals
   return { executablePath: browser || chrome(), stateFile, ignoreHTTPSErrors: insecureTls, headed: headed() };
 }
 
-export const launch_problem = launchProblem;
-export const launch_args = launchArgs;
-
 export function closeAllOwnedControllers() {
   let folder;
   try { folder = browserControl(); } catch { return 0; }

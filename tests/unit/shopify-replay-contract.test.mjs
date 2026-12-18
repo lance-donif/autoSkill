@@ -4,50 +4,95 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import { chrome } from '../../skills/autoskill/app/autoskill/browser-config.mjs';
 import * as ir from '../../skills/autoskill/app/autoskill/replay/ir.mjs';
-import { PlaywrightDriver } from '../../skills/autoskill/app/autoskill/replay/playwright-driver.mjs';
+import { closeWarmBrowserPool, PlaywrightDriver } from '../../skills/autoskill/app/autoskill/replay/playwright-driver.mjs';
 import * as ui from '../../skills/autoskill/app/autoskill/replay/ui.mjs';
 import { startAsyncDemoServer } from '../support/async-demo/server.mjs';
 
 const HAS_CHROME = Boolean(chrome());
+const RUN_LONG_SOAK = process.env.AUTOSKILL_LONG_SOAK_TESTS === '1';
 
-async function withDriver(baseUrl, fn) {
+let sharedCrud = null;
+let sharedFixtureServer = null;
+let sharedFixtureUrl = '';
+let sharedArena = null;
+let sharedDriver = null;
+let sharedConfig = null;
+let sharedEvidenceDir = '';
+
+before(async () => {
+  if (!HAS_CHROME) return;
   process.env.AUTOSKILL_BROWSER = 'system';
   process.env.AUTOSKILL_HEADED = '0';
-  const evidenceDir = mkdtempSync(join(tmpdir(), 'shopify-contract-ev-'));
-  const config = {
-    base_url: baseUrl,
-    allowed_origins: [new URL(baseUrl).origin],
+
+  sharedCrud = buildCrudFixtureServer();
+  sharedFixtureServer = createServer(sharedCrud.handler);
+  await new Promise((resolve) => sharedFixtureServer.listen(0, '127.0.0.1', resolve));
+  sharedFixtureUrl = `http://127.0.0.1:${sharedFixtureServer.address().port}`;
+
+  sharedArena = await startAsyncDemoServer({ port: 0 });
+  sharedEvidenceDir = mkdtempSync(join(tmpdir(), 'shopify-contract-ev-'));
+  sharedConfig = {
+    base_url: sharedFixtureUrl,
+    allowed_origins: [new URL(sharedFixtureUrl).origin, new URL(sharedArena.url).origin],
     timeout_seconds: 20,
     page_load_seconds: 90,
   };
-  const driver = new PlaywrightDriver(config, true);
-  await driver.reset(null, { targetUrl: baseUrl });
-  try {
-    return await fn(driver, config, evidenceDir);
-  } finally {
-    await driver.close();
-    rmSync(evidenceDir, { recursive: true, force: true });
+  sharedDriver = new PlaywrightDriver(sharedConfig, true);
+  await sharedDriver.reset(null, { targetUrl: sharedFixtureUrl });
+});
+
+after(async () => {
+  if (sharedDriver) {
+    await sharedDriver.close().catch(() => null);
+    sharedDriver = null;
   }
+  if (sharedEvidenceDir) {
+    rmSync(sharedEvidenceDir, { recursive: true, force: true });
+    sharedEvidenceDir = '';
+  }
+  if (sharedArena) {
+    const closeArena = sharedArena.close();
+    sharedArena.server?.closeAllConnections?.();
+    await closeArena;
+    sharedArena = null;
+  }
+  if (sharedFixtureServer) {
+    const closeFixture = new Promise((resolve) => sharedFixtureServer.close(() => resolve()));
+    sharedFixtureServer.closeAllConnections?.();
+    await closeFixture;
+    sharedFixtureServer = null;
+  }
+  await closeWarmBrowserPool().catch(() => null);
+});
+
+async function withSharedDriver(baseUrl, fn) {
+  if (!sharedDriver.browser?.isConnected?.() || !sharedDriver.page || sharedDriver.page.isClosed()) {
+    await sharedDriver.reset(null, { targetUrl: baseUrl });
+  }
+  sharedConfig.base_url = baseUrl;
+  sharedDriver.blocked = [];
+  sharedDriver._networkEntries = [];
+  sharedDriver._frameStack = [];
+  return fn(sharedDriver, sharedConfig, sharedEvidenceDir);
 }
 
 function runContractCase(baseUrl, caseObj) {
-  return withDriver(baseUrl, (driver, config, evidenceDir) =>
+  return withSharedDriver(baseUrl, (driver, config, evidenceDir) =>
     ui.runCase(driver, caseObj, config, evidenceDir, 'shot'),
   );
 }
 
-async function withLocalServer(handler, fn) {
-  const server = createServer(handler);
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const baseUrl = `http://127.0.0.1:${server.address().port}`;
-  try {
-    return await fn(baseUrl);
-  } finally {
-    await new Promise((resolve) => server.close(() => resolve()));
+async function resetArena(seed = {}) {
+  if (sharedDriver?.page && !sharedDriver.page.isClosed()) {
+    const curUrl = sharedDriver.page.url() || '';
+    if (sharedArena && curUrl.startsWith(sharedArena.url)) {
+      await sharedDriver.page.goto('about:blank').catch(() => null);
+    }
   }
+  sharedArena.resetState(seed);
 }
 
 function makeUiCase(id, startUrl, actions, assertions = [], timeoutSeconds = 10) {
@@ -134,6 +179,17 @@ function buildCrudFixtureServer() {
     persistedNickname: '初始昵称_V1',
     items: ['订单-A', '订单-B'],
   };
+  const resetState = () => {
+    state.saveCalls = 0;
+    state.falseDeleteCalls = 0;
+    state.ambiguousSaveCalls = 0;
+    state.occludedPayCalls = 0;
+    state.bizErrorCalls = 0;
+    state.fakePersistCalls = 0;
+    state.profileReloads = 0;
+    state.persistedNickname = '初始昵称_V1';
+    state.items = ['订单-A', '订单-B'];
+  };
   const postRoutes = createFixturePostRoutes(state);
 
   const handler = (req, res) => {
@@ -147,7 +203,7 @@ function buildCrudFixtureServer() {
     res.end(renderFixturePage(pathname, state));
   };
 
-  return { state, handler };
+  return { state, resetState, handler };
 }
 
 function renderFixturePage(pathname, state) {
@@ -209,630 +265,698 @@ function renderFixturePage(pathname, state) {
 }
 
 test('8 anti-false-pass negative tests: all 8 false-pass patterns are intercepted and marked Fail on real Chromium', { skip: !HAS_CHROME }, async (t) => {
-  const { state, handler } = buildCrudFixtureServer();
-  const fixtureServer = createServer(handler);
-  await new Promise((resolve) => fixtureServer.listen(0, '127.0.0.1', resolve));
-  const baseUrl = `http://127.0.0.1:${fixtureServer.address().port}`;
-  const arena = await startAsyncDemoServer({ port: 0 });
-  t.after(async () => {
-    await arena.close();
-    await new Promise((resolve) => fixtureServer.close(() => resolve()));
+  sharedCrud.resetState();
+  const { state } = sharedCrud;
+  const baseUrl = sharedFixtureUrl;
+  const arena = sharedArena;
+
+  await t.test('1. 保存前页面已经存在“保存成功”提示 -> transition/appears 立即拦截判定 Fail', async () => {
+    const c = makeUiCase('TC-NEG-01', `${baseUrl}/neg-1-preexisting-toast`, [
+      {
+        action: 'click',
+        target: { role: 'button', name: '保存' },
+        expect: {
+          kind: 'transition',
+          before: { text: '保存成功', visible: false },
+          after: { text: '保存成功', visible: true },
+          timeout_ms: 300,
+        },
+      },
+    ]);
+    const outcome = await runContractCase(baseUrl, c);
+    assert.equal(outcome.status, 'Fail', `unexpected: ${outcome.status} / ${outcome.category} / ${outcome.reason}`);
+    assert.equal(outcome.category, 'assertion_failed');
+    assert.match(outcome.reason, /before/);
+    assert.equal(state.saveCalls, 0);
   });
-    await t.test('1. 保存前页面已经存在“保存成功”提示 -> transition/appears 立即拦截判定 Fail', async () => {
-      const c = makeUiCase('TC-NEG-01', `${baseUrl}/neg-1-preexisting-toast`, [
-        {
-          action: 'click',
-          target: { role: 'button', name: '保存' },
-          expect: {
-            kind: 'transition',
-            before: { text: '保存成功', visible: false },
-            after: { text: '保存成功', visible: true },
-            timeout_ms: 2000,
-          },
+
+  await t.test('2. 删除按钮点击成功且弹出“已删除”，但列表记录仍然存在 -> delta/disappears 判定 Fail', async () => {
+    const cDelta = makeUiCase('TC-NEG-02A', `${baseUrl}/neg-2-fake-delete`, [
+      {
+        action: 'click',
+        target: { role: 'button', name: '删除记录101' },
+        expect: {
+          kind: 'delta',
+          by: 'css',
+          value: '.record-row',
+          delta: -1,
+          timeout_ms: 250,
         },
-      ]);
-      const outcome = await runContractCase(baseUrl, c);
+      },
+    ]);
+    const outDelta = await runContractCase(baseUrl, cDelta);
+    assert.equal(outDelta.status, 'Fail');
+    assert.equal(outDelta.category, 'assertion_failed');
+    assert.match(outDelta.reason, /实际变化=0/);
+
+    const cDisappears = makeUiCase('TC-NEG-02B', `${baseUrl}/neg-2-fake-delete`, [
+      {
+        action: 'click',
+        target: { role: 'button', name: '删除记录101' },
+        expect: {
+          kind: 'disappears',
+          by: 'testid',
+          value: 'row-101',
+          timeout_ms: 250,
+        },
+      },
+    ]);
+    const outDisappears = await runContractCase(baseUrl, cDisappears);
+    assert.equal(outDisappears.status, 'Fail');
+    assert.equal(outDisappears.category, 'assertion_failed');
+  });
+
+  await t.test('3. 页面存在两个相同名称的可见“保存”按钮 -> target_ambiguous 拒绝盲点判定 Fail', async () => {
+    const c = makeUiCase('TC-NEG-03', `${baseUrl}/neg-3-ambiguous-buttons`, [
+      {
+        action: 'click',
+        target: { role: 'button', name: '保存' },
+      },
+    ], [
+      { assertion: 'visible', by: 'role', value: 'heading', name: '基本信息' },
+    ]);
+    const outcome = await runContractCase(baseUrl, c);
+    assert.equal(outcome.status, 'Fail', `unexpected: ${outcome.status} / ${outcome.category} / ${outcome.reason}`);
+    assert.equal(outcome.category, 'target_ambiguous');
+    assert.match(outcome.reason, /target_ambiguous/);
+    assert.equal(state.ambiguousSaveCalls, 0);
+  });
+
+  await t.test('4. 目标按钮存在但被半透明弹窗/遮罩层遮挡 -> target_occluded 严禁 JS click 穿透判定 Fail', async () => {
+    const c = makeUiCase('TC-NEG-04', `${baseUrl}/neg-4-occluded-button`, [
+      {
+        action: 'click',
+        target: { role: 'button', name: '确认支付' },
+      },
+    ], [
+      { assertion: 'visible', by: 'css', value: '#modal-overlay' },
+    ]);
+    await withSharedDriver(baseUrl, async (driver, config, evidenceDir) => {
+      const outcome = await ui.runCase(driver, c, config, evidenceDir, 'shot');
       assert.equal(outcome.status, 'Fail', `unexpected: ${outcome.status} / ${outcome.category} / ${outcome.reason}`);
-      assert.equal(outcome.category, 'assertion_failed');
-      assert.match(outcome.reason, /before/);
-      assert.equal(state.saveCalls, 0);
+      assert.equal(outcome.category, 'target_occluded');
+      assert.match(outcome.reason, /target_occluded/);
+      const bypassed = await driver.page.evaluate(() => Boolean(window.__bypassClicked));
+      assert.equal(bypassed, false);
+      assert.equal(state.occludedPayCalls, 0);
     });
+  });
 
-    await t.test('2. 删除按钮点击成功且弹出“已删除”，但列表记录仍然存在 -> delta/disappears 判定 Fail', async () => {
-      const cDelta = makeUiCase('TC-NEG-02A', `${baseUrl}/neg-2-fake-delete`, [
-        {
-          action: 'click',
-          target: { role: 'button', name: '删除记录101' },
-          expect: {
-            kind: 'delta',
-            by: 'css',
-            value: '.record-row',
-            delta: -1,
-            timeout_ms: 800,
-          },
+  await t.test('5. 接口返回 HTTP 200 但 JSON 业务体为 { ok: false, code: "BIZ_ERR", message: "库存不足" } -> response 判定 Fail', async () => {
+    const c = makeUiCase('TC-NEG-05', `${baseUrl}/neg-5-http200-biz-error`, [
+      {
+        action: 'click',
+        target: { role: 'button', name: '提交订单' },
+        expect: {
+          kind: 'response',
+          url_contains: '/api/order-biz-err',
+          status: 200,
+          timeout_ms: 1500,
         },
-      ]);
-      const outDelta = await runContractCase(baseUrl, cDelta);
-      assert.equal(outDelta.status, 'Fail');
-      assert.equal(outDelta.category, 'assertion_failed');
-      assert.match(outDelta.reason, /实际变化=0/);
+      },
+    ]);
+    const outcome = await runContractCase(baseUrl, c);
+    assert.equal(outcome.status, 'Fail', `unexpected: ${outcome.status} / ${outcome.category} / ${outcome.reason}`);
+    assert.equal(outcome.category, 'assertion_failed');
+    assert.match(outcome.reason, /ok=false|库存不足/);
+    assert.equal(state.bizErrorCalls, 1);
+  });
 
-      const cDisappears = makeUiCase('TC-NEG-02B', `${baseUrl}/neg-2-fake-delete`, [
-        {
-          action: 'click',
-          target: { role: 'button', name: '删除记录101' },
-          expect: {
-            kind: 'disappears',
-            by: 'testid',
-            value: 'row-101',
-            timeout_ms: 800,
-          },
+  await t.test('6. 前端展示“修改成功”且内存 DOM 已改，但 persisted 刷新后恢复原值 -> 判定 Fail', async () => {
+    const reloadsBefore = state.profileReloads;
+    const c = makeUiCase('TC-NEG-06', `${baseUrl}/neg-6-fake-persist`, [
+      {
+        action: 'click',
+        target: { role: 'button', name: '假保存昵称' },
+        expect: {
+          kind: 'persisted',
+          by: 'testid',
+          value: 'nickname-val',
+          text: '未持久化新昵称',
+          timeout_ms: 1500,
         },
-      ]);
-      const outDisappears = await runContractCase(baseUrl, cDisappears);
-      assert.equal(outDisappears.status, 'Fail');
-      assert.equal(outDisappears.category, 'assertion_failed');
-    });
+      },
+    ]);
+    const outcome = await runContractCase(baseUrl, c);
+    assert.equal(outcome.status, 'Fail', `unexpected: ${outcome.status} / ${outcome.category} / ${outcome.reason}`);
+    assert.equal(outcome.category, 'assertion_failed');
+    assert.match(outcome.reason, /刷新后状态丢失/);
+    assert.ok(state.profileReloads >= reloadsBefore + 2);
+  });
 
-    await t.test('3. 页面存在两个相同名称的可见“保存”按钮 -> target_ambiguous 拒绝盲点判定 Fail', async () => {
-      const c = makeUiCase('TC-NEG-03', `${baseUrl}/neg-3-ambiguous-buttons`, [
-        {
-          action: 'click',
-          target: { role: 'button', name: '保存' },
+  await t.test('7. 上一轮 AI 回复包含目标关键词，本轮新回复不包含该关键词 -> reply_completed 判定 Fail', async () => {
+    await resetArena({ seed_previous_turn: '上一轮历史结论：ALPHA_ONLY_ROUND_1' });
+    const c = makeUiCase('TC-NEG-07', arena.url, [
+      { action: 'ai_begin', reply_selector: '[data-role="assistant"]' },
+      {
+        action: 'fill',
+        target: { role: 'textbox', name: '对话输入框' },
+        value: '请给出第二轮摘要 [round2-plain]',
+      },
+      {
+        action: 'click',
+        target: { role: 'button', name: '发送消息' },
+        expect: {
+          kind: 'reply_completed',
+          contains: 'ALPHA_ONLY_ROUND_1',
+          timeout_ms: 5000,
         },
-      ], [
-        { assertion: 'visible', by: 'role', value: 'heading', name: '基本信息' },
-      ]);
-      const outcome = await runContractCase(baseUrl, c);
-      assert.equal(outcome.status, 'Fail', `unexpected: ${outcome.status} / ${outcome.category} / ${outcome.reason}`);
-      assert.equal(outcome.category, 'target_ambiguous');
-      assert.match(outcome.reason, /target_ambiguous/);
-      assert.equal(state.ambiguousSaveCalls, 0);
-    });
+      },
+    ]);
+    const outcome = await runContractCase(arena.url, c);
+    assert.equal(outcome.status, 'Fail', `unexpected: ${outcome.status} / ${outcome.category} / ${outcome.reason}`);
+    assert.equal(outcome.category, 'assertion_failed');
+    assert.match(outcome.reason, /本轮新回复未包含 "ALPHA_ONLY_ROUND_1"/);
+    assert.equal(arena.getState().stats.duplicate_submissions, 0);
+  });
 
-    await t.test('4. 目标按钮存在但被半透明弹窗/遮罩层遮挡 -> target_occluded 严禁 JS click 穿透判定 Fail', async () => {
-      const c = makeUiCase('TC-NEG-04', `${baseUrl}/neg-4-occluded-button`, [
-        {
-          action: 'click',
-          target: { role: 'button', name: '确认支付' },
+  await t.test('8. 旧长任务 (job-1) 已完成，新提交的长任务 (job-2) 仍在执行中 -> task_completed 锁定新 job-2 判定 Fail 且不重复提交', async () => {
+    await resetArena({ seed_completed_job: '历史已完成任务' });
+    const c = makeUiCase('TC-NEG-08', arena.url, [
+      {
+        action: 'fill',
+        target: { role: 'textbox', name: '任务名称' },
+        value: '新提交长耗时任务',
+      },
+      {
+        action: 'fill',
+        target: { role: 'spinbutton', name: '任务耗时毫秒' },
+        value: '3000',
+      },
+      {
+        action: 'click',
+        target: { role: 'button', name: '提交长任务' },
+        expect: {
+          kind: 'task_completed',
+          timeout_ms: 300,
         },
-      ], [
-        { assertion: 'visible', by: 'css', value: '#modal-overlay' },
-      ]);
-      await withDriver(baseUrl, async (driver, config, evidenceDir) => {
-        const outcome = await ui.runCase(driver, c, config, evidenceDir, 'shot');
-        assert.equal(outcome.status, 'Fail', `unexpected: ${outcome.status} / ${outcome.category} / ${outcome.reason}`);
-        assert.equal(outcome.category, 'target_occluded');
-        assert.match(outcome.reason, /target_occluded/);
-        const bypassed = await driver.page.evaluate(() => Boolean(window.__bypassClicked));
-        assert.equal(bypassed, false);
-        assert.equal(state.occludedPayCalls, 0);
-      });
-    });
+      },
+    ]);
+    const outcome = await runContractCase(arena.url, c);
+    assert.equal(outcome.status, 'Fail', `unexpected: ${outcome.status} / ${outcome.category} / ${outcome.reason}`);
+    assert.equal(outcome.category, 'assertion_failed');
+    assert.match(outcome.reason, /job-2 仍在执行中/);
+    const snap = arena.getState();
+    assert.equal(snap.stats.job_submissions, 1);
+    assert.equal(snap.stats.duplicate_submissions, 0);
+  });
+});
 
-    await t.test('5. 接口返回 HTTP 200 但 JSON 业务体为 { ok: false, code: "BIZ_ERR", message: "库存不足" } -> response 判定 Fail', async () => {
-      const c = makeUiCase('TC-NEG-05', `${baseUrl}/neg-5-http200-biz-error`, [
-        {
-          action: 'click',
-          target: { role: 'button', name: '提交订单' },
-          expect: {
-            kind: 'response',
-            url_contains: '/api/order-biz-err',
-            status: 200,
-            timeout_ms: 3000,
-          },
-        },
-      ]);
-      const outcome = await runContractCase(baseUrl, c);
-      assert.equal(outcome.status, 'Fail', `unexpected: ${outcome.status} / ${outcome.category} / ${outcome.reason}`);
-      assert.equal(outcome.category, 'assertion_failed');
-      assert.match(outcome.reason, /ok=false|库存不足/);
-      assert.equal(state.bizErrorCalls, 1);
-    });
+test('10 business assertions & 7-stage structured action evidence pass end-to-end on real Chromium', { skip: !HAS_CHROME }, async () => {
+  sharedCrud.resetState();
+  const baseUrl = sharedFixtureUrl;
 
-    await t.test('6. 前端展示“修改成功”且内存 DOM 已改，但 persisted 刷新后恢复原值 -> 判定 Fail', async () => {
-      const reloadsBefore = state.profileReloads;
-      const c = makeUiCase('TC-NEG-06', `${baseUrl}/neg-6-fake-persist`, [
-        {
-          action: 'click',
-          target: { role: 'button', name: '假保存昵称' },
-          expect: {
-            kind: 'persisted',
-            by: 'testid',
-            value: 'nickname-val',
-            text: '未持久化新昵称',
-            timeout_ms: 4000,
-          },
+  const crudCase = makeUiCase(
+    'TC-POS-CRUD',
+    `${baseUrl}/pos-crud-contract`,
+    [
+      {
+        action: 'fill',
+        target: { role: 'textbox', name: '标题输入' },
+        value: '正式发布标题',
+      },
+      {
+        action: 'click',
+        target: { role: 'button', name: '保存草稿' },
+        expect: {
+          kind: 'transition',
+          before: { text: '保存成功', visible: false },
+          after: { text: '保存成功', visible: true },
+          timeout_ms: 3000,
         },
-      ]);
-      const outcome = await runContractCase(baseUrl, c);
-      assert.equal(outcome.status, 'Fail', `unexpected: ${outcome.status} / ${outcome.category} / ${outcome.reason}`);
-      assert.equal(outcome.category, 'assertion_failed');
-      assert.match(outcome.reason, /刷新后状态丢失/);
-      assert.ok(state.profileReloads >= reloadsBefore + 2);
-    });
-    await t.test('7. 上一轮 AI 回复包含目标关键词，本轮新回复不包含该关键词 -> reply_completed 判定 Fail', async () => {
-      arena.resetState({ seed_previous_turn: '上一轮历史结论：ALPHA_ONLY_ROUND_1' });
-      const c = makeUiCase('TC-NEG-07', arena.url, [
-        { action: 'ai_begin', reply_selector: '[data-role="assistant"]' },
+      },
+      {
+        action: 'click',
+        target: { role: 'button', name: '新增订单' },
+        expect: {
+          kind: 'delta',
+          by: 'css',
+          value: '.order-item',
+          delta: 1,
+          timeout_ms: 4000,
+        },
+      },
+      {
+        action: 'click',
+        target: { role: 'button', name: '移除首单' },
+        expect: {
+          kind: 'disappears',
+          text: '订单-A',
+          timeout_ms: 4000,
+        },
+      },
+    ],
+    [
+      { assertion: 'appears', by: 'css', value: '#order-list', allow_existing: true },
+      { assertion: 'count', by: 'css', value: '.order-item', expected: { eq: 2, min: 1, max: 5 } },
+    ],
+  );
+
+  const crudOutcome = await runContractCase(baseUrl, crudCase);
+  assert.equal(crudOutcome.status, 'Pass');
+  assert.equal(crudOutcome.actions_total, 4);
+  assert.equal(crudOutcome.actions_verified, 4);
+  assert.equal(crudOutcome.assertions_total, 5);
+  assert.equal(crudOutcome.assertions_passed, 5);
+  assert.equal(crudOutcome.cold_replay, true);
+  assert.equal(crudOutcome.evidence_complete, true);
+  assert.equal(crudOutcome.action_evidence.length, 4);
+  for (const ev of crudOutcome.action_evidence) {
+    assert.equal(ev.execution_count, 1);
+    assert.equal(ev.verified, true);
+    assert.ok(typeof ev.duration_ms === 'number');
+    assert.ok(ev.before && ev.after);
+    assert.ok(Array.isArray(ev.network_receipt));
+  }
+
+  const persistCase = makeUiCase(
+    'TC-POS-PERSIST',
+    `${baseUrl}/neg-6-fake-persist`,
+    [
+      {
+        action: 'click',
+        target: { role: 'button', name: '真保存昵称' },
+        expect: {
+          kind: 'response',
+          url_contains: '/api/real-nickname',
+          status: 200,
+          code: 0,
+          timeout_ms: 3000,
+        },
+      },
+    ],
+    [
+      {
+        assertion: 'changed',
+        by: 'testid',
+        value: 'nickname-val',
+        to: '真实持久化昵称_V2',
+        timeout_ms: 3000,
+      },
+      {
+        assertion: 'persisted',
+        by: 'testid',
+        value: 'nickname-val',
+        text: '真实持久化昵称_V2',
+        timeout_ms: 5000,
+      },
+    ],
+  );
+  const persistOutcome = await runContractCase(baseUrl, persistCase);
+  assert.equal(persistOutcome.status, 'Pass', `persist failed: ${persistOutcome.reason} ${JSON.stringify(persistOutcome.assertions)}`);
+  assert.equal(persistOutcome.evidence_complete, true);
+  assert.equal(persistOutcome.assertions_total, 3);
+  assert.equal(persistOutcome.assertions_passed, 3);
+  assert.ok(persistOutcome.action_evidence[0].network_receipt.some((r) => r.url.includes('/api/real-nickname') && r.status === 200));
+});
+
+test('async-demo offline arena: multi-turn, append bubbles, delayed, pause/resume, SSE drop reconnect, job progress, fail/cancel & artifact download', { skip: !HAS_CHROME }, async (t) => {
+  const arena = sharedArena;
+
+  await t.test('多轮对话 + 追加式消息 + 延迟回复 + 中途暂停自动恢复 + JSON 回复 + SSE 断线自动重连', async () => {
+    await resetArena();
+    const chatCase = makeUiCase(
+      'TC-ASYNC-CHAT',
+      arena.url,
+      [
         {
           action: 'fill',
           target: { role: 'textbox', name: '对话输入框' },
-          value: '请给出第二轮摘要 [round2-plain]',
+          value: '第一轮流式消息',
         },
         {
           action: 'click',
           target: { role: 'button', name: '发送消息' },
           expect: {
             kind: 'reply_completed',
-            contains: 'ALPHA_ONLY_ROUND_1',
-            timeout_ms: 5000,
+            contains: ['收到第 1 轮输入', '[STREAM-OK]'],
+            timeout_ms: 8000,
           },
-        },
-      ]);
-      const outcome = await runContractCase(arena.url, c);
-      assert.equal(outcome.status, 'Fail', `unexpected: ${outcome.status} / ${outcome.category} / ${outcome.reason}`);
-      assert.equal(outcome.category, 'assertion_failed');
-      assert.match(outcome.reason, /本轮新回复未包含 "ALPHA_ONLY_ROUND_1"/);
-      assert.equal(arena.getState().stats.duplicate_submissions, 0);
-    });
-
-    await t.test('8. 旧长任务 (job-1) 已完成，新提交的长任务 (job-2) 仍在执行中 -> task_completed 锁定新 job-2 判定 Fail 且不重复提交', async () => {
-      arena.resetState({ seed_completed_job: '历史已完成任务' });
-      const c = makeUiCase('TC-NEG-08', arena.url, [
-        {
-          action: 'fill',
-          target: { role: 'textbox', name: '任务名称' },
-          value: '新提交长耗时任务',
         },
         {
           action: 'fill',
-          target: { role: 'spinbutton', name: '任务耗时毫秒' },
-          value: '8000',
+          target: { role: 'textbox', name: '对话输入框' },
+          value: '第二轮追加气泡 [append]',
         },
         {
           action: 'click',
-          target: { role: 'button', name: '提交长任务' },
+          target: { role: 'button', name: '发送消息' },
           expect: {
-            kind: 'task_completed',
-            timeout_ms: 900,
+            kind: 'reply_completed',
+            contains: ['第 2 轮第一段分析', '[APPEND-OK]'],
+            timeout_ms: 8000,
           },
         },
-      ]);
-      const outcome = await runContractCase(arena.url, c);
-      assert.equal(outcome.status, 'Fail', `unexpected: ${outcome.status} / ${outcome.category} / ${outcome.reason}`);
-      assert.equal(outcome.category, 'assertion_failed');
-      assert.match(outcome.reason, /job-2 仍在执行中/);
-      const snap = arena.getState();
-      assert.equal(snap.stats.job_submissions, 1);
-      assert.equal(snap.stats.duplicate_submissions, 0);
-    });
-});
-
-test('10 business assertions & 7-stage structured action evidence pass end-to-end on real Chromium', { skip: !HAS_CHROME }, async () => {
-  const { handler } = buildCrudFixtureServer();
-  await withLocalServer(handler, async (baseUrl) => {
-    const crudCase = makeUiCase(
-      'TC-POS-CRUD',
-      `${baseUrl}/pos-crud-contract`,
-      [
         {
           action: 'fill',
-          target: { role: 'textbox', name: '标题输入' },
-          value: '正式发布标题',
+          target: { role: 'textbox', name: '对话输入框' },
+          value: '第三轮延迟思考 [delay:200]',
         },
         {
           action: 'click',
-          target: { role: 'button', name: '保存草稿' },
+          target: { role: 'button', name: '发送消息' },
           expect: {
-            kind: 'transition',
-            before: { text: '保存成功', visible: false },
-            after: { text: '保存成功', visible: true },
-            timeout_ms: 3000,
+            kind: 'reply_completed',
+            contains: '[DELAY-OK]',
+            timeout_ms: 8000,
           },
         },
-        {
-          action: 'click',
-          target: { role: 'button', name: '新增订单' },
-          expect: {
-            kind: 'delta',
-            by: 'css',
-            value: '.order-item',
-            delta: 1,
-            timeout_ms: 4000,
-          },
-        },
-        {
-          action: 'click',
-          target: { role: 'button', name: '移除首单' },
-          expect: {
-            kind: 'disappears',
-            text: '订单-A',
-            timeout_ms: 4000,
-          },
-        },
-      ],
-      [
-        { assertion: 'appears', by: 'css', value: '#order-list', allow_existing: true },
-        { assertion: 'count', by: 'css', value: '.order-item', expected: { eq: 2, min: 1, max: 5 } },
-      ],
-    );
-
-    const crudOutcome = await runContractCase(baseUrl, crudCase);
-    assert.equal(crudOutcome.status, 'Pass');
-    assert.equal(crudOutcome.actions_total, 4);
-    assert.equal(crudOutcome.actions_verified, 4);
-    assert.equal(crudOutcome.assertions_total, 5);
-    assert.equal(crudOutcome.assertions_passed, 5);
-    assert.equal(crudOutcome.cold_replay, true);
-    assert.equal(crudOutcome.evidence_complete, true);
-    assert.equal(crudOutcome.action_evidence.length, 4);
-    for (const ev of crudOutcome.action_evidence) {
-      assert.equal(ev.execution_count, 1);
-      assert.equal(ev.verified, true);
-      assert.ok(typeof ev.duration_ms === 'number');
-      assert.ok(ev.before && ev.after);
-      assert.ok(Array.isArray(ev.network_receipt));
-    }
-
-    const persistCase = makeUiCase(
-      'TC-POS-PERSIST',
-      `${baseUrl}/neg-6-fake-persist`,
-      [
-        {
-          action: 'click',
-          target: { role: 'button', name: '真保存昵称' },
-          expect: {
-            kind: 'response',
-            url_contains: '/api/real-nickname',
-            status: 200,
-            code: 0,
-            timeout_ms: 3000,
-          },
-        },
-      ],
-      [
-        {
-          assertion: 'changed',
-          by: 'testid',
-          value: 'nickname-val',
-          to: '真实持久化昵称_V2',
-          timeout_ms: 3000,
-        },
-        {
-          assertion: 'persisted',
-          by: 'testid',
-          value: 'nickname-val',
-          text: '真实持久化昵称_V2',
-          timeout_ms: 5000,
-        },
-      ],
-    );
-    const persistOutcome = await runContractCase(baseUrl, persistCase);
-    assert.equal(persistOutcome.status, 'Pass', `persist failed: ${persistOutcome.reason} ${JSON.stringify(persistOutcome.assertions)}`);
-    assert.equal(persistOutcome.evidence_complete, true);
-    assert.equal(persistOutcome.assertions_total, 3);
-    assert.equal(persistOutcome.assertions_passed, 3);
-    assert.ok(persistOutcome.action_evidence[0].network_receipt.some((r) => r.url.includes('/api/real-nickname') && r.status === 200));
-  });
-});
-
-test('async-demo offline arena: multi-turn, append bubbles, delayed, pause/resume, SSE drop reconnect, job progress, fail/cancel & artifact download', { skip: !HAS_CHROME }, async (t) => {
-  const arena = await startAsyncDemoServer({ port: 8793 }).catch(() => startAsyncDemoServer({ port: 0 }));
-  t.after(async () => {
-    await arena.close();
-  });
-    await t.test('多轮对话 + 追加式消息 + 延迟回复 + 中途暂停自动恢复 + JSON 回复 + SSE 断线自动重连', async () => {
-      arena.resetState();
-      const chatCase = makeUiCase(
-        'TC-ASYNC-CHAT',
-        arena.url,
-        [
-          {
-            action: 'fill',
-            target: { role: 'textbox', name: '对话输入框' },
-            value: '第一轮流式消息',
-          },
-          {
-            action: 'click',
-            target: { role: 'button', name: '发送消息' },
-            expect: {
-              kind: 'reply_completed',
-              contains: ['收到第 1 轮输入', '[STREAM-OK]'],
-              timeout_ms: 8000,
-            },
-          },
-          {
-            action: 'fill',
-            target: { role: 'textbox', name: '对话输入框' },
-            value: '第二轮追加气泡 [append]',
-          },
-          {
-            action: 'click',
-            target: { role: 'button', name: '发送消息' },
-            expect: {
-              kind: 'reply_completed',
-              contains: ['第 2 轮第一段分析', '[APPEND-OK]'],
-              timeout_ms: 8000,
-            },
-          },
-          {
-            action: 'fill',
-            target: { role: 'textbox', name: '对话输入框' },
-            value: '第三轮延迟思考 [delay:450]',
-          },
-          {
-            action: 'click',
-            target: { role: 'button', name: '发送消息' },
-            expect: {
-              kind: 'reply_completed',
-              contains: '[DELAY-OK]',
-              timeout_ms: 8000,
-            },
-          },
-          {
-            action: 'fill',
-            target: { role: 'textbox', name: '对话输入框' },
-            value: '第四轮暂停后继续 [pause-auto]',
-          },
-          {
-            action: 'click',
-            target: { role: 'button', name: '发送消息' },
-            expect: {
-              kind: 'reply_completed',
-              contains: ['暂停前首段流式输出', '[PAUSE-RESUME-OK]'],
-              timeout_ms: 10000,
-            },
-          },
-          {
-            action: 'fill',
-            target: { role: 'textbox', name: '对话输入框' },
-            value: '第五轮 SSE 断线恢复 [drop-sse]',
-          },
-          {
-            action: 'click',
-            target: { role: 'button', name: '发送消息' },
-            expect: {
-              kind: 'reply_completed',
-              contains: ['断线期间服务端持续生成', '[SSE-RECONNECT-OK]'],
-              timeout_ms: 10000,
-            },
-          },
-          { action: 'ai_begin', reply_selector: '[data-role="assistant"]' },
-          {
-            action: 'fill',
-            target: { role: 'textbox', name: '对话输入框' },
-            value: '第六轮手动暂停后点击继续 [pause-manual]',
-          },
-          {
-            action: 'click',
-            target: { role: 'button', name: '发送消息' },
-            expect: {
-              kind: 'appears',
-              target: { css: '[data-testid="chat-status"][data-turn-status="paused"]' },
-              text: 'paused',
-              timeout_ms: 6000,
-            },
-          },
-          {
-            action: 'click',
-            target: { role: 'button', name: '继续生成' },
-            expect: {
-              kind: 'reply_completed',
-              contains: ['等待手动恢复首段', '[MANUAL-RESUME-OK]'],
-              timeout_ms: 8000,
-            },
-          },
-          {
-            action: 'fill',
-            target: { role: 'textbox', name: '对话输入框' },
-            value: '第七轮结构化响应 [json]',
-          },
-          {
-            action: 'click',
-            target: { role: 'button', name: '发送消息' },
-            expect: {
-              kind: 'reply_completed',
-              json: { verdict: 'approved', turn: 7, ok: true },
-              timeout_ms: 8000,
-            },
-          },
-        ],
-        [],
-        15,
-      );
-
-      const outcome = await runContractCase(arena.url, chatCase);
-      assert.equal(outcome.status, 'Pass', `pass failed: ${outcome.status} / ${outcome.category} / ${outcome.reason}`);
-      assert.equal(outcome.evidence_complete, true);
-      const snap = arena.getState();
-      assert.equal(snap.turns.length, 7);
-      assert.equal(snap.stats.duplicate_submissions, 0);
-      assert.ok(snap.stats.sse_drops_triggered >= 1);
-      const uniqueTurnIds = new Set(snap.turns.map((turn) => turn.turn_id));
-      const uniqueMsgIds = new Set(snap.messages.map((msg) => msg.message_id));
-      assert.equal(uniqueTurnIds.size, 7);
-      assert.equal(uniqueMsgIds.size, snap.messages.length);
-    });
-
-    await t.test('长任务 SSE 断线恢复 + 0%→30%→70%→100% 终态 + 本地结果文件下载与 SHA256 核验 + 失败/取消状态', async () => {
-      arena.resetState();
-      const jobCase = makeUiCase('TC-ASYNC-JOB', arena.url, [
         {
           action: 'fill',
-          target: { role: 'textbox', name: '任务名称' },
-          value: '断线重连批处理 [drop-sse]',
+          target: { role: 'textbox', name: '对话输入框' },
+          value: '第四轮暂停后继续 [pause-auto]',
         },
         {
           action: 'click',
-          target: { role: 'button', name: '提交长任务' },
+          target: { role: 'button', name: '发送消息' },
           expect: {
-            kind: 'task_completed',
-            has_artifact: true,
-            result_contains: '100%',
+            kind: 'reply_completed',
+            contains: ['暂停前首段流式输出', '[PAUSE-RESUME-OK]'],
             timeout_ms: 10000,
           },
         },
         {
+          action: 'fill',
+          target: { role: 'textbox', name: '对话输入框' },
+          value: '第五轮 SSE 断线恢复 [drop-sse]',
+        },
+        {
           action: 'click',
-          target: { role: 'button', name: '校验结果文件' },
+          target: { role: 'button', name: '发送消息' },
           expect: {
-            kind: 'appears',
-            by: 'testid',
-            value: 'artifact-preview',
-            text: 'VERIFIED_JOB_1',
-            timeout_ms: 5000,
+            kind: 'reply_completed',
+            contains: ['断线期间服务端持续生成', '[SSE-RECONNECT-OK]'],
+            timeout_ms: 10000,
           },
         },
-      ]);
-
-      const outcome = await runContractCase(arena.url, jobCase);
-      assert.equal(outcome.status, 'Pass', `pass failed: ${outcome.status} / ${outcome.category} / ${outcome.reason}`);
-      assert.equal(outcome.evidence_complete, true);
-
-      const snap = arena.getState();
-      assert.equal(snap.jobs.length, 1);
-      assert.equal(snap.stats.duplicate_submissions, 0);
-      assert.ok(snap.stats.sse_drops_triggered >= 1);
-
-      const job = snap.jobs[0];
-      const dlResp = await fetch(`${arena.url}${job.artifact.download_url}`);
-      assert.equal(dlResp.status, 200);
-      const dlBuf = Buffer.from(await dlResp.arrayBuffer());
-      const actualSha = createHash('sha256').update(dlBuf).digest('hex');
-      assert.equal(actualSha, job.artifact.sha256);
-      const dlJson = JSON.parse(dlBuf.toString('utf8'));
-      assert.equal(dlJson.job_id, 'job-1');
-      assert.equal(dlJson.status, 'succeeded');
-
-      // Verify failing job causes task_completed to Fail immediately on terminal error.
-      const failJobCase = makeUiCase('TC-ASYNC-JOB-FAIL', arena.url, [
+        { action: 'ai_begin', reply_selector: '[data-role="assistant"]' },
         {
           action: 'fill',
-          target: { role: 'textbox', name: '任务名称' },
-          value: '异常批处理任务 [fail]',
+          target: { role: 'textbox', name: '对话输入框' },
+          value: '第六轮手动暂停后点击继续 [pause-manual]',
         },
         {
           action: 'click',
-          target: { role: 'button', name: '提交长任务' },
+          target: { role: 'button', name: '发送消息' },
           expect: {
-            kind: 'task_completed',
+            kind: 'appears',
+            target: { css: '[data-testid="chat-status"][data-turn-status="paused"]' },
+            text: 'paused',
             timeout_ms: 6000,
           },
         },
-      ]);
-      const failOutcome = await runContractCase(arena.url, failJobCase);
-      assert.equal(failOutcome.status, 'Fail');
-      assert.match(failOutcome.reason, /job-2.*failed/);
-
-      // Verify user cancellation transitions job to cancelled.
-      arena.resetState();
-      const cancelCase = makeUiCase('TC-ASYNC-JOB-CANCEL', arena.url, [
-        {
-          action: 'fill',
-          target: { role: 'textbox', name: '任务名称' },
-          value: '待取消长任务 [cancel]',
-        },
         {
           action: 'click',
-          target: { role: 'button', name: '提交长任务' },
+          target: { role: 'button', name: '继续生成' },
           expect: {
-            kind: 'appears',
-            by: 'role',
-            value: 'button',
-            name: '取消任务',
-            timeout_ms: 5000,
+            kind: 'reply_completed',
+            contains: ['等待手动恢复首段', '[MANUAL-RESUME-OK]'],
+            timeout_ms: 8000,
           },
         },
         {
-          action: 'click',
-          target: { role: 'button', name: '取消任务' },
-          expect: {
-            kind: 'appears',
-            target: { css: '[data-job-status="cancelled"]' },
-            text: '状态: cancelled',
-            timeout_ms: 5000,
-          },
-        },
-      ]);
-      const cancelOutcome = await runContractCase(arena.url, cancelCase);
-      assert.equal(cancelOutcome.status, 'Pass');
-      assert.equal(arena.getState().jobs[0].status, 'cancelled');
-      assert.equal(arena.getState().stats.duplicate_submissions, 0);
-    });
-});
-
-test('async-demo >300s (305,000ms) real wall-clock timer wait test on real Chromium without fake clock', { skip: !HAS_CHROME }, async () => {
-  const arena = await startAsyncDemoServer({ port: 0 });
-  try {
-    const realDurationMs = 305_000;
-    const longCase = makeUiCase(
-      'TC-ASYNC-LONG-305S',
-      arena.url,
-      [
-        {
           action: 'fill',
-          target: { role: 'textbox', name: '任务名称' },
-          value: '超长305秒离线确定性任务 [long-305s]',
-        },
-        {
-          action: 'fill',
-          target: { role: 'spinbutton', name: '任务耗时毫秒' },
-          value: String(realDurationMs),
+          target: { role: 'textbox', name: '对话输入框' },
+          value: '第七轮结构化响应 [json]',
         },
         {
           action: 'click',
-          target: { role: 'button', name: '提交长任务' },
+          target: { role: 'button', name: '发送消息' },
           expect: {
-            kind: 'task_completed',
-            has_artifact: true,
-            result_contains: '100%',
-            timeout_ms: 360_000,
-          },
-        },
-        {
-          action: 'click',
-          target: { role: 'button', name: '校验结果文件' },
-          expect: {
-            kind: 'appears',
-            by: 'testid',
-            value: 'artifact-preview',
-            text: 'VERIFIED_JOB_1',
-            timeout_ms: 10_000,
+            kind: 'reply_completed',
+            json: { verdict: 'approved', turn: 7, ok: true },
+            timeout_ms: 8000,
           },
         },
       ],
       [],
-      370,
+      15,
     );
 
-    const wallStart = Date.now();
-    const outcome = await runContractCase(arena.url, longCase);
-    const wallElapsedMs = Date.now() - wallStart;
+    const outcome = await runContractCase(arena.url, chatCase);
+    assert.equal(outcome.status, 'Pass', `pass failed: ${outcome.status} / ${outcome.category} / ${outcome.reason}`);
+    assert.equal(outcome.evidence_complete, true);
+    const snap = arena.getState();
+    assert.equal(snap.turns.length, 7);
+    assert.equal(snap.stats.duplicate_submissions, 0);
+    assert.ok(snap.stats.sse_drops_triggered >= 1);
+    const uniqueTurnIds = new Set(snap.turns.map((turn) => turn.turn_id));
+    const uniqueMsgIds = new Set(snap.messages.map((msg) => msg.message_id));
+    assert.equal(uniqueTurnIds.size, 7);
+    assert.equal(uniqueMsgIds.size, snap.messages.length);
+  });
 
-    assert.equal(outcome.status, 'Pass', `305s real wait failed: ${outcome.reason || ''}`);
-    assert.ok(
-      wallElapsedMs >= 300_000,
-      `Expected real wall-clock wait >= 300000ms, got ${wallElapsedMs}ms`,
-    );
-    assert.equal(outcome.actions_total, 4);
-    assert.equal(outcome.actions_verified, 4);
-    assert.equal(outcome.assertions_total, 2);
-    assert.equal(outcome.assertions_passed, 2);
+  await t.test('长任务 SSE 断线恢复 + 0%→30%→70%→100% 终态 + 本地结果文件下载与 SHA256 核验 + 失败/取消状态', async () => {
+    await resetArena();
+    const jobCase = makeUiCase('TC-ASYNC-JOB', arena.url, [
+      {
+        action: 'fill',
+        target: { role: 'textbox', name: '任务名称' },
+        value: '断线重连批处理 [drop-sse]',
+      },
+      {
+        action: 'fill',
+        target: { role: 'spinbutton', name: '任务耗时毫秒' },
+        value: '200',
+      },
+      {
+        action: 'click',
+        target: { role: 'button', name: '提交长任务' },
+        expect: {
+          kind: 'task_completed',
+          has_artifact: true,
+          result_contains: '100%',
+          timeout_ms: 10000,
+        },
+      },
+      {
+        action: 'click',
+        target: { role: 'button', name: '校验结果文件' },
+        expect: {
+          kind: 'appears',
+          by: 'testid',
+          value: 'artifact-preview',
+          text: 'VERIFIED_JOB_1',
+          timeout_ms: 5000,
+        },
+      },
+    ]);
+
+    const outcome = await runContractCase(arena.url, jobCase);
+    assert.equal(outcome.status, 'Pass', `pass failed: ${outcome.status} / ${outcome.category} / ${outcome.reason}`);
     assert.equal(outcome.evidence_complete, true);
 
     const snap = arena.getState();
-    assert.equal(snap.stats.job_submissions, 1);
+    assert.equal(snap.jobs.length, 1);
     assert.equal(snap.stats.duplicate_submissions, 0);
-    assert.equal(snap.jobs[0].status, 'succeeded');
-    assert.equal(snap.jobs[0].progress, 100);
+    assert.ok(snap.stats.sse_drops_triggered >= 1);
 
-    const artifactResp = await fetch(`${arena.url}${snap.jobs[0].artifact.download_url}`);
-    assert.equal(artifactResp.status, 200);
-    const artifactJson = await artifactResp.json();
-    assert.equal(artifactJson.job_id, 'job-1');
-    assert.ok(artifactJson.elapsed_ms >= 300_000);
-  } finally {
-    await arena.close();
-  }
+    const job = snap.jobs[0];
+    const dlResp = await fetch(`${arena.url}${job.artifact.download_url}`);
+    assert.equal(dlResp.status, 200);
+    const dlBuf = Buffer.from(await dlResp.arrayBuffer());
+    const actualSha = createHash('sha256').update(dlBuf).digest('hex');
+    assert.equal(actualSha, job.artifact.sha256);
+    const dlJson = JSON.parse(dlBuf.toString('utf8'));
+    assert.equal(dlJson.job_id, 'job-1');
+    assert.equal(dlJson.status, 'succeeded');
+
+    // Verify failing job causes task_completed to Fail immediately on terminal error.
+    const failJobCase = makeUiCase('TC-ASYNC-JOB-FAIL', arena.url, [
+      {
+        action: 'fill',
+        target: { role: 'textbox', name: '任务名称' },
+        value: '异常批处理任务 [fail]',
+      },
+      {
+        action: 'fill',
+        target: { role: 'spinbutton', name: '任务耗时毫秒' },
+        value: '150',
+      },
+      {
+        action: 'click',
+        target: { role: 'button', name: '提交长任务' },
+        expect: {
+          kind: 'task_completed',
+          timeout_ms: 6000,
+        },
+      },
+    ]);
+    const failOutcome = await runContractCase(arena.url, failJobCase);
+    assert.equal(failOutcome.status, 'Fail');
+    assert.match(failOutcome.reason, /job-2.*failed/);
+
+    // Verify user cancellation transitions job to cancelled.
+    await resetArena();
+    const cancelCase = makeUiCase('TC-ASYNC-JOB-CANCEL', arena.url, [
+      {
+        action: 'fill',
+        target: { role: 'textbox', name: '任务名称' },
+        value: '待取消长任务 [cancel]',
+      },
+      {
+        action: 'click',
+        target: { role: 'button', name: '提交长任务' },
+        expect: {
+          kind: 'appears',
+          by: 'role',
+          value: 'button',
+          name: '取消任务',
+          timeout_ms: 5000,
+        },
+      },
+      {
+        action: 'click',
+        target: { role: 'button', name: '取消任务' },
+        expect: {
+          kind: 'appears',
+          target: { css: '[data-job-status="cancelled"]' },
+          text: '状态: cancelled',
+          timeout_ms: 5000,
+        },
+      },
+    ]);
+    const cancelOutcome = await runContractCase(arena.url, cancelCase);
+    assert.equal(cancelOutcome.status, 'Pass');
+    assert.equal(arena.getState().jobs[0].status, 'cancelled');
+    assert.equal(arena.getState().stats.duplicate_submissions, 0);
+  });
+});
+
+test('async-demo >300s timeout_ms (320,000ms) contract plumbing passes quickly on real Chromium', { skip: !HAS_CHROME }, async () => {
+  await resetArena();
+  const arena = sharedArena;
+  const longTimeoutMs = 320_000;
+  const shortDurationMs = 250;
+  const longConfigCase = makeUiCase(
+    'TC-ASYNC-LONG-TIMEOUT-CONFIG',
+    arena.url,
+    [
+      {
+        action: 'fill',
+        target: { role: 'textbox', name: '任务名称' },
+        value: '超长超时配置透传校验任务',
+      },
+      {
+        action: 'fill',
+        target: { role: 'spinbutton', name: '任务耗时毫秒' },
+        value: String(shortDurationMs),
+      },
+      {
+        action: 'click',
+        target: { role: 'button', name: '提交长任务' },
+        expect: {
+          kind: 'task_completed',
+          has_artifact: true,
+          result_contains: '100%',
+          timeout_ms: longTimeoutMs,
+        },
+      },
+      {
+        action: 'click',
+        target: { role: 'button', name: '校验结果文件' },
+        expect: {
+          kind: 'appears',
+          by: 'testid',
+          value: 'artifact-preview',
+          text: 'VERIFIED_JOB_1',
+          timeout_ms: 5000,
+        },
+      },
+    ],
+    [],
+    330,
+  );
+
+  assert.ok(longConfigCase.extensions.automation.actions[2].expect.timeout_ms > 300_000);
+  const outcome = await runContractCase(arena.url, longConfigCase);
+  assert.equal(outcome.status, 'Pass', `>300s timeout plumbing failed: ${outcome.reason || ''}`);
+  assert.equal(outcome.actions_total, 4);
+  assert.equal(outcome.actions_verified, 4);
+  assert.equal(outcome.assertions_total, 2);
+  assert.equal(outcome.assertions_passed, 2);
+  assert.equal(outcome.evidence_complete, true);
+
+  const snap = arena.getState();
+  assert.equal(snap.stats.job_submissions, 1);
+  assert.equal(snap.stats.duplicate_submissions, 0);
+  assert.equal(snap.jobs[0].status, 'succeeded');
+  assert.equal(snap.jobs[0].progress, 100);
+
+  const artifactResp = await fetch(`${arena.url}${snap.jobs[0].artifact.download_url}`);
+  assert.equal(artifactResp.status, 200);
+  const artifactJson = await artifactResp.json();
+  assert.equal(artifactJson.job_id, 'job-1');
+});
+
+test('async-demo >300s (305,000ms) real wall-clock timer wait test on real Chromium without fake clock', { skip: !HAS_CHROME || !RUN_LONG_SOAK }, async () => {
+  await resetArena();
+  const arena = sharedArena;
+  const realDurationMs = 305_000;
+  const longCase = makeUiCase(
+    'TC-ASYNC-LONG-305S',
+    arena.url,
+    [
+      {
+        action: 'fill',
+        target: { role: 'textbox', name: '任务名称' },
+        value: '超长305秒离线确定性任务 [long-305s]',
+      },
+      {
+        action: 'fill',
+        target: { role: 'spinbutton', name: '任务耗时毫秒' },
+        value: String(realDurationMs),
+      },
+      {
+        action: 'click',
+        target: { role: 'button', name: '提交长任务' },
+        expect: {
+          kind: 'task_completed',
+          has_artifact: true,
+          result_contains: '100%',
+          timeout_ms: 360_000,
+        },
+      },
+      {
+        action: 'click',
+        target: { role: 'button', name: '校验结果文件' },
+        expect: {
+          kind: 'appears',
+          by: 'testid',
+          value: 'artifact-preview',
+          text: 'VERIFIED_JOB_1',
+          timeout_ms: 10_000,
+        },
+      },
+    ],
+    [],
+    370,
+  );
+
+  const wallStart = Date.now();
+  const outcome = await runContractCase(arena.url, longCase);
+  const wallElapsedMs = Date.now() - wallStart;
+
+  assert.equal(outcome.status, 'Pass', `305s real wait failed: ${outcome.reason || ''}`);
+  assert.ok(
+    wallElapsedMs >= 300_000,
+    `Expected real wall-clock wait >= 300000ms, got ${wallElapsedMs}ms`,
+  );
+  assert.equal(outcome.actions_total, 4);
+  assert.equal(outcome.actions_verified, 4);
+  assert.equal(outcome.assertions_total, 2);
+  assert.equal(outcome.assertions_passed, 2);
+  assert.equal(outcome.evidence_complete, true);
+
+  const snap = arena.getState();
+  assert.equal(snap.stats.job_submissions, 1);
+  assert.equal(snap.stats.duplicate_submissions, 0);
+  assert.equal(snap.jobs[0].status, 'succeeded');
+  assert.equal(snap.jobs[0].progress, 100);
+
+  const artifactResp = await fetch(`${arena.url}${snap.jobs[0].artifact.download_url}`);
+  assert.equal(artifactResp.status, 200);
+  const artifactJson = await artifactResp.json();
+  assert.equal(artifactJson.job_id, 'job-1');
+  assert.ok(artifactJson.elapsed_ms >= 300_000);
 });

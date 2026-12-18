@@ -6,7 +6,7 @@ export const isWindows = process.platform === 'win32';
 export const POINTER_SIZE = koffi.sizeof('void *');
 export const INVALID_HANDLE_VALUE = (1n << BigInt(POINTER_SIZE * 8)) - 1n;
 
-export const Overlapped = isWindows ? koffi.struct('Overlapped', {
+const Overlapped = isWindows ? koffi.struct('Overlapped', {
   Internal: 'uintptr_t',
   InternalHigh: 'uintptr_t',
   Offset: 'uint32_t',
@@ -43,7 +43,7 @@ export const ExtendedLimits = isWindows ? koffi.struct('ExtendedLimits', {
   peak_job: 'uintptr_t',
 }) : null;
 
-export const FileTime = isWindows ? koffi.struct('FileTime', {
+const FileTime = isWindows ? koffi.struct('FileTime', {
   dwLowDateTime: 'uint32_t',
   dwHighDateTime: 'uint32_t',
 }) : null;

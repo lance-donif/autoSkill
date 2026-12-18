@@ -1,6 +1,6 @@
 // Compute inventory diffs (added/modified/removed pages, features, controls, constraint changes) and persist revisions.
 import { createHash } from 'node:crypto';
-import { init, newId, now, one, rows, withConnection } from '../database.mjs';
+import { init, newId, now, one, withConnection } from '../database.mjs';
 import { workspace } from '../paths.mjs';
 import { getInventory, parseInventoryJson } from './catalog.mjs';
 import { InventoryError, normalizeConstraintSource, unwrapConstraints } from './constraints.mjs';
@@ -237,19 +237,6 @@ export function getLatestRevision(projectId, opts = {}) {
     root,
   );
   return hydrateRevision(row);
-}
-
-export function listRevisions(projectId, opts = {}) {
-  const cleanProjectId = String(projectId || '').trim();
-  if (!cleanProjectId) throw new InventoryError('INVALID_PROJECT_ID', 'projectId is required');
-  const root = opts.root || workspace();
-  init(root);
-  const limit = Number.isInteger(opts.limit) && opts.limit > 0 ? opts.limit : 50;
-  return rows(
-    'SELECT * FROM inventory_revisions WHERE project_id = ? ORDER BY created_at DESC, revision_id DESC LIMIT ?',
-    [cleanProjectId, limit],
-    root,
-  ).map(hydrateRevision);
 }
 
 export function createRevision(projectId, opts = {}) {

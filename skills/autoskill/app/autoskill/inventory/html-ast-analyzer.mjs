@@ -264,8 +264,3 @@ export function analyzeHtmlAst(html, url = '') {
   }
   return analyzeFallback(html, url);
 }
-
-export function isCheerioAstActive() {
-  const cheerio = loadCheerio();
-  return Boolean(cheerio && typeof cheerio.load === 'function');
-}

@@ -80,4 +80,3 @@ export function migrate(connection, root = workspace()) {
 }
 
 export const from_folder = fromFolder;
-export const check_id = checkId;

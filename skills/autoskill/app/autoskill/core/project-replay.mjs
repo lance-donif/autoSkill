@@ -187,5 +187,3 @@ export async function runApi(projectDir) {
   requireValid(p);
   return results;
 }
-
-export const run_api = runApi;

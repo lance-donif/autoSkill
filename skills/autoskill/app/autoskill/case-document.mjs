@@ -361,11 +361,3 @@ export function apply(caseObj, value) {
   return caseObj;
 }
 
-export const _steps = extractSteps;
-export const prose_text = proseText;
-export const comparable_document = comparableDocument;
-export const technical_steps = technicalSteps;
-export const functional_steps = functionalSteps;
-export const functional_expected = functionalExpected;
-export const functional_description = functionalDescription;
-export const functional_preconditions = functionalPreconditions;

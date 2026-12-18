@@ -186,5 +186,3 @@ export function reportProject(projectDir) {
   writeFileSync(join(p, 'output/测试执行报告.md'), reportText, 'utf8');
   return reportText;
 }
-
-export { exportProject as export, reportProject as report };

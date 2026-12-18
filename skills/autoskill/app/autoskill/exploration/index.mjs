@@ -8,18 +8,6 @@ export {
   loadExplorationCheckpoint,
   saveExplorationCheckpoint,
 } from './checkpoint.mjs';
-export {
-  createExplorer,
-  resumeExploration,
-  stepExploration,
-} from './explorer.mjs';
-export {
-  computeControlHash,
-  computePageFingerprint,
-  computeStateSignature,
-  isSamePageState,
-  normalizeControlSignature,
-} from './fingerprint.mjs';
 export { ExplorationFrontier } from './frontier.mjs';
 export {
   classifyActionSafety,

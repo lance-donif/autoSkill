@@ -293,10 +293,6 @@ export async function _dispatch(token) {
   }
 }
 
-export function alive(pid) {
-  return runner.processAlive(pid);
-}
-
 export async function sweep({ fromDeletion = false } = {}) {
   reapDispatchers();
   reapExecutors();
@@ -570,9 +566,6 @@ export class Worker {
     }
   }
 }
-
-export const ensure_worker = ensureWorker;
-export const start_queued = startQueued;
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const execIdx = process.argv.indexOf('--exec-run');
