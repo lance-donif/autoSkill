@@ -539,11 +539,67 @@ function cleanLeadingActions(startUrl, actions, { hasSetup }) {
   return [resolvedStart, cleaned];
 }
 
+function sanitizePrefixStep(step) {
+  if (!isRecord(step) || typeof step.action !== 'string' || Object.hasOwn(step, 'assertion')) return null;
+  const { mode: _mode, recording_result: _rr, ...clean } = step;
+  return structuredClone(clean);
+}
+
+function stepPrefixSignature(step) {
+  if (!isRecord(step)) return '';
+  return JSON.stringify({
+    action: step.action || '',
+    url: step.url || '',
+    locators: step.locators || null,
+    context: step.context || null,
+    frame_url: step.frame_url || '',
+    value: step.value ?? null,
+    key: step.key ?? null,
+  });
+}
+
+export function applySharedPrefix(startUrl, actions, rec, setup = []) {
+  const rawPrefix = Array.isArray(rec?.prefix_actions)
+    ? rec.prefix_actions
+    : (Array.isArray(rec?.nav_prefix?.prefix_actions) ? rec.nav_prefix.prefix_actions : []);
+  const prefix = rawPrefix.map(sanitizePrefixStep).filter(Boolean);
+  if (!prefix.length || (Array.isArray(setup) && setup.length > 0)) {
+    return [startUrl, actions, 0];
+  }
+  const alreadyPrepended = actions.length >= prefix.length
+    && prefix.every((step, idx) => stepPrefixSignature(step) === stepPrefixSignature(actions[idx]));
+  const merged = alreadyPrepended ? actions : [...prefix, ...actions];
+  const prefixStart = String(rec?.prefix_start_url || rec?.nav_prefix?.entry_url || '').trim();
+  const effectiveStart = prefixStart || startUrl;
+  return [effectiveStart, merged, alreadyPrepended ? 0 : prefix.length];
+}
+
+function filterSupersededAssertionSteps(assertionSteps) {
+  let lastPassIdx = -1;
+  for (let i = 0; i < assertionSteps.length; i += 1) {
+    const s = assertionSteps[i];
+    if (!isRecord(s?.recording_result) || s.recording_result.passed !== false) {
+      lastPassIdx = i;
+    }
+  }
+  const effective = [];
+  let superseded = 0;
+  for (let i = 0; i < assertionSteps.length; i += 1) {
+    const s = assertionSteps[i];
+    if (isRecord(s?.recording_result) && s.recording_result.passed === false && i < lastPassIdx) {
+      superseded += 1;
+      continue;
+    }
+    effective.push(s);
+  }
+  return { effective, superseded };
+}
+
 export function buildReplayEvidenceDetail(cleanedActions, checks, { coldReplay = true } = {}) {
   const businessActions = cleanedActions.filter((s) => isRecord(s) && !Object.hasOwn(s, 'assertion'));
   const inlineExpects = businessActions.filter((s) => isRecord(s.expect));
   const inlineAssertions = cleanedActions.filter((s) => isRecord(s) && Object.hasOwn(s, 'assertion'));
-  const allAssertionSteps = [...inlineAssertions, ...checks];
+  const { effective: allAssertionSteps } = filterSupersededAssertionSteps([...inlineAssertions, ...checks]);
   const passedExplicit = allAssertionSteps.filter(
     (s) => !isRecord(s.recording_result) || s.recording_result.passed !== false,
   ).length;
@@ -566,15 +622,23 @@ export function buildReplayEvidenceDetail(cleanedActions, checks, { coldReplay =
 }
 
 function recordingVerification(rec, cleanedActions, checks) {
-  const observations = rec.steps.filter((s) => Object.hasOwn(s, 'recording_result')).map((s) => s.recording_result);
-  const hasAssertion = rec.steps.some((s) => Object.hasOwn(s, 'assertion') || isRecord(s?.expect));
+  const inlineAssertions = cleanedActions.filter((s) => isRecord(s) && Object.hasOwn(s, 'assertion'));
+  const survivingAssertionSteps = [...inlineAssertions, ...checks];
+  const { effective: effectiveSteps, superseded } = filterSupersededAssertionSteps(survivingAssertionSteps);
+  const observations = effectiveSteps
+    .filter((s) => Object.hasOwn(s, 'recording_result'))
+    .map((s) => s.recording_result);
+  const hasAssertion = survivingAssertionSteps.length > 0
+    || cleanedActions.some((s) => isRecord(s?.expect))
+    || rec.steps.some((s) => Object.hasOwn(s, 'assertion') || isRecord(s?.expect));
   const verification = hasAssertion ? 'verified' : 'unverified';
   const detail = buildReplayEvidenceDetail(cleanedActions, checks, { coldReplay: true });
   const extensions = { verification };
   if (observations.length || hasAssertion) {
     extensions.recording_result = {
-      status: observations.some((row) => !row.passed) ? 'Fail' : 'Pass',
+      status: observations.some((row) => row?.passed === false) ? 'Fail' : 'Pass',
       assertions: observations,
+      ...(superseded > 0 ? { superseded_failures: superseded } : {}),
       ...detail,
       detail,
     };
@@ -596,7 +660,8 @@ export function build(projectId, rec, har, state, title, moduleName = '', catego
   const auth = projects.auth(projectId);
   const [actions, checks] = splitSteps(rec.steps);
   const setup = rec.setup_cases ?? [];
-  const [startUrl, cleanedActions] = cleanLeadingActions(rec.start_url, actions, { hasSetup: Boolean(setup.length) });
+  const [baseStartUrl, baseCleanedActions] = cleanLeadingActions(rec.start_url, actions, { hasSetup: Boolean(setup.length) });
+  const [startUrl, cleanedActions, prependedPrefixCount] = applySharedPrefix(baseStartUrl, baseCleanedActions, rec, setup);
   const uiId = candidatePublication.nextCaseId(projectId, 'ui');
   const loginUi = rec.as_login ? uiId : (rec.used_login ? auth.ui_case : null);
   const automation = { start_url: startUrl, actions: cleanedActions, assertions: checks };
@@ -612,6 +677,13 @@ export function build(projectId, rec, har, state, title, moduleName = '', catego
   if (moduleName) uiCase.module = moduleName;
   const { extensions: recExt, detail: evidenceDetail } = recordingVerification(rec, cleanedActions, checks);
   Object.assign(uiCase.extensions, recExt);
+  if (prependedPrefixCount > 0) {
+    uiCase.extensions.nav_prefix = {
+      ...(isRecord(rec.nav_prefix) ? { route: rec.nav_prefix.route || '', frame_selector: rec.nav_prefix.frame_selector || '' } : {}),
+      prefix_length: prependedPrefixCount,
+      self_contained: true,
+    };
+  }
   if (rec.as_login && rec.login_landing_path) uiCase.extensions.login_landing_path = rec.login_landing_path;
   if (Array.isArray(rec.planned_covers) && rec.planned_covers.length) {
     uiCase.extensions.covers = [...rec.planned_covers];

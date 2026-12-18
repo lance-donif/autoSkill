@@ -137,7 +137,7 @@ function retainRecording(rec) {
 }
 
 export function relative(url, baseUrl) {
-  if (baseUrl && ir.origin_of(url) === baseUrl.replace(/\/+$/, '')) {
+  if (baseUrl && sameOriginOrHttpsUpgrade(url, baseUrl)) {
     try {
       const parts = new URL(url);
       return (parts.pathname || '/') + parts.search + parts.hash;
@@ -237,23 +237,41 @@ function pageState() {
   return { url, state: /^https?:\/\//i.test(url) ? (info.state ?? '') : '', password: Boolean(info.password) };
 }
 
-async function waitReady(budget, problem = '') {
+const MAX_WAIT_READY_SECONDS = 12;
+const INTERACTIVE_QUIET_SETTLE_MS = 1500;
+
+export async function waitReady(budget, problem = '', {
+  getState = pageState,
+  sleep = sleepMs,
+  interactiveSettleMs = INTERACTIVE_QUIET_SETTLE_MS,
+  maxSeconds = MAX_WAIT_READY_SECONDS,
+} = {}) {
   const started = performance.now();
+  const rawBudget = Number(budget);
+  const effectiveBudget = Math.max(0.5, Math.min(Number.isFinite(rawBudget) && rawBudget > 0 ? rawBudget : maxSeconds, maxSeconds));
+  let interactiveSince = null;
   let page;
   while (true) {
-    page = pageState();
+    page = await Promise.resolve(getState());
     if (page.state === 'complete') break;
     if (page.url.startsWith('chrome-error:')) {
       throw new RecordError(`目标页面打不开（地址不可达、域名或证书有问题）${problem ? `：${problem}` : ''}`);
     }
-    if ((performance.now() - started) / 1000 >= budget) {
+    const now = performance.now();
+    if (page.state === 'interactive' && /^https?:\/\//i.test(page.url)) {
+      if (interactiveSince === null) interactiveSince = now;
+      if (now - interactiveSince >= interactiveSettleMs) break;
+    } else {
+      interactiveSince = null;
+    }
+    if ((now - started) / 1000 >= effectiveBudget) {
       if (!/^https?:\/\//i.test(page.url)) {
-        throw new RecordError(`浏览器在 ${budget.toFixed(0)} 秒内没有打开目标页面${problem ? `：${problem}` : ''}`);
+        throw new RecordError(`浏览器在 ${effectiveBudget.toFixed(0)} 秒内没有打开目标页面${problem ? `：${problem}` : ''}`);
       }
       page.slow = true;
       break;
     }
-    await sleepMs(250);
+    await sleep(250);
   }
   page.seconds = Math.round(((performance.now() - started) / 1000) * 10) / 10;
   return page;
@@ -495,42 +513,70 @@ async function settledSnapshot(rec) {
   return tree;
 }
 
-// The target in the top document or, failing that, inside a same-origin iframe: XPath-only candidates plus the frame path.
-function deepTargetScript(spec) {
+// The target in the top document or, failing that, inside a visible same-origin iframe plus the frame path.
+function deepTargetScript(spec, { xpathOnly = true } = {}) {
   const mark = `h${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
+  const { isFrameRef: _ignoredFrameRef, ...cleanSpec } = spec ?? {};
   return `JSON.stringify((() => {
     const make = ${DOM_JS};
-    const frames = (doc) => Array.from(doc.querySelectorAll('iframe,frame')).filter((frame) => {
-      try { return Boolean(frame.contentDocument) && frame.getClientRects().length > 0; } catch { return false; }
-    });
-    const shift = (spec, frame) => {
-      if (!spec.ref?.box) return spec;
-      const rect = frame.getBoundingClientRect();
-      return { ...spec, ref: { ...spec.ref, box: { ...spec.ref.box, x: spec.ref.box.x - rect.left - frame.clientLeft, y: spec.ref.box.y - rect.top - frame.clientTop } } };
+    const isVisibleFrame = (frame) => {
+      try {
+        if (!frame.contentDocument || frame.getClientRects().length === 0) return false;
+        const st = (frame.ownerDocument?.defaultView || window).getComputedStyle(frame);
+        return Boolean(st && st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity || '1') > 0);
+      } catch { return false; }
     };
-    const resolve = (doc, spec, depth) => {
+    const frames = (doc) => {
+      const list = Array.from(doc.querySelectorAll('iframe,frame')).filter(isVisibleFrame);
+      list.sort((a, b) => Number(Boolean(b.closest?.('.layui-show,.active,.is-active'))) - Number(Boolean(a.closest?.('.layui-show,.active,.is-active'))));
+      return list;
+    };
+    const shift = (specObj, frame) => {
+      if (!specObj.ref?.box) return specObj;
+      const rect = frame.getBoundingClientRect();
+      return { ...specObj, ref: { ...specObj.ref, box: { ...specObj.ref.box, x: specObj.ref.box.x - rect.left - frame.clientLeft, y: specObj.ref.box.y - rect.top - frame.clientTop } } };
+    };
+    const frameLocators = (dom, frame) => {
+      const out = [];
+      const src = frame.getAttribute('src') || '';
+      let pathPart = '';
+      if (src) {
+        try { pathPart = new URL(src, frame.ownerDocument?.URL || location.href).pathname; } catch { pathPart = src.split(/[?#]/)[0]; }
+      }
+      if (pathPart && pathPart !== '/' && pathPart.length > 2) {
+        out.push({ by: 'css', value: 'iframe[src*=' + JSON.stringify(pathPart) + ']' });
+      }
+      const xpaths = typeof dom.xpathLocators === 'function' ? dom.xpathLocators(frame) : [];
+      for (const xp of xpaths) out.push(xp);
+      return out.length ? out : [{ by: 'css', value: 'iframe' }];
+    };
+    const resolve = (doc, specObj, depth) => {
       const dom = make(doc);
       const open = frames(doc);
-      const box = spec.ref?.box;
+      const box = specObj.ref?.box;
       const under = box ? doc.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) : null;
       const host = under && open.includes(under) ? under : null;
       let item = null;
       if (!host) {
-        try { item = dom.target(spec); } catch (error) { if (depth === 0) throw error; }
+        try { item = dom.target(specObj); } catch (error) { if (depth === 0) throw error; }
       }
-      if (item && !/^i?frame$/.test(item.tag)) return { context: [], ...item };
+      if (item && !/^i?frame$/i.test(item.tag)) return { context: [], ...item };
       if (depth < 2) {
         for (const frame of host ? [host] : open) {
-          const inner = resolve(frame.contentDocument, shift(spec, frame), depth + 1);
+          const inner = resolve(frame.contentDocument, shift(specObj, frame), depth + 1);
           if (!inner) continue;
           for (const old of doc.querySelectorAll('[data-autoskill-frame]')) old.removeAttribute('data-autoskill-frame');
-          frame.setAttribute('data-autoskill-frame', spec.mark);
-          return { ...inner, context: [{ kind: 'frame', locators: dom.xpathLocators(frame) }, ...inner.context] };
+          frame.setAttribute('data-autoskill-frame', specObj.mark);
+          const frameUrl = String(frame.contentDocument?.URL || frame.getAttribute('src') || '');
+          return {
+            ...inner,
+            context: [{ kind: 'frame', locators: frameLocators(dom, frame), ...(frameUrl ? { frame_url: frameUrl } : {}) }, ...inner.context],
+          };
         }
       }
       return item ? { context: [], ...item } : null;
     };
-    return resolve(document, ${JSON.stringify({ ...spec, xpathOnly: true, mark })}, 0);
+    return resolve(document, ${JSON.stringify({ ...cleanSpec, ...(xpathOnly ? { xpathOnly: true } : {}), mark })}, 0);
   })())`;
 }
 
@@ -538,9 +584,9 @@ async function describeSpec(spec, rec = null, { browserSession = null, useAsync 
   const sess = browserSession || sessionName();
   if (spec?.framePath?.length) {
     // The element is looked up in the frame its ref was read from, never in a namesake higher up.
-    const { framePath, preferTop: _preferTop, ...plain } = spec;
+    const { framePath, preferTop: _preferTop, isFrameRef: _isFrameRef, ...plain } = spec;
     try {
-      const item = await AttachedPage.open(sess, { ...rec, context: framePath }, (attached) => attached.target({ ...plain, xpathOnly: true }), { useAsync });
+      const item = await AttachedPage.open(sess, { ...rec, context: framePath }, (attached) => attached.target({ ...plain, xpathOnly: Boolean(rec?.deep) }), { useAsync });
       return item ? { ...item, context: structuredClone(framePath) } : null;
     } catch (error) {
       if (error instanceof ui.StepError) return null;
@@ -548,12 +594,22 @@ async function describeSpec(spec, rec = null, { browserSession = null, useAsync 
     }
   }
   if (rec?.context?.length) return await AttachedPage.open(sess, rec, (attached) => attached.target(spec), { useAsync });
-  const script = rec?.deep ? deepTargetScript(spec) : `JSON.stringify((${DOM_JS})().target(${JSON.stringify(spec)}))`;
+  const isFrameRef = Boolean(spec?.isFrameRef);
+  const { isFrameRef: _droppedFrameRef, ...plainSpec } = spec ?? {};
+  const script = (rec?.deep || isFrameRef)
+    ? deepTargetScript(plainSpec, { xpathOnly: Boolean(rec?.deep) })
+    : `JSON.stringify((${DOM_JS})().target(${JSON.stringify(plainSpec)}))`;
   const result = (await callBrowser(sess, ['eval', '--stdin'], { stdinText: script, timeout: 15 }, { useAsync }))?.result;
-  const parsed = typeof result === 'string' && result !== 'null' ? JSON.parse(result) : null;
-  if (rec?.deep && (!parsed || /^i?frame$/i.test(parsed.tag || ''))) {
+  let parsed = typeof result === 'string' && result !== 'null' ? JSON.parse(result) : null;
+  if (!rec?.deep && !isFrameRef && !parsed) {
+    // Recording/replay symmetry: check active visible child iframes even when rec.deep is unset.
+    const childResult = (await callBrowser(sess, ['eval', '--stdin'], { stdinText: deepTargetScript(plainSpec, { xpathOnly: false }), timeout: 15 }, { useAsync }))?.result;
+    const childParsed = typeof childResult === 'string' && childResult !== 'null' ? JSON.parse(childResult) : null;
+    if (childParsed) parsed = childParsed;
+  }
+  if ((!parsed || ((rec?.deep || isFrameRef) && /^i?frame$/i.test(parsed.tag || '')))) {
     try {
-      const deep = await AttachedPage.open(sess, rec, (attached) => attached.deepTarget({ ...spec, xpathOnly: true }), { useAsync });
+      const deep = await AttachedPage.open(sess, rec, (attached) => attached.deepTarget({ ...plainSpec, xpathOnly: Boolean(rec?.deep) }), { useAsync });
       if (deep) return deep;
     } catch { /* Degrade gracefully when CDP attach is unavailable. */ }
   }
@@ -579,8 +635,8 @@ async function parseSpec(rec, token, rich = false, { fetchBox = true, browserSes
     const ref = rec.refs?.[token.slice(1)];
     if (!ref) throw new RecordError(`引用 ${token} 已失效；先运行 snapshot 更新引用后再操作`, { code: 'stale_ref' });
     if (Object.hasOwn(ref, 'locators')) {
-      // A ref read out of a nested iframe on the deep path names its own frames.
-      if (rec.deep && !rec.context?.length && ref.context?.length && ref.context.every((segment) => segment?.kind === 'frame')) {
+      // A ref read out of a nested iframe names its own frames even when rec.deep is unset.
+      if (!rec.context?.length && ref.context?.length && ref.context.every((segment) => segment?.kind === 'frame')) {
         return { locator: ref.locators[0], framePath: ref.context };
       }
       if (JSON.stringify(ref.context ?? []) !== JSON.stringify(rec.context ?? [])) {
@@ -594,7 +650,11 @@ async function parseSpec(rec, token, rich = false, { fetchBox = true, browserSes
     if (fetchBox && ![box?.x, box?.y, box?.width, box?.height].every(Number.isFinite)) {
       throw new RecordError(`引用 ${token} 无有效位置，先刷新快照并确认元素可见`, { code: 'stale_ref' });
     }
-    return { ref: { role: ref.role, name: ref.name, box, ...(fetchBox ? {} : { strictBox: true }) } };
+    const isFrameRef = /^@f\d+e\d+$/i.test(token);
+    return {
+      ref: { role: ref.role, name: ref.name, box, ...(fetchBox ? {} : { strictBox: true }) },
+      ...(isFrameRef ? { isFrameRef: true } : {}),
+    };
   }
   if (rich) {
     const eqIdx = token.indexOf('=');
@@ -767,6 +827,40 @@ function scopedReadScript(locator, what, arg, context) {
   })())`;
 }
 
+function visibleChildFrameReadScript(locator, what, arg) {
+  return `JSON.stringify((() => {
+    const make = ${DOM_JS};
+    let blocked = false;
+    const isVisibleFrame = (frame) => {
+      try {
+        if (frame.getClientRects().length === 0) return false;
+        const st = (frame.ownerDocument?.defaultView || window).getComputedStyle(frame);
+        return Boolean(st && st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity || '1') > 0);
+      } catch { return false; }
+    };
+    const walk = (doc, depth) => {
+      if (!doc || depth >= 2) return null;
+      const frames = Array.from(doc.querySelectorAll('iframe,frame')).filter(isVisibleFrame);
+      frames.sort((a, b) => Number(Boolean(b.closest?.('.layui-show,.active,.is-active'))) - Number(Boolean(a.closest?.('.layui-show,.active,.is-active'))));
+      for (const frame of frames) {
+        let inner = null;
+        try { inner = frame.contentDocument; } catch { inner = null; }
+        if (!inner) { blocked = true; continue; }
+        const dom = make(inner);
+        const found = dom.find(${JSON.stringify(locator)});
+        if (found.length > (${JSON.stringify(locator.nth ?? 0)})) {
+          return { matched: true, value: dom.read(${JSON.stringify(locator)}, ${JSON.stringify(what)}, ${JSON.stringify(arg)}) };
+        }
+        const nested = walk(inner, depth + 1);
+        if (nested?.matched) return nested;
+      }
+      return null;
+    };
+    const hit = walk(document, 0);
+    return hit ? { ...hit, blocked } : { matched: false, value: null, blocked };
+  })())`;
+}
+
 export class PageProbe {
   constructor(rec = null, attached = null, { browserSession = null, useAsync = false } = {}) {
     this.rec = rec ?? {};
@@ -799,7 +893,7 @@ export class PageProbe {
       }
       return res;
     }
-    if (this.rec.deep && context?.length && context.every((segment) => segment?.kind === 'frame' || segment?.kind === 'shadow')) {
+    if (context?.length && context.every((segment) => segment?.kind === 'frame' || segment?.kind === 'shadow')) {
       const { context: _dropped, ...plain } = locator;
       const res = await evalJson(scopedReadScript(plain, what, arg, context));
       if (res === null) {
@@ -815,8 +909,15 @@ export class PageProbe {
       return await AttachedPage.open(this._session(), this.rec, (attached) => attached.read(locator, what, arg, context), { useAsync: this.useAsync });
     }
     const script = `JSON.stringify((${DOM_JS})().read(${JSON.stringify(locator)}, ${JSON.stringify(what)}, ${JSON.stringify(arg)}))`;
-    const result = (await callBrowser(this._session(), ['eval', '--stdin'], { stdinText: script, timeout: 10 }, { useAsync: this.useAsync }))?.result;
-    return typeof result === 'string' ? JSON.parse(result) : null;
+    const topRes = await evalJson(script);
+    const topMissed = what === 'count'
+      ? Number(topRes || 0) <= (locator.nth ?? 0)
+      : (topRes === null || topRes === undefined || topRes === false || topRes === '');
+    if (topMissed) {
+      const childRes = await evalJson(visibleChildFrameReadScript(locator, what, arg));
+      if (childRes?.matched) return childRes.value;
+    }
+    return topRes;
   }
 
   async count(locator) { return Number((await this._read(locator, 'count')) || 0); }
@@ -1019,8 +1120,18 @@ const setupSummary = (rec) => (rec.setup_cases?.length
   ? { setup: { status: rec.setup_status, cases: rec.setup_results ?? [], evidence: rec.setup_evidence } }
   : {});
 
+export function shouldReuseLiveBrowser(rec, stateFile, curState = null) {
+  if (!rec || rec.as_login || rec.setup_cases?.length) return false;
+  // NEVER reuse live browser (nor delete stateFile) when a stateFile must be applied
+  // (e.g., saved login state, freshly run managed login, or transitioning from --no-login).
+  if (stateFile) return false;
+  // NEVER reuse a live page that is stuck on a login/password form.
+  if (curState?.password === true) return false;
+  return true;
+}
+
 async function openRecording(rec, config, startUrl, stateFile) {
-  const canReuseLive = !rec.as_login && !rec.setup_cases?.length
+  const canReuseLive = shouldReuseLiveBrowser(rec, stateFile)
     && agent.call(sessionName(), ['tab', 'list'], { check: false, timeout: 10 }) !== null;
   let networkCapture = null;
   let page = null;
@@ -1029,7 +1140,7 @@ async function openRecording(rec, config, startUrl, stateFile) {
       const cur = pageState();
       const curUrl = String(cur?.url || '');
       const onSameSite = /^https?:\/\//i.test(curUrl) && sameOriginOrHttpsUpgrade(curUrl, config.base_url);
-      if (onSameSite) {
+      if (onSameSite && shouldReuseLiveBrowser(rec, stateFile, cur)) {
         networkCapture = await capture.start(sessionName(), recordingDir());
         if (rec.explicit_url) {
           page = await openUrl(startUrl, Number(config.page_load_seconds ?? 90));
@@ -1037,7 +1148,6 @@ async function openRecording(rec, config, startUrl, stateFile) {
           rec.start_url = relative(curUrl, config.base_url);
           page = cur;
         }
-        if (stateFile) unlinkIfPresent(stateFile);
         rec.network_capture = networkCapture;
         return page;
       }
@@ -1134,7 +1244,7 @@ function activeTabUrl(rec) {
   return '';
 }
 
-function sameOriginOrHttpsUpgrade(actual, expected) {
+export function sameOriginOrHttpsUpgrade(actual, expected) {
   const aOrigin = ir.origin_of(actual);
   const eOrigin = ir.origin_of(expected);
   if (aOrigin === eOrigin) return true;
@@ -1370,6 +1480,7 @@ export async function start(projectId, {
   if (reusedSavedLogin && !stages.length && page.password) {
     await capture.stop(rec.network_capture);
     rec.network_capture = null;
+    rec.start_url = relative(startUrl, config.base_url);
     stateFile = await runManagedLogin(projectId, managedLogin, config, runnerMod);
     page = await openRecording(rec, config, startUrl, stateFile);
     note = `已保存登录态已失效，已用登录用例 ${managedLogin} 重新自动登录`;
@@ -1888,7 +1999,9 @@ function linkInventory(rec, args, entry) {
     const win = doc.defaultView;
     const esc = (s) => (win?.CSS?.escape ? win.CSS.escape(s) : String(s).replace(/([^\w-])/g, '\\$1'));
     const page = new URL(doc.URL);
-    const origin = entryUrl ? new URL(entryUrl).origin : page.origin;
+    const baseUrlObj = entryUrl ? new URL(entryUrl) : page;
+    const isSameOriginOrHttps = (cand, base) => cand.origin === base.origin
+      || (base.protocol === 'http:' && !base.port && cand.protocol === 'https:' && !cand.port && cand.hostname === base.hostname);
     const eligible = [];
     const excluded = { not_actionable: 0, non_navigation: 0, same_document: 0, outside_origin: 0 };
     for (const link of root.querySelectorAll('a[href]')) {
@@ -1903,7 +2016,7 @@ function linkInventory(rec, args, entry) {
         excluded.non_navigation += 1;
         continue;
       }
-      if (link.origin !== origin) excluded.outside_origin += 1;
+      if (!isSameOriginOrHttps(link, baseUrlObj)) excluded.outside_origin += 1;
       else if (link.origin === page.origin && link.pathname === page.pathname && link.search === page.search) excluded.same_document += 1;
       else eligible.push({ link, url: link.href });
     }
@@ -1971,7 +2084,7 @@ async function recordingLinks(rec, terms, { baseUrl = '' } = {}) {
   const entry = rec.approved_entry;
   const visited = new Set((rec.visited_urls ?? []).map((u) => normUrl(u)));
   const filtered = rawLinks
-    .filter((link) => /^https?:\/\//i.test(link.url) && (!entry || ir.origin_of(link.url) === ir.origin_of(entry)))
+    .filter((link) => /^https?:\/\//i.test(link.url) && (!entry || sameOriginOrHttpsUpgrade(link.url, entry)))
     .map((link) => ({ ...link, visited: visited.has(normUrl(link.url)) }));
   filtered.sort((a, b) => Number(a.visited) - Number(b.visited) || (b.hits ?? 1) - (a.hits ?? 1) || a.text.length - b.text.length);
   const capped = filtered.slice(0, 40).map(({ hits: _hits, ...rest }) => rest);
@@ -2641,7 +2754,7 @@ function requireDesign(rec, title, module, planCase, input) {
   if (!planCase) doc.source = { kind: rec.as_login ? 'login_precondition' : 'exploration', design_sha256: executionInputs.contentHash(doc) };
 }
 
-function buildCandidateQueueOptions(rec, replayHeaded, effectivePlanCase, planFolderPath, runner, plan) {
+function buildCandidateQueueOptions(rec, replayHeaded, effectivePlanCase, planFolderPath, runner, plan, { deferPlanSync = false } = {}) {
   const isHeaded = replayHeaded !== null && replayHeaded !== undefined
     ? Boolean(replayHeaded)
     : (rec.headed ?? headed());
@@ -2652,6 +2765,7 @@ function buildCandidateQueueOptions(rec, replayHeaded, effectivePlanCase, planFo
     sessionId: rec.session_id || taskContext.sessionId(),
     runner,
     planMod: plan,
+    ...(deferPlanSync ? { deferPlanSync: true } : {}),
   };
 }
 
@@ -2674,7 +2788,10 @@ export async function stop(title, optionsOrModule = {}, maybeCategory = '', mayb
   const {
     module = '', category = '', planCase = null, replayHeaded = null,
     planMod = null, planExecMod = null, runnerMod = null, taskReportsMod = null,
+    deferReport = false, defer_report = false, deferVerify = false, defer_verify = false,
   } = opts;
+  const deferReports = Boolean(deferReport || defer_report || deferVerify || defer_verify || process.env.AUTOSKILL_DEFER_REPORTS === '1');
+  const deferVerification = Boolean(deferVerify || defer_verify);
   const started = performance.now();
   const rec = current();
   rejectPostHocDesignFlag(opts.design);
@@ -2697,7 +2814,7 @@ export async function stop(title, optionsOrModule = {}, maybeCategory = '', mayb
       const startObj = new URL(rec.start_url, base);
       const landedRoute = landed ? `${landed.pathname}${landed.hash}` : '';
       const startRoute = `${startObj.pathname}${startObj.hash}`;
-      if (landed?.origin === base.origin && !landed.pathname.startsWith('//') && landedRoute !== startRoute) {
+      if (landed && sameOriginOrHttpsUpgrade(current, base.href) && !landed.pathname.startsWith('//') && landedRoute !== startRoute) {
         rec.login_landing_path = landedRoute;
       }
     }
@@ -2721,7 +2838,11 @@ export async function stop(title, optionsOrModule = {}, maybeCategory = '', mayb
     const replaySource = networkEvidence.compilerSource(null, rec.network_evidence);
     const { observed_api, ...built } = compiler.build(rec.project_id, { ...rec, steps: compactReplaySteps(rec), raw_steps: rec.steps }, replaySource, state, title.trim(), module, category);
     candidatePublication.stage(rec.project_id, built.candidates, built.candidate_auth, { ...built.candidate_source, observed_api }, { candidateId: built.candidate_id });
-    built.test_report = (taskReports.forRecording ?? taskReports.for_recording)(rec.project_id, rec, built.candidates);
+    if (deferReports) {
+      built.test_report = { deferred: true };
+    } else {
+      built.test_report = (taskReports.forRecording ?? taskReports.for_recording)(rec.project_id, rec, built.candidates);
+    }
     if (effectivePlanCase) {
       planFolderPath = dirname(runner.planFolder(rec.test_case_document.source.file));
       built.plan = (plan.bindExecution ?? plan.bind_execution)(effectivePlanCase, rec.project_id, built.candidates[0], null, {
@@ -2741,12 +2862,17 @@ export async function stop(title, optionsOrModule = {}, maybeCategory = '', mayb
   unlinkIfPresent(recFile());
   summary.project = rec.project_id;
   summary.network_capture = { ...captures, ...(summary.network_capture ?? {}) };
-  const queued = await candidatePublication.queue(
-    summary.candidate_id,
-    buildCandidateQueueOptions(rec, replayHeaded, effectivePlanCase, planFolderPath, runner, plan),
-  );
-  Object.assign(summary, queued);
-  if (planFolderPath !== null && !(summary.run_ids?.length)) summary.plan.sync = plan.sync({ quiet: true, folder: planFolderPath });
+  if (deferVerification) {
+    summary.deferred_verify = true;
+    summary.run_ids = [];
+  } else {
+    const queued = await candidatePublication.queue(
+      summary.candidate_id,
+      buildCandidateQueueOptions(rec, replayHeaded, effectivePlanCase, planFolderPath, runner, plan, { deferPlanSync: deferReports }),
+    );
+    Object.assign(summary, queued);
+    if (!deferReports && planFolderPath !== null && !(summary.run_ids?.length)) summary.plan.sync = plan.sync({ quiet: true, folder: planFolderPath });
+  }
   runtimeLog.info('recorder', 'record.stop', {
     project_id: rec.project_id, ms: runtimeLog.elapsedMs(started),
     meta: { total_ms: runtimeLog.sinceIsoMs(rec.started_at), steps: rec.steps.length, run_ids: summary.run_ids ?? [] },

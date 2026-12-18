@@ -4,6 +4,7 @@ import { basename, join, parse as parsePath, resolve } from 'node:path';
 import { headed } from '../browser-config.mjs';
 import * as executionInputs from '../execution-inputs.mjs';
 import * as inPageAsserter from '../in-page-asserter.mjs';
+import * as knowledgeSync from '../knowledge-sync.mjs';
 import { scrubText } from '../runtime-log.mjs';
 import * as secrets from '../secrets.mjs';
 import {
@@ -208,12 +209,22 @@ export async function chooseLocator(driver, step, timeout, need = true, { forAct
     }
     const pool = need && elapsed < PRIMARY_GRACE ? candidates.slice(0, 1) : candidates;
     const scan = await matchCandidatePool(driver, pool, candidates, forAction);
-    if (scan.matched) return scan.matched;
+    if (scan.matched) {
+      // Prevent WAN redirect false locator_healed churn: when a fallback k > 0 matches,
+      // immediately re-check candidates[0] once and only emit fallback if primary still fails.
+      if (scan.matched[1] > 0 && candidates.length > 1) {
+        const primaryRecheck = await matchCandidatePool(driver, candidates.slice(0, 1), candidates, forAction);
+        if (primaryRecheck.matched) return primaryRecheck.matched;
+      }
+      return scan.matched;
+    }
     if (pool.length === candidates.length && !scan.ambiguousMatch) {
       semanticPool ??= deriveSemanticFallbackCandidates(candidates);
       if (semanticPool.length > 0) {
         const semScan = await matchCandidatePool(driver, semanticPool, [...candidates, ...semanticPool], true);
         if (semScan.matched) {
+          const primaryRecheck = await matchCandidatePool(driver, candidates.slice(0, 1), candidates, forAction);
+          if (primaryRecheck.matched) return primaryRecheck.matched;
           return [semScan.matched[0], candidates.length + semScan.matched[1]];
         }
       }
@@ -658,7 +669,158 @@ function recordStepLocatorHeal(healCollector, scope, rawList, selectedIndex, win
   });
 }
 
-export async function perform(driver, step, baseUrl, allowed, timeout, rebase = null, healCollector = null) {
+function extractOverlaySelector(error) {
+  const fromDetails = String(error?.details?.occluded_by || error?.occluded_by || '').trim();
+  if (fromDetails) return fromDetails;
+  const msg = String(error?.message || '');
+  const paren = /[（(]([^）)]+)[）)]/.exec(msg);
+  if (paren?.[1]) return paren[1].trim();
+  return '';
+}
+
+function routePathOf(rawUrl) {
+  const text = String(rawUrl || '').trim();
+  if (!text) return '';
+  try {
+    return new URL(text).pathname || '/';
+  } catch {
+    return text.split(/[?#]/)[0] || '';
+  }
+}
+
+function overlayMatchesRule(rule, overlaySelector) {
+  const ruleSel = String(rule?.overlay_selector || '').trim();
+  if (!ruleSel || !overlaySelector) return true;
+  if (overlaySelector.includes(ruleSel) || ruleSel.includes(overlaySelector)) return true;
+  const classTokens = ruleSel.split(/[\s,>+~]+/).filter((t) => t.startsWith('.') || t.startsWith('#'));
+  return classTokens.some((tok) => overlaySelector.includes(tok));
+}
+
+function buildRuleDismissLocators(rule) {
+  const locs = [];
+  const sel = String(rule?.dismiss_selector || '').trim();
+  const txt = String(rule?.dismiss_text || '').trim();
+  if (sel) locs.push({ by: 'css', value: sel });
+  if (txt) {
+    locs.push({ by: 'role', role: 'button', name: txt });
+    locs.push({ by: 'text', value: txt });
+  }
+  return locs;
+}
+
+async function waitOverlayCleared(driver, selector, maxWaitMs = 1500) {
+  if (!selector) return;
+  const loc = { by: 'css', value: selector };
+  const deadline = performance.now() + maxWaitMs;
+  while (performance.now() < deadline) {
+    checkCancel(driver);
+    try {
+      const count = await driver.count(loc);
+      if (count <= 0) return;
+      const visible = await driver.read(loc, 'visible');
+      if (!visible) return;
+    } catch {
+      return;
+    }
+    await sleepMs(POLL * 1000);
+  }
+}
+
+async function tryKbModalDismiss(driver, error, kbContext) {
+  if (!(error instanceof StepError) || error.category !== TARGET_OCCLUDED) return null;
+  const lookupFn = kbContext?.lookupRuntimeRules
+    ?? (typeof knowledgeSync.lookupRuntimeRules === 'function' ? knowledgeSync.lookupRuntimeRules : null);
+  const projectId = String(kbContext?.projectId || '').trim();
+  if (!lookupFn || !projectId) return null;
+  const url = String((await Promise.resolve().then(() => driver.url?.()).catch(() => '')) || '');
+  const route = routePathOf(url);
+  const overlaySelector = extractOverlaySelector(error);
+  let rules = null;
+  try {
+    rules = await Promise.resolve(lookupFn(projectId, { url, route, overlaySelector }));
+  } catch {
+    return null;
+  }
+  const dismissals = Array.isArray(rules?.modal_dismissals) ? rules.modal_dismissals : [];
+  for (const rule of dismissals) {
+    if (!rule || typeof rule !== 'object') continue;
+    let overlayPresent = overlayMatchesRule(rule, overlaySelector);
+    if (!overlayPresent && rule.overlay_selector) {
+      try {
+        overlayPresent = (await driver.count({ by: 'css', value: rule.overlay_selector })) > 0;
+      } catch {
+        overlayPresent = false;
+      }
+    }
+    if (!overlayPresent) continue;
+    const dismissLocs = buildRuleDismissLocators(rule);
+    for (const loc of dismissLocs) {
+      try {
+        if ((await driver.count(loc)) <= (loc.nth ?? 0)) continue;
+        if (!(await driver.read(loc, 'visible'))) continue;
+        await driver.act(loc, 'click', null);
+        await waitOverlayCleared(driver, rule.overlay_selector || overlaySelector, kbContext?.clearWaitMs ?? 1500);
+        return {
+          kind: 'modal_dismiss',
+          key: String(rule.key || rule.title || rule.overlay_selector || 'modal_dismiss'),
+          action: String(rule.dismiss_selector || rule.dismiss_text || ir.describe_locator(loc)),
+        };
+      } catch {
+        // Try next candidate dismiss locator.
+      }
+    }
+  }
+  return null;
+}
+
+async function tryKbPreferredFrameLocator(driver, step, kbContext) {
+  const lookupFn = kbContext?.lookupRuntimeRules
+    ?? (typeof knowledgeSync.lookupRuntimeRules === 'function' ? knowledgeSync.lookupRuntimeRules : null);
+  const projectId = String(kbContext?.projectId || '').trim();
+  if (!lookupFn || !projectId) return null;
+  const url = String((await Promise.resolve().then(() => driver.url?.()).catch(() => '')) || '');
+  const route = routePathOf(url);
+  let rules = null;
+  try {
+    rules = await Promise.resolve(lookupFn(projectId, { url, route, overlaySelector: '' }));
+  } catch {
+    return null;
+  }
+  const frameMaps = Array.isArray(rules?.frame_maps) ? rules.frame_maps : [];
+  if (!frameMaps.length) return null;
+  const stepFrameUrl = String(step?.frame_url || '').trim();
+  const stepLocText = JSON.stringify(ir.locators(step) || []);
+  for (const fm of frameMaps) {
+    if (!fm || typeof fm !== 'object') continue;
+    const pattern = String(fm.frame_url_pattern || '').trim();
+    const selector = String(fm.frame_selector || '').trim();
+    const routeMatch = !fm.route || route.includes(String(fm.route)) || (stepFrameUrl && stepFrameUrl.includes(String(fm.route)));
+    const patternMatch = !pattern || (stepFrameUrl && stepFrameUrl.includes(pattern)) || stepLocText.includes(pattern);
+    if (!routeMatch || !patternMatch) continue;
+    const candidates = [];
+    if (selector) candidates.push({ by: 'css', value: selector });
+    if (pattern) candidates.push({ by: 'css', value: `iframe[src*=${JSON.stringify(pattern)}]` });
+    for (const loc of candidates) {
+      try {
+        if ((await driver.count(loc)) > 0 && (await driver.read(loc, 'visible'))) {
+          return {
+            locator: loc,
+            kbApplied: {
+              kind: 'frame_map',
+              key: String(fm.key || selector || pattern || 'frame_map'),
+              action: selector || `iframe[src*=${JSON.stringify(pattern)}]`,
+            },
+          };
+        }
+      } catch {
+        // Ignore non-matching frame locator.
+      }
+    }
+  }
+  return null;
+}
+
+export async function perform(driver, step, baseUrl, allowed, timeout, rebase = null, healCollector = null, kbContext = null) {
   checkCancel(driver);
   const op = step.action;
   const stepTimeout = stepTimeoutSeconds(step, timeout);
@@ -689,6 +851,12 @@ export async function perform(driver, step, baseUrl, allowed, timeout, rebase = 
     return false;
   }
   if (op === 'frame_enter') {
+    const kbFrame = await tryKbPreferredFrameLocator(driver, step, kbContext);
+    if (kbFrame?.locator) {
+      await driver.enterFrame(kbFrame.locator, stepTimeout * 1000, step);
+      if (Array.isArray(kbContext?.applied)) kbContext.applied.push(kbFrame.kbApplied);
+      return false;
+    }
     const [locator, fallback] = await chooseLocator(driver, step, stepTimeout, false);
     await driver.enterFrame(locator, stepTimeout * 1000, step);
     recordStepLocatorHeal(healCollector, 'action', ir.locators(step), fallback, locator);
@@ -704,67 +872,78 @@ export async function perform(driver, step, baseUrl, allowed, timeout, rebase = 
     if (result?.timedOut) throw new StepError(TIMEOUT, '未确认本轮回复完成，等待超时');
     return false;
   }
-  const actionDeadline = performance.now() + stepTimeout * 1000;
-  const isWaitOp = op === 'wait_visible' || op === 'wait_hidden';
-  const need = op !== 'wait_hidden';
-  let [locator, fallback] = await chooseLocator(driver, step, stepTimeout, need, { forAction: !isWaitOp });
-  if (op === 'press') {
-    if (locator === null && step.key_target === 'active' && step.focus_hint) {
-      await settleFocus(driver, step.focus_hint, stepTimeout);
+  const runTargetedAction = async () => {
+    const actionDeadline = performance.now() + stepTimeout * 1000;
+    const isWaitOp = op === 'wait_visible' || op === 'wait_hidden';
+    const need = op !== 'wait_hidden';
+    let [locator, fallback] = await chooseLocator(driver, step, stepTimeout, need, { forAction: !isWaitOp });
+    if (op === 'press') {
+      if (locator === null && step.key_target === 'active' && step.focus_hint) {
+        await settleFocus(driver, step.focus_hint, stepTimeout);
+      }
+      await driver.press(locator, step.key);
+    } else if (op === 'drag') {
+      const [destination, alt] = await chooseLocator(driver, { locators: step.destination, context: step.context ?? [] }, stepTimeout, true, { forAction: true });
+      recordStepLocatorHeal(healCollector, 'destination', step.destination, alt, destination);
+      await driver.act(locator, op, destination, actionDeadline);
+      recordStepLocatorHeal(healCollector, 'action', ir.locators(step), fallback, locator);
+      return Boolean(fallback || alt);
+    } else if (op === 'fill' || op === 'type' || op === 'select') {
+      await driver.act(locator, op, secrets.resolve(_require_resolved(ir.expand(step.value))), actionDeadline);
+    } else if (op === 'upload') {
+      const rawFiles = Array.isArray(step.files) ? step.files : [step.files];
+      const resolvedFiles = rawFiles.map((item) => {
+        const expanded = String(_require_resolved(ir.expand(item)));
+        if (!ir.is_safe_upload_path(expanded)) {
+          throw new StepError(ENVIRONMENT, `禁止上传敏感路径：${expanded}`);
+        }
+        const abs = resolve(expanded);
+        if (!existsSync(abs)) {
+          throw new StepError(ENVIRONMENT, `上传文件不存在：${abs}`);
+        }
+        return abs;
+      });
+      await driver.act(locator, 'upload', resolvedFiles, actionDeadline);
+    } else if (op === 'captcha') {
+      const captcha = await import('../captcha.mjs');
+      const [picture] = await chooseLocator(
+        driver,
+        { locators: step.image, context: step.image_context ?? step.context ?? [] },
+        stepTimeout,
+      );
+      const imgBytes = await driver.image(picture);
+      const code = await captcha.solve(imgBytes);
+      await driver.act(locator, 'fill', code, actionDeadline);
+    } else if (isWaitOp) {
+      const wanted = op === 'wait_visible';
+      const deadline = performance.now() + stepTimeout * 1000;
+      while (true) {
+        checkCancel(driver);
+        const [cand, selected] = await chooseLocator(driver, step, 0, false);
+        locator = cand;
+        fallback = Math.max(fallback, selected);
+        const visible = await isLocatorVisible(driver, locator);
+        if (visible === wanted) break;
+        if (performance.now() >= deadline) {
+          throw new StepError(TIMEOUT, `等待超时：${ir.describe(step)}`);
+        }
+        await sleepMs(POLL * 1000);
+      }
+    } else {
+      await driver.act(locator, op, null, actionDeadline);
     }
-    await driver.press(locator, step.key);
-  } else if (op === 'drag') {
-    const [destination, alt] = await chooseLocator(driver, { locators: step.destination, context: step.context ?? [] }, stepTimeout, true, { forAction: true });
-    recordStepLocatorHeal(healCollector, 'destination', step.destination, alt, destination);
-    await driver.act(locator, op, destination, actionDeadline);
     recordStepLocatorHeal(healCollector, 'action', ir.locators(step), fallback, locator);
-    return Boolean(fallback || alt);
-  } else if (op === 'fill' || op === 'type' || op === 'select') {
-    await driver.act(locator, op, secrets.resolve(_require_resolved(ir.expand(step.value))), actionDeadline);
-  } else if (op === 'upload') {
-    const rawFiles = Array.isArray(step.files) ? step.files : [step.files];
-    const resolvedFiles = rawFiles.map((item) => {
-      const expanded = String(_require_resolved(ir.expand(item)));
-      if (!ir.is_safe_upload_path(expanded)) {
-        throw new StepError(ENVIRONMENT, `禁止上传敏感路径：${expanded}`);
-      }
-      const abs = resolve(expanded);
-      if (!existsSync(abs)) {
-        throw new StepError(ENVIRONMENT, `上传文件不存在：${abs}`);
-      }
-      return abs;
-    });
-    await driver.act(locator, 'upload', resolvedFiles, actionDeadline);
-  } else if (op === 'captcha') {
-    const captcha = await import('../captcha.mjs');
-    const [picture] = await chooseLocator(
-      driver,
-      { locators: step.image, context: step.image_context ?? step.context ?? [] },
-      stepTimeout,
-    );
-    const imgBytes = await driver.image(picture);
-    const code = await captcha.solve(imgBytes);
-    await driver.act(locator, 'fill', code, actionDeadline);
-  } else if (isWaitOp) {
-    const wanted = op === 'wait_visible';
-    const deadline = performance.now() + stepTimeout * 1000;
-    while (true) {
-      checkCancel(driver);
-      const [cand, selected] = await chooseLocator(driver, step, 0, false);
-      locator = cand;
-      fallback = Math.max(fallback, selected);
-      const visible = await isLocatorVisible(driver, locator);
-      if (visible === wanted) break;
-      if (performance.now() >= deadline) {
-        throw new StepError(TIMEOUT, `等待超时：${ir.describe(step)}`);
-      }
-      await sleepMs(POLL * 1000);
-    }
-  } else {
-    await driver.act(locator, op, null, actionDeadline);
+    return Boolean(fallback);
+  };
+
+  try {
+    return await runTargetedAction();
+  } catch (error) {
+    const kbApplied = await tryKbModalDismiss(driver, error, kbContext);
+    if (!kbApplied) throw error;
+    if (Array.isArray(kbContext?.applied)) kbContext.applied.push(kbApplied);
+    return await runTargetedAction();
   }
-  recordStepLocatorHeal(healCollector, 'action', ir.locators(step), fallback, locator);
-  return Boolean(fallback);
 }
 
 function scrubErrorDetail(error) {
@@ -1083,12 +1262,32 @@ async function applyEnsureReady(driver, ensureReady, { baseUrl, allowed, timeout
   return healing;
 }
 
+const POST_ENTER_MODAL_SETTLE_MS = 2500;
+
 function sameUrl(left, right) {
-  return left.replace(/\/+$/, '') === right.replace(/\/+$/, '');
+  const a = String(left || '').trim().replace(/\/+$/, '');
+  const b = String(right || '').trim().replace(/\/+$/, '');
+  if (!a || !b) return false;
+  if (a === b) return true;
+  try {
+    const uA = new URL(a);
+    const uB = new URL(b);
+    const schemeUpgrade = (uA.protocol === 'https:' && uB.protocol === 'http:' && !uA.port && !uB.port)
+      || (uA.protocol === 'http:' && uB.protocol === 'https:' && !uA.port && !uB.port);
+    return schemeUpgrade
+      && uA.hostname === uB.hostname
+      && uA.pathname.replace(/\/+$/, '') === uB.pathname.replace(/\/+$/, '')
+      && uA.search === uB.search
+      && uA.hash === uB.hash;
+  } catch {
+    return false;
+  }
 }
 
-async function dismissPostEnterActions(driver, postEnterActions) {
-  if (!Array.isArray(postEnterActions) || !postEnterActions.length) return;
+export async function dismissPostEnterActions(driver, postEnterActions, { settleMs = POST_ENTER_MODAL_SETTLE_MS, pollMs = POLL * 1000 } = {}) {
+  if (!Array.isArray(postEnterActions) || !postEnterActions.length) return 0;
+  let dismissed = 0;
+  const deadline = performance.now() + Math.max(0, Number(settleMs) || 0);
   for (const step of postEnterActions) {
     const rawLocs = ir.locators(step);
     if (!rawLocs.length) continue;
@@ -1100,18 +1299,27 @@ async function dismissPostEnterActions(driver, postEnterActions) {
     } catch {
       continue;
     }
-    for (const loc of candidates) {
-      try {
-        const nth = loc.nth ?? 0;
-        if ((await driver.count(loc)) <= nth) continue;
-        if (!(await driver.read(loc, 'visible'))) continue;
-        await driver.act(loc, 'click', null);
-        break;
-      } catch {
-        // Best-effort dismissal of an optional post-login landing modal.
+    let clicked = false;
+    while (true) {
+      checkCancel(driver);
+      for (const loc of candidates) {
+        try {
+          const nth = loc.nth ?? 0;
+          if ((await driver.count(loc)) <= nth) continue;
+          if (!(await driver.read(loc, 'visible'))) continue;
+          await driver.act(loc, 'click', null);
+          clicked = true;
+          dismissed += 1;
+          break;
+        } catch {
+          // Best-effort dismissal of an optional post-login landing modal.
+        }
       }
+      if (clicked || performance.now() >= deadline) break;
+      await sleepMs(Math.min(pollMs, Math.max(10, deadline - performance.now())));
     }
   }
+  return dismissed;
 }
 
 async function prepareEntryAndEnter(driver, startUrl, config, steps, timeout, { keepPage, stopOnFailedCheck, entry, postEnterActions = null }) {
@@ -1143,15 +1351,20 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
   stopOnFailedCheck = false,
   entry = null,
   postEnterActions = null,
+  projectId = null,
+  lookupRuntimeRules = null,
+  skipPrefixCount = 0,
 } = {}) {
   const timeout = Number(config.timeout_seconds ?? 20);
   const allowed = [...(config.allowed_origins ?? [])];
   const baseUrl = config.base_url ?? '';
   const rebase = config._environment?.recorded_base_url || null;
+  const effectiveProjectId = String(projectId || config?.project_id || config?._project_id || driver?.projectId || '').trim();
   const steps = [];
   const assertions = [];
   const actionEvidenceList = [];
   const locatorHeals = [];
+  const kbAppliedAll = [];
   const outcome = { status: 'Blocked', actual: '', reason: '', category: '', fallbacks: 0, screenshots: [] };
   const started = performance.now();
   let acted = false;
@@ -1160,7 +1373,7 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
   try {
     checkCancel(driver);
     ir.validate(automation);
-    if (keepPage && typeof driver.exitFrame === 'function') await driver.exitFrame('top');
+    if (keepPage && skipPrefixCount <= 0 && typeof driver.exitFrame === 'function') await driver.exitFrame('top');
     const startUrl = ir.absolute_url(_require_resolved(ir.expand(automation.start_url)), baseUrl, rebase);
     captureShot = Boolean(!stopOnFailedCheck && entryActive(entry));
     await prepareEntryAndEnter(driver, startUrl, config, steps, timeout, {
@@ -1174,7 +1387,30 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
     turnStates.delete(driver.page ?? driver);
     const tracker = createContractTracker(driver, automation);
     const actionList = automation.actions ?? [];
-    for (let actionIdx = 0; actionIdx < actionList.length; actionIdx += 1) {
+    const startActionIdx = keepPage && Number.isInteger(skipPrefixCount) && skipPrefixCount > 0
+      ? Math.min(skipPrefixCount, actionList.length)
+      : 0;
+    for (let pIdx = 0; pIdx < startActionIdx; pIdx += 1) {
+      const pStep = actionList[pIdx];
+      steps.push({
+        index: steps.length,
+        action_index: pIdx,
+        text: `复用前缀：${ir.describe(pStep)}`,
+        status: 'done',
+        ms: 0,
+        prefix_reused: true,
+      });
+      if (!Object.hasOwn(pStep ?? {}, 'assertion')) {
+        actionEvidenceList.push({
+          action_index: pIdx,
+          action: pStep?.action || '',
+          verified: true,
+          prefix_reused: true,
+          duration_ms: 0,
+        });
+      }
+    }
+    for (let actionIdx = startActionIdx; actionIdx < actionList.length; actionIdx += 1) {
       const step = actionList[actionIdx];
       checkCancel(driver);
       const row = { index: steps.length, action_index: actionIdx, text: ir.describe(step), status: 'running', ms: 0 };
@@ -1209,8 +1445,12 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
         const scope = typeof driver.actionScope === 'function' ? driver.actionScope(step) : null;
 
         const stepHeals = [];
+        const stepKbApplied = [];
+        const kbContext = effectiveProjectId || lookupRuntimeRules
+          ? { projectId: effectiveProjectId, lookupRuntimeRules, applied: stepKbApplied }
+          : null;
         try {
-          if (await perform(driver, step, baseUrl, allowed, timeout, rebase, stepHeals)) {
+          if (await perform(driver, step, baseUrl, allowed, timeout, rebase, stepHeals, kbContext)) {
             row.fallback = true;
             outcome.fallbacks += 1;
             for (const heal of stepHeals) {
@@ -1219,6 +1459,11 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
           }
         } catch (err) {
           if (!scope?.canSwallow?.(err)) throw err;
+        } finally {
+          if (stepKbApplied.length) {
+            row.kb_applied = stepKbApplied.length === 1 ? stepKbApplied[0] : stepKbApplied;
+            kbAppliedAll.push(...stepKbApplied);
+          }
         }
         checkCancel(driver);
         if (step.tabs) {
@@ -1364,6 +1609,7 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
     : 'Unverified';
   outcome.target_started = steps.some((step) => !step.entry);
   outcome.steps = steps;
+  if (kbAppliedAll.length) outcome.kb_applied = kbAppliedAll;
   outcome.assertions = assertions;
   outcome.action_evidence = actionEvidenceList;
   const evidenceSummary = summarizeFlowEvidence(definition, actionEvidenceList, assertions, outcome.status);
@@ -1378,23 +1624,31 @@ export async function _runFlow(driver, automation, config, evidenceDir, screensh
   return outcome;
 }
 
-export async function runCase(driver, caseObj, config, evidenceDir, screenshotName, { entry = null, keepPage = false, postEnterActions = null } = {}) {
+export async function runCase(driver, caseObj, config, evidenceDir, screenshotName, {
+  entry = null, keepPage = false, postEnterActions = null, projectId = null, lookupRuntimeRules = null, skipPrefixCount = 0,
+} = {}) {
   const automation = caseObj.extensions?.automation;
   const setup = automation && typeof automation === 'object' ? automation.setup_cases : null;
   if (!setup) {
-    return _runFlow(driver, automation, config, evidenceDir, screenshotName, { entry, keepPage, postEnterActions });
+    return _runFlow(driver, automation, config, evidenceDir, screenshotName, {
+      entry, keepPage, postEnterActions, projectId, lookupRuntimeRules, skipPrefixCount,
+    });
   }
   try {
     ir.validate(automation);
   } catch (err) {
     if (err?.name !== 'ValueError') throw err;
-    return _runFlow(driver, automation, config, evidenceDir, screenshotName, { entry, keepPage, postEnterActions });
+    return _runFlow(driver, automation, config, evidenceDir, screenshotName, {
+      entry, keepPage, postEnterActions, projectId, lookupRuntimeRules, skipPrefixCount,
+    });
   }
   const receipts = await runSetup(driver, setup, config, evidenceDir, screenshotName, { keepFirst: keepPage, postEnterActions });
   const last = receipts.at(-1);
   let outcome;
   if (last.status === 'Pass') {
-    outcome = await _runFlow(driver, automation, config, evidenceDir, screenshotName, { keepPage: true, entry });
+    outcome = await _runFlow(driver, automation, config, evidenceDir, screenshotName, {
+      keepPage: true, entry, projectId, lookupRuntimeRules,
+    });
   } else {
     const cancelled = last.status === 'Cancelled';
     outcome = {
