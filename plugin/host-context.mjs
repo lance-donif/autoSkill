@@ -28,7 +28,11 @@ export function formatGateNotice(summary) {
   if (!summary || typeof summary !== 'object') return '';
   if (summary.gate === 'BLOCKED') {
     const detail =
-      typeof summary.blocker === 'string' ? summary.blocker : JSON.stringify(summary.blocker);
+      typeof summary.blocker === 'string'
+        ? summary.blocker.slice(0, 400)
+        : summary.blocker && typeof summary.blocker === 'object'
+          ? boundJson(summary.blocker, 400)
+          : String(summary.blocker ?? '');
     return `\n[阻塞放行] 当前存在真实阻塞（${(detail || '环境受阻').slice(0, 400)}），可如实记录受阻范围并交付“未完成”。`;
   }
   if (summary.can_stop !== false) return '';
@@ -169,7 +173,9 @@ function materialState(context, lifecycle = null) {
 
 function message(text, revision, key) {
   const content = Object.freeze([Object.freeze({ type: 'text', text })]);
-  const sections = Object.freeze([Object.freeze({ name: 'autoskill-context', text })]);
+  const sections = Object.freeze([
+    Object.freeze({ name: 'autoskill-context', length: typeof text === 'string' ? text.length : 0 }),
+  ]);
   return Object.freeze({
     id: randomUUID(),
     role: 'user',
@@ -243,7 +249,6 @@ export function attachContext(ctx, service, { timeoutMs = 1500 } = {}) {
         return decision;
       }
       const key = JSON.stringify([
-        turn,
         materialState(contextWithAgent, lifecycle),
         context.selection,
       ]);

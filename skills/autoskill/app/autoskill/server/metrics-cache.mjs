@@ -7,6 +7,18 @@ import * as paths from '../paths.mjs';
 
 const activeCache = new AsyncLocalStorage();
 const roots = new Map();
+const MAX_KEYS = 512;
+const MAX_VERSIONS = 512;
+const MAX_RESPONSE_ENTRY_BYTES = 2 * 1024 * 1024;
+const MAX_RESPONSE_TOTAL_BYTES = 32 * 1024 * 1024;
+
+function estimateBytes(value) {
+  try {
+    return Buffer.byteLength(JSON.stringify(value) ?? '', 'utf8');
+  } catch {
+    return Infinity;
+  }
+}
 
 function normKey(file) {
   const abs = normalize(resolve(String(file)));
@@ -23,6 +35,8 @@ export class ProjectionCache {
     this.root = resolve(String(root));
     this.entries = new Map();
     this.responses = new Map();
+    this.responseSizes = new Map();
+    this.responseBytes = 0;
     this.versions = new Map();
     this.keys = new Map();
     const normRoot = normKey(this.root);
@@ -79,6 +93,8 @@ export class ProjectionCache {
     this.usable = false;
     this.entries.clear();
     this.responses.clear();
+    this.responseSizes.clear();
+    this.responseBytes = 0;
     this.keys.clear();
     this.versions.clear();
     if (this.watcher) {
@@ -97,12 +113,30 @@ export class ProjectionCache {
 
   key(file) {
     const text = String(file);
-    if (this.keys.has(text)) return this.keys.get(text);
+    if (this.keys.has(text)) {
+      const existing = this.keys.get(text);
+      lruTouch(this.keys, text, existing);
+      return existing;
+    }
     const abs = normKey(text);
     const key = abs.startsWith(this.prefix) ? abs : null;
-    this.keys.set(text, key);
-    if (key !== null && !this.versions.has(key)) {
-      this.versions.set(key, 0);
+    lruTouch(this.keys, text, key);
+    while (this.keys.size > MAX_KEYS) {
+      const oldest = this.keys.keys().next().value;
+      if (oldest === undefined) break;
+      this.keys.delete(oldest);
+    }
+    if (key !== null) {
+      if (this.versions.has(key)) {
+        lruTouch(this.versions, key, this.versions.get(key));
+      } else {
+        lruTouch(this.versions, key, 0);
+        while (this.versions.size > MAX_VERSIONS) {
+          const oldest = this.versions.keys().next().value;
+          if (oldest === undefined) break;
+          this.versions.delete(oldest);
+        }
+      }
     }
     return key;
   }
@@ -151,11 +185,34 @@ export class ProjectionCache {
         }
       }
       if (unchanged) {
-        lruTouch(map, keyStr, [value, dependencies]);
-        const cap = isPublic ? 64 : 20_000;
-        while (map.size > cap) {
-          const oldest = map.keys().next().value;
-          map.delete(oldest);
+        if (isPublic) {
+          const size = estimateBytes(value);
+          const prevSize = this.responseSizes.get(keyStr);
+          if (prevSize !== undefined) {
+            this.responseBytes -= prevSize;
+            this.responseSizes.delete(keyStr);
+          }
+          if (size <= MAX_RESPONSE_ENTRY_BYTES) {
+            lruTouch(map, keyStr, [value, dependencies]);
+            this.responseSizes.set(keyStr, size);
+            this.responseBytes += size;
+            while (map.size > 64 || this.responseBytes > MAX_RESPONSE_TOTAL_BYTES) {
+              const oldest = map.keys().next().value;
+              if (oldest === undefined) break;
+              map.delete(oldest);
+              const oldestSize = this.responseSizes.get(oldest) ?? 0;
+              this.responseSizes.delete(oldest);
+              this.responseBytes = Math.max(0, this.responseBytes - oldestSize);
+            }
+          } else {
+            map.delete(keyStr);
+          }
+        } else {
+          lruTouch(map, keyStr, [value, dependencies]);
+          while (map.size > 20_000) {
+            const oldest = map.keys().next().value;
+            map.delete(oldest);
+          }
         }
       }
     }

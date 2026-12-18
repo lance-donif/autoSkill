@@ -110,6 +110,7 @@ function allocateAgentInventoryBatch(projectId, openFeatures, batchLimit, agentK
     if (!openIds.has(fid) || lease.expiresAt <= nowMs) table.delete(fid);
   }
   if (!agentKey) {
+    if (table.size === 0) inventoryClaimPool.delete(scopeKey);
     const batch = openFeatures.slice(0, batchLimit);
     return {
       next_feature: batch[0] ?? null,
@@ -139,6 +140,7 @@ function allocateAgentInventoryBatch(projectId, openFeatures, batchLimit, agentK
     if (lease && lease.agentKey !== agentKey) peerClaimedCount += 1;
   }
   const stillUnclaimed = openFeatures.filter((f) => !table.has(f.feature_id)).length;
+  if (table.size === 0) inventoryClaimPool.delete(scopeKey);
   return {
     next_feature: chosen[0] ?? null,
     next_batch: chosen,
@@ -338,7 +340,9 @@ function computeProjectCoverage(projectId, { session = 'default', hostSessionId 
     completion_gate: evaluation.gates?.completion ?? null,
     unknown_constraints: evaluation.obligations?.unknownConstraints ?? [],
     qa_depth_audit: qaDepthAudit,
-    high_value_missing_gaps: qaDepthAudit.high_value_missing_gaps,
+    ...(qaDepthAudit?.high_value_missing_gaps !== undefined
+      ? {}
+      : { high_value_missing_gaps: [] }),
   };
 }
 
@@ -368,7 +372,6 @@ function compactMatrixGaps(fullGaps) {
   const { items, total, by_priority_counts, by_category_counts } = ensureGapCounts(fullGaps);
   return {
     total,
-    by_priority: by_priority_counts,
     by_priority_counts,
     by_category_counts,
     items: items.slice(0, MATRIX_COMPACT_GAP_PREVIEW),
@@ -802,7 +805,6 @@ function buildGapsResponseObject({ fullGaps, activeSnap, pageItems, useCompactGa
     return {
       total: activeSnap.total,
       filtered_total: activeSnap.items.length,
-      by_priority: activeSnap.by_priority_counts,
       by_priority_counts: activeSnap.by_priority_counts,
       by_category_counts: activeSnap.by_category_counts,
       items: pageItems,
@@ -917,7 +919,9 @@ export function paginateCoverageGaps(cov, { request = null, body = null, now = D
     metrics: cov.metrics,
     completion_gate: cov.completion_gate,
     qa_depth_audit: cov.qa_depth_audit ?? null,
-    high_value_missing_gaps: cov.high_value_missing_gaps ?? cov.qa_depth_audit?.high_value_missing_gaps ?? [],
+    ...(cov.qa_depth_audit?.high_value_missing_gaps !== undefined
+      ? {}
+      : { high_value_missing_gaps: cov.high_value_missing_gaps ?? [] }),
   };
 }
 

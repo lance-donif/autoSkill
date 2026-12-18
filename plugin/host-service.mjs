@@ -240,7 +240,9 @@ export function errorText(value, fallback = 'autoSkill 请求失败', depth = 0)
   }
   try {
     const serialized = JSON.stringify(value);
-    if (serialized && serialized !== '{}' && serialized !== '[]') return serialized;
+    if (serialized && serialized !== '{}' && serialized !== '[]') {
+      return serialized.length > 1000 ? serialized.slice(0, 1000) : serialized;
+    }
   } catch {
     // Fall through to fallback.
   }
@@ -268,7 +270,7 @@ function transportError(error, fallback, signal) {
   return wrapped;
 }
 
-const MAX_BODY_CHARS = 20_000_000;
+const MAX_BODY_CHARS = 4_000_000;
 
 async function readBody(response) {
   if (typeof response.text === 'function') {
@@ -346,7 +348,15 @@ function attachStepStatusHeader(response, parsed) {
 
 function replayPage(value, query) {
   const rows = value.results ?? [];
-  const revision = hash(rows);
+  const revision = hash({
+    total: rows.length,
+    items: rows.map((row) => [
+      row?.id ?? null,
+      row?.status ?? row?.state ?? row?.detail?.state ?? null,
+      row?.updated_at ?? null,
+      Array.isArray(row?.detail?.assertions) ? row.detail.assertions.length : 0,
+    ]),
+  });
   let offset = 0;
   if (query.cursor) {
     let cursor;
@@ -360,31 +370,32 @@ function replayPage(value, query) {
     }
     offset = cursor.offset;
   }
-  const limit = query.limit ?? 50;
-  if (!Number.isInteger(limit) || limit < 1) throw problem('validation_error', 'limit 需要是正整数');
-  const selected = query.all ? rows : rows.slice(offset, offset + limit);
-  const end = query.all ? rows.length : offset + selected.length;
+  const rawLimit = query.limit ?? 50;
+  if (!Number.isInteger(rawLimit) || rawLimit < 1) throw problem('validation_error', 'limit 需要是正整数');
+  const limit = Math.min(rawLimit, 100);
+  const selected = query.all ? rows.slice(0, 100) : rows.slice(offset, offset + limit);
+  const end = query.all ? selected.length : offset + selected.length;
+  const truncated = query.all && rows.length > selected.length;
   const next =
     end < rows.length
       ? Buffer.from(JSON.stringify({ revision, offset: end })).toString('base64url')
       : null;
   return {
     ...value,
-    results: query.all
-      ? selected
-      : selected.map(({ detail, ...row }) => ({
-          ...row,
-          detail_loaded: false,
-          detail_ref: { run_id: value.id, result_id: row.id },
-          state: row.state ?? detail?.state,
-          assertion_count: detail?.assertions?.length ?? 0,
-        })),
+    results: selected.map(({ detail, ...row }) => ({
+      ...row,
+      detail_loaded: false,
+      detail_ref: { run_id: value.id, result_id: row.id },
+      state: row.state ?? detail?.state,
+      assertion_count: detail?.assertions?.length ?? 0,
+    })),
     page: {
       total: rows.length,
       returned: selected.length,
       has_more: next !== null,
       next_cursor: next,
       content_revision: revision,
+      ...(truncated ? { truncated: true } : {}),
     },
   };
 }

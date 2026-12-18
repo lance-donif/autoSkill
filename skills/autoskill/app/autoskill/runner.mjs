@@ -1237,8 +1237,29 @@ export class Session {
       status: outcome.status,
       business_status: outcome.business_status,
     };
+    let storedOutcome;
+    const rawBody = outcome?.response?.body;
+    if (outcome?.response && rawBody != null) {
+      const serialized = typeof rawBody === 'string' ? rawBody : JSON.stringify(rawBody);
+      if (typeof serialized === 'string' && serialized.length > 4096) {
+        const { body: _body, ...respMeta } = outcome.response;
+        const { response: _response, ...outcomeRest } = outcome;
+        storedOutcome = {
+          ...structuredClone(outcomeRest),
+          response: {
+            ...structuredClone(respMeta),
+            body: `${serialized.slice(0, 4096)}…[truncated:${serialized.length}]`,
+            body_truncated: true,
+          },
+        };
+      } else {
+        storedOutcome = structuredClone(outcome);
+      }
+    } else {
+      storedOutcome = structuredClone(outcome);
+    }
     if (!this.attempts.has(caseObj.id)) this.attempts.set(caseObj.id, []);
-    this.attempts.get(caseObj.id).push({ ref: reference, outcome: structuredClone(outcome) });
+    this.attempts.get(caseObj.id).push({ ref: reference, outcome: storedOutcome });
     return outcome;
   }
 
@@ -1250,8 +1271,8 @@ export class Session {
       const respUrl = String(outcome.response?.url || '');
       const respLoc = String(outcome.response?.headers?.location || outcome.response?.headers?.Location || '');
       const respBody = typeof outcome.response?.body === 'string'
-        ? outcome.response.body
-        : (outcome.response?.body ? JSON.stringify(outcome.response.body) : '');
+        ? outcome.response.body.slice(0, 8192)
+        : (outcome.response?.body ? JSON.stringify(outcome.response.body).slice(0, 8192) : '');
       const softExpired = ((status === 301 || status === 302 || status === 303 || status === 307) && /login|signin|auth/i.test(respLoc))
         || (status === 200 && (/[/#](login|signin)(\?|$|#)/i.test(respUrl) || /"(session_expired|token_expired|not_logged_in|unauthorized)"/i.test(respBody)));
       if (managedSession && outcome.category === 'assertion_failed' && ((status === 401 || status === 403) || softExpired)

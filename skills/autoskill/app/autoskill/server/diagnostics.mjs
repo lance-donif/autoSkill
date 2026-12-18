@@ -5,12 +5,16 @@ import * as database from '../database.mjs';
 import * as runtimeLog from '../runtime-log.mjs';
 import { HttpException, Response } from './http.mjs';
 
+const MAX_ENTRIES = 32;
+
 export function register(app) {
   const diagnostics = new Map();
 
   function diagnostic(identity) {
     const value = diagnostics.get(identity);
     if (!value) throw new HttpException(404, '诊断任务不存在，服务重启后请重新检查');
+    diagnostics.delete(identity);
+    diagnostics.set(identity, value);
     return structuredClone(value);
   }
 
@@ -48,6 +52,11 @@ export function register(app) {
       error: null,
     };
     diagnostics.set(identity, value);
+    while (diagnostics.size > MAX_ENTRIES) {
+      const oldest = diagnostics.keys().next().value;
+      if (oldest === undefined) break;
+      diagnostics.delete(oldest);
+    }
     queueMicrotask(() => {
       void execute(identity, structuredClone(body));
     });
@@ -65,7 +74,7 @@ export function register(app) {
       since: { type: 'str', default: null },
     },
   }, ({ tail, level, category, run_id: runId, project_id: projectId, session_id: sessionId, since }) => (
-    runtimeLog.readEntries({ tail, level, category, runId, projectId, sessionId, since })
+    runtimeLog.readEntries({ tail: Math.max(1, Math.min(1000, tail)), level, category, runId, projectId, sessionId, since })
   ));
 
   app.get('/api/diagnostics/logs/download', () => (

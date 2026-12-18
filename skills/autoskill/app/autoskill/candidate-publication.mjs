@@ -221,7 +221,7 @@ function applyStabilityLedgerEntry(ledger, projectId, caseId, entry, stamp = now
     ...entry,
     previous_grade: fromGrade,
     updated_at: stamp,
-    history,
+    history: history.slice(-20),
   };
   ledger[caseId] = saved;
   return saved;

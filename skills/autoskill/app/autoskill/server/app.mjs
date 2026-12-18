@@ -2047,7 +2047,18 @@ const PAGE_CHANGE_OPS = new Set(['drag', 'fill', 'type', 'select', 'check', 'unc
 // Characters of one page view, by the context tier of the DSH compaction switch; off keeps the small default.
 const PAGE_VIEW_CHARS = { '128k': 8000, '256k': 16000, '1m': 16000 };
 // Per browser session: the page text last read (to diff against) and the text last handed to the model in full.
+const MAX_PAGE_VIEWS = 64;
 const pageViews = new Map();
+
+function setPageView(key, value) {
+  if (pageViews.has(key)) pageViews.delete(key);
+  pageViews.set(key, value);
+  while (pageViews.size > MAX_PAGE_VIEWS) {
+    const oldest = pageViews.keys().next().value;
+    if (oldest === undefined) break;
+    pageViews.delete(oldest);
+  }
+}
 const pause = (ms) => new Promise((done) => { setTimeout(done, ms); });
 
 function pageViewBudget() {
@@ -2554,7 +2565,7 @@ async function observePageChange(browserSession, op, draftMeta, dialogOpened = f
       rows = diff();
     }
   }
-  pageViews.set(browserSession, { url: view.url, lines: view.lines, text: view.text, seen: known?.seen ?? null });
+  setPageView(browserSession, { url: view.url, lines: view.lines, text: view.text, seen: known?.seen ?? null });
   return {
     ...(known ? { changes: rows ?? '已进入新页面，用 ["snapshot"] 查看' } : {}),
     ...(known && known.url !== view.url ? { url: view.url } : {}),
@@ -4340,7 +4351,7 @@ async function executeBrowserRaw(body, request, internalOpts = null) {
         if (snapUrl) {
           browserDraft.updateSnapshot(browserSession, { url: snapUrl, ...draftMeta });
         }
-        pageViews.set(viewKey, {
+        setPageView(viewKey, {
           url: viewUrl,
           lines: result.snapshot.split('\n'),
           text: result.snapshot,
@@ -4377,7 +4388,7 @@ async function executeBrowserRaw(body, request, internalOpts = null) {
       }
       if (fullView && typeof result.snapshot === 'string') {
         const known = pageViews.get(viewKey);
-        pageViews.set(viewKey, {
+        setPageView(viewKey, {
           url: viewUrl,
           lines: result.snapshot.split('\n'),
           text: result.snapshot,
@@ -6408,7 +6419,7 @@ function registerContextRoutes(app) {
 
   app.get('/api/projects/{project_id}/knowledge-search', {
     query: { q: { type: 'str' }, limit: { type: 'int', default: 50 } },
-  }, ({ request, q, limit }) => knowledgeMod.search(request.path_params.project_id, q, { limit }));
+  }, ({ request, q, limit }) => knowledgeMod.search(request.path_params.project_id, q, { limit: Math.max(1, Math.min(100, limit)) }));
 }
 
 // Whether the DSH plugin got the compaction choice into the running host; it describes that host, so it is not persisted.
@@ -6423,7 +6434,7 @@ function registerHostRoutes(app) {
 
   app.get('/api/host/deliveries', {
     query: { host: { type: 'str', default: 'dsh' }, offset: { type: 'int', default: 0 }, limit: { type: 'int', default: 50 } },
-  }, ({ host, offset, limit }) => scheduler.pendingDeliveries(host, { offset, limit }));
+  }, ({ host, offset, limit }) => scheduler.pendingDeliveries(host, { offset, limit: Math.max(1, Math.min(200, limit)) }));
 
   app.post('/api/host/deliveries/{delivery_id}/claim', { body: { required: true } }, ({ request, body }) => (
     scheduler.claimDelivery(request.path_params.delivery_id, body.owner || '', { leaseSeconds: body.lease_seconds ?? 120 })

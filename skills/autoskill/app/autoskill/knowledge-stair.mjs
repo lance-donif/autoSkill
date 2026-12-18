@@ -977,7 +977,10 @@ function parseJsonLeaves(relPath, rawText) {
       if (Array.isArray(v) && v.length === 0) continue;
       clean[k] = v;
     }
-    return JSON.stringify(clean, null, 2);
+    if (estimateJsonSize(clean, MAX_JSON_LEAF_CHARS) <= MAX_JSON_LEAF_CHARS) {
+      return JSON.stringify(clean, null, 2);
+    }
+    return foldJsonRecord(clean, MAX_FOLDED_RECORD_CHARS);
   };
 
   const extractPrimaryRecordText = (obj) => {
@@ -1039,7 +1042,13 @@ function parseJsonLeaves(relPath, rawText) {
           if (isRecordContainerObject(item, pathParts.length)) {
             visit(item, fullPath, depth + 1);
           } else if (isSchemaDoc) {
-            pushLeaf(itemLabel, fullPath, compactSchemaEntity(item), { is_schema_leaf: true });
+            const isFolded = estimateJsonSize(item, MAX_JSON_LEAF_CHARS) > MAX_JSON_LEAF_CHARS;
+            pushLeaf(
+              itemLabel,
+              fullPath,
+              compactSchemaEntity(item),
+              isFolded ? { is_schema_leaf: true, is_folded_json: true } : { is_schema_leaf: true },
+            );
           } else {
             const primaryText = extractPrimaryRecordText(item);
             const meta = primaryText ? { primary_text: primaryText } : {};
