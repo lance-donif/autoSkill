@@ -393,7 +393,10 @@ export async function perform(state, { args, stdinText }) {
     const method = { text: 'innerText', html: 'innerHTML', value: 'inputValue', box: 'boundingBox', count: 'count',
       visible: 'isVisible', enabled: 'isEnabled', checked: 'isChecked', editable: 'isEditable' }[a];
     if (method) {
-      const value = await node[method]();
+      let value = await node[method]();
+      if (a === 'text' && !value) {
+        value = await node.evaluate((el) => (/^(INPUT|TEXTAREA|SELECT)$/i.test(el.tagName || '') ? (el.value ?? '') : '')).catch(() => '');
+      }
       return (a === 'text' || a === 'html') ? capStringResult(a, value) : { [a]: value };
     }
   }
