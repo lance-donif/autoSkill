@@ -1262,7 +1262,7 @@ function writeInternal(projectId, file, {
     ...published,
     ...(freeze ? { design_version: freeze.design_version, design_hash: freeze.design_hash } : {}),
     ...gate,
-    coverage: coverageReport,
+    coverage: compactCoverageForResponse(coverageReport),
     dag_plan: dagPlan,
     report_track: reportTrack,
     ...(effectiveVisitedRoutes.length ? { visited_routes: effectiveVisitedRoutes } : {}),
@@ -1693,7 +1693,7 @@ function readSheet(recording, root = workspace()) {
       cases: rows,
       summary,
       ...gate,
-      ...(covReport ? { coverage: covReport } : {}),
+      ...(covReport ? { coverage: compactCoverageForResponse(covReport) } : {}),
       ...(covReport?.warnings?.length ? { coverage_warnings: covReport.warnings } : {}),
       ...tracks,
       ...(visitedRoutes.length ? { visited_routes: visitedRoutes } : {}),
@@ -1703,6 +1703,26 @@ function readSheet(recording, root = workspace()) {
   } finally {
     book.close();
   }
+}
+
+
+function compactCoverageForResponse(report) {
+  if (!report || typeof report !== 'object') return report;
+  const { matrix: _m, traceability_matrix: _tm, gaps, ...rest } = report;
+  let compactGaps = gaps;
+  if (gaps && typeof gaps === 'object' && !Array.isArray(gaps)) {
+    const { by_priority, by_category, ...gapRest } = gaps;
+    compactGaps = {
+      ...gapRest,
+      ...(by_priority && typeof by_priority === 'object'
+        ? { by_priority_counts: Object.fromEntries(Object.entries(by_priority).map(([k, v]) => [k, Array.isArray(v) ? v.length : Number(v) || 0])) }
+        : {}),
+      ...(by_category && typeof by_category === 'object'
+        ? { by_category_counts: Object.fromEntries(Object.entries(by_category).map(([k, v]) => [k, Array.isArray(v) ? v.length : Number(v) || 0])) }
+        : {}),
+    };
+  }
+  return { ...rest, ...(gaps !== undefined ? { gaps: compactGaps } : {}) };
 }
 
 export function _find(sheet, columns, caseId) {

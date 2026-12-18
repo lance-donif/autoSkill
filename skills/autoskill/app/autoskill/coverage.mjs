@@ -724,16 +724,23 @@ export function evaluate(
     .filter((m) => m.fail_impacted === true && !m.excluded)
     .map((m) => m.scenario_id);
   const hasCaseStatuses = isRecord(caseStatuses) && Object.keys(caseStatuses).length > 0;
+  const designGateFailed = Boolean(engine.gates?.design && engine.gates.design.passed === false);
+  const overallPassed = warnings.length === 0 && featureCoverage !== null && scenarioCoverage !== null && !designGateFailed;
+  const designBlockers = designGateFailed && Array.isArray(engine.gates.design.blockers)
+    ? engine.gates.design.blockers.slice(0, 3).map((b) => (typeof b === 'string' ? b : b?.message || b?.code || '')).filter(Boolean)
+    : [];
   const baseAction = warnings.length
     ? '存在覆盖缺口或未归属控件：属于本次范围请补充场景/用例后增量 plan write，不在范围可写入 out_of_scope，拿不准可保留交由报告人工核对'
-    : '三级结构与覆盖检查全部通过';
+    : designGateFailed
+      ? `设计覆盖门禁未通过${designBlockers.length ? `（${designBlockers.join('；')}）` : ''}：请补齐缺失场景/用例后增量 plan write`
+      : '三级结构与覆盖检查全部通过';
   const failHint = failImpactedScenarios.length > 0 && hasCaseStatuses
     ? `；受连带失败影响的场景（${failImpactedScenarios.length}）：${failImpactedScenarios.join(', ')}`
     : '';
 
   return {
     measured: true,
-    passed: warnings.length === 0 && featureCoverage !== null && scenarioCoverage !== null,
+    passed: overallPassed,
     threshold,
     feature_coverage: featureCoverage,
     scenario_coverage: scenarioCoverage,

@@ -59,6 +59,7 @@ function serializeMappedUrl(parsed, rawUrl) {
 }
 
 export function toBrowserLoopbackUrl(rawUrl) {
+  if (process.env.AUTOSKILL_DISABLE_LOOPBACK_ALIAS === '1') return rawUrl;
   if (!isManagedLoopbackBlocked() || typeof rawUrl !== 'string' || !rawUrl) return rawUrl;
   try {
     const parsed = new URL(rawUrl);
@@ -261,4 +262,11 @@ export function displayProblem(visible) {
     return '显示浏览器窗口需要图形桌面。请在有桌面会话的环境中启动 autoSkill 或 DSH。';
   }
   return null;
+}
+
+export function loopbackBlockedHint(status, bodyText = '') {
+  if (!isManagedLoopbackBlocked() || Number(status) !== 403) return '';
+  const text = String(bodyText || '');
+  if (!/Blocked request|allowedHosts/i.test(text)) return '';
+  return `检测到目标服务拒绝了回环别名 Host（HTTP 403）。请在开发服务器 allowedHosts 中放行 ${LOOPBACK_IPV4_ALIAS} / ${LOOPBACK_LOCALHOST_ALIAS}，或在无策略拦截环境中设置 AUTOSKILL_DISABLE_LOOPBACK_ALIAS=1。`;
 }
