@@ -317,13 +317,18 @@ export function deriveEpBvaSlots(control: ControlCardInput): EpBvaSlot[] {
       expect: 'accept',
       note: 'Valid accepted file type',
     });
-    if (normalizeNullableString(control.accept)) {
-      slots.push({
-        slot_kind: 'invalid_accept',
-        expect: 'reject',
-        sample: cleanString(control.accept),
-        note: `Reject file outside accept="${cleanString(control.accept)}"`,
-      });
+    const accept = normalizeNullableString(control.accept);
+    if (accept) {
+      const tokens = accept.split(',').map((t) => t.trim().toLowerCase()).filter(Boolean);
+      const acceptsAll = tokens.some((t) => t === '*' || t === '*/*');
+      if (!acceptsAll) {
+        slots.push({
+          slot_kind: 'invalid_accept',
+          expect: 'reject',
+          sample: accept,
+          note: `Reject file outside accept="${accept}"`,
+        });
+      }
     }
     return slots;
   }

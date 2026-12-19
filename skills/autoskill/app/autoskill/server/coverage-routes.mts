@@ -170,6 +170,23 @@ export function register(app: CoverageRouteApp): void {
       .trim()
       .toLowerCase();
     const claimMore = rawClaimMore === '1' || rawClaimMore === 'true';
+    const rawPreviousHashes = String(request?.query_params?.get?.('previous_hashes', '') || '').trim();
+    const previousHashes: Record<string, string> = {};
+    if (rawPreviousHashes) {
+      try {
+        const parsed: unknown = JSON.parse(rawPreviousHashes);
+        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+            if (typeof v === 'string' && k.trim()) {
+              previousHashes[k.trim()] = v;
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed previous_hashes JSON and fall back to empty map.
+      }
+    }
+    const hasPreviousHashes = Object.keys(previousHashes).length > 0;
 
     const build = (): JsonRecord => {
       projects.get(projectId);
@@ -184,16 +201,29 @@ export function register(app: CoverageRouteApp): void {
         unscanned_entries: ledger.unscanned_count,
         next_unscanned_urls: ledger.unscanned_urls.slice(0, batchLimit),
       };
+      const rawControls = Array.isArray(inventory.controls) ? inventory.controls : [];
+      const firstControl = rawControls[0] !== null && typeof rawControls[0] === 'object' && !Array.isArray(rawControls[0])
+        ? (rawControls[0] as Record<string, unknown>)
+        : {};
+      const rawPages = Array.isArray(inventory.pages) ? inventory.pages : [];
+      const firstPage = rawPages[0] !== null && typeof rawPages[0] === 'object' && !Array.isArray(rawPages[0])
+        ? (rawPages[0] as Record<string, unknown>)
+        : {};
+      const fallbackPageUrl = readOptionalString(
+        firstControl.url ?? firstControl.route ?? firstPage.url ?? firstPage.route,
+      ) ?? '';
       const cardControls = toControlCardInputs(inventory.controls);
       if (!agentKey) {
         const next = inventoryMod.nextPendingFeature(projectId);
         const nextRec = asRecord(next);
-        const pageUrl = readOptionalString(nextRec.url ?? nextRec.route ?? openFeatures[0]?.url ?? openFeatures[0]?.route) ?? '';
+        const pageUrl = readOptionalString(
+          nextRec.url ?? nextRec.route ?? openFeatures[0]?.url ?? openFeatures[0]?.route,
+        ) ?? fallbackPageUrl;
         return {
           project_id: projectId,
           next_feature: next,
           next_batch: openFeatures.slice(0, batchLimit),
-          ep_bva_card: buildEpBvaBatchCard(pageUrl, cardControls, {}, { maxControlsPerCard: 5 }),
+          ep_bva_card: buildEpBvaBatchCard(pageUrl, cardControls, previousHashes, { maxControlsPerCard: 5 }),
           remaining: openFeatures.length,
           total_features: inventory.features.length,
           ...entryMeta,
@@ -203,12 +233,14 @@ export function register(app: CoverageRouteApp): void {
         claimMore,
       });
       const nextRec = asRecord(allocated.next_feature);
-      const pageUrl = readOptionalString(nextRec.url ?? nextRec.route ?? allocated.next_batch[0]?.url ?? allocated.next_batch[0]?.route) ?? '';
+      const pageUrl = readOptionalString(
+        nextRec.url ?? nextRec.route ?? allocated.next_batch[0]?.url ?? allocated.next_batch[0]?.route,
+      ) ?? fallbackPageUrl;
       return {
         project_id: projectId,
         next_feature: allocated.next_feature,
         next_batch: allocated.next_batch,
-        ep_bva_card: buildEpBvaBatchCard(pageUrl, cardControls, {}, { maxControlsPerCard: 5 }),
+        ep_bva_card: buildEpBvaBatchCard(pageUrl, cardControls, previousHashes, { maxControlsPerCard: 5 }),
         agent_claim: allocated.claimMeta,
         remaining: openFeatures.length,
         unclaimed_remaining: allocated.claimMeta?.unclaimed_remaining ?? 0,
@@ -217,7 +249,7 @@ export function register(app: CoverageRouteApp): void {
       };
     };
 
-    if (agentKey) return build();
+    if (agentKey || hasPreviousHashes) return build();
     return metricsCache.reading((cache) =>
       cache ? cache.read(['inventory.next', projectId, batchLimit], build, { public: true }) : build(),
     );

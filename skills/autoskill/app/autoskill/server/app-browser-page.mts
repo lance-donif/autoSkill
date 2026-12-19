@@ -891,8 +891,9 @@ export async function drainPageFeed(browserSession: string): Promise<string[]> {
 }
 
 /**
- * A text the model expects but could not pin to an element: a toast that is already gone, or text that sits elsewhere
- * on the page. Both are checked the way replay reads a whole page, so the recorded expectation replays as it was judged.
+ * A text the model expects but could not pin to an element: checks transient page notices raised after the last action,
+ * or reports whether the expected text exists elsewhere on the page as a diagnostic hint ONLY.
+ * Never silently downgrades a missing/detached scoped target selector into a passing whole-page body assertion.
  */
 export async function pageLevelContains(browserSession: string, outcome: JsonRecord): Promise<JsonRecord | null> {
   const expected = String(outcome.expected ?? '');
@@ -904,7 +905,11 @@ export async function pageLevelContains(browserSession: string, outcome: JsonRec
   const pageText = await new PageProbe({ deep: true }, null, { browserSession, useAsync: true }).read({ by: 'css', value: 'body' }, 'text').catch(() => null);
   const onPage = typeof pageText === 'string' && pageText.includes(expected);
   if (onPage && (!actual.trim() || /^(未找到元素|读取失败)/.test(actual))) {
-    return { actual: expected, note: '指定的元素已不在页面上，这段文字在页面其他位置，已按整页判断通过' };
+    return {
+      failed: true,
+      elsewhere: true,
+      note: '指定的元素缺失或已脱离页面，禁止自动降级为整页 body 文本断言通过；文字虽在页面其他位置，但请用 ["snapshot"] 重新定位目标元素后再断言。',
+    };
   }
   return { failed: true, elsewhere: onPage };
 }

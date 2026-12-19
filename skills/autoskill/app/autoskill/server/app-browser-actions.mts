@@ -1115,12 +1115,18 @@ export async function executeBrowserRaw(body: unknown, request: ActionHttpReques
           const verdictObj = asRecord(receipt.verdict) ? receipt.verdict : null;
           const verdictRes = String(verdictObj?.result || '');
           const stagedCaseId = String(receipt?.case_id || specCaseId || pub[0] || '').trim();
+          const designCaseId = String(receipt?.design_case_id || specCaseId || '').trim() || null;
+          const publishedCaseId = String(receipt?.published_case_id || pub[0] || '').trim() || null;
+          const caseIdMap = Array.isArray(receipt?.case_id_map) ? receipt.case_id_map : undefined;
           const isDeferred = Boolean(receipt?.deferred_verify);
           const replayPassed = pub.length > 0 || verdictRes === 'passed' || verdictRes === 'bug' || isDeferred || Boolean(receipt?.reused_login);
           if (replayPassed) {
             const entryRow = {
               index: idx,
               case_id: stagedCaseId || null,
+              design_case_id: designCaseId,
+              published_case_id: publishedCaseId,
+              ...(caseIdMap ? { case_id_map: caseIdMap } : {}),
               title: spec.title || null,
               ok: true,
               status: verdictRes || (isDeferred ? 'staged' : 'published'),
@@ -1136,6 +1142,9 @@ export async function executeBrowserRaw(body: unknown, request: ActionHttpReques
             results.push({
               index: idx,
               case_id: stagedCaseId || null,
+              design_case_id: designCaseId,
+              published_case_id: publishedCaseId,
+              ...(caseIdMap ? { case_id_map: caseIdMap } : {}),
               title: spec.title || null,
               ok: false,
               stage: 'replay',
@@ -1149,6 +1158,8 @@ export async function executeBrowserRaw(body: unknown, request: ActionHttpReques
           results.push({
             index: idx,
             case_id: specCaseId || null,
+            design_case_id: specCaseId || null,
+            published_case_id: null,
             title: spec.title || null,
             ok: false,
             stage: 'submit_gate',

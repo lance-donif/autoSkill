@@ -868,30 +868,92 @@ export function handleDesignReview(
 
 const DESIGN_REVIEW_COMPACT_CAP = 10;
 
+interface CompactDesignIssue {
+  code: string | null;
+  message: string;
+  scenario_id: string | null;
+  case_id: string | null;
+}
+
+function toCompactDesignIssue(item: unknown): CompactDesignIssue {
+  if (isJsonRecord(item)) {
+    const code = typeof item.code === 'string' && item.code.trim() ? item.code.trim() : null;
+    const rawMessage =
+      typeof item.message === 'string' && item.message.trim()
+        ? item.message.trim()
+        : typeof item.reason === 'string' && item.reason.trim()
+          ? item.reason.trim()
+          : (code ?? JSON.stringify(item));
+    const scenarioId =
+      typeof item.scenario_id === 'string' && item.scenario_id.trim()
+        ? item.scenario_id.trim()
+        : null;
+    const caseId =
+      typeof item.case_id === 'string' && item.case_id.trim()
+        ? item.case_id.trim()
+        : null;
+    return { code, message: rawMessage, scenario_id: scenarioId, case_id: caseId };
+  }
+  const text = typeof item === 'string' ? item.trim() : String(item ?? '').trim();
+  const colonIdx = text.indexOf(':');
+  const code = colonIdx > 0 && /^[A-Z0-9_]+$/.test(text.slice(0, colonIdx))
+    ? text.slice(0, colonIdx)
+    : null;
+  return { code, message: text, scenario_id: null, case_id: null };
+}
+
 export function projectDesignReviewCompact(payload: JsonRecord): JsonRecord {
   const validation = asRecord(payload.validation);
   const designGate = asRecord(payload.design_gate);
   const freeze = isJsonRecord(payload.freeze) ? payload.freeze : null;
-  const blockers: unknown[] = [];
-  if (Array.isArray(designGate.blockers)) blockers.push(...designGate.blockers);
-  if (Array.isArray(validation.errors)) blockers.push(...validation.errors);
-  if (Array.isArray(validation.blockers)) blockers.push(...validation.blockers);
-  const warnings: unknown[] = [];
-  if (Array.isArray(designGate.warnings)) warnings.push(...designGate.warnings);
-  if (Array.isArray(validation.warnings)) warnings.push(...validation.warnings);
+  const blockers: CompactDesignIssue[] = [];
+  const warnings: CompactDesignIssue[] = [];
+
+  if (Array.isArray(designGate.blockers)) {
+    const target = designGate.passed === true ? warnings : blockers;
+    for (const item of designGate.blockers) {
+      target.push(toCompactDesignIssue(item));
+    }
+  }
+  if (Array.isArray(validation.errors)) {
+    for (const item of validation.errors) blockers.push(toCompactDesignIssue(item));
+  }
+  if (Array.isArray(validation.blockers)) {
+    for (const item of validation.blockers) blockers.push(toCompactDesignIssue(item));
+  }
+  if (Array.isArray(designGate.warnings)) {
+    for (const item of designGate.warnings) warnings.push(toCompactDesignIssue(item));
+  }
+  if (Array.isArray(validation.warnings)) {
+    for (const item of validation.warnings) warnings.push(toCompactDesignIssue(item));
+  }
+  if (Array.isArray(validation.issues)) {
+    for (const item of validation.issues) {
+      const severity = isJsonRecord(item) && typeof item.severity === 'string'
+        ? item.severity.trim().toLowerCase()
+        : 'warning';
+      if (severity === 'error') {
+        blockers.push(toCompactDesignIssue(item));
+      } else {
+        warnings.push(toCompactDesignIssue(item));
+      }
+    }
+  }
+
   const version = payload.design_version ?? freeze?.design_version ?? null;
   const hash = payload.design_hash ?? freeze?.design_hash ?? null;
-  const frozen = Boolean(payload.frozen_at || freeze?.frozen_at || freeze);
+  const blockerCount = blockers.length;
+  const rawFrozen = Boolean(payload.frozen_at || freeze?.frozen_at || freeze);
   return {
     project_id: payload.project_id ?? null,
     task_id: payload.task_id ?? null,
     compact: true,
     version,
     hash,
-    frozen,
-    approved: payload.approved === true,
-    ready: payload.ready === true,
-    blocker_count: blockers.length,
+    frozen: rawFrozen && blockerCount === 0,
+    approved: payload.approved === true && blockerCount === 0,
+    ready: payload.ready === true && blockerCount === 0,
+    blocker_count: blockerCount,
     top_blockers: blockers.slice(0, DESIGN_REVIEW_COMPACT_CAP),
     warning_count: warnings.length,
     top_warnings: warnings.slice(0, DESIGN_REVIEW_COMPACT_CAP),
