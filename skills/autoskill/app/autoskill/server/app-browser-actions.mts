@@ -81,6 +81,115 @@ function errText(err: unknown): string {
 
 const isRecord = asRecord;
 
+const DISCOVER_COMPACT_STR_MAX = 160;
+const DISCOVER_COMPACT_OPTION_MAX = 8;
+const DISCOVER_COMPACT_ITEM_KEYS = [
+  'ref',
+  'tag',
+  'type',
+  'input_type',
+  'name',
+  'id',
+  'label',
+  'role',
+  'selector',
+  'locator',
+  'click_target',
+  'required',
+  'min',
+  'max',
+  'step',
+  'pattern',
+  'accept',
+  'minlength',
+  'maxlength',
+  'disabled',
+  'readonly',
+  'multiple',
+  'checked',
+  'frame_path',
+  'shadow_path',
+  'in_shadow',
+  'in_iframe',
+  'page_url',
+  'url',
+  'source',
+  'container',
+  'container_selector',
+  'controls_count',
+] as const;
+
+const DISCOVER_COMPACT_ARRAY_CAPS: Readonly<Record<string, number>> = {
+  visible_controls: 60,
+  hover_revealed: 20,
+  hover_candidates: 15,
+  file_inputs: 20,
+  tabs_and_menus: 25,
+  dialogs: 10,
+  iframes: 15,
+  required_playbooks: 15,
+};
+
+function truncateDiscoverText(value: unknown, maxLen: number = DISCOVER_COMPACT_STR_MAX): unknown {
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  return trimmed.length > maxLen ? `${trimmed.slice(0, maxLen - 1)}…` : trimmed;
+}
+
+function compactDiscoverItem(item: unknown): unknown {
+  if (!isRecord(item)) return truncateDiscoverText(item);
+  const out: JsonRecord = {};
+  for (const key of DISCOVER_COMPACT_ITEM_KEYS) {
+    const val = item[key];
+    if (val !== undefined && val !== null && val !== '') {
+      out[key] = truncateDiscoverText(val);
+    }
+  }
+  if (Array.isArray(item.options)) {
+    out.options_count = item.options.length;
+    if (item.options.length > 0) {
+      out.options = item.options.slice(0, DISCOVER_COMPACT_OPTION_MAX).map((opt) => {
+        if (typeof opt === 'string') return truncateDiscoverText(opt, 60);
+        if (isRecord(opt)) {
+          const text = opt.label ?? opt.value ?? opt.text;
+          return typeof text === 'string' ? truncateDiscoverText(text, 60) : text;
+        }
+        return opt;
+      });
+    }
+  }
+  return out;
+}
+
+export function compactDiscoverPayload(raw: JsonRecord): JsonRecord {
+  const out: JsonRecord = { compact: true };
+  if (raw.url !== undefined) out.url = raw.url;
+  if (raw.summary !== undefined) out.summary = raw.summary;
+  for (const [key, cap] of Object.entries(DISCOVER_COMPACT_ARRAY_CAPS)) {
+    const arr = raw[key];
+    if (!Array.isArray(arr)) continue;
+    if (key === 'required_playbooks') {
+      out[key] = arr.slice(0, cap).map((entry) => {
+        if (!isRecord(entry)) return truncateDiscoverText(entry);
+        const pb: JsonRecord = {};
+        for (const [pk, pv] of Object.entries(entry)) {
+          if (pv !== undefined && pv !== null && pv !== '') {
+            pb[pk] = typeof pv === 'string' ? truncateDiscoverText(pv) : pv;
+          }
+        }
+        return pb;
+      });
+    } else {
+      out[key] = arr.slice(0, cap).map(compactDiscoverItem);
+    }
+    if (arr.length > cap) {
+      out[`${key}_truncated`] = true;
+      out[`${key}_total`] = arr.length;
+    }
+  }
+  return out;
+}
+
 export function rawScreenshotArgs(args: string[]): string[] {
   if (args[0] !== 'screenshot') return args;
   if (args.length > 2 && args.slice(1, 3).every((item: string) => /^-?\d+(?:\.\d+)?$/.test(item))) {
@@ -1337,7 +1446,12 @@ export async function executeBrowserRaw(body: unknown, request: ActionHttpReques
     if (args[0] === 'discover') {
       try {
         touchBrowserIdleTimer(browserSession);
-        return { ok: true, data: await rawBrowserDiscover(browserSession, timeout, draftMeta) };
+        const rawDiscover = await rawBrowserDiscover(browserSession, timeout, draftMeta);
+        const bodyRec = isRecord(body) ? body : null;
+        const fullDiscover = bodyRec?.full === true || bodyRec?.full === 'true' || args.includes('--full');
+        const noCompact = bodyRec?.compact === false || bodyRec?.compact === 'false' || args.includes('--no-compact');
+        const useCompact = !fullDiscover && !noCompact;
+        return { ok: true, data: useCompact ? compactDiscoverPayload(rawDiscover) : rawDiscover };
       } catch (err) {
         if (err instanceof agent.AgentError) return browserErrorResponse(err);
         throw err;

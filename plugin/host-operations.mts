@@ -456,10 +456,23 @@ export function readRoute(
   query: Record<string, unknown>,
   binding: Record<string, unknown> | null | undefined,
 ): string {
-  const pages = pick(query, ['limit', 'cursor', 'all', 'case']);
+  const pages = pick(query, ['limit', 'cursor', 'all', 'case', 'compact', 'brief', 'full', 'include_passed']);
   const kbQuery = pick(query, ['q', 'file', 'offset', 'length', 'limit', 'cursor', 'all', 'query', 'section_id', 'heading', 'toc']);
   const routes: Record<string, () => string> = {
-    run: () => queryPath(`/api/runs/${encoded(query, binding, 'run_id')}`, pages),
+    run: () => {
+      const runQuery: Record<string, unknown> = { ...pages };
+      if (
+        runQuery.compact === undefined
+        && runQuery.brief === undefined
+        && runQuery.full === undefined
+        && runQuery.include_passed === undefined
+        && runQuery.case === undefined
+        && runQuery.all === undefined
+      ) {
+        runQuery.compact = 'true';
+      }
+      return queryPath(`/api/runs/${encoded(query, binding, 'run_id')}`, runQuery);
+    },
     report: () => `/api/task-reports/${encoded(query, binding, 'report_id')}`,
     knowledge: () => queryPath(`/api/projects/${encoded(query, binding, 'project_id')}/knowledge`, kbQuery),
   };

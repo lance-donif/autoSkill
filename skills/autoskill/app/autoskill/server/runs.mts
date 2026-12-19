@@ -27,6 +27,7 @@ interface SqliteConnection {
 
 interface RunsRequest {
   path_params: Record<string, string>;
+  query_params?: { get(name: string): string | null | undefined };
   json(): Promise<unknown>;
   body(): Promise<Buffer>;
 }
@@ -323,6 +324,63 @@ function rerunCaseIds(run: RunRecord, body: Record<string, unknown>): string[] {
   return failed;
 }
 
+const RUN_READ_PASSED_CAP = 20;
+
+function isTruthyQueryFlag(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  const normalized = raw.trim().toLowerCase();
+  return normalized === '1' || normalized === 'true' || normalized === 'yes';
+}
+
+function isPassedResult(item: Record<string, unknown>): boolean {
+  const outcome = typeof item.outcome === 'string' ? item.outcome.trim().toLowerCase() : '';
+  const status = typeof item.status === 'string' ? item.status.trim().toLowerCase() : '';
+  return outcome === 'pass' || status === 'pass' || status === 'passed';
+}
+
+export function projectRunReadCompact(
+  payload: Record<string, unknown>,
+  { passedCap = RUN_READ_PASSED_CAP }: { passedCap?: number } = {},
+): Record<string, unknown> {
+  const { results: rawResults, ...rest } = payload;
+  const list = Array.isArray(rawResults) ? rawResults : [];
+  const failedOrBlocked: Record<string, unknown>[] = [];
+  const passedSummary: Array<{
+    case_id: unknown;
+    title: unknown;
+    status: unknown;
+    outcome: unknown;
+    duration_ms: unknown;
+  }> = [];
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object') continue;
+    const item = entry as Record<string, unknown>;
+    if (isPassedResult(item)) {
+      passedSummary.push({
+        case_id: item.case_id ?? item.id ?? null,
+        title: item.title ?? item.case_title ?? null,
+        status: item.status ?? null,
+        outcome: item.outcome ?? null,
+        duration_ms: item.duration_ms ?? null,
+      });
+    } else {
+      failedOrBlocked.push(item);
+    }
+  }
+  const passedTotal = passedSummary.length;
+  const passedTruncated = passedTotal > passedCap;
+  return {
+    ...rest,
+    compact: true,
+    results_total: list.length,
+    failed_or_blocked_count: failedOrBlocked.length,
+    failed_or_blocked: failedOrBlocked,
+    passed_total: passedTotal,
+    passed_truncated: passedTruncated,
+    passed_cases: passedTruncated ? passedSummary.slice(0, passedCap) : passedSummary,
+  };
+}
+
 export function register(app: RunsRouteApp): void {
   app.post('/api/runs', async (request: RunsRequest) => {
     const body = await request.json();
@@ -331,6 +389,12 @@ export function register(app: RunsRouteApp): void {
 
   app.get('/api/runs/{run_id}', ({ request }: { request: RunsRequest }) => {
     const runId = request.path_params.run_id ?? '';
+    const wantCompact =
+      isTruthyQueryFlag(request.query_params?.get('compact'))
+      || isTruthyQueryFlag(request.query_params?.get('brief'));
+    const wantFull =
+      isTruthyQueryFlag(request.query_params?.get('full'))
+      || isTruthyQueryFlag(request.query_params?.get('include_passed'));
     return metrics.snapshot(new metrics.Scope(), (rawSnap: unknown) => {
       const snap = rawSnap as { connection: SqliteConnection };
       const connection = snap.connection;
@@ -348,7 +412,8 @@ export function register(app: RunsRouteApp): void {
       supplementUiSteps(run, results);
       const view = runView(run, { results: rows, connection });
       const extra = run.trigger === 'workflow' && run.session_id ? { workflow_id: run.session_id } : {};
-      return { ...view, results, test_report: reportView(run), ...extra };
+      const fullPayload: Record<string, unknown> = { ...view, results, test_report: reportView(run), ...extra };
+      return wantCompact && !wantFull ? projectRunReadCompact(fullPayload) : fullPayload;
     });
   });
 

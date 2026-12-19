@@ -307,7 +307,7 @@ describe('DSH Intelligence Upgrades 1-5', { concurrency: true }, () => {
     const rev = parseJsonResult(await harness.call('autoskill_task', {
       operation: 'design.review',
       request_id: 'upg-rev-1',
-      payload: { freeze: true },
+      payload: { freeze: true, full: true },
     }));
     assert.equal(rev.data.ready, true);
     assert.equal(rev.data.approved, true);

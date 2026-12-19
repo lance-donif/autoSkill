@@ -862,6 +862,7 @@ ${frameHostState.toString()}
 ${settleFrame.toString()}
 const DOM_FIND_FN = new Function('root', 'locator', 'return (' + DOM_JS + ')(root).find(locator);');
 const READ_FORM_CONTROL_VALUE_FN = ${readFormControlValueExpr};
+// sensitive_input_redacted: password, OTP, and payment (cc-*) inputs intentionally read as '' (no plaintext or length leaked).
 const READ_SAFE_INPUT_VALUE_FN = ${readSafeInputValueExpr};
 
 ${normalizeFramePath.toString()}
@@ -1098,6 +1099,7 @@ class AssertionDriver {
       if (what === 'visible') return await node.isVisible();
       if (what === 'checked') return await node.isChecked();
       if (what === 'enabled') return await node.isEnabled();
+      // sensitive_input_redacted: returns '' for password/OTP/cc-* inputs (never leaks plaintext or length).
       if (what === 'value') return await node.evaluate(READ_SAFE_INPUT_VALUE_FN);
       if (what === 'attribute') return await node.getAttribute(arg);
       return await node.evaluate(READ_FORM_CONTROL_VALUE_FN);
