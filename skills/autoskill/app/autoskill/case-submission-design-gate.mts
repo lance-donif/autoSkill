@@ -113,8 +113,26 @@ export async function readPlanProgressSafe(
     const progress = typeof plan.projectProgress === 'function'
       ? plan.projectProgress(projectId, { folder: activeFolder, root })
       : null;
-    if (syncError && isRecord(progress)) {
-      return { ...progress, sync_error: syncError };
+    if (isRecord(progress)) {
+      const judged = typeof progress.judged === 'number' && Number.isFinite(progress.judged)
+        ? progress.judged
+        : 0;
+      const executed = typeof progress.executed === 'number' && Number.isFinite(progress.executed)
+        ? progress.executed
+        : 0;
+      if (judged > 0 && executed < judged) {
+        logWarn('task', 'plan.progress_invariant_corrected', {
+          project_id: projectId,
+          ...(runId ? { run_id: runId } : {}),
+          meta: { folder: activeFolder, executed, judged },
+        });
+        return {
+          ...progress,
+          executed: judged,
+          ...(syncError ? { sync_error: syncError } : {}),
+        };
+      }
+      if (syncError) return { ...progress, sync_error: syncError };
     }
     return progress;
   } catch {

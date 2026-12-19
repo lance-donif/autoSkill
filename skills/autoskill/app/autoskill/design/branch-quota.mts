@@ -11,7 +11,7 @@ const INVALID_INPUT_RE =
 const DISABLED_STATE_RE =
   /(?:禁用|只读|不可编辑|不可点击|置灰|disabled|readonly|read[-_ ]?only|notworking|off[-_ ]?field|fieldset)/i;
 const DIALOG_NEGATIVE_RE =
-  /(?:取消|拒绝|关闭弹窗|空弹窗|空输入|取消确认|dismiss|cancel|empty[_-]?alert|empty[_-]?prompt|prompt[_-]?cancel|confirm[_-]?cancel|null)/i;
+  /(?:(?:弹窗|确认框|对话框|alert|confirm|prompt|dialog|modal)[^。；;\n]{0,16}(?:取消|关闭|dismiss|cancel)|(?:取消|关闭|dismiss|cancel)[^。；;\n]{0,16}(?:弹窗|确认框|对话框|确认|alert|confirm|prompt|dialog|modal)|拒绝|空弹窗|空输入|empty[_-]?alert|empty[_-]?prompt|prompt[_-]?cancel|confirm[_-]?cancel|\bdismiss\b|\bnull\b)/i;
 const IFRAME_BRANCH_RE = /(?:iframe|内嵌|子框架|frame)/i;
 const BOUNDARY_EDGE_RE =
   /(?:边界|极值|隐藏|初始不可见|异步前|未显示|重复|连续|多次|多选|清空|重置|boundary|hidden|initial|repeat|multi|min|max)/i;

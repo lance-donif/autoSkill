@@ -101,7 +101,7 @@ async function withRunExecutionGuard<T>(runId: string, callback: () => Promise<T
   mkdirSync(lockDir, { recursive: true });
   const release = tryLock(join(lockDir, `exec-${runId}.lock`), true);
   if (!release) {
-    throw new Error(`项目 ${runId} 正在执行中，暂不能执行删除或清理操作`);
+    throw new Error(`运行 ${runId} 正在执行中，请勿重复启动`);
   }
   try {
     return await callback();

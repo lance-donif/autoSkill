@@ -14,6 +14,10 @@ import {
   evaluateDesignCoverageGate,
 } from './coverage/index.mts';
 import {
+  applyControlAttributionToCompletionGate,
+  type CompletionCoverageGateResult,
+} from './coverage/gate.mts';
+import {
   FEATURE_KIND_MAP as FEATURE_KIND_ALIASES,
   SCENARIO_TYPE_MAP as SCENARIO_TYPE_ALIASES,
 } from './coverage/obligations.mts';
@@ -811,23 +815,53 @@ export function evaluate(
     evidence: { structured: unknown };
     matrix: unknown;
     gaps: unknown;
-    gates?: { design?: { passed?: boolean; blockers?: Array<string | { message?: string; code?: string }> } };
+    gates?: {
+      design?: { passed?: boolean; blockers?: Array<string | { message?: string; code?: string }> };
+      completion?: CompletionCoverageGateResult;
+    };
   };
+
+  const controlAttributionInput = {
+    observed_count: controlEval.observed_count,
+    attributed_count: controlEval.attributed_count,
+    unattributed_count: controlEval.unattributed.length,
+    unattributed: controlEval.unattributed,
+    verified_non_interactive: Boolean(isRecord(inventory) && inventory.verified_non_interactive === true),
+  };
+  const gatedCompletion = engine.gates?.completion
+    ? applyControlAttributionToCompletionGate(engine.gates.completion, controlAttributionInput)
+    : undefined;
+  const resolvedGates = engine.gates
+    ? {
+      ...engine.gates,
+      ...(gatedCompletion ? { completion: gatedCompletion } : {}),
+    }
+    : engine.gates;
 
   const failImpactedScenarios = stats.matrix
     .filter((m) => m.fail_impacted === true && !m.excluded)
     .map((m) => m.scenario_id);
   const hasCaseStatuses = isRecord(caseStatuses) && Object.keys(caseStatuses).length > 0;
-  const designGateFailed = Boolean(engine.gates?.design && engine.gates.design.passed === false);
-  const overallPassed = warnings.length === 0 && featureCoverage !== null && scenarioCoverage !== null && !designGateFailed;
-  const designBlockers = designGateFailed && Array.isArray(engine.gates?.design?.blockers)
-    ? engine.gates.design.blockers.slice(0, 3).map((b) => (typeof b === 'string' ? b : b?.message || b?.code || '')).filter(Boolean)
+  const designGateFailed = Boolean(resolvedGates?.design && resolvedGates.design.passed === false);
+  const completionControlBlocked = Boolean(
+    gatedCompletion
+    && gatedCompletion.blockers.some((b) => b.startsWith('ZERO_CONTROLS_OBSERVED:') || b.startsWith('UNATTRIBUTED_CONTROLS:')),
+  );
+  const overallPassed = warnings.length === 0
+    && featureCoverage !== null
+    && scenarioCoverage !== null
+    && !designGateFailed
+    && !completionControlBlocked;
+  const designBlockers = designGateFailed && Array.isArray(resolvedGates?.design?.blockers)
+    ? resolvedGates.design.blockers.slice(0, 3).map((b) => (typeof b === 'string' ? b : b?.message || b?.code || '')).filter(Boolean)
     : [];
   const baseAction = warnings.length
     ? '存在覆盖缺口或未归属控件：属于本次范围请补充场景/用例后增量 plan write，不在范围可写入 out_of_scope，拿不准可保留交由报告人工核对'
     : designGateFailed
       ? `设计覆盖门禁未通过${designBlockers.length ? `（${designBlockers.join('；')}）` : ''}：请补齐缺失场景/用例后增量 plan write`
-      : '三级结构与覆盖检查全部通过';
+      : completionControlBlocked
+        ? `控件盘点或归属校验未通过（${controlEval.attributed_count}/${controlEval.observed_count}），禁止宣称完整覆盖`
+        : '三级结构与覆盖检查全部通过';
   const failHint = failImpactedScenarios.length > 0 && hasCaseStatuses
     ? `；受连带失败影响的场景（${failImpactedScenarios.length}）：${failImpactedScenarios.join(', ')}`
     : '';
@@ -869,7 +903,7 @@ export function evaluate(
     matrix: stats.matrix,
     traceability_matrix: engine.matrix,
     gaps: engine.gaps,
-    gates: engine.gates,
+    gates: resolvedGates,
     warnings,
     next_required_action: `${baseAction}${failHint}`,
   };

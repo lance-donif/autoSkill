@@ -986,7 +986,7 @@ async function dispatchCandidateRun(args: CliArgs): Promise<CliResult> {
   }
   const completed: Rec[] = [];
   const queuedRunIds = Array.isArray(queued.run_ids) ? (queued.run_ids as string[]) : [];
-  for (const runId of queuedRunIds) completed.push(await runner.execute(runId) as Rec);
+  for (const runId of queuedRunIds) completed.push(await executeOrAwaitRun(runId));
   const result: Rec = { ...queued, runs: completed.map((run) => runSummary(run)) };
   if (completed.length) {
     const last = completed[completed.length - 1] as Rec;
@@ -994,6 +994,18 @@ async function dispatchCandidateRun(args: CliArgs): Promise<CliResult> {
     Object.assign(result, receipt, { publication: receipt });
   }
   return [result, settledExitCode(result.runs, result.publication ?? result, false)];
+}
+
+async function executeOrAwaitRun(runId: string, forceLogin = false): Promise<Rec> {
+  try {
+    return await runner.execute(runId, forceLogin) as Rec;
+  } catch (error: unknown) {
+    // Another executor (e.g., background jobs worker) already holds exec-<runId>.lock; wait for it to finish.
+    if (!/正在执行中/.test(errMsg(error))) throw error;
+    const waitSeconds = Math.max(10, Number(process.env.AUTOSKILL_RUN_WAIT_SECONDS) || 600);
+    const [settled] = await waitForRun(runId, performance.now() + waitSeconds * 1000);
+    return await runner.publicRun(settled as Parameters<typeof runner.publicRun>[0]) as Rec;
+  }
 }
 
 async function dispatchExecution(args: CliArgs): Promise<CliResult> {
@@ -1008,7 +1020,7 @@ async function dispatchExecution(args: CliArgs): Promise<CliResult> {
       throw new Error(`项目还没有登录用例；用 autoskill record start ${projectId} --as-login 录制一次登录`);
     }
     run = await runner.create(projectId, chosen, 'playwright', { trigger: 'login', forceLogin: Boolean(args.force) }) as Rec;
-    finalRun = await runner.execute(String(run.id), Boolean(args.force)) as Rec;
+    finalRun = await executeOrAwaitRun(String(run.id), Boolean(args.force));
   } else {
     const argCases = Array.isArray(args.cases) ? (args.cases as string[]) : null;
     let chosen: string[] | null = argCases;
@@ -1054,7 +1066,7 @@ async function dispatchExecution(args: CliArgs): Promise<CliResult> {
         next: `autoskill run-status ${String(run.id)} --wait 60 --brief`,
       }, 0];
     }
-    finalRun = await runner.execute(String(run.id)) as Rec;
+    finalRun = await executeOrAwaitRun(String(run.id));
   }
   const summary = runSummary(finalRun);
   if (args.command === 'run') {
@@ -1403,9 +1415,11 @@ async function runMain(args: CliArgs, argv: string[]): Promise<number> {
     const isExpected = error instanceof session.RecordError
       || error instanceof agent.AgentError
       || error instanceof StepError
+      || Boolean(errProp(error, 'isUserError'))
       || [
         'ScreenshotError', 'DataError', 'MissingVariablesError', 'ExecutionRequestError',
-        'FolderConflictError', 'CaseEditConflictError', 'DeliveryConflictError', 'Error',
+        'FolderConflictError', 'CaseEditConflictError', 'DeliveryConflictError',
+        'EffectiveTestGateError', 'Error',
       ].includes(name);
     if (isExpected && !(error instanceof TypeError) && !(error instanceof ReferenceError) && !(error instanceof SyntaxError) && !isDataError(error)) {
       logCli(args, argv, 2, started, { exc: error });

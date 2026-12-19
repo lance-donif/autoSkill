@@ -385,6 +385,20 @@ function countVerifiedObligations<T>(
   return { verified, unverified };
 }
 
+const NEGATIVE_OUTCOME_CUE_RE = /(?:error|invalid|reject|rejected|denied|forbid|forbidden|unauthorized|blocked|disabled|prevent|prevented|fail|failed|failure|missing|required|empty|cannot|can't|not\s+allowed|4\d\d|5\d\d|错误|报错|失败|拒绝|阻止|拦截|禁止|不允许|无权限|未登录|越权|无效|非法|异常|缺失|必填|不能为空|为空|校验|超出|超长|格式错误|禁用|只读|不可点击|未提交|不生效|回滚)/iu;
+const POSITIVE_ONLY_EXPECTED_RE = /(?:^|\s|[^\p{L}])(?:received!|success|succeeded|submitted|saved|created|ok|200|通过|成功|已提交|已保存)(?:$|\s|[^\p{L}])/iu;
+
+function hasNegativeVerificationEvidence(caseList: CollectedCaseRecord[]): boolean {
+  return caseList.some((c) => {
+    if (!c.executed || !c.assertion_verified || c.stale_evidence) return false;
+    const expected = String(c.expected || '').trim();
+    if (!expected) return true;
+    if (NEGATIVE_OUTCOME_CUE_RE.test(expected)) return true;
+    if (POSITIVE_ONLY_EXPECTED_RE.test(expected)) return false;
+    return false;
+  });
+}
+
 function computeEightMetrics(obligations: DeriveObligationsResult, evidence: CollectEvidenceResult) {
   const inScopeFeatures = obligations.features.filter((f) => !f.out_of_scope);
   const navigationFeatures = inScopeFeatures.filter((f) => f.kind === 'link');
@@ -425,7 +439,13 @@ function computeEightMetrics(obligations: DeriveObligationsResult, evidence: Col
   const negativeScenarios = inScopeScenariosForPaths.filter(
     (s) => s.scenario_type === '无效' || s.scenario_type === '失败' || s.scenario_type === '异常' || s.scenario_type === '无权限',
   );
-  const negativePathEval = countVerifiedObligations(negativeScenarios, (s) => evidence.byScenarioId.get(s.scenario_id) || []);
+  let negativePathVerified = 0;
+  for (const s of negativeScenarios) {
+    if (hasNegativeVerificationEvidence(evidence.byScenarioId.get(s.scenario_id) || [])) {
+      negativePathVerified += 1;
+    }
+  }
+  const negativePathEval = { verified: negativePathVerified };
   const stateTransitionScenarios = inScopeScenariosForPaths.filter(
     (s) => s.scenario_type === '开启' || s.scenario_type === '关闭'
       || /^(?:state|state_transition)$/i.test(String(s.method || '')),

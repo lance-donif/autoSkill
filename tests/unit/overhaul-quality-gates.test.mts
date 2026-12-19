@@ -14,6 +14,7 @@ import {
   findOutOfScopeMatch,
   isValidOutOfScopeReason,
   normalizeOutOfScopeList,
+  type FeatureObligation,
 } from '../../skills/autoskill/app/autoskill/coverage/obligations.mts';
 import {
   buildScenarioSignature,
@@ -29,6 +30,7 @@ import {
   normalizeRowTemplate,
 } from '../../skills/autoskill/app/autoskill/inventory/deduplicate.mts';
 import {
+  EffectiveTestGateError,
   checkCountOnlyAssertion,
   checkReloadOnlyProbe,
   checkWeakPostconditionAfterClick,
@@ -58,21 +60,27 @@ function pick<T>(rng: () => number, items: readonly T[]): T {
 
 describe('overhaul-quality-gates: kind downgrade & out_of_scope abuse', () => {
   it('flags interactive controls declared as display with FEATURE_KIND_DOWNGRADE_CONFLICT', () => {
-    const features = [
+    const features: FeatureObligation[] = [
       {
-        key: 'save',
         feature_id: 'F-SAVE',
         name: 'Save Button',
         module: 'orders',
-        kind: 'display' as const,
-        required: true,
+        kind: 'display',
+        page: '/orders',
+        source: 'design',
+        sources: ['design'],
+        discovered: true,
+        designed: true,
+        rules: '',
+        controls: ['Save'],
+        options: [],
+        constraints: [],
+        boundaries: [],
+        equivalence_classes: [],
+        constraints_unknown: false,
         out_of_scope: false,
         out_of_scope_reason: '',
-        controls: ['Save'],
-        source: 'design',
-        source_refs: [],
-        bounds: {},
-        aliases: [],
+        has_valid_out_of_scope_reason: false,
       },
     ];
     const controls = [
@@ -126,8 +134,10 @@ describe('overhaul-quality-gates: kind downgrade & out_of_scope abuse', () => {
     assert.equal(isValidOutOfScopeReason('外部支付沙箱环境暂不可用'), true);
 
     const obligations = deriveObligations({
-      features: [{ feature_id: 'F-PAY', name: 'Pay', kind: 'action' }],
-      scenarios: [{ scenario_id: 'S-PAY-1', feature_id: 'F-PAY', type: '正常', required: true }],
+      design: {
+        features: [{ feature_id: 'F-PAY', name: 'Pay', kind: 'action' }],
+        scenarios: [{ scenario_id: 'S-PAY-1', feature_id: 'F-PAY', type: '正常', required: true }],
+      },
     });
     const evidence = collectEvidence({
       obligations,
@@ -161,8 +171,10 @@ describe('overhaul-quality-gates: kind downgrade & out_of_scope abuse', () => {
 describe('overhaul-quality-gates: zero-denominator replay, design gate failure & decoupled metrics', () => {
   it('blocks completion with UNKNOWN_DENOMINATOR_REPLAY and DESIGN_GATE_FAILED', () => {
     const obligations = deriveObligations({
-      features: [{ feature_id: 'F-1', name: 'Create Order', kind: 'action' }],
-      scenarios: [{ scenario_id: 'S-1', feature_id: 'F-1', type: '正常', required: true }],
+      design: {
+        features: [{ feature_id: 'F-1', name: 'Create Order', kind: 'action' }],
+        scenarios: [{ scenario_id: 'S-1', feature_id: 'F-1', type: '正常', required: true }],
+      },
     });
     const evidence = collectEvidence({
       obligations,
@@ -217,11 +229,13 @@ describe('overhaul-quality-gates: zero-denominator replay, design gate failure &
 
   it('exposes decoupled extended metrics in buildCoverageMatrix', () => {
     const obligations = deriveObligations({
-      features: [{ feature_id: 'F-ORD', name: 'Order Flow', kind: 'input' }],
-      scenarios: [
-        { scenario_id: 'S-POS', feature_id: 'F-ORD', type: '正常', required: true },
-        { scenario_id: 'S-NEG', feature_id: 'F-ORD', type: '无效', required: true },
-      ],
+      design: {
+        features: [{ feature_id: 'F-ORD', name: 'Order Flow', kind: 'input' }],
+        scenarios: [
+          { scenario_id: 'S-POS', feature_id: 'F-ORD', type: '正常', required: true },
+          { scenario_id: 'S-NEG', feature_id: 'F-ORD', type: '无效', required: true },
+        ],
+      },
     });
     const evidence = collectEvidence({
       obligations,
@@ -550,7 +564,7 @@ describe('overhaul-quality-gates: seeded property-based & stateful invariants', 
         type: idx % 2 === 0 ? '正常' : '无效',
         required: true,
       }));
-      const obligations = deriveObligations({ features, scenarios });
+      const obligations = deriveObligations({ design: { features, scenarios } });
       const caseCount = 1 + Math.floor(rng() * 5);
       const cases = Array.from({ length: caseCount }, (_, idx) => {
         const status = pick(rng, statuses);
@@ -579,6 +593,170 @@ describe('overhaul-quality-gates: seeded property-based & stateful invariants', 
         assert.ok(
           matrix.metric_details.execution_coverage.numerator >= matrix.pass_rate.judged,
           `seed=${seed} iter=${i}: executed ${matrix.metric_details.execution_coverage.numerator} < judged ${matrix.pass_rate.judged}`,
+        );
+      }
+    }
+  });
+});
+
+describe('overhaul-quality-gates: control attribution, error contract & cancel-prose regression', () => {
+  it('blocks completion on ZERO_CONTROLS_OBSERVED and UNATTRIBUTED_CONTROLS and allows verified_non_interactive', () => {
+    const obligations = deriveObligations({
+      design: {
+        features: [{ feature_id: 'F-ATTR', name: 'Attr', kind: 'action' }],
+        scenarios: [{ scenario_id: 'S-ATTR-1', feature_id: 'F-ATTR', type: '正常', required: true }],
+      },
+    });
+    const evidence = collectEvidence({
+      obligations,
+      cases: [
+        {
+          id: 'TC-ATTR-1',
+          feature_id: 'F-ATTR',
+          scenario_ids: ['S-ATTR-1'],
+          status: '通过',
+          assertions: [{ assertion: 'contains', expected: 'OK' }],
+        },
+      ],
+    });
+    const matrixResult = buildCoverageMatrix({ obligations, evidence });
+    const gaps = classifyGaps({ obligations, evidence, matrixResult });
+
+    const zeroControls = evaluateCompletionCoverageGate({
+      obligations,
+      evidence,
+      matrixResult,
+      gaps,
+      controlAttribution: { observed_count: 0, attributed_count: 0, verified_non_interactive: false },
+    });
+    assert.equal(zeroControls.passed, false);
+    assert.equal(zeroControls.can_claim_full_coverage, false);
+    assert.equal(zeroControls.can_claim_all_passed, false);
+    assert.ok(zeroControls.blockers.some((b) => b.startsWith('ZERO_CONTROLS_OBSERVED:')));
+
+    const verifiedNonInteractive = evaluateCompletionCoverageGate({
+      obligations,
+      evidence,
+      matrixResult,
+      gaps,
+      controlAttribution: { observed_count: 0, attributed_count: 0, verified_non_interactive: true },
+    });
+    assert.equal(
+      verifiedNonInteractive.blockers.some((b) => b.startsWith('ZERO_CONTROLS_OBSERVED:')),
+      false,
+    );
+
+    const unattributed = evaluateCompletionCoverageGate({
+      obligations,
+      evidence,
+      matrixResult,
+      gaps,
+      controlAttribution: {
+        observed_count: 5,
+        attributed_count: 3,
+        unattributed: [
+          { route: '/orders', role: 'button', name: 'Export CSV' },
+          { route: '/orders', role: 'button', name: 'Delete Draft' },
+        ],
+      },
+    });
+    assert.equal(unattributed.passed, false);
+    assert.equal(unattributed.can_claim_full_coverage, false);
+    assert.equal(unattributed.can_claim_all_passed, false);
+    assert.ok(unattributed.blockers.some((b) => b.startsWith('UNATTRIBUTED_CONTROLS:')));
+  });
+
+  it('enforces EffectiveTestGateError contract (status=400, isUserError=true)', () => {
+    const err = new EffectiveTestGateError('RELOAD_ONLY_PROBE', 'reload only', { case_id: 'TC-1' });
+    assert.equal(err.name, 'EffectiveTestGateError');
+    assert.equal(err.code, 'RELOAD_ONLY_PROBE');
+    assert.equal(err.status, 400);
+    assert.equal(err.isUserError, true);
+  });
+
+  it('does not misclassify happy-path cases mentioning bare 取消/关闭 as dialog dismiss or negative branches', () => {
+    const happyCancelLabel = classifyCaseSignals({
+      id: 'TC-HAPPY-1',
+      title: '验证页面包含取消按钮并成功保存订单',
+      steps: ['1. 打开订单编辑页', '2. 填写备注并点击保存'],
+      expected: '保存成功并显示提示关闭按钮',
+      extensions: {
+        automation: {
+          start_url: 'http://localhost/orders/edit',
+          actions: [{ action: 'click', selector: '#save' }],
+          assertions: [{ assertion: 'contains', expected: '已保存' }],
+        },
+      },
+    });
+    assert.equal(happyCancelLabel.hasDialogDismiss, false);
+    assert.equal(happyCancelLabel.isNegative, false);
+
+    const explicitDialogDismiss = classifyCaseSignals({
+      id: 'TC-DIALOG-DISMISS',
+      title: '验证确认弹窗点击取消后停留原页',
+      steps: ['1. 点击删除', '2. 在 confirm 弹窗取消'],
+      expected: '记录未被删除',
+      extensions: {
+        automation: {
+          start_url: 'http://localhost/orders',
+          actions: [{ action: 'dialog', response: 'dismiss' }],
+          assertions: [{ assertion: 'contains', expected: '未删除' }],
+        },
+      },
+    });
+    assert.equal(explicitDialogDismiss.hasDialogDismiss, true);
+    assert.equal(explicitDialogDismiss.isNegative, true);
+  });
+
+  it('enforces controlAttribution blocker monotonicity across 80 seeded cases', () => {
+    const seed = 202612192;
+    const rng = createSeededRng(seed);
+    const obligations = deriveObligations({
+      design: {
+        features: [{ feature_id: 'F-PBT', name: 'PBT', kind: 'action' }],
+        scenarios: [{ scenario_id: 'S-PBT-1', feature_id: 'F-PBT', type: '正常', required: true }],
+      },
+    });
+    const evidence = collectEvidence({ obligations, cases: [] });
+    const matrixResult = buildCoverageMatrix({ obligations, evidence });
+    const gaps = classifyGaps({ obligations, evidence, matrixResult });
+
+    for (let i = 0; i < 80; i += 1) {
+      const observed = Math.floor(rng() * 12);
+      const attributed = observed === 0 ? 0 : Math.floor(rng() * (observed + 1));
+      const verifiedNonInteractive = rng() > 0.5;
+      const result = evaluateCompletionCoverageGate({
+        obligations,
+        evidence,
+        matrixResult,
+        gaps,
+        controlAttribution: {
+          observed_count: observed,
+          attributed_count: attributed,
+          verified_non_interactive: verifiedNonInteractive,
+        },
+      });
+
+      if (observed === 0 && !verifiedNonInteractive) {
+        assert.equal(
+          result.can_claim_full_coverage,
+          false,
+          `counterexample seed=${seed} iter=${i}: zero controls allowed full coverage`,
+        );
+        assert.ok(
+          result.blockers.some((b) => b.startsWith('ZERO_CONTROLS_OBSERVED:')),
+          `counterexample seed=${seed} iter=${i}: missing ZERO_CONTROLS_OBSERVED`,
+        );
+      }
+      if (observed > 0 && attributed < observed) {
+        assert.equal(
+          result.can_claim_full_coverage,
+          false,
+          `counterexample seed=${seed} iter=${i}: unattributed ${attributed}/${observed} allowed full coverage`,
+        );
+        assert.ok(
+          result.blockers.some((b) => b.startsWith('UNATTRIBUTED_CONTROLS:')),
+          `counterexample seed=${seed} iter=${i}: missing UNATTRIBUTED_CONTROLS`,
         );
       }
     }

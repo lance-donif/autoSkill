@@ -969,6 +969,15 @@ export async function computeDshStepStatus(
       ? '当前单条用例已完成断言：严格遵循“执行一条用例就保存一次”，禁止继续操作下一条！请立即调 autoskill_task(operation="case.submit", request_id="...", payload={title:"...", plan:"TC-..."}) 冷启验真保存到用例库（确认 published_ids 非空、用例库条数增加后再测下一条）'
       : '当前单条用例已完成断言：请立即调 autoskill_task(operation="case.submit", request_id="...", payload={title:"...", steps:["1. ..."], expected:["1. ..."]}) 保存本条用例后再测下一条';
     const scope = projectScope(scopeKey(effectiveProjectId, hostSessionId, taskSessionId));
+    const toFiniteCount = (value: unknown): number => {
+      const n = Number(value ?? 0);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    };
+    const publishedCases = toFiniteCount(sum.published_cases);
+    const scopeDone = toFiniteCount(scope?.done);
+    const verifiedCount = toFiniteCount(sum.verified ?? scope?.verified);
+    const effectiveDesignCases = Math.max(toFiniteCount(designCases), publishedCases);
+    const effectiveExecutedCases = Math.max(toFiniteCount(sum.executed_cases), verifiedCount, scopeDone);
     const baseGate = typeof sum.gate === 'string' && sum.gate ? sum.gate : 'READ_ONLY';
     // Cases verified at save time leave nothing staged, yet the session still owes the report that delivers them.
     const reportDue = designCases === 0 && baseGate !== 'BLOCKED' ? Number(activeDraft?.unreported ?? 0) : 0;
@@ -995,13 +1004,13 @@ export async function computeDshStepStatus(
     const unsavedAfterPass = firstPass >= 0 && draftSteps.slice(firstPass + 1).some((step) => ['click', 'fill', 'press', 'select'].includes(String(step.action ?? '')));
     return {
       project_id: effectiveProjectId,
-      design_cases: designCases,
-      executed_cases: Number(sum.executed_cases ?? 0),
-      published_cases: Number(sum.published_cases ?? 0),
+      design_cases: effectiveDesignCases,
+      executed_cases: effectiveExecutedCases,
+      published_cases: publishedCases,
       staged_cases: stagedCases,
       // A registered checklist is the scope of the task; without one the pages themselves say what is left.
       ...(scope ? { scope } : {}),
-      ...(!scope && effectiveProjectId && (stagedCases > 0 || Number(sum.published_cases ?? 0) > 0) ? {
+      ...(!scope && effectiveProjectId && (stagedCases > 0 || publishedCases > 0) ? {
         crud_gaps: crudApplies(effectiveProjectId, activeRoute) ? projectCrud(effectiveProjectId).gaps.slice(0, 3) : [],
         page_gaps: projectPageGaps(
           effectiveProjectId,

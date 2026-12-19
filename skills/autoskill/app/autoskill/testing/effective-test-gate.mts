@@ -84,12 +84,16 @@ function isInteractiveProfile(pageProfile: unknown): pageProfile is Record<strin
 export class EffectiveTestGateError extends Error {
   code: string;
   details: Record<string, unknown>;
+  status: number;
+  isUserError: boolean;
 
   constructor(code: string, message: string, details: Record<string, unknown> = {}) {
     super(message);
     this.name = 'EffectiveTestGateError';
     this.code = code;
     this.details = details;
+    this.status = 400;
+    this.isUserError = true;
   }
 }
 
@@ -546,13 +550,14 @@ export function checkReloadOnlyProbe(
   hasMidCaseNavigation: boolean,
 ): EffectiveTestGateError | null {
   if (hasMidCaseNavigation || interactiveActions.length > 0) return null;
-  if (!hasNonDisplayControls(pageProfile)) return null;
+  if (!isInteractiveProfile(pageProfile) || !hasNonDisplayControls(pageProfile)) return null;
   if (isInitialConstraintInspectionCase(caseObj, pageProfile, allAssertions)) return null;
 
   const actionSteps = rawActions.filter((step) => cleanText(step.action));
   if (!actionSteps.length) return null;
   const navOps = actionSteps.map((step) => normLower(step.action));
   if (!navOps.every((op) => NAV_ONLY_ACTIONS.has(op))) return null;
+  if (!navOps.includes('reload') && navOps.length <= 1) return null;
 
   return new EffectiveTestGateError(
     'RELOAD_ONLY_PROBE',

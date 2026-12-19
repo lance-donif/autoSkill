@@ -431,6 +431,7 @@ export function assessScope(
     && coverage?.measured && coverage.passed && counts && counts.features_in_scope > 0 && counts.scenarios_in_scope > 0
     && counts.features_in_scope === counts.features_covered && counts.scenarios_in_scope === counts.scenarios_covered
     && counts.scenarios_missing_required === 0 && counts.out_of_scope === 0
+    && counts.controls_observed > 0
     && counts.controls_observed === counts.controls_attributed,
   );
   const gateAllowsComplete = (completionGate ? completionGate.can_claim_full_coverage === true : true)

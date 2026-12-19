@@ -251,6 +251,17 @@ function buildPlanRowExecutions(
         };
         continue;
       }
+      if (ev && typeof ev.status === 'string') {
+        const evStatus = ev.status.trim();
+        if (evStatus && evStatus.toLowerCase() !== 'notrun' && evStatus !== STATUS.NotRun) {
+          out[row.id] = {
+            case_id: row.id,
+            status: evStatus,
+            ...(ev.current === false ? { stale_evidence: true } : {}),
+          };
+          continue;
+        }
+      }
       const [refProj, replayCase] = splitReplayRef(row.replay);
       if (replayCase && (!refProj || refProj === pid)) {
         if (!latestByCase) latestByCase = asRecord(reporting.latestResults(pid, root));
@@ -379,15 +390,27 @@ const UNVERIFIED_OR_BLOCKED_STATUSES: ReadonlySet<string> = new Set([
 
 function normalizeEffectiveStatus(raw: unknown): string {
   const s = String(raw ?? '').trim();
-  if (s === 'Pass' || s === STATUS.Pass) return STATUS.Pass;
-  if (s === 'Fail' || s === STATUS.Fail) return STATUS.Fail;
-  if (UNVERIFIED_OR_BLOCKED_STATUSES.has(s)) return s;
+  const lower = s.toLowerCase();
+  if (s === STATUS.Pass || lower === 'pass' || lower === 'passed') return STATUS.Pass;
+  if (s === STATUS.Fail || lower === 'fail' || lower === 'failed') return STATUS.Fail;
+  if (UNVERIFIED_OR_BLOCKED_STATUSES.has(s) || lower === 'unverified' || lower === 'blocked') return s;
   return STATUS.NotRun;
 }
 
 function isExecutedStatus(status: unknown): boolean {
   const s = String(status ?? '').trim();
-  return s === STATUS.Pass || s === STATUS.Fail || UNVERIFIED_OR_BLOCKED_STATUSES.has(s);
+  const lower = s.toLowerCase();
+  return (
+    s === STATUS.Pass
+    || s === STATUS.Fail
+    || lower === 'pass'
+    || lower === 'passed'
+    || lower === 'fail'
+    || lower === 'failed'
+    || UNVERIFIED_OR_BLOCKED_STATUSES.has(s)
+    || lower === 'unverified'
+    || lower === 'blocked'
+  );
 }
 
 export function executionGate(
@@ -570,14 +593,21 @@ export function projectProgress(
       const failed = effectiveRows.filter((r) => r.status === STATUS.Fail).length;
       const remainingCaseIds = effectiveRows.filter((r) => !isExecutedStatus(r.status)).map((r) => r.id);
       const covReport = evaluateSavedCoverage(activeFolder, projectId, rows, root);
+      const covPassRate = isPlainRecord(covReport?.pass_rate) ? covReport.pass_rate : null;
+      const covJudged = typeof covPassRate?.judged === 'number' && Number.isFinite(covPassRate.judged)
+        ? covPassRate.judged
+        : 0;
+      const judged = Math.max(passed + failed, covJudged);
+      const executed = Math.max(effectiveRows.length - remainingCaseIds.length, judged);
       const gate = executionGate(projectId, effectiveRows, root, { coverage: covReport });
       return {
         folder: activeFolder,
         total: effectiveRows.length,
-        executed: effectiveRows.length - remainingCaseIds.length,
+        executed,
+        judged,
         passed,
         failed,
-        unexecuted: remainingCaseIds.length,
+        unexecuted: Math.max(0, effectiveRows.length - executed),
         remaining_case_ids: remainingCaseIds,
         execution_gate: gate.execution_gate,
         task_complete: gate.task_complete,

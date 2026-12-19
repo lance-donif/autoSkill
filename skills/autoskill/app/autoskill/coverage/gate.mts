@@ -51,12 +51,21 @@ export interface DesignCoverageGateResult {
   };
 }
 
+export interface ControlAttributionInput {
+  observed_count: number;
+  attributed_count: number;
+  unattributed_count?: number;
+  unattributed?: Array<{ route: string; role: string; name: string }>;
+  verified_non_interactive?: boolean;
+}
+
 export interface EvaluateCompletionCoverageGateInput {
   obligations: DeriveObligationsResult;
   evidence?: CollectEvidenceResult;
   matrixResult: BuildCoverageMatrixResult;
   gaps?: ClassifyGapsResult;
   designGate?: DesignCoverageGateResult;
+  controlAttribution?: ControlAttributionInput | null;
   thresholds?: CompletionGateThresholds;
 }
 
@@ -266,12 +275,57 @@ function checkCompletionContextBlockers(
   }
 }
 
+function collectControlAttributionBlockers(
+  controlAttribution: ControlAttributionInput | null | undefined,
+): string[] {
+  if (!controlAttribution) return [];
+  const blockers: string[] = [];
+  if (controlAttribution.observed_count === 0 && !controlAttribution.verified_non_interactive) {
+    blockers.push(
+      'ZERO_CONTROLS_OBSERVED: 未采集到任何页面控件且缺少已验证的非交互盘点证据（controls_observed=0），禁止宣称完整覆盖',
+    );
+  }
+  const unattributedCount = typeof controlAttribution.unattributed_count === 'number'
+    ? controlAttribution.unattributed_count
+    : (controlAttribution.unattributed?.length ?? 0);
+  const missing = Math.max(unattributedCount, controlAttribution.observed_count - controlAttribution.attributed_count);
+  if (controlAttribution.observed_count > 0 && missing > 0) {
+    const sample = (controlAttribution.unattributed || []).slice(0, 6).map((c) => c.name).filter(Boolean).join('、');
+    const detail = sample ? `：${sample}` : '';
+    blockers.push(
+      `UNATTRIBUTED_CONTROLS: 仍有 ${missing} 个已采集页面控件未归属（${controlAttribution.attributed_count}/${controlAttribution.observed_count}${detail}），禁止宣称完整覆盖`,
+    );
+  }
+  return blockers;
+}
+
+export function applyControlAttributionToCompletionGate(
+  gate: CompletionCoverageGateResult,
+  controlAttribution: ControlAttributionInput | null | undefined,
+): CompletionCoverageGateResult {
+  const extra = collectControlAttributionBlockers(controlAttribution);
+  if (extra.length === 0) return gate;
+  const blockers = [...gate.blockers, ...extra];
+  const canClaimFullCoverage = false;
+  const canClaimAllPassed = false;
+  const verdict: CompletionCoverageGateResult['verdict'] = gate.verdict === 'blocked' ? 'blocked' : 'incomplete';
+  return {
+    ...gate,
+    passed: canClaimFullCoverage,
+    can_claim_full_coverage: canClaimFullCoverage,
+    can_claim_all_passed: canClaimAllPassed,
+    verdict,
+    blockers,
+  };
+}
+
 export function evaluateCompletionCoverageGate({
   obligations,
   evidence,
   matrixResult,
   gaps,
   designGate,
+  controlAttribution,
   thresholds = {},
 }: EvaluateCompletionCoverageGateInput): CompletionCoverageGateResult {
   const blockers: string[] = [];
@@ -282,6 +336,7 @@ export function evaluateCompletionCoverageGate({
     const sample = designGate.blockers.slice(0, 3).join('；');
     blockers.push(`DESIGN_GATE_FAILED: 设计覆盖门禁未通过${sample ? `（${sample}）` : ''}`);
   }
+  blockers.push(...collectControlAttributionBlockers(controlAttribution));
   checkCompletionMetricBlockers(matrixResult, thresholds, blockers);
   checkCompletionContextBlockers(matrixResult, gaps, invalidOutOfScope, thresholds, blockers, warnings);
 

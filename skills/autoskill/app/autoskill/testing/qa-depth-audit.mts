@@ -65,7 +65,7 @@ const NEGATIVE_PROSE_RE =
 const BOUNDARY_PROSE_RE =
   /(?:边界|禁用|只读|不可编辑|不可点|隐藏|不可见|显隐|多选|组合|极值|跨\s*iframe|嵌套|合并单元格|disabled|readonly|hidden|boundary|edge|multiple|iframe|colspan|fieldset)/i;
 const DIALOG_CANCEL_PROSE_RE =
-  /(?:取消|关闭|dismiss|cancel|拒绝弹窗|弹窗取消|确认框取消|输入框取消)/i;
+  /(?:dismiss|拒绝弹窗|弹窗取消|确认框取消|输入框取消|取消确认|(?:alert|confirm|prompt|dialog|弹窗|确认框|输入框).{0,8}(?:取消|关闭|cancel)|(?:取消|关闭|cancel).{0,8}(?:alert|confirm|prompt|dialog|弹窗|确认框|输入框))/i;
 const IFRAME_PROSE_RE = /(?:iframe|内嵌|子框架|跨框架|frame)/i;
 const DIALOG_PAGE_RE = /(?:alert|confirm|prompt|dialog|弹窗)/i;
 
