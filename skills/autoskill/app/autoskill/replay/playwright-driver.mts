@@ -197,9 +197,8 @@ export class PlaywrightDriver {
     driver.page = page;
     driver.context = page.context();
     page.setDefaultTimeout(driver.timeoutMs);
-    page.on('dialog', (dialog) => {
-      dialog.accept().catch(() => { /* ignore */ });
-    });
+    // Do NOT attach a page-level dialog auto-accept listener here: recorder/controller.mts
+    // owns the single authoritative context-level 'dialog' listener on attached pages.
     driver._bindPageNetwork(page);
     driver.tabs = (await playwrightTabs(page as unknown as Parameters<typeof playwrightTabs>[0])) as unknown as PlaywrightTabManager;
     driver.blocked = [];
@@ -415,7 +414,10 @@ export class PlaywrightDriver {
         dialog.dismiss().catch(() => { /* ignore */ });
       } else {
         const promptText = next?.promptText;
-        dialog.accept(promptText !== null && promptText !== undefined ? String(promptText) : undefined).catch(() => { /* ignore */ });
+        const acceptText = promptText !== null && promptText !== undefined
+          ? String(promptText)
+          : (dialog.type() === 'prompt' ? dialog.defaultValue() : undefined);
+        dialog.accept(acceptText).catch(() => { /* ignore */ });
       }
     });
     this.context.on('page', (p) => this._bindPageNetwork(p));

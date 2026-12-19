@@ -450,7 +450,9 @@ export async function perform(
     if (!dialog) throw new Error('当前没有浏览器对话框');
     try {
       return await (a === 'accept'
-        ? (b === undefined ? dialog.accept() : dialog.accept(b))
+        ? (b !== undefined
+            ? dialog.accept(b)
+            : (dialog.type() === 'prompt' ? dialog.accept(dialog.defaultValue()) : dialog.accept()))
         : dialog.dismiss());
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);

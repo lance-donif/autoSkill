@@ -197,6 +197,7 @@
     return { rawSrc, stablePath, frameUrl };
   }
   function cssPath(el) {
+    if (!el || el.nodeType !== 1 || /^(html|head)$/i.test(String(el.localName || ''))) return '';
     const parts = [];
     for (let node = el; node && node.nodeType === 1 && node !== root.body; node = node.parentElement) {
       if (stableId(node.id)) { parts.unshift('#' + cssEscape(node.id)); break; }
@@ -541,9 +542,13 @@
         cy -= (win.scrollY - prevY);
       }
       // A modal mask lying on top is not what the ref was taken from: skip whatever is larger than the ref's own box.
+      const isRootNode = (el) => !el || el === root.body || el === root.documentElement || /^(html|head|body)$/i.test(String(el.localName || ''));
+      const allowRoot = !ref.role || /^(document|region|generic)$/i.test(String(ref.role));
       const stack = typeof root.elementsFromPoint === 'function' ? root.elementsFromPoint(cx, cy) : [];
       const fits = (el) => { const b = el.getBoundingClientRect(); return b.width <= ref.box.width + 2 && b.height <= ref.box.height + 2; };
-      const hit = stack.find(fits) || root.elementFromPoint(cx, cy);
+      const pointHit = typeof root.elementFromPoint === 'function' ? root.elementFromPoint(cx, cy) : null;
+      const hit = stack.find((el) => (allowRoot || !isRootNode(el)) && fits(el))
+        || ((allowRoot || !isRootNode(pointHit)) ? pointHit : null);
       if (hit) pool = [hit];
     }
     if (!pool.length) return null;
@@ -648,7 +653,7 @@
       }
     }
     const el = spec.ref ? fromRef(spec.ref) : spec.locator ? pick : root.activeElement;
-    const item = el && el !== root.body ? describe(el) : null;
+    const item = el && el !== root.body && el !== root.documentElement && !/^(html|head)$/i.test(String(el.localName || '')) ? describe(el) : null;
     // document.elementFromPoint retargets an open shadow descendant to its host (up to 2 open shadow layers).
     if (el?.shadowRoot && spec.ref?.role && role(el) !== spec.ref.role) {
       const locator = { by: 'role', role: spec.ref.role, ...(spec.ref.name ? { name: spec.ref.name } : {}) };

@@ -520,7 +520,10 @@ async function execute(request: ControllerRequest): Promise<unknown> {
   const opened = new Promise<{ hasDialog: true }>((resolve) => { notify = () => resolve({ hasDialog: true }); });
   context.once('dialog', notify);
   try {
-    const result = await Promise.race([perform(actionState, request), opened]);
+    const actionPromise = perform(actionState, request);
+    // Prevent unhandledRejection if the dialog opens and wins the race while perform() later aborts.
+    actionPromise.catch(() => { /* handled by active dialog state */ });
+    const result = await Promise.race([actionPromise, opened]);
     const afterUrl = fromBrowserLoopbackUrl(state.page?.url() || '');
     const transition = recordControllerTransition(state, request, beforeUrl, afterUrl);
     if (transition && result && typeof result === 'object') {

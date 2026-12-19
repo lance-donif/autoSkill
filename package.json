@@ -56,6 +56,7 @@
     "test:unit": "node scripts/run-tests.mts --layer unit",
     "test:unit:fast": "node scripts/run-tests.mts --fast --layer unit",
     "test:unit:browser": "node scripts/run-tests.mts --layer unit --browser",
+    "test:range": "node --test tests/unit/e2e-host-tools-range.test.mts",
     "test:pbt": "node scripts/run-tests.mts --layer pbt",
     "test:mbt": "node scripts/run-tests.mts --layer mbt",
     "verify:node24": "node scripts/node24-smoke.mts",
