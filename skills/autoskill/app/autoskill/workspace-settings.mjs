@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { canonicalPath, isRecord, readJson, writeJson } from './files.mjs';
 import { withNamedLock } from './locking.mjs';
-import { expandHome, localPath, SKILL, workspace } from './paths.mjs';
+import { expandHome, localPath, SKILL, workspace } from './workspace-paths.mjs';
 import { isAbsolute, resolve as resolveReference, UnmappedPathError } from './data-refs.mjs';
 import { sessionKey } from './task-context.mjs';
 

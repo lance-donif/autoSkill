@@ -86,3 +86,25 @@ export const readFormControlValueExpr = `(el, fallbackText) => {
  * Pass directly to Playwright `locator.evaluate(...)` / `handle.evaluate(...)`.
  */
 export const READ_FORM_CONTROL_VALUE_FN = new Function(`return ${readFormControlValueExpr}`)();
+
+/**
+ * Self-contained browser function expression for reading an input/textarea/select value
+ * while masking sensitive credential, OTP, or payment fields (returns '').
+ */
+export const readSafeInputValueExpr = `(el) => {
+  const isSensitive = ${isSensitiveInputSpec.toString().replace('SENSITIVE_AUTOCOMPLETE_RE', SENSITIVE_AUTOCOMPLETE_RE.toString())};
+  if (isSensitive({
+    tagName: el?.tagName,
+    type: el?.type,
+    autocomplete: el?.getAttribute?.('autocomplete') || el?.autocomplete || '',
+  })) {
+    return '';
+  }
+  return el?.value ?? '';
+}`;
+
+/**
+ * Compiled browser-safe evaluator matching `readSafeInputValueExpr`.
+ * Pass directly to Playwright `locator.evaluate(...)` / `handle.evaluate(...)`.
+ */
+export const READ_SAFE_INPUT_VALUE_FN = new Function(`return ${readSafeInputValueExpr}`)();

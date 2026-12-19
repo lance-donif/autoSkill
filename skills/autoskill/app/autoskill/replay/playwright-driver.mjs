@@ -24,7 +24,7 @@ import {
 } from '../browser-config.mjs';
 import * as browserTemp from '../browser-temp.mjs';
 import { sleepMs } from '../core/async.mjs';
-import { READ_FORM_CONTROL_VALUE_FN } from '../core/target-semantics.mjs';
+import { READ_FORM_CONTROL_VALUE_FN, READ_SAFE_INPUT_VALUE_FN } from '../core/target-semantics.mjs';
 import * as sessions from '../sessions.mjs';
 import {
   LOCATOR,
@@ -1153,7 +1153,7 @@ export class PlaywrightDriver {
       if (what === 'visible') return await node.isVisible();
       if (what === 'checked') return await node.isChecked();
       if (what === 'enabled') return await node.isEnabled();
-      if (what === 'value') return await node.inputValue();
+      if (what === 'value') return await node.evaluate(READ_SAFE_INPUT_VALUE_FN);
       if (what === 'attribute') return await node.getAttribute(arg);
       return await node.evaluate(READ_FORM_CONTROL_VALUE_FN);
     } finally {

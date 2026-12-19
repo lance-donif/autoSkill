@@ -2,7 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { canonicalPath, sha256 } from './files.mjs';
-import { localPath, workspace } from './paths.mjs';
+import { localPath, workspace } from './workspace-paths.mjs';
 import { tryLock } from './native-locks.mjs';
 
 const heldMaintenance = new Map();

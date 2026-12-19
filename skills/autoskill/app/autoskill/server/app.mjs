@@ -12,7 +12,7 @@ import * as candidatePublication from '../candidate-publication.mjs';
 import * as caseEditingMod from '../case-editing.mjs';
 import * as caseSubmission from '../case-submission.mjs';
 import * as caseDocument from '../case-document.mjs';
-import { isNestedRef } from '../core/target-semantics.mjs';
+import { AT_REF_RE, BARE_REF_RE, isNestedRef } from '../core/target-semantics.mjs';
 import * as contextServiceMod from '../context-service.mjs';
 import { CRUD_LABELS, CRUD_OPS, crudCoverage, evaluatePlaybookCoverage, synthesizePlaybooks, untestedControls } from '../control-playbooks.mjs';
 import * as pageScope from '../page-scope.mjs';
@@ -133,7 +133,6 @@ const RAW_DENIED_FLAGS = new Set([
   '--allowed-domains', '--state', '--profile', '--session', '--headers', '--extension', '--init-script',
   '--restore', '--capture', '--namespace', '--engine',
 ]);
-const RAW_BARE_REF_RE = /^(?:f\d+)?e\d+$/i;
 const RAW_TARGETED_NO_VAL = new Set(['click', 'dblclick', 'hover', 'focus', 'check', 'uncheck', 'scrollintoview']);
 const RAW_TARGETED_WITH_VAL = new Set(['fill', 'type', 'select']);
 const RAW_FIXED_THREE_ARG_OPS = new Set(['fill', 'type']);
@@ -505,7 +504,7 @@ function makeRequestGuardMiddleware(dashboard, port) {
     const role = dashboard.state.role;
     const reqHost = originHost(requestOrigin);
     const reqPath = request.url.path;
-    if (role === 'dev' && !LOCAL_HOSTS.has(reqHost)) {
+    if (role === 'dev' && (!LOCAL_HOSTS.has(reqHost) || (request.client?.host && !LOCAL_HOSTS.has(request.client.host)))) {
       return new JSONResponse({ detail: '仅允许本机访问' }, { status_code: 403 });
     }
     const trimmedPath = reqPath.replace(/\/+$/, '');
@@ -1600,7 +1599,7 @@ function isCheckboxTargetToken(token) {
   const trimmed = String(token ?? '').trim();
   if (!trimmed) return true;
   return (
-    /^@?(?:f\d+)?e\d+$/i.test(trimmed)
+    AT_REF_RE.test(trimmed) || BARE_REF_RE.test(trimmed)
     || /^(?:css|xpath|text|testid|label|placeholder|id|role)=/i.test(trimmed)
     || /^[#.[]/.test(trimmed)
   );
@@ -1619,7 +1618,7 @@ function assertValidRawTarget(op, rawTarget) {
   if (!trimmed) {
     throw new RecordError(`${op} 命令的目标不能为空；请传入快照中的 @编号 或选择器`, { code: 'validation_error' });
   }
-  if (RAW_BARE_REF_RE.test(trimmed)) {
+  if (BARE_REF_RE.test(trimmed)) {
     throw new RecordError(`元素引用不能省略 @ 前缀：请将 "${trimmed}" 改为 "@${trimmed}"`, { code: 'validation_error' });
   }
   return trimmed;
@@ -1686,7 +1685,7 @@ function validateInteractiveActionArgs(args) {
     }
     const key = args[1].trim();
     if (!key) throw new RecordError('press 命令需要非空按键名，例如 Enter', { code: 'validation_error' });
-    if (key.startsWith('@') || RAW_BARE_REF_RE.test(key)) {
+    if (key.startsWith('@') || BARE_REF_RE.test(key)) {
       throw new RecordError(
         'press 命令缺少按键名，格式为 ["press", "Enter"] 或 ["press", "@e12", "Enter"]',
         { code: 'validation_error' },
@@ -1707,7 +1706,7 @@ function validateInteractiveActionArgs(args) {
   }
   if ((op === 'get' || op === 'is') && args.length >= 3 && !['url', 'title', 'cdp-url'].includes(args[1])) {
     const trimmed = args[2].trim();
-    if (trimmed && RAW_BARE_REF_RE.test(trimmed)) {
+    if (trimmed && BARE_REF_RE.test(trimmed)) {
       throw new RecordError(`元素引用不能省略 @ 前缀：请将 "${trimmed}" 改为 "@${trimmed}"`, { code: 'validation_error' });
     }
   }
@@ -1756,7 +1755,7 @@ function parseInlineAssertArgs(args) {
   }
   const assertDef = Object.hasOwn(ir.ASSERTIONS, kind) ? ir.ASSERTIONS[kind] : null;
   const optionalTargetKinds = new Set(['appears', 'disappears', 'persisted', 'transition', 'task_completed']);
-  if (assertDef && typeof tgt === 'string' && RAW_BARE_REF_RE.test(tgt.trim())) {
+  if (assertDef && typeof tgt === 'string' && BARE_REF_RE.test(tgt.trim())) {
     const [needsTarget] = assertDef;
     if (needsTarget || (optionalTargetKinds.has(kind) && tgt.trim())) {
       const bare = tgt.trim();
@@ -4066,11 +4065,11 @@ async function executeBrowserRaw(body, request, internalOpts = null) {
         args[0] === 'drag'
           ? [args[1], args[2]]
           : args[0] === 'press'
-            ? [args.length >= 3 || /^@(?:f\d+)?e\d+$/i.test(String(args[1] || '').trim()) ? args[1] : '']
+            ? [args.length >= 3 || AT_REF_RE.test(String(args[1] || '').trim()) ? args[1] : '']
             : [args[1]];
       for (const rawRefTarget of rawRefTargets) {
         const trimmedRefTarget = typeof rawRefTarget === 'string' ? rawRefTarget.trim() : '';
-        if (!/^@(?:f\d+)?e\d+$/i.test(trimmedRefTarget)) continue;
+        if (!AT_REF_RE.test(trimmedRefTarget)) continue;
         try {
           const check = browserDraft.validateActionRef(draft, trimmedRefTarget, {
             currentUrl: pageViews.get(viewKey)?.url || draft.last_url || draft.start_url || '',

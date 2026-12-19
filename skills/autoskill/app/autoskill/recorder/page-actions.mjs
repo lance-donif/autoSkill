@@ -6,7 +6,7 @@ import {
   isManagedLoopbackBlocked,
   toBrowserLoopbackUrl,
 } from '../browser-config.mjs';
-import { AT_REF_RE, BARE_REF_RE, READ_FORM_CONTROL_VALUE_FN } from '../core/target-semantics.mjs';
+import { AT_REF_RE, BARE_REF_RE, READ_FORM_CONTROL_VALUE_FN, READ_SAFE_INPUT_VALUE_FN } from '../core/target-semantics.mjs';
 import { dragBetween } from '../replay/drag.mjs';
 export const MAX_RAW_OUTPUT_CHARS = 16_000;
 
@@ -388,7 +388,10 @@ export async function perform(state, { args, stdinText }) {
     if (a === 'title') return { title: await page.title() };
     const node = locator(page, b || 'body');
     if (a === 'attr' || a === 'attribute') return { [a]: await node.getAttribute(c) };
-    const method = { text: 'innerText', html: 'innerHTML', value: 'inputValue', box: 'boundingBox', count: 'count',
+    if (a === 'value') {
+      return { value: await node.evaluate(READ_SAFE_INPUT_VALUE_FN) };
+    }
+    const method = { text: 'innerText', html: 'innerHTML', box: 'boundingBox', count: 'count',
       visible: 'isVisible', enabled: 'isEnabled', checked: 'isChecked', editable: 'isEditable' }[a];
     if (method) {
       let value = await node[method]();

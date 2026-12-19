@@ -11,7 +11,7 @@ import { exportedTurnSupport } from './ai-turn.mjs';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { QUIET_CHROME_ARGS } from '../browser-config.mjs';
-import { readFormControlValueExpr } from '../core/target-semantics.mjs';
+import { readFormControlValueExpr, readSafeInputValueExpr } from '../core/target-semantics.mjs';
 import { pageNumberSeparators, parseNumericValue } from '../in-page-asserter.mjs';
 import * as ir from './ir.mjs';
 import { DOM_JS, seleniumRuntimeSupport } from './selenium-export.mjs';
@@ -821,6 +821,7 @@ ${frameHostState.toString()}
 ${settleFrame.toString()}
 const DOM_FIND_FN = new Function('root', 'locator', 'return (' + DOM_JS + ')(root).find(locator);');
 const READ_FORM_CONTROL_VALUE_FN = ${readFormControlValueExpr};
+const READ_SAFE_INPUT_VALUE_FN = ${readSafeInputValueExpr};
 
 ${normalizeFramePath.toString()}
 
@@ -1056,7 +1057,7 @@ class AssertionDriver {
       if (what === 'visible') return await node.isVisible();
       if (what === 'checked') return await node.isChecked();
       if (what === 'enabled') return await node.isEnabled();
-      if (what === 'value') return await node.inputValue();
+      if (what === 'value') return await node.evaluate(READ_SAFE_INPUT_VALUE_FN);
       if (what === 'attribute') return await node.getAttribute(arg);
       return await node.evaluate(READ_FORM_CONTROL_VALUE_FN);
     } finally { await node.dispose(); }
@@ -1113,7 +1114,7 @@ const RESERVED_CASE_FN_NAMES = new Set([
   'checkUrl', 'waitCondition', 'chromium', 'spawn', 'randomBytes', 'randomUUID', 'net', 'createInterface',
   'createBuiltins', 'resetBuiltins', 'builtinVar', 'parseTargetLoc', 'parseNumVal', 'parseDeclaredTotalVal',
   'calcTolerance', 'evalArithExpr', 'pageNumberSeparators', 'pendingDialogs', 'pageFrameStacks', 'pageFrameWatches', 'within', 'frameHostState', 'settleFrame',
-  'ROLE_SHORTHAND_SET', 'READ_FORM_CONTROL_VALUE_FN', 'ensureReady',
+  'ROLE_SHORTHAND_SET', 'READ_FORM_CONTROL_VALUE_FN', 'READ_SAFE_INPUT_VALUE_FN', 'ensureReady',
 ]);
 
 function sanitizeCaseFnName(rawId, usedNames) {

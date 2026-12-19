@@ -1,7 +1,7 @@
 // Resolve portable references without following an old absolute path outside the selected copy.
 import { isAbsolute as isNodeAbsolute, posix, relative, resolve as resolvePath, sep, win32 } from 'node:path';
 import { canonicalPath, isInside, isRecord, readJson } from './files.mjs';
-import { expandHome, workspace } from './paths.mjs';
+import { expandHome, workspace } from './workspace-paths.mjs';
 
 export class UnmappedPathError extends Error {}
 

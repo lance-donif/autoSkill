@@ -1,4 +1,7 @@
 // Map host gestures to existing application services; business state lives in the Node.js 24 backend.
+// Packaging-safe mirror of core/target-semantics.mjs BARE_REF_RE (plugin/ ships outside skills/).
+const BARE_REF_RE = /^(?:f\d+)?e\d+$/i;
+
 export const READ_RESOURCES = ['context', 'run', 'report', 'operation', 'knowledge'];
 
 export const ALLOWED_BROWSER_COMMANDS = Object.freeze([
@@ -68,7 +71,6 @@ const DENIED_BROWSER_COMMAND_SET = new Set([
   'har',
   'download',
 ]);
-const BARE_ELEMENT_REF_RE = /^(?:f\d+)?e\d+$/i;
 const FIXED_TWO_ARG_BROWSER_OPS = new Set([
   'click',
   'dblclick',
@@ -154,7 +156,7 @@ function assertNonEmptyTarget(op, rawTarget) {
   if (!trimmed) {
     throw problem('validation_error', `${op} 命令的目标不能为空；请传入快照中的 @编号 或选择器`);
   }
-  if (BARE_ELEMENT_REF_RE.test(trimmed)) {
+  if (BARE_REF_RE.test(trimmed)) {
     throw problem('validation_error', `元素引用不能省略 @ 前缀：请将 "${trimmed}" 改为 "@${trimmed}"`);
   }
 }
@@ -202,7 +204,7 @@ function validatePressOrDragArgs(op, args) {
   }
   const key = args[1].trim();
   if (!key) throw problem('validation_error', 'press 命令需要非空按键名，例如 Enter');
-  if (key.startsWith('@') || BARE_ELEMENT_REF_RE.test(key)) {
+  if (key.startsWith('@') || BARE_REF_RE.test(key)) {
     throw problem(
       'validation_error',
       'press 命令缺少按键名，格式为 ["press", "Enter"] 或 ["press", "@e12", "Enter"]',
