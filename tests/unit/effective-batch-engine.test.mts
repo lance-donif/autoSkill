@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { startHarness } from '../../scripts/dsh-harness.mts';
 import { parseAriaSnapshotRefs } from '../../skills/autoskill/app/autoskill/recorder/page-actions.mts';
+import { projectDesignReviewCompact } from '../../skills/autoskill/app/autoskill/server/coverage-routes-design.mts';
 
 const executablePath =
   process.env.AUTOSKILL_CHROMIUM
@@ -231,6 +232,15 @@ test('Batch inventory.scan(urls), effective multi-step causal gate, 2-level Shad
     payload: { freeze: true },
   }));
   assert.equal(rev1.data.approved, true);
+  assert.equal(rev1.data.batch_ready, true);
+  assert.equal(rev1.data.batch_frozen, true);
+  if (rev1.data.design_gate_passed === false) {
+    assert.equal(rev1.data.ready, false);
+    assert.equal(rev1.data.gate_scope, 'batch_only');
+  } else if (rev1.data.design_gate_passed === true) {
+    assert.equal(rev1.data.ready, true);
+    assert.equal(rev1.data.gate_scope, 'full');
+  }
 
   // 4. Verify Effective-Test-Gate REJECTS shallow/tautological submissions + executes valid Batch 1 cases in one warm run-cases pass
   const batch1 = parseReceipt(await harness.call('autoskill_browser', {
@@ -328,6 +338,15 @@ test('Batch inventory.scan(urls), effective multi-step causal gate, 2-level Shad
     payload: { freeze: true },
   }));
   assert.equal(rev2.data.approved, true);
+  assert.equal(rev2.data.batch_ready, true);
+  assert.equal(rev2.data.batch_frozen, true);
+  if (rev2.data.design_gate_passed === false) {
+    assert.equal(rev2.data.ready, false);
+    assert.equal(rev2.data.gate_scope, 'batch_only');
+  } else if (rev2.data.design_gate_passed === true) {
+    assert.equal(rev2.data.ready, true);
+    assert.equal(rev2.data.gate_scope, 'full');
+  }
 
   // Inspect snapshot on 2-level shadow page to grab @refs and run via ["steps"]
   await harness.call('autoskill_browser', { args: ['open', `${site.baseUrl}/nested-shadow.html`, '--plan', 'TC-B2-001'] });
@@ -371,3 +390,78 @@ test('Batch inventory.scan(urls), effective multi-step causal gate, 2-level Shad
   const caseList = Array.isArray(savedFunctional) ? savedFunctional : savedFunctional.cases;
   assert.equal(caseList.length, 4);
 });
+
+test('projectDesignReviewCompact preserves validation.issues with feature_id, code, severity, message when ready=false', () => {
+  const fullIssues = [
+    { feature_id: 'F1', code: 'warning_hint_1', severity: 'warning', message: 'Warning hint 1' },
+    { feature_id: 'F2', code: 'warning_hint_2', severity: 'warning', message: 'Warning hint 2' },
+    { feature_id: 'F4', code: 'missing_equivalence_coverage', severity: 'error', message: 'Feature F4 lacks equivalence class coverage' },
+    { feature_id: 'F5', code: 'missing_boundary_value', severity: 'error', message: 'Feature F5 lacks boundary value case' },
+    { feature_id: 'F6', code: 'missing_negative_case', severity: 'error', message: 'Feature F6 lacks negative case' },
+    { feature_id: 'F7', code: 'missing_assertion', severity: 'warning', message: 'Warning hint 3' },
+    { feature_id: 'F8', code: 'missing_assertion', severity: 'warning', message: 'Warning hint 4' },
+    { feature_id: 'F9', code: 'missing_assertion', severity: 'warning', message: 'Warning hint 5' },
+    { feature_id: 'F10', code: 'missing_assertion', severity: 'warning', message: 'Warning hint 6' },
+    { feature_id: 'F11', code: 'missing_assertion', severity: 'warning', message: 'Warning hint 7' },
+    { feature_id: 'F12', code: 'missing_assertion', severity: 'warning', message: 'Warning hint 8' },
+    { feature_id: 'F13', code: 'missing_assertion', severity: 'warning', message: 'Warning hint 9' },
+  ];
+
+  const compact = projectDesignReviewCompact({
+    project_id: 'proj-compact',
+    task_id: 'task-compact',
+    design_version: 2,
+    design_hash: 'hash-abc',
+    frozen_at: '2026-12-19T00:00:00Z',
+    batch_frozen: true,
+    batch_ready: true,
+    approved: true,
+    ready: false,
+    design_gate_passed: false,
+    full_gate_passed: false,
+    gate_scope: 'batch_only',
+    design_gate: { passed: false, blockers: [], warnings: [] },
+    validation: { ok: false, issues: fullIssues },
+  }) as {
+    ready: boolean;
+    design_gate_passed: boolean;
+    full_gate_passed: boolean;
+    batch_ready: boolean;
+    batch_frozen: boolean;
+    gate_scope: string;
+    validation: {
+      ok: boolean;
+      issues: Array<{ feature_id: string | null; code: string | null; severity: string | null; message: string }>;
+      issues_total: number;
+      issues_truncated?: boolean;
+    };
+  };
+
+  assert.equal(compact.ready, false);
+  assert.equal(compact.design_gate_passed, false);
+  assert.equal(compact.full_gate_passed, false);
+  assert.equal(compact.batch_ready, true);
+  assert.equal(compact.batch_frozen, true);
+  assert.equal(compact.gate_scope, 'batch_only');
+
+  assert.equal(compact.validation.ok, false);
+  assert.equal(compact.validation.issues_total, 12);
+  assert.equal(compact.validation.issues_truncated, true);
+  assert.equal(compact.validation.issues.length, 10);
+
+  // Error issues must appear before warnings and match full mode fields verbatim.
+  assert.deepEqual(
+    compact.validation.issues.slice(0, 3).map((item) => ({
+      feature_id: item.feature_id,
+      code: item.code,
+      severity: item.severity,
+      message: item.message,
+    })),
+    fullIssues.filter((item) => item.severity === 'error'),
+  );
+  assert.equal(compact.validation.issues[3]?.severity, 'warning');
+  assert.equal(compact.validation.issues[3]?.feature_id, 'F1');
+  assert.equal(compact.validation.issues[3]?.code, 'warning_hint_1');
+  assert.equal(compact.validation.issues[3]?.message, 'Warning hint 1');
+});
+

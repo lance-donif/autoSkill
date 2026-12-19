@@ -66,24 +66,35 @@ async function startRangeServer() {
         <h1>Native Dialogs Range</h1>
         <button id="alert" type="button">Trigger Alert</button>
         <button id="confirm" type="button">Trigger Confirm</button>
+        <a id="confirm-nav" href="/resultPage.html" onclick="return window.confirm('Navigate to result page?');">Confirm And Navigate</a>
         <button id="prompt" type="button">Trigger Prompt</button>
         <div id="dialog-result">idle</div>
+        <div id="text">idle</div>
         <script>
           const out = document.getElementById('dialog-result');
+          const textOut = document.getElementById('text');
           document.getElementById('alert').addEventListener('click', () => {
             window.alert('Hello Alert');
             out.textContent = 'alert:accepted';
           });
           document.getElementById('confirm').addEventListener('click', () => {
             const ok = window.confirm('Proceed?');
-            out.textContent = ok ? 'confirm:accepted' : 'confirm:dismissed';
+            const label = ok ? 'confirm:accepted' : 'confirm:dismissed';
+            out.textContent = label;
+            textOut.textContent = String(ok);
           });
           document.getElementById('prompt').addEventListener('click', () => {
             const val = window.prompt('Enter note', 'default');
             out.textContent = val === null ? 'prompt:dismissed' : ('prompt:' + val);
+            textOut.textContent = val === null ? 'null' : val;
           });
         </script>
       `);
+      return;
+    }
+
+    if (u.pathname === '/resultPage.html') {
+      html('<h1>Result Page</h1><div id="greeting">Success!</div>');
       return;
     }
 
@@ -336,7 +347,7 @@ describe('Relay Leg 39: local real-Chromium host-tools E2E range gate', { skip: 
     assert.ok(hasChildCheckbox, `expected child iframe checkbox in visible_controls, got sample: ${JSON.stringify(controls.slice(0, 6))}`);
   });
 
-  it('Case 2 (alerts.html): native confirm dismiss and accept both succeed without "already closed" error', async () => {
+  it('Case 2 (alerts.html): native confirm dismiss, prompt accept, and post-navigation multi-case sequence all succeed without "already closed" error', async () => {
     assert.ok(harness && site);
     const alertsUrl = `${site.baseUrl}/alerts.html`;
     await browserCall(['open', alertsUrl], 'open alerts');
@@ -344,11 +355,33 @@ describe('Relay Leg 39: local real-Chromium host-tools E2E range gate', { skip: 
       { scenario_id: 'S_ALERTS_1', feature_id: 'F_ALERTS_CONFIRM', type: '成功', method: 'equivalence', expected: '原生确认框 dismiss 与 accept 均可正常处理并更新结果' },
     ]);
 
+    // Step 1: confirm accept navigates to /resultPage.html where #text does not exist.
+    // The failing assertion invokes AttachedPage.open() via secondary connectOverCDP.
+    await browserCall(['click', 'css=#confirm-nav'], 'click confirm-nav (accept)');
+    const navAcceptRes = await harness.call('autoskill_browser', { args: ['dialog', 'accept'], project_id: projectId });
+    assert.equal(navAcceptRes.isError, false, `dialog accept (nav) failed: ${navAcceptRes.text}`);
+    const missingTextRes = await harness.call('autoskill_browser', { args: ['assert', 'contains', 'css=#text', 'true'], project_id: projectId });
+    const missingTextEnv = parseEnvelope(missingTextRes);
+    assert.equal(missingTextEnv.code, 'assertion_failed', `expected assertion_failed on missing #text after nav, got: ${missingTextRes.text}`);
+
+    // Step 2: immediately reopen /alerts.html in the SAME session; confirm dismiss must not hit "already closed".
+    await browserCall(['open', alertsUrl], 'reopen alerts for confirm dismiss');
     await browserCall(['click', 'css=#confirm'], 'click confirm (dismiss)');
     const dismissRes = await harness.call('autoskill_browser', { args: ['dialog', 'dismiss'], project_id: projectId });
     assert.equal(dismissRes.isError, false, `dialog dismiss failed: ${dismissRes.text}`);
+    assert.doesNotMatch(dismissRes.text, /已关闭|已被处理/);
+    await browserCall(['assert', 'contains', 'css=#text', 'false'], 'assert #text false');
     await browserCall(['assert', 'contains', 'css=#dialog-result', 'confirm:dismissed'], 'assert confirm:dismissed');
 
+    // Step 3: same session prompt accept("hello") must also succeed without "already closed".
+    await browserCall(['click', 'css=#prompt'], 'click prompt (accept hello)');
+    const promptAcceptRes = await harness.call('autoskill_browser', { args: ['dialog', 'accept', 'hello'], project_id: projectId });
+    assert.equal(promptAcceptRes.isError, false, `dialog accept hello failed: ${promptAcceptRes.text}`);
+    assert.doesNotMatch(promptAcceptRes.text, /已关闭|已被处理/);
+    await browserCall(['assert', 'contains', 'css=#text', 'hello'], 'assert #text hello');
+    await browserCall(['assert', 'contains', 'css=#dialog-result', 'prompt:hello'], 'assert prompt:hello');
+
+    // Step 4: non-navigating confirm accept continues to work cleanly.
     await browserCall(['click', 'css=#confirm'], 'click confirm (accept)');
     const acceptRes = await harness.call('autoskill_browser', { args: ['dialog', 'accept'], project_id: projectId });
     assert.equal(acceptRes.isError, false, `dialog accept failed: ${acceptRes.text}`);

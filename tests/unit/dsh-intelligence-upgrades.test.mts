@@ -60,8 +60,13 @@ interface ToolJsonResult {
     cases: GeneratedCase[];
     validation: { ok: boolean };
     ready: boolean;
+    batch_ready: boolean;
+    batch_approved: boolean;
     approved: boolean;
     design_gate: { passed: boolean };
+    design_gate_passed: boolean | null;
+    full_gate_passed: boolean | null;
+    gate_scope: string;
     lifecycle: { phase: string };
     design_version: number;
     published_ids: string[];
@@ -310,8 +315,13 @@ describe('DSH Intelligence Upgrades 1-5', { concurrency: true }, () => {
       payload: { freeze: true, full: true },
     }));
     assert.equal(rev.data.ready, true);
+    assert.equal(rev.data.batch_ready, true);
+    assert.equal(rev.data.batch_approved, true);
     assert.equal(rev.data.approved, true);
     assert.equal(rev.data.design_gate.passed, true);
+    assert.equal(rev.data.design_gate_passed, true);
+    assert.equal(rev.data.full_gate_passed, true);
+    assert.equal(rev.data.gate_scope, 'full');
     assert.equal(rev.data.lifecycle.phase, 'READY');
     assert.equal(rev.data.design_version, 1);
 

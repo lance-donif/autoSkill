@@ -284,6 +284,15 @@ function acquireCdpEntry(endpoint: string): CdpCacheEntry {
       return browser;
     }
     entry.browser = browser;
+    // Register a passive 'dialog' listener on each context attached via secondary connectOverCDP
+    // so Playwright's DialogManager does not auto-dismiss native dialogs owned by recorder/controller.mts.
+    if (typeof browser.contexts === 'function') {
+      for (const browserContext of browser.contexts()) {
+        if (typeof browserContext?.on === 'function') {
+          browserContext.on('dialog', () => { /* owned by recorder/controller.mts */ });
+        }
+      }
+    }
     if (typeof browser.once === 'function') {
       browser.once('disconnected', () => evictCdpEntry(endpoint, entry, { closeBrowser: false }));
     }

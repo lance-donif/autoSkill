@@ -793,7 +793,7 @@ export function handleDesignReview(
     : coverage;
   const validationPassed = (validation.ok ?? validation.valid) === true;
   const hasDesignContent = scenarios.length > 0 || casesForValidation.length > 0;
-  const ready = resolveDesignGateReady(
+  const batchReady = resolveDesignGateReady(
     validationPassed,
     effectiveGateView,
     scopedInventory,
@@ -802,7 +802,7 @@ export function handleDesignReview(
   );
 
   let freeze: FreezeResult | null = null;
-  if ((reqBody.freeze === true || reqBody.approved === true) && ready) {
+  if ((reqBody.freeze === true || reqBody.approved === true) && batchReady) {
     freeze = testingMod.freezeDesignPlan(
       projectId,
       {
@@ -841,6 +841,7 @@ export function handleDesignReview(
   const effectiveGate = asRecord(effectiveGateView.design_gate);
   const fullGatePassed = typeof effectiveGate.passed === 'boolean' ? effectiveGate.passed : null;
   const batchFrozen = Boolean(freeze);
+  const ready = fullGatePassed === false ? false : batchReady;
   const gateScope = fullGatePassed === true
     ? 'full'
     : batchFrozen
@@ -867,8 +868,11 @@ export function handleDesignReview(
     project_id: projectId,
     task_id: session,
     ready,
-    approved: ready,
+    batch_ready: batchReady,
+    batch_approved: batchReady,
+    approved: batchReady,
     batch_frozen: batchFrozen,
+    design_gate_passed: fullGatePassed,
     full_gate_passed: fullGatePassed,
     gate_scope: gateScope,
     ...(gateReason ? { gate_reason: gateReason } : {}),
@@ -903,9 +907,11 @@ interface CompactDesignIssue {
   message: string;
   scenario_id: string | null;
   case_id: string | null;
+  feature_id: string | null;
+  severity: string | null;
 }
 
-function toCompactDesignIssue(item: unknown): CompactDesignIssue {
+function toCompactDesignIssue(item: unknown, fallbackSeverity: string | null = null): CompactDesignIssue {
   if (isJsonRecord(item)) {
     const code = typeof item.code === 'string' && item.code.trim() ? item.code.trim() : null;
     const rawMessage =
@@ -922,14 +928,22 @@ function toCompactDesignIssue(item: unknown): CompactDesignIssue {
       typeof item.case_id === 'string' && item.case_id.trim()
         ? item.case_id.trim()
         : null;
-    return { code, message: rawMessage, scenario_id: scenarioId, case_id: caseId };
+    const featureId =
+      typeof item.feature_id === 'string' && item.feature_id.trim()
+        ? item.feature_id.trim()
+        : null;
+    const severity =
+      typeof item.severity === 'string' && item.severity.trim()
+        ? item.severity.trim().toLowerCase()
+        : fallbackSeverity;
+    return { code, message: rawMessage, scenario_id: scenarioId, case_id: caseId, feature_id: featureId, severity };
   }
   const text = typeof item === 'string' ? item.trim() : String(item ?? '').trim();
   const colonIdx = text.indexOf(':');
   const code = colonIdx > 0 && /^[A-Z0-9_]+$/.test(text.slice(0, colonIdx))
     ? text.slice(0, colonIdx)
     : null;
-  return { code, message: text, scenario_id: null, case_id: null };
+  return { code, message: text, scenario_id: null, case_id: null, feature_id: null, severity: fallbackSeverity };
 }
 
 export function projectDesignReviewCompact(payload: JsonRecord): JsonRecord {
@@ -938,45 +952,68 @@ export function projectDesignReviewCompact(payload: JsonRecord): JsonRecord {
   const freeze = isJsonRecord(payload.freeze) ? payload.freeze : null;
   const blockers: CompactDesignIssue[] = [];
   const warnings: CompactDesignIssue[] = [];
+  const errorIssues: CompactDesignIssue[] = [];
+  const warningIssues: CompactDesignIssue[] = [];
 
   if (Array.isArray(designGate.blockers)) {
     const target = designGate.passed === true ? warnings : blockers;
+    const sev = designGate.passed === true ? 'warning' : 'error';
     for (const item of designGate.blockers) {
-      target.push(toCompactDesignIssue(item));
+      target.push(toCompactDesignIssue(item, sev));
     }
   }
   if (Array.isArray(validation.errors)) {
-    for (const item of validation.errors) blockers.push(toCompactDesignIssue(item));
+    for (const item of validation.errors) blockers.push(toCompactDesignIssue(item, 'error'));
   }
   if (Array.isArray(validation.blockers)) {
-    for (const item of validation.blockers) blockers.push(toCompactDesignIssue(item));
+    for (const item of validation.blockers) blockers.push(toCompactDesignIssue(item, 'error'));
   }
   if (Array.isArray(designGate.warnings)) {
-    for (const item of designGate.warnings) warnings.push(toCompactDesignIssue(item));
+    for (const item of designGate.warnings) warnings.push(toCompactDesignIssue(item, 'warning'));
   }
   if (Array.isArray(validation.warnings)) {
-    for (const item of validation.warnings) warnings.push(toCompactDesignIssue(item));
+    for (const item of validation.warnings) warnings.push(toCompactDesignIssue(item, 'warning'));
   }
-  if (Array.isArray(validation.issues)) {
-    for (const item of validation.issues) {
+  const rawValidationIssues = Array.isArray(validation.issues) ? validation.issues : [];
+  if (rawValidationIssues.length > 0) {
+    for (const item of rawValidationIssues) {
       const severity = isJsonRecord(item) && typeof item.severity === 'string'
         ? item.severity.trim().toLowerCase()
         : 'warning';
+      const compactIssue = toCompactDesignIssue(item, severity);
       if (severity === 'error') {
-        blockers.push(toCompactDesignIssue(item));
+        blockers.push(compactIssue);
+        errorIssues.push(compactIssue);
       } else {
-        warnings.push(toCompactDesignIssue(item));
+        warnings.push(compactIssue);
+        warningIssues.push(compactIssue);
       }
     }
   }
+  const orderedIssues = [...errorIssues, ...warningIssues];
+  const compactValidationIssues = orderedIssues.slice(0, DESIGN_REVIEW_COMPACT_CAP);
+  const validationOk = typeof validation.ok === 'boolean'
+    ? validation.ok
+    : (typeof validation.valid === 'boolean' ? validation.valid : errorIssues.length === 0);
 
   const version = payload.design_version ?? freeze?.design_version ?? null;
   const hash = payload.design_hash ?? freeze?.design_hash ?? null;
   const blockerCount = blockers.length;
   const rawFrozen = Boolean(payload.frozen_at || freeze?.frozen_at || freeze);
-  const designGatePassed = typeof designGate.passed === 'boolean' ? designGate.passed : null;
+  const designGatePassed = typeof designGate.passed === 'boolean'
+    ? designGate.passed
+    : (typeof payload.design_gate_passed === 'boolean' ? payload.design_gate_passed : null);
   const batchFrozen = typeof payload.batch_frozen === 'boolean' ? payload.batch_frozen : rawFrozen;
   const fullGatePassed = typeof payload.full_gate_passed === 'boolean' ? payload.full_gate_passed : designGatePassed;
+  const batchReady = typeof payload.batch_ready === 'boolean'
+    ? payload.batch_ready
+    : (payload.approved === true || batchFrozen);
+  const batchApproved = typeof payload.batch_approved === 'boolean'
+    ? payload.batch_approved
+    : (payload.approved === true);
+  const ready = fullGatePassed === false
+    ? false
+    : (typeof payload.ready === 'boolean' ? payload.ready : (fullGatePassed === true && batchReady));
   const gateScope = typeof payload.gate_scope === 'string' && payload.gate_scope.trim()
     ? payload.gate_scope.trim()
     : (fullGatePassed === true ? 'full' : batchFrozen ? 'batch_only' : 'pending');
@@ -993,13 +1030,21 @@ export function projectDesignReviewCompact(payload: JsonRecord): JsonRecord {
     hash,
     frozen: rawFrozen,
     batch_frozen: batchFrozen,
+    batch_ready: batchReady,
+    batch_approved: batchApproved,
     approved: payload.approved === true,
-    ready: payload.ready === true,
+    ready,
     design_gate_passed: designGatePassed,
     full_gate_passed: fullGatePassed,
     gate_scope: gateScope,
     ...(gateReason ? { gate_reason: gateReason } : {}),
     ...(payload.scenarios_ratio !== undefined && payload.scenarios_ratio !== null ? { scenarios_ratio: payload.scenarios_ratio } : {}),
+    validation: {
+      ok: validationOk,
+      issues: compactValidationIssues,
+      issues_total: rawValidationIssues.length,
+      ...(rawValidationIssues.length > DESIGN_REVIEW_COMPACT_CAP ? { issues_truncated: true } : {}),
+    },
     blocker_count: blockerCount,
     top_blockers: blockers.slice(0, DESIGN_REVIEW_COMPACT_CAP),
     warning_count: warnings.length,

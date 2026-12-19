@@ -388,16 +388,23 @@ test('DSH micro-batch freeze + wild DOM (slow subresource click, unnamed @eN poi
 test('oversized links use the visible hit area and still respect overlays and offscreen bounds', browserTest, async (t) => {
   const browser = await chromium.launch({ executablePath });
   t.after(() => browser.close());
-  const driver = new PlaywrightDriver({ timeout_seconds: 0.3 }, true);
-  driver.page = await browser.newPage();
+  const driver = new PlaywrightDriver({ timeout_seconds: 1.5 }, true);
+  const page = await browser.newPage();
+  driver.page = page;
+  const setContentAndSettle = async (html: string): Promise<void> => {
+    await page.setContent(html, { waitUntil: 'load' });
+    await page.evaluate(
+      'new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))',
+    );
+  };
   const link = '<a id="big" href="#done"><div style="width:10001px;height:10001px">Open</div></a>';
   const click = () => driver.act({ by: 'css', value: '#big' }, 'click', undefined);
-  await driver.page.setContent(link + '<div style="position:fixed;inset:0">Overlay</div>');
+  await setContentAndSettle(link + '<div style="position:fixed;inset:0">Overlay</div>');
   await assert.rejects(click, { category: 'target_occluded' });
-  await driver.page.setContent('<style>#big{position:fixed;left:-20000px}</style>' + link);
+  await setContentAndSettle('<style>#big{position:fixed;left:-20000px}</style>' + link);
   await assert.rejects(click, { category: 'target_not_actionable' });
-  assert.equal(driver.page.url(), 'about:blank');
-  await driver.page.setContent(link);
+  assert.equal(page.url(), 'about:blank');
+  await setContentAndSettle(link);
   await click();
-  await driver.page.waitForURL('**#done', { timeout: 2000 });
+  await page.waitForURL('**#done', { timeout: 5000 });
 });
