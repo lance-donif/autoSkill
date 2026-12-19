@@ -47,6 +47,8 @@ export interface MatrixMetricDetails {
 }
 
 export interface ExtendedMatrixMetricDetails extends MatrixMetricDetails {
+  execution_pass_rate: MetricEntry;
+  assertion_pass_rate: MetricEntry;
   replay_pass_rate: MetricEntry;
   happy_path_coverage: MetricEntry;
   negative_path_coverage: MetricEntry;
@@ -69,6 +71,8 @@ export interface MatrixMetrics {
 }
 
 export interface ExtendedMatrixMetrics extends MatrixMetrics {
+  execution_pass_rate: number | null;
+  assertion_pass_rate: number | null;
   replay_pass_rate: number | null;
   happy_path_coverage: number | null;
   negative_path_coverage: number | null;
@@ -454,7 +458,9 @@ function computeEightMetrics(obligations: DeriveObligationsResult, evidence: Col
 
   const plannedCases = evidence.cases.filter((c) => !c.out_of_scope);
   const executedCases = plannedCases.filter((c) => c.executed);
+  const passedCases = plannedCases.filter((c) => c.passed);
   const assertionVerifiedCases = plannedCases.filter((c) => c.executed && c.assertion_verified);
+  const passedAssertionCases = assertionVerifiedCases.filter((c) => c.passed);
   const evidenceCompleteCases = plannedCases.filter((c) => c.evidence_complete);
   const automatableCases = plannedCases.filter((c) => c.automatable);
   const replayExecutedCases = automatableCases.filter(
@@ -468,6 +474,8 @@ function computeEightMetrics(obligations: DeriveObligationsResult, evidence: Col
     (req) => casesForRequirement(req, evidence),
   );
 
+  const executionPassRateDetail = metricEntry(passedCases.length, plannedCases.length);
+  const assertionPassRateDetail = metricEntry(passedAssertionCases.length, assertionVerifiedCases.length);
   const replayDetail = metricEntry(replayVerifiedCases.length, automatableCases.length);
   const replayCoverageDetail = metricEntry(replayExecutedCases.length, automatableCases.length);
   const replayPassRateDetail = metricEntry(replayVerifiedCases.length, replayExecutedCases.length);
@@ -477,7 +485,9 @@ function computeEightMetrics(obligations: DeriveObligationsResult, evidence: Col
     equivalence_coverage: metricEntry(equivalenceEval.verified, inScopeEquivalence.length),
     boundary_coverage: metricEntry(boundaryEval.verified, inScopeBoundaries.length),
     execution_coverage: metricEntry(executedCases.length, plannedCases.length),
+    execution_pass_rate: executionPassRateDetail,
     assertion_coverage: metricEntry(assertionVerifiedCases.length, plannedCases.length),
+    assertion_pass_rate: assertionPassRateDetail,
     automated_replay_coverage: replayDetail,
     replay_coverage: replayCoverageDetail,
     replay_pass_rate: replayPassRateDetail,
@@ -499,7 +509,9 @@ function computeEightMetrics(obligations: DeriveObligationsResult, evidence: Col
     equivalence_coverage: metric_details.equivalence_coverage.rate,
     boundary_coverage: metric_details.boundary_coverage.rate,
     execution_coverage: metric_details.execution_coverage.rate,
+    execution_pass_rate: executionPassRateDetail.rate,
     assertion_coverage: metric_details.assertion_coverage.rate,
+    assertion_pass_rate: assertionPassRateDetail.rate,
     automated_replay_coverage: replayDetail.rate,
     replay_coverage: replayCoverageDetail.rate,
     replay_pass_rate: replayPassRateDetail.rate,
@@ -621,7 +633,9 @@ export interface CompactCoverageMatrixSummary {
     equivalence_coverage: number | null;
     boundary_coverage: number | null;
     execution_coverage: number | null;
+    execution_pass_rate: number | null;
     assertion_coverage: number | null;
+    assertion_pass_rate: number | null;
     automated_replay_coverage: number | null;
     replay_coverage: number | null;
     replay_pass_rate: number | null;
@@ -663,7 +677,9 @@ export function summarizeCoverageMatrixCompact(
       equivalence_coverage: result.metrics.equivalence_coverage,
       boundary_coverage: result.metrics.boundary_coverage,
       execution_coverage: result.metrics.execution_coverage,
+      execution_pass_rate: result.metrics.execution_pass_rate,
       assertion_coverage: result.metrics.assertion_coverage,
+      assertion_pass_rate: result.metrics.assertion_pass_rate,
       automated_replay_coverage: result.metrics.automated_replay_coverage,
       replay_coverage: result.metrics.replay_coverage,
       replay_pass_rate: result.metrics.replay_pass_rate,

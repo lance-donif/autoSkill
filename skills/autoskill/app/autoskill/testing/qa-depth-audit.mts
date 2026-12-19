@@ -60,6 +60,13 @@ const NEGATIVE_ASSERTION_SET = new Set([
   'attribute',
 ]);
 
+const NEGATED_HAPPY_PROSE_RE =
+  /(?:(?:没有|未出现|无)(?:任何|明显|异常|错误|报错|故障|失败){1,3}(?:提示|信息|弹层|告警)?|未(?:报错|异常|出错|失败)|(?:no|without)\s+(?:error|errors|failure|failures|exception|exceptions)\b)/gi;
+
+function stripNegatedProse(text: string): string {
+  return text.replace(NEGATED_HAPPY_PROSE_RE, ' ');
+}
+
 const NEGATIVE_PROSE_RE =
   /(?:非法|无效|(?<!无|未)错误|(?<!无|未)报错|(?<!无|未)故障|拦截|拒绝|失败|(?<!无|未)异常|越界|格式不对|必填|为空|空值|负例|负向|invalid|reject|error|fail|empty|missing)/i;
 const BOUNDARY_PROSE_RE =
@@ -251,7 +258,7 @@ export function classifyCaseSignals(caseObj: unknown): CaseSignals {
   const hasDialogAccept = stats.dialogResponses.includes('accept');
   const hasIframeCoverage = stats.hasFrameAction || IFRAME_PROSE_RE.test(blob);
   const isNegative =
-    NEGATIVE_PROSE_RE.test(blob)
+    NEGATIVE_PROSE_RE.test(stripNegatedProse(blob))
     || hasDialogDismiss
     || (stats.hasNegativeAssertion && /(?:拦截|拒绝|未跳转|停留|不提交|禁用|disabled)/i.test(blob));
   const isBoundaryOrDisabled =

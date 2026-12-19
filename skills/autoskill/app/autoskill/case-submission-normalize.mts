@@ -62,10 +62,19 @@ export function inspectUiCases(
   const warnings: PreflightWarning[] = [];
   for (const c of builtCases) {
     if (c.kind !== 'ui' || !c.extensions?.automation) continue;
-    assertEffectiveUiCase(projectId, c, {
+    const verdict = assertEffectiveUiCase(projectId, c, {
       rawItem: rawItemsByCaseId?.get(c.id) ?? null,
       root,
     });
+    if (Array.isArray(verdict.warnings) && verdict.warnings.length > 0) {
+      for (const w of verdict.warnings) {
+        warnings.push({
+          case_id: c.id,
+          code: w.code,
+          message: w.message,
+        });
+      }
+    }
     const auto = c.extensions.automation;
     const actions = Array.isArray(auto.actions) ? auto.actions : [];
     const assertions = Array.isArray(auto.assertions) ? auto.assertions : [];

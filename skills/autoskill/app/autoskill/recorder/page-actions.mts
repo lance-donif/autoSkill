@@ -600,5 +600,8 @@ export async function perform(
     );
     return { dragged: true };
   }
+  if (op === 'frame') {
+    throw new Error('不支持独立的 frame 切换命令：autoSkill 通过 snapshot 跨 iframe 生成 @编号，或直接传目标选择器由框架按 frame 路径定位，无需手动切换 frame');
+  }
   throw new Error('不支持的浏览器命令：' + op);
 }

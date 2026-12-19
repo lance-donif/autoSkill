@@ -126,6 +126,12 @@ export function parseBrowserRawRequest(body: unknown, request: ActionHttpRequest
     throw new RecordError(`不允许通过 raw 接口执行 ${args[0]} 或受限参数`, { code: 'validation_error' });
   }
   if (!RAW_ALLOWED_COMMANDS.has(args[0] ?? '')) {
+    if (args[0] === 'frame') {
+      throw new RecordError(
+        '不支持独立的 frame 切换命令：autoSkill 通过 ["snapshot"] 跨 iframe 生成 @编号，或直接传目标选择器由框架按 frame 路径定位，无需手动切换 frame',
+        { code: 'validation_error' },
+      );
+    }
     throw new RecordError(`不支持的浏览器命令：${args[0]}`, { code: 'validation_error' });
   }
   if (isInlineAssertCommand(args)) {
@@ -652,7 +658,15 @@ export async function prepareInteractiveAction(browserSession: string, args: str
     const nestedRef = isNestedRef(draft.refs, args[1]);
     if (nestedRef || !String(args[1]).startsWith('@')) {
       const depth = found?.context?.length ?? 0;
-      const refused = () => new Error('这个元素在 iframe 里：先 ["snapshot"]，再用快照里它的 @编号 操作');
+      const hasShadow = Boolean(found?.context?.some((segment) => segment?.kind === 'shadow'));
+      const hasFrame = Boolean(found?.context?.some((segment) => segment?.kind === 'frame'));
+      const refused = () => new Error(
+        hasShadow && !hasFrame
+          ? '这个元素在 Shadow DOM 内（非 iframe）：先 ["snapshot"]，再用快照里它的 @编号 或 shadow 宿主链路（host >> target）操作'
+          : hasShadow && hasFrame
+            ? '这个元素在 iframe + Shadow DOM 内：先 ["snapshot"]，再用快照里它的 @编号 操作'
+            : '这个元素在 iframe 里：先 ["snapshot"]，再用快照里它的 @编号 操作',
+      );
       // Native selectors only search the top document; inside an iframe a pointer action goes to the element's coordinates.
       if (depth === 1 && !nestedRef) {
         if (!(found?.mark && ['click', 'hover'].includes(op))) throw refused();
