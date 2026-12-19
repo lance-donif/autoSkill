@@ -838,7 +838,7 @@ export function handleDesignReview(
     coverage = buildProjectCoverage(projectId, { session, hostSessionId });
   }
 
-  return {
+  const response: JsonRecord = {
     project_id: projectId,
     task_id: session,
     ready,
@@ -861,6 +861,40 @@ export function handleDesignReview(
           },
         }
       : {}),
+  };
+  const useCompact = (reqBody.brief === true || reqBody.compact === true) && reqBody.full !== true;
+  return useCompact ? projectDesignReviewCompact(response) : response;
+}
+
+const DESIGN_REVIEW_COMPACT_CAP = 10;
+
+export function projectDesignReviewCompact(payload: JsonRecord): JsonRecord {
+  const validation = asRecord(payload.validation);
+  const designGate = asRecord(payload.design_gate);
+  const freeze = isJsonRecord(payload.freeze) ? payload.freeze : null;
+  const blockers: unknown[] = [];
+  if (Array.isArray(designGate.blockers)) blockers.push(...designGate.blockers);
+  if (Array.isArray(validation.errors)) blockers.push(...validation.errors);
+  if (Array.isArray(validation.blockers)) blockers.push(...validation.blockers);
+  const warnings: unknown[] = [];
+  if (Array.isArray(designGate.warnings)) warnings.push(...designGate.warnings);
+  if (Array.isArray(validation.warnings)) warnings.push(...validation.warnings);
+  const version = payload.design_version ?? freeze?.design_version ?? null;
+  const hash = payload.design_hash ?? freeze?.design_hash ?? null;
+  const frozen = Boolean(payload.frozen_at || freeze?.frozen_at || freeze);
+  return {
+    project_id: payload.project_id ?? null,
+    task_id: payload.task_id ?? null,
+    compact: true,
+    version,
+    hash,
+    frozen,
+    approved: payload.approved === true,
+    ready: payload.ready === true,
+    blocker_count: blockers.length,
+    top_blockers: blockers.slice(0, DESIGN_REVIEW_COMPACT_CAP),
+    warning_count: warnings.length,
+    top_warnings: warnings.slice(0, DESIGN_REVIEW_COMPACT_CAP),
   };
 }
 

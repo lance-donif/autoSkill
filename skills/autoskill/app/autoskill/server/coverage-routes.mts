@@ -185,9 +185,12 @@ export function register(app: CoverageRouteApp): void {
       query: {
         summary_only: { type: 'bool', default: false },
         compact_gaps: { type: 'bool', default: false },
+        brief: { type: 'bool', default: false },
+        compact: { type: 'bool', default: false },
+        full: { type: 'bool', default: false },
       },
     },
-    ({ request, summary_only: summaryOnly, compact_gaps: compactGaps }) => {
+    ({ request, summary_only: summaryOnly, compact_gaps: compactGaps, brief, compact, full }) => {
       const dshCompact = isDshRequest(request);
       return buildProjectCoverage(requireProjectId(request.path_params), {
         session: sessionFrom(request),
@@ -195,6 +198,9 @@ export function register(app: CoverageRouteApp): void {
         summaryOnly: Boolean(summaryOnly),
         compactGaps: Boolean(compactGaps) || dshCompact,
         dshCompact,
+        brief: Boolean(brief),
+        compact: Boolean(compact),
+        full: Boolean(full),
       });
     },
   );

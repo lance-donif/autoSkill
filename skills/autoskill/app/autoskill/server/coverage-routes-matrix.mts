@@ -1,5 +1,9 @@
 // Coverage matrix computation, obligation supplementation, and DSH matrix payload slimming.
 import * as coverageEngine from '../coverage/index.mts';
+import {
+  summarizeCoverageMatrixCompact,
+  type ExtendedBuildCoverageMatrixResult,
+} from '../coverage/matrix.mts';
 import * as database from '../database.mts';
 import * as designEngine from '../design/index.mts';
 import * as fileChanges from '../file-changes.mts';
@@ -20,6 +24,7 @@ import * as metricsCache from './metrics-cache.mts';
 
 const MATRIX_COMPACT_GAP_PREVIEW = 50;
 const DSH_MATRIX_PREVIEW_ROWS = 200;
+const COMPACT_TOP_CAP = 10;
 
 const OBLIGATION_SLOT_SLUGS: Readonly<Record<string, string>> = Object.freeze({
   正常: 'VALID_NORMAL',
@@ -432,6 +437,60 @@ function slimDshMatrixPayload(compacted: JsonRecord): JsonRecord {
   return next;
 }
 
+function canSummarizeMatrix(cov: ProjectCoverageFull): boolean {
+  return Array.isArray(cov.matrix)
+    && isJsonRecord(cov.blocked)
+    && isJsonRecord(cov.unverified)
+    && isJsonRecord(cov.unknown_scope)
+    && isJsonRecord(cov.excluded)
+    && isJsonRecord(cov.pass_rate)
+    && isJsonRecord(cov.metrics);
+}
+
+export function projectCoverageStatusCompact(cov: ProjectCoverageFull): JsonRecord {
+  const { items, total, by_priority_counts, by_category_counts } = ensureGapCounts(
+    asRecord(cov.gaps),
+  );
+  const warningsRaw = Array.isArray(cov.warnings) ? cov.warnings : [];
+  const compactSummary = canSummarizeMatrix(cov)
+    ? summarizeCoverageMatrixCompact(cov as unknown as ExtendedBuildCoverageMatrixResult)
+    : null;
+  const baseMetrics = compactSummary ? compactSummary.metrics : cov.metrics;
+  return {
+    project_id: cov.project_id,
+    task_id: cov.task_id,
+    lifecycle_phase: cov.lifecycle_phase,
+    design_version: cov.design_version,
+    design_hash: cov.design_hash,
+    compact: true,
+    ...(compactSummary
+      ? {
+          total_rows: compactSummary.total_rows,
+          in_scope_rows: compactSummary.in_scope_rows,
+          covered_pass_rows: compactSummary.covered_pass_rows,
+          covered_fail_rows: compactSummary.covered_fail_rows,
+          blocked_count: compactSummary.blocked_count,
+          unverified_count: compactSummary.unverified_count,
+          unknown_scope_count: compactSummary.unknown_scope_count,
+          excluded_count: compactSummary.excluded_count,
+          unverified_boundaries_count: compactSummary.unverified_boundaries_count,
+          unverified_equivalence_count: compactSummary.unverified_equivalence_count,
+          unverified_requirements_count: compactSummary.unverified_requirements_count,
+          pass_rate: compactSummary.pass_rate,
+        }
+      : {
+          pass_rate: isJsonRecord(cov.pass_rate) ? (cov.pass_rate.rate ?? null) : null,
+        }),
+    metrics: baseMetrics,
+    total_gaps: total,
+    gaps_by_priority: by_priority_counts,
+    gaps_by_category: by_category_counts,
+    top_gaps: items.slice(0, COMPACT_TOP_CAP),
+    warning_count: warningsRaw.length,
+    warnings: warningsRaw.slice(0, COMPACT_TOP_CAP),
+  };
+}
+
 export function buildProjectCoverage(
   projectId: string,
   {
@@ -440,15 +499,21 @@ export function buildProjectCoverage(
     summaryOnly = false,
     compactGaps = false,
     dshCompact = false,
+    brief = false,
+    compact = false,
+    full = false,
   }: {
     session?: string;
     hostSessionId?: string;
     summaryOnly?: boolean;
     compactGaps?: boolean;
     dshCompact?: boolean;
+    brief?: boolean;
+    compact?: boolean;
+    full?: boolean;
   } = {},
 ): ProjectCoverageFull | JsonRecord {
-  const full = metricsCache.reading((cache) => {
+  const covFull = metricsCache.reading((cache) => {
     if (!cache) return computeProjectCoverage(projectId, { session, hostSessionId });
     const revRow = database.one('SELECT revision FROM state_revision WHERE id=1') as JsonRecord | null;
     const version = [revRow?.revision ?? 0, fileChanges.fileStamp(database.databasePath())];
@@ -458,12 +523,15 @@ export function buildProjectCoverage(
       { public: true },
     );
   });
+  if ((brief || compact) && !full) {
+    return projectCoverageStatusCompact(covFull);
+  }
   if (summaryOnly) {
-    const { matrix: _m, gaps: _g, ...rest } = full;
+    const { matrix: _m, gaps: _g, ...rest } = covFull;
     return rest;
   }
-  if (!compactGaps && !dshCompact) return full;
-  const compacted: JsonRecord = { ...full, gaps: compactMatrixGaps(full.gaps) };
+  if (!compactGaps && !dshCompact) return covFull;
+  const compacted: JsonRecord = { ...covFull, gaps: compactMatrixGaps(covFull.gaps) };
   return dshCompact ? slimDshMatrixPayload(compacted) : compacted;
 }
 

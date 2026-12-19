@@ -28,6 +28,9 @@ export interface RouteContext {
   body?: unknown;
   summary_only?: boolean;
   compact_gaps?: boolean;
+  brief?: boolean;
+  compact?: boolean;
+  full?: boolean;
 }
 
 export interface RouteOptions {
