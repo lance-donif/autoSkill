@@ -2,6 +2,7 @@
 // Always returns both `ok: boolean` and `valid: boolean` (ok === valid) to align all upstream callers.
 // Unwraps { value, source } envelopes accurately so unknown bounds never trigger false constraint errors.
 
+import { findReadabilityIssues } from '../case-document.mts';
 import {
   cleanText,
   detectControlDesignKind,
@@ -20,6 +21,7 @@ export interface DesignValidationIssue {
   message: string;
   index?: number;
   scenario_id?: string;
+  case_id?: string;
   feature_id?: string;
   field?: string;
   bound?: string;
@@ -289,6 +291,49 @@ function resolveValidationControls(designOrScenarios: unknown, context: Record<s
   return [];
 }
 
+function checkTitleReadability(
+  scenarios: readonly Record<string, unknown>[],
+  existingCases: readonly unknown[],
+  issues: DesignValidationIssue[],
+): void {
+  for (let i = 0; i < scenarios.length; i += 1) {
+    const scenario = scenarios[i];
+    const sid = cleanText(scenario?.id || scenario?.scenario_id) || `#${i}`;
+    const title = cleanText(scenario?.title || scenario?.name || scenario?.label);
+    if (!title) continue;
+    const titleIssues = findReadabilityIssues({ title }).filter((msg) => msg.startsWith('用例标题'));
+    if (titleIssues.length > 0) {
+      issues.push({
+        code: 'title_readability_issue',
+        severity: 'error',
+        index: i,
+        scenario_id: sid,
+        field: 'title',
+        message: `Scenario "${sid}" ${titleIssues.join('；')}`,
+      });
+    }
+  }
+
+  for (let i = 0; i < existingCases.length; i += 1) {
+    const item = existingCases[i];
+    if (!isRecord(item)) continue;
+    const cid = cleanText(item.id || item.case_id) || `#${i}`;
+    const title = cleanText(item.title || item.name);
+    if (!title) continue;
+    const titleIssues = findReadabilityIssues({ title }).filter((msg) => msg.startsWith('用例标题'));
+    if (titleIssues.length > 0) {
+      issues.push({
+        code: 'title_readability_issue',
+        severity: 'error',
+        index: i,
+        case_id: cid,
+        field: 'title',
+        message: `Case "${cid}" ${titleIssues.join('；')}`,
+      });
+    }
+  }
+}
+
 export function validateDesign(designOrScenarios: unknown, context: unknown = {}): DesignValidationResult {
   const safeContext = isRecord(context) ? context : {};
   const scenarios = Array.isArray(designOrScenarios)
@@ -304,6 +349,7 @@ export function validateDesign(designOrScenarios: unknown, context: unknown = {}
 
   const issues: DesignValidationIssue[] = [];
   checkScenarioIntegrity(scenarios, issues);
+  checkTitleReadability(scenarios, existingCases, issues);
   checkControlCoverage(scenarios, controls, existingCases, issues);
   checkShallowHappyPath(scenarios, controls, existingCases, issues);
   checkUnknownConstraints(notes, issues);

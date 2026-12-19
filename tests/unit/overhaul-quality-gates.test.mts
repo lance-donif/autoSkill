@@ -1,13 +1,20 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { compactionCheckpoint } from '../../plugin/host-compaction.mts';
+import { inspectUiCases } from '../../skills/autoskill/app/autoskill/case-submission-normalize.mts';
 import { collectEvidence } from '../../skills/autoskill/app/autoskill/coverage/evidence.mts';
 import { classifyGaps } from '../../skills/autoskill/app/autoskill/coverage/gaps.mts';
 import {
   evaluateCompletionCoverageGate,
   evaluateDesignCoverageGate,
 } from '../../skills/autoskill/app/autoskill/coverage/gate.mts';
-import { buildCoverageMatrix } from '../../skills/autoskill/app/autoskill/coverage/matrix.mts';
+import {
+  buildCoverageMatrix,
+  summarizeCoverageMatrixCompact,
+} from '../../skills/autoskill/app/autoskill/coverage/matrix.mts';
 import {
   checkKindConsistency,
   deriveObligations,
@@ -932,4 +939,114 @@ describe('overhaul-quality-gates: relay round 7 regression lock-in', () => {
     assert.equal(negatedNoError.isNegative, false);
   });
 });
+
+describe('overhaul-quality-gates: relay leg 7 lock-in (80e7472)', () => {
+  it('stripNegatedProse: excludes negated happy-path phrases while preserving real negatives', () => {
+    const nonNegativeTitles = [
+      '正常输入后没有错误',
+      '提交成功且未出现错误提示',
+      '没有异常',
+      '无异常报错',
+      '无错误提示',
+    ];
+    for (const title of nonNegativeTitles) {
+      const signals = classifyCaseSignals({
+        id: `TC-NEGATED-OK-${title}`,
+        title,
+        expected: title,
+        steps: [{ action: 'assert', kind: 'contains', target: 'css=.status', value: '完成' }],
+      });
+      assert.equal(signals.isNegative, false, `expected isNegative=false for "${title}"`);
+    }
+
+    const negativeTitles = ['确认框取消', '输入非法值提示错误'];
+    for (const title of negativeTitles) {
+      const signals = classifyCaseSignals({
+        id: `TC-REAL-NEG-${title}`,
+        title,
+        expected: title,
+        steps: [{ action: 'assert', kind: 'contains', target: 'css=.status', value: '提示' }],
+      });
+      assert.equal(signals.isNegative, true, `expected isNegative=true for "${title}"`);
+    }
+  });
+
+  it('inspectUiCases: forwards UNSCOPED_BODY_CONTAINS warning in PreflightWarning[]', () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'autoskill-leg7-inspect-'));
+    try {
+      const warnings = inspectUiCases(
+        'proj-leg7',
+        [
+          {
+            id: 'TC-UI-LEG7-BODY',
+            kind: 'ui',
+            title: 'AJAX 点击刷新后断言 body 文本',
+            scenario: '动态更新验证',
+            expected: '列表区域成功更新',
+            extensions: {
+              automation: {
+                start_url: 'https://example.com/list',
+                actions: [{ action: 'click', target: 'css=#refresh-list' }],
+                assertions: [{ assertion: 'contains', target: 'css=body', expected: 'Updated' }],
+              },
+            },
+          },
+        ],
+        { root: tempRoot },
+      );
+      assert.ok(
+        warnings.some((w) => w.case_id === 'TC-UI-LEG7-BODY' && w.code === UNSCOPED_BODY_CONTAINS),
+        `expected ${UNSCOPED_BODY_CONTAINS} in PreflightWarning[], got: ${JSON.stringify(warnings)}`,
+      );
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('coverage/matrix: exposes decoupled execution_pass_rate and assertion_pass_rate and forwards them in summarizeCoverageMatrixCompact', () => {
+    const obligations = deriveObligations({
+      design: {
+        features: [
+          { feature_id: 'F-M1', name: 'Feature 1', kind: 'action' },
+          { feature_id: 'F-M2', name: 'Feature 2', kind: 'action' },
+        ],
+        scenarios: [
+          { scenario_id: 'S-M1', feature_id: 'F-M1', type: '正常', required: true },
+          { scenario_id: 'S-M2', feature_id: 'F-M2', type: '正常', required: true },
+        ],
+      },
+    });
+    const evidence = collectEvidence({
+      obligations,
+      cases: [
+        {
+          id: 'TC-M1',
+          feature_id: 'F-M1',
+          scenario_id: 'S-M1',
+          status: 'Pass',
+          executed: true,
+          assertions: [{ kind: 'equals', target: 'css=#status', expected: 'ok' }],
+        },
+        {
+          id: 'TC-M2',
+          feature_id: 'F-M2',
+          scenario_id: 'S-M2',
+          status: 'Fail',
+          executed: true,
+          assertions: [{ kind: 'equals', target: 'css=#status', expected: 'ok' }],
+        },
+      ],
+    });
+    const matrixResult = buildCoverageMatrix({ obligations, evidence });
+    assert.ok('execution_pass_rate' in matrixResult.metrics);
+    assert.ok('assertion_pass_rate' in matrixResult.metrics);
+    assert.equal(matrixResult.metrics.execution_pass_rate, matrixResult.metric_details.execution_pass_rate.rate);
+    assert.equal(matrixResult.metrics.assertion_pass_rate, matrixResult.metric_details.assertion_pass_rate.rate);
+
+    const compact = summarizeCoverageMatrixCompact(matrixResult);
+    assert.equal(compact.metrics.execution_pass_rate, matrixResult.metrics.execution_pass_rate);
+    assert.equal(compact.metrics.assertion_pass_rate, matrixResult.metrics.assertion_pass_rate);
+  });
+});
+
 

@@ -516,6 +516,12 @@ function runNegatedProseAndRadioToggleFuzz(seed: number, runs: number): SuiteRes
     '列表刷新完成无报错',
     '详情页展示完整无故障',
     '切换单选后确认首项未报错且无异常',
+    '正常输入后没有错误',
+    '提交成功且未出现错误提示',
+    '没有异常',
+    '无异常报错',
+    'save form with no error',
+    'reload list without error',
   ] as const;
 
   let branchQuotaFalsePositives = 0;

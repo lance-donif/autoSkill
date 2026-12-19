@@ -70,6 +70,30 @@ const pubResumable = candidatePublication.resumable as unknown as (
   opts: { root: string; caseIds: string[] | null },
 ) => { task: CandidateTask; retry_ids: unknown[]; run_ids: string[] } | null;
 
+function extractDesignCaseId(entry: CandidateEntry | undefined): string | null {
+  if (!entry) return null;
+  const binding = entry.case.extensions?.design_binding;
+  const bindingCaseId = typeof binding?.case_id === 'string' && binding.case_id.trim()
+    ? binding.case_id.trim()
+    : null;
+  const planCaseId = typeof entry.plan_case === 'string' && entry.plan_case.trim()
+    ? entry.plan_case.trim()
+    : null;
+  const bindingDesignId = typeof binding?.design_id === 'string' && binding.design_id.trim()
+    ? binding.design_id.trim()
+    : null;
+  return bindingCaseId ?? planCaseId ?? bindingDesignId ?? null;
+}
+
+function buildCaseIdMap(
+  entries: readonly CandidateEntry[],
+): Array<{ design_case_id: string | null; published_case_id: string }> {
+  return entries.map((e) => ({
+    design_case_id: extractDesignCaseId(e),
+    published_case_id: e.case.id,
+  }));
+}
+
 async function verifyAndPublish(
   projectId: string,
   task: CandidateTask,
@@ -187,6 +211,7 @@ async function verifyAndPublish(
     status: pub.status ?? 'pending',
     published_ids: [...(pub.published_ids ?? [])],
     resolved_case_ids: resolvedCaseIds,
+    case_id_map: buildCaseIdMap(entries),
     unpublished: { ...pub.unpublished },
     ...(reusedExistingTask ? { idempotent: true } : {}),
   };
@@ -196,6 +221,8 @@ async function verifyAndPublish(
         case_ids: entries.map((e) => e.case.id),
         cases: entries.map((e) => ({
           case_id: e.case.id,
+          design_case_id: extractDesignCaseId(e),
+          published_case_id: e.case.id,
           action: e.action,
           revision: e.case.revision,
           plan: e.plan_case,
@@ -206,6 +233,8 @@ async function verifyAndPublish(
     : {
         candidate_id: task.id,
         case_id: firstEntry?.case.id ?? null,
+        design_case_id: extractDesignCaseId(firstEntry),
+        published_case_id: firstEntry?.case.id ?? null,
         action: firstEntry?.action ?? 'create',
         revision: firstEntry?.case.revision ?? 1,
         ...commonTail,
@@ -574,6 +603,7 @@ async function submitKernel(
       deferred_verify: true,
       published_ids: [],
       resolved_case_ids: resolvedCaseIds,
+      case_id_map: buildCaseIdMap(entries),
       unpublished: {},
     };
     const stagedReceipt: JsonRecord = isBatch
@@ -582,6 +612,8 @@ async function submitKernel(
           case_ids: entries.map((e) => e.case.id),
           cases: entries.map((e) => ({
             case_id: e.case.id,
+            design_case_id: extractDesignCaseId(e),
+            published_case_id: e.case.id,
             action: e.action,
             revision: e.case.revision,
             plan: e.plan_case,
@@ -592,6 +624,8 @@ async function submitKernel(
       : {
           candidate_id: stagedTask.id,
           case_id: firstEntry?.case.id ?? null,
+          design_case_id: extractDesignCaseId(firstEntry),
+          published_case_id: firstEntry?.case.id ?? null,
           action: firstEntry?.action ?? 'create',
           revision: firstEntry?.case.revision ?? 1,
           ...tail,
