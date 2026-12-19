@@ -291,47 +291,85 @@ function resolveValidationControls(designOrScenarios: unknown, context: Record<s
   return [];
 }
 
+function extractProseSteps(rawSteps: unknown): string[] {
+  if (!Array.isArray(rawSteps)) return [];
+  return rawSteps.filter((step): step is string => typeof step === 'string');
+}
+
+function checkFieldReadability(
+  items: readonly Record<string, unknown>[],
+  kind: 'scenario' | 'case',
+  issues: DesignValidationIssue[],
+): void {
+  const isScenario = kind === 'scenario';
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    if (!item) continue;
+    const id = isScenario
+      ? cleanText(item.id || item.scenario_id) || `#${i}`
+      : cleanText(item.id || item.case_id) || `#${i}`;
+    const labelPrefix = isScenario ? `Scenario "${id}"` : `Case "${id}"`;
+    const idField = isScenario ? { scenario_id: id } : { case_id: id };
+
+    const title = cleanText(isScenario ? (item.title || item.name || item.label) : (item.title || item.name));
+    const expected = item.expected;
+    const proseSteps = extractProseSteps(item.steps);
+
+    const detected = findReadabilityIssues({
+      title,
+      expected,
+      steps: proseSteps,
+    });
+
+    const titleIssues = detected.filter((msg) => msg.startsWith('用例标题'));
+    if (titleIssues.length > 0) {
+      issues.push({
+        code: 'title_readability_issue',
+        severity: 'error',
+        index: i,
+        ...idField,
+        field: 'title',
+        message: `${labelPrefix} ${titleIssues.join('；')}`,
+      });
+    }
+
+    const expectedIssues = detected.filter(
+      (msg) => msg.startsWith('预期结果') && msg.includes('包含选择器/自动化指令或内部编码'),
+    );
+    if (expectedIssues.length > 0) {
+      issues.push({
+        code: 'expected_readability_issue',
+        severity: 'error',
+        index: i,
+        ...idField,
+        field: 'expected',
+        message: `${labelPrefix} ${expectedIssues.join('；')}`,
+      });
+    }
+
+    const stepIssues = detected.filter(
+      (msg) => /^第 \d+ 步/.test(msg) && msg.includes('包含选择器/自动化指令或内部编码'),
+    );
+    if (stepIssues.length > 0) {
+      issues.push({
+        code: 'steps_readability_issue',
+        severity: 'error',
+        index: i,
+        ...idField,
+        field: 'steps',
+        message: `${labelPrefix} ${stepIssues.join('；')}`,
+      });
+    }
+  }
+}
+
 function checkTitleReadability(
   scenarios: readonly Record<string, unknown>[],
   existingCases: readonly unknown[],
   issues: DesignValidationIssue[],
 ): void {
-  for (let i = 0; i < scenarios.length; i += 1) {
-    const scenario = scenarios[i];
-    const sid = cleanText(scenario?.id || scenario?.scenario_id) || `#${i}`;
-    const title = cleanText(scenario?.title || scenario?.name || scenario?.label);
-    if (!title) continue;
-    const titleIssues = findReadabilityIssues({ title }).filter((msg) => msg.startsWith('用例标题'));
-    if (titleIssues.length > 0) {
-      issues.push({
-        code: 'title_readability_issue',
-        severity: 'error',
-        index: i,
-        scenario_id: sid,
-        field: 'title',
-        message: `Scenario "${sid}" ${titleIssues.join('；')}`,
-      });
-    }
-  }
-
-  for (let i = 0; i < existingCases.length; i += 1) {
-    const item = existingCases[i];
-    if (!isRecord(item)) continue;
-    const cid = cleanText(item.id || item.case_id) || `#${i}`;
-    const title = cleanText(item.title || item.name);
-    if (!title) continue;
-    const titleIssues = findReadabilityIssues({ title }).filter((msg) => msg.startsWith('用例标题'));
-    if (titleIssues.length > 0) {
-      issues.push({
-        code: 'title_readability_issue',
-        severity: 'error',
-        index: i,
-        case_id: cid,
-        field: 'title',
-        message: `Case "${cid}" ${titleIssues.join('；')}`,
-      });
-    }
-  }
+  checkFieldReadability(scenarios, 'scenario', issues);
+  checkFieldReadability(existingCases.filter(isRecord), 'case', issues);
 }
 
 export function validateDesign(designOrScenarios: unknown, context: unknown = {}): DesignValidationResult {

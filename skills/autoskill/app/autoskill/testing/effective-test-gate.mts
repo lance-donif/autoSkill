@@ -723,6 +723,50 @@ export function checkUnscopedBodyContains(
   };
 }
 
+const GESTURE_ACTIONS = new Set(['drag', 'hover']);
+const PUNCTUATION_ONLY_RE = /^[\s.,;:!?'"`~@#$%^&*()_+\-=[\]{}|\\/<>]+$/;
+
+function isBodyOrHtmlTarget(assertObj: Record<string, unknown>): boolean {
+  if (assertionTargetsBody(assertObj)) return true;
+  const locs: unknown[] = [];
+  if (assertObj.target !== undefined) locs.push(assertObj.target);
+  if (assertObj.locator !== undefined) locs.push(assertObj.locator);
+  if (Array.isArray(assertObj.locators)) locs.push(...assertObj.locators);
+  return locs.some((loc) => {
+    const raw = typeof loc === 'string' ? loc : (isPlainRecord(loc) ? loc.value : '');
+    const cleaned = normLower(raw).replace(/^css=/, '').trim();
+    return cleaned === 'html' || cleaned === ':root' || cleaned === 'document';
+  });
+}
+
+export function checkWeakBodyContainsAfterGesture(
+  caseId: string,
+  interactiveActions: Record<string, unknown>[],
+  allAssertions: Record<string, unknown>[],
+): EffectiveTestGateError | null {
+  if (!allAssertions.length) return null;
+  const hasGesture = interactiveActions.some((a) => GESTURE_ACTIONS.has(normLower(a.action)));
+  const hasMutation = hasGesture || interactiveActions.some(isMutatingInteractiveAction);
+  if (!hasMutation) return null;
+  const allUnscopedBodyContains = allAssertions.every(
+    (a) => normLower(a.assertion) === 'contains' && isBodyOrHtmlTarget(a),
+  );
+  if (!allUnscopedBodyContains) return null;
+  const weakTokens = allAssertions
+    .map((a) => cleanText(a.expected ?? a.value ?? a.text))
+    .filter((tok) => tok.length > 0 && (tok.length <= 1 || PUNCTUATION_ONLY_RE.test(tok) || hasGesture));
+  if (!hasGesture && !weakTokens.length) return null;
+  const samples = allAssertions
+    .slice(0, 3)
+    .map((a) => cleanText(a.expected ?? a.value ?? a.text))
+    .filter(Boolean);
+  return new EffectiveTestGateError(
+    UNSCOPED_BODY_CONTAINS,
+    `用例 ${caseId} 在 ${hasGesture ? 'drag/hover 手势' : '交互动作'}后仅使用了未限定作用域的 body/html contains 弱断言（${samples.join(', ')}），容易误判初始页面文案；请改为目标容器选择器或补充状态/坐标/数量变化断言。`,
+    { case_id: caseId, count: allAssertions.length, samples, has_gesture: hasGesture },
+  );
+}
+
 function collectFunctionalWarnings(
   caseId: string,
   interactiveActions: Record<string, unknown>[],
@@ -759,6 +803,7 @@ export function evaluateEffectiveUiCase(
     () => checkStartUrlEchoAssertion(caseId, startUrl, allAssertions),
     () => checkGlobalSelfEchoAssertion(caseId, startUrl, interactiveActions, allAssertions, hasMidCaseNavigation),
     () => checkCountOnlyAssertion(caseId, interactiveActions, allAssertions),
+    () => checkWeakBodyContainsAfterGesture(caseId, interactiveActions, allAssertions),
   ];
   for (const runCheck of globalChecks) {
     const err = runCheck();

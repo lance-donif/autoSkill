@@ -109,16 +109,22 @@ const DISCOVER_COMPACT_ITEM_KEYS = [
   'checked',
   'draggable',
   'frame_path',
+  'frame_selector',
   'shadow_path',
   'in_shadow',
   'in_frame',
   'in_iframe',
+  'in_global_nav',
+  'src',
+  'title',
+  'nested',
   'page_url',
   'url',
   'source',
   'container',
   'container_selector',
   'controls_count',
+  'control_count',
 ] as const;
 
 const DISCOVER_COMPACT_ARRAY_CAPS: Readonly<Record<string, number>> = {
@@ -167,6 +173,31 @@ export function compactDiscoverPayload(raw: JsonRecord): JsonRecord {
   const out: JsonRecord = { compact: true };
   if (raw.url !== undefined) out.url = raw.url;
   if (raw.summary !== undefined) out.summary = raw.summary;
+  const rawVisible = Array.isArray(raw.visible_controls) ? raw.visible_controls : null;
+  const rawIframes = Array.isArray(raw.iframes) ? raw.iframes : null;
+  const readCount = (val: unknown): number | null => (
+    typeof val === 'number' && Number.isFinite(val) && val >= 0 ? Math.floor(val) : null
+  );
+  const visibleCount = readCount(raw.visible_count) ?? (rawVisible ? rawVisible.length : null);
+  const iframeCount = readCount(raw.iframe_count) ?? readCount(raw.frame_count) ?? (rawIframes ? rawIframes.length : null);
+  const derivedInFrameCount = rawVisible
+    ? rawVisible.filter((item) => {
+        if (!isRecord(item)) return false;
+        return item.in_frame === true
+          || item.in_iframe === true
+          || (Array.isArray(item.frame_path) && item.frame_path.length > 0);
+      }).length
+    : null;
+  const inFrameCount = readCount(raw.in_frame_count) ?? derivedInFrameCount;
+  if (visibleCount !== null) out.visible_count = visibleCount;
+  if (iframeCount !== null) out.iframe_count = iframeCount;
+  if (inFrameCount !== null) out.in_frame_count = inFrameCount;
+  const frameCount = readCount(raw.frame_count);
+  if (frameCount !== null) out.frame_count = frameCount;
+  const shadowRoots = readCount(raw.shadow_roots);
+  if (shadowRoots !== null) out.shadow_roots = shadowRoots;
+  const globalNavCount = readCount(raw.global_nav_count);
+  if (globalNavCount !== null) out.global_nav_count = globalNavCount;
   for (const [key, cap] of Object.entries(DISCOVER_COMPACT_ARRAY_CAPS)) {
     const arr = raw[key];
     if (!Array.isArray(arr)) continue;

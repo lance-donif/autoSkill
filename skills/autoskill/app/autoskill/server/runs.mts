@@ -325,6 +325,8 @@ function rerunCaseIds(run: RunRecord, body: Record<string, unknown>): string[] {
 }
 
 const RUN_READ_PASSED_CAP = 20;
+const RUN_READ_FAILED_CAP = 10;
+const RUN_READ_TEXT_MAX = 180;
 
 function isTruthyQueryFlag(raw: string | null | undefined): boolean {
   if (!raw) return false;
@@ -338,46 +340,83 @@ function isPassedResult(item: Record<string, unknown>): boolean {
   return outcome === 'pass' || status === 'pass' || status === 'passed';
 }
 
+function compactRunString(value: unknown, maxLen: number = RUN_READ_TEXT_MAX): unknown {
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  return trimmed.length > maxLen ? `${trimmed.slice(0, maxLen - 1)}…` : trimmed;
+}
+
+function compactFailedRunItem(item: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    case_id: item.case_id ?? item.id ?? null,
+    status: item.status ?? null,
+    outcome: item.outcome ?? null,
+  };
+  const title = item.title ?? item.case_title;
+  if (title !== undefined && title !== null && title !== '') out.title = compactRunString(title, 80);
+  const reason = item.reason ?? item.failure_reason ?? item.error ?? item.message;
+  if (reason !== undefined && reason !== null && reason !== '') out.reason = compactRunString(reason, RUN_READ_TEXT_MAX);
+  const failedStep = item.failed_step ?? item.step_index ?? item.step;
+  if (failedStep !== undefined && failedStep !== null && failedStep !== '') {
+    out.failed_step = typeof failedStep === 'string' ? compactRunString(failedStep, 80) : failedStep;
+  }
+  const route = item.route ?? item.url;
+  if (route !== undefined && route !== null && route !== '') out.route = compactRunString(route, 120);
+  if (item.duration_ms !== undefined && item.duration_ms !== null) out.duration_ms = item.duration_ms;
+  const screenshot = item.screenshot ?? item.evidence_path;
+  if (typeof screenshot === 'string' && screenshot.trim()) out.screenshot = compactRunString(screenshot, 120);
+  return out;
+}
+
+function compactTestReport(report: unknown): Record<string, unknown> | null {
+  if (!report || typeof report !== 'object' || Array.isArray(report)) return null;
+  const rec = report as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key of ['id', 'report_id', 'status', 'passed', 'failed', 'blocked', 'total', 'summary']) {
+    const val = rec[key];
+    if (val !== undefined && val !== null && val !== '') {
+      out[key] = typeof val === 'string' ? compactRunString(val, RUN_READ_TEXT_MAX) : val;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 export function projectRunReadCompact(
   payload: Record<string, unknown>,
-  { passedCap = RUN_READ_PASSED_CAP }: { passedCap?: number } = {},
+  { passedCap = RUN_READ_PASSED_CAP, failedCap = RUN_READ_FAILED_CAP }: { passedCap?: number; failedCap?: number } = {},
 ): Record<string, unknown> {
-  const { results: rawResults, ...rest } = payload;
+  const { results: rawResults, test_report: rawTestReport, ...rest } = payload;
   const list = Array.isArray(rawResults) ? rawResults : [];
   const failedOrBlocked: Record<string, unknown>[] = [];
-  const passedSummary: Array<{
-    case_id: unknown;
-    title: unknown;
-    status: unknown;
-    outcome: unknown;
-    duration_ms: unknown;
-  }> = [];
+  const passedIds: string[] = [];
   for (const entry of list) {
     if (!entry || typeof entry !== 'object') continue;
     const item = entry as Record<string, unknown>;
     if (isPassedResult(item)) {
-      passedSummary.push({
-        case_id: item.case_id ?? item.id ?? null,
-        title: item.title ?? item.case_title ?? null,
-        status: item.status ?? null,
-        outcome: item.outcome ?? null,
-        duration_ms: item.duration_ms ?? null,
-      });
+      const cid = item.case_id ?? item.id;
+      if (cid !== undefined && cid !== null && String(cid).trim()) {
+        passedIds.push(String(cid));
+      }
     } else {
-      failedOrBlocked.push(item);
+      failedOrBlocked.push(compactFailedRunItem(item));
     }
   }
-  const passedTotal = passedSummary.length;
+  const passedTotal = passedIds.length;
   const passedTruncated = passedTotal > passedCap;
+  const failedTotal = failedOrBlocked.length;
+  const failedTruncated = failedTotal > failedCap;
+  const compactReport = compactTestReport(rawTestReport);
   return {
     ...rest,
+    ...(compactReport ? { test_report: compactReport } : {}),
     compact: true,
     results_total: list.length,
-    failed_or_blocked_count: failedOrBlocked.length,
-    failed_or_blocked: failedOrBlocked,
+    failed_or_blocked_count: failedTotal,
+    ...(failedTruncated ? { failed_or_blocked_truncated: true } : {}),
+    failed_or_blocked: failedTruncated ? failedOrBlocked.slice(0, failedCap) : failedOrBlocked,
     passed_total: passedTotal,
     passed_truncated: passedTruncated,
-    passed_cases: passedTruncated ? passedSummary.slice(0, passedCap) : passedSummary,
+    passed_cases: passedTruncated ? passedIds.slice(0, passedCap) : passedIds,
   };
 }
 
