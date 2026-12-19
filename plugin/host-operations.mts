@@ -398,8 +398,11 @@ function coverageRoute(
   if (getSuffix) {
     const project = encoded(payload, identity, 'project_id');
     const query = scalarQuery(payload, identity);
-    if (operation === 'coverage.status' && query.compact_gaps === undefined) {
-      query.compact_gaps = 'true';
+    if (operation === 'coverage.status') {
+      if (query.compact_gaps === undefined) query.compact_gaps = 'true';
+      if (query.compact === undefined && query.brief === undefined && query.full === undefined) {
+        query.compact = 'true';
+      }
     }
     return {
       method: 'GET',
@@ -409,10 +412,23 @@ function coverageRoute(
   const postSuffix = COVERAGE_POST_ROUTES[operation];
   if (postSuffix) {
     const projectId = target(payload, identity, 'project_id');
+    const postBody: Record<string, unknown> = {
+      ...sessionEnvelope(payload, identity),
+      ...body,
+      project_id: projectId,
+    };
+    if (
+      operation === 'design.review'
+      && postBody.compact === undefined
+      && postBody.brief === undefined
+      && postBody.full === undefined
+    ) {
+      postBody.compact = true;
+    }
     return {
       method: 'POST',
       path: `/api/projects/${encodeURIComponent(projectId)}${postSuffix}`,
-      body: { ...sessionEnvelope(payload, identity), ...body, project_id: projectId },
+      body: postBody,
     };
   }
   return null;

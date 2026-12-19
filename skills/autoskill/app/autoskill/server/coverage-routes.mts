@@ -1,6 +1,7 @@
 // Coverage-driven HTTP routes: inventory, deterministic design, 8-metric coverage matrix/gaps,
 // 9-state lifecycle state machine, SQLite-persisted design.append with idempotency, and regression endpoints.
 import * as explorationMod from '../exploration/index.mts';
+import { buildEpBvaBatchCard, type ControlCardInput } from '../inventory/ep-bva-card.mts';
 import * as inventoryMod from '../inventory/index.mts';
 import { readRequirementRecords } from '../project-files.mts';
 import * as projects from '../projects.mts';
@@ -59,6 +60,86 @@ function requireProjectId(pathParams: Record<string, string> | undefined): strin
   return String(pathParams?.project_id ?? '');
 }
 
+function unwrapEnvelope(value: unknown): unknown {
+  if (value !== null && typeof value === 'object' && !Array.isArray(value) && 'value' in value) {
+    return (value as Record<string, unknown>).value;
+  }
+  return value;
+}
+
+function readOptionalString(value: unknown): string | null {
+  const raw = unwrapEnvelope(value);
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
+}
+
+function readOptionalNumber(value: unknown): number | null {
+  const raw = unwrapEnvelope(value);
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    const parsed = Number(raw.trim());
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function readOptionalBoolean(value: unknown): boolean | null {
+  const raw = unwrapEnvelope(value);
+  return typeof raw === 'boolean' ? raw : null;
+}
+
+function readOptionalOptions(value: unknown): string[] | null {
+  const raw = unwrapEnvelope(value);
+  if (!Array.isArray(raw)) return null;
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item === 'string' && item.trim()) {
+      out.push(item.trim());
+    } else if (item !== null && typeof item === 'object' && !Array.isArray(item)) {
+      const rec = item as Record<string, unknown>;
+      const text = readOptionalString(rec.label ?? rec.value ?? rec.text);
+      if (text) out.push(text);
+    }
+  }
+  return out.length > 0 ? out : null;
+}
+
+function toControlCardInputs(rawControls: unknown): ControlCardInput[] {
+  if (!Array.isArray(rawControls)) return [];
+  const result: ControlCardInput[] = [];
+  for (let i = 0; i < rawControls.length; i += 1) {
+    const item = rawControls[i];
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const constraints = rec.constraints !== null && typeof rec.constraints === 'object' && !Array.isArray(rec.constraints)
+      ? (rec.constraints as Record<string, unknown>)
+      : rec;
+    const controlId = readOptionalString(rec.control_id ?? rec.id ?? rec.canonical_id ?? rec.selector)
+      ?? `ctrl_${i + 1}`;
+    result.push({
+      control_id: controlId,
+      label: readOptionalString(rec.label ?? rec.name ?? rec.text),
+      selector: readOptionalString(rec.selector ?? rec.css_selector ?? rec.locator),
+      kind: readOptionalString(rec.kind ?? rec.role ?? rec.tag),
+      type: readOptionalString(rec.input_type ?? rec.type),
+      required: readOptionalBoolean(constraints.required ?? rec.required),
+      min: readOptionalNumber(constraints.min ?? rec.min) ?? readOptionalString(constraints.min ?? rec.min),
+      max: readOptionalNumber(constraints.max ?? rec.max) ?? readOptionalString(constraints.max ?? rec.max),
+      step: readOptionalNumber(constraints.step ?? rec.step) ?? readOptionalString(constraints.step ?? rec.step),
+      minlength: readOptionalNumber(constraints.minlength ?? constraints.minLength ?? rec.minlength),
+      maxlength: readOptionalNumber(constraints.maxlength ?? constraints.maxLength ?? rec.maxlength),
+      pattern: readOptionalString(constraints.pattern ?? rec.pattern),
+      accept: readOptionalString(constraints.accept ?? rec.accept),
+      disabled: readOptionalBoolean(constraints.disabled ?? rec.disabled),
+      readonly: readOptionalBoolean(constraints.readonly ?? constraints.readOnly ?? rec.readonly),
+      multiple: readOptionalBoolean(constraints.multiple ?? rec.multiple),
+      options: readOptionalOptions(constraints.options ?? rec.options),
+      frame_path: readOptionalString(rec.frame_path ?? rec.frame_selector),
+      shadow_path: readOptionalString(rec.shadow_path),
+    });
+  }
+  return result;
+}
+
 export function register(app: CoverageRouteApp): void {
   app.get('/api/projects/{project_id}/inventory', ({ request }) => {
     const projectId = requireProjectId(request.path_params);
@@ -103,12 +184,16 @@ export function register(app: CoverageRouteApp): void {
         unscanned_entries: ledger.unscanned_count,
         next_unscanned_urls: ledger.unscanned_urls.slice(0, batchLimit),
       };
+      const cardControls = toControlCardInputs(inventory.controls);
       if (!agentKey) {
         const next = inventoryMod.nextPendingFeature(projectId);
+        const nextRec = asRecord(next);
+        const pageUrl = readOptionalString(nextRec.url ?? nextRec.route ?? openFeatures[0]?.url ?? openFeatures[0]?.route) ?? '';
         return {
           project_id: projectId,
           next_feature: next,
           next_batch: openFeatures.slice(0, batchLimit),
+          ep_bva_card: buildEpBvaBatchCard(pageUrl, cardControls, {}, { maxControlsPerCard: 5 }),
           remaining: openFeatures.length,
           total_features: inventory.features.length,
           ...entryMeta,
@@ -117,10 +202,13 @@ export function register(app: CoverageRouteApp): void {
       const allocated = allocateAgentInventoryBatch(projectId, openFeatures, batchLimit, agentKey, {
         claimMore,
       });
+      const nextRec = asRecord(allocated.next_feature);
+      const pageUrl = readOptionalString(nextRec.url ?? nextRec.route ?? allocated.next_batch[0]?.url ?? allocated.next_batch[0]?.route) ?? '';
       return {
         project_id: projectId,
         next_feature: allocated.next_feature,
         next_batch: allocated.next_batch,
+        ep_bva_card: buildEpBvaBatchCard(pageUrl, cardControls, {}, { maxControlsPerCard: 5 }),
         agent_claim: allocated.claimMeta,
         remaining: openFeatures.length,
         unclaimed_remaining: allocated.claimMeta?.unclaimed_remaining ?? 0,
