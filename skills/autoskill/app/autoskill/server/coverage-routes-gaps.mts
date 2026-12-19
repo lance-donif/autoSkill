@@ -22,6 +22,8 @@ import {
 const GAP_SNAPSHOT_TTL_MS = 120_000;
 const GAP_SNAPSHOT_MAX_SIZE = 64;
 const GAP_DEFAULT_LIMIT = 50;
+const GAP_COMPACT_DEFAULT_LIMIT = 15;
+const GAP_COMPACT_STR_MAX = 160;
 const GAP_DSH_FORCED_ALL_LIMIT = 100;
 const GAP_MAX_LIMIT = 500;
 
@@ -74,6 +76,7 @@ interface GapQueryOptions {
   explicitLimit: number | null;
   allFlag: boolean;
   compactGaps: boolean;
+  fullFlag: boolean;
   strictRevision: boolean | undefined;
   autoResetOnChange: boolean | undefined;
   forceRefresh: boolean;
@@ -235,7 +238,14 @@ function extractGapQueryOptions(
     isJsonRecord(rawCursor) || (rawCursor !== undefined && String(rawCursor).trim() !== '');
   const explicitLimit = parseExplicitLimit(pickScalarParam(request, body, 'limit'));
   const allFlag = parseOptionalBoolean(pickScalarParam(request, body, 'all'), false);
-  const compactGaps = parseOptionalBoolean(pickScalarParam(request, body, 'compact_gaps'), false);
+  const fullFlag = parseOptionalBoolean(pickScalarParam(request, body, 'full'), false);
+  const compactFlag = parseOptionalBoolean(
+    pickScalarParam(request, body, 'compact_gaps')
+      ?? pickScalarParam(request, body, 'compact')
+      ?? pickScalarParam(request, body, 'brief'),
+    false,
+  );
+  const compactGaps = !fullFlag && compactFlag;
   const strictRevision = parseOptionalBoolean(
     pickScalarParam(request, body, 'strict_revision'),
     undefined,
@@ -264,6 +274,7 @@ function extractGapQueryOptions(
     explicitLimit,
     allFlag,
     compactGaps,
+    fullFlag,
     strictRevision,
     autoResetOnChange,
     forceRefresh,
@@ -296,12 +307,16 @@ function resolveGapPagingMode({
   explicitLimit,
   hasCursor,
   allFlag,
+  compactGaps,
+  fullFlag,
   filteredCount,
 }: {
   isDsh: boolean;
   explicitLimit: number | null;
   hasCursor: boolean;
   allFlag: boolean;
+  compactGaps: boolean;
+  fullFlag: boolean;
   filteredCount: number;
 }): { isPaged: boolean; limit: number } {
   if (allFlag && hasCursor) {
@@ -313,8 +328,9 @@ function resolveGapPagingMode({
     }
     return { isPaged: false, limit: filteredCount };
   }
-  if (isDsh || explicitLimit !== null || hasCursor) {
-    return { isPaged: true, limit: explicitLimit ?? GAP_DEFAULT_LIMIT };
+  if (isDsh || explicitLimit !== null || hasCursor || compactGaps) {
+    const defaultLimit = !fullFlag && (compactGaps || isDsh) ? GAP_COMPACT_DEFAULT_LIMIT : GAP_DEFAULT_LIMIT;
+    return { isPaged: true, limit: explicitLimit ?? defaultLimit };
   }
   return { isPaged: false, limit: filteredCount };
 }
@@ -540,26 +556,51 @@ function groupItemsByPriority(items: JsonRecord[]): Record<'P0' | 'P1' | 'P2', J
   return grouped;
 }
 
+function truncateCompactText(value: unknown, maxLen: number = GAP_COMPACT_STR_MAX): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  return trimmed.length > maxLen ? `${trimmed.slice(0, maxLen - 1)}…` : trimmed;
+}
+
+const COMPACT_GAP_KEYS = ['id', 'category', 'priority', 'feature_id', 'scenario_id', 'case_id', 'kind', 'route'] as const;
+
+function compactGapItem(item: JsonRecord): JsonRecord {
+  const out: JsonRecord = {};
+  for (const key of COMPACT_GAP_KEYS) {
+    const val = item[key];
+    if (val !== undefined && val !== null && val !== '') out[key] = val;
+  }
+  const target = truncateCompactText(item.target);
+  if (target) out.target = target;
+  const reason = truncateCompactText(item.reason ?? item.message);
+  if (reason) out.reason = reason;
+  return Object.keys(out).length > 0 ? out : item;
+}
+
 function buildGapsResponseObject({
   fullGaps,
   activeSnap,
   pageItems,
   useCompactGaps,
   hasFilter,
+  hasMore,
 }: {
   fullGaps: JsonRecord;
   activeSnap: GapSnapshotEntry;
   pageItems: JsonRecord[];
   useCompactGaps: boolean;
   hasFilter: boolean;
+  hasMore: boolean;
 }): JsonRecord {
   if (useCompactGaps) {
     return {
       total: activeSnap.total,
       filtered_total: activeSnap.items.length,
+      truncated: hasMore,
       by_priority_counts: activeSnap.by_priority_counts,
       by_category_counts: activeSnap.by_category_counts,
-      items: pageItems,
+      items: pageItems.map(compactGapItem),
     };
   }
   if (!hasFilter) {
@@ -603,6 +644,8 @@ export function paginateCoverageGaps(
     explicitLimit: opts.explicitLimit,
     hasCursor: opts.hasCursor,
     allFlag: opts.allFlag,
+    compactGaps: opts.compactGaps,
+    fullFlag: opts.fullFlag,
     filteredCount: filtered.length,
   });
   const currentRevision = computeGapRevision(cov, counts.total, filtered);
@@ -651,8 +694,13 @@ export function paginateCoverageGaps(
         filter_key: opts.filterKey,
       })
     : null;
-  const useCompactGaps = opts.isDsh || pagingMode.isPaged || opts.compactGaps;
+  const useCompactGaps = !opts.fullFlag && (opts.isDsh || pagingMode.isPaged || opts.compactGaps);
   const qaDepthAudit = isJsonRecord(cov.qa_depth_audit) ? cov.qa_depth_audit : null;
+  const rawHighValue = qaDepthAudit?.high_value_missing_gaps ?? cov.high_value_missing_gaps ?? [];
+  const highValueList = Array.isArray(rawHighValue) ? rawHighValue : [];
+  const projectedHighValue = useCompactGaps
+    ? highValueList.slice(0, GAP_COMPACT_DEFAULT_LIMIT).map((item) => (isJsonRecord(item) ? compactGapItem(item) : item))
+    : highValueList;
 
   return {
     project_id: cov.project_id,
@@ -666,6 +714,7 @@ export function paginateCoverageGaps(
       pageItems,
       useCompactGaps,
       hasFilter: opts.hasFilter,
+      hasMore,
     }),
     page: {
       snapshot_id: activeSnap.snapshot_id,
@@ -681,8 +730,15 @@ export function paginateCoverageGaps(
     },
     metrics: cov.metrics,
     completion_gate: cov.completion_gate,
-    qa_depth_audit: qaDepthAudit,
-    high_value_missing_gaps: qaDepthAudit?.high_value_missing_gaps ?? cov.high_value_missing_gaps ?? [],
+    qa_depth_audit: useCompactGaps && qaDepthAudit
+      ? {
+          ...(qaDepthAudit.score !== undefined ? { score: qaDepthAudit.score } : {}),
+          ...(qaDepthAudit.passed !== undefined ? { passed: qaDepthAudit.passed } : {}),
+          ...(qaDepthAudit.summary !== undefined ? { summary: qaDepthAudit.summary } : {}),
+          high_value_missing_count: highValueList.length,
+        }
+      : qaDepthAudit,
+    high_value_missing_gaps: projectedHighValue,
   };
 }
 

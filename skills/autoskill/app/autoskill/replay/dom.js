@@ -315,10 +315,11 @@
       const value = el.getAttribute(attribute);
       if (value && value.length <= 80 && !/\d{4,}/.test(value)) tests.push('@' + attribute + '=' + xpathLiteral(value));
     }
-    const own = norm(el.textContent);
-    const cleanOwn = !FIELD.test(el.tagName) && own ? cleanText(el) : '';
+    const isRootOrFrame = /^(HTML|BODY|HEAD|IFRAME|FRAME)$/.test(el.tagName);
+    const own = isRootOrFrame ? '' : norm(el.textContent);
+    const cleanOwn = !isRootOrFrame && !FIELD.test(el.tagName) && own ? cleanText(el) : '';
     const hasCleanDiff = Boolean(cleanOwn && cleanOwn !== own && cleanOwn.length <= 60);
-    if (!FIELD.test(el.tagName) && own && own.length <= 60 && !hasCleanDiff) {
+    if (!isRootOrFrame && !FIELD.test(el.tagName) && own && own.length <= 60 && !hasCleanDiff) {
       tests.push('normalize-space(.)=' + xpathLiteral(own));
     }
     for (const test of tests) add('//' + node + '[' + test + ']');

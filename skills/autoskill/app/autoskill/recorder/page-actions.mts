@@ -7,7 +7,13 @@ import {
   isManagedLoopbackBlocked,
   toBrowserLoopbackUrl,
 } from '../browser-config.mts';
-import { AT_REF_RE, BARE_REF_RE, READ_FORM_CONTROL_VALUE_FN, READ_SAFE_INPUT_VALUE_FN } from '../core/target-semantics.mts';
+import {
+  AT_REF_RE,
+  BARE_REF_RE,
+  READ_FORM_CONTROL_VALUE_FN,
+  READ_SAFE_INPUT_VALUE_FN,
+  isSensitiveInputSpec,
+} from '../core/target-semantics.mts';
 import { dragBetween } from '../replay/drag.mts';
 
 export const MAX_RAW_OUTPUT_CHARS = 16_000;
@@ -435,10 +441,26 @@ export async function perform(
   const [op = '', a = '', b, c] = args;
   if (op === 'tab') return tabCommand(state, a || undefined, b);
   if (op === 'dialog') {
+    if (dialog && page?.isClosed()) {
+      state.dialog = null;
+      if (a === 'status') return { hasDialog: false };
+      throw new Error('当前没有浏览器对话框');
+    }
     if (a === 'status') return dialog ? { hasDialog: true, type: dialog.type(), message: dialog.message() } : { hasDialog: false };
     if (!dialog) throw new Error('当前没有浏览器对话框');
-    state.dialog = null;
-    return a === 'accept' ? dialog.accept(b) : dialog.dismiss();
+    try {
+      return await (a === 'accept'
+        ? (b === undefined ? dialog.accept() : dialog.accept(b))
+        : dialog.dismiss());
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (/No dialog is showing|Target page, context or browser has been closed|already handled/i.test(msg)) {
+        throw new Error('当前原生对话框已关闭或已被处理（请重新触发对话框后再执行 accept/dismiss）');
+      }
+      throw error;
+    } finally {
+      if (state.dialog === dialog) state.dialog = null;
+    }
   }
   if (op === 'state' && a === 'save') {
     const captured = (await context.storageState()) as Record<string, unknown>;
@@ -482,7 +504,32 @@ export async function perform(
     const node = locator(page, b || 'body');
     if (a === 'attr' || a === 'attribute') return { [a]: await node.getAttribute(c ?? '') };
     if (a === 'value') {
-      return { value: await node.evaluate(READ_SAFE_INPUT_VALUE_FN as (el: unknown) => unknown) };
+      const value = await node.evaluate(READ_SAFE_INPUT_VALUE_FN as (el: unknown) => unknown);
+      const meta = await node.evaluate((el: unknown) => {
+        const elem = el as {
+          tagName?: string;
+          type?: string;
+          value?: string;
+          autocomplete?: string;
+          getAttribute?: (name: string) => string | null;
+        } | null;
+        return {
+          tagName: elem?.tagName ?? '',
+          type: elem?.type ?? '',
+          autocomplete: elem?.getAttribute?.('autocomplete') || elem?.autocomplete || '',
+          hasValue: typeof elem?.value === 'string' && elem.value.length > 0,
+        };
+      }).catch(() => null);
+      if (meta && isSensitiveInputSpec(meta)) {
+        return {
+          value: '',
+          redacted: true,
+          redaction_reason: 'sensitive_input_redacted',
+          has_value: meta.hasValue,
+          message: '密码/OTP/支付类输入框的值出于安全策略已脱敏为 ""；如需验证 reset/清空，请改用 has_value 或非敏感字段。',
+        };
+      }
+      return { value };
     }
     if (a === 'text') {
       const raw = await node.innerText();

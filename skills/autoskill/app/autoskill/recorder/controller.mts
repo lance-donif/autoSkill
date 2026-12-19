@@ -464,7 +464,10 @@ async function launch({ executablePath, stateFile, headed, ignoreHTTPSErrors, or
     })().catch(() => null));
     page.on('close', () => {
       state.tabs.delete(page);
-      if (page === state.page) state.page = context.pages().at(-1);
+      if (page === state.page) {
+        state.dialog = null;
+        state.page = context.pages().at(-1);
+      }
     });
   }
   for (const page of context.pages()) track(page);
