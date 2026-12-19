@@ -215,7 +215,8 @@ interface NormalizedDesign {
 function checkDesign(payload: unknown): boolean {
   const design = normalizeDesign(payload as Parameters<typeof normalizeDesign>[0], { strictStructure: true }) as unknown as NormalizedDesign;
   const report = evaluate(design as unknown as Parameters<typeof evaluate>[0], { outOfScope: undefined });
-  if (!report.passed || report.uncovered_scenarios.length || !validateJsonCases(design.cases).ok) return false;
+  const designPassed = (report as { gates?: { design?: { passed?: boolean } } }).gates?.design?.passed === true;
+  if (!designPassed || report.uncovered_scenarios.length || !validateJsonCases(design.cases).ok) return false;
   return checkReportRows(design.cases) && design.cases.every((row) => {
     if (!Array.isArray(row?.steps) || !row.steps.length || !Array.isArray(row?.expected) || !row.expected.length) return false;
     if (typeof row.preconditions !== 'string' || !row.preconditions.trim()) return false;
