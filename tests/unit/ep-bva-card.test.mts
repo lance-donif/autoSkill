@@ -80,8 +80,8 @@ describe('ep-bva-card: deriveEpBvaSlots', () => {
     assert.deepEqual(deriveEpBvaSlots({ control_id: 'p1', kind: 'paragraph' }), []);
   });
 
-  it('emits boundary and valid slots for number and range controls', () => {
-    for (const kind of ['number', 'range'] as const) {
+  it('emits boundary and valid slots for number, range, and slider controls', () => {
+    for (const kind of ['number', 'range', 'slider'] as const) {
       const slots = deriveEpBvaSlots({
         control_id: `ctrl-${kind}`,
         kind,
@@ -98,6 +98,25 @@ describe('ep-bva-card: deriveEpBvaSlots', () => {
       assert.equal(slots.find((s) => s.slot_kind === 'min_minus_step')?.sample, 8);
       assert.equal(slots.find((s) => s.slot_kind === 'max_plus_step')?.sample, 22);
     }
+
+    const webFormSlider = deriveEpBvaSlots({
+      control_id: 'range-web-form',
+      kind: 'slider',
+      type: 'range',
+      min: 0,
+      max: 10,
+      step: 1,
+    });
+    assert.deepEqual(
+      webFormSlider.map((s) => ({ kind: s.slot_kind, sample: s.sample })),
+      [
+        { kind: 'min_minus_step', sample: -1 },
+        { kind: 'min', sample: 0 },
+        { kind: 'max', sample: 10 },
+        { kind: 'max_plus_step', sample: 11 },
+        { kind: 'valid', sample: 5 },
+      ],
+    );
   });
 
   it('emits minlength/maxlength boundaries and special_chars for text controls', () => {
@@ -195,6 +214,28 @@ describe('ep-bva-card: buildEpBvaBatchCard', () => {
     assert.equal(compactFive.cards.length, 5);
     const bytes = Buffer.byteLength(JSON.stringify(compactFive), 'utf8');
     assert.ok(bytes <= 3500, `expected compact 5-control card <= 3500 B, got ${bytes} B`);
+  });
+
+  it('falls back page_url to control page_url/url/route or options.fallbackPageUrl when blank', () => {
+    const fromPageUrl = buildEpBvaBatchCard('', [
+      { control_id: 'u1', kind: 'slider', min: 0, max: 10, step: 1, page_url: 'https://example.com/web-form.html' },
+    ]);
+    assert.equal(fromPageUrl.page_url, 'https://example.com/web-form.html');
+
+    const fromUrl = buildEpBvaBatchCard('   ', [
+      { control_id: 'u2', kind: 'text', url: 'https://example.com/inputs.html' },
+    ]);
+    assert.equal(fromUrl.page_url, 'https://example.com/inputs.html');
+
+    const fromRoute = buildEpBvaBatchCard('', [
+      { control_id: 'u3', kind: 'text', route: '/web/web-form.html' },
+    ]);
+    assert.equal(fromRoute.page_url, '/web/web-form.html');
+
+    const fromFallback = buildEpBvaBatchCard('', [
+      { control_id: 'u4', kind: 'text' },
+    ], {}, { fallbackPageUrl: 'https://example.com/fallback.html' });
+    assert.equal(fromFallback.page_url, 'https://example.com/fallback.html');
   });
 });
 

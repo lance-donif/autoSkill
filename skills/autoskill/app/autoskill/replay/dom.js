@@ -230,6 +230,7 @@
     return 'concat(' + value.split("'").map((part) => "'" + part + "'").join(',"\'",') + ')';
   }
   function xpathCandidate(el) {
+    if (!el || el.nodeType !== 1 || /^(html|head)$/i.test(String(el.localName || ''))) return null;
     const stable = (node) => {
       const testid = node.getAttribute('data-testid');
       if (testid) return '*[@data-testid=' + xpathLiteral(testid) + ']';

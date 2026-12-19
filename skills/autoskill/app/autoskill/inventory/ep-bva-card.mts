@@ -40,6 +40,9 @@ export interface ControlCardInput {
   options?: readonly string[] | null;
   frame_path?: string | null;
   shadow_path?: string | null;
+  page_url?: string | null;
+  url?: string | null;
+  route?: string | null;
 }
 
 export interface EpBvaSlot {
@@ -73,6 +76,7 @@ export interface EpBvaBatchCard {
 export interface EpBvaBatchOptions {
   maxControlsPerCard?: number;
   resultContainerSelector?: string | null;
+  fallbackPageUrl?: string | null;
 }
 
 const DISPLAY_ONLY_KINDS = new Set([
@@ -85,7 +89,7 @@ const DISPLAY_ONLY_KINDS = new Set([
   'paragraph',
 ]);
 
-const NUMERIC_KINDS = new Set(['number', 'range']);
+const NUMERIC_KINDS = new Set(['number', 'range', 'slider']);
 
 const TEXT_LIKE_KINDS = new Set([
   'text',
@@ -407,8 +411,13 @@ export function buildEpBvaBatchCard(
   const batchCards = changedCards.slice(0, maxControlsPerCard);
   const remainingCount = Math.max(0, changedCards.length - batchCards.length);
 
+  const resolvedPageUrl =
+    cleanString(pageUrl)
+    || controls.map((c) => cleanString(c.page_url) || cleanString(c.url) || cleanString(c.route)).find(Boolean)
+    || cleanString(options.fallbackPageUrl);
+
   return {
-    page_url: cleanString(pageUrl),
+    page_url: resolvedPageUrl,
     recommended_container_selector: resultContainerSelector,
     cards: batchCards,
     reused_control_ids: reusedControlIds,

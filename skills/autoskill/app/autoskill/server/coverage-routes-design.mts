@@ -944,15 +944,17 @@ export function projectDesignReviewCompact(payload: JsonRecord): JsonRecord {
   const hash = payload.design_hash ?? freeze?.design_hash ?? null;
   const blockerCount = blockers.length;
   const rawFrozen = Boolean(payload.frozen_at || freeze?.frozen_at || freeze);
+  const designGatePassed = typeof designGate.passed === 'boolean' ? designGate.passed : null;
   return {
     project_id: payload.project_id ?? null,
     task_id: payload.task_id ?? null,
     compact: true,
     version,
     hash,
-    frozen: rawFrozen && blockerCount === 0,
-    approved: payload.approved === true && blockerCount === 0,
-    ready: payload.ready === true && blockerCount === 0,
+    frozen: rawFrozen,
+    approved: payload.approved === true,
+    ready: payload.ready === true,
+    design_gate_passed: designGatePassed,
     blocker_count: blockerCount,
     top_blockers: blockers.slice(0, DESIGN_REVIEW_COMPACT_CAP),
     warning_count: warnings.length,

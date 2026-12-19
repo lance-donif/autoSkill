@@ -404,6 +404,14 @@ function coverageRoute(
         query.compact = 'true';
       }
     }
+    if (
+      operation === 'inventory.next'
+      && query.compact === undefined
+      && query.brief === undefined
+      && query.full === undefined
+    ) {
+      query.compact = 'true';
+    }
     return {
       method: 'GET',
       path: queryPath(`/api/projects/${project}${getSuffix}`, query),

@@ -30,6 +30,7 @@ import {
   isDshRequest,
   sessionFrom,
   type CoverageRouteApp,
+  type HttpRequestLike,
   type JsonRecord,
 } from './coverage-routes-shared.mts';
 import * as metricsCache from './metrics-cache.mts';
@@ -161,6 +162,44 @@ export function register(app: CoverageRouteApp): void {
     ({ request, body }) => handleInventoryScan(requireProjectId(request.path_params), body ?? {}),
   );
 
+  const COMPACT_FEATURE_KEYS = [
+    'feature_id',
+    'id',
+    'module',
+    'name',
+    'kind',
+    'status',
+    'route',
+    'url',
+    'page_url',
+    'control_id',
+    'selector',
+    'locator',
+    'label',
+    'priority',
+    'constraints_hash',
+  ] as const;
+
+  const parseQueryFlag = (request: HttpRequestLike | null | undefined, key: string): boolean => {
+    const raw = String(request?.query_params?.get?.(key, '') || '').trim().toLowerCase();
+    return raw === '1' || raw === 'true' || raw === 'yes';
+  };
+
+  const compactInventoryFeature = (item: unknown): unknown => {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) return item;
+    const rec = item as JsonRecord;
+    const out: JsonRecord = {};
+    for (const key of COMPACT_FEATURE_KEYS) {
+      if (rec[key] !== undefined && rec[key] !== null && rec[key] !== '') {
+        out[key] = rec[key];
+      }
+    }
+    if (Array.isArray(rec.controls)) {
+      out.controls_count = rec.controls.length;
+    }
+    return out;
+  };
+
   app.get('/api/projects/{project_id}/inventory/next', ({ request }) => {
     const projectId = requireProjectId(request.path_params);
     const rawLimit = Number.parseInt(request?.query_params?.get?.('limit', '') || '20', 10);
@@ -170,6 +209,9 @@ export function register(app: CoverageRouteApp): void {
       .trim()
       .toLowerCase();
     const claimMore = rawClaimMore === '1' || rawClaimMore === 'true';
+    const fullFlag = parseQueryFlag(request, 'full');
+    const compactFlag = parseQueryFlag(request, 'compact') || parseQueryFlag(request, 'brief');
+    const useCompact = !fullFlag && compactFlag;
     const rawPreviousHashes = String(request?.query_params?.get?.('previous_hashes', '') || '').trim();
     const previousHashes: Record<string, string> = {};
     if (rawPreviousHashes) {
@@ -199,7 +241,7 @@ export function register(app: CoverageRouteApp): void {
         total_entries: ledger.total,
         scanned_entries: ledger.scanned_count,
         unscanned_entries: ledger.unscanned_count,
-        next_unscanned_urls: ledger.unscanned_urls.slice(0, batchLimit),
+        next_unscanned_urls: ledger.unscanned_urls.slice(0, useCompact ? Math.min(batchLimit, 10) : batchLimit),
       };
       const rawControls = Array.isArray(inventory.controls) ? inventory.controls : [];
       const firstControl = rawControls[0] !== null && typeof rawControls[0] === 'object' && !Array.isArray(rawControls[0])
@@ -219,11 +261,14 @@ export function register(app: CoverageRouteApp): void {
         const pageUrl = readOptionalString(
           nextRec.url ?? nextRec.route ?? openFeatures[0]?.url ?? openFeatures[0]?.route,
         ) ?? fallbackPageUrl;
+        const epBvaCard = buildEpBvaBatchCard(pageUrl, cardControls, previousHashes, { maxControlsPerCard: 5 });
+        const rawBatch = openFeatures.slice(0, batchLimit);
+        const compactActive = useCompact && epBvaCard !== null;
         return {
           project_id: projectId,
-          next_feature: next,
-          next_batch: openFeatures.slice(0, batchLimit),
-          ep_bva_card: buildEpBvaBatchCard(pageUrl, cardControls, previousHashes, { maxControlsPerCard: 5 }),
+          next_feature: compactActive ? compactInventoryFeature(next) : next,
+          next_batch: compactActive ? rawBatch.map(compactInventoryFeature) : rawBatch,
+          ep_bva_card: epBvaCard,
           remaining: openFeatures.length,
           total_features: inventory.features.length,
           ...entryMeta,
@@ -236,11 +281,13 @@ export function register(app: CoverageRouteApp): void {
       const pageUrl = readOptionalString(
         nextRec.url ?? nextRec.route ?? allocated.next_batch[0]?.url ?? allocated.next_batch[0]?.route,
       ) ?? fallbackPageUrl;
+      const epBvaCard = buildEpBvaBatchCard(pageUrl, cardControls, previousHashes, { maxControlsPerCard: 5 });
+      const compactActive = useCompact && epBvaCard !== null;
       return {
         project_id: projectId,
-        next_feature: allocated.next_feature,
-        next_batch: allocated.next_batch,
-        ep_bva_card: buildEpBvaBatchCard(pageUrl, cardControls, previousHashes, { maxControlsPerCard: 5 }),
+        next_feature: compactActive ? compactInventoryFeature(allocated.next_feature) : allocated.next_feature,
+        next_batch: compactActive ? allocated.next_batch.map(compactInventoryFeature) : allocated.next_batch,
+        ep_bva_card: epBvaCard,
         agent_claim: allocated.claimMeta,
         remaining: openFeatures.length,
         unclaimed_remaining: allocated.claimMeta?.unclaimed_remaining ?? 0,
@@ -250,8 +297,9 @@ export function register(app: CoverageRouteApp): void {
     };
 
     if (agentKey || hasPreviousHashes) return build();
+    const cacheVariant = useCompact ? 'compact' : 'full';
     return metricsCache.reading((cache) =>
-      cache ? cache.read(['inventory.next', projectId, batchLimit], build, { public: true }) : build(),
+      cache ? cache.read(['inventory.next', projectId, batchLimit, cacheVariant], build, { public: true }) : build(),
     );
   });
 
