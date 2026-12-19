@@ -1206,6 +1206,156 @@ function resolveRawJsonLimit(
   return isTight ? Math.min(taskLimit, needed) : Math.min(24_000, Math.max(taskLimit, needed));
 }
 
+const RUN_READ_PASSED_CAP = 20;
+const RUN_READ_FAILED_CAP = 10;
+const RUN_READ_STR_MAX = 180;
+const RUN_PRESERVE_KEYS = new Set([
+  'run_id',
+  'id',
+  'status',
+  'summary',
+  'failed_or_blocked',
+  'published_ids',
+  'case_ids',
+  'passed_cases',
+  'passed_total',
+  'failed_or_blocked_count',
+]);
+
+function truncateRunText(value: unknown, maxLen: number = RUN_READ_STR_MAX): unknown {
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  return trimmed.length > maxLen ? `${trimmed.slice(0, maxLen - 1)}…` : trimmed;
+}
+
+function isPassedRunEntry(item: JsonRecord): boolean {
+  const outcome = typeof item.outcome === 'string' ? item.outcome.trim().toLowerCase() : '';
+  const status = typeof item.status === 'string' ? item.status.trim().toLowerCase() : '';
+  return outcome === 'pass' || status === 'pass' || status === 'passed';
+}
+
+function compactRunFailedEntry(entry: unknown): unknown {
+  const item = asRecord(entry);
+  if (!item) return truncateRunText(entry);
+  const out: JsonRecord = {
+    case_id: item.case_id ?? item.id ?? null,
+    status: item.status ?? null,
+    outcome: item.outcome ?? null,
+  };
+  const title = item.title ?? item.case_title;
+  if (title !== undefined && title !== null && title !== '') out.title = truncateRunText(title, 80);
+  const reason = item.reason ?? item.failure_reason ?? item.error ?? item.message;
+  if (reason !== undefined && reason !== null && reason !== '') out.reason = truncateRunText(reason, RUN_READ_STR_MAX);
+  const failedStep = item.failed_step ?? item.step_index ?? item.step;
+  if (failedStep !== undefined && failedStep !== null && failedStep !== '') {
+    out.failed_step = typeof failedStep === 'string' ? truncateRunText(failedStep, 80) : failedStep;
+  }
+  const route = item.route ?? item.url;
+  if (route !== undefined && route !== null && route !== '') out.route = truncateRunText(route, 120);
+  if (item.duration_ms !== undefined && item.duration_ms !== null) out.duration_ms = item.duration_ms;
+  const screenshot = item.screenshot ?? item.evidence_path;
+  if (typeof screenshot === 'string' && screenshot.trim()) out.screenshot = truncateRunText(screenshot, 120);
+  return out;
+}
+
+function compactRunTestReport(rawReport: unknown): JsonRecord | null {
+  const rec = asRecord(rawReport);
+  if (!rec) return null;
+  const out: JsonRecord = {};
+  for (const key of ['id', 'report_id', 'status', 'passed', 'failed', 'blocked', 'total', 'summary']) {
+    const val = rec[key];
+    if (val !== undefined && val !== null && val !== '') {
+      out[key] = typeof val === 'string' ? truncateRunText(val, RUN_READ_STR_MAX) : val;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function slimRunDataObject(data: JsonRecord): JsonRecord {
+  const out: JsonRecord = { compact: true };
+  for (const key of [
+    'run_id',
+    'id',
+    'status',
+    'family',
+    'trigger',
+    'workflow_id',
+    'total',
+    'passed',
+    'failed',
+    'blocked',
+    'skipped',
+    'results_total',
+    'published_ids',
+    'case_ids',
+    'summary',
+  ]) {
+    const val = data[key];
+    if (val !== undefined && val !== null && val !== '') {
+      out[key] = typeof val === 'string' ? truncateRunText(val, RUN_READ_STR_MAX) : val;
+    }
+  }
+  const compactReport = compactRunTestReport(data.test_report);
+  if (compactReport) out.test_report = compactReport;
+
+  const hasSplit = Array.isArray(data.passed_cases) || Array.isArray(data.failed_or_blocked);
+  if (hasSplit) {
+    const rawFailed = Array.isArray(data.failed_or_blocked) ? data.failed_or_blocked : [];
+    const failedTotal = typeof data.failed_or_blocked_count === 'number' ? data.failed_or_blocked_count : rawFailed.length;
+    out.failed_or_blocked_count = failedTotal;
+    if (rawFailed.length > RUN_READ_FAILED_CAP || data.failed_or_blocked_truncated === true) {
+      out.failed_or_blocked_truncated = true;
+    }
+    out.failed_or_blocked = rawFailed.slice(0, RUN_READ_FAILED_CAP).map(compactRunFailedEntry);
+
+    const rawPassed = Array.isArray(data.passed_cases) ? data.passed_cases : [];
+    const passedIds = rawPassed.map((entry) => {
+      if (typeof entry === 'string') return entry;
+      const rec = asRecord(entry);
+      const cid = rec?.case_id ?? rec?.id;
+      return cid !== undefined && cid !== null ? String(cid) : String(entry ?? '');
+    }).filter(Boolean);
+    const passedTotal = typeof data.passed_total === 'number' ? data.passed_total : passedIds.length;
+    out.passed_total = passedTotal;
+    out.passed_truncated = passedTotal > RUN_READ_PASSED_CAP || data.passed_truncated === true;
+    out.passed_cases = passedIds.slice(0, RUN_READ_PASSED_CAP);
+    return out;
+  }
+
+  if (Array.isArray(data.results)) {
+    const failedOrBlocked: unknown[] = [];
+    const passedIds: string[] = [];
+    for (const entry of data.results) {
+      const rec = asRecord(entry);
+      if (!rec) continue;
+      if (isPassedRunEntry(rec)) {
+        const cid = rec.case_id ?? rec.id;
+        if (cid !== undefined && cid !== null && String(cid).trim()) passedIds.push(String(cid));
+      } else {
+        failedOrBlocked.push(compactRunFailedEntry(rec));
+      }
+    }
+    out.results_total = data.results.length;
+    out.failed_or_blocked_count = failedOrBlocked.length;
+    if (failedOrBlocked.length > RUN_READ_FAILED_CAP) out.failed_or_blocked_truncated = true;
+    out.failed_or_blocked = failedOrBlocked.slice(0, RUN_READ_FAILED_CAP);
+    out.passed_total = passedIds.length;
+    out.passed_truncated = passedIds.length > RUN_READ_PASSED_CAP;
+    out.passed_cases = passedIds.slice(0, RUN_READ_PASSED_CAP);
+  }
+  return out;
+}
+
+function slimRunResult(value: unknown): unknown {
+  const valRec = asRecord(value);
+  if (!valRec) return value;
+  const dataRec = asRecord(valRec.data);
+  if (dataRec) {
+    return { ...valRec, data: slimRunDataObject(dataRec) };
+  }
+  return slimRunDataObject(valRec);
+}
+
 function renderWithGate(
   value: unknown,
   extraStepStatus: unknown = null,
@@ -1216,6 +1366,20 @@ function renderWithGate(
 ): TextContentBlock[] {
   const valRec = asRecord(value);
   const isCoverage = Boolean(valRec && typeof valRec.operation === 'string' && COVERAGE_OPERATION_SET.has(valRec.operation));
+  const valData = asRecord(valRec?.data);
+  const queryObj = asRecord(args?.query);
+  const wantFullRun = queryObj?.full === true || queryObj?.full === 'true' || queryObj?.include_passed === true || queryObj?.include_passed === 'true';
+  const isRunRead = Boolean(
+    !isCoverage
+    && !isBrowser
+    && !wantFullRun
+    && valRec
+    && (
+      args?.resource === 'run'
+      || valRec.resource === 'run'
+      || (valData && (typeof valData.run_id === 'string' || (valData.test_report !== undefined && Array.isArray(valData.results))))
+    ),
+  );
   const statusBar = formatStepStatusBar(value, extraStepStatus, brief);
   const errRec = asRecord(valRec?.error);
   const fix = valRec?.request_state === 'failed' && errRec?.code === 'validation_error'
@@ -1230,9 +1394,11 @@ function renderWithGate(
   const baseRawLimit = resolveRawJsonLimit(isCoverage, budgetOrLimit, args, value);
   const rawLimit = valRec?.operation === 'coverage.gaps'
     ? Math.min(Math.max(baseRawLimit, 4500), taskBudget)
-    : baseRawLimit;
+    : (isRunRead ? Math.min(baseRawLimit, 4000) : baseRawLimit);
   const jsonBudget = Math.max(256, Math.min(rawLimit, MAX_TOOL_TEXT_CHARS - trailer.length));
-  const projected = isCoverage ? slimCoverageResult(value, budgetOrLimit, args) : slimPageView(value, args);
+  const projected = isCoverage
+    ? slimCoverageResult(value, budgetOrLimit, args)
+    : (isRunRead ? slimRunResult(value) : slimPageView(value, args));
   const base = typeof projected === 'string'
     ? truncateText(projected, jsonBudget)
     : fitJsonObject(
@@ -1240,7 +1406,9 @@ function renderWithGate(
         jsonBudget,
         isBrowser
           ? { preserveKeys: BROWSER_PRESERVE_KEYS }
-          : (isCoverage ? { preserveKeys: COVERAGE_PRESERVE_KEYS } : undefined),
+          : (isCoverage
+              ? { preserveKeys: COVERAGE_PRESERVE_KEYS }
+              : (isRunRead ? { preserveKeys: RUN_PRESERVE_KEYS } : undefined)),
       );
   return [{ type: 'text', text: base + trailer }];
 }

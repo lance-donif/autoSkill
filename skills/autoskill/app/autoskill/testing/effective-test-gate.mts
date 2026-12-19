@@ -509,10 +509,25 @@ function checkFormWorkflowCompletion(
     );
   }
 
+  const onlySelectOrToggleWrites = fieldWrites.length > 0
+    && fieldWrites.every((w) => ['select', 'check', 'uncheck'].includes(normLower(w.action)));
+  const writtenKeys = new Set<string>();
+  for (const write of fieldWrites) {
+    for (const key of extractStepLocatorKeys(write)) writtenKeys.add(key);
+  }
+  const hasCrossControlIsolationAssertion = onlySelectOrToggleWrites && allAssertions.some((a) => {
+    const kind = normLower(a.assertion);
+    if (!['contains', 'equals', 'text', 'not_contains'].includes(kind)) return false;
+    if (isBodyOrHtmlTarget(a)) return false;
+    const assertKeys = extractStepLocatorKeys(a);
+    if (!assertKeys.size) return false;
+    return ![...assertKeys].some((k) => writtenKeys.has(k));
+  });
+
   const meaningfulProps = allAssertions.filter(
     (a) => PROPERTY_ASSERTIONS.has(normLower(a.assertion)) && !isSelfEchoPropertyAssertion(a, fieldWrites),
   );
-  if (fieldWrites.length > 0 && fieldWrites.length <= 2 && meaningfulProps.length === 0) {
+  if (fieldWrites.length > 0 && fieldWrites.length <= 2 && meaningfulProps.length === 0 && !hasCrossControlIsolationAssertion) {
     return new EffectiveTestGateError(
       'INCOMPLETE_FORM_WORKFLOW',
       `用例 ${caseId} 在表单页（${String(pageProfile.route_pattern)}）填写控件后既未点击提交触发器（如 ${submitSel}），也未断言非自回显的业务后态变化；请补全「输入 → 提交/触发 → 结果/弹窗/参数核验」完整闭环。`,
@@ -634,13 +649,29 @@ export function checkWeakPostconditionAfterClick(
   if (!hasActionButtonClick) return null;
 
   const clickedLabels = extractClickedButtonLabels(interactiveActions);
+  const clickTargetsTitle = [...clickedLabels].some((lbl) => /title|标题/.test(lbl));
   const rawHeadings = pageProfile && Array.isArray(pageProfile.baseline_headings) ? pageProfile.baseline_headings : [];
   const rawBtnLabels = pageProfile && Array.isArray(pageProfile.baseline_button_labels) ? pageProfile.baseline_button_labels : [];
+  const baselinePageTitle = normLower(pageProfile?.title ?? pageProfile?.page_title);
   const headings = new Set(rawHeadings.map(normLower).filter(Boolean));
+  if (baselinePageTitle) headings.add(baselinePageTitle);
   const btnLabels = new Set(rawBtnLabels.map(normLower).filter(Boolean));
 
   const allWeak = allAssertions.every((a) => {
     const kind = normLower(a.assertion);
+    if (kind === 'title') {
+      const exp = normLower(a.expected ?? a.value ?? a.text);
+      if (
+        exp
+        && !headings.has(exp)
+        && !btnLabels.has(exp)
+        && !clickedLabels.has(exp)
+        && (clickTargetsTitle || Boolean(baselinePageTitle))
+      ) {
+        return false;
+      }
+      return true;
+    }
     if (WEAK_STATIC_ASSERTIONS.has(kind)) return true;
     if (!TAUTOLOGY_TEXT_ASSERTIONS.has(kind)) return false;
     const exp = normLower(a.expected ?? a.value ?? a.text);
@@ -723,19 +754,24 @@ export function checkUnscopedBodyContains(
   };
 }
 
-const GESTURE_ACTIONS = new Set(['drag', 'hover']);
+const GESTURE_ACTIONS = new Set(['drag', 'drag_to', 'dragto', 'drop', 'hover', 'mouse_move', 'mousemove']);
 const PUNCTUATION_ONLY_RE = /^[\s.,;:!?'"`~@#$%^&*()_+\-=[\]{}|\\/<>]+$/;
+const XPATH_BODY_OR_HTML_RE = /^(?:xpath\s*=\s*)?\/+(?:html\/)?body$|^\/+html$/i;
 
 function isBodyOrHtmlTarget(assertObj: Record<string, unknown>): boolean {
   if (assertionTargetsBody(assertObj)) return true;
   const locs: unknown[] = [];
   if (assertObj.target !== undefined) locs.push(assertObj.target);
+  if (assertObj.selector !== undefined) locs.push(assertObj.selector);
   if (assertObj.locator !== undefined) locs.push(assertObj.locator);
   if (Array.isArray(assertObj.locators)) locs.push(...assertObj.locators);
   return locs.some((loc) => {
     const raw = typeof loc === 'string' ? loc : (isPlainRecord(loc) ? loc.value : '');
-    const cleaned = normLower(raw).replace(/^css=/, '').trim();
-    return cleaned === 'html' || cleaned === ':root' || cleaned === 'document';
+    const cleaned = normLower(raw).replace(/^css\s*=\s*/, '').trim();
+    if (cleaned === 'body' || cleaned === 'html' || cleaned === 'html>body' || cleaned === ':root' || cleaned === 'document') {
+      return true;
+    }
+    return XPATH_BODY_OR_HTML_RE.test(cleaned);
   });
 }
 
@@ -748,22 +784,26 @@ export function checkWeakBodyContainsAfterGesture(
   const hasGesture = interactiveActions.some((a) => GESTURE_ACTIONS.has(normLower(a.action)));
   const hasMutation = hasGesture || interactiveActions.some(isMutatingInteractiveAction);
   if (!hasMutation) return null;
-  const allUnscopedBodyContains = allAssertions.every(
+  const substantiveAssertions = allAssertions.filter(
+    (a) => normLower(a.assertion) !== 'visible',
+  );
+  const candidates = substantiveAssertions.length > 0 ? substantiveAssertions : allAssertions;
+  const allUnscopedBodyContains = candidates.every(
     (a) => normLower(a.assertion) === 'contains' && isBodyOrHtmlTarget(a),
   );
   if (!allUnscopedBodyContains) return null;
-  const weakTokens = allAssertions
+  const weakTokens = candidates
     .map((a) => cleanText(a.expected ?? a.value ?? a.text))
     .filter((tok) => tok.length > 0 && (tok.length <= 1 || PUNCTUATION_ONLY_RE.test(tok) || hasGesture));
   if (!hasGesture && !weakTokens.length) return null;
-  const samples = allAssertions
+  const samples = candidates
     .slice(0, 3)
     .map((a) => cleanText(a.expected ?? a.value ?? a.text))
     .filter(Boolean);
   return new EffectiveTestGateError(
     UNSCOPED_BODY_CONTAINS,
     `用例 ${caseId} 在 ${hasGesture ? 'drag/hover 手势' : '交互动作'}后仅使用了未限定作用域的 body/html contains 弱断言（${samples.join(', ')}），容易误判初始页面文案；请改为目标容器选择器或补充状态/坐标/数量变化断言。`,
-    { case_id: caseId, count: allAssertions.length, samples, has_gesture: hasGesture },
+    { case_id: caseId, count: candidates.length, samples, has_gesture: hasGesture },
   );
 }
 
@@ -782,6 +822,26 @@ function collectFunctionalWarnings(
   return warnings;
 }
 
+function resolveDiagnosticCaseId(
+  caseObj: Record<string, unknown>,
+  rawItem: Record<string, unknown> | null,
+): string {
+  const ext = isPlainRecord(caseObj.extensions) ? caseObj.extensions : null;
+  const binding = isPlainRecord(caseObj.design_binding)
+    ? caseObj.design_binding
+    : (ext && isPlainRecord(ext.design_binding) ? ext.design_binding : null);
+  return cleanText(
+    caseObj.design_case_id
+    || caseObj.plan
+    || rawItem?.design_case_id
+    || rawItem?.plan
+    || binding?.case_id
+    || rawItem?.id
+    || caseObj.id
+    || 'TC-UI',
+  );
+}
+
 export function evaluateEffectiveUiCase(
   projectId: unknown,
   caseObj: unknown,
@@ -793,7 +853,7 @@ export function evaluateEffectiveUiCase(
   const ext = isPlainRecord(caseObj.extensions) ? caseObj.extensions : null;
   const auto = ext && isPlainRecord(ext.automation) ? ext.automation : null;
   if (!auto) return { ok: true };
-  const caseId = cleanText(caseObj.id || 'TC-UI');
+  const caseId = resolveDiagnosticCaseId(caseObj, isPlainRecord(rawItem) ? rawItem : null);
   const startUrl = cleanText(auto.start_url);
   const { rawActions, interactiveActions, allAssertions, hasMidCaseNavigation } = collectCaseActionsAndAssertions(auto);
 

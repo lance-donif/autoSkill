@@ -7,6 +7,7 @@ import {
   toStableNodeId,
   type CoverageTreeNode,
 } from '../../skills/autoskill/app/autoskill/server/coverage-routes-matrix.mts';
+import { paginateCoverageGaps } from '../../skills/autoskill/app/autoskill/server/coverage-routes-gaps.mts';
 
 function makeSeededPrng(seed: number): () => number {
   let state = seed >>> 0;
@@ -254,5 +255,74 @@ describe('Coverage L0 -> L1 Tree Index Projection & Node Filter', () => {
     console.log(JSON.stringify({ fullBytes, l0Bytes, l1Bytes, reductionPct, treeNodes: (l0.tree as unknown[]).length }));
     assert.ok(reductionPct >= 80, `expected >=80% reduction, got ${reductionPct}%`);
     assert.ok(l1Bytes < fullBytes, 'expected L1 node slice strictly smaller than full payload');
+  });
+
+  it('filters coverage.gaps compact results accurately by node_id, route, module, and rejects unknown node_id', () => {
+    const cov = buildSyntheticCoverage({ seed: 20261220, routeCount: 8, rowCount: 40, gapCount: 24 });
+    const l0 = projectCoverageStatusCompact(cov);
+    const tree = (l0.tree as CoverageTreeNode[]).filter((n) => n.gap_count > 0);
+    assert.ok(tree.length >= 2, 'expected at least two nodes with gaps');
+    const first = tree[0]!;
+    const second = tree[1]!;
+
+    const res1 = paginateCoverageGaps(cov, {
+      body: { compact: true, node_id: first.node_id, limit: 1 },
+    });
+    const gaps1 = res1.gaps as { total: number; filtered_total: number; items: Array<Record<string, unknown>> };
+    assert.equal(gaps1.total, cov.gaps.items.length);
+    assert.equal(gaps1.filtered_total, first.gap_count);
+    assert.ok(gaps1.items.length >= 1);
+    assert.ok(gaps1.items.every((item) => item.route === first.route));
+
+    const res1All = paginateCoverageGaps(cov, {
+      body: { compact: true, node_id: first.node_id, all: true },
+    });
+    const gaps1All = res1All.gaps as { filtered_total: number; items: Array<Record<string, unknown>> };
+    assert.equal(gaps1All.filtered_total, first.gap_count);
+    assert.equal(gaps1All.items.length, first.gap_count);
+
+    const res2 = paginateCoverageGaps(cov, {
+      body: { compact: true, node_id: second.node_id, all: true },
+    });
+    const gaps2 = res2.gaps as { filtered_total: number; items: Array<Record<string, unknown>> };
+    assert.equal(gaps2.filtered_total, second.gap_count);
+    assert.equal(gaps2.items.length, second.gap_count);
+    assert.ok(gaps2.items.every((item) => item.route === second.route));
+    assert.ok(gaps2.items.every((item) => item.route !== first.route));
+
+    const resByRoute = paginateCoverageGaps(cov, {
+      body: { compact: true, route: second.route, all: true },
+    });
+    const gapsByRoute = resByRoute.gaps as { filtered_total: number; items: Array<Record<string, unknown>> };
+    assert.equal(gapsByRoute.filtered_total, second.gap_count);
+    assert.deepEqual(gapsByRoute.items, gaps2.items);
+
+    const resByUrl = paginateCoverageGaps(cov, {
+      body: { compact: true, route: `https://example.com${second.route}`, all: true },
+    });
+    const gapsByUrl = resByUrl.gaps as { filtered_total: number; items: Array<Record<string, unknown>> };
+    assert.equal(gapsByUrl.filtered_total, second.gap_count);
+
+    const resByModule = paginateCoverageGaps(cov, {
+      body: { compact: true, module: 'mod-0', all: true },
+    });
+    const gapsByModule = resByModule.gaps as { filtered_total: number; items: Array<Record<string, unknown>> };
+    const expectedMod0 = cov.gaps.items.filter((g) => g.module === 'mod-0').length;
+    assert.equal(gapsByModule.filtered_total, expectedMod0);
+
+    const resUnknown = paginateCoverageGaps(cov, {
+      body: { compact: true, node_id: 'n_deadbeef', all: true },
+    });
+    const gapsUnknown = resUnknown.gaps as { filtered_total: number; items: Array<Record<string, unknown>> };
+    assert.equal(gapsUnknown.filtered_total, 0);
+    assert.equal(gapsUnknown.items.length, 0);
+
+    const page1 = res1.page as { next_cursor: string | null };
+    if (page1.next_cursor) {
+      assert.throws(
+        () => paginateCoverageGaps(cov, { body: { compact: true, node_id: second.node_id, cursor: page1.next_cursor } }),
+        /cursor_invalid/,
+      );
+    }
   });
 });

@@ -838,11 +838,41 @@ export function handleDesignReview(
     coverage = buildProjectCoverage(projectId, { session, hostSessionId });
   }
 
+  const effectiveGate = asRecord(effectiveGateView.design_gate);
+  const fullGatePassed = typeof effectiveGate.passed === 'boolean' ? effectiveGate.passed : null;
+  const batchFrozen = Boolean(freeze);
+  const gateScope = fullGatePassed === true
+    ? 'full'
+    : batchFrozen
+      ? 'batch_only'
+      : 'pending';
+  const branchQuota = asRecord(validation.branch_quota);
+  const metricsRec = asRecord(coverage.metrics);
+  const scenariosCovered = typeof branchQuota.covered === 'number'
+    ? branchQuota.covered
+    : (typeof metricsRec.scenarios_covered === 'number' ? metricsRec.scenarios_covered : null);
+  const scenariosRequired = typeof branchQuota.required === 'number'
+    ? branchQuota.required
+    : (typeof metricsRec.scenarios_total === 'number' ? metricsRec.scenarios_total : null);
+  const scenariosRatio = scenariosCovered !== null && scenariosRequired !== null && scenariosRequired > 0
+    ? { covered: scenariosCovered, required: scenariosRequired, ratio: Number((scenariosCovered / scenariosRequired).toFixed(4)) }
+    : null;
+  const gateReason = fullGatePassed === false
+    ? (Array.isArray(effectiveGate.blockers) && effectiveGate.blockers.length > 0
+        ? toCompactDesignIssue(effectiveGate.blockers[0]).message
+        : (batchFrozen ? 'batch_frozen_partial_coverage' : 'design_gate_failed'))
+    : null;
+
   const response: JsonRecord = {
     project_id: projectId,
     task_id: session,
     ready,
     approved: ready,
+    batch_frozen: batchFrozen,
+    full_gate_passed: fullGatePassed,
+    gate_scope: gateScope,
+    ...(gateReason ? { gate_reason: gateReason } : {}),
+    ...(scenariosRatio ? { scenarios_ratio: scenariosRatio } : {}),
     validation,
     ...(validation.branch_quota ? { branch_quota: validation.branch_quota } : {}),
     design_gate: effectiveGateView.design_gate,
@@ -945,6 +975,16 @@ export function projectDesignReviewCompact(payload: JsonRecord): JsonRecord {
   const blockerCount = blockers.length;
   const rawFrozen = Boolean(payload.frozen_at || freeze?.frozen_at || freeze);
   const designGatePassed = typeof designGate.passed === 'boolean' ? designGate.passed : null;
+  const batchFrozen = typeof payload.batch_frozen === 'boolean' ? payload.batch_frozen : rawFrozen;
+  const fullGatePassed = typeof payload.full_gate_passed === 'boolean' ? payload.full_gate_passed : designGatePassed;
+  const gateScope = typeof payload.gate_scope === 'string' && payload.gate_scope.trim()
+    ? payload.gate_scope.trim()
+    : (fullGatePassed === true ? 'full' : batchFrozen ? 'batch_only' : 'pending');
+  const gateReason = typeof payload.gate_reason === 'string' && payload.gate_reason.trim()
+    ? payload.gate_reason.trim()
+    : (fullGatePassed === false
+        ? (blockers[0]?.message ?? (batchFrozen ? 'batch_frozen_partial_coverage' : 'design_gate_failed'))
+        : null);
   return {
     project_id: payload.project_id ?? null,
     task_id: payload.task_id ?? null,
@@ -952,9 +992,14 @@ export function projectDesignReviewCompact(payload: JsonRecord): JsonRecord {
     version,
     hash,
     frozen: rawFrozen,
+    batch_frozen: batchFrozen,
     approved: payload.approved === true,
     ready: payload.ready === true,
     design_gate_passed: designGatePassed,
+    full_gate_passed: fullGatePassed,
+    gate_scope: gateScope,
+    ...(gateReason ? { gate_reason: gateReason } : {}),
+    ...(payload.scenarios_ratio !== undefined && payload.scenarios_ratio !== null ? { scenarios_ratio: payload.scenarios_ratio } : {}),
     blocker_count: blockerCount,
     top_blockers: blockers.slice(0, DESIGN_REVIEW_COMPACT_CAP),
     warning_count: warnings.length,

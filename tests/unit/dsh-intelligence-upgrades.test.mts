@@ -610,4 +610,69 @@ describe('DSH Intelligence Upgrades 1-5', { concurrency: true }, () => {
     rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
   });
+
+  test('Regression (P1): compact discover preserves iframe_count and checkbox controls on large iframe forms (>16KB)', browserTest, async () => {
+    const manyInputs = Array.from({ length: 60 }, (_, i) => `<input type="text" id="field_${i}" name="field_${i}" value="val_${i}" />`).join('');
+    const bigSite = await startHttpServer((req, res) => {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      if (req.url === '/iframes.html') {
+        res.end(`<!DOCTYPE html><html><head><title>iframes</title></head><body>
+          <h1>Iframes</h1>
+          <iframe id="iframe1" name="iframe1" src="/formPage.html" width="800" height="600"></iframe>
+        </body></html>`);
+        return;
+      }
+      if (req.url === '/formPage.html') {
+        res.end(`<!DOCTYPE html><html><head><title>Form</title></head><body>
+          <form>
+            <input type="checkbox" name="c1" id="c1">
+            <input type="checkbox" name="c2" id="c2">
+            <input type="checkbox" name="c3" id="c3">
+            <input type="checkbox" name="c4" id="c4">
+            ${manyInputs}
+          </form>
+        </body></html>`);
+        return;
+      }
+      res.end('ok');
+    });
+    const workspace = mkdtempSync(join(tmpdir(), 'autoskill-iframe-big-'));
+    const harness = await startHarness({
+      workspace,
+      sessionId: 'dsh-iframe-big',
+      agentId: 'agent-iframe-big',
+      env: {
+        AUTOSKILL_BROWSER: 'system',
+        AUTOSKILL_CHROMIUM: executablePath,
+        AUTOSKILL_HEADED: '0',
+      },
+    });
+    try {
+      parseJsonResult(await harness.call('autoskill_browser', {
+        args: ['open', `${bigSite.url}/iframes.html`],
+      }));
+      const discRes = await harness.call('autoskill_browser', {
+        args: ['discover'],
+      });
+      const disc = JSON.parse(discRes.text.split('\n')[0] ?? '{}') as {
+        ok: boolean;
+        data: {
+          url: string;
+          controls?: string[];
+          summary: { iframe_count: number; visible_count: number };
+        };
+      };
+      assert.equal(disc.ok, true);
+      assert.equal(disc.data.url, `${bigSite.url}/iframes.html`);
+      assert.equal(disc.data.summary.iframe_count, 1);
+      assert.ok(disc.data.summary.visible_count >= 4, `expected >= 4 visible controls, got ${disc.data.summary.visible_count}`);
+      const controls = Array.isArray(disc.data.controls) ? disc.data.controls : [];
+      assert.ok(controls.some((c) => c.includes('checkbox "c1"')));
+      assert.ok(controls.some((c) => c.includes('checkbox "c4"')));
+    } finally {
+      await harness.close();
+      await bigSite.close();
+      rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  });
 });

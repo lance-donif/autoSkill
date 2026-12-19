@@ -1047,6 +1047,169 @@ describe('overhaul-quality-gates: relay leg 7 lock-in (80e7472)', () => {
     assert.equal(compact.metrics.execution_pass_rate, matrixResult.metrics.execution_pass_rate);
     assert.equal(compact.metrics.assertion_pass_rate, matrixResult.metrics.assertion_pass_rate);
   });
+
+  it('Relay Leg 32 P0 (mouse 001/002): blocks drag/hover followed only by unscoped body/html contains even with visible assertion', () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'leg32-gesture-body-'));
+    try {
+      const dragCase = {
+        id: 'TC-UI-001',
+        kind: 'ui',
+        title: '拖拽目标后应显示拖放结果',
+        expected: '拖放完成后目标区域文本更新',
+        extensions: {
+          automation: {
+            start_url: 'http://example.test/mouse',
+            actions: [
+              { action: 'drag', locator: 'css=#draggable', target: 'css=#droppable' },
+              { assertion: 'visible', locator: 'css=#droppable' },
+              { assertion: 'contains', locator: 'css=body', expected: 'drop' },
+            ],
+          },
+        },
+      };
+      const dragVerdict = evaluateEffectiveUiCase('mouse', dragCase, { pageProfile: null, root: tempRoot });
+      assert.equal(dragVerdict.ok, false);
+      assert.equal(dragVerdict.error?.code, UNSCOPED_BODY_CONTAINS);
+
+      const hoverCommaCase = {
+        id: 'TC-UI-002',
+        kind: 'ui',
+        title: '悬停后应更新坐标读数',
+        expected: '悬停后显示有效坐标',
+        extensions: {
+          automation: {
+            start_url: 'http://example.test/mouse',
+            actions: [
+              { action: 'hover', locator: 'css=#area' },
+              { assertion: 'contains', locator: 'xpath=//body', expected: ',' },
+            ],
+          },
+        },
+      };
+      const hoverVerdict = evaluateEffectiveUiCase('mouse', hoverCommaCase, { pageProfile: null, root: tempRoot });
+      assert.equal(hoverVerdict.ok, false);
+      assert.equal(hoverVerdict.error?.code, UNSCOPED_BODY_CONTAINS);
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('Relay Leg 32 P1 (reg 003/004): allows select switch with cross-control isolation assertion on form page', () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'leg32-select-isolation-'));
+    try {
+      const profile = {
+        route_pattern: '/javascriptPage.html',
+        page_title: 'JavaScript Page',
+        forms: [{ submit_selector: 'button[type=submit]', fields: ['#selector', '#selector2'] }],
+        headings: ['JavaScript Page'],
+        button_labels: ['Submit'],
+        interactive_count: 3,
+      };
+      const reg003 = {
+        id: 'TC-UI-003',
+        kind: 'ui',
+        title: '切换下拉框1不应影响下拉框2',
+        expected: '下拉框1变为Bar且下拉框2保持Foo',
+        extensions: {
+          automation: {
+            start_url: 'http://example.test/javascriptPage.html',
+            actions: [
+              { assertion: 'contains', locator: 'css=#selector option:checked', expected: 'Foo' },
+              { action: 'select', locator: 'css=#selector', value: 'Bar' },
+              { assertion: 'contains', locator: 'css=#selector option:checked', expected: 'Bar' },
+              { assertion: 'contains', locator: 'css=#selector2 option:checked', expected: 'Foo' },
+            ],
+          },
+        },
+      };
+      const reg004 = {
+        id: 'TC-UI-004',
+        kind: 'ui',
+        title: '切换下拉框2不应影响下拉框1',
+        expected: '下拉框2变为Bar且下拉框1保持Foo',
+        extensions: {
+          automation: {
+            start_url: 'http://example.test/javascriptPage.html',
+            actions: [
+              { assertion: 'contains', locator: 'css=#selector2 option:checked', expected: 'Foo' },
+              { action: 'select', locator: 'css=#selector2', value: 'Bar' },
+              { assertion: 'contains', locator: 'css=#selector2 option:checked', expected: 'Bar' },
+              { assertion: 'contains', locator: 'css=#selector option:checked', expected: 'Foo' },
+            ],
+          },
+        },
+      };
+      const v3 = evaluateEffectiveUiCase('reg', reg003, { pageProfile: profile, root: tempRoot });
+      const v4 = evaluateEffectiveUiCase('reg', reg004, { pageProfile: profile, root: tempRoot });
+      assert.equal(v3.ok, true, v3.error?.message);
+      assert.equal(v4.ok, true, v4.error?.message);
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('Relay Leg 32 P1 (reg 005): allows click Change the page title! with assert title Changed and visible updatediv', () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'leg32-title-change-'));
+    try {
+      const profile = {
+        route_pattern: '/javascriptPage.html',
+        page_title: 'Testing Javascript',
+        forms: [{ submit_selector: 'button[type=submit]', fields: ['#selector', '#selector2'] }],
+        headings: ['Testing Javascript'],
+        button_labels: ['Change the page title!'],
+        interactive_count: 3,
+      };
+      const reg005 = {
+        id: 'TC-UI-005',
+        kind: 'ui',
+        title: '点击按钮修改页面标题后标题应更新',
+        expected: '页面标题变为Changed且更新区域可见',
+        extensions: {
+          automation: {
+            start_url: 'http://example.test/javascriptPage.html',
+            actions: [
+              { action: 'click', locator: 'text=Change the page title!' },
+              { assertion: 'title', expected: 'Changed' },
+              { assertion: 'visible', locator: 'css=#updatediv' },
+            ],
+          },
+        },
+      };
+      const verdict = evaluateEffectiveUiCase('reg', reg005, { pageProfile: profile, root: tempRoot });
+      assert.equal(verdict.ok, true, verdict.error?.message);
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('Relay Leg 32 P1 (diagnostic ID): prefers design_case_id/plan over unallocated slot caseObj.id in error messages', () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'leg32-diag-id-'));
+    try {
+      const badCase = {
+        id: 'TC-UI-003',
+        design_case_id: 'TC-UI-004',
+        kind: 'ui',
+        title: '悬停后弱断言应报错并显示真实用例ID',
+        expected: '报错信息应包含TC-UI-004而非TC-UI-003',
+        extensions: {
+          automation: {
+            start_url: 'http://example.test/mouse',
+            actions: [
+              { action: 'hover', locator: 'css=#area' },
+              { assertion: 'contains', locator: 'css=body', expected: ',' },
+            ],
+          },
+        },
+      };
+      const verdict = evaluateEffectiveUiCase('mouse', badCase, { pageProfile: null, root: tempRoot });
+      assert.equal(verdict.ok, false);
+      assert.equal(verdict.error?.details?.case_id, 'TC-UI-004');
+      assert.match(String(verdict.error?.message ?? ''), /TC-UI-004/);
+      assert.doesNotMatch(String(verdict.error?.message ?? ''), /TC-UI-003/);
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
 });
 
 

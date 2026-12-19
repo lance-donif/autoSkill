@@ -6,6 +6,7 @@ import { PageError } from '../paging.mts';
 import {
   buildProjectCoverage,
   ensureGapCounts,
+  toStableNodeId,
   type GapCounts,
   type PriorityCounts,
 } from './coverage-routes-matrix.mts';
@@ -66,9 +67,15 @@ interface GapQueryOptions {
   prioritySet: Set<string>;
   categorySet: Set<string>;
   featureSet: Set<string>;
+  nodeIdSet: Set<string>;
+  routeSet: Set<string>;
+  moduleSet: Set<string>;
   hasPriorityFilter: boolean;
   hasCategoryFilter: boolean;
   hasFeatureFilter: boolean;
+  hasNodeIdFilter: boolean;
+  hasRouteFilter: boolean;
+  hasModuleFilter: boolean;
   hasFilter: boolean;
   filterKey: string;
   rawCursor: unknown;
@@ -197,6 +204,40 @@ function parseExplicitLimit(rawLimit: unknown): number | null {
   return Math.min(GAP_MAX_LIMIT, parsed);
 }
 
+function nonEmptyStr(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function normalizeRouteOrKey(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.pathname || '/';
+    } catch {
+      return trimmed;
+    }
+  }
+  return trimmed;
+}
+
+function resolveGapGroupKey(item: JsonRecord): string {
+  const candidates = [
+    item.route,
+    item.page_url,
+    item.page,
+    item.module,
+    item.feature_id,
+    item.feature_name,
+  ];
+  for (const cand of candidates) {
+    const str = normalizeRouteOrKey(nonEmptyStr(cand));
+    if (str) return str;
+  }
+  return '__ungrouped__';
+}
+
 function extractGapQueryOptions(
   request: HttpRequestLike | null | undefined,
   body: unknown,
@@ -215,21 +256,50 @@ function extractGapQueryOptions(
     ...rawFeatureTokens,
     ...rawFeatureTokens.map((f) => String(coverageEngine.canonFeatureKey(f) ?? '')).filter(Boolean),
   ]);
+  const nodeIdSet = new Set(
+    collectFilterValues(request, body, 'node_id', 'node_ids').map((t) => t.trim()).filter(Boolean),
+  );
+  const routeSet = new Set(
+    collectFilterValues(request, body, 'route', 'routes')
+      .map((t) => normalizeRouteOrKey(t))
+      .filter(Boolean),
+  );
+  const moduleSet = new Set(
+    collectFilterValues(request, body, 'module', 'modules').map((t) => t.trim()).filter(Boolean),
+  );
   const hasPriorityFilter =
     prioritySet.size > 0 || hasExplicitEmptyArrayInput(request, body, 'priority', 'priorities');
   const hasCategoryFilter =
     categorySet.size > 0 || hasExplicitEmptyArrayInput(request, body, 'category', 'categories');
   const hasFeatureFilter =
     featureSet.size > 0 || hasExplicitEmptyArrayInput(request, body, 'feature_id', 'feature_ids');
-  const hasFilter = hasPriorityFilter || hasCategoryFilter || hasFeatureFilter;
+  const hasNodeIdFilter =
+    nodeIdSet.size > 0 || hasExplicitEmptyArrayInput(request, body, 'node_id', 'node_ids');
+  const hasRouteFilter =
+    routeSet.size > 0 || hasExplicitEmptyArrayInput(request, body, 'route', 'routes');
+  const hasModuleFilter =
+    moduleSet.size > 0 || hasExplicitEmptyArrayInput(request, body, 'module', 'modules');
+  const hasFilter =
+    hasPriorityFilter
+    || hasCategoryFilter
+    || hasFeatureFilter
+    || hasNodeIdFilter
+    || hasRouteFilter
+    || hasModuleFilter;
   const filterKey = sha256(
     stableJson({
       hasPriorityFilter,
       hasCategoryFilter,
       hasFeatureFilter,
+      hasNodeIdFilter,
+      hasRouteFilter,
+      hasModuleFilter,
       priorities: [...prioritySet].sort(),
       categories: [...categorySet].sort(),
       feature_ids: [...featureSet].sort(),
+      node_ids: [...nodeIdSet].sort(),
+      routes: [...routeSet].sort(),
+      modules: [...moduleSet].sort(),
     }),
   ).slice(0, 12);
 
@@ -264,9 +334,15 @@ function extractGapQueryOptions(
     prioritySet,
     categorySet,
     featureSet,
+    nodeIdSet,
+    routeSet,
+    moduleSet,
     hasPriorityFilter,
     hasCategoryFilter,
     hasFeatureFilter,
+    hasNodeIdFilter,
+    hasRouteFilter,
+    hasModuleFilter,
     hasFilter,
     filterKey,
     rawCursor: hasCursor ? rawCursor : null,
@@ -298,6 +374,14 @@ function matchesGapFilters(item: JsonRecord, opts: GapQueryOptions): boolean {
     if (!opts.featureSet.has(rawFid) && !(canonFid && opts.featureSet.has(canonFid))) {
       return false;
     }
+  }
+  if (opts.hasNodeIdFilter || opts.hasRouteFilter) {
+    const groupKey = resolveGapGroupKey(item);
+    if (opts.hasNodeIdFilter && !opts.nodeIdSet.has(toStableNodeId(groupKey))) return false;
+    if (opts.hasRouteFilter && !opts.routeSet.has(groupKey)) return false;
+  }
+  if (opts.hasModuleFilter && !opts.moduleSet.has(nonEmptyStr(item.module))) {
+    return false;
   }
   return true;
 }

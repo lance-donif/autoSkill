@@ -1192,6 +1192,69 @@ function domWalkContainer(env: DomEnv, state: DomState, container: DomContainerL
   domWalkChildFrames(env, state, container, inheritedInNav, frameDepth);
 }
 
+function domSlimControlForBudget(ctrl: JsonRecord, maxOptions: number): JsonRecord {
+  const out: JsonRecord = {};
+  for (const [k, v] of Object.entries(ctrl)) {
+    if (v === undefined || v === null || v === '') continue;
+    if ((k === 'in_shadow' || k === 'in_global_nav') && v === false) continue;
+    if (k === 'locator' && ctrl.selector) continue;
+    if (k === 'name' && ctrl.label && v === ctrl.label) continue;
+    if (k === 'constraints' && v && typeof v === 'object' && !Array.isArray(v)) {
+      const c: JsonRecord = {};
+      for (const [ck, cv] of Object.entries(v as JsonRecord)) {
+        if ((ck === 'required' || ck === 'disabled' || ck === 'readonly') && cv === false) continue;
+        if (ck === 'options' && Array.isArray(ctrl.options)) continue;
+        c[ck] = cv;
+      }
+      if (Object.keys(c).length > 0) out.constraints = c;
+      continue;
+    }
+    if (k === 'options' && Array.isArray(v) && maxOptions >= 0 && v.length > maxOptions) {
+      out.options = v.slice(0, maxOptions);
+      continue;
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
+function domFitDiscoveryPayload(result: DiscoveryResult, maxChars: number): DiscoveryResult {
+  if (JSON.stringify(result).length <= maxChars) return result;
+  const fitted: DiscoveryResult = {
+    ...result,
+    visible_controls: result.visible_controls.map((c) => domSlimControlForBudget(c, -1)),
+  };
+  if (JSON.stringify(fitted).length <= maxChars) return fitted;
+  if (fitted.hover_containers && fitted.hover_containers.length > 0) {
+    fitted.hover_containers = fitted.hover_containers.slice(0, 1);
+    if (JSON.stringify(fitted).length <= maxChars) return fitted;
+  }
+  fitted.hover_candidates = [];
+  if (JSON.stringify(fitted).length <= maxChars) return fitted;
+  fitted.tabs_and_menus = [];
+  if (JSON.stringify(fitted).length <= maxChars) return fitted;
+  fitted.visible_controls = result.visible_controls.map((c) => domSlimControlForBudget(c, 6));
+  if (JSON.stringify(fitted).length <= maxChars) return fitted;
+  const inFrame = fitted.visible_controls.filter((c) => c.in_frame === true || (Array.isArray(c.frame_path) && c.frame_path.length > 0));
+  const topLevel = fitted.visible_controls.filter((c) => !(c.in_frame === true || (Array.isArray(c.frame_path) && c.frame_path.length > 0)));
+  const prioritized = [...inFrame, ...topLevel];
+  let lo = 0;
+  let hi = prioritized.length;
+  let best = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    fitted.visible_controls = prioritized.slice(0, mid);
+    if (JSON.stringify(fitted).length <= maxChars) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  fitted.visible_controls = prioritized.slice(0, best);
+  return fitted;
+}
+
 function domRunDiscovery(root: DomContainerLike | null | undefined): DiscoveryResult {
   const globalDoc = (globalThis as unknown as { document?: DomDocLike }).document;
   const effectiveRoot = root || globalDoc || null;
@@ -1237,7 +1300,7 @@ function domRunDiscovery(root: DomContainerLike | null | undefined): DiscoveryRe
 
   domWalkContainer(env, state, effectiveRoot, false, false);
 
-  return {
+  return domFitDiscoveryPayload({
     url: doc.URL,
     title: domNormText(doc.title || ''),
     active_tab: domDetectActiveTab(env),
@@ -1251,7 +1314,7 @@ function domRunDiscovery(root: DomContainerLike | null | undefined): DiscoveryRe
     iframes: state.iframes,
     shadow_roots: state.shadowRoots,
     global_nav_count: state.globalNavCount,
-  };
+  }, 15_000);
 }
 
 function domCanEvaluateCustomCandidate(env: DomEnv, ctx: CustomCtx, el: DomElLike): boolean {
@@ -1323,6 +1386,8 @@ const SERIALIZED_DISCOVERY_HELPERS = [
   domCollectHoverContainers,
   domWalkChildFrames,
   domWalkContainer,
+  domSlimControlForBudget,
+  domFitDiscoveryPayload,
   domRunDiscovery,
 ].map((fn) => fn.toString()).join('\n');
 

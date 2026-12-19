@@ -738,3 +738,101 @@ test('design.review shows the blocking validation error even when the coverage g
   assert.deepEqual(summary.validation.issues, [issue]);
   assert.match(summary.next_action, /重审/);
 });
+
+test('autoskill_read(resource=run) compacts 30-case run response through real renderWithGate path', async () => {
+  const passedResults = Array.from({ length: 27 }, (_, i) => ({
+    case_id: `TC-UI-${String(i + 1).padStart(3, '0')}`,
+    title: `Happy path workflow test ${i + 1} verifying full persistence state`,
+    status: 'passed',
+    outcome: 'pass',
+    duration_ms: 1100 + i * 50,
+    steps: [{ action: 'click', target: '#submit', ok: true }],
+    detail: 'verbose execution trace '.repeat(12),
+  }));
+  const failedResults = Array.from({ length: 3 }, (_, i) => ({
+    case_id: `TC-UI-${String(28 + i).padStart(3, '0')}`,
+    title: `Negative boundary test ${i + 1}`,
+    status: 'failed',
+    outcome: 'fail',
+    duration_ms: 2400 + i * 100,
+    reason: `Expected validation banner after invalid input ${i + 1} ` + 'trace '.repeat(20),
+    failed_step: 4,
+    route: `/app/orders/edit-${i + 1}`,
+    screenshot: `runs/run-30/fail-${i + 1}.png`,
+    steps: Array.from({ length: 4 }, (_, s) => ({ step: s + 1, raw: 'z'.repeat(100) })),
+    stdout: 'step output\n'.repeat(20),
+    stderr: 'timeout\n'.repeat(10),
+  }));
+  const runData = {
+    run_id: 'run-30-cases',
+    id: 'run-30-cases',
+    status: 'failed',
+    total: 30,
+    passed: 27,
+    failed: 3,
+    published_ids: ['TC-UI-001', 'TC-UI-002'],
+    case_ids: Array.from({ length: 30 }, (_, i) => `TC-UI-${String(i + 1).padStart(3, '0')}`),
+    results: [...passedResults, ...failedResults],
+    test_report: {
+      id: 'rep-30',
+      status: 'failed',
+      passed: 27,
+      failed: 3,
+      total: 30,
+      summary: '3 negative boundary cases failed',
+      html: '<html>' + '<p>row</p>'.repeat(120) + '</html>',
+      details: Array.from({ length: 30 }, (_, i) => ({ id: i + 1, note: 'detail '.repeat(15) })),
+    },
+  };
+  const rawBytes = Buffer.byteLength(JSON.stringify(runData), 'utf8');
+  const args = { resource: 'run', query: { run_id: 'run-30-cases' } };
+  const tool = getTool(
+    makeToolService({
+      read: async () => ({
+        version: 1,
+        request_state: 'completed',
+        operation: 'read',
+        identity: { project_id: 'p1', run_id: 'run-30-cases' },
+        data: runData,
+      }),
+    }),
+    {},
+    'autoskill_read',
+  );
+  const agent = { session: { id: 'run-read-compact' } };
+  const value = await tool.execute(args, { agent });
+  const rendered = renderFirstText(tool, args, value);
+  const renderedBytes = Buffer.byteLength(rendered, 'utf8');
+  const parsed = JSON.parse(rendered) as {
+    data: {
+      run_id: string;
+      status: string;
+      compact: boolean;
+      passed_total: number;
+      passed_truncated: boolean;
+      passed_cases: unknown[];
+      failed_or_blocked_count: number;
+      failed_or_blocked: Array<{ case_id: string; reason: string; failed_step: number; steps?: unknown }>;
+      test_report: { id: string; summary: string; html?: unknown; details?: unknown };
+      published_ids: string[];
+    };
+  };
+
+  assert.ok(renderedBytes < 2600, `Expected compact run read <2600 B, got ${renderedBytes} B (raw ${rawBytes} B)`);
+  assert.ok(renderedBytes < rawBytes * 0.15, `Expected >85% reduction from ${rawBytes} B, got ${renderedBytes} B`);
+  assert.equal(parsed.data.run_id, 'run-30-cases');
+  assert.equal(parsed.data.status, 'failed');
+  assert.equal(parsed.data.compact, true);
+  assert.equal(parsed.data.passed_total, 27);
+  assert.equal(parsed.data.passed_truncated, true);
+  assert.equal(parsed.data.passed_cases.length, 20);
+  assert.equal(typeof parsed.data.passed_cases[0], 'string');
+  assert.equal(parsed.data.failed_or_blocked_count, 3);
+  assert.equal(parsed.data.failed_or_blocked.length, 3);
+  assert.equal(parsed.data.failed_or_blocked[0]?.failed_step, 4);
+  assert.equal(parsed.data.failed_or_blocked[0]?.steps, undefined);
+  assert.equal(parsed.data.test_report.id, 'rep-30');
+  assert.equal(parsed.data.test_report.html, undefined);
+  assert.equal(parsed.data.test_report.details, undefined);
+  assert.deepEqual(parsed.data.published_ids, ['TC-UI-001', 'TC-UI-002']);
+});

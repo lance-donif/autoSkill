@@ -175,11 +175,17 @@ export function compactDiscoverPayload(raw: JsonRecord): JsonRecord {
   if (raw.summary !== undefined) out.summary = raw.summary;
   const rawVisible = Array.isArray(raw.visible_controls) ? raw.visible_controls : null;
   const rawIframes = Array.isArray(raw.iframes) ? raw.iframes : null;
+  const rawSummary = isRecord(raw.summary) ? raw.summary : null;
   const readCount = (val: unknown): number | null => (
     typeof val === 'number' && Number.isFinite(val) && val >= 0 ? Math.floor(val) : null
   );
-  const visibleCount = readCount(raw.visible_count) ?? (rawVisible ? rawVisible.length : null);
-  const iframeCount = readCount(raw.iframe_count) ?? readCount(raw.frame_count) ?? (rawIframes ? rawIframes.length : null);
+  const visibleCount = readCount(raw.visible_count)
+    ?? readCount(rawSummary?.visible_count)
+    ?? (rawVisible ? rawVisible.length : null);
+  const iframeCount = readCount(raw.iframe_count)
+    ?? readCount(raw.frame_count)
+    ?? readCount(rawSummary?.iframe_count)
+    ?? (rawIframes ? rawIframes.length : null);
   const derivedInFrameCount = rawVisible
     ? rawVisible.filter((item) => {
         if (!isRecord(item)) return false;
@@ -194,9 +200,9 @@ export function compactDiscoverPayload(raw: JsonRecord): JsonRecord {
   if (inFrameCount !== null) out.in_frame_count = inFrameCount;
   const frameCount = readCount(raw.frame_count);
   if (frameCount !== null) out.frame_count = frameCount;
-  const shadowRoots = readCount(raw.shadow_roots);
+  const shadowRoots = readCount(raw.shadow_roots) ?? readCount(rawSummary?.shadow_roots);
   if (shadowRoots !== null) out.shadow_roots = shadowRoots;
-  const globalNavCount = readCount(raw.global_nav_count);
+  const globalNavCount = readCount(raw.global_nav_count) ?? readCount(rawSummary?.global_nav_count);
   if (globalNavCount !== null) out.global_nav_count = globalNavCount;
   for (const [key, cap] of Object.entries(DISCOVER_COMPACT_ARRAY_CAPS)) {
     const arr = raw[key];
