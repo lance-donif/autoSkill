@@ -65,7 +65,7 @@ describe('Repository conventions & Tear layered architecture', () => {
     const currentSync = syncGithubCi(REPO_ROOT, { write: false });
     assert.equal(currentSync.inSync, true, `${WORKFLOW_REL_PATH} must stay synced with code and Tear suites`);
     const workflow = readFileSync(join(REPO_ROOT, WORKFLOW_REL_PATH), 'utf8');
-    assert.ok(workflow.includes('node scripts/run-tests.mjs --fast --layer ${{ matrix.layer }}'));
+    assert.ok(workflow.includes('node scripts/run-tests.mts --fast --layer ${{ matrix.layer }}'));
     assert.ok(!workflow.includes('release_smoke'));
     assert.ok(!workflow.includes('oxlint'));
 

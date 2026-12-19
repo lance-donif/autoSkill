@@ -580,6 +580,8 @@ function buildAiChatSuite(sys: MockSystem) {
   return [loginCase, streamCase];
 }
 
+let coldReplayEnvQueue: Promise<void> = Promise.resolve();
+
 async function executeColdReplayRun(
   root: string,
   projectId: string,
@@ -587,6 +589,10 @@ async function executeColdReplayRun(
   mode = 'mixed',
   forceLogin = false,
 ): Promise<{ runId: string; rows: SqlRow[] }> {
+  const previous = coldReplayEnvQueue;
+  const { promise: done, resolve: release } = Promise.withResolvers<void>();
+  coldReplayEnvQueue = previous.then(() => done);
+  await previous;
   const prevSheet = process.env.AUTOSKILL_CASE_SKILL;
   process.env.AUTOSKILL_CASE_SKILL = join(root, 'case-sheet');
   try {
@@ -610,6 +616,7 @@ async function executeColdReplayRun(
   } finally {
     if (prevSheet === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_CASE_SKILL');
     else process.env.AUTOSKILL_CASE_SKILL = prevSheet;
+    release();
   }
 }
 
@@ -851,16 +858,16 @@ describe('Layer 1 Unit & Live Playwright R1-R12 — Model-Free Full-Chain Lifecy
       paths.withWorkspace(aiRoot, () => projects.setAuth(AI_PROJ, { ui_case: 'TC-UI-301' }, aiRoot));
       assert.equal(frozenEcom.phase, 'READY');
 
-      // R4-R6 + API agent profiles (A01/A07/A10/A08): run concurrently
-      const [r6Ecom, r6Complex, r6Ai] = await Promise.all([
-        executeColdReplayRun(ecomRoot, ECOM_PROJ, ecomCases.map((c) => c.id), 'mixed'),
-        executeColdReplayRun(complexRoot, COMPLEX_PROJ, complexCases.map((c) => c.id), 'ui'),
-        executeColdReplayRun(aiRoot, AI_PROJ, aiCases.map((c) => c.id), 'ui'),
-        (async () => {
-          await Promise.all(['A01', 'A07', 'A10'].map((profileId, idx) => runSimpleApiProfile(profileId, idx)));
-          await runA08Profile();
-        })(),
-      ]);
+      // R4-R6: serialize cold replay runs so global AUTOSKILL_CASE_SKILL never leaks across projects
+      const r6Ecom = await executeColdReplayRun(ecomRoot, ECOM_PROJ, ecomCases.map((c) => c.id), 'mixed');
+      const r6Complex = await executeColdReplayRun(complexRoot, COMPLEX_PROJ, complexCases.map((c) => c.id), 'ui');
+      const r6Ai = await executeColdReplayRun(aiRoot, AI_PROJ, aiCases.map((c) => c.id), 'ui');
+
+      // API agent profiles (A01/A07/A10 serialized, then A08) share managedSim/managedRoot and run without AUTOSKILL_CASE_SKILL mutated
+      for (const [idx, profileId] of (['A01', 'A07', 'A10'] as const).entries()) {
+        await runSimpleApiProfile(profileId, idx);
+      }
+      await runA08Profile();
 
       assert.equal(r6Ecom.rows.length, 6);
       assert.equal(r6Ecom.rows.every((r) => r.status === 'Pass'), true, JSON.stringify(r6Ecom.rows));

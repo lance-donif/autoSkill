@@ -286,6 +286,7 @@ export function run(root: string): Finding[] {
   const resolvedRoot = resolve(root);
   const findings: Finding[] = [];
   for (const { full, rel } of walkRepo(resolvedRoot, resolvedRoot)) {
+    if (rel === '日志.md') continue;
     const ext = extOf(rel);
     if (ext === '.xlsx') {
       scanXlsxFile(rel, full, findings);

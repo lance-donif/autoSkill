@@ -110,12 +110,12 @@ describe('Playwright recording CLI', { concurrency: true }, () => {
     }));
     await cli('plan', 'write', 'offline', '--file', file);
 
-    // Single open unbound recording session validates both missing `check` rejection and post-hoc `--plan` rejection.
+    // Single open unbound recording session validates both unbound stop rejection and post-hoc `--plan` rejection.
     const resumed = await cli('record', 'start', 'offline');
     assert.equal(resumed.url, url + '/home');
     const close = () => cli('record', 'stop', '--title', '查看首页');
     await cli('browser', 'reload');
-    await assert.rejects(close(), (e: unknown) => /check/.test(errText(e)));
+    await assert.rejects(close(), (e: unknown) => /POST_HOC_CASE_SELECTION_FORBIDDEN/.test(errText(e)));
     await cli('check', 'contains', 'body', '123');
     await assert.rejects(
       cli('record', 'stop', '--title', title, '--plan', 'TC-001', '--wait'),

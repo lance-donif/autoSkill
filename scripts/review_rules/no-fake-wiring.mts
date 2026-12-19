@@ -1,5 +1,5 @@
 // Detect orphan production modules (zero production in-degree) and unimplemented IR actions/assertions.
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { walkFiles as walkDirFiles } from '../lib/fs-utils.mts';
 
@@ -266,6 +266,17 @@ function readCleanOptional(root: string, rel: string): string | null {
   return stripComments(readFileSync(full, 'utf8'));
 }
 
+function readWithSiblings(root: string, rel: string, siblingPrefix: string, mainClean: string | null): string | null {
+  if (mainClean === null) return null;
+  const dir = dirname(join(root, rel));
+  if (!existsSync(dir)) return mainClean;
+  const siblings = readdirSync(dir)
+    .filter((name) => name.startsWith(siblingPrefix) && name.endsWith('.mts'))
+    .sort()
+    .map((name) => stripComments(readFileSync(join(dir, name), 'utf8')));
+  return [mainClean, ...siblings].join('\n');
+}
+
 function findHandlerLine(cleanSource: string | null, pattern: RegExp): number {
   if (!cleanSource) return 1;
   const match = pattern.exec(cleanSource);
@@ -368,14 +379,15 @@ function checkIrStepClosure(root: string): Finding[] {
   const assertions = extractExportedObjectKeys(irSource, 'ASSERTIONS');
   if (!actions.length && !assertions.length) return [];
 
-  const uiClean = readCleanOptional(root, UI_REL);
+  const uiMainClean = readCleanOptional(root, UI_REL);
+  const uiClean = readWithSiblings(root, UI_REL, 'ui-', uiMainClean);
   const cgClean = readCleanOptional(root, CODEGEN_REL);
   const pwDriverClean = readCleanOptional(root, PW_DRIVER_REL);
   const seExportClean = readCleanOptional(root, SE_EXPORT_REL);
 
-  const uiAssertLine = findHandlerLine(uiClean, /\bfunction\s+evaluate\b/);
+  const uiAssertLine = findHandlerLine(uiMainClean, /\bfunction\s+evaluate\b/);
   const cgAssertLine = findHandlerLine(cgClean, /\bfunction\s+evaluateAssertion\b/);
-  const uiActionLine = findHandlerLine(uiClean, /\bfunction\s+perform\b/);
+  const uiActionLine = findHandlerLine(uiMainClean, /\bfunction\s+perform\b/);
   const cgActionLine = findHandlerLine(cgClean, /\bfunction\s+performAction\b/);
 
   return [

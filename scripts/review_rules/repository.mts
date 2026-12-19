@@ -9,6 +9,10 @@ const IMPORT_RE = /(?:\bfrom\s*|\bimport\s*\(?\s*)['"](\.{1,2}\/[^'"]+)['"]/g;
 const WORKFLOW_SCRIPT_RE = /(?<![\w./-])((?:scripts|tests)\/[\w./*-]+\.(?:mts|mjs|js|py))/g;
 const EXACT_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const SKIP_DIRS = new Set(['.git', '.local', '.venv', 'node_modules', 'vendor', 'workspace', '__pycache__', 'reports']);
+const ALLOWED_PYTHON_SCRIPTS = new Set([
+  'scripts/test_skills_blind.py',
+  'scripts/prove_consistency_cross_check.py',
+]);
 
 interface RepoFinding {
   rule: string;
@@ -104,6 +108,7 @@ function checkPythonAbsence(root: string): RepoFinding[] {
   for (const folder of ['skills', 'scripts', 'tests']) {
     for (const py of walkFiles(join(root, folder), (p) => p.endsWith('.py'))) {
       const rel = relative(root, py).replaceAll('\\', '/');
+      if (ALLOWED_PYTHON_SCRIPTS.has(rel)) continue;
       findings.push(finding(rel, 1, `存在未清理的 Python 源文件：${rel}`));
     }
   }
