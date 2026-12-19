@@ -138,6 +138,7 @@ export const LIFECYCLE_CHECKPOINT_FIELDS: readonly string[] = Object.freeze([
   'binding_id',
   'agent_id',
   'goal',
+  'coverage_mode',
   ...LIFECYCLE_FIELDS,
   'remaining_gaps_counts',
   'pending_unknown_writes',
@@ -174,6 +175,7 @@ const CORE_PROJECTION_KEYS = Object.freeze([
   'binding_id',
   'agent_id',
   'goal',
+  'coverage_mode',
   'phase',
   'design_version',
   'design_hash',
@@ -671,6 +673,18 @@ function extractSiteQuirks(source: unknown, priorQuirks: unknown = null): string
   return capSiteQuirks(priorQuirks);
 }
 
+function extractCoverageMode(source: unknown, priorMode: unknown = null): 'targeted' | 'full_coverage' | null {
+  let detected: 'targeted' | 'full_coverage' | null = null;
+  for (const obj of candidateObjects(source)) {
+    const raw = obj.coverage_mode;
+    if (raw === 'full_coverage') return 'full_coverage';
+    if (raw === 'targeted' && detected === null) detected = 'targeted';
+  }
+  if (priorMode === 'full_coverage') return 'full_coverage';
+  if (detected) return detected;
+  return priorMode === 'targeted' ? 'targeted' : null;
+}
+
 function applyIdentityFields(
   merged: UnknownRecord,
   prior: UnknownRecord | null,
@@ -694,6 +708,10 @@ function applyIdentityFields(
   const goal = extractGoal(source, priorGoal);
   if (goal) merged.goal = goal;
   else Reflect.deleteProperty(merged, 'goal');
+
+  const coverageMode = extractCoverageMode(source, prior?.coverage_mode ?? null);
+  if (coverageMode) merged.coverage_mode = coverageMode;
+  else Reflect.deleteProperty(merged, 'coverage_mode');
 
   const siteQuirks = extractSiteQuirks(source, prior?.site_quirks ?? null);
   if (siteQuirks) merged.site_quirks = siteQuirks;
