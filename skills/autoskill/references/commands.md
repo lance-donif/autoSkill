@@ -31,18 +31,19 @@ autoskill --session qa1 record stop --title 搜索订单 --wait
 
 ## 回放与运维
 
+- 钻取(默认`compact=true`,禁`full=true`):L0`coverage.status`→`tree[]`(node_id/route/total/passed/failed/gap_count)；L1带`node_id|route|feature_id`查`coverage.gaps`；L2`inventory.next`→`ep_bva_card`；L3`read(run)`仅`failed_or_blocked`。
 - `run <项目> --case <ID> [--environment <env> --account <acc> --inputs <JSON>] --headless --async`，`run-status <ID> --brief --wait`。
-- `failure-context <项目> --run <run_id> --execution-attempt <execution_attempt_id> --case <case_id>` 见[取证](diagnosis-knowledge.md)。
-- `plan coverage <项目>`（均值24KB，优先 `coverage.gaps`） → `plan show <项目> --strict` → `report <项目> --full`（`--allow-partial`），`task-report <报告ID> --deliver-to <目录>`（`--retry`）。
-- 凭据与定时：`secret set`/`secret list`/`secret delete` · `schedule list`/`schedule show`/`schedule create`/`schedule update`/`schedule run`/`schedule pause`/`schedule resume`/`schedule delete`。
-- 导出与同步：`export postman`/`export scripts` · `pack` · `import` · `sync scan`/`sync status`/`sync export`/`sync import`。
-- 数据与系统：`data status`/`data import`/`data export` · `delete case`/`delete run` · `verify` · `logs` · `settings --browser` · `demo`。
+- `failure-context <项目> --run <run_id> --execution-attempt <execution_attempt_id> --case <case_id>`[取证](diagnosis-knowledge.md)。
+- `plan coverage <项目>`→`plan show <项目> --strict`→`report <项目> --full`(`--allow-partial`)，`task-report <ID> --deliver-to <目录>`(`--retry`)。
+- `secret set|list|delete`·`schedule list|show|create|update|run|pause|resume|delete`。
+- `export postman|scripts`·`pack`·`import`·`sync scan|status|export|import`。
+- `data status|import|export`·`delete case|run`·`verify`·`logs`·`settings --browser`·`demo`。
 
 ## 在受限沙箱里
 
-`autoskill doctor --launch` 诊断；宿主跑 `autoskill dashboard`，沿用绑定或 `AUTOSKILL_BRIDGE=on`。
+`autoskill doctor --launch`；宿主 `autoskill dashboard`，沿用绑定或 `AUTOSKILL_BRIDGE=on`。
 
 ## CMD 与 PowerShell（退出码 0/1/2/3）
 
-- 退出码：`0` 过，`1` 未过，`2` 参数/阻塞/超时，`3` 缺运行时。`--runtime-context`、`--host-session`、`--session`。
-- PowerShell 禁 `<<'EOF'`（改 `@'...'@ |`），`'@e5'` 与 `$` 单引号；PS 5.1 设 `$OutputEncoding=[Text.UTF8Encoding]::new($false)`，看 `$LASTEXITCODE`。
+- 退出码：`0`过 `1`未过 `2`参数/阻塞/超时 `3`缺运行时。`--runtime-context`/`--host-session`/`--session`。
+- PowerShell 禁 `<<'EOF'`（改 `@'...'@ |`），`'@e5'`/`$` 单引号；PS 5.1 设 `$OutputEncoding=[Text.UTF8Encoding]::new($false)`，查 `$LASTEXITCODE`。

@@ -136,6 +136,9 @@ function toControlCardInputs(rawControls: unknown): ControlCardInput[] {
       options: readOptionalOptions(constraints.options ?? rec.options),
       frame_path: readOptionalString(rec.frame_path ?? rec.frame_selector),
       shadow_path: readOptionalString(rec.shadow_path),
+      page_url: readOptionalString(rec.page_url ?? rec.url ?? rec.route ?? rec.route_pattern ?? rec.page),
+      url: readOptionalString(rec.url),
+      route: readOptionalString(rec.route ?? rec.route_pattern ?? rec.page),
     });
   }
   return result;
@@ -252,16 +255,37 @@ export function register(app: CoverageRouteApp): void {
         ? (rawPages[0] as Record<string, unknown>)
         : {};
       const fallbackPageUrl = readOptionalString(
-        firstControl.url ?? firstControl.route ?? firstPage.url ?? firstPage.route,
+        firstControl.page_url
+        ?? firstControl.url
+        ?? firstControl.route
+        ?? firstControl.route_pattern
+        ?? firstControl.page
+        ?? firstPage.page_url
+        ?? firstPage.url
+        ?? firstPage.route
+        ?? firstPage.route_pattern
+        ?? firstPage.page,
       ) ?? '';
       const cardControls = toControlCardInputs(inventory.controls);
       if (!agentKey) {
         const next = inventoryMod.nextPendingFeature(projectId);
         const nextRec = asRecord(next);
         const pageUrl = readOptionalString(
-          nextRec.url ?? nextRec.route ?? openFeatures[0]?.url ?? openFeatures[0]?.route,
+          nextRec.page_url
+          ?? nextRec.url
+          ?? nextRec.route
+          ?? nextRec.route_pattern
+          ?? nextRec.page
+          ?? openFeatures[0]?.page_url
+          ?? openFeatures[0]?.url
+          ?? openFeatures[0]?.route
+          ?? openFeatures[0]?.route_pattern
+          ?? openFeatures[0]?.page,
         ) ?? fallbackPageUrl;
-        const epBvaCard = buildEpBvaBatchCard(pageUrl, cardControls, previousHashes, { maxControlsPerCard: 5 });
+        const epBvaCard = buildEpBvaBatchCard(pageUrl, cardControls, previousHashes, {
+          maxControlsPerCard: 5,
+          fallbackPageUrl,
+        });
         const rawBatch = openFeatures.slice(0, batchLimit);
         const compactActive = useCompact && epBvaCard !== null;
         return {
@@ -279,9 +303,21 @@ export function register(app: CoverageRouteApp): void {
       });
       const nextRec = asRecord(allocated.next_feature);
       const pageUrl = readOptionalString(
-        nextRec.url ?? nextRec.route ?? allocated.next_batch[0]?.url ?? allocated.next_batch[0]?.route,
+        nextRec.page_url
+        ?? nextRec.url
+        ?? nextRec.route
+        ?? nextRec.route_pattern
+        ?? nextRec.page
+        ?? allocated.next_batch[0]?.page_url
+        ?? allocated.next_batch[0]?.url
+        ?? allocated.next_batch[0]?.route
+        ?? allocated.next_batch[0]?.route_pattern
+        ?? allocated.next_batch[0]?.page,
       ) ?? fallbackPageUrl;
-      const epBvaCard = buildEpBvaBatchCard(pageUrl, cardControls, previousHashes, { maxControlsPerCard: 5 });
+      const epBvaCard = buildEpBvaBatchCard(pageUrl, cardControls, previousHashes, {
+        maxControlsPerCard: 5,
+        fallbackPageUrl,
+      });
       const compactActive = useCompact && epBvaCard !== null;
       return {
         project_id: projectId,
@@ -360,6 +396,8 @@ export function register(app: CoverageRouteApp): void {
     },
     ({ request, summary_only: summaryOnly, compact_gaps: compactGaps, brief, compact, full }) => {
       const dshCompact = isDshRequest(request);
+      const readParam = (key: string): string =>
+        String(request?.query_params?.get?.(key, '') || '').trim();
       return buildProjectCoverage(requireProjectId(request.path_params), {
         session: sessionFrom(request),
         hostSessionId: hostSessionFrom(request),
@@ -369,6 +407,10 @@ export function register(app: CoverageRouteApp): void {
         brief: Boolean(brief),
         compact: Boolean(compact),
         full: Boolean(full),
+        nodeId: readParam('node_id'),
+        route: readParam('route'),
+        module: readParam('module'),
+        featureId: readParam('feature_id'),
       });
     },
   );

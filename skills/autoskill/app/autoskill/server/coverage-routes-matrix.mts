@@ -1,4 +1,5 @@
 // Coverage matrix computation, obligation supplementation, and DSH matrix payload slimming.
+import { createHash } from 'node:crypto';
 import * as coverageEngine from '../coverage/index.mts';
 import {
   summarizeCoverageMatrixCompact,
@@ -25,6 +26,9 @@ import * as metricsCache from './metrics-cache.mts';
 const MATRIX_COMPACT_GAP_PREVIEW = 50;
 const DSH_MATRIX_PREVIEW_ROWS = 200;
 const COMPACT_TOP_CAP = 10;
+const TREE_MAX_NODES = 30;
+const L1_ROW_CAP = 50;
+const L1_GAP_CAP = 30;
 
 const OBLIGATION_SLOT_SLUGS: Readonly<Record<string, string>> = Object.freeze({
   正常: 'VALID_NORMAL',
@@ -447,7 +451,234 @@ function canSummarizeMatrix(cov: ProjectCoverageFull): boolean {
     && isJsonRecord(cov.metrics);
 }
 
-export function projectCoverageStatusCompact(cov: ProjectCoverageFull): JsonRecord {
+export interface CoverageTreeNode {
+  node_id: string;
+  route: string;
+  total: number;
+  passed: number;
+  failed: number;
+  gap_count: number;
+}
+
+export interface TreeNodeFilter {
+  nodeId?: string;
+  route?: string;
+  module?: string;
+  featureId?: string;
+}
+
+interface CoverageTreeIndexResult {
+  allNodes: CoverageTreeNode[];
+  tree: CoverageTreeNode[];
+  tree_total: number;
+  tree_truncated: boolean;
+}
+
+function nonEmptyStr(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function normalizeRouteOrKey(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.pathname || '/';
+    } catch {
+      return trimmed;
+    }
+  }
+  return trimmed;
+}
+
+function resolveGroupKey(item: JsonRecord): string {
+  const candidates = [
+    item.route,
+    item.page_url,
+    item.page,
+    item.module,
+    item.feature_id,
+    item.feature_name,
+  ];
+  for (const cand of candidates) {
+    const str = normalizeRouteOrKey(nonEmptyStr(cand));
+    if (str) return str;
+  }
+  return '__ungrouped__';
+}
+
+export function toStableNodeId(routeKey: string): string {
+  const digest = createHash('sha256').update(routeKey).digest('hex').slice(0, 8);
+  return `n_${digest}`;
+}
+
+export function buildCoverageTreeIndex(
+  cov: ProjectCoverageFull,
+  { maxNodes = TREE_MAX_NODES }: { maxNodes?: number } = {},
+): CoverageTreeIndexResult {
+  const buckets = new Map<string, CoverageTreeNode>();
+  const ensureBucket = (routeKey: string): CoverageTreeNode => {
+    let node = buckets.get(routeKey);
+    if (!node) {
+      node = {
+        node_id: toStableNodeId(routeKey),
+        route: routeKey,
+        total: 0,
+        passed: 0,
+        failed: 0,
+        gap_count: 0,
+      };
+      buckets.set(routeKey, node);
+    }
+    return node;
+  };
+
+  const matrixRows = asRecordArray(cov.matrix);
+  for (const row of matrixRows) {
+    const key = resolveGroupKey(row);
+    const node = ensureBucket(key);
+    node.total += 1;
+    const status = nonEmptyStr(row.status).toLowerCase();
+    if (status === 'covered_pass' || row.passed === true) {
+      node.passed += 1;
+    } else if (status === 'covered_fail' || row.failed === true) {
+      node.failed += 1;
+    }
+  }
+
+  const gapCounts = ensureGapCounts(asRecord(cov.gaps));
+  for (const gap of gapCounts.items) {
+    const key = resolveGroupKey(gap);
+    const node = ensureBucket(key);
+    node.gap_count += 1;
+  }
+
+  const allNodes = [...buckets.values()].sort((a, b) => {
+    if (b.gap_count !== a.gap_count) return b.gap_count - a.gap_count;
+    if (b.failed !== a.failed) return b.failed - a.failed;
+    if (b.total !== a.total) return b.total - a.total;
+    return a.route.localeCompare(b.route);
+  });
+
+  const cap = Number.isInteger(maxNodes) && maxNodes > 0 ? maxNodes : TREE_MAX_NODES;
+  return {
+    allNodes,
+    tree: allNodes.slice(0, cap),
+    tree_total: allNodes.length,
+    tree_truncated: allNodes.length > cap,
+  };
+}
+
+function hasActiveNodeFilter(filter: TreeNodeFilter | undefined): boolean {
+  if (!filter) return false;
+  return Boolean(
+    nonEmptyStr(filter.nodeId)
+    || nonEmptyStr(filter.route)
+    || nonEmptyStr(filter.module)
+    || nonEmptyStr(filter.featureId),
+  );
+}
+
+function matchesTreeFilter(item: JsonRecord, filter: TreeNodeFilter): boolean {
+  const fNodeId = nonEmptyStr(filter.nodeId);
+  const fRoute = normalizeRouteOrKey(nonEmptyStr(filter.route));
+  const fModule = nonEmptyStr(filter.module);
+  const fFeatureId = nonEmptyStr(filter.featureId);
+  const groupKey = resolveGroupKey(item);
+  if (fNodeId && toStableNodeId(groupKey) !== fNodeId) return false;
+  if (fRoute && groupKey !== fRoute) return false;
+  if (fModule && nonEmptyStr(item.module) !== fModule) return false;
+  if (fFeatureId && nonEmptyStr(item.feature_id) !== fFeatureId) return false;
+  return true;
+}
+
+function compactTreeRow(row: JsonRecord): JsonRecord {
+  const out: JsonRecord = {};
+  const keep = [
+    'scenario_id',
+    'feature_id',
+    'feature_name',
+    'scenario_name',
+    'scenario_type',
+    'route',
+    'module',
+    'status',
+    'priority',
+    'out_of_scope',
+    'case_id',
+  ] as const;
+  for (const key of keep) {
+    if (row[key] !== undefined && row[key] !== null && row[key] !== '') {
+      out[key] = row[key];
+    }
+  }
+  return out;
+}
+
+export function projectCoverageTreeNodeDetail(
+  cov: ProjectCoverageFull,
+  filter: TreeNodeFilter,
+): JsonRecord {
+  const { allNodes } = buildCoverageTreeIndex(cov, { maxNodes: Number.MAX_SAFE_INTEGER });
+  const matrixRows = asRecordArray(cov.matrix);
+  const gapCounts = ensureGapCounts(asRecord(cov.gaps));
+  const filteredRows = matrixRows.filter((row) => matchesTreeFilter(row, filter));
+  const filteredGaps = gapCounts.items.filter((gap) => matchesTreeFilter(gap, filter));
+  const matchedKeys = new Set<string>([
+    ...filteredRows.map(resolveGroupKey),
+    ...filteredGaps.map(resolveGroupKey),
+  ]);
+  const fNodeId = nonEmptyStr(filter.nodeId);
+  const fRoute = normalizeRouteOrKey(nonEmptyStr(filter.route));
+  const matchedNodes = allNodes.filter((node) => {
+    if (fNodeId && node.node_id === fNodeId) return true;
+    if (fRoute && node.route === fRoute) return true;
+    return matchedKeys.has(node.route);
+  });
+  const compactSummary = canSummarizeMatrix(cov)
+    ? summarizeCoverageMatrixCompact(cov as unknown as ExtendedBuildCoverageMatrixResult)
+    : null;
+  return {
+    project_id: cov.project_id,
+    task_id: cov.task_id,
+    lifecycle_phase: cov.lifecycle_phase,
+    design_version: cov.design_version,
+    design_hash: cov.design_hash,
+    compact: true,
+    level: 'L1',
+    filter: {
+      ...(fNodeId ? { node_id: fNodeId } : {}),
+      ...(fRoute ? { route: fRoute } : {}),
+      ...(nonEmptyStr(filter.module) ? { module: nonEmptyStr(filter.module) } : {}),
+      ...(nonEmptyStr(filter.featureId) ? { feature_id: nonEmptyStr(filter.featureId) } : {}),
+    },
+    matched_nodes: matchedNodes.length,
+    node: matchedNodes.length === 1 ? matchedNodes[0] : null,
+    nodes: matchedNodes,
+    pass_rate: compactSummary
+      ? compactSummary.pass_rate
+      : (isJsonRecord(cov.pass_rate) ? (cov.pass_rate.rate ?? null) : null),
+    metrics: compactSummary ? compactSummary.metrics : cov.metrics,
+    rows_total: filteredRows.length,
+    rows_truncated: filteredRows.length > L1_ROW_CAP,
+    rows: filteredRows.slice(0, L1_ROW_CAP).map(compactTreeRow),
+    gaps_total: filteredGaps.length,
+    gaps_truncated: filteredGaps.length > L1_GAP_CAP,
+    gaps: filteredGaps.slice(0, L1_GAP_CAP),
+  };
+}
+
+export function projectCoverageStatusCompact(
+  cov: ProjectCoverageFull,
+  {
+    maxNodes = TREE_MAX_NODES,
+    filter,
+  }: { maxNodes?: number; filter?: TreeNodeFilter } = {},
+): JsonRecord {
+  if (hasActiveNodeFilter(filter)) {
+    return projectCoverageTreeNodeDetail(cov, filter ?? {});
+  }
   const { items, total, by_priority_counts, by_category_counts } = ensureGapCounts(
     asRecord(cov.gaps),
   );
@@ -456,6 +687,7 @@ export function projectCoverageStatusCompact(cov: ProjectCoverageFull): JsonReco
     ? summarizeCoverageMatrixCompact(cov as unknown as ExtendedBuildCoverageMatrixResult)
     : null;
   const baseMetrics = compactSummary ? compactSummary.metrics : cov.metrics;
+  const { tree, tree_total, tree_truncated } = buildCoverageTreeIndex(cov, { maxNodes });
   return {
     project_id: cov.project_id,
     task_id: cov.task_id,
@@ -463,6 +695,7 @@ export function projectCoverageStatusCompact(cov: ProjectCoverageFull): JsonReco
     design_version: cov.design_version,
     design_hash: cov.design_hash,
     compact: true,
+    level: 'L0',
     ...(compactSummary
       ? {
           total_rows: compactSummary.total_rows,
@@ -482,6 +715,9 @@ export function projectCoverageStatusCompact(cov: ProjectCoverageFull): JsonReco
           pass_rate: isJsonRecord(cov.pass_rate) ? (cov.pass_rate.rate ?? null) : null,
         }),
     metrics: baseMetrics,
+    tree,
+    tree_total,
+    tree_truncated,
     total_gaps: total,
     gaps_by_priority: by_priority_counts,
     gaps_by_category: by_category_counts,
@@ -502,6 +738,10 @@ export function buildProjectCoverage(
     brief = false,
     compact = false,
     full = false,
+    nodeId = '',
+    route = '',
+    module: moduleName = '',
+    featureId = '',
   }: {
     session?: string;
     hostSessionId?: string;
@@ -511,8 +751,19 @@ export function buildProjectCoverage(
     brief?: boolean;
     compact?: boolean;
     full?: boolean;
+    nodeId?: string;
+    route?: string;
+    module?: string;
+    featureId?: string;
   } = {},
 ): ProjectCoverageFull | JsonRecord {
+  const filter: TreeNodeFilter = {
+    nodeId: nonEmptyStr(nodeId),
+    route: nonEmptyStr(route),
+    module: nonEmptyStr(moduleName),
+    featureId: nonEmptyStr(featureId),
+  };
+  const isNodeFiltered = hasActiveNodeFilter(filter);
   const covFull = metricsCache.reading((cache) => {
     if (!cache) return computeProjectCoverage(projectId, { session, hostSessionId });
     const revRow = database.one('SELECT revision FROM state_revision WHERE id=1') as JsonRecord | null;
@@ -523,8 +774,30 @@ export function buildProjectCoverage(
       { public: true },
     );
   });
+  if (isNodeFiltered && !full) {
+    return metricsCache.reading((cache) => {
+      if (!cache) return projectCoverageTreeNodeDetail(covFull, filter);
+      const revRow = database.one('SELECT revision FROM state_revision WHERE id=1') as JsonRecord | null;
+      const version = [revRow?.revision ?? 0, fileChanges.fileStamp(database.databasePath())];
+      return cache.read(
+        [
+          'coverage.matrix.node',
+          version,
+          projectId,
+          session,
+          hostSessionId,
+          filter.nodeId ?? '',
+          filter.route ?? '',
+          filter.module ?? '',
+          filter.featureId ?? '',
+        ],
+        () => projectCoverageTreeNodeDetail(covFull, filter),
+        { public: true },
+      );
+    });
+  }
   if ((brief || compact) && !full) {
-    return projectCoverageStatusCompact(covFull);
+    return projectCoverageStatusCompact(covFull, { filter });
   }
   if (summaryOnly) {
     const { matrix: _m, gaps: _g, ...rest } = covFull;
