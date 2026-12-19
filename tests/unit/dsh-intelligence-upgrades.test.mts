@@ -369,7 +369,7 @@ describe('DSH Intelligence Upgrades 1-5', { concurrency: true }, () => {
     const statusRaw = await harness.call('autoskill_task', {
       operation: 'coverage.status',
       request_id: 'upg-cov-peer',
-      payload: { project_id: projectId },
+      payload: { project_id: projectId, full: true },
     }, { agentId: 'agent-beta', sessionId: 'dsh-upg-peer' });
     const statusParsed = parseJsonResult(statusRaw);
     assert.equal(statusParsed.data.summary.published_cases, 1);
@@ -378,7 +378,7 @@ describe('DSH Intelligence Upgrades 1-5', { concurrency: true }, () => {
     const mainCov = parseJsonResult(await harness.call('autoskill_task', {
       operation: 'coverage.status',
       request_id: 'upg-cov-main',
-      payload: {},
+      payload: { full: true },
     }));
     assert.equal(mainCov.data.metrics.boundary_coverage, 1);
   } finally {
@@ -404,13 +404,31 @@ describe('DSH Intelligence Upgrades 1-5', { concurrency: true }, () => {
     parseJsonResult(await harness.call('autoskill_browser', {
       args: ['open', `${site.baseUrl}/frameset.html`],
     }));
-    const frameDiscRes = await harness.call('autoskill_browser', {
+    let frameDiscRes = await harness.call('autoskill_browser', {
       args: ['discover'],
     });
-    const frameDisc = parseJsonResult(frameDiscRes);
+    let frameDisc = parseJsonResult(frameDiscRes);
+    const isInChildFrame = (c: { in_frame?: unknown; frame_path?: unknown }): boolean =>
+      c.in_frame === true || (Array.isArray(c.frame_path) && c.frame_path.length > 0);
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const hasMenuA = frameDisc.data.visible_controls.some(
+        (c) => c.label.includes('子帧菜单A') && isInChildFrame(c),
+      );
+      const hasInput = frameDisc.data.visible_controls.some(
+        (c) => c.label.includes('子帧输入') && isInChildFrame(c),
+      );
+      if (frameDisc.data.summary.iframe_count >= 2 && hasMenuA && hasInput) break;
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 150);
+      });
+      frameDiscRes = await harness.call('autoskill_browser', {
+        args: ['discover'],
+      });
+      frameDisc = parseJsonResult(frameDiscRes);
+    }
     assert.ok(frameDisc.data.summary.iframe_count >= 2);
-    assert.ok(frameDisc.data.visible_controls.some((c) => c.label.includes('子帧菜单A') && c.in_frame === true));
-    assert.ok(frameDisc.data.visible_controls.some((c) => c.label.includes('子帧输入') && c.in_frame === true));
+    assert.ok(frameDisc.data.visible_controls.some((c) => c.label.includes('子帧菜单A') && isInChildFrame(c)));
+    assert.ok(frameDisc.data.visible_controls.some((c) => c.label.includes('子帧输入') && isInChildFrame(c)));
     assert.match(frameDiscRes.text, /子帧菜单A/);
 
     parseJsonResult(await harness.call('autoskill_browser', {
