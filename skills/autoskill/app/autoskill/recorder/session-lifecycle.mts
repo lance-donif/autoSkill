@@ -17,7 +17,11 @@ import * as ui from '../replay/ui.mts';
 import * as runtimeLog from '../runtime-log.mts';
 import * as sessions from '../sessions.mts';
 import * as taskContext from '../task-context.mts';
-import { assertNoPostHocDesign } from '../testing/execution-policy.mts';
+import {
+  assertFormalRecordingStop,
+  assertNoExploratoryPackaging,
+  assertNoPostHocDesign,
+} from '../testing/execution-policy.mts';
 import * as agent from './agent.mts';
 import * as capture from './capture.mts';
 import * as compiler from './compile.mts';
@@ -475,7 +479,10 @@ export async function start(
   };
   if (explicitHeaded) rec.explicit_headed = true;
   if (url) rec.explicit_url = true;
-  if (isExplore) rec.explore = true;
+  if (isExplore) {
+    rec.explore = true;
+    rec.mode = 'explore';
+  }
   if (planCase) {
     rec.planned_case = planCase;
     rec.plan_case_id = planCase;
@@ -764,7 +771,7 @@ function buildCandidateQueueOptions(
 
 function resolveStopPlanBinding(rec: RecordingState, planCase: string | null): string | null {
   const prebound = rec.plan_case_id || rec.planned_case || rec.workflow_binding?.plan_case_id || null;
-  if (!rec.as_login && !rec.explore && planCase && !prebound) {
+  if (!rec.as_login && planCase && !prebound) {
     throw new RecordError('禁止在录制结束时才首次选择用例编号，请在 record start 时通过 --plan <用例编号> 绑定已冻结的设计');
   }
   if (prebound) {
@@ -814,6 +821,27 @@ export async function stop(
   const started = performance.now();
   const rec = current(true);
   rejectPostHocDesignFlag(opts.design);
+  if (!rec.as_login) {
+    const startBoundCase = (rec.plan_case_id || rec.planned_case || rec.workflow_binding?.plan_case_id || null) as string | null;
+    try {
+      assertNoExploratoryPackaging({
+        mode: rec.explore === true ? 'explore' : rec.mode,
+        steps: rec.steps ?? [],
+        asLogin: false,
+        hasStartBinding: Boolean(startBoundCase),
+      });
+      assertFormalRecordingStop({
+        rec,
+        startBoundCase,
+        planCase,
+      });
+    } catch (error: unknown) {
+      const code = error instanceof Error && 'code' in error && typeof error.code === 'string'
+        ? error.code
+        : 'DESIGN_GATE_FAILED';
+      throw new RecordError(errorMessage(error), { code });
+    }
+  }
   const effectivePlanCase = resolveStopPlanBinding(rec, planCase);
   if (!(title || '').trim()) throw new RecordError('请用 --title 给这条用例起一个说明业务含义的名字');
   if (!rec.steps.length) throw new RecordError('还没有记录任何步骤；先用 autoskill browser 操作页面，或运行 autoskill record cancel 放弃');

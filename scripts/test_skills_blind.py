@@ -303,30 +303,30 @@ def load_cli_spec(repo: Path) -> Tuple[Set[str], Dict[str, Set[str]], Set[str], 
     global_flags.update({"--help"})
     all_valid_flags.update({"--help"})
 
-    # Also extract browser subcommands and check types from cli.mjs / host-operations.mjs / qa-cli.mjs
-    cli_mjs_text = (repo / "skills" / "autoskill" / "app" / "autoskill" / "cli.mjs").read_text(
+    # Also extract browser subcommands and check types from cli.mts / host-operations.mts / qa-cli.mts
+    cli_mjs_text = (repo / "skills" / "autoskill" / "app" / "autoskill" / "cli.mts").read_text(
         encoding="utf-8", errors="replace"
     )
-    qa_cli_text = (repo / "skills" / "autoskill" / "app" / "autoskill" / "qa-cli.mjs").read_text(
+    qa_cli_text = (repo / "skills" / "autoskill" / "app" / "autoskill" / "qa-cli.mts").read_text(
         encoding="utf-8", errors="replace"
     )
-    # Capture --flag tokens explicitly checked in cli.mjs / qa-cli.mjs / recorder snapshot handlers
+    # Capture --flag tokens explicitly checked in cli.mts / qa-cli.mts / recorder snapshot handlers
     flag_sources = cli_mjs_text + "\n" + qa_cli_text
-    for rel in ("recorder/page-actions.mjs", "recorder/session.mjs"):
+    for rel in ("recorder/page-actions.mts", "recorder/session.mts"):
         p = repo / "skills" / "autoskill" / "app" / "autoskill" / rel
         if p.is_file():
             flag_sources += "\n" + p.read_text(encoding="utf-8", errors="replace")
     for m in re.finditer(r"['\"](--[a-z][a-z0-9\-]*)['\"]", flag_sources):
         all_valid_flags.add(m.group(1))
 
-    # Extract browser subcommands from host-operations.mjs
-    host_ops_text = (repo / "plugin" / "host-operations.mjs").read_text(encoding="utf-8", errors="replace")
+    # Extract browser subcommands from host-operations.mts
+    host_ops_text = (repo / "plugin" / "host-operations.mts").read_text(encoding="utf-8", errors="replace")
     browser_subcmds: Set[str] = set()
-    m_allowed = re.search(r"ALLOWED_BROWSER_COMMANDS\s*=\s*Object\.freeze\(\[(.*?)\]\);", host_ops_text, re.S)
+    m_allowed = re.search(r"ALLOWED_BROWSER_COMMANDS(?:\s*:\s*[^=]+)?\s*=\s*Object\.freeze\(\[(.*?)\]\);", host_ops_text, re.S)
     if m_allowed:
         browser_subcmds.update(re.findall(r"['\"]([a-z][a-z0-9\-]*)['\"]", m_allowed.group(1)))
 
-    # Extract check types from replay/ui.mjs or cli-options.json
+    # Extract check types from replay/ui.mts or cli-options.json
     check_types: Set[str] = set()
     check_entry = next((e for e in entries if e.get("name") == "check"), None)
     if check_entry:
@@ -334,8 +334,8 @@ def load_cli_spec(repo: Path) -> Tuple[Set[str], Dict[str, Set[str]], Set[str], 
             if opt_pair and isinstance(opt_pair[1], dict) and "choices" in opt_pair[1]:
                 check_types.update(opt_pair[1]["choices"])
 
-    # Also scan cli.mjs for check type constants
-    ui_mjs = repo / "skills" / "autoskill" / "app" / "autoskill" / "replay" / "ui.mjs"
+    # Also scan cli.mts for check type constants
+    ui_mjs = repo / "skills" / "autoskill" / "app" / "autoskill" / "replay" / "ui.mts"
     if ui_mjs.is_file():
         ui_text = ui_mjs.read_text(encoding="utf-8", errors="replace")
         for m in re.finditer(r"case\s+['\"]([a-z_]+)['\"]\s*:", ui_text):
@@ -397,7 +397,7 @@ def _check_one_cli_cmd(
     if sub:
         if top == "browser":
             if sub not in browser_subcmds and sub not in {"batch", "links", "probe", "cookies", "storage", "network", "state", "pdf", "har", "download"}:
-                # Check if cli.mjs / agent.mjs knows it; record mismatch if unknown
+                # Check if cli.mts / agent.mts knows it; record mismatch if unknown
                 issues.append(Issue("4_cli_contract", "FAIL", f"{rp}:{line_no}", f"Unknown browser subcommand 'browser {sub}'"))
         elif top == "check":
             if check_types and sub not in check_types:
@@ -405,7 +405,7 @@ def _check_one_cli_cmd(
         elif has_subcommands and full_cmd not in cmd_flags:
             # Some commands take positional args instead of subcommands (e.g. `delete case`, `export postman`)
             # All subcommands of `has_subcommands` commands are in cli-options.json
-            issues.append(Issue("4_cli_contract", "FAIL", f"{rp}:{line_no}", f"CLI subcommand '{full_cmd}' not found in cli-options.json / qa-cli.mjs"))
+            issues.append(Issue("4_cli_contract", "FAIL", f"{rp}:{line_no}", f"CLI subcommand '{full_cmd}' not found in cli-options.json / qa-cli.mts"))
 
     # Determine allowed flags for this command/subcommand
     if full_cmd in cmd_flags:
@@ -439,7 +439,7 @@ def _check_one_cli_cmd(
                         "4_cli_contract",
                         "FAIL",
                         f"{rp}:{line_no}",
-                        f"Unknown CLI flag '{fl}' (context: '{full_cmd}') not found in cli-options.json / cli.mjs",
+                        f"Unknown CLI flag '{fl}' (context: '{full_cmd}') not found in cli-options.json / cli.mts",
                     )
                 )
     return checked
@@ -489,7 +489,7 @@ def check_cli_contract(repo: Path, docs: List[Path]) -> CheckResult:
                     for fl in re.findall(r"--[a-z][a-z0-9\-]*", bt):
                         checked += 1
                         if fl not in all_valid_flags:
-                            issues.append(Issue("4_cli_contract", "FAIL", f"{rp}:{line_idx}", f"Unknown CLI flag '{fl}' not in cli-options.json / cli.mjs"))
+                            issues.append(Issue("4_cli_contract", "FAIL", f"{rp}:{line_idx}", f"Unknown CLI flag '{fl}' not in cli-options.json / cli.mts"))
                     continue
                 # Skip pipe-separated subcommand dictionaries when there are no spaces before | (e.g. `schedule list|show|create`)
                 m_pipe_dict = re.match(r"^([a-z][a-z0-9\-]*)\s+([a-z][a-z0-9\-]*(?:\|[a-z][a-z0-9\-]*)+)(.*)$", bt.strip())
@@ -505,7 +505,7 @@ def check_cli_contract(repo: Path, docs: List[Path]) -> CheckResult:
                     for fl in tail_flags:
                         checked += 1
                         if fl not in all_valid_flags:
-                            issues.append(Issue("4_cli_contract", "FAIL", f"{rp}:{line_idx}", f"Unknown CLI flag '{fl}' not in cli-options.json / cli.mjs"))
+                            issues.append(Issue("4_cli_contract", "FAIL", f"{rp}:{line_idx}", f"Unknown CLI flag '{fl}' not in cli-options.json / cli.mts"))
                     continue
 
                 for top, sub, flags in _extract_command_candidates_from_backticks(bt, top_cmds):
@@ -523,7 +523,7 @@ def check_cli_contract(repo: Path, docs: List[Path]) -> CheckResult:
 # Check 5: Plugin Tool Names, resources, operations, actions & parameters
 # ---------------------------------------------------------------------------
 def _extract_js_string_array(text: str, const_name: str) -> Set[str]:
-    m = re.search(rf"export\s+const\s+{const_name}\s*=\s*(?:Object\.freeze\()?\[(.*?)\]", text, re.S)
+    m = re.search(rf"export\s+const\s+{const_name}(?:\s*:\s*[^=]+)?\s*=\s*(?:Object\.freeze\()?\[(.*?)\]", text, re.S)
     if not m:
         return set()
     return set(re.findall(r"['\"]([^'\"]+)['\"]", m.group(1)))
@@ -570,8 +570,8 @@ def _extract_object_keys_block(text: str, anchor: str) -> Set[str]:
 
 
 def load_plugin_spec(repo: Path) -> Dict[str, object]:
-    host_ops = (repo / "plugin" / "host-operations.mjs").read_text(encoding="utf-8", errors="replace")
-    host_tools = (repo / "plugin" / "host-tools.mjs").read_text(encoding="utf-8", errors="replace")
+    host_ops = (repo / "plugin" / "host-operations.mts").read_text(encoding="utf-8", errors="replace")
+    host_tools = (repo / "plugin" / "host-tools.mts").read_text(encoding="utf-8", errors="replace")
 
     tool_names = set(re.findall(r"name:\s*['\"](autoskill_[a-z0-9_]+)['\"]", host_tools))
     read_resources = _extract_js_string_array(host_ops, "READ_RESOURCES")
@@ -807,7 +807,7 @@ def check_plugin_contract(repo: Path, docs: List[Path]) -> CheckResult:
                             issues.append(Issue("5_plugin_contract", "FAIL", f"{rp}:{line_idx}", f"Listed browser action '{v}' not in ALLOWED_BROWSER_COMMANDS"))
 
             # 6) Check bare dotted operation refs like `binding.put` / `inventory.scan`
-            # Skip known response field paths (e.g., `scope.remaining`, verified in plugin/host-tools.mjs).
+            # Skip known response field paths (e.g., `scope.remaining`, verified in plugin/host-tools.mts).
             known_response_fields = {"scope.remaining"}
             for m in re.finditer(r"`((?:binding|inventory|design|coverage|regression|report|run|scope|knowledge)\.[a-z_]+)`", line):
                 op_val = m.group(1)
@@ -840,7 +840,7 @@ def load_server_routes(repo: Path) -> List[Tuple[str, str, re.Pattern[str]]]:
         r"app\.(get|post|put|patch|delete)\(\s*(?:\n\s*)?['\"`](/api/[^'\"`]+)['\"`]",
         re.M,
     )
-    for mjs in sorted(server_dir.glob("*.mjs")):
+    for mjs in sorted(server_dir.glob("*.mts")):
         text = mjs.read_text(encoding="utf-8", errors="replace")
         for m in route_re.finditer(text):
             method = m.group(1).upper()
@@ -885,7 +885,7 @@ def check_http_routes(repo: Path, docs: List[Path]) -> CheckResult:
                                 "6_http_routes",
                                 "FAIL",
                                 f"{rp}:{line_idx}",
-                                f"HTTP route '{method} {route_path}' not found in server/*.mjs",
+                                f"HTTP route '{method} {route_path}' not found in server/*.mts",
                             )
                         )
                 else:
@@ -896,7 +896,7 @@ def check_http_routes(repo: Path, docs: List[Path]) -> CheckResult:
                                 "6_http_routes",
                                 "FAIL",
                                 f"{rp}:{line_idx}",
-                                f"HTTP route '{route_path}' not found in server/*.mjs",
+                                f"HTTP route '{route_path}' not found in server/*.mts",
                             )
                         )
     return CheckResult("6_http_routes", "PASS" if not issues else "FAIL", checked, issues)
@@ -925,7 +925,7 @@ def check_cli_smoke(repo: Path) -> CheckResult:
             [Issue("7_cli_smoke", "FAIL", "node", "Node executable not found (checked ~/.local/node24/bin and PATH)")],
         )
 
-    cli_mjs = repo / "skills" / "autoskill" / "app" / "autoskill" / "cli.mjs"
+    cli_mjs = repo / "skills" / "autoskill" / "app" / "autoskill" / "cli.mts"
     checked += 1
     proc = subprocess.run(
         [node, str(cli_mjs), "--help"],
@@ -940,8 +940,8 @@ def check_cli_smoke(repo: Path) -> CheckResult:
             Issue(
                 "7_cli_smoke",
                 "FAIL",
-                "skills/autoskill/app/autoskill/cli.mjs",
-                f"cli.mjs --help exited with code {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:240]}",
+                "skills/autoskill/app/autoskill/cli.mts",
+                f"cli.mts --help exited with code {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:240]}",
             )
         )
         return CheckResult("7_cli_smoke", "FAIL", checked, issues)
@@ -961,8 +961,8 @@ def check_cli_smoke(repo: Path) -> CheckResult:
                 Issue(
                     "7_cli_smoke",
                     "FAIL",
-                    "skills/autoskill/app/autoskill/cli.mjs",
-                    f"Command '{cmd}' missing from `cli.mjs --help` output",
+                    "skills/autoskill/app/autoskill/cli.mts",
+                    f"Command '{cmd}' missing from `cli.mts --help` output",
                 )
             )
 
@@ -982,8 +982,8 @@ def check_cli_smoke(repo: Path) -> CheckResult:
                 Issue(
                     "7_cli_smoke",
                     "FAIL",
-                    f"skills/autoskill/app/autoskill/cli.mjs:{subcmd}",
-                    f"cli.mjs {subcmd} --help exited with code {sp.returncode}: {(sp.stderr or sp.stdout).strip()[:200]}",
+                    f"skills/autoskill/app/autoskill/cli.mts:{subcmd}",
+                    f"cli.mts {subcmd} --help exited with code {sp.returncode}: {(sp.stderr or sp.stdout).strip()[:200]}",
                 )
             )
 

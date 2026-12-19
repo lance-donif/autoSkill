@@ -464,7 +464,7 @@ export function assertFormalRecordingStop(params: Record<string, unknown> = {}):
   const stopCase = cleanToken(params.planCase ?? params.plan_case ?? startBound);
 
   assertNoExploratoryPackaging({
-    mode: params.mode ?? rec.mode,
+    mode: params.mode ?? (rec.explore === true ? EXECUTION_MODES.EXPLORE : rec.mode),
     steps: params.steps ?? rec.steps ?? [],
     asLogin: false,
     hasStartBinding: Boolean(startBound),

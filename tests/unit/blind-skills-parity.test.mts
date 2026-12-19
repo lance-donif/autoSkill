@@ -64,7 +64,7 @@ function mustMatch(line: string | undefined, re: RegExp, groupIdx: number, label
   return value;
 }
 
-function collectCodeText(relDir: string, exts = /\.(mjs|js|ts|sh|cmd)$/): string {
+function collectCodeText(relDir: string, exts = /\.(mts|mjs|js|ts|sh|cmd)$/): string {
   const chunks: string[] = [];
   const walk = (dir: string): void => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -173,11 +173,11 @@ describe('Blind Skills-vs-Code Parity Audit', () => {
     }
   });
 
-  it('HTTP API routes cited in skills and host-operations.mjs exist in server/*.mjs', () => {
+  it('HTTP API routes cited in skills and host-operations.mts exist in server/*.mts', () => {
     const serverDir = path.join(ROOT, 'skills/autoskill/app/autoskill/server');
     const serverCode = fs
       .readdirSync(serverDir)
-      .filter((f) => f.endsWith('.mjs'))
+      .filter((f) => f.endsWith('.mts') || f.endsWith('.mjs'))
       .map((f) => fs.readFileSync(path.join(serverDir, f), 'utf8'))
       .join('\n');
 
@@ -324,30 +324,37 @@ describe('Blind Skills-vs-Code Parity Audit', () => {
     assert.match(domDiscoverSrc, /frameDepth\s*>=\s*2/);
   });
 
-  it('environments-and-accounts.md:61 plan append flags match cli-options.json', () => {
+  it('environments-and-accounts.md:61 plan write and plan append flags match cli-options.json', () => {
     const envLines = readText('skills/autoskill/references/environments-and-accounts.md').split('\n');
     const line61 = envLines[60];
-    const flagGroup = mustMatch(line61, /\[(--[^\]]+)\]/, 1, 'environments-and-accounts.md:61').split(/\s+/);
-    const planAppendFlags = cliCommandMap.get('plan append');
-    assert.ok(planAppendFlags, 'Missing cli-options entry for plan append');
-    const unsupported = flagGroup.filter((f) => !planAppendFlags.has(f));
-    assert.deepEqual(
-      unsupported,
-      [],
-      `environments-and-accounts.md:61 groups plan append with flags missing from cli-options.json: ${unsupported.join(', ')}`,
-    );
+    for (const cmd of ['plan write', 'plan append'] as const) {
+      const flagGroup = mustMatch(
+        line61,
+        new RegExp(`${cmd}\\b[^[]*\\[(--[^\\]]+)\\]`),
+        1,
+        `environments-and-accounts.md:61 (${cmd})`,
+      ).split(/\s+/);
+      const cliFlags = cliCommandMap.get(cmd);
+      assert.ok(cliFlags, `Missing cli-options entry for ${cmd}`);
+      const unsupported = flagGroup.filter((f) => !cliFlags.has(f));
+      assert.deepEqual(
+        unsupported,
+        [],
+        `environments-and-accounts.md:61 groups ${cmd} with flags missing from cli-options.json: ${unsupported.join(', ')}`,
+      );
+    }
   });
 
-  it('browser-recording.md:35 default browser preference order matches browser-config.mjs', () => {
+  it('browser-recording.md:35 default browser preference order matches browser-config.mts', () => {
     const brLines = readText('skills/autoskill/references/browser-recording.md').split('\n');
     const line35 = brLines[34];
     assert.ok(line35 !== undefined, 'Missing browser-recording.md:35');
-    assert.match(line35, /Chrome\/Edge > 内置/);
+    assert.match(line35, /`AUTOSKILL_CHROMIUM`\s*>\s*内置\s*>\s*系统 Chrome\/Edge/);
     const defaultMode = browserMode('/tmp/autoskill-nonexistent-parity-check');
     assert.equal(
       defaultMode,
-      'system',
-      `browser-recording.md:35 documents "AUTOSKILL_CHROMIUM > Chrome/Edge > 内置", but browser-config.mjs:210 defaults browserMode() to "${defaultMode}" (bundled first unless settings --browser system is set)`,
+      'bundled',
+      `browser-recording.md:35 documents "AUTOSKILL_CHROMIUM > 内置 > 系统 Chrome/Edge", but browser-config.mts defaults browserMode() to "${defaultMode}"`,
     );
     assert.equal(typeof chrome, 'function');
   });

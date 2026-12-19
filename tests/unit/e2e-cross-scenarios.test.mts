@@ -226,6 +226,7 @@ describe('Cross-scenario E2E verification suite', () => {
           cases: [
             {
               id: 'TC-API-1',
+              feature_id: 'F-ORD',
               scenario: 'S-ORD-1',
               module: '订单',
               title: '验证商品列表接口',
@@ -235,6 +236,7 @@ describe('Cross-scenario E2E verification suite', () => {
             },
             {
               id: 'TC-API-2',
+              feature_id: 'F-ORD',
               scenario: 'S-ORD-2',
               module: '订单',
               title: '验证非法参数拦截',

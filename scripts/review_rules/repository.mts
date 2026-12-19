@@ -6,7 +6,7 @@ import { isInside } from '../lib/path-utils.mts';
 import { syncGithubCi, WORKFLOW_REL_PATH } from '../sync-github-ci.mts';
 
 const IMPORT_RE = /(?:\bfrom\s*|\bimport\s*\(?\s*)['"](\.{1,2}\/[^'"]+)['"]/g;
-const WORKFLOW_SCRIPT_RE = /(?<![\w./-])((?:scripts|tests)\/[\w./*-]+\.(?:mjs|js|py))/g;
+const WORKFLOW_SCRIPT_RE = /(?<![\w./-])((?:scripts|tests)\/[\w./*-]+\.(?:mts|mjs|js|py))/g;
 const EXACT_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const SKIP_DIRS = new Set(['.git', '.local', '.venv', 'node_modules', 'vendor', 'workspace', '__pycache__', 'reports']);
 
@@ -87,7 +87,7 @@ function checkJsImports(root: string): RepoFinding[] {
     { dir: join(root, 'scripts'), boundary: null },
   ];
   for (const { dir, boundary } of roots) {
-    for (const file of walkFiles(dir, (p) => p.endsWith('.mjs') || p.endsWith('.js'))) {
+    for (const file of walkFiles(dir, (p) => p.endsWith('.mts') || p.endsWith('.mjs') || p.endsWith('.js'))) {
       checkFileImports(root, file, boundary, findings);
     }
   }

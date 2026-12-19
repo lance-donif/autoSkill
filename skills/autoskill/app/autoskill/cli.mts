@@ -1126,7 +1126,7 @@ async function dispatchRecording(args: CliArgs): Promise<CliResult> {
         }
       }
       const curRec = session.current(false) as Rec | null;
-      if (curRec && !curRec.as_login && !curRec.explore) {
+      if (curRec && !curRec.as_login) {
         try {
           assertFormalRecordingStop({
             rec: curRec,

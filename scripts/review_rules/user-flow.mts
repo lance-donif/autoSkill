@@ -58,7 +58,7 @@ function walkMjs(dir: string): string[] {
     const full = join(dir, entry.name);
     if (entry.isDirectory()) {
       files.push(...walkMjs(full));
-    } else if (entry.isFile() && entry.name.endsWith('.mjs')) {
+    } else if (entry.isFile() && entry.name.endsWith('.mts')) {
       files.push(full);
     }
   }
@@ -66,16 +66,16 @@ function walkMjs(dir: string): string[] {
 }
 
 function moduleIdFromFile(pkgRoot: string, file: string): string {
-  const rel = relative(pkgRoot, file).replaceAll('\\', '/').replace(/\.mjs$/, '');
+  const rel = relative(pkgRoot, file).replaceAll('\\', '/').replace(/\.mts$/, '');
   return 'autoskill.' + rel.replaceAll('/', '.');
 }
 
 function resolveImportModule(pkgRoot: string, fromFile: string, spec: string): string | null {
   if (!spec.startsWith('./') && !spec.startsWith('../')) return null;
-  const target = resolve(dirname(fromFile), spec.replace(/\.mjs$/, '') + '.mjs');
+  const target = resolve(dirname(fromFile), spec.replace(/\.mts$/, '') + '.mts');
   const rel = relative(pkgRoot, target).replaceAll('\\', '/');
   if (rel.startsWith('..')) return null;
-  return 'autoskill.' + rel.replace(/\.mjs$/, '').replaceAll('/', '.');
+  return 'autoskill.' + rel.replace(/\.mts$/, '').replaceAll('/', '.');
 }
 
 function parseModuleImports(pkgRoot: string, file: string, source: string): { nsAliases: Record<string, string>; fnAliases: Record<string, string> } {

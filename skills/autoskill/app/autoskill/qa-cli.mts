@@ -296,7 +296,7 @@ export async function finish(opts: FinishOptions = {}) {
   }
   const { title, module = '', category = '', headed = null, wait = false } = opts;
   const cur = session.current(false);
-  if (cur && !cur.as_login && !cur.explore) {
+  if (cur && !cur.as_login) {
     try {
       assertFormalRecordingStop({
         rec: cur,

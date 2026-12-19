@@ -109,7 +109,7 @@ function collectPackageEntryTargets(root: string): Set<string> {
   collectNestedStrings(pkg.exports, rawPaths);
   for (const item of rawPaths) {
     const clean = (item.split('?')[0] ?? '').split('#')[0] ?? '';
-    if (clean.endsWith('.mjs') || clean.endsWith('.js')) {
+    if (clean.endsWith('.mts') || clean.endsWith('.mjs') || clean.endsWith('.js')) {
       targets.add(toPosix(relative(root, resolve(root, clean))));
     }
   }
@@ -124,7 +124,7 @@ function resolveReferencedModule(
   prodList: string[],
 ): string | null {
   const clean = ((rawSpec.split('?')[0] ?? '').split('#')[0] ?? '').trim();
-  if (!clean.endsWith('.mjs') && !clean.endsWith('.js')) return null;
+  if (!clean.endsWith('.mts') && !clean.endsWith('.mjs') && !clean.endsWith('.js')) return null;
   if (clean.startsWith('./') || clean.startsWith('../')) {
     const rel = toPosix(relative(root, resolve(dirname(callerFile), clean)));
     return prodSet.has(rel) ? rel : null;
@@ -166,17 +166,17 @@ function scanCallerReferences(
 }
 
 function checkNoOrphanModules(root: string): Finding[] {
-  const prodFiles = walkFiles(join(root, PROD_DIR), ['.mjs']);
+  const prodFiles = walkFiles(join(root, PROD_DIR), ['.mts']);
   if (!prodFiles.length) return [];
   const prodList = prodFiles.map((file) => toPosix(relative(root, file)));
   const prodSet = new Set(prodList);
   const referenced = collectPackageEntryTargets(root);
 
   const callerFiles = [
-    ...walkFiles(join(root, 'plugin'), ['.mjs', '.js']),
-    ...walkFiles(join(root, 'skills/autoskill/app'), ['.mjs', '.js']),
-    ...walkFiles(join(root, 'skills/autoskill/scripts'), ['.mjs', '.js']),
-    ...walkFiles(join(root, 'scripts'), ['.mjs']).filter(
+    ...walkFiles(join(root, 'plugin'), ['.mts', '.mjs', '.js']),
+    ...walkFiles(join(root, 'skills/autoskill/app'), ['.mts', '.mjs', '.js']),
+    ...walkFiles(join(root, 'skills/autoskill/scripts'), ['.mts', '.mjs', '.js']),
+    ...walkFiles(join(root, 'scripts'), ['.mts', '.mjs']).filter(
       (file) => !toPosix(relative(root, file)).startsWith('scripts/review_rules/'),
     ),
   ];
@@ -317,8 +317,8 @@ function checkAssertionsClosure(
 ): Finding[] {
   const findings: Finding[] = [];
   const targets: ReadonlyArray<readonly [string, string, string | null, number]> = [
-    [UI_REL, 'replay/ui.mjs', uiClean, uiLine],
-    [CODEGEN_REL, 'replay/codegen.mjs', cgClean, cgLine],
+    [UI_REL, 'replay/ui.mts', uiClean, uiLine],
+    [CODEGEN_REL, 'replay/codegen.mts', cgClean, cgLine],
   ];
   for (const { kind, line } of assertions) {
     // 'text' is evaluated by the terminal default text-equality fallback in evaluate() / evaluateAssertion().
@@ -346,15 +346,15 @@ function checkActionsClosure(
   const findings: Finding[] = [];
   for (const { kind, line } of actions) {
     if (uiClean === null) {
-      findings.push(finding(IR_REL, line, `IR 动作 "${kind}" 未在 replay/ui.mjs 中实现执行分支（目标文件缺失，严禁只注册不实现）`));
+      findings.push(finding(IR_REL, line, `IR 动作 "${kind}" 未在 replay/ui.mts 中实现执行分支（目标文件缺失，严禁只注册不实现）`));
     } else if (!isActionImplementedInUi(kind, uiClean, pwDriverClean)) {
-      findings.push(finding(UI_REL, uiLine, `IR 动作 "${kind}" 未在 replay/ui.mjs 中实现执行分支（严禁只注册不实现）`));
+      findings.push(finding(UI_REL, uiLine, `IR 动作 "${kind}" 未在 replay/ui.mts 中实现执行分支（严禁只注册不实现）`));
     }
 
     if (cgClean === null) {
-      findings.push(finding(IR_REL, line, `IR 动作 "${kind}" 未在 replay/codegen.mjs 中实现执行分支（目标文件缺失，严禁只注册不实现）`));
+      findings.push(finding(IR_REL, line, `IR 动作 "${kind}" 未在 replay/codegen.mts 中实现执行分支（目标文件缺失，严禁只注册不实现）`));
     } else if (!isActionImplementedInCodegen(kind, cgClean, seExportClean)) {
-      findings.push(finding(CODEGEN_REL, cgLine, `IR 动作 "${kind}" 未在 replay/codegen.mjs 中实现执行分支（严禁只注册不实现）`));
+      findings.push(finding(CODEGEN_REL, cgLine, `IR 动作 "${kind}" 未在 replay/codegen.mts 中实现执行分支（严禁只注册不实现）`));
     }
   }
   return findings;

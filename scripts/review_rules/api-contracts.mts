@@ -17,7 +17,7 @@ for (const value of ['token={{token}}', 'token={{token}}; csrf=\${ENV:CSRF}']) {
   if (store.credentialErrors({ headers: { Cookie: value } }).length) {
     findings.push([
       'api_cookie_references',
-      'core/store.mjs',
+      'core/store.mts',
       'credentialErrors',
       '合法 Cookie 名称加完整变量/环境引用被误报为明文凭据：' + value,
     ]);
@@ -26,7 +26,7 @@ for (const value of ['token={{token}}', 'token={{token}}; csrf=\${ENV:CSRF}']) {
 if (!store.credentialErrors({ headers: { Cookie: 'token={{token}}; other=literal-fixture-value' } }).length) {
   findings.push([
     'api_cookie_literals',
-    'core/store.mjs',
+    'core/store.mts',
     'credentialErrors',
     'Cookie 的一个合法引用不能掩盖另一项明文凭据',
   ]);
@@ -37,7 +37,7 @@ for (const status of [200, 201, 202]) {
   if (runner.verification(item, outcome).business_status !== 'Unverified') {
     findings.push([
       'api_status_is_not_business_verification',
-      'runner.mjs',
+      'runner.mts',
       'verification',
       \`HTTP \${status} 状态单独通过时被标记为业务已验证\`,
     ]);
@@ -66,7 +66,7 @@ try {
   if (!ok) {
     findings.push([
       'api_explicit_postcondition',
-      'runner.mjs',
+      'runner.mts',
       'buildPlan',
       '单选动作没有按顺序执行后置，或后置被误标为前置',
     ]);
@@ -74,7 +74,7 @@ try {
 } catch (error) {
   findings.push([
     'api_explicit_postcondition',
-    'runner.mjs',
+    'runner.mts',
     'buildPlan',
     '合法删除后查空关系不能执行：' + (error?.message ?? String(error)),
   ]);
@@ -95,7 +95,7 @@ for (const [assertions, extensions] of invalidVariants) {
   if (!threw) {
     findings.push([
       'api_postcondition_requires_independent_dependency',
-      'runner.mjs',
+      'runner.mts',
       'validatePostconditions',
       '后置允许缺少独立检查、依赖关系或仅有录制观察',
     ]);

@@ -69,9 +69,13 @@ describe('Playwright recording CLI', { concurrency: true }, () => {
     });
     await cli('project', 'create', '--name', 'offline', '--url', url + '/down');
     const blocked = assert.rejects(cli('record', 'start', 'offline'), (e: unknown) => /HTTP 503/.test(errText(e)));
-    const watchdog = setTimeout(release.resolve, 15000);
+    const watchdog = setTimeout(release.resolve, 35000);
     try {
-      await Promise.race([received.promise, blocked]);
+      const winner = await Promise.race([
+        received.promise.then(() => 'received' as const),
+        blocked.then(() => 'blocked' as const),
+      ]);
+      assert.equal(winner, 'received', 'fixture request should arrive before record start fails');
       assert.equal((await cli('record', 'status')).busy, true);
     } finally {
       clearTimeout(watchdog);

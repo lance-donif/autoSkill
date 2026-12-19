@@ -567,8 +567,13 @@ describe('Module boundary & architectural wiring conformance', () => {
     );
     assert.equal(
       /!\w+\.explore/.test(cliStopGuard),
+      false,
+      'cli.mjs must not skip assertFormalRecordingStop when explore=true',
+    );
+    assert.equal(
       /!\w+\.explore/.test(qaFinishGuard),
-      'cli.mjs skips assertFormalRecordingStop when explore=true while qa-cli.mjs invokes it unconditionally',
+      false,
+      'qa-cli.mjs must not skip assertFormalRecordingStop when explore=true',
     );
   });
 });

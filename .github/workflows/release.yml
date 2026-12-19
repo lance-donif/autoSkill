@@ -38,7 +38,7 @@ jobs:
       - name: Pin every build to the release source
         id: source
         run: |
-          node scripts/code-review.mjs check --rule repository
+          node scripts/code-review.mts check --rule repository
           node --input-type=module -e "
             import assert from 'node:assert/strict';
             import { readFileSync } from 'node:fs';
@@ -75,17 +75,17 @@ jobs:
       - uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/autoskill-windows/assets
-          key: runtime-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.CHROME_VERSION }}-${{ hashFiles('package-lock.json', 'scripts/offline-assets.mjs', 'scripts/fetch-*-assets.mjs') }}
+          key: runtime-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.CHROME_VERSION }}-${{ hashFiles('package-lock.json', 'scripts/offline-assets.mts', 'scripts/fetch-*-assets.mts') }}
       - name: Build and verify the extracted Windows x64 package
         shell: pwsh
         run: |
           $build = Join-Path $env:RUNNER_TEMP 'autoskill-windows'
-          node scripts/fetch-windows-assets.mjs --assets "$build/assets" --chrome-version "$env:CHROME_VERSION"
+          node scripts/fetch-windows-assets.mts --assets "$build/assets" --chrome-version "$env:CHROME_VERSION"
           if ($LASTEXITCODE -ne 0) { throw 'Asset fetch failed' }
-          node scripts/build-windows-bundle.mjs --assets "$build/assets" --output "$build/package" --zip
+          node scripts/build-windows-bundle.mts --assets "$build/assets" --output "$build/package" --zip
           if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
           New-Item -ItemType Directory -Path "$build/fresh" | Out-Null
-          node scripts/release-smoke.mjs --target windows-x64 --archive "$build/autoSkill-Windows-x64-Offline.zip" --work-dir "$build/fresh" --proof-output "$build/windows-x64-smoke.json"
+          node scripts/release-smoke.mts --target windows-x64 --archive "$build/autoSkill-Windows-x64-Offline.zip" --work-dir "$build/fresh" --proof-output "$build/windows-x64-smoke.json"
           if ($LASTEXITCODE -ne 0) { throw 'Package verification failed' }
       - name: Stage Windows package
         shell: bash
@@ -118,11 +118,11 @@ jobs:
       - uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/autoskill-linux/assets
-          key: runtime-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.CHROME_VERSION }}-${{ hashFiles('package-lock.json', 'scripts/offline-assets.mjs', 'scripts/fetch-*-assets.mjs') }}
+          key: runtime-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.CHROME_VERSION }}-${{ hashFiles('package-lock.json', 'scripts/offline-assets.mts', 'scripts/fetch-*-assets.mts') }}
       - name: Build native Linux package
         run: |
-          node scripts/fetch-linux-assets.mjs --assets "$RUNNER_TEMP/autoskill-linux/assets" --arch '${{ matrix.arch }}' --chrome-version "$CHROME_VERSION"
-          node scripts/build-linux-bundle.mjs --assets "$RUNNER_TEMP/autoskill-linux/assets" --output "$RUNNER_TEMP/autoskill-linux/package" --arch '${{ matrix.arch }}' --zip
+          node scripts/fetch-linux-assets.mts --assets "$RUNNER_TEMP/autoskill-linux/assets" --arch '${{ matrix.arch }}' --chrome-version "$CHROME_VERSION"
+          node scripts/build-linux-bundle.mts --assets "$RUNNER_TEMP/autoskill-linux/assets" --output "$RUNNER_TEMP/autoskill-linux/package" --arch '${{ matrix.arch }}' --zip
       - name: Verify the extracted native Linux package
         shell: bash
         timeout-minutes: 12
@@ -147,7 +147,7 @@ jobs:
           }
           PROFILE
           fi
-          xvfb-run -a -s '-screen 0 1600x900x24' node scripts/release-smoke.mjs --target "linux-$ARCH" --archive "$build/autoSkill-Linux-$ARCH-Offline.zip" --work-dir "$build/fresh" --proof-output "$build/linux-$ARCH-smoke.json"
+          xvfb-run -a -s '-screen 0 1600x900x24' node scripts/release-smoke.mts --target "linux-$ARCH" --archive "$build/autoSkill-Linux-$ARCH-Offline.zip" --work-dir "$build/fresh" --proof-output "$build/linux-$ARCH-smoke.json"
       - name: Stage the Linux package and verification receipt
         env:
           GH_TOKEN: ${{ github.token }}
@@ -185,7 +185,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          node scripts/publish-release.mjs --build "$RUNNER_TEMP/autoskill-bundles" --proof "$RUNNER_TEMP/autoskill-release-proof" --result "$RUNNER_TEMP/autoskill-release-result"
+          node scripts/publish-release.mts --build "$RUNNER_TEMP/autoskill-bundles" --proof "$RUNNER_TEMP/autoskill-release-proof" --result "$RUNNER_TEMP/autoskill-release-result"
       - name: Record publication result on main
         if: always()
         env:
@@ -193,7 +193,7 @@ jobs:
         run: |
           git fetch origin main
           git switch -C main origin/main
-          node scripts/record-release-result.mjs --result "$RUNNER_TEMP/autoskill-release-result" --proof "$RUNNER_TEMP/autoskill-release-proof"
+          node scripts/record-release-result.mts --result "$RUNNER_TEMP/autoskill-release-result" --proof "$RUNNER_TEMP/autoskill-release-proof"
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add reports docs
