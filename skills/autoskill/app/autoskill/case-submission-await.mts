@@ -306,6 +306,23 @@ function extractExistingCasePlanMeta(
   return { planId: !isBatch ? fallbackPlanCase : null, folderPath: null };
 }
 
+function extractDesignCaseIdFromCase(caseObj: CaseRecord | undefined): string | null {
+  if (!caseObj) return null;
+  const binding = caseObj.extensions?.design_binding;
+  const bindingCaseId = typeof binding?.case_id === 'string' && binding.case_id.trim()
+    ? binding.case_id.trim()
+    : null;
+  const testCaseDoc = caseObj.extensions?.test_case_document;
+  const docSource = testCaseDoc && isRecord(testCaseDoc.source) ? testCaseDoc.source : null;
+  const planCaseId = docSource?.kind === 'case_plan' && typeof docSource.case_id === 'string' && docSource.case_id.trim()
+    ? docSource.case_id.trim()
+    : null;
+  const bindingDesignId = typeof binding?.design_id === 'string' && binding.design_id.trim()
+    ? binding.design_id.trim()
+    : null;
+  return bindingCaseId ?? planCaseId ?? bindingDesignId ?? null;
+}
+
 export function buildIdempotentTaskReceipt(
   existingTask: CandidateTask,
   {
@@ -326,6 +343,11 @@ export function buildIdempotentTaskReceipt(
     runIds?: string[];
   },
 ): JsonRecord {
+  const casesList = existingTask.cases ?? [];
+  const caseIdMap: Array<{ design_case_id: string | null; published_case_id: string }> = casesList.map((c) => ({
+    design_case_id: extractDesignCaseIdFromCase(c),
+    published_case_id: c.id,
+  }));
   const tail: JsonRecord = {
     run_id: runIds[0] ?? null,
     run_ids: [...runIds],
@@ -333,18 +355,21 @@ export function buildIdempotentTaskReceipt(
     ...(deferredVerify !== null ? { deferred_verify: deferredVerify } : {}),
     published_ids: [...publishedIds],
     resolved_case_ids: existingIdsList,
+    case_id_map: caseIdMap,
     unpublished: { ...unpublished },
     idempotent: true,
   };
   if (isBatch) {
     return {
       candidate_id: existingTask.id,
-      case_ids: (existingTask.cases ?? []).map((c) => c.id),
-      cases: (existingTask.cases ?? []).map((c) => {
+      case_ids: casesList.map((c) => c.id),
+      cases: casesList.map((c) => {
         const testCaseDoc = c.extensions?.test_case_document;
         const docSource = testCaseDoc && isRecord(testCaseDoc.source) ? testCaseDoc.source : null;
         return {
           case_id: c.id,
+          design_case_id: extractDesignCaseIdFromCase(c),
+          published_case_id: c.id,
           action: status === 'staged' ? 'create' : resolveExistingCaseAction(existingTask, c, true),
           revision: c.revision,
           plan: status === 'staged' ? null : (docSource?.kind === 'case_plan' ? (docSource.case_id ?? null) : null),
@@ -353,10 +378,12 @@ export function buildIdempotentTaskReceipt(
       ...tail,
     };
   }
-  const firstCase = existingTask.cases?.[0];
+  const firstCase = casesList[0];
   return {
     candidate_id: existingTask.id,
     case_id: existingIdsList[0] ?? firstCase?.id ?? null,
+    design_case_id: extractDesignCaseIdFromCase(firstCase),
+    published_case_id: existingIdsList[0] ?? firstCase?.id ?? null,
     action: existingTask.source?.action ?? resolveExistingCaseAction(existingTask, firstCase, false),
     revision: firstCase?.revision ?? 1,
     ...tail,

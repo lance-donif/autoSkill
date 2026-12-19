@@ -403,7 +403,11 @@ function writeInternal(projectId: string, file: unknown, {
       outOfScope: normalizedOutOfScope,
     },
   )) as CoverageReportLike;
-  if (strictStructure && !normalizedDesign.legacy && !coverageReport.passed) {
+  const designGate: unknown = coverageReport.gates?.design;
+  const designGatePassed = isPlainRecord(designGate) && typeof designGate.passed === 'boolean'
+    ? designGate.passed
+    : Boolean(coverageReport.passed);
+  if (strictStructure && !normalizedDesign.legacy && !designGatePassed) {
     const rawBlockers = coverageReport.gates?.design?.blockers;
     const designBlockers = Array.isArray(rawBlockers)
       ? rawBlockers

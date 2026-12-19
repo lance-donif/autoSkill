@@ -209,7 +209,14 @@ describe('Unified Risk Profile + Branch Quota + Red-Team QA Depth Audit Pipeline
     assert.ok(gapTypes.has('missing_hidden_or_boundary_assertion'));
 
     const round2Cases = [
-      ...round1Cases,
+      ...round1Cases.filter((c) => c.id !== 'TC-UI-002'),
+      makeUiCase({
+        id: 'TC-UI-002',
+        url: 'http://127.0.0.1:8799/web/iframes.html',
+        title: '表单提交后展示提交结果',
+        actions: [{ action: 'click', target: '提交按钮' }],
+        assertions: [{ assertion: 'contains', target: '结果区', expected: '提交成功' }],
+      }),
       makeUiCase({
         id: 'TC-UI-004',
         url: 'http://127.0.0.1:8799/web/alerts.html',
