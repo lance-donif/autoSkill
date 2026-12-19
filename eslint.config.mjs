@@ -2,7 +2,7 @@
 // Note: typescript-eslint 8.76.x declares peerDependencies.typescript "<6.1.0" and does
 // not yet support TypeScript 7.1.2. Explicit `any`, `@ts-ignore`, `@ts-nocheck`, and
 // non-erasable TS syntax are enforced by `npm run lint:ts` (scripts/check-ts-strict.mts)
-// alongside `npm run typecheck` (tsc --noEmit).
+// alongside `pnpm run typecheck` (tsrs --noEmit).
 export default [
   {
     ignores: [

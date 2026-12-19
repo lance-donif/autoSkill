@@ -6,7 +6,7 @@
 
 - **技术栈**：Node.js `>=24`（原生执行 `.mts` 类型擦除）、**TypeScript `7.1.2`**（`strict: true` + `erasableSyntaxOnly: true`）、**pnpm `12.30.1`**、ESLint `10.17.0`、DeepSeek Harness 插件（`dsh-plugin-autoskill`）
 - **包管理器**：统一使用 `pnpm`（禁止新增 `package-lock.json`，使用 `pnpm install` / `pnpm run`）
-- **TypeScript 静态检查**：`pnpm run lint:ts`（零依赖严格校验，CI 门禁） / `pnpm run typecheck`（`tsc --noEmit`） / `pnpm run lint:eslint`（ESLint 10）
+- **TypeScript 静态检查**：`pnpm run lint:ts`（零依赖严格校验，CI 门禁） / `pnpm run typecheck`（`tsrs --noEmit`） / `pnpm run lint:eslint`（ESLint 10）
 - **规则检查**：`pnpm run check:fast`（仅检查改动文件） / `pnpm run check`（全量检查）
 - **静态检查**：`pnpm run lint:landmines`
 - **单元测试**：`pnpm run test:unit:fast` / `pnpm run test:unit`（单文件调试：`node --test <file>`）
@@ -68,4 +68,4 @@
 - **严禁使用 `any`**：禁止 `: any`、`as any`、`<any>`、`any[]`、`Array<any>`、`Promise<any>`、`Record<K, any>` 等任何显式或隐式 `any`；外部未知输入统一使用 `unknown` 并通过类型守卫收窄。
 - **严禁绕过类型检查**：禁止使用 `@ts-ignore` 与 `@ts-nocheck`。
 - **Node 24 原生兼容**：所有 `.mts` 模块必须遵守 `erasableSyntaxOnly: true`（禁止 `enum` 与 `namespace`，统一使用 `as const` 对象 + 联合类型与 ES Modules）。
-- **工具链兼容性**：当前锁定最新 `typescript@7.1.2`（`typescript-eslint@8.76.0` 尚只声明支持 `<6.1.0`）；显式 `any`、禁用指令、非可擦除语法与断链相对导入统一由 `pnpm run lint:ts`（`scripts/check-ts-strict.mts`）与 `pnpm run typecheck`（`tsc --noEmit`）强制校验。
+- **工具链兼容性**：当前锁定最新 `tsrs@7.1.0`（Oxc TypeScript Rust 编译器，内置 TS 7.1.2 类型检查；`typescript-eslint@8.76.0` 尚只声明支持 `<6.1.0`）；显式 `any`、禁用指令、非可擦除语法与断链相对导入统一由 `pnpm run lint:ts`（`scripts/check-ts-strict.mts`）与 `pnpm run typecheck`（`tsrs --noEmit`）强制校验。

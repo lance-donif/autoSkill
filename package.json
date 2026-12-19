@@ -63,7 +63,7 @@
     "verify:cli-matrix": "node scripts/verify-cli-matrix.mts",
     "verify:api-perf": "node scripts/audit-api-perf.mts",
     "verify:mock-platform": "node scripts/verify-mock-platform.mts --fast",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsrs --noEmit",
     "lint:ts": "node scripts/check-ts-strict.mts",
     "lint:eslint": "eslint ."
   },
@@ -83,9 +83,9 @@
   },
   "devDependencies": {
     "@anomaly/tear": "0.3.1",
-    "typescript": "^7.1.2",
+    "@types/node": "^26.6.12",
     "eslint": "^10.17.0",
-    "@types/node": "^26.6.12"
+    "tsrs": "7.1.0"
   },
   "packageManager": "pnpm@12.30.1"
 }
