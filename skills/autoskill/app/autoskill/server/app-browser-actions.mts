@@ -19,7 +19,7 @@ import { HttpException, JSONResponse, Response, extractRequestIdentity } from '.
 import * as jev from '../jev.mts';
 import { navigationCommands } from '../recorder/navigation.mts';
 import * as jevExplore from '../jev-explore.mts';
-import { actInFrame, appendNestedFrames, clearedBlockingDialog, drainPageFeed, fallbackDomToggleClick, hitCss, leaveGuardedPage, locatorCss, observePageChange, pageLevelContains, parseRawSnapshotQuery, pointInFrame, probeCoveredTarget, rawBrowserAuthTransfer, rawBrowserCaptcha, readOpenLayer, sameSnapshotViewUrl, settleNativeDialogs, sliceSnapshotInMemory } from './app-browser-page.mts';
+import { actInFrame, appendNestedFrames, clearedBlockingDialog, countVisibleSnapshotRefs, drainPageFeed, fallbackDomToggleClick, hitCss, leaveGuardedPage, locatorCss, normalizeSnapshotText, observePageChange, pageLevelContains, parseRawSnapshotQuery, pointInFrame, probeCoveredTarget, rawBrowserAuthTransfer, rawBrowserCaptcha, readOpenLayer, sameSnapshotViewUrl, settleNativeDialogs, sliceSnapshotInMemory, snapshotShortHash } from './app-browser-page.mts';
 import { MAX_BROWSER_ENV_FAILURES, RAW_LAUNCH_COMMANDS, cancelAbandonTimer, cancelBrowserIdleTimer, clearBrowserMode, computeDshStepStatus, findHistoricalNavigationPath, listProjectNavigationPaths, needsBrowserRestart, projectWantsInsecureTls, rawBrowserDiscover, rawBrowserLaunch, readBrowserMode, resolveOrAutoBindProject, savedCases, touchBrowserIdleTimer, withRawBrowserQueue, writeBrowserMode } from './app-browser-state.mts';
 import { MODAL_DISMISS_TEXT_RE, NOTICE_RESET_OPS, PAGE_CHANGE_OPS, PAGE_VIEW_INVALIDATING_OPS, RAW_ALLOWED_COMMANDS, RAW_DENIED, RAW_DENIED_FLAGS, RAW_FIXED_THREE_ARG_OPS, RAW_INTERACTIVE_OPS, RAW_TARGETED_NO_VAL, RAW_TARGETED_WITH_VAL, REF_VALIDATED_WRITE_OPS, autoDistillDiagFindings, browserErrorResponse, buildSavedPrefixes, callKnowledgeSync, executeCaseSubmitHandler, extractRecentNavFromDraft, extractRulesByKind, originOfParts, pageViewBudget, pageViews, parseDiagRecentArg, pause, recentFrameContext, recentNotices, replayRetries, resolveBoundTaskSession, setBoundedMap, setPageView, toAgentSelector } from './app-common.mts';
 
@@ -928,7 +928,11 @@ export async function runSubBrowserRaw(subBody: JsonRecord, request: ActionHttpR
       let parsed: JsonRecord = {};
       try {
         parsed = res.content?.length ? JSON.parse(res.content.toString('utf8')) : {};
-      } catch { /* ignore malformed response payload */ }
+      } catch (parseErr) {
+        const reason = parseErr instanceof Error ? parseErr.message : String(parseErr);
+        console.warn('[autoskill:browser-actions] malformed JSON response payload:', reason);
+        parsed = { parse_error: true, parse_error_reason: reason };
+      }
       if (res.status_code >= 400 || parsed?.ok === false) {
         return {
           ok: false,
@@ -1673,12 +1677,14 @@ export async function executeBrowserRaw(body: unknown, request: ActionHttpReques
     const forceFullFetch = Boolean(
       snapQuery
       && !snapQuery.hasSelector
-      && (snapQuery.full || snapQuery.isPartialSlice || (isDshHost && args.slice(1).every((flag: string) => flag === '-c' || flag === '--full'))),
+      && (snapQuery.full || snapQuery.force || snapQuery.isPartialSlice || (isDshHost && args.slice(1).every((flag: string) => flag === '-c' || flag === '--full' || flag === '--force'))),
     );
     const fullView = Boolean(
       snapQuery && !snapQuery.hasSelector && !snapQuery.isPartialSlice && !snapQuery.interactive && !snapQuery.hasDepth && !snapQuery.delta,
     );
-    const callArgs = forceFullFetch ? ['snapshot', '-c'] : args;
+    const callArgs = forceFullFetch
+      ? ['snapshot', '-c']
+      : (snapQuery?.force ? args.filter((tok: string) => tok !== '--force') : args);
     let pageMessages: string[] = [];
     let leaveNotices: string[] = [];
     if (args[0] === 'captcha') {
@@ -1982,14 +1988,31 @@ export async function executeBrowserRaw(body: unknown, request: ActionHttpReques
       }
       if (fullView && isRecord(result) && typeof result.snapshot === 'string') {
         const known = pageViews.get(viewKey);
+        const normPrev = typeof known?.seen === 'string' ? normalizeSnapshotText(known.seen) : '';
+        const normNew = normalizeSnapshotText(result.snapshot);
+        const snapshotHash = snapshotShortHash(normNew);
+        const visibleCount = countVisibleSnapshotRefs(result.snapshot);
         setPageView(viewKey, {
           url: viewUrl,
           lines: result.snapshot.split('\n'),
           text: result.snapshot,
           seen: result.snapshot,
         });
-        if (isDshHost && !snapQuery?.full && !args.includes('--full') && known?.seen === result.snapshot && known?.url === viewUrl) {
-          return { ok: true, data: { origin: result.origin, unchanged: true, note: '页面与上次快照相同；要重看全文用 ["snapshot","--full"]', ...noticed } };
+        const isForceOrFull = Boolean(snapQuery?.full || snapQuery?.force || args.includes('--full') || args.includes('--force'));
+        const sameUrl = Boolean(known?.url && viewUrl && sameSnapshotViewUrl(known.url, viewUrl));
+        if (!isForceOrFull && normPrev && normPrev === normNew && sameUrl) {
+          return {
+            ok: true,
+            data: {
+              unchanged: true,
+              url: viewUrl || snapUrl || String(result.origin || ''),
+              origin: result.origin ?? viewUrl,
+              snapshot_hash: snapshotHash,
+              visible_count: visibleCount,
+              message: '与上次快照一致（未变化），如需全文请传 --full 或 --grep',
+              ...noticed,
+            },
+          };
         }
       }
       return {

@@ -237,8 +237,9 @@ function parseStructuredMarkdown(rawText: string): Map<string, KnowledgeEntry> {
       if (rec && typeof rec.key === 'string' && rec.key) {
         entries.set(rec.key, rec as KnowledgeEntry);
       }
-    } catch {
-      // Ignore malformed marker line.
+    } catch (parseErr) {
+      const reason = parseErr instanceof Error ? parseErr.message : String(parseErr);
+      console.warn(`[autoskill:knowledge-sync] skipping malformed marker line: ${reason}`);
     }
   }
   return entries;

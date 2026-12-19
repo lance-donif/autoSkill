@@ -51,7 +51,7 @@ export interface ParsedSnapshotArgs {
   limit: number | null;
 }
 
-function parseSnapshotPositiveInt(raw: unknown, label: string, noun = '深度'): number {
+export function parseSnapshotPositiveInt(raw: unknown, label: string, noun = '深度'): number {
   const text = String(raw ?? '').trim();
   const parsed = Number.parseInt(text, 10);
   if (!/^(?:0|[1-9]\d*)$/.test(text) || !Number.isInteger(parsed) || parsed <= 0) {
@@ -60,7 +60,7 @@ function parseSnapshotPositiveInt(raw: unknown, label: string, noun = '深度'):
   return parsed;
 }
 
-function parseSnapshotNonNegInt(raw: unknown, label: string): number {
+export function parseSnapshotNonNegInt(raw: unknown, label: string): number {
   const text = String(raw ?? '').trim();
   const parsed = Number.parseInt(text, 10);
   if (!/^(?:0|[1-9]\d*)$/.test(text) || !Number.isInteger(parsed) || parsed < 0) {
@@ -69,13 +69,13 @@ function parseSnapshotNonNegInt(raw: unknown, label: string): number {
   return parsed;
 }
 
-function parseSnapshotSelector(raw: unknown, label: string): string {
+export function parseSnapshotSelector(raw: unknown, label: string): string {
   const trimmed = String(raw ?? '').trim();
   if (!trimmed) throw new RecordError(`snapshot ${label} 需要非空 CSS 选择器`);
   return trimmed;
 }
 
-function parseSnapshotGrep(raw: unknown, label = '--grep'): string {
+export function parseSnapshotGrep(raw: unknown, label = '--grep'): string {
   if (raw === undefined || raw === null || typeof raw === 'boolean') {
     throw new RecordError(`snapshot ${label} 需要非空匹配关键词`);
   }
@@ -200,12 +200,12 @@ export interface CompactableStep {
   tabs?: unknown;
 }
 
-function normUrl(url: string): string {
+export function normUrl(url: string): string {
   const cleaned = (url || '').split('#', 1)[0]?.replace(/\/+$/, '') ?? '';
   return cleaned || ((url || '').trim().startsWith('/') ? '/' : '');
 }
 
-function stepPassed(step: CompactableStep): boolean | null {
+export function stepPassed(step: CompactableStep): boolean | null {
   if (!step.assertion) return null;
   if (step.recording_result && typeof step.recording_result === 'object' && Object.hasOwn(step.recording_result, 'passed')) {
     return Boolean(step.recording_result.passed);
@@ -213,7 +213,7 @@ function stepPassed(step: CompactableStep): boolean | null {
   return Object.hasOwn(step, 'passed') ? Boolean(step.passed) : true;
 }
 
-function fillTargetSignature(step: CompactableStep): string | null {
+export function fillTargetSignature(step: CompactableStep): string | null {
   if (step?.action !== 'fill') return null;
   const ctx = JSON.stringify(step.context ?? []);
   if (Array.isArray(step.locators) && step.locators.length > 0) return `loc:${ctx}:${JSON.stringify(step.locators)}`;
@@ -225,7 +225,7 @@ function fillTargetSignature(step: CompactableStep): string | null {
 }
 
 export function compactReplaySteps<StepT extends CompactableStep>(
-  rec: { steps?: StepT[]; start_url?: string; approved_entry?: string },
+  rec: { steps?: StepT[]; start_url?: string | null; approved_entry?: string | null },
 ): StepT[] {
   let steps = [...(rec.steps ?? [])];
   if (!steps.length) return steps;

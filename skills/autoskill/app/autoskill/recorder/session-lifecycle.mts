@@ -29,6 +29,8 @@ import { AttachedPage } from './context.mts';
 import * as networkEvidence from './network-evidence.mts';
 import { fitWindow, settlePostLoginModals } from './session-actions.mts';
 import { PageProbe } from './session-locators.mts';
+import { compactReplaySteps } from './session-primitives.mts';
+export { compactReplaySteps };
 import { observeTabs, openUrl, pageState, settledSnapshot, snapshot } from './session-snapshot.mts';
 import {
   RecordError,
@@ -38,7 +40,6 @@ import {
   errorMessage,
   identity,
   isRecord,
-  normUrl,
   readCurrentBrowserUrl,
   recFile,
   recordingDir,
@@ -587,66 +588,6 @@ export async function cancel(): Promise<JsonRecord> {
   if (!retained) capture.discard(handle, recordingDir());
   if (existed || rec) runtimeLog.info('recorder', 'record.cancel', { project_id: rec?.project_id ?? null, meta: { steps: rec?.steps?.length ?? 0 } });
   return { cancelled: existed, ...(retained ? { retained_recording: retained, notes: evidence.error ? [evidence.error] : [] } : {}) };
-}
-
-function stepPassed(step: RecordingStep): boolean | null {
-  if (!step.assertion) return null;
-  if (step.recording_result && typeof step.recording_result === 'object' && Object.hasOwn(step.recording_result, 'passed')) {
-    return Boolean(step.recording_result.passed);
-  }
-  return Object.hasOwn(step, 'passed') ? Boolean(step.passed) : true;
-}
-
-function fillTargetSignature(step: RecordingStep): string | null {
-  if (step?.action !== 'fill') return null;
-  const ctx = JSON.stringify(step.context ?? []);
-  if (Array.isArray(step.locators) && step.locators.length > 0) return `loc:${ctx}:${JSON.stringify(step.locators)}`;
-  if (!Array.isArray(step.locators) || step.locators.length === 0) {
-    if (typeof step.selector === 'string' && step.selector.trim()) return `sel:${ctx}:${step.selector.trim()}`;
-    if (typeof step.target === 'string' && step.target.trim()) return `tgt:${ctx}:${step.target.trim()}`;
-  }
-  return null;
-}
-
-export function compactReplaySteps(rec: Pick<RecordingState, 'steps' | 'start_url' | 'approved_entry'>): RecordingStep[] {
-  let steps = [...(rec.steps ?? [])];
-  if (!steps.length) return steps;
-  const startRel = normUrl(rec.start_url ?? '');
-  const approved = normUrl(rec.approved_entry ?? '');
-  const writeActions = new Set(['fill', 'type', 'select', 'check', 'uncheck', 'captcha', 'upload', 'dialog']);
-  let lastResetIdx = -1;
-  let seenPassingCheck = false;
-  let seenWriteAction = false;
-  steps.forEach((step, idx) => {
-    if (stepPassed(step) === true) seenPassingCheck = true;
-    if (step.action && writeActions.has(step.action)) seenWriteAction = true;
-    if (!seenPassingCheck && !seenWriteAction && (step.action === 'goto' || step.action === 'open')) {
-      const tgt = normUrl(step.url ?? '');
-      if (tgt && (tgt === startRel || tgt === approved)) lastResetIdx = idx;
-    }
-  });
-  if (lastResetIdx >= 0 && lastResetIdx + 1 < steps.length) steps = steps.slice(lastResetIdx + 1);
-  if (steps.some((step) => stepPassed(step) === true)) steps = steps.filter((step) => stepPassed(step) !== false);
-  const compacted: RecordingStep[] = [];
-  for (const step of steps) {
-    const prev = compacted.at(-1);
-    if (prev) {
-      const prevFill = fillTargetSignature(prev);
-      if (prevFill !== null && prevFill === fillTargetSignature(step)) {
-        compacted[compacted.length - 1] = step;
-        continue;
-      }
-      if ((prev.action === 'goto' || prev.action === 'open') && (step.action === 'goto' || step.action === 'open') && !prev.tabs && !step.tabs) {
-        const prevUrl = normUrl(prev.url ?? '');
-        if (prevUrl && prevUrl === normUrl(step.url ?? '')) {
-          compacted[compacted.length - 1] = step;
-          continue;
-        }
-      }
-    }
-    compacted.push(step);
-  }
-  return compacted;
 }
 
 export function buildPlanCaseDocument(

@@ -418,16 +418,57 @@ export function getDiscoveredPlaybooks(browserSession: string, allowedRoutes: st
   return [...merged.values()];
 }
 
+const DISCOVERY_TRUNCATION_HINT_BYTES = 15_900;
+
 export function parseDiscoveryEvalResult(out: unknown): JsonRecord {
   const raw = evalResult(out);
   if (asRecord(raw)) return raw;
-  if (typeof raw === 'string' && raw.trim()) {
+  if (typeof raw === 'string') {
+    const rawLength = raw.length;
+    if (!raw.trim()) {
+      const reason = 'empty_eval_result';
+      console.warn(`[discover] parseDiscoveryEvalResult failed: ${reason} (raw_length=${rawLength})`);
+      return {
+        discovery_parse_error: true,
+        parse_error_reason: reason,
+        raw_length: rawLength,
+        truncated_hint: rawLength >= DISCOVERY_TRUNCATION_HINT_BYTES,
+      };
+    }
     try {
       const parsed: unknown = JSON.parse(raw);
       if (asRecord(parsed)) return parsed;
-    } catch { /* ignore malformed JSON */ }
+      const reason = `non_object_json:${Array.isArray(parsed) ? 'array' : typeof parsed}`;
+      console.warn(`[discover] parseDiscoveryEvalResult failed: ${reason} (raw_length=${rawLength})`);
+      return {
+        discovery_parse_error: true,
+        parse_error_reason: reason,
+        raw_length: rawLength,
+        truncated_hint: rawLength >= DISCOVERY_TRUNCATION_HINT_BYTES,
+      };
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : String(error);
+      const reason = `json_parse_error:${msg}`;
+      const truncatedHint = rawLength >= DISCOVERY_TRUNCATION_HINT_BYTES;
+      console.warn(
+        `[discover] parseDiscoveryEvalResult failed: ${reason} (raw_length=${rawLength}, truncated_hint=${truncatedHint})`,
+      );
+      return {
+        discovery_parse_error: true,
+        parse_error_reason: reason,
+        raw_length: rawLength,
+        truncated_hint: truncatedHint,
+      };
+    }
   }
-  return {};
+  const reason = `unexpected_eval_type:${raw === null ? 'null' : typeof raw}`;
+  console.warn(`[discover] parseDiscoveryEvalResult failed: ${reason}`);
+  return {
+    discovery_parse_error: true,
+    parse_error_reason: reason,
+    raw_length: 0,
+    truncated_hint: false,
+  };
 }
 
 export async function rawBrowserDiscover(
@@ -444,6 +485,14 @@ export async function rawBrowserDiscover(
     timeout: Math.min(timeout, 20),
   });
   const base = parseDiscoveryEvalResult(baseOut);
+  const parseErrorFields: JsonRecord = base.discovery_parse_error === true
+    ? {
+      discovery_parse_error: true,
+      parse_error_reason: base.parse_error_reason,
+      raw_length: base.raw_length,
+      truncated_hint: base.truncated_hint,
+    }
+    : {};
   const visibleControls = Array.isArray(base.visible_controls) ? (base.visible_controls as DiscoveryControl[]) : [];
   const baseKeys = new Set(visibleControls.map((c) => `${String(c.role ?? '')}|${String(c.label ?? '')}|${String(c.selector ?? '')}`));
   const hoverRevealed: JsonRecord[] = [];
@@ -489,6 +538,7 @@ export async function rawBrowserDiscover(
   rememberDiscoveredPlaybooks(browserSession, routePath, requiredPlaybooks);
   return {
     ...assembled,
+    ...parseErrorFields,
     summary: {
       visible_count: assembled.visible_controls.length,
       global_nav_count: Number(base.global_nav_count ?? 0),

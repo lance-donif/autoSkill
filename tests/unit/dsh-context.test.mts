@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { contextBudget, simulateBudgetTier } from '../../plugin/context-budget.mts';
 import { compactionCheckpoint, simulateCompactionRecovery } from '../../plugin/host-compaction.mts';
 import { attachContext } from '../../plugin/host-context.mts';
+import { readRoute, taskRoute } from '../../plugin/host-operations.mts';
 import { HostService } from '../../plugin/host-service.mts';
 import { toolDefinitions } from '../../plugin/host-tools.mts';
 import type { CollectEvidenceResult } from '../../skills/autoskill/app/autoskill/coverage/evidence.mts';
@@ -836,3 +837,142 @@ test('autoskill_read(resource=run) compacts 30-case run response through real re
   assert.equal(parsed.data.test_report.details, undefined);
   assert.deepEqual(parsed.data.published_ids, ['TC-UI-001', 'TC-UI-002']);
 });
+
+test('Leg 44: coverage.gaps defaults compact=true and report read forwards query params', () => {
+  const identity = {
+    host: 'dsh',
+    host_session_id: 'hs-leg44',
+    task_session_id: 'ts-leg44',
+    project_id: 'proj-leg44',
+    binding_token: 'bt-leg44',
+    binding_id: 'bid-leg44',
+  };
+
+  const gapsDefault = taskRoute('coverage.gaps', { project_id: 'proj-leg44' }, identity, 'req-gaps-1');
+  assert.equal(gapsDefault.method, 'POST');
+  assert.match(gapsDefault.path, /compact=true/);
+  assert.equal(gapsDefault.body?.compact, true);
+
+  const gapsFull = taskRoute('coverage.gaps', { project_id: 'proj-leg44', full: true }, identity, 'req-gaps-2');
+  assert.doesNotMatch(gapsFull.path, /compact=true/);
+  assert.match(gapsFull.path, /full=(?:1|true)/);
+  assert.equal(gapsFull.body?.compact, undefined);
+  assert.equal(gapsFull.body?.full, true);
+
+  const reportDefault = readRoute('report', { report_id: 'rep-44' }, { project_id: 'proj-leg44' });
+  assert.equal(reportDefault, '/api/task-reports/rep-44?compact=true');
+
+  const reportPaged = readRoute(
+    'report',
+    { report_id: 'rep-44', limit: 10, cursor: 'c2', full: true },
+    { project_id: 'proj-leg44' },
+  );
+  assert.match(reportPaged, /^\/api\/task-reports\/rep-44\?/);
+  assert.match(reportPaged, /limit=10/);
+  assert.match(reportPaged, /cursor=c2/);
+  assert.match(reportPaged, /full=(?:1|true)/);
+  assert.doesNotMatch(reportPaged, /compact=true/);
+});
+
+test('Leg 44: renderWithGate compacts read(report), case.submit, and run.start unless full=true', async () => {
+  const reportData = {
+    report_id: 'rep-leg44',
+    status: 'completed',
+    summary: '44 checks executed',
+    html: '<html>' + '<div class="row">verbose</div>'.repeat(200) + '</html>',
+    details: Array.from({ length: 30 }, (_, i) => ({
+      id: `item-${i + 1}`,
+      message: `row-${i + 1}`,
+      steps: [{ action: 'click', selector: '#btn' }],
+    })),
+  };
+
+  const readTool = getTool(
+    makeToolService({
+      read: async () => ({
+        version: 1,
+        request_state: 'completed',
+        operation: 'read',
+        resource: 'report',
+        identity: { project_id: 'p1' },
+        data: reportData,
+      }),
+    }),
+    {},
+    'autoskill_read',
+  );
+  const readArgs = { resource: 'report', query: { report_id: 'rep-leg44' } };
+  const readVal = await readTool.execute(readArgs, { agent: { session: { id: 'leg44-report-compact' } } });
+  const readText = renderFirstText(readTool, readArgs, readVal);
+  assert.ok(Buffer.byteLength(readText, 'utf8') < 4000, `Expected compact report <4000 B, got ${Buffer.byteLength(readText, 'utf8')} B`);
+  const readParsed = JSON.parse(readText) as {
+    data: {
+      compact?: boolean;
+      html?: unknown;
+      details?: Array<{ message: string; steps?: unknown }>;
+      details_total?: number;
+      details_truncated?: boolean;
+    };
+  };
+  assert.equal(readParsed.data.compact, true);
+  assert.equal(readParsed.data.html, undefined);
+  assert.equal(readParsed.data.details_total, 30);
+  assert.equal(readParsed.data.details_truncated, true);
+  assert.equal(readParsed.data.details?.length, 20);
+  assert.equal(readParsed.data.details?.[0]?.steps, undefined);
+
+  const readFullArgs = { resource: 'report', query: { report_id: 'rep-leg44', full: true } };
+  const readFullVal = await readTool.execute(readFullArgs, { agent: { session: { id: 'leg44-report-full' } } });
+  const readFullText = renderFirstText(readTool, readFullArgs, readFullVal);
+  const readFullParsed = JSON.parse(readFullText) as { data: { compact?: boolean; html?: string } };
+  assert.equal(readFullParsed.data.compact, undefined);
+  assert.equal(typeof readFullParsed.data.html, 'string');
+
+  const taskTool = getTool(
+    makeToolService({
+      task: async (input) => {
+        const op = String((input as { operation?: string }).operation ?? '');
+        return {
+          version: 1,
+          request_state: 'completed',
+          operation: op,
+          identity: { project_id: 'p1' },
+          data: {
+            status: 'accepted',
+            published_ids: ['TC-001'],
+            raw_html: '<html>' + '<p>bulk</p>'.repeat(180) + '</html>',
+            cases: Array.from({ length: 28 }, (_, i) => ({
+              case_id: `TC-${i + 1}`,
+              steps: [{ type: 'click' }],
+            })),
+          },
+        };
+      },
+    }),
+    {},
+    'autoskill_task',
+  );
+
+  for (const operation of ['case.submit', 'run.start'] as const) {
+    const args = { operation, payload: { project_id: 'p1' } };
+    const value = await taskTool.execute(args, { agent: { session: { id: `leg44-${operation}` } } });
+    const text = renderFirstText(taskTool, args, value);
+    assert.ok(Buffer.byteLength(text, 'utf8') < 4000, `Expected compact ${operation} <4000 B, got ${Buffer.byteLength(text, 'utf8')} B`);
+    const parsed = JSON.parse(text) as {
+      data: {
+        compact?: boolean;
+        raw_html?: unknown;
+        cases?: Array<{ case_id: string; steps?: unknown }>;
+        cases_total?: number;
+        cases_truncated?: boolean;
+      };
+    };
+    assert.equal(parsed.data.compact, true);
+    assert.equal(parsed.data.raw_html, undefined);
+    assert.equal(parsed.data.cases_total, 28);
+    assert.equal(parsed.data.cases_truncated, true);
+    assert.equal(parsed.data.cases?.length, 20);
+    assert.equal(parsed.data.cases?.[0]?.steps, undefined);
+  }
+});
+

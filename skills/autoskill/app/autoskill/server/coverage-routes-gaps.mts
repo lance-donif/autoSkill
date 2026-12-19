@@ -6,6 +6,8 @@ import { PageError } from '../paging.mts';
 import {
   buildProjectCoverage,
   ensureGapCounts,
+  normalizeRouteOrKey,
+  resolveCoverageGroupKey,
   toStableNodeId,
   type GapCounts,
   type PriorityCounts,
@@ -208,36 +210,6 @@ function nonEmptyStr(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
 
-function normalizeRouteOrKey(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return '';
-  if (/^https?:\/\//i.test(trimmed)) {
-    try {
-      const parsed = new URL(trimmed);
-      return parsed.pathname || '/';
-    } catch {
-      return trimmed;
-    }
-  }
-  return trimmed;
-}
-
-function resolveGapGroupKey(item: JsonRecord): string {
-  const candidates = [
-    item.route,
-    item.page_url,
-    item.page,
-    item.module,
-    item.feature_id,
-    item.feature_name,
-  ];
-  for (const cand of candidates) {
-    const str = normalizeRouteOrKey(nonEmptyStr(cand));
-    if (str) return str;
-  }
-  return '__ungrouped__';
-}
-
 function extractGapQueryOptions(
   request: HttpRequestLike | null | undefined,
   body: unknown,
@@ -376,7 +348,7 @@ function matchesGapFilters(item: JsonRecord, opts: GapQueryOptions): boolean {
     }
   }
   if (opts.hasNodeIdFilter || opts.hasRouteFilter) {
-    const groupKey = resolveGapGroupKey(item);
+    const groupKey = resolveCoverageGroupKey(item);
     if (opts.hasNodeIdFilter && !opts.nodeIdSet.has(toStableNodeId(groupKey))) return false;
     if (opts.hasRouteFilter && !opts.routeSet.has(groupKey)) return false;
   }

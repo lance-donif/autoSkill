@@ -1,7 +1,10 @@
 // Schema constants, shared types, and pure normalization/merge helpers for plan sheets.
 import { resolve } from 'node:path';
+import { normalizeRoutePath } from './core/url.mts';
 import * as executionInputs from './execution-inputs.mts';
 import { isFile, sha256File } from './files.mts';
+
+export { normalizeRoutePath };
 
 export type JsonRecord = Record<string, unknown>;
 
@@ -490,35 +493,6 @@ export function documentHash(sourceDoc: string | null | undefined): string | nul
   const file = resolve(String(sourceDoc));
   if (!isFile(file)) throw new Error(`找不到需求文档：${file}`);
   return String(sha256File(file));
-}
-
-export function normalizeRoutePath(raw: unknown): string {
-  if (typeof raw !== 'string') return '';
-  const text = raw.trim();
-  if (!text || text === 'about:blank' || text.startsWith('chrome-error:')) return '';
-  if (/^https?:\/\//i.test(text)) {
-    try {
-      const parsed = new URL(text);
-      const basePath = (parsed.pathname || '/').replace(/\/+$/, '') || '/';
-      const hashRaw = parsed.hash && /^#!?\//.test(parsed.hash) ? parsed.hash.split('?')[0] ?? '' : '';
-      const hash = hashRaw.replace(/\/+$/, '');
-      return hash ? `${basePath === '/' ? '/' : basePath}${hash}` : basePath;
-    } catch {
-      return '';
-    }
-  }
-  if (text.startsWith('/')) {
-    const qIdx = text.indexOf('?');
-    const hashIdx = text.indexOf('#');
-    if (hashIdx !== -1 && /^#!?\//.test(text.slice(hashIdx))) {
-      const basePart = text.slice(0, qIdx !== -1 && qIdx < hashIdx ? qIdx : hashIdx).replace(/\/+$/, '') || '/';
-      const hashPart = (text.slice(hashIdx).split('?')[0] ?? '').replace(/\/+$/, '');
-      return `${basePart === '/' ? '/' : basePart}${hashPart}`;
-    }
-    const clean = (text.split(/[?#]/, 1)[0] ?? '').replace(/\/+$/, '');
-    return clean || '/';
-  }
-  return '';
 }
 
 export function collectInputRoutes(

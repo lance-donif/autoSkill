@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
@@ -43,6 +44,7 @@ type StorageCookie = Parameters<ReturnType<Awaited<ReturnType<typeof chromium.co
 
 interface SnapshotQuery {
   full: boolean;
+  force: boolean;
   hasSelector: boolean;
   interactive: boolean;
   delta: boolean;
@@ -651,8 +653,22 @@ export function sameSnapshotViewUrl(urlA: unknown, urlB: unknown): boolean {
   return norm(urlA) === norm(urlB);
 }
 
+export function normalizeSnapshotText(text: string): string {
+  return text.replace(/\r\n?/g, '\n').split('\n').map((line) => line.replace(/[ \t]+$/g, '')).join('\n').trim();
+}
+
+export function snapshotShortHash(normalizedText: string): string {
+  return createHash('sha256').update(normalizedText, 'utf8').digest('hex').slice(0, 12);
+}
+
+export function countVisibleSnapshotRefs(text: string): number {
+  const matches = text.match(/\[ref=e\d+\]/g);
+  return matches ? matches.length : 0;
+}
+
 export function parseRawSnapshotQuery(args: string[]): SnapshotQuery {
   let full = false;
+  let force = false;
   let hasSelector = false;
   let interactive = false;
   let delta = false;
@@ -666,6 +682,8 @@ export function parseRawSnapshotQuery(args: string[]): SnapshotQuery {
     const tok = rest[i] ?? '';
     if (tok === '--full') {
       full = true;
+    } else if (tok === '--force') {
+      force = true;
     } else if (tok === '-s' || tok === '--selector' || tok.startsWith('--selector=')) {
       hasSelector = true;
       if (tok === '-s' || tok === '--selector') i += 1;
@@ -714,7 +732,7 @@ export function parseRawSnapshotQuery(args: string[]): SnapshotQuery {
   }
   const hasSliceOrGrep = grep !== null || offset !== null || limit !== null;
   const isPartialSlice = !hasSelector && !interactive && !hasDepth && hasSliceOrGrep;
-  return { full, hasSelector, interactive, delta, hasDepth, grep, context, offset, limit, isPartialSlice };
+  return { full, force, hasSelector, interactive, delta, hasDepth, grep, context, offset, limit, isPartialSlice };
 }
 
 export function fallbackFilterSnapshotText(fullText: unknown, options: SnapshotSliceOptions = {}): JsonRecord {

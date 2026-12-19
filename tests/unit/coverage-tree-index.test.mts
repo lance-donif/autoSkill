@@ -2,12 +2,15 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   buildCoverageTreeIndex,
+  normalizeRouteOrKey,
   projectCoverageStatusCompact,
   projectCoverageTreeNodeDetail,
+  resolveCoverageGroupKey,
   toStableNodeId,
   type CoverageTreeNode,
 } from '../../skills/autoskill/app/autoskill/server/coverage-routes-matrix.mts';
 import { paginateCoverageGaps } from '../../skills/autoskill/app/autoskill/server/coverage-routes-gaps.mts';
+import { parseDiscoveryEvalResult } from '../../skills/autoskill/app/autoskill/server/app-browser-state.mts';
 
 function makeSeededPrng(seed: number): () => number {
   let state = seed >>> 0;
@@ -325,4 +328,84 @@ describe('Coverage L0 -> L1 Tree Index Projection & Node Filter', () => {
       );
     }
   });
+
+  it('produces identical groupKey and node_id across matrix and gaps for diverse route/URL/fallback samples', () => {
+    const samples: Array<{ item: Record<string, unknown>; expectedKey: string }> = [
+      { item: { route: 'http://127.0.0.1:8822/iframes.html?x=1' }, expectedKey: '/iframes.html' },
+      { item: { page_url: 'https://example.com/mouse_interaction.html' }, expectedKey: '/mouse_interaction.html' },
+      { item: { page: '/formPage.html' }, expectedKey: '/formPage.html' },
+      { item: { module: 'MOD_ALERTS' }, expectedKey: 'MOD_ALERTS' },
+      { item: { feature_id: 'F-99' }, expectedKey: 'F-99' },
+      { item: {}, expectedKey: '__ungrouped__' },
+    ];
+
+    assert.equal(normalizeRouteOrKey('http://127.0.0.1:8822/'), '/');
+    assert.equal(normalizeRouteOrKey('  /plain  '), '/plain');
+
+    const cov = buildSyntheticCoverage({ seed: 101, routeCount: 1, rowCount: 0, gapCount: 0 });
+    cov.matrix = samples.map((s, idx) => ({
+      ...s.item,
+      scenario_id: `SC-P-${idx}`,
+      status: 'covered_pass',
+    }));
+    cov.gaps = {
+      total: samples.length,
+      items: samples.map((s, idx) => ({
+        ...s.item,
+        gap_id: `G-P-${idx}`,
+        priority: 'P1',
+        category: 'negative',
+      })),
+    };
+
+    const { allNodes } = buildCoverageTreeIndex(cov);
+    assert.equal(allNodes.length, samples.length);
+
+    for (const s of samples) {
+      const groupKey = resolveCoverageGroupKey(s.item);
+      const nodeId = toStableNodeId(groupKey);
+      assert.equal(groupKey, s.expectedKey);
+
+      const nodeDetail = projectCoverageTreeNodeDetail(cov, { nodeId });
+      assert.equal(nodeDetail.rows_total, 1);
+      assert.equal(nodeDetail.gaps_total, 1);
+
+      const gapsRes = paginateCoverageGaps(cov, {
+        body: { compact: true, node_id: nodeId, all: true },
+      });
+      const gapsData = gapsRes.gaps as { filtered_total: number; items: Array<Record<string, unknown>> };
+      assert.equal(gapsData.filtered_total, 1);
+      assert.equal(gapsData.items.length, 1);
+    }
+  });
 });
+
+describe('parseDiscoveryEvalResult explicit diagnostics', () => {
+  it('flags truncated malformed JSON with discovery_parse_error=true and truncated_hint=true', () => {
+    const truncated = `{"url":"http://127.0.0.1:8822/iframes.html","visible_controls":[${'a'.repeat(15_936)}`;
+    assert.equal(truncated.length, 16_000);
+
+    const parsed = parseDiscoveryEvalResult({ result: truncated });
+    assert.equal(parsed.discovery_parse_error, true);
+    assert.equal(parsed.truncated_hint, true);
+    assert.equal(parsed.raw_length, 16_000);
+    assert.equal(typeof parsed.parse_error_reason, 'string');
+    assert.ok(String(parsed.parse_error_reason).startsWith('json_parse_error:'));
+  });
+
+  it('flags short malformed JSON, empty output, and non-object JSON without silent empty objects', () => {
+    const shortBad = parseDiscoveryEvalResult({ result: '{bad' });
+    assert.equal(shortBad.discovery_parse_error, true);
+    assert.equal(shortBad.truncated_hint, false);
+    assert.equal(shortBad.raw_length, 4);
+
+    const empty = parseDiscoveryEvalResult({ result: '   ' });
+    assert.equal(empty.discovery_parse_error, true);
+    assert.equal(empty.parse_error_reason, 'empty_eval_result');
+
+    const valid = parseDiscoveryEvalResult({ result: '{"url":"/ok.html","visible_controls":[]}' });
+    assert.equal(valid.discovery_parse_error, undefined);
+    assert.equal(valid.url, '/ok.html');
+  });
+});
+

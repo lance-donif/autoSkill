@@ -478,7 +478,7 @@ function nonEmptyStr(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
 
-function normalizeRouteOrKey(raw: string): string {
+export function normalizeRouteOrKey(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
   if (/^https?:\/\//i.test(trimmed)) {
@@ -492,7 +492,7 @@ function normalizeRouteOrKey(raw: string): string {
   return trimmed;
 }
 
-function resolveGroupKey(item: JsonRecord): string {
+export function resolveCoverageGroupKey(item: JsonRecord): string {
   const candidates = [
     item.route,
     item.page_url,
@@ -536,7 +536,7 @@ export function buildCoverageTreeIndex(
 
   const matrixRows = asRecordArray(cov.matrix);
   for (const row of matrixRows) {
-    const key = resolveGroupKey(row);
+    const key = resolveCoverageGroupKey(row);
     const node = ensureBucket(key);
     node.total += 1;
     const status = nonEmptyStr(row.status).toLowerCase();
@@ -549,7 +549,7 @@ export function buildCoverageTreeIndex(
 
   const gapCounts = ensureGapCounts(asRecord(cov.gaps));
   for (const gap of gapCounts.items) {
-    const key = resolveGroupKey(gap);
+    const key = resolveCoverageGroupKey(gap);
     const node = ensureBucket(key);
     node.gap_count += 1;
   }
@@ -585,7 +585,7 @@ function matchesTreeFilter(item: JsonRecord, filter: TreeNodeFilter): boolean {
   const fRoute = normalizeRouteOrKey(nonEmptyStr(filter.route));
   const fModule = nonEmptyStr(filter.module);
   const fFeatureId = nonEmptyStr(filter.featureId);
-  const groupKey = resolveGroupKey(item);
+  const groupKey = resolveCoverageGroupKey(item);
   if (fNodeId && toStableNodeId(groupKey) !== fNodeId) return false;
   if (fRoute && groupKey !== fRoute) return false;
   if (fModule && nonEmptyStr(item.module) !== fModule) return false;
@@ -626,8 +626,8 @@ export function projectCoverageTreeNodeDetail(
   const filteredRows = matrixRows.filter((row) => matchesTreeFilter(row, filter));
   const filteredGaps = gapCounts.items.filter((gap) => matchesTreeFilter(gap, filter));
   const matchedKeys = new Set<string>([
-    ...filteredRows.map(resolveGroupKey),
-    ...filteredGaps.map(resolveGroupKey),
+    ...filteredRows.map(resolveCoverageGroupKey),
+    ...filteredGaps.map(resolveCoverageGroupKey),
   ]);
   const fNodeId = nonEmptyStr(filter.nodeId);
   const fRoute = normalizeRouteOrKey(nonEmptyStr(filter.route));

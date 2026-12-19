@@ -11,6 +11,11 @@ import { AttachedPage } from './context.mts';
 import { MARK_CLICKABLES_JS } from './dom-discover.mts';
 import { filterSnapshotLines } from './page-actions.mts';
 import {
+  parseSnapshotArgs,
+  type SnapshotArgsObject,
+} from './session-primitives.mts';
+export { parseSnapshotArgs, type SnapshotArgsObject };
+import {
   INTERACTIVE_QUIET_SETTLE_MS,
   MAX_WAIT_READY_SECONDS,
   PAGE_STATE_JS,
@@ -221,122 +226,6 @@ export async function openUrl(url: string, budget: number): Promise<PageStateRes
   const page = await waitReady(Math.max(5.0, budget - (performance.now() - started) / 1000), problem);
   page.seconds = Math.round(((performance.now() - started) / 1000) * 10) / 10;
   return page;
-}
-
-function parseSnapshotPositiveInt(raw: unknown, label: string, noun = '深度'): number {
-  const text = String(raw ?? '').trim();
-  const parsed = Number.parseInt(text, 10);
-  if (!/^(?:0|[1-9]\d*)$/.test(text) || !Number.isInteger(parsed) || parsed <= 0) {
-    throw new RecordError(`snapshot ${label} 需要正整数${noun}`);
-  }
-  return parsed;
-}
-
-function parseSnapshotNonNegInt(raw: unknown, label: string): number {
-  const text = String(raw ?? '').trim();
-  const parsed = Number.parseInt(text, 10);
-  if (!/^(?:0|[1-9]\d*)$/.test(text) || !Number.isInteger(parsed) || parsed < 0) {
-    throw new RecordError(`snapshot ${label} 需要非负整数`);
-  }
-  return parsed;
-}
-
-function parseSnapshotSelector(raw: unknown, label: string): string {
-  const trimmed = String(raw ?? '').trim();
-  if (!trimmed) throw new RecordError(`snapshot ${label} 需要非空 CSS 选择器`);
-  return trimmed;
-}
-
-function parseSnapshotGrep(raw: unknown, label = '--grep'): string {
-  if (raw === undefined || raw === null || typeof raw === 'boolean') {
-    throw new RecordError(`snapshot ${label} 需要非空匹配关键词`);
-  }
-  const trimmed = String(raw).trim();
-  if (!trimmed) throw new RecordError(`snapshot ${label} 需要非空匹配关键词`);
-  return trimmed;
-}
-
-export interface SnapshotArgsObject {
-  interactive?: boolean;
-  compact?: boolean;
-  urls?: boolean;
-  delta?: boolean;
-  full?: boolean;
-  partial?: boolean;
-  depth?: number | string | null;
-  selector?: string | null;
-  grep?: string | boolean | null;
-  context?: number | string | null;
-  offset?: number | string | null;
-  limit?: number | string | null;
-}
-
-export function parseSnapshotArgs(input: boolean | readonly unknown[] | SnapshotArgsObject = true): ParsedSnapshotArgs {
-  let spec: SnapshotArgsObject = {};
-  if (typeof input === 'boolean') {
-    spec = { interactive: input };
-  } else if (Array.isArray(input)) {
-    let explicitInteractive = false;
-    let sawAll = false;
-    for (let idx = 0; idx < input.length; idx += 1) {
-      const tok = String(input[idx]);
-      if (tok === '--all') { spec.interactive = false; sawAll = true; }
-      else if (tok === '-i' || tok === '--interactive') { spec.interactive = true; explicitInteractive = true; }
-      else if (tok === '-c' || tok === '--compact') spec.compact = true;
-      else if (tok === '-u' || tok === '--urls') spec.urls = true;
-      else if (tok === '--delta') spec.delta = true;
-      else if (tok === '--full') spec.full = true;
-      else if (tok === '-d' || tok === '--depth' || tok.startsWith('--depth=')) {
-        spec.depth = parseSnapshotPositiveInt(tok.includes('=') ? tok.slice(tok.indexOf('=') + 1) : input[++idx], '-d/--depth', '深度');
-      } else if (tok === '-s' || tok === '--selector' || tok.startsWith('--selector=')) {
-        spec.selector = parseSnapshotSelector(tok.includes('=') ? tok.slice(tok.indexOf('=') + 1) : input[++idx], '-s/--selector');
-      } else if (tok === '--grep' || tok.startsWith('--grep=')) {
-        spec.grep = parseSnapshotGrep(tok.includes('=') ? tok.slice(tok.indexOf('=') + 1) : input[++idx], '--grep');
-      } else if (tok === '--context' || tok === '-C' || tok.startsWith('--context=') || tok.startsWith('-C=')) {
-        spec.context = parseSnapshotNonNegInt(tok.includes('=') ? tok.slice(tok.indexOf('=') + 1) : input[++idx], '--context/-C');
-      } else if (tok === '--offset' || tok.startsWith('--offset=')) {
-        spec.offset = parseSnapshotNonNegInt(tok.includes('=') ? tok.slice(tok.indexOf('=') + 1) : input[++idx], '--offset');
-      } else if (tok === '--limit' || tok.startsWith('--limit=')) {
-        spec.limit = parseSnapshotPositiveInt(tok.includes('=') ? tok.slice(tok.indexOf('=') + 1) : input[++idx], '--limit', '行数');
-      } else {
-        throw new RecordError(`未知 snapshot 参数 ${tok}；支持 -i -c --all -u -d <n> -s <selector> --delta --full --grep <pattern> --context/-C <n> --offset <n> --limit <n>`);
-      }
-    }
-    if (spec.compact && !explicitInteractive && !sawAll) spec.interactive = false;
-  } else if (input && typeof input === 'object' && !Array.isArray(input)) {
-    spec = { ...(input as SnapshotArgsObject) };
-    if (spec.depth !== undefined && spec.depth !== null) spec.depth = parseSnapshotPositiveInt(spec.depth, 'depth', '深度');
-    if (spec.selector !== undefined && spec.selector !== null) spec.selector = parseSnapshotSelector(spec.selector, 'selector');
-    if (spec.grep !== undefined && spec.grep !== null) spec.grep = parseSnapshotGrep(spec.grep, '--grep');
-    if (spec.context !== undefined && spec.context !== null) spec.context = parseSnapshotNonNegInt(spec.context, '--context');
-    if (spec.offset !== undefined && spec.offset !== null) spec.offset = parseSnapshotNonNegInt(spec.offset, '--offset');
-    if (spec.limit !== undefined && spec.limit !== null) spec.limit = parseSnapshotPositiveInt(spec.limit, '--limit', '行数');
-  }
-  const compact = Boolean(spec.compact);
-  const interactive = Object.hasOwn(spec, 'interactive') ? Boolean(spec.interactive) : !compact;
-  const urls = Boolean(spec.urls);
-  const delta = Boolean(spec.delta);
-  const depth = typeof spec.depth === 'number' ? spec.depth : null;
-  const selector = typeof spec.selector === 'string' ? spec.selector : null;
-  const grep = typeof spec.grep === 'string' ? spec.grep : null;
-  const context = typeof spec.context === 'number' ? spec.context : 0;
-  const offset = typeof spec.offset === 'number' ? spec.offset : null;
-  const limit = typeof spec.limit === 'number' ? spec.limit : null;
-  const partial = Boolean(spec.partial || grep !== null || offset !== null || limit !== null);
-  const full = partial ? false : Boolean(spec.full);
-  const argv = ['snapshot'];
-  if (interactive) argv.push('-i');
-  if (compact) argv.push('-c');
-  if (urls) argv.push('-u');
-  if (depth !== null) argv.push('-d', String(depth));
-  if (selector !== null) argv.push('-s', selector);
-  if (delta) argv.push('--delta');
-  if (full) argv.push('--full');
-  if (grep !== null) argv.push('--grep', grep);
-  if (context > 0) argv.push('--context', String(context));
-  if (offset !== null) argv.push('--offset', String(offset));
-  if (limit !== null) argv.push('--limit', String(limit));
-  return { argv, interactive, compact, urls, delta, full, partial, depth, selector, grep, context, offset, limit };
 }
 
 function normalizeIncomingRefs(refs: unknown): Record<string, RefEntry> {

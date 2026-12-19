@@ -1356,6 +1356,87 @@ function slimRunResult(value: unknown): unknown {
   return slimRunDataObject(valRec);
 }
 
+const COMPACT_DROP_KEYS = new Set([
+  'html',
+  'raw_html',
+  'raw_response',
+  'content_html',
+  'trace',
+  'stack',
+  'steps',
+  'actions',
+  'assertions',
+  'network_entries',
+  'console_logs',
+  'dom_snapshot',
+  'screenshots',
+]);
+const COMPACT_LIST_KEYS = new Set([
+  'results',
+  'items',
+  'cases',
+  'entries',
+  'sections',
+  'details',
+  'findings',
+  'passed_cases',
+]);
+const COMPACT_LIST_CAP = 20;
+const COMPACT_STR_MAX = 320;
+const COMPACT_OUT_PRESERVE_KEYS = new Set([
+  'run_id',
+  'report_id',
+  'id',
+  'status',
+  'compact',
+  'project_id',
+  'task_id',
+  'published_ids',
+  'published_count',
+  'failed_count',
+  'summary',
+  'error',
+  'code',
+  'message',
+]);
+
+function slimCompactValue(node: unknown, depth: number = 0): unknown {
+  if (typeof node === 'string') {
+    return node.length > COMPACT_STR_MAX ? `${node.slice(0, COMPACT_STR_MAX)}…[truncated ${node.length} chars]` : node;
+  }
+  if (Array.isArray(node)) {
+    const capped = node.length > COMPACT_LIST_CAP ? node.slice(0, COMPACT_LIST_CAP) : node;
+    return capped.map((item) => slimCompactValue(item, depth + 1));
+  }
+  const rec = asRecord(node);
+  if (!rec || depth >= 4) return node;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rec)) {
+    if (COMPACT_DROP_KEYS.has(k)) continue;
+    if (Array.isArray(v) && COMPACT_LIST_KEYS.has(k) && v.length > COMPACT_LIST_CAP) {
+      out[k] = v.slice(0, COMPACT_LIST_CAP).map((item) => slimCompactValue(item, depth + 1));
+      out[`${k}_total`] = v.length;
+      out[`${k}_truncated`] = true;
+      continue;
+    }
+    out[k] = slimCompactValue(v, depth + 1);
+  }
+  return out;
+}
+
+function slimCompactEnvelope(value: unknown): unknown {
+  const valRec = asRecord(value);
+  if (!valRec) return value;
+  const dataRec = asRecord(valRec.data);
+  if (!dataRec) return slimCompactValue(valRec, 0);
+  const slimData = slimCompactValue(dataRec, 0);
+  const slimDataRec = asRecord(slimData);
+  return {
+    ...valRec,
+    data: slimDataRec ? { compact: true, ...slimDataRec } : slimData,
+  };
+}
+
 function renderWithGate(
   value: unknown,
   extraStepStatus: unknown = null,
@@ -1368,7 +1449,16 @@ function renderWithGate(
   const isCoverage = Boolean(valRec && typeof valRec.operation === 'string' && COVERAGE_OPERATION_SET.has(valRec.operation));
   const valData = asRecord(valRec?.data);
   const queryObj = asRecord(args?.query);
-  const wantFullRun = queryObj?.full === true || queryObj?.full === 'true' || queryObj?.include_passed === true || queryObj?.include_passed === 'true';
+  const payloadObj = asRecord(args?.payload);
+  const wantFull = queryObj?.full === true
+    || queryObj?.full === 'true'
+    || payloadObj?.full === true
+    || payloadObj?.full === 'true'
+    || queryObj?.all === true
+    || queryObj?.all === 'true'
+    || payloadObj?.all === true
+    || payloadObj?.all === 'true';
+  const wantFullRun = wantFull || queryObj?.include_passed === true || queryObj?.include_passed === 'true';
   const isRunRead = Boolean(
     !isCoverage
     && !isBrowser
@@ -1378,6 +1468,25 @@ function renderWithGate(
       args?.resource === 'run'
       || valRec.resource === 'run'
       || (valData && (typeof valData.run_id === 'string' || (valData.test_report !== undefined && Array.isArray(valData.results))))
+    ),
+  );
+  const isCompactResourceOrOp = Boolean(
+    !isCoverage
+    && !isBrowser
+    && !isRunRead
+    && !wantFull
+    && valRec
+    && (
+      args?.resource === 'report'
+      || args?.resource === 'knowledge'
+      || args?.resource === 'operation'
+      || args?.operation === 'case.submit'
+      || args?.operation === 'run.start'
+      || valRec.resource === 'report'
+      || valRec.resource === 'knowledge'
+      || valRec.resource === 'operation'
+      || valRec.operation === 'case.submit'
+      || valRec.operation === 'run.start'
     ),
   );
   const statusBar = formatStepStatusBar(value, extraStepStatus, brief);
@@ -1394,11 +1503,13 @@ function renderWithGate(
   const baseRawLimit = resolveRawJsonLimit(isCoverage, budgetOrLimit, args, value);
   const rawLimit = valRec?.operation === 'coverage.gaps'
     ? Math.min(Math.max(baseRawLimit, 4500), taskBudget)
-    : (isRunRead ? Math.min(baseRawLimit, 4000) : baseRawLimit);
+    : ((isRunRead || isCompactResourceOrOp) ? Math.min(baseRawLimit, 4000) : baseRawLimit);
   const jsonBudget = Math.max(256, Math.min(rawLimit, MAX_TOOL_TEXT_CHARS - trailer.length));
   const projected = isCoverage
     ? slimCoverageResult(value, budgetOrLimit, args)
-    : (isRunRead ? slimRunResult(value) : slimPageView(value, args));
+    : (isRunRead
+        ? slimRunResult(value)
+        : (isCompactResourceOrOp ? slimCompactEnvelope(value) : slimPageView(value, args)));
   const base = typeof projected === 'string'
     ? truncateText(projected, jsonBudget)
     : fitJsonObject(
@@ -1408,7 +1519,9 @@ function renderWithGate(
           ? { preserveKeys: BROWSER_PRESERVE_KEYS }
           : (isCoverage
               ? { preserveKeys: COVERAGE_PRESERVE_KEYS }
-              : (isRunRead ? { preserveKeys: RUN_PRESERVE_KEYS } : undefined)),
+              : (isRunRead
+                  ? { preserveKeys: RUN_PRESERVE_KEYS }
+                  : (isCompactResourceOrOp ? { preserveKeys: COMPACT_OUT_PRESERVE_KEYS } : undefined))),
       );
   return [{ type: 'text', text: base + trailer }];
 }

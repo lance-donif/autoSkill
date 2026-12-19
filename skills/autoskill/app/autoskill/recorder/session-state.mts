@@ -13,6 +13,8 @@ import * as secrets from '../secrets.mts';
 import * as taskContext from '../task-context.mts';
 import * as agent from './agent.mts';
 import { sameOriginOrHttpsUpgrade } from './navigation.mts';
+import { normUrl } from './session-primitives.mts';
+export { normUrl };
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 export const DOM_JS: string = readFileSync(join(THIS_DIR, '..', 'replay', 'dom.js'), 'utf-8');
@@ -546,11 +548,6 @@ export function relative(url: string, baseUrl: string): string {
     }
   }
   return url;
-}
-
-export function normUrl(url: string): string {
-  const cleaned = (url || '').split('#', 1)[0]?.replace(/\/+$/, '') ?? '';
-  return cleaned || ((url || '').trim().startsWith('/') ? '/' : '');
 }
 
 export function activeTabUrl(rec: RecordingState | null | undefined): string {

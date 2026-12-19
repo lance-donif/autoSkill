@@ -385,13 +385,26 @@ function coverageRoute(
 ): HostRoute | null {
   if (operation === 'coverage.gaps') {
     const projectId = target(payload, identity, 'project_id');
+    const query = scalarQuery(payload, identity);
+    const gapsBody: Record<string, unknown> = { ...sessionEnvelope(payload, identity), ...payload, project_id: projectId };
+    if (
+      query.compact === undefined
+      && query.brief === undefined
+      && query.full === undefined
+      && gapsBody.compact === undefined
+      && gapsBody.brief === undefined
+      && gapsBody.full === undefined
+    ) {
+      query.compact = 'true';
+      gapsBody.compact = true;
+    }
     return {
       method: 'POST',
       path: queryPath(
         `/api/projects/${encodeURIComponent(projectId)}/coverage/gaps`,
-        scalarQuery(payload, identity),
+        query,
       ),
-      body: { ...sessionEnvelope(payload, identity), ...payload, project_id: projectId },
+      body: gapsBody,
     };
   }
   const getSuffix = COVERAGE_GET_ROUTES[operation];
@@ -473,7 +486,18 @@ export function readRoute(
       }
       return queryPath(`/api/runs/${encoded(query, binding, 'run_id')}`, runQuery);
     },
-    report: () => `/api/task-reports/${encoded(query, binding, 'report_id')}`,
+    report: () => {
+      const reportQuery: Record<string, unknown> = { ...pages };
+      if (
+        reportQuery.compact === undefined
+        && reportQuery.brief === undefined
+        && reportQuery.full === undefined
+        && reportQuery.all === undefined
+      ) {
+        reportQuery.compact = 'true';
+      }
+      return queryPath(`/api/task-reports/${encoded(query, binding, 'report_id')}`, reportQuery);
+    },
     knowledge: () => queryPath(`/api/projects/${encoded(query, binding, 'project_id')}/knowledge`, kbQuery),
   };
   if (!routes[resource]) throw problem('validation_error', '没有这个读取资源');

@@ -675,4 +675,96 @@ describe('DSH Intelligence Upgrades 1-5', { concurrency: true }, () => {
       rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
+
+  test('Relay Leg 41: repeated unchanged snapshot returns compact unchanged:true receipt with hash while --full/--force and DOM changes return full snapshot', browserTest, async () => {
+    const workspace = mkdtempSync(join(tmpdir(), 'autoskill-leg41-snap-'));
+    const harness = await startHarness({
+      workspace,
+      sessionId: 'dsh-leg41-snap',
+      agentId: 'agent-leg41',
+      headed: false,
+      env: {
+        AUTOSKILL_BROWSER: 'system',
+        AUTOSKILL_CHROMIUM: executablePath,
+        AUTOSKILL_HEADED: '0',
+      },
+    });
+    try {
+      const targetUrl = `${site.baseUrl}/auto-design.html`;
+      parseJsonResult(await harness.call('autoskill_browser', {
+        args: ['open', targetUrl],
+      }));
+
+      const firstRes = await harness.call('autoskill_browser', { args: ['snapshot'] });
+      assert.equal(firstRes.isError, false, firstRes.text);
+      const firstBytes = Buffer.byteLength(firstRes.text, 'utf8');
+      const firstParsed = JSON.parse(firstRes.text.split('\n')[0] ?? '{}') as {
+        ok: boolean;
+        data: { snapshot?: string; unchanged?: boolean };
+      };
+      assert.equal(firstParsed.ok, true);
+      assert.ok(typeof firstParsed.data.snapshot === 'string' && firstParsed.data.snapshot.length > 0);
+      assert.notEqual(firstParsed.data.unchanged, true);
+
+      const secondRes = await harness.call('autoskill_browser', { args: ['snapshot'] });
+      assert.equal(secondRes.isError, false, secondRes.text);
+      const secondBytes = Buffer.byteLength(secondRes.text, 'utf8');
+      const secondParsed = JSON.parse(secondRes.text.split('\n')[0] ?? '{}') as {
+        ok: boolean;
+        data: {
+          unchanged?: boolean;
+          url?: string;
+          snapshot_hash?: string;
+          visible_count?: number;
+          message?: string;
+          snapshot?: string;
+        };
+      };
+      assert.equal(secondParsed.ok, true);
+      assert.equal(secondParsed.data.unchanged, true);
+      assert.equal(typeof secondParsed.data.snapshot_hash, 'string');
+      assert.ok((secondParsed.data.snapshot_hash ?? '').length >= 8);
+      assert.equal(typeof secondParsed.data.visible_count, 'number');
+      assert.ok(typeof secondParsed.data.url === 'string' && secondParsed.data.url.length > 0);
+      assert.ok(typeof secondParsed.data.message === 'string' && secondParsed.data.message.includes('--full'));
+      assert.equal(secondParsed.data.snapshot, undefined);
+      assert.ok(secondBytes < firstBytes, `expected unchanged receipt (${secondBytes} B) < first snapshot (${firstBytes} B)`);
+
+      const fullRes = await harness.call('autoskill_browser', { args: ['snapshot', '--full'] });
+      assert.equal(fullRes.isError, false, fullRes.text);
+      const fullParsed = JSON.parse(fullRes.text.split('\n')[0] ?? '{}') as {
+        ok: boolean;
+        data: { snapshot?: string; unchanged?: boolean };
+      };
+      assert.equal(fullParsed.ok, true);
+      assert.ok(typeof fullParsed.data.snapshot === 'string' && fullParsed.data.snapshot.length > 0);
+      assert.notEqual(fullParsed.data.unchanged, true);
+
+      const forceRes = await harness.call('autoskill_browser', { args: ['snapshot', '--force'] });
+      assert.equal(forceRes.isError, false, forceRes.text);
+      const forceParsed = JSON.parse(forceRes.text.split('\n')[0] ?? '{}') as {
+        ok: boolean;
+        data: { snapshot?: string; unchanged?: boolean };
+      };
+      assert.equal(forceParsed.ok, true);
+      assert.ok(typeof forceParsed.data.snapshot === 'string' && forceParsed.data.snapshot.length > 0);
+      assert.notEqual(forceParsed.data.unchanged, true);
+
+      parseJsonResult(await harness.call('autoskill_browser', {
+        args: ['eval', 'const b = document.createElement("button"); b.textContent = "Leg41 Added"; document.body.appendChild(b); "ok";'],
+      }));
+      const changedRes = await harness.call('autoskill_browser', { args: ['snapshot'] });
+      assert.equal(changedRes.isError, false, changedRes.text);
+      const changedParsed = JSON.parse(changedRes.text.split('\n')[0] ?? '{}') as {
+        ok: boolean;
+        data: { snapshot?: string; unchanged?: boolean };
+      };
+      assert.equal(changedParsed.ok, true);
+      assert.ok(typeof changedParsed.data.snapshot === 'string' && changedParsed.data.snapshot.includes('Leg41 Added'));
+      assert.notEqual(changedParsed.data.unchanged, true);
+    } finally {
+      await harness.close();
+      rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  });
 });
