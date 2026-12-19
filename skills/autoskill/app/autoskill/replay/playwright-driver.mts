@@ -14,7 +14,11 @@ import {
 } from '../browser-config.mts';
 import * as browserTemp from '../browser-temp.mts';
 import { sleepMs } from '../core/async.mts';
-import { READ_FORM_CONTROL_VALUE_FN, READ_SAFE_INPUT_VALUE_FN } from '../core/target-semantics.mts';
+import {
+  isSensitiveInputSpec,
+  READ_FORM_CONTROL_VALUE_FN,
+  READ_SAFE_INPUT_VALUE_FN,
+} from '../core/target-semantics.mts';
 import * as sessions from '../sessions.mts';
 import {
   LOCATOR,
@@ -125,6 +129,8 @@ export class PlaywrightDriver {
   blocked: unknown[];
   cancel_requested: (() => boolean) | undefined;
   lastReadTruncated = false;
+  lastReadRedacted = false;
+  lastReadRedactionReason: string | null = null;
   private _tempFolder: string | null;
   private _pooledSlot: WarmBrowserSlot | null;
   private _borrowedBrowser: boolean;
@@ -924,6 +930,8 @@ export class PlaywrightDriver {
 
   async read(locator: LocatorSpec, what: string, arg: string | null = null): Promise<unknown> {
     this.lastReadTruncated = false;
+    this.lastReadRedacted = false;
+    this.lastReadRedactionReason = null;
     if (
       what === 'text'
       && !locator.context?.length
@@ -942,8 +950,28 @@ export class PlaywrightDriver {
       if (what === 'visible') return await node.isVisible();
       if (what === 'checked') return await node.isChecked();
       if (what === 'enabled') return await node.isEnabled();
-      if (what === 'value') return await node.evaluate(READ_SAFE_INPUT_VALUE_FN as unknown as (el: unknown) => unknown);
       if (what === 'attribute') return await node.getAttribute(String(arg ?? ''));
+      if (what === 'value' || what === 'text') {
+        const meta = await node.evaluate((el: unknown) => {
+          const elem = el as {
+            tagName?: string;
+            type?: string;
+            autocomplete?: string;
+            getAttribute?: (name: string) => string | null;
+          } | null;
+          return {
+            tagName: elem?.tagName ?? '',
+            type: elem?.type ?? '',
+            autocomplete: elem?.getAttribute?.('autocomplete') || elem?.autocomplete || '',
+          };
+        }).catch(() => null);
+        if (meta && isSensitiveInputSpec(meta)) {
+          this.lastReadRedacted = true;
+          this.lastReadRedactionReason = 'sensitive_input_redacted';
+          return '';
+        }
+      }
+      if (what === 'value') return await node.evaluate(READ_SAFE_INPUT_VALUE_FN as unknown as (el: unknown) => unknown);
       return await node.evaluate(READ_FORM_CONTROL_VALUE_FN as unknown as (el: unknown) => unknown);
     } finally {
       await node.dispose();

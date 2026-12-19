@@ -1032,14 +1032,17 @@ export function planOpenMetadata(
     const hasPassedAssert = current.steps.some(
       (step) => asRecord(step) && Object.hasOwn(step, 'assertion') && (!asRecord(step.recording_result) || step.recording_result.passed !== false),
     );
+    const hasExecuteAction = current.steps.some(
+      (step) => asRecord(step) && step.mode === EXECUTION_MODES.EXECUTE && !Object.hasOwn(step, 'assertion'),
+    );
     const hasFormalWork = Boolean(
-      current.design_id
-      || current.write_ops > 0
+      current.write_ops > 0
       || hasPassedAssert
-      || current.steps.some((step) => asRecord(step) && step.mode === EXECUTION_MODES.EXECUTE && !Object.hasOwn(step, 'assertion')),
+      || hasExecuteAction,
     );
     if (hasFormalWork) {
-      throw new Error('已有未提交草稿，请先提交或 restart，再绑定用例。');
+      const boundLabel = current.design_id ? `（已绑定 ${current.design_id}）` : '';
+      throw new Error(`已有未提交草稿${boundLabel}，请先提交（case.submit）或执行 restart 清空草稿，再绑定用例 ${caseId}。`);
     }
     clearDraft(session, { keepContext: true, root });
   }

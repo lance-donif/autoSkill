@@ -227,6 +227,13 @@ export async function evaluate(
     return [actual !== null && actual !== undefined && String(actual) === wanted, actual];
   }
   const actual = await driver.read(locator, op === 'value' ? 'value' : 'text');
+  const readRedacted = (driver as UiDriver & { lastReadRedacted?: boolean }).lastReadRedacted === true;
+  if (readRedacted) {
+    return [
+      false,
+      'sensitive_input_redacted: 密码/OTP/支付类输入框的值出于安全策略已脱敏为 ""，回放阶段无法直接读取或断言明文值（也不会泄露值长度）。请改用非敏感字段或可见性/可编辑性/提交结果断言。',
+    ];
+  }
   if (op === 'contains') return [String(actual).includes(String(expected)), actual];
   if (op === 'not_contains') {
     if (driver.lastReadTruncated && !String(actual).includes(String(expected))) {

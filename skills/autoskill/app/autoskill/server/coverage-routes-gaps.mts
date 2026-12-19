@@ -698,9 +698,6 @@ export function paginateCoverageGaps(
   const qaDepthAudit = isJsonRecord(cov.qa_depth_audit) ? cov.qa_depth_audit : null;
   const rawHighValue = qaDepthAudit?.high_value_missing_gaps ?? cov.high_value_missing_gaps ?? [];
   const highValueList = Array.isArray(rawHighValue) ? rawHighValue : [];
-  const projectedHighValue = useCompactGaps
-    ? highValueList.slice(0, GAP_COMPACT_DEFAULT_LIMIT).map((item) => (isJsonRecord(item) ? compactGapItem(item) : item))
-    : highValueList;
 
   return {
     project_id: cov.project_id,
@@ -738,7 +735,7 @@ export function paginateCoverageGaps(
           high_value_missing_count: highValueList.length,
         }
       : qaDepthAudit,
-    high_value_missing_gaps: projectedHighValue,
+    ...(useCompactGaps ? {} : { high_value_missing_gaps: highValueList }),
   };
 }
 
