@@ -10,6 +10,7 @@ import { withWorkspace, workspace } from './paths.mts';
 import { readRequirementRecords } from './project-files.mts';
 import * as projects from './projects.mts';
 import { buildPlanCaseDocument } from './recorder/session.mts';
+import { warn as logWarn } from './runtime-log.mts';
 import * as taskContext from './task-context.mts';
 import * as testScope from './test-scope.mts';
 import {
@@ -70,9 +71,10 @@ export function assertLoginPrerequisite(
 
 export async function readPlanProgressSafe(
   projectId: string,
-  { folder = null, sync = false, planMod = null, root = workspace() }: {
+  { folder = null, sync = false, runId = null, planMod = null, root = workspace() }: {
     folder?: string | null;
     sync?: boolean;
+    runId?: string | null;
     planMod?: PlanLike | null;
     root?: string;
   } = {},
@@ -82,10 +84,39 @@ export async function readPlanProgressSafe(
     const activeFolder = folder ?? (typeof plan.resolveProjectPlanFolder === 'function'
       ? plan.resolveProjectPlanFolder(projectId, { root })
       : null);
+    let syncError: unknown = null;
     if (sync && activeFolder && typeof plan.sync === 'function') {
-      try { withWorkspace(root, () => plan.sync?.({ quiet: true, folder: activeFolder, root })); } catch { /* Best-effort sync before reading progress. */ }
+      try {
+        const res = withWorkspace(root, () => plan.sync?.({
+          quiet: true,
+          folder: activeFolder,
+          root,
+          ...(runId ? { runId } : {}),
+        }));
+        if (isRecord(res) && res.error) {
+          syncError = res.error;
+          logWarn('task', 'plan.sync_failed', {
+            project_id: projectId,
+            ...(runId ? { run_id: runId } : {}),
+            meta: { folder: activeFolder, error: res.error },
+          });
+        }
+      } catch (err) {
+        syncError = asErrorWithMessage(err).message;
+        logWarn('task', 'plan.sync_failed', {
+          project_id: projectId,
+          ...(runId ? { run_id: runId } : {}),
+          meta: { folder: activeFolder, error: syncError },
+        });
+      }
     }
-    return typeof plan.projectProgress === 'function' ? plan.projectProgress(projectId, { folder: activeFolder, root }) : null;
+    const progress = typeof plan.projectProgress === 'function'
+      ? plan.projectProgress(projectId, { folder: activeFolder, root })
+      : null;
+    if (syncError && isRecord(progress)) {
+      return { ...progress, sync_error: syncError };
+    }
+    return progress;
   } catch {
     return null;
   }

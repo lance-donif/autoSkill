@@ -12,20 +12,18 @@
 
 ## 最小示例
 
+全站先盘点冻结（有控件禁只交 `reload+text`）：
+
 ```sh
 autoskill --session qa1 plan write shop --file - <<'EOF'
-{
-  "features":[{"id":"F1","name":"订单状态","module":"订单","kind":"display","controls":["order-status"],
-    "scenarios":[{"id":"S1","type":"正常","name":"重开已支付订单"}]}],
-  "cases":[{"id":"TC-001","scenario":"S1","module":"订单","title":"验证支付状态",
-    "preconditions":"订单已支付","steps":["1. 刷新订单详情"],"expected":["1. 状态显示已支付"]}],
-  "out_of_scope":[]
-}
+{"features":[{"id":"F1","name":"搜订单","module":"订单","kind":"action","controls":["search"],"scenarios":[{"id":"S1","type":"成功","name":"命中"},{"id":"S2","type":"失败","name":"空词"}]}],
+"cases":[{"id":"TC-001","scenario":"S1","module":"订单","title":"搜索订单","preconditions":"有订单","steps":["1. 填词点搜索"],"expected":["1. 列表含订单A"]},{"id":"TC-002","scenario":"S2","module":"订单","title":"空词拦截","preconditions":"首页","steps":["1. 空词点搜索"],"expected":["1. 提示填词"]}],"out_of_scope":[]}
 EOF
 autoskill --session qa1 record start shop --plan TC-001 --no-login
-autoskill --session qa1 browser reload
-autoskill --session qa1 check text testid=order-status 已支付
-autoskill --session qa1 record stop --title 验证支付状态 --wait
+autoskill --session qa1 browser fill testid=keyword 订单A
+autoskill --session qa1 browser click testid=search
+autoskill --session qa1 check contains testid=result-list 订单A
+autoskill --session qa1 record stop --title 搜索订单 --wait
 ```
 
 读[三级设计](test-cases/SKILL.md)，增量 `plan append <项目> --file -`，关联 `plan link`/`plan mark`/`plan sync`。
@@ -35,7 +33,7 @@ autoskill --session qa1 record stop --title 验证支付状态 --wait
 
 - `run <项目> --case <ID> [--environment <env> --account <acc> --inputs <JSON>] --headless --async`，`run-status <ID> --brief --wait`。
 - `failure-context <项目> --run <run_id> --execution-attempt <execution_attempt_id> --case <case_id>` 见[取证](diagnosis-knowledge.md)。
-- `plan coverage <项目>` → `plan show <项目> --strict` → `report <项目> --full`（`--allow-partial`），`task-report <报告ID> --deliver-to <目录>`（`--retry`）。
+- `plan coverage <项目>`（均值24KB，优先 `coverage.gaps`） → `plan show <项目> --strict` → `report <项目> --full`（`--allow-partial`），`task-report <报告ID> --deliver-to <目录>`（`--retry`）。
 - 凭据与定时：`secret set`/`secret list`/`secret delete` · `schedule list`/`schedule show`/`schedule create`/`schedule update`/`schedule run`/`schedule pause`/`schedule resume`/`schedule delete`。
 - 导出与同步：`export postman`/`export scripts` · `pack` · `import` · `sync scan`/`sync status`/`sync export`/`sync import`。
 - 数据与系统：`data status`/`data import`/`data export` · `delete case`/`delete run` · `verify` · `logs` · `settings --browser` · `demo`。

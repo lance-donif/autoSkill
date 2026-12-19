@@ -373,6 +373,23 @@ function checkCoverageInternal(projectId: string | null = null, root: string = w
   return out;
 }
 
+const UNVERIFIED_OR_BLOCKED_STATUSES: ReadonlySet<string> = new Set([
+  'Unverified', 'Blocked', '未验证', '业务未验证', '阻塞',
+]);
+
+function normalizeEffectiveStatus(raw: unknown): string {
+  const s = String(raw ?? '').trim();
+  if (s === 'Pass' || s === STATUS.Pass) return STATUS.Pass;
+  if (s === 'Fail' || s === STATUS.Fail) return STATUS.Fail;
+  if (UNVERIFIED_OR_BLOCKED_STATUSES.has(s)) return s;
+  return STATUS.NotRun;
+}
+
+function isExecutedStatus(status: unknown): boolean {
+  const s = String(status ?? '').trim();
+  return s === STATUS.Pass || s === STATUS.Fail || UNVERIFIED_OR_BLOCKED_STATUSES.has(s);
+}
+
 export function executionGate(
   projectId: string | null,
   rows: ReadonlyArray<PlanRow>,
@@ -381,7 +398,8 @@ export function executionGate(
 ): ExecutionGateResult {
   const list = Array.isArray(rows) ? rows : [];
   const total = list.length;
-  const executed = list.filter((row) => row.status === '通过' || row.status === '失败').length;
+  const executed = list.filter((row) => isExecutedStatus(row.status)).length;
+  const judged = list.filter((row) => row.status === STATUS.Pass || row.status === STATUS.Fail).length;
   const savedCases = projectId ? _current_cases(projectId, root) : {};
   const publishedCount = Object.keys(savedCases).length;
   const unpublishedPassed: string[] = [];
@@ -415,9 +433,14 @@ export function executionGate(
       ? `（缺口：${uncovered.slice(0, 6).join('、')}${uncovered.length > 6 ? ` 等共 ${uncovered.length} 项` : ''}）`
       : '';
     nextAction = `${covReport.next_required_action || '存在覆盖缺口'}${gaps}`;
-  } else if (executed < total) {
+  } else if (judged < total) {
     gate = 'INCOMPLETE';
-    nextAction = `仍有 ${total - executed} 条未执行用例；继续执行剩余项或在交付时明确标注未完成范围`;
+    const unexecutedCount = total - executed;
+    const unverifiedCount = executed - judged;
+    const parts: string[] = [];
+    if (unexecutedCount > 0) parts.push(`${unexecutedCount} 条未执行用例`);
+    if (unverifiedCount > 0) parts.push(`${unverifiedCount} 条未验证/阻塞用例`);
+    nextAction = `仍有 ${parts.join('、')}；继续执行剩余项或在交付时明确标注未完成范围`;
   }
   const failImpacted = Array.isArray(covReport?.fail_impacted_scenarios) && covReport.fail_impacted_scenarios.length > 0
     ? covReport.fail_impacted_scenarios
@@ -537,15 +560,21 @@ export function projectProgress(
     const [book, sheet, columns] = _open(root);
     try {
       const rows = _rows(sheet, columns).map(([, row]) => row);
-      const passed = rows.filter((r) => r.status === STATUS.Pass).length;
-      const failed = rows.filter((r) => r.status === STATUS.Fail).length;
-      const remainingCaseIds = rows.filter((r) => r.status === STATUS.NotRun).map((r) => r.id);
+      const executions = buildPlanRowExecutions(activeFolder, projectId, rows, root);
+      const effectiveRows: PlanRow[] = rows.map((row) => {
+        const exec = executions[row.id];
+        const status = normalizeEffectiveStatus(exec?.status ?? row.status ?? STATUS.NotRun);
+        return status === row.status ? row : { ...row, status };
+      });
+      const passed = effectiveRows.filter((r) => r.status === STATUS.Pass).length;
+      const failed = effectiveRows.filter((r) => r.status === STATUS.Fail).length;
+      const remainingCaseIds = effectiveRows.filter((r) => !isExecutedStatus(r.status)).map((r) => r.id);
       const covReport = evaluateSavedCoverage(activeFolder, projectId, rows, root);
-      const gate = executionGate(projectId, rows, root, { coverage: covReport });
+      const gate = executionGate(projectId, effectiveRows, root, { coverage: covReport });
       return {
         folder: activeFolder,
-        total: rows.length,
-        executed: rows.length - remainingCaseIds.length,
+        total: effectiveRows.length,
+        executed: effectiveRows.length - remainingCaseIds.length,
         passed,
         failed,
         unexecuted: remainingCaseIds.length,

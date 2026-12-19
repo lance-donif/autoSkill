@@ -8,7 +8,7 @@ user-invocable: true
 
 无浏览器独立写用例：先拆三级结构（功能→场景→用例），再写人话步骤与预期，最后导出校验 14 列工作簿。
 
-`plan write` 传对象：`features[]` 含非空 `scenarios[]`，功能/场景 ID 全局唯一；`cases[]` 用 `scenario` 或 `covers` 关联同流程（建议≤8项，明细入 M 列），独立目标分开。`--expected-cases` 须为等于用例数的正整数。
+`plan write` 传对象（仅无浏览器拆解；全站走 `inventory.scan→design.review(freeze:true)`）：`features[]` 含非空 `scenarios[]`，功能/场景 ID 全局唯一；`cases[]` 用 `scenario` 或 `covers` 关联同流程（建议≤8项，明细入 M 列），独立目标分开。`--expected-cases` 须为等于用例数的正整数。
 
 按 `kind` 选 `type` 且每场景有用例：`input` 正常/无效（有 `rules` 测边界）；`enum` 对 `options` 逐项建“选项”填 `option`；`toggle` 开/关；`action` 成功/失败；`flow`/`api` 正常/异常；`display` 正常；`permission` 正常/无权限。
 

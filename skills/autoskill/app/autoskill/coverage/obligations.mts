@@ -9,6 +9,15 @@ export interface OutOfScopeEntry {
   has_valid_reason: boolean;
 }
 
+export interface FeatureKindConflict {
+  code: 'FEATURE_KIND_DOWNGRADE_CONFLICT';
+  feature_id: string;
+  inventory_kind: FeatureKind;
+  declared_kind: FeatureKind;
+  missing_scenarios: string[];
+  message: string;
+}
+
 export interface FeatureRecord {
   feature_id: string;
   name: string;
@@ -28,6 +37,7 @@ export interface FeatureRecord {
   constraints_unknown: boolean;
   out_of_scope: boolean;
   out_of_scope_reason: string;
+  kind_conflicts?: FeatureKindConflict[];
 }
 
 export interface FeatureObligation extends FeatureRecord {
@@ -382,7 +392,7 @@ function hasExplicitBoundConstraint(constraint: unknown): boolean {
 
 export function isValidOutOfScopeReason(reason: unknown): boolean {
   const text = cleanText(reason);
-  if (text.length < 2) return false;
+  if (text.replace(/\s+/g, '').length < 6) return false;
   return !INVALID_REASON_PATTERN.test(text);
 }
 
@@ -428,10 +438,13 @@ export function findOutOfScopeMatch(outOfScope: OutOfScopeEntry[], candidates: u
     if (text) cleanCandidates.push(text);
   }
   for (const item of outOfScope) {
-    const target = item.target.toLowerCase();
+    const target = item.target.trim().toLowerCase();
+    const isPrefix = target.startsWith('prefix:');
+    const prefix = isPrefix ? target.slice('prefix:'.length).trim() : '';
     for (const cand of cleanCandidates) {
-      if (cand === target) return item;
-      if (target.length >= 2 && cand.length >= 2 && (cand.includes(target) || target.includes(cand))) {
+      if (isPrefix) {
+        if (prefix.length > 0 && cand.startsWith(prefix)) return item;
+      } else if (cand === target) {
         return item;
       }
     }
@@ -492,6 +505,32 @@ function createFeatureRecord(
   };
 }
 
+const INTERACTIVE_CONTROL_KINDS = new Set([
+  'input', 'select', 'textarea', 'button', 'a', 'checkbox', 'switch', 'combobox', 'slider', 'radio',
+]);
+
+function missingScenariosForKindDowngrade(feature: FeatureRecord, declaredKind: FeatureKind): string[] {
+  const existingSlots = requiredSlotsForFeature({ ...feature, has_valid_out_of_scope_reason: true });
+  const declaredTypes = new Set(
+    requiredSlotsForFeature({ ...feature, kind: declaredKind, has_valid_out_of_scope_reason: true }).map((s) => s.type),
+  );
+  return existingSlots.filter((s) => !declaredTypes.has(s.type)).map((s) => s.key);
+}
+
+function recordKindConflict(existing: FeatureRecord, conflict: FeatureKindConflict): void {
+  const list = existing.kind_conflicts ?? [];
+  const dup = list.some(
+    (c) => c.code === conflict.code
+      && c.feature_id === conflict.feature_id
+      && c.inventory_kind === conflict.inventory_kind
+      && c.declared_kind === conflict.declared_kind,
+  );
+  if (!dup) {
+    list.push(conflict);
+    existing.kind_conflicts = list;
+  }
+}
+
 function mergeFeatureIntoExisting(
   existing: FeatureRecord,
   raw: Record<string, unknown>,
@@ -511,7 +550,21 @@ function mergeFeatureIntoExisting(
   if (existing.module === '未分组' && mod && mod !== '未分组') existing.module = mod;
   if (!existing.rules && rules) existing.rules = rules;
   if (raw.kind || raw.input_type || raw.role) {
-    existing.kind = normalizeKind(raw.kind || raw.input_type || raw.role);
+    const nextKind = normalizeKind(raw.kind || raw.input_type || raw.role);
+    const fromInventory = existing.sources.includes('inventory') || existing.source === 'inventory';
+    if (fromInventory && existing.kind !== 'display' && nextKind === 'display') {
+      const missingScenarios = missingScenariosForKindDowngrade(existing, nextKind);
+      recordKindConflict(existing, {
+        code: 'FEATURE_KIND_DOWNGRADE_CONFLICT',
+        feature_id: existing.feature_id,
+        inventory_kind: existing.kind,
+        declared_kind: nextKind,
+        missing_scenarios: missingScenarios,
+        message: `功能点 ${existing.feature_id} 来自 inventory（kind=${existing.kind}），禁止降级为 display（缺失场景：${missingScenarios.join(', ') || '无'}）`,
+      });
+    } else {
+      existing.kind = nextKind;
+    }
   }
   if (controls.length) existing.controls = [...new Set([...existing.controls, ...controls])];
   if (options.length) existing.options = [...new Set([...existing.options, ...options])];
@@ -594,6 +647,66 @@ function ingestTopLevelDesignScenarios(map: Map<string, FeatureRecord>, design: 
   }
 }
 
+function resolveInteractiveControlToken(ctrl: Record<string, unknown>): string {
+  const candidates = [ctrl.input_type, ctrl.role, ctrl.tag, ctrl.type, ctrl.kind];
+  for (const raw of candidates) {
+    const token = cleanText(raw).toLowerCase();
+    if (token && INTERACTIVE_CONTROL_KINDS.has(token)) return token;
+  }
+  return '';
+}
+
+function controlMatchesFeature(
+  ctrl: Record<string, unknown>,
+  feat: FeatureObligation,
+): boolean {
+  const ctrlFid = cleanText(ctrl.feature_id);
+  if (ctrlFid) {
+    if (ctrlFid === feat.feature_id) return true;
+    const cKey = canonFeatureKey(ctrlFid);
+    if (cKey && cKey === canonFeatureKey(feat.feature_id)) return true;
+  }
+  const ctrlLabel = cleanText(ctrl.label ?? ctrl.name ?? ctrl.control_id).toLowerCase();
+  if (!ctrlLabel) return false;
+  return feat.controls.some((c) => cleanText(c).toLowerCase() === ctrlLabel);
+}
+
+export function checkKindConsistency(
+  features: FeatureObligation[],
+  inventoryControls: unknown,
+): FeatureKindConflict[] {
+  const controls = Array.isArray(inventoryControls) ? inventoryControls : [];
+  const conflicts: FeatureKindConflict[] = [];
+  const seen = new Set<string>();
+  for (const ctrl of controls) {
+    if (!isRecord(ctrl) || ctrl.in_global_nav === true) continue;
+    const interactiveToken = resolveInteractiveControlToken(ctrl);
+    if (!interactiveToken) continue;
+    const inventoryKind = normalizeKind(interactiveToken);
+    for (const feat of features) {
+      if (feat.kind !== 'display' || feat.out_of_scope) continue;
+      if (!controlMatchesFeature(ctrl, feat)) continue;
+      const key = `${feat.feature_id}:${inventoryKind}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const missingScenarios = missingScenariosForKindDowngrade(
+        { ...feat, kind: inventoryKind },
+        'display',
+      );
+      const ctrlLabel = cleanText(ctrl.label ?? ctrl.name ?? ctrl.control_id) || interactiveToken;
+      conflicts.push({
+        code: 'FEATURE_KIND_DOWNGRADE_CONFLICT',
+        feature_id: feat.feature_id,
+        inventory_kind: inventoryKind,
+        declared_kind: 'display',
+        missing_scenarios: missingScenarios,
+        message: `交互控件「${ctrlLabel}」（${interactiveToken} -> ${inventoryKind}）被声明为 display（功能点 ${feat.feature_id}，缺失场景：${missingScenarios.join(', ') || '无'}）`,
+      });
+    }
+  }
+  return conflicts;
+}
+
 export function deriveFeatureObligations({
   inventory = null,
   scope = null,
@@ -644,6 +757,17 @@ export function deriveFeatureObligations({
       has_valid_out_of_scope_reason: excluded ? isValidOutOfScopeReason(reason) : true,
     });
   }
+
+  const inventoryControls = isRecord(inventory) && Array.isArray(inventory.controls) ? inventory.controls : [];
+  const consistencyConflicts = checkKindConsistency(results, inventoryControls);
+  if (consistencyConflicts.length > 0) {
+    const byFeature = new Map(results.map((f) => [f.feature_id, f]));
+    for (const conflict of consistencyConflicts) {
+      const feat = byFeature.get(conflict.feature_id);
+      if (feat) recordKindConflict(feat, conflict);
+    }
+  }
+
   return results;
 }
 

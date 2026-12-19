@@ -10,6 +10,7 @@ import {
   assertFormalRecordingStart,
   assertFormalRecordingStop,
   assertNoPostHocDesign,
+  assertWorkflowGate,
 } from './testing/index.mts';
 
 const BARE_TAGS = new Set([
@@ -196,7 +197,35 @@ export function probe(terms: string[]) {
   return qaCall(() => session.browser(['probe', ...terms], { includeSnapshot: false }));
 }
 
+function extractBatchStepOp(step: unknown): string {
+  if (Array.isArray(step)) return String(step[0] ?? '').trim().toLowerCase();
+  if (step && typeof step === 'object') {
+    const rec = step as Record<string, unknown>;
+    return String(rec.op ?? rec.action ?? rec.command ?? '').trim().toLowerCase();
+  }
+  return '';
+}
+
 export function batch(steps: unknown[], { includeSnapshot = false, delta = false } = {}) {
+  const cur = session.current(false) as Record<string, unknown> | null;
+  if (cur && !cur.as_login && Array.isArray(steps)) {
+    const designHash = typeof cur.design_hash === 'string' ? cur.design_hash : '';
+    const planCase = typeof cur.plan_case === 'string' ? cur.plan_case : '';
+    const mode = typeof cur.mode === 'string' ? cur.mode : '';
+    for (const step of steps) {
+      const op = extractBatchStepOp(step);
+      if (!op) continue;
+      const decision = assertWorkflowGate(op, {
+        mode,
+        design_hash: designHash || null,
+        case_id: planCase || null,
+        is_login: Boolean(cur.as_login),
+      });
+      if (!decision.allowed) {
+        throw new session.RecordError(decision.reason, { code: decision.code || 'WORKFLOW_GATE_DENIED' });
+      }
+    }
+  }
   return qaCall(() => session.browserBatch(steps, { includeSnapshot, delta }));
 }
 

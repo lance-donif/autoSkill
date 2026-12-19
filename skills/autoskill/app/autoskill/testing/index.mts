@@ -5,3 +5,4 @@ export * from './effective-test-gate.mts';
 export * from './execution-policy.mts';
 export * from './lifecycle.mts';
 export * from './qa-depth-audit.mts';
+export * from './workflow-gate.mts';

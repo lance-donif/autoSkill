@@ -447,6 +447,8 @@ const PAGE_STRUCTURE_INSPECT_FN = (): StructInfoResult => {
     root: DomRootLike | null | undefined,
     meta: { frameSelector: string; shadowPath: string[] } = { frameSelector: '', shadowPath: [] },
     shadowDepth = 0,
+    visitedDocs: Set<DomRootLike> = new Set<DomRootLike>(),
+    frameDepth = 0,
   ): void => {
     if (!root?.querySelectorAll) return;
     const baseHref = root.URL || loc.href;
@@ -693,8 +695,8 @@ const PAGE_STRUCTURE_INSPECT_FN = (): StructInfoResult => {
       }
     }
 
-    // Pierce open Shadow DOM up to 2 levels
-    if (shadowDepth < 2) {
+    // Pierce open Shadow DOM up to 6 levels
+    if (shadowDepth < 6) {
       for (const el of root.querySelectorAll('*')) {
         if (el.shadowRoot) {
           const hostSel = selectorOf(el);
@@ -702,28 +704,32 @@ const PAGE_STRUCTURE_INSPECT_FN = (): StructInfoResult => {
             el.shadowRoot,
             { frameSelector: meta.frameSelector, shadowPath: [...meta.shadowPath, hostSel] },
             shadowDepth + 1,
+            visitedDocs,
+            frameDepth,
           );
         }
       }
     }
 
-    // Pierce same-origin <frame> and <iframe>
-    if (!meta.frameSelector) {
+    // Pierce same-origin <frame> and <iframe> including nested iframes
+    if (frameDepth < 6) {
       for (const fr of root.querySelectorAll('iframe, frame')) {
         const src = fr.getAttribute('src') || '';
         if (src) addLink(src, baseHref);
         const fSel = selectorOf(fr);
+        const nextFrameSel = meta.frameSelector ? `${meta.frameSelector} >> ${fSel}` : fSel;
         let innerDoc: DomDocumentLike | null = null;
         try { innerDoc = fr.contentDocument || null; } catch { innerDoc = null; }
         frameEntries.push({
-          selector: fSel,
+          selector: nextFrameSel,
           tag: fr.localName,
           name: fr.getAttribute('name') || fr.id || '',
           src,
           has_forms: Boolean(innerDoc?.querySelector?.('form')),
           has_controls: Boolean(innerDoc?.querySelector?.('input, select, textarea, button, a[onclick]')),
         });
-        if (innerDoc) {
+        if (innerDoc && !visitedDocs.has(innerDoc)) {
+          visitedDocs.add(innerDoc);
           let frameVisible = Boolean(fr.getClientRects && fr.getClientRects().length > 0);
           if (frameVisible) {
             try {
@@ -732,7 +738,7 @@ const PAGE_STRUCTURE_INSPECT_FN = (): StructInfoResult => {
             } catch { /* ignore */ }
           }
           if (frameVisible) {
-            inspectRoot(innerDoc, { frameSelector: fSel, shadowPath: [] }, 0);
+            inspectRoot(innerDoc, { frameSelector: nextFrameSel, shadowPath: [] }, 0, visitedDocs, frameDepth + 1);
           }
         }
       }
@@ -743,7 +749,7 @@ const PAGE_STRUCTURE_INSPECT_FN = (): StructInfoResult => {
   if (rootTag !== 'html') {
     graphics.push({ selector: rootTag, tag: rootTag });
   } else {
-    inspectRoot(doc, { frameSelector: '', shadowPath: [] }, 0);
+    inspectRoot(doc, { frameSelector: '', shadowPath: [] }, 0, new Set<DomRootLike>([doc]), 0);
   }
 
   const fullBodyText = norm(doc.body?.textContent || doc.documentElement?.textContent || '');
@@ -988,26 +994,38 @@ async function scanSingleUrl(
       };
     }
 
-    // Allow short async DOM hydration when scripts exist and body is initially empty
-    const needsSettle = await page
+    // Bounded DOM-stability settle guard (up to 2500ms) when scripts exist so SPAs do not snapshot prematurely as empty
+    const hasScripts = await page
       .evaluate(() => {
         const doc = (globalThis as unknown as DomWindowLike).document;
-        const hasScripts = (doc.querySelectorAll ? doc.querySelectorAll('script').length : 0) > 0;
-        const text = (doc.body?.textContent || '').trim();
-        return hasScripts && text.length === 0;
+        return (doc.querySelectorAll ? doc.querySelectorAll('script').length : 0) > 0;
       })
       .catch(() => false);
-    if (needsSettle) {
-      const deadline = Date.now() + 800;
+    if (hasScripts) {
+      const deadline = Date.now() + 2500;
+      let lastSig = '';
+      let stableRounds = 0;
       while (Date.now() < deadline) {
-        await page.waitForTimeout(100);
-        const ready = await page
+        const sig = await page
           .evaluate(() => {
             const doc = (globalThis as unknown as DomWindowLike).document;
-            return Boolean((doc.body?.textContent || '').trim() || doc.querySelector?.('a,input,button,table,img'));
+            const nodeCount = doc.querySelectorAll ? doc.querySelectorAll('*').length : 0;
+            const textLen = (doc.body?.textContent || '').trim().length;
+            const hasInteractive = Boolean(doc.querySelector?.('a,input,button,select,textarea,table,img,[role="button"],[role="textbox"]'));
+            return `${nodeCount}:${textLen}:${hasInteractive ? 1 : 0}`;
           })
-          .catch(() => true);
-        if (ready) break;
+          .catch(() => '');
+        if (!sig) break;
+        const [rawNodes = '0', rawText = '0', rawInteractive = '0'] = sig.split(':');
+        const hasContent = Number(rawText) > 0 || rawInteractive === '1' || Number(rawNodes) > 20;
+        if (sig === lastSig) {
+          stableRounds += 1;
+        } else {
+          lastSig = sig;
+          stableRounds = 0;
+        }
+        if (hasContent && stableRounds >= 2) break;
+        await page.waitForTimeout(150);
       }
     }
 

@@ -11,6 +11,7 @@ import { isFile, isRecord, sha256, stableJson } from '../files.mts';
 import { withNamedLock } from '../locking.mts';
 import { workspace } from '../paths.mts';
 import * as taskContext from '../task-context.mts';
+import { type CoverageMode, COVERAGE_MODES } from './workflow-gate.mts';
 
 export const PHASES = Object.freeze({
   INITIALIZED: 'INITIALIZED',
@@ -73,6 +74,7 @@ export interface LifecycleRecord {
   frozen_at: string | null;
   discovery_round: number;
   incremental_discovery: boolean;
+  coverage_mode?: CoverageMode;
   verifications: Record<string, unknown>;
   design: DesignPlan;
   history: Record<string, unknown>[];
@@ -269,6 +271,10 @@ function resolveHydratedVersion(raw: Record<string, unknown>, base: LifecycleRec
   return base.design_version;
 }
 
+function isCoverageMode(value: unknown): value is CoverageMode {
+  return typeof value === 'string' && (COVERAGE_MODES as readonly string[]).includes(value);
+}
+
 function hydrateLifecycle(
   projectId: string,
   raw: unknown,
@@ -278,6 +284,7 @@ function hydrateLifecycle(
   if (!isPlainRecord(raw)) return base;
   const phase: LifecyclePhase = isLifecyclePhase(raw.phase) ? raw.phase : base.phase;
   const round = raw.discovery_round;
+  const coverageMode = isCoverageMode(raw.coverage_mode) ? raw.coverage_mode : undefined;
   return {
     ...base,
     task_id: cleanStr(raw.task_id) || base.task_id,
@@ -290,6 +297,7 @@ function hydrateLifecycle(
     frozen_at: cleanStr(raw.frozen_at) || null,
     discovery_round: typeof round === 'number' && Number.isInteger(round) && round >= 0 ? round : 0,
     incremental_discovery: Boolean(raw.incremental_discovery),
+    ...(coverageMode ? { coverage_mode: coverageMode } : {}),
     verifications: isPlainRecord(raw.verifications) ? structuredClone(raw.verifications) : {},
     design: hydrateDesignPlan(raw.design),
     history: Array.isArray(raw.history) ? raw.history.filter(isPlainRecord) : [],

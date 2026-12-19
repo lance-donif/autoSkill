@@ -468,10 +468,13 @@ function matchesOutOfScope(outOfScope: OutOfScopeEntry[], candidates: unknown[])
   if (!outOfScope.length) return false;
   const cleanCandidates = candidates.map((c) => String(c || '').trim().toLowerCase()).filter(Boolean);
   for (const item of outOfScope) {
-    const target = item.target.toLowerCase();
+    const target = item.target.trim().toLowerCase();
+    const isPrefix = target.startsWith('prefix:');
+    const prefix = isPrefix ? target.slice('prefix:'.length).trim() : '';
     for (const cand of cleanCandidates) {
-      if (cand === target) return true;
-      if (target.length >= 2 && cand.length >= 2 && (cand.includes(target) || target.includes(cand))) {
+      if (isPrefix) {
+        if (prefix.length > 0 && cand.startsWith(prefix)) return true;
+      } else if (cand === target) {
         return true;
       }
     }

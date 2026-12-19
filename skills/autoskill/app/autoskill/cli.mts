@@ -863,7 +863,40 @@ async function dispatchPlan(args: CliArgs): Promise<CliResult> {
   if (action === 'sync') return [plan.sync(), 0];
   if (action === 'coverage') {
     const proj = args.project ? String((projects.getProject(String(args.project)) as Rec).id ?? '') : null;
-    return [plan.checkCoverage(proj as Parameters<typeof plan.checkCoverage>[0]), 0];
+    const raw = plan.checkCoverage(proj as Parameters<typeof plan.checkCoverage>[0]) as Rec;
+    if (!args.brief) return [raw, 0];
+    const cov = raw.coverage && typeof raw.coverage === 'object' ? (raw.coverage as Rec) : {};
+    const summary = cov.summary && typeof cov.summary === 'object' ? (cov.summary as Rec) : {};
+    const rawGaps = Array.isArray(cov.gaps)
+      ? cov.gaps
+      : (Array.isArray(raw.gaps) ? raw.gaps : []);
+    const gaps = rawGaps.slice(0, 20);
+    const warnings = Array.isArray(raw.coverage_warnings)
+      ? raw.coverage_warnings
+      : (Array.isArray(cov.warnings) ? cov.warnings : []);
+    const verdict = cov.passed === true
+      ? 'pass'
+      : (cov.measured === false ? 'unmeasured' : 'incomplete');
+    return [{
+      project: raw.project ?? proj,
+      has_structure: Boolean(raw.has_structure),
+      brief: true,
+      verdict,
+      measured: cov.measured !== false,
+      passed: cov.passed === true,
+      metrics: Object.keys(summary).length > 0 ? summary : {
+        total_features: cov.total_features ?? null,
+        covered_features: cov.covered_features ?? null,
+        total_scenarios: cov.total_scenarios ?? null,
+        covered_scenarios: cov.covered_scenarios ?? null,
+        total_cases: cov.total_cases ?? null,
+        gap_count: rawGaps.length,
+        coverage_rate: cov.coverage_rate ?? cov.rate ?? null,
+      },
+      gaps_total: rawGaps.length,
+      gaps,
+      warnings,
+    }, 0];
   }
   const proj = args.project ? String((projects.getProject(String(args.project)) as Rec).id ?? '') : null;
   const shown = plan.show({ projectId: proj, taskId: (args.task_id ?? null) as string | null } as Parameters<typeof plan.show>[0]) as Rec;

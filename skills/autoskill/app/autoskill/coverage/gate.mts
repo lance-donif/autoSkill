@@ -6,7 +6,7 @@ import { isValidOutOfScopeReason } from './obligations.mts';
 import type { CollectEvidenceResult, PassRateSummary } from './evidence.mts';
 import type { ClassifyGapsResult } from './gaps.mts';
 import type { BuildCoverageMatrixResult, MatrixMetrics, MetricEntry } from './matrix.mts';
-import type { DeriveObligationsResult, OutOfScopeEntry } from './obligations.mts';
+import type { DeriveObligationsResult, FeatureKindConflict, OutOfScopeEntry } from './obligations.mts';
 
 export interface InvalidOutOfScopeItem {
   kind: string;
@@ -44,6 +44,7 @@ export interface DesignCoverageGateResult {
   blockers: string[];
   warnings: string[];
   invalid_out_of_scope: InvalidOutOfScopeItem[];
+  kind_conflicts?: FeatureKindConflict[];
   metrics_checked: {
     feature_design_coverage: number | null;
     scenario_design_coverage: number | null;
@@ -55,6 +56,7 @@ export interface EvaluateCompletionCoverageGateInput {
   evidence?: CollectEvidenceResult;
   matrixResult: BuildCoverageMatrixResult;
   gaps?: ClassifyGapsResult;
+  designGate?: DesignCoverageGateResult;
   thresholds?: CompletionGateThresholds;
 }
 
@@ -72,14 +74,21 @@ export interface CompletionCoverageGateResult {
   pass_rate: PassRateSummary;
 }
 
-function collectOutOfScopeCandidates(obligations: DeriveObligationsResult): Array<[string, string, string]> {
+function collectOutOfScopeCandidates(
+  obligations: DeriveObligationsResult,
+  evidence?: CollectEvidenceResult,
+): Array<[string, string, string]> {
   const entries: Array<[string, string, string]> = (obligations.out_of_scope || []).map((item) => [
     item.target,
     item.reason,
     'out_of_scope',
   ]);
+  const featureReasonById = new Map<string, string>();
   for (const item of obligations.features || []) {
-    if (item.out_of_scope) entries.push([item.feature_id, item.out_of_scope_reason, 'feature']);
+    if (item.out_of_scope) {
+      entries.push([item.feature_id, item.out_of_scope_reason, 'feature']);
+      featureReasonById.set(item.feature_id, item.out_of_scope_reason);
+    }
   }
   for (const item of obligations.scenarios || []) {
     if (item.out_of_scope) entries.push([item.scenario_id, item.out_of_scope_reason, 'scenario']);
@@ -90,13 +99,22 @@ function collectOutOfScopeCandidates(obligations: DeriveObligationsResult): Arra
   for (const item of obligations.requirements || []) {
     if (item.out_of_scope) entries.push([item.id, item.out_of_scope_reason, 'requirement']);
   }
+  for (const item of evidence?.cases || []) {
+    if (item.out_of_scope) {
+      const caseReason = item.out_of_scope_reason || item.reason || featureReasonById.get(item.feature_id) || '';
+      entries.push([item.case_id, caseReason, 'case']);
+    }
+  }
   return entries;
 }
 
-function collectInvalidOutOfScope(obligations: DeriveObligationsResult): InvalidOutOfScopeItem[] {
+function collectInvalidOutOfScope(
+  obligations: DeriveObligationsResult,
+  evidence?: CollectEvidenceResult,
+): InvalidOutOfScopeItem[] {
   const invalid: InvalidOutOfScopeItem[] = [];
   const seen = new Set<string>();
-  for (const [target, reason, kind] of collectOutOfScopeCandidates(obligations)) {
+  for (const [target, reason, kind] of collectOutOfScopeCandidates(obligations, evidence)) {
     if (isValidOutOfScopeReason(reason)) continue;
     const key = `${kind}:${target}`.toLowerCase();
     if (seen.has(key)) continue;
@@ -104,6 +122,16 @@ function collectInvalidOutOfScope(obligations: DeriveObligationsResult): Invalid
     invalid.push({ kind, target, reason: reason || '未说明原因' });
   }
   return invalid;
+}
+
+function collectKindConflicts(obligations: DeriveObligationsResult): FeatureKindConflict[] {
+  const conflicts: FeatureKindConflict[] = [];
+  for (const feat of obligations.features || []) {
+    if (Array.isArray(feat.kind_conflicts) && feat.kind_conflicts.length > 0) {
+      conflicts.push(...feat.kind_conflicts);
+    }
+  }
+  return conflicts;
 }
 
 export function evaluateDesignCoverageGate({
@@ -117,6 +145,7 @@ export function evaluateDesignCoverageGate({
   const blockers: string[] = [];
   const warnings: string[] = [];
   const invalidOutOfScope = collectInvalidOutOfScope(obligations);
+  const kindConflicts = collectKindConflicts(obligations);
 
   const fMetric = matrixResult.metric_details.feature_design_coverage;
   const sMetric = matrixResult.metric_details.scenario_design_coverage;
@@ -140,6 +169,12 @@ export function evaluateDesignCoverageGate({
     blockers.push(`有 ${invalidOutOfScope.length} 项 out_of_scope 缺少有效排除原因`);
   }
 
+  for (const conflict of kindConflicts) {
+    const missing = conflict.missing_scenarios.join(', ') || '无';
+    blockers.push(`${conflict.code}: ${conflict.feature_id} inventory_kind=${conflict.inventory_kind} declared_kind=${conflict.declared_kind} missing_scenarios=[${missing}]`);
+    warnings.push(conflict.message);
+  }
+
   const unknownConstraints = gaps?.by_category?.unknown_constraints || [];
   if (unknownConstraints.length > 0) {
     warnings.push(`存在 ${unknownConstraints.length} 项未知约束或未归属范围，需确认是否纳入测试或补充边界`);
@@ -153,6 +188,7 @@ export function evaluateDesignCoverageGate({
     blockers,
     warnings,
     invalid_out_of_scope: invalidOutOfScope,
+    ...(kindConflicts.length > 0 ? { kind_conflicts: kindConflicts } : {}),
     metrics_checked: {
       feature_design_coverage: fMetric.rate,
       scenario_design_coverage: sMetric.rate,
@@ -222,7 +258,10 @@ function checkCompletionContextBlockers(
   }
   const replayDetails = matrixResult.metric_details.automated_replay_coverage;
   const requireReplay = thresholds.require_automation === true || thresholds.require_replay === true;
-  if (requireReplay && replayDetails.denominator > 0 && (replayDetails.rate ?? 0) < 1) {
+  const totalCases = matrixResult.metric_details.execution_coverage.denominator;
+  if (requireReplay && replayDetails.denominator === 0 && totalCases > 0) {
+    blockers.push(`UNKNOWN_DENOMINATOR_REPLAY: 要求冷回放验证但可回放分母为 0（totalCases=${totalCases}）`);
+  } else if (requireReplay && replayDetails.denominator > 0 && (replayDetails.rate ?? 0) < 1) {
     blockers.push(`冷回放自动化验证未全部通过（${replayDetails.numerator}/${replayDetails.denominator}）`);
   }
 }
@@ -232,12 +271,17 @@ export function evaluateCompletionCoverageGate({
   evidence,
   matrixResult,
   gaps,
+  designGate,
   thresholds = {},
 }: EvaluateCompletionCoverageGateInput): CompletionCoverageGateResult {
   const blockers: string[] = [];
   const warnings: string[] = [];
-  const invalidOutOfScope = collectInvalidOutOfScope(obligations);
+  const invalidOutOfScope = collectInvalidOutOfScope(obligations, evidence);
 
+  if (designGate?.passed === false) {
+    const sample = designGate.blockers.slice(0, 3).join('；');
+    blockers.push(`DESIGN_GATE_FAILED: 设计覆盖门禁未通过${sample ? `（${sample}）` : ''}`);
+  }
   checkCompletionMetricBlockers(matrixResult, thresholds, blockers);
   checkCompletionContextBlockers(matrixResult, gaps, invalidOutOfScope, thresholds, blockers, warnings);
 

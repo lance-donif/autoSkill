@@ -7,7 +7,7 @@
 - `snapshot`：①默认自动 B/C ②`--full` ③`--grep <词> [--context N]` ④`--offset <起点> --limit <数量>` ⑤`-s "<selector>"` ⑥`--delta` ⑦`-i|-c|--all|-d <n>`。
 - 跨页/DOM 替换禁复用 `@eN`；`stale_ref` 先 `snapshot` 刷新，写操作禁盲猜。模板支持 `{{VAR}}`/`{{RAND}}`/`{{random_head:N}}`/`${ENV:NAME}`。
 - 无号用 `testid=|role=button:名|label=|placeholder=|text=|css=|xpath=`；隐藏查 `browser discover`；弹窗 `browser dialog accept|dismiss`。
-- 固定列 `occluded:true` 点固定列或 `scrollintoview`；空白/下载查 `browser diag --recent 20`；禁外部脚本与截图验态。
+- 固定列 `occluded:true` 点固定列或 `scrollintoview`；空白/下载查 `browser diag --recent 20`；禁外部脚本、截图验态及直接解析静态 HTML 源码推断断言。
 
 ## 断言分层
 
@@ -20,7 +20,7 @@
 [{"action":"click","target":"testid=details"},{"check":"text","target":"testid=order-status","expected":"已支付"}]
 ```
 
-## 显式提交（仅 CLI）
+## 显式提交（仅 CLI，有控件页至少含 1 个改变状态的动作）
 
 `case submit <项目> --file - --wait` 禁 `@eN`。单条传 `--plan`/`--update`（`--update-expected`）；数组禁顶层参数，逐项写 `plan`/`update`/`update_expected`/`no_login`：
 

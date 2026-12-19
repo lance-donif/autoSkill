@@ -221,6 +221,7 @@ async function verifyAndPublish(
   const planProgress = await readPlanProgressSafe(projectId, {
     folder: planFolders[0] ?? firstEntry?.plan_folder_path ?? null,
     sync: runsOut !== null && !timedOut && entries.length <= 50,
+    runId: queued.run_ids?.[queued.run_ids.length - 1] ?? null,
     planMod,
     root,
   });

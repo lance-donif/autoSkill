@@ -29,6 +29,10 @@ const FIELD_WRITE_ACTIONS = new Set(['fill', 'type', 'select', 'check', 'uncheck
 const TRIGGER_ACTIONS = new Set(['click', 'dblclick', 'press', 'drag', 'dialog']);
 const URL_ASSERTIONS = new Set(['url_contains', 'url_equals']);
 const SELF_ECHO_ASSERTIONS = new Set(['value', 'checked']);
+const TAUTOLOGY_TEXT_ASSERTIONS = new Set(['contains', 'equals', 'text', 'visible', 'title']);
+const NAV_ONLY_ACTIONS = new Set(['reload', 'goto', 'open']);
+const COUNT_ONLY_ASSERTIONS = new Set(['count', 'min_count']);
+const WEAK_STATIC_ASSERTIONS = new Set(['visible', 'title']);
 const PROPERTY_ASSERTIONS = new Set([
   'value',
   'checked',
@@ -233,17 +237,24 @@ function checkButtonSelfTautology(
   if (!interactiveActions.length || !allAssertions.length || hasMidCaseNavigation) return null;
   const clickedLabels = extractClickedButtonLabels(interactiveActions);
   if (!clickedLabels.size) return null;
-  const allSelfButtonContains = allAssertions.every((a) => {
+  const allSelfButtonStatic = allAssertions.every((a) => {
     const kind = normLower(a.assertion);
-    if (kind !== 'contains') return false;
-    const exp = normLower(a.expected);
-    return Boolean(exp && clickedLabels.has(exp));
+    if (!TAUTOLOGY_TEXT_ASSERTIONS.has(kind)) return false;
+    const exp = normLower(a.expected ?? a.value ?? a.text);
+    if (exp && clickedLabels.has(exp)) return true;
+    if (kind === 'visible') {
+      const locKeys = extractStepLocatorKeys(a);
+      return [...clickedLabels].some((label) =>
+        [...locKeys].some((k) => k === `role:button:${label}` || k === `text:${label}`),
+      );
+    }
+    return false;
   });
-  if (!allSelfButtonContains) return null;
+  if (!allSelfButtonStatic) return null;
   const sample = [...clickedLabels][0] ?? '';
   return new EffectiveTestGateError(
     'TAUTOLOGICAL_STATIC_ASSERTION',
-    `用例 ${caseId} 点击触发控件「${sample}」后，仅断言了该按钮自身的固定文本「${sample}」，未验证点击产出的任何业务结果或 DOM 后态变化（无效伪断言）；请改为断言点击后变化的结果节点、属性值、列表项或跳转 URL。`,
+    `用例 ${caseId} 点击触发控件「${sample}」后，仅断言了该按钮自身的固定文本/可见性「${sample}」，未验证点击产出的任何业务结果或 DOM 后态变化（无效伪断言）；请改为断言点击后变化的结果节点、属性值、列表项或跳转 URL。`,
     { case_id: caseId, button_label: sample },
   );
 }
@@ -264,15 +275,15 @@ function checkBaselineHeadingTautology(
 
   const onlyStaticBaseline = allAssertions.every((a) => {
     const kind = normLower(a.assertion);
-    if (kind !== 'contains') return false;
-    const exp = normLower(a.expected);
+    if (!TAUTOLOGY_TEXT_ASSERTIONS.has(kind)) return false;
+    const exp = normLower(a.expected ?? a.value ?? a.text);
     return Boolean(exp && (headings.has(exp) || btnLabels.has(exp)));
   });
   if (!onlyStaticBaseline) return null;
-  const matched = cleanText(allAssertions[0]?.expected);
+  const matched = cleanText(allAssertions[0]?.expected ?? allAssertions[0]?.value ?? allAssertions[0]?.text);
   return new EffectiveTestGateError(
     'TAUTOLOGICAL_STATIC_ASSERTION',
-    `用例 ${caseId} 执行交互动作后仅断言了页面初始固有的静态标题/按钮文本「${matched}」，操作未生效也会假阳性通过（无效测试）；请改为断言受影响控件的 value/checked/attribute、校验提示、结果容器动态文本或提交后 url_contains。`,
+    `用例 ${caseId} 执行交互动作后仅断言了页面初始固有的静态标题/按钮文本/可见性「${matched}」，操作未生效也会假阳性通过（无效测试）；请改为断言受影响控件的 value/checked/attribute、校验提示、结果容器动态文本或提交后 url_contains。`,
     { case_id: caseId, baseline_text: matched, route: pageProfile.route_pattern },
   );
 }
@@ -392,7 +403,6 @@ function isSelfEchoPropertyAssertion(
   const exp = normLower(assertObj.expected ?? assertObj.value);
   return fieldWrites.some((write) => {
     const op = normLower(write.action);
-    if (op === 'select') return false;
     const writeKeys = extractStepLocatorKeys(write);
     const overlaps = [...assertKeys].some((k) => writeKeys.has(k));
     if (!overlaps) return false;
@@ -414,8 +424,6 @@ function checkGlobalSelfEchoAssertion(
   if (hasMidCaseNavigation || !allAssertions.length) return null;
   const fieldWrites = interactiveActions.filter((s) => FIELD_WRITE_ACTIONS.has(normLower(s.action)));
   if (!fieldWrites.length) return null;
-  const triggers = interactiveActions.filter((s) => TRIGGER_ACTIONS.has(normLower(s.action)));
-  if (triggers.length > 0) return null;
 
   const hasSelfEcho = allAssertions.some((a) => isSelfEchoPropertyAssertion(a, fieldWrites));
   if (!hasSelfEcho) return null;
@@ -426,7 +434,7 @@ function checkGlobalSelfEchoAssertion(
 
   return new EffectiveTestGateError(
     'SELF_ECHO_ASSERTION',
-    `用例 ${caseId} 执行输入动作后没有任何提交或点击触发后态操作，且全部断言只是回读同一控件刚写入的值或 start_url（自回显伪断言）；请补全触发动作并断言业务后态变化。`,
+    `用例 ${caseId} 的全部断言只是回读同一控件刚写入的值或 start_url（自回显伪断言），未验证任何提交/触发后态变化；请补充至少一条非自回显的业务后态、状态变化或新 URL 断言。`,
     { case_id: caseId, write_count: fieldWrites.length },
   );
 }
@@ -523,6 +531,99 @@ function checkMultiStepDocumentationDepth(
   return null;
 }
 
+function hasNonDisplayControls(pageProfile: Record<string, unknown>): boolean {
+  const controls = Array.isArray(pageProfile.controls) ? pageProfile.controls.filter(isPlainRecord) : [];
+  return controls.some((c) => !c.in_global_nav && normLower(c.control_kind) !== 'display');
+}
+
+export function checkReloadOnlyProbe(
+  caseId: string,
+  caseObj: Record<string, unknown>,
+  pageProfile: Record<string, unknown>,
+  rawActions: Record<string, unknown>[],
+  interactiveActions: Record<string, unknown>[],
+  allAssertions: Record<string, unknown>[],
+  hasMidCaseNavigation: boolean,
+): EffectiveTestGateError | null {
+  if (hasMidCaseNavigation || interactiveActions.length > 0) return null;
+  if (!hasNonDisplayControls(pageProfile)) return null;
+  if (isInitialConstraintInspectionCase(caseObj, pageProfile, allAssertions)) return null;
+
+  const actionSteps = rawActions.filter((step) => cleanText(step.action));
+  if (!actionSteps.length) return null;
+  const navOps = actionSteps.map((step) => normLower(step.action));
+  if (!navOps.every((op) => NAV_ONLY_ACTIONS.has(op))) return null;
+
+  return new EffectiveTestGateError(
+    'RELOAD_ONLY_PROBE',
+    `用例 ${caseId} 目标页（${String(pageProfile.route_pattern)}）存在可交互控件，但用例仅执行了刷新/跳转动作（${navOps.join(' → ')}）且零交互动作；请执行真实交互链并断言业务后态变化。`,
+    { case_id: caseId, route: pageProfile.route_pattern, actions: navOps },
+  );
+}
+
+export function checkCountOnlyAssertion(
+  caseId: string,
+  interactiveActions: Record<string, unknown>[],
+  allAssertions: Record<string, unknown>[],
+): EffectiveTestGateError | null {
+  if (!allAssertions.length) return null;
+  const isMutating = interactiveActions.some((step) => {
+    const op = normLower(step.action);
+    return FIELD_WRITE_ACTIONS.has(op) || TRIGGER_ACTIONS.has(op);
+  });
+  if (!isMutating) return null;
+  if (!allAssertions.every((a) => COUNT_ONLY_ASSERTIONS.has(normLower(a.assertion)))) return null;
+
+  return new EffectiveTestGateError(
+    'COUNT_ONLY_ASSERTION',
+    `用例 ${caseId} 执行了变更/触发动作，但全部断言仅校验了元素数量（count/min_count），缺少 delta、状态变化或文本内容核验；请补充实质性后态断言。`,
+    { case_id: caseId, assertion_count: allAssertions.length },
+  );
+}
+
+export function checkWeakPostconditionAfterClick(
+  caseId: string,
+  pageProfile: Record<string, unknown> | null,
+  interactiveActions: Record<string, unknown>[],
+  allAssertions: Record<string, unknown>[],
+  hasMidCaseNavigation: boolean,
+): EffectiveTestGateError | null {
+  if (hasMidCaseNavigation || !allAssertions.length) return null;
+  const hasActionButtonClick = interactiveActions.some((step) => {
+    const op = normLower(step.action);
+    if (op !== 'click' && op !== 'dblclick') return false;
+    const locs = Array.isArray(step.locators) ? step.locators : [];
+    const isLink = locs.some(
+      (loc) =>
+        isPlainRecord(loc)
+        && (normLower(loc.role) === 'link' || /^a(?:\b|[#.[])/i.test(cleanText(loc.value))),
+    );
+    return !isLink;
+  });
+  if (!hasActionButtonClick) return null;
+
+  const clickedLabels = extractClickedButtonLabels(interactiveActions);
+  const rawHeadings = pageProfile && Array.isArray(pageProfile.baseline_headings) ? pageProfile.baseline_headings : [];
+  const rawBtnLabels = pageProfile && Array.isArray(pageProfile.baseline_button_labels) ? pageProfile.baseline_button_labels : [];
+  const headings = new Set(rawHeadings.map(normLower).filter(Boolean));
+  const btnLabels = new Set(rawBtnLabels.map(normLower).filter(Boolean));
+
+  const allWeak = allAssertions.every((a) => {
+    const kind = normLower(a.assertion);
+    if (WEAK_STATIC_ASSERTIONS.has(kind)) return true;
+    if (!TAUTOLOGY_TEXT_ASSERTIONS.has(kind)) return false;
+    const exp = normLower(a.expected ?? a.value ?? a.text);
+    return Boolean(exp && (headings.has(exp) || btnLabels.has(exp) || clickedLabels.has(exp)));
+  });
+  if (!allWeak) return null;
+
+  return new EffectiveTestGateError(
+    'WEAK_POSTCONDITION_AFTER_CLICK',
+    `用例 ${caseId} 点击交互按钮后，仅配对了静态 visible/title 或与状态变化无关的初始基线标题断言；请补充受影响节点的文本/属性/数量 delta 或 URL 变化断言。`,
+    { case_id: caseId, assertion_count: allAssertions.length },
+  );
+}
+
 export function evaluateEffectiveUiCase(
   projectId: unknown,
   caseObj: unknown,
@@ -536,13 +637,14 @@ export function evaluateEffectiveUiCase(
   if (!auto) return { ok: true };
   const caseId = cleanText(caseObj.id || 'TC-UI');
   const startUrl = cleanText(auto.start_url);
-  const { interactiveActions, allAssertions, hasMidCaseNavigation } = collectCaseActionsAndAssertions(auto);
+  const { rawActions, interactiveActions, allAssertions, hasMidCaseNavigation } = collectCaseActionsAndAssertions(auto);
 
   const globalChecks: Array<() => EffectiveTestGateError | null> = [
     () => checkButtonSelfTautology(caseId, interactiveActions, allAssertions, hasMidCaseNavigation),
     () => checkBoilerplateExpected(caseId, caseObj),
     () => checkStartUrlEchoAssertion(caseId, startUrl, allAssertions),
     () => checkGlobalSelfEchoAssertion(caseId, startUrl, interactiveActions, allAssertions, hasMidCaseNavigation),
+    () => checkCountOnlyAssertion(caseId, interactiveActions, allAssertions),
   ];
   for (const runCheck of globalChecks) {
     const err = runCheck();
@@ -555,6 +657,8 @@ export function evaluateEffectiveUiCase(
   const profile = isPlainRecord(rawProfile) ? rawProfile : null;
 
   if (profile) {
+    const reloadErr = checkReloadOnlyProbe(caseId, caseObj, profile, rawActions, interactiveActions, allAssertions, hasMidCaseNavigation);
+    if (reloadErr) return { ok: false, error: reloadErr };
     const zeroActErr = checkInteractivePageActions(caseId, caseObj, profile, interactiveActions, allAssertions, hasMidCaseNavigation);
     if (zeroActErr) return { ok: false, error: zeroActErr };
   }
@@ -562,10 +666,15 @@ export function evaluateEffectiveUiCase(
   const zeroStepErr = checkZeroInteractionStepMismatch(caseId, caseObj, profile, interactiveActions, allAssertions, hasMidCaseNavigation);
   if (zeroStepErr) return { ok: false, error: zeroStepErr };
 
-  if (!profile) return { ok: true };
+  if (!profile) {
+    const weakErr = checkWeakPostconditionAfterClick(caseId, null, interactiveActions, allAssertions, hasMidCaseNavigation);
+    if (weakErr) return { ok: false, error: weakErr };
+    return { ok: true };
+  }
 
   const profileChecks: Array<() => EffectiveTestGateError | null> = [
     () => checkBaselineHeadingTautology(caseId, profile, interactiveActions, allAssertions, hasMidCaseNavigation),
+    () => checkWeakPostconditionAfterClick(caseId, profile, interactiveActions, allAssertions, hasMidCaseNavigation),
     () => checkFormWorkflowCompletion(caseId, caseObj, profile, interactiveActions, allAssertions, hasMidCaseNavigation),
     () => checkMultiStepDocumentationDepth(caseId, caseObj, profile, interactiveActions, allAssertions),
   ];

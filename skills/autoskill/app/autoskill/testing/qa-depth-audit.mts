@@ -214,7 +214,7 @@ function extractAutomationStats(caseObj: Record<string, unknown>): AutomationSta
     if (kind === 'url_contains' || kind === 'url_equals') {
       hasUrlAssertion = true;
     }
-    if (['contains', 'equals', 'visible', 'title', 'text'].includes(kind)) {
+    if (['contains', 'equals', 'visible', 'text'].includes(kind)) {
       hasLandingContentAssertion = true;
     }
     if (NEGATIVE_ASSERTION_SET.has(kind)) {

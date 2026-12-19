@@ -80,6 +80,7 @@ export function evaluateCoverageEngine({
     evidence,
     matrixResult,
     gaps,
+    designGate,
     thresholds: completionThresholds,
   });
 

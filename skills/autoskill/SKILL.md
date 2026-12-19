@@ -7,6 +7,8 @@ description: 网页与接口测试、多环境免重录无模型回归。复用�
 
 仅用原生工具复用会话，禁写外部 Playwright 脚本，禁截图验态。无写授权只读，回放核范围。凭据禁入说明、知识或回复（用账号池或 `${ENV:NAME}`）。
 
+主路径：`open→snapshot→inventory.scan→next→design.generate→append→review(freeze:true)→run-cases→提交→回放→gaps清零→report.build→present`。禁解HTML源码，禁跳冻结。
+
 ## DSH 调用约定
 
 - `autoskill_browser({args:["open","<网址>"]})` 自动绑项目（切绑 `binding.put`/`binding.select`）。传数组 `args`，省 `session`、`project_id`，禁填宿主ID或中文名。
@@ -27,7 +29,7 @@ description: 网页与接口测试、多环境免重录无模型回归。复用�
 
 完整测试等异步加载，分页去重列全入口。每批逐页实测入口及子页功能再开下批，禁先跑全量导航；导航单列，可达不算功能。分批盘点→等价类代表值、边界及内外→冻结→执行。枚举逐项测，开关测开和关。
 交互页执行动作并核后态，只验正文不算；走初始前态→多控件输入切换→提交触发→后态多步闭环，禁零交互、仅验静态标题或按钮文本。逐例断言实际结果，禁用焦点、Esc、离页代验。
-无控件验表格值、图alt。空白核预期，未登记入口计缺口。禁猜未验证URL，未清零禁中途暂停或询问继续。
+无控件(`display`)验表格值、图alt。空白核预期，未登记入口计缺口。禁猜未验证URL，未清零禁中途暂停或询问继续。
 
 - 限量勿扩项或重复 scope.set。文件先 `scope.set` 传 `{file:"<路径>"}`；返 `document` 按 `next_offset` 传原文件与 `offset` 读完，再传 `{items:["验证…"]}`，沿用 `scope.remaining`。
 - 登录验落地（顺手关引导弹窗），交一次 `autoskill_task({operation:"case.submit",request_id:"l1",payload:{as_login:true,title:"登录",steps:["1. 登录"],expected:["1. 进首页"]}})`。验证码 `["captcha","auto","@eN"]` 指输入框勿指图。
@@ -40,7 +42,7 @@ description: 网页与接口测试、多环境免重录无模型回归。复用�
 
 冻结前逐例写明控件、输入动作与可观察的具体预期。禁套模板去重，不适用列依据。
 
-1. `design.generate` 后 `design.append` 传 `{features,scenarios,cases}`。场景 `scenario_id,feature_id,type,method,expected`；分区 `method:"equivalence"`，边界 `method:"boundary"`，负例 `expect_outcome:"reject"`。
+1. `design.generate` 后 `design.append` 传 `{features,scenarios,cases}`（禁绕冻）。场景 `scenario_id,feature_id,type,method,expected`；分区 `method:"equivalence"`，边界 `method:"boundary"`，负例 `expect_outcome:"reject"`。
    用例 `case_id,feature_id,scenario_id,module,title,preconditions,steps,expected`；排除 `out_of_scope:[{target,reason}]`。
 2. `autoskill_task({operation:"design.review",request_id:"d1",payload:{freeze:true}})` 须见 `approved:true`、`READY`、`design_version`、`design_hash`；`approved:false` 查 `validation.issues`。
    调 `coverage.gaps` 看 `gaps.by_priority`，传 `feature_ids`/`priority`/`cursor` 分页查。冒烟亦须冻结。
@@ -48,6 +50,7 @@ description: 网页与接口测试、多环境免重录无模型回归。复用�
 
 ### 4. 执行
 
+- 128k 控体积：按批闭环，只读摘要字段，勿反复全量拉 `coverage.status`。
 - 每例 `["open","<网址>","--plan","TC-001"]` 绑号，乱用 `["restart"]`。按新增（`{{random}}`/`{{random_head:N}}`/`{{RAND}}`/`{{VAR}}`）→查询→编辑→状态→异常/取消删除→确认删除，刷新核落库。
 - 默认首选（≥2 步已知动作）：`autoskill_browser({args:["steps"],stdin:'[["open","<网址>","--plan","TC-001"],["fill","@e1","值"],["click","@e2"],["assert","contains","@e3","预期"]]'})`。
 - 多条冻结用例优先：`autoskill_browser({args:["run-cases"],stdin:'[{"case_id":"TC-001","start_url":"<网址>","no_login":true,"browser_steps":[...],"case_steps":["1. 查前态","2. 提交","3. 验后态"],"expected":["3. 成功"]}]'})`。
@@ -72,5 +75,5 @@ description: 网页与接口测试、多环境免重录无模型回归。复用�
 
 ## 按需读取
 
-- [多环境与全量命令](references/environments-and-accounts.md) · [UI 录制](references/browser-recording.md) · [流程对话](references/flow.md) · [工作簿](references/test-cases/SKILL.md)
+- [多环境（单环境跳过）](references/environments-and-accounts.md) · [UI 录制](references/browser-recording.md) · [流程对话](references/flow.md) · [工作簿](references/test-cases/SKILL.md)
 - [API与资产](references/replay-and-assets.md) · [取证与知识](references/diagnosis-knowledge.md) · [状态恢复](references/state-contract.md)

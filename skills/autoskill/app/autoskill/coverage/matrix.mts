@@ -46,6 +46,14 @@ export interface MatrixMetricDetails {
   navigation_coverage: NavigationMetricEntry;
 }
 
+export interface ExtendedMatrixMetricDetails extends MatrixMetricDetails {
+  replay_pass_rate: MetricEntry;
+  happy_path_coverage: MetricEntry;
+  negative_path_coverage: MetricEntry;
+  state_transition_coverage: MetricEntry;
+  evidence_completeness_rate: MetricEntry;
+}
+
 export interface MatrixMetrics {
   feature_design_coverage: number | null;
   scenario_design_coverage: number | null;
@@ -58,6 +66,14 @@ export interface MatrixMetrics {
   automation_coverage: number | null;
   requirement_coverage: number | null;
   navigation_coverage: number | null;
+}
+
+export interface ExtendedMatrixMetrics extends MatrixMetrics {
+  replay_pass_rate: number | null;
+  happy_path_coverage: number | null;
+  negative_path_coverage: number | null;
+  state_transition_coverage: number | null;
+  evidence_completeness_rate: number | null;
 }
 
 export interface MatrixRow {
@@ -149,6 +165,11 @@ export interface BuildCoverageMatrixResult {
   unverified_boundaries: BoundaryObligation[];
   unverified_equivalence: EquivalenceObligation[];
   unverified_requirements: RequirementObligation[];
+}
+
+export interface ExtendedBuildCoverageMatrixResult extends BuildCoverageMatrixResult {
+  metrics: ExtendedMatrixMetrics;
+  metric_details: ExtendedMatrixMetricDetails;
 }
 
 export const EIGHT_METRIC_KEYS = Object.freeze([
@@ -394,10 +415,31 @@ function computeEightMetrics(obligations: DeriveObligationsResult, evidence: Col
     (eq) => casesForEquivalence(eq, evidence, obligations.scenarios),
   );
 
+  const inScopeScenariosForPaths = functionalFeatures.length > 0
+    ? obligations.scenarios.filter((s) => !s.out_of_scope && !navFeatureIds.has(s.feature_id))
+    : obligations.scenarios.filter((s) => !s.out_of_scope);
+  const happyScenarios = inScopeScenariosForPaths.filter(
+    (s) => s.scenario_type === '正常' || s.scenario_type === '成功',
+  );
+  const happyPathEval = countVerifiedObligations(happyScenarios, (s) => evidence.byScenarioId.get(s.scenario_id) || []);
+  const negativeScenarios = inScopeScenariosForPaths.filter(
+    (s) => s.scenario_type === '无效' || s.scenario_type === '失败' || s.scenario_type === '异常' || s.scenario_type === '无权限',
+  );
+  const negativePathEval = countVerifiedObligations(negativeScenarios, (s) => evidence.byScenarioId.get(s.scenario_id) || []);
+  const stateTransitionScenarios = inScopeScenariosForPaths.filter(
+    (s) => s.scenario_type === '开启' || s.scenario_type === '关闭'
+      || /^(?:state|state_transition)$/i.test(String(s.method || '')),
+  );
+  const stateTransitionEval = countVerifiedObligations(stateTransitionScenarios, (s) => evidence.byScenarioId.get(s.scenario_id) || []);
+
   const plannedCases = evidence.cases.filter((c) => !c.out_of_scope);
   const executedCases = plannedCases.filter((c) => c.executed);
   const assertionVerifiedCases = plannedCases.filter((c) => c.executed && c.assertion_verified);
+  const evidenceCompleteCases = plannedCases.filter((c) => c.evidence_complete);
   const automatableCases = plannedCases.filter((c) => c.automatable);
+  const replayExecutedCases = automatableCases.filter(
+    (c) => c.replay_status === 'verified' || c.replay_status === 'failed' || c.replay_status === 'unverified',
+  );
   const replayVerifiedCases = automatableCases.filter((c) => c.replay_verified);
 
   const inScopeRequirements = obligations.requirements.filter((r) => !r.out_of_scope);
@@ -407,7 +449,9 @@ function computeEightMetrics(obligations: DeriveObligationsResult, evidence: Col
   );
 
   const replayDetail = metricEntry(replayVerifiedCases.length, automatableCases.length);
-  const metric_details: MatrixMetricDetails = {
+  const replayCoverageDetail = metricEntry(replayExecutedCases.length, automatableCases.length);
+  const replayPassRateDetail = metricEntry(replayVerifiedCases.length, replayExecutedCases.length);
+  const metric_details: ExtendedMatrixMetricDetails = {
     feature_design_coverage: metricEntry(designedFeatures, primaryFeatures.length),
     scenario_design_coverage: metricEntry(designedMandatoryScenarios, inScopeMandatoryScenarios.length),
     equivalence_coverage: metricEntry(equivalenceEval.verified, inScopeEquivalence.length),
@@ -415,16 +459,21 @@ function computeEightMetrics(obligations: DeriveObligationsResult, evidence: Col
     execution_coverage: metricEntry(executedCases.length, plannedCases.length),
     assertion_coverage: metricEntry(assertionVerifiedCases.length, plannedCases.length),
     automated_replay_coverage: replayDetail,
-    replay_coverage: replayDetail,
+    replay_coverage: replayCoverageDetail,
+    replay_pass_rate: replayPassRateDetail,
     automation_coverage: replayDetail,
     requirement_coverage: metricEntry(requirementEval.verified, inScopeRequirements.length),
     navigation_coverage: {
       ...metricEntry(designedNavFeatures, navigationFeatures.length),
       verified: verifiedNavFeatures,
     },
+    happy_path_coverage: metricEntry(happyPathEval.verified, happyScenarios.length),
+    negative_path_coverage: metricEntry(negativePathEval.verified, negativeScenarios.length),
+    state_transition_coverage: metricEntry(stateTransitionEval.verified, stateTransitionScenarios.length),
+    evidence_completeness_rate: metricEntry(evidenceCompleteCases.length, plannedCases.length),
   };
 
-  const metrics: MatrixMetrics = {
+  const metrics: ExtendedMatrixMetrics = {
     feature_design_coverage: metric_details.feature_design_coverage.rate,
     scenario_design_coverage: metric_details.scenario_design_coverage.rate,
     equivalence_coverage: metric_details.equivalence_coverage.rate,
@@ -432,10 +481,15 @@ function computeEightMetrics(obligations: DeriveObligationsResult, evidence: Col
     execution_coverage: metric_details.execution_coverage.rate,
     assertion_coverage: metric_details.assertion_coverage.rate,
     automated_replay_coverage: replayDetail.rate,
-    replay_coverage: replayDetail.rate,
+    replay_coverage: replayCoverageDetail.rate,
+    replay_pass_rate: replayPassRateDetail.rate,
     automation_coverage: replayDetail.rate,
     requirement_coverage: metric_details.requirement_coverage.rate,
     navigation_coverage: metric_details.navigation_coverage.rate,
+    happy_path_coverage: metric_details.happy_path_coverage.rate,
+    negative_path_coverage: metric_details.negative_path_coverage.rate,
+    state_transition_coverage: metric_details.state_transition_coverage.rate,
+    evidence_completeness_rate: metric_details.evidence_completeness_rate.rate,
   };
 
   return {
@@ -477,7 +531,7 @@ function collectExcludedSummary(obligations: DeriveObligationsResult, evidence: 
 export function buildCoverageMatrix({
   obligations,
   evidence,
-}: BuildCoverageMatrixInput): BuildCoverageMatrixResult {
+}: BuildCoverageMatrixInput): ExtendedBuildCoverageMatrixResult {
   const matrix = buildMatrixRows(obligations, evidence);
   const computed = computeEightMetrics(obligations, evidence);
 

@@ -1399,7 +1399,8 @@ export async function completeRun(
   const link = readJsonStrict(linkFile) as JsonRecord;
   const initialTask = read(String(link.candidate_id), root);
   const tsMod: TaskStateModLike | null = taskStateMod ?? await import('./task-state.mts').catch(() => null);
-  return withProjectLock(initialTask.project_id, () => {
+  const newlyCompleted = { value: false };
+  const result = withProjectLock(initialTask.project_id, () => {
     const task = read(initialTask.id, root);
     const batch = task.batches.find((item) => item.id === link.batch_id)!;
     if (batch.publication?.complete) {
@@ -1421,6 +1422,7 @@ export async function completeRun(
     executionInputs.writeJson(candidateFile(task.id, root), task);
     if (complete) {
       distillCandidateOutcomeToKb(task, batch, res, { root });
+      newlyCompleted.value = true;
     }
     clearCompletionFailure(runId);
     logInfo('task', 'candidate.publish', {
@@ -1429,6 +1431,27 @@ export async function completeRun(
     });
     return { candidate_id: task.id, batch_id: batch.id, ...res };
   }, root);
+  if (newlyCompleted.value) {
+    try {
+      const folders = new Set<string>();
+      for (const [, , folder] of designBindings(run, null, { root })) {
+        if (folder) folders.add(folder);
+      }
+      if (folders.size > 0) {
+        const plan: PlanModLike = await import('./plan.mts') as unknown as PlanModLike;
+        for (const folder of folders) {
+          try {
+            withWorkspace(root, () => plan.sync({ quiet: true, folder, runId: run.id }));
+          } catch {
+            // Best-effort plan sync after candidate completion commit.
+          }
+        }
+      }
+    } catch {
+      // Best-effort plan sync after candidate completion commit.
+    }
+  }
+  return result;
 }
 
 export function receipt(runId: string, rootDir: string = workspace()): JsonRecord | null {

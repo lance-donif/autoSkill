@@ -60,6 +60,9 @@ export interface InventoryControlLike {
   in_dialog?: unknown;
   in_global_nav?: unknown;
   dialog_label?: unknown;
+  frame_path?: unknown;
+  frame_selector?: unknown;
+  shadow_path?: unknown;
   source?: string;
   last_seen_at?: string;
   [key: string]: unknown;
@@ -195,18 +198,35 @@ export function canonicalizeFeatureId(
   return `${domain}.${feature}`;
 }
 
+function normalizeScopePath(value: unknown): string {
+  if (Array.isArray(value)) {
+    return value.map((part) => String(part ?? '').trim()).filter(Boolean).join('>');
+  }
+  return String(value ?? '').trim();
+}
+
+export function normalizeRowTemplate(selector: unknown): string {
+  const raw = String(selector ?? '').trim();
+  if (!raw) return '';
+  return raw
+    .replace(/(^|[\s>])(tr):nth-(of-type|child)\(\d+\)/gi, '$1$2:nth-$3(*)')
+    .replace(/(\[role=["']?row["']?\]):nth-(of-type|child)\(\d+\)/gi, '$1:nth-$2(*)');
+}
+
 export function canonicalizeControlId(pageId: unknown, control: InventoryControlLike = {}): string {
   const role = String(control.role || control.tag || 'control').trim().toLowerCase();
   const inputType = String(control.input_type || '').trim().toLowerCase();
   const scope = control.in_dialog
     ? `dialog:${String(control.dialog_label || 'modal').trim().toLowerCase()}`
     : 'page';
-  const selector = String(control.selector || '').trim();
+  const frameScope = normalizeScopePath(control.frame_path) || String(control.frame_selector || '').trim();
+  const shadowScope = normalizeScopePath(control.shadow_path);
+  const selector = normalizeRowTemplate(control.selector);
   const field = String(control.field || control.name || '').trim();
   const clickTarget = String(control.click_target || '').trim();
   const label = String(control.label || control.name || '').trim();
   const identity = selector || field || clickTarget || `${role}:${label}`;
-  const digest = shortHash(`${String(pageId ?? '')}|${scope}|${role}|${inputType}|${identity}`, 12);
+  const digest = shortHash(`${String(pageId ?? '')}|${frameScope}|${shadowScope}|${scope}|${role}|${inputType}|${identity}`, 12);
   return `ctrl-${digest}`;
 }
 
@@ -249,10 +269,12 @@ export function mergePages(
 function controlDedupKey(control: InventoryControlLike): string {
   if (control.control_id) return control.control_id;
   const pageId = String(control.page_id || '');
+  const frameScope = normalizeScopePath(control.frame_path) || String(control.frame_selector || '').trim();
+  const shadowScope = normalizeScopePath(control.shadow_path);
   const scope = control.in_dialog ? 'dialog' : 'page';
   const role = String(control.role || control.tag || '').trim().toLowerCase();
-  const identity = String(control.selector || control.field || control.label || control.name || '').trim();
-  return `${pageId}|${scope}|${role}|${identity}`;
+  const identity = normalizeRowTemplate(control.selector) || String(control.field || control.label || control.name || '').trim();
+  return `${pageId}|${frameScope}|${shadowScope}|${scope}|${role}|${identity}`;
 }
 
 function pickPreferredTag(existingTag: unknown, incomingTag: unknown): string {

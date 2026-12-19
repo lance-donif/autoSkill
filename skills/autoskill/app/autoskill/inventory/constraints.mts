@@ -58,16 +58,23 @@ export const CONSTRAINT_SOURCES: readonly string[] = Object.freeze(['dom', 'requ
 
 export const CONTROL_KINDS: readonly string[] = Object.freeze([
   'textbox',
+  'richtext',
   'number',
+  'range',
+  'color',
   'date',
   'date_range',
   'enum',
+  'multiselect',
+  'checkbox',
+  'radio',
   'switch',
   'search',
   'filter',
   'sort',
   'pagination',
   'file',
+  'download',
   'state_action',
   'state_transition',
   'permission_gate',
@@ -563,6 +570,65 @@ function isSearchControl(tag: string, role: string, inputType: string, blob: str
   return (tag === 'input' || role === 'textbox') && SEARCH_HINT_RE.test(blob);
 }
 
+function isColorControl(inputType: string): boolean {
+  return inputType === 'color';
+}
+
+function isRangeControl(inputType: string, role: string): boolean {
+  return inputType === 'range' || role === 'slider';
+}
+
+function isCheckboxControl(inputType: string, role: string): boolean {
+  return role === 'checkbox' || inputType === 'checkbox';
+}
+
+function isRadioControl(inputType: string, role: string): boolean {
+  return role === 'radio' || inputType === 'radio';
+}
+
+function readContentEditableAttr(control: Record<string, unknown>, attrs: Record<string, unknown> | null): string | null {
+  const raw = control.contenteditable ?? attrs?.contenteditable;
+  if (raw === true) return 'true';
+  if (typeof raw === 'string') return raw.trim().toLowerCase();
+  return null;
+}
+
+export function isRichTextControl(control: Record<string, unknown>, attrs: Record<string, unknown> | null = null): boolean {
+  const resolvedAttrs = attrs ?? (isRecord(control.attributes) ? (control.attributes as Record<string, unknown>) : null);
+  const raw = readContentEditableAttr(control, resolvedAttrs);
+  if (raw !== null && (raw === '' || raw === 'true' || raw === 'plaintext-only')) return true;
+  const inputType = String(control.input_type || control.inputType || '').trim().toLowerCase();
+  return inputType === 'richtext';
+}
+
+export function isMultiselectControl(
+  tag: string,
+  role: string,
+  control: Record<string, unknown>,
+  clean: UnwrappedConstraints,
+  attrs: Record<string, unknown> | null = null,
+): boolean {
+  const resolvedAttrs = attrs ?? (isRecord(control.attributes) ? (control.attributes as Record<string, unknown>) : null);
+  const ariaMulti = String(control['aria-multiselectable'] ?? resolvedAttrs?.['aria-multiselectable'] ?? '').trim().toLowerCase();
+  if (ariaMulti === 'true') return true;
+  const isMultiFlag = control.multiple === true || clean.multiple === true || resolvedAttrs?.multiple === true || resolvedAttrs?.multiple === '';
+  return (tag === 'select' || role === 'listbox' || role === 'combobox') && isMultiFlag;
+}
+
+export function isDownloadControl(
+  tag: string,
+  control: Record<string, unknown>,
+  attrs: Record<string, unknown> | null = null,
+): boolean {
+  const resolvedAttrs = attrs ?? (isRecord(control.attributes) ? (control.attributes as Record<string, unknown>) : null);
+  const inputType = String(control.input_type || control.inputType || '').trim().toLowerCase();
+  if (inputType === 'download') return true;
+  if (tag !== 'a') return false;
+  if (control.download !== undefined && control.download !== false) return true;
+  if (resolvedAttrs && Object.hasOwn(resolvedAttrs, 'download') && resolvedAttrs.download !== false) return true;
+  return false;
+}
+
 function isEnumControl(
   tag: string,
   role: string,
@@ -591,15 +657,137 @@ function inferFieldControlKind(
   blob: string,
   control: Record<string, unknown>,
   clean: UnwrappedConstraints,
+  attrs: Record<string, unknown> | null,
 ): string {
+  if (isColorControl(inputType)) return 'color';
+  if (isRangeControl(inputType, role)) return 'range';
+  if (isRichTextControl(control, attrs)) return 'richtext';
+  if (isDownloadControl(tag, control, attrs)) return 'download';
   if (isFileLikeControl(inputType, role, clean)) return 'file';
-  if (NUMBER_INPUT_TYPES.has(inputType) || role === 'spinbutton' || role === 'slider') return 'number';
+  if (NUMBER_INPUT_TYPES.has(inputType) || role === 'spinbutton') return 'number';
   if (isDateLikeControl(inputType, clean)) return 'date';
-  if (role === 'switch' || role === 'checkbox' || inputType === 'checkbox') return 'switch';
+  if (role === 'switch') return 'switch';
+  if (isCheckboxControl(inputType, role)) return 'checkbox';
+  if (isRadioControl(inputType, role)) return 'radio';
   if (isSearchControl(tag, role, inputType, blob)) return 'search';
+  if (isMultiselectControl(tag, role, control, clean, attrs)) return 'multiselect';
   if (isEnumControl(tag, role, inputType, control, clean)) return 'enum';
   if (tag === 'textarea' || role === 'textbox' || tag === 'input' || TEXT_INPUT_TYPES.has(inputType)) return 'textbox';
   return '';
+}
+
+export interface DisplayAbuseResult {
+  display_abuse: boolean;
+  expected_kind: string;
+  reason: string;
+}
+
+const INTERACTIVE_TAGS = new Set<string>(['input', 'select', 'textarea', 'button', 'summary', 'details']);
+const INTERACTIVE_ROLES = new Set<string>([
+  'button', 'link', 'textbox', 'searchbox', 'combobox', 'listbox',
+  'spinbutton', 'slider', 'checkbox', 'switch', 'radio', 'tab',
+  'menuitem', 'option', 'file',
+]);
+const EVENT_MARKER_KEYS: readonly string[] = Object.freeze([
+  'onclick', 'onchange', 'onsubmit', 'oninput', 'onkeydown', 'ondragstart',
+  'has_event_listener', 'event_handlers', 'event_markers',
+]);
+
+function hasEventMarker(control: Record<string, unknown>, attrs: Record<string, unknown> | null): boolean {
+  for (const key of EVENT_MARKER_KEYS) {
+    const val = control[key] ?? attrs?.[key];
+    if (val === true) return true;
+    if (typeof val === 'string' && val.trim().length > 0) return true;
+    if (Array.isArray(val) && val.length > 0) return true;
+  }
+  return false;
+}
+
+function isDraggableControl(control: Record<string, unknown>, attrs: Record<string, unknown> | null): boolean {
+  const drag = control.draggable ?? attrs?.draggable;
+  if (drag === true) return true;
+  if (typeof drag === 'string' && drag.trim().toLowerCase() === 'true') return true;
+  const onDragStart = control.ondragstart ?? attrs?.ondragstart;
+  return Boolean(onDragStart);
+}
+
+function hasSortMarker(control: Record<string, unknown>, attrs: Record<string, unknown> | null): boolean {
+  return Boolean(
+    control['aria-sort']
+    || control['data-sort-field']
+    || attrs?.['aria-sort']
+    || attrs?.['data-sort-field']
+    || control.sortable === true
+    || control.sortField,
+  );
+}
+
+export function inferExpectedControlKind(control: unknown = {}, unwrappedConstraints: UnwrappedConstraints | null = null): string {
+  if (!isRecord(control)) return '';
+  const rec = control as Record<string, unknown>;
+  const attrs = isRecord(rec.attributes) ? (rec.attributes as Record<string, unknown>) : null;
+  const clean = unwrappedConstraints || unwrapConstraints(rec.constraints);
+  const inputType = deriveInputType(rec, clean);
+  const role = String(rec.role || '').trim().toLowerCase();
+  const tag = String(rec.tag || '').trim().toLowerCase();
+  const blob = [rec.label, rec.name, rec.field, rec.selector].filter(Boolean).join(' ');
+
+  const fieldKind = inferFieldControlKind(tag, role, inputType, blob, rec, clean, attrs);
+  if (fieldKind) return fieldKind;
+
+  const hasSort = hasSortMarker(rec, attrs);
+  if (hasSort) return 'sort';
+
+  const hasOptions = (Array.isArray(rec.options) && rec.options.length > 0) || (Array.isArray(clean.options) && clean.options.length > 0);
+  if (hasOptions) {
+    return isMultiselectControl(tag, role, rec, clean, attrs) ? 'multiselect' : 'enum';
+  }
+
+  const isNativeLink = tag === 'a' && Boolean(rec.href || attrs?.href);
+  const isInteractive = INTERACTIVE_TAGS.has(tag)
+    || INTERACTIVE_ROLES.has(role)
+    || isNativeLink
+    || isDraggableControl(rec, attrs)
+    || hasEventMarker(rec, attrs);
+  if (isInteractive) {
+    return inferActionControlKind(blob, hasSort);
+  }
+  return '';
+}
+
+export function detectDisplayAbuse(control: unknown = {}): DisplayAbuseResult {
+  if (!isRecord(control)) {
+    return { display_abuse: false, expected_kind: '', reason: '' };
+  }
+  const rec = control as Record<string, unknown>;
+  const declaredKind = String(rec.control_kind || '').trim().toLowerCase();
+  if (declaredKind !== 'display') {
+    return { display_abuse: false, expected_kind: '', reason: '' };
+  }
+  const expected = inferExpectedControlKind(rec);
+  if (!expected) {
+    return { display_abuse: false, expected_kind: '', reason: '' };
+  }
+  const attrs = isRecord(rec.attributes) ? (rec.attributes as Record<string, unknown>) : null;
+  const tag = String(rec.tag || '').trim().toLowerCase();
+  const role = String(rec.role || '').trim().toLowerCase();
+  const inputType = String(rec.input_type || rec.inputType || '').trim().toLowerCase();
+  const clues: string[] = [];
+  if (INTERACTIVE_TAGS.has(tag)) clues.push(`tag=${tag}`);
+  if (INTERACTIVE_ROLES.has(role)) clues.push(`role=${role}`);
+  if (inputType) clues.push(`input_type=${inputType}`);
+  if (isRichTextControl(rec, attrs)) clues.push('contenteditable');
+  if (isDraggableControl(rec, attrs)) clues.push('draggable');
+  if (hasSortMarker(rec, attrs)) clues.push('sort_marker');
+  if (isDownloadControl(tag, rec, attrs)) clues.push('download');
+  if (Array.isArray(rec.options) && rec.options.length > 0) clues.push('options');
+  if (hasEventMarker(rec, attrs)) clues.push('event_handler');
+  const detail = clues.length ? clues.join(',') : 'interactive_element';
+  return {
+    display_abuse: true,
+    expected_kind: expected,
+    reason: `interactive element (${detail}) declared as display; expected ${expected}`,
+  };
 }
 
 export function inferControlKind(control: unknown = {}, unwrappedConstraints: UnwrappedConstraints | null = null): string {
@@ -616,11 +804,11 @@ export function inferControlKind(control: unknown = {}, unwrappedConstraints: Un
   const role = String(rec.role || '').trim().toLowerCase();
   const tag = String(rec.tag || '').trim().toLowerCase();
   const blob = [rec.label, rec.name, rec.field, rec.selector].filter(Boolean).join(' ');
-
-  const fieldKind = inferFieldControlKind(tag, role, inputType, blob, rec, clean);
-  if (fieldKind) return fieldKind;
   const attrs = isRecord(rec.attributes) ? (rec.attributes as Record<string, unknown>) : null;
-  return inferActionControlKind(blob, Boolean(attrs?.['aria-sort']));
+
+  const fieldKind = inferFieldControlKind(tag, role, inputType, blob, rec, clean, attrs);
+  if (fieldKind) return fieldKind;
+  return inferActionControlKind(blob, hasSortMarker(rec, attrs));
 }
 
 function readExplicitLocator(explicit: unknown): string | unknown[] | Record<string, unknown> | null {

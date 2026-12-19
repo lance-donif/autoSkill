@@ -2,6 +2,7 @@
 // Deduplicates generated scenarios against each other and against existing project cases
 // by scenario_id, design_binding, covers list, partition key, and canonical input signature.
 
+import { createHash } from 'node:crypto';
 import { cleanText, isRecord, normalizeFeatureId } from './boundary.mts';
 
 interface ExistingIndex {
@@ -47,13 +48,68 @@ export function canonicalizeInput(value: unknown): string {
   return `{${pairs.join(',')}}`;
 }
 
+function normalizeAutomationStep(step: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const keys = [
+    'action',
+    'assertion',
+    'type',
+    'selector',
+    'target',
+    'locator',
+    'locators',
+    'value',
+    'text',
+    'expected',
+    'expect',
+    'url',
+    'key',
+    'response',
+    'frame',
+    'frame_selector',
+    'attribute',
+    'operator',
+    'count',
+    'min',
+    'max',
+    'delta',
+  ];
+  for (const key of keys) {
+    if (Object.hasOwn(step, key) && step[key] !== undefined) {
+      out[key] = step[key];
+    }
+  }
+  return out;
+}
+
+function buildAutomationStructuralHash(scenario: Record<string, unknown>): string {
+  const ext = isRecord(scenario.extensions) ? scenario.extensions : null;
+  const auto = ext && isRecord(ext.automation) ? ext.automation : null;
+  if (!auto) return '';
+  const actions = Array.isArray(auto.actions)
+    ? auto.actions.filter(isRecord).map(normalizeAutomationStep)
+    : [];
+  const assertions = Array.isArray(auto.assertions)
+    ? auto.assertions.filter(isRecord).map(normalizeAutomationStep)
+    : [];
+  const payload = {
+    start_url: cleanText(auto.start_url).toLowerCase(),
+    actions,
+    assertions,
+  };
+  return createHash('sha256').update(canonicalizeInput(payload)).digest('hex').slice(0, 16);
+}
+
 export function buildScenarioSignature(scenario: unknown): string {
   if (!isRecord(scenario)) return '';
   const featureId = scenario.feature_id ? normalizeFeatureId(scenario.feature_id) : '';
   const method = cleanText(scenario.method).toLowerCase();
   const partitionKey = cleanText(scenario.partition_key).toLowerCase();
   const inputSig = canonicalizeInput(scenario.input ?? null);
-  return `${featureId}|${method}|${partitionKey}|${inputSig}`;
+  const autoHash = buildAutomationStructuralHash(scenario);
+  return autoHash
+    ? `${featureId}|${method}|${partitionKey}|${inputSig}|auto:${autoHash}`
+    : `${featureId}|${method}|${partitionKey}|${inputSig}`;
 }
 
 function extractCaseScenarioIds(item: Record<string, unknown>): string[] {

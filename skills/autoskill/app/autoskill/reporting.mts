@@ -123,7 +123,7 @@ interface CoverageData {
   metrics?: Record<string, number | null>;
   metric_details?: Record<string, CoverageMetricDetail>;
   pass_rate?: { failed?: number };
-  gates?: { completion?: CoverageGate };
+  gates?: { completion?: CoverageGate; design?: { passed?: boolean; blockers?: string[] } };
   blocked?: { count: number; case_ids?: string[]; items?: CoverageDisclosureItem[] };
   unverified?: { count: number; case_ids?: string[]; items?: CoverageDisclosureItem[] };
   unknown_scope?: { count: number; items?: CoverageDisclosureItem[] };
@@ -421,6 +421,7 @@ export function assessScope(
   const current = sheet?.project === projectId ? sheet : null;
   const coverage = current?.coverage ?? null;
   const counts = coverage?.counts ?? null;
+  const designGate = coverage?.gates?.design ?? null;
   const completionGate = coverage?.gates?.completion ?? null;
   const blocked = coverage?.blocked ?? { count: 0, case_ids: [], items: [] };
   const unverified = coverage?.unverified ?? { count: 0, case_ids: [], items: [] };
@@ -432,7 +433,8 @@ export function assessScope(
     && counts.scenarios_missing_required === 0 && counts.out_of_scope === 0
     && counts.controls_observed === counts.controls_attributed,
   );
-  const gateAllowsComplete = completionGate ? completionGate.can_claim_full_coverage === true : true;
+  const gateAllowsComplete = (completionGate ? completionGate.can_claim_full_coverage === true : true)
+    && designGate?.passed !== false;
   const complete = baseComplete && gateAllowsComplete && blocked.count === 0 && unverified.count === 0;
   const failCount = coverage?.pass_rate?.failed ?? 0;
   const verdict = resolveScopeVerdict({ complete, blockedCount: blocked.count, failCount });

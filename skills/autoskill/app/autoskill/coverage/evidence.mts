@@ -72,6 +72,7 @@ export interface CaseCoverageLinks {
   requirement_ids: string[];
   method: string;
   out_of_scope: boolean;
+  out_of_scope_reason?: string;
 }
 
 export interface CollectedCaseRecord extends StructuredEvidence, CaseCoverageLinks {
@@ -1090,6 +1091,7 @@ function extractCaseCoverageLinks(item: JsonRecord): CaseCoverageLinks {
   const inferredEqIds = scenarioIds.filter(
     (token) => token.startsWith('EQ:') || token.includes(':EQ:'),
   );
+  const outOfScopeReason = cleanText(item.out_of_scope_reason ?? ext.out_of_scope_reason);
   return {
     feature_id: cleanText(item.feature_id ?? ext.feature_id ?? binding.feature_id ?? planned.feature_id),
     scenario_ids: scenarioIds,
@@ -1098,6 +1100,7 @@ function extractCaseCoverageLinks(item: JsonRecord): CaseCoverageLinks {
     requirement_ids: unionStringLists(item.requirement_ids, item.requirement_id, ext.requirement_ids, binding.requirement_ids, planned.requirement_ids),
     method: cleanText(item.method ?? item.design_method ?? ext.method),
     out_of_scope: Boolean(item.out_of_scope || ext.out_of_scope),
+    ...(outOfScopeReason ? { out_of_scope_reason: outOfScopeReason } : {}),
   };
 }
 

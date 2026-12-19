@@ -94,6 +94,7 @@ interface DomWinLike {
 interface DomConfig {
   MAX_VISIBLE: number;
   MAX_GLOBAL_NAV_VISIBLE: number;
+  MAX_DISABLED_VISIBLE: number;
   MAX_HOVER_HINTS: number;
   MAX_GLOBAL_NAV_HOVER_HINTS: number;
   MAX_FILE_INPUTS: number;
@@ -137,6 +138,7 @@ interface DomEnv {
   win: DomWinLike;
   leafTextOwners: Map<string, DomElLike[]>;
   frameChain?: string[];
+  shadowChain?: string[];
 }
 
 interface DomState {
@@ -151,6 +153,7 @@ interface DomState {
   hoverContainers: HoverBox[];
   mainVisibleCount: number;
   navVisibleCount: number;
+  disabledVisibleCount: number;
   mainHoverHintCount: number;
   navHoverHintCount: number;
   globalNavCount: number;
@@ -305,18 +308,20 @@ function createDomConfig(): DomConfig {
   return {
     MAX_VISIBLE: 80,
     MAX_GLOBAL_NAV_VISIBLE: 25,
+    MAX_DISABLED_VISIBLE: 20,
     MAX_HOVER_HINTS: 30,
     MAX_GLOBAL_NAV_HOVER_HINTS: 5,
     MAX_FILE_INPUTS: 15,
     MAX_IFRAMES: 10,
     MAX_SELECT_OPTIONS: 30,
     SEMANTIC_SELECTOR: [
-      'button', 'a[href]', 'input', 'select', 'textarea', 'summary',
+      'button', 'a[href]', 'a[download]', 'input', 'select', 'textarea', 'summary',
       '[role="button"]', '[role="link"]', '[role="tab"]', '[role="menuitem"]',
       '[role="switch"]', '[role="checkbox"]', '[role="radio"]', '[role="combobox"]',
       '[role="listbox"]', '[role="spinbutton"]', '[role="searchbox"]',
       '[role="slider"]', '[role="option"]', '[aria-sort]', '[data-sort-field]',
-      '[data-testid]', '[contenteditable="true"]',
+      '[aria-multiselectable="true"]', '[data-testid]',
+      '[contenteditable]:not([contenteditable="false"])',
     ].join(','),
     DIALOG_SELECTOR: '[role="dialog"],[aria-modal="true"],dialog,.ant-modal,.ant-drawer,.el-dialog,.el-drawer,.el-message-box,.layui-layer:not(.layui-layer-msg):not(.layui-layer-tips)',
     GLOBAL_NAV_SELECTOR: 'nav, aside, [role="navigation"], .ant-layout-sider, .el-aside, .global-sider, .layui-side, .layui-header, .layui-nav',
@@ -405,6 +410,12 @@ function domReadLength(el: DomElLike, attrName: string): number | undefined {
   return Number.isFinite(parsed) && parsed >= 0 ? Math.trunc(parsed) : undefined;
 }
 
+function domIsContentEditable(el: DomElLike): boolean {
+  if (!el.hasAttribute?.('contenteditable')) return false;
+  const val = String(el.getAttribute?.('contenteditable') ?? '').trim().toLowerCase();
+  return val === '' || val === 'true' || val === 'plaintext-only';
+}
+
 function domResolveInputType(cfg: DomConfig, el: DomElLike): string {
   const tag = el.localName || '';
   if (tag === 'input') {
@@ -412,9 +423,10 @@ function domResolveInputType(cfg: DomConfig, el: DomElLike): string {
     return cfg.BUTTON_INPUT_TYPES.has(rawType) ? '' : rawType;
   }
   if (tag === 'select' || tag === 'textarea') return tag;
+  if (tag === 'a' && el.hasAttribute?.('download')) return 'download';
   const role = String(el.getAttribute?.('role') || '').trim().toLowerCase();
   if (cfg.ROLE_TO_TYPE[role]) return cfg.ROLE_TO_TYPE[role];
-  return el.getAttribute?.('contenteditable') === 'true' ? 'text' : '';
+  return domIsContentEditable(el) ? 'richtext' : '';
 }
 
 function domResolveRole(cfg: DomConfig, el: DomElLike, inputType: string): string {
@@ -470,7 +482,9 @@ function domShouldExtractConstraints(cfg: DomConfig, el: DomElLike): boolean {
   }
   const role = String(el.getAttribute?.('role') || '').toLowerCase();
   if (cfg.CONSTRAINT_TAGS.has(tag) || cfg.CONSTRAINT_ROLES.has(role)) return true;
-  if (el.getAttribute?.('contenteditable') === 'true') return true;
+  if (domIsContentEditable(el)) return true;
+  if (el.getAttribute?.('aria-multiselectable') === 'true') return true;
+  if (tag === 'a' && el.hasAttribute?.('download')) return true;
   return cfg.CONSTRAINT_ATTRS.some((attr) => Boolean(el.hasAttribute?.(attr)));
 }
 
@@ -500,11 +514,11 @@ function domExtractConstraints(cfg: DomConfig, el: DomElLike, inputType: string)
   out.readonly = Boolean(el.readOnly || el.hasAttribute?.('readonly') || el.getAttribute?.('aria-readonly') === 'true');
   domAssignOptionalBounds(cfg, el, out);
 
-  const isMulti = Boolean(el.multiple || el.hasAttribute?.('multiple'));
+  const isMulti = Boolean(el.multiple || el.hasAttribute?.('multiple') || el.getAttribute?.('aria-multiselectable') === 'true');
   if (inputType === 'file') {
     out.accept = domReadAttr(el, 'accept') || '*';
     out.multiple = isMulti;
-  } else if ((tag === 'select' || inputType === 'email') && isMulti) {
+  } else if (isMulti && (tag === 'select' || inputType === 'email' || el.getAttribute?.('aria-multiselectable') === 'true')) {
     out.multiple = true;
   }
   return out;
@@ -532,12 +546,21 @@ function domInferControlKind(
 ): string {
   const { tag, role, inputType, label, name, selector, constraints } = meta;
   const blob = [label, name, selector].filter(Boolean).join(' ');
+  if (inputType === 'color') return 'color';
+  if (inputType === 'range' || role === 'slider') return 'range';
+  if (domIsContentEditable(el) || inputType === 'richtext') return 'richtext';
+  if ((tag === 'a' && el.hasAttribute?.('download')) || inputType === 'download') return 'download';
   if (inputType === 'file' || role === 'file') return 'file';
-  if (cfg.NUMBER_INPUT_TYPES.has(inputType) || role === 'spinbutton' || role === 'slider') return 'number';
+  if (cfg.NUMBER_INPUT_TYPES.has(inputType) || role === 'spinbutton') return 'number';
   if (cfg.DATE_INPUT_TYPES.has(inputType)) return 'date';
-  if (role === 'switch' || role === 'checkbox' || inputType === 'checkbox') return 'switch';
+  if (role === 'switch') return 'switch';
+  if (role === 'checkbox' || inputType === 'checkbox') return 'checkbox';
+  if (role === 'radio' || inputType === 'radio') return 'radio';
   if (inputType === 'search' || role === 'searchbox' || ((tag === 'input' || role === 'textbox') && cfg.SEARCH_HINT_RE.test(blob))) {
     return 'search';
+  }
+  if (el.getAttribute?.('aria-multiselectable') === 'true' || ((tag === 'select' || role === 'listbox' || role === 'combobox') && constraints?.multiple === true)) {
+    return 'multiselect';
   }
   if (domIsEnumControl(tag, role, inputType, constraints)) return 'enum';
   if (tag === 'textarea' || role === 'textbox' || (tag === 'input' && Boolean(inputType))) return 'textbox';
@@ -549,12 +572,21 @@ function domClassTokens(el: DomElLike | null | undefined): string[] {
   return raw ? raw.trim().split(/\s+/).filter(Boolean) : [];
 }
 
-function domIsDisabledOrStructural(cfg: DomConfig, el: DomElLike | null | undefined): boolean {
+function domIsStructuralOnly(cfg: DomConfig, el: DomElLike | null | undefined): boolean {
   if (el?.nodeType !== 1) return false;
-  if (el.hasAttribute?.('disabled') || el.getAttribute?.('aria-disabled') === 'true') return true;
   const role = el.getAttribute?.('role') || '';
   if (role === 'separator' || role === 'presentation' || role === 'none' || role === 'group') return true;
-  return domClassTokens(el).some((tok) => cfg.DISABLED_CLASS_SET.has(tok) || cfg.NON_INTERACTIVE_STRUCT_RE.test(tok));
+  return domClassTokens(el).some((tok) => cfg.NON_INTERACTIVE_STRUCT_RE.test(tok));
+}
+
+function domIsDisabledControl(cfg: DomConfig, el: DomElLike | null | undefined): boolean {
+  if (el?.nodeType !== 1) return false;
+  if (el.disabled || el.hasAttribute?.('disabled') || el.getAttribute?.('aria-disabled') === 'true') return true;
+  return domClassTokens(el).some((tok) => cfg.DISABLED_CLASS_SET.has(tok));
+}
+
+function domIsDisabledOrStructural(cfg: DomConfig, el: DomElLike | null | undefined): boolean {
+  return domIsStructuralOnly(cfg, el) || domIsDisabledControl(cfg, el);
 }
 
 function domHasUiItemClass(cfg: DomConfig, el: DomElLike): boolean {
@@ -831,14 +863,21 @@ function domPushVisible(env: DomEnv, state: DomState, el: DomElLike, opts: PushO
   const inputType = domResolveInputType(cfg, el);
   const role = domResolveRole(cfg, el, inputType);
   const frameScope = Array.isArray(env.frameChain) && env.frameChain.length ? env.frameChain.join('>>') : 'top';
-  const key = `${frameScope}|${inDialog ? 'dlg' : 'page'}|${role}|${label}|${selector}`;
+  const shadowScope = Array.isArray(env.shadowChain) && env.shadowChain.length ? env.shadowChain.join('>>') : '';
+  const key = `${frameScope}|${shadowScope}|${inDialog ? 'dlg' : 'page'}|${role}|${label}|${selector}`;
+  const isDisabled = domIsDisabledControl(cfg, el);
+  if (isDisabled && state.disabledVisibleCount >= cfg.MAX_DISABLED_VISIBLE) return;
   if (state.seenKeys.has(key) || !domReserveVisibleBudget(state, cfg, inGlobalNav, inDialog)) return;
   state.seenKeys.add(key);
   state.recordedVisibleEls.add(el);
+  if (isDisabled) state.disabledVisibleCount += 1;
 
   const { name, field } = domBuildFieldNames(el, label);
   const clickTarget = domResolveClickTarget(env, el, label, selector);
-  const constraints = domExtractConstraints(cfg, el, inputType);
+  const extracted = domExtractConstraints(cfg, el, inputType);
+  const constraints: JsonRecord | null = isDisabled
+    ? { ...(extracted || {}), disabled: true }
+    : extracted;
   const controlKind = domInferControlKind(cfg, el, { tag: el.localName, role, inputType, label, name, selector, constraints });
   const dialogProps = domBuildDialogProps(inDialog, inDialog ? domGetDialogHeading(doc, win, openDlg) : '');
   const sortProps = domBuildSortProps(el);
@@ -861,6 +900,9 @@ function domPushVisible(env: DomEnv, state: DomState, el: DomElLike, opts: PushO
     ...(isDragEl ? { draggable: true } : {}),
     ...(Array.isArray(env.frameChain) && env.frameChain.length
       ? { in_frame: true, frame_selector: env.frameChain.at(-1), frame_path: env.frameChain }
+      : {}),
+    ...(Array.isArray(env.shadowChain) && env.shadowChain.length
+      ? { shadow_path: env.shadowChain }
       : {}),
     source: opts.source,
     in_shadow: opts.inShadow,
@@ -911,6 +953,9 @@ function domCollectFileInputs(env: DomEnv, state: DomState, container: DomContai
       ...dialogProps,
       ...(Array.isArray(env.frameChain) && env.frameChain.length
         ? { in_frame: true, frame_selector: env.frameChain.at(-1), frame_path: env.frameChain }
+        : {}),
+      ...(Array.isArray(env.shadowChain) && env.shadowChain.length
+        ? { shadow_path: env.shadowChain }
         : {}),
       in_shadow: inShadow,
       in_global_nav: domCheckInGlobalNav(cfg, input, inheritedInNav),
@@ -969,7 +1014,7 @@ function domScanSemanticElements(env: DomEnv, state: DomState, container: DomCon
   };
   for (const el of container.querySelectorAll(env.cfg.SEMANTIC_SELECTOR)) {
     if (el.tagName === 'INPUT' && (el.type === 'file' || el.type === 'hidden')) continue;
-    if (domIsDisabledOrStructural(env.cfg, el)) continue;
+    if (domIsStructuralOnly(env.cfg, el)) continue;
     const inGlobalNav = domCheckInGlobalNav(env.cfg, el, inheritedInNav);
     if (!domIsVisible(env.doc, env.win, el)) {
       domMaybeRecordHoverHint(env, state, el, inGlobalNav);
@@ -1138,7 +1183,10 @@ function domWalkContainer(env: DomEnv, state: DomState, container: DomContainerL
   for (const el of container.querySelectorAll('*')) {
     if (el.shadowRoot) {
       state.shadowRoots += 1;
-      domWalkContainer(env, state, el.shadowRoot, true, domCheckInGlobalNav(env.cfg, el, inheritedInNav), frameDepth);
+      const hostSel = domBuildSelector(env.doc, env.win, el);
+      const nextShadow = [...(env.shadowChain || []), hostSel].filter(Boolean);
+      const shadowEnv: DomEnv = { ...env, shadowChain: nextShadow };
+      domWalkContainer(shadowEnv, state, el.shadowRoot, true, domCheckInGlobalNav(env.cfg, el, inheritedInNav), frameDepth);
     }
   }
   domWalkChildFrames(env, state, container, inheritedInNav, frameDepth);
@@ -1180,6 +1228,7 @@ function domRunDiscovery(root: DomContainerLike | null | undefined): DiscoveryRe
     hoverContainers: [],
     mainVisibleCount: 0,
     navVisibleCount: 0,
+    disabledVisibleCount: 0,
     mainHoverHintCount: 0,
     navHoverHintCount: 0,
     globalNavCount: 0,
@@ -1218,6 +1267,7 @@ const SERIALIZED_DISCOVERY_HELPERS = [
   domReadAttr,
   domParseBound,
   domReadLength,
+  domIsContentEditable,
   domResolveInputType,
   domResolveRole,
   domExtractNativeSelectOptions,
@@ -1230,6 +1280,8 @@ const SERIALIZED_DISCOVERY_HELPERS = [
   domIsEnumControl,
   domInferControlKind,
   domClassTokens,
+  domIsStructuralOnly,
+  domIsDisabledControl,
   domIsDisabledOrStructural,
   domHasUiItemClass,
   domIsDraggable,
@@ -1283,7 +1335,9 @@ export function buildDiscoveryScript(): (root: unknown) => DiscoveryResult {
 }
 
 function controlVisitKey(ctrl: JsonRecord): string {
-  return `${ctrl.in_dialog ? 'dlg' : 'page'}|${String(ctrl.role ?? '')}|${String(ctrl.label ?? '')}|${String(ctrl.selector ?? '')}`;
+  const shadow = Array.isArray(ctrl.shadow_path) ? ctrl.shadow_path.join('>>') : '';
+  const frame = Array.isArray(ctrl.frame_path) ? ctrl.frame_path.join('>>') : String(ctrl.frame_selector ?? '');
+  return `${frame}|${shadow}|${ctrl.in_dialog ? 'dlg' : 'page'}|${String(ctrl.role ?? '')}|${String(ctrl.label ?? '')}|${String(ctrl.selector ?? '')}`;
 }
 
 async function probeHoverBox(

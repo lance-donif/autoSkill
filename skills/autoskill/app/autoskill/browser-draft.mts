@@ -16,6 +16,7 @@ import * as testScope from './test-scope.mts';
 import {
   assertFormalRecordingStart,
   assertNoExploratoryPackaging,
+  assertWorkflowGate,
   classifyAction,
   EXECUTION_MODES,
   EXPLORATION_ACTIONS,
@@ -914,9 +915,6 @@ export function assertFormalBrowserWriteAllowed(
   const root = opts.root ?? workspace();
   const current = opts.draft ?? (session ? readDraft(session, { root }) : hydrateDraft(''));
   const requested = String(opts.mode || current.mode || '').trim().toLowerCase();
-  if (requested === EXECUTION_MODES.EXPLORE) {
-    return { allowed: true, mode: EXECUTION_MODES.EXPLORE };
-  }
   if (isLoginInteraction(op, args, opts.found ?? null, current, { ...opts, root })) {
     return { allowed: true, mode: 'login', login: true };
   }
@@ -931,6 +929,14 @@ export function assertFormalBrowserWriteAllowed(
     return { allowed: true, mode: EXECUTION_MODES.EXPLORE, modal_dismiss: true };
   }
   if (requested !== EXECUTION_MODES.EXECUTE && isPureNavigationStep(op, args, opts.found ?? null, current)) {
+    return { allowed: true, mode: EXECUTION_MODES.EXPLORE };
+  }
+  if (requested === EXECUTION_MODES.EXPLORE) {
+    assertWorkflowGate(op, {
+      mode: EXECUTION_MODES.EXPLORE,
+      is_write: isWriteOperation(op, args, opts.found ?? null),
+      strict: true,
+    });
     return { allowed: true, mode: EXECUTION_MODES.EXPLORE };
   }
   const projectId = String(opts.projectId || current.project_id || '').trim();
