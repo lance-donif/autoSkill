@@ -1,9 +1,9 @@
 // Own one Playwright context across CLI invocations. Only the local recorder knows this pipe.
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright-core';
 import { DIALOG_BLOCKED } from './transport.mjs';
@@ -414,6 +414,7 @@ function verifyAuthToken(provided, expected) {
 }
 
 function writeOwnerFile(file, data) {
+  mkdirSync(dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
   writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
   if (process.platform !== 'win32') {

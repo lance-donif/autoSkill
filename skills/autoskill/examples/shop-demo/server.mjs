@@ -1361,6 +1361,9 @@ function serveStatic(req, res, path) {
 
 function dispatchProtectedApi(req, res, path, query, body, state, currentUser) {
   if (!currentUser) return sendError(req, res, 401, 'UNAUTHENTICATED', '请先登录');
+  if (path.startsWith('/api/admin/') && currentUser.role === 'buyer') {
+    return sendError(req, res, 403, 'FORBIDDEN', '无权访问管理后台接口');
+  }
   if (handleProductRoutes(req, res, path, query, state)) return true;
   if (handleAdminProductRoutes(req, res, path, query, body, state)) return true;
   if (handleAdminCouponRoutes(req, res, path, query, body, state)) return true;

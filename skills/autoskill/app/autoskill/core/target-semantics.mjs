@@ -44,7 +44,9 @@ export function normalizeBareRefToken(refs, token) {
  */
 export function isNestedRef(refs, token) {
   const raw = String(token ?? '').trim();
-  return raw.startsWith('@') && Object.hasOwn(refs?.[raw.slice(1)] ?? {}, 'locators');
+  if (!raw.startsWith('@')) return false;
+  const key = raw.slice(1);
+  return Object.hasOwn(refs ?? {}, key) && Object.hasOwn(refs[key] ?? {}, 'locators');
 }
 
 /**

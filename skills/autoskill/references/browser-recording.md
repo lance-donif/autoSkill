@@ -32,7 +32,7 @@
 
 ## 窗口、iframe 与边界
 
-- 浏览器：`AUTOSKILL_CHROMIUM` > Chrome/Edge > 内置；headless `1920x1080`，headed 最大化。
+- 浏览器：`AUTOSKILL_CHROMIUM` > 内置 > 系统 Chrome/Edge；headless `1920x1080`，headed 最大化。
 - `tab new|list|switch|close`；`_blank` 新标签自动聚焦。
 - `browser frame` 进入 iframe；`browser context parent`/`top` 返回上级/主文档；`frame`/`shadow` 穿2层，Shadow `open`；切换重跑 `snapshot`。
 - `record undo` 不回滚 DOM/`context`；禁 `record stop --design` 与 `sleep`/`wait <ms>`；取消删除先 `dismiss` 再 `accept`。

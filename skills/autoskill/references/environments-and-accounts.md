@@ -58,7 +58,7 @@ autoskill run shop --environment sim --account acc-sim --headless --async
 - **项目配置与环境**：`project update <项目> [--name --category --url --environments --active-environment --allow-origin --approve --timeout --page-load --insecure-tls]`。
 - **上下文与资产**：`context <项目> [--limit --cursor --all --knowledge-limit --knowledge-cursor --requirement --source-doc]` · `cases <项目> [--case --kind --module --requirement --query --limit --cursor --all]`。
 - **提交与清理**：`case submit <项目> [--file --plan --update --update-expected --wait --headed --headless]` · `delete case <项目> <ID...>` · `delete run <RUN_ID...>`。
-- **设计与台账**：`plan write <项目>` / `plan append <项目> [--file --draft-markdown --expected-cases --deliver-to --source-doc --requirement --overwrite-delivery]` · `plan show <项目> [--task-id --strict]` · `plan coverage <项目>`。
+- **设计与台账**：`plan write <项目> [--file --draft-markdown --expected-cases --deliver-to --source-doc --requirement --overwrite-delivery]` · `plan append <项目> [--file --deliver-to --source-doc --requirement --overwrite-delivery]` · `plan show <项目> [--task-id --strict]` · `plan coverage <项目>`。
 - **复测与标记**：`plan retest <项目> [--task-id --requirement --case]` · `plan link <设计ID> <资产ID>` · `plan mark <设计ID> <通过|失败|未执行> [--note --manual --project]` · `plan sync`。
 - **登录与录制**：`login <项目> [--force --headed --headless]` · `record start <项目> [--as-login --no-login --url --plan --reuse --headed --headless]`。
 - **录制控制**：`record stop [--design --title --module --plan --category --wait]`（正式业务禁用 `--design`） · `record status` · `record undo` · `record cancel`。

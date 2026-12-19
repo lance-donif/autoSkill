@@ -1025,7 +1025,7 @@ async function dispatchRecording(args) {
         }
       }
       const curRec = session.current(false);
-      if (curRec && !curRec.as_login && !curRec.explore && Array.isArray(curRec.steps) && curRec.steps.some((s) => s?.assertion)) {
+      if (curRec && !curRec.as_login && !curRec.explore) {
         try {
           assertFormalRecordingStop({
             rec: curRec,
