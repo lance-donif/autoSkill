@@ -4,12 +4,14 @@
 
 ## 项目环境与常用命令
 
-- **技术栈**：Node.js `>=24`、ES Modules（`"type": "module"`）、DeepSeek Harness 插件（`dsh-plugin-autoskill`）
-- **规则检查**：`npm run check:fast`（仅检查改动文件） / `npm run check`（全量检查）
-- **静态检查**：`npm run lint:landmines`
-- **单元测试**：`npm run test:unit:fast` / `npm run test:unit`（单文件调试：`node --test <file>`）
-- **全量测试**：`npm test`
-- **冒烟与专项校验**：`npm run verify:node24` / `npm run verify:mock-platform`
+- **技术栈**：Node.js `>=24`（原生执行 `.mts` 类型擦除）、**TypeScript `7.1.2`**（`strict: true` + `erasableSyntaxOnly: true`）、**pnpm `12.30.1`**、ESLint `10.17.0`、DeepSeek Harness 插件（`dsh-plugin-autoskill`）
+- **包管理器**：统一使用 `pnpm`（禁止新增 `package-lock.json`，使用 `pnpm install` / `pnpm run`）
+- **TypeScript 静态检查**：`pnpm run lint:ts`（零依赖严格校验，CI 门禁） / `pnpm run typecheck`（`tsc --noEmit`） / `pnpm run lint:eslint`（ESLint 10）
+- **规则检查**：`pnpm run check:fast`（仅检查改动文件） / `pnpm run check`（全量检查）
+- **静态检查**：`pnpm run lint:landmines`
+- **单元测试**：`pnpm run test:unit:fast` / `pnpm run test:unit`（单文件调试：`node --test <file>`）
+- **全量测试**：`pnpm test`
+- **冒烟与专项校验**：`pnpm run verify:node24` / `pnpm run verify:mock-platform`
 
 ## 核心编码原则（参考 X / GitHub 热门 Karpathy 4 原则）
 
@@ -44,10 +46,10 @@
 ## 行动边界
 
 - **Always（始终执行）**
-  - 完成代码修改后，运行与改动相关的最小验证命令（如 `npm run check:fast`、`npm run test:unit:fast`），如实报告结果。
+  - 完成代码修改后，运行与改动相关的最小验证命令（如 `pnpm run check:fast`、`pnpm run test:unit:fast`），如实报告结果。
   - 若任务涉及跨平台逻辑，留意 `win32` 与 `linux` 兼容性。
 - **Ask First（先确认）**
-  - 新增或升级依赖（`package.json` / `package-lock.json`）。
+  - 新增或升级依赖（`package.json` / `pnpm-lock.yaml`）。
   - 修改 `.github/workflows`、发布脚本或大范围跨模块重构。
   - 删除已有公开接口、配置文件或数据文件。
 - **Never（禁止）**
@@ -59,4 +61,11 @@
 
 - 不要保留向后兼容性，避免冗余双轨逻辑与历史包袱。
 - Skill 变更需通过 `Checks + Hill-climbing` 二元校验与 holdout 对比。
-- 改动代码或测试后运行 `node scripts/sync-github-ci.mjs` 保持 GitHub CI 配置同步。
+- 改动代码或测试后运行 `node scripts/sync-github-ci.mts` 保持 GitHub CI 配置同步。
+
+## TypeScript 与静态检查规则（零容忍）
+
+- **严禁使用 `any`**：禁止 `: any`、`as any`、`<any>`、`any[]`、`Array<any>`、`Promise<any>`、`Record<K, any>` 等任何显式或隐式 `any`；外部未知输入统一使用 `unknown` 并通过类型守卫收窄。
+- **严禁绕过类型检查**：禁止使用 `@ts-ignore` 与 `@ts-nocheck`。
+- **Node 24 原生兼容**：所有 `.mts` 模块必须遵守 `erasableSyntaxOnly: true`（禁止 `enum` 与 `namespace`，统一使用 `as const` 对象 + 联合类型与 ES Modules）。
+- **工具链兼容性**：当前锁定最新 `typescript@7.1.2`（`typescript-eslint@8.76.0` 尚只声明支持 `<6.1.0`）；显式 `any`、禁用指令、非可擦除语法与断链相对导入统一由 `pnpm run lint:ts`（`scripts/check-ts-strict.mts`）与 `pnpm run typecheck`（`tsc --noEmit`）强制校验。

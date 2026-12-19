@@ -4,11 +4,11 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { ArgumentParser } from 'argparse';
 
-import * as exportsMod from '../app/autoskill/core/project-exports.mjs';
-import * as replayMod from '../app/autoskill/core/project-replay.mjs';
-import * as store from '../app/autoskill/core/store.mjs';
+import * as exportsMod from '../app/autoskill/core/project-exports.mts';
+import * as replayMod from '../app/autoskill/core/project-replay.mts';
+import * as store from '../app/autoskill/core/store.mts';
 
-export * from '../app/autoskill/core/store.mjs';
+export * from '../app/autoskill/core/store.mts';
 export const exportProject = exportsMod.exportProject;
 export const reportProject = exportsMod.reportProject;
 export const runApi = replayMod.runApi;

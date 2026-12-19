@@ -24,4 +24,4 @@ for binary in "$vendor"/chrome/chrome-*/chrome "$vendor"/chrome/chrome-*/chrome_
   "$vendor"/chrome/chrome-*/chrome_sandbox; do
   if [ -f "$binary" ]; then chmod u+x "$binary"; fi
 done
-exec "$vendor/node/bin/node" "$skill/app/autoskill/platforms.mjs" "$@"
+exec "$vendor/node/bin/node" "$skill/app/autoskill/platforms.mts" "$@"

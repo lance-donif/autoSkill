@@ -1,0 +1,469 @@
+// Coverage matrix computation, obligation supplementation, and DSH matrix payload slimming.
+import * as coverageEngine from '../coverage/index.mts';
+import * as database from '../database.mts';
+import * as designEngine from '../design/index.mts';
+import * as fileChanges from '../file-changes.mts';
+import * as inventoryMod from '../inventory/index.mts';
+import { readRequirementRecords } from '../project-files.mts';
+import * as projects from '../projects.mts';
+import * as testScope from '../test-scope.mts';
+import * as testingMod from '../testing/index.mts';
+import {
+  asRecord,
+  asRecordArray,
+  isJsonRecord,
+  latestExecutionsForProject,
+  unionStrTokens,
+  type JsonRecord,
+} from './coverage-routes-shared.mts';
+import * as metricsCache from './metrics-cache.mts';
+
+const MATRIX_COMPACT_GAP_PREVIEW = 50;
+const DSH_MATRIX_PREVIEW_ROWS = 200;
+
+const OBLIGATION_SLOT_SLUGS: Readonly<Record<string, string>> = Object.freeze({
+  正常: 'VALID_NORMAL',
+  成功: 'ACTION_SUCCESS',
+  失败: 'ACTION_REJECT',
+  无效: 'INVALID_INPUT',
+  异常: 'FLOW_ERROR',
+  边界: 'BOUNDARY_CHECK',
+  开启: 'TOGGLE_ON',
+  关闭: 'TOGGLE_OFF',
+  选项: 'VALID_OPTION',
+  无权限: 'FORBIDDEN_403',
+});
+
+const generateDeterministicScenariosStrict =
+  designEngine.generateDeterministicScenarios as unknown as (
+    sourceInput: unknown,
+    opts: JsonRecord,
+  ) => unknown;
+
+interface ObligationFeature {
+  out_of_scope?: boolean;
+  kind?: string;
+  feature_id: string;
+}
+
+interface ObligationScenario {
+  out_of_scope?: boolean;
+  designed?: boolean;
+  feature_id: string;
+  feature_name?: string;
+  scenario_type: string;
+  slot_key?: string;
+  name?: string;
+  source?: string;
+}
+
+interface ObligationsResult {
+  features: ObligationFeature[];
+  scenarios: ObligationScenario[];
+}
+
+export interface PriorityCounts {
+  P0: number;
+  P1: number;
+  P2: number;
+  [key: string]: number;
+}
+
+export interface GapCounts {
+  items: JsonRecord[];
+  total: number;
+  by_priority_counts: PriorityCounts | JsonRecord;
+  by_category_counts: Record<string, number> | JsonRecord;
+}
+
+interface DesignPlanRecord {
+  task_id?: string;
+  features: JsonRecord[];
+  scenarios: JsonRecord[];
+  cases: JsonRecord[];
+  out_of_scope: unknown[];
+}
+
+interface ProjectCoverageFull extends JsonRecord {
+  project_id: string;
+  task_id: unknown;
+  lifecycle_phase: unknown;
+  design_version: unknown;
+  design_hash: unknown;
+  metrics: unknown;
+  summary: unknown;
+  matrix: unknown;
+  gaps: JsonRecord;
+  pass_rate: unknown;
+  blocked: unknown;
+  unverified: unknown;
+  unknown_scope: unknown;
+  design_gate: JsonRecord | null;
+  completion_gate: unknown;
+  unknown_constraints: unknown[];
+  qa_depth_audit: JsonRecord | null;
+  high_value_missing_gaps: unknown[];
+}
+
+export function supplementMissingObligationScenarios(
+  baseScenarios: unknown,
+  targetInventory: unknown,
+  outOfScope: unknown[] = [],
+): JsonRecord[] {
+  const list = asRecordArray(baseScenarios).map((item) => ({ ...item }));
+  if (!isJsonRecord(targetInventory)) return list;
+  const hasInvItems =
+    (Array.isArray(targetInventory.features) && targetInventory.features.length > 0)
+    || (Array.isArray(targetInventory.controls) && targetInventory.controls.length > 0);
+  if (!hasInvItems) return list;
+
+  const obligations = coverageEngine.deriveObligations({
+    inventory: targetInventory,
+    design: { scenarios: list },
+    outOfScope,
+  }) as ObligationsResult;
+  const hasFunctional = obligations.features.some((f) => !f.out_of_scope && f.kind !== 'link');
+  const linkFeatureIds = hasFunctional
+    ? new Set(obligations.features.filter((f) => f.kind === 'link').map((f) => f.feature_id))
+    : null;
+  const seenIds = new Set(
+    list.map((s) => String(s.scenario_id ?? s.id ?? '').trim()).filter(Boolean),
+  );
+
+  for (const obl of obligations.scenarios) {
+    if (obl.out_of_scope || obl.designed) continue;
+    if (linkFeatureIds?.has(obl.feature_id)) continue;
+    const normFid = String(designEngine.normalizeFeatureId(obl.feature_id));
+    const isBoundary = obl.scenario_type === '边界';
+    const isReject = ['无效', '失败', '异常', '无权限'].includes(obl.scenario_type);
+    const optVal = obl.slot_key?.includes(':选项:')
+      ? (obl.slot_key.split(':选项:')[1] ?? '').trim()
+      : '';
+    const baseSlug = optVal
+      ? `VALID_OPTION_${String(designEngine.normalizeFeatureId(optVal))}`
+      : (OBLIGATION_SLOT_SLUGS[obl.scenario_type] || 'OBLIGATION');
+    const methodTag = isBoundary ? 'BOUNDARY' : 'EQUIVALENCE';
+    let sid = `${normFid}.${methodTag}.${baseSlug}`;
+    let suffixIdx = 2;
+    while (seenIds.has(sid)) {
+      sid = `${normFid}.${methodTag}.${baseSlug}_${suffixIdx}`;
+      suffixIdx += 1;
+    }
+    seenIds.add(sid);
+    let partitionKey = baseSlug.toLowerCase();
+    if (obl.scenario_type === '开启') partitionKey = 'toggle_on';
+    else if (obl.scenario_type === '关闭') partitionKey = 'toggle_off';
+    else if (optVal) partitionKey = `valid_option:${optVal}`;
+
+    const title = obl.name || `${obl.feature_name || obl.feature_id}-${obl.scenario_type}`;
+    list.push({
+      scenario_id: sid,
+      feature_id: obl.feature_id,
+      feature_name: obl.feature_name || obl.feature_id,
+      type: obl.scenario_type,
+      ...(optVal ? { option: optVal } : {}),
+      method: isBoundary ? 'boundary' : 'equivalence',
+      partition_key: partitionKey,
+      title,
+      input: optVal ? { option: optVal } : { action: obl.scenario_type },
+      expected: isReject
+        ? `拦截或拒绝 ${obl.feature_name || obl.feature_id} 的无效/越界输入并保持页面约束一致`
+        : `${obl.feature_name || obl.feature_id} 执行 ${obl.scenario_type} 操作后产生可观察的后态结果变化`,
+      expect_outcome: isReject ? 'reject' : 'accept',
+      priority: isReject ? 'P1' : 'P0',
+      deterministic: true,
+      constraint_source: obl.source || 'inventory',
+    });
+  }
+  return list;
+}
+
+function mergePlannedLinksIntoAsset(asset: JsonRecord, planned: JsonRecord | undefined): JsonRecord {
+  if (!planned) return asset;
+  const ext = asRecord(asset.extensions);
+  const binding = asRecord(ext.design_binding);
+  const covers = unionStrTokens(
+    asset.covers,
+    ext.covers,
+    planned.covers,
+    binding.scenario_id,
+    planned.scenario_id,
+  );
+  const boundaryIds = unionStrTokens(asset.boundary_ids, ext.boundary_ids, planned.boundary_ids);
+  const equivalenceIds = unionStrTokens(
+    asset.equivalence_ids,
+    ext.equivalence_ids,
+    planned.equivalence_ids,
+  );
+  const requirementIds = unionStrTokens(
+    asset.requirement_ids,
+    ext.requirement_ids,
+    planned.requirement_ids,
+  );
+  return {
+    ...asset,
+    planned_links: {
+      ...(planned.feature_id ? { feature_id: planned.feature_id } : {}),
+      ...(planned.scenario_id ? { scenario_id: planned.scenario_id } : {}),
+      ...(covers.length ? { covers } : {}),
+      ...(boundaryIds.length ? { boundary_ids: boundaryIds } : {}),
+      ...(equivalenceIds.length ? { equivalence_ids: equivalenceIds } : {}),
+      ...(requirementIds.length ? { requirement_ids: requirementIds } : {}),
+    },
+  };
+}
+
+function resolveCoverageDesign(
+  projectId: string,
+  session: string,
+  inventory: unknown,
+  projectCases: JsonRecord[],
+): { persisted: DesignPlanRecord; scenarios: JsonRecord[]; mergedCases: JsonRecord[] } {
+  const persisted = testingMod.getDesignPlan(projectId, {
+    taskId: session,
+    session,
+  }) as DesignPlanRecord;
+  const generatedRaw = persisted.scenarios.length
+    ? null
+    : asRecord(generateDeterministicScenariosStrict(inventory, { existingCases: projectCases }));
+  const scenarios = persisted.scenarios.length
+    ? persisted.scenarios
+    : supplementMissingObligationScenarios(
+        generatedRaw?.scenarios ?? [],
+        inventory,
+        persisted.out_of_scope,
+      );
+  const plannedEntries: Array<[string, JsonRecord]> = [];
+  for (const p of persisted.cases) {
+    const key = String(p.case_id ?? p.id ?? '').trim();
+    if (key) plannedEntries.push([key, p]);
+  }
+  const plannedById = new Map<string, JsonRecord>(plannedEntries);
+  const mergedCases: JsonRecord[] = [];
+  const published = new Set<string>();
+  const coveredScenarios = new Set<string>();
+  for (const asset of projectCases) {
+    const ext = asRecord(asset.extensions);
+    const binding = asRecord(ext.design_binding);
+    if (persisted.cases.length && binding.task_id && binding.task_id !== persisted.task_id) {
+      continue;
+    }
+    const planSlotId = String(binding.case_id || asset.id || '').trim();
+    if (planSlotId) published.add(planSlotId);
+    const enrichedAsset = mergePlannedLinksIntoAsset(asset, plannedById.get(planSlotId));
+    const plannedLinks = asRecord(enrichedAsset.planned_links);
+    for (const token of unionStrTokens(
+      enrichedAsset.covers,
+      enrichedAsset.scenario_id,
+      plannedLinks.covers,
+      plannedLinks.scenario_id,
+      ext.covers,
+      binding.scenario_id,
+    )) {
+      coveredScenarios.add(token);
+      published.add(token);
+    }
+    mergedCases.push(enrichedAsset);
+  }
+  for (const planned of persisted.cases) {
+    const pid = String(planned.case_id ?? planned.id ?? '').trim();
+    const psid = String(planned.scenario_id ?? '').trim();
+    if (!published.has(pid) && (!psid || !coveredScenarios.has(psid))) {
+      mergedCases.push(planned);
+    }
+  }
+  return { persisted, scenarios, mergedCases };
+}
+
+function computeProjectCoverage(
+  projectId: string,
+  { session = 'default', hostSessionId = '' }: { session?: string; hostSessionId?: string } = {},
+): ProjectCoverageFull {
+  projects.get(projectId);
+  const inventory = inventoryMod.getInventory(projectId);
+  const projectCases = projects.cases(projectId, { activeOnly: true }) as JsonRecord[];
+  const executions = latestExecutionsForProject(projectId);
+  const scopedKey = hostSessionId || (session && session !== 'default')
+    ? testScope.taskKey(projectId, hostSessionId, session === 'default' ? '' : session)
+    : projectId;
+  const scope = testScope.readScope(scopedKey) ?? testScope.readScope(projectId) ?? null;
+  const requirements = readRequirementRecords(projectId) ?? [];
+  const lifecycle = testingMod.getLifecycle(projectId, { taskId: session, session }) as unknown as JsonRecord;
+  const { persisted, scenarios, mergedCases } = resolveCoverageDesign(
+    projectId,
+    session,
+    inventory,
+    projectCases,
+  );
+
+  const evaluation = asRecord(
+    coverageEngine.evaluateCoverageEngine({
+      inventory,
+      scope: scope as Record<string, unknown> | null,
+      design: {
+        features: persisted.features,
+        scenarios,
+        cases: mergedCases,
+        out_of_scope: persisted.out_of_scope,
+      },
+      requirements,
+      cases: mergedCases,
+      executions,
+    }),
+  );
+
+  const qaDepthAuditRaw = testingMod.auditProjectQaDepth({
+    projectId,
+    inventory,
+    cases: projectCases,
+  });
+  const qaDepthAudit = isJsonRecord(qaDepthAuditRaw) ? qaDepthAuditRaw : null;
+  const auth = asRecord(projects.auth(projectId));
+  const loginCaseId = String(auth.ui_case || '');
+  const businessCaseCount = projectCases.filter((c) => !c.as_login && c.id !== loginCaseId).length;
+  const baseSummary = evaluation.summary ?? evaluation.metrics;
+  const enrichedSummary = isJsonRecord(baseSummary)
+    ? {
+        ...baseSummary,
+        published_cases: projectCases.length,
+        business_cases: businessCaseCount,
+      }
+    : baseSummary;
+  const gates = asRecord(evaluation.gates);
+  const obligations = asRecord(evaluation.obligations);
+
+  return {
+    project_id: projectId,
+    task_id: lifecycle.task_id,
+    lifecycle_phase: lifecycle.phase,
+    design_version: lifecycle.design_version ?? null,
+    design_hash: lifecycle.design_hash ?? null,
+    metrics: evaluation.metrics,
+    summary: enrichedSummary,
+    matrix: evaluation.matrix,
+    gaps: asRecord(evaluation.gaps),
+    pass_rate: evaluation.pass_rate ?? null,
+    blocked: evaluation.blocked ?? null,
+    unverified: evaluation.unverified ?? null,
+    unknown_scope: evaluation.unknown_scope ?? null,
+    design_gate: isJsonRecord(gates.design) ? gates.design : null,
+    completion_gate: gates.completion ?? null,
+    unknown_constraints: Array.isArray(obligations.unknownConstraints)
+      ? obligations.unknownConstraints
+      : [],
+    qa_depth_audit: qaDepthAudit,
+    high_value_missing_gaps: Array.isArray(qaDepthAudit?.high_value_missing_gaps)
+      ? qaDepthAudit.high_value_missing_gaps
+      : [],
+  };
+}
+
+export function ensureGapCounts(fullGaps: JsonRecord): GapCounts {
+  const items = asRecordArray(fullGaps.items);
+  const byPriority = asRecord(fullGaps.by_priority);
+  const byPriorityCounts: PriorityCounts | JsonRecord = isJsonRecord(fullGaps.by_priority_counts)
+    ? fullGaps.by_priority_counts
+    : {
+        P0: Array.isArray(byPriority.P0) ? byPriority.P0.length : 0,
+        P1: Array.isArray(byPriority.P1) ? byPriority.P1.length : 0,
+        P2: Array.isArray(byPriority.P2) ? byPriority.P2.length : 0,
+      };
+  const byCategoryCounts: Record<string, number> | JsonRecord = isJsonRecord(fullGaps.by_category_counts)
+    ? fullGaps.by_category_counts
+    : Object.fromEntries(
+        Object.entries(asRecord(fullGaps.by_category)).map(([key, list]) => [
+          key,
+          Array.isArray(list) ? list.length : 0,
+        ]),
+      );
+  return {
+    items,
+    total: typeof fullGaps.total === 'number' ? fullGaps.total : items.length,
+    by_priority_counts: byPriorityCounts,
+    by_category_counts: byCategoryCounts,
+  };
+}
+
+export function compactMatrixGaps(fullGaps: unknown): JsonRecord {
+  const { items, total, by_priority_counts, by_category_counts } = ensureGapCounts(
+    asRecord(fullGaps),
+  );
+  return {
+    total,
+    by_priority_counts,
+    by_category_counts,
+    items: items.slice(0, MATRIX_COMPACT_GAP_PREVIEW),
+  };
+}
+
+function boundDshBucket(bucket: unknown, cap: number = MATRIX_COMPACT_GAP_PREVIEW): unknown {
+  if (!isJsonRecord(bucket) || !Array.isArray(bucket.items) || bucket.items.length <= cap) {
+    return bucket;
+  }
+  return { ...bucket, items: bucket.items.slice(0, cap), omitted: bucket.items.length - cap };
+}
+
+function slimDshMatrixPayload(compacted: JsonRecord): JsonRecord {
+  const next: JsonRecord = { ...compacted };
+  if (Array.isArray(next.matrix) && next.matrix.length > DSH_MATRIX_PREVIEW_ROWS) {
+    next.matrix_total = next.matrix.length;
+    next.matrix = next.matrix.slice(0, DSH_MATRIX_PREVIEW_ROWS);
+  }
+  if (
+    isJsonRecord(next.summary)
+    && Array.isArray(next.summary.cases_evidence)
+    && next.summary.cases_evidence.length > DSH_MATRIX_PREVIEW_ROWS
+  ) {
+    next.summary = {
+      ...next.summary,
+      cases_evidence_total: next.summary.cases_evidence.length,
+      cases_evidence: next.summary.cases_evidence.slice(0, DSH_MATRIX_PREVIEW_ROWS),
+    };
+  }
+  next.blocked = boundDshBucket(next.blocked);
+  next.unverified = boundDshBucket(next.unverified);
+  next.unknown_scope = boundDshBucket(next.unknown_scope);
+  if (
+    Array.isArray(next.unknown_constraints)
+    && next.unknown_constraints.length > MATRIX_COMPACT_GAP_PREVIEW
+  ) {
+    next.unknown_constraints = next.unknown_constraints.slice(0, MATRIX_COMPACT_GAP_PREVIEW);
+  }
+  return next;
+}
+
+export function buildProjectCoverage(
+  projectId: string,
+  {
+    session = 'default',
+    hostSessionId = '',
+    summaryOnly = false,
+    compactGaps = false,
+    dshCompact = false,
+  }: {
+    session?: string;
+    hostSessionId?: string;
+    summaryOnly?: boolean;
+    compactGaps?: boolean;
+    dshCompact?: boolean;
+  } = {},
+): ProjectCoverageFull | JsonRecord {
+  const full = metricsCache.reading((cache) => {
+    if (!cache) return computeProjectCoverage(projectId, { session, hostSessionId });
+    const revRow = database.one('SELECT revision FROM state_revision WHERE id=1') as JsonRecord | null;
+    const version = [revRow?.revision ?? 0, fileChanges.fileStamp(database.databasePath())];
+    return cache.read(
+      ['coverage.matrix', version, projectId, session, hostSessionId],
+      () => computeProjectCoverage(projectId, { session, hostSessionId }),
+      { public: true },
+    );
+  });
+  if (summaryOnly) {
+    const { matrix: _m, gaps: _g, ...rest } = full;
+    return rest;
+  }
+  if (!compactGaps && !dshCompact) return full;
+  const compacted: JsonRecord = { ...full, gaps: compactMatrixGaps(full.gaps) };
+  return dshCompact ? slimDshMatrixPayload(compacted) : compacted;
+}
+

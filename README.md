@@ -87,8 +87,10 @@ autoskill --session "需求测试" qa finish --title "用例标题" --wait
 本地开发需要 **Node.js 24+**，详细规范见 [AGENTS.md](AGENTS.md)：
 
 ```sh
-npm ci --offline=false --ignore-scripts
-npm ci --prefix .github/landmines --offline=false --include=dev --ignore-scripts
-npm run check -- --full    # 与 Linux CI 同一入口，含 Biome、Landmines 和 Tear
-npm test                   # 单独运行测试
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm --dir .github/landmines install --frozen-lockfile --ignore-scripts
+pnpm run lint:ts           # TypeScript 7.1.2 严格检查（禁止 any / 非可擦除语法 / 断链导入）
+pnpm run typecheck         # tsc --noEmit
+pnpm run check -- --full   # 与 Linux CI 同一入口，含 Biome、Landmines 和 Tear
+pnpm test                  # 单独运行测试
 ```

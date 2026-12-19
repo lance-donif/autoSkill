@@ -357,8 +357,8 @@ def _analyze_graph(include_dynamic: bool) -> dict[str, Any]:
     app_dir = REPO_ROOT / "skills" / "autoskill" / "app" / "autoskill"
     plugin_dir = REPO_ROOT / "plugin"
 
-    app_files = walk_files(app_dir, lambda _p, name: name.endswith(".mjs"))
-    plugin_files = walk_files(plugin_dir, lambda _p, name: name.endswith(".mjs"))
+    app_files = walk_files(app_dir, lambda _p, name: name.endswith((".mts", ".mjs")))
+    plugin_files = walk_files(plugin_dir, lambda _p, name: name.endswith((".mts", ".mjs")))
     module_files = app_files + plugin_files
 
     adj: dict[str, list[str]] = {}
@@ -382,7 +382,7 @@ def _analyze_graph(include_dynamic: bool) -> dict[str, Any]:
             if resolved is None:
                 broken_imports.append({"file": src_key, "specifier": spec})
                 continue
-            if resolved.name.endswith(".mjs"):
+            if resolved.name.endswith((".mts", ".mjs")):
                 dst_key = rel_posix(resolved)
                 raw_edge_count += 1
                 unique_edges.add((src_key, dst_key))
@@ -698,19 +698,19 @@ def build_theorem_rows(
         return theorems, {}, False
 
     js_results = {
-        "check_arch": run_node_json("scripts/check-architecture-consistency.mjs", node_bin, env),
-        "prove_graph": run_node_json("scripts/prove-graph-invariants.mjs", node_bin, env),
-        "prove_algebraic": run_node_json("scripts/prove-algebraic-contracts.mjs", node_bin, env),
+        "check_arch": run_node_json("scripts/check-architecture-consistency.mts", node_bin, env),
+        "prove_graph": run_node_json("scripts/prove-graph-invariants.mts", node_bin, env),
+        "prove_algebraic": run_node_json("scripts/prove-algebraic-contracts.mts", node_bin, env),
     }
 
-    # Indirect Proof 3: Cross-verify against check-architecture-consistency.mjs
+    # Indirect Proof 3: Cross-verify against check-architecture-consistency.mts
     arch = js_results["check_arch"]
     if arch["status"] != "OK":
         any_failure = True
         theorems.append(
             {
                 "proof": "Indirect (Arch Consistency)",
-                "verifier": "Py vs check-architecture-consistency.mjs",
+                "verifier": "Py vs check-architecture-consistency.mts",
                 "status": "FAIL",
                 "details": f"failed to run/parse JS verifier: {arch.get('error') or arch.get('reason')}",
             }
@@ -731,7 +731,7 @@ def build_theorem_rows(
         theorems.append(
             {
                 "proof": "Indirect (Witness_Py ≡ Witness_JS: cycles)",
-                "verifier": "Py vs check-architecture-consistency.mjs",
+                "verifier": "Py vs check-architecture-consistency.mts",
                 "status": "PASS" if cycles_agree else "FAIL",
                 "details": (
                     f"Py static cap5={py_static['cycleWitnessCountCapped5']} "
@@ -743,7 +743,7 @@ def build_theorem_rows(
         theorems.append(
             {
                 "proof": "Indirect (Witness_Py ≡ Witness_JS: brokenImports)",
-                "verifier": "Py vs check-architecture-consistency.mjs",
+                "verifier": "Py vs check-architecture-consistency.mts",
                 "status": "PASS" if broken_agree else "FAIL",
                 "details": (
                     f"Py brokenImports={py_static['brokenImportCount']} vs "
@@ -754,7 +754,7 @@ def build_theorem_rows(
         theorems.append(
             {
                 "proof": "Indirect (Witness_Py ≡ Witness_JS: CLI flags)",
-                "verifier": "Py vs check-architecture-consistency.mjs",
+                "verifier": "Py vs check-architecture-consistency.mts",
                 "status": "PASS" if flags_agree else "FAIL",
                 "details": (
                     f"Py unknownFlagMismatches={py_cli['unknownCliFlagMismatchCount']} vs "
@@ -763,15 +763,15 @@ def build_theorem_rows(
             }
         )
 
-    # Indirect Proof 4: Cross-verify against prove-graph-invariants.mjs (static + dynamic graph)
+    # Indirect Proof 4: Cross-verify against prove-graph-invariants.mts (static + dynamic graph)
     pg = js_results["prove_graph"]
     if pg["status"] == "SKIPPED":
         theorems.append(
             {
                 "proof": "Indirect (Witness_Py ≡ Witness_JS: graph)",
-                "verifier": "Py vs prove-graph-invariants.mjs",
+                "verifier": "Py vs prove-graph-invariants.mts",
                 "status": "SKIPPED",
-                "details": "scripts/prove-graph-invariants.mjs not yet present",
+                "details": "scripts/prove-graph-invariants.mts not yet present",
             }
         )
     elif pg["status"] != "OK":
@@ -779,7 +779,7 @@ def build_theorem_rows(
         theorems.append(
             {
                 "proof": "Indirect (Witness_Py ≡ Witness_JS: graph)",
-                "verifier": "Py vs prove-graph-invariants.mjs",
+                "verifier": "Py vs prove-graph-invariants.mts",
                 "status": "FAIL",
                 "details": f"failed to run/parse JS verifier: {pg.get('error')}",
             }
@@ -829,21 +829,21 @@ def build_theorem_rows(
         theorems.append(
             {
                 "proof": "Indirect (Witness_Py ≡ Witness_JS: graph)",
-                "verifier": "Py vs prove-graph-invariants.mjs",
+                "verifier": "Py vs prove-graph-invariants.mts",
                 "status": "PASS" if ok else "FAIL",
                 "details": "; ".join(checks),
             }
         )
 
-    # Indirect Proof 5: prove-algebraic-contracts.mjs (graceful if absent)
+    # Indirect Proof 5: prove-algebraic-contracts.mts (graceful if absent)
     pa = js_results["prove_algebraic"]
     if pa["status"] == "SKIPPED":
         theorems.append(
             {
                 "proof": "Indirect (Algebraic Contracts)",
-                "verifier": "prove-algebraic-contracts.mjs",
+                "verifier": "prove-algebraic-contracts.mts",
                 "status": "SKIPPED",
-                "details": "scripts/prove-algebraic-contracts.mjs not yet present",
+                "details": "scripts/prove-algebraic-contracts.mts not yet present",
             }
         )
     elif pa["status"] != "OK":
@@ -851,7 +851,7 @@ def build_theorem_rows(
         theorems.append(
             {
                 "proof": "Indirect (Algebraic Contracts)",
-                "verifier": "prove-algebraic-contracts.mjs",
+                "verifier": "prove-algebraic-contracts.mts",
                 "status": "FAIL",
                 "details": f"failed to run/parse JS verifier: {pa.get('error')}",
             }
@@ -889,7 +889,7 @@ def build_theorem_rows(
         theorems.append(
             {
                 "proof": "Indirect (Algebraic Contracts & T1 parity)",
-                "verifier": "Py vs prove-algebraic-contracts.mjs",
+                "verifier": "Py vs prove-algebraic-contracts.mts",
                 "status": "PASS" if ok else "FAIL",
                 "details": f"{summary_txt}{t1_txt}",
             }

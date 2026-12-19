@@ -4,9 +4,9 @@
   "private": true,
   "type": "module",
   "description": "autoSkill: record browser sessions once, replay them without AI. Dashboard and schedules for DeepSeek Harness.",
-  "main": "./plugin/index.mjs",
+  "main": "./plugin/index.mts",
   "exports": {
-    ".": "./plugin/index.mjs",
+    ".": "./plugin/index.mts",
     "./client": "./plugin/client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
@@ -46,22 +46,25 @@
     "dsh": "^0.2.2-rc.1 || ^0.3.0-alpha.1"
   },
   "scripts": {
-    "check": "node scripts/check-rules.mjs",
-    "check:fast": "node scripts/check-rules.mjs --changed",
-    "sync:ci": "node scripts/sync-github-ci.mjs",
-    "workflow": "node scripts/run-workflow.mjs",
+    "check": "node scripts/check-rules.mts",
+    "check:fast": "node scripts/check-rules.mts --changed",
+    "sync:ci": "node scripts/sync-github-ci.mts",
+    "workflow": "node scripts/run-workflow.mts",
     "lint:landmines": "node .github/landmines/node_modules/oxlint/bin/oxlint .",
-    "test": "node scripts/run-tests.mjs",
-    "test:fast": "node scripts/run-tests.mjs --fast",
-    "test:unit": "node scripts/run-tests.mjs --layer unit",
-    "test:unit:fast": "node scripts/run-tests.mjs --fast --layer unit",
-    "test:unit:browser": "node scripts/run-tests.mjs --layer unit --browser",
-    "test:pbt": "node scripts/run-tests.mjs --layer pbt",
-    "test:mbt": "node scripts/run-tests.mjs --layer mbt",
-    "verify:node24": "node scripts/node24-smoke.mjs",
-    "verify:cli-matrix": "node scripts/verify-cli-matrix.mjs",
-    "verify:api-perf": "node scripts/audit-api-perf.mjs",
-    "verify:mock-platform": "node scripts/verify-mock-platform.mjs --fast"
+    "test": "node scripts/run-tests.mts",
+    "test:fast": "node scripts/run-tests.mts --fast",
+    "test:unit": "node scripts/run-tests.mts --layer unit",
+    "test:unit:fast": "node scripts/run-tests.mts --fast --layer unit",
+    "test:unit:browser": "node scripts/run-tests.mts --layer unit --browser",
+    "test:pbt": "node scripts/run-tests.mts --layer pbt",
+    "test:mbt": "node scripts/run-tests.mts --layer mbt",
+    "verify:node24": "node scripts/node24-smoke.mts",
+    "verify:cli-matrix": "node scripts/verify-cli-matrix.mts",
+    "verify:api-perf": "node scripts/audit-api-perf.mts",
+    "verify:mock-platform": "node scripts/verify-mock-platform.mts --fast",
+    "typecheck": "tsc --noEmit",
+    "lint:ts": "node scripts/check-ts-strict.mts",
+    "lint:eslint": "eslint ."
   },
   "dependencies": {
     "@dagrejs/graphlib": "4.1.0",
@@ -78,6 +81,10 @@
     "xstate": "5.33.5"
   },
   "devDependencies": {
-    "@anomaly/tear": "0.3.1"
-  }
+    "@anomaly/tear": "0.3.1",
+    "typescript": "^7.1.2",
+    "eslint": "^10.17.0",
+    "@types/node": "^26.6.12"
+  },
+  "packageManager": "pnpm@12.30.1"
 }

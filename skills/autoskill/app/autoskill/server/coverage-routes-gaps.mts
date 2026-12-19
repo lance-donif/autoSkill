@@ -1,0 +1,699 @@
+// Coverage gap query parsing, filtering, cursor encoding/decoding, and TTL-bounded snapshot pagination.
+import { randomUUID } from 'node:crypto';
+import * as coverageEngine from '../coverage/index.mts';
+import { sha256, stableJson } from '../files.mts';
+import { PageError } from '../paging.mts';
+import {
+  buildProjectCoverage,
+  ensureGapCounts,
+  type GapCounts,
+  type PriorityCounts,
+} from './coverage-routes-matrix.mts';
+import {
+  asRecord,
+  hostSessionFrom,
+  isDshRequest,
+  isJsonRecord,
+  sessionFrom,
+  type HttpRequestLike,
+  type JsonRecord,
+} from './coverage-routes-shared.mts';
+
+const GAP_SNAPSHOT_TTL_MS = 120_000;
+const GAP_SNAPSHOT_MAX_SIZE = 64;
+const GAP_DEFAULT_LIMIT = 50;
+const GAP_DSH_FORCED_ALL_LIMIT = 100;
+const GAP_MAX_LIMIT = 500;
+
+const CATEGORY_ALIASES: Readonly<Record<string, string>> = Object.freeze({
+  uncovered_features: 'uncovered_feature',
+  missing_scenarios: 'missing_scenario',
+  missing_boundaries: 'missing_boundary',
+  unexecuted_cases: 'unexecuted_case',
+  assertionless_cases: 'assertionless_case',
+  unreplayed_cases: 'unreplayed_case',
+  blocked_items: 'blocked_item',
+  unverified_items: 'unverified_item',
+  uncovered_requirements: 'uncovered_requirement',
+  unknown_constraints: 'unknown_constraint',
+  permission_insufficient_items: 'permission_insufficient',
+});
+
+interface GapCursorPayload {
+  snapshot_id: string;
+  revision: string;
+  offset: number;
+  filter_key: string;
+}
+
+interface GapSnapshotEntry {
+  snapshot_id: string;
+  project_id: string;
+  filter_key: string;
+  revision: string;
+  created_at: number;
+  expires_at: number;
+  total: number;
+  by_priority_counts: PriorityCounts | JsonRecord;
+  by_category_counts: Record<string, number> | JsonRecord;
+  items: JsonRecord[];
+}
+
+interface GapQueryOptions {
+  isDsh: boolean;
+  prioritySet: Set<string>;
+  categorySet: Set<string>;
+  featureSet: Set<string>;
+  hasPriorityFilter: boolean;
+  hasCategoryFilter: boolean;
+  hasFeatureFilter: boolean;
+  hasFilter: boolean;
+  filterKey: string;
+  rawCursor: unknown;
+  hasCursor: boolean;
+  explicitLimit: number | null;
+  allFlag: boolean;
+  compactGaps: boolean;
+  strictRevision: boolean | undefined;
+  autoResetOnChange: boolean | undefined;
+  forceRefresh: boolean;
+}
+
+const gapSnapshotPool = new Map<string, GapSnapshotEntry>();
+
+function splitRawTokens(raw: unknown): string[] {
+  if (raw === undefined || raw === null) return [];
+  if (Array.isArray(raw)) return raw.flatMap((entry) => splitRawTokens(entry));
+  const text = String(raw).trim();
+  if (!text) return [];
+  if (text.startsWith('[') && text.endsWith(']')) {
+    let parsed: unknown = null;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+    if (Array.isArray(parsed)) return parsed.flatMap((entry) => splitRawTokens(entry));
+  }
+  return text
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+function readQueryValues(
+  queryParams: HttpRequestLike['query_params'],
+  key: string,
+): unknown[] {
+  if (!queryParams) return [];
+  if (typeof queryParams.getlist === 'function') return queryParams.getlist(key);
+  if (typeof queryParams.get === 'function') {
+    const val = queryParams.get(key, null);
+    return val === null || val === undefined ? [] : [val];
+  }
+  return [];
+}
+
+function hasExplicitEmptyArrayInput(
+  request: HttpRequestLike | null | undefined,
+  body: unknown,
+  singularKey: string,
+  pluralKey: string,
+): boolean {
+  const qp = request?.query_params;
+  const rec = asRecord(body);
+  const nested = isJsonRecord(rec.filter) ? rec.filter : asRecord(rec.query);
+  const candidates: unknown[] = [
+    ...readQueryValues(qp, singularKey),
+    ...readQueryValues(qp, pluralKey),
+    rec[singularKey],
+    rec[pluralKey],
+    nested[singularKey],
+    nested[pluralKey],
+  ];
+  return candidates.some(
+    (val) =>
+      (Array.isArray(val) && splitRawTokens(val).length === 0)
+      || (typeof val === 'string' && val.trim() === '[]'),
+  );
+}
+
+function collectFilterValues(
+  request: HttpRequestLike | null | undefined,
+  body: unknown,
+  singularKey: string,
+  pluralKey: string,
+): string[] {
+  const qp = request?.query_params;
+  const rec = asRecord(body);
+  const nested = isJsonRecord(rec.filter) ? rec.filter : asRecord(rec.query);
+  return splitRawTokens([
+    ...readQueryValues(qp, singularKey),
+    ...readQueryValues(qp, pluralKey),
+    rec[singularKey],
+    rec[pluralKey],
+    nested[singularKey],
+    nested[pluralKey],
+  ]);
+}
+
+function parseOptionalBoolean(rawVal: unknown, fallback: boolean): boolean;
+function parseOptionalBoolean(rawVal: unknown, fallback?: undefined): boolean | undefined;
+function parseOptionalBoolean(rawVal: unknown, fallback?: boolean): boolean | undefined {
+  if (rawVal === undefined || rawVal === null || rawVal === '') return fallback;
+  if (typeof rawVal === 'boolean') return rawVal;
+  const text = String(rawVal).trim().toLowerCase();
+  if (['1', 'true', 't', 'yes', 'y', 'on'].includes(text)) return true;
+  if (['0', 'false', 'f', 'no', 'n', 'off'].includes(text)) return false;
+  return fallback;
+}
+
+function pickScalarParam(
+  request: HttpRequestLike | null | undefined,
+  body: unknown,
+  key: string,
+): unknown {
+  const rec = asRecord(body);
+  if (rec[key] !== undefined && rec[key] !== null && rec[key] !== '') return rec[key];
+  const nested = isJsonRecord(rec.filter) ? rec.filter : asRecord(rec.query);
+  if (nested[key] !== undefined && nested[key] !== null && nested[key] !== '') return nested[key];
+  if (request?.query_params?.has?.(key)) return request.query_params.get?.(key);
+  return undefined;
+}
+
+function parseExplicitLimit(rawLimit: unknown): number | null {
+  if (rawLimit === undefined) return null;
+  const text = String(rawLimit).trim();
+  if (!/^[+-]?[0-9]+$/.test(text)) {
+    throw new PageError('每页数量 limit 需要是正整数', 'validation_error');
+  }
+  const parsed = Number.parseInt(text, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new PageError('每页数量 limit 需要是正整数', 'validation_error');
+  }
+  return Math.min(GAP_MAX_LIMIT, parsed);
+}
+
+function extractGapQueryOptions(
+  request: HttpRequestLike | null | undefined,
+  body: unknown,
+): GapQueryOptions {
+  const prioritySet = new Set(
+    collectFilterValues(request, body, 'priority', 'priorities').map((t) => t.toUpperCase()),
+  );
+  const categorySet = new Set(
+    collectFilterValues(request, body, 'category', 'categories').map((t) => {
+      const lower = t.toLowerCase();
+      return CATEGORY_ALIASES[lower] || lower;
+    }),
+  );
+  const rawFeatureTokens = collectFilterValues(request, body, 'feature_id', 'feature_ids');
+  const featureSet = new Set([
+    ...rawFeatureTokens,
+    ...rawFeatureTokens.map((f) => String(coverageEngine.canonFeatureKey(f) ?? '')).filter(Boolean),
+  ]);
+  const hasPriorityFilter =
+    prioritySet.size > 0 || hasExplicitEmptyArrayInput(request, body, 'priority', 'priorities');
+  const hasCategoryFilter =
+    categorySet.size > 0 || hasExplicitEmptyArrayInput(request, body, 'category', 'categories');
+  const hasFeatureFilter =
+    featureSet.size > 0 || hasExplicitEmptyArrayInput(request, body, 'feature_id', 'feature_ids');
+  const hasFilter = hasPriorityFilter || hasCategoryFilter || hasFeatureFilter;
+  const filterKey = sha256(
+    stableJson({
+      hasPriorityFilter,
+      hasCategoryFilter,
+      hasFeatureFilter,
+      priorities: [...prioritySet].sort(),
+      categories: [...categorySet].sort(),
+      feature_ids: [...featureSet].sort(),
+    }),
+  ).slice(0, 12);
+
+  const rawCursor = pickScalarParam(request, body, 'cursor');
+  const hasCursor =
+    isJsonRecord(rawCursor) || (rawCursor !== undefined && String(rawCursor).trim() !== '');
+  const explicitLimit = parseExplicitLimit(pickScalarParam(request, body, 'limit'));
+  const allFlag = parseOptionalBoolean(pickScalarParam(request, body, 'all'), false);
+  const compactGaps = parseOptionalBoolean(pickScalarParam(request, body, 'compact_gaps'), false);
+  const strictRevision = parseOptionalBoolean(
+    pickScalarParam(request, body, 'strict_revision'),
+    undefined,
+  );
+  const autoResetOnChange = parseOptionalBoolean(
+    pickScalarParam(request, body, 'auto_reset_on_change'),
+    undefined,
+  );
+  const forceRefresh = parseOptionalBoolean(
+    pickScalarParam(request, body, 'force_refresh'),
+    false,
+  );
+
+  return {
+    isDsh: isDshRequest(request),
+    prioritySet,
+    categorySet,
+    featureSet,
+    hasPriorityFilter,
+    hasCategoryFilter,
+    hasFeatureFilter,
+    hasFilter,
+    filterKey,
+    rawCursor: hasCursor ? rawCursor : null,
+    hasCursor,
+    explicitLimit,
+    allFlag,
+    compactGaps,
+    strictRevision,
+    autoResetOnChange,
+    forceRefresh,
+  };
+}
+
+function matchesGapFilters(item: JsonRecord, opts: GapQueryOptions): boolean {
+  if (opts.hasPriorityFilter && !opts.prioritySet.has(String(item.priority || '').toUpperCase())) {
+    return false;
+  }
+  if (opts.hasCategoryFilter) {
+    const itemCat = String(item.category || '').toLowerCase();
+    const matchedCat =
+      opts.categorySet.has(itemCat)
+      || (opts.categorySet.has('permission_insufficient') && item.permission_insufficient === true);
+    if (!matchedCat) return false;
+  }
+  if (opts.hasFeatureFilter) {
+    const rawFid = String(item.feature_id || '').trim();
+    const canonFid = String(coverageEngine.canonFeatureKey(rawFid) ?? '');
+    if (!opts.featureSet.has(rawFid) && !(canonFid && opts.featureSet.has(canonFid))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function resolveGapPagingMode({
+  isDsh,
+  explicitLimit,
+  hasCursor,
+  allFlag,
+  filteredCount,
+}: {
+  isDsh: boolean;
+  explicitLimit: number | null;
+  hasCursor: boolean;
+  allFlag: boolean;
+  filteredCount: number;
+}): { isPaged: boolean; limit: number } {
+  if (allFlag && hasCursor) {
+    throw new PageError('all 不能与分页游标 cursor 同时使用', 'validation_error');
+  }
+  if (allFlag) {
+    if (isDsh && filteredCount > GAP_MAX_LIMIT) {
+      return { isPaged: true, limit: explicitLimit ?? GAP_DSH_FORCED_ALL_LIMIT };
+    }
+    return { isPaged: false, limit: filteredCount };
+  }
+  if (isDsh || explicitLimit !== null || hasCursor) {
+    return { isPaged: true, limit: explicitLimit ?? GAP_DEFAULT_LIMIT };
+  }
+  return { isPaged: false, limit: filteredCount };
+}
+
+function computeGapRevision(
+  cov: JsonRecord,
+  totalGaps: number,
+  filteredItems: JsonRecord[],
+): string {
+  const itemsFingerprint = sha256(JSON.stringify(filteredItems));
+  return sha256(
+    JSON.stringify({
+      design_version: cov.design_version ?? null,
+      design_hash: cov.design_hash ?? null,
+      gaps_total: totalGaps,
+      filtered_count: filteredItems.length,
+      items_sha256: itemsFingerprint,
+    }),
+  ).slice(0, 16);
+}
+
+function encodeGapCursor(payload: GapCursorPayload): string {
+  return Buffer.from(
+    JSON.stringify({
+      snapshot_id: payload.snapshot_id,
+      revision: payload.revision,
+      offset: payload.offset,
+      filter_key: payload.filter_key,
+    }),
+    'utf8',
+  ).toString('base64url');
+}
+
+function parseRawCursorObject(rawCursor: unknown): unknown {
+  if (isJsonRecord(rawCursor)) return rawCursor;
+  if (typeof rawCursor !== 'string') return null;
+  const text = rawCursor.trim();
+  if (!text) return null;
+  if (text.startsWith('{')) return JSON.parse(text);
+  if (!/^[A-Za-z0-9+/_=-]+$/.test(text)) return null;
+  return JSON.parse(Buffer.from(text, 'base64url').toString('utf8'));
+}
+
+function isValidDecodedCursor(parsed: unknown): parsed is GapCursorPayload {
+  return (
+    isJsonRecord(parsed)
+    && typeof parsed.snapshot_id === 'string'
+    && Boolean(parsed.snapshot_id.trim())
+    && typeof parsed.revision === 'string'
+    && Boolean(parsed.revision.trim())
+    && typeof parsed.offset === 'number'
+    && Number.isSafeInteger(parsed.offset)
+    && parsed.offset >= 0
+    && typeof parsed.filter_key === 'string'
+    && Boolean(parsed.filter_key.trim())
+  );
+}
+
+function decodeGapCursor(rawCursor: unknown, expectedFilterKey: string): GapCursorPayload {
+  let parsed: unknown = null;
+  try {
+    parsed = parseRawCursorObject(rawCursor);
+  } catch {
+    parsed = null;
+  }
+  if (!isValidDecodedCursor(parsed)) {
+    throw new PageError(
+      'cursor_invalid: 分页游标格式非法，请不带 cursor 从第一页重新查询',
+      'cursor_invalid',
+    );
+  }
+  if (parsed.filter_key !== expectedFilterKey) {
+    throw new PageError(
+      'cursor_invalid: 分页游标与当前过滤条件不匹配，请不带 cursor 从第一页重新查询',
+      'cursor_invalid',
+    );
+  }
+  return parsed;
+}
+
+function pruneGapSnapshots(now: number): void {
+  for (const [id, entry] of gapSnapshotPool) {
+    if (now >= entry.expires_at) gapSnapshotPool.delete(id);
+  }
+}
+
+function saveGapSnapshot({
+  snapshotId = null,
+  projectId,
+  filterKey,
+  revision,
+  counts,
+  filteredItems,
+  now,
+}: {
+  snapshotId?: string | null;
+  projectId: string;
+  filterKey: string;
+  revision: string;
+  counts: GapCounts;
+  filteredItems: JsonRecord[];
+  now: number;
+}): GapSnapshotEntry {
+  pruneGapSnapshots(now);
+  const id = snapshotId || `s_${randomUUID().replaceAll('-', '').slice(0, 10)}`;
+  if (!gapSnapshotPool.has(id) && gapSnapshotPool.size >= GAP_SNAPSHOT_MAX_SIZE) {
+    const oldestKey = gapSnapshotPool.keys().next().value;
+    if (oldestKey !== undefined) gapSnapshotPool.delete(oldestKey);
+  }
+  const entry: GapSnapshotEntry = {
+    snapshot_id: id,
+    project_id: projectId,
+    filter_key: filterKey,
+    revision,
+    created_at: now,
+    expires_at: now + GAP_SNAPSHOT_TTL_MS,
+    total: counts.total,
+    by_priority_counts: counts.by_priority_counts,
+    by_category_counts: counts.by_category_counts,
+    items: filteredItems,
+  };
+  gapSnapshotPool.set(id, entry);
+  return entry;
+}
+
+function findMatchingSnapshot(
+  cursorObj: GapCursorPayload,
+  projectId: string,
+  filterKey: string,
+  now: number,
+): GapSnapshotEntry | null {
+  pruneGapSnapshots(now);
+  const existing = gapSnapshotPool.get(cursorObj.snapshot_id);
+  if (!existing) return null;
+  if (existing.project_id !== projectId || existing.filter_key !== filterKey) return null;
+  if (existing.revision !== cursorObj.revision) return null;
+  return existing;
+}
+
+function resolveCursorSnapshot({
+  cursorObj,
+  projectId,
+  filterKey,
+  currentRevision,
+  counts,
+  filteredItems,
+  opts,
+  now,
+}: {
+  cursorObj: GapCursorPayload;
+  projectId: string;
+  filterKey: string;
+  currentRevision: string;
+  counts: GapCounts;
+  filteredItems: JsonRecord[];
+  opts: GapQueryOptions;
+  now: number;
+}): { snap: GapSnapshotEntry; offset: number; revisionChanged: boolean } {
+  const validSnap = findMatchingSnapshot(cursorObj, projectId, filterKey, now);
+  if (
+    validSnap
+    && !opts.forceRefresh
+    && !(opts.strictRevision === true && currentRevision !== validSnap.revision)
+  ) {
+    return {
+      snap: validSnap,
+      offset: cursorObj.offset,
+      revisionChanged: currentRevision !== validSnap.revision,
+    };
+  }
+  if (currentRevision === cursorObj.revision) {
+    const rehydrated = saveGapSnapshot({
+      snapshotId: cursorObj.snapshot_id,
+      projectId,
+      filterKey,
+      revision: currentRevision,
+      counts,
+      filteredItems,
+      now,
+    });
+    return { snap: rehydrated, offset: cursorObj.offset, revisionChanged: false };
+  }
+  if (opts.strictRevision === false) {
+    const relaxed = saveGapSnapshot({
+      projectId,
+      filterKey,
+      revision: currentRevision,
+      counts,
+      filteredItems,
+      now,
+    });
+    return {
+      snap: relaxed,
+      offset: Math.min(cursorObj.offset, filteredItems.length),
+      revisionChanged: true,
+    };
+  }
+  if (opts.forceRefresh && opts.autoResetOnChange !== false) {
+    const refreshed = saveGapSnapshot({
+      projectId,
+      filterKey,
+      revision: currentRevision,
+      counts,
+      filteredItems,
+      now,
+    });
+    return { snap: refreshed, offset: 0, revisionChanged: true };
+  }
+  throw new PageError(
+    'cursor_expired: 覆盖缺口版本已更新，请不带 cursor 从第一页重新查询',
+    'cursor_expired',
+  );
+}
+
+function groupItemsByPriority(items: JsonRecord[]): Record<'P0' | 'P1' | 'P2', JsonRecord[]> {
+  const grouped: Record<'P0' | 'P1' | 'P2', JsonRecord[]> = { P0: [], P1: [], P2: [] };
+  for (const item of items) {
+    const pri = item.priority;
+    if (pri === 'P0' || pri === 'P1' || pri === 'P2') {
+      grouped[pri].push(item);
+    }
+  }
+  return grouped;
+}
+
+function buildGapsResponseObject({
+  fullGaps,
+  activeSnap,
+  pageItems,
+  useCompactGaps,
+  hasFilter,
+}: {
+  fullGaps: JsonRecord;
+  activeSnap: GapSnapshotEntry;
+  pageItems: JsonRecord[];
+  useCompactGaps: boolean;
+  hasFilter: boolean;
+}): JsonRecord {
+  if (useCompactGaps) {
+    return {
+      total: activeSnap.total,
+      filtered_total: activeSnap.items.length,
+      by_priority_counts: activeSnap.by_priority_counts,
+      by_category_counts: activeSnap.by_category_counts,
+      items: pageItems,
+    };
+  }
+  if (!hasFilter) {
+    return {
+      ...fullGaps,
+      by_priority_counts: activeSnap.by_priority_counts,
+      by_category_counts: activeSnap.by_category_counts,
+      filtered_total: activeSnap.items.length,
+      items: pageItems,
+    };
+  }
+  return {
+    ...fullGaps,
+    total: activeSnap.total,
+    filtered_total: activeSnap.items.length,
+    by_priority: groupItemsByPriority(pageItems),
+    by_priority_counts: activeSnap.by_priority_counts,
+    by_category_counts: activeSnap.by_category_counts,
+    items: pageItems,
+  };
+}
+
+export function paginateCoverageGaps(
+  cov: JsonRecord,
+  {
+    request = null,
+    body = null,
+    now = Date.now(),
+  }: { request?: HttpRequestLike | null; body?: unknown; now?: number } = {},
+): JsonRecord {
+  const fullGaps = isJsonRecord(cov.gaps)
+    ? cov.gaps
+    : { total: 0, by_priority: { P0: [], P1: [], P2: [] }, by_category: {}, items: [] };
+  const counts = ensureGapCounts(fullGaps);
+  const opts = extractGapQueryOptions(request, body);
+  const filtered = opts.hasFilter
+    ? counts.items.filter((item) => matchesGapFilters(item, opts))
+    : counts.items;
+  const pagingMode = resolveGapPagingMode({
+    isDsh: opts.isDsh,
+    explicitLimit: opts.explicitLimit,
+    hasCursor: opts.hasCursor,
+    allFlag: opts.allFlag,
+    filteredCount: filtered.length,
+  });
+  const currentRevision = computeGapRevision(cov, counts.total, filtered);
+  const projectId = String(cov.project_id ?? '');
+
+  let activeSnap: GapSnapshotEntry;
+  let offset = 0;
+  let revisionChanged = false;
+  if (opts.hasCursor) {
+    const cursorObj = decodeGapCursor(opts.rawCursor, opts.filterKey);
+    const resolved = resolveCursorSnapshot({
+      cursorObj,
+      projectId,
+      filterKey: opts.filterKey,
+      currentRevision,
+      counts,
+      filteredItems: filtered,
+      opts,
+      now,
+    });
+    activeSnap = resolved.snap;
+    offset = resolved.offset;
+    revisionChanged = resolved.revisionChanged;
+  } else {
+    activeSnap = saveGapSnapshot({
+      projectId,
+      filterKey: opts.filterKey,
+      revision: currentRevision,
+      counts,
+      filteredItems: filtered,
+      now,
+    });
+  }
+
+  const activeList = activeSnap.items;
+  const pageItems = pagingMode.isPaged
+    ? activeList.slice(offset, offset + pagingMode.limit)
+    : activeList;
+  const nextOffset = offset + pageItems.length;
+  const hasMore = pagingMode.isPaged && nextOffset < activeList.length;
+  const nextCursor = hasMore
+    ? encodeGapCursor({
+        snapshot_id: activeSnap.snapshot_id,
+        revision: activeSnap.revision,
+        offset: nextOffset,
+        filter_key: opts.filterKey,
+      })
+    : null;
+  const useCompactGaps = opts.isDsh || pagingMode.isPaged || opts.compactGaps;
+  const qaDepthAudit = isJsonRecord(cov.qa_depth_audit) ? cov.qa_depth_audit : null;
+
+  return {
+    project_id: cov.project_id,
+    task_id: cov.task_id,
+    lifecycle_phase: cov.lifecycle_phase,
+    design_version: cov.design_version ?? null,
+    design_hash: cov.design_hash ?? null,
+    gaps: buildGapsResponseObject({
+      fullGaps,
+      activeSnap,
+      pageItems,
+      useCompactGaps,
+      hasFilter: opts.hasFilter,
+    }),
+    page: {
+      snapshot_id: activeSnap.snapshot_id,
+      total: activeList.length,
+      returned: pageItems.length,
+      offset,
+      limit: pagingMode.limit,
+      has_more: hasMore,
+      next_cursor: nextCursor,
+      revision: activeSnap.revision,
+      latest_revision: currentRevision,
+      revision_changed: revisionChanged,
+    },
+    metrics: cov.metrics,
+    completion_gate: cov.completion_gate,
+    qa_depth_audit: qaDepthAudit,
+    high_value_missing_gaps: qaDepthAudit?.high_value_missing_gaps ?? cov.high_value_missing_gaps ?? [],
+  };
+}
+
+export function handleCoverageGaps(
+  projectId: string,
+  request: HttpRequestLike | null | undefined,
+  body: unknown = null,
+): JsonRecord {
+  const cov = buildProjectCoverage(projectId, {
+    session: sessionFrom(request, body),
+    hostSessionId: hostSessionFrom(request, body),
+  });
+  return paginateCoverageGaps(cov, { request, body });
+}

@@ -4,8 +4,8 @@ import { readFileSync } from 'node:fs';
 import { extname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { loadWorkbook } from '../../../app/autoskill/xlsx.mjs';
-import { BadZipError } from '../../../app/autoskill/zip.mjs';
+import { loadWorkbook } from '../../../app/autoskill/xlsx.mts';
+import { BadZipError } from '../../../app/autoskill/zip.mts';
 
 export const HEADERS = [
   '用例标识', '用例名称', '功能需求追踪', '测试说明', '前置条件',

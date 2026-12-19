@@ -15,7 +15,7 @@ env:
   AUTOSKILL_HEADED: '0'
   AUTOSKILL_BRIDGE: 'off'
   PBT_FAILURE_DIR: 'none'
-  TEAR_SUITE_MANIFEST: 'unit=39,pbt=6,mbt=4,sha256=7769266457ff'
+  TEAR_SUITE_MANIFEST: 'unit=39,pbt=6,mbt=4,sha256=8a1266e0039b'
 jobs:
   fast-tear:
     name: Fast Node & Tear (${{ matrix.os }} / ${{ matrix.layer }})
@@ -28,15 +28,25 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
-          cache: npm
-          cache-dependency-path: package-lock.json
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
       - name: Install locked dependencies
-        run: npm ci --offline=false --ignore-scripts --no-audit --no-fund
+        run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Verify GitHub CI config sync
         if: matrix.layer == 'unit'
-        run: node scripts/sync-github-ci.mjs --check
+        run: node scripts/sync-github-ci.mts --check
+      - name: Check TypeScript strictness
+        if: matrix.layer == 'unit'
+        run: pnpm run lint:ts
+      - name: Typecheck
+        if: matrix.layer == 'unit'
+        run: pnpm run typecheck
+      - name: Run repository rules check
+        if: matrix.layer == 'unit'
+        run: pnpm run check
       - name: Run fast Node unit & Tear layer
-        run: node scripts/run-tests.mjs --fast --layer ${{ matrix.layer }}
+        run: node scripts/run-tests.mts --fast --layer ${{ matrix.layer }}
