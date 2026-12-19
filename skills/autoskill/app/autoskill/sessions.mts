@@ -176,7 +176,7 @@ function mirrorCookies(cloned: Record<string, unknown>, targetHost: string, isHt
       .filter((c): c is Record<string, unknown> => isRecord(c) && String(c.domain ?? '').replace(/^\.+/, '').toLowerCase() === targetLower)
       .map((c) => c.name),
   );
-  for (const cookie of [...cookies]) {
+  for (const cookie of Array.from(cookies)) {
     if (!isRecord(cookie)) continue;
     const name = cookie.name;
     if (!name || existingNames.has(name)) continue;

@@ -157,7 +157,7 @@ function saveCapture(
 ): JsonRecord {
   const captureId = `capture-${randomUUID().replaceAll('-', '')}`;
   const prefix = `recordings/${captureId}`;
-  const blobs: Record<string, Buffer> = { [sourceName]: sourceBytes, ...(attachments ?? {}) };
+  const blobs: Record<string, Buffer> = { [sourceName]: sourceBytes, ...attachments };
   const sources = Object.entries(blobs).map(([name, data]) => ({
     path: `${prefix}/${name}`,
     sha256: domain.contentHash(data),

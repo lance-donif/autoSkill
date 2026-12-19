@@ -153,7 +153,7 @@
 		if (typeof learnJSON !== 'object') {
 			try {
 				learnJSON = JSON.parse(learnJSON);
-			} catch (e) {
+			} catch {
 				return;
 			}
 		}

@@ -1,5 +1,5 @@
 // Assemble a native Linux x64/ARM64 offline bundle. OS shared libraries and DSH are prerequisites.
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { computeDepsLockDigest } from '../skills/autoskill/app/autoskill/patch-update.mts';

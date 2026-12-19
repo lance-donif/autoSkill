@@ -6,10 +6,10 @@
     "landmines-testing/no-test-doubles": "warn",
     "landmines-testing/no-unsignaled-poll": "warn",
     "landmines-testing/strict-msw": "warn",
-    "landmines-style/no-comments": "warn",
+    "landmines-style/no-comments": "off",
     "landmines-structure/colocated-tests": "warn",
     "landmines-structure/package-exports": "warn",
-    "landmines-structure/test-file-names": "warn",
-    "landmines-types/no-explicit-return-types": "warn"
+    "landmines-structure/test-file-names": "off",
+    "landmines-types/no-explicit-return-types": "off"
   }
 }

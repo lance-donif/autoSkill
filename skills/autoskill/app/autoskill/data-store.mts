@@ -230,7 +230,7 @@ function copyRuntimeSettings(skill: string | null, destination: string): string[
 }
 
 function newMetadata(root: string, existing: DataMetadata | null = null, { legacy = false }: { legacy?: boolean } = {}): DataMetadata {
-  const value: DataMetadata = { ...(existing || {}), schema_version: 1, data_id: existing?.data_id || hexId() };
+  const value: DataMetadata = { ...existing, schema_version: 1, data_id: existing?.data_id || hexId() };
   if (!value.created_at) value.created_at = stamp();
   if (!value.legacy_roots) value.legacy_roots = [];
   value.locations = [...new Set([...(value.locations ?? []), String(root)])];

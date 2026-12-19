@@ -399,7 +399,7 @@ function verifyCondensationDAG(sccs: string[][], adj: Map<string, string[]>): Co
   }
 
   const condAdj: Set<number>[] = Array.from({ length: k }, () => new Set<number>());
-  const inDegree: number[] = new Array<number>(k).fill(0);
+  const inDegree: number[] = Array.from({ length: k }, () => 0);
 
   for (const [u, neighbors] of adj.entries()) {
     const cu = nodeToScc.get(u);

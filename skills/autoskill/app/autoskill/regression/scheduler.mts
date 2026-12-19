@@ -619,7 +619,7 @@ export function buildRegressionExecutionOrder({
   const impactRec = asRecord(impact);
   const computedImpact = impactRec && (impactRec.direct_nodes || impactRec.changes)
     ? impactRec
-    : analyzeImpact({ ...(impactRec ?? {}), cases: list });
+    : analyzeImpact({ ...impactRec, cases: list });
   const schedule = scheduleRegression({
     cases: list,
     impact: computedImpact,

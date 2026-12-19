@@ -393,7 +393,7 @@ export async function check(
 ): Promise<{ rules: string[]; findings: ReviewFinding[]; rule_errors: RuleError[]; ok: boolean }> {
   const resolvedRoot = resolve(root);
   const rules = selectRuleFiles(resolvedRoot, selected, skip);
-  const slots: Array<RuleSlot | undefined> = new Array<RuleSlot | undefined>(rules.length);
+  const slots: Array<RuleSlot | undefined> = Array.from({ length: rules.length });
   const concurrency = Math.min(rules.length, Math.max(4, availableParallelism() * 2), 8);
   let cursor = 0;
   const worker = async (): Promise<void> => {

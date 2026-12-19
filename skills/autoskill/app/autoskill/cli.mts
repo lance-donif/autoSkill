@@ -384,7 +384,15 @@ function parseBatchSteps(args: CliArgs, fileArg: string | null | undefined, inli
 function dispatchProject(args: CliArgs): CliResult {
   const action = args.action ?? null;
   if (action === 'create') {
-    return [{ created: projects.createProject(String(args.name ?? ''), String(args.url ?? ''), args.category as Parameters<typeof projects.createProject>[2], (args.id ?? null) as Parameters<typeof projects.createProject>[3]) }, 0];
+    let created = projects.createProject(String(args.name ?? ''), String(args.url ?? ''), args.category as Parameters<typeof projects.createProject>[2], (args.id ?? null) as Parameters<typeof projects.createProject>[3]) as Rec;
+    const initFields: Rec = {};
+    if (args.timeout !== undefined && args.timeout !== null) initFields.timeout_seconds = args.timeout;
+    if (args.page_load !== undefined && args.page_load !== null) initFields.page_load_seconds = args.page_load;
+    if (args.insecure_tls !== undefined && args.insecure_tls !== null) initFields.ignore_https_errors = args.insecure_tls === 'on';
+    if (Object.keys(initFields).length && created?.id) {
+      created = projects.updateProject(String(created.id), initFields) as Rec;
+    }
+    return [{ created }, 0];
   }
   if (action === 'list') return [{ projects: projects.listProjects() }, 0];
   if (action === 'show') return [projects.getProject(String(args.project ?? '')), 0];

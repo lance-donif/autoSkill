@@ -187,7 +187,7 @@ async function verifyAndPublish(
     status: pub.status ?? 'pending',
     published_ids: [...(pub.published_ids ?? [])],
     resolved_case_ids: resolvedCaseIds,
-    unpublished: { ...(pub.unpublished ?? {}) },
+    unpublished: { ...pub.unpublished },
     ...(reusedExistingTask ? { idempotent: true } : {}),
   };
   const receipt: JsonRecord = isBatch
@@ -749,7 +749,7 @@ export async function verifyPending(
     run_ids: [...(queued.run_ids ?? [])],
     status: pub.status ?? 'pending',
     published_ids: [...(pub.published_ids ?? [])],
-    unpublished: { ...(pub.unpublished ?? {}) },
+    unpublished: { ...pub.unpublished },
     ...(runsOut !== null ? { runs: runsOut } : {}),
     ...(diagnostics.length ? { diagnostics } : {}),
     ...(timedOut ? { timed_out: true } : {}),

@@ -177,7 +177,7 @@ export function mergeDeltaRefs<RefT = Record<string, unknown>>(
     rec.refs = incoming;
     return rec.refs;
   }
-  const merged: Record<string, RefT> = { ...(rec.refs ?? {}) };
+  const merged: Record<string, RefT> = { ...rec.refs };
   const removed = Array.isArray(data?.removedRefs)
     ? data.removedRefs
     : (Array.isArray(data?.removed_refs) ? data.removed_refs : []);

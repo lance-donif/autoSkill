@@ -179,7 +179,7 @@ function emitEvent(state: ArenaState, type: string, payload: unknown): ArenaEven
 
 function dropActiveSseClients(state: ArenaState): void {
   state.stats.sse_drops_triggered += 1;
-  for (const client of [...state.sseClients]) {
+  for (const client of Array.from(state.sseClients)) {
     state.sseClients.delete(client);
     try {
       client.end();

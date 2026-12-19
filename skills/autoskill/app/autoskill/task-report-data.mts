@@ -1006,7 +1006,7 @@ function replaySnapshotCases(run: RunRow, results: ResultRow[], root: string = w
     runAccount = sanitizeAccount({ account_id: run.account_id, label: run.account_label });
   }
   const sources: SnapshotSources = {
-    ...(manifest.sources || {}),
+    ...manifest.sources,
     execution_environment: {
       environment_name: envName,
       environment_id: String(envInfo.id || run.environment_id || ''),
@@ -1065,7 +1065,7 @@ export function runSnapshot(run: RunRow, { root = workspace() }: { root?: string
   const results = readResultRows(run.id, root);
   const [cases, sources, notes] = replaySnapshotCases(run, results, root);
   const projectInfo = readProjectInfo(run.project_id, root);
-  const execEnv: Record<string, unknown> = { ...(sources.execution_environment || {}) };
+  const execEnv: Record<string, unknown> = { ...sources.execution_environment };
   const caseStartUrl = cases
     .map((item) => item.definition?.extensions?.automation?.start_url)
     .find((url): url is string => typeof url === 'string' && /^https?:\/\//i.test(url.trim()));

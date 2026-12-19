@@ -193,7 +193,7 @@ export function agent(
   extraOptions: AgentConfig = {},
 ): Promise<unknown> | AgentHandle {
   const isOneShot = typeof configOrPrompt === 'string';
-  const baseConfig: AgentConfig = isOneShot ? { ...extraOptions } : { ...(configOrPrompt || {}) };
+  const baseConfig: AgentConfig = isOneShot ? { ...extraOptions } : { ...configOrPrompt };
   const history: HistoryTurn[] = [];
   const role = baseConfig.role || 'agent';
   const model = baseConfig.model || 'inherit';
@@ -267,7 +267,7 @@ export async function parallel<T, R>(
   const state = currentState();
   const list = Array.from(items || []);
   if (!list.length) return [];
-  const results = new Array<R>(list.length);
+  const results: R[] = Array.from({ length: list.length });
   const controller = new AbortController();
   const limit = Math.max(1, Math.min(list.length, Number.isFinite(concurrency) ? concurrency : list.length));
   let cursor = 0;

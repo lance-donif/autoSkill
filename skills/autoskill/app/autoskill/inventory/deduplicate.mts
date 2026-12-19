@@ -226,7 +226,7 @@ export function mergePages(
   existing: InventoryPageLike | null | undefined,
   incoming: InventoryPageLike | null | undefined,
 ): InventoryPageLike {
-  if (!existing) return { ...(incoming ?? {}) };
+  if (!existing) return { ...incoming };
   if (!incoming) return { ...existing };
   const existingMeta = existing.metadata && typeof existing.metadata === 'object' ? existing.metadata : {};
   const incomingMeta = incoming.metadata && typeof incoming.metadata === 'object' ? incoming.metadata : {};
@@ -293,7 +293,7 @@ export function mergeControlPair(
   incoming: InventoryControlLike | null | undefined,
   mergeConstraintFn: MergeConstraintFn | null = null,
 ): InventoryControlLike {
-  if (!existing) return { ...(incoming ?? {}) };
+  if (!existing) return { ...incoming };
   if (!incoming) return { ...existing };
 
   return {

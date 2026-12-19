@@ -288,7 +288,7 @@ export function expand(value: unknown): unknown {
 
 export function variable_references(value: unknown): string[] {
   const found = new Set<string>();
-  const pattern = new RegExp(VARIABLE);
+  const pattern = new RegExp(VARIABLE, 'g');
   const visit = (item: unknown): void => {
     if (typeof item === 'string') {
       for (const match of item.matchAll(pattern)) {

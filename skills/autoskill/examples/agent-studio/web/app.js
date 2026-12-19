@@ -17,11 +17,12 @@
     if (body !== undefined) {
       headers['Content-Type'] = 'application/json';
     }
-    const res = await fetch(path, {
+    const init = {
       method,
       headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
+    };
+    if (body !== undefined) init.body = JSON.stringify(body);
+    const res = await fetch(path, init);
     const data = await res.json().catch(() => ({}));
     return { ok: res.ok, status: res.status, data };
   }

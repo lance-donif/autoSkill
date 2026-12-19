@@ -1,5 +1,5 @@
 // Read receipt-bound failures and validate complete host diagnoses without executing work.
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { basename, extname, join, posix, resolve } from 'node:path';
 import { resolve as resolveDataRef } from './data-refs.mts';
 import { one, rows as queryRows } from './database.mts';

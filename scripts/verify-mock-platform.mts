@@ -238,7 +238,7 @@ async function mapWithConcurrency<T, R>(
   concurrency: number,
   workerFn: (item: T, index: number) => Promise<R>,
 ): Promise<R[]> {
-  const results = new Array<R>(items.length);
+  const results: R[] = Array.from({ length: items.length });
   let cursor = 0;
   const runWorker = async (): Promise<void> => {
     while (cursor < items.length) {

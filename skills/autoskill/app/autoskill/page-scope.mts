@@ -284,7 +284,7 @@ export function extractRoutePatternInfo(
     return seg.toLowerCase();
   });
   const basePattern = patternSegments.length > 0 ? `/${patternSegments.join('/')}` : (parsed.route || '');
-  const queryKeys = [...new Set([...parsed.params.keys()])].sort();
+  const queryKeys = [...new Set(parsed.params.keys())].sort();
   const pattern = includeQueryKeys && queryKeys.length > 0 && basePattern
     ? `${basePattern}?${queryKeys.join('&')}`
     : basePattern;

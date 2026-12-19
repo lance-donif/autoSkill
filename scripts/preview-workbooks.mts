@@ -426,7 +426,7 @@ function snapshot(
     run_ids: runIds,
     cases: items,
     results,
-    sources: { ...scope, ...(sources || {}) },
+    sources: { ...scope, ...sources },
     notes: notes || [],
     metadata: metadata || {},
   };

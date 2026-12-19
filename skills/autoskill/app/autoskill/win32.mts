@@ -6,13 +6,15 @@ export const isWindows = process.platform === 'win32';
 export const POINTER_SIZE = koffi.sizeof('void *');
 export const INVALID_HANDLE_VALUE = (1n << BigInt(POINTER_SIZE * 8)) - 1n;
 
-const Overlapped = isWindows ? koffi.struct('Overlapped', {
-  Internal: 'uintptr_t',
-  InternalHigh: 'uintptr_t',
-  Offset: 'uint32_t',
-  OffsetHigh: 'uint32_t',
-  hEvent: 'void *',
-}) : null;
+if (isWindows) {
+  koffi.struct('Overlapped', {
+    Internal: 'uintptr_t',
+    InternalHigh: 'uintptr_t',
+    Offset: 'uint32_t',
+    OffsetHigh: 'uint32_t',
+    hEvent: 'void *',
+  });
+}
 
 export const FileBasicInfo = isWindows ? koffi.struct('FileBasicInfo', {
   creation: 'int64_t',
@@ -43,10 +45,12 @@ export const ExtendedLimits = isWindows && BasicLimits ? koffi.struct('ExtendedL
   peak_job: 'uintptr_t',
 }) : null;
 
-const FileTime = isWindows ? koffi.struct('FileTime', {
-  dwLowDateTime: 'uint32_t',
-  dwHighDateTime: 'uint32_t',
-}) : null;
+if (isWindows) {
+  koffi.struct('FileTime', {
+    dwLowDateTime: 'uint32_t',
+    dwHighDateTime: 'uint32_t',
+  });
+}
 
 const kernelDll = isWindows ? koffi.load('kernel32.dll') : null;
 const advapiDll = isWindows ? koffi.load('advapi32.dll') : null;

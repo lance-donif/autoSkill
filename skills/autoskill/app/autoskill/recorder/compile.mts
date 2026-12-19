@@ -244,7 +244,7 @@ export class Compiler {
     this.cookieLogins = new Set();
     this.notes = [];
     this.uncompiled = [];
-    this.stateVariables = { ...(this.auth.state_variables ?? {}) };
+    this.stateVariables = { ...this.auth.state_variables };
     const wanted = new Set<string>([...secrets.names(), ...(rec.secrets ?? [])]);
     const unresolvedSet = candidatePublication.unresolvedCredentials();
     this.configuredCredentials = new Set([...wanted].filter((n) => !unresolvedSet.has(n)));

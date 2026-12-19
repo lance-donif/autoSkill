@@ -213,7 +213,7 @@ function resolvePath(
   const declared = document(caseObj).business_path;
   if (Array.isArray(declared) && declared.length) {
     validateModulePathSegments(declared, caseId);
-    return [[...declared.map(String)], []];
+    return [declared.map(String), []];
   }
   const rootName = String(project?.name || '业务系统').trim();
   if (!rootName || rootName === '未分组') {

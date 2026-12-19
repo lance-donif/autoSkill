@@ -883,7 +883,7 @@ export function registerDeletionRoutes(app: RouteApp): void {
             content_hash: executionInputs.contentHash(saved),
             automation: stageAutomation,
             route,
-            prerequisites: (asRecord(saved.extensions?.automation) ? (saved.extensions?.automation as Record<string, unknown>).setup_cases : undefined) as unknown[] ?? [],
+            prerequisites: (saved.extensions && asRecord(saved.extensions.automation) ? (saved.extensions.automation as Record<string, unknown>).setup_cases : undefined) as unknown[] ?? [],
             ...(viaFrame ? { via_frame: true, frame_key: frameKey } : {}),
           };
           browserDraft.setPath(draftSession, pathObj as unknown as Parameters<typeof browserDraft.setPath>[1]);

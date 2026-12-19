@@ -448,7 +448,7 @@ function envelope(
   const fullIdentity: HostIdentity = {
     host: 'dsh',
     host_session_id: '',
-    ...(identity ?? {}),
+    ...identity,
   };
   return {
     version: 1,

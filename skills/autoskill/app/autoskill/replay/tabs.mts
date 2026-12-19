@@ -128,7 +128,7 @@ export class Tabs<T = unknown> {
       const knownValues = new Set(Object.values(this.known));
       const unknown = live.filter((h) => !knownValues.has(h));
 
-      for (const item of [...pending]) {
+      for (const item of Array.from(pending)) {
         const matches: T[] = [];
         for (const h of unknown) {
           if (!item.url) continue;

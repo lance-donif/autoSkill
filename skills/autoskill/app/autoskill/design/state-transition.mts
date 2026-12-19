@@ -341,7 +341,7 @@ export function simulateXStatePath(compiled: CompiledXStateMachine | null, event
     };
   }
   let current = compiled.initial_state;
-  let ctx: Record<string, unknown> = { ...(compiled.config.context || {}) };
+  let ctx: Record<string, unknown> = { ...compiled.config.context };
   const history: SimulationHistoryStep[] = [];
   let acceptedAll = true;
   for (const ev of eventList) {

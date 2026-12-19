@@ -16,7 +16,9 @@
     const token = localStorage.getItem(TOKEN_KEY);
     if (token) headers.Authorization = 'Bearer ' + token;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
-    const response = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    const init = { method, headers };
+    if (body !== undefined) init.body = JSON.stringify(body);
+    const response = await fetch(path, init);
     const data = await response.json().catch(() => ({}));
     if (response.status === 401 && path !== '/api/login') {
       localStorage.removeItem(TOKEN_KEY);

@@ -63,7 +63,7 @@ export function makeUiCase(opts: MakeUiCaseOptions = {}) {
   const resolvedExpected = toArray(expected, DEFAULT_EXPECTED);
 
   const automation = {
-    ...(rawAutomation ?? {}),
+    ...rawAutomation,
     ...(resolvedStartUrl !== undefined ? { start_url: resolvedStartUrl } : {}),
     ...(resolvedTimeout !== undefined ? { timeout_seconds: resolvedTimeout } : {}),
     actions: rawAutomation?.actions ?? actions,

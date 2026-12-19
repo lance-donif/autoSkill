@@ -930,7 +930,7 @@ export function nextCompactionConfig(
   current: UnknownRecord | null | undefined,
   choice: CompactionChoice | null | undefined,
 ): UnknownRecord {
-  const next: UnknownRecord = { ...(current ?? {}) };
+  const next: UnknownRecord = { ...current };
   const tier = choice?.enabled === true && isTierKey(choice.tier) ? COMPACTION_TIERS[choice.tier] : null;
   if (tier) return Object.assign(next, tier);
   if (writtenByTier(next)) {

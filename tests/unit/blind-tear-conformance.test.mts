@@ -5,7 +5,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import * as mockOnly from '../../scripts/review_rules/mock-only.mts';
-import type { IncomingMessage, ServerResponse, Server } from 'node:http';
+import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { REPO_ROOT } from '../support/tear-runner.mts';
 

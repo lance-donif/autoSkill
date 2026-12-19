@@ -102,7 +102,7 @@
       anchor = matches[0];
       if (!locator.value.startsWith('.')) throw new Error('带元素锚点的 XPath 必须以 . 开始');
       const expression = locator.value.replace(/'[^']*'|"[^"]*"/g, "''");
-      if (/(^|[^.])\.\.([^.]|$)|(?:parent|ancestor(?:-or-self)?|following(?:-sibling)?|preceding(?:-sibling)?)\s*::|[|(=\[,]\s*\//.test(expression)) {
+      if (/(^|[^.])\.\.([^.]|$)|(?:parent|ancestor(?:-or-self)?|following(?:-sibling)?|preceding(?:-sibling)?)\s*::|[|(=[,]\s*\//.test(expression)) {
         throw new Error('带元素锚点的 XPath 不能使用越界路径或祖先轴');
       }
     } else if (root.nodeType === 11) {

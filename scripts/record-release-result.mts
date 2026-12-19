@@ -101,7 +101,7 @@ export function main(argv: string[] = process.argv.slice(2)): void {
     if (data.packages) {
       lines = lines.filter((line) => !line.startsWith('| Linux x64 离线包 |') && !line.startsWith('| Linux ARM64 / UOS 离线包 |'));
       const pos = lines.findIndex((line) => line.startsWith('| Windows x64 完整离线包 |')) + 1;
-      for (const pkg of [...data.packages.slice(1)].reverse()) {
+      for (const pkg of data.packages.slice(1).reverse()) {
         const label = pkg.target === 'linux-arm64' ? 'Linux ARM64 / UOS 离线包' : 'Linux x64 离线包';
         const platformNote = pkg.target === 'linux-arm64' ? '。统信 UOS 真机待验收' : '';
         lines.splice(pos, 0, `| ${label} | \`${pkg.file}\`（Release ${tag}） | ${pkg.bytes.toLocaleString('en-US')} 字节。SHA-256 \`${pkg.sha256}\`。${checkText}${platformNote} |`);

@@ -296,7 +296,7 @@ test('私有 Jev 测试服务只选可用站内入口，录制步骤能在无模
     assert.equal(result.status, 'done', JSON.stringify(result));
     const firstReq = requests[0];
     assert.ok(firstReq);
-    assert.deepEqual(Object.keys(firstReq).filter(key => /^a/.test(key)), ['a0']);
+    assert.deepEqual(Object.keys(firstReq).filter(key => key.startsWith('a')), ['a0']);
     assert.equal(steps.length, 1);
     await page.goto(toBrowserLoopbackUrl(base));
     const driver = (await PlaywrightDriver.attached(page, { timeout_seconds: 3 })) as unknown as UiDriver;

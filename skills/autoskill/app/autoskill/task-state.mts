@@ -534,7 +534,7 @@ export function report(
           saveReportCheck(cacheId, signature, validated);
         }
       }
-      return { ...(cur?.reports.get(cacheKey) ?? {}) };
+      return { ...cur?.reports.get(cacheKey) };
     } catch {
       return { report_id: reportId, status: 'failed', retryable: true, error: '报告文件或收据无法核验' };
     }

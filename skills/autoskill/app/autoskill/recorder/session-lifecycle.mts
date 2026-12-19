@@ -934,7 +934,7 @@ export async function stop(
   unlinkIfPresent(recFile());
   summary.project = rec.project_id;
   const existingCap = isRecord(summary.network_capture) ? summary.network_capture : {};
-  summary.network_capture = { ...(captures ?? {}), ...existingCap };
+  summary.network_capture = { ...captures, ...existingCap };
   if (deferVerification) {
     summary.deferred_verify = true;
     summary.run_ids = [];

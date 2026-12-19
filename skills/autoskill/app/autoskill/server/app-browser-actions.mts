@@ -1,6 +1,5 @@
 import { existsSync } from 'node:fs';
-import { join, resolve } from 'node:path';
-import * as bridge from '../bridge.mts';
+import { resolve } from 'node:path';
 import * as browserConfig from '../browser-config.mts';
 import * as browserDraft from '../browser-draft.mts';
 import * as caseSubmission from '../case-submission.mts';
@@ -16,7 +15,6 @@ import { AttachedPage } from '../recorder/context.mts';
 import * as screenshots from '../recorder/screenshots.mts';
 import { createRecordingBuiltins, DOM_JS, evaluateAssertion, plainSecretRef, RecordError, resolveTarget, secretValue, sessionName as sessionNameFallback } from '../recorder/session.mts';
 import * as ir from '../replay/ir.mts';
-import * as secrets from '../secrets.mts';
 import { HttpException, JSONResponse, Response, extractRequestIdentity } from './http.mts';
 import * as jev from '../jev.mts';
 import { navigationCommands } from '../recorder/navigation.mts';
@@ -204,14 +202,10 @@ export async function collectRawObserved(browserSession: string, projectId: stri
     }
     if (isRecord(result.refs)) {
       const taggedRefs = observedTestIds.tagGlobalNavRefs(result.refs, globalNavNames);
-      observedTestIds.recordObservedControls(projectId, pageUrl, taggedRefs, {
-        ...(obsSession ? { session: obsSession } : {}) as unknown as { session?: null },
-      });
+      observedTestIds.recordObservedControls(projectId, pageUrl, taggedRefs, (obsSession ? { session: obsSession } : {}) as unknown as { session?: null });
     }
     if (testids.length) {
-      observedTestIds.recordObservedTestIds(projectId, pageUrl, testids, {
-        ...(obsSession ? { session: obsSession } : {}) as unknown as { session?: null },
-      });
+      observedTestIds.recordObservedTestIds(projectId, pageUrl, testids, (obsSession ? { session: obsSession } : {}) as unknown as { session?: null });
     }
   } catch {
     // Passive DOM control/testid collection must never fail browser raw commands.
@@ -1366,7 +1360,7 @@ export async function executeBrowserRaw(body: unknown, request: ActionHttpReques
         if (hasDraftPath || hasDraftEntry || matchedPrefix) {
           browserDraft.recordDraftMetadata(browserSession, {
             ...draftMeta,
-            ...(openBinding ?? {}),
+            ...openBinding,
             startUrl: args[1] ?? '',
             lastUrl: liveUrl,
           } as Parameters<typeof browserDraft.recordDraftMetadata>[1]);
@@ -1457,7 +1451,7 @@ export async function executeBrowserRaw(body: unknown, request: ActionHttpReques
             currentUrl: pageViews.get(viewKey)?.url || draft.last_url || draft.start_url || '',
           });
           if (
-            Boolean(isRecord(check) && (check.ok === false || check.stale === true || check.valid === false))
+            isRecord(check) && (check.ok === false || check.stale === true || check.valid === false)
           ) {
             const msg = String(
               (isRecord(check) && (check.message || check.error))
@@ -1845,7 +1839,7 @@ export async function executeBrowserRaw(body: unknown, request: ActionHttpReques
         tokenValues: (prepared?.tokenValues ?? null) as unknown as null,
         secretsList: (prepared?.secretsList ?? null) as unknown as null,
         ...draftMeta,
-        ...(openBinding ?? {}),
+        ...openBinding,
       } as unknown as Parameters<typeof browserDraft.recordRawStep>[2]);
       let postUrl = isRecord(result) && typeof result.url === 'string' && /^https?:\/\//i.test(result.url) ? result.url : '';
       // On the DSH path the page view read below supplies the URL: `get url` waits 30 s when the action raised a native dialog.

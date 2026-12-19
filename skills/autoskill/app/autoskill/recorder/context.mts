@@ -257,7 +257,7 @@ function ensureCdpExitHook(): void {
   if (_cdpExitHookInstalled) return;
   _cdpExitHookInstalled = true;
   const cleanup = (): void => {
-    for (const [endpoint, entry] of [..._cdpBrowserCache.entries()]) {
+    for (const [endpoint, entry] of Array.from(_cdpBrowserCache.entries())) {
       evictCdpEntry(endpoint, entry, { closeBrowser: true });
     }
   };

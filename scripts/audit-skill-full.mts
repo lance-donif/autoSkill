@@ -1,7 +1,7 @@
 // Ultra-fast whole-skill audit: static, orthogonal settings, CLI linkage, viewport, DB perf, skill checks, and unit tests.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { withTempDir, writeJson } from './lib/fs-utils.mts';

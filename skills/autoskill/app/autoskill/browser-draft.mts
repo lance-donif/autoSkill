@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { withNamedLock } from './locking.mts';
 import { existsSync, mkdirSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { isRecord, readJsonStrict, shortSha256 } from './files.mts';
+import { readJsonStrict, shortSha256 } from './files.mts';
 import { routeKey } from './observed-testids.mts';
 import { workspace } from './paths.mts';
 import * as candidatePublication from './candidate-publication.mts';

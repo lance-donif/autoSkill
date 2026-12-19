@@ -364,7 +364,7 @@ export function mergeDeltaRefs(
     rec.refs = incoming;
     return rec.refs;
   }
-  const merged: Record<string, RefEntry> = { ...(rec.refs ?? {}) };
+  const merged: Record<string, RefEntry> = { ...rec.refs };
   const removed = Array.isArray(data?.removedRefs)
     ? data.removedRefs
     : (Array.isArray(data?.removed_refs) ? data.removed_refs : []);
@@ -462,7 +462,7 @@ export function snapshot(
       rec,
       async (attached) => {
         const [tree, refs, meta] = await attached.snapshot(parsed);
-        const snapPayload: BrowserReply = { refs: refs as Record<string, RefEntry>, snapshot: tree, ...(meta ?? {}) };
+        const snapPayload: BrowserReply = { refs: refs as Record<string, RefEntry>, snapshot: tree, ...meta };
         mergeDeltaRefs(rec, snapPayload, parsed);
         browserDraft.syncExposedRefs(rec, snapPayload, parsed as unknown as Record<string, unknown>, { silent, url: activeTabUrl(rec) || '' });
         setLastSnapshotMeta(rec, extractSnapshotSliceMeta(meta as SnapshotMeta | null | undefined));

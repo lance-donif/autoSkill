@@ -970,7 +970,7 @@ function attachContextFields(
   }
   if (Object.keys(overrideSummaries).length) {
     manifest.override_accounts = overrideSummaries;
-    manifest._account_credentials = { ...(manifest._account_credentials ?? {}), ...overrideCreds };
+    manifest._account_credentials = { ...manifest._account_credentials, ...overrideCreds };
   }
   if (Object.keys(overrideSessions).length) {
     manifest.override_sessions = overrideSessions;

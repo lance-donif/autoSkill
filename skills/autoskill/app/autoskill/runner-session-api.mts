@@ -195,7 +195,7 @@ export async function runOverrideApiCase(
     client = newApiClient(host.config, savedBucket.ui);
     host._overrideClients.set(oid, client);
   }
-  const caseVars: JsonRecord = { ...host.variables, ...host._accountRuntimeVars(oid), ...(savedBucket.variables ?? {}) };
+  const caseVars: JsonRecord = { ...host.variables, ...host._accountRuntimeVars(oid), ...savedBucket.variables };
   host._applyExplicitInputs(caseVars);
   if (!host.apiOnly) applyStateVariables(host, savedBucket, caseVars);
   const login = host.cases[host.auth.api_case ?? ''];

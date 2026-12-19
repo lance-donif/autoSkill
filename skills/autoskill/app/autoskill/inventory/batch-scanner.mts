@@ -1393,7 +1393,7 @@ export async function scanUrlsInBrowser(
     }
     const discoveryFn = buildDiscoveryScript();
     const concurrency = Math.min(Math.max(1, Number(opts.concurrency) || 6), 12, uniqueTargets.length);
-    const results = new Array<ScanResult>(uniqueTargets.length);
+    const results: ScanResult[] = Array.from({ length: uniqueTargets.length });
     let cursor = 0;
 
     const runWorker = async (): Promise<void> => {

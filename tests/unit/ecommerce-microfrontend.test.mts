@@ -254,7 +254,7 @@ function createMockElement(tagName: string, opts: MockElementOptions = {}): Mock
     cursor: 'default',
     position: 'static',
     fontFamily: '',
-    ...(opts.style ?? {}),
+    ...opts.style,
   };
 
   const el: MockElement = {

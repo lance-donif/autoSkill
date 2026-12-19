@@ -564,7 +564,7 @@ function normalizeExpectedProse(value: unknown): string {
 function isEmptyProseValue(value: unknown): boolean {
   if (value === null || value === undefined) return true;
   if (typeof value === 'string') return !value.trim();
-  if (Array.isArray(value)) return value.length === 0 || value.every((item) => typeof item === 'string' && !item.trim());
+  if (Array.isArray(value)) return value.every((item) => typeof item === 'string' && !item.trim());
   return false;
 }
 

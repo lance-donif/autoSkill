@@ -202,7 +202,7 @@ function interruptedDesign(reportId: string, root: string = workspace()): Report
       }
     } catch { /* ignore */ }
   }
-  for (const folder of [...new Set(folders)]) {
+  for (const folder of new Set(folders)) {
     const binding = join(folder, 'execution-tasks', taskId, 'bindings.json');
     if (!isFile(binding)) continue;
     try {
@@ -658,7 +658,7 @@ function renderReport(
     }
   });
   const partial: ReportReceipt = {
-    ...(existing || {}),
+    ...existing,
     ...base,
     status: 'generating',
     generation,

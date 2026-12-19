@@ -79,10 +79,13 @@ export async function readPlanProgressSafe(
 ): Promise<unknown> {
   try {
     const plan = (planMod ?? await import('./plan.mts')) as unknown as PlanLike;
-    if (sync && folder && typeof plan.sync === 'function') {
-      try { withWorkspace(root, () => plan.sync?.({ quiet: true, folder })); } catch { /* Best-effort sync before reading progress. */ }
+    const activeFolder = folder ?? (typeof plan.resolveProjectPlanFolder === 'function'
+      ? plan.resolveProjectPlanFolder(projectId, { root })
+      : null);
+    if (sync && activeFolder && typeof plan.sync === 'function') {
+      try { withWorkspace(root, () => plan.sync?.({ quiet: true, folder: activeFolder, root })); } catch { /* Best-effort sync before reading progress. */ }
     }
-    return typeof plan.projectProgress === 'function' ? plan.projectProgress(projectId, { folder, root }) : null;
+    return typeof plan.projectProgress === 'function' ? plan.projectProgress(projectId, { folder: activeFolder, root }) : null;
   } catch {
     return null;
   }
@@ -548,7 +551,7 @@ export async function buildCandidateCase(
       } catch { /* non-fatal */ }
     }
   }
-  const auth: CaseAuth = { ...(projects.auth(projectId, root) as CaseAuth), ...(batchAuth || {}) };
+  const auth: CaseAuth = { ...(projects.auth(projectId, root) as CaseAuth), ...batchAuth };
   let current: CaseRecord | null = null;
   let caseId: string;
   let autoReuseLogin = false;

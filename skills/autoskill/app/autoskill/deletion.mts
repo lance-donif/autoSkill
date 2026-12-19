@@ -92,7 +92,7 @@ export function deleteCases(
         const deps = item.extensions?.depends_on;
         if (Array.isArray(deps) && deps.some((d) => ids.has(d))) {
           const copy = structuredClone(item);
-          copy.extensions = { ...(copy.extensions ?? {}), depends_on: deps.filter((d) => !ids.has(d)) };
+          copy.extensions = { ...copy.extensions, depends_on: deps.filter((d) => !ids.has(d)) };
           changed.push(copy);
         }
       }

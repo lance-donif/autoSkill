@@ -323,7 +323,7 @@ async function captureSessionStorage(context: BrowserContext, activePage: Page |
         && Object.keys(captured.items).length
       ) {
         map[captured.origin] = {
-          ...(map[captured.origin] || {}),
+          ...map[captured.origin],
           ...Object.fromEntries(Object.entries(captured.items).map(([k, v]) => [String(k), String(v)])),
         };
       }
@@ -579,7 +579,7 @@ export async function perform(
         dialog_opened: afterModals > beforeModals,
         modal_detected: afterModals > 0,
         ...(occludedBy ? { occluded_by: occludedBy } : {}),
-        ...(diagDelta || {}),
+        ...diagDelta,
       },
     };
   }

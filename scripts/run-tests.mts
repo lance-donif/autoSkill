@@ -242,7 +242,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     const overBudget = unitBudgetMs > 0 && ms > unitBudgetMs;
     if (overBudget) {
       failed = true;
-      const slowest = [...results.flat()]
+      const slowest = results.flat()
         .sort((a, b) => (b.duration_ms ?? 0) - (a.duration_ms ?? 0))
         .slice(0, 5)
         .map((r) => `${r.file}=${r.duration_ms}ms`)

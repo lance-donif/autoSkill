@@ -130,6 +130,7 @@ export interface PlanLike {
   show?: (opts: JsonRecord) => PlanSheet | null;
   useFolder?: <T>(folder: string, fn: () => T) => T;
   sync?: (opts: JsonRecord) => unknown;
+  resolveProjectPlanFolder?: (projectId: string, opts: JsonRecord) => string | null;
   projectProgress?: (projectId: string, opts: JsonRecord) => unknown;
   bindExecutionBatch?: (
     items: Array<{ planCase: string; candidateCase: CaseRecord }>,

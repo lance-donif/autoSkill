@@ -50,7 +50,7 @@ async function prepare(records, project, fixtures) {
     const originalHash = equal(original, seed) && row.source.definition_hash || await contentHash(original);
     row.originalHash = originalHash;
     const explicit = original.extensions?.test_case_document;
-    row.document = explicit || { ...(row.source.document || {}) };
+    row.document = explicit || { ...row.source.document };
     if (!explicit && seed) {
       for (const [key, raw] of [['description','title'], ['preconditions','preconditions'], ['steps','steps'], ['expected','expected']]) {
         if (!equal(seed[raw], original[raw])) delete row.document[key];
