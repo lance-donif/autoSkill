@@ -17,6 +17,11 @@ import {
   type FeatureObligation,
 } from '../../skills/autoskill/app/autoskill/coverage/obligations.mts';
 import {
+  classifyCasePriority,
+  classifyScenarioBranches,
+  isStyleOnlyCase,
+} from '../../skills/autoskill/app/autoskill/design/branch-quota.mts';
+import {
   buildScenarioSignature,
   deduplicateScenarios,
 } from '../../skills/autoskill/app/autoskill/design/deduplicate.mts';
@@ -31,8 +36,12 @@ import {
 } from '../../skills/autoskill/app/autoskill/inventory/deduplicate.mts';
 import {
   EffectiveTestGateError,
+  STYLE_ONLY_ASSERTION,
+  UNSCOPED_BODY_CONTAINS,
   checkCountOnlyAssertion,
   checkReloadOnlyProbe,
+  checkStyleOnlyAssertion,
+  checkUnscopedBodyContains,
   checkWeakPostconditionAfterClick,
   evaluateEffectiveUiCase,
 } from '../../skills/autoskill/app/autoskill/testing/effective-test-gate.mts';
@@ -762,3 +771,165 @@ describe('overhaul-quality-gates: control attribution, error contract & cancel-p
     }
   });
 });
+
+describe('overhaul-quality-gates: relay round 7 regression lock-in', () => {
+  it('954f134 P1-01: does not misclassify "核对第一项取消" with checked=false as negative', () => {
+    const signals = classifyCaseSignals({
+      id: 'TC-UI-P101',
+      title: '核对第一项取消',
+      expected: '核对第一项取消后状态为未选中',
+      steps: [
+        { action: 'click', target: 'css=input[type="checkbox"]:first-of-type' },
+        { action: 'assert', kind: 'checked', target: 'css=input[type="checkbox"]:first-of-type', value: false },
+      ],
+    });
+    assert.equal(signals.isNegative, false);
+    assert.equal(signals.isHighValueNegativeOrEdge, false);
+    assert.equal(signals.hasNegativeAssertion, false);
+  });
+
+  it('does not misclassify "检查表单底部存在关闭文案且无异常" as negative', () => {
+    const signals = classifyCaseSignals({
+      id: 'TC-UI-CLOSE-TEXT',
+      title: '检查表单底部存在关闭文案且无异常',
+      expected: '页面正常展示关闭提示文案且无异常',
+      steps: [
+        { action: 'assert', kind: 'contains', target: 'css=form footer', value: '关闭' },
+      ],
+    });
+    assert.equal(signals.isNegative, false);
+  });
+
+  it('detects STYLE_ONLY_ASSERTION and UNSCOPED_BODY_CONTAINS on AJAX mutation', () => {
+    const styleOnlyErr = checkStyleOnlyAssertion(
+      'TC-UI-STYLE',
+      [{ action: 'click', target: 'css=#save-btn' }],
+      [
+        {
+          assertion: 'style',
+          target: 'css=#status-badge',
+          attribute: 'color',
+          value: 'green',
+        },
+      ],
+    );
+    assert.ok(styleOnlyErr instanceof EffectiveTestGateError);
+    assert.equal(styleOnlyErr.code, STYLE_ONLY_ASSERTION);
+
+    const bodyWarn = checkUnscopedBodyContains(
+      'TC-UI-AJAX',
+      [{ action: 'click', target: 'css=#load-more' }],
+      [{ assertion: 'contains', target: 'css=body', expected: 'Loaded' }],
+    );
+    assert.ok(bodyWarn !== null);
+    assert.equal(bodyWarn.code, UNSCOPED_BODY_CONTAINS);
+
+    const verdict = evaluateEffectiveUiCase(
+      'proj-r7',
+      {
+        id: 'TC-UI-004',
+        kind: 'ui',
+        title: 'AJAX 加载列表并断言页面正文文本',
+        scenario: 'AJAX 动态更新验证',
+        expected: '列表区域成功刷新并展示 Updated 记录',
+        extensions: {
+          automation: {
+            start_url: 'https://example.com/list',
+            actions: [
+              { action: 'click', target: 'css=#refresh-list' },
+            ],
+            assertions: [
+              { assertion: 'contains', target: 'css=body', expected: 'Updated' },
+            ],
+          },
+        },
+      },
+      { pageProfile: null },
+    );
+    assert.equal(verdict.ok, true);
+    assert.ok(
+      verdict.warnings?.some((w) => w.code === UNSCOPED_BODY_CONTAINS),
+      `expected ${UNSCOPED_BODY_CONTAINS} warning on css=body contains after click`,
+    );
+  });
+
+  it('enforces classifyCasePriority ordering, isStyleOnlyCase, and branch-quota cancel/negation filtering', () => {
+    const mutation = classifyCasePriority({
+      id: 'TC-MUT',
+      title: '提交创建表单后列表中出现新记录',
+      steps: [
+        { action: 'fill', target: 'css=#name', value: 'Alpha' },
+        { action: 'click', target: 'css=button[type="submit"]' },
+        { action: 'assert', kind: 'contains', target: 'css=#result-list', value: 'Alpha' },
+      ],
+    });
+    const negativeBoundary = classifyCasePriority({
+      id: 'TC-NEG',
+      title: '空值拦截并显示必填错误提示',
+      expected: '表单阻止继续并提示不能为空',
+      assertions: [{ kind: 'contains', target: 'css=.error-msg', value: '不能为空' }],
+    });
+    const readOnly = classifyCasePriority({
+      id: 'TC-READ',
+      title: '核对页面标题文本',
+      assertions: [{ kind: 'text', target: 'css=h1', value: 'Dashboard' }],
+    });
+    const styleOnly = classifyCasePriority({
+      id: 'TC-STY',
+      title: '检查按钮颜色样式',
+      assertions: [
+        {
+          kind: 'style',
+          target: 'css=.btn-primary',
+          attribute: 'color',
+          value: 'rgb(0, 0, 255)',
+        },
+      ],
+    });
+
+    assert.equal(mutation.tier, 'functional_mutation');
+    assert.equal(negativeBoundary.tier, 'functional_negative_boundary');
+    assert.equal(readOnly.tier, 'functional_read');
+    assert.equal(styleOnly.tier, 'style_only');
+
+    assert.ok(mutation.score > negativeBoundary.score);
+    assert.ok(negativeBoundary.score > readOnly.score);
+    assert.ok(readOnly.score > styleOnly.score);
+
+    assert.equal(isStyleOnlyCase({
+      id: 'TC-STY',
+      title: '检查按钮颜色样式',
+      assertions: [
+        {
+          kind: 'style',
+          target: 'css=.btn-primary',
+          attribute: 'color',
+          value: 'rgb(0, 0, 255)',
+        },
+      ],
+    }), true);
+    assert.equal(isStyleOnlyCase({
+      id: 'TC-MUT',
+      title: '提交创建表单',
+      steps: [
+        { action: 'click', target: 'css=button[type="submit"]' },
+        { action: 'assert', kind: 'contains', target: 'css=#result-list', value: 'Alpha' },
+      ],
+    }), false);
+
+    const radioToggle = classifyScenarioBranches({
+      title: '切换单选框取消选中状态',
+      expected: '核对第一项取消后第二项选中',
+      steps: [{ action: 'click', target: 'css=input[type="radio"]:nth-of-type(2)' }],
+    });
+    assert.equal(radioToggle.isNegative, false);
+
+    const negatedNoError = classifyScenarioBranches({
+      title: '检查表单底部存在关闭文案且无异常',
+      expected: '页面正常展示关闭文案且无异常',
+      steps: [{ action: 'assert', kind: 'contains', target: 'css=form footer', value: '关闭' }],
+    });
+    assert.equal(negatedNoError.isNegative, false);
+  });
+});
+

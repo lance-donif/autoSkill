@@ -61,7 +61,7 @@ const NEGATIVE_ASSERTION_SET = new Set([
 ]);
 
 const NEGATIVE_PROSE_RE =
-  /(?:非法|无效|错误|拦截|拒绝|失败|异常|越界|格式不对|必填|为空|空值|负例|负向|invalid|reject|error|fail|empty|missing)/i;
+  /(?:非法|无效|(?<!无|未)错误|(?<!无|未)报错|(?<!无|未)故障|拦截|拒绝|失败|(?<!无|未)异常|越界|格式不对|必填|为空|空值|负例|负向|invalid|reject|error|fail|empty|missing)/i;
 const BOUNDARY_PROSE_RE =
   /(?:边界|禁用|只读|不可编辑|不可点|隐藏|不可见|显隐|多选|组合|极值|跨\s*iframe|嵌套|合并单元格|disabled|readonly|hidden|boundary|edge|multiple|iframe|colspan|fieldset)/i;
 const DIALOG_CANCEL_PROSE_RE =
@@ -220,9 +220,7 @@ function extractAutomationStats(caseObj: Record<string, unknown>): AutomationSta
     if (NEGATIVE_ASSERTION_SET.has(kind)) {
       hasNegativeAssertion = true;
     } else if (kind === 'checked') {
-      const exp = normLower(asrt.expected ?? asrt.value);
-      if (exp === 'false' || exp === 'unchecked') hasNegativeAssertion = true;
-      else hasPositiveAssertion = true;
+      hasPositiveAssertion = true;
     } else if (POSITIVE_ASSERTION_SET.has(kind)) {
       hasPositiveAssertion = true;
     }
@@ -255,7 +253,7 @@ export function classifyCaseSignals(caseObj: unknown): CaseSignals {
   const isNegative =
     NEGATIVE_PROSE_RE.test(blob)
     || hasDialogDismiss
-    || (stats.hasNegativeAssertion && /(?:拦截|拒绝|未跳转|停留|不提交|取消|禁用|disabled)/i.test(blob));
+    || (stats.hasNegativeAssertion && /(?:拦截|拒绝|未跳转|停留|不提交|禁用|disabled)/i.test(blob));
   const isBoundaryOrDisabled =
     BOUNDARY_PROSE_RE.test(blob)
     || autoAssertions.some(

@@ -12,7 +12,7 @@
 
 ## 最小示例
 
-全站先盘点冻结（有控件禁只交 `reload+text`）：
+全站先盘点冻结（有控件禁只交 `reload+text`；功能流/状态/校验/负向优先于纯样式，禁宽泛 `css=body` `contains`，用容器+count/delta）：
 
 ```sh
 autoskill --session qa1 plan write shop --file - <<'EOF'

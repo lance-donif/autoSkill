@@ -292,6 +292,129 @@ export function detectSpecialControls(page: unknown, pageControls: Record<string
   };
 }
 
+const NEGATED_PROSE_RE =
+  /(?:(?:无|没有|未出现|未发生|不含|不包含|非|不触发|未触发)\s*(?:异常|错误|报错|失败|非法|无效|越界|拦截|拒绝|禁用|只读|空值|空输入|空弹窗)|(?:no|without|zero|free\s+of)\s+(?:errors?|exceptions?|failures?|warnings?|invalid(?:\s+input)?|rejection|disabled))/gi;
+const DIALOG_CONTEXT_RE = /(?:弹窗|确认框|对话框|alert|confirm|prompt|dialog|modal)/i;
+const RADIO_TOGGLE_PROSE_RE =
+  /(?:单选|radio|互斥|mutual(?:ly)?\s*exclusiv|切换[到至]?(?:第[一二三四五12345]项|选项)|切回)/i;
+const MUTATION_ACTION_RE =
+  /^(?:click|dblclick|fill|type|input|select|check|uncheck|upload|set_files|press|submit|drag|drop|hover_click)$/i;
+const MUTATION_VERB_RE =
+  /(?:提交|保存|新增|添加|创建|删除|移除|编辑|修改|更新|上传|下单|支付|登录|注册|切换|勾选|清空|重置|submit|save|create|add|delete|remove|edit|update|upload|login|register|toggle|check|uncheck|clear|reset)/i;
+const STYLE_ONLY_ASSERT_KIND_RE =
+  /^(?:css|style|computed_style|color|background|background_color|font|font_size|font_weight|margin|padding|border|shadow|opacity|layout|screenshot|visual|visible|hidden|exists)$/i;
+const STYLE_ONLY_PROSE_RE =
+  /(?:颜色|字体|字号|边距|间距|对齐|圆角|阴影|边框|透明度|宽高|像素|布局|样式|背景色|css|font|color|padding|margin|border|shadow|opacity|alignment|pixel|layout|visual)/i;
+const FUNCTIONAL_ASSERT_KIND_RE =
+  /^(?:text|contains|equals|not_equals|value|checked|enabled|disabled|url|url_contains|url_equals|count|min_count|delta|attribute|json_equals|status|state)$/i;
+
+export type CasePriorityTier =
+  | 'functional_mutation'
+  | 'functional_negative_boundary'
+  | 'functional_read'
+  | 'style_only';
+
+export interface CasePriorityClassification {
+  tier: CasePriorityTier;
+  score: number;
+  is_style_only: boolean;
+  is_functional: boolean;
+  reasons: string[];
+}
+
+function stripNegatedProse(text: string): string {
+  return text.replace(NEGATED_PROSE_RE, ' ');
+}
+
+function extractAutomationSteps(rec: Record<string, unknown>): {
+  actions: Record<string, unknown>[];
+  assertions: Record<string, unknown>[];
+} {
+  const ext = isRecord(rec.extensions) ? rec.extensions : {};
+  const auto = isRecord(ext.automation) ? ext.automation : {};
+  const rawActions = Array.isArray(auto.actions) ? auto.actions : (Array.isArray(rec.actions) ? rec.actions : []);
+  const rawAssertions = Array.isArray(auto.assertions) ? auto.assertions : (Array.isArray(rec.assertions) ? rec.assertions : []);
+  return {
+    actions: rawActions.filter(isRecord),
+    assertions: rawAssertions.filter(isRecord),
+  };
+}
+
+export function classifyCasePriority(item: unknown): CasePriorityClassification {
+  const rec = isRecord(item) ? item : {};
+  const { actions, assertions } = extractAutomationSteps(rec);
+  const titleText = cleanText(rec.title || rec.name);
+  const stepsText = Array.isArray(rec.steps) ? rec.steps.map(cleanText).join(' ') : cleanText(rec.steps);
+  const expectedText = Array.isArray(rec.expected) ? rec.expected.map(cleanText).join(' ') : cleanText(rec.expected);
+  const combined = `${titleText} ${stepsText} ${expectedText}`.trim();
+
+  const hasMutationAction = actions.some((a) => {
+    const op = cleanText(a.op || a.action || a.kind || a.type);
+    return MUTATION_ACTION_RE.test(op);
+  });
+  const hasMutationVerb = MUTATION_VERB_RE.test(combined);
+  const hasOnlyStyleAssertions = assertions.length > 0 && assertions.every((a) => {
+    const op = cleanText(a.kind || a.what || a.assertion || a.type || a.op);
+    return STYLE_ONLY_ASSERT_KIND_RE.test(op);
+  });
+  const hasFunctionalAssertion = assertions.some((a) => {
+    const op = cleanText(a.kind || a.what || a.assertion || a.type || a.op);
+    return FUNCTIONAL_ASSERT_KIND_RE.test(op);
+  });
+  const hasStyleOnlyProse = STYLE_ONLY_PROSE_RE.test(combined) && !hasMutationVerb;
+  const branchesInfo = classifyScenarioBranches(rec);
+
+  if (
+    !hasMutationAction
+    && !branchesInfo.isNegative
+    && (hasOnlyStyleAssertions || (assertions.length === 0 && hasStyleOnlyProse))
+  ) {
+    return {
+      tier: 'style_only',
+      score: 10,
+      is_style_only: true,
+      is_functional: false,
+      reasons: [hasOnlyStyleAssertions ? 'style_only_assertions' : 'style_only_prose'],
+    };
+  }
+
+  if ((hasMutationAction || hasMutationVerb) && (hasFunctionalAssertion || !hasOnlyStyleAssertions)) {
+    const reasons: string[] = [];
+    if (hasMutationAction) reasons.push('mutation_action');
+    if (hasMutationVerb) reasons.push('mutation_verb');
+    if (branchesInfo.isNegative) reasons.push('negative_or_boundary_branch');
+    return {
+      tier: 'functional_mutation',
+      score: 100,
+      is_style_only: false,
+      is_functional: true,
+      reasons,
+    };
+  }
+
+  if (branchesInfo.isNegative) {
+    return {
+      tier: 'functional_negative_boundary',
+      score: 80,
+      is_style_only: false,
+      is_functional: true,
+      reasons: [...branchesInfo.branches],
+    };
+  }
+
+  return {
+    tier: 'functional_read',
+    score: 50,
+    is_style_only: false,
+    is_functional: true,
+    reasons: [hasFunctionalAssertion ? 'functional_read_assertion' : 'default_functional_read'],
+  };
+}
+
+export function isStyleOnlyCase(item: unknown): boolean {
+  return classifyCasePriority(item).is_style_only;
+}
+
 export function classifyScenarioBranches(item: unknown): { isNegative: boolean; branches: Set<string> } {
   const rec = isRecord(item) ? item : {};
   const outcome = cleanText(rec.expect_outcome).toLowerCase();
@@ -299,7 +422,7 @@ export function classifyScenarioBranches(item: unknown): { isNegative: boolean; 
   const tags = Array.isArray(rec.tags) ? rec.tags.map(cleanText).join(' ') : '';
   const stepsText = Array.isArray(rec.steps) ? rec.steps.map(cleanText).join(' ') : cleanText(rec.steps);
   const expectedText = Array.isArray(rec.expected) ? rec.expected.map(cleanText).join(' ') : cleanText(rec.expected);
-  const blob = [
+  const rawBlob = [
     cleanText(rec.scenario_id || rec.id),
     cleanText(rec.case_id),
     cleanText(rec.partition_key),
@@ -309,6 +432,8 @@ export function classifyScenarioBranches(item: unknown): { isNegative: boolean; 
     stepsText,
     expectedText,
   ].join(' ');
+  const blob = stripNegatedProse(rawBlob);
+  const isRadioToggleWithoutDialog = RADIO_TOGGLE_PROSE_RE.test(rawBlob) && !DIALOG_CONTEXT_RE.test(rawBlob);
 
   const branches = new Set<string>();
   if (INVALID_INPUT_RE.test(blob) || outcome === 'reject') {
@@ -317,7 +442,7 @@ export function classifyScenarioBranches(item: unknown): { isNegative: boolean; 
   if (DISABLED_STATE_RE.test(blob)) {
     branches.add('disabled_state_guard');
   }
-  if (DIALOG_NEGATIVE_RE.test(blob)) {
+  if (!isRadioToggleWithoutDialog && DIALOG_NEGATIVE_RE.test(blob)) {
     branches.add('dialog_cancel_or_negative');
   }
   if (IFRAME_BRANCH_RE.test(blob)) {

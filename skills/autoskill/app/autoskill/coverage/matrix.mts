@@ -601,3 +601,78 @@ export function buildCoverageMatrix({
     unverified_requirements: computed.unverifiedRequirements,
   };
 }
+
+export interface CompactCoverageMatrixSummary {
+  total_rows: number;
+  in_scope_rows: number;
+  covered_pass_rows: number;
+  covered_fail_rows: number;
+  blocked_count: number;
+  unverified_count: number;
+  unknown_scope_count: number;
+  excluded_count: number;
+  unverified_boundaries_count: number;
+  unverified_equivalence_count: number;
+  unverified_requirements_count: number;
+  pass_rate: number | null;
+  metrics: {
+    feature_design_coverage: number | null;
+    scenario_design_coverage: number | null;
+    equivalence_coverage: number | null;
+    boundary_coverage: number | null;
+    execution_coverage: number | null;
+    assertion_coverage: number | null;
+    automated_replay_coverage: number | null;
+    replay_coverage: number | null;
+    replay_pass_rate: number | null;
+    requirement_coverage: number | null;
+    happy_path_coverage: number | null;
+    negative_path_coverage: number | null;
+    state_transition_coverage: number | null;
+    evidence_completeness_rate: number | null;
+  };
+}
+
+export function summarizeCoverageMatrixCompact(
+  result: ExtendedBuildCoverageMatrixResult,
+): CompactCoverageMatrixSummary {
+  let inScopeRows = 0;
+  let coveredPassRows = 0;
+  let coveredFailRows = 0;
+  for (const row of result.matrix) {
+    if (!row.out_of_scope) inScopeRows += 1;
+    if (row.status === 'covered_pass') coveredPassRows += 1;
+    else if (row.status === 'covered_fail') coveredFailRows += 1;
+  }
+  return {
+    total_rows: result.matrix.length,
+    in_scope_rows: inScopeRows,
+    covered_pass_rows: coveredPassRows,
+    covered_fail_rows: coveredFailRows,
+    blocked_count: result.blocked.count,
+    unverified_count: result.unverified.count,
+    unknown_scope_count: result.unknown_scope.count,
+    excluded_count: result.excluded.count,
+    unverified_boundaries_count: result.unverified_boundaries.length,
+    unverified_equivalence_count: result.unverified_equivalence.length,
+    unverified_requirements_count: result.unverified_requirements.length,
+    pass_rate: result.pass_rate.rate,
+    metrics: {
+      feature_design_coverage: result.metrics.feature_design_coverage,
+      scenario_design_coverage: result.metrics.scenario_design_coverage,
+      equivalence_coverage: result.metrics.equivalence_coverage,
+      boundary_coverage: result.metrics.boundary_coverage,
+      execution_coverage: result.metrics.execution_coverage,
+      assertion_coverage: result.metrics.assertion_coverage,
+      automated_replay_coverage: result.metrics.automated_replay_coverage,
+      replay_coverage: result.metrics.replay_coverage,
+      replay_pass_rate: result.metrics.replay_pass_rate,
+      requirement_coverage: result.metrics.requirement_coverage,
+      happy_path_coverage: result.metrics.happy_path_coverage,
+      negative_path_coverage: result.metrics.negative_path_coverage,
+      state_transition_coverage: result.metrics.state_transition_coverage,
+      evidence_completeness_rate: result.metrics.evidence_completeness_rate,
+    },
+  };
+}
+

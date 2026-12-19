@@ -212,4 +212,74 @@ theorem out_of_scope_rejects_short_reason (exactOrPrefixMatch : Bool) (reasonLen
   have hNotGe : ¬ (reasonLen ≥ 6) := Nat.not_le_of_lt hShort
   simp [isValidOutOfScope, hNotGe]
 
+/-! ## 8. Functional-First Case Priority Ordering -/
+
+inductive CasePriority where
+  | styleOnly
+  | functionalRead
+  | functionalNegativeBoundary
+  | functionalMutation
+  deriving DecidableEq, Repr
+
+def priorityRank : CasePriority → Nat
+  | .styleOnly => 0
+  | .functionalRead => 1
+  | .functionalNegativeBoundary => 2
+  | .functionalMutation => 3
+
+/-- Every functional priority strictly outranks styleOnly. -/
+theorem functional_outranks_style (p : CasePriority) (hFunc : p ≠ .styleOnly) :
+    priorityRank p > priorityRank .styleOnly := by
+  cases p <;> simp [priorityRank] at hFunc ⊢
+
+/-! ## 9. Mutation Postcondition Effective Gate -/
+
+inductive PostconditionKind where
+  | styleOnly
+  | persistedDataEffect
+  | visibleDomainEffect
+  deriving DecidableEq, Repr
+
+def effectiveMutationPass : PostconditionKind → Bool
+  | .styleOnly => false
+  | .persistedDataEffect => true
+  | .visibleDomainEffect => true
+
+/-- A mutation case whose postcondition is styleOnly cannot pass the functional effective gate. -/
+theorem style_only_blocks_mutation_pass :
+    effectiveMutationPass .styleOnly = false := by
+  rfl
+
+/-! ## 10. Negative Signal Classifier Soundness -/
+
+structure SignalInput where
+  hasNegatedProse : Bool
+  hasExplicitError : Bool
+  checked : Bool
+  hasRejectionContext : Bool
+  isPlainRadioToggle : Bool
+  deriving DecidableEq, Repr
+
+def isNegative (s : SignalInput) : Bool :=
+  s.hasExplicitError
+  || s.hasRejectionContext
+  || (!s.hasNegatedProse && !s.isPlainRadioToggle && !s.checked)
+
+/-- Negated happy-path prose without explicit error or rejection context cannot be classified as negative. -/
+theorem negated_prose_non_negative (s : SignalInput)
+    (hNegProse : s.hasNegatedProse = true)
+    (hNoErr : s.hasExplicitError = false)
+    (hNoRej : s.hasRejectionContext = false) :
+    isNegative s = false := by
+  simp [isNegative, hNegProse, hNoErr, hNoRej]
+
+/-- Plain radio mutual-exclusivity (checked = false) without rejection context or explicit error cannot be classified as negative. -/
+theorem radio_toggle_non_negative (s : SignalInput)
+    (hRadio : s.isPlainRadioToggle = true)
+    (hUnchecked : s.checked = false)
+    (hNoRej : s.hasRejectionContext = false)
+    (hNoErr : s.hasExplicitError = false) :
+    isNegative s = false := by
+  simp [isNegative, hRadio, hUnchecked, hNoRej, hNoErr]
+
 end AutoSkill

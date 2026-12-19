@@ -51,6 +51,25 @@ const PROPERTY_ASSERTIONS = new Set([
   'disappears',
 ]);
 
+export const STYLE_ONLY_ASSERTION = 'STYLE_ONLY_ASSERTION';
+export const UNSCOPED_BODY_CONTAINS = 'UNSCOPED_BODY_CONTAINS';
+
+const STYLE_ONLY_ASSERTIONS = new Set([
+  'style',
+  'css',
+  'color',
+  'class',
+  'visible',
+  'hidden',
+  'font',
+  'width',
+  'height',
+  'opacity',
+]);
+const STYLE_ATTRIBUTE_RE =
+  /^(?:style|class|color|background(?:-color)?|font(?:-[a-z-]+)?|width|height|opacity|display|visibility)$/i;
+const UNSCOPED_BODY_SELECTOR_RE = /^(?:css\s*=\s*)?(?:html\s*>\s*)?body$/i;
+
 const BOILERPLATE_EXPECTED_LINE_PATTERNS = [
   /^.{0,80}符合业务预期$/,
   /^页面(?:与控件|及控件)?(?:正常加载|加载正常)(?:且初始状态渲染完整|无报错|无异常)?$/,
@@ -97,6 +116,12 @@ export class EffectiveTestGateError extends Error {
   }
 }
 
+export interface EffectiveUiCaseWarning {
+  code: string;
+  message: string;
+  details: Record<string, unknown>;
+}
+
 export interface EffectiveUiCaseOptions {
   rawItem?: unknown;
   pageProfile?: unknown;
@@ -107,6 +132,7 @@ export interface EffectiveUiCaseVerdict {
   ok: boolean;
   skipped?: string;
   error?: EffectiveTestGateError;
+  warnings?: EffectiveUiCaseWarning[];
   profile?: unknown;
 }
 
@@ -629,6 +655,89 @@ export function checkWeakPostconditionAfterClick(
   );
 }
 
+function isMutatingInteractiveAction(step: Record<string, unknown>): boolean {
+  const op = normLower(step.action);
+  return FIELD_WRITE_ACTIONS.has(op) || TRIGGER_ACTIONS.has(op);
+}
+
+export function isStyleOnlyAssertion(assertObj: Record<string, unknown>): boolean {
+  const kind = normLower(assertObj.assertion);
+  if (STYLE_ONLY_ASSERTIONS.has(kind)) return true;
+  if (kind === 'attribute') {
+    const attrName = cleanText(assertObj.attribute ?? assertObj.attr ?? assertObj.name ?? assertObj.property);
+    return Boolean(attrName && STYLE_ATTRIBUTE_RE.test(attrName));
+  }
+  return false;
+}
+
+export function checkStyleOnlyAssertion(
+  caseId: string,
+  interactiveActions: Record<string, unknown>[],
+  allAssertions: Record<string, unknown>[],
+): EffectiveTestGateError | null {
+  if (!allAssertions.length || !interactiveActions.some(isMutatingInteractiveAction)) return null;
+  if (!allAssertions.every(isStyleOnlyAssertion)) return null;
+  const kinds = [...new Set(allAssertions.map((a) => normLower(a.assertion)).filter(Boolean))];
+  return new EffectiveTestGateError(
+    STYLE_ONLY_ASSERTION,
+    `用例 ${caseId} 执行变更/触发动作后，全部断言仅检查视觉/样式属性（${kinds.join(', ')}），缺少功能性 value/text/checked/URL/count-delta 后态校验；请优先补充业务结果断言。`,
+    { case_id: caseId, assertion_count: allAssertions.length, assertion_kinds: kinds },
+  );
+}
+
+function isBodyTargetSelector(raw: unknown): boolean {
+  return UNSCOPED_BODY_SELECTOR_RE.test(cleanText(raw));
+}
+
+function assertionTargetsBody(assertObj: Record<string, unknown>): boolean {
+  if (isBodyTargetSelector(assertObj.target) || isBodyTargetSelector(assertObj.selector)) return true;
+  const locs: unknown[] = [];
+  if (assertObj.locator !== undefined) locs.push(assertObj.locator);
+  if (Array.isArray(assertObj.locators)) locs.push(...assertObj.locators);
+  return locs.some((loc) => {
+    if (typeof loc === 'string') return isBodyTargetSelector(loc);
+    if (!isPlainRecord(loc)) return false;
+    const by = normLower(loc.by);
+    return (by === 'css' || !by) && isBodyTargetSelector(loc.value);
+  });
+}
+
+export function checkUnscopedBodyContains(
+  caseId: string,
+  interactiveActions: Record<string, unknown>[],
+  allAssertions: Record<string, unknown>[],
+): EffectiveUiCaseWarning | null {
+  if (!allAssertions.length || !interactiveActions.some(isMutatingInteractiveAction)) return null;
+  const hits = allAssertions.filter(
+    (a) => normLower(a.assertion) === 'contains' && assertionTargetsBody(a),
+  );
+  if (!hits.length) return null;
+  const samples = hits
+    .slice(0, 3)
+    .map((a) => cleanText(a.expected ?? a.value ?? a.text))
+    .filter(Boolean);
+  return {
+    code: UNSCOPED_BODY_CONTAINS,
+    message: `用例 ${caseId} 在交互动作后使用了未限定作用域的 body contains 断言（${hits.length} 条），建议收敛到目标结果容器或补充节点 count/delta 断言。`,
+    details: { case_id: caseId, count: hits.length, samples },
+  };
+}
+
+function collectFunctionalWarnings(
+  caseId: string,
+  interactiveActions: Record<string, unknown>[],
+  allAssertions: Record<string, unknown>[],
+): EffectiveUiCaseWarning[] {
+  const warnings: EffectiveUiCaseWarning[] = [];
+  const styleOnlyErr = checkStyleOnlyAssertion(caseId, interactiveActions, allAssertions);
+  if (styleOnlyErr) {
+    warnings.push({ code: styleOnlyErr.code, message: styleOnlyErr.message, details: styleOnlyErr.details });
+  }
+  const bodyContainsWarn = checkUnscopedBodyContains(caseId, interactiveActions, allAssertions);
+  if (bodyContainsWarn) warnings.push(bodyContainsWarn);
+  return warnings;
+}
+
 export function evaluateEffectiveUiCase(
   projectId: unknown,
   caseObj: unknown,
@@ -671,10 +780,12 @@ export function evaluateEffectiveUiCase(
   const zeroStepErr = checkZeroInteractionStepMismatch(caseId, caseObj, profile, interactiveActions, allAssertions, hasMidCaseNavigation);
   if (zeroStepErr) return { ok: false, error: zeroStepErr };
 
+  const warnings = collectFunctionalWarnings(caseId, interactiveActions, allAssertions);
+
   if (!profile) {
     const weakErr = checkWeakPostconditionAfterClick(caseId, null, interactiveActions, allAssertions, hasMidCaseNavigation);
     if (weakErr) return { ok: false, error: weakErr };
-    return { ok: true };
+    return warnings.length ? { ok: true, warnings } : { ok: true };
   }
 
   const profileChecks: Array<() => EffectiveTestGateError | null> = [
@@ -688,7 +799,9 @@ export function evaluateEffectiveUiCase(
     if (err) return { ok: false, error: err };
   }
 
-  return { ok: true, profile: profile.interaction_profile };
+  return warnings.length
+    ? { ok: true, profile: profile.interaction_profile, warnings }
+    : { ok: true, profile: profile.interaction_profile };
 }
 
 export function assertEffectiveUiCase(

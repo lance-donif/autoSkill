@@ -16,7 +16,11 @@ import {
 } from '../skills/autoskill/app/autoskill/coverage/gate.mts';
 import { buildCoverageMatrix } from '../skills/autoskill/app/autoskill/coverage/matrix.mts';
 import { deriveObligations } from '../skills/autoskill/app/autoskill/coverage/obligations.mts';
-import { classifyScenarioBranches } from '../skills/autoskill/app/autoskill/design/branch-quota.mts';
+import {
+  classifyCasePriority,
+  classifyScenarioBranches,
+  isStyleOnlyCase,
+} from '../skills/autoskill/app/autoskill/design/branch-quota.mts';
 import { buildScenarioSignature } from '../skills/autoskill/app/autoskill/design/deduplicate.mts';
 import {
   canonicalizeControlId,
@@ -24,6 +28,12 @@ import {
 } from '../skills/autoskill/app/autoskill/inventory/deduplicate.mts';
 import { tryLock } from '../skills/autoskill/app/autoskill/native-locks.mts';
 import { projectProgress } from '../skills/autoskill/app/autoskill/plan-coverage.mts';
+import {
+  STYLE_ONLY_ASSERTION,
+  UNSCOPED_BODY_CONTAINS,
+  checkStyleOnlyAssertion,
+  checkUnscopedBodyContains,
+} from '../skills/autoskill/app/autoskill/testing/effective-test-gate.mts';
 import { classifyCaseSignals } from '../skills/autoskill/app/autoskill/testing/qa-depth-audit.mts';
 
 interface CliOptions {
@@ -496,6 +506,199 @@ async function runLockInterleavingFuzz(seed: number, runs: number): Promise<Suit
   }
 }
 
+function runNegatedProseAndRadioToggleFuzz(seed: number, runs: number): SuiteResult {
+  const rng = createSeededRng(seed ^ 0x6666);
+  const templates = [
+    '核对第一项取消',
+    '核对第一项取消选中',
+    '检查表单底部存在关闭文案且无异常',
+    '提交后页面渲染成功且无错误',
+    '列表刷新完成无报错',
+    '详情页展示完整无故障',
+    '切换单选后确认首项未报错且无异常',
+  ] as const;
+
+  let branchQuotaFalsePositives = 0;
+
+  for (let i = 0; i < runs; i += 1) {
+    const title = pick(rng, templates);
+    const sample = {
+      id: `TC-NEG-FUZZ-${i}`,
+      title,
+      steps: ['1. 打开目标页面', '2. 切换单选或点击保存'],
+      expected: '状态更新且无异常无错误',
+      extensions: {
+        automation: {
+          start_url: 'http://localhost/form',
+          actions: [{ action: 'click', selector: '#opt-2' }],
+          assertions: [{ assertion: 'checked', selector: '#opt-1', expected: false }],
+        },
+      },
+    };
+    const sig = classifyCaseSignals(sample);
+    if (sig.isNegative || sig.hasDialogDismiss || sig.hasNegativeAssertion) {
+      return {
+        name: 'negated_prose_and_radio_toggle_fuzz',
+        runs: i + 1,
+        passed: false,
+        failure: {
+          iter: i,
+          message: 'qa-depth-audit false positive on negated prose or radio toggle',
+          shrunk: { title, isNegative: sig.isNegative, hasDialogDismiss: sig.hasDialogDismiss, hasNegativeAssertion: sig.hasNegativeAssertion },
+        },
+      };
+    }
+    const bq = classifyScenarioBranches(sample);
+    if (bq.isNegative || bq.branches.has('dialog_cancel_or_negative')) {
+      branchQuotaFalsePositives += 1;
+    }
+  }
+
+  return {
+    name: 'negated_prose_and_radio_toggle_fuzz',
+    runs,
+    passed: true,
+    diagnostics: {
+      qa_depth_audit_false_positives: 0,
+      branch_quota_false_positives: branchQuotaFalsePositives,
+    },
+  };
+}
+
+function runFunctionalFirstGatePbt(seed: number, runs: number): SuiteResult {
+  const rng = createSeededRng(seed ^ 0x7777);
+  const mutatingOps = ['fill', 'type', 'select', 'check', 'click'] as const;
+  const styleKinds = ['style', 'css', 'color', 'class', 'visible', 'font', 'width', 'height', 'opacity'] as const;
+  const bodyTargets = ['css=body', 'body', 'html>body'] as const;
+
+  for (let i = 0; i < runs; i += 1) {
+    const op = pick(rng, mutatingOps);
+    const styleKind = pick(rng, styleKinds);
+    const bodyTarget = pick(rng, bodyTargets);
+    const actions = [{ action: op, selector: `#ctrl-${i % 7}`, value: `v-${i}` }];
+
+    const styleErr = checkStyleOnlyAssertion(`TC-STYLE-${i}`, actions, [
+      { assertion: styleKind, selector: '#target', expected: '16px' },
+    ]);
+    if (!styleErr || styleErr.code !== STYLE_ONLY_ASSERTION) {
+      return {
+        name: 'functional_first_gate_pbt',
+        runs: i + 1,
+        passed: false,
+        failure: {
+          iter: i,
+          message: 'Expected STYLE_ONLY_ASSERTION for style-only postcondition after mutation',
+          shrunk: { op, styleKind, got: styleErr?.code ?? null },
+        },
+      };
+    }
+
+    const bodyWarn = checkUnscopedBodyContains(`TC-BODY-${i}`, actions, [
+      { assertion: 'contains', selector: bodyTarget, expected: `ok-${i}` },
+    ]);
+    if (!bodyWarn || bodyWarn.code !== UNSCOPED_BODY_CONTAINS) {
+      return {
+        name: 'functional_first_gate_pbt',
+        runs: i + 1,
+        passed: false,
+        failure: {
+          iter: i,
+          message: 'Expected UNSCOPED_BODY_CONTAINS for css=body contains after mutation',
+          shrunk: { op, bodyTarget, got: bodyWarn?.code ?? null },
+        },
+      };
+    }
+  }
+
+  return { name: 'functional_first_gate_pbt', runs, passed: true };
+}
+
+function runPriorityRankingPbt(seed: number, runs: number): SuiteResult {
+  const rng = createSeededRng(seed ^ 0x8888);
+  const mutOps = ['fill', 'select', 'click', 'submit'] as const;
+  const styleAsserts = ['css', 'style', 'color', 'font_size'] as const;
+
+  for (let i = 0; i < runs; i += 1) {
+    const mutationCase = {
+      id: `TC-MUT-${i}`,
+      title: `提交订单 ${i}`,
+      extensions: {
+        automation: {
+          actions: [{ action: pick(rng, mutOps), selector: '#save' }],
+          assertions: [{ assertion: 'contains', selector: '.result', expected: 'Saved' }],
+        },
+      },
+    };
+    const negBoundaryCase = {
+      id: `TC-NEG-${i}`,
+      title: `核对非法输入拒绝边界 ${i}`,
+      type: '边界',
+      extensions: {
+        automation: {
+          actions: [],
+          assertions: [{ assertion: 'contains', selector: '.err', expected: 'invalid' }],
+        },
+      },
+    };
+    const readCase = {
+      id: `TC-READ-${i}`,
+      title: `查看详情页内容 ${i}`,
+      extensions: {
+        automation: {
+          actions: [],
+          assertions: [{ assertion: 'contains', selector: '.detail', expected: 'Alice' }],
+        },
+      },
+    };
+    const styleCase = {
+      id: `TC-STYLE-${i}`,
+      title: `核对按钮字体颜色 ${i}`,
+      extensions: {
+        automation: {
+          actions: [],
+          assertions: [{ assertion: pick(rng, styleAsserts), selector: '#btn', expected: 'red' }],
+        },
+      },
+    };
+
+    const pMut = classifyCasePriority(mutationCase);
+    const pNeg = classifyCasePriority(negBoundaryCase);
+    const pRead = classifyCasePriority(readCase);
+    const pStyle = classifyCasePriority(styleCase);
+
+    const ok =
+      pMut.score === 100
+      && pNeg.score === 80
+      && pRead.score === 50
+      && pStyle.score === 10
+      && pMut.score > pNeg.score
+      && pNeg.score > pRead.score
+      && pRead.score > pStyle.score
+      && isStyleOnlyCase(styleCase) === true
+      && isStyleOnlyCase(mutationCase) === false;
+
+    if (!ok) {
+      return {
+        name: 'priority_ranking_pbt',
+        runs: i + 1,
+        passed: false,
+        failure: {
+          iter: i,
+          message: 'Priority ranking invariant violated',
+          shrunk: {
+            mutation: { tier: pMut.tier, score: pMut.score },
+            negative_boundary: { tier: pNeg.tier, score: pNeg.score },
+            read: { tier: pRead.tier, score: pRead.score },
+            style: { tier: pStyle.tier, score: pStyle.score, is_style_only: isStyleOnlyCase(styleCase) },
+          },
+        },
+      };
+    }
+  }
+
+  return { name: 'priority_ranking_pbt', runs, passed: true };
+}
+
 async function main(): Promise<void> {
   const { seed, runs } = parseCliArgs(process.argv.slice(2));
   const suites: SuiteResult[] = [
@@ -504,6 +707,9 @@ async function main(): Promise<void> {
     runStructuralInvariancePbt(seed, runs),
     runDialogCancelDifferentialFuzz(seed, runs),
     await runLockInterleavingFuzz(seed, runs),
+    runNegatedProseAndRadioToggleFuzz(seed, runs),
+    runFunctionalFirstGatePbt(seed, runs),
+    runPriorityRankingPbt(seed, runs),
   ];
 
   const passed = suites.filter((s) => s.passed).length;
