@@ -760,13 +760,19 @@ describe('buildDiscoveryScript 复杂电商微前端发现', () => {
         rect: { left: 0, top: i * 30, width: 160, height: 28 },
       }));
     }
-    body.appendChild(sider);
+    // 分开测两种配额，避免 15,000 字符的传输预算先截断主区。
+    const navPage = createMockDocument();
+    navPage.body.appendChild(sider);
+    const nav = buildDiscoveryScript()(navPage.doc);
+    assert.equal(nav.visible_controls.filter((c) => c.in_global_nav).length, 25);
+    assert.equal(nav.global_nav_count, 32);
 
     // 主商品区：95 个可见 SKU 按钮（应被限制在 MAX_VISIBLE = 80）
     const main = createMockElement('main');
     for (let i = 1; i <= 95; i += 1) {
       main.appendChild(createMockElement('button', {
-        text: `加入SKU-${i}`,
+        id: `s${i}`,
+        text: `SKU-${i}`,
         rect: { left: 200, top: i * 20, width: 110, height: 32 },
       }));
     }
@@ -817,12 +823,10 @@ describe('buildDiscoveryScript 复杂电商微前端发现', () => {
     const discover = buildDiscoveryScript();
     const res = discover(doc);
 
-    const navControls = res.visible_controls.filter((c) => c.in_global_nav);
+    assert.ok(JSON.stringify(res).length <= 15_000);
     const dialogControls = res.visible_controls.filter((c) => c.in_dialog);
     const mainControls = res.visible_controls.filter((c) => !c.in_global_nav && !c.in_dialog);
 
-    assert.equal(navControls.length, 25);
-    assert.equal(res.global_nav_count, 32);
     assert.equal(mainControls.length, 80);
 
     assert.equal(dialogControls.length, 1);
@@ -836,7 +840,7 @@ describe('buildDiscoveryScript 复杂电商微前端发现', () => {
     assert.equal(res.iframes[0]?.title, '同源支付');
   });
 
-  it('在未触顶配额时验证去重键、in_shadow、in_frame 与 depth>=2 阻断', () => {
+  it('在未触顶配额时验证去重键、in_shadow、in_frame 与 depth>=6 阻断', () => {
     const { doc, body } = createMockDocument({ url: 'https://shop.example.com/detail' });
 
     // 同一页面两个完全相同 role/label/selector 的按钮 -> 去重为 1 条
@@ -862,13 +866,24 @@ describe('buildDiscoveryScript 复杂电商微前端发现', () => {
       rect: { width: 140, height: 40 },
     }));
 
-    // 嵌套 iframe：depth 1 与 depth 2 可发现，depth 3 被 depth>=2 阻断
-    const { doc: d3Doc, body: d3Body } = createMockDocument({ url: 'https://shop.example.com/p3' });
-    d3Body.appendChild(createMockElement('button', {
-      text: 'D3阻断按钮',
-      attrs: { 'aria-label': 'D3阻断按钮', 'data-testid': 'd3-btn' },
-      rect: { width: 100, height: 32 },
-    }));
+    // 发现脚本允许六层同源 iframe；第七层必须被截断。
+    const d3 = createMockDocument({ url: 'https://shop.example.com/p3' });
+    let nested = d3;
+    for (let depth = 3; depth <= 7; depth += 1) {
+      nested.body.appendChild(createMockElement('button', {
+        text: `D${depth}支付按钮`,
+        attrs: { 'aria-label': `D${depth}支付按钮`, 'data-testid': `d${depth}-btn` },
+        rect: { width: 100, height: 32 },
+      }));
+      if (depth === 7) break;
+      const child = createMockDocument({ url: `https://shop.example.com/p${depth + 1}` });
+      nested.body.appendChild(createMockElement('iframe', {
+        id: `f${depth + 1}`,
+        contentDocument: child.doc,
+        rect: { width: 200, height: 100 },
+      }));
+      nested = child;
+    }
 
     const { doc: d2Doc, body: d2Body } = createMockDocument({ url: 'https://shop.example.com/p2' });
     d2Body.appendChild(createMockElement('button', {
@@ -878,7 +893,7 @@ describe('buildDiscoveryScript 复杂电商微前端发现', () => {
     }));
     d2Body.appendChild(createMockElement('iframe', {
       id: 'f3',
-      contentDocument: d3Doc,
+      contentDocument: d3.doc,
       rect: { width: 200, height: 100 },
     }));
 
@@ -921,7 +936,12 @@ describe('buildDiscoveryScript 复杂电商微前端发现', () => {
     assert.equal(d2Ctrl.frame_selector, '#f2');
     assert.deepEqual(d2Ctrl.frame_path, ['#f1', '#f2']);
 
-    assert.equal(byLabel.has('D3阻断按钮'), false);
+    for (let depth = 3; depth <= 6; depth += 1) {
+      const ctrl = byLabel.get(`D${depth}支付按钮`);
+      assert.equal(ctrl?.in_frame, true);
+      assert.deepEqual(ctrl?.frame_path, Array.from({ length: depth }, (_, index) => `#f${index + 1}`));
+    }
+    assert.equal(byLabel.has('D7支付按钮'), false);
   });
 });
 

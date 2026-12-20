@@ -113,8 +113,8 @@ describe('HTTP static/parameterized routing, case folders, and DSH plugin contra
     assert.equal(identity.project_id, 'proj-alpha');
     assert.equal(identity.binding_id, 'bind-1');
 
-    assert.equal(hostOps.readRoute('run', { limit: 10 }, binding), '/api/runs/run-42?limit=10');
-    assert.equal(hostOps.readRoute('report', {}, binding), '/api/task-reports/rep-9');
+    assert.equal(hostOps.readRoute('run', { limit: 10 }, binding), '/api/runs/run-42?limit=10&compact=true');
+    assert.equal(hostOps.readRoute('report', {}, binding), '/api/task-reports/rep-9?compact=true');
 
     const startSpec = hostOps.taskRoute('run.start', { family: 'replay', case_ids: ['TC-API-001'] }, identity, 'req-key-1');
     assert.equal(startSpec.path, '/api/execution-requests');

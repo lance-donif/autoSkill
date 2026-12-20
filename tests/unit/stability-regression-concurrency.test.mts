@@ -97,11 +97,16 @@ const EVIDENCE_FIELDS = [
   'worker_started_at',
 ];
 
+// Windows node:test owns stdio pipes before the suite starts.
+const initialPipes = process.getActiveResourcesInfo().filter((name) => name === 'PipeWrap').length;
+
 after(async () => {
   if (process.platform !== 'win32') return;
-  const pending = () => process.getActiveResourcesInfo().filter((name) => (
-    ['ProcessWrap', 'TCPServerWrap', 'TCPSocketWrap', 'PipeWrap'].includes(name)
-  ));
+  const pending = () => {
+    let stdio = initialPipes;
+    return process.getActiveResourcesInfo().filter((name) =>
+      name === 'PipeWrap' ? --stdio < 0 : ['ProcessWrap', 'TCPServerWrap', 'TCPSocketWrap'].includes(name));
+  };
   const deadline = Date.now() + 5000;
   while (pending().length && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -629,6 +634,12 @@ describe('Agent 06 — 用例稳定性分级准入、增量回归真实 Worker �
         assert.equal(finished.status, 'Pass', String(finished.reason ?? ''));
       } finally {
         await worker.close();
+        // A terminal DB status precedes executor exit. Windows holds the workspace until exit.
+        if (process.platform === 'win32') {
+          const deadline = Date.now() + 5000;
+          while (process.getActiveResourcesInfo().includes('ProcessWrap') && Date.now() < deadline) await sleep(40);
+          assert.ok(!process.getActiveResourcesInfo().includes('ProcessWrap'), 'executor still running at cleanup');
+        }
       }
 
       const rows = db.rows('SELECT case_id, status, prerequisite, detail FROM results WHERE run_id = ? ORDER BY id ASC', [regRun.id], root);
@@ -696,7 +707,8 @@ describe('Agent 06 — 用例稳定性分级准入、增量回归真实 Worker �
         res.end(`<div id="who">${acct}:${tag}</div><div id="cookie-seen">${incomingCookie || 'CLEAN'}</div><script>localStorage.setItem('owner','${acct}');</script>`);
       };
       if (tag === 'TAG_ALPHA' || tag === 'TAG_BETA') {
-        const timer = setTimeout(respond, 1500);
+        // Browser startup can skew arrival times. Only a real rendezvous may return success.
+        const timer = setTimeout(() => res.writeHead(504).end('Missing concurrent buyer'), 10_000);
         timer.unref();
         parallelWaiters.push(() => {
           clearTimeout(timer);
