@@ -1,11 +1,11 @@
 ---
 name: autoskill
-description: 网页与接口测试、多环境免重录无模型回归。复用资产，冻结设计，实测冷启验真，交付 Excel、覆盖率和 Bug 清单。
+description: 网页与接口测试、多环境免重录回归。复用资产，冻结设计，冷启验真，交付 Excel/覆盖率/Bug。
 ---
 
 # autoSkill
 
-仅用原生工具复用会话，禁写外部 Playwright 脚本，禁截图验态。无写授权只读，回放核范围。凭据禁入说明、知识或回复（用账号池或 `${ENV:NAME}`）。
+仅用原生工具复用会话，禁外部 Playwright 脚本，禁截图验态。无写授权只读，回放核范围。凭据禁入说明、知识或回复（账号池/`${ENV:NAME}`）。
 
 主路径：`open→snapshot→inventory.scan→next→design.generate→append→review(freeze:true)→run-cases→提交→回放→gaps清零→report.build→present`。禁解HTML源码，禁跳冻结。
 
@@ -22,8 +22,8 @@ description: 网页与接口测试、多环境免重录无模型回归。复用�
 - STAIR 按需读 `autoskill_read({resource:"knowledge",query:{q:"词"}})`（或 `toc:true`，`file` 配 `section_id`/`heading`）；
   沉淀调 `autoskill_task({operation:"knowledge.upsert",request_id:"k1",payload:{file:"quirks.md",title:"T",content:"C"}})`。
 - `autoskill_task({operation:"run.start",request_id:"r1",payload:{request:{family:"replay",case_ids:["TC-UI-001"]}}})`。全量省 `case_ids`，显窗 `headed:true`；
-  跨环境传 `environment_id`/`account_id`/`inputs`/`force_login` 免重录重定 URL/`url_contains` 并覆盖登录账号（禁改 `--url` 充新环境，见[多环境手册](references/environments-and-accounts.md)）。
-- 取 `run_id` 调 `autoskill_read({resource:"run",query:{run_id}})`。`Queued/Running` 续查勿重启；终态核失败与阻塞，纯回归转第 5 步。
+  跨环境传 `environment_id`/`account_id`/`inputs`/`force_login` 免重录重定 URL/`url_contains` 覆盖账号（禁改 `--url` 充新环境，见[多环境](references/environments-and-accounts.md)）。
+- 取 `run_id` 调 `autoskill_read({resource:"run",query:{run_id}})`。`Queued/Running` 续查勿重启；终态核失败，纯回归转5。
 
 ### 2. 定范围、登录、盘点
 
@@ -44,9 +44,10 @@ description: 网页与接口测试、多环境免重录无模型回归。复用�
 
 1. `design.generate` 后 `design.append` 传 `{features,scenarios,cases}`（禁绕冻）。场景 `scenario_id,feature_id,type,method,expected`；分区 `method:"equivalence"`，边界 `method:"boundary"`，负例 `expect_outcome:"reject"`。
    用例 `case_id,feature_id,scenario_id,module,title,preconditions,steps,expected`；排除 `out_of_scope:[{target,reason}]`。
-2. `autoskill_task({operation:"design.review",request_id:"d1",payload:{freeze:true}})` 须见 `approved:true`、`READY`、`design_version`、`design_hash`；`approved:false` 查 `validation.issues`。
+2. `autoskill_task({operation:"design.review",request_id:"d1",payload:{freeze:true}})` 见 `approved:true`、`READY`、`design_version`、`design_hash`；
+   `batch_only`/`full_gate_passed:false` 禁收工，`approved:false` 查 `validation.issues`。
    调 `coverage.gaps` 看 `gaps.by_priority`，传 `feature_ids`/`priority`/`cursor` 分页查。冒烟亦须冻结。
-3. 新增重冻，变更重验。压缩后按 `project_id,task_id,phase,design_version,design_hash,frozen_case_ids,failed_cases,write_receipts` 续做。
+3. 新增重冻，变更重验。压缩按 `project_id,task_id,phase,design_version,design_hash,frozen_case_ids,failed_cases,write_receipts,remaining_pages,blocked_reason` 续。
 
 ### 4. 执行
 
@@ -63,10 +64,10 @@ description: 网页与接口测试、多环境免重录无模型回归。复用�
 
 ### 5. 交付
 
-查 `coverage.status`、`coverage.gaps`。可执行缺口继续补测，清零后调 `report.build`；`coverage_incomplete` 无法测才传 `{reason:"原因"}`。
+查 `coverage.status`、`coverage.gaps`。可执行缺口继续补测，清零后 `report.build`；`coverage_incomplete` 逐页附 `blocked_reason` 传 `{reason}`。
 逐例核断言、证据和回放，查 `checklist.remaining`。未测、阻塞、缺证禁报全过；`incomplete` 披露 `incomplete_reasons`。
 取 `data.report_id` 和 `data.report.task_id` 调 `autoskill_read({resource:"report",query:{report_id,task_id}})`；
-仅 `host_files.status` 为 `verified` 时把 `host_files.present_input` 交 `present`，交付 `autoSkill交付/` 下 Excel、覆盖率与 Bug 清单。
+仅 `host_files.status`=`verified` 将 `host_files.present_input` 交 `present`，交 `autoSkill交付/` 下 Excel/覆盖率/Bug。
 
 ## 非 DSH 终端
 

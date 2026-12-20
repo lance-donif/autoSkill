@@ -1,15 +1,23 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  buildCoverageChecklist,
   buildCoverageTreeIndex,
   normalizeRouteOrKey,
   projectCoverageStatusCompact,
   projectCoverageTreeNodeDetail,
   resolveCoverageGroupKey,
   toStableNodeId,
+  type CoverageChecklist,
+  type CoverageChecklistCompact,
   type CoverageTreeNode,
 } from '../../skills/autoskill/app/autoskill/server/coverage-routes-matrix.mts';
 import { paginateCoverageGaps } from '../../skills/autoskill/app/autoskill/server/coverage-routes-gaps.mts';
+import {
+  compareGapItems,
+  GAP_CATEGORIES,
+  type GapItem,
+} from '../../skills/autoskill/app/autoskill/coverage/gaps.mts';
 import { parseDiscoveryEvalResult } from '../../skills/autoskill/app/autoskill/server/app-browser-state.mts';
 
 function makeSeededPrng(seed: number): () => number {
@@ -176,17 +184,24 @@ describe('Coverage L0 -> L1 Tree Index Projection & Node Filter', () => {
     assert.equal(sumFailed, l0.covered_fail_rows);
     assert.equal(sumGaps, cov.gaps.items.length);
 
+    const nodeTier = (n: CoverageTreeNode): number => {
+      if (n.total === 0) return 0;
+      if ((n.executed ?? 0) === 0) return 1;
+      return 2;
+    };
     for (let i = 1; i < tree.length; i += 1) {
       const prev = tree[i - 1]!;
       const curr = tree[i]!;
+      const prevTier = nodeTier(prev);
+      const currTier = nodeTier(curr);
       const ordered =
-        prev.gap_count > curr.gap_count
-        || (prev.gap_count === curr.gap_count && prev.failed > curr.failed)
-        || (prev.gap_count === curr.gap_count && prev.failed === curr.failed && prev.total > curr.total)
+        prevTier < currTier
+        || (prevTier === currTier && prev.gap_count > curr.gap_count)
+        || (prevTier === currTier && prev.gap_count === curr.gap_count && prev.failed > curr.failed)
         || (
-          prev.gap_count === curr.gap_count
+          prevTier === currTier
+          && prev.gap_count === curr.gap_count
           && prev.failed === curr.failed
-          && prev.total === curr.total
           && prev.route.localeCompare(curr.route) <= 0
         );
       assert.equal(ordered, true, `tree out of priority order at index ${i}`);
@@ -408,4 +423,172 @@ describe('parseDiscoveryEvalResult explicit diagnostics', () => {
     assert.equal(valid.url, '/ok.html');
   });
 });
+
+describe('coverage_checklist unvisited-first & conservation invariants', () => {
+  it('collects inventory link routes, classifies all statuses, enforces conservation, and orders remaining_pages unvisited-first', () => {
+    const inventory = {
+      pages: [
+        '/done.html',
+        { url: 'http://127.0.0.1:8822/excluded.html', out_of_scope: true },
+      ],
+      features: [
+        { feature_id: 'NAV_1', kind: 'link', href: 'http://127.0.0.1:8822/unvisited-b.html?x=1' },
+        { feature_id: 'NAV_2', kind: 'link', target_url: '/unvisited-a.html' },
+        { feature_id: 'NAV_JS', kind: 'link', href: 'javascript:void(0)' },
+        { feature_id: 'NAV_HASH', kind: 'link', href: '#' },
+      ],
+    };
+    const matrix = [
+      { route: '/done.html', scenario_id: 'SC-1', status: 'covered_pass' },
+      { route: '/disc-unexec.html', scenario_id: 'SC-2', status: 'not_run', execution: 'not_run' },
+      { route: '/partial-2.html', scenario_id: 'SC-3', status: 'covered_pass' },
+      { route: '/partial-2.html', scenario_id: 'SC-4', status: 'covered_pass' },
+      { route: '/partial-2.html', scenario_id: 'SC-5', status: 'not_run', execution: 'not_run' },
+      { route: '/partial-1.html', scenario_id: 'SC-6', status: 'covered_pass' },
+      { route: '/blocked.html', scenario_id: 'SC-7', status: 'blocked', execution_status: 'blocked' },
+      { route: '/excluded.html', scenario_id: 'SC-8', status: 'out_of_scope', out_of_scope: true },
+    ];
+    const gaps = {
+      total: 1,
+      items: [
+        { id: 'G-1', route: '/partial-1.html', priority: 'P0', category: GAP_CATEGORIES.UNCOVERED_FEATURE },
+      ],
+    };
+
+    const checklist: CoverageChecklist = buildCoverageChecklist({ inventory, matrix, gaps });
+    assert.equal(checklist.policy, 'unvisited-first');
+    assert.equal(checklist.invariant_ok, true);
+    assert.equal(
+      checklist.total_pages,
+      checklist.completed_count + checklist.remaining_count + checklist.blocked_or_excluded_count,
+    );
+    assert.equal(checklist.total_pages, 8);
+    assert.equal(checklist.completed_count, 1);
+    assert.equal(checklist.blocked_or_excluded_count, 2);
+    assert.equal(checklist.remaining_count, 5);
+    assert.deepEqual(
+      checklist.completed_pages.map((p) => p.route),
+      ['/done.html'],
+    );
+    assert.deepEqual(
+      checklist.remaining_pages.map((p) => [p.route, p.status, p.executed_cases]),
+      [
+        ['/unvisited-a.html', 'unvisited', 0],
+        ['/unvisited-b.html', 'unvisited', 0],
+        ['/disc-unexec.html', 'discovered_unexecuted', 0],
+        ['/partial-1.html', 'partial_ep_bva', 1],
+      ].concat([['/partial-2.html', 'partial_ep_bva', 2]]),
+    );
+    assert.deepEqual(checklist.next_frontier, [
+      '/unvisited-a.html',
+      '/unvisited-b.html',
+      '/disc-unexec.html',
+      '/partial-1.html',
+      '/partial-2.html',
+    ]);
+  });
+
+  it('caps next_frontier and compact remaining_pages at 10 while passing through compact checklist in L0 and paginateCoverageGaps', () => {
+    const cov = buildSyntheticCoverage({ seed: 1234, routeCount: 15, rowCount: 30, gapCount: 15 });
+    const fullChecklist = buildCoverageChecklist({ matrix: cov.matrix, gaps: cov.gaps });
+    assert.equal(fullChecklist.invariant_ok, true);
+    assert.ok(fullChecklist.next_frontier.length <= 10);
+
+    const covWithChecklist = {
+      ...cov,
+      inventory: {
+        features: Array.from({ length: 12 }, (_, i) => ({
+          feature_id: `L-${i}`,
+          kind: 'link',
+          href: `/unvisited-${String(i).padStart(2, '0')}.html`,
+        })),
+      },
+    };
+    const l0 = projectCoverageStatusCompact(covWithChecklist);
+    const l0Checklist = l0.coverage_checklist as CoverageChecklistCompact;
+    assert.equal(l0Checklist.policy, 'unvisited-first');
+    assert.equal(l0Checklist.invariant_ok, true);
+    assert.equal(l0Checklist.next_frontier.length, 10);
+    assert.equal(l0Checklist.remaining_pages.length, 10);
+    assert.equal('completed_pages' in l0Checklist, false);
+    assert.ok(l0Checklist.remaining_pages.every((p) => p.status === 'unvisited'));
+
+    const covForGaps = {
+      ...cov,
+      coverage_checklist: buildCoverageChecklist({
+        inventory: covWithChecklist.inventory,
+        matrix: cov.matrix,
+        gaps: cov.gaps,
+      }),
+    };
+    const gapsCompact = paginateCoverageGaps(covForGaps, { body: { compact: true, limit: 5 } });
+    const gc = gapsCompact.coverage_checklist as CoverageChecklistCompact;
+    assert.equal(gc.policy, 'unvisited-first');
+    assert.equal(gc.invariant_ok, true);
+    assert.equal(gc.remaining_pages.length, 10);
+    assert.equal('completed_pages' in gc, false);
+  });
+
+  it('orders buildCoverageTreeIndex with unvisited and discovered_unexecuted ahead of high-volume executed pages', () => {
+    const cov = buildSyntheticCoverage({ seed: 555, routeCount: 1, rowCount: 0, gapCount: 0 });
+    cov.matrix = [
+      { route: '/heavy-executed.html', scenario_id: 'S1', status: 'covered_fail' },
+      { route: '/heavy-executed.html', scenario_id: 'S2', status: 'covered_fail' },
+      { route: '/heavy-executed.html', scenario_id: 'S3', status: 'covered_pass' },
+      { route: '/disc-unexec.html', scenario_id: 'S4', status: 'not_run', execution: 'not_run' },
+    ];
+    cov.gaps = {
+      total: 4,
+      items: [
+        { id: 'G1', route: '/heavy-executed.html', priority: 'P0', category: GAP_CATEGORIES.UNCOVERED_FEATURE },
+        { id: 'G2', route: '/heavy-executed.html', priority: 'P0', category: GAP_CATEGORIES.UNCOVERED_FEATURE },
+        { id: 'G3', route: '/heavy-executed.html', priority: 'P0', category: GAP_CATEGORIES.UNCOVERED_FEATURE },
+        { id: 'G4', route: '/unvisited-gap.html', priority: 'P0', category: GAP_CATEGORIES.UNCOVERED_FEATURE },
+      ],
+    };
+
+    const { tree } = buildCoverageTreeIndex(cov);
+    assert.deepEqual(
+      tree.map((n) => n.route),
+      ['/unvisited-gap.html', '/disc-unexec.html', '/heavy-executed.html'],
+    );
+  });
+});
+
+describe('compareGapItems category priority ordering', () => {
+  it('ranks uncovered_feature ahead of assertionless_case and enforces exact category order within same priority', () => {
+    const categories = [
+      GAP_CATEGORIES.UNREPLAYED_CASE,
+      GAP_CATEGORIES.UNVERIFIED_ITEM,
+      GAP_CATEGORIES.ASSERTIONLESS_CASE,
+      GAP_CATEGORIES.UNEXECUTED_CASE,
+      GAP_CATEGORIES.MISSING_BOUNDARY,
+      GAP_CATEGORIES.MISSING_SCENARIO,
+      GAP_CATEGORIES.UNCOVERED_FEATURE,
+    ];
+    const items: GapItem[] = categories.map((category, idx) => ({
+      category,
+      priority: 'P0',
+      id: `ID-${idx}`,
+      feature_id: `F-${idx}`,
+      label: `Gap ${category}`,
+      reason: 'test',
+    }));
+
+    items.sort(compareGapItems);
+    assert.deepEqual(
+      items.map((item) => item.category),
+      [
+        GAP_CATEGORIES.UNCOVERED_FEATURE,
+        GAP_CATEGORIES.MISSING_SCENARIO,
+        GAP_CATEGORIES.MISSING_BOUNDARY,
+        GAP_CATEGORIES.UNEXECUTED_CASE,
+        GAP_CATEGORIES.ASSERTIONLESS_CASE,
+        GAP_CATEGORIES.UNVERIFIED_ITEM,
+        GAP_CATEGORIES.UNREPLAYED_CASE,
+      ],
+    );
+  });
+});
+
 

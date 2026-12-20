@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   buildEpBvaBatchCard,
+  buildPageEpBvaGapManifest,
   computeConstraintSnapshotHash,
   deriveEpBvaSlots,
   type ControlCardInput,
 } from '../../skills/autoskill/app/autoskill/inventory/ep-bva-card.mts';
+import { validateDesign } from '../../skills/autoskill/app/autoskill/design/validator.mts';
 
 // Deterministic Mulberry32 PRNG for reproducible property-based tests (no external packages).
 function createSeededRng(seed: number): () => number {
@@ -304,5 +306,198 @@ describe('ep-bva-card: seeded PBT (seed=202612193, runs=100)', () => {
           + `remaining=${batch.remaining_count} total=${controls.length}`,
       );
     }
+  });
+});
+
+describe('ep-bva-card: Round 2 expanded slots', () => {
+  it('emits date boundary and invalid format slots for date/datetime-local/time/month/week', () => {
+    const cases: readonly { kind: string; min: string; max: string }[] = [
+      { kind: 'date', min: '2026-01-10', max: '2026-01-20' },
+      { kind: 'datetime-local', min: '2026-01-10T09:00', max: '2026-01-20T18:00' },
+      { kind: 'time', min: '09:00', max: '17:30' },
+      { kind: 'month', min: '2026-02', max: '2026-11' },
+      { kind: 'week', min: '2026-W02', max: '2026-W40' },
+    ];
+    for (const c of cases) {
+      const slots = deriveEpBvaSlots({
+        control_id: `dt-${c.kind}`,
+        kind: 'input',
+        type: c.kind,
+        min: c.min,
+        max: c.max,
+      });
+      const kinds = new Set(slots.map((s) => s.slot_kind));
+      assert.ok(kinds.has('date_before_min'), `${c.kind} missing date_before_min`);
+      assert.ok(kinds.has('date_min'), `${c.kind} missing date_min`);
+      assert.ok(kinds.has('date_max'), `${c.kind} missing date_max`);
+      assert.ok(kinds.has('date_after_max'), `${c.kind} missing date_after_max`);
+      assert.ok(kinds.has('date_invalid_format'), `${c.kind} missing date_invalid_format`);
+    }
+    const dateSlots = deriveEpBvaSlots({
+      control_id: 'dt-exact',
+      kind: 'date',
+      min: '2026-03-01',
+      max: '2026-03-31',
+    });
+    assert.equal(dateSlots.find((s) => s.slot_kind === 'date_before_min')?.sample, '2026-02-28');
+    assert.equal(dateSlots.find((s) => s.slot_kind === 'date_after_max')?.sample, '2026-04-01');
+  });
+
+  it('emits format_invalid, pattern_invalid, and whitespace_only slots for text-like controls', () => {
+    for (const kind of ['email', 'url', 'tel'] as const) {
+      const kinds = new Set(deriveEpBvaSlots({ control_id: `fmt-${kind}`, kind }).map((s) => s.slot_kind));
+      assert.ok(kinds.has('format_invalid'), `${kind} missing format_invalid`);
+    }
+    const patSlots = deriveEpBvaSlots({
+      control_id: 'pat-1',
+      kind: 'text',
+      required: true,
+      pattern: '^[A-Z]{3}$',
+    }).map((s) => s.slot_kind);
+    assert.ok(patSlots.includes('pattern_invalid'));
+    assert.ok(patSlots.includes('whitespace_only'));
+    assert.ok(patSlots.includes('empty_required'));
+
+    const optionalTextSlots = deriveEpBvaSlots({
+      control_id: 'opt-1',
+      kind: 'text',
+    }).map((s) => s.slot_kind);
+    assert.ok(!optionalTextSlots.includes('whitespace_only'));
+  });
+
+  it('emits toggle on/off for checkbox/switch and up to 3 options for select/radio/combobox', () => {
+    for (const kind of ['checkbox', 'switch'] as const) {
+      const slots = deriveEpBvaSlots({ control_id: `ch-${kind}`, kind });
+      const kinds = slots.map((s) => s.slot_kind);
+      assert.deepEqual(kinds, ['option_toggle', 'option_toggle_off']);
+      assert.equal(slots[1]?.sample, false);
+    }
+    for (const kind of ['select', 'radio', 'combobox'] as const) {
+      const slots = deriveEpBvaSlots({
+        control_id: `sel-${kind}`,
+        kind,
+        options: ['delta', 'alpha', 'charlie', 'bravo'],
+      });
+      assert.equal(slots.length, 3);
+      assert.deepEqual(slots.map((s) => s.sample), ['alpha', 'bravo', 'charlie']);
+    }
+  });
+
+  it('emits file_empty always and file_oversize when size limit is declared', () => {
+    const basicFile = deriveEpBvaSlots({
+      control_id: 'f-basic',
+      kind: 'file',
+      accept: '.pdf',
+    }).map((s) => s.slot_kind);
+    assert.ok(basicFile.includes('file_empty'));
+    assert.ok(!basicFile.includes('file_oversize'));
+
+    const limitedFile = deriveEpBvaSlots({
+      control_id: 'f-limit',
+      kind: 'file',
+      accept: '.pdf',
+      maxSize: '5MB',
+    });
+    assert.ok(limitedFile.some((s) => s.slot_kind === 'file_oversize' && s.sample === '5MB'));
+  });
+});
+
+describe('ep-bva-card: buildPageEpBvaGapManifest', () => {
+  it('computes gaps across all controls without 5-control truncation and tracks partial enum coverage', () => {
+    const controls: ControlCardInput[] = [
+      { control_id: 'c1', feature_id: 'F_NAME', kind: 'text', required: true },
+      { control_id: 'c2', feature_id: 'F_AGE', kind: 'number', min: 18, max: 65, step: 1 },
+      { control_id: 'c3', feature_id: 'F_ROLE', kind: 'select', options: ['admin', 'editor', 'viewer', 'guest'] },
+      { control_id: 'c4', feature_id: 'F_DOB', kind: 'date', min: '1950-01-01', max: '2010-12-31' },
+      { control_id: 'c5', feature_id: 'F_EMAIL', kind: 'email', required: true },
+      { control_id: 'c6', feature_id: 'F_TERMS', kind: 'checkbox' },
+      { control_id: 'c7', feature_id: 'F_DOC', kind: 'file', accept: '.pdf', max_size_bytes: 1024 },
+      { control_id: 'h1', kind: 'heading' },
+    ];
+
+    const covered = new Set<string>([
+      'c1:valid',
+      'c1:empty_required',
+      'c3:option_toggle:admin',
+      'c7:file_empty',
+    ]);
+
+    const manifest = buildPageEpBvaGapManifest('https://example.com/profile', controls, covered);
+    assert.equal(manifest.page_url, 'https://example.com/profile');
+    assert.equal(manifest.covered_slots, 4);
+
+    // Ensure controls past index 5 are included (no 5-control truncation).
+    const missingControlIds = new Set(manifest.missing_slots.map((m) => m.control_id));
+    assert.ok(missingControlIds.has('c6'));
+    assert.ok(missingControlIds.has('c7'));
+    assert.ok(!missingControlIds.has('h1'));
+
+    // Ensure partial enum coverage marks only uncovered representative options.
+    const roleMissing = manifest.missing_slots.filter((m) => m.control_id === 'c3');
+    assert.deepEqual(roleMissing.map((m) => m.sample), ['editor', 'guest']);
+    assert.equal(manifest.covered_slots + manifest.missing_slots.length, manifest.total_required_slots);
+    assert.equal(
+      manifest.coverage_ratio,
+      Number((manifest.covered_slots / manifest.total_required_slots).toFixed(4)),
+    );
+    assert.ok(manifest.missing_slots.every((m) => m.suggested_scenario_id.length > 0 && m.feature_id.length > 0));
+  });
+});
+
+describe('validator: checkShallowHappyPath with existingCases', () => {
+  it('warns when a constrained feature in current batch has 0 reject scenarios despite existingCases', () => {
+    const result = validateDesign(
+      [
+        {
+          scenario_id: 'F_AGE.BOUNDARY.MIN',
+          feature_id: 'F_AGE',
+          method: 'boundary',
+          expect_outcome: 'accept',
+          expected: 'Accepts age 18',
+        },
+      ],
+      {
+        controls: [{ feature_id: 'F_AGE', kind: 'number', min: 18, max: 99 }],
+        cases: [
+          {
+            id: 'TC-OTHER-1',
+            feature_id: 'F_OTHER',
+            title: 'Unrelated valid case',
+            expect_outcome: 'accept',
+          },
+        ],
+      },
+    );
+    const shallowWarnings = result.issues.filter((i) => i.code === 'shallow_happy_path_only');
+    assert.equal(shallowWarnings.length, 1);
+    assert.equal(shallowWarnings[0]?.severity, 'warning');
+    assert.equal(shallowWarnings[0]?.feature_id, 'F_AGE');
+  });
+
+  it('does not warn when existingCases already cover a reject case for the constrained feature', () => {
+    const result = validateDesign(
+      [
+        {
+          scenario_id: 'F_AGE.BOUNDARY.MIN',
+          feature_id: 'F_AGE',
+          method: 'boundary',
+          expect_outcome: 'accept',
+          expected: 'Accepts age 18',
+        },
+      ],
+      {
+        controls: [{ feature_id: 'F_AGE', kind: 'number', min: 18, max: 99 }],
+        cases: [
+          {
+            id: 'TC-AGE-NEG',
+            feature_id: 'F_AGE',
+            title: 'Rejects age below minimum',
+            expect_outcome: 'reject',
+          },
+        ],
+      },
+    );
+    const shallowWarnings = result.issues.filter((i) => i.code === 'shallow_happy_path_only');
+    assert.equal(shallowWarnings.length, 0);
   });
 });

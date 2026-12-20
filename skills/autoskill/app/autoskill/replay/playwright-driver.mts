@@ -142,6 +142,7 @@ export class PlaywrightDriver {
   private _inFlightRequests: Set<Request>;
   private _trackedPages: WeakSet<Page>;
   private _pendingDialog: PendingDialog | null = null;
+  private _pageCrashed = false;
 
   declare storage_state: PlaywrightDriver['storageState'];
   declare tab_action: PlaywrightDriver['tabAction'];
@@ -341,7 +342,18 @@ export class PlaywrightDriver {
   }
 
   async reset(state: StorageStateLike | null = null, { targetUrl = null }: { targetUrl?: string | null } = {}): Promise<void> {
-    if (this.context) {
+    if (this._pageCrashed) {
+      this._pageCrashed = false;
+      if (this.context) {
+        try {
+          await this.context.close();
+        } catch {
+          // Ignore errors while tearing down a crashed context.
+        }
+        this.context = null;
+      }
+      this.page = null;
+    } else if (this.context) {
       try {
         await this.context.close();
       } catch {
@@ -350,6 +362,10 @@ export class PlaywrightDriver {
       this.context = null;
     }
     if (!this.browser || (typeof this.browser.isConnected === 'function' && !this.browser.isConnected())) {
+      if (this._borrowedBrowser) {
+        this.browser = null;
+        throw new StepError('browser_crashed', '共享浏览器已断连或崩溃，需由主会话重建');
+      }
       try {
         await this.close();
       } catch {
@@ -427,6 +443,9 @@ export class PlaywrightDriver {
     this._inFlightRequests.clear();
     this.page = await this.context.newPage();
     this._bindPageNetwork(this.page);
+    if (typeof this.page.on === 'function') {
+      this.page.on('crash', () => { this._pageCrashed = true; });
+    }
     this.tabs = (await playwrightTabs(this.page as unknown as Parameters<typeof playwrightTabs>[0])) as unknown as PlaywrightTabManager;
     this.blocked = [];
     this._frameStack = [];
@@ -1055,6 +1074,9 @@ export class PlaywrightDriver {
       await openedPage.waitForLoadState('domcontentloaded', { timeout: Math.min(this.loadMs, 15000) }).catch(() => { /* ignore */ });
       if (!openedPage.isClosed()) {
         this.page = openedPage;
+        if (typeof openedPage.on === 'function') {
+          openedPage.on('crash', () => { this._pageCrashed = true; });
+        }
         this._frameStack = [];
         if (this.tabs?.known) {
           const existing = Object.values(this.tabs.known).includes(openedPage);

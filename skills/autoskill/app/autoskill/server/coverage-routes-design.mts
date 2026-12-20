@@ -651,7 +651,7 @@ function resolveDesignGateReady(
   const emptyInventory = inventory.features.length === 0 && inventory.controls.length === 0;
   if (emptyInventory && hasDesignContent) return true;
   const designGate = isJsonRecord(coverage.design_gate) ? coverage.design_gate : null;
-  return designGate?.passed !== false;
+  return designGate?.passed === true;
 }
 
 export function handleDesignReview(

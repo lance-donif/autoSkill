@@ -238,6 +238,23 @@ function hasNonHappyEdgePartition(scenarios: Record<string, unknown>[]): boolean
   });
 }
 
+function collectRejectFeaturesFromExistingCases(existingCases: readonly unknown[]): Set<string> {
+  const rejectFeatures = new Set<string>();
+  for (const item of existingCases) {
+    if (!isRecord(item)) continue;
+    const outcome = cleanText(item.expect_outcome).toLowerCase();
+    const caseType = cleanText(item.case_type || item.type).toLowerCase();
+    const ext = isRecord(item.extensions) ? item.extensions : {};
+    const binding = isRecord(ext.design_binding) ? ext.design_binding : {};
+    const bindingOutcome = cleanText(binding.expect_outcome).toLowerCase();
+    const isReject = outcome === 'reject' || bindingOutcome === 'reject' || caseType === 'negative';
+    if (!isReject) continue;
+    const fid = normalizeFeatureId(item.feature_id || binding.feature_id);
+    if (fid) rejectFeatures.add(fid);
+  }
+  return rejectFeatures;
+}
+
 function checkShallowHappyPath(
   scenarios: Record<string, unknown>[],
   controls: unknown[],
@@ -245,7 +262,39 @@ function checkShallowHappyPath(
   issues: DesignValidationIssue[],
 ): void {
   if (scenarios.length === 0) return;
-  if (Array.isArray(existingCases) && existingCases.length > 0) return;
+
+  const hasExistingCases = Array.isArray(existingCases) && existingCases.length > 0;
+  if (hasExistingCases) {
+    if (!Array.isArray(controls) || controls.length === 0) return;
+    const batchFeatures = new Set(
+      scenarios.map((sc) => normalizeFeatureId(sc.feature_id)).filter(Boolean),
+    );
+    const batchRejectFeatures = new Set(
+      scenarios
+        .filter((sc) => sc.expect_outcome === 'reject')
+        .map((sc) => normalizeFeatureId(sc.feature_id))
+        .filter(Boolean),
+    );
+    const existingRejectFeatures = collectRejectFeaturesFromExistingCases(existingCases);
+    const warnedFeatures = new Set<string>();
+
+    for (const rawCtrl of controls) {
+      if (!requiresRejectScenario(rawCtrl)) continue;
+      const ctrl = normalizeDesignControl(rawCtrl);
+      if (!ctrl || !ctrl.feature_id) continue;
+      const fid = ctrl.feature_id;
+      if (!batchFeatures.has(fid) || warnedFeatures.has(fid)) continue;
+      if (batchRejectFeatures.has(fid) || existingRejectFeatures.has(fid)) continue;
+      warnedFeatures.add(fid);
+      issues.push({
+        code: 'shallow_happy_path_only',
+        severity: 'warning',
+        feature_id: fid,
+        message: `Constrained feature "${fid}" in current batch has 0 reject/negative scenarios.`,
+      });
+    }
+    return;
+  }
 
   const rejectCount = scenarios.filter((sc) => sc.expect_outcome === 'reject').length;
   if (rejectCount > 0) return;

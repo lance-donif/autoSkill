@@ -8,7 +8,7 @@ if defined AUTOSKILL_DEV_NODE (
   set "AUTOSKILL_NODE=%AUTOSKILL_DEV_NODE%"
   goto :run
 )
-if not exist "%AUTOSKILL_HOME%..\..\package-lock.json" goto :missing
+if not exist "%AUTOSKILL_HOME%..\..\pnpm-lock.yaml" goto :missing
 set "AUTOSKILL_FOUND_NODE="
 for /f "delims=" %%I in ('where node 2^>nul') do (
   if not defined AUTOSKILL_FOUND_NODE set "AUTOSKILL_FOUND_NODE=%%I"
@@ -16,7 +16,7 @@ for /f "delims=" %%I in ('where node 2^>nul') do (
 if not defined AUTOSKILL_FOUND_NODE goto :missing
 set "AUTOSKILL_NODE=%AUTOSKILL_FOUND_NODE%"
 :run
-"%AUTOSKILL_NODE%" "%AUTOSKILL_HOME%app\autoskill\main.mjs" %*
+"%AUTOSKILL_NODE%" "%AUTOSKILL_HOME%app\autoskill\main.mts" %*
 exit /b %errorlevel%
 :missing
 echo {"error": "bundled runtime not found under vendor\\windows-x64. Use the complete Windows offline package; nothing is downloaded."}

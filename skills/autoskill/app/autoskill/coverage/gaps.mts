@@ -91,6 +91,15 @@ export const GAP_CATEGORIES = Object.freeze({
 
 const PERMISSION_PATTERN = /(无权限|权限不足|越权|未授权|未登录|401|403|forbidden|unauthorized|permission[_\s-]*denied|access[_\s-]*denied)/i;
 const PRIORITY_ORDER: Readonly<Record<GapPriority, number>> = Object.freeze({ P0: 0, P1: 1, P2: 2 });
+const CATEGORY_ORDER: Readonly<Record<string, number>> = Object.freeze({
+  [GAP_CATEGORIES.UNCOVERED_FEATURE]: 0,
+  [GAP_CATEGORIES.MISSING_SCENARIO]: 1,
+  [GAP_CATEGORIES.MISSING_BOUNDARY]: 2,
+  [GAP_CATEGORIES.UNEXECUTED_CASE]: 3,
+  [GAP_CATEGORIES.ASSERTIONLESS_CASE]: 4,
+  [GAP_CATEGORIES.UNVERIFIED_ITEM]: 5,
+  [GAP_CATEGORIES.UNREPLAYED_CASE]: 6,
+});
 
 function isPermissionBlocked(reason: unknown): boolean {
   return PERMISSION_PATTERN.test(String(reason || ''));
@@ -99,6 +108,9 @@ function isPermissionBlocked(reason: unknown): boolean {
 export function compareGapItems(a: GapItem, b: GapItem): number {
   const priorityDiff = (PRIORITY_ORDER[a.priority] ?? 9) - (PRIORITY_ORDER[b.priority] ?? 9);
   if (priorityDiff !== 0) return priorityDiff;
+  const catRankA = CATEGORY_ORDER[String(a.category || '')] ?? 99;
+  const catRankB = CATEGORY_ORDER[String(b.category || '')] ?? 99;
+  if (catRankA !== catRankB) return catRankA - catRankB;
   const categoryDiff = String(a.category || '').localeCompare(String(b.category || ''));
   if (categoryDiff !== 0) return categoryDiff;
   const featureDiff = String(a.feature_id || '').localeCompare(String(b.feature_id || ''));

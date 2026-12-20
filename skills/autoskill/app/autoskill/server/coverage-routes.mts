@@ -240,11 +240,27 @@ export function register(app: CoverageRouteApp): void {
       const openFeatures = inventory.features.filter(
         (f) => f.status !== 'verified' && f.status !== 'out_of_scope',
       );
+      const remainingPageSet = new Set<string>();
+      for (const f of openFeatures) {
+        const key = readOptionalString(f.page_url ?? f.url ?? f.route ?? f.route_pattern ?? f.page);
+        if (key) remainingPageSet.add(key);
+      }
+      const unverifiedRemainingPages = remainingPageSet.size > 0
+        ? remainingPageSet.size
+        : (openFeatures.length > 0 ? 1 : 0);
+      const remainingPages = ledger.unscanned_count + unverifiedRemainingPages;
+      const canComplete = openFeatures.length === 0 && ledger.unscanned_count === 0;
+      const completionMeta = {
+        remaining_pages: remainingPages,
+        unverified_remaining_pages: unverifiedRemainingPages,
+        can_complete: canComplete,
+      };
       const entryMeta = {
         total_entries: ledger.total,
         scanned_entries: ledger.scanned_count,
         unscanned_entries: ledger.unscanned_count,
         next_unscanned_urls: ledger.unscanned_urls.slice(0, useCompact ? Math.min(batchLimit, 10) : batchLimit),
+        ...completionMeta,
       };
       const rawControls = Array.isArray(inventory.controls) ? inventory.controls : [];
       const firstControl = rawControls[0] !== null && typeof rawControls[0] === 'object' && !Array.isArray(rawControls[0])

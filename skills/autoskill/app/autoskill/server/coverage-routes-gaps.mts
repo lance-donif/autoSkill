@@ -792,6 +792,34 @@ export function paginateCoverageGaps(
         }
       : qaDepthAudit,
     ...(useCompactGaps ? {} : { high_value_missing_gaps: highValueList }),
+    ...(isJsonRecord(cov.coverage_checklist)
+      ? {
+          coverage_checklist: useCompactGaps
+            ? {
+                policy: cov.coverage_checklist.policy,
+                total_pages: cov.coverage_checklist.total_pages,
+                completed_count: cov.coverage_checklist.completed_count,
+                remaining_count: cov.coverage_checklist.remaining_count,
+                blocked_or_excluded_count: cov.coverage_checklist.blocked_or_excluded_count,
+                remaining_pages: Array.isArray(cov.coverage_checklist.remaining_pages)
+                  ? cov.coverage_checklist.remaining_pages.slice(0, 10).map((item) => {
+                      const rec = asRecord(item);
+                      return {
+                        route: rec.route,
+                        status: rec.status,
+                        executed_cases: rec.executed_cases,
+                        gap_count: rec.gap_count,
+                      };
+                    })
+                  : [],
+                next_frontier: Array.isArray(cov.coverage_checklist.next_frontier)
+                  ? cov.coverage_checklist.next_frontier.slice(0, 10)
+                  : [],
+                invariant_ok: cov.coverage_checklist.invariant_ok,
+              }
+            : cov.coverage_checklist,
+        }
+      : {}),
   };
 }
 

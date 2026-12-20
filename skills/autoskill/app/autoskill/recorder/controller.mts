@@ -462,6 +462,21 @@ async function launch({ executablePath, stateFile, headed, ignoreHTTPSErrors, or
       try { return (await cdp.send('Target.getTargetInfo')).targetInfo.targetId; }
       finally { await cdp.detach(); }
     })().catch(() => null));
+    page.on('crash', () => {
+      const buf = state.diag.get(page);
+      if (buf) {
+        pushRing(buf.errors, {
+          kind: 'page_crash',
+          message: `页面标签页崩溃（${fromBrowserLoopbackUrl(page.url?.() || '') || 'unknown'}）`,
+          ts: Date.now(),
+        });
+      }
+      if (page === state.page) {
+        state.dialog = null;
+        const alive = context.pages().filter((p) => p !== page && !p.isClosed());
+        state.page = alive.at(-1);
+      }
+    });
     page.on('close', () => {
       state.tabs.delete(page);
       if (page === state.page) {
@@ -589,8 +604,16 @@ if (session && endpoint) {
           }
           socket.end(JSON.stringify({ data: await execute(request) ?? {} }));
         } catch (error) {
-          if (!state.context) await stop();
           const message = error instanceof Error ? error.message : String(error);
+          const isBrowserCrashed = /Browser closed|browser has been closed|Connection closed|ECONNRESET|Target page, context or browser has been closed/i.test(message)
+            || (error instanceof Error && error.name === 'TargetClosedError');
+          if (isBrowserCrashed) {
+            state.context = undefined;
+            await stop();
+            socket.end(JSON.stringify({ error: message.slice(0, 1500), code: 'browser_crashed' }));
+            return;
+          }
+          if (!state.context) await stop();
           socket.end(JSON.stringify({ error: message.slice(0, 1500) }));
         } finally { resetIdle(); }
       }).catch(() => { socket.destroy(); });

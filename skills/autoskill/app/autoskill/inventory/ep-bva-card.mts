@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 export type EpBvaSlotKind =
   | 'valid'
   | 'empty_required'
+  | 'whitespace_only'
   | 'min_minus_step'
   | 'min'
   | 'max'
@@ -15,13 +16,24 @@ export type EpBvaSlotKind =
   | 'maxlength'
   | 'maxlength_plus_1'
   | 'special_chars'
+  | 'format_invalid'
+  | 'pattern_invalid'
+  | 'date_before_min'
+  | 'date_min'
+  | 'date_max'
+  | 'date_after_max'
+  | 'date_invalid_format'
   | 'option_toggle'
+  | 'option_toggle_off'
   | 'disabled_readonly'
   | 'invalid_accept'
+  | 'file_empty'
+  | 'file_oversize'
   | 'submit_negative';
 
 export interface ControlCardInput {
   control_id: string;
+  feature_id?: string | null;
   label?: string | null;
   selector?: string | null;
   kind?: string | null;
@@ -34,6 +46,10 @@ export interface ControlCardInput {
   maxlength?: number | null;
   pattern?: string | null;
   accept?: string | null;
+  maxSize?: number | string | null;
+  max_size?: number | string | null;
+  maxFileSize?: number | string | null;
+  max_size_bytes?: number | null;
   disabled?: boolean | null;
   readonly?: boolean | null;
   multiple?: boolean | null;
@@ -79,6 +95,24 @@ export interface EpBvaBatchOptions {
   fallbackPageUrl?: string | null;
 }
 
+export interface EpBvaGapItem {
+  control_id: string;
+  feature_id: string;
+  kind: string;
+  slot_kind: EpBvaSlotKind;
+  expect: 'accept' | 'reject' | 'state';
+  sample?: string | number | boolean;
+  suggested_scenario_id: string;
+}
+
+export interface PageEpBvaGapManifest {
+  page_url: string;
+  total_required_slots: number;
+  covered_slots: number;
+  coverage_ratio: number;
+  missing_slots: EpBvaGapItem[];
+}
+
 const DISPLAY_ONLY_KINDS = new Set([
   'display',
   'heading',
@@ -90,6 +124,10 @@ const DISPLAY_ONLY_KINDS = new Set([
 ]);
 
 const NUMERIC_KINDS = new Set(['number', 'range', 'slider']);
+
+const DATE_KINDS = new Set(['date', 'datetime-local', 'time', 'month', 'week']);
+
+const FORMAT_KINDS = new Set(['email', 'url', 'tel']);
 
 const TEXT_LIKE_KINDS = new Set([
   'text',
@@ -160,6 +198,70 @@ function normalizeOptions(options: readonly string[] | null | undefined): string
   return normalized.sort();
 }
 
+function resolveDeclaredFileSizeLimit(control: ControlCardInput): number | string | null {
+  const bytes = toFiniteNumber(control.max_size_bytes);
+  if (bytes !== null && bytes > 0) return bytes;
+  const raw = normalizeNullableString(control.maxSize ?? control.max_size ?? control.maxFileSize);
+  return raw;
+}
+
+function shiftDateSample(kind: string, raw: string, delta: -1 | 1): string {
+  if (kind === 'date') {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
+    if (match) {
+      const dt = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]) + delta));
+      return dt.toISOString().slice(0, 10);
+    }
+  }
+  if (kind === 'month') {
+    const match = /^(\d{4})-(\d{2})$/.exec(raw);
+    if (match) {
+      const dt = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1 + delta, 1));
+      return dt.toISOString().slice(0, 7);
+    }
+  }
+  if (kind === 'time') {
+    const match = /^(\d{2}):(\d{2})$/.exec(raw);
+    if (match) {
+      const total = Number(match[1]) * 60 + Number(match[2]) + delta;
+      if (total >= 0 && total < 1440) {
+        const hh = String(Math.floor(total / 60)).padStart(2, '0');
+        const mm = String(total % 60).padStart(2, '0');
+        return `${hh}:${mm}`;
+      }
+    }
+  }
+  if (kind === 'week') {
+    const match = /^(\d{4})-W(\d{2})$/i.exec(raw);
+    if (match) {
+      const next = Number(match[2]) + delta;
+      if (next >= 1 && next <= 52) {
+        return `${match[1]}-W${String(next).padStart(2, '0')}`;
+      }
+    }
+  }
+  return delta < 0 ? `<${raw}` : `>${raw}`;
+}
+
+function invalidDateSample(kind: string): string {
+  if (kind === 'time') return '99:99';
+  if (kind === 'month') return '2026-13';
+  if (kind === 'week') return '2026-W99';
+  if (kind === 'datetime-local') return '2026-13-45T99:99';
+  return '2026-13-45';
+}
+
+function invalidFormatSample(kind: string): string {
+  if (kind === 'email') return 'not-an-email';
+  if (kind === 'url') return 'not-a-url';
+  if (kind === 'tel') return 'abc';
+  return 'invalid';
+}
+
+function sanitizeScenarioToken(value: string): string {
+  return value.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+}
+
 export function computeConstraintSnapshotHash(control: ControlCardInput): string {
   const payload = {
     control_id: cleanString(control.control_id),
@@ -173,6 +275,7 @@ export function computeConstraintSnapshotHash(control: ControlCardInput): string
     maxlength: toFiniteNumber(control.maxlength),
     pattern: normalizeNullableString(control.pattern),
     accept: normalizeNullableString(control.accept),
+    max_size: resolveDeclaredFileSizeLimit(control),
     disabled: control.disabled === true,
     readonly: control.readonly === true,
     multiple: control.multiple === true,
@@ -256,6 +359,52 @@ export function deriveEpBvaSlots(control: ControlCardInput): EpBvaSlot[] {
     return slots;
   }
 
+  if (DATE_KINDS.has(kind)) {
+    const minDate = normalizeNullableString(control.min);
+    const maxDate = normalizeNullableString(control.max);
+    if (minDate) {
+      slots.push({
+        slot_kind: 'date_before_min',
+        expect: 'reject',
+        sample: shiftDateSample(kind, minDate, -1),
+        note: `Before min (${minDate})`,
+      });
+      slots.push({
+        slot_kind: 'date_min',
+        expect: 'accept',
+        sample: minDate,
+        note: `At min (${minDate})`,
+      });
+    }
+    if (maxDate) {
+      slots.push({
+        slot_kind: 'date_max',
+        expect: 'accept',
+        sample: maxDate,
+        note: `At max (${maxDate})`,
+      });
+      slots.push({
+        slot_kind: 'date_after_max',
+        expect: 'reject',
+        sample: shiftDateSample(kind, maxDate, 1),
+        note: `After max (${maxDate})`,
+      });
+    }
+    slots.push({
+      slot_kind: 'date_invalid_format',
+      expect: 'reject',
+      sample: invalidDateSample(kind),
+      note: `Invalid ${kind} format`,
+    });
+    slots.push({
+      slot_kind: 'valid',
+      expect: 'accept',
+      ...(minDate || maxDate ? { sample: minDate ?? maxDate ?? undefined } : {}),
+      note: `Valid ${kind} value`,
+    });
+    return slots;
+  }
+
   if (TEXT_LIKE_KINDS.has(kind)) {
     const minLen = toFiniteNumber(control.minlength);
     const maxLen = toFiniteNumber(control.maxlength);
@@ -265,6 +414,14 @@ export function deriveEpBvaSlots(control: ControlCardInput): EpBvaSlot[] {
       expect: 'accept',
       note: 'Valid representative input',
     });
+    if (control.required === true) {
+      slots.push({
+        slot_kind: 'whitespace_only',
+        expect: 'reject',
+        sample: '   ',
+        note: 'Whitespace-only rejected',
+      });
+    }
     if (minLen !== null && minLen > 0) {
       slots.push({
         slot_kind: 'minlength_minus_1',
@@ -293,6 +450,22 @@ export function deriveEpBvaSlots(control: ControlCardInput): EpBvaSlot[] {
         note: `Length ${maxLen + 1} (> maxlength ${maxLen})`,
       });
     }
+    if (FORMAT_KINDS.has(kind)) {
+      slots.push({
+        slot_kind: 'format_invalid',
+        expect: 'reject',
+        sample: invalidFormatSample(kind),
+        note: `Invalid ${kind} format`,
+      });
+    }
+    if (normalizeNullableString(control.pattern)) {
+      slots.push({
+        slot_kind: 'pattern_invalid',
+        expect: 'reject',
+        sample: '___invalid_pattern___',
+        note: 'Violates pattern',
+      });
+    }
     slots.push({
       slot_kind: 'special_chars',
       expect: 'reject',
@@ -304,13 +477,41 @@ export function deriveEpBvaSlots(control: ControlCardInput): EpBvaSlot[] {
 
   if (CHOICE_KINDS.has(kind)) {
     const opts = normalizeOptions(control.options);
+    if (kind === 'checkbox' || kind === 'switch') {
+      slots.push({
+        slot_kind: 'option_toggle',
+        expect: 'state',
+        sample: opts.length > 0 ? opts[0] : true,
+        note: 'Toggle on',
+      });
+      slots.push({
+        slot_kind: 'option_toggle_off',
+        expect: 'state',
+        sample: false,
+        note: 'Toggle off',
+      });
+      return slots;
+    }
+
+    const representative = opts.slice(0, 3);
+    if (representative.length > 0) {
+      for (const opt of representative) {
+        slots.push({
+          slot_kind: 'option_toggle',
+          expect: 'state',
+          sample: opt,
+          note: control.multiple === true ? `Select "${opt}"` : `Pick "${opt}"`,
+        });
+      }
+      return slots;
+    }
+
     slots.push({
       slot_kind: 'option_toggle',
       expect: 'state',
-      ...(opts.length > 0 ? { sample: opts[0] } : {}),
       note: control.multiple === true
-        ? 'Toggle multiple options and verify downstream state'
-        : 'Toggle option/state and verify non-self-echo effect',
+        ? 'Toggle multiple options'
+        : 'Toggle option/state',
     });
     return slots;
   }
@@ -333,6 +534,21 @@ export function deriveEpBvaSlots(control: ControlCardInput): EpBvaSlot[] {
           note: `Reject file outside accept="${accept}"`,
         });
       }
+    }
+    slots.push({
+      slot_kind: 'file_empty',
+      expect: 'reject',
+      sample: 0,
+      note: 'Reject 0-byte file',
+    });
+    const sizeLimit = resolveDeclaredFileSizeLimit(control);
+    if (sizeLimit !== null) {
+      slots.push({
+        slot_kind: 'file_oversize',
+        expect: 'reject',
+        sample: sizeLimit,
+        note: `Reject file over ${sizeLimit}`,
+      });
     }
     return slots;
   }
@@ -424,5 +640,81 @@ export function buildEpBvaBatchCard(
     remaining_count: remainingCount,
     total_changed_count: changedCards.length,
     max_controls_per_card: maxControlsPerCard,
+  };
+}
+
+export function buildPageEpBvaGapManifest(
+  pageUrl: string,
+  controls: readonly ControlCardInput[],
+  coveredKeys: ReadonlySet<string> | readonly string[] = [],
+): PageEpBvaGapManifest {
+  const coveredSet = coveredKeys instanceof Set ? coveredKeys : new Set(coveredKeys);
+  const resolvedPageUrl =
+    cleanString(pageUrl)
+    || controls.map((c) => cleanString(c.page_url) || cleanString(c.url) || cleanString(c.route)).find(Boolean)
+    || '';
+
+  let totalRequiredSlots = 0;
+  let coveredSlots = 0;
+  const missingSlots: EpBvaGapItem[] = [];
+
+  for (const control of controls) {
+    const controlId = cleanString(control.control_id);
+    if (!controlId) continue;
+    const slots = deriveEpBvaSlots(control);
+    if (slots.length === 0) continue;
+
+    const featureId = cleanString(control.feature_id) || controlId;
+    const kind = resolveNormalizedKind(control);
+    const kindCounts = new Map<EpBvaSlotKind, number>();
+    for (const slot of slots) {
+      kindCounts.set(slot.slot_kind, (kindCounts.get(slot.slot_kind) ?? 0) + 1);
+    }
+
+    for (const slot of slots) {
+      totalRequiredSlots += 1;
+      const baseKey = `${controlId}:${slot.slot_kind}`;
+      const sampleKey = slot.sample !== undefined ? `${baseKey}:${String(slot.sample)}` : '';
+      const isRepeatedKind = (kindCounts.get(slot.slot_kind) ?? 0) > 1;
+      const isCovered = isRepeatedKind
+        ? (sampleKey !== '' && coveredSet.has(sampleKey))
+        : (coveredSet.has(baseKey) || (sampleKey !== '' && coveredSet.has(sampleKey)));
+
+      if (isCovered) {
+        coveredSlots += 1;
+        continue;
+      }
+
+      const fidToken = sanitizeScenarioToken(featureId) || 'CTRL';
+      const slotToken = sanitizeScenarioToken(slot.slot_kind);
+      const sampleToken = isRepeatedKind && slot.sample !== undefined
+        ? sanitizeScenarioToken(String(slot.sample))
+        : '';
+      const suggestedScenarioId = sampleToken
+        ? `${fidToken}.${slotToken}.${sampleToken}`
+        : `${fidToken}.${slotToken}`;
+
+      missingSlots.push({
+        control_id: controlId,
+        feature_id: featureId,
+        kind,
+        slot_kind: slot.slot_kind,
+        expect: slot.expect,
+        ...(slot.sample !== undefined ? { sample: slot.sample } : {}),
+        suggested_scenario_id: suggestedScenarioId,
+      });
+    }
+  }
+
+  const coverageRatio = totalRequiredSlots === 0
+    ? 1
+    : Number((coveredSlots / totalRequiredSlots).toFixed(4));
+
+  return {
+    page_url: resolvedPageUrl,
+    total_required_slots: totalRequiredSlots,
+    covered_slots: coveredSlots,
+    coverage_ratio: coverageRatio,
+    missing_slots: missingSlots,
   };
 }

@@ -12,6 +12,7 @@ import { tryLock } from './native-locks.mts';
 import * as paths from './paths.mts';
 import * as projects from './projects.mts';
 import * as ir from './replay/ir.mts';
+import { classifyBrowserFailure } from './replay/ui-actions.mts';
 import * as ui from './replay/ui.mts';
 import * as runtimeIdentity from './runtime-identity.mts';
 import * as runtimeLog from './runtime-log.mts';
@@ -194,6 +195,27 @@ function caseRunLabel(caseObj: RunnerCase, prerequisite: boolean, isChosen: bool
   return caseObj.title ?? caseObj.id;
 }
 
+const BROWSER_FAILURE_KINDS = new Set(['browser_crashed', 'page_crashed', 'page_timeout']);
+const MAX_CONSECUTIVE_BROWSER_CRASHES = 3;
+
+function detectOutcomeBrowserFailure(outcome: RunnerOutcome): 'browser_crashed' | 'page_crashed' | 'page_timeout' | null {
+  const cat = String(outcome.category ?? '');
+  if (BROWSER_FAILURE_KINDS.has(cat)) {
+    return cat as 'browser_crashed' | 'page_crashed' | 'page_timeout';
+  }
+  const blockerCat = String(outcome.execution_blocker?.category ?? '');
+  if (BROWSER_FAILURE_KINDS.has(blockerCat)) {
+    return blockerCat as 'browser_crashed' | 'page_crashed' | 'page_timeout';
+  }
+  if (outcome.status === 'Pass') return null;
+  return classifyBrowserFailure(outcome.reason || outcome.actual || '');
+}
+
+function hasBusinessStepProgress(outcome: RunnerOutcome): boolean {
+  const steps = Array.isArray(outcome.steps) ? outcome.steps : [];
+  return steps.some((step) => step?.status === 'done' && !step.entry);
+}
+
 async function executeSinglePlannedCase({
   run, caseId, prerequisite, isChosen, session, outcomes, pending, counts,
 }: {
@@ -205,9 +227,9 @@ async function executeSinglePlannedCase({
   outcomes: Map<string, RunnerOutcome>;
   pending: Map<string, [boolean, string, number]>;
   counts: RunnerCounts;
-}): Promise<void> {
+}): Promise<{ failureKind: 'browser_crashed' | 'page_crashed' | 'page_timeout' | null; hasProgress: boolean }> {
   const caseObj = session.cases[caseId];
-  if (!caseObj) return;
+  if (!caseObj) return { failureKind: null, hasProgress: false };
   database.update('runs', run.id, { current: caseRunLabel(caseObj, prerequisite, isChosen) });
   const startedAt = database.now();
   const workerStartedAt = nextWorkerStartedAt();
@@ -216,6 +238,12 @@ async function executeSinglePlannedCase({
     ? blocked(`前置用例 ${broken}「${session.cases[broken]?.title ?? broken}」未通过，本用例没有执行`, 'prerequisite_failed')
     : await session.runOne(caseObj);
   const outcome = await session.summarize(caseObj, rawOutcome);
+  const failureKind = broken ? null : detectOutcomeBrowserFailure(outcome);
+  if (failureKind) {
+    outcome.quarantined = true;
+    outcome.quarantine_reason = failureKind;
+    session._postLoginLive = null;
+  }
   outcomes.set(caseId, outcome);
   if (caseObj.extensions?.postconditions?.length) {
     pending.set(caseId, [prerequisite, startedAt, workerStartedAt]);
@@ -233,6 +261,7 @@ async function executeSinglePlannedCase({
     counts[bucket] += 1;
     database.update('runs', run.id, counts);
   }
+  return { failureKind, hasProgress: hasBusinessStepProgress(outcome) };
 }
 
 function resolveFinalRunStatus(interrupted: boolean, counts: RunnerCounts): string {
@@ -555,11 +584,13 @@ async function runCases(
   session: Session,
   counts: RunnerCounts,
   { taskStateMod = null }: { taskStateMod?: RunnerTaskStateMod | null } = {},
-): Promise<string> {
+): Promise<{ status: string; reason: string }> {
   const outcomes = new Map<string, RunnerOutcome>();
   const pending = new Map<string, [boolean, string, number]>();
   const chosenSet = new Set<string>(chosen);
   let interrupted = false;
+  let environmentDown = false;
+  let consecutiveBrowserCrashes = 0;
   const plan = buildExecutionPlanForSession(chosen, session);
 
   const dependedOnIds = new Set<string>(
@@ -582,12 +613,21 @@ async function runCases(
       interrupted = true;
       break;
     }
-    await executeSinglePlannedCase({
+    const { failureKind, hasProgress } = await executeSinglePlannedCase({
       run, caseId, prerequisite, isChosen: chosenSet.has(caseId), session, outcomes, pending, counts,
     });
+    if (failureKind === 'browser_crashed' && !hasProgress) {
+      consecutiveBrowserCrashes += 1;
+      if (consecutiveBrowserCrashes >= MAX_CONSECUTIVE_BROWSER_CRASHES) {
+        environmentDown = true;
+        break;
+      }
+    } else {
+      consecutiveBrowserCrashes = 0;
+    }
   }
 
-  if (!interrupted && parallelPlan.length > 0) {
+  if (!interrupted && !environmentDown && parallelPlan.length > 0) {
     const concurrency = caseReplayConcurrency();
     const firstParallel = parallelPlan[0];
     if (parallelPlan.length === 1 && firstParallel) {
@@ -619,7 +659,13 @@ async function runCases(
   await finalizePendingPostconditions(run, plan, pending, outcomes, session, taskStateMod);
   recomputeRunCounts(chosen, outcomes, counts);
   database.update('runs', run.id, counts);
-  return resolveFinalRunStatus(interrupted, counts);
+  if (environmentDown) {
+    return {
+      status: 'Blocked',
+      reason: `environment_down: 连续 ${MAX_CONSECUTIVE_BROWSER_CRASHES} 条用例在无业务步骤进展前触发 browser_crashed，已熔断批次`,
+    };
+  }
+  return { status: resolveFinalRunStatus(interrupted, counts), reason: '' };
 }
 
 function classifyRunnerException(error: unknown, runId: string, projectId: string, started: number): string {
@@ -681,7 +727,9 @@ async function executeClaimed(
     session = new Session(run, Boolean(run.force_login));
     activeSessions.set(runId, session);
     session.startCancelWatch();
-    final = await secrets.withValues(session.manifest.credentials, () => runCases(run, chosen, session as Session, counts, { taskStateMod })) as string;
+    const runOutcome = await secrets.withValues(session.manifest.credentials, () => runCases(run, chosen, session as Session, counts, { taskStateMod })) as { status: string; reason: string };
+    final = runOutcome.status;
+    if (runOutcome.reason) reason = runOutcome.reason;
   } catch (error) {
     final = 'Blocked';
     reason = classifyRunnerException(error, runId, run.project_id, started);

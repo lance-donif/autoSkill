@@ -430,6 +430,24 @@ function scrubErrorDetail(error: unknown): string {
   return String(scrubText(cleaned, 160 as unknown as Parameters<typeof scrubText>[1]));
 }
 
+export type BrowserFailureKind = 'browser_crashed' | 'page_crashed' | 'page_timeout';
+
+const BROWSER_CRASHED_RE = /Browser closed|browser has been closed|Connection closed|ECONNRESET|Target page, context or browser has been closed/i;
+const PAGE_CRASHED_RE = /Target crashed|Page crashed|page crashed/i;
+const PAGE_TIMEOUT_RE = /Timeout|ERR_TIMED_OUT|ETIMEDOUT/i;
+
+export function classifyBrowserFailure(error: unknown): BrowserFailureKind | null {
+  if (error === null || error === undefined) return null;
+  const err = error as { name?: unknown; message?: unknown; code?: unknown } | null | undefined;
+  const text = typeof error === 'string'
+    ? error
+    : `${String(err?.name ?? '')}\n${String(err?.code ?? '')}\n${String(err?.message ?? '')}`;
+  if (BROWSER_CRASHED_RE.test(text)) return 'browser_crashed';
+  if (PAGE_CRASHED_RE.test(text)) return 'page_crashed';
+  if (PAGE_TIMEOUT_RE.test(text)) return 'page_timeout';
+  return null;
+}
+
 export function classify(error: unknown, driver: UiDriver | null = null): [string, string] {
   try {
     checkCancel(driver);
@@ -449,7 +467,14 @@ export function classify(error: unknown, driver: UiDriver | null = null): [strin
     if (errMsg.includes('标签页')) return [TIMEOUT, errMsg];
     return [TIMEOUT, '操作超时：元素没有在限定时间内变为可操作'];
   }
+  const browserFailure = classifyBrowserFailure(error);
   const detail = scrubErrorDetail(error);
+  if (browserFailure) {
+    const label = browserFailure === 'browser_crashed'
+      ? '浏览器已崩溃或断连'
+      : (browserFailure === 'page_crashed' ? '页面标签页已崩溃' : '页面请求或操作超时');
+    return [browserFailure, detail ? `${label}：${name}（${detail}）` : `${label}：${name}`];
+  }
   return [ENVIRONMENT, detail ? `浏览器执行出错：${name}（${detail}）` : `浏览器执行出错：${name}`];
 }
 

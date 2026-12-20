@@ -554,7 +554,7 @@ const COVERAGE_NEXT_ACTION_DEFAULTS: Readonly<Record<string, string>> = Object.f
   'design.generate': '调 design.review 评审并锁定 design_version / design_hash；遗漏场景用 design.append 补充',
   'design.review': '评审通过后按 active_case_id / next_pending_feature 逐条执行并 case.submit',
   'design.append': '追加后调 design.review 确认最新设计版本，再继续执行未测用例',
-  'coverage.status': '有缺口时调 coverage.gaps 查看优先补测项；覆盖达标后调 regression.prepare 或 report.build',
+  'coverage.status': '有缺口时调 coverage.gaps 补测；仅当 remaining_pages===0 && design_coverage===100% 或显式 blocked_reason 时才可出报 report.build',
   'coverage.gaps': '按缺口优先级补齐设计（design.append）并逐条实测 case.submit',
   'regression.prepare': '回归集已就绪，按需调 run.start(family:"replay") 执行回归，全部完成后调 report.build',
 });
@@ -623,7 +623,20 @@ function compactGateSummary(gate: unknown): JsonRecord | undefined {
 }
 
 function copyScalarSummaryFields(summary: JsonRecord, data: JsonRecord): void {
-  for (const field of ['status', 'approved', 'ready', 'regression_id', 'run_id', 'message', 'reason']) {
+  for (const field of [
+    'status',
+    'approved',
+    'ready',
+    'full_gate_passed',
+    'gate_scope',
+    'can_complete',
+    'remaining_pages',
+    'design_coverage',
+    'regression_id',
+    'run_id',
+    'message',
+    'reason',
+  ]) {
     const val = data[field];
     if (typeof val === 'string' && val.trim()) summary[field] = truncateText(val.trim(), 200);
     else if (typeof val === 'boolean' || typeof val === 'number') summary[field] = val;
@@ -848,7 +861,8 @@ function groupDesignReviewIssues(issues: unknown[]): JsonRecord {
 }
 
 function finishCoverageSummary(value: JsonRecord, data: JsonRecord, summary: JsonRecord): JsonRecord {
-  if (value.operation === 'design.review' && data.approved === false) {
+  const op = typeof value.operation === 'string' ? value.operation : '';
+  if (op === 'design.review' && data.approved === false) {
     const validationRec = asRecord(data.validation);
     const issues = Array.isArray(validationRec?.issues) ? validationRec.issues : [];
     summary.validation = groupDesignReviewIssues(issues);
@@ -859,7 +873,22 @@ function finishCoverageSummary(value: JsonRecord, data: JsonRecord, summary: Jso
     summary.next_action = '按 validation.by_category 逐类修正问题与分支配额缺口后重审 design.review，获批前勿执行';
     return { ...value, data: summary };
   }
-  const op = typeof value.operation === 'string' ? value.operation : '';
+  if (op === 'design.review' && data.full_gate_passed === false) {
+    summary.next_action = '仅微批次冻结，全站未满，禁结束，继续 inventory.next 补测';
+    return {
+      ...value,
+      ...(typeof value.reason === 'string' ? { reason: truncateText(value.reason, 220) } : {}),
+      data: summary,
+    };
+  }
+  if (data.can_complete === false) {
+    summary.next_action = '未达全站完成条件，禁提前收工';
+    return {
+      ...value,
+      ...(typeof value.reason === 'string' ? { reason: truncateText(value.reason, 220) } : {}),
+      data: summary,
+    };
+  }
   const rawNext = data.next_action ?? data.recommended_action ?? COVERAGE_NEXT_ACTION_DEFAULTS[op];
   summary.next_action = truncateText(String(rawNext ?? ''), 220);
   return {

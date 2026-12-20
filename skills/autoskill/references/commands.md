@@ -12,7 +12,7 @@
 
 ## 最小示例
 
-全站先盘点冻结（有控件禁只交 `reload+text`；功能流/状态/校验/负向优先于纯样式，禁宽泛 `css=body` `contains`，用容器+count/delta）：
+全站盘点冻结（有控件禁只交 `reload+text`；功能/状态/校验/负向优先，禁 `css=body` `contains`，用容器+count/delta）：
 
 ```sh
 autoskill --session qa1 plan write shop --file - <<'EOF'
@@ -26,12 +26,13 @@ autoskill --session qa1 check contains testid=result-list 订单A
 autoskill --session qa1 record stop --title 搜索订单 --wait
 ```
 
-读[三级设计](test-cases/SKILL.md)，增量 `plan append <项目> --file -`，关联 `plan link`/`plan mark`/`plan sync`。
-提交 `case submit <项目> --file - --plan <号> --wait`（`--update`/`--update-expected`）；快捷 `qa start`/`qa find`/`qa probe`/`qa act`/`qa batch`（多步连续 CLI 操作优先用 `qa batch`）/`qa verify`/`qa finish`；重登 `login <项目> --force`。
+读[三级设计](test-cases/SKILL.md)，增量 `plan append <项目> --file -`，`plan link`/`mark`/`sync`。
+提交 `case submit <项目> --file - --plan <号> --wait`(`--update`/`--update-expected`)；`qa start`/`find`/`probe`/`act`/`batch`/`verify`/`finish`；`login <项目> --force`。
 
 ## 回放与运维
 
-- 钻取(默认`compact=true`,禁`full=true`):L0`coverage.status`→`tree[]`(node_id/route/total/passed/failed/gap_count)；L1带`node_id|route|feature_id`查`coverage.gaps`；L2`inventory.next`→`ep_bva_card`；L3`read(run)`仅`failed_or_blocked`。
+- 钻取(`compact=true`,禁`full=true`):L0`coverage.status`→`tree[]`；L1`node_id|route|feature_id`→`coverage.gaps`；L2`inventory.next`→`ep_bva_card`(核`remaining_pages`/`can_complete`)；L3`read(run)`。
+- 门禁：`batch_only`/`full_gate_passed:false`禁收工；压缩带`remaining_pages,blocked_reason`；`coverage_incomplete`逐页附`blocked_reason`。
 - `run <项目> --case <ID> [--environment <env> --account <acc> --inputs <JSON>] --headless --async`，`run-status <ID> --brief --wait`。
 - `failure-context <项目> --run <run_id> --execution-attempt <execution_attempt_id> --case <case_id>`[取证](diagnosis-knowledge.md)。
 - `plan coverage <项目>`→`plan show <项目> --strict`→`report <项目> --full`(`--allow-partial`)，`task-report <ID> --deliver-to <目录>`(`--retry`)。
@@ -45,5 +46,5 @@ autoskill --session qa1 record stop --title 搜索订单 --wait
 
 ## CMD 与 PowerShell（退出码 0/1/2/3）
 
-- 退出码：`0`过 `1`未过 `2`参数/阻塞/超时 `3`缺运行时。`--runtime-context`/`--host-session`/`--session`。
-- PowerShell 禁 `<<'EOF'`（改 `@'...'@ |`），`'@e5'`/`$` 单引号；PS 5.1 设 `$OutputEncoding=[Text.UTF8Encoding]::new($false)`，查 `$LASTEXITCODE`。
+- 退出码：`0`过 `1`未过 `2`阻塞 `3`缺运行时。`--runtime-context`/`--host-session`/`--session`。
+- PowerShell 禁 `<<'EOF'`（改 `@'...'@ |`），`'@e5'`/`$` 单引号；PS5.1 设 `$OutputEncoding=[Text.UTF8Encoding]::new($false)`，查 `$LASTEXITCODE`。

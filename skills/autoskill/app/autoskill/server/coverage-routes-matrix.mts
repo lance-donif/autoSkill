@@ -112,6 +112,7 @@ interface ProjectCoverageFull extends JsonRecord {
   unknown_constraints: unknown[];
   qa_depth_audit: JsonRecord | null;
   high_value_missing_gaps: unknown[];
+  coverage_checklist?: CoverageChecklist;
 }
 
 export function supplementMissingObligationScenarios(
@@ -341,6 +342,13 @@ function computeProjectCoverage(
   const gates = asRecord(evaluation.gates);
   const obligations = asRecord(evaluation.obligations);
 
+  const gapsRecord = asRecord(evaluation.gaps);
+  const coverageChecklist = buildCoverageChecklist({
+    inventory,
+    matrix: evaluation.matrix,
+    gaps: gapsRecord,
+  });
+
   return {
     project_id: projectId,
     task_id: lifecycle.task_id,
@@ -350,7 +358,7 @@ function computeProjectCoverage(
     metrics: evaluation.metrics,
     summary: enrichedSummary,
     matrix: evaluation.matrix,
-    gaps: asRecord(evaluation.gaps),
+    gaps: gapsRecord,
     pass_rate: evaluation.pass_rate ?? null,
     blocked: evaluation.blocked ?? null,
     unverified: evaluation.unverified ?? null,
@@ -364,6 +372,7 @@ function computeProjectCoverage(
     high_value_missing_gaps: Array.isArray(qaDepthAudit?.high_value_missing_gaps)
       ? qaDepthAudit.high_value_missing_gaps
       : [],
+    coverage_checklist: coverageChecklist,
   };
 }
 
@@ -451,6 +460,332 @@ function canSummarizeMatrix(cov: ProjectCoverageFull): boolean {
     && isJsonRecord(cov.metrics);
 }
 
+export type ChecklistPageStatus =
+  | 'unvisited'
+  | 'discovered_unexecuted'
+  | 'partial_ep_bva'
+  | 'completed'
+  | 'blocked_or_excluded';
+
+export interface CoverageChecklistPage {
+  route: string;
+  status: ChecklistPageStatus;
+  executed_cases: number;
+  total_cases: number;
+  passed_cases: number;
+  failed_cases: number;
+  gap_count: number;
+  blocked_count: number;
+  out_of_scope_count: number;
+  sources: string[];
+}
+
+export interface CoverageChecklistCompactPage {
+  route: string;
+  status: ChecklistPageStatus;
+  executed_cases: number;
+  gap_count: number;
+}
+
+export interface CoverageChecklist {
+  policy: 'unvisited-first';
+  total_pages: number;
+  completed_count: number;
+  remaining_count: number;
+  blocked_or_excluded_count: number;
+  completed_pages: CoverageChecklistPage[];
+  remaining_pages: CoverageChecklistPage[];
+  next_frontier: string[];
+  invariant_ok: boolean;
+}
+
+export interface CoverageChecklistCompact {
+  policy: 'unvisited-first';
+  total_pages: number;
+  completed_count: number;
+  remaining_count: number;
+  blocked_or_excluded_count: number;
+  remaining_pages: CoverageChecklistCompactPage[];
+  next_frontier: string[];
+  invariant_ok: boolean;
+}
+
+const REMAINING_STATUS_ORDER: Readonly<Record<string, number>> = Object.freeze({
+  unvisited: 0,
+  discovered_unexecuted: 1,
+  partial_ep_bva: 2,
+});
+
+const TREE_NODE_TIER_ORDER: Readonly<Record<ChecklistPageStatus, number>> = Object.freeze({
+  unvisited: 0,
+  discovered_unexecuted: 1,
+  partial_ep_bva: 2,
+  completed: 2,
+  blocked_or_excluded: 2,
+});
+
+interface MutableChecklistAcc {
+  route: string;
+  executed_cases: number;
+  total_cases: number;
+  passed_cases: number;
+  failed_cases: number;
+  gap_count: number;
+  blocked_count: number;
+  out_of_scope_count: number;
+  inventory_out_of_scope: boolean;
+  inventory_blocked: boolean;
+  sources: Set<string>;
+}
+
+function isNavigableInventoryRoute(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (/^javascript:/i.test(trimmed)) return false;
+  if (trimmed === '#') return false;
+  return true;
+}
+
+function extractRouteFromEntry(entry: unknown, includeLinkTargets: boolean): string {
+  if (typeof entry === 'string') {
+    return isNavigableInventoryRoute(entry) ? normalizeRouteOrKey(entry) : '';
+  }
+  if (!isJsonRecord(entry)) return '';
+  const candidates: unknown[] = [entry.route, entry.page_url, entry.url, entry.page, entry.path];
+  if (includeLinkTargets) {
+    candidates.push(entry.href, entry.target_url, entry.target, entry.to);
+  }
+  for (const cand of candidates) {
+    const raw = nonEmptyStr(cand);
+    if (isNavigableInventoryRoute(raw)) {
+      return normalizeRouteOrKey(raw);
+    }
+  }
+  return '';
+}
+
+function classifyChecklistPageStatus(acc: MutableChecklistAcc): ChecklistPageStatus {
+  if (acc.total_cases > 0 && acc.out_of_scope_count === acc.total_cases) {
+    return 'blocked_or_excluded';
+  }
+  if (acc.total_cases > 0 && acc.blocked_count > 0 && acc.executed_cases === 0) {
+    return 'blocked_or_excluded';
+  }
+  if (acc.total_cases === 0 && (acc.inventory_out_of_scope || acc.inventory_blocked)) {
+    return 'blocked_or_excluded';
+  }
+  if (acc.total_cases === 0) {
+    return 'unvisited';
+  }
+  if (acc.executed_cases === 0) {
+    return 'discovered_unexecuted';
+  }
+  const activeCases = Math.max(0, acc.total_cases - acc.out_of_scope_count - acc.blocked_count);
+  if (
+    activeCases > 0
+    && acc.executed_cases >= activeCases
+    && acc.passed_cases >= activeCases
+    && acc.failed_cases === 0
+    && acc.gap_count === 0
+  ) {
+    return 'completed';
+  }
+  return 'partial_ep_bva';
+}
+
+function isMatrixRowExecuted(row: JsonRecord): boolean {
+  const status = nonEmptyStr(row.status).toLowerCase();
+  if (status === 'covered_pass' || status === 'covered_fail' || status === 'unverified') return true;
+  if (row.passed === true || row.failed === true) return true;
+  const execution = nonEmptyStr(row.execution).toLowerCase();
+  if (execution && execution !== 'not_run' && execution !== 'undesigned' && execution !== 'blocked') {
+    return true;
+  }
+  const executionStatus = nonEmptyStr(row.execution_status).toLowerCase();
+  if (executionStatus && executionStatus !== 'not_run' && executionStatus !== 'blocked') {
+    return true;
+  }
+  return false;
+}
+
+function isMatrixRowBlocked(row: JsonRecord): boolean {
+  const status = nonEmptyStr(row.status).toLowerCase();
+  const execution = nonEmptyStr(row.execution).toLowerCase();
+  const executionStatus = nonEmptyStr(row.execution_status).toLowerCase();
+  return status === 'blocked' || execution === 'blocked' || executionStatus === 'blocked';
+}
+
+export function buildCoverageChecklist({
+  inventory,
+  matrix,
+  gaps,
+}: {
+  inventory?: unknown;
+  matrix?: unknown;
+  gaps?: unknown;
+}): CoverageChecklist {
+  const byRoute = new Map<string, MutableChecklistAcc>();
+  const ensureAcc = (route: string): MutableChecklistAcc => {
+    let acc = byRoute.get(route);
+    if (!acc) {
+      acc = {
+        route,
+        executed_cases: 0,
+        total_cases: 0,
+        passed_cases: 0,
+        failed_cases: 0,
+        gap_count: 0,
+        blocked_count: 0,
+        out_of_scope_count: 0,
+        inventory_out_of_scope: false,
+        inventory_blocked: false,
+        sources: new Set<string>(),
+      };
+      byRoute.set(route, acc);
+    }
+    return acc;
+  };
+
+  if (isJsonRecord(inventory)) {
+    const pageLists = [inventory.pages, inventory.routes];
+    for (const list of pageLists) {
+      if (!Array.isArray(list)) continue;
+      for (const entry of list) {
+        const route = extractRouteFromEntry(entry, true);
+        if (!route) continue;
+        const acc = ensureAcc(route);
+        acc.sources.add('inventory');
+        if (isJsonRecord(entry)) {
+          if (entry.out_of_scope === true) acc.inventory_out_of_scope = true;
+          if (entry.blocked === true) acc.inventory_blocked = true;
+        }
+      }
+    }
+    if (Array.isArray(inventory.features)) {
+      for (const rawFeat of inventory.features) {
+        const feat = asRecord(rawFeat);
+        const isLink = nonEmptyStr(feat.kind).toLowerCase() === 'link';
+        const route = extractRouteFromEntry(feat, isLink);
+        if (!route) continue;
+        const acc = ensureAcc(route);
+        acc.sources.add(isLink ? 'inventory_link' : 'inventory');
+        if (feat.out_of_scope === true) acc.inventory_out_of_scope = true;
+        if (feat.blocked === true) acc.inventory_blocked = true;
+      }
+    }
+    if (Array.isArray(inventory.controls)) {
+      for (const rawCtrl of inventory.controls) {
+        const ctrl = asRecord(rawCtrl);
+        const route = extractRouteFromEntry(ctrl, false);
+        if (!route) continue;
+        const acc = ensureAcc(route);
+        acc.sources.add('inventory');
+      }
+    }
+  }
+
+  for (const row of asRecordArray(matrix)) {
+    const key = resolveCoverageGroupKey(row);
+    const acc = ensureAcc(key);
+    acc.total_cases += 1;
+    acc.sources.add('matrix');
+    if (row.out_of_scope === true) {
+      acc.out_of_scope_count += 1;
+    }
+    if (isMatrixRowBlocked(row)) {
+      acc.blocked_count += 1;
+    }
+    if (isMatrixRowExecuted(row)) {
+      acc.executed_cases += 1;
+    }
+    const status = nonEmptyStr(row.status).toLowerCase();
+    if (status === 'covered_pass' || row.passed === true) {
+      acc.passed_cases += 1;
+    } else if (status === 'covered_fail' || row.failed === true) {
+      acc.failed_cases += 1;
+    }
+  }
+
+  const gapCounts = ensureGapCounts(asRecord(gaps));
+  for (const gap of gapCounts.items) {
+    const key = resolveCoverageGroupKey(gap);
+    const acc = ensureAcc(key);
+    acc.gap_count += 1;
+    acc.sources.add('gaps');
+  }
+
+  const completed_pages: CoverageChecklistPage[] = [];
+  const remaining_pages: CoverageChecklistPage[] = [];
+  let blocked_or_excluded_count = 0;
+
+  for (const acc of byRoute.values()) {
+    const status = classifyChecklistPageStatus(acc);
+    const page: CoverageChecklistPage = {
+      route: acc.route,
+      status,
+      executed_cases: acc.executed_cases,
+      total_cases: acc.total_cases,
+      passed_cases: acc.passed_cases,
+      failed_cases: acc.failed_cases,
+      gap_count: acc.gap_count,
+      blocked_count: acc.blocked_count,
+      out_of_scope_count: acc.out_of_scope_count,
+      sources: [...acc.sources].sort(),
+    };
+    if (status === 'completed') {
+      completed_pages.push(page);
+    } else if (status === 'blocked_or_excluded') {
+      blocked_or_excluded_count += 1;
+    } else {
+      remaining_pages.push(page);
+    }
+  }
+
+  completed_pages.sort((a, b) => a.route.localeCompare(b.route));
+  remaining_pages.sort((a, b) => {
+    const tierDiff = (REMAINING_STATUS_ORDER[a.status] ?? 9) - (REMAINING_STATUS_ORDER[b.status] ?? 9);
+    if (tierDiff !== 0) return tierDiff;
+    if (a.executed_cases !== b.executed_cases) return a.executed_cases - b.executed_cases;
+    return a.route.localeCompare(b.route);
+  });
+
+  const total_pages = byRoute.size;
+  const completed_count = completed_pages.length;
+  const remaining_count = remaining_pages.length;
+  const next_frontier = remaining_pages.slice(0, COMPACT_TOP_CAP).map((p) => p.route);
+  const invariant_ok = total_pages === completed_count + remaining_count + blocked_or_excluded_count;
+
+  return {
+    policy: 'unvisited-first',
+    total_pages,
+    completed_count,
+    remaining_count,
+    blocked_or_excluded_count,
+    completed_pages,
+    remaining_pages,
+    next_frontier,
+    invariant_ok,
+  };
+}
+
+function compactCoverageChecklist(checklist: CoverageChecklist): CoverageChecklistCompact {
+  return {
+    policy: checklist.policy,
+    total_pages: checklist.total_pages,
+    completed_count: checklist.completed_count,
+    remaining_count: checklist.remaining_count,
+    blocked_or_excluded_count: checklist.blocked_or_excluded_count,
+    remaining_pages: checklist.remaining_pages.slice(0, COMPACT_TOP_CAP).map((p) => ({
+      route: p.route,
+      status: p.status,
+      executed_cases: p.executed_cases,
+      gap_count: p.gap_count,
+    })),
+    next_frontier: checklist.next_frontier.slice(0, COMPACT_TOP_CAP),
+    invariant_ok: checklist.invariant_ok,
+  };
+}
+
 export interface CoverageTreeNode {
   node_id: string;
   route: string;
@@ -458,6 +793,8 @@ export interface CoverageTreeNode {
   passed: number;
   failed: number;
   gap_count: number;
+  executed?: number;
+  status?: ChecklistPageStatus;
 }
 
 export interface TreeNodeFilter {
@@ -528,6 +865,7 @@ export function buildCoverageTreeIndex(
         passed: 0,
         failed: 0,
         gap_count: 0,
+        executed: 0,
       };
       buckets.set(routeKey, node);
     }
@@ -539,6 +877,9 @@ export function buildCoverageTreeIndex(
     const key = resolveCoverageGroupKey(row);
     const node = ensureBucket(key);
     node.total += 1;
+    if (isMatrixRowExecuted(row)) {
+      node.executed = (node.executed ?? 0) + 1;
+    }
     const status = nonEmptyStr(row.status).toLowerCase();
     if (status === 'covered_pass' || row.passed === true) {
       node.passed += 1;
@@ -554,10 +895,17 @@ export function buildCoverageTreeIndex(
     node.gap_count += 1;
   }
 
+  const nodeTier = (node: CoverageTreeNode): number => {
+    if (node.total === 0) return TREE_NODE_TIER_ORDER.unvisited;
+    if ((node.executed ?? 0) === 0) return TREE_NODE_TIER_ORDER.discovered_unexecuted;
+    return TREE_NODE_TIER_ORDER.partial_ep_bva;
+  };
+
   const allNodes = [...buckets.values()].sort((a, b) => {
+    const tierDiff = nodeTier(a) - nodeTier(b);
+    if (tierDiff !== 0) return tierDiff;
     if (b.gap_count !== a.gap_count) return b.gap_count - a.gap_count;
     if (b.failed !== a.failed) return b.failed - a.failed;
-    if (b.total !== a.total) return b.total - a.total;
     return a.route.localeCompare(b.route);
   });
 
@@ -688,6 +1036,13 @@ export function projectCoverageStatusCompact(
     : null;
   const baseMetrics = compactSummary ? compactSummary.metrics : cov.metrics;
   const { tree, tree_total, tree_truncated } = buildCoverageTreeIndex(cov, { maxNodes });
+  const rawChecklist = isJsonRecord(cov.coverage_checklist) && Array.isArray(cov.coverage_checklist.remaining_pages)
+    ? (cov.coverage_checklist as unknown as CoverageChecklist)
+    : buildCoverageChecklist({
+        inventory: cov.inventory,
+        matrix: cov.matrix,
+        gaps: cov.gaps,
+      });
   return {
     project_id: cov.project_id,
     task_id: cov.task_id,
@@ -718,6 +1073,7 @@ export function projectCoverageStatusCompact(
     tree,
     tree_total,
     tree_truncated,
+    coverage_checklist: compactCoverageChecklist(rawChecklist),
     total_gaps: total,
     gaps_by_priority: by_priority_counts,
     gaps_by_category: by_category_counts,

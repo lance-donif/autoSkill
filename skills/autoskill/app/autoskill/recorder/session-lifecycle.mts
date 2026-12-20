@@ -351,12 +351,19 @@ async function handlePreviousRecordingOnStart(
 ): Promise<void> {
   const previous = current(false);
   if (!previous) return;
-  if (previous.setup_status && ['running', 'verified', 'interrupted'].includes(previous.setup_status)) {
+  let hasLivePage = false;
+  try {
+    hasLivePage = /^https?:\/\//i.test(pageState().url);
+  } catch {
+    hasLivePage = false;
+  }
+  const staleSetupStatus = previous.setup_status;
+  const isStaleUnready = !hasLivePage && Boolean(staleSetupStatus && ['running', 'interrupted'].includes(staleSetupStatus));
+  if (staleSetupStatus && ['running', 'verified', 'interrupted'].includes(staleSetupStatus) && !isStaleUnready) {
     throw new RecordError('上次录制尚未就绪。请先用 record status 核对前置回执和现场，避免重复操作');
   }
-  const hasLivePage = /^https?:\/\//i.test(pageState().url);
   const prevUnbound = !previous.as_login && !(previous.plan_case_id || previous.planned_case);
-  const canAutoTransition = prevUnbound && previous.project_id === projectId && Boolean(planCase || asLogin || isExplore);
+  const canAutoTransition = !isStaleUnready && prevUnbound && previous.project_id === projectId && Boolean(planCase || asLogin || isExplore);
   if (hasLivePage && !canAutoTransition) {
     throw new RecordError(
       '已有进行中的录制；运行 autoskill browser snapshot 接续当前浏览器，完成后运行 record stop（或运行 record cancel 放弃当前录制）',
@@ -377,7 +384,11 @@ async function handlePreviousRecordingOnStart(
   }
   const retained = retainRecording(previous);
   unlinkIfPresent(recFile());
-  notes.push(`上次录制的浏览器已关闭；原 ${previous.steps.length} 步和网络来源已保留：${retained}`);
+  if (isStaleUnready) {
+    notes.push(`上次录制的浏览器已退出且前置状态为 ${staleSetupStatus}，已自动归档残留草稿：${retained}`);
+  } else {
+    notes.push(`上次录制的浏览器已关闭；原 ${previous.steps.length} 步和网络来源已保留：${retained}`);
+  }
 }
 
 export interface StartRecordingOptions {
