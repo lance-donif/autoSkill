@@ -194,7 +194,8 @@ export function registerOverviewRoutes(app: RouteApp, version: string): void {
     if (!bridgeToken) {
       throw new HttpException(401, '缺少 bridge 鉴权令牌');
     }
-    if (!bridge.verifyToken(bridgeToken)) {
+    const expectedToken = (app.state as { bridgeToken?: string } | undefined)?.bridgeToken ?? null;
+    if (!bridge.verifyToken(bridgeToken, expectedToken)) {
       throw new HttpException(403, 'bridge 鉴权令牌无效');
     }
     const argv = body.argv;

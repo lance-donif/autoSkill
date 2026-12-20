@@ -11,6 +11,7 @@ import { propTest } from '@anomaly/tear/pbt/node';
 import { scrubText as scrubPluginText } from '../../plugin/runtime-log.mts';
 import * as bridge from '../../skills/autoskill/app/autoskill/bridge.mts';
 import * as paths from '../../skills/autoskill/app/autoskill/paths.mts';
+import * as secrets from '../../skills/autoskill/app/autoskill/secrets.mts';
 import * as platformAccounts from '../../skills/autoskill/app/autoskill/platform-accounts.mts';
 import { scrubText as scrubAppText } from '../../skills/autoskill/app/autoskill/runtime-log.mts';
 import { createApp } from '../../skills/autoskill/app/autoskill/server/app.mts';
@@ -210,6 +211,66 @@ describe('Stage 0 L4 PBT — Security, redaction, normalization, bridge fail-clo
     spaceTail: gen.string({ charset: 'alphanumeric', minLength: 1, maxLength: 6 }),
     hashTag: gen.string({ charset: 'alphanumeric', minLength: 1, maxLength: 6 }),
   });
+
+  propTest(
+    'P0-2b: raw unprefixed platform password written to SQLite WAL is scrubbed by both app and plugin',
+    property(
+      secretTokenGen,
+      (secret) => {
+        const root = mkdtempSync(join(tmpdir(), 'autoskill-p0-2b-'));
+        try {
+          mkdirSync(join(root, '.local'), { recursive: true });
+          writeFileSync(join(root, '.local', 'credentials.json'), '{}', 'utf8');
+          // Warm up both caches BEFORE writing to SQLite WAL.
+          scrubAppText('warmup', null, root);
+          scrubPluginText('warmup', undefined, root);
+          platformAccounts.upsertAccount(
+            'pbt-wal-acc',
+            { platform_id: 'pbt-plat', username: 'pbt-user', password: secret },
+            root,
+          );
+          const raw = `raw error payload ${secret} trailing`;
+          assert.equal(scrubAppText(raw, null, root).includes(secret), false, 'app leaked WAL password');
+          assert.equal(scrubPluginText(raw, undefined, root).includes(secret), false, 'plugin leaked WAL password');
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      },
+    ).withOptions({ maxRuns: 20 }),
+  );
+
+  propTest(
+    'P0-2c: secrets.getSecret fails fast on deprecated enc:v1: leftover strings',
+    property(
+      secretTokenGen,
+      (payload) => {
+        const root = mkdtempSync(join(tmpdir(), 'autoskill-p0-2c-'));
+        try {
+          mkdirSync(join(root, '.local'), { recursive: true });
+          writeFileSync(
+            join(root, '.local', 'credentials.json'),
+            JSON.stringify({ LEGACY_KEY: `enc:v1:${payload}` }),
+            'utf8',
+          );
+          assert.throws(() => secrets.getSecret('LEGACY_KEY', root), /已废弃的旧版加密格式/);
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      },
+    ).withOptions({ maxRuns: 20 }),
+  );
+
+  propTest(
+    'P1-5b: createApp binds an instance-level bridgeToken even with startWorker: false',
+    property(
+      gen.int({ min: 1, max: 5 }),
+      () => {
+        const inst = createApp(0, { startWorker: false, role: 'dev' }) as { state?: { bridgeToken?: unknown } };
+        assert.equal(typeof inst.state?.bridgeToken, 'string');
+        assert.ok((inst.state?.bridgeToken as string).length >= 32);
+      },
+    ).withOptions({ maxRuns: 10 }),
+  );
 
   propTest(
     'P2-11: runner-execute NODE_PATH parsing must be cross-platform (; / drive letters / spaces / #)',

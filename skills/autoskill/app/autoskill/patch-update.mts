@@ -83,6 +83,22 @@ type RollbackEntry =
   | { kind: 'restore'; path: string; bytes: Buffer }
   | { kind: 'remove'; path: string };
 
+const MAX_PATCH_ENTRY_BYTES = 32 * 1024 * 1024;
+const MAX_PATCH_TOTAL_BYTES = 64 * 1024 * 1024;
+
+function resolveCanonicalTarget(target: string): string {
+  let probe = resolve(target);
+  const tail: string[] = [];
+  while (!existsSync(probe)) {
+    const parent = dirname(probe);
+    if (parent === probe) break;
+    tail.unshift(probe.slice(parent.length).replace(/^[\\/]+/, ''));
+    probe = parent;
+  }
+  const realAncestor = canonicalPath(probe);
+  return tail.length ? resolve(realAncestor, ...tail) : realAncestor;
+}
+
 function mapMemberToDisk(layout: ProgramLayout, memberName: string): string {
   const realRoot = canonicalPath(layout.root);
   let target: string;
@@ -95,7 +111,7 @@ function mapMemberToDisk(layout: ProgramLayout, memberName: string): string {
   } else {
     target = resolve(realRoot, memberName);
   }
-  const realTarget = canonicalPath(target);
+  const realTarget = resolveCanonicalTarget(target);
   if (!isInside(realRoot, realTarget)) {
     throw new Error(`增量包目标路径越界：${memberName}`);
   }
@@ -207,7 +223,7 @@ export function applyPatchZip(zipFilePath: string, { skillDir = paths.SKILL }: {
 
   let archive: ReturnType<typeof openZip>;
   try {
-    archive = openZip(zipFilePath);
+    archive = openZip(zipFilePath, { maxEntryBytes: MAX_PATCH_ENTRY_BYTES });
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     throw new Error(`增量包不是合法的 ZIP 文件：${msg}`);
@@ -215,6 +231,7 @@ export function applyPatchZip(zipFilePath: string, { skillDir = paths.SKILL }: {
 
   let patchManifest: Record<string, unknown>;
   const staged = new Map<string, { bytes: Buffer; sha256: string; diskTarget: string }>();
+  let totalStagedBytes = 0;
   try {
     const names = archive.namelist();
     if (!names.includes('patch-manifest.json')) {
@@ -278,6 +295,10 @@ export function applyPatchZip(zipFilePath: string, { skillDir = paths.SKILL }: {
       const diskTarget = mapMemberToDisk(layout, memberName);
       if (!isInside(layout.root, diskTarget)) {
         throw new Error(`增量包目标路径越界：${memberName}`);
+      }
+      totalStagedBytes += bytes.length;
+      if (totalStagedBytes > MAX_PATCH_TOTAL_BYTES) {
+        throw new Error(`增量包解压总大小超过上限（${MAX_PATCH_TOTAL_BYTES} 字节）`);
       }
       staged.set(memberName, { bytes, sha256: actualHash, diskTarget });
     }

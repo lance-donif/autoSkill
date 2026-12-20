@@ -559,5 +559,70 @@ theorem orthogonal_merge_preserves_both (s : HostJournalState)
     (mergeJournal (mergeJournal s p1) p2).active_case_id = newCaseId := by
   simp [mergeJournal]
 
-end AutoSkill
+/-! ## 19. WAL Cache Invalidation for Scrub Literals (P0-2 Follow-up) -/
 
+structure ScrubCacheKey where
+  dbStamp : Nat
+  walStamp : Nat
+  deriving DecidableEq, Repr
+
+def isCacheHit (cached current : ScrubCacheKey) : Bool :=
+  decide (cached = current)
+
+/-- If the SQLite WAL stamp advances even while the main db file stamp is unchanged,
+    the scrub cache key MUST miss and trigger a reload of fresh credentials. -/
+theorem wal_dirty_invalidates_scrub_cache (cached current : ScrubCacheKey)
+    (_hDbSame : current.dbStamp = cached.dbStamp)
+    (hWalDirty : current.walStamp ≠ cached.walStamp) :
+    isCacheHit cached current = false := by
+  unfold isCacheHit
+  simp only [decide_eq_false_iff_not]
+  intro hEq
+  exact hWalDirty (by rw [hEq])
+
+/-! ## 20. Declared-Size Tight Inflate Bound (P1-4 Follow-up) -/
+
+def effectiveMaxOutput (maxEntryBytes declaredFileSize : Nat) : Nat :=
+  Nat.min maxEntryBytes declaredFileSize
+
+/-- Any inflated stream strictly larger than declaredFileSize exceeds effectiveMaxOutput,
+    so zlib terminates without allocating past declaredFileSize. -/
+theorem inflated_exceeding_declared_size_rejected
+    (maxEntryBytes declaredFileSize actualUncompressed : Nat)
+    (hOver : actualUncompressed > declaredFileSize) :
+    actualUncompressed > effectiveMaxOutput maxEntryBytes declaredFileSize := by
+  unfold effectiveMaxOutput
+  exact Nat.lt_of_le_of_lt (Nat.min_le_right maxEntryBytes declaredFileSize) hOver
+
+/-! ## 21. EffectKind vs HttpMethod Orthogonality (T2 Follow-up) -/
+
+inductive EffectKind where
+  | readOnly
+  | mutating
+  deriving DecidableEq, Repr
+
+inductive HttpMethod where
+  | GET
+  | POST
+  deriving DecidableEq, Repr
+
+structure OpSpec where
+  method : HttpMethod
+  effect : EffectKind
+  deriving DecidableEq, Repr
+
+def isReadOnlyOp (op : OpSpec) : Bool :=
+  op.effect == .readOnly
+
+def isMutatingOp (op : OpSpec) : Bool :=
+  op.effect == .mutating
+
+/-- A read-only POST query (such as coverage.gaps) preserves disjointness between
+    read-only and mutating operation sets because effect is orthogonal to HTTP method. -/
+theorem post_readonly_preserves_effect_partition (op : OpSpec)
+    (_hPost : op.method = .POST) :
+    ¬ (isReadOnlyOp op = true ∧ isMutatingOp op = true) := by
+  unfold isReadOnlyOp isMutatingOp
+  cases op.effect <;> decide
+
+end AutoSkill

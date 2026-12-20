@@ -5,20 +5,15 @@
       "skills/autoskill/app/ui/**",
       "!skills/autoskill/app/ui/vendor/preact-10.29.1.js",
       "!skills/autoskill/app/ui/vendor/markdown-it-15.0.3.mjs",
-      "skills/autoskill/app/autoskill/**/*.mts",
       "skills/autoskill/app/autoskill/**/*.mjs",
-      "skills/autoskill/scripts/*.mts",
       "skills/autoskill/scripts/*.mjs",
-      "skills/autoskill/references/test-cases/scripts/*.mts",
       "skills/autoskill/references/test-cases/scripts/*.mjs",
       "skills/autoskill/examples/ticket-desk/server.mjs",
       "skills/autoskill/examples/shop-demo/server.mjs",
       "skills/autoskill/examples/shop-demo/captcha-png.mjs",
       "plugin/**",
       "!plugin/vendor",
-      "scripts/**/*.mts",
       "scripts/**/*.mjs",
-      "tests/**/*.mts",
       "tests/**/*.mjs"
     ]
   },
@@ -77,14 +72,9 @@
   "overrides": [
     {
       "includes": [
-        "skills/autoskill/app/autoskill/**/*.mts",
         "skills/autoskill/app/autoskill/**/*.mjs",
-        "skills/autoskill/references/test-cases/scripts/*.mts",
         "skills/autoskill/references/test-cases/scripts/*.mjs",
-        "plugin/**",
-        "scripts/**/*.mts",
         "scripts/**/*.mjs",
-        "tests/**/*.mts",
         "tests/**/*.mjs"
       ],
       "linter": {

@@ -95,9 +95,14 @@ function readServiceToken(port: number): string | null {
   return null;
 }
 
-export function verifyToken(candidate: unknown): boolean {
-  if (!_bridgeToken || typeof candidate !== 'string' || !candidate) return false;
-  const expected = Buffer.from(_bridgeToken, 'utf8');
+export function createToken(): string {
+  return randomBytes(24).toString('hex');
+}
+
+export function verifyToken(candidate: unknown, expectedOverride?: string | null): boolean {
+  const expectedToken = typeof expectedOverride === 'string' && expectedOverride ? expectedOverride : _bridgeToken;
+  if (!expectedToken || typeof candidate !== 'string' || !candidate) return false;
+  const expected = Buffer.from(expectedToken, 'utf8');
   const provided = Buffer.from(candidate, 'utf8');
   if (expected.length !== provided.length) return false;
   return timingSafeEqual(expected, provided);
@@ -477,8 +482,8 @@ export async function execute(
   }
 }
 
-export function announce(port: number): void {
-  const token = randomBytes(24).toString('hex');
+export function announce(port: number, options: { token?: string } = {}): string {
+  const token = typeof options.token === 'string' && options.token ? options.token : createToken();
   _bridgeToken = token;
   const dir = paths.localPath();
   mkdirSync(dir, { recursive: true });
@@ -504,6 +509,7 @@ export function announce(port: number): void {
     }
     throw error;
   }
+  return token;
 }
 
 export function withdraw(): void {

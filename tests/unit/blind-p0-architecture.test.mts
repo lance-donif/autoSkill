@@ -783,7 +783,7 @@ test('server/project-materials.mjs & app.mjs: /api/shares/upload 413 size limit 
   assert.match(appSrc, /trimmedPath === '\/api\/shares\/upload'/);
   assert.match(
     appSrc,
-    /role === 'center' && isCenterLocalOnly\s*&&\s*\(!LOCAL_HOSTS\.has\(reqHost\)\s*\|\|\s*!request\.client\s*\|\|\s*!LOCAL_HOSTS\.has\(request\.client\.host(?:\s*\?\?\s*['"]{2})?\)\)/,
+    /role === 'center' && isCenterLocalOnlyPath\(trimmedPath\)\s*&&\s*!\(LOCAL_HOSTS\.has\(reqHost\)\s*&&\s*LOCAL_HOSTS\.has\(request\.client\?\.host\s*\?\?\s*''\)\)/,
   );
   assert.match(appSrc, /status_code:\s*403/);
 });

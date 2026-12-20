@@ -44,24 +44,33 @@ function makePatchZip(
   targetPath: string,
   payloadA: Buffer,
   payloadB: Buffer,
-  options: { tamperSecondHash?: boolean } = {},
+  options: { tamperSecondHash?: boolean; includeThird?: boolean } = {},
 ): void {
   const hashA = sha256Hex(payloadA);
   const hashB = options.tamperSecondHash ? '0'.repeat(64) : sha256Hex(payloadB);
+  const files: Record<string, string> = {
+    'plugin/a.txt': hashA,
+    'plugin/b.txt': hashB,
+  };
+  const entries = [
+    { name: 'plugin/a.txt', data: payloadA, method: METHOD_DEFLATED },
+    { name: 'plugin/b.txt', data: payloadB, method: METHOD_DEFLATED },
+  ];
+  if (options.includeThird) {
+    const payloadC = Buffer.from('PATCH-C-BLOCKED', 'utf8');
+    files['plugin/c.txt'] = sha256Hex(payloadC);
+    entries.push({ name: 'plugin/c.txt', data: payloadC, method: METHOD_DEFLATED });
+  }
   const manifest = {
     format: 1,
     kind: 'autoskill-incremental',
     version: '3.4.13',
-    files: {
-      'plugin/a.txt': hashA,
-      'plugin/b.txt': hashB,
-    },
+    files,
   };
   const archive = packZip(
     [
       { name: 'patch-manifest.json', data: Buffer.from(JSON.stringify(manifest), 'utf8'), method: METHOD_DEFLATED },
-      { name: 'plugin/a.txt', data: payloadA, method: METHOD_DEFLATED },
-      { name: 'plugin/b.txt', data: payloadB, method: METHOD_DEFLATED },
+      ...entries,
     ],
     { deterministic: true },
   );
@@ -117,12 +126,13 @@ class PatchTxTrialApp {
       }
     }
     if (action.op === 'apply_mid_write_fault') {
-      // Simulate mid-apply write failure on the 2nd file: replace plugin/b.txt with a directory
-      // so renameSync(tmp, plugin/b.txt) fails with EISDIR/ENOTDIR after plugin/a.txt has been written.
-      const prevB = existsSync(this.fileB) ? readFileSync(this.fileB, 'utf8') : 'INIT-B-0';
-      rmSync(this.fileB, { recursive: true, force: true });
-      mkdirSync(this.fileB, { recursive: true });
-      writeFileSync(join(this.fileB, 'blocker'), 'x', 'utf8');
+      // Never touch or manually restore fileA or fileB: block a 3rd member (plugin/c.txt)
+      // with a non-empty directory so applyPatchZip itself must roll back BOTH a.txt and b.txt.
+      const blockerC = join(this.root, 'plugin', 'c.txt');
+      makePatchZip(this.zipPath, Buffer.from('FAULT-A', 'utf8'), Buffer.from('FAULT-B', 'utf8'), { includeThird: true });
+      rmSync(blockerC, { recursive: true, force: true });
+      mkdirSync(blockerC, { recursive: true });
+      writeFileSync(join(blockerC, 'blocker'), 'x', 'utf8');
       this.faultActive = true;
       try {
         patchUpdate.applyPatchZip(this.zipPath, { skillDir: this.skillDir });
@@ -130,8 +140,7 @@ class PatchTxTrialApp {
       } catch (error) {
         return { ok: false, phase: 'RolledBack', error: error instanceof Error ? error.message : String(error) };
       } finally {
-        rmSync(this.fileB, { recursive: true, force: true });
-        writeFileSync(this.fileB, prevB, 'utf8');
+        rmSync(blockerC, { recursive: true, force: true });
         this.faultActive = false;
       }
     }

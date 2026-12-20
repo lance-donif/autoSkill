@@ -71,8 +71,8 @@ function savedSecretLiterals(root = workspace()): string[] {
     const credFile = join(root, '.local', 'credentials.json');
     const accountsFile = join(root, '.local', 'platform-accounts.json');
     const dbFile = join(root, '.local', 'autoskill.db');
-    const stamp = `${fileStamp(credFile)}|${fileStamp(accountsFile)}|${fileStamp(dbFile)}`;
-    if (stamp === '||') return [];
+    const stamp = `${fileStamp(credFile)}|${fileStamp(accountsFile)}|${fileStamp(dbFile)}|${fileStamp(`${dbFile}-wal`)}`;
+    if (stamp === '|||') return [];
     const cached = secretCacheByFile.get(root);
     if (cached && cached.stamp === stamp) {
       secretCacheByFile.delete(root);
@@ -104,7 +104,7 @@ function savedSecretLiterals(root = workspace()): string[] {
       try {
         conn = new DatabaseSync(dbFile, { readOnly: true, timeout: 1000 });
         const row = conn.prepare('SELECT payload FROM platform_account_catalog WHERE id=1').get() as { payload?: unknown } | undefined;
-        if (row && typeof row.payload === 'string' && row.payload) {
+        if (typeof row?.payload === 'string' && row.payload) {
           collectAccountPasswords(JSON.parse(row.payload), collected);
         }
       } catch {

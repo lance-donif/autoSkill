@@ -70,9 +70,19 @@ function readSnapshot(root: string): SecretSnapshot {
   return { values, frozen: false };
 }
 
+function rejectDeprecatedCiphertext(name: string, value: unknown): unknown {
+  if (typeof value === 'string' && value.startsWith('enc:v1:')) {
+    throw new Error(`凭据 ${name} 仍为已废弃的旧版加密格式，当前强制使用明文存储，请重新运行 autoskill secret set ${name}`);
+  }
+  return value;
+}
+
 function lookupFromSnapshot(snap: SecretSnapshot, name: string): unknown {
-  if (snap.frozen) return Object.hasOwn(snap.values, name) ? snap.values[name] ?? null : null;
-  const saved = Object.hasOwn(snap.values, name) ? snap.values[name] : null;
+  if (snap.frozen) {
+    const val = Object.hasOwn(snap.values, name) ? snap.values[name] ?? null : null;
+    return rejectDeprecatedCiphertext(name, val);
+  }
+  const saved = Object.hasOwn(snap.values, name) ? rejectDeprecatedCiphertext(name, snap.values[name]) : null;
   return saved ?? process.env[name] ?? null;
 }
 

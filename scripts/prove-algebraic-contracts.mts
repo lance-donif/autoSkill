@@ -163,7 +163,7 @@ function extractCommandFlagUses(snippet: string, topCmds: Set<string>): CommandF
 
   // Match lines invoking autoskill / ./autoskill / autoskill.cmd / node ... cli.mjs
   const invMatch = trimmed.match(
-    /^(?:\$\s*)?(?:\.\/autoskill|autoskill\.cmd|autoskill|node\s+\S*(?:cli|qa-cli)\.mjs)\s+(.*)$/,
+    /^(?:\$\s*)?(?:\.\/autoskill|autoskill\.cmd|autoskill|node\s+\S*(?:cli|qa-cli)\.(?:mts|mjs))\s+(.*)$/,
   );
   if (!invMatch || !invMatch[1]) return results;
 
@@ -427,9 +427,11 @@ async function main(): Promise<void> {
   const taskOpsSet = new Set(hostOps.TASK_OPERATIONS);
   const readonlyOpsSet = new Set(hostOps.READ_ONLY_TASK_OPERATIONS);
   const mutatingOpsSet = difference(taskOpsSet, readonlyOpsSet);
+  const READ_ONLY_POST_ALLOWLIST = new Set(['coverage.gaps']);
   const coveragePostSet = new Set(Object.keys(hostOps.COVERAGE_POST_ROUTES));
+  const mutatingPostSet = difference(coveragePostSet, READ_ONLY_POST_ALLOWLIST);
   const t2OverlapPartition = intersection(readonlyOpsSet, mutatingOpsSet);
-  const t2OverlapPost = intersection(readonlyOpsSet, coveragePostSet);
+  const t2OverlapPost = intersection(readonlyOpsSet, mutatingPostSet);
   const t2MissingFromTaskOps = difference(readonlyOpsSet, taskOpsSet);
   const t2UnionEqualsAll =
     union(readonlyOpsSet, mutatingOpsSet).size === taskOpsSet.size
@@ -785,7 +787,7 @@ async function main(): Promise<void> {
     const src = fs.readFileSync(file, 'utf8');
     for (const m of src.matchAll(routeRe)) {
       const routePath = m[1]?.trim();
-      if (routePath && routePath.startsWith('/api/')) {
+      if (routePath?.startsWith('/api/')) {
         registeredRoutes.add(routePath);
       }
     }
@@ -872,44 +874,54 @@ async function main(): Promise<void> {
   const runtimeLogMod = (await import(pathToFileURL(path.join(appRoot, 'runtime-log.mts')).href)) as {
     scrubText: (value: unknown, limit?: number | null, root?: string) => string;
   };
+  const pluginRuntimeLogMod = (await import(pathToFileURL(path.join(REPO_ROOT, 'plugin', 'runtime-log.mts')).href)) as {
+    scrubText: (value: unknown, limit?: number, root?: string) => string;
+  };
   const tmpRootScrub = fs.mkdtempSync(path.join(os.tmpdir(), 'autoskill-prove-scrub-'));
   try {
     fs.mkdirSync(path.join(tmpRootScrub, '.local'), { recursive: true });
     fs.writeFileSync(path.join(tmpRootScrub, '.local', 'credentials.json'), '{}', 'utf8');
     const secretVal = 'plain-secret-12345';
     const acctPass = 'acct-pass-67890';
+    const acctPassAfterWarmup = 'acct-wal-pass-99999';
     secretsMod.setSecret('K1', secretVal, tmpRootScrub);
     platformAccountsMod.upsertAccount(
       'acc_prove_1',
       { platform_id: 'plat_prove_1', username: 'alice', password: acctPass },
       tmpRootScrub,
     );
+    // Warm up both app and plugin caches before WAL write.
+    runtimeLogMod.scrubText('warmup', null, tmpRootScrub);
+    pluginRuntimeLogMod.scrubText('warmup', undefined, tmpRootScrub);
+    platformAccountsMod.upsertAccount(
+      'acc_prove_wal',
+      { platform_id: 'plat_prove_1', username: 'bob', password: acctPassAfterWarmup },
+      tmpRootScrub,
+    );
     const leaked: string[] = [];
-    const scrubSecret = runtimeLogMod.scrubText(`leaked=${secretVal}`, null, tmpRootScrub);
-    if (scrubSecret.includes(secretVal)) leaked.push(`credentials:K1 (${secretVal})`);
-    const scrubPass = runtimeLogMod.scrubText(`leaked=${acctPass}`, null, tmpRootScrub);
-    if (scrubPass.includes(acctPass)) leaked.push(`platformAccounts:acc_prove_1 (${acctPass})`);
-    // Also test raw unprefixed occurrence (non-KV_TEXT path)
-    const scrubSecretRaw = runtimeLogMod.scrubText(`msg ${secretVal} end`, null, tmpRootScrub);
-    const scrubPassRaw = runtimeLogMod.scrubText(`msg ${acctPass} end`, null, tmpRootScrub);
-    if (scrubSecretRaw.includes(secretVal) && !leaked.some((x) => x.startsWith('credentials:K1'))) {
-      leaked.push(`credentials:K1 (${secretVal})`);
-    }
-    if (scrubPassRaw.includes(acctPass) && !leaked.some((x) => x.startsWith('platformAccounts:acc_prove_1'))) {
-      leaked.push(`platformAccounts:acc_prove_1 (${acctPass})`);
+    const checks: readonly [string, string, string][] = [
+      ['app:kv:secret', runtimeLogMod.scrubText(`leaked=${secretVal}`, null, tmpRootScrub), secretVal],
+      ['app:kv:pass', runtimeLogMod.scrubText(`leaked=${acctPass}`, null, tmpRootScrub), acctPass],
+      ['app:raw:secret', runtimeLogMod.scrubText(`msg ${secretVal} end`, null, tmpRootScrub), secretVal],
+      ['app:raw:pass', runtimeLogMod.scrubText(`msg ${acctPass} end`, null, tmpRootScrub), acctPass],
+      ['app:raw:wal_pass', runtimeLogMod.scrubText(`raw ${acctPassAfterWarmup}`, null, tmpRootScrub), acctPassAfterWarmup],
+      ['plugin:raw:secret', pluginRuntimeLogMod.scrubText(`msg ${secretVal} end`, undefined, tmpRootScrub), secretVal],
+      ['plugin:raw:pass', pluginRuntimeLogMod.scrubText(`msg ${acctPass} end`, undefined, tmpRootScrub), acctPass],
+      ['plugin:raw:wal_pass', pluginRuntimeLogMod.scrubText(`raw ${acctPassAfterWarmup}`, undefined, tmpRootScrub), acctPassAfterWarmup],
+    ];
+    for (const [label, output, needle] of checks) {
+      if (output.includes(needle)) leaked.push(label);
     }
     addTheorem(
       'T_secret_scrub_parity',
       'Stored plaintext secrets scrubbed from runtime logs',
       'S_stored_plaintext_secrets ⊆ S_log_scrub_literals',
       leaked.length === 0,
-      4,
+      checks.length,
       leaked.length > 0 ? leaked[0] : null,
       {
         leakedCount: leaked.length,
         leaked,
-        scrubSecretRaw,
-        scrubPassRaw,
       },
     );
   } finally {
@@ -1068,8 +1080,8 @@ async function main(): Promise<void> {
   const allProved = disprovedCount === 0;
 
   if (JSON_MODE) {
-    console.log(
-      JSON.stringify(
+    process.stdout.write(
+      `${JSON.stringify(
         {
           nodeVersion: process.version,
           timestamp: new Date().toISOString(),
@@ -1081,7 +1093,7 @@ async function main(): Promise<void> {
         },
         null,
         2,
-      ),
+      )}\n`,
     );
   } else {
     const headers = ['Theorem', 'Formula', 'Verdict (PROVED/DISPROVED)', 'Samples', 'Counterexample'];
@@ -1096,19 +1108,19 @@ async function main(): Promise<void> {
     const fmtRow = (r: string[]): string => r.map((cell, i) => cell.padEnd(widths[i] ?? 0)).join(' | ');
     const sep = widths.map((w) => '-'.repeat(w)).join('-+-');
 
-    console.log(fmtRow(headers));
-    console.log(sep);
+    process.stdout.write(`${fmtRow(headers)}\n`);
+    process.stdout.write(`${sep}\n`);
     for (const row of rows) {
-      console.log(fmtRow(row));
+      process.stdout.write(`${fmtRow(row)}\n`);
     }
-    console.log('');
-    console.log(`Result: ${provedCount}/${theorems.length} PROVED, ${disprovedCount} DISPROVED (Node ${process.version})`);
+    process.stdout.write('\n');
+    process.stdout.write(`Result: ${provedCount}/${theorems.length} PROVED, ${disprovedCount} DISPROVED (Node ${process.version})\n`);
   }
 
   process.exitCode = allProved ? 0 : 1;
 }
 
 main().catch((err: unknown) => {
-  console.error(err);
+  process.stderr.write(`${err instanceof Error ? (err.stack ?? err.message) : String(err)}\n`);
   process.exit(1);
 });

@@ -15,6 +15,7 @@ import {
   writeSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { skillAppModuleUrl } from './data-root.mts';
 
 export type RuntimeLogLevel = 'info' | 'warn' | 'error' | 'off';
@@ -77,32 +78,83 @@ const FALLBACK_LOCK_TIMEOUT_MS = 2000;
 const FALLBACK_LOCK_STALE_MS = 10_000;
 const MAX_SECRET_CACHE_PATHS = 32;
 const lockPause = new Int32Array(new SharedArrayBuffer(4));
-const secretLiteralCache = new Map<string, { mtimeMs: number; values: string[] }>();
+const secretLiteralCache = new Map<string, { stamp: string; values: string[] }>();
 const AUTH_HEADER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi;
-const KV_SECRET_RE = /((?:password|passwd|passwords|token|access_token|refresh_token|secret|secrets|api_key|apikey|cookie|cookies|set-cookie|authorization|credential|credentials|x-api-key|x-auth-token)=)([^\s&'"`,}]+)/gi;
+const KV_SECRET_RE = /((?:["']?(?:password|passwd|passwords|token|access_token|refresh_token|secret|secrets|api_key|apikey|cookie|cookies|set-cookie|authorization|credential|credentials|x-api-key|x-auth-token|x-access-token|session|sessionid|sid)["']?\s*[:=]\s*["']?))((?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+|[^\s&'"`,};]+)/gi;
 const JSON_SECRET_RE = /("(?:password|passwd|passwords|token|access_token|refresh_token|secret|secrets|api_key|apikey|cookie|cookies|set-cookie|authorization|credential|credentials|x-api-key|x-auth-token)"\s*:\s*")((?:[^"\\]|\\.)*)(")/gi;
 const HEADER_SECRET_RE = /\b(Cookie|Set-Cookie|X-Api-Key|X-Auth-Token|Authorization)\s*:\s*([^\r\n]+)/gi;
+
+function fileStamp(file: string): string {
+  try {
+    const st = statSync(file);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return '';
+  }
+}
+
+function collectAccountPasswords(value: unknown, out: Set<string>): void {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+  const accounts = (value as Record<string, unknown>).accounts;
+  if (!accounts || typeof accounts !== 'object' || Array.isArray(accounts)) return;
+  for (const item of Object.values(accounts as Record<string, unknown>)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const pwd = (item as Record<string, unknown>).password;
+    if (typeof pwd === 'string' && pwd.length >= 4) out.add(pwd);
+  }
+}
 
 function loadSavedSecretLiterals(root?: string): string[] {
   if (!root) return [];
   try {
-    const file = join(root, '.local', 'credentials.json');
-    if (!existsSync(file)) return [];
-    const st = statSync(file);
-    const cached = secretLiteralCache.get(file);
-    if (cached && cached.mtimeMs === st.mtimeMs) {
-      secretLiteralCache.delete(file);
-      secretLiteralCache.set(file, cached);
+    const credFile = join(root, '.local', 'credentials.json');
+    const accountsFile = join(root, '.local', 'platform-accounts.json');
+    const dbFile = join(root, '.local', 'autoskill.db');
+    const stamp = `${fileStamp(credFile)}|${fileStamp(accountsFile)}|${fileStamp(dbFile)}|${fileStamp(`${dbFile}-wal`)}`;
+    if (stamp === '|||') return [];
+    const cached = secretLiteralCache.get(root);
+    if (cached && cached.stamp === stamp) {
+      secretLiteralCache.delete(root);
+      secretLiteralCache.set(root, cached);
       return cached.values;
     }
-    const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
-    const values = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? Object.values(parsed as Record<string, unknown>)
-          .filter((v): v is string => typeof v === 'string' && v.length >= 4)
-          .sort((a, b) => b.length - a.length)
-      : [];
-    if (secretLiteralCache.has(file)) secretLiteralCache.delete(file);
-    secretLiteralCache.set(file, { mtimeMs: st.mtimeMs, values });
+    const collected = new Set<string>();
+    if (existsSync(credFile)) {
+      try {
+        const parsed: unknown = JSON.parse(readFileSync(credFile, 'utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          for (const v of Object.values(parsed as Record<string, unknown>)) {
+            if (typeof v === 'string' && v.length >= 4) collected.add(v);
+          }
+        }
+      } catch {
+        // Ignore malformed credentials file while still scrubbing other sources.
+      }
+    }
+    if (existsSync(accountsFile)) {
+      try {
+        collectAccountPasswords(JSON.parse(readFileSync(accountsFile, 'utf8')), collected);
+      } catch {
+        // Ignore malformed platform-accounts.json.
+      }
+    }
+    if (existsSync(dbFile)) {
+      let conn: DatabaseSync | null = null;
+      try {
+        conn = new DatabaseSync(dbFile, { readOnly: true, timeout: 1000 });
+        const row = conn.prepare('SELECT payload FROM platform_account_catalog WHERE id=1').get() as { payload?: unknown } | undefined;
+        if (typeof row?.payload === 'string' && row.payload) {
+          collectAccountPasswords(JSON.parse(row.payload), collected);
+        }
+      } catch {
+        // Ignore missing table or transient SQLite lock while logging.
+      } finally {
+        try { conn?.close(); } catch { /* ignore close error */ }
+      }
+    }
+    const values = Array.from(collected).sort((a, b) => b.length - a.length);
+    if (secretLiteralCache.has(root)) secretLiteralCache.delete(root);
+    secretLiteralCache.set(root, { stamp, values });
     while (secretLiteralCache.size > MAX_SECRET_CACHE_PATHS) {
       const oldest = secretLiteralCache.keys().next().value;
       if (oldest === undefined) break;

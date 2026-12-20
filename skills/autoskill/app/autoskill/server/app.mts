@@ -81,6 +81,7 @@ interface MetricsCacheLike {
 
 interface AppStateLike {
   role?: string;
+  bridgeToken?: string;
   state_events?: CloseableLike | null;
   clearRuntimeCaches?: () => void;
   ui_revision?: unknown;
@@ -392,7 +393,7 @@ export function createApp(port = 8787, { startWorker = true, role = 'dev' }: { s
       }
       if (startWorker) {
         worker.start();
-        bridge.announce(port);
+        bridge.announce(port, { token: (app.state as { bridgeToken?: string }).bridgeToken });
         queueMicrotask(warmMetrics);
       }
       return async () => {
@@ -415,6 +416,7 @@ export function createApp(port = 8787, { startWorker = true, role = 'dev' }: { s
   });
   const appState = app.state as AppStateLike;
   appState.role = role;
+  appState.bridgeToken = bridge.createToken();
   appState.clearRuntimeCaches = () => {
     _discoveredPlaybooksCache.clear();
     pageViews.clear();
