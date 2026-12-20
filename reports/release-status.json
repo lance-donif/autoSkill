@@ -1,8 +1,46 @@
 {
-  "tag": "v3.4.13",
-  "source_commit": "9249d60e9f32073a3b87767e07862afbc53bf5fb",
-  "status": "failed",
-  "run_id": "50659349365",
-  "recorded_at": "2026-12-20T17:53:23.146Z",
-  "run_url": "https://github.com/lance-donif/autoSkill/actions/runs/50659349365"
+  "tag": "v3.4.14",
+  "source_commit": "4a1db6193d0eacf07cccb66ad3c9cd6f9cb0aa7f",
+  "status": "published",
+  "run_id": "50660297348",
+  "recorded_at": "2026-12-20T18:04:18.994Z",
+  "run_url": "https://github.com/lance-donif/autoSkill/actions/runs/50660297348",
+  "bytes": 269969966,
+  "sha256": "327cf55426bb043e988a4e74351811a6bcf031841d72a8190938e599b82cb8ae",
+  "release_url": "https://github.com/lance-donif/autoSkill/releases/tag/v3.4.14",
+  "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.14/autoSkill-Windows-x64-Offline.zip",
+  "asset_id": 911893843,
+  "verification": {
+    "mode": "native-offline-smoke",
+    "functional_tests_run": true,
+    "zip_crc_ok": true,
+    "uploaded_digest_verified": true
+  },
+  "packages": [
+    {
+      "target": "windows-x64",
+      "file": "autoSkill-Windows-x64-Offline.zip",
+      "bytes": 269969966,
+      "sha256": "327cf55426bb043e988a4e74351811a6bcf031841d72a8190938e599b82cb8ae",
+      "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.14/autoSkill-Windows-x64-Offline.zip",
+      "asset_id": 911893843
+    },
+    {
+      "target": "linux-x64",
+      "file": "autoSkill-Linux-x64-Offline.zip",
+      "bytes": 264516871,
+      "sha256": "c1cc0f432c3277f2854bf021c588d1c710d880b0485a24cca4e3426e05602a7b",
+      "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.14/autoSkill-Linux-x64-Offline.zip",
+      "asset_id": 911893844
+    },
+    {
+      "target": "linux-arm64",
+      "file": "autoSkill-Linux-arm64-Offline.zip",
+      "bytes": 266959585,
+      "sha256": "65176cdd9f4b69fe01828d5a8f60899a1ad3e1897b77e28f84d873638fb64d39",
+      "download_url": "https://github.com/lance-donif/autoSkill/releases/download/v3.4.14/autoSkill-Linux-arm64-Offline.zip",
+      "asset_id": 911893842
+    }
+  ],
+  "package_count": 3
 }
