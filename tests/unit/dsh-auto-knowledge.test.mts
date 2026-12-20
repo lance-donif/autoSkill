@@ -24,7 +24,7 @@ async function startDemoApp() {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(`<!doctype html><html><body>
         <h1>订单中心</h1>
-        <select id="tier">
+        <select id="tier" onchange="document.getElementById('status').textContent='已选档位:'+this.value">
           <option value="1">One</option>
           <option value="2">Two</option>
         </select>
@@ -134,7 +134,7 @@ test('Auto-knowledge closed loop: Chat 1 auto-distills routes/flows/bugs & AI up
 
     await harness.call('autoskill_browser', { args: ['open', `${site.baseUrl}/orders.html`, '--plan', 'TC-KB-1'] });
     await harness.call('autoskill_browser', { args: ['select', 'css=#tier', '2'] });
-    await harness.call('autoskill_browser', { args: ['assert', 'value', 'css=#tier', '2'] });
+    await harness.call('autoskill_browser', { args: ['assert', 'contains', 'css=#status', '已选档位:2'] });
     const subOk = parseJsonResult(await harness.call('autoskill_task', {
       operation: 'case.submit',
       request_id: 'kb-sub-1',

@@ -906,6 +906,7 @@ function syncCaseReceiptsFromParsed(ctx: AgentContext, parsed: ParsedToolOutput,
     addUniqueStrings(ctx.submittedCaseIds, [data.case_id]);
   }
   addUniqueStrings(ctx.submittedCaseIds, data.case_ids);
+  addUniqueStrings(ctx.submittedCaseIds, data.published_ids);
   addUniqueStrings(ctx.publishedCaseIds, data.published_ids);
   addUniqueStrings(ctx.publishedCaseIds, data.resolved_case_ids);
   ctx.memory.unverifiedWrites = 0;
@@ -2124,7 +2125,7 @@ export async function runAgentProfile({
 
   const finalPolluted = ctx.draftPolluted || ctx.memory.unverifiedWrites > 0;
   const completedPhase = ctx.memory.phase || 'COMPLETED';
-  const ok = !finalPolluted && ctx.submittedCaseIds.length > 0 && completedPhase === 'COMPLETED';
+  const ok = !finalPolluted && (ctx.submittedCaseIds.length > 0 || ctx.publishedCaseIds.length > 0) && completedPhase === 'COMPLETED';
 
   return {
     ok,

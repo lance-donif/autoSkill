@@ -2,25 +2,12 @@
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { inflateSync } from 'node:zlib';
 import jpeg from 'jpeg-js';
 import * as ort from 'onnxruntime-web';
 import { recoverLightText } from './captcha-image.mts';
 import { readJsonStrict } from './files.mts';
 import { SKILL } from './paths.mts';
-
-interface PngDecoded {
-  width: number;
-  height: number;
-  data: Buffer;
-}
-
-interface PngModule {
-  PNG: {
-    sync: {
-      read(buffer: Buffer): PngDecoded;
-    };
-  };
-}
 
 interface CaptchaModelMeta {
   charset: string[];
@@ -43,7 +30,6 @@ export interface RgbImage {
 export const FOLDER = join(SKILL, 'models', 'captcha');
 const NO_CHAR_ERROR = '没有从验证码图片里识别出字符；这类验证码（滑块、点选、算式）不在支持范围内';
 const require = createRequire(import.meta.url);
-const { PNG } = require('pngjs') as PngModule;
 
 let loaded: CaptchaModel | null = null;
 
@@ -76,6 +62,123 @@ export async function loadModel(): Promise<CaptchaModel> {
   return loaded;
 }
 
+function paethPredictor(a: number, b: number, c: number): number {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
+}
+
+function decodePngToRgba(buf: Buffer): { width: number; height: number; data: Uint8Array } {
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  let interlace = 0;
+  let palette: Buffer | null = null;
+  let trns: Buffer | null = null;
+  const idatChunks: Buffer[] = [];
+
+  while (offset + 8 <= buf.length) {
+    const length = buf.readUInt32BE(offset);
+    const type = buf.toString('ascii', offset + 4, offset + 8);
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    if (dataEnd > buf.length) break;
+    const chunk = buf.subarray(dataStart, dataEnd);
+    if (type === 'IHDR') {
+      width = chunk.readUInt32BE(0);
+      height = chunk.readUInt32BE(4);
+      bitDepth = chunk[8] ?? 0;
+      colorType = chunk[9] ?? 0;
+      interlace = chunk[12] ?? 0;
+    } else if (type === 'PLTE') {
+      palette = chunk;
+    } else if (type === 'tRNS') {
+      trns = chunk;
+    } else if (type === 'IDAT') {
+      idatChunks.push(chunk);
+    } else if (type === 'IEND') {
+      break;
+    }
+    offset = dataEnd + 4;
+  }
+
+  if (width <= 0 || height <= 0 || bitDepth !== 8 || interlace !== 0 || idatChunks.length === 0) {
+    throw new Error('不支持的 PNG 验证码格式');
+  }
+  const channels =
+    colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : colorType === 0 || colorType === 3 ? 1 : 0;
+  if (channels === 0) {
+    throw new Error('不支持的 PNG 颜色类型');
+  }
+  const rowBytes = width * channels;
+  const inflated = inflateSync(Buffer.concat(idatChunks), {
+    maxOutputLength: Math.max(1, height * (rowBytes + 1)),
+  });
+  const raw = new Uint8Array(height * rowBytes);
+  for (let y = 0; y < height; y += 1) {
+    const filter = inflated[y * (rowBytes + 1)] ?? 0;
+    const srcStart = y * (rowBytes + 1) + 1;
+    const dstStart = y * rowBytes;
+    for (let x = 0; x < rowBytes; x += 1) {
+      const byte = inflated[srcStart + x] ?? 0;
+      const a = x >= channels ? (raw[dstStart + x - channels] ?? 0) : 0;
+      const b = y > 0 ? (raw[dstStart - rowBytes + x] ?? 0) : 0;
+      const c = y > 0 && x >= channels ? (raw[dstStart - rowBytes + x - channels] ?? 0) : 0;
+      let val = byte;
+      if (filter === 1) val = (byte + a) & 0xff;
+      else if (filter === 2) val = (byte + b) & 0xff;
+      else if (filter === 3) val = (byte + ((a + b) >> 1)) & 0xff;
+      else if (filter === 4) val = (byte + paethPredictor(a, b, c)) & 0xff;
+      raw[dstStart + x] = val;
+    }
+  }
+
+  const rgba = new Uint8Array(width * height * 4);
+  if (colorType === 6) {
+    rgba.set(raw);
+  } else if (colorType === 2) {
+    for (let i = 0, s = 0, d = 0; i < width * height; i += 1, s += 3, d += 4) {
+      rgba[d] = raw[s] ?? 0;
+      rgba[d + 1] = raw[s + 1] ?? 0;
+      rgba[d + 2] = raw[s + 2] ?? 0;
+      rgba[d + 3] = 255;
+    }
+  } else if (colorType === 4) {
+    for (let i = 0, s = 0, d = 0; i < width * height; i += 1, s += 2, d += 4) {
+      const g = raw[s] ?? 0;
+      rgba[d] = g;
+      rgba[d + 1] = g;
+      rgba[d + 2] = g;
+      rgba[d + 3] = raw[s + 1] ?? 255;
+    }
+  } else if (colorType === 0) {
+    for (let i = 0, d = 0; i < width * height; i += 1, d += 4) {
+      const g = raw[i] ?? 0;
+      rgba[d] = g;
+      rgba[d + 1] = g;
+      rgba[d + 2] = g;
+      rgba[d + 3] = 255;
+    }
+  } else if (colorType === 3 && palette) {
+    for (let i = 0, d = 0; i < width * height; i += 1, d += 4) {
+      const idx = raw[i] ?? 0;
+      rgba[d] = palette[idx * 3] ?? 0;
+      rgba[d + 1] = palette[idx * 3 + 1] ?? 0;
+      rgba[d + 2] = palette[idx * 3 + 2] ?? 0;
+      rgba[d + 3] = trns && idx < trns.length ? (trns[idx] ?? 255) : 255;
+    }
+  } else {
+    throw new Error('PNG 调色板缺失');
+  }
+  return { width, height, data: rgba };
+}
+
 export function decodeAndFlattenToRgb(bytes: Buffer | Uint8Array | ArrayBufferLike): RgbImage {
   const buf = Buffer.isBuffer(bytes)
     ? bytes
@@ -88,7 +191,7 @@ export function decodeAndFlattenToRgb(bytes: Buffer | Uint8Array | ArrayBufferLi
 
   // PNG magic: 89 50 4E 47 0D 0A 1A 0A
   if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
-    const decoded = PNG.sync.read(buf);
+    const decoded = decodePngToRgba(buf);
     width = decoded.width;
     height = decoded.height;
     rgba = decoded.data;

@@ -360,6 +360,31 @@ function casesForBoundary(
     }
     return collected;
   }
+  const suffixMatch = /:B:\d+:([a-z0-9_]+)$/i.exec(boundary.id);
+  if (suffixMatch && boundary.feature_id) {
+    const rawSuffix = (suffixMatch[1] ?? '').toUpperCase();
+    const slotAliases: Record<string, string[]> = {
+      MIN: ['MIN'],
+      MAX: ['MAX'],
+      BELOW_MIN: ['MIN_MINUS_1', 'MIN_MINUS_STEP', 'BELOW_MIN'],
+      ABOVE_MAX: ['MAX_PLUS_1', 'MAX_PLUS_STEP', 'ABOVE_MAX'],
+      MIN_PLUS_1: ['MIN_PLUS_1', 'MIN_PLUS_STEP'],
+      MIN_PLUS_STEP: ['MIN_PLUS_1', 'MIN_PLUS_STEP'],
+      MAX_MINUS_1: ['MAX_MINUS_1', 'MAX_MINUS_STEP'],
+      MAX_MINUS_STEP: ['MAX_MINUS_1', 'MAX_MINUS_STEP'],
+    };
+    const candidates = slotAliases[rawSuffix] ?? [rawSuffix];
+    const matchedScenarios = scenarios.filter((sc) => {
+      if (!sameFeatureId(sc.feature_id, boundary.feature_id)) return false;
+      const scUpper = String(sc.scenario_id || '').toUpperCase();
+      return candidates.some((tok) => scUpper.endsWith(`.BOUNDARY.${tok}`) || scUpper.endsWith(`:BOUNDARY:${tok}`));
+    });
+    const collected: CollectedCaseRecord[] = [];
+    for (const sc of matchedScenarios) {
+      collected.push(...(evidence.byScenarioId.get(sc.scenario_id) || []));
+    }
+    if (collected.length > 0) return collected;
+  }
   return [];
 }
 
