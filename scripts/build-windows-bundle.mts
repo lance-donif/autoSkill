@@ -76,10 +76,12 @@ interface ZipResult {
   sha256: string;
 }
 
+const MAX_TRUSTED_ARCHIVE_ENTRY_BYTES = 1024 * 1024 * 1024;
+
 export function unzipArchive(archive: string, destination: string): void {
   const destResolved = resolve(destination);
   mkdirSync(destResolved, { recursive: true });
-  const zip = openZip(archive);
+  const zip = openZip(archive, { maxEntryBytes: MAX_TRUSTED_ARCHIVE_ENTRY_BYTES });
   try {
     for (const entry of zip.entries()) {
       const target = resolve(destResolved, entry.filename);

@@ -38,8 +38,10 @@ interface ZipArchive {
 }
 
 export interface ZipModule {
-  openZip(archive: string): ZipArchive;
+  openZip(archive: string, options?: { maxEntryBytes?: number }): ZipArchive;
 }
+
+const MAX_BUNDLE_ENTRY_BYTES = 1024 * 1024 * 1024;
 
 interface PackageJsonMeta {
   version: string;
@@ -178,7 +180,7 @@ export function unpack(
   zipMod: ZipModule,
 ): [string, { entries: number; unpacked_bytes: number }] {
   const install = join(root, target === 'windows-x64' ? '程序 (Offline)' : 'bundle');
-  const bundle = zipMod.openZip(archive);
+  const bundle = zipMod.openZip(archive, { maxEntryBytes: MAX_BUNDLE_ENTRY_BYTES });
   let entries: ZipEntry[];
   try {
     entries = bundle.entries();

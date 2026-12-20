@@ -212,7 +212,7 @@ export function describeArchive(archive: string, version: string): PackageDescri
   ];
   let bundle: ZipHandle;
   try {
-    bundle = openZip(archive) as unknown as ZipHandle;
+    bundle = openZip(archive, { maxEntryBytes: 1024 * 1024 * 1024 }) as unknown as ZipHandle;
   } catch (error: unknown) {
     throw new Error(`ZIP CRC failure: ${filename}`, { cause: error });
   }
