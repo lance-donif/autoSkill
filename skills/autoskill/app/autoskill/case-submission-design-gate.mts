@@ -322,6 +322,33 @@ function resolveTaskLifecycleFrozen(
     };
   };
 
+  const hasInventoryOrFullCoverage = (): boolean => {
+    const checkLc = (tid: string): boolean => {
+      try {
+        const lc = getLifecycle(projectId, { taskId: tid, session: tid, root }) as unknown as JsonRecord;
+        return lc.coverage_mode === 'full_coverage';
+      } catch {
+        return false;
+      }
+    };
+    if ((explicitTask && checkLc(explicitTask)) || (hostId && checkLc(hostId)) || checkLc('default')) {
+      return true;
+    }
+    try {
+      const invExists = database.withConnection((conn) => {
+        const hasPages = conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='inventory_pages'").get();
+        if (hasPages && conn.prepare('SELECT 1 AS ok FROM inventory_pages WHERE project_id = ? LIMIT 1').get(projectId)) {
+          return true;
+        }
+        const hasSrc = conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='inventory_sources'").get();
+        return Boolean(hasSrc && conn.prepare('SELECT 1 AS ok FROM inventory_sources WHERE project_id = ? LIMIT 1').get(projectId));
+      }, { root, readOnly: true });
+      return Boolean(invExists);
+    } catch {
+      return false;
+    }
+  };
+
   if (explicitTask) {
     const exact = readForKey(explicitTask);
     if (exact) return exact;
@@ -329,6 +356,7 @@ function resolveTaskLifecycleFrozen(
       const byHost = readForKey(hostId);
       if (byHost) return byHost;
     }
+    if (hasInventoryOrFullCoverage()) return null;
     const scoped = testScope.readScope(testScope.taskKey(projectId, hostId, explicitTask), { root }) as JsonRecord | null;
     if (Array.isArray(scoped?.items) && scoped.items.length) {
       return {
@@ -358,6 +386,7 @@ function resolveTaskLifecycleFrozen(
     const hit = readForKey(asString(latestRow.session_id));
     if (hit) return hit;
   }
+  if (hasInventoryOrFullCoverage()) return null;
   const directScope = testScope.readScope(projectId, { root }) as JsonRecord | null;
   if (Array.isArray(directScope?.items) && directScope.items.length) {
     return {
@@ -464,6 +493,7 @@ function enforceFormalCaseDesignGate(
   }
 
   const payloadBinding = getRec(payload.design_binding);
+  const matched = matchDesignEntry(frozen, payload, planCase);
   const declaredVer = payload.design_version ?? payloadBinding.design_version ?? null;
   if (
     declaredVer !== null
@@ -471,10 +501,36 @@ function enforceFormalCaseDesignGate(
     && declaredVer !== ''
     && String(declaredVer) !== String(frozen.design_version)
   ) {
-    throw makeCodedError(
-      'DESIGN_VERSION_MISMATCH',
-      `设计已升版（提交携带 design_version=${declaredVer}，当前冻结 design_version=${frozen.design_version}）：旧版本的执行结果不能充当新版通过证据。`,
-    );
+    let unchangedInLineage = false;
+    const candidateCid = String(
+      planCase
+        ?? payload.case_id
+        ?? payload.design_id
+        ?? payloadBinding.case_id
+        ?? payloadBinding.design_id
+        ?? matched?.case_id
+        ?? matched?.id
+        ?? '',
+    ).trim();
+    const reqVerNum = Number(declaredVer);
+    const curVerNum = Number(frozen.design_version);
+    if (candidateCid && Number.isInteger(reqVerNum) && reqVerNum >= 1 && Number.isInteger(curVerNum) && reqVerNum <= curVerNum) {
+      try {
+        const dp = getDesignPlan(projectId, { taskId: frozen.task_id, session: frozen.task_id, root }) as unknown as JsonRecord;
+        const lineageMap = getRec(dp.case_lineage);
+        const entry = getRec(lineageMap[candidateCid]);
+        const minVerNum = Number(entry.design_version ?? entry.introduced_version ?? 0);
+        if (minVerNum >= 1 && reqVerNum >= minVerNum) {
+          unchangedInLineage = true;
+        }
+      } catch { /* ignore */ }
+    }
+    if (!unchangedInLineage) {
+      throw makeCodedError(
+        'DESIGN_VERSION_MISMATCH',
+        `设计已升版（提交携带 design_version=${declaredVer}，当前冻结 design_version=${frozen.design_version}）：旧版本的执行结果不能充当新版通过证据。`,
+      );
+    }
   }
   const declaredHash = String(payload.design_hash ?? payloadBinding.design_hash ?? '').trim();
   if (declaredHash && frozen.design_hash && declaredHash !== String(frozen.design_hash)) {
@@ -484,7 +540,6 @@ function enforceFormalCaseDesignGate(
     );
   }
 
-  const matched = matchDesignEntry(frozen, payload, planCase);
   const explicitCaseId = String(
     planCase
       ?? payload.case_id

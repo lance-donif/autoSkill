@@ -48,7 +48,28 @@ export function row(connection: DatabaseSync, table: string, identity: SQLInputV
   return { ...found };
 }
 
-export function request(connection: DatabaseSync, scope: string, key: unknown, action: string, payload: unknown): Rec | null {
+function readAttemptToken(journalRaw: unknown): string | null {
+  if (typeof journalRaw !== 'string' || !journalRaw) return null;
+  try {
+    const parsed: unknown = JSON.parse(journalRaw);
+    if (parsed && typeof parsed === 'object' && 'attempt_token' in parsed) {
+      const token = (parsed as { attempt_token?: unknown }).attempt_token;
+      return typeof token === 'string' && token ? token : null;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function request(
+  connection: DatabaseSync,
+  scope: string,
+  key: unknown,
+  action: string,
+  payload: unknown,
+  attemptToken: string | null = null,
+): Rec | null {
   if (typeof key !== 'string' || !key.trim()) {
     throw new WorkflowError('validation_error', '请提供稳定的 idempotency_key，重试时使用同一值');
   }
@@ -60,10 +81,30 @@ export function request(connection: DatabaseSync, scope: string, key: unknown, a
     }
     return { ...found };
   }
+  const journal = attemptToken ? JSON.stringify({ attempt_token: attemptToken }) : '{}';
   connection.prepare(
-    'INSERT INTO workflow_requests(scope,request_key,payload_hash,action,state,created_at) VALUES(?,?,?,?,?,?)',
-  ).run(scope, key, fingerprint, action, 'pending', now());
+    'INSERT INTO workflow_requests(scope,request_key,payload_hash,action,state,journal,created_at) VALUES(?,?,?,?,?,?,?)',
+  ).run(scope, key, fingerprint, action, 'pending', journal, now());
   return null;
+}
+
+export function clearPending(
+  connection: DatabaseSync,
+  scope: string,
+  key: string,
+  attemptToken: string | null = null,
+): boolean {
+  if (attemptToken) {
+    const found = connection.prepare(
+      'SELECT state, journal FROM workflow_requests WHERE scope = ? AND request_key = ?',
+    ).get(scope, key) as { state?: unknown; journal?: unknown } | undefined;
+    if (!found || found.state !== 'pending') return false;
+    if (readAttemptToken(found.journal) !== attemptToken) return false;
+  }
+  const info = connection.prepare(
+    "DELETE FROM workflow_requests WHERE scope = ? AND request_key = ? AND state = 'pending'",
+  ).run(scope, key);
+  return Number(info?.changes ?? 0) > 0;
 }
 
 export function receipt<T>(connection: DatabaseSync, scope: string, key: string, response: T): T {

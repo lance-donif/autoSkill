@@ -6,10 +6,12 @@ import { readPlanProgressSafe } from '../case-submission-design-gate.mts';
 import * as caseDocument from '../case-document.mts';
 import { evaluatePlaybookCoverage } from '../control-playbooks.mts';
 import * as coverageMod from '../coverage.mts';
+import { isValidOutOfScopeReason } from '../coverage/index.mts';
 import { atomicWrite } from '../files.mts';
 import * as hostBindings from '../host-bindings.mts';
 import { withProjectLock } from '../locking.mts';
 import * as planMod from '../plan.mts';
+import { buildProjectCoverage } from './coverage-routes-matrix.mts';
 import * as dataStore from '../data-store.mts';
 import * as executionInputs from '../execution-inputs.mts';
 import * as inventoryMod from '../inventory/index.mts';
@@ -28,8 +30,6 @@ import * as testingMod from '../testing/index.mts';
 import { HttpException, extractRequestIdentity } from './http.mts';
 import {
   MAX_DATA_CHAIN_STAGES,
-  _crudBounced,
-  _zeroBounced,
   attachPlaybookHintToStepStatus,
   businessCaseCount,
   cancelAbandonTimer,
@@ -382,14 +382,15 @@ export function registerDeletionRoutes(app: RouteApp): void {
     };
     let topPlanCase: unknown = body.plan ?? null;
     if (Array.isArray(payload)) {
-      if (payload.length === 1) {
-        let single = mergeEnvelopeFields(payload[0]);
-        if (topPlanCase && asRecord(single) && !single.plan) {
-          single = { ...single, plan: topPlanCase };
+      const len = payload.length;
+      payload = payload.map((item, idx) => {
+        let merged = mergeEnvelopeFields(item);
+        if (len === 1 && idx === 0 && topPlanCase && asRecord(merged) && !merged.plan) {
+          merged = { ...merged, plan: topPlanCase };
           topPlanCase = null;
         }
-        payload = [single];
-      }
+        return merged;
+      });
     } else {
       payload = mergeEnvelopeFields(payload);
     }
@@ -890,20 +891,43 @@ export function registerDeletionRoutes(app: RouteApp): void {
     }
     if (!body.as_login && !redo) {
       try {
-        const singleSubmitted = !Array.isArray(payload) && asRecord(payload) ? payload : null;
-        const coversVal = Array.isArray(singleSubmitted?.covers)
-          ? singleSubmitted.covers
-          : (Array.isArray(body.covers) ? body.covers : []);
-        testScope.tickScope(scopeKey(projectId, hostSessionId, taskSessionId), {
-          item: (body.item ?? null) as unknown as null,
-          title: String(singleSubmitted?.title ?? body.title ?? ''),
-          designCaseId: String(singleSubmitted?.case_id ?? body.case_id ?? body.plan ?? draft?.design_id ?? ''),
-          scenarioId: String(singleSubmitted?.scenario_id ?? body.scenario_id ?? draft?.scenario_id ?? ''),
-          featureId: String(singleSubmitted?.feature_id ?? body.feature_id ?? ''),
-          covers: coversVal as unknown as never[],
-          caseId: stagedId,
-          runIds: (Array.isArray(receipt.run_ids) ? receipt.run_ids : []) as unknown as never[],
-        });
+        const submittedItems = Array.isArray(payload)
+          ? payload.filter(asRecord)
+          : (asRecord(payload) ? [payload] : []);
+        const runIdsVal = (Array.isArray(receipt.run_ids) ? receipt.run_ids : []) as unknown as never[];
+        const publishedList = Array.isArray(receipt.published_ids)
+          ? receipt.published_ids.map((v) => String(v || '').trim()).filter(Boolean)
+          : [];
+        const targetScopeKey = scopeKey(projectId, hostSessionId, taskSessionId);
+        if (submittedItems.length > 0) {
+          submittedItems.forEach((subItem, idx) => {
+            const coversVal = Array.isArray(subItem.covers)
+              ? subItem.covers
+              : (Array.isArray(body.covers) ? body.covers : []);
+            testScope.tickScope(targetScopeKey, {
+              item: (subItem.item ?? (idx === 0 ? body.item : null) ?? null) as unknown as null,
+              title: String(subItem.title ?? (idx === 0 ? body.title : '') ?? ''),
+              designCaseId: String(subItem.case_id ?? subItem.plan ?? (idx === 0 ? (body.case_id ?? body.plan ?? draft?.design_id) : '') ?? ''),
+              scenarioId: String(subItem.scenario_id ?? (idx === 0 ? (body.scenario_id ?? draft?.scenario_id) : '') ?? ''),
+              featureId: String(subItem.feature_id ?? (idx === 0 ? body.feature_id : '') ?? ''),
+              covers: coversVal as unknown as never[],
+              caseId: publishedList[idx] || stagedId,
+              runIds: runIdsVal,
+            });
+          });
+        } else {
+          const coversVal = Array.isArray(body.covers) ? body.covers : [];
+          testScope.tickScope(targetScopeKey, {
+            item: (body.item ?? null) as unknown as null,
+            title: String(body.title ?? ''),
+            designCaseId: String(body.case_id ?? body.plan ?? draft?.design_id ?? ''),
+            scenarioId: String(body.scenario_id ?? draft?.scenario_id ?? ''),
+            featureId: String(body.feature_id ?? ''),
+            covers: coversVal as unknown as never[],
+            caseId: stagedId,
+            runIds: runIdsVal,
+          });
+        }
       } catch { /* the checklist is bookkeeping: it must never fail a case that is already saved */ }
     }
     if (joinsDataChain && draftSession && typeof receipt.candidate_id === 'string' && receipt.candidate_id && !redo && (deferred || verdict)) {
@@ -1199,7 +1223,6 @@ export function registerDeletionRoutes(app: RouteApp): void {
     if (!projectId) throw new Error('report.build 需要提供有效的 project_id（或先用 autoskill_browser 打开被测网址自动建项）');
     const isDshHost = getHeader(request, 'x-autoskill-host') === 'dsh';
     const coverageReason = String(body.reason ?? '').trim();
-    const bounceKey = `${hostSessionId}\0${projectId}`;
     const resolvedTaskId = resolveBoundTaskSession(hostSessionId, taskSessionId, draftSession || '', projectId);
     const key = scopeKey(projectId, hostSessionId, taskSessionId);
     const checklist = isDshHost ? testScope.readScope(key) : null;
@@ -1225,8 +1248,8 @@ export function registerDeletionRoutes(app: RouteApp): void {
     }
     const scopeOpen = scopeBefore ? Number(scopeBefore.total ?? 0) - Number(scopeBefore.done ?? 0) : 0;
     const activePage = fallbackDraft?.last_url ? observedTestIds.routeKey(fallbackDraft.last_url) : '';
-    const gapsBefore = isDshHost && !scopeBefore && crudApplies(projectId, activePage) ? projectCrud(projectId).gaps : [];
-    const pagesBefore = isDshHost && !scopeBefore
+    const gapsBefore = isDshHost && crudApplies(projectId, activePage) ? projectCrud(projectId).gaps : [];
+    const pagesBefore = isDshHost
       ? projectPageGaps(projectId, resolvedTaskId, fallbackDraft?.last_url || '').slice(0, 3)
       : [];
     const liveDraft = fallbackDraft || (draftSession ? asDraft(browserDraft.readDraft(draftSession)) : null);
@@ -1242,7 +1265,6 @@ export function registerDeletionRoutes(app: RouteApp): void {
       };
     }
     if (isDshHost && body.verify !== false && !draftBlocked && !coverageReason && businessCaseCount(projectId) === 0) {
-      addBoundedSet(_zeroBounced, bounceKey);
       const hasAnySaved = savedCases(projectId).length > 0;
       const untested = projectPageGaps(projectId, resolvedTaskId, fallbackDraft?.last_url || '').slice(0, 3);
       const zeroStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession, agentId);
@@ -1253,13 +1275,13 @@ export function registerDeletionRoutes(app: RouteApp): void {
         untested_controls: untested,
         message: (hasAnySaved ? '目前只保存了登录用例，' : '目前') + '还没有任何业务功能用例：进入目标页面并验证业务结果，按功能逐条 case.submit，测完再调 report.build。'
           + (untested.length ? `页面上没用过的功能：${pageGapText(untested)}。` : '')
-          + '确实只需要登录用例时再调一次 report.build（第二次不再拦截）。',
+          + '若确有外部阻塞无法继续，请在 payload.reason 中注明客观阻塞原因（报告将标为 incomplete，不会标为 complete）。',
         ...(zeroStatus ? { step_status: zeroStatus } : {}),
       };
     }
 
     const uncoveredEntries: string[] = [];
-    if (isDshHost && body.verify !== false && !coverageReason && checklist?.source !== 'cases') {
+    if (isDshHost && body.verify !== false && checklist?.source !== 'cases') {
       const ledger = inventoryMod.getProjectEntryLedger(projectId);
       if (Number(ledger.total ?? 0) > 0) {
         const ledgerStatuses = asRecord(ledger.statuses) ? (ledger.statuses as Record<string, unknown>) : {};
@@ -1294,9 +1316,21 @@ export function registerDeletionRoutes(app: RouteApp): void {
         }
         const dp: unknown = testingMod.getDesignPlan(projectId, { taskId: resolvedTaskId, session: resolvedTaskId });
         const oosRaw = asRecord(dp) && Array.isArray(dp.out_of_scope) ? dp.out_of_scope : [];
-        const oosTokens = oosRaw
-          .map((o) => String(typeof o === 'string' ? o : (asRecord(o) ? (o.target ?? o.id ?? '') : '')).trim().toLowerCase())
-          .filter(Boolean);
+        const approvedOosRules: Array<{ kind: 'exact' | 'prefix'; value: string }> = [];
+        for (const o of oosRaw) {
+          if (!asRecord(o)) continue;
+          if (o.user_approved !== true) continue;
+          const reason = String(o.reason ?? '').trim();
+          if (!isValidOutOfScopeReason(reason)) continue;
+          const target = String(o.target ?? o.route ?? o.id ?? '').trim().toLowerCase();
+          if (!target) continue;
+          if (target.startsWith('prefix:')) {
+            const pfx = target.slice('prefix:'.length).trim();
+            if (pfx && pfx !== '/' && pfx.length >= 2) approvedOosRules.push({ kind: 'prefix', value: pfx });
+          } else {
+            approvedOosRules.push({ kind: 'exact', value: target });
+          }
+        }
         let cfgStartPath = '';
         try {
           const cfg = projects.config(projectId);
@@ -1310,7 +1344,13 @@ export function registerDeletionRoutes(app: RouteApp): void {
             continue;
           }
           if (pathname === cfgStartPath || /\/index\.html?$/i.test(pathname) || pathname === '/') continue;
-          if (oosTokens.some((tok) => pathname.toLowerCase().includes(tok))) continue;
+          const pathLower = pathname.toLowerCase();
+          const matchedOos = approvedOosRules.some((rule) =>
+            rule.kind === 'exact'
+              ? pathLower === rule.value
+              : (pathLower === rule.value || pathLower.startsWith(rule.value.endsWith('/') ? rule.value : `${rule.value}/`)),
+          );
+          if (matchedOos) continue;
           uncoveredEntries.push(String(fullUrl));
         }
       }
@@ -1321,9 +1361,8 @@ export function registerDeletionRoutes(app: RouteApp): void {
       isDshHost
       && body.verify !== false
       && !coverageReason
-      && (pagesBefore.length || uncoveredEntries.length || scopeOpen || (gapsBefore.length && !_crudBounced.has(bounceKey)))
+      && (pagesBefore.length || uncoveredEntries.length || scopeOpen || gapsBefore.length)
     ) {
-      if (gapsBefore.length) addBoundedSet(_crudBounced, bounceKey);
       const gapText = [
         ...(uncoveredEntries.length
           ? [`站点还有 ${uncoveredEntries.length} 个已发现但尚未覆盖的同源页面入口（下一批待测：${uncoveredEntries.slice(0, 10).join('、')}${uncoveredEntries.length > 10 ? ' 等' : ''}）`]
@@ -1349,7 +1388,7 @@ export function registerDeletionRoutes(app: RouteApp): void {
         ...(pagesBefore.length ? { untested_controls: pagesBefore } : {}),
         ...(scopeOpen ? { scope: scopeBefore } : {}),
         message: `还没测完：${gapText}。请继续按批盘点（inventory.scan 传 urls）、冻结并执行多步功能用例，全部清零后再调 report.build；`
-          + '若某些入口确实无法测试，请在 design.append 声明 out_of_scope 或在 report.build 的 payload.reason 写明客观依据。',
+          + '若某些入口确实受外部条件阻塞无法测试，请在 report.build 传 payload.reason 说明客观依据（报告将被标记为 incomplete）。',
         ...(bounceStatus ? { step_status: bounceStatus } : {}),
       };
     }
@@ -1390,14 +1429,27 @@ export function registerDeletionRoutes(app: RouteApp): void {
     const scopeLeft = scopeAfter ? Number(scopeAfter.total ?? 0) - Number(scopeAfter.done ?? 0) : 0;
     const remainingAfter = Array.isArray(scopeAfter?.remaining) ? scopeAfter.remaining : [];
     const inLibrary = projects.cases(projectId).filter((c: unknown) => !caseIds || (asRecord(c) && caseIds.has(String(c.id ?? '')))).length;
+    let matrixTruth: JsonRecord | null = null;
+    try {
+      const covRaw: unknown = buildProjectCoverage(projectId, { session: resolvedTaskId, hostSessionId });
+      matrixTruth = asRecord(covRaw) ? covRaw : null;
+    } catch { /* ignore if coverage cannot evaluate */ }
+    const matrixCanStop = matrixTruth ? matrixTruth.can_stop !== false : true;
+    const matrixGate = matrixTruth ? String(matrixTruth.gate ?? '') : '';
+    const qaDepthObj = matrixTruth && asRecord(matrixTruth.qa_depth_audit) ? matrixTruth.qa_depth_audit : null;
+    const qaDepthFailed = qaDepthObj?.passed === false;
     const incompleteReasons = [
       ...(inLibrary + leftovers.length === 0 ? ['no_cases：尚未提交任何用例'] : []),
       ...(verification?.timed_out ? ['verification_timeout：冷启验真仍在进行，请稍后再调一次 report.build 等待结果'] : []),
       ...(leftovers.some((item) => item.candidate_status === 'blocked') ? ['cases_blocked：有用例受阻未能验真，详见测试报告'] : []),
       ...(!verification?.timed_out && leftovers.some((item) => item.candidate_status === 'pending') ? ['cases_not_verified：有用例尚未验真'] : []),
       ...(scopeLeft ? [`scope_remaining：清单还有 ${scopeLeft} 条没测（${remainingAfter.map(scopeLine).join('；')}${scopeLeft > remainingAfter.length ? ' 等' : ''}）`] : []),
+      ...(uncoveredEntries.length ? [`uncovered_entries：仍有 ${uncoveredEntries.length} 个已发现入口未覆盖`] : []),
       ...(inLibrary + leftovers.length > 0 && businessCaseCount(projectId) === 0 ? ['no_business_cases：只保存了登录用例'] : []),
-      ...(crudAfter.gaps.length && !coverageReason && !scopeAfter && crudApplies(projectId, activePage) ? [`crud_gaps：${crudAfter.gaps.map((row) => `${row.module} 未测 ${row.missing.join('、')}`).join('；')}`] : []),
+      ...(crudAfter.gaps.length && crudApplies(projectId, activePage) ? [`crud_gaps：${crudAfter.gaps.map((row) => `${row.module} 未测 ${row.missing.join('、')}`).join('；')}`] : []),
+      ...(pagesBefore.length ? [`page_gaps：${pageGapText(pagesBefore)}`] : []),
+      ...(qaDepthFailed ? ['qa_depth_failed：QA 深度审计未通过'] : []),
+      ...(!matrixCanStop && matrixGate ? [`coverage_gate_${matrixGate.toLowerCase()}：覆盖门禁尚未清零（${matrixGate}）`] : []),
       ...(sessionBlocker ? [`environment_blocker：${String(sessionBlocker.reason || sessionBlocker.category || '')}`] : []),
       ...(report.status !== 'ready' ? ['report_not_ready：报告文件未生成'] : []),
     ];
@@ -1487,6 +1539,7 @@ export function registerDeletionRoutes(app: RouteApp): void {
       ok: true,
       project_id: projectId,
       status: incompleteReasons.length ? 'incomplete' : 'complete',
+      ...(incompleteReasons.length && coverageReason ? { blocked_reason: coverageReason } : {}),
       incomplete_reasons: incompleteReasons,
       outcome,
       failed_cases: leftovers.filter((item) => item.candidate_status === 'failed').map((item) => item.case_id),

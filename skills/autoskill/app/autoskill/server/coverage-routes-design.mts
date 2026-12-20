@@ -399,8 +399,53 @@ export async function handleInventoryScan(
       source: String(reqBody.source ?? 'dom'),
     }),
   );
-  if (targetUrl) {
-    recordDiscoveredEntriesStrict(projectId, [], { scannedUrls: [targetUrl] });
+  const discoveredLinks: string[] = [];
+  if (targetUrl && /^https?:\/\//i.test(targetUrl)) {
+    let baseOrigin = '';
+    try { baseOrigin = new URL(targetUrl).origin.toLowerCase(); } catch { baseOrigin = ''; }
+    const pushSameOrigin = (raw: unknown): void => {
+      const text = String(raw || '').trim();
+      if (!text || !baseOrigin) return;
+      try {
+        const u = new URL(text, targetUrl);
+        if (u.origin.toLowerCase() === baseOrigin && /^https?:$/i.test(u.protocol)) {
+          discoveredLinks.push(u.href);
+        }
+      } catch { /* ignore invalid URL */ }
+    };
+    for (const rawList of [reqBody.same_origin_links, payload.same_origin_links, reqBody.links, payload.links]) {
+      if (Array.isArray(rawList)) {
+        for (const item of rawList) pushSameOrigin(item);
+      }
+    }
+    for (const ctrl of asRecordArray(payload.visible_controls)) {
+      pushSameOrigin(ctrl.href ?? ctrl.url ?? ctrl.target_url);
+    }
+    recordDiscoveredEntriesStrict(projectId, [...new Set(discoveredLinks)], { scannedUrls: [targetUrl] });
+    const rawCtrls = asRecordArray(payload.visible_controls);
+    if (rawCtrls.length > 0) {
+      const hasInput = rawCtrls.some((c) => ['textbox', 'searchbox', 'combobox', 'listbox', 'textarea', 'input', 'select', 'spinbutton'].includes(String(c.role ?? c.tag ?? '').toLowerCase()));
+      const hasAction = rawCtrls.some((c) => ['button', 'menuitem', 'tab', 'checkbox', 'radio', 'switch'].includes(String(c.role ?? c.tag ?? '').toLowerCase()));
+      const inferredProfile = hasInput ? 'form_workflow' : (hasAction ? 'stateful_widget' : 'static_display');
+      try {
+        const routePat = planMod.normalizeRoutePath(targetUrl);
+        database.withConnection((conn) => {
+          const row = conn.prepare('SELECT page_id, metadata FROM inventory_pages WHERE project_id = ? AND route_pattern = ? ORDER BY last_seen_at DESC LIMIT 1').get(projectId, routePat) as { page_id?: unknown; metadata?: unknown } | undefined;
+          if (!row?.page_id) return;
+          let meta: JsonRecord = {};
+          if (typeof row.metadata === 'string' && row.metadata.trim()) {
+            try {
+              const p: unknown = JSON.parse(row.metadata);
+              if (isJsonRecord(p)) meta = p;
+            } catch { meta = {}; }
+          }
+          if (!meta.interaction_profile) {
+            meta.interaction_profile = inferredProfile;
+            conn.prepare('UPDATE inventory_pages SET metadata = ? WHERE project_id = ? AND page_id = ?').run(JSON.stringify(meta), projectId, String(row.page_id));
+          }
+        });
+      } catch { /* non-fatal profile backfill */ }
+    }
   }
   const inventory = inventoryMod.getInventory(projectId, { includeTransitions: true }) as InventoryLike;
   syncInventoryKnowledgeStrict(projectId, reqBody, inventory);
@@ -791,12 +836,13 @@ function resolveDesignGateReady(
   inventory: InventoryLike,
   body: JsonRecord,
   hasMappedCases: boolean,
+  { coverageMode = 'targeted', hasEntryLedger = false }: { coverageMode?: string; hasEntryLedger?: boolean } = {},
 ): boolean {
   if (!hasMappedCases) return false;
   if (!validationPassed) return false;
   if (body.require_inventory === false) return true;
   const emptyInventory = inventory.features.length === 0 && inventory.controls.length === 0;
-  if (emptyInventory) return true;
+  if (emptyInventory && coverageMode !== 'full_coverage' && !hasEntryLedger) return true;
   const designGate = isJsonRecord(coverage.design_gate) ? coverage.design_gate : null;
   return designGate?.passed === true;
 }
@@ -974,7 +1020,7 @@ export function handleDesignReview(
   const branchQuotaEnforce =
     typeof reqBody.branch_quota_gate === 'boolean'
       ? reqBody.branch_quota_gate
-      : (branchQuotaStrict ? true : (isRollingMicroBatch ? false : undefined));
+      : (branchQuotaStrict ? true : undefined);
   const validation = asRecord(
     designEngine.validateDesign(scenarios, {
       inventory: validationInventory,
@@ -1022,12 +1068,19 @@ export function handleDesignReview(
     : coverage;
   const validationPassed = (validation.ok ?? validation.valid) === true;
   const hasMappedCases = casesForValidation.length > 0;
+  const currentLc = testingMod.getLifecycle(projectId, { taskId: session, session }) as unknown as JsonRecord;
+  const entryLedgerCheck = asRecord(inventoryMod.getProjectEntryLedger(projectId));
+  const hasEntryLedger = Number(entryLedgerCheck.total ?? 0) > 0;
   const batchReady = resolveDesignGateReady(
     validationPassed,
     effectiveGateView,
     scopedInventory,
     reqBody,
     hasMappedCases,
+    {
+      coverageMode: String(currentLc.coverage_mode ?? reqBody.coverage_mode ?? 'targeted'),
+      hasEntryLedger,
+    },
   );
 
   let freeze: FreezeResult | null = null;
@@ -1063,19 +1116,23 @@ export function handleDesignReview(
       });
     }
     syncPersistedDesignArtifacts(projectId, session, hostSessionId);
-    browserDraft.clearProjectDrafts(projectId, { session, hostSessionId });
+    browserDraft.clearProjectDrafts(projectId, { session, hostSessionId, onlyUnbound: true });
     coverage = buildProjectCoverage(projectId, { session, hostSessionId });
   }
 
   const effectiveGate = asRecord(effectiveGateView.design_gate);
-  const fullGatePassed = typeof effectiveGate.passed === 'boolean' ? effectiveGate.passed : null;
+  const fullGatePassed = isRollingMicroBatch
+    ? false
+    : (typeof effectiveGate.passed === 'boolean' ? effectiveGate.passed : null);
   const batchFrozen = Boolean(freeze);
   const ready = !hasMappedCases || fullGatePassed === false ? false : batchReady;
-  const gateScope = hasMappedCases && fullGatePassed === true
-    ? 'full'
-    : batchFrozen
-      ? 'batch_only'
-      : 'pending';
+  const gateScope = isRollingMicroBatch
+    ? 'rolling_partial'
+    : (hasMappedCases && fullGatePassed === true
+      ? 'full'
+      : batchFrozen
+        ? 'batch_only'
+        : 'pending');
   const branchQuota = asRecord(validation.branch_quota);
   const metricsRec = asRecord(coverage.metrics);
   const scenariosCovered = typeof branchQuota.covered === 'number'
@@ -1131,9 +1188,12 @@ export function handleDesignReview(
       }
     : validation;
 
+  const latestPhase = freeze?.phase ?? (typeof currentLc.phase === 'string' && currentLc.phase ? currentLc.phase : null);
   const response: JsonRecord = {
     project_id: projectId,
     task_id: session,
+    phase: latestPhase,
+    lifecycle_phase: latestPhase,
     ready,
     batch_ready: batchReady,
     batch_approved: batchReady,
@@ -1290,9 +1350,12 @@ export function projectDesignReviewCompact(payload: JsonRecord): JsonRecord {
     : (fullGatePassed === false
         ? (blockers[0]?.message ?? (batchFrozen ? 'batch_frozen_partial_coverage' : 'design_gate_failed'))
         : null);
+  const latestPhase = payload.phase ?? payload.lifecycle_phase ?? freeze?.phase ?? null;
   return {
     project_id: payload.project_id ?? null,
     task_id: payload.task_id ?? null,
+    phase: latestPhase,
+    lifecycle_phase: latestPhase,
     compact: true,
     version,
     hash,

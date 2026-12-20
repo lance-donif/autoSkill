@@ -31,13 +31,18 @@ function layerOf(relPath: string): Layer {
 const FILE_WEIGHTS: Readonly<Record<string, number>> = Object.freeze({
   'shopify-replay-contract.test.mts': 60,
   'target-ranges-defect-injection.test.mts': 55,
+  'lifecycle-design-gate.test.mts': 36,
+  'fixer-a-report-replay.test.mts': 35,
   'mock-ai-mutations-metamorphic.prop.test.mts': 30,
+  'multi-agent-jev-bc.test.mts': 26,
   'stability-regression-concurrency.test.mts': 25,
+  'flow.test.mts': 24,
+  'excel-independent-verify.test.mts': 22,
   'playwright-recording.test.mts': 18,
+  'knowledge-loop.test.mts': 18,
   'dsh-intelligence-upgrades.test.mts': 18,
   'mock-platform-lifecycle.test.mts': 18,
   'dsh-auto-knowledge.test.mts': 15,
-  'flow.test.mts': 15,
   'external-site-resilience.test.mts': 12,
   'cross-environment-reuse.test.mts': 7,
   'inventory-consistency.test.mts': 7,
@@ -186,8 +191,9 @@ function parseSelection(argv: string[]): { files: string[]; fast: boolean; unitB
   if (isUnitOnly && !browser) fast = true;
   if (browser) fast = false;
   const envBudget = Number(process.env.AUTOSKILL_UNIT_BUDGET_MS);
+  const defaultUnitBudgetMs = process.platform === 'win32' ? 120_000 : 60_000;
   const unitBudgetMs = isUnitOnly && !browser
-    ? (Number.isFinite(envBudget) && envBudget > 0 ? envBudget : 60_000)
+    ? (Number.isFinite(envBudget) && envBudget > 0 ? envBudget : defaultUnitBudgetMs)
     : 0;
   const files = explicit.length > 0 ? explicit : discoverTests(layers.length > 0 ? layers : LAYERS);
   return { files, fast, unitBudgetMs };
@@ -201,11 +207,17 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     return 1;
   }
   const envWorkers = Number.parseInt(process.env.AUTOSKILL_TEST_WORKERS ?? '', 10);
-  const defaultWorkers = Math.max(4, availableParallelism() * 2);
+  const hasMbt = files.some((file) => layerOf(file) === 'mbt');
+  const win32DefaultCap = hasMbt ? 3 : 4;
+  const hasExplicitWorkers = Number.isFinite(envWorkers) && envWorkers > 0;
+  const defaultWorkers = process.platform === 'win32'
+    ? Math.min(win32DefaultCap, Math.max(1, availableParallelism()))
+    : Math.max(4, availableParallelism() * 2);
+  const maxWorkers = process.platform === 'win32' && !hasExplicitWorkers ? win32DefaultCap : 8;
   const workers = Math.min(
     files.length,
-    Math.max(1, Number.isFinite(envWorkers) && envWorkers > 0 ? envWorkers : defaultWorkers),
-    8,
+    Math.max(1, hasExplicitWorkers ? envWorkers : defaultWorkers),
+    maxWorkers,
   );
   const queue = [...files].sort((a, b) => {
     const diff = weightOf(b) - weightOf(a);

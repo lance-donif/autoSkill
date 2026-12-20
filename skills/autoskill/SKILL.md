@@ -36,7 +36,7 @@ description: 网页/接口测试、多环境免重录回归；复用资产，冻
 - 看`changes/messages`。已知目标`["snapshot","--grep","词"]`勿重复翻页；`["snapshot","--offset","50","--limit","50"]`/`["snapshot","-s","<CSS>"]`；`stale_ref`刷。
 - 弹窗`["dialog","dismiss"]`/`accept`；无号`["click","text=名称"]`，隐藏`["discover"]`；同源iframe/open Shadow由`snapshot`直取`@eN`（禁`frame`命令）；`occluded:true`滚入或点固定列；异常`["diag","--recent","20"]`。
 - 拖拽`["drag","css=#from","css=#to"]`断言落点。
-- 各页`inventory.scan`传`{url,module,visible_controls:[{feature_id,role,label,selector}]}`或`{urls:[...]}`，`inventory.next`取`next_unscanned_urls`。不同入口禁共用`feature_id`。
+- 各页`inventory.scan`传`{url,module,visible_controls:[{feature_id,role,label,selector}]}`或`{urls:[...]}`（`visible_controls`仍会同步提取同源入口至`entry_ledger`），`inventory.next`取`next_unscanned_urls`。不同入口禁共用`feature_id`。
 
 ### 3. 冻结
 
@@ -64,7 +64,7 @@ description: 网页/接口测试、多环境免重录回归；复用资产，冻
 
 ### 5. 交付
 
-查`coverage.status`/`coverage.gaps`；可执行缺口继续补测，清零后`report.build`；`coverage_incomplete`附`blocked_reason`传`{reason}`。
+查`coverage.status`/`coverage.gaps`；可执行缺口继续补测，清零且`can_stop:true`后`report.build`；若受外部条件阻塞无法继续，传`{reason}`仅记录`blocked_reason`并生成`status:"incomplete"`报告（不会签发`complete`）。
 逐例核断言/证据/回放与`checklist.remaining`；未测/阻塞/缺证禁报全过，`incomplete`披`incomplete_reasons`。
 取`data.report_id`/`data.report.task_id`查`autoskill_read({resource:"report",query:{report_id,task_id}})`；
 `host_files.status`=`verified`交`host_files.present_input`给`present`（`autoSkill交付/`Excel/覆盖/Bug）。

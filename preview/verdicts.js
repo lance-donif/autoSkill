@@ -15,6 +15,7 @@ function legacyOutcome(status, detail, state, duration) {
       || records(detail.turns).length > 0 || records(detail.assertions).length > 0 || (!setup && (detail.duration_ms || duration) > 0));
     return started ? 'fail' : 'not_run';
   }
+  if (raw === 'pass' && state?.evidence === 'valid' && detail.reused === true) return 'pass';
   return raw === 'pass' && state?.evidence === 'valid'
     && (detail.business_status === 'Pass' || detail.execution_only_pass === true) ? 'pass' : 'fail';
 }

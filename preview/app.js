@@ -273,8 +273,12 @@ async function dispatch(url, method, body, headers) {
       return response;
     }
   } else if (isRunsRoute(path)) {
-    const { runsApi } = await loadRunsModule();
-    const value = await runsApi(context);
+    const [{ runsApi }, schedules] = await Promise.all([
+      loadRunsModule(),
+      (path === '/dashboard' || path === '/summary') ? loadSchedulesModule() : Promise.resolve(null),
+    ]);
+    const runContext = schedules ? { ...context, schedulesApi: schedules.schedulesApi } : context;
+    const value = await runsApi(runContext);
     if (value !== undefined) {
       const response = value instanceof Response ? value : Response.json(value);
       if (write && response.ok) commitDb(db);

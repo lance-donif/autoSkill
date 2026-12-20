@@ -588,19 +588,56 @@ function evaluateControlAttribution(
   };
 }
 
+const POSITIVE_SCENARIO_TYPE_RE = /^(?:正常|成功|normal|success|valid|happy|accept)$/i;
+const NEGATIVE_SCENARIO_TYPE_RE = /^(?:无效|失败|异常|无权限|invalid|fail|failed|error|exception|reject|forbidden|unauthorized)$/i;
+
+function hasMixedPolarityScenarios(
+  linkedScenarios: string[],
+  scenarioMap: Map<string, CoverageScenario>,
+): boolean {
+  let hasPositive = false;
+  let hasNegative = false;
+  for (const sid of linkedScenarios) {
+    const sc = scenarioMap.get(sid);
+    if (!sc) continue;
+    const scType = String(sc.type || '').trim();
+    const outcome = String(sc.expect_outcome || '').trim().toLowerCase();
+    if (outcome === 'reject' || NEGATIVE_SCENARIO_TYPE_RE.test(scType)) {
+      hasNegative = true;
+    } else if (outcome === 'accept' || POSITIVE_SCENARIO_TYPE_RE.test(scType)) {
+      hasPositive = true;
+    }
+    if (hasPositive && hasNegative) return true;
+  }
+  return false;
+}
+
 function collectGranularityWarnings(design: NormalizedDesign): GranularityWarning[] {
   const warnings: GranularityWarning[] = [];
   for (const item of design.cases) {
     const linkedScenarios = design.caseScenarios.get(item.id) || [];
     const usesCovers = design.explicitCoversIds ? design.explicitCoversIds.has(item.id) : Array.isArray(item.covers);
     const isFlowType = ['flow', '闭环', 'e2e'].includes(String(item.type || '').trim().toLowerCase());
-    if (linkedScenarios.length > 1 && !(usesCovers && linkedScenarios.length <= 8) && !isFlowType) {
+    if (!isFlowType && linkedScenarios.length > 1 && hasMixedPolarityScenarios(linkedScenarios, design.scenarioMap)) {
+      warnings.push({
+        case: item.id,
+        reason: `一条用例混绑正向与负向互斥场景（${linkedScenarios.join(', ')}），请拆分为独立正向与负向用例`,
+      });
+    } else if (linkedScenarios.length > 1 && !(usesCovers && linkedScenarios.length <= 8) && !isFlowType) {
       warnings.push({ case: item.id, reason: `一条用例同时关联 ${linkedScenarios.length} 个场景（${linkedScenarios.join(', ')}），建议按 1 用例 = 1 场景拆分` });
     }
     const title = String(item.title || '');
     const feature = item.feature_id ? design.featureMap.get(item.feature_id) : undefined;
     if (feature && feature.kind !== 'enum' && (title.split('/').length >= 3 || title.split('、').length >= 3)) {
       warnings.push({ case: item.id, reason: `用例标题「${title}」疑似捆绑多个子条件，建议拆成独立用例` });
+    }
+  }
+  for (const feat of design.features) {
+    if (Array.isArray(feat.controls) && feat.controls.length > 8) {
+      warnings.push({
+        case: feat.id,
+        reason: `功能点 ${feat.id}（${feat.name}）归并了 ${feat.controls.length} 个控件（> 8），建议按业务子功能拆分`,
+      });
     }
   }
   return warnings;

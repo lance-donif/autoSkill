@@ -28,16 +28,22 @@ export function withTempDir<T>(
   { baseDir = tmpdir() }: { baseDir?: string } = {},
 ): T {
   const dir = mkdtempSync(join(baseDir, prefix));
-  const cleanup = (): void => rmSync(dir, { recursive: true, force: true });
+  const cleanup = (): void => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   try {
     const result = fn(dir);
     if (result instanceof Promise) {
-      return result.finally(cleanup) as T;
+      return result.then(
+        (val) => { cleanup(); return val; },
+        (err: unknown) => {
+          try { cleanup(); } catch { /* preserve original error */ }
+          throw err;
+        },
+      ) as T;
     }
     cleanup();
     return result;
   } catch (err: unknown) {
-    cleanup();
+    try { cleanup(); } catch { /* preserve original error */ }
     throw err;
   }
 }

@@ -57,6 +57,7 @@ export interface EnqueueResult {
 
 export interface MarkVisitedInput {
   url?: string;
+  trigger?: unknown;
   fingerprint?: unknown;
   routePattern?: string;
   isDynamic?: boolean;
@@ -100,6 +101,22 @@ function canonicalizeUrl(rawUrl: unknown, baseOrigin = ''): string {
   } catch {
     return '';
   }
+}
+
+function normalizeTriggerKey(trigger: unknown): string {
+  if (trigger === null || trigger === undefined) return '';
+  if (typeof trigger === 'string') return trigger.trim();
+  if (typeof trigger === 'object') {
+    const rec = trigger as Record<string, unknown>;
+    const raw = String(rec.selector ?? rec.label ?? rec.name ?? rec.id ?? rec.kind ?? '').trim();
+    return raw;
+  }
+  return String(trigger).trim();
+}
+
+function frontierEntryKey(canonicalUrl: string, trigger: unknown = null): string {
+  const trig = normalizeTriggerKey(trigger);
+  return trig ? `${canonicalUrl}@@${trig}` : canonicalUrl;
 }
 
 function compareEntries(left: FrontierEntry, right: FrontierEntry, strategy: FrontierStrategy): number {
@@ -192,7 +209,8 @@ export class ExplorationFrontier {
       return { accepted: false, reason: 'depth_limit' };
     }
 
-    if (this.visitedUrls.has(url) || this.queuedUrls.has(url)) {
+    const key = frontierEntryKey(url, raw.trigger);
+    if (this.visitedUrls.has(key) || this.queuedUrls.has(key)) {
       this.skipped.duplicateUrl += 1;
       return { accepted: false, reason: 'duplicate_url' };
     }
@@ -218,7 +236,7 @@ export class ExplorationFrontier {
       metadata: raw.metadata || {},
     };
 
-    this.queuedUrls.add(url);
+    this.queuedUrls.add(key);
     this.queue.push(entry);
     return { accepted: true, entry };
   }
@@ -240,9 +258,10 @@ export class ExplorationFrontier {
       }
       const [entry] = this.queue.splice(bestIndex, 1);
       if (!entry) break;
-      this.queuedUrls.delete(entry.url);
+      const key = frontierEntryKey(entry.url, entry.trigger);
+      this.queuedUrls.delete(key);
 
-      if (this.visitedUrls.has(entry.url)) {
+      if (this.visitedUrls.has(key)) {
         this.skipped.duplicateUrl += 1;
         continue;
       }
@@ -256,11 +275,12 @@ export class ExplorationFrontier {
     return null;
   }
 
-  markVisited({ url = '', fingerprint = '', routePattern = '', isDynamic }: MarkVisitedInput = {}): MarkVisitedResult {
+  markVisited({ url = '', trigger = null, fingerprint = '', routePattern = '', isDynamic }: MarkVisitedInput = {}): MarkVisitedResult {
     const normalizedUrl = url ? canonicalizeUrl(url, this.origin) : '';
     if (normalizedUrl) {
-      this.visitedUrls.add(normalizedUrl);
-      this.queuedUrls.delete(normalizedUrl);
+      const key = frontierEntryKey(normalizedUrl, trigger);
+      this.visitedUrls.add(key);
+      this.queuedUrls.delete(key);
     }
 
     const fp = String(fingerprint || '').trim();
@@ -282,9 +302,10 @@ export class ExplorationFrontier {
     return { novel: true, duplicate: false, visitedCount: this.visitedCount, routePattern: pattern };
   }
 
-  hasVisitedUrl(url: unknown): boolean {
+  hasVisitedUrl(url: unknown, trigger: unknown = null): boolean {
     const normalized = canonicalizeUrl(url, this.origin);
-    return Boolean(normalized) && this.visitedUrls.has(normalized);
+    if (!normalized) return false;
+    return this.visitedUrls.has(frontierEntryKey(normalized, trigger));
   }
 
   hasVisitedFingerprint(fingerprint: unknown): boolean {
@@ -374,8 +395,10 @@ export class ExplorationFrontier {
     }
     if (Array.isArray(data.queue)) {
       for (const item of data.queue) {
-        if (!item?.url || frontier.visitedUrls.has(item.url) || frontier.queuedUrls.has(item.url)) continue;
-        frontier.queuedUrls.add(item.url);
+        if (!item?.url) continue;
+        const key = frontierEntryKey(item.url, item.trigger);
+        if (frontier.visitedUrls.has(key) || frontier.queuedUrls.has(key)) continue;
+        frontier.queuedUrls.add(key);
         frontier.queue.push({ ...item });
       }
     }

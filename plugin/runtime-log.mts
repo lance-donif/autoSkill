@@ -42,7 +42,7 @@ const SENSITIVE_KEYS = new Set<string>([
   'password', 'passwd', 'passwords', 'secret', 'secrets', 'token',
   'access_token', 'refresh_token', 'authorization', 'cookie', 'cookies',
   'set-cookie', 'api_key', 'apikey', 'x-api-key', 'x-auth-token',
-  'credential', 'credentials',
+  'x-access-token', 'session', 'sessionid', 'sid', 'credential', 'credentials',
 ]);
 
 let appRuntimeLog: AppRuntimeLogModule | null = null;
@@ -80,14 +80,14 @@ const MAX_SECRET_CACHE_PATHS = 32;
 const lockPause = new Int32Array(new SharedArrayBuffer(4));
 const secretLiteralCache = new Map<string, { stamp: string; values: string[] }>();
 const AUTH_HEADER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi;
-const KV_SECRET_RE = /((?:["']?(?:password|passwd|passwords|token|access_token|refresh_token|secret|secrets|api_key|apikey|cookie|cookies|set-cookie|authorization|credential|credentials|x-api-key|x-auth-token|x-access-token|session|sessionid|sid)["']?\s*[:=]\s*["']?))((?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+|[^\s&'"`,};]+)/gi;
-const JSON_SECRET_RE = /("(?:password|passwd|passwords|token|access_token|refresh_token|secret|secrets|api_key|apikey|cookie|cookies|set-cookie|authorization|credential|credentials|x-api-key|x-auth-token)"\s*:\s*")((?:[^"\\]|\\.)*)(")/gi;
-const HEADER_SECRET_RE = /\b(Cookie|Set-Cookie|X-Api-Key|X-Auth-Token|Authorization)\s*:\s*([^\r\n]+)/gi;
+const JSON_SECRET_RE = /((["'])(?:password|passwd|passwords|token|access_token|refresh_token|secret|secrets|api_key|apikey|cookie|cookies|set-cookie|authorization|credential|credentials|x-api-key|x-auth-token|x-access-token|session|sessionid|sid)\2\s*:\s*(["']))((?:\\.|(?!\3)[^\\])*)\3/gi;
+const HEADER_SECRET_RE = /\b(Cookie|Set-Cookie|X-Api-Key|X-Auth-Token|X-Access-Token|Authorization)\s*:\s*([^\r\n]+)/gi;
+const KV_SECRET_RE = /((?:["']?(?:password|passwd|passwords|token|access_token|refresh_token|secret|secrets|api_key|apikey|credential|credentials|authorization|x-api-key|x-auth-token|x-access-token|cookie|cookies|set-cookie|session|sessionid|sid)["']?\s*[:=]\s*["']?))((?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+|[^\s&'",};]+(?:=[^\s&'",};]+)?)/gi;
 
 function fileStamp(file: string): string {
   try {
     const st = statSync(file);
-    return `${st.mtimeMs}:${st.size}`;
+    return `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino}`;
   } catch {
     return '';
   }
@@ -169,9 +169,9 @@ function loadSavedSecretLiterals(root?: string): string[] {
 export function scrubText(value: unknown, limit?: number, root?: string): string {
   let cleaned = String(value)
     .replace(AUTH_HEADER_RE, '$1 [REDACTED]')
-    .replace(KV_SECRET_RE, '$1[REDACTED]')
     .replace(JSON_SECRET_RE, '$1[REDACTED]$3')
-    .replace(HEADER_SECRET_RE, '$1: [REDACTED]');
+    .replace(HEADER_SECRET_RE, '$1: [REDACTED]')
+    .replace(KV_SECRET_RE, '$1[REDACTED]');
   for (const secretVal of loadSavedSecretLiterals(root)) {
     if (cleaned.includes(secretVal)) cleaned = cleaned.replaceAll(secretVal, '[REDACTED]');
   }
@@ -236,7 +236,19 @@ export function withFallbackLock<T>(lockFile: string, fn: () => T, timeoutMs = F
           const tombstone = `${lockFile}.stale-${process.pid}-${randomUUID()}`;
           try {
             renameSync(lockFile, tombstone);
-            try { unlinkSync(tombstone); } catch { /* ignore */ }
+            const moved = readLockPayload(tombstone);
+            if (moved?.token === holder.token) {
+              try { unlinkSync(tombstone); } catch { /* ignore */ }
+            } else if (!existsSync(lockFile)) {
+              // Raced with a newer holder: restore tombstone so we never destroy a live lock.
+              try {
+                renameSync(tombstone, lockFile);
+              } catch {
+                try { unlinkSync(tombstone); } catch { /* ignore */ }
+              }
+            } else {
+              try { unlinkSync(tombstone); } catch { /* ignore */ }
+            }
           } catch {
             // Another contender won the eviction race or OS handle is active.
           }

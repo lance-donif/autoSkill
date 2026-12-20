@@ -572,6 +572,26 @@ function collectLogicalUnitsPerPage(
   return byPage;
 }
 
+function hasFormInputAndSubmit(pageControls: Record<string, unknown>[], formFields: unknown[]): boolean {
+  const hasInput = formFields.length > 0 || pageControls.some((c) => {
+    if (c.in_global_nav) return false;
+    const kind = cleanText(c.control_kind || c.tag).toLowerCase();
+    const role = cleanText(c.role).toLowerCase();
+    return ['input', 'textbox', 'textarea', 'select', 'combobox', 'number', 'date', 'file'].includes(kind)
+      || ['textbox', 'spinbutton', 'combobox'].includes(role);
+  });
+  if (!hasInput) return false;
+  return pageControls.some((c) => {
+    if (c.in_global_nav) return false;
+    const kind = cleanText(c.control_kind || c.tag).toLowerCase();
+    const role = cleanText(c.role).toLowerCase();
+    const inputType = cleanText(c.input_type || c.type).toLowerCase();
+    const label = cleanText(c.label || c.name);
+    return inputType === 'submit'
+      || ((kind === 'button' || role === 'button') && /(submit|save|confirm|login|sign\s*in|register|create|提交|保存|确认|登录|注册|创建)/i.test(label));
+  });
+}
+
 function computePageQuota(
   profile: PageProfile,
   special: SpecialControls,
@@ -723,7 +743,7 @@ export function evaluateBranchQuota({
     const isInteractive = profile === 'form_workflow' || profile === 'stateful_widget';
     if (isInteractive) {
       interactivePages += 1;
-      if (activeControlCount >= 3 || Object.values(special).some(Boolean)) {
+      if (activeControlCount >= 3 || Object.values(special).some(Boolean) || hasFormInputAndSubmit(pageControls, formFields)) {
         hasRichInteractive = true;
       }
     } else {
@@ -732,7 +752,9 @@ export function evaluateBranchQuota({
 
     const riskBudget = isRecord(riskProfile?.recommended_case_budget) ? riskProfile.recommended_case_budget : null;
     const quota = computePageQuota(profile, special, activeControlCount, strict, riskBudget);
-    const pageUnits = unitsByPage.get(pid) || [];
+    const pageUnits = isInteractive
+      ? (unitsByPage.get(pid) || []).filter((unit) => !isStyleOnlyCase(unit))
+      : (unitsByPage.get(pid) || []);
     const coveredBranches = new Set<string>();
     let pageNegative = 0;
 

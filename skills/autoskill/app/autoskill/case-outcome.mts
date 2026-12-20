@@ -37,8 +37,8 @@ export function caseOutcome(
         steps.length > setup.length
         || d.request
         || d.response
-        || d.turns
-        || d.assertions
+        || objectRows(d.turns).length > 0
+        || objectRows(d.assertions).length > 0
         || (!setup.length && (d.duration_ms || row?.duration_ms)),
       );
     }

@@ -27,6 +27,7 @@ export interface InvalidOutOfScopeItem {
 export interface DesignGateThresholds {
   feature_design_coverage?: number;
   scenario_design_coverage?: number;
+  navigation_coverage?: number;
 }
 
 export interface CompletionGateThresholds {
@@ -36,9 +37,16 @@ export interface CompletionGateThresholds {
   execution_coverage?: number;
   assertion_coverage?: number;
   requirement_coverage?: number;
+  navigation_coverage?: number;
   require_automation?: boolean;
   require_replay?: boolean;
   strict_unknown_scope?: boolean;
+}
+
+export interface FrontierInput {
+  pending_count?: number;
+  truncated_count?: number;
+  unscanned_entries?: number;
 }
 
 export interface EvaluateDesignCoverageGateInput {
@@ -59,6 +67,7 @@ export interface DesignCoverageGateResult {
   metrics_checked: {
     feature_design_coverage: number | null;
     scenario_design_coverage: number | null;
+    navigation_coverage?: number | null;
   };
 }
 
@@ -77,6 +86,7 @@ export interface EvaluateCompletionCoverageGateInput {
   gaps?: ClassifyGapsResult;
   designGate?: DesignCoverageGateResult;
   controlAttribution?: ControlAttributionInput | null;
+  frontier?: FrontierInput | null;
   thresholds?: CompletionGateThresholds;
 }
 
@@ -201,6 +211,18 @@ export function evaluateDesignCoverageGate({
     blockers.push(`必测场景设计覆盖率 ${Math.round(sMetric.rate * 100)}% 低于要求 ${Math.round(minScenarioDesign * 100)}%（${sMetric.numerator}/${sMetric.denominator}）`);
   }
 
+  const hasActiveInputFeature = (obligations.features || []).some((f) => !f.out_of_scope && f.kind === 'input');
+  const boundaryMetric = matrixResult.metric_details.boundary_coverage;
+  if (hasActiveInputFeature && boundaryMetric.denominator === 0) {
+    blockers.push('ZERO_BOUNDARY_DENOMINATOR: 存在活跃 input 功能点但边界覆盖率分母为 0，禁止免检放行设计评审');
+  }
+
+  const navMetric = matrixResult.metric_details.navigation_coverage;
+  const minNavCoverage = thresholds.navigation_coverage ?? 1;
+  if (navMetric && navMetric.denominator > 0 && navMetric.rate !== null && navMetric.rate < minNavCoverage) {
+    blockers.push(`导航链接设计覆盖率 ${Math.round(navMetric.rate * 100)}% 低于要求 ${Math.round(minNavCoverage * 100)}%（${navMetric.numerator}/${navMetric.denominator}）`);
+  }
+
   const missingScenarioGaps = gaps?.by_category?.missing_scenarios || [];
   if (missingScenarioGaps.length > 0) {
     blockers.push(`仍有 ${missingScenarioGaps.length} 个场景缺少设计或用例关联`);
@@ -233,6 +255,7 @@ export function evaluateDesignCoverageGate({
     metrics_checked: {
       feature_design_coverage: fMetric.rate,
       scenario_design_coverage: sMetric.rate,
+      ...(navMetric && navMetric.denominator > 0 ? { navigation_coverage: navMetric.rate } : {}),
     },
   };
 }
@@ -249,6 +272,7 @@ function checkMetricBelowThreshold(
 }
 
 function checkCompletionMetricBlockers(
+  obligations: DeriveObligationsResult,
   matrixResult: BuildCoverageMatrixResult,
   thresholds: CompletionGateThresholds,
   blockers: string[],
@@ -258,11 +282,24 @@ function checkCompletionMetricBlockers(
     blockers.push('没有可度量的功能点或用例，禁止宣称完整覆盖');
     return;
   }
+  const hasActiveInputFeature = (obligations.features || []).some((f) => !f.out_of_scope && f.kind === 'input');
+  if (hasActiveInputFeature && details.boundary_coverage.denominator === 0) {
+    blockers.push('ZERO_BOUNDARY_DENOMINATOR: 存在活跃 input 功能点但边界覆盖率分母为 0，禁止免检宣称完整覆盖');
+  }
   checkMetricBelowThreshold(details.feature_design_coverage, 1, '存在未设计功能点', blockers);
   checkMetricBelowThreshold(details.scenario_design_coverage, 1, '存在未设计必测场景', blockers);
   checkMetricBelowThreshold(details.boundary_coverage, thresholds.boundary_coverage ?? 1, '必测边界验证覆盖不足', blockers);
   if (thresholds.require_equivalence !== false) {
     checkMetricBelowThreshold(details.equivalence_coverage, thresholds.equivalence_coverage ?? 1, '等价类验证覆盖不足', blockers);
+  }
+  const navDetails = details.navigation_coverage;
+  const minNavThreshold = thresholds.navigation_coverage ?? 1;
+  if (navDetails && navDetails.denominator > 0) {
+    checkMetricBelowThreshold(navDetails, minNavThreshold, '导航链接设计覆盖不足', blockers);
+    const verifiedRatio = navDetails.verified / navDetails.denominator;
+    if (verifiedRatio < minNavThreshold) {
+      blockers.push(`导航链接验证覆盖不足（${navDetails.verified}/${navDetails.denominator}）`);
+    }
   }
   if (details.execution_coverage.denominator === 0 || details.execution_coverage.rate === null) {
     blockers.push('没有已计划的用例，无法证明完整覆盖');
@@ -357,6 +394,17 @@ export function applyControlAttributionToCompletionGate(
   };
 }
 
+function collectFrontierBlockers(frontier: FrontierInput | null | undefined): string[] {
+  if (!frontier) return [];
+  const pending = typeof frontier.pending_count === 'number' && frontier.pending_count > 0 ? frontier.pending_count : 0;
+  const truncated = typeof frontier.truncated_count === 'number' && frontier.truncated_count > 0 ? frontier.truncated_count : 0;
+  const unscanned = typeof frontier.unscanned_entries === 'number' && frontier.unscanned_entries > 0 ? frontier.unscanned_entries : 0;
+  if (pending === 0 && truncated === 0 && unscanned === 0) return [];
+  return [
+    `EXPLORATION_FRONTIER_INCOMPLETE: 探索前沿未清零（pending=${pending}, truncated=${truncated}, unscanned=${unscanned}），禁止宣称完整覆盖`,
+  ];
+}
+
 export function evaluateCompletionCoverageGate({
   obligations,
   evidence,
@@ -364,6 +412,7 @@ export function evaluateCompletionCoverageGate({
   gaps,
   designGate,
   controlAttribution,
+  frontier,
   thresholds = {},
 }: EvaluateCompletionCoverageGateInput): CompletionCoverageGateResult {
   const blockers: string[] = [];
@@ -375,7 +424,8 @@ export function evaluateCompletionCoverageGate({
     blockers.push(`DESIGN_GATE_FAILED: 设计覆盖门禁未通过${sample ? `（${sample}）` : ''}`);
   }
   blockers.push(...collectControlAttributionBlockers(controlAttribution));
-  checkCompletionMetricBlockers(matrixResult, thresholds, blockers);
+  blockers.push(...collectFrontierBlockers(frontier));
+  checkCompletionMetricBlockers(obligations, matrixResult, thresholds, blockers);
   checkCompletionContextBlockers(matrixResult, gaps, invalidOutOfScope, thresholds, blockers, warnings);
 
   const canClaimFullCoverage = blockers.length === 0;

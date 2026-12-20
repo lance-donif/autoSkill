@@ -7,7 +7,7 @@ import {
 } from '../inventory/ep-bva-card.mts';
 import type { CollectedCaseRecord, CollectEvidenceResult } from './evidence.mts';
 import type { BuildCoverageMatrixResult } from './matrix.mts';
-import type { DeriveObligationsResult, FeatureObligation } from './obligations.mts';
+import { canonFeatureKey, type DeriveObligationsResult, type FeatureObligation } from './obligations.mts';
 
 export type GapPriority = 'P0' | 'P1' | 'P2';
 
@@ -205,20 +205,35 @@ function locationMeta(
 function buildFeatureMetaLookup(obligations: DeriveObligationsResult): Map<string, FeatureObligation> {
   const map = new Map<string, FeatureObligation>();
   for (const feat of obligations.features || []) {
-    if (feat.feature_id) map.set(feat.feature_id, feat);
+    if (!feat.feature_id) continue;
+    map.set(feat.feature_id, feat);
+    const canon = canonFeatureKey(feat.feature_id);
+    if (canon && !map.has(canon)) {
+      map.set(canon, feat);
+    }
   }
   return map;
+}
+
+function lookupFeatureMeta(
+  featureLookup: Map<string, FeatureObligation>,
+  rawFeatureId: unknown,
+): FeatureObligation | undefined {
+  const clean = typeof rawFeatureId === 'string' ? rawFeatureId.trim() : String(rawFeatureId ?? '').trim();
+  if (!clean) return undefined;
+  const exact = featureLookup.get(clean);
+  if (exact) return exact;
+  const canon = canonFeatureKey(clean);
+  return canon ? featureLookup.get(canon) : undefined;
 }
 
 function collectUncoveredFeatureGaps(
   obligations: DeriveObligationsResult,
   evidence: CollectEvidenceResult,
 ): GapItem[] {
-  const hasFunctional = obligations.features.some((f) => !f.out_of_scope && f.kind !== 'link');
   const uncovered: GapItem[] = [];
   for (const feat of obligations.features) {
     if (feat.out_of_scope) continue;
-    if (hasFunctional && feat.kind === 'link') continue;
     if (feat.designed && isFeatureLinkedToCase(feat, obligations, evidence)) continue;
     uncovered.push({
       category: GAP_CATEGORIES.UNCOVERED_FEATURE,
@@ -239,22 +254,18 @@ function collectMissingScenarioGaps(
   evidence: CollectEvidenceResult,
   featureLookup: Map<string, FeatureObligation>,
 ): GapItem[] {
-  const hasFunctional = obligations.features.some((f) => !f.out_of_scope && f.kind !== 'link');
-  const navIds = hasFunctional
-    ? new Set(obligations.features.filter((f) => f.kind === 'link').map((f) => f.feature_id))
-    : null;
   const missing: GapItem[] = [];
   for (const sc of obligations.scenarios) {
     if (sc.out_of_scope) continue;
-    if (navIds?.has(sc.feature_id)) continue;
     const linked = evidence.byScenarioId.get(sc.scenario_id) || [];
     if (sc.designed && linked.length > 0) continue;
-    const feat = featureLookup.get(sc.feature_id);
+    const feat = lookupFeatureMeta(featureLookup, sc.feature_id);
+    const resolvedFeatureId = feat?.feature_id || sc.feature_id;
     missing.push({
       category: GAP_CATEGORIES.MISSING_SCENARIO,
       priority: sc.mandatory ? GAP_PRIORITIES.P0 : GAP_PRIORITIES.P1,
       id: sc.scenario_id,
-      feature_id: sc.feature_id,
+      feature_id: resolvedFeatureId,
       scenario_id: sc.scenario_id,
       ...locationMeta(sc.page_url ?? sc.route ?? sc.page ?? feat?.page, sc.module ?? feat?.module),
       label: `${sc.scenario_id}(${sc.name})`,
@@ -281,14 +292,15 @@ function collectDesignMethodGaps(
   featureLookup: Map<string, FeatureObligation>,
 ) {
   const missingBoundaries: GapItem[] = (matrixResult.unverified_boundaries || []).map((b) => {
-    const feat = featureLookup.get(b.feature_id);
+    const feat = lookupFeatureMeta(featureLookup, b.feature_id);
+    const resolvedFeatureId = feat?.feature_id || b.feature_id;
     const suffix = b.id.includes(':B:') ? (b.id.split(':').pop() ?? '') : '';
     const slotKind = suffix && !/^\d+$/.test(suffix) ? normalizeSlotKindToken(suffix) : '';
     return {
       category: GAP_CATEGORIES.MISSING_BOUNDARY,
       priority: GAP_PRIORITIES.P0,
       id: b.id,
-      feature_id: b.feature_id,
+      feature_id: resolvedFeatureId,
       ...(b.scenario_id ? { scenario_id: b.scenario_id } : {}),
       ...(slotKind ? { slot_kind: slotKind } : {}),
       ...locationMeta(b.page_url ?? b.route ?? b.page ?? feat?.page, b.module ?? feat?.module),
@@ -299,12 +311,13 @@ function collectDesignMethodGaps(
   });
 
   const missingEquivalence: GapItem[] = (matrixResult.unverified_equivalence || []).map((eq) => {
-    const feat = featureLookup.get(eq.feature_id);
+    const feat = lookupFeatureMeta(featureLookup, eq.feature_id);
+    const resolvedFeatureId = feat?.feature_id || eq.feature_id;
     return {
       category: GAP_CATEGORIES.MISSING_EQUIVALENCE,
       priority: GAP_PRIORITIES.P1,
       id: eq.id,
-      feature_id: eq.feature_id,
+      feature_id: resolvedFeatureId,
       ...(eq.scenario_id ? { scenario_id: eq.scenario_id } : {}),
       ...locationMeta(eq.page_url ?? eq.route ?? eq.page ?? feat?.page, eq.module ?? feat?.module),
       label: eq.label,
@@ -352,10 +365,26 @@ function mergeEpBvaManifestGaps(
   missingBoundaries: GapItem[],
   missingEquivalence: GapItem[],
   featureLookup: Map<string, FeatureObligation>,
+  coveredKeys: ReadonlySet<string> | readonly string[] = [],
 ): void {
   const seenKeys = new Set<string>();
   const unscopedFeatureSlotBudget = new Map<string, number>();
   const seenExplicitScenarioIds = new Set<string>();
+  const normalizedCovered = new Set<string>();
+  for (const rawKey of coveredKeys) {
+    const clean = String(rawKey || '').trim();
+    if (!clean) continue;
+    normalizedCovered.add(clean);
+    const colonIdx = clean.indexOf(':');
+    if (colonIdx > 0) {
+      const prefix = clean.slice(0, colonIdx).trim();
+      const rest = clean.slice(colonIdx + 1).trim();
+      const slotPart = rest.split(':')[0] ?? '';
+      if (prefix && slotPart) {
+        normalizedCovered.add(`${prefix}:${normalizeSlotKindToken(slotPart)}`);
+      }
+    }
+  }
 
   const indexExisting = (item: GapItem): void => {
     const fid = String(item.feature_id || '').trim();
@@ -383,8 +412,18 @@ function mergeEpBvaManifestGaps(
       const normSlot = normalizeSlotKindToken(slotKind);
       const dedupKey = epBvaGapDedupKey(featureId, controlId, normSlot, slot.sample);
       const baseControlSlotKey = epBvaGapDedupKey(featureId, controlId, normSlot);
+      const featNormSlotKey = featureId && normSlot ? `${featureId}:${normSlot}` : '';
+      const rawControlSlotKey = controlId && slotKind ? `${controlId}:${slotKind}` : '';
+      const rawControlSampleKey = rawControlSlotKey && slot.sample !== undefined ? `${rawControlSlotKey}:${String(slot.sample)}` : '';
+      const isCoveredByFeatureSlot = Boolean(
+        (rawControlSampleKey && normalizedCovered.has(rawControlSampleKey))
+        || (rawControlSlotKey && slot.sample === undefined && normalizedCovered.has(rawControlSlotKey))
+        || (featNormSlotKey && normalizedCovered.has(featNormSlotKey))
+        || (slot.suggested_scenario_id && normalizedCovered.has(slot.suggested_scenario_id)),
+      );
       if (
-        seenKeys.has(dedupKey)
+        isCoveredByFeatureSlot
+        || seenKeys.has(dedupKey)
         || (controlId && slot.sample === undefined && seenKeys.has(baseControlSlotKey))
         || (slot.suggested_scenario_id && seenExplicitScenarioIds.has(slot.suggested_scenario_id))
       ) {
@@ -401,13 +440,14 @@ function mergeEpBvaManifestGaps(
       }
       seenKeys.add(dedupKey);
 
-      const feat = featureLookup.get(featureId);
+      const feat = lookupFeatureMeta(featureLookup, featureId);
+      const resolvedFeatureId = feat?.feature_id || featureId;
       const isBva = BVA_EP_SLOT_KINDS.has(normSlot);
       const gap: GapItem = {
         category: isBva ? GAP_CATEGORIES.MISSING_BOUNDARY : GAP_CATEGORIES.MISSING_EQUIVALENCE,
         priority: isBva ? GAP_PRIORITIES.P0 : GAP_PRIORITIES.P1,
         id: slot.suggested_scenario_id || `${controlId}:${slotKind}${slot.sample !== undefined ? `:${String(slot.sample)}` : ''}`,
-        feature_id: featureId,
+        feature_id: resolvedFeatureId,
         control_id: controlId,
         slot_kind: slotKind,
         ...(slot.suggested_scenario_id ? { suggested_scenario_id: slot.suggested_scenario_id } : {}),
@@ -430,13 +470,14 @@ function recordBlockedCaseGap(
   featureLookup: Map<string, FeatureObligation>,
 ): void {
   const perm = isPermissionBlocked(c.reason);
-  const feat = featureLookup.get(c.feature_id);
+  const feat = lookupFeatureMeta(featureLookup, c.feature_id);
+  const resolvedFeatureId = feat?.feature_id || c.feature_id;
   const entry: GapItem = {
     category: GAP_CATEGORIES.BLOCKED_ITEM,
     priority: GAP_PRIORITIES.P1,
     id: c.case_id,
     case_id: c.case_id,
-    feature_id: c.feature_id,
+    feature_id: resolvedFeatureId,
     ...locationMeta(feat?.page, feat?.module),
     label: `${c.case_id}(${c.title})`,
     permission_insufficient: perm,
@@ -453,13 +494,14 @@ function makeCaseGapEntry(
   reason: string,
   featureLookup: Map<string, FeatureObligation>,
 ): GapItem {
-  const feat = featureLookup.get(c.feature_id);
+  const feat = lookupFeatureMeta(featureLookup, c.feature_id);
+  const resolvedFeatureId = feat?.feature_id || c.feature_id;
   return {
     category,
     priority,
     id: c.case_id,
     case_id: c.case_id,
-    feature_id: c.feature_id,
+    feature_id: resolvedFeatureId,
     ...locationMeta(feat?.page, feat?.module),
     label: `${c.case_id}(${c.title})`,
     reason,
@@ -525,18 +567,19 @@ export function classifyGaps({
     ? epBvaManifests
     : (Array.isArray(controls) && controls.length > 0 ? buildManifestsFromControls(controls, coveredEpBvaKeys) : []);
   if (manifests.length > 0) {
-    mergeEpBvaManifestGaps(manifests, missingBoundaries, missingEquivalence, featureLookup);
+    mergeEpBvaManifestGaps(manifests, missingBoundaries, missingEquivalence, featureLookup, coveredEpBvaKeys);
   }
   const execGaps = collectExecutionGaps(evidence, featureLookup);
 
   const unknownConstraints: GapItem[] = (matrixResult.unknown_scope?.items || []).map((item, idx) => {
     const fid = item.feature_id || '';
-    const feat = featureLookup.get(fid);
+    const feat = lookupFeatureMeta(featureLookup, fid);
+    const resolvedFid = feat?.feature_id || fid;
     return {
       category: GAP_CATEGORIES.UNKNOWN_CONSTRAINT,
       priority: GAP_PRIORITIES.P2,
-      id: ('case_id' in item ? item.case_id : undefined) || fid || `UNKNOWN-${idx + 1}`,
-      feature_id: fid,
+      id: ('case_id' in item ? item.case_id : undefined) || resolvedFid || `UNKNOWN-${idx + 1}`,
+      feature_id: resolvedFid,
       ...locationMeta(feat?.page, feat?.module),
       label: item.label || '未知约束/范围',
       reason: item.reason || '约束或范围尚未确认',

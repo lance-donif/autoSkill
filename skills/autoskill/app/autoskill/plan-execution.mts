@@ -1,7 +1,7 @@
 // Bind complete design rows to frozen candidates and exact runs without requiring publication.
 import { readdirSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import * as candidatePublication from './candidate-publication.mts';
+import * as candidatePublication from './candidate-publication-core.mts';
 import * as dataRefs from './data-refs.mts';
 import { now, one, rows as queryRows } from './database.mts';
 import * as executionInputs from './execution-inputs.mts';

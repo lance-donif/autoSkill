@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { IncomingMessage, ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { delimiter as nativeDelimiter, join } from 'node:path';
@@ -10,11 +11,20 @@ import { gen, property } from '@anomaly/tear/pbt';
 import { propTest } from '@anomaly/tear/pbt/node';
 import { scrubText as scrubPluginText } from '../../plugin/runtime-log.mts';
 import * as bridge from '../../skills/autoskill/app/autoskill/bridge.mts';
+import { caseOutcome } from '../../skills/autoskill/app/autoskill/case-outcome.mts';
+import * as patchUpdate from '../../skills/autoskill/app/autoskill/patch-update.mts';
 import * as paths from '../../skills/autoskill/app/autoskill/paths.mts';
 import * as secrets from '../../skills/autoskill/app/autoskill/secrets.mts';
 import * as platformAccounts from '../../skills/autoskill/app/autoskill/platform-accounts.mts';
-import { scrubText as scrubAppText } from '../../skills/autoskill/app/autoskill/runtime-log.mts';
-import { createApp } from '../../skills/autoskill/app/autoskill/server/app.mts';
+import { safeArgv, scrubText as scrubAppText } from '../../skills/autoskill/app/autoskill/runtime-log.mts';
+import { createApp, isCenterLocalOnlyPath } from '../../skills/autoskill/app/autoskill/server/app.mts';
+import { METHOD_DEFLATED, packZip } from '../../skills/autoskill/app/autoskill/zip.mts';
+
+interface PreviewVerdictsModule {
+  resultOutcome: (row: Record<string, unknown>) => string;
+}
+const previewVerdictsPath = '../../preview/verdicts.js';
+const { resultOutcome: previewResultOutcome } = (await import(previewVerdictsPath)) as PreviewVerdictsModule;
 
 const REMOTE_HOSTS = [
   'evil.example.com',
@@ -350,5 +360,159 @@ describe('Stage 0 L4 PBT — Security, redaction, normalization, bridge fail-clo
       assert.equal(encoded.hash, '', 'pathToFileURL must percent-encode # so it is not parsed as a URL fragment');
       assert.ok(encoded.pathname.includes('%20'), 'pathToFileURL must percent-encode spaces');
     }).withOptions({ maxRuns: 25 }),
+  );
+
+  propTest(
+    'P0-2d: single-quoted secrets with spaces are scrubbed identically by app and plugin',
+    property(
+      secretTokenGen,
+      gen.constantFrom('password', 'token', 'access_token', 'api_key', 'x-access-token'),
+      (secret, key) => {
+        const samples = [
+          `{'${key}': 'lead ${secret} trail'}`,
+          `{"${key}": 'alpha ${secret} omega'}`,
+          `{'${key}':'${secret} with spaces'}`,
+        ];
+        const root = mkdtempSync(join(tmpdir(), 'autoskill-p0-2d-'));
+        try {
+          for (const sample of samples) {
+            const appClean = scrubAppText(sample, null, root);
+            const pluginClean = scrubPluginText(sample, undefined, root);
+            assert.equal(appClean.includes(secret), false, `app leaked single-quoted secret in ${sample}`);
+            assert.equal(pluginClean.includes(secret), false, `plugin leaked single-quoted secret in ${sample}`);
+            assert.equal(appClean, pluginClean, `app/plugin scrubText divergence on ${sample}`);
+          }
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      },
+    ).withOptions({ maxRuns: 30 }),
+  );
+
+  propTest(
+    'P0-2e: safeArgv redacts secrets behind leading global flags, --api-key=, and -p',
+    property(
+      secretTokenGen,
+      gen.constantFrom('--api-key', '--x-api-key', '--token', '--password'),
+      (secret, flag) => {
+        const root = mkdtempSync(join(tmpdir(), 'autoskill-safe-argv-'));
+        try {
+          const argvGlobal = ['--root', root, '--format', 'json', 'secret', 'set', 'DEMO_KEY', secret];
+          const outGlobal = safeArgv(argvGlobal, root);
+          assert.equal(outGlobal.includes(secret), false, `safeArgv leaked secret after global flags: ${outGlobal}`);
+
+          const outEq = safeArgv(['run', `${flag}=${secret}`], root);
+          assert.equal(outEq.includes(secret), false, `safeArgv leaked ${flag}= secret: ${outEq}`);
+
+          const outShortP = safeArgv(['login', '-p', secret], root);
+          assert.equal(outShortP.includes(secret), false, `safeArgv leaked -p secret: ${outShortP}`);
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      },
+    ).withOptions({ maxRuns: 30 }),
+  );
+
+  propTest(
+    'P0-1b: isCenterLocalOnlyPath blocks /api/platform-accounts and /api/platforms prefixes and remote center calls get 403',
+    property(
+      gen.constantFrom('/api/platform-accounts', '/api/platform-accounts/acc-1', '/api/platforms', '/api/platforms/p-1'),
+      gen.constantFrom(...REMOTE_HOSTS),
+      gen.constantFrom(...REMOTE_CLIENTS),
+      async (routePath, hostHeader, clientIp) => {
+        assert.equal(isCenterLocalOnlyPath(routePath), true, `expected local-only for ${routePath}`);
+        const root = mkdtempSync(join(tmpdir(), 'autoskill-center-plat-'));
+        try {
+          const status = await paths.withWorkspace(root, () =>
+            invokeApp(centerApp, {
+              method: 'GET',
+              path: routePath,
+              hostHeader,
+              clientIp,
+            }),
+          );
+          assert.equal(status, 403, `expected 403 for center remote GET ${routePath}, got ${status}`);
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      },
+    ).withOptions({ maxRuns: 16 }),
+  );
+
+  propTest(
+    'P0-3: patch-update rejects writes traversing an intermediate ancestor symlink',
+    property(secretTokenGen, (tag) => {
+      const base = mkdtempSync(join(tmpdir(), 'autoskill-patch-link-'));
+      try {
+        const root = join(base, 'bundle');
+        const outside = join(base, 'outside');
+        const skillDir = join(root, 'autoskill');
+        mkdirSync(join(root, 'plugin'), { recursive: true });
+        mkdirSync(skillDir, { recursive: true });
+        mkdirSync(outside, { recursive: true });
+        writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'sym-test', version: '3.4.12' }), 'utf8');
+        writeFileSync(join(skillDir, 'SKILL.md'), '# test\n', 'utf8');
+        const linkDir = join(root, 'plugin', 'nested');
+        symlinkSync(outside, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+
+        const payload = Buffer.from(`escaped-${tag}`, 'utf8');
+        const hash = createHash('sha256').update(payload).digest('hex');
+        const manifest = {
+          format: 1,
+          kind: 'autoskill-incremental',
+          version: '3.4.13',
+          files: { 'plugin/nested/deep/pwn.txt': hash },
+        };
+        const zipPath = join(base, 'patch.zip');
+        writeFileSync(
+          zipPath,
+          packZip([
+            { name: 'patch-manifest.json', data: Buffer.from(JSON.stringify(manifest), 'utf8'), method: METHOD_DEFLATED },
+            { name: 'plugin/nested/deep/pwn.txt', data: payload, method: METHOD_DEFLATED },
+          ], { deterministic: true }),
+        );
+        assert.throws(
+          () => patchUpdate.applyPatchZip(zipPath, { skillDir }),
+          /符号链接|越界/,
+        );
+      } finally {
+        rmSync(base, { recursive: true, force: true });
+      }
+    }).withOptions({ maxRuns: 8 }),
+  );
+
+  propTest(
+    'P1-diff: backend caseOutcome and preview/verdicts.js agree on empty turns/assertions and reused: true',
+    property(
+      gen.constantFrom('Pass', 'Fail', 'Blocked', 'NotRun', 'Cancelled'),
+      gen.bool(),
+      gen.bool(),
+      gen.bool(),
+      gen.constantFrom<null | boolean>(null, true, false),
+      (status, evidenceValid, reused, hasDuration, targetStarted) => {
+        const detail: Record<string, unknown> = {
+          turns: [],
+          assertions: [],
+          steps: [],
+          setup_cases: [],
+          reused,
+          business_status: reused ? undefined : 'Pass',
+          duration_ms: hasDuration ? 12 : 0,
+        };
+        if (targetStarted !== null) detail.target_started = targetStarted;
+        const backend = caseOutcome({ status }, detail, evidenceValid);
+        const frontend = previewResultOutcome({
+          status,
+          detail,
+          duration_ms: hasDuration ? 12 : 0,
+          state: { evidence: evidenceValid ? 'valid' : 'invalid' },
+        });
+        assert.equal(
+          frontend,
+          backend,
+          `verdict mismatch status=${status} ev=${evidenceValid} reused=${reused} dur=${hasDuration} started=${String(targetStarted)}: backend=${backend} frontend=${frontend}`,
+        );
+      },
+    ).withOptions({ maxRuns: 60 }),
   );
 });

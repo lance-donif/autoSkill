@@ -797,14 +797,16 @@ export class HostService {
     patch: unknown,
   ): Promise<UnknownRecord | null> {
     const { agentId, scopeKey } = resolveScope(agentOrScopeKey);
-    const existing = await this.getCompactionCheckpoint(scopeKey);
-    const patchRec = asRecord(patch);
-    const scopedPatch = patchRec && !patchRec.agent_id ? { ...patchRec, agent_id: agentId } : patch;
-    const merged = compactionCheckpoint(scopedPatch, existing);
-    if (!merged) return null;
-    capMap(this.compactionCache, scopeKey, merged);
-    await writeJsonAtomic(this.compactionFilePath(scopeKey), merged);
-    return merged;
+    return await this.journal.serial(scopeKey, '__compaction__', async () => {
+      const existing = await this.getCompactionCheckpoint(scopeKey);
+      const patchRec = asRecord(patch);
+      const scopedPatch = patchRec && !patchRec.agent_id ? { ...patchRec, agent_id: agentId } : patch;
+      const merged = compactionCheckpoint(scopedPatch, existing);
+      if (!merged) return null;
+      capMap(this.compactionCache, scopeKey, merged);
+      await writeJsonAtomic(this.compactionFilePath(scopeKey), merged);
+      return merged;
+    });
   }
 
   async persistLifecycle(scopeKey: string, patch: unknown): Promise<void> {
@@ -1038,7 +1040,9 @@ export class HostService {
       throw problem('validation_error', '没有这个任务操作');
     }
     const isReadOnly = READ_ONLY_TASK_OPERATIONS.includes(operation);
-    const payload = object(argsRec.payload ?? {});
+    const payload = operation === 'case.submit' && Array.isArray(argsRec.payload)
+      ? { cases: argsRec.payload }
+      : object(argsRec.payload ?? {});
     const fingerprint = hash({
       operation,
       binding_id: argsRec.binding_id ?? null,
@@ -1108,7 +1112,9 @@ export class HostService {
     const { hostSessionId: id, agentId, scopeKey } = resolveScope(agent);
     const isReadOnly = READ_ONLY_TASK_OPERATIONS.includes(operation);
     const context = await this.context(agent, { binding_id: args.binding_id }, signal);
-    const payload = object(args.payload ?? {});
+    const payload = operation === 'case.submit' && Array.isArray(args.payload)
+      ? { cases: args.payload }
+      : object(args.payload ?? {});
     const cached = this.browserContext.get(scopeKey);
     let enriched = ENRICHED_PROJECT_OPERATIONS.has(operation)
       ? enrichCaseSubmitPayload(payload, cached)

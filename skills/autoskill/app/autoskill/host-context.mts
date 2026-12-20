@@ -9,6 +9,7 @@ import * as bindings from './host-bindings.mts';
 import * as knowledgeSync from './knowledge-sync.mts';
 import * as paging from './paging.mts';
 import * as paths from './paths.mts';
+import * as testScope from './test-scope.mts';
 
 export const ACTIVE = Object.freeze(['Queued', 'Running']);
 export const OPEN_ITEMS = Object.freeze(['ready', 'leased', 'publishing', 'waiting_execution', 'recovering']);
@@ -73,6 +74,12 @@ export function computeGate({
   unpublished_passed: unpublishedPassed = 0,
   unverified_writes: unverifiedWrites = 0,
   active_recording: activeRecording = false,
+  unscanned_entries: unscannedEntries = 0,
+  frontier_remaining: frontierRemaining = 0,
+  unverified_frozen_cases: unverifiedFrozenCases = 0,
+  scope_open: scopeOpen = 0,
+  coverage_mode: coverageMode = null,
+  full_coverage_passed: fullCoveragePassed = null,
   blocker = null,
 }: {
   design_cases?: number;
@@ -82,6 +89,12 @@ export function computeGate({
   unpublished_passed?: number;
   unverified_writes?: number;
   active_recording?: boolean;
+  unscanned_entries?: number;
+  frontier_remaining?: number;
+  unverified_frozen_cases?: number;
+  scope_open?: number;
+  coverage_mode?: string | null;
+  full_coverage_passed?: boolean | null;
   blocker?: unknown;
 } = {}) {
   if (hasBlocker(blocker)) return { gate: 'BLOCKED', can_stop: true };
@@ -92,6 +105,15 @@ export function computeGate({
     || (designCases > 0 && (executedCases < designCases || unpublishedPassed > 0))
   ) {
     return { gate: 'PENDING_VERIFY', can_stop: false };
+  }
+  if (
+    unscannedEntries > 0
+    || frontierRemaining > 0
+    || unverifiedFrozenCases > 0
+    || scopeOpen > 0
+    || (coverageMode === 'full_coverage' && fullCoveragePassed === false)
+  ) {
+    return { gate: 'COVERAGE_INCOMPLETE', can_stop: false };
   }
   if (designCases > 0 || publishedCases > 0) return { gate: 'VERIFIED', can_stop: true };
   return { gate: 'READ_ONLY', can_stop: true };
@@ -202,10 +224,172 @@ function inspectPlanRow(saved: unknown, stored: Rec, selectResults: SqlStatement
   return { executed, unpublishedPassed };
 }
 
+function parseJsonRec(raw: unknown): Rec {
+  if (isRecord(raw)) return raw;
+  if (typeof raw !== 'string' || !raw.trim()) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return isRecord(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function querySqliteLifecycleTruth(
+  connection: SqlConnection,
+  projectId: string | null,
+  taskSessionId: string | null,
+  activeCaseIds: Set<unknown>,
+): {
+  designCases: number;
+  executedCases: number;
+  unpublishedPassed: number;
+  unverifiedFrozenCases: number;
+  coverageMode: string | null;
+  phase: string | null;
+} {
+  if (!projectId || !bindings.hasTable(connection, 'task_lifecycles')) {
+    return { designCases: 0, executedCases: 0, unpublishedPassed: 0, unverifiedFrozenCases: 0, coverageMode: null, phase: null };
+  }
+  const cleanTask = String(taskSessionId ?? '').trim();
+  const candidates = [cleanTask, 'default'].filter(Boolean);
+  let row: Rec | undefined;
+  for (const sid of candidates) {
+    const hit = connection.prepare(
+      'SELECT phase, design_version, design_hash, state_json FROM task_lifecycles WHERE project_id = ? AND session_id = ? LIMIT 1',
+    ).get(projectId, sid) as Rec | undefined;
+    if (hit) {
+      row = hit;
+      break;
+    }
+  }
+  if (!row) {
+    row = connection.prepare(
+      'SELECT phase, design_version, design_hash, state_json FROM task_lifecycles WHERE project_id = ? ORDER BY updated_at DESC LIMIT 1',
+    ).get(projectId) as Rec | undefined;
+  }
+  if (!row) {
+    return { designCases: 0, executedCases: 0, unpublishedPassed: 0, unverifiedFrozenCases: 0, coverageMode: null, phase: null };
+  }
+  const state = parseJsonRec(row.state_json);
+  const design = parseJsonRec(state.design);
+  const cases = Array.isArray(design.cases) ? design.cases.filter(isRecord) : [];
+  const verifications = parseJsonRec(state.verifications);
+  const lineage = parseJsonRec(design.case_lineage);
+  const currentVer = Number(state.design_version ?? row.design_version ?? 0) || 0;
+  const currentHash = String(state.design_hash ?? row.design_hash ?? '').trim();
+  const coverageMode = state.coverage_mode === 'full_coverage' || state.coverage_mode === 'targeted'
+    ? state.coverage_mode
+    : null;
+  const phase = typeof state.phase === 'string'
+    ? state.phase
+    : (typeof row.phase === 'string' ? row.phase : null);
+  const isFrozen = Boolean(currentHash || currentVer > 0 || state.frozen_at);
+  if (!cases.length) {
+    return { designCases: 0, executedCases: 0, unpublishedPassed: 0, unverifiedFrozenCases: 0, coverageMode, phase };
+  }
+  let executedCases = 0;
+  let unpublishedPassed = 0;
+  let unverifiedFrozenCases = 0;
+  for (const c of cases) {
+    const cid = String(c.case_id ?? c.id ?? '').trim();
+    if (!cid) continue;
+    const ev = parseJsonRec(verifications[cid]);
+    const evStatus = String(ev.status ?? '').trim().toLowerCase();
+    const hasEv = Object.keys(ev).length > 0 && (evStatus === 'pass' || evStatus === 'fail' || evStatus === 'blocked' || ev.cold_replay === true || ev.verified === true);
+    const evVer = Number(ev.design_version ?? 0) || 0;
+    const evHash = String(ev.design_hash ?? '').trim();
+    const entryLineage = parseJsonRec(lineage[cid]);
+    const requiredMinVer = Number(entryLineage.design_version ?? entryLineage.last_modified_version ?? entryLineage.introduced_version ?? 0) || 0;
+    const evVersionFresh = !currentVer
+      || (evVer > 0 && evVer === currentVer)
+      || (evVer > 0 && requiredMinVer > 0 && evVer >= requiredMinVer && evVer <= currentVer);
+    const evHashFresh = !currentHash || !evHash || evHash === currentHash || (requiredMinVer > 0 && evVer >= requiredMinVer && evVer <= currentVer);
+    const validFrozenPass = hasEv && (evStatus === 'pass' || ev.cold_replay === true || ev.verified === true) && evVersionFresh && evHashFresh;
+    const activeInLibrary = activeCaseIds.has(cid);
+    if (hasEv && evVersionFresh && evHashFresh) {
+      executedCases += 1;
+      if (evStatus === 'pass' && !activeInLibrary) unpublishedPassed += 1;
+    } else if (activeInLibrary) {
+      executedCases += 1;
+    }
+    if (isFrozen && !validFrozenPass && !activeInLibrary) {
+      unverifiedFrozenCases += 1;
+    }
+  }
+  return {
+    designCases: cases.length,
+    executedCases,
+    unpublishedPassed,
+    unverifiedFrozenCases,
+    coverageMode,
+    phase,
+  };
+}
+
+function queryEntryLedgerGaps(connection: SqlConnection, projectId: string | null): { unscannedEntries: number; frontierRemaining: number } {
+  if (!projectId || !bindings.hasTable(connection, 'inventory_sources')) {
+    return { unscannedEntries: 0, frontierRemaining: 0 };
+  }
+  const row = connection.prepare(
+    'SELECT metadata_json FROM inventory_sources WHERE project_id = ? AND source_id = ? LIMIT 1',
+  ).get(projectId, 'src-entry-ledger') as Rec | undefined;
+  if (!row) return { unscannedEntries: 0, frontierRemaining: 0 };
+  const ledger = parseJsonRec(row.metadata_json);
+  const entries = parseJsonRec(ledger.entries);
+  const scanned = parseJsonRec(ledger.scanned);
+  const statuses = parseJsonRec(ledger.statuses);
+  let unscannedEntries = 0;
+  for (const pathname of Object.keys(entries)) {
+    if (scanned[pathname]) continue;
+    const st = parseJsonRec(statuses[pathname]);
+    const stName = String(st.status ?? '').toLowerCase();
+    if (stName === 'unreachable' || stName === 'error' || stName === 'external' || stName === 'duplicate' || stName === 'scanned') {
+      continue;
+    }
+    unscannedEntries += 1;
+  }
+  const frontierQueue = Array.isArray(ledger.frontier_queue) ? ledger.frontier_queue.length : 0;
+  const truncatedCount = Number(ledger.truncated_count ?? 0) || 0;
+  return {
+    unscannedEntries,
+    frontierRemaining: frontierQueue + Math.max(0, truncatedCount),
+  };
+}
+
+function queryScopeOpenCount(projectId: string | null, hostSessionId: string, taskSessionId: string, root: string): number {
+  if (!projectId) return 0;
+  const keys = [
+    ...(hostSessionId || taskSessionId ? [testScope.taskKey(projectId, hostSessionId, taskSessionId)] : []),
+    projectId,
+  ];
+  for (const key of keys) {
+    try {
+      const scoped = testScope.readScope(key, { root });
+      if (!scoped?.items?.length) continue;
+      const progress = testScope.scopeProgress(scoped);
+      if (progress && typeof progress.total === 'number' && typeof progress.done === 'number') {
+        return Math.max(0, progress.total - progress.done);
+      }
+      return scoped.items.filter((item) => !item.done && !item.out_of_scope).length;
+    } catch { /* ignore */ }
+  }
+  return 0;
+}
+
 function queryDesignProgress(connection: SqlConnection, projectId: string | null, taskSessionId: string | null, activeCaseIds: Set<unknown>, root: string) {
+  const lcTruth = querySqliteLifecycleTruth(connection, projectId, taskSessionId, activeCaseIds);
   const stored = findRegisteredPlan(projectId, taskSessionId, root);
   const rows = Array.isArray(stored?.rows) ? stored.rows : [];
-  if (!stored || !rows.length) return { designCases: 0, executedCases: 0, unpublishedPassed: 0 };
+  if (!stored || !rows.length) {
+    return {
+      designCases: lcTruth.designCases,
+      executedCases: lcTruth.executedCases,
+      unpublishedPassed: lcTruth.unpublishedPassed,
+      unverifiedFrozenCases: lcTruth.unverifiedFrozenCases,
+      coverageMode: lcTruth.coverageMode,
+    };
+  }
   const selectResults = bindings.hasTable(connection, 'results')
     ? connection.prepare('SELECT status, detail FROM results WHERE run_id = ? AND case_id = ? ORDER BY id')
     : null;
@@ -216,7 +400,13 @@ function queryDesignProgress(connection: SqlConnection, projectId: string | null
     if (outcome.executed) executedCases += 1;
     if (outcome.unpublishedPassed) unpublishedPassed += 1;
   }
-  return { designCases: rows.length, executedCases, unpublishedPassed };
+  return {
+    designCases: Math.max(rows.length, lcTruth.designCases),
+    executedCases: rows.length >= lcTruth.designCases ? executedCases : lcTruth.executedCases,
+    unpublishedPassed: Math.max(unpublishedPassed, lcTruth.unpublishedPassed),
+    unverifiedFrozenCases: lcTruth.unverifiedFrozenCases,
+    coverageMode: lcTruth.coverageMode,
+  };
 }
 
 function matchesDraftScope(parsed: unknown, hostSessionId: string, projectId: string | null, taskSessionId: string, isDefaultName: boolean, agentId = ''): parsed is Rec {
@@ -306,18 +496,23 @@ export function projectSummary(connection: SqlConnection, binding: BindingLike |
   const projectId = binding?.project_id || null;
   const taskSessionId = binding?.task_session_id || '';
   const { publishedCases, activeCaseIds } = queryPublishedCases(connection, projectId);
-  const { designCases, executedCases, unpublishedPassed } = queryDesignProgress(
+  const { designCases, executedCases, unpublishedPassed, unverifiedFrozenCases, coverageMode } = queryDesignProgress(
     connection,
     projectId,
     taskSessionId,
     activeCaseIds,
     root,
   );
+  const { unscannedEntries, frontierRemaining } = queryEntryLedgerGaps(connection, projectId);
+  const scopeOpen = queryScopeOpenCount(projectId, hostSessionId, taskSessionId, root);
   const { unverifiedWrites, blocker } = readDraftSummary(hostSessionId, projectId, taskSessionId, root, agentId);
   const activeRecording = hasActiveRecording(projectId, taskSessionId, hostSessionId, root);
   const stagedCases = projectId
     ? candidatePublication.listPendingStaged(projectId, root).reduce((sum, task) => sum + (Array.isArray(task.cases) ? task.cases.length : 0), 0)
     : 0;
+  const fullCoveragePassed = coverageMode === 'full_coverage'
+    ? (unscannedEntries === 0 && frontierRemaining === 0 && unverifiedFrozenCases === 0 && scopeOpen === 0 && (designCases === 0 || executedCases >= designCases))
+    : null;
   const metrics = {
     design_cases: designCases,
     executed_cases: executedCases,
@@ -326,6 +521,12 @@ export function projectSummary(connection: SqlConnection, binding: BindingLike |
     unpublished_passed: unpublishedPassed,
     unverified_writes: unverifiedWrites,
     active_recording: activeRecording,
+    unscanned_entries: unscannedEntries,
+    frontier_remaining: frontierRemaining,
+    unverified_frozen_cases: unverifiedFrozenCases,
+    scope_open: scopeOpen,
+    ...(coverageMode ? { coverage_mode: coverageMode } : {}),
+    ...(fullCoveragePassed !== null ? { full_coverage_passed: fullCoveragePassed } : {}),
     blocker: hasBlocker(blocker) ? blocker : null,
   };
   return { ...metrics, ...computeGate(metrics) };

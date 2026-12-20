@@ -231,7 +231,7 @@ function saveCase(library, projectId, item, body) {
 export function casesApi(context) {
   const { path, method = 'GET', params = new URLSearchParams(), body, db, fixtures } = context;
   const [, resource, projectId, section, id, sub] = path.split('/').map(decodeURIComponent);
-  if (!['cases', 'projects', 'case-definitions', 'secrets'].includes(resource)) return;
+  if (!['cases', 'projects', 'case-definitions', 'secrets', 'platform-accounts', 'platforms'].includes(resource)) return;
   const library = initCases(db, fixtures);
   if (resource === 'secrets') return updateSecrets(library, method, projectId, body);
   if (resource === 'cases') {

@@ -7,7 +7,8 @@ import { dirname, join } from 'node:path';
 import { readJsonStrict, shortSha256 } from './files.mts';
 import { routeKey } from './observed-testids.mts';
 import { workspace } from './paths.mts';
-import * as candidatePublication from './candidate-publication.mts';
+import * as candidatePublication from './candidate-publication-core.mts';
+import * as database from './database.mts';
 import * as projects from './projects.mts';
 import { sameOriginOrHttpsUpgrade } from './recorder/navigation.mts';
 import { compactReplaySteps, mergeDeltaRefs, parseSnapshotArgs, RecordError } from './recorder/session-primitives.mts';
@@ -879,6 +880,28 @@ export function resolveFrozenDraftDesign(projectId: unknown, opts: DraftMetaOpti
   }
   const hostId = String(opts.hostSessionId ?? opts.host_session_id ?? '').trim();
   const taskSess = String(opts.taskSessionId ?? opts.task_session_id ?? '').trim();
+  let scopeBypassForbidden = false;
+  for (const tid of seen) {
+    const lc = getLifecycle(pid, { taskId: tid, session: tid, root });
+    if (lc.coverage_mode === 'full_coverage') {
+      scopeBypassForbidden = true;
+      break;
+    }
+  }
+  if (!scopeBypassForbidden) {
+    try {
+      const invExists = database.withConnection((conn) => {
+        const hasPages = conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='inventory_pages'").get();
+        if (hasPages && conn.prepare('SELECT 1 AS ok FROM inventory_pages WHERE project_id = ? LIMIT 1').get(pid)) {
+          return true;
+        }
+        const hasSrc = conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='inventory_sources'").get();
+        return Boolean(hasSrc && conn.prepare('SELECT 1 AS ok FROM inventory_sources WHERE project_id = ? LIMIT 1').get(pid));
+      }, { root, readOnly: true });
+      if (invExists) scopeBypassForbidden = true;
+    } catch { /* ignore when db does not exist yet */ }
+  }
+  if (scopeBypassForbidden) return null;
   const scoped =
     (hostId || taskSess
       ? testScope.readScope(testScope.taskKey(pid, hostId, taskSess), { root })
@@ -1926,6 +1949,7 @@ export function clearProjectDrafts(
     agentId = '', agent_id = '',
     bindingId = '', binding_id = '',
     keepSession = '', keep_session = '',
+    onlyUnbound = false,
     root = workspace(),
   }: {
     sites?: string[];
@@ -1940,6 +1964,7 @@ export function clearProjectDrafts(
     binding_id?: string;
     keepSession?: string;
     keep_session?: string;
+    onlyUnbound?: boolean;
     root?: string;
   } = {},
 ): number {
@@ -1982,6 +2007,7 @@ export function clearProjectDrafts(
         || Boolean(safeSess && (key === safeSess || key === `dsh_${safeSess}` || draft.session === session || draft.host_session_id === session || draft.task_session_id === session))
         || Boolean(site && wantedSites.has(site));
       if (!matched) continue;
+      if (onlyUnbound && String(draft.design_hash || '').trim()) continue;
       const hadSteps = draft.steps.length > 0;
       clearDraft(draft.session || key, { keepContext: true, projectId: projectId || '', root });
       if (hadSteps) cleared += 1;

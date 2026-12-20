@@ -1,7 +1,7 @@
 // Apply verified cross-platform incremental program patch ZIPs safely without touching vendor binaries or user data.
 import { randomUUID } from 'node:crypto';
 import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { canonicalPath, isFile, isInside, isRecord, readJsonStrict, sha256 } from './files.mts';
 import * as paths from './paths.mts';
 import { computeDepsLockDigest as computePnpmDepsLockDigest } from './pnpm-lock.mts';
@@ -87,25 +87,31 @@ const MAX_PATCH_ENTRY_BYTES = 32 * 1024 * 1024;
 const MAX_PATCH_TOTAL_BYTES = 64 * 1024 * 1024;
 
 function resolveCanonicalTarget(target: string, realRoot: string): string {
-  let probe = resolve(target);
-  const tail: string[] = [];
-  while (true) {
-    const lst = lstatSync(probe, { throwIfNoEntry: false });
-    if (lst) {
-      if (lst.isSymbolicLink()) {
-        throw new Error(`增量包目标路径包含符号链接，已拒绝覆盖：${target}`);
-      }
+  const resolvedTarget = resolve(target);
+  const rel = relative(realRoot, resolvedTarget);
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error(`增量包目标路径越界：${target}`);
+  }
+  const parts = rel ? rel.split(sep).filter(Boolean) : [];
+  let existing = realRoot;
+  let missingIndex = parts.length;
+  for (let i = 0; i < parts.length; i += 1) {
+    const candidate = resolve(existing, parts[i] ?? '');
+    const lst = lstatSync(candidate, { throwIfNoEntry: false });
+    if (!lst) {
+      missingIndex = i;
       break;
     }
-    const parent = dirname(probe);
-    if (parent === probe) break;
-    tail.unshift(probe.slice(parent.length).replace(/^[\\/]+/, ''));
-    probe = parent;
+    if (lst.isSymbolicLink()) {
+      throw new Error(`增量包目标路径包含符号链接，已拒绝覆盖：${target}`);
+    }
+    existing = candidate;
   }
-  const realAncestor = canonicalPath(probe);
+  const realAncestor = canonicalPath(existing);
   if (!isInside(realRoot, realAncestor)) {
     throw new Error(`增量包目标路径越界：${target}`);
   }
+  const tail = parts.slice(missingIndex);
   return tail.length ? resolve(realAncestor, ...tail) : realAncestor;
 }
 

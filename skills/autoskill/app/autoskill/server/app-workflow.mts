@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import * as database from '../database.mts';
 import { isFile, isRecord } from '../files.mts';
 import * as requestReceipts from '../request-receipts.mts';
@@ -11,6 +12,7 @@ export interface SqlConnectionLike {
 export interface WorkflowReceiptTrack {
   scope: string;
   key: string;
+  attemptToken: string;
 }
 
 export interface WorkflowReceiptResult {
@@ -101,18 +103,26 @@ function isObj(value: unknown): value is Record<string, unknown> {
   const payloadForHash = { path: trimmedPath, body: hashPayload };
   ensureWorkflowRequestsTable();
 
+  const attemptToken = randomUUID();
   try {
     const existing = database.withConnection((conn) =>
       database.transaction(conn, () => {
         if (wfAction === 'report.build') {
+          const current = conn.prepare(
+            'SELECT state, payload_hash, response FROM workflow_requests WHERE scope = ? AND request_key = ?',
+          ).get(receiptScope, rawKey) as { state?: string; payload_hash?: string; response?: string | null } | undefined;
+          if (current && current.state === 'pending') {
+            return { state: 'pending' };
+          }
           const fp = requestReceipts.digest({ action: wfAction, payload: payloadForHash });
+          const journal = JSON.stringify({ attempt_token: attemptToken });
           conn.prepare(
-            'INSERT INTO workflow_requests(scope,request_key,payload_hash,action,state,created_at) VALUES(?,?,?,?,?,?) '
-            + "ON CONFLICT(scope,request_key) DO UPDATE SET payload_hash=excluded.payload_hash,action=excluded.action,state='pending'",
-          ).run(receiptScope, rawKey, fp, wfAction, 'pending', database.now());
+            'INSERT INTO workflow_requests(scope,request_key,payload_hash,action,state,journal,created_at) VALUES(?,?,?,?,?,?,?) '
+            + "ON CONFLICT(scope,request_key) DO UPDATE SET payload_hash=excluded.payload_hash,action=excluded.action,state='pending',journal=excluded.journal",
+          ).run(receiptScope, rawKey, fp, wfAction, 'pending', journal, database.now());
           return null;
         }
-        return requestReceipts.request(conn, receiptScope, rawKey, wfAction, payloadForHash);
+        return requestReceipts.request(conn, receiptScope, rawKey, wfAction, payloadForHash, attemptToken);
       }),
     ) as { state?: string } | null;
     if (existing && existing.state === 'completed') {
@@ -124,7 +134,19 @@ function isObj(value: unknown): value is Record<string, unknown> {
         }),
       };
     }
-    return { track: { scope: receiptScope, key: rawKey }, earlyResponse: null };
+    if (existing && existing.state === 'pending') {
+      const msg = '相同幂等键的请求正在处理中，请稍后重试或查询回执';
+      return {
+        track: null,
+        errorCode: 'idempotency_in_progress',
+        errorMsg: msg,
+        earlyResponse: new JSONResponse(
+          { detail: msg, error: msg, code: 'idempotency_in_progress', details: { key: rawKey } },
+          { status_code: 409, headers: { 'Cache-Control': 'no-store' } },
+        ),
+      };
+    }
+    return { track: { scope: receiptScope, key: rawKey, attemptToken }, earlyResponse: null };
   } catch (error: unknown) {
     if (isObj(error) && error.code === 'idempotency_conflict') {
       const msg = String(error.message ?? error);
@@ -145,11 +167,11 @@ function isObj(value: unknown): value is Record<string, unknown> {
 export function clearPendingWorkflowReceipt(track: WorkflowReceiptTrack | null): void {
   if (!track) return;
   try {
-    database.withConnection((conn: SqlConnectionLike) => {
-      conn.prepare(
-        "DELETE FROM workflow_requests WHERE scope = ? AND request_key = ? AND state = 'pending'",
-      ).run(track.scope, track.key);
-    });
+    database.withConnection((conn) =>
+      database.transaction(conn, () => {
+        requestReceipts.clearPending(conn, track.scope, track.key, track.attemptToken);
+      }),
+    );
   } catch {
     // Ignore cleanup errors on degraded handles.
   }

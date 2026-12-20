@@ -1278,6 +1278,51 @@ export function collectEvidence({
   };
 }
 
+const SCENARIO_BOUNDARY_SUFFIX_TO_SLOT: Readonly<Record<string, string>> = Object.freeze({
+  MIN: 'min',
+  MAX: 'max',
+  MIN_MINUS_1: 'min_minus_step',
+  MIN_MINUS_STEP: 'min_minus_step',
+  MAX_PLUS_1: 'max_plus_step',
+  MAX_PLUS_STEP: 'max_plus_step',
+  LENGTH_MIN_MINUS_1: 'minlength_minus_1',
+  LENGTH_MIN: 'minlength',
+  LENGTH_MAX: 'maxlength',
+  LENGTH_MAX_PLUS_1: 'maxlength_plus_1',
+  MIN_LEN: 'minlength',
+  MAX_LEN: 'maxlength',
+  DATE_MIN: 'date_min',
+  DATE_MIN_MINUS_1: 'date_before_min',
+  DATE_MAX: 'date_max',
+  DATE_MAX_PLUS_1: 'date_after_max',
+  FILE_SIZE_ZERO: 'file_empty',
+  FILE_SIZE_MAX_PLUS_1: 'file_oversize',
+  INVALID_PATTERN: 'special_chars',
+  INVALID_FILE_TYPE: 'invalid_accept',
+  EMPTY: 'empty_required',
+});
+
+function addDerivedFeatureSlotKeys(target: Set<string>, src: JsonRecord | null): void {
+  if (!src) return;
+  const featureId = cleanText(src.feature_id);
+  const scenarioIds = [
+    ...toStringList(src.scenario_ids),
+    ...toStringList(src.covers),
+    ...(cleanText(src.scenario_id) ? [cleanText(src.scenario_id)] : []),
+  ];
+  for (const sid of scenarioIds) {
+    target.add(sid);
+    const match = /[.:](?:BOUNDARY|EQUIVALENCE)[.:]([A-Z0-9_]+)$/i.exec(sid);
+    if (!match) continue;
+    const rawTok = (match[1] ?? '').toUpperCase();
+    const mapped = SCENARIO_BOUNDARY_SUFFIX_TO_SLOT[rawTok] ?? rawTok.toLowerCase();
+    if (featureId) {
+      target.add(`${featureId}:${mapped}`);
+      target.add(`${featureId}:${rawTok.toLowerCase()}`);
+    }
+  }
+}
+
 function addSlotKeysFromSource(target: Set<string>, src: JsonRecord | null): void {
   if (!src) return;
   for (const field of ['ep_bva_keys', 'ep_bva_slots', 'covered_slots']) {
@@ -1310,6 +1355,7 @@ function addSlotKeysFromSource(target: Set<string>, src: JsonRecord | null): voi
       target.add(`${base}:${String(sample)}`);
     }
   }
+  addDerivedFeatureSlotKeys(target, src);
 }
 
 export function deriveEpBvaCoveredKeys(

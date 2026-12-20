@@ -2,7 +2,7 @@
 
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, parse as parsePath, resolve } from 'node:path';
-import * as candidatePublication from './candidate-publication.mts';
+import * as candidatePublication from './candidate-publication-core.mts';
 import * as database from './database.mts';
 import * as executionInputs from './execution-inputs.mts';
 import * as failureArchive from './failure-archive.mts';
@@ -366,6 +366,28 @@ function markOrphanRunRecovered(run: RunnerRecord): number {
   });
 }
 
+function isExecutionBusyError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return msg.includes('正在执行中');
+}
+
+function tryFinalizeRunReport(forRunFn: ((id: string) => unknown) | undefined, runId: string): boolean {
+  if (typeof forRunFn !== 'function') return true;
+  try {
+    forRunFn(runId);
+    return true;
+  } catch (err) {
+    if (isExecutionBusyError(err)) {
+      runtimeLog.warn('runner', 'run.report_deferred_busy', {
+        run_id: runId,
+        meta: { reason: 'execution_lock_busy' },
+      });
+      return false;
+    }
+    throw err;
+  }
+}
+
 async function finalizeRecoveredRun(
   runId: string,
   forRunFn: ((id: string) => unknown) | undefined,
@@ -375,7 +397,7 @@ async function finalizeRecoveredRun(
   const current = oneFn('SELECT * FROM runs WHERE id = ?', [runId]) as RunnerRecord | null;
   if (!current || current.delete_requested) return;
   await syncPlan(current, { planMod });
-  if (typeof forRunFn === 'function') forRunFn(runId);
+  if (!tryFinalizeRunReport(forRunFn, runId)) return;
   archiveFailures(runId);
 }
 
@@ -406,7 +428,7 @@ export async function recoverRuns(
   if (typeof pendingFn === 'function') {
     for (const completed of pendingFn()) {
       await syncPlan(completed, { planMod });
-      if (typeof forRunFn === 'function') forRunFn(completed.id);
+      if (!tryFinalizeRunReport(forRunFn, completed.id)) continue;
       archiveFailures(completed.id);
     }
   }

@@ -16,7 +16,7 @@ export function revision(value: unknown): string {
 }
 
 export function position(cursor: string | null | undefined, contentRevision: string, query: unknown): number {
-  if (!cursor) return 0;
+  if (cursor === null || cursor === undefined) return 0;
   let data: unknown;
   try {
     data = JSON.parse(decodeUtf8Base64(cursor));

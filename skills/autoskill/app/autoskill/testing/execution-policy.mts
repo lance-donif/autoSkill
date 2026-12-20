@@ -1,5 +1,6 @@
 // Execution policy distinguishing exploration/login from design-bound formal business execution.
 import { isRecord } from '../files.mts';
+import { workspace } from '../paths.mts';
 import { getDesignPlan, getLifecycle, PHASES } from './lifecycle.mts';
 
 export const EXECUTION_MODES = Object.freeze({
@@ -42,6 +43,7 @@ export interface FrozenDesignContext {
   design_version: unknown;
   design_hash: string;
   cases: unknown[];
+  scenarios?: unknown[];
 }
 
 export const EXPLORATION_ACTIONS = Object.freeze(
@@ -384,6 +386,33 @@ export function assertFormalRecordingStart(params: Record<string, unknown> = {})
       `冻结设计中不存在用例编号 ${caseId}，禁止绑定未冻结的用例编号执行。`,
     );
   }
+  if (frozen.cases.length === 0) {
+    const requestedScenario = cleanToken(params.scenarioId ?? params.scenario_id);
+    const scenarios = Array.isArray(frozen.scenarios)
+      ? frozen.scenarios
+      : (() => {
+          try {
+            const dp = getDesignPlan(frozen.project_id, {
+              taskId: frozen.task_id,
+              session: frozen.task_id,
+              root: typeof params.root === 'string' ? params.root : workspace(),
+            }) as unknown as Record<string, unknown>;
+            return Array.isArray(dp.scenarios) ? dp.scenarios : [];
+          } catch {
+            return [];
+          }
+        })();
+    const hasScenario = requestedScenario && scenarios.some(
+      (item): item is Record<string, unknown> =>
+        isPlainRecord(item) && cleanToken(item.scenario_id ?? item.id) === requestedScenario,
+    );
+    if (!hasScenario && scenarios.length > 0) {
+      throw makePolicyError(
+        'UNKNOWN_DESIGN_CASE',
+        `冻结设计未登记用例 ${caseId} 且缺少匹配的冻结 scenario_id，禁止绕过设计绑定。`,
+      );
+    }
+  }
 
   const featureId =
     cleanToken(params.featureId ?? params.feature_id ?? matched?.feature_id) || 'F-001';
@@ -501,10 +530,28 @@ export function assertFormalRecordingStop(params: Record<string, unknown> = {}):
     params.designHash ?? recBinding?.design_hash ?? recPlanAtStart?.design_hash,
   );
   if (startVer != null && String(startVer) !== String(frozen.design_version)) {
-    throw makePolicyError(
-      'DESIGN_VERSION_MISMATCH',
-      `录制期间设计已升版（录制绑定 v${String(startVer)}，当前冻结 v${String(frozen.design_version)}），旧版录制不能充当新版通过证据。`,
-    );
+    let unchangedInLineage = false;
+    const reqVerNum = Number(startVer);
+    const curVerNum = Number(frozen.design_version);
+    if (Number.isInteger(reqVerNum) && reqVerNum >= 1 && Number.isInteger(curVerNum) && reqVerNum <= curVerNum) {
+      const dp = getDesignPlan(frozen.project_id, {
+        taskId: frozen.task_id,
+        session: frozen.task_id,
+        root: typeof params.root === 'string' ? params.root : workspace(),
+      }) as unknown as Record<string, unknown>;
+      const lineageMap = isPlainRecord(dp.case_lineage) ? dp.case_lineage : null;
+      const entry = lineageMap && isPlainRecord(lineageMap[startBound]) ? lineageMap[startBound] : null;
+      const minVerNum = Number(entry?.design_version ?? entry?.introduced_version ?? 0);
+      if (minVerNum >= 1 && reqVerNum >= minVerNum) {
+        unchangedInLineage = true;
+      }
+    }
+    if (!unchangedInLineage) {
+      throw makePolicyError(
+        'DESIGN_VERSION_MISMATCH',
+        `录制期间设计已升版（录制绑定 v${String(startVer)}，当前冻结 v${String(frozen.design_version)}），旧版录制不能充当新版通过证据。`,
+      );
+    }
   }
   if (startHash && startHash !== frozen.design_hash) {
     throw makePolicyError(

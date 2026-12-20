@@ -333,6 +333,141 @@ function sameFeatureId(left: unknown, right: unknown): boolean {
   return norm(a) === norm(b);
 }
 
+const BOUNDARY_SLOT_ALIASES: Readonly<Record<string, readonly string[]>> = {
+  MIN: ['MIN'],
+  MAX: ['MAX'],
+  BELOW_MIN: ['MIN_MINUS_1', 'MIN_MINUS_STEP', 'BELOW_MIN'],
+  ABOVE_MAX: ['MAX_PLUS_1', 'MAX_PLUS_STEP', 'ABOVE_MAX'],
+  MIN_PLUS_1: ['MIN_PLUS_1', 'MIN_PLUS_STEP'],
+  MIN_PLUS_STEP: ['MIN_PLUS_1', 'MIN_PLUS_STEP'],
+  MAX_MINUS_1: ['MAX_MINUS_1', 'MAX_MINUS_STEP'],
+  MAX_MINUS_STEP: ['MAX_MINUS_1', 'MAX_MINUS_STEP'],
+  BELOW_MIN_LEN: ['LENGTH_MIN_MINUS_1', 'BELOW_MIN_LEN'],
+  MIN_LEN: ['LENGTH_MIN', 'MIN_LEN'],
+  MAX_LEN: ['LENGTH_MAX', 'MAX_LEN'],
+  ABOVE_MAX_LEN: ['LENGTH_MAX_PLUS_1', 'ABOVE_MAX_LEN'],
+  DATE_MIN: ['DATE_MIN'],
+  DATE_BEFORE_MIN: ['DATE_MIN_MINUS_1', 'DATE_BEFORE_MIN'],
+  DATE_MAX: ['DATE_MAX'],
+  DATE_AFTER_MAX: ['DATE_MAX_PLUS_1', 'DATE_AFTER_MAX'],
+  FILE_OVERSIZE: ['FILE_SIZE_MAX_PLUS_1', 'FILE_OVERSIZE'],
+  PATTERN_INVALID: ['INVALID_PATTERN', 'INVALID_EMAIL_FORMAT', 'INVALID_URL_FORMAT', 'INVALID_TEL_FORMAT', 'PATTERN_INVALID'],
+  INVALID_ACCEPT: ['INVALID_FILE_TYPE', 'INVALID_ACCEPT'],
+  RULE: ['RULE', 'BOUNDARY_CHECK', 'CUSTOM_RULE'],
+  EMPTY: ['EMPTY', 'EMPTY_VALUE', 'EMPTY_STRING', 'EMPTY_REQUIRED', 'WHITESPACE', 'WHITESPACE_ONLY'],
+};
+
+function extractScenarioInputKeys(sc: ScenarioObligation): string[] {
+  const rec = sc as unknown as Record<string, unknown>;
+  if (Array.isArray(rec.input_keys)) {
+    return rec.input_keys.filter((k): k is string => typeof k === 'string' && k.trim().length > 0);
+  }
+  const rawInput = rec.input;
+  if (rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)) {
+    return Object.keys(rawInput as Record<string, unknown>);
+  }
+  if (typeof rawInput === 'string') {
+    const trimmed = rawInput.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return Object.keys(parsed as Record<string, unknown>);
+        }
+      } catch {
+        return [];
+      }
+    }
+  }
+  return [];
+}
+
+function matchesFieldToken(text: string, fieldName: string): boolean {
+  if (!text || !fieldName) return false;
+  const lower = text.toLowerCase();
+  if (lower === fieldName) return true;
+  const escaped = fieldName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|[^a-z0-9_])${escaped}(?:$|[^a-z0-9_])`, 'i').test(lower);
+}
+
+function scenarioMatchesField(sc: ScenarioObligation, fieldName: string): boolean {
+  const keys = extractScenarioInputKeys(sc);
+  if (keys.some((k) => k.toLowerCase() === fieldName)) return true;
+  if (matchesFieldToken(String(sc.name || ''), fieldName)) return true;
+  return matchesFieldToken(String(sc.scenario_id || ''), fieldName);
+}
+
+function disambiguateBoundaryScenarios(
+  rawMatches: ScenarioObligation[],
+  fieldName: string,
+): ScenarioObligation[] {
+  if (!fieldName || rawMatches.length === 0) return rawMatches;
+  const narrowed = rawMatches.filter((sc) => scenarioMatchesField(sc, fieldName));
+  if (narrowed.length > 0) return narrowed;
+  const hasForeignFieldOwner = rawMatches.some((sc) => {
+    const keys = extractScenarioInputKeys(sc).map((k) => k.toLowerCase());
+    return keys.length > 0 && !keys.includes(fieldName);
+  });
+  return hasForeignFieldOwner ? [] : rawMatches;
+}
+
+function collectUniqueCasesForScenarios(
+  matchedScenarios: ScenarioObligation[],
+  evidence: CollectEvidenceResult,
+): CollectedCaseRecord[] {
+  const seenCaseIds = new Set<string>();
+  const collected: CollectedCaseRecord[] = [];
+  for (const sc of matchedScenarios) {
+    for (const rec of evidence.byScenarioId.get(sc.scenario_id) || []) {
+      const cid = String(rec.case_id || '');
+      if (cid && seenCaseIds.has(cid)) continue;
+      if (cid) seenCaseIds.add(cid);
+      collected.push(rec);
+    }
+  }
+  return collected;
+}
+
+function matchBoundaryBySlotKey(
+  boundary: BoundaryObligation,
+  evidence: CollectEvidenceResult,
+  scenarios: ScenarioObligation[],
+): CollectedCaseRecord[] {
+  const slotKey = `${boundary.feature_id}:边界`;
+  const bySlot = [
+    ...(evidence.byBoundaryId.get(slotKey) || []),
+    ...(evidence.byScenarioId.get(slotKey) || []),
+  ];
+  if (bySlot.length > 0) return bySlot;
+  const boundaryScenarios = scenarios.filter(
+    (sc) => sameFeatureId(sc.feature_id, boundary.feature_id)
+      && (sc.scenario_type === '边界' || ['BVA', 'BOUNDARY'].includes(String(sc.method || '').toUpperCase())),
+  );
+  return collectUniqueCasesForScenarios(boundaryScenarios, evidence);
+}
+
+function matchBoundaryBySuffix(
+  boundary: BoundaryObligation,
+  rawSuffix: string,
+  evidence: CollectEvidenceResult,
+  scenarios: ScenarioObligation[],
+): CollectedCaseRecord[] {
+  const candidates = BOUNDARY_SLOT_ALIASES[rawSuffix] ?? [rawSuffix];
+  const allowEquivalence = rawSuffix === 'PATTERN_INVALID' || rawSuffix === 'INVALID_ACCEPT' || rawSuffix === 'EMPTY';
+  const rawMatches = scenarios.filter((sc) => {
+    if (!sameFeatureId(sc.feature_id, boundary.feature_id)) return false;
+    const scUpper = String(sc.scenario_id || '').toUpperCase();
+    return candidates.some((tok) => (
+      scUpper.endsWith(`.BOUNDARY.${tok}`)
+      || scUpper.endsWith(`:BOUNDARY:${tok}`)
+      || (allowEquivalence && (scUpper.endsWith(`.EQUIVALENCE.${tok}`) || scUpper.endsWith(`:EQUIVALENCE:${tok}`)))
+    ));
+  });
+  const fieldName = String(boundary.field || '').trim().toLowerCase();
+  const matchedScenarios = disambiguateBoundaryScenarios(rawMatches, fieldName);
+  return collectUniqueCasesForScenarios(matchedScenarios, evidence);
+}
+
 function casesForBoundary(
   boundary: BoundaryObligation,
   evidence: CollectEvidenceResult,
@@ -343,81 +478,13 @@ function casesForBoundary(
   if (boundary.scenario_id) {
     return evidence.byScenarioId.get(boundary.scenario_id) || [];
   }
-  const slotKey = boundary.feature_id ? `${boundary.feature_id}:边界` : '';
-  if (slotKey && boundary.id === slotKey) {
-    const bySlot = [
-      ...(evidence.byBoundaryId.get(slotKey) || []),
-      ...(evidence.byScenarioId.get(slotKey) || []),
-    ];
-    if (bySlot.length > 0) return bySlot;
-    const boundaryScenarios = scenarios.filter(
-      (sc) => sameFeatureId(sc.feature_id, boundary.feature_id)
-        && (sc.scenario_type === '边界' || ['BVA', 'BOUNDARY'].includes(String(sc.method || '').toUpperCase())),
-    );
-    const collected: CollectedCaseRecord[] = [];
-    for (const sc of boundaryScenarios) {
-      collected.push(...(evidence.byScenarioId.get(sc.scenario_id) || []));
-    }
-    return collected;
+  if (boundary.feature_id && boundary.id === `${boundary.feature_id}:边界`) {
+    return matchBoundaryBySlotKey(boundary, evidence, scenarios);
   }
   const suffixMatch = /:B:\d+:([a-z0-9_]+)$/i.exec(boundary.id);
   if (suffixMatch && boundary.feature_id) {
     const rawSuffix = (suffixMatch[1] ?? '').toUpperCase();
-    const slotAliases: Record<string, string[]> = {
-      MIN: ['MIN'],
-      MAX: ['MAX'],
-      BELOW_MIN: ['MIN_MINUS_1', 'MIN_MINUS_STEP', 'BELOW_MIN'],
-      ABOVE_MAX: ['MAX_PLUS_1', 'MAX_PLUS_STEP', 'ABOVE_MAX'],
-      MIN_PLUS_1: ['MIN_PLUS_1', 'MIN_PLUS_STEP'],
-      MIN_PLUS_STEP: ['MIN_PLUS_1', 'MIN_PLUS_STEP'],
-      MAX_MINUS_1: ['MAX_MINUS_1', 'MAX_MINUS_STEP'],
-      MAX_MINUS_STEP: ['MAX_MINUS_1', 'MAX_MINUS_STEP'],
-      BELOW_MIN_LEN: ['LENGTH_MIN_MINUS_1', 'BELOW_MIN_LEN'],
-      MIN_LEN: ['LENGTH_MIN', 'MIN_LEN'],
-      MAX_LEN: ['LENGTH_MAX', 'MAX_LEN'],
-      ABOVE_MAX_LEN: ['LENGTH_MAX_PLUS_1', 'ABOVE_MAX_LEN'],
-      DATE_MIN: ['DATE_MIN'],
-      DATE_BEFORE_MIN: ['DATE_MIN_MINUS_1', 'DATE_BEFORE_MIN'],
-      DATE_MAX: ['DATE_MAX'],
-      DATE_AFTER_MAX: ['DATE_MAX_PLUS_1', 'DATE_AFTER_MAX'],
-      FILE_OVERSIZE: ['FILE_SIZE_MAX_PLUS_1', 'FILE_OVERSIZE'],
-      PATTERN_INVALID: ['INVALID_PATTERN', 'INVALID_EMAIL_FORMAT', 'INVALID_URL_FORMAT', 'INVALID_TEL_FORMAT', 'PATTERN_INVALID'],
-      INVALID_ACCEPT: ['INVALID_FILE_TYPE', 'INVALID_ACCEPT'],
-    };
-    const candidates = slotAliases[rawSuffix] ?? [rawSuffix];
-    const allowEquivalence = rawSuffix === 'PATTERN_INVALID' || rawSuffix === 'INVALID_ACCEPT';
-    const rawMatches = scenarios.filter((sc) => {
-      if (!sameFeatureId(sc.feature_id, boundary.feature_id)) return false;
-      const scUpper = String(sc.scenario_id || '').toUpperCase();
-      return candidates.some((tok) => (
-        scUpper.endsWith(`.BOUNDARY.${tok}`)
-        || scUpper.endsWith(`:BOUNDARY:${tok}`)
-        || (allowEquivalence && (scUpper.endsWith(`.EQUIVALENCE.${tok}`) || scUpper.endsWith(`:EQUIVALENCE:${tok}`)))
-      ));
-    });
-    const fieldName = String(boundary.field || '').trim().toLowerCase();
-    const matchedScenarios = rawMatches.length > 1 && fieldName
-      ? (() => {
-        const narrowed = rawMatches.filter((sc) => {
-          const rec = sc as unknown as Record<string, unknown>;
-          const inp = rec.input && typeof rec.input === 'object' ? Object.keys(rec.input as Record<string, unknown>) : [];
-          return inp.some((k) => k.toLowerCase() === fieldName)
-            || String(rec.title || '').toLowerCase().includes(fieldName)
-            || String(sc.scenario_id || '').toLowerCase().includes(fieldName);
-        });
-        return narrowed.length > 0 ? narrowed : rawMatches;
-      })()
-      : rawMatches;
-    const seenCaseIds = new Set<string>();
-    const collected: CollectedCaseRecord[] = [];
-    for (const sc of matchedScenarios) {
-      for (const rec of evidence.byScenarioId.get(sc.scenario_id) || []) {
-        const cid = String(rec.case_id || '');
-        if (cid && seenCaseIds.has(cid)) continue;
-        if (cid) seenCaseIds.add(cid);
-        collected.push(rec);
-      }
-    }
+    const collected = matchBoundaryBySuffix(boundary, rawSuffix, evidence, scenarios);
     if (collected.length > 0) return collected;
   }
   return [];
@@ -474,6 +541,7 @@ function countVerifiedObligations<T>(
   return { verified, unverified };
 }
 
+const NEGATED_ERROR_PHRASE_RE = /无(?:异常|未捕获)?(?:脚本)?(?:错误|报错|异常)(?:弹窗)?|未见(?:错误|报错|异常)|不(?:会|应)?(?:报错|失败|异常)|without\s+(any\s+)?errors?|no\s+(?:uncaught\s+)?errors?(?:\s+or\s+exceptions?)?/gi;
 const NEGATIVE_OUTCOME_CUE_RE = /(?:error|invalid|reject|rejected|denied|forbid|forbidden|unauthorized|blocked|disabled|prevent|prevented|fail|failed|failure|missing|required|empty|cannot|can't|not\s+allowed|4\d\d|5\d\d|错误|报错|失败|拒绝|阻止|拦截|禁止|不允许|无权限|未登录|越权|无效|非法|异常|缺失|必填|不能为空|为空|校验|超出|超长|格式错误|禁用|只读|不可点击|未提交|不生效|回滚)/iu;
 const POSITIVE_ONLY_EXPECTED_RE = /(?:^|\s|[^\p{L}])(?:received!|success|succeeded|submitted|saved|created|ok|200|通过|成功|已提交|已保存)(?:$|\s|[^\p{L}])/iu;
 
@@ -482,8 +550,9 @@ function hasNegativeVerificationEvidence(caseList: CollectedCaseRecord[]): boole
     if (!c.executed || !c.assertion_verified || c.stale_evidence) return false;
     const expected = String(c.expected || '').trim();
     if (!expected) return false;
-    if (NEGATIVE_OUTCOME_CUE_RE.test(expected)) return true;
-    if (POSITIVE_ONLY_EXPECTED_RE.test(expected)) return false;
+    const sanitized = expected.replace(NEGATED_ERROR_PHRASE_RE, ' ');
+    if (NEGATIVE_OUTCOME_CUE_RE.test(sanitized)) return true;
+    if (POSITIVE_ONLY_EXPECTED_RE.test(sanitized)) return false;
     return false;
   });
 }

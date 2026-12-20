@@ -6,6 +6,7 @@
       "!skills/autoskill/app/ui/vendor/preact-10.29.1.js",
       "!skills/autoskill/app/ui/vendor/markdown-it-15.0.3.mjs",
       "skills/autoskill/app/autoskill/**/*.mjs",
+      "skills/autoskill/app/autoskill/**/*.mts",
       "skills/autoskill/scripts/*.mjs",
       "skills/autoskill/references/test-cases/scripts/*.mjs",
       "skills/autoskill/examples/ticket-desk/server.mjs",
@@ -14,7 +15,9 @@
       "plugin/**",
       "!plugin/vendor",
       "scripts/**/*.mjs",
-      "tests/**/*.mjs"
+      "scripts/**/*.mts",
+      "tests/**/*.mjs",
+      "tests/**/*.mts"
     ]
   },
   "formatter": {
@@ -73,16 +76,56 @@
     {
       "includes": [
         "skills/autoskill/app/autoskill/**/*.mjs",
+        "skills/autoskill/app/autoskill/**/*.mts",
         "skills/autoskill/references/test-cases/scripts/*.mjs",
         "plugin/**",
         "scripts/**/*.mjs",
-        "tests/**/*.mjs"
+        "scripts/**/*.mts",
+        "tests/**/*.mjs",
+        "tests/**/*.mts"
       ],
       "linter": {
         "rules": {
           "complexity": {
             "noExcessiveCognitiveComplexity": "off",
             "noForEach": "off"
+          },
+          "performance": {
+            "noDelete": "off"
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "skills/autoskill/app/autoskill/**/*.mts",
+        "scripts/**/*.mts",
+        "tests/**/*.mts"
+      ],
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noUnusedImports": "off",
+            "noUnusedVariables": "off",
+            "noUnusedFunctionParameters": "off",
+            "noVoidTypeReturn": "off"
+          },
+          "suspicious": {
+            "noConsole": "off",
+            "useAwait": "off",
+            "noEmptyBlockStatements": "off",
+            "noAssignInExpressions": "off",
+            "noImplicitAnyLet": "off",
+            "noControlCharactersInRegex": "off"
+          },
+          "complexity": {
+            "useOptionalChain": "off",
+            "noExcessiveCognitiveComplexity": "off",
+            "noForEach": "off"
+          },
+          "style": {
+            "useDefaultParameterLast": "off",
+            "noNonNullAssertion": "off"
           },
           "performance": {
             "noDelete": "off"

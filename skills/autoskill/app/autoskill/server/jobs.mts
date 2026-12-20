@@ -376,6 +376,13 @@ export async function sweep({ fromDeletion = false }: { fromDeletion?: boolean }
   }
 }
 
+deletion.registerJobsSweeper({
+  sweep: async () => {
+    await sweep({ fromDeletion: true });
+    return 0;
+  },
+});
+
 function checkpointIfLarge(nowMs: number): void {
   if (nowMs < checkpointAfter) return;
   checkpointAfter = nowMs + 60_000;

@@ -187,6 +187,20 @@ class LifecycleTrialApp {
         peerUnchanged: beforePeer.phase === afterPeer.phase && beforePeer.design_hash === afterPeer.design_hash,
       };
     }
+    if (target === PHASES.COMPLETED) {
+      this.inRoot(() => {
+        const lc = testingMod.getLifecycle(this.project.id, { taskId, root: this.root }) as LifecycleState;
+        const dp = testingMod.getDesignPlan(this.project.id, { taskId, root: this.root }) as unknown as DesignPlan;
+        for (const c of dp.cases) {
+          testingMod.recordCaseVerification(
+            this.project.id,
+            c.case_id,
+            { status: 'Pass', designVersion: lc.design_version, designHash: lc.design_hash },
+            { taskId, root: this.root },
+          );
+        }
+      });
+    }
     const next = this.inRoot(() =>
       testingMod.transitionLifecycle(this.project.id, target, { taskId, root: this.root }),
     ) as LifecycleState;

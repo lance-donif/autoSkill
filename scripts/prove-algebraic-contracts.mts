@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import { createRequire, registerHooks } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { crc32, deflateSync } from 'node:zlib';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -48,11 +49,13 @@ function union<T>(...sets: Set<T>[]): Set<T> {
 function walkFiles(dir: string, predicate?: (file: string) => boolean): string[] {
   const results: string[] = [];
   if (!fs.existsSync(dir)) return results;
+  const runtimeWorkspaceDir = path.resolve(REPO_ROOT, 'skills', 'autoskill', 'workspace');
   const entries = fs.readdirSync(dir, { withFileTypes: true });
   for (const entry of entries) {
     if (entry.name === '.git' || entry.name === 'node_modules') continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
+      if (path.resolve(full) === runtimeWorkspaceDir) continue;
       results.push(...walkFiles(full, predicate));
     } else if (entry.isFile() && (!predicate || predicate(full))) {
       results.push(full);
@@ -1094,8 +1097,9 @@ async function main(): Promise<void> {
     { filesHasPlugin, overrideHasPlugin },
   );
 
-  // T_png_bounded_decode: captcha.mts enforces MAX_PNG_DIM, MAX_PNG_PIXELS, exact inflated length, filter 0..4, full 8-byte PNG signature
-  const captchaSrc = fs.readFileSync(path.join(REPO_ROOT, 'skills', 'autoskill', 'app', 'autoskill', 'captcha.mts'), 'utf8');
+  // T_png_bounded_decode: source guards + live imported decodePngToRgba / validateJpegBounds checks
+  const captchaModPath = path.join(REPO_ROOT, 'skills', 'autoskill', 'app', 'autoskill', 'captcha.mts');
+  const captchaSrc = fs.readFileSync(captchaModPath, 'utf8');
   const pngGuards = [
     ['full_sig', captchaSrc.includes('0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a')],
     ['max_dim', captchaSrc.includes('MAX_PNG_DIM = 4096')],
@@ -1106,31 +1110,315 @@ async function main(): Promise<void> {
     ['plte_bounds', captchaSrc.includes('pOff + 2 >= palette.length')],
   ] as const;
   const missingPngGuard = pngGuards.find(([, ok]) => !ok)?.[0] ?? null;
+
+  const captchaMod = (await import(pathToFileURL(captchaModPath).href)) as {
+    decodePngToRgba: (buf: Buffer) => { width: number; height: number; data: Uint8Array };
+    validateJpegBounds: (buf: Buffer) => { width: number; height: number };
+    MAX_PNG_DIM: number;
+  };
+  const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const makeChunk = (type: string | Buffer, data: Buffer, badCrc = false): Buffer => {
+    const typeBuf = typeof type === 'string' ? Buffer.from(type, 'ascii') : type;
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32BE(data.length, 0);
+    const body = Buffer.concat([typeBuf, data]);
+    const crcVal = ((crc32(body) >>> 0) ^ (badCrc ? 0xdeadbeef : 0)) >>> 0;
+    const crcBuf = Buffer.alloc(4);
+    crcBuf.writeUInt32BE(crcVal, 0);
+    return Buffer.concat([lenBuf, body, crcBuf]);
+  };
+  const makeIhdr = (w: number, h: number, colorType = 6): Buffer => {
+    const d = Buffer.alloc(13);
+    d.writeUInt32BE(w, 0);
+    d.writeUInt32BE(h, 4);
+    d[8] = 8; // bitDepth
+    d[9] = colorType;
+    return d;
+  };
+  const pixel1x1 = Buffer.from([0, 12, 34, 56, 255]); // filter=0, RGBA=(12,34,56,255)
+  const idat1x1 = deflateSync(pixel1x1);
+  const validPng = Buffer.concat([
+    PNG_SIG,
+    makeChunk('IHDR', makeIhdr(1, 1, 6)),
+    makeChunk('IDAT', idat1x1),
+    makeChunk('IEND', Buffer.alloc(0)),
+  ]);
+  const badChunkTypePng = Buffer.concat([
+    PNG_SIG,
+    makeChunk('IHDR', makeIhdr(1, 1, 6)),
+    makeChunk(Buffer.from([0xc0, 0x42, 0x43, 0x44]), Buffer.alloc(0)),
+    makeChunk('IDAT', idat1x1),
+    makeChunk('IEND', Buffer.alloc(0)),
+  ]);
+  const badCrcPng = Buffer.concat([
+    PNG_SIG,
+    makeChunk('IHDR', makeIhdr(1, 1, 6)),
+    makeChunk('IDAT', idat1x1, true),
+    makeChunk('IEND', Buffer.alloc(0)),
+  ]);
+  const plteAfterIdatPng = Buffer.concat([
+    PNG_SIG,
+    makeChunk('IHDR', makeIhdr(1, 1, 2)),
+    makeChunk('IDAT', deflateSync(Buffer.from([0, 1, 2, 3]))),
+    makeChunk('PLTE', Buffer.from([255, 0, 0])),
+    makeChunk('IEND', Buffer.alloc(0)),
+  ]);
+  const missingIendPng = Buffer.concat([
+    PNG_SIG,
+    makeChunk('IHDR', makeIhdr(1, 1, 6)),
+    makeChunk('IDAT', idat1x1),
+  ]);
+  const truncatedIendPng = validPng.subarray(0, validPng.length - 2);
+  const oversizedJpeg = Buffer.from([
+    0xff, 0xd8, // SOI
+    0xff, 0xc0, // SOF0
+    0x00, 0x0b, // length = 11
+    0x08, // precision
+    0x00, 0x10, // height = 16
+    0x13, 0x88, // width = 5000 (> MAX_PNG_DIM=4096)
+    0x01, 0x01, 0x11, 0x00,
+    0xff, 0xd9, // EOI
+  ]);
+  const expectThrows = (label: string, fn: () => unknown): string | null => {
+    try {
+      fn();
+      return `expected reject: ${label}`;
+    } catch {
+      return null;
+    }
+  };
+  const pngRuntimeFailures: string[] = [];
+  if (missingPngGuard) pngRuntimeFailures.push(`missing guard: ${missingPngGuard}`);
+  try {
+    const decoded = captchaMod.decodePngToRgba(validPng);
+    if (
+      decoded.width !== 1
+      || decoded.height !== 1
+      || decoded.data.length !== 4
+      || decoded.data[0] !== 12
+      || decoded.data[1] !== 34
+      || decoded.data[2] !== 56
+      || decoded.data[3] !== 255
+    ) {
+      pngRuntimeFailures.push('valid 1x1 CRC PNG pixel mismatch');
+    }
+  } catch (err: unknown) {
+    pngRuntimeFailures.push(`valid PNG rejected: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  for (const [label, fn] of [
+    ['8-bit_chunk_type', () => captchaMod.decodePngToRgba(badChunkTypePng)],
+    ['bad_crc32', () => captchaMod.decodePngToRgba(badCrcPng)],
+    ['plte_after_idat', () => captchaMod.decodePngToRgba(plteAfterIdatPng)],
+    ['missing_iend', () => captchaMod.decodePngToRgba(missingIendPng)],
+    ['truncated_iend', () => captchaMod.decodePngToRgba(truncatedIendPng)],
+    ['oversized_jpeg_sof', () => captchaMod.validateJpegBounds(oversizedJpeg)],
+  ] as const) {
+    const fail = expectThrows(label, fn);
+    if (fail) pngRuntimeFailures.push(fail);
+  }
   addTheorem(
     'T_png_bounded_decode',
-    'PNG decoder enforces bounded dims, exact inflate length & filter 0..4',
-    'validPng(h) ⇒ (W·H·4 ≤ 16MiB) ∧ (inflated = expected) ∧ (filter ∈ 0..4)',
-    missingPngGuard === null,
-    pngGuards.length,
-    missingPngGuard ? `missing guard: ${missingPngGuard}` : null,
+    'PNG/JPEG decoder enforces bounded dims, CRC-32, chunk order & IEND integrity',
+    'validPng(h) ⇒ (W·H·4 ≤ 16MiB) ∧ (CRC32) ∧ (PLTE<IDAT) ∧ (IEND) ∧ (JPEG≤4096)',
+    pngRuntimeFailures.length === 0,
+    pngGuards.length + 7,
+    pngRuntimeFailures[0] ?? null,
+    { runtimeChecks: 7, sourceGuards: pngGuards.length, failures: pngRuntimeFailures },
   );
 
-  // T_boundary_slot_completeness: all 15 constraint boundary suffixes present in matrix.mts slotAliases
-  const matrixSrc = fs.readFileSync(path.join(REPO_ROOT, 'skills', 'autoskill', 'app', 'autoskill', 'coverage', 'matrix.mts'), 'utf8');
+  // T_boundary_slot_completeness: source contract (15+1 suffixes incl. RULE) + live runtime verification
+  const matrixPath = path.join(REPO_ROOT, 'skills', 'autoskill', 'app', 'autoskill', 'coverage', 'matrix.mts');
+  const boundaryPath = path.join(REPO_ROOT, 'skills', 'autoskill', 'app', 'autoskill', 'design', 'boundary.mts');
+  const coverageIdxPath = path.join(REPO_ROOT, 'skills', 'autoskill', 'app', 'autoskill', 'coverage', 'index.mts');
+  const matrixSrc = fs.readFileSync(matrixPath, 'utf8');
   const requiredSuffixes = [
     'MIN', 'MAX', 'BELOW_MIN', 'ABOVE_MAX',
     'BELOW_MIN_LEN', 'MIN_LEN', 'MAX_LEN', 'ABOVE_MAX_LEN',
     'DATE_MIN', 'DATE_BEFORE_MIN', 'DATE_MAX', 'DATE_AFTER_MAX',
     'FILE_OVERSIZE', 'PATTERN_INVALID', 'INVALID_ACCEPT',
+    'RULE',
   ];
   const missingSuffix = requiredSuffixes.find((s) => !matrixSrc.includes(`${s}: [`)) ?? null;
+
+  const matrixMod = (await import(pathToFileURL(matrixPath).href)) as {
+    buildCoverageMatrix: (input: { obligations: unknown; evidence: unknown }) => {
+      metrics: Record<string, number>;
+      metric_details: Record<string, { numerator: number; denominator: number; rate: number }>;
+    };
+  };
+  const boundaryMod = (await import(pathToFileURL(boundaryPath).href)) as {
+    normalizeFeatureId: (raw: unknown) => string;
+    generateNumericBoundaries: (spec: unknown) => { scenarios: Array<{ scenario_id: string; partition_key?: string; title?: string; input?: unknown; expected?: string; outcome?: string }> };
+  };
+  const covIdxMod = (await import(pathToFileURL(coverageIdxPath).href)) as {
+    deriveObligations: (input: { inventory?: unknown; design?: unknown }) => unknown;
+    collectEvidence: (input: { cases?: unknown; executions?: unknown; obligations?: unknown }) => unknown;
+  };
+  const evalCoverage = (inventory: unknown, scenarios: unknown[], cases: Array<{ id: string; actual?: string }>) => {
+    const obligations = covIdxMod.deriveObligations({ inventory, design: { scenarios } });
+    const executions = cases.map((c) => ({
+      case_id: c.id,
+      status: 'Pass',
+      assertion_verified: true,
+      assertions_total: 1,
+      assertions_passed: 1,
+      actions_total: 1,
+      actions_verified: 1,
+      actual: c.actual ?? 'ok',
+    }));
+    const evidence = covIdxMod.collectEvidence({ cases, executions, obligations });
+    return matrixMod.buildCoverageMatrix({ obligations, evidence });
+  };
+
+  const bndRuntimeFailures: string[] = [];
+  if (missingSuffix) bndRuntimeFailures.push(`missing alias: ${missingSuffix}`);
+
+  // 1) Degenerate single-point numeric interval (min === max === 5) achieves boundary_coverage = 1.0
+  const degenGen = boundaryMod.generateNumericBoundaries({
+    feature_id: 'feat_degen',
+    field: 'qty',
+    type: 'number',
+    min: 5,
+    max: 5,
+    step: 1,
+  });
+  const degenDesignScenarios = degenGen.scenarios.map((s) => ({
+    scenario_id: s.scenario_id,
+    feature_id: 'feat_degen',
+    name: s.title ?? s.scenario_id,
+    scenario_type: '边界',
+    method: 'BVA',
+    input: s.input,
+    expected: s.expected ?? 'ok',
+    outcome: s.outcome,
+  }));
+  const degenInv = {
+    features: [{
+      feature_id: 'feat_degen',
+      name: 'Qty',
+      kind: 'input',
+      constraints: [{ field: 'qty', type: 'number', min: 5, max: 5, step: 1 }],
+    }],
+  };
+  const degenCases = degenDesignScenarios.map((sc, idx) => ({
+    id: `TC-DEGEN-${idx + 1}`,
+    title: sc.name,
+    lifecycle: 'active',
+    assertions: [{ expected: sc.expected, actual: sc.outcome === 'reject' ? '校验失败已拦截' : '提交成功' }],
+    extensions: {
+      design_binding: { feature_id: 'feat_degen', scenario_id: sc.scenario_id },
+    },
+  }));
+  const degenMatrix = evalCoverage(degenInv, degenDesignScenarios, degenCases);
+  const degenRate = degenMatrix.metrics.boundary_coverage ?? 0;
+  if (degenRate !== 1) {
+    bndRuntimeFailures.push(`degenerate min===max boundary_coverage=${degenRate} (expected 1)`);
+  }
+
+  // 2) Chinese feature_id preserved (not collapsed to 'CONTROL')
+  const zhA = boundaryMod.normalizeFeatureId('订单金额输入框');
+  const zhB = boundaryMod.normalizeFeatureId('用户手机号输入框');
+  if (zhA === 'CONTROL' || zhB === 'CONTROL' || zhA === zhB) {
+    bndRuntimeFailures.push(`Chinese feature_id collapsed: "${zhA}" vs "${zhB}"`);
+  }
+
+  // 3) Same feature_id with two fields (fld_1 / fld_2) disambiguates boundary ownership
+  const multiInv = {
+    features: [{
+      feature_id: 'feat_multi',
+      name: 'MultiField',
+      kind: 'input',
+      constraints: [
+        { field: 'fld_1', min: 1, max: 10 },
+        { field: 'fld_2', min: 1, max: 10 },
+      ],
+    }],
+  };
+  const fld2OnlyScenarios = [
+    { scenario_id: 'FEAT_MULTI.BOUNDARY.MIN', feature_id: 'feat_multi', name: 'fld_2 min', scenario_type: '边界', method: 'BVA', input: { fld_2: 1 }, expected: 'ok' },
+    { scenario_id: 'FEAT_MULTI.BOUNDARY.MAX', feature_id: 'feat_multi', name: 'fld_2 max', scenario_type: '边界', method: 'BVA', input: { fld_2: 10 }, expected: 'ok' },
+  ];
+  const fld2OnlyCases = fld2OnlyScenarios.map((sc, idx) => ({
+    id: `TC-MULTI-${idx + 1}`,
+    title: sc.name,
+    lifecycle: 'active',
+    assertions: [{ expected: 'ok', actual: 'ok' }],
+    extensions: {
+      design_binding: { feature_id: 'feat_multi', scenario_id: sc.scenario_id },
+    },
+  }));
+  const multiMatrix = evalCoverage(multiInv, fld2OnlyScenarios, fld2OnlyCases);
+  const multiRate = multiMatrix.metrics.boundary_coverage ?? 0;
+  if (multiRate >= 1 || multiMatrix.metric_details.boundary_coverage!.numerator === multiMatrix.metric_details.boundary_coverage!.denominator) {
+    bndRuntimeFailures.push(`multi-field disambiguation failed: fld_2 covered fld_1 (${multiMatrix.metric_details.boundary_coverage!.numerator}/${multiMatrix.metric_details.boundary_coverage!.denominator})`);
+  }
+
+  // 4) :rule slot (16th suffix) maps to .BOUNDARY.RULE
+  const ruleInv = {
+    features: [{
+      feature_id: 'feat_rule',
+      name: 'RuleFeat',
+      kind: 'input',
+      constraints: [{ field: 'code', rule: 'must_start_with_A' }],
+    }],
+  };
+  const ruleScenarios = [
+    { scenario_id: 'FEAT_RULE.BOUNDARY.RULE', feature_id: 'feat_rule', name: 'code custom rule', scenario_type: '边界', method: 'BVA', input: { code: 'A1' }, expected: 'ok' },
+  ];
+  const ruleCases = [{
+    id: 'TC-RULE-1',
+    title: 'code custom rule',
+    lifecycle: 'active',
+    assertions: [{ expected: 'ok', actual: 'ok' }],
+    extensions: {
+      design_binding: { feature_id: 'feat_rule', scenario_id: 'FEAT_RULE.BOUNDARY.RULE' },
+    },
+  }];
+  const ruleMatrix = evalCoverage(ruleInv, ruleScenarios, ruleCases);
+  const ruleDetail = ruleMatrix.metric_details.boundary_coverage;
+  if (!ruleDetail || ruleDetail.denominator === 0 || ruleDetail.numerator < 1) {
+    bndRuntimeFailures.push(`:rule slot not covered: ${JSON.stringify(ruleDetail)}`);
+  }
+
+  // 5) Negation phrases ("无报错", "无异常报错弹窗", "without error") must NOT count as negative verification evidence
+  const negInv = {
+    features: [{ feature_id: 'feat_neg', name: 'SubmitForm', kind: 'action' }],
+  };
+  const negScenarios = [
+    { scenario_id: 'FEAT_NEG.INVALID', feature_id: 'feat_neg', name: 'invalid submit', scenario_type: '无效', method: 'EP', expected: '提交失败' },
+  ];
+  const negCases = [{
+    id: 'TC-NEG-1',
+    title: '提交成功且无报错',
+    lifecycle: 'active',
+    actual: '页面正常提交成功，无报错、无异常报错弹窗，without error',
+    assertions: [{ expected: '提交失败', actual: '提交成功且无报错' }],
+    extensions: {
+      design_binding: { feature_id: 'feat_neg', scenario_id: 'FEAT_NEG.INVALID' },
+    },
+  }];
+  const negMatrix = evalCoverage(negInv, negScenarios, negCases);
+  const negRate = negMatrix.metrics.negative_path_coverage ?? 0;
+  if (negRate > 0) {
+    bndRuntimeFailures.push(`negation phrase falsely counted as negative evidence: negative_path_coverage=${negRate}`);
+  }
+
   addTheorem(
     'T_boundary_slot_completeness',
-    'matrix.mts maps all 15 constraint boundary suffixes to design slots',
-    '∀s ∈ ConstraintBoundarySuffixes: s ∈ dom(slotAliases)',
-    missingSuffix === null,
-    requiredSuffixes.length,
-    missingSuffix ? `missing alias: ${missingSuffix}` : null,
+    'matrix.mts maps all 15+1 boundary slots, degenerate intervals, zh IDs, multi-field & negation safety',
+    '∀s ∈ (15+RULE): s ∈ dom(slotAliases) ∧ degen=1 ∧ zh≠CONTROL ∧ disambig ∧ ¬neg("无报错")',
+    bndRuntimeFailures.length === 0,
+    requiredSuffixes.length + 5,
+    bndRuntimeFailures[0] ?? null,
+    {
+      sourceSuffixes: requiredSuffixes.length,
+      degenRate,
+      zhIds: [zhA, zhB],
+      multiFieldDetail: multiMatrix.metric_details.boundary_coverage,
+      ruleDetail,
+      negRate,
+      failures: bndRuntimeFailures,
+    },
   );
 
   const provedCount = theorems.filter((t) => t.verdict === 'PROVED').length;

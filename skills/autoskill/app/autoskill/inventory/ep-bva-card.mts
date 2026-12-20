@@ -723,24 +723,31 @@ export function buildPageEpBvaGapManifest(
       totalRequiredSlots += 1;
       const baseKey = `${controlId}:${slot.slot_kind}`;
       const sampleKey = slot.sample !== undefined ? `${baseKey}:${String(slot.sample)}` : '';
+      const featureBaseKey = featureId && featureId !== controlId ? `${featureId}:${slot.slot_kind}` : '';
       const isRepeatedKind = (kindCounts.get(slot.slot_kind) ?? 0) > 1;
-      const isCovered = isRepeatedKind
-        ? (sampleKey !== '' && coveredSet.has(sampleKey))
-        : (coveredSet.has(baseKey) || (sampleKey !== '' && coveredSet.has(sampleKey)));
-
-      if (isCovered) {
-        coveredSlots += 1;
-        continue;
-      }
-
       const fidToken = sanitizeScenarioToken(featureId) || 'CTRL';
       const slotToken = sanitizeScenarioToken(slot.slot_kind);
       const sampleToken = isRepeatedKind && slot.sample !== undefined
         ? sanitizeScenarioToken(String(slot.sample))
         : '';
+      const methodToken = BVA_SLOT_KINDS.has(slot.slot_kind) ? 'BOUNDARY' : 'EQUIVALENCE';
       const suggestedScenarioId = sampleToken
-        ? `${fidToken}.${slotToken}.${sampleToken}`
-        : `${fidToken}.${slotToken}`;
+        ? `${fidToken}.${methodToken}.${slotToken}.${sampleToken}`
+        : `${fidToken}.${methodToken}.${slotToken}`;
+
+      const isCovered = isRepeatedKind
+        ? ((sampleKey !== '' && coveredSet.has(sampleKey)) || coveredSet.has(suggestedScenarioId))
+        : (
+          coveredSet.has(baseKey)
+          || (sampleKey !== '' && coveredSet.has(sampleKey))
+          || (featureBaseKey !== '' && coveredSet.has(featureBaseKey))
+          || coveredSet.has(suggestedScenarioId)
+        );
+
+      if (isCovered) {
+        coveredSlots += 1;
+        continue;
+      }
 
       missingSlots.push({
         control_id: controlId,
@@ -1067,9 +1074,10 @@ export function buildComponentEpBvaTable(input: {
       const sampleToken = isRepeatedKind && slot.sample !== undefined
         ? sanitizeScenarioToken(String(slot.sample))
         : '';
+      const methodToken = BVA_SLOT_KINDS.has(slot.slot_kind) ? 'BOUNDARY' : 'EQUIVALENCE';
       const suggestedScenarioId = sampleToken
-        ? `${fidToken}.${slotToken}.${sampleToken}`
-        : `${fidToken}.${slotToken}`;
+        ? `${fidToken}.${methodToken}.${slotToken}.${sampleToken}`
+        : `${fidToken}.${methodToken}.${slotToken}`;
 
       const matched = pickBestMatchingCase(bindings, baseKey, sampleKey, isRepeatedKind, suggestedScenarioId);
       rows.push({

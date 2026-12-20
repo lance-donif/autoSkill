@@ -2,7 +2,6 @@
 import { loadConfiguration, mockSchedule, samplesDone, sampleTiming, mockLoadReport, mockLoadMetrics, legacyLoadReport } from './load-simulation.js';
 import { casesApi } from './cases-api.js';
 import { simulateCase, pendingDetails, completedDetails, actualText } from './simulated-details.js';
-import { schedulesApi } from './schedules-api.js';
 import { restoreResult, verdictStatus as outcomeStatus } from './verdicts.js';
 
 import { workspaceConflict, workspaceIdentity } from './workspace.js';
@@ -424,7 +423,9 @@ function dashboard(context) {
     return r.state?.outcome === 'fail';
   });
   const failures = params.get('current') === 'true' ? latestFailures : rows.filter((r) => r.state?.outcome === 'fail');
-  const tasks = schedulesApi({ ...context, path: '/tasks', method: 'GET' });
+  const tasks = typeof context.schedulesApi === 'function'
+    ? context.schedulesApi({ ...context, path: '/tasks', method: 'GET' })
+    : [];
   const cases = scoped(caseRows(context), params, null).filter((c) => !(Date.parse(c.created_at) >= Date.parse(params.get('end'))));
   const enabled = tasks.filter((t) => t.enabled).length;
   const summary = {

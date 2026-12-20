@@ -23,10 +23,10 @@ describe('Layer 2 PBT — Boundary, Design Determinism, Pairwise Coverage, Cover
     'integer boundary generator always rejects min-1/max+1 and accepts min/max without fabricating unknown bounds',
     property(
       gen.int({ min: -500, max: 500 }),
-      gen.int({ min: 2, max: 500 }),
+      gen.int({ min: 0, max: 500 }),
       (minVal, span, cx) => {
         const maxVal = minVal + span;
-        cx.collect(minVal < 0 ? 'negative-min' : 'non-negative-min');
+        cx.collect(span === 0 ? 'degenerate-single-point' : minVal < 0 ? 'negative-min' : 'non-negative-min');
         const generated = designEngine.generateBoundaryScenarios({
           feature_id: 'PBT.NUM',
           label: '数值字段',
@@ -246,11 +246,12 @@ describe('Layer 2 PBT — Boundary, Design Determinism, Pairwise Coverage, Cover
     'verified deterministic scenarios across number/text/date/file achieve 100% boundary_coverage with 0 unverified_boundaries',
     property(
       gen.int({ min: 0, max: 50 }),
-      gen.int({ min: 2, max: 50 }),
+      gen.int({ min: 0, max: 50 }),
       gen.int({ min: 1, max: 5 }),
-      gen.int({ min: 6, max: 20 }),
-      (minNum, spanNum, minLen, maxLen) => {
+      gen.int({ min: 0, max: 20 }),
+      (minNum, spanNum, minLen, lenSpan) => {
         const maxNum = minNum + spanNum;
+        const maxLen = minLen + lenSpan;
         const controls = [
           {
             feature_id: 'PBT.NUM',
@@ -310,6 +311,259 @@ describe('Layer 2 PBT — Boundary, Design Determinism, Pairwise Coverage, Cover
         assert.equal(missingBoundaries.length, 0, `missing boundaries: ${JSON.stringify(missingBoundaries.map((b: { id?: string }) => b.id))}`);
         assert.equal(res.metrics.boundary_coverage, 1);
       },
+    ).withOptions({ maxRuns: 30 }),
+  );
+
+  propTest(
+    'Chinese feature_ids stay distinct and never collapse to CONTROL during deterministic design generation',
+    property(
+      gen.constantFrom('用户管理', '商品中心', '订单结算'),
+      gen.constantFrom('手机号', '库存数', '优惠金额'),
+      gen.int({ min: 0, max: 100 }),
+      gen.int({ min: 0, max: 10 }),
+      (modName, fieldName, minVal, span) => {
+        const f1 = `${modName}.${fieldName}`;
+        const f2 = `${modName}.备注_${fieldName}`;
+        const res = designEngine.generateDeterministicScenarios([
+          {
+            feature_id: f1,
+            label: fieldName,
+            tag: 'input',
+            role: 'spinbutton',
+            input_type: 'number',
+            constraints: { min: minVal, max: minVal + span, step: 1, source: 'dom' },
+          },
+          {
+            feature_id: f2,
+            label: '备注',
+            tag: 'input',
+            role: 'textbox',
+            input_type: 'text',
+            constraints: { minlength: 1, maxlength: 20, source: 'dom' },
+          },
+        ]);
+        const ids = res.scenarios.map((s) => s.scenario_id);
+        assert.ok(ids.every((id) => !id.startsWith('CONTROL.')), `unexpected CONTROL fallback in ${JSON.stringify(ids)}`);
+        assert.ok(ids.some((id) => id.includes(modName)), `expected Chinese module name in ${JSON.stringify(ids)}`);
+        assert.equal(new Set(ids).size, ids.length);
+      },
     ).withOptions({ maxRuns: 20 }),
+  );
+
+  propTest(
+    'same feature_id multi-field (fld_1/fld_2) disambiguation prevents cross-field leakage and :rule 16th slot matches',
+    property(
+      gen.int({ min: 1, max: 20 }),
+      gen.int({ min: 1, max: 20 }),
+      (v1, v2) => {
+        const controls = [
+          {
+            feature_id: 'MULTI.FORM',
+            field: 'fld_1',
+            label: '字段1',
+            tag: 'input',
+            role: 'spinbutton',
+            input_type: 'number',
+            constraints: { min: v1, max: v1 + 5, step: 1, source: 'dom' },
+          },
+          {
+            feature_id: 'MULTI.FORM',
+            field: 'fld_2',
+            label: '字段2',
+            tag: 'input',
+            role: 'spinbutton',
+            input_type: 'number',
+            constraints: { min: v2, max: v2 + 5, step: 1, source: 'dom' },
+          },
+        ];
+        const sc1 = {
+          scenario_id: 'MULTI.FORM.BOUNDARY.MIN',
+          feature_id: 'MULTI.FORM',
+          field: 'fld_1',
+          input: { fld_1: v1 },
+          title: 'fld_1 最小值',
+          method: 'boundary',
+          expect_outcome: 'accept',
+        };
+        const cases = [
+          {
+            id: 'TC-FLD1-ONLY',
+            feature_id: 'MULTI.FORM',
+            scenario_id: sc1.scenario_id,
+            covers: [sc1.scenario_id],
+            assertions: [{ assertion: 'visible' }],
+            replayable: true,
+          },
+        ];
+        const executions = [{ case_id: 'TC-FLD1-ONLY', status: 'Pass', assertion_verified: true, replay: 'passed' }];
+        const res = coverageEngine.evaluateCoverageEngine({
+          inventory: { features: [{ feature_id: 'MULTI.FORM', name: '多字段表单', kind: 'input' }], controls },
+          design: { scenarios: [sc1], cases },
+          cases,
+          executions,
+        });
+        assert.ok((res.metrics.boundary_coverage ?? 1) < 1, `fld_1 only must not satisfy fld_2 boundary, got ${res.metrics.boundary_coverage}`);
+
+        // 16th slot (:rule) verification
+        const ruleControl = {
+          feature_id: 'RULE.FEAT',
+          label: '规则字段',
+          tag: 'input',
+          role: 'textbox',
+          input_type: 'text',
+          constraints: [{ field: 'code', kind: 'rule', value: 'custom-alpha' }],
+        };
+        const ruleScenario = {
+          scenario_id: 'RULE.FEAT.BOUNDARY.CUSTOM_RULE',
+          feature_id: 'RULE.FEAT',
+          field: 'code',
+          method: 'boundary',
+          expect_outcome: 'reject',
+          expected: '自定义规则校验失败，拒绝提交',
+        };
+        const ruleCase = {
+          id: 'TC-RULE-1',
+          feature_id: 'RULE.FEAT',
+          scenario_id: ruleScenario.scenario_id,
+          covers: [ruleScenario.scenario_id],
+          expected: '自定义规则校验失败，拒绝提交',
+          assertions: [{ assertion: 'visible' }],
+          replayable: true,
+        };
+        const ruleRes = coverageEngine.evaluateCoverageEngine({
+          inventory: { features: [{ feature_id: 'RULE.FEAT', name: '规则字段', kind: 'input' }], controls: [ruleControl] },
+          design: { scenarios: [ruleScenario], cases: [ruleCase] },
+          cases: [ruleCase],
+          executions: [{ case_id: 'TC-RULE-1', status: 'Pass', assertion_verified: true, replay: 'passed' }],
+        });
+        assert.equal(ruleRes.metrics.boundary_coverage, 1);
+      },
+    ).withOptions({ maxRuns: 15 }),
+  );
+
+  propTest(
+    'empty constraints active input keeps non-zero baseline boundary denominator and navigation_coverage gates completion',
+    property(
+      gen.constantFrom('INPUT.EMPTY_A', 'INPUT.EMPTY_B'),
+      (fid) => {
+        const ctrl = {
+          feature_id: fid,
+          label: '用户名',
+          tag: 'input',
+          role: 'textbox',
+          input_type: 'text',
+          kind: 'input',
+          constraints: {},
+        };
+        const generated = designEngine.generateDeterministicScenarios([ctrl]);
+        assert.ok(generated.scenarios.some((s) => s.scenario_id.endsWith('.BOUNDARY.EMPTY')));
+        assert.ok(generated.scenarios.some((s) => s.scenario_id.endsWith('.BOUNDARY.MAX_LEN')));
+        const cases = generated.scenarios.map((sc, idx) => ({
+          id: `TC-EMP-${idx}`,
+          feature_id: sc.feature_id,
+          scenario_id: sc.scenario_id,
+          covers: [sc.scenario_id],
+          expected: sc.expect_outcome === 'reject' ? '提示校验失败并拒绝提交' : '提交成功',
+          assertions: [{ assertion: 'visible' }],
+          replayable: true,
+        }));
+        const executions = cases.map((c) => ({ case_id: c.id, status: 'Pass', assertion_verified: true, replay: 'passed' }));
+        const res = coverageEngine.evaluateCoverageEngine({
+          inventory: { features: [{ feature_id: fid, name: '用户名', kind: 'input' }], controls: [ctrl] },
+          design: { scenarios: generated.scenarios, cases },
+          cases,
+          executions,
+        });
+        assert.ok(res.metric_details.boundary_coverage.denominator >= 2);
+        assert.equal(res.metrics.boundary_coverage, 1);
+
+        // navigation_coverage gate must block design and completion when link feature is uncovered
+        const navRes = coverageEngine.evaluateCoverageEngine({
+          inventory: {
+            features: [
+              { feature_id: 'HOME.BTN', name: '首页按钮', kind: 'action' },
+              { feature_id: 'NAV.ORDERS', name: '订单链接', kind: 'link' },
+            ],
+            controls: [],
+          },
+          design: {
+            scenarios: [{ scenario_id: 'HOME.BTN.S1', feature_id: 'HOME.BTN', method: 'equivalence' }],
+            cases: [{ id: 'TC-NAV-01', feature_id: 'HOME.BTN', scenario_id: 'HOME.BTN.S1', assertions: [{ assertion: 'visible' }], replayable: true }],
+          },
+          cases: [{ id: 'TC-NAV-01', feature_id: 'HOME.BTN', scenario_id: 'HOME.BTN.S1', assertions: [{ assertion: 'visible' }], replayable: true }],
+          executions: [{ case_id: 'TC-NAV-01', status: 'Pass', assertion_verified: true, replay: 'passed' }],
+        });
+        assert.ok(navRes.metric_details.navigation_coverage.denominator >= 1);
+        assert.ok((navRes.metrics.navigation_coverage ?? 0) < 1);
+        assert.equal(navRes.gates.design.passed, false);
+        assert.equal(navRes.gates.completion.passed, false);
+        const navMatrix = coverageEngine.buildCoverageMatrix({
+          obligations: navRes.obligations,
+          evidence: navRes.evidence,
+        });
+        assert.equal(
+          coverageEngine.evaluateDesignCoverageGate({
+            obligations: navRes.obligations,
+            matrixResult: navMatrix,
+            gaps: navRes.gaps,
+          }).passed,
+          false,
+        );
+        assert.equal(
+          coverageEngine.evaluateCompletionCoverageGate({
+            obligations: navRes.obligations,
+            matrixResult: navMatrix,
+            gaps: navRes.gaps,
+          }).passed,
+          false,
+        );
+      },
+    ).withOptions({ maxRuns: 10 }),
+  );
+
+  propTest(
+    'negated error phrases like "无报错" / "without error" are never counted as negative verification evidence',
+    property(
+      gen.constantFrom(
+        '提交成功且无报错',
+        '保存成功，无异常报错弹窗',
+        '页面加载成功，未见错误',
+        'submitted successfully without error',
+        'saved ok with no uncaught errors or exceptions',
+      ),
+      (positiveText) => {
+        const fid = 'NEG.TRAP';
+        const feat = { feature_id: fid, name: '提交按钮', kind: 'action' };
+        const cases = [
+          {
+            id: 'TC-POS-TRAP',
+            feature_id: fid,
+            scenario_id: `${fid}.BOUNDARY.MAX_PLUS_1`,
+            covers: [`${fid}.BOUNDARY.MAX_PLUS_1`],
+            expected: positiveText,
+            assertions: [{ assertion: positiveText }],
+            replayable: true,
+          },
+        ];
+        const res = coverageEngine.evaluateCoverageEngine({
+          inventory: {
+            features: [feat],
+            controls: [{ feature_id: fid, label: '数值', tag: 'input', role: 'spinbutton', input_type: 'number', constraints: { min: 1, max: 5, step: 1, source: 'dom' } }],
+          },
+          design: {
+            scenarios: [{ scenario_id: `${fid}.BOUNDARY.MAX_PLUS_1`, feature_id: fid, method: 'boundary', expect_outcome: 'reject' }],
+            cases,
+          },
+          cases,
+          executions: [{ case_id: 'TC-POS-TRAP', status: 'Pass', assertion_verified: true, replay: 'passed' }],
+        });
+        assert.ok(res.metric_details.negative_path_coverage.denominator >= 1);
+        assert.equal(
+          res.metric_details.negative_path_coverage.numerator,
+          0,
+          `negated phrase "${positiveText}" must not count as negative evidence`,
+        );
+      },
+    ).withOptions({ maxRuns: 15 }),
   );
 });

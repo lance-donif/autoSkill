@@ -14,7 +14,7 @@ import {
 } from './evidence.mts';
 import { classifyGaps, GAP_CATEGORIES, GAP_PRIORITIES } from './gaps.mts';
 import { evaluateCompletionCoverageGate, evaluateDesignCoverageGate } from './gate.mts';
-import type { CompletionGateThresholds, ControlAttributionInput, DesignGateThresholds } from './gate.mts';
+import type { CompletionGateThresholds, ControlAttributionInput, DesignGateThresholds, FrontierInput } from './gate.mts';
 import { buildCoverageMatrix, EIGHT_METRIC_DEFS, EIGHT_METRIC_KEYS } from './matrix.mts';
 import {
   canonFeatureKey,
@@ -45,6 +45,7 @@ export interface EvaluateCoverageEngineInput {
   designThresholds?: DesignGateThresholds;
   completionThresholds?: CompletionGateThresholds;
   controlAttribution?: ControlAttributionInput | null;
+  frontier?: FrontierInput | null;
 }
 
 function asEngineRecord(value: unknown): Record<string, unknown> | null {
@@ -151,6 +152,7 @@ export function evaluateCoverageEngine({
   designThresholds = {},
   completionThresholds = {},
   controlAttribution = null,
+  frontier = null,
 }: EvaluateCoverageEngineInput = {}) {
   const obligations = deriveObligations({
     inventory,
@@ -197,6 +199,7 @@ export function evaluateCoverageEngine({
     gaps,
     designGate,
     controlAttribution,
+    frontier,
     thresholds: completionThresholds,
   });
 

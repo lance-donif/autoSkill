@@ -9,6 +9,7 @@ import {
 import { getDesignPlan, getLifecycle, PHASES } from './lifecycle.mts';
 
 const PLACEHOLDER_RE = /^(待确认|待补充|tbd|todo|none|n\/a|-+)$/i;
+const HOLLOW_ASSERTION_RE = /^(?:页面|系统|功能|数据|列表|表单)?(?:显示正常|正常显示|加载正常|加载成功|打开正常|展示正常|渲染正常|无报错|无异常|符合预期|如预期|正常运行|一切正常|ok|pass|passed|works?)[。！!.]*$/i;
 const EXECUTABLE_PHASES = new Set<string>([PHASES.READY, PHASES.EXECUTING]);
 
 export interface DesignBinding {
@@ -62,7 +63,7 @@ function isSubstantiveText(value: unknown): boolean {
     return value.some((item) => isSubstantiveText(item));
   }
   const text = cleanString(value);
-  return Boolean(text && !PLACEHOLDER_RE.test(text));
+  return Boolean(text && !PLACEHOLDER_RE.test(text) && !HOLLOW_ASSERTION_RE.test(text));
 }
 
 export function extractBindingFields(target: unknown): DesignBinding {

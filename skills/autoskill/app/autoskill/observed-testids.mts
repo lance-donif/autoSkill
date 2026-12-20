@@ -9,11 +9,11 @@ import { warn as logWarn } from './runtime-log.mts';
 import { sessionId } from './task-context.mts';
 
 const SAFE_PROJECT_ID = /[^A-Za-z0-9._-]/g;
-const GLOBAL_CHROME_MIN_ROUTES = 4;
 const GLOBAL_NAV_CONTAINER_RE = /(?:^|[\s>#._/-])(?:aside|nav|navigation|menubar|global[-_]?nav|global[-_]?menu|global[-_]?sidebar|global[-_]?header|app[-_]?sidebar|app[-_]?sider|layout[-_]?sider|ant-layout-sider|el-aside|side[-_]?nav|top[-_]?nav)(?:$|[\s>#._/[-])/i;
 
 export const INTERACTIVE_ROLES = new Set([
   'button',
+  'link',
   'textbox',
   'searchbox',
   'combobox',
@@ -68,7 +68,7 @@ export const COLLECT_TESTIDS_JS = `JSON.stringify((() => {
 })())`;
 
 type ObservedRecord = Record<string, unknown>;
-type ObservedControl = { role: string; name: string };
+type ObservedControl = { role: string; name: string; in_global_nav?: boolean };
 type ObservedRoutes = Record<string, string[]>;
 type ObservedControls = Record<string, unknown[]>;
 type ObservedSessionRoutes = Record<string, string[]>;
@@ -482,22 +482,15 @@ function resolveTargetRouteSet(
 }
 
 function detectGlobalChromeControls(
-  routes: ObservedRoutes,
+  _routes: ObservedRoutes,
   allNormalizedByRoute: Record<string, ObservedControl[]>,
 ): { globalChromeSet: Set<string>; globalChromeControls: ObservedGlobalChromeControl[] } {
   const globalChromeSet = new Set<string>();
   const globalChromeControls: ObservedGlobalChromeControl[] = [];
-  const totalDistinctRoutes = new Set([
-    ...Object.keys(routes),
-    ...Object.keys(allNormalizedByRoute),
-  ]).size;
-  if (totalDistinctRoutes < GLOBAL_CHROME_MIN_ROUTES) {
-    return { globalChromeSet, globalChromeControls };
-  }
-
   const freq = new Map<string, ObservedGlobalChromeControl>();
   for (const cleanList of Object.values(allNormalizedByRoute)) {
     for (const entry of cleanList) {
+      if (!entry.in_global_nav) continue;
       const key = `${entry.role}::${entry.name}`;
       const prev = freq.get(key);
       if (prev) prev.route_count += 1;
@@ -506,10 +499,8 @@ function detectGlobalChromeControls(
   }
 
   for (const [key, info] of freq.entries()) {
-    if (info.route_count >= GLOBAL_CHROME_MIN_ROUTES) {
-      globalChromeSet.add(key);
-      globalChromeControls.push(info);
-    }
+    globalChromeSet.add(key);
+    globalChromeControls.push(info);
   }
   globalChromeControls.sort((a, b) => a.role.localeCompare(b.role) || a.name.localeCompare(b.name));
   return { globalChromeSet, globalChromeControls };
@@ -522,18 +513,18 @@ function filterRouteControls(
 ) {
   const normalizedControls: Record<string, ObservedControl[]> = {};
   const allControls: Array<ObservedControl & { route: string }> = [];
-  const seenGlobalControls = new Set<string>();
   for (const [route, cleanList] of Object.entries(allNormalizedByRoute)) {
     if (targetRouteSet !== null && !targetRouteSet.has(route)) continue;
-    const businessList = globalChromeSet.size > 0
-      ? cleanList.filter((entry) => !globalChromeSet.has(`${entry.role}::${entry.name}`))
-      : cleanList;
+    const businessList = cleanList.filter(
+      (entry) => !entry.in_global_nav && !globalChromeSet.has(`${entry.role}::${entry.name}`),
+    );
     if (!businessList.length) continue;
     normalizedControls[route] = businessList;
+    const seenInRoute = new Set<string>();
     for (const entry of businessList) {
       const dedupKey = `${entry.role.toLowerCase()}::${entry.name.trim().toLowerCase()}`;
-      if (seenGlobalControls.has(dedupKey)) continue;
-      seenGlobalControls.add(dedupKey);
+      if (seenInRoute.has(dedupKey)) continue;
+      seenInRoute.add(dedupKey);
       allControls.push({ route, role: entry.role, name: entry.name });
     }
   }

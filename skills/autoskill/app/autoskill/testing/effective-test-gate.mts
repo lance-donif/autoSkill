@@ -324,22 +324,21 @@ function isPureConstraintInspection(
 ): boolean {
   const hasPropertyOracle = allAssertions.some((a) => {
     const kind = normLower(a.assertion);
-    return ['attribute', 'enabled', 'disabled', 'value', 'checked', 'count'].includes(kind);
+    return ['attribute', 'enabled', 'disabled', 'value', 'checked'].includes(kind);
   });
   if (!hasPropertyOracle) return false;
   const stepsText = Array.isArray(caseObj.steps) ? caseObj.steps.join(' ') : '';
   const blob = `${cleanText(caseObj.title)} ${stepsText} ${cleanText(caseObj.expected)}`;
-  return /(?:只读|禁用|不可编辑|默认值|初始状态|readonly|disabled|default\s*value)/i.test(blob);
+  const explicitlyInspectsConstraint = /(?:只读|禁用|不可编辑|默认值|初始约束|readonly|disabled|default\s*value)/i.test(blob);
+  const claimsAction = /(?:点击|填写|输入|选择|勾选|提交|保存|新增|编辑|删除|搜索|查询|切换|click|fill|submit|save|create|delete)/i.test(stepsText);
+  return explicitlyInspectsConstraint && !claimsAction;
 }
 
 function isInitialConstraintInspectionCase(
   caseObj: Record<string, unknown>,
-  pageProfile: Record<string, unknown>,
+  _pageProfile: Record<string, unknown>,
   allAssertions: Record<string, unknown>[],
 ): boolean {
-  if (Array.isArray(pageProfile.onload_dialogs) && pageProfile.onload_dialogs.length > 0) {
-    return true;
-  }
   return isPureConstraintInspection(caseObj, allAssertions);
 }
 
@@ -813,10 +812,6 @@ function collectFunctionalWarnings(
   allAssertions: Record<string, unknown>[],
 ): EffectiveUiCaseWarning[] {
   const warnings: EffectiveUiCaseWarning[] = [];
-  const styleOnlyErr = checkStyleOnlyAssertion(caseId, interactiveActions, allAssertions);
-  if (styleOnlyErr) {
-    warnings.push({ code: styleOnlyErr.code, message: styleOnlyErr.message, details: styleOnlyErr.details });
-  }
   const bodyContainsWarn = checkUnscopedBodyContains(caseId, interactiveActions, allAssertions);
   if (bodyContainsWarn) warnings.push(bodyContainsWarn);
   return warnings;
@@ -863,6 +858,7 @@ export function evaluateEffectiveUiCase(
     () => checkStartUrlEchoAssertion(caseId, startUrl, allAssertions),
     () => checkGlobalSelfEchoAssertion(caseId, startUrl, interactiveActions, allAssertions, hasMidCaseNavigation),
     () => checkCountOnlyAssertion(caseId, interactiveActions, allAssertions),
+    () => checkStyleOnlyAssertion(caseId, interactiveActions, allAssertions),
     () => checkWeakBodyContainsAfterGesture(caseId, interactiveActions, allAssertions),
   ];
   for (const runCheck of globalChecks) {

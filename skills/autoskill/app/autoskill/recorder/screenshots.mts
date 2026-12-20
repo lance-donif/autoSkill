@@ -1,25 +1,14 @@
 // Capture recording screenshots in the selected session and verify their file receipts.
 import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, type Stats } from 'node:fs';
-import { createRequire } from 'node:module';
 import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import jpeg from 'jpeg-js';
+import { decodePngToRgba, hasPngSignature, validateJpegBounds } from '../captcha.mts';
 import * as dataRefs from '../data-refs.mts';
 import { isInside, sha256 } from '../files.mts';
 import { expandHome, workspace } from '../paths.mts';
 import * as taskContext from '../task-context.mts';
 import * as agent from './agent.mts';
-
-interface PngModule {
-  PNG: {
-    sync: {
-      read: (buf: Buffer) => { width: number; height: number };
-    };
-  };
-}
-
-const require = createRequire(import.meta.url);
-const { PNG } = require('pngjs') as PngModule;
 
 interface BoxDims {
   width: number;
@@ -145,8 +134,14 @@ function parseJpegDimensions(buf: Buffer): { width: number; height: number } {
   if (buf[buf.length - 2] !== 0xff || buf[buf.length - 1] !== 0xd9) {
     throw new Error('JPEG 文件未正常结束（缺少 EOI）');
   }
-  // Decode pixels to verify entropy stream integrity.
-  const decoded = jpeg.decode(buf, { useTArray: true, formatAsRGBA: true });
+  validateJpegBounds(buf);
+  // Decode pixels to verify entropy stream integrity under strict memory/resolution bounds.
+  const decoded = jpeg.decode(buf, {
+    useTArray: true,
+    formatAsRGBA: true,
+    maxResolutionInMP: 4,
+    maxMemoryUsageInMB: 64,
+  });
   return { width: decoded.width, height: decoded.height };
 }
 
@@ -169,9 +164,9 @@ export function inspect(file: string): ScreenshotInspect {
   let height: number;
   let media: 'png' | 'jpeg';
 
-  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
-    // PNG.sync.read validates PNG chunks, CRC-32 checksums, and zlib deflate payload.
-    const parsed = PNG.sync.read(buf);
+  if (hasPngSignature(buf)) {
+    // decodePngToRgba validates chunk types, CRC-32 checksums, strict ordering, bounds, and deflate payload.
+    const parsed = decodePngToRgba(buf);
     width = parsed.width;
     height = parsed.height;
     media = 'png';

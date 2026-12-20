@@ -210,7 +210,7 @@ export function normalizeFeatureId(input: unknown): string {
       : 'CONTROL';
   const slug = raw
     .toUpperCase()
-    .replace(/[^A-Z0-9.]+/g, '_')
+    .replace(/[^\p{L}\p{N}.]+/gu, '_')
     .replace(/^_+|_+$/g, '');
   return slug || 'CONTROL';
 }
@@ -582,6 +582,7 @@ function detectSpecializedListKind(ctrl: NormalizedDesignControl, blob: string):
 
 function isTextboxControl(ctrl: NormalizedDesignControl): boolean {
   if (ctrl.tag === 'textarea' || ctrl.tag === 'input' || ctrl.role === 'textbox') return true;
+  if (ctrl.control_kind === 'input') return true;
   if (TEXTBOX_INPUT_TYPES.has(ctrl.input_type)) return true;
   return ctrl.minlength !== undefined || ctrl.maxlength !== undefined || ctrl.pattern !== undefined || ctrl.required === true;
 }
@@ -738,7 +739,7 @@ export function generateNumericBoundaries(rawSpec: unknown = {}): GenerationResu
 
   const pushPoint: PushNumericPointFn = (suffix, partitionKey, val, outcome, expected) => {
     const rounded = roundToPrecision(val, precision);
-    const key = `${rounded}:${outcome}`;
+    const key = `${suffix}:${rounded}:${outcome}`;
     if (seenValues.has(key)) return;
     seenValues.add(key);
     scenarios.push(buildScenario({
@@ -781,7 +782,7 @@ export function generateStringLengthBoundaries(rawSpec: unknown = {}): Generatio
 
   const pushLen = (suffix: string, partitionKey: string, len: number, outcome: ExpectOutcome, expected: string): void => {
     if (len < 0) return;
-    const key = `${len}:${outcome}`;
+    const key = `${suffix}:${len}:${outcome}`;
     if (seenLengths.has(key)) return;
     seenLengths.add(key);
     scenarios.push(buildScenario({
@@ -814,6 +815,25 @@ export function generateStringLengthBoundaries(rawSpec: unknown = {}): Generatio
     }
     pushLen('LENGTH_MAX', 'length_max', maxLen, 'accept', `Accept string at maxlength (${maxLen})`);
     pushLen('LENGTH_MAX_PLUS_1', 'length_max_plus_1', maxLen + 1, 'reject', `Reject string exceeding maxlength (${maxLen})`);
+  }
+
+  if (minLen === null && maxLen === null) {
+    if (ctrl.pattern) {
+      scenarios.push(buildScenario({
+        featureId,
+        field,
+        suffix: 'INVALID_PATTERN',
+        partitionKey: 'invalid_pattern',
+        title: `${field} pattern boundary invalid input`,
+        value: '!@#$__INVALID_PATTERN__',
+        expected: `Reject input violating pattern /${ctrl.pattern}/`,
+        outcome: 'reject',
+        source,
+      }));
+    } else {
+      pushLen('EMPTY', 'empty', 0, ctrl.required ? 'reject' : 'accept', ctrl.required ? 'Reject empty input value' : 'Accept empty optional input value');
+      pushLen('MAX_LEN', 'max_len', 255, 'accept', 'Accept baseline long string input (length 255)');
+    }
   }
 
   return { scenarios, notes };
@@ -920,7 +940,7 @@ export function generateDateBoundaries(rawSpec: unknown = {}): GenerationResult 
 
   const pushDate: PushDateFn = (suffix, partitionKey, value, outcome, expected) => {
     if (!value) return;
-    const key = `${value}:${outcome}`;
+    const key = `${suffix}:${value}:${outcome}`;
     if (seen.has(key)) return;
     seen.add(key);
     scenarios.push(buildScenario({
@@ -1146,7 +1166,7 @@ export function generateBoundaryScenarios(rawControl: unknown): GenerationResult
   if (!ctrl) return { scenarios: [], notes: [] };
   const kind = detectControlDesignKind(ctrl);
   if (kind === 'number') return generateNumericBoundaries(ctrl);
-  if (kind === 'textbox') return generateStringLengthBoundaries(ctrl);
+  if (kind === 'textbox' || kind === 'search') return generateStringLengthBoundaries(ctrl);
   if (kind === 'date') return generateDateBoundaries(ctrl);
   if (kind === 'file') return generateFileSizeBoundaries(ctrl);
   if (kind === 'pagination') return generatePaginationBoundaries(ctrl);

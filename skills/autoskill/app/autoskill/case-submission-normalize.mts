@@ -4,7 +4,7 @@ import * as caseDocument from './case-document.mts';
 import { needsProseSynthesis, synthesizeHumanCaseProse } from './case-prose-synthesizer.mts';
 import { getPageInventoryProfile } from './inventory/batch-scanner.mts';
 import { isRecord, stableJson } from './files.mts';
-import { loadObservedTestIds, suggestTestIds } from './observed-testids.mts';
+import { loadObservedControls, loadObservedTestIds, routeKey, suggestTestIds } from './observed-testids.mts';
 import { workspace } from './paths.mts';
 import * as projects from './projects.mts';
 import * as ir from './replay/ir.mts';
@@ -172,6 +172,42 @@ const ASSERTION_TYPE_ALIASES: Record<string, string> = {
   not_visible: 'hidden',
 };
 
+function buildFallbackPageProfile(projectId: string, startUrl: string, root: string): Record<string, unknown> | null {
+  try {
+    const invProfile = getPageInventoryProfile(projectId, startUrl, { root });
+    if (invProfile && isRecord(invProfile)) return invProfile;
+  } catch { /* ignore */ }
+  try {
+    const obs = loadObservedControls(projectId, { root }) as {
+      controls?: Record<string, Array<{ role?: string; name?: string; in_global_nav?: boolean }>>;
+    };
+    const key = routeKey(startUrl);
+    const list = obs.controls?.[key] ?? obs.controls?.[startUrl] ?? [];
+    if (!Array.isArray(list) || list.length === 0) return null;
+    const controls = list.map((c) => {
+      const role = String(c.role || '').toLowerCase();
+      const controlKind = ['textbox', 'searchbox', 'combobox', 'listbox', 'textarea', 'spinbutton'].includes(role)
+        ? 'input'
+        : (['checkbox', 'radio', 'switch'].includes(role) ? 'toggle' : (role === 'link' ? 'link' : 'action'));
+      return {
+        role,
+        label: String(c.name || ''),
+        in_global_nav: Boolean(c.in_global_nav),
+        control_kind: controlKind,
+      };
+    });
+    const activeCount = controls.filter((c) => !c.in_global_nav && c.control_kind !== 'link').length;
+    if (activeCount === 0) return null;
+    return {
+      route_pattern: key || startUrl,
+      interaction_profile: activeCount >= 2 ? 'interactive' : 'simple_interactive',
+      controls,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function inspectUiCases(
   projectId: string,
   builtCases: readonly CaseRecord[],
@@ -182,8 +218,11 @@ export function inspectUiCases(
   const warnings: PreflightWarning[] = [];
   for (const c of builtCases) {
     if (c.kind !== 'ui' || !c.extensions?.automation) continue;
+    const startUrl = typeof c.extensions.automation.start_url === 'string' ? c.extensions.automation.start_url : '';
+    const fallbackProfile = startUrl ? buildFallbackPageProfile(projectId, startUrl, root) : undefined;
     const verdict = assertEffectiveUiCase(projectId, c, {
       rawItem: rawItemsByCaseId?.get(c.id) ?? null,
+      ...(fallbackProfile !== undefined ? { pageProfile: fallbackProfile } : {}),
       root,
     });
     if (Array.isArray(verdict.warnings) && verdict.warnings.length > 0) {

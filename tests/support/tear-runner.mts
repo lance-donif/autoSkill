@@ -145,7 +145,10 @@ export function runTearHost(hostFile: string, {
     env,
     encoding: 'utf8',
     // Each MBT trial starts a fresh host. Keep the short replay budget independent of trial count.
-    timeout: replay || plantBug ? 120_000 : Math.max(180_000, runs * 6_000),
+    // Give Windows extra headroom for NTFS/SQLite jitter (e.g., 50 runs => 375_000ms).
+    timeout: replay || plantBug
+      ? 120_000
+      : Math.max(180_000, runs * (process.platform === 'win32' ? 7_500 : 6_000)),
     windowsHide: true,
   });
   const stdout = (proc.stdout || '').trim();

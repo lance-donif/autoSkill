@@ -15,6 +15,9 @@ interface ContextSummary {
   gate?: unknown;
   blocker?: unknown;
   can_stop?: unknown;
+  qa_depth_passed?: unknown;
+  unscanned_entries?: unknown;
+  frontier_remaining?: unknown;
   design_cases?: unknown;
   executed_cases?: unknown;
   published_cases?: unknown;
@@ -157,14 +160,23 @@ export function formatGateNotice(summary: ContextSummary | null | undefined): st
           : String(summary.blocker ?? '');
     return `\n[阻塞放行] 当前存在真实阻塞（${(detail || '环境受阻').slice(0, 400)}），可如实记录受阻范围并交付“未完成”。`;
   }
-  if (summary.can_stop !== false) return '';
+  const unscanned = countOf(summary.unscanned_entries);
+  const frontier = countOf(summary.frontier_remaining);
+  const hasPendingExplore = unscanned > 0 || frontier > 0;
+  if (summary.can_stop !== false && !hasPendingExplore) return '';
+  const designCount = countOf(summary.design_cases);
+  const executedCount = countOf(summary.executed_cases);
   const stats =
-    `设计 ${countOf(summary.design_cases)} / 已执行 ${countOf(summary.executed_cases)}`
+    `设计 ${designCount} / 已执行 ${executedCount}`
     + ` / 用例库 ${countOf(summary.published_cases)} / 未入库 ${countOf(summary.unpublished_passed)}`
-    + ` / 未验真写操作 ${countOf(summary.unverified_writes)}`;
+    + ` / 未验真写操作 ${countOf(summary.unverified_writes)}`
+    + (hasPendingExplore ? ` / 未扫入口 ${unscanned} / 待探索前沿 ${frontier}` : '');
+  const nextStep = hasPendingExplore || (designCount > 0 && executedCount < designCount)
+    ? '尚有未扫描入口、待探索前沿或未验冻结用例，禁提前调 report.build；请继续 inventory.scan / inventory.next 补扫并逐条 autoskill_task(operation="case.submit")。'
+    : 'autoskill_browser 的操作不会自动保存；每条断言后调 autoskill_task(operation="case.submit")，全部测完调 report.build 验证并出报告。';
   return (
     `\n[未完成门禁] 还没出报告，不要结束（${stats}${summary.active_recording ? '，含进行中录制' : ''}）：`
-    + 'autoskill_browser 的操作不会自动保存；每条断言后调 autoskill_task(operation="case.submit")，全部测完调 report.build 验证并出报告。'
+    + nextStep
   );
 }
 
@@ -229,6 +241,9 @@ export function contextText(
     summary: pick(context.summary, [
       'gate',
       'can_stop',
+      'qa_depth_passed',
+      'unscanned_entries',
+      'frontier_remaining',
       'design_cases',
       'executed_cases',
       'published_cases',
@@ -268,6 +283,9 @@ function materialState(context: ContextSnapshot, lifecycle: LifecycleCheckpoint 
     context.binding?.id ?? null,
     summary.gate ?? null,
     summary.can_stop ?? null,
+    summary.qa_depth_passed ?? null,
+    countOf(summary.unscanned_entries),
+    countOf(summary.frontier_remaining),
     countOf(summary.staged_cases),
     countOf(summary.published_cases),
     summary.blocker ? 1 : 0,

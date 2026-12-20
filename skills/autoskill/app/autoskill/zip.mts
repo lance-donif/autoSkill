@@ -88,11 +88,19 @@ export function normalizeZipPath(name: unknown): string {
   if (slash.startsWith('/') || /^[A-Za-z]:/.test(slash) || isAbsolute(slash)) {
     throw new BadZipError(`ZIP 路径不能是绝对路径：${name}`);
   }
+  const hadTrailingSlash = slash.endsWith('/');
   const normalized = posix.normalize(slash);
-  if (normalized === '..' || normalized.startsWith('../') || slash.split('/').some((seg) => seg === '..')) {
-    throw new BadZipError(`ZIP 路径存在越界跳转：${name}`);
+  if (
+    !normalized
+    || normalized === '.'
+    || normalized === './'
+    || normalized === '..'
+    || normalized.startsWith('../')
+    || slash.split('/').some((seg) => seg === '..')
+  ) {
+    throw new BadZipError(`ZIP 路径无效或存在越界跳转：${name}`);
   }
-  return slash;
+  return hadTrailingSlash && !normalized.endsWith('/') ? `${normalized}/` : normalized;
 }
 
 function writeZip64Extra(uncompressedSize: bigint, compressedSize: bigint, localHeaderOffset: bigint, includeOffset: boolean): Buffer {
@@ -119,15 +127,23 @@ export function packZip(entries: Iterable<ZipEntryInput>, { deterministic = fals
   let count = 0n;
 
   for (const rawEntry of entries) {
-    const isDir = Boolean(rawEntry.isDirectory || String(rawEntry.name).endsWith('/'));
-    let entryName = normalizeZipPath(String(rawEntry.name));
-    if (isDir && !entryName.endsWith('/')) entryName += '/';
+    const rawName = String(rawEntry.name);
+    const normalizedName = normalizeZipPath(rawName);
+    const endsWithSlash = normalizedName.endsWith('/');
+    const dataBuf = (rawEntry.data === undefined || rawEntry.data === null)
+      ? Buffer.alloc(0)
+      : Buffer.isBuffer(rawEntry.data)
+        ? rawEntry.data
+        : rawEntry.data instanceof Uint8Array
+          ? Buffer.from(rawEntry.data)
+          : Buffer.from(String(rawEntry.data), 'utf8');
+    if (!rawEntry.isDirectory && endsWithSlash && dataBuf.length > 0) {
+      throw new BadZipError(`ZIP 目录路径不能携带非空文件数据：${rawName}`);
+    }
+    const isDir = Boolean(rawEntry.isDirectory || endsWithSlash);
+    const entryName = isDir && !endsWithSlash ? `${normalizedName}/` : normalizedName;
     const nameBuf = Buffer.from(entryName, 'utf8');
-    const rawData = isDir ? Buffer.alloc(0) : (
-      Buffer.isBuffer(rawEntry.data) ? rawEntry.data
-        : rawEntry.data instanceof Uint8Array ? Buffer.from(rawEntry.data)
-          : Buffer.from(String(rawEntry.data ?? ''), 'utf8')
-    );
+    const rawData = isDir ? Buffer.alloc(0) : dataBuf;
     const uncompressedSize = BigInt(rawData.length);
     const crc = crc32(rawData) >>> 0;
     const compress = !isDir && rawEntry.compress !== false && rawEntry.method !== METHOD_STORED;
@@ -394,7 +410,7 @@ export class ZipReader {
         dateTime: fromDosDateTime(dosTime, dosDate),
       };
       this.#entries.push(info);
-      if (!this.#byName.has(filename)) this.#byName.set(filename, info);
+      this.#byName.set(filename, info);
       pos = nextPos;
     }
   }
@@ -425,6 +441,12 @@ export class ZipReader {
     if (!Number.isSafeInteger(info.fileSize) || info.fileSize < 0 || info.fileSize > this.#maxEntryBytes) {
       throw new BadZipError(`ZIP 条目解压大小超过上限（${this.#maxEntryBytes} 字节）：${info.filename}`);
     }
+    if (!Number.isSafeInteger(info.compressedSize) || info.compressedSize < 0 || info.compressedSize > this.#maxEntryBytes) {
+      throw new BadZipError(`ZIP 条目压缩大小超过上限（${this.#maxEntryBytes} 字节）：${info.filename}`);
+    }
+    if (info.method === METHOD_STORED && info.compressedSize !== info.fileSize) {
+      throw new BadZipError(`ZIP STORED 条目压缩大小与解压大小不一致：${info.filename}`);
+    }
     const buf = this.#buf;
     const off = info.localHeaderOffset;
     if (off < 0 || off + 30 > buf.length || buf.readUInt32LE(off) !== LOCAL_FILE_HEADER_SIG) {
@@ -433,10 +455,10 @@ export class ZipReader {
     const nameLen = buf.readUInt16LE(off + 26);
     const extraLen = buf.readUInt16LE(off + 28);
     const dataStart = off + 30 + nameLen + extraLen;
-    const dataEnd = dataStart + info.compressedSize;
-    if (dataEnd > buf.length) {
+    if (dataStart > buf.length || info.compressedSize > buf.length - dataStart) {
       throw new BadZipError(`ZIP 条目数据截断：${info.filename}`);
     }
+    const dataEnd = dataStart + info.compressedSize;
     const compressed = buf.subarray(dataStart, dataEnd);
     let data: Buffer;
     if (info.method === METHOD_STORED) {

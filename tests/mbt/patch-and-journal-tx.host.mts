@@ -3,7 +3,8 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { join } from 'node:path';
 import { serveTests } from '@anomaly/tear/host';
 import { assert, choice, expect, host, test } from '@anomaly/tear/mbt';
-import { HostJournal } from '../../plugin/host-journal.mts';
+import { HostJournal, writeJsonAtomic } from '../../plugin/host-journal.mts';
+import { withFallbackLock } from '../../plugin/runtime-log.mts';
 import * as patchUpdate from '../../skills/autoskill/app/autoskill/patch-update.mts';
 import { METHOD_DEFLATED, packZip } from '../../skills/autoskill/app/autoskill/zip.mts';
 
@@ -249,13 +250,10 @@ const SCOPE_KEY = 'host-session-mbt-001';
 
 type JournalFieldKey = 'phase' | 'active_case_id' | 'design_hash' | 'next_pending_feature';
 
-interface JournalAction {
-  readonly op: 'concurrent_orthogonal_writes';
-  readonly leftKey: JournalFieldKey;
-  readonly leftVal: string;
-  readonly rightKey: JournalFieldKey;
-  readonly rightVal: string;
-}
+type JournalAction =
+  | { readonly op: 'concurrent_orthogonal_writes'; readonly leftKey: JournalFieldKey; readonly leftVal: string; readonly rightKey: JournalFieldKey; readonly rightVal: string }
+  | { readonly op: 'sticky_coverage_and_frozen_ids'; readonly coverageMode: 'full_coverage' | 'targeted'; readonly frozenIds: readonly string[] }
+  | { readonly op: 'concurrent_compaction_checkpoint'; readonly phase: string; readonly activeCase: string };
 
 interface JournalReply {
   readonly ok: boolean;
@@ -266,19 +264,60 @@ type JournalSnapshot = Record<string, unknown> | null;
 
 interface JournalModelState {
   expected: Record<string, string>;
+  expectedCoverageMode: string | null;
+  expectedFrozenIds: string[];
+  expectedCompaction: Record<string, string>;
 }
 
 class JournalTrialApp {
   readonly root: string;
   readonly journal: HostJournal;
+  readonly checkpointFile: string;
 
   constructor(root: string) {
     this.root = root;
     this.journal = new HostJournal(root);
+    this.checkpointFile = join(root, 'compaction-checkpoint.json');
+  }
+
+  private async saveCheckpointSerial(patch: Record<string, unknown>): Promise<void> {
+    await this.journal.serial(SCOPE_KEY, '__compaction__', async () => {
+      const existingRaw = existsSync(this.checkpointFile)
+        ? (JSON.parse(readFileSync(this.checkpointFile, 'utf8')) as Record<string, unknown>)
+        : {};
+      const merged: Record<string, unknown> = { ...existingRaw, ...patch };
+      if (existingRaw.coverage_mode === 'full_coverage' && patch.coverage_mode === 'targeted') {
+        merged.coverage_mode = 'full_coverage';
+      }
+      await writeJsonAtomic(this.checkpointFile, merged);
+    });
   }
 
   async act(action: JournalAction): Promise<JournalReply> {
     try {
+      if (action.op === 'sticky_coverage_and_frozen_ids') {
+        await Promise.all([
+          this.journal.saveLifecycle(SCOPE_KEY, {
+            project_id: 'proj-mbt',
+            agent_id: 'main',
+            coverage_mode: action.coverageMode,
+            frozen_case_ids: [...action.frozenIds],
+          }),
+          this.journal.saveLifecycle(SCOPE_KEY, {
+            project_id: 'proj-mbt',
+            agent_id: 'main',
+            coverage_mode: 'targeted',
+          }),
+        ]);
+        return { ok: true };
+      }
+      if (action.op === 'concurrent_compaction_checkpoint') {
+        await Promise.all([
+          this.saveCheckpointSerial({ phase: action.phase, coverage_mode: 'full_coverage' }),
+          this.saveCheckpointSerial({ active_case_id: action.activeCase, coverage_mode: 'targeted' }),
+        ]);
+        return { ok: true };
+      }
       const leftPatch: Record<string, string> = {
         project_id: 'proj-mbt',
         agent_id: 'main',
@@ -301,7 +340,12 @@ class JournalTrialApp {
 
   async observe(): Promise<JournalSnapshot> {
     const raw = await this.journal.getLifecycle(SCOPE_KEY);
-    return raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
+    const out: Record<string, unknown> =
+      raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...(raw as Record<string, unknown>) } : {};
+    if (existsSync(this.checkpointFile)) {
+      out.__checkpoint = JSON.parse(readFileSync(this.checkpointFile, 'utf8')) as unknown;
+    }
+    return Object.keys(out).length ? out : null;
   }
 
   close(): void {
@@ -324,6 +368,9 @@ const journalLifecycleModel = test<JournalAction, JournalModelState, { readonly 
 
   state: () => ({
     expected: {},
+    expectedCoverageMode: null,
+    expectedFrozenIds: [],
+    expectedCompaction: {},
   }),
 
   choices() {
@@ -343,19 +390,27 @@ const journalLifecycleModel = test<JournalAction, JournalModelState, { readonly 
         rightVal: 'feat-login',
       }, 4),
       choice<JournalAction>({
+        op: 'sticky_coverage_and_frozen_ids',
+        coverageMode: 'full_coverage',
+        frozenIds: ['TC-001', 'TC-002'],
+      }, 4),
+      choice<JournalAction>({
+        op: 'sticky_coverage_and_frozen_ids',
+        coverageMode: 'targeted',
+        frozenIds: ['TC-002', 'TC-003'],
+      }, 3),
+      choice<JournalAction>({
+        op: 'concurrent_compaction_checkpoint',
+        phase: 'EXECUTING',
+        activeCase: 'TC-009',
+      }, 3),
+      choice<JournalAction>({
         op: 'concurrent_orthogonal_writes',
         leftKey: 'phase',
         leftVal: 'replay',
         rightKey: 'design_hash',
         rightVal: 'hash-xyz',
-      }, 3),
-      choice<JournalAction>({
-        op: 'concurrent_orthogonal_writes',
-        leftKey: 'active_case_id',
-        leftVal: 'case-02',
-        rightKey: 'next_pending_feature',
-        rightVal: 'feat-checkout',
-      }, 3),
+      }, 2),
     ];
   },
 
@@ -366,17 +421,212 @@ const journalLifecycleModel = test<JournalAction, JournalModelState, { readonly 
   reply(w, sent, rawReply) {
     const reply = rawReply as JournalReply;
     if (!reply.ok) return;
-    w.state.expected[sent.action.leftKey] = sent.action.leftVal;
-    w.state.expected[sent.action.rightKey] = sent.action.rightVal;
+    const act = sent.action;
+    if (act.op === 'sticky_coverage_and_frozen_ids') {
+      if (w.state.expectedCoverageMode !== 'full_coverage') {
+        w.state.expectedCoverageMode = act.coverageMode;
+      }
+      const merged = new Set([...w.state.expectedFrozenIds, ...act.frozenIds]);
+      w.state.expectedFrozenIds = [...merged];
+      return;
+    }
+    if (act.op === 'concurrent_compaction_checkpoint') {
+      w.state.expectedCompaction = {
+        phase: act.phase,
+        active_case_id: act.activeCase,
+        coverage_mode: 'full_coverage',
+      };
+      return;
+    }
+    w.state.expected[act.leftKey] = act.leftVal;
+    w.state.expected[act.rightKey] = act.rightVal;
   },
 
   check(w) {
     const snap = w.snapshots.journal;
     const expectedEntries = Object.entries(w.state.expected);
-    if (expectedEntries.length === 0) return;
+    const hasExtra = w.state.expectedCoverageMode !== null || Object.keys(w.state.expectedCompaction).length > 0;
+    if (expectedEntries.length === 0 && !hasExtra) return;
     assert(snap !== null, 'journal-lifecycle-present', 'expected lifecycle snapshot to be non-null after writes');
     for (const [key, expectedValue] of expectedEntries) {
       expect(snap[key], `orthogonal-field-preserved:${key}`).toEqual(expectedValue);
+    }
+    if (w.state.expectedCoverageMode !== null) {
+      expect(snap.coverage_mode, 'coverage-mode-monotonic-sticky').toEqual(w.state.expectedCoverageMode);
+    }
+    if (w.state.expectedFrozenIds.length > 0) {
+      const actualIds = Array.isArray(snap.frozen_case_ids) ? (snap.frozen_case_ids as string[]) : [];
+      for (const id of w.state.expectedFrozenIds) {
+        assert(actualIds.includes(id), 'frozen-case-ids-union', `missing frozen_case_id ${id} in ${JSON.stringify(actualIds)}`);
+      }
+    }
+    const cpEntries = Object.entries(w.state.expectedCompaction);
+    if (cpEntries.length > 0) {
+      const cp = snap.__checkpoint as Record<string, unknown> | undefined;
+      assert(cp !== undefined, 'compaction-checkpoint-present', 'expected serialized compaction checkpoint');
+      for (const [key, expectedValue] of cpEntries) {
+        expect(cp[key], `compaction-checkpoint-field:${key}`).toEqual(expectedValue);
+      }
+    }
+  },
+});
+
+// ---- Model 3: withFallbackLock stale lock eviction & zero-byte/live lock protection ----
+
+interface LockAction {
+  readonly op: 'seed_stale' | 'seed_live' | 'seed_zero_byte' | 'acquire_and_run' | 'cleanup';
+}
+
+interface LockReply {
+  readonly ok: boolean;
+  readonly ran: boolean;
+  readonly error?: string;
+}
+
+interface LockSnapshot {
+  readonly lockExists: boolean;
+  readonly counter: number;
+  readonly rawContent: string;
+}
+
+interface LockModelState {
+  lockKind: 'none' | 'stale' | 'live' | 'zero_byte';
+  counter: number;
+  lastAction: LockAction['op'] | null;
+  lastReply: LockReply | null;
+}
+
+class FallbackLockTrialApp {
+  readonly root: string;
+  readonly lockFile: string;
+  counter = 0;
+
+  constructor(root: string) {
+    this.root = root;
+    this.lockFile = join(root, '.write.lock');
+    mkdirSync(root, { recursive: true });
+  }
+
+  act(action: LockAction): LockReply {
+    if (action.op === 'seed_stale') {
+      writeFileSync(
+        this.lockFile,
+        JSON.stringify({ pid: 99999, token: 'stale-token-001', ts: Date.now() - 60_000 }),
+        'utf8',
+      );
+      return { ok: true, ran: false };
+    }
+    if (action.op === 'seed_live') {
+      writeFileSync(
+        this.lockFile,
+        JSON.stringify({ pid: process.pid, token: 'live-token-001', ts: Date.now() }),
+        'utf8',
+      );
+      return { ok: true, ran: false };
+    }
+    if (action.op === 'seed_zero_byte') {
+      writeFileSync(this.lockFile, '', 'utf8');
+      return { ok: true, ran: false };
+    }
+    if (action.op === 'cleanup') {
+      rmSync(this.lockFile, { force: true });
+      return { ok: true, ran: false };
+    }
+    try {
+      withFallbackLock(
+        this.lockFile,
+        () => {
+          this.counter += 1;
+        },
+        80,
+      );
+      return { ok: true, ran: true };
+    } catch (error) {
+      return { ok: false, ran: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  observe(): LockSnapshot {
+    const lockExists = existsSync(this.lockFile);
+    return {
+      lockExists,
+      counter: this.counter,
+      rawContent: lockExists ? readFileSync(this.lockFile, 'utf8') : '',
+    };
+  }
+
+  close(): void {
+    rmSync(this.root, { recursive: true, force: true });
+  }
+}
+
+const fallbackLockHost = host<FallbackLockTrialApp, LockAction, LockReply, LockSnapshot>({
+  open: (ctx) => new FallbackLockTrialApp(join(ctx.dataDir, `lock-mbt-${randomUUID().slice(0, 8)}`)),
+  act: (app, action) => app.act(action),
+  observe: (app) => app.observe(),
+  close: (app) => app.close(),
+});
+
+const fallbackLockModel = test<LockAction, LockModelState, { readonly lock: typeof fallbackLockHost }>({
+  id: 'fallback-lock-stale-protection',
+  description: 'withFallbackLock evicts stale JSON owner locks, preserves live locks and 0-byte native lockfiles, and cleans up after acquisition',
+  maxSteps: 6,
+  hosts: { lock: fallbackLockHost },
+
+  state: () => ({
+    lockKind: 'none',
+    counter: 0,
+    lastAction: null,
+    lastReply: null,
+  }),
+
+  choices(w) {
+    if (w.state.lockKind === 'none') {
+      return [
+        choice<LockAction>({ op: 'seed_stale' }, 4),
+        choice<LockAction>({ op: 'seed_live' }, 3),
+        choice<LockAction>({ op: 'seed_zero_byte' }, 3),
+        choice<LockAction>({ op: 'acquire_and_run' }, 2),
+      ];
+    }
+    return [
+      choice<LockAction>({ op: 'acquire_and_run' }, 5),
+      choice<LockAction>({ op: 'cleanup' }, 2),
+    ];
+  },
+
+  act(w, action) {
+    w.hosts.lock.send(action);
+  },
+
+  reply(w, sent, rawReply) {
+    const reply = rawReply as LockReply;
+    const act = sent.action.op;
+    w.state.lastAction = act;
+    w.state.lastReply = reply;
+    if (act === 'seed_stale') w.state.lockKind = 'stale';
+    else if (act === 'seed_live') w.state.lockKind = 'live';
+    else if (act === 'seed_zero_byte') w.state.lockKind = 'zero_byte';
+    else if (act === 'cleanup') w.state.lockKind = 'none';
+    else if (act === 'acquire_and_run' && reply.ok && reply.ran) {
+      w.state.lockKind = 'none';
+      w.state.counter += 1;
+    }
+  },
+
+  check(w) {
+    const snap = w.snapshots.lock;
+    expect(snap.counter, 'fallback-lock-counter').toEqual(w.state.counter);
+    if (w.state.lastAction === 'acquire_and_run' && w.state.lastReply) {
+      if (w.state.lastReply.ok) {
+        assert(!snap.lockExists, 'lock-released-after-run', 'expected lockfile to be cleaned up after holder finishes');
+      } else {
+        assert(
+          snap.lockExists,
+          'live-or-native-lock-preserved',
+          `expected ${w.state.lockKind} lockfile to remain intact on contention timeout`,
+        );
+      }
     }
   },
 });
@@ -386,6 +636,8 @@ const models = selectedModel === 'patch-tx'
   ? [patchTxModel]
   : selectedModel === 'journal-lifecycle'
     ? [journalLifecycleModel]
-    : [patchTxModel, journalLifecycleModel];
+    : selectedModel === 'fallback-lock'
+      ? [fallbackLockModel]
+      : [patchTxModel, journalLifecycleModel, fallbackLockModel];
 
 await serveTests(models);

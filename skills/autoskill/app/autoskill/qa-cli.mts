@@ -351,8 +351,8 @@ export async function finish(opts: FinishOptions = {}) {
   );
   const runIds = Array.isArray(summary.run_ids) ? summary.run_ids : [];
   if (wait && runIds.length) {
-    const cli = await import('./cli.mts');
-    await cli.settleRuns(summary, typeof wait === 'number' ? wait : 180, {
+    const runSettlement = await import('./run-settlement.mts');
+    await runSettlement.settleRuns(summary, typeof wait === 'number' ? wait : 180, {
       assignAll: true,
       ensureReport: true,
     });

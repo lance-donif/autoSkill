@@ -49,7 +49,7 @@ function hasBoundaryConstraint(rawCtrl: unknown): boolean {
     return toFiniteNumber(ctrl.min) !== null || toFiniteNumber(ctrl.max) !== null;
   }
   if (kind === 'textbox') {
-    return toFiniteNumber(ctrl.minlength) !== null || toFiniteNumber(ctrl.maxlength) !== null;
+    return toFiniteNumber(ctrl.minlength) !== null || toFiniteNumber(ctrl.maxlength) !== null || Boolean(ctrl.pattern);
   }
   if (kind === 'date') {
     return Boolean(ctrl.minDate || ctrl.maxDate || ctrl.min || ctrl.max || ctrl.isDateRange);

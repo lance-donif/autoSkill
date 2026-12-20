@@ -3,8 +3,9 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe } from 'node:test';
-import { deflateSync } from 'node:zlib';
+import { crc32, deflateSync } from 'node:zlib';
 import { decodeAndFlattenToRgb } from '../../skills/autoskill/app/autoskill/captcha.mts';
+import { stableJson } from '../../skills/autoskill/app/autoskill/files.mts';
 interface ShopCaptchaModule {
   CAPTCHA_CHARSET: string;
   renderCaptchaPng: (code: string) => Buffer;
@@ -17,6 +18,7 @@ import * as dataRefs from '../../skills/autoskill/app/autoskill/data-refs.mts';
 import * as paging from '../../skills/autoskill/app/autoskill/paging.mts';
 import {
   columnIndexFromString,
+  decodeXmlEntities,
   getColumnLetter,
   ILLEGAL_CHARACTERS_RE,
   loadWorkbook,
@@ -29,6 +31,7 @@ import {
   normalizeZipPath,
   packZip,
   readZipEntries,
+  ZipReader,
 } from '../../skills/autoskill/app/autoskill/zip.mts';
 
 const safeSegment = gen.string({ charset: 'alphanumeric', minLength: 1, maxLength: 8 });
@@ -190,11 +193,13 @@ describe('Layer 2 PBT — ZIP, XLSX, cursor paging, and portable path-ref invari
     }).withOptions({ maxRuns: 50 }),
   );
 
-  function encodeTestPngChunk(type: string, data: Buffer): Buffer {
-    const typeBuf = Buffer.from(type, 'ascii');
+  function encodeTestPngChunk(type: string | Buffer, data: Buffer, rawCrc?: number): Buffer {
+    const typeBuf = Buffer.isBuffer(type) ? type : Buffer.from(type, 'ascii');
     const lenBuf = Buffer.alloc(4);
     lenBuf.writeUInt32BE(data.length, 0);
-    const crcBuf = Buffer.alloc(4); // decoder checks chunk structure/length
+    const crcBuf = Buffer.alloc(4);
+    const crcVal = rawCrc !== undefined ? (rawCrc >>> 0) : (crc32(Buffer.concat([typeBuf, data])) >>> 0);
+    crcBuf.writeUInt32BE(crcVal, 0);
     return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
   }
 
@@ -431,5 +436,267 @@ describe('Layer 2 PBT — ZIP, XLSX, cursor paging, and portable path-ref invari
         );
       },
     ).withOptions({ maxRuns: 50 }),
+  );
+
+  propTest(
+    'PNG decoder rejects non-ASCII chunk types, bad CRC-32, PLTE/tRNS ordering or bounds violations, and missing/truncated IEND',
+    property(
+      gen.constantFrom<
+        | 'non_ascii_type'
+        | 'bad_crc'
+        | 'plte_after_idat'
+        | 'plte_bad_len'
+        | 'plte_on_gray'
+        | 'trns_after_idat'
+        | 'trns_before_plte'
+        | 'trns_on_rgba'
+        | 'missing_iend'
+        | 'truncated_iend'
+      >(
+        'non_ascii_type',
+        'bad_crc',
+        'plte_after_idat',
+        'plte_bad_len',
+        'plte_on_gray',
+        'trns_after_idat',
+        'trns_before_plte',
+        'trns_on_rgba',
+        'missing_iend',
+        'truncated_iend',
+      ),
+      gen.int({ min: 1, max: 0xfe }),
+      (kind, xorByte) => {
+        const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+        const makeIhdr = (colorType: number): Buffer => {
+          const ihdr = Buffer.alloc(13);
+          ihdr.writeUInt32BE(1, 0);
+          ihdr.writeUInt32BE(1, 4);
+          ihdr[8] = 8;
+          ihdr[9] = colorType;
+          return ihdr;
+        };
+        const rawRgba = deflateSync(Buffer.from([0, 10, 20, 30, 255]));
+        const rawGray = deflateSync(Buffer.from([0, 10]));
+        const rawIdx = deflateSync(Buffer.from([0, 0]));
+        let png: Buffer;
+        if (kind === 'non_ascii_type') {
+          png = Buffer.concat([
+            sig,
+            encodeTestPngChunk(Buffer.from([0x49 | 0x80, 0x48, 0x44, 0x52]), makeIhdr(6)),
+            encodeTestPngChunk('IDAT', rawRgba),
+            encodeTestPngChunk('IEND', Buffer.alloc(0)),
+          ]);
+        } else if (kind === 'bad_crc') {
+          const ihdr = makeIhdr(6);
+          const goodCrc = crc32(Buffer.concat([Buffer.from('IHDR', 'ascii'), ihdr])) >>> 0;
+          png = Buffer.concat([
+            sig,
+            encodeTestPngChunk('IHDR', ihdr, goodCrc ^ xorByte),
+            encodeTestPngChunk('IDAT', rawRgba),
+            encodeTestPngChunk('IEND', Buffer.alloc(0)),
+          ]);
+        } else if (kind === 'plte_after_idat') {
+          png = Buffer.concat([
+            sig,
+            encodeTestPngChunk('IHDR', makeIhdr(3)),
+            encodeTestPngChunk('IDAT', rawIdx),
+            encodeTestPngChunk('PLTE', Buffer.from([1, 2, 3])),
+            encodeTestPngChunk('IEND', Buffer.alloc(0)),
+          ]);
+        } else if (kind === 'plte_bad_len') {
+          png = Buffer.concat([
+            sig,
+            encodeTestPngChunk('IHDR', makeIhdr(3)),
+            encodeTestPngChunk('PLTE', Buffer.from([1, 2, 3, 4])),
+            encodeTestPngChunk('IDAT', rawIdx),
+            encodeTestPngChunk('IEND', Buffer.alloc(0)),
+          ]);
+        } else if (kind === 'plte_on_gray') {
+          png = Buffer.concat([
+            sig,
+            encodeTestPngChunk('IHDR', makeIhdr(0)),
+            encodeTestPngChunk('PLTE', Buffer.from([1, 2, 3])),
+            encodeTestPngChunk('IDAT', rawGray),
+            encodeTestPngChunk('IEND', Buffer.alloc(0)),
+          ]);
+        } else if (kind === 'trns_after_idat') {
+          png = Buffer.concat([
+            sig,
+            encodeTestPngChunk('IHDR', makeIhdr(3)),
+            encodeTestPngChunk('PLTE', Buffer.from([1, 2, 3])),
+            encodeTestPngChunk('IDAT', rawIdx),
+            encodeTestPngChunk('tRNS', Buffer.from([128])),
+            encodeTestPngChunk('IEND', Buffer.alloc(0)),
+          ]);
+        } else if (kind === 'trns_before_plte') {
+          png = Buffer.concat([
+            sig,
+            encodeTestPngChunk('IHDR', makeIhdr(3)),
+            encodeTestPngChunk('tRNS', Buffer.from([128])),
+            encodeTestPngChunk('PLTE', Buffer.from([1, 2, 3])),
+            encodeTestPngChunk('IDAT', rawIdx),
+            encodeTestPngChunk('IEND', Buffer.alloc(0)),
+          ]);
+        } else if (kind === 'trns_on_rgba') {
+          png = Buffer.concat([
+            sig,
+            encodeTestPngChunk('IHDR', makeIhdr(6)),
+            encodeTestPngChunk('tRNS', Buffer.from([128])),
+            encodeTestPngChunk('IDAT', rawRgba),
+            encodeTestPngChunk('IEND', Buffer.alloc(0)),
+          ]);
+        } else if (kind === 'missing_iend') {
+          png = Buffer.concat([
+            sig,
+            encodeTestPngChunk('IHDR', makeIhdr(6)),
+            encodeTestPngChunk('IDAT', rawRgba),
+          ]);
+        } else {
+          png = Buffer.concat([
+            sig,
+            encodeTestPngChunk('IHDR', makeIhdr(6)),
+            encodeTestPngChunk('IDAT', rawRgba),
+            encodeTestPngChunk('IEND', Buffer.from([0x01])),
+          ]);
+        }
+        assert.throws(
+          () => decodeAndFlattenToRgb(png),
+          (err: unknown) => err instanceof Error && !(err instanceof RangeError),
+          `expected PNG decoder rejection for ${kind}`,
+        );
+      },
+    ).withOptions({ maxRuns: 60 }),
+  );
+
+  propTest(
+    'JPEG decoder rejects SOF headers with oversized width, height, or pixel count',
+    property(
+      gen.constantFrom(0xc0, 0xc2),
+      gen.int({ min: 4097, max: 10000 }),
+      gen.int({ min: 1, max: 16 }),
+      gen.bool(),
+      (sofMarker, oversizedDim, smallDim, swapAxes) => {
+        const height = swapAxes ? smallDim : oversizedDim;
+        const width = swapAxes ? oversizedDim : smallDim;
+        const jpegBuf = Buffer.from([
+          0xff, 0xd8,
+          0xff, sofMarker,
+          0x00, 0x0b,
+          0x08,
+          (height >> 8) & 0xff, height & 0xff,
+          (width >> 8) & 0xff, width & 0xff,
+          0x01, 0x01, 0x11, 0x00,
+          0xff, 0xd9,
+        ]);
+        assert.throws(
+          () => decodeAndFlattenToRgb(jpegBuf),
+          (err: unknown) => err instanceof Error && !(err instanceof RangeError),
+          `expected JPEG SOF rejection for ${width}x${height} marker=0x${sofMarker.toString(16)}`,
+        );
+      },
+    ).withOptions({ maxRuns: 20 }),
+  );
+
+  propTest(
+    'ZIP rejects trailing backslash file payloads, "." path, and mismatched STORED compressedSize',
+    property(
+      safeSegment,
+      gen.bytes({ minLength: 1, maxLength: 32 }),
+      (seg, payload) => {
+        assert.throws(
+          () => packZip([{ name: `${seg}\\`, data: payload }]),
+          BadZipError,
+        );
+        assert.throws(() => normalizeZipPath('.'), BadZipError);
+        assert.throws(() => normalizeZipPath('./'), BadZipError);
+
+        const storedZip = Buffer.from(packZip([{ name: `${seg}.txt`, data: payload, method: METHOD_STORED }], { deterministic: true }));
+        // Corrupt the Central Directory compressedSize (offset 20 from CD header) so it disagrees with fileSize.
+        const cdIdx = storedZip.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+        assert.ok(cdIdx >= 0, 'expected central directory header');
+        storedZip.writeUInt32LE(payload.length + 1, cdIdx + 20);
+        const reader = new ZipReader(storedZip);
+        assert.throws(
+          () => reader.readEntry(`${seg}.txt`),
+          BadZipError,
+        );
+      },
+    ).withOptions({ maxRuns: 30 }),
+  );
+
+  propTest(
+    'XLSX round-trips literal _xHHHH_ sequences, preserves "=..." literalString, and handles invalid XML code points',
+    property(
+      safeSegment,
+      gen.constantFrom('0041', '000A', '005F', 'ABCD'),
+      gen.int({ min: 1, max: 999 }),
+      (prefix, hex4, num) => {
+        const escapedLiteral = `${prefix}_x${hex4}_tail`;
+        const formulaLikeLiteral = `=SUM(A${num}:B${num})`;
+        const wb = new Workbook();
+        const ws = wb.active;
+        assert.ok(ws);
+        ws.title = '转义往返';
+        ws.cell(1, 1, escapedLiteral);
+        const litCell = ws.cell(2, 1, formulaLikeLiteral);
+        litCell.data_type = 's';
+        litCell.literalString = true;
+
+        const dir = mkdtempSync(join(tmpdir(), 'autoskill-xlsx-esc-'));
+        try {
+          const p1 = join(dir, 'pass1.xlsx');
+          const p2 = join(dir, 'pass2.xlsx');
+          wb.save(p1, { deterministic: true });
+          const l1 = loadWorkbook(p1);
+          const s1 = l1.getSheet('转义往返');
+          assert.equal(s1.cell(1, 1).value, escapedLiteral);
+          assert.equal(s1.cell(2, 1).value, formulaLikeLiteral);
+          assert.equal(s1.cell(2, 1).literalString, true);
+          l1.save(p2, { deterministic: true });
+          const l2 = loadWorkbook(p2);
+          const s2 = l2.getSheet('转义往返');
+          assert.equal(s2.cell(1, 1).value, escapedLiteral);
+          assert.equal(s2.cell(2, 1).value, formulaLikeLiteral);
+          assert.equal(s2.cell(2, 1).literalString, true);
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+
+        const decoded = decodeXmlEntities('ok&#x110000;&#xD800;&#xDFFF;&#99999999;end');
+        assert.equal(decoded, 'okend');
+      },
+    ).withOptions({ maxRuns: 25 }),
+  );
+
+  propTest(
+    'stableJson distinguishes Date, Set, Map, RegExp, and Uint8Array without collapsing to {}',
+    property(
+      gen.int({ min: 0, max: 1_800_000_000_000 }),
+      safeSegment,
+      (ts, token) => {
+        const d = new Date(ts);
+        const s = new Set([token]);
+        const m = new Map([[token, ts]]);
+        const r = new RegExp(token, 'i');
+        const u = new Uint8Array([ts & 0xff, (ts >> 8) & 0xff]);
+        const serialized = [d, s, m, r, u].map((v) => stableJson(v));
+        for (const text of serialized) {
+          assert.notEqual(text, '{}');
+        }
+        assert.equal(new Set(serialized).size, serialized.length);
+        assert.notEqual(stableJson(new Set([token])), stableJson(new Set([`${token}!`])));
+        assert.notEqual(stableJson(new Map([[token, ts]])), stableJson(new Map([[token, ts + 1]])));
+      },
+    ).withOptions({ maxRuns: 40 }),
+  );
+
+  propTest(
+    'paging.position rejects explicit empty string cursor with PageError',
+    property(safeSegment, (scope) => {
+      const rev = paging.revision([scope]);
+      assert.equal(paging.position(null, rev, { scope }), 0);
+      assert.equal(paging.position(undefined, rev, { scope }), 0);
+      assert.throws(() => paging.position('', rev, { scope }), paging.PageError);
+    }).withOptions({ maxRuns: 20 }),
   );
 });

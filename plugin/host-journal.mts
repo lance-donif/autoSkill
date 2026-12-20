@@ -6,6 +6,8 @@ import { truncateText } from './context-budget.mts';
 
 export const LIFECYCLE_FIELDS = Object.freeze([
   'phase',
+  'coverage_mode',
+  'frozen_case_ids',
   'design_version',
   'design_hash',
   'active_case_id',
@@ -156,6 +158,20 @@ export function extractLifecycleState(source: unknown): LifecycleRecord | null {
   assignTextField(result, 'agent_id', agentId, 120);
   assignTextField(result, 'phase', firstDefined(sources, ['phase', 'current_phase', 'lifecycle_phase']), 60);
 
+  let coverageMode: 'targeted' | 'full_coverage' | null = null;
+  const frozenIds = new Set<string>();
+  for (const src of sources) {
+    if (src.coverage_mode === 'full_coverage') coverageMode = 'full_coverage';
+    else if (src.coverage_mode === 'targeted' && coverageMode === null) coverageMode = 'targeted';
+    if (Array.isArray(src.frozen_case_ids)) {
+      for (const item of src.frozen_case_ids) {
+        if (typeof item === 'string' && item.trim()) frozenIds.add(truncateText(item.trim(), 120));
+      }
+    }
+  }
+  if (coverageMode) result.coverage_mode = coverageMode;
+  if (frozenIds.size) result.frozen_case_ids = [...frozenIds];
+
   const designVersion = firstDefined(sources, ['design_version']) ?? dataDesign?.version;
   if (typeof designVersion === 'number' || (typeof designVersion === 'string' && designVersion.trim())) {
     result.design_version = designVersion;
@@ -187,6 +203,24 @@ export function mergeLifecycleState(saved: unknown, incoming: unknown): Lifecycl
   if (patch.project_id) merged.project_id = patch.project_id;
   if (patch.agent_id) merged.agent_id = patch.agent_id;
   for (const field of LIFECYCLE_FIELDS) {
+    if (field === 'coverage_mode') {
+      if (base.coverage_mode === 'full_coverage' || patch.coverage_mode === 'full_coverage') {
+        merged.coverage_mode = 'full_coverage';
+      } else if (patch.coverage_mode === 'targeted') {
+        merged.coverage_mode = 'targeted';
+      }
+      continue;
+    }
+    if (field === 'frozen_case_ids') {
+      const prevIds = Array.isArray(base.frozen_case_ids)
+        ? base.frozen_case_ids.filter((item): item is string => typeof item === 'string' && Boolean(item.trim()))
+        : [];
+      const nextIds = Array.isArray(patch.frozen_case_ids)
+        ? patch.frozen_case_ids.filter((item): item is string => typeof item === 'string' && Boolean(item.trim()))
+        : [];
+      if (prevIds.length || nextIds.length) merged.frozen_case_ids = [...new Set([...prevIds, ...nextIds])];
+      continue;
+    }
     if (patch[field] !== undefined && patch[field] !== null) merged[field] = patch[field];
   }
   return merged;

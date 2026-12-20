@@ -1,6 +1,6 @@
 // Runner evidence computation and SQLite result recording.
 
-import * as candidatePublication from './candidate-publication.mts';
+import * as candidatePublication from './candidate-publication-core.mts';
 import * as database from './database.mts';
 import * as executionInputs from './execution-inputs.mts';
 import { emptyAccountSummary, nextWorkerStartedAt } from './runner-lifecycle.mts';

@@ -277,6 +277,10 @@ export function escapeXml(value: unknown): string {
     .replaceAll('\r', '&#13;');
 }
 
+function isValidUnicodeCodePoint(cp: number): boolean {
+  return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff);
+}
+
 export function decodeXmlEntities(text: unknown): string {
   return String(text).replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos);/g, (_m, entity: string) => {
     if (entity === 'amp') return '&';
@@ -286,11 +290,11 @@ export function decodeXmlEntities(text: unknown): string {
     if (entity === 'apos') return "'";
     if (entity.startsWith('#x') || entity.startsWith('#X')) {
       const cp = Number.parseInt(entity.slice(2), 16);
-      return Number.isFinite(cp) ? String.fromCodePoint(cp) : '';
+      return isValidUnicodeCodePoint(cp) ? String.fromCodePoint(cp) : '';
     }
     if (entity.startsWith('#')) {
       const cp = Number.parseInt(entity.slice(1), 10);
-      return Number.isFinite(cp) ? String.fromCodePoint(cp) : '';
+      return isValidUnicodeCodePoint(cp) ? String.fromCodePoint(cp) : '';
     }
     return '';
   });
@@ -1365,9 +1369,11 @@ function serializeSheet(
           : '';
         cellsXml.push(`<c r="${cell.coordinate}" s="${styleId}"><f>${formula}</f>${cached}</c>`);
       } else {
-        const text = ILLEGAL_CHARACTERS_RE.test(String(val))
-          ? String(val).replace(ILLEGAL_CHARACTERS_GLOBAL_RE, '')
-          : String(val);
+        const raw = String(val);
+        const stripped = ILLEGAL_CHARACTERS_RE.test(raw)
+          ? raw.replace(ILLEGAL_CHARACTERS_GLOBAL_RE, '')
+          : raw;
+        const text = stripped.replace(/_x([0-9a-fA-F]{4})_/g, '_x005F_x$1_');
         cellsXml.push(`<c r="${cell.coordinate}" s="${styleId}" t="inlineStr"><is><t xml:space="preserve">${escapeXml(text)}</t></is></c>`);
       }
     }
@@ -1890,15 +1896,21 @@ export function loadWorkbook(bufferOrPath: WorkbookSource): Workbook {
         } else if (t === 'inlineStr' && isNode) {
           const runs = children(isNode, 'r');
           const txt = runs.length ? runs.map((r) => nodeText(child(r, 't'))).join('') : nodeText(child(isNode, 't'));
-          cell.value = unescapeOpenpyxlString(txt);
+          const decoded = unescapeOpenpyxlString(txt);
+          cell.value = decoded;
           cell.data_type = 's';
+          if (decoded.startsWith('=')) cell.literalString = true;
         } else if (t === 's' && vNode) {
           const idxVal = Number.parseInt(nodeText(vNode), 10);
-          cell.value = unescapeOpenpyxlString(sharedStrings[idxVal] ?? '');
+          const decoded = unescapeOpenpyxlString(sharedStrings[idxVal] ?? '');
+          cell.value = decoded;
           cell.data_type = 's';
+          if (decoded.startsWith('=')) cell.literalString = true;
         } else if (t === 'str' && vNode) {
-          cell.value = unescapeOpenpyxlString(nodeText(vNode));
+          const decoded = unescapeOpenpyxlString(nodeText(vNode));
+          cell.value = decoded;
           cell.data_type = 's';
+          if (decoded.startsWith('=')) cell.literalString = true;
         } else if (t === 'b' && vNode) {
           cell.value = nodeText(vNode).trim() === '1';
           cell.data_type = 'b';

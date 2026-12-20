@@ -1,8 +1,17 @@
 // Target page scope inference, vertical sub-route fencing, and scoped regression case selection for thousand-page apps.
+import { detectCoverageMode, normalizeCoverageMode } from './testing/workflow-gate.mts';
 
 export const SCOPE_MODE = 'single_page_deep_dive';
+export const FULL_COVERAGE_SCOPE_MODE = 'full_coverage';
 
 export const SCOPE_FENCE_RULE = '仅深挖本次新增/修改的目标功能页面及其纵向子流程（弹窗/配置页/详情页/发布流转），复用项目共享登录态，严禁横向点击全局导航栏漫游其他无关功能页面';
+export const FULL_COVERAGE_FENCE_RULE = '全量覆盖模式：须按 entry_ledger 逐批巡航所有未扫同源路由与导航入口，并只读展开弹窗/抽屉/Tab 抓取深层控件；严禁仅测首页或单一模块后提前收工';
+
+export function resolveScopeFenceRule(coverageMode: unknown): string {
+  return String(coverageMode || '').trim() === FULL_COVERAGE_SCOPE_MODE
+    ? FULL_COVERAGE_FENCE_RULE
+    : SCOPE_FENCE_RULE;
+}
 
 const URL_IN_TEXT_RE = /https?:\/\/[^\s)`"'>，。；！？]+/i;
 const HASH_ROUTE_IN_TEXT_RE = /#\/[A-Za-z][A-Za-z0-9_./?-]*/;
@@ -427,7 +436,7 @@ function extractDomainKeywords(text: unknown): string[] {
 }
 
 export function inferTargetScope(
-  { prompt = '', targetUrl = '' }: { prompt?: unknown; targetUrl?: unknown } = {},
+  { prompt = '', targetUrl = '', coverageMode }: { prompt?: unknown; targetUrl?: unknown; coverageMode?: unknown } = {},
 ): TargetScope {
   const fromUrl = parseScopeUrl(targetUrl);
   const promptRoute = extractRouteFromPrompt(prompt);
@@ -438,12 +447,15 @@ export function inferTargetScope(
   const routeInfo = parseScopeUrl(targetRoute);
   const promptHint = extractModuleHintFromPrompt(prompt);
   const moduleHint = promptHint || routeInfo.featureSegment || '';
+  const resolvedMode = coverageMode !== undefined && coverageMode !== null && String(coverageMode).trim() !== ''
+    ? normalizeCoverageMode(coverageMode)
+    : detectCoverageMode(String(prompt || ''));
 
   return {
-    mode: SCOPE_MODE,
+    mode: resolvedMode === FULL_COVERAGE_SCOPE_MODE ? FULL_COVERAGE_SCOPE_MODE : SCOPE_MODE,
     target_route: targetRoute,
     module_hint: moduleHint,
-    scope_fence_rule: SCOPE_FENCE_RULE,
+    scope_fence_rule: resolveScopeFenceRule(resolvedMode),
   };
 }
 

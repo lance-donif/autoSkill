@@ -2,7 +2,7 @@
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { inflateSync } from 'node:zlib';
+import { crc32, inflateSync } from 'node:zlib';
 import jpeg from 'jpeg-js';
 import * as ort from 'onnxruntime-web';
 import { recoverLightText } from './captcha-image.mts';
@@ -62,16 +62,210 @@ export async function loadModel(): Promise<CaptchaModel> {
   return loaded;
 }
 
-const MAX_PNG_DIM = 4096;
-const MAX_PNG_PIXELS = 4_194_304;
+export const MAX_PNG_DIM = 4096;
+export const MAX_PNG_PIXELS = 4_194_304;
+const MAX_JPEG_RES_MP = 4;
+const MAX_JPEG_MEM_MB = 64;
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 
-function hasPngSignature(buf: Buffer): boolean {
+interface PngIhdr {
+  width: number;
+  height: number;
+  bitDepth: number;
+  colorType: number;
+  compression: number;
+  filterMethod: number;
+  interlace: number;
+}
+
+interface PngChunkState {
+  seenIhdr: boolean;
+  seenIend: boolean;
+  ihdr: PngIhdr;
+  palette: Buffer | null;
+  trns: Buffer | null;
+  idatChunks: Buffer[];
+}
+
+export function hasPngSignature(buf: Buffer): boolean {
   if (buf.length < PNG_SIGNATURE.length) return false;
   for (let i = 0; i < PNG_SIGNATURE.length; i += 1) {
     if (buf[i] !== PNG_SIGNATURE[i]) return false;
   }
   return true;
+}
+
+function isAsciiAlphaByte(byte: number): boolean {
+  return (byte >= 0x41 && byte <= 0x5a) || (byte >= 0x61 && byte <= 0x7a);
+}
+
+function readChunkTypeStrict(buf: Buffer, offset: number): string {
+  const b0 = buf[offset] ?? 0;
+  const b1 = buf[offset + 1] ?? 0;
+  const b2 = buf[offset + 2] ?? 0;
+  const b3 = buf[offset + 3] ?? 0;
+  if (!isAsciiAlphaByte(b0) || !isAsciiAlphaByte(b1) || !isAsciiAlphaByte(b2) || !isAsciiAlphaByte(b3)) {
+    throw new Error('PNG 块类型包含非法非 ASCII 字母字节');
+  }
+  return String.fromCharCode(b0, b1, b2, b3);
+}
+
+function verifyChunkCrc(buf: Buffer, typeOffset: number, dataEnd: number): void {
+  const expected = crc32(buf.subarray(typeOffset, dataEnd)) >>> 0;
+  const actual = buf.readUInt32BE(dataEnd);
+  if (expected !== actual) {
+    throw new Error('PNG 块 CRC-32 校验失败');
+  }
+}
+
+function parseIhdrChunk(state: PngChunkState, chunk: Buffer): void {
+  if (state.seenIhdr || chunk.length !== 13) {
+    throw new Error('PNG 验证码 IHDR 块非法');
+  }
+  state.seenIhdr = true;
+  state.ihdr = {
+    width: chunk.readUInt32BE(0),
+    height: chunk.readUInt32BE(4),
+    bitDepth: chunk[8] ?? 0,
+    colorType: chunk[9] ?? 0,
+    compression: chunk[10] ?? 0,
+    filterMethod: chunk[11] ?? 0,
+    interlace: chunk[12] ?? 0,
+  };
+}
+
+function validatePlteChunk(state: PngChunkState, chunk: Buffer): void {
+  if (state.palette !== null) {
+    throw new Error('PNG 验证码存在重复 PLTE 块');
+  }
+  if (state.idatChunks.length > 0) {
+    throw new Error('PNG 验证码 PLTE 块必须位于 IDAT 之前');
+  }
+  const colorType = state.ihdr.colorType;
+  if (colorType === 0 || colorType === 4) {
+    throw new Error('PNG 灰度格式禁止携带 PLTE 块');
+  }
+  if (chunk.length < 3 || chunk.length > 768 || chunk.length % 3 !== 0) {
+    throw new Error('PNG 调色板长度非法');
+  }
+  state.palette = chunk;
+}
+
+function validateTrnsChunk(state: PngChunkState, chunk: Buffer): void {
+  if (state.trns !== null) {
+    throw new Error('PNG 验证码存在重复 tRNS 块');
+  }
+  if (state.idatChunks.length > 0) {
+    throw new Error('PNG 验证码 tRNS 块必须位于 IDAT 之前');
+  }
+  const colorType = state.ihdr.colorType;
+  if (colorType === 4 || colorType === 6) {
+    throw new Error('PNG 带透明通道格式禁止携带 tRNS 块');
+  }
+  if (colorType === 3 && state.palette === null) {
+    throw new Error('PNG 索引色 tRNS 块必须位于 PLTE 之后');
+  }
+  state.trns = chunk;
+}
+
+function applyPngChunk(state: PngChunkState, type: string, chunk: Buffer): void {
+  if (!state.seenIhdr && type !== 'IHDR') {
+    throw new Error('PNG 验证码缺少首块 IHDR');
+  }
+  if (type === 'IHDR') {
+    parseIhdrChunk(state, chunk);
+  } else if (type === 'PLTE') {
+    validatePlteChunk(state, chunk);
+  } else if (type === 'tRNS') {
+    validateTrnsChunk(state, chunk);
+  } else if (type === 'IDAT') {
+    state.idatChunks.push(chunk);
+  } else if (type === 'IEND') {
+    if (chunk.length !== 0) {
+      throw new Error('PNG 验证码 IEND 块长度必须为 0');
+    }
+    state.seenIend = true;
+  }
+}
+
+function parsePngChunks(buf: Buffer): PngChunkState {
+  const state: PngChunkState = {
+    seenIhdr: false,
+    seenIend: false,
+    ihdr: { width: 0, height: 0, bitDepth: 0, colorType: 0, compression: 0, filterMethod: 0, interlace: 0 },
+    palette: null,
+    trns: null,
+    idatChunks: [],
+  };
+  let offset = 8;
+  while (offset < buf.length) {
+    if (offset + 12 > buf.length) {
+      throw new Error('PNG 验证码块头截断或末尾存在多余字节');
+    }
+    const length = buf.readUInt32BE(offset);
+    const type = readChunkTypeStrict(buf, offset + 4);
+    const dataStart = offset + 8;
+    if (length > buf.length - dataStart - 4) {
+      throw new Error('PNG 验证码块长度越界');
+    }
+    const dataEnd = dataStart + length;
+    verifyChunkCrc(buf, offset + 4, dataEnd);
+    applyPngChunk(state, type, buf.subarray(dataStart, dataEnd));
+    offset = dataEnd + 4;
+    if (state.seenIend) {
+      if (offset !== buf.length) {
+        throw new Error('PNG 验证码 IEND 后存在残留字节');
+      }
+      break;
+    }
+  }
+  if (!state.seenIend) {
+    throw new Error('PNG 验证码缺少合法结束块 IEND');
+  }
+  return state;
+}
+
+function pngChannelsForColorType(colorType: number): number {
+  if (colorType === 6) return 4;
+  if (colorType === 2) return 3;
+  if (colorType === 4) return 2;
+  if (colorType === 0 || colorType === 3) return 1;
+  return 0;
+}
+
+function validateIhdrHeader(state: PngChunkState): number {
+  const { width, height, bitDepth, colorType, compression, filterMethod, interlace } = state.ihdr;
+  const dimsInvalid =
+    !state.seenIhdr
+    || width <= 0
+    || height <= 0
+    || width > MAX_PNG_DIM
+    || height > MAX_PNG_DIM
+    || width * height > MAX_PNG_PIXELS;
+  const formatInvalid = bitDepth !== 8 || compression !== 0 || filterMethod !== 0 || interlace !== 0;
+  if (dimsInvalid || formatInvalid || state.idatChunks.length === 0) {
+    throw new Error('不支持的 PNG 验证码尺寸或格式');
+  }
+  const channels = pngChannelsForColorType(colorType);
+  if (channels === 0) {
+    throw new Error('不支持的 PNG 颜色类型');
+  }
+  return channels;
+}
+
+function inflateIdatChunks(idatChunks: Buffer[], expectedLen: number): Buffer {
+  let inflated: Buffer;
+  try {
+    inflated = inflateSync(Buffer.concat(idatChunks), {
+      maxOutputLength: Math.max(1, expectedLen),
+    });
+  } catch {
+    throw new Error('PNG 验证码像素解压失败或超过长度上限');
+  }
+  if (inflated.length !== expectedLen) {
+    throw new Error('PNG 验证码像素数据不完整');
+  }
+  return inflated;
 }
 
 function paethPredictor(a: number, b: number, c: number): number {
@@ -84,163 +278,176 @@ function paethPredictor(a: number, b: number, c: number): number {
   return c;
 }
 
-function decodePngToRgba(buf: Buffer): { width: number; height: number; data: Uint8Array } {
-  let offset = 8;
-  let width = 0;
-  let height = 0;
-  let bitDepth = 0;
-  let colorType = 0;
-  let compression = 0;
-  let filterMethod = 0;
-  let interlace = 0;
-  let seenIhdr = false;
-  let palette: Buffer | null = null;
-  let trns: Buffer | null = null;
-  const idatChunks: Buffer[] = [];
+function applyRowFilter(filter: number, byte: number, a: number, b: number, c: number): number {
+  if (filter === 1) return (byte + a) & 0xff;
+  if (filter === 2) return (byte + b) & 0xff;
+  if (filter === 3) return (byte + ((a + b) >> 1)) & 0xff;
+  if (filter === 4) return (byte + paethPredictor(a, b, c)) & 0xff;
+  return byte;
+}
 
-  while (offset + 12 <= buf.length) {
-    const length = buf.readUInt32BE(offset);
-    const type = buf.toString('ascii', offset + 4, offset + 8);
-    const dataStart = offset + 8;
-    if (length > buf.length - dataStart - 4) {
-      throw new Error('PNG 验证码块长度越界');
-    }
-    const dataEnd = dataStart + length;
-    const chunk = buf.subarray(dataStart, dataEnd);
-    if (!seenIhdr && type !== 'IHDR') {
-      throw new Error('PNG 验证码缺少首块 IHDR');
-    }
-    if (type === 'IHDR') {
-      if (seenIhdr || chunk.length !== 13) {
-        throw new Error('PNG 验证码 IHDR 块非法');
-      }
-      seenIhdr = true;
-      width = chunk.readUInt32BE(0);
-      height = chunk.readUInt32BE(4);
-      bitDepth = chunk[8] ?? 0;
-      colorType = chunk[9] ?? 0;
-      compression = chunk[10] ?? 0;
-      filterMethod = chunk[11] ?? 0;
-      interlace = chunk[12] ?? 0;
-    } else if (type === 'PLTE') {
-      palette = chunk;
-    } else if (type === 'tRNS') {
-      trns = chunk;
-    } else if (type === 'IDAT') {
-      idatChunks.push(chunk);
-    } else if (type === 'IEND') {
-      break;
-    }
-    offset = dataEnd + 4;
+function unfilterRow(
+  raw: Uint8Array,
+  inflated: Buffer,
+  y: number,
+  rowBytes: number,
+  channels: number,
+): void {
+  const filter = inflated[y * (rowBytes + 1)] ?? 255;
+  if (filter < 0 || filter > 4) {
+    throw new Error('不支持的 PNG 行滤波器类型');
   }
+  const srcStart = y * (rowBytes + 1) + 1;
+  const dstStart = y * rowBytes;
+  const hasPrev = y > 0;
+  for (let x = 0; x < rowBytes; x += 1) {
+    const byte = inflated[srcStart + x] ?? 0;
+    const a = x >= channels ? (raw[dstStart + x - channels] ?? 0) : 0;
+    const b = hasPrev ? (raw[dstStart - rowBytes + x] ?? 0) : 0;
+    const c = hasPrev && x >= channels ? (raw[dstStart - rowBytes + x - channels] ?? 0) : 0;
+    raw[dstStart + x] = applyRowFilter(filter, byte, a, b, c);
+  }
+}
 
-  if (
-    !seenIhdr
-    || width <= 0
+function unfilterScanlines(inflated: Buffer, height: number, rowBytes: number, channels: number): Uint8Array {
+  const raw = new Uint8Array(height * rowBytes);
+  for (let y = 0; y < height; y += 1) {
+    unfilterRow(raw, inflated, y, rowBytes, channels);
+  }
+  return raw;
+}
+
+function decodeRgb2ToRgba(raw: Uint8Array, rgba: Uint8Array, pixelCount: number, trns: Buffer | null): void {
+  const hasRgbKey = Boolean(trns && trns.length >= 6 && (trns[0] ?? 1) === 0 && (trns[2] ?? 1) === 0 && (trns[4] ?? 1) === 0);
+  const keyR = hasRgbKey ? (trns?.[1] ?? -1) : -1;
+  const keyG = hasRgbKey ? (trns?.[3] ?? -1) : -1;
+  const keyB = hasRgbKey ? (trns?.[5] ?? -1) : -1;
+  for (let i = 0, s = 0, d = 0; i < pixelCount; i += 1, s += 3, d += 4) {
+    const r = raw[s] ?? 0;
+    const g = raw[s + 1] ?? 0;
+    const b = raw[s + 2] ?? 0;
+    rgba[d] = r;
+    rgba[d + 1] = g;
+    rgba[d + 2] = b;
+    rgba[d + 3] = hasRgbKey && r === keyR && g === keyG && b === keyB ? 0 : 255;
+  }
+}
+
+function decodeGrayAlpha4ToRgba(raw: Uint8Array, rgba: Uint8Array, pixelCount: number): void {
+  for (let i = 0, s = 0, d = 0; i < pixelCount; i += 1, s += 2, d += 4) {
+    const g = raw[s] ?? 0;
+    rgba[d] = g;
+    rgba[d + 1] = g;
+    rgba[d + 2] = g;
+    rgba[d + 3] = raw[s + 1] ?? 255;
+  }
+}
+
+function decodeGray0ToRgba(raw: Uint8Array, rgba: Uint8Array, pixelCount: number, trns: Buffer | null): void {
+  const hasGrayKey = Boolean(trns && trns.length >= 2 && (trns[0] ?? 1) === 0);
+  const keyGray = hasGrayKey ? (trns?.[1] ?? -1) : -1;
+  for (let i = 0, d = 0; i < pixelCount; i += 1, d += 4) {
+    const g = raw[i] ?? 0;
+    rgba[d] = g;
+    rgba[d + 1] = g;
+    rgba[d + 2] = g;
+    rgba[d + 3] = hasGrayKey && g === keyGray ? 0 : 255;
+  }
+}
+
+function decodeIndexed3ToRgba(raw: Uint8Array, rgba: Uint8Array, pixelCount: number, palette: Buffer | null, trns: Buffer | null): void {
+  if (!palette || palette.length < 3 || palette.length % 3 !== 0) {
+    throw new Error('PNG 调色板缺失或长度非法');
+  }
+  for (let i = 0, d = 0; i < pixelCount; i += 1, d += 4) {
+    const idx = raw[i] ?? 0;
+    const pOff = idx * 3;
+    if (pOff + 2 >= palette.length) {
+      throw new Error('PNG 调色板索引越界');
+    }
+    rgba[d] = palette[pOff] ?? 0;
+    rgba[d + 1] = palette[pOff + 1] ?? 0;
+    rgba[d + 2] = palette[pOff + 2] ?? 0;
+    rgba[d + 3] = trns && idx < trns.length ? (trns[idx] ?? 255) : 255;
+  }
+}
+
+function convertRawToRgba(raw: Uint8Array, state: PngChunkState): Uint8Array {
+  const { width, height, colorType } = state.ihdr;
+  const pixelCount = width * height;
+  const rgba = new Uint8Array(pixelCount * 4);
+  if (colorType === 6) rgba.set(raw);
+  else if (colorType === 2) decodeRgb2ToRgba(raw, rgba, pixelCount, state.trns);
+  else if (colorType === 4) decodeGrayAlpha4ToRgba(raw, rgba, pixelCount);
+  else if (colorType === 0) decodeGray0ToRgba(raw, rgba, pixelCount, state.trns);
+  else if (colorType === 3) decodeIndexed3ToRgba(raw, rgba, pixelCount, state.palette, state.trns);
+  return rgba;
+}
+
+export function decodePngToRgba(buf: Buffer): { width: number; height: number; data: Uint8Array } {
+  if (!hasPngSignature(buf)) {
+    throw new Error('无效的 PNG 文件签名');
+  }
+  const state = parsePngChunks(buf);
+  const channels = validateIhdrHeader(state);
+  const { width, height } = state.ihdr;
+  const rowBytes = width * channels;
+  const expectedLen = height * (rowBytes + 1);
+  const inflated = inflateIdatChunks(state.idatChunks, expectedLen);
+  const raw = unfilterScanlines(inflated, height, rowBytes, channels);
+  return { width, height, data: convertRawToRgba(raw, state) };
+}
+
+function isJpegSofMarker(marker: number): boolean {
+  return (marker >= 0xc0 && marker <= 0xc3)
+    || (marker >= 0xc5 && marker <= 0xc7)
+    || (marker >= 0xc9 && marker <= 0xcb)
+    || (marker >= 0xcd && marker <= 0xcf);
+}
+
+function isJpegStandaloneMarker(marker: number): boolean {
+  return marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7);
+}
+
+function readJpegSofDimensions(buf: Buffer, pos: number, segLen: number): { width: number; height: number } {
+  if (segLen < 7) throw new Error('JPEG SOF 段长度非法');
+  const height = buf.readUInt16BE(pos + 3);
+  const width = buf.readUInt16BE(pos + 5);
+  const outOfBounds =
+    width <= 0
     || height <= 0
     || width > MAX_PNG_DIM
     || height > MAX_PNG_DIM
-    || width * height > MAX_PNG_PIXELS
-    || bitDepth !== 8
-    || compression !== 0
-    || filterMethod !== 0
-    || interlace !== 0
-    || idatChunks.length === 0
-  ) {
-    throw new Error('不支持的 PNG 验证码尺寸或格式');
-  }
-  const channels =
-    colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : colorType === 0 || colorType === 3 ? 1 : 0;
-  if (channels === 0) {
-    throw new Error('不支持的 PNG 颜色类型');
-  }
-  const rowBytes = width * channels;
-  const expectedLen = height * (rowBytes + 1);
-  let inflated: Buffer;
-  try {
-    inflated = inflateSync(Buffer.concat(idatChunks), {
-      maxOutputLength: Math.max(1, expectedLen),
-    });
-  } catch {
-    throw new Error('PNG 验证码像素解压失败或超过长度上限');
-  }
-  if (inflated.length !== expectedLen) {
-    throw new Error('PNG 验证码像素数据不完整');
-  }
-  const raw = new Uint8Array(height * rowBytes);
-  for (let y = 0; y < height; y += 1) {
-    const filter = inflated[y * (rowBytes + 1)] ?? 255;
-    if (filter < 0 || filter > 4) {
-      throw new Error('不支持的 PNG 行滤波器类型');
-    }
-    const srcStart = y * (rowBytes + 1) + 1;
-    const dstStart = y * rowBytes;
-    for (let x = 0; x < rowBytes; x += 1) {
-      const byte = inflated[srcStart + x] ?? 0;
-      const a = x >= channels ? (raw[dstStart + x - channels] ?? 0) : 0;
-      const b = y > 0 ? (raw[dstStart - rowBytes + x] ?? 0) : 0;
-      const c = y > 0 && x >= channels ? (raw[dstStart - rowBytes + x - channels] ?? 0) : 0;
-      let val = byte;
-      if (filter === 1) val = (byte + a) & 0xff;
-      else if (filter === 2) val = (byte + b) & 0xff;
-      else if (filter === 3) val = (byte + ((a + b) >> 1)) & 0xff;
-      else if (filter === 4) val = (byte + paethPredictor(a, b, c)) & 0xff;
-      raw[dstStart + x] = val;
-    }
-  }
+    || width * height > MAX_PNG_PIXELS;
+  if (outOfBounds) throw new Error('JPEG 图片尺寸超过安全上限');
+  return { width, height };
+}
 
-  const rgba = new Uint8Array(width * height * 4);
-  if (colorType === 6) {
-    rgba.set(raw);
-  } else if (colorType === 2) {
-    const hasRgbKey = Boolean(trns && trns.length >= 6 && (trns[0] ?? 1) === 0 && (trns[2] ?? 1) === 0 && (trns[4] ?? 1) === 0);
-    const keyR = hasRgbKey ? (trns?.[1] ?? -1) : -1;
-    const keyG = hasRgbKey ? (trns?.[3] ?? -1) : -1;
-    const keyB = hasRgbKey ? (trns?.[5] ?? -1) : -1;
-    for (let i = 0, s = 0, d = 0; i < width * height; i += 1, s += 3, d += 4) {
-      const r = raw[s] ?? 0;
-      const g = raw[s + 1] ?? 0;
-      const b = raw[s + 2] ?? 0;
-      rgba[d] = r;
-      rgba[d + 1] = g;
-      rgba[d + 2] = b;
-      rgba[d + 3] = hasRgbKey && r === keyR && g === keyG && b === keyB ? 0 : 255;
-    }
-  } else if (colorType === 4) {
-    for (let i = 0, s = 0, d = 0; i < width * height; i += 1, s += 2, d += 4) {
-      const g = raw[s] ?? 0;
-      rgba[d] = g;
-      rgba[d + 1] = g;
-      rgba[d + 2] = g;
-      rgba[d + 3] = raw[s + 1] ?? 255;
-    }
-  } else if (colorType === 0) {
-    const hasGrayKey = Boolean(trns && trns.length >= 2 && (trns[0] ?? 1) === 0);
-    const keyGray = hasGrayKey ? (trns?.[1] ?? -1) : -1;
-    for (let i = 0, d = 0; i < width * height; i += 1, d += 4) {
-      const g = raw[i] ?? 0;
-      rgba[d] = g;
-      rgba[d + 1] = g;
-      rgba[d + 2] = g;
-      rgba[d + 3] = hasGrayKey && g === keyGray ? 0 : 255;
-    }
-  } else if (colorType === 3) {
-    if (!palette || palette.length < 3 || palette.length % 3 !== 0) {
-      throw new Error('PNG 调色板缺失或长度非法');
-    }
-    for (let i = 0, d = 0; i < width * height; i += 1, d += 4) {
-      const idx = raw[i] ?? 0;
-      const pOff = idx * 3;
-      if (pOff + 2 >= palette.length) {
-        throw new Error('PNG 调色板索引越界');
-      }
-      rgba[d] = palette[pOff] ?? 0;
-      rgba[d + 1] = palette[pOff + 1] ?? 0;
-      rgba[d + 2] = palette[pOff + 2] ?? 0;
-      rgba[d + 3] = trns && idx < trns.length ? (trns[idx] ?? 255) : 255;
-    }
+function skipJpegFillBytes(buf: Buffer, start: number): number {
+  let pos = start;
+  while (pos < buf.length && buf[pos] === 0xff) pos += 1;
+  return pos;
+}
+
+export function validateJpegBounds(buf: Buffer): { width: number; height: number } {
+  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) {
+    throw new Error('无效的 JPEG 文件头');
   }
-  return { width, height, data: rgba };
+  let pos = 2;
+  while (pos < buf.length) {
+    pos = skipJpegFillBytes(buf, pos);
+    if (pos >= buf.length) break;
+    const marker = buf[pos] ?? 0;
+    pos += 1;
+    if (marker === 0xd9 || marker === 0xda) break;
+    if (isJpegStandaloneMarker(marker)) continue;
+    if (pos + 2 > buf.length) throw new Error('JPEG 段长度截断');
+    const segLen = buf.readUInt16BE(pos);
+    if (segLen < 2 || pos + segLen > buf.length) throw new Error('JPEG 段长度越界');
+    if (isJpegSofMarker(marker)) return readJpegSofDimensions(buf, pos, segLen);
+    pos += segLen;
+  }
+  throw new Error('JPEG 缺少有效帧头（SOF）');
 }
 
 export function decodeAndFlattenToRgb(bytes: Buffer | Uint8Array | ArrayBufferLike): RgbImage {
@@ -260,7 +467,13 @@ export function decodeAndFlattenToRgb(bytes: Buffer | Uint8Array | ArrayBufferLi
     height = decoded.height;
     rgba = decoded.data;
   } else if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xd8) {
-    const decoded = jpeg.decode(buf, { useTArray: true, formatAsRGBA: true });
+    validateJpegBounds(buf);
+    const decoded = jpeg.decode(buf, {
+      useTArray: true,
+      formatAsRGBA: true,
+      maxResolutionInMP: MAX_JPEG_RES_MP,
+      maxMemoryUsageInMB: MAX_JPEG_MEM_MB,
+    });
     width = decoded.width;
     height = decoded.height;
     rgba = decoded.data;

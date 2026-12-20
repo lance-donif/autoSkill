@@ -1,6 +1,6 @@
 // Run local runtime and package diagnostics without blocking HTTP requests.
 import { randomUUID } from 'node:crypto';
-import * as cli from '../cli.mts';
+import * as diagnosticsCore from '../diagnostics-core.mts';
 import * as database from '../database.mts';
 import * as runtimeLog from '../runtime-log.mts';
 import { HttpException, Response } from './http.mts';
@@ -57,7 +57,7 @@ export function register(app: DiagnosticsRouteApp): void {
   async function execute(identity: string, body: { kind: 'doctor' | 'verify'; launch?: boolean }): Promise<void> {
     let result: Pick<DiagnosticEntry, 'status' | 'result' | 'error'>;
     try {
-      const data = body.kind === 'doctor' ? await cli.doctor(Boolean(body.launch)) : cli.verify();
+      const data = body.kind === 'doctor' ? await diagnosticsCore.doctor(Boolean(body.launch)) : diagnosticsCore.verify();
       result = { status: 'Completed', result: data, error: null };
     } catch (error: unknown) {
       runtimeLog.error('app', 'diagnostics.failed', { exc: error as Error, meta: { kind: body.kind } });

@@ -3,10 +3,11 @@
 // and synchronizes frozen design bindings with the task lifecycle engine.
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join } from 'node:path';
+import * as database from './database.mts';
 import { readJsonStrict, sha256 } from './files.mts';
 import { localPath, workspace } from './paths.mts';
 import { is_safe_upload_path } from './replay/ir.mts';
-import { freezeDesignPlan } from './testing/lifecycle.mts';
+import { freezeDesignPlan, getLifecycle } from './testing/lifecycle.mts';
 import { decodeXmlEntities, loadWorkbook } from './xlsx.mts';
 import { openZip } from './zip.mts';
 
@@ -270,6 +271,34 @@ function assignDeterministicScopeIds(items: ScopeItem[]): ScopeItem[] {
   });
 }
 
+function shouldBlockScopeAutoFreeze(projectId: string, identity: ScopeIdentity, root: string): boolean {
+  try {
+    const taskId = identity.taskId || identity.sessionId || identity.hostId || 'default';
+    const lc = getLifecycle(projectId, { taskId, session: taskId, root });
+    if (lc.coverage_mode === 'full_coverage') return true;
+  } catch { /* ignore */ }
+  try {
+    const dbPath = database.databasePath(root);
+    if (existsSync(dbPath)) {
+      const invHit = database.withConnection((conn) => {
+        const hasPages = conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='inventory_pages'").get();
+        if (hasPages) {
+          const r = conn.prepare('SELECT 1 AS ok FROM inventory_pages WHERE project_id = ? LIMIT 1').get(projectId);
+          if (r) return true;
+        }
+        const hasSrc = conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='inventory_sources'").get();
+        if (hasSrc) {
+          const r = conn.prepare('SELECT 1 AS ok FROM inventory_sources WHERE project_id = ? LIMIT 1').get(projectId);
+          if (r) return true;
+        }
+        return false;
+      }, { root, readOnly: true });
+      if (invHit) return true;
+    }
+  } catch { /* ignore */ }
+  return false;
+}
+
 function syncScopeToLifecycleFreeze(scopeId: string, items: ScopeItem[], root: string): ScopeIdentity {
   const identity = scopeIdentityRegistry.get(scopeId) || {
     projectId: /^[0-9a-f]{64}$/.test(String(scopeId || '')) ? '' : clean(scopeId),
@@ -278,6 +307,9 @@ function syncScopeToLifecycleFreeze(scopeId: string, items: ScopeItem[], root: s
     taskId: 'default',
   };
   if (!identity.projectId) return identity;
+  if (shouldBlockScopeAutoFreeze(identity.projectId, identity, root)) {
+    return identity;
+  }
   const cases = items
     .filter((item) => !item.out_of_scope)
     .map((item) => ({

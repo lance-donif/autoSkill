@@ -1,9 +1,10 @@
 // Project Markdown files and their disposable SQLite search index.
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
-import { extname, join, posix, relative, win32 } from 'node:path';
+import { extname, join, posix, relative } from 'node:path';
 import * as dataRefs from './data-refs.mts';
 import { fileStamp, observe, reusable } from './file-changes.mts';
 import { sha256, stripBom } from './files.mts';
+import { relativePath } from './knowledge-path.mts';
 import {
   buildCorpusIndex,
   extractDocumentLeaves,
@@ -33,11 +34,7 @@ export const STARTER_FILES = Object.freeze({
   'quirks.md': '# 系统坑点\n',
 });
 
-const RESERVED_WIN = new Set([
-  'CON', 'PRN', 'AUX', 'NUL',
-  ...Array.from({ length: 9 }, (_, i) => `COM${i + 1}`),
-  ...Array.from({ length: 9 }, (_, i) => `LPT${i + 1}`),
-]);
+export { relativePath };
 
 type KnowledgeLeaf = ReturnType<typeof extractDocumentLeaves>[number];
 
@@ -82,24 +79,6 @@ interface RegressionHintFilters {
 
 function isEnoent(error: unknown): boolean {
   return Boolean(error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT');
-}
-
-function isReservedWinName(part: string): boolean {
-  const stem = (part.split('.')[0] ?? '').toUpperCase();
-  return RESERVED_WIN.has(stem);
-}
-
-export function relativePath(name: unknown): string {
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional ASCII control-character sanitization
-  if (typeof name !== 'string' || !name || /[\\:*?"<>|\x00-\x1f]/.test(name)) {
-    throw new Error('请提供知识文件的相对路径');
-  }
-  const parts = name.split('/');
-  if (parts.some((p) => !p || p === '.' || p === '..' || p.endsWith(' ') || p.endsWith('.') || isReservedWinName(p))) {
-    throw new Error('知识文件路径无效');
-  }
-  if (win32.isAbsolute(name)) throw new Error('知识文件路径无效');
-  return posix.join(...parts);
 }
 
 function isSymlinkOrJunction(path: string): boolean {

@@ -299,7 +299,10 @@ export function evaluateSavedCoverage(
     }, { strictStructure: true });
     const design = asRecord(designRaw);
     const pid = projectId || (typeof savedRaw.project_id === 'string' ? savedRaw.project_id : null);
-    const savedRoutes = Array.isArray(savedRaw.visited_routes) && savedRaw.visited_routes.length ? savedRaw.visited_routes : null;
+    const isTargetedMode = String(savedRaw.coverage_mode || '').trim().toLowerCase() === 'targeted';
+    const savedRoutes = isTargetedMode && Array.isArray(savedRaw.visited_routes) && savedRaw.visited_routes.length
+      ? savedRaw.visited_routes
+      : null;
     const loadObservedFn = observedTestIds.loadObservedControls as unknown as (
       projectId: string,
       opts: { root: string; activeRoutes?: unknown[]; session?: unknown },
@@ -310,7 +313,9 @@ export function evaluateSavedCoverage(
         ...(savedRoutes ? { activeRoutes: savedRoutes } : (savedRaw.session ? { session: savedRaw.session } : {})),
       })
       : { all_testids: [], all_controls: [] };
-    const observed = filterObservedForRoutes(rawObserved as ObservedControlsLike, savedRaw.visited_routes);
+    const observed = isTargetedMode
+      ? filterObservedForRoutes(rawObserved as ObservedControlsLike, savedRaw.visited_routes)
+      : (rawObserved as ObservedControlsLike);
     const caseStatuses = Object.fromEntries((rows || []).map((r) => [r.id, r.status || '未执行']));
     const executions = buildPlanRowExecutions(folder, pid, rows, root);
     const designOutOfScope = Array.isArray(design.out_of_scope) ? design.out_of_scope : [];

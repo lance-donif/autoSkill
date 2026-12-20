@@ -1395,7 +1395,7 @@ async function triggerAndAwaitReplay(
 
 function buildStage5PlannedDesign(moduleName: string): JsonRecord {
   return {
-    features: [{ feature_id: 'F01', id: 'F01', module: moduleName, name: `${moduleName}核心核验` }],
+    features: [{ feature_id: 'F01', id: 'F01', kind: 'input', module: moduleName, name: `${moduleName}核心核验` }],
     scenarios: [
       {
         scenario_id: 'F01.UI.SEARCH_001',
@@ -1433,6 +1433,18 @@ function buildStage5PlannedDesign(moduleName: string): JsonRecord {
         title: '创建满减订单并核验实付金额',
         expected: '满200使用SAVE20立减20实付180',
       },
+      {
+        scenario_id: 'F01.API.INVALID_003',
+        id: 'F01.API.INVALID_003',
+        feature_id: 'F01',
+        module: moduleName,
+        type: '无效',
+        method: 'boundary',
+        expect_outcome: 'reject',
+        name: '非法查询参数或空关键词应被校验拦截',
+        title: '非法查询参数或空关键词应被校验拦截',
+        expected: '接口拒绝无效请求并返回校验错误提示',
+      },
     ],
     cases: [
       {
@@ -1443,8 +1455,12 @@ function buildStage5PlannedDesign(moduleName: string): JsonRecord {
         module: moduleName,
         title: '检索商城订单编号并核验表格结果行',
         preconditions: '运营账号已登录商城工作台',
-        steps: ['1. 输入单号 ORD001 点击查询并核验表格目标行'],
-        expected: ['1. 表格展示 ORD001 与热插拔机械键盘订单-001'],
+        steps: [
+          '1. 在商城订单工作台核对搜索关键字输入框与查询按钮初态',
+          '2. 在搜索关键字输入框填写目标订单编号 ORD001',
+          '3. 点击查询按钮并核验表格展示 ORD001 与热插拔机械键盘订单-001',
+        ],
+        expected: ['3. 表格展示 ORD001 与热插拔机械键盘订单-001'],
       },
       {
         case_id: 'TC-R5-API-001',
@@ -1467,6 +1483,17 @@ function buildStage5PlannedDesign(moduleName: string): JsonRecord {
         preconditions: '携带有效运营鉴权令牌且库存充足',
         steps: ['1. 在商城订单接口提交200元满减订单与优惠券 SAVE20'],
         expected: ['1. 返回 HTTP 201 且实付金额 payable 为 180'],
+      },
+      {
+        case_id: 'TC-R5-NEG-003',
+        id: 'TC-R5-NEG-003',
+        feature_id: 'F01',
+        scenario_id: 'F01.API.INVALID_003',
+        module: moduleName,
+        title: '非法查询参数拒绝校验负例',
+        preconditions: '携带有效运营鉴权令牌',
+        steps: ['1. 在商城订单查询输入框提交空值或非法字符'],
+        expected: ['1. 返回校验失败错误提示并拒绝非法请求'],
       },
     ],
   };
@@ -1518,8 +1545,9 @@ async function recordLoginAndFreezeDesign(
   const projectId = loginSubmit.value?.identity?.project_id ?? loginSubmit.value?.data?.project_id;
   assert.ok(projectId, 'Expected bound projectId after login case.submit');
 
+  const interactiveRoles = new Set(['textbox', 'searchbox', 'combobox', 'listbox', 'button', 'checkbox', 'radio', 'switch', 'spinbutton']);
   const visibleControls = appControls
-    .filter((c) => Boolean(c.ref))
+    .filter((c) => Boolean(c.ref) && interactiveRoles.has(String(c.role ?? '').toLowerCase()))
     .slice(0, 6)
     .map((c, idx) => ({
       feature_id: 'F01',
@@ -1548,6 +1576,11 @@ async function recordLoginAndFreezeDesign(
     payload: { project_id: projectId, freeze: true },
   });
   assert.equal(freezeRes.ok, true, `design.review(freeze:true) failed: ${freezeRes.text ?? ''}`);
+  assert.equal(
+    freezeRes.value?.data?.approved,
+    true,
+    `design.review(freeze:true) did not approve freeze: ${freezeRes.text ?? ''}`,
+  );
 
   return { projectId, operator, loginCaseId };
 }
@@ -1583,8 +1616,12 @@ async function recordAndBatchColdVerifyCases(
       defer_verify: true,
       module: '商城订单',
       title: '检索商城订单编号并核验表格结果行',
-      steps: ['1. 输入 ORD001 点击查询并核验表格目标行'],
-      expected: ['1. 表格展示 ORD001 与热插拔机械键盘订单-001'],
+      steps: [
+        '1. 在商城订单工作台核对搜索关键字输入框与查询按钮初态',
+        '2. 在搜索关键字输入框填写目标订单编号 ORD001',
+        '3. 点击查询按钮并核验表格展示 ORD001 与热插拔机械键盘订单-001',
+      ],
+      expected: ['3. 表格展示 ORD001 与热插拔机械键盘订单-001'],
     },
   });
   assert.equal(uiSubmit.ok, true, `UI case.submit failed: ${uiSubmit.text ?? ''}`);
@@ -2101,7 +2138,11 @@ export async function runVerification(cliOpts: CliOptions): Promise<Verification
         return stage5;
       };
 
-      const [{ stage1, stage4 }, stage5] = await Promise.all([runLaneA(), runLaneB()]);
+      const [laneARes, laneBRes] = await Promise.allSettled([runLaneA(), runLaneB()]);
+      if (laneARes.status === 'rejected') throw laneARes.reason;
+      if (laneBRes.status === 'rejected') throw laneBRes.reason;
+      const { stage1, stage4 } = laneARes.value;
+      const stage5 = laneBRes.value;
 
       const stage6 = runStage6IndependentOracle({
         stage1,

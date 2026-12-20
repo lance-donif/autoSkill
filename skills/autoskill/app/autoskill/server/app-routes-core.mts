@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import * as bridge from '../bridge.mts';
 import * as browserConfig from '../browser-config.mts';
@@ -16,6 +16,7 @@ import * as demo from '../demo.mts';
 import * as failureContextMod from '../failure-context.mts';
 import * as knowledgeMod from '../knowledge.mts';
 import * as knowledgeSync from '../knowledge-sync.mts';
+import { canonicalPath, isInside } from '../files.mts';
 import * as paths from '../paths.mts';
 import * as platformAccounts from '../platform-accounts.mts';
 import * as projects from '../projects.mts';
@@ -48,7 +49,50 @@ import * as scheduler from './scheduler.mts';
 import * as jev from '../jev.mts';
 import { executeBrowserRaw } from './app-browser-actions.mts';
 import { computeDshStepStatus, resolveOrAutoBindProject } from './app-browser-state.mts';
-import { asRecord, caseView, errMessage, page, scopeOf, type CaseLike, type JsonRecord, type RouteApp } from './app-common.mts';
+import { asRecord, caseView, errMessage, httpOrigin, originHost, page, scopeOf, type CaseLike, type JsonRecord, type RouteApp } from './app-common.mts';
+
+const LOCAL_CENTER_HOSTS = new Set([
+  '127.0.0.1',
+  'localhost',
+  '::1',
+  ...(browserConfig.isManagedLoopbackBlocked()
+    ? [browserConfig.LOOPBACK_IPV4_ALIAS, browserConfig.LOOPBACK_LOCALHOST_ALIAS]
+    : []),
+]);
+
+function isNonLocalCenterRequest(app: RouteApp, request: HttpRequest): boolean {
+  if (app.state.role !== 'center') return false;
+  const rawHost = request.headers.get('host', '') ?? '';
+  const reqOrigin = httpOrigin(`${request.url.scheme}://${rawHost}`);
+  const reqHost = reqOrigin ? originHost(reqOrigin) : '';
+  const clientHost = request.client?.host ?? '';
+  return !(LOCAL_CENTER_HOSTS.has(reqHost) && LOCAL_CENTER_HOSTS.has(clientHost));
+}
+
+function stripProjectSecretsValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((item) => stripProjectSecretsValue(item));
+  if (!asRecord(value)) return value;
+  const out: JsonRecord = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (k === 'password' || k === 'credentials') continue;
+    out[k] = stripProjectSecretsValue(v);
+  }
+  return out;
+}
+
+function validateSafeDeliveryDir(raw: unknown): string | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (typeof raw !== 'string' || raw.includes('\0')) {
+    throw new HttpException(400, 'delivery_dir 无效');
+  }
+  const expanded = paths.expandHome(raw);
+  const candidate = canonicalPath(resolve(paths.workspace(), expanded));
+  const allowedRoots = [canonicalPath(paths.workspace()), canonicalPath(paths.localPath())];
+  if (!allowedRoots.some((rootDir) => isInside(rootDir, candidate))) {
+    throw new HttpException(400, 'delivery_dir 越界：必须位于当前工作区内');
+  }
+  return candidate;
+}
 
 interface DemoSiteStateLike {
   demo_site: unknown;
@@ -310,11 +354,29 @@ export function registerProjectRoutes(app: RouteApp, state: DemoSiteStateLike): 
 
   app.get('/api/projects/{project_id}', ({ request }: ReqCtx) => {
     const projectId = pathParam(request, 'project_id');
+    const nonLocalCenter = isNonLocalCenterRequest(app, request);
     const getProjFn = projects.getProject as (pid: string, opts?: JsonRecord) => JsonRecord;
-    const info = getProjFn(projectId, { includePassword: true, includeShared: true });
+    const info = getProjFn(projectId, { includePassword: !nonLocalCenter, includeShared: true });
     info.session = sessionSummaryForProject(projectId, info as unknown as Parameters<typeof sessionSummaryForProject>[1]);
+    if (nonLocalCenter) {
+      return stripProjectSecretsValue(info) as JsonRecord;
+    }
     info.credentials = projects.credentials(projectId);
     return info;
+  });
+
+  app.put('/api/projects/{project_id}', ({ request }: ReqCtx) => {
+    if (isNonLocalCenterRequest(app, request)) {
+      throw new HttpException(403, 'Center 非本机请求禁止修改项目');
+    }
+    throw new HttpException(405, '不支持的方法');
+  });
+
+  app.delete('/api/projects/{project_id}', ({ request }: ReqCtx) => {
+    if (isNonLocalCenterRequest(app, request)) {
+      throw new HttpException(403, 'Center 非本机请求禁止删除项目');
+    }
+    throw new HttpException(405, '不支持的方法');
   });
 
   app.patch('/api/projects/{project_id}', { body: { required: true } }, ({ request, body }: BodyCtx) => {
@@ -477,9 +539,13 @@ export function registerDownloadRoutes(app: RouteApp): void {
   });
 
   app.post('/api/projects/{project_id}/report', async ({ request }: ReqCtx) => {
+    if (isNonLocalCenterRequest(app, request)) {
+      throw new HttpException(403, 'Center 非本机请求禁止生成或写出报告');
+    }
     const rawBody = await request.body();
     const parsed: unknown = rawBody.length && rawBody.toString('utf8').trim() ? await request.json() : {};
     const body = asRecord(parsed) ? parsed : {};
+    const deliveryDir = validateSafeDeliveryDir(body.delivery_dir);
     const projectId = pathParam(request, 'project_id');
     const verifyFn = caseSubmission.verifyPending as (pid: string, opts: JsonRecord) => Promise<{ run_ids?: string[] } | null>;
     const verification = body.verify !== false
@@ -492,7 +558,7 @@ export function registerDownloadRoutes(app: RouteApp): void {
     const forProjectFn = taskReports.forProject as (pid: string, opts: JsonRecord) => Promise<{ delivery?: unknown; [k: string]: unknown }>;
     const report = await forProjectFn(projectId, {
       requirement: body.requirement ?? null,
-      deliveryDir: body.delivery_dir ?? null,
+      deliveryDir,
       verificationRunIds: verification?.run_ids ?? [],
     });
     return { ok: true, project_id: projectId, verification, report, delivery: report.delivery ?? null };

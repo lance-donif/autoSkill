@@ -11,7 +11,7 @@ import { isFile, isRecord, sha256, stableJson } from '../files.mts';
 import { withNamedLock } from '../locking.mts';
 import { workspace } from '../paths.mts';
 import * as taskContext from '../task-context.mts';
-import { type CoverageMode, COVERAGE_MODES } from './workflow-gate.mts';
+import { type CoverageMode, COVERAGE_MODES, detectCoverageMode } from './workflow-gate.mts';
 
 export const PHASES = Object.freeze({
   INITIALIZED: 'INITIALIZED',
@@ -452,6 +452,23 @@ export function transitionPhase(
         throw err;
       }
       assertFrozenBeforePhase(current, toPhase);
+      if (toPhase === PHASES.COMPLETED && current.design.cases.length > 0) {
+        const unverifiedCases: string[] = [];
+        for (const c of current.design.cases) {
+          const cid = cleanStr(c.case_id ?? c.id);
+          if (!cid) continue;
+          if (!isCaseEvidenceValid(id, cid, null, scope)) {
+            unverifiedCases.push(cid);
+          }
+        }
+        if (unverifiedCases.length > 0) {
+          const err: CodedError = new Error(
+            `无法流转到 COMPLETED：以下冻结用例缺少有效验证证据或证据已过期：${unverifiedCases.slice(0, 10).join('、')}`,
+          );
+          err.code = 'UNVERIFIED_FROZEN_CASES';
+          throw err;
+        }
+      }
 
       const isRollback =
         INCREMENTAL_ROLLBACK_ORIGINS.has(current.phase)
@@ -1117,7 +1134,25 @@ export function freezeDesignPlan(
     safeLockToken(id, scope.scopeKey),
     () => {
       const current = getLifecycle(id, scope);
+      const hasAnyPlanItem =
+        current.design.cases.length > 0
+        || current.design.scenarios.length > 0
+        || current.design.features.length > 0;
+      const explicitHash = cleanStr(body.designHash ?? body.design_hash);
+      if (!hasAnyPlanItem && !explicitHash && !current.design_hash) {
+        const err: CodedError = new Error(
+          '禁止冻结空测试设计（features、scenarios、cases 全为空）。',
+        );
+        err.code = 'EMPTY_DESIGN_PLAN';
+        throw err;
+      }
       const stamp = now();
+      const detectedMode =
+        isCoverageMode(body.coverage_mode ?? body.coverageMode)
+          ? (body.coverage_mode ?? body.coverageMode) as CoverageMode
+          : (typeof (body.prompt ?? body.requirement ?? body.intent) === 'string'
+            ? detectCoverageMode(String(body.prompt ?? body.requirement ?? body.intent))
+            : current.coverage_mode);
       const designHash =
         cleanStr(body.designHash ?? body.design_hash)
         || current.design_hash
@@ -1156,6 +1191,7 @@ export function freezeDesignPlan(
         design_version: designVersion,
         design_hash: designHash,
         frozen_at: stamp,
+        ...(detectedMode ? { coverage_mode: detectedMode } : {}),
         history,
         created_at: current.created_at || stamp,
         updated_at: stamp,

@@ -685,6 +685,10 @@ function copyScalarSummaryFields(summary: JsonRecord, data: JsonRecord): void {
     'full_gate_passed',
     'gate_scope',
     'can_complete',
+    'can_stop',
+    'qa_depth_passed',
+    'unscanned_entries',
+    'frontier_remaining',
     'remaining_pages',
     'design_coverage',
     'regression_id',
@@ -695,6 +699,12 @@ function copyScalarSummaryFields(summary: JsonRecord, data: JsonRecord): void {
     const val = data[field];
     if (typeof val === 'string' && val.trim()) summary[field] = truncateText(val.trim(), 200);
     else if (typeof val === 'boolean' || typeof val === 'number') summary[field] = val;
+  }
+  if (typeof data.gate === 'string' && data.gate.trim()) {
+    summary.gate = truncateText(data.gate.trim(), 80);
+  } else if (isObject(data.gate)) {
+    const compactGate = compactGateSummary(data.gate);
+    if (compactGate) summary.gate = compactGate;
   }
   if (typeof data.error === 'string' && data.error.trim()) {
     summary.error = truncateText(data.error.trim(), 220);
@@ -1051,8 +1061,11 @@ function finishCoverageSummary(value: JsonRecord, data: JsonRecord, summary: Jso
       data: summary,
     };
   }
-  if (data.can_complete === false) {
-    summary.next_action = '未达全站完成条件，禁提前收工';
+  const hasRemainingEntries = Number(data.unscanned_entries ?? 0) > 0 || Number(data.frontier_remaining ?? 0) > 0;
+  if (data.can_stop === false || data.can_complete === false || hasRemainingEntries) {
+    summary.next_action = hasRemainingEntries
+      ? '尚有未扫描入口或未清空探索前沿，禁提前收工；请继续 inventory.scan / inventory.next 补测'
+      : '未达全站完成条件，禁提前收工';
     return {
       ...value,
       ...(typeof value.reason === 'string' ? { reason: truncateText(value.reason, 220) } : {}),
@@ -1069,7 +1082,7 @@ function finishCoverageSummary(value: JsonRecord, data: JsonRecord, summary: Jso
 }
 
 const FIX_EXAMPLES: Readonly<Record<string, string>> = {
-  'case.submit': '{"operation":"case.submit","request_id":"s1","payload":{"case_id":"TC-001","module":"模块","title":"验证...","steps":["1. ..."],"expected":["1. ..."]}}（DSH 下禁传 actions/assertions，先调 autoskill_browser(["assert","contains","@eN","预期"]) 记下断言再提交）',
+  'case.submit': '{"operation":"case.submit","request_id":"s1","payload":{"case_id":"TC-001","module":"模块","title":"验证...","steps":["1. ..."],"expected":["1. ..."]}}（支持 payload.cases 数组批量提交；DSH 下禁传 actions/assertions，先调 autoskill_browser(["assert","contains","@eN","预期"]) 记下断言再提交）',
   'scope.set': '{"operation":"scope.set","request_id":"c1","payload":{"items":["验证新增...","验证发布..."]}}（用户给了文件就传 {"file":"<用例表或需求文档的绝对路径>"}）',
   'report.build': '{"operation":"report.build","request_id":"r1","payload":{}}',
   'run.start': '{"operation":"run.start","request_id":"r1","payload":{"request":{"family":"replay","headed":true}}}',
@@ -1107,20 +1120,35 @@ interface PageGapRow {
   missing?: unknown[];
 }
 
-function scopeHint(scope: JsonRecord): string {
+function hasUnfinishedGateWork(st: JsonRecord | null, sum: JsonRecord): boolean {
+  if (sum.can_stop === false || st?.can_stop === false) return true;
+  if (Number(st?.unscanned_entries ?? sum.unscanned_entries ?? 0) > 0) return true;
+  if (Number(st?.frontier_remaining ?? sum.frontier_remaining ?? 0) > 0) return true;
+  if (Number(st?.unverified_frozen_cases ?? sum.unverified_frozen_cases ?? 0) > 0) return true;
+  const designCases = Number(st?.design_cases ?? sum.design_cases ?? 0);
+  const executedCases = Number(st?.executed_cases ?? sum.executed_cases ?? 0);
+  return designCases > 0 && executedCases < designCases;
+}
+
+function scopeHint(scope: JsonRecord, st: JsonRecord | null = null, sum: JsonRecord = {}): string {
   const remaining = Array.isArray(scope.remaining) ? (scope.remaining as ScopeRow[]) : [];
   const [next, ...later] = remaining;
+  const blocked = hasUnfinishedGateWork(st, sum);
   if (!next) {
-    return scope.source === 'design'
-      ? `本批计划 ${String(scope.total)}/${String(scope.total)} 已执行完：先核对未盘点入口、inventory.next 与 coverage.gaps；还有可执行缺口就继续下一批盘点→冻结→执行，全站清零后再调 report.build`
-      : `清单 ${String(scope.total)}/${String(scope.total)} 全部测完：调 autoskill_task(operation="report.build",request_id="r1",payload={}) 验证并出报告`;
+    if (scope.source === 'design' || blocked) {
+      return `本批计划 ${String(scope.total)}/${String(scope.total)} 已执行完：先核对未盘点入口、inventory.next 与 coverage.gaps；还有可执行缺口或未验冻结用例就继续下一批盘点→冻结→执行，全站清零后再调 report.build`;
+    }
+    return `清单 ${String(scope.total)}/${String(scope.total)} 全部测完：调 autoskill_task(operation="report.build",request_id="r1",payload={}) 验证并出报告`;
   }
   const how = next.steps?.length ? `（步骤：${next.steps.join(' ')}；预期：${(next.expected ?? []).join(' ')}）`.slice(0, 420) : '';
   const bind = scope.source === 'design' && next.case_id
     ? `先 ["open","<起始网址>","--plan","${String(next.case_id)}"] 绑定，断言后调 case.submit 带 case_id:"${String(next.case_id)}" 和 item:${String(next.n)}`
     : `断言后调 case.submit 并带 item:${String(next.n)}`;
+  const tail = blocked
+    ? '；全部待扫入口与冻结用例清零前禁止调 report.build'
+    : '；全部测完再调 report.build';
   return `清单已测 ${String(scope.done)}/${String(scope.total)}。现在测第 ${String(next.n)} 条${next.case_id ? `(${String(next.case_id)})` : ''}：${String(next.title)}${how}，${bind}（title/steps/expected 不填就沿用清单原文）`
-    + (later.length ? `；之后是 ${later.map((row) => String(row.n) + '. ' + String(row.title)).join('；')}` : '') + '；全部测完再调 report.build';
+    + (later.length ? `；之后是 ${later.map((row) => String(row.n) + '. ' + String(row.title)).join('；')}` : '') + tail;
 }
 
 function planHint(sum: JsonRecord, design: number, published: number, executed: number): string {
@@ -1132,10 +1160,25 @@ function planHint(sum: JsonRecord, design: number, published: number, executed: 
 function directHint(st: JsonRecord | null, sum: JsonRecord, published: number, staged: number): string {
   const gaps = Array.isArray(st?.crud_gaps) ? (st.crud_gaps as CrudGapRow[]) : [];
   const pages = pageGapText(st);
+  const blocked = hasUnfinishedGateWork(st, sum);
   // Saved cases the session has not delivered yet: staged ones, and ones already replayed into the library.
   const open = staged > 0 || Number(st?.report_due ?? 0) > 0;
   if (st?.business_cases === 0 && published > 0) {
     return '目前只有登录用例：进入目标页面，核对实际业务结果后逐条 case.submit';
+  }
+  if (blocked) {
+    const unscanned = Number(st?.unscanned_entries ?? sum.unscanned_entries ?? 0);
+    const frontier = Number(st?.frontier_remaining ?? sum.frontier_remaining ?? 0);
+    if (unscanned > 0 || frontier > 0) {
+      return `门禁未放行（未扫入口:${unscanned} / 待探索前沿:${frontier}）：禁止提前调 report.build，请继续 inventory.scan / inventory.next 补扫并执行 case.submit`;
+    }
+    if (gaps.length) {
+      return `增删改查还没测完（${gaps.map((row) => `${String(row.module)} 未测 ${(Array.isArray(row.missing) ? row.missing : []).join('、')}`).join('；')}）：仅在授权范围内按 新增→查询→编辑→删除 实测并逐条 case.submit（module 沿用同一名称）${pages ? `；页面上没用过的功能也各测一条（${pages}）` : ''}；全部缺口清零后再继续收口`;
+    }
+    if (pages) {
+      return `页面上还有没用过的功能（${pages}）：各测一条并 case.submit（module 沿用同一名称），未清零前禁止提前调 report.build`;
+    }
+    return '门禁未放行（尚有未验冻结用例或未完成检查）：继续执行并调 case.submit，全部清零后再继续收口';
   }
   if (open && gaps.length) {
     return `增删改查还没测完（${gaps.map((row) => `${String(row.module)} 未测 ${(Array.isArray(row.missing) ? row.missing : []).join('、')}`).join('；')}）：仅在授权范围内按 新增→查询→编辑→删除 实测，冒烟范围外的操作注明原因后交付并逐条 case.submit（module 沿用同一名称）${pages ? `；页面上没用过的功能也各测一条（${pages}）` : ''}；全部测完后调 autoskill_task(operation="report.build") 出报告`;
@@ -1180,7 +1223,7 @@ function nextActionHint(
   const phaseHint = typeof phaseKey === 'string' ? PHASE_HINTS[phaseKey] : undefined;
   if (phaseHint) return phaseHint;
   const scopeRec = asRecord(st?.scope);
-  if (scopeRec && Number(scopeRec.total) > 0) return scopeHint(scopeRec);
+  if (scopeRec && Number(scopeRec.total) > 0) return scopeHint(scopeRec, st, sum);
   if (design > 0) return planHint(sum, design, published, executed);
   return directHint(st, sum, published, staged);
 }
@@ -1369,6 +1412,18 @@ function gateStopNotice(value: unknown, extraStepStatus: unknown): string {
   const writes = Number(st?.unverified_writes ?? valRec?.draft_steps ?? 0);
   const staged = Number(st?.staged_cases ?? 0);
   const due = Number(st?.report_due ?? 0);
+  const unscanned = Number(st?.unscanned_entries ?? dataRec?.unscanned_entries ?? 0);
+  const frontier = Number(st?.frontier_remaining ?? dataRec?.frontier_remaining ?? 0);
+  const unverifiedFrozen = Number(st?.unverified_frozen_cases ?? dataRec?.unverified_frozen_cases ?? 0);
+  const designCases = Number(st?.design_cases ?? dataRec?.design_cases ?? 0);
+  const executedCases = Number(st?.executed_cases ?? dataRec?.executed_cases ?? 0);
+  if (unscanned > 0 || frontier > 0) {
+    return `\n[未完成门禁] 尚有未扫描入口 ${unscanned} 个 / 待探索前沿 ${frontier} 项，禁止提前收工或调 report.build：请继续 inventory.scan / inventory.next 补扫并执行 case.submit。`;
+  }
+  if (unverifiedFrozen > 0 || (designCases > 0 && executedCases < designCases)) {
+    const left = unverifiedFrozen > 0 ? unverifiedFrozen : Math.max(0, designCases - executedCases);
+    return `\n[未完成门禁] 尚有 ${left} 条冻结用例未验证完成，禁止提前收工或调 report.build：请继续执行并调 autoskill_task(operation="case.submit")。`;
+  }
   if (staged > 0 && writes === 0) {
     return `\n[未完成门禁] 已保存的 ${staged} 条还没验证和出报告，不要结束：继续实测，或调 autoskill_task(operation="report.build",request_id="r1",payload={}) 验证并生成三件套报告。`;
   }
@@ -2392,6 +2447,10 @@ export function toolDefinitions(service: ToolService, ctx: Parameters<typeof con
             section_id: { type: 'string', description: 'knowledge：章节 ID。' },
             heading: { type: 'string', description: 'knowledge：章节标题。' },
             toc: { type: 'boolean', description: 'knowledge：目录索引。' },
+            compact: { type: 'boolean' },
+            brief: { type: 'boolean' },
+            full: { type: 'boolean' },
+            include_passed: { type: 'boolean' },
           },
           additionalProperties: true,
         },
@@ -2497,7 +2556,7 @@ export function toolDefinitions(service: ToolService, ctx: Parameters<typeof con
             category: { type: 'string', description: '分类过滤。' },
             categories: { type: 'array', items: { type: 'string' }, description: '多分类过滤。' },
             case: { type: 'object' },
-            cases: { type: 'array', items: { type: 'object' }, description: 'design.append/review：用例列表。' },
+            cases: { type: 'array', items: { type: 'object' }, description: 'design.append/review/case.submit：用例列表（支持批量提交）。' },
             scenarios: { type: 'array', items: { type: 'object' } },
             features: { type: 'array', items: { type: 'object' } },
             freeze: { type: 'boolean', description: 'design.review：冻结设计。' },

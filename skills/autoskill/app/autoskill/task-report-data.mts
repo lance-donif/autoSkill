@@ -1,7 +1,7 @@
 // Capture task-scoped report facts independently of spreadsheet templates.
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
-import * as candidatePublication from './candidate-publication.mts';
+import * as candidatePublication from './candidate-publication-core.mts';
 import { loginAccount } from './case-document.mts';
 import { crudCoverage } from './control-playbooks.mts';
 import { buildStructuredEvidence, evaluateCoverageEngine } from './coverage/index.mts';

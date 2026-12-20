@@ -16,14 +16,16 @@ export const LEVELS = Object.freeze({ info: 10, warn: 20, error: 30, off: 99 });
 export const SENSITIVE_KEYS = new Set([
   'password', 'passwd', 'passwords', 'secret', 'secrets', 'token',
   'access_token', 'refresh_token', 'authorization', 'cookie', 'cookies',
-  'set-cookie', 'api_key', 'apikey', 'credential', 'credentials',
+  'set-cookie', 'api_key', 'apikey', 'x-api-key', 'x-auth-token',
+  'x-access-token', 'session', 'sessionid', 'sid', 'credential', 'credentials',
 ]);
 
 const AUTH_TEXT = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi;
-const KV_TEXT = /((?:["']?(?:password|passwd|token|access_token|refresh_token|secret|api_key|apikey|credential|authorization|x-api-key|x-auth-token|x-access-token|cookie|cookies|set-cookie|session|sessionid|sid)["']?\s*[:=]\s*["']?))((?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+|[^\s&'",};]+(?:=[^\s&'",};]+)?)/gi;
-const JSON_SECRET_RE = /("(?:password|passwd|passwords|token|access_token|refresh_token|secret|secrets|api_key|apikey|cookie|cookies|set-cookie|authorization|credential|credentials|x-api-key|x-auth-token|x-access-token|session|sessionid|sid)"\s*:\s*")((?:[^"\\]|\\.)*)(")/gi;
+const JSON_SECRET_RE = /((["'])(?:password|passwd|passwords|token|access_token|refresh_token|secret|secrets|api_key|apikey|cookie|cookies|set-cookie|authorization|credential|credentials|x-api-key|x-auth-token|x-access-token|session|sessionid|sid)\2\s*:\s*(["']))((?:\\.|(?!\3)[^\\])*)\3/gi;
 const HEADER_SECRET_RE = /\b(Cookie|Set-Cookie|X-Api-Key|X-Auth-Token|X-Access-Token|Authorization)\s*:\s*([^\r\n]+)/gi;
+const KV_TEXT = /((?:["']?(?:password|passwd|passwords|token|access_token|refresh_token|secret|secrets|api_key|apikey|credential|credentials|authorization|x-api-key|x-auth-token|x-access-token|cookie|cookies|set-cookie|session|sessionid|sid)["']?\s*[:=]\s*["']?))((?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+|[^\s&'",};]+(?:=[^\s&'",};]+)?)/gi;
 const WRAPPER_FLAGS = new Set(['--input-base', '--runtime-context', '--session', '--host-session']);
+const GLOBAL_VALUED_FLAGS = new Set(['--root', '--workspace', '--format', '--output', '--project', '--env', '--account', '--profile', '--config']);
 export type LogLevel = keyof typeof LEVELS;
 type LogFields = Record<string, unknown>;
 interface ErrorLike {
@@ -53,7 +55,7 @@ function fileStamp(file: string): string {
   try {
     if (!isFile(file)) return '';
     const st = statSync(file);
-    return `${st.mtimeMs}:${st.size}`;
+    return `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino}`;
   } catch {
     return '';
   }
@@ -161,9 +163,9 @@ function shouldLog(level: string): boolean {
 export function scrubText(value: unknown, limit: number | null = null, root = workspace()): string {
   let cleaned = String(value)
     .replace(AUTH_TEXT, '$1 [REDACTED]')
-    .replace(KV_TEXT, '$1[REDACTED]')
     .replace(JSON_SECRET_RE, '$1[REDACTED]$3')
-    .replace(HEADER_SECRET_RE, '$1: [REDACTED]');
+    .replace(HEADER_SECRET_RE, '$1: [REDACTED]')
+    .replace(KV_TEXT, '$1[REDACTED]');
   for (const secretVal of savedSecretLiterals(root)) {
     if (cleaned.includes(secretVal)) cleaned = cleaned.replaceAll(secretVal, '[REDACTED]');
   }
@@ -219,13 +221,38 @@ function stripWrapperFlags(argv: ArrayLike<unknown>): string[] {
   return stripped.length ? stripped : tokens;
 }
 
-export function safeArgv(argv: ArrayLike<unknown>): string {
+function findCommandIndex(tokens: string[]): number {
+  let i = 0;
+  while (i < tokens.length) {
+    const tok = tokens[i] ?? '';
+    if (!tok.startsWith('-')) return i;
+    if (tok.includes('=')) {
+      i += 1;
+      continue;
+    }
+    if (GLOBAL_VALUED_FLAGS.has(tok.toLowerCase())) {
+      i += 2;
+      continue;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function isSensitiveFlagName(flagToken: string): boolean {
+  if (flagToken === '-p') return true;
+  const lower = flagToken.replace(/^-+/, '').toLowerCase();
+  return lower === 'value' || SENSITIVE_KEYS.has(lower) || SENSITIVE_KEYS.has(lower.replaceAll('-', '_'));
+}
+
+export function safeArgv(argv: ArrayLike<unknown>, root = workspace()): string {
   const tokens = stripWrapperFlags(argv);
   const sanitized: string[] = [];
   let redactNext = false;
-  const isSecretSet = tokens.length >= 2 && tokens[0] === 'secret' && tokens[1] === 'set';
-  const browserActionIdx = tokens[0] === 'browser'
-    ? tokens.findIndex((token, idx) => idx > 0 && !token.startsWith('-'))
+  const cmdIdx = findCommandIndex(tokens);
+  const isSecretSet = cmdIdx >= 0 && tokens[cmdIdx] === 'secret' && tokens[cmdIdx + 1] === 'set';
+  const browserActionIdx = cmdIdx >= 0 && tokens[cmdIdx] === 'browser'
+    ? tokens.findIndex((token, idx) => idx > cmdIdx && !token.startsWith('-'))
     : -1;
   const isBrowserInput = browserActionIdx > 0
     && (tokens[browserActionIdx] === 'fill' || tokens[browserActionIdx] === 'type');
@@ -236,31 +263,29 @@ export function safeArgv(argv: ArrayLike<unknown>): string {
       redactNext = false;
       continue;
     }
-    if (isSecretSet && index >= 3) {
+    if (isSecretSet && index >= cmdIdx + 3) {
       sanitized.push('[REDACTED]');
       continue;
     }
     if (isBrowserInput && index >= browserActionIdx + 1 && !token.startsWith('-')) {
       const safeTarget = index === browserActionIdx + 1
         && (/^@e\d+$/.test(token) || /^(css|xpath|testid|text|label|placeholder|role)=/.test(token) || token.startsWith('#') || token.startsWith('.'));
-      sanitized.push(safeTarget ? scrubText(token) : '[REDACTED]');
+      sanitized.push(safeTarget ? scrubText(token, null, root) : '[REDACTED]');
       continue;
     }
-    if (token.startsWith('--') && token.includes('=')) {
+    if (token.startsWith('-') && token.includes('=')) {
       const eq = token.indexOf('=');
       const key = token.slice(0, eq);
       const val = token.slice(eq + 1);
-      const lower = key.replace(/^-+/, '').toLowerCase();
-      sanitized.push(SENSITIVE_KEYS.has(lower) || lower === 'value' ? `${key}=[REDACTED]` : `${key}=${scrubText(val)}`);
+      sanitized.push(isSensitiveFlagName(key) ? `${key}=[REDACTED]` : `${key}=${scrubText(val, null, root)}`);
       continue;
     }
-    const lowerFlag = token.replace(/^-+/, '').toLowerCase();
-    if (token.startsWith('-') && (SENSITIVE_KEYS.has(lowerFlag) || lowerFlag === 'value')) {
+    if (token.startsWith('-') && isSensitiveFlagName(token)) {
       sanitized.push(token);
       redactNext = true;
       continue;
     }
-    sanitized.push(scrubText(token));
+    sanitized.push(scrubText(token, null, root));
   }
   const text = sanitized.join(' ');
   return text.length > 160 ? `${text.slice(0, 157)}...` : text;

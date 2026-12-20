@@ -400,9 +400,34 @@ function resolveBaseStateKind(stateCtx: PageStateContext): string {
   return 'page';
 }
 
-function buildBaseMetadata(stateCtx: PageStateContext, discoveryPayload: DbRow): DbRow {
+function inferInteractionProfile(controls: DbRow[], discoveryPayload: DbRow): string {
+  if (typeof discoveryPayload.interaction_profile === 'string' && discoveryPayload.interaction_profile.trim()) {
+    return discoveryPayload.interaction_profile.trim();
+  }
+  const hasFormInput = controls.some((c) => {
+    const kind = String(c.control_kind || '').toLowerCase();
+    const role = String(c.role || '').toLowerCase();
+    return ['input', 'textbox', 'textarea', 'select', 'combobox', 'number', 'date', 'file', 'checkbox', 'radio', 'switch'].includes(kind)
+      || ['textbox', 'spinbutton', 'combobox', 'checkbox', 'radio', 'switch'].includes(role);
+  });
+  const hasSubmit = controls.some((c) => {
+    const kind = String(c.control_kind || '').toLowerCase();
+    const role = String(c.role || '').toLowerCase();
+    const type = String(c.input_type || '').toLowerCase();
+    const label = String(c.label || '').toLowerCase();
+    return type === 'submit'
+      || ((kind === 'button' || role === 'button') && /(submit|save|confirm|login|sign\s*in|提交|保存|确认|登录)/i.test(label));
+  });
+  if (hasFormInput && hasSubmit) return 'form_workflow';
+  const activeCount = controls.filter((c) => c.in_global_nav !== true && String(c.control_kind || '').toLowerCase() !== 'display').length;
+  if (hasFormInput || activeCount >= 2) return 'stateful_widget';
+  return 'static_or_blank';
+}
+
+function buildBaseMetadata(stateCtx: PageStateContext, discoveryPayload: DbRow, baseControls: DbRow[] = []): DbRow {
   const meta: DbRow = {
     state_kind: resolveBaseStateKind(stateCtx),
+    interaction_profile: inferInteractionProfile(baseControls, discoveryPayload),
     dialogs: stateCtx.openDialogs,
     iframes_count: Array.isArray(discoveryPayload.iframes) ? discoveryPayload.iframes.length : 0,
     shadow_roots: Number(discoveryPayload.shadow_roots || 0),
@@ -462,7 +487,7 @@ function buildPageObjects(
     status: 'discovered',
     first_seen_at: ctx.stamp,
     last_seen_at: ctx.stamp,
-    metadata: buildBaseMetadata(ctx.stateCtx, discoveryPayload),
+    metadata: buildBaseMetadata(ctx.stateCtx, discoveryPayload, baseControls),
   };
 
   const pages: DbRow[] = [basePage];

@@ -1400,6 +1400,141 @@ export async function executeBrowserRaw(body: unknown, request: ActionHttpReques
         throw err;
       }
     }
+    if (
+      args[0] === 'inspect_dialog'
+      || args[0] === 'inspect_dialogs'
+      || args[0] === 'inspect_tab'
+      || args[0] === 'inspect_tabs'
+      || args[0] === 'inspect_menu'
+      || args[0] === 'inspect_menus'
+    ) {
+      try {
+        touchBrowserIdleTimer(browserSession);
+        const probeMode = args[0].includes('dialog') ? 'dialog' : (args[0].includes('tab') ? 'tab' : 'menu');
+        const targetSelector = args[1] && typeof args[1] === 'string' && !args[1].startsWith('--') ? args[1].trim() : '';
+        const probeScript = `JSON.stringify((async () => {
+          const mode = ${JSON.stringify(probeMode)};
+          const explicitSel = ${JSON.stringify(targetSelector)};
+          const blocked = [];
+          const origFetch = window.fetch;
+          const origXhrOpen = XMLHttpRequest.prototype.open;
+          const origXhrSend = XMLHttpRequest.prototype.send;
+          const origSubmit = HTMLFormElement.prototype.submit;
+          const isWrite = (m) => { const up = String(m || 'GET').toUpperCase(); return up !== 'GET' && up !== 'HEAD' && up !== 'OPTIONS'; };
+          window.fetch = function(input, init) {
+            const method = (init && init.method) || (input && input.method) || 'GET';
+            if (isWrite(method)) { blocked.push({ kind: 'fetch', method: String(method).toUpperCase() }); return Promise.reject(new Error('READ_ONLY_PROBE_ABORTED')); }
+            return origFetch.apply(this, arguments);
+          };
+          XMLHttpRequest.prototype.open = function(method) { this.__asProbeMethod = method; return origXhrOpen.apply(this, arguments); };
+          XMLHttpRequest.prototype.send = function() {
+            if (isWrite(this.__asProbeMethod)) { blocked.push({ kind: 'xhr', method: String(this.__asProbeMethod || '').toUpperCase() }); this.abort(); return; }
+            return origXhrSend.apply(this, arguments);
+          };
+          HTMLFormElement.prototype.submit = function() { blocked.push({ kind: 'form_submit', method: 'POST' }); };
+          const dangerRe = /(?:删除|移除|清空|销毁|提交|保存|发布|支付|下单|注销|退出|确认删除|delete|remove|destroy|purge|pay|logout|sign\\s*out|submit)/i;
+          const openModalSel = '[role="dialog"], [aria-modal="true"], dialog[open], .ant-modal, .ant-drawer, .el-dialog, .el-drawer';
+          const pickSel = (el) => {
+            if (el.getAttribute && el.getAttribute('data-testid')) return '[data-testid="' + el.getAttribute('data-testid') + '"]';
+            if (el.id) return '#' + el.id;
+            const name = el.getAttribute && el.getAttribute('name');
+            if (name) return el.tagName.toLowerCase() + '[name="' + name + '"]';
+            return el.tagName.toLowerCase();
+          };
+          const norm = (s) => String(s || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
+          const collectControls = (root, inDialog) => {
+            const out = [];
+            for (const el of root.querySelectorAll('input, select, textarea, button, a[href], [role="button"], [role="textbox"], [role="combobox"], [role="checkbox"], [role="radio"], [role="tab"], [role="menuitem"]')) {
+              if (!el.getClientRects || el.getClientRects().length === 0) continue;
+              const label = norm(el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.textContent || el.getAttribute('title'));
+              if (!label && !el.id && !el.getAttribute('name')) continue;
+              out.push({
+                tag: el.tagName.toLowerCase(),
+                role: el.getAttribute('role') || (el.tagName === 'INPUT' ? (el.type === 'checkbox' ? 'checkbox' : (el.type === 'radio' ? 'radio' : 'textbox')) : (el.tagName === 'SELECT' ? 'combobox' : (el.tagName === 'A' ? 'link' : 'button'))),
+                label,
+                selector: pickSel(el),
+                in_dialog: Boolean(inDialog),
+              });
+            }
+            return out.slice(0, 80);
+          };
+          let triggers = [];
+          if (explicitSel) {
+            const cleanSel = explicitSel.replace(/^css=/i, '');
+            const found = document.querySelector(cleanSel);
+            if (found) triggers = [found];
+          } else if (mode === 'dialog') {
+            triggers = Array.from(document.querySelectorAll('button, [role="button"]')).filter((el) => {
+              if (!el.getClientRects || el.getClientRects().length === 0) return false;
+              const t = norm(el.textContent || el.getAttribute('aria-label') || el.getAttribute('title'));
+              return t && !dangerRe.test(t) && /(?:新增|新建|创建|添加|编辑|修改|配置|详情|查看|弹窗|抽屉|过滤|筛选|导入|new|add|create|edit|config|detail|view|filter|modal|drawer|open)/i.test(t);
+            }).slice(0, 4);
+          } else if (mode === 'tab') {
+            triggers = Array.from(document.querySelectorAll('[role="tab"], .ant-tabs-tab, .el-tabs__item')).filter((el) => el.getClientRects && el.getClientRects().length > 0).slice(0, 6);
+          } else {
+            triggers = Array.from(document.querySelectorAll('[role="menuitem"], [aria-haspopup="menu"], .ant-dropdown-trigger')).filter((el) => el.getClientRects && el.getClientRects().length > 0).slice(0, 6);
+          }
+          const probed = [];
+          try {
+            for (const el of triggers) {
+              const label = norm(el.textContent || el.getAttribute('aria-label') || el.getAttribute('title') || pickSel(el));
+              const beforeIds = new Set(Array.from(document.querySelectorAll(openModalSel)));
+              try { el.click(); } catch {}
+              await new Promise((r) => setTimeout(r, 180));
+              const afterModals = Array.from(document.querySelectorAll(openModalSel)).filter((m) => m.getClientRects && m.getClientRects().length > 0);
+              const newModals = afterModals.filter((m) => !beforeIds.has(m));
+              const controls = mode === 'dialog' && newModals.length
+                ? newModals.flatMap((m) => collectControls(m, true))
+                : (afterModals.length ? afterModals.flatMap((m) => collectControls(m, true)) : collectControls(document, false));
+              probed.push({ trigger: label, selector: pickSel(el), opened_dialogs: newModals.length, controls });
+              if (newModals.length) {
+                for (const m of newModals) {
+                  const closeBtn = m.querySelector('[aria-label*="close" i], [aria-label*="关闭"], .ant-modal-close, .el-dialog__headerbtn, .ant-drawer-close');
+                  if (closeBtn && closeBtn.click) { try { closeBtn.click(); } catch {} }
+                }
+                document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+                await new Promise((r) => setTimeout(r, 100));
+              }
+            }
+          } finally {
+            window.fetch = origFetch;
+            XMLHttpRequest.prototype.open = origXhrOpen;
+            XMLHttpRequest.prototype.send = origXhrSend;
+            HTMLFormElement.prototype.submit = origSubmit;
+          }
+          return { mode, url: location.href, probed_count: probed.length, probed, blocked_writes: blocked, deep_controls: probed.flatMap((p) => p.controls.filter((c) => c.in_dialog)) };
+        })())`;
+        const evalOut: unknown = await agent.callAsync(browserSession, ['eval', '--stdin'], {
+          stdinText: probeScript,
+          ...(launch ? { launch } : {}),
+          timeout: Math.min(timeout, 30),
+        } as unknown as Parameters<typeof agent.callAsync>[2]);
+        const rawText = isRecord(evalOut) && typeof evalOut.result === 'string' ? evalOut.result : '';
+        let parsed: JsonRecord = {};
+        if (rawText) {
+          try {
+            const tmp: unknown = JSON.parse(rawText);
+            if (isRecord(tmp)) parsed = tmp;
+          } catch { parsed = { raw: rawText }; }
+        }
+        const deepControls = Array.isArray(parsed.deep_controls) ? parsed.deep_controls : [];
+        const effectivePid = projectId || browserDraft.readDraft(browserSession).project_id || '';
+        const curUrl = typeof parsed.url === 'string' && parsed.url ? parsed.url : (await readCurrentBrowserUrl(browserSession));
+        if (effectivePid && deepControls.length > 0 && curUrl) {
+          try {
+            inventoryMod.ingestDiscovery(effectivePid, {
+              url: curUrl,
+              visible_controls: deepControls,
+              dialogs: [{ count: deepControls.length, mode: probeMode }],
+            }, { url: curUrl, source: `inspect_${probeMode}` });
+          } catch { /* non-fatal ingest */ }
+        }
+        return { ok: true, data: parsed };
+      } catch (err) {
+        if (err instanceof agent.AgentError) return browserErrorResponse(err);
+        throw err;
+      }
+    }
     if (args[0] === 'diag') {
       try {
         touchBrowserIdleTimer(browserSession);

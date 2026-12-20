@@ -481,20 +481,28 @@ export class Request {
     this._req = rawReq;
     this._res = rawRes;
     this.method = (rawReq.method || 'GET').toUpperCase();
+    const remote = String(rawReq.socket?.remoteAddress || '');
+    const normalizedIp = remote.startsWith('::ffff:') ? remote.slice(7) : remote;
+    const isTls = Boolean((rawReq.socket as { encrypted?: boolean } | undefined)?.encrypted);
+    const trustProxy = process.env.AUTOSKILL_TRUST_PROXY === '1'
+      || normalizedIp === '127.0.0.1'
+      || normalizedIp === '::1';
+    const rawFwdProto = String(rawReq.headers['x-forwarded-proto'] || '').split(',')[0]?.trim().toLowerCase() ?? '';
+    const scheme = isTls
+      ? 'https'
+      : (trustProxy && (rawFwdProto === 'http' || rawFwdProto === 'https') ? rawFwdProto : 'http');
     const rawHost = rawReq.headers.host || '127.0.0.1';
     this.url = {
-      scheme: 'http',
+      scheme,
       path: parsedUrl.pathname,
       query: parsedUrl.search.replace(/^\?/, ''),
-      href: `http://${rawHost}${rawReq.url || '/'}`,
+      href: `${scheme}://${rawHost}${rawReq.url || '/'}`,
     };
     this.headers = new HeaderBag(rawReq.headers);
     this.path_params = { ...pathParams };
     this.pathParams = this.path_params;
     this.query_params = new QueryParams(parsedUrl.searchParams);
     this.queryParams = this.query_params;
-    const remote = String(rawReq.socket?.remoteAddress || '');
-    const normalizedIp = remote.startsWith('::ffff:') ? remote.slice(7) : remote;
     this.client = normalizedIp ? { host: normalizedIp } : null;
     this.state = {};
     this._body = null;

@@ -81,6 +81,12 @@ function itemId(item: unknown, fallbackPrefix: string, index: number): string {
 
 function isFeatureCovered(feat: Record<string, unknown>): boolean {
   const status = normStatus(feat.status);
+  if (feat.evidence_valid === false || feat.replay_verified === false || feat.cold_replay === false) {
+    return false;
+  }
+  if (PASS_STATUSES.has(status) && feat.self_reported === true && !feat.evidence_id && !feat.run_id) {
+    return false;
+  }
   return (
     feat.verified === true
     || feat.tested === true
@@ -153,11 +159,12 @@ function isExplicitlyFailedOrUnresolved(c: Record<string, unknown>): boolean {
 }
 
 function hasReplayVerification(c: Record<string, unknown>): boolean {
+  if (c.assertion_verified === false || c.evidence_valid === false) return false;
   return (
     c.replay_verified === true
     || c.cold_replay === true
     || c.evidence_valid === true
-    || c.verified === true
+    || (c.verified === true && Boolean(c.evidence_id || c.run_id || c.design_hash || c.evidence_design_hash))
   );
 }
 

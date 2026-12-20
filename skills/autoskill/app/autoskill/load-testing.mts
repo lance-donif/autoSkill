@@ -8,7 +8,8 @@ import { sha256File } from './files.mts';
 import * as loadReport from './load-report.mts';
 import * as paths from './paths.mts';
 import * as ir from './replay/ir.mts';
-import * as runner from './runner.mts';
+import { ENGINES, enqueue as enqueueRun, publicRunSync } from './runner-lifecycle.mts';
+import { buildPlan } from './runner-planning.mts';
 import * as runtimeLog from './runtime-log.mts';
 import * as taskContext from './task-context.mts';
 
@@ -199,7 +200,7 @@ export function prepare(projectId: string, caseIds: string[] | null = null, {
     throw new Error('显示浏览器窗口必须为布尔值');
   }
   const load: LoadConfig = { ...configuration(spec), worker_sha256: _worker_hash() };
-  if (![...runner.ENGINES, 'locust', 'http', 'node24'].includes(engine)) {
+  if (![...ENGINES, 'locust', 'http', 'node24'].includes(engine)) {
     throw new Error('压测引擎为 Locust');
   }
   if (caseIds !== null && (!Array.isArray(caseIds) || !caseIds.length || caseIds.some((v) => typeof v !== 'string' || !v))) {
@@ -210,7 +211,7 @@ export function prepare(projectId: string, caseIds: string[] | null = null, {
     apiOnly: true,
     inputs,
   }) as [Record<string, unknown>, FrozenManifestLike];
-  const plan = runner.buildPlan(manifest.selected, manifest.cases as Parameters<typeof runner.buildPlan>[1]) as Array<[string, ...unknown[]]>;
+  const plan = buildPlan(manifest.selected, manifest.cases as Parameters<typeof buildPlan>[1]) as Array<[string, ...unknown[]]>;
   const resources = manifest.selected.filter((key) => manifest.cases[key]?.extensions?.traffic === 'resource');
   if (resources.length) {
     throw new Error(`压测需要业务 API 用例；以下是页面资源请求：${resources.join('、')}`);
@@ -237,7 +238,7 @@ export function prepare(projectId: string, caseIds: string[] | null = null, {
 }
 
 export function enqueue(projectId: string, caseIds: string[] | null = null, options: PrepareOptions = {}) {
-  return runner.enqueue(prepare(projectId, caseIds, options));
+  return enqueueRun(prepare(projectId, caseIds, options));
 }
 
 function runWorkerProcess(runId: string, ownerPid: number): Promise<WorkerResult> {
@@ -456,7 +457,7 @@ function summarySync(run: RunRow, {
     const manifest = executionInputs.load(run) as FrozenManifestLike;
     const project = conn.prepare('SELECT name FROM projects WHERE id = ?').get(run.project_id) as { name?: string } | undefined;
     const pub = {
-      ...(runner.publicRunSync(values as Parameters<typeof runner.publicRunSync>[0], { state: values.state, taskStateMod: taskState }) as Record<string, unknown>),
+      ...(publicRunSync(values as Parameters<typeof publicRunSync>[0], { state: values.state, taskStateMod: taskState }) as Record<string, unknown>),
       case_ids: manifest.selected,
       load: { mode: 'performance', ...manifest.load },
       project_name: project?.name ?? run.project_id,

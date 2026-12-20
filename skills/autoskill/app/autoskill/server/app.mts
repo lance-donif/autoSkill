@@ -102,7 +102,7 @@ function readPackageVersion(): string {
       // Try next package manifest.
     }
   }
-  return '3.4.12';
+  return '3.4.13';
 }
 
 const __version__ = readPackageVersion();
@@ -190,7 +190,56 @@ export function isCenterLocalOnlyPath(trimmedPath: string): boolean {
     || trimmedPath.startsWith('/api/sync/')
     || trimmedPath === '/api/host'
     || trimmedPath.startsWith('/api/host/')
+    || trimmedPath === '/api/platform-accounts'
+    || trimmedPath.startsWith('/api/platform-accounts/')
+    || trimmedPath === '/api/platforms'
+    || trimmedPath.startsWith('/api/platforms/')
   );
+}
+
+function normalizeLocalAddr(addr: unknown): string {
+  const raw = String(addr || '').trim().toLowerCase();
+  return raw.startsWith('::ffff:') ? raw.slice(7) : raw;
+}
+
+function isAllowedCenterHost(reqHost: string, request: GuardRequestLike): boolean {
+  const hostLower = reqHost.toLowerCase();
+  if (LOCAL_HOSTS.has(hostLower)) return true;
+
+  const configuredAllowed = new Set<string>();
+  for (const part of (process.env.AUTOSKILL_ALLOWED_HOSTS || '').split(',')) {
+    const clean = part.trim().toLowerCase().replace(/^\[|\]$/g, '');
+    if (clean) configuredAllowed.add(clean);
+  }
+  const publicOriginKey = httpOrigin(process.env.AUTOSKILL_PUBLIC_ORIGIN || '');
+  if (publicOriginKey) {
+    configuredAllowed.add(originHost(publicOriginKey).toLowerCase());
+  }
+  if (configuredAllowed.size > 0) {
+    return configuredAllowed.has(hostLower);
+  }
+
+  const configuredBind = (process.env.AUTOSKILL_HOST || '').trim().toLowerCase();
+  if (configuredBind && configuredBind !== '0.0.0.0' && configuredBind !== '::' && hostLower === configuredBind) {
+    return true;
+  }
+  const socketLocal = normalizeLocalAddr(request._req?.socket?.localAddress);
+  if (socketLocal && socketLocal !== '0.0.0.0' && socketLocal !== '::' && hostLower === socketLocal) {
+    return true;
+  }
+  const clientHost = request.client?.host ?? '';
+  const trustProxy = process.env.AUTOSKILL_TRUST_PROXY === '1' || LOCAL_HOSTS.has(clientHost);
+  const fwdProto = (request.headers.get('x-forwarded-proto', '') ?? '').split(',')[0]?.trim().toLowerCase() ?? '';
+  return trustProxy && (fwdProto === 'http' || fwdProto === 'https');
+}
+
+function resolveEffectiveScheme(request: GuardRequestLike): string {
+  const clientHost = request.client?.host ?? '';
+  const trustProxy = process.env.AUTOSKILL_TRUST_PROXY === '1' || LOCAL_HOSTS.has(clientHost);
+  const fwdProto = (request.headers.get('x-forwarded-proto', '') ?? '').split(',')[0]?.trim().toLowerCase() ?? '';
+  if (request.url.scheme === 'https') return 'https';
+  if (trustProxy && (fwdProto === 'http' || fwdProto === 'https')) return fwdProto;
+  return request.url.scheme;
 }
 
 function makeRequestGuardMiddleware(dashboard: DashboardApp, port: number) {
@@ -198,7 +247,8 @@ function makeRequestGuardMiddleware(dashboard: DashboardApp, port: number) {
     const started = performance.now();
     const startedAt = new Date().toISOString();
     const authority = request.headers.get('host', '') ?? '';
-    const requestOrigin = httpOrigin(`${request.url.scheme}://${authority}`);
+    const effectiveScheme = resolveEffectiveScheme(request);
+    const requestOrigin = httpOrigin(`${effectiveScheme}://${authority}`);
     if (requestOrigin === null) return new JSONResponse({ detail: '请求地址无效' }, { status_code: 400 });
     const role = (dashboard.state as AppStateLike).role;
     const reqHost = originHost(requestOrigin);
@@ -215,10 +265,13 @@ function makeRequestGuardMiddleware(dashboard: DashboardApp, port: number) {
       const origin = request.headers.get('origin');
       const originKey = httpOrigin(origin);
       const allowed = role === 'center'
-        ? new Set([requestOrigin])
-        : new Set([...LOCAL_HOSTS].map((h) => `http:${h}:${port}`));
+        ? (isAllowedCenterHost(reqHost, request) ? new Set([requestOrigin]) : new Set<string>())
+        : new Set([...LOCAL_HOSTS].map((h) => `${effectiveScheme}:${h}:${port}`));
       if ((origin && (!originKey || !allowed.has(originKey))) || request.headers.get('sec-fetch-site') === 'cross-site') {
         return new JSONResponse({ detail: '拒绝跨站请求' }, { status_code: 403 });
+      }
+      if (role === 'center' && !isAllowedCenterHost(reqHost, request)) {
+        return new JSONResponse({ detail: '拒绝不可信 Host 写请求' }, { status_code: 403 });
       }
     }
     let sessionId: string | null = null;

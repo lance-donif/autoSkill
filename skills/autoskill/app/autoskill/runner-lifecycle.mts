@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { headed } from './browser-config.mts';
-import * as candidatePublication from './candidate-publication.mts';
+import * as candidatePublication from './candidate-publication-core.mts';
 import * as dataRefs from './data-refs.mts';
 import * as database from './database.mts';
 import * as executionInputs from './execution-inputs.mts';

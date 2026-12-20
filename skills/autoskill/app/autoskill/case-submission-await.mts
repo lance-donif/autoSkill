@@ -96,7 +96,7 @@ export async function awaitCandidateRuns(
   if (!Array.isArray(runIds) || !runIds.length) {
     return { runs: [], publication: null, diagnostics: [], timed_out: false };
   }
-  const cli = (cliMod ?? await import('./cli.mts')) as unknown as CliLike;
+  const cli = (cliMod ?? await import('./run-settlement.mts')) as unknown as CliLike;
   const runnerMod = (runner ?? await import('./runner.mts')) as unknown as RunnerLike;
   const summaryFn = cli.runSummary ?? cli.run_summary;
   const deadlineMs = performance.now() + Math.max(0, Number(waitSeconds)) * 1000;

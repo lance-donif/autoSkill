@@ -542,22 +542,71 @@ function computeProjectCoverage(
   const effectiveGapCounts = ensureGapCounts(filteredGaps);
   const effectiveOpenP0P1 = Number((asRecord(effectiveGapCounts.by_priority_counts).P0) ?? 0)
     + Number((asRecord(effectiveGapCounts.by_priority_counts).P1) ?? 0);
+  const completionGateRec = asRecord(gates.completion);
+  const completionGatePassed = completionGateRec.passed !== false;
+  const qaDepthPassed = qaDepthAudit?.passed !== false;
+  const mergedCaseIdSet = new Set(
+    mergedCases.map((c) => String(c.id ?? c.case_id ?? '')).filter(Boolean),
+  );
+  const failedCasesCount = executions.filter((e) => {
+    const cid = String(e.case_id ?? '');
+    if (mergedCaseIdSet.size > 0 && !mergedCaseIdSet.has(cid)) return false;
+    const st = String(e.status ?? '').trim().toLowerCase();
+    return st === 'fail' || st === 'failed';
+  }).length;
+  const ledgerRec = asRecord(entryLedger);
+  let unscannedEntriesCount = 0;
+  if (typeof ledgerRec.unscanned_count === 'number') {
+    unscannedEntriesCount = Math.max(0, ledgerRec.unscanned_count);
+  } else if (isJsonRecord(ledgerRec.entries)) {
+    const scannedRec = asRecord(ledgerRec.scanned);
+    const statusesRec = asRecord(ledgerRec.statuses);
+    for (const pathname of Object.keys(ledgerRec.entries)) {
+      if (scannedRec[pathname]) continue;
+      const st = String(asRecord(statusesRec[pathname]).status ?? '').toLowerCase();
+      if (st === 'unreachable' || st === 'error' || st === 'external' || st === 'duplicate' || st === 'scanned') continue;
+      unscannedEntriesCount += 1;
+    }
+  }
+  const frontierQueue = Array.isArray(asRecord(entryLedger).frontier_queue)
+    ? (asRecord(entryLedger).frontier_queue as unknown[]).length
+    : 0;
+  const frontierTruncated = Math.max(0, Number(asRecord(entryLedger).truncated_count ?? 0) || 0);
+  const frontierRemainingCount = frontierQueue + frontierTruncated;
   const canStop = activeRuns === 0
     && unexecutedCaseCount === 0
     && effectiveOpenP0P1 === 0
     && effectiveGapCounts.total === 0
-    && coverageChecklist.remaining_count === 0;
+    && coverageChecklist.remaining_count === 0
+    && unscannedEntriesCount === 0
+    && frontierRemainingCount === 0
+    && completionGatePassed
+    && qaDepthPassed
+    && failedCasesCount === 0;
   const gateLabel = activeRuns > 0
     ? 'RUNNING'
-    : (canStop ? 'VERIFIED' : (unexecutedCaseCount > 0 ? 'UNEXECUTED_CASES' : 'COVERAGE_GAP'));
+    : (canStop
+      ? 'VERIFIED'
+      : (executedCaseCount > 0 && failedCasesCount > 0
+        ? 'FAILED_CASES'
+        : (!completionGatePassed
+          ? 'COMPLETION_GATE_BLOCKED'
+          : (!qaDepthPassed
+            ? 'QA_DEPTH_FAILED'
+            : (unexecutedCaseCount > 0 ? 'UNEXECUTED_CASES' : 'COVERAGE_GAP')))));
   const summaryWithTruth = isJsonRecord(enrichedSummary)
     ? {
         ...enrichedSummary,
         executed_cases: executedCaseCount,
         unexecuted_cases: unexecutedCaseCount,
+        failed_cases: failedCasesCount,
         active_runs: activeRuns,
+        unscanned_entries: unscannedEntriesCount,
+        frontier_remaining: frontierRemainingCount,
+        qa_depth_passed: qaDepthPassed,
         gate: gateLabel,
         can_stop: canStop,
+        can_complete: canStop,
       }
     : enrichedSummary;
 
@@ -571,6 +620,11 @@ function computeProjectCoverage(
     summary: summaryWithTruth,
     gate: gateLabel,
     can_stop: canStop,
+    can_complete: canStop,
+    qa_depth_passed: qaDepthPassed,
+    unscanned_entries: unscannedEntriesCount,
+    frontier_remaining: frontierRemainingCount,
+    failed_cases: failedCasesCount,
     active_runs: activeRuns,
     executed_cases: executedCaseCount,
     unexecuted_cases: unexecutedCaseCount,

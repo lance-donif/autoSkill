@@ -1,7 +1,6 @@
 // autoSkill CLI: the only interface an agent needs. Every command prints one JSON object.
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
-import { dirname, extname, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import * as browserConfig from './browser-config.mts';
@@ -13,14 +12,14 @@ import * as contextService from './context-service.mts';
 import * as coverage from './coverage.mts';
 import * as dataStore from './data-store.mts';
 import * as database from './database.mts';
-import { isDirectory, isFile, isInside, readJsonStrict, sha256File } from './files.mts';
+import { doctor, verify } from './diagnostics-core.mts';
+import { isFile } from './files.mts';
 import * as knowledgeFiles from './knowledge.mts';
 import { maintenancePath, namedLockPath } from './locking.mts';
 import { tryLock } from './native-locks.mts';
 import * as paths from './paths.mts';
 import * as plan from './plan.mts';
 import * as planExecution from './plan-execution.mts';
-import * as platforms from './platforms.mts';
 import * as projects from './projects.mts';
 import * as qaCli from './qa-cli.mts';
 import * as agent from './recorder/agent.mts';
@@ -28,17 +27,19 @@ import * as session from './recorder/session.mts';
 import * as ir from './replay/ir.mts';
 import * as postman from './replay/postman.mts';
 import { StepError } from './replay/ui.mts';
+import { runSummary, settledExitCode, settleRuns, waitForRun } from './run-settlement.mts';
 import * as runner from './runner.mts';
 import * as runtimeLog from './runtime-log.mts';
 import * as secrets from './secrets.mts';
 import * as taskContext from './task-context.mts';
 import * as taskReports from './task-reports.mts';
-import * as taskState from './task-state.mts';
 import { createCliTelemetryRecorder } from './telemetry.mts';
 import {
   assertFormalRecordingStop,
   assertNoPostHocDesign,
 } from './testing/index.mts';
+
+export { doctor, runSummary, settledExitCode, settleRuns, verify, waitForRun };
 
 type Rec = Record<string, unknown>;
 type CliArgs = Rec & {
@@ -129,83 +130,6 @@ export function emit(value: unknown, code = 0): number {
   return code;
 }
 
-export function settledExitCode(runs: unknown, publication: unknown = null, timedOut = false): number {
-  const list = Array.isArray(runs) ? (runs as Rec[]) : [];
-  if (list.some((run) => run?.status === 'Fail')) return 1;
-  const pubRec = publication && typeof publication === 'object' ? (publication as Rec) : null;
-  const unpublished = pubRec?.unpublished && typeof pubRec.unpublished === 'object' ? (pubRec.unpublished as Rec) : {};
-  if (
-    timedOut
-    || list.some((run) => run?.status !== 'Pass')
-    || Object.keys(unpublished).length > 0
-  ) {
-    return 2;
-  }
-  return 0;
-}
-
-export function runSummary(run: Rec, { brief = false } = {}): Rec {
-  const rows = brief ? null : (database.rows('SELECT * FROM results WHERE run_id = ? ORDER BY id', [run.id as never]) as Rec[]);
-  const totals = taskState.runValues(run as Parameters<typeof taskState.runValues>[0], { results: rows as Parameters<typeof taskState.runValues>[1] extends { results?: infer R } ? R : never }) as Rec;
-  const recorded = (totals.recorded_counts && typeof totals.recorded_counts === 'object' ? totals.recorded_counts : {}) as Rec;
-  const blocked = rows !== null
-    ? rows.filter((item) => !item.prerequisite && item.status === 'Blocked').length
-    : (run.status !== 'Cancelled' ? Number(recorded.blocked || 0) : 0);
-  const passed = Number(totals.passed || 0);
-  const failed = Number(totals.failed || 0);
-  const notRun = Number(totals.not_run || 0);
-  const total = Number(run.total || 0);
-  const executed = total > 0 ? Math.min(total, passed + failed) : passed + failed;
-  const statusStr = String(run.status ?? '');
-  const summary: Rec = {
-    run_id: run.id,
-    status: run.status,
-    status_text: STATUS_TEXT[statusStr] ?? run.status,
-    state: totals.state,
-    engine: run.engine,
-    total,
-    executed,
-    passed,
-    failed,
-    blocked,
-    not_run: notRun,
-    reason: run.reason,
-    environment_id: run.environment_id || '',
-    environment_name: run.environment_name || '',
-    account_id: run.account_id || '',
-    account_label: run.account_label || '',
-  };
-  if (rows !== null) {
-    summary.results = rows.map((row) => {
-      const state = taskState.result(row as Parameters<typeof taskState.result>[0]) as { outcome: string; [key: string]: unknown };
-      return {
-        case_id: row.case_id,
-        title: row.case_title,
-        kind: row.kind,
-        status: (taskState.CASE_STATUS as Readonly<Record<string, string>>)[state.outcome],
-        prerequisite: Boolean(row.prerequisite),
-        ms: row.duration_ms,
-        detail: row.actual || row.reason,
-        state,
-      };
-    });
-  }
-  if (Object.hasOwn(run, 'test_report')) {
-    let report = run.test_report;
-    if (brief && report && typeof report === 'object') {
-      const reportRec = report as Rec;
-      const filtered: Rec = {};
-      for (const key of ['report_id', 'status', 'excel', 'markdown', 'bugs', 'reason', 'error', 'retryable']) {
-        if (Object.hasOwn(reportRec, key)) filtered[key] = reportRec[key];
-      }
-      report = filtered;
-    }
-    summary.test_report = report;
-  }
-  if (Object.hasOwn(run, 'publication')) summary.publication = run.publication;
-  return summary;
-}
-
 function readSecretValue(args: CliArgs): string {
   if (args.value !== null && args.value !== undefined) return String(args.value);
   const line = readAllStdin().split(/\r?\n/, 1)[0] ?? '';
@@ -242,123 +166,6 @@ export function exportPostman(projectId: string, out: string | null = null): Rec
     fill_in_before_running: envValues.filter((v) => v.type === 'secret').map((v) => v.key),
     note: '凭据值没有导出；在 Postman 环境里填写上面列出的变量后按顺序运行',
   };
-}
-
-export function verify(): Rec & { ok: boolean } {
-  const manifestFile = join(paths.VENDOR, 'runtime-manifest.json');
-  if (!isFile(manifestFile)) throw new Error('没有找到随包运行时清单；verify 只适用于完整离线包');
-  const manifestObj = readJsonStrict(manifestFile) as Rec;
-  const manifest = (manifestObj.files && typeof manifestObj.files === 'object' ? manifestObj.files : {}) as Rec;
-  const missing: string[] = [];
-  const changed: string[] = [];
-  const vendorRoot = resolve(paths.VENDOR);
-  for (const [name, expected] of Object.entries(manifest)) {
-    const file = resolve(vendorRoot, name);
-    if (!isInside(vendorRoot, file) || !isFile(file)) {
-      missing.push(name);
-    } else if (sha256File(file) !== expected) {
-      changed.push(name);
-    }
-  }
-  return { ok: !missing.length && !changed.length, files: Object.keys(manifest).length, missing: missing.slice(0, 20), changed: changed.slice(0, 20) };
-}
-
-const STATIC_MIME: Readonly<Record<string, string>> = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.svg': 'image/svg+xml',
-};
-
-async function launchCheck(): Promise<Record<string, string>> {
-  const site = join(paths.SKILL, 'examples', 'ticket-desk', 'web');
-  const server = createServer((req, res) => {
-    const reqPath = (req.url || '/').split('?')[0] ?? '/';
-    const rel = reqPath === '/' ? 'index.html' : reqPath.replace(/^\/+/, '');
-    const file = resolve(site, rel);
-    if (!isInside(resolve(site), file) || !isFile(file)) {
-      res.writeHead(404).end();
-      return;
-    }
-    const body = readFileSync(file);
-    res.writeHead(200, { 'Content-Type': STATIC_MIME[extname(file)] || 'application/octet-stream', 'Content-Length': String(body.length) });
-    res.end(body);
-  });
-  await new Promise<void>((done) => server.listen(0, '127.0.0.1', () => done()));
-  const addr = server.address();
-  const port = addr && typeof addr === 'object' ? addr.port : 0;
-  const base = `http://127.0.0.1:${port}`;
-  const config = { base_url: base, allowed_origins: [base], timeout_seconds: 20 };
-  const report: Record<string, string> = {};
-  try {
-    for (const engine of runner.ENGINES) {
-      let driver: { reset: () => Promise<unknown>; goto: (u: string) => Promise<unknown>; title: () => Promise<string>; close: () => Promise<unknown> } | null = null;
-      try {
-        driver = (await runner.makeDriver(engine, config)) as unknown as { reset: () => Promise<unknown>; goto: (u: string) => Promise<unknown>; title: () => Promise<string>; close: () => Promise<unknown> } | null;
-        if (!driver) continue;
-        await driver.reset();
-        await driver.goto(base + '/');
-        const title = await driver.title();
-        report[engine] = title.includes('工单') ? 'ok' : `页面标题不符：${title}`;
-      } catch (error) {
-        report[engine] = `启动失败：${errMsg(error).slice(0, 1800)}`;
-      } finally {
-        if (driver) {
-          try { await driver.close(); } catch { /* ignore driver close failure */ }
-        }
-      }
-    }
-  } finally {
-    await new Promise<void>((done) => server.close(() => done()));
-  }
-  return report;
-}
-
-export async function doctor(launch = false): Promise<Rec & { ok: boolean }> {
-  const platformInfo = platforms.systemInfo();
-  const modules = platforms.checkPackages();
-  const chrome = browserConfig.chrome();
-  const report: Rec & { ok: boolean } = {
-    ok: false,
-    platform: platformInfo,
-    bundled_runtime: isDirectory(paths.VENDOR),
-    chrome,
-    recorder: 'playwright',
-    node: process.versions.node,
-    modules,
-    workspace: String(paths.workspace()),
-    log_file: String(runtimeLog.logPath()),
-    network: '不联网、不下载、不检查更新',
-  };
-  if (process.env.AUTOSKILL_BRIDGE === 'off') {
-    report.executed_by = 'autoSkill 后台服务（发起命令的进程在受限沙箱里，已自动转交）';
-  }
-  const problems = platforms.runtimeProblems(platformInfo as unknown as Parameters<typeof platforms.runtimeProblems>[0]);
-  for (const [name, ok] of Object.entries(modules)) {
-    if (!ok) problems.push(name);
-  }
-  if (!chrome) {
-    problems.push('chrome');
-    report.browser_error = browserConfig.missingChromeMessage();
-  }
-  if (launch && !problems.length && chrome) {
-    const versions = platforms.binaryStatus(chrome) as Rec & { ok?: boolean };
-    report.browser_versions = versions;
-    if (!versions.ok) problems.push('请查看 browser_versions');
-  }
-  if (launch && !problems.length) {
-    const browserLaunch = await launchCheck();
-    report.browser_launch = browserLaunch;
-    for (const [engine, result] of Object.entries(browserLaunch)) {
-      if (result !== 'ok') problems.push(`${engine} 浏览器`);
-    }
-  }
-  report.ok = problems.length === 0;
-  if (problems.length) {
-    report.missing = problems;
-    report.hint = '请使用匹配系统和 CPU 的完整包；Linux / UOS 先运行 sh setup-linux.sh；缺失的部分不会联网下载';
-  }
-  return report;
 }
 
 function inputJson(args: CliArgs): unknown {
@@ -418,88 +225,6 @@ function dispatchContext(args: CliArgs): CliResult {
     prompt: String(args.requirement ?? args.prompt ?? ''),
     prdPath: prdPath ?? undefined,
   } as Parameters<typeof contextService.resolveContext>[1]), 0];
-}
-
-export async function waitForRun(runId: string, deadlineMs: number): Promise<[Rec, boolean]> {
-  let lastRecover = performance.now();
-  let finishedSince: number | null = null;
-  let recoveredOnFinish = false;
-  while (true) {
-    const run = database.one('SELECT * FROM runs WHERE id = ?', [runId] as unknown as Parameters<typeof database.one>[1]) as Rec | null | undefined;
-    if (!run) throw new Error('运行不存在');
-    const now = performance.now();
-    let promptRecover = false;
-    if (database.FINISHED.includes(String(run.status))) {
-      const receipt = candidatePublication.receipt(runId);
-      if (receipt === null || receipt.complete) return [run, false];
-      if (finishedSince === null) {
-        finishedSince = now;
-      } else if (!recoveredOnFinish && now - finishedSince >= 1500) {
-        promptRecover = true;
-        recoveredOnFinish = true;
-      }
-    }
-    if (now >= deadlineMs) return [run, true];
-    const inFinishGrace = finishedSince !== null && now - finishedSince < 1500;
-    if (promptRecover || (!inFinishGrace && now - lastRecover >= 5000)) {
-      await runner.recoverRuns();
-      lastRecover = now;
-      if (promptRecover) {
-        const receipt = candidatePublication.receipt(runId);
-        if (receipt === null || receipt.complete) return [run, false];
-      }
-    }
-    await delay(Math.min(300, Math.max(50, deadlineMs - now)));
-  }
-}
-
-export async function settleRuns(target: Rec, waitSeconds: unknown, { assignAll = false, ensureReport = false } = {}): Promise<number> {
-  const runIds = Array.isArray(target.run_ids) ? (target.run_ids as string[]) : [];
-  if (!runIds.length) {
-    return settledExitCode([], target.publication ?? target, false);
-  }
-  const deadlineMs = performance.now() + Math.max(0, Number(waitSeconds)) * 1000;
-  let timedOut = false;
-  const runsOut: Rec[] = [];
-  const lastIndex = runIds.length - 1;
-  for (const [idx, runId] of runIds.entries()) {
-    const [run, oneTimeout] = await waitForRun(runId, deadlineMs);
-    timedOut = timedOut || oneTimeout;
-    if (!oneTimeout && run && database.FINISHED.includes(String(run.status))) {
-      try {
-        for (const [, , folder] of candidatePublication.designBindings(run as Parameters<typeof candidatePublication.designBindings>[0])) {
-          if (folder) plan.sync({ quiet: true, folder: String(folder), runId: String(run.id) });
-        }
-      } catch {
-        // Worker sync handles non-plan runs; ignore unmapped folders.
-      }
-    }
-    const pubRun = await runner.publicRun(run as Parameters<typeof runner.publicRun>[0]) as Rec;
-    if (ensureReport && idx === lastIndex) {
-      try {
-        pubRun.test_report = !oneTimeout ? taskReports.forRun(runId) : taskReports.get(`run_${runId}`);
-      } catch (error) {
-        pubRun.test_report = { status: 'unavailable', reason: errMsg(error) };
-      }
-    }
-    runsOut.push(runSummary(pubRun, { brief: true }));
-  }
-  target.runs = runsOut;
-  const lastRunId = runIds[lastIndex] ?? '';
-  const pub = candidatePublication.receipt(lastRunId) as Rec | null;
-  if (pub !== null) {
-    if (assignAll) Object.assign(target, pub);
-    target.status = pub.status ?? target.status;
-    target.published_ids = [...(Array.isArray(pub.published_ids) ? pub.published_ids : [])];
-    target.unpublished = { ...(pub.unpublished && typeof pub.unpublished === 'object' ? (pub.unpublished as Rec) : {}) };
-    target.publication = pub;
-  } else {
-    target.publication ??= null;
-    target.published_ids ??= [];
-    target.unpublished ??= {};
-  }
-  target.timed_out = timedOut;
-  return settledExitCode(runsOut, pub ?? target, timedOut);
 }
 
 async function dispatchCase(args: CliArgs): Promise<CliResult> {

@@ -576,6 +576,17 @@ function mergeByKey<T extends object>(
   return [...map.values()];
 }
 
+function isSameProject(
+  saved: unknown,
+  incomingProjectId: string | null,
+  incomingAgentId: string | null = null,
+): boolean {
+  const savedRec = asRecord(saved);
+  if (!savedRec) return false;
+  if (incomingAgentId && savedRec.agent_id && incomingAgentId !== savedRec.agent_id) return false;
+  return Boolean(incomingProjectId && savedRec.project_id && incomingProjectId === savedRec.project_id);
+}
+
 export function isSameScope(
   saved: unknown,
   incomingProjectId: string | null,
@@ -692,6 +703,7 @@ function applyIdentityFields(
   incomingProjectId: string | null,
   incomingTaskId: string | null,
   incomingAgentId: string | null,
+  inheritedCoverageMode: 'targeted' | 'full_coverage' | null = null,
 ): void {
   if (incomingProjectId) merged.project_id = incomingProjectId;
   if (incomingTaskId) merged.task_id = incomingTaskId;
@@ -709,7 +721,7 @@ function applyIdentityFields(
   if (goal) merged.goal = goal;
   else Reflect.deleteProperty(merged, 'goal');
 
-  const coverageMode = extractCoverageMode(source, prior?.coverage_mode ?? null);
+  const coverageMode = extractCoverageMode(source, prior?.coverage_mode ?? inheritedCoverageMode);
   if (coverageMode) merged.coverage_mode = coverageMode;
   else Reflect.deleteProperty(merged, 'coverage_mode');
 
@@ -770,12 +782,27 @@ export function compactionCheckpoint(source: unknown, saved: unknown = null): Un
   const incomingProjectId = resolveIncomingProjectId(source, incomingBase);
   const incomingTaskId = extractTaskId(source);
   const incomingAgentId = extractAgentId(source);
+  const savedRec = asRecord(saved);
   const prior = isSameScope(saved, incomingProjectId, incomingTaskId, incomingAgentId)
-    ? asRecord(saved)
+    ? savedRec
     : null;
+  const inheritedCoverageMode =
+    !prior
+    && isSameProject(savedRec, incomingProjectId, incomingAgentId)
+    && savedRec?.coverage_mode === 'full_coverage'
+      ? 'full_coverage'
+      : null;
   const merged = mergeLifecycleState(prior, incomingBase) || (prior ? { ...prior } : {});
 
-  applyIdentityFields(merged, prior, source, incomingProjectId, incomingTaskId, incomingAgentId);
+  applyIdentityFields(
+    merged,
+    prior,
+    source,
+    incomingProjectId,
+    incomingTaskId,
+    incomingAgentId,
+    inheritedCoverageMode,
+  );
   applyCaseAndWriteLists(merged, prior, source);
 
   const nextAction = buildNextActionHint(merged, source);

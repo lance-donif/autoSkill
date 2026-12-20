@@ -3,10 +3,16 @@
 export const COVERAGE_MODES = Object.freeze(['targeted', 'full_coverage'] as const);
 export type CoverageMode = (typeof COVERAGE_MODES)[number];
 
-const FULL_COVERAGE_RE = /完整测试|全站测试|全面测试|full[\s_-]?coverage|entire\s+site|all\s+pages/i;
+const EXPLICIT_FULL_COVERAGE_RE = /完整测试|全站测试|全面测试|全量测试|全面验收|全系统验收|full[\s_-]?coverage|entire\s+site|all\s+pages/i;
+const EXPLICIT_TARGETED_RE = /(?:只|仅)(?:测|测试|验证|检查|回归|看|针对|排查)|单独(?:测|测试|验证)|targeted|single[\s_-]?page|smoke[\s_-]?only/i;
+const PROJECT_LEVEL_FULL_RE = /(?:测试|验收|测一遍|测完|巡检)(?:这[个套]|整[个套])?(?:项目|系统|站点|应用|平台|网站)|(?:这[个套]|整[个套])(?:项目|系统|站点|应用|平台|网站).{0,12}(?:所有|全部|完整|全面|都测|测一遍|验收)|(?:所有|全部)(?:模块|功能|页面|菜单|路由).{0,8}(?:都测|测一遍|测完|测试|验收|覆盖)|test\s+(?:this|the)\s+(?:whole\s+|entire\s+)?(?:project|system|app|application|site)|all\s+(?:modules|features)/i;
 
 export function detectCoverageMode(text: string): CoverageMode {
-  return FULL_COVERAGE_RE.test(String(text || '')) ? 'full_coverage' : 'targeted';
+  const input = String(text || '').trim();
+  if (!input) return 'targeted';
+  if (EXPLICIT_FULL_COVERAGE_RE.test(input)) return 'full_coverage';
+  if (EXPLICIT_TARGETED_RE.test(input)) return 'targeted';
+  return PROJECT_LEVEL_FULL_RE.test(input) ? 'full_coverage' : 'targeted';
 }
 
 export function normalizeCoverageMode(value: unknown): CoverageMode {

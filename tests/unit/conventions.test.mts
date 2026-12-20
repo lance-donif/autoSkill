@@ -146,7 +146,7 @@ describe('Repository conventions & Tear layered architecture', () => {
       change('SKILL.md', '只验正文不算', '正文即可');
       change('SKILL.md', '勿重复翻页', '重复翻页');
       change('SKILL.md', '导航单列', '导航');
-      change('SKILL.md', '清零后', '随后');
+      change('SKILL.md', '清零且`can_stop:true`后', '随后');
       change('SKILL.md', '禁共用', '共用');
       change('SKILL.md', '枚举逐项', '枚举抽测');
       change('SKILL.md', '逐例核断言', '核断言');

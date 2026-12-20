@@ -238,39 +238,54 @@ export async function start(
 
   await withWorkspace(root, () => runnerMod.enqueue(prepared));
 
-  const result = withNamedLock('execution-request', executionInputs.canonical([scope, idempotencyKey]).toString('utf8'), () => (
-    withConnection((connection) => {
-      connection.exec('BEGIN IMMEDIATE');
-      try {
-        const prev = findReceipt(connection, scope, idempotencyKey);
-        if (prev) {
-          connection.prepare('DELETE FROM runs WHERE id = ?').run(prepared.id);
-          matchReceipt(prev, digest);
-          const v = view(connection, prev);
+  let result: Rec;
+  try {
+    result = withNamedLock('execution-request', executionInputs.canonical([scope, idempotencyKey]).toString('utf8'), () => (
+      withConnection((connection) => {
+        connection.exec('BEGIN IMMEDIATE');
+        try {
+          const prev = findReceipt(connection, scope, idempotencyKey);
+          if (prev) {
+            matchReceipt(prev, digest);
+            connection.prepare('DELETE FROM runs WHERE id = ?').run(prepared.id);
+            const v = view(connection, prev);
+            connection.exec('COMMIT');
+            return v;
+          }
+          const receipt: ReceiptRow = {
+            id: newId('execution-request'),
+            scope,
+            idempotency_key: idempotencyKey,
+            payload_hash: digest,
+            payload: executionInputs.canonical(normalized).toString('utf8'),
+            run_id: prepared.id,
+            created_at: now(),
+          };
+          connection.prepare(
+            'INSERT INTO execution_requests (id,scope,idempotency_key,payload_hash,payload,run_id,created_at) VALUES (?,?,?,?,?,?,?)',
+          ).run(receipt.id, receipt.scope, receipt.idempotency_key, receipt.payload_hash, String(receipt.payload), receipt.run_id, receipt.created_at);
+          const v = view(connection, receipt);
           connection.exec('COMMIT');
           return v;
+        } catch (error) {
+          if (connection.isTransaction) connection.exec('ROLLBACK');
+          throw error;
         }
-        const receipt: ReceiptRow = {
-          id: newId('execution-request'),
-          scope,
-          idempotency_key: idempotencyKey,
-          payload_hash: digest,
-          payload: executionInputs.canonical(normalized).toString('utf8'),
-          run_id: prepared.id,
-          created_at: now(),
-        };
+      }, { root })
+    ), root);
+  } catch (error) {
+    // Ensure the orphaned queued run row is removed outside the rolled-back transaction.
+    try {
+      withConnection((connection) => {
         connection.prepare(
-          'INSERT INTO execution_requests (id,scope,idempotency_key,payload_hash,payload,run_id,created_at) VALUES (?,?,?,?,?,?,?)',
-        ).run(receipt.id, receipt.scope, receipt.idempotency_key, receipt.payload_hash, String(receipt.payload), receipt.run_id, receipt.created_at);
-        const v = view(connection, receipt);
-        connection.exec('COMMIT');
-        return v;
-      } catch (error) {
-        if (connection.isTransaction) connection.exec('ROLLBACK');
-        throw error;
-      }
-    }, { root })
-  ), root);
+          'DELETE FROM runs WHERE id = ? AND NOT EXISTS (SELECT 1 FROM execution_requests WHERE run_id = ?)',
+        ).run(prepared.id, prepared.id);
+      }, { root });
+    } catch {
+      // Preserve the original conflict/transaction error.
+    }
+    throw error;
+  }
 
   const runObj = isRecord(result.run) ? result.run : null;
   if (result.state === 'accepted' && runObj && !FINISHED.includes(String(runObj.status ?? ''))) {

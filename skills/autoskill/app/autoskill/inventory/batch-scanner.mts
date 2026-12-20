@@ -1107,6 +1107,92 @@ async function scanSingleUrl(
     const rawDisc = (await page
       .evaluate(discoveryFn)
       .catch(() => ({ title: '', visible_controls: [], file_inputs: [], tabs_and_menus: [], dialogs: [], iframes: [], shadow_roots: 0 }))) as RawDiscoveryPayload;
+    // Bounded read-only probe for safe dialog/tab triggers while aborting all non-GET/HEAD writes.
+    const probedDialogControls: ScanControlLike[] = [];
+    const probedDialogs: unknown[] = [];
+    try {
+      const writeBlocker = async (route: { request(): { method(): string }; abort(): Promise<void>; continue(): Promise<void> }): Promise<void> => {
+        const method = route.request().method().toUpperCase();
+        if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+          await route.abort().catch(() => { /* ignore */ });
+          return;
+        }
+        await route.continue().catch(() => { /* ignore */ });
+      };
+      await page.route('**/*', writeBlocker);
+      try {
+        const probeResult = await page.evaluate(async () => {
+          const doc = (globalThis as unknown as DomWindowLike).document;
+          const dangerRe = /(?:删除|移除|清空|销毁|提交|保存|发布|支付|下单|注销|退出|确认删除|delete|remove|destroy|purge|pay|logout|sign\s*out|submit)/i;
+          const openTriggerRe = /(?:新增|新建|创建|添加|编辑|修改|配置|详情|查看|弹窗|抽屉|筛选|new|add|create|edit|config|detail|view|filter|modal|drawer)/i;
+          const modalSel = '[role="dialog"], [aria-modal="true"], dialog[open], .ant-modal, .ant-drawer, .el-dialog, .el-drawer';
+          const norm = (s: unknown): string => String(s || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+          const pickSel = (el: DomElementLike): string => {
+            const tid = el.getAttribute('data-testid');
+            if (tid) return `[data-testid="${tid}"]`;
+            if (el.id) return `#${el.id}`;
+            const nm = el.getAttribute('name');
+            if (nm) return `${el.tagName.toLowerCase()}[name="${nm}"]`;
+            return el.tagName.toLowerCase();
+          };
+          const buttons = doc.querySelectorAll ? Array.from(doc.querySelectorAll('button, [role="button"], [role="tab"]')) : [];
+          const candidates = buttons.filter((el) => {
+            const rects = el.getClientRects ? el.getClientRects().length : 1;
+            if (!rects) return false;
+            const role = (el.getAttribute('role') || '').toLowerCase();
+            const label = norm(el.getAttribute('aria-label') || el.textContent || el.getAttribute('title'));
+            if (!label || dangerRe.test(label)) return false;
+            return role === 'tab' || openTriggerRe.test(label);
+          }).slice(0, 3);
+          const deepControls: Array<Record<string, unknown>> = [];
+          const dialogsFound: Array<Record<string, unknown>> = [];
+          for (const trig of candidates) {
+            const trigLabel = norm(trig.getAttribute('aria-label') || trig.textContent || trig.getAttribute('title'));
+            const before = new Set(doc.querySelectorAll ? Array.from(doc.querySelectorAll(modalSel)) : []);
+            try { (trig as unknown as { click?: () => void }).click?.(); } catch { /* ignore */ }
+            await new Promise((r) => setTimeout(r, 120));
+            const after = doc.querySelectorAll ? Array.from(doc.querySelectorAll(modalSel)) : [];
+            const newlyOpened = after.filter((m) => !before.has(m) && (m.getClientRects ? m.getClientRects().length > 0 : true));
+            for (const modal of newlyOpened) {
+              const fields = modal.querySelectorAll ? Array.from(modal.querySelectorAll('input, select, textarea, button, [role="button"], [role="textbox"], [role="combobox"], [role="checkbox"]')) : [];
+              let count = 0;
+              for (const f of fields) {
+                if (f.getClientRects && f.getClientRects().length === 0) continue;
+                const fl = norm(f.getAttribute('aria-label') || f.getAttribute('placeholder') || f.textContent || f.getAttribute('title'));
+                if (!fl && !f.id && !f.getAttribute('name')) continue;
+                deepControls.push({
+                  tag: f.tagName.toLowerCase(),
+                  role: f.getAttribute('role') || (f.tagName === 'INPUT' ? 'textbox' : (f.tagName === 'SELECT' ? 'combobox' : 'button')),
+                  label: fl,
+                  selector: pickSel(f),
+                  in_dialog: true,
+                  trigger: trigLabel,
+                });
+                count += 1;
+              }
+              if (count > 0) dialogsFound.push({ trigger: trigLabel, control_count: count });
+              const closeBtn = modal.querySelector?.('[aria-label*="close" i], [aria-label*="关闭"], .ant-modal-close, .el-dialog__headerbtn, .ant-drawer-close');
+              if (closeBtn) {
+                try { (closeBtn as unknown as { click?: () => void }).click?.(); } catch { /* ignore */ }
+              }
+            }
+          }
+          return { deepControls: deepControls.slice(0, 60), dialogsFound };
+        }).catch(() => ({ deepControls: [], dialogsFound: [] }));
+        if (Array.isArray(probeResult.deepControls)) {
+          probedDialogControls.push(...(probeResult.deepControls as ScanControlLike[]));
+        }
+        if (Array.isArray(probeResult.dialogsFound)) {
+          probedDialogs.push(...probeResult.dialogsFound);
+        }
+      } finally {
+        await page.unroute('**/*', writeBlocker).catch(() => { /* ignore */ });
+      }
+    } catch { /* passive dialog probe must never abort page scan */ }
+    if (probedDialogControls.length > 0) {
+      rawDisc.visible_controls = [...(rawDisc.visible_controls || []), ...probedDialogControls];
+      rawDisc.dialogs = [...(rawDisc.dialogs || []), ...probedDialogs];
+    }
     const structInfo: StructInfoResult = await page
       .evaluate(PAGE_STRUCTURE_INSPECT_FN)
       .catch((): StructInfoResult => ({

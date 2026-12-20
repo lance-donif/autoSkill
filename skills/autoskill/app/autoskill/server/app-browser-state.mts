@@ -362,7 +362,7 @@ export function resolveOrAutoBindProject({
 }
 
 export function buildUnplannedRouteHint(routePath: string): string {
-  return `检测到进入新子页(${routePath})：仅针对当前目标功能的纵向子页(配置页/详情页/发布页)，禁止直接退回列表！请先调 ["discover"] 扫全本页控件，再调 autoskill_task(operation="plan.append") 追加本页用例并继续往下测完闭环（严禁横向漫游其他无关一级菜单页面）`;
+  return `检测到进入新子页(${routePath})：请先调 ["discover"] 或 inventory.scan 扫全本页控件并补录 entry_ledger，再调 autoskill_task(operation="design.append") 追加本页特征/场景/用例并重冻（design.review freeze:true），最后执行并验真闭环；严禁直接退回列表或跳过冻结。`;
 }
 
 export const _discoveredPlaybooksCache = new Map<string, Map<string, DiscoveredPlaybook[]>>();
@@ -1035,11 +1035,30 @@ export async function computeDshStepStatus(
     const publishedCases = toFiniteCount(sum.published_cases);
     const scopeDone = toFiniteCount(scope?.done);
     const verifiedCount = toFiniteCount(sum.verified ?? scope?.verified);
-    const effectiveDesignCases = Math.max(toFiniteCount(designCases), publishedCases);
+    let sqliteDesignCases = 0;
+    if (designCases === 0 && effectiveProjectId) {
+      try {
+        const dpRow = database.one(
+          "SELECT state_json FROM task_lifecycles WHERE project_id = ? ORDER BY updated_at DESC LIMIT 1",
+          [effectiveProjectId],
+        ) as { state_json?: unknown } | null;
+        if (typeof dpRow?.state_json === 'string' && dpRow.state_json.trim()) {
+          const parsed: unknown = JSON.parse(dpRow.state_json);
+          const parsedRec = asRecord(parsed) ? parsed : null;
+          const designRec = parsedRec && asRecord(parsedRec.design) ? parsedRec.design : null;
+          const cases = designRec?.cases;
+          if (Array.isArray(cases)) sqliteDesignCases = cases.length;
+        }
+      } catch { /* ignore */ }
+    }
+    const effectiveDesignCases = toFiniteCount(designCases) || sqliteDesignCases;
     const effectiveExecutedCases = Math.max(toFiniteCount(sum.executed_cases), verifiedCount, scopeDone);
+    const unscannedEntries = toFiniteCount(sum.unscanned_entries);
+    const frontierRemaining = toFiniteCount(sum.frontier_remaining);
+    const unverifiedFrozenCases = toFiniteCount(sum.unverified_frozen_cases);
     const baseGate = typeof sum.gate === 'string' && sum.gate ? sum.gate : 'READ_ONLY';
     // Cases verified at save time leave nothing staged, yet the session still owes the report that delivers them.
-    const reportDue = designCases === 0 && baseGate !== 'BLOCKED' ? Number(activeDraft?.unreported ?? 0) : 0;
+    const reportDue = effectiveDesignCases === 0 && baseGate !== 'BLOCKED' ? Number(activeDraft?.unreported ?? 0) : 0;
     const activeRoute = activeDraft?.last_url ? observedTestIds.routeKey(activeDraft.last_url) : '';
     const draftSteps = Array.isArray(activeDraft?.steps) ? activeDraft.steps.filter(asRecord) : [];
     // Navigated to another page (or sub-frame tab) by clicks only, and no saved path leads there yet.
@@ -1082,8 +1101,18 @@ export async function computeDshStepStatus(
       ...(pathHint ? { path_hint: true } : {}),
       ...(unsavedAfterPass ? { unsaved_after_pass: true } : {}),
       unverified_writes: Number(sum.unverified_writes ?? 0),
+      unscanned_entries: unscannedEntries,
+      frontier_remaining: frontierRemaining,
+      unverified_frozen_cases: unverifiedFrozenCases,
       gate: reportDue > 0 && baseGate !== 'PENDING_VERIFY' ? 'PENDING_REPORT' : baseGate,
-      can_stop: Boolean(sum.can_stop && !unplannedRoute && reportDue === 0),
+      can_stop: Boolean(
+        sum.can_stop
+        && !unplannedRoute
+        && reportDue === 0
+        && unscannedEntries === 0
+        && frontierRemaining === 0
+        && unverifiedFrozenCases === 0
+      ),
       ...(reportDue > 0 ? { report_due: reportDue } : {}),
       browser_open: browserSession ? agent.controllerPid(browserSession) !== null : false,
       ...(draftHasAssertion && !assertFailed ? { required_next: requiredNext } : {}),

@@ -171,6 +171,12 @@ interface SweepDeps {
   jobs?: { sweep?: (opts: { maxAgeDays: number; root: string }) => unknown } | null;
 }
 
+let registeredJobsSweeper: SweepDeps['jobs'] = null;
+
+export function registerJobsSweeper(sweeper: SweepDeps['jobs']): void {
+  registeredJobsSweeper = sweeper ?? null;
+}
+
 export async function sweep({ maxAgeDays = 7, root = workspace(), nowMs = Date.now(), deps = {} }: { maxAgeDays?: number; root?: string; nowMs?: number; deps?: SweepDeps } = {}) {
   const cutoffMs = nowMs - maxAgeDays * 86400 * 1000;
   const removed: string[] = [];
@@ -196,7 +202,7 @@ export async function sweep({ maxAgeDays = 7, root = workspace(), nowMs = Date.n
     }
   }
 
-  const jobsMod = deps.jobs || (await import('./server/jobs.mts').catch(() => null)) as SweepDeps['jobs'];
+  const jobsMod = deps.jobs ?? registeredJobsSweeper;
   let sweptJobs = 0;
   if (jobsMod && typeof jobsMod.sweep === 'function') {
     sweptJobs = Number(await jobsMod.sweep({ maxAgeDays, root })) || 0;

@@ -522,6 +522,21 @@ class ConcurrencyTrialApp {
         design_version: frozen.design_version,
       };
     }
+    if (target === PHASES.COMPLETED) {
+      this.inRoot(() => {
+        const dp = testingMod.getDesignPlan(this.project.id, { taskId: this.taskId, root: this.root }) as unknown as DesignPlanState;
+        for (const c of dp.cases) {
+          const cid = c.case_id || c.id;
+          if (!cid) continue;
+          testingMod.recordCaseVerification(
+            this.project.id,
+            cid,
+            { status: 'Pass', designVersion: current.design_version, designHash: current.design_hash },
+            { taskId: this.taskId, root: this.root },
+          );
+        }
+      });
+    }
     const next = this.inRoot(() =>
       testingMod.transitionLifecycle(this.project.id, target, { taskId: this.taskId, root: this.root }),
     ) as ConcurrencyLifecycle;

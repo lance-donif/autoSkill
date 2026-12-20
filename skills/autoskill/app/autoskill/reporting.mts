@@ -1,7 +1,7 @@
 // Excel workbook and Markdown summary for a project: its cases and what the latest replay of each showed.
 import { existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import * as candidatePublication from './candidate-publication.mts';
+import * as candidatePublication from './candidate-publication-core.mts';
 import { missingFunctionalFields } from './case-document.mts';
 import * as caseFolders from './case-folders.mts';
 import * as dataRefs from './data-refs.mts';

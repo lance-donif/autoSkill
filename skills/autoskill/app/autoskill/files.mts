@@ -185,6 +185,26 @@ function compareKeys(left: string, right: string): number {
 
 export function stableJson(value: unknown): string {
   if (Array.isArray(value)) return '[' + value.map(stableJson).join(',') + ']';
+  if (value instanceof Date) {
+    return Number.isFinite(value.getTime()) ? JSON.stringify({ $type: 'Date', value: value.toISOString() }) : '{"$type":"Date","value":null}';
+  }
+  if (value instanceof RegExp) {
+    return `{"$type":"RegExp","flags":${JSON.stringify(value.flags)},"source":${JSON.stringify(value.source)}}`;
+  }
+  if (value instanceof Set) {
+    const items = Array.from(value, (item) => stableJson(item)).sort(compareKeys);
+    return `{"$type":"Set","values":[${items.join(',')}]}`;
+  }
+  if (value instanceof Map) {
+    const entries = Array.from(value.entries(), ([k, v]) => [stableJson(k), stableJson(v)] as const)
+      .sort(([left], [right]) => compareKeys(left, right))
+      .map(([k, v]) => `[${k},${v}]`);
+    return `{"$type":"Map","entries":[${entries.join(',')}]}`;
+  }
+  if (ArrayBuffer.isView(value)) {
+    const view = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    return `{"$type":${JSON.stringify(value.constructor.name)},"base64":${JSON.stringify(Buffer.from(view).toString('base64'))}}`;
+  }
   if (isRecord(value)) {
     return '{'
       + Object.keys(value)

@@ -514,6 +514,7 @@ function scanBrowserCapabilities(resolvedRoot: string, appBundle: AppBundle): {
   ].join('\n');
   addRegexCaptures(subcommands, rawBrowserCode, /\bargs\[0\]\s*[!=]==\s*'([a-z][\w-]*)'/g);
   for (const setName of [
+    'RAW_ALLOWED_COMMANDS',
     'RAW_TARGETED_NO_VAL',
     'RAW_TARGETED_WITH_VAL',
     'RAW_INTERACTIVE_OPS',
@@ -976,10 +977,16 @@ function computeCapabilityDiffs(
 
 export async function scanAllCapabilities({ root = REPO_ROOT }: { root?: string } = {}) {
   const resolvedRoot = resolve(root);
-  const appSrc = readFileSync(
-    resolve(resolvedRoot, 'skills/autoskill/app/autoskill/server/app.mts'),
-    'utf8',
-  );
+  const appBundleFiles = [
+    'server/app.mts',
+    'server/app-common.mts',
+    'server/app-browser-state.mts',
+    'server/app-browser-actions.mts',
+    'server/app-browser-page.mts',
+  ];
+  const appSrc = appBundleFiles
+    .map((rel) => readFileSync(resolve(resolvedRoot, 'skills/autoskill/app/autoskill', rel), 'utf8'))
+    .join('\n');
   const appBundle: AppBundle = {
     appSrc,
     appFns: extractNamedBlocks(appSrc, { skipPrefix: 'register' }),

@@ -30,6 +30,7 @@ const JSON_MODE = process.argv.includes('--json');
 const SCAN_ROOTS = [
   'skills/autoskill/app/autoskill',
   'plugin',
+  'preview',
 ];
 
 interface LayerRule {
@@ -111,7 +112,7 @@ function toPosix(p: string): string {
   return p.split(path.sep).join('/');
 }
 
-function collectMjsFiles(absDir: string): string[] {
+function collectMjsFiles(absDir: string, includeJs = false): string[] {
   if (!fs.existsSync(absDir)) return [];
   const results: string[] = [];
   const stack: string[] = [absDir];
@@ -123,7 +124,10 @@ function collectMjsFiles(absDir: string): string[] {
       const fullPath = path.join(current, entry.name);
       if (entry.isDirectory()) {
         stack.push(fullPath);
-      } else if (entry.isFile() && (entry.name.endsWith('.mts') || entry.name.endsWith('.mjs'))) {
+      } else if (
+        entry.isFile()
+        && (entry.name.endsWith('.mts') || entry.name.endsWith('.mjs') || (includeJs && entry.name.endsWith('.js')))
+      ) {
         results.push(fullPath);
       }
     }
@@ -590,7 +594,7 @@ function printSummaryTable(theorems: GraphTheorem[]): void {
 function main(): void {
   const absFiles: string[] = [];
   for (const relRoot of SCAN_ROOTS) {
-    absFiles.push(...collectMjsFiles(path.join(REPO_ROOT, relRoot)));
+    absFiles.push(...collectMjsFiles(path.join(REPO_ROOT, relRoot), relRoot === 'preview'));
   }
   const vertices = [...new Set(absFiles.map((f) => toPosix(path.relative(REPO_ROOT, f))))].sort();
   const vertexSet = new Set(vertices);

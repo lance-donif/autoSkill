@@ -55,6 +55,7 @@ export interface ScenarioObligation {
   name: string;
   method: string;
   input: string;
+  input_keys?: string[];
   expected: string;
   source: string;
   page?: string;
@@ -204,6 +205,7 @@ interface DeclaredScenario {
   option: string;
   method: string;
   input: string;
+  input_keys?: string[];
   expected: string;
   source: string;
   boundary_ids: string[];
@@ -547,6 +549,21 @@ function normalizeType(raw: unknown, fallbackMethod: unknown = '', expectOutcome
   return '正常';
 }
 
+const RICH_FEATURE_KINDS = new Set<FeatureKind>(['input', 'enum', 'toggle']);
+const WEAK_FEATURE_KINDS = new Set<FeatureKind>(['action', 'link', 'display']);
+
+function inferFeatureKind(
+  raw: Record<string, unknown>,
+  constraints: Record<string, unknown>[],
+  options: string[],
+): FeatureKind {
+  if (raw.kind) return normalizeKind(raw.kind);
+  if (raw.input_type || raw.role) return normalizeKind(raw.input_type || raw.role);
+  if (options.length > 0 || (Array.isArray(raw.enum) && raw.enum.length > 0)) return 'enum';
+  if (constraints.some(hasExplicitBoundConstraint)) return 'input';
+  return 'action';
+}
+
 function createFeatureRecord(
   key: string,
   id: string,
@@ -556,6 +573,7 @@ function createFeatureRecord(
   designedFlag: boolean,
 ): FeatureRecord {
   const constraints = toConstraintList(raw.constraints, name);
+  const options = toStringList(raw.options ?? raw.enum);
   const rules = cleanText(raw.rules);
   const hasUnknown = Boolean(raw.constraints_unknown)
     || UNKNOWN_RULE_PATTERN.test(rules)
@@ -564,7 +582,7 @@ function createFeatureRecord(
     feature_id: id || key,
     name,
     module: cleanText(raw.module) || '未分组',
-    kind: raw.kind ? normalizeKind(raw.kind) : (raw.input_type || raw.role ? normalizeKind(raw.input_type || raw.role) : 'action'),
+    kind: inferFeatureKind(raw, constraints, options),
     page: cleanText(raw.page ?? raw.route ?? raw.url ?? raw.page_id),
     source: cleanText(raw.source) || source,
     sources: [cleanText(raw.source) || source],
@@ -572,7 +590,7 @@ function createFeatureRecord(
     designed: designedFlag,
     rules,
     controls: toStringList(raw.controls),
-    options: toStringList(raw.options),
+    options,
     constraints,
     boundaries: Array.isArray(raw.boundaries) ? raw.boundaries : [],
     equivalence_classes: Array.isArray(raw.equivalence_classes) ? raw.equivalence_classes : [],
@@ -588,7 +606,9 @@ function createFeatureRecord(
 }
 
 const INTERACTIVE_CONTROL_KINDS = new Set([
-  'input', 'select', 'textarea', 'button', 'a', 'checkbox', 'switch', 'combobox', 'slider', 'radio',
+  'input', 'textbox', 'spinbutton', 'searchbox', 'number', 'date', 'datetime-local',
+  'email', 'url', 'tel', 'password', 'file', 'range', 'select', 'textarea',
+  'button', 'a', 'checkbox', 'switch', 'combobox', 'slider', 'radio', 'enum', 'toggle',
 ]);
 
 function missingScenariosForKindDowngrade(feature: FeatureRecord, declaredKind: FeatureKind): string[] {
@@ -634,7 +654,9 @@ function mergeFeatureIntoExisting(
   if (raw.kind || raw.input_type || raw.role) {
     const nextKind = normalizeKind(raw.kind || raw.input_type || raw.role);
     const fromInventory = existing.sources.includes('inventory') || existing.source === 'inventory';
-    if (fromInventory && existing.kind !== 'display' && nextKind === 'display') {
+    const isDisplayDowngrade = fromInventory && existing.kind !== 'display' && nextKind === 'display';
+    const isRichToWeakDowngrade = fromInventory && RICH_FEATURE_KINDS.has(existing.kind) && WEAK_FEATURE_KINDS.has(nextKind);
+    if (isDisplayDowngrade || isRichToWeakDowngrade) {
       const missingScenarios = missingScenariosForKindDowngrade(existing, nextKind);
       recordKindConflict(existing, {
         code: 'FEATURE_KIND_DOWNGRADE_CONFLICT',
@@ -642,7 +664,7 @@ function mergeFeatureIntoExisting(
         inventory_kind: existing.kind,
         declared_kind: nextKind,
         missing_scenarios: missingScenarios,
-        message: `功能点 ${existing.feature_id} 来自 inventory（kind=${existing.kind}），禁止降级为 display（缺失场景：${missingScenarios.join(', ') || '无'}）`,
+        message: `功能点 ${existing.feature_id} 来自 inventory（kind=${existing.kind}），禁止降级为 ${nextKind}（缺失场景：${missingScenarios.join(', ') || '无'}）`,
       });
     } else {
       existing.kind = nextKind;
@@ -796,23 +818,26 @@ export function checkKindConsistency(
     if (!interactiveToken) continue;
     const inventoryKind = normalizeKind(interactiveToken);
     for (const feat of features) {
-      if (feat.kind !== 'display' || feat.out_of_scope) continue;
+      if (feat.out_of_scope) continue;
+      const isDisplayDowngrade = feat.kind === 'display';
+      const isRichToWeakDowngrade = RICH_FEATURE_KINDS.has(inventoryKind) && (feat.kind === 'link' || feat.kind === 'action');
+      if (!isDisplayDowngrade && !isRichToWeakDowngrade) continue;
       if (!controlMatchesFeature(ctrl, feat)) continue;
-      const key = `${feat.feature_id}:${inventoryKind}`;
+      const key = `${feat.feature_id}:${inventoryKind}:${feat.kind}`;
       if (seen.has(key)) continue;
       seen.add(key);
       const missingScenarios = missingScenariosForKindDowngrade(
         { ...feat, kind: inventoryKind },
-        'display',
+        feat.kind,
       );
       const ctrlLabel = cleanText(ctrl.label ?? ctrl.name ?? ctrl.control_id) || interactiveToken;
       conflicts.push({
         code: 'FEATURE_KIND_DOWNGRADE_CONFLICT',
         feature_id: feat.feature_id,
         inventory_kind: inventoryKind,
-        declared_kind: 'display',
+        declared_kind: feat.kind,
         missing_scenarios: missingScenarios,
-        message: `交互控件「${ctrlLabel}」（${interactiveToken} -> ${inventoryKind}）被声明为 display（功能点 ${feat.feature_id}，缺失场景：${missingScenarios.join(', ') || '无'}）`,
+        message: `交互控件「${ctrlLabel}」（${interactiveToken} -> ${inventoryKind}）被声明为 ${feat.kind}（功能点 ${feat.feature_id}，缺失场景：${missingScenarios.join(', ') || '无'}）`,
       });
     }
   }
@@ -885,8 +910,11 @@ export function deriveFeatureObligations({
   const consistencyConflicts = checkKindConsistency(results, inventoryControls);
   if (consistencyConflicts.length > 0) {
     const byFeature = new Map(results.map((f) => [f.feature_id, f]));
+    const byCanon = new Map(
+      results.map((f): [string, FeatureObligation] => [canonFeatureKey(f.feature_id), f]).filter(([k]) => Boolean(k)),
+    );
     for (const conflict of consistencyConflicts) {
-      const feat = byFeature.get(conflict.feature_id);
+      const feat = byFeature.get(conflict.feature_id) ?? byCanon.get(canonFeatureKey(conflict.feature_id));
       if (feat) recordKindConflict(feat, conflict);
     }
   }
@@ -967,13 +995,32 @@ function requiredSlotsForFeature(feature: FeatureObligation): RequiredSlot[] {
   }));
 }
 
+function inputValueMatchesTarget(sc: DeclaredScenario, target: string): boolean {
+  const raw = String(sc.input || '');
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  const looksLikeObject = (sc.input_keys && sc.input_keys.length > 0)
+    || (trimmed.startsWith('{') && trimmed.endsWith('}'));
+  if (looksLikeObject) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (isRecord(parsed)) {
+        return Object.values(parsed).some((v) => String(v ?? '').toLowerCase().includes(target));
+      }
+    } catch {
+      // fall through to raw substring match for non-JSON strings
+    }
+  }
+  return raw.toLowerCase().includes(target);
+}
+
 function findMatchingDeclaredScenario(slot: RequiredSlot, declaredScenarios: DeclaredScenario[]): DeclaredScenario | null {
   if (slot.option) {
     const target = slot.option.toLowerCase();
     const directOpt = declaredScenarios.find((sc) => (
       (sc.option && sc.option.toLowerCase() === target)
       || sc.name.toLowerCase().includes(target)
-      || String(sc.input || '').toLowerCase().includes(target)
+      || inputValueMatchesTarget(sc, target)
       || String(sc.expected || '').toLowerCase().includes(target)
     ));
     if (directOpt) return directOpt;
@@ -1020,6 +1067,7 @@ function toDeclaredScenario(sc: unknown, fid: string, featureName: string): Decl
   if (!isRecord(sc)) return null;
   const sid = cleanText(sc.id ?? sc.scenario_id);
   if (!sid) return null;
+  const inputKeys = isRecord(sc.input) ? Object.keys(sc.input) : undefined;
   const rawInput = isRecord(sc.input) ? JSON.stringify(sc.input) : cleanText(sc.input);
   const partitionHint = inferPartitionTypeAndOption(sc);
   const explicitType = cleanText(sc.type ?? sc.kind ?? sc.category) || partitionHint.type;
@@ -1032,6 +1080,7 @@ function toDeclaredScenario(sc: unknown, fid: string, featureName: string): Decl
     option: cleanText(sc.option) || partitionHint.option,
     method: cleanText(sc.method),
     input: rawInput,
+    ...(inputKeys && inputKeys.length > 0 ? { input_keys: inputKeys } : {}),
     expected: cleanText(sc.expected ?? sc.expect_outcome),
     source: cleanText(sc.source) || 'design',
     boundary_ids: toStringList(sc.boundary_ids),
@@ -1118,6 +1167,7 @@ function buildScenarioObligationEntry(
       name: matched.name,
       method: matched.method || slot.method,
       input: matched.input,
+      ...(matched.input_keys ? { input_keys: matched.input_keys } : {}),
       expected: matched.expected,
       source: matched.source || feat.source,
       ...loc,
@@ -1199,6 +1249,7 @@ export function deriveScenarioObligations({
         name: sc.name,
         method: sc.method || 'functional',
         input: sc.input,
+        ...(sc.input_keys ? { input_keys: sc.input_keys } : {}),
         expected: sc.expected,
         source: sc.source || feat.source,
         ...featureLocationMeta(feat),
@@ -1331,8 +1382,10 @@ function boundariesFromConstraint(feature: FeatureObligation, constraint: unknow
   if (maxSizeText && !UNKNOWN_RULE_PATTERN.test(maxSizeText)) {
     addPoint('file_oversize', `超过大小上限(${maxSizeText})`, maxSizeText);
   }
-  if (out.length === 0 && cleanText(constraint.rule) && !UNKNOWN_RULE_PATTERN.test(cleanText(constraint.rule))) {
-    addPoint('rule', cleanText(constraint.rule), '');
+  const ruleText = cleanText(constraint.rule)
+    || (cleanText(constraint.kind).toLowerCase() === 'rule' ? cleanText(constraint.value) : '');
+  if (out.length === 0 && ruleText && !UNKNOWN_RULE_PATTERN.test(ruleText)) {
+    addPoint('rule', ruleText, cleanText(constraint.value));
   }
   return out;
 }
@@ -1403,17 +1456,44 @@ export function deriveBoundaryObligations({
         addedForFeature = true;
       }
     }
-    if (!addedForFeature && feat.kind === 'input' && feat.rules && !feat.constraints_unknown) {
-      const boundarySc = scenarios.find((sc) => sc.feature_id === feat.feature_id && sc.scenario_type === '边界');
-      addBoundary({
-        id: boundarySc ? `B:${boundarySc.scenario_id}` : `${feat.feature_id}:边界`,
-        feature_id: feat.feature_id,
-        scenario_id: boundarySc?.scenario_id || null,
-        field: feat.name,
-        label: `${feat.name} 边界规则(${feat.rules})`,
-        rule: feat.rules,
-        source: feat.source,
-      }, feat);
+    if (!addedForFeature && feat.kind === 'input' && !feat.constraints_unknown) {
+      if (feat.rules) {
+        const featCanon = canonFeatureKey(feat.feature_id);
+        const boundarySc = scenarios.find((sc) => (
+          (sc.feature_id === feat.feature_id || (featCanon && canonFeatureKey(sc.feature_id) === featCanon))
+          && sc.scenario_type === '边界'
+        ));
+        addBoundary({
+          id: boundarySc ? `B:${boundarySc.scenario_id}` : `${feat.feature_id}:边界`,
+          feature_id: feat.feature_id,
+          scenario_id: boundarySc?.scenario_id || null,
+          field: feat.name,
+          label: `${feat.name} 边界规则(${feat.rules})`,
+          rule: feat.rules,
+          source: feat.source,
+        }, feat);
+      } else if (!feat.out_of_scope) {
+        addBoundary({
+          id: `${feat.feature_id}:B:0:empty`,
+          feature_id: feat.feature_id,
+          scenario_id: null,
+          field: feat.name,
+          label: `${feat.name} 基线边界(空值/空白)`,
+          value: '',
+          rule: 'baseline_empty',
+          source: feat.source,
+        }, feat);
+        addBoundary({
+          id: `${feat.feature_id}:B:0:max_len`,
+          feature_id: feat.feature_id,
+          scenario_id: null,
+          field: feat.name,
+          label: `${feat.name} 基线边界(超长输入)`,
+          value: '',
+          rule: 'baseline_max_len',
+          source: feat.source,
+        }, feat);
+      }
     }
   }
 

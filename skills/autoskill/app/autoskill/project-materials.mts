@@ -5,7 +5,7 @@ import { basename, dirname, extname, join, posix, relative, resolve as resolvePa
 import { now } from './database.mts';
 import * as domain from './domain.mts';
 import { atomicWrite, isFile, isInside, sha256, sha256File, stripBom } from './files.mts';
-import { relativePath as checkKnowledgeRelativePath } from './knowledge.mts';
+import { relativePath as checkKnowledgeRelativePath } from './knowledge-path.mts';
 import { withProjectLock } from './locking.mts';
 import { withWorkspace, workspace } from './paths.mts';
 import { getProject, projectPath } from './projects.mts';

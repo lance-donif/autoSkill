@@ -4,7 +4,7 @@ import { spawn as spawnChild, type ChildProcess } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import * as candidatePublication from './candidate-publication.mts';
+import * as candidatePublication from './candidate-publication-core.mts';
 import * as dataRefs from './data-refs.mts';
 import * as database from './database.mts';
 import * as executionInputs from './execution-inputs.mts';
