@@ -21,6 +21,8 @@ export const SENSITIVE_KEYS = new Set([
 
 const AUTH_TEXT = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi;
 const KV_TEXT = /((?:["']?(?:password|passwd|token|access_token|refresh_token|secret|api_key|apikey|credential|authorization|x-api-key|x-auth-token|x-access-token|cookie|cookies|set-cookie|session|sessionid|sid)["']?\s*[:=]\s*["']?))((?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+|[^\s&'",};]+(?:=[^\s&'",};]+)?)/gi;
+const JSON_SECRET_RE = /("(?:password|passwd|passwords|token|access_token|refresh_token|secret|secrets|api_key|apikey|cookie|cookies|set-cookie|authorization|credential|credentials|x-api-key|x-auth-token|x-access-token|session|sessionid|sid)"\s*:\s*")((?:[^"\\]|\\.)*)(")/gi;
+const HEADER_SECRET_RE = /\b(Cookie|Set-Cookie|X-Api-Key|X-Auth-Token|X-Access-Token|Authorization)\s*:\s*([^\r\n]+)/gi;
 const WRAPPER_FLAGS = new Set(['--input-base', '--runtime-context', '--session', '--host-session']);
 export type LogLevel = keyof typeof LEVELS;
 type LogFields = Record<string, unknown>;
@@ -157,7 +159,11 @@ function shouldLog(level: string): boolean {
 }
 
 export function scrubText(value: unknown, limit: number | null = null, root = workspace()): string {
-  let cleaned = String(value).replace(AUTH_TEXT, '$1 [REDACTED]').replace(KV_TEXT, '$1[REDACTED]');
+  let cleaned = String(value)
+    .replace(AUTH_TEXT, '$1 [REDACTED]')
+    .replace(KV_TEXT, '$1[REDACTED]')
+    .replace(JSON_SECRET_RE, '$1[REDACTED]$3')
+    .replace(HEADER_SECRET_RE, '$1: [REDACTED]');
   for (const secretVal of savedSecretLiterals(root)) {
     if (cleaned.includes(secretVal)) cleaned = cleaned.replaceAll(secretVal, '[REDACTED]');
   }

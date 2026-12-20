@@ -583,16 +583,39 @@ theorem wal_dirty_invalidates_scrub_cache (cached current : ScrubCacheKey)
 /-! ## 20. Declared-Size Tight Inflate Bound (P1-4 Follow-up) -/
 
 def effectiveMaxOutput (maxEntryBytes declaredFileSize : Nat) : Nat :=
-  Nat.min maxEntryBytes declaredFileSize
+  Nat.max 1 (Nat.min maxEntryBytes declaredFileSize)
 
-/-- Any inflated stream strictly larger than declaredFileSize exceeds effectiveMaxOutput,
-    so zlib terminates without allocating past declaredFileSize. -/
-theorem inflated_exceeding_declared_size_rejected
-    (maxEntryBytes declaredFileSize actualUncompressed : Nat)
-    (hOver : actualUncompressed > declaredFileSize) :
-    actualUncompressed > effectiveMaxOutput maxEntryBytes declaredFileSize := by
+/-- node:zlib requires maxOutputLength >= 1; clamping with Nat.max 1 prevents ERR_OUT_OF_RANGE on 0-byte deflated entries. -/
+theorem effective_max_output_pos (maxEntryBytes declaredFileSize : Nat) :
+    effectiveMaxOutput maxEntryBytes declaredFileSize ≥ 1 := by
   unfold effectiveMaxOutput
-  exact Nat.lt_of_le_of_lt (Nat.min_le_right maxEntryBytes declaredFileSize) hOver
+  exact Nat.le_max_left 1 _
+
+/-- Combined rejection: if declaredFileSize >= 1 and actual > declaredFileSize, zlib aborts;
+    if declaredFileSize = 0 and actual >= 1, either zlib aborts (actual > 1) or post-inflate length check rejects (actual = 1). -/
+theorem inflated_exceeding_declared_rejected_combined
+    (maxEntryBytes declaredFileSize actual : Nat)
+    (hOver : actual > declaredFileSize) :
+    actual > effectiveMaxOutput maxEntryBytes declaredFileSize ∨
+      (declaredFileSize = 0 ∧ actual = 1 ∧ actual ≠ declaredFileSize) := by
+  unfold effectiveMaxOutput
+  by_cases hZero : declaredFileSize = 0
+  · subst hZero
+    by_cases hOne : actual = 1
+    · right; exact ⟨rfl, hOne, by omega⟩
+    · left
+      change actual > Nat.max 1 (Nat.min maxEntryBytes 0)
+      have hMinZ : Nat.min maxEntryBytes 0 = 0 := Nat.le_antisymm (Nat.min_le_right _ _) (Nat.zero_le _)
+      rw [hMinZ]
+      have hMax1 : Nat.max 1 0 = 1 := rfl
+      rw [hMax1]
+      omega
+  · left
+    have hPos : 1 ≤ declaredFileSize := by omega
+    have hMin : Nat.min maxEntryBytes declaredFileSize ≤ declaredFileSize := Nat.min_le_right _ _
+    have hMax : Nat.max 1 (Nat.min maxEntryBytes declaredFileSize) ≤ declaredFileSize :=
+      Nat.max_le.mpr ⟨hPos, hMin⟩
+    exact Nat.lt_of_le_of_lt hMax hOver
 
 /-! ## 21. EffectKind vs HttpMethod Orthogonality (T2 Follow-up) -/
 

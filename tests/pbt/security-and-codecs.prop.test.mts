@@ -44,14 +44,18 @@ const SENSITIVE_ADMIN_ROUTES: readonly { method: string; path: string }[] = [
 
 async function invokeApp(
   app: ReturnType<typeof createApp>,
-  opts: { method: string; path: string; hostHeader: string; clientIp: string },
+  opts: { method: string; path: string; hostHeader: string; clientIp: string; extraHeaders?: Record<string, string>; body?: string },
 ): Promise<number> {
   const socket = new Socket();
   Object.defineProperty(socket, 'remoteAddress', { value: opts.clientIp, configurable: true });
   const req = new IncomingMessage(socket);
   req.method = opts.method;
   req.url = opts.path;
-  req.headers = { host: opts.hostHeader, 'content-type': 'application/json' };
+  req.headers = { host: opts.hostHeader, 'content-type': 'application/json', ...(opts.extraHeaders ?? {}) };
+  if (opts.body !== undefined) {
+    req.push(Buffer.from(opts.body, 'utf8'));
+    req.push(null);
+  }
   const res = new ServerResponse(req);
   let statusCode = 0;
   const origWriteHead = res.writeHead.bind(res);
@@ -123,6 +127,8 @@ describe('Stage 0 L4 PBT — Security, redaction, normalization, bridge fail-clo
     (s: string) => `{"password":"${s}"}`,
     (s: string) => `{"access_token":"${s}"}`,
     (s: string) => `Cookie: session=${s}`,
+    (s: string) => `Cookie: theme=light; custom_sid=${s}`,
+    (s: string) => `{"password":"prefix ${s} suffix"}`,
     (s: string) => `X-Api-Key: ${s}`,
   );
 
@@ -261,15 +267,55 @@ describe('Stage 0 L4 PBT — Security, redaction, normalization, bridge fail-clo
   );
 
   propTest(
-    'P1-5b: createApp binds an instance-level bridgeToken even with startWorker: false',
+    'P1-5b: createApp binds an instance-level bridgeToken and enforces 401/403/pass on POST /api/bridge',
     property(
       gen.int({ min: 1, max: 5 }),
-      () => {
-        const inst = createApp(0, { startWorker: false, role: 'dev' }) as { state?: { bridgeToken?: unknown } };
-        assert.equal(typeof inst.state?.bridgeToken, 'string');
-        assert.ok((inst.state?.bridgeToken as string).length >= 32);
+      async () => {
+        const root = mkdtempSync(join(tmpdir(), 'autoskill-p1-5b-'));
+        const prevBridge = process.env.AUTOSKILL_BRIDGE;
+        process.env.AUTOSKILL_BRIDGE = 'on';
+        try {
+          await paths.withWorkspace(root, async () => {
+            const inst = createApp(8787, { startWorker: false, role: 'dev' });
+            const token = (inst.state as { bridgeToken?: string }).bridgeToken;
+            assert.equal(typeof token, 'string');
+            assert.ok((token ?? '').length >= 32);
+            const r401 = await invokeApp(inst, {
+              method: 'POST',
+              path: '/api/bridge',
+              hostHeader: '127.0.0.1:8787',
+              clientIp: '127.0.0.1',
+              extraHeaders: { 'x-autoskill-bridge': '1' },
+              body: JSON.stringify({ argv: ['version'] }),
+            });
+            assert.equal(r401, 401);
+            const r403 = await invokeApp(inst, {
+              method: 'POST',
+              path: '/api/bridge',
+              hostHeader: '127.0.0.1:8787',
+              clientIp: '127.0.0.1',
+              extraHeaders: { 'x-autoskill-bridge': '1', 'x-autoskill-bridge-token': 'bad-token' },
+              body: JSON.stringify({ argv: ['version'] }),
+            });
+            assert.equal(r403, 403);
+            const rOk = await invokeApp(inst, {
+              method: 'POST',
+              path: '/api/bridge',
+              hostHeader: '127.0.0.1:8787',
+              clientIp: '127.0.0.1',
+              extraHeaders: { 'x-autoskill-bridge': '1', 'x-autoskill-bridge-token': token ?? '' },
+              body: JSON.stringify({ argv: [] }),
+            });
+            assert.notEqual(rOk, 401);
+            assert.notEqual(rOk, 403);
+          });
+        } finally {
+          if (prevBridge === undefined) delete process.env.AUTOSKILL_BRIDGE;
+          else process.env.AUTOSKILL_BRIDGE = prevBridge;
+          rmSync(root, { recursive: true, force: true });
+        }
       },
-    ).withOptions({ maxRuns: 10 }),
+    ).withOptions({ maxRuns: 4 }),
   );
 
   propTest(

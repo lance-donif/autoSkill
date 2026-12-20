@@ -1,6 +1,6 @@
 // Apply verified cross-platform incremental program patch ZIPs safely without touching vendor binaries or user data.
 import { randomUUID } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { canonicalPath, isFile, isInside, isRecord, readJsonStrict, sha256 } from './files.mts';
 import * as paths from './paths.mts';
@@ -86,16 +86,26 @@ type RollbackEntry =
 const MAX_PATCH_ENTRY_BYTES = 32 * 1024 * 1024;
 const MAX_PATCH_TOTAL_BYTES = 64 * 1024 * 1024;
 
-function resolveCanonicalTarget(target: string): string {
+function resolveCanonicalTarget(target: string, realRoot: string): string {
   let probe = resolve(target);
   const tail: string[] = [];
-  while (!existsSync(probe)) {
+  while (true) {
+    const lst = lstatSync(probe, { throwIfNoEntry: false });
+    if (lst) {
+      if (lst.isSymbolicLink()) {
+        throw new Error(`增量包目标路径包含符号链接，已拒绝覆盖：${target}`);
+      }
+      break;
+    }
     const parent = dirname(probe);
     if (parent === probe) break;
     tail.unshift(probe.slice(parent.length).replace(/^[\\/]+/, ''));
     probe = parent;
   }
   const realAncestor = canonicalPath(probe);
+  if (!isInside(realRoot, realAncestor)) {
+    throw new Error(`增量包目标路径越界：${target}`);
+  }
   return tail.length ? resolve(realAncestor, ...tail) : realAncestor;
 }
 
@@ -111,7 +121,7 @@ function mapMemberToDisk(layout: ProgramLayout, memberName: string): string {
   } else {
     target = resolve(realRoot, memberName);
   }
-  const realTarget = resolveCanonicalTarget(target);
+  const realTarget = resolveCanonicalTarget(target, realRoot);
   if (!isInside(realRoot, realTarget)) {
     throw new Error(`增量包目标路径越界：${memberName}`);
   }
@@ -292,8 +302,9 @@ export function applyPatchZip(zipFilePath: string, { skillDir = paths.SKILL }: {
       if (actualHash !== expectedHash) {
         throw new Error(`增量包文件 SHA-256 校验失败：${memberName}`);
       }
+      const realRoot = canonicalPath(layout.root);
       const diskTarget = mapMemberToDisk(layout, memberName);
-      if (!isInside(layout.root, diskTarget)) {
+      if (!isInside(realRoot, diskTarget)) {
         throw new Error(`增量包目标路径越界：${memberName}`);
       }
       totalStagedBytes += bytes.length;

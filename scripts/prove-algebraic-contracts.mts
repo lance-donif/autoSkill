@@ -908,6 +908,8 @@ async function main(): Promise<void> {
       ['plugin:raw:secret', pluginRuntimeLogMod.scrubText(`msg ${secretVal} end`, undefined, tmpRootScrub), secretVal],
       ['plugin:raw:pass', pluginRuntimeLogMod.scrubText(`msg ${acctPass} end`, undefined, tmpRootScrub), acctPass],
       ['plugin:raw:wal_pass', pluginRuntimeLogMod.scrubText(`raw ${acctPassAfterWarmup}`, undefined, tmpRootScrub), acctPassAfterWarmup],
+      ['app:cookie_multi', runtimeLogMod.scrubText('Cookie: a=1; custom_tok=UNSAVED_TOK_99', null, tmpRootScrub), 'UNSAVED_TOK_99'],
+      ['app:json_spaced', runtimeLogMod.scrubText('{"password":"my spaced secret 88"}', null, tmpRootScrub), 'spaced secret 88'],
     ];
     for (const [label, output, needle] of checks) {
       if (output.includes(needle)) leaked.push(label);
@@ -1075,6 +1077,23 @@ async function main(): Promise<void> {
   // =========================================================================
   // Output summary
   // =========================================================================
+  // T_biome_plugin_override: plugin/** in files.includes implies plugin/** in overrides[0].includes
+  const biomeJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'biome.json'), 'utf8')) as {
+    files?: { includes?: string[] };
+    overrides?: Array<{ includes?: string[] }>;
+  };
+  const filesHasPlugin = Boolean(biomeJson.files?.includes?.includes('plugin/**'));
+  const overrideHasPlugin = Boolean(biomeJson.overrides?.[0]?.includes?.includes('plugin/**'));
+  addTheorem(
+    'T_biome_plugin_override',
+    'biome.json preserves plugin/** override parity',
+    '("plugin/**" ∈ files.includes) ⇒ ("plugin/**" ∈ overrides[0].includes)',
+    !filesHasPlugin || overrideHasPlugin,
+    2,
+    filesHasPlugin && !overrideHasPlugin ? 'overrides[0].includes missing plugin/**' : null,
+    { filesHasPlugin, overrideHasPlugin },
+  );
+
   const provedCount = theorems.filter((t) => t.verdict === 'PROVED').length;
   const disprovedCount = theorems.length - provedCount;
   const allProved = disprovedCount === 0;
