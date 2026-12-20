@@ -443,7 +443,7 @@ export class ZipReader {
       data = Buffer.from(compressed);
     } else if (info.method === METHOD_DEFLATED) {
       try {
-        data = inflateRawSync(compressed, { maxOutputLength: Math.min(this.#maxEntryBytes, info.fileSize) });
+        data = inflateRawSync(compressed, { maxOutputLength: Math.max(1, Math.min(this.#maxEntryBytes, info.fileSize)) });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         throw new BadZipError(`ZIP 解压失败（${info.filename}）：${message}`);

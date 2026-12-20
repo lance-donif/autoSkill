@@ -74,6 +74,7 @@
       "includes": [
         "skills/autoskill/app/autoskill/**/*.mjs",
         "skills/autoskill/references/test-cases/scripts/*.mjs",
+        "plugin/**",
         "scripts/**/*.mjs",
         "tests/**/*.mjs"
       ],

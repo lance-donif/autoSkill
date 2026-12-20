@@ -221,9 +221,9 @@ export class HostJournal {
     return await readJsonOrNull(this.lifecyclePath(scopeKey));
   }
 
-  async saveLifecycle(scopeKey: string, patch: unknown): Promise<LifecycleRecord | null> {
+  saveLifecycle(scopeKey: string, patch: unknown): Promise<LifecycleRecord | null> {
     const extracted = extractLifecycleState(patch);
-    if (!extracted) return null;
+    if (!extracted) return Promise.resolve(null);
     return this.serial(scopeKey, '__lifecycle__', async () => {
       const existing = await this.getLifecycle(scopeKey);
       const merged: LifecycleRecord = { ...mergeLifecycleState(existing, extracted), updated_at: new Date().toISOString() };
