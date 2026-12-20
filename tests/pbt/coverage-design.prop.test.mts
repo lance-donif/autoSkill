@@ -241,4 +241,75 @@ describe('Layer 2 PBT — Boundary, Design Determinism, Pairwise Coverage, Cover
       },
     ).withOptions({ maxRuns: 60 }),
   );
+
+  propTest(
+    'verified deterministic scenarios across number/text/date/file achieve 100% boundary_coverage with 0 unverified_boundaries',
+    property(
+      gen.int({ min: 0, max: 50 }),
+      gen.int({ min: 2, max: 50 }),
+      gen.int({ min: 1, max: 5 }),
+      gen.int({ min: 6, max: 20 }),
+      (minNum, spanNum, minLen, maxLen) => {
+        const maxNum = minNum + spanNum;
+        const controls = [
+          {
+            feature_id: 'PBT.NUM',
+            label: '数量',
+            tag: 'input',
+            role: 'spinbutton',
+            input_type: 'number',
+            constraints: { min: minNum, max: maxNum, step: 1, required: true, source: 'dom' },
+          },
+          {
+            feature_id: 'PBT.TXT',
+            label: '编码',
+            tag: 'input',
+            role: 'textbox',
+            input_type: 'text',
+            constraints: { minlength: minLen, maxlength: maxLen, pattern: '^[a-z]+$', required: true, source: 'dom' },
+          },
+          {
+            feature_id: 'PBT.DATE',
+            label: '生效日期',
+            tag: 'input',
+            role: 'textbox',
+            input_type: 'date',
+            constraints: { minDate: '2026-01-01', maxDate: '2026-01-31', required: true, source: 'dom' },
+          },
+          {
+            feature_id: 'PBT.FILE',
+            label: '附件',
+            tag: 'input',
+            role: 'textbox',
+            input_type: 'file',
+            constraints: { maxSize: 1024, accept: '.png,.jpg', required: true, source: 'dom' },
+          },
+        ];
+        const generated = designEngine.generateDeterministicScenarios(controls);
+        const cases = generated.scenarios.map((sc, idx) => ({
+          id: `TC-PBT-${String(idx + 1).padStart(3, '0')}`,
+          feature_id: sc.feature_id,
+          scenario_id: sc.scenario_id,
+          covers: [sc.scenario_id],
+          assertions: [{ assertion: 'visible' }],
+          replayable: true,
+        }));
+        const executions = cases.map((c) => ({
+          case_id: c.id,
+          status: 'Pass',
+          assertion_verified: true,
+          replay: 'passed',
+        }));
+        const res = coverageEngine.evaluateCoverageEngine({
+          inventory: { features: controls, controls },
+          design: { scenarios: generated.scenarios, cases },
+          cases,
+          executions,
+        });
+        const missingBoundaries = (res.gaps?.items ?? []).filter((g: { category?: string }) => g.category === 'missing_boundary');
+        assert.equal(missingBoundaries.length, 0, `missing boundaries: ${JSON.stringify(missingBoundaries.map((b: { id?: string }) => b.id))}`);
+        assert.equal(res.metrics.boundary_coverage, 1);
+      },
+    ).withOptions({ maxRuns: 20 }),
+  );
 });

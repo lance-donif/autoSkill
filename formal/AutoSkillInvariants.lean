@@ -648,4 +648,141 @@ theorem post_readonly_preserves_effect_partition (op : OpSpec)
   unfold isReadOnlyOp isMutatingOp
   cases op.effect <;> decide
 
+
+/-! ## 22. PNG Bounded Exact-Length Decode -/
+
+structure PngHeader where
+  width : Nat
+  height : Nat
+  bitDepth : Nat
+  colorType : Nat
+  compression : Nat
+  filterMethod : Nat
+  interlace : Nat
+  deriving DecidableEq, Repr
+
+def pngChannels (colorType : Nat) : Nat :=
+  match colorType with
+  | 6 => 4
+  | 2 => 3
+  | 4 => 2
+  | 0 => 1
+  | 3 => 1
+  | _ => 0
+
+def validPngHeader (maxDim maxPixels : Nat) (h : PngHeader) : Prop :=
+  0 < h.width ∧ h.width ≤ maxDim ∧
+  0 < h.height ∧ h.height ≤ maxDim ∧
+  h.width * h.height ≤ maxPixels ∧
+  h.bitDepth = 8 ∧
+  h.compression = 0 ∧
+  h.filterMethod = 0 ∧
+  h.interlace = 0 ∧
+  0 < pngChannels h.colorType
+
+inductive PngDecodeVerdict where
+  | accept
+  | reject
+  deriving DecidableEq, Repr
+
+def decodePngStreamVerdict
+    (expectedRawLen actualInflatedLen maxFilterByte paletteLen maxPaletteIdx colorType : Nat) : PngDecodeVerdict :=
+  if actualInflatedLen != expectedRawLen then
+    .reject
+  else if maxFilterByte > 4 then
+    .reject
+  else if colorType == 3 && (paletteLen < 3 || paletteLen % 3 != 0 || maxPaletteIdx * 3 + 2 >= paletteLen) then
+    .reject
+  else
+    .accept
+
+/-- Bounded PNG header guarantees RGBA allocation never exceeds 16 MiB. -/
+theorem png_rgba_bytes_bounded (h : PngHeader)
+    (hValid : validPngHeader 4096 4194304 h) :
+    h.width * h.height * 4 ≤ 16777216 := by
+  have hPix : h.width * h.height ≤ 4194304 := hValid.2.2.2.2.1
+  omega
+
+/-- Truncated or oversized inflated IDAT stream is always rejected (never zero-padded). -/
+theorem png_truncated_idat_rejected
+    (expectedRawLen actualInflatedLen maxFilterByte paletteLen maxPaletteIdx colorType : Nat)
+    (hMismatch : actualInflatedLen ≠ expectedRawLen) :
+    decodePngStreamVerdict expectedRawLen actualInflatedLen maxFilterByte paletteLen maxPaletteIdx colorType = .reject := by
+  unfold decodePngStreamVerdict
+  have hBne : (actualInflatedLen != expectedRawLen) = true := bne_iff_ne.mpr hMismatch
+  simp [hBne]
+
+/-- Any PNG scanline filter byte > 4 is always rejected. -/
+theorem png_invalid_filter_rejected
+    (expectedRawLen actualInflatedLen maxFilterByte paletteLen maxPaletteIdx colorType : Nat)
+    (hBadFilter : maxFilterByte > 4) :
+    decodePngStreamVerdict expectedRawLen actualInflatedLen maxFilterByte paletteLen maxPaletteIdx colorType = .reject := by
+  unfold decodePngStreamVerdict
+  by_cases hLen : (actualInflatedLen != expectedRawLen) = true
+  · simp [hLen]
+  · simp [hLen, hBadFilter]
+
+/-! ## 23. Constraint-to-Design Boundary Slot Completeness -/
+
+inductive ConstraintBoundaryKind where
+  | min
+  | belowMin
+  | max
+  | aboveMax
+  | dateMin
+  | dateBeforeMin
+  | dateMax
+  | dateAfterMax
+  | belowMinLen
+  | minLen
+  | maxLen
+  | aboveMaxLen
+  | fileOversize
+  | patternInvalid
+  | invalidAccept
+  deriving DecidableEq, Repr
+
+inductive DesignScenarioSlot where
+  | boundaryMin
+  | boundaryMinMinus1
+  | boundaryMax
+  | boundaryMaxPlus1
+  | boundaryDateMin
+  | boundaryDateMinMinus1
+  | boundaryDateMax
+  | boundaryDateMaxPlus1
+  | boundaryLengthMinMinus1
+  | boundaryLengthMin
+  | boundaryLengthMax
+  | boundaryLengthMaxPlus1
+  | boundaryFileSizeMaxPlus1
+  | equivalenceInvalidPattern
+  | equivalenceInvalidFileType
+  deriving DecidableEq, Repr
+
+def mapConstraintBoundaryToSlot (k : ConstraintBoundaryKind) : DesignScenarioSlot :=
+  match k with
+  | .min => .boundaryMin
+  | .belowMin => .boundaryMinMinus1
+  | .max => .boundaryMax
+  | .aboveMax => .boundaryMaxPlus1
+  | .dateMin => .boundaryDateMin
+  | .dateBeforeMin => .boundaryDateMinMinus1
+  | .dateMax => .boundaryDateMax
+  | .dateAfterMax => .boundaryDateMaxPlus1
+  | .belowMinLen => .boundaryLengthMinMinus1
+  | .minLen => .boundaryLengthMin
+  | .maxLen => .boundaryLengthMax
+  | .aboveMaxLen => .boundaryLengthMaxPlus1
+  | .fileOversize => .boundaryFileSizeMaxPlus1
+  | .patternInvalid => .equivalenceInvalidPattern
+  | .invalidAccept => .equivalenceInvalidFileType
+
+/-- Every constraint boundary kind maps injectively to a distinct design scenario slot
+    (zero missing aliases, zero cross-slot collisions). -/
+theorem constraint_boundary_slot_injective (a b : ConstraintBoundaryKind)
+    (hEq : mapConstraintBoundaryToSlot a = mapConstraintBoundaryToSlot b) :
+    a = b := by
+  cases a <;> cases b <;> first | rfl | cases hEq
+
 end AutoSkill

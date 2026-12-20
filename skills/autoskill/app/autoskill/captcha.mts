@@ -62,6 +62,18 @@ export async function loadModel(): Promise<CaptchaModel> {
   return loaded;
 }
 
+const MAX_PNG_DIM = 4096;
+const MAX_PNG_PIXELS = 4_194_304;
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+function hasPngSignature(buf: Buffer): boolean {
+  if (buf.length < PNG_SIGNATURE.length) return false;
+  for (let i = 0; i < PNG_SIGNATURE.length; i += 1) {
+    if (buf[i] !== PNG_SIGNATURE[i]) return false;
+  }
+  return true;
+}
+
 function paethPredictor(a: number, b: number, c: number): number {
   const p = a + b - c;
   const pa = Math.abs(p - a);
@@ -78,23 +90,37 @@ function decodePngToRgba(buf: Buffer): { width: number; height: number; data: Ui
   let height = 0;
   let bitDepth = 0;
   let colorType = 0;
+  let compression = 0;
+  let filterMethod = 0;
   let interlace = 0;
+  let seenIhdr = false;
   let palette: Buffer | null = null;
   let trns: Buffer | null = null;
   const idatChunks: Buffer[] = [];
 
-  while (offset + 8 <= buf.length) {
+  while (offset + 12 <= buf.length) {
     const length = buf.readUInt32BE(offset);
     const type = buf.toString('ascii', offset + 4, offset + 8);
     const dataStart = offset + 8;
+    if (length > buf.length - dataStart - 4) {
+      throw new Error('PNG 验证码块长度越界');
+    }
     const dataEnd = dataStart + length;
-    if (dataEnd > buf.length) break;
     const chunk = buf.subarray(dataStart, dataEnd);
+    if (!seenIhdr && type !== 'IHDR') {
+      throw new Error('PNG 验证码缺少首块 IHDR');
+    }
     if (type === 'IHDR') {
+      if (seenIhdr || chunk.length !== 13) {
+        throw new Error('PNG 验证码 IHDR 块非法');
+      }
+      seenIhdr = true;
       width = chunk.readUInt32BE(0);
       height = chunk.readUInt32BE(4);
       bitDepth = chunk[8] ?? 0;
       colorType = chunk[9] ?? 0;
+      compression = chunk[10] ?? 0;
+      filterMethod = chunk[11] ?? 0;
       interlace = chunk[12] ?? 0;
     } else if (type === 'PLTE') {
       palette = chunk;
@@ -108,8 +134,20 @@ function decodePngToRgba(buf: Buffer): { width: number; height: number; data: Ui
     offset = dataEnd + 4;
   }
 
-  if (width <= 0 || height <= 0 || bitDepth !== 8 || interlace !== 0 || idatChunks.length === 0) {
-    throw new Error('不支持的 PNG 验证码格式');
+  if (
+    !seenIhdr
+    || width <= 0
+    || height <= 0
+    || width > MAX_PNG_DIM
+    || height > MAX_PNG_DIM
+    || width * height > MAX_PNG_PIXELS
+    || bitDepth !== 8
+    || compression !== 0
+    || filterMethod !== 0
+    || interlace !== 0
+    || idatChunks.length === 0
+  ) {
+    throw new Error('不支持的 PNG 验证码尺寸或格式');
   }
   const channels =
     colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : colorType === 0 || colorType === 3 ? 1 : 0;
@@ -117,12 +155,24 @@ function decodePngToRgba(buf: Buffer): { width: number; height: number; data: Ui
     throw new Error('不支持的 PNG 颜色类型');
   }
   const rowBytes = width * channels;
-  const inflated = inflateSync(Buffer.concat(idatChunks), {
-    maxOutputLength: Math.max(1, height * (rowBytes + 1)),
-  });
+  const expectedLen = height * (rowBytes + 1);
+  let inflated: Buffer;
+  try {
+    inflated = inflateSync(Buffer.concat(idatChunks), {
+      maxOutputLength: Math.max(1, expectedLen),
+    });
+  } catch {
+    throw new Error('PNG 验证码像素解压失败或超过长度上限');
+  }
+  if (inflated.length !== expectedLen) {
+    throw new Error('PNG 验证码像素数据不完整');
+  }
   const raw = new Uint8Array(height * rowBytes);
   for (let y = 0; y < height; y += 1) {
-    const filter = inflated[y * (rowBytes + 1)] ?? 0;
+    const filter = inflated[y * (rowBytes + 1)] ?? 255;
+    if (filter < 0 || filter > 4) {
+      throw new Error('不支持的 PNG 行滤波器类型');
+    }
     const srcStart = y * (rowBytes + 1) + 1;
     const dstStart = y * rowBytes;
     for (let x = 0; x < rowBytes; x += 1) {
@@ -143,11 +193,18 @@ function decodePngToRgba(buf: Buffer): { width: number; height: number; data: Ui
   if (colorType === 6) {
     rgba.set(raw);
   } else if (colorType === 2) {
+    const hasRgbKey = Boolean(trns && trns.length >= 6 && (trns[0] ?? 1) === 0 && (trns[2] ?? 1) === 0 && (trns[4] ?? 1) === 0);
+    const keyR = hasRgbKey ? (trns?.[1] ?? -1) : -1;
+    const keyG = hasRgbKey ? (trns?.[3] ?? -1) : -1;
+    const keyB = hasRgbKey ? (trns?.[5] ?? -1) : -1;
     for (let i = 0, s = 0, d = 0; i < width * height; i += 1, s += 3, d += 4) {
-      rgba[d] = raw[s] ?? 0;
-      rgba[d + 1] = raw[s + 1] ?? 0;
-      rgba[d + 2] = raw[s + 2] ?? 0;
-      rgba[d + 3] = 255;
+      const r = raw[s] ?? 0;
+      const g = raw[s + 1] ?? 0;
+      const b = raw[s + 2] ?? 0;
+      rgba[d] = r;
+      rgba[d + 1] = g;
+      rgba[d + 2] = b;
+      rgba[d + 3] = hasRgbKey && r === keyR && g === keyG && b === keyB ? 0 : 255;
     }
   } else if (colorType === 4) {
     for (let i = 0, s = 0, d = 0; i < width * height; i += 1, s += 2, d += 4) {
@@ -158,23 +215,30 @@ function decodePngToRgba(buf: Buffer): { width: number; height: number; data: Ui
       rgba[d + 3] = raw[s + 1] ?? 255;
     }
   } else if (colorType === 0) {
+    const hasGrayKey = Boolean(trns && trns.length >= 2 && (trns[0] ?? 1) === 0);
+    const keyGray = hasGrayKey ? (trns?.[1] ?? -1) : -1;
     for (let i = 0, d = 0; i < width * height; i += 1, d += 4) {
       const g = raw[i] ?? 0;
       rgba[d] = g;
       rgba[d + 1] = g;
       rgba[d + 2] = g;
-      rgba[d + 3] = 255;
+      rgba[d + 3] = hasGrayKey && g === keyGray ? 0 : 255;
     }
-  } else if (colorType === 3 && palette) {
+  } else if (colorType === 3) {
+    if (!palette || palette.length < 3 || palette.length % 3 !== 0) {
+      throw new Error('PNG 调色板缺失或长度非法');
+    }
     for (let i = 0, d = 0; i < width * height; i += 1, d += 4) {
       const idx = raw[i] ?? 0;
-      rgba[d] = palette[idx * 3] ?? 0;
-      rgba[d + 1] = palette[idx * 3 + 1] ?? 0;
-      rgba[d + 2] = palette[idx * 3 + 2] ?? 0;
+      const pOff = idx * 3;
+      if (pOff + 2 >= palette.length) {
+        throw new Error('PNG 调色板索引越界');
+      }
+      rgba[d] = palette[pOff] ?? 0;
+      rgba[d + 1] = palette[pOff + 1] ?? 0;
+      rgba[d + 2] = palette[pOff + 2] ?? 0;
       rgba[d + 3] = trns && idx < trns.length ? (trns[idx] ?? 255) : 255;
     }
-  } else {
-    throw new Error('PNG 调色板缺失');
   }
   return { width, height, data: rgba };
 }
@@ -189,8 +253,8 @@ export function decodeAndFlattenToRgb(bytes: Buffer | Uint8Array | ArrayBufferLi
   let height: number;
   let rgba: Uint8Array | Buffer;
 
-  // PNG magic: 89 50 4E 47 0D 0A 1A 0A
-  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+  // Full 8-byte PNG signature: 89 50 4E 47 0D 0A 1A 0A
+  if (hasPngSignature(buf)) {
     const decoded = decodePngToRgba(buf);
     width = decoded.width;
     height = decoded.height;

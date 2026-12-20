@@ -372,16 +372,51 @@ function casesForBoundary(
       MIN_PLUS_STEP: ['MIN_PLUS_1', 'MIN_PLUS_STEP'],
       MAX_MINUS_1: ['MAX_MINUS_1', 'MAX_MINUS_STEP'],
       MAX_MINUS_STEP: ['MAX_MINUS_1', 'MAX_MINUS_STEP'],
+      BELOW_MIN_LEN: ['LENGTH_MIN_MINUS_1', 'BELOW_MIN_LEN'],
+      MIN_LEN: ['LENGTH_MIN', 'MIN_LEN'],
+      MAX_LEN: ['LENGTH_MAX', 'MAX_LEN'],
+      ABOVE_MAX_LEN: ['LENGTH_MAX_PLUS_1', 'ABOVE_MAX_LEN'],
+      DATE_MIN: ['DATE_MIN'],
+      DATE_BEFORE_MIN: ['DATE_MIN_MINUS_1', 'DATE_BEFORE_MIN'],
+      DATE_MAX: ['DATE_MAX'],
+      DATE_AFTER_MAX: ['DATE_MAX_PLUS_1', 'DATE_AFTER_MAX'],
+      FILE_OVERSIZE: ['FILE_SIZE_MAX_PLUS_1', 'FILE_OVERSIZE'],
+      PATTERN_INVALID: ['INVALID_PATTERN', 'INVALID_EMAIL_FORMAT', 'INVALID_URL_FORMAT', 'INVALID_TEL_FORMAT', 'PATTERN_INVALID'],
+      INVALID_ACCEPT: ['INVALID_FILE_TYPE', 'INVALID_ACCEPT'],
     };
     const candidates = slotAliases[rawSuffix] ?? [rawSuffix];
-    const matchedScenarios = scenarios.filter((sc) => {
+    const allowEquivalence = rawSuffix === 'PATTERN_INVALID' || rawSuffix === 'INVALID_ACCEPT';
+    const rawMatches = scenarios.filter((sc) => {
       if (!sameFeatureId(sc.feature_id, boundary.feature_id)) return false;
       const scUpper = String(sc.scenario_id || '').toUpperCase();
-      return candidates.some((tok) => scUpper.endsWith(`.BOUNDARY.${tok}`) || scUpper.endsWith(`:BOUNDARY:${tok}`));
+      return candidates.some((tok) => (
+        scUpper.endsWith(`.BOUNDARY.${tok}`)
+        || scUpper.endsWith(`:BOUNDARY:${tok}`)
+        || (allowEquivalence && (scUpper.endsWith(`.EQUIVALENCE.${tok}`) || scUpper.endsWith(`:EQUIVALENCE:${tok}`)))
+      ));
     });
+    const fieldName = String(boundary.field || '').trim().toLowerCase();
+    const matchedScenarios = rawMatches.length > 1 && fieldName
+      ? (() => {
+        const narrowed = rawMatches.filter((sc) => {
+          const rec = sc as unknown as Record<string, unknown>;
+          const inp = rec.input && typeof rec.input === 'object' ? Object.keys(rec.input as Record<string, unknown>) : [];
+          return inp.some((k) => k.toLowerCase() === fieldName)
+            || String(rec.title || '').toLowerCase().includes(fieldName)
+            || String(sc.scenario_id || '').toLowerCase().includes(fieldName);
+        });
+        return narrowed.length > 0 ? narrowed : rawMatches;
+      })()
+      : rawMatches;
+    const seenCaseIds = new Set<string>();
     const collected: CollectedCaseRecord[] = [];
     for (const sc of matchedScenarios) {
-      collected.push(...(evidence.byScenarioId.get(sc.scenario_id) || []));
+      for (const rec of evidence.byScenarioId.get(sc.scenario_id) || []) {
+        const cid = String(rec.case_id || '');
+        if (cid && seenCaseIds.has(cid)) continue;
+        if (cid) seenCaseIds.add(cid);
+        collected.push(rec);
+      }
     }
     if (collected.length > 0) return collected;
   }

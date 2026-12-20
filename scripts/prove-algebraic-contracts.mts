@@ -1094,6 +1094,45 @@ async function main(): Promise<void> {
     { filesHasPlugin, overrideHasPlugin },
   );
 
+  // T_png_bounded_decode: captcha.mts enforces MAX_PNG_DIM, MAX_PNG_PIXELS, exact inflated length, filter 0..4, full 8-byte PNG signature
+  const captchaSrc = fs.readFileSync(path.join(REPO_ROOT, 'skills', 'autoskill', 'app', 'autoskill', 'captcha.mts'), 'utf8');
+  const pngGuards = [
+    ['full_sig', captchaSrc.includes('0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a')],
+    ['max_dim', captchaSrc.includes('MAX_PNG_DIM = 4096')],
+    ['max_pixels', captchaSrc.includes('MAX_PNG_PIXELS = 4_194_304')],
+    ['ihdr_len_13', captchaSrc.includes('chunk.length !== 13')],
+    ['exact_inflate_len', captchaSrc.includes('inflated.length !== expectedLen')],
+    ['filter_range', captchaSrc.includes('filter < 0 || filter > 4')],
+    ['plte_bounds', captchaSrc.includes('pOff + 2 >= palette.length')],
+  ] as const;
+  const missingPngGuard = pngGuards.find(([, ok]) => !ok)?.[0] ?? null;
+  addTheorem(
+    'T_png_bounded_decode',
+    'PNG decoder enforces bounded dims, exact inflate length & filter 0..4',
+    'validPng(h) ⇒ (W·H·4 ≤ 16MiB) ∧ (inflated = expected) ∧ (filter ∈ 0..4)',
+    missingPngGuard === null,
+    pngGuards.length,
+    missingPngGuard ? `missing guard: ${missingPngGuard}` : null,
+  );
+
+  // T_boundary_slot_completeness: all 15 constraint boundary suffixes present in matrix.mts slotAliases
+  const matrixSrc = fs.readFileSync(path.join(REPO_ROOT, 'skills', 'autoskill', 'app', 'autoskill', 'coverage', 'matrix.mts'), 'utf8');
+  const requiredSuffixes = [
+    'MIN', 'MAX', 'BELOW_MIN', 'ABOVE_MAX',
+    'BELOW_MIN_LEN', 'MIN_LEN', 'MAX_LEN', 'ABOVE_MAX_LEN',
+    'DATE_MIN', 'DATE_BEFORE_MIN', 'DATE_MAX', 'DATE_AFTER_MAX',
+    'FILE_OVERSIZE', 'PATTERN_INVALID', 'INVALID_ACCEPT',
+  ];
+  const missingSuffix = requiredSuffixes.find((s) => !matrixSrc.includes(`${s}: [`)) ?? null;
+  addTheorem(
+    'T_boundary_slot_completeness',
+    'matrix.mts maps all 15 constraint boundary suffixes to design slots',
+    '∀s ∈ ConstraintBoundarySuffixes: s ∈ dom(slotAliases)',
+    missingSuffix === null,
+    requiredSuffixes.length,
+    missingSuffix ? `missing alias: ${missingSuffix}` : null,
+  );
+
   const provedCount = theorems.filter((t) => t.verdict === 'PROVED').length;
   const disprovedCount = theorems.length - provedCount;
   const allProved = disprovedCount === 0;

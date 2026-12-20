@@ -99,7 +99,7 @@ test('Auto-knowledge closed loop: Chat 1 auto-distills routes/flows/bugs & AI up
             title: '选择档位 Two 验证实际值为 2',
             preconditions: '公开页',
             steps: ['1. 选择 Two'],
-            expected: ['1. 下拉实际值为 2'],
+            expected: ['1. 状态显示已选档位:2'],
           },
           {
             case_id: 'TC-KB-2',

@@ -907,6 +907,7 @@ function syncCaseReceiptsFromParsed(ctx: AgentContext, parsed: ParsedToolOutput,
   }
   addUniqueStrings(ctx.submittedCaseIds, data.case_ids);
   addUniqueStrings(ctx.submittedCaseIds, data.published_ids);
+  addUniqueStrings(ctx.submittedCaseIds, data.resolved_case_ids);
   addUniqueStrings(ctx.publishedCaseIds, data.published_ids);
   addUniqueStrings(ctx.publishedCaseIds, data.resolved_case_ids);
   ctx.memory.unverifiedWrites = 0;

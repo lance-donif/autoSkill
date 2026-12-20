@@ -3,6 +3,14 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe } from 'node:test';
+import { deflateSync } from 'node:zlib';
+import { decodeAndFlattenToRgb } from '../../skills/autoskill/app/autoskill/captcha.mts';
+interface ShopCaptchaModule {
+  CAPTCHA_CHARSET: string;
+  renderCaptchaPng: (code: string) => Buffer;
+}
+const shopCaptchaPath = '../../skills/autoskill/examples/shop-demo/captcha-png.mjs';
+const { CAPTCHA_CHARSET, renderCaptchaPng } = (await import(shopCaptchaPath)) as ShopCaptchaModule;
 import { gen, property } from '@anomaly/tear/pbt';
 import { propTest } from '@anomaly/tear/pbt/node';
 import * as dataRefs from '../../skills/autoskill/app/autoskill/data-refs.mts';
@@ -180,5 +188,248 @@ describe('Layer 2 PBT — ZIP, XLSX, cursor paging, and portable path-ref invari
         rmSync(root, { recursive: true, force: true });
       }
     }).withOptions({ maxRuns: 50 }),
+  );
+
+  function encodeTestPngChunk(type: string, data: Buffer): Buffer {
+    const typeBuf = Buffer.from(type, 'ascii');
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32BE(data.length, 0);
+    const crcBuf = Buffer.alloc(4); // decoder checks chunk structure/length
+    return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+  }
+
+  function encodeTestPng(opts: {
+    width: number;
+    height: number;
+    colorType: 0 | 2 | 3 | 4 | 6;
+    pixelsRgba: Uint8Array;
+    filters: number[];
+    splitIdat?: boolean;
+    trnsGray?: number;
+    trnsRgb?: [number, number, number];
+    palette?: Uint8Array;
+    paletteTrns?: Uint8Array;
+  }): { png: Buffer; expectedRgb: Uint8Array } {
+    const { width, height, colorType, pixelsRgba, filters } = opts;
+    const channels = colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : 1;
+    const rowBytes = width * channels;
+    const raw = Buffer.alloc(height * rowBytes);
+    const expectedRgb = new Uint8Array(width * height * 3);
+    for (let i = 0; i < width * height; i += 1) {
+      let r = pixelsRgba[i * 4] ?? 0;
+      let g = pixelsRgba[i * 4 + 1] ?? 0;
+      let b = pixelsRgba[i * 4 + 2] ?? 0;
+      let a = pixelsRgba[i * 4 + 3] ?? 255;
+      if (colorType === 0) {
+        g = r;
+        b = r;
+        a = opts.trnsGray !== undefined && r === opts.trnsGray ? 0 : 255;
+        raw[i] = r;
+      } else if (colorType === 2) {
+        a = opts.trnsRgb && r === opts.trnsRgb[0] && g === opts.trnsRgb[1] && b === opts.trnsRgb[2] ? 0 : 255;
+        raw[i * 3] = r;
+        raw[i * 3 + 1] = g;
+        raw[i * 3 + 2] = b;
+      } else if (colorType === 3 && opts.palette && opts.paletteTrns) {
+        const idx = i % Math.max(1, Math.floor(opts.palette.length / 3));
+        raw[i] = idx;
+        r = opts.palette[idx * 3] ?? 0;
+        g = opts.palette[idx * 3 + 1] ?? 0;
+        b = opts.palette[idx * 3 + 2] ?? 0;
+        a = idx < opts.paletteTrns.length ? (opts.paletteTrns[idx] ?? 255) : 255;
+      } else if (colorType === 4) {
+        g = r;
+        b = r;
+        raw[i * 2] = r;
+        raw[i * 2 + 1] = a;
+      } else {
+        raw[i * 4] = r;
+        raw[i * 4 + 1] = g;
+        raw[i * 4 + 2] = b;
+        raw[i * 4 + 3] = a;
+      }
+      if (a === 255) {
+        expectedRgb[i * 3] = r;
+        expectedRgb[i * 3 + 1] = g;
+        expectedRgb[i * 3 + 2] = b;
+      } else if (a === 0) {
+        expectedRgb[i * 3] = 255;
+        expectedRgb[i * 3 + 1] = 255;
+        expectedRgb[i * 3 + 2] = 255;
+      } else {
+        const alpha = a / 255;
+        const inv = 1 - alpha;
+        expectedRgb[i * 3] = Math.round(r * alpha + 255 * inv);
+        expectedRgb[i * 3 + 1] = Math.round(g * alpha + 255 * inv);
+        expectedRgb[i * 3 + 2] = Math.round(b * alpha + 255 * inv);
+      }
+    }
+
+    const filtered = Buffer.alloc(height * (rowBytes + 1));
+    for (let y = 0; y < height; y += 1) {
+      const f = filters[y % filters.length] ?? 0;
+      const dstOff = y * (rowBytes + 1);
+      filtered[dstOff] = f;
+      const srcOff = y * rowBytes;
+      for (let x = 0; x < rowBytes; x += 1) {
+        const cur = raw[srcOff + x] ?? 0;
+        const a = x >= channels ? (raw[srcOff + x - channels] ?? 0) : 0;
+        const b = y > 0 ? (raw[srcOff - rowBytes + x] ?? 0) : 0;
+        const c = y > 0 && x >= channels ? (raw[srcOff - rowBytes + x - channels] ?? 0) : 0;
+        let pred = 0;
+        if (f === 1) pred = a;
+        else if (f === 2) pred = b;
+        else if (f === 3) pred = (a + b) >> 1;
+        else if (f === 4) {
+          const p = a + b - c;
+          const pa = Math.abs(p - a);
+          const pb = Math.abs(p - b);
+          const pc = Math.abs(p - c);
+          pred = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+        }
+        filtered[dstOff + 1 + x] = (cur - pred) & 0xff;
+      }
+    }
+
+    const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(width, 0);
+    ihdr.writeUInt32BE(height, 4);
+    ihdr[8] = 8;
+    ihdr[9] = colorType;
+    const chunks: Buffer[] = [sig, encodeTestPngChunk('IHDR', ihdr)];
+    if (colorType === 3 && opts.palette) {
+      chunks.push(encodeTestPngChunk('PLTE', Buffer.from(opts.palette)));
+      if (opts.paletteTrns) chunks.push(encodeTestPngChunk('tRNS', Buffer.from(opts.paletteTrns)));
+    } else if (colorType === 0 && opts.trnsGray !== undefined) {
+      const trns = Buffer.alloc(2);
+      trns.writeUInt16BE(opts.trnsGray, 0);
+      chunks.push(encodeTestPngChunk('tRNS', trns));
+    } else if (colorType === 2 && opts.trnsRgb) {
+      const trns = Buffer.alloc(6);
+      trns.writeUInt16BE(opts.trnsRgb[0], 0);
+      trns.writeUInt16BE(opts.trnsRgb[1], 2);
+      trns.writeUInt16BE(opts.trnsRgb[2], 4);
+      chunks.push(encodeTestPngChunk('tRNS', trns));
+    }
+    const deflated = deflateSync(filtered);
+    if (opts.splitIdat && deflated.length > 2) {
+      const mid = Math.floor(deflated.length / 2);
+      chunks.push(encodeTestPngChunk('IDAT', deflated.subarray(0, mid)));
+      chunks.push(encodeTestPngChunk('IDAT', deflated.subarray(mid)));
+    } else {
+      chunks.push(encodeTestPngChunk('IDAT', deflated));
+    }
+    chunks.push(encodeTestPngChunk('IEND', Buffer.alloc(0)));
+    return { png: Buffer.concat(chunks), expectedRgb };
+  }
+
+  propTest(
+    'PNG decoder round-trips color types 0/2/3/4/6, filters 0..4, multi-IDAT and tRNS alpha compositing',
+    property(
+      gen.int({ min: 1, max: 16 }),
+      gen.int({ min: 1, max: 16 }),
+      gen.constantFrom<0 | 2 | 3 | 4 | 6>(0, 2, 3, 4, 6),
+      gen.array(gen.int({ min: 0, max: 4 }), { minLength: 1, maxLength: 16 }),
+      gen.bool(),
+      gen.bytes({ minLength: 1024, maxLength: 1024 }),
+      (width, height, colorType, filters, splitIdat, seedBytes, cx) => {
+        cx.collect(`ct-${colorType}`);
+        const palette = new Uint8Array([0, 0, 0, 255, 0, 0, 0, 200, 50, 30, 60, 220]);
+        const paletteTrns = new Uint8Array([0, 128, 255]);
+        const trnsGray = colorType === 0 ? (seedBytes[0] ?? 0) : undefined;
+        const trnsRgb: [number, number, number] | undefined = colorType === 2
+          ? [seedBytes[0] ?? 0, seedBytes[1] ?? 0, seedBytes[2] ?? 0]
+          : undefined;
+        const { png, expectedRgb } = encodeTestPng({
+          width,
+          height,
+          colorType,
+          pixelsRgba: seedBytes,
+          filters,
+          splitIdat,
+          trnsGray,
+          trnsRgb,
+          palette,
+          paletteTrns,
+        });
+        const decoded = decodeAndFlattenToRgb(png);
+        assert.equal(decoded.width, width);
+        assert.equal(decoded.height, height);
+        assert.deepEqual(decoded.data, expectedRgb);
+      },
+    ).withOptions({ maxRuns: 60 }),
+  );
+
+  propTest(
+    'PNG decoder handles shop-demo renderCaptchaPng across CAPTCHA_CHARSET with 168x56 dimensions',
+    property(
+      gen.array(gen.int({ min: 0, max: CAPTCHA_CHARSET.length - 1 }), { minLength: 4, maxLength: 4 }),
+      (idxs) => {
+        const code = idxs.map((i) => CAPTCHA_CHARSET[i] ?? '2').join('');
+        const png = renderCaptchaPng(code);
+        const decoded = decodeAndFlattenToRgb(png);
+        assert.equal(decoded.width, 168);
+        assert.equal(decoded.height, 56);
+        assert.equal(decoded.data.length, 168 * 56 * 3);
+      },
+    ).withOptions({ maxRuns: 20 }),
+  );
+
+  propTest(
+    'PNG decoder fail-closes on oversized dims, truncated IDAT, bad filter (>4), truncated IHDR, and OOB PLTE',
+    property(
+      gen.constantFrom<'oversized' | 'trunc_idat' | 'bad_filter' | 'trunc_ihdr' | 'oob_plte'>(
+        'oversized',
+        'trunc_idat',
+        'bad_filter',
+        'trunc_ihdr',
+        'oob_plte',
+      ),
+      gen.int({ min: 5, max: 255 }),
+      (kind, badFilter) => {
+        const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+        let png: Buffer;
+        if (kind === 'oversized') {
+          const ihdr = Buffer.alloc(13);
+          ihdr.writeUInt32BE(65535, 0);
+          ihdr.writeUInt32BE(65535, 4);
+          ihdr[8] = 8;
+          ihdr[9] = 6;
+          png = Buffer.concat([sig, encodeTestPngChunk('IHDR', ihdr), encodeTestPngChunk('IDAT', deflateSync(Buffer.alloc(4))), encodeTestPngChunk('IEND', Buffer.alloc(0))]);
+        } else if (kind === 'trunc_ihdr') {
+          png = Buffer.concat([sig, encodeTestPngChunk('IHDR', Buffer.alloc(8)), encodeTestPngChunk('IEND', Buffer.alloc(0))]);
+        } else if (kind === 'trunc_idat') {
+          const ihdr = Buffer.alloc(13);
+          ihdr.writeUInt32BE(4, 0);
+          ihdr.writeUInt32BE(4, 4);
+          ihdr[8] = 8;
+          ihdr[9] = 6;
+          png = Buffer.concat([sig, encodeTestPngChunk('IHDR', ihdr), encodeTestPngChunk('IDAT', deflateSync(Buffer.alloc(5))), encodeTestPngChunk('IEND', Buffer.alloc(0))]);
+        } else if (kind === 'bad_filter') {
+          const ihdr = Buffer.alloc(13);
+          ihdr.writeUInt32BE(2, 0);
+          ihdr.writeUInt32BE(1, 4);
+          ihdr[8] = 8;
+          ihdr[9] = 6;
+          const raw = Buffer.alloc(1 + 8);
+          raw[0] = badFilter;
+          png = Buffer.concat([sig, encodeTestPngChunk('IHDR', ihdr), encodeTestPngChunk('IDAT', deflateSync(raw)), encodeTestPngChunk('IEND', Buffer.alloc(0))]);
+        } else {
+          const ihdr = Buffer.alloc(13);
+          ihdr.writeUInt32BE(1, 0);
+          ihdr.writeUInt32BE(1, 4);
+          ihdr[8] = 8;
+          ihdr[9] = 3;
+          const raw = Buffer.from([0, 5]); // index 5 out of 1-color PLTE
+          png = Buffer.concat([sig, encodeTestPngChunk('IHDR', ihdr), encodeTestPngChunk('PLTE', Buffer.from([1, 2, 3])), encodeTestPngChunk('IDAT', deflateSync(raw)), encodeTestPngChunk('IEND', Buffer.alloc(0))]);
+        }
+        assert.throws(
+          () => decodeAndFlattenToRgb(png),
+          (err: unknown) => err instanceof Error && !(err instanceof RangeError),
+          `expected controlled Error (not RangeError) for ${kind}`,
+        );
+      },
+    ).withOptions({ maxRuns: 50 }),
   );
 });
