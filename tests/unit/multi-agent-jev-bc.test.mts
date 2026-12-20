@@ -357,7 +357,9 @@ describe('Multi-Agent Isolation, Jev Sliding Bigram Disambiguation, Stale-Ref Gu
           hostSessionId: sharedHost,
           agentId: ag.id,
           projectId,
-          mode: 'explore',
+          mode: 'execute',
+          designHash: 'test-frozen-design',
+          scenarioId: 'S-TEST',
           root,
         });
       }
@@ -600,7 +602,9 @@ describe('Multi-Agent Isolation, Jev Sliding Bigram Disambiguation, Stale-Ref Gu
           hostSessionId: 'shared-ctx-host',
           agentId: 'agent-01',
           projectId: 'proj-audit-a',
-          mode: 'explore',
+          mode: 'execute',
+          designHash: 'test-frozen-design',
+          scenarioId: 'S-TEST',
           root,
         });
         const ctxAg1 = (await (await fetch(

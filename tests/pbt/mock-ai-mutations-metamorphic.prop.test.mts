@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe } from 'node:test';
@@ -34,7 +34,7 @@ import {
 } from '../support/mock-ai/parameter-mutator.mts';
 import { startMockSystem } from '../support/mock-systems/factory.mts';
 import { verifyCrossProjectIsolation } from '../support/oracles/independent-oracle.mts';
-import { startTestServer, withTempWorkspace } from '../support/tear-runner.mts';
+import { removeTestWorkspace, startTestServer, withTempWorkspace } from '../support/tear-runner.mts';
 
 const CHROMIUM_BIN = chrome();
 const HAS_CHROMIUM = Boolean(CHROMIUM_BIN && existsSync(CHROMIUM_BIN));
@@ -463,7 +463,7 @@ async function runDshRecordedSubmission(mockSys: MockSystemInstance, keyword: st
     await server.close();
     if (prevSheet === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_CASE_SKILL');
     else process.env.AUTOSKILL_CASE_SKILL = prevSheet;
-    rmSync(root, { recursive: true, force: true, maxRetries: 4 });
+    await removeTestWorkspace(root);
   }
 }
 
@@ -549,7 +549,7 @@ async function runCliDeclarativeSubmission(mockSys: MockSystemInstance, keyword:
   } finally {
     if (prevSheet === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_CASE_SKILL');
     else process.env.AUTOSKILL_CASE_SKILL = prevSheet;
-    rmSync(root, { recursive: true, force: true, maxRetries: 4 });
+    await removeTestWorkspace(root);
   }
 }
 
@@ -629,7 +629,7 @@ async function runTenantProjectWorkload({ sys, projectId, orderTitle, amount, qt
       auditState: sys.getAuditState(),
     };
   } finally {
-    rmSync(root, { recursive: true, force: true, maxRetries: 4 });
+    await removeTestWorkspace(root);
   }
 }
 
@@ -691,7 +691,7 @@ describe('Layer 2 Tear PBT — 16-Class AI Parameter Mutations, IPO/IPOG-t Cover
       await sharedGuardCtx.sim.close();
       await sharedGuardCtx.server.close();
       await Promise.all([sharedGuardCtx.mockSys.close(), sharedGuardCtx.mr4Alpha.close(), sharedGuardCtx.mr4Beta.close()]);
-      rmSync(sharedGuardCtx.root, { recursive: true, force: true, maxRetries: 4 });
+      await removeTestWorkspace(sharedGuardCtx.root);
     }
     if (prevHeadedEnv === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_HEADED');
     else process.env.AUTOSKILL_HEADED = prevHeadedEnv;
@@ -1305,7 +1305,7 @@ describe('Layer 2 Tear PBT — 16-Class AI Parameter Mutations, IPO/IPOG-t Cover
         await mockSys.close();
         if (prevSheet === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_CASE_SKILL');
         else process.env.AUTOSKILL_CASE_SKILL = prevSheet;
-        rmSync(root, { recursive: true, force: true, maxRetries: 4 });
+        await removeTestWorkspace(root);
       }
     }).withOptions({ profile: HEAVY_METAMORPHIC_PROFILE, maxRuns: 2, slowCaseMs: 30_000 }),
   );

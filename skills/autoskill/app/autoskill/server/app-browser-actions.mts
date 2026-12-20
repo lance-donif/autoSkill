@@ -82,6 +82,9 @@ function errText(err: unknown): string {
 }
 
 const isRecord = asRecord;
+const EP_BVA_METADATA_FIELDS = [
+  'ep_bva_keys', 'ep_bva_slots', 'covered_slots', 'control_id', 'slot_kind', 'slot_sample', 'ep_bva_bindings', 'covered_ep_bva',
+] as const;
 
 export function rawScreenshotArgs(args: string[]): string[] {
   if (args[0] !== 'screenshot') return args;
@@ -1123,7 +1126,14 @@ export async function executeBrowserRaw(body: unknown, request: ActionHttpReques
           : (Array.isArray(spec.doc_steps)
               ? spec.doc_steps
               : (Array.isArray(spec.steps) && typeof spec.steps[0] === 'string' ? spec.steps : undefined));
+        const specExtensions = isRecord(spec.extensions) ? spec.extensions : null;
+        const epBvaMetadata: JsonRecord = {};
+        for (const field of EP_BVA_METADATA_FIELDS) {
+          const value = spec[field] ?? specExtensions?.[field];
+          if (value !== undefined && value !== null) epBvaMetadata[field] = value;
+        }
         const submitPayload = {
+          ...epBvaMetadata,
           ...(batchProjectId ? { project_id: batchProjectId } : {}),
           browser_session: browserSession,
           from_browser_draft: true,

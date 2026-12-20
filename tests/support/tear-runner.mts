@@ -1,10 +1,12 @@
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, relative, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { resolveTearBinaryPath } from '@anomaly/tear';
+import { tryLock } from '../../skills/autoskill/app/autoskill/native-locks.mts';
 import * as paths from '../../skills/autoskill/app/autoskill/paths.mts';
 import { createApp } from '../../skills/autoskill/app/autoskill/server/app.mts';
 import * as metricsCache from '../../skills/autoskill/app/autoskill/server/metrics-cache.mts';
@@ -26,6 +28,25 @@ export interface RunTearHostOptions {
   extraEnv?: Record<string, string>;
 }
 
+export async function removeTestWorkspace(root: string): Promise<void> {
+  metricsCache.close(root);
+  // The dispatcher holds this lock until its last log write. Windows denies deletion while held.
+  const lock = join(root, '.local', 'queue-worker.lock');
+  if (process.platform === 'win32' && existsSync(lock)) {
+    const deadline = performance.now() + 15_000;
+    for (;;) {
+      const release = tryLock(lock, true);
+      if (release) {
+        release();
+        break;
+      }
+      if (performance.now() >= deadline) throw new Error(`Queue worker still holds ${lock}`);
+      await delay(50);
+    }
+  }
+  rmSync(root, { recursive: true, force: true });
+}
+
 export async function withTempWorkspace<T>(callback: (dir: string) => Promise<T> | T): Promise<T> {
   const dir = mkdtempSync(join(tmpdir(), 'autoskill-tear-'));
   const caseSheet = join(dir, 'case-sheet');
@@ -37,7 +58,7 @@ export async function withTempWorkspace<T>(callback: (dir: string) => Promise<T>
   } finally {
     if (prevSheet === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_CASE_SKILL');
     else process.env.AUTOSKILL_CASE_SKILL = prevSheet;
-    rmSync(dir, { recursive: true, force: true });
+    await removeTestWorkspace(dir);
   }
 }
 

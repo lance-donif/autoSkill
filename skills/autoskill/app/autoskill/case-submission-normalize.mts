@@ -34,6 +34,9 @@ const PREFIX_LOCATORS = new Set(['testid', 'text', 'label', 'placeholder', 'xpat
 const ALLOWED_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
 const ALLOWED_PRIORITIES = new Set(['P0', 'P1', 'P2']);
 const ALLOWED_RISKS = new Set(['read', 'write', 'delete', 'payment', 'refund', 'message']);
+const EP_BVA_METADATA_FIELDS = [
+  'ep_bva_keys', 'ep_bva_slots', 'covered_slots', 'control_id', 'slot_kind', 'slot_sample', 'ep_bva_bindings', 'covered_ep_bva',
+] as const;
 export const DEVIATION_TYPES = [
   'requirement_mismatch',
   'constraint_conflict',
@@ -889,6 +892,10 @@ export function applyMetadata(c: CaseRecord, payload: JsonRecord, current: CaseR
     }
   } else if (Array.isArray(current?.extensions?.requirement_ids) && current.extensions.requirement_ids.length) {
     c.extensions.requirement_ids = [...current.extensions.requirement_ids];
+  }
+  for (const field of EP_BVA_METADATA_FIELDS) {
+    const value = payload[field] ?? payloadExt[field] ?? current?.extensions?.[field];
+    if (value !== undefined && value !== null) c.extensions[field] = structuredClone(value);
   }
   if (payload.update_reason) c.extensions.update_reason = String(payload.update_reason).trim();
   const prevBinding: JsonRecord = current && isRecord(current.extensions?.design_binding)

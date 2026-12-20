@@ -1110,9 +1110,17 @@ export class HostService {
     const context = await this.context(agent, { binding_id: args.binding_id }, signal);
     const payload = object(args.payload ?? {});
     const cached = this.browserContext.get(scopeKey);
-    const enriched = ENRICHED_PROJECT_OPERATIONS.has(operation)
+    let enriched = ENRICHED_PROJECT_OPERATIONS.has(operation)
       ? enrichCaseSubmitPayload(payload, cached)
       : payload;
+    // A new DSH binding must start on the same default session used by browser commands.
+    if (
+      operation === 'binding.put'
+      && !cleanToken(enriched.task_session_id)
+      && !cleanToken(enriched.binding_id)
+    ) {
+      enriched = { ...enriched, task_session_id: defaultBrowserSession(id, agentId) };
+    }
     const requestRec = asRecord(payload.request);
     const supplied: UnknownRecord =
       operation === 'run.start' && requestRec

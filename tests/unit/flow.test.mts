@@ -70,6 +70,9 @@ async function getSharedRawServer() {
   return sharedRawServer;
 }
 
+// The Windows test runner already owns stdio pipes before Chromium starts.
+const initialPipes = process.getActiveResourcesInfo().filter(name => name === 'PipeWrap').length;
+
 before(async () => {
   if (existsSync(executablePath)) {
     sharedBrowser = await chromium.launch({ executablePath, headless: true, args: [...QUIET_CHROME_ARGS] });
@@ -96,8 +99,11 @@ after(async () => {
   }
   if (process.platform !== 'win32') return;
   // Check for leaked browser and server handles before the Windows test runner exits.
-  const pending = () => process.getActiveResourcesInfo().filter(name =>
-    ['ProcessWrap', 'TCPServerWrap', 'TCPSocketWrap', 'PipeWrap'].includes(name));
+  const pending = () => {
+    let stdio = initialPipes;
+    return process.getActiveResourcesInfo().filter(name =>
+      name === 'PipeWrap' ? --stdio < 0 : ['ProcessWrap', 'TCPServerWrap', 'TCPSocketWrap'].includes(name));
+  };
   const deadline = Date.now() + 5000;
   while (pending().length && Date.now() < deadline) {
     await new Promise(resolve => setTimeout(resolve, 50));

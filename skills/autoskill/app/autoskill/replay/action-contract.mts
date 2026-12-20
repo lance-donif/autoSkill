@@ -111,6 +111,8 @@ export interface ContractTracker {
   mutationCount: number;
   downstreamSpecs: UnknownRecord[];
   lastMutation: LastMutation;
+  frameBaselineSnapshots: Array<LastMutation['snapshots']>;
+  disappearsBaseline: LastMutation['snapshots'];
 }
 
 interface AutomationLike {
@@ -440,6 +442,8 @@ export function createContractTracker(driver: ContractDriver, automation?: Autom
       turnBaseline: null,
       snapshots: new Map<string, TargetState | TransitionEntry>(),
     },
+    frameBaselineSnapshots: [],
+    disappearsBaseline: new Map(),
   };
 }
 
@@ -535,9 +539,10 @@ export async function captureBeforeAction(driver: ContractDriver, step: UnknownR
 
   const isNonMutating = typeof step.action === 'string' && NON_MUTATING_ACTIONS.has(step.action);
   const snapshots = new Map<string, TargetState | TransitionEntry>();
-  if (!isNonMutating) {
+  if (!isNonMutating || step.action === 'frame_enter') {
     for (const ds of tracker?.downstreamSpecs ?? []) {
       const dsCtx = Array.isArray(ds.context) ? ir.expand(ds.context) as unknown[] : context;
+      if (isNonMutating && (ds.assertion !== 'disappears' || dsCtx.length > 0)) continue;
       const dsLocs = extractSpecLocators(ds, dsCtx);
       if (dsLocs.length > 0) {
         const key = locatorCacheKey(dsLocs, dsCtx);
@@ -563,6 +568,7 @@ export async function captureBeforeAction(driver: ContractDriver, step: UnknownR
     snapshots,
   };
   if (tracker && !isNonMutating) {
+    tracker.disappearsBaseline = snapshots;
     tracker.lastMutation = { networkSeq, jobIds, turnBaseline, snapshots };
   }
   return snapshot;
@@ -1151,7 +1157,18 @@ export async function verifyPostActionAndBuildEvidence(driver: ContractDriver, s
   }
 
   const isNonMutating = typeof step.action === 'string' && NON_MUTATING_ACTIONS.has(step.action);
-  if (tracker && (!isNonMutating || Boolean(expectSpec))) tracker.mutationCount += 1;
+  if (tracker) {
+    if (step.action === 'frame_enter') {
+      // Unscoped disappears must use only the document where the assertion runs.
+      tracker.frameBaselineSnapshots.push(beforeSnap.snapshots);
+      tracker.disappearsBaseline = new Map();
+    } else if (step.action === 'frame_exit' && tracker.frameBaselineSnapshots.length > 0) {
+      const stack = tracker.frameBaselineSnapshots;
+      if (step.to !== 'parent') stack.length = 1;
+      tracker.disappearsBaseline = stack.pop()!;
+    }
+    if (!isNonMutating || Boolean(expectSpec)) tracker.mutationCount += 1;
+  }
 
   const targetLocs = (ir.locators(ir.expand(step)) as LocatorSpec[]).map((loc) => (context.length ? { ...loc, context } : loc));
   const targetAfter = await sampleTargetState(driver, targetLocs);
@@ -1189,7 +1206,8 @@ export async function evaluateStandaloneContractAssertion(driver: ContractDriver
   const key = locs.length > 0 ? locatorCacheKey(locs, ctx) : '';
   const lastMut = tracker?.lastMutation;
   const hasMutationBefore = Boolean(tracker && tracker.mutationCount > 0);
-  const rawBefore = key ? lastMut?.snapshots?.get(key) : undefined;
+  const snapshots = kind === 'disappears' && ctx.length === 0 ? tracker?.disappearsBaseline : lastMut?.snapshots;
+  const rawBefore = key ? snapshots?.get(key) : undefined;
   const beforeState = isTargetState(rawBefore) ? rawBefore : null;
   const cachedTransition = lastMut?.snapshots?.get(`transition:${JSON.stringify(step)}`);
   const preTransitionEntry: TransitionEntry | null = kind === 'transition' && isRecord(step.before)

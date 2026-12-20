@@ -601,7 +601,7 @@ describe('Fixer A regressions: self-healed evidence, failed draft gate, non-muta
       visible: new Map([
         ['top:xpath://iframe[@id=\'iframe1\']', true],
         ['frame:xpath://input[@id=\'killIframe\']', true],
-        ['frame:css:#killIframe', true],
+        ['top:css:#iframe1', true],
       ]),
       inFrame: false,
       netSeq: 1,
@@ -613,7 +613,7 @@ describe('Fixer A regressions: self-healed evidence, failed draft gate, non-muta
         { action: 'frame_enter', locators: [{ by: 'xpath', value: "//iframe[@id='iframe1']" }] },
         { action: 'click', locators: [{ by: 'xpath', value: "//input[@id='killIframe']" }] },
         { action: 'frame_exit', to: 'top' },
-        { assertion: 'disappears', locators: [{ by: 'css', value: '#killIframe' }], timeout_ms: 1500 },
+        { assertion: 'disappears', locators: [{ by: 'css', value: '#iframe1' }], timeout_ms: 1500 },
       ],
     };
     const tracker = actionContract.createContractTracker(driver, automation);
@@ -624,9 +624,9 @@ describe('Fixer A regressions: self-healed evidence, failed draft gate, non-muta
     await actionContract.verifyPostActionAndBuildEvidence(driver, automation.actions[0] as ActionStep, 0, b0, tracker, 2, null, 0);
     assert.equal(tracker.mutationCount, 0, 'frame_enter must not increment mutationCount');
 
-    // 1: click #killIframe (inside iframe) -> captures #killIframe visible=true, then deletes it
+    // 1: click #killIframe (inside iframe) -> removes the containing iframe from the parent document
     const b1 = await actionContract.captureBeforeAction(driver, automation.actions[1] as ActionStep, tracker);
-    state.visible.set('frame:css:#killIframe', false);
+    for (const key of state.visible.keys()) state.visible.set(key, false);
     state.netSeq = 5;
     await actionContract.verifyPostActionAndBuildEvidence(driver, automation.actions[1] as ActionStep, 1, b1, tracker, 2, null, 0);
     assert.equal(tracker.mutationCount, 1);
@@ -639,7 +639,7 @@ describe('Fixer A regressions: self-healed evidence, failed draft gate, non-muta
     assert.equal(tracker.mutationCount, 1, 'frame_exit must not increment mutationCount');
     assert.equal(tracker.lastMutation.networkSeq, 1, 'frame_exit must preserve pre-click networkSeq');
 
-    // 3: disappears #killIframe -> PASS immediately (< 500ms)
+    // 3: disappears #iframe1 -> PASS immediately (< 500ms)
     const res = await actionContract.evaluateStandaloneContractAssertion(driver, automation.actions[3] as ActionStep, tracker, 2, null);
     assert.ok(res, 'expected assertion result');
     assert.equal(res.passed, true, `expected disappears pass, got: ${String(res.actual)}`);

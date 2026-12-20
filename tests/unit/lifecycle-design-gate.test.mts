@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -23,15 +23,7 @@ import {
 } from '../../skills/autoskill/app/autoskill/server/coverage-routes.mts';
 import type { CaseLineageEntry } from '../../skills/autoskill/app/autoskill/testing/completion-gate.mts';
 import * as testingMod from '../../skills/autoskill/app/autoskill/testing/index.mts';
-
-function isPromiseLike<T>(value: unknown): value is Promise<T> {
-  return (
-    (typeof value === 'object' || typeof value === 'function')
-    && value !== null
-    && 'then' in value
-    && typeof (value as { then?: unknown }).then === 'function'
-  );
-}
+import { removeTestWorkspace } from '../support/tear-runner.mts';
 
 function requireString(value: unknown, label: string): string {
   if (typeof value !== 'string') {
@@ -48,26 +40,17 @@ function errMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-function withTempWorkspace<T>(fn: (root: string) => T): T {
+async function withTempWorkspace<T>(fn: (root: string) => T): Promise<T> {
   const root = mkdtempSync(join(tmpdir(), 'as-lc-gate-'));
   const prevWs = process.env.AUTOSKILL_WORKSPACE;
   process.env.AUTOSKILL_WORKSPACE = root;
-  database.init(root);
-  const cleanup = () => {
+  try {
+    database.init(root);
+    return await paths.withWorkspace(root, () => fn(root));
+  } finally {
     if (prevWs === undefined) Reflect.deleteProperty(process.env, 'AUTOSKILL_WORKSPACE');
     else process.env.AUTOSKILL_WORKSPACE = prevWs;
-    rmSync(root, { recursive: true, force: true, maxRetries: 4 });
-  };
-  try {
-    const out = paths.withWorkspace(root, () => fn(root));
-    if (isPromiseLike<unknown>(out)) {
-      return out.finally(cleanup) as T;
-    }
-    cleanup();
-    return out;
-  } catch (err) {
-    cleanup();
-    throw err;
+    await removeTestWorkspace(root);
   }
 }
 
