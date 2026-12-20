@@ -166,6 +166,32 @@ function recordHttpTelemetry(
   });
 }
 
+export function isCenterLocalOnlyPath(trimmedPath: string): boolean {
+  return (
+    trimmedPath === '/api/bridge'
+    || trimmedPath === '/api/browser/raw'
+    || trimmedPath === '/api/shares/import'
+    || trimmedPath === '/api/shares/upload'
+    || trimmedPath === '/api/secrets'
+    || trimmedPath.startsWith('/api/secrets/')
+    || trimmedPath === '/api/settings'
+    || trimmedPath === '/api/diagnostics'
+    || trimmedPath.startsWith('/api/diagnostics/')
+    || trimmedPath === '/api/system/apply-patch'
+    || trimmedPath === '/api/system/patch-status'
+    || trimmedPath === '/api/data/import'
+    || trimmedPath === '/api/data/export'
+    || trimmedPath === '/api/data/exports'
+    || trimmedPath.startsWith('/api/data/exports/')
+    || trimmedPath === '/api/data/clear'
+    || trimmedPath === '/api/data/status'
+    || trimmedPath === '/api/sync'
+    || trimmedPath.startsWith('/api/sync/')
+    || trimmedPath === '/api/host'
+    || trimmedPath.startsWith('/api/host/')
+  );
+}
+
 function makeRequestGuardMiddleware(dashboard: DashboardApp, port: number) {
   return async (request: GuardRequestLike, next: () => Promise<GuardResponseLike>): Promise<GuardResponseLike> => {
     const started = performance.now();
@@ -180,19 +206,8 @@ function makeRequestGuardMiddleware(dashboard: DashboardApp, port: number) {
       return new JSONResponse({ detail: '仅允许本机访问' }, { status_code: 403 });
     }
     const trimmedPath = reqPath.replace(/\/+$/, '');
-    const isCenterLocalOnly = (
-      trimmedPath === '/api/bridge'
-      || trimmedPath === '/api/browser/raw'
-      || trimmedPath === '/api/shares/import'
-      || trimmedPath === '/api/shares/upload'
-      || trimmedPath === '/api/secrets'
-      || trimmedPath.startsWith('/api/secrets/')
-      || trimmedPath === '/api/settings'
-      || trimmedPath === '/api/diagnostics'
-      || trimmedPath.startsWith('/api/diagnostics/')
-    );
-    if (role === 'center' && isCenterLocalOnly
-        && (!LOCAL_HOSTS.has(reqHost) || !request.client || !LOCAL_HOSTS.has(request.client.host ?? ''))) {
+    if (role === 'center' && isCenterLocalOnlyPath(trimmedPath)
+        && !(LOCAL_HOSTS.has(reqHost) && LOCAL_HOSTS.has(request.client?.host ?? ''))) {
       return new JSONResponse({ detail: '代为执行功能仅允许本机调用' }, { status_code: 403 });
     }
     if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method)) {

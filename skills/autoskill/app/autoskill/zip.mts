@@ -293,17 +293,25 @@ function parseZip64Extra(extraBuf: Buffer, needUncomp: boolean, needComp: boolea
   return { uncomp, comp, offset };
 }
 
+export const DEFAULT_MAX_ENTRY_BYTES = 256 * 1024 * 1024;
+
+export interface ZipReaderOptions {
+  maxEntryBytes?: number;
+}
+
 export class ZipReader {
   #buf: Buffer;
   #entries: ZipEntryInfo[];
   #byName: Map<string, ZipEntryInfo>;
+  #maxEntryBytes: number;
 
-  constructor(bufferOrPath: Buffer | Uint8Array | string) {
+  constructor(bufferOrPath: Buffer | Uint8Array | string, { maxEntryBytes = DEFAULT_MAX_ENTRY_BYTES }: ZipReaderOptions = {}) {
     this.#buf = Buffer.isBuffer(bufferOrPath)
       ? bufferOrPath
       : bufferOrPath instanceof Uint8Array
         ? Buffer.from(bufferOrPath)
         : readFileSync(bufferOrPath);
+    this.#maxEntryBytes = Number.isFinite(maxEntryBytes) && maxEntryBytes >= 0 ? maxEntryBytes : DEFAULT_MAX_ENTRY_BYTES;
     this.#entries = [];
     this.#byName = new Map();
     this.#parseCentralDirectory();
@@ -414,6 +422,9 @@ export class ZipReader {
     if (info.flags & 0x01) {
       throw new BadZipError(`不支持加密 ZIP 条目：${info.filename}`);
     }
+    if (!Number.isSafeInteger(info.fileSize) || info.fileSize < 0 || info.fileSize > this.#maxEntryBytes) {
+      throw new BadZipError(`ZIP 条目解压大小超过上限（${this.#maxEntryBytes} 字节）：${info.filename}`);
+    }
     const buf = this.#buf;
     const off = info.localHeaderOffset;
     if (off < 0 || off + 30 > buf.length || buf.readUInt32LE(off) !== LOCAL_FILE_HEADER_SIG) {
@@ -432,7 +443,7 @@ export class ZipReader {
       data = Buffer.from(compressed);
     } else if (info.method === METHOD_DEFLATED) {
       try {
-        data = inflateRawSync(compressed);
+        data = inflateRawSync(compressed, { maxOutputLength: this.#maxEntryBytes });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         throw new BadZipError(`ZIP 解压失败（${info.filename}）：${message}`);
@@ -473,12 +484,12 @@ export class ZipReader {
   close(): void { /* noop */ }
 }
 
-export function openZip(bufferOrPath: Buffer | Uint8Array | string): ZipReader {
-  return new ZipReader(bufferOrPath);
+export function openZip(bufferOrPath: Buffer | Uint8Array | string, options?: ZipReaderOptions): ZipReader {
+  return new ZipReader(bufferOrPath, options);
 }
 
-export function readZipEntries(bufferOrPath: Buffer | Uint8Array | string): Map<string, Buffer> {
-  const reader = new ZipReader(bufferOrPath);
+export function readZipEntries(bufferOrPath: Buffer | Uint8Array | string, options?: ZipReaderOptions): Map<string, Buffer> {
+  const reader = new ZipReader(bufferOrPath, options);
   const result = new Map<string, Buffer>();
   for (const info of reader.entries()) {
     const safeName = normalizeZipPath(info.filename);

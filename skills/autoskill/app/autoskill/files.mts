@@ -66,14 +66,14 @@ export function readJson(file: PathLike, fallback: unknown = {}) {
   }
 }
 
-export function writeJson(file: string, value: unknown): void {
-  return atomicWrite(file, JSON.stringify(value, null, 2) + '\n');
+export function writeJson(file: string, value: unknown, options?: { mode?: number }): void {
+  return atomicWrite(file, JSON.stringify(value, null, 2) + '\n', options);
 }
 
-export function atomicWrite(file: string, contents: string | NodeJS.ArrayBufferView): void {
+export function atomicWrite(file: string, contents: string | NodeJS.ArrayBufferView, options?: { mode?: number }): void {
   mkdirSync(dirname(file), { recursive: true });
   const temporary = `${file}.${randomUUID().replaceAll('-', '')}.tmp`;
-  const fd = openSync(temporary, 'wx');
+  const fd = openSync(temporary, 'wx', options?.mode);
   try {
     try {
       if (typeof contents === 'string') {

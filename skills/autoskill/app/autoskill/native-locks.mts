@@ -42,11 +42,15 @@ function windowsLock(file: string, exclusive: boolean): (() => void) | null {
 
 function linuxLock(file: string, exclusive: boolean): (() => void) | null {
   const fd = openSync(file, 'a+', 0o600);
-  if (flock!(fd, exclusive ? 6 : 5) === 0) return () => closeSync(fd);
-  const error = koffi.errno();
-  closeSync(fd);
-  if (error === 11 || error === 13 || error === 35) return null;
-  throw Object.assign(new Error(`获得文件锁失败（errno ${error}）`), { errno: error });
+  const op = exclusive ? 6 : 5;
+  while (true) {
+    if (flock!(fd, op) === 0) return () => closeSync(fd);
+    const error = koffi.errno();
+    if (error === 4) continue; // EINTR
+    closeSync(fd);
+    if (error === 11 || error === 35) return null; // EAGAIN / EWOULDBLOCK (Linux / Darwin)
+    throw Object.assign(new Error(`获得文件锁失败（errno ${error}）`), { errno: error });
+  }
 }
 
 export function tryLock(file: string, exclusive: boolean): (() => void) | null {

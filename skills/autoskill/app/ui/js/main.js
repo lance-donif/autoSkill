@@ -195,7 +195,13 @@ const pollingLifetime = new AbortController();
 const listeners = { signal: pollingLifetime.signal };
 const events = demo ? null : new EventSource('/api/events');
 events?.addEventListener('revision', ({ data }) => {
-  latestEvent = JSON.parse(data);
+  try {
+    latestEvent = JSON.parse(data);
+  } catch (error) {
+    // biome-ignore lint/suspicious/noConsole: report malformed SSE frame without breaking the listener
+    console.warn('Ignored malformed SSE revision event:', error);
+    return;
+  }
   void polling.check();
 }, listeners);
 events?.addEventListener('error', () => { latestEvent = null; polling.failure(); }, listeners);

@@ -1,6 +1,7 @@
 // Compact, cross-process JSONL runtime log for root-cause diagnostics and task timelines.
 import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { isDirectory, isFile, isRecord, readJsonStrict } from './files.mts';
 import { withFileLock } from './locking.mts';
 import { workspace } from './paths.mts';
@@ -19,7 +20,7 @@ export const SENSITIVE_KEYS = new Set([
 ]);
 
 const AUTH_TEXT = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi;
-const KV_TEXT = /((?:password|passwd|token|secret|api_key|apikey)=)([^\s&'"]+)/gi;
+const KV_TEXT = /((?:["']?(?:password|passwd|token|access_token|refresh_token|secret|api_key|apikey|credential|authorization|x-api-key|x-auth-token|x-access-token|cookie|cookies|set-cookie|session|sessionid|sid)["']?\s*[:=]\s*["']?))((?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+|[^\s&'",};]+(?:=[^\s&'",};]+)?)/gi;
 const WRAPPER_FLAGS = new Set(['--input-base', '--runtime-context', '--session', '--host-session']);
 export type LogLevel = keyof typeof LEVELS;
 type LogFields = Record<string, unknown>;
@@ -29,8 +30,7 @@ interface ErrorLike {
   stack?: unknown;
 }
 interface SecretCache {
-  file: string;
-  mtimeMs: number;
+  stamp: string;
   values: string[];
 }
 interface SanitizeOptions {
@@ -47,25 +47,75 @@ const MAX_DEDUP_ENTRIES = 1024;
 const MAX_SECRET_CACHE_PATHS = 32;
 const secretCacheByFile = new Map<string, SecretCache>();
 
+function fileStamp(file: string): string {
+  try {
+    if (!isFile(file)) return '';
+    const st = statSync(file);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return '';
+  }
+}
+
+function collectAccountPasswords(catalog: unknown, out: Set<string>): void {
+  if (!isRecord(catalog) || !isRecord(catalog.accounts)) return;
+  for (const account of Object.values(catalog.accounts)) {
+    if (!isRecord(account)) continue;
+    const pwd = account.password;
+    if (typeof pwd === 'string' && pwd.length >= 4) out.add(pwd);
+  }
+}
+
 function savedSecretLiterals(root = workspace()): string[] {
   try {
-    const file = join(root, '.local', 'credentials.json');
-    if (!isFile(file)) return [];
-    const st = statSync(file);
-    const cached = secretCacheByFile.get(file);
-    if (cached && cached.mtimeMs === st.mtimeMs) {
-      secretCacheByFile.delete(file);
-      secretCacheByFile.set(file, cached);
+    const credFile = join(root, '.local', 'credentials.json');
+    const accountsFile = join(root, '.local', 'platform-accounts.json');
+    const dbFile = join(root, '.local', 'autoskill.db');
+    const stamp = `${fileStamp(credFile)}|${fileStamp(accountsFile)}|${fileStamp(dbFile)}`;
+    if (stamp === '||') return [];
+    const cached = secretCacheByFile.get(root);
+    if (cached && cached.stamp === stamp) {
+      secretCacheByFile.delete(root);
+      secretCacheByFile.set(root, cached);
       return cached.values;
     }
-    const parsed = readJsonStrict(file);
-    const values = isRecord(parsed)
-      ? Object.values(parsed)
-        .filter((v): v is string => typeof v === 'string' && v.length >= 4)
-        .sort((a, b) => b.length - a.length)
-      : [];
-    if (secretCacheByFile.has(file)) secretCacheByFile.delete(file);
-    secretCacheByFile.set(file, { file, mtimeMs: st.mtimeMs, values });
+    const collected = new Set<string>();
+    if (isFile(credFile)) {
+      try {
+        const parsed = readJsonStrict(credFile);
+        if (isRecord(parsed)) {
+          for (const val of Object.values(parsed)) {
+            if (typeof val === 'string' && val.length >= 4) collected.add(val);
+          }
+        }
+      } catch {
+        // Ignore malformed credentials file while still scrubbing other sources.
+      }
+    }
+    if (isFile(accountsFile)) {
+      try {
+        collectAccountPasswords(readJsonStrict(accountsFile), collected);
+      } catch {
+        // Ignore malformed platform-accounts.json.
+      }
+    }
+    if (isFile(dbFile)) {
+      let conn: DatabaseSync | null = null;
+      try {
+        conn = new DatabaseSync(dbFile, { readOnly: true, timeout: 1000 });
+        const row = conn.prepare('SELECT payload FROM platform_account_catalog WHERE id=1').get() as { payload?: unknown } | undefined;
+        if (row && typeof row.payload === 'string' && row.payload) {
+          collectAccountPasswords(JSON.parse(row.payload), collected);
+        }
+      } catch {
+        // Ignore missing table or transient SQLite lock while logging.
+      } finally {
+        try { conn?.close(); } catch { /* ignore close error */ }
+      }
+    }
+    const values = Array.from(collected).sort((a, b) => b.length - a.length);
+    if (secretCacheByFile.has(root)) secretCacheByFile.delete(root);
+    secretCacheByFile.set(root, { stamp, values });
     while (secretCacheByFile.size > MAX_SECRET_CACHE_PATHS) {
       const oldest = secretCacheByFile.keys().next().value;
       if (oldest === undefined) break;

@@ -8,7 +8,7 @@ import * as browserConfig from '../browser-config.mts';
 import * as dataRefs from '../data-refs.mts';
 import * as database from '../database.mts';
 import { withTransaction } from '../database.mts';
-import { maintenancePath, namedLockPath, withNamedLock } from '../locking.mts';
+import { lockTimeoutMs, maintenancePath, namedLockPath, withNamedLock } from '../locking.mts';
 import { tryLock } from '../native-locks.mts';
 import * as paths from '../paths.mts';
 import * as platformAccounts from '../platform-accounts.mts';
@@ -586,8 +586,12 @@ async function withAsyncScheduleLock<T>(taskId: string, callback: (conn: SqliteC
   const lockFile = namedLockPath('schedule-occurrence', taskId, root);
   mkdirSync(dirname(maintFile), { recursive: true });
   mkdirSync(dirname(lockFile), { recursive: true });
+  const deadline = Date.now() + lockTimeoutMs();
   let maintRelease = tryLock(maintFile, false) as (() => void) | null;
   while (!maintRelease) {
+    if (Date.now() >= deadline) {
+      throw new Error('数据目录锁等待超时，请待活动任务完成后重试');
+    }
     await delay(50);
     maintRelease = tryLock(maintFile, false) as (() => void) | null;
   }
@@ -595,6 +599,9 @@ async function withAsyncScheduleLock<T>(taskId: string, callback: (conn: SqliteC
   try {
     occRelease = tryLock(lockFile, true) as (() => void) | null;
     while (!occRelease) {
+      if (Date.now() >= deadline) {
+        throw new Error('数据目录锁等待超时，请待活动任务完成后重试');
+      }
       await delay(50);
       occRelease = tryLock(lockFile, true) as (() => void) | null;
     }

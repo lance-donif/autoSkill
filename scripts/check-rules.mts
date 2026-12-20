@@ -58,7 +58,7 @@ function checkVersionParity(): string[] {
     }
   }
   if (fallback !== pkg.version) {
-    errors.push(`server/app.mjs fallback version (${fallback}) != package.json (${pkg.version})`);
+    errors.push(`server/app.mts fallback version (${fallback}) != package.json (${pkg.version})`);
   }
   return errors;
 }
@@ -89,13 +89,14 @@ function checkAgentsCommands(): string[] {
   const scripts = pkg.scripts || {};
   const agents = readFileSync(join(ROOT, 'AGENTS.md'), 'utf8');
   const errors: string[] = [];
-  for (const match of agents.matchAll(/\bnpm run ([A-Za-z0-9:_-]+)/g)) {
-    const scriptName = match[1] ?? '';
+  for (const match of agents.matchAll(/\b((?:p)?npm run) ([A-Za-z0-9:_-]+)/g)) {
+    const cmdPrefix = match[1] ?? 'npm run';
+    const scriptName = match[2] ?? '';
     if (scriptName && !Object.hasOwn(scripts, scriptName)) {
-      errors.push(`AGENTS.md: unknown npm script "npm run ${scriptName}"`);
+      errors.push(`AGENTS.md: unknown npm script "${cmdPrefix} ${scriptName}"`);
     }
   }
-  for (const match of agents.matchAll(/(?:node|sh)\s+((?:scripts|tests|skills)\/[\w./-]+\.(?:mjs|js|sh))/g)) {
+  for (const match of agents.matchAll(/(?:node|sh)\s+((?:scripts|tests|skills)\/[\w./-]+\.(?:mts|mjs|js|sh))/g)) {
     const target = match[1] ?? '';
     if (!target || target.includes('*')) continue;
     if (!existsSync(join(ROOT, target))) {

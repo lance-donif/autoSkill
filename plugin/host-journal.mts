@@ -1,6 +1,6 @@
 // This cache records transport observations; it never schedules or owns business work.
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { truncateText } from './context-budget.mts';
 
@@ -56,7 +56,13 @@ export async function writeJsonAtomic<T>(file: string, value: T): Promise<T> {
   const temporary = `${file}.${randomUUID()}.tmp`;
   let moved = false;
   try {
-    await writeFile(temporary, JSON.stringify(value), { encoding: 'utf8', flag: 'wx' });
+    const handle = await open(temporary, 'wx');
+    try {
+      await handle.writeFile(JSON.stringify(value), 'utf8');
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
     await rename(temporary, file);
     moved = true;
   } finally {
@@ -218,9 +224,11 @@ export class HostJournal {
   async saveLifecycle(scopeKey: string, patch: unknown): Promise<LifecycleRecord | null> {
     const extracted = extractLifecycleState(patch);
     if (!extracted) return null;
-    const existing = await this.getLifecycle(scopeKey);
-    const merged: LifecycleRecord = { ...mergeLifecycleState(existing, extracted), updated_at: new Date().toISOString() };
-    return writeJsonAtomic(this.lifecyclePath(scopeKey), merged);
+    return this.serial(scopeKey, '__lifecycle__', async () => {
+      const existing = await this.getLifecycle(scopeKey);
+      const merged: LifecycleRecord = { ...mergeLifecycleState(existing, extracted), updated_at: new Date().toISOString() };
+      return writeJsonAtomic(this.lifecyclePath(scopeKey), merged);
+    });
   }
 
   async serial<T>(scopeKey: string, requestId: string, action: () => Promise<T> | T): Promise<T> {

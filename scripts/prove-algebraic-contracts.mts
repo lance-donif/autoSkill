@@ -8,6 +8,8 @@
  *   node scripts/prove-algebraic-contracts.mts --json
  */
 import fs from 'node:fs';
+import { createRequire, registerHooks } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -769,6 +771,294 @@ async function main(): Promise<void> {
         }
       : undefined,
   );
+
+  // =========================================================================
+  // 5. Stage 0 Security, Limit, Rules & Normalization Theorems
+  // =========================================================================
+
+  // T_center_isolation: S_sensitive_routes ⊆ S_center_local_only
+  const serverDir = path.join(REPO_ROOT, 'skills', 'autoskill', 'app', 'autoskill', 'server');
+  const serverFiles = walkFiles(serverDir, (f) => f.endsWith('.mts'));
+  const registeredRoutes = new Set<string>();
+  const routeRe = /app\.(?:get|post|put|patch|delete|apiRoute)\s*\(\s*['"]([^'"]+)['"]/g;
+  for (const file of serverFiles) {
+    const src = fs.readFileSync(file, 'utf8');
+    for (const m of src.matchAll(routeRe)) {
+      const routePath = m[1]?.trim();
+      if (routePath && routePath.startsWith('/api/')) {
+        registeredRoutes.add(routePath);
+      }
+    }
+  }
+  const sensitivePrefixes = ['/api/system', '/api/data', '/api/sync', '/api/host', '/api/secrets', '/api/diagnostics', '/api/bridge', '/api/browser/raw', '/api/shares/import', '/api/shares/upload', '/api/settings'];
+  const sensitiveRoutes = new Set<string>();
+  for (const r of registeredRoutes) {
+    const normalized = r.replace(/\/+$/, '');
+    if (sensitivePrefixes.some((prefix) => normalized === prefix || normalized.startsWith(`${prefix}/`))) {
+      sensitiveRoutes.add(normalized);
+    }
+  }
+  const appMtsPath = path.join(serverDir, 'app.mts');
+  const appMtsSrc = fs.readFileSync(appMtsPath, 'utf8');
+  const guardMatch = appMtsSrc.match(/export\s+function\s+isCenterLocalOnlyPath\s*\([^)]*\)\s*(?::\s*boolean)?\s*\{\s*return\s*\(([\s\S]*?)\);\s*\}/);
+  const guardExact = new Set<string>();
+  const guardPrefixes = new Set<string>();
+  if (guardMatch?.[1]) {
+    const body = guardMatch[1];
+    for (const m of body.matchAll(/trimmedPath\s*===\s*['"]([^'"]+)['"]/g)) {
+      if (m[1]) guardExact.add(m[1]);
+    }
+    for (const m of body.matchAll(/trimmedPath\.startsWith\(\s*['"]([^'"]+)['"]\s*\)/g)) {
+      if (m[1]) guardPrefixes.add(m[1]);
+    }
+  }
+  const isGuarded = (routePath: string): boolean => {
+    const sample = routePath.replace(/\{[^}]+\}/g, 'sample-id').replace(/\/+$/, '');
+    if (guardExact.has(routePath) || guardExact.has(sample)) return true;
+    for (const p of guardPrefixes) {
+      if (routePath.startsWith(p) || sample.startsWith(p)) return true;
+    }
+    return false;
+  };
+  const centerUncovered = [...sensitiveRoutes].filter((r) => !isGuarded(r)).sort();
+  addTheorem(
+    'T_center_isolation',
+    'Center local-only guard covers sensitive routes',
+    'S_sensitive_routes ⊆ S_center_local_only',
+    Boolean(guardMatch) && sensitiveRoutes.size > 0 && centerUncovered.length === 0,
+    sensitiveRoutes.size,
+    !guardMatch
+      ? 'Could not extract isCenterLocalOnly from server/app.mts'
+      : centerUncovered[0] ?? null,
+    {
+      serverFilesScanned: serverFiles.length,
+      totalApiRoutes: registeredRoutes.size,
+      sensitiveRouteCount: sensitiveRoutes.size,
+      guardExact: [...guardExact],
+      guardPrefixes: [...guardPrefixes],
+      uncoveredCount: centerUncovered.length,
+      uncoveredRoutes: centerUncovered,
+    },
+  );
+
+  // T_secret_scrub_parity: S_stored_plaintext_secrets ⊆ S_log_scrub_literals
+  const appRoot = path.join(REPO_ROOT, 'skills', 'autoskill', 'app', 'autoskill');
+  const reqFromApp = createRequire(path.join(appRoot, 'package.json'));
+  let hasKoffi = false;
+  try {
+    reqFromApp.resolve('koffi');
+    hasKoffi = true;
+  } catch {
+    hasKoffi = false;
+  }
+  if (!hasKoffi) {
+    const koffiShimUrl = 'data:text/javascript,' + encodeURIComponent(
+      'export default { load() { return { func() { return () => 0; } }; }, sizeof() { return 8; }, errno() { return 0; }, address() { return 0n; } };',
+    );
+    registerHooks({
+      resolve(specifier, context, nextResolve) {
+        if (specifier === 'koffi') return { url: koffiShimUrl, shortCircuit: true };
+        return nextResolve(specifier, context);
+      },
+    });
+  }
+  const secretsMod = (await import(pathToFileURL(path.join(appRoot, 'secrets.mts')).href)) as {
+    setSecret: (name: string, value: string, root?: string) => void;
+  };
+  const platformAccountsMod = (await import(pathToFileURL(path.join(appRoot, 'platform-accounts.mts')).href)) as {
+    upsertPlatform: (id: unknown, payload: unknown, root?: string) => Record<string, unknown>;
+    upsertAccount: (id: unknown, payload: unknown, root?: string) => Record<string, unknown>;
+  };
+  const runtimeLogMod = (await import(pathToFileURL(path.join(appRoot, 'runtime-log.mts')).href)) as {
+    scrubText: (value: unknown, limit?: number | null, root?: string) => string;
+  };
+  const tmpRootScrub = fs.mkdtempSync(path.join(os.tmpdir(), 'autoskill-prove-scrub-'));
+  try {
+    fs.mkdirSync(path.join(tmpRootScrub, '.local'), { recursive: true });
+    fs.writeFileSync(path.join(tmpRootScrub, '.local', 'credentials.json'), '{}', 'utf8');
+    const secretVal = 'plain-secret-12345';
+    const acctPass = 'acct-pass-67890';
+    secretsMod.setSecret('K1', secretVal, tmpRootScrub);
+    platformAccountsMod.upsertAccount(
+      'acc_prove_1',
+      { platform_id: 'plat_prove_1', username: 'alice', password: acctPass },
+      tmpRootScrub,
+    );
+    const leaked: string[] = [];
+    const scrubSecret = runtimeLogMod.scrubText(`leaked=${secretVal}`, null, tmpRootScrub);
+    if (scrubSecret.includes(secretVal)) leaked.push(`credentials:K1 (${secretVal})`);
+    const scrubPass = runtimeLogMod.scrubText(`leaked=${acctPass}`, null, tmpRootScrub);
+    if (scrubPass.includes(acctPass)) leaked.push(`platformAccounts:acc_prove_1 (${acctPass})`);
+    // Also test raw unprefixed occurrence (non-KV_TEXT path)
+    const scrubSecretRaw = runtimeLogMod.scrubText(`msg ${secretVal} end`, null, tmpRootScrub);
+    const scrubPassRaw = runtimeLogMod.scrubText(`msg ${acctPass} end`, null, tmpRootScrub);
+    if (scrubSecretRaw.includes(secretVal) && !leaked.some((x) => x.startsWith('credentials:K1'))) {
+      leaked.push(`credentials:K1 (${secretVal})`);
+    }
+    if (scrubPassRaw.includes(acctPass) && !leaked.some((x) => x.startsWith('platformAccounts:acc_prove_1'))) {
+      leaked.push(`platformAccounts:acc_prove_1 (${acctPass})`);
+    }
+    addTheorem(
+      'T_secret_scrub_parity',
+      'Stored plaintext secrets scrubbed from runtime logs',
+      'S_stored_plaintext_secrets ⊆ S_log_scrub_literals',
+      leaked.length === 0,
+      4,
+      leaked.length > 0 ? leaked[0] : null,
+      {
+        leakedCount: leaked.length,
+        leaked,
+        scrubSecretRaw,
+        scrubPassRaw,
+      },
+    );
+  } finally {
+    fs.rmSync(tmpRootScrub, { recursive: true, force: true });
+  }
+
+  // T_upload_limit_order: patchLimit ≤ multipartDefaultOrExplicitLimit ≤ httpBodyMaxBytes
+  const dataMtsSrc = fs.readFileSync(path.join(serverDir, 'data.mts'), 'utf8');
+  const httpMtsSrc = fs.readFileSync(path.join(serverDir, 'http.mts'), 'utf8');
+  const evalBytesExpr = (expr: string): number | null => {
+    const cleaned = expr.trim().replace(/\s+/g, '');
+    if (!/^[0-9]+(?:\*[0-9]+)*$/.test(cleaned)) return null;
+    return cleaned.split('*').reduce((acc, part) => acc * Number(part), 1);
+  };
+  const patchLimitMatch = dataMtsSrc.match(/data\.length\s*>\s*([0-9\s*]+)/);
+  const patchLimit = patchLimitMatch?.[1] ? evalBytesExpr(patchLimitMatch[1]) : null;
+  const applyPatchSection = dataMtsSrc.slice(Math.max(0, dataMtsSrc.indexOf("'/api/system/apply-patch'")));
+  const explicitFormMatch = applyPatchSection.match(/request\.form\(\s*\{[\s\S]*?maxFileSize\s*:\s*([0-9\s*]+)/);
+  const defaultFormMatch = httpMtsSrc.match(/async\s+form\s*\(\s*\{[\s\S]*?maxFileSize\s*=\s*([0-9\s*]+)/);
+  const explicitFormLimit = explicitFormMatch?.[1] ? evalBytesExpr(explicitFormMatch[1]) : null;
+  const defaultFormLimit = defaultFormMatch?.[1] ? evalBytesExpr(defaultFormMatch[1]) : null;
+  const effectiveFormLimit = explicitFormLimit ?? defaultFormLimit;
+  const bodyMaxMatch = httpMtsSrc.match(/async\s+body\s*\([^)]*\)\s*:\s*Promise<Buffer>\s*\{([\s\S]*?)\n  \}/);
+  const bodyEnforcesLimit = Boolean(bodyMaxMatch?.[1] && /maxBodyBytes|max_body_bytes|maxBytes|413/.test(bodyMaxMatch[1]));
+  const httpBodyMaxMatch = httpMtsSrc.match(/(?:maxBodyBytes|max_body_bytes)\s*[:=]\s*([0-9\s*]+)/);
+  const httpBodyMaxBytes = httpBodyMaxMatch?.[1] ? evalBytesExpr(httpBodyMaxMatch[1]) : null;
+
+  let tUploadCounter: string | null = null;
+  if (patchLimit === null) {
+    tUploadCounter = 'Could not extract patchLimit from server/data.mts';
+  } else if (effectiveFormLimit === null) {
+    tUploadCounter = 'Could not extract multipart maxFileSize from server/data.mts or server/http.mts';
+  } else if (patchLimit > effectiveFormLimit) {
+    tUploadCounter = `patchLimit (${patchLimit} / ${(patchLimit / (1024 * 1024)).toFixed(0)}MB) > multipartLimit (${effectiveFormLimit} / ${(effectiveFormLimit / (1024 * 1024)).toFixed(0)}MB)`;
+  } else if (httpBodyMaxBytes !== null && effectiveFormLimit > httpBodyMaxBytes) {
+    tUploadCounter = `multipartLimit (${effectiveFormLimit}) > httpBodyMaxBytes (${httpBodyMaxBytes})`;
+  } else if (!bodyEnforcesLimit && httpBodyMaxBytes === null) {
+    tUploadCounter = `http.mts Request.body() has no maxBodyBytes limit`;
+  }
+  addTheorem(
+    'T_upload_limit_order',
+    'Upload size limit monotonic order',
+    'patchLimit ≤ multipartDefaultOrExplicitLimit ≤ httpBodyMaxBytes',
+    tUploadCounter === null,
+    3,
+    tUploadCounter,
+    {
+      patchLimitBytes: patchLimit,
+      explicitFormLimitBytes: explicitFormLimit,
+      defaultFormLimitBytes: defaultFormLimit,
+      effectiveFormLimitBytes: effectiveFormLimit,
+      httpBodyMaxBytes,
+      bodyEnforcesLimit,
+    },
+  );
+
+  // T_agents_rules_coverage: check-rules.mts covers `pnpm run` and `.mts`
+  const checkRulesSrc = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'check-rules.mts'), 'utf8');
+  const matchAllRegexes = [...checkRulesSrc.matchAll(/agents\.matchAll\(\s*(\/(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\])+\/[gimsuy]*)\s*\)/g)].map((m) => m[1] ?? '');
+  const scriptRegexLit = matchAllRegexes[0] ?? null;
+  const targetRegexLit = matchAllRegexes[1] ?? null;
+  const parseRegexLiteral = (lit: string | null): RegExp | null => {
+    if (!lit) return null;
+    const m = lit.match(/^\/((?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\])+)\/([gimsuy]*)$/);
+    if (!m?.[1]) return null;
+    return new RegExp(m[1], m[2] ?? '');
+  };
+  const npmScriptRe = parseRegexLiteral(scriptRegexLit);
+  const nodeTargetRe = parseRegexLiteral(targetRegexLit);
+  const catchesPnpmRun = npmScriptRe ? [...'pnpm run nonexistent'.matchAll(npmScriptRe)].length > 0 : false;
+  const catchesMtsTarget = nodeTargetRe ? [...'node scripts/nonexistent.mts'.matchAll(nodeTargetRe)].length > 0 : false;
+  const tRulesMissing: string[] = [];
+  if (!catchesPnpmRun) tRulesMissing.push(`npmScriptRe=${scriptRegexLit ?? 'missing'} misses "pnpm run nonexistent"`);
+  if (!catchesMtsTarget) tRulesMissing.push(`nodeTargetRe=${targetRegexLit ?? 'missing'} misses "node scripts/nonexistent.mts"`);
+  addTheorem(
+    'T_agents_rules_coverage',
+    'check-rules AGENTS command regex covers pnpm run and .mts',
+    'matches(pnpm run x) ∧ matches(node scripts/x.mts)',
+    tRulesMissing.length === 0,
+    2,
+    tRulesMissing.length > 0 ? tRulesMissing.join('; ') : null,
+    {
+      npmScriptRegex: scriptRegexLit,
+      nodeTargetRegex: targetRegexLit,
+      catchesPnpmRun,
+      catchesMtsTarget,
+    },
+  );
+
+  // T_no_null_to_none_artifact: null / undefined / "" never normalize to "None"
+  const tmpRootNorm = fs.mkdtempSync(path.join(os.tmpdir(), 'autoskill-prove-norm-'));
+  try {
+    const testValues: Array<null | undefined | string> = [null, undefined, ''];
+    const platformFields = ['login_url'] as const;
+    const accountFields = ['platform_id', 'environment_key', 'username', 'label'] as const;
+    const noneViolations: string[] = [];
+    let tNormSamples = 0;
+
+    for (const field of platformFields) {
+      for (const val of testValues) {
+        tNormSamples += 1;
+        const payload: Record<string, unknown> = { name: 'ProvePlat', [field]: val };
+        try {
+          const rec = platformAccountsMod.upsertPlatform(`plat_${field}_${String(val)}`, payload, tmpRootNorm);
+          if (rec[field] === 'None') {
+            noneViolations.push(`platform.${field}(${JSON.stringify(val)}) === "None"`);
+          }
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          noneViolations.push(`platform.${field}(${JSON.stringify(val)}) threw: ${msg}`);
+        }
+      }
+    }
+
+    for (const field of accountFields) {
+      for (const val of testValues) {
+        tNormSamples += 1;
+        const payload: Record<string, unknown> = { [field]: val };
+        try {
+          const rec = platformAccountsMod.upsertAccount(`acc_${field}_${String(val)}`, payload, tmpRootNorm);
+          if (rec[field] === 'None') {
+            noneViolations.push(`account.${field}(${JSON.stringify(val)}) === "None"`);
+          }
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (field === 'platform_id' && msg.includes('标识')) {
+            // Validation rejection is distinct from producing "None"
+          } else {
+            noneViolations.push(`account.${field}(${JSON.stringify(val)}) threw: ${msg}`);
+          }
+        }
+      }
+    }
+
+    addTheorem(
+      'T_no_null_to_none_artifact',
+      'Null/undefined/empty inputs never normalize to "None"',
+      '∀f ∈ {platform_id,login_url,environment_key,username,label}, ∀v ∈ {null,undefined,""}: norm(f,v) ≠ "None"',
+      noneViolations.length === 0,
+      tNormSamples,
+      noneViolations[0] ?? null,
+      {
+        violationCount: noneViolations.length,
+        violations: noneViolations,
+      },
+    );
+  } finally {
+    fs.rmSync(tmpRootNorm, { recursive: true, force: true });
+  }
 
   // =========================================================================
   // Output summary

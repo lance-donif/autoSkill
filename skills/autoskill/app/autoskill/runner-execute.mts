@@ -2,7 +2,8 @@
 
 import { spawn as spawnChild, type ChildProcess } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import * as candidatePublication from './candidate-publication.mts';
 import * as dataRefs from './data-refs.mts';
 import * as database from './database.mts';
@@ -336,9 +337,9 @@ function resolveFinalRunStatus(interrupted: boolean, counts: RunnerCounts): stri
 }
 
 async function loadConcurrencyLimiter(limit: number): Promise<ConcurrencyLimiter> {
-  for (const base of String(process.env.NODE_PATH || '').split(':').filter(Boolean)) {
+  for (const base of String(process.env.NODE_PATH || '').split(delimiter).filter(Boolean)) {
     try {
-      const mod = await import(new URL(`file://${base}/p-limit/index.js`).href) as { default?: (n: number) => ConcurrencyLimiter };
+      const mod = await import(pathToFileURL(join(base, 'p-limit', 'index.js')).href) as { default?: (n: number) => ConcurrencyLimiter };
       if (typeof mod?.default === 'function') return mod.default(limit);
     } catch {
       // Try next NODE_PATH entry.

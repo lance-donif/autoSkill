@@ -52,7 +52,7 @@ export function withMaintenance<T>(root: string, callback: () => T, { exclusive 
   }
 }
 
-function lockTimeoutMs(): number {
+export function lockTimeoutMs(): number {
   const raw = Number.parseInt(process.env.AUTOSKILL_LOCK_TIMEOUT_MS || '', 10);
   return Number.isInteger(raw) && raw > 0 ? raw : 30000;
 }

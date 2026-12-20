@@ -3,9 +3,22 @@
 // invariant checker for autoSkill core quality gates.
 // Usage: node scripts/dynamic-invariant-check.mts [--seed=<int>] [--runs=<int>]
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import {
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
+import { deflateRawSync } from 'node:zlib';
+import { HostJournal } from '../plugin/host-journal.mts';
 import { readPlanProgressSafe } from '../skills/autoskill/app/autoskill/case-submission-design-gate.mts';
 import { collectEvidence } from '../skills/autoskill/app/autoskill/coverage/evidence.mts';
 import { classifyGaps } from '../skills/autoskill/app/autoskill/coverage/gaps.mts';
@@ -26,8 +39,15 @@ import {
   canonicalizeControlId,
   normalizeRowTemplate,
 } from '../skills/autoskill/app/autoskill/inventory/deduplicate.mts';
+import { maintenancePath, namedLockPath } from '../skills/autoskill/app/autoskill/locking.mts';
 import { tryLock } from '../skills/autoskill/app/autoskill/native-locks.mts';
+import {
+  applyPatchZip,
+  V333_BASELINE_DEPS_LOCK_SHA256,
+} from '../skills/autoskill/app/autoskill/patch-update.mts';
 import { projectProgress } from '../skills/autoskill/app/autoskill/plan-coverage.mts';
+import { fire as fireScheduledTask } from '../skills/autoskill/app/autoskill/server/scheduler.mts';
+import { mountUi } from '../skills/autoskill/app/autoskill/server/ui-assets.mts';
 import {
   STYLE_ONLY_ASSERTION,
   UNSCOPED_BODY_CONTAINS,
@@ -35,6 +55,7 @@ import {
   checkUnscopedBodyContains,
 } from '../skills/autoskill/app/autoskill/testing/effective-test-gate.mts';
 import { classifyCaseSignals } from '../skills/autoskill/app/autoskill/testing/qa-depth-audit.mts';
+import { openZip, packZip } from '../skills/autoskill/app/autoskill/zip.mts';
 
 interface CliOptions {
   seed: number;
@@ -705,6 +726,525 @@ function runPriorityRankingPbt(seed: number, runs: number): SuiteResult {
   return { name: 'priority_ranking_pbt', runs, passed: true };
 }
 
+function sha256Hex(input: Buffer | string): string {
+  return createHash('sha256').update(input).digest('hex');
+}
+
+function snapshotDirectoryTree(root: string): { digest: string; entries: Record<string, string> } {
+  const entries: Record<string, string> = {};
+  const walk = (dir: string): void => {
+    const names = readdirSync(dir).sort((a, b) => a.localeCompare(b));
+    for (const name of names) {
+      const full = join(dir, name);
+      const rel = relative(root, full).replaceAll('\\', '/');
+      const st = lstatSync(full);
+      if (st.isSymbolicLink()) {
+        entries[rel] = `symlink:${readlinkSync(full)}`;
+      } else if (st.isDirectory()) {
+        entries[rel] = 'dir';
+        walk(full);
+      } else if (st.isFile()) {
+        entries[rel] = `file:${sha256Hex(readFileSync(full))}`;
+      } else {
+        entries[rel] = 'other';
+      }
+    }
+  };
+  walk(root);
+  const canonical = Object.keys(entries)
+    .sort((a, b) => a.localeCompare(b))
+    .map((key) => `${key}=${entries[key]}`)
+    .join('\n');
+  return { digest: sha256Hex(canonical), entries };
+}
+
+async function runHostJournalConcurrencyFuzz(seed: number, runs: number): Promise<SuiteResult> {
+  const rng = createSeededRng(seed ^ 0x9999);
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'as-dyn-journal-'));
+  const journal = new HostJournal(tmpRoot);
+  const iterations = Math.min(runs, 60);
+  const fields = ['phase', 'active_case_id', 'design_version'] as const;
+
+  try {
+    for (let i = 0; i < iterations; i += 1) {
+      const scopeKey = `fuzz-scope-${i}`;
+      const opCount = 3 + Math.floor(rng() * 7);
+      const ops: Array<Record<string, unknown>> = [
+        { phase: `phase-${i}-init` },
+        { active_case_id: `TC-${i}-init` },
+        { design_version: 1 },
+      ];
+      for (let step = 3; step < opCount; step += 1) {
+        const field = pick(rng, fields);
+        if (field === 'phase') ops.push({ phase: `phase-${i}-${step}` });
+        else if (field === 'active_case_id') ops.push({ active_case_id: `TC-${i}-${step}` });
+        else ops.push({ design_version: step + 1 });
+      }
+
+      // Track the last valid write emitted for each field.
+      const expected: Record<string, unknown> = {};
+      for (const op of ops) {
+        for (const field of fields) {
+          if (op[field] !== undefined) expected[field] = op[field];
+        }
+      }
+
+      // Fire all updates concurrently on the same scopeKey to force async RMW interleaving.
+      await Promise.all(ops.map((op) => journal.saveLifecycle(scopeKey, op)));
+
+      const filePath = journal.lifecyclePath(scopeKey);
+      let actual: Record<string, unknown>;
+      try {
+        const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return {
+            name: 'host_journal_concurrency_fuzz',
+            runs: i + 1,
+            passed: false,
+            failure: {
+              iter: i,
+              message: 'Lifecycle JSON is not a plain object after concurrent saveLifecycle writes',
+              shrunk: { seed, scopeKey, ops, expected, raw: parsed },
+            },
+          };
+        }
+        actual = parsed as Record<string, unknown>;
+      } catch (error) {
+        return {
+          name: 'host_journal_concurrency_fuzz',
+          runs: i + 1,
+          passed: false,
+          failure: {
+            iter: i,
+            message: `Corrupt lifecycle JSON after concurrent saveLifecycle writes: ${error instanceof Error ? error.message : String(error)}`,
+            shrunk: { seed, scopeKey, ops, expected },
+          },
+        };
+      }
+
+      const missingOrStale: Record<string, { expected: unknown; actual: unknown }> = {};
+      for (const field of fields) {
+        if (actual[field] !== expected[field]) {
+          missingOrStale[field] = { expected: expected[field], actual: actual[field] ?? null };
+        }
+      }
+
+      if (Object.keys(missingOrStale).length > 0) {
+        return {
+          name: 'host_journal_concurrency_fuzz',
+          runs: i + 1,
+          passed: false,
+          failure: {
+            iter: i,
+            message: `Lost/stale lifecycle fields under concurrent saveLifecycle: ${Object.keys(missingOrStale).join(', ')}`,
+            shrunk: {
+              seed,
+              scopeKey,
+              ops,
+              expected,
+              actual: Object.fromEntries(fields.map((f) => [f, actual[f] ?? null])),
+              diff: missingOrStale,
+            },
+          },
+        };
+      }
+    }
+
+    return { name: 'host_journal_concurrency_fuzz', runs: iterations, passed: true };
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+function runPatchRollbackAtomicityFuzz(seed: number, runs: number): SuiteResult {
+  const rng = createSeededRng(seed ^ 0xaaaa);
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'as-dyn-patch-'));
+  const iterations = Math.min(runs, 50);
+
+  try {
+    for (let i = 0; i < iterations; i += 1) {
+      const bundleRoot = join(tmpRoot, `bundle-${i}`);
+      const skillDir = join(bundleRoot, 'autoskill');
+      mkdirSync(join(skillDir, 'app'), { recursive: true });
+      mkdirSync(join(bundleRoot, 'plugin'), { recursive: true });
+      mkdirSync(join(bundleRoot, 'docs'), { recursive: true });
+
+      const pkgJson = JSON.stringify({ name: 'autoskill-bundle', version: '1.0.0', dependencies: { foo: '1.0.0' } }, null, 2);
+      const skillMd = '# autoSkill test\n';
+      const offlineManifest = JSON.stringify({ autoskill: '1.0.0', deps_lock_sha256: V333_BASELINE_DEPS_LOCK_SHA256 }, null, 2);
+      writeFileSync(join(bundleRoot, 'package.json'), pkgJson);
+      writeFileSync(join(skillDir, 'SKILL.md'), skillMd);
+      writeFileSync(join(skillDir, 'offline-manifest.json'), offlineManifest);
+
+      const patchFileCount = 2 + Math.floor(rng() * 4);
+      const deletedCount = 1 + Math.floor(rng() * 2);
+      const patchMembers: string[] = [];
+      const manifestFiles: Record<string, string> = {};
+      const zipEntries: Array<{ name: string; data: Buffer }> = [];
+      const baselinePkgFiles: Record<string, string> = {
+        'package.json': sha256Hex(pkgJson),
+        'autoskill/SKILL.md': sha256Hex(skillMd),
+        'autoskill/offline-manifest.json': sha256Hex(offlineManifest),
+      };
+
+      for (let j = 0; j < patchFileCount; j += 1) {
+        const prefix = j % 2 === 0 ? 'plugin' : 'autoskill/app';
+        const member = `${prefix}/mod-${i}-${j}.mts`;
+        patchMembers.push(member);
+        const origBytes = Buffer.from(`export const v = "old-${i}-${j}";\n`, 'utf8');
+        const nextBytes = Buffer.from(`export const v = "new-${i}-${j}";\n`, 'utf8');
+        const diskPath = join(bundleRoot, member);
+        mkdirSync(dirname(diskPath), { recursive: true });
+        writeFileSync(diskPath, origBytes);
+        baselinePkgFiles[member] = sha256Hex(origBytes);
+        manifestFiles[member] = sha256Hex(nextBytes);
+        zipEntries.push({ name: member, data: nextBytes });
+      }
+
+      const deletedFiles: string[] = [];
+      for (let d = 0; d < deletedCount; d += 1) {
+        const member = `docs/old-${i}-${d}.md`;
+        deletedFiles.push(member);
+        const oldBytes = Buffer.from(`deprecated doc ${i}-${d}\n`, 'utf8');
+        writeFileSync(join(bundleRoot, member), oldBytes);
+        baselinePkgFiles[member] = sha256Hex(oldBytes);
+      }
+
+      writeFileSync(
+        join(bundleRoot, 'package-manifest.json'),
+        JSON.stringify({ version: '1.0.0', files: baselinePkgFiles }, null, 2),
+      );
+
+      // Pick random step k to inject a guaranteed write failure (replace target file with a directory
+      // so renameSync(tmp, targetPath) throws EISDIR/ENOTEMPTY/EPERM even regardless of uid/permissions).
+      const failStep = Math.floor(rng() * patchFileCount);
+      const failMember = patchMembers[failStep] as string;
+      const failPath = join(bundleRoot, failMember);
+      rmSync(failPath, { force: true });
+      mkdirSync(failPath, { recursive: true });
+
+      const patchManifest = {
+        format: 1,
+        kind: 'autoskill-incremental',
+        version: '1.0.1',
+        deps_lock_sha256: V333_BASELINE_DEPS_LOCK_SHA256,
+        files: manifestFiles,
+        deleted_files: deletedFiles,
+      };
+      zipEntries.unshift({ name: 'patch-manifest.json', data: Buffer.from(JSON.stringify(patchManifest), 'utf8') });
+      const zipPath = join(tmpRoot, `patch-${i}.zip`);
+      writeFileSync(zipPath, packZip(zipEntries, { deterministic: true }));
+
+      const before = snapshotDirectoryTree(bundleRoot);
+      let threw: unknown = null;
+      try {
+        applyPatchZip(zipPath, { skillDir });
+      } catch (error) {
+        threw = error;
+      }
+
+      if (!threw) {
+        return {
+          name: 'patch_rollback_atomicity_fuzz',
+          runs: i + 1,
+          passed: false,
+          failure: {
+            iter: i,
+            message: 'applyPatchZip unexpectedly succeeded despite injected write failure',
+            shrunk: { seed, failStep, failMember, patchFileCount, deletedCount },
+          },
+        };
+      }
+
+      const after = snapshotDirectoryTree(bundleRoot);
+      if (after.digest !== before.digest) {
+        const allKeys = new Set([...Object.keys(before.entries), ...Object.keys(after.entries)]);
+        const mutatedMembers = [...allKeys]
+          .filter((key) => before.entries[key] !== after.entries[key])
+          .sort((a, b) => a.localeCompare(b));
+        return {
+          name: 'patch_rollback_atomicity_fuzz',
+          runs: i + 1,
+          passed: false,
+          failure: {
+            iter: i,
+            message: 'Target directory tree SHA-256 changed after mid-patch failure (missing atomic rollback)',
+            shrunk: {
+              seed,
+              fail_step: failStep,
+              fail_member: failMember,
+              total_patch_files: patchFileCount,
+              deleted_files: deletedFiles,
+              before_sha256: before.digest,
+              after_sha256: after.digest,
+              mutated_members: mutatedMembers,
+              error: threw instanceof Error ? threw.message : String(threw),
+            },
+          },
+        };
+      }
+    }
+
+    return { name: 'patch_rollback_atomicity_fuzz', runs: iterations, passed: true };
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+function runZipBombAndSymlinkBoundaryFuzz(seed: number, runs: number): SuiteResult {
+  const rng = createSeededRng(seed ^ 0xbbbb);
+  const tmpBase = mkdtempSync(join(tmpdir(), 'as-dyn-boundary-'));
+
+  try {
+    // Part A: High-compression deflate ZIP bomb check against zip.mts (maxOutputLength limit).
+    const uncompressedBytes = 65 * 1024 * 1024; // 65 MiB of zeros (compresses > 1000:1, safe for Node heap)
+    const zeroPayload = Buffer.alloc(uncompressedBytes, 0);
+    const bombName = `bomb-${seed}.bin`;
+    const bombZip = packZip([{ name: bombName, data: zeroPayload, compress: true }], {
+      deterministic: true,
+      compressLevel: 9,
+    });
+    const compressedBytes = deflateRawSync(zeroPayload, { level: 9 }).length;
+    const ratio = Number((uncompressedBytes / Math.max(1, compressedBytes)).toFixed(1));
+    const reader = openZip(bombZip, { maxEntryBytes: 16 * 1024 * 1024 });
+    let bombBlocked = false;
+    let bombError: string | null = null;
+    try {
+      const info = reader.getInfo(bombName);
+      reader.readEntry(info);
+    } catch (error) {
+      bombBlocked = true;
+      bombError = error instanceof Error ? error.message : String(error);
+    } finally {
+      reader.close();
+    }
+
+    if (!bombBlocked) {
+      return {
+        name: 'zip_bomb_and_symlink_boundary_fuzz',
+        runs: 1,
+        passed: false,
+        failure: {
+          iter: 0,
+          message: `ZIP reader decompressed ${uncompressedBytes} bytes (ratio ${ratio}:1) without enforcing maxOutputLength`,
+          shrunk: {
+            seed,
+            vector: 'zip_bomb',
+            entry: bombName,
+            compressed_bytes: compressedBytes,
+            uncompressed_bytes: uncompressedBytes,
+            compression_ratio: ratio,
+            blocked: false,
+          },
+        },
+      };
+    }
+
+    // Part B: Symlink escape check against server/ui-assets.mts.
+    const iterations = Math.min(runs, 40);
+    for (let i = 0; i < iterations; i += 1) {
+      const iterDir = join(tmpBase, `case-${i}`);
+      const outsideDir = join(iterDir, 'outside');
+      const uiDir = join(iterDir, 'ui');
+      mkdirSync(outsideDir, { recursive: true });
+      mkdirSync(join(uiDir, 'sub'), { recursive: true });
+
+      const secret = `OUTSIDE-SECRET-${seed}-${i}-${Math.floor(rng() * 1e6)}`;
+      const secretFile = join(outsideDir, 'secret.txt');
+      writeFileSync(secretFile, secret, 'utf8');
+      writeFileSync(join(uiDir, 'index.html'), '<!doctype html><html><head></head><body>ok</body></html>', 'utf8');
+
+      const useNested = rng() > 0.5;
+      const linkRel = useNested ? 'sub/leak.txt' : 'leak.txt';
+      const linkPath = join(uiDir, linkRel);
+      symlinkSync(secretFile, linkPath);
+
+      const mounts = new Map<string, (subPath: string, request: {
+        method: string;
+        headers: { get(name: string, fallback?: string): string | undefined };
+        query_params: { getlist(name: string): string[] };
+      }) => unknown>();
+
+      const fakeApp = {
+        state: {},
+        apiRoute: () => undefined,
+        mount: (prefix: string, handler: (subPath: string, request: {
+          method: string;
+          headers: { get(name: string, fallback?: string): string | undefined };
+          query_params: { getlist(name: string): string[] };
+        }) => unknown) => {
+          mounts.set(prefix, handler);
+        },
+      };
+
+      mountUi(fakeApp, uiDir);
+      const fakeReq = {
+        method: 'GET',
+        headers: { get: (_name: string, fallback?: string) => fallback },
+        query_params: { getlist: () => [] },
+      };
+
+      for (const [prefix, handler] of mounts.entries()) {
+        const res = handler(`/${linkRel}`, fakeReq) as { status_code?: number; body?: Buffer | string; content?: Buffer | string } | null;
+        const status = res?.status_code ?? null;
+        const rawBody = res?.body ?? res?.content ?? '';
+        const text = Buffer.isBuffer(rawBody) ? rawBody.toString('utf8') : String(rawBody);
+        if (status === 200 || text.includes(secret)) {
+          return {
+            name: 'zip_bomb_and_symlink_boundary_fuzz',
+            runs: i + 1,
+            passed: false,
+            failure: {
+              iter: i,
+              message: `ui-assets leaked outside symlink target via mount "${prefix}" with status ${String(status)}`,
+              shrunk: {
+                seed,
+                vector: 'symlink_escape',
+                mount_prefix: prefix,
+                requested_path: `/${linkRel}`,
+                status_code: status,
+                leaked_secret: text.includes(secret),
+                zip_bomb_blocked: bombBlocked,
+                zip_bomb_error: bombError,
+              },
+            },
+          };
+        }
+      }
+    }
+
+    return {
+      name: 'zip_bomb_and_symlink_boundary_fuzz',
+      runs: iterations,
+      passed: true,
+      diagnostics: { zip_bomb_blocked: bombBlocked, zip_bomb_ratio: ratio },
+    };
+  } finally {
+    rmSync(tmpBase, { recursive: true, force: true });
+  }
+}
+
+async function runAsyncScheduleLockBoundedWaitFuzz(seed: number, runs: number): Promise<SuiteResult> {
+  const rng = createSeededRng(seed ^ 0xcccc);
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'as-dyn-schedlock-'));
+  const prevWorkspace = process.env.AUTOSKILL_WORKSPACE;
+  const prevTimeout = process.env.AUTOSKILL_LOCK_TIMEOUT_MS;
+  const lockTimeoutMs = 150;
+  const breakerMs = 1500;
+  const iterations = Math.min(runs, 3);
+
+  process.env.AUTOSKILL_WORKSPACE = tmpRoot;
+  process.env.AUTOSKILL_LOCK_TIMEOUT_MS = String(lockTimeoutMs);
+
+  try {
+    for (let i = 0; i < iterations; i += 1) {
+      const taskId = `fuzz-task-${seed}-${i}-${Math.floor(rng() * 1000)}`;
+      const occLockFile = namedLockPath('schedule-occurrence', taskId, tmpRoot);
+      const maintFile = maintenancePath(tmpRoot);
+      mkdirSync(dirname(occLockFile), { recursive: true });
+      mkdirSync(dirname(maintFile), { recursive: true });
+
+      const preHeldOcc = tryLock(occLockFile, true);
+      if (!preHeldOcc) {
+        return {
+          name: 'async_schedule_lock_bounded_wait_fuzz',
+          runs: i + 1,
+          passed: false,
+          failure: {
+            iter: i,
+            message: 'Failed to pre-acquire schedule-occurrence lock for contention fuzz',
+            shrunk: { seed, taskId, occLockFile },
+          },
+        };
+      }
+
+      let breakerTimer: ReturnType<typeof setTimeout> | null = null;
+      const startedAt = Date.now();
+      let outcome: 'resolved' | 'rejected' | 'breaker_timeout' = 'resolved';
+      let errorMessage = '';
+
+      try {
+        const breaker = new Promise<'__BREAKER__'>((resolve) => {
+          breakerTimer = setTimeout(() => resolve('__BREAKER__'), breakerMs);
+          breakerTimer.unref?.();
+        });
+        const task = {
+          id: taskId,
+          kind: 'replay',
+          project_id: 'p-fuzz',
+          case_ids: [],
+          rule: { kind: 'interval', minutes: 10 },
+          enabled: true,
+          revision: 1,
+          next_due: '2026-12-20T00:00:00.000Z',
+          environment_id: 'env-fuzz',
+          account_id: 'acc-fuzz',
+        };
+        const callPromise = fireScheduledTask(task, { trigger: 'schedule' }).then(
+          () => ({ kind: 'resolved' as const, msg: '' }),
+          (error: unknown) => ({ kind: 'rejected' as const, msg: error instanceof Error ? error.message : String(error) }),
+        );
+        const raced = await Promise.race([callPromise, breaker]);
+        if (raced === '__BREAKER__') {
+          outcome = 'breaker_timeout';
+          errorMessage = `withAsyncScheduleLock hung past ${breakerMs}ms circuit breaker despite AUTOSKILL_LOCK_TIMEOUT_MS=${lockTimeoutMs}`;
+        } else {
+          outcome = raced.kind;
+          errorMessage = raced.msg;
+        }
+      } finally {
+        if (breakerTimer) clearTimeout(breakerTimer);
+        preHeldOcc();
+      }
+
+      const elapsedMs = Date.now() - startedAt;
+      // Verify the shared maintenance lock is not leaked after timeout/error.
+      const maintCheck = tryLock(maintFile, true);
+      const sharedLockReleased = Boolean(maintCheck);
+      maintCheck?.();
+
+      if (outcome !== 'rejected' || !sharedLockReleased) {
+        return {
+          name: 'async_schedule_lock_bounded_wait_fuzz',
+          runs: i + 1,
+          passed: false,
+          failure: {
+            iter: i,
+            message: outcome === 'breaker_timeout'
+              ? errorMessage
+              : !sharedLockReleased
+                ? 'Shared maintenance lock was not released after withAsyncScheduleLock contention'
+                : `Expected timeout rejection, got outcome=${outcome}`,
+            shrunk: {
+              seed,
+              task_id: taskId,
+              lock_timeout_ms: lockTimeoutMs,
+              breaker_ms: breakerMs,
+              elapsed_ms: elapsedMs,
+              outcome,
+              shared_lock_released: sharedLockReleased,
+              error: errorMessage,
+            },
+          },
+        };
+      }
+    }
+
+    return {
+      name: 'async_schedule_lock_bounded_wait_fuzz',
+      runs: iterations,
+      passed: true,
+      diagnostics: { lock_timeout_ms: lockTimeoutMs, breaker_ms: breakerMs },
+    };
+  } finally {
+    if (prevWorkspace === undefined) delete process.env.AUTOSKILL_WORKSPACE;
+    else process.env.AUTOSKILL_WORKSPACE = prevWorkspace;
+    if (prevTimeout === undefined) delete process.env.AUTOSKILL_LOCK_TIMEOUT_MS;
+    else process.env.AUTOSKILL_LOCK_TIMEOUT_MS = prevTimeout;
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
 async function main(): Promise<void> {
   const { seed, runs } = parseCliArgs(process.argv.slice(2));
   const suites: SuiteResult[] = [
@@ -716,6 +1256,10 @@ async function main(): Promise<void> {
     runNegatedProseAndRadioToggleFuzz(seed, runs),
     runFunctionalFirstGatePbt(seed, runs),
     runPriorityRankingPbt(seed, runs),
+    await runHostJournalConcurrencyFuzz(seed, runs),
+    runPatchRollbackAtomicityFuzz(seed, runs),
+    runZipBombAndSymlinkBoundaryFuzz(seed, runs),
+    await runAsyncScheduleLockBoundedWaitFuzz(seed, runs),
   ];
 
   const passed = suites.filter((s) => s.passed).length;

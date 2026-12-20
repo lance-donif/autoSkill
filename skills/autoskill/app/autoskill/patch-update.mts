@@ -1,8 +1,8 @@
 // Apply verified cross-platform incremental program patch ZIPs safely without touching vendor binaries or user data.
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { isFile, isInside, isRecord, readJsonStrict, sha256 } from './files.mts';
+import { canonicalPath, isFile, isInside, isRecord, readJsonStrict, sha256 } from './files.mts';
 import * as paths from './paths.mts';
 import { computeDepsLockDigest as computePnpmDepsLockDigest } from './pnpm-lock.mts';
 import { openZip } from './zip.mts';
@@ -79,25 +79,83 @@ export function detectProgramRoot(skillDir = paths.SKILL): ProgramLayout {
   throw new Error('未识别出有效的 autoSkill 安装根目录，无法应用增量更新包');
 }
 
+type RollbackEntry =
+  | { kind: 'restore'; path: string; bytes: Buffer }
+  | { kind: 'remove'; path: string };
+
 function mapMemberToDisk(layout: ProgramLayout, memberName: string): string {
+  const realRoot = canonicalPath(layout.root);
+  let target: string;
   if (layout.kind === 'bundle') {
-    return resolve(layout.root, memberName);
-  }
-  if (memberName === 'autoskill' || memberName.startsWith('autoskill/')) {
+    target = resolve(realRoot, memberName);
+  } else if (memberName === 'autoskill' || memberName.startsWith('autoskill/')) {
+    const realSkillDir = canonicalPath(layout.skillDir);
     const sub = memberName.slice('autoskill/'.length);
-    return resolve(layout.skillDir, sub);
+    target = resolve(realSkillDir, sub);
+  } else {
+    target = resolve(realRoot, memberName);
   }
-  return resolve(layout.root, memberName);
+  const realTarget = canonicalPath(target);
+  if (!isInside(realRoot, realTarget)) {
+    throw new Error(`增量包目标路径越界：${memberName}`);
+  }
+  return realTarget;
 }
 
 function writeAtomic(targetPath: string, data: Buffer | string): void {
   mkdirSync(dirname(targetPath), { recursive: true });
   const tmp = `${targetPath}.patch-${randomUUID().slice(0, 8)}.tmp`;
   try {
-    writeFileSync(tmp, data);
+    const fd = openSync(tmp, 'wx');
+    try {
+      writeFileSync(fd, data);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
     renameSync(tmp, targetPath);
   } finally {
     if (existsSync(tmp)) rmSync(tmp, { force: true });
+  }
+}
+
+function recordCreatedDirs(targetPath: string, realRoot: string, createdDirs: string[]): void {
+  let current = dirname(targetPath);
+  const missing: string[] = [];
+  while (isInside(realRoot, current) && current !== realRoot && !existsSync(current)) {
+    missing.push(current);
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  for (let i = missing.length - 1; i >= 0; i -= 1) {
+    const dir = missing[i];
+    if (dir && !createdDirs.includes(dir)) createdDirs.push(dir);
+  }
+}
+
+function rollbackEntries(entries: RollbackEntry[], createdDirs: string[]): void {
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i];
+    if (!entry) continue;
+    try {
+      if (entry.kind === 'remove') {
+        if (existsSync(entry.path)) rmSync(entry.path, { force: true });
+      } else {
+        writeAtomic(entry.path, entry.bytes);
+      }
+    } catch {
+      // Best-effort rollback for remaining entries.
+    }
+  }
+  for (let i = createdDirs.length - 1; i >= 0; i -= 1) {
+    const dir = createdDirs[i];
+    if (!dir) continue;
+    try {
+      rmdirSync(dir);
+    } catch {
+      // Ignore non-empty or already removed directories.
+    }
   }
 }
 
@@ -227,54 +285,90 @@ export function applyPatchZip(zipFilePath: string, { skillDir = paths.SKILL }: {
     archive.close();
   }
 
+  const realRoot = canonicalPath(layout.root);
+  const rollback: RollbackEntry[] = [];
+  const createdDirs: string[] = [];
   let updatedCount = 0;
-  for (const [, item] of staged.entries()) {
-    const prevHash = isFile(item.diskTarget) ? sha256Bytes(readFileSync(item.diskTarget)) : null;
-    writeAtomic(item.diskTarget, item.bytes);
-    if (prevHash !== item.sha256) updatedCount += 1;
-  }
 
-  // Synchronize offline-manifest.json & package-manifest.json in bundle installs so integrity checks remain valid
-  if (layout.kind === 'bundle') {
-    const offlineManifestPath = join(layout.skillDir, 'offline-manifest.json');
-    let offlineRaw = null;
-    if (isFile(offlineManifestPath)) {
-      try {
-        const offlineObj = readJsonStrict(offlineManifestPath);
-        offlineObj.autoskill = patchManifest.version;
-        if (patchManifest.raw_package_lock_sha256) {
-          offlineObj.package_lock_sha256 = patchManifest.raw_package_lock_sha256;
-        }
-        if (patchManifest.deps_lock_sha256) {
-          offlineObj.deps_lock_sha256 = patchManifest.deps_lock_sha256;
-        }
-        offlineRaw = Buffer.from(`${JSON.stringify(offlineObj, null, 2)}\n`, 'utf8');
-        writeAtomic(offlineManifestPath, offlineRaw);
-      } catch { /* ignore */ }
+  try {
+    for (const [, item] of staged.entries()) {
+      const prevBytes = isFile(item.diskTarget) ? readFileSync(item.diskTarget) : null;
+      const prevHash = prevBytes ? sha256Bytes(prevBytes) : null;
+      if (prevBytes !== null) {
+        rollback.push({ kind: 'restore', path: item.diskTarget, bytes: prevBytes });
+      } else {
+        recordCreatedDirs(item.diskTarget, realRoot, createdDirs);
+        rollback.push({ kind: 'remove', path: item.diskTarget });
+      }
+      writeAtomic(item.diskTarget, item.bytes);
+      if (prevHash !== item.sha256) updatedCount += 1;
     }
 
-    const pkgManifestPath = join(layout.root, 'package-manifest.json');
-    if (isFile(pkgManifestPath)) {
-      try {
-        const pkgManifest = readJsonStrict(pkgManifestPath);
-        pkgManifest.version = patchManifest.version;
-        if (!isRecord(pkgManifest.files)) pkgManifest.files = {};
-        for (const [memberName, item] of staged.entries()) {
-          pkgManifest.files[memberName] = item.sha256;
+    // Synchronize offline-manifest.json & package-manifest.json in bundle installs so integrity checks remain valid
+    if (layout.kind === 'bundle') {
+      const offlineManifestPath = join(layout.skillDir, 'offline-manifest.json');
+      let offlineRaw: Buffer | null = null;
+      if (isFile(offlineManifestPath)) {
+        const offlinePrevBytes = readFileSync(offlineManifestPath);
+        let offlineObj: Record<string, unknown> | null = null;
+        try {
+          const parsed: unknown = JSON.parse(offlinePrevBytes.toString('utf8'));
+          if (isRecord(parsed)) offlineObj = parsed;
+        } catch {
+          offlineObj = null;
         }
-        if (offlineRaw) {
-          pkgManifest.files['autoskill/offline-manifest.json'] = sha256Bytes(offlineRaw);
-        }
-        for (const removed of Array.isArray(patchManifest.deleted_files) ? patchManifest.deleted_files : []) {
-          if (isAllowedPatchMember(removed)) {
-            const diskTarget = mapMemberToDisk(layout, removed);
-            if (isInside(layout.root, diskTarget) && isFile(diskTarget)) rmSync(diskTarget, { force: true });
-            Reflect.deleteProperty(pkgManifest.files, removed);
+        if (offlineObj) {
+          offlineObj.autoskill = patchManifest.version;
+          if (patchManifest.raw_package_lock_sha256) {
+            offlineObj.package_lock_sha256 = patchManifest.raw_package_lock_sha256;
           }
+          if (patchManifest.deps_lock_sha256) {
+            offlineObj.deps_lock_sha256 = patchManifest.deps_lock_sha256;
+          }
+          offlineRaw = Buffer.from(`${JSON.stringify(offlineObj, null, 2)}\n`, 'utf8');
+          rollback.push({ kind: 'restore', path: offlineManifestPath, bytes: offlinePrevBytes });
+          writeAtomic(offlineManifestPath, offlineRaw);
         }
-        writeAtomic(pkgManifestPath, Buffer.from(`${JSON.stringify(pkgManifest, null, 2)}\n`, 'utf8'));
-      } catch { /* ignore */ }
+      }
+
+      const pkgManifestPath = join(layout.root, 'package-manifest.json');
+      if (isFile(pkgManifestPath)) {
+        const pkgPrevBytes = readFileSync(pkgManifestPath);
+        let pkgManifest: Record<string, unknown> | null = null;
+        try {
+          const parsed: unknown = JSON.parse(pkgPrevBytes.toString('utf8'));
+          if (isRecord(parsed)) pkgManifest = parsed;
+        } catch {
+          pkgManifest = null;
+        }
+        if (pkgManifest) {
+          pkgManifest.version = patchManifest.version;
+          const filesMap: Record<string, unknown> = isRecord(pkgManifest.files) ? pkgManifest.files : {};
+          pkgManifest.files = filesMap;
+          for (const [memberName, item] of staged.entries()) {
+            filesMap[memberName] = item.sha256;
+          }
+          if (offlineRaw) {
+            filesMap['autoskill/offline-manifest.json'] = sha256Bytes(offlineRaw);
+          }
+          for (const removed of Array.isArray(patchManifest.deleted_files) ? patchManifest.deleted_files : []) {
+            if (isAllowedPatchMember(removed)) {
+              const diskTarget = mapMemberToDisk(layout, removed);
+              if (isInside(realRoot, diskTarget) && isFile(diskTarget)) {
+                rollback.push({ kind: 'restore', path: diskTarget, bytes: readFileSync(diskTarget) });
+                rmSync(diskTarget, { force: true });
+              }
+              Reflect.deleteProperty(filesMap, removed);
+            }
+          }
+          rollback.push({ kind: 'restore', path: pkgManifestPath, bytes: pkgPrevBytes });
+          writeAtomic(pkgManifestPath, Buffer.from(`${JSON.stringify(pkgManifest, null, 2)}\n`, 'utf8'));
+        }
+      }
     }
+  } catch (error) {
+    rollbackEntries(rollback, createdDirs);
+    throw error;
   }
 
   return {

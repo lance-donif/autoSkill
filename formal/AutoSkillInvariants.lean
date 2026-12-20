@@ -282,4 +282,282 @@ theorem radio_toggle_non_negative (s : SignalInput)
     isNegative s = false := by
   simp [isNegative, hRadio, hUnchecked, hNoRej, hNoErr]
 
+/-! ## 11. Center Role Local-Only Route Isolation (P0-01) -/
+
+inductive ServerRole where
+  | center
+  | worker
+  | client
+  deriving DecidableEq, Repr
+
+inductive RouteClass where
+  | publicHealth
+  | centerAdmin
+  | workerApi
+  | localOnly
+  deriving DecidableEq, Repr
+
+inductive AccessVerdict where
+  | allow
+  | denyRemote
+  | denyRole
+  deriving DecidableEq, Repr
+
+def decideRouteAccess (role : ServerRole) (route : RouteClass) (isLocal : Bool) : AccessVerdict :=
+  match route with
+  | .publicHealth => .allow
+  | .localOnly =>
+    if isLocal then .allow else .denyRemote
+  | .centerAdmin =>
+    if role == .center then
+      if isLocal then .allow else .denyRemote
+    else
+      .denyRole
+  | .workerApi =>
+    match role with
+    | .center | .worker => .allow
+    | .client => .denyRole
+
+/-- P0-01: Any allowed access to centerAdmin strictly requires a local caller and center role. -/
+theorem center_admin_requires_local (role : ServerRole) (isLocal : Bool)
+    (hAllow : decideRouteAccess role .centerAdmin isLocal = .allow) :
+    role = .center ∧ isLocal = true := by
+  cases role <;> cases isLocal <;> simp [decideRouteAccess] at hAllow ⊢
+
+/-- P0-01 corollary: Non-local requests to centerAdmin are never allowed. -/
+theorem center_admin_denies_remote (role : ServerRole) :
+    decideRouteAccess role .centerAdmin false ≠ .allow := by
+  cases role <;> simp [decideRouteAccess]
+
+/-! ## 12. Plaintext Credential Storage & Log Scrub Completeness (P0-02) -/
+
+structure SecretRegistry where
+  registeredSecrets : List String
+  scrubbedLiterals : List String
+  deriving DecidableEq, Repr
+
+def S_registered_secrets (r : SecretRegistry) : List String :=
+  r.registeredSecrets
+
+def S_scrubbed_literals (r : SecretRegistry) : List String :=
+  r.scrubbedLiterals
+
+def scrubComplete (r : SecretRegistry) : Prop :=
+  ∀ x, x ∈ S_registered_secrets r → x ∈ S_scrubbed_literals r
+
+def scrubToken (scrubbed : List String) (token : String) : String :=
+  if token ∈ scrubbed then "[REDACTED]" else token
+
+/-- P0-02: Set-inclusion theorem: when scrubbed literals cover registered secrets,
+    every registered secret is contained in the scrubbed literal set. -/
+theorem registered_secrets_subset_scrubbed (r : SecretRegistry)
+    (hCov : scrubComplete r) :
+    ∀ s, s ∈ S_registered_secrets r → s ∈ S_scrubbed_literals r :=
+  hCov
+
+/-- P0-02: Any plaintext secret registered in the registry is scrubbed to [REDACTED]. -/
+theorem plaintext_secret_scrubbed (r : SecretRegistry) (secret : String)
+    (hCov : scrubComplete r)
+    (hReg : secret ∈ S_registered_secrets r) :
+    scrubToken (S_scrubbed_literals r) secret = "[REDACTED]" := by
+  have hIn : secret ∈ S_scrubbed_literals r := hCov secret hReg
+  simp [scrubToken, hIn]
+
+/-! ## 13. Null Normalization Preservation (P1-03) -/
+
+inductive OptionField where
+  | none
+  | empty
+  | present (val : String)
+  deriving DecidableEq, Repr
+
+def normalizeText (f : OptionField) (fallback : String) : String :=
+  match f with
+  | .none => fallback
+  | .empty => fallback
+  | .present v => v
+
+/-- P1-03: Normalizing a missing (none) field always returns the caller-supplied fallback. -/
+theorem normalize_none_uses_fallback (fallback : String) :
+    normalizeText .none fallback = fallback := by
+  rfl
+
+/-- P1-03: Normalizing none with a non-"None" fallback never emits the literal string "None". -/
+theorem normalize_none_ne_none_literal (fallback : String)
+    (hNe : fallback ≠ "None") :
+    normalizeText .none fallback ≠ "None" := by
+  simp [normalizeText, hNe]
+
+/-! ## 14. Bounded Decode & Limit Order Consistency (P1-04) -/
+
+inductive DecodeVerdict where
+  | accept
+  | reject
+  deriving DecidableEq, Repr
+
+structure DecodeLimits where
+  declaredLimit : Nat
+  parserMaxFileSize : Nat
+  httpMaxBodyBytes : Nat
+  maxEntryBytes : Nat
+  deriving DecidableEq, Repr
+
+def limitOrderConsistent (cfg : DecodeLimits) : Prop :=
+  cfg.declaredLimit ≤ cfg.parserMaxFileSize ∧ cfg.parserMaxFileSize ≤ cfg.httpMaxBodyBytes
+
+def decodeVerdict (cfg : DecodeLimits) (decompressedLen : Nat) : DecodeVerdict :=
+  if decompressedLen > cfg.maxEntryBytes then .reject else .accept
+
+/-- P1-04: Consistent limit ordering is transitive: declaredLimit ≤ httpMaxBodyBytes. -/
+theorem declared_le_http_body (cfg : DecodeLimits)
+    (hOrder : limitOrderConsistent cfg) :
+    cfg.declaredLimit ≤ cfg.httpMaxBodyBytes :=
+  Nat.le_trans hOrder.1 hOrder.2
+
+/-- P1-04: Any decompressed entry exceeding maxEntryBytes is unconditionally rejected. -/
+theorem decompressed_over_limit_rejected (cfg : DecodeLimits) (decompressedLen : Nat)
+    (hOver : decompressedLen > cfg.maxEntryBytes) :
+    decodeVerdict cfg decompressedLen = .reject := by
+  simp [decodeVerdict, hOver]
+
+/-! ## 15. Bridge Fail-Closed & Token Soundness (P1-05) -/
+
+inductive ParseOutcome where
+  | ok
+  | parseError
+  deriving DecidableEq, Repr
+
+def allowBridgeExec (outcome : ParseOutcome) (hasValidToken : Bool) : Bool :=
+  match outcome with
+  | .ok => hasValidToken
+  | .parseError => false
+
+/-- P1-05: Any bridge parse failure fails closed regardless of token status. -/
+theorem bridge_parse_failure_is_fail_closed (hasValidToken : Bool) :
+    allowBridgeExec .parseError hasValidToken = false := by
+  rfl
+
+/-- P1-05: Missing or invalid token always denies bridge execution regardless of parse outcome. -/
+theorem bridge_missing_token_always_denied (outcome : ParseOutcome) :
+    allowBridgeExec outcome false = false := by
+  cases outcome <;> rfl
+
+/-! ## 16. Patch Application All-or-Nothing Rollback (P1-06) -/
+
+structure PatchTx (α : Type) where
+  initialState : α
+  stagedState : α
+  appliedOk : Bool
+  deriving DecidableEq, Repr
+
+def commitOrRollback {α : Type} (tx : PatchTx α) : α :=
+  if tx.appliedOk then tx.stagedState else tx.initialState
+
+/-- P1-06: Failed patch application preserves the exact initial state (all-or-nothing rollback). -/
+theorem patch_failure_preserves_initial_state {α : Type} (tx : PatchTx α)
+    (hFail : tx.appliedOk = false) :
+    commitOrRollback tx = tx.initialState := by
+  simp [commitOrRollback, hFail]
+
+/-! ## 17. Lock Error Partition & Bounded Wait (P2-09, P2-10) -/
+
+inductive PosixLockErr where
+  | eagain
+  | ewouldblock
+  | eacces
+  | eperm
+  | ebadf
+  | einval
+  | other
+  deriving DecidableEq, Repr
+
+inductive LockAction where
+  | retryBusy
+  | failFatal
+  deriving DecidableEq, Repr
+
+def classifyPosixLockErr : PosixLockErr → LockAction
+  | .eagain => .retryBusy
+  | .ewouldblock => .retryBusy
+  | .eacces => .failFatal
+  | .eperm => .failFatal
+  | .ebadf => .failFatal
+  | .einval => .failFatal
+  | .other => .failFatal
+
+/-- P2-09: EACCES is strictly classified as fatal and never treated as transient contention/busy. -/
+theorem eacces_never_treated_as_busy :
+    classifyPosixLockErr .eacces ≠ .retryBusy := by
+  simp [classifyPosixLockErr]
+
+inductive WaitOutcome where
+  | acquired (attemptsUsed : Nat)
+  | timedOut (attemptsUsed : Nat)
+  deriving DecidableEq, Repr
+
+def waitLoop (maxAttempts : Nat) (acquiredAt : Nat → Bool) (used : Nat) : Nat → WaitOutcome
+  | 0 => .timedOut used
+  | remaining + 1 =>
+    if acquiredAt used then
+      .acquired used
+    else if used + 1 ≤ maxAttempts then
+      waitLoop maxAttempts acquiredAt (used + 1) remaining
+    else
+      .timedOut used
+
+/-- P2-10: Bounded lock wait always terminates within at most remaining + used steps. -/
+theorem bounded_wait_terminates (maxAttempts : Nat) (acquiredAt : Nat → Bool)
+    (used remaining : Nat) :
+    ∃ out, waitLoop maxAttempts acquiredAt used remaining = out ∧
+      match out with
+      | .acquired n => n ≤ used + remaining
+      | .timedOut n => n ≤ used + remaining := by
+  induction remaining generalizing used with
+  | zero =>
+    exact ⟨.timedOut used, rfl, Nat.le_refl used⟩
+  | succ k ih =>
+    unfold waitLoop
+    by_cases hAcq : acquiredAt used = true
+    · exact ⟨.acquired used, by simp [hAcq], Nat.le_add_right used (k + 1)⟩
+    · have hFalse : acquiredAt used = false := Bool.eq_false_iff.mpr hAcq
+      by_cases hBound : used + 1 ≤ maxAttempts
+      · obtain ⟨out, hEq, hLe⟩ := ih (used + 1)
+        refine ⟨out, by simp [hFalse, hBound, hEq], ?_⟩
+        cases out with
+        | acquired n =>
+          simp at hLe ⊢
+          omega
+        | timedOut n =>
+          simp at hLe ⊢
+          omega
+      · exact ⟨.timedOut used, by simp [hFalse, hBound], Nat.le_add_right used (k + 1)⟩
+
+/-! ## 18. HostJournal Serialized Orthogonal Merge Monotonicity (P2-12) -/
+
+structure HostJournalState where
+  phase : String
+  active_case_id : String
+  deriving DecidableEq, Repr
+
+structure HostJournalPatch where
+  phase? : Option String
+  active_case_id? : Option String
+  deriving DecidableEq, Repr
+
+def mergeJournal (s : HostJournalState) (p : HostJournalPatch) : HostJournalState :=
+  { phase := match p.phase? with | some v => v | none => s.phase
+  , active_case_id := match p.active_case_id? with | some v => v | none => s.active_case_id
+  }
+
+/-- P2-12: Serialized merge of orthogonal patches p1 (updates phase only) and
+    p2 (updates active_case_id only) preserves both p1's phase and p2's active_case_id. -/
+theorem orthogonal_merge_preserves_both (s : HostJournalState)
+    (newPhase newCaseId : String) :
+    let p1 : HostJournalPatch := { phase? := some newPhase, active_case_id? := none }
+    let p2 : HostJournalPatch := { phase? := none, active_case_id? := some newCaseId }
+    (mergeJournal (mergeJournal s p1) p2).phase = newPhase ∧
+    (mergeJournal (mergeJournal s p1) p2).active_case_id = newCaseId := by
+  simp [mergeJournal]
+
 end AutoSkill
+

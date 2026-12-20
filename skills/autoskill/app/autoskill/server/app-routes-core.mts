@@ -190,6 +190,13 @@ export function registerOverviewRoutes(app: RouteApp, version: string): void {
     if (request.headers.get('x-autoskill-bridge') !== '1' || request.headers.get('origin')) {
       throw new HttpException(403, '只接受 autoskill 命令行的请求');
     }
+    const bridgeToken = request.headers.get('x-autoskill-bridge-token');
+    if (!bridgeToken) {
+      throw new HttpException(401, '缺少 bridge 鉴权令牌');
+    }
+    if (!bridge.verifyToken(bridgeToken)) {
+      throw new HttpException(403, 'bridge 鉴权令牌无效');
+    }
     const argv = body.argv;
     if (!Array.isArray(argv) || !argv.length || !argv.every((a): a is string => typeof a === 'string')) {
       throw new Error('argv 无效');

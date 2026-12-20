@@ -1,10 +1,8 @@
 // Synchronize the shared platform and account catalog through its SQLite transaction.
-import { randomUUID } from 'node:crypto';
-import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { databasePath, now, storage, transaction } from './database.mts';
 import { listProjects } from './catalog.mts';
-import { canonicalPath, isDirectory, isFile, isRecord, readJsonStrict, stableJson } from './files.mts';
+import { canonicalPath, isDirectory, isFile, isRecord, readJsonStrict, stableJson, writeJson } from './files.mts';
 import { withNamedLock } from './locking.mts';
 import { localPath, workspace } from './paths.mts';
 
@@ -161,7 +159,8 @@ function field(supplied: Record<string, unknown>, stored: Record<string, unknown
 
 function text(supplied: Record<string, unknown>, stored: Record<string, unknown>, key: string, fallback = ''): string {
   const value = field(supplied, stored, key, fallback);
-  return (value === null ? 'None' : String(value)).trim();
+  if (value === null || value === undefined) return String(fallback).trim();
+  return String(value).trim();
 }
 
 function normalizePlatform(id: string, payload: unknown, previous: Record<string, unknown> = {}): PlatformRecord {
@@ -397,11 +396,7 @@ function readLeaseStoreUnlocked(root: string): LeaseStore {
 function writeLeaseStoreUnlocked(root: string, store: LeaseStore): void {
   const normalized = isRecord(store) && isRecord(store.projects) ? store : emptyLeaseStore();
   memoryLeasesByRoot.set(rootCacheKey(root), structuredClone(normalized));
-  const file = accountLeasesFile(root);
-  mkdirSync(dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(normalized, null, 2)}\n`, 'utf8');
-  renameSync(tmp, file);
+  writeJson(accountLeasesFile(root), normalized);
 }
 
 function pruneExpiredLeases(store: LeaseStore, nowMs: number): boolean {

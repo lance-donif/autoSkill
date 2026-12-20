@@ -1,7 +1,8 @@
 // Run a command through the local autoSkill service when this process is sandboxed.
 import { spawn } from 'node:child_process';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
-  closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, unlinkSync, writeFileSync,
+  chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -74,7 +75,41 @@ function normCase(value: unknown): string {
   return process.platform === 'win32' ? text.toLowerCase() : text;
 }
 
-async function _request(port: number, path: string, body: unknown, timeoutSec: number): Promise<unknown> {
+let _bridgeToken: string | null = null;
+
+function serviceAnnouncementFiles(): string[] {
+  return [paths.serviceFile(), join(paths.SKILL, 'workspace', '.local', 'service.json')];
+}
+
+function readServiceToken(port: number): string | null {
+  for (const file of serviceAnnouncementFiles()) {
+    try {
+      const data = readJsonStrict(file) as Record<string, unknown> | null;
+      if (Number(data?.port) === port && typeof data?.token === 'string' && data.token) {
+        return data.token;
+      }
+    } catch {
+      // Ignore unreadable service announcements.
+    }
+  }
+  return null;
+}
+
+export function verifyToken(candidate: unknown): boolean {
+  if (!_bridgeToken || typeof candidate !== 'string' || !candidate) return false;
+  const expected = Buffer.from(_bridgeToken, 'utf8');
+  const provided = Buffer.from(candidate, 'utf8');
+  if (expected.length !== provided.length) return false;
+  return timingSafeEqual(expected, provided);
+}
+
+async function _request(
+  port: number,
+  path: string,
+  body: unknown,
+  timeoutSec: number,
+  extraHeaders: Record<string, string> = {},
+): Promise<unknown> {
   const url = `http://127.0.0.1:${port}${path}`;
   const timeoutMs = Math.max(1000, Math.round(Number(timeoutSec) * 1000));
   const controller = new AbortController();
@@ -87,7 +122,7 @@ async function _request(port: number, path: string, body: unknown, timeoutSec: n
       signal: controller.signal,
     };
     if (body !== null && body !== undefined) {
-      init.headers = { 'Content-Type': 'application/json', 'X-Autoskill-Bridge': '1' };
+      init.headers = { 'Content-Type': 'application/json', 'X-Autoskill-Bridge': '1', ...extraHeaders };
       init.body = JSON.stringify(body);
     }
     const response = await undiciFetch(url, init);
@@ -195,8 +230,10 @@ export async function forward(
   if (Object.hasOwn(process.env, 'AUTOSKILL_CASE_SKILL')) {
     body.case_skill = process.env.AUTOSKILL_CASE_SKILL ? String(paths.caseSkill()) : '';
   }
+  const token = readServiceToken(port);
+  const extraHeaders: Record<string, string> = token ? { 'X-Autoskill-Bridge-Token': token } : {};
   try {
-    return await _request(port, '/api/bridge', body, 3600);
+    return await _request(port, '/api/bridge', body, 3600, extraHeaders);
   } catch (error: unknown) {
     const err = error as BridgeHttpError;
     let message: string;
@@ -212,13 +249,8 @@ export async function forward(
 }
 
 export function check(argv: string[]): void {
-  let args: Record<string, unknown>;
-  try {
-    const parser = cliArguments.parser() as unknown as { parse_args(input: string[]): Record<string, unknown> };
-    args = parser.parse_args(argv);
-  } catch {
-    return;
-  }
+  const parser = cliArguments.parser() as unknown as { parse_args(input: string[]): Record<string, unknown> };
+  const args = parser.parse_args(argv);
   if (args.command === 'dashboard') {
     throw new Error('后台服务已经在运行，不需要再启动 dashboard');
   }
@@ -263,22 +295,43 @@ function executeChild(
 ): Promise<ChildResult> {
   const started = performance.now();
   return new Promise((resolvePromise) => {
-    const outFd = openSync(outPath, 'w');
-    const errFd = openSync(errPath, 'w');
-    const inFd = openSync(inPath, 'r');
-    let child: ReturnType<typeof spawn> | undefined;
-    let timedOut = false;
-    let settled = false;
-
+    const fds: number[] = [];
     const cleanupFds = () => {
-      for (const fd of [outFd, errFd, inFd]) {
+      for (const fd of fds) {
         try {
           closeSync(fd);
         } catch {
           // Ignore close errors.
         }
       }
+      fds.length = 0;
     };
+
+    let outFd: number;
+    let errFd: number;
+    let inFd: number;
+    try {
+      outFd = openSync(outPath, 'w');
+      fds.push(outFd);
+      errFd = openSync(errPath, 'w');
+      fds.push(errFd);
+      inFd = openSync(inPath, 'r');
+      fds.push(inFd);
+    } catch (error: unknown) {
+      cleanupFds();
+      const exc = error instanceof Error ? error : new Error(String(error));
+      runtimeLog.error('bridge', 'bridge.failed', { exc, ms: runtimeLog.elapsedMs(started) });
+      resolvePromise({
+        exit: 2,
+        stdout: `${JSON.stringify({ error: `打开后台命令临时文件失败：${exc.message}` }, null, 1)}\n`,
+        stderr: '',
+      });
+      return;
+    }
+
+    let child: ReturnType<typeof spawn> | undefined;
+    let timedOut = false;
+    let settled = false;
 
     const finish = (code: number | null | undefined) => {
       if (settled) return;
@@ -404,7 +457,7 @@ export async function execute(
 
   const folder = join(paths.localPath(), 'bridge-io');
   mkdirSync(folder, { recursive: true });
-  const token = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+  const token = randomUUID();
   const outPath = join(folder, `b${token}.out`);
   const errPath = join(folder, `b${token}.err`);
   const inPath = join(folder, `b${token}.in`);
@@ -425,9 +478,32 @@ export async function execute(
 }
 
 export function announce(port: number): void {
-  const file = join(paths.localPath(), 'service.json');
-  mkdirSync(paths.localPath(), { recursive: true });
-  writeFileSync(file, JSON.stringify({ port, pid: process.pid }), 'utf8');
+  const token = randomBytes(24).toString('hex');
+  _bridgeToken = token;
+  const dir = paths.localPath();
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'service.json');
+  const tmp = `${file}.${randomUUID().replaceAll('-', '')}.tmp`;
+  const fd = openSync(tmp, 'wx', 0o600);
+  try {
+    try {
+      writeFileSync(fd, JSON.stringify({ port, pid: process.pid, token }), 'utf8');
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    if (process.platform !== 'win32') {
+      chmodSync(tmp, 0o600);
+    }
+    renameSync(tmp, file);
+  } catch (error) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // Ignore temp cleanup errors.
+    }
+    throw error;
+  }
 }
 
 export function withdraw(): void {
@@ -436,6 +512,7 @@ export function withdraw(): void {
     const info = readJsonStrict(file) as Record<string, unknown> | null;
     if (info?.pid === process.pid) {
       unlinkSync(file);
+      _bridgeToken = null;
     }
   } catch {
     // Ignore missing or concurrently replaced service announcement.

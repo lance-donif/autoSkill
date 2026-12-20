@@ -17,7 +17,7 @@ interface UploadLike {
 interface DataRequest {
   path_params: Record<string, string>;
   headers: { get(name: string, fallback?: string): string | undefined };
-  form(): Promise<{ get(name: string): UploadLike | undefined }>;
+  form(options?: { maxFiles?: number; maxFields?: number; maxFileSize?: number; maxBodyBytes?: number }): Promise<{ get(name: string): UploadLike | undefined }>;
 }
 
 interface DataErrorLike extends Error {
@@ -132,7 +132,7 @@ export function register(app: DataRouteApp): void {
     if (!contentType.includes('multipart/form-data')) {
       throw new Error('请通过 multipart/form-data 上传增量更新 ZIP 文件');
     }
-    const form = await request.form();
+    const form = await request.form({ maxFiles: 1, maxFields: 4, maxFileSize: 40 * 1024 * 1024 });
     const upload = form.get('file');
     if (!upload?.isUpload) {
       throw new Error('请选择要上传的增量更新 ZIP 文件');

@@ -520,19 +520,30 @@ export class Request {
     return this.isDisconnected();
   }
 
-  async body(): Promise<Buffer> {
-    if (this._body !== null) return this._body;
-    const chunks: Buffer[] = [];
-    for await (const chunk of this._req) {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  async body(maxBytes = 64 * 1024 * 1024): Promise<Buffer> {
+    if (this._body !== null) {
+      if (this._body.length > maxBytes) {
+        throw new HttpException(413, `请求体超过大小上限（最大 ${maxBytes} 字节）`);
+      }
+      return this._body;
     }
-    this._body = Buffer.concat(chunks);
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of this._req) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBytes) {
+        throw new HttpException(413, `请求体超过大小上限（最大 ${maxBytes} 字节）`);
+      }
+      chunks.push(buf);
+    }
+    this._body = Buffer.concat(chunks, total);
     this._bodyConsumed = true;
     return this._body;
   }
 
-  async json(): Promise<unknown> {
-    const buf = await this.body();
+  async json(maxBytes = 16 * 1024 * 1024): Promise<unknown> {
+    const buf = await this.body(maxBytes);
     if (!buf.length) throw new HttpException(400, '请求体不能为空');
     try {
       return JSON.parse(buf.toString('utf8')) as unknown;
@@ -562,14 +573,18 @@ export class Request {
   }
 
   async form(
-    { maxFiles = Infinity, maxFields = Infinity, maxFileSize = 32 * 1024 * 1024 }:
-      { maxFiles?: number; maxFields?: number; maxFileSize?: number } = {},
+    {
+      maxFiles = Infinity,
+      maxFields = Infinity,
+      maxFileSize = 32 * 1024 * 1024,
+      maxBodyBytes = 64 * 1024 * 1024,
+    }: { maxFiles?: number; maxFields?: number; maxFileSize?: number; maxBodyBytes?: number } = {},
   ): Promise<FormDataBag> {
     const contentType = this.headers.get('content-type', '');
     const match = contentType.match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
     if (!match) throw new ValueError('multipart 请求缺少 boundary');
     const boundary = match[1] || match[2] || '';
-    const buf = await this.body();
+    const buf = await this.body(maxBodyBytes);
     return parseMultipart(buf, boundary, { maxFiles, maxFields, maxFileSize });
   }
 }

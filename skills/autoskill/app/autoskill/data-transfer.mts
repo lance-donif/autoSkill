@@ -1,6 +1,6 @@
 // Complete data snapshots preserve ordinary files and verify database and archive inventories.
 import {
-  chmodSync, closeSync, copyFileSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync,
+  chmodSync, closeSync, copyFileSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync,
   readdirSync, readFileSync, readSync as fsReadSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join, posix, win32 } from 'node:path';
@@ -107,9 +107,11 @@ export function inventory(
   const rootPath = String(root);
 
   function visit(folder: string, prefix: string, parents: Set<string>): void {
-    const resolved = lstatSync(folder).isSymbolicLink() ? folder : folder;
-    const st = statSync(resolved, { bigint: true });
-    const real = st.ino ? `${st.dev}:${st.ino}` : resolved;
+    if (lstatSync(folder).isSymbolicLink()) {
+      throw new Error(`数据目录不能是符号链接：${prefix || folder}`);
+    }
+    const st = statSync(folder, { bigint: true });
+    const real = st.ino ? `${st.dev}:${st.ino}` : folder;
     if (parents.has(real)) {
       throw new Error(`数据目录存在循环目录链接，无法生成完整副本：${prefix}`);
     }
@@ -528,13 +530,19 @@ export function archive(root: unknown, destination: unknown, manifest: DataManif
     const zipBytes = packZip(entries);
     writeFileSync(temporary, zipBytes);
     fsyncFile(temporary);
-    const fd = openSync(dest, 'wx');
-    owned = true;
     try {
-      writeFileSync(fd, zipBytes);
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
+      linkSync(temporary, dest);
+      owned = true;
+    } catch (linkError) {
+      if ((linkError as NodeError | null)?.code !== 'EXDEV') throw linkError;
+      const fd = openSync(dest, 'wx');
+      owned = true;
+      try {
+        writeFileSync(fd, zipBytes);
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
     }
   } catch (error) {
     if (owned) {

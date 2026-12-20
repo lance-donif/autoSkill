@@ -1,8 +1,12 @@
 // Small shared toolkit: DOM building, API calls, URL-backed filter state, formatting.
 // Everything that comes from data is inserted with textContent, never as HTML.
+const BLOCKED_PROPS = new Set(['innerhtml', 'outerhtml', 'srcdoc']);
 export function h(tag, props = {}, ...children) {
   const node = document.createElement(tag);
   for (const [key, value] of Object.entries(props || {})) {
+    if (BLOCKED_PROPS.has(key.toLowerCase())) {
+      throw new Error(`Blocked unsafe DOM property assignment in h(): ${key}`);
+    }
     if (value == null || value === false) continue;
     if (key === 'class') node.className = value;
     else if (key === 'dataset') Object.assign(node.dataset, value);

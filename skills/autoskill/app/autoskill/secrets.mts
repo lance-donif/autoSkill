@@ -1,6 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { join, resolve as resolvePath } from 'node:path';
 import { isRecord, readJson, writeJson } from './files.mts';
 import { withNamedLock } from './locking.mts';
@@ -20,44 +19,6 @@ const fileSnapshots = new Map<string, { stamp: string; values: SecretMap }>();
 
 export function withValues<T>(values: unknown, callback: () => T): T {
   return snapshots.run(isRecord(values) ? values : {}, callback);
-}
-
-function keyFile(root: string): string {
-  return resolvePath(join(localPath(root), '.credentials.key'));
-}
-
-function loadOrCreateKey(root: string): Buffer {
-  const kf = keyFile(root);
-  if (existsSync(kf)) {
-    const raw = Buffer.from(readFileSync(kf, 'utf8').trim(), 'hex');
-    if (raw.length === 32) return raw;
-  }
-  const key = randomBytes(32);
-  writeFileSync(kf, key.toString('hex'), { encoding: 'utf8', mode: 0o600 });
-  try { chmodSync(kf, 0o600); } catch { /* ignore on win32 */ }
-  return key;
-}
-
-function encryptSecretValue(value: string, root: string): string {
-  if (typeof value !== 'string' || value.startsWith('enc:v1:')) return value;
-  const key = loadOrCreateKey(root);
-  const iv = randomBytes(12);
-  const cipher = createCipheriv('aes-256-gcm', key, iv);
-  const enc = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
-  const tag = cipher.getAuthTag();
-  return `enc:v1:${iv.toString('hex')}:${tag.toString('hex')}:${enc.toString('hex')}`;
-}
-
-function decryptSecretValue(value: unknown, root: string): unknown {
-  if (typeof value !== 'string' || !value.startsWith('enc:v1:')) return value;
-  const parts = value.slice(7).split(':');
-  if (parts.length !== 3) return value;
-  const [ivHex, tagHex, encHex] = parts;
-  if (!ivHex || !tagHex || !encHex) return value;
-  const key = loadOrCreateKey(root);
-  const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'));
-  decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
-  return Buffer.concat([decipher.update(Buffer.from(encHex, 'hex')), decipher.final()]).toString('utf8');
 }
 
 function credentialsFile(root: string): string {
@@ -109,10 +70,9 @@ function readSnapshot(root: string): SecretSnapshot {
   return { values, frozen: false };
 }
 
-function lookupFromSnapshot(snap: SecretSnapshot, name: string, root = workspace()): unknown {
+function lookupFromSnapshot(snap: SecretSnapshot, name: string): unknown {
   if (snap.frozen) return Object.hasOwn(snap.values, name) ? snap.values[name] ?? null : null;
-  const raw = Object.hasOwn(snap.values, name) ? snap.values[name] : null;
-  const saved = raw === null ? null : decryptSecretValue(raw, root);
+  const saved = Object.hasOwn(snap.values, name) ? snap.values[name] : null;
   return saved ?? process.env[name] ?? null;
 }
 
@@ -122,9 +82,8 @@ export function setSecret(name: string, value: string, root = workspace()): void
   }
   if (typeof value !== 'string') throw new TypeError('凭据值需要是文字');
   edit(root, (values, file) => {
-    const next: SecretMap = { ...values, [name]: encryptSecretValue(value, root) };
-    writeJson(file, next);
-    try { chmodSync(file, 0o600); } catch { /* ignore on win32 */ }
+    const next: SecretMap = { ...values, [name]: value };
+    writeJson(file, next, { mode: 0o600 });
     updateCache(file, next);
   });
 }
@@ -133,7 +92,7 @@ export function deleteSecret(name: string, root = workspace()): void {
   edit(root, (values, file) => {
     if (!Object.hasOwn(values, name)) return;
     const rest: SecretMap = Object.fromEntries(Object.entries(values).filter(([key]) => key !== name));
-    writeJson(file, rest);
+    writeJson(file, rest, { mode: 0o600 });
     updateCache(file, rest);
   });
 }
@@ -143,14 +102,14 @@ export function names(root = workspace()): string[] {
 }
 
 export function getSecret(name: string, root = workspace()): unknown {
-  return lookupFromSnapshot(readSnapshot(root), name, root);
+  return lookupFromSnapshot(readSnapshot(root), name);
 }
 
 export function getSecrets(wanted: Iterable<string>, root = workspace()): Record<string, unknown> {
   const snap = readSnapshot(root);
   const out: Record<string, unknown> = {};
   for (const name of wanted) {
-    out[name] = lookupFromSnapshot(snap, name, root);
+    out[name] = lookupFromSnapshot(snap, name);
   }
   return out;
 }
@@ -170,22 +129,22 @@ export function references(value: unknown): Set<string> {
   return found;
 }
 
-function resolveWithSnapshot(value: unknown, snap: SecretSnapshot, root = workspace()): unknown {
+function resolveWithSnapshot(value: unknown, snap: SecretSnapshot): unknown {
   if (typeof value === 'string') {
     return value.replace(REF, (_match, name: string) => {
-      const found = lookupFromSnapshot(snap, name, root);
+      const found = lookupFromSnapshot(snap, name);
       if (found === null) throw new Error(`缺少凭据 ${name}：请运行 autoskill secret set ${name}`);
       if (typeof found !== 'string') throw new TypeError(`凭据 ${name} 需要是文字`);
       return found;
     });
   }
-  if (Array.isArray(value)) return value.map((item) => resolveWithSnapshot(item, snap, root));
+  if (Array.isArray(value)) return value.map((item) => resolveWithSnapshot(item, snap));
   if (isRecord(value)) {
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, resolveWithSnapshot(item, snap, root)]));
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, resolveWithSnapshot(item, snap)]));
   }
   return value;
 }
 
 export function resolve(value: unknown, root = workspace()): unknown {
-  return resolveWithSnapshot(value, readSnapshot(root), root);
+  return resolveWithSnapshot(value, readSnapshot(root));
 }

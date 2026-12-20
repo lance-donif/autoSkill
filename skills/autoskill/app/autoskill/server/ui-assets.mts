@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { extname, join, relative, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { isDirectory, isFile, isInside } from '../files.mts';
+import { canonicalPath, isDirectory, isFile, isInside } from '../files.mts';
 import { acceptsGzip, HTMLResponse, isCompressibleType, MIME_TYPES, MIN_GZIP_BYTES, Response } from './http.mts';
 import { etagMatches } from './http-cache.mts';
 
@@ -80,12 +80,28 @@ export function uiRevision(directory: string): string {
 
 function resolveStaticFile(root: string, subPath: string, htmlFallback = false): string | null {
   const clean = String(subPath || '/').replace(/^\/+/, '');
-  const candidate = resolve(root, clean || (htmlFallback ? 'index.html' : ''));
-  if (!isInside(root, candidate)) return null;
-  if (isFile(candidate)) return candidate;
+  let realRoot: string;
+  try {
+    realRoot = canonicalPath(root);
+  } catch {
+    return null;
+  }
+  const candidate = resolve(realRoot, clean || (htmlFallback ? 'index.html' : ''));
+  if (!isInside(realRoot, candidate)) return null;
+  const resolveInside = (path: string): string | null => {
+    try {
+      const real = canonicalPath(path);
+      return isInside(realRoot, real) ? real : null;
+    } catch {
+      return null;
+    }
+  };
+  if (isFile(candidate)) return resolveInside(candidate);
   if (htmlFallback && isDirectory(candidate)) {
-    const idx = join(candidate, 'index.html');
-    if (isFile(idx)) return idx;
+    const realDir = resolveInside(candidate);
+    if (!realDir) return null;
+    const idx = join(realDir, 'index.html');
+    if (isFile(idx)) return resolveInside(idx);
   }
   return null;
 }
@@ -124,7 +140,7 @@ function makeFreshStaticHandler(directory: string): (subPath: string, request: U
 }
 
 function makeVersionedStaticHandler(directory: string, hashes: Record<string, string>): (subPath: string, request: UiRequest) => unknown {
-  const root = resolve(directory);
+  const root = canonicalPath(directory);
   const prewarmed = new Map<string, StaticAssetEntry>();
   for (const [rel, expected] of Object.entries(hashes)) {
     const file = resolveStaticFile(root, rel, false);

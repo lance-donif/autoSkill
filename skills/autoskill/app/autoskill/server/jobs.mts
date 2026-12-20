@@ -145,6 +145,12 @@ function launchDispatcher(token: string): DispatcherEntry {
     }
   }
   const entry: DispatcherEntry = { child, pid: child.pid, exited: false, status: null };
+  child.once('error', (error: unknown) => {
+    entry.exited = true;
+    entry.status = null;
+    _dispatchers.delete(child.pid);
+    runtimeLog.error('worker', 'worker.start_failed', { exc: error as Error });
+  });
   child.once('exit', (code) => {
     entry.exited = true;
     entry.status = code;
@@ -197,6 +203,14 @@ async function spawnRun(runId: string): Promise<number | undefined | null> {
     return null;
   }
   _executors.set(child.pid, child);
+  child.once('error', (error: unknown) => {
+    _executors.delete(child.pid);
+    void handleSpawnFailure(runId, token, error).catch((err: unknown) => {
+      runtimeLog.error('runner', 'run.spawn_failed', { exc: err as Error, run_id: runId });
+    }).finally(() => {
+      wakeWorkers();
+    });
+  });
   child.once('exit', () => {
     _executors.delete(child.pid);
     wakeWorkers();
