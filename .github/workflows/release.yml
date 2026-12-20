@@ -36,8 +36,6 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
-          cache: pnpm
-          cache-dependency-path: pnpm-lock.yaml
       - name: Pin every build to the release source
         id: source
         run: |
