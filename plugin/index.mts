@@ -209,7 +209,7 @@ export function runtimeSpec(config: PluginConfig = {}, skillDir: string = SKILL_
   const target = process.platform === 'linux' ? `linux-${process.arch}` : 'windows-x64';
   const bundled = join(skillDir, 'vendor', target, 'node', ...(process.platform === 'linux' ? ['bin', 'node'] : ['node.exe']));
   const explicit = process.env.AUTOSKILL_DEV_NODE;
-  const sourceReady = existsSync(join(skillDir, '..', '..', 'package-lock.json')) && sourceNodeModulesPresent(skillDir);
+  const sourceReady = existsSync(join(skillDir, '..', '..', 'pnpm-lock.yaml')) && sourceNodeModulesPresent(skillDir);
   const localNode = existsSync(bundled) ? bundled : explicit ?? (sourceReady ? process.execPath : null);
   const node = config.node ?? localNode;
   const env: Record<string, string> = { ...proxyEnvironment(), DO_NOT_TRACK: '1', OTEL_SDK_DISABLED: 'true',
@@ -222,7 +222,7 @@ export function runtimeSpec(config: PluginConfig = {}, skillDir: string = SKILL_
 
 function missingRuntimeError(spec: RuntimeSpec, skillDir: string): Error {
   const repoRoot = resolve(skillDir, '..', '..');
-  const source = existsSync(join(repoRoot, 'package-lock.json')) && resolve(spec.cwd) === resolve(join(repoRoot, 'skills', 'autoskill'));
+  const source = existsSync(join(repoRoot, 'pnpm-lock.yaml')) && resolve(spec.cwd) === resolve(join(repoRoot, 'skills', 'autoskill'));
   const hint = source
     ? '源码开发请在仓库根目录安装 Node 24 依赖（node_modules），然后重新启用插件。日常使用请选择完整离线包。'
     : `缺少 ${spec.bundled}。请选择匹配当前平台的完整离线包。Linux / UOS 解压后请运行 sh setup-linux.sh。`;

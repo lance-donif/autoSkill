@@ -6,11 +6,11 @@ import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFil
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  computeDepsLockDigest,
   computePkgDepsDigest,
   isAllowedPatchMember,
   V333_BASELINE_DEPS_LOCK_SHA256,
 } from '../skills/autoskill/app/autoskill/patch-update.mts';
+import { computeDepsLockDigest } from '../skills/autoskill/app/autoskill/pnpm-lock.mts';
 import { packZip } from '../skills/autoskill/app/autoskill/zip.mts';
 import { copyPackageDocs, copyTree, ROOT } from './build-windows-bundle.mts';
 import { readJson, walkFiles, writeJson } from './lib/fs-utils.mts';
@@ -28,9 +28,9 @@ interface PackageJson {
 export function buildIncrementalZip(outputZipPath: string, { sourceRoot = ROOT }: { sourceRoot?: string } = {}) {
   const pkgJson = readJson<PackageJson>(join(sourceRoot, 'package.json'));
   const version = pkgJson.version;
-  const lockBytes = readFileSync(join(sourceRoot, 'package-lock.json'));
+  const lockBytes = readFileSync(join(sourceRoot, 'pnpm-lock.yaml'));
   const rawLockDigest = sha256Bytes(lockBytes);
-  const depsLockDigest = computeDepsLockDigest(lockBytes);
+  const depsLockDigest = computeDepsLockDigest(lockBytes.toString('utf8'));
   const runtimeDepsDigest = computePkgDepsDigest(pkgJson.dependencies);
   // Only omit legacy raw package_lock_sha256 while the locked dependency tree still matches the v3.3.3 baseline;
   // as soon as any npm dependency changes, populate rawLockDigest so legacy v3.3.3/v3.3.4 clients also reject the patch.

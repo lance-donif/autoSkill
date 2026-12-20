@@ -4,6 +4,7 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
   statSync,
@@ -13,6 +14,7 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
+import { resolveRuntimeNpmPackages, type LockTargetPlatform } from '../skills/autoskill/app/autoskill/pnpm-lock.mts';
 import { readJson, writeJson } from './lib/fs-utils.mts';
 import { sha256Bytes, sha256File as sha256 } from './lib/hash.mts';
 import { isInside } from './lib/path-utils.mts';
@@ -33,19 +35,6 @@ export interface FetchedAsset {
 export interface FetchedNodeAsset extends FetchedAsset {
   version: string;
   archive: string;
-}
-
-interface PackageLockEntry {
-  version?: string;
-  dev?: boolean;
-  resolved?: string;
-  integrity?: string;
-  os?: string[];
-  cpu?: string[];
-}
-
-interface PackageLock {
-  packages?: Record<string, PackageLockEntry>;
 }
 
 export interface LockedNpmPackage {
@@ -123,82 +112,65 @@ export async function fetchNode(assets: string, platformName: string): Promise<F
   return { ...item, version: NODE_VERSION, archive: archiveName };
 }
 
-function targetParts(target: string): { os: string; cpu: string; koffi: string } {
-  if (target === 'windows-x64') return { os: 'win32', cpu: 'x64', koffi: '@koromix/koffi-win32-x64' };
-  if (target === 'linux-x64') return { os: 'linux', cpu: 'x64', koffi: '@koromix/koffi-linux-x64' };
-  if (target === 'linux-arm64') return { os: 'linux', cpu: 'arm64', koffi: '@koromix/koffi-linux-arm64' };
+function targetPlatform(target: string): LockTargetPlatform {
+  if (target === 'windows-x64') return { os: 'win32', cpu: 'x64' };
+  if (target === 'linux-x64') return { os: 'linux', cpu: 'x64', libc: 'glibc' };
+  if (target === 'linux-arm64') return { os: 'linux', cpu: 'arm64', libc: 'glibc' };
   throw new Error(`不支持的离线打包目标：${target}`);
-}
-
-function matchesPlatform(entry: PackageLockEntry, osName: string, cpuName: string): boolean {
-  if (Array.isArray(entry.os) && !entry.os.includes(osName)) return false;
-  if (Array.isArray(entry.cpu) && !entry.cpu.includes(cpuName)) return false;
-  return true;
 }
 
 export async function fetchLockedNpmPackages(
   assets: string,
   target: string,
 ): Promise<{ lockSha: string; packages: LockedNpmPackage[] }> {
-  const lockPath = join(ROOT, 'package-lock.json');
-  const lockSha = sha256(lockPath);
-  const lock = readJson<PackageLock>(lockPath);
-  const { os, cpu, koffi } = targetParts(target);
+  const lockPath = join(ROOT, 'pnpm-lock.yaml');
+  const lockBytes = readFileSync(lockPath);
+  const lockSha = sha256Bytes(lockBytes);
+  const resolvedPackages = resolveRuntimeNpmPackages(lockBytes.toString('utf8'), targetPlatform(target));
   const npmDir = join(assets, 'npm');
   mkdirSync(npmDir, { recursive: true });
 
   const inventory: Array<LockedNpmPackage | undefined> = [];
-  const seenPackages = new Set<string>();
-  const koffiVersion = lock.packages?.['node_modules/koffi']?.version || '3.4.0';
+  const keepFiles = new Set<string>();
+  for (const entry of resolvedPackages) {
+    keepFiles.add(entry.safe_file);
+    keepFiles.add(`${entry.safe_file}.source.json`);
+  }
 
-  const pending = Object.entries(lock.packages || {}).entries();
+  const pending = resolvedPackages.entries();
   async function download(): Promise<void> {
-    for (const [index, [pkgPath, entry]] of pending) {
-      if (!pkgPath.startsWith('node_modules/') || entry.dev || !entry.resolved) continue;
-      if (!matchesPlatform(entry, os, cpu)) continue;
-      const pkgName = pkgPath.slice('node_modules/'.length);
-      const safeFile = pkgName.replaceAll('/', '__') + '.tgz';
-      const fetched = await fetchFile(entry.resolved, join(npmDir, safeFile));
-      if (entry.integrity?.startsWith('sha512-')) {
-        const actualSri = 'sha512-' + createHash('sha512').update(readFileSync(join(npmDir, safeFile))).digest('base64');
-        if (actualSri !== entry.integrity) {
-          throw new Error(`npm tarball integrity mismatch: ${pkgName}`);
-        }
+    for (const [index, entry] of pending) {
+      if (!entry.integrity.startsWith('sha512-')) {
+        throw new Error(`npm tarball missing sha512 integrity: ${entry.name}@${entry.version}`);
       }
-      seenPackages.add(pkgName);
+      const targetFile = join(npmDir, entry.safe_file);
+      const fetched = await fetchFile(entry.url, targetFile);
+      const actualSri = 'sha512-' + createHash('sha512').update(readFileSync(targetFile)).digest('base64');
+      if (actualSri !== entry.integrity) {
+        throw new Error(`npm tarball integrity mismatch: ${entry.name}@${entry.version}`);
+      }
       inventory[index] = {
-        package_path: pkgPath,
-        name: pkgName,
-        version: entry.version || '',
-        file: safeFile,
-        url: entry.resolved,
+        package_path: entry.package_path,
+        name: entry.name,
+        version: entry.version,
+        file: entry.safe_file,
+        url: entry.url,
         bytes: fetched.bytes,
         sha256: fetched.sha256,
-        integrity: entry.integrity || '',
+        integrity: entry.integrity,
       };
     }
   }
   await Promise.all(Array.from({ length: 6 }, download));
 
-  if (!seenPackages.has(koffi)) {
-    const shortName = koffi.split('/')[1];
-    const koffiUrl = `https://registry.npmjs.org/${koffi}/-/${shortName}-${koffiVersion}.tgz`;
-    const safeFile = koffi.replaceAll('/', '__') + '.tgz';
-    const fetched = await fetchFile(koffiUrl, join(npmDir, safeFile));
-    inventory.push({
-      package_path: `node_modules/${koffi}`,
-      name: koffi,
-      version: koffiVersion,
-      file: safeFile,
-      url: koffiUrl,
-      bytes: fetched.bytes,
-      sha256: fetched.sha256,
-      integrity: '',
-    });
+  for (const existing of readdirSync(npmDir)) {
+    if (!keepFiles.has(existing) && (existing.endsWith('.tgz') || existing.endsWith('.tgz.source.json'))) {
+      unlinkSync(join(npmDir, existing));
+    }
   }
 
   if (sha256(lockPath) !== lockSha) {
-    throw new Error('package-lock.json changed during asset download');
+    throw new Error('pnpm-lock.yaml changed during asset download');
   }
   return { lockSha, packages: inventory.filter((item): item is LockedNpmPackage => item !== undefined) };
 }

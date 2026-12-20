@@ -1,6 +1,7 @@
 // Check local ES module closure, package versions, pins, CI references, and zero Python files.
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
+import { findPackageJsonLockMismatches } from '../../skills/autoskill/app/autoskill/pnpm-lock.mts';
 import { walkFiles as walkDirFiles } from '../lib/fs-utils.mts';
 import { isInside } from '../lib/path-utils.mts';
 import { syncGithubCi, WORKFLOW_REL_PATH } from '../sync-github-ci.mts';
@@ -119,11 +120,16 @@ interface PackageMeta {
   version?: string;
   exports?: Record<string, unknown>;
   dependencies?: Record<string, unknown>;
+  devDependencies?: Record<string, unknown>;
 }
 
-interface LockMeta {
-  version?: string;
-  packages?: Record<string, { version?: string } | undefined>;
+function toStringRecord(raw: Record<string, unknown> | undefined): Record<string, string> | undefined {
+  if (!raw) return undefined;
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value === 'string') out[key] = value;
+  }
+  return out;
 }
 
 function checkVersionsAndExports(root: string): RepoFinding[] {
@@ -131,12 +137,24 @@ function checkVersionsAndExports(root: string): RepoFinding[] {
   const pkgPath = join(root, 'package.json');
   if (!existsSync(pkgPath)) return findings;
   const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as PackageMeta;
-  const lockPath = join(root, 'package-lock.json');
+  const lockPath = join(root, 'pnpm-lock.yaml');
   if (existsSync(lockPath)) {
-    const lock = JSON.parse(readFileSync(lockPath, 'utf8')) as LockMeta;
-    const rootPkg = lock.packages?.[''];
-    if (lock.version !== pkg.version || (rootPkg && rootPkg.version !== pkg.version)) {
-      findings.push(finding('package-lock.json', 1, 'package-lock.json 与 package.json 的发布版本不一致'));
+    const rawLock = readFileSync(lockPath, 'utf8');
+    const deps = toStringRecord(pkg.dependencies);
+    const devDeps = toStringRecord(pkg.devDependencies);
+    try {
+      const mismatches = findPackageJsonLockMismatches(
+        {
+          ...(deps ? { dependencies: deps } : {}),
+          ...(devDeps ? { devDependencies: devDeps } : {}),
+        },
+        rawLock,
+      );
+      for (const mismatch of mismatches) {
+        findings.push(finding('pnpm-lock.yaml', 1, mismatch));
+      }
+    } catch (error: unknown) {
+      findings.push(finding('pnpm-lock.yaml', 1, `pnpm-lock.yaml 校验失败：${error instanceof Error ? error.message : String(error)}`));
     }
   }
   for (const [name, value] of Object.entries(pkg.exports || {})) {

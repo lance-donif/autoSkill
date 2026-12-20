@@ -390,7 +390,7 @@ export async function main(
   archives.sort((a, b) => targetKeys.indexOf(a.split(/[\\/]/).pop() ?? '') - targetKeys.indexOf(b.split(/[\\/]/).pop() ?? ''));
   const packages = archives.map((p) => describeArchive(p, version));
   mkdirSync(args.proof, { recursive: true });
-  const lockDigest = sha256Bytes(readFileSync(join(ROOT, 'package-lock.json')));
+  const lockDigest = sha256Bytes(readFileSync(join(ROOT, 'pnpm-lock.yaml')));
   for (const pkg of packages) {
     if (pkg.package_lock_sha256 !== lockDigest || (pkg.packages || []).some((p) => p.name.toLowerCase().includes('telemetry'))) {
       throw new Error(`Unexpected package inventory: ${pkg.file}`);

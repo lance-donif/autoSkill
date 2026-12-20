@@ -3,6 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { findPackageJsonLockMismatches } from '../skills/autoskill/app/autoskill/pnpm-lock.mts';
 import { readJson } from './lib/fs-utils.mts';
 import { syncGithubCi } from './sync-github-ci.mts';
 
@@ -11,7 +12,8 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 interface PackageMeta {
   version?: string;
   scripts?: Record<string, string>;
-  packages?: Record<string, { version?: string }>;
+  dependencies?: Record<string, string>;
+  devDependencies?: Record<string, string>;
 }
 
 function runStepAsync(label: string, cmd: string, args: string[]): Promise<string> {
@@ -41,12 +43,19 @@ function runStepAsync(label: string, cmd: string, args: string[]): Promise<strin
 
 function checkVersionParity(): string[] {
   const pkg = readJson<PackageMeta>(join(ROOT, 'package.json'));
-  const lock = readJson<PackageMeta>(join(ROOT, 'package-lock.json'));
+  const lockPath = join(ROOT, 'pnpm-lock.yaml');
   const appSrc = readFileSync(join(ROOT, 'skills/autoskill/app/autoskill/server/app.mts'), 'utf8');
   const fallback = /function readPackageVersion[\s\S]*?return '([^']+)';/.exec(appSrc)?.[1];
   const errors: string[] = [];
-  if (lock.version !== pkg.version || lock.packages?.['']?.version !== pkg.version) {
-    errors.push(`package-lock.json version (${lock.version}) != package.json (${pkg.version})`);
+  if (!existsSync(lockPath)) {
+    errors.push('Missing pnpm-lock.yaml');
+  } else {
+    const rawLock = readFileSync(lockPath, 'utf8');
+    try {
+      errors.push(...findPackageJsonLockMismatches(pkg, rawLock));
+    } catch (error: unknown) {
+      errors.push(`pnpm-lock.yaml validation failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
   if (fallback !== pkg.version) {
     errors.push(`server/app.mjs fallback version (${fallback}) != package.json (${pkg.version})`);
@@ -129,7 +138,7 @@ function buildCheckTasks(args: Set<string>): Promise<string>[] {
     runStepAsync('verify:node24', process.execPath, ['scripts/node24-smoke.mts']),
     ...(existsSync(join(ROOT, '.github/landmines/node_modules/oxlint/bin/oxlint'))
       ? [runStepAsync('lint:landmines', process.execPath, ['.github/landmines/node_modules/oxlint/bin/oxlint', ...(process.env.LANDMINES_REPORT ? ['--format', 'json'] : ['--quiet']), '.'])]
-      : [Promise.reject(new Error('Missing .github/landmines/node_modules; run: npm ci --prefix .github/landmines --offline=false --include=dev --ignore-scripts'))]),
+      : [Promise.reject(new Error('Missing .github/landmines/node_modules; run: pnpm --dir .github/landmines install --frozen-lockfile --ignore-scripts'))]),
     runStepAsync('audit-skill-full', process.execPath, auditArgs),
     runStepAsync('code-review', process.execPath, reviewArgs),
   ];

@@ -77,7 +77,7 @@ jobs:
       - uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/autoskill-windows/assets
-          key: runtime-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.CHROME_VERSION }}-${{ hashFiles('pnpm-lock.yaml', 'scripts/offline-assets.mts', 'scripts/fetch-*-assets.mts') }}
+          key: runtime-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.CHROME_VERSION }}-${{ hashFiles('pnpm-lock.yaml', 'scripts/offline-assets.mts', 'scripts/fetch-*-assets.mts') }}
       - name: Build and verify the extracted Windows x64 package
         shell: pwsh
         run: |
@@ -121,7 +121,7 @@ jobs:
       - uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/autoskill-linux/assets
-          key: runtime-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.CHROME_VERSION }}-${{ hashFiles('pnpm-lock.yaml', 'scripts/offline-assets.mts', 'scripts/fetch-*-assets.mts') }}
+          key: runtime-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.CHROME_VERSION }}-${{ hashFiles('pnpm-lock.yaml', 'scripts/offline-assets.mts', 'scripts/fetch-*-assets.mts') }}
       - name: Build native Linux package
         run: |
           node scripts/fetch-linux-assets.mts --assets "$RUNNER_TEMP/autoskill-linux/assets" --arch '${{ matrix.arch }}' --chrome-version "$CHROME_VERSION"
@@ -206,8 +206,11 @@ jobs:
             git push origin main
           fi
       - name: Remove the draft after publication and evidence recording
+        if: always()
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          test "$(gh release view "$STAGING_TAG" --json isDraft --jq .isDraft)" = true
-          gh release delete "$STAGING_TAG" --yes
+          if gh release view "$STAGING_TAG" --json isDraft > /dev/null 2>&1; then
+            test "$(gh release view "$STAGING_TAG" --json isDraft --jq .isDraft)" = true
+            gh release delete "$STAGING_TAG" --yes
+          fi

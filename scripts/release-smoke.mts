@@ -213,7 +213,7 @@ async function candidate(
   const zipMod = (await import('../skills/autoskill/app/autoskill/zip.mts')) as unknown as ZipModule;
   const version = (readJson(join(ROOT, 'package.json')) as PackageJsonMeta).version;
   const metadata = publisher.describeArchive(archive, version);
-  requireCond(metadata.package_lock_sha256 === digest(join(ROOT, 'package-lock.json')), 'The package was not built from this dependency lock');
+  requireCond(metadata.package_lock_sha256 === digest(join(ROOT, 'pnpm-lock.yaml')), 'The package was not built from this dependency lock');
   const [install, contents] = unpack(archive, root, target, zipMod);
   return [install, {
     ...contents,

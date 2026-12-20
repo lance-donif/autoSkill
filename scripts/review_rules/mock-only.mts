@@ -5,7 +5,7 @@ import { openZip } from '../../skills/autoskill/app/autoskill/zip.mts';
 
 const SKIP_DIRS = new Set(['.git', '.local', '.venv', '__pycache__', 'node_modules', 'workspace', '.tear-failures']);
 const BINARY_EXTS = new Set(['.onnx', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.woff', '.woff2', '.ttf', '.zip', '.tgz', '.gz']);
-const LOCKFILES = new Set(['package-lock.json', '.github/landmines/package-lock.json']);
+const LOCKFILES = new Set(['pnpm-lock.yaml', '.github/landmines/pnpm-lock.yaml']);
 
 const MOCK_DOMAIN_SUFFIXES = ['.example', '.example.com', '.example.org', '.example.net', '.invalid', '.test', '.localhost'];
 const MOCK_EXACT_HOSTS = new Set([
@@ -132,6 +132,7 @@ function isAllowedInfraUrl(rel: string, rawUrl: string, host: string): boolean {
   if (rel === 'biome.json' && host === 'biomejs.dev') return true;
   if (rel.endsWith('PaddleOCR-LICENSE') && host === 'www.apache.org') return true;
   if (rel === 'skills/autoskill/app/autoskill/data-preferences.mts' && host === 'api.typesafe.ai') return true;
+  if ((rel === 'skills/autoskill/app/autoskill/pnpm-lock.mts' || rel === 'tests/unit/pnpm-lock.test.mts') && host === 'registry.npmjs.org') return true;
   if (rawUrl.startsWith('https://github.com/lance-donif/autoSkill')
       || rawUrl.startsWith('https://lance-donif.github.io/autoSkill')) {
     return true;
@@ -149,6 +150,7 @@ function isAllowedBareDomain(rel: string, line: string, host: string): boolean {
   if (rel === 'biome.json' && host === 'biomejs.dev') return true;
   if (rel.endsWith('PaddleOCR-LICENSE') && host === 'www.apache.org') return true;
   if (rel === 'skills/autoskill/app/autoskill/data-preferences.mts' && host === 'api.typesafe.ai') return true;
+  if ((rel === 'skills/autoskill/app/autoskill/pnpm-lock.mts' || rel === 'tests/unit/pnpm-lock.test.mts') && host === 'registry.npmjs.org') return true;
   if ((host === 'github.com' || host === 'lance-donif.github.io')
       && (line.includes('github.com/lance-donif/autoSkill') || line.includes('lance-donif.github.io/autoSkill'))) {
     return true;

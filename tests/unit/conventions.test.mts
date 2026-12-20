@@ -9,19 +9,24 @@ import * as repositoryRule from '../../scripts/review_rules/repository.mts';
 import * as userFlow from '../../scripts/review_rules/user-flow.mts';
 import { discoverTests, LAYERS } from '../../scripts/run-tests.mts';
 import { syncGithubCi, WORKFLOW_REL_PATH } from '../../scripts/sync-github-ci.mts';
+import { findPackageJsonLockMismatches } from '../../skills/autoskill/app/autoskill/pnpm-lock.mts';
 import { REPO_ROOT, withTempWorkspace } from '../support/tear-runner.mts';
 
 describe('Repository conventions & Tear layered architecture', () => {
   it('maintains exact version parity across package manifests and runtime', () => {
-    const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'));
-    const lock = JSON.parse(readFileSync(join(REPO_ROOT, 'package-lock.json'), 'utf8'));
+    const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as {
+      version: string;
+      dependencies: Record<string, string>;
+      devDependencies: Record<string, string>;
+    };
+    assert.equal(existsSync(join(REPO_ROOT, 'package-lock.json')), false, 'package-lock.json must be removed in favor of pnpm-lock.yaml');
+    const rawLock = readFileSync(join(REPO_ROOT, 'pnpm-lock.yaml'), 'utf8');
     const appSource = readFileSync(join(REPO_ROOT, 'skills/autoskill/app/autoskill/server/app.mts'), 'utf8');
 
-    assert.equal(pkg.version, lock.version);
-    assert.equal(pkg.version, lock.packages?.['']?.version);
+    assert.deepEqual(findPackageJsonLockMismatches(pkg, rawLock), []);
     assert.ok(appSource.includes(`'${pkg.version}'`), 'server/app.mjs fallback version must match package.json');
 
-    for (const [dep, ver] of Object.entries(pkg.dependencies as Record<string, string>)) {
+    for (const [dep, ver] of Object.entries(pkg.dependencies)) {
       assert.match(ver, /^\d+\.\d+\.\d+$/, `dependency ${dep} must pin an exact semver version`);
     }
     assert.equal(pkg.devDependencies?.['@anomaly/tear'], '0.3.1');

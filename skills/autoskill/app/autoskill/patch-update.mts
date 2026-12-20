@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { dirname, join, resolve } from 'node:path';
 import { isFile, isInside, isRecord, readJsonStrict, sha256 } from './files.mts';
 import * as paths from './paths.mts';
+import { computeDepsLockDigest as computePnpmDepsLockDigest } from './pnpm-lock.mts';
 import { openZip } from './zip.mts';
 
 // Baseline deps_lock_sha256 shared across v3.3.0..v3.3.7 (identical npm dependency tree).
@@ -39,18 +40,10 @@ function sha256Bytes(buf: Buffer | string): string {
   return sha256(buf);
 }
 
-// Compute a version-independent SHA-256 of the locked npm dependency tree (ignoring root package version bumps).
+// Compute a version-independent SHA-256 of the locked runtime dependency tree (ignoring root package version and devDependencies).
 export function computeDepsLockDigest(lockRaw: Buffer | string): string {
   const text = Buffer.isBuffer(lockRaw) ? lockRaw.toString('utf8') : String(lockRaw || '');
-  const parsed = JSON.parse(text) as Record<string, unknown>;
-  const normalized: Record<string, unknown> = { ...parsed, version: '0.0.0' };
-  if (isRecord(normalized.packages) && isRecord(normalized.packages[''])) {
-    normalized.packages = {
-      ...normalized.packages,
-      '': { ...normalized.packages[''], version: '0.0.0' },
-    };
-  }
-  return sha256Bytes(Buffer.from(JSON.stringify(normalized), 'utf8'));
+  return computePnpmDepsLockDigest(text);
 }
 
 export function computePkgDepsDigest(dependencies: unknown): string | null {
@@ -123,7 +116,7 @@ export function readCurrentStatus(skillDir = paths.SKILL) {
   let packageLockSha256 = null;
   let depsLockSha256 = null;
   const offlineManifestPath = join(layout.skillDir, 'offline-manifest.json');
-  const lockPath = join(layout.root, 'package-lock.json');
+  const lockPath = join(layout.root, 'pnpm-lock.yaml');
   if (isFile(offlineManifestPath)) {
     try {
       const offlineObj = readJsonStrict(offlineManifestPath);
@@ -185,7 +178,7 @@ export function applyPatchZip(zipFilePath: string, { skillDir = paths.SKILL }: {
       && patchManifest.package_lock_sha256
       && current.package_lock_sha256 !== patchManifest.package_lock_sha256
     ) {
-      throw new Error('该增量包更新了底层原生依赖（package-lock 不匹配），请下载对应平台的完整离线安装包进行升级');
+      throw new Error('该增量包更新了底层原生依赖（pnpm-lock 不匹配），请下载对应平台的完整离线安装包进行升级');
     }
     if (patchManifest.deps_lock_sha256) {
       if (current.deps_lock_sha256) {

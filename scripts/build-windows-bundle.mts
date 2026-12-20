@@ -1,4 +1,5 @@
 // Maintainer-only: assemble the Windows x64 offline package from assets fetched by fetch-windows-assets.mjs.
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
   chmodSync,
@@ -14,7 +15,7 @@ import {
 } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { computeDepsLockDigest } from '../skills/autoskill/app/autoskill/patch-update.mts';
+import { computeDepsLockDigest } from '../skills/autoskill/app/autoskill/pnpm-lock.mts';
 import { openZip, packZip } from '../skills/autoskill/app/autoskill/zip.mts';
 import { readJson, walkFiles as walkDirFiles, writeJson } from './lib/fs-utils.mts';
 import { extractTarGz, isInside, ROOT, sha256, sha256Bytes } from './offline-assets.mts';
@@ -42,6 +43,7 @@ interface NpmPackageEntry {
   version: string;
   file: string;
   sha256: string;
+  integrity?: string;
   package_path?: string;
 }
 
@@ -156,8 +158,8 @@ export function writePackageManifest(
 
 export function checkSources(assets: string): DownloadSources {
   const recorded = readJson<DownloadSources>(join(assets, 'download-sources.json'));
-  if (recorded.package_lock_sha256 !== sha256(join(ROOT, 'package-lock.json'))) {
-    throw new Error('Assets do not match package-lock.json; fetch the packages again');
+  if (recorded.package_lock_sha256 !== sha256(join(ROOT, 'pnpm-lock.yaml'))) {
+    throw new Error('Assets do not match pnpm-lock.yaml; fetch the packages again');
   }
   const folders: Record<string, string> = { node: 'node', chrome: 'chrome' };
   for (const [key, folder] of Object.entries(folders)) {
@@ -167,8 +169,17 @@ export function checkSources(assets: string): DownloadSources {
     }
   }
   for (const pkg of recorded.packages || []) {
-    if (sha256(join(assets, 'npm', pkg.file)) !== pkg.sha256) {
+    const tarball = join(assets, 'npm', pkg.file);
+    const bytes = readFileSync(tarball);
+    if (sha256Bytes(bytes) !== pkg.sha256) {
       throw new Error(`npm package changed since it was fetched: ${pkg.file}`);
+    }
+    if (!pkg.integrity?.startsWith('sha512-')) {
+      throw new Error(`npm package missing sha512 integrity: ${pkg.file}`);
+    }
+    const actualSri = 'sha512-' + createHash('sha512').update(bytes).digest('base64');
+    if (actualSri !== pkg.integrity) {
+      throw new Error(`npm package integrity mismatch: ${pkg.file}`);
     }
   }
   return recorded;
@@ -412,7 +423,7 @@ export function build(assets: string, output: string) {
     autoskill: pkgJson.version,
     node: recorded.node_version,
     package_lock_sha256: recorded.package_lock_sha256,
-    deps_lock_sha256: computeDepsLockDigest(readFileSync(join(ROOT, 'package-lock.json'))),
+    deps_lock_sha256: computeDepsLockDigest(readFileSync(join(ROOT, 'pnpm-lock.yaml'), 'utf8')),
     chrome_for_testing: recorded.chrome_version,
     packages,
     sources: recorded.sources,

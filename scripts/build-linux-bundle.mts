@@ -2,7 +2,7 @@
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { computeDepsLockDigest } from '../skills/autoskill/app/autoskill/patch-update.mts';
+import { computeDepsLockDigest } from '../skills/autoskill/app/autoskill/pnpm-lock.mts';
 import * as common from './build-windows-bundle.mts';
 import { readJson, walkFiles as walkDirFiles, writeJson } from './lib/fs-utils.mts';
 import { extractTarGz, isInside, ROOT } from './offline-assets.mts';
@@ -112,7 +112,7 @@ export function build(assets: string, output: string, arch: string) {
     autoskill: config.version,
     node: recorded.node_version,
     package_lock_sha256: recorded.package_lock_sha256,
-    deps_lock_sha256: computeDepsLockDigest(readFileSync(join(common.ROOT, 'package-lock.json'))),
+    deps_lock_sha256: computeDepsLockDigest(readFileSync(join(common.ROOT, 'pnpm-lock.yaml'), 'utf8')),
     chrome_for_testing: recorded.chrome_version,
     packages,
     sources: recorded.sources,
