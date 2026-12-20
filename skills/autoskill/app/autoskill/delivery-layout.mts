@@ -453,7 +453,7 @@ export function prepareRequirementFolder(
   fourthArg?: string,
   options: PrepareRequirementOptions = {},
 ): (PreparedFolderSuccess & { path: string; requirement: string }) | { error: DeliveryFolderError; requirement: string } | PreparedFolderResult {
-  // Support both deliverables.mjs (projectId, opts) and delivery_layout.py (root, manifest, reqKey, reqName, opts).
+  // Support both (projectId, opts) and (root, manifest, reqKey, reqName, opts) call signatures.
   if (typeof firstArg === 'string' && isRecord(secondArg) && !('requirements' in secondArg && isRecord(secondArg.requirements))) {
     const projectId = firstArg;
     const opts = secondArg as PrepareRequirementOptions;

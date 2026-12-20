@@ -1,9 +1,9 @@
 // Local stand-in for the DSH host: boots the real dashboard and exposes the three host tools exactly as the model sees them.
 // Usage:
-//   node scripts/dsh-harness.mjs serve --workspace <dir> [--control-port 8796] [--idle-ttl-ms N] [--pace-ms N] [--headed]
-//   node scripts/dsh-harness.mjs call <tool> '<json args>' [--control-port 8796]   (or --file <path> for the JSON)
-//   node scripts/dsh-harness.mjs prompt
-//   node scripts/dsh-harness.mjs stop [--control-port 8796]
+//   node scripts/dsh-harness.mts serve --workspace <dir> [--control-port 8796] [--idle-ttl-ms N] [--pace-ms N] [--headed]
+//   node scripts/dsh-harness.mts call <tool> '<json args>' [--control-port 8796]   (or --file <path> for the JSON)
+//   node scripts/dsh-harness.mts prompt
+//   node scripts/dsh-harness.mts stop [--control-port 8796]
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
@@ -465,7 +465,7 @@ async function main(argv: string[]): Promise<void> {
     });
     return undefined;
   }
-  process.stdout.write('用法：node scripts/dsh-harness.mjs serve|call|prompt|stop（详见文件头注释）\n');
+  process.stdout.write('用法：node scripts/dsh-harness.mts serve|call|prompt|stop（详见文件头注释）\n');
   process.exitCode = command ? 2 : 0;
   return undefined;
 }

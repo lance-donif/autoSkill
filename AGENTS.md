@@ -4,9 +4,9 @@
 
 ## 项目环境与常用命令
 
-- **技术栈**：Node.js `>=24`（原生执行 `.mts` 类型擦除）、**TypeScript `7.1.2`**（`strict: true` + `erasableSyntaxOnly: true`）、**pnpm `12.30.1`**、ESLint `10.17.0`、DeepSeek Harness 插件（`dsh-plugin-autoskill`）
+- **技术栈**：Node.js `>=24`（原生执行 `.mts` 类型擦除）、**TypeScript `7.1.2`**（`strict: true` + `erasableSyntaxOnly: true`）、**pnpm `12.30.1`**、oxlint `1.98.0`（接入 `tsrs-lint` 类型感知后端）、DeepSeek Harness 插件（`dsh-plugin-autoskill`）
 - **包管理器**：统一使用 `pnpm`（禁止新增 `package-lock.json`，使用 `pnpm install` / `pnpm run`）
-- **TypeScript 静态检查**：`pnpm run lint:ts`（零依赖严格校验，CI 门禁） / `pnpm run typecheck`（`tsrs --noEmit`） / `pnpm run lint:eslint`（ESLint 10）
+- **TypeScript 静态检查**：`pnpm run lint:ts`（零依赖严格校验，CI 门禁） / `pnpm run typecheck`（`tsrs --noEmit`） / `pnpm run lint:oxlint`（`oxlint --type-aware .`）
 - **规则检查**：`pnpm run check:fast`（仅检查改动文件） / `pnpm run check`（全量检查）
 - **静态检查**：`pnpm run lint:landmines`
 - **单元测试**：`pnpm run test:unit:fast` / `pnpm run test:unit`（单文件调试：`node --test <file>`）

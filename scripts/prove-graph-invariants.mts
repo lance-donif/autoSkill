@@ -13,8 +13,8 @@
  *   3. Layering partial order theorem: core (0) < coverage/testing (1) < recorder/replay (2) < server/plugin (3).
  *
  * Usage:
- *   node scripts/prove-graph-invariants.mjs
- *   node scripts/prove-graph-invariants.mjs --json
+ *   node scripts/prove-graph-invariants.mts
+ *   node scripts/prove-graph-invariants.mts --json
  *
  * Exit code: 0 iff all theorems are PROVED, else 1.
  */

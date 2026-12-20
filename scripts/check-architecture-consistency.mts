@@ -7,7 +7,7 @@
  * server routes, skill docs, and security patterns dynamically from disk.
  *
  * Usage:
- *   node scripts/check-architecture-consistency.mjs [options]
+ *   node scripts/check-architecture-consistency.mts [options]
  *
  * Options:
  *   --json                  Output machine-readable JSON report
@@ -1562,7 +1562,7 @@ async function main(): Promise<void> {
   }
 
   if (opts.help) {
-    console.log(`Usage: node scripts/check-architecture-consistency.mjs [options]
+    console.log(`Usage: node scripts/check-architecture-consistency.mts [options]
   --json                  Output machine-readable JSON report
   --strict                Exit with code 1 on any warning or error
   --max-module-lines=<N>  Line threshold for god-module warnings (default: 2000)

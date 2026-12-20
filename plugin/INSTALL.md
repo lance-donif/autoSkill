@@ -14,7 +14,7 @@ Linux / 统信 UOS ARM64 请使用匹配 CPU 的 Linux 包，先运行 `sh setup
 
 支持 Windows 10 / 11 x64。不需要额外安装 Node 或浏览器，不需要联网。解压路径可以包含中文和空格。
 
-**日常安装请选择完整离线包的解压目录。** GitHub 源码未附带运行时。本地开发时，先在仓库根目录运行 `npm ci --offline=false --ignore-scripts`，再用 DSH 加载仓库根目录。
+**日常安装请选择完整离线包的解压目录。** GitHub 源码未附带运行时。本地开发时，先在仓库根目录运行 `pnpm install --frozen-lockfile --ignore-scripts`，再用 DSH 加载仓库根目录。
 
 ## 三种用法，选一种
 
@@ -78,7 +78,7 @@ autoskill\autoskill.cmd doctor --launch   真实启动一次浏览器
 
 | 现象 | 原因与做法 |
 | --- | --- |
-| DSH 报「所选目录里没有运行时」 | 离线安装时选择包含 `package.json` 的解压目录。用源码开发时先运行 `npm ci --offline=false --ignore-scripts` |
+| DSH 报「所选目录里没有运行时」 | 离线安装时选择包含 `package.json` 的解压目录。用源码开发时先运行 `pnpm install --frozen-lockfile --ignore-scripts` |
 | DSH 报「仪表盘没有在端口 8787 上启动」 | 端口被占用（例如已经手动运行了 `autoskill.cmd dashboard`）。关掉它，或在插件配置里改 `port` |
 | 智能体报「当前命令运行在受限沙箱里」 | 智能体的命令被关在沙箱里，而 autoSkill 后台服务没在运行。在 DSH 里启用插件（或运行 `autoskill.cmd dashboard`）后让智能体重试 |
 | 智能体报「后台服务是旧版本」 | 升级了 autoSkill 但仪表盘进程还是旧的。DSH 里停用再启用插件 |

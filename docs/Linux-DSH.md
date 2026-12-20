@@ -115,7 +115,7 @@ Restart=on-failure
 需要 Node.js 24+、系统 Chromium。下面命令在联网准备阶段执行，日常技能命令直接使用已准备好的运行时。
 
 ```sh
-npm ci --offline=false --ignore-scripts
+pnpm install --frozen-lockfile --ignore-scripts
 npm install --prefix ../autoskill-linux-tools --offline=false @deepseek-ai/dsh@0.2.2-rc.1 pnpm@12.18.0
 ```
 

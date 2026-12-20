@@ -140,7 +140,7 @@ describe('Blind Skills-vs-Code Parity Audit', () => {
     assert.equal(MODEL_TASK_OPERATIONS.includes('plan.append'), false);
   });
 
-  it('plugin/host-tools.mjs declares autoskill_read, autoskill_task, autoskill_browser and SKILL.md payload keys', () => {
+  it('plugin/host-tools.mts declares autoskill_read, autoskill_task, autoskill_browser and SKILL.md payload keys', () => {
     const src = readText('plugin/host-tools.mts');
     for (const tool of ['autoskill_read', 'autoskill_task', 'autoskill_browser']) {
       assert.match(src, new RegExp(`name:\\s*'${tool}'`));

@@ -633,7 +633,7 @@ test('testing/completion-gate.mjs: BLOCKED is not counted as covered for feature
 // 6. plugin/context-budget, host-adapter, host-operations, host-tools
 // ---------------------------------------------------------------------------
 
-test('plugin/context-budget.mjs: boundJson handles Date, Error, Map, Set, URL, RegExp, and circular refs', () => {
+test('plugin/context-budget.mts: boundJson handles Date, Error, Map, Set, URL, RegExp, and circular refs', () => {
   const d = new Date('2026-12-18T12:00:00.000Z');
   const invalidDate = new Date('invalid');
   const err = new Error('something broke');
@@ -657,7 +657,7 @@ test('plugin/context-budget.mjs: boundJson handles Date, Error, Map, Set, URL, R
   assert.equal(out.circ.self, '[Circular]');
 });
 
-test('plugin/host-adapter.mjs: poll() stops cleanly on malformed next_offset', async () => {
+test('plugin/host-adapter.mts: poll() stops cleanly on malformed next_offset', async () => {
   const malformedValues = ['50', NaN, Infinity, 0, -5, null, undefined];
   for (const badNext of malformedValues) {
     let calls = 0;
@@ -680,7 +680,7 @@ test('plugin/host-adapter.mjs: poll() stops cleanly on malformed next_offset', a
   }
 });
 
-test('plugin/host-operations.mjs: workflowReceiptScope, coverage.gaps POST route, knowledge.upsert scope', () => {
+test('plugin/host-operations.mts: workflowReceiptScope, coverage.gaps POST route, knowledge.upsert scope', () => {
   assert.equal(
     HOST_OPS.workflowReceiptScope({ host: 'dsh', host_session_id: 's1' }),
     JSON.stringify(['dsh', 's1']),
@@ -723,7 +723,7 @@ test('plugin/host-operations.mjs: workflowReceiptScope, coverage.gaps POST route
   );
 });
 
-test('plugin/host-tools.mjs: high_value_missing_gaps falls back to qa_depth_audit.high_value_missing_gaps', async () => {
+test('plugin/host-tools.mts: high_value_missing_gaps falls back to qa_depth_audit.high_value_missing_gaps', async () => {
   const mockService = {
     task: async () => ({
       ok: true,

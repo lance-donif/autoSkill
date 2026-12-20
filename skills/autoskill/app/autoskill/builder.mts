@@ -2,7 +2,7 @@ import { hexId } from './files.mts';
 
 import { describe, validate } from './replay/ir.mts';
 
-// Matches core/store.py and the saved case schema.
+// Matches core/store.mts and the saved case schema.
 const SCHEMA_VERSION = '1.1.0';
 const MISSING_STEPS = '【待确认：功能测试步骤尚未提供】；自动化动作和接口请求保留在执行明细。';
 const MISSING_EXPECTED = '【待确认：有来源支持的预期结果】；技术断言不是已编写的功能测试预期。';

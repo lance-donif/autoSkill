@@ -1,6 +1,21 @@
 {
   "extends": ["./.github/landmines/node_modules/@interfere/landmines/configs/recommended.json"],
+  "ignorePatterns": [
+    "**/node_modules/**",
+    ".github/landmines/**",
+    "plugin/vendor/**",
+    "skills/autoskill/app/ui/vendor/**",
+    "preview/**",
+    "skills/autoskill/examples/todomvc-site/**"
+  ],
   "rules": {
+    "no-debugger": "error",
+    "no-eval": "error",
+    "no-implied-eval": "error",
+    "no-var": "error",
+    "prefer-const": "warn",
+    "eqeqeq": ["error", "smart"],
+    "no-unused-vars": ["warn", { "argsIgnorePattern": "^_", "varsIgnorePattern": "^_" }],
     "landmines-testing/no-fixed-sleep": "warn",
     "landmines-testing/no-flake-masking": "warn",
     "landmines-testing/no-test-doubles": "warn",

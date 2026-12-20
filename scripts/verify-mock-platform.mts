@@ -2019,7 +2019,7 @@ function renderHumanScorecard(report: VerificationReport): string {
 function printHelp(): void {
   process.stdout.write(
     [
-      'Usage: node scripts/verify-mock-platform.mjs [options]',
+      'Usage: node scripts/verify-mock-platform.mts [options]',
       '',
       'Options:',
       '  --fast                Default fast 6-stage closed-loop verification (< 30s, 12 archetypes / 720 SQLite rows)',

@@ -14,7 +14,7 @@ skills/autoskill/vendor/
 # machine-private data and anything a user records
 skills/autoskill/workspace/
 skills/autoskill-cases/
-# gridline audit captures (scripts/gridlines_audit.py)
+# gridline audit captures (scripts/gridlines-audit.mts)
 .gridlines/
 # runtime test logs (not tracked)
 日志.md

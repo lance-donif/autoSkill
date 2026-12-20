@@ -65,7 +65,7 @@
     "verify:mock-platform": "node scripts/verify-mock-platform.mts --fast",
     "typecheck": "tsrs --noEmit",
     "lint:ts": "node scripts/check-ts-strict.mts",
-    "lint:eslint": "eslint ."
+    "lint:oxlint": "oxlint --type-aware ."
   },
   "dependencies": {
     "@dagrejs/graphlib": "4.1.0",
@@ -84,7 +84,7 @@
   "devDependencies": {
     "@anomaly/tear": "0.3.1",
     "@types/node": "^26.6.12",
-    "eslint": "^10.17.0",
+    "oxlint": "^1.98.0",
     "tsrs": "7.1.0"
   },
   "packageManager": "pnpm@12.30.1"

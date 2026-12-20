@@ -550,7 +550,7 @@ export async function main(
     return 2;
   }
   if (opts.help) {
-    write('用法: node scripts/code-review.mjs [--root DIR] [--format json|text] {files|view|search|check}');
+    write('用法: node scripts/code-review.mts [--root DIR] [--format json|text] {files|view|search|check}');
     return 0;
   }
   let result: RenderPayload;
