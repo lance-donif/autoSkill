@@ -212,7 +212,11 @@ async function startRangeServer() {
   };
 }
 
-describe('Relay Leg 39: local real-Chromium host-tools E2E range gate', { skip: SKIP_REASON }, () => {
+describe('Relay Leg 39: local real-Chromium host-tools E2E range gate', () => {
+  if (SKIP_REASON) {
+    it.skip(SKIP_REASON, () => {});
+    return;
+  }
   let workspace = '';
   let site: Awaited<ReturnType<typeof startRangeServer>> | null = null;
   let harness: Awaited<ReturnType<typeof startHarness>> | null = null;
