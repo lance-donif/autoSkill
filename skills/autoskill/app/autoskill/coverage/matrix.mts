@@ -82,6 +82,10 @@ export interface ExtendedMatrixMetrics extends MatrixMetrics {
 
 export interface MatrixRow {
   source: string;
+  route?: string;
+  page_url?: string;
+  page?: string;
+  module?: string;
   feature_id: string;
   feature_name: string;
   scenario_id: string;
@@ -226,9 +230,28 @@ function deriveRowStatus(scenario: ScenarioObligation, caseEv: CollectedCaseReco
   return 'not_run';
 }
 
+function scenarioLocationMeta(sc: ScenarioObligation): {
+  route?: string;
+  page_url?: string;
+  page?: string;
+  module?: string;
+} {
+  const page = String(sc.page ?? '').trim();
+  const route = String(sc.route ?? page).trim();
+  const pageUrl = String(sc.page_url ?? page).trim();
+  const mod = String(sc.module ?? '').trim();
+  return {
+    ...(route ? { route } : {}),
+    ...(pageUrl ? { page_url: pageUrl } : {}),
+    ...(page ? { page } : {}),
+    ...(mod ? { module: mod } : {}),
+  };
+}
+
 function createUnlinkedScenarioRow(sc: ScenarioObligation): MatrixRow {
   return {
     source: sc.source,
+    ...scenarioLocationMeta(sc),
     feature_id: sc.feature_id,
     feature_name: sc.feature_name,
     scenario_id: sc.scenario_id,
@@ -257,6 +280,7 @@ function createLinkedScenarioRow(sc: ScenarioObligation, caseEv: CollectedCaseRe
   else if (caseEv.failed && caseEv.assertion_verified) assertionStatus = 'failed';
   return {
     source: sc.source,
+    ...scenarioLocationMeta(sc),
     feature_id: sc.feature_id,
     feature_name: sc.feature_name,
     scenario_id: sc.scenario_id,
@@ -317,26 +341,26 @@ function casesForBoundary(
   const direct = evidence.byBoundaryId.get(boundary.id) || [];
   if (direct.length > 0) return direct;
   if (boundary.scenario_id) {
-    const bySc = evidence.byScenarioId.get(boundary.scenario_id) || [];
-    if (bySc.length > 0) return bySc;
+    return evidence.byScenarioId.get(boundary.scenario_id) || [];
   }
-  if (boundary.feature_id) {
-    const slotKey = `${boundary.feature_id}:边界`;
+  const slotKey = boundary.feature_id ? `${boundary.feature_id}:边界` : '';
+  if (slotKey && boundary.id === slotKey) {
     const bySlot = [
       ...(evidence.byBoundaryId.get(slotKey) || []),
       ...(evidence.byScenarioId.get(slotKey) || []),
     ];
     if (bySlot.length > 0) return bySlot;
+    const boundaryScenarios = scenarios.filter(
+      (sc) => sameFeatureId(sc.feature_id, boundary.feature_id)
+        && (sc.scenario_type === '边界' || ['BVA', 'BOUNDARY'].includes(String(sc.method || '').toUpperCase())),
+    );
+    const collected: CollectedCaseRecord[] = [];
+    for (const sc of boundaryScenarios) {
+      collected.push(...(evidence.byScenarioId.get(sc.scenario_id) || []));
+    }
+    return collected;
   }
-  const boundaryScenarios = scenarios.filter(
-    (sc) => sameFeatureId(sc.feature_id, boundary.feature_id)
-      && (sc.scenario_type === '边界' || ['BVA', 'BOUNDARY'].includes(String(sc.method || '').toUpperCase())),
-  );
-  const collected: CollectedCaseRecord[] = [];
-  for (const sc of boundaryScenarios) {
-    collected.push(...(evidence.byScenarioId.get(sc.scenario_id) || []));
-  }
-  return collected;
+  return [];
 }
 
 function casesForEquivalence(
@@ -347,10 +371,11 @@ function casesForEquivalence(
   const direct = evidence.byEquivalenceId.get(eq.id) || [];
   if (direct.length > 0) return direct;
   if (eq.scenario_id) {
-    const bySc = evidence.byScenarioId.get(eq.scenario_id) || [];
-    if (bySc.length > 0) return bySc;
+    return evidence.byScenarioId.get(eq.scenario_id) || [];
   }
-  const wantedType = eq.partition_type === 'invalid' ? '无效' : (eq.partition_type === 'option' ? '选项' : '正常');
+  const isGenericPartition = eq.id === `${eq.feature_id}:EQ:valid` || eq.id === `${eq.feature_id}:EQ:invalid`;
+  if (!isGenericPartition) return [];
+  const wantedType = eq.partition_type === 'invalid' ? '无效' : '正常';
   const matchingScenarios = scenarios.filter(
     (sc) => sameFeatureId(sc.feature_id, eq.feature_id) && sc.scenario_type === wantedType,
   );
@@ -396,7 +421,7 @@ function hasNegativeVerificationEvidence(caseList: CollectedCaseRecord[]): boole
   return caseList.some((c) => {
     if (!c.executed || !c.assertion_verified || c.stale_evidence) return false;
     const expected = String(c.expected || '').trim();
-    if (!expected) return true;
+    if (!expected) return false;
     if (NEGATIVE_OUTCOME_CUE_RE.test(expected)) return true;
     if (POSITIVE_ONLY_EXPECTED_RE.test(expected)) return false;
     return false;

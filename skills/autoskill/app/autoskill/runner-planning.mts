@@ -33,6 +33,7 @@ export const DETAIL_KEYS: readonly string[] = [
   'business_status', 'business_verified', 'performance_status', 'performance_assertions',
   'execution_status', 'execution_blocker', 'last_attempt_status', 'load_user', 'load_iteration',
   'postcondition_source', 'postcondition_results', 'setup_cases', 'healing_actions', 'environment', 'account',
+  'quarantined', 'quarantine_reason',
 ];
 
 const COMMON_LOGIN_PATH_RE = /(?:^|\/)(?:login|signin|sign-in|account\/login|auth\/login)(?:\.html?|\.php|\.aspx?)?$/i;

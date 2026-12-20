@@ -37,6 +37,9 @@ export interface ReportReceipt {
   status?: string;
   kind?: string;
   task_id?: string;
+  canonical_task_id?: string;
+  task_session_id?: string;
+  project_id?: string;
   initial_excel?: string;
   delivery_excel?: string;
   excel?: string;
@@ -137,7 +140,16 @@ export async function reportFiles(
   { delivery = 'final', task_id: taskId }: ReportFilesOptions = {},
 ): Promise<ReportFilesResult> {
   if (delivery !== 'initial' && delivery !== 'final') throw problem('validation_error', '报告交付阶段需要是 initial 或 final');
-  if (taskId !== undefined && receipt.task_id !== taskId) throw problem('validation_error', '报告与指定任务编号不匹配');
+  const allowedTaskIds = [
+    receipt.task_id,
+    receipt.canonical_task_id,
+    receipt.task_session_id,
+    receipt.project_id,
+    receipt.project_id ? `project-${receipt.project_id}` : undefined,
+  ].filter((id): id is string => typeof id === 'string' && id.length > 0);
+  if (taskId !== undefined && !allowedTaskIds.includes(taskId)) {
+    throw problem('validation_error', '报告与指定任务编号不匹配');
+  }
   if (receipt.status !== 'ready') return { status: 'unavailable', presented: false };
   const initial = delivery === 'initial';
   if (initial && (receipt.kind !== 'design' || !receipt.task_id || !receipt.initial_excel || receipt.initial_excel === receipt.delivery_excel)) {

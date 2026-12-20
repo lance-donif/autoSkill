@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import * as browserConfig from '../browser-config.mts';
 import * as browserDraft from '../browser-draft.mts';
 import * as caseSubmission from '../case-submission.mts';
-import { AT_REF_RE, BARE_REF_RE, isNestedRef } from '../core/target-semantics.mts';
+import { AT_REF_RE, BARE_REF_RE, isNestedRef, splitChainedShadowTarget } from '../core/target-semantics.mts';
 import { asRecord, errMessage, type JsonRecord, type LocatorLike } from './app-common.mts';
 import * as inventoryMod from '../inventory/index.mts';
 import * as knowledgeSync from '../knowledge-sync.mts';
@@ -12,6 +12,8 @@ import * as projects from '../projects.mts';
 import * as agent from '../recorder/agent.mts';
 import { recordTurn, turnCommand } from '../recorder/turn.mts';
 import { AttachedPage } from '../recorder/context.mts';
+import { compactDiscoverPayload } from '../recorder/dom-discover.mts';
+export { compactDiscoverPayload };
 import * as screenshots from '../recorder/screenshots.mts';
 import { createRecordingBuiltins, DOM_JS, evaluateAssertion, plainSecretRef, RecordError, resolveTarget, secretValue, sessionName as sessionNameFallback } from '../recorder/session.mts';
 import * as ir from '../replay/ir.mts';
@@ -81,154 +83,6 @@ function errText(err: unknown): string {
 
 const isRecord = asRecord;
 
-const DISCOVER_COMPACT_STR_MAX = 160;
-const DISCOVER_COMPACT_OPTION_MAX = 8;
-const DISCOVER_COMPACT_ITEM_KEYS = [
-  'ref',
-  'tag',
-  'type',
-  'input_type',
-  'name',
-  'id',
-  'label',
-  'role',
-  'selector',
-  'locator',
-  'click_target',
-  'required',
-  'min',
-  'max',
-  'step',
-  'pattern',
-  'accept',
-  'minlength',
-  'maxlength',
-  'disabled',
-  'readonly',
-  'multiple',
-  'checked',
-  'draggable',
-  'frame_path',
-  'frame_selector',
-  'shadow_path',
-  'in_shadow',
-  'in_frame',
-  'in_iframe',
-  'in_global_nav',
-  'src',
-  'title',
-  'nested',
-  'page_url',
-  'url',
-  'source',
-  'container',
-  'container_selector',
-  'controls_count',
-  'control_count',
-] as const;
-
-const DISCOVER_COMPACT_ARRAY_CAPS: Readonly<Record<string, number>> = {
-  visible_controls: 60,
-  hover_revealed: 20,
-  hover_candidates: 15,
-  file_inputs: 20,
-  tabs_and_menus: 25,
-  dialogs: 10,
-  iframes: 15,
-  required_playbooks: 15,
-};
-
-function truncateDiscoverText(value: unknown, maxLen: number = DISCOVER_COMPACT_STR_MAX): unknown {
-  if (typeof value !== 'string') return value;
-  const trimmed = value.trim();
-  return trimmed.length > maxLen ? `${trimmed.slice(0, maxLen - 1)}…` : trimmed;
-}
-
-function compactDiscoverItem(item: unknown): unknown {
-  if (!isRecord(item)) return truncateDiscoverText(item);
-  const out: JsonRecord = {};
-  for (const key of DISCOVER_COMPACT_ITEM_KEYS) {
-    const val = item[key];
-    if (val !== undefined && val !== null && val !== '') {
-      out[key] = truncateDiscoverText(val);
-    }
-  }
-  if (Array.isArray(item.options)) {
-    out.options_count = item.options.length;
-    if (item.options.length > 0) {
-      out.options = item.options.slice(0, DISCOVER_COMPACT_OPTION_MAX).map((opt) => {
-        if (typeof opt === 'string') return truncateDiscoverText(opt, 60);
-        if (isRecord(opt)) {
-          const text = opt.label ?? opt.value ?? opt.text;
-          return typeof text === 'string' ? truncateDiscoverText(text, 60) : text;
-        }
-        return opt;
-      });
-    }
-  }
-  return out;
-}
-
-export function compactDiscoverPayload(raw: JsonRecord): JsonRecord {
-  const out: JsonRecord = { compact: true };
-  if (raw.url !== undefined) out.url = raw.url;
-  if (raw.summary !== undefined) out.summary = raw.summary;
-  const rawVisible = Array.isArray(raw.visible_controls) ? raw.visible_controls : null;
-  const rawIframes = Array.isArray(raw.iframes) ? raw.iframes : null;
-  const rawSummary = isRecord(raw.summary) ? raw.summary : null;
-  const readCount = (val: unknown): number | null => (
-    typeof val === 'number' && Number.isFinite(val) && val >= 0 ? Math.floor(val) : null
-  );
-  const visibleCount = readCount(raw.visible_count)
-    ?? readCount(rawSummary?.visible_count)
-    ?? (rawVisible ? rawVisible.length : null);
-  const iframeCount = readCount(raw.iframe_count)
-    ?? readCount(raw.frame_count)
-    ?? readCount(rawSummary?.iframe_count)
-    ?? (rawIframes ? rawIframes.length : null);
-  const derivedInFrameCount = rawVisible
-    ? rawVisible.filter((item) => {
-        if (!isRecord(item)) return false;
-        return item.in_frame === true
-          || item.in_iframe === true
-          || (Array.isArray(item.frame_path) && item.frame_path.length > 0);
-      }).length
-    : null;
-  const inFrameCount = readCount(raw.in_frame_count) ?? derivedInFrameCount;
-  if (visibleCount !== null) out.visible_count = visibleCount;
-  if (iframeCount !== null) out.iframe_count = iframeCount;
-  if (inFrameCount !== null) out.in_frame_count = inFrameCount;
-  const frameCount = readCount(raw.frame_count);
-  if (frameCount !== null) out.frame_count = frameCount;
-  const shadowRoots = readCount(raw.shadow_roots) ?? readCount(rawSummary?.shadow_roots);
-  if (shadowRoots !== null) out.shadow_roots = shadowRoots;
-  const globalNavCount = readCount(raw.global_nav_count) ?? readCount(rawSummary?.global_nav_count);
-  if (globalNavCount !== null) out.global_nav_count = globalNavCount;
-  for (const [key, cap] of Object.entries(DISCOVER_COMPACT_ARRAY_CAPS)) {
-    const arr = raw[key];
-    if (!Array.isArray(arr)) continue;
-    if (key === 'required_playbooks') {
-      out[key] = arr.slice(0, cap).map((entry) => {
-        if (!isRecord(entry)) return truncateDiscoverText(entry);
-        const pb: JsonRecord = {};
-        for (const [pk, pv] of Object.entries(entry)) {
-          if (pv !== undefined && pv !== null && pv !== '') {
-            pb[pk] = typeof pv === 'string' ? truncateDiscoverText(pv) : pv;
-          }
-        }
-        return pb;
-      });
-    } else {
-      out[key] = arr.slice(0, cap).map(compactDiscoverItem);
-    }
-    if (arr.length > cap) {
-      out[`${key}_truncated`] = true;
-      out[`${key}_total`] = arr.length;
-    }
-  }
-  return out;
-}
-
 export function rawScreenshotArgs(args: string[]): string[] {
   if (args[0] !== 'screenshot') return args;
   if (args.length > 2 && args.slice(1, 3).every((item: string) => /^-?\d+(?:\.\d+)?$/.test(item))) {
@@ -274,12 +128,6 @@ export function parseBrowserRawRequest(body: unknown, request: ActionHttpRequest
     throw new RecordError(`不允许通过 raw 接口执行 ${args[0]} 或受限参数`, { code: 'validation_error' });
   }
   if (!RAW_ALLOWED_COMMANDS.has(args[0] ?? '')) {
-    if (args[0] === 'frame') {
-      throw new RecordError(
-        '不支持独立的 frame 切换命令：autoSkill 通过 ["snapshot"] 跨 iframe 生成 @编号，或直接传目标选择器由框架按 frame 路径定位，无需手动切换 frame',
-        { code: 'validation_error' },
-      );
-    }
     throw new RecordError(`不支持的浏览器命令：${args[0]}`, { code: 'validation_error' });
   }
   if (isInlineAssertCommand(args)) {
@@ -612,15 +460,29 @@ export async function executeRawInlineAssertion(browserSession: string, args: st
 
   let step;
   let outcome;
+  const chainedAssert = typeof tgt === 'string' ? splitChainedShadowTarget(tgt) : null;
+  const assertBaseCtx = {
+    project_id: draftMeta.projectId || draft.project_id || 'default',
+    refs: draft.refs,
+    context: draft.context,
+    builtins: browserDraft.ensureBuiltins(browserSession, createRecordingBuiltins),
+    deep: true,
+  };
+  const assertCtx = chainedAssert
+    ? {
+        ...assertBaseCtx,
+        context: [
+          ...(Array.isArray(draft.context) ? draft.context : []),
+          ...chainedAssert.hostSelectors.map((css) => ({ kind: 'shadow', locators: [{ by: 'css', value: css }] })),
+        ],
+      }
+    : assertBaseCtx;
+  const assertTarget = chainedAssert ? chainedAssert.leafToken : tgt;
   try {
     ({ step, outcome } = await evaluateAssertion(
-      {
-        project_id: draftMeta.projectId || draft.project_id || 'default', refs: draft.refs, context: draft.context,
-        builtins: browserDraft.ensureBuiltins(browserSession, createRecordingBuiltins),
-        deep: true,
-      } as unknown as Parameters<typeof evaluateAssertion>[0],
+      assertCtx as unknown as Parameters<typeof evaluateAssertion>[0],
       kind,
-      tgt,
+      assertTarget,
       expected,
       attribute,
       {
@@ -712,7 +574,7 @@ export async function executeRawInlineAssertion(browserSession: string, args: st
   let errMsg = `断言未通过（${ir.describe(step)}）：实际为 ${JSON.stringify(outcome.actual)}，期望 ${JSON.stringify(outcome.expected)}`;
   let draftSteps = draft.steps.length;
   // The model found a defect: keep the expectation so the case can be submitted as a failing one and reach the bug list.
-  if (recordFailure && draft.steps.some((item) => isRecord(item) && typeof item.action === 'string')) {
+  if (recordFailure && (draft.steps.length > 0 || Boolean(draft.design_id))) {
     const updated = browserDraft.appendStep(browserSession, {
       ...step,
       oracle: { source: 'explicit' },
@@ -801,7 +663,20 @@ export async function prepareInteractiveAction(browserSession: string, args: str
     } else {
       execArgs[1] = toAgentSelector(args[1] ?? '');
     }
-    found = await resolveTarget(recCtx, args[1] ?? '', true, { browserSession, useAsync: true, preferTop: true }) as unknown as PreparedAction['found'];
+    const chainedTarget = splitChainedShadowTarget(args[1] ?? '');
+    const baseCtx = Array.isArray(recCtx.context) ? (recCtx.context as NonNullable<PreparedAction['found']>['context']) : [];
+    const targetCtx = chainedTarget
+      ? [
+          ...(baseCtx ?? []),
+          ...chainedTarget.hostSelectors.map((css) => ({ kind: 'shadow', locators: [{ by: 'css', value: css }] })),
+        ]
+      : (baseCtx ?? []);
+    const targetRecCtx = chainedTarget ? ({ ...recCtx, context: targetCtx } as unknown as typeof recCtx) : recCtx;
+    const resolveToken = chainedTarget ? chainedTarget.leafToken : (args[1] ?? '');
+    found = await resolveTarget(targetRecCtx, resolveToken, true, { browserSession, useAsync: true, preferTop: true }) as unknown as PreparedAction['found'];
+    if (chainedTarget && found) {
+      found = { ...found, context: [...targetCtx, ...(found.context ?? [])] };
+    }
     // A ref read out of a nested iframe is ours, not Playwright's: it cannot be handed over as it is.
     const nestedRef = isNestedRef(draft.refs, args[1]);
     if (nestedRef || !String(args[1]).startsWith('@')) {
@@ -816,12 +691,16 @@ export async function prepareInteractiveAction(browserSession: string, args: str
             : '这个元素在 iframe 里：先 ["snapshot"]，再用快照里它的 @编号 操作',
       );
       // Native selectors only search the top document; inside an iframe a pointer action goes to the element's coordinates.
-      if (depth === 1 && !nestedRef) {
+      if (depth === 1 && !nestedRef && hasFrame && !hasShadow) {
         if (!(found?.mark && ['click', 'hover'].includes(op))) throw refused();
         framePoint = found.mark;
       } else if (depth > 0) {
-        // Two iframes down nothing native reaches: the action goes through the attached page along the recorded frame path.
-        if (!found?.locators?.length || !found.context?.every((segment) => segment?.kind === 'frame')) throw refused();
+        // Nested frames and open shadow chains go through the attached page along the recorded context path.
+        const canScopedAct = Boolean(
+          found?.locators?.length
+          && found.context?.every((segment) => segment?.kind === 'frame' || segment?.kind === 'shadow'),
+        );
+        if (!canScopedAct) throw refused();
         frameAct = true;
       } else {
         execArgs[1] = hitCss(found) || locatorCss(found?.locators) || execArgs[1] || '';
@@ -852,8 +731,21 @@ export async function prepareInteractiveAction(browserSession: string, args: str
     }
   } else if (op === 'drag') {
     browserDraft.assertFormalBrowserWriteAllowed(args, { ...draftMeta, draft, session: browserSession });
-    found = await resolveTarget(recCtx, args[1] ?? '', true, { browserSession, useAsync: true, preferTop: true }) as unknown as PreparedAction['found'];
-    foundDest = await resolveTarget(recCtx, args[2] ?? '', true, { browserSession, useAsync: true, preferTop: true }) as unknown as PreparedAction['foundDest'];
+    const resolveDragEndpoint = async (rawTok: string): Promise<PreparedAction['found']> => {
+      const chained = splitChainedShadowTarget(rawTok);
+      const baseCtx = Array.isArray(recCtx.context) ? (recCtx.context as NonNullable<PreparedAction['found']>['context']) : [];
+      const epCtx = chained
+        ? [
+            ...(baseCtx ?? []),
+            ...chained.hostSelectors.map((css) => ({ kind: 'shadow', locators: [{ by: 'css', value: css }] })),
+          ]
+        : (baseCtx ?? []);
+      const epRec = chained ? ({ ...recCtx, context: epCtx } as unknown as typeof recCtx) : recCtx;
+      const res = await resolveTarget(epRec, chained ? chained.leafToken : rawTok, true, { browserSession, useAsync: true, preferTop: true }) as unknown as PreparedAction['found'];
+      return chained && res ? { ...res, context: [...epCtx, ...(res.context ?? [])] } : res;
+    };
+    found = await resolveDragEndpoint(args[1] ?? '');
+    foundDest = await resolveDragEndpoint(args[2] ?? '');
     browserDraft.dragStep(draft, args, {
       locators: (found?.locators ?? null) as unknown as null,
       destinationLocators: (foundDest?.locators ?? null) as unknown as null,
@@ -1409,13 +1301,11 @@ export async function executeBrowserRaw(body: unknown, request: ActionHttpReques
         draftMeta.taskSessionId
         || resolveBoundTaskSession(hostSessionId, '', browserSession, projectId || '')
         || hostSessionId;
-      openBinding = asRecord(browserDraft.planOpenMetadata(browserSession, args[3] ?? '', {
+      const planMeta = browserDraft.planOpenMetadata(browserSession, args[3] ?? '', {
         ...draftMeta,
         taskSessionId: resolvedTaskSession,
-      } as unknown as Parameters<typeof browserDraft.planOpenMetadata>[2])) ? browserDraft.planOpenMetadata(browserSession, args[3] ?? '', {
-        ...draftMeta,
-        taskSessionId: resolvedTaskSession,
-      } as unknown as Parameters<typeof browserDraft.planOpenMetadata>[2]) as unknown as JsonRecord : null;
+      } as unknown as Parameters<typeof browserDraft.planOpenMetadata>[2]);
+      openBinding = asRecord(planMeta) ? (planMeta as unknown as JsonRecord) : null;
       args = args.slice(0, 2);
     }
     if (agentId && args[0] !== 'close' && typeof browserDraft.recordDraftMetadata === 'function') {

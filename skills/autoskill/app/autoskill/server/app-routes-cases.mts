@@ -1,19 +1,26 @@
+import { join } from 'node:path';
 import * as browserDraft from '../browser-draft.mts';
 import * as candidatePublication from '../candidate-publication.mts';
 import * as caseSubmission from '../case-submission.mts';
+import { readPlanProgressSafe } from '../case-submission-design-gate.mts';
 import * as caseDocument from '../case-document.mts';
 import { evaluatePlaybookCoverage } from '../control-playbooks.mts';
 import * as coverageMod from '../coverage.mts';
+import { atomicWrite } from '../files.mts';
 import * as hostBindings from '../host-bindings.mts';
+import { withProjectLock } from '../locking.mts';
 import * as planMod from '../plan.mts';
 import * as dataStore from '../data-store.mts';
 import * as executionInputs from '../execution-inputs.mts';
 import * as inventoryMod from '../inventory/index.mts';
 import * as knowledgeSync from '../knowledge-sync.mts';
 import * as observedTestIds from '../observed-testids.mts';
+import { readRequirementRecords } from '../project-files.mts';
 import * as projects from '../projects.mts';
 import * as agent from '../recorder/agent.mts';
 import { sessionName as sessionNameFallback } from '../recorder/session.mts';
+import { reconcileSources } from '../sources/reconcile.mts';
+import { parseRequirements } from '../sources/requirements.mts';
 import * as taskContext from '../task-context.mts';
 import * as taskReports from '../task-reports.mts';
 import * as testScope from '../test-scope.mts';
@@ -87,10 +94,39 @@ interface PathStageLike {
 }
 
 interface SubmitVerdictResult {
-  kind: 'pass' | 'bug' | 'prereq' | 'pending' | 'broken';
+  kind: 'pass' | 'bug' | 'deviation' | 'prereq' | 'pending' | 'broken';
   reason?: string;
   category?: string;
   actual?: unknown;
+}
+
+const SCRIPT_LOCATOR_ERROR_RE = /\bSyntaxError\b|is not a valid selector|invalid selector|querySelector(?:All)?.*failed|shadow.*(?:SyntaxError|selector)/i;
+
+function isScriptLocatorError(value: unknown): boolean {
+  return typeof value === 'string' && SCRIPT_LOCATOR_ERROR_RE.test(value);
+}
+
+function hasDeclaredBug(body: JsonRecord, payload: unknown): boolean {
+  const checkRec = (rec: JsonRecord | null): boolean => Boolean(rec && typeof rec.bug === 'string' && rec.bug.trim());
+  if (checkRec(body)) return true;
+  if (Array.isArray(payload)) return payload.some((item) => checkRec(asRecord(item) ? item : null));
+  return checkRec(asRecord(payload) ? payload : null);
+}
+
+function hasDeclaredDeviation(body: JsonRecord, payload: unknown): boolean {
+  const checkRec = (rec: JsonRecord | null): boolean => {
+    if (!rec) return false;
+    const raw = rec.deviation ?? rec.requirement_deviation;
+    if (raw === true) return true;
+    if (typeof raw === 'string' && raw.trim()) return true;
+    if (asRecord(raw) && raw.flagged !== false) return true;
+    const ext = asRecord(rec.extensions) ? (rec.extensions as JsonRecord) : null;
+    const extDev = ext && asRecord(ext.requirement_deviation) ? (ext.requirement_deviation as JsonRecord) : null;
+    return Boolean(extDev && extDev.flagged === true);
+  };
+  if (checkRec(body)) return true;
+  if (Array.isArray(payload)) return payload.some((item) => checkRec(asRecord(item) ? item : null));
+  return checkRec(asRecord(payload) ? payload : null);
 }
 
 interface CaseHttpRequest extends HttpRequestLike {
@@ -168,32 +204,50 @@ export function directPreconditions(
   return parts.join('；') || '打开被测页面即可，无其他前置条件';
 }
 
-export function submitVerdict(receipt: JsonRecord | null | undefined, caseId: string, declaredBug: unknown): SubmitVerdictResult {
+export function submitVerdict(
+  receipt: JsonRecord | null | undefined,
+  caseId: string,
+  declaredBug: unknown,
+  declaredDeviation: unknown = null,
+): SubmitVerdictResult {
   const publishedIds = Array.isArray(receipt?.published_ids) ? receipt.published_ids : [];
-  if (publishedIds.includes(caseId)) return { kind: 'pass' };
+  if (publishedIds.includes(caseId)) {
+    return declaredDeviation
+      ? { kind: 'deviation', reason: 'requirement_deviation', category: 'requirement_deviation' }
+      : { kind: 'pass' };
+  }
   const unpublished = asRecord(receipt?.unpublished) ? receipt.unpublished : {};
   const held = String(unpublished[caseId] ?? '').trim();
   const runIds = Array.isArray(receipt?.run_ids) ? receipt.run_ids.map(String) : [];
   if (receipt?.timed_out || !runIds.length) return { kind: 'pending', reason: held || '回放还没跑完' };
   const rowRaw: unknown = caseSubmission.replayRow(runIds, caseId);
   const row = asRecord(rowRaw) ? rowRaw : null;
-  if (!row || row.status === 'Pass') return { kind: declaredBug ? 'bug' : 'pending', reason: held };
+  if (!row || row.status === 'Pass') {
+    if (declaredDeviation) return { kind: 'deviation', reason: held };
+    return { kind: declaredBug ? 'bug' : 'pending', reason: held };
+  }
   const reason = String(row.reason || held || row.status).trim();
   if (row.category === 'prerequisite_failed') return { kind: 'prereq', reason };
   if (row.status !== 'Fail') return { kind: 'pending', reason };
-  return declaredBug ? { kind: 'bug', reason } : { kind: 'broken', reason, category: String(row.category || ''), actual: row.actual ?? '' };
+  if (declaredDeviation) return { kind: 'deviation', reason, actual: row.actual ?? '' };
+  if (declaredBug) return { kind: 'bug', reason };
+  const category = isScriptLocatorError(reason) || isScriptLocatorError(row.category)
+    ? 'script_locator'
+    : String(row.category || '');
+  return { kind: 'broken', reason, category, actual: row.actual ?? '' };
 }
 
 /** What the model is told about a verdict, and what it should do next. */
 export function verdictNote(verdict: SubmitVerdictResult, { redo = false }: { redo?: boolean } = {}): JsonRecord {
   const why = verdict.reason ? `（${String(verdict.reason).slice(0, 300)}）` : '';
   if (verdict.kind === 'pass') return { result: 'passed', message: '已回放通过并入用例库' };
+  if (verdict.kind === 'deviation') return { result: 'deviation', message: `已作为需求偏差记录（保留期望与实际观测证据），会写进 需求偏差 表与 Bug 清单${why}；继续测下一条` };
   if (verdict.kind === 'bug') return { result: 'bug', message: `已作为产品缺陷记录，会写进 Bug 清单${why}；继续测下一条` };
   if (verdict.kind === 'prereq') return { result: 'blocked', message: `已保存；回放被它前面的用例挡住${why}，出报告时再验证；继续测下一条` };
   if (verdict.kind === 'pending') return { result: 'pending', message: `已保存；回放还没有结果${why}，出报告时再验证；继续测下一条` };
   if (!redo) return { result: 'needs_fix', message: `回放仍未通过${why}，已记为待修复并写进报告；继续测下一条` };
   return verdict.category === 'assertion_failed'
-    ? { result: 'redo', message: `这条还没保存：重新回放时断言没通过${why}。本条操作还在：看页面实际显示，重新 ["assert",...]（会替换没通过的那条，保持原需求预期）后再 case.submit；页面确实有缺陷就在 payload 加 "bug":"实际现象"` }
+    ? { result: 'redo', message: `这条还没保存：重新回放时断言没通过${why}。本条操作还在：看页面实际显示，重新 ["assert",...]（会替换没通过的那条，保持原需求预期）后再 case.submit；页面确实有缺陷就在 payload 加 "bug":"实际现象"，若与需求不符可加 "deviation":true,"req_id":"...","req_expected":"...","observed_actual":"..."` }
     : { result: 'redo', message: `这条还没保存：重新回放没走通${why}。本条操作还在：先 ["restart"] 回到本条起点，换一种点法重做（优先用快照里的 @编号），再 case.submit` };
 }
 
@@ -306,6 +360,9 @@ export function registerDeletionRoutes(app: RouteApp): void {
       if (body.as_login !== undefined && item.as_login === undefined) inherited.as_login = Boolean(body.as_login);
       if (body.no_login !== undefined && item.no_login === undefined) inherited.no_login = Boolean(body.no_login);
       if (typeof body.bug === 'string' && body.bug.trim() && item.bug === undefined) inherited.bug = body.bug.trim();
+      for (const devKey of ['deviation', 'requirement_deviation', 'deviation_type', 'req_id', 'req_expected', 'observed_actual', 'evidence_ref'] as const) {
+        if (body[devKey] !== undefined && item[devKey] === undefined) inherited[devKey] = body[devKey];
+      }
       if (body.module !== undefined && item.module === undefined) inherited.module = body.module;
       if (body.category !== undefined && item.category === undefined) inherited.category = body.category;
       for (const linkKey of ['feature_id', 'scenario_id', 'covers', 'boundary_ids', 'equivalence_ids', 'requirement_ids']) {
@@ -499,12 +556,18 @@ export function registerDeletionRoutes(app: RouteApp): void {
       }),
     );
     const isDshHost = getHeader(request, 'x-autoskill-host') === 'dsh';
-    if (recordedFailure && isDshHost && !body.plan && !String(body.bug ?? '').trim()) {
-      throw new Error('本条最后一个断言没通过，不能当作通过的用例保存。页面行为其实正常：按原需求校正定位后重新 ["assert",...] 后再提交；确认是产品缺陷：在 payload 里加 "bug":"实际现象" 后重新提交');
+    const declaredBugPresent = hasDeclaredBug(body, payload);
+    const declaredDeviation = hasDeclaredDeviation(body, payload);
+    if (recordedFailure && isDshHost && !declaredBugPresent && !declaredDeviation) {
+      throw new Error('本条有断言未通过，不能当作通过的用例保存。页面行为其实正常：按原需求校正定位后重新 ["assert",...] 后再提交；确认是产品缺陷：在 payload 里加 "bug":"实际现象" 后重新提交；若是需求偏差：加 "deviation":true,"req_id":"...","req_expected":"...","observed_actual":"..."');
     }
-    if (isDshHost && String(body.bug ?? '').trim() && asRecord(payload) && !Array.isArray(payload)) {
-      payload = { ...payload, recorded_defect: String(body.bug).trim().slice(0, 500) };
+    const declaredBugText = String(
+      body.bug ?? (asRecord(payload) && !Array.isArray(payload) ? payload.bug : '') ?? '',
+    ).trim();
+    if (isDshHost && declaredBugText && asRecord(payload) && !Array.isArray(payload)) {
+      payload = { ...payload, recorded_defect: declaredBugText.slice(0, 500) };
     }
+    // Leave deviation normalization to applyMetadata() so real current, fallbackExpected, and fallbackReqId are preserved.
 
     let joinsDataChain = false;
     const isAuthRouteKey = (rk: unknown): boolean => /(?:^|[/#])(?:login|signin|sign-in|auth)(?:$|[/?#])/i.test(String(rk || ''));
@@ -701,7 +764,7 @@ export function registerDeletionRoutes(app: RouteApp): void {
       }
     }
 
-    const declaredBug = String(body.bug ?? '').trim();
+    const declaredBug = declaredBugText;
     const loginPublished = (): boolean => {
       const auth = projects.auth(projectId);
       return Boolean(auth?.ui_case && projects.findCase(projectId, auth.ui_case));
@@ -746,6 +809,14 @@ export function registerDeletionRoutes(app: RouteApp): void {
     }
     const publishedIds = Array.isArray(receipt.published_ids) ? receipt.published_ids : [];
     const publishedCount = publishedIds.length;
+    if (publishedCount > 0 && asRecord(receipt.plan_progress) && (receipt.plan_progress as JsonRecord).gate === 'UNPUBLISHED_PASSES') {
+      const runIdsList = Array.isArray(receipt.run_ids) ? receipt.run_ids.map(String) : [];
+      const refreshedProgress = await readPlanProgressSafe(projectId, {
+        sync: true,
+        runId: runIdsList.at(-1) ?? null,
+      });
+      if (refreshedProgress) receipt.plan_progress = refreshedProgress;
+    }
     const deferred = Boolean(receipt.deferred_verify);
     const caseIdsArr = Array.isArray(receipt.case_ids) ? receipt.case_ids : [];
     const stagedId = String(receipt.case_id ?? caseIdsArr.at(-1) ?? '');
@@ -753,7 +824,7 @@ export function registerDeletionRoutes(app: RouteApp): void {
     let redo = false;
     let loginHeld = false;
     if (isDshHost && !plannedSubmit && !deferred && typeof receipt.candidate_id === 'string' && receipt.candidate_id && stagedId) {
-      verdict = submitVerdict(receipt, stagedId, declaredBug);
+      verdict = submitVerdict(receipt, stagedId, declaredBug, declaredDeviation);
       if (carriesLogin && !loginPublished()) {
         const next = candidatePublication.restage(receipt.candidate_id);
         if (next) receipt.candidate_id = next.id;
@@ -942,9 +1013,8 @@ export function registerDeletionRoutes(app: RouteApp): void {
       declaredBug,
       stagedId,
     });
-    let stepStatus: JsonRecord | null = asRecord(await computeDshStepStatus(hostSessionId, projectId, draftSession || '', agentId))
-      ? (await computeDshStepStatus(hostSessionId, projectId, draftSession || '', agentId)) as JsonRecord
-      : null;
+    const computedSubmitStepStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession || '', agentId);
+    let stepStatus: JsonRecord | null = asRecord(computedSubmitStepStatus) ? computedSubmitStepStatus : null;
     const pendingInvFeatures = projectId
       ? (inventoryMod.getInventory(projectId)?.summary?.pending_features ?? 0)
       : 0;
@@ -1005,15 +1075,67 @@ export function registerDeletionRoutes(app: RouteApp): void {
     let items: unknown[] = Array.isArray(body.items) ? body.items : [];
     let source = 'items';
     if (!items.length && body.file) {
-      const read: unknown = testScope.readScopeSource(String(body.file), { offset: Number(body.offset) || 0 });
+      const reqOffset = Number(body.offset) || 0;
+      const read: unknown = testScope.readScopeSource(String(body.file), {
+        offset: reqOffset,
+        full: reqOffset === 0,
+      });
       const readRec = asRecord(read) ? read : {};
       if (readRec.kind === 'text') {
-        const nextOff = readRec.next_offset;
+        const fullText = String(readRec.text ?? '');
+        let reqIngestSummary: JsonRecord | null = null;
+        if (reqOffset === 0 && fullText.trim()) {
+          const ext = String(readRec.source_ext ?? '').toLowerCase();
+          const fmt = ext === '.json' ? 'json' : (ext === '.md' ? 'markdown' : 'auto');
+          try {
+            const parsedReqs = parseRequirements(fullText, { raw: true, format: fmt });
+            if (parsedReqs.requirements.length > 0) {
+              reqIngestSummary = withProjectLock(projectId, () => {
+                const existingRaw = readRequirementRecords(projectId) ?? [];
+                const mergedById = new Map<string, JsonRecord>();
+                for (const rawItem of existingRaw) {
+                  if (!asRecord(rawItem)) continue;
+                  const cid = String(rawItem.id ?? rawItem.req_id ?? rawItem.requirement_id ?? '').trim();
+                  if (!cid) continue;
+                  mergedById.set(cid, { ...rawItem, id: cid });
+                }
+                for (const rec of parsedReqs.requirements) {
+                  const prev = mergedById.get(rec.id) ?? {};
+                  mergedById.set(rec.id, { ...prev, ...rec, id: rec.id });
+                }
+                const mergedList = [...mergedById.values()];
+                const analysisDir = join(projects.path(projectId), 'analysis');
+                atomicWrite(join(analysisDir, 'requirements.json'), `${JSON.stringify(mergedList, null, 2)}\n`);
+                const reconciled = reconcileSources({
+                  dom: inventoryMod.getInventory(projectId),
+                  requirement: mergedList,
+                });
+                atomicWrite(join(analysisDir, 'reconcile.json'), `${JSON.stringify(reconciled, null, 2)}\n`);
+                return {
+                  requirements_ingested: parsedReqs.requirements.length,
+                  requirements_total: mergedList.length,
+                  reconcile_summary: reconciled.summary,
+                };
+              });
+            }
+          } catch {
+            // Keep document paging resilient even if free-form text cannot be parsed as JSON/structured requirements.
+          }
+        }
+        const DOCUMENT_PAGE_PREVIEW_CHARS = 6000;
+        const pageText = reqOffset === 0 ? fullText.slice(0, DOCUMENT_PAGE_PREVIEW_CHARS) : fullText;
+        const nextOff = reqOffset === 0
+          ? (pageText.length < fullText.length ? pageText.length : undefined)
+          : readRec.next_offset;
         return {
           ok: true,
           project_id: projectId,
           status: 'document',
-          ...readRec,
+          kind: 'text',
+          text: pageText,
+          total_chars: readRec.total_chars ?? fullText.length,
+          ...(nextOff ? { next_offset: nextOff } : {}),
+          ...(reqIngestSummary ?? {}),
           message: (nextOff ? `文档还没读完：再调 scope.set（换一个 request_id），payload 带同一个 file 和 offset:${nextOff} 读下一段。` : '')
             + '读完后把要验证的功能点列成标题数组，调 scope.set 并在 payload.items 里登记（每个功能点一条正常、一条异常）。',
         };
@@ -1139,7 +1261,8 @@ export function registerDeletionRoutes(app: RouteApp): void {
     const uncoveredEntries: string[] = [];
     if (isDshHost && body.verify !== false && !coverageReason && checklist?.source !== 'cases') {
       const ledger = inventoryMod.getProjectEntryLedger(projectId);
-      if (Number(ledger.total ?? 0) > 5) {
+      if (Number(ledger.total ?? 0) > 0) {
+        const ledgerStatuses = asRecord(ledger.statuses) ? (ledger.statuses as Record<string, unknown>) : {};
         const coveredPaths = new Set<string>();
         const addUrlPath = (raw: unknown) => {
           const text = String(raw || '').trim();
@@ -1181,6 +1304,11 @@ export function registerDeletionRoutes(app: RouteApp): void {
         } catch { /* ignore */ }
         for (const [pathname, fullUrl] of Object.entries((asRecord(ledger.entries) ? ledger.entries : {}) as Record<string, unknown>)) {
           if (coveredPaths.has(pathname)) continue;
+          const entryStatusObj = asRecord(ledgerStatuses[pathname]) ? (ledgerStatuses[pathname] as JsonRecord) : null;
+          const entryStatus = String(entryStatusObj?.status ?? '').toLowerCase();
+          if (entryStatus === 'unreachable' || entryStatus === 'error' || entryStatus === 'external' || entryStatus === 'duplicate') {
+            continue;
+          }
           if (pathname === cfgStartPath || /\/index\.html?$/i.test(pathname) || pathname === '/') continue;
           if (oosTokens.some((tok) => pathname.toLowerCase().includes(tok))) continue;
           uncoveredEntries.push(String(fullUrl));
@@ -1290,30 +1418,69 @@ export function registerDeletionRoutes(app: RouteApp): void {
         ...(bindingId ? { bindingId } : {}),
       } as unknown as Parameters<typeof browserDraft.clearProjectDrafts>[1]);
     }
-    let stepStatus: JsonRecord | null = asRecord(await computeDshStepStatus(hostSessionId, projectId, draftSession, agentId))
-      ? (await computeDshStepStatus(hostSessionId, projectId, draftSession, agentId)) as JsonRecord
-      : null;
+    const computedReportStepStatus = await computeDshStepStatus(hostSessionId, projectId, draftSession, agentId);
+    let stepStatus: JsonRecord | null = asRecord(computedReportStepStatus) ? computedReportStepStatus : null;
     if (closedBrowser && stepStatus) {
       stepStatus = { ...stepStatus, browser_open: false, browser_auto_closed: true };
     }
-    const isDefect = (item: { candidate_id: string; case_id: string }): boolean => {
+    const reportOutcome = report.outcome;
+    const isDeviationItem = (item: { candidate_id: string; case_id: string }): boolean => {
       try {
         const obj: unknown = candidatePublication.getCandidateCase(item.candidate_id, item.case_id).case_obj;
         const ext = asRecord(obj) && asRecord(obj.extensions) ? obj.extensions : null;
-        const rr = ext && asRecord(ext.recording_result) ? ext.recording_result : null;
-        return rr?.status === 'Fail';
+        const dev = ext && asRecord(ext.requirement_deviation) ? ext.requirement_deviation : null;
+        return dev?.flagged === true;
       } catch {
         return false;
       }
     };
-    const defects = leftovers.filter((item) => isDefect(item as unknown as Parameters<typeof isDefect>[0]));
-    const needsFix = leftovers.filter((item) => !defects.includes(item));
+    const isDefect = (item: { candidate_id: string; case_id: string }): boolean => {
+      try {
+        const obj: unknown = candidatePublication.getCandidateCase(item.candidate_id, item.case_id).case_obj;
+        const ext = asRecord(obj) && asRecord(obj.extensions) ? obj.extensions : null;
+        const dev = ext && asRecord(ext.requirement_deviation) ? ext.requirement_deviation : null;
+        if (dev?.flagged === true) return false;
+        const rr = ext && asRecord(ext.recording_result) ? ext.recording_result : null;
+        if (rr?.status !== 'Fail') return false;
+        return !isScriptLocatorError(rr.reason);
+      } catch {
+        return false;
+      }
+    };
+    const deviationsFromCandidates = reportOutcome ? [] : leftovers.filter((item) => isDeviationItem(item as unknown as Parameters<typeof isDeviationItem>[0]));
+    const defectsFromCandidates = reportOutcome ? [] : leftovers.filter((item) => isDefect(item as unknown as Parameters<typeof isDefect>[0]));
+    const deferredPending = leftovers.filter(
+      (item) =>
+        item.candidate_status === 'pending'
+        && !deviationsFromCandidates.includes(item)
+        && !defectsFromCandidates.includes(item),
+    );
+    const deviationIds = reportOutcome
+      ? [...reportOutcome.requirement_deviations]
+      : deviationsFromCandidates.map((item) => String(item.case_id));
+    const productBugIds = reportOutcome
+      ? [...reportOutcome.product_bugs]
+      : defectsFromCandidates.map((item) => String(item.case_id));
+    const needsFixIds = reportOutcome
+      ? [...reportOutcome.needs_fix]
+      : leftovers
+          .filter(
+            (item) =>
+              !deviationsFromCandidates.includes(item)
+              && !defectsFromCandidates.includes(item)
+              && !deferredPending.includes(item),
+          )
+          .map((item) => String(item.case_id));
+    const deferVerifyCount = reportOutcome ? reportOutcome.defer_verify : deferredPending.length;
     const outcome = {
       in_library: inLibrary,
       ...(scopeAfter ? { checklist: { total: scopeAfter.total, submitted: scopeAfter.done, remaining: scopeLeft } } : {}),
-      product_bugs: defects.map((item) => item.case_id),
-      needs_fix: needsFix.map((item) => item.case_id),
-      message: `已入用例库 ${inLibrary} 条（可重复回放）；产品缺陷 ${defects.length} 条${defects.length ? '（见 Bug 清单）' : ''}；没通过回放的用例 ${needsFix.length} 条${needsFix.length ? `（${needsFix.map((item) => item.case_id).join('、')}，不是产品缺陷，原因见测试报告）` : ''}。向用户汇报时照这组数字说${needsFix.length ? '，不要说成全部通过' : ''}。`,
+      product_bugs: productBugIds,
+      requirement_deviations: deviationIds,
+      defer_verify: deferVerifyCount,
+      deferred_pending: deferredPending.map((item) => item.case_id),
+      needs_fix: needsFixIds,
+      message: `已入用例库 ${inLibrary} 条（可重复回放）；需求偏差 ${deviationIds.length} 条${deviationIds.length ? '（见 需求偏差 表与 Bug 清单）' : ''}；产品缺陷 ${productBugIds.length} 条${productBugIds.length ? '（见 Bug 清单）' : ''}；待验真/延后回放 ${deferVerifyCount} 条${deferredPending.length ? `（${deferredPending.map((item) => item.case_id).join('、')}，尚未执行回放，不计为失败）` : ''}；没通过回放的用例 ${needsFixIds.length} 条${needsFixIds.length ? `（${needsFixIds.join('、')}，不是产品缺陷，原因见测试报告）` : ''}。向用户汇报时照这组数字说${needsFixIds.length || deviationIds.length || productBugIds.length ? '，不要说成全部通过' : ''}。`,
     };
     if (stepStatus && leftovers.length) stepStatus = { ...stepStatus, unpublished_cases: leftovers.length };
     return {
@@ -1325,6 +1492,7 @@ export function registerDeletionRoutes(app: RouteApp): void {
       failed_cases: leftovers.filter((item) => item.candidate_status === 'failed').map((item) => item.case_id),
       crud: { modules: crudAfter.modules, ...(coverageReason ? { reason: coverageReason } : {}) },
       report_id: report.report_id,
+      report_task_id: report.task_id ?? `project-${projectId}`,
       verification,
       report,
       delivery: report.delivery ?? null,

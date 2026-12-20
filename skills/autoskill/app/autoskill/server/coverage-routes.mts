@@ -1,6 +1,8 @@
 // Coverage-driven HTTP routes: inventory, deterministic design, 8-metric coverage matrix/gaps,
 // 9-state lifecycle state machine, SQLite-persisted design.append with idempotency, and regression endpoints.
+import { join } from 'node:path';
 import * as explorationMod from '../exploration/index.mts';
+import { atomicWrite } from '../files.mts';
 import { buildEpBvaBatchCard, type ControlCardInput } from '../inventory/ep-bva-card.mts';
 import * as inventoryMod from '../inventory/index.mts';
 import { readRequirementRecords } from '../project-files.mts';
@@ -20,7 +22,7 @@ import {
   handleCoverageGaps,
   paginateCoverageGaps,
 } from './coverage-routes-gaps.mts';
-import { buildProjectCoverage } from './coverage-routes-matrix.mts';
+import { buildProjectCoverage, normalizeRouteOrKey } from './coverage-routes-matrix.mts';
 import { handleRegressionPrepare } from './coverage-routes-regression.mts';
 import {
   agentClaimKeyFrom,
@@ -88,6 +90,30 @@ function readOptionalBoolean(value: unknown): boolean | null {
   return typeof raw === 'boolean' ? raw : null;
 }
 
+function readOptionalPath(value: unknown): string | string[] | null {
+  const raw = unwrapEnvelope(value);
+  if (Array.isArray(raw)) {
+    const cleaned = raw
+      .map((item) => (typeof item === 'string' ? item.trim() : String(item ?? '').trim()))
+      .filter(Boolean);
+    return cleaned.length > 0 ? cleaned : null;
+  }
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
+}
+
+function filterControlsForPage(controls: ControlCardInput[], pageUrl: string): ControlCardInput[] {
+  const targetKey = normalizeRouteOrKey(pageUrl);
+  if (!targetKey) return controls;
+  const hasAnyPageTag = controls.some((ctrl) =>
+    Boolean(normalizeRouteOrKey(String(ctrl.page_url ?? ctrl.url ?? ctrl.route ?? ''))),
+  );
+  if (!hasAnyPageTag) return controls;
+  return controls.filter((ctrl) => {
+    const ctrlKey = normalizeRouteOrKey(String(ctrl.page_url ?? ctrl.url ?? ctrl.route ?? ''));
+    return ctrlKey === targetKey;
+  });
+}
+
 function readOptionalOptions(value: unknown): string[] | null {
   const raw = unwrapEnvelope(value);
   if (!Array.isArray(raw)) return null;
@@ -104,7 +130,23 @@ function readOptionalOptions(value: unknown): string[] | null {
   return out.length > 0 ? out : null;
 }
 
-function toControlCardInputs(rawControls: unknown): ControlCardInput[] {
+function buildPageRouteLookup(rawPages: unknown): Map<string, string> {
+  const map = new Map<string, string>();
+  if (!Array.isArray(rawPages)) return map;
+  for (const item of rawPages) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const pageId = readOptionalString(rec.page_id ?? rec.id);
+    const route = readOptionalString(rec.page_url ?? rec.sample_url ?? rec.url ?? rec.route ?? rec.route_pattern ?? rec.page);
+    if (pageId && route) map.set(pageId, route);
+  }
+  return map;
+}
+
+function toControlCardInputs(
+  rawControls: unknown,
+  pageRouteById: ReadonlyMap<string, string> = new Map(),
+): ControlCardInput[] {
   if (!Array.isArray(rawControls)) return [];
   const result: ControlCardInput[] = [];
   for (let i = 0; i < rawControls.length; i += 1) {
@@ -116,6 +158,10 @@ function toControlCardInputs(rawControls: unknown): ControlCardInput[] {
       : rec;
     const controlId = readOptionalString(rec.control_id ?? rec.id ?? rec.canonical_id ?? rec.selector)
       ?? `ctrl_${i + 1}`;
+    const pageId = readOptionalString(rec.page_id);
+    const linkedRoute = pageId ? (pageRouteById.get(pageId) ?? null) : null;
+    const directPageUrl = readOptionalString(rec.page_url ?? rec.url ?? rec.route ?? rec.route_pattern ?? rec.page);
+    const directRoute = readOptionalString(rec.route ?? rec.route_pattern ?? rec.page);
     result.push({
       control_id: controlId,
       label: readOptionalString(rec.label ?? rec.name ?? rec.text),
@@ -134,11 +180,11 @@ function toControlCardInputs(rawControls: unknown): ControlCardInput[] {
       readonly: readOptionalBoolean(constraints.readonly ?? constraints.readOnly ?? rec.readonly),
       multiple: readOptionalBoolean(constraints.multiple ?? rec.multiple),
       options: readOptionalOptions(constraints.options ?? rec.options),
-      frame_path: readOptionalString(rec.frame_path ?? rec.frame_selector),
-      shadow_path: readOptionalString(rec.shadow_path),
-      page_url: readOptionalString(rec.page_url ?? rec.url ?? rec.route ?? rec.route_pattern ?? rec.page),
+      frame_path: readOptionalPath(rec.frame_path ?? rec.frame_selector) as ControlCardInput['frame_path'],
+      shadow_path: readOptionalPath(rec.shadow_path) as ControlCardInput['shadow_path'],
+      page_url: directPageUrl ?? linkedRoute,
       url: readOptionalString(rec.url),
-      route: readOptionalString(rec.route ?? rec.route_pattern ?? rec.page),
+      route: directRoute ?? linkedRoute,
     });
   }
   return result;
@@ -282,7 +328,8 @@ export function register(app: CoverageRouteApp): void {
         ?? firstPage.route_pattern
         ?? firstPage.page,
       ) ?? '';
-      const cardControls = toControlCardInputs(inventory.controls);
+      const pageRouteById = buildPageRouteLookup(inventory.pages);
+      const cardControls = toControlCardInputs(inventory.controls, pageRouteById);
       if (!agentKey) {
         const next = inventoryMod.nextPendingFeature(projectId);
         const nextRec = asRecord(next);
@@ -298,7 +345,7 @@ export function register(app: CoverageRouteApp): void {
           ?? openFeatures[0]?.route_pattern
           ?? openFeatures[0]?.page,
         ) ?? fallbackPageUrl;
-        const epBvaCard = buildEpBvaBatchCard(pageUrl, cardControls, previousHashes, {
+        const epBvaCard = buildEpBvaBatchCard(pageUrl, filterControlsForPage(cardControls, pageUrl), previousHashes, {
           maxControlsPerCard: 5,
           fallbackPageUrl,
         });
@@ -330,7 +377,7 @@ export function register(app: CoverageRouteApp): void {
         ?? allocated.next_batch[0]?.route_pattern
         ?? allocated.next_batch[0]?.page,
       ) ?? fallbackPageUrl;
-      const epBvaCard = buildEpBvaBatchCard(pageUrl, cardControls, previousHashes, {
+      const epBvaCard = buildEpBvaBatchCard(pageUrl, filterControlsForPage(cardControls, pageUrl), previousHashes, {
         maxControlsPerCard: 5,
         fallbackPageUrl,
       });
@@ -502,14 +549,20 @@ export function register(app: CoverageRouteApp): void {
       const reqBody = asRecord(body);
       projects.get(projectId);
       const inventory = inventoryMod.getInventory(projectId);
-      return sourcesMod.reconcileSources({
+      const reconciled = sourcesMod.reconcileSources({
         dom: reqBody.dom ?? inventory,
         routes: reqBody.routes ?? [],
         schemas: reqBody.schemas ?? [],
         openapi: reqBody.openapi ?? null,
-        requirements: reqBody.requirements ?? readRequirementRecords(projectId) ?? [],
+        requirement: reqBody.requirement ?? reqBody.requirements ?? readRequirementRecords(projectId) ?? [],
         gitDiff: reqBody.git_diff ?? null,
       } as Parameters<typeof sourcesMod.reconcileSources>[0]);
+      try {
+        atomicWrite(join(projects.path(projectId), 'analysis', 'reconcile.json'), `${JSON.stringify(reconciled, null, 2)}\n`);
+      } catch {
+        // Persistence is best-effort when project folder is virtual in isolated tests.
+      }
+      return reconciled;
     },
   );
 

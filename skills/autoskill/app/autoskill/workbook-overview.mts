@@ -16,18 +16,21 @@ import {
   type Worksheet,
 } from './xlsx.mts';
 
-export type OverviewStatus = 'NotRun' | 'Pass' | 'Fail';
+export type OverviewStatus = 'NotRun' | 'Pass' | 'Fail' | 'Blocked' | 'Unverified';
 
 export interface OverviewCounts {
   NotRun: number;
   Pass: number;
   Fail: number;
+  Blocked: number;
+  Unverified: number;
 }
 
 export type ModuleEntry = [name: string, counts: OverviewCounts];
 
 export interface OverviewRowGroup {
   status: OverviewStatus;
+  conclusion_status?: OverviewStatus;
   original_business_path: string[];
   definition: {
     module?: string | null;
@@ -57,9 +60,9 @@ interface WriteCellOptions {
   center?: boolean;
 }
 
-export const STATUSES: readonly OverviewStatus[] = Object.freeze(['NotRun', 'Pass', 'Fail']);
-export const LABELS: readonly string[] = Object.freeze(['未执行', '通过', '失败']);
-export const COLORS: readonly string[] = Object.freeze(['95A6B5', '238678', 'C8504D']);
+export const STATUSES: readonly OverviewStatus[] = Object.freeze(['NotRun', 'Pass', 'Fail', 'Blocked', 'Unverified']);
+export const LABELS: readonly string[] = Object.freeze(['未执行', '通过', '失败', '受阻', '未验证']);
+export const COLORS: readonly string[] = Object.freeze(['95A6B5', '238678', 'C8504D', 'D99A2B', '7E6BA6']);
 export const NAVY = '18334A';
 export const INK = '243F50';
 export const MUTED = '516B7B';
@@ -67,6 +70,16 @@ export const PALE = 'EDF3F5';
 export const WHITE = 'FFFFFF';
 export const FIRST = 25;
 export const CHART_MODULES = 8;
+
+const STATUS_SET = new Set<string>(STATUSES);
+
+function emptyCounts(): OverviewCounts {
+  return { NotRun: 0, Pass: 0, Fail: 0, Blocked: 0, Unverified: 0 };
+}
+
+function sumCounts(counts: OverviewCounts): number {
+  return counts.NotRun + counts.Pass + counts.Fail + counts.Blocked + counts.Unverified;
+}
 
 const ILLEGAL_CHARACTERS_GLOBAL_RE = new RegExp(ILLEGAL_CHARACTERS_RE.source, 'g');
 
@@ -140,10 +153,11 @@ function addCharts(sheet: Worksheet, totals: OverviewCounts, modules: ModuleEntr
   ring.height = 7;
   ring.holeSize = 66;
   ring.firstSliceAng = 270;
-  ring.add_data(new Reference(sheet, { min_col: 2, min_row: FIRST, max_row: FIRST + 2 }));
+  const statusLastRow = FIRST + STATUSES.length - 1;
+  ring.add_data(new Reference(sheet, { min_col: 2, min_row: FIRST, max_row: statusLastRow }));
   const ringSeries = ring.series[0];
   if (ringSeries) {
-    ringSeries.cat = buildCategories(new Reference(sheet, { min_col: 1, min_row: FIRST, max_row: FIRST + 2 }), LABELS);
+    ringSeries.cat = buildCategories(new Reference(sheet, { min_col: 1, min_row: FIRST, max_row: statusLastRow }), LABELS);
     setCacheValues(ringSeries, STATUSES.map((s) => totals[s]));
     ringSeries.data_points ??= [];
     COLORS.forEach((color, idx) => {
@@ -181,10 +195,10 @@ function addCharts(sheet: Worksheet, totals: OverviewCounts, modules: ModuleEntr
   bars.y_axis.crosses = 'max';
   bars.y_axis.scaling = { ...bars.y_axis.scaling, min: 0 };
   bars.y_axis.numFmt = '0';
-  const maxSum = Math.max(...modules.map(([, c]) => c.NotRun + c.Pass + c.Fail));
+  const maxSum = Math.max(0, ...modules.map(([, c]) => sumCounts(c)));
   if (maxSum <= 5) bars.y_axis.majorUnit = 1;
   const end = FIRST + modules.length - 1;
-  bars.add_data(new Reference(sheet, { min_col: 8, max_col: 10, min_row: FIRST - 1, max_row: end }), { titles_from_data: true });
+  bars.add_data(new Reference(sheet, { min_col: 7, max_col: 11, min_row: FIRST - 1, max_row: end }), { titles_from_data: true });
   const names = modules.map(([name]) => name);
   for (let i = 0; i < bars.series.length; i += 1) {
     const series = bars.series[i];
@@ -192,7 +206,7 @@ function addCharts(sheet: Worksheet, totals: OverviewCounts, modules: ModuleEntr
     const label = LABELS[i];
     const color = COLORS[i];
     if (!series || !status || !label || !color) continue;
-    series.cat = buildCategories(new Reference(sheet, { min_col: 6, min_row: FIRST, max_row: end }), names);
+    series.cat = buildCategories(new Reference(sheet, { min_col: 5, min_row: FIRST, max_row: end }), names);
     if (series.tx?.strRef) {
       series.tx.strRef.strCache = { ptCount: 1, pt: [{ idx: 0, v: label }] };
     }
@@ -203,7 +217,7 @@ function addCharts(sheet: Worksheet, totals: OverviewCounts, modules: ModuleEntr
 }
 
 function writeMetrics(sheet: Worksheet, totals: OverviewCounts): void {
-  const totalCount = totals.NotRun + totals.Pass + totals.Fail;
+  const totalCount = sumCounts(totals);
   const judged = totals.Pass + totals.Fail;
   const rate: number | string = judged ? totals.Pass / judged : '—';
   const cards: Array<[string, number | string, string]> = [
@@ -224,11 +238,13 @@ function writeTables(sheet: Worksheet, totals: OverviewCounts, modules: ModuleEn
   const headers: Array<[number, number, string]> = [
     [1, 1, '执行结果'],
     [2, 2, '数量'],
-    [6, 7, '业务模块'],
-    [8, 8, '未执行'],
-    [9, 9, '通过'],
-    [10, 10, '失败'],
-    [11, 11, '合计'],
+    [5, 6, '业务模块'],
+    [7, 7, '未执行'],
+    [8, 8, '通过'],
+    [9, 9, '失败'],
+    [10, 10, '受阻'],
+    [11, 11, '未验证'],
+    [12, 12, '合计'],
   ];
   for (const [col, end, label] of headers) {
     writeCell(sheet, 24, col, label, { end, background: NAVY, foreground: WHITE, bold: true, center: true });
@@ -240,21 +256,24 @@ function writeTables(sheet: Worksheet, totals: OverviewCounts, modules: ModuleEn
   modules.forEach(([name, counts], idx) => {
     const row = FIRST + idx;
     const fill = idx % 2 === 0 ? PALE : WHITE;
-    writeCell(sheet, row, 6, name, { end: 7, background: fill });
+    writeCell(sheet, row, 5, name, { end: 6, background: fill });
     STATUSES.forEach((status, j) => {
-      writeCell(sheet, row, 8 + j, counts[status], { background: fill, center: true });
+      writeCell(sheet, row, 7 + j, counts[status], { background: fill, center: true });
     });
-    const sum = counts.NotRun + counts.Pass + counts.Fail;
-    writeCell(sheet, row, 11, sum, { background: fill, bold: true, center: true });
+    const sum = sumCounts(counts);
+    writeCell(sheet, row, 12, sum, { background: fill, bold: true, center: true });
   });
 }
 
 function groupedCounts(rows: OverviewRow[]): [OverviewCounts, ModuleEntry[]] {
-  const totals: OverviewCounts = { NotRun: 0, Pass: 0, Fail: 0 };
+  const totals: OverviewCounts = emptyCounts();
   const perModule = new Map<string, OverviewCounts>();
   for (const row of rows) {
     const group = row.group;
-    const status = group.status;
+    const rawStatus = group.conclusion_status && STATUS_SET.has(group.conclusion_status)
+      ? group.conclusion_status
+      : (STATUS_SET.has(group.status) ? group.status : 'NotRun');
+    const status: OverviewStatus = rawStatus;
     totals[status] = (totals[status] ?? 0) + 1;
     const path = group.original_business_path;
     let moduleName = group.definition.module ?? '';
@@ -264,14 +283,14 @@ function groupedCounts(rows: OverviewRow[]): [OverviewCounts, ModuleEntry[]] {
     moduleName = excelText(moduleName) || '未分组';
     let entry = perModule.get(moduleName);
     if (!entry) {
-      entry = { NotRun: 0, Pass: 0, Fail: 0 };
+      entry = emptyCounts();
       perModule.set(moduleName, entry);
     }
     entry[status] = (entry[status] ?? 0) + 1;
   }
   const modules: ModuleEntry[] = [...perModule.entries()].sort((a, b) => {
-    const totA = a[1].NotRun + a[1].Pass + a[1].Fail;
-    const totB = b[1].NotRun + b[1].Pass + b[1].Fail;
+    const totA = sumCounts(a[1]);
+    const totB = sumCounts(b[1]);
     return totB - totA || a[0].localeCompare(b[0]);
   });
   return [totals, modules];
@@ -289,7 +308,7 @@ export function render(book: Workbook, snapshot: OverviewSnapshot, rows: Overvie
     const colDim = sheet.column_dimensions[getColumnLetter(col)];
     if (colDim) colDim.width = 13;
   }
-  const maxRow = Math.max(28, FIRST + modules.length);
+  const maxRow = Math.max(FIRST + STATUSES.length + 1, FIRST + modules.length);
   for (let i = 1; i < maxRow; i += 1) {
     const rowDim = sheet.row_dimensions[i];
     if (rowDim) rowDim.height = 19;
@@ -330,7 +349,7 @@ export function render(book: Workbook, snapshot: OverviewSnapshot, rows: Overvie
     foreground: WHITE,
     bold: true,
   });
-  writeCell(sheet, 23, 1, '通过率 = 通过 ÷（通过 + 失败）', { end: 5, foreground: MUTED });
+  writeCell(sheet, 23, 1, '通过率 = 通过 ÷（通过 + 失败）；受阻/未验证/未执行单独统计', { end: 5, foreground: MUTED });
   writeTables(sheet, totals, modules);
 
   if (rows.length) {
@@ -350,8 +369,8 @@ export function verify(sheet: Worksheet, rows: OverviewRow[]): void {
   const [totals, modules] = groupedCounts(rows);
   const number = Math.min(modules.length, CHART_MODULES);
   const counts = STATUSES.map((s) => totals[s]);
-  const totalCount = totals.NotRun + totals.Pass + totals.Fail;
-  for (let i = 0; i < 3; i += 1) {
+  const totalCount = sumCounts(totals);
+  for (let i = 0; i < STATUSES.length; i += 1) {
     if (sheet.cell(FIRST + i, 1).value !== LABELS[i] || sheet.cell(FIRST + i, 2).value !== counts[i]) {
       throw new Error('概览的用例计数与主表不一致');
     }
@@ -361,8 +380,8 @@ export function verify(sheet: Worksheet, rows: OverviewRow[]): void {
   }
   modules.forEach(([moduleName, counter], idx) => {
     const r = FIRST + idx;
-    const actual = [6, 8, 9, 10, 11].map((col) => sheet.cell(r, col).value);
-    const modTotal = counter.NotRun + counter.Pass + counter.Fail;
+    const actual = [5, 7, 8, 9, 10, 11, 12].map((col) => sheet.cell(r, col).value);
+    const modTotal = sumCounts(counter);
     const expected = [moduleName, ...STATUSES.map((s) => counter[s]), modTotal];
     if (actual.some((v, i) => v !== expected[i])) {
       throw new Error('概览的模块统计与主表不一致');
@@ -380,15 +399,15 @@ export function verify(sheet: Worksheet, rows: OverviewRow[]): void {
   ) {
     throw new Error('概览缺少原生结果分布图或模块统计图');
   }
-  if (ring.series.length !== 1 || bars.series.length !== 3 || bars.grouping !== 'stacked' || bars.type !== 'bar') {
+  if (ring.series.length !== 1 || bars.series.length !== STATUSES.length || bars.grouping !== 'stacked' || bars.type !== 'bar') {
     throw new Error('概览图表系列不完整');
   }
   const ringSeries = ring.series[0];
   if (!ringSeries) {
     throw new Error('概览图表系列不完整');
   }
-  const refs: Array<[ChartSeries, number, number, number]> = [[ringSeries, 1, 2, 3]];
-  bars.series.forEach((series, idx) => { refs.push([series, 6, 8 + idx, number]); });
+  const refs: Array<[ChartSeries, number, number, number]> = [[ringSeries, 1, 2, STATUSES.length]];
+  bars.series.forEach((series, idx) => { refs.push([series, 5, 7 + idx, number]); });
   for (const [series, labelCol, valueCol, count] of refs) {
     const end = FIRST + count - 1;
     const labelRef = new Reference(sheet, { min_col: labelCol, min_row: FIRST, max_row: end }).toString();

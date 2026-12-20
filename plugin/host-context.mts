@@ -7,6 +7,7 @@ import {
   projectCheckpointForPhase,
 } from './host-compaction.mts';
 import { agentIdentity, agentScopeKey } from './host-service.mts';
+import { recordPluginTelemetry } from './telemetry.mts';
 
 type JsonRecord = Record<string, unknown>;
 
@@ -113,6 +114,9 @@ interface ContextHostContext {
     ) => Promise<PreStepDecision>,
   ) => unknown;
   logger?: { warn?: (message: string) => void };
+  get?: (key: string) => {
+    measure?: (session: ContextAgent['session']) => { totalTokens?: number } | null | undefined;
+  } | null | undefined;
 }
 
 interface ContextTextOptions {
@@ -348,6 +352,7 @@ export function attachContext(
   return ctx.on('agent/pre-step', async ({ agent, turn, signal }, next) => {
     const decision = await next();
     if (decision.kind === 'reject' || signal.aborted) return decision;
+    const preStepStarted = performance.now();
     try {
       const contextSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
       const budget = contextBudget(agent, ctx as Parameters<typeof contextBudget>[1]);
@@ -390,6 +395,32 @@ export function attachContext(
         tier: budget.tier,
         checkpoint: lifecycle,
       });
+      try {
+        const hostTokensRaw = ctx.get?.('tokenMeter')?.measure?.(agent.session)?.totalTokens;
+        const hostTokens = typeof hostTokensRaw === 'number' && Number.isFinite(hostTokensRaw) ? hostTokensRaw : null;
+        const budgetRec = budget as { contextWindow?: unknown; strategy?: unknown };
+        recordPluginTelemetry({
+          hop: 'plugin',
+          tool: 'host.pre_step_context',
+          operation: 'agent/pre-step',
+          action: 'inject',
+          host_session_id: agent.session?.id ?? null,
+          task_session_id: typeof context.binding?.task_session_id === 'string' ? context.binding.task_session_id : null,
+          agent_id: resolvedScope?.agentId ?? null,
+          project_id: typeof context.binding?.project_id === 'string' ? context.binding.project_id : null,
+          phase: typeof lifecycle?.phase === 'string' ? lifecycle.phase : (typeof context.summary?.phase === 'string' ? context.summary.phase : null),
+          round: typeof turn === 'number' && Number.isFinite(turn) ? turn : null,
+          duration_ms: Math.max(0, performance.now() - preStepStarted),
+          output_text: text,
+          host_tokens: hostTokens,
+          context_used_tokens: hostTokens,
+          context_window_tokens: typeof budgetRec.contextWindow === 'number' ? budgetRec.contextWindow : null,
+          budget_strategy: typeof budgetRec.strategy === 'string' ? budgetRec.strategy : null,
+          ok: true,
+        });
+      } catch {
+        // Fail-open: telemetry/tokenMeter failures must never suppress context injection.
+      }
       return {
         ...decision,
         messages: [...prior, message(text, context.context_revision, key)],

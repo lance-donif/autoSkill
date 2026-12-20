@@ -439,9 +439,9 @@ describe('candidate-publication.mjs: session reuse forceLogin, non-poisoned Flak
         },
         { module: '登录', category: '登录' },
       );
-      loginCase.requirement_ids = ['REQ-RECORDED'];
+      loginCase.requirement_ids = ['REQ-LOGIN'];
       const loginCaseRecord = loginCase as unknown as Parameters<typeof projects.saveCases>[1][number];
-      projects.syncRequirementRecords(projId, [], { candidateCases: [loginCaseRecord], root });
+      projects.syncRequirementRecords(projId, [{ id: 'REQ-LOGIN', module: '登录', title: '后台登录', source: 'spec' }], { root });
       projects.saveCases(projId, [loginCaseRecord], { root });
       projects.setAuth(projId, { ui_case: 'TC-UI-001' }, root);
 

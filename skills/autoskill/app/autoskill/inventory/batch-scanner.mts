@@ -15,10 +15,11 @@ import {
 } from '../browser-config.mts';
 import { sameOriginOrHttpsUpgrade } from '../core/url.mts';
 import { init, transaction, withConnection } from '../database.mts';
+import { ExplorationFrontier, type FrontierEntry } from '../exploration/frontier.mts';
 import { shortSha256 } from '../files.mts';
 import { workspace } from '../paths.mts';
 import * as projects from '../projects.mts';
-import { buildDiscoveryScript } from '../recorder/dom-discover.mts';
+import { buildDiscoveryScript, CLOSED_SHADOW_INIT_JS } from '../recorder/dom-discover.mts';
 import * as ir from '../replay/ir.mts';
 import * as sessions from '../sessions.mts';
 import { parseInventoryJson } from './catalog.mts';
@@ -176,6 +177,8 @@ interface StructInfoResult {
   display_anchors: ScanDisplayAnchors;
   risk_signals?: Record<string, unknown>;
   same_origin_links: string[];
+  external_links?: string[];
+  closed_shadow_hosts?: Array<{ tag?: string; id?: string; selector?: string }>;
   html_ast?: HtmlAstAnalysis;
   [key: string]: unknown;
 }
@@ -200,6 +203,7 @@ interface DiscoveryPagePayload {
   dialogs: unknown[];
   iframes: unknown[];
   shadow_roots: number;
+  closed_shadow_hosts?: Array<{ tag?: string; id?: string; selector?: string }>;
 }
 
 interface ScanOkResult {
@@ -241,15 +245,40 @@ interface ScanSingleOptions {
   timeoutMs?: number;
 }
 
+export interface EntryStatusRecord {
+  status: 'scanned' | 'unreachable' | 'error' | 'external' | 'duplicate';
+  http_status?: number;
+  reason?: string;
+  duplicate_of?: string;
+  checked_at: string;
+}
+
+interface LedgerErrorInput {
+  url: string;
+  http_status?: number;
+  error?: string;
+}
+
+interface LedgerDuplicateInput {
+  requested_url: string;
+  duplicate_of: string;
+  reason?: string;
+}
+
 interface LedgerOptions {
   root?: string;
   scannedUrls?: string[];
+  externalLinks?: string[];
+  errorResults?: LedgerErrorInput[];
+  duplicateResults?: LedgerDuplicateInput[];
 }
 
 interface EntryLedger {
   origin?: string;
   entries?: Record<string, string>;
   scanned?: Record<string, boolean>;
+  statuses?: Record<string, EntryStatusRecord>;
+  external_links?: string[];
 }
 
 interface ScanUrlsOptions {
@@ -265,6 +294,13 @@ interface ScanUrlsOptions {
   module?: string;
   timeoutMs?: number;
   source?: string;
+  recursive?: boolean;
+  maxPages?: number;
+  max_pages?: number;
+  maxDepth?: number;
+  max_depth?: number;
+  scopeMode?: 'same_origin' | 'vertical';
+  scope_mode?: 'same_origin' | 'vertical';
 }
 
 const SCANNER_IDLE_MS = 45_000;
@@ -341,7 +377,23 @@ function cleanStr(value: unknown): string {
   return String(value ?? '').replace(/\s+/g, ' ').trim();
 }
 
+function looksLikeScriptText(raw: string): boolean {
+  const s = raw.trim();
+  if (!s) return false;
+  return /(?:^|\s)(?:function\s*\w*\s*\(|var\s+\w+\s*=|let\s+\w+\s*=|const\s+\w+\s*=|document\.(?:getElementById|querySelector|write)|window\.(?:location|onload|addEventListener)|console\.\w+\s*\(|=>\s*\{)/.test(s)
+    && /[;{}()]/.test(s);
+}
+
 export { sameOriginOrHttpsUpgrade };
+
+const TRACKING_QUERY_KEY_RE = /^(?:utm_[a-z0-9_]+|fbclid|gclid|msclkid|mc_cid|mc_eid|_ga|_gl)$/i;
+
+function canonicalizeQueryString(searchParams: URLSearchParams): string {
+  const kept = [...searchParams.entries()]
+    .filter(([k]) => Boolean(k) && !TRACKING_QUERY_KEY_RE.test(k))
+    .sort(([a, av], [b, bv]) => a.localeCompare(b) || av.localeCompare(bv));
+  return kept.length ? `?${new URLSearchParams(kept).toString()}` : '';
+}
 
 function normalizeEntryPath(rawUrl: unknown, expectedOrigin = ''): NormalizedEntryPath | null {
   const text = cleanStr(rawUrl);
@@ -350,12 +402,14 @@ function normalizeEntryPath(rawUrl: unknown, expectedOrigin = ''): NormalizedEnt
     const parsed = expectedOrigin ? new URL(text, expectedOrigin) : new URL(text);
     if (!/^https?:$/i.test(parsed.protocol)) return null;
     if (expectedOrigin && !sameOriginOrHttpsUpgrade(parsed.origin, expectedOrigin)) return null;
+    const query = canonicalizeQueryString(parsed.searchParams);
     const hashRoute = /^#!?\/[^#\s]*$/.test(parsed.hash || '') ? parsed.hash : '';
     const basePath = parsed.pathname || '/';
+    const entryKey = `${basePath}${query}${hashRoute}`;
     return {
       origin: parsed.origin,
-      pathname: hashRoute ? `${basePath}${hashRoute}` : basePath,
-      fullUrl: `${parsed.origin}${basePath}${parsed.search}${hashRoute}`,
+      pathname: entryKey,
+      fullUrl: `${parsed.origin}${basePath}${query}${hashRoute}`,
     };
   } catch {
     return null;
@@ -402,6 +456,7 @@ const PAGE_STRUCTURE_INSPECT_FN = (): StructInfoResult => {
   const forms: ScanFormSummary[] = [];
   const extraControls: ScanControlLike[] = [];
   const sameOriginLinks: string[] = [];
+  const externalLinks: string[] = [];
   const frameEntries: ScanFrameEntry[] = [];
   const disabledControls: Array<{ selector: string; tag: string; type: string; label: string; in_frame: boolean }> = [];
   let disabledOptionsCount = 0;
@@ -435,10 +490,14 @@ const PAGE_STRUCTURE_INSPECT_FN = (): StructInfoResult => {
     if (!rawHref) return;
     try {
       const u = new URL(rawHref, baseHref || loc.href);
-      if (sameOriginOrUpgrade(u, origin) && /^https?:$/i.test(u.protocol)) {
+      if (!/^https?:$/i.test(u.protocol)) return;
+      if (sameOriginOrUpgrade(u, origin)) {
         const hashPart = /^#!?\/[^#\s]*$/.test(u.hash || '') ? u.hash : '';
         const clean = `${u.origin}${u.pathname}${u.search}${hashPart}`;
         if (!sameOriginLinks.includes(clean)) sameOriginLinks.push(clean);
+      } else {
+        const clean = `${u.origin}${u.pathname}${u.search}`;
+        if (externalLinks.length < 200 && !externalLinks.includes(clean)) externalLinks.push(clean);
       }
     } catch { /* ignore malformed href */ }
   };
@@ -795,6 +854,11 @@ const PAGE_STRUCTURE_INSPECT_FN = (): StructInfoResult => {
     && forms.length === 0
     && frameEntries.length === 0;
 
+  const rawClosed = (globalThis as unknown as { __autoskillClosedShadowHosts?: unknown }).__autoskillClosedShadowHosts;
+  const closedShadowHosts = Array.isArray(rawClosed)
+    ? (rawClosed as Array<{ tag?: string; id?: string; selector?: string }>).slice(0, 20)
+    : [];
+
   return {
     root_tag: rootTag,
     has_frameset: hasFrameset,
@@ -842,6 +906,8 @@ const PAGE_STRUCTURE_INSPECT_FN = (): StructInfoResult => {
       },
     },
     same_origin_links: sameOriginLinks,
+    external_links: externalLinks,
+    ...(closedShadowHosts.length > 0 ? { closed_shadow_hosts: closedShadowHosts } : {}),
   };
 };
 
@@ -984,6 +1050,15 @@ async function scanSingleUrl(
     });
     const httpStatus = response ? response.status() : 200;
     const landedUrl = fromBrowserLoopbackUrl(page.url()) || targetUrl;
+    if (landedUrl.startsWith('chrome-error://')) {
+      return {
+        url: targetUrl,
+        landed_url: landedUrl,
+        http_status: 0,
+        ok: false,
+        error: 'navigation_error',
+      };
+    }
     if (httpStatus >= 400) {
       return {
         url: targetUrl,
@@ -1044,12 +1119,14 @@ async function scanSingleUrl(
         frames: [],
         display_anchors: {},
         same_origin_links: [],
+        external_links: [],
       }));
 
     const rawHtml = await page.content().catch(() => '');
     const htmlAst = analyzeHtmlAst(rawHtml, landedUrl);
     structInfo.html_ast = htmlAst;
-    const title = cleanStr(rawDisc.title || (await page.title().catch(() => '')));
+    const rawTitle = cleanStr(rawDisc.title || (await page.title().catch(() => '')));
+    const title = looksLikeScriptText(rawTitle) ? '' : rawTitle;
     const routePattern = normalizeRoutePattern(landedUrl);
     const routeSlug = routeSlugForFeature(routePattern);
 
@@ -1120,6 +1197,9 @@ async function scanSingleUrl(
         dialogs: rawDisc.dialogs || [],
         iframes: rawDisc.iframes || [],
         shadow_roots: rawDisc.shadow_roots || 0,
+        ...(Array.isArray(structInfo.closed_shadow_hosts) && structInfo.closed_shadow_hosts.length > 0
+          ? { closed_shadow_hosts: structInfo.closed_shadow_hosts }
+          : {}),
       },
     };
   } catch (err: unknown) {
@@ -1139,24 +1219,35 @@ async function scanSingleUrl(
 export function recordDiscoveredEntries(
   projectId: string,
   urls: readonly string[] = [],
-  { root = workspace(), scannedUrls = [] }: LedgerOptions = {},
+  {
+    root = workspace(),
+    scannedUrls = [],
+    externalLinks = [],
+    errorResults = [],
+    duplicateResults = [],
+  }: LedgerOptions = {},
 ): Record<string, unknown> {
   const cleanPid = cleanStr(projectId);
-  if (!cleanPid || (!urls.length && !scannedUrls.length)) return { total: 0, unscanned: 0 };
+  if (!cleanPid || (!urls.length && !scannedUrls.length && !externalLinks.length && !errorResults.length && !duplicateResults.length)) {
+    return { total: 0, unscanned: 0 };
+  }
   init(root);
   let baseOrigin = '';
   try {
     const cfg = projects.config(cleanPid, root) as Record<string, unknown> | null;
     if (cfg?.base_url) baseOrigin = new URL(String(cfg.base_url)).origin;
   } catch { /* project config optional in unit tests */ }
+  const checkedAt = new Date().toISOString();
 
   return withConnection((connection) => transaction(connection, () => {
     const row = connection
       .prepare('SELECT metadata_json FROM inventory_sources WHERE project_id = ? AND source_id = ?')
       .get(cleanPid, 'src-entry-ledger');
-    const ledger = parseInventoryJson(row?.metadata_json, { entries: {}, scanned: {} }, 'entry-ledger') as EntryLedger;
+    const ledger = parseInventoryJson(row?.metadata_json, { entries: {}, scanned: {}, statuses: {}, external_links: [] }, 'entry-ledger') as EntryLedger;
     const entries: Record<string, string> = ledger.entries && typeof ledger.entries === 'object' ? ledger.entries : {};
     const scanned: Record<string, boolean> = ledger.scanned && typeof ledger.scanned === 'object' ? ledger.scanned : {};
+    const statuses: Record<string, EntryStatusRecord> = ledger.statuses && typeof ledger.statuses === 'object' ? ledger.statuses : {};
+    const extSet = new Set<string>(Array.isArray(ledger.external_links) ? ledger.external_links.map((u) => String(u || '').trim()).filter(Boolean) : []);
 
     for (const raw of urls) {
       const parsed = normalizeEntryPath(fromBrowserLoopbackUrl(String(raw || '')), baseOrigin);
@@ -1170,9 +1261,51 @@ export function recordDiscoveredEntries(
       if (!baseOrigin) baseOrigin = parsed.origin;
       entries[parsed.pathname] = parsed.fullUrl;
       scanned[parsed.pathname] = true;
+      statuses[parsed.pathname] = { status: 'scanned', checked_at: checkedAt };
+    }
+    for (const dup of duplicateResults) {
+      const parsed = normalizeEntryPath(fromBrowserLoopbackUrl(String(dup?.requested_url || '')), baseOrigin);
+      if (!parsed) continue;
+      if (!baseOrigin) baseOrigin = parsed.origin;
+      entries[parsed.pathname] = parsed.fullUrl;
+      if (!scanned[parsed.pathname]) {
+        statuses[parsed.pathname] = {
+          status: 'duplicate',
+          duplicate_of: cleanStr(dup?.duplicate_of),
+          reason: cleanStr(dup?.reason || 'duplicate_resolved_page'),
+          checked_at: checkedAt,
+        };
+      }
+    }
+    for (const err of errorResults) {
+      const parsed = normalizeEntryPath(fromBrowserLoopbackUrl(String(err?.url || '')), baseOrigin);
+      if (!parsed) continue;
+      if (!baseOrigin) baseOrigin = parsed.origin;
+      entries[parsed.pathname] = parsed.fullUrl;
+      if (!scanned[parsed.pathname]) {
+        const httpStatus = Number(err?.http_status ?? 0);
+        const statusKind: 'error' | 'unreachable' = httpStatus >= 400 ? 'error' : 'unreachable';
+        statuses[parsed.pathname] = {
+          status: statusKind,
+          http_status: httpStatus,
+          reason: cleanStr(err?.error || (statusKind === 'error' ? `HTTP ${httpStatus}` : 'unreachable')).slice(0, 180),
+          checked_at: checkedAt,
+        };
+      }
+    }
+    for (const rawExt of externalLinks) {
+      const parsed = normalizeEntryPath(fromBrowserLoopbackUrl(String(rawExt || '')), '');
+      if (!parsed) continue;
+      if (baseOrigin && sameOriginOrHttpsUpgrade(parsed.origin, baseOrigin)) continue;
+      if (extSet.size < 500) extSet.add(parsed.fullUrl);
+      statuses[parsed.fullUrl] = {
+        status: 'external',
+        reason: 'external_origin',
+        checked_at: checkedAt,
+      };
     }
 
-    const updated = { origin: baseOrigin, entries, scanned };
+    const updated = { origin: baseOrigin, entries, scanned, statuses, external_links: [...extSet].sort() };
     connection.prepare(`
       INSERT INTO inventory_sources (
         project_id, source_id, entity_type, entity_id, source_type,
@@ -1184,11 +1317,19 @@ export function recordDiscoveredEntries(
     `).run(cleanPid, cleanPid, JSON.stringify(updated));
 
     const allPaths = Object.keys(entries);
-    const unscannedPaths = allPaths.filter((p) => !scanned[p]);
+    const unscannedPaths = allPaths.filter((p) => !scanned[p] && !statuses[p]);
+    const scannedCount = allPaths.filter((p) => Boolean(scanned[p])).length;
+    const statusValues = Object.values(statuses);
     return {
       total: allPaths.length,
-      scanned: allPaths.length - unscannedPaths.length,
+      scanned: scannedCount,
+      scanned_count: scannedCount,
       unscanned: unscannedPaths.length,
+      unscanned_count: unscannedPaths.length,
+      error_count: statusValues.filter((s) => s?.status === 'error').length,
+      unreachable_count: statusValues.filter((s) => s?.status === 'unreachable').length,
+      external_count: extSet.size,
+      duplicate_count: statusValues.filter((s) => s?.status === 'duplicate').length,
       unscanned_sample: unscannedPaths.slice(0, 15).map((p) => entries[p]),
     };
   }), { root }) as Record<string, unknown>;
@@ -1199,24 +1340,33 @@ export function getProjectEntryLedger(
   { root = workspace() }: { root?: string } = {},
 ): Record<string, unknown> {
   const cleanPid = cleanStr(projectId);
-  if (!cleanPid) return { entries: {}, scanned: {}, total: 0, unscanned_urls: [] };
+  if (!cleanPid) return { entries: {}, scanned: {}, statuses: {}, external_links: [], total: 0, unscanned_urls: [] };
   init(root);
   return withConnection((connection: SqliteConnectionLike) => {
     const row = connection
       .prepare('SELECT metadata_json FROM inventory_sources WHERE project_id = ? AND source_id = ?')
       .get(cleanPid, 'src-entry-ledger');
-    const ledger = parseInventoryJson(row?.metadata_json, { entries: {}, scanned: {} }, 'entry-ledger') as EntryLedger;
+    const ledger = parseInventoryJson(row?.metadata_json, { entries: {}, scanned: {}, statuses: {}, external_links: [] }, 'entry-ledger') as EntryLedger;
     const entries: Record<string, string> = ledger.entries && typeof ledger.entries === 'object' ? ledger.entries : {};
     const scanned: Record<string, boolean> = ledger.scanned && typeof ledger.scanned === 'object' ? ledger.scanned : {};
+    const statuses: Record<string, EntryStatusRecord> = ledger.statuses && typeof ledger.statuses === 'object' ? ledger.statuses : {};
+    const externalLinks = Array.isArray(ledger.external_links) ? ledger.external_links : [];
     const allPaths = Object.keys(entries).sort();
-    const unscannedUrls = allPaths.filter((p) => !scanned[p]).map((p) => entries[p]);
+    const unscannedUrls = allPaths.filter((p) => !scanned[p] && !statuses[p]).map((p) => entries[p]);
+    const statusValues = Object.values(statuses);
     return {
       origin: ledger.origin || '',
       entries,
       scanned,
+      statuses,
+      external_links: externalLinks,
       total: allPaths.length,
-      scanned_count: allPaths.length - unscannedUrls.length,
+      scanned_count: allPaths.filter((p) => Boolean(scanned[p])).length,
       unscanned_count: unscannedUrls.length,
+      error_count: statusValues.filter((s) => s?.status === 'error').length,
+      unreachable_count: statusValues.filter((s) => s?.status === 'unreachable').length,
+      external_count: externalLinks.length,
+      duplicate_count: statusValues.filter((s) => s?.status === 'duplicate').length,
       unscanned_urls: unscannedUrls,
     };
   }, { root }) as Record<string, unknown>;
@@ -1247,6 +1397,7 @@ function persistScannedPageProfiles(
         baseline_button_labels: item.struct_info?.baseline_button_labels || [],
         forms: item.struct_info?.forms || [],
         frames: item.struct_info?.frames || [],
+        closed_shadow_hosts: item.struct_info?.closed_shadow_hosts || [],
         display_anchors: item.struct_info?.display_anchors || {},
       };
       connection
@@ -1288,6 +1439,7 @@ export function getPageInventoryProfile(
       baseline_button_labels: Array.isArray(metadata.baseline_button_labels) ? metadata.baseline_button_labels : [],
       forms: Array.isArray(metadata.forms) ? metadata.forms : [],
       frames: Array.isArray(metadata.frames) ? metadata.frames : [],
+      closed_shadow_hosts: Array.isArray(metadata.closed_shadow_hosts) ? metadata.closed_shadow_hosts : [],
       onload_dialogs: Array.isArray(metadata.onload_dialogs) ? metadata.onload_dialogs : [],
       display_anchors: metadata.display_anchors || {},
       controls_count: controlRows.length,
@@ -1325,16 +1477,47 @@ export async function scanUrlsInBrowser(
 
   const uniqueTargets: string[] = [];
   const seenUrls = new Set<string>();
+  const droppedErrors: ScanErrorResult[] = [];
   for (const raw of Array.isArray(urls) ? urls : []) {
-    const parsed = normalizeEntryPath(raw, expectedOrigin || baseUrl);
-    if (!parsed) continue;
+    const rawStr = cleanStr(raw);
+    if (!rawStr) continue;
+    const parsed = normalizeEntryPath(rawStr, expectedOrigin || baseUrl);
+    if (!parsed) {
+      droppedErrors.push({
+        url: rawStr,
+        landed_url: rawStr,
+        http_status: 0,
+        ok: false,
+        error: expectedOrigin ? `out_of_scope_or_invalid_url (expected origin ${expectedOrigin})` : 'invalid_url',
+      });
+      continue;
+    }
     if (!expectedOrigin) expectedOrigin = parsed.origin;
     if (seenUrls.has(parsed.fullUrl)) continue;
     seenUrls.add(parsed.fullUrl);
     uniqueTargets.push(parsed.fullUrl);
   }
   if (!uniqueTargets.length) {
-    return { scanned: [], errors: [], ingested: null, entry_ledger: getProjectEntryLedger(cleanPid, { root }) };
+    const unreachableUrls = droppedErrors.map((e) => ({
+      url: e.url,
+      http_status: e.http_status,
+      error: e.error,
+      status: 'unreachable',
+    }));
+    const ledgerAfterDrop = droppedErrors.length
+      ? recordDiscoveredEntries(cleanPid, [], {
+          root,
+          errorResults: droppedErrors.map((e) => ({ url: e.url, http_status: e.http_status, error: e.error })),
+        })
+      : getProjectEntryLedger(cleanPid, { root });
+    return {
+      scanned: [],
+      scanned_count: 0,
+      errors: droppedErrors,
+      unreachable_urls: unreachableUrls,
+      ingested: null,
+      entry_ledger: ledgerAfterDrop,
+    };
   }
 
   let rawStorageState: Record<string, unknown> | null = null;
@@ -1409,26 +1592,81 @@ export async function scanUrlsInBrowser(
         })();`,
       );
     }
+    await context.addInitScript(CLOSED_SHADOW_INIT_JS);
     const discoveryFn = buildDiscoveryScript();
-    const concurrency = Math.min(Math.max(1, Number(opts.concurrency) || 6), 12, uniqueTargets.length);
-    const results: ScanResult[] = Array.from({ length: uniqueTargets.length });
-    let cursor = 0;
+    const rawConcurrency = Math.min(Math.max(1, Number(opts.concurrency) || 6), 12);
+    const timeoutMs = Number(opts.timeoutMs) || 12_000;
+    let results: ScanResult[] = [];
+    let frontierStats: ReturnType<ExplorationFrontier['getStats']> | null = null;
 
-    const runWorker = async (): Promise<void> => {
-      while (cursor < uniqueTargets.length) {
-        const idx = cursor;
-        cursor += 1;
-        const target = uniqueTargets[idx]!;
-        results[idx] = await scanSingleUrl(context!, target, discoveryFn, {
-          moduleName: opts.module || '',
-          timeoutMs: Number(opts.timeoutMs) || 12_000,
-        });
+    if (opts.recursive === true) {
+      const maxPagesRaw = Number(opts.maxPages ?? opts.max_pages);
+      const maxPages = Number.isInteger(maxPagesRaw) && maxPagesRaw > 0 ? maxPagesRaw : 50;
+      const maxDepthRaw = Number(opts.maxDepth ?? opts.max_depth);
+      const maxDepth = Number.isInteger(maxDepthRaw) && maxDepthRaw >= 0 ? maxDepthRaw : 4;
+      const scopeMode = (opts.scopeMode ?? opts.scope_mode) === 'vertical' ? 'vertical' : 'same_origin';
+      const frontier = new ExplorationFrontier({
+        origin: expectedOrigin,
+        entryUrl: uniqueTargets[0],
+        maxDepth,
+        maxPages,
+        strategy: 'bfs',
+        scopeMode,
+      });
+      for (const seed of uniqueTargets) frontier.enqueue({ url: seed, depth: 0 });
+      while (!frontier.isEmpty() && !frontier.isBudgetExhausted()) {
+        const remaining = frontier.maxPages - frontier.visitedCount;
+        const batchSize = Math.min(rawConcurrency, remaining);
+        const batch: FrontierEntry[] = [];
+        while (batch.length < batchSize) {
+          const next = frontier.dequeue();
+          if (!next) break;
+          batch.push(next);
+        }
+        if (!batch.length) break;
+        const batchResults = await Promise.all(
+          batch.map((entry) => scanSingleUrl(context!, entry.url, discoveryFn, {
+            moduleName: opts.module || '',
+            timeoutMs,
+          })),
+        );
+        for (let i = 0; i < batch.length; i += 1) {
+          const entry = batch[i]!;
+          const res = batchResults[i]!;
+          results.push(res);
+          frontier.markVisited({
+            url: entry.url,
+            fingerprint: res.ok && res.body_text_hash !== 'empty' ? res.body_text_hash : '',
+          });
+          if (res.ok) {
+            for (const link of res.struct_info?.same_origin_links || []) {
+              const normalized = normalizeEntryPath(link, expectedOrigin);
+              if (normalized) frontier.enqueue({ url: normalized.fullUrl, depth: entry.depth + 1, parentUrl: entry.url });
+            }
+          }
+        }
       }
-    };
-    await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+      frontierStats = frontier.getStats();
+    } else {
+      const concurrency = Math.min(rawConcurrency, uniqueTargets.length);
+      results = Array.from({ length: uniqueTargets.length });
+      let cursor = 0;
+      const runWorker = async (): Promise<void> => {
+        while (cursor < uniqueTargets.length) {
+          const idx = cursor;
+          cursor += 1;
+          const target = uniqueTargets[idx]!;
+          results[idx] = await scanSingleUrl(context!, target, discoveryFn, {
+            moduleName: opts.module || '',
+            timeoutMs,
+          });
+        }
+      };
+      await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+    }
 
     const rawOkResults = results.filter((r): r is ScanOkResult => Boolean(r?.ok));
-    const errResults = results.filter((r): r is ScanErrorResult => !r?.ok);
+    const errResults = [...droppedErrors, ...results.filter((r): r is ScanErrorResult => !r?.ok)];
 
     // Deduplicate resolved iframe/page targets by (resolved_url, body_text_hash) so aliased submenus cannot inflate coverage
     const okResults: ScanOkResult[] = [];
@@ -1463,9 +1701,17 @@ export async function scanUrlsInBrowser(
     }
 
     const discoveredSubLinks = okResults.flatMap((r) => r.struct_info?.same_origin_links || []);
+    const externalLinks = okResults.flatMap((r) => r.struct_info?.external_links || []);
     const ledgerSummary = recordDiscoveredEntries(cleanPid, discoveredSubLinks, {
       root,
-      scannedUrls: rawOkResults.map((r) => r.requested_url || r.url),
+      scannedUrls: okResults.map((r) => r.requested_url || r.url),
+      externalLinks,
+      errorResults: errResults.map((e) => ({ url: e.url, http_status: e.http_status, error: e.error })),
+      duplicateResults: duplicateTargets.map((d) => ({
+        requested_url: String(d.requested_url || ''),
+        duplicate_of: String(d.duplicate_of || ''),
+        reason: String(d.reason || 'duplicate_resolved_page'),
+      })),
     });
 
     const compactPages = okResults.map((r) => ({
@@ -1483,6 +1729,7 @@ export async function scanUrlsInBrowser(
       recommended_case_budget: r.risk_profile?.recommended_case_budget || null,
       ...(r.onload_dialogs.length ? { onload_dialogs: r.onload_dialogs } : {}),
       ...(r.struct_info?.frames?.length ? { frames: r.struct_info.frames.slice(0, 4) } : {}),
+      ...(r.struct_info?.closed_shadow_hosts?.length ? { closed_shadow_hosts: r.struct_info.closed_shadow_hosts.slice(0, 10) } : {}),
       ...(r.struct_info?.forms?.length
         ? {
             forms: r.struct_info.forms.slice(0, 2).map((f) => ({
@@ -1513,6 +1760,13 @@ export async function scanUrlsInBrowser(
     }));
 
     const riskSummary = summarizeBatchRiskProfiles(compactPages);
+    const uniqueExternalLinks = [...new Set(externalLinks)];
+    const unreachableUrls = errResults.map((e) => ({
+      url: e.url,
+      http_status: e.http_status,
+      error: e.error,
+      status: e.http_status >= 400 ? 'error' : 'unreachable',
+    }));
     return {
       scanned: compactPages,
       scanned_count: okResults.length,
@@ -1520,8 +1774,11 @@ export async function scanUrlsInBrowser(
       duplicate_count: duplicateTargets.length,
       risk_summary: riskSummary,
       errors: errResults,
+      unreachable_urls: unreachableUrls,
+      ...(uniqueExternalLinks.length ? { external_links: uniqueExternalLinks } : {}),
       ingested,
       entry_ledger: ledgerSummary,
+      ...(frontierStats ? { frontier_stats: frontierStats } : {}),
     };
   } finally {
     if (context) await context.close().catch(() => { /* ignore */ });

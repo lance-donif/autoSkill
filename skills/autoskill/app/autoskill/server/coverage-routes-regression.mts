@@ -120,7 +120,15 @@ export function handleRegressionPrepare(projectId: string, body: unknown = {}): 
     ...rawExecutions,
     ...defectCandidates
       .filter((c) => !execIds.has(String(c.id ?? '')))
-      .map((c) => ({ case_id: String(c.id ?? ''), status: 'Fail', reason: 'recorded_defect' })),
+      .map((c) => {
+        const ext = asRecord(c.extensions);
+        const dev = asRecord(ext.requirement_deviation);
+        return {
+          case_id: String(c.id ?? ''),
+          status: 'Fail',
+          reason: dev.flagged === true ? 'requirement_deviation' : 'recorded_defect',
+        };
+      }),
   ];
   const inventory = inventoryMod.getInventory(projectId);
   const stateGraph = inventoryMod.getStateGraph(projectId);

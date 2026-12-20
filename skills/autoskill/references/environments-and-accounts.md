@@ -52,28 +52,28 @@ autoskill run shop --environment sim --account acc-sim --headless --async
 - **登录后弹窗与 `browser diag`**：`--as-login` 登录落地后顺手关掉一次性引导/公告弹窗，回放会自动复现 `postEnterActions` 兜底关闭；
   若遇空白页、空白 iframe、报错或文件流下载，调 `browser diag --recent 20`（DSH `["diag","--recent","20"]`）核查最近 HTTP 4xx/5xx、0 字节文档、非 HTML 响应、失败请求及各 frame `readyState`。**严禁写外部 Playwright 脚本，严禁截图做常规验态**。
 
-## 5. 全量 CLI 子命令与 DSH 操作字典
+## 5. 全量命令索引（CLI 详见 [commands.md](commands.md)）
 
-- **项目创建与查看**：`project create [--name --url --category --id]` · `project list` · `project show <项目>`。
-- **项目配置与环境**：`project update <项目> [--name --category --url --environments --active-environment --allow-origin --approve --timeout --page-load --insecure-tls]`。
-- **上下文与资产**：`context <项目> [--limit --cursor --all --knowledge-limit --knowledge-cursor --requirement --source-doc]` · `cases <项目> [--case --kind --module --requirement --query --limit --cursor --all]`。
-- **提交与清理**：`case submit <项目> [--file --plan --update --update-expected --wait --headed --headless]` · `delete case <项目> <ID...>` · `delete run <RUN_ID...>`。
-- **设计与台账**：`plan write <项目> [--file --draft-markdown --expected-cases --deliver-to --source-doc --requirement --overwrite-delivery]` · `plan append <项目> [--file --deliver-to --source-doc --requirement --overwrite-delivery]` · `plan show <项目> [--task-id --strict]` · `plan coverage <项目>`。
-- **复测与标记**：`plan retest <项目> [--task-id --requirement --case]` · `plan link <设计ID> <资产ID>` · `plan mark <设计ID> <通过|失败|未执行> [--note --manual --project]` · `plan sync`。
-- **登录与录制**：`login <项目> [--force --headed --headless]` · `record start <项目> [--as-login --no-login --url --plan --reuse --headed --headless]`。
-- **录制控制**：`record stop [--design --title --module --plan --category --wait]`（正式业务禁用 `--design`） · `record status` · `record undo` · `record cancel`。
-- **快捷 QA 探索**：`qa start [--plan --no-login --headless --headed]` · `qa find <词>` · `qa probe <词>` · `qa act [--click --fill --value --press --open --snapshot]`。
-- **快捷 QA 批跑与收尾**：`qa batch [--file --snapshot --delta]` · `qa verify [--contains --target --screenshot]` · `qa finish [--title --module --category --plan --wait]`。
-- **浏览器与验证码**：`browser [--no-snapshot --delta --recent] <子命令>` · `captcha <图片>`。
-- **原子断言 `check`**：`check <类型> [目标] [预期] [--attribute --timeout --stable-for --mode --from-json --value-kind --tolerance --pagination-json --variables-targets-json --variables-json]`。
-- **回放执行**：`run <项目> [--case --engine --kind --candidate --mode --parallel --pool --api-only --inputs --environment --account --headed --headless --async]` · `run-status <RUN_ID> [--brief --wait]`。
-- **取证与报告**：`failure-context <项目> [--run --execution-attempt --case]` · `report <项目> [--out --full --allow-partial]` · `task-report <报告ID> [--retry --deliver-to --requirement --overwrite-delivery]`。
-- **定时调度查询**：`schedule list [--project --offset --limit --all]` · `schedule show <任务>` · `schedule create [--file]` · `schedule update <任务> [--file]`。
-- **定时调度控制**：`schedule run <任务> [--idempotency-key]` · `schedule pause <任务> [--expected-revision]` · `schedule resume <任务> [--expected-revision]` · `schedule delete <任务>`。
-- **导出与打包**：`export postman <项目> [--out]` · `export scripts <项目> [--out]` · `pack [项目...] [--out --full]` · `import <包> [--overwrite]`。
-- **同步与数据仓库**：`sync scan` · `sync status` · `sync export <项目> [--case --out]` · `sync import <包> [--overwrite]` · `data status` · `data import <源> [--target]` · `data export [--out]`。
-- **凭据与服务**：`secret set <名> <值>` · `secret list` · `secret delete <名>` · `dashboard [--role dev|center --host --port --headed --headless]` · `doctor [--launch]` · `verify`。
-- **日志、偏好与演示**：`logs [--tail --level --category --run --project --session-filter --since]` · `settings [--browser system|bundled]` · `demo [--url]`。
+
+
+
+
+- **设计与台账**：`plan write <项目> [--file --draft-markdown --expected-cases --deliver-to --source-doc --requirement --overwrite-delivery]` · `plan append <项目> [--file --deliver-to --source-doc --requirement --overwrite-delivery]`。
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 - **DSH 只读与任务**：`autoskill_read`（`context|run|report|operation|knowledge`）；
   `autoskill_task`（`binding.put|binding.select|scope.set|inventory.scan|inventory.next|design.generate|design.append|design.review|case.submit|coverage.status|coverage.gaps|regression.prepare|run.start|run.cancel|report.build|report.retry|knowledge.upsert`）。
 - **DSH 浏览器动作**：`open|navigate|goto|reload|back|forward|snapshot|discover|diag|click|dblclick|hover|focus|fill|type|select|check|uncheck|press|upload|drag|wait|assert|dialog|captcha|auth-transfer|tab`。

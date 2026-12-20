@@ -4,6 +4,7 @@ import * as taskMarkdown from './task-markdown.mts';
 import * as taskReportData from './task-report-data.mts';
 
 export const KINDS = Object.freeze({
+  requirement_deviation: '需求偏差（实现与需求不符）',
   business: '业务断言失败（待定位）',
   script_locator: '脚本或定位器问题（非产品缺陷）',
   execution: '执行或环境阻塞（非产品缺陷）',
@@ -55,6 +56,16 @@ interface BugObservation {
   attempts: Record<string, unknown>[];
 }
 
+interface RequirementDeviationMeta extends Record<string, unknown> {
+  flagged?: unknown;
+  type?: unknown;
+  req_id?: unknown;
+  requirement_expected?: unknown;
+  observed_actual?: unknown;
+  evidence_ref?: unknown;
+  source?: unknown;
+}
+
 interface ObservedIssue {
   id: string;
   case_id: unknown;
@@ -64,6 +75,8 @@ interface ObservedIssue {
   kinds: BugKind[];
   resolved: boolean;
   is_product_bug: boolean;
+  is_deviation: boolean;
+  deviation: RequirementDeviationMeta | null;
   final_status: string;
   observations: BugObservation[];
   run_ids: unknown[];
@@ -101,36 +114,40 @@ interface LogicalCaseGroup {
   items: CaseObservationItem[];
 }
 
-const SCRIPT_LOCATOR_CATEGORIES = new Set(['locator_not_found', 'entry_not_found', 'missing_variable']);
+const SCRIPT_LOCATOR_CATEGORIES = new Set(['locator_not_found', 'entry_not_found', 'missing_variable', 'script_locator']);
+const SCRIPT_LOCATOR_REASON_RE = /\bSyntaxError\b|is not a valid selector|invalid selector|querySelector(?:All)?.*failed|shadow.*(?:SyntaxError|selector)/i;
 const EXECUTION_CATEGORIES = new Set(['timeout', 'environment', 'missing_secret', 'unauthorized_origin', 'blocked']);
 const PRODUCT_BUG_KINDS = new Set<BugKind>(['business', 'unverified', 'recording', 'historical']);
 
 const LABELS_MAP: Record<string, string> = taskMarkdown.LABELS;
 
-function valueString(value: unknown): string {
-  return Array.isArray(value) || isRecord(value) ? JSON.stringify(value) : String(value);
-}
-
-function formatText(value: unknown, limit = 600): string {
-  if (value === null || value === undefined || value === '') return '未记录';
-  const original = valueString(value);
-  const shown = taskMarkdown._text(original, limit);
-  return shown + (original.length > limit ? '（完整内容见同轮 Excel）' : '');
+function extractRequirementDeviation(item: CaseObservationItem | null | undefined, definition?: Record<string, unknown> | null): RequirementDeviationMeta | null {
+  const def = definition ?? (isRecord(item?.definition) ? item.definition : null);
+  const ext = def && isRecord(def.extensions) ? def.extensions : null;
+  const candidate = (ext && isRecord(ext.requirement_deviation) ? ext.requirement_deviation : null)
+    ?? (isRecord(item?.requirement_deviation) ? item.requirement_deviation : null);
+  return candidate && candidate.flagged === true ? (candidate as RequirementDeviationMeta) : null;
 }
 
 function classify(item: CaseObservationItem): BugKind | null {
+  if (extractRequirementDeviation(item)) return 'requirement_deviation';
   const result = item.result || {};
   const historical = item.historical_result || {};
   if (historical.status === 'Fail' || historical.business_status === 'Fail') return 'historical';
   const category = String(result.category || '').trim();
-  if (SCRIPT_LOCATOR_CATEGORIES.has(category)) return 'script_locator';
+  const reasonText = String(result.reason || item.note || '');
+  if (SCRIPT_LOCATOR_CATEGORIES.has(category) || SCRIPT_LOCATOR_REASON_RE.test(reasonText)) return 'script_locator';
   if (EXECUTION_CATEGORIES.has(category) || result.status === 'Blocked') return 'execution';
   const business = result.detail?.business_status;
   if (item.result && taskReportData.observationVerdict(item as unknown as Parameters<typeof taskReportData.observationVerdict>[0]) === 'Fail') {
     if (!item.evidence_valid) return 'unverified';
     return business === 'Fail' || category === 'assertion_failed' || item.manual_mark ? 'business' : 'execution';
   }
-  return item.recording_result?.status === 'Fail' ? 'recording' : null;
+  const def = isRecord(item.definition) ? item.definition : null;
+  const defExt = def && isRecord(def.extensions) ? def.extensions : null;
+  const recResult = (isRecord(item.recording_result) ? item.recording_result : null)
+    ?? (defExt && isRecord(defExt.recording_result) ? defExt.recording_result : null);
+  return recResult?.status === 'Fail' ? 'recording' : null;
 }
 
 function listEntries(detail: Record<string, unknown> | null | undefined, key: string): unknown[] {
@@ -189,8 +206,12 @@ export function issues(snapshot: TaskSnapshot): ObservedIssue[] {
     }
     if (!failing.length) continue;
     const kinds = [...new Set(failing.map(([, k]) => k))];
-    const resolved = group.final_status === 'Pass';
-    const isProductBug = !resolved && kinds.some((k) => PRODUCT_BUG_KINDS.has(k));
+    const deviation = extractRequirementDeviation(null, group.definition)
+      ?? failing.map(([item]) => extractRequirementDeviation(item, group.definition)).find((d) => d !== null)
+      ?? null;
+    const isDeviation = kinds.includes('requirement_deviation') || deviation !== null;
+    const resolved = !isDeviation && group.final_status === 'Pass';
+    const isProductBug = !resolved && !isDeviation && kinds.some((k) => PRODUCT_BUG_KINDS.has(k));
     found.push({
       id: `BUG-${String(found.length + 1).padStart(3, '0')}`,
       case_id: group.definition.id,
@@ -200,7 +221,9 @@ export function issues(snapshot: TaskSnapshot): ObservedIssue[] {
       kinds,
       resolved,
       is_product_bug: isProductBug,
-      final_status: group.final_status,
+      is_deviation: isDeviation,
+      deviation,
+      final_status: isDeviation ? 'Fail' : group.final_status,
       observations: failing.map(([item, kind]) => buildObservation(item, kind)),
       run_ids: group.run_ids,
       verdicts: group.items.map((item) => taskReportData.observationVerdict(item as unknown as Parameters<typeof taskReportData.observationVerdict>[0])),
@@ -227,6 +250,17 @@ function issueReproduction(issue: ObservedIssue): string {
   return '按同轮 Excel 中本用例版本的步骤、前置条件和对话轮次复现；未提供的步骤不能由运行状态补造';
 }
 
+function valueString(value: unknown): string {
+  return Array.isArray(value) || isRecord(value) ? JSON.stringify(value) : String(value);
+}
+
+function formatText(value: unknown, limit = 600): string {
+  if (value === null || value === undefined || value === '') return '未记录';
+  const original = valueString(value);
+  const shown = taskMarkdown._text(original, limit);
+  return shown + (original.length > limit ? '（完整内容见同轮 Excel）' : '');
+}
+
 function issueLines(issue: ObservedIssue): string[] {
   const checks = issue.observations.flatMap((o) => o.checks);
   const reasons = [...new Set(issue.observations.filter((i) => i.reason).map((i) => String(i.reason)))];
@@ -234,15 +268,29 @@ function issueLines(issue: ObservedIssue): string[] {
   if (!actual.length) {
     actual = issue.observations.filter((i) => i.actual !== null && i.actual !== undefined).map((i) => i.actual);
   }
+  const dev = issue.deviation;
+  const devExpected = typeof dev?.requirement_expected === 'string' && dev.requirement_expected.trim()
+    ? dev.requirement_expected
+    : null;
+  const devActual = typeof dev?.observed_actual === 'string' && dev.observed_actual.trim()
+    ? dev.observed_actual
+    : null;
   const lines = [
     '',
     `## ${issue.id} · ${formatText(issue.title, 160)}`,
     '',
     `- 类型：${issue.kinds.map((k) => KINDS[k]).join('、')}`,
     `- 用例：${formatText(issue.case_id)}；冻结定义 SHA-256：${String(issue.definition_hash)}`,
+    ...(dev
+      ? [
+          `- 需求偏差：${formatText(dev.req_id)}（${formatText(dev.type)}；来源：${formatText(dev.source)}）`,
+          `- 需求预期：${formatText(devExpected ?? issueExpected(issue, checks))}`,
+          `- 实际观测证据：${formatText(devActual ?? (actual.length ? actual : (reasons.length ? reasons : '未记录')))}${dev.evidence_ref ? `（证据引用：${formatText(dev.evidence_ref)}）` : ''}`,
+        ]
+      : []),
     `- 问题摘要：${formatText(reasons.join('；') || '失败检查见下方预期与实际；根因尚未定位')}`,
-    `- 预期：${formatText(issueExpected(issue, checks))}`,
-    `- 实际：${formatText(actual.length ? actual : (reasons.length ? reasons : '未记录'))}`,
+    `- 预期：${formatText(devExpected ?? issueExpected(issue, checks))}`,
+    `- 实际：${formatText(devActual ?? (actual.length ? actual : (reasons.length ? reasons : '未记录')))}`,
     `- 复现线索：${formatText(issueReproduction(issue))}`,
     `- 执行历史：${issue.verdicts.map((v) => LABELS_MAP[v] ?? v).join(' → ')}`,
     `- 证据：运行 ${formatText(issue.run_ids.join('、'))}；详细步骤、检查和证据引用见同轮 Excel 的执行明细`,
@@ -264,8 +312,10 @@ export function render(snapshot: TaskSnapshot, { excelLink = null, excel_link = 
   };
   const stats = summary.istqb;
   const found = issues(snapshot);
-  const productBugs = found.filter((issue) => issue.is_product_bug);
-  const nonBugIssues = found.filter((issue) => !issue.resolved && !issue.is_product_bug);
+  const deviationIssues = found.filter((issue) => !issue.resolved && issue.is_deviation);
+  const productBugs = found.filter((issue) => !issue.is_deviation && issue.is_product_bug);
+  const locatorIssues = found.filter((issue) => !issue.resolved && !issue.is_deviation && !issue.is_product_bug && issue.kinds.includes('script_locator'));
+  const nonBugIssues = found.filter((issue) => !issue.resolved && !issue.is_deviation && !issue.is_product_bug && !issue.kinds.includes('script_locator'));
   const resolvedIssues = found.filter((issue) => issue.resolved);
   const counts: Record<string, number> = {};
   for (const kind of Object.keys(KINDS) as BugKind[]) {
@@ -299,20 +349,28 @@ export function render(snapshot: TaskSnapshot, { excelLink = null, excel_link = 
     `本轮共 ${summary.cases} 个用例版本、${summary.execution_rows} 条结果；问题按用例版本归组，不表示同一根因。`,
     '问题类型区分业务断言、执行环境和录制观察。',
   );
-  if (!productBugs.length && !nonBugIssues.length && !resolvedIssues.length) {
+  if (!deviationIssues.length && !productBugs.length && !locatorIssues.length && !nonBugIssues.length && !resolvedIssues.length) {
     lines.push('本轮没有记录到可列出的失败或阻塞问题；这不等于全部需求均已验证。');
+  }
+  if (deviationIssues.length) {
+    lines.push('', `## 需求偏差（${deviationIssues.length} 条）`);
+    for (const issue of deviationIssues) lines.push(...issueLines(issue));
   }
   if (productBugs.length) {
     lines.push('', `## 产品缺陷候选（${productBugs.length} 条）`);
     for (const issue of productBugs) lines.push(...issueLines(issue));
-  } else if (nonBugIssues.length || resolvedIssues.length) {
-    lines.push('', '本轮未发现未决产品缺陷候选；脚本/环境问题与已复测通过的历史记录见下方分区。');
+  } else if (deviationIssues.length || locatorIssues.length || nonBugIssues.length || resolvedIssues.length) {
+    lines.push('', '本轮未发现未决产品缺陷候选；需求偏差、脚本/环境问题与已复测通过的历史记录见下方分区。');
+  }
+  if (locatorIssues.length) {
+    lines.push('', `## 脚本/定位器问题（非产品缺陷，${locatorIssues.length} 条）`);
+    for (const issue of locatorIssues) lines.push(...issueLines(issue));
   }
   if (nonBugIssues.length && snapshot.kind === 'project') {
     // In a delivery the bug list holds product defects only; cases that do not replay are ours to fix and sit in the report.
     lines.push('', `另有 ${nonBugIssues.length} 条用例没通过回放，属于用例、数据或环境问题，不是产品缺陷：见测试报告的「待修复用例」。`);
   } else if (nonBugIssues.length) {
-    lines.push('', `## 非产品缺陷（脚本/定位器/环境阻塞，${nonBugIssues.length} 条）`);
+    lines.push('', `## 非产品缺陷（环境阻塞，${nonBugIssues.length} 条）`);
     for (const issue of nonBugIssues) lines.push(...issueLines(issue));
   }
   if (resolvedIssues.length) {
@@ -329,8 +387,8 @@ export function render(snapshot: TaskSnapshot, { excelLink = null, excel_link = 
   }
   lines.push('', `[查看同轮 Excel 与完整证据引用](${link})`, '');
   return [lines.join('\n'), {
-    issues: productBugs.length,
-    non_bug_issues: nonBugIssues.length,
+    issues: productBugs.length + deviationIssues.length,
+    non_bug_issues: locatorIssues.length + nonBugIssues.length,
     resolved_issues: resolvedIssues.length,
     total_observed_issues: found.length,
     counts,

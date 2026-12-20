@@ -195,17 +195,26 @@ function caseRunLabel(caseObj: RunnerCase, prerequisite: boolean, isChosen: bool
   return caseObj.title ?? caseObj.id;
 }
 
+type BrowserFailureKind = 'browser_crashed' | 'page_crashed' | 'page_timeout';
+
+interface BatchCrashState {
+  consecutiveBrowserCrashes: number;
+  environmentDown: boolean;
+  quarantinedCases: string[];
+  quarantineReasons: Record<string, string>;
+}
+
 const BROWSER_FAILURE_KINDS = new Set(['browser_crashed', 'page_crashed', 'page_timeout']);
 const MAX_CONSECUTIVE_BROWSER_CRASHES = 3;
 
-function detectOutcomeBrowserFailure(outcome: RunnerOutcome): 'browser_crashed' | 'page_crashed' | 'page_timeout' | null {
+function detectOutcomeBrowserFailure(outcome: RunnerOutcome): BrowserFailureKind | null {
   const cat = String(outcome.category ?? '');
   if (BROWSER_FAILURE_KINDS.has(cat)) {
-    return cat as 'browser_crashed' | 'page_crashed' | 'page_timeout';
+    return cat as BrowserFailureKind;
   }
   const blockerCat = String(outcome.execution_blocker?.category ?? '');
   if (BROWSER_FAILURE_KINDS.has(blockerCat)) {
-    return blockerCat as 'browser_crashed' | 'page_crashed' | 'page_timeout';
+    return blockerCat as BrowserFailureKind;
   }
   if (outcome.status === 'Pass') return null;
   return classifyBrowserFailure(outcome.reason || outcome.actual || '');
@@ -216,8 +225,62 @@ function hasBusinessStepProgress(outcome: RunnerOutcome): boolean {
   return steps.some((step) => step?.status === 'done' && !step.entry);
 }
 
+function prerequisiteBlockedOutcome(
+  brokenId: string,
+  brokenCase: RunnerCase | undefined,
+  brokenOutcome: RunnerOutcome | undefined,
+): RunnerOutcome {
+  const title = brokenCase?.title ?? brokenId;
+  if (brokenOutcome?.quarantined) {
+    const qReason = String(brokenOutcome.quarantine_reason ?? 'browser_failure');
+    return {
+      ...blocked(`前置用例 ${brokenId}「${title}」因浏览器故障（${qReason}）已隔离，本用例未执行`, 'prerequisite_failed'),
+      quarantined: true,
+      quarantine_reason: `prerequisite_quarantined:${qReason}`,
+    };
+  }
+  return blocked(`前置用例 ${brokenId}「${title}」未通过，本用例没有执行`, 'prerequisite_failed');
+}
+
+function applyOutcomeQuarantine(
+  caseId: string,
+  outcome: RunnerOutcome,
+  session: Session,
+  crashState: BatchCrashState,
+): BrowserFailureKind | null {
+  const failureKind = detectOutcomeBrowserFailure(outcome);
+  if (failureKind) {
+    outcome.quarantined = true;
+    outcome.quarantine_reason = failureKind;
+    session._postLoginLive = null;
+    if (!crashState.quarantinedCases.includes(caseId)) {
+      crashState.quarantinedCases.push(caseId);
+    }
+    crashState.quarantineReasons[caseId] = failureKind;
+  } else if (outcome.quarantined && !crashState.quarantinedCases.includes(caseId)) {
+    crashState.quarantinedCases.push(caseId);
+    crashState.quarantineReasons[caseId] = String(outcome.quarantine_reason ?? 'quarantined');
+  }
+  return failureKind;
+}
+
+function updateCrashCircuit(
+  crashState: BatchCrashState,
+  failureKind: BrowserFailureKind | null,
+  hasProgress: boolean,
+): void {
+  if (failureKind === 'browser_crashed' && !hasProgress) {
+    crashState.consecutiveBrowserCrashes += 1;
+    if (crashState.consecutiveBrowserCrashes >= MAX_CONSECUTIVE_BROWSER_CRASHES) {
+      crashState.environmentDown = true;
+    }
+  } else {
+    crashState.consecutiveBrowserCrashes = 0;
+  }
+}
+
 async function executeSinglePlannedCase({
-  run, caseId, prerequisite, isChosen, session, outcomes, pending, counts,
+  run, caseId, prerequisite, isChosen, session, outcomes, pending, counts, crashState,
 }: {
   run: RunnerRecord;
   caseId: string;
@@ -227,22 +290,24 @@ async function executeSinglePlannedCase({
   outcomes: Map<string, RunnerOutcome>;
   pending: Map<string, [boolean, string, number]>;
   counts: RunnerCounts;
-}): Promise<{ failureKind: 'browser_crashed' | 'page_crashed' | 'page_timeout' | null; hasProgress: boolean }> {
+  crashState: BatchCrashState;
+}): Promise<{ failureKind: BrowserFailureKind | null; hasProgress: boolean; broken: boolean }> {
   const caseObj = session.cases[caseId];
-  if (!caseObj) return { failureKind: null, hasProgress: false };
+  if (!caseObj) return { failureKind: null, hasProgress: false, broken: false };
   database.update('runs', run.id, { current: caseRunLabel(caseObj, prerequisite, isChosen) });
   const startedAt = database.now();
   const workerStartedAt = nextWorkerStartedAt();
   const broken = projects.dependsOn(caseObj).find((dep: string) => outcomes.get(dep)?.status !== 'Pass');
   const rawOutcome = broken
-    ? blocked(`前置用例 ${broken}「${session.cases[broken]?.title ?? broken}」未通过，本用例没有执行`, 'prerequisite_failed')
+    ? prerequisiteBlockedOutcome(broken, session.cases[broken], outcomes.get(broken))
     : await session.runOne(caseObj);
   const outcome = await session.summarize(caseObj, rawOutcome);
-  const failureKind = broken ? null : detectOutcomeBrowserFailure(outcome);
-  if (failureKind) {
-    outcome.quarantined = true;
-    outcome.quarantine_reason = failureKind;
-    session._postLoginLive = null;
+  const failureKind = broken
+    ? null
+    : applyOutcomeQuarantine(caseId, outcome, session, crashState);
+  if (broken && outcome.quarantined && !crashState.quarantinedCases.includes(caseId)) {
+    crashState.quarantinedCases.push(caseId);
+    crashState.quarantineReasons[caseId] = String(outcome.quarantine_reason ?? 'prerequisite_quarantined');
   }
   outcomes.set(caseId, outcome);
   if (caseObj.extensions?.postconditions?.length) {
@@ -261,7 +326,7 @@ async function executeSinglePlannedCase({
     counts[bucket] += 1;
     database.update('runs', run.id, counts);
   }
-  return { failureKind, hasProgress: hasBusinessStepProgress(outcome) };
+  return { failureKind, hasProgress: hasBusinessStepProgress(outcome), broken: Boolean(broken) };
 }
 
 function resolveFinalRunStatus(interrupted: boolean, counts: RunnerCounts): string {
@@ -496,15 +561,18 @@ async function runIsolatedParallelUiCase(
     }
     return outcome;
   } catch (error) {
-    const [, detail] = ui.classify(error, worker as unknown as UiDriver);
-    return blocked(`并发上下文执行失败：${detail}`, 'environment');
+    const [classifiedCategory, detail] = ui.classify(error, worker as unknown as UiDriver);
+    const browserFailureKind = (BROWSER_FAILURE_KINDS.has(classifiedCategory)
+      ? classifiedCategory
+      : classifyBrowserFailure(error)) as BrowserFailureKind | null;
+    return blocked(`并发上下文执行失败：${detail}`, browserFailureKind ?? 'environment');
   } finally {
     if (ownsWorker) await worker.close().catch(() => { /* ignore */ });
   }
 }
 
 async function executeParallelGroup({
-  run, group, chosenSet, session, outcomes, counts, shouldStop,
+  run, group, chosenSet, session, outcomes, counts, crashState, shouldStop,
 }: {
   run: RunnerRecord;
   group: RunnerParallelGroup;
@@ -512,13 +580,14 @@ async function executeParallelGroup({
   session: Session;
   outcomes: Map<string, RunnerOutcome>;
   counts: RunnerCounts;
+  crashState: BatchCrashState;
   shouldStop: () => boolean;
 }): Promise<void> {
   const entries = group.entries;
   if (!entries.length) return;
   const driver = await session.browser();
   const canUseWorker = Boolean(driver && typeof driver.createContextWorker === 'function');
-  const worker = canUseWorker && driver?.createContextWorker ? driver.createContextWorker() : null;
+  let worker: RunnerDriver | null = canUseWorker && driver?.createContextWorker ? driver.createContextWorker() : null;
   let liveUrlAfterPrev = '';
   let prevPassed = false;
   try {
@@ -535,30 +604,58 @@ async function executeParallelGroup({
       const broken = projects.dependsOn(caseObj).find((dep: string) => outcomes.get(dep)?.status !== 'Pass');
       let rawOutcome: RunnerOutcome;
       if (broken) {
-        rawOutcome = blocked(`前置用例 ${broken}「${session.cases[broken]?.title || broken}」未通过，本用例没有执行`, 'prerequisite_failed');
+        rawOutcome = prerequisiteBlockedOutcome(broken, session.cases[broken], outcomes.get(broken));
         prevPassed = false;
         liveUrlAfterPrev = '';
       } else {
-        let canReusePrefix = false;
-        if (worker && idx > 0 && prevPassed && group.prefixLength > 0 && caseObj.risk === 'read') {
-          const curUrl = await Promise.resolve().then(() => worker.url?.() ?? '').catch(() => '');
-          if (curUrl && liveUrlAfterPrev && sameUrl(curUrl, liveUrlAfterPrev)) {
-            canReusePrefix = true;
-          }
+        if (canUseWorker && !worker && driver?.createContextWorker) {
+          worker = driver.createContextWorker();
         }
-        rawOutcome = worker
-          ? await runIsolatedParallelUiCase(session, caseObj, {
-              worker,
-              keepPage: canReusePrefix,
-              skipPrefixCount: canReusePrefix ? group.prefixLength : 0,
-            })
-          : await session.runOne(caseObj);
-        prevPassed = rawOutcome.status === 'Pass';
-        liveUrlAfterPrev = prevPassed && worker
-          ? await Promise.resolve().then(() => worker.url?.() ?? '').catch(() => '')
-          : '';
+        if (canUseWorker && !worker) {
+          // Shared browser disconnected: never fall back to session.runOne() concurrently across groups.
+          rawOutcome = blocked('共享浏览器已断连或崩溃，并发上下文不可重建', 'browser_crashed');
+          prevPassed = false;
+          liveUrlAfterPrev = '';
+        } else {
+          let canReusePrefix = false;
+          if (worker && idx > 0 && prevPassed && group.prefixLength > 0 && caseObj.risk === 'read') {
+            const curUrl = await Promise.resolve().then(() => worker?.url?.() ?? '').catch(() => '');
+            if (curUrl && liveUrlAfterPrev && sameUrl(curUrl, liveUrlAfterPrev)) {
+              canReusePrefix = true;
+            }
+          }
+          rawOutcome = worker
+            ? await runIsolatedParallelUiCase(session, caseObj, {
+                worker,
+                keepPage: canReusePrefix,
+                skipPrefixCount: canReusePrefix ? group.prefixLength : 0,
+              })
+            : await session.runOne(caseObj);
+          prevPassed = rawOutcome.status === 'Pass';
+          liveUrlAfterPrev = prevPassed && worker
+            ? await Promise.resolve().then(() => worker?.url?.() ?? '').catch(() => '')
+            : '';
+        }
       }
       const outcome = await session.summarize(caseObj, rawOutcome);
+      const failureKind = broken
+        ? null
+        : applyOutcomeQuarantine(caseId, outcome, session, crashState);
+      if (broken && outcome.quarantined && !crashState.quarantinedCases.includes(caseId)) {
+        crashState.quarantinedCases.push(caseId);
+        crashState.quarantineReasons[caseId] = String(outcome.quarantine_reason ?? 'prerequisite_quarantined');
+      }
+      if (!broken) {
+        updateCrashCircuit(crashState, failureKind, hasBusinessStepProgress(outcome));
+      }
+      if (failureKind === 'browser_crashed' || failureKind === 'page_crashed') {
+        prevPassed = false;
+        liveUrlAfterPrev = '';
+        if (worker) {
+          await worker.close().catch(() => { /* ignore */ });
+          worker = null;
+        }
+      }
       outcomes.set(caseId, outcome);
       record(run, caseObj, outcome, false, startedAt, {
         caseContext: session.caseContexts.get(caseId) ?? null,
@@ -589,8 +686,12 @@ async function runCases(
   const pending = new Map<string, [boolean, string, number]>();
   const chosenSet = new Set<string>(chosen);
   let interrupted = false;
-  let environmentDown = false;
-  let consecutiveBrowserCrashes = 0;
+  const crashState: BatchCrashState = {
+    consecutiveBrowserCrashes: 0,
+    environmentDown: false,
+    quarantinedCases: [],
+    quarantineReasons: {},
+  };
   const plan = buildExecutionPlanForSession(chosen, session);
 
   const dependedOnIds = new Set<string>(
@@ -613,33 +714,32 @@ async function runCases(
       interrupted = true;
       break;
     }
-    const { failureKind, hasProgress } = await executeSinglePlannedCase({
-      run, caseId, prerequisite, isChosen: chosenSet.has(caseId), session, outcomes, pending, counts,
+    const { failureKind, hasProgress, broken } = await executeSinglePlannedCase({
+      run, caseId, prerequisite, isChosen: chosenSet.has(caseId), session, outcomes, pending, counts, crashState,
     });
-    if (failureKind === 'browser_crashed' && !hasProgress) {
-      consecutiveBrowserCrashes += 1;
-      if (consecutiveBrowserCrashes >= MAX_CONSECUTIVE_BROWSER_CRASHES) {
-        environmentDown = true;
-        break;
-      }
-    } else {
-      consecutiveBrowserCrashes = 0;
+    if (!broken) {
+      updateCrashCircuit(crashState, failureKind, hasProgress);
+      if (crashState.environmentDown) break;
     }
   }
 
-  if (!interrupted && !environmentDown && parallelPlan.length > 0) {
+  if (!interrupted && !crashState.environmentDown && parallelPlan.length > 0) {
     const concurrency = caseReplayConcurrency();
     const firstParallel = parallelPlan[0];
     if (parallelPlan.length === 1 && firstParallel) {
       const [caseId, prerequisite] = firstParallel;
-      await executeSinglePlannedCase({
-        run, caseId, prerequisite, isChosen: chosenSet.has(caseId), session, outcomes, pending, counts,
+      const { failureKind, hasProgress, broken } = await executeSinglePlannedCase({
+        run, caseId, prerequisite, isChosen: chosenSet.has(caseId), session, outcomes, pending, counts, crashState,
       });
+      if (!broken) {
+        updateCrashCircuit(crashState, failureKind, hasProgress);
+      }
     } else {
       await session.browser();
       const groups = groupParallelCasesByPrefix(parallelPlan, session);
       const limit = await loadConcurrencyLimiter(Math.max(1, concurrency));
       const checkStop = (): boolean => {
+        if (crashState.environmentDown) return true;
         const live = dbOne('SELECT cancel FROM runs WHERE id = ?', [run.id]) as { cancel?: number | boolean } | null;
         if (!live || live.cancel) {
           interrupted = true;
@@ -650,7 +750,7 @@ async function runCases(
       await Promise.all(groups.map((group) => limit(async () => {
         if (checkStop()) return;
         await executeParallelGroup({
-          run, group, chosenSet, session, outcomes, counts, shouldStop: checkStop,
+          run, group, chosenSet, session, outcomes, counts, crashState, shouldStop: checkStop,
         });
       })));
     }
@@ -659,10 +759,22 @@ async function runCases(
   await finalizePendingPostconditions(run, plan, pending, outcomes, session, taskStateMod);
   recomputeRunCounts(chosen, outcomes, counts);
   database.update('runs', run.id, counts);
-  if (environmentDown) {
+  if (crashState.quarantinedCases.length > 0) {
+    runtimeLog.warn('runner', 'run.quarantine', {
+      run_id: run.id,
+      project_id: run.project_id,
+      meta: {
+        environment_down: crashState.environmentDown,
+        quarantined_count: crashState.quarantinedCases.length,
+        quarantined_cases: crashState.quarantinedCases,
+        reasons: crashState.quarantineReasons,
+      },
+    });
+  }
+  if (crashState.environmentDown) {
     return {
       status: 'Blocked',
-      reason: `environment_down: 连续 ${MAX_CONSECUTIVE_BROWSER_CRASHES} 条用例在无业务步骤进展前触发 browser_crashed，已熔断批次`,
+      reason: `environment_down: 连续 ${MAX_CONSECUTIVE_BROWSER_CRASHES} 条用例在无业务步骤进展前触发 browser_crashed，已熔断批次（已隔离 ${crashState.quarantinedCases.length} 条）`,
     };
   }
   return { status: resolveFinalRunStatus(interrupted, counts), reason: '' };

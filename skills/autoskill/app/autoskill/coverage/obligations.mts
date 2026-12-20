@@ -7,6 +7,7 @@ export interface OutOfScopeEntry {
   target: string;
   reason: string;
   has_valid_reason: boolean;
+  evidence?: Record<string, unknown>;
 }
 
 export interface FeatureKindConflict {
@@ -37,6 +38,7 @@ export interface FeatureRecord {
   constraints_unknown: boolean;
   out_of_scope: boolean;
   out_of_scope_reason: string;
+  out_of_scope_evidence?: Record<string, unknown>;
   kind_conflicts?: FeatureKindConflict[];
 }
 
@@ -55,10 +57,15 @@ export interface ScenarioObligation {
   input: string;
   expected: string;
   source: string;
+  page?: string;
+  route?: string;
+  page_url?: string;
+  module?: string;
   mandatory: boolean;
   designed: boolean;
   out_of_scope: boolean;
   out_of_scope_reason: string;
+  out_of_scope_evidence?: Record<string, unknown>;
   has_valid_out_of_scope_reason: boolean;
 }
 
@@ -71,8 +78,13 @@ export interface BoundaryObligation {
   value: string;
   rule: string;
   source: string;
+  page?: string;
+  route?: string;
+  page_url?: string;
+  module?: string;
   out_of_scope: boolean;
   out_of_scope_reason: string;
+  out_of_scope_evidence?: Record<string, unknown>;
   has_valid_out_of_scope_reason: boolean;
 }
 
@@ -83,8 +95,13 @@ export interface EquivalenceObligation {
   partition_type: string;
   label: string;
   source: string;
+  page?: string;
+  route?: string;
+  page_url?: string;
+  module?: string;
   out_of_scope: boolean;
   out_of_scope_reason: string;
+  out_of_scope_evidence?: Record<string, unknown>;
   has_valid_out_of_scope_reason: boolean;
 }
 
@@ -98,6 +115,7 @@ export interface RequirementObligation {
   source: string;
   out_of_scope: boolean;
   out_of_scope_reason: string;
+  out_of_scope_evidence?: Record<string, unknown>;
   has_valid_out_of_scope_reason: boolean;
 }
 
@@ -204,6 +222,7 @@ interface BoundaryCandidate {
   source?: unknown;
   out_of_scope?: unknown;
   out_of_scope_reason?: unknown;
+  out_of_scope_evidence?: unknown;
 }
 
 interface EquivalenceCandidate {
@@ -215,6 +234,7 @@ interface EquivalenceCandidate {
   source?: unknown;
   out_of_scope?: unknown;
   out_of_scope_reason?: unknown;
+  out_of_scope_evidence?: unknown;
 }
 
 export const FEATURE_KIND_MAP: Readonly<Record<string, FeatureKind>> = Object.freeze({
@@ -321,11 +341,15 @@ export const SCENARIO_TYPE_MAP: Readonly<Record<string, string>> = Object.freeze
   forbidden: '无权限',
 });
 
-const INVALID_REASON_PATTERN = /^(?:未说明原因|无|暂无|待定|待确认|未知|none|n\/a|na|tbd|todo|unknown|-+|—+)$/i;
+const INVALID_REASON_PATTERN = /^(?:未说明原因|无|暂无|待定|待确认|未知|跳过|不测|不测试|暂不测试|先不测试|以后再测|无需测试|不用测试|不想测|测试|测试一下|忽略|略过|none|n\/a|na|tbd|todo|unknown|skip|skipped|ignore|ignored|later|defer|deferred|placeholder|reason|test(?:ing|\d+)?|not[\s_-]*applicable|out[\s_-]*of[\s_-]*scope|-+|—+|\.+)$/i;
+const STRUCTURED_EVIDENCE_KEYS = ['http_status', 'external_origin', 'probe_receipt', 'screenshot', 'log_hash', 'evidence_ref', 'status'] as const;
+const REPEATED_FILLER_RE = /^(.)\1{5,}$|^(.{2,3})\2{1,}$/;
 const UNKNOWN_RULE_PATTERN = /^(?:未知|待确认|不明确|unknown|tbd|\?+)$/i;
 const BOUND_KEYS = [
   'min', 'max', 'min_length', 'max_length', 'minLength', 'maxLength',
-  'minlength', 'maxlength', 'minDate', 'maxDate', 'minSize', 'maxSize', 'maxFiles',
+  'minlength', 'maxlength', 'minDate', 'maxDate', 'min_date', 'max_date',
+  'minSize', 'maxSize', 'max_size', 'maxFileSize', 'max_size_bytes', 'maxFiles',
+  'pattern', 'accept',
 ];
 const TOGGLE_ON_NAME = /(开启|启用|打开|选中|默认|切换[为到至]?|进入|turn\s*on|enable|toggle[_\s-]*on|\bchecked\b)/i;
 const TOGGLE_OFF_NAME = /(关闭|禁用|取消|切回|退出|恢复|收起|移除|turn\s*off|disable|toggle[_\s-]*off|\bunchecked\b)/i;
@@ -390,10 +414,61 @@ function hasExplicitBoundConstraint(constraint: unknown): boolean {
   });
 }
 
-export function isValidOutOfScopeReason(reason: unknown): boolean {
+const VALID_EXCLUSION_STATUSES = new Set([
+  'unreachable',
+  'external',
+  'error',
+  'blocked',
+  'not_found',
+  'forbidden',
+  'unauthorized',
+  'timeout',
+  'offline',
+  'deprecated',
+  'retired',
+  'unsupported',
+  'out_of_scope',
+  'closed_shadow',
+  'non_html',
+]);
+
+function hasStructuredExclusionEvidence(evidence: unknown): boolean {
+  if (!isRecord(evidence)) return false;
+  const httpStatus = evidence.http_status;
+  if (typeof httpStatus === 'number' && Number.isFinite(httpStatus) && (httpStatus === 0 || httpStatus >= 400)) {
+    return true;
+  }
+  if (typeof httpStatus === 'string' && /^\d{3}$/.test(httpStatus.trim()) && Number(httpStatus.trim()) >= 400) {
+    return true;
+  }
+  for (const key of STRUCTURED_EVIDENCE_KEYS) {
+    if (key === 'http_status' || key === 'status') continue;
+    const val = evidence[key];
+    if (typeof val === 'string' && val.trim().length > 0) return true;
+  }
+  const status = evidence.status;
+  if (typeof status === 'number' && Number.isFinite(status) && (status === 0 || status >= 400)) {
+    return true;
+  }
+  if (typeof status === 'string') {
+    const norm = status.trim().toLowerCase();
+    if (VALID_EXCLUSION_STATUSES.has(norm)) return true;
+    if (/^\d{3}$/.test(norm) && Number(norm) >= 400) return true;
+  }
+  return false;
+}
+
+export function isValidOutOfScopeReason(reason: unknown, evidence?: unknown): boolean {
   const text = cleanText(reason);
-  if (text.replace(/\s+/g, '').length < 6) return false;
-  return !INVALID_REASON_PATTERN.test(text);
+  const compact = text.replace(/\s+/g, '');
+  if (compact.length === 0) return false;
+  if (INVALID_REASON_PATTERN.test(text)) return false;
+  if (hasStructuredExclusionEvidence(evidence)) return true;
+  if (compact.length < 6) return false;
+  if (REPEATED_FILLER_RE.test(compact)) return false;
+  if (/^[\d\p{P}\p{S}]+$/u.test(compact)) return false;
+  if (new Set(compact.toLowerCase()).size < 4) return false;
+  return true;
 }
 
 function parseOutOfScopeItem(item: unknown): OutOfScopeEntry | null {
@@ -406,10 +481,12 @@ function parseOutOfScopeItem(item: unknown): OutOfScopeEntry | null {
   const target = cleanText(item.target ?? item.id ?? item.name ?? item.feature_id ?? item.scenario_id);
   if (!target) return null;
   const reason = cleanText(item.reason ?? item.out_of_scope_reason) || '未说明原因';
+  const evidence = isRecord(item.evidence) ? item.evidence : undefined;
   return {
     target,
     reason,
-    has_valid_reason: isValidOutOfScopeReason(reason),
+    has_valid_reason: isValidOutOfScopeReason(reason, evidence),
+    ...(evidence ? { evidence } : {}),
   };
 }
 
@@ -502,6 +579,11 @@ function createFeatureRecord(
     constraints_unknown: hasUnknown,
     out_of_scope: Boolean(raw.out_of_scope) || cleanText(raw.status) === 'out_of_scope',
     out_of_scope_reason: cleanText(raw.out_of_scope_reason ?? raw.reason),
+    ...(isRecord(raw.out_of_scope_evidence)
+      ? { out_of_scope_evidence: raw.out_of_scope_evidence }
+      : (isRecord(raw.evidence) && (Boolean(raw.out_of_scope) || cleanText(raw.status) === 'out_of_scope')
+        ? { out_of_scope_evidence: raw.evidence }
+        : {})),
   };
 }
 
@@ -583,6 +665,12 @@ function mergeFeatureIntoExisting(
     if (!existing.out_of_scope_reason) {
       existing.out_of_scope_reason = cleanText(raw.out_of_scope_reason ?? raw.reason);
     }
+    if (!existing.out_of_scope_evidence) {
+      const ev = isRecord(raw.out_of_scope_evidence)
+        ? raw.out_of_scope_evidence
+        : (isRecord(raw.evidence) ? raw.evidence : undefined);
+      if (ev) existing.out_of_scope_evidence = ev;
+    }
   }
 }
 
@@ -613,18 +701,42 @@ function upsertFeature(map: Map<string, FeatureRecord>, raw: unknown, source: st
   if (existing) mergeFeatureIntoExisting(existing, raw, source, designedFlag);
 }
 
-function ingestInventoryControls(map: Map<string, FeatureRecord>, inventory: unknown): void {
+function buildInventoryPageMetaMap(inventory: unknown): Map<string, { page: string; module: string }> {
+  const pageMap = new Map<string, { page: string; module: string }>();
+  const pages = isRecord(inventory) && Array.isArray(inventory.pages) ? inventory.pages : [];
+  for (const raw of pages) {
+    if (!isRecord(raw)) continue;
+    const pid = cleanText(raw.page_id ?? raw.id);
+    const page = cleanText(raw.sample_url ?? raw.url ?? raw.route_pattern ?? raw.route ?? raw.page);
+    const mod = cleanText(raw.module);
+    if (pid && (page || mod)) {
+      pageMap.set(pid, { page: page || pid, module: mod });
+    }
+  }
+  return pageMap;
+}
+
+function ingestInventoryControls(
+  map: Map<string, FeatureRecord>,
+  inventory: unknown,
+  pageMetaMap: Map<string, { page: string; module: string }>,
+): void {
   const controls = isRecord(inventory) && Array.isArray(inventory.controls) ? inventory.controls : [];
   for (const ctrl of controls) {
     if (!isRecord(ctrl) || ctrl.in_global_nav === true) continue;
     const fid = cleanText(ctrl.feature_id);
     if (!fid) continue;
     const ctrlLabel = cleanText(ctrl.label ?? ctrl.name ?? ctrl.control_id);
+    const pid = cleanText(ctrl.page_id);
+    const pageMeta = pid ? pageMetaMap.get(pid) : undefined;
+    const resolvedPage = cleanText(ctrl.page_url ?? ctrl.url ?? ctrl.route ?? ctrl.page) || pageMeta?.page || pid;
+    const resolvedModule = cleanText(ctrl.module) || pageMeta?.module || '';
     upsertFeature(map, {
       feature_id: fid,
       name: ctrlLabel || fid,
       kind: ctrl.role === 'text' && !ctrl.input_type ? 'display' : (ctrl.role === 'textbox' ? 'input' : ctrl.input_type || ctrl.role || ctrl.tag),
-      page_id: ctrl.page_id,
+      page: resolvedPage,
+      module: resolvedModule,
       controls: ctrlLabel ? [ctrlLabel] : [],
       options: ctrl.options,
       constraints: ctrl.constraints,
@@ -714,13 +826,21 @@ export function deriveFeatureObligations({
   outOfScope = [],
 }: DeriveFeatureObligationsInput = {}): FeatureObligation[] {
   const map = new Map<string, FeatureRecord>();
+  const pageMetaMap = buildInventoryPageMetaMap(inventory);
   const invFeatures = Array.isArray(inventory)
     ? inventory
     : (isRecord(inventory) && Array.isArray(inventory.features) ? inventory.features : []);
   for (const feat of invFeatures) {
-    upsertFeature(map, feat, 'inventory', false);
+    if (isRecord(feat)) {
+      const pid = cleanText(feat.page_id);
+      const pageMeta = pid ? pageMetaMap.get(pid) : undefined;
+      const enriched = pageMeta && !feat.page && !feat.route && !feat.url && !feat.page_url
+        ? { ...feat, page: pageMeta.page, ...(feat.module || !pageMeta.module ? {} : { module: pageMeta.module }) }
+        : feat;
+      upsertFeature(map, enriched, 'inventory', false);
+    }
   }
-  ingestInventoryControls(map, inventory);
+  ingestInventoryControls(map, inventory, pageMetaMap);
 
   const scopeItems = Array.isArray(scope)
     ? scope
@@ -735,6 +855,7 @@ export function deriveFeatureObligations({
       source: item.source || 'scope',
       out_of_scope: item.out_of_scope,
       out_of_scope_reason: item.out_of_scope_reason,
+      ...(isRecord(item.out_of_scope_evidence) ? { out_of_scope_evidence: item.out_of_scope_evidence } : {}),
     }, 'scope', false);
   }
 
@@ -750,11 +871,13 @@ export function deriveFeatureObligations({
     const oosMatch = findOutOfScopeMatch(outOfScope, [feat.feature_id, feat.name, feat.page]);
     const excluded = feat.out_of_scope || Boolean(oosMatch);
     const reason = feat.out_of_scope_reason || oosMatch?.reason || '';
+    const evidence = feat.out_of_scope_evidence ?? oosMatch?.evidence;
     results.push({
       ...feat,
       out_of_scope: excluded,
       out_of_scope_reason: excluded ? (reason || '未说明原因') : '',
-      has_valid_out_of_scope_reason: excluded ? isValidOutOfScopeReason(reason) : true,
+      ...(excluded && evidence ? { out_of_scope_evidence: evidence } : {}),
+      has_valid_out_of_scope_reason: excluded ? isValidOutOfScopeReason(reason, evidence) : true,
     });
   }
 
@@ -961,13 +1084,30 @@ function collectDeclaredScenariosByFeature(
   return byFeature;
 }
 
+function featureLocationMeta(feat: FeatureObligation | undefined): {
+  page?: string;
+  route?: string;
+  page_url?: string;
+  module?: string;
+} {
+  if (!feat) return {};
+  const page = cleanText(feat.page);
+  const mod = cleanText(feat.module);
+  return {
+    ...(page ? { page, route: page, page_url: page } : {}),
+    ...(mod && mod !== '未分组' ? { module: mod } : {}),
+  };
+}
+
 function buildScenarioObligationEntry(
   feat: FeatureObligation,
   slot: RequiredSlot,
   matched: DeclaredScenario | null,
   excluded: boolean,
   reason: string,
+  evidence?: Record<string, unknown>,
 ): ScenarioObligation {
+  const loc = featureLocationMeta(feat);
   if (matched) {
     return {
       scenario_id: matched.scenario_id,
@@ -980,11 +1120,13 @@ function buildScenarioObligationEntry(
       input: matched.input,
       expected: matched.expected,
       source: matched.source || feat.source,
+      ...loc,
       mandatory: true,
       designed: true,
       out_of_scope: excluded,
       out_of_scope_reason: excluded ? (reason || '未说明原因') : '',
-      has_valid_out_of_scope_reason: excluded ? isValidOutOfScopeReason(reason) : true,
+      ...(excluded && evidence ? { out_of_scope_evidence: evidence } : {}),
+      has_valid_out_of_scope_reason: excluded ? isValidOutOfScopeReason(reason, evidence) : true,
     };
   }
   return {
@@ -998,11 +1140,13 @@ function buildScenarioObligationEntry(
     input: '',
     expected: '',
     source: feat.source,
+    ...loc,
     mandatory: true,
     designed: false,
     out_of_scope: excluded,
     out_of_scope_reason: excluded ? (reason || '未说明原因') : '',
-    has_valid_out_of_scope_reason: excluded ? isValidOutOfScopeReason(reason) : true,
+    ...(excluded && evidence ? { out_of_scope_evidence: evidence } : {}),
+    has_valid_out_of_scope_reason: excluded ? isValidOutOfScopeReason(reason, evidence) : true,
   };
 }
 
@@ -1031,11 +1175,12 @@ export function deriveScenarioObligations({
       ]);
       const excluded = feat.out_of_scope || Boolean(oosMatch);
       const reason = feat.out_of_scope_reason || oosMatch?.reason || '';
+      const evidence = feat.out_of_scope_evidence ?? oosMatch?.evidence;
       if (matched) {
         matchedIds.add(matched.scenario_id);
         emittedScenarioIds.add(matched.scenario_id);
       }
-      obligations.push(buildScenarioObligationEntry(feat, slot, matched, excluded, reason));
+      obligations.push(buildScenarioObligationEntry(feat, slot, matched, excluded, reason, evidence));
     }
 
     for (const sc of declared) {
@@ -1044,6 +1189,7 @@ export function deriveScenarioObligations({
       const oosMatch = findOutOfScopeMatch(outOfScope, [sc.scenario_id, sc.name, `${feat.feature_id}:${sc.scenario_type}`]);
       const excluded = feat.out_of_scope || Boolean(oosMatch);
       const reason = feat.out_of_scope_reason || oosMatch?.reason || '';
+      const evidence = feat.out_of_scope_evidence ?? oosMatch?.evidence;
       obligations.push({
         scenario_id: sc.scenario_id,
         slot_key: sc.scenario_id,
@@ -1055,11 +1201,13 @@ export function deriveScenarioObligations({
         input: sc.input,
         expected: sc.expected,
         source: sc.source || feat.source,
+        ...featureLocationMeta(feat),
         mandatory: false,
         designed: true,
         out_of_scope: excluded,
         out_of_scope_reason: excluded ? (reason || '未说明原因') : '',
-        has_valid_out_of_scope_reason: excluded ? isValidOutOfScopeReason(reason) : true,
+        ...(excluded && evidence ? { out_of_scope_evidence: evidence } : {}),
+        has_valid_out_of_scope_reason: excluded ? isValidOutOfScopeReason(reason, evidence) : true,
       });
     }
   }
@@ -1073,6 +1221,44 @@ function isKnownNumericBound(val: unknown): boolean {
   if (UNKNOWN_RULE_PATTERN.test(cleanText(val))) return false;
   const num = Number(val);
   return Number.isFinite(num);
+}
+
+function roundBoundNumber(value: number): number {
+  return Number.isFinite(value) ? Number(value.toPrecision(12)) : value;
+}
+
+function isDateLikeBound(val: unknown): string {
+  const text = cleanText(val);
+  if (!text || UNKNOWN_RULE_PATTERN.test(text)) return '';
+  if (/^\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2})?/.test(text)) return text;
+  if (/^\d{4}-\d{2}$/.test(text)) return text;
+  if (/^\d{4}-W\d{2}$/i.test(text)) return text;
+  if (/^\d{2}:\d{2}$/.test(text)) return text;
+  return '';
+}
+
+function shiftObligationDate(raw: string, delta: -1 | 1): string {
+  const full = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
+  if (full) {
+    return new Date(Date.UTC(Number(full[1]), Number(full[2]) - 1, Number(full[3]) + delta)).toISOString().slice(0, 10);
+  }
+  const month = /^(\d{4})-(\d{2})$/.exec(raw);
+  if (month) {
+    return new Date(Date.UTC(Number(month[1]), Number(month[2]) - 1 + delta, 1)).toISOString().slice(0, 7);
+  }
+  const time = /^(\d{2}):(\d{2})$/.exec(raw);
+  if (time) {
+    const total = Number(time[1]) * 60 + Number(time[2]) + delta;
+    if (total >= 0 && total < 1440) {
+      return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
+    }
+  }
+  const week = /^(\d{4})-W(\d{2})$/i.exec(raw);
+  if (week) {
+    const next = Number(week[2]) + delta;
+    if (next >= 1 && next <= 52) return `${week[1]}-W${String(next).padStart(2, '0')}`;
+  }
+  return delta < 0 ? `<${raw}` : `>${raw}`;
 }
 
 function boundariesFromConstraint(feature: FeatureObligation, constraint: unknown, index: number): BoundaryCandidate[] {
@@ -1091,20 +1277,60 @@ function boundariesFromConstraint(feature: FeatureObligation, constraint: unknow
       source: cleanText(constraint.source) || feature.source,
     });
   };
+  const rawStep = isKnownNumericBound(constraint.step) ? Number(constraint.step) : NaN;
+  const step = Number.isFinite(rawStep) && rawStep > 0 ? rawStep : 1;
   if (isKnownNumericBound(constraint.min)) {
     const minVal = Number(constraint.min);
+    const belowMin = roundBoundNumber(minVal - step);
     addPoint('min', `最小值(${minVal})`, minVal);
-    addPoint('below_min', `小于最小值(${minVal - 1})`, minVal - 1);
+    addPoint('below_min', `小于最小值(${belowMin})`, belowMin);
+  } else {
+    const minDate = isDateLikeBound(constraint.minDate ?? constraint.min_date ?? constraint.min);
+    if (minDate) {
+      addPoint('date_min', `最小日期(${minDate})`, minDate);
+      addPoint('date_before_min', `早于最小日期(${shiftObligationDate(minDate, -1)})`, shiftObligationDate(minDate, -1));
+    }
   }
   if (isKnownNumericBound(constraint.max)) {
     const maxVal = Number(constraint.max);
+    const aboveMax = roundBoundNumber(maxVal + step);
     addPoint('max', `最大值(${maxVal})`, maxVal);
-    addPoint('above_max', `大于最大值(${maxVal + 1})`, maxVal + 1);
+    addPoint('above_max', `大于最大值(${aboveMax})`, aboveMax);
+  } else {
+    const maxDate = isDateLikeBound(constraint.maxDate ?? constraint.max_date ?? constraint.max);
+    if (maxDate) {
+      addPoint('date_max', `最大日期(${maxDate})`, maxDate);
+      addPoint('date_after_max', `晚于最大日期(${shiftObligationDate(maxDate, 1)})`, shiftObligationDate(maxDate, 1));
+    }
   }
   const minLen = constraint.min_length ?? constraint.minLength ?? constraint.minlength;
   const maxLen = constraint.max_length ?? constraint.maxLength ?? constraint.maxlength;
-  if (isKnownNumericBound(minLen)) addPoint('min_len', `最小长度(${Number(minLen)})`, Number(minLen));
-  if (isKnownNumericBound(maxLen)) addPoint('max_len', `最大长度(${Number(maxLen)})`, Number(maxLen));
+  if (isKnownNumericBound(minLen)) {
+    const minLenVal = Number(minLen);
+    if (minLenVal > 0) addPoint('below_min_len', `长度小于最小长度(${minLenVal - 1})`, minLenVal - 1);
+    addPoint('min_len', `最小长度(${minLenVal})`, minLenVal);
+  }
+  if (isKnownNumericBound(maxLen)) {
+    const maxLenVal = Number(maxLen);
+    addPoint('max_len', `最大长度(${maxLenVal})`, maxLenVal);
+    if (maxLenVal >= 0) addPoint('above_max_len', `长度大于最大长度(${maxLenVal + 1})`, maxLenVal + 1);
+  }
+  const pattern = cleanText(constraint.pattern);
+  if (pattern && !UNKNOWN_RULE_PATTERN.test(pattern)) {
+    addPoint('pattern_invalid', `不符合正则(${pattern})`, pattern);
+  }
+  const accept = cleanText(constraint.accept);
+  if (accept && !UNKNOWN_RULE_PATTERN.test(accept)) {
+    const tokens = accept.split(',').map((t) => t.trim().toLowerCase()).filter(Boolean);
+    if (!tokens.some((t) => t === '*' || t === '*/*')) {
+      addPoint('invalid_accept', `不在允许类型(${accept})`, accept);
+    }
+  }
+  const maxSize = constraint.max_size_bytes ?? constraint.maxSize ?? constraint.max_size ?? constraint.maxFileSize;
+  const maxSizeText = cleanText(maxSize);
+  if (maxSizeText && !UNKNOWN_RULE_PATTERN.test(maxSizeText)) {
+    addPoint('file_oversize', `超过大小上限(${maxSizeText})`, maxSizeText);
+  }
   if (out.length === 0 && cleanText(constraint.rule) && !UNKNOWN_RULE_PATTERN.test(cleanText(constraint.rule))) {
     addPoint('rule', cleanText(constraint.rule), '');
   }
@@ -1128,6 +1354,7 @@ export function deriveBoundaryObligations({
     const oosMatch = findOutOfScopeMatch(outOfScope, [item.id, item.label, item.feature_id, item.scenario_id]);
     const excluded = Boolean(feat?.out_of_scope) || Boolean(item.out_of_scope) || Boolean(oosMatch);
     const reason = feat?.out_of_scope_reason || cleanText(item.out_of_scope_reason) || oosMatch?.reason || '';
+    const evidence = feat?.out_of_scope_evidence ?? (isRecord(item.out_of_scope_evidence) ? item.out_of_scope_evidence : undefined) ?? oosMatch?.evidence;
     map.set(item.id, {
       id: item.id,
       feature_id: cleanText(item.feature_id) || '',
@@ -1137,9 +1364,11 @@ export function deriveBoundaryObligations({
       value: cleanText(item.value) || '',
       rule: cleanText(item.rule) || feat?.rules || '',
       source: cleanText(item.source) || feat?.source || 'design',
+      ...featureLocationMeta(feat),
       out_of_scope: excluded,
       out_of_scope_reason: excluded ? (reason || '未说明原因') : '',
-      has_valid_out_of_scope_reason: excluded ? isValidOutOfScopeReason(reason) : true,
+      ...(excluded && evidence ? { out_of_scope_evidence: evidence } : {}),
+      has_valid_out_of_scope_reason: excluded ? isValidOutOfScopeReason(reason, evidence) : true,
     });
   };
 
@@ -1232,6 +1461,7 @@ export function deriveEquivalenceObligations({
     const oosMatch = findOutOfScopeMatch(outOfScope, [item.id, item.label, item.feature_id, item.scenario_id]);
     const excluded = Boolean(feat?.out_of_scope) || Boolean(item.out_of_scope) || Boolean(oosMatch);
     const reason = feat?.out_of_scope_reason || cleanText(item.out_of_scope_reason) || oosMatch?.reason || '';
+    const evidence = feat?.out_of_scope_evidence ?? (isRecord(item.out_of_scope_evidence) ? item.out_of_scope_evidence : undefined) ?? oosMatch?.evidence;
     map.set(item.id, {
       id: item.id,
       feature_id: cleanText(item.feature_id) || '',
@@ -1239,9 +1469,11 @@ export function deriveEquivalenceObligations({
       partition_type: cleanText(item.partition_type) || 'valid',
       label: cleanText(item.label) || item.id,
       source: cleanText(item.source) || feat?.source || 'design',
+      ...featureLocationMeta(feat),
       out_of_scope: excluded,
       out_of_scope_reason: excluded ? (reason || '未说明原因') : '',
-      has_valid_out_of_scope_reason: excluded ? isValidOutOfScopeReason(reason) : true,
+      ...(excluded && evidence ? { out_of_scope_evidence: evidence } : {}),
+      has_valid_out_of_scope_reason: excluded ? isValidOutOfScopeReason(reason, evidence) : true,
     });
   };
 
@@ -1335,6 +1567,28 @@ export function deriveEquivalenceObligations({
   return [...map.values()];
 }
 
+function isSyntheticPlaceholderRequirement(
+  id: string,
+  rec: Record<string, unknown>,
+  defaultSource: string,
+): boolean {
+  const upper = id.toUpperCase();
+  const source = cleanText(rec.source || defaultSource).toLowerCase();
+  if (upper === 'REQ-RECORDED' && source !== 'spec' && source !== 'prd') {
+    return true;
+  }
+  if (
+    upper === 'SELENIUM'
+    && source !== 'spec'
+    && source !== 'prd'
+    && !cleanText(rec.description)
+    && (!Array.isArray(rec.acceptance_criteria) || rec.acceptance_criteria.length === 0)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function deriveRequirementObligations({
   requirements = null,
   scope = null,
@@ -1345,12 +1599,15 @@ export function deriveRequirementObligations({
   const addReq = (raw: unknown, defaultSource: string): void => {
     const rec = typeof raw === 'string' ? { id: raw, title: raw } : raw;
     if (!isRecord(rec)) return;
-    const id = cleanText(rec.id ?? rec.requirement_id);
+    const id = cleanText(rec.id ?? rec.requirement_id ?? rec.req_id);
     const title = cleanText(rec.title ?? rec.name) || id;
-    if (!id) return;
+    if (!id || isSyntheticPlaceholderRequirement(id, rec, defaultSource)) return;
     const oosMatch = findOutOfScopeMatch(outOfScope, [id, title]);
     const excluded = Boolean(rec.out_of_scope) || Boolean(oosMatch);
     const reason = cleanText(rec.out_of_scope_reason ?? rec.reason) || oosMatch?.reason || '';
+    const evidence = (isRecord(rec.out_of_scope_evidence) ? rec.out_of_scope_evidence : undefined)
+      ?? (excluded && isRecord(rec.evidence) ? rec.evidence : undefined)
+      ?? oosMatch?.evidence;
     const existing = map.get(id);
     if (!existing) {
       map.set(id, {
@@ -1363,7 +1620,8 @@ export function deriveRequirementObligations({
         source: cleanText(rec.source) || defaultSource,
         out_of_scope: excluded,
         out_of_scope_reason: excluded ? (reason || '未说明原因') : '',
-        has_valid_out_of_scope_reason: excluded ? isValidOutOfScopeReason(reason) : true,
+        ...(excluded && evidence ? { out_of_scope_evidence: evidence } : {}),
+        has_valid_out_of_scope_reason: excluded ? isValidOutOfScopeReason(reason, evidence) : true,
       });
       return;
     }
@@ -1381,9 +1639,10 @@ export function deriveRequirementObligations({
     ? scope
     : (isRecord(scope) && Array.isArray(scope.items) ? scope.items : []);
   for (const item of scopeItems) {
-    if (!isRecord(item) || !item.requirement_id) continue;
+    const reqId = isRecord(item) ? cleanText(item.requirement_id ?? item.req_id) : '';
+    if (!isRecord(item) || !reqId) continue;
     addReq({
-      id: item.requirement_id,
+      id: reqId,
       title: item.title,
       module: item.module,
       feature_id: item.feature_id,
@@ -1391,6 +1650,7 @@ export function deriveRequirementObligations({
       source: item.source || 'scope',
       out_of_scope: item.out_of_scope,
       out_of_scope_reason: item.out_of_scope_reason,
+      ...(isRecord(item.out_of_scope_evidence) ? { out_of_scope_evidence: item.out_of_scope_evidence } : {}),
     }, 'scope');
   }
 

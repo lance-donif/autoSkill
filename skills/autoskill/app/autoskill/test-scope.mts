@@ -552,10 +552,10 @@ function wordText(file: string): string {
     .join('\n');
 }
 
-export function readScopeSource(path: unknown, { offset = 0 }: { offset?: number } = {}) {
+export function readScopeSource(path: unknown, { offset = 0, full = false }: { offset?: number; full?: boolean } = {}) {
   const file = String(path || '').trim();
   if (!file || !isAbsolute(file)) {
-    throw new ScopeError('file 需要是用户给的文件的绝对路径（.xlsx 用例表，或 .docx / .md / .txt 需求文档）');
+    throw new ScopeError('file 需要是用户给的文件的绝对路径（.xlsx 用例表，或 .docx / .md / .txt / .csv / .json 需求文档）');
   }
   if (!is_safe_upload_path(file)) throw new ScopeError('这个路径不能读取');
   if (!existsSync(file) || !statSync(file).isFile()) throw new ScopeError(`找不到文件：${file}`);
@@ -584,6 +584,14 @@ export function readScopeSource(path: unknown, { offset = 0 }: { offset?: number
       `文件读不出来（${String(message).slice(0, 160)}）：确认它没有损坏、没有加密`,
     );
   }
+  if (full) {
+    return {
+      kind: 'text',
+      text,
+      total_chars: text.length,
+      source_ext: kind,
+    };
+  }
   const start = Math.max(0, Math.min(Number(offset) || 0, text.length));
   const page = text.slice(start, start + DOCUMENT_PAGE_CHARS);
   const nextOffset = start + page.length;
@@ -591,6 +599,7 @@ export function readScopeSource(path: unknown, { offset = 0 }: { offset?: number
     kind: 'text',
     text: page,
     total_chars: text.length,
+    source_ext: kind,
     ...(nextOffset < text.length ? { next_offset: nextOffset } : {}),
   };
 }

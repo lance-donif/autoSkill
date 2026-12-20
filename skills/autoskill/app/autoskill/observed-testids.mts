@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { readJsonStrict } from './files.mts';
 import { ingestDiscovery } from './inventory/index.mts';
+import { withProjectLock } from './locking.mts';
 import { workspace } from './paths.mts';
 import { warn as logWarn } from './runtime-log.mts';
 import { sessionId } from './task-context.mts';
@@ -77,6 +78,19 @@ interface ObservedRegistry {
   routes: ObservedRoutes;
   controls: ObservedControls;
   sessionRoutes: ObservedSessionRoutes;
+}
+
+export interface ObservedRegistrySnapshot {
+  routes: Record<string, string[]>;
+  controls: Record<string, ObservedControl[]>;
+  sessionRoutes: ObservedSessionRoutes;
+}
+
+export interface ObservedDiff {
+  session: string;
+  routes: Record<string, string[]>;
+  controls: Record<string, ObservedControl[]>;
+  added_session_routes: string[];
 }
 
 interface ObservedEvalResult {
@@ -223,6 +237,15 @@ export function loadObservedTestIds(projectId: string, { root = workspace() }: {
   return { routes, all: collectAllRouteTestIds(routes) };
 }
 
+export function withObservedLock<T>(
+  projectId: string,
+  callback: () => T,
+  { root = workspace() }: { root?: string } = {},
+): T {
+  if (!projectId) return callback();
+  return withProjectLock(projectId, callback, root);
+}
+
 export function recordObservedTestIds(
   projectId: string,
   url: unknown,
@@ -232,13 +255,15 @@ export function recordObservedTestIds(
   if (!projectId || !Array.isArray(testIds) || testIds.length === 0) return null;
   const cleaned = [...new Set(testIds.map((id) => String(id || '').trim()).filter(Boolean))].sort();
   if (!cleaned.length) return null;
-  const { routes, controls, sessionRoutes } = readRegistryData(projectId, root);
-  const key = routeKey(url);
-  const merged = [...new Set([...(Array.isArray(routes[key]) ? routes[key] : []), ...cleaned])].sort();
-  routes[key] = merged;
-  recordSessionRoute(sessionRoutes, session ?? sessionId(), key);
-  writeRegistryData(projectId, routes, controls, sessionRoutes, root);
-  return loadObservedTestIds(projectId, { root });
+  return withProjectLock(projectId, () => {
+    const { routes, controls, sessionRoutes } = readRegistryData(projectId, root);
+    const key = routeKey(url);
+    const merged = [...new Set([...(Array.isArray(routes[key]) ? routes[key] : []), ...cleaned])].sort();
+    routes[key] = merged;
+    recordSessionRoute(sessionRoutes, session || sessionId(), key);
+    writeRegistryData(projectId, routes, controls, sessionRoutes, root);
+    return loadObservedTestIds(projectId, { root });
+  }, root);
 }
 
 function isGlobalNavRef(item: unknown): boolean {
@@ -281,6 +306,154 @@ function normalizeControlList(items: unknown): ObservedControl[] {
   return [...map.values()].sort((a, b) => a.role.localeCompare(b.role) || a.name.localeCompare(b.name));
 }
 
+export function snapshotObservedRegistry(projectId: string, { root = workspace() }: { root?: string } = {}): ObservedRegistrySnapshot {
+  if (!projectId) return { routes: {}, controls: {}, sessionRoutes: {} };
+  const { routes, controls, sessionRoutes } = readRegistryData(projectId, root);
+  const routesCopy: Record<string, string[]> = {};
+  for (const [route, list] of Object.entries(routes)) {
+    if (!Array.isArray(list)) continue;
+    routesCopy[route] = [...new Set(list.map((id) => String(id || '').trim()).filter(Boolean))].sort();
+  }
+  const controlsCopy: Record<string, ObservedControl[]> = {};
+  for (const [route, list] of Object.entries(controls)) {
+    controlsCopy[route] = normalizeControlList(list);
+  }
+  const sessCopy: ObservedSessionRoutes = {};
+  for (const [sess, list] of Object.entries(sessionRoutes)) {
+    sessCopy[sess] = [...list];
+  }
+  return { routes: routesCopy, controls: controlsCopy, sessionRoutes: sessCopy };
+}
+
+export function mergeObservedDiff(
+  base: ObservedDiff | null | undefined,
+  before: ObservedRegistrySnapshot,
+  after: ObservedRegistrySnapshot,
+  rawSession: string,
+): ObservedDiff {
+  const session = rawSession.trim();
+  const routesOut: Record<string, Set<string>> = {};
+  const controlsOut: Record<string, Map<string, ObservedControl>> = {};
+  const addedSessRoutes = new Set<string>(Array.isArray(base?.added_session_routes) ? base.added_session_routes : []);
+
+  if (base?.routes) {
+    for (const [route, ids] of Object.entries(base.routes)) {
+      routesOut[route] = new Set(Array.isArray(ids) ? ids : []);
+    }
+  }
+  if (base?.controls) {
+    for (const [route, list] of Object.entries(base.controls)) {
+      const map = new Map<string, ObservedControl>();
+      for (const ctrl of Array.isArray(list) ? list : []) {
+        map.set(`${ctrl.role}::${ctrl.name}`, ctrl);
+      }
+      controlsOut[route] = map;
+    }
+  }
+
+  for (const [route, afterIds] of Object.entries(after.routes)) {
+    const prevSet = new Set(before.routes[route] ?? []);
+    for (const id of afterIds) {
+      if (prevSet.has(id)) continue;
+      const bucket = routesOut[route] ?? (routesOut[route] = new Set());
+      bucket.add(id);
+    }
+  }
+  for (const [route, afterList] of Object.entries(after.controls)) {
+    const prevSet = new Set((before.controls[route] ?? []).map((c) => `${c.role}::${c.name}`));
+    for (const ctrl of afterList) {
+      const key = `${ctrl.role}::${ctrl.name}`;
+      if (prevSet.has(key)) continue;
+      const bucket = controlsOut[route] ?? (controlsOut[route] = new Map());
+      bucket.set(key, ctrl);
+    }
+  }
+  if (session) {
+    const prevSess = new Set(before.sessionRoutes[session] ?? []);
+    for (const route of after.sessionRoutes[session] ?? []) {
+      if (!prevSess.has(route)) addedSessRoutes.add(route);
+    }
+  }
+
+  const routes: Record<string, string[]> = {};
+  for (const [route, set] of Object.entries(routesOut)) {
+    if (set.size > 0) routes[route] = [...set].sort();
+  }
+  const controls: Record<string, ObservedControl[]> = {};
+  for (const [route, map] of Object.entries(controlsOut)) {
+    if (map.size > 0) controls[route] = [...map.values()].sort((a, b) => a.role.localeCompare(b.role) || a.name.localeCompare(b.name));
+  }
+  return {
+    session: session || base?.session || '',
+    routes,
+    controls,
+    added_session_routes: [...addedSessRoutes].sort(),
+  };
+}
+
+export function rollbackObservedDiff(
+  projectId: string,
+  diff: ObservedDiff | null | undefined,
+  { root = workspace() }: { root?: string } = {},
+): { removed_testids: number; removed_controls: number; removed_session_routes: number } {
+  if (!projectId || !diff) {
+    return { removed_testids: 0, removed_controls: 0, removed_session_routes: 0 };
+  }
+  return withProjectLock(projectId, () => {
+    const { routes, controls, sessionRoutes } = readRegistryData(projectId, root);
+    const targetSession = typeof diff.session === 'string' ? diff.session.trim() : '';
+    const claimedByOtherSession = (route: string): boolean => {
+      for (const [sess, list] of Object.entries(sessionRoutes)) {
+        if (targetSession && sess === targetSession) continue;
+        if (Array.isArray(list) && list.includes(route)) return true;
+      }
+      return false;
+    };
+
+    let removedTestIds = 0;
+    let removedControls = 0;
+    let removedSessionRoutes = 0;
+
+    for (const [route, addedIds] of Object.entries(diff.routes ?? {})) {
+      if (!Array.isArray(addedIds) || !addedIds.length || !Array.isArray(routes[route])) continue;
+      if (claimedByOtherSession(route)) continue;
+      const drop = new Set(addedIds.map((id) => String(id || '').trim()).filter(Boolean));
+      const kept = routes[route].filter((id) => !drop.has(String(id || '').trim()));
+      removedTestIds += routes[route].length - kept.length;
+      if (kept.length > 0) routes[route] = kept;
+      else Reflect.deleteProperty(routes, route);
+    }
+
+    for (const [route, addedControls] of Object.entries(diff.controls ?? {})) {
+      if (!Array.isArray(addedControls) || !addedControls.length || !Array.isArray(controls[route])) continue;
+      if (claimedByOtherSession(route)) continue;
+      const drop = new Set(addedControls.map((c) => `${String(c.role || '').trim().toLowerCase()}::${String(c.name || '').trim()}`));
+      const existingNorm = normalizeControlList(controls[route]);
+      const kept = existingNorm.filter((c) => !drop.has(`${c.role}::${c.name}`));
+      removedControls += existingNorm.length - kept.length;
+      if (kept.length > 0) controls[route] = kept;
+      else Reflect.deleteProperty(controls, route);
+    }
+
+    if (targetSession && Array.isArray(sessionRoutes[targetSession]) && Array.isArray(diff.added_session_routes)) {
+      const dropRoutes = new Set(diff.added_session_routes.map((r) => String(r || '').trim()).filter(Boolean));
+      const keptRoutes = sessionRoutes[targetSession].filter((r) => !dropRoutes.has(r));
+      removedSessionRoutes += sessionRoutes[targetSession].length - keptRoutes.length;
+      if (keptRoutes.length > 0) sessionRoutes[targetSession] = keptRoutes;
+      else Reflect.deleteProperty(sessionRoutes, targetSession);
+    }
+
+    if (removedTestIds > 0 || removedControls > 0 || removedSessionRoutes > 0) {
+      writeRegistryData(projectId, routes, controls, sessionRoutes, root);
+    }
+    return {
+      removed_testids: removedTestIds,
+      removed_controls: removedControls,
+      removed_session_routes: removedSessionRoutes,
+    };
+  }, root);
+}
+
 function resolveTargetRouteSet(
   activeRoutes: Iterable<unknown> | null | undefined,
   activeSession: unknown,
@@ -301,6 +474,9 @@ function resolveTargetRouteSet(
   const routesForSess = cleanSess ? sessionRoutes[cleanSess] : undefined;
   if (Array.isArray(routesForSess) && routesForSess.length > 0) {
     return new Set(routesForSess);
+  }
+  if (cleanSess && Object.keys(sessionRoutes).length > 0) {
+    return new Set<string>();
   }
   return null;
 }
@@ -346,6 +522,7 @@ function filterRouteControls(
 ) {
   const normalizedControls: Record<string, ObservedControl[]> = {};
   const allControls: Array<ObservedControl & { route: string }> = [];
+  const seenGlobalControls = new Set<string>();
   for (const [route, cleanList] of Object.entries(allNormalizedByRoute)) {
     if (targetRouteSet !== null && !targetRouteSet.has(route)) continue;
     const businessList = globalChromeSet.size > 0
@@ -354,6 +531,9 @@ function filterRouteControls(
     if (!businessList.length) continue;
     normalizedControls[route] = businessList;
     for (const entry of businessList) {
+      const dedupKey = `${entry.role.toLowerCase()}::${entry.name.trim().toLowerCase()}`;
+      if (seenGlobalControls.has(dedupKey)) continue;
+      seenGlobalControls.add(dedupKey);
       allControls.push({ route, role: entry.role, name: entry.name });
     }
   }
@@ -376,7 +556,7 @@ export function loadObservedControls(projectId: string, {
     if (cleanList.length) allNormalizedByRoute[route] = cleanList;
   }
 
-  const activeSession = session ?? sessionId();
+  const activeSession = session || sessionId();
   const targetRouteSet = resolveTargetRouteSet(activeRoutes, activeSession, sessionRoutes);
   const { globalChromeSet, globalChromeControls } = detectGlobalChromeControls(routes, allNormalizedByRoute);
   const { normalizedControls, allControls } = filterRouteControls(allNormalizedByRoute, targetRouteSet, globalChromeSet);
@@ -479,15 +659,17 @@ export function recordObservedControls(projectId: string, url: unknown, refs: un
   const { extracted, skippedGlobalNav } = extractInteractiveObservedRefs(refs as ObservedRecord);
   if (!extracted.length && !skippedGlobalNav) return null;
 
-  const activeSession = session ?? sessionId();
-  const { routes, controls, sessionRoutes } = readRegistryData(projectId, root);
-  const key = routeKey(url);
-  if (extracted.length) {
-    const existing = Array.isArray(controls[key]) ? controls[key] : [];
-    controls[key] = normalizeControlList([...existing, ...extracted]);
-  }
-  recordSessionRoute(sessionRoutes, activeSession, key);
-  writeRegistryData(projectId, routes, controls, sessionRoutes, root);
+  const activeSession = session || sessionId();
+  withProjectLock(projectId, () => {
+    const { routes, controls, sessionRoutes } = readRegistryData(projectId, root);
+    const key = routeKey(url);
+    if (extracted.length) {
+      const existing = Array.isArray(controls[key]) ? controls[key] : [];
+      controls[key] = normalizeControlList([...existing, ...extracted]);
+    }
+    recordSessionRoute(sessionRoutes, activeSession, key);
+    writeRegistryData(projectId, routes, controls, sessionRoutes, root);
+  }, root);
   if (syncInventory) {
     syncObservedToInventory(projectId, url, refs, { root, title, module });
   }

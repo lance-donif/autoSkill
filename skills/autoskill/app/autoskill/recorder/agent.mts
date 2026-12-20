@@ -11,9 +11,12 @@ import * as runtimeLog from '../runtime-log.mts';
 import { exchange, type ExchangeInput } from './transport.mts';
 
 export class AgentError extends Error {
-  constructor(message: string) {
+  code?: string;
+
+  constructor(message: string, code?: string) {
     super(message);
     this.name = 'AgentError';
+    if (typeof code === 'string' && code) this.code = code;
   }
 }
 
@@ -148,9 +151,12 @@ function connection(session: string, args: readonly string[], { launch, stdinTex
 
 function fail(error: unknown, args: readonly string[], options: AgentCallOptions): null {
   const msg = errorMessage(error);
+  const code = error instanceof AgentError
+    ? error.code
+    : (error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' && error.code ? error.code : undefined);
   if (options.check === false) return null;
-  runtimeLog.warn('recorder', 'playwright.failed', { err: msg, meta: { op: args[0] } });
-  throw new AgentError(msg);
+  runtimeLog.warn('recorder', 'playwright.failed', { err: msg, meta: { op: args[0], ...(code ? { code } : {}) } });
+  throw new AgentError(msg, code);
 }
 
 export function call(session: string, args: readonly string[], options: AgentCallOptions = {}): unknown {
@@ -164,7 +170,10 @@ export function call(session: string, args: readonly string[], options: AgentCal
       throw new AgentError(result.stderr?.trim() || `录制器通信进程异常退出（status=${result.status}）`);
     }
     const reply = JSON.parse(result.stdout) as Record<string, unknown>;
-    if (reply.error) throw new AgentError(String(reply.error));
+    if (reply.error) {
+      const replyCode = typeof reply.code === 'string' && reply.code ? reply.code : undefined;
+      throw new AgentError(String(reply.error), replyCode);
+    }
     return reply.data;
   } catch (error) { return fail(error, args, options); }
 }
@@ -175,7 +184,10 @@ export async function callAsync(session: string, args: readonly string[], option
     const signal = options.signal ? AbortSignal.any([timer, options.signal]) : timer;
     signal.throwIfAborted();
     const reply = await exchange(connection(session, args, options), signal);
-    if (reply.error) throw new AgentError(String(reply.error));
+    if (reply.error) {
+      const replyCode = typeof reply.code === 'string' && reply.code ? reply.code : undefined;
+      throw new AgentError(String(reply.error), replyCode);
+    }
     return reply.data;
   } catch (error) { return fail(error, args, options); }
 }

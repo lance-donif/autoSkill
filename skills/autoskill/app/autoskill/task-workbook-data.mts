@@ -84,6 +84,27 @@ export interface LogicalCaseGroup {
   gaps: string[];
 }
 
+export const DEVIATION_TYPES = Object.freeze([
+  'requirement_mismatch',
+  'constraint_conflict',
+  'unimplemented_requirement',
+  'undocumented_behavior',
+] as const);
+export type DeviationType = (typeof DEVIATION_TYPES)[number];
+
+export interface RequirementDeviationRecord {
+  flagged: true;
+  type: DeviationType;
+  req_id: string;
+  requirement_expected: string;
+  observed_actual: string;
+  evidence_ref: string;
+  source: 'runtime_observation' | 'source_reconcile';
+  recorded_at: string;
+}
+
+const DEVIATION_TYPE_SET = new Set<string>(DEVIATION_TYPES);
+
 export interface WorkbookRow {
   id: string;
   name: string;
@@ -102,6 +123,7 @@ export interface WorkbookRow {
   group: LogicalCaseGroup;
   structured_evidence: StructuredEvidence | null | undefined;
   step_mapping: Record<number, number>;
+  deviation: RequirementDeviationRecord | null;
 }
 
 interface SnapshotLike extends Record<string, unknown> {
@@ -517,7 +539,37 @@ function buildProcedure(
   return [stepText, expectedText, mapping];
 }
 
-function buildActual(group: LogicalCaseGroup): string {
+export function extractRequirementDeviation(group: LogicalCaseGroup): RequirementDeviationRecord | null {
+  const candidates: unknown[] = [];
+  for (const item of group.items) {
+    candidates.push(item.requirement_deviation);
+    candidates.push(item.definition?.extensions?.requirement_deviation);
+  }
+  candidates.push(group.definition.extensions?.requirement_deviation);
+  for (let i = candidates.length - 1; i >= 0; i -= 1) {
+    const raw = candidates[i];
+    if (!isRecord(raw) || raw.flagged !== true) continue;
+    const rawType = String(raw.type ?? 'requirement_mismatch').trim();
+    const type: DeviationType = DEVIATION_TYPE_SET.has(rawType)
+      ? (rawType as DeviationType)
+      : 'requirement_mismatch';
+    const source = raw.source === 'source_reconcile' ? 'source_reconcile' : 'runtime_observation';
+    const fallbackRunId = group.run_ids.length > 0 ? (group.run_ids[group.run_ids.length - 1] ?? '') : '';
+    return {
+      flagged: true,
+      type,
+      req_id: String(raw.req_id ?? '').trim(),
+      requirement_expected: String(raw.requirement_expected ?? '').trim(),
+      observed_actual: String(raw.observed_actual ?? '').trim(),
+      evidence_ref: String(raw.evidence_ref ?? fallbackRunId).trim(),
+      source,
+      recorded_at: String(raw.recorded_at ?? '').trim(),
+    };
+  }
+  return null;
+}
+
+function buildActual(group: LogicalCaseGroup, deviation: RequirementDeviationRecord | null = null): string {
   const results: string[] = [];
   const observations: string[] = [];
   const replayed = group.items.some((item) => Boolean(item.result && item.run_id));
@@ -538,7 +590,30 @@ function buildActual(group: LogicalCaseGroup): string {
       results.push(`${item.run_id || ''}：${CONCLUSION_LABELS[conclusionKey] || '未验证'}；${text(value)}`);
     }
   }
-  return [...results, ...observations].join('\n');
+  const baseLines = [...results, ...observations].filter(Boolean);
+  const baseText = baseLines.join('\n');
+  if (!deviation) return baseText;
+  const prefix = `[需求偏差:${deviation.type}] `;
+  const observedTrimmed = deviation.observed_actual;
+  const bodyLines = observedTrimmed && !baseText.includes(observedTrimmed)
+    ? [observedTrimmed, ...baseLines]
+    : baseLines;
+  const seen = new Set<string>();
+  const dedupedLines: string[] = [];
+  for (const chunk of bodyLines) {
+    for (const line of chunk.split(/\r?\n/)) {
+      const normalized = line.trim();
+      if (!normalized) {
+        if (dedupedLines.length > 0 && dedupedLines[dedupedLines.length - 1] !== '') dedupedLines.push('');
+        continue;
+      }
+      if (!seen.has(normalized)) {
+        seen.add(normalized);
+        dedupedLines.push(line);
+      }
+    }
+  }
+  return `${prefix}${dedupedLines.join('\n')}`;
 }
 
 function screenshotReference(value: unknown, item: CaseObservation): string {
@@ -593,20 +668,41 @@ function cleanPreconditions(caseObj: CaseDefinition): string {
   return raw;
 }
 
+function formatEpBvaTag(caseObj: CaseDefinition): string {
+  const ext = caseObj.extensions || {};
+  const parts: string[] = [];
+  const scenarioType = String(caseObj.scenario_type ?? ext.scenario_type ?? '').trim();
+  if (scenarioType) parts.push(scenarioType);
+  const method = String(caseObj.method_tag ?? ext.method ?? '').trim();
+  if (method && !parts.includes(method)) parts.push(method);
+  const eqIds = caseObj.equivalence_ids ?? ext.equivalence_ids;
+  if (Array.isArray(eqIds) && eqIds.length > 0) parts.push(`EP:${eqIds.length}`);
+  const bvaIds = caseObj.boundary_ids ?? ext.boundary_ids;
+  if (Array.isArray(bvaIds) && bvaIds.length > 0) parts.push(`BVA:${bvaIds.length}`);
+  return parts.length > 0 ? `[EP/BVA:${parts.join('/')}]` : '';
+}
+
 function cleanDescription(caseObj: CaseDefinition): string {
   const raw = caseDocument.functionalDescription(caseObj);
+  let base: string;
   if (!raw || PLACEHOLDER_QUALITY_RE.test(raw)) {
     const fallback = String(caseObj?.title || caseObj?.id || '').trim();
     if (!fallback || PLACEHOLDER_QUALITY_RE.test(fallback)) {
       throw new Error(`正式报告质量门禁拦截：用例 ${caseObj?.id || '未知'} 缺少有效的业务测试说明/标题`);
     }
-    return fallback;
+    base = fallback;
+  } else {
+    base = raw;
   }
-  return raw;
+  const tag = formatEpBvaTag(caseObj);
+  return tag && !base.includes('[EP/BVA:') ? `${tag} ${base}` : base;
 }
 
-function resolveVerifiedConclusion(group: LogicalCaseGroup): string {
+function resolveVerifiedConclusion(group: LogicalCaseGroup, deviation: RequirementDeviationRecord | null = null): string {
   const statusKey = group.conclusion_status || group.status || 'NotRun';
+  if (deviation) {
+    return CONCLUSION_LABELS.Fail!;
+  }
   const ev = group.structured_evidence;
   if (statusKey === 'Pass') {
     const hasProof = Boolean(
@@ -659,9 +755,16 @@ function buildRow(
   const author = String(metadata.author || '').trim() || 'autoSkill';
   const preconditions = cleanPreconditions(caseObj);
   const description = cleanDescription(caseObj);
-  const verdict = resolveVerifiedConclusion(group);
+  const deviation = extractRequirementDeviation(group);
+  const verdict = resolveVerifiedConclusion(group, deviation);
 
   const remarks = metadata.remarks ? [text(metadata.remarks)] : [];
+  if (deviation) {
+    remarks.push(`需求偏差：是（${deviation.req_id || '未标注需求ID'}；${deviation.type}）`);
+    if (deviation.evidence_ref) {
+      remarks.push(`观测证据：${deviation.evidence_ref}`);
+    }
+  }
   const priority = String(caseObj.priority || metadata.priority || '').trim();
   if (priority) remarks.push(`优先级：${PRIORITY_LABELS[priority] ?? priority}`);
   if (metadata.needs_reverify) remarks.push(`需重验：${String(metadata.reverify_reason || '规则或文案已更新')}`);
@@ -705,7 +808,7 @@ function buildRow(
     steps,
     expected,
     author,
-    actual: buildActual(group),
+    actual: buildActual(group, deviation),
     conclusion: verdict,
     executor: metadata.executor || '',
     environment: collectRowEnvironment(group),
@@ -714,6 +817,7 @@ function buildRow(
     group,
     structured_evidence: group.structured_evidence,
     step_mapping: mapping,
+    deviation,
   };
 }
 

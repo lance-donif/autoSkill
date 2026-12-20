@@ -1,4 +1,6 @@
 // Playwright driver for the shared UI replay loop.
+import { readFileSync } from 'node:fs';
+import { basename } from 'node:path';
 import { chromium } from 'playwright-core';
 import type { Browser, BrowserContext, ElementHandle, Frame, JSHandle, LaunchOptions, Page, Request } from 'playwright-core';
 import {
@@ -18,6 +20,9 @@ import {
   isSensitiveInputSpec,
   READ_FORM_CONTROL_VALUE_FN,
   READ_SAFE_INPUT_VALUE_FN,
+  splitSelectorChain,
+  stripOuterQuotes,
+  translateChainTestIdSegment as translateTestIdSegment,
 } from '../core/target-semantics.mts';
 import * as sessions from '../sessions.mts';
 import {
@@ -81,6 +86,312 @@ export { closeWarmBrowserPool, DOM_JS, scrollTargetIntoView, setWarmBrowserPoolE
 
 type NodeActionMethod = (options?: { timeout?: number }) => Promise<void>;
 
+const MAX_DIALOG_HISTORY = 50;
+
+export interface ObservedDialogEvent {
+  readonly type: string;
+  readonly message: string;
+  readonly action: 'accept' | 'dismiss';
+  readonly promptText: string | null;
+  readonly matched: boolean;
+  readonly ts: number;
+}
+
+function hasChainedSelector(locator: LocatorSpec): boolean {
+  return locator.by === 'css' && typeof locator.value === 'string' && splitSelectorChain(locator.value).length > 1;
+}
+
+function toStringSelectorList(raw: unknown): string[] {
+  if (typeof raw === 'string') {
+    return splitSelectorChain(raw);
+  }
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue;
+    for (const part of splitSelectorChain(entry)) {
+      out.push(part);
+    }
+  }
+  return out;
+}
+
+function toScopeHopLocator(rawHop: string): LocatorSpec {
+  const trimmed = rawHop.trim();
+  if (/^testid=/i.test(trimmed)) {
+    return { by: 'testid', value: stripOuterQuotes(trimmed.slice(7)) };
+  }
+  return { by: 'css', value: trimmed.replace(/^css=/i, '').trim() };
+}
+
+function normalizeContextFromScopeFields(locator: LocatorSpec): LocatorContextSegment[] {
+  if (Array.isArray(locator.context) && locator.context.length > 0) {
+    return [...locator.context];
+  }
+  const derived: LocatorContextSegment[] = [];
+  for (const frameSel of toStringSelectorList(locator.frame_path)) {
+    derived.push({ kind: 'frame', locators: [toScopeHopLocator(frameSel)] });
+  }
+  if (!hasChainedSelector(locator)) {
+    for (const shadowSel of toStringSelectorList(locator.shadow_path)) {
+      derived.push({ kind: 'shadow', locators: [toScopeHopLocator(shadowSel)] });
+    }
+  }
+  return derived;
+}
+
+async function queryChainedInRoot(root: JSHandle, rawSelector: string): Promise<ElementHandle[]> {
+  const parts = splitSelectorChain(rawSelector);
+  try {
+    const result = await root.evaluateHandle((startRoot, segments) => {
+      interface ChainNode {
+        nodeType?: number;
+        tagName?: string;
+        textContent?: string | null;
+        shadowRoot?: ChainNode | null;
+        contentDocument?: ChainNode | null;
+        querySelectorAll?: (sel: string) => ArrayLike<ChainNode>;
+        getAttribute?: (name: string) => string | null;
+        children?: ArrayLike<ChainNode>;
+      }
+      const norm = (s: unknown): string => String(s ?? '').replace(/\s+/g, ' ').trim();
+      const stripQuotes = (s: string): string => {
+        if (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))) {
+          return s.slice(1, -1);
+        }
+        return s;
+      };
+      const queryOneScope = (scope: ChainNode, rawSeg: string): ChainNode[] => {
+        if (!scope || typeof scope.querySelectorAll !== 'function') return [];
+        const seg = rawSeg.replace(/^css=/i, '').trim();
+        if (!seg) return [];
+        if (seg.startsWith('text=')) {
+          const rawNeedle = seg.slice(5).trim();
+          const exact = (rawNeedle.startsWith('"') && rawNeedle.endsWith('"')) || (rawNeedle.startsWith("'") && rawNeedle.endsWith("'"));
+          const needle = norm(stripQuotes(rawNeedle));
+          const all = Array.from(scope.querySelectorAll('*'));
+          const hits = (el: ChainNode): boolean => {
+            if (/^(SCRIPT|STYLE|NOSCRIPT)$/.test(String(el.tagName || ''))) return false;
+            const txt = norm(el.textContent);
+            return exact ? txt === needle : txt.includes(needle);
+          };
+          return all.filter((el) => hits(el) && !Array.from(el.children || []).some((ch) => hits(ch)));
+        }
+        if (seg.startsWith('testid=')) {
+          const id = stripQuotes(seg.slice(7).trim());
+          return Array.from(scope.querySelectorAll('*')).filter((el) => el.getAttribute?.('data-testid') === id);
+        }
+        const hasTextMatch = /^(.*):has-text\((["'])(.*?)\2\)$/.exec(seg);
+        if (hasTextMatch) {
+          const base = (hasTextMatch[1] || '*').trim() || '*';
+          const needle = norm(hasTextMatch[3]).toLowerCase();
+          return Array.from(scope.querySelectorAll(base)).filter((el) => norm(el.textContent).toLowerCase().includes(needle));
+        }
+        return Array.from(scope.querySelectorAll(seg));
+      };
+      const queryFromNode = (node: ChainNode, seg: string): ChainNode[] => {
+        const out: ChainNode[] = [];
+        const seen = new Set<ChainNode>();
+        const pushUnique = (items: ChainNode[]): void => {
+          for (const item of items) {
+            if (!seen.has(item)) {
+              seen.add(item);
+              out.push(item);
+            }
+          }
+        };
+        if (node.nodeType === 9 || node.nodeType === 11) {
+          pushUnique(queryOneScope(node, seg));
+          return out;
+        }
+        if (node.shadowRoot) {
+          pushUnique(queryOneScope(node.shadowRoot, seg));
+        }
+        pushUnique(queryOneScope(node, seg));
+        return out;
+      };
+      let current: ChainNode[] = [startRoot as ChainNode];
+      for (let i = 0; i < segments.length; i += 1) {
+        const seg = segments[i] ?? '';
+        const nextSet = new Set<ChainNode>();
+        const next: ChainNode[] = [];
+        for (const scope of current) {
+          for (const matched of queryFromNode(scope, seg)) {
+            if (nextSet.has(matched)) continue;
+            nextSet.add(matched);
+            if (i < segments.length - 1 && (matched.tagName === 'IFRAME' || matched.tagName === 'FRAME')) {
+              try {
+                if (matched.contentDocument) {
+                  next.push(matched.contentDocument);
+                  continue;
+                }
+              } catch {
+                // Cross-origin frame handled by Playwright locator fallback.
+              }
+            }
+            next.push(matched);
+          }
+        }
+        current = next;
+        if (!current.length) break;
+      }
+      return current;
+    }, parts);
+    try {
+      const props = await result.getProperties();
+      const elements: ElementHandle[] = [];
+      for (const handle of props.values()) {
+        const el = handle.asElement();
+        if (el) elements.push(el);
+        else await handle.dispose();
+      }
+      return elements;
+    } finally {
+      await result.dispose();
+    }
+  } catch (error) {
+    const rawMsg = error instanceof Error ? error.message : String(error);
+    const message = rawMsg.split(/\r?\n/)[0] ?? rawMsg;
+    throw new StepError(LOCATOR, `定位读取失败：${message}`);
+  }
+}
+
+async function queryViaPlaywrightLocator(frame: Frame, locator: LocatorSpec): Promise<ElementHandle[]> {
+  if (!hasChainedSelector(locator) || typeof locator.value !== 'string' || typeof frame.locator !== 'function') {
+    return [];
+  }
+  try {
+    const normalized = splitSelectorChain(locator.value).map(translateTestIdSegment).join(' >> ');
+    return await frame.locator(normalized).elementHandles();
+  } catch (error) {
+    const rawMsg = error instanceof Error ? error.message : String(error);
+    const message = rawMsg.split(/\r?\n/)[0] ?? rawMsg;
+    throw new StepError(LOCATOR, `定位读取失败：${message}`);
+  }
+}
+
+async function scrollIntoScrollableAncestors(node: ElementHandle): Promise<boolean> {
+  try {
+    return Boolean(await node.evaluate((rawEl) => {
+      interface ScrollNode {
+        nodeType?: number;
+        parentElement?: ScrollNode | null;
+        getRootNode?: () => { host?: ScrollNode | null } | null;
+        ownerDocument?: { defaultView?: { getComputedStyle: (el: ScrollNode) => { overflowX: string; overflowY: string } } | null };
+        getBoundingClientRect: () => { top: number; bottom: number; left: number; right: number; width: number; height: number };
+        scrollIntoView: (opts?: { block?: string; inline?: string; behavior?: string }) => void;
+      }
+      const el = rawEl as unknown as ScrollNode;
+      const win = el.ownerDocument?.defaultView;
+      if (!win) return false;
+      const rect = el.getBoundingClientRect();
+      if (!rect.width && !rect.height) return false;
+      let cur: ScrollNode | null = el.parentElement || el.getRootNode?.()?.host || null;
+      let clipped = false;
+      while (cur && cur.nodeType === 1) {
+        const style = win.getComputedStyle(cur);
+        const scrollY = /^(auto|scroll|overlay)$/.test(style.overflowY);
+        const scrollX = /^(auto|scroll|overlay)$/.test(style.overflowX);
+        if (scrollY || scrollX) {
+          const ar = cur.getBoundingClientRect();
+          if (
+            (scrollY && (rect.top < ar.top || rect.bottom > ar.bottom))
+            || (scrollX && (rect.left < ar.left || rect.right > ar.right))
+          ) {
+            clipped = true;
+            break;
+          }
+        }
+        cur = cur.parentElement || cur.getRootNode?.()?.host || null;
+      }
+      if (clipped) {
+        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        return true;
+      }
+      return false;
+    }));
+  } catch {
+    return false;
+  }
+}
+
+async function setFileInputFilesViaFallback(
+  context: BrowserContext | null,
+  page: Page | null,
+  node: ElementHandle,
+  files: string[],
+): Promise<boolean> {
+  const isFileInput = await node.evaluate((el) => {
+    const elem = el as {
+      tagName?: string;
+      getAttribute?: (name: string) => string | null;
+      namespaceURI?: string | null;
+    } | null;
+    if (!elem) return false;
+    const isInput = String(elem.tagName || '').toLowerCase() === 'input';
+    const isHtmlNs = !elem.namespaceURI || elem.namespaceURI === 'http://www.w3.org/1999/xhtml';
+    return isInput && isHtmlNs && String(elem.getAttribute?.('type') || '').toLowerCase() === 'file';
+  }).catch(() => false);
+  if (!isFileInput) return false;
+
+  if (context && page && typeof context.newCDPSession === 'function') {
+    const tempKey = `__autoskillUploadEl_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    const tagged = await node.evaluate((el, key) => {
+      const topWin = (el as { ownerDocument?: { defaultView?: { top?: Record<string, unknown> | null } | null } }).ownerDocument?.defaultView?.top;
+      if (!topWin) return false;
+      topWin[key] = el;
+      return true;
+    }, tempKey).catch(() => false);
+    if (tagged) {
+      let cdp: Awaited<ReturnType<BrowserContext['newCDPSession']>> | null = null;
+      try {
+        cdp = await context.newCDPSession(page);
+        const evalRes = await cdp.send('Runtime.evaluate', { expression: `globalThis[${JSON.stringify(tempKey)}]` });
+        const objectId = evalRes.result?.objectId;
+        if (objectId) {
+          await cdp.send('DOM.setFileInputFiles', { files, objectId });
+          return true;
+        }
+      } catch {
+        // Fall through to DataTransfer fallback for restricted/cross-origin frames.
+      } finally {
+        await page.evaluate((key) => {
+          delete (globalThis as Record<string, unknown>)[key];
+        }, tempKey).catch(() => undefined);
+        await cdp?.detach().catch(() => undefined);
+      }
+    }
+  }
+
+  const payloads = files.map((filePath) => ({
+    name: basename(filePath),
+    bytes: Array.from(readFileSync(filePath)),
+  }));
+  await node.evaluate((el, items) => {
+    interface DtLike {
+      items: { add(file: unknown): void };
+      files: unknown;
+    }
+    const g = globalThis as unknown as {
+      DataTransfer: new () => DtLike;
+      File: new (parts: Uint8Array[], name: string) => unknown;
+      Event: new (type: string, init?: { bubbles?: boolean }) => unknown;
+    };
+    const input = el as unknown as {
+      files: unknown;
+      dispatchEvent: (ev: unknown) => boolean;
+    };
+    const dt = new g.DataTransfer();
+    for (const item of items) {
+      dt.items.add(new g.File([new Uint8Array(item.bytes)], item.name));
+    }
+    input.files = dt.files;
+    input.dispatchEvent(new g.Event('input', { bubbles: true }));
+    input.dispatchEvent(new g.Event('change', { bubbles: true }));
+  }, payloads);
+  return true;
+}
+
 export class PlaywrightAction {
   page: Page;
   tabs: PlaywrightTabManager;
@@ -141,7 +452,9 @@ export class PlaywrightDriver {
   private _networkEntries: NetworkEntry[];
   private _inFlightRequests: Set<Request>;
   private _trackedPages: WeakSet<Page>;
-  private _pendingDialog: PendingDialog | null = null;
+  private _pendingDialogs: PendingDialog[] = [];
+  private _dialogHistory: ObservedDialogEvent[] = [];
+  private _unhandledDialogs: ObservedDialogEvent[] = [];
   private _pageCrashed = false;
 
   declare storage_state: PlaywrightDriver['storageState'];
@@ -176,6 +489,27 @@ export class PlaywrightDriver {
 
   get isPooledBrowser(): boolean {
     return Boolean(this._pooledSlot);
+  }
+
+  get dialogHistory(): readonly ObservedDialogEvent[] {
+    return this._dialogHistory.map((entry) => ({ ...entry }));
+  }
+
+  get unhandledDialogs(): readonly ObservedDialogEvent[] {
+    return this._unhandledDialogs.map((entry) => ({ ...entry }));
+  }
+
+  private _recordDialogEvent(event: ObservedDialogEvent): void {
+    this._dialogHistory.push(event);
+    if (this._dialogHistory.length > MAX_DIALOG_HISTORY) {
+      this._dialogHistory.splice(0, this._dialogHistory.length - MAX_DIALOG_HISTORY);
+    }
+    if (!event.matched) {
+      this._unhandledDialogs.push(event);
+      if (this._unhandledDialogs.length > MAX_DIALOG_HISTORY) {
+        this._unhandledDialogs.splice(0, this._unhandledDialogs.length - MAX_DIALOG_HISTORY);
+      }
+    }
   }
 
   createContextWorker(): PlaywrightDriver | null {
@@ -422,19 +756,44 @@ export class PlaywrightDriver {
         })();`,
       );
     }
-    this._pendingDialog = null;
+    this._pendingDialogs = [];
+    this._dialogHistory = [];
+    this._unhandledDialogs = [];
     this.context.on('dialog', (dialog) => {
-      const next = this._pendingDialog;
-      this._pendingDialog = null;
-      if (next?.response === 'dismiss') {
-        dialog.dismiss().catch(() => { /* ignore */ });
-      } else {
-        const promptText = next?.promptText;
+      const dialogType = String(dialog.type?.() || 'dialog');
+      const dialogMessage = String(dialog.message?.() || '');
+      const next = this._pendingDialogs.shift();
+      if (next) {
+        const isDismiss = next.response === 'dismiss';
+        const promptText = next.promptText;
         const acceptText = promptText !== null && promptText !== undefined
           ? String(promptText)
-          : (dialog.type() === 'prompt' ? dialog.defaultValue() : undefined);
-        dialog.accept(acceptText).catch(() => { /* ignore */ });
+          : (dialogType === 'prompt' ? dialog.defaultValue() : undefined);
+        this._recordDialogEvent({
+          type: dialogType,
+          message: dialogMessage,
+          action: isDismiss ? 'dismiss' : 'accept',
+          promptText: isDismiss ? null : (acceptText ?? null),
+          matched: true,
+          ts: Date.now(),
+        });
+        const pending = isDismiss ? dialog.dismiss() : dialog.accept(acceptText);
+        pending.catch(() => { /* ignore closed dialog */ });
+        return;
       }
+      // Never silently auto-accept unexpected alert/confirm/prompt dialogs.
+      // Only accept beforeunload so navigation/teardown does not deadlock.
+      const fallbackAction: 'accept' | 'dismiss' = dialogType === 'beforeunload' ? 'accept' : 'dismiss';
+      this._recordDialogEvent({
+        type: dialogType,
+        message: dialogMessage,
+        action: fallbackAction,
+        promptText: null,
+        matched: false,
+        ts: Date.now(),
+      });
+      const settled = fallbackAction === 'accept' ? dialog.accept() : dialog.dismiss();
+      settled.catch(() => { /* ignore closed dialog */ });
     });
     this.context.on('page', (p) => this._bindPageNetwork(p));
     this.context.setDefaultTimeout(this.timeoutMs);
@@ -487,6 +846,7 @@ export class PlaywrightDriver {
     const slot = this._pooledSlot;
     this._pooledSlot = null;
     try {
+      this._pendingDialogs = [];
       if (this.context) {
         await this.context.close().catch(() => { /* ignore closed context */ });
         this.context = null;
@@ -576,6 +936,9 @@ export class PlaywrightDriver {
   }
 
   static async _query(root: JSHandle, locator: LocatorSpec): Promise<ElementHandle[]> {
+    if (hasChainedSelector(locator) && typeof locator.value === 'string') {
+      return queryChainedInRoot(root, locator.value);
+    }
     return queryElements(root, locator);
   }
 
@@ -723,15 +1086,13 @@ export class PlaywrightDriver {
     }
   }
 
-  async _root(path: readonly LocatorContextSegment[]): Promise<[Frame, JSHandle]> {
-    let frame: Frame = path.length === 0 ? this._activeFrame() : this._requirePage().mainFrame();
-    let root: JSHandle;
-    try {
-      root = await frame.evaluateHandle(() => (globalThis as unknown as DomGlobalScope).document);
-    } catch (error) {
-      const name = error instanceof Error ? error.name : 'Error';
-      throw new StepError(LOCATOR, `定位上下文读取失败：${name}`);
-    }
+  private async _resolveFromRoot(
+    startFrame: Frame,
+    startRoot: JSHandle,
+    path: readonly LocatorContextSegment[],
+  ): Promise<[Frame, JSHandle]> {
+    let frame = startFrame;
+    let root = startRoot;
     try {
       for (let i = 0; i < path.length; i += 1) {
         const index = i + 1;
@@ -814,9 +1175,23 @@ export class PlaywrightDriver {
     }
   }
 
+  async _root(path: readonly LocatorContextSegment[]): Promise<[Frame, JSHandle]> {
+    const frame: Frame = path.length === 0 ? this._activeFrame() : this._requirePage().mainFrame();
+    let root: JSHandle;
+    try {
+      root = await frame.evaluateHandle(() => (globalThis as unknown as DomGlobalScope).document);
+    } catch (error) {
+      const name = error instanceof Error ? error.name : 'Error';
+      throw new StepError(LOCATOR, `定位上下文读取失败：${name}`);
+    }
+    return this._resolveFromRoot(frame, root, path);
+  }
+
   async _all(locator: LocatorSpec): Promise<ElementHandle[]> {
-    const context = locator.context ?? [];
+    const context = normalizeContextFromScopeFields(locator);
     const hasFrameContext = context.some((seg) => seg?.kind === 'frame');
+    const hasShadowContext = context.some((seg) => seg?.kind === 'shadow');
+    const isChained = hasChainedSelector(locator);
     let savedRootError: StepError | null = null;
     let resolvedContextFrame: Frame | null = null;
     try {
@@ -825,12 +1200,15 @@ export class PlaywrightDriver {
       try {
         const found = await PlaywrightDriver._query(root, locator);
         if (found.length > 0) return found;
-        if (context.length && !hasFrameContext) return [];
+        if (isChained && !hasShadowContext) {
+          const pwFound = await queryViaPlaywrightLocator(ctxFrame, locator);
+          if (pwFound.length > 0) return pwFound;
+        }
       } finally {
         await root.dispose();
       }
     } catch (error) {
-      if (error instanceof StepError && (error as { category?: unknown }).category === LOCATOR && hasFrameContext) {
+      if (error instanceof StepError && (error as { category?: unknown }).category === LOCATOR && context.length > 0) {
         savedRootError = error;
       } else {
         throw error;
@@ -850,9 +1228,29 @@ export class PlaywrightDriver {
           if (!vis) continue;
         }
         const subRoot = await frame.evaluateHandle(() => (globalThis as unknown as DomGlobalScope).document);
+        if (context.length > 0 && !hasFrameContext) {
+          // Shadow-only context: re-resolve the shadow host inside this child frame instead of leaking light-DOM matches.
+          let scopedRoot: JSHandle | null = null;
+          try {
+            [, scopedRoot] = await this._resolveFromRoot(frame, subRoot, context);
+            const found = await PlaywrightDriver._query(scopedRoot, locator);
+            if (found.length > 0) return found;
+          } catch (subErr) {
+            if (!(subErr instanceof StepError && (subErr as { category?: unknown }).category === LOCATOR)) {
+              throw subErr;
+            }
+          } finally {
+            if (scopedRoot) await scopedRoot.dispose().catch(() => undefined);
+          }
+          continue;
+        }
         try {
           const found = await PlaywrightDriver._query(subRoot, locator);
           if (found.length > 0) return found;
+          if (isChained && !hasShadowContext) {
+            const pwFound = await queryViaPlaywrightLocator(frame, locator);
+            if (pwFound.length > 0) return pwFound;
+          }
         } finally {
           await subRoot.dispose();
         }
@@ -1009,7 +1407,19 @@ export class PlaywrightDriver {
   }
 
   async _ensureActionable(node: ElementHandle, op: string, deadline: number): Promise<void> {
-    return ensureNodeActionable(this.page, node, op, deadline);
+    await scrollIntoScrollableAncestors(node);
+    try {
+      return await ensureNodeActionable(this.page, node, op, deadline);
+    } catch (error) {
+      const errObj = error as { category?: unknown; blocker?: unknown } | null | undefined;
+      if (errObj?.category !== 'target_occluded') throw error;
+      const blocker = String(errObj.blocker || '').toLowerCase();
+      if (blocker && blocker !== 'body' && blocker !== 'html') throw error;
+      const scrolled = (await scrollIntoScrollableAncestors(node))
+        || (await node.scrollIntoViewIfNeeded().then(() => true).catch(() => false));
+      if (!scrolled) throw error;
+      return ensureNodeActionable(this.page, node, op, deadline);
+    }
   }
 
   async _executeNodeAction(node: ElementHandle, op: string, value: unknown, deadline: number): Promise<void> {
@@ -1028,7 +1438,19 @@ export class PlaywrightDriver {
       return;
     }
     if (op === 'type') {
-      await (node as unknown as { pressSequentially(text: string): Promise<void> }).pressSequentially(String(value ?? ''));
+      const text = String(value ?? '');
+      const elWithType = node as unknown as {
+        pressSequentially?: (t: string) => Promise<void>;
+        type?: (t: string) => Promise<void>;
+      };
+      if (typeof elWithType.pressSequentially === 'function') {
+        await elWithType.pressSequentially(text);
+      } else if (typeof elWithType.type === 'function') {
+        await elWithType.type(text);
+      } else {
+        await node.focus();
+        await this._requirePage().keyboard.type(text);
+      }
       return;
     }
     if (op === 'select') {
@@ -1036,8 +1458,20 @@ export class PlaywrightDriver {
       return;
     }
     if (op === 'upload') {
-      await node.setInputFiles(value as Parameters<ElementHandle['setInputFiles']>[0]);
-      return;
+      try {
+        await node.setInputFiles(value as Parameters<ElementHandle['setInputFiles']>[0]);
+        return;
+      } catch (uploadErr) {
+        const msg = uploadErr instanceof Error ? uploadErr.message : String(uploadErr);
+        const fileList = Array.isArray(value)
+          ? value.filter((item): item is string => typeof item === 'string')
+          : (typeof value === 'string' ? [value] : []);
+        if (/Node is not an HTMLInputElement/i.test(msg) && fileList.length > 0) {
+          const handled = await setFileInputFilesViaFallback(this.context, this.page, node, fileList);
+          if (handled) return;
+        }
+        throw uploadErr;
+      }
     }
     const method = (node as unknown as Record<string, unknown>)[op];
     if (typeof method !== 'function') {
@@ -1151,7 +1585,7 @@ export class PlaywrightDriver {
   }
 
   handleDialog(response: string, promptText: string | null = null): void {
-    this._pendingDialog = { response, promptText };
+    this._pendingDialogs.push({ response, promptText });
   }
 
   async press(locator: LocatorSpec | null, key: string): Promise<void> {

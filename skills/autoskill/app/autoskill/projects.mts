@@ -571,12 +571,9 @@ function checkCaseHashes(merged: Record<string, CaseRecord>, incoming: CaseRecor
     const current = Object.hasOwn(merged, caseId) ? caseContentHash(merged[caseId]) : null;
     if (current !== expected) throw new CaseConflictError(caseId, expected, current);
   }
-  if (incoming.some((item) => !item.requirement_ids?.length)) {
-    throw new Error('条件保存的用例必须包含完整需求关联');
-  }
 }
 
-function mergeRequirementRecords(requirements: JsonRecord[], requirementRecords: unknown, incoming: CaseRecord[]): JsonRecord[] {
+function mergeRequirementRecords(requirements: JsonRecord[], requirementRecords: unknown): JsonRecord[] {
   let reqs = requirements;
   if (requirementRecords !== null && requirementRecords !== undefined) {
     const errors: string[] = [];
@@ -590,23 +587,19 @@ function mergeRequirementRecords(requirements: JsonRecord[], requirementRecords:
     for (const r of records) byReq.set(r.id, r);
     reqs = [...byReq.values()];
   }
-  const needsRecorded = incoming.some((item) => !item.requirement_ids?.length || item.requirement_ids.includes('REQ-RECORDED'));
-  if (needsRecorded && !reqs.some((r) => r.id === 'REQ-RECORDED')) {
-    reqs = [...reqs, { id: 'REQ-RECORDED', module: '录制', title: '录制得到的回归场景', source: 'autoskill record' }];
-  }
   return reqs;
 }
 
 export function syncRequirementRecords(
   projectId: string,
   requirementRecords: unknown,
-  { candidateCases = null, root = workspace() }: { candidateCases?: CaseRecord[] | null; root?: string } = {},
+  { root = workspace() }: { candidateCases?: CaseRecord[] | null; root?: string } = {},
 ): JsonRecord[] {
   return withProject(projectId, () => {
     const folder = projectPath(projectId, root);
     const file = join(folder, 'analysis', 'requirements.json');
     const before = readRequirementRecords(folder) as JsonRecord[];
-    const merged = mergeRequirementRecords(before, requirementRecords, candidateCases ?? []);
+    const merged = mergeRequirementRecords(before, requirementRecords);
     if (stableJson(merged) !== stableJson(before)) store.write(file, merged);
     return merged;
   }, root);
@@ -615,11 +608,11 @@ export function syncRequirementRecords(
 export function requirementRecordsCurrent(
   projectId: string,
   requirementRecords: unknown,
-  { candidateCases = null, root = workspace() }: { candidateCases?: CaseRecord[] | null; root?: string } = {},
+  { root = workspace() }: { candidateCases?: CaseRecord[] | null; root?: string } = {},
 ): boolean {
   return withProject(projectId, () => {
     const current = readRequirementRecords(projectPath(projectId, root)) as JsonRecord[];
-    return stableJson(mergeRequirementRecords(current, requirementRecords, candidateCases ?? [])) === stableJson(current);
+    return stableJson(mergeRequirementRecords(current, requirementRecords)) === stableJson(current);
   }, root);
 }
 
@@ -661,10 +654,10 @@ function prepareCaseSave(
   if (expectedHashes !== null && expectedHashes !== undefined) {
     checkCaseHashes(merged, incoming, expectedHashes);
   }
-  const requirements = mergeRequirementRecords(priorRequirements, requirementRecords, incoming);
+  const requirements = mergeRequirementRecords(priorRequirements, requirementRecords);
   for (const incomingItem of incoming) {
     const item: CaseRecord = { ...incomingItem };
-    if (!item.requirement_ids?.length) item.requirement_ids = ['REQ-RECORDED'];
+    if (!Array.isArray(item.requirement_ids)) item.requirement_ids = [];
     if (expectedHashes === null || expectedHashes === undefined) {
       const prior = merged[item.id];
       const extensions: JsonRecord = asRecord(item.extensions) ? structuredClone(item.extensions) : {};

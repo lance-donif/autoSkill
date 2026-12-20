@@ -252,10 +252,19 @@ function resolveCoverageDesign(
   const mergedCases: JsonRecord[] = [];
   const published = new Set<string>();
   const coveredScenarios = new Set<string>();
+  const projectTaskId = `project-${projectId}`;
+  const isExplicitTaskScope = Boolean(session && session !== 'default' && session !== projectTaskId);
   for (const asset of projectCases) {
     const ext = asRecord(asset.extensions);
     const binding = asRecord(ext.design_binding);
-    if (persisted.cases.length && binding.task_id && binding.task_id !== persisted.task_id) {
+    const boundTaskId = String(binding.task_id ?? '').trim();
+    if (
+      isExplicitTaskScope
+      && persisted.cases.length > 0
+      && boundTaskId
+      && boundTaskId !== projectTaskId
+      && boundTaskId !== persisted.task_id
+    ) {
       continue;
     }
     const planSlotId = String(binding.case_id || asset.id || '').trim();
@@ -285,6 +294,131 @@ function resolveCoverageDesign(
   return { persisted, scenarios, mergedCases };
 }
 
+function readRawEntryLedger(projectId: string): JsonRecord | null {
+  try {
+    const row = database.one(
+      'SELECT metadata_json FROM inventory_sources WHERE project_id = ? AND source_id = ?',
+      [projectId, 'src-entry-ledger'] as never[],
+    ) as { metadata_json?: unknown } | null;
+    if (typeof row?.metadata_json === 'string' && row.metadata_json.trim()) {
+      const parsed: unknown = JSON.parse(row.metadata_json);
+      if (isJsonRecord(parsed)) return parsed;
+    }
+  } catch {
+    // Fall back to inventoryMod.getProjectEntryLedger below.
+  }
+  try {
+    const fallback = inventoryMod.getProjectEntryLedger(projectId);
+    return isJsonRecord(fallback) ? fallback : null;
+  } catch {
+    return null;
+  }
+}
+
+function buildPageRouteMap(inventory: unknown): Map<string, string> {
+  const map = new Map<string, string>();
+  if (!isJsonRecord(inventory)) return map;
+  for (const list of [inventory.pages, inventory.routes]) {
+    if (!Array.isArray(list)) continue;
+    for (const entry of list) {
+      if (!isJsonRecord(entry)) continue;
+      const pageId = entry.page_id !== undefined && entry.page_id !== null ? String(entry.page_id).trim() : '';
+      const route = extractRouteFromEntry(entry, true);
+      if (pageId && route) map.set(pageId, route);
+    }
+  }
+  return map;
+}
+
+function originOfUrl(raw: unknown): string {
+  const text = nonEmptyStr(raw);
+  if (!text || !/^https?:\/\//i.test(text)) return '';
+  try {
+    return new URL(text).origin.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function isSameOriginUrl(url: string, baseOrigin: string): boolean {
+  if (!baseOrigin) return true;
+  const origin = originOfUrl(url);
+  if (!origin) return true;
+  if (origin === baseOrigin.toLowerCase()) return true;
+  try {
+    const a = new URL(origin);
+    const b = new URL(baseOrigin);
+    return a.hostname === b.hostname
+      && (a.port || (a.protocol === 'https:' ? '443' : '80')) === (b.port || (b.protocol === 'https:' ? '443' : '80'));
+  } catch {
+    return false;
+  }
+}
+
+function formatExternalUrlKey(raw: string): string {
+  const trimmed = raw.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    const query = canonicalQueryString(parsed.search);
+    const hashRoute = /^#!?\/[^#\s]*$/.test(parsed.hash || '') ? parsed.hash : '';
+    return `${parsed.origin}${parsed.pathname || '/'}${query}${hashRoute}`;
+  } catch {
+    return trimmed;
+  }
+}
+
+function computeControlAttribution(
+  inventory: unknown,
+  cases: readonly JsonRecord[],
+  outOfScope: readonly unknown[],
+): { observed_count: number; attributed_count: number; unattributed_count: number } | null {
+  if (!isJsonRecord(inventory)) return null;
+  const controls = asRecordArray(inventory.controls);
+  if (!controls.length) return null;
+  const pageRouteById = buildPageRouteMap(inventory);
+  const caseFeatureIds = new Set<string>();
+  const caseTokens = new Set<string>();
+  for (const c of cases) {
+    const ext = asRecord(c.extensions);
+    const binding = asRecord(ext.design_binding);
+    for (const raw of unionStrTokens(c.feature_id, binding.feature_id, c.covers, ext.covers, c.scenario_id, binding.scenario_id)) {
+      caseFeatureIds.add(String(designEngine.normalizeFeatureId(raw)));
+      caseTokens.add(raw.toLowerCase());
+    }
+  }
+  const oosTokens = new Set<string>();
+  for (const item of outOfScope) {
+    if (typeof item === 'string' && item.trim()) oosTokens.add(item.trim().toLowerCase());
+    else if (isJsonRecord(item)) {
+      for (const tok of unionStrTokens(item.target, item.id, item.feature_id, item.control_id, item.route)) {
+        oosTokens.add(tok.toLowerCase());
+      }
+    }
+  }
+  let attributedCount = 0;
+  for (const ctrl of controls) {
+    const fid = ctrl.feature_id ? String(designEngine.normalizeFeatureId(ctrl.feature_id)) : '';
+    const cid = nonEmptyStr(ctrl.control_id ?? ctrl.id).toLowerCase();
+    const sel = nonEmptyStr(ctrl.selector).toLowerCase();
+    const linkedPageRoute = ctrl.page_id !== undefined && ctrl.page_id !== null
+      ? pageRouteById.get(String(ctrl.page_id).trim()) ?? ''
+      : '';
+    const route = (linkedPageRoute || normalizeRouteOrKey(nonEmptyStr(ctrl.page_url ?? ctrl.url ?? ctrl.route))).toLowerCase();
+    const isMatched = (fid && caseFeatureIds.has(fid))
+      || (cid && (caseTokens.has(cid) || oosTokens.has(cid)))
+      || (sel && oosTokens.has(sel))
+      || (fid && oosTokens.has(fid.toLowerCase()))
+      || (route && oosTokens.has(route));
+    if (isMatched) attributedCount += 1;
+  }
+  return {
+    observed_count: controls.length,
+    attributed_count: attributedCount,
+    unattributed_count: Math.max(0, controls.length - attributedCount),
+  };
+}
+
 function computeProjectCoverage(
   projectId: string,
   { session = 'default', hostSessionId = '' }: { session?: string; hostSessionId?: string } = {},
@@ -306,20 +440,29 @@ function computeProjectCoverage(
     projectCases,
   );
 
-  const evaluation = asRecord(
-    coverageEngine.evaluateCoverageEngine({
-      inventory,
-      scope: scope as Record<string, unknown> | null,
-      design: {
-        features: persisted.features,
-        scenarios,
-        cases: mergedCases,
-        out_of_scope: persisted.out_of_scope,
-      },
-      requirements,
+  const entryLedger = readRawEntryLedger(projectId);
+  const controlAttribution = computeControlAttribution(inventory, mergedCases, persisted.out_of_scope);
+  const engineInput: Record<string, unknown> = {
+    inventory,
+    scope: scope as Record<string, unknown> | null,
+    design: {
+      features: persisted.features,
+      scenarios,
       cases: mergedCases,
-      executions,
-    }),
+      out_of_scope: persisted.out_of_scope,
+    },
+    requirements,
+    cases: mergedCases,
+    executions,
+    ...(controlAttribution ? { controlAttribution } : {}),
+    completionThresholds: {
+      require_replay: true,
+    },
+  };
+  const evaluation = asRecord(
+    coverageEngine.evaluateCoverageEngine(
+      engineInput as Parameters<typeof coverageEngine.evaluateCoverageEngine>[0],
+    ),
   );
 
   const qaDepthAuditRaw = testingMod.auditProjectQaDepth({
@@ -347,7 +490,76 @@ function computeProjectCoverage(
     inventory,
     matrix: evaluation.matrix,
     gaps: gapsRecord,
+    entryLedger,
   });
+  let activeRuns = 0;
+  try {
+    const runRow = database.one(
+      "SELECT COUNT(*) AS cnt FROM runs WHERE project_id = ? AND status IN ('Queued', 'Running')",
+      [projectId] as never[],
+    ) as { cnt?: number } | null;
+    activeRuns = Number(runRow?.cnt ?? 0);
+  } catch {
+    activeRuns = 0;
+  }
+  const execCaseIds = new Set(executions.map((e) => String(e.case_id ?? '')).filter(Boolean));
+  const executedCaseCount = mergedCases.filter((c) => execCaseIds.has(String(c.id ?? c.case_id ?? ''))).length;
+  const unexecutedCaseCount = Math.max(0, mergedCases.length - executedCaseCount);
+  const verifiedPassReqIds = new Set<string>();
+  for (const c of mergedCases) {
+    const cid = String(c.id ?? c.case_id ?? '');
+    const exec = executions.find((e) => String(e.case_id ?? '') === cid);
+    if (!exec || String(exec.status ?? '').toLowerCase() !== 'pass') continue;
+    for (const rid of unionStrTokens(c.requirement_ids, asRecord(c.extensions).requirement_ids)) {
+      verifiedPassReqIds.add(rid);
+    }
+  }
+  const filteredGaps: JsonRecord = Array.isArray(gapsRecord.items) && verifiedPassReqIds.size > 0
+    ? (() => {
+        const nextItems = asRecordArray(gapsRecord.items).filter((item) => {
+          const cat = String(item.category ?? '').toLowerCase();
+          if (cat !== 'uncovered_requirement' && cat !== 'unimplemented_requirement') return true;
+          const rid = String(item.requirement_id ?? item.req_id ?? item.id ?? '').trim();
+          return !verifiedPassReqIds.has(rid);
+        });
+        const nextByPriority: Record<string, number> = { P0: 0, P1: 0, P2: 0 };
+        const nextByCategory: Record<string, number> = {};
+        for (const item of nextItems) {
+          const p = String(item.priority ?? '').toUpperCase();
+          if (p === 'P0' || p === 'P1' || p === 'P2') nextByPriority[p] = (nextByPriority[p] ?? 0) + 1;
+          const c = String(item.category ?? 'other').toLowerCase();
+          nextByCategory[c] = (nextByCategory[c] ?? 0) + 1;
+        }
+        return {
+          ...gapsRecord,
+          total: nextItems.length,
+          by_priority_counts: nextByPriority,
+          by_category_counts: nextByCategory,
+          items: nextItems,
+        };
+      })()
+    : gapsRecord;
+  const effectiveGapCounts = ensureGapCounts(filteredGaps);
+  const effectiveOpenP0P1 = Number((asRecord(effectiveGapCounts.by_priority_counts).P0) ?? 0)
+    + Number((asRecord(effectiveGapCounts.by_priority_counts).P1) ?? 0);
+  const canStop = activeRuns === 0
+    && unexecutedCaseCount === 0
+    && effectiveOpenP0P1 === 0
+    && effectiveGapCounts.total === 0
+    && coverageChecklist.remaining_count === 0;
+  const gateLabel = activeRuns > 0
+    ? 'RUNNING'
+    : (canStop ? 'VERIFIED' : (unexecutedCaseCount > 0 ? 'UNEXECUTED_CASES' : 'COVERAGE_GAP'));
+  const summaryWithTruth = isJsonRecord(enrichedSummary)
+    ? {
+        ...enrichedSummary,
+        executed_cases: executedCaseCount,
+        unexecuted_cases: unexecutedCaseCount,
+        active_runs: activeRuns,
+        gate: gateLabel,
+        can_stop: canStop,
+      }
+    : enrichedSummary;
 
   return {
     project_id: projectId,
@@ -356,9 +568,14 @@ function computeProjectCoverage(
     design_version: lifecycle.design_version ?? null,
     design_hash: lifecycle.design_hash ?? null,
     metrics: evaluation.metrics,
-    summary: enrichedSummary,
+    summary: summaryWithTruth,
+    gate: gateLabel,
+    can_stop: canStop,
+    active_runs: activeRuns,
+    executed_cases: executedCaseCount,
+    unexecuted_cases: unexecutedCaseCount,
     matrix: evaluation.matrix,
-    gaps: gapsRecord,
+    gaps: filteredGaps,
     pass_rate: evaluation.pass_rate ?? null,
     blocked: evaluation.blocked ?? null,
     unverified: evaluation.unverified ?? null,
@@ -538,12 +755,21 @@ interface MutableChecklistAcc {
   sources: Set<string>;
 }
 
+const NON_HTML_ASSET_RE = /\.(?:gif|png|jpe?g|svg|webp|ico|bmp|css|js|mjs|cjs|map|woff2?|ttf|eot|otf|pdf|zip|gz|tar|xml|json|txt|csv|mp[34]|wav|webm|avi|mov)$/i;
+
 function isNavigableInventoryRoute(raw: string): boolean {
   const trimmed = raw.trim();
   if (!trimmed) return false;
   if (/^javascript:/i.test(trimmed)) return false;
   if (trimmed === '#') return false;
+  if (/^#+\s+/.test(trimmed)) return false;
+  const withoutQueryHash = trimmed.split(/[?#]/)[0] ?? trimmed;
+  if (NON_HTML_ASSET_RE.test(withoutQueryHash)) return false;
   return true;
+}
+
+function isChecklistProseHeading(route: string): boolean {
+  return /^#+\s+/.test(route) || (/\s/.test(route) && !/^https?:\/\//i.test(route) && !route.startsWith('/'));
 }
 
 function extractRouteFromEntry(entry: unknown, includeLinkTargets: boolean): string {
@@ -619,10 +845,12 @@ export function buildCoverageChecklist({
   inventory,
   matrix,
   gaps,
+  entryLedger = null,
 }: {
   inventory?: unknown;
   matrix?: unknown;
   gaps?: unknown;
+  entryLedger?: unknown;
 }): CoverageChecklist {
   const byRoute = new Map<string, MutableChecklistAcc>();
   const ensureAcc = (route: string): MutableChecklistAcc => {
@@ -646,6 +874,7 @@ export function buildCoverageChecklist({
     return acc;
   };
 
+  const pageRouteById = new Map<string, string>();
   if (isJsonRecord(inventory)) {
     const pageLists = [inventory.pages, inventory.routes];
     for (const list of pageLists) {
@@ -653,6 +882,9 @@ export function buildCoverageChecklist({
       for (const entry of list) {
         const route = extractRouteFromEntry(entry, true);
         if (!route) continue;
+        if (isJsonRecord(entry) && entry.page_id !== undefined && entry.page_id !== null && String(entry.page_id).trim()) {
+          pageRouteById.set(String(entry.page_id).trim(), route);
+        }
         const acc = ensureAcc(route);
         acc.sources.add('inventory');
         if (isJsonRecord(entry)) {
@@ -665,7 +897,10 @@ export function buildCoverageChecklist({
       for (const rawFeat of inventory.features) {
         const feat = asRecord(rawFeat);
         const isLink = nonEmptyStr(feat.kind).toLowerCase() === 'link';
-        const route = extractRouteFromEntry(feat, isLink);
+        const linkedPageRoute = feat.page_id !== undefined && feat.page_id !== null
+          ? pageRouteById.get(String(feat.page_id).trim()) ?? ''
+          : '';
+        const route = (isLink ? extractRouteFromEntry(feat, true) : (linkedPageRoute || extractRouteFromEntry(feat, false)));
         if (!route) continue;
         const acc = ensureAcc(route);
         acc.sources.add(isLink ? 'inventory_link' : 'inventory');
@@ -676,7 +911,10 @@ export function buildCoverageChecklist({
     if (Array.isArray(inventory.controls)) {
       for (const rawCtrl of inventory.controls) {
         const ctrl = asRecord(rawCtrl);
-        const route = extractRouteFromEntry(ctrl, false);
+        const linkedPageRoute = ctrl.page_id !== undefined && ctrl.page_id !== null
+          ? pageRouteById.get(String(ctrl.page_id).trim()) ?? ''
+          : '';
+        const route = linkedPageRoute || extractRouteFromEntry(ctrl, false);
         if (!route) continue;
         const acc = ensureAcc(route);
         acc.sources.add('inventory');
@@ -684,8 +922,65 @@ export function buildCoverageChecklist({
     }
   }
 
+  if (isJsonRecord(entryLedger)) {
+    const ledgerOrigin = originOfUrl(entryLedger.origin);
+    const entries = isJsonRecord(entryLedger.entries) ? entryLedger.entries : {};
+    const scanned = isJsonRecord(entryLedger.scanned) ? entryLedger.scanned : {};
+    const statuses = isJsonRecord(entryLedger.statuses) ? entryLedger.statuses : {};
+    for (const [key, rawUrl] of Object.entries(entries)) {
+      const candidateUrl = nonEmptyStr(rawUrl) || key;
+      const statusRec = asRecord(statuses[key] ?? statuses[candidateUrl]);
+      const ledgerStatus = nonEmptyStr(statusRec.status).toLowerCase();
+      const isExternal = ledgerStatus === 'external'
+        || (Boolean(ledgerOrigin) && /^https?:\/\//i.test(candidateUrl) && !isSameOriginUrl(candidateUrl, ledgerOrigin));
+      const route = isExternal
+        ? formatExternalUrlKey(candidateUrl)
+        : normalizeRouteOrKey(candidateUrl);
+      if (!route || !isNavigableInventoryRoute(route)) continue;
+      const acc = ensureAcc(route);
+      acc.sources.add('entry_ledger');
+      if (isExternal || ledgerStatus === 'duplicate') {
+        acc.inventory_out_of_scope = true;
+      } else if (ledgerStatus === 'unreachable' || ledgerStatus === 'error') {
+        acc.inventory_blocked = true;
+      } else if (!scanned[key] && !scanned[route]) {
+        // Keep unscanned reachable entries in remaining/unvisited frontier.
+        acc.sources.add('entry_ledger_unscanned');
+      }
+    }
+    for (const [rawKey, rawMeta] of Object.entries(statuses)) {
+      const statusRec = asRecord(rawMeta);
+      const ledgerStatus = nonEmptyStr(statusRec.status).toLowerCase();
+      if (!ledgerStatus) continue;
+      const isExternal = ledgerStatus === 'external'
+        || (Boolean(ledgerOrigin) && /^https?:\/\//i.test(rawKey) && !isSameOriginUrl(rawKey, ledgerOrigin));
+      const route = isExternal
+        ? formatExternalUrlKey(rawKey)
+        : normalizeRouteOrKey(rawKey);
+      if (!route || !isNavigableInventoryRoute(route)) continue;
+      if (isExternal || ledgerStatus === 'unreachable' || ledgerStatus === 'error' || ledgerStatus === 'duplicate') {
+        const acc = ensureAcc(route);
+        acc.sources.add('entry_ledger');
+        if (isExternal || ledgerStatus === 'duplicate') acc.inventory_out_of_scope = true;
+        else acc.inventory_blocked = true;
+      }
+    }
+    if (Array.isArray(entryLedger.external_links)) {
+      for (const rawExt of entryLedger.external_links) {
+        const rawStr = nonEmptyStr(rawExt);
+        if (!rawStr || !isNavigableInventoryRoute(rawStr)) continue;
+        if (ledgerOrigin && /^https?:\/\//i.test(rawStr) && isSameOriginUrl(rawStr, ledgerOrigin)) continue;
+        const extKey = formatExternalUrlKey(rawStr);
+        const acc = ensureAcc(extKey);
+        acc.sources.add('entry_ledger_external');
+        acc.inventory_out_of_scope = true;
+      }
+    }
+  }
+
   for (const row of asRecordArray(matrix)) {
     const key = resolveCoverageGroupKey(row);
+    if (!key || isChecklistProseHeading(key) || !isNavigableInventoryRoute(key)) continue;
     const acc = ensureAcc(key);
     acc.total_cases += 1;
     acc.sources.add('matrix');
@@ -709,6 +1004,7 @@ export function buildCoverageChecklist({
   const gapCounts = ensureGapCounts(asRecord(gaps));
   for (const gap of gapCounts.items) {
     const key = resolveCoverageGroupKey(gap);
+    if (!key || isChecklistProseHeading(key) || !isNavigableInventoryRoute(key)) continue;
     const acc = ensureAcc(key);
     acc.gap_count += 1;
     acc.sources.add('gaps');
@@ -815,30 +1111,70 @@ function nonEmptyStr(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
 
+const TRACKING_QUERY_PARAMS = new Set([
+  'fbclid', 'gclid', 'mc_cid', 'mc_eid', 'ref_src', '_ga', '_gl', 'msclkid',
+]);
+
+function canonicalQueryString(search: string): string {
+  if (!search || search === '?') return '';
+  const params = new URLSearchParams(search);
+  const kept: Array<[string, string]> = [];
+  for (const [k, v] of params.entries()) {
+    const lower = k.toLowerCase();
+    if (lower.startsWith('utm_') || TRACKING_QUERY_PARAMS.has(lower)) continue;
+    kept.push([k, v]);
+  }
+  if (!kept.length) return '';
+  kept.sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+  return `?${new URLSearchParams(kept).toString()}`;
+}
+
 export function normalizeRouteOrKey(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
   if (/^https?:\/\//i.test(trimmed)) {
     try {
       const parsed = new URL(trimmed);
-      return parsed.pathname || '/';
+      const base = parsed.pathname || '/';
+      const query = canonicalQueryString(parsed.search);
+      const hashRoute = /^#!?\/[^#\s]*$/.test(parsed.hash || '') ? parsed.hash : '';
+      return `${base}${query}${hashRoute}`;
     } catch {
       return trimmed;
     }
+  }
+  if (trimmed.startsWith('/')) {
+    const hashIdx = trimmed.indexOf('#');
+    const withoutHash = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+    const hashPart = hashIdx >= 0 ? trimmed.slice(hashIdx) : '';
+    const qIdx = withoutHash.indexOf('?');
+    const pathPart = qIdx >= 0 ? withoutHash.slice(0, qIdx) : withoutHash;
+    const searchPart = qIdx >= 0 ? withoutHash.slice(qIdx) : '';
+    const query = canonicalQueryString(searchPart);
+    const hashRoute = /^#!?\/[^#\s]*$/.test(hashPart) ? hashPart : '';
+    return `${pathPart || '/'}${query}${hashRoute}`;
   }
   return trimmed;
 }
 
 export function resolveCoverageGroupKey(item: JsonRecord): string {
-  const candidates = [
+  const routeCandidates = [
     item.route,
+    item.route_pattern,
     item.page_url,
+    item.url,
     item.page,
+  ];
+  for (const cand of routeCandidates) {
+    const str = normalizeRouteOrKey(nonEmptyStr(cand));
+    if (str) return str;
+  }
+  const fallbackCandidates = [
     item.module,
     item.feature_id,
     item.feature_name,
   ];
-  for (const cand of candidates) {
+  for (const cand of fallbackCandidates) {
     const str = normalizeRouteOrKey(nonEmptyStr(cand));
     if (str) return str;
   }
@@ -1051,6 +1387,11 @@ export function projectCoverageStatusCompact(
     design_hash: cov.design_hash,
     compact: true,
     level: 'L0',
+    ...(cov.gate !== undefined ? { gate: cov.gate } : {}),
+    ...(cov.can_stop !== undefined ? { can_stop: cov.can_stop } : {}),
+    ...(cov.active_runs !== undefined ? { active_runs: cov.active_runs } : {}),
+    ...(cov.executed_cases !== undefined ? { executed_cases: cov.executed_cases } : {}),
+    ...(cov.unexecuted_cases !== undefined ? { unexecuted_cases: cov.unexecuted_cases } : {}),
     ...(compactSummary
       ? {
           total_rows: compactSummary.total_rows,

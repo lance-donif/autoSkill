@@ -678,12 +678,22 @@ export async function buildCandidateCase(
     c.extensions.execution = { api_only: true };
   }
   applyMetadata(c, payload, current);
-  // A case the tester saved as a product defect keeps that verdict whatever a later replay shows.
+  // A case the tester saved as a product defect or requirement deviation keeps that verdict whatever a later replay shows.
   const rawDefect = typeof payload.recorded_defect === 'string' && payload.recorded_defect.trim()
     ? payload.recorded_defect
     : (typeof payload.bug === 'string' ? payload.bug : '');
   const defect = rawDefect.trim().slice(0, 500);
-  if (defect) c.extensions.recording_result = { status: 'Fail', reason: defect };
+  const reqDeviation = isRecord(c.extensions.requirement_deviation) ? c.extensions.requirement_deviation : null;
+  if (defect) {
+    c.extensions.recording_result = { status: 'Fail', reason: defect };
+  } else if (reqDeviation && reqDeviation.flagged === true) {
+    const devType = asString(reqDeviation.type) || 'requirement_mismatch';
+    const observed = asString(reqDeviation.observed_actual) || asString(reqDeviation.req_id);
+    c.extensions.recording_result = {
+      status: 'Fail',
+      reason: `[需求偏差:${devType}] ${observed}`.trim().slice(0, 500),
+    };
+  }
 
   let [planFolderPath, designNote]: [string | null, string | null] = [null, null];
   if (planCase) {

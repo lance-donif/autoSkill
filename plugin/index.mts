@@ -167,12 +167,12 @@ async function readSkill(skillDir: string, entry: boolean, runtime: RuntimeSpec 
   // The agent has to know where the entry point is; the skill text itself only says "this folder".
   const where = !entry ? `> 本 Skill 目录：\`${dirname(path)}\`。
 
-` : `> 入口路由：DSH 环境全程直调原生工具 \`autoskill_browser\`、\`autoskill_task\`、\`autoskill_read\`（常规流程勿调终端 CLI）；仅恢复手工登录等场景回退 ` + `\`${dirname(path)}\` 下的命令行入口。
+` : `> DSH 直调原生工具 \`autoskill_browser\`/\`autoskill_task\`/\`autoskill_read\`；仅恢复登录回退 \`${dirname(path)}\` CLI。
 
 `;
-  const token = runtime ? runtimeContext(runtime) : null;
+  const token = !entry && runtime ? runtimeContext(runtime) : null;
   const content = token ? body.replaceAll('autoskill ', `autoskill --runtime-context=${token} `) : body;
-  const binding = token ? '> 本插件的命令已绑定数据目录与后台端口。保留每条命令中的 `--runtime-context` 前缀；`--session` 仍按任务分别选择。\n\n' : '';
+  const binding = token ? '> CLI 已绑定数据目录与端口，保留 `--runtime-context`。\n\n' : '';
   const host = entry ? '> ' + hostGuidance.replaceAll('\n', '\n> ') + '\n\n' : '';
   return { name: id, description: field('description'), content: where + binding + host + content, source: 'bundled', path,
     ...(invocation ? { invocation } : {}),

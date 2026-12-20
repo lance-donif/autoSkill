@@ -81,9 +81,17 @@ function markInternal(
     try {
       const number = _find(sheet, columns, caseId);
       if (number === null) throw new Error(`用例表里没有 ${caseId}`);
-      const normalized = status === '阻塞' || status === 'Blocked' ? '未执行' : status;
+      const aliasMap: Readonly<Record<string, string>> = {
+        NotRun: STATUS.NotRun,
+        Pass: STATUS.Pass,
+        Fail: STATUS.Fail,
+        Blocked: STATUS.Blocked,
+        Unverified: STATUS.Unverified,
+        业务未验证: STATUS.Unverified,
+      };
+      const normalized = aliasMap[status.trim()] ?? status.trim();
       if (!STATUS_VALUES.has(normalized)) {
-        throw new Error('执行结果须为未执行、通过或失败');
+        throw new Error('执行结果须为未执行、通过、失败、阻塞或未验证');
       }
       if (normalized === '通过' && !manual) {
         const meta = book.has('信息') ? book.getSheet('信息') : null;
@@ -294,8 +302,6 @@ function syncInternal(
         ) {
           return planExecution.syncOriginal(runId, { root });
         }
-        const unverifiedOrBlocked = new Set(['Unverified', 'Blocked', '未验证', '业务未验证', '阻塞']);
-        const rowStatusOverrides = new Map<string, string>();
         for (const [number, row] of _rows(sheet, columns)) {
           const execProj = typeof execution?.project_id === 'string' ? execution.project_id : '';
           const boundRaw: unknown = execution
@@ -303,8 +309,6 @@ function syncInternal(
             : null;
           const bound = isPlainRecord(boundRaw) ? boundRaw : null;
           if (bound) {
-            const boundStatus = typeof bound.status === 'string' ? bound.status.trim() : '';
-            if (unverifiedOrBlocked.has(boundStatus)) rowStatusOverrides.set(row.id, boundStatus);
             _set_status(sheet, columns, number, normalizeStatusValue(bound.status), typeof bound.reason === 'string' ? bound.reason : '');
             updated += 1;
             continue;
@@ -333,10 +337,9 @@ function syncInternal(
             const ev = isPlainRecord(evRaw) ? evRaw : {};
             const casePlanStatus = asRecord(casePlansHooks?.STATUS ?? STATUS);
             const evStatusKey = typeof ev.status === 'string' ? ev.status.trim() : '';
-            if (unverifiedOrBlocked.has(evStatusKey)) rowStatusOverrides.set(row.id, evStatusKey);
             const mappedStatus = typeof casePlanStatus[evStatusKey] === 'string'
               ? String(casePlanStatus[evStatusKey])
-              : STATUS.NotRun;
+              : normalizeStatusValue(evStatusKey);
             _set_status(sheet, columns, number, mappedStatus, typeof ev.reason === 'string' ? ev.reason : '');
             updated += 1;
             continue;
@@ -349,12 +352,9 @@ function syncInternal(
               const currentCaseItemFn = taskReportData.currentCaseItem as unknown as (
                 pid: string, c: JsonRecord, r: JsonRecord, opts: { root: string },
               ) => unknown;
-              const caseVerdictFn = taskReportData.caseVerdict as unknown as (item: JsonRecord) => unknown;
+              const caseConclusionFn = taskReportData.caseConclusionStatus as unknown as (item: JsonRecord) => unknown;
               const item = asRecord(currentCaseItemFn(projectId, caseObj, res, { root }));
-              const rawVerdict = caseVerdictFn(item);
-              const rawVerdictStr = typeof rawVerdict === 'string' ? rawVerdict.trim() : '';
-              if (unverifiedOrBlocked.has(rawVerdictStr)) rowStatusOverrides.set(row.id, rawVerdictStr);
-              const verdict = normalizeStatusValue(rawVerdict);
+              const verdict = normalizeStatusValue(caseConclusionFn(item));
               const noteText = typeof item.note === 'string' && item.note
                 ? item.note
                 : (typeof res.reason === 'string' ? res.reason : '');
@@ -366,25 +366,8 @@ function syncInternal(
         if (!updated && !execution) {
           return quiet ? null : { updated: 0, note: '没有已关联并回放过的用例；录制时加 --plan <用例编号> 关联' };
         }
-        const rowsAfter = _rows(sheet, columns).map(([, row]) => {
-          const override = rowStatusOverrides.get(row.id);
-          return override ? { ...row, status: override } : row;
-        });
-        const baseSummary = summarizeSheet(sheet, columns);
-        let unverifiedCount = 0;
-        let blockedCount = 0;
-        for (const override of rowStatusOverrides.values()) {
-          if (override === 'Blocked' || override === '阻塞') blockedCount += 1;
-          else unverifiedCount += 1;
-        }
-        const summary = (unverifiedCount > 0 || blockedCount > 0)
-          ? {
-            ...baseSummary,
-            未执行: Math.max(0, baseSummary.未执行 - unverifiedCount - blockedCount),
-            ...(unverifiedCount > 0 ? { 未验证: unverifiedCount } : {}),
-            ...(blockedCount > 0 ? { 阻塞: blockedCount } : {}),
-          }
-          : baseSummary;
+        const rowsAfter = _rows(sheet, columns).map(([, row]) => row);
+        const summary = summarizeSheet(sheet, columns);
         const execProjId = typeof execution?.project_id === 'string' ? execution.project_id : null;
         const projForGate = execProjId || managedProject || null;
         const covReport = evaluateSavedCoverage(folder, projForGate, rowsAfter, root);

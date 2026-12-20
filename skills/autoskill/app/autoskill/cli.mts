@@ -34,6 +34,7 @@ import * as secrets from './secrets.mts';
 import * as taskContext from './task-context.mts';
 import * as taskReports from './task-reports.mts';
 import * as taskState from './task-state.mts';
+import { createCliTelemetryRecorder } from './telemetry.mts';
 import {
   assertFormalRecordingStop,
   assertNoPostHocDesign,
@@ -866,10 +867,18 @@ async function dispatchPlan(args: CliArgs): Promise<CliResult> {
     const raw = plan.checkCoverage(proj as Parameters<typeof plan.checkCoverage>[0]) as Rec;
     if (!args.brief) return [raw, 0];
     const cov = raw.coverage && typeof raw.coverage === 'object' ? (raw.coverage as Rec) : {};
+    const counts = cov.counts && typeof cov.counts === 'object' ? (cov.counts as Rec) : {};
+    const engineMetrics = cov.metrics && typeof cov.metrics === 'object' ? (cov.metrics as Rec) : {};
     const summary = cov.summary && typeof cov.summary === 'object' ? (cov.summary as Rec) : {};
+    const gapsObj = cov.gaps && typeof cov.gaps === 'object' && !Array.isArray(cov.gaps)
+      ? (cov.gaps as Rec)
+      : null;
     const rawGaps = Array.isArray(cov.gaps)
       ? cov.gaps
-      : (Array.isArray(raw.gaps) ? raw.gaps : []);
+      : (gapsObj && Array.isArray(gapsObj.items)
+        ? gapsObj.items
+        : (Array.isArray(raw.gaps) ? raw.gaps : []));
+    const gapsTotal = typeof gapsObj?.total === 'number' ? gapsObj.total : rawGaps.length;
     const gaps = rawGaps.slice(0, 20);
     const warnings = Array.isArray(raw.coverage_warnings)
       ? raw.coverage_warnings
@@ -877,6 +886,30 @@ async function dispatchPlan(args: CliArgs): Promise<CliResult> {
     const verdict = cov.passed === true
       ? 'pass'
       : (cov.measured === false ? 'unmeasured' : 'incomplete');
+    const passRateObj = cov.pass_rate && typeof cov.pass_rate === 'object'
+      ? (cov.pass_rate as Rec)
+      : null;
+    const passRate = passRateObj ? (passRateObj.rate ?? null) : (cov.pass_rate ?? null);
+    const metricsPayload: Rec = Object.keys(summary).length > 0
+      ? summary
+      : {
+          feature_coverage: cov.feature_coverage ?? null,
+          scenario_coverage: cov.scenario_coverage ?? null,
+          control_attribution: cov.control_attribution ?? null,
+          pass_rate: passRate,
+          features_total: counts.features_total ?? null,
+          features_in_scope: counts.features_in_scope ?? null,
+          features_covered: counts.features_covered ?? null,
+          scenarios_declared: counts.scenarios_declared ?? null,
+          scenarios_missing_required: counts.scenarios_missing_required ?? null,
+          scenarios_in_scope: counts.scenarios_in_scope ?? null,
+          scenarios_covered: counts.scenarios_covered ?? null,
+          controls_observed: counts.controls_observed ?? null,
+          controls_attributed: counts.controls_attributed ?? null,
+          out_of_scope: counts.out_of_scope ?? null,
+          gap_count: gapsTotal,
+          ...(Object.keys(engineMetrics).length > 0 ? { engine_metrics: engineMetrics } : {}),
+        };
     return [{
       project: raw.project ?? proj,
       has_structure: Boolean(raw.has_structure),
@@ -884,16 +917,15 @@ async function dispatchPlan(args: CliArgs): Promise<CliResult> {
       verdict,
       measured: cov.measured !== false,
       passed: cov.passed === true,
-      metrics: Object.keys(summary).length > 0 ? summary : {
-        total_features: cov.total_features ?? null,
-        covered_features: cov.covered_features ?? null,
-        total_scenarios: cov.total_scenarios ?? null,
-        covered_scenarios: cov.covered_scenarios ?? null,
-        total_cases: cov.total_cases ?? null,
-        gap_count: rawGaps.length,
-        coverage_rate: cov.coverage_rate ?? cov.rate ?? null,
-      },
-      gaps_total: rawGaps.length,
+      feature_coverage: cov.feature_coverage ?? null,
+      scenario_coverage: cov.scenario_coverage ?? null,
+      control_attribution: cov.control_attribution ?? null,
+      pass_rate: passRate,
+      counts,
+      metrics: metricsPayload,
+      gaps_total: gapsTotal,
+      ...(gapsObj?.by_priority_counts ? { gaps_by_priority: gapsObj.by_priority_counts } : {}),
+      ...(gapsObj?.by_category_counts ? { gaps_by_category: gapsObj.by_category_counts } : {}),
       gaps,
       warnings,
     }, 0];
@@ -1312,10 +1344,25 @@ export async function dispatch(args: CliArgs): Promise<CliResult> {
   return await handler(args);
 }
 
-async function delegate(args: CliArgs, argv: string[], reason: string): Promise<number> {
+async function delegate(
+  args: CliArgs,
+  argv: string[],
+  reason: string,
+  recorder: ReturnType<typeof createCliTelemetryRecorder> | null = null,
+): Promise<number> {
   const bridge = await import('./bridge.mts');
   const [port, why] = await bridge.service();
-  if (port === null) return emit({ error: bridge.restrictedMessage(reason, why) }, 2);
+  if (port === null) {
+    const message = bridge.restrictedMessage(reason, why);
+    recorder?.finish({
+      ok: false,
+      exitCode: 2,
+      outputText: JSON.stringify({ error: message }),
+      errorCode: 'bridge_unavailable',
+      failureReason: message,
+    });
+    return emit({ error: message }, 2);
+  }
   const [forwarded, stdinText, attachments] = commandInput.forBridge(args as Parameters<typeof commandInput.forBridge>[0], argv, readAllStdin);
   const reply = await bridge.forward(port, forwarded, stdinText as Parameters<typeof bridge.forward>[2], {
     callerCwd: commandInput.baseDirectory(args as Parameters<typeof commandInput.baseDirectory>[0]),
@@ -1345,8 +1392,22 @@ function logCli(args: CliArgs, argv: string[], code: number, started: number, { 
   const cmd = runtimeLog.safeArgv(argv);
   if (exc !== null) {
     const name = errName(exc);
-    const known = name === 'RecordError' || name === 'AgentError' || name === 'StepError' || exc instanceof TypeError === false;
-    if (code === 2 && !known) {
+    const isInternalBug = exc instanceof TypeError
+      || exc instanceof ReferenceError
+      || exc instanceof SyntaxError
+      || exc instanceof RangeError;
+    const known = !isInternalBug && (
+      name === 'RecordError'
+      || name === 'AgentError'
+      || name === 'StepError'
+      || Boolean(errProp(exc, 'isUserError'))
+      || [
+        'ScreenshotError', 'MissingVariablesError', 'ExecutionRequestError',
+        'FolderConflictError', 'CaseEditConflictError', 'DeliveryConflictError',
+        'EffectiveTestGateError',
+      ].includes(name)
+    );
+    if (!known) {
       runtimeLog.error('cli', 'cli.error', { exc, status: code, ms, meta: { cmd } });
     } else {
       runtimeLog.warn('cli', 'cli.warn', { exc, status: code, ms, code: errCode(exc) ?? null, meta: { cmd } });
@@ -1372,6 +1433,33 @@ function isDataError(error: unknown): boolean {
 
 async function runMain(args: CliArgs, argv: string[]): Promise<number> {
   const started = performance.now();
+  const cmdName = String(args.command || 'recording');
+  const opName = String(args.action || cmdName);
+  const recorder = createCliTelemetryRecorder({
+    tool: `cli.${cmdName}`,
+    operation: opName,
+    inputText: runtimeLog.safeArgv(argv),
+    sessionId: String(args.host_session ?? args.session ?? taskContext.sessionId() ?? '') || null,
+    projectId: typeof args.project === 'string' && args.project.trim() ? args.project.trim() : null,
+    hop: 'cli',
+  });
+  const recordEmit = (payload: unknown, exitCode: number, exc: unknown = null): number => {
+    let outputText = '';
+    try {
+      outputText = JSON.stringify(payload);
+    } catch {
+      outputText = '';
+    }
+    const payloadRec = payload && typeof payload === 'object' ? (payload as Rec) : null;
+    recorder.finish({
+      ok: exitCode === 0,
+      exitCode,
+      outputText,
+      errorCode: exc ? (errCode(exc) ?? errName(exc)) : (typeof payloadRec?.code === 'string' ? payloadRec.code : null),
+      failureReason: exc ? errMsg(exc) : (exitCode !== 0 ? (payloadRec?.error ?? null) : null),
+    });
+    return emit(payload, exitCode);
+  };
   if (args.headless || args.headed) process.env.AUTOSKILL_HEADED = args.headless ? '0' : '1';
   const originalStdoutWrite = process.stdout.write.bind(process.stdout);
   let result: unknown;
@@ -1381,19 +1469,20 @@ async function runMain(args: CliArgs, argv: string[]): Promise<number> {
     const boundDataStatus = args.command === 'data' && args.action === 'status'
       && (args.runtime_context || process.env.AUTOSKILL_RUNTIME_CONTEXT);
     if (boundDataStatus && mode !== 'off') {
-      return await delegate(args, argv, '当前命令已绑定 autoSkill 后台数据目录');
+      // Skip local CLI telemetry on successful forwarding: bridge target records actual execution.
+      return await delegate(args, argv, '当前命令已绑定 autoSkill 后台数据目录', recorder);
     }
     const localData = args.command === 'data' && mode !== 'on';
     if (args.command !== 'dashboard' && mode !== 'off' && !localData) {
       const reason = mode === 'on' ? '已设置 AUTOSKILL_BRIDGE=on' : paths.restricted();
-      if (reason) return await delegate(args, argv, reason);
+      if (reason) return await delegate(args, argv, reason, recorder);
       const statefulCommand = args.command === 'record' || args.command === 'browser'
         || args.command === 'qa' || args.command === 'check'
         || args.command === 'run-status' || (args.command === 'run' && args.async);
       if (statefulCommand) {
         const bridge = await import('./bridge.mts');
         const [port] = await bridge.service();
-        if (port !== null) return await delegate(args, argv, '已检测到正在运行的 autoSkill 后台服务');
+        if (port !== null) return await delegate(args, argv, '已检测到正在运行的 autoSkill 后台服务', recorder);
       }
     }
     const countedPlan = args.command === 'plan' && args.action === 'write'
@@ -1421,9 +1510,16 @@ async function runMain(args: CliArgs, argv: string[]): Promise<number> {
         'FolderConflictError', 'CaseEditConflictError', 'DeliveryConflictError',
         'EffectiveTestGateError', 'Error',
       ].includes(name);
-    if (isExpected && !(error instanceof TypeError) && !(error instanceof ReferenceError) && !(error instanceof SyntaxError) && !isDataError(error)) {
+    if (
+      isExpected
+      && !(error instanceof TypeError)
+      && !(error instanceof ReferenceError)
+      && !(error instanceof SyntaxError)
+      && !(error instanceof RangeError)
+      && !isDataError(error)
+    ) {
       logCli(args, argv, 2, started, { exc: error });
-      return emit({ error: errMsg(error), code: errCode(error) || errProp(error, 'reason') || 'validation_error', details: errProp(error, 'details') || {} }, 2);
+      return recordEmit({ error: errMsg(error), code: errCode(error) || errProp(error, 'reason') || 'validation_error', details: errProp(error, 'details') || {} }, 2, error);
     }
     logCli(args, argv, 2, started, { exc: error });
     process.stderr.write(`${error instanceof Error ? error.stack || error.message : String(error)}\n`);
@@ -1431,10 +1527,10 @@ async function runMain(args: CliArgs, argv: string[]): Promise<number> {
     const message = isDataError(error)
       ? `${reason ? `读写 autoSkill 数据失败（${reason}）` : '读写 autoSkill 数据失败'}：${name}: ${errMsg(error)}`
       : `autoSkill 内部错误：${name}: ${errMsg(error)}（详细信息在标准错误输出里）`;
-    return emit({ error: message.slice(0, 600) }, 2);
+    return recordEmit({ error: message.slice(0, 600) }, 2, error);
   }
   logCli(args, argv, code, started, { payload: result });
-  return emit(result, code);
+  return recordEmit(result, code);
 }
 
 export async function main(argv: string[] | null = null): Promise<number> {

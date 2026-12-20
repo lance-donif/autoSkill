@@ -1,4 +1,5 @@
 // Page readiness, tab synchronization, snapshot argument parsing, delta ref merging, and observed control ingestion.
+import { existsSync } from 'node:fs';
 import * as browserConfig from '../browser-config.mts';
 import * as browserDraft from '../browser-draft.mts';
 import { sleepMs } from '../core/async.mts';
@@ -6,6 +7,7 @@ import * as inventoryCollector from '../inventory/collector.mts';
 import * as observedTestIds from '../observed-testids.mts';
 import * as projects from '../projects.mts';
 import { Tabs } from '../replay/tabs.mts';
+import * as taskContext from '../task-context.mts';
 import * as agent from './agent.mts';
 import { AttachedPage } from './context.mts';
 import { MARK_CLICKABLES_JS } from './dom-discover.mts';
@@ -23,6 +25,7 @@ import {
   activeTabUrl,
   callBrowser,
   isRecord,
+  recFile,
   recordStep,
   relative,
   saveRec,
@@ -289,15 +292,39 @@ function finishSnapshot(rec: RecordingState, data: BrowserReply, parsed: ParsedS
   setLastSnapshotMeta(rec, extractSnapshotSliceMeta(data));
 }
 
+function recordObservedWithDiff(
+  rec: RecordingState,
+  pageUrl: string,
+  { testids = [], refs = null }: { testids?: unknown[]; refs?: Record<string, RefEntry> | null },
+): void {
+  if (!rec?.project_id) return;
+  const obsSession = String(taskContext.sessionId() || rec.session_id || '').trim();
+  const sessOpts = obsSession ? { session: obsSession } : {};
+  observedTestIds.withObservedLock(rec.project_id, () => {
+    const before = observedTestIds.snapshotObservedRegistry(rec.project_id);
+    if (testids.length) observedTestIds.recordObservedTestIds(rec.project_id, pageUrl, testids, sessOpts);
+    if (refs) observedTestIds.recordObservedControls(rec.project_id, pageUrl, refs, sessOpts);
+    const after = observedTestIds.snapshotObservedRegistry(rec.project_id);
+    rec.observed_diff = observedTestIds.mergeObservedDiff(
+      rec.observed_diff as observedTestIds.ObservedDiff | null | undefined,
+      before,
+      after,
+      obsSession,
+    );
+  });
+  if (existsSync(recFile())) saveRec(rec);
+}
+
 function finishObservedTestIds(rec: RecordingState, pageUrl: string, raw: unknown): void {
   let globalNavNames: Set<string> = new Set();
+  let testids: unknown[] = [];
   try {
     const parsed = observedTestIds.parseObservedEvalResult(raw) as { globalNavNames: Set<string>; testids: unknown[] };
     globalNavNames = parsed.globalNavNames;
-    if (parsed.testids.length) observedTestIds.recordObservedTestIds(rec.project_id, pageUrl, parsed.testids);
+    testids = parsed.testids;
   } catch { /* Passive testid collection must never interrupt snapshot. */ }
   const taggedRefs = observedTestIds.tagGlobalNavRefs(rec.refs, globalNavNames) as Record<string, RefEntry> | null | undefined;
-  observedTestIds.recordObservedControls(rec.project_id, pageUrl, taggedRefs);
+  recordObservedWithDiff(rec, pageUrl, { testids, refs: taggedRefs ?? null });
   try {
     const controls = Object.values(taggedRefs ?? {})
       .filter((item): item is RefEntry => Boolean(item) && typeof item === 'object')
@@ -355,7 +382,7 @@ export function snapshot(
         mergeDeltaRefs(rec, snapPayload, parsed);
         browserDraft.syncExposedRefs(rec, snapPayload, parsed as unknown as Record<string, unknown>, { silent, url: activeTabUrl(rec) || '' });
         setLastSnapshotMeta(rec, extractSnapshotSliceMeta(meta as SnapshotMeta | null | undefined));
-        if (rec?.project_id) observedTestIds.recordObservedControls(rec.project_id, activeTabUrl(rec) || '/', rec.refs);
+        if (rec?.project_id) recordObservedWithDiff(rec, activeTabUrl(rec) || '/', { refs: rec.refs });
         return tree;
       },
       { useAsync },

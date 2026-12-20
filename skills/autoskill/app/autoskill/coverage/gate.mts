@@ -8,6 +8,16 @@ import type { ClassifyGapsResult } from './gaps.mts';
 import type { BuildCoverageMatrixResult, MatrixMetrics, MetricEntry } from './matrix.mts';
 import type { DeriveObligationsResult, FeatureKindConflict, OutOfScopeEntry } from './obligations.mts';
 
+export {
+  evaluateCompletionGate,
+  type CaseLineageEntry,
+  type CompletionGateBlocker,
+  type CompletionGateInput,
+  type CompletionGateResult,
+  type CompletionGateSummary,
+  type CompletionGateVersionContext,
+} from '../testing/completion-gate.mts';
+
 export interface InvalidOutOfScopeItem {
   kind: string;
   target: string;
@@ -28,6 +38,7 @@ export interface CompletionGateThresholds {
   requirement_coverage?: number;
   require_automation?: boolean;
   require_replay?: boolean;
+  strict_unknown_scope?: boolean;
 }
 
 export interface EvaluateDesignCoverageGateInput {
@@ -86,32 +97,53 @@ export interface CompletionCoverageGateResult {
 function collectOutOfScopeCandidates(
   obligations: DeriveObligationsResult,
   evidence?: CollectEvidenceResult,
-): Array<[string, string, string]> {
-  const entries: Array<[string, string, string]> = (obligations.out_of_scope || []).map((item) => [
-    item.target,
-    item.reason,
-    'out_of_scope',
-  ]);
+): Array<[string, string, string, unknown]> {
+  const oosEvidenceByTarget = new Map<string, unknown>();
+  const entries: Array<[string, string, string, unknown]> = (obligations.out_of_scope || []).map((item) => {
+    if (item.target && item.evidence) {
+      oosEvidenceByTarget.set(item.target.trim().toLowerCase(), item.evidence);
+    }
+    return [item.target, item.reason, 'out_of_scope', item.evidence];
+  });
   const featureReasonById = new Map<string, string>();
+  const featureEvidenceById = new Map<string, unknown>();
   for (const item of obligations.features || []) {
     if (item.out_of_scope) {
-      entries.push([item.feature_id, item.out_of_scope_reason, 'feature']);
+      const ev = item.out_of_scope_evidence ?? oosEvidenceByTarget.get(item.feature_id.trim().toLowerCase());
+      entries.push([item.feature_id, item.out_of_scope_reason, 'feature', ev]);
       featureReasonById.set(item.feature_id, item.out_of_scope_reason);
+      if (ev) featureEvidenceById.set(item.feature_id, ev);
     }
   }
   for (const item of obligations.scenarios || []) {
-    if (item.out_of_scope) entries.push([item.scenario_id, item.out_of_scope_reason, 'scenario']);
+    if (item.out_of_scope) {
+      const ev = item.out_of_scope_evidence
+        ?? oosEvidenceByTarget.get(item.scenario_id.trim().toLowerCase())
+        ?? featureEvidenceById.get(item.feature_id);
+      entries.push([item.scenario_id, item.out_of_scope_reason, 'scenario', ev]);
+    }
   }
   for (const item of obligations.boundaries || []) {
-    if (item.out_of_scope) entries.push([item.id, item.out_of_scope_reason, 'boundary']);
+    if (item.out_of_scope) {
+      const ev = item.out_of_scope_evidence
+        ?? oosEvidenceByTarget.get(item.id.trim().toLowerCase())
+        ?? featureEvidenceById.get(item.feature_id);
+      entries.push([item.id, item.out_of_scope_reason, 'boundary', ev]);
+    }
   }
   for (const item of obligations.requirements || []) {
-    if (item.out_of_scope) entries.push([item.id, item.out_of_scope_reason, 'requirement']);
+    if (item.out_of_scope) {
+      const ev = item.out_of_scope_evidence ?? oosEvidenceByTarget.get(item.id.trim().toLowerCase());
+      entries.push([item.id, item.out_of_scope_reason, 'requirement', ev]);
+    }
   }
   for (const item of evidence?.cases || []) {
     if (item.out_of_scope) {
       const caseReason = item.out_of_scope_reason || item.reason || featureReasonById.get(item.feature_id) || '';
-      entries.push([item.case_id, caseReason, 'case']);
+      const ev = item.out_of_scope_evidence
+        ?? oosEvidenceByTarget.get(item.case_id.trim().toLowerCase())
+        ?? featureEvidenceById.get(item.feature_id);
+      entries.push([item.case_id, caseReason, 'case', ev]);
     }
   }
   return entries;
@@ -123,8 +155,8 @@ function collectInvalidOutOfScope(
 ): InvalidOutOfScopeItem[] {
   const invalid: InvalidOutOfScopeItem[] = [];
   const seen = new Set<string>();
-  for (const [target, reason, kind] of collectOutOfScopeCandidates(obligations, evidence)) {
-    if (isValidOutOfScopeReason(reason)) continue;
+  for (const [target, reason, kind, oosEvidence] of collectOutOfScopeCandidates(obligations, evidence)) {
+    if (isValidOutOfScopeReason(reason, oosEvidence)) continue;
     const key = `${kind}:${target}`.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
@@ -263,7 +295,11 @@ function checkCompletionContextBlockers(
     blockers.push(`有 ${invalidOutOfScope.length} 项 out_of_scope 缺少有效理由，不能免检`);
   }
   if (matrixResult.unknown_scope.count > 0) {
-    warnings.push(`存在 ${matrixResult.unknown_scope.count} 项未知约束或范围外未归属项，报告需如实披露`);
+    if (thresholds.strict_unknown_scope === true) {
+      blockers.push(`UNKNOWN_SCOPE_PRESENT: 存在 ${matrixResult.unknown_scope.count} 项未知约束或未归属范围，严格模式下禁止宣称完整覆盖`);
+    } else {
+      warnings.push(`存在 ${matrixResult.unknown_scope.count} 项未知约束或范围外未归属项，报告需如实披露`);
+    }
   }
   const replayDetails = matrixResult.metric_details.automated_replay_coverage;
   const requireReplay = thresholds.require_automation === true || thresholds.require_replay === true;
@@ -272,6 +308,8 @@ function checkCompletionContextBlockers(
     blockers.push(`UNKNOWN_DENOMINATOR_REPLAY: 要求冷回放验证但可回放分母为 0（totalCases=${totalCases}）`);
   } else if (requireReplay && replayDetails.denominator > 0 && (replayDetails.rate ?? 0) < 1) {
     blockers.push(`冷回放自动化验证未全部通过（${replayDetails.numerator}/${replayDetails.denominator}）`);
+  } else if (!requireReplay && replayDetails.denominator > 0 && (replayDetails.rate ?? 0) < 1) {
+    warnings.push(`冷回放自动化验证尚未全部通过（${replayDetails.numerator}/${replayDetails.denominator}），如需阻断请启用 require_replay`);
   }
 }
 

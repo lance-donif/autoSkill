@@ -20,22 +20,28 @@ export interface ControlOptionEntry {
   label: string;
 }
 
-export interface ControlLocatorByTestId {
+export interface ControlLocatorScope {
+  frame_path?: string;
+  frame_selector?: string;
+  shadow_path?: string;
+}
+
+export interface ControlLocatorByTestId extends ControlLocatorScope {
   by: 'testid';
   value: string;
 }
 
-export interface ControlLocatorByText {
+export interface ControlLocatorByText extends ControlLocatorScope {
   by: 'text';
   value: string;
 }
 
-export interface ControlLocatorByCss {
+export interface ControlLocatorByCss extends ControlLocatorScope {
   by: 'css';
   value: string;
 }
 
-export interface ControlLocatorByRole {
+export interface ControlLocatorByRole extends ControlLocatorScope {
   by: 'role';
   role: string;
   name: string;
@@ -818,24 +824,57 @@ function readExplicitLocator(explicit: unknown): string | unknown[] | Record<str
   return null;
 }
 
+function normalizeLocatorScopePath(value: unknown): string {
+  if (Array.isArray(value)) {
+    return value.map((part) => String(part ?? '').trim()).filter(Boolean).join(' >> ');
+  }
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function readLocatorScope(rec: Record<string, unknown>): ControlLocatorScope {
+  const framePath = normalizeLocatorScopePath(rec.frame_path);
+  const frameSelector = normalizeLocatorScopePath(rec.frame_selector);
+  const shadowPath = normalizeLocatorScopePath(rec.shadow_path);
+  return {
+    ...(framePath ? { frame_path: framePath } : {}),
+    ...(frameSelector ? { frame_selector: frameSelector } : {}),
+    ...(shadowPath ? { shadow_path: shadowPath } : {}),
+  };
+}
+
+function attachLocatorScope(
+  locator: Record<string, unknown>,
+  scope: ControlLocatorScope,
+): Record<string, unknown> {
+  if (!scope.frame_path && !scope.frame_selector && !scope.shadow_path) return locator;
+  const merged: Record<string, unknown> = { ...locator };
+  if (scope.frame_path && !normalizeLocatorScopePath(merged.frame_path)) merged.frame_path = scope.frame_path;
+  if (scope.frame_selector && !normalizeLocatorScopePath(merged.frame_selector)) merged.frame_selector = scope.frame_selector;
+  if (scope.shadow_path && !normalizeLocatorScopePath(merged.shadow_path)) merged.shadow_path = scope.shadow_path;
+  return merged;
+}
+
 export function buildControlLocator(control: unknown = {}): ControlLocator {
   if (!isRecord(control)) return {};
   const rec = control as Record<string, unknown>;
+  const scope = readLocatorScope(rec);
   const explicit = readExplicitLocator(rec.locator);
-  if (explicit !== null) return explicit;
+  if (explicit !== null) {
+    return isRecord(explicit) ? attachLocatorScope(explicit, scope) : explicit;
+  }
 
   const clickTarget = String(rec.click_target || '').trim();
-  if (clickTarget.startsWith('testid=')) return { by: 'testid', value: clickTarget.slice('testid='.length) };
-  if (clickTarget.startsWith('text=')) return { by: 'text', value: clickTarget.slice('text='.length) };
+  if (clickTarget.startsWith('testid=')) return { by: 'testid', value: clickTarget.slice('testid='.length), ...scope };
+  if (clickTarget.startsWith('text=')) return { by: 'text', value: clickTarget.slice('text='.length), ...scope };
 
   const selector = String(rec.selector || '').trim();
   const testidMatch = /^\[data-testid=["']?([^"'\]]+)["']?\]$/.exec(selector);
-  if (testidMatch && testidMatch[1] !== undefined) return { by: 'testid', value: testidMatch[1] };
-  if (selector) return { by: 'css', value: selector };
+  if (testidMatch && testidMatch[1] !== undefined) return { by: 'testid', value: testidMatch[1], ...scope };
+  if (selector) return { by: 'css', value: selector, ...scope };
 
   const role = String(rec.role || '').trim().toLowerCase();
   const label = String(rec.label || rec.name || '').trim();
-  return role && label ? { by: 'role', role, name: label } : {};
+  return role && label ? { by: 'role', role, name: label, ...scope } : {};
 }
 
 function readAriaOverrides(attrs: unknown = {}): Record<string, unknown> {

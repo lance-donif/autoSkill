@@ -27,6 +27,7 @@ export const STARTER_FILES = Object.freeze({
     + '- 上游造数 -> 下游消费链与前置用例（TC-*）：\n'
     + '- 跨项目依赖与环境/账号约定：\n'
   ),
+  'business-rules.md': '# 业务规则\n',
   'glossary.md': '# 名词词典\n',
   'routes.md': '# 页面路径\n',
   'quirks.md': '# 系统坑点\n',

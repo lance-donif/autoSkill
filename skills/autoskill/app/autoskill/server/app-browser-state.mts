@@ -6,7 +6,7 @@ import * as candidatePublication from '../candidate-publication.mts';
 import * as caseSubmission from '../case-submission.mts';
 import { CRUD_LABELS, CRUD_OPS, crudCoverage, synthesizePlaybooks, untestedControls } from '../control-playbooks.mts';
 import * as pageScope from '../page-scope.mts';
-import { buildDiscoveryScript, MARK_CLICKABLES_JS } from '../recorder/dom-discover.mts';
+import { buildDiscoveryScript, compactDiscoverItem, compactPlaybookEntry, fitAssembledDiscoveryPayload, MARK_CLICKABLES_JS } from '../recorder/dom-discover.mts';
 import * as hostBindings from '../host-bindings.mts';
 import * as hostContextMod from '../host-context.mts';
 import * as planMod from '../plan.mts';
@@ -498,7 +498,7 @@ export async function rawBrowserDiscover(
   const hoverRevealed: JsonRecord[] = [];
   const hoverContainers = Array.isArray(base.hover_containers) ? (base.hover_containers as DiscoveryControl[]) : [];
   for (const box of hoverContainers.slice(0, 3)) {
-    if (!box?.selector || hoverRevealed.length >= 30) break;
+    if (!box?.selector || hoverRevealed.length >= 20) break;
     try {
       await agent.callAsync(browserSession, ['hover', toAgentSelector(box.selector)], { check: false, timeout: 5 });
       await new Promise<void>((r) => setTimeout(r, 180));
@@ -509,8 +509,13 @@ export async function rawBrowserDiscover(
         const key = `${String(ctrl.role ?? '')}|${String(ctrl.label ?? '')}|${String(ctrl.selector ?? '')}`;
         if (!baseKeys.has(key)) {
           baseKeys.add(key);
-          hoverRevealed.push({ container: box.label || box.selector, container_selector: box.selector, ...ctrl });
-          if (hoverRevealed.length >= 30) break;
+          const slimCtrl = compactDiscoverItem({ container: box.label || box.selector, container_selector: box.selector, ...ctrl });
+          hoverRevealed.push(
+            slimCtrl && typeof slimCtrl === 'object' && !Array.isArray(slimCtrl)
+              ? (slimCtrl as JsonRecord)
+              : { container: box.label || box.selector, container_selector: box.selector },
+          );
+          if (hoverRevealed.length >= 20) break;
         }
       }
     } catch { /* non-fatal hover diff */ }
@@ -520,6 +525,8 @@ export async function rawBrowserDiscover(
   const tabsAndMenus = Array.isArray(base.tabs_and_menus) ? base.tabs_and_menus : [];
   const dialogs = Array.isArray(base.dialogs) ? base.dialogs : [];
   const iframes = Array.isArray(base.iframes) ? base.iframes : [];
+  const closedShadowHosts = Array.isArray(base.closed_shadow_hosts) ? base.closed_shadow_hosts.slice(0, 20) : [];
+  const closedShadowCount = typeof base.closed_shadow_count === 'number' ? base.closed_shadow_count : closedShadowHosts.length;
   const assembled = {
     url: browserConfig.fromBrowserLoopbackUrl(String(base.url || '').trim()),
     visible_controls: visibleControls,
@@ -529,6 +536,7 @@ export async function rawBrowserDiscover(
     tabs_and_menus: tabsAndMenus,
     dialogs,
     iframes,
+    ...(closedShadowHosts.length > 0 ? { closed_shadow_hosts: closedShadowHosts } : {}),
   };
   if (assembled.url) {
     browserDraft.updateSnapshot(browserSession, { url: assembled.url, projectId, ...draftMeta });
@@ -536,7 +544,7 @@ export async function rawBrowserDiscover(
   const requiredPlaybooks = synthesizePlaybooks(assembled) as unknown[];
   const routePath = planMod.normalizeRoutePath(assembled.url) || '/';
   rememberDiscoveredPlaybooks(browserSession, routePath, requiredPlaybooks);
-  return {
+  return fitAssembledDiscoveryPayload({
     ...assembled,
     ...parseErrorFields,
     summary: {
@@ -550,10 +558,11 @@ export async function rawBrowserDiscover(
       dialog_count: assembled.dialogs.length,
       iframe_count: assembled.iframes.length,
       shadow_roots: Number(base.shadow_roots ?? 0),
+      closed_shadow_count: closedShadowCount,
       playbook_count: requiredPlaybooks.length,
     },
-    required_playbooks: requiredPlaybooks,
-  };
+    required_playbooks: requiredPlaybooks.map((pb) => compactPlaybookEntry(pb)),
+  }, 15_000);
 }
 
 // Per-module CRUD coverage over everything recorded for the project (published + live candidates), with display labels.

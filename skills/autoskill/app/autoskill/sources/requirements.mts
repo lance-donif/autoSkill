@@ -17,7 +17,7 @@ export interface RequirementConstraint {
 }
 
 export interface RequirementRecord {
-  req_id: string;
+  id: string;
   title: string;
   module: string;
   description: string;
@@ -132,9 +132,9 @@ function extractRoutesAndEndpoints(text: string, target: RequirementRecord): voi
 }
 
 function createRequirement(index: number, partial: UnknownRecord = {}): RequirementRecord {
-  const reqId = partial.req_id || partial.id || `REQ-${String(index).padStart(3, '0')}`;
+  const reqId = partial.id || partial.req_id || partial.requirement_id || `REQ-${String(index).padStart(3, '0')}`;
   return {
-    req_id: String(reqId).trim(),
+    id: String(reqId).trim(),
     title: String(partial.title ?? partial.name ?? '').trim(),
     module: String(partial.module ?? partial.category ?? 'default').trim() || 'default',
     description: String(partial.description ?? '').trim(),
@@ -196,7 +196,7 @@ function handleMarkdownLine(line: string, state: MarkdownState): void {
     const reqId = idMatch?.[1] ? idMatch[1].toUpperCase() : `REQ-${String(state.seq).padStart(3, '0')}`;
     state.seq += 1;
     const title = idMatch ? text.replace(idMatch[0], '').replace(/^[\s:：-]+/, '').trim() : text;
-    state.current = createRequirement(state.seq - 1, { req_id: reqId, title: title || text, module: state.module });
+    state.current = createRequirement(state.seq - 1, { id: reqId, title: title || text, module: state.module });
     state.inAc = false;
     extractRoutesAndEndpoints(text, state.current);
     return;
@@ -212,7 +212,7 @@ function handleMarkdownLine(line: string, state: MarkdownState): void {
     finalizeCurrent(state.current, state.items);
     state.seq += 1;
     state.current = createRequirement(state.seq - 1, {
-      req_id: bulletReq[1].toUpperCase(),
+      id: bulletReq[1].toUpperCase(),
       title: bulletReq[2].trim(),
       module: state.module,
     });
@@ -280,7 +280,7 @@ export function parseRequirementsText(
     }
     const reqId = idMatch?.[1] ? idMatch[1].toUpperCase() : `REQ-${String(seq).padStart(3, '0')}`;
     const title = idMatch?.[2] ? idMatch[2].trim() : (numMatch?.[1] ?? '').trim();
-    const item = createRequirement(seq, { req_id: reqId, title, module: moduleName });
+    const item = createRequirement(seq, { id: reqId, title, module: moduleName });
     extractRoutesAndEndpoints(title, item);
     items.push(item);
     seq += 1;

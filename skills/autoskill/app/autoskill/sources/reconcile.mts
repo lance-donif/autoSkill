@@ -37,7 +37,9 @@ export interface EndpointRecord {
 }
 
 export interface RequirementLike {
+  id?: unknown;
   req_id?: unknown;
+  requirement_id?: unknown;
   title?: unknown;
   module?: unknown;
   routes?: unknown[];
@@ -78,7 +80,7 @@ export interface MergedEndpoint {
 
 export interface ReconcileGaps {
   unimplemented_requirements: Array<{
-    req_id: unknown;
+    id: unknown;
     title: unknown;
     module: unknown;
     routes: unknown[];
@@ -213,11 +215,23 @@ function extractRoutesFromBucket(bucket: unknown, sourceName: string): RouteReco
   return routes;
 }
 
+function requirementCanonicalId(req: RequirementLike): unknown {
+  return req.id ?? req.req_id ?? req.requirement_id ?? '';
+}
+
 function extractRequirements(bucket: unknown): RequirementLike[] {
-  if (!bucket) return [];
-  if (Array.isArray(bucket)) return bucket.filter(isRecord);
-  if (isRecord(bucket) && Array.isArray(bucket.requirements)) return bucket.requirements.filter(isRecord);
-  return [];
+  const rawList: unknown[] = !bucket
+    ? []
+    : (Array.isArray(bucket)
+      ? bucket
+      : (isRecord(bucket) && Array.isArray(bucket.requirements) ? bucket.requirements : []));
+  return rawList.filter(isRecord).map((rec) => {
+    const id = requirementCanonicalId(rec);
+    return {
+      ...rec,
+      ...(id ? { id } : {}),
+    };
+  });
 }
 
 function extractEndpoints(bucket: unknown, sourceName: string): EndpointRecord[] {
@@ -358,7 +372,7 @@ function computeGaps(
     if (req.title) reqTitlesSet.add(String(req.title).toLowerCase());
     if (!requirementMatchesDom(req, domRoutesSet, domFieldsSet, domTitleTokens)) {
       unimplementedRequirements.push({
-        req_id: req.req_id,
+        id: requirementCanonicalId(req),
         title: req.title,
         module: req.module ?? 'default',
         routes: reqRoutes,

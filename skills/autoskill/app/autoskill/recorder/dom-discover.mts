@@ -41,6 +41,7 @@ interface DomElLike {
   id?: string;
   className?: string;
   type?: string;
+  value?: string;
   required?: boolean;
   disabled?: boolean;
   readOnly?: boolean;
@@ -158,6 +159,9 @@ interface DomState {
   navHoverHintCount: number;
   globalNavCount: number;
   shadowRoots: number;
+  closedShadowHosts: ClosedShadowHost[];
+  closedShadowSeen: Set<string>;
+  closedShadowTotal: number;
 }
 
 interface HoverBox {
@@ -189,6 +193,13 @@ interface PushOptions {
   isMenuOrTabHint: boolean;
 }
 
+interface ClosedShadowHost {
+  tag?: string;
+  id?: string;
+  selector?: string;
+  frame_path?: string[];
+}
+
 interface DiscoveryResult {
   url: string;
   title: string;
@@ -202,6 +213,9 @@ interface DiscoveryResult {
   dialogs: JsonRecord[];
   iframes: JsonRecord[];
   shadow_roots: number;
+  closed_shadow_hosts?: ClosedShadowHost[];
+  closed_shadow_count?: number;
+  closed_shadow_hook_active?: boolean;
   global_nav_count: number;
 }
 
@@ -209,11 +223,41 @@ interface AttachedPageLike {
   page?: {
     mouse: { move: (x: number, y: number) => Promise<void> };
     waitForTimeout: (ms: number) => Promise<void>;
+    context?: () => { addInitScript?: (script: string) => Promise<unknown> } | null;
   } | null;
   evaluate: <R = unknown>(expression: unknown) => Promise<R>;
 }
 
-const MAX_HOVER_REVEALED = 30;
+const MAX_HOVER_REVEALED = 20;
+
+export const CLOSED_SHADOW_INIT_JS = `(() => {
+  try {
+    const proto = typeof Element !== 'undefined' && Element.prototype;
+    if (!proto || typeof proto.attachShadow !== 'function' || proto.__autoskillAttachShadowWrapped) return;
+    const orig = proto.attachShadow;
+    const hosts = [];
+    Object.defineProperty(globalThis, '__autoskillClosedShadowHosts', {
+      value: hosts,
+      configurable: true,
+      writable: false,
+    });
+    Object.defineProperty(proto, '__autoskillAttachShadowWrapped', { value: true, configurable: false });
+    proto.attachShadow = function(init) {
+      const root = orig.call(this, init);
+      try {
+        if (init && init.mode === 'closed' && hosts.length < 100) {
+          const tag = String(this.localName || this.tagName || 'unknown').toLowerCase();
+          const id = typeof this.id === 'string' && this.id ? '#' + this.id : '';
+          const cls = typeof this.className === 'string' && this.className.trim()
+            ? '.' + this.className.trim().split(/\\s+/).slice(0, 2).join('.')
+            : '';
+          hosts.push({ tag, id: this.id || '', selector: tag + id + cls });
+        }
+      } catch { /* never break attachShadow */ }
+      return root;
+    };
+  } catch { /* ignore */ }
+})();`;
 
 // Framework click listeners (Vue 3 _vei, React props, Vue 2 component roots) are invisible to cursor/role heuristics:
 // a menu item rendered as a bare <div> never reaches the snapshot. A no-op onclick property makes the native
@@ -383,6 +427,50 @@ function createDomConfig(): DomConfig {
 
 function domNormText(v: unknown): string {
   return String(v || '').replace(/\s+/g, ' ').trim();
+}
+
+function domLooksLikeScriptText(raw: string): boolean {
+  const s = raw.trim();
+  if (!s) return false;
+  return /(?:^|\s)(?:function\s*\w*\s*\(|var\s+\w+\s*=|let\s+\w+\s*=|const\s+\w+\s*=|document\.(?:getElementById|querySelector|write)|window\.(?:location|onload|addEventListener)|console\.\w+\s*\(|=>\s*\{)/.test(s)
+    && /[;{}()]/.test(s);
+}
+
+function domVisibleTextContent(el: DomElLike | null | undefined): string {
+  if (!el) return '';
+  const doc = el.ownerDocument;
+  const createWalker = doc?.createTreeWalker;
+  if (typeof createWalker === 'function') {
+    try {
+      const parts: string[] = [];
+      const walker = createWalker.call(doc, el, 4);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        let cur: DomElLike | null = node.parentElement;
+        let skip = false;
+        while (cur && cur !== el) {
+          const tn = String(cur.tagName || cur.localName || '').toUpperCase();
+          if (tn === 'SCRIPT' || tn === 'STYLE' || tn === 'NOSCRIPT' || tn === 'TEMPLATE') {
+            skip = true;
+            break;
+          }
+          cur = cur.parentElement;
+        }
+        if (!skip && node.nodeValue) parts.push(node.nodeValue);
+      }
+      const joined = domNormText(parts.join(' '));
+      return domLooksLikeScriptText(joined) ? '' : joined;
+    } catch { /* fallback below */ }
+  }
+  if (typeof el.cloneNode === 'function') {
+    try {
+      const clone = el.cloneNode(true);
+      for (const bad of clone.querySelectorAll?.('script,style,noscript,template') || []) bad.remove?.();
+      const cleaned = domNormText(clone.textContent);
+      return domLooksLikeScriptText(cleaned) ? '' : cleaned;
+    } catch { /* fallback below */ }
+  }
+  const raw = domNormText(el.textContent);
+  return domLooksLikeScriptText(raw) ? '' : raw;
 }
 
 function domEsc(win: DomWinLike, s: string): string {
@@ -696,25 +784,30 @@ function domReadAssociatedLabel(doc: DomDocLike, win: DomWinLike, el: DomElLike)
   const labelEl = el.labels?.[0] || (el.id ? doc.querySelector?.(`label[for="${domEsc(win, el.id)}"]`) : null);
   if (!labelEl) return '';
   const clone = labelEl.cloneNode ? labelEl.cloneNode(true) : labelEl;
-  for (const nested of clone.querySelectorAll?.('select,textarea,input,button') || []) nested.remove?.();
-  return domNormText(clone.textContent);
+  for (const nested of clone.querySelectorAll?.('select,textarea,input,button,script,style,noscript,template') || []) nested.remove?.();
+  return domVisibleTextContent(clone);
 }
 
 function domGetLabel(doc: DomDocLike, win: DomWinLike, el: DomElLike): string {
   const tag = el.localName || '';
+  const inputType = tag === 'input' ? String(el.getAttribute?.('type') || el.type || 'text').trim().toLowerCase() : '';
+  const isInputButton = tag === 'input' && (inputType === 'button' || inputType === 'submit' || inputType === 'reset' || inputType === 'image');
+  const inputValue = isInputButton ? (el.getAttribute?.('value') ?? el.value ?? '') : '';
   const candidates = [
     el.getAttribute?.('aria-label'),
     domReadAssociatedLabel(doc, win, el),
+    ...(isInputButton ? [inputValue, el.getAttribute?.('alt')] : []),
     el.getAttribute?.('title'),
     el.getAttribute?.('placeholder'),
     el.getAttribute?.('alt'),
     el.getAttribute?.('data-testid'),
     el.getAttribute?.('name'),
-    tag !== 'select' ? el.textContent : '',
+    tag !== 'select' ? domVisibleTextContent(el) : '',
+    el.id,
   ];
   for (const item of candidates) {
     const cleaned = domNormText(item);
-    if (cleaned) return cleaned.slice(0, 80);
+    if (cleaned && !domLooksLikeScriptText(cleaned)) return cleaned.slice(0, 80);
   }
   return '';
 }
@@ -722,15 +815,15 @@ function domGetLabel(doc: DomDocLike, win: DomWinLike, el: DomElLike): string {
 function domGetDialogHeading(doc: DomDocLike, win: DomWinLike, dlg: DomElLike | null): string {
   if (!dlg) return '';
   const heading = dlg.querySelector?.('.layui-layer-title,.el-dialog__title,.el-drawer__title,.el-message-box__title,.ant-modal-title,.ant-drawer-title,[role="heading"],h1,h2,h3,h4');
-  return (domNormText(heading?.textContent) || domNormText(dlg.getAttribute?.('aria-label')) || domGetLabel(doc, win, dlg)).slice(0, 60);
+  return (domVisibleTextContent(heading) || domNormText(dlg.getAttribute?.('aria-label')) || domGetLabel(doc, win, dlg)).slice(0, 60);
 }
 
 function domIndexLeafTextOwners(doc: DomDocLike, effectiveRoot: DomContainerLike | null): Map<string, DomElLike[]> {
   const leafTextOwners = new Map<string, DomElLike[]>();
   const recordOwner = (owner: DomElLike | null, textVal: string | null | undefined): void => {
-    if (!owner || owner.nodeType !== 1 || /^(SCRIPT|STYLE|NOSCRIPT)$/.test(owner.tagName)) return;
+    if (!owner || owner.nodeType !== 1 || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/.test(owner.tagName)) return;
     const cleaned = domNormText(textVal);
-    if (!cleaned || cleaned.length > 40 || domNormText(owner.textContent) !== cleaned) return;
+    if (!cleaned || cleaned.length > 40 || domLooksLikeScriptText(cleaned) || domNormText(owner.textContent) !== cleaned) return;
     const list = leafTextOwners.get(cleaned);
     if (!list) leafTextOwners.set(cleaned, [owner]);
     else if (list.length < 3 && !list.includes(owner)) list.push(owner);
@@ -761,12 +854,26 @@ function domIsUniqueVisibleText(doc: DomDocLike, win: DomWinLike, leafTextOwners
 
 function domResolveClickTarget(env: DomEnv, el: DomElLike, label: string, selector: string): string {
   const testid = el.getAttribute?.('data-testid');
-  if (testid) return `testid=${testid}`;
-  const exactText = el.localName !== 'select' ? domNormText(el.textContent) : '';
-  if (exactText && exactText === label && exactText.length <= 40 && domIsUniqueVisibleText(env.doc, env.win, env.leafTextOwners, exactText)) {
-    return `text=${exactText}`;
+  const exactText = el.localName !== 'select' ? domVisibleTextContent(el) : '';
+  const shadowPrefix = Array.isArray(env.shadowChain) ? env.shadowChain.filter(Boolean).join(' >> ') : '';
+  let leaf = '';
+  if (testid) {
+    if (shadowPrefix) {
+      const escapedAttr = testid.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      leaf = `css=[data-testid="${escapedAttr}"]`;
+    } else {
+      leaf = `testid=${testid}`;
+    }
+  } else if (exactText && exactText === label && exactText.length <= 40 && domIsUniqueVisibleText(env.doc, env.win, env.leafTextOwners, exactText)) {
+    leaf = `text=${exactText}`;
+  } else if (selector) {
+    leaf = `css=${selector}`;
   }
-  return selector ? `css=${selector}` : '';
+  if (!leaf) return '';
+  if (shadowPrefix) {
+    return leaf.startsWith('css=') ? `css=${shadowPrefix} >> ${leaf.slice(4)}` : `${shadowPrefix} >> ${leaf}`;
+  }
+  return leaf;
 }
 
 function domBuildLocator(el: DomElLike, role: string, label: string, selector: string, clickTarget: string): JsonRecord {
@@ -977,6 +1084,7 @@ function domCollectDialogsAndIframes(env: DomEnv, state: DomState, container: Do
       name: frame.getAttribute?.('name') || '',
       title: frame.getAttribute?.('title') || '',
       selector: domBuildSelector(env.doc, env.win, frame),
+      ...(Array.isArray(env.shadowChain) && env.shadowChain.length ? { shadow_path: env.shadowChain } : {}),
     });
   }
 }
@@ -989,8 +1097,9 @@ function domMaybeRecordHoverHint(env: DomEnv, state: DomState, el: DomElLike, in
   if (!underCap) return;
   const style = win.getComputedStyle(el);
   const cls = `${el.className || ''} ${el.parentElement?.className || ''}`;
-  const hiddenByHover = domIsHiddenByOpacity(doc, win, el) || style.visibility === 'hidden' || cfg.HOVER_CLASS_RE.test(cls);
-  const label = domGetLabel(doc, win, el);
+  const opacityHidden = domIsHiddenByOpacity(doc, win, el);
+  const hiddenByHover = opacityHidden || style.visibility === 'hidden' || cfg.HOVER_CLASS_RE.test(cls);
+  const label = domGetLabel(doc, win, el) || domNormText(el.id);
   if (!hiddenByHover || !label) return;
   if (inGlobalNav) state.navHoverHintCount += 1;
   else state.mainHoverHintCount += 1;
@@ -1001,6 +1110,7 @@ function domMaybeRecordHoverHint(env: DomEnv, state: DomState, el: DomElLike, in
     label,
     selector: domBuildSelector(doc, win, el),
     in_global_nav: inGlobalNav,
+    ...(opacityHidden ? { hidden_reason: 'opacity_zero' } : {}),
   });
 }
 
@@ -1133,7 +1243,7 @@ function domCollectHoverContainers(env: DomEnv, state: DomState, container: DomC
 }
 
 function domWalkChildFrames(env: DomEnv, state: DomState, container: DomContainerLike, inheritedInNav: boolean, frameDepth: number): void {
-  if (frameDepth >= 2) return;
+  if (frameDepth >= 6) return;
   for (const frame of container.querySelectorAll('iframe, frame')) {
     if (!frame.getClientRects || frame.getClientRects().length === 0) continue;
     try {
@@ -1160,6 +1270,7 @@ function domWalkChildFrames(env: DomEnv, state: DomState, container: DomContaine
       win: childWin,
       leafTextOwners: domIndexLeafTextOwners(childDoc, childRoot as unknown as DomContainerLike),
       frameChain: nextChain,
+      ...(Array.isArray(env.shadowChain) && env.shadowChain.length ? { shadowChain: env.shadowChain } : {}),
     };
     domWalkContainer(
       childEnv,
@@ -1168,25 +1279,49 @@ function domWalkChildFrames(env: DomEnv, state: DomState, container: DomContaine
       false,
       domCheckInGlobalNav(env.cfg, frame, inheritedInNav),
       frameDepth + 1,
+      0,
     );
   }
 }
 
-function domWalkContainer(env: DomEnv, state: DomState, container: DomContainerLike | null, inShadow: boolean, inheritedInNav: boolean, frameDepth = 0): void {
+function domWalkContainer(env: DomEnv, state: DomState, container: DomContainerLike | null, inShadow: boolean, inheritedInNav: boolean, frameDepth = 0, shadowDepth = 0): void {
   if (!container || typeof container.querySelectorAll !== 'function') return;
+  if (!inShadow) {
+    const winClosed = (env.win as unknown as { __autoskillClosedShadowHosts?: unknown }).__autoskillClosedShadowHosts;
+    if (Array.isArray(winClosed)) {
+      const frameScope = Array.isArray(env.frameChain) && env.frameChain.length ? env.frameChain.join('>>') : 'top';
+      for (const rawHost of winClosed) {
+        if (!rawHost || typeof rawHost !== 'object') continue;
+        const host = rawHost as ClosedShadowHost;
+        const key = `${frameScope}|${String(host.selector || host.tag || '')}`;
+        if (state.closedShadowSeen.has(key)) continue;
+        state.closedShadowSeen.add(key);
+        state.closedShadowTotal += 1;
+        if (state.closedShadowHosts.length < 20) {
+          state.closedShadowHosts.push(
+            Array.isArray(env.frameChain) && env.frameChain.length
+              ? { ...host, frame_path: env.frameChain }
+              : host,
+          );
+        }
+      }
+    }
+  }
   domCollectFileInputs(env, state, container, inShadow, inheritedInNav);
   domCollectDialogsAndIframes(env, state, container);
   const semInfo = domScanSemanticElements(env, state, container, inShadow, inheritedInNav);
   domScanCustomClickables(env, state, container, semInfo, inShadow, inheritedInNav);
   domCollectHoverContainers(env, state, container, inShadow, inheritedInNav);
 
-  for (const el of container.querySelectorAll('*')) {
-    if (el.shadowRoot) {
-      state.shadowRoots += 1;
-      const hostSel = domBuildSelector(env.doc, env.win, el);
-      const nextShadow = [...(env.shadowChain || []), hostSel].filter(Boolean);
-      const shadowEnv: DomEnv = { ...env, shadowChain: nextShadow };
-      domWalkContainer(shadowEnv, state, el.shadowRoot, true, domCheckInGlobalNav(env.cfg, el, inheritedInNav), frameDepth);
+  if (shadowDepth < 6) {
+    for (const el of container.querySelectorAll('*')) {
+      if (el.shadowRoot) {
+        state.shadowRoots += 1;
+        const hostSel = domBuildSelector(env.doc, env.win, el);
+        const nextShadow = [...(env.shadowChain || []), hostSel].filter(Boolean);
+        const shadowEnv: DomEnv = { ...env, shadowChain: nextShadow };
+        domWalkContainer(shadowEnv, state, el.shadowRoot, true, domCheckInGlobalNav(env.cfg, el, inheritedInNav), frameDepth, shadowDepth + 1);
+      }
     }
   }
   domWalkChildFrames(env, state, container, inheritedInNav, frameDepth);
@@ -1296,13 +1431,23 @@ function domRunDiscovery(root: DomContainerLike | null | undefined): DiscoveryRe
     navHoverHintCount: 0,
     globalNavCount: 0,
     shadowRoots: 0,
+    closedShadowHosts: [],
+    closedShadowSeen: new Set(),
+    closedShadowTotal: 0,
   };
 
   domWalkContainer(env, state, effectiveRoot, false, false);
 
+  const winProto = (win as unknown as { Element?: { prototype?: { __autoskillAttachShadowWrapped?: boolean } } }).Element?.prototype;
+  const globalProto = (globalThis as unknown as { Element?: { prototype?: { __autoskillAttachShadowWrapped?: boolean } } }).Element?.prototype;
+  const closedShadowHookActive = Boolean(winProto?.__autoskillAttachShadowWrapped || globalProto?.__autoskillAttachShadowWrapped);
+
+  const rawTitle = domNormText(doc.title || '');
+  const cleanTitle = domLooksLikeScriptText(rawTitle) ? '' : rawTitle;
+
   return domFitDiscoveryPayload({
     url: doc.URL,
-    title: domNormText(doc.title || ''),
+    title: cleanTitle,
     active_tab: domDetectActiveTab(env),
     business_state: domDetectBusinessState(env),
     visible_controls: state.visibleControls,
@@ -1313,6 +1458,8 @@ function domRunDiscovery(root: DomContainerLike | null | undefined): DiscoveryRe
     dialogs: state.dialogs.slice(0, 10),
     iframes: state.iframes,
     shadow_roots: state.shadowRoots,
+    closed_shadow_hook_active: closedShadowHookActive,
+    ...(state.closedShadowHosts.length > 0 ? { closed_shadow_hosts: state.closedShadowHosts, closed_shadow_count: state.closedShadowTotal } : {}),
     global_nav_count: state.globalNavCount,
   }, 15_000);
 }
@@ -1326,6 +1473,8 @@ function domCanEvaluateCustomCandidate(env: DomEnv, ctx: CustomCtx, el: DomElLik
 const SERIALIZED_DISCOVERY_HELPERS = [
   createDomConfig,
   domNormText,
+  domLooksLikeScriptText,
+  domVisibleTextContent,
   domEsc,
   domReadAttr,
   domParseBound,
@@ -1451,10 +1600,291 @@ async function collectHoverRevealed(
   return hoverRevealed;
 }
 
+const DISCOVER_COMPACT_STR_MAX = 160;
+const DISCOVER_COMPACT_OPTION_MAX = 8;
+const DISCOVER_PAYLOAD_MAX_CHARS = 15_000;
+const DISCOVER_COMPACT_ITEM_KEYS = [
+  'ref',
+  'tag',
+  'type',
+  'input_type',
+  'name',
+  'id',
+  'label',
+  'role',
+  'selector',
+  'locator',
+  'click_target',
+  'required',
+  'min',
+  'max',
+  'step',
+  'pattern',
+  'accept',
+  'minlength',
+  'maxlength',
+  'disabled',
+  'readonly',
+  'multiple',
+  'checked',
+  'draggable',
+  'frame_path',
+  'frame_selector',
+  'shadow_path',
+  'in_shadow',
+  'in_frame',
+  'in_iframe',
+  'in_global_nav',
+  'src',
+  'title',
+  'nested',
+  'page_url',
+  'url',
+  'source',
+  'container',
+  'container_selector',
+  'controls_count',
+  'control_count',
+] as const;
+
+const DISCOVER_COMPACT_ARRAY_CAPS: Readonly<Record<string, number>> = {
+  visible_controls: 60,
+  hover_revealed: 20,
+  hover_candidates: 15,
+  file_inputs: 20,
+  tabs_and_menus: 25,
+  dialogs: 10,
+  iframes: 15,
+  closed_shadow_hosts: 10,
+  required_playbooks: 15,
+};
+
+const PLAYBOOK_NESTED_ARRAY_CAPS: Readonly<Record<string, number>> = {
+  trigger_controls: 10,
+  required_scenarios: 8,
+  deterministic_scenarios: 6,
+  unknown_bounds: 6,
+};
+
+function isPlainObject(value: unknown): value is JsonRecord {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function truncateDiscoverText(value: unknown, maxLen: number = DISCOVER_COMPACT_STR_MAX): unknown {
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  return trimmed.length > maxLen ? `${trimmed.slice(0, maxLen - 1)}…` : trimmed;
+}
+
+function compactShallowObject(value: unknown, allowedKeys: readonly string[]): unknown {
+  if (!isPlainObject(value)) return truncateDiscoverText(value);
+  const out: JsonRecord = {};
+  for (const key of allowedKeys) {
+    const val = value[key];
+    if (val === undefined || val === null || val === '') continue;
+    if (typeof val === 'string') out[key] = truncateDiscoverText(val);
+    else if (typeof val === 'number' || typeof val === 'boolean') out[key] = val;
+    else if (isPlainObject(val)) {
+      const flat: JsonRecord = {};
+      for (const [fk, fv] of Object.entries(val).slice(0, 4)) {
+        if (typeof fv === 'string' || typeof fv === 'number' || typeof fv === 'boolean') {
+          flat[fk] = typeof fv === 'string' ? truncateDiscoverText(fv, 80) : fv;
+        }
+      }
+      if (Object.keys(flat).length > 0) out[key] = flat;
+    }
+  }
+  return out;
+}
+
+export function compactDiscoverItem(item: unknown): unknown {
+  if (!isPlainObject(item)) return truncateDiscoverText(item);
+  const out: JsonRecord = {};
+  for (const key of DISCOVER_COMPACT_ITEM_KEYS) {
+    const val = item[key];
+    if (val !== undefined && val !== null && val !== '') {
+      out[key] = truncateDiscoverText(val);
+    }
+  }
+  if (Array.isArray(item.options)) {
+    out.options_count = item.options.length;
+    if (item.options.length > 0) {
+      out.options = item.options.slice(0, DISCOVER_COMPACT_OPTION_MAX).map((opt) => {
+        if (typeof opt === 'string') return truncateDiscoverText(opt, 60);
+        if (isPlainObject(opt)) {
+          const text = opt.label ?? opt.value ?? opt.text;
+          return typeof text === 'string' ? truncateDiscoverText(text, 60) : text;
+        }
+        return opt;
+      });
+    }
+  }
+  return out;
+}
+
+export function compactPlaybookEntry(entry: unknown, nestedCapOverride?: number): unknown {
+  if (!isPlainObject(entry)) return truncateDiscoverText(entry);
+  const pb: JsonRecord = {};
+  for (const [pk, pv] of Object.entries(entry)) {
+    if (pv === undefined || pv === null || pv === '') continue;
+    if (Array.isArray(pv)) {
+      const baseCap = PLAYBOOK_NESTED_ARRAY_CAPS[pk] ?? 8;
+      const cap = nestedCapOverride !== undefined ? Math.min(baseCap, nestedCapOverride) : baseCap;
+      if (pk === 'required_scenarios') {
+        pb[pk] = pv.slice(0, cap).map((sc) => compactShallowObject(sc, ['id', 'type', 'name', 'description']));
+      } else if (pk === 'deterministic_scenarios') {
+        pb[pk] = pv.slice(0, cap).map((sc) => compactShallowObject(sc, ['id', 'feature_id', 'method', 'partition_key', 'title', 'name', 'expect', 'expected', 'input']));
+      } else if (pk === 'unknown_bounds') {
+        pb[pk] = pv.slice(0, cap).map((note) => compactShallowObject(note, ['feature_id', 'bound', 'code', 'reason', 'message']));
+      } else {
+        pb[pk] = pv.slice(0, cap).map((item) => truncateDiscoverText(item));
+      }
+      if (pv.length > cap) {
+        pb[`${pk}_truncated`] = true;
+        pb[`${pk}_total`] = pv.length;
+      }
+    } else {
+      pb[pk] = typeof pv === 'string' ? truncateDiscoverText(pv) : pv;
+    }
+  }
+  return pb;
+}
+
+export function fitAssembledDiscoveryPayload(payload: JsonRecord, maxChars: number = DISCOVER_PAYLOAD_MAX_CHARS): JsonRecord {
+  if (JSON.stringify(payload).length <= maxChars) return payload;
+  const out: JsonRecord = { ...payload };
+  if (Array.isArray(out.visible_controls)) out.visible_controls = out.visible_controls.map(compactDiscoverItem);
+  if (Array.isArray(out.hover_revealed)) out.hover_revealed = out.hover_revealed.slice(0, MAX_HOVER_REVEALED).map(compactDiscoverItem);
+  if (Array.isArray(out.required_playbooks)) out.required_playbooks = out.required_playbooks.map((pb) => compactPlaybookEntry(pb));
+  if (JSON.stringify(out).length <= maxChars) return out;
+
+  const trimArray = (key: string, cap: number): void => {
+    const arr = out[key];
+    if (!Array.isArray(arr) || arr.length <= cap) return;
+    out[`${key}_total`] = out[`${key}_total`] ?? arr.length;
+    out[`${key}_truncated`] = true;
+    out[key] = arr.slice(0, cap);
+    out.truncated = true;
+  };
+
+  trimArray('hover_candidates', 0);
+  if (JSON.stringify(out).length <= maxChars) return out;
+  trimArray('tabs_and_menus', 0);
+  if (JSON.stringify(out).length <= maxChars) return out;
+  trimArray('hover_revealed', 8);
+  if (JSON.stringify(out).length <= maxChars) return out;
+  if (Array.isArray(out.required_playbooks)) {
+    out.required_playbooks = out.required_playbooks.map((pb) => compactPlaybookEntry(pb, 3));
+    out.truncated = true;
+  }
+  if (JSON.stringify(out).length <= maxChars) return out;
+
+  if (Array.isArray(out.visible_controls)) {
+    const origLen = Number(out.visible_controls_total ?? out.visible_controls.length);
+    const inScoped = out.visible_controls.filter((c) => isPlainObject(c) && (c.in_frame === true || (Array.isArray(c.frame_path) && c.frame_path.length > 0) || c.in_shadow === true || (Array.isArray(c.shadow_path) && c.shadow_path.length > 0)));
+    const topLevel = out.visible_controls.filter((c) => !(isPlainObject(c) && (c.in_frame === true || (Array.isArray(c.frame_path) && c.frame_path.length > 0) || c.in_shadow === true || (Array.isArray(c.shadow_path) && c.shadow_path.length > 0))));
+    const prioritized = [...inScoped, ...topLevel];
+    let lo = 0;
+    let hi = prioritized.length;
+    let best = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      out.visible_controls = prioritized.slice(0, mid);
+      if (JSON.stringify(out).length <= maxChars) {
+        best = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    out.visible_controls = prioritized.slice(0, best);
+    if (best < origLen) {
+      out.visible_controls_total = origLen;
+      out.visible_controls_truncated = true;
+      out.truncated = true;
+    }
+  }
+  if (JSON.stringify(out).length <= maxChars) return out;
+
+  for (const key of ['hover_revealed', 'required_playbooks', 'file_inputs', 'iframes', 'dialogs', 'closed_shadow_hosts']) {
+    if (JSON.stringify(out).length <= maxChars) break;
+    trimArray(key, 3);
+    if (JSON.stringify(out).length > maxChars) trimArray(key, 0);
+  }
+  return out;
+}
+
+export function compactDiscoverPayload(raw: JsonRecord): JsonRecord {
+  const out: JsonRecord = { compact: true };
+  if (raw.url !== undefined) out.url = raw.url;
+  if (raw.summary !== undefined) out.summary = raw.summary;
+  const rawVisible = Array.isArray(raw.visible_controls) ? raw.visible_controls : null;
+  const rawIframes = Array.isArray(raw.iframes) ? raw.iframes : null;
+  const rawSummary = isPlainObject(raw.summary) ? raw.summary : null;
+  const readCount = (val: unknown): number | null => (
+    typeof val === 'number' && Number.isFinite(val) && val >= 0 ? Math.floor(val) : null
+  );
+  const visibleCount = readCount(raw.visible_count)
+    ?? readCount(rawSummary?.visible_count)
+    ?? (rawVisible ? rawVisible.length : null);
+  const iframeCount = readCount(raw.iframe_count)
+    ?? readCount(raw.frame_count)
+    ?? readCount(rawSummary?.iframe_count)
+    ?? (rawIframes ? rawIframes.length : null);
+  const derivedInFrameCount = rawVisible
+    ? rawVisible.filter((item) => {
+        if (!isPlainObject(item)) return false;
+        return item.in_frame === true
+          || item.in_iframe === true
+          || (Array.isArray(item.frame_path) && item.frame_path.length > 0);
+      }).length
+    : null;
+  const inFrameCount = readCount(raw.in_frame_count) ?? derivedInFrameCount;
+  if (visibleCount !== null) out.visible_count = visibleCount;
+  if (iframeCount !== null) out.iframe_count = iframeCount;
+  if (inFrameCount !== null) out.in_frame_count = inFrameCount;
+  const frameCount = readCount(raw.frame_count);
+  if (frameCount !== null) out.frame_count = frameCount;
+  const shadowRoots = readCount(raw.shadow_roots) ?? readCount(rawSummary?.shadow_roots);
+  if (shadowRoots !== null) out.shadow_roots = shadowRoots;
+  const closedShadowCount = readCount(raw.closed_shadow_count) ?? readCount(rawSummary?.closed_shadow_count);
+  if (closedShadowCount !== null) out.closed_shadow_count = closedShadowCount;
+  const globalNavCount = readCount(raw.global_nav_count) ?? readCount(rawSummary?.global_nav_count);
+  if (globalNavCount !== null) out.global_nav_count = globalNavCount;
+  for (const [key, cap] of Object.entries(DISCOVER_COMPACT_ARRAY_CAPS)) {
+    const arr = raw[key];
+    if (!Array.isArray(arr)) continue;
+    if (key === 'required_playbooks') {
+      out[key] = arr.slice(0, cap).map((entry) => compactPlaybookEntry(entry));
+    } else {
+      out[key] = arr.slice(0, cap).map(compactDiscoverItem);
+    }
+    if (arr.length > cap) {
+      out[`${key}_truncated`] = true;
+      out[`${key}_total`] = arr.length;
+    }
+  }
+  return fitAssembledDiscoveryPayload(out, DISCOVER_PAYLOAD_MAX_CHARS);
+}
+
 export async function discoverPageControls(attachedPage: AttachedPageLike): Promise<JsonRecord> {
   const script = buildDiscoveryScript();
   const base = await attachedPage.evaluate<DiscoveryResult>(script);
+  let closedShadowDetection: 'pre_load' | 'post_load_hook_installed' | 'unavailable' = base.closed_shadow_hook_active === true
+    ? 'pre_load'
+    : 'unavailable';
+  if (closedShadowDetection !== 'pre_load') {
+    const addInit = attachedPage.page?.context?.()?.addInitScript;
+    if (typeof addInit === 'function') {
+      try {
+        await addInit(CLOSED_SHADOW_INIT_JS);
+        closedShadowDetection = 'post_load_hook_installed';
+      } catch { /* non-fatal closed-shadow hook installation */ }
+    }
+  }
   const hoverRevealed = await collectHoverRevealed(attachedPage, script, base);
+  const closedShadowHosts = Array.isArray(base.closed_shadow_hosts) ? base.closed_shadow_hosts : [];
+  const closedShadowCount = typeof base.closed_shadow_count === 'number' ? base.closed_shadow_count : closedShadowHosts.length;
 
   const discoveryPayload = {
     title: base.title || '',
@@ -1467,13 +1897,14 @@ export async function discoverPageControls(attachedPage: AttachedPageLike): Prom
     tabs_and_menus: base.tabs_and_menus || [],
     dialogs: base.dialogs || [],
     iframes: base.iframes || [],
+    ...(closedShadowHosts.length > 0 ? { closed_shadow_hosts: closedShadowHosts } : {}),
   };
   const requiredPlaybooks = synthesizePlaybooks(discoveryPayload);
   const globalNavCount = typeof base.global_nav_count === 'number'
     ? base.global_nav_count
     : discoveryPayload.visible_controls.filter((c) => c?.in_global_nav === true).length;
 
-  return {
+  const assembled: JsonRecord = {
     url: base.url,
     summary: {
       visible_count: discoveryPayload.visible_controls.length,
@@ -1488,9 +1919,13 @@ export async function discoverPageControls(attachedPage: AttachedPageLike): Prom
       dialog_count: discoveryPayload.dialogs.length,
       iframe_count: discoveryPayload.iframes.length,
       shadow_roots: base.shadow_roots || 0,
+      closed_shadow_count: closedShadowCount,
+      closed_shadow_detection: closedShadowDetection,
       playbook_count: requiredPlaybooks.length,
     },
     ...discoveryPayload,
-    required_playbooks: requiredPlaybooks,
+    hover_revealed: hoverRevealed.map(compactDiscoverItem),
+    required_playbooks: requiredPlaybooks.map((pb) => compactPlaybookEntry(pb)),
   };
+  return fitAssembledDiscoveryPayload(assembled, DISCOVER_PAYLOAD_MAX_CHARS);
 }

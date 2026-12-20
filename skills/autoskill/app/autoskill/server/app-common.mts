@@ -1,5 +1,6 @@
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { normalizeAgentSelectorChain } from '../core/target-semantics.mts';
 import * as hostBindings from '../host-bindings.mts';
 import * as dataPreferences from '../data-preferences.mts';
 import * as database from '../database.mts';
@@ -392,7 +393,7 @@ export function logHttp(
     runtimeLog.warn('http', 'http.4xx', { req, status, ms, code: errorCode, err: errorMsg });
     return;
   }
-  if (ms >= 2000 && path !== '/api/events' && path !== '/api/bridge' && path !== '/api/browser/raw' && !path.endsWith('/download')) {
+  if (ms >= 2000 && path !== '/api/events' && !path.endsWith('/download')) {
     runtimeLog.warn('http', 'http.slow', { req, status, ms });
   }
 }
@@ -648,9 +649,7 @@ export function browserErrorResponse(
 }
 
 export function toAgentSelector(token: string): string {
-  if (token.startsWith('testid=')) return `[data-testid=${JSON.stringify(token.slice(7))}]`;
-  if (token.startsWith('css=')) return token.slice(4);
-  return token;
+  return normalizeAgentSelectorChain(token);
 }
 
 export function originOfParts(url: unknown): [string, string] {

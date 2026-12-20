@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import * as browserConfig from '../browser-config.mts';
 import { sleepMs } from '../core/async.mts';
+import { splitChainedShadowTarget } from '../core/target-semantics.mts';
 import * as projects from '../projects.mts';
 import * as ir from '../replay/ir.mts';
 import * as ui from '../replay/ui.mts';
@@ -53,6 +54,7 @@ interface ElementHandleLike {
   isEnabled(): Promise<boolean>;
   isEditable(): Promise<boolean>;
   scrollIntoViewIfNeeded(): Promise<void>;
+  setInputFiles(files: string[]): Promise<void>;
   screenshot(opts: JsonRecord): Promise<unknown>;
 }
 
@@ -196,6 +198,66 @@ export async function settlePostLoginModals(skipToken = ''): Promise<number> {
 
 export const richTarget = (token: string): boolean => ['xpath', 'css', 'testid', 'text', 'label', 'placeholder', 'role'].includes(token.split('=', 1)[0] ?? '');
 
+const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, 'g');
+
+function stripAnsi(text: string): string {
+  return String(text || '').replace(ANSI_ESCAPE_RE, '');
+}
+
+function resolveChainedShadowTarget(
+  rec: RecordingState,
+  rawToken: string,
+): { effectiveRec: RecordingState; leafToken: string } | null {
+  const split = splitChainedShadowTarget(rawToken);
+  if (!split) return null;
+  const hostSegments: ContextSegment[] = split.hostSelectors.map((cssVal) => ({
+    kind: 'shadow',
+    locators: [{ by: 'css', value: cssVal }],
+  }));
+  return {
+    effectiveRec: { ...rec, context: [...(rec.context ?? []), ...hostSegments] },
+    leafToken: split.leafToken,
+  };
+}
+
+async function performScopedUpload(rec: RecordingState, uploadLocator: LocatorDef, resolvedFiles: string[]): Promise<TabChange | null> {
+  const active = rec.active_tab;
+  try {
+    await (AttachedPage.open(sessionName(), rec, async (attached: AttachedActionPage) => {
+      const node = await attached.element(uploadLocator);
+      try {
+        await node.setInputFiles(resolvedFiles);
+      } catch (err: unknown) {
+        const msg = stripAnsi(errorMessage(err));
+        if (/not an HTMLInputElement|not an <input>/i.test(msg)) {
+          const meta = await node.evaluate((el) => {
+            const doc = el.ownerDocument as JsonRecord | undefined;
+            return {
+              localName: String(el.localName || el.tagName || '').toLowerCase(),
+              type: String((el as { type?: unknown }).type ?? ''),
+              namespaceURI: String(el.namespaceURI ?? ''),
+              contentType: String(doc?.contentType ?? ''),
+            };
+          }).catch(() => null);
+          throw new RecordError(
+            `上传目标不是 HTMLInputElement（tag=${meta?.localName || 'unknown'}, contentType=${meta?.contentType || 'unknown'}；XHTML 需保留 xmlns="http://www.w3.org/1999/xhtml" 且目标须为 <input type="file">）：${msg}`,
+            { code: 'validation_error' },
+          );
+        }
+        throw err;
+      } finally {
+        await node.dispose();
+      }
+    }) as Promise<void>);
+  } catch (err: unknown) {
+    if (err instanceof RecordError) throw err;
+    throw new RecordError(`执行 upload 失败：${stripAnsi(errorMessage(err)).split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(0, 2).join('；')}`);
+  }
+  const change = await observeTabs(rec);
+  const activeId = active && rec.tab_map ? rec.tab_map[active] : undefined;
+  return activeId && change?.closed.includes(activeId) ? change : null;
+}
+
 async function scopedAct(
   rec: RecordingState,
   command: string,
@@ -215,7 +277,7 @@ async function scopedAct(
     const change = await observeTabs(rec);
     const activeId = active && rec.tab_map ? rec.tab_map[active] : undefined;
     if (activeId && change?.closed.includes(activeId)) return change;
-    const msg = errorMessage(error);
+    const msg = stripAnsi(errorMessage(error));
     const summary = msg.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(0, 2).join('；') || errorName(error) || 'Error';
     const lowered = msg.toLowerCase();
     const occBy = errorOccludedBy(error);
@@ -375,8 +437,11 @@ export async function scopedRead(rec: RecordingState, command: string, rest: str
     what = command;
     tgt = rest[0] ?? '';
   }
-  const spec = await parseSpec(rec, tgt, true);
-  return await (AttachedPage.open(sessionName(), rec, async (attached: AttachedActionPage) => {
+  const chained = resolveChainedShadowTarget(rec, tgt);
+  const effectiveRec = chained ? chained.effectiveRec : rec;
+  const effectiveTarget = chained ? chained.leafToken : tgt;
+  const spec = await parseSpec(effectiveRec, effectiveTarget, true);
+  return await (AttachedPage.open(sessionName(), effectiveRec, async (attached: AttachedActionPage) => {
     let locator = spec.locator;
     if (!locator) {
       const found = await attached.target(spec);
@@ -427,10 +492,13 @@ async function targetedStep(
 ): Promise<[RecordingStep, TabChange | null, JsonRecord | null]> {
   if (!rest.length) throw new RecordError(`${command} 需要目标，例如 @e3`);
   const target = normalizeRefToken(rec, rest[0] ?? '');
-  if (rec.used_login && !rec.as_login && rec.steps.length === 0 && (command === 'click' || command === 'dblclick') && !rec.context?.length) {
-    await settlePostLoginModals(target);
+  const chained = resolveChainedShadowTarget(rec, target);
+  const effectiveRec = chained ? chained.effectiveRec : rec;
+  const effectiveTarget = chained ? chained.leafToken : target;
+  if (rec.used_login && !rec.as_login && rec.steps.length === 0 && (command === 'click' || command === 'dblclick') && !effectiveRec.context?.length) {
+    await settlePostLoginModals(effectiveTarget);
   }
-  const found = await resolveTarget(rec, target, true);
+  const found = await resolveTarget(effectiveRec, effectiveTarget, true);
   const what = `${found.role || found.tag}「${found.name ?? ''}」`;
   if ((command === 'fill' || command === 'type') && !found.editable) {
     throw new RecordError(`${target} 是 ${what}，不能输入文字；编号可能来自旧的 snapshot，请用最近一次返回的 snapshot 重新确认`);
@@ -442,21 +510,21 @@ async function targetedStep(
     throw new RecordError(`${target} 是 ${what}，不是复选框或单选框；请用最近一次返回的 snapshot 重新确认`);
   }
   const step: RecordingStep = { action: command, locators: found.locators };
-  if (rec.context?.length) step.context = structuredClone(rec.context);
+  if (effectiveRec.context?.length) step.context = structuredClone(effectiveRec.context);
   let send = [...argv];
-  if (target !== rest[0] && send.length > 1) send[1] = target;
+  if (effectiveTarget !== rest[0] && send.length > 1) send[1] = effectiveTarget;
   if (command === 'fill' || command === 'type' || command === 'select') {
     if (rest.length < 2) throw new RecordError(`${command} 需要内容`);
     const [typed, recordedVal] = secretValue(rec, plainSecretRef(rest[1] ?? ''), false);
     step.value = recordedVal;
-    send = [command, target, typed];
+    send = [command, effectiveTarget, typed];
   }
   const locator = found.locators[0];
   if (!locator) throw new RecordError(`目标 ${target} 缺少可用定位器`, { code: 'locator_not_found' });
   if (rec.approved_entry && (command === 'click' || command === 'dblclick')) {
     const destination = typeof found.href === 'string'
       ? found.href
-      : await (AttachedPage.open(sessionName(), rec, async (attached: AttachedActionPage) => {
+      : await (AttachedPage.open(sessionName(), effectiveRec, async (attached: AttachedActionPage) => {
         const node = await attached.element(locator);
         try {
           return await node.evaluate((el) => {
@@ -471,14 +539,19 @@ async function targetedStep(
   }
   let earlyChange: TabChange | null;
   const captureMeta: JsonRecord = {};
-  if (rec.context?.length || richTarget(target) || locator.unique) {
-    earlyChange = await scopedAct(rec, command, locator, send.length > 2 ? (send[2] ?? null) : null, { captureMeta });
+  if (effectiveRec.context?.length || richTarget(effectiveTarget) || locator.unique) {
+    earlyChange = await scopedAct(effectiveRec, command, locator, send.length > 2 ? (send[2] ?? null) : null, { captureMeta });
   } else {
     try {
       earlyChange = await dispatch(rec, send, { captureMeta });
     } catch (error: unknown) {
-      if (!(error instanceof agent.AgentError) || !error.message.toLowerCase().includes('outside the viewport')) throw error;
-      agent.call(sessionName(), ['scrollintoview', target], { check: false });
+      if (!(error instanceof agent.AgentError) || !error.message.toLowerCase().includes('outside the viewport')) {
+        if (error instanceof agent.AgentError) {
+          throw new RecordError(stripAnsi(error.message), { code: error.code });
+        }
+        throw error;
+      }
+      agent.call(sessionName(), ['scrollintoview', effectiveTarget], { check: false });
       earlyChange = await dispatch(rec, send, { captureMeta });
     }
   }
@@ -582,15 +655,33 @@ export async function browserAction(
     if (rest.length !== 1 || key.startsWith('@')) {
       throw new RecordError('press 只接受一个按键名，例如 browser press Enter；先点击或填入目标以设置焦点');
     }
-    let observation: BrowserReply | null = null;
-    try {
-      observation = agent.call(sessionName(), ['eval', '--stdin'], { stdinText: `(${DOM_JS})().focusHint()`, check: false, timeout: 2 }) as BrowserReply | null;
-    } catch {
-      observation = null;
+    let focusHint: unknown = null;
+    if (rec.context?.length) {
+      try {
+        focusHint = await (AttachedPage.open(sessionName(), rec, async (attached: AttachedActionPage) => {
+          const rootHandle = await attached.root();
+          try {
+            return await rootHandle.evaluate<unknown, undefined>(
+              new Function('root', `return (${DOM_JS})(root).focusHint();`),
+            );
+          } finally {
+            await rootHandle.dispose();
+          }
+        }) as Promise<unknown>);
+      } catch {
+        focusHint = null;
+      }
+    } else {
+      try {
+        const observation = agent.call(sessionName(), ['eval', '--stdin'], { stdinText: `(${DOM_JS})().focusHint()`, check: false, timeout: 2 }) as BrowserReply | null;
+        focusHint = observation?.result ?? null;
+      } catch {
+        focusHint = null;
+      }
     }
     earlyChange = await dispatch(rec, ['press', key]);
     step = { action: 'press', key, key_target: 'active' };
-    if (observation?.result) step.focus_hint = observation.result;
+    if (focusHint) step.focus_hint = focusHint;
   } else if (command === 'captcha') {
     [step, earlyChange, recognized] = await executeCaptchaStep(rec, rest);
   } else if (command === 'upload') {
@@ -602,10 +693,30 @@ export async function browserAction(
       if (!existsSync(abs)) throw new RecordError(`上传文件不存在：${abs}`);
       return abs;
     });
-    const field = await resolveTarget(rec, targetArg, true);
-    earlyChange = await dispatch(rec, ['upload', targetArg, ...resolvedFiles]);
+    const chained = resolveChainedShadowTarget(rec, targetArg);
+    const effectiveRec = chained ? chained.effectiveRec : rec;
+    const effectiveTarget = chained ? chained.leafToken : targetArg;
+    const field = await resolveTarget(effectiveRec, effectiveTarget, true);
+    const uploadLocator = field.locators[0];
+    if (effectiveRec.context?.length || richTarget(effectiveTarget) || uploadLocator?.unique) {
+      if (!uploadLocator) throw new RecordError(`目标 ${targetArg} 缺少可用定位器`, { code: 'locator_not_found' });
+      earlyChange = await performScopedUpload(effectiveRec, uploadLocator, resolvedFiles);
+    } else {
+      try {
+        earlyChange = await dispatch(rec, ['upload', effectiveTarget, ...resolvedFiles]);
+      } catch (err: unknown) {
+        const msg = stripAnsi(errorMessage(err));
+        if (uploadLocator && /not an HTMLInputElement|not an <input>/i.test(msg)) {
+          earlyChange = await performScopedUpload(effectiveRec, uploadLocator, resolvedFiles);
+        } else if (err instanceof agent.AgentError) {
+          throw new RecordError(msg, { code: err.code });
+        } else {
+          throw err;
+        }
+      }
+    }
     step = { action: 'upload', locators: field.locators, files: resolvedFiles };
-    if (rec.context?.length) step.context = structuredClone(rec.context);
+    if (effectiveRec.context?.length) step.context = structuredClone(effectiveRec.context);
   } else if (command === 'dialog') {
     const response = String(rest[0] || '').toLowerCase();
     if (!['accept', 'dismiss'].includes(response)) {

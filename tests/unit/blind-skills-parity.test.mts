@@ -321,7 +321,7 @@ describe('Blind Skills-vs-Code Parity Audit', () => {
     assert.match(flowSrc, /width\s*<\s*1\s*\|\|\s*width\s*>\s*32/);
 
     const domDiscoverSrc = readText('skills/autoskill/app/autoskill/recorder/dom-discover.mts');
-    assert.match(domDiscoverSrc, /frameDepth\s*>=\s*2/);
+    assert.match(domDiscoverSrc, /frameDepth\s*>=\s*6/);
   });
 
   it('environments-and-accounts.md:61 plan write and plan append flags match cli-options.json', () => {

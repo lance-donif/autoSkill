@@ -4,7 +4,7 @@
 //   node scripts/dsh-harness.mts call <tool> '<json args>' [--control-port 8796]   (or --file <path> for the JSON)
 //   node scripts/dsh-harness.mts prompt
 //   node scripts/dsh-harness.mts stop [--control-port 8796]
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -161,6 +161,22 @@ function createHarnessContext(budgetState: BudgetState): { ctx: HarnessContext; 
   return { ctx, preStepHandlers };
 }
 
+function killProcessTree(pid: number | undefined, fallbackKill: () => void): void {
+  if (process.platform === 'win32' && typeof pid === 'number' && pid > 0) {
+    try {
+      const res = spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 5000 });
+      if (!res.error && res.status === 0) return;
+    } catch {
+      /* fall through to child.kill() */
+    }
+  }
+  try {
+    fallbackKill();
+  } catch {
+    /* ignore */
+  }
+}
+
 interface StartHarnessOptions {
   workspace?: string | null;
   port?: number | null;
@@ -171,6 +187,7 @@ interface StartHarnessOptions {
   agentId?: string;
   contextWindow?: number;
   initialUsedTokens?: number;
+  telemetryPath?: string | null;
   env?: Record<string, string | undefined>;
 }
 
@@ -185,11 +202,24 @@ export async function startHarness({
   agentId = 'main',
   contextWindow = 128_000,
   initialUsedTokens = 0,
+  telemetryPath = null,
   env = {},
 }: StartHarnessOptions = {}) {
   if (!workspace) throw new Error('startHarness 需要 workspace 目录');
   const root = resolve(workspace);
   mkdirSync(root, { recursive: true });
+  const rawTelemetryPath = telemetryPath ?? env.AUTOSKILL_TELEMETRY_PATH ?? null;
+  const resolvedTelemetryPath = typeof rawTelemetryPath === 'string' && rawTelemetryPath.trim()
+    ? resolve(rawTelemetryPath.trim())
+    : null;
+  const prevEnvTelemetryPath = process.env.AUTOSKILL_TELEMETRY_PATH;
+  const didSetEnvTelemetryPath = Boolean(resolvedTelemetryPath && !env.AUTOSKILL_TELEMETRY_PATH);
+  if (resolvedTelemetryPath && didSetEnvTelemetryPath) {
+    process.env.AUTOSKILL_TELEMETRY_PATH = resolvedTelemetryPath;
+  } else if (telemetryPath && resolvedTelemetryPath) {
+    process.env.AUTOSKILL_TELEMETRY_PATH = resolvedTelemetryPath;
+  }
+  const shouldRestoreTelemetryEnv = Boolean(telemetryPath && resolvedTelemetryPath) || didSetEnvTelemetryPath;
   const spec = runtimeSpec({ port: port ?? (await freePort()), workspace: root }) as RuntimeSpecLike;
   if (!spec.node) throw new Error('找不到可用的 Node 运行时（需源码依赖或随包 Node）');
   const instance = randomUUID();
@@ -205,6 +235,7 @@ export async function startHarness({
       AUTOSKILL_INSTANCE_ID: instance,
       AUTOSKILL_HOST_PIPE: '1',
       AUTOSKILL_HEADED: headed ? '1' : '0',
+      ...(resolvedTelemetryPath ? { AUTOSKILL_TELEMETRY_PATH: resolvedTelemetryPath } : {}),
       ...(idleTtlMs ? { AUTOSKILL_BROWSER_IDLE_TTL_MS: String(idleTtlMs) } : {}),
     },
   });
@@ -223,11 +254,7 @@ export async function startHarness({
 
   const connected = await waitForDashboard(spec, instance, () => exited);
   if (!connected) {
-    try {
-      child.kill();
-    } catch {
-      /* ignore */
-    }
+    killProcessTree(child.pid, () => child.kill());
     throw new Error('仪表盘子进程未能启动');
   }
 
@@ -325,15 +352,15 @@ export async function startHarness({
         /* ignore */
       }
       const forced = setTimeout(() => {
-        try {
-          child.kill();
-        } catch {
-          /* ignore */
-        }
+        killProcessTree(child.pid, () => child.kill());
       }, 8000);
       forced.unref();
       await closed;
       clearTimeout(forced);
+    }
+    if (shouldRestoreTelemetryEnv) {
+      if (prevEnvTelemetryPath === undefined) delete process.env.AUTOSKILL_TELEMETRY_PATH;
+      else process.env.AUTOSKILL_TELEMETRY_PATH = prevEnvTelemetryPath;
     }
   }
 
@@ -353,6 +380,7 @@ export async function startHarness({
     origin: connected.origin,
     workspace: connected.workspace,
     transcript,
+    telemetryPath: resolvedTelemetryPath,
     pid: child.pid,
   };
 }
@@ -375,52 +403,92 @@ function option(argv: string[], name: string, fallback: string | number | null =
 }
 
 async function serve(argv: string[]): Promise<void> {
-  const controlPort = Number(option(argv, '--control-port', DEFAULT_CONTROL_PORT));
+  const controlPortRaw = option(argv, '--control-port', DEFAULT_CONTROL_PORT);
+  const controlPort = typeof controlPortRaw === 'string' && controlPortRaw.trim() === ''
+    ? DEFAULT_CONTROL_PORT
+    : Number(controlPortRaw);
   const wsOpt = option(argv, '--workspace');
+  const telemetryOpt = option(argv, '--telemetry-path');
+  const resolvedTelemetryPath = typeof telemetryOpt === 'string' && telemetryOpt.trim()
+    ? resolve(telemetryOpt.trim())
+    : null;
+  if (resolvedTelemetryPath) {
+    process.env.AUTOSKILL_TELEMETRY_PATH = resolvedTelemetryPath;
+  }
   const harness = await startHarness({
     workspace: typeof wsOpt === 'string' ? wsOpt : null,
     idleTtlMs: Number(option(argv, '--idle-ttl-ms', 0)) || null,
     paceMs: Number(option(argv, '--pace-ms', 0)) || 0,
     headed: argv.includes('--headed'),
+    telemetryPath: resolvedTelemetryPath,
   });
   const control = createServer(async (request, response) => {
-    const chunks: Buffer[] = [];
-    for await (const chunk of request) chunks.push(chunk as Buffer);
     const send = (status: number, body: unknown): void => {
-      response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
-      response.end(JSON.stringify(body));
+      if (response.headersSent || response.writableEnded || response.destroyed) return;
+      try {
+        response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+        response.end(JSON.stringify(body));
+      } catch {
+        /* ignore disconnected client */
+      }
     };
-    if (request.method === 'POST' && request.url === '/stop') {
-      send(200, { ok: true });
-      control.close();
-      await harness.close();
-      return;
-    }
-    if (request.method !== 'POST' || request.url !== '/call') {
-      send(404, { text: 'Error: 只支持 POST /call 与 POST /stop', isError: true });
-      return;
-    }
-    let body: { tool?: string; args?: Record<string, unknown>; agent_id?: string | null; session_id?: string | null };
+    request.on('error', () => { /* ignore client socket abort */ });
+    response.on('error', () => { /* ignore client socket abort */ });
     try {
-      body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
-        tool?: string;
-        args?: Record<string, unknown>;
-        agent_id?: string | null;
-        session_id?: string | null;
-      };
-    } catch {
-      send(400, { text: 'Error: 请求体不是合法 JSON', isError: true });
-      return;
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(chunk as Buffer);
+      if (request.method === 'POST' && request.url === '/stop') {
+        send(200, { ok: true });
+        control.close();
+        await harness.close();
+        return;
+      }
+      if (request.method !== 'POST' || request.url !== '/call') {
+        send(404, { text: 'Error: 只支持 POST /call 与 POST /stop', isError: true });
+        return;
+      }
+      let body: { tool?: string; args?: Record<string, unknown>; agent_id?: string | null; session_id?: string | null };
+      try {
+        const rawBody = Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, '');
+        body = JSON.parse(rawBody) as {
+          tool?: string;
+          args?: Record<string, unknown>;
+          agent_id?: string | null;
+          session_id?: string | null;
+        };
+      } catch {
+        send(400, { text: 'Error: 请求体不是合法 JSON', isError: true });
+        return;
+      }
+      const result = await harness.call(body.tool ?? '', body.args ?? {}, {
+        agentId: body.agent_id ?? null,
+        sessionId: body.session_id ?? null,
+      });
+      send(200, { text: result.text, isError: result.isError });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      send(500, { text: `Error: ${message}`, isError: true });
     }
-    const result = await harness.call(body.tool ?? '', body.args ?? {}, {
-      agentId: body.agent_id ?? null,
-      sessionId: body.session_id ?? null,
-    });
-    send(200, { text: result.text, isError: result.isError });
   });
-  control.listen(controlPort, '127.0.0.1', () => {
+  control.on('error', (error: unknown) => {
+    process.stderr.write(`dsh-harness control error: ${error instanceof Error ? error.message : String(error)}\n`);
+  });
+  process.on('unhandledRejection', (reason: unknown) => {
+    process.stderr.write(`dsh-harness unhandledRejection: ${reason instanceof Error ? reason.message : String(reason)}\n`);
+  });
+  const listenPort = Number.isInteger(controlPort) && controlPort >= 0 ? controlPort : DEFAULT_CONTROL_PORT;
+  control.listen(listenPort, '127.0.0.1', () => {
+    const addr = control.address();
+    const actualPort = addr && typeof addr !== 'string' ? addr.port : listenPort;
     process.stdout.write(
-      `${JSON.stringify({ ready: true, control_port: controlPort, dashboard: harness.origin, workspace: harness.workspace, transcript: harness.transcript })}\n`,
+      `${JSON.stringify({
+        ready: true,
+        control_port: actualPort,
+        dashboard: harness.origin,
+        workspace: harness.workspace,
+        transcript: harness.transcript,
+        ...(harness.telemetryPath ? { telemetry_path: harness.telemetryPath } : {}),
+      })}\n`,
     );
   });
 }
@@ -429,7 +497,7 @@ async function callOnce(argv: string[]): Promise<void> {
   const controlPort = Number(option(argv, '--control-port', DEFAULT_CONTROL_PORT));
   const tool = argv[1];
   const file = option(argv, '--file');
-  const raw = typeof file === 'string' ? readFileSync(file, 'utf8') : argv[2] && !argv[2].startsWith('--') ? argv[2] : '{}';
+  const raw = (typeof file === 'string' ? readFileSync(file, 'utf8') : argv[2] && !argv[2].startsWith('--') ? argv[2] : '{}').replace(/^\uFEFF/, '');
   let args: unknown;
   try {
     args = JSON.parse(raw);
@@ -450,8 +518,21 @@ async function callOnce(argv: string[]): Promise<void> {
     }),
   });
   const body = (await response.json()) as { text?: string; isError?: boolean };
-  process.stdout.write(`${body.text ?? ''}\n`);
-  if (body.isError) process.exitCode = 1;
+  const text = body.text ?? '';
+  process.stdout.write(`${text}\n`);
+  let payloadFailed = false;
+  if (!body.isError && text.trim().startsWith('{')) {
+    const firstLine = text.split('\n', 1)[0] ?? '';
+    try {
+      const parsed = JSON.parse(firstLine) as { request_state?: unknown; ok?: unknown };
+      if (parsed.request_state === 'failed' || parsed.ok === false) {
+        payloadFailed = true;
+      }
+    } catch {
+      /* non-JSON leading line */
+    }
+  }
+  if (body.isError || payloadFailed) process.exitCode = 1;
 }
 
 async function main(argv: string[]): Promise<void> {

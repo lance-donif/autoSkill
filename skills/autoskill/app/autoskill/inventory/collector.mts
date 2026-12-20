@@ -283,6 +283,15 @@ function resolveFeatureIdForControl(
   return seed ? canonicalizeFeatureId(moduleName, seed, targetPageId) : '';
 }
 
+function normalizeScopePathValue(value: unknown): string | null {
+  if (Array.isArray(value)) {
+    const joined = value.map((part) => String(part ?? '').trim()).filter(Boolean).join(' >> ');
+    return joined || null;
+  }
+  const text = typeof value === 'string' ? value.trim() : '';
+  return text || null;
+}
+
 function buildSingleExtractedControl(
   ctrl: DbRow,
   ctx: ExtractionContext,
@@ -293,17 +302,30 @@ function buildSingleExtractedControl(
   const ctrlSource = normalizeConstraintSource(ctrl.source, ctx.source);
   const inGlobalNav = Boolean(ctrl.in_global_nav);
   const { inDialog, dialogLabel, targetPageId } = resolveControlDialogTarget(ctrl, ctx);
+  const framePath = normalizeScopePathValue(ctrl.frame_path);
+  const frameSelector = normalizeScopePathValue(ctrl.frame_selector);
+  const shadowPath = normalizeScopePathValue(ctrl.shadow_path);
   const constraintsMeta = extractControlConstraints(ctrl, ctrlSource);
   const inputType = deriveInputType(ctrl, constraintsMeta);
   const constraints = unwrapConstraints(constraintsMeta, { inputType }) as DbRow;
   const controlKind = inferControlKind({ ...ctrl, ...ident, input_type: inputType }, constraints);
-  const locator = buildControlLocator({ ...ctrl, ...ident, click_target: ident.clickTarget });
+  const locator = buildControlLocator({
+    ...ctrl,
+    ...ident,
+    click_target: ident.clickTarget,
+    ...(framePath ? { frame_path: framePath } : {}),
+    ...(frameSelector ? { frame_selector: frameSelector } : {}),
+    ...(shadowPath ? { shadow_path: shadowPath } : {}),
+  });
   const controlId = String(ctrl.control_id || canonicalizeControlId(targetPageId, {
     ...ident,
     input_type: inputType,
     in_dialog: inDialog,
     dialog_label: dialogLabel,
     click_target: ident.clickTarget,
+    ...(framePath ? { frame_path: framePath } : {}),
+    ...(frameSelector ? { frame_selector: frameSelector } : {}),
+    ...(shadowPath ? { shadow_path: shadowPath } : {}),
   }));
   const featureId = resolveFeatureIdForControl(ctrl, ident, inGlobalNav, ctx.moduleName, targetPageId);
 
@@ -323,6 +345,9 @@ function buildSingleExtractedControl(
       selector: ident.selector,
       click_target: ident.clickTarget,
       locator,
+      ...(framePath ? { frame_path: framePath } : {}),
+      ...(frameSelector ? { frame_selector: frameSelector } : {}),
+      ...(shadowPath ? { shadow_path: shadowPath } : {}),
       constraints,
       constraint_sources: extractConstraintSources(constraintsMeta),
       constraints_meta: constraintsMeta,

@@ -16,6 +16,7 @@ import * as projects from '../projects.mts';
 import * as agent from '../recorder/agent.mts';
 import { closeWarmBrowserPool, setWarmBrowserPoolEnabled } from '../replay/playwright-driver.mts';
 import * as runtimeLog from '../runtime-log.mts';
+import * as telemetry from '../telemetry.mts';
 import * as taskContext from '../task-context.mts';
 import { checkStdinPipeAlive } from '../win32.mts';
 import { register as registerCaseEditing } from './case-editing.mts';
@@ -105,9 +106,70 @@ function readPackageVersion(): string {
 
 const __version__ = readPackageVersion();
 
+function extractProjectIdFromPath(reqPath: string): string | null {
+  const m = /^\/api\/projects\/([^/]+)/.exec(reqPath);
+  if (!m || !m[1]) return null;
+  try {
+    return decodeURIComponent(m[1]);
+  } catch {
+    return m[1];
+  }
+}
+
+function recordHttpTelemetry(
+  request: GuardRequestLike,
+  reqPath: string,
+  status: number,
+  started: number,
+  startedAt: string,
+  outputBytes: number,
+  meta: {
+    sessionId: string | null;
+    hostSessionId: string;
+    agentId: string;
+    errorCode: string | null;
+    errorMsg: string | null;
+    exc?: unknown;
+  },
+): void {
+  if (!reqPath.startsWith('/api/') || reqPath === '/api/events') return;
+  const contentLengthRaw = request.headers.get('content-length', '') ?? '';
+  const contentLength = Number.parseInt(contentLengthRaw, 10);
+  const inputBytes = Number.isInteger(contentLength) && contentLength >= 0
+    ? contentLength
+    : (request._body?.length ?? 0);
+  const ok = meta.exc === undefined && status >= 200 && status < 400;
+  const failureReason = ok
+    ? null
+    : (meta.exc !== undefined
+        ? meta.exc
+        : (meta.errorMsg ?? (status >= 400 ? `HTTP ${status}` : null)));
+  telemetry.recordToolTelemetry({
+    hop: 'http',
+    started_at: startedAt,
+    host_session_id: meta.hostSessionId || null,
+    task_session_id: meta.sessionId,
+    session_id: meta.hostSessionId || meta.sessionId,
+    agent_id: meta.agentId || null,
+    project_id: extractProjectIdFromPath(reqPath),
+    tool: 'http',
+    operation: `${request.method} ${reqPath}`,
+    action: `${request.method} ${reqPath}`,
+    duration_ms: Math.max(0, performance.now() - started),
+    input_bytes: inputBytes,
+    raw_output_bytes: outputBytes,
+    output_bytes: outputBytes,
+    http_status: status,
+    ok,
+    error_code: meta.errorCode,
+    failure_reason: failureReason,
+  });
+}
+
 function makeRequestGuardMiddleware(dashboard: DashboardApp, port: number) {
   return async (request: GuardRequestLike, next: () => Promise<GuardResponseLike>): Promise<GuardResponseLike> => {
     const started = performance.now();
+    const startedAt = new Date().toISOString();
     const authority = request.headers.get('host', '') ?? '';
     const requestOrigin = httpOrigin(`${request.url.scheme}://${authority}`);
     if (requestOrigin === null) return new JSONResponse({ detail: '请求地址无效' }, { status_code: 400 });
@@ -196,7 +258,15 @@ function makeRequestGuardMiddleware(dashboard: DashboardApp, port: number) {
     if (wfAction) {
       const preflight = await beginWorkflowReceipt(request, trimmedPath, wfAction, guardHostSessionId, guardAgentId);
       if (preflight.earlyResponse) {
-        logHttp(request.method, reqPath, preflight.earlyResponse.status_code, started, {
+        const earlyStatus = preflight.earlyResponse.status_code;
+        logHttp(request.method, reqPath, earlyStatus, started, {
+          errorCode: preflight.errorCode ?? null,
+          errorMsg: preflight.errorMsg ?? null,
+        });
+        recordHttpTelemetry(request, trimmedPath || reqPath, earlyStatus, started, startedAt, preflight.earlyResponse.content?.length ?? 0, {
+          sessionId,
+          hostSessionId: guardHostSessionId,
+          agentId: guardAgentId,
           errorCode: preflight.errorCode ?? null,
           errorMsg: preflight.errorMsg ?? null,
         });
@@ -211,9 +281,19 @@ function makeRequestGuardMiddleware(dashboard: DashboardApp, port: number) {
       response = await withSessionFn(sessionId ?? null, () => next());
     } catch (error: unknown) {
       clearPendingWorkflowReceipt(receiptTrack);
+      const errCode = typeof request.state.error_code === 'string' ? request.state.error_code : null;
+      const errMsg = typeof request.state.error_msg === 'string' ? request.state.error_msg : null;
       logHttp(request.method, reqPath, 500, started, {
-        errorCode: typeof request.state.error_code === 'string' ? request.state.error_code : null,
-        errorMsg: typeof request.state.error_msg === 'string' ? request.state.error_msg : null,
+        errorCode: errCode,
+        errorMsg: errMsg,
+        exc: error,
+      });
+      recordHttpTelemetry(request, trimmedPath || reqPath, 500, started, startedAt, 0, {
+        sessionId,
+        hostSessionId: guardHostSessionId,
+        agentId: guardAgentId,
+        errorCode: errCode,
+        errorMsg: errMsg,
         exc: error,
       });
       throw error;
@@ -228,9 +308,19 @@ function makeRequestGuardMiddleware(dashboard: DashboardApp, port: number) {
       response.headers['Cache-Control'] = 'no-store';
     }
 
-    logHttp(request.method, reqPath, response?.status_code ?? 200, started, {
-      errorCode: typeof request.state.error_code === 'string' ? request.state.error_code : null,
-      errorMsg: typeof request.state.error_msg === 'string' ? request.state.error_msg : null,
+    const resStatus = response?.status_code ?? 200;
+    const resCode = typeof request.state.error_code === 'string' ? request.state.error_code : null;
+    const resMsg = typeof request.state.error_msg === 'string' ? request.state.error_msg : null;
+    logHttp(request.method, reqPath, resStatus, started, {
+      errorCode: resCode,
+      errorMsg: resMsg,
+    });
+    recordHttpTelemetry(request, trimmedPath || reqPath, resStatus, started, startedAt, response?.content?.length ?? 0, {
+      sessionId,
+      hostSessionId: guardHostSessionId,
+      agentId: guardAgentId,
+      errorCode: resCode,
+      errorMsg: resMsg,
     });
     return response;
   };
@@ -278,7 +368,7 @@ export function createApp(port = 8787, { startWorker = true, role = 'dev' }: { s
 
   const app = new DashboardApp({
     lifespan: async () => {
-      runtimeLog.info('app', 'server.start', { ensureLocal: true, meta: { port, role, version: __version__ } });
+      runtimeLog.info('app', 'server.start', { ensure_local: true, meta: { port, role, version: __version__ } });
       setWarmBrowserPoolEnabled(true);
       await jobs.sweep();
       const projList = projects.listProjects() as unknown as ProjectSummaryLike[];

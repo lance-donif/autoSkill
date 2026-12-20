@@ -7,6 +7,7 @@ import { executionGuard } from './deletion.mts';
 import * as deliverables from './deliverables.mts';
 import * as executionInputs from './execution-inputs.mts';
 import { canonicalPath, hexId, isFile, isRecord, readJsonStrict, sha256File } from './files.mts';
+import * as knowledgeSync from './knowledge-sync.mts';
 import { withNamedLock, withProjectLock } from './locking.mts';
 import { workspace } from './paths.mts';
 import * as reportLocations from './report-locations.mts';
@@ -16,6 +17,7 @@ import * as runtimeLog from './runtime-log.mts';
 import * as taskBugs from './task-bugs.mts';
 import * as taskMarkdown from './task-markdown.mts';
 import * as taskReportData from './task-report-data.mts';
+import * as taskWorkbook from './task-workbook.mts';
 import { loadWorkbook } from './xlsx.mts';
 
 export class DeliveryConflictError extends Error {
@@ -34,7 +36,10 @@ export interface ReportReceipt {
   report_id: string;
   kind: string;
   task_id: string;
+  canonical_task_id?: string;
+  task_session_id?: string;
   project_id?: string;
+  outcome?: reporting.SnapshotOutcomeSummary;
   retry_url?: string;
   status?: string;
   error?: string;
@@ -370,7 +375,20 @@ export function _validate(
   return publicReceipt(receipt, root);
 }
 
-export function get(reportId: string, { root = workspace() }: { root?: string } = {}): ReportReceipt {
+function receiptMatchesTaskId(receipt: ReportReceipt, taskId: string): boolean {
+  const candidates = new Set<string>([
+    receipt.task_id,
+    ...(receipt.canonical_task_id ? [receipt.canonical_task_id] : []),
+    ...(receipt.task_session_id ? [receipt.task_session_id] : []),
+    ...(receipt.project_id ? [receipt.project_id, `project-${receipt.project_id}`] : []),
+  ]);
+  return candidates.has(taskId);
+}
+
+export function get(
+  reportId: string,
+  { root = workspace(), taskId = null }: { root?: string; taskId?: string | null } = {},
+): ReportReceipt {
   _folder(reportId, root);
   if (reportId.startsWith('run_')) {
     const run = one('SELECT delete_requested FROM runs WHERE id = ?', [reportId.slice(4)] as never[], root) as { delete_requested?: number | boolean } | null;
@@ -380,7 +398,11 @@ export function get(reportId: string, { root = workspace() }: { root?: string } 
   }
   const saved = _saved(reportId, root) || interruptedDesign(reportId, root);
   if (!saved) throw new Error('测试报告不存在；任务尚未生成报告或记录已删除');
-  return _validate(saved, { root });
+  const validated = _validate(saved, { root });
+  if (taskId !== null && taskId !== undefined && !receiptMatchesTaskId(validated, String(taskId))) {
+    throw new Error('报告与指定任务编号不匹配');
+  }
+  return validated;
 }
 
 type ReportPeeker = (reportId: string) => unknown;
@@ -468,12 +490,70 @@ function loadFrozenSnapshot(base: ReportReceipt, saved: ReportReceipt, root: str
   return snapshot;
 }
 
+const FORMULA_ERROR_TOKENS = new Set(['#REF!', '#DIV/0!', '#VALUE!', '#NAME?', '#N/A', '#NUM!']);
+const VERIFY_REQUIRED_SHEETS = [
+  '概览',
+  '功能测试用例',
+  ...taskWorkbook.REQUIRED_COMPANION_SHEETS,
+  '编号映射',
+] as const;
+
+function verifySheetHeaderRow(
+  sheet: ReturnType<ReturnType<typeof loadWorkbook>['getSheet']>,
+  expected: readonly string[],
+  sheetName: string,
+): void {
+  const actual = sheet.row(1).slice(0, expected.length).map((cell) => cell.value);
+  if (actual.length !== expected.length || actual.some((value, idx) => value !== expected[idx])) {
+    throw new Error(`工作表「${sheetName}」表头与契约不匹配，未交付文件`);
+  }
+}
+
+function countNonEmptyKeyRows(sheet: ReturnType<ReturnType<typeof loadWorkbook>['getSheet']>): number {
+  let count = 0;
+  for (const row of sheet.iter_rows({ min_row: 2, max_col: 1, values_only: true })) {
+    if (row[0] !== null && row[0] !== undefined && String(row[0]).trim() !== '') {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 function readWorkbookVerify(file: string | URL): void {
   const book = loadWorkbook(String(file));
   try {
     if (!book.worksheets.length) throw new Error('Excel 缺少工作表，未交付文件');
+    for (const requiredSheet of VERIFY_REQUIRED_SHEETS) {
+      if (!book.has(requiredSheet)) {
+        throw new Error(`Excel 缺少必需工作表「${requiredSheet}」，未交付文件`);
+      }
+    }
+    const mainSheet = book.getSheet('功能测试用例');
+    if (mainSheet.max_column !== taskWorkbook.HEADERS.length) {
+      throw new Error('工作表「功能测试用例」列数不是 14 列，未交付文件');
+    }
+    verifySheetHeaderRow(mainSheet, taskWorkbook.HEADERS, '功能测试用例');
+    verifySheetHeaderRow(book.getSheet('执行证据'), taskWorkbook.EVIDENCE_COLUMNS.map(([, label]) => label), '执行证据');
+    verifySheetHeaderRow(book.getSheet('需求偏差'), taskWorkbook.DEVIATION_COLUMNS.map(([, label]) => label), '需求偏差');
+    verifySheetHeaderRow(book.getSheet('组件等价类边界'), taskWorkbook.COMPONENT_COLUMNS.map(([, label]) => label), '组件等价类边界');
+
+    const mappedCount = countNonEmptyKeyRows(book.getSheet('编号映射'));
+    const evidenceCount = countNonEmptyKeyRows(book.getSheet('执行证据'));
+    if (mappedCount !== evidenceCount) {
+      throw new Error(`工作表「执行证据」行数（${evidenceCount}）与「编号映射」（${mappedCount}）不一致，未交付文件`);
+    }
+    const overviewTotal = book.getSheet('概览').getCell('A8').value;
+    if (overviewTotal !== mappedCount) {
+      throw new Error(`工作表「概览」总数（${String(overviewTotal)}）与「编号映射」（${mappedCount}）不一致，未交付文件`);
+    }
     for (const sheet of book.worksheets) {
-      sheet.iter_rows({ values_only: true }).next();
+      for (const row of sheet.iter_rows({ values_only: true })) {
+        for (const value of row) {
+          if (typeof value === 'string' && FORMULA_ERROR_TOKENS.has(value.trim())) {
+            throw new Error(`工作表「${sheet.title}」存在公式错误 ${value.trim()}，未交付文件`);
+          }
+        }
+      }
     }
   } finally {
     book.close();
@@ -697,8 +777,11 @@ function renderReport(
   const bugsMeta = storedMeta('bugs', bugs, root);
   const quotedId = encodeURIComponent(base.report_id);
   const builtValidation = (isRecord(built.validation) ? built.validation : {}) as Record<string, unknown>;
+  const outcome = reporting.summarizeSnapshotOutcome(snapshot);
   const receipt: ReportReceipt = {
     ...base,
+    canonical_task_id: snapshot.task_id,
+    ...(snapshot.session_id ? { task_session_id: snapshot.session_id } : {}),
     status: 'ready',
     ...excelMeta,
     download_url: `/api/task-reports/${quotedId}/excel`,
@@ -712,6 +795,7 @@ function renderReport(
     retryable: false,
     run_ids: snapshot.run_ids || [],
     cases: snapshot.cases.length,
+    outcome,
     ...built,
     ...brief,
     ...issueStats,
@@ -930,6 +1014,7 @@ export async function forProject(
     includeCandidates = true,
     coverageReason = '',
     blocker = null,
+    taskSessionId = null,
     root = workspace(),
   }: {
     checklist?: taskReportData.ProjectChecklist | null;
@@ -939,6 +1024,7 @@ export async function forProject(
     includeCandidates?: boolean;
     coverageReason?: string;
     blocker?: Record<string, unknown> | null;
+    taskSessionId?: string | null;
     root?: string;
   } = {},
 ): Promise<ReportReceipt> {
@@ -953,10 +1039,17 @@ export async function forProject(
   const digest = executionInputs.contentHash(snapshot);
   const base: ReportReceipt = {
     ...baseReceipt('project', projectId, `project_${digest}`, projectId),
+    canonical_task_id: snapshot.task_id,
+    ...(taskSessionId ? { task_session_id: String(taskSessionId).trim() } : (snapshot.session_id ? { task_session_id: snapshot.session_id } : {})),
     ...(requirement ? { requirement: String(requirement).trim() } : {}),
   };
   const receipt = ensureReport(base, digest, () => snapshot, false, root);
   if (receipt.status === 'ready') {
+    try {
+      knowledgeSync.syncReportDeviationsKnowledge(projectId, snapshot, { root });
+    } catch {
+      // Passive KB sync must never fail report delivery.
+    }
     const excelFile = receipt.excel ? dataRefs.resolve(receipt.excel, root) : null;
     const mdFile = receipt.markdown ? dataRefs.resolve(receipt.markdown, root) : null;
     const bugsFile = receipt.bugs ? dataRefs.resolve(receipt.bugs, root) : null;

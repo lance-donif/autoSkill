@@ -1,5 +1,10 @@
 // Classify and prioritize coverage gaps across features, boundaries, equivalence, executions, assertions, cold replay, blocked/permission, and unknown constraints.
 
+import {
+  buildPageEpBvaGapManifest,
+  type ControlCardInput,
+  type PageEpBvaGapManifest,
+} from '../inventory/ep-bva-card.mts';
 import type { CollectedCaseRecord, CollectEvidenceResult } from './evidence.mts';
 import type { BuildCoverageMatrixResult } from './matrix.mts';
 import type { DeriveObligationsResult, FeatureObligation } from './obligations.mts';
@@ -13,6 +18,13 @@ export interface GapItem {
   feature_id?: string;
   scenario_id?: string;
   case_id?: string;
+  control_id?: string;
+  slot_kind?: string;
+  suggested_scenario_id?: string;
+  route?: string;
+  page_url?: string;
+  page?: string;
+  module?: string;
   label: string;
   reason: string;
   source?: string;
@@ -32,6 +44,9 @@ export interface ClassifyGapsInput {
   obligations: DeriveObligationsResult;
   evidence: CollectEvidenceResult;
   matrixResult: BuildCoverageMatrixResult;
+  epBvaManifests?: readonly PageEpBvaGapManifest[];
+  controls?: readonly ControlCardInput[];
+  coveredEpBvaKeys?: ReadonlySet<string> | readonly string[];
 }
 
 export interface ClassifyGapsResult {
@@ -134,6 +149,67 @@ function isFeatureLinkedToCase(
   return featScenarios.some((s) => (evidence.byScenarioId.get(s.scenario_id) || []).length > 0);
 }
 
+const BVA_EP_SLOT_KINDS = new Set([
+  'min_minus_step',
+  'min',
+  'max',
+  'max_plus_step',
+  'minlength_minus_1',
+  'minlength',
+  'maxlength',
+  'maxlength_plus_1',
+  'date_before_min',
+  'date_min',
+  'date_max',
+  'date_after_max',
+  'file_empty',
+  'file_oversize',
+]);
+
+const BOUNDARY_SUFFIX_TO_SLOT_KIND: Readonly<Record<string, string>> = Object.freeze({
+  below_min: 'min_minus_step',
+  above_max: 'max_plus_step',
+  min_len: 'minlength',
+  below_min_len: 'minlength_minus_1',
+  max_len: 'maxlength',
+  above_max_len: 'maxlength_plus_1',
+});
+
+export function epBvaGapDedupKey(
+  featureId: string,
+  controlId: string,
+  slotKind: string,
+  sample?: string | number | boolean,
+): string {
+  const sampleText = sample !== undefined && sample !== null ? String(sample) : '';
+  return `${featureId}|${controlId}|${slotKind}|${sampleText}`;
+}
+
+function normalizeSlotKindToken(raw: string): string {
+  const clean = raw.trim().toLowerCase();
+  return BOUNDARY_SUFFIX_TO_SLOT_KIND[clean] ?? clean;
+}
+
+function locationMeta(
+  pageValue: unknown,
+  moduleValue: unknown,
+): { route?: string; page_url?: string; page?: string; module?: string } {
+  const page = typeof pageValue === 'string' ? pageValue.trim() : '';
+  const mod = typeof moduleValue === 'string' ? moduleValue.trim() : '';
+  return {
+    ...(page ? { route: page, page_url: page, page } : {}),
+    ...(mod && mod !== '未分组' ? { module: mod } : {}),
+  };
+}
+
+function buildFeatureMetaLookup(obligations: DeriveObligationsResult): Map<string, FeatureObligation> {
+  const map = new Map<string, FeatureObligation>();
+  for (const feat of obligations.features || []) {
+    if (feat.feature_id) map.set(feat.feature_id, feat);
+  }
+  return map;
+}
+
 function collectUncoveredFeatureGaps(
   obligations: DeriveObligationsResult,
   evidence: CollectEvidenceResult,
@@ -149,6 +225,7 @@ function collectUncoveredFeatureGaps(
       priority: GAP_PRIORITIES.P0,
       id: feat.feature_id,
       feature_id: feat.feature_id,
+      ...locationMeta(feat.page, feat.module),
       label: `${feat.feature_id}(${feat.name})`,
       reason: feat.designed ? '功能点已设计但尚无关联用例' : '已发现功能点尚未进行场景设计',
       source: feat.source,
@@ -160,6 +237,7 @@ function collectUncoveredFeatureGaps(
 function collectMissingScenarioGaps(
   obligations: DeriveObligationsResult,
   evidence: CollectEvidenceResult,
+  featureLookup: Map<string, FeatureObligation>,
 ): GapItem[] {
   const hasFunctional = obligations.features.some((f) => !f.out_of_scope && f.kind !== 'link');
   const navIds = hasFunctional
@@ -171,12 +249,14 @@ function collectMissingScenarioGaps(
     if (navIds?.has(sc.feature_id)) continue;
     const linked = evidence.byScenarioId.get(sc.scenario_id) || [];
     if (sc.designed && linked.length > 0) continue;
+    const feat = featureLookup.get(sc.feature_id);
     missing.push({
       category: GAP_CATEGORIES.MISSING_SCENARIO,
       priority: sc.mandatory ? GAP_PRIORITIES.P0 : GAP_PRIORITIES.P1,
       id: sc.scenario_id,
       feature_id: sc.feature_id,
       scenario_id: sc.scenario_id,
+      ...locationMeta(sc.page_url ?? sc.route ?? sc.page ?? feat?.page, sc.module ?? feat?.module),
       label: `${sc.scenario_id}(${sc.name})`,
       reason: sc.designed ? '场景已声明但缺少对应用例' : `缺少必测场景（${sc.scenario_type}）`,
       source: sc.source,
@@ -188,40 +268,56 @@ function collectMissingScenarioGaps(
 function collectFeatureAndScenarioGaps(
   obligations: DeriveObligationsResult,
   evidence: CollectEvidenceResult,
+  featureLookup: Map<string, FeatureObligation>,
 ) {
   return {
     uncoveredFeatures: collectUncoveredFeatureGaps(obligations, evidence),
-    missingScenarios: collectMissingScenarioGaps(obligations, evidence),
+    missingScenarios: collectMissingScenarioGaps(obligations, evidence, featureLookup),
   };
 }
 
-function collectDesignMethodGaps(matrixResult: BuildCoverageMatrixResult) {
-  const missingBoundaries: GapItem[] = (matrixResult.unverified_boundaries || []).map((b) => ({
-    category: GAP_CATEGORIES.MISSING_BOUNDARY,
-    priority: GAP_PRIORITIES.P0,
-    id: b.id,
-    feature_id: b.feature_id,
-    ...(b.scenario_id ? { scenario_id: b.scenario_id } : {}),
-    label: b.label,
-    reason: '必测边界点缺少带独立断言的执行验证',
-    source: b.source,
-  }));
+function collectDesignMethodGaps(
+  matrixResult: BuildCoverageMatrixResult,
+  featureLookup: Map<string, FeatureObligation>,
+) {
+  const missingBoundaries: GapItem[] = (matrixResult.unverified_boundaries || []).map((b) => {
+    const feat = featureLookup.get(b.feature_id);
+    const suffix = b.id.includes(':B:') ? (b.id.split(':').pop() ?? '') : '';
+    const slotKind = suffix && !/^\d+$/.test(suffix) ? normalizeSlotKindToken(suffix) : '';
+    return {
+      category: GAP_CATEGORIES.MISSING_BOUNDARY,
+      priority: GAP_PRIORITIES.P0,
+      id: b.id,
+      feature_id: b.feature_id,
+      ...(b.scenario_id ? { scenario_id: b.scenario_id } : {}),
+      ...(slotKind ? { slot_kind: slotKind } : {}),
+      ...locationMeta(b.page_url ?? b.route ?? b.page ?? feat?.page, b.module ?? feat?.module),
+      label: b.label,
+      reason: '必测边界点缺少带独立断言的执行验证',
+      source: b.source,
+    };
+  });
 
-  const missingEquivalence: GapItem[] = (matrixResult.unverified_equivalence || []).map((eq) => ({
-    category: GAP_CATEGORIES.MISSING_EQUIVALENCE,
-    priority: GAP_PRIORITIES.P1,
-    id: eq.id,
-    feature_id: eq.feature_id,
-    ...(eq.scenario_id ? { scenario_id: eq.scenario_id } : {}),
-    label: eq.label,
-    reason: `等价类（${eq.partition_type}）缺少带独立断言的执行验证`,
-    source: eq.source,
-  }));
+  const missingEquivalence: GapItem[] = (matrixResult.unverified_equivalence || []).map((eq) => {
+    const feat = featureLookup.get(eq.feature_id);
+    return {
+      category: GAP_CATEGORIES.MISSING_EQUIVALENCE,
+      priority: GAP_PRIORITIES.P1,
+      id: eq.id,
+      feature_id: eq.feature_id,
+      ...(eq.scenario_id ? { scenario_id: eq.scenario_id } : {}),
+      ...locationMeta(eq.page_url ?? eq.route ?? eq.page ?? feat?.page, eq.module ?? feat?.module),
+      label: eq.label,
+      reason: `等价类（${eq.partition_type}）缺少带独立断言的执行验证`,
+      source: eq.source,
+    };
+  });
 
   const uncoveredRequirements: GapItem[] = (matrixResult.unverified_requirements || []).map((req) => ({
     category: GAP_CATEGORIES.UNCOVERED_REQUIREMENT,
     priority: GAP_PRIORITIES.P0,
     id: req.id,
+    ...locationMeta('', req.module),
     label: `${req.id}(${req.title})`,
     reason: '已登记需求缺少独立验证证据',
     source: req.source,
@@ -230,14 +326,118 @@ function collectDesignMethodGaps(matrixResult: BuildCoverageMatrixResult) {
   return { missingBoundaries, missingEquivalence, uncoveredRequirements };
 }
 
-function recordBlockedCaseGap(c: CollectedCaseRecord, buckets: GapBuckets): void {
+function buildManifestsFromControls(
+  controls: readonly ControlCardInput[],
+  coveredKeys: ReadonlySet<string> | readonly string[],
+): PageEpBvaGapManifest[] {
+  const byPage = new Map<string, ControlCardInput[]>();
+  for (const ctrl of controls) {
+    const pageKey = String(ctrl.page_url ?? ctrl.url ?? ctrl.route ?? '').trim();
+    let bucket = byPage.get(pageKey);
+    if (!bucket) {
+      bucket = [];
+      byPage.set(pageKey, bucket);
+    }
+    bucket.push(ctrl);
+  }
+  const manifests: PageEpBvaGapManifest[] = [];
+  for (const [pageUrl, pageControls] of byPage.entries()) {
+    manifests.push(buildPageEpBvaGapManifest(pageUrl, pageControls, coveredKeys));
+  }
+  return manifests;
+}
+
+function mergeEpBvaManifestGaps(
+  manifests: readonly PageEpBvaGapManifest[],
+  missingBoundaries: GapItem[],
+  missingEquivalence: GapItem[],
+  featureLookup: Map<string, FeatureObligation>,
+): void {
+  const seenKeys = new Set<string>();
+  const unscopedFeatureSlotBudget = new Map<string, number>();
+  const seenExplicitScenarioIds = new Set<string>();
+
+  const indexExisting = (item: GapItem): void => {
+    const fid = String(item.feature_id || '').trim();
+    const cid = String(item.control_id || '').trim();
+    const slot = normalizeSlotKindToken(String(item.slot_kind || ''));
+    if (fid && slot) {
+      if (cid) {
+        seenKeys.add(epBvaGapDedupKey(fid, cid, slot));
+      } else {
+        const key = `${fid}|${slot}`;
+        unscopedFeatureSlotBudget.set(key, (unscopedFeatureSlotBudget.get(key) ?? 0) + 1);
+      }
+    }
+    if (item.scenario_id) seenExplicitScenarioIds.add(item.scenario_id);
+  };
+  for (const item of missingBoundaries) indexExisting(item);
+  for (const item of missingEquivalence) indexExisting(item);
+
+  for (const manifest of manifests) {
+    const pageUrl = String(manifest.page_url || '').trim();
+    for (const slot of manifest.missing_slots || []) {
+      const featureId = String(slot.feature_id || slot.control_id || '').trim();
+      const controlId = String(slot.control_id || '').trim();
+      const slotKind = String(slot.slot_kind || '').trim();
+      const normSlot = normalizeSlotKindToken(slotKind);
+      const dedupKey = epBvaGapDedupKey(featureId, controlId, normSlot, slot.sample);
+      const baseControlSlotKey = epBvaGapDedupKey(featureId, controlId, normSlot);
+      if (
+        seenKeys.has(dedupKey)
+        || (controlId && slot.sample === undefined && seenKeys.has(baseControlSlotKey))
+        || (slot.suggested_scenario_id && seenExplicitScenarioIds.has(slot.suggested_scenario_id))
+      ) {
+        continue;
+      }
+      // Consume at most one matching unscoped obligation (no control_id) per control slot
+      // so control #2 under the same feature_id + slot_kind is never silently suppressed.
+      const featSlotKey = `${featureId}|${normSlot}`;
+      const remainingBudget = featureId && normSlot ? (unscopedFeatureSlotBudget.get(featSlotKey) ?? 0) : 0;
+      if (remainingBudget > 0) {
+        unscopedFeatureSlotBudget.set(featSlotKey, remainingBudget - 1);
+        seenKeys.add(dedupKey);
+        continue;
+      }
+      seenKeys.add(dedupKey);
+
+      const feat = featureLookup.get(featureId);
+      const isBva = BVA_EP_SLOT_KINDS.has(normSlot);
+      const gap: GapItem = {
+        category: isBva ? GAP_CATEGORIES.MISSING_BOUNDARY : GAP_CATEGORIES.MISSING_EQUIVALENCE,
+        priority: isBva ? GAP_PRIORITIES.P0 : GAP_PRIORITIES.P1,
+        id: slot.suggested_scenario_id || `${controlId}:${slotKind}${slot.sample !== undefined ? `:${String(slot.sample)}` : ''}`,
+        feature_id: featureId,
+        control_id: controlId,
+        slot_kind: slotKind,
+        ...(slot.suggested_scenario_id ? { suggested_scenario_id: slot.suggested_scenario_id } : {}),
+        ...locationMeta(pageUrl || feat?.page, feat?.module),
+        label: `${controlId}:${slotKind}${slot.sample !== undefined ? `(${String(slot.sample)})` : ''}`,
+        reason: isBva
+          ? `控件 ${controlId} 边界槽位 ${slotKind} 缺少带独立断言的执行验证`
+          : `控件 ${controlId} 等价类槽位 ${slotKind} 缺少带独立断言的执行验证`,
+        source: 'ep_bva_manifest',
+      };
+      if (isBva) missingBoundaries.push(gap);
+      else missingEquivalence.push(gap);
+    }
+  }
+}
+
+function recordBlockedCaseGap(
+  c: CollectedCaseRecord,
+  buckets: GapBuckets,
+  featureLookup: Map<string, FeatureObligation>,
+): void {
   const perm = isPermissionBlocked(c.reason);
+  const feat = featureLookup.get(c.feature_id);
   const entry: GapItem = {
     category: GAP_CATEGORIES.BLOCKED_ITEM,
     priority: GAP_PRIORITIES.P1,
     id: c.case_id,
     case_id: c.case_id,
     feature_id: c.feature_id,
+    ...locationMeta(feat?.page, feat?.module),
     label: `${c.case_id}(${c.title})`,
     permission_insufficient: perm,
     reason: c.reason || (perm ? '账号权限不足导致阻塞' : '执行受阻'),
@@ -251,32 +451,50 @@ function makeCaseGapEntry(
   category: string,
   priority: GapPriority,
   reason: string,
+  featureLookup: Map<string, FeatureObligation>,
 ): GapItem {
-  return { category, priority, id: c.case_id, case_id: c.case_id, feature_id: c.feature_id, label: `${c.case_id}(${c.title})`, reason };
+  const feat = featureLookup.get(c.feature_id);
+  return {
+    category,
+    priority,
+    id: c.case_id,
+    case_id: c.case_id,
+    feature_id: c.feature_id,
+    ...locationMeta(feat?.page, feat?.module),
+    label: `${c.case_id}(${c.title})`,
+    reason,
+  };
 }
 
-function classifySingleCaseGap(c: CollectedCaseRecord, buckets: GapBuckets): void {
+function classifySingleCaseGap(
+  c: CollectedCaseRecord,
+  buckets: GapBuckets,
+  featureLookup: Map<string, FeatureObligation>,
+): void {
   if (c.execution_status === 'not_run') {
-    buckets.unexecutedCases.push(makeCaseGapEntry(c, GAP_CATEGORIES.UNEXECUTED_CASE, GAP_PRIORITIES.P1, '计划用例尚未执行'));
+    buckets.unexecutedCases.push(makeCaseGapEntry(c, GAP_CATEGORIES.UNEXECUTED_CASE, GAP_PRIORITIES.P1, '计划用例尚未执行', featureLookup));
     return;
   }
   if (c.blocked) {
-    recordBlockedCaseGap(c, buckets);
+    recordBlockedCaseGap(c, buckets, featureLookup);
     return;
   }
   if (c.unverified) {
-    buckets.unverifiedItems.push(makeCaseGapEntry(c, GAP_CATEGORIES.UNVERIFIED_ITEM, GAP_PRIORITIES.P0, c.reason || '缺少独立断言或有效执行证据'));
+    buckets.unverifiedItems.push(makeCaseGapEntry(c, GAP_CATEGORIES.UNVERIFIED_ITEM, GAP_PRIORITIES.P0, c.reason || '缺少独立断言或有效执行证据', featureLookup));
   } else if (c.executed && !c.assertion_verified) {
     const reason = c.has_assertions ? '用例已执行但断言未验证通过独立证据' : '用例缺少断言定义';
-    buckets.assertionlessCases.push(makeCaseGapEntry(c, GAP_CATEGORIES.ASSERTIONLESS_CASE, GAP_PRIORITIES.P0, reason));
+    buckets.assertionlessCases.push(makeCaseGapEntry(c, GAP_CATEGORIES.ASSERTIONLESS_CASE, GAP_PRIORITIES.P0, reason, featureLookup));
   }
   if (c.automatable && !c.replay_verified) {
     const reason = c.stale_evidence ? '用例已升版，尚未完成新版冷启动无模型回放' : '尚未完成独立冷启动无模型回放验证';
-    buckets.unreplayedCases.push(makeCaseGapEntry(c, GAP_CATEGORIES.UNREPLAYED_CASE, GAP_PRIORITIES.P1, reason));
+    buckets.unreplayedCases.push(makeCaseGapEntry(c, GAP_CATEGORIES.UNREPLAYED_CASE, GAP_PRIORITIES.P1, reason, featureLookup));
   }
 }
 
-function collectExecutionGaps(evidence: CollectEvidenceResult): GapBuckets {
+function collectExecutionGaps(
+  evidence: CollectEvidenceResult,
+  featureLookup: Map<string, FeatureObligation>,
+): GapBuckets {
   const buckets: GapBuckets = {
     unexecutedCases: [],
     assertionlessCases: [],
@@ -287,7 +505,7 @@ function collectExecutionGaps(evidence: CollectEvidenceResult): GapBuckets {
   };
   for (const c of evidence.cases) {
     if (c.out_of_scope) continue;
-    classifySingleCaseGap(c, buckets);
+    classifySingleCaseGap(c, buckets, featureLookup);
   }
   return buckets;
 }
@@ -296,20 +514,35 @@ export function classifyGaps({
   obligations,
   evidence,
   matrixResult,
+  epBvaManifests,
+  controls,
+  coveredEpBvaKeys = [],
 }: ClassifyGapsInput): ClassifyGapsResult {
-  const { uncoveredFeatures, missingScenarios } = collectFeatureAndScenarioGaps(obligations, evidence);
-  const { missingBoundaries, missingEquivalence, uncoveredRequirements } = collectDesignMethodGaps(matrixResult);
-  const execGaps = collectExecutionGaps(evidence);
+  const featureLookup = buildFeatureMetaLookup(obligations);
+  const { uncoveredFeatures, missingScenarios } = collectFeatureAndScenarioGaps(obligations, evidence, featureLookup);
+  const { missingBoundaries, missingEquivalence, uncoveredRequirements } = collectDesignMethodGaps(matrixResult, featureLookup);
+  const manifests = Array.isArray(epBvaManifests) && epBvaManifests.length > 0
+    ? epBvaManifests
+    : (Array.isArray(controls) && controls.length > 0 ? buildManifestsFromControls(controls, coveredEpBvaKeys) : []);
+  if (manifests.length > 0) {
+    mergeEpBvaManifestGaps(manifests, missingBoundaries, missingEquivalence, featureLookup);
+  }
+  const execGaps = collectExecutionGaps(evidence, featureLookup);
 
-  const unknownConstraints: GapItem[] = (matrixResult.unknown_scope?.items || []).map((item, idx) => ({
-    category: GAP_CATEGORIES.UNKNOWN_CONSTRAINT,
-    priority: GAP_PRIORITIES.P2,
-    id: ('case_id' in item ? item.case_id : undefined) || item.feature_id || `UNKNOWN-${idx + 1}`,
-    feature_id: item.feature_id || '',
-    label: item.label || '未知约束/范围',
-    reason: item.reason || '约束或范围尚未确认',
-    source: item.source || 'inventory',
-  }));
+  const unknownConstraints: GapItem[] = (matrixResult.unknown_scope?.items || []).map((item, idx) => {
+    const fid = item.feature_id || '';
+    const feat = featureLookup.get(fid);
+    return {
+      category: GAP_CATEGORIES.UNKNOWN_CONSTRAINT,
+      priority: GAP_PRIORITIES.P2,
+      id: ('case_id' in item ? item.case_id : undefined) || fid || `UNKNOWN-${idx + 1}`,
+      feature_id: fid,
+      ...locationMeta(feat?.page, feat?.module),
+      label: item.label || '未知约束/范围',
+      reason: item.reason || '约束或范围尚未确认',
+      source: item.source || 'inventory',
+    };
+  });
 
   const allItems = [
     ...uncoveredFeatures,

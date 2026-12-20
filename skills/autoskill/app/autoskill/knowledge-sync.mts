@@ -1,10 +1,11 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, extname, join, posix } from 'node:path';
-import { isRecord, sha256, stripBom } from './files.mts';
+import { existsSync, readFileSync } from 'node:fs';
+import { extname, posix } from 'node:path';
+import { atomicWrite, isRecord, sha256, stripBom } from './files.mts';
 import * as knowledgeMod from './knowledge.mts';
 import { INDEXABLE_EXTENSIONS } from './knowledge-stair.mts';
 import { withProjectLock } from './locking.mts';
 import * as observedTestIds from './observed-testids.mts';
+import { withWorkspace, workspace } from './paths.mts';
 
 type Rec = Record<string, unknown>;
 type KnowledgeEntry = Rec & { key: string; _file?: string };
@@ -16,7 +17,11 @@ function asRec(value: unknown): Rec | null {
 
 const ENTRY_MARKER_RE = /^<!--\s*kb-entry:(\{.*\})\s*-->$/;
 const MAX_ENTRIES_PER_FILE = 200;
-const RUNTIME_RULE_FILES = Object.freeze(['quirks.md', 'routes.md', 'flows.md']);
+const MAX_QUIRKS_PER_FILE = 40;
+const MAX_BYTES_PER_FILE = 32 * 1024;
+const QUIRK_DEDUPE_KINDS = new Set(['selector_quirk', 'modal_dismiss', 'blocker']);
+const TRANSIENT_SCRIPT_ERROR_RE = /\bTypeError:[^\n]{0,80}is not a function\b|\bReferenceError:|\bCannot read propert(?:y|ies) of (?:undefined|null)\b|\bis not defined\b|\bECONNRESET\b|\bERR_CONNECTION_REFUSED\b/i;
+const RUNTIME_RULE_FILES = Object.freeze(['quirks.md', 'routes.md', 'flows.md', 'business-rules.md']);
 const QUERY_FALLBACK_FILES = Object.freeze(['quirks.md', 'routes.md', 'flows.md', 'business-rules.md']);
 
 const FILE_HEADERS: Readonly<Record<string, string>> = Object.freeze({
@@ -29,11 +34,16 @@ const FILE_HEADERS: Readonly<Record<string, string>> = Object.freeze({
 });
 
 const SECRET_PATTERNS = [
-  /\b(?:bearer|token|apikey|api_key|secret|password|passwd|pwd|authorization|sessionid|cookie)\s*[:=]\s*[^\s,;'"`]+/gi,
+  /(?<![A-Za-z0-9_])(["']?)(?:bearer|token|apikey|api_key|secret|password|passwd|pwd|authorization|sessionid|cookie)\1\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;'"`}\]]+)/gi,
   /\bbearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,
   /([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)@/gi,
   /\{\{SECRET:[^}]+\}\}/gi,
 ];
+
+const SCRIPT_LOCATOR_CATEGORIES = new Set(['locator_not_found', 'entry_not_found', 'missing_variable', 'script_locator']);
+const EXECUTION_CATEGORIES = new Set(['timeout', 'environment', 'missing_secret', 'unauthorized_origin', 'blocked']);
+const SCRIPT_LOCATOR_REASON_RE = /\bSyntaxError\b|is not a valid selector|invalid selector|querySelector(?:All)?.*failed|shadow.*(?:SyntaxError|selector)/i;
+const RENDERED_ENTRY_BULLET_RE = /^-\s*(?:类型|模块|路由|弹窗处理|子帧映射|失败模式|响应特征|需求偏差|关联用例|前置链路|要点|更新时间)：/;
 
 const STRUCTURED_STRING_FIELDS: ReadonlyArray<readonly [string, number]> = Object.freeze([
   ['origin', 180],
@@ -57,13 +67,22 @@ const STRUCTURED_STRING_FIELDS: ReadonlyArray<readonly [string, number]> = Objec
   ['note', 320],
   ['content_type', 100],
   ['symptom', 280],
+  ['req_id', 80],
+  ['deviation_type', 60],
+  ['requirement_expected', 320],
+  ['observed_actual', 400],
+  ['evidence_ref', 240],
+  ['source', 60],
+  ['recorded_at', 48],
 ]);
 
 const KIND_PRIORITY: Readonly<Record<string, number>> = Object.freeze({
   modal_dismiss: 100,
   login_flow: 95,
+  requirement_deviation: 92,
   frame_map: 90,
   product_bug: 88,
+  business_rule: 86,
   nav_prefix: 82,
   selector_quirk: 78,
   blocker: 72,
@@ -80,6 +99,8 @@ const COMPACTION_KINDS = new Set([
   'modal_dismiss',
   'frame_map',
   'product_bug',
+  'requirement_deviation',
+  'business_rule',
   'selector_quirk',
   'blocker',
   'out_of_scope',
@@ -225,24 +246,201 @@ function defaultHeaderFor(relFile: string): string {
   return `# ${stem}`;
 }
 
-function parseStructuredMarkdown(rawText: string): Map<string, KnowledgeEntry> {
+interface ParsedStructuredMarkdown {
+  entries: Map<string, KnowledgeEntry>;
+  freeformSections: string[];
+}
+
+function splitStructuredMarkdown(rawText: string, relFile: string): ParsedStructuredMarkdown {
   const entries = new Map<string, KnowledgeEntry>();
-  if (typeof rawText !== 'string' || !rawText.trim()) return entries;
-  for (const line of rawText.split(/\r?\n/)) {
-    const match = ENTRY_MARKER_RE.exec(line.trim());
-    if (!match?.[1]) continue;
-    try {
-      const parsed = JSON.parse(match[1]) as unknown;
-      const rec = asRec(parsed);
-      if (rec && typeof rec.key === 'string' && rec.key) {
-        entries.set(rec.key, rec as KnowledgeEntry);
-      }
-    } catch (parseErr) {
-      const reason = parseErr instanceof Error ? parseErr.message : String(parseErr);
-      console.warn(`[autoskill:knowledge-sync] skipping malformed marker line: ${reason}`);
+  const freeformSections: string[] = [];
+  if (typeof rawText !== 'string' || !rawText.trim() || isStarterStub(relFile, rawText)) {
+    return { entries, freeformSections };
+  }
+  const lines = rawText.split(/\r?\n/);
+  const blocks: string[][] = [];
+  let current: string[] = [];
+  for (const line of lines) {
+    if (line.trimStart().startsWith('## ')) {
+      if (current.length > 0) blocks.push(current);
+      current = [line];
+    } else {
+      current.push(line);
     }
   }
-  return entries;
+  if (current.length > 0) blocks.push(current);
+
+  for (let idx = 0; idx < blocks.length; idx += 1) {
+    const block = blocks[idx];
+    if (!block) continue;
+    let markerFound = false;
+    for (const line of block) {
+      const match = ENTRY_MARKER_RE.exec(line.trim());
+      if (!match?.[1]) continue;
+      markerFound = true;
+      try {
+        const parsed = JSON.parse(match[1]) as unknown;
+        const rec = asRec(parsed);
+        if (rec && typeof rec.key === 'string' && rec.key) {
+          entries.set(rec.key, rec as KnowledgeEntry);
+        }
+      } catch (parseErr) {
+        const reason = parseErr instanceof Error ? parseErr.message : String(parseErr);
+        console.warn(`[autoskill:knowledge-sync] skipping malformed marker line: ${reason}`);
+      }
+    }
+    if (markerFound) {
+      const headingLine = block[0]?.trimStart().startsWith('## ') ? block[0] : '';
+      const extraLines = block
+        .slice(headingLine ? 1 : 0)
+        .filter((line) => {
+          const trimmed = line.trim();
+          return trimmed.length > 0 && !ENTRY_MARKER_RE.test(trimmed) && !RENDERED_ENTRY_BULLET_RE.test(trimmed);
+        });
+      if (extraLines.length > 0) {
+        freeformSections.push(headingLine ? [headingLine, ...extraLines].join('\n') : extraLines.join('\n'));
+      }
+      continue;
+    }
+    const trimmedLines = [...block];
+    if (idx === 0 && !trimmedLines[0]?.trimStart().startsWith('## ')) {
+      const firstNonEmpty = trimmedLines.findIndex((l) => l.trim().length > 0);
+      if (firstNonEmpty >= 0 && /^#\s+/.test(trimmedLines[firstNonEmpty] ?? '')) {
+        trimmedLines.splice(firstNonEmpty, 1);
+      }
+    }
+    while (trimmedLines.length > 0 && !trimmedLines[0]?.trim()) trimmedLines.shift();
+    while (trimmedLines.length > 0 && !trimmedLines[trimmedLines.length - 1]?.trim()) trimmedLines.pop();
+    if (trimmedLines.length > 0) {
+      freeformSections.push(trimmedLines.join('\n'));
+    }
+  }
+  return { entries, freeformSections };
+}
+
+function parseStructuredMarkdown(rawText: string): Map<string, KnowledgeEntry> {
+  return splitStructuredMarkdown(rawText, '').entries;
+}
+
+function normalizeQuirkSignature(raw: unknown): string {
+  return String(raw ?? '')
+    .toLowerCase()
+    .replace(/@e\d+/g, '@ref')
+    .replace(/:nth-(?:of-type|child)\(\d+\)/g, ':nth')
+    .replace(/\b\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}:\d{2}(?:\.\d+)?z?\b/g, 'ts')
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, 'uuid')
+    .replace(/\b[0-9a-f]{8,}\b/g, 'hex')
+    .replace(/:\d+:\d+/g, '')
+    .replace(/\d+(?=$|[\s.,#:[\]>+~])/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 64);
+}
+
+function quirkDedupeSignature(entry: KnowledgeEntry): string | null {
+  const kind = String(entry.kind ?? '').trim().toLowerCase();
+  if (!QUIRK_DEDUPE_KINDS.has(kind)) return null;
+  const route = normalizeRoute(entry.route ?? '');
+  const sigSource = kind === 'modal_dismiss'
+    ? (entry.overlay_selector || entry.dismiss_selector || entry.dismiss_text || entry.modal_title || entry.title || entry.key)
+    : (entry.error_code
+      ? `${String(entry.error_code)}:${String(entry.failed_target || entry.overlay_selector || entry.dismiss_text || entry.note || entry.title || '')}`
+      : (entry.failed_target || entry.overlay_selector || entry.note || entry.title || entry.key));
+  const sig = normalizeQuirkSignature(sigSource);
+  return sig ? `${kind}|${route}|${sig}` : null;
+}
+
+function dedupeQuirkEntries(entries: KnowledgeEntry[]): KnowledgeEntry[] {
+  const out: KnowledgeEntry[] = [];
+  const sigIndex = new Map<string, number>();
+  for (const entry of entries) {
+    const sig = quirkDedupeSignature(entry);
+    if (!sig) {
+      out.push(entry);
+      continue;
+    }
+    const existingIdx = sigIndex.get(sig);
+    if (existingIdx === undefined) {
+      sigIndex.set(sig, out.length);
+      out.push(entry);
+    } else {
+      const prev = out[existingIdx];
+      if (!prev || String(entry.updated_at ?? '') >= String(prev.updated_at ?? '')) {
+        out[existingIdx] = entry;
+      }
+    }
+  }
+  return out;
+}
+
+function capSelectorQuirks(entries: KnowledgeEntry[], maxQuirks: number): KnowledgeEntry[] {
+  const quirkIndices = entries
+    .map((entry, idx) => ({ idx, kind: String(entry.kind ?? ''), updatedAt: String(entry.updated_at ?? '') }))
+    .filter((item) => item.kind === 'selector_quirk');
+  if (quirkIndices.length <= maxQuirks) return entries;
+  quirkIndices.sort((a, b) => a.updatedAt.localeCompare(b.updatedAt) || a.idx - b.idx);
+  const dropped = new Set(quirkIndices.slice(0, quirkIndices.length - maxQuirks).map((item) => item.idx));
+  return entries.filter((_, idx) => !dropped.has(idx));
+}
+
+function evictOverflowEntries(entries: KnowledgeEntry[], maxCount: number): KnowledgeEntry[] {
+  const deduped = capSelectorQuirks(dedupeQuirkEntries(entries), MAX_QUIRKS_PER_FILE);
+  if (deduped.length <= maxCount) return deduped;
+  const ranked = deduped.map((entry, idx) => ({
+    idx,
+    priority: KIND_PRIORITY[String(entry.kind ?? '')] ?? 30,
+    updatedAt: String(entry.updated_at ?? ''),
+  }));
+  ranked.sort((a, b) => (
+    a.priority - b.priority
+    || a.updatedAt.localeCompare(b.updatedAt)
+    || a.idx - b.idx
+  ));
+  const dropCount = deduped.length - maxCount;
+  const dropped = new Set(ranked.slice(0, dropCount).map((item) => item.idx));
+  return deduped.filter((_, idx) => !dropped.has(idx));
+}
+
+function renderStructuredFileContent(header: string, freeformSections: string[], entries: KnowledgeEntry[]): string {
+  const bodyLines = [header, ''];
+  for (const section of freeformSections) {
+    bodyLines.push(section, '');
+  }
+  for (const entry of entries) {
+    bodyLines.push(...renderEntryLines(entry));
+  }
+  return `${bodyLines.join('\n').trimEnd()}\n`;
+}
+
+function enforceByteBudget(
+  header: string,
+  freeformSections: string[],
+  entries: KnowledgeEntry[],
+  maxBytes: number,
+): { entries: KnowledgeEntry[]; content: string } {
+  let current = entries;
+  let content = renderStructuredFileContent(header, freeformSections, current);
+  while (Buffer.byteLength(content, 'utf8') > maxBytes && current.length > 1) {
+    let dropIdx = -1;
+    let lowestPriority = 86;
+    let oldestTime = '';
+    for (let idx = 0; idx < current.length; idx += 1) {
+      const entry = current[idx];
+      if (!entry) continue;
+      const priority = KIND_PRIORITY[String(entry.kind ?? '')] ?? 30;
+      if (priority >= 86) continue;
+      const updatedAt = String(entry.updated_at ?? '');
+      if (dropIdx === -1 || priority < lowestPriority || (priority === lowestPriority && updatedAt < oldestTime)) {
+        dropIdx = idx;
+        lowestPriority = priority;
+        oldestTime = updatedAt;
+      }
+    }
+    if (dropIdx === -1) break;
+    current = current.filter((_, idx) => idx !== dropIdx);
+    content = renderStructuredFileContent(header, freeformSections, current);
+  }
+  return { entries: current, content };
 }
 
 function readStructuredEntriesForFile(projectId: string, relFile: string): KnowledgeEntry[] {
@@ -303,6 +501,16 @@ function renderEntryLines(entry: KnowledgeEntry): string[] {
     ].filter(Boolean);
     if (parts.length) lines.push(`- 响应特征：${parts.join('，')}`);
   }
+  if (entry.req_id || entry.deviation_type) {
+    const parts = [
+      entry.req_id ? `需求ID ${String(entry.req_id)}` : '',
+      entry.deviation_type ? `偏差类型 ${String(entry.deviation_type)}` : '',
+      entry.requirement_expected ? `需求预期 ${String(entry.requirement_expected)}` : '',
+      entry.observed_actual ? `实际观测 ${String(entry.observed_actual)}` : '',
+      entry.evidence_ref ? `观测证据 ${String(entry.evidence_ref)}` : '',
+    ].filter(Boolean);
+    if (parts.length) lines.push(`- 需求偏差：${parts.join('，')}`);
+  }
   if (Array.isArray(entry.case_ids) && entry.case_ids.length > 0) {
     lines.push(`- 关联用例：${entry.case_ids.join(', ')}`);
   }
@@ -316,18 +524,7 @@ function renderEntryLines(entry: KnowledgeEntry): string[] {
 }
 
 function atomicWriteUtf8(fullPath: string, content: string): void {
-  mkdirSync(dirname(fullPath), { recursive: true });
-  const tmp = join(dirname(fullPath), `.kb-sync-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}.tmp`);
-  try {
-    writeFileSync(tmp, content, 'utf8');
-    renameSync(tmp, fullPath);
-  } finally {
-    try {
-      if (existsSync(tmp)) unlinkSync(tmp);
-    } catch {
-      // Best-effort temp cleanup.
-    }
-  }
+  atomicWrite(fullPath, content);
 }
 
 function mergeStructuredEntry(prev: KnowledgeEntry | undefined, item: Rec, key: string, nowIso: string): KnowledgeEntry {
@@ -348,7 +545,7 @@ function mergeStructuredEntry(prev: KnowledgeEntry | undefined, item: Rec, key: 
     ...(item.route || prev?.route ? { route: scrubKnowledgeText(item.route || prev?.route, 180) } : {}),
     ...(mergedCases.length ? { case_ids: mergedCases.slice(0, 25) } : {}),
     ...(mergedSetup.length ? { setup_cases: mergedSetup.slice(0, 12) } : {}),
-    content: scrubKnowledgeText(item.content ?? prev?.content ?? '', 600),
+    content: scrubKnowledgeText(item.content ?? item.detail ?? item.summary ?? prev?.content ?? '', 600),
     updated_at: item.updated_at || nowIso,
   };
 
@@ -386,16 +583,21 @@ function mergeStructuredEntry(prev: KnowledgeEntry | undefined, item: Rec, key: 
   return merged;
 }
 
-export function upsertKnowledgeEntries(projectId: string, relFileRaw: string, incomingList: unknown[]): Rec | null {
+export function upsertKnowledgeEntries(
+  projectId: string,
+  relFileRaw: string,
+  incomingList: unknown[],
+  options: { root?: string } = {},
+): Rec | null {
   if (!projectId || !Array.isArray(incomingList) || incomingList.length === 0) return null;
   const relFile = normalizeTargetFile(relFileRaw);
-  return withProjectLock(projectId, () => {
+  const run = (): Rec | null => withProjectLock(projectId, () => {
     const fullPath = knowledgeMod.filePath(projectId, relFile);
     let existingText = '';
     if (existsSync(fullPath)) {
       existingText = stripBom(readFileSync(fullPath, 'utf8'));
     }
-    const map = parseStructuredMarkdown(existingText);
+    const { entries: map, freeformSections } = splitStructuredMarkdown(existingText, relFile);
     const nowIso = new Date().toISOString();
     for (const rawItem of incomingList) {
       const item = asRec(rawItem);
@@ -404,13 +606,9 @@ export function upsertKnowledgeEntries(projectId: string, relFileRaw: string, in
       if (!key) continue;
       map.set(key, mergeStructuredEntry(map.get(key), item, key, nowIso));
     }
-    const allEntries = [...map.values()].slice(-MAX_ENTRIES_PER_FILE);
+    const bounded = evictOverflowEntries([...map.values()], MAX_ENTRIES_PER_FILE);
     const header = defaultHeaderFor(relFile);
-    const bodyLines = [header, ''];
-    for (const entry of allEntries) {
-      bodyLines.push(...renderEntryLines(entry));
-    }
-    const finalContent = `${bodyLines.join('\n').trimEnd()}\n`;
+    const { entries: allEntries, content: finalContent } = enforceByteBudget(header, freeformSections, bounded, MAX_BYTES_PER_FILE);
     atomicWriteUtf8(fullPath, finalContent);
     (knowledgeMod as { invalidateProjectIndex?: (id: string) => void }).invalidateProjectIndex?.(projectId);
     const bytes = Buffer.byteLength(finalContent, 'utf8');
@@ -423,6 +621,7 @@ export function upsertKnowledgeEntries(projectId: string, relFileRaw: string, in
       content_revision: contentRevision,
     };
   }) as Rec | null;
+  return options.root ? withWorkspace(options.root, run) : run();
 }
 
 export function upsertAiKnowledgeNote(projectId: string, payload: Rec = {}): Rec {
@@ -460,14 +659,17 @@ export function distillModalDismissal(projectId: string, payload: unknown = {}):
     const route = normalizeRoute(rawRoute);
     const rawOverlay = rec.overlaySelector ?? rec.overlay_selector ?? '';
     const overlaySelector = scrubKnowledgeText(normalizeSelectorValue(rawOverlay), 180);
-    const modalTitle = scrubKnowledgeText(rec.title ?? rec.modal_title ?? '', 140);
+    const modalTitle = scrubKnowledgeText(rec.title ?? rec.modal_title ?? '', 100);
     const dismissText = scrubKnowledgeText(rec.dismissText ?? rec.dismiss_text ?? '', 80);
     const dismissSelector = scrubKnowledgeText(rec.dismissSelector ?? rec.dismiss_selector ?? '', 180);
     const phase = scrubKnowledgeText(rec.phase || 'page', 40) || 'page';
+    if (TRANSIENT_SCRIPT_ERROR_RE.test(modalTitle) && !overlaySelector && !dismissText && !dismissSelector) {
+      return { updated: false, key: '' };
+    }
     if (!overlaySelector && !dismissText && !dismissSelector && !modalTitle) {
       return { updated: false, key: '' };
     }
-    const idPart = normalizeOverlayStem(overlaySelector) || dismissText || dismissSelector || modalTitle;
+    const idPart = normalizeQuirkSignature(overlaySelector || dismissText || dismissSelector || modalTitle) || 'modal';
     const key = scrubKnowledgeText(`modal:${route || origin || 'global'}:${idPart}`, 120);
     const summaryParts = [
       `阶段=${phase}`,
@@ -647,13 +849,16 @@ export function distillFailureQuirk(projectId: string, payload: unknown = {}): {
     const errorCode = scrubKnowledgeText(rec.errorCode ?? rec.error_code ?? '', 60);
     const failedTarget = scrubKnowledgeText(rec.failedTarget ?? rec.failed_target ?? '', 180);
     const workingTarget = scrubKnowledgeText(rec.workingTarget ?? rec.working_target ?? '', 180);
-    const note = scrubKnowledgeText(rec.note || '', 320);
+    const note = scrubKnowledgeText(rec.note || '', 200);
     const overlaySelector = scrubKnowledgeText(rec.overlaySelector ?? rec.overlay_selector ?? '', 180);
     const dismissText = scrubKnowledgeText(rec.dismissText ?? rec.dismiss_text ?? '', 80);
+    if (TRANSIENT_SCRIPT_ERROR_RE.test(note) && errorCode !== 'target_occluded') {
+      return { updated: false, key: '' };
+    }
     if (!errorCode && !failedTarget && !workingTarget && !note && !overlaySelector && !dismissText) {
       return { updated: false, key: '' };
     }
-    const idTail = failedTarget || overlaySelector || dismissText || note.slice(0, 40) || 'general';
+    const idTail = normalizeQuirkSignature(failedTarget || overlaySelector || dismissText || note) || 'general';
     const key = scrubKnowledgeText(`quirk:${route || 'app'}:${errorCode || 'error'}:${idTail}`, 120);
     const summaryParts = [
       errorCode ? `错误 ${errorCode}` : '',
@@ -677,14 +882,14 @@ export function distillFailureQuirk(projectId: string, payload: unknown = {}): {
       overlay_selector: overlaySelector,
       dismiss_text: dismissText,
       note,
-      content: summaryParts.join('；'),
+      content: scrubKnowledgeText(summaryParts.join('；'), 280),
     }]);
-    if (overlaySelector || dismissText) {
+    if (overlaySelector && !TRANSIENT_SCRIPT_ERROR_RE.test(note)) {
       distillModalDismissal(projectId, {
         route,
         overlaySelector,
         dismissText,
-        title: note || '',
+        title: scrubKnowledgeText(overlaySelector || dismissText || route, 60),
         phase: 'page',
       });
     }
@@ -841,6 +1046,14 @@ function formatDigestBullet(entry: KnowledgeEntry): string {
     const status = entry.http_status ? `HTTP ${String(entry.http_status)} ` : '';
     const ctype = entry.content_type ? `${String(entry.content_type)} ` : '';
     return `- [缺陷/${String(entry.route || 'app')}] ${status}${ctype}${String(entry.symptom || entry.content || '')}`;
+  }
+  if (kind === 'requirement_deviation') {
+    const reqTag = entry.req_id ? `${String(entry.req_id)} ` : '';
+    const devType = entry.deviation_type ? `${String(entry.deviation_type)} ` : '';
+    return `- [需求偏差/${String(entry.route || 'app')}] ${reqTag}${devType}${String(entry.observed_actual || entry.content || '')}`;
+  }
+  if (kind === 'business_rule') {
+    return `- [业务规则/${String(entry.route || 'app')}] ${String(entry.title || entry.key)}：${String(entry.content ?? '')}`;
   }
   if (kind === 'selector_quirk') {
     const code = entry.error_code ? `${String(entry.error_code)} ` : '';
@@ -1159,6 +1372,12 @@ function formatCompactionPiece(entry: KnowledgeEntry): string {
   if (entry.kind === 'product_bug') {
     return `[缺陷]${String(entry.route || 'app')}:${entry.http_status ? `${String(entry.http_status)} ` : ''}${String(entry.symptom || entry.content || '')}`;
   }
+  if (entry.kind === 'requirement_deviation') {
+    return `[需求偏差]${String(entry.req_id || entry.route || 'app')}:${String(entry.deviation_type || '')} ${String(entry.observed_actual || entry.content || '')}`.trim();
+  }
+  if (entry.kind === 'business_rule') {
+    return `[业务规则]${String(entry.route || 'app')}:${String(entry.content || entry.title || '')}`;
+  }
   if (entry.kind === 'login_flow') {
     return `[登录]${String(entry.final_login_url || entry.route || '')}${entry.post_login_modal ? `(${String(entry.post_login_modal)})` : ''}`;
   }
@@ -1327,6 +1546,7 @@ function distillCaseFailures(projectId: string, route: string, diagList: Rec[]):
       diag.errorCode || diag.error_code || diag.category || diag.failure_category || diag.code || '',
     ).trim();
     const reason = String(diag.note || diag.reason || diag.message || diag.actual || '').trim();
+    if (TRANSIENT_SCRIPT_ERROR_RE.test(reason)) continue;
     const inferredCode = rawCode || (
       /target_occluded|遮挡|shade|layer/i.test(reason)
         ? 'target_occluded'
@@ -1508,6 +1728,172 @@ export function syncBlockerKnowledge(projectId: string, blocker: unknown): void 
     }]);
   } catch {
     // Ignore passive sync errors.
+  }
+}
+
+export function syncReportDeviationsKnowledge(
+  projectId: string,
+  snapshot: unknown,
+  options: { root?: string } = {},
+): { deviations: number; bugs: number } {
+  const snap = asRec(snapshot);
+  if (!projectId || !snap) return { deviations: 0, bugs: 0 };
+  const targetRoot = options.root ?? workspace();
+  try {
+    const rawCases = Array.isArray(snap.cases) ? snap.cases : [];
+    const deviationEntries: Rec[] = [];
+    const bugEntries: Rec[] = [];
+    for (const rawItem of rawCases) {
+      const item = asRec(rawItem);
+      if (!item) continue;
+      const def = asRec(item.definition);
+      const ext = asRec(def?.extensions);
+      const caseId = String(def?.id || item.case_id || '').trim();
+      const moduleName = String(item.resolved_module || def?.module || '').trim();
+      const auto = asRec(ext?.automation);
+      const route = auto?.start_url ? normalizeRoute(auto.start_url) : '';
+      const dev = asRec(ext?.requirement_deviation) ?? asRec(item.requirement_deviation);
+      if (dev && dev.flagged === true) {
+        const reqId = String(dev.req_id ?? '').trim() || caseId || 'unknown';
+        const devType = String(dev.type ?? 'requirement_mismatch').trim();
+        const reqExpected = String(dev.requirement_expected ?? '').trim();
+        const observedActual = String(dev.observed_actual ?? '').trim();
+        const evidenceRef = String(dev.evidence_ref ?? item.run_id ?? '').trim();
+        const source = dev.source === 'source_reconcile' ? 'source_reconcile' : 'runtime_observation';
+        deviationEntries.push({
+          key: `deviation:${reqId}:${caseId || 'case'}`,
+          title: `[需求偏差] ${reqId} ${String(def?.title || caseId || devType)}`,
+          kind: 'requirement_deviation',
+          module: moduleName,
+          route,
+          case_ids: caseId ? [caseId] : [],
+          req_id: reqId,
+          deviation_type: devType,
+          requirement_expected: reqExpected,
+          observed_actual: observedActual,
+          evidence_ref: evidenceRef,
+          source,
+          ...(dev.recorded_at ? { recorded_at: String(dev.recorded_at) } : {}),
+          content: `预期：${reqExpected || '未提供'}；实际：${observedActual || '未提供'}`,
+        });
+        continue;
+      }
+      const recording = asRec(item.recording_result) ?? asRec(ext?.recording_result);
+      const recordingReason = String(recording?.reason ?? '').trim();
+      const recordingCat = String(recording?.category ?? '').trim();
+      const res = asRec(item.result);
+      const detail = asRec(res?.detail);
+      const resCat = String(res?.category ?? '').trim();
+      const resReason = String(res?.reason ?? detail?.business_reason ?? '').trim();
+      const isNonProductFailure = (cat: string, text: string): boolean => (
+        SCRIPT_LOCATOR_CATEGORIES.has(cat)
+        || EXECUTION_CATEGORIES.has(cat)
+        || SCRIPT_LOCATOR_REASON_RE.test(text)
+      );
+      if (recording?.status === 'Fail' && recordingReason && !isNonProductFailure(recordingCat, recordingReason)) {
+        bugEntries.push({
+          key: `bug:${route || moduleName || 'app'}:${String(def?.title || caseId || recordingReason).slice(0, 48)}`,
+          title: `[已知缺陷] ${String(def?.title || caseId || 'product_bug')}`,
+          kind: 'product_bug',
+          module: moduleName,
+          route,
+          case_ids: caseId ? [caseId] : [],
+          symptom: recordingReason,
+          content: recordingReason,
+        });
+      } else if (
+        (res?.status === 'Fail' || detail?.business_status === 'Fail')
+        && resReason
+        && !isNonProductFailure(resCat, resReason)
+      ) {
+        bugEntries.push({
+          key: `bug:${route || moduleName || 'app'}:${String(def?.title || caseId || resReason).slice(0, 48)}`,
+          title: `[已知缺陷] ${String(def?.title || caseId || 'product_bug')}`,
+          kind: 'product_bug',
+          module: moduleName,
+          route,
+          case_ids: caseId ? [caseId] : [],
+          symptom: resReason,
+          content: resReason,
+        });
+      }
+    }
+    const sources = asRec(snap.sources);
+    const reconcile = asRec(sources?.reconcile) ?? asRec(snap.reconcile);
+    const conflicts = Array.isArray(reconcile?.conflicts) ? reconcile.conflicts : [];
+    for (const rawConflict of conflicts.slice(0, 50)) {
+      const c = asRec(rawConflict);
+      if (!c) continue;
+      const fieldId = String(c.field ?? c.id ?? '').trim();
+      const property = String(c.property ?? '').trim();
+      const valuesRec = asRec(c.values);
+      const reqValue = valuesRec && valuesRec.requirement !== undefined && valuesRec.requirement !== null
+        ? String(valuesRec.requirement)
+        : '';
+      const observedParts = valuesRec
+        ? Object.entries(valuesRec)
+          .filter(([src, val]) => src !== 'requirement' && val !== undefined && val !== null)
+          .map(([src, val]) => `${src}=${String(val)}`)
+        : [];
+      const sourcesList = Array.isArray(c.sources)
+        ? c.sources.map((s) => String(s ?? '').trim()).filter(Boolean)
+        : [];
+      const message = String(c.message ?? '').trim();
+      const reqExpected = reqValue
+        ? `${property ? `${property}: ` : ''}${reqValue}`
+        : message;
+      const observedActual = observedParts.length > 0
+        ? observedParts.join('; ')
+        : message;
+      const summary = [
+        message,
+        observedParts.length > 0 ? observedParts.join('; ') : '',
+        sourcesList.length > 0 ? `来源: ${sourcesList.join(', ')}` : '',
+      ].filter(Boolean).join('；').slice(0, 400);
+      if (!fieldId && !summary) continue;
+      deviationEntries.push({
+        key: `deviation:reconcile:${String(c.id ?? fieldId) || summary.slice(0, 40)}`,
+        title: `[来源冲突] ${fieldId || '约束冲突'}${property ? ` (${property})` : ''}`,
+        kind: 'requirement_deviation',
+        deviation_type: 'constraint_conflict',
+        req_id: fieldId,
+        requirement_expected: reqExpected,
+        observed_actual: observedActual,
+        evidence_ref: String(c.id ?? '').trim(),
+        source: 'source_reconcile',
+        content: summary,
+      });
+    }
+    const gaps = asRec(reconcile?.gaps);
+    const unimplemented = Array.isArray(gaps?.unimplemented_requirements) ? gaps.unimplemented_requirements : [];
+    for (const rawUnimpl of unimplemented.slice(0, 50)) {
+      const u = asRec(rawUnimpl);
+      if (!u) continue;
+      const reqId = String(u.id ?? u.req_id ?? '').trim();
+      const title = String(u.title ?? '').trim();
+      const reason = String(u.reason ?? '未在 DOM 或运行证据中观察到对应实现').trim();
+      if (!reqId && !title) continue;
+      deviationEntries.push({
+        key: `deviation:unimpl:${reqId || title.slice(0, 40)}`,
+        title: `[未实现需求] ${reqId || title}`,
+        kind: 'requirement_deviation',
+        deviation_type: 'unimplemented_requirement',
+        req_id: reqId,
+        requirement_expected: title || reqId,
+        observed_actual: reason,
+        source: 'source_reconcile',
+        content: reason,
+      });
+    }
+    if (deviationEntries.length > 0) {
+      upsertKnowledgeEntries(projectId, 'business-rules.md', deviationEntries, { root: targetRoot });
+    }
+    if (bugEntries.length > 0) {
+      upsertKnowledgeEntries(projectId, 'quirks.md', bugEntries, { root: targetRoot });
+    }
+    return { deviations: deviationEntries.length, bugs: bugEntries.length };
+  } catch {
+    return { deviations: 0, bugs: 0 };
   }
 }
 

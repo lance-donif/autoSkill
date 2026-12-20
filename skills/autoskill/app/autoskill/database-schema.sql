@@ -110,6 +110,7 @@ CREATE TABLE IF NOT EXISTS inventory_controls (
   input_type TEXT NOT NULL DEFAULT '', control_kind TEXT NOT NULL DEFAULT '',
   selector TEXT NOT NULL DEFAULT '', click_target TEXT NOT NULL DEFAULT '',
   locator_json TEXT NOT NULL DEFAULT '{}', constraints_json TEXT NOT NULL DEFAULT '{}',
+  frame_path TEXT, frame_selector TEXT, shadow_path TEXT,
   in_dialog INTEGER NOT NULL DEFAULT 0, in_global_nav INTEGER NOT NULL DEFAULT 0,
   source TEXT NOT NULL DEFAULT 'dom', last_seen_at TEXT NOT NULL,
   PRIMARY KEY (project_id, control_id));

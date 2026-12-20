@@ -73,6 +73,7 @@ export interface CaseCoverageLinks {
   method: string;
   out_of_scope: boolean;
   out_of_scope_reason?: string;
+  out_of_scope_evidence?: Record<string, unknown>;
 }
 
 export interface CollectedCaseRecord extends StructuredEvidence, CaseCoverageLinks {
@@ -366,6 +367,37 @@ function checkVersionMismatch(caseVer: number | null, candidateVer: number | nul
   return caseVer !== null && candidateVer !== null && caseVer > candidateVer;
 }
 
+function hasExplicitExpectedCaseHash(
+  caseItem: unknown,
+  execResult: unknown,
+  detail: JsonRecord | null,
+  replayResult: unknown,
+): boolean {
+  const execRec = isRecord(execResult) ? execResult : null;
+  const caseRec = isRecord(caseItem) ? caseItem : null;
+  const caseExt = isRecord(caseRec?.extensions) ? caseRec.extensions : null;
+  const designBinding = isRecord(caseExt?.design_binding) ? caseExt.design_binding : null;
+  const replayRec = isRecord(replayResult) ? replayResult : null;
+  const candidates: unknown[] = [
+    execRec?.expected_case_content_hash,
+    execRec?.bound_case_content_hash,
+    execRec?.candidate_hash,
+    detail?.expected_case_content_hash,
+    detail?.bound_case_content_hash,
+    detail?.candidate_hash,
+    replayRec?.expected_case_content_hash,
+    replayRec?.bound_case_content_hash,
+    replayRec?.candidate_hash,
+    caseRec?.expected_case_content_hash,
+    caseRec?.bound_case_content_hash,
+    caseRec?.candidate_hash,
+    designBinding?.candidate_hash,
+    caseRec?.case_content_hash,
+    caseRec?.content_hash,
+  ];
+  return candidates.some((candidate) => Boolean(cleanText(candidate)));
+}
+
 export function isStaleCaseEvidence(
   caseItem: unknown,
   execResult: unknown = null,
@@ -394,8 +426,16 @@ export function isStaleCaseEvidence(
   const evHash = cleanText(
     execRec?.case_content_hash ?? detail?.case_content_hash ?? (replayRec ? replayRec.case_content_hash : ''),
   );
-  if (!evHash) return false;
   const expectedHash = resolveExpectedCaseHash(caseItem, execResult, detail, replayResult);
+  if (!evHash) {
+    if (hasExplicitExpectedCaseHash(caseItem, execResult, detail, replayResult)) return true;
+    const explicitlyEmpty = Boolean(
+      (execRec && Object.hasOwn(execRec, 'case_content_hash'))
+      || (detail && Object.hasOwn(detail, 'case_content_hash'))
+      || (replayRec && Object.hasOwn(replayRec, 'case_content_hash')),
+    );
+    return Boolean(explicitlyEmpty && expectedHash);
+  }
   return Boolean(expectedHash && evHash !== expectedHash);
 }
 
@@ -1092,6 +1132,9 @@ function extractCaseCoverageLinks(item: JsonRecord): CaseCoverageLinks {
     (token) => token.startsWith('EQ:') || token.includes(':EQ:'),
   );
   const outOfScopeReason = cleanText(item.out_of_scope_reason ?? ext.out_of_scope_reason);
+  const outOfScopeEvidence = isRecord(item.out_of_scope_evidence)
+    ? item.out_of_scope_evidence
+    : (isRecord(ext.out_of_scope_evidence) ? ext.out_of_scope_evidence : undefined);
   return {
     feature_id: cleanText(item.feature_id ?? ext.feature_id ?? binding.feature_id ?? planned.feature_id),
     scenario_ids: scenarioIds,
@@ -1101,6 +1144,7 @@ function extractCaseCoverageLinks(item: JsonRecord): CaseCoverageLinks {
     method: cleanText(item.method ?? item.design_method ?? ext.method),
     out_of_scope: Boolean(item.out_of_scope || ext.out_of_scope),
     ...(outOfScopeReason ? { out_of_scope_reason: outOfScopeReason } : {}),
+    ...(outOfScopeEvidence ? { out_of_scope_evidence: outOfScopeEvidence } : {}),
   };
 }
 
@@ -1232,4 +1276,77 @@ export function collectEvidence({
     buckets,
     pass_rate: computePassRate(buckets.passed.length, buckets.failed.length),
   };
+}
+
+function addSlotKeysFromSource(target: Set<string>, src: JsonRecord | null): void {
+  if (!src) return;
+  for (const field of ['ep_bva_keys', 'ep_bva_slots', 'covered_slots']) {
+    for (const raw of toStringList(src[field])) {
+      if (raw.includes(':')) target.add(raw);
+    }
+  }
+  const controlId = cleanText(src.control_id);
+  const slotKind = cleanText(src.slot_kind ?? src.ep_bva_slot);
+  if (controlId && slotKind) {
+    const base = `${controlId}:${slotKind}`;
+    target.add(base);
+    const sample = src.slot_sample ?? src.sample;
+    if (sample !== undefined && sample !== null && String(sample) !== '') {
+      target.add(`${base}:${String(sample)}`);
+    }
+  }
+  const bindings = Array.isArray(src.ep_bva_bindings)
+    ? src.ep_bva_bindings
+    : (Array.isArray(src.covered_ep_bva) ? src.covered_ep_bva : []);
+  for (const rawBinding of bindings) {
+    if (!isRecord(rawBinding)) continue;
+    const cid = cleanText(rawBinding.control_id);
+    const sk = cleanText(rawBinding.slot_kind);
+    if (!cid || !sk) continue;
+    const base = `${cid}:${sk}`;
+    target.add(base);
+    const sample = rawBinding.sample;
+    if (sample !== undefined && sample !== null && String(sample) !== '') {
+      target.add(`${base}:${String(sample)}`);
+    }
+  }
+}
+
+export function deriveEpBvaCoveredKeys(
+  cases: unknown,
+  executions: unknown = null,
+): Set<string> {
+  const covered = new Set<string>();
+  const list = Array.isArray(cases) ? cases : [];
+  if (list.length === 0) return covered;
+  const execMap = indexByCaseId(executions);
+
+  for (const item of list) {
+    if (!isRecord(item)) continue;
+    const ext = isRecord(item.extensions) ? item.extensions : null;
+    if (item.out_of_scope === true || ext?.out_of_scope === true) continue;
+
+    const caseId = cleanText(item.id ?? item.case_id);
+    const execResult = caseId ? (execMap.get(caseId) ?? null) : null;
+    if (!execResult) continue;
+    const execRec = isRecord(execResult) ? execResult : null;
+    const replayResult = execRec?.replay ?? null;
+    const detail = parseDetail(execResult);
+
+    const evaluated = buildStructuredEvidence(item, execResult, replayResult, caseId || 'TC');
+    if (evaluated.execution_status !== 'pass' || !evaluated.assertion_verified || evaluated.stale_evidence) {
+      continue;
+    }
+
+    const expectedHash = resolveExpectedCaseHash(item, execResult, detail, replayResult);
+    const evHash = cleanText(execRec?.case_content_hash ?? detail?.case_content_hash);
+    if (expectedHash && evHash !== expectedHash) continue;
+
+    const binding = isRecord(ext?.design_binding) ? ext.design_binding : null;
+    const planned = isRecord(item.planned_links) ? item.planned_links : null;
+    for (const src of [item, ext, binding, planned, execRec, detail]) {
+      addSlotKeysFromSource(covered, src);
+    }
+  }
+  return covered;
 }

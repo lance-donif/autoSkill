@@ -54,16 +54,29 @@ function deepTargetScript(spec: TargetSpec, { xpathOnly = true }: { xpathOnly?: 
     };
     const frameLocators = (dom, frame) => {
       const out = [];
-      const src = frame.getAttribute('src') || '';
-      let pathPart = '';
-      if (src) {
-        try { pathPart = new URL(src, frame.ownerDocument?.URL || location.href).pathname; } catch { pathPart = src.split(/[?#]/)[0]; }
+      const seen = new Set();
+      const push = (loc) => {
+        if (!loc || !loc.by) return;
+        const sig = JSON.stringify(loc);
+        if (seen.has(sig)) return;
+        seen.add(sig);
+        out.push(loc);
+      };
+      const rawSrc = String(frame.getAttribute('src') || '').trim();
+      const rawPath = rawSrc ? rawSrc.split(/[?#]/)[0] : '';
+      let absPath = '';
+      if (rawSrc) {
+        try { absPath = new URL(rawSrc, frame.ownerDocument?.URL || location.href).pathname; } catch { absPath = rawPath; }
       }
-      if (pathPart && pathPart !== '/' && pathPart.length > 2) {
-        out.push({ by: 'css', value: 'iframe[src*=' + JSON.stringify(pathPart) + ']' });
+      // Match the literal DOM src attribute first so relative src="formPage.html" never falls back after waiting on an absolute pathname selector.
+      if (rawPath && rawPath !== '/' && rawPath.length > 2) {
+        push({ by: 'css', value: 'iframe[src*=' + JSON.stringify(rawPath) + ']' });
+      }
+      if (absPath && absPath !== '/' && absPath.length > 2 && absPath !== rawPath) {
+        push({ by: 'css', value: 'iframe[src*=' + JSON.stringify(absPath) + ']' });
       }
       const xpaths = typeof dom.xpathLocators === 'function' ? dom.xpathLocators(frame) : [];
-      for (const xp of xpaths) out.push(xp);
+      for (const xp of xpaths) push(xp);
       return out.length ? out : [{ by: 'css', value: 'iframe' }];
     };
     const resolve = (doc, specObj, depth) => {

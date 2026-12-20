@@ -13,45 +13,46 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
+const moduleUrl = (relPath: string): string => pathToFileURL(join(REPO_ROOT, relPath)).href;
 
 const TARGET_SEMANTICS = await import(
-  join(REPO_ROOT, 'skills/autoskill/app/autoskill/core/target-semantics.mts')
+  moduleUrl('skills/autoskill/app/autoskill/core/target-semantics.mts')
 );
 const TRANSPORT = await import(
-  join(REPO_ROOT, 'skills/autoskill/app/autoskill/recorder/transport.mts')
+  moduleUrl('skills/autoskill/app/autoskill/recorder/transport.mts')
 );
 const CAPTURE = await import(
-  join(REPO_ROOT, 'skills/autoskill/app/autoskill/recorder/capture.mts')
+  moduleUrl('skills/autoskill/app/autoskill/recorder/capture.mts')
 );
 const NETWORK_EVIDENCE = await import(
-  join(REPO_ROOT, 'skills/autoskill/app/autoskill/recorder/network-evidence.mts')
+  moduleUrl('skills/autoskill/app/autoskill/recorder/network-evidence.mts')
 );
 const UI = await import(
-  join(REPO_ROOT, 'skills/autoskill/app/autoskill/replay/ui.mts')
+  moduleUrl('skills/autoskill/app/autoskill/replay/ui.mts')
 );
 const COVERAGE = await import(
-  join(REPO_ROOT, 'skills/autoskill/app/autoskill/coverage.mts')
+  moduleUrl('skills/autoskill/app/autoskill/coverage.mts')
 );
 const OBLIGATIONS = await import(
-  join(REPO_ROOT, 'skills/autoskill/app/autoskill/coverage/obligations.mts')
+  moduleUrl('skills/autoskill/app/autoskill/coverage/obligations.mts')
 );
 const COMPLETION_GATE = await import(
-  join(REPO_ROOT, 'skills/autoskill/app/autoskill/testing/completion-gate.mts')
+  moduleUrl('skills/autoskill/app/autoskill/testing/completion-gate.mts')
 );
 const CONTEXT_BUDGET = await import(
-  join(REPO_ROOT, 'plugin/context-budget.mts')
+  moduleUrl('plugin/context-budget.mts')
 );
 const HOST_ADAPTER = await import(
-  join(REPO_ROOT, 'plugin/host-adapter.mts')
+  moduleUrl('plugin/host-adapter.mts')
 );
 const HOST_OPS = await import(
-  join(REPO_ROOT, 'plugin/host-operations.mts')
+  moduleUrl('plugin/host-operations.mts')
 );
 const HOST_TOOLS = await import(
-  join(REPO_ROOT, 'plugin/host-tools.mts')
+  moduleUrl('plugin/host-tools.mts')
 );
 
 function withTempDir<T>(fn: (dir: string) => T | Promise<T>): Promise<T> {
@@ -507,7 +508,7 @@ test('replay/ui.evaluate: not_contains fails safely when driver read is truncate
 
 test('runner.mts: safeSerializeBody, closeDriverBounded, and execute() iteration bound contracts', async () => {
   const { safeSerializeBody, closeDriverBounded } = await import(
-    join(REPO_ROOT, 'skills/autoskill/app/autoskill/runner-lifecycle.mts')
+    moduleUrl('skills/autoskill/app/autoskill/runner-lifecycle.mts')
   );
   const runnerExecSrc = readFileSync(join(REPO_ROOT, 'skills/autoskill/app/autoskill/runner-execute.mts'), 'utf8');
 

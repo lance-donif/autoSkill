@@ -235,6 +235,14 @@ const DEFAULT_JOB_SELECTOR = '[data-job-id]';
 const JOB_SUCCESS_STATES = new Set(['succeeded', 'completed', 'done', 'success']);
 const JOB_FAILURE_STATES = new Set(['failed', 'error', 'cancelled', 'canceled', 'aborted']);
 const OK_BIZ_CODES = new Set(['0', '0000', '200', 'ok', 'success', '']);
+const NON_MUTATING_ACTIONS = new Set([
+  'frame_enter',
+  'frame_exit',
+  'wait_visible',
+  'wait_hidden',
+  'ai_begin',
+  'wait_ai_idle',
+]);
 
 function isRecord(value: unknown): value is UnknownRecord {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -525,20 +533,23 @@ export async function captureBeforeAction(driver: ContractDriver, step: UnknownR
     expectPre = await validatePreActionExpect(driver, expectSpec, context);
   }
 
+  const isNonMutating = typeof step.action === 'string' && NON_MUTATING_ACTIONS.has(step.action);
   const snapshots = new Map<string, TargetState | TransitionEntry>();
-  for (const ds of tracker?.downstreamSpecs ?? []) {
-    const dsCtx = Array.isArray(ds.context) ? ir.expand(ds.context) as unknown[] : context;
-    const dsLocs = extractSpecLocators(ds, dsCtx);
-    if (dsLocs.length > 0) {
-      const key = locatorCacheKey(dsLocs, dsCtx);
-      if (!snapshots.has(key)) snapshots.set(key, await sampleTargetState(driver, dsLocs));
-    }
-    if (ds.assertion === 'transition' && isRecord(ds.before)) {
-      const bLocs = stateSubSpecLocators(ds, ds.before, dsCtx);
-      const explicitTarget = extractSpecLocators(ds, dsCtx).length > 0;
-      const bState = await sampleTargetState(driver, bLocs);
-      const bVerdict = evaluateStateCondition(bState, ds.before, explicitTarget);
-      snapshots.set(`transition:${JSON.stringify(ds)}`, { state: bState, verdict: bVerdict });
+  if (!isNonMutating) {
+    for (const ds of tracker?.downstreamSpecs ?? []) {
+      const dsCtx = Array.isArray(ds.context) ? ir.expand(ds.context) as unknown[] : context;
+      const dsLocs = extractSpecLocators(ds, dsCtx);
+      if (dsLocs.length > 0) {
+        const key = locatorCacheKey(dsLocs, dsCtx);
+        if (!snapshots.has(key)) snapshots.set(key, await sampleTargetState(driver, dsLocs));
+      }
+      if (ds.assertion === 'transition' && isRecord(ds.before)) {
+        const bLocs = stateSubSpecLocators(ds, ds.before, dsCtx);
+        const explicitTarget = extractSpecLocators(ds, dsCtx).length > 0;
+        const bState = await sampleTargetState(driver, bLocs);
+        const bVerdict = evaluateStateCondition(bState, ds.before, explicitTarget);
+        snapshots.set(`transition:${JSON.stringify(ds)}`, { state: bState, verdict: bVerdict });
+      }
     }
   }
 
@@ -551,7 +562,7 @@ export async function captureBeforeAction(driver: ContractDriver, step: UnknownR
     turnBaseline,
     snapshots,
   };
-  if (tracker) {
+  if (tracker && !isNonMutating) {
     tracker.lastMutation = { networkSeq, jobIds, turnBaseline, snapshots };
   }
   return snapshot;
@@ -1139,7 +1150,8 @@ export async function verifyPostActionAndBuildEvidence(driver: ContractDriver, s
     }
   }
 
-  if (tracker) tracker.mutationCount += 1;
+  const isNonMutating = typeof step.action === 'string' && NON_MUTATING_ACTIONS.has(step.action);
+  if (tracker && (!isNonMutating || Boolean(expectSpec))) tracker.mutationCount += 1;
 
   const targetLocs = (ir.locators(ir.expand(step)) as LocatorSpec[]).map((loc) => (context.length ? { ...loc, context } : loc));
   const targetAfter = await sampleTargetState(driver, targetLocs);

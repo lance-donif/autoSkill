@@ -8,12 +8,18 @@ import { buildStructuredEvidence, evaluateCoverageEngine } from './coverage/inde
 import { store as storeDataRef } from './data-refs.mts';
 import { one, rows as queryRows } from './database.mts';
 import * as executionInputs from './execution-inputs.mts';
-import { isRecord, sha256File } from './files.mts';
+import { isFile, isRecord, readJsonStrict, sha256File } from './files.mts';
+import {
+  buildComponentEpBvaTable,
+  buildPageEpBvaGapManifest,
+  type ControlCardInput,
+} from './inventory/ep-bva-card.mts';
 import * as inventoryMod from './inventory/index.mts';
 import { localPath, workspace } from './paths.mts';
 import { readRequirementRecords } from './project-files.mts';
 import * as projects from './projects.mts';
 import { isStalePublishedResult, latestPublishedResults } from './published-case-results.mts';
+import * as ir from './replay/ir.mts';
 import * as runtimeLog from './runtime-log.mts';
 import { caseOutcome } from './case-outcome.mts';
 import { observeStamp, stampsUnchanged } from './stamp-utils.mts';
@@ -200,6 +206,7 @@ export interface ReportSnapshot {
   cases: ReportCaseItem[];
   results: ResultRow[];
   sources?: SnapshotSources;
+  component_table?: unknown[];
   notes: string[];
   environment?: string[];
   coverage?: Record<string, unknown>;
@@ -329,7 +336,7 @@ function resolveRequirementModuleMap(projectId: string, root: string): Map<strin
     const map = new Map<string, string>();
     for (const rec of Array.isArray(records) ? records : []) {
       const r = isRecord(rec) ? rec : {};
-      const id = String(r.id || '').trim();
+      const id = String(r.id ?? r.req_id ?? r.requirement_id ?? '').trim();
       const mod = String(r.module || '').trim();
       if (id && mod && mod !== '未分组') map.set(id, mod);
     }
@@ -382,6 +389,7 @@ function resolveItemExpectedCaseHash(item: ReportCaseItem | null | undefined, de
     item?.result?.expected_case_content_hash,
     item?.result?.bound_case_content_hash,
     item?.result?.candidate_hash,
+    item?.result?.case_content_hash,
     definition?.expected_case_content_hash,
     definition?.bound_case_content_hash,
     definition?.candidate_hash,
@@ -422,6 +430,192 @@ export function resultStatus(row: ResultRow | null | undefined, options: boolean
   return OUTCOME_STATUS[outcome] ?? 'NotRun';
 }
 
+function promoteLocatorList(
+  rawList: unknown,
+  selectedIndex: unknown,
+  promotedLocator: unknown,
+): unknown[] | null {
+  if (!Array.isArray(rawList) || rawList.length === 0) return null;
+  if (JSON.stringify(rawList).includes('{{')) return null;
+  if (
+    isRecord(promotedLocator)
+    && typeof promotedLocator.by === 'string'
+    && ir.LOCATOR_KINDS.includes(promotedLocator.by)
+  ) {
+    const sig = JSON.stringify(promotedLocator);
+    if (JSON.stringify(rawList[0]) === sig) return null;
+    const dedupRest = rawList.filter((item) => JSON.stringify(item) !== sig);
+    return [structuredClone(promotedLocator), ...dedupRest];
+  }
+  if (typeof selectedIndex === 'number' && Number.isInteger(selectedIndex) && selectedIndex > 0 && selectedIndex < rawList.length) {
+    const winner = rawList[selectedIndex];
+    if (winner === undefined) return null;
+    const rest = rawList.filter((_, idx) => idx !== selectedIndex);
+    return [winner, ...rest];
+  }
+  return null;
+}
+
+function applyRecordedLocatorHeals(caseObj: CaseDefinition, detail: ResultDetail): CaseDefinition | null {
+  const rawHeals = detail.healing_actions;
+  if (!Array.isArray(rawHeals) || rawHeals.length === 0) return null;
+  const heals = rawHeals.filter(
+    (h): h is Record<string, unknown> => isRecord(h) && h.kind === 'locator_healed' && !h.setup_case_id,
+  );
+  if (heals.length === 0) return null;
+  const ext = isRecord(caseObj.extensions) ? caseObj.extensions : null;
+  const automation = ext && isRecord(ext.automation) ? ext.automation : null;
+  if (!automation) return null;
+  const nextAuto = structuredClone(automation) as Record<string, unknown>;
+  let mutated = false;
+  for (const heal of heals) {
+    const idx = heal.step_index;
+    if (typeof idx !== 'number' || !Number.isInteger(idx) || idx < 0) continue;
+    const actions = Array.isArray(nextAuto.actions) ? nextAuto.actions : null;
+    const assertions = Array.isArray(nextAuto.assertions) ? nextAuto.assertions : null;
+    if (heal.scope === 'action' && actions && isRecord(actions[idx])) {
+      const step = actions[idx];
+      const updated = promoteLocatorList(step.locators, heal.selected_index, heal.promoted_locator);
+      if (updated) { step.locators = updated; mutated = true; }
+    } else if (heal.scope === 'destination' && actions && isRecord(actions[idx])) {
+      const step = actions[idx];
+      const updated = promoteLocatorList(step.destination, heal.selected_index, heal.promoted_locator);
+      if (updated) { step.destination = updated; mutated = true; }
+    } else if (heal.scope === 'assertion' && assertions && isRecord(assertions[idx])) {
+      const step = assertions[idx];
+      const updated = promoteLocatorList(step.locators, heal.selected_index, heal.promoted_locator);
+      if (updated) { step.locators = updated; mutated = true; }
+    }
+  }
+  if (!mutated) return null;
+  return {
+    ...caseObj,
+    extensions: { ...ext, automation: nextAuto },
+  };
+}
+
+function finiteVersionNum(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
+function manifestMatchesAmbientState(
+  projectId: string,
+  caseObj: CaseDefinition,
+  manifest: {
+    case_hashes?: Record<string, string>;
+    config?: { base_url?: string };
+    auth?: { ui_case?: string };
+  },
+  root: string,
+): boolean {
+  const curCfg = (projects.config(projectId, root) as Record<string, unknown> | null) ?? {};
+  if (String(manifest.config?.base_url ?? '').trim() !== String(curCfg.base_url ?? '').trim()) return false;
+  const curAuth = (projects.auth(projectId, root) as Record<string, unknown> | null) ?? {};
+  if (String(manifest.auth?.ui_case ?? '').trim() !== String(curAuth.ui_case ?? '').trim()) return false;
+  const activeById = new Map<string, CaseDefinition>();
+  for (const active of projects.cases(projectId, { root }) as CaseDefinition[]) {
+    if (active?.id) activeById.set(active.id, active);
+  }
+  for (const [cid, frozenHash] of Object.entries(manifest.case_hashes ?? {})) {
+    if (cid === caseObj.id) continue;
+    const isDep = (Array.isArray(caseObj.depends_on) && caseObj.depends_on.includes(cid))
+      || (Array.isArray(caseObj.extensions?.depends_on) && caseObj.extensions.depends_on.includes(cid));
+    if (!isDep) continue;
+    const activeDep = activeById.get(cid);
+    if (!activeDep || String(executionInputs.contentHash(activeDep)) !== frozenHash) return false;
+  }
+  return true;
+}
+
+function hasCurrentManifestEvidence(
+  projectId: string,
+  caseObj: CaseDefinition,
+  resultRow: ResultRow,
+  runRow: RunRow,
+  root: string,
+): boolean {
+  try {
+    const expectedCaseHash = String(executionInputs.contentHash(caseObj));
+    if (!resultRow.case_content_hash || String(resultRow.case_content_hash) !== expectedCaseHash) {
+      return false;
+    }
+    const detail = parseJson<ResultDetail>(resultRow.detail, {});
+    const scopeHash = typeof detail?.case_scope_hash === 'string' ? detail.case_scope_hash.trim() : '';
+    if (!scopeHash) return false;
+    const ev = new executionInputs.ReplayEvidence(runRow, { root }) as unknown as {
+      manifest?: {
+        case_hashes?: Record<string, string>;
+        scope_hashes?: Record<string, string>;
+        config?: { base_url?: string };
+        auth?: { ui_case?: string };
+        cases?: Record<string, CaseDefinition>;
+      };
+    };
+    const manifest = ev?.manifest;
+    if (!manifest) return false;
+    if (manifest.case_hashes?.[caseObj.id] !== expectedCaseHash) return false;
+    if (manifest.scope_hashes?.[caseObj.id] !== scopeHash) return false;
+    return manifestMatchesAmbientState(projectId, caseObj, manifest, root);
+  } catch {
+    return false;
+  }
+}
+
+function hasSelfHealedManifestEvidence(
+  projectId: string,
+  caseObj: CaseDefinition,
+  resultRow: ResultRow,
+  runRow: RunRow,
+  root: string,
+): boolean {
+  try {
+    const detail = parseJson<ResultDetail>(resultRow.detail, {});
+    if (detail?.stale_evidence === true) return false;
+    const caseDesignVer = finiteVersionNum(caseObj.design_version);
+    const rowDesignVer = finiteVersionNum(resultRow.design_version ?? detail?.design_version);
+    if (caseDesignVer !== null && rowDesignVer !== null && caseDesignVer > rowDesignVer) return false;
+    const extDesignVer = finiteVersionNum(caseObj.extensions?.design_version);
+    if (extDesignVer !== null && rowDesignVer !== null && extDesignVer > rowDesignVer) return false;
+    const caseRev = finiteVersionNum(caseObj.revision);
+    const rowRev = finiteVersionNum(resultRow.case_revision);
+    if (caseRev !== null && rowRev !== null && caseRev > rowRev) return false;
+    const rowCaseHash = typeof resultRow.case_content_hash === 'string' ? resultRow.case_content_hash.trim() : '';
+    const scopeHash = typeof detail?.case_scope_hash === 'string' ? detail.case_scope_hash.trim() : '';
+    if (!rowCaseHash || !scopeHash) return false;
+    const ev = new executionInputs.ReplayEvidence(runRow, { root }) as unknown as {
+      manifest?: {
+        case_hashes?: Record<string, string>;
+        scope_hashes?: Record<string, string>;
+        config?: { base_url?: string };
+        auth?: { ui_case?: string };
+        cases?: Record<string, CaseDefinition>;
+      };
+    };
+    const manifest = ev?.manifest;
+    const frozenCase = manifest?.cases?.[caseObj.id];
+    if (!manifest || !frozenCase) return false;
+    if (manifest.case_hashes?.[caseObj.id] !== rowCaseHash) return false;
+    if (String(executionInputs.contentHash(frozenCase)) !== rowCaseHash) return false;
+    if (manifest.scope_hashes?.[caseObj.id] !== scopeHash) return false;
+    const healedCase = applyRecordedLocatorHeals(frozenCase, detail);
+    if (!healedCase) return false;
+    if (String(executionInputs.contentHash(healedCase)) !== String(executionInputs.contentHash(caseObj))) {
+      return false;
+    }
+    if (!manifestMatchesAmbientState(projectId, caseObj, manifest, root)) return false;
+    return Boolean(executionInputs.resultEvidence(
+      runRow,
+      resultRow as unknown as Parameters<typeof executionInputs.resultEvidence>[1],
+      frozenCase,
+      { root },
+    ));
+  } catch {
+    return false;
+  }
+}
+
 export function currentCaseItem(
   projectId: string,
   caseObj: CaseDefinition,
@@ -430,6 +624,9 @@ export function currentCaseItem(
 ): ReportCaseItem {
   const map = reqModuleMap ?? resolveRequirementModuleMap(projectId, root);
   const resolvedModule = inferModuleFromRequirements(caseObj, map);
+  const preservedRecording = isRecord(caseObj.extensions?.recording_result)
+    ? caseObj.extensions.recording_result
+    : null;
   const base: ReportCaseItem = {
     definition: caseObj,
     result: null,
@@ -437,16 +634,33 @@ export function currentCaseItem(
     evidence_valid: false,
     stale_evidence: false,
     note: '',
+    ...(preservedRecording ? { recording_result: preservedRecording } : {}),
     ...(resolvedModule && resolvedModule !== '未分组' ? { resolved_module: resolvedModule } : {}),
   };
   if (!resultRow) return base;
   const runRow = one('SELECT * FROM runs WHERE id = ?', [resultRow.run_id] as never[], root) as RunRow | null;
-  const stale = isStalePublishedResult(caseObj, resultRow);
+  let stale = isStalePublishedResult(caseObj, resultRow);
   const resultLike = resultRow as unknown as Parameters<typeof executionInputs.resultScopeCurrent>[2];
   let scopeCurrent = !stale && Boolean(executionInputs.resultScopeCurrent(projectId, caseObj, resultLike, { run: runRow, root }));
   if (!stale && !scopeCurrent && runRow && caseObj?.kind === 'api') {
     const apiCapture = executionInputs.capture(projectId, [caseObj.id], runRow.engine, { apiOnly: true, persist: false, root });
     scopeCurrent = Boolean(executionInputs.resultScopeCurrent(projectId, caseObj, resultLike, { current: apiCapture, run: runRow, root }));
+  }
+  let valid = Boolean(runRow && executionInputs.resultEvidence(runRow, resultRow as unknown as Parameters<typeof executionInputs.resultEvidence>[1], caseObj, { root }));
+  if (!stale && !scopeCurrent && runRow && valid) {
+    // Allow cryptographically valid replays when only ambient non-case files (KB/requirements/reconcile) changed.
+    scopeCurrent = hasCurrentManifestEvidence(projectId, caseObj, resultRow, runRow, root);
+  }
+  const healedHash = stale && runRow && typeof resultRow.case_content_hash === 'string' && resultRow.case_content_hash.trim()
+    ? resultRow.case_content_hash.trim()
+    : '';
+  const detailForStale = parseJson<ResultDetail>(resultRow.detail, {});
+  const explicitStale = detailForStale?.stale_evidence === true;
+  if (stale && !explicitStale && runRow && hasSelfHealedManifestEvidence(projectId, caseObj, resultRow, runRow, root)) {
+    // Allow post-run locator_healed promotion only when replaying detail.healing_actions onto the verified frozen case hashes strictly to caseObj.
+    stale = false;
+    scopeCurrent = true;
+    valid = true;
   }
   if (stale || !scopeCurrent) {
     return {
@@ -456,11 +670,14 @@ export function currentCaseItem(
       note: '执行输入或用例版本已经变化，需重新回放；旧版本通过证据不能证明当前定义已通过',
     };
   }
-  const valid = Boolean(runRow && executionInputs.resultEvidence(runRow, resultRow as unknown as Parameters<typeof executionInputs.resultEvidence>[1], caseObj, { root }));
+  const clearedRow = healedHash
+    ? { ...resultRow, stale_evidence: false, expected_case_content_hash: healedHash }
+    : resultRow;
   return {
     ...base,
+    ...(healedHash ? { expected_case_content_hash: healedHash } : {}),
     result: {
-      ...resultRow,
+      ...clearedRow,
       run_trigger: resultRow.run_trigger ?? runRow?.trigger ?? '',
       detail: parseJson<ResultDetail>(resultRow.detail, {}),
     },
@@ -482,7 +699,13 @@ function assertNoForcedPassWithoutEvidence(item: ReportCaseItem | null | undefin
 export function caseConclusionStatus(item: ReportCaseItem | null | undefined): ConclusionStatus {
   const historical = item?.historical_result || {};
   if (historical.business_status === 'Fail' || historical.status === 'Fail') return 'Fail';
-  const observed = item?.recording_result || {};
+  const reqDeviation = item?.definition?.extensions?.requirement_deviation;
+  if (isRecord(reqDeviation) && reqDeviation.flagged === true) return 'Fail';
+  const itemReqDeviation = item?.requirement_deviation;
+  if (isRecord(itemReqDeviation) && itemReqDeviation.flagged === true) return 'Fail';
+  const observed = isRecord(item?.recording_result)
+    ? item.recording_result
+    : (isRecord(item?.definition?.extensions?.recording_result) ? item.definition.extensions.recording_result : {});
   if (observed.status === 'Fail') return 'Fail';
   if (item?.manual_mark && item.manual_status === 'Fail') return 'Fail';
   if (item?.manual_mark && item.manual_status === 'NotRun') return 'NotRun';
@@ -582,13 +805,14 @@ function resolveGroupStatuses(group: LogicalCaseGroup, isLoadRun: boolean): void
 }
 
 export function logicalCases(snapshot: ReportSnapshot): LogicalCaseGroup[] {
-  const reqMap = resolveRequirementModuleMap(snapshot.project_id || snapshot.project?.id || '', workspace());
+  const projectId = snapshot.project_id || snapshot.project?.id || '';
+  const reqMap = resolveRequirementModuleMap(projectId, workspace());
   const groups = new Map<string, LogicalCaseGroup>();
   for (const item of snapshot.cases) {
     const rawDefinition = item.definition;
     const canonicalDefinition = stripTransientDefinitionBinding(rawDefinition);
     const version = String(executionInputs.contentHash(canonicalDefinition));
-    const key = String(executionInputs.contentHash([snapshot.project_id, canonicalDefinition.id, version]));
+    const key = String(executionInputs.contentHash([projectId, canonicalDefinition.id, version]));
     let group = groups.get(key);
     if (!group) {
       const resolvedMod = item.resolved_module || inferModuleFromRequirements(canonicalDefinition, reqMap);
@@ -668,14 +892,23 @@ function isBlocked(group: LogicalCaseGroup, snapshot: ReportSnapshot): boolean {
   return snapshot.status === 'Blocked' && group.items.every((item) => !item.result);
 }
 
-const SCRIPT_LOCATOR_CATEGORIES = new Set(['locator_not_found', 'entry_not_found', 'missing_variable']);
+const SCRIPT_LOCATOR_CATEGORIES = new Set(['locator_not_found', 'entry_not_found', 'missing_variable', 'script_locator']);
+const SCRIPT_LOCATOR_REASON_RE = /\bSyntaxError\b|is not a valid selector|invalid selector|querySelector(?:All)?.*failed|shadow.*(?:SyntaxError|selector)/i;
 const EXECUTION_CATEGORIES = new Set(['timeout', 'environment', 'missing_secret', 'unauthorized_origin', 'blocked']);
 export const PRODUCT_ISSUE_KINDS: ReadonlySet<string> = new Set(['business', 'unverified', 'recording', 'historical']);
+
+function hasFlaggedDeviation(item: ReportCaseItem | null | undefined): boolean {
+  const defDev = item?.definition?.extensions?.requirement_deviation;
+  if (isRecord(defDev) && defDev.flagged === true) return true;
+  const itemDev = item?.requirement_deviation;
+  return isRecord(itemDev) && itemDev.flagged === true;
+}
 
 function replayIssueKind(item: ReportCaseItem): string | null {
   const result = item.result || null;
   const category = String(result?.category || '').trim();
-  if (SCRIPT_LOCATOR_CATEGORIES.has(category)) return 'script_locator';
+  const reasonText = String(result?.reason || item.note || '');
+  if (SCRIPT_LOCATOR_CATEGORIES.has(category) || SCRIPT_LOCATOR_REASON_RE.test(reasonText)) return 'script_locator';
   if (EXECUTION_CATEGORIES.has(category) || result?.status === 'Blocked') return 'execution';
   if (!result) return item.execution_blocked ? 'execution' : null;
   const conclusion = observationConclusionStatus(item);
@@ -691,9 +924,10 @@ export function issueKinds(item: ReportCaseItem): string[] {
   const historical = item.historical_result || {};
   if (historical.status === 'Fail' || historical.business_status === 'Fail') return ['historical'];
   const kinds: string[] = [];
+  if (hasFlaggedDeviation(item)) kinds.push('requirement_deviation');
   const replayed = replayIssueKind(item);
   if (replayed) kinds.push(replayed);
-  if (item.recording_result?.status === 'Fail') kinds.push('recording');
+  if (item.recording_result?.status === 'Fail' && !kinds.includes('requirement_deviation')) kinds.push('recording');
   return kinds;
 }
 
@@ -708,8 +942,9 @@ export function caseProblems(snapshot: ReportSnapshot, groups: LogicalCaseGroup[
     }
     if (!failing.length) continue;
     const kinds = [...new Set(failing.map(([, kind]) => kind))];
-    const resolved = group.final_status === 'Pass';
-    const product = kinds.some((kind) => PRODUCT_ISSUE_KINDS.has(kind));
+    const hasDeviation = kinds.includes('requirement_deviation');
+    const resolved = !hasDeviation && group.final_status === 'Pass';
+    const product = !hasDeviation && kinds.some((kind) => PRODUCT_ISSUE_KINDS.has(kind));
     found.push({ group, failing, kinds, resolved, product, is_product_bug: !resolved && product });
   }
   return found;
@@ -717,7 +952,7 @@ export function caseProblems(snapshot: ReportSnapshot, groups: LogicalCaseGroup[
 
 function repairCases(snapshot: ReportSnapshot, groups: LogicalCaseGroup[]): RepairCase[] {
   return caseProblems(snapshot, groups)
-    .filter((problem) => !problem.resolved && !problem.product)
+    .filter((problem) => !problem.resolved && !problem.product && !problem.kinds.includes('requirement_deviation'))
     .map((problem) => ({
       case_id: problem.group.definition.id,
       title: problem.group.definition.title ?? '',
@@ -787,23 +1022,161 @@ function snapshotAccounts(snapshot: ReportSnapshot, groups: LogicalCaseGroup[]):
   return accounts;
 }
 
+function toSnapshotControlCardInputs(inventory: unknown): ControlCardInput[] {
+  if (!isRecord(inventory) || !Array.isArray(inventory.controls)) return [];
+  const optStr = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null);
+  const optNum = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const optBool = (v: unknown): boolean | null => (typeof v === 'boolean' ? v : null);
+  const pageUrlById = new Map<string, string>();
+  const pageRouteById = new Map<string, string>();
+  if (Array.isArray(inventory.pages)) {
+    for (const rawPage of inventory.pages) {
+      if (!isRecord(rawPage)) continue;
+      const pageId = optStr(rawPage.page_id ?? rawPage.id);
+      if (!pageId) continue;
+      const resolvedUrl = optStr(
+        rawPage.sample_url ?? rawPage.page_url ?? rawPage.url ?? rawPage.route_pattern ?? rawPage.route ?? rawPage.page,
+      );
+      const resolvedRoute = optStr(rawPage.route_pattern ?? rawPage.route ?? rawPage.page);
+      if (resolvedUrl) pageUrlById.set(pageId, resolvedUrl);
+      if (resolvedRoute) pageRouteById.set(pageId, resolvedRoute);
+    }
+  }
+  const out: ControlCardInput[] = [];
+  for (let i = 0; i < inventory.controls.length; i += 1) {
+    const raw = inventory.controls[i];
+    if (!isRecord(raw)) continue;
+    const constraints = isRecord(raw.constraints) ? raw.constraints : raw;
+    const rawOpts = constraints.options ?? raw.options;
+    const options = Array.isArray(rawOpts)
+      ? rawOpts.map((item) => {
+          if (typeof item === 'string') return item.trim();
+          if (isRecord(item)) return String(item.label ?? item.value ?? item.text ?? '').trim();
+          return '';
+        }).filter(Boolean)
+      : null;
+    const controlId = optStr(raw.control_id ?? raw.id ?? raw.canonical_id ?? raw.selector) ?? `ctrl_${i + 1}`;
+    const pageId = optStr(raw.page_id);
+    const linkedPageUrl = pageId ? (pageUrlById.get(pageId) ?? null) : null;
+    const linkedRoute = pageId ? (pageRouteById.get(pageId) ?? linkedPageUrl) : null;
+    const directPageUrl = optStr(raw.page_url ?? raw.url ?? raw.route ?? raw.route_pattern ?? raw.page);
+    const directRoute = optStr(raw.route ?? raw.route_pattern ?? raw.page);
+    out.push({
+      control_id: controlId,
+      feature_id: optStr(raw.feature_id),
+      label: optStr(raw.label ?? raw.name ?? raw.text),
+      selector: optStr(raw.selector ?? raw.css_selector ?? raw.locator),
+      kind: optStr(raw.kind ?? raw.control_kind ?? raw.role ?? raw.tag),
+      type: optStr(raw.input_type ?? raw.type),
+      required: optBool(constraints.required ?? raw.required),
+      min: optNum(constraints.min ?? raw.min) ?? optStr(constraints.min ?? raw.min),
+      max: optNum(constraints.max ?? raw.max) ?? optStr(constraints.max ?? raw.max),
+      step: optNum(constraints.step ?? raw.step) ?? optStr(constraints.step ?? raw.step),
+      minlength: optNum(constraints.minlength ?? constraints.minLength ?? raw.minlength),
+      maxlength: optNum(constraints.maxlength ?? constraints.maxLength ?? raw.maxlength),
+      pattern: optStr(constraints.pattern ?? raw.pattern),
+      accept: optStr(constraints.accept ?? raw.accept),
+      disabled: optBool(constraints.disabled ?? raw.disabled),
+      readonly: optBool(constraints.readonly ?? constraints.readOnly ?? raw.readonly),
+      multiple: optBool(constraints.multiple ?? raw.multiple),
+      options: options && options.length > 0 ? options : null,
+      page_url: directPageUrl ?? linkedPageUrl,
+      url: optStr(raw.url),
+      route: directRoute ?? linkedRoute,
+    });
+  }
+  return out;
+}
+
+function buildComponentTableForSnapshot(
+  inventory: unknown,
+  definitions: ReadonlyArray<Record<string, unknown>>,
+  executions: ReadonlyArray<Record<string, unknown>>,
+) {
+  const controls = toSnapshotControlCardInputs(inventory);
+  if (controls.length === 0) return [];
+  const byPage = new Map<string, ControlCardInput[]>();
+  for (const ctrl of controls) {
+    const pageKey = String(ctrl.page_url ?? ctrl.url ?? ctrl.route ?? '').trim();
+    const list = byPage.get(pageKey) ?? [];
+    list.push(ctrl);
+    byPage.set(pageKey, list);
+  }
+  const manifests = [...byPage.entries()].map(([pageUrl, pageControls]) =>
+    buildPageEpBvaGapManifest(pageUrl, pageControls, []),
+  );
+  return buildComponentEpBvaTable({
+    controls,
+    manifests,
+    cases: definitions,
+    executions,
+  });
+}
+
+function readProjectReconcile(projectId: string, root: string): Record<string, unknown> | null {
+  if (!projectId) return null;
+  try {
+    const file = join(projects.path(projectId, root), 'analysis', 'reconcile.json');
+    if (!isFile(file)) return null;
+    const parsed: unknown = readJsonStrict(file);
+    return isRecord(parsed) ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
 export function evaluateSnapshotCoverage(snapshot: ReportSnapshot | null | undefined, { root = workspace() }: { root?: string } = {}): Record<string, unknown> {
+  const projectId = snapshot?.project_id || snapshot?.project?.id || '';
+  const resolveInventoryAndExecs = () => {
+    let inventory: unknown = snapshot?.inventory ?? snapshot?.sources?.inventory ?? null;
+    if (!inventory && projectId) {
+      try {
+        inventory = inventoryMod.getInventory(projectId, { root });
+      } catch {
+        inventory = null;
+      }
+    }
+    const caseItems = Array.isArray(snapshot?.cases) ? snapshot.cases : [];
+    const definitions = caseItems.map((item) => stripTransientDefinitionBinding(item.definition)).filter(isRecord);
+    const executions: Record<string, unknown>[] = [];
+    for (const item of caseItems) {
+      if (!item?.result || !item?.definition?.id) continue;
+      const expectedHash = resolveItemExpectedCaseHash(item, item.definition);
+      const boundCaseId = String(item?.case_id ?? item.definition?.bound_case_id ?? '').trim();
+      executions.push({
+        ...item.result,
+        case_id: item.definition.id,
+        ...(expectedHash ? { expected_case_content_hash: expectedHash } : {}),
+        ...(boundCaseId ? { bound_case_id: boundCaseId } : {}),
+        evidence_valid: item.evidence_valid !== false,
+        stale_evidence: Boolean(item.stale_evidence || item.result.stale_evidence),
+      });
+    }
+    return { inventory, definitions, executions };
+  };
+  const attachToSnapshot = (table: unknown[]): void => {
+    if (snapshot && !Object.isFrozen(snapshot)) {
+      snapshot.component_table = table;
+    }
+  };
   const existing = snapshot?.coverage ?? snapshot?.metadata?.coverage;
   if (isRecord(existing)) {
     const existingRec = existing as Record<string, unknown>;
     if (isRecord(existingRec.metric_details) && isRecord(existingRec.evidence)) {
-      return existingRec;
+      if (Array.isArray(existingRec.component_table)) {
+        attachToSnapshot(existingRec.component_table);
+        return existingRec;
+      }
+      const { inventory, definitions, executions } = resolveInventoryAndExecs();
+      const componentTable = buildComponentTableForSnapshot(inventory, definitions, executions);
+      attachToSnapshot(componentTable);
+      return {
+        ...existingRec,
+        component_table: componentTable,
+      };
     }
   }
-  const projectId = snapshot?.project_id || snapshot?.project?.id || '';
-  let inventory: unknown = snapshot?.inventory ?? snapshot?.sources?.inventory ?? null;
-  if (!inventory && projectId) {
-    try {
-      inventory = inventoryMod.getInventory(projectId, { root });
-    } catch {
-      inventory = null;
-    }
-  }
+  const { inventory, definitions, executions } = resolveInventoryAndExecs();
   let requirements: unknown = snapshot?.requirements ?? snapshot?.sources?.requirements ?? null;
   if (!requirements && projectId) {
     try {
@@ -812,24 +1185,8 @@ export function evaluateSnapshotCoverage(snapshot: ReportSnapshot | null | undef
       requirements = [];
     }
   }
-  const caseItems = Array.isArray(snapshot?.cases) ? snapshot.cases : [];
-  const definitions = caseItems.map((item) => stripTransientDefinitionBinding(item.definition)).filter(isRecord);
-  const executions: Record<string, unknown>[] = [];
-  for (const item of caseItems) {
-    if (!item?.result || !item?.definition?.id) continue;
-    const expectedHash = resolveItemExpectedCaseHash(item, item.definition);
-    const boundCaseId = String(item?.case_id ?? item.definition?.bound_case_id ?? '').trim();
-    executions.push({
-      ...item.result,
-      case_id: item.definition.id,
-      ...(expectedHash ? { expected_case_content_hash: expectedHash } : {}),
-      ...(boundCaseId ? { bound_case_id: boundCaseId } : {}),
-      evidence_valid: item.evidence_valid !== false,
-      stale_evidence: Boolean(item.stale_evidence || item.result.stale_evidence),
-    });
-  }
   type CoverageArgs = NonNullable<Parameters<typeof evaluateCoverageEngine>[0]>;
-  return evaluateCoverageEngine({
+  const evaluated = evaluateCoverageEngine({
     inventory: inventory as CoverageArgs['inventory'],
     scope: (snapshot?.scope ?? snapshot?.sources?.scope ?? null) as CoverageArgs['scope'],
     design: (snapshot?.design ?? snapshot?.sources?.design ?? { cases: definitions }) as CoverageArgs['design'],
@@ -839,6 +1196,12 @@ export function evaluateSnapshotCoverage(snapshot: ReportSnapshot | null | undef
     executions,
     replays: snapshot?.replays ?? null,
   }) as Record<string, unknown>;
+  const componentTable = buildComponentTableForSnapshot(inventory, definitions, executions);
+  attachToSnapshot(componentTable);
+  return {
+    ...evaluated,
+    component_table: componentTable,
+  };
 }
 
 export function taskSummary(snapshot: ReportSnapshot): TaskSummary {
@@ -1305,8 +1668,8 @@ function candidateDeliveryItem(
     run_id: found.last_run_id || '',
     evidence_valid: false,
     ...modExtra,
+    ...(caseObj.extensions?.recording_result ? { recording_result: caseObj.extensions.recording_result } : {}),
     note: fallbackReason,
-    ...(found.unpublished_reason ? { recording_result: { status: 'Fail', reason: found.unpublished_reason } } : {}),
   };
 }
 
@@ -1377,6 +1740,36 @@ export function projectDeliverySnapshot(
   const summaryRows = cases.map((item) => item.result).filter((r): r is ResultRow => r !== null && r !== undefined);
   const times = summaryRows.map((r) => r.started_at).filter((t): t is string => Boolean(t)).sort();
   const blockerRec = isRecord(blocker) ? blocker as Record<string, unknown> : null;
+  const rawReconcile = readProjectReconcile(projectId, root);
+  let reconcile = rawReconcile;
+  if (rawReconcile && isRecord(rawReconcile.gaps) && Array.isArray(rawReconcile.gaps.unimplemented_requirements)) {
+    const verifiedReqIds = new Set<string>();
+    for (const item of cases) {
+      if (observationConclusionStatus(item) !== 'Pass') continue;
+      const reqIds = Array.isArray(item.definition?.requirement_ids) ? item.definition.requirement_ids : [];
+      for (const rid of reqIds) {
+        const clean = String(rid ?? '').trim();
+        if (clean) verifiedReqIds.add(clean);
+      }
+    }
+    if (verifiedReqIds.size > 0) {
+      const nextUnimpl = rawReconcile.gaps.unimplemented_requirements.filter((entry) => {
+        if (!isRecord(entry)) return true;
+        const rid = String(entry.id ?? entry.req_id ?? '').trim();
+        return !rid || !verifiedReqIds.has(rid);
+      });
+      reconcile = {
+        ...rawReconcile,
+        gaps: {
+          ...rawReconcile.gaps,
+          unimplemented_requirements: nextUnimpl,
+        },
+        ...(isRecord(rawReconcile.summary)
+          ? { summary: { ...rawReconcile.summary, unimplemented_requirement_count: nextUnimpl.length } }
+          : {}),
+      };
+    }
+  }
   return {
     schema: 1,
     kind: 'project',
@@ -1388,6 +1781,7 @@ export function projectDeliverySnapshot(
     run_ids: [...runIds],
     cases,
     results: summaryRows,
+    ...(reconcile ? { sources: { reconcile } } : {}),
     environment,
     notes: [
       ...(checklist

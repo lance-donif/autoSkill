@@ -6,7 +6,7 @@ import * as ui from '../replay/ui.mts';
 import * as runtimeLog from '../runtime-log.mts';
 import * as agent from './agent.mts';
 import { AttachedPage } from './context.mts';
-import { discoverPageControls } from './dom-discover.mts';
+import { compactDiscoverPayload, discoverPageControls } from './dom-discover.mts';
 import { recordTurn, turnCommand } from './turn.mts';
 import { browserAction, captureScreenshot, contextCommand, currentDoc, richTarget, scopedRead, tabCommand } from './session-actions.mts';
 import { probePage, recordingLinks } from './session-discovery.mts';
@@ -64,7 +64,8 @@ export async function runRecordedCommand(
   if (!batch && command === 'probe') return after(rec, await probePage(rec, rest));
   if (!batch && command === 'discover') {
     const discovered = await (AttachedPage.open(sessionName(), rec, (attached) => discoverPageControls(attached as unknown as Parameters<typeof discoverPageControls>[0])) as Promise<JsonRecord>);
-    return after(rec, discovered);
+    const useCompact = !rest.includes('--full') && !rest.includes('--no-compact');
+    return after(rec, useCompact ? compactDiscoverPayload(discovered) : discovered);
   }
   if (command === 'diag') {
     let recent = 20;

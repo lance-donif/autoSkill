@@ -29,7 +29,7 @@ export type PlanColumnKey =
 
 export type PlanColumns = Partial<Record<PlanColumnKey, number>> & Record<string, number>;
 
-export type PlanStatus = '未执行' | '通过' | '失败';
+export type PlanStatus = '未执行' | '通过' | '失败' | '阻塞' | '未验证';
 
 export interface PlanRow extends JsonRecord {
   id: string;
@@ -305,10 +305,18 @@ export const PRIORITY_ALIASES: Readonly<Record<string, string>> = Object.freeze(
   p2: 'P2', 低: 'P2', 低优: 'P2', 低风险: 'P2', low: 'P2',
 });
 
-export const STATUS: Readonly<{ NotRun: '未执行'; Pass: '通过'; Fail: '失败' }> = Object.freeze({
+export const STATUS: Readonly<{
+  NotRun: '未执行';
+  Pass: '通过';
+  Fail: '失败';
+  Blocked: '阻塞';
+  Unverified: '未验证';
+}> = Object.freeze({
   NotRun: '未执行',
   Pass: '通过',
   Fail: '失败',
+  Blocked: '阻塞',
+  Unverified: '未验证',
 });
 
 export const STATUS_VALUES: ReadonlySet<string> = new Set<string>(Object.values(STATUS));
@@ -316,6 +324,8 @@ export const STATUS_VALUES: ReadonlySet<string> = new Set<string>(Object.values(
 export const FILL: Readonly<Record<string, string>> = Object.freeze({
   通过: 'E2F0D9',
   失败: 'FCE4D6',
+  阻塞: 'FFF2CC',
+  未验证: 'FFF2CC',
 });
 
 export const SAFE_PLAN_KEY_RE = /[^A-Za-z0-9._-]/g;
@@ -338,7 +348,7 @@ description: autoSkill 内部读取的测试用例表（Excel），由同一技�
 
 1. \`autoskill plan show\` 读出全部用例及初版报告编号。首份正式表按该回执的 SHA-256 核对，先交付独立的初版 Excel，再执行各行。
 2. 按用例逐条执行：\`autoskill record start <项目>\` → 按「操作步骤」操作页面 → 用 \`autoskill check\` 写上「预期结果」→
-   \`autoskill record stop --title <用例标题> --subproject <子项目> --plan <用例编号>\`。
+   \`autoskill record stop --title <用例标题> --plan <用例编号>\`。
 3. 普通 \`record stop --plan\` 会安排候选验证；用 \`autoskill run-status <运行ID>\` 等待实际结果。正式14列 Excel 与内部结果同步回填，失败不因未入库而消失。
 4. 无法自动执行的用例：\`autoskill plan mark <用例编号> 未执行 --note <原因>\`。
 `;
@@ -363,14 +373,19 @@ export function errorMessage(error: unknown): string {
 }
 
 export function normalizeStatusValue(status: unknown): PlanStatus {
-  const key = typeof status === 'string' ? status : '';
+  const key = typeof status === 'string' ? status.trim() : '';
   const map: Record<string, PlanStatus> = {
     NotRun: STATUS.NotRun,
     Pass: STATUS.Pass,
     Fail: STATUS.Fail,
+    Blocked: STATUS.Blocked,
+    Unverified: STATUS.Unverified,
+    业务未验证: STATUS.Unverified,
     [STATUS.NotRun]: STATUS.NotRun,
     [STATUS.Pass]: STATUS.Pass,
     [STATUS.Fail]: STATUS.Fail,
+    [STATUS.Blocked]: STATUS.Blocked,
+    [STATUS.Unverified]: STATUS.Unverified,
   };
   return map[key] ?? STATUS.NotRun;
 }

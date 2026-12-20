@@ -144,3 +144,126 @@ export const readSafeInputValueExpr = `(el) => {
 export const READ_SAFE_INPUT_VALUE_FN = new Function(`return ${readSafeInputValueExpr}`)() as (
   el: FormControlElementLike | null | undefined,
 ) => string;
+
+const CHAIN_RICH_PREFIX_RE = /^(?:xpath|css|testid|text|label|placeholder|role)=/i;
+
+export interface ChainedShadowSplit {
+  hostSelectors: string[];
+  leafToken: string;
+}
+
+/**
+ * Strips matching outer single or double quotes from a selector segment value.
+ */
+export function stripOuterQuotes(raw: string): string {
+  const s = raw.trim();
+  if (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))) {
+    return s.slice(1, -1);
+  }
+  return s;
+}
+
+/**
+ * Splits a selector chain on top-level `>>` separators while respecting quotes,
+ * backslash escapes, attribute brackets `[...]`, and pseudo parentheses `(...)`.
+ */
+export function splitSelectorChain(raw: string): string[] {
+  const parts: string[] = [];
+  let buf = '';
+  let quote = '';
+  let bracketDepth = 0;
+  let parenDepth = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i] ?? '';
+    const next = raw[i + 1] ?? '';
+    if (quote) {
+      buf += ch;
+      if (ch === '\\' && i + 1 < raw.length) {
+        buf += next;
+        i += 1;
+      } else if (ch === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      buf += ch;
+      continue;
+    }
+    if (ch === '[') { bracketDepth += 1; buf += ch; continue; }
+    if (ch === ']') { bracketDepth = Math.max(0, bracketDepth - 1); buf += ch; continue; }
+    if (ch === '(') { parenDepth += 1; buf += ch; continue; }
+    if (ch === ')') { parenDepth = Math.max(0, parenDepth - 1); buf += ch; continue; }
+    if (bracketDepth === 0 && parenDepth === 0 && ch === '>' && next === '>') {
+      const seg = buf.trim();
+      if (seg) parts.push(seg);
+      buf = '';
+      i += 1;
+      continue;
+    }
+    buf += ch;
+  }
+  const tail = buf.trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+/**
+ * Converts a `testid=...` chain segment into a CSS attribute selector for Playwright/DOM chaining.
+ */
+export function translateChainTestIdSegment(rawSeg: string): string {
+  const seg = rawSeg.trim();
+  if (!/^testid=/i.test(seg)) return seg;
+  const id = stripOuterQuotes(seg.slice(7));
+  const escaped = id.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
+  return `[data-testid="${escaped}"]`;
+}
+
+/**
+ * Normalizes a single or chained selector token for Playwright locator APIs:
+ * strips `css=` prefixes and converts `testid=` segments to `[data-testid="..."]`.
+ */
+export function normalizeAgentSelectorChain(rawToken: string): string {
+  const trimmed = rawToken.trim();
+  const unwrapped = /^css=/i.test(trimmed) ? trimmed.slice(4).trim() : trimmed;
+  const parts = splitSelectorChain(unwrapped);
+  if (parts.length <= 1) {
+    if (/^testid=/i.test(trimmed)) return translateChainTestIdSegment(trimmed);
+    if (/^css=/i.test(trimmed)) return unwrapped;
+    return rawToken;
+  }
+  return parts
+    .map((seg) => {
+      const clean = /^css=/i.test(seg) ? seg.slice(4).trim() : seg;
+      if (/^testid=/i.test(clean)) return translateChainTestIdSegment(clean);
+      return clean;
+    })
+    .filter(Boolean)
+    .join(' >> ');
+}
+
+/**
+ * Splits a chained Shadow DOM selector (`host1 >> host2 >> leaf`) into shadow host CSS
+ * selectors and a typed leaf token. Returns null for non-chained tokens, `@ref`,
+ * `xpath=`/`text=`/`role=` prefixed tokens, and `css=... >> nth=N`.
+ */
+export function splitChainedShadowTarget(rawToken: string): ChainedShadowSplit | null {
+  const trimmed = String(rawToken || '').trim();
+  if (!trimmed || trimmed.startsWith('@') || !trimmed.includes('>>')) return null;
+  if (/^(?:xpath|text|role)=/i.test(trimmed)) return null;
+  if (/^css=/i.test(trimmed) && />>\s*nth\s*=\s*-?\d+\s*$/i.test(trimmed)) return null;
+  const body = /^css=/i.test(trimmed) ? trimmed.slice(4).trim() : trimmed;
+  const segments = splitSelectorChain(body);
+  if (segments.length < 2) return null;
+  const hostSelectors = segments.slice(0, -1).map((seg) => {
+    const clean = /^css=/i.test(seg) ? seg.slice(4).trim() : seg;
+    if (/^testid=/i.test(clean)) return translateChainTestIdSegment(clean);
+    return clean;
+  });
+  if (hostSelectors.some((h) => !h)) return null;
+  const rawLeaf = segments.at(-1) ?? '';
+  if (!rawLeaf) return null;
+  const leafToken = CHAIN_RICH_PREFIX_RE.test(rawLeaf) ? rawLeaf : `css=${rawLeaf}`;
+  return { hostSelectors, leafToken };
+}

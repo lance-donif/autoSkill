@@ -627,7 +627,8 @@ export function coverage(projectDir: string | URL): CoverageReport {
   const cases = loadCases(p).filter((c) => c.lifecycle === 'active');
   const rows: CoverageRow[] = [];
   for (const r of read(join(p, 'analysis/requirements.json')) as Array<Record<string, unknown>>) {
-    const id = String(r.id);
+    const id = String(r.id ?? r.req_id ?? r.requirement_id ?? '').trim();
+    if (!id) continue;
     const ids = cases.filter((c) => c.requirement_ids.includes(id)).map((c) => c.id);
     rows.push({
       requirement_id: id,
@@ -829,7 +830,7 @@ export function syncSkills(
     `autoskill knowledge list ${pid}   # 先看索引，再按需 knowledge read`,
     `autoskill run ${pid}              # 回放全部用例；前置用例自动先执行`,
     `autoskill run ${pid} --case <编号>`,
-    `autoskill record start ${pid}     # 录制新场景，结束时 autoskill record stop --title <标题> --design <设计JSON> --wait`,
+    `autoskill record start ${pid} --plan <用例编号> # 先设计后执行，结束时 autoskill record stop --wait`,
     '```',
     '',
     '## 用例',

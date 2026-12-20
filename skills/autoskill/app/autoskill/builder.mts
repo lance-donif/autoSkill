@@ -136,7 +136,7 @@ function common(id: string, kind: string, title: unknown, { module, risk, source
   if (Array.isArray(depends_on) && depends_on.length > 0) extensions.depends_on = [...depends_on];
   if (hasValue(category)) extensions.category = category;
   return {
-    schema_version: SCHEMA_VERSION, id, kind, revision: 1, lifecycle: 'active', requirement_ids: ['REQ-RECORDED'],
+    schema_version: SCHEMA_VERSION, id, kind, revision: 1, lifecycle: 'active', requirement_ids: [],
     module: hasValue(module) ? module : '未分组',
     title: hasText(title) && !TECHNICAL_TITLE.test(title) ? title : '【待确认：具体功能测试目标】',
     priority: 'P1', preconditions: '【待确认：必要的功能前置条件】', steps: [MISSING_STEPS],

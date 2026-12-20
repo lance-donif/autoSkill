@@ -13,6 +13,8 @@ import {
   READ_FORM_CONTROL_VALUE_FN,
   READ_SAFE_INPUT_VALUE_FN,
   isSensitiveInputSpec,
+  normalizeAgentSelectorChain,
+  splitSelectorChain,
 } from '../core/target-semantics.mts';
 import { dragBetween } from '../replay/drag.mts';
 
@@ -96,6 +98,9 @@ function locator(page: Page, token: string): Locator {
     );
   }
   if (AT_REF_RE.test(trimmed)) return page.locator('aria-ref=' + trimmed.slice(1));
+  if (splitSelectorChain(trimmed).length > 1) {
+    return page.locator(normalizeAgentSelectorChain(trimmed));
+  }
   if (token.startsWith('testid=')) return page.getByTestId(token.slice(7));
   if (token.startsWith('label=')) return page.getByLabel(token.slice(6));
   if (token.startsWith('placeholder=')) return page.getByPlaceholder(token.slice(12));

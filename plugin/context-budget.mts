@@ -59,6 +59,7 @@ export interface BoundedItems<T> {
 export interface FitJsonOptions {
   maxStringChars?: number;
   preserveKeys?: Set<string> | string[] | null;
+  dropMetaBeforeSample?: boolean;
 }
 
 export const BUDGET_TIERS: Readonly<Record<BudgetTierKey, BudgetTier>> = Object.freeze({
@@ -481,7 +482,48 @@ function collectShrinkableSlots(clean: Record<string, unknown>): ShrinkableSlot[
   return slots;
 }
 
-function shrinkSlotBinary(root: unknown, slot: ShrinkableSlot, maxChars: number): string {
+const PAGED_SAMPLE_META_DROP_KEYS = [
+  'qa_depth_audit',
+  'high_value_missing_gaps',
+  'coverage_checklist',
+  'progress',
+  'tree',
+  'component_table_summary',
+] as const;
+
+function dropPagedMetaKeys(holder: Record<string, unknown>, root: unknown, maxChars: number): string {
+  const candidates = PAGED_SAMPLE_META_DROP_KEYS
+    .filter((key) => Object.hasOwn(holder, key))
+    .sort((a, b) => JSON.stringify(holder[b]).length - JSON.stringify(holder[a]).length);
+  let serialized = JSON.stringify(root);
+  for (const key of candidates) {
+    if (serialized.length <= maxChars) break;
+    Reflect.deleteProperty(holder, key);
+    serialized = JSON.stringify(root);
+  }
+  return serialized;
+}
+
+function markPagedSlotTruncated(root: unknown, slot: ShrinkableSlot, originalLen: number, keptLen: number): void {
+  if (!isPlainObject(root) || !isPlainObject(root.data) || !isPlainObject(root.data.page)) return;
+  const isSampleItems =
+    (slot.key === 'items' && (slot.holder === root.data.sample || slot.holder === root.data.gaps));
+  if (!isSampleItems || keptLen >= originalLen) return;
+  const page = root.data.page;
+  page.client_truncated = true;
+  page.server_returned = originalLen;
+  page.returned = keptLen;
+  if (page.has_more === true || typeof page.next_cursor === 'string') {
+    page.next_cursor_unsafe = true;
+  }
+}
+
+function shrinkSlotBinary(
+  root: unknown,
+  slot: ShrinkableSlot,
+  maxChars: number,
+  markPagedTruncation: boolean = false,
+): string {
   const original = slot.holder[slot.key];
   if (!Array.isArray(original) || original.length === 0) return JSON.stringify(root);
   const baseOmitted = Number(slot.holder.omitted) || 0;
@@ -489,6 +531,9 @@ function shrinkSlotBinary(root: unknown, slot: ShrinkableSlot, maxChars: number)
     slot.holder[slot.key] = original.slice(0, keep);
     if (slot.trackOmitted) {
       slot.holder.omitted = baseOmitted + (original.length - keep);
+    }
+    if (markPagedTruncation) {
+      markPagedSlotTruncated(root, slot, original.length, keep);
     }
     return JSON.stringify(root);
   };
@@ -586,8 +631,13 @@ export function fitJsonObject(
   if (serialized.length <= limit) return serialized;
 
   if (isPlainObject(clean)) {
+    const dropMetaFirst = Boolean(options.dropMetaBeforeSample);
+    if (dropMetaFirst && isPlainObject(clean.data)) {
+      serialized = dropPagedMetaKeys(clean.data, clean, limit);
+      if (serialized.length <= limit) return serialized;
+    }
     for (const slot of collectShrinkableSlots(clean)) {
-      serialized = shrinkSlotBinary(clean, slot, limit);
+      serialized = shrinkSlotBinary(clean, slot, limit, dropMetaFirst);
       if (serialized.length <= limit) return serialized;
     }
 

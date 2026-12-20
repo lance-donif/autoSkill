@@ -66,7 +66,7 @@
     },
     "requirement_ids": {
       "type": "array",
-      "minItems": 1,
+      "minItems": 0,
       "uniqueItems": true,
       "items": {
         "type": "string",
@@ -119,6 +119,9 @@
       "properties": {
         "oracle": {
           "$ref": "#/$defs/oracle"
+        },
+        "requirement_deviation": {
+          "$ref": "#/$defs/requirementDeviation"
         },
         "flow": {
           "type": "object",
@@ -341,6 +344,9 @@
         "oracle": {
           "$ref": "#/$defs/oracle"
         },
+        "requirement_deviation": {
+          "$ref": "#/$defs/requirementDeviation"
+        },
         "recording_result": {
           "type": "object",
           "description": "录制现场观测，独立保留 expected、actual、passed；不会改写回放期望。"
@@ -353,6 +359,55 @@
         "source": {
           "type": "string",
           "description": "如 requirement、explicit、observation；observation 只代表观测基线，不是独立业务预期。"
+        }
+      }
+    },
+    "requirementDeviation": {
+      "type": "object",
+      "required": [
+        "flagged",
+        "type",
+        "req_id",
+        "requirement_expected",
+        "observed_actual",
+        "source",
+        "recorded_at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "flagged": {
+          "const": true
+        },
+        "type": {
+          "enum": [
+            "requirement_mismatch",
+            "constraint_conflict",
+            "unimplemented_requirement",
+            "undocumented_behavior"
+          ]
+        },
+        "req_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "requirement_expected": {
+          "type": "string"
+        },
+        "observed_actual": {
+          "type": "string"
+        },
+        "evidence_ref": {
+          "type": "string"
+        },
+        "source": {
+          "enum": [
+            "runtime_observation",
+            "source_reconcile"
+          ]
+        },
+        "recorded_at": {
+          "type": "string",
+          "minLength": 1
         }
       }
     }

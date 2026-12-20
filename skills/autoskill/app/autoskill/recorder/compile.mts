@@ -670,7 +670,6 @@ function candidateVersions(projectId: string, candidates: ApiCaseLike[]): void {
     (projects.cases(projectId, { activeOnly: false }) as ApiCaseLike[]).map((c) => [c.id, c]),
   );
   for (const c of candidates) {
-    if (!c.requirement_ids?.length) c.requirement_ids = ['REQ-RECORDED'];
     if (c.kind === 'api') {
       if (!c.extensions.execution) c.extensions.execution = {};
       c.extensions.execution.api_only = true;

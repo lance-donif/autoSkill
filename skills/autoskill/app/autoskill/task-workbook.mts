@@ -1,7 +1,7 @@
 // Render and read back the 14-column functional-case workbook contract plus coverage, gaps, and evidence sheets.
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import { sha256File } from './files.mts';
+import { isRecord, sha256File } from './files.mts';
 import { EIGHT_METRIC_DEFS } from './coverage/index.mts';
 import { SKILL } from './paths.mts';
 import * as taskReportData from './task-report-data.mts';
@@ -110,6 +110,7 @@ interface WorkbookRowLike {
   step_mapping: unknown;
   group: CaseGroupLike;
   structured_evidence?: StructuredEvidence;
+  deviation?: taskWorkbookData.RequirementDeviationRecord | null;
   [key: string]: unknown;
 }
 
@@ -191,6 +192,7 @@ interface CoverageResult {
   matrix?: TraceMatrixRow[];
   gaps?: { items?: GapItem[] };
   evidence?: { structured?: StructuredEvidence[] };
+  component_table?: unknown[];
 }
 
 interface SnapshotLike {
@@ -262,6 +264,41 @@ export const COVERAGE_GAPS_COLUMNS: ReadonlyArray<readonly [string, string, numb
   ['reason', '缺口原因与补齐要求', 48],
   ['source', '来源', 14],
 ]);
+
+export const DEVIATION_COLUMNS: ReadonlyArray<readonly [string, string, number]> = Object.freeze([
+  ['case_id', 'case_id', 20],
+  ['display_id', 'display_id', 20],
+  ['req_id', 'req_id', 16],
+  ['deviation_flag', 'deviation_flag', 14],
+  ['deviation_type', 'deviation_type', 24],
+  ['requirement_expected', 'requirement_expected', 38],
+  ['observed_actual', 'observed_actual', 42],
+  ['evidence_ref', 'evidence_ref', 26],
+  ['source', 'source', 20],
+  ['resolution_status', 'resolution_status', 18],
+]);
+
+export const COMPONENT_COLUMNS: ReadonlyArray<readonly [string, string, number]> = Object.freeze([
+  ['component_id', 'component_id', 22],
+  ['page_url', 'page_url', 32],
+  ['component_label', 'component_label', 24],
+  ['control_kind', 'control_kind', 14],
+  ['dimension_type', 'dimension_type', 14],
+  ['partition_or_bound_id', 'partition_or_bound_id', 26],
+  ['expected_behavior', 'expected_behavior', 36],
+  ['case_id', 'case_id', 20],
+  ['display_id', 'display_id', 20],
+  ['execution_status', 'execution_status', 16],
+  ['evidence_complete', 'evidence_complete', 16],
+]);
+
+export const REQUIRED_COMPANION_SHEETS = Object.freeze([
+  '覆盖率矩阵',
+  '未覆盖缺口',
+  '执行证据',
+  '需求偏差',
+  '组件等价类边界',
+] as const);
 
 const GAP_CATEGORY_LABELS: Readonly<Record<string, string>> = Object.freeze({
   uncovered_feature: '未设计功能',
@@ -539,6 +576,125 @@ function buildExecutionEvidenceSheetRows(rows: WorkbookRowLike[], cov: CoverageR
   return list.map(toEvidenceSheetRecord);
 }
 
+function buildDeviationSheetRows(rows: WorkbookRowLike[], snapshot: SnapshotLike): Array<Record<string, unknown>> {
+  const out: Array<Record<string, unknown>> = [];
+  for (const row of rows) {
+    const dev = row.deviation;
+    if (!dev || dev.flagged !== true) continue;
+    out.push({
+      case_id: row.group.definition.id,
+      display_id: row.id,
+      req_id: dev.req_id,
+      deviation_flag: true,
+      deviation_type: dev.type,
+      requirement_expected: dev.requirement_expected,
+      observed_actual: dev.observed_actual,
+      evidence_ref: dev.evidence_ref,
+      source: dev.source,
+      resolution_status: 'open',
+    });
+  }
+  const sources = isRecord(snapshot.sources) ? snapshot.sources : null;
+  const reconcile = isRecord(snapshot.reconcile)
+    ? snapshot.reconcile
+    : (isRecord(sources?.reconcile) ? sources.reconcile : null);
+  const conflicts = Array.isArray(reconcile?.conflicts) ? reconcile.conflicts : [];
+  for (const rawConflict of conflicts) {
+    if (!isRecord(rawConflict)) continue;
+    const fieldId = String(rawConflict.field ?? rawConflict.id ?? '').trim();
+    const property = String(rawConflict.property ?? '').trim();
+    const valuesRec = isRecord(rawConflict.values) ? rawConflict.values : null;
+    const reqValue = valuesRec && valuesRec.requirement !== undefined && valuesRec.requirement !== null
+      ? String(valuesRec.requirement)
+      : '';
+    const observedParts = valuesRec
+      ? Object.entries(valuesRec)
+        .filter(([src, val]) => src !== 'requirement' && val !== undefined && val !== null)
+        .map(([src, val]) => `${src}=${String(val)}`)
+      : [];
+    const sourcesList = Array.isArray(rawConflict.sources)
+      ? rawConflict.sources.map((s) => String(s ?? '').trim()).filter(Boolean)
+      : [];
+    const message = String(rawConflict.message ?? '').trim();
+    const reqExpected = reqValue
+      ? `${property ? `${property}: ` : ''}${reqValue}`
+      : message;
+    const observedActual = observedParts.length > 0
+      ? observedParts.join('; ')
+      : message;
+    const evidenceRef = String(rawConflict.id ?? '').trim()
+      || (sourcesList.length > 0 ? `${fieldId} (${sourcesList.join(',')})` : fieldId);
+    out.push({
+      case_id: '',
+      display_id: '',
+      req_id: fieldId,
+      deviation_flag: true,
+      deviation_type: 'constraint_conflict',
+      requirement_expected: reqExpected,
+      observed_actual: observedActual,
+      evidence_ref: evidenceRef,
+      source: 'source_reconcile',
+      resolution_status: 'open',
+    });
+  }
+  const gaps = isRecord(reconcile?.gaps) ? reconcile.gaps : null;
+  const unimplemented = Array.isArray(gaps?.unimplemented_requirements) ? gaps.unimplemented_requirements : [];
+  for (const rawUnimpl of unimplemented) {
+    if (!isRecord(rawUnimpl)) continue;
+    const reqId = String(rawUnimpl.id ?? rawUnimpl.req_id ?? '');
+    out.push({
+      case_id: '',
+      display_id: '',
+      req_id: reqId,
+      deviation_flag: true,
+      deviation_type: 'unimplemented_requirement',
+      requirement_expected: String(rawUnimpl.title ?? rawUnimpl.expected ?? reqId),
+      observed_actual: String(rawUnimpl.reason ?? '未在 DOM 或运行证据中观察到对应实现'),
+      evidence_ref: '',
+      source: 'source_reconcile',
+      resolution_status: 'open',
+    });
+  }
+  return out;
+}
+
+function buildComponentSheetRows(
+  rows: WorkbookRowLike[],
+  snapshot: SnapshotLike,
+  cov: CoverageResult | null = null,
+): Array<Record<string, unknown>> {
+  const sources = isRecord(snapshot.sources) ? snapshot.sources : null;
+  const rawTable = Array.isArray(cov?.component_table)
+    ? cov.component_table
+    : (Array.isArray(snapshot.component_table)
+      ? snapshot.component_table
+      : (Array.isArray(sources?.component_table) ? sources.component_table : []));
+  if (rawTable.length === 0) return [];
+  const originalToDisplay = new Map<string, string>(
+    rows.map((row) => [row.group.definition.id, row.id]),
+  );
+  const out: Array<Record<string, unknown>> = [];
+  for (const rawEntry of rawTable) {
+    if (!isRecord(rawEntry)) continue;
+    const caseId = String(rawEntry.case_id ?? '');
+    const displayId = String(rawEntry.display_id ?? '') || (caseId ? (originalToDisplay.get(caseId) ?? '') : '');
+    out.push({
+      component_id: String(rawEntry.component_id ?? ''),
+      page_url: String(rawEntry.page_url ?? ''),
+      component_label: String(rawEntry.component_label ?? ''),
+      control_kind: String(rawEntry.control_kind ?? ''),
+      dimension_type: String(rawEntry.dimension_type ?? ''),
+      partition_or_bound_id: String(rawEntry.partition_or_bound_id ?? ''),
+      expected_behavior: String(rawEntry.expected_behavior ?? ''),
+      case_id: caseId,
+      display_id: displayId,
+      execution_status: String(rawEntry.execution_status ?? ''),
+      evidence_complete: Boolean(rawEntry.evidence_complete),
+    });
+  }
+  return out;
+}
+
 export function render(
   book: WorkbookLike,
   snapshot: SnapshotLike,
@@ -574,6 +730,8 @@ export function render(
   table(book, '覆盖率矩阵', COVERAGE_MATRIX_COLUMNS, buildCoverageMatrixSheetRows(cov), longText);
   table(book, '未覆盖缺口', COVERAGE_GAPS_COLUMNS, buildCoverageGapsSheetRows(cov), longText);
   table(book, '执行证据', EVIDENCE_COLUMNS, buildExecutionEvidenceSheetRows(rows, cov), longText);
+  table(book, '需求偏差', DEVIATION_COLUMNS, buildDeviationSheetRows(rows, snapshot), longText);
+  table(book, '组件等价类边界', COMPONENT_COLUMNS, buildComponentSheetRows(rows, snapshot, cov), longText);
 
   const mapping: Array<Record<string, unknown>> = rows.map((row) => ({
     display: row.id,
@@ -692,18 +850,30 @@ function verifyCaseQualityGates(
   }
 }
 
+function verifyCompanionHeaders(
+  book: WorkbookLike,
+  sheetName: string,
+  columns: ReadonlyArray<readonly [string, string, number]>,
+  errorMessage: string,
+): SheetLike {
+  const sheet = book.getSheet(sheetName);
+  const expectedHeaders = columns.map(([, label]) => label);
+  const actualHeaders = sheet.row(1).slice(0, expectedHeaders.length).map((cell) => cell.value);
+  if (actualHeaders.length !== expectedHeaders.length || actualHeaders.some((v, i) => v !== expectedHeaders[i])) {
+    throw new Error(errorMessage);
+  }
+  return sheet;
+}
+
 function verifyCompanionSheets(book: WorkbookLike, rows: WorkbookRowLike[]): Map<string, StructuredEvidence> {
-  for (const requiredSheet of ['覆盖率矩阵', '未覆盖缺口', '执行证据']) {
+  for (const requiredSheet of REQUIRED_COMPANION_SHEETS) {
     if (!book.has(requiredSheet)) {
       throw new Error(`测试用例工作簿缺少必需的独立工作表：${requiredSheet}`);
     }
   }
-  const evSheet = book.getSheet('执行证据');
-  const expectedHeaders = EVIDENCE_COLUMNS.map(([, label]) => label);
-  const actualHeaders = evSheet.row(1).slice(0, expectedHeaders.length).map((cell) => cell.value);
-  if (actualHeaders.length !== expectedHeaders.length || actualHeaders.some((v, i) => v !== expectedHeaders[i])) {
-    throw new Error('执行证据工作表字段结构与 9 列证据模型不匹配');
-  }
+  const evSheet = verifyCompanionHeaders(book, '执行证据', EVIDENCE_COLUMNS, '执行证据工作表字段结构与 9 列证据模型不匹配');
+  verifyCompanionHeaders(book, '需求偏差', DEVIATION_COLUMNS, '需求偏差工作表字段结构与 10 列模型不匹配');
+  verifyCompanionHeaders(book, '组件等价类边界', COMPONENT_COLUMNS, '组件等价类边界工作表字段结构与 11 列模型不匹配');
   const evidenceByCaseId = new Map<string, StructuredEvidence>();
   for (const line of evSheet.iter_rows({ min_row: 2, values_only: true })) {
     if (!line[0]) continue;
@@ -782,7 +952,7 @@ export function verify(book: WorkbookLike, rows: WorkbookRowLike[]) {
     rule_files_sha256: hashes,
     case_rows: rows.length,
     case_ids_match: true,
-    companion_sheets: ['覆盖率矩阵', '未覆盖缺口', '执行证据'],
+    companion_sheets: [...REQUIRED_COMPANION_SHEETS],
     semantic_validation: '已通过正式 Excel 质量门禁：无未分组、无待确认/TBD/TODO、无裸自动化指令、无缺证据伪造通过。',
     numbering_scope: '报告快照内一对一映射；至少三位序号，1000 以上自然扩位。',
     visual_validation: 'not_performed_by_runtime',

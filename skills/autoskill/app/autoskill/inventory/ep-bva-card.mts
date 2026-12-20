@@ -54,8 +54,8 @@ export interface ControlCardInput {
   readonly?: boolean | null;
   multiple?: boolean | null;
   options?: readonly string[] | null;
-  frame_path?: string | null;
-  shadow_path?: string | null;
+  frame_path?: string | readonly string[] | null;
+  shadow_path?: string | readonly string[] | null;
   page_url?: string | null;
   url?: string | null;
   route?: string | null;
@@ -109,9 +109,48 @@ export interface PageEpBvaGapManifest {
   page_url: string;
   total_required_slots: number;
   covered_slots: number;
-  coverage_ratio: number;
+  coverage_ratio: number | null;
   missing_slots: EpBvaGapItem[];
 }
+
+export interface ComponentEpBvaRow {
+  component_id: string;
+  page_url: string;
+  component_label: string;
+  control_kind: string;
+  dimension_type: 'EP' | 'BVA' | 'state' | 'permission' | 'flow';
+  partition_or_bound_id: string;
+  expected_behavior: string;
+  case_id: string;
+  display_id: string;
+  execution_status: string;
+  evidence_complete: boolean;
+}
+
+const MAX_OPTION_SLOTS = 30;
+
+const BVA_SLOT_KINDS = new Set<EpBvaSlotKind>([
+  'min_minus_step',
+  'min',
+  'max',
+  'max_plus_step',
+  'minlength_minus_1',
+  'minlength',
+  'maxlength',
+  'maxlength_plus_1',
+  'date_before_min',
+  'date_min',
+  'date_max',
+  'date_after_max',
+  'file_empty',
+  'file_oversize',
+]);
+
+const STATE_SLOT_KINDS = new Set<EpBvaSlotKind>([
+  'option_toggle',
+  'option_toggle_off',
+  'disabled_readonly',
+]);
 
 const DISPLAY_ONLY_KINDS = new Set([
   'display',
@@ -158,6 +197,14 @@ function cleanString(value: unknown): string {
 function normalizeNullableString(value: unknown): string | null {
   const s = cleanString(value);
   return s ? s : null;
+}
+
+function normalizeScopeString(value: unknown): string | null {
+  if (Array.isArray(value)) {
+    const joined = value.map((part) => cleanString(part)).filter(Boolean).join(' >> ');
+    return joined || null;
+  }
+  return normalizeNullableString(value);
 }
 
 function toFiniteNumber(value: unknown): number | null {
@@ -280,8 +327,8 @@ export function computeConstraintSnapshotHash(control: ControlCardInput): string
     readonly: control.readonly === true,
     multiple: control.multiple === true,
     options: normalizeOptions(control.options),
-    frame_path: normalizeNullableString(control.frame_path),
-    shadow_path: normalizeNullableString(control.shadow_path),
+    frame_path: normalizeScopeString(control.frame_path),
+    shadow_path: normalizeScopeString(control.shadow_path),
   };
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 16);
 }
@@ -458,20 +505,21 @@ export function deriveEpBvaSlots(control: ControlCardInput): EpBvaSlot[] {
         note: `Invalid ${kind} format`,
       });
     }
-    if (normalizeNullableString(control.pattern)) {
+    const pattern = normalizeNullableString(control.pattern);
+    if (pattern) {
       slots.push({
         slot_kind: 'pattern_invalid',
         expect: 'reject',
         sample: '___invalid_pattern___',
         note: 'Violates pattern',
       });
+      slots.push({
+        slot_kind: 'special_chars',
+        expect: 'reject',
+        sample: `<script>"'`,
+        note: 'Special/escaping characters check against pattern',
+      });
     }
-    slots.push({
-      slot_kind: 'special_chars',
-      expect: 'reject',
-      sample: `<script>"'`,
-      note: 'Special/escaping characters check',
-    });
     return slots;
   }
 
@@ -493,7 +541,7 @@ export function deriveEpBvaSlots(control: ControlCardInput): EpBvaSlot[] {
       return slots;
     }
 
-    const representative = opts.slice(0, 3);
+    const representative = opts.slice(0, MAX_OPTION_SLOTS);
     if (representative.length > 0) {
       for (const opt of representative) {
         slots.push({
@@ -609,8 +657,8 @@ export function buildEpBvaBatchCard(
 
     const label = normalizeNullableString(control.label);
     const selector = normalizeNullableString(control.selector);
-    const framePath = normalizeNullableString(control.frame_path);
-    const shadowPath = normalizeNullableString(control.shadow_path);
+    const framePath = normalizeScopeString(control.frame_path);
+    const shadowPath = normalizeScopeString(control.shadow_path);
 
     changedCards.push({
       control_id: controlId,
@@ -707,7 +755,7 @@ export function buildPageEpBvaGapManifest(
   }
 
   const coverageRatio = totalRequiredSlots === 0
-    ? 1
+    ? null
     : Number((coveredSlots / totalRequiredSlots).toFixed(4));
 
   return {
@@ -717,4 +765,327 @@ export function buildPageEpBvaGapManifest(
     coverage_ratio: coverageRatio,
     missing_slots: missingSlots,
   };
+}
+
+function asPlainRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function toStringTokens(raw: unknown): string[] {
+  if (typeof raw === 'string') {
+    const text = cleanString(raw);
+    return text ? [text] : [];
+  }
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    const text = cleanString(item);
+    if (text) out.push(text);
+  }
+  return out;
+}
+
+function resolveDimensionType(
+  controlKind: string,
+  slotKind: EpBvaSlotKind,
+): ComponentEpBvaRow['dimension_type'] {
+  if (controlKind === 'permission' || controlKind === 'permission_gate') return 'permission';
+  if (controlKind === 'state_transition' || controlKind === 'state_action' || STATE_SLOT_KINDS.has(slotKind)) {
+    return 'state';
+  }
+  if (controlKind === 'link' || controlKind === 'flow' || controlKind === 'navigation') return 'flow';
+  if (BVA_SLOT_KINDS.has(slotKind)) return 'BVA';
+  return 'EP';
+}
+
+function hasVerifiedAssertionSignal(exec: Record<string, unknown> | null): boolean {
+  if (!exec) return false;
+  const detail = asPlainRecord(exec.detail);
+  const totalRaw = exec.assertions_total ?? detail?.assertions_total;
+  const passedRaw = exec.assertions_passed ?? detail?.assertions_passed;
+  if (totalRaw !== undefined || passedRaw !== undefined) {
+    const total = toFiniteNumber(totalRaw) ?? 0;
+    const passed = toFiniteNumber(passedRaw) ?? 0;
+    return total > 0 && passed === total;
+  }
+  const rows = Array.isArray(detail?.assertions)
+    ? detail.assertions
+    : (Array.isArray(exec.assertions) ? exec.assertions : null);
+  if (rows && rows.length > 0) {
+    const judged = rows.filter((item): item is Record<string, unknown> => {
+      const rec = asPlainRecord(item);
+      return rec !== null && typeof rec.passed === 'boolean';
+    });
+    if (judged.length > 0) return judged.every((item) => item.passed === true);
+  }
+  if (exec.assertion_verified === true && detail === null) return true;
+  if (exec.evidence_complete === true || detail?.evidence_complete === true) return true;
+  return false;
+}
+
+function normalizeComponentExecStatus(rawStatus: unknown, exec: Record<string, unknown> | null): string {
+  const status = cleanString(rawStatus).toLowerCase();
+  if (!status) return 'not_run';
+  if (status === 'pass' || status === 'passed' || status === '通过') {
+    if (!exec || exec.stale_evidence === true || exec.evidence_valid === false) return 'unverified';
+    return hasVerifiedAssertionSignal(exec) ? 'passed' : 'unverified';
+  }
+  if (status === 'fail' || status === 'failed' || status === '失败' || status === 'error') return 'failed';
+  if (status === 'blocked' || status === '阻塞') return 'blocked';
+  if (status === 'unverified' || status === '未验证' || status === 'stale') return 'unverified';
+  return 'not_run';
+}
+
+function resolveCaseDisplayId(caseItem: Record<string, unknown>): string {
+  const ext = asPlainRecord(caseItem.extensions);
+  return cleanString(caseItem.display_id ?? ext?.display_id);
+}
+
+interface IndexedCaseBinding {
+  case_id: string;
+  display_id: string;
+  execution_status: string;
+  evidence_complete: boolean;
+  keys: Set<string>;
+  scenario_ids: Set<string>;
+}
+
+function collectCaseEpBvaKeys(caseItem: Record<string, unknown>, exec: Record<string, unknown> | null): Set<string> {
+  const keys = new Set<string>();
+  const ext = asPlainRecord(caseItem.extensions);
+  const binding = asPlainRecord(ext?.design_binding);
+  const planned = asPlainRecord(caseItem.planned_links);
+  const detail = asPlainRecord(exec?.detail);
+  const sources = [caseItem, ext, binding, planned, exec, detail];
+  for (const src of sources) {
+    if (!src) continue;
+    for (const token of toStringTokens(src.ep_bva_keys)) keys.add(token);
+    for (const token of toStringTokens(src.ep_bva_slots)) keys.add(token);
+    for (const token of toStringTokens(src.covered_slots)) keys.add(token);
+    const controlId = cleanString(src.control_id);
+    const slotKind = cleanString(src.slot_kind ?? src.ep_bva_slot);
+    if (controlId && slotKind) {
+      const base = `${controlId}:${slotKind}`;
+      keys.add(base);
+      const sample = src.slot_sample ?? src.sample;
+      if (sample !== undefined && sample !== null && String(sample) !== '') {
+        keys.add(`${base}:${String(sample)}`);
+      }
+    }
+    const bindings = Array.isArray(src.ep_bva_bindings) ? src.ep_bva_bindings : [];
+    for (const rawBinding of bindings) {
+      const rec = asPlainRecord(rawBinding);
+      if (!rec) continue;
+      const cid = cleanString(rec.control_id);
+      const sk = cleanString(rec.slot_kind);
+      if (!cid || !sk) continue;
+      const base = `${cid}:${sk}`;
+      keys.add(base);
+      if (rec.sample !== undefined && rec.sample !== null && String(rec.sample) !== '') {
+        keys.add(`${base}:${String(rec.sample)}`);
+      }
+    }
+  }
+  return keys;
+}
+
+function collectCaseScenarioIds(caseItem: Record<string, unknown>): Set<string> {
+  const ids = new Set<string>();
+  const ext = asPlainRecord(caseItem.extensions);
+  const binding = asPlainRecord(ext?.design_binding);
+  const planned = asPlainRecord(caseItem.planned_links);
+  const sources = [caseItem, ext, binding, planned];
+  for (const src of sources) {
+    if (!src) continue;
+    for (const field of ['scenario_id', 'scenario', 'covers', 'scenarios']) {
+      for (const token of toStringTokens(src[field])) ids.add(token);
+    }
+  }
+  return ids;
+}
+
+function isComponentExecutionStale(
+  caseItem: Record<string, unknown>,
+  exec: Record<string, unknown> | null,
+): boolean {
+  if (!exec) return false;
+  const detail = asPlainRecord(exec.detail);
+  if (exec.stale_evidence === true || detail?.stale_evidence === true) return true;
+  const caseVer = toFiniteNumber(caseItem.design_version);
+  const execVer = toFiniteNumber(exec.design_version ?? detail?.design_version);
+  if (caseVer !== null && execVer !== null && caseVer > execVer) return true;
+  const caseRev = toFiniteNumber(caseItem.revision);
+  const execRev = toFiniteNumber(exec.case_revision ?? detail?.case_revision);
+  if (caseRev !== null && execRev !== null && caseRev > execRev) return true;
+  const ext = asPlainRecord(caseItem.extensions);
+  const binding = asPlainRecord(ext?.design_binding);
+  const expectedHash = cleanString(
+    exec.expected_case_content_hash
+    ?? exec.bound_case_content_hash
+    ?? exec.candidate_hash
+    ?? detail?.expected_case_content_hash
+    ?? detail?.bound_case_content_hash
+    ?? detail?.candidate_hash
+    ?? caseItem.expected_case_content_hash
+    ?? caseItem.bound_case_content_hash
+    ?? caseItem.candidate_hash
+    ?? binding?.candidate_hash
+    ?? caseItem.case_content_hash
+    ?? caseItem.content_hash,
+  );
+  const evHash = cleanString(exec.case_content_hash ?? detail?.case_content_hash);
+  if (expectedHash && evHash !== expectedHash) return true;
+  return false;
+}
+
+function buildIndexedCaseBindings(
+  cases: ReadonlyArray<Record<string, unknown>>,
+  executions: ReadonlyArray<Record<string, unknown>>,
+): IndexedCaseBinding[] {
+  const execByCaseId = new Map<string, Record<string, unknown>>();
+  for (const rawExec of executions) {
+    const exec = asPlainRecord(rawExec);
+    if (!exec) continue;
+    const cid = cleanString(exec.case_id ?? exec.id);
+    if (cid) execByCaseId.set(cid, exec);
+  }
+  const out: IndexedCaseBinding[] = [];
+  for (const rawCase of cases) {
+    const caseItem = asPlainRecord(rawCase);
+    if (!caseItem) continue;
+    const caseId = cleanString(caseItem.id ?? caseItem.case_id);
+    if (!caseId) continue;
+    const exec = execByCaseId.get(caseId) ?? null;
+    const detail = asPlainRecord(exec?.detail);
+    const stale = isComponentExecutionStale(caseItem, exec);
+    const executionStatus = stale
+      ? 'unverified'
+      : normalizeComponentExecStatus(
+        exec?.execution ?? exec?.status ?? detail?.execution ?? detail?.status ?? caseItem.execution_status ?? caseItem.status,
+        exec,
+      );
+    const explicitComplete = exec?.evidence_complete ?? detail?.evidence_complete;
+    const evidenceComplete = executionStatus === 'passed'
+      && !stale
+      && exec?.evidence_valid !== false
+      && (typeof explicitComplete === 'boolean' ? explicitComplete : true);
+    out.push({
+      case_id: caseId,
+      display_id: resolveCaseDisplayId(caseItem),
+      execution_status: executionStatus,
+      evidence_complete: evidenceComplete,
+      keys: collectCaseEpBvaKeys(caseItem, exec),
+      scenario_ids: collectCaseScenarioIds(caseItem),
+    });
+  }
+  return out;
+}
+
+function pickBestMatchingCase(
+  bindings: readonly IndexedCaseBinding[],
+  baseKey: string,
+  sampleKey: string,
+  isRepeatedKind: boolean,
+  suggestedScenarioId: string,
+): IndexedCaseBinding | null {
+  const matches = bindings.filter((b) => {
+    if (isRepeatedKind) {
+      return (sampleKey !== '' && b.keys.has(sampleKey)) || b.scenario_ids.has(suggestedScenarioId);
+    }
+    return b.keys.has(baseKey)
+      || (sampleKey !== '' && b.keys.has(sampleKey))
+      || b.scenario_ids.has(suggestedScenarioId);
+  });
+  if (matches.length === 0) return null;
+  const completePass = matches.find((m) => m.execution_status === 'passed' && m.evidence_complete);
+  if (completePass) return completePass;
+  const passed = matches.find((m) => m.execution_status === 'passed');
+  if (passed) return passed;
+  const failed = matches.find((m) => m.execution_status === 'failed');
+  if (failed) return failed;
+  return matches[0] ?? null;
+}
+
+export function buildComponentEpBvaTable(input: {
+  controls: readonly ControlCardInput[];
+  manifests: readonly PageEpBvaGapManifest[];
+  cases: ReadonlyArray<Record<string, unknown>>;
+  executions: ReadonlyArray<Record<string, unknown>>;
+}): ComponentEpBvaRow[] {
+  const controls = Array.isArray(input.controls) ? input.controls : [];
+  if (controls.length === 0) return [];
+  const manifests = Array.isArray(input.manifests) ? input.manifests : [];
+  const bindings = buildIndexedCaseBindings(
+    Array.isArray(input.cases) ? input.cases : [],
+    Array.isArray(input.executions) ? input.executions : [],
+  );
+
+  const pageUrlByControl = new Map<string, string>();
+  const uniqueManifestUrls = new Set<string>();
+  for (const manifest of manifests) {
+    const url = cleanString(manifest.page_url);
+    if (!url) continue;
+    uniqueManifestUrls.add(url);
+    for (const gap of manifest.missing_slots || []) {
+      const cid = cleanString(gap.control_id);
+      if (cid && !pageUrlByControl.has(cid)) pageUrlByControl.set(cid, url);
+    }
+  }
+  const soleManifestUrl = uniqueManifestUrls.size === 1 ? ([...uniqueManifestUrls][0] ?? '') : '';
+
+  const rows: ComponentEpBvaRow[] = [];
+  for (const control of controls) {
+    const controlId = cleanString(control.control_id);
+    if (!controlId) continue;
+    const slots = deriveEpBvaSlots(control);
+    if (slots.length === 0) continue;
+
+    const controlKind = resolveNormalizedKind(control);
+    const featureId = cleanString(control.feature_id) || controlId;
+    const componentLabel = cleanString(control.label) || controlId;
+    const pageUrl = cleanString(control.page_url)
+      || cleanString(control.url)
+      || cleanString(control.route)
+      || pageUrlByControl.get(controlId)
+      || soleManifestUrl
+      || '';
+
+    const kindCounts = new Map<EpBvaSlotKind, number>();
+    for (const slot of slots) {
+      kindCounts.set(slot.slot_kind, (kindCounts.get(slot.slot_kind) ?? 0) + 1);
+    }
+
+    for (const slot of slots) {
+      const baseKey = `${controlId}:${slot.slot_kind}`;
+      const sampleKey = slot.sample !== undefined ? `${baseKey}:${String(slot.sample)}` : '';
+      const isRepeatedKind = (kindCounts.get(slot.slot_kind) ?? 0) > 1;
+      const partitionOrBoundId = isRepeatedKind && sampleKey ? sampleKey : baseKey;
+      const fidToken = sanitizeScenarioToken(featureId) || 'CTRL';
+      const slotToken = sanitizeScenarioToken(slot.slot_kind);
+      const sampleToken = isRepeatedKind && slot.sample !== undefined
+        ? sanitizeScenarioToken(String(slot.sample))
+        : '';
+      const suggestedScenarioId = sampleToken
+        ? `${fidToken}.${slotToken}.${sampleToken}`
+        : `${fidToken}.${slotToken}`;
+
+      const matched = pickBestMatchingCase(bindings, baseKey, sampleKey, isRepeatedKind, suggestedScenarioId);
+      rows.push({
+        component_id: controlId,
+        page_url: pageUrl,
+        component_label: componentLabel,
+        control_kind: controlKind,
+        dimension_type: resolveDimensionType(controlKind, slot.slot_kind),
+        partition_or_bound_id: partitionOrBoundId,
+        expected_behavior: `${slot.expect}: ${slot.note}`,
+        case_id: matched?.case_id ?? '',
+        display_id: matched?.display_id ?? '',
+        execution_status: matched?.execution_status ?? 'not_run',
+        evidence_complete: matched?.evidence_complete ?? false,
+      });
+    }
+  }
+  return rows;
 }

@@ -374,7 +374,7 @@ test('两个账号的接口请求真实重叠且使用各自输入', () => withT
 test('仪表盘提交 API 路径，项目报告保留此次执行结果', () => withTempWorkspace(async root => {
   const dashboard = await startTestServer(root);
   try {
-    const c = api('TC-API-001', '/api/settings');
+    const c = api('TC-API-001', '/api/settings', { module: '订单' });
     (c.assertions as Record<string, unknown>).body_contains = ['browser'];
     seed(root, dashboard.baseUrl, [c]);
     const response = await dashboard.request('/api/runs', {

@@ -28,7 +28,7 @@ export const BUGS_PREFIX = 'Bug清单-';
 // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional ASCII control-character sanitization
 export const UNSAFE = /[\\/:*?"<>|\x00-\x1f]/g;
 
-export type CompareFieldKey = 'title' | 'preconditions' | 'steps' | 'expected' | 'author' | 'conclusion' | 'remarks';
+export type CompareFieldKey = 'title' | 'preconditions' | 'steps' | 'expected' | 'author' | 'actual' | 'conclusion' | 'remarks';
 
 export const COMPARE_FIELDS: readonly (readonly [CompareFieldKey, string])[] = [
   ['title', '测试说明'],
@@ -36,6 +36,7 @@ export const COMPARE_FIELDS: readonly (readonly [CompareFieldKey, string])[] = [
   ['steps', '测试步骤'],
   ['expected', '预期结果'],
   ['author', '用例编制人'],
+  ['actual', '实际结果'],
   ['conclusion', '测试结论'],
   ['remarks', '备注'],
 ];

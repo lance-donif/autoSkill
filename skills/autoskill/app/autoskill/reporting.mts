@@ -8,6 +8,7 @@ import * as dataRefs from './data-refs.mts';
 import { now } from './database.mts';
 import { fsyncFile, hexId, isRecord, readJsonStrict } from './files.mts';
 import { withProjectLock } from './locking.mts';
+import * as knowledgeSync from './knowledge-sync.mts';
 import { expandHome, localPath, withWorkspace, workspace } from './paths.mts';
 import * as projects from './projects.mts';
 import { latestPublishedResults } from './published-case-results.mts';
@@ -191,55 +192,6 @@ function cleanText(value: unknown): string {
   if (value === null || value === undefined) return '';
   const text = typeof value === 'string' ? value : JSON.stringify(value);
   return text.replace(BAD_CHARS, '').slice(0, 32000);
-}
-
-function buildProjectRows(projectId: string, root: string = workspace()): ProjectCaseRow[] {
-  const definitions = projects.cases(projectId, { root }) as taskReportData.CaseDefinition[];
-  const results = latestResults(projectId, root, definitions);
-  const out: ProjectCaseRow[] = [];
-  for (const c of definitions) {
-    const result = results[c.id] ?? null;
-    const item = taskReportData.currentCaseItem(projectId, c, result, { root });
-    const status = taskReportData.caseConclusionStatus(item);
-    let steps: string[];
-    let checks: string[];
-    if (c.kind === 'ui') {
-      const automation = c.extensions?.automation || {};
-      const actions = Array.isArray(automation.actions) ? automation.actions : [];
-      const assertions = Array.isArray(automation.assertions) ? automation.assertions : [];
-      steps = [
-        `打开 ${String(automation.start_url ?? '')}`,
-        ...actions.map((s) => (isRecord(s) && typeof s.name === 'string' ? s.name : ir.describe(s))),
-      ];
-      checks = assertions.map((s) => (isRecord(s) && typeof s.name === 'string' ? s.name : ir.describe(s)));
-    } else {
-      steps = [`${String(c.method ?? '')} ${String(c.path ?? '')}`];
-      const rules = (isRecord(c.assertions) ? c.assertions : {}) as Record<string, unknown>;
-      checks = 'status' in rules ? [`状态码 ${String(rules.status)}`] : [];
-      const jsonEquals = (isRecord(rules.json_equals) ? rules.json_equals : {}) as Record<string, unknown>;
-      for (const [k, v] of Object.entries(jsonEquals)) {
-        checks.push(`${k} = ${JSON.stringify(v)}`);
-      }
-      if ('schema' in rules) checks.push('响应结构与录制时一致');
-    }
-    out.push({
-      id: c.id,
-      kind: c.kind === 'ui' ? '页面' : '接口',
-      module: item.resolved_module || String(c.module ?? ''),
-      title: String(c.title ?? ''),
-      priority: String(c.priority ?? ''),
-      depends: projects.dependsOn(c).join('、'),
-      steps: steps.map((s, i) => `${i + 1}. ${s}`).join('\n'),
-      checks: checks.join('\n'),
-      status,
-      status_text: statusText(status),
-      reason: item.note || (result ? String(result.reason ?? '') : '') || '',
-      engine: result ? String(result.engine ?? '') : '',
-      ran_at: result ? String(result.started_at ?? '') : '',
-      ms: result && (typeof result.duration_ms === 'number' || typeof result.duration_ms === 'string') ? result.duration_ms : '',
-    });
-  }
-  return out;
 }
 
 export const COLUMNS: ColumnSpec[] = [
@@ -459,8 +411,12 @@ export function assessScope(
   };
 }
 
-function formatMetricRate(rate: number | null | undefined, detail: CoverageMetricDetail | null | undefined): string {
-  if (rate === null || rate === undefined || (detail && detail.denominator === 0)) return '未知';
+function formatMetricRate(
+  rate: number | null | undefined,
+  detail: CoverageMetricDetail | null | undefined,
+  emptyLabel = '未知',
+): string {
+  if (rate === null || rate === undefined || (detail && detail.denominator === 0)) return emptyLabel;
   const pct = `${(rate * 100).toFixed(1)}%`;
   if (detail && typeof detail.numerator === 'number' && typeof detail.denominator === 'number') {
     return `${pct}（${detail.numerator}/${detail.denominator}）`;
@@ -474,10 +430,10 @@ export function formatCoverageSummaryMarkdown(scope: ScopeAssessment | null | un
     lines.push('', '## 覆盖率拆分指标（8项）', '', '| 指标 | 覆盖率 |', '| --- | --- |');
     for (const [key, label] of EIGHT_METRIC_LABELS) {
       const detail = scope.metric_details?.[key] ?? null;
-      const rate = scope.metrics[key] ?? scope.metrics.automation_coverage ?? null;
-      lines.push(`| ${label} (\`${key}\`) | ${formatMetricRate(rate, detail)} |`);
+      const rate = scope.metrics[key] ?? null;
+      lines.push(`| ${label} (\`${key}\`) | ${formatMetricRate(rate, detail, '未提供/不适用')} |`);
     }
-    lines.push('', '> 口径说明：失败用例计入执行覆盖率，绝不计入通过率；分母为 0 或未知时展示为未知；受阻、未验证、未知范围与排除项单独披露。');
+    lines.push('', '> 口径说明：失败用例计入执行覆盖率，绝不计入通过率；分母为 0 或未知时展示为未提供/不适用；受阻、未验证、未知范围与排除项单独披露。');
   }
 
   const blockedItems = scope?.blocked?.items || [];
@@ -535,6 +491,76 @@ function assertBuildableProject(
   }
 }
 
+export interface SnapshotOutcomeSummary {
+  total: number;
+  passed: number;
+  failed: number;
+  blocked: number;
+  unverified: number;
+  not_run: number;
+  defer_verify: number;
+  requirement_deviations: string[];
+  requirement_deviation_count: number;
+  product_bugs: string[];
+  product_bug_count: number;
+  needs_fix: string[];
+}
+
+function isDeferredVerificationItem(item: taskReportData.ReportCaseItem): boolean {
+  const ext = item.definition?.extensions;
+  const note = String(item.note ?? '');
+  const res = item.result;
+  return Boolean(
+    item.defer_verify === true
+    || ext?.defer_verify === true
+    || res?.category === 'deferred'
+    || /defer_verify|延后验真|暂缓回放/.test(note),
+  );
+}
+
+export function summarizeSnapshotOutcome(snapshot: taskReportData.ReportSnapshot): SnapshotOutcomeSummary {
+  const stats = taskReportData.taskSummary(snapshot).istqb;
+  const foundIssues = taskBugs.issues(snapshot as unknown as Parameters<typeof taskBugs.issues>[0]);
+  const deviationIds = foundIssues
+    .filter((issue) => !issue.resolved && issue.is_deviation)
+    .map((issue) => String(issue.case_id ?? ''))
+    .filter(Boolean);
+  const productBugIds = foundIssues
+    .filter((issue) => !issue.is_deviation && issue.is_product_bug)
+    .map((issue) => String(issue.case_id ?? ''))
+    .filter(Boolean);
+  const deferredSet = new Set<string>();
+  for (const item of snapshot.cases || []) {
+    if (isDeferredVerificationItem(item) && item.definition?.id) {
+      deferredSet.add(String(item.definition.id));
+    }
+  }
+  const deviationSet = new Set(deviationIds);
+  const productBugSet = new Set(productBugIds);
+  const needsFix = foundIssues
+    .filter((issue) => {
+      if (issue.resolved || issue.is_deviation || issue.is_product_bug) return false;
+      const cid = String(issue.case_id ?? '');
+      return !deviationSet.has(cid) && !productBugSet.has(cid) && !deferredSet.has(cid);
+    })
+    .map((issue) => String(issue.case_id ?? ''))
+    .filter(Boolean);
+  return {
+    total: stats.total,
+    passed: stats.passed,
+    failed: stats.failed,
+    blocked: stats.blocked,
+    unverified: stats.unverified ?? 0,
+    not_run: stats.strictly_not_run ?? stats.not_run,
+    defer_verify: deferredSet.size,
+    requirement_deviations: deviationIds,
+    requirement_deviation_count: deviationIds.length,
+    product_bugs: productBugIds,
+    product_bug_count: productBugIds.length,
+    needs_fix: needsFix,
+  };
+}
+
 function buildInternal(
   projectId: string,
   out: string | null,
@@ -558,10 +584,15 @@ function buildInternal(
   taskBugs.writeTask(snapshot as unknown as Parameters<typeof taskBugs.writeTask>[0], bugs, { excelLink });
 
   if (activeCases.length === 0 && unpublishedCount > 0) {
-    const stats = taskReportData.taskSummary(snapshot).istqb;
-    const judged = stats.passed + stats.failed;
+    const outcome = summarizeSnapshotOutcome(snapshot);
+    const judged = outcome.passed + outcome.failed;
     const built = writeTask(snapshot, xlsx);
     taskMarkdown.writeTask(snapshot as unknown as Parameters<typeof taskMarkdown.writeTask>[0], markdown, { excelLink });
+    try {
+      knowledgeSync.syncReportDeviationsKnowledge(projectId, snapshot, { root });
+    } catch {
+      // Passive KB sync must never fail report generation.
+    }
     const candidateScope = { ...scope, complete: false, verdict: 'incomplete' as const, verdict_label: honestVerdictLabel('incomplete') };
     return {
       excel: xlsx,
@@ -573,27 +604,29 @@ function buildInternal(
       blocked: candidateScope.blocked,
       unverified: candidateScope.unverified,
       unknown_scope: candidateScope.unknown_scope,
-      cases: stats.total,
-      passed: stats.passed,
-      failed: stats.failed,
-      not_run: stats.not_run + stats.blocked,
-      pass_rate: judged ? Math.round((stats.passed / judged) * 10000) / 10000 : null,
+      outcome,
+      cases: outcome.total,
+      passed: outcome.passed,
+      failed: outcome.failed,
+      blocked_count: outcome.blocked,
+      unverified_count: outcome.unverified,
+      not_run: outcome.not_run,
+      defer_verify: outcome.defer_verify,
+      pass_rate: judged ? Math.round((outcome.passed / judged) * 10000) / 10000 : null,
       template_id: taskWorkbook.TEMPLATE_ID,
       validation: built.validation,
     };
   }
 
-  const rows = buildProjectRows(projectId, root);
+  const groups = taskReportData.logicalCases(snapshot);
+  const outcome = summarizeSnapshotOutcome(snapshot);
   const counts: Record<StatusKey, number> = {
-    NotRun: 0,
-    Pass: 0,
-    Fail: 0,
-    Blocked: 0,
-    Unverified: 0,
+    NotRun: outcome.not_run,
+    Pass: outcome.passed,
+    Fail: outcome.failed,
+    Blocked: outcome.blocked,
+    Unverified: outcome.unverified,
   };
-  for (const key of Object.keys(STATUS) as StatusKey[]) {
-    counts[key] = rows.filter((r) => r.status === key).length;
-  }
   if (counts.NotRun || counts.Blocked || counts.Unverified || unpublishedCount) {
     scope.complete = false;
   }
@@ -604,8 +637,76 @@ function buildInternal(
   });
   scope.verdict_label = honestVerdictLabel(scope.verdict);
   const judged = counts.Pass + counts.Fail;
-  const functional = exportCases(projectId, activeCases.map((c) => c.id), { outFile: xlsx, root });
-  const mdCell = (val: unknown): string => String(val).replaceAll('|', '\\|').replaceAll('\n', ' ');
+  const built = writeTask(snapshot, xlsx);
+  try {
+    knowledgeSync.syncReportDeviationsKnowledge(projectId, snapshot, { root });
+  } catch {
+    // Passive KB sync must never fail report generation.
+  }
+  const rows = groups.map((group) => {
+    const last = group.items[group.items.length - 1];
+    const row = last ? taskRow(last) : null;
+    const status = group.conclusion_status || group.status || 'NotRun';
+    const fields = _definition_fields(group.definition);
+    return {
+      id: fields.id,
+      kind: fields.kind,
+      title: fields.title,
+      status_text: statusText(status),
+      reason: row?.reason ?? '',
+    };
+  });
+  const deviationRows: Array<[string, string, string, string, string, string]> = [];
+  for (const group of groups) {
+    const dev = taskWorkbookData.extractRequirementDeviation(group as unknown as Parameters<typeof taskWorkbookData.extractRequirementDeviation>[0]);
+    if (!dev || dev.flagged !== true) continue;
+    deviationRows.push([
+      String(group.definition.id ?? ''),
+      dev.req_id,
+      dev.type,
+      dev.requirement_expected,
+      dev.observed_actual,
+      dev.source,
+    ]);
+  }
+  const snapSources = isRecord(snapshot.sources) ? snapshot.sources : null;
+  const reconcile = isRecord(snapSources?.reconcile) ? snapSources.reconcile : null;
+  for (const rawConflict of Array.isArray(reconcile?.conflicts) ? reconcile.conflicts : []) {
+    if (!isRecord(rawConflict)) continue;
+    const fieldId = String(rawConflict.field ?? rawConflict.id ?? '').trim();
+    const property = String(rawConflict.property ?? '').trim();
+    const valuesRec = isRecord(rawConflict.values) ? rawConflict.values : null;
+    const reqVal = valuesRec && valuesRec.requirement !== undefined && valuesRec.requirement !== null
+      ? String(valuesRec.requirement)
+      : '';
+    const observedParts = valuesRec
+      ? Object.entries(valuesRec)
+        .filter(([src, val]) => src !== 'requirement' && val !== undefined && val !== null)
+        .map(([src, val]) => `${src}=${String(val)}`)
+      : [];
+    const message = String(rawConflict.message ?? '').trim();
+    deviationRows.push([
+      '',
+      fieldId,
+      'constraint_conflict',
+      reqVal ? `${property ? `${property}: ` : ''}${reqVal}` : message,
+      observedParts.length > 0 ? observedParts.join('; ') : message,
+      'source_reconcile',
+    ]);
+  }
+  const recGaps = isRecord(reconcile?.gaps) ? reconcile.gaps : null;
+  for (const rawUnimpl of Array.isArray(recGaps?.unimplemented_requirements) ? recGaps.unimplemented_requirements : []) {
+    if (!isRecord(rawUnimpl)) continue;
+    deviationRows.push([
+      '',
+      String(rawUnimpl.id ?? rawUnimpl.req_id ?? ''),
+      'unimplemented_requirement',
+      String(rawUnimpl.title ?? ''),
+      String(rawUnimpl.reason ?? ''),
+      'source_reconcile',
+    ]);
+  }
+  const mdCell = (val: unknown): string => String(val).replaceAll('|', '\\|').replace(/\r?\n/g, '<br>');
   const md = [
     `# ${info.name} 测试报告`,
     '',
@@ -614,10 +715,23 @@ function buildInternal(
     `- 覆盖结论：${scope.verdict_label}`,
     ...(scope.incomplete_ids.length ? [`- 缺少功能设计或断言的用例共 ${scope.incomplete_ids.length} 条，涉及 ${scope.incomplete_ids.join('、')}`] : []),
     ...(scope.counts ? [`- 已设计场景 ${scope.counts.scenarios_covered}/${scope.counts.scenarios_in_scope}，范围外 ${scope.counts.out_of_scope} 项`] : []),
-    `- 用例 ${rows.length} 条：通过 ${counts.Pass}，失败 ${counts.Fail}，受阻 ${counts.Blocked}，未验证 ${counts.Unverified}，未执行 ${counts.NotRun}`,
+    `- 用例 ${outcome.total} 条：通过 ${counts.Pass}，失败 ${counts.Fail}，受阻 ${counts.Blocked}，未验证 ${counts.Unverified}，未执行 ${counts.NotRun}${outcome.defer_verify ? `（含延后验真 ${outcome.defer_verify}）` : ''}`,
+    `- 需求偏差：${outcome.requirement_deviation_count} 条 ｜ 产品缺陷：${outcome.product_bug_count} 条 ｜ 待修复：${outcome.needs_fix.length} 条`,
     judged
       ? `- 通过率：${((counts.Pass / judged) * 100).toFixed(1)}%（通过 ÷（通过 + 失败），未执行/受阻/未验证不计入）`
       : '- 通过率：未知（还没有可判定的结果）',
+    ...(deviationRows.length
+      ? [
+        '',
+        '## 需求偏差',
+        '',
+        '| 用例 | 需求ID | 偏差类型 | 需求预期 | 实际观测证据 | 来源 |',
+        '| --- | --- | --- | --- | --- | --- |',
+        ...deviationRows.map(([cid, reqId, type, expected, observed, source]) => (
+          `| ${mdCell(cid || '—')} | ${mdCell(reqId)} | ${mdCell(type)} | ${mdCell(expected)} | ${mdCell(observed)} | ${mdCell(source)} |`
+        )),
+      ]
+      : []),
     ...formatCoverageSummaryMarkdown(scope),
     '',
     '| 用例 | 类型 | 标题 | 最近结果 | 原因 |',
@@ -637,15 +751,17 @@ function buildInternal(
     blocked: scope.blocked,
     unverified: scope.unverified,
     unknown_scope: scope.unknown_scope,
-    cases: rows.length,
+    outcome,
+    cases: outcome.total,
     passed: counts.Pass,
     failed: counts.Fail,
     blocked_count: counts.Blocked,
     unverified_count: counts.Unverified,
     not_run: counts.NotRun,
+    defer_verify: outcome.defer_verify,
     pass_rate: judged ? Math.round((counts.Pass / judged) * 10000) / 10000 : null,
     template_id: taskWorkbook.TEMPLATE_ID,
-    validation: functional.validation,
+    validation: built.validation,
   };
 }
 
@@ -788,7 +904,8 @@ function tableValues(
       for (let part = 0; part < fragments.length; part += 1) {
         longText.push([reference, part + 1, fragments[part] ?? '']);
       }
-      value = `${value.slice(0, 160)}\n全文见「长文本」：${reference}`;
+      const previewLen = key === 'actual' ? 400 : 160;
+      value = `${value.slice(0, previewLen)}\n全文见「长文本」：${reference}`;
     }
     values.push(value);
   }
@@ -993,8 +1110,8 @@ function buildCoverageOverviewRows(snapshot: taskReportData.ReportSnapshot): Arr
   if (!cov?.metrics) return [];
   const rows: Array<[string, string | number]> = [];
   for (const [key, label] of EIGHT_METRIC_LABELS) {
-    const rate = cov.metrics[key] ?? cov.metrics.automation_coverage ?? null;
-    rows.push([label, formatMetricRate(rate, cov.metric_details?.[key])]);
+    const rate = cov.metrics[key] ?? null;
+    rows.push([label, formatMetricRate(rate, cov.metric_details?.[key], '未知')]);
   }
   rows.push(['阻塞项数 (Blocked)', cov.blocked?.count ?? 0]);
   rows.push(['未验证项数 (Unverified)', cov.unverified?.count ?? 0]);

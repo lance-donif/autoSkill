@@ -70,14 +70,14 @@
   "dependencies": {
     "@dagrejs/graphlib": "4.1.0",
     "ajv": "8.20.0",
-    "argparse": "2.0.1",
+    "argparse": "3.0.5",
     "cheerio": "1.2.0",
     "jpeg-js": "0.4.4",
-    "koffi": "3.4.0",
+    "koffi": "3.5.1",
     "onnxruntime-web": "1.31.1",
-    "playwright-core": "1.65.2",
+    "playwright-core": "1.66.1",
     "pngjs": "7.0.0",
-    "tough-cookie": "6.1.0",
+    "tough-cookie": "6.1.1",
     "undici": "8.14.1",
     "xstate": "5.33.5"
   },

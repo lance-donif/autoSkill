@@ -346,7 +346,7 @@ describe('Coverage L0 -> L1 Tree Index Projection & Node Filter', () => {
 
   it('produces identical groupKey and node_id across matrix and gaps for diverse route/URL/fallback samples', () => {
     const samples: Array<{ item: Record<string, unknown>; expectedKey: string }> = [
-      { item: { route: 'http://127.0.0.1:8822/iframes.html?x=1' }, expectedKey: '/iframes.html' },
+      { item: { route: 'http://127.0.0.1:8822/iframes.html?x=1' }, expectedKey: '/iframes.html?x=1' },
       { item: { page_url: 'https://example.com/mouse_interaction.html' }, expectedKey: '/mouse_interaction.html' },
       { item: { page: '/formPage.html' }, expectedKey: '/formPage.html' },
       { item: { module: 'MOD_ALERTS' }, expectedKey: 'MOD_ALERTS' },
@@ -474,14 +474,14 @@ describe('coverage_checklist unvisited-first & conservation invariants', () => {
       checklist.remaining_pages.map((p) => [p.route, p.status, p.executed_cases]),
       [
         ['/unvisited-a.html', 'unvisited', 0],
-        ['/unvisited-b.html', 'unvisited', 0],
+        ['/unvisited-b.html?x=1', 'unvisited', 0],
         ['/disc-unexec.html', 'discovered_unexecuted', 0],
         ['/partial-1.html', 'partial_ep_bva', 1],
       ].concat([['/partial-2.html', 'partial_ep_bva', 2]]),
     );
     assert.deepEqual(checklist.next_frontier, [
       '/unvisited-a.html',
-      '/unvisited-b.html',
+      '/unvisited-b.html?x=1',
       '/disc-unexec.html',
       '/partial-1.html',
       '/partial-2.html',

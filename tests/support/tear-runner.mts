@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { resolveTearBinaryPath } from '@anomaly/tear';
 import * as paths from '../../skills/autoskill/app/autoskill/paths.mts';
 import { createApp } from '../../skills/autoskill/app/autoskill/server/app.mts';
+import * as metricsCache from '../../skills/autoskill/app/autoskill/server/metrics-cache.mts';
 
 export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -80,6 +81,7 @@ export async function startTestServer(root: string) {
   async function close(): Promise<void> {
     server.closeAllConnections?.();
     await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    metricsCache.close(root);
   }
 
   return { app, server, baseUrl, request, close };

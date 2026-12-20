@@ -36,6 +36,7 @@ interface SecretCache {
 interface SanitizeOptions {
   mode?: string;
   keys?: Set<string>;
+  root?: string;
 }
 interface BuildRecordOptions extends LogFields {
   exc?: ErrorLike | null;
@@ -43,15 +44,19 @@ interface BuildRecordOptions extends LogFields {
 
 const dedupState = new Map<string, [number, number]>();
 const MAX_DEDUP_ENTRIES = 1024;
-const secretCache: SecretCache = { file: '', mtimeMs: -1, values: [] };
+const MAX_SECRET_CACHE_PATHS = 32;
+const secretCacheByFile = new Map<string, SecretCache>();
 
-function savedSecretLiterals(): string[] {
+function savedSecretLiterals(root = workspace()): string[] {
   try {
-    const file = join(workspace(), '.local', 'credentials.json');
+    const file = join(root, '.local', 'credentials.json');
     if (!isFile(file)) return [];
     const st = statSync(file);
-    if (secretCache.file === file && secretCache.mtimeMs === st.mtimeMs) {
-      return secretCache.values;
+    const cached = secretCacheByFile.get(file);
+    if (cached && cached.mtimeMs === st.mtimeMs) {
+      secretCacheByFile.delete(file);
+      secretCacheByFile.set(file, cached);
+      return cached.values;
     }
     const parsed = readJsonStrict(file);
     const values = isRecord(parsed)
@@ -59,9 +64,13 @@ function savedSecretLiterals(): string[] {
         .filter((v): v is string => typeof v === 'string' && v.length >= 4)
         .sort((a, b) => b.length - a.length)
       : [];
-    secretCache.file = file;
-    secretCache.mtimeMs = st.mtimeMs;
-    secretCache.values = values;
+    if (secretCacheByFile.has(file)) secretCacheByFile.delete(file);
+    secretCacheByFile.set(file, { file, mtimeMs: st.mtimeMs, values });
+    while (secretCacheByFile.size > MAX_SECRET_CACHE_PATHS) {
+      const oldest = secretCacheByFile.keys().next().value;
+      if (oldest === undefined) break;
+      secretCacheByFile.delete(oldest);
+    }
     return values;
   } catch {
     return [];
@@ -97,9 +106,9 @@ function shouldLog(level: string): boolean {
   return configured < LEVELS.off && target >= configured;
 }
 
-export function scrubText(value: unknown, limit: number | null = null): string {
+export function scrubText(value: unknown, limit: number | null = null, root = workspace()): string {
   let cleaned = String(value).replace(AUTH_TEXT, '$1 [REDACTED]').replace(KV_TEXT, '$1[REDACTED]');
-  for (const secretVal of savedSecretLiterals()) {
+  for (const secretVal of savedSecretLiterals(root)) {
     if (cleaned.includes(secretVal)) cleaned = cleaned.replaceAll(secretVal, '[REDACTED]');
   }
   if (limit !== null && cleaned.length > limit) {
@@ -108,8 +117,8 @@ export function scrubText(value: unknown, limit: number | null = null): string {
   return cleaned;
 }
 
-export function sanitizeSecrets(value: unknown, { mode = 'redact', keys = SENSITIVE_KEYS }: SanitizeOptions = {}): unknown {
-  if (Array.isArray(value)) return value.map((item) => sanitizeSecrets(item, { mode, keys }));
+export function sanitizeSecrets(value: unknown, { mode = 'redact', keys = SENSITIVE_KEYS, root = workspace() }: SanitizeOptions = {}): unknown {
+  if (Array.isArray(value)) return value.map((item) => sanitizeSecrets(item, { mode, keys, root }));
   if (isRecord(value)) {
     const out: Record<string, unknown> = {};
     for (const [key, item] of Object.entries(value as LogFields)) {
@@ -118,17 +127,17 @@ export function sanitizeSecrets(value: unknown, { mode = 'redact', keys = SENSIT
         if (mode === 'strip') continue;
         out[key] = '[REDACTED]';
       } else {
-        out[key] = sanitizeSecrets(item, { mode, keys });
+        out[key] = sanitizeSecrets(item, { mode, keys, root });
       }
     }
     return out;
   }
-  if (mode !== 'strip' && typeof value === 'string') return scrubText(value);
+  if (mode !== 'strip' && typeof value === 'string') return scrubText(value, null, root);
   return value;
 }
 
-export function redact(value: unknown): unknown {
-  return sanitizeSecrets(value, { mode: 'redact' });
+export function redact(value: unknown, root = workspace()): unknown {
+  return sanitizeSecrets(value, { mode: 'redact', root });
 }
 
 function stripWrapperFlags(argv: ArrayLike<unknown>): string[] {
@@ -244,7 +253,8 @@ function rotateIfNeeded(target: string): void {
   }
 }
 
-function buildRecord(level: string, category: string, event: string, { exc = null, ...fields }: BuildRecordOptions = {}): LogFields {
+function buildRecord(level: string, category: string, event: string, { exc = null, root = workspace(), ...fields }: BuildRecordOptions = {}): LogFields {
+  const effectiveRoot = root ? String(root) : workspace();
   const record: LogFields = { ts: new Date().toISOString(), lvl: level, cat: category, ev: event, pid: process.pid };
   const sid = fields.session_id !== undefined ? fields.session_id : sessionId();
   if (sid) record.session_id = String(sid);
@@ -252,7 +262,7 @@ function buildRecord(level: string, category: string, event: string, { exc = nul
     if (Object.hasOwn(fields, key)) {
       const value = fields[key];
       if (value !== null && value !== undefined && value !== '') {
-        record[key] = typeof value === 'string' ? scrubText(value) : value;
+        record[key] = typeof value === 'string' ? scrubText(value, null, effectiveRoot) : value;
       }
       Reflect.deleteProperty(fields, key);
     }
@@ -265,7 +275,7 @@ function buildRecord(level: string, category: string, event: string, { exc = nul
     err = exc.message ? `${name}: ${exc.message}` : name;
     if (!Object.hasOwn(record, 'code')) record.code = name;
   }
-  if (err) record.err = scrubText(String(err), MAX_ERR_CHARS);
+  if (err) record.err = scrubText(String(err), MAX_ERR_CHARS, effectiveRoot);
   const tb = fields.tb || compactTb(exc);
   Reflect.deleteProperty(fields, 'tb');
   if (tb) record.tb = tb;
@@ -279,7 +289,7 @@ function buildRecord(level: string, category: string, event: string, { exc = nul
     }
   }
   if (Object.keys(merged).length) {
-    const cleaned = redact(merged);
+    const cleaned = redact(merged, effectiveRoot);
     const nonEmpty: LogFields = {};
     if (isRecord(cleaned)) {
       for (const [k, v] of Object.entries(cleaned as LogFields)) {
@@ -301,8 +311,7 @@ export function emit(level: string, category: string, event: string, options: Bu
     if (!options.ensure_local && !isDirectory(localRoot)) return;
     const folder = logDir(root);
     mkdirSync(folder, { recursive: true });
-    const cleanedOptions: BuildRecordOptions = { ...options };
-    Reflect.deleteProperty(cleanedOptions, 'root');
+    const cleanedOptions: BuildRecordOptions = { ...options, root };
     const record = buildRecord(level, category, event, cleanedOptions);
     const line = JSON.stringify(record) + '\n';
     const target = join(folder, 'runtime.jsonl');

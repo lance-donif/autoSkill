@@ -13,7 +13,6 @@ import {
   COLUMNS,
   FILL,
   SAFE_PLAN_KEY_RE,
-  STATUS,
   STATUS_VALUES,
   _source_hash,
   computeDesignHash,
@@ -30,6 +29,7 @@ import {
   type PlanColumns,
   type PlanFolderResolveOptions,
   type PlanRow,
+  type PlanStatus,
   type RememberedPlanEntry,
   type TaskDesignSnapshotOptions,
   type WorkbookLike,
@@ -166,11 +166,7 @@ export function _rows(sheet: WorksheetLike, columns: PlanColumns): Array<[number
       }
       const status = String(row.status || '');
       if (!STATUS_VALUES.has(status)) {
-        const unverified = ['Unverified', '未验证', '业务未验证'].includes(status) && Boolean(row.replay);
-        const mapped = status === 'NotRun'
-          ? STATUS.NotRun
-          : (status === 'Pass' ? STATUS.Pass : (status === 'Fail' ? STATUS.Fail : undefined));
-        row.status = mapped ?? (unverified ? STATUS.Fail : STATUS.NotRun);
+        row.status = normalizeStatusValue(status);
       }
       out.push([number, row as PlanRow]);
     }
@@ -178,8 +174,8 @@ export function _rows(sheet: WorksheetLike, columns: PlanColumns): Array<[number
   return out;
 }
 
-export function summarizeSheet(sheet: WorksheetLike, columns: PlanColumns): Record<'未执行' | '通过' | '失败', number> {
-  const counts: Record<'未执行' | '通过' | '失败', number> = { 未执行: 0, 通过: 0, 失败: 0 };
+export function summarizeSheet(sheet: WorksheetLike, columns: PlanColumns): Record<PlanStatus, number> {
+  const counts: Record<PlanStatus, number> = { 未执行: 0, 通过: 0, 失败: 0, 阻塞: 0, 未验证: 0 };
   for (const [, row] of _rows(sheet, columns)) {
     const key = normalizeStatusValue(row.status);
     counts[key] += 1;

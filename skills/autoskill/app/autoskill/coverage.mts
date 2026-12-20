@@ -523,18 +523,35 @@ function evaluateControlAttribution(
   outOfScope: OutOfScopeEntry[],
 ): ControlAttributionResult {
   const rawControls = Array.isArray(observed?.all_controls) ? observed.all_controls : [];
-  const filteredControls = rawControls.filter((c): c is ObservedControl => {
-    const name = String((c as ObservedControl | null | undefined)?.name || '').trim();
-    return Boolean(name) && !NOISE_CONTROL_NAME.test(name);
-  });
+  const seenControls = new Set<string>();
+  const filteredControls: ObservedControl[] = [];
+  for (const raw of rawControls) {
+    const ctrl = raw as ObservedControl | null | undefined;
+    const name = String(ctrl?.name || '').trim();
+    if (!name || NOISE_CONTROL_NAME.test(name)) continue;
+    const role = String(ctrl?.role || 'control').trim().toLowerCase();
+    const dedupKey = `${role}::${name.toLowerCase()}`;
+    if (seenControls.has(dedupKey)) continue;
+    seenControls.add(dedupKey);
+    filteredControls.push({ ...ctrl, role: ctrl?.role || 'control', name });
+  }
   const corpus = buildAttributionCorpus(design);
 
   if (filteredControls.length > 0) {
     const unattributed: Array<{ route: string; role: string; name: string }> = [];
+    const seenUnattributed = new Set<string>();
     let attributed = 0;
     for (const ctrl of filteredControls) {
-      if (isControlAttributed(ctrl, corpus, outOfScope)) attributed += 1;
-      else unattributed.push({ route: String(ctrl.route || '/'), role: String(ctrl.role || 'control'), name: String(ctrl.name ?? '') });
+      if (isControlAttributed(ctrl, corpus, outOfScope)) {
+        attributed += 1;
+      } else {
+        const entry = { route: String(ctrl.route || '/'), role: String(ctrl.role || 'control'), name: String(ctrl.name ?? '') };
+        const key = `${entry.role.toLowerCase()}::${entry.name.trim().toLowerCase()}`;
+        if (!seenUnattributed.has(key)) {
+          seenUnattributed.add(key);
+          unattributed.push(entry);
+        }
+      }
     }
     return {
       observed_count: filteredControls.length,
@@ -544,7 +561,16 @@ function evaluateControlAttribution(
     };
   }
 
-  const testids = Array.isArray(observed?.all_testids) ? observed.all_testids.filter(Boolean).map(String) : [];
+  const seenTestIds = new Set<string>();
+  const testids: string[] = [];
+  for (const rawTid of Array.isArray(observed?.all_testids) ? observed.all_testids : []) {
+    const tid = String(rawTid || '').trim();
+    if (!tid) continue;
+    const key = tid.toLowerCase();
+    if (seenTestIds.has(key)) continue;
+    seenTestIds.add(key);
+    testids.push(tid);
+  }
   if (!testids.length) {
     return { observed_count: 0, attributed_count: 0, attribution_rate: null, unattributed: [] };
   }

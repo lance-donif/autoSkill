@@ -31,6 +31,24 @@ import {
 import type { HostIdentity, ProblemError } from './host-operations.mts';
 import { emitRuntimeLog } from './runtime-log.mts';
 
+export interface TransportMeta {
+  backend_ms: number;
+  raw_output_bytes: number;
+  http_status: number;
+}
+
+const transportMetaByResult = new WeakMap<object, TransportMeta>();
+
+export function getTransportMeta(value: unknown): TransportMeta | null {
+  return value && typeof value === 'object' ? (transportMetaByResult.get(value) ?? null) : null;
+}
+
+function attachTransportMeta(target: unknown, meta: TransportMeta | null): void {
+  if (meta && target && typeof target === 'object') {
+    transportMetaByResult.set(target, meta);
+  }
+}
+
 type UnknownRecord = Record<string, unknown>;
 type RequestState = 'completed' | 'failed' | 'unknown';
 
@@ -810,6 +828,7 @@ export class HostService {
     const deadline = AbortSignal.timeout(timeoutMs);
     const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
     const resolvedMethod = method ?? (body === undefined ? 'GET' : 'POST');
+    const startedPerf = performance.now();
     let response: Response;
     try {
       response = await this.fetch(this.spec.origin + path, {
@@ -847,6 +866,11 @@ export class HostService {
       throw err;
     }
     attachStepStatusHeader(response, parsedRec);
+    transportMetaByResult.set(parsedRec, {
+      backend_ms: Math.max(0, performance.now() - startedPerf),
+      raw_output_bytes: Buffer.byteLength(rawText, 'utf8'),
+      http_status: response.status,
+    });
     return parsedRec;
   }
 
@@ -965,7 +989,9 @@ export class HostService {
       resource === 'report'
         ? { ...data, host_files: await reportFiles(data, await this.filesContext(agent, signal), query) }
         : data;
-    return envelope(resource, null, identity, withFiles);
+    const out = envelope(resource, null, identity, withFiles);
+    attachTransportMeta(out, getTransportMeta(data));
+    return out;
   }
 
   async readRun(
@@ -994,9 +1020,13 @@ export class HostService {
       if (found.length !== 1) {
         throw problem('validation_error', '请用本次运行中唯一的 result:<结果 id> 读取详情');
       }
-      return { ...run, results: found };
+      const single = { ...run, results: found };
+      attachTransportMeta(single, getTransportMeta(run));
+      return single;
     }
-    return replayPage(run, query);
+    const paged = replayPage(run, query);
+    attachTransportMeta(paged, getTransportMeta(run));
+    return paged;
   }
 
   async task(agent: AgentOrKey, args: unknown, signal?: AbortSignal): Promise<ServiceEnvelope> {
@@ -1135,6 +1165,7 @@ export class HostService {
       });
       syncBrowserContextOnBinding(this.browserContext, scopeKey, operation, data, payload, context);
       const result = envelope(operation, requestId, identity, data);
+      attachTransportMeta(result, getTransportMeta(data));
       if (!isReadOnly) await this.journal.save(scopeKey, requestId, { ...journal, result });
       const patch = extractCompactionPatch(
         operation,

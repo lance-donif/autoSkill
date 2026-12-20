@@ -389,9 +389,11 @@ function coverageRoute(
     const gapsBody: Record<string, unknown> = { ...sessionEnvelope(payload, identity), ...payload, project_id: projectId };
     if (
       query.compact === undefined
+      && query.compact_gaps === undefined
       && query.brief === undefined
       && query.full === undefined
       && gapsBody.compact === undefined
+      && gapsBody.compact_gaps === undefined
       && gapsBody.brief === undefined
       && gapsBody.full === undefined
     ) {

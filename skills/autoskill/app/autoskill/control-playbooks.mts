@@ -45,7 +45,7 @@ const NON_TEXT_INPUT_ROLES = new Set(['checkbox', 'radio', 'switch', 'button', '
 const FORM_FIELD_HINT_RE = /(?:请输入|请选择|填写|文本框|输入框|下拉框|下拉选择|文本域|input|textarea|select|combobox)/i;
 const FORM_SUBMIT_RE = /(?:提交|保存|确定|确认|完成|立即创建|创建|新建|添加|新增|修改|更新|下一步|注册|登录|应用|submit|save|confirm|ok\b|apply|create|update)/i;
 const TAB_OR_MENU_RE = /(?:版本|\bv\d+(?:\.\d+)+\b|更多|操作菜单|下拉菜单|\.\.\.|…|⋯|⋮|\btab\b|\bmenu\b)/i;
-const LIFECYCLE_CTRL_RE = /(?:创建|新建|新增|配置|编排|参数设置|发布|上架|启用|激活|停用|禁用|下架|归档|上线|下线|撤回|create|configure|publish|unpublish|enable|disable|activate|deactivate)/i;
+const LIFECYCLE_CTRL_RE = /(?:创建|新建|新增|配置|编排|参数设置|发布|上架|启用|激活|停用|禁用|下架|归档|上线|下线|撤回|\b(?:create|configure|publish|unpublish|enable|disable|activate|deactivate)\b)/i;
 const DELETE_CTRL_RE = /(?:删除|移除记录|移除成员|移除项|移除数据|彻底删除|批量删除|销毁|作废|\bdelete\b|remove[-_\s]*(?:item|record|row|agent|entry|member|data)|\bdel[-_]?btn\b)/i;
 const ATTACHMENT_REMOVE_ONLY_RE = /(?:移除附件|删除附件|移除文件|移除已选|取消上传|remove[-_\s]*(?:attachment|file))/i;
 
@@ -425,15 +425,39 @@ function buildSortAndPaginationPlaybook(allControls: Rec[]): Playbook | null {
   };
 }
 
+function isDisabledControl(ctrl: Rec): boolean {
+  if (ctrl.disabled === true) return true;
+  const constraints = asRec(ctrl.constraints);
+  if (!constraints) return false;
+  if (constraints.disabled === true) return true;
+  const wrapped = asRec(constraints.disabled);
+  return wrapped?.value === true;
+}
+
+function lifecycleSearchBlob(ctrl: Rec): string {
+  const norm = asRec(normalizeDesignControl(ctrl as Parameters<typeof normalizeDesignControl>[0])) ?? ctrl;
+  return `${cleanText(norm?.label)} ${cleanText(norm?.name)} ${cleanText(norm?.title)}`;
+}
+
+function hasStateGraphEvidence(stateGraphs: unknown): boolean {
+  if (Array.isArray(stateGraphs)) return stateGraphs.length > 0;
+  const graph = asRec(stateGraphs);
+  if (!graph) return false;
+  return (Array.isArray(graph.edges) && graph.edges.length > 0)
+    || (Array.isArray(graph.transitions) && graph.transitions.length > 0);
+}
+
 function buildHoverLifecyclePlaybook(hoverRevealed: Rec[], hoverCandidates: Rec[], allControls: Rec[], stateGraphs: unknown): Playbook | null {
-  const lifecycleControls = allControls.filter((ctrl) => {
-    if (detectControlDesignKind(ctrl as Parameters<typeof detectControlDesignKind>[0]) === 'state_transition') return true;
-    return LIFECYCLE_CTRL_RE.test(controlSearchBlob(ctrl));
-  });
-  const hasGraphs = Array.isArray(stateGraphs) && stateGraphs.length > 0;
-  if (hoverRevealed.length === 0 && hoverCandidates.length === 0 && lifecycleControls.length === 0 && !hasGraphs) {
+  const hasHover = hoverRevealed.length > 0 || hoverCandidates.length > 0;
+  const hasGraphs = hasStateGraphEvidence(stateGraphs);
+  if (!hasHover && !hasGraphs) {
     return null;
   }
+  const lifecycleControls = allControls.filter((ctrl) => {
+    if (isDisabledControl(ctrl)) return false;
+    if (detectControlDesignKind(ctrl as Parameters<typeof detectControlDesignKind>[0]) === 'state_transition') return true;
+    return LIFECYCLE_CTRL_RE.test(lifecycleSearchBlob(ctrl));
+  });
 
   const triggerControls = uniqueStrings([
     ...hoverRevealed.map(describeControl),
@@ -569,7 +593,7 @@ export function synthesizePlaybooks(discovery: unknown = {}, options: Rec = {}):
     buildTabsAndSearchPlaybook(tabsAndMenus, allControls),
     buildToggleSwitchPlaybook(allControls),
     buildSortAndPaginationPlaybook(allControls),
-    buildHoverLifecyclePlaybook(hoverRevealed, hoverCandidates, allControls, safe.state_graphs),
+    buildHoverLifecyclePlaybook(hoverRevealed, hoverCandidates, allControls, safe.state_graphs ?? safe.state_graph),
     buildRolePermissionPlaybook(allControls, safe),
     buildSafeDeletePlaybook(allControls),
   ].filter((pb): pb is Playbook => pb !== null);

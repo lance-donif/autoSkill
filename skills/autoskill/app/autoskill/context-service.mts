@@ -183,7 +183,7 @@ function knowledgeIndex(projectId: string): KnowledgeIndexItem[] {
 }
 
 export function readKnowledge(projectId: string, file: string, {
-  offset = 0, length = 12000, contentRevision = null, allItems = false, sectionId = null, heading = null,
+  offset = 0, length = 4000, contentRevision = null, allItems = false, sectionId = null, heading = null,
 }: KnowledgeReadOptions = {}) {
   if (sectionId || heading) {
     return readKnowledgeSection(projectId, file, sectionId || heading || '');

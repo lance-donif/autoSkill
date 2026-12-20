@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  buildComponentEpBvaTable,
   buildEpBvaBatchCard,
   buildPageEpBvaGapManifest,
   computeConstraintSnapshotHash,
@@ -127,6 +128,7 @@ describe('ep-bva-card: deriveEpBvaSlots', () => {
       kind: 'text',
       minlength: 3,
       maxlength: 12,
+      pattern: '^[a-zA-Z0-9]+$',
     });
     const kinds = new Set(slots.map((s) => s.slot_kind));
     assert.ok(kinds.has('valid'));
@@ -135,6 +137,12 @@ describe('ep-bva-card: deriveEpBvaSlots', () => {
     assert.ok(kinds.has('maxlength'));
     assert.ok(kinds.has('maxlength_plus_1'));
     assert.ok(kinds.has('special_chars'));
+
+    // Without a pattern constraint, special_chars must NOT be emitted blindly (M4).
+    const plainKinds = new Set(
+      deriveEpBvaSlots({ control_id: 'ctrl-plain', kind: 'text', minlength: 3, maxlength: 12 }).map((s) => s.slot_kind),
+    );
+    assert.equal(plainKinds.has('special_chars'), false);
   });
 
   it('emits empty_required, disabled_readonly, invalid_accept, and option_toggle slots', () => {
@@ -378,8 +386,8 @@ describe('ep-bva-card: Round 2 expanded slots', () => {
         kind,
         options: ['delta', 'alpha', 'charlie', 'bravo'],
       });
-      assert.equal(slots.length, 3);
-      assert.deepEqual(slots.map((s) => s.sample), ['alpha', 'bravo', 'charlie']);
+      assert.equal(slots.length, 4);
+      assert.deepEqual(slots.map((s) => s.sample), ['alpha', 'bravo', 'charlie', 'delta']);
     }
   });
 
@@ -434,7 +442,7 @@ describe('ep-bva-card: buildPageEpBvaGapManifest', () => {
 
     // Ensure partial enum coverage marks only uncovered representative options.
     const roleMissing = manifest.missing_slots.filter((m) => m.control_id === 'c3');
-    assert.deepEqual(roleMissing.map((m) => m.sample), ['editor', 'guest']);
+    assert.deepEqual(roleMissing.map((m) => m.sample), ['editor', 'guest', 'viewer']);
     assert.equal(manifest.covered_slots + manifest.missing_slots.length, manifest.total_required_slots);
     assert.equal(
       manifest.coverage_ratio,
@@ -499,5 +507,35 @@ describe('validator: checkShallowHappyPath with existingCases', () => {
     );
     const shallowWarnings = result.issues.filter((i) => i.code === 'shallow_happy_path_only');
     assert.equal(shallowWarnings.length, 0);
+  });
+});
+
+describe('ep-bva-card: buildComponentEpBvaTable page_url lineage', () => {
+  it('fills page_url from a single manifest for covered controls and leaves multi-page unattributed controls blank', () => {
+    const singleManifest = buildPageEpBvaGapManifest(
+      'https://example.com/profile',
+      [{ control_id: 'c_cov', feature_id: 'F_NAME', kind: 'text', required: true }],
+      ['c_cov:valid', 'c_cov:empty_required', 'c_cov:whitespace_only'],
+    );
+    assert.equal(singleManifest.missing_slots.length, 0);
+    const singleRows = buildComponentEpBvaTable({
+      controls: [{ control_id: 'c_cov', feature_id: 'F_NAME', kind: 'text', required: true }],
+      manifests: [singleManifest],
+      cases: [],
+      executions: [],
+    });
+    assert.ok(singleRows.length > 0);
+    assert.ok(singleRows.every((r) => r.page_url === 'https://example.com/profile'));
+
+    const m1 = buildPageEpBvaGapManifest('https://example.com/a', [{ control_id: 'ca', kind: 'text' }], []);
+    const m2 = buildPageEpBvaGapManifest('https://example.com/b', [{ control_id: 'cb', kind: 'text' }], []);
+    const multiRows = buildComponentEpBvaTable({
+      controls: [{ control_id: 'c_orphan', kind: 'text' }],
+      manifests: [m1, m2],
+      cases: [],
+      executions: [],
+    });
+    assert.ok(multiRows.length > 0);
+    assert.ok(multiRows.every((r) => r.page_url === ''));
   });
 });

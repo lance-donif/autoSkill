@@ -1,4 +1,5 @@
 // Native and PTC executors consume these same public ToolDefinitions.
+import { randomUUID } from 'node:crypto';
 import {
   boundItems,
   contextBudget,
@@ -19,7 +20,8 @@ import {
   TASK_OPERATIONS,
   validateBrowserCommandArgs,
 } from './host-operations.mts';
-import { hostSessionId } from './host-service.mts';
+import { getTransportMeta, hostSessionId } from './host-service.mts';
+import { estimateTokens, offloadPluginTelemetryArtifact, recordPluginTelemetry } from './telemetry.mts';
 
 // Single source of truth: re-export from host-operations.mjs (superset incl. diag / run-cases / steps).
 export { ALLOWED_BROWSER_COMMANDS };
@@ -110,6 +112,37 @@ interface ToolResult {
   content?: TextContentBlock[];
 }
 
+interface CallSpan {
+  call_id: string;
+  started_at: string;
+  started_perf: number;
+  tool: string;
+  operation: string;
+  request_id: string | null;
+  target_key: string | null;
+  host_session_id: string | null;
+  task_session_id: string | null;
+  agent_id: string | null;
+  project_id: string | null;
+  phase: string | null;
+  round: number;
+  input_bytes: number;
+  est_input_tokens: number;
+  raw_output_bytes: number;
+  est_raw_output_tokens: number;
+  backend_ms?: number;
+  http_status?: number;
+  context_used_tokens: number | null;
+  context_window_tokens: number | null;
+  budget_strategy: string | null;
+  ok: boolean;
+  error_code: string | null;
+  failure_reason: string | null;
+  emitted: boolean;
+  reqKey?: string;
+  fpKey?: string;
+}
+
 interface StatusStore {
   ctx: Parameters<typeof contextBudget>[1];
   lastAgent: ToolAgent | null;
@@ -118,6 +151,11 @@ interface StatusStore {
   byArgs: WeakMap<object, JsonRecord>;
   byResult: WeakMap<object, JsonRecord>;
   byFingerprint: Map<string, JsonRecord>;
+  telemetryByArgs: WeakMap<object, CallSpan>;
+  telemetryByResult: WeakMap<object, CallSpan>;
+  telemetryByRequestId: Map<string, CallSpan>;
+  telemetryByFingerprint: Map<string, CallSpan>;
+  roundCounter: number;
 }
 
 interface ToolService {
@@ -137,7 +175,8 @@ const isObject = (val: unknown): val is JsonRecord => Boolean(val && typeof val 
 const asRecord = (val: unknown): JsonRecord | null => (isObject(val) ? val : null);
 const COVERAGE_OPERATION_SET = new Set<string>(COVERAGE_OPERATIONS);
 const BROWSER_PRESERVE_KEYS = new Set<string>(['snapshot', 'live_snapshot']);
-const COVERAGE_PRESERVE_KEYS = new Set<string>(['qa_depth_audit', 'high_value_missing_gaps', 'risk_summary', 'branch_quota_gaps', 'validation']);
+const COVERAGE_PRESERVE_KEYS = new Set<string>(['qa_depth_audit', 'high_value_missing_gaps', 'risk_summary', 'branch_quota_gaps', 'validation', 'gate_reason', 'top_blockers', 'blockers']);
+const COVERAGE_GAPS_PRESERVE_KEYS = new Set<string>(['risk_summary', 'branch_quota_gaps', 'validation', 'gate_reason', 'top_blockers', 'blockers']);
 
 function hasGateFields(obj: unknown): boolean {
   return Boolean(obj && typeof obj === 'object' && ('can_stop' in obj || 'gate' in obj)
@@ -161,6 +200,9 @@ function gateSource(value: unknown, extraStepStatus: unknown = null): JsonRecord
 }
 
 const MAX_TOOL_TEXT_CHARS = 120_000;
+const FULL_SAFE_CAP_CHARS = 32_000;
+const MAX_TELEMETRY_FALLBACK = 256;
+let evictedUnrenderedSpans = 0;
 const PAGE_VIEW_CHARS = 3600;
 const PAGE_CHANGE_CHARS = 1600;
 const UNSAVED_REMINDER_STEPS = 12;
@@ -399,7 +441,7 @@ function slimDiagData(data: JsonRecord): JsonRecord {
   if (data.active_dialog !== undefined && data.active_dialog !== null) {
     out.active_dialog = trimDiagValue(data.active_dialog, DIAG_MAX_STRING);
   }
-  if (Object.keys(out).length === 0) return data;
+  if (Object.keys(out).length === 0) return asRecord(slimCompactValue(data, 0)) ?? {};
   return out;
 }
 
@@ -519,6 +561,11 @@ const COMPACT_ENTRY_KEYS = [
   'case_id',
   'feature_id',
   'scenario_id',
+  'control_id',
+  'slot_kind',
+  'suggested_scenario_id',
+  'route',
+  'page_url',
   'category',
   'code',
   'severity',
@@ -533,7 +580,7 @@ const COMPACT_ENTRY_KEYS = [
   'reason',
 ];
 
-const PAGE_META_KEYS = ['total', 'returned', 'offset', 'limit', 'has_more', 'next_cursor', 'revision_changed'];
+const PAGE_META_KEYS = ['total', 'returned', 'offset', 'limit', 'has_more', 'next_cursor', 'revision_changed', 'client_truncated', 'server_returned', 'next_cursor_unsafe'];
 
 function slimCompactEntry(entry: unknown): unknown {
   if (typeof entry === 'string') return truncateText(entry, 120);
@@ -572,21 +619,29 @@ function extractGapEntries(rawGaps: unknown): unknown[] | null {
   return null;
 }
 
+function slimCompactEntryForOp(entry: unknown, preserveFullFields: boolean): unknown {
+  if (!preserveFullFields) return slimCompactEntry(entry);
+  if (typeof entry === 'string') return truncateText(entry, 360);
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+  return { ...(entry as JsonRecord) };
+}
+
 function pickCompactList(
   data: JsonRecord,
   keys: string[],
   maxItems: number,
+  preserveFullFields: boolean = false,
 ): ({ key: string; total: number; omitted: number; items: unknown[] }) | null {
   for (const key of keys) {
     if (key === 'gaps') {
       const gapList = extractGapEntries(data.gaps);
-      if (gapList) return { key, ...boundItems(gapList, maxItems, slimCompactEntry) };
+      if (gapList) return { key, ...boundItems(gapList, maxItems, (item) => slimCompactEntryForOp(item, preserveFullFields)) };
       continue;
     }
-    if (Array.isArray(data[key])) return { key, ...boundItems(data[key], maxItems, slimCompactEntry) };
+    if (Array.isArray(data[key])) return { key, ...boundItems(data[key], maxItems, (item) => slimCompactEntryForOp(item, preserveFullFields)) };
     const nested = asRecord(data[key]);
     if (nested && Array.isArray(nested.items)) {
-      return { key, ...boundItems(nested.items, maxItems, slimCompactEntry) };
+      return { key, ...boundItems(nested.items, maxItems, (item) => slimCompactEntryForOp(item, preserveFullFields)) };
     }
   }
   return null;
@@ -677,10 +732,19 @@ function hasExplicitPageArgs(args: ToolArgs | null): boolean {
   );
 }
 
-function resolveCoverageSampleLimit(budget: BudgetProfile | number | null | undefined, args: ToolArgs | null, data: JsonRecord | null): number {
+function resolveCoverageSampleLimit(
+  budget: BudgetProfile | number | null | undefined,
+  args: ToolArgs | null,
+  data: JsonRecord | null,
+  operation: string = '',
+): number {
   const defaultLimit = typeof budget === 'object' && budget !== null ? (budget.items ?? 5) : 5;
-  if (!hasExplicitPageArgs(args)) return defaultLimit;
+  const effectiveOp = operation || (typeof args?.operation === 'string' ? args.operation : '');
   const pageRec = asRecord(data?.page);
+  if (effectiveOp === 'coverage.gaps' && typeof pageRec?.returned === 'number' && Number.isFinite(pageRec.returned) && pageRec.returned >= 0) {
+    return Math.min(Math.trunc(pageRec.returned), 500);
+  }
+  if (!hasExplicitPageArgs(args)) return defaultLimit;
   const requested = Number(args?.payload?.limit) || Number(pageRec?.returned) || defaultLimit;
   return Math.max(1, Math.min(requested, 50));
 }
@@ -734,6 +798,61 @@ function attachInventoryMeta(summary: JsonRecord, data: JsonRecord, operation: s
     if (Array.isArray(data.next_unscanned_urls)) {
       summary.next_unscanned_urls = data.next_unscanned_urls.slice(0, 20);
     }
+    if (data.ep_bva_card !== undefined && data.ep_bva_card !== null) {
+      slimProjectionField(summary, 'ep_bva_card', data.ep_bva_card);
+    }
+  }
+}
+
+function slimCountMapOrValue(raw: unknown): unknown {
+  const rec = asRecord(raw);
+  if (!rec) return slimCompactValue(raw, 0);
+  const entries = Object.entries(rec);
+  const hasComplex = entries.some(([, v]) => Array.isArray(v) || isObject(v));
+  if (!hasComplex && entries.length <= 32) return rec;
+  const out: JsonRecord = {};
+  for (const [k, v] of entries.slice(0, 32)) {
+    out[k] = typeof v === 'number' || typeof v === 'boolean' ? v : slimCompactValue(v, 0);
+  }
+  if (entries.length > 32) {
+    out._total_keys = entries.length;
+    out._truncated = true;
+  }
+  return out;
+}
+
+function slimProjectionField(summary: JsonRecord, key: string, raw: unknown): void {
+  if (raw === undefined || raw === null) return;
+  if (Array.isArray(raw)) {
+    const capped = raw.length > COMPACT_LIST_CAP ? raw.slice(0, COMPACT_LIST_CAP) : raw;
+    summary[key] = capped.map((item) => slimCompactValue(item, 0));
+    if (raw.length > COMPACT_LIST_CAP) {
+      summary[`${key}_total`] = raw.length;
+      summary[`${key}_truncated`] = true;
+    }
+    return;
+  }
+  summary[key] = slimCompactValue(raw, 0);
+}
+
+function attachCoverageProjectionMeta(summary: JsonRecord, data: JsonRecord, operation: string, maxItems: number): void {
+  if (operation === 'coverage.status') {
+    slimProjectionField(summary, 'tree', data.tree);
+    slimProjectionField(summary, 'coverage_checklist', data.coverage_checklist);
+    slimProjectionField(summary, 'component_table_summary', data.component_table_summary);
+    if (typeof data.total_gaps === 'number') summary.total_gaps = data.total_gaps;
+    if (isObject(data.gaps_by_priority)) summary.gaps_by_priority = slimCountMapOrValue(data.gaps_by_priority);
+    if (isObject(data.gaps_by_category)) summary.gaps_by_category = slimCountMapOrValue(data.gaps_by_category);
+    if (Array.isArray(data.top_gaps)) {
+      summary.top_gaps = data.top_gaps.slice(0, maxItems).map(slimCompactEntry);
+      if (data.top_gaps.length > maxItems) {
+        summary.top_gaps_total = data.top_gaps.length;
+        summary.top_gaps_truncated = true;
+      }
+    }
+  } else if (operation === 'coverage.gaps') {
+    slimProjectionField(summary, 'coverage_checklist', data.coverage_checklist);
+    slimProjectionField(summary, 'component_table_summary', data.component_table_summary);
   }
 }
 
@@ -793,12 +912,17 @@ function slimCoverageResult(value: unknown, budget: BudgetProfile | number, args
     });
   }
   attachGatesAndPage(summary, data);
-  const maxItems = resolveCoverageSampleLimit(budget, args, data);
+  const maxItems = resolveCoverageSampleLimit(budget, args, data, value.operation);
   attachInventoryMeta(summary, data, value.operation);
+  attachCoverageProjectionMeta(summary, data, value.operation, maxItems);
+  const preserveFullGaps =
+    value.operation === 'coverage.gaps'
+    && (args?.payload?.compact_gaps === false || args?.payload?.compact_gaps === 'false');
   const list = pickCompactList(
     data,
     ['gaps', 'scenarios', 'pending_features', 'next_batch', 'cases', 'items', 'features', 'matrix', 'rows'],
     maxItems,
+    preserveFullGaps,
   );
   if (list) summary.sample = { kind: list.key, total: list.total, omitted: list.omitted, items: list.items };
   copyScalarSummaryFields(summary, data);
@@ -814,10 +938,11 @@ interface IssueGroup {
 }
 
 function groupDesignReviewIssues(issues: unknown[]): JsonRecord {
-  const errors = issues.filter((issue) => {
+  const errorOnly = issues.filter((issue) => {
     const rec = asRecord(issue);
     return !rec?.severity || rec.severity === 'error';
   });
+  const errors = errorOnly.length > 0 ? errorOnly : issues;
   const buckets = new Map<string, IssueGroup>();
   for (const rawIssue of errors) {
     const issue = asRecord(rawIssue);
@@ -841,7 +966,7 @@ function groupDesignReviewIssues(issues: unknown[]): JsonRecord {
       group.targets.push(targetId.trim());
     }
   }
-  const byCategory = [...buckets.values()].map((g) => {
+  const allCategories = [...buckets.values()].map((g) => {
     const sampleRec = asRecord(g.sample);
     return {
       ...(g.code ? { code: g.code } : {}),
@@ -851,24 +976,69 @@ function groupDesignReviewIssues(issues: unknown[]): JsonRecord {
       message: sampleRec ? (sampleRec.message || sampleRec.reason || '') : String(g.sample || ''),
     };
   });
-  const representatives = [...buckets.values()].map((g) => g.sample).slice(0, 10);
+  const byCategory = allCategories.slice(0, 12);
+  const representatives = [...buckets.values()].map((g) => g.sample).slice(0, 12);
   return {
     total_errors: errors.length,
-    category_count: byCategory.length,
+    category_count: allCategories.length,
     by_category: byCategory,
+    ...(allCategories.length > 12 ? { by_category_truncated: true } : {}),
     issues: representatives,
+    ...(buckets.size > 12 ? { issues_truncated: true } : {}),
   };
+}
+
+function attachDesignReviewBlockers(summary: JsonRecord, data: JsonRecord): void {
+  if (typeof data.gate_reason === 'string' && data.gate_reason.trim()) {
+    summary.gate_reason = truncateText(data.gate_reason.trim(), 300);
+  } else if (data.gate_reason !== undefined && data.gate_reason !== null) {
+    summary.gate_reason = slimCompactValue(data.gate_reason, 0);
+  }
+  if (Array.isArray(data.top_blockers) && data.top_blockers.length > 0) {
+    summary.top_blockers = data.top_blockers.slice(0, 12).map(slimCompactEntry);
+    if (data.top_blockers.length > 12) {
+      summary.top_blockers_total = data.top_blockers.length;
+      summary.top_blockers_truncated = true;
+    }
+  }
+  if (Array.isArray(data.blockers) && data.blockers.length > 0) {
+    summary.blockers = data.blockers.slice(0, 12).map(slimCompactEntry);
+    if (data.blockers.length > 12) {
+      summary.blockers_total = data.blockers.length;
+      summary.blockers_truncated = true;
+    }
+  }
+  const validationRec = asRecord(data.validation);
+  if (validationRec && !summary.validation) {
+    const rawList = Array.isArray(validationRec.issues)
+      ? validationRec.issues
+      : (Array.isArray(validationRec.errors)
+          ? validationRec.errors
+          : (Array.isArray(validationRec.blockers) ? validationRec.blockers : null));
+    if (rawList && rawList.length > 0) {
+      summary.validation = groupDesignReviewIssues(rawList);
+    } else {
+      summary.validation = slimCompactValue(validationRec, 0);
+    }
+  }
+  const quotaRec = asRecord(data.branch_quota);
+  if (Array.isArray(quotaRec?.gap_list) && quotaRec.gap_list.length > 0 && !summary.branch_quota_gaps) {
+    summary.branch_quota_gaps = quotaRec.gap_list.slice(0, 8);
+  }
 }
 
 function finishCoverageSummary(value: JsonRecord, data: JsonRecord, summary: JsonRecord): JsonRecord {
   const op = typeof value.operation === 'string' ? value.operation : '';
+  if (op === 'design.review') {
+    attachDesignReviewBlockers(summary, data);
+  }
   if (op === 'design.review' && data.approved === false) {
     const validationRec = asRecord(data.validation);
-    const issues = Array.isArray(validationRec?.issues) ? validationRec.issues : [];
-    summary.validation = groupDesignReviewIssues(issues);
-    const quotaRec = asRecord(data.branch_quota);
-    if (Array.isArray(quotaRec?.gap_list) && quotaRec.gap_list.length > 0) {
-      summary.branch_quota_gaps = quotaRec.gap_list.slice(0, 8);
+    const issues = Array.isArray(validationRec?.issues)
+      ? validationRec.issues
+      : (Array.isArray(validationRec?.errors) ? validationRec.errors : []);
+    if (issues.length > 0) {
+      summary.validation = groupDesignReviewIssues(issues);
     }
     summary.next_action = '按 validation.by_category 逐类修正问题与分支配额缺口后重审 design.review，获批前勿执行';
     return { ...value, data: summary };
@@ -1057,13 +1227,30 @@ function formatStepStatusBar(value: unknown, extraStepStatus: unknown = null, br
   const st = asRecord(extraStepStatus) ?? asRecord(value._step_status) ?? asRecord(value.step_status) ?? asRecord(dataRec?.step_status) ?? null;
   const sum = st || asRecord(dataRec?.summary) || asRecord(value.summary) || null;
   if (!sum) return '';
+  if (
+    !st
+    && !(
+      'published_cases' in sum
+      || 'design_cases' in sum
+      || 'executed_cases' in sum
+      || 'staged_cases' in sum
+      || 'unverified_writes' in sum
+      || 'can_stop' in sum
+      || 'gate' in sum
+      || 'phase' in sum
+    )
+  ) {
+    return '';
+  }
   const identityRec = asRecord(value.identity);
   const bindingRec = asRecord(dataRec?.binding);
+  const outcomeRec = asRecord(dataRec?.outcome);
   const proj = st?.project_id ?? identityRec?.project_id ?? bindingRec?.project_id ?? '未绑定';
   const phase = st?.phase ?? sum.phase ?? dataRec?.phase ?? null;
   const design = Number(sum.design_cases ?? 0);
   const executed = Number(sum.executed_cases ?? sum.published_cases ?? 0);
-  const published = Number(sum.published_cases ?? 0);
+  const publishedRaw = sum.published_cases ?? outcomeRec?.in_library ?? dataRec?.published_cases ?? sum.in_library ?? sum.cases_total ?? sum.total_cases ?? 0;
+  const published = Number(publishedRaw);
   const staged = Number(sum.staged_cases ?? 0);
   const writes = Number(sum.unverified_writes ?? value.draft_steps ?? 0);
   if (design === 0 && brief) return briefProgress(st, staged, published, writes);
@@ -1230,7 +1417,7 @@ function resolveRawJsonLimit(
     return Math.min(4200, taskLimit);
   }
   if (!hasExplicitPageArgs(args)) return summaryLimit;
-  const sampleLimit = resolveCoverageSampleLimit(budgetOrLimit, args, dataRec);
+  const sampleLimit = resolveCoverageSampleLimit(budgetOrLimit, args, dataRec, typeof valRec?.operation === 'string' ? valRec.operation : '');
   const needed = 1400 + sampleLimit * 260;
   return isTight ? Math.min(taskLimit, needed) : Math.min(24_000, Math.max(taskLimit, needed));
 }
@@ -1427,7 +1614,27 @@ const COMPACT_OUT_PRESERVE_KEYS = new Set([
   'error',
   'code',
   'message',
+  'report',
+  'requirement_deviations',
+  'outcome',
+  'documents',
+  'toc',
+  'entries',
+  'sections',
+  'data',
 ]);
+
+function stripCompactDropKeys(node: unknown): unknown {
+  if (Array.isArray(node)) return node.map(stripCompactDropKeys);
+  const rec = asRecord(node);
+  if (!rec) return node;
+  const cleaned: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rec)) {
+    if (COMPACT_DROP_KEYS.has(k)) continue;
+    cleaned[k] = stripCompactDropKeys(v);
+  }
+  return cleaned;
+}
 
 function slimCompactValue(node: unknown, depth: number = 0): unknown {
   if (typeof node === 'string') {
@@ -1435,14 +1642,28 @@ function slimCompactValue(node: unknown, depth: number = 0): unknown {
   }
   if (Array.isArray(node)) {
     const capped = node.length > COMPACT_LIST_CAP ? node.slice(0, COMPACT_LIST_CAP) : node;
-    return capped.map((item) => slimCompactValue(item, depth + 1));
+    const slimmed = capped.map((item) => slimCompactValue(item, depth + 1));
+    if (node.length > COMPACT_LIST_CAP) {
+      return { items: slimmed, total: node.length, truncated: true };
+    }
+    return slimmed;
   }
   const rec = asRecord(node);
-  if (!rec || depth >= 4) return node;
+  if (!rec) return node;
+  if (depth >= 4) {
+    const stripped = stripCompactDropKeys(rec) as Record<string, unknown>;
+    try {
+      const raw = JSON.stringify(stripped);
+      if (raw.length <= COMPACT_STR_MAX) return stripped;
+    } catch {
+      /* fall through to placeholder */
+    }
+    return `[truncated object: ${Object.keys(stripped).slice(0, 8).join(', ')}]`;
+  }
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(rec)) {
     if (COMPACT_DROP_KEYS.has(k)) continue;
-    if (Array.isArray(v) && COMPACT_LIST_KEYS.has(k) && v.length > COMPACT_LIST_CAP) {
+    if (Array.isArray(v) && (COMPACT_LIST_KEYS.has(k) || v.length > COMPACT_LIST_CAP) && v.length > COMPACT_LIST_CAP) {
       out[k] = v.slice(0, COMPACT_LIST_CAP).map((item) => slimCompactValue(item, depth + 1));
       out[`${k}_total`] = v.length;
       out[`${k}_truncated`] = true;
@@ -1453,11 +1674,141 @@ function slimCompactValue(node: unknown, depth: number = 0): unknown {
   return out;
 }
 
-function slimCompactEnvelope(value: unknown): unknown {
+function buildKnowledgeDocSlice(
+  rawDocs: unknown[],
+  maxDocs: number,
+  leavesPerDoc: number,
+): unknown[] {
+  return rawDocs.slice(0, maxDocs).map((rawDoc) => {
+    const doc = asRecord(rawDoc);
+    if (!doc) return rawDoc;
+    const leaves = Array.isArray(doc.leaves) ? doc.leaves : null;
+    const base: JsonRecord = {
+      ...(doc.id !== undefined ? { id: doc.id } : {}),
+      ...(doc.path !== undefined ? { path: doc.path } : {}),
+      ...(doc.title !== undefined ? { title: doc.title } : {}),
+      ...(doc.leaf_count !== undefined ? { leaf_count: doc.leaf_count } : {}),
+    };
+    if (leaves && leavesPerDoc > 0) {
+      base.leaves = leaves.slice(0, leavesPerDoc).map((rawLeaf) => {
+        const leaf = asRecord(rawLeaf);
+        if (!leaf) return rawLeaf;
+        return {
+          ...(leaf.section_id !== undefined ? { section_id: leaf.section_id } : {}),
+          ...(leaf.leaf_title !== undefined ? { leaf_title: truncateText(String(leaf.leaf_title), 60) } : {}),
+          ...(leaf.toc_path !== undefined ? { toc_path: truncateText(String(leaf.toc_path), 80) } : {}),
+          ...(leaf.offset !== undefined ? { offset: leaf.offset } : {}),
+          ...(leaf.length !== undefined ? { length: leaf.length } : {}),
+        };
+      });
+      if (leaves.length > leavesPerDoc) {
+        base.leaves_total = leaves.length;
+        base.leaves_truncated = true;
+      }
+    } else if (leaves && leaves.length > 0) {
+      base.leaves_total = leaves.length;
+      base.leaves_truncated = true;
+    }
+    return base;
+  });
+}
+
+function slimKnowledgePayload(dataRec: JsonRecord, jsonBudget: number = 4000): JsonRecord {
+  const targetLen = Math.max(300, jsonBudget - 180);
+  const rest: JsonRecord = {};
+  for (const key of ['toc', 'entries', 'sections']) {
+    if (dataRec[key] !== undefined && dataRec[key] !== null) {
+      slimProjectionField(rest, key, dataRec[key]);
+    }
+  }
+  for (const [k, v] of Object.entries(dataRec)) {
+    if (k === 'documents' || k === 'toc' || k === 'entries' || k === 'sections') continue;
+    if (COMPACT_DROP_KEYS.has(k)) continue;
+    rest[k] = slimCompactValue(v, 0);
+  }
+  if (!Array.isArray(dataRec.documents)) {
+    return { compact: true, ...rest };
+  }
+  const rawDocs = dataRec.documents;
+  const attempts: ReadonlyArray<readonly [number, number]> = [
+    [COMPACT_LIST_CAP, 12],
+    [COMPACT_LIST_CAP, 6],
+    [COMPACT_LIST_CAP, 3],
+    [COMPACT_LIST_CAP, 1],
+    [COMPACT_LIST_CAP, 0],
+    [12, 0],
+    [8, 0],
+    [5, 0],
+    [3, 0],
+    [1, 0],
+  ];
+  let best: JsonRecord = { compact: true, ...rest, documents: [] };
+  for (const [docCap, leafCap] of attempts) {
+    const maxDocs = Math.min(rawDocs.length, docCap);
+    const candidate: JsonRecord = {
+      compact: true,
+      documents: buildKnowledgeDocSlice(rawDocs, maxDocs, leafCap),
+      ...(rawDocs.length > maxDocs ? { documents_total: rawDocs.length, documents_truncated: true } : {}),
+      ...rest,
+    };
+    best = candidate;
+    if (JSON.stringify(candidate).length <= targetLen) break;
+  }
+  return best;
+}
+
+function slimReportBuildPayload(dataRec: JsonRecord): JsonRecord {
+  const reportRec = asRecord(dataRec.report);
+  const outcomeRec = asRecord(dataRec.outcome);
+  const reportId = dataRec.report_id ?? reportRec?.report_id ?? reportRec?.id;
+  const taskId = dataRec.task_id ?? reportRec?.task_id;
+  const reqDeviations = dataRec.requirement_deviations ?? outcomeRec?.requirement_deviations ?? reportRec?.requirement_deviations;
+  const baseSlim = asRecord(slimCompactValue(dataRec, 0)) ?? {};
+  const compactReport: JsonRecord | null = reportRec
+    ? {
+        ...(reportId !== undefined ? { report_id: reportId } : {}),
+        ...(taskId !== undefined ? { task_id: taskId } : {}),
+        ...(reportRec.status !== undefined ? { status: reportRec.status } : {}),
+        ...(reportRec.summary !== undefined ? { summary: slimCompactValue(reportRec.summary, 0) } : {}),
+        ...(reportRec.companion_sheets !== undefined ? { companion_sheets: reportRec.companion_sheets } : {}),
+        ...(reportRec.requirement_deviations !== undefined ? { requirement_deviations: slimCompactValue(reportRec.requirement_deviations, 0) } : {}),
+        ...(reportRec.delivery !== undefined ? { delivery: slimCompactValue(reportRec.delivery, 0) } : {}),
+      }
+    : null;
+  return {
+    compact: true,
+    ...baseSlim,
+    ...(reportId !== undefined ? { report_id: reportId } : {}),
+    ...(taskId !== undefined ? { task_id: taskId } : {}),
+    ...(reqDeviations !== undefined ? { requirement_deviations: slimCompactValue(reqDeviations, 0) } : {}),
+    ...(outcomeRec ? { outcome: slimCompactValue(outcomeRec, 0) } : {}),
+    ...(compactReport ? { report: compactReport } : {}),
+  };
+}
+
+function slimCompactEnvelope(
+  value: unknown,
+  budget: BudgetProfile | number = MAX_TOOL_TEXT_CHARS,
+  args: ToolArgs | null = null,
+  jsonBudget: number = 4000,
+): unknown {
   const valRec = asRecord(value);
   if (!valRec) return value;
   const dataRec = asRecord(valRec.data);
   if (!dataRec) return slimCompactValue(valRec, 0);
+  const isKnowledge = valRec.resource === 'knowledge' || args?.resource === 'knowledge';
+  if (isKnowledge && (dataRec.documents !== undefined || dataRec.toc !== undefined || dataRec.entries !== undefined || dataRec.sections !== undefined)) {
+    return { ...valRec, data: slimKnowledgePayload(dataRec, jsonBudget) };
+  }
+  const isReportBuild = valRec.operation === 'report.build' || args?.operation === 'report.build';
+  if (isReportBuild) {
+    return { ...valRec, data: slimReportBuildPayload(dataRec) };
+  }
+  const isOperationRead = valRec.resource === 'operation' || args?.resource === 'operation';
+  if (isOperationRead && dataRec.operation === 'design.review' && asRecord(dataRec.data)) {
+    const inner = slimCoverageResult(dataRec, budget, args);
+    return { ...valRec, data: inner };
+  }
   const slimData = slimCompactValue(dataRec, 0);
   const slimDataRec = asRecord(slimData);
   return {
@@ -1473,7 +1824,8 @@ function renderWithGate(
   brief: boolean = false,
   args: ToolArgs | null = null,
   isBrowser: boolean = false,
-): TextContentBlock[] {
+  offloadCallId: string | null = null,
+): { blocks: TextContentBlock[]; truncated: boolean; artifactRef?: string } {
   const valRec = asRecord(value);
   const isCoverage = Boolean(valRec && typeof valRec.operation === 'string' && COVERAGE_OPERATION_SET.has(valRec.operation));
   const valData = asRecord(valRec?.data);
@@ -1511,11 +1863,13 @@ function renderWithGate(
       || args?.resource === 'operation'
       || args?.operation === 'case.submit'
       || args?.operation === 'run.start'
+      || args?.operation === 'report.build'
       || valRec.resource === 'report'
       || valRec.resource === 'knowledge'
       || valRec.resource === 'operation'
       || valRec.operation === 'case.submit'
       || valRec.operation === 'run.start'
+      || valRec.operation === 'report.build'
     ),
   );
   const statusBar = formatStepStatusBar(value, extraStepStatus, brief);
@@ -1530,15 +1884,40 @@ function renderWithGate(
 
   const taskBudget = typeof budgetOrLimit === 'number' ? budgetOrLimit : (budgetOrLimit?.task ?? MAX_TOOL_TEXT_CHARS);
   const baseRawLimit = resolveRawJsonLimit(isCoverage, budgetOrLimit, args, value);
+  const isExplicitCompactFalse = Boolean(
+    payloadObj?.compact_gaps === false
+    || payloadObj?.compact_gaps === 'false'
+    || queryObj?.compact_gaps === false
+    || queryObj?.compact_gaps === 'false',
+  );
   const rawLimit = valRec?.operation === 'coverage.gaps'
-    ? Math.min(Math.max(baseRawLimit, 4500), taskBudget)
+    ? Math.min(Math.max(baseRawLimit, isExplicitCompactFalse ? 6000 : 4500), taskBudget)
     : ((isRunRead || isCompactResourceOrOp) ? Math.min(baseRawLimit, 4000) : baseRawLimit);
-  const jsonBudget = Math.max(256, Math.min(rawLimit, MAX_TOOL_TEXT_CHARS - trailer.length));
-  const projected = isCoverage
-    ? slimCoverageResult(value, budgetOrLimit, args)
-    : (isRunRead
-        ? slimRunResult(value)
-        : (isCompactResourceOrOp ? slimCompactEnvelope(value) : slimPageView(value, args)));
+  const rawSerializedLen = (() => {
+    try { return typeof value === 'string' ? value.length : JSON.stringify(value).length; } catch { return 0; }
+  })();
+  const effectiveRawLimit = wantFull ? Math.min(rawLimit, FULL_SAFE_CAP_CHARS) : rawLimit;
+  const jsonBudget = Math.max(256, Math.min(effectiveRawLimit, MAX_TOOL_TEXT_CHARS - trailer.length));
+  let artifactRef: string | undefined;
+  let fullCapped = false;
+  let projectedSource: unknown = value;
+  if (wantFull && valRec && rawSerializedLen > FULL_SAFE_CAP_CHARS) {
+    fullCapped = true;
+    artifactRef = offloadPluginTelemetryArtifact(offloadCallId ?? randomUUID(), value) ?? undefined;
+    const slimmed = isCoverage
+      ? slimCoverageResult(value, budgetOrLimit, args)
+      : (isBrowser ? slimPageView(value, args) : slimCompactEnvelope(value, budgetOrLimit, args, jsonBudget));
+    projectedSource = artifactRef && isObject(slimmed)
+      ? { ...slimmed, artifact_ref: artifactRef, truncated: true }
+      : slimmed;
+  }
+  const projected = fullCapped
+    ? projectedSource
+    : (isCoverage
+        ? slimCoverageResult(value, budgetOrLimit, args)
+        : (isRunRead
+            ? slimRunResult(value)
+            : (isCompactResourceOrOp ? slimCompactEnvelope(value, budgetOrLimit, args, jsonBudget) : slimPageView(value, args))));
   const base = typeof projected === 'string'
     ? truncateText(projected, jsonBudget)
     : fitJsonObject(
@@ -1547,12 +1926,25 @@ function renderWithGate(
         isBrowser
           ? { preserveKeys: BROWSER_PRESERVE_KEYS }
           : (isCoverage
-              ? { preserveKeys: COVERAGE_PRESERVE_KEYS }
+              ? (valRec?.operation === 'coverage.gaps'
+                  ? { preserveKeys: COVERAGE_GAPS_PRESERVE_KEYS, dropMetaBeforeSample: true }
+                  : { preserveKeys: COVERAGE_PRESERVE_KEYS })
               : (isRunRead
                   ? { preserveKeys: RUN_PRESERVE_KEYS }
                   : (isCompactResourceOrOp ? { preserveKeys: COMPACT_OUT_PRESERVE_KEYS } : undefined))),
       );
-  return [{ type: 'text', text: base + trailer }];
+  const truncated = fullCapped
+    || base.includes('…[truncated')
+    || base.includes('[truncated object:')
+    || base.includes('中间省略')
+    || base.includes('_truncated":true')
+    || base.includes('"truncated":true')
+    || (rawSerializedLen > base.length * 1.05 && base.length >= jsonBudget - 64);
+  return {
+    blocks: [{ type: 'text', text: base + trailer }],
+    truncated,
+    ...(artifactRef ? { artifactRef } : {}),
+  };
 }
 
 function stepFingerprint(args: ToolArgs | null, value: unknown): string {
@@ -1604,11 +1996,264 @@ function resolveRenderBudget(args: ToolArgs | null, value: unknown, store: Statu
   return contextBudget(store.lastAgent, store.ctx) as BudgetProfile;
 }
 
+function safeJsonString(value: unknown): string {
+  try {
+    return typeof value === 'string' ? value : JSON.stringify(value ?? null);
+  } catch {
+    return '';
+  }
+}
+
+function readAgentSessionId(agent: ToolAgent | undefined): string | null {
+  const session = asRecord(agent?.session);
+  return typeof session?.id === 'string' && session.id.trim() ? session.id.trim() : null;
+}
+
+function readAgentId(agent: ToolAgent | undefined): string | null {
+  if (typeof agent?.agentId === 'string' && agent.agentId.trim()) return agent.agentId.trim();
+  if (typeof agent?.id === 'string' && agent.id.trim()) return agent.id.trim();
+  const session = asRecord(agent?.session);
+  return typeof session?.agentId === 'string' && session.agentId.trim() ? session.agentId.trim() : null;
+}
+
+function readHostTokens(agent: ToolAgent | undefined, store: StatusStore): number | null {
+  try {
+    const getter = store.ctx?.get;
+    const meter = typeof getter === 'function' ? getter('tokenMeter') : null;
+    const measured = meter?.measure?.(agent?.session as Parameters<typeof contextBudget>[0] extends { session?: infer S } ? S : never);
+    return typeof measured?.totalTokens === 'number' && Number.isFinite(measured.totalTokens) ? measured.totalTokens : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractToolRequestId(args: ToolArgs | null): string | null {
+  if (!args) return null;
+  if (typeof args.request_id === 'string' && args.request_id.trim()) return args.request_id.trim();
+  const queryRec = asRecord(args.query);
+  if (typeof queryRec?.request_id === 'string' && queryRec.request_id.trim()) return queryRec.request_id.trim();
+  return null;
+}
+
+function buildScopedRequestKey(sessionScope: string, tool: string, operation: string, requestId: string): string {
+  return `${sessionScope}|${tool}|${operation}|${requestId}`;
+}
+
+function beginCallSpan(tool: string, args: ToolArgs, agent: ToolAgent | undefined, store: StatusStore): CallSpan {
+  store.roundCounter += 1;
+  const inputText = safeJsonString(args);
+  const operation = tool === 'autoskill_read'
+    ? String(args?.resource ?? 'read')
+    : (tool === 'autoskill_task'
+        ? String(args?.operation ?? 'task')
+        : (Array.isArray(args?.args) && args.args[0] !== undefined ? String(args.args[0]) : 'raw'));
+  const requestId = extractToolRequestId(args);
+  const targetKey = tool === 'autoskill_browser' && Array.isArray(args?.args)
+    ? `${String(args?.session ?? '')}|${String(args.args[0] ?? '')}|${String(args.args[1] ?? '')}`
+    : null;
+  const budgetRec = asRecord(contextBudget(agent, store.ctx));
+  const payloadRec = asRecord(args?.payload);
+  return {
+    call_id: randomUUID(),
+    started_at: new Date().toISOString(),
+    started_perf: performance.now(),
+    tool,
+    operation,
+    request_id: requestId,
+    target_key: targetKey,
+    host_session_id: readAgentSessionId(agent),
+    task_session_id: typeof payloadRec?.task_session_id === 'string' ? payloadRec.task_session_id : null,
+    agent_id: readAgentId(agent),
+    project_id: typeof args?.project_id === 'string'
+      ? args.project_id
+      : (typeof payloadRec?.project_id === 'string' ? payloadRec.project_id : null),
+    phase: null,
+    round: store.roundCounter,
+    input_bytes: Buffer.byteLength(inputText, 'utf8'),
+    est_input_tokens: estimateTokens(inputText),
+    raw_output_bytes: 0,
+    est_raw_output_tokens: 0,
+    context_used_tokens: readHostTokens(agent, store),
+    context_window_tokens: typeof budgetRec?.contextWindow === 'number' ? budgetRec.contextWindow : null,
+    budget_strategy: typeof budgetRec?.strategy === 'string' ? budgetRec.strategy : null,
+    ok: true,
+    error_code: null,
+    failure_reason: null,
+    emitted: false,
+  };
+}
+
+function emitSpan(span: CallSpan, outputText: string, truncated: boolean, artifactRef?: string): void {
+  if (span.emitted) return;
+  span.emitted = true;
+  const outputBytes = Buffer.byteLength(outputText, 'utf8');
+  recordPluginTelemetry({
+    call_id: span.call_id,
+    started_at: span.started_at,
+    hop: 'plugin',
+    host_session_id: span.host_session_id,
+    task_session_id: span.task_session_id,
+    session_id: span.host_session_id ?? span.task_session_id,
+    agent_id: span.agent_id,
+    project_id: span.project_id,
+    phase: span.phase,
+    round: span.round,
+    tool: span.tool,
+    operation: span.operation,
+    action: span.operation,
+    request_id: span.request_id,
+    target_key: span.target_key,
+    duration_ms: Math.max(0, performance.now() - span.started_perf),
+    ...(span.backend_ms !== undefined ? { backend_ms: span.backend_ms } : {}),
+    ...(span.http_status !== undefined ? { http_status: span.http_status } : {}),
+    input_bytes: span.input_bytes,
+    raw_output_bytes: span.raw_output_bytes > 0 ? span.raw_output_bytes : outputBytes,
+    output_bytes: outputBytes,
+    est_input_tokens: span.est_input_tokens,
+    est_output_tokens: estimateTokens(outputText),
+    est_raw_output_tokens: span.est_raw_output_tokens || estimateTokens(outputText),
+    context_used_tokens: span.context_used_tokens,
+    host_tokens: span.context_used_tokens,
+    context_window_tokens: span.context_window_tokens,
+    budget_strategy: span.budget_strategy,
+    ok: span.ok,
+    error_code: span.error_code,
+    failure_reason: span.failure_reason,
+    truncated,
+    ...(artifactRef ? { artifact_ref: artifactRef } : {}),
+  });
+}
+
+function setBoundedSpanMap(map: Map<string, CallSpan>, key: string, span: CallSpan): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, span);
+  while (map.size > MAX_TELEMETRY_FALLBACK) {
+    const oldest = map.entries().next().value as [string, CallSpan] | undefined;
+    if (!oldest) break;
+    map.delete(oldest[0]);
+    if (!oldest[1].emitted) {
+      // Do not mark emitted=true here: the span may still be correlated via WeakMap when render() runs.
+      evictedUnrenderedSpans += 1;
+    }
+  }
+}
+
+export function getEvictedUnrenderedSpanCount(): number {
+  return evictedUnrenderedSpans;
+}
+
+function completeSpanSuccess(span: CallSpan, args: ToolArgs, rawRes: unknown, cleanRes: unknown, store: StatusStore): void {
+  const rawText = safeJsonString(rawRes);
+  const tMeta = getTransportMeta(rawRes);
+  span.raw_output_bytes = tMeta?.raw_output_bytes ?? Buffer.byteLength(rawText, 'utf8');
+  span.est_raw_output_tokens = estimateTokens(rawText);
+  if (tMeta) {
+    span.backend_ms = tMeta.backend_ms;
+    span.http_status = tMeta.http_status;
+  }
+  const cleanRec = asRecord(cleanRes);
+  const identityRec = asRecord(cleanRec?.identity);
+  const dataRec = asRecord(cleanRec?.data);
+  const stepRec = asRecord(asRecord(rawRes)?._step_status) ?? asRecord(cleanRec?.step_status);
+  if (!span.project_id) {
+    const pid = identityRec?.project_id ?? stepRec?.project_id;
+    if (typeof pid === 'string' && pid) span.project_id = pid;
+  }
+  if (!span.task_session_id) {
+    const tid = identityRec?.task_session_id ?? stepRec?.task_session_id;
+    if (typeof tid === 'string' && tid) span.task_session_id = tid;
+  }
+  const phase = stepRec?.phase ?? dataRec?.phase ?? dataRec?.lifecycle_phase;
+  if (typeof phase === 'string' && phase) span.phase = phase;
+  const failedState = cleanRec?.ok === false || cleanRec?.request_state === 'failed';
+  if (failedState) {
+    span.ok = false;
+    const errRec = asRecord(cleanRec?.error);
+    span.error_code = typeof errRec?.code === 'string'
+      ? errRec.code
+      : (typeof cleanRec?.code === 'string' ? cleanRec.code : 'tool_error');
+    const errMsg = errRec?.message ?? cleanRec?.error ?? cleanRec?.reason;
+    span.failure_reason = errMsg !== undefined && errMsg !== null ? String(errMsg) : span.error_code;
+  }
+  if (args && typeof args === 'object') store.telemetryByArgs.set(args, span);
+  if (cleanRes && typeof cleanRes === 'object') store.telemetryByResult.set(cleanRes, span);
+  if (span.request_id) {
+    const sessionScope = span.host_session_id ?? span.task_session_id ?? 'global';
+    const reqKey = buildScopedRequestKey(sessionScope, span.tool, span.operation, span.request_id);
+    span.reqKey = reqKey;
+    setBoundedSpanMap(store.telemetryByRequestId, reqKey, span);
+  }
+  const fp = stepFingerprint(args, cleanRes);
+  if (fp) {
+    span.fpKey = fp;
+    setBoundedSpanMap(store.telemetryByFingerprint, fp, span);
+  }
+}
+
+function completeSpanFailure(span: CallSpan, error: unknown): void {
+  span.ok = false;
+  const errRec = asRecord(error);
+  span.error_code = typeof errRec?.code === 'string'
+    ? errRec.code
+    : (error instanceof Error ? error.name : 'tool_error');
+  span.failure_reason = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+  emitSpan(span, '', false);
+}
+
+function consumeSpanForRender(args: ToolArgs | null, value: unknown, store: StatusStore): CallSpan | null {
+  let span: CallSpan | null = null;
+  if (args && typeof args === 'object' && store.telemetryByArgs.has(args)) {
+    span = store.telemetryByArgs.get(args) ?? null;
+  } else if (value && typeof value === 'object' && store.telemetryByResult.has(value)) {
+    span = store.telemetryByResult.get(value) ?? null;
+  } else {
+    const reqId = extractToolRequestId(args);
+    if (reqId) {
+      const valRec = asRecord(value);
+      const idRec = asRecord(valRec?.identity);
+      const payloadRec = asRecord(args?.payload);
+      const queryRec = asRecord(args?.query);
+      const sessionScope =
+        (typeof idRec?.host_session_id === 'string' && idRec.host_session_id.trim())
+        || (typeof idRec?.task_session_id === 'string' && idRec.task_session_id.trim())
+        || (typeof payloadRec?.task_session_id === 'string' && payloadRec.task_session_id.trim())
+        || (typeof queryRec?.task_session_id === 'string' && queryRec.task_session_id.trim())
+        || '';
+      if (sessionScope) {
+        const isRead = typeof args?.resource === 'string';
+        const isTask = typeof args?.operation === 'string';
+        const reqKey = isTask
+          ? buildScopedRequestKey(sessionScope, 'autoskill_task', String(args?.operation), reqId)
+          : (isRead ? buildScopedRequestKey(sessionScope, 'autoskill_read', String(args?.resource), reqId) : '');
+        if (reqKey && store.telemetryByRequestId.has(reqKey)) {
+          span = store.telemetryByRequestId.get(reqKey) ?? null;
+        }
+      }
+    }
+  }
+  if (!span) {
+    const fp = stepFingerprint(args, value);
+    if (fp && store.telemetryByFingerprint.has(fp)) {
+      span = store.telemetryByFingerprint.get(fp) ?? null;
+    }
+  }
+  if (span) {
+    if (span.reqKey) store.telemetryByRequestId.delete(span.reqKey);
+    if (span.fpKey) store.telemetryByFingerprint.delete(span.fpKey);
+  }
+  return span;
+}
+
 function createTaskOutput(store: StatusStore) {
   return {
     schema: { type: 'object', properties: { version: { type: 'integer' }, request_state: { type: 'string' },
       operation: { type: 'string' }, identity: { type: 'object' } }, required: ['version', 'request_state', 'operation', 'identity'], additionalProperties: true },
-    render: (args: ToolArgs | null, value: unknown): TextContentBlock[] => renderWithGate(value, lookupStepStatus(args, value, store), resolveRenderBudget(args, value, store), false, args, false),
+    render: (args: ToolArgs | null, value: unknown): TextContentBlock[] => {
+      const span = consumeSpanForRender(args, value, store);
+      const rendered = renderWithGate(value, lookupStepStatus(args, value, store), resolveRenderBudget(args, value, store), false, args, false, span?.call_id ?? null);
+      if (span) emitSpan(span, rendered.blocks.map((b) => b.text).join('\n'), rendered.truncated, rendered.artifactRef);
+      return rendered.blocks;
+    },
     presentationMeta: (_args: ToolArgs | null, value: unknown): JsonRecord => {
       const rec = asRecord(value);
       const identity = asRecord(rec?.identity);
@@ -1628,14 +2273,18 @@ function createBrowserOutput(store: StatusStore) {
       const limit = typeof valRec?.view_chars === 'number' && Number.isInteger(valRec.view_chars) && valRec.view_chars > 0
         ? Math.min(valRec.view_chars, pageLimit)
         : pageLimit;
-      return renderWithGate(
+      const span = consumeSpanForRender(args, value, store);
+      const rendered = renderWithGate(
         { ...valRec, view_chars: limit },
         lookupStepStatus(args, value, store),
         limit + 900,
         Array.isArray(args?.args) && !['open', 'navigate', 'goto'].includes(String(args.args[0])),
         args,
         true,
+        span?.call_id ?? null,
       );
+      if (span) emitSpan(span, rendered.blocks.map((b) => b.text).join('\n'), rendered.truncated, rendered.artifactRef);
+      return rendered.blocks;
     },
     presentationMeta: (args: ToolArgs | null): JsonRecord => ({ autoskill: { version: 1, operation: 'browser.' + String(args?.args?.[0] ?? 'raw') } }),
   };
@@ -1699,12 +2348,17 @@ export function toolDefinitions(service: ToolService, ctx: Parameters<typeof con
     byArgs: new WeakMap<object, JsonRecord>(),
     byResult: new WeakMap<object, JsonRecord>(),
     byFingerprint: new Map<string, JsonRecord>(),
+    telemetryByArgs: new WeakMap<object, CallSpan>(),
+    telemetryByResult: new WeakMap<object, CallSpan>(),
+    telemetryByRequestId: new Map<string, CallSpan>(),
+    telemetryByFingerprint: new Map<string, CallSpan>(),
+    roundCounter: 0,
   };
   const output = createTaskOutput(statusStore);
   const browserOutput = createBrowserOutput(statusStore);
   return [{
     name: 'autoskill_read',
-    description: '只读查询 context/run/report/operation/knowledge；knowledge 按需查项目历史路径、业务流与避坑知识（传 q 搜关键词、toc=true 看目录大纲、file 配合 section_id/heading 精确读章节或 offset/length 分段读，不传列目录）；report 核验文件供 present 交付。',
+    description: '只读查询 context/run/report/operation/knowledge；knowledge 支持 q/toc/file+section_id|heading|offset,length；report 核验文件供 present。',
     parameters: {
       type: 'object',
       properties: {
@@ -1729,15 +2383,15 @@ export function toolDefinitions(service: ToolService, ctx: Parameters<typeof con
             runs_cursor: { type: 'string' },
             revision_only: { type: 'boolean' },
             delivery: { type: 'string', enum: ['initial', 'final'] },
-            task_id: { type: 'string', description: '原始任务编号，核对报告归属。' },
-            q: { type: 'string', description: '仅 knowledge：按关键词全文搜索项目知识库。' },
-            file: { type: 'string', description: '仅 knowledge：按文件名读取知识正文（如 routes.md、flows.md、quirks.md）。' },
-            offset: { type: 'integer', description: '仅 knowledge：分段读取起始字符偏移。' },
-            length: { type: 'integer', description: '仅 knowledge：单次读取字符长度（默认 4000）。' },
-            query: { type: 'string', description: '仅 knowledge：按文件名子串过滤列表。' },
-            section_id: { type: 'string', description: '仅 knowledge：配合 file 按章节 ID 精确读取单个叶子章节。' },
-            heading: { type: 'string', description: '仅 knowledge：配合 file 按章节标题精确读取单个叶子章节。' },
-            toc: { type: 'boolean', description: '仅 knowledge：设为 true 返回项目（或指定 file）的目录大纲与叶子章节索引。' },
+            task_id: { type: 'string', description: '核对报告归属。' },
+            q: { type: 'string', description: 'knowledge：全文检索。' },
+            file: { type: 'string', description: 'knowledge：文件名（routes.md/quirks.md）。' },
+            offset: { type: 'integer', description: 'knowledge：起始偏移。' },
+            length: { type: 'integer', description: 'knowledge：读取长度（默认 4000）。' },
+            query: { type: 'string', description: 'knowledge：文件名过滤。' },
+            section_id: { type: 'string', description: 'knowledge：章节 ID。' },
+            heading: { type: 'string', description: 'knowledge：章节标题。' },
+            toc: { type: 'boolean', description: 'knowledge：目录索引。' },
           },
           additionalProperties: true,
         },
@@ -1747,31 +2401,38 @@ export function toolDefinitions(service: ToolService, ctx: Parameters<typeof con
     },
     output,
     async execute(args: ToolArgs, exec: ToolExec) {
-      validate(args, 'resource', READ_RESOURCES, ['resource', 'binding_id', 'query']);
-      hostSessionId(exec.agent);
-      rememberInvocationBudget(args, exec.agent, statusStore);
-      const rawRes = await service.read(exec.agent, args, exec.signal);
-      const cleanRes = canonical(rawRes);
-      rememberInvocationBudget(args, exec.agent, statusStore, cleanRes);
-      rememberStepStatus(args, rawRes, cleanRes, statusStore);
-      return cleanRes;
+      const span = beginCallSpan('autoskill_read', args, exec.agent, statusStore);
+      try {
+        validate(args, 'resource', READ_RESOURCES, ['resource', 'binding_id', 'query']);
+        hostSessionId(exec.agent);
+        rememberInvocationBudget(args, exec.agent, statusStore);
+        const rawRes = await service.read(exec.agent, args, exec.signal);
+        const cleanRes = canonical(rawRes);
+        rememberInvocationBudget(args, exec.agent, statusStore, cleanRes);
+        rememberStepStatus(args, rawRes, cleanRes, statusStore);
+        completeSpanSuccess(span, args, rawRes, cleanRes, statusStore);
+        return cleanRes;
+      } catch (error: unknown) {
+        completeSpanFailure(span, error);
+        throw error;
+      }
     },
     isConcurrencySafe: (args: ToolArgs): boolean => args?.resource === 'context' || args?.resource === 'knowledge',
     presentCall: (args: ToolArgs) => presentation(args),
     presentResult: (args: ToolArgs, result: ToolResult) => presentation(args, result),
   }, {
     name: 'autoskill_task',
-    description: '覆盖驱动任务操作（每次新调用用唯一 request_id，同参数超时重试沿用，改参数请换新键；project_id 默认省略，严禁传 dsh-* 会话 ID 或中文名）：先用 inventory.scan 盘点功能清单并用 inventory.next 取下一待测项（用户给了用例表或需求文档先调 scope.set）；正式执行前先调 design.generate → design.review 完成测试设计评审（遗漏场景用 design.append 追加）；登录成功后调 1 次 case.submit(as_login:true)，再按设计逐条在 autoskill_browser 操作并 ["assert",...] 后立即 case.submit（DSH 下禁传 actions/assertions；断言没通过且确认产品缺陷时加 bug）；用 coverage.status / coverage.gaps 核对覆盖缺口；沉淀站点坑点、弹窗/iframe 规则或业务约束用 knowledge.upsert；回归前调 regression.prepare，全部测完调 report.build 生成 14 列 Excel、测试报告与 Bug 清单。',
+    description: '覆盖驱动任务操作（project_id 默认省略，禁传 dsh-* 或中文名）：scope.set → inventory.scan/next → design.generate/review/append → case.submit（登录后 as_login:true；DSH 禁传 actions/assertions；缺陷加 bug，偏差加 deviation）→ coverage.status/gaps → knowledge.upsert → regression.prepare → report.build。',
     parameters: {
       type: 'object',
       properties: {
         operation: { type: 'string', enum: MODEL_TASK_OPERATIONS },
         binding_id: { type: 'string' },
-        request_id: { type: 'string', description: '每次新调用换一个 request_id（如 s1、s2、s3 递增）；同参数超时重试沿用原值。' },
+        request_id: { type: 'string', description: '新调用递增唯一值；同参数重试沿用。' },
         payload: {
           type: 'object',
           properties: {
-            project_id: { type: 'string', description: '通常省略以复用绑定项目；严禁传 dsh-* 会话 ID 或中文名。' },
+            project_id: { type: 'string', description: '默认省略；禁传 dsh-* 或中文名。' },
             binding_id: { type: 'string' },
             binding_token: { type: 'string' },
             host_session_id: { type: 'string' },
@@ -1781,19 +2442,25 @@ export function toolDefinitions(service: ToolService, ctx: Parameters<typeof con
             cycle_id: { type: 'string' },
             label: { type: 'string' },
             expected_revision: { type: 'integer' },
-            case_id: { type: 'string', description: '目标用例 ID。' },
+            case_id: { type: 'string', description: '用例 ID。' },
             module: { type: 'string' },
-            title: { type: 'string', description: '用例标题或 knowledge.upsert 知识条目标题。' },
-            content: { type: 'string', description: '仅 knowledge.upsert：核实后的站点规则、坑点或路径要点（严禁包含凭据）。' },
-            route: { type: 'string', description: '仅 knowledge.upsert：关联页面路由或路径前缀（如 /orders）。' },
-            kind: { type: 'string', description: '用例类型（ui/api）或 knowledge.upsert 条目类型（如 modal_dismiss / frame_map / nav_prefix / product_bug / ai_note）。' },
+            title: { type: 'string', description: '用例或 knowledge.upsert 标题。' },
+            content: { type: 'string', description: 'knowledge.upsert：规则/坑点（禁凭据）。' },
+            route: { type: 'string', description: 'knowledge.upsert：路由前缀。' },
+            kind: { type: 'string', description: 'ui/api 或 knowledge.upsert 类型。' },
             preconditions: { type: 'string' },
             steps: { type: 'array', items: { type: 'string' } },
             expected: { type: 'array', items: { type: 'string' } },
             plan: { type: ['string', 'object'] },
-            bug: { type: 'string', description: '仅 case.submit：断言没通过且确认是产品缺陷时，写实际现象；页面正常时不要传。' },
+            bug: { type: 'string', description: 'case.submit：缺陷现象。' },
+            deviation: { type: 'boolean', description: 'case.submit：需求偏差传 true。' },
+            deviation_type: { type: 'string', enum: ['requirement_mismatch', 'constraint_conflict', 'unimplemented_requirement', 'undocumented_behavior'], description: 'case.submit：偏差类型。' },
+            req_id: { type: 'string', description: 'case.submit：需求 ID。' },
+            req_expected: { type: 'string', description: 'case.submit：需求预期。' },
+            observed_actual: { type: 'string', description: 'case.submit：实测现象。' },
+            evidence_ref: { type: 'string', description: 'case.submit：证据引用。' },
             as_login: { type: 'boolean' },
-            no_login: { type: 'boolean', description: '仅 case.submit，登录前校验或公开页无需登录前置时传 true。' },
+            no_login: { type: 'boolean', description: 'case.submit：免登录前置。' },
             update: { type: 'string' },
             update_expected: { type: 'boolean' },
             wait: { type: ['boolean', 'number'] },
@@ -1806,17 +2473,17 @@ export function toolDefinitions(service: ToolService, ctx: Parameters<typeof con
             verify: { type: 'boolean' },
             requirement: { type: 'string' },
             delivery_dir: { type: 'string' },
-            items: { type: 'array', items: { type: 'string' }, description: '仅 scope.set：要测的条目标题，一条一个。' },
-            file: { type: 'string', description: 'scope.set 时传用户给的用例表（.xlsx）或需求文档（.docx/.md/.txt）的绝对路径；knowledge.upsert 时传目标知识库文件名（如 quirks.md / routes.md / flows.md / business-rules.md）。' },
+            items: { type: 'array', items: { type: 'string' }, description: 'scope.set：待测条目。' },
+            file: { type: 'string', description: 'knowledge.upsert 文件名；scope.set 文档/用例表绝对路径。' },
             offset: { type: 'integer' },
             append: { type: 'boolean' },
-            item: { type: 'integer', description: '仅 case.submit：本条对应清单里的第几条。' },
-            reason: { type: 'string', description: '仅 report.build：页面确实没有某项增删改查功能或无法测试时，写明原因。' },
-            design_version: { type: ['integer', 'string'], description: '设计版本号（design.review / design.append / regression.prepare）。' },
-            design_hash: { type: 'string', description: '设计摘要哈希，用于评审锁定与压缩恢复核对。' },
-            feature_id: { type: 'string', description: '目标功能 ID（含 case.submit 的冻结功能）。' },
-            scenario_id: { type: 'string', description: 'case.submit 对应的冻结场景 ID。' },
-            covers: { type: 'array', items: { type: 'string' }, description: '仅 case.submit：单条综合用例同时覆盖的多个场景或边界 ID。' },
+            item: { type: 'integer', description: 'case.submit：清单序号。' },
+            reason: { type: 'string', description: 'report.build：不可测原因。' },
+            design_version: { type: ['integer', 'string'], description: '设计版本。' },
+            design_hash: { type: 'string', description: '设计哈希。' },
+            feature_id: { type: 'string', description: '功能 ID。' },
+            scenario_id: { type: 'string', description: '场景 ID。' },
+            covers: { type: 'array', items: { type: 'string' }, description: 'case.submit：覆盖的场景/边界 ID。' },
             boundary_ids: { type: 'array', items: { type: 'string' } },
             equivalence_ids: { type: 'array', items: { type: 'string' } },
             requirement_ids: { type: 'array', items: { type: 'string' } },
@@ -1824,18 +2491,18 @@ export function toolDefinitions(service: ToolService, ctx: Parameters<typeof con
             claim: { type: 'boolean' },
             claim_more: { type: 'boolean' },
             agent_id: { type: 'string' },
-            feature_ids: { type: 'array', items: { type: 'string' }, description: '按功能 ID 列表过滤缺口或设计项（如 ["F04", "F37", "F59"]）。' },
-            priority: { type: 'string', description: '按单个优先级过滤（如 P0 / P1 / P2）。' },
-            priorities: { type: 'array', items: { type: 'string' }, description: '按多个优先级过滤（如 ["P0", "P1"]）。' },
-            category: { type: 'string', description: '按缺口或场景分类过滤。' },
-            categories: { type: 'array', items: { type: 'string' }, description: '按多个缺口或场景分类过滤。' },
+            feature_ids: { type: 'array', items: { type: 'string' }, description: '功能 ID 过滤。' },
+            priority: { type: 'string', description: '优先级（P0/P1/P2）。' },
+            priorities: { type: 'array', items: { type: 'string' }, description: '多优先级过滤。' },
+            category: { type: 'string', description: '分类过滤。' },
+            categories: { type: 'array', items: { type: 'string' }, description: '多分类过滤。' },
             case: { type: 'object' },
-            cases: { type: 'array', items: { type: 'object' }, description: '仅 design.append / design.review：用例列表。' },
+            cases: { type: 'array', items: { type: 'object' }, description: 'design.append/review：用例列表。' },
             scenarios: { type: 'array', items: { type: 'object' } },
             features: { type: 'array', items: { type: 'object' } },
-            freeze: { type: 'boolean', description: '仅 design.review：评审通过并冻结设计版本与 design_hash。' },
-            approved: { type: 'boolean', description: '仅 design.review：是否评审通过（同 freeze）。' },
-            feedback: { type: 'string', description: '仅 design.review：评审意见。' },
+            freeze: { type: 'boolean', description: 'design.review：冻结设计。' },
+            approved: { type: 'boolean', description: 'design.review：通过（同 freeze）。' },
+            feedback: { type: 'string', description: 'design.review：意见。' },
             require_inventory: { type: 'boolean' },
             limit: { type: 'integer' },
             cursor: { type: 'string' },
@@ -1845,7 +2512,7 @@ export function toolDefinitions(service: ToolService, ctx: Parameters<typeof con
             strict_revision: { type: 'boolean' },
             force_refresh: { type: 'boolean' },
             url: { type: 'string' },
-            urls: { type: 'array', items: { type: 'string' }, description: '仅 inventory.scan：批量同源页面 URL 数组，使用真实无头浏览器并发盘点子页控件与静态锚点。' },
+            urls: { type: 'array', items: { type: 'string' }, description: 'inventory.scan：批量同源 URL。' },
             concurrency: { type: 'integer' },
             source: { type: 'string' },
             discovery: { type: 'object' },
@@ -1882,14 +2549,21 @@ export function toolDefinitions(service: ToolService, ctx: Parameters<typeof con
     },
     output,
     async execute(args: ToolArgs, exec: ToolExec) {
-      validate(args, 'operation', TASK_OPERATIONS, ['operation', 'binding_id', 'request_id', 'payload']);
-      rememberInvocationBudget(args, exec.agent, statusStore);
-      const rawRes = await service.task(exec.agent, args, exec.signal);
-      const result = canonical(rawRes);
-      rememberInvocationBudget(args, exec.agent, statusStore, result);
-      rememberStepStatus(args, rawRes, result, statusStore);
-      observed.set(exec, result);
-      return result;
+      const span = beginCallSpan('autoskill_task', args, exec.agent, statusStore);
+      try {
+        validate(args, 'operation', TASK_OPERATIONS, ['operation', 'binding_id', 'request_id', 'payload']);
+        rememberInvocationBudget(args, exec.agent, statusStore);
+        const rawRes = await service.task(exec.agent, args, exec.signal);
+        const result = canonical(rawRes);
+        rememberInvocationBudget(args, exec.agent, statusStore, result);
+        rememberStepStatus(args, rawRes, result, statusStore);
+        completeSpanSuccess(span, args, rawRes, result, statusStore);
+        observed.set(exec, result);
+        return result;
+      } catch (error: unknown) {
+        completeSpanFailure(span, error);
+        throw error;
+      }
     },
     finalizeContent(exec: ToolExec, result: ToolResult) {
       const value = observed.get(exec);
@@ -1900,34 +2574,41 @@ export function toolDefinitions(service: ToolService, ctx: Parameters<typeof con
     presentResult: (args: ToolArgs, result: ToolResult) => presentation(args, result),
   }, {
     name: 'autoskill_browser',
-    description: '【≥2步已知目标连续动作默认首选 ["steps"] 批处理】：autoskill_browser({args:["steps"],stdin:\'[["fill","@e1","值"],["click","@e2"],["assert","contains","@e3","预期"]]\'})；多条冻结用例优先 ["run-cases"]。DSH 原生纯文本看页、登录与操作录制（首步 ["open","<目标或登录URL>"] 自动建/绑项目，紧接 ["snapshot"] 看整页文字和可点元素的 @eN）：click/fill 等动作的返回里 changes 是页面刚发生的变化（+ 新出现、- 消失，新行里的 @eN 可直接用），messages 是页面弹出的提示，changes 为“页面没有变化”说明这一步没生效；返回里有 dialog 说明浏览器确认框挡住了页面，先 ["dialog","accept"]（确定）或 ["dialog","dismiss"]（取消）再继续；点击/悬停优先 @eN，若 snapshot 中无 @eN 编号（如 StaticText "项目开发"、el-menu/ant-menu/自定义 div 菜单或标签）直接传 ["click","text=项目开发"] 或 ["click","css=选择器"] 一步真鼠标点击并录制（严禁用 eval 手写 .click() 或退回 CLI）；支持 ["steps"]（stdin 传二维步骤数组连续录制与断言）与 ["run-cases"]（stdin 传用例数组批量真实录制、实时断言并并发冷启回放入库）；操作乱了想重做当前这条用例用 ["restart"]；启用 Jev 时连续点菜单/标签进页面可用 ["auto","进入商品列表"] 一次走完（照常录制，返回 auto.status 与 handoff，need_input/blocked/done 时交回你继续）；AI 每轮发送前 ["wait","ai","arm","回复CSS","本轮完成CSS"]，发送后 ["wait","ai","3600"] 再 ["assert","reply_contains","预期"]；支持 discover/hover/fill/press/wait/close、断言 ["assert","contains","@e8","预期"]、验证码 ["captcha","auto","@e14"]（输入框编号，非图片）、跨源 ["auth-transfer","<URL>"]。',
+    description: '≥2步动作首选 ["steps"]，多用例优先 ["run-cases"]；首步 ["open","<URL>"] 接 ["snapshot"]。返回 changes/messages，“页面没有变化”即未生效；dialog 先 ["dialog","accept|dismiss"]。优先 @eN，无编号用 text=/css=（禁 eval .click() 或退回 CLI）。支持 discover/hover/fill/press/restart/auto/wait ai/assert/captcha auto/auth-transfer/close。',
     parameters: {
       type: 'object',
       properties: {
-        session: { type: 'string', description: '一般省略（复用当前会话浏览器）；不要传宿主会话 ID。' },
-        args: { type: 'array', items: { type: 'string' }, description: '命令数组：≥2步已知目标连续动作默认首选 ["steps"]（示例：autoskill_browser({args:["steps"],stdin:\'[["fill","@e1","值"],["click","@e2"],["assert","contains","@e3","预期"]]\'})）；多条冻结用例优先 ["run-cases"]；单步如 ["open","<URL>"]、["snapshot"]（超长页支持 "--grep","关键词" 或 "--offset","起点","--limit","数量" 或 "-s","<CSS 选择器>"）、["discover"]；无 @eN 的菜单或文字直接 ["click","text=目标文字"] 或用 discover 的 click_target（禁 eval .click()、禁 evaluate 与截图）。' },
-        stdin: { type: 'string', description: '默认首选 ["steps"] 的二维步骤 JSON（如 [["fill","@e1","值"],["click","@e2"],["assert","contains","@e3","预期"]]）、多条冻结用例 ["run-cases"] 的 JSON 载荷，或 eval --stdin 的完整 JS 表达式。' },
-        headed: { type: 'boolean', description: '首次启动显隐，日常省略。' },
+        session: { type: 'string', description: '默认省略；禁传宿主会话 ID。' },
+        args: { type: 'array', items: { type: 'string' }, description: '命令数组：steps/run-cases/open/snapshot（--grep/--offset/--limit/-s）/discover/click text=|css=；禁 eval .click() 与截图。' },
+        stdin: { type: 'string', description: 'steps 二维 JSON 或 run-cases 用例 JSON。' },
+        headed: { type: 'boolean', description: '日常省略。' },
         timeout: { type: 'number' },
-        insecure_tls: { type: 'boolean', description: '忽略证书校验，同会话保持。' },
-        project_id: { type: 'string', description: '通常省略以自动绑定；严禁传 dsh-* 会话 ID 或中文名。' },
+        insecure_tls: { type: 'boolean', description: '忽略证书校验。' },
+        project_id: { type: 'string', description: '默认省略；禁传 dsh-* 或中文名。' },
       },
       required: ['args'],
       additionalProperties: false,
     },
     output: browserOutput,
     async execute(args: ToolArgs, exec: ToolExec) {
-      object(args);
-      const allowed = ['session', 'args', 'stdin', 'headed', 'timeout', 'insecure_tls', 'project_id'];
-      if (Object.keys(args).some((key) => !allowed.includes(key))) throw problem('validation_error', '工具包含未声明的参数');
-      validateBrowserCommandArgs(args.args);
-      rememberInvocationBudget(args, exec.agent, statusStore);
-      const rawRes = await service.browser(exec.agent, args, exec.signal);
-      // DSH snapshotJsonValue enforces Reflect.ownKeys enumerable-only lossless JSON; never attach non-enumerable properties to cleanRes.
-      const cleanRes = canonical(rawRes);
-      rememberInvocationBudget(args, exec.agent, statusStore, cleanRes);
-      rememberStepStatus(args, rawRes, cleanRes, statusStore);
-      return cleanRes;
+      const span = beginCallSpan('autoskill_browser', args, exec.agent, statusStore);
+      try {
+        object(args);
+        const allowed = ['session', 'args', 'stdin', 'headed', 'timeout', 'insecure_tls', 'project_id'];
+        if (Object.keys(args).some((key) => !allowed.includes(key))) throw problem('validation_error', '工具包含未声明的参数');
+        validateBrowserCommandArgs(args.args);
+        rememberInvocationBudget(args, exec.agent, statusStore);
+        const rawRes = await service.browser(exec.agent, args, exec.signal);
+        // DSH snapshotJsonValue enforces Reflect.ownKeys enumerable-only lossless JSON; never attach non-enumerable properties to cleanRes.
+        const cleanRes = canonical(rawRes);
+        rememberInvocationBudget(args, exec.agent, statusStore, cleanRes);
+        rememberStepStatus(args, rawRes, cleanRes, statusStore);
+        completeSpanSuccess(span, args, rawRes, cleanRes, statusStore);
+        return cleanRes;
+      } catch (error: unknown) {
+        completeSpanFailure(span, error);
+        throw error;
+      }
     },
     presentCall: (args: ToolArgs) => browserPresentation(args),
     presentResult: (args: ToolArgs, result: ToolResult) => browserPresentation(args, result),

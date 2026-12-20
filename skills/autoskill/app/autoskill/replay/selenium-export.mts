@@ -52,7 +52,7 @@ class WebDriverClient {
     this.child = null;
   }
 
-  static async launch({ headless, ignoreHttpsErrors: acceptInsecureCerts, chromeBinary, chromedriver, chromeArgs, timeoutSeconds }) {
+  static async launch({ headless, ignoreHttpsErrors: acceptInsecureCerts, chromeBinary, chromedriver, chromeArgs, timeoutSeconds, unhandledPromptBehavior }) {
     let endpoint = process.env.CHROMEDRIVER_URL || '';
     let child = null;
     if (!endpoint) {
@@ -82,12 +82,16 @@ class WebDriverClient {
     const chromeOptions = { args };
     if (chromeBinary) chromeOptions.binary = chromeBinary;
 
+    const VALID_PROMPT_BEHAVIORS = new Set(['accept', 'dismiss', 'ignore', 'accept and notify', 'dismiss and notify']);
+    const requestedPromptBehavior = String(unhandledPromptBehavior || process.env.UNHANDLED_PROMPT_BEHAVIOR || 'ignore').trim().toLowerCase();
+    const promptBehavior = VALID_PROMPT_BEHAVIORS.has(requestedPromptBehavior) ? requestedPromptBehavior : 'ignore';
+
     const payload = {
       capabilities: {
         alwaysMatch: {
           browserName: 'chrome',
           acceptInsecureCerts,
-          unhandledPromptBehavior: 'accept',
+          unhandledPromptBehavior: promptBehavior,
           pageLoadStrategy: 'eager',
           'goog:chromeOptions': chromeOptions,
         },
@@ -210,6 +214,39 @@ class AssertionDriver {
   constructor(wd) {
     this.wd = wd;
     this.timeoutMs = Math.round(TIMEOUT * 1000);
+    this._pendingDialogs = [];
+  }
+
+  _isNoSuchAlert(error) {
+    return /no such alert/i.test(String(error?.message ?? error));
+  }
+
+  _isUnexpectedAlert(error) {
+    return /unexpected alert open/i.test(String(error?.message ?? error));
+  }
+
+  async _answerAlert({ response, promptText = null }) {
+    if (promptText !== null && promptText !== undefined) {
+      await this.wd.cmd('POST', '/alert/text', { text: String(promptText) });
+    }
+    await this.wd.cmd('POST', response === 'dismiss' ? '/alert/dismiss' : '/alert/accept', {});
+  }
+
+  async _drainQueuedDialogs(waitMs = 0) {
+    const deadline = performance.now() + Math.max(0, waitMs);
+    while (this._pendingDialogs.length > 0) {
+      try {
+        await this.wd.cmd('GET', '/alert/text');
+      } catch (error) {
+        if (!this._isNoSuchAlert(error)) throw error;
+        if (performance.now() >= deadline) return false;
+        await sleepMs(50);
+        continue;
+      }
+      const next = this._pendingDialogs.shift();
+      await this._answerAlert(next);
+    }
+    return true;
   }
 
   _elementId(node) {
@@ -324,73 +361,89 @@ class AssertionDriver {
   }
 
   async act(locator, op, value) {
-    const node = await this._one(locator);
-    const eid = this._elementId(node);
-    await this.wd.executeScript('arguments[0].scrollIntoView({block:"center"});', node);
-    if (op === 'fill' || op === 'type') {
-      if (op === 'fill') await this.wd.cmd('POST', '/element/' + eid + '/clear', {});
-      if (value) await this.wd.cmd('POST', '/element/' + eid + '/value', { text: String(value) });
-    } else if (op === 'select') {
-      const ok = await this.wd.executeScript(
-        'const sel = arguments[0], values = arguments[1];'
-        + 'const opts = Array.from(sel.options);'
-        + 'const chosen = (sel.multiple ? values : values.slice(0, 1)).map(val =>'
-        + 'opts.find(o => o.value === val) || opts.find(o => o.text.trim() === val));'
-        + 'if ((!sel.multiple && !chosen.length) || chosen.some(option => !option)) return false;'
-        + 'if (sel.multiple) for (const option of opts) option.selected = chosen.includes(option);'
-        + 'else sel.value = chosen[0].value;'
-        + 'sel.dispatchEvent(new Event("input", { bubbles: true }));'
-        + 'sel.dispatchEvent(new Event("change", { bubbles: true }));'
-        + 'return true;',
-        node,
-        (Array.isArray(value) ? value : [value]).map(String),
-      );
-      if (!ok) throw new Error('下拉选项不存在：' + value);
-    } else if (op === 'upload') {
-      const files = Array.isArray(value) ? value.join('\\n') : String(value);
-      await this.wd.cmd('POST', '/element/' + eid + '/value', { text: files });
-    } else if (op === 'click') {
-      await this.wd.cmd('POST', '/element/' + eid + '/click', {});
-    } else if (op === 'drag') {
-      const destination = await this._one(value);
-      await this.wd.cmd('POST', '/actions', {
-        actions: [{ type: 'pointer', id: 'mouse', parameters: { pointerType: 'mouse' }, actions: [
-          { type: 'pointerMove', origin: node, x: 0, y: 0 },
-          { type: 'pointerDown', button: 0 },
-          { type: 'pointerMove', origin: destination, x: 0, y: 0, duration: 350 },
-          { type: 'pointerUp', button: 0 },
-        ] }],
-      });
-    } else if (op === 'dblclick') {
-      await this.wd.cmd('POST', '/actions', {
-        actions: [{
-          type: 'pointer',
-          id: 'mouse',
-          parameters: { pointerType: 'mouse' },
-          actions: [
-            { type: 'pointerMove', origin: node, x: 0, y: 0 },
-            { type: 'pointerDown', button: 0 },
-            { type: 'pointerUp', button: 0 },
-            { type: 'pointerDown', button: 0 },
-            { type: 'pointerUp', button: 0 },
-          ],
-        }],
-      });
-    } else if (op === 'hover') {
-      await this.wd.cmd('POST', '/actions', {
-        actions: [{
-          type: 'pointer',
-          id: 'mouse',
-          parameters: { pointerType: 'mouse' },
-          actions: [{ type: 'pointerMove', origin: node, x: 0, y: 0 }],
-        }],
-      });
-    } else if (op === 'check' || op === 'uncheck') {
-      if ((await this._checked(node)) !== (op === 'check')) {
-        await this.wd.cmd('POST', '/element/' + eid + '/click', {});
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const node = await this._one(locator);
+        const eid = this._elementId(node);
+        await this.wd.executeScript('arguments[0].scrollIntoView({block:"center"});', node);
+        if (op === 'fill' || op === 'type') {
+          if (op === 'fill') await this.wd.cmd('POST', '/element/' + eid + '/clear', {});
+          if (value) await this.wd.cmd('POST', '/element/' + eid + '/value', { text: String(value) });
+        } else if (op === 'select') {
+          const ok = await this.wd.executeScript(
+            'const sel = arguments[0], values = arguments[1];'
+            + 'const opts = Array.from(sel.options);'
+            + 'const chosen = (sel.multiple ? values : values.slice(0, 1)).map(val =>'
+            + 'opts.find(o => o.value === val) || opts.find(o => o.text.trim() === val));'
+            + 'if ((!sel.multiple && !chosen.length) || chosen.some(option => !option)) return false;'
+            + 'if (sel.multiple) for (const option of opts) option.selected = chosen.includes(option);'
+            + 'else sel.value = chosen[0].value;'
+            + 'sel.dispatchEvent(new Event("input", { bubbles: true }));'
+            + 'sel.dispatchEvent(new Event("change", { bubbles: true }));'
+            + 'return true;',
+            node,
+            (Array.isArray(value) ? value : [value]).map(String),
+          );
+          if (!ok) throw new Error('下拉选项不存在：' + value);
+        } else if (op === 'upload') {
+          const files = Array.isArray(value) ? value.join('\\n') : String(value);
+          await this.wd.cmd('POST', '/element/' + eid + '/value', { text: files });
+        } else if (op === 'click') {
+          await this.wd.cmd('POST', '/element/' + eid + '/click', {});
+        } else if (op === 'drag') {
+          const destination = await this._one(value);
+          await this.wd.cmd('POST', '/actions', {
+            actions: [{ type: 'pointer', id: 'mouse', parameters: { pointerType: 'mouse' }, actions: [
+              { type: 'pointerMove', origin: node, x: 0, y: 0 },
+              { type: 'pointerDown', button: 0 },
+              { type: 'pointerMove', origin: destination, x: 0, y: 0, duration: 350 },
+              { type: 'pointerUp', button: 0 },
+            ] }],
+          });
+        } else if (op === 'dblclick') {
+          await this.wd.cmd('POST', '/actions', {
+            actions: [{
+              type: 'pointer',
+              id: 'mouse',
+              parameters: { pointerType: 'mouse' },
+              actions: [
+                { type: 'pointerMove', origin: node, x: 0, y: 0 },
+                { type: 'pointerDown', button: 0 },
+                { type: 'pointerUp', button: 0 },
+                { type: 'pointerDown', button: 0 },
+                { type: 'pointerUp', button: 0 },
+              ],
+            }],
+          });
+        } else if (op === 'hover') {
+          await this.wd.cmd('POST', '/actions', {
+            actions: [{
+              type: 'pointer',
+              id: 'mouse',
+              parameters: { pointerType: 'mouse' },
+              actions: [{ type: 'pointerMove', origin: node, x: 0, y: 0 }],
+            }],
+          });
+        } else if (op === 'check' || op === 'uncheck') {
+          if ((await this._checked(node)) !== (op === 'check')) {
+            await this.wd.cmd('POST', '/element/' + eid + '/click', {});
+          }
+        } else {
+          throw new Error('不支持的动作：' + op);
+        }
+        break;
+      } catch (error) {
+        if (attempt === 0 && this._isUnexpectedAlert(error) && this._pendingDialogs.length > 0) {
+          const before = this._pendingDialogs.length;
+          await this._drainQueuedDialogs(0);
+          if (this._pendingDialogs.length < before) continue;
+        }
+        throw error;
       }
-    } else {
-      throw new Error('不支持的动作：' + op);
+    }
+    if (this._pendingDialogs.length > 0) {
+      const waitMs = ['click', 'dblclick', 'check', 'uncheck'].includes(op) ? Math.min(this.timeoutMs, 1000) : 0;
+      await this._drainQueuedDialogs(waitMs);
     }
   }
 
@@ -404,29 +457,49 @@ class AssertionDriver {
   }
 
   async handleDialog(response, promptText = null) {
-    if (promptText !== null && promptText !== undefined) {
-      await this.wd.cmd('POST', '/alert/text', { text: String(promptText) });
+    const spec = { response, promptText };
+    try {
+      await this.wd.cmd('GET', '/alert/text');
+      await this._answerAlert(spec);
+      return;
+    } catch (error) {
+      if (!this._isNoSuchAlert(error)) throw error;
     }
-    await this.wd.cmd('POST', response === 'dismiss' ? '/alert/dismiss' : '/alert/accept', {});
+    this._pendingDialogs.push(spec);
   }
 
   async press(locator, key) {
     const parts = key.split('+').map((p) => KEYS[p] || p);
     const text = parts.join('');
-    if (locator) {
-      const node = await this._one(locator);
-      await this.wd.cmd('POST', '/element/' + this._elementId(node) + '/value', { text });
-      return;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        if (locator) {
+          const node = await this._one(locator);
+          await this.wd.cmd('POST', '/element/' + this._elementId(node) + '/value', { text });
+        } else {
+          await this.wd.switchToDefaultContent();
+          const keyActions = [];
+          for (const k of parts.slice(0, -1)) keyActions.push({ type: 'keyDown', value: k });
+          keyActions.push({ type: 'keyDown', value: parts.at(-1) });
+          keyActions.push({ type: 'keyUp', value: parts.at(-1) });
+          for (const k of parts.slice(0, -1).reverse()) keyActions.push({ type: 'keyUp', value: k });
+          await this.wd.cmd('POST', '/actions', {
+            actions: [{ type: 'key', id: 'keyboard', actions: keyActions }],
+          });
+        }
+        break;
+      } catch (error) {
+        if (attempt === 0 && this._isUnexpectedAlert(error) && this._pendingDialogs.length > 0) {
+          const before = this._pendingDialogs.length;
+          await this._drainQueuedDialogs(0);
+          if (this._pendingDialogs.length < before) continue;
+        }
+        throw error;
+      }
     }
-    await this.wd.switchToDefaultContent();
-    const keyActions = [];
-    for (const k of parts.slice(0, -1)) keyActions.push({ type: 'keyDown', value: k });
-    keyActions.push({ type: 'keyDown', value: parts.at(-1) });
-    keyActions.push({ type: 'keyUp', value: parts.at(-1) });
-    for (const k of parts.slice(0, -1).reverse()) keyActions.push({ type: 'keyUp', value: k });
-    await this.wd.cmd('POST', '/actions', {
-      actions: [{ type: 'key', id: 'keyboard', actions: keyActions }],
-    });
+    if (this._pendingDialogs.length > 0) {
+      await this._drainQueuedDialogs(Math.min(this.timeoutMs, 1000));
+    }
   }
 
   async url() { return this.wd.currentUrl(); }

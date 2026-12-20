@@ -3,7 +3,7 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, type BrowserContext, type ConsoleMessage, type Dialog, type Download, type Page, type Request, type Response } from 'playwright-core';
 import { DIALOG_BLOCKED } from './transport.mts';
@@ -21,6 +21,7 @@ import { recordExplorationTransition } from '../exploration/transition.mts';
 import { withNamedLock } from '../locking.mts';
 import { browserControl } from '../paths.mts';
 import * as sessions from '../sessions.mts';
+import { CLOSED_SHADOW_INIT_JS } from './dom-discover.mts';
 import { perform } from './page-actions.mts';
 
 interface DiagResponseEntry {
@@ -102,6 +103,7 @@ interface ControllerState {
   tabs: Map<Page, Promise<string | null>>;
   diag: WeakMap<Page, DiagBuffer>;
   dialog: Dialog | null;
+  dialogs: Dialog[];
   explorationTransitions: Record<string, unknown>[];
   origin: string | null;
   timeoutMs: number;
@@ -112,20 +114,244 @@ interface ControllerState {
   getDiag?: (opts?: { recent?: number | string }) => Promise<Record<string, unknown>>;
 }
 
+interface DialogSummary {
+  type: string;
+  message: string;
+}
+
 const [, , session, endpoint] = process.argv;
 const key = session ? join(browserControl(), session) : '';
 const DIAG_RING_LIMIT = 100;
 const TRANSITIONS_RING_LIMIT = 200;
 const MAX_DIALOG_MESSAGE_CHARS = 500;
+const DIALOG_CLOSE_TIMEOUT_MS = 1000;
+const EDITABILITY_FAIL_FAST_MS = 2200;
+const EDITABILITY_POLL_MS = 200;
+const ANSI_ESCAPE_RE = /\u001B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
+const DISABLED_CHECK_OPS = new Set(['click', 'dblclick', 'check', 'uncheck', 'select', 'fill', 'type']);
+const READONLY_CHECK_OPS = new Set(['fill', 'type']);
+
+function stripAnsi(text: string): string {
+  return text.replace(ANSI_ESCAPE_RE, '');
+}
+
+function resolveActionLocator(page: Page, rawToken: string) {
+  const token = rawToken.trim();
+  if (!token) return null;
+  if (/^@(?:f\d+)?e\d+$/.test(token)) return page.locator('aria-ref=' + token.slice(1));
+  if (token.startsWith('testid=')) return page.getByTestId(token.slice(7));
+  if (token.startsWith('label=')) return page.getByLabel(token.slice(6));
+  if (token.startsWith('placeholder=')) return page.getByPlaceholder(token.slice(12));
+  return page.locator(token);
+}
+
+async function probeDisabledOrReadonly(controllerState: ControllerState, request: ControllerRequest): Promise<void> {
+  const op = request.args[0] ?? '';
+  const target = request.args[1] ?? '';
+  const page = controllerState.page;
+  if (!page || !target || !DISABLED_CHECK_OPS.has(op)) return;
+  const loc = resolveActionLocator(page, target);
+  if (!loc) return;
+  const checkReadonly = READONLY_CHECK_OPS.has(op);
+  const deadline = Date.now() + EDITABILITY_FAIL_FAST_MS;
+  while (true) {
+    if (controllerState.dialogs.length > 0 || page.isClosed?.()) return;
+    let info: { disabled: boolean; readonly: boolean } | null = null;
+    try {
+      if (await loc.count() !== 1) return;
+      info = await loc.first().evaluate((rawEl, checkRo) => {
+        const el = rawEl as unknown as {
+          tagName?: string;
+          disabled?: boolean;
+          readOnly?: boolean;
+          matches?: (sel: string) => boolean;
+          closest?: (sel: string) => unknown;
+          getAttribute?: (name: string) => string | null;
+        };
+        const tag = String(el.tagName || '').toLowerCase();
+        const isDisabled = Boolean(el.disabled)
+          || Boolean(el.matches?.(':disabled'))
+          || el.getAttribute?.('aria-disabled') === 'true'
+          || Boolean(el.closest?.('fieldset[disabled]'));
+        const ariaRo = el.getAttribute?.('aria-readonly') === 'true';
+        const isReadonly = Boolean(checkRo) && (
+          ariaRo
+          || ((tag === 'input' || tag === 'textarea') && (Boolean(el.readOnly) || el.getAttribute?.('readonly') !== null))
+        );
+        return { disabled: isDisabled, readonly: isReadonly };
+      }, checkReadonly, { timeout: 600 });
+    } catch {
+      // Element absent, detached, or non-standard locator; let perform() handle normally.
+      return;
+    }
+    if (!info || (!info.disabled && !info.readonly)) return;
+    if (Date.now() >= deadline) {
+      if (info.disabled) {
+        throw new Error(`目标元素处于禁用状态（disabled），无法执行 ${op} 操作：${target}`);
+      }
+      throw new Error(`目标元素处于只读状态（readonly），无法执行 ${op} 操作：${target}`);
+    }
+    await delay(EDITABILITY_POLL_MS);
+  }
+}
+
+async function uploadXhtmlFilesViaCdp(context: BrowserContext, page: Page, target: string, files: string[]): Promise<boolean> {
+  const loc = resolveActionLocator(page, target);
+  if (!loc || !files.length) return false;
+  const node = await loc.first().elementHandle({ timeout: 2000 }).catch(() => null);
+  if (!node) return false;
+  try {
+    const isFileInput = await node.evaluate((el) => {
+      const elem = el as {
+        tagName?: string;
+        namespaceURI?: string | null;
+        getAttribute?: (name: string) => string | null;
+      } | null;
+      if (!elem) return false;
+      const isInput = String(elem.tagName || '').toLowerCase() === 'input';
+      const isHtmlNs = !elem.namespaceURI || elem.namespaceURI === 'http://www.w3.org/1999/xhtml';
+      return isInput && isHtmlNs && String(elem.getAttribute?.('type') || '').toLowerCase() === 'file';
+    }).catch(() => false);
+    if (!isFileInput) return false;
+    const tempKey = `__autoskillUploadEl_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    const tagged = await node.evaluate((el, key) => {
+      const topWin = (el as { ownerDocument?: { defaultView?: { top?: Record<string, unknown> | null } | null } }).ownerDocument?.defaultView?.top;
+      if (!topWin) return false;
+      topWin[key] = el;
+      return true;
+    }, tempKey).catch(() => false);
+    if (tagged) {
+      let cdp: Awaited<ReturnType<BrowserContext['newCDPSession']>> | null = null;
+      try {
+        cdp = await context.newCDPSession(page);
+        const evalRes = await cdp.send('Runtime.evaluate', { expression: `globalThis[${JSON.stringify(tempKey)}]` });
+        const objectId = evalRes.result?.objectId;
+        if (objectId) {
+          await cdp.send('DOM.setFileInputFiles', { files, objectId });
+          return true;
+        }
+      } catch {
+        // Fall through to DataTransfer fallback.
+      } finally {
+        await page.evaluate((key) => {
+          delete (globalThis as Record<string, unknown>)[key];
+        }, tempKey).catch(() => undefined);
+        await cdp?.detach().catch(() => undefined);
+      }
+    }
+    const payloads = files.map((filePath) => ({
+      name: basename(filePath),
+      bytes: Array.from(readFileSync(filePath)),
+    }));
+    await node.evaluate((el, items) => {
+      interface DtLike {
+        items: { add(file: unknown): void };
+        files: unknown;
+      }
+      const g = globalThis as unknown as {
+        DataTransfer: new () => DtLike;
+        File: new (parts: Uint8Array[], name: string) => unknown;
+        Event: new (type: string, init?: { bubbles?: boolean }) => unknown;
+      };
+      const input = el as unknown as {
+        files: unknown;
+        dispatchEvent: (ev: unknown) => boolean;
+      };
+      const dt = new g.DataTransfer();
+      for (const item of items) {
+        dt.items.add(new g.File([new Uint8Array(item.bytes)], item.name));
+      }
+      input.files = dt.files;
+      input.dispatchEvent(new g.Event('input', { bubbles: true }));
+      input.dispatchEvent(new g.Event('change', { bubbles: true }));
+    }, payloads);
+    return true;
+  } finally {
+    await node.dispose().catch(() => undefined);
+  }
+}
 const state: ControllerState = {
   tabs: new Map(),
   diag: new WeakMap(),
   dialog: null,
+  dialogs: [],
   explorationTransitions: [],
   origin: null,
   timeoutMs: 0,
 };
 state.getDiag = (opts) => getDiag(state, opts);
+
+function describeDialog(dialog: Dialog): DialogSummary {
+  return {
+    type: String(dialog.type?.() || 'dialog'),
+    message: String(dialog.message?.() || '').slice(0, MAX_DIALOG_MESSAGE_CHARS),
+  };
+}
+
+function syncDialogHead(controllerState: Partial<ControllerState>): Dialog | null {
+  if (Array.isArray(controllerState.dialogs)) {
+    controllerState.dialog = controllerState.dialogs[0] ?? null;
+  }
+  return controllerState.dialog ?? null;
+}
+
+function enqueueDialog(controllerState: ControllerState, dialog: Dialog): void {
+  if (!controllerState.dialogs.includes(dialog)) {
+    controllerState.dialogs.push(dialog);
+  }
+  syncDialogHead(controllerState);
+}
+
+function removeDialog(controllerState: ControllerState, dialog: Dialog): void {
+  const idx = controllerState.dialogs.indexOf(dialog);
+  if (idx !== -1) controllerState.dialogs.splice(idx, 1);
+  syncDialogHead(controllerState);
+}
+
+function dialogBelongsToClosedPage(controllerState: Partial<ControllerState>, dialog: Dialog): boolean {
+  if (typeof dialog.page === 'function') {
+    const owner = dialog.page();
+    if (owner) return Boolean(owner.isClosed?.());
+  }
+  return Boolean(controllerState.page?.isClosed?.());
+}
+
+function pruneClosedDialogs(controllerState: Partial<ControllerState>): Dialog | null {
+  if (Array.isArray(controllerState.dialogs) && controllerState.dialogs.length > 0) {
+    controllerState.dialogs = controllerState.dialogs.filter((d) => Boolean(d) && !dialogBelongsToClosedPage(controllerState, d));
+  } else if (!Array.isArray(controllerState.dialogs) && controllerState.dialog && dialogBelongsToClosedPage(controllerState, controllerState.dialog)) {
+    controllerState.dialog = null;
+  }
+  return syncDialogHead(controllerState);
+}
+
+function clearPageDialogs(controllerState: ControllerState, page: Page): void {
+  controllerState.dialogs = controllerState.dialogs.filter((d) => {
+    if (typeof d.page === 'function') {
+      const owner = d.page();
+      if (owner) return owner !== page;
+    }
+    return page !== controllerState.page;
+  });
+  syncDialogHead(controllerState);
+}
+
+async function dismissPendingDialogs(controllerState: ControllerState, timeoutMs = DIALOG_CLOSE_TIMEOUT_MS): Promise<void> {
+  const pending = controllerState.dialogs.splice(0, controllerState.dialogs.length);
+  if (controllerState.dialog && !pending.includes(controllerState.dialog)) {
+    pending.unshift(controllerState.dialog);
+  }
+  controllerState.dialog = null;
+  if (!pending.length) return;
+  await Promise.race([
+    Promise.allSettled(
+      pending.map((d) => Promise.resolve()
+        .then(() => (d.type?.() === 'beforeunload' ? d.accept() : d.dismiss()))
+        .catch(() => undefined)),
+    ),
+    delay(timeoutMs),
+  ]);
+}
 
 function pushRing<T>(list: T[], item: T, limit = DIAG_RING_LIMIT): void {
   list.push(item);
@@ -220,12 +446,13 @@ export async function getDiag(controllerState: Partial<ControllerState>, { recen
   for (const f of buf.failed) {
     anomalies.push({ kind: 'request_failed', ...f });
   }
-  const activeDialog = controllerState?.dialog
-    ? {
-        type: String(controllerState.dialog.type?.() || 'dialog'),
-        message: String(controllerState.dialog.message?.() || '').slice(0, MAX_DIALOG_MESSAGE_CHARS),
-      }
-    : null;
+  pruneClosedDialogs(controllerState);
+  const hasDialogQueue = Array.isArray(controllerState?.dialogs);
+  const dialogQueue = hasDialogQueue
+    ? controllerState.dialogs!.filter((d) => Boolean(d))
+    : (controllerState?.dialog ? [controllerState.dialog] : []);
+  const headDialog = dialogQueue[0] ?? controllerState?.dialog ?? null;
+  const activeDialog = headDialog ? describeDialog(headDialog) : null;
   const frames: Array<Record<string, unknown>> = [];
   if (page && typeof page.frames === 'function') {
     const main = typeof page.mainFrame === 'function' ? page.mainFrame() : null;
@@ -272,6 +499,12 @@ export async function getDiag(controllerState: Partial<ControllerState>, { recen
     errors: buf.errors.slice(-limit),
     frames,
     ...(activeDialog ? { active_dialog: activeDialog } : {}),
+    ...(hasDialogQueue && dialogQueue.length > 0
+      ? {
+          pending_dialog_count: dialogQueue.length,
+          pending_dialogs: dialogQueue.map((d) => describeDialog(d)),
+        }
+      : {}),
   };
 }
 
@@ -294,9 +527,17 @@ export function evaluateExplorationGuard(
   if (safetyConfig.enabled === false) return { allowed: true, level: 'safe', category: 'safe', reason: '' };
 
   const currentUrl = fromBrowserLoopbackUrl(controllerState.page?.url?.() || '');
-  const origin = typeof safetyConfig.origin === 'string' && safetyConfig.origin
-    ? safetyConfig.origin
-    : (currentUrl ? new URL(currentUrl).origin : '');
+  let origin = '';
+  if (typeof safetyConfig.origin === 'string' && safetyConfig.origin) {
+    origin = safetyConfig.origin;
+  } else if (currentUrl) {
+    try {
+      const parsed = new URL(currentUrl).origin;
+      origin = parsed === 'null' ? '' : parsed;
+    } catch {
+      origin = '';
+    }
+  }
   const [op = '', targetArg] = Array.isArray(request?.args) ? request.args : [];
   const act = exploration.action ?? {};
 
@@ -423,6 +664,9 @@ async function launch({ executablePath, stateFile, headed, ignoreHTTPSErrors, or
     args: [...QUIET_CHROME_ARGS, '--remote-debugging-port=0', ...(headed ? ['--start-maximized'] : [])],
   });
   state.context = context;
+  if (typeof context.addInitScript === 'function') {
+    await context.addInitScript(CLOSED_SHADOW_INIT_JS).catch(() => undefined);
+  }
   let activePortRaw = '';
   for (let attempt = 0; attempt < 15; attempt += 1) {
     try {
@@ -437,19 +681,33 @@ async function launch({ executablePath, stateFile, headed, ignoreHTTPSErrors, or
   const [port = '', path = ''] = activePortRaw.split(/\r?\n/);
   state.cdpUrl = 'ws://127.0.0.1:' + port + path;
   if (origin) {
-    const allowedUrl = new URL(toBrowserLoopbackUrl(origin));
-    const allowedOrigins = new Set([allowedUrl.origin]);
-    if (allowedUrl.protocol === 'http:' && !allowedUrl.port) {
-      allowedOrigins.add(`https://${allowedUrl.hostname}`);
+    let allowedUrl: URL | null = null;
+    try {
+      allowedUrl = new URL(toBrowserLoopbackUrl(origin));
+    } catch {
+      allowedUrl = null;
     }
-    await context.route('**/*', (route) => {
-      const request = route.request();
-      if (request.isNavigationRequest() && !request.frame().parentFrame()) {
-        const reqOrigin = new URL(request.url()).origin;
-        if (!allowedOrigins.has(reqOrigin)) return route.abort();
+    if (allowedUrl && (allowedUrl.protocol === 'http:' || allowedUrl.protocol === 'https:')) {
+      const allowedOrigins = new Set([allowedUrl.origin]);
+      if (allowedUrl.protocol === 'http:' && !allowedUrl.port) {
+        allowedOrigins.add(`https://${allowedUrl.hostname}`);
       }
-      return route.continue();
-    });
+      await context.route('**/*', (route) => {
+        const request = route.request();
+        if (request.isNavigationRequest() && !request.frame().parentFrame()) {
+          const rawUrl = request.url();
+          if (/^(?:about:|data:|blob:)/i.test(rawUrl)) return route.continue();
+          let reqOrigin = '';
+          try {
+            reqOrigin = new URL(rawUrl).origin;
+          } catch {
+            return route.abort();
+          }
+          if (!reqOrigin || reqOrigin === 'null' || !allowedOrigins.has(reqOrigin)) return route.abort();
+        }
+        return route.continue();
+      });
+    }
   }
   if (stateFile) {
     await applyStorageStateToContext(context, stateFile, { targetUrl: origin || '' });
@@ -472,22 +730,24 @@ async function launch({ executablePath, stateFile, headed, ignoreHTTPSErrors, or
         });
       }
       if (page === state.page) {
-        state.dialog = null;
+        clearPageDialogs(state, page);
         const alive = context.pages().filter((p) => p !== page && !p.isClosed());
         state.page = alive.at(-1);
+      } else {
+        clearPageDialogs(state, page);
       }
     });
     page.on('close', () => {
       state.tabs.delete(page);
+      clearPageDialogs(state, page);
       if (page === state.page) {
-        state.dialog = null;
         state.page = context.pages().at(-1);
       }
     });
   }
   for (const page of context.pages()) track(page);
   context.on('page', track);
-  context.on('dialog', (dialog) => { state.dialog = dialog; });
+  context.on('dialog', (dialog) => { enqueueDialog(state, dialog); });
   context.on('close', () => { if (!stopping) void stop(); });
 }
 
@@ -497,6 +757,7 @@ async function stop(): Promise<void> {
   clearTimeout(idle);
   server?.close();
   try {
+    await dismissPendingDialogs(state);
     await state.context?.close();
   } finally {
     withNamedLock('browser-controller', session ?? '', () => {
@@ -518,26 +779,111 @@ async function execute(request: ControllerRequest): Promise<unknown> {
   if (stopping || Date.now() >= request.deadline) throw new Error('浏览器命令已过期');
   if (!state.context) await launch(request.launch ?? {});
   const context = state.context!;
-  const ms = Math.max(1, request.deadline - Date.now() - 200);
-  context.setDefaultTimeout(resolveActionTimeoutMs(request, state.timeoutMs));
-  context.setDefaultNavigationTimeout(ms);
+  const actionTimeoutMs = resolveActionTimeoutMs(request, state.timeoutMs);
+  context.setDefaultTimeout(actionTimeoutMs);
+  context.setDefaultNavigationTimeout(actionTimeoutMs);
   const beforeUrl = fromBrowserLoopbackUrl(state.page?.url() || '');
   const safetyDecision = evaluateExplorationGuard(request, state);
   if (!safetyDecision.allowed) {
     recordControllerTransition(state, request, beforeUrl, beforeUrl, safetyDecision);
     throw new Error(safetyDecision.reason || '操作被安全策略拦截');
   }
-  if (request.args[0] === 'diag') return getDiag(state, { recent: request.args[1] ?? 20 });
+  const activeDialog = pruneClosedDialogs(state);
+  const op = request.args[0] ?? '';
+  if (op === 'diag') return getDiag(state, { recent: request.args[1] ?? 20 });
+  if (op === 'dialog') {
+    const [sub = '', textArg] = request.args.slice(1);
+    if (sub === 'status') {
+      return activeDialog
+        ? {
+            hasDialog: true,
+            ...describeDialog(activeDialog),
+            pending_count: state.dialogs.length,
+            pending_dialogs: state.dialogs.map((d) => describeDialog(d)),
+          }
+        : { hasDialog: false, pending_count: 0 };
+    }
+    if (sub !== 'accept' && sub !== 'dismiss') {
+      throw new Error(`不支持的 dialog 子命令：${sub || '(empty)'}（仅支持 status、accept、dismiss）`);
+    }
+    if (!activeDialog) throw new Error('当前没有浏览器对话框');
+    try {
+      const result = await (sub === 'accept'
+        ? (textArg !== undefined
+            ? activeDialog.accept(textArg)
+            : (activeDialog.type() === 'prompt' ? activeDialog.accept(activeDialog.defaultValue()) : activeDialog.accept()))
+        : activeDialog.dismiss());
+      removeDialog(state, activeDialog);
+      return result;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (/No dialog is showing|Target page, context or browser has been closed|already handled/i.test(msg)) {
+        removeDialog(state, activeDialog);
+        throw new Error('当前原生对话框已关闭或已被处理（请重新触发对话框后再执行 accept/dismiss）');
+      }
+      throw error;
+    }
+  }
+  if (activeDialog) {
+    // Allow read-only session/URL inspection so diagnostics, syncTabs, and cancel stay unblocked.
+    if (op === 'tab' && (!request.args[1] || request.args[1] === 'list')) {
+      return {
+        tabs: await Promise.all([...state.tabs].map(async ([tabPage, id], index) => ({
+          index,
+          tabId: await id,
+          targetId: await id,
+          title: '',
+          url: fromBrowserLoopbackUrl(tabPage.url()),
+          active: state.page === tabPage,
+        }))),
+        active_dialog: describeDialog(activeDialog),
+        pending_dialog_count: state.dialogs.length,
+      };
+    }
+    if (op === 'get' && request.args[1] === 'url') {
+      return {
+        url: fromBrowserLoopbackUrl(state.page?.url() || ''),
+        active_dialog: describeDialog(activeDialog),
+        pending_dialog_count: state.dialogs.length,
+      };
+    }
+    throw new Error(DIALOG_BLOCKED);
+  }
   const actionState = state as unknown as Parameters<typeof perform>[0];
-  if (request.args[0] === 'dialog') return perform(actionState, request);
-  if (state.dialog) throw new Error(DIALOG_BLOCKED);
-  let notify: () => void = () => undefined;
-  const opened = new Promise<{ hasDialog: true }>((resolve) => { notify = () => resolve({ hasDialog: true }); });
+  await probeDisabledOrReadonly(state, request);
+  let notify: (dialog?: Dialog) => void = () => undefined;
+  let dialogWon = false;
+  const opened = new Promise<Record<string, unknown>>((resolve) => {
+    notify = (dialog?: Dialog) => {
+      dialogWon = true;
+      if (dialog) enqueueDialog(state, dialog);
+      const head = state.dialogs[0] ?? dialog ?? null;
+      resolve({
+        hasDialog: true,
+        ...(head ? describeDialog(head) : {}),
+        pending_dialog_count: state.dialogs.length,
+      });
+    };
+  });
   context.once('dialog', notify);
   try {
-    const actionPromise = perform(actionState, request);
-    // Prevent unhandledRejection if the dialog opens and wins the race while perform() later aborts.
-    actionPromise.catch(() => { /* handled by active dialog state */ });
+    const actionPromise = perform(actionState, request).catch(async (err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (op === 'upload' && state.page && /Node is not an HTMLInputElement/i.test(msg)) {
+        const uploaded = await uploadXhtmlFilesViaCdp(context, state.page, request.args[1] ?? '', request.args.slice(2));
+        if (uploaded) return {};
+      }
+      throw err;
+    });
+    actionPromise.catch((err: unknown) => {
+      if (!dialogWon) return;
+      const page = state.page;
+      const buf = page ? state.diag.get(page) : undefined;
+      const msg = stripAnsi(err instanceof Error ? err.message : String(err));
+      if (buf && !/Target page, context or browser has been closed|No dialog is showing|already handled/i.test(msg)) {
+        pushRing(buf.errors, { kind: 'post_dialog_action_error', message: msg.slice(0, 300), ts: Date.now() });
+      }
+    });
     const result = await Promise.race([actionPromise, opened]);
     const afterUrl = fromBrowserLoopbackUrl(state.page?.url() || '');
     const transition = recordControllerTransition(state, request, beforeUrl, afterUrl);
@@ -604,7 +950,7 @@ if (session && endpoint) {
           }
           socket.end(JSON.stringify({ data: await execute(request) ?? {} }));
         } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
+          const message = stripAnsi(error instanceof Error ? error.message : String(error));
           const isBrowserCrashed = /Browser closed|browser has been closed|Connection closed|ECONNRESET|Target page, context or browser has been closed/i.test(message)
             || (error instanceof Error && error.name === 'TargetClosedError');
           if (isBrowserCrashed) {
@@ -614,7 +960,8 @@ if (session && endpoint) {
             return;
           }
           if (!state.context) await stop();
-          socket.end(JSON.stringify({ error: message.slice(0, 1500) }));
+          const code = message === DIALOG_BLOCKED ? 'dialog_blocked' : undefined;
+          socket.end(JSON.stringify({ error: message.slice(0, 1500), ...(code ? { code } : {}) }));
         } finally { resetIdle(); }
       }).catch(() => { socket.destroy(); });
     });

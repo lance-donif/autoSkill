@@ -25,8 +25,10 @@ import {
 const GAP_SNAPSHOT_TTL_MS = 120_000;
 const GAP_SNAPSHOT_MAX_SIZE = 64;
 const GAP_DEFAULT_LIMIT = 50;
-const GAP_COMPACT_DEFAULT_LIMIT = 15;
-const GAP_COMPACT_STR_MAX = 160;
+const GAP_COMPACT_DEFAULT_LIMIT = 10;
+const GAP_COMPACT_PAGE_MAX_BYTES = 2400;
+const GAP_NON_COMPACT_PAGE_MAX_BYTES = 2400;
+const GAP_COMPACT_STR_MAX = 120;
 const GAP_DSH_FORCED_ALL_LIMIT = 100;
 const GAP_MAX_LIMIT = 500;
 
@@ -34,6 +36,8 @@ const CATEGORY_ALIASES: Readonly<Record<string, string>> = Object.freeze({
   uncovered_features: 'uncovered_feature',
   missing_scenarios: 'missing_scenario',
   missing_boundaries: 'missing_boundary',
+  missing_equivalences: 'missing_equivalence',
+  missing_equivalence_items: 'missing_equivalence',
   unexecuted_cases: 'unexecuted_case',
   assertionless_cases: 'assertionless_case',
   unreplayed_cases: 'unreplayed_case',
@@ -85,6 +89,7 @@ interface GapQueryOptions {
   explicitLimit: number | null;
   allFlag: boolean;
   compactGaps: boolean;
+  compactExplicitFalse: boolean;
   fullFlag: boolean;
   strictRevision: boolean | undefined;
   autoResetOnChange: boolean | undefined;
@@ -281,13 +286,13 @@ function extractGapQueryOptions(
   const explicitLimit = parseExplicitLimit(pickScalarParam(request, body, 'limit'));
   const allFlag = parseOptionalBoolean(pickScalarParam(request, body, 'all'), false);
   const fullFlag = parseOptionalBoolean(pickScalarParam(request, body, 'full'), false);
-  const compactFlag = parseOptionalBoolean(
+  const explicitCompactRaw =
     pickScalarParam(request, body, 'compact_gaps')
-      ?? pickScalarParam(request, body, 'compact')
-      ?? pickScalarParam(request, body, 'brief'),
-    false,
-  );
-  const compactGaps = !fullFlag && compactFlag;
+    ?? pickScalarParam(request, body, 'compact')
+    ?? pickScalarParam(request, body, 'brief');
+  const explicitCompactBool = parseOptionalBoolean(explicitCompactRaw, undefined);
+  const compactGaps = !fullFlag && explicitCompactBool === true;
+  const compactExplicitFalse = explicitCompactBool === false;
   const strictRevision = parseOptionalBoolean(
     pickScalarParam(request, body, 'strict_revision'),
     undefined,
@@ -322,6 +327,7 @@ function extractGapQueryOptions(
     explicitLimit,
     allFlag,
     compactGaps,
+    compactExplicitFalse,
     fullFlag,
     strictRevision,
     autoResetOnChange,
@@ -349,11 +355,37 @@ function matchesGapFilters(item: JsonRecord, opts: GapQueryOptions): boolean {
   }
   if (opts.hasNodeIdFilter || opts.hasRouteFilter) {
     const groupKey = resolveCoverageGroupKey(item);
-    if (opts.hasNodeIdFilter && !opts.nodeIdSet.has(toStableNodeId(groupKey))) return false;
-    if (opts.hasRouteFilter && !opts.routeSet.has(groupKey)) return false;
+    const candidateKeys = new Set<string>([groupKey]);
+    for (const rawField of [item.route, item.page_url, item.url, item.page]) {
+      const normalized = normalizeRouteOrKey(nonEmptyStr(rawField));
+      if (normalized) candidateKeys.add(normalized);
+    }
+    if (opts.hasNodeIdFilter) {
+      let matchedNode = false;
+      for (const key of candidateKeys) {
+        if (opts.nodeIdSet.has(toStableNodeId(key))) {
+          matchedNode = true;
+          break;
+        }
+      }
+      if (!matchedNode) return false;
+    }
+    if (opts.hasRouteFilter) {
+      let matchedRoute = false;
+      for (const key of candidateKeys) {
+        if (opts.routeSet.has(key)) {
+          matchedRoute = true;
+          break;
+        }
+      }
+      if (!matchedRoute) return false;
+    }
   }
-  if (opts.hasModuleFilter && !opts.moduleSet.has(nonEmptyStr(item.module))) {
-    return false;
+  if (opts.hasModuleFilter) {
+    const itemModule = nonEmptyStr(item.module);
+    const matchedModule = opts.moduleSet.has(itemModule)
+      || [...opts.moduleSet].some((m) => m.toLowerCase() === itemModule.toLowerCase());
+    if (!matchedModule) return false;
   }
   return true;
 }
@@ -601,17 +633,6 @@ function resolveCursorSnapshot({
   );
 }
 
-function groupItemsByPriority(items: JsonRecord[]): Record<'P0' | 'P1' | 'P2', JsonRecord[]> {
-  const grouped: Record<'P0' | 'P1' | 'P2', JsonRecord[]> = { P0: [], P1: [], P2: [] };
-  for (const item of items) {
-    const pri = item.priority;
-    if (pri === 'P0' || pri === 'P1' || pri === 'P2') {
-      grouped[pri].push(item);
-    }
-  }
-  return grouped;
-}
-
 function truncateCompactText(value: unknown, maxLen: number = GAP_COMPACT_STR_MAX): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
@@ -619,7 +640,10 @@ function truncateCompactText(value: unknown, maxLen: number = GAP_COMPACT_STR_MA
   return trimmed.length > maxLen ? `${trimmed.slice(0, maxLen - 1)}…` : trimmed;
 }
 
-const COMPACT_GAP_KEYS = ['id', 'category', 'priority', 'feature_id', 'scenario_id', 'case_id', 'kind', 'route'] as const;
+const COMPACT_GAP_KEYS = [
+  'id', 'category', 'priority', 'feature_id', 'scenario_id', 'case_id',
+  'kind', 'route', 'slot_kind', 'control_id', 'suggested_scenario_id',
+] as const;
 
 function compactGapItem(item: JsonRecord): JsonRecord {
   const out: JsonRecord = {};
@@ -659,9 +683,12 @@ function buildGapsResponseObject({
       items: pageItems.map(compactGapItem),
     };
   }
+  const { by_priority: _bp, by_category: _bc, ...restFullGaps } = fullGaps;
   if (!hasFilter) {
     return {
-      ...fullGaps,
+      ...restFullGaps,
+      by_priority: activeSnap.by_priority_counts,
+      by_category: activeSnap.by_category_counts,
       by_priority_counts: activeSnap.by_priority_counts,
       by_category_counts: activeSnap.by_category_counts,
       filtered_total: activeSnap.items.length,
@@ -669,10 +696,11 @@ function buildGapsResponseObject({
     };
   }
   return {
-    ...fullGaps,
+    ...restFullGaps,
     total: activeSnap.total,
     filtered_total: activeSnap.items.length,
-    by_priority: groupItemsByPriority(pageItems),
+    by_priority: activeSnap.by_priority_counts,
+    by_category: activeSnap.by_category_counts,
     by_priority_counts: activeSnap.by_priority_counts,
     by_category_counts: activeSnap.by_category_counts,
     items: pageItems,
@@ -689,7 +717,14 @@ export function paginateCoverageGaps(
 ): JsonRecord {
   const fullGaps = isJsonRecord(cov.gaps)
     ? cov.gaps
-    : { total: 0, by_priority: { P0: [], P1: [], P2: [] }, by_category: {}, items: [] };
+    : {
+        total: 0,
+        by_priority: { P0: 0, P1: 0, P2: 0 },
+        by_category: {},
+        by_priority_counts: { P0: 0, P1: 0, P2: 0 },
+        by_category_counts: {},
+        items: [],
+      };
   const counts = ensureGapCounts(fullGaps);
   const opts = extractGapQueryOptions(request, body);
   const filtered = opts.hasFilter
@@ -737,9 +772,25 @@ export function paginateCoverageGaps(
   }
 
   const activeList = activeSnap.items;
-  const pageItems = pagingMode.isPaged
+  const rawPageItems = pagingMode.isPaged
     ? activeList.slice(offset, offset + pagingMode.limit)
     : activeList;
+  const useCompactGaps =
+    !opts.fullFlag && !opts.compactExplicitFalse && (opts.isDsh || pagingMode.isPaged || opts.compactGaps);
+  let pageItems = rawPageItems;
+  if (pagingMode.isPaged && !opts.fullFlag && rawPageItems.length > 1) {
+    const maxPageBytes = useCompactGaps ? GAP_COMPACT_PAGE_MAX_BYTES : GAP_NON_COMPACT_PAGE_MAX_BYTES;
+    const bounded: JsonRecord[] = [];
+    let usedBytes = 0;
+    for (const item of rawPageItems) {
+      const preview = useCompactGaps ? compactGapItem(item) : item;
+      const itemBytes = Buffer.byteLength(JSON.stringify(preview), 'utf8') + 2;
+      if (bounded.length > 0 && usedBytes + itemBytes > maxPageBytes) break;
+      bounded.push(item);
+      usedBytes += itemBytes;
+    }
+    pageItems = bounded;
+  }
   const nextOffset = offset + pageItems.length;
   const hasMore = pagingMode.isPaged && nextOffset < activeList.length;
   const nextCursor = hasMore
@@ -750,11 +801,11 @@ export function paginateCoverageGaps(
         filter_key: opts.filterKey,
       })
     : null;
-  const useCompactGaps = !opts.fullFlag && (opts.isDsh || pagingMode.isPaged || opts.compactGaps);
   const qaDepthAudit = isJsonRecord(cov.qa_depth_audit) ? cov.qa_depth_audit : null;
   const rawHighValue = qaDepthAudit?.high_value_missing_gaps ?? cov.high_value_missing_gaps ?? [];
   const highValueList = Array.isArray(rawHighValue) ? rawHighValue : [];
 
+  const includePageMetaBlocks = opts.fullFlag || !opts.hasCursor;
   return {
     project_id: cov.project_id,
     task_id: cov.task_id,
@@ -783,41 +834,45 @@ export function paginateCoverageGaps(
     },
     metrics: cov.metrics,
     completion_gate: cov.completion_gate,
-    qa_depth_audit: useCompactGaps && qaDepthAudit
+    ...(includePageMetaBlocks
       ? {
-          ...(qaDepthAudit.score !== undefined ? { score: qaDepthAudit.score } : {}),
-          ...(qaDepthAudit.passed !== undefined ? { passed: qaDepthAudit.passed } : {}),
-          ...(qaDepthAudit.summary !== undefined ? { summary: qaDepthAudit.summary } : {}),
-          high_value_missing_count: highValueList.length,
-        }
-      : qaDepthAudit,
-    ...(useCompactGaps ? {} : { high_value_missing_gaps: highValueList }),
-    ...(isJsonRecord(cov.coverage_checklist)
-      ? {
-          coverage_checklist: useCompactGaps
+          qa_depth_audit: useCompactGaps && qaDepthAudit
             ? {
-                policy: cov.coverage_checklist.policy,
-                total_pages: cov.coverage_checklist.total_pages,
-                completed_count: cov.coverage_checklist.completed_count,
-                remaining_count: cov.coverage_checklist.remaining_count,
-                blocked_or_excluded_count: cov.coverage_checklist.blocked_or_excluded_count,
-                remaining_pages: Array.isArray(cov.coverage_checklist.remaining_pages)
-                  ? cov.coverage_checklist.remaining_pages.slice(0, 10).map((item) => {
-                      const rec = asRecord(item);
-                      return {
-                        route: rec.route,
-                        status: rec.status,
-                        executed_cases: rec.executed_cases,
-                        gap_count: rec.gap_count,
-                      };
-                    })
-                  : [],
-                next_frontier: Array.isArray(cov.coverage_checklist.next_frontier)
-                  ? cov.coverage_checklist.next_frontier.slice(0, 10)
-                  : [],
-                invariant_ok: cov.coverage_checklist.invariant_ok,
+                ...(qaDepthAudit.score !== undefined ? { score: qaDepthAudit.score } : {}),
+                ...(qaDepthAudit.passed !== undefined ? { passed: qaDepthAudit.passed } : {}),
+                ...(qaDepthAudit.summary !== undefined ? { summary: qaDepthAudit.summary } : {}),
+                high_value_missing_count: highValueList.length,
               }
-            : cov.coverage_checklist,
+            : qaDepthAudit,
+          ...(useCompactGaps ? {} : { high_value_missing_gaps: highValueList }),
+          ...(isJsonRecord(cov.coverage_checklist)
+            ? {
+                coverage_checklist: useCompactGaps
+                  ? {
+                      policy: cov.coverage_checklist.policy,
+                      total_pages: cov.coverage_checklist.total_pages,
+                      completed_count: cov.coverage_checklist.completed_count,
+                      remaining_count: cov.coverage_checklist.remaining_count,
+                      blocked_or_excluded_count: cov.coverage_checklist.blocked_or_excluded_count,
+                      remaining_pages: Array.isArray(cov.coverage_checklist.remaining_pages)
+                        ? cov.coverage_checklist.remaining_pages.slice(0, 10).map((item) => {
+                            const rec = asRecord(item);
+                            return {
+                              route: rec.route,
+                              status: rec.status,
+                              executed_cases: rec.executed_cases,
+                              gap_count: rec.gap_count,
+                            };
+                          })
+                        : [],
+                      next_frontier: Array.isArray(cov.coverage_checklist.next_frontier)
+                        ? cov.coverage_checklist.next_frontier.slice(0, 10)
+                        : [],
+                      invariant_ok: cov.coverage_checklist.invariant_ok,
+                    }
+                  : cov.coverage_checklist,
+              }
+            : {}),
         }
       : {}),
   };

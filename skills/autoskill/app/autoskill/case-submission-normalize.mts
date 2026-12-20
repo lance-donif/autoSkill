@@ -34,6 +34,123 @@ const PREFIX_LOCATORS = new Set(['testid', 'text', 'label', 'placeholder', 'xpat
 const ALLOWED_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
 const ALLOWED_PRIORITIES = new Set(['P0', 'P1', 'P2']);
 const ALLOWED_RISKS = new Set(['read', 'write', 'delete', 'payment', 'refund', 'message']);
+export const DEVIATION_TYPES = [
+  'requirement_mismatch',
+  'constraint_conflict',
+  'unimplemented_requirement',
+  'undocumented_behavior',
+] as const;
+export type DeviationType = (typeof DEVIATION_TYPES)[number];
+const DEVIATION_TYPE_SET: ReadonlySet<string> = new Set(DEVIATION_TYPES);
+
+export interface RequirementDeviationRecord {
+  flagged: true;
+  type: DeviationType;
+  req_id: string;
+  requirement_expected: string;
+  observed_actual: string;
+  evidence_ref?: string;
+  source: 'runtime_observation' | 'source_reconcile';
+  recorded_at: string;
+}
+
+function asDeviationType(value: unknown): DeviationType {
+  const raw = String(value ?? '').trim();
+  return DEVIATION_TYPE_SET.has(raw) ? (raw as DeviationType) : 'requirement_mismatch';
+}
+
+export function normalizeRequirementDeviation(
+  payload: JsonRecord,
+  current: CaseRecord | null,
+  fallbackExpected = '',
+  fallbackReqId = '',
+): RequirementDeviationRecord | null {
+  const payloadExt = getRec(payload.extensions);
+  const rawExisting = isRecord(current?.extensions?.requirement_deviation)
+    ? (current.extensions.requirement_deviation as JsonRecord)
+    : null;
+  const rawCandidate = payload.deviation
+    ?? payload.requirement_deviation
+    ?? payloadExt.requirement_deviation;
+
+  if (rawCandidate === false) return null;
+  if (rawCandidate === undefined || rawCandidate === null || rawCandidate === '') {
+    if (!rawExisting || rawExisting.flagged !== true) return null;
+    const reqId = String(rawExisting.req_id || fallbackReqId || 'UNSPECIFIED').trim() || 'UNSPECIFIED';
+    return {
+      flagged: true,
+      type: asDeviationType(rawExisting.type),
+      req_id: reqId,
+      requirement_expected: String(rawExisting.requirement_expected ?? fallbackExpected ?? '').trim(),
+      observed_actual: String(rawExisting.observed_actual ?? '').trim(),
+      ...(typeof rawExisting.evidence_ref === 'string' && rawExisting.evidence_ref.trim()
+        ? { evidence_ref: rawExisting.evidence_ref.trim() }
+        : {}),
+      source: rawExisting.source === 'source_reconcile' ? 'source_reconcile' : 'runtime_observation',
+      recorded_at: typeof rawExisting.recorded_at === 'string' && rawExisting.recorded_at.trim()
+        ? rawExisting.recorded_at.trim()
+        : new Date().toISOString(),
+    };
+  }
+
+  const devObj = isRecord(rawCandidate) ? (rawCandidate as JsonRecord) : null;
+  if (devObj && devObj.flagged === false) return null;
+  const firstNonEmpty = (...values: unknown[]): string => {
+    for (const v of values) {
+      if (typeof v === 'string') {
+        const trimmed = v.trim();
+        if (trimmed) return trimmed;
+      } else if (v !== undefined && v !== null) {
+        const trimmed = String(v).trim();
+        if (trimmed) return trimmed;
+      }
+    }
+    return '';
+  };
+  const summaryText = typeof rawCandidate === 'string' ? rawCandidate.trim() : '';
+  const reqId = firstNonEmpty(
+    devObj?.req_id,
+    payload.req_id,
+    fallbackReqId,
+    rawExisting?.req_id,
+  ) || 'UNSPECIFIED';
+  const reqExpected = firstNonEmpty(
+    devObj?.requirement_expected,
+    devObj?.req_expected,
+    payload.req_expected,
+    payload.requirement_expected,
+    fallbackExpected,
+    rawExisting?.requirement_expected,
+  );
+  const observedActual = firstNonEmpty(
+    devObj?.observed_actual,
+    payload.observed_actual,
+    summaryText || null,
+    rawExisting?.observed_actual,
+  );
+  const evidenceRef = firstNonEmpty(
+    devObj?.evidence_ref,
+    payload.evidence_ref,
+    rawExisting?.evidence_ref,
+  );
+  const sourceVal = devObj?.source ?? payload.deviation_source ?? rawExisting?.source;
+  const recordedAt = typeof devObj?.recorded_at === 'string' && devObj.recorded_at.trim()
+    ? devObj.recorded_at.trim()
+    : (typeof rawExisting?.recorded_at === 'string' && rawExisting.recorded_at.trim()
+      ? rawExisting.recorded_at.trim()
+      : new Date().toISOString());
+
+  return {
+    flagged: true,
+    type: asDeviationType(devObj?.type ?? payload.deviation_type ?? rawExisting?.type),
+    req_id: reqId,
+    requirement_expected: reqExpected,
+    observed_actual: observedActual,
+    ...(evidenceRef ? { evidence_ref: evidenceRef } : {}),
+    source: sourceVal === 'source_reconcile' ? 'source_reconcile' : 'runtime_observation',
+    recorded_at: recordedAt,
+  };
+}
 const STATUS_TEXT_PATTERN = /^(待支付|已支付|待发货|已发货|已完成|已取消|已退款|退款中|审核中|已拒绝|已通过|处理中|Pending|Paid|Shipped|Cancelled|Refunded)$/i;
 const PRIORITY_ALIASES: Record<string, string> = {
   p0: 'P0', 高: 'P0', 高优: 'P0', 高风险: 'P0', high: 'P0', critical: 'P0',
@@ -796,4 +913,18 @@ export function applyMetadata(c: CaseRecord, payload: JsonRecord, current: CaseR
   if (designHash) traceBinding.design_hash = designHash;
   if (designVersion !== undefined && designVersion !== null && designVersion !== '') traceBinding.design_version = designVersion;
   if (Object.keys(traceBinding).length) c.extensions.design_binding = traceBinding;
+
+  const fallbackExpected = Array.isArray(c.expected)
+    ? c.expected.map(String).join('；')
+    : String(c.expected ?? '');
+  const fallbackReqId = Array.isArray(c.requirement_ids) && c.requirement_ids[0]
+    ? String(c.requirement_ids[0])
+    : '';
+  const deviation = normalizeRequirementDeviation(payload, current, fallbackExpected, fallbackReqId);
+  if (deviation) {
+    c.extensions.requirement_deviation = deviation;
+    if (deviation.req_id && deviation.req_id !== 'UNSPECIFIED') {
+      c.requirement_ids = [...new Set([...(c.requirement_ids ?? []), deviation.req_id])];
+    }
+  }
 }

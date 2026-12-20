@@ -618,7 +618,7 @@
     return { layer: top ? { title: top.title, selector: top.selector } : null, ...(masked ? { mask: maskOwner() } : {}) };
   }
   function findInOpenShadows(hostRoot, hostContext, locator, depth) {
-    if (depth > 2) return [];
+    if (depth > 6) return [];
     const scope = domScope(hostRoot);
     const hits = [];
     for (const candidate of Array.from(hostRoot.querySelectorAll('*'))) {
@@ -627,12 +627,17 @@
       if (!hostDesc?.locators?.length) continue;
       const nextContext = [...hostContext, { kind: 'shadow', locators: hostDesc.locators }];
       const innerScope = domScope(candidate.shadowRoot);
-      const direct = innerScope.find(locator);
+      let direct = [];
+      try {
+        direct = innerScope.find(locator);
+      } catch {
+        direct = [];
+      }
       for (const matchedEl of direct) {
         const desc = innerScope.describe(matchedEl);
         if (desc?.locators?.length) hits.push({ el: matchedEl, scope: innerScope, item: { ...desc, context: nextContext } });
       }
-      if (depth < 2) {
+      if (depth < 6) {
         hits.push(...findInOpenShadows(candidate.shadowRoot, nextContext, locator, depth + 1));
       }
     }
@@ -654,7 +659,7 @@
     }
     const el = spec.ref ? fromRef(spec.ref) : spec.locator ? pick : root.activeElement;
     const item = el && el !== root.body && el !== root.documentElement && !/^(html|head)$/i.test(String(el.localName || '')) ? describe(el) : null;
-    // document.elementFromPoint retargets an open shadow descendant to its host (up to 2 open shadow layers).
+    // document.elementFromPoint retargets an open shadow descendant to its host (up to 6 open shadow layers).
     if (el?.shadowRoot && spec.ref?.role && role(el) !== spec.ref.role) {
       const locator = { by: 'role', role: spec.ref.role, ...(spec.ref.name ? { name: spec.ref.name } : {}) };
       if (!item?.locators?.length) return null;
@@ -669,7 +674,7 @@
     if (!item && root.nodeType === 9) {
       const shadowLocator = spec.locator
         || (spec.ref?.role ? { by: 'role', role: spec.ref.role, ...(spec.ref.name ? { name: spec.ref.name } : {}) } : null);
-      if (shadowLocator && shadowLocator.by !== 'xpath') {
+      if (shadowLocator) {
         const shadowHits = findInOpenShadows(root, [], shadowLocator, 1);
         if (spec.only && shadowHits.length !== 1) return null;
         const chosen = shadowHits[spec.locator?.nth || 0];

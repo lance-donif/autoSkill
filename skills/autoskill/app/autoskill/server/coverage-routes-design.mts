@@ -212,6 +212,142 @@ const generateDeterministicScenariosStrict =
     opts: JsonRecord,
   ) => unknown;
 
+function persistLedgerOutcomes(
+  projectId: string,
+  {
+    errors,
+    externalLinks,
+    duplicateTargets,
+  }: {
+    errors: unknown[];
+    externalLinks: unknown[];
+    duplicateTargets: unknown[];
+  },
+): void {
+  if (!errors.length && !externalLinks.length && !duplicateTargets.length) return;
+  const now = new Date().toISOString();
+  database.withConnection((connection) => database.transaction(connection, () => {
+    const row = connection
+      .prepare('SELECT metadata_json FROM inventory_sources WHERE project_id = ? AND source_id = ?')
+      .get(projectId, 'src-entry-ledger') as { metadata_json?: unknown } | undefined;
+    let parsed: JsonRecord = {};
+    if (typeof row?.metadata_json === 'string' && row.metadata_json.trim()) {
+      try {
+        const raw: unknown = JSON.parse(row.metadata_json);
+        if (isJsonRecord(raw)) parsed = raw;
+      } catch {
+        parsed = {};
+      }
+    }
+    const entries: Record<string, string> = isJsonRecord(parsed.entries)
+      ? { ...(parsed.entries as Record<string, string>) }
+      : {};
+    const scanned: Record<string, boolean> = isJsonRecord(parsed.scanned)
+      ? { ...(parsed.scanned as Record<string, boolean>) }
+      : {};
+    const statuses: Record<string, JsonRecord> = isJsonRecord(parsed.statuses)
+      ? { ...(parsed.statuses as Record<string, JsonRecord>) }
+      : {};
+    const mergedExternal = new Set<string>(
+      Array.isArray(parsed.external_links)
+        ? parsed.external_links.map((item) => String(item || '').trim()).filter(Boolean)
+        : [],
+    );
+    const TRACKING_PARAMS = new Set([
+      'fbclid', 'gclid', 'mc_cid', 'mc_eid', 'ref_src', '_ga', '_gl', 'msclkid',
+    ]);
+    const baseOrigin = String(parsed.origin ?? '').trim().toLowerCase();
+    const toKey = (rawUrl: string): string => {
+      try {
+        const u = new URL(rawUrl);
+        const kept: Array<[string, string]> = [];
+        for (const [k, v] of u.searchParams.entries()) {
+          const lower = k.toLowerCase();
+          if (lower.startsWith('utm_') || TRACKING_PARAMS.has(lower)) continue;
+          kept.push([k, v]);
+        }
+        kept.sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+        const query = kept.length ? `?${new URLSearchParams(kept).toString()}` : '';
+        const hashRoute = /^#!?\/[^#\s]*$/.test(u.hash || '') ? u.hash : '';
+        return `${u.pathname || '/'}${query}${hashRoute}`;
+      } catch {
+        return rawUrl;
+      }
+    };
+    const isSameOrigin = (rawUrl: string): boolean => {
+      if (!baseOrigin) return true;
+      try {
+        const a = new URL(rawUrl);
+        const b = new URL(baseOrigin);
+        return a.hostname === b.hostname
+          && (a.port || (a.protocol === 'https:' ? '443' : '80')) === (b.port || (b.protocol === 'https:' ? '443' : '80'));
+      } catch {
+        return false;
+      }
+    };
+    for (const rawErr of errors) {
+      const rec = asRecord(rawErr);
+      const url = String(rec.url ?? '').trim();
+      if (!url) continue;
+      const reason = String(rec.error ?? rec.reason ?? 'scan_failed').trim();
+      const httpMatch = /\bHTTP\s*(\d{3})\b/i.exec(reason);
+      const rawStatus = typeof rec.http_status === 'number'
+        ? rec.http_status
+        : (typeof rec.status === 'number' ? rec.status : (httpMatch ? Number(httpMatch[1]) : 0));
+      const statusKind: 'error' | 'unreachable' = rawStatus >= 400 ? 'error' : 'unreachable';
+      const key = toKey(url);
+      if (!(key in entries)) entries[key] = url;
+      if (!scanned[key]) {
+        statuses[key] = {
+          status: statusKind,
+          http_status: rawStatus,
+          reason: reason.slice(0, 180),
+          checked_at: now,
+        };
+      }
+    }
+    for (const rawExt of externalLinks) {
+      const url = String(typeof rawExt === 'string' ? rawExt : (asRecord(rawExt).url ?? '')).trim();
+      if (!url) continue;
+      if (baseOrigin && isSameOrigin(url)) continue;
+      mergedExternal.add(url);
+      statuses[url] = { status: 'external', reason: 'external_origin', checked_at: now };
+    }
+    for (const rawDup of duplicateTargets) {
+      const rec = asRecord(rawDup);
+      const url = String(rec.requested_url ?? rec.url ?? rec.source_url ?? rec.target ?? '').trim();
+      const dupOf = String(rec.duplicate_of ?? rec.canonical_url ?? rec.canonical ?? '').trim();
+      if (!url) continue;
+      const key = toKey(url);
+      if (!(key in entries)) entries[key] = url;
+      if (!scanned[key]) {
+        statuses[key] = {
+          status: 'duplicate',
+          ...(dupOf ? { duplicate_of: dupOf } : {}),
+          reason: String(rec.reason || 'duplicate_resolved_page'),
+          checked_at: now,
+        };
+      }
+    }
+    const updated: JsonRecord = {
+      origin: String(parsed.origin ?? ''),
+      entries,
+      scanned,
+      statuses,
+      external_links: [...mergedExternal].sort(),
+    };
+    connection.prepare(`
+      INSERT INTO inventory_sources (
+        project_id, source_id, entity_type, entity_id, source_type,
+        provenance, confidence, metadata_json, recorded_at
+      ) VALUES (?, 'src-entry-ledger', 'project', ?, 'dom', 'entry-ledger', 1.0, ?, datetime('now'))
+      ON CONFLICT(project_id, source_id) DO UPDATE SET
+        metadata_json = excluded.metadata_json,
+        recorded_at = excluded.recorded_at
+    `).run(projectId, projectId, JSON.stringify(updated));
+  }));
+}
+
 export async function handleInventoryScan(
   projectId: string,
   body: unknown,
@@ -227,13 +363,23 @@ export async function handleInventoryScan(
       url: String(reqBody.urls[0] || ''),
     });
     const errors = Array.isArray(batchOut.errors) ? batchOut.errors : [];
+    const duplicateTargets = Array.isArray(batchOut.duplicate_targets) ? batchOut.duplicate_targets : [];
+    const externalLinks = Array.isArray(batchOut.external_links) ? batchOut.external_links : [];
+    if (errors.length || externalLinks.length || duplicateTargets.length) {
+      persistLedgerOutcomes(projectId, { errors, externalLinks, duplicateTargets });
+    }
+    const entryLedger = errors.length || externalLinks.length || duplicateTargets.length
+      ? inventoryMod.getProjectEntryLedger(projectId)
+      : batchOut.entry_ledger;
     return {
       project_id: projectId,
       scanned_count: batchOut.scanned_count,
       scanned: batchOut.scanned,
       ...(batchOut.risk_summary ? { risk_summary: batchOut.risk_summary } : {}),
       ...(errors.length ? { errors } : {}),
-      entry_ledger: batchOut.entry_ledger,
+      ...(duplicateTargets.length ? { duplicate_targets: duplicateTargets, duplicate_count: duplicateTargets.length } : {}),
+      ...(externalLinks.length ? { external_links: externalLinks } : {}),
+      entry_ledger: entryLedger,
       summary: {
         pages: inventory.pages.length,
         features: inventory.features.length,
@@ -644,14 +790,97 @@ function resolveDesignGateReady(
   coverage: JsonRecord,
   inventory: InventoryLike,
   body: JsonRecord,
-  hasDesignContent: boolean,
+  hasMappedCases: boolean,
 ): boolean {
+  if (!hasMappedCases) return false;
   if (!validationPassed) return false;
   if (body.require_inventory === false) return true;
   const emptyInventory = inventory.features.length === 0 && inventory.controls.length === 0;
-  if (emptyInventory && hasDesignContent) return true;
+  if (emptyInventory) return true;
   const designGate = isJsonRecord(coverage.design_gate) ? coverage.design_gate : null;
   return designGate?.passed === true;
+}
+
+function normalizeOutOfScopeKey(item: unknown): string {
+  if (typeof item === 'string') return item.trim().toLowerCase();
+  const rec = asRecord(item);
+  return String(rec.target ?? rec.id ?? rec.feature_id ?? rec.scenario_id ?? rec.route ?? '').trim().toLowerCase();
+}
+
+function dedupeOutOfScopeEntries(existing: readonly unknown[], incoming: readonly unknown[]): {
+  merged: unknown[];
+  novelIncoming: unknown[];
+  changed: boolean;
+} {
+  const byKey = new Map<string, unknown>();
+  const orderedKeys: string[] = [];
+  let changed = false;
+  const put = (item: unknown, isIncoming: boolean): boolean => {
+    const key = normalizeOutOfScopeKey(item);
+    if (!key) return false;
+    if (!byKey.has(key)) {
+      byKey.set(key, item);
+      orderedKeys.push(key);
+      if (isIncoming) changed = true;
+      return isIncoming;
+    }
+    if (isIncoming) {
+      const prevJson = JSON.stringify(byKey.get(key));
+      const nextJson = JSON.stringify(item);
+      if (prevJson !== nextJson) {
+        byKey.set(key, item);
+        changed = true;
+      }
+    } else {
+      changed = true;
+    }
+    return false;
+  };
+  for (const item of existing) put(item, false);
+  const novelIncoming: unknown[] = [];
+  for (const item of incoming) {
+    if (put(item, true)) novelIncoming.push(item);
+  }
+  return {
+    merged: orderedKeys.map((k) => byKey.get(k)),
+    novelIncoming,
+    changed,
+  };
+}
+
+function patchLifecycleDesignSnapshot(
+  projectId: string,
+  session: string,
+  mutate: (design: JsonRecord) => boolean,
+): void {
+  try {
+    database.withConnection((connection) => database.transaction(connection, () => {
+      const row = connection
+        .prepare('SELECT session_id, state_json FROM task_lifecycles WHERE project_id = ? AND (session_id = ? OR session_id LIKE ?) ORDER BY updated_at DESC LIMIT 1')
+        .get(projectId, session, `%${session}%`) as { session_id?: string; state_json?: string } | undefined;
+      if (!row?.session_id || typeof row.state_json !== 'string' || !row.state_json.trim()) return;
+      const parsed: unknown = JSON.parse(row.state_json);
+      if (!isJsonRecord(parsed) || !isJsonRecord(parsed.design)) return;
+      if (!mutate(parsed.design)) return;
+      connection
+        .prepare('UPDATE task_lifecycles SET state_json = ?, updated_at = ? WHERE project_id = ? AND session_id = ?')
+        .run(JSON.stringify(parsed), new Date().toISOString(), projectId, row.session_id);
+    }));
+  } catch {
+    // Non-fatal fallback when task_lifecycles row is absent in mock tests.
+  }
+}
+
+function isAutoStubCaseFromScenario(item: unknown, scenarioIds: ReadonlySet<string>): boolean {
+  const rec = asRecord(item);
+  const sid = String(rec.scenario_id ?? rec.scenario ?? '').trim();
+  if (!sid || !scenarioIds.has(sid)) return false;
+  const title = String(rec.title ?? '').trim();
+  const cid = String(rec.case_id ?? rec.id ?? '').trim();
+  const hasExplicitAutomation = isJsonRecord(rec.automation) || (isJsonRecord(rec.extensions) && isJsonRecord(rec.extensions.automation));
+  const hasActions = Array.isArray(rec.actions) && rec.actions.length > 0;
+  if (hasExplicitAutomation || hasActions) return false;
+  return title === sid || cid === sid;
 }
 
 export function handleDesignReview(
@@ -792,13 +1021,13 @@ export function handleDesignReview(
     ? { ...coverage, design_gate: gateCoverageGates.design ?? coverage.design_gate }
     : coverage;
   const validationPassed = (validation.ok ?? validation.valid) === true;
-  const hasDesignContent = scenarios.length > 0 || casesForValidation.length > 0;
+  const hasMappedCases = casesForValidation.length > 0;
   const batchReady = resolveDesignGateReady(
     validationPassed,
     effectiveGateView,
     scopedInventory,
     reqBody,
-    hasDesignContent,
+    hasMappedCases,
   );
 
   let freeze: FreezeResult | null = null;
@@ -841,8 +1070,8 @@ export function handleDesignReview(
   const effectiveGate = asRecord(effectiveGateView.design_gate);
   const fullGatePassed = typeof effectiveGate.passed === 'boolean' ? effectiveGate.passed : null;
   const batchFrozen = Boolean(freeze);
-  const ready = fullGatePassed === false ? false : batchReady;
-  const gateScope = fullGatePassed === true
+  const ready = !hasMappedCases || fullGatePassed === false ? false : batchReady;
+  const gateScope = hasMappedCases && fullGatePassed === true
     ? 'full'
     : batchFrozen
       ? 'batch_only'
@@ -858,11 +1087,49 @@ export function handleDesignReview(
   const scenariosRatio = scenariosCovered !== null && scenariosRequired !== null && scenariosRequired > 0
     ? { covered: scenariosCovered, required: scenariosRequired, ratio: Number((scenariosCovered / scenariosRequired).toFixed(4)) }
     : null;
-  const gateReason = fullGatePassed === false
-    ? (Array.isArray(effectiveGate.blockers) && effectiveGate.blockers.length > 0
-        ? toCompactDesignIssue(effectiveGate.blockers[0]).message
-        : (batchFrozen ? 'batch_frozen_partial_coverage' : 'design_gate_failed'))
+  const rawIssues = Array.isArray(validation.issues) ? [...validation.issues] : [];
+  const collectedBlockers: CompactDesignIssue[] = [];
+  if (!hasMappedCases) {
+    collectedBlockers.push({
+      code: 'NO_CASES_MAPPED',
+      message: '尚未映射任何可执行测试用例（cases 为空），禁止审批通过或冻结',
+      scenario_id: null,
+      case_id: null,
+      feature_id: null,
+      severity: 'error',
+    });
+  }
+  if (Array.isArray(effectiveGate.blockers) && effectiveGate.passed !== true) {
+    for (const item of effectiveGate.blockers) collectedBlockers.push(toCompactDesignIssue(item, 'error'));
+  }
+  if (Array.isArray(validation.errors)) {
+    for (const item of validation.errors) collectedBlockers.push(toCompactDesignIssue(item, 'error'));
+  }
+  if (Array.isArray(validation.blockers)) {
+    for (const item of validation.blockers) collectedBlockers.push(toCompactDesignIssue(item, 'error'));
+  }
+  for (const item of rawIssues) {
+    if (isJsonRecord(item) && String(item.severity ?? '').toLowerCase() === 'error') {
+      collectedBlockers.push(toCompactDesignIssue(item, 'error'));
+    }
+  }
+  const topBlockers = collectedBlockers.slice(0, DESIGN_REVIEW_COMPACT_CAP);
+  const gateReason = !batchReady || !ready
+    ? (topBlockers[0]?.message
+        ?? (batchFrozen ? 'batch_frozen_partial_coverage' : (!validationPassed ? 'design_validation_failed' : 'design_gate_failed')))
     : null;
+  const enrichedValidation: JsonRecord = !hasMappedCases || (!batchReady && rawIssues.length === 0)
+    ? {
+        ...validation,
+        ok: hasMappedCases ? validation.ok : false,
+        issues: [
+          ...rawIssues,
+          ...(topBlockers.length > 0
+            ? topBlockers.map((b) => ({ code: b.code ?? 'DESIGN_GATE_BLOCKED', message: b.message, severity: 'error' }))
+            : [{ code: 'DESIGN_GATE_BLOCKED', message: gateReason ?? 'design_gate_failed', severity: 'error' }]),
+        ],
+      }
+    : validation;
 
   const response: JsonRecord = {
     project_id: projectId,
@@ -876,8 +1143,9 @@ export function handleDesignReview(
     full_gate_passed: fullGatePassed,
     gate_scope: gateScope,
     ...(gateReason ? { gate_reason: gateReason } : {}),
+    ...(topBlockers.length > 0 ? { top_blockers: topBlockers } : {}),
     ...(scenariosRatio ? { scenarios_ratio: scenariosRatio } : {}),
-    validation,
+    validation: enrichedValidation,
     ...(validation.branch_quota ? { branch_quota: validation.branch_quota } : {}),
     design_gate: effectiveGateView.design_gate,
     metrics: coverage.metrics,
@@ -1060,14 +1328,93 @@ export function handleDesignAppend(
 ): AppendResult {
   const reqBody = asRecord(body);
   projects.get(projectId);
-  const appended = testingMod.appendDesignPlan(projectId, reqBody, {
+  const beforePlan = testingMod.getDesignPlan(projectId, {
+    taskId: session,
+    session,
+  }) as DesignPlanRecord;
+  const incomingScenarios = Array.isArray(reqBody.scenarios) ? asRecordArray(reqBody.scenarios) : [];
+  const incomingCases = Array.isArray(reqBody.cases) ? asRecordArray(reqBody.cases) : [];
+  const scenariosOnly = incomingScenarios.length > 0 && incomingCases.length === 0;
+  const priorCaseIds = new Set(
+    beforePlan.cases.map((c) => String(c.case_id ?? c.id ?? '').trim()).filter(Boolean),
+  );
+  const incomingScenarioIds = new Set(
+    incomingScenarios.map((s) => String(s.scenario_id ?? s.id ?? '').trim()).filter(Boolean),
+  );
+
+  // Merge incoming scenarios with persisted scenarios by scenario_id so incremental appends never drop prior coverage.
+  const mergedScenariosPayload: JsonRecord[] = [];
+  if (incomingScenarios.length > 0) {
+    const bySid = new Map<string, JsonRecord>();
+    const order: string[] = [];
+    for (const sc of beforePlan.scenarios) {
+      const sid = String(sc.scenario_id ?? sc.id ?? '').trim();
+      if (!sid) continue;
+      bySid.set(sid, sc);
+      order.push(sid);
+    }
+    for (const sc of incomingScenarios) {
+      const sid = String(sc.scenario_id ?? sc.id ?? '').trim();
+      if (!sid) {
+        mergedScenariosPayload.push(sc);
+        continue;
+      }
+      if (!bySid.has(sid)) {
+        bySid.set(sid, sc);
+        order.push(sid);
+      } else {
+        bySid.set(sid, { ...bySid.get(sid), ...sc });
+      }
+    }
+    for (const sid of order) {
+      const entry = bySid.get(sid);
+      if (entry) mergedScenariosPayload.push(entry);
+    }
+  }
+
+  // Deduplicate out_of_scope by normalized target before appending so repeated calls never double entries.
+  const incomingOos = Array.isArray(reqBody.out_of_scope) ? reqBody.out_of_scope : [];
+  const oosDedup = dedupeOutOfScopeEntries(beforePlan.out_of_scope, incomingOos);
+
+  const normalizedPayload: JsonRecord = {
+    ...reqBody,
+    ...(incomingScenarios.length > 0 ? { scenarios: mergedScenariosPayload } : {}),
+    ...(incomingOos.length > 0 ? { out_of_scope: oosDedup.novelIncoming } : {}),
+  };
+
+  const appended = testingMod.appendDesignPlan(projectId, normalizedPayload, {
     taskId: session,
     session,
   }) as AppendResult;
-  if (Array.isArray(reqBody.out_of_scope) && reqBody.out_of_scope.length > 0) {
-    syncOutOfScopeKnowledgeStrict(projectId, reqBody.out_of_scope);
+
+  // Repair duplicate/updated out_of_scope entries and strip auto-generated stub cases when only scenarios were supplied.
+  if (oosDedup.changed || scenariosOnly) {
+    patchLifecycleDesignSnapshot(projectId, session, (design) => {
+      let dirty = false;
+      if (oosDedup.changed) {
+        design.out_of_scope = oosDedup.merged;
+        dirty = true;
+      }
+      if (scenariosOnly && Array.isArray(design.cases)) {
+        const filteredCases = design.cases.filter((item) => {
+          const rec = asRecord(item);
+          const cid = String(rec.case_id ?? rec.id ?? '').trim();
+          if (cid && priorCaseIds.has(cid)) return true;
+          return !isAutoStubCaseFromScenario(item, incomingScenarioIds);
+        });
+        if (filteredCases.length !== design.cases.length) {
+          design.cases = filteredCases;
+          dirty = true;
+        }
+      }
+      return dirty;
+    });
   }
-  if ((appended.appended > 0 || appended.updated > 0) && !appended.idempotent_replay) {
+
+  if (incomingOos.length > 0) {
+    syncOutOfScopeKnowledgeStrict(projectId, oosDedup.merged);
+  }
+  if ((appended.appended > 0 || appended.updated > 0 || oosDedup.changed) && !appended.idempotent_replay) {
     const persisted = syncPersistedDesignArtifacts(projectId, session, hostSessionId);
     if (hostSessionId && hostSessionId !== session && appended.frozen_at) {
       testingMod.bindDesignFreeze(projectId, {

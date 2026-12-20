@@ -10,6 +10,7 @@ import * as database from '../database.mts';
 import * as executionInputs from '../execution-inputs.mts';
 import { withProjectLock } from '../locking.mts';
 import * as paths from '../paths.mts';
+import * as observedTestIds from '../observed-testids.mts';
 import * as projects from '../projects.mts';
 import * as ir from '../replay/ir.mts';
 import { PlaywrightDriver } from '../replay/playwright-driver.mts';
@@ -594,11 +595,18 @@ export async function cancel(): Promise<JsonRecord> {
     agent.call(sessionName(), ['close'], { check: false, timeout: 30 });
   }
   const existed = existsSync(recFile());
+  const observedRollback = rec?.project_id && rec.observed_diff
+    ? observedTestIds.rollbackObservedDiff(rec.project_id, rec.observed_diff as observedTestIds.ObservedDiff)
+    : null;
   const retained = rec && (evidence.error || rec.planned_case) ? retainRecording({ ...rec, network_evidence: evidence }) : null;
   unlinkIfPresent(recFile());
   if (!retained) capture.discard(handle, recordingDir());
-  if (existed || rec) runtimeLog.info('recorder', 'record.cancel', { project_id: rec?.project_id ?? null, meta: { steps: rec?.steps?.length ?? 0 } });
-  return { cancelled: existed, ...(retained ? { retained_recording: retained, notes: evidence.error ? [evidence.error] : [] } : {}) };
+  if (existed || rec) runtimeLog.info('recorder', 'record.cancel', { project_id: rec?.project_id ?? null, meta: { steps: rec?.steps?.length ?? 0, ...(observedRollback ? { observed_rollback: observedRollback } : {}) } });
+  return {
+    cancelled: existed,
+    ...(observedRollback ? { observed_rollback: observedRollback } : {}),
+    ...(retained ? { retained_recording: retained, notes: evidence.error ? [evidence.error] : [] } : {}),
+  };
 }
 
 export function buildPlanCaseDocument(

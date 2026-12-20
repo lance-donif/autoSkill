@@ -14,7 +14,7 @@ interface ArgparseSubparsersLike {
 }
 
 interface ArgparseCtor {
-  new (options?: { prog?: string; description?: string }): ArgparseParserLike;
+  new (options?: { prog?: string; description?: string; color?: boolean }): ArgparseParserLike;
 }
 
 interface GrammarOptionSpec {
@@ -133,7 +133,7 @@ export function hoistRootFlags(argv: string[]): string[] {
 }
 
 export function parser(): Parser {
-  const root = new Parser({ prog: 'autoskill', description: grammar[0]?.description });
+  const root = new Parser({ prog: 'autoskill', description: grammar[0]?.description, color: false });
   const branches = new Map<string, ArgparseSubparsersLike>();
   for (const rule of grammar) {
     const split = rule.name.lastIndexOf(' ');

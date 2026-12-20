@@ -34,10 +34,40 @@ interface SqliteRunResult {
 interface SqliteStatement {
   run(...params: unknown[]): SqliteRunResult;
   get(...params: unknown[]): unknown;
+  all?(...params: unknown[]): unknown[];
 }
 
 export interface SqliteConnectionLike {
   prepare(sql: string): SqliteStatement;
+  exec?(sql: string): unknown;
+}
+
+const INVENTORY_CONTROL_SCOPE_COLUMNS = ['frame_path', 'frame_selector', 'shadow_path'] as const;
+
+function normalizeScopeColumn(value: unknown): string | null {
+  if (Array.isArray(value)) {
+    const joined = value.map((part) => String(part ?? '').trim()).filter(Boolean).join(' >> ');
+    return joined || null;
+  }
+  const text = typeof value === 'string' ? value.trim() : '';
+  return text || null;
+}
+
+function ensureInventoryControlScopeColumns(connection: SqliteConnectionLike): void {
+  const infoStmt = connection.prepare('PRAGMA table_info("inventory_controls")');
+  if (typeof infoStmt.all !== 'function') return;
+  const cols = new Set(
+    infoStmt.all()
+      .map((entry) => (isRecord(entry) ? String(entry.name ?? '') : ''))
+      .filter(Boolean),
+  );
+  if (cols.size === 0) return;
+  for (const col of INVENTORY_CONTROL_SCOPE_COLUMNS) {
+    if (cols.has(col)) continue;
+    const ddl = `ALTER TABLE "inventory_controls" ADD COLUMN "${col}" TEXT`;
+    if (typeof connection.exec === 'function') connection.exec(ddl);
+    else connection.prepare(ddl).run();
+  }
 }
 
 export interface PaginationOptions {
@@ -164,12 +194,23 @@ export function hydrateControl(row: DbRow | null | undefined): DbRow | null {
   const constraints = unwrapConstraints(constraintsMeta, { inputType }) as DbRow;
   const constraintSources = extractConstraintSources(constraintsMeta) as Record<string, unknown>;
   const parsedLocator = parseInventoryJson(row.locator_json, {}, `control:${String(row.control_id ?? '')}:locator`);
+  const framePath = normalizeScopeColumn(row.frame_path);
+  const frameSelector = normalizeScopeColumn(row.frame_selector);
+  const shadowPath = normalizeScopeColumn(row.shadow_path);
   const { label, name, field } = resolveControlNames(row);
   const controlKind = String(row.control_kind || '').trim() || inferControlKind(
     { ...row, label, name, field, input_type: inputType },
     constraints,
   );
-  const locator = buildControlLocator({ ...row, label, name, locator: parsedLocator });
+  const locator = buildControlLocator({
+    ...row,
+    label,
+    name,
+    locator: parsedLocator,
+    ...(framePath ? { frame_path: framePath } : {}),
+    ...(frameSelector ? { frame_selector: frameSelector } : {}),
+    ...(shadowPath ? { shadow_path: shadowPath } : {}),
+  });
 
   const out: DbRow = {
     ...row,
@@ -179,6 +220,9 @@ export function hydrateControl(row: DbRow | null | undefined): DbRow | null {
     input_type: inputType,
     control_kind: controlKind,
     locator,
+    frame_path: framePath,
+    frame_selector: frameSelector,
+    shadow_path: shadowPath,
     constraints,
     constraint_sources: constraintSources,
     constraints_meta: constraintsMeta,
@@ -527,6 +571,9 @@ function mergeControlWithExisting(
   const field = incoming.field || String(existing?.field || name);
   const inferredKind = inferControlKind({ ...record, role, tag, input_type: inputType, label, name, field }, unwrapped);
   const controlKind = inferredKind !== 'action' ? inferredKind : String(existing?.control_kind || 'action');
+  const framePath = normalizeScopeColumn(record.frame_path ?? existing?.frame_path);
+  const frameSelector = normalizeScopeColumn(record.frame_selector ?? existing?.frame_selector);
+  const shadowPath = normalizeScopeColumn(record.shadow_path ?? existing?.shadow_path);
   const incomingLocator = buildControlLocator({
     ...record,
     role,
@@ -534,13 +581,31 @@ function mergeControlWithExisting(
     name,
     selector: pickText(incoming.selector, existing?.selector),
     click_target: pickText(incoming.clickTarget, existing?.click_target),
+    ...(framePath ? { frame_path: framePath } : {}),
+    ...(frameSelector ? { frame_selector: frameSelector } : {}),
+    ...(shadowPath ? { shadow_path: shadowPath } : {}),
   });
   const existingLocator = existing ? parseInventoryJson(existing.locator_json, {}, `control:${incoming.controlId}:locator`) : {};
   const locator = hasNonEmptyLocator(incomingLocator) ? incomingLocator : existingLocator;
   const source = existing ? pickHigherConstraintSource(existing.source, incomingSource) : incomingSource;
   const featureId = String(record.feature_id || existing?.feature_id || '').trim();
 
-  return { featureId, name, label, field, role, tag, inputType, controlKind, locator, mergedConstraints, source };
+  return {
+    featureId,
+    name,
+    label,
+    field,
+    role,
+    tag,
+    inputType,
+    controlKind,
+    locator,
+    framePath,
+    frameSelector,
+    shadowPath,
+    mergedConstraints,
+    source,
+  };
 }
 
 export function persistControlRow(
@@ -555,6 +620,7 @@ export function persistControlRow(
     throw new InventoryError('INVALID_CONTROL_RECORD', 'control page_id is required');
   }
   validateControlIdentity(record);
+  ensureInventoryControlScopeColumns(connection);
 
   const incoming = prepareIncomingControl(pageId, record, incomingSource);
   const existing = connection.prepare(
@@ -566,8 +632,9 @@ export function persistControlRow(
     INSERT INTO inventory_controls (
       project_id, control_id, page_id, feature_id, name, label, field, role, tag,
       input_type, control_kind, selector, click_target, locator_json, constraints_json,
+      frame_path, frame_selector, shadow_path,
       in_dialog, in_global_nav, source, last_seen_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(project_id, control_id) DO UPDATE SET
       page_id = excluded.page_id,
       feature_id = excluded.feature_id,
@@ -582,6 +649,9 @@ export function persistControlRow(
       click_target = CASE WHEN excluded.click_target != '' THEN excluded.click_target ELSE inventory_controls.click_target END,
       locator_json = excluded.locator_json,
       constraints_json = excluded.constraints_json,
+      frame_path = COALESCE(excluded.frame_path, inventory_controls.frame_path),
+      frame_selector = COALESCE(excluded.frame_selector, inventory_controls.frame_selector),
+      shadow_path = COALESCE(excluded.shadow_path, inventory_controls.shadow_path),
       in_dialog = excluded.in_dialog,
       in_global_nav = excluded.in_global_nav,
       source = excluded.source,
@@ -602,6 +672,9 @@ export function persistControlRow(
     incoming.clickTarget,
     JSON.stringify(merged.locator),
     JSON.stringify(merged.mergedConstraints),
+    merged.framePath,
+    merged.frameSelector,
+    merged.shadowPath,
     Number(Boolean(record.in_dialog ?? existing?.in_dialog)),
     Number(Boolean(record.in_global_nav ?? existing?.in_global_nav)),
     merged.source,
