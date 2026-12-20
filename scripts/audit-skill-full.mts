@@ -37,7 +37,7 @@ function checkViewportAndBrowserDefaults() {
   assert.ok(sessSrc.includes('if (browserConfig.headed()) return;'), 'Recorder fitWindow must keep native maximized viewport in headed mode');
   assert.ok(bcfgSrc.includes('msedge.exe') && bcfgSrc.includes('chrome.exe'), 'Built-in Windows Chrome/Edge detection missing');
 
-  const keys = ['AUTOSKILL_WORKSPACE', 'AUTOSKILL_BROWSER', 'AUTOSKILL_CHROMIUM', 'AUTOSKILL_HEADED'];
+  const keys = ['AUTOSKILL_WORKSPACE', 'AUTOSKILL_BROWSER', 'AUTOSKILL_CHROMIUM', 'AUTOSKILL_HEADED', 'DISPLAY', 'WAYLAND_DISPLAY'];
   const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
   withTempDir('autoskill-audit-vp-', (td: string) => {
   try {
@@ -45,6 +45,13 @@ function checkViewportAndBrowserDefaults() {
     Reflect.deleteProperty(process.env, 'AUTOSKILL_BROWSER');
     Reflect.deleteProperty(process.env, 'AUTOSKILL_CHROMIUM');
     Reflect.deleteProperty(process.env, 'AUTOSKILL_HEADED');
+    if (process.platform === 'linux') {
+      Reflect.deleteProperty(process.env, 'DISPLAY');
+      Reflect.deleteProperty(process.env, 'WAYLAND_DISPLAY');
+      assert.equal(browserConfig.headed(), false);
+      // Exercise the desktop settings branch without launching a browser.
+      process.env.DISPLAY = ':99';
+    }
     assert.equal(browserConfig.browserMode(), 'bundled');
     assert.equal(browserConfig.headed(), true);
     workspaceSettings.saveSettings({ browser: 'system', dashboard: { headed: false } }, td);
