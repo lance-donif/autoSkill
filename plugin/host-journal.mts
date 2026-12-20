@@ -204,15 +204,15 @@ export class HostJournal {
   }
 
   async get(scopeKey: string, requestId: string): Promise<unknown> {
-    return readJsonOrNull(this.path(scopeKey, requestId));
+    return await readJsonOrNull(this.path(scopeKey, requestId));
   }
 
   async save<T>(scopeKey: string, requestId: string, value: T): Promise<T> {
-    return writeJsonAtomic(this.path(scopeKey, requestId), value);
+    return await writeJsonAtomic(this.path(scopeKey, requestId), value);
   }
 
   async getLifecycle(scopeKey: string): Promise<unknown> {
-    return readJsonOrNull(this.lifecyclePath(scopeKey));
+    return await readJsonOrNull(this.lifecyclePath(scopeKey));
   }
 
   async saveLifecycle(scopeKey: string, patch: unknown): Promise<LifecycleRecord | null> {

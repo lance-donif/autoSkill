@@ -694,12 +694,12 @@ describe('Fixer A regressions: self-healed evidence, failed draft gate, non-muta
     const match = /const frameLocators = [\s\S]*?\n    \};/.exec(src);
     assert.ok(match, 'frameLocators definition must exist in session-locators.mts');
     const fn = new Function('location', `${match[0]}\nreturn frameLocators;`)({
-      href: 'https://www.selenium.dev/selenium/web/iframes.html',
+      href: 'https://example.test/selenium/web/iframes.html',
     }) as (dom: { xpathLocators: () => LocatorItem[] }, frame: { getAttribute: (k: string) => string | null; ownerDocument: { URL: string } }) => LocatorItem[];
 
     const rel = fn(
       { xpathLocators: () => [{ by: 'xpath', value: "//iframe[@id='iframe1']" }] },
-      { getAttribute: (k) => (k === 'src' ? 'formPage.html?tab=1#top' : null), ownerDocument: { URL: 'https://www.selenium.dev/selenium/web/iframes.html' } },
+      { getAttribute: (k) => (k === 'src' ? 'formPage.html?tab=1#top' : null), ownerDocument: { URL: 'https://example.test/selenium/web/iframes.html' } },
     );
     assert.deepEqual(rel, [
       { by: 'css', value: 'iframe[src*="formPage.html"]' },

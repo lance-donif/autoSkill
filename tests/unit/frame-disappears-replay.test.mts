@@ -94,7 +94,7 @@ describe('frame-scoped disappears replay contract', () => {
       ]),
       scope: 'top',
       netSeq: 1,
-      url: 'https://www.selenium.dev/selenium/web/frame_switching_tests/deletingFrame.html',
+      url: 'https://example.test/selenium/web/frame_switching_tests/deletingFrame.html',
     };
     const driver = makeScopedDriver(state);
     const automation = deletingFrameAutomation('#iframe1');
@@ -129,7 +129,7 @@ describe('frame-scoped disappears replay contract', () => {
       ]),
       scope: 'top',
       netSeq: 1,
-      url: 'https://www.selenium.dev/selenium/web/frame_switching_tests/deletingFrame.html',
+      url: 'https://example.test/selenium/web/frame_switching_tests/deletingFrame.html',
     };
     const driver = makeScopedDriver(state);
     const automation = deletingFrameAutomation('#ghost', 120);
@@ -160,7 +160,7 @@ describe('frame-scoped disappears replay contract', () => {
       ]),
       scope: 'top',
       netSeq: 1,
-      url: 'https://www.selenium.dev/selenium/web/frame_switching_tests/deletingFrame.html',
+      url: 'https://example.test/selenium/web/frame_switching_tests/deletingFrame.html',
     };
     const driver = makeScopedDriver(state);
     const automation = deletingFrameAutomation('#iframe1', 120);

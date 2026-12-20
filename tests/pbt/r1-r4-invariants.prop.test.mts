@@ -222,7 +222,7 @@ describe('Layer 2 Tear PBT — R1-R4 Invariants (Telemetry, Thresholds, Ablation
     'P1+P2: telemetry schema_v:1 validates via AJV, scrubs secrets, and utf8_class_v1 tokens are exact & monotonic',
     property(
       gen.array(gen.string({ minLength: 0, maxLength: 60 }), { minLength: 1, maxLength: 12 }),
-      gen.constantFrom('Bearer sk-live-secret999', 'password=TopSecret123!', 'api_key=abcXYZ789'),
+      gen.constantFrom('Bearer sk-mock-secret999', 'password=TopSecret123!', 'api_key=abcXYZ789'),
       async (chunks, secretSample) => {
         const telemetry = await loadTelemetryContract();
         let cum = 0;
@@ -249,7 +249,7 @@ describe('Layer 2 Tear PBT — R1-R4 Invariants (Telemetry, Thresholds, Ablation
         const valid = validateTelemetryEvent(event);
         assert.equal(valid, true, `AJV schema errors: ${JSON.stringify(validateTelemetryEvent.errors)}`);
         const serialized = JSON.stringify(event);
-        assert.equal(serialized.includes('sk-live-secret999'), false);
+        assert.equal(serialized.includes('sk-mock-secret999'), false);
         assert.equal(serialized.includes('TopSecret123!'), false);
         assert.equal(serialized.includes('abcXYZ789'), false);
       },

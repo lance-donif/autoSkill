@@ -28,7 +28,7 @@ async function section(name: string, fn: () => string | Promise<string>) {
 }
 
 function checkViewportAndBrowserDefaults() {
-  const sessSrc = readFileSync(join(ROOT, 'skills/autoskill/app/autoskill/recorder/session.mts'), 'utf8');
+  const sessSrc = readFileSync(join(ROOT, 'skills/autoskill/app/autoskill/recorder/session-actions.mts'), 'utf8');
   const drvSrc = readFileSync(join(ROOT, 'skills/autoskill/app/autoskill/replay/playwright-driver.mts'), 'utf8');
   const bcfgSrc = readFileSync(join(ROOT, 'skills/autoskill/app/autoskill/browser-config.mts'), 'utf8');
   assert.ok(sessSrc.includes("'set', 'viewport', '1920', '1080'") || sessSrc.includes('"set", "viewport", "1920", "1080"'),

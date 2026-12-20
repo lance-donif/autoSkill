@@ -77,7 +77,7 @@ describe('lineage-contract: task-report-data page_url join & multi-page isolatio
         const pageId = `PAGE.M${iter}.P${p}`;
         const hasSample = rng() > 0.3;
         const route = `/selenium/web/page_${p}.html`;
-        const sample = `https://www.selenium.dev${route}`;
+        const sample = `https://example.test${route}`;
         pages.push({
           page_id: pageId,
           route_pattern: route,

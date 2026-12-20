@@ -289,7 +289,7 @@ export function validateBrowserCommandArgs(rawArgs: unknown): void {
   }
   const args = rawArgs.filter((item) => item !== '--ignore-https-errors');
   const op = args[0];
-  if (!op || !op.trim()) {
+  if (!op?.trim()) {
     throw problem('validation_error', 'args 需要是非空字符串数组');
   }
   if (DENIED_BROWSER_COMMAND_SET.has(op)) {

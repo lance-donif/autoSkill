@@ -132,7 +132,7 @@ describe('Repository conventions & Tear layered architecture', () => {
       }
       change('SKILL.md', /request_id:\s*"[^"]+"/g, 'request_id:"x"');
       change('SKILL.md', '未登记入口计缺口', '');
-      change('SKILL.md', '可观察的具体预期', '预期');
+      change('SKILL.md', '可观察预期', '预期');
       change('SKILL.md', '"url_contains","/done"', '"url_contains"');
       change('SKILL.md', '分页去重', '分页');
       change('SKILL.md', '代表值', '值');
@@ -143,7 +143,7 @@ describe('Repository conventions & Tear layered architecture', () => {
       change('SKILL.md', '导航单列', '导航');
       change('SKILL.md', '清零后', '随后');
       change('SKILL.md', '禁共用', '共用');
-      change('SKILL.md', '枚举逐项测', '枚举抽测');
+      change('SKILL.md', '枚举逐项', '枚举抽测');
       change('SKILL.md', '逐例核断言', '核断言');
       change('SKILL.md', 'data.report.task_id', 'data.task_id');
       change('references/commands.md', /"kind":\s*"[^"]+"/, '"kind":"query"');

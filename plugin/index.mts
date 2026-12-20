@@ -191,7 +191,7 @@ export function proxyEnvironment(environment: NodeJS.ProcessEnv = process.env): 
   const entries = current.split(',').map((entry) => {
     const value = entry.trim();
     const literal = value.match(/^\[([^\]]+)\](?::(\d+))?$/);
-    if (!literal || !literal[1] || isIP(literal[1]) !== 6) return value;
+    if (!literal?.[1] || isIP(literal[1]) !== 6) return value;
     return literal[2] ? `[${literal[1]}]:${literal[2]}` : literal[1];
   }).filter(Boolean);
   const bypass = [...new Set(entries)].join(',');

@@ -212,7 +212,7 @@ export class HostAdapter {
   }
 
   async save(journal: DeliveryJournal): Promise<unknown> {
-    return writeJsonAtomic(this.journalPath(journal.delivery_id), journal);
+    return await writeJsonAtomic(this.journalPath(journal.delivery_id), journal);
   }
 
   async pruneConfirmed(now: number = Date.now()): Promise<void> {

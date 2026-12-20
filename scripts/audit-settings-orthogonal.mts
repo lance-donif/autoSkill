@@ -161,7 +161,7 @@ export function auditOrthogonalMatrix(): { count: number; failures: string[] } {
     public_https: 'https://docs.example.test',
   };
 
-  const sessionSrc = readFileSync(join(ROOT, 'skills/autoskill/app/autoskill/recorder/session.mts'), 'utf8');
+  const sessionSrc = readFileSync(join(ROOT, 'skills/autoskill/app/autoskill/recorder/session-commands.mts'), 'utf8');
   const hasProbeGuard = sessionSrc.includes('!lastProbe.matched && lastProbe.url === normUrl(curUrl)');
 
   for (const [idx, c] of cases.entries()) {
