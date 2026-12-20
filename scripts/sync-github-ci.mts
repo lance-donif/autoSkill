@@ -117,6 +117,8 @@ export function renderGithubCiWorkflow(root = DEFAULT_ROOT) {
     '  group: static-checks-${{ github.event_name }}-${{ github.ref }}',
     '  cancel-in-progress: true',
     'env:',
+    "  npm_config_offline: 'false'",
+    "  pnpm_config_offline: 'false'",
     "  AUTOSKILL_FAST_TESTS: '1'",
     "  AUTOSKILL_CHROMIUM: 'off'",
     "  AUTOSKILL_HEADED: '0'",

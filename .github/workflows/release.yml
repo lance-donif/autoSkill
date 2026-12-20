@@ -14,6 +14,8 @@ concurrency:
   group: platform-offline-release
   cancel-in-progress: false
 env:
+  npm_config_offline: 'false'
+  pnpm_config_offline: 'false'
   AUTOSKILL_HEADED: '0'
   CHROME_VERSION: '157.0.8103.78'
   RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
